@@ -34,7 +34,7 @@
 
 use std::{collections::VecDeque, fmt::Write as _};
 
-use super::{Screen, marks::Marker as SearchMarker, pack, packer::Packed, scrollback::PAGE};
+use super::{Screen, marks::Marker as SearchMarker, packer::Packed, scrollback::PAGE};
 use crate::{
 	cell::{Attrs, Color, Line, Pen, Prompt, Style},
 	prompt_bar::RowBar,
@@ -104,9 +104,7 @@ impl Store {
 			return;
 		}
 		let n = lines.len();
-		let mut packed = Packed::here(lines);
-		// Nothing here reuses the cells' buffers.
-		let _ = packed.poll();
+		let packed = Packed::here_discard_spares(lines);
 		self.bytes += packed.bytes().len();
 		self.runs.push_back((packed, n));
 		self.len += n;
@@ -115,7 +113,7 @@ impl Store {
 	/// Appends a page as the scrollback packed it (waiting for a packer
 	/// still at it).
 	fn push_page(&mut self, mut packed: Packed) {
-		let _ = packed.poll();
+		packed.settle_detached();
 		self.bytes += packed.bytes().len();
 		self.runs.push_back((packed, PAGE));
 		self.len += PAGE;
@@ -146,8 +144,7 @@ impl Store {
 				.iter_mut()
 				.fold(false, |changed, line| f(line) | changed)
 			{
-				let mut again = Packed::here(lines);
-				let _ = again.poll();
+				let again = Packed::here_discard_spares(lines);
 				self.bytes = self.bytes - packed.bytes().len() + again.bytes().len();
 				*packed = again;
 			}
@@ -158,9 +155,8 @@ impl Store {
 /// The `n` lines `packed` holds (blank ones if it does not decode).
 fn decode(packed: &Packed, n: usize) -> Vec<Line> {
 	packed
-		.raw()
+		.decode_lines()
 		.ok()
-		.and_then(|raw| pack::decode_lines(&raw).ok())
 		.filter(|lines| lines.len() == n)
 		.unwrap_or_else(|| vec![Line::default(); n])
 }

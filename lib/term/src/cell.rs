@@ -1055,6 +1055,41 @@ pub(crate) fn segment_len(cells: &[Cell]) -> usize {
 		.unwrap_or(words.len())
 }
 
+/// How many of `cells` share the first cell's pen, hyperlink and mark
+/// (regardless of width, extras or blocks): used by live scrollback packing
+/// (`screen/pack.rs`), which merges narrow, wide+spacer and extras into one
+/// styled run.
+pub(crate) fn styled_run_len(cells: &[Cell]) -> usize {
+	let words: &[[u64; 3]] = bytemuck::cast_slice(cells);
+	let Some(first) = words.first() else {
+		return 0;
+	};
+	let shape: [u64; 3] = bytemuck::cast(Cell { bits: CHAR_MASK | WIDTH_MASK, ..Cell::BLANK });
+	let link: [u64; 3] = bytemuck::cast(Cell { link: u16::MAX, ..Cell::BLANK });
+	let key = |w: &[u64; 3]| (w[0] & !shape[0], w[1], w[2] & link[2]);
+	let first = key(first);
+	words
+		.iter()
+		.position(|w| key(w) != first)
+		.unwrap_or(words.len())
+}
+
+/// Returns the leading plain-ASCII run length inside a styled run if every
+/// cell is plain ASCII (narrow, no extra, no block, codepoint < 0x80).
+pub(crate) fn ascii_prefix(cells: &[Cell]) -> usize {
+	let words: &[[u64; 3]] = bytemuck::cast_slice(cells);
+	let complex: [u64; 3] = bytemuck::cast(Cell {
+		bits: CHAR_MASK & !0x7f | WIDTH_MASK,
+		extra: u16::MAX,
+		block: u32::MAX,
+		..Cell::BLANK
+	});
+	words
+		.iter()
+		.position(|w| (w[0] & complex[0]) | (w[2] & complex[2]) != 0)
+		.unwrap_or(words.len())
+}
+
 /// The leading segment of `cells` ([`segment_len`]) when it is plain
 /// ASCII (erased cells included), so its text is its cells' low bytes; `None`
 /// for any other segment. One comparison of three words per cell: a

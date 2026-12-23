@@ -45,6 +45,12 @@ const MAX_CSI_DIGITS: u8 = 16;
 /// chunks instead of being abandoned.
 pub(crate) const MAX_ESCAPE_CODE_LENGTH: usize = 262_144;
 
+/// Capacity ceiling kept between escape sequences / text runs on [`Parser`]'s
+/// scratch buffers (`string`, `print`): larger one-off bursts (e.g. a 256 KiB
+/// OSC 52 paste or TSP APC frame) release their heap buffer once dispatched so
+/// idle panes do not retain 256 KiB each forever.
+const SCRATCH_CAP: usize = 8 * 1024;
+
 /// The start of the DCS string a `tmux -CC` client stays in while in
 /// control mode (`ESC P 1000 p`, iTerm2's tmux integration).
 pub(crate) const TMUX_CONTROL: &[u8] = b"1000p";
@@ -1618,7 +1624,11 @@ impl Parser {
 					}
 					// Silently dropped, like kitty: the terminator, if it
 					// ever comes, is ordinary text by then.
-					self.string.clear();
+					if self.string.capacity() > SCRATCH_CAP {
+						self.string = Vec::new();
+					} else {
+						self.string.clear();
+					}
 					self.string_ends_with_esc = false;
 					self.state = State::Normal;
 				}
@@ -1659,8 +1669,10 @@ impl Parser {
 	) {
 		let string = std::mem::take(&mut self.string);
 		self.dispatch_string(handler, kind, &string, bell, end);
-		self.string = string;
-		self.string.clear();
+		if string.capacity() <= SCRATCH_CAP {
+			self.string = string;
+			self.string.clear();
+		}
 	}
 
 	/// Hands string payload `data`, whose terminator ends before index `end`
@@ -1757,7 +1769,11 @@ impl Parser {
 			return;
 		}
 		handler.print(&self.print);
-		self.print.clear();
+		if self.print.capacity() > SCRATCH_CAP {
+			self.print = String::new();
+		} else {
+			self.print.clear();
+		}
 	}
 }
 
