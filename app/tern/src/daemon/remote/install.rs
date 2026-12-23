@@ -2355,16 +2355,38 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_service_whose_program_was_set_aside_runs_a_replaced_build() {
+		use std::io::{Read as _, Write as _};
+
 		let dir = tempfile::tempdir().expect("tmp");
-		let program = dir.path().join("sleep");
-		fs::copy("/bin/sleep", &program).expect("copy");
-		let mut child = Command::new(&program).arg("5").spawn().expect("sleep");
+		let program = dir.path().join("cat");
+		fs::copy("/bin/cat", &program).expect("copy");
+		let mut child = Command::new(&program)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.expect("cat");
+		// `spawn` can return before `/proc/PID/exe` names the new program: its
+		// echo shows that it runs.
+		let mut echo = [0];
+		child
+			.stdin
+			.as_mut()
+			.expect("stdin")
+			.write_all(b"x")
+			.expect("write");
+		child
+			.stdout
+			.as_mut()
+			.expect("stdout")
+			.read_exact(&mut echo)
+			.expect("echo");
 		let current = runs_replaced(child.id(), &program);
-		fs::rename(&program, dir.path().join(".sleep.old-1")).expect("set aside");
+		fs::rename(&program, dir.path().join(".cat.old-1")).expect("set aside");
 		let aside = runs_replaced(child.id(), &program);
+		let exe = fs::read_link(format!("/proc/{}/exe", child.id()));
 		let _ = child.kill();
 		let _ = child.wait();
 		assert!(!current, "it runs the program as installed");
-		assert!(aside, "its program was set aside");
+		assert!(aside, "its program was set aside, but it runs {exe:?}");
 	}
 }

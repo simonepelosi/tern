@@ -462,10 +462,10 @@ fn run_window<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D> + 'stat
 	// Wait for its display choice only, not device opening or shader warmup.
 	#[cfg(target_os = "linux")]
 	gpu.warming.display.wait();
-	// The driver's exit handlers must not run while the reader still uses,
-	// or destroys, the closed windows' device.
+	// The driver's exit handlers must not run while a background thread still
+	// uses, or destroys, the closed windows' device.
 	#[cfg(target_os = "linux")]
-	stencil_platform::before_exit(stencil_ui::gfx::finish_sensing);
+	stencil_platform::before_exit(stencil_ui::gfx::finish_device_uses);
 	stencil_platform::run(platform, Launch {
 		name,
 		display,

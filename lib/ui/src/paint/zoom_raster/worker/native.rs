@@ -35,7 +35,14 @@ impl Lane {
 
 	pub(super) fn start(lane: Shared<Self>) {
 		let runner = lane.clone();
-		if let Err(error) = Builder::new("svg-raster", Qos::Background).spawn(move || runner.run()) {
+		let device_use = gfx::DeviceUse::begin();
+		let run = move || {
+			runner.run();
+			// With its viewers gone, this can be the device's last handle.
+			drop(runner);
+			drop(device_use);
+		};
+		if let Err(error) = Builder::new("svg-raster", Qos::Background).spawn(run) {
 			tracing::warn!(%error, "could not start SVG tile worker");
 			lane.fail_pending();
 		}

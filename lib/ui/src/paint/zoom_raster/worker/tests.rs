@@ -1,3 +1,5 @@
+#[cfg(native)]
+use super::{Lane, Shared, gfx};
 use super::{
 	Tile,
 	queue::{Queue, Request},
@@ -129,4 +131,23 @@ fn new_overviews_preempt_but_cannot_starve_a_visible_viewer() {
 		assert_eq!(r, Request { id, tile });
 		complete(&mut q, r);
 	}
+}
+
+/// The exit waits until the worker let go of the lane, and so of a device no
+/// one else holds.
+#[cfg(native)]
+#[test]
+fn an_exit_waits_for_the_worker_to_let_go_of_the_device() {
+	let gpu = gfx::Gpu::new().expect("GPU");
+	let lane = Lane::get(&gpu);
+	drop(gpu);
+	let held = Shared::downgrade(&lane);
+	// The worker blocks on the state until the last handle but its own drops.
+	let mut state = lane.state.lock();
+	state.running = true;
+	Lane::start(lane.clone());
+	drop(state);
+	drop(lane);
+	gfx::finish_device_uses();
+	assert_eq!(held.strong_count(), 0);
 }

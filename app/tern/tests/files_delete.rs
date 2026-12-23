@@ -187,7 +187,8 @@ fn new_folder_keeps_the_new_sessions_key_in_files() {
 	let mut folder = Folder::open("files-new-folder-key");
 	let sessions = folder.session.app().session.spaces.len();
 	let pc = cfg!(any(windows, target_os = "linux"));
-	folder.press(if pc { "ctrl+shift+F9" } else { "cmd+shift+n" });
+	// `cmd` is Ctrl there.
+	folder.press(if pc { "cmd+shift+F9" } else { "cmd+shift+n" });
 	let started = folder.session.app().session.spaces.len() - sessions;
 	assert_eq!(started, usize::from(pc));
 }

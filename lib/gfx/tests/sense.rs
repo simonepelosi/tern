@@ -203,7 +203,7 @@ fn finishing_waits_for_readbacks_under_way() {
 	drop(gpu);
 	assert_eq!(sink.pending(), 1, "the readback is under way");
 	release.send(()).unwrap();
-	stencil_gfx::finish_sensing();
+	stencil_gfx::finish_device_uses();
 	assert_eq!(sink.pending(), 0);
 }
 

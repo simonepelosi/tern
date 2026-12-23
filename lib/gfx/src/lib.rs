@@ -75,6 +75,8 @@ mod canvas;
 mod custom;
 mod damage;
 mod deferred;
+#[cfg(native)]
+mod device_use;
 #[cfg(target_os = "macos")]
 mod external;
 mod filter_graph;
@@ -117,6 +119,8 @@ pub use custom::{
 };
 pub(crate) use deferred::{DeferredGrid, deferred_grid};
 pub use deferred::{DeferredImage, DeferredRaster, deferred_id};
+#[cfg(native)]
+pub use device_use::{DeviceUse, finish_device_uses};
 #[cfg(target_os = "macos")]
 pub use external::ExternalImage;
 pub use filter_graph::{
@@ -145,8 +149,6 @@ pub use scene::{
 	VibrancyLevel,
 };
 pub use scope::ErrorScope;
-#[cfg(native)]
-pub use sense::finish_sensing;
 pub use sense::{BackdropStats, Sense, SenseSink, Sensed};
 pub use shader_patch::patch_wgsl;
 #[cfg(feature = "shader-patch")]
