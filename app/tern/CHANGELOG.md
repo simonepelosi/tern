@@ -54,6 +54,7 @@ versions (`src/changelog.rs`).
 
 ### Changed
 
+- Terminals use 25–55% less memory for scrollback history and OSC 8 hyperlinks
 - The Git toolbar shows a spinner in place of the Fetch, Pull or Push icon while it runs, keeping the commit counts visible
 - Side tabs: switch between Files, Changes and Branches & tags in one click from the Files pane's header
 - Code spans in commit messages show as chips and copy with their backticks

@@ -2,7 +2,7 @@
 //!
 //! Sealing a page ([`super::scrollback`]) hands its lines to one of
 //! [`PACKERS`] packer threads, which packs them straight from their cells
-//! ([`pack::encode_lines`]) and compresses them with LZ4 ([`Codec::Lz4`]);
+//! ([`pack::encode_live_lines`]) and compresses them with [`Codec::Live`];
 //! the page holds a [`Packed`] that waits for the bytes only when someone
 //! needs them (reading, changing or saving the page). At most [`BACKLOG`]
 //! pages wait for the packers: a page sealed while that many do packs in
@@ -53,9 +53,11 @@ use crate::cell::{Cell, Line};
 
 /// The job's answer: the compressed bytes in a recycled staging `Vec<u8>`
 /// (which [`Scrollback`] copies into its own sequential [`PageSlab`] on poll so
-/// pages from different panes or threads never pin each other's slabs) and the
-/// lines' cell buffers ([`Line::into_buffer`]).
-type Done = (Vec<u8>, Vec<Buffer>);
+/// pages from different panes or threads never pin each other's slabs), whether
+/// any cell in the page carried an OSC 8 hyperlink id (learned during encoding
+/// on the packer thread), and the lines' blanked cell buffers
+/// ([`Line::into_blank_buffer`]).
+type Done = (Vec<u8>, bool, Vec<Buffer>);
 
 /// A cell buffer and how many of its cells may not be blank.
 pub(super) type Buffer = (Vec<Cell>, usize);
@@ -64,7 +66,7 @@ pub(super) type Buffer = (Vec<Cell>, usize);
 /// Kept tight so in-flight unpacked `Line` buffers stay bounded in peak RSS
 /// (fewer 3 KiB xzone slots dirtied during bursts).
 #[cfg(native)]
-const BACKLOG: usize = 2;
+const BACKLOG: usize = 4;
 
 /// Packer threads per process: on gitlog output, one fell behind the screen
 /// and more than two cost CPU without finishing sooner.
@@ -146,7 +148,7 @@ impl PageSlab {
 	/// referencing it (`Bytes::try_into_mut`), keeping up to 2 full-sized
 	/// spare slabs ready for the next wrap without hitting the system allocator.
 	pub(super) fn recycle(&mut self, bytes: Bytes) {
-		if self.spares.len() >= 4 {
+		if self.spares.len() >= 2 {
 			return;
 		}
 		let min_recycle = self.cap_size.max(SLAB_MIN_BYTES);
@@ -158,18 +160,16 @@ impl PageSlab {
 		}
 	}
 
+	/// Retained unused slab capacity held by this scrollback: the active slab's
+	/// remaining tail plus any recycled spare slabs waiting for reuse.
+	pub(super) fn retained_bytes(&self) -> usize {
+		let spares: usize = self.spares.iter().map(BytesMut::capacity).sum();
+		self.buf.capacity() + spares
+	}
+
 	/// Releases cached spare slabs (e.g. when scrollback shrinks).
 	pub(super) fn drop_spares(&mut self) {
 		self.spares.clear();
-	}
-
-	/// Releases any unused tail of the active slab and any cached spare slabs.
-	#[cfg(feature = "bench")]
-	pub(super) fn clear(&mut self) {
-		self.buf = BytesMut::new();
-		self.spares.clear();
-		self.next_size = 0;
-		self.cap_size = 0;
 	}
 }
 
@@ -206,11 +206,15 @@ fn return_stage_buf(mut buf: Vec<u8>) {
 #[derive(Debug)]
 pub(super) struct Packed {
 	/// The compressed bytes, once known.
-	bytes:   OnceCell<Bytes>,
+	bytes:     OnceCell<Bytes>,
 	/// In-flight job or uncollected spares; `None` once settled.
-	pending: Option<Box<Pending>>,
+	pending:   Option<Box<Pending>>,
 	/// How `bytes` are compressed.
-	codec:   Codec,
+	codec:     Codec,
+	/// Whether any cell in this page may carry an OSC 8 hyperlink id.
+	/// Defaults to `true` while packing or restored from a snapshot (which does
+	/// not store this bit), and tightens to the exact answer once packed/polled.
+	has_links: bool,
 }
 
 /// A page handed to a packer thread or carrying uncollected in-place spares.
@@ -231,7 +235,7 @@ impl Packed {
 	/// Bytes compressed with `codec` already (a restored page), placed in
 	/// `slab`.
 	pub(super) fn new_in(bytes: &[u8], codec: Codec, slab: &mut PageSlab) -> Self {
-		Self { bytes: OnceCell::from(slab.alloc(bytes)), pending: None, codec }
+		Self { bytes: OnceCell::from(slab.alloc(bytes)), pending: None, codec, has_links: true }
 	}
 
 	/// `lines`, packed by a packer thread when the backlog has room, or in place
@@ -239,9 +243,10 @@ impl Packed {
 	pub(super) fn lines_in(lines: Vec<Line>, slab: &mut PageSlab) -> Self {
 		match send(lines) {
 			Ok(pending) => Self {
-				bytes:   OnceCell::new(),
-				pending: Some(Box::new(pending)),
-				codec:   Codec::Live,
+				bytes:     OnceCell::new(),
+				pending:   Some(Box::new(pending)),
+				codec:     Codec::Live,
+				has_links: true,
 			},
 			Err(lines) => Self::here_in(lines, slab),
 		}
@@ -250,26 +255,32 @@ impl Packed {
 	/// `lines`, packed on this thread into `slab`; [`Packed::poll`] hands their
 	/// cell buffers back.
 	pub(super) fn here_in(lines: Vec<Line>, slab: &mut PageSlab) -> Self {
-		let bytes = compress_here_in(&lines, slab);
+		let (bytes, has_links) = compress_here_in(&lines, slab);
 		let spares = lines.into_iter().map(Line::into_buffer).collect();
 		Self {
-			bytes:   OnceCell::from(bytes),
+			bytes: OnceCell::from(bytes),
 			pending: Some(Box::new(Pending { answer: None, lines: None, spares })),
-			codec:   Codec::Live,
+			codec: Codec::Live,
+			has_links,
 		}
 	}
 
 	/// `lines`, packed on this thread into `slab` without retaining spares.
 	pub(super) fn here_discard_spares_in(lines: Vec<Line>, slab: &mut PageSlab) -> Self {
-		let bytes = compress_here_in(&lines, slab);
-		Self { bytes: OnceCell::from(bytes), pending: None, codec: Codec::Live }
+		let (bytes, has_links) = compress_here_in(&lines, slab);
+		Self { bytes: OnceCell::from(bytes), pending: None, codec: Codec::Live, has_links }
 	}
 
 	/// `lines`, packed on this thread into its own exact `Bytes` without
 	/// retaining spares (for callers without a [`PageSlab`], e.g. `elide.rs`).
 	pub(super) fn here_discard_spares(lines: Vec<Line>) -> Self {
-		let bytes = compress_standalone(&lines);
-		Self { bytes: OnceCell::from(bytes), pending: None, codec: Codec::Live }
+		let (bytes, has_links) = compress_standalone(&lines);
+		Self { bytes: OnceCell::from(bytes), pending: None, codec: Codec::Live, has_links }
+	}
+
+	/// Whether any cell in this page may carry an OSC 8 hyperlink id.
+	pub(super) const fn may_have_links(&self) -> bool {
+		self.has_links
 	}
 
 	/// How many compressed bytes the page takes; `None` while its job still
@@ -290,7 +301,7 @@ impl Packed {
 	///
 	/// # Errors
 	/// When the bytes do not decompress (a corrupt snapshot page).
-	#[cfg(any(test, feature = "bench"))]
+	#[cfg(feature = "bench")]
 	pub(super) fn raw(&self) -> Result<Vec<u8>, Corrupt> {
 		self.codec.decompress(self.bytes())
 	}
@@ -315,8 +326,6 @@ impl Packed {
 				let lines = self.decode_lines().expect("live pages decode");
 				pack::pack_lines(&lines)
 			},
-			#[cfg(test)]
-			Codec::Lz4 => Codec::Deflate.compress(&self.raw().expect("live pages decompress")),
 		}
 	}
 
@@ -335,15 +344,18 @@ impl Packed {
 			if let Some(slot) = &pending.lines
 				&& let Some(lines) = slot.lock().take()
 			{
-				return compress_standalone(&lines);
+				return compress_standalone(&lines).0;
 			}
-			let (buf, _) = pending
+			let (buf, ..) = pending
 				.answer
 				.as_ref()
 				.expect("scrollback packer disconnected")
 				.recv()
 				.expect("scrollback packer disconnected");
-			Bytes::from(buf)
+			let bytes = Bytes::copy_from_slice(&buf);
+			#[cfg(native)]
+			return_stage_buf(buf);
+			bytes
 		})
 	}
 
@@ -376,7 +388,7 @@ impl Packed {
 			.answer
 			.as_ref()
 			.expect("scrollback packer disconnected");
-		let (buf, spares) = match answer.try_recv() {
+		let (buf, has_links, spares) = match answer.try_recv() {
 			Ok(packed) => packed,
 			Err(flume::TryRecvError::Empty) => return None,
 			Err(flume::TryRecvError::Disconnected) => {
@@ -384,6 +396,7 @@ impl Packed {
 			},
 		};
 		self.pending = None;
+		self.has_links = has_links;
 		let bytes = slab.alloc(&buf);
 		#[cfg(native)]
 		return_stage_buf(buf);
@@ -415,14 +428,17 @@ impl Packed {
 		if let Some(slot) = &pending.lines
 			&& let Some(lines) = slot.lock().take()
 		{
-			let _ = self.bytes.set(compress_here_in(&lines, slab));
+			let (bytes, has_links) = compress_here_in(&lines, slab);
+			self.has_links = has_links;
+			let _ = self.bytes.set(bytes);
 			return lines.into_iter().map(Line::into_buffer).collect();
 		}
-		let (buf, spares) = pending
+		let (buf, has_links, spares) = pending
 			.answer
 			.expect("scrollback packer disconnected")
 			.recv()
 			.expect("scrollback packer disconnected");
+		self.has_links = has_links;
 		let bytes = slab.alloc(&buf);
 		#[cfg(native)]
 		return_stage_buf(buf);
@@ -434,9 +450,10 @@ impl Packed {
 impl Clone for Packed {
 	fn clone(&self) -> Self {
 		Self {
-			bytes:   OnceCell::from(self.shared_bytes().clone()),
-			pending: None,
-			codec:   self.codec,
+			bytes:     OnceCell::from(self.shared_bytes().clone()),
+			pending:   None,
+			codec:     self.codec,
+			has_links: self.has_links,
 		}
 	}
 }
@@ -449,11 +466,11 @@ thread_local! {
 }
 
 /// `lines` packed in the compact live format and placed into `slab`.
-fn compress_here_in(lines: &[Line], slab: &mut PageSlab) -> Bytes {
+fn compress_here_in(lines: &[Line], slab: &mut PageSlab) -> (Bytes, bool) {
 	let _span = tracing::trace_span!("scrollback_pack", lines = lines.len()).entered();
 	LOCAL_RAW.with_borrow_mut(|raw| {
 		raw.0.clear();
-		pack::encode_live_lines(raw, lines);
+		let has_links = pack::encode_live_lines(raw, lines);
 		let bytes = LOCAL_COMP.with_borrow_mut(|(comp, scratch)| {
 			pack::compress_live_into(&raw.0, comp, scratch);
 			let bytes = slab.alloc(comp);
@@ -471,17 +488,17 @@ fn compress_here_in(lines: &[Line], slab: &mut PageSlab) -> Bytes {
 			raw.0.clear();
 			raw.0.shrink_to_fit();
 		}
-		bytes
+		(bytes, has_links)
 	})
 }
 
 /// `lines` packed in the compact live format into an exact standalone
 /// [`Bytes`].
-fn compress_standalone(lines: &[Line]) -> Bytes {
+fn compress_standalone(lines: &[Line]) -> (Bytes, bool) {
 	let _span = tracing::trace_span!("scrollback_pack", lines = lines.len()).entered();
 	LOCAL_RAW.with_borrow_mut(|raw| {
 		raw.0.clear();
-		pack::encode_live_lines(raw, lines);
+		let has_links = pack::encode_live_lines(raw, lines);
 		let mut out = Vec::new();
 		LOCAL_COMP.with_borrow_mut(|(_, scratch)| {
 			pack::compress_live_into(&raw.0, &mut out, scratch);
@@ -495,7 +512,7 @@ fn compress_standalone(lines: &[Line]) -> Bytes {
 			raw.0.clear();
 			raw.0.shrink_to_fit();
 		}
-		Bytes::from(out)
+		(Bytes::from(out), has_links)
 	})
 }
 
@@ -532,9 +549,9 @@ impl Job {
 			return;
 		};
 		let _span = tracing::trace_span!("scrollback_pack", lines = lines.len()).entered();
-		let buf = RAW.with_borrow_mut(|(raw, scratch)| {
+		let (buf, has_links) = RAW.with_borrow_mut(|(raw, scratch)| {
 			raw.0.clear();
-			pack::encode_live_lines(raw, &lines);
+			let has_links = pack::encode_live_lines(raw, &lines);
 			let mut stage = take_stage_buf();
 			pack::compress_live_into(&raw.0, &mut stage, scratch);
 			if raw.0.capacity() > 64 * 1024 {
@@ -545,11 +562,11 @@ impl Job {
 				scratch.clear();
 				scratch.shrink_to_fit();
 			}
-			stage
+			(stage, has_links)
 		});
 		let spares = lines.into_iter().map(Line::into_blank_buffer).collect();
 		// The page may be gone already; then nobody waits.
-		if let Err(flume::SendError((buf, _))) = answer.send((buf, spares)) {
+		if let Err(flume::SendError((buf, ..))) = answer.send((buf, has_links, spares)) {
 			return_stage_buf(buf);
 		}
 		drop(answer);
@@ -680,13 +697,14 @@ mod tests {
 	/// A page whose job took its lines and answers through `answer`.
 	fn taken(answer: Receiver<Done>) -> Packed {
 		Packed {
-			bytes:   OnceCell::new(),
-			pending: Some(Box::new(Pending {
+			bytes:     OnceCell::new(),
+			pending:   Some(Box::new(Pending {
 				answer: Some(answer),
 				lines:  Some(Arc::new(Mutex::new(None))),
 				spares: Vec::new(),
 			})),
-			codec:   Codec::Lz4,
+			codec:     Codec::Live,
+			has_links: true,
 		}
 	}
 
@@ -698,15 +716,15 @@ mod tests {
 		assert!(packed.poll(&mut slab).is_none());
 		let lines = vec![Line::blank(2, Color::Indexed(4))];
 		let mut raw = Writer::default();
-		pack::encode_lines(&mut raw, &lines);
-		let bytes = Codec::Lz4.compress(&raw.0).into_vec();
+		pack::encode_live_lines(&mut raw, &lines);
+		let bytes = Codec::Live.compress(&raw.0).into_vec();
 		answer
-			.send((bytes.clone(), Vec::new()))
+			.send((bytes.clone(), false, Vec::new()))
 			.expect("receiver alive");
 		drop(answer);
 		assert_eq!(packed.bytes(), bytes.as_slice());
 		assert_eq!(packed.poll(&mut slab), Some(Vec::new()));
-		assert_eq!(pack::decode_lines(&packed.raw().expect("valid")).expect("valid"), lines);
+		assert_eq!(packed.decode_lines().expect("valid"), lines);
 		assert_eq!(pack::unpack_lines(&packed.deflated()).expect("valid"), lines);
 
 		for read_bytes in [true, false] {
@@ -738,13 +756,14 @@ mod tests {
 		let (answer, receiver) = flume::bounded(1);
 		let unstarted = Arc::new(Mutex::new(Some(lines.clone())));
 		let mut packed = Packed {
-			bytes:   OnceCell::new(),
-			pending: Some(Box::new(Pending {
+			bytes:     OnceCell::new(),
+			pending:   Some(Box::new(Pending {
 				answer: Some(receiver),
 				lines:  Some(unstarted),
 				spares: Vec::new(),
 			})),
-			codec:   Codec::Live,
+			codec:     Codec::Live,
+			has_links: true,
 		};
 		assert!(packed.poll(&mut slab).is_none(), "the job has not answered");
 		assert_eq!(packed.decode_lines().expect("valid"), lines);

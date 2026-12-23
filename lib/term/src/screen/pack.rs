@@ -11,9 +11,13 @@
 //! [`Cell`]'s 24 in memory; other cells are stored one by one. Integers are
 //! LEB128 varints.
 //!
-//! Live scrollback pages compress these bytes with LZ4 (fast enough to keep
-//! up with the screen); snapshots store them deflated ([`Codec`]), the
-//! format they always had.
+//! Snapshots store lines with [`encode_lines`] and deflate
+//! ([`Codec::Deflate`]), the cross-build wire format. Process-local live
+//! scrollback pages use the tighter [`encode_live_lines`] layout (carried delta
+//! pens/links, merged wide+spacer UTF-8 runs with inline extras, fast
+//! single-line/short ASCII) compressed by [`Codec::Live`], choosing the
+//! smallest of LZ4, canonical 11-bit Huffman, UTF-8 codepoint bitpacking, or
+//! raw storage.
 //!
 //! The exit status a prompt bar keeps once its command finished
 //! ([`RowBar::status`]) is not in the packed lines, so every build reads
@@ -127,8 +131,10 @@ impl Writer {
 		self.color(pen.underline_color);
 	}
 
-	/// A line (see the module docs).
-	fn line(&mut self, line: &Line) {
+	/// Writes the shared line header (flags, optional surface id, optional
+	/// prompt bar JSON, and cell count), combining `extra_flags` into the flag
+	/// byte.
+	fn line_header(&mut self, line: &Line, extra_flags: u8) {
 		let prompt = match line.prompt {
 			Prompt::None => 0,
 			Prompt::Start => 1,
@@ -146,7 +152,7 @@ impl Writer {
 			Some(BarState::Past) => LINE_BAR,
 			Some(BarState::Collapsed) => LINE_BAR | LINE_COLLAPSED,
 		};
-		self.u8(u8::from(line.wrapped) | (prompt << 1) | anchor | bar);
+		self.u8(u8::from(line.wrapped) | (prompt << 1) | anchor | bar | extra_flags);
 		if let Some(surface) = line.surface {
 			self.uint(u64::from(surface.get()));
 		}
@@ -154,6 +160,35 @@ impl Writer {
 			self.str(bar.bar.json());
 		}
 		self.size(line.cells().len());
+	}
+
+	/// Writes one non-plain cell record (shared by snapshot and live encoders).
+	fn cell_record(&mut self, line: &Line, cell: Cell) {
+		if let Some(tab) = cell.output_tab() {
+			self.u8(3);
+			self.uint(u64::from(tab.code()));
+			return;
+		}
+		let width = match cell.width() {
+			Width::Narrow => 0,
+			Width::Wide => 1,
+			Width::Spacer => 2,
+		};
+		let extra = line.extra_of(cell);
+		let block = cell.multicell();
+		self.u8(width | (u8::from(extra.is_some()) << 2) | (u8::from(block.is_some()) << 3));
+		self.uint(u64::from(u32::from(cell.ch())));
+		if let Some(extra) = extra {
+			self.str(extra);
+		}
+		if let Some(block) = block {
+			self.uint(u64::from(block.bits()));
+		}
+	}
+
+	/// A line (see the module docs).
+	fn line(&mut self, line: &Line) {
+		self.line_header(line, 0);
 		let mut style = Style::DEFAULT;
 		let mut rest = line.cells();
 		while let Some(&first) = rest.first() {
@@ -194,29 +229,52 @@ impl Writer {
 				continue;
 			}
 			for &cell in segment {
-				if let Some(tab) = cell.output_tab() {
-					self.u8(3);
-					self.uint(u64::from(tab.code()));
-					continue;
-				}
-				let width = match cell.width() {
-					Width::Narrow => 0,
-					Width::Wide => 1,
-					Width::Spacer => 2,
-				};
-				let extra = line.extra_of(cell);
-				let block = cell.multicell();
-				self.u8(width | (u8::from(extra.is_some()) << 2) | (u8::from(block.is_some()) << 3));
-				self.uint(u64::from(u32::from(cell.ch())));
-				if let Some(extra) = extra {
-					self.str(extra);
-				}
-				if let Some(block) = block {
-					self.uint(u64::from(block.bits()));
-				}
+				self.cell_record(line, cell);
 			}
 		}
 	}
+}
+
+/// Decoded line header fields shared by snapshot and live decoders.
+struct LineHeader {
+	flags:   u8,
+	prompt:  Prompt,
+	surface: Option<SurfaceId>,
+	bar:     Option<RowBar>,
+	count:   usize,
+}
+
+impl LineHeader {
+	fn apply(self, line: &mut Line) {
+		line.wrapped = self.flags & 1 != 0;
+		line.prompt = self.prompt;
+		line.surface = self.surface;
+		line.bar = self.bar;
+	}
+}
+
+/// Verifies that every output-tab head in `line` is followed by its matching
+/// contiguous tails and no orphan tail exists.
+fn validate_output_tabs(line: &Line) -> Result<(), Corrupt> {
+	let mut cells = line.cells();
+	while let Some((cell, rest)) = cells.split_first() {
+		match cell.output_tab() {
+			None => cells = rest,
+			Some(OutputTab::Tail(_)) => return Err(Corrupt),
+			Some(OutputTab::Head(len)) => {
+				let (tails, next) = rest.split_at_checked(usize::from(len) - 1).ok_or(Corrupt)?;
+				if !tails
+					.iter()
+					.enumerate()
+					.all(|(i, cell)| cell.output_tab() == Some(OutputTab::Tail((i + 1) as u16)))
+				{
+					return Err(Corrupt);
+				}
+				cells = next;
+			},
+		}
+	}
+	Ok(())
 }
 
 /// Packed lines being read ([`decode_lines`]), and the previous build's
@@ -335,8 +393,9 @@ impl<'a> Reader<'a> {
 		})
 	}
 
-	/// A line.
-	pub(crate) fn line(&mut self) -> Result<Line, Corrupt> {
+	/// Reads the shared line header (flags, optional surface id, optional prompt
+	/// bar JSON, and cell count).
+	fn line_header(&mut self) -> Result<LineHeader, Corrupt> {
 		let flags = self.u8()?;
 		let prompt = match (flags >> 1) & 0b11 {
 			0 => Prompt::None,
@@ -362,6 +421,53 @@ impl<'a> Reader<'a> {
 			Some(RowBar::new(Arc::new(PromptBar::restore(self.str()?).ok_or(Corrupt)?), state))
 		};
 		let count = self.size()?;
+		Ok(LineHeader { flags, prompt, surface, bar, count })
+	}
+
+	/// Reads one non-plain cell record into `line`, setting `has_tabs` when an
+	/// output tab is decoded (shared by snapshot and live decoders).
+	fn cell_record(
+		&mut self,
+		line: &mut Line,
+		base: Cell,
+		has_tabs: &mut bool,
+	) -> Result<(), Corrupt> {
+		let tag = self.u8()?;
+		if tag == 3 {
+			let mut cell = base;
+			cell.set_output_tab(OutputTab::decode(self.u32()?).ok_or(Corrupt)?);
+			line.cells_mut().push(cell);
+			*has_tabs = true;
+			return Ok(());
+		}
+		let width = match tag & 0b11 {
+			0 => Width::Narrow,
+			1 => Width::Wide,
+			2 => Width::Spacer,
+			_ => return Err(Corrupt),
+		};
+		let mut cell = base;
+		cell.set_ch(char::from_u32(self.u32()?).ok_or(Corrupt)?);
+		cell.set_width(width);
+		let extra = if tag & 0b100 != 0 {
+			Some(self.str()?)
+		} else {
+			None
+		};
+		if tag & 0b1000 != 0 {
+			cell.set_multicell(Multicell::from_bits(self.u32()?));
+		}
+		line.cells_mut().push(cell);
+		if extra.is_some() {
+			line.set_extra(line.cells().len() - 1, extra);
+		}
+		Ok(())
+	}
+
+	/// A line.
+	pub(crate) fn line(&mut self) -> Result<Line, Corrupt> {
+		let header = self.line_header()?;
+		let count = header.count;
 		let mut line = Line::from_cells(Vec::with_capacity(count.min(self.buf.len())));
 		let mut has_tabs = false;
 		let mut style = Style::DEFAULT;
@@ -401,62 +507,13 @@ impl<'a> Reader<'a> {
 				continue;
 			}
 			for _ in 0..len {
-				let tag = self.u8()?;
-				if tag == 3 {
-					let mut cell = base;
-					cell.set_output_tab(OutputTab::decode(self.u32()?).ok_or(Corrupt)?);
-					line.cells_mut().push(cell);
-					has_tabs = true;
-					continue;
-				}
-				let width = match tag & 0b11 {
-					0 => Width::Narrow,
-					1 => Width::Wide,
-					2 => Width::Spacer,
-					_ => return Err(Corrupt),
-				};
-				let mut cell = base;
-				cell.set_ch(char::from_u32(self.u32()?).ok_or(Corrupt)?);
-				cell.set_width(width);
-				let extra = if tag & 0b100 != 0 {
-					Some(self.str()?)
-				} else {
-					None
-				};
-				if tag & 0b1000 != 0 {
-					cell.set_multicell(Multicell::from_bits(self.u32()?));
-				}
-				line.cells_mut().push(cell);
-				if extra.is_some() {
-					line.set_extra(line.cells().len() - 1, extra);
-				}
+				self.cell_record(&mut line, base, &mut has_tabs)?;
 			}
 		}
 		if has_tabs {
-			// A restored tail must point to a complete head in this row.
-			let mut cells = line.cells();
-			while let Some((cell, rest)) = cells.split_first() {
-				match cell.output_tab() {
-					None => cells = rest,
-					Some(OutputTab::Tail(_)) => return Err(Corrupt),
-					Some(OutputTab::Head(len)) => {
-						let (tails, next) = rest.split_at_checked(usize::from(len) - 1).ok_or(Corrupt)?;
-						if !tails
-							.iter()
-							.enumerate()
-							.all(|(i, cell)| cell.output_tab() == Some(OutputTab::Tail((i + 1) as u16)))
-						{
-							return Err(Corrupt);
-						}
-						cells = next;
-					},
-				}
-			}
+			validate_output_tabs(&line)?;
 		}
-		line.wrapped = flags & 1 != 0;
-		line.prompt = prompt;
-		line.surface = surface;
-		line.bar = bar;
+		header.apply(&mut line);
 		Ok(line)
 	}
 }
@@ -605,64 +662,110 @@ fn live_text_step(cells: &[Cell], i: usize) -> Option<usize> {
 /// Packs `lines` in the compact live scrollback format (persisting pen across
 /// lines with delta encoding, merging wide+spacer and inline extras into UTF-8
 /// text segments, and omitting redundant lengths for ASCII segments).
-pub(crate) fn encode_live_lines<'a>(w: &mut Writer, lines: impl IntoIterator<Item = &'a Line>) {
+///
+/// Returns `true` if any cell in `lines` carried a non-zero OSC 8 hyperlink id.
+pub(crate) fn encode_live_lines<'a>(
+	w: &mut Writer,
+	lines: impl IntoIterator<Item = &'a Line>,
+) -> bool {
 	let mut style = Style::DEFAULT;
 	let mut pen = Pen::default();
 	let mut last_link = 0u32;
-	let mut text_scratch = Vec::<u8>::new();
+	let mut has_links = false;
+	let mut text_scratch = Writer::default();
 	for line in lines {
-		let prompt = match line.prompt {
-			Prompt::None => 0,
-			Prompt::Start => 1,
-			Prompt::Secondary => 2,
-			Prompt::Output => 3,
-		};
-		let anchor = if line.surface.is_some() {
-			LINE_SURFACE
-		} else {
-			0
-		};
-		let bar = match line.bar.as_ref().map(|bar| bar.state) {
-			None => 0,
-			Some(BarState::Live) => LINE_BAR | LINE_LIVE,
-			Some(BarState::Past) => LINE_BAR,
-			Some(BarState::Collapsed) => LINE_BAR | LINE_COLLAPSED,
-		};
-		let base_flags = u8::from(line.wrapped) | (prompt << 1) | anchor | bar;
 		let cells = line.cells();
-		// Fast path: whole line is a single plain-ASCII run with carried style,
-		// no hyperlink, and no mark — saves 2 bytes per line on ASCII/log/code.
+		// Single-pass fast path: whole line is one plain-ASCII run with carried
+		// style, no hyperlink, and no mark — saves 2 bytes/line on ASCII/logs.
 		if let Some(&first) = cells.first()
 			&& first.style() == style
 			&& first.link() == 0
 			&& first.mark() == 0
-			&& styled_run_len(cells) == cells.len()
-			&& ascii_prefix(cells) == cells.len()
+			&& ascii_segment(cells) == Some(cells.len())
 		{
-			w.u8(base_flags | LIVE_LINE_FAST_ASCII);
-			if let Some(surface) = line.surface {
-				w.uint(u64::from(surface.get()));
-			}
-			if let Some(bar) = &line.bar {
-				w.str(bar.bar.json());
-			}
-			w.size(cells.len());
+			w.line_header(line, LIVE_LINE_FAST_ASCII);
 			push_utf8(cells, cells.len(), &mut w.0);
 			continue;
 		}
-		w.u8(base_flags);
-		if let Some(surface) = line.surface {
-			w.uint(u64::from(surface.get()));
-		}
-		if let Some(bar) = &line.bar {
-			w.str(bar.bar.json());
-		}
-		w.size(cells.len());
+		w.line_header(line, 0);
 		let mut rest = cells;
 		while let Some(&first) = rest.first() {
+			// Single-pass ASCII fast path inside styled lines (avoids scanning
+			// `styled_run_len` + `ascii_prefix` twice on styled ASCII runs).
+			if let Some(asc_len) = ascii_segment(rest) {
+				let (seg, tail) = rest.split_at(asc_len);
+				rest = tail;
+				let new_style = first.style();
+				let seg_link = first.link();
+				if seg_link != 0 {
+					has_links = true;
+				}
+				if seg_link == 0 && first.mark() == 0 && seg.len() <= usize::from(LIVE_SHORT_LEN_MASK) {
+					let mut h = LIVE_SEG_SHORT_ASCII | (seg.len() as u8);
+					if new_style == style {
+						w.u8(h);
+					} else if new_style == Style::DEFAULT {
+						h |= LIVE_SHORT_PEN_RESET;
+						w.u8(h);
+						style = Style::DEFAULT;
+						pen = Pen::default();
+					} else {
+						h |= LIVE_SHORT_PEN_DELTA;
+						w.u8(h);
+						let next_pen = new_style.pen();
+						encode_pen_delta(&pen, &next_pen, &mut w.0);
+						style = new_style;
+						pen = next_pen;
+					}
+					push_utf8(seg, seg.len(), &mut w.0);
+					continue;
+				}
+				let mut flags = LIVE_SEG_ASCII;
+				if new_style != style {
+					if new_style == Style::DEFAULT {
+						flags |= LIVE_PEN_RESET;
+					} else {
+						flags |= LIVE_PEN_DELTA;
+					}
+				}
+				if seg_link != 0 {
+					flags |= LIVE_LINK;
+				}
+				if first.mark() != 0 {
+					flags |= LIVE_MARK;
+				}
+				w.u8(flags);
+				if new_style != style {
+					if new_style == Style::DEFAULT {
+						style = Style::DEFAULT;
+						pen = Pen::default();
+					} else {
+						let next_pen = new_style.pen();
+						encode_pen_delta(&pen, &next_pen, &mut w.0);
+						style = new_style;
+						pen = next_pen;
+					}
+				}
+				if seg_link != 0 {
+					let d = i64::from(seg_link) - i64::from(last_link);
+					let zz = ((d << 1) ^ (d >> 63)) as u64;
+					w.uint(zz);
+					last_link = seg_link;
+				}
+				if first.mark() != 0 {
+					w.u8(first.mark());
+				}
+				w.size(seg.len());
+				push_utf8(seg, seg.len(), &mut w.0);
+				continue;
+			}
+
 			let run_len = styled_run_len(rest);
 			let (run, tail) = rest.split_at(run_len);
 			rest = tail;
+			if first.link() != 0 {
+				has_links = true;
+			}
 
 			// Emit sub-segments within this uniform-(style, link, mark) run.
 			let mut pos = 0;
@@ -762,62 +865,34 @@ pub(crate) fn encode_live_lines<'a>(w: &mut Writer, lines: impl IntoIterator<Ite
 						push_utf8(seg, seg.len(), &mut w.0);
 					},
 					LIVE_SEG_TEXT => {
-						text_scratch.clear();
+						text_scratch.0.clear();
 						let mut buf = [0u8; char::MAX_LEN_UTF8];
 						let mut k = 0;
 						while k < seg.len() {
 							let cell = seg[k];
 							let step = if cell.width() == Width::Wide { 2 } else { 1 };
 							let ch = cell.ch();
-							text_scratch.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+							text_scratch
+								.0
+								.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
 							if let Some(extra) = line.extra_of(cell) {
 								let elen = extra.len();
 								if (1..=10).contains(&elen) {
-									text_scratch.push(LIVE_EXTRA_SHORT_MIN + (elen as u8 - 1));
+									text_scratch.u8(LIVE_EXTRA_SHORT_MIN + (elen as u8 - 1));
+									text_scratch.0.extend_from_slice(extra.as_bytes());
 								} else {
-									text_scratch.push(LIVE_EXTRA_LONG);
-									let mut v = elen as u64;
-									loop {
-										let low = (v & 0x7f) as u8;
-										v >>= 7;
-										if v == 0 {
-											text_scratch.push(low);
-											break;
-										}
-										text_scratch.push(low | 0x80);
-									}
+									text_scratch.u8(LIVE_EXTRA_LONG);
+									text_scratch.str(extra);
 								}
-								text_scratch.extend_from_slice(extra.as_bytes());
 							}
 							k += step;
 						}
-						w.bytes(&text_scratch);
+						w.bytes(&text_scratch.0);
 					},
 					_ => {
 						w.size(seg.len());
 						for &cell in seg {
-							if let Some(tab) = cell.output_tab() {
-								w.u8(3);
-								w.uint(u64::from(tab.code()));
-								continue;
-							}
-							let width = match cell.width() {
-								Width::Narrow => 0,
-								Width::Wide => 1,
-								Width::Spacer => 2,
-							};
-							let extra = line.extra_of(cell);
-							let block = cell.multicell();
-							w.u8(
-								width | (u8::from(extra.is_some()) << 2) | (u8::from(block.is_some()) << 3),
-							);
-							w.uint(u64::from(u32::from(cell.ch())));
-							if let Some(extra) = extra {
-								w.str(extra);
-							}
-							if let Some(block) = block {
-								w.uint(u64::from(block.bits()));
-							}
+							w.cell_record(line, cell);
 						}
 					},
 				}
@@ -825,6 +900,7 @@ pub(crate) fn encode_live_lines<'a>(w: &mut Writer, lines: impl IntoIterator<Ite
 			}
 		}
 	}
+	has_links
 }
 
 /// Decodes lines encoded with [`encode_live_lines`].
@@ -835,32 +911,9 @@ pub(crate) fn decode_live_lines(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
 	let mut pen = Pen::default();
 	let mut last_link = 0u32;
 	while !r.done() {
-		let flags = r.u8()?;
-		let prompt = match (flags >> 1) & 0b11 {
-			0 => Prompt::None,
-			1 => Prompt::Start,
-			2 => Prompt::Secondary,
-			_ => Prompt::Output,
-		};
-		let surface = if flags & LINE_SURFACE == 0 {
-			None
-		} else {
-			Some(SurfaceId::new(r.u32()?).ok_or(Corrupt)?)
-		};
-		let bar = if flags & LINE_BAR == 0 {
-			None
-		} else {
-			let state = if flags & LINE_LIVE != 0 {
-				BarState::Live
-			} else if flags & LINE_COLLAPSED != 0 {
-				BarState::Collapsed
-			} else {
-				BarState::Past
-			};
-			Some(RowBar::new(Arc::new(PromptBar::restore(r.str()?).ok_or(Corrupt)?), state))
-		};
-		let count = r.size()?;
-		if flags & LIVE_LINE_FAST_ASCII != 0 {
+		let header = r.line_header()?;
+		let count = header.count;
+		if header.flags & LIVE_LINE_FAST_ASCII != 0 {
 			let bytes = r.take(count)?;
 			let base = Cell::text('\0', style, 0);
 			let mut cells = Vec::with_capacity(count);
@@ -870,10 +923,7 @@ pub(crate) fn decode_live_lines(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
 				cell
 			}));
 			let mut line = Line::from_cells(cells);
-			line.wrapped = flags & 1 != 0;
-			line.prompt = prompt;
-			line.surface = surface;
-			line.bar = bar;
+			header.apply(&mut line);
 			lines.push(line);
 			continue;
 		}
@@ -995,64 +1045,16 @@ pub(crate) fn decode_live_lines(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
 						return Err(Corrupt);
 					}
 					for _ in 0..len {
-						let tag = r.u8()?;
-						if tag == 3 {
-							let mut cell = base;
-							cell.set_output_tab(OutputTab::decode(r.u32()?).ok_or(Corrupt)?);
-							line.cells_mut().push(cell);
-							has_tabs = true;
-							continue;
-						}
-						let width = match tag & 0b11 {
-							0 => Width::Narrow,
-							1 => Width::Wide,
-							2 => Width::Spacer,
-							_ => return Err(Corrupt),
-						};
-						let mut cell = base;
-						cell.set_ch(char::from_u32(r.u32()?).ok_or(Corrupt)?);
-						cell.set_width(width);
-						let extra = if tag & 0b100 != 0 {
-							Some(r.str()?)
-						} else {
-							None
-						};
-						if tag & 0b1000 != 0 {
-							cell.set_multicell(Multicell::from_bits(r.u32()?));
-						}
-						line.cells_mut().push(cell);
-						if extra.is_some() {
-							line.set_extra(line.cells().len() - 1, extra);
-						}
+						r.cell_record(&mut line, base, &mut has_tabs)?;
 					}
 				},
 				_ => return Err(Corrupt),
 			}
 		}
 		if has_tabs {
-			let mut cells = line.cells();
-			while let Some((cell, rest)) = cells.split_first() {
-				match cell.output_tab() {
-					None => cells = rest,
-					Some(OutputTab::Tail(_)) => return Err(Corrupt),
-					Some(OutputTab::Head(len)) => {
-						let (tails, next) = rest.split_at_checked(usize::from(len) - 1).ok_or(Corrupt)?;
-						if !tails
-							.iter()
-							.enumerate()
-							.all(|(i, cell)| cell.output_tab() == Some(OutputTab::Tail((i + 1) as u16)))
-						{
-							return Err(Corrupt);
-						}
-						cells = next;
-					},
-				}
-			}
+			validate_output_tabs(&line)?;
 		}
-		line.wrapped = flags & 1 != 0;
-		line.prompt = prompt;
-		line.surface = surface;
-		line.bar = bar;
+		header.apply(&mut line);
 		lines.push(line);
 	}
 	Ok(lines)
@@ -1061,32 +1063,27 @@ pub(crate) fn decode_live_lines(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
 /// How a page's packed lines are encoded and compressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Codec {
-	/// Compact live encoding compressed with LZ4 (or stored uncompressed if
-	/// LZ4 does not shrink it: high bit of raw-size prefix is 0 for LZ4, 1
-	/// for stored raw bytes).
+	/// Compact process-local live encoding (`encode_live_lines`) prefixed with a
+	/// 4-byte raw-length header whose top 2 bits ([`LIVE_MODE_MASK`]) select one
+	/// of four storage modes: [`LIVE_MODE_LZ4`], [`LIVE_MODE_HUFF`],
+	/// [`LIVE_MODE_UTF8BP`], or [`LIVE_MODE_RAW`].
 	Live,
-	/// Snapshot encoding (`encode_lines`) compressed with LZ4.
-	#[cfg(test)]
-	Lz4,
 	/// Snapshot encoding (`encode_lines`) compressed with zlib deflate:
 	/// snapshots, and the pages restored from them.
 	Deflate,
 }
 
-/// Mode bits in the top 3 bits of [`Codec::Live`]'s 4-byte raw-length header
-/// (raw page length is always well under 512 MiB):
-/// - `000`: LZ4 block (`lz4_flex`)
-/// - `001`: Canonical 11-bit Huffman (`raw -> huff`)
-/// - `010`: UTF-8 codepoint bitpack (`raw -> utf8bp`)
-/// - `011`: Stored raw bytes (when nothing shrinks)
-/// - `100`: LZ4 block followed by canonical 11-bit Huffman (`raw -> lz4 ->
-///   huff`)
-pub(super) const LIVE_MODE_MASK: u32 = 0b111 << 29;
-pub(super) const LIVE_MODE_LZ4: u32 = 0b000 << 29;
-pub(super) const LIVE_MODE_HUFF: u32 = 0b001 << 29;
-pub(super) const LIVE_MODE_UTF8BP: u32 = 0b010 << 29;
-pub(super) const LIVE_MODE_RAW: u32 = 0b011 << 29;
-pub(super) const LIVE_MODE_LZ4_HUFF: u32 = 0b100 << 29;
+/// Mode bits in the top 2 bits of [`Codec::Live`]'s 4-byte raw-length header
+/// (raw page length is always well under 1 GiB):
+/// - `00`: LZ4 block (`lz4_flex`)
+/// - `01`: Canonical 11-bit Huffman (`raw -> huff`)
+/// - `10`: UTF-8 codepoint bitpack (`raw -> utf8bp`)
+/// - `11`: Stored raw bytes (when nothing shrinks)
+pub(super) const LIVE_MODE_MASK: u32 = 0b11 << 30;
+pub(super) const LIVE_MODE_LZ4: u32 = 0b00 << 30;
+pub(super) const LIVE_MODE_HUFF: u32 = 0b01 << 30;
+pub(super) const LIVE_MODE_UTF8BP: u32 = 0b10 << 30;
+pub(super) const LIVE_MODE_RAW: u32 = 0b11 << 30;
 
 /// Maximum Huffman code length (bits); guarantees an O(1) 2048-entry decode
 /// table (`4 KiB`, fits in L1 cache) and fast length-limited canonical trees.
@@ -1536,35 +1533,20 @@ fn utf8bp_min_bytes(raw_len: usize, counts: &[u32; 256]) -> usize {
 
 /// Compresses `raw` for [`Codec::Live`] into `dst` (reusing `scratch` so zero
 /// temporary heap allocations occur per page), picking the smallest among LZ4,
-/// LZ4+Huffman, UTF-8 codepoint bitpack, Huffman, or raw.
+/// UTF-8 codepoint bitpack, Huffman, or raw.
 pub(super) fn compress_live_into(raw: &[u8], dst: &mut Vec<u8>, scratch: &mut Vec<u8>) {
 	let max_lz4 = lz4_flex::block::get_maximum_output_size(raw.len());
 	dst.resize(4 + max_lz4, 0);
 	let lz4_len = lz4_flex::block::compress_into(raw, &mut dst[4..]).ok();
 	let lz4_best = lz4_len.filter(|&n| n < raw.len());
 
-	// Fast path: LZ4 compressed strongly (<= 75% of raw, e.g.
-	// gitlog/logseq/repeat). Check exact Huffman byte size on the LZ4 stream
-	// before encoding; only adopt LZ4+Huffman when it trims at least 6% off bare
-	// LZ4.
+	// Fast path: LZ4 already compressed strongly (<= 75% of raw, e.g.
+	// gitlog/logseq/repeat). Keep bare LZ4 so fast log streams pay zero
+	// second-stage Huffman CPU overhead; only fall through to Huffman/UTF8BP
+	// on high-entropy pages where LZ4 could not shrink well.
 	if let Some(n) = lz4_best
 		&& n * 4 <= raw.len() * 3
 	{
-		if n > 512 {
-			let lz4_counts = count_bytes(&dst[4..4 + n]);
-			let budget = n.saturating_sub(n / 16).saturating_sub(4);
-			if let Some(plan) = HuffPlan::build(&lz4_counts)
-				&& plan.total_bytes < budget
-			{
-				scratch.clear();
-				scratch.reserve(8 + plan.total_bytes);
-				scratch.extend_from_slice(&((raw.len() as u32) | LIVE_MODE_LZ4_HUFF).to_le_bytes());
-				scratch.extend_from_slice(&(n as u32).to_le_bytes());
-				plan.encode(&dst[4..4 + n], scratch);
-				std::mem::swap(dst, scratch);
-				return;
-			}
-		}
 		dst[..4].copy_from_slice(&((raw.len() as u32) | LIVE_MODE_LZ4).to_le_bytes());
 		dst.truncate(4 + n);
 		return;
@@ -1618,8 +1600,6 @@ impl Codec {
 				compress_live_into(raw, &mut out, &mut scratch);
 				out.into_boxed_slice()
 			},
-			#[cfg(test)]
-			Self::Lz4 => lz4_flex::compress_prepend_size(raw).into_boxed_slice(),
 			Self::Deflate => miniz_oxide::deflate::compress_to_vec(raw, 1).into_boxed_slice(),
 		}
 	}
@@ -1636,13 +1616,6 @@ impl Codec {
 					LIVE_MODE_LZ4 => lz4_flex::block::decompress(&packed[4..], len).map_err(|_| Corrupt),
 					LIVE_MODE_HUFF => huff_decode(&packed[4..], len),
 					LIVE_MODE_UTF8BP => utf8bp_decode(&packed[4..], len),
-					LIVE_MODE_LZ4_HUFF => {
-						let lz4_len_bytes = packed.get(4..8).ok_or(Corrupt)?;
-						let lz4_len =
-							u32::from_le_bytes(lz4_len_bytes.try_into().map_err(|_| Corrupt)?) as usize;
-						let lz4 = huff_decode(&packed[8..], lz4_len)?;
-						lz4_flex::block::decompress(&lz4, len).map_err(|_| Corrupt)
-					},
 					LIVE_MODE_RAW => {
 						if packed.len() != len + 4 {
 							return Err(Corrupt);
@@ -1652,8 +1625,6 @@ impl Codec {
 					_ => Err(Corrupt),
 				}
 			},
-			#[cfg(test)]
-			Self::Lz4 => lz4_flex::decompress_size_prepended(packed).map_err(|_| Corrupt),
 			Self::Deflate => miniz_oxide::inflate::decompress_to_vec(packed).map_err(|_| Corrupt),
 		}
 	}
@@ -1673,8 +1644,6 @@ impl Codec {
 				}
 				decode_live_lines(&self.decompress(packed)?)
 			},
-			#[cfg(test)]
-			Self::Lz4 => decode_lines(&self.decompress(packed)?),
 			Self::Deflate => decode_lines(&self.decompress(packed)?),
 		}
 	}
@@ -1761,10 +1730,6 @@ mod tests {
 		let lines = s.grid.iter().cloned().collect::<Vec<Line>>();
 		let packed = pack_lines(&lines);
 		assert_eq!(unpack_lines(&packed), Ok(lines.clone()));
-		let mut w = Writer::default();
-		encode_lines(&mut w, &lines);
-		let lz4 = Codec::Lz4.compress(&w.0);
-		assert_eq!(decode_lines(&Codec::Lz4.decompress(&lz4).expect("lz4")), Ok(lines.clone()));
 		let mut live_w = Writer::default();
 		encode_live_lines(&mut live_w, &lines);
 		let live = Codec::Live.compress(&live_w.0);
@@ -1772,8 +1737,12 @@ mod tests {
 	}
 
 	#[test]
-	fn live_codec_round_trips_pack7_raw_wide_extras_and_multicells() {
-		// High-entropy ASCII page exercises 7-bit packing fallback.
+	fn live_codec_round_trips_all_modes_long_extras_and_multicells() {
+		let mode_of = |packed: &[u8]| {
+			u32::from_le_bytes(*packed.first_chunk::<4>().expect("header")) & LIVE_MODE_MASK
+		};
+
+		// 1. LIVE_MODE_HUFF: high-entropy printable ASCII page.
 		let mut state = 0x9e37_79b9_7f4a_7c15u64;
 		let mut ascii_lines = Vec::new();
 		for _ in 0..16 {
@@ -1790,13 +1759,10 @@ mod tests {
 		let mut w = Writer::default();
 		encode_live_lines(&mut w, &ascii_lines);
 		let packed = Codec::Live.compress(&w.0);
-		assert_eq!(
-			u32::from_le_bytes(*packed.first_chunk::<4>().expect("header")) & LIVE_MODE_MASK,
-			LIVE_MODE_HUFF
-		);
+		assert_eq!(mode_of(&packed), LIVE_MODE_HUFF);
 		assert_eq!(Codec::Live.decode_lines(&packed), Ok(ascii_lines));
 
-		// High-entropy multi-byte Unicode exercises UTF-8 codepoint bitpack.
+		// 2. LIVE_MODE_UTF8BP: high-entropy multi-byte Unicode page.
 		let mut utf8_lines = Vec::new();
 		for _ in 0..8 {
 			let mut line = Line::blank(80, Color::Default);
@@ -1821,28 +1787,61 @@ mod tests {
 		let mut w2 = Writer::default();
 		encode_live_lines(&mut w2, &utf8_lines);
 		let packed2 = Codec::Live.compress(&w2.0);
-		assert_eq!(
-			u32::from_le_bytes(*packed2.first_chunk::<4>().expect("header")) & LIVE_MODE_MASK,
-			LIVE_MODE_UTF8BP
-		);
+		assert_eq!(mode_of(&packed2), LIVE_MODE_UTF8BP);
 		assert_eq!(Codec::Live.decode_lines(&packed2), Ok(utf8_lines));
 
-		// Wide emoji + combining marks (>10 bytes for long escape) + VS16 widened
-		// narrow base + RGB/indexed pen deltas + marks + hyperlinks + multicell.
+		// 3. LIVE_MODE_LZ4: highly repetitive short page (LZ4 payload <= 512
+		//    bytes).
+		let lz4_lines = vec![Line::blank(80, Color::Default); 32];
+		let mut w3 = Writer::default();
+		encode_live_lines(&mut w3, &lz4_lines);
+		let packed3 = Codec::Live.compress(&w3.0);
+		assert_eq!(mode_of(&packed3), LIVE_MODE_LZ4);
+		assert_eq!(Codec::Live.decode_lines(&packed3), Ok(lz4_lines));
+
+		// 4. LIVE_MODE_RAW: tiny incompressible single-line page where neither
+		//    LZ4,
+		// Huffman, nor UTF-8 bitpack shrinks below raw length.
+		let mut raw_line = Line::blank(12, Color::Default);
+		for (i, cell) in raw_line.cells_mut().iter_mut().enumerate() {
+			*cell = Cell::text(char::from(b'a' + i as u8), Style::DEFAULT, 0);
+		}
+		let raw_lines = vec![raw_line];
+		let mut w5 = Writer::default();
+		encode_live_lines(&mut w5, &raw_lines);
+		let packed5 = Codec::Live.compress(&w5.0);
+		assert_eq!(mode_of(&packed5), LIVE_MODE_RAW);
+		assert_eq!(Codec::Live.decode_lines(&packed5), Ok(raw_lines));
+
+		// 6. Long continuation escape (LIVE_EXTRA_LONG: 6 combining marks = 12
+		//    bytes
+		// > 10), short escape (ZWJ emoji), VS16 widened base, RGB/indexed pen
+		// > deltas,
+		// marks, hyperlinks, and multicell.
 		let mut s = Screen::new(40, 4);
 		s.feed(
-			"\x1b[38;2;10;20;30;48;5;196;1;4:3;58;2;1;2;3mA\u{301}\u{302}\u{303}\u{304}\u{305}\\
-			 u{306}\x1b[22;39m\u{1f600}\u{200d}\u{1f600}\u{2764}\u{fe0f}漢字\x1b[m\x1b]66;s=2;X\x1b\\\
-			 \r\n"
-				.as_bytes(),
+			concat!(
+				"\x1b[38;2;10;20;30;48;5;196;1;4:3;58;2;1;2;3m",
+				"A\u{301}\u{302}\u{303}\u{304}\u{305}\u{306}",
+				"\x1b[22;39m\u{1f600}\u{200d}\u{1f600}\u{2764}\u{fe0f}漢字",
+				"\x1b[m\x1b]66;s=2;X\x1b\\\r\n",
+			)
+			.as_bytes(),
 		);
 		let mut lines: Vec<Line> = s.grid.iter().cloned().collect();
+		assert!(
+			lines[0]
+				.extra_of(lines[0].cells()[0])
+				.is_some_and(|e| e.len() > 10),
+			"cell 0 must exercise LIVE_EXTRA_LONG (>10 bytes)"
+		);
 		lines[0].cells_mut()[0].set_mark(2);
 		lines[0].cells_mut()[0].set_link(42);
-		let mut w = Writer::default();
-		encode_live_lines(&mut w, &lines);
-		let packed = Codec::Live.compress(&w.0);
-		assert_eq!(Codec::Live.decode_lines(&packed), Ok(lines));
+		let mut w6 = Writer::default();
+		encode_live_lines(&mut w6, &lines);
+		assert!(w6.0.contains(&LIVE_EXTRA_LONG), "encoded live bytes must emit LIVE_EXTRA_LONG");
+		let packed6 = Codec::Live.compress(&w6.0);
+		assert_eq!(Codec::Live.decode_lines(&packed6), Ok(lines));
 	}
 
 	#[test]

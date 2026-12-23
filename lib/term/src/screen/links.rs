@@ -6,9 +6,7 @@
 //! only grows, and when it reaches kitty's ceiling the whole pool is compacted
 //! and every surviving cell is renumbered.
 
-use std::{borrow::Cow, hash::BuildHasher as _};
-
-use foldhash::fast::RandomState;
+use std::{borrow::Cow, collections::hash_map::RandomState, hash::BuildHasher as _};
 
 use super::Screen;
 use crate::cell::Line;
@@ -32,9 +30,9 @@ const ADDS_BEFORE_GC: u32 = 8192;
 /// (`key_off..key_off+key_len`) rather than three separate heap allocations per
 /// link (`Entry.key`, `Entry.url`, and a cloned `HashMap` key). When the URL
 /// bytes are valid UTF-8 (the common case), `url()` borrows directly from
-/// `arena` with zero extra storage; invalid UTF-8 URLs store their lossily
-/// decoded form in `lossy_urls` indexed by `url_off` (`url_len` has its high
-/// bit set).
+/// `arena` with zero extra storage; invalid UTF-8 URLs set `url_pos = u16::MAX`
+/// and store their lossily decoded form in [`HyperlinkPool::lossy`] keyed by
+/// id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Entry {
 	/// Start of `<id>:<url>` in `arena`.
@@ -42,7 +40,8 @@ struct Entry {
 	/// Byte length of `<id>:<url>` (≤ [`MAX_KEY_LEN`]).
 	key_len: u16,
 	/// Byte offset of the URL part within the key (right after the first `:`),
-	/// or `u16::MAX` when the URL was non-UTF-8 and lives in `lossy_urls`.
+	/// or `u16::MAX` when the URL was non-UTF-8 and lives in
+	/// [`HyperlinkPool::lossy`].
 	url_pos: u16,
 }
 
