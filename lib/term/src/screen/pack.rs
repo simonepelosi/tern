@@ -11,13 +11,9 @@
 //! [`Cell`]'s 24 in memory; other cells are stored one by one. Integers are
 //! LEB128 varints.
 //!
-//! Snapshots store lines with [`encode_lines`] and deflate
-//! ([`Codec::Deflate`]), the cross-build wire format. Process-local live
-//! scrollback pages use the tighter [`encode_live_lines`] layout (carried delta
-//! pens/links, merged wide+spacer UTF-8 runs with inline extras, fast
-//! single-line/short ASCII) compressed by [`Codec::Live`], choosing the
-//! smallest of LZ4, canonical 11-bit Huffman, UTF-8 codepoint bitpacking, or
-//! raw storage.
+//! Live scrollback pages compress these bytes with LZ4 (fast enough to keep
+//! up with the screen); snapshots store them deflated ([`Codec`]), the
+//! format they always had.
 //!
 //! The exit status a prompt bar keeps once its command finished
 //! ([`RowBar::status`]) is not in the packed lines, so every build reads
@@ -32,7 +28,7 @@ use stencil_color::Rgb8;
 use crate::{
 	cell::{
 		Attrs, Cell, Color, Line, Multicell, OutputTab, Pen, Prompt, Style, Underline, Width,
-		ascii_prefix, ascii_segment, push_utf8, segment_len, styled_run_len, utf8_len,
+		is_wide_pair, push_plain_segment, push_wide_segment, segment_len,
 	},
 	pb::term as pb,
 	prompt_bar::{BarState, PromptBar, RowBar},
@@ -60,6 +56,65 @@ const SEG_PEN: u8 = 1 << 1;
 const SEG_LINK: u8 = 1 << 2;
 /// Segment flag: a mark group follows.
 const SEG_MARK: u8 = 1 << 3;
+/// Live-only segment flag: a run of default blank cells (`Cell::BLANK`).
+const SEG_BLANK: u8 = 1 << 4;
+/// Live-only segment flag: a run of plain `(Wide, Spacer)` pairs as UTF-8.
+const SEG_WIDE_UTF8: u8 = 1 << 5;
+/// Live-only combined flag (`SEG_PLAIN | SEG_WIDE_UTF8`): merged UTF-8 text
+/// run mixing narrow cells, standard `(Wide, Spacer)` pairs (`char_width ==
+/// 2`), and inline continuation strings (`0xF5..=0xFE` = 1..=10 B extra, `0xFF`
+/// + varint + bytes for longer extras).
+const SEG_MIXED_TEXT: u8 = SEG_PLAIN | SEG_WIDE_UTF8;
+/// Inline continuation escapes inside [`SEG_MIXED_TEXT`] (invalid UTF-8 bytes
+/// per RFC 3629: `0xF5..=0xFF`).
+const EXTRA_SHORT_MIN: u8 = 0xf5;
+const EXTRA_SHORT_MAX: u8 = 0xfe;
+const EXTRA_LONG: u8 = 0xff;
+/// Live-only segment flag: delta-encoded pen follows (1 mask byte + changed
+/// fields only, relative to the previous segment's pen in the line).
+const SEG_PEN_DELTA: u8 = 1 << 6;
+/// Live-only segment flag: reset active pen to `Style::DEFAULT` (0 payload
+/// bytes, replacing 5 zero bytes on SGR 0).
+const SEG_PEN_RESET: u8 = 1 << 7;
+
+/// Whether `cells[i]` (and `cells[i + 1]` when wide) can be encoded inside a
+/// [`SEG_MIXED_TEXT`] run with `(style, link, mark)`, returning `Some(step)`
+/// (`1` for narrow, `2` for a standard wide+spacer pair).
+#[inline]
+fn mixed_text_step(cells: &[Cell], i: usize, style: Style, link: u32, mark: u8) -> Option<usize> {
+	let c = cells[i];
+	if c.style() != style
+		|| c.link() != link
+		|| c.mark() != mark
+		|| c.multicell().is_some()
+		|| c.output_tab().is_some()
+	{
+		return None;
+	}
+	match c.width() {
+		Width::Narrow => (char_width(c.ch()) != 2).then_some(1),
+		Width::Wide => {
+			if char_width(c.ch()) != 2 {
+				return None;
+			}
+			let next = *cells.get(i + 1)?;
+			if next.width() == Width::Spacer
+				&& next.ch() == '\0'
+				&& next.style() == style
+				&& next.link() == link
+				&& next.mark() == mark
+				&& !next.has_extra()
+				&& next.multicell().is_none()
+				&& next.output_tab().is_none()
+			{
+				Some(2)
+			} else {
+				None
+			}
+		},
+		Width::Spacer => None,
+	}
+}
 /// Line flag: the line anchors a surface, whose handle follows.
 const LINE_SURFACE: u8 = 1 << 3;
 /// Line flag: a prompt bar is drawn above the line, whose JSON follows.
@@ -108,33 +163,52 @@ impl Writer {
 		self.bytes(v.as_bytes());
 	}
 
-	/// A color: a kind byte and its value.
-	fn color(&mut self, c: Color) {
-		match c {
-			Color::Default => self.u8(0),
-			Color::Indexed(i) => {
-				self.u8(1);
-				self.u8(i);
-			},
-			Color::Rgb(Rgb8([r, g, b])) => {
-				self.0.extend_from_slice(&[2, r, g, b]);
-			},
+	/// Encodes a packed [`Style`] directly into `buf`, returning its byte length
+	/// (`5..=14`).
+	#[inline(always)]
+	fn encode_style_bytes(style: Style, buf: &mut [u8; 14]) -> usize {
+		style.encode_wire(buf)
+	}
+
+	/// Encodes a packed [`Style`] as a pen in one contiguous slice write.
+	fn pen_style(&mut self, style: Style) {
+		let mut buf = [0u8; 14];
+		let n = Self::encode_style_bytes(style, &mut buf);
+		self.0.extend_from_slice(&buf[..n]);
+	}
+
+	/// Patches the two-byte placeholder varint header at `header` for a segment
+	/// of `seg_cells` cells and `utf8_bytes` UTF-8 bytes.
+	#[inline(always)]
+	fn patch_pair_header(&mut self, header: usize, seg_cells: usize, utf8_bytes: usize) {
+		if seg_cells < 128 && utf8_bytes < 128 {
+			self.0[header] = seg_cells as u8;
+			self.0[header + 1] = utf8_bytes as u8;
+			return;
 		}
+		self.patch_pair_header_slow(header, seg_cells, utf8_bytes);
 	}
 
-	/// A pen.
-	fn pen(&mut self, pen: &Pen) {
-		self.u8(pen.attrs.bits());
-		self.u8(pen.underline.code());
-		self.color(pen.fg);
-		self.color(pen.bg);
-		self.color(pen.underline_color);
+	/// Cold fallback for [`Self::patch_pair_header`] when either varint needs
+	/// more than one byte.
+	#[cold]
+	fn patch_pair_header_slow(&mut self, header: usize, seg_cells: usize, utf8_bytes: usize) {
+		let mut hdr = [0u8; 20];
+		let mut hlen = write_varint(seg_cells as u64, &mut hdr);
+		hlen += write_varint(utf8_bytes as u64, &mut hdr[hlen..]);
+		let extra = hlen - 2;
+		let old_end = self.0.len();
+		self.0.resize(old_end + extra, 0);
+		self.0.copy_within(header + 2..old_end, header + hlen);
+		self.0[header..header + hlen].copy_from_slice(&hdr[..hlen]);
 	}
 
-	/// Writes the shared line header (flags, optional surface id, optional
-	/// prompt bar JSON, and cell count), combining `extra_flags` into the flag
-	/// byte.
-	fn line_header(&mut self, line: &Line, extra_flags: u8) {
+	/// A line (see the module docs). With `live`, encodes leading/trailing
+	/// default blanks as `SEG_BLANK` (avoiding stale-cell `memset` and zero
+	/// runs) and plain `(Wide, Spacer)` pairs as `SEG_WIDE_UTF8`, returning
+	/// whether any live-only segment was emitted.
+	fn line(&mut self, line: &Line, live: bool) -> bool {
+		let mut used_live = false;
 		let prompt = match line.prompt {
 			Prompt::None => 0,
 			Prompt::Start => 1,
@@ -152,129 +226,276 @@ impl Writer {
 			Some(BarState::Past) => LINE_BAR,
 			Some(BarState::Collapsed) => LINE_BAR | LINE_COLLAPSED,
 		};
-		self.u8(u8::from(line.wrapped) | (prompt << 1) | anchor | bar | extra_flags);
-		if let Some(surface) = line.surface {
-			self.uint(u64::from(surface.get()));
-		}
-		if let Some(bar) = &line.bar {
-			self.str(bar.bar.json());
-		}
-		self.size(line.cells().len());
-	}
-
-	/// Writes one non-plain cell record (shared by snapshot and live encoders).
-	fn cell_record(&mut self, line: &Line, cell: Cell) {
-		if let Some(tab) = cell.output_tab() {
-			self.u8(3);
-			self.uint(u64::from(tab.code()));
-			return;
-		}
-		let width = match cell.width() {
-			Width::Narrow => 0,
-			Width::Wide => 1,
-			Width::Spacer => 2,
+		let (leading, mut rest, trailing) = if live {
+			line.packed_parts()
+		} else {
+			(0, line.cells(), 0)
 		};
-		let extra = line.extra_of(cell);
-		let block = cell.multicell();
-		self.u8(width | (u8::from(extra.is_some()) << 2) | (u8::from(block.is_some()) << 3));
-		self.uint(u64::from(u32::from(cell.ch())));
-		if let Some(extra) = extra {
-			self.str(extra);
-		}
-		if let Some(block) = block {
-			self.uint(u64::from(block.bits()));
-		}
-	}
-
-	/// A line (see the module docs).
-	fn line(&mut self, line: &Line) {
-		self.line_header(line, 0);
-		let mut style = Style::DEFAULT;
-		let mut rest = line.cells();
-		while let Some(&first) = rest.first() {
-			let ascii = ascii_segment(rest);
-			let (segment, tail) = rest.split_at(ascii.unwrap_or_else(|| segment_len(rest)));
-			rest = tail;
-			let plain = first.is_plain();
-			let mut flags = if plain { SEG_PLAIN } else { 0 };
-			if first.style() != style {
-				flags |= SEG_PEN;
+		let total = leading + rest.len() + trailing;
+		let line_flags = u8::from(line.wrapped) | (prompt << 1) | anchor | bar;
+		if anchor == 0 && bar == 0 && total < 128 {
+			self.0.extend_from_slice(&[line_flags, total as u8]);
+		} else {
+			self.u8(line_flags);
+			if let Some(surface) = line.surface {
+				self.uint(u64::from(surface.get()));
 			}
-			if first.link() != 0 {
+			if let Some(bar) = &line.bar {
+				self.str(bar.bar.json());
+			}
+			self.size(total);
+		}
+		if leading > 0 {
+			used_live = true;
+			if leading < 128 {
+				self.0.extend_from_slice(&[SEG_BLANK, leading as u8]);
+			} else {
+				self.u8(SEG_BLANK);
+				self.size(leading);
+			}
+		}
+		let mut style = Style::DEFAULT;
+		let mut pen = Pen::default();
+		while let Some(&first) = rest.first() {
+			let new_style = first.style();
+			let style_changed = new_style != style;
+			let link = first.link();
+			let mark = first.mark();
+			let plain = first.is_plain();
+			// Keep the NEON SIMD `push_plain_segment` fast path whenever the
+			// run starts with ASCII (at least 2 ASCII cells or end of styled
+			// run) or when encoding snapshot wire bytes (`!live`).
+			let use_plain_fast = plain
+				&& (!live
+					|| (first.ch().is_ascii()
+						&& rest.get(1).is_none_or(|next| {
+							next.style() != new_style
+								|| next.link() != link
+								|| next.mark() != mark
+								|| (next.is_plain() && next.ch().is_ascii())
+						})));
+			// For non-ASCII, wide, or combining-mark runs in live mode, merge
+			// consecutive narrow + standard wide+spacer + inline-extra cells of
+			// the same `(style, link, mark)` into one `SEG_MIXED_TEXT` segment,
+			// eliminating 3-byte segment switches on interleaved UTF-8/CJK/emoji.
+			let mixed =
+				live && !use_plain_fast && mixed_text_step(rest, 0, new_style, link, mark).is_some();
+			let wide = !use_plain_fast && !mixed && !plain && live && is_wide_pair(rest);
+			let mut flags = if mixed {
+				used_live = true;
+				SEG_MIXED_TEXT
+			} else if plain {
+				SEG_PLAIN
+			} else if wide {
+				used_live = true;
+				SEG_WIDE_UTF8
+			} else {
+				0
+			};
+			// Fast path for the overwhelmingly common plain segment with no
+			// link and no mark: write header + pen + 2-byte length placeholder
+			// in one contiguous slice append.
+			if use_plain_fast && link == 0 && mark == 0 {
+				let header = if style_changed {
+					if live && new_style == Style::DEFAULT {
+						used_live = true;
+						style = Style::DEFAULT;
+						pen = Pen::default();
+						let header = self.0.len() + 1;
+						self.0.extend_from_slice(&[SEG_PLAIN | SEG_PEN_RESET, 0, 0]);
+						header
+					} else if live {
+						used_live = true;
+						let next_pen = new_style.pen();
+						let mut hdr = [0u8; 16];
+						hdr[0] = SEG_PLAIN | SEG_PEN_DELTA;
+						let plen = encode_pen_delta_buf(&pen, &next_pen, &mut hdr[1..14]);
+						let header = self.0.len() + 1 + plen;
+						self.0.extend_from_slice(&hdr[..1 + plen + 2]);
+						style = new_style;
+						pen = next_pen;
+						header
+					} else {
+						style = new_style;
+						let mut hdr = [0u8; 17];
+						hdr[0] = SEG_PLAIN | SEG_PEN;
+						let plen = Self::encode_style_bytes(style, (&mut hdr[1..15]).try_into().unwrap());
+						let header = self.0.len() + 1 + plen;
+						self.0.extend_from_slice(&hdr[..1 + plen + 2]);
+						header
+					}
+				} else {
+					let header = self.0.len() + 1;
+					self.0.extend_from_slice(&[SEG_PLAIN, 0, 0]);
+					header
+				};
+				let (seg_cells, utf8_bytes) = push_plain_segment(rest, &mut self.0);
+				self.patch_pair_header(header, seg_cells, utf8_bytes);
+				rest = &rest[seg_cells..];
+				continue;
+			}
+			let mut delta_buf = [0u8; 13];
+			let mut delta_len = 0usize;
+			if style_changed {
+				if live && new_style == Style::DEFAULT {
+					used_live = true;
+					flags |= SEG_PEN_RESET;
+					style = Style::DEFAULT;
+					pen = Pen::default();
+				} else if live {
+					used_live = true;
+					flags |= SEG_PEN_DELTA;
+					let next_pen = new_style.pen();
+					delta_len = encode_pen_delta_buf(&pen, &next_pen, &mut delta_buf);
+					style = new_style;
+					pen = next_pen;
+				} else {
+					flags |= SEG_PEN;
+					style = new_style;
+				}
+			}
+			if link != 0 {
 				flags |= SEG_LINK;
 			}
-			if first.mark() != 0 {
+			if mark != 0 {
 				flags |= SEG_MARK;
 			}
 			self.u8(flags);
-			if first.style() != style {
-				style = first.style();
-				self.pen(&style.pen());
+			if style_changed {
+				if delta_len > 0 {
+					self.0.extend_from_slice(&delta_buf[..delta_len]);
+				} else if !live {
+					self.pen_style(style);
+				}
 			}
-			if first.link() != 0 {
-				self.uint(u64::from(first.link()));
+			if link != 0 {
+				self.uint(u64::from(link));
 			}
-			if first.mark() != 0 {
-				self.u8(first.mark());
+			if mark != 0 {
+				self.u8(mark);
 			}
-			self.size(segment.len());
-			if plain {
-				let len = if ascii.is_some() {
-					segment.len()
-				} else {
-					utf8_len(segment)
-				};
-				self.size(len);
-				push_utf8(segment, len, &mut self.0);
+			if mixed {
+				let header = self.0.len();
+				self.0.extend_from_slice(&[0, 0]);
+				let start = self.0.len();
+				let mut buf = [0u8; char::MAX_LEN_UTF8];
+				let mut k = 0usize;
+				while k < rest.len() {
+					let Some(step) = mixed_text_step(rest, k, new_style, link, mark) else {
+						break;
+					};
+					let cell = rest[k];
+					self
+						.0
+						.extend_from_slice(cell.ch().encode_utf8(&mut buf).as_bytes());
+					if let Some(extra) = line.extra_of(cell) {
+						let elen = extra.len();
+						if (1..=10).contains(&elen) {
+							self.u8(EXTRA_SHORT_MIN + (elen as u8 - 1));
+							self.0.extend_from_slice(extra.as_bytes());
+						} else {
+							self.u8(EXTRA_LONG);
+							self.str(extra);
+						}
+					}
+					k += step;
+				}
+				let utf8_bytes = self.0.len() - start;
+				self.patch_pair_header(header, k, utf8_bytes);
+				rest = &rest[k..];
 				continue;
 			}
+			if plain {
+				// Reserve two bytes for the common `< 128` cell/byte length
+				// varints so text encodes in one pass without a pre-scan.
+				let header = self.0.len();
+				self.0.extend_from_slice(&[0, 0]);
+				let (seg_cells, utf8_bytes) = push_plain_segment(rest, &mut self.0);
+				self.patch_pair_header(header, seg_cells, utf8_bytes);
+				rest = &rest[seg_cells..];
+				continue;
+			}
+			if wide {
+				let header = self.0.len();
+				self.0.extend_from_slice(&[0, 0]);
+				let (seg_cells, utf8_bytes) = push_wide_segment(rest, &mut self.0);
+				self.patch_pair_header(header, seg_cells, utf8_bytes);
+				rest = &rest[seg_cells..];
+				continue;
+			}
+			let (segment, tail) = rest.split_at(segment_len(rest));
+			rest = tail;
+			self.size(segment.len());
+			self.0.reserve(segment.len() * 4);
 			for &cell in segment {
-				self.cell_record(line, cell);
+				if !cell.has_extra() && cell.multicell().is_none() && cell.output_tab().is_none() {
+					let width = match cell.width() {
+						Width::Narrow => 0,
+						Width::Wide => 1,
+						Width::Spacer => 2,
+					};
+					let cp = u32::from(cell.ch());
+					if cp < 0x80 {
+						self.0.extend_from_slice(&[width, cp as u8]);
+					} else if cp < 0x4000 {
+						self
+							.0
+							.extend_from_slice(&[width, (cp as u8 & 0x7f) | 0x80, (cp >> 7) as u8]);
+					} else {
+						self.0.extend_from_slice(&[
+							width,
+							(cp as u8 & 0x7f) | 0x80,
+							((cp >> 7) as u8 & 0x7f) | 0x80,
+							(cp >> 14) as u8,
+						]);
+					}
+					continue;
+				}
+				if let Some(tab) = cell.output_tab() {
+					self.u8(3);
+					self.uint(u64::from(tab.code()));
+					continue;
+				}
+				let width = match cell.width() {
+					Width::Narrow => 0,
+					Width::Wide => 1,
+					Width::Spacer => 2,
+				};
+				let extra = line.extra_of(cell);
+				let block = cell.multicell();
+				self.u8(width | (u8::from(extra.is_some()) << 2) | (u8::from(block.is_some()) << 3));
+				self.uint(u64::from(u32::from(cell.ch())));
+				if let Some(extra) = extra {
+					self.str(extra);
+				}
+				if let Some(block) = block {
+					self.uint(u64::from(block.bits()));
+				}
 			}
 		}
-	}
-}
-
-/// Decoded line header fields shared by snapshot and live decoders.
-struct LineHeader {
-	flags:   u8,
-	prompt:  Prompt,
-	surface: Option<SurfaceId>,
-	bar:     Option<RowBar>,
-	count:   usize,
-}
-
-impl LineHeader {
-	fn apply(self, line: &mut Line) {
-		line.wrapped = self.flags & 1 != 0;
-		line.prompt = self.prompt;
-		line.surface = self.surface;
-		line.bar = self.bar;
-	}
-}
-
-/// Verifies that every output-tab head in `line` is followed by its matching
-/// contiguous tails and no orphan tail exists.
-fn validate_output_tabs(line: &Line) -> Result<(), Corrupt> {
-	let mut cells = line.cells();
-	while let Some((cell, rest)) = cells.split_first() {
-		match cell.output_tab() {
-			None => cells = rest,
-			Some(OutputTab::Tail(_)) => return Err(Corrupt),
-			Some(OutputTab::Head(len)) => {
-				let (tails, next) = rest.split_at_checked(usize::from(len) - 1).ok_or(Corrupt)?;
-				if !tails
-					.iter()
-					.enumerate()
-					.all(|(i, cell)| cell.output_tab() == Some(OutputTab::Tail((i + 1) as u16)))
-				{
-					return Err(Corrupt);
-				}
-				cells = next;
-			},
+		if trailing > 0 {
+			used_live = true;
+			self.u8(SEG_BLANK);
+			self.size(trailing);
 		}
+		used_live
 	}
-	Ok(())
+}
+
+/// Writes `v` as unsigned LEB128 into `out`, returning how many bytes were
+/// written.
+const fn write_varint(mut v: u64, out: &mut [u8]) -> usize {
+	let mut n = 0;
+	loop {
+		let low = (v & 0x7f) as u8;
+		v >>= 7;
+		if v == 0 {
+			out[n] = low;
+			return n + 1;
+		}
+		out[n] = low | 0x80;
+		n += 1;
+	}
 }
 
 /// Packed lines being read ([`decode_lines`]), and the previous build's
@@ -331,12 +552,19 @@ impl<'a> Reader<'a> {
 	}
 
 	/// An unsigned LEB128 varint.
+	#[inline]
 	pub(crate) fn uint(&mut self) -> Result<u64, Corrupt> {
-		let mut value = 0u64;
-		for shift in (0..64).step_by(7) {
-			let byte = self.u8()?;
+		let first = *self.buf.get(self.at).ok_or(Corrupt)?;
+		self.at += 1;
+		if first < 0x80 {
+			return Ok(u64::from(first));
+		}
+		let mut value = u64::from(first & 0x7f);
+		for shift in (7..64).step_by(7) {
+			let byte = *self.buf.get(self.at).ok_or(Corrupt)?;
+			self.at += 1;
 			value |= u64::from(byte & 0x7f) << shift;
-			if byte & 0x80 == 0 {
+			if byte < 0x80 {
 				return Ok(value);
 			}
 		}
@@ -393,9 +621,14 @@ impl<'a> Reader<'a> {
 		})
 	}
 
-	/// Reads the shared line header (flags, optional surface id, optional prompt
-	/// bar JSON, and cell count).
-	fn line_header(&mut self) -> Result<LineHeader, Corrupt> {
+	/// A line (snapshot wire format).
+	pub(crate) fn line(&mut self) -> Result<Line, Corrupt> {
+		self.line_with(false)
+	}
+
+	/// A line, allowing live-only `SEG_BLANK` and `SEG_WIDE_UTF8` segments when
+	/// `live` is set.
+	fn line_with(&mut self, live: bool) -> Result<Line, Corrupt> {
 		let flags = self.u8()?;
 		let prompt = match (flags >> 1) & 0b11 {
 			0 => Prompt::None,
@@ -421,62 +654,36 @@ impl<'a> Reader<'a> {
 			Some(RowBar::new(Arc::new(PromptBar::restore(self.str()?).ok_or(Corrupt)?), state))
 		};
 		let count = self.size()?;
-		Ok(LineHeader { flags, prompt, surface, bar, count })
-	}
-
-	/// Reads one non-plain cell record into `line`, setting `has_tabs` when an
-	/// output tab is decoded (shared by snapshot and live decoders).
-	fn cell_record(
-		&mut self,
-		line: &mut Line,
-		base: Cell,
-		has_tabs: &mut bool,
-	) -> Result<(), Corrupt> {
-		let tag = self.u8()?;
-		if tag == 3 {
-			let mut cell = base;
-			cell.set_output_tab(OutputTab::decode(self.u32()?).ok_or(Corrupt)?);
-			line.cells_mut().push(cell);
-			*has_tabs = true;
-			return Ok(());
-		}
-		let width = match tag & 0b11 {
-			0 => Width::Narrow,
-			1 => Width::Wide,
-			2 => Width::Spacer,
-			_ => return Err(Corrupt),
-		};
-		let mut cell = base;
-		cell.set_ch(char::from_u32(self.u32()?).ok_or(Corrupt)?);
-		cell.set_width(width);
-		let extra = if tag & 0b100 != 0 {
-			Some(self.str()?)
-		} else {
-			None
-		};
-		if tag & 0b1000 != 0 {
-			cell.set_multicell(Multicell::from_bits(self.u32()?));
-		}
-		line.cells_mut().push(cell);
-		if extra.is_some() {
-			line.set_extra(line.cells().len() - 1, extra);
-		}
-		Ok(())
-	}
-
-	/// A line.
-	pub(crate) fn line(&mut self) -> Result<Line, Corrupt> {
-		let header = self.line_header()?;
-		let count = header.count;
-		let mut line = Line::from_cells(Vec::with_capacity(count.min(self.buf.len())));
+		let mut line =
+			Line::from_cells(Vec::with_capacity(count.min(self.buf.len().saturating_mul(2))));
 		let mut has_tabs = false;
+		let mut has_links = false;
 		let mut style = Style::DEFAULT;
+		let mut pen = Pen::default();
 		while line.cells().len() < count {
 			let seg = self.u8()?;
-			if seg & SEG_PEN != 0 {
-				style = Style::new(&self.pen()?);
+			if live && seg == SEG_BLANK {
+				let len = self.size()?;
+				if len == 0 || line.cells().len() + len > count {
+					return Err(Corrupt);
+				}
+				let cells = line.cells_mut();
+				let new_len = cells.len() + len;
+				cells.resize(new_len, Cell::BLANK);
+				continue;
+			}
+			if live && seg & SEG_PEN_RESET != 0 {
+				pen = Pen::default();
+				style = Style::DEFAULT;
+			} else if live && seg & SEG_PEN_DELTA != 0 {
+				pen = decode_pen_delta(&pen, self)?;
+				style = Style::new(&pen);
+			} else if seg & SEG_PEN != 0 {
+				pen = self.pen()?;
+				style = Style::new(&pen);
 			}
 			let link = if seg & SEG_LINK != 0 { self.u32()? } else { 0 };
+			has_links |= link != 0;
 			let mark = if seg & SEG_MARK != 0 { self.u8()? } else { 0 };
 			let len = self.size()?;
 			if len == 0 || line.cells().len() + len > count {
@@ -484,6 +691,61 @@ impl<'a> Reader<'a> {
 			}
 			let mut base = Cell::text('\0', style, link);
 			base.set_mark(mark);
+			if live && (seg & SEG_MIXED_TEXT) == SEG_MIXED_TEXT {
+				let stream = self.bytes()?;
+				let before = line.cells().len();
+				let mut s = Reader::new(stream);
+				let mut spacer = base;
+				spacer.set_width(Width::Spacer);
+				let mut last_cell_col: Option<usize> = None;
+				while !s.done() {
+					let rest = &s.buf[s.at..];
+					let b0 = rest[0];
+					if b0 >= EXTRA_SHORT_MIN {
+						s.at += 1;
+						let extra = if b0 <= EXTRA_SHORT_MAX {
+							let elen = usize::from(b0 - EXTRA_SHORT_MIN) + 1;
+							std::str::from_utf8(s.take(elen)?).map_err(|_| Corrupt)?
+						} else {
+							s.str()?
+						};
+						let col = last_cell_col.ok_or(Corrupt)?;
+						line.set_extra(col, Some(extra));
+						continue;
+					}
+					let chunk_len = rest
+						.iter()
+						.position(|&b| b >= EXTRA_SHORT_MIN)
+						.unwrap_or(rest.len());
+					let text = std::str::from_utf8(s.take(chunk_len)?).map_err(|_| Corrupt)?;
+					let cells = line.cells_mut();
+					for ch in text.chars() {
+						let col = cells.len();
+						if char_width(ch) == 2 {
+							if col + 2 > count {
+								return Err(Corrupt);
+							}
+							let mut wide = base;
+							wide.set_ch(ch);
+							wide.set_width(Width::Wide);
+							cells.push(wide);
+							cells.push(spacer);
+						} else {
+							if col + 1 > count {
+								return Err(Corrupt);
+							}
+							let mut narrow = base;
+							narrow.set_ch(ch);
+							cells.push(narrow);
+						}
+						last_cell_col = Some(col);
+					}
+				}
+				if line.cells().len() - before != len {
+					return Err(Corrupt);
+				}
+				continue;
+			}
 			if seg & SEG_PLAIN != 0 {
 				let bytes = self.bytes()?;
 				let cells = line.cells_mut();
@@ -506,78 +768,138 @@ impl<'a> Reader<'a> {
 				}
 				continue;
 			}
+			if live && seg & SEG_WIDE_UTF8 != 0 {
+				let bytes = self.bytes()?;
+				let text = std::str::from_utf8(bytes).map_err(|_| Corrupt)?;
+				let cells = line.cells_mut();
+				let before = cells.len();
+				let mut wide = base;
+				wide.set_width(Width::Wide);
+				let mut spacer = base;
+				spacer.set_width(Width::Spacer);
+				for ch in text.chars() {
+					let mut cell = wide;
+					cell.set_ch(ch);
+					cells.push(cell);
+					cells.push(spacer);
+				}
+				if cells.len() - before != len {
+					return Err(Corrupt);
+				}
+				continue;
+			}
 			for _ in 0..len {
-				self.cell_record(&mut line, base, &mut has_tabs)?;
+				let tag = self.u8()?;
+				if tag == 3 {
+					let mut cell = base;
+					cell.set_output_tab(OutputTab::decode(self.u32()?).ok_or(Corrupt)?);
+					line.cells_mut().push(cell);
+					has_tabs = true;
+					continue;
+				}
+				let width = match tag & 0b11 {
+					0 => Width::Narrow,
+					1 => Width::Wide,
+					2 => Width::Spacer,
+					_ => return Err(Corrupt),
+				};
+				let mut cell = base;
+				cell.set_ch(char::from_u32(self.u32()?).ok_or(Corrupt)?);
+				cell.set_width(width);
+				let extra = if tag & 0b100 != 0 {
+					Some(self.str()?)
+				} else {
+					None
+				};
+				if tag & 0b1000 != 0 {
+					cell.set_multicell(Multicell::from_bits(self.u32()?));
+				}
+				line.cells_mut().push(cell);
+				if extra.is_some() {
+					line.set_extra(line.cells().len() - 1, extra);
+				}
 			}
 		}
 		if has_tabs {
-			validate_output_tabs(&line)?;
+			// A restored tail must point to a complete head in this row.
+			let mut cells = line.cells();
+			while let Some((cell, rest)) = cells.split_first() {
+				match cell.output_tab() {
+					None => cells = rest,
+					Some(OutputTab::Tail(_)) => return Err(Corrupt),
+					Some(OutputTab::Head(len)) => {
+						let (tails, next) = rest.split_at_checked(usize::from(len) - 1).ok_or(Corrupt)?;
+						if !tails
+							.iter()
+							.enumerate()
+							.all(|(i, cell)| cell.output_tab() == Some(OutputTab::Tail((i + 1) as u16)))
+						{
+							return Err(Corrupt);
+						}
+						cells = next;
+					},
+				}
+			}
 		}
-		header.apply(&mut line);
+		line.set_has_links(has_links);
+		line.wrapped = flags & 1 != 0;
+		line.prompt = prompt;
+		line.surface = surface;
+		line.bar = bar;
 		Ok(line)
 	}
 }
 
-// --- Compact live scrollback encoding (process-local, never on snapshot wire)
-// ---
+/// Default pen wire bytes: empty attrs, no underline, three `Color::Default`
+/// tags.
+const DEFAULT_PEN_BYTES: [u8; 5] = [0; 5];
 
-/// Live line flag (unused bit 7): the entire line is one plain ASCII run with
-/// the carried style, no link, and no mark; `[len: varint][len ASCII bytes]`
-/// follows directly with no separate `cell_count` or `seg` header.
-const LIVE_LINE_FAST_ASCII: u8 = 1 << 7;
-/// Live segment flag (bit 7): inline short plain-ASCII segment (`link == 0 &&
-/// mark == 0`, length `1..=31` in bits `0..5`, pen reset in bit 6, pen delta in
-/// bit 5 — omits the separate `len` varint byte).
-const LIVE_SEG_SHORT_ASCII: u8 = 1 << 7;
-const LIVE_SHORT_PEN_RESET: u8 = 1 << 6;
-const LIVE_SHORT_PEN_DELTA: u8 = 1 << 5;
-const LIVE_SHORT_LEN_MASK: u8 = 0b1_1111;
-/// Live segment kind (bits 0..2 of standard live segment header, bit 7 == 0).
-const LIVE_SEG_MASK: u8 = 0b11;
-/// Plain ASCII cells: `[len: varint][len ASCII bytes]`.
-const LIVE_SEG_ASCII: u8 = 0;
-/// UTF-8 text run (narrow + standard wide+spacer + inline extras):
-/// `[byte_len: varint][stream]`.
-const LIVE_SEG_TEXT: u8 = 1;
-/// General per-cell fallback (multicells, output tabs, non-standard widths):
-/// `[cell_count: varint][cells...]`.
-const LIVE_SEG_CELLS: u8 = 2;
-/// Live segment flag: reset active pen to `Style::DEFAULT` (0 extra bytes).
-const LIVE_PEN_RESET: u8 = 1 << 2;
-/// Live segment flag: delta-encoded pen follows (mutually exclusive with
-/// `LIVE_PEN_RESET`).
-const LIVE_PEN_DELTA: u8 = 1 << 3;
-/// Live segment flag: hyperlink id follows (else 0).
-const LIVE_LINK: u8 = 1 << 4;
-/// Live segment flag: mark group follows (else 0).
-const LIVE_MARK: u8 = 1 << 5;
-/// Escape bytes inside `LIVE_SEG_TEXT` (never appear in valid UTF-8: RFC 3629
-/// forbids `0xF5..=0xFF`).
-///
-/// `0xF5..=0xFE` encode short continuation strings of length `1..=10` in a
-/// single prefix byte (`len = byte - 0xF4`), followed by `len` UTF-8 bytes;
-/// `0xFF` introduces longer extras as `[0xFF][extra_len: varint][extra_utf8]`.
-const LIVE_EXTRA_SHORT_MIN: u8 = 0xf5;
-const LIVE_EXTRA_SHORT_MAX: u8 = 0xfe;
-const LIVE_EXTRA_LONG: u8 = 0xff;
-
-/// Encodes one color field inside a pen delta: returns its 2-bit tag (`0..=3`)
-/// and appends 0, 1, or 3 payload bytes to `out`.
-fn encode_color_delta(prev: Color, next: Color, out: &mut Vec<u8>) -> u8 {
+/// Encodes one color field inside a pen delta into `buf` at `pos`, returning
+/// its 2-bit tag (`0` = unchanged, `1` = Default, `2` = Indexed +1B, `3` = Rgb
+/// +3B).
+#[inline(always)]
+fn encode_color_delta(prev: Color, next: Color, buf: &mut [u8], pos: &mut usize) -> u8 {
 	if prev == next {
 		return 0;
 	}
 	match next {
 		Color::Default => 1,
 		Color::Indexed(i) => {
-			out.push(i);
+			buf[*pos] = i;
+			*pos += 1;
 			2
 		},
 		Color::Rgb(Rgb8([r, g, b])) => {
-			out.extend_from_slice(&[r, g, b]);
+			buf[*pos] = r;
+			buf[*pos + 1] = g;
+			buf[*pos + 2] = b;
+			*pos += 3;
 			3
 		},
 	}
+}
+
+/// Encodes `prev -> next` into `buf` (1 mask byte + changed fields, `1..=13`
+/// bytes).
+#[inline]
+fn encode_pen_delta_buf(prev: &Pen, next: &Pen, buf: &mut [u8]) -> usize {
+	let mut pos = 1usize;
+	let mut mask = 0u8;
+	mask |= encode_color_delta(prev.fg, next.fg, buf, &mut pos);
+	mask |= encode_color_delta(prev.bg, next.bg, buf, &mut pos) << 2;
+	if prev.attrs != next.attrs {
+		mask |= 1 << 4;
+		buf[pos] = next.attrs.bits();
+		pos += 1;
+	}
+	if prev.underline != next.underline {
+		mask |= 1 << 5;
+		buf[pos] = next.underline.code();
+		pos += 1;
+	}
+	mask |= encode_color_delta(prev.underline_color, next.underline_color, buf, &mut pos) << 6;
+	buf[0] = mask;
+	pos
 }
 
 /// Decodes one color field from a 2-bit delta tag.
@@ -588,25 +910,6 @@ fn decode_color_delta(prev: Color, tag: u8, r: &mut Reader<'_>) -> Result<Color,
 		2 => Color::Indexed(r.u8()?),
 		_ => Color::Rgb(Rgb8(r.array()?)),
 	})
-}
-
-/// Encodes the difference `prev -> next` as 1 mask byte + only changed fields.
-fn encode_pen_delta(prev: &Pen, next: &Pen, out: &mut Vec<u8>) {
-	let mask_at = out.len();
-	out.push(0);
-	let mut mask = 0u8;
-	mask |= encode_color_delta(prev.fg, next.fg, out);
-	mask |= encode_color_delta(prev.bg, next.bg, out) << 2;
-	if prev.attrs != next.attrs {
-		mask |= 1 << 4;
-		out.push(next.attrs.bits());
-	}
-	if prev.underline != next.underline {
-		mask |= 1 << 5;
-		out.push(next.underline.code());
-	}
-	mask |= encode_color_delta(prev.underline_color, next.underline_color, out) << 6;
-	out[mask_at] = mask;
 }
 
 /// Decodes a delta-encoded pen onto `prev`.
@@ -628,469 +931,39 @@ fn decode_pen_delta(prev: &Pen, r: &mut Reader<'_>) -> Result<Pen, Corrupt> {
 	Ok(Pen { fg, bg, underline_color, attrs, underline })
 }
 
-/// Whether `cell` (and `next` when wide) can be encoded in a `LIVE_SEG_TEXT`
-/// run: returns `Some(step)` (`1` for narrow, `2` for standard wide+spacer),
-/// or `None` when the cell requires `LIVE_SEG_CELLS`.
-#[inline]
-fn live_text_step(cells: &[Cell], i: usize) -> Option<usize> {
-	let c = cells[i];
-	if c.multicell().is_some() || c.output_tab().is_some() {
-		return None;
+/// Advances `r` past a delta-encoded pen without constructing a [`Pen`].
+fn skip_pen_delta(r: &mut Reader<'_>) -> Result<(), Corrupt> {
+	let mask = r.u8()?;
+	let skip_color = |tag: u8, r: &mut Reader<'_>| -> Result<(), Corrupt> {
+		match tag & 0b11 {
+			0 | 1 => Ok(()),
+			2 => {
+				let _ = r.u8()?;
+				Ok(())
+			},
+			_ => {
+				let _ = r.take(3)?;
+				Ok(())
+			},
+		}
+	};
+	skip_color(mask, r)?;
+	skip_color(mask >> 2, r)?;
+	if mask & (1 << 4) != 0 {
+		let _ = r.u8()?;
 	}
-	match c.width() {
-		Width::Narrow => (char_width(c.ch()) != 2).then_some(1),
-		Width::Wide => {
-			if char_width(c.ch()) != 2 {
-				return None;
-			}
-			let next = *cells.get(i + 1)?;
-			if next.width() == Width::Spacer
-				&& next.ch() == '\0'
-				&& !next.has_extra()
-				&& next.multicell().is_none()
-				&& next.output_tab().is_none()
-			{
-				Some(2)
-			} else {
-				None
-			}
-		},
-		Width::Spacer => None,
+	if mask & (1 << 5) != 0 {
+		let _ = r.u8()?;
 	}
+	skip_color(mask >> 6, r)
 }
 
-/// Packs `lines` in the compact live scrollback format (persisting pen across
-/// lines with delta encoding, merging wide+spacer and inline extras into UTF-8
-/// text segments, and omitting redundant lengths for ASCII segments).
-///
-/// Returns `true` if any cell in `lines` carried a non-zero OSC 8 hyperlink id.
-pub(crate) fn encode_live_lines<'a>(
-	w: &mut Writer,
-	lines: impl IntoIterator<Item = &'a Line>,
-) -> bool {
-	let mut style = Style::DEFAULT;
-	let mut pen = Pen::default();
-	let mut last_link = 0u32;
-	let mut has_links = false;
-	let mut text_scratch = Writer::default();
-	for line in lines {
-		let cells = line.cells();
-		// Single-pass fast path: whole line is one plain-ASCII run with carried
-		// style, no hyperlink, and no mark — saves 2 bytes/line on ASCII/logs.
-		if let Some(&first) = cells.first()
-			&& first.style() == style
-			&& first.link() == 0
-			&& first.mark() == 0
-			&& ascii_segment(cells) == Some(cells.len())
-		{
-			w.line_header(line, LIVE_LINE_FAST_ASCII);
-			push_utf8(cells, cells.len(), &mut w.0);
-			continue;
-		}
-		w.line_header(line, 0);
-		let mut rest = cells;
-		while let Some(&first) = rest.first() {
-			// Single-pass ASCII fast path inside styled lines (avoids scanning
-			// `styled_run_len` + `ascii_prefix` twice on styled ASCII runs).
-			if let Some(asc_len) = ascii_segment(rest) {
-				let (seg, tail) = rest.split_at(asc_len);
-				rest = tail;
-				let new_style = first.style();
-				let seg_link = first.link();
-				if seg_link != 0 {
-					has_links = true;
-				}
-				if seg_link == 0 && first.mark() == 0 && seg.len() <= usize::from(LIVE_SHORT_LEN_MASK) {
-					let mut h = LIVE_SEG_SHORT_ASCII | (seg.len() as u8);
-					if new_style == style {
-						w.u8(h);
-					} else if new_style == Style::DEFAULT {
-						h |= LIVE_SHORT_PEN_RESET;
-						w.u8(h);
-						style = Style::DEFAULT;
-						pen = Pen::default();
-					} else {
-						h |= LIVE_SHORT_PEN_DELTA;
-						w.u8(h);
-						let next_pen = new_style.pen();
-						encode_pen_delta(&pen, &next_pen, &mut w.0);
-						style = new_style;
-						pen = next_pen;
-					}
-					push_utf8(seg, seg.len(), &mut w.0);
-					continue;
-				}
-				let mut flags = LIVE_SEG_ASCII;
-				if new_style != style {
-					if new_style == Style::DEFAULT {
-						flags |= LIVE_PEN_RESET;
-					} else {
-						flags |= LIVE_PEN_DELTA;
-					}
-				}
-				if seg_link != 0 {
-					flags |= LIVE_LINK;
-				}
-				if first.mark() != 0 {
-					flags |= LIVE_MARK;
-				}
-				w.u8(flags);
-				if new_style != style {
-					if new_style == Style::DEFAULT {
-						style = Style::DEFAULT;
-						pen = Pen::default();
-					} else {
-						let next_pen = new_style.pen();
-						encode_pen_delta(&pen, &next_pen, &mut w.0);
-						style = new_style;
-						pen = next_pen;
-					}
-				}
-				if seg_link != 0 {
-					let d = i64::from(seg_link) - i64::from(last_link);
-					let zz = ((d << 1) ^ (d >> 63)) as u64;
-					w.uint(zz);
-					last_link = seg_link;
-				}
-				if first.mark() != 0 {
-					w.u8(first.mark());
-				}
-				w.size(seg.len());
-				push_utf8(seg, seg.len(), &mut w.0);
-				continue;
-			}
-
-			let run_len = styled_run_len(rest);
-			let (run, tail) = rest.split_at(run_len);
-			rest = tail;
-			if first.link() != 0 {
-				has_links = true;
-			}
-
-			// Emit sub-segments within this uniform-(style, link, mark) run.
-			let mut pos = 0;
-			while pos < run.len() {
-				let sub = &run[pos..];
-				let asc = ascii_prefix(sub);
-				let (kind, consumed) = if asc == sub.len() || asc >= 4 {
-					(LIVE_SEG_ASCII, asc)
-				} else if let Some(first_step) = live_text_step(sub, 0) {
-					let mut j = first_step;
-					while j < sub.len() {
-						if let Some(step) = live_text_step(sub, j) {
-							j += step;
-						} else {
-							break;
-						}
-					}
-					(LIVE_SEG_TEXT, j)
-				} else {
-					let mut j = 1;
-					while j < sub.len() && live_text_step(sub, j).is_none() {
-						j += 1;
-					}
-					(LIVE_SEG_CELLS, j)
-				};
-
-				let seg = &sub[..consumed];
-				let new_style = first.style();
-				// Short ASCII segment fast header: packs length 1..=31 into the
-				// header byte when link == 0 && mark == 0, saving 1 byte/segment.
-				if kind == LIVE_SEG_ASCII
-					&& first.link() == 0
-					&& first.mark() == 0
-					&& seg.len() <= usize::from(LIVE_SHORT_LEN_MASK)
-				{
-					let mut h = LIVE_SEG_SHORT_ASCII | (seg.len() as u8);
-					if new_style == style {
-						w.u8(h);
-					} else if new_style == Style::DEFAULT {
-						h |= LIVE_SHORT_PEN_RESET;
-						w.u8(h);
-						style = Style::DEFAULT;
-						pen = Pen::default();
-					} else {
-						h |= LIVE_SHORT_PEN_DELTA;
-						w.u8(h);
-						let next_pen = new_style.pen();
-						encode_pen_delta(&pen, &next_pen, &mut w.0);
-						style = new_style;
-						pen = next_pen;
-					}
-					push_utf8(seg, seg.len(), &mut w.0);
-					pos += consumed;
-					continue;
-				}
-
-				let mut flags = kind;
-				if new_style != style {
-					if new_style == Style::DEFAULT {
-						flags |= LIVE_PEN_RESET;
-					} else {
-						flags |= LIVE_PEN_DELTA;
-					}
-				}
-				if first.link() != 0 {
-					flags |= LIVE_LINK;
-				}
-				if first.mark() != 0 {
-					flags |= LIVE_MARK;
-				}
-				w.u8(flags);
-				if new_style != style {
-					if new_style == Style::DEFAULT {
-						style = Style::DEFAULT;
-						pen = Pen::default();
-					} else {
-						let next_pen = new_style.pen();
-						encode_pen_delta(&pen, &next_pen, &mut w.0);
-						style = new_style;
-						pen = next_pen;
-					}
-				}
-				let seg_link = first.link();
-				if seg_link != 0 {
-					let d = i64::from(seg_link) - i64::from(last_link);
-					let zz = ((d << 1) ^ (d >> 63)) as u64;
-					w.uint(zz);
-					last_link = seg_link;
-				}
-				if first.mark() != 0 {
-					w.u8(first.mark());
-				}
-
-				match kind {
-					LIVE_SEG_ASCII => {
-						w.size(seg.len());
-						push_utf8(seg, seg.len(), &mut w.0);
-					},
-					LIVE_SEG_TEXT => {
-						text_scratch.0.clear();
-						let mut buf = [0u8; char::MAX_LEN_UTF8];
-						let mut k = 0;
-						while k < seg.len() {
-							let cell = seg[k];
-							let step = if cell.width() == Width::Wide { 2 } else { 1 };
-							let ch = cell.ch();
-							text_scratch
-								.0
-								.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-							if let Some(extra) = line.extra_of(cell) {
-								let elen = extra.len();
-								if (1..=10).contains(&elen) {
-									text_scratch.u8(LIVE_EXTRA_SHORT_MIN + (elen as u8 - 1));
-									text_scratch.0.extend_from_slice(extra.as_bytes());
-								} else {
-									text_scratch.u8(LIVE_EXTRA_LONG);
-									text_scratch.str(extra);
-								}
-							}
-							k += step;
-						}
-						w.bytes(&text_scratch.0);
-					},
-					_ => {
-						w.size(seg.len());
-						for &cell in seg {
-							w.cell_record(line, cell);
-						}
-					},
-				}
-				pos += consumed;
-			}
-		}
-	}
-	has_links
-}
-
-/// Decodes lines encoded with [`encode_live_lines`].
-pub(crate) fn decode_live_lines(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
-	let mut r = Reader::new(raw);
-	let mut lines = Vec::new();
-	let mut style = Style::DEFAULT;
-	let mut pen = Pen::default();
-	let mut last_link = 0u32;
-	while !r.done() {
-		let header = r.line_header()?;
-		let count = header.count;
-		if header.flags & LIVE_LINE_FAST_ASCII != 0 {
-			let bytes = r.take(count)?;
-			let base = Cell::text('\0', style, 0);
-			let mut cells = Vec::with_capacity(count);
-			cells.extend(bytes.iter().map(|&b| {
-				let mut cell = base;
-				cell.set_ch(char::from(b));
-				cell
-			}));
-			let mut line = Line::from_cells(cells);
-			header.apply(&mut line);
-			lines.push(line);
-			continue;
-		}
-		let mut line = Line::from_cells(Vec::with_capacity(count.min(r.buf.len() * 2)));
-		let mut has_tabs = false;
-		while line.cells().len() < count {
-			let seg = r.u8()?;
-			if seg & LIVE_SEG_SHORT_ASCII != 0 {
-				let len = usize::from(seg & LIVE_SHORT_LEN_MASK);
-				if len == 0 || line.cells().len() + len > count {
-					return Err(Corrupt);
-				}
-				if seg & LIVE_SHORT_PEN_RESET != 0 {
-					style = Style::DEFAULT;
-					pen = Pen::default();
-				} else if seg & LIVE_SHORT_PEN_DELTA != 0 {
-					pen = decode_pen_delta(&pen, &mut r)?;
-					style = Style::new(&pen);
-				}
-				let bytes = r.take(len)?;
-				let base = Cell::text('\0', style, 0);
-				line.cells_mut().extend(bytes.iter().map(|&b| {
-					let mut cell = base;
-					cell.set_ch(char::from(b));
-					cell
-				}));
-				continue;
-			}
-			if seg & LIVE_PEN_RESET != 0 {
-				style = Style::DEFAULT;
-				pen = Pen::default();
-			} else if seg & LIVE_PEN_DELTA != 0 {
-				pen = decode_pen_delta(&pen, &mut r)?;
-				style = Style::new(&pen);
-			}
-			let link = if seg & LIVE_LINK != 0 {
-				let zz = r.uint()?;
-				let d = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
-				let next = i64::from(last_link)
-					.checked_add(d)
-					.and_then(|v| u32::try_from(v).ok())
-					.ok_or(Corrupt)?;
-				last_link = next;
-				next
-			} else {
-				0
-			};
-			let mark = if seg & LIVE_MARK != 0 { r.u8()? } else { 0 };
-			let mut base = Cell::text('\0', style, link);
-			base.set_mark(mark);
-			match seg & LIVE_SEG_MASK {
-				LIVE_SEG_ASCII => {
-					let len = r.size()?;
-					if len == 0 || line.cells().len() + len > count {
-						return Err(Corrupt);
-					}
-					let bytes = r.take(len)?;
-					let cells = line.cells_mut();
-					cells.extend(bytes.iter().map(|&b| {
-						let mut cell = base;
-						cell.set_ch(char::from(b));
-						cell
-					}));
-				},
-				LIVE_SEG_TEXT => {
-					let stream = r.bytes()?;
-					let mut s = Reader::new(stream);
-					let mut spacer = base;
-					spacer.set_width(Width::Spacer);
-					let mut last_cell_col: Option<usize> = None;
-					while !s.done() {
-						let rest = &s.buf[s.at..];
-						let b0 = rest[0];
-						if b0 >= LIVE_EXTRA_SHORT_MIN {
-							s.at += 1;
-							let extra = if b0 <= LIVE_EXTRA_SHORT_MAX {
-								let elen = usize::from(b0 - LIVE_EXTRA_SHORT_MIN) + 1;
-								std::str::from_utf8(s.take(elen)?).map_err(|_| Corrupt)?
-							} else {
-								s.str()?
-							};
-							let col = last_cell_col.ok_or(Corrupt)?;
-							line.set_extra(col, Some(extra));
-							continue;
-						}
-						// Scan up to the next escape byte (>= 0xF5) or end of stream.
-						let chunk_len = rest
-							.iter()
-							.position(|&b| b >= LIVE_EXTRA_SHORT_MIN)
-							.unwrap_or(rest.len());
-						let text = std::str::from_utf8(s.take(chunk_len)?).map_err(|_| Corrupt)?;
-						let cells = line.cells_mut();
-						for ch in text.chars() {
-							let col = cells.len();
-							if char_width(ch) == 2 {
-								if col + 2 > count {
-									return Err(Corrupt);
-								}
-								let mut wide = base;
-								wide.set_ch(ch);
-								wide.set_width(Width::Wide);
-								cells.push(wide);
-								cells.push(spacer);
-							} else {
-								if col + 1 > count {
-									return Err(Corrupt);
-								}
-								let mut narrow = base;
-								narrow.set_ch(ch);
-								cells.push(narrow);
-							}
-							last_cell_col = Some(col);
-						}
-					}
-				},
-				LIVE_SEG_CELLS => {
-					let len = r.size()?;
-					if len == 0 || line.cells().len() + len > count {
-						return Err(Corrupt);
-					}
-					for _ in 0..len {
-						r.cell_record(&mut line, base, &mut has_tabs)?;
-					}
-				},
-				_ => return Err(Corrupt),
-			}
-		}
-		if has_tabs {
-			validate_output_tabs(&line)?;
-		}
-		header.apply(&mut line);
-		lines.push(line);
-	}
-	Ok(lines)
-}
-
-/// How a page's packed lines are encoded and compressed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Codec {
-	/// Compact process-local live encoding (`encode_live_lines`) prefixed with a
-	/// 4-byte raw-length header whose top 2 bits ([`LIVE_MODE_MASK`]) select one
-	/// of four storage modes: [`LIVE_MODE_LZ4`], [`LIVE_MODE_HUFF`],
-	/// [`LIVE_MODE_UTF8BP`], or [`LIVE_MODE_RAW`].
-	Live,
-	/// Snapshot encoding (`encode_lines`) compressed with zlib deflate:
-	/// snapshots, and the pages restored from them.
-	Deflate,
-}
-
-/// Mode bits in the top 2 bits of [`Codec::Live`]'s 4-byte raw-length header
-/// (raw page length is always well under 1 GiB):
-/// - `00`: LZ4 block (`lz4_flex`)
-/// - `01`: Canonical 11-bit Huffman (`raw -> huff`)
-/// - `10`: UTF-8 codepoint bitpack (`raw -> utf8bp`)
-/// - `11`: Stored raw bytes (when nothing shrinks)
-pub(super) const LIVE_MODE_MASK: u32 = 0b11 << 30;
-pub(super) const LIVE_MODE_LZ4: u32 = 0b00 << 30;
-pub(super) const LIVE_MODE_HUFF: u32 = 0b01 << 30;
-pub(super) const LIVE_MODE_UTF8BP: u32 = 0b10 << 30;
-pub(super) const LIVE_MODE_RAW: u32 = 0b11 << 30;
-
-/// Maximum Huffman code length (bits); guarantees an O(1) 2048-entry decode
-/// table (`4 KiB`, fits in L1 cache) and fast length-limited canonical trees.
+/// Maximum canonical Huffman code length (bits); yields a 2048-entry (4 KiB)
+/// L1-resident decode table.
 const HUFF_MAX_BITS: usize = 11;
 const HUFF_TABLE_SIZE: usize = 1 << HUFF_MAX_BITS;
 
-/// Bit writer packing MSB-first bits into a byte vector.
+/// MSB-first bit writer into a byte vector.
 struct BitWriter<'a> {
 	out:  &'a mut Vec<u8>,
 	acc:  u64,
@@ -1195,9 +1068,8 @@ impl<'a> BitReader<'a> {
 	}
 }
 
-/// Computes length-limited (≤ [`HUFF_MAX_BITS`]) canonical Huffman code lengths
-/// for `counts`. Returns `None` if input is empty or degenerate (single
-/// symbol).
+/// Computes length-limited (≤ [`HUFF_MAX_BITS`]) canonical Huffman code
+/// lengths.
 fn huff_build_lengths(counts: &[u32; 256]) -> Option<[u8; 256]> {
 	let mut syms: [(u32, u8); 256] = [(0, 0); 256];
 	let mut n = 0usize;
@@ -1320,8 +1192,6 @@ fn huff_canonical_codes(lengths: &[u8; 256]) -> [u16; 256] {
 	codes
 }
 
-/// Precomputed canonical 11-bit Huffman plan (exact encoded byte size known
-/// before touching `src` again).
 struct HuffPlan {
 	lengths:     [u8; 256],
 	min_sym:     usize,
@@ -1364,8 +1234,15 @@ impl HuffPlan {
 	}
 }
 
-/// Decodes `orig_len` bytes from a canonical 11-bit Huffman payload.
-fn huff_decode(src: &[u8], orig_len: usize) -> Result<Vec<u8>, Corrupt> {
+/// Decodes a canonical 11-bit Huffman block (`[orig_len: u32 LE][payload]`)
+/// into `out`.
+pub(crate) fn decompress_huff_into(packed: &[u8], out: &mut Vec<u8>) -> Result<(), Corrupt> {
+	let header: [u8; 4] = packed
+		.get(..4)
+		.and_then(|s| s.try_into().ok())
+		.ok_or(Corrupt)?;
+	let orig_len = u32::from_le_bytes(header) as usize;
+	let src = &packed[4..];
 	if src.len() < 2 {
 		return Err(Corrupt);
 	}
@@ -1404,7 +1281,8 @@ fn huff_decode(src: &[u8], orig_len: usize) -> Result<Vec<u8>, Corrupt> {
 	}
 
 	let mut br = BitReader::new(&src[2 + nibble_bytes..]);
-	let mut out = Vec::with_capacity(orig_len);
+	out.clear();
+	out.reserve(orig_len);
 	for _ in 0..orig_len {
 		let idx = br.peek(HUFF_MAX_BITS as u32) as usize;
 		let entry = table[idx];
@@ -1415,11 +1293,11 @@ fn huff_decode(src: &[u8], orig_len: usize) -> Result<Vec<u8>, Corrupt> {
 		br.consume(len)?;
 		out.push((entry >> 4) as u8);
 	}
-	Ok(out)
+	Ok(())
 }
 
 /// Bit-packs UTF-8 sequences in `src` by stripping continuation-byte `10`
-/// framing prefixes.
+/// framing prefixes, returning `true` iff output stays strictly under `budget`.
 fn utf8bp_encode_if_smaller(src: &[u8], budget: usize, out: &mut Vec<u8>) -> bool {
 	let start = out.len();
 	let mut bw = BitWriter::new(out);
@@ -1473,10 +1351,17 @@ fn utf8bp_encode_if_smaller(src: &[u8], budget: usize, out: &mut Vec<u8>) -> boo
 	true
 }
 
-/// Decodes `orig_len` bytes packed with [`utf8bp_encode_if_smaller`].
-fn utf8bp_decode(src: &[u8], orig_len: usize) -> Result<Vec<u8>, Corrupt> {
-	let mut br = BitReader::new(src);
-	let mut out = Vec::with_capacity(orig_len);
+/// Decodes a UTF-8 codepoint bitpack block (`[orig_len: u32 LE][payload]`) into
+/// `out`.
+pub(crate) fn decompress_utf8bp_into(packed: &[u8], out: &mut Vec<u8>) -> Result<(), Corrupt> {
+	let header: [u8; 4] = packed
+		.get(..4)
+		.and_then(|s| s.try_into().ok())
+		.ok_or(Corrupt)?;
+	let orig_len = u32::from_le_bytes(header) as usize;
+	let mut br = BitReader::new(&packed[4..]);
+	out.clear();
+	out.reserve(orig_len);
 	while out.len() < orig_len {
 		let lead = br.peek(4);
 		if lead < 8 {
@@ -1509,20 +1394,11 @@ fn utf8bp_decode(src: &[u8], orig_len: usize) -> Result<Vec<u8>, Corrupt> {
 	if out.len() != orig_len {
 		return Err(Corrupt);
 	}
-	Ok(out)
+	Ok(())
 }
 
-/// Counts byte frequencies in `src`.
-fn count_bytes(src: &[u8]) -> [u32; 256] {
-	let mut counts = [0u32; 256];
-	for &b in src {
-		counts[usize::from(b)] += 1;
-	}
-	counts
-}
-
-/// Exact lower bound (bytes) on [`utf8bp_encode_if_smaller`] output from byte
-/// counts alone (each valid 2/3/4-byte UTF-8 leader saves 3/5/7 bits at most).
+/// Exact lower bound (bytes) on UTF-8 codepoint bitpack output from byte
+/// counts.
 fn utf8bp_min_bytes(raw_len: usize, counts: &[u32; 256]) -> usize {
 	let c2: usize = counts[0xc2..=0xdf].iter().map(|&c| c as usize).sum();
 	let c3: usize = counts[0xe0..=0xef].iter().map(|&c| c as usize).sum();
@@ -1531,73 +1407,104 @@ fn utf8bp_min_bytes(raw_len: usize, counts: &[u32; 256]) -> usize {
 	raw_len.saturating_sub(max_saved_bytes)
 }
 
-/// Compresses `raw` for [`Codec::Live`] into `dst` (reusing `scratch` so zero
-/// temporary heap allocations occur per page), picking the smallest among LZ4,
-/// UTF-8 codepoint bitpack, Huffman, or raw.
-pub(super) fn compress_live_into(raw: &[u8], dst: &mut Vec<u8>, scratch: &mut Vec<u8>) {
-	let max_lz4 = lz4_flex::block::get_maximum_output_size(raw.len());
-	dst.resize(4 + max_lz4, 0);
-	let lz4_len = lz4_flex::block::compress_into(raw, &mut dst[4..]).ok();
-	let lz4_best = lz4_len.filter(|&n| n < raw.len());
+/// Entropy compression winner from [`compress_entropy_into`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntropyKind {
+	Huff,
+	Utf8Bp,
+}
 
-	// Fast path: LZ4 already compressed strongly (<= 75% of raw, e.g.
-	// gitlog/logseq/repeat). Keep bare LZ4 so fast log streams pay zero
-	// second-stage Huffman CPU overhead; only fall through to Huffman/UTF8BP
-	// on high-entropy pages where LZ4 could not shrink well.
-	if let Some(n) = lz4_best
-		&& n * 4 <= raw.len() * 3
-	{
-		dst[..4].copy_from_slice(&((raw.len() as u32) | LIVE_MODE_LZ4).to_le_bytes());
-		dst.truncate(4 + n);
-		return;
+/// Compresses high-entropy `raw` bytes into `dst` (prefixed with 4-byte LE raw
+/// length) using whichever of UTF-8 codepoint bitpacking or canonical 11-bit
+/// Huffman beats `budget` (total bytes including the 4-byte prefix). Uses byte
+/// frequencies to run at most one entropy encoder per page.
+pub(crate) fn compress_entropy_into(
+	raw: &[u8],
+	budget: usize,
+	dst: &mut Vec<u8>,
+) -> Option<EntropyKind> {
+	let raw_len = u32::try_from(raw.len()).ok()?;
+	if budget <= 8 || raw.len() < 64 {
+		return None;
 	}
+	let mut counts = [0u32; 256];
+	for &b in raw {
+		counts[usize::from(b)] += 1;
+	}
+	let payload_budget = budget - 4;
+	let huff_plan = HuffPlan::build(&counts).filter(|p| p.total_bytes < payload_budget);
+	let best_without_utf8bp = huff_plan.as_ref().map_or(payload_budget, |p| p.total_bytes);
 
-	let counts = count_bytes(raw);
-	let lz4_or_raw = lz4_best.unwrap_or(raw.len());
-
-	// Exact Huffman size is known in ~2 µs without scanning `raw` again!
-	let huff_plan = HuffPlan::build(&counts).filter(|p| p.total_bytes < lz4_or_raw);
-	let best_without_utf8bp = huff_plan.as_ref().map_or(lz4_or_raw, |p| p.total_bytes);
-
-	// Only run UTF-8 bitpack when its exact lower bound from byte frequencies
-	// can beat both LZ4 and Huffman — so at most ONE entropy encoder ever runs
-	// per page.
 	if utf8bp_min_bytes(raw.len(), &counts) < best_without_utf8bp {
-		scratch.clear();
-		scratch.extend_from_slice(&((raw.len() as u32) | LIVE_MODE_UTF8BP).to_le_bytes());
-		if utf8bp_encode_if_smaller(raw, best_without_utf8bp, scratch) {
-			std::mem::swap(dst, scratch);
-			return;
+		dst.clear();
+		dst.extend_from_slice(&raw_len.to_le_bytes());
+		if utf8bp_encode_if_smaller(raw, best_without_utf8bp, dst) {
+			return Some(EntropyKind::Utf8Bp);
 		}
 	}
 
 	if let Some(plan) = huff_plan {
 		dst.clear();
 		dst.reserve(4 + plan.total_bytes);
-		dst.extend_from_slice(&((raw.len() as u32) | LIVE_MODE_HUFF).to_le_bytes());
+		dst.extend_from_slice(&raw_len.to_le_bytes());
 		plan.encode(raw, dst);
-		return;
+		return Some(EntropyKind::Huff);
 	}
+	None
+}
 
-	if let Some(n) = lz4_best {
-		dst[..4].copy_from_slice(&((raw.len() as u32) | LIVE_MODE_LZ4).to_le_bytes());
-		dst.truncate(4 + n);
-		return;
-	}
-
-	dst[..4].copy_from_slice(&((raw.len() as u32) | LIVE_MODE_RAW).to_le_bytes());
-	dst[4..4 + raw.len()].copy_from_slice(raw);
-	dst.truncate(4 + raw.len());
+/// How a page's packed lines are stored in memory or snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Codec {
+	/// Standard snapshot wire bytes ([`encode_lines`]), uncompressed.
+	Wire,
+	/// LZ4-compressed standard wire bytes (4-byte LE uncompressed length
+	/// followed by an LZ4 block).
+	WireLz4,
+	/// Canonical 11-bit Huffman over standard wire bytes (4-byte LE raw length
+	/// followed by Huffman block).
+	WireHuff,
+	/// UTF-8 codepoint bitpack over standard wire bytes (4-byte LE raw length
+	/// followed by bitpacked stream).
+	WireUtf8Bp,
+	/// Live-extended in-memory format ([`encode_live`]) containing live-only
+	/// segments (`SEG_BLANK`, `SEG_WIDE_UTF8`, `SEG_PEN_DELTA`,
+	/// `SEG_PEN_RESET`), uncompressed.
+	Live,
+	/// LZ4-compressed [`Codec::Live`] bytes.
+	LiveLz4,
+	/// Canonical 11-bit Huffman over [`Codec::Live`] bytes.
+	LiveHuff,
+	/// UTF-8 codepoint bitpack over [`Codec::Live`] bytes.
+	LiveUtf8Bp,
+	/// zlib deflate over standard wire bytes: snapshots and restored pages.
+	Deflate,
 }
 
 impl Codec {
 	/// `raw` compressed.
 	pub(crate) fn compress(self, raw: &[u8]) -> Box<[u8]> {
 		match self {
-			Self::Live => {
+			Self::Wire | Self::Live => Box::from(raw),
+			Self::WireLz4 | Self::LiveLz4 => {
+				lz4_flex::block::compress_prepend_size(raw).into_boxed_slice()
+			},
+			Self::WireHuff | Self::LiveHuff => {
+				let mut counts = [0u32; 256];
+				for &b in raw {
+					counts[usize::from(b)] += 1;
+				}
 				let mut out = Vec::new();
-				let mut scratch = Vec::new();
-				compress_live_into(raw, &mut out, &mut scratch);
+				out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+				if let Some(plan) = HuffPlan::build(&counts) {
+					plan.encode(raw, &mut out);
+				}
+				out.into_boxed_slice()
+			},
+			Self::WireUtf8Bp | Self::LiveUtf8Bp => {
+				let mut out = Vec::new();
+				out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+				let _ = utf8bp_encode_if_smaller(raw, usize::MAX, &mut out);
 				out.into_boxed_slice()
 			},
 			Self::Deflate => miniz_oxide::deflate::compress_to_vec(raw, 1).into_boxed_slice(),
@@ -1607,53 +1514,817 @@ impl Codec {
 	/// The raw bytes [`Codec::compress`] compressed.
 	pub(crate) fn decompress(self, packed: &[u8]) -> Result<Vec<u8>, Corrupt> {
 		match self {
-			Self::Live => {
-				let header = packed.first_chunk::<4>().ok_or(Corrupt)?;
-				let word = u32::from_le_bytes(*header);
-				let mode = word & LIVE_MODE_MASK;
-				let len = (word & !LIVE_MODE_MASK) as usize;
-				match mode {
-					LIVE_MODE_LZ4 => lz4_flex::block::decompress(&packed[4..], len).map_err(|_| Corrupt),
-					LIVE_MODE_HUFF => huff_decode(&packed[4..], len),
-					LIVE_MODE_UTF8BP => utf8bp_decode(&packed[4..], len),
-					LIVE_MODE_RAW => {
-						if packed.len() != len + 4 {
-							return Err(Corrupt);
-						}
-						Ok(packed[4..].to_vec())
-					},
-					_ => Err(Corrupt),
-				}
+			Self::Wire | Self::Live => Ok(packed.to_vec()),
+			Self::WireLz4 | Self::LiveLz4 => {
+				lz4_flex::block::decompress_size_prepended(packed).map_err(|_| Corrupt)
+			},
+			Self::WireHuff | Self::LiveHuff => {
+				let mut out = Vec::new();
+				decompress_huff_into(packed, &mut out)?;
+				Ok(out)
+			},
+			Self::WireUtf8Bp | Self::LiveUtf8Bp => {
+				let mut out = Vec::new();
+				decompress_utf8bp_into(packed, &mut out)?;
+				Ok(out)
 			},
 			Self::Deflate => miniz_oxide::inflate::decompress_to_vec(packed).map_err(|_| Corrupt),
 		}
 	}
 
-	/// Decompresses and decodes `packed` directly into lines.
-	pub(crate) fn decode_lines(self, packed: &[u8]) -> Result<Vec<Line>, Corrupt> {
+	/// Decompresses a live/wire compressed codec into reusable `out`.
+	pub(crate) fn decompress_into(self, packed: &[u8], out: &mut Vec<u8>) -> Result<(), Corrupt> {
 		match self {
-			Self::Live => {
-				let header = packed.first_chunk::<4>().ok_or(Corrupt)?;
-				let word = u32::from_le_bytes(*header);
-				if word & LIVE_MODE_MASK == LIVE_MODE_RAW {
-					let len = (word & !LIVE_MODE_MASK) as usize;
-					if packed.len() != len + 4 {
-						return Err(Corrupt);
-					}
-					return decode_live_lines(&packed[4..]);
-				}
-				decode_live_lines(&self.decompress(packed)?)
+			Self::WireLz4 | Self::LiveLz4 => decompress_live_lz4_into(packed, out),
+			Self::WireHuff | Self::LiveHuff => decompress_huff_into(packed, out),
+			Self::WireUtf8Bp | Self::LiveUtf8Bp => decompress_utf8bp_into(packed, out),
+			Self::Wire | Self::Live => {
+				out.clear();
+				out.extend_from_slice(packed);
+				Ok(())
 			},
-			Self::Deflate => decode_lines(&self.decompress(packed)?),
+			Self::Deflate => {
+				*out = miniz_oxide::inflate::decompress_to_vec(packed).map_err(|_| Corrupt)?;
+				Ok(())
+			},
+		}
+	}
+
+	/// Whether this codec wraps its bytes in an LZ4 block.
+	pub(crate) const fn is_lz4(self) -> bool {
+		matches!(self, Self::WireLz4 | Self::LiveLz4)
+	}
+
+	/// Whether this codec stores compressed bytes (LZ4, Huffman, or UTF-8
+	/// bitpack).
+	pub(crate) const fn is_compressed_live(self) -> bool {
+		matches!(
+			self,
+			Self::WireLz4
+				| Self::LiveLz4
+				| Self::WireHuff
+				| Self::LiveHuff
+				| Self::WireUtf8Bp
+				| Self::LiveUtf8Bp
+		)
+	}
+
+	/// Whether this codec already holds standard snapshot wire bytes (no
+	/// live-only segments).
+	pub(crate) const fn is_wire(self) -> bool {
+		matches!(self, Self::Wire | Self::WireLz4 | Self::WireHuff | Self::WireUtf8Bp | Self::Deflate)
+	}
+
+	/// Returns the LZ4-compressed counterpart for a live/wire codec.
+	pub(crate) const fn as_lz4(self) -> Self {
+		match self {
+			Self::Wire | Self::WireLz4 | Self::WireHuff | Self::WireUtf8Bp => Self::WireLz4,
+			Self::Live | Self::LiveLz4 | Self::LiveHuff | Self::LiveUtf8Bp => Self::LiveLz4,
+			Self::Deflate => Self::Deflate,
+		}
+	}
+
+	/// Returns the entropy-compressed counterpart for a live/wire codec.
+	pub(crate) const fn as_entropy(self, kind: EntropyKind) -> Self {
+		match (self.is_wire(), kind) {
+			(true, EntropyKind::Huff) => Self::WireHuff,
+			(true, EntropyKind::Utf8Bp) => Self::WireUtf8Bp,
+			(false, EntropyKind::Huff) => Self::LiveHuff,
+			(false, EntropyKind::Utf8Bp) => Self::LiveUtf8Bp,
+		}
+	}
+
+	/// Returns the uncompressed counterpart for a live/wire codec.
+	pub(crate) const fn as_raw(self) -> Self {
+		match self {
+			Self::Wire | Self::WireLz4 | Self::WireHuff | Self::WireUtf8Bp => Self::Wire,
+			Self::Live | Self::LiveLz4 | Self::LiveHuff | Self::LiveUtf8Bp => Self::Live,
+			Self::Deflate => Self::Deflate,
 		}
 	}
 }
 
-/// Packs `lines` into `w` (raw, uncompressed).
+/// Fast O(1) compressibility probe over [`Codec::Live`] / [`Codec::Wire`]
+/// bytes: samples 4-byte windows from two short strips of the page into a
+/// 64-entry register-resident table and returns `true` when repeat density
+/// indicates LZ4 will shrink the page materially.
+#[cfg(native)]
+pub(crate) fn looks_compressible(data: &[u8]) -> bool {
+	if data.len() < 256 {
+		return false;
+	}
+	// Large pages (> 32 KiB, e.g. dense multi-byte Unicode / combining marks)
+	// straddle macOS xzone allocator buckets (32 KiB -> 48 KiB), so even modest
+	// 15-20% LZ4 savings cut RSS dramatically; probe every byte for them.
+	if data.len() > 32 * 1024 {
+		let mut occ = [0u64; 4];
+		let mut tags = [0u32; 256];
+		let mut hits = 0usize;
+		let ptr = data.as_ptr();
+		let mut probe = |start: usize, end: usize| -> bool {
+			let mut pos = start;
+			while pos <= end {
+				// SAFETY: `pos <= end <= data.len() - 4`.
+				let word = unsafe { ptr.add(pos).cast::<u32>().read_unaligned() };
+				let h = (word.wrapping_mul(2_654_435_761) >> 24) as usize;
+				let mask = 1u64 << (h & 63);
+				if occ[h >> 6] & mask != 0 && tags[h] == word {
+					hits += 1;
+					if hits >= 8 {
+						return true;
+					}
+				} else {
+					occ[h >> 6] |= mask;
+					tags[h] = word;
+				}
+				pos += 1;
+			}
+			false
+		};
+		let last = data.len() - 4;
+		return probe(0, last.min(160)) || probe(data.len() / 2, (data.len() / 2 + 160).min(last));
+	}
+	let mut occ = 0u64;
+	let mut tags = [0u32; 64];
+	let mut hits = 0usize;
+	let ptr = data.as_ptr();
+	let mut probe = |start: usize, end: usize| -> bool {
+		let mut pos = start;
+		while pos <= end {
+			// SAFETY: `pos <= end <= data.len() - 4`.
+			let word = unsafe { ptr.add(pos).cast::<u32>().read_unaligned() };
+			let h = (word.wrapping_mul(2_654_435_761) >> 26) as usize;
+			let mask = 1u64 << h;
+			if occ & mask != 0 && tags[h] == word {
+				hits += 1;
+				if hits >= 10 {
+					return true;
+				}
+			} else {
+				occ |= mask;
+				tags[h] = word;
+			}
+			pos += 4;
+		}
+		false
+	};
+	let last = data.len() - 4;
+	if probe(0, last.min(192)) {
+		return true;
+	}
+	if last > 512 {
+		let mid = data.len() / 2;
+		if probe(mid, (mid + 192).min(last)) {
+			return true;
+		}
+	}
+	false
+}
+
+/// Compresses `raw` as standard LZ4 block format with a 4-byte LE uncompressed
+/// length prefix using an accelerated hash-table encoder that skips
+/// incompressible regions rapidly (identical wire format to `lz4_flex`,
+/// decoded by `lz4_flex::block::decompress_into`).
+///
+/// Uses a fixed 4096-entry `u16` hash table (8 KiB, fits in L1 cache) when
+/// `raw.len() <= u16::MAX`, falling back to `lz4_flex` for larger pages.
+#[cfg(native)]
+pub(crate) fn compress_fast_lz4_into<'a>(
+	raw: &[u8],
+	out: &'a mut Vec<u8>,
+	table: &mut [u16; 4096],
+	large: &mut Option<lz4_flex::block::CompressTable>,
+) -> Option<&'a [u8]> {
+	const MIN_MATCH: usize = 4;
+	const MFLIMIT: usize = 12;
+	const LAST_LITERALS: usize = 5;
+
+	let len = raw.len();
+	let raw_len = u32::try_from(len).ok()?;
+	let max = 4 + lz4_flex::block::get_maximum_output_size(len);
+	if out.len() < max {
+		out.resize(max, 0);
+	}
+	out[..4].copy_from_slice(&raw_len.to_le_bytes());
+
+	if len < MFLIMIT + 1 || len > usize::from(u16::MAX) {
+		let tbl = large.get_or_insert_with(lz4_flex::block::CompressTable::large);
+		let n = lz4_flex::block::compress_into_with_table(raw, &mut out[4..], tbl).ok()?;
+		return Some(&out[..4 + n]);
+	}
+
+	// Zero the 8 KiB L1-resident hash table (single vectorized memset).
+	table.fill(0);
+
+	// For > 32 KiB pages (e.g. dense Unicode/grapheme pages that cross 32 KiB
+	// allocator size classes), use step=1 / shift=5 to keep compression tight;
+	// for <= 32 KiB pages, start at step=3 / shift=3 for ~2x faster CPU on
+	// gitlog/logseq/repeat while preserving high compression ratios.
+	let (init_step, skip_trigger, shift) = if len > 32 * 1024 {
+		(1usize, 32usize, 5u32)
+	} else {
+		(3usize, 24usize, 3u32)
+	};
+
+	// SAFETY: `out` has length `>= 4 + get_maximum_output_size(len)`, so every
+	// valid LZ4 emission stays strictly inside `out[4..]`; `src` reads stay
+	// strictly within `0..len` (4-byte probes stop at `mflimit = len - 12`,
+	// 8-byte match extensions stop before `match_limit = len - 5`).
+	unsafe {
+		let src = raw.as_ptr();
+		let dst_base = out.as_mut_ptr().add(4);
+		let mut dst = dst_base;
+		let mflimit = len - MFLIMIT;
+		let match_limit = len - LAST_LITERALS;
+
+		let mut anchor = 0usize;
+
+		#[inline(always)]
+		const fn hash4(v: u32) -> usize {
+			(v.wrapping_mul(2_654_435_761) >> 20) as usize
+		}
+
+		#[inline(always)]
+		const unsafe fn read_u32(p: *const u8) -> u32 {
+			// SAFETY: caller guarantees 4 readable bytes at `p`.
+			unsafe { p.cast::<u32>().read_unaligned() }
+		}
+
+		#[inline(always)]
+		const unsafe fn read_u64(p: *const u8) -> u64 {
+			// SAFETY: caller guarantees 8 readable bytes at `p`.
+			unsafe { p.cast::<u64>().read_unaligned() }
+		}
+
+		#[inline(always)]
+		unsafe fn wild_copy(mut src: *const u8, mut dst: *mut u8, n: usize) -> *mut u8 {
+			// SAFETY: caller guarantees `src` and `dst` have at least `n`
+			// valid bytes plus 8-byte slop, or falls back to exact copy.
+			unsafe {
+				let end = dst.add(n);
+				while dst < end {
+					std::ptr::copy_nonoverlapping(src, dst, 8);
+					src = src.add(8);
+					dst = dst.add(8);
+				}
+				end
+			}
+		}
+
+		// Prime slot 0 and start searching at byte 1.
+		table[hash4(read_u32(src))] = 0;
+		let mut ip = 1usize;
+
+		// Early bailout: after compressing the first quarter of a >= 8 KiB
+		// page, if output is already >= 92% of input consumed, the page is
+		// unlikely to clear the 7/8 live-storage threshold.
+		let bail_ip = if len >= 8192 { len / 4 } else { usize::MAX };
+		let mut checked_bail = false;
+
+		'main: loop {
+			if !checked_bail && anchor >= bail_ip {
+				checked_bail = true;
+				let produced = dst.offset_from(dst_base) as usize;
+				if produced * 25 > anchor * 23 {
+					return None;
+				}
+			}
+			let mut forward_ip = ip;
+			let mut step = init_step;
+			let mut search_match_nb = skip_trigger;
+			let mut ref_pos: usize;
+
+			// Find a 4-byte match.
+			loop {
+				ip = forward_ip;
+				forward_ip += step;
+				step = search_match_nb >> shift;
+				search_match_nb += 1;
+				if forward_ip > mflimit {
+					break 'main;
+				}
+				let v = read_u32(src.add(ip));
+				let h = hash4(v);
+				ref_pos = usize::from(*table.get_unchecked(h));
+				*table.get_unchecked_mut(h) = ip as u16;
+				if ref_pos < ip && read_u32(src.add(ref_pos)) == v {
+					break;
+				}
+			}
+
+			// Catch up backwards while bytes before match agree.
+			while ip > anchor && ref_pos > 0 && *src.add(ip - 1) == *src.add(ref_pos - 1) {
+				ip -= 1;
+				ref_pos -= 1;
+			}
+
+			// Emit literal length + literals.
+			let lit_len = ip - anchor;
+			let mut token_ptr = dst;
+			dst = dst.add(1);
+			if lit_len >= 15 {
+				*token_ptr = 15 << 4;
+				let mut rem = lit_len - 15;
+				while rem >= 255 {
+					*dst = 255;
+					dst = dst.add(1);
+					rem -= 255;
+				}
+				*dst = rem as u8;
+				dst = dst.add(1);
+			} else {
+				*token_ptr = (lit_len as u8) << 4;
+			}
+			if lit_len > 0 {
+				let dst_end = dst_base.add(max - 4);
+				if anchor + lit_len + 8 <= len && dst.add(lit_len + 8) <= dst_end {
+					dst = wild_copy(src.add(anchor), dst, lit_len);
+				} else {
+					std::ptr::copy_nonoverlapping(src.add(anchor), dst, lit_len);
+					dst = dst.add(lit_len);
+				}
+			}
+
+			// Emit match offset and match length; loop cleanly for consecutive
+			// matches.
+			loop {
+				let offset = (ip - ref_pos) as u16;
+				dst.cast::<u16>().write_unaligned(offset.to_le());
+				dst = dst.add(2);
+
+				ip += MIN_MATCH;
+				ref_pos += MIN_MATCH;
+				let match_start = ip;
+				let mut matched_to_end = true;
+				while ip + 8 <= match_limit {
+					let diff = read_u64(src.add(ip)) ^ read_u64(src.add(ref_pos));
+					if diff == 0 {
+						ip += 8;
+						ref_pos += 8;
+					} else {
+						ip += (diff.to_le().trailing_zeros() >> 3) as usize;
+						matched_to_end = false;
+						break;
+					}
+				}
+				if matched_to_end {
+					while ip < match_limit && *src.add(ip) == *src.add(ref_pos) {
+						ip += 1;
+						ref_pos += 1;
+					}
+				}
+				let match_len = ip - match_start;
+				if match_len >= 15 {
+					*token_ptr |= 15;
+					let mut rem = match_len - 15;
+					while rem >= 255 {
+						*dst = 255;
+						dst = dst.add(1);
+						rem -= 255;
+					}
+					*dst = rem as u8;
+					dst = dst.add(1);
+				} else {
+					*token_ptr |= match_len as u8;
+				}
+
+				anchor = ip;
+				if ip >= mflimit {
+					break 'main;
+				}
+				// Insert position just before end of match for chaining.
+				*table.get_unchecked_mut(hash4(read_u32(src.add(ip - 2)))) = (ip - 2) as u16;
+				let v = read_u32(src.add(ip));
+				let h = hash4(v);
+				ref_pos = usize::from(*table.get_unchecked(h));
+				*table.get_unchecked_mut(h) = ip as u16;
+				if ref_pos < ip && read_u32(src.add(ref_pos)) == v {
+					token_ptr = dst;
+					dst = dst.add(1);
+					*token_ptr = 0;
+					continue;
+				}
+				ip += 1;
+				break;
+			}
+		}
+
+		// Emit final literals (at least LAST_LITERALS bytes).
+		let last_lit = len - anchor;
+		let token_ptr = dst;
+		dst = dst.add(1);
+		if last_lit >= 15 {
+			*token_ptr = 15 << 4;
+			let mut rem = last_lit - 15;
+			while rem >= 255 {
+				*dst = 255;
+				dst = dst.add(1);
+				rem -= 255;
+			}
+			*dst = rem as u8;
+			dst = dst.add(1);
+		} else {
+			*token_ptr = (last_lit as u8) << 4;
+		}
+		if last_lit > 0 {
+			std::ptr::copy_nonoverlapping(src.add(anchor), dst, last_lit);
+			dst = dst.add(last_lit);
+		}
+		let written = dst.offset_from(dst_base) as usize;
+		Some(&out[..4 + written])
+	}
+}
+
+/// Compresses `raw` as [`Codec::LiveLz4`] (4-byte LE uncompressed length +
+/// LZ4 block) into `out` reusing `small`/`large` hash tables to avoid per-page
+/// heap allocations (full-effort LZ4 for bounded overflow stores).
+#[cfg(native)]
+pub(crate) fn compress_live_lz4_into<'a>(
+	raw: &[u8],
+	out: &'a mut Vec<u8>,
+	small: &mut lz4_flex::block::CompressTable,
+	large: &mut Option<lz4_flex::block::CompressTable>,
+) -> Option<&'a [u8]> {
+	let raw_len = u32::try_from(raw.len()).ok()?;
+	let max = 4 + lz4_flex::block::get_maximum_output_size(raw.len());
+	if out.len() < max {
+		out.resize(max, 0);
+	}
+	out[..4].copy_from_slice(&raw_len.to_le_bytes());
+	let table = if raw.len() < usize::from(u16::MAX) {
+		small
+	} else {
+		large.get_or_insert_with(lz4_flex::block::CompressTable::large)
+	};
+	let n = lz4_flex::block::compress_into_with_table(raw, &mut out[4..], table).ok()?;
+	Some(&out[..4 + n])
+}
+
+/// Decompresses [`Codec::LiveLz4`] `packed` bytes into `out`, reusing its
+/// capacity across pages.
+pub(crate) fn decompress_live_lz4_into(packed: &[u8], out: &mut Vec<u8>) -> Result<(), Corrupt> {
+	let header: [u8; 4] = packed
+		.get(..4)
+		.and_then(|s| s.try_into().ok())
+		.ok_or(Corrupt)?;
+	let len = u32::from_le_bytes(header) as usize;
+	if out.len() < len {
+		out.resize(len, 0);
+	}
+	let n = lz4_flex::block::decompress_into(&packed[4..], &mut out[..len]).map_err(|_| Corrupt)?;
+	if n != len {
+		return Err(Corrupt);
+	}
+	out.truncate(len);
+	Ok(())
+}
+
+/// Decodes `packed` bytes stored with `codec` without copying when
+/// uncompressed.
+pub(crate) fn decode_packed(codec: Codec, packed: &[u8]) -> Result<Vec<Line>, Corrupt> {
+	match codec {
+		Codec::Wire => decode_lines(packed),
+		Codec::WireLz4 | Codec::WireHuff | Codec::WireUtf8Bp | Codec::Deflate => {
+			decode_lines(&codec.decompress(packed)?)
+		},
+		Codec::Live => decode_live(packed),
+		Codec::LiveLz4 | Codec::LiveHuff | Codec::LiveUtf8Bp => {
+			decode_live(&codec.decompress(packed)?)
+		},
+	}
+}
+
+/// Transcodes [`Codec::Live`] (or [`Codec::Wire`]) bytes directly into standard
+/// snapshot wire bytes ([`encode_lines`]) without materializing [`Line`] or
+/// `Vec<Cell>` allocations. When `strip_links` is `true`, clears `SEG_LINK` and
+/// drops link id varints on the fly.
+pub(crate) fn live_to_wire_ex(
+	live: &[u8],
+	out: &mut Vec<u8>,
+	strip_links: bool,
+) -> Result<(), Corrupt> {
+	let mut r = Reader::new(live);
+	let mut copied_up_to = 0usize;
+
+	let flush = |out: &mut Vec<u8>, copied_up_to: &mut usize, to: usize| {
+		if *copied_up_to < to {
+			out.extend_from_slice(&live[*copied_up_to..to]);
+			*copied_up_to = to;
+		}
+	};
+
+	while !r.done() {
+		let flags = r.u8()?;
+		if flags & LINE_SURFACE != 0 {
+			let _ = r.u32()?;
+		}
+		if flags & LINE_BAR != 0 {
+			let _ = r.bytes()?;
+		}
+		let count = r.size()?;
+		let mut cells = 0usize;
+		let mut live_pen_state = Pen::default();
+		let mut live_pen_buf = [0u8; 14];
+		live_pen_buf[..5].copy_from_slice(&DEFAULT_PEN_BYTES);
+		let mut live_pen_len = 5usize;
+		let mut wire_pen_is_default = true;
+		let mut wire_matches_live = true;
+
+		while cells < count {
+			let seg_pos = r.at;
+			let seg = r.u8()?;
+			if seg == SEG_BLANK {
+				let len = r.size()?;
+				if len == 0 || cells + len > count {
+					return Err(Corrupt);
+				}
+				cells += len;
+				flush(out, &mut copied_up_to, seg_pos);
+				if wire_pen_is_default {
+					out.push(SEG_PLAIN);
+				} else {
+					out.push(SEG_PLAIN | SEG_PEN);
+					out.extend_from_slice(&DEFAULT_PEN_BYTES);
+				}
+				let mut hdr = [0u8; 20];
+				let n1 = write_varint(len as u64, &mut hdr);
+				let n2 = write_varint(len as u64, &mut hdr[n1..]);
+				out.extend_from_slice(&hdr[..n1 + n2]);
+				out.resize(out.len() + len, 0);
+				copied_up_to = r.at;
+				wire_pen_is_default = true;
+				wire_matches_live = live_pen_buf[..live_pen_len] == DEFAULT_PEN_BYTES[..];
+				continue;
+			}
+
+			let after_seg = r.at;
+			let mut has_live_pen = false;
+			if seg & SEG_PEN_RESET != 0 {
+				has_live_pen = true;
+				live_pen_state = Pen::default();
+				live_pen_buf[..5].copy_from_slice(&DEFAULT_PEN_BYTES);
+				live_pen_len = 5;
+			} else if seg & SEG_PEN_DELTA != 0 {
+				has_live_pen = true;
+				live_pen_state = decode_pen_delta(&live_pen_state, &mut r)?;
+				live_pen_len = Style::new(&live_pen_state).encode_wire(&mut live_pen_buf);
+			} else if seg & SEG_PEN != 0 {
+				let pen_start = r.at;
+				live_pen_state = r.pen()?;
+				live_pen_len = r.at - pen_start;
+				live_pen_buf[..live_pen_len].copy_from_slice(&live[pen_start..r.at]);
+			}
+			let pen_end = r.at;
+			let need_pen = has_live_pen || seg & SEG_PEN != 0 || !wire_matches_live;
+			let dropping_link = strip_links && seg & SEG_LINK != 0;
+			let link_mark_start = r.at;
+			if seg & SEG_LINK != 0 {
+				let _ = r.u32()?;
+			}
+			let after_link = r.at;
+			if seg & SEG_MARK != 0 {
+				let _ = r.u8()?;
+			}
+			let link_mark_end = r.at;
+			let len = r.size()?;
+			if len == 0 || cells + len > count {
+				return Err(Corrupt);
+			}
+			cells += len;
+
+			if (seg & SEG_MIXED_TEXT) == SEG_MIXED_TEXT {
+				let stream = r.bytes()?;
+				flush(out, &mut copied_up_to, seg_pos);
+				// Transcode mixed text directly into a standard non-plain wire
+				// segment (zero `Line`/`Vec<Cell>` allocations).
+				let mut wire_flags = (seg
+					& !(SEG_PLAIN | SEG_WIDE_UTF8 | SEG_PEN | SEG_PEN_DELTA | SEG_PEN_RESET))
+					| if need_pen { SEG_PEN } else { 0 };
+				if dropping_link {
+					wire_flags &= !SEG_LINK;
+				}
+				out.push(wire_flags);
+				if need_pen {
+					out.extend_from_slice(&live_pen_buf[..live_pen_len]);
+				}
+				let lm_start = if dropping_link {
+					after_link
+				} else {
+					link_mark_start
+				};
+				out.extend_from_slice(&live[lm_start..link_mark_end]);
+				let mut len_buf = [0u8; 10];
+				let n = write_varint(len as u64, &mut len_buf);
+				out.extend_from_slice(&len_buf[..n]);
+
+				let mut s = Reader::new(stream);
+				let mut emitted = 0usize;
+				let mut last_tag_pos: Option<(usize, bool)> = None;
+				let mut var_buf = [0u8; 10];
+				while !s.done() {
+					let rest_s = &s.buf[s.at..];
+					let b0 = rest_s[0];
+					if b0 >= EXTRA_SHORT_MIN {
+						s.at += 1;
+						let extra = if b0 <= EXTRA_SHORT_MAX {
+							let elen = usize::from(b0 - EXTRA_SHORT_MIN) + 1;
+							s.take(elen)?
+						} else {
+							s.bytes()?
+						};
+						let (tag_pos, had_spacer) = last_tag_pos.ok_or(Corrupt)?;
+						// If the previous cell was wide, we already appended the
+						// 2-byte spacer `[2, 0]`; pop it, attach `extra` to the
+						// wide cell, and re-append `[2, 0]`.
+						if had_spacer {
+							out.truncate(out.len() - 2);
+						}
+						out[tag_pos] |= 0b100;
+						let elen_n = write_varint(extra.len() as u64, &mut var_buf);
+						out.extend_from_slice(&var_buf[..elen_n]);
+						out.extend_from_slice(extra);
+						if had_spacer {
+							out.extend_from_slice(&[2, 0]);
+						}
+						last_tag_pos = None;
+						continue;
+					}
+					let chunk_len = rest_s
+						.iter()
+						.position(|&b| b >= EXTRA_SHORT_MIN)
+						.unwrap_or(rest_s.len());
+					let text = std::str::from_utf8(s.take(chunk_len)?).map_err(|_| Corrupt)?;
+					for ch in text.chars() {
+						let cp = u32::from(ch);
+						let tag_pos = out.len();
+						if char_width(ch) == 2 {
+							emitted += 2;
+							if emitted > len {
+								return Err(Corrupt);
+							}
+							out.push(1);
+							let n = write_varint(u64::from(cp), &mut var_buf);
+							out.extend_from_slice(&var_buf[..n]);
+							out.extend_from_slice(&[2, 0]);
+							last_tag_pos = Some((tag_pos, true));
+						} else {
+							emitted += 1;
+							if emitted > len {
+								return Err(Corrupt);
+							}
+							out.push(0);
+							let n = write_varint(u64::from(cp), &mut var_buf);
+							out.extend_from_slice(&var_buf[..n]);
+							last_tag_pos = Some((tag_pos, false));
+						}
+					}
+				}
+				if emitted != len {
+					return Err(Corrupt);
+				}
+				copied_up_to = r.at;
+				wire_matches_live = true;
+				wire_pen_is_default = live_pen_buf[..live_pen_len] == DEFAULT_PEN_BYTES[..];
+				continue;
+			}
+			if seg & SEG_WIDE_UTF8 != 0 {
+				let utf8 = r.bytes()?;
+				let text = std::str::from_utf8(utf8).map_err(|_| Corrupt)?;
+				flush(out, &mut copied_up_to, seg_pos);
+				let mut wire_flags = (seg & !(SEG_WIDE_UTF8 | SEG_PEN | SEG_PEN_DELTA | SEG_PEN_RESET))
+					| if need_pen { SEG_PEN } else { 0 };
+				if dropping_link {
+					wire_flags &= !SEG_LINK;
+				}
+				out.push(wire_flags);
+				if need_pen {
+					out.extend_from_slice(&live_pen_buf[..live_pen_len]);
+				}
+				let lm_start = if dropping_link {
+					after_link
+				} else {
+					link_mark_start
+				};
+				out.extend_from_slice(&live[lm_start..link_mark_end]);
+				if len < 128 {
+					out.push(len as u8);
+				} else {
+					let mut len_buf = [0u8; 10];
+					let n = write_varint(len as u64, &mut len_buf);
+					out.extend_from_slice(&len_buf[..n]);
+				}
+				let mut emitted = 0usize;
+				// At most 6 bytes per wide pair (`[1, 3-byte varint, 2, 0]`),
+				// i.e. 3 bytes per cell (`len` cells = `len / 2` pairs).
+				out.reserve(len * 3);
+				let mut cur = out.len();
+				let dst = out.as_mut_ptr();
+				// SAFETY: `out` has reserved at least `len * 3` bytes past
+				// `cur`, and we check `emitted + 2 <= len` before each pair
+				// write (at most 6 bytes per pair = 3 bytes per cell).
+				unsafe {
+					for ch in text.chars() {
+						emitted += 2;
+						if emitted > len {
+							out.set_len(cur);
+							return Err(Corrupt);
+						}
+						let cp = u32::from(ch);
+						*dst.add(cur) = 1;
+						if cp >= 0x4000 {
+							*dst.add(cur + 1) = (cp as u8 & 0x7f) | 0x80;
+							*dst.add(cur + 2) = ((cp >> 7) as u8 & 0x7f) | 0x80;
+							*dst.add(cur + 3) = (cp >> 14) as u8;
+							*dst.add(cur + 4) = 2;
+							*dst.add(cur + 5) = 0;
+							cur += 6;
+						} else if cp >= 0x80 {
+							*dst.add(cur + 1) = (cp as u8 & 0x7f) | 0x80;
+							*dst.add(cur + 2) = (cp >> 7) as u8;
+							*dst.add(cur + 3) = 2;
+							*dst.add(cur + 4) = 0;
+							cur += 5;
+						} else {
+							*dst.add(cur + 1) = cp as u8;
+							*dst.add(cur + 2) = 2;
+							*dst.add(cur + 3) = 0;
+							cur += 4;
+						}
+					}
+					out.set_len(cur);
+				}
+				if emitted != len {
+					return Err(Corrupt);
+				}
+				copied_up_to = r.at;
+				wire_matches_live = true;
+				wire_pen_is_default = live_pen_buf[..live_pen_len] == DEFAULT_PEN_BYTES[..];
+				continue;
+			}
+
+			if seg & SEG_PLAIN != 0 {
+				let _ = r.bytes()?;
+			} else {
+				for _ in 0..len {
+					let tag = r.u8()?;
+					let _ = r.u32()?;
+					if tag != 3 {
+						if tag & 0b100 != 0 {
+							let _ = r.bytes()?;
+						}
+						if tag & 0b1000 != 0 {
+							let _ = r.u32()?;
+						}
+					}
+				}
+			}
+
+			if dropping_link || has_live_pen || (need_pen && seg & SEG_PEN == 0) {
+				flush(out, &mut copied_up_to, seg_pos);
+				let mut wire_flags = seg & !(SEG_PEN_DELTA | SEG_PEN_RESET);
+				if need_pen {
+					wire_flags |= SEG_PEN;
+				}
+				if dropping_link {
+					wire_flags &= !SEG_LINK;
+				}
+				out.push(wire_flags);
+				if need_pen {
+					out.extend_from_slice(&live_pen_buf[..live_pen_len]);
+				} else {
+					out.extend_from_slice(&live[after_seg..pen_end]);
+				}
+				copied_up_to = if dropping_link { after_link } else { pen_end };
+			}
+			wire_matches_live = true;
+			wire_pen_is_default = live_pen_buf[..live_pen_len] == DEFAULT_PEN_BYTES[..];
+		}
+	}
+	flush(out, &mut copied_up_to, live.len());
+	Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn live_to_wire(live: &[u8], out: &mut Vec<u8>) -> Result<(), Corrupt> {
+	live_to_wire_ex(live, out, false)
+}
+
+/// Packs `lines` into `w` in the standard snapshot wire format (uncompressed).
 pub(crate) fn encode_lines<'a>(w: &mut Writer, lines: impl IntoIterator<Item = &'a Line>) {
 	for line in lines {
-		w.line(line);
+		let _ = w.line(line, false);
 	}
+}
+
+/// Packs `lines` into `w` in the compact in-memory live format, returning
+/// `true` when any line emitted live-only `SEG_BLANK` or `SEG_WIDE_UTF8`
+/// segments (`false` means the bytes are already standard snapshot wire bytes).
+pub(crate) fn encode_live<'a>(w: &mut Writer, lines: impl IntoIterator<Item = &'a Line>) -> bool {
+	let mut used_live = false;
+	for line in lines {
+		used_live |= w.line(line, true);
+	}
+	used_live
 }
 
 /// The lines [`encode_lines`] packed.
@@ -1661,9 +2332,163 @@ pub(crate) fn decode_lines(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
 	let mut r = Reader::new(raw);
 	let mut lines = Vec::new();
 	while !r.done() {
-		lines.push(r.line()?);
+		lines.push(r.line_with(false)?);
 	}
 	Ok(lines)
+}
+
+/// The lines [`encode_live`] packed.
+pub(crate) fn decode_live(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
+	let mut r = Reader::new(raw);
+	let mut lines = Vec::new();
+	while !r.done() {
+		lines.push(r.line_with(true)?);
+	}
+	Ok(lines)
+}
+
+/// Outcome of [`remap_live_links_into`].
+pub(crate) struct RemappedLinks {
+	/// Whether any link id changed (if `true`, `out` holds the rewritten bytes).
+	pub(crate) changed:   bool,
+	/// Whether any segment in the page still carries a non-zero link id.
+	pub(crate) has_links: bool,
+}
+
+/// Remaps OSC 8 hyperlink ids inside a [`Codec::Live`] or [`Codec::Wire`]
+/// packed page without decoding its lines into `Vec<Cell>`, writing rewritten
+/// bytes into `out` (reusing its allocation across pages) only when at least
+/// one link id changes.
+///
+/// Calls `remap(old_id)` for each non-zero segment hyperlink id in visit order
+/// (oldest line first, left to right).
+pub(crate) fn remap_live_links_into(
+	packed: &[u8],
+	out: &mut Vec<u8>,
+	remap: &mut impl FnMut(u32) -> u32,
+) -> Result<RemappedLinks, Corrupt> {
+	let mut r = Reader::new(packed);
+	let mut changed = false;
+	let mut copied_up_to = 0usize;
+	let mut any_link = false;
+
+	while !r.done() {
+		let flags = r.u8()?;
+		if flags & LINE_SURFACE != 0 {
+			let _ = r.u32()?;
+		}
+		if flags & LINE_BAR != 0 {
+			let _ = r.bytes()?;
+		}
+		let count = r.size()?;
+		let mut cells = 0usize;
+		while cells < count {
+			let seg_pos = r.at;
+			let seg = r.u8()?;
+			if seg == SEG_BLANK {
+				let len = r.size()?;
+				if len == 0 || cells + len > count {
+					return Err(Corrupt);
+				}
+				cells += len;
+				continue;
+			}
+			let pen_start = r.at;
+			if seg & SEG_PEN_RESET != 0 {
+				// Zero payload bytes.
+			} else if seg & SEG_PEN_DELTA != 0 {
+				skip_pen_delta(&mut r)?;
+			} else if seg & SEG_PEN != 0 {
+				let _ = r.take(2)?;
+				for _ in 0..3 {
+					match r.u8()? {
+						0 => {},
+						1 => {
+							let _ = r.u8()?;
+						},
+						2 => {
+							let _ = r.take(3)?;
+						},
+						_ => return Err(Corrupt),
+					}
+				}
+			}
+			let pen_end = r.at;
+			if seg & SEG_LINK != 0 {
+				let old = r.u32()?;
+				let link_end = r.at;
+				let new = if old != 0 { remap(old) } else { 0 };
+				any_link |= new != 0;
+				if new != old {
+					if !changed {
+						out.clear();
+						if out.capacity() < packed.len() {
+							out.reserve(packed.len() - out.capacity());
+						}
+						changed = true;
+					}
+					out.extend_from_slice(&packed[copied_up_to..seg_pos]);
+					let new_seg = if new == 0 { seg & !SEG_LINK } else { seg };
+					out.push(new_seg);
+					out.extend_from_slice(&packed[pen_start..pen_end]);
+					if new != 0 {
+						let mut tmp = [0u8; 10];
+						let n = write_varint(u64::from(new), &mut tmp);
+						out.extend_from_slice(&tmp[..n]);
+					}
+					copied_up_to = link_end;
+				}
+			}
+			if seg & SEG_MARK != 0 {
+				let _ = r.u8()?;
+			}
+			let len = r.size()?;
+			if len == 0 || cells + len > count {
+				return Err(Corrupt);
+			}
+			cells += len;
+			if seg & (SEG_PLAIN | SEG_WIDE_UTF8) != 0 {
+				let _ = r.bytes()?;
+			} else {
+				for _ in 0..len {
+					let tag = r.u8()?;
+					let _ = r.u32()?;
+					if tag != 3 {
+						if tag & 0b100 != 0 {
+							let _ = r.bytes()?;
+						}
+						if tag & 0b1000 != 0 {
+							let _ = r.u32()?;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if changed {
+		out.extend_from_slice(&packed[copied_up_to..]);
+	}
+	Ok(RemappedLinks { changed, has_links: any_link })
+}
+
+#[cfg(test)]
+struct TestRemappedLinks {
+	bytes:     Option<Box<[u8]>>,
+	has_links: bool,
+}
+
+#[cfg(test)]
+fn remap_live_links(
+	packed: &[u8],
+	remap: &mut impl FnMut(u32) -> u32,
+) -> Result<TestRemappedLinks, Corrupt> {
+	let mut out = Vec::new();
+	let res = remap_live_links_into(packed, &mut out, remap)?;
+	Ok(TestRemappedLinks {
+		bytes:     res.changed.then(|| out.into_boxed_slice()),
+		has_links: res.has_links,
+	})
 }
 
 /// Packs `lines` and deflates them (a snapshot page).
@@ -1730,118 +2555,216 @@ mod tests {
 		let lines = s.grid.iter().cloned().collect::<Vec<Line>>();
 		let packed = pack_lines(&lines);
 		assert_eq!(unpack_lines(&packed), Ok(lines.clone()));
-		let mut live_w = Writer::default();
-		encode_live_lines(&mut live_w, &lines);
-		let live = Codec::Live.compress(&live_w.0);
-		assert_eq!(Codec::Live.decode_lines(&live), Ok(lines));
+		let mut w = Writer::default();
+		encode_live(&mut w, &lines);
+		assert_eq!(decode_live(&w.0), Ok(lines));
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn compress_fast_lz4_round_trips_edge_sizes_and_repetitive_data() {
+		let mut out = Vec::new();
+		let mut table = [0u16; 4096];
+		let mut large = None;
+		let mut decoded = Vec::new();
+
+		let cases: Vec<Vec<u8>> = vec![
+			Vec::new(),
+			vec![b'a'],
+			b"short input!".to_vec(),
+			vec![b'x'; 256],
+			b"2026-12-23T08:00:00Z INFO worker::pipeline status=ok\n".repeat(300),
+			b"prefix-pattern-repeat-0123456789\n".repeat(2500),
+		];
+		for raw in cases {
+			let compressed = compress_fast_lz4_into(&raw, &mut out, &mut table, &mut large)
+				.expect("fast lz4 compresses");
+			decompress_live_lz4_into(compressed, &mut decoded).expect("lz4_flex decodes");
+			assert_eq!(decoded, raw);
+		}
+		// Regression: a match whose first 8-byte diff lands within 8 bytes of
+		// `match_limit` (where `ip + 8 > match_limit` after advancing `ip` but
+		// not `ref_pos`) must NOT fall through to the byte-tail loop.
+		let mut tail_match = b"0123456789abcdef_match_prefix_".to_vec();
+		tail_match.extend_from_slice(b"UNIQUE_DIFF_XXXX");
+		tail_match.extend_from_slice(b"0123456789abcdef_match_prefix_");
+		tail_match.extend_from_slice(b"YYYYZZZZ!"); // mismatch within 8 B of match_limit
+		let compressed = compress_fast_lz4_into(&tail_match, &mut out, &mut table, &mut large)
+			.expect("tail_match compresses");
+		decompress_live_lz4_into(compressed, &mut decoded).expect("tail_match decodes");
+		assert_eq!(decoded, tail_match);
+
+		// Deterministic pseudo-random fuzz across sizes/patterns (including
+		// near-tail matches at every alignment mod 8) verifying exact round-trip.
+		let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+		let mut next = || {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed
+		};
+		for case in 0..200 {
+			let n = (next() as usize) % 5000 + 16;
+			let mut raw = Vec::with_capacity(n);
+			let motif_len = (next() as usize % 24) + 4;
+			let motif: Vec<u8> = (0..motif_len).map(|_| (next() & 0xff) as u8).collect();
+			while raw.len() < n {
+				if (next() & 3) == 0 {
+					let take = motif_len.min(n - raw.len());
+					raw.extend_from_slice(&motif[..take]);
+				} else {
+					raw.push((next() & 0xff) as u8);
+				}
+			}
+			// Mutate a byte near the end to exercise tail match mismatches at
+			// every offset relative to `match_limit`.
+			let tail_off = n.saturating_sub(6 + (case % 16));
+			raw[tail_off] ^= 0x55;
+			if let Some(compressed) = compress_fast_lz4_into(&raw, &mut out, &mut table, &mut large) {
+				decompress_live_lz4_into(compressed, &mut decoded).expect("fuzz block decodes");
+				assert_eq!(decoded, raw);
+			}
+		}
+
+		// High-entropy >= 8 KiB input may either bail out early (`None`) or
+		// produce a valid decodable LZ4 block.
+		let noisy: Vec<u8> = (0..=u16::MAX)
+			.map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8)
+			.collect();
+		if let Some(compressed) = compress_fast_lz4_into(&noisy, &mut out, &mut table, &mut large) {
+			decompress_live_lz4_into(compressed, &mut decoded).expect("lz4_flex decodes");
+			assert_eq!(decoded, noisy);
+		}
 	}
 
 	#[test]
-	fn live_codec_round_trips_all_modes_long_extras_and_multicells() {
-		let mode_of = |packed: &[u8]| {
-			u32::from_le_bytes(*packed.first_chunk::<4>().expect("header")) & LIVE_MODE_MASK
-		};
-
-		// 1. LIVE_MODE_HUFF: high-entropy printable ASCII page.
-		let mut state = 0x9e37_79b9_7f4a_7c15u64;
-		let mut ascii_lines = Vec::new();
-		for _ in 0..16 {
-			let mut line = Line::blank(80, Color::Default);
-			for cell in line.cells_mut() {
-				state = state
-					.wrapping_mul(6_364_136_223_846_793_005)
-					.wrapping_add(1);
-				let ch = char::from(b'!' + ((state >> 32) % 94) as u8);
-				*cell = Cell::text(ch, Style::DEFAULT, 0);
-			}
-			ascii_lines.push(line);
-		}
-		let mut w = Writer::default();
-		encode_live_lines(&mut w, &ascii_lines);
-		let packed = Codec::Live.compress(&w.0);
-		assert_eq!(mode_of(&packed), LIVE_MODE_HUFF);
-		assert_eq!(Codec::Live.decode_lines(&packed), Ok(ascii_lines));
-
-		// 2. LIVE_MODE_UTF8BP: high-entropy multi-byte Unicode page.
-		let mut utf8_lines = Vec::new();
-		for _ in 0..8 {
-			let mut line = Line::blank(80, Color::Default);
-			let cells = line.cells_mut();
-			let mut col = 0;
-			while col + 2 <= cells.len() {
-				state = state
-					.wrapping_mul(6_364_136_223_846_793_005)
-					.wrapping_add(1);
-				let cp = 0x4e00 + ((state >> 32) as u32 % 0x5000);
-				let ch = char::from_u32(cp).expect("cjk");
-				let mut wide = Cell::text(ch, Style::DEFAULT, 0);
-				wide.set_width(Width::Wide);
-				let mut spacer = Cell::text('\0', Style::DEFAULT, 0);
-				spacer.set_width(Width::Spacer);
-				cells[col] = wide;
-				cells[col + 1] = spacer;
-				col += 2;
-			}
-			utf8_lines.push(line);
-		}
-		let mut w2 = Writer::default();
-		encode_live_lines(&mut w2, &utf8_lines);
-		let packed2 = Codec::Live.compress(&w2.0);
-		assert_eq!(mode_of(&packed2), LIVE_MODE_UTF8BP);
-		assert_eq!(Codec::Live.decode_lines(&packed2), Ok(utf8_lines));
-
-		// 3. LIVE_MODE_LZ4: highly repetitive short page (LZ4 payload <= 512
-		//    bytes).
-		let lz4_lines = vec![Line::blank(80, Color::Default); 32];
-		let mut w3 = Writer::default();
-		encode_live_lines(&mut w3, &lz4_lines);
-		let packed3 = Codec::Live.compress(&w3.0);
-		assert_eq!(mode_of(&packed3), LIVE_MODE_LZ4);
-		assert_eq!(Codec::Live.decode_lines(&packed3), Ok(lz4_lines));
-
-		// 4. LIVE_MODE_RAW: tiny incompressible single-line page where neither
-		//    LZ4,
-		// Huffman, nor UTF-8 bitpack shrinks below raw length.
-		let mut raw_line = Line::blank(12, Color::Default);
-		for (i, cell) in raw_line.cells_mut().iter_mut().enumerate() {
-			*cell = Cell::text(char::from(b'a' + i as u8), Style::DEFAULT, 0);
-		}
-		let raw_lines = vec![raw_line];
-		let mut w5 = Writer::default();
-		encode_live_lines(&mut w5, &raw_lines);
-		let packed5 = Codec::Live.compress(&w5.0);
-		assert_eq!(mode_of(&packed5), LIVE_MODE_RAW);
-		assert_eq!(Codec::Live.decode_lines(&packed5), Ok(raw_lines));
-
-		// 6. Long continuation escape (LIVE_EXTRA_LONG: 6 combining marks = 12
-		//    bytes
-		// > 10), short escape (ZWJ emoji), VS16 widened base, RGB/indexed pen
-		// > deltas,
-		// marks, hyperlinks, and multicell.
+	fn live_to_wire_ex_strip_links_matches_unlinked_encode_lines() {
 		let mut s = Screen::new(40, 4);
 		s.feed(
-			concat!(
-				"\x1b[38;2;10;20;30;48;5;196;1;4:3;58;2;1;2;3m",
-				"A\u{301}\u{302}\u{303}\u{304}\u{305}\u{306}",
-				"\x1b[22;39m\u{1f600}\u{200d}\u{1f600}\u{2764}\u{fe0f}漢字",
-				"\x1b[m\x1b]66;s=2;X\x1b\\\r\n",
-			)
-			.as_bytes(),
+			"\x1b]8;;https://a.test\x1b\\\x1b[31mred\x1b]8;;\x1b\\ plain \x1b]8;;https://b.test\x1b\\漢字\x1b]8;;\x1b\\\r\n"
+				.as_bytes(),
 		);
-		let mut lines: Vec<Line> = s.grid.iter().cloned().collect();
+		let lines: Vec<Line> = s.grid.iter().cloned().collect();
+		let mut live = Writer::default();
+		encode_live(&mut live, &lines);
+
+		let mut stripped = Vec::new();
+		live_to_wire_ex(&live.0, &mut stripped, true).expect("transcodes");
+		let decoded = decode_lines(&stripped).expect("decodes");
 		assert!(
-			lines[0]
-				.extra_of(lines[0].cells()[0])
-				.is_some_and(|e| e.len() > 10),
-			"cell 0 must exercise LIVE_EXTRA_LONG (>10 bytes)"
+			decoded
+				.iter()
+				.all(|l| !l.has_links() && l.cells().iter().all(|c| c.link() == 0))
 		);
-		lines[0].cells_mut()[0].set_mark(2);
-		lines[0].cells_mut()[0].set_link(42);
-		let mut w6 = Writer::default();
-		encode_live_lines(&mut w6, &lines);
-		assert!(w6.0.contains(&LIVE_EXTRA_LONG), "encoded live bytes must emit LIVE_EXTRA_LONG");
-		let packed6 = Codec::Live.compress(&w6.0);
-		assert_eq!(Codec::Live.decode_lines(&packed6), Ok(lines));
+		for (got, orig) in decoded.iter().zip(&lines) {
+			assert_eq!(got.cells().len(), orig.cells().len());
+			for (g, o) in got.cells().iter().zip(orig.cells()) {
+				assert_eq!(g.ch(), o.ch());
+				assert_eq!(g.style(), o.style());
+				assert_eq!(g.width(), o.width());
+				assert_eq!(g.link(), 0);
+			}
+		}
+	}
+
+	#[test]
+	fn live_encoding_round_trips_long_runs_blanks_wide_pairs_and_link_remaps() {
+		let mut s = Screen::new(150, 4);
+		// A >128-cell plain run exercises multi-byte segment header patching,
+		// while bare `\n` produces leading blanks (`SEG_BLANK`) and CJK/emoji
+		// produce `SEG_WIDE_UTF8`.
+		let long_ascii = "a".repeat(140);
+		s.feed(long_ascii.as_bytes());
+		s.feed(b"\r\n");
+		s.feed(
+			"prefix\n\x1b]8;;https://one.test\x1b\\\x1b[32m漢字🦀\x1b]8;;https://two.test\x1b\\ok\x1b]8;;\x1b\\ e\u{301}"
+				.as_bytes(),
+		);
+		let lines: Vec<Line> = s.grid.iter().cloned().collect();
+		let mut w = Writer::default();
+		encode_live(&mut w, &lines);
+		assert_eq!(decode_live(&w.0), Ok(lines.clone()));
+
+		// Identity remap returns None (no reallocation) and preserves has_links.
+		let identity = remap_live_links(&w.0, &mut |id| id).expect("valid");
+		assert!(identity.bytes.is_none());
+		assert!(identity.has_links);
+
+		// Remapping link 1 -> 5 and clearing link 2 -> 0 matches cell-level
+		// edits.
+		let changed = remap_live_links(&w.0, &mut |id| if id == 1 { 5 } else { 0 }).expect("valid");
+		assert!(changed.has_links);
+		let remapped = decode_live(&changed.bytes.expect("changed")).expect("valid");
+		let mut expected = lines;
+		for line in &mut expected {
+			for cell in line.cells_mut() {
+				let next = match cell.link() {
+					1 => 5,
+					_ => 0,
+				};
+				cell.set_link(next);
+			}
+		}
+		assert_eq!(remapped, expected);
+
+		// Clearing every link reports has_links == false.
+		let cleared = remap_live_links(&w.0, &mut |_| 0).expect("valid");
+		assert!(!cleared.has_links);
+		let cleared_lines = decode_live(&cleared.bytes.expect("changed")).expect("valid");
+		assert!(
+			cleared_lines
+				.iter()
+				.all(|l| !l.has_links() && l.cells().iter().all(|c| c.link() == 0))
+		);
+	}
+
+	#[test]
+	fn live_to_wire_and_live_lz4_round_trip_without_materializing_lines() {
+		let mut s = Screen::new(150, 5);
+		let long_ascii = "x".repeat(135);
+		s.feed(long_ascii.as_bytes());
+		s.feed(b"\r\n");
+		s.feed(
+			"pre\n\x1b]8;;https://wide.test\x1b\\\x1b[1;38;2;9;8;7m漢字🦀\x1b[m plain e\u{301}\r\n"
+				.as_bytes(),
+		);
+		s.feed(b"\x1b[44mstyled\x1b[m");
+		let lines: Vec<Line> = s.grid.iter().cloned().collect();
+		let mut w = Writer::default();
+		encode_live(&mut w, &lines);
+
+		let mut wire = Vec::new();
+		live_to_wire(&w.0, &mut wire).expect("transcodes");
+		assert_eq!(decode_lines(&wire), Ok(lines.clone()));
+
+		// Also cover a synthetic mid-line `SEG_BLANK` between two styled
+		// segments where the second inherits its pen from the first.
+		let mut synthetic = Writer::default();
+		synthetic.u8(0); // flags
+		synthetic.size(4); // 4 cells
+		// Cell 0: styled 'A'
+		synthetic.u8(SEG_PLAIN | SEG_PEN);
+		synthetic.pen_style(Style::new(&Pen { fg: Color::Indexed(1), ..Pen::default() }));
+		synthetic.size(1);
+		synthetic.bytes(b"A");
+		// Cells 1..3: mid-line default blanks
+		synthetic.u8(SEG_BLANK);
+		synthetic.size(2);
+		// Cell 3: inherits pen from cell 0
+		synthetic.u8(SEG_PLAIN);
+		synthetic.size(1);
+		synthetic.bytes(b"B");
+		let mut synthetic_wire = Vec::new();
+		live_to_wire(&synthetic.0, &mut synthetic_wire).expect("mid-line blank transcodes");
+		assert_eq!(decode_lines(&synthetic_wire), decode_live(&synthetic.0));
+
+		// Codec::LiveLz4 round-trips via both `decode_packed` and scratch
+		// decompression.
+		let lz4 = Codec::LiveLz4.compress(&w.0);
+		assert_eq!(decode_packed(Codec::LiveLz4, &lz4), Ok(lines.clone()));
+		let mut scratch = Vec::new();
+		decompress_live_lz4_into(&lz4, &mut scratch).expect("decompresses");
+		assert_eq!(scratch, w.0);
 	}
 
 	#[test]
@@ -1894,5 +2817,91 @@ mod tests {
 			assert_eq!(r.int(), Ok(v));
 		}
 		assert!(r.done());
+	}
+
+	#[test]
+	fn entropy_codecs_and_delta_pens_round_trip_and_transcode() {
+		// 1. Canonical 11-bit Huffman on high-entropy printable ASCII.
+		let mut state = 0x9e37_79b9_7f4a_7c15u64;
+		let mut ascii_lines = Vec::new();
+		for _ in 0..16 {
+			let mut line = Line::blank(80, Color::Default);
+			for cell in line.cells_mut() {
+				state = state
+					.wrapping_mul(6_364_136_223_846_793_005)
+					.wrapping_add(1);
+				let ch = char::from(b'!' + ((state >> 32) % 94) as u8);
+				*cell = Cell::text(ch, Style::DEFAULT, 0);
+			}
+			ascii_lines.push(line);
+		}
+		let mut w = Writer::default();
+		let used_live = encode_live(&mut w, &ascii_lines);
+		let base = if used_live { Codec::Live } else { Codec::Wire };
+		let mut dst = Vec::new();
+		let kind = compress_entropy_into(&w.0, w.0.len(), &mut dst).expect("huff shrinks ascii");
+		assert_eq!(kind, EntropyKind::Huff);
+		assert_eq!(decode_packed(base.as_entropy(kind), &dst), Ok(ascii_lines));
+
+		// 2. UTF-8 codepoint bitpack on high-entropy CJK wide pairs.
+		let mut utf8_lines = Vec::new();
+		for _ in 0..8 {
+			let mut line = Line::blank(80, Color::Default);
+			let cells = line.cells_mut();
+			let mut col = 0;
+			while col + 2 <= cells.len() {
+				state = state
+					.wrapping_mul(6_364_136_223_846_793_005)
+					.wrapping_add(1);
+				let cp = 0x4e00 + ((state >> 32) as u32 % 0x5000);
+				let ch = char::from_u32(cp).expect("cjk");
+				let mut wide = Cell::text(ch, Style::DEFAULT, 0);
+				wide.set_width(Width::Wide);
+				let mut spacer = Cell::text('\0', Style::DEFAULT, 0);
+				spacer.set_width(Width::Spacer);
+				cells[col] = wide;
+				cells[col + 1] = spacer;
+				col += 2;
+			}
+			utf8_lines.push(line);
+		}
+		let mut w2 = Writer::default();
+		let used_live2 = encode_live(&mut w2, &utf8_lines);
+		let base2 = if used_live2 { Codec::Live } else { Codec::Wire };
+		let kind2 = compress_entropy_into(&w2.0, w2.0.len(), &mut dst).expect("utf8bp shrinks cjk");
+		assert_eq!(kind2, EntropyKind::Utf8Bp);
+		assert_eq!(decode_packed(base2.as_entropy(kind2), &dst), Ok(utf8_lines));
+
+		// 3. Delta + reset pens + SEG_MIXED_TEXT (narrow + wide+spacer + short
+		// and long >10B continuation marks) + hyperlinks round-trip through
+		// decode_live, remap_live_links_into, and live_to_wire_ex.
+		let mut s = Screen::new(50, 3);
+		s.feed(
+			concat!(
+				"\x1b[38;2;10;20;30;48;5;196;1;4:3;58;2;1;2;3m",
+				"A\u{301}\u{302}\u{303}\u{304}\u{305}\u{306}",
+				"\x1b[22;39m\x1b]8;;https://d.test\x1b\\a漢\u{1f600}\u{200d}\u{1f600}b\x1b]8;;\x1b\\",
+				"\x1b[mplain\x1b[31mred\x1b[m\r\n",
+			)
+			.as_bytes(),
+		);
+		let lines: Vec<Line> = s.grid.iter().cloned().collect();
+		assert!(
+			lines[0]
+				.extra_of(lines[0].cells()[0])
+				.is_some_and(|e| e.len() > 10),
+			"cell 0 must exercise EXTRA_LONG (>10 bytes)"
+		);
+		let mut live_w = Writer::default();
+		assert!(encode_live(&mut live_w, &lines));
+		assert!(live_w.0.contains(&EXTRA_LONG), "encoded live bytes must emit EXTRA_LONG");
+		assert_eq!(decode_live(&live_w.0), Ok(lines.clone()));
+		let mut wire = Vec::new();
+		live_to_wire_ex(&live_w.0, &mut wire, false).expect("transcodes");
+		assert_eq!(decode_lines(&wire), Ok(lines));
+		let remapped = remap_live_links(&live_w.0, &mut |id| id + 7).expect("remaps");
+		assert!(remapped.has_links);
+		let decoded_remapped = decode_live(&remapped.bytes.expect("changed")).expect("decodes");
+		assert!(decoded_remapped[0].cells().iter().any(|c| c.link() == 8));
 	}
 }

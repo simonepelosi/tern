@@ -98,22 +98,24 @@ impl Store {
 		Self { cols, ..Self::default() }
 	}
 
-	/// Appends `lines`, packed on this thread.
+	/// Appends `lines`, packed and compressed on this thread.
 	fn push(&mut self, lines: Vec<Line>) {
 		if lines.is_empty() {
 			return;
 		}
 		let n = lines.len();
-		let packed = Packed::here_discard_spares(lines);
+		// Nothing here reuses the cells' buffers; compress so bounded overflow
+		// stores retain as much output as possible.
+		let packed = Packed::here(lines).into_compressed();
 		self.bytes += packed.bytes().len();
 		self.runs.push_back((packed, n));
 		self.len += n;
 	}
 
 	/// Appends a page as the scrollback packed it (waiting for a packer
-	/// still at it).
-	fn push_page(&mut self, mut packed: Packed) {
-		packed.settle_detached();
+	/// still at it, releasing its buffers and compressing uncompressed pages).
+	fn push_page(&mut self, packed: Packed) {
+		let packed = packed.into_compressed();
 		self.bytes += packed.bytes().len();
 		self.runs.push_back((packed, PAGE));
 		self.len += PAGE;
@@ -144,7 +146,7 @@ impl Store {
 				.iter_mut()
 				.fold(false, |changed, line| f(line) | changed)
 			{
-				let again = Packed::here_discard_spares(lines);
+				let again = Packed::here(lines).into_compressed();
 				self.bytes = self.bytes - packed.bytes().len() + again.bytes().len();
 				*packed = again;
 			}
@@ -1489,5 +1491,41 @@ mod tests {
 		let row = show(&mut s, fold);
 		assert_eq!(s.click_marker(row), Some(MarkerClick::Unfolded));
 		assert_eq!(text(&s, fold + 1), "line 11");
+	}
+
+	#[test]
+	fn overflow_store_compresses_repetitive_output_and_recovers_it_whole() {
+		let mut s = screen(8_000);
+		let line = "repeated-overflow-log-payload-012345";
+		let total = 4_000usize;
+		run(&mut s, "yes", (0..total).map(|_| line.to_owned()));
+		let fold = s.shell.elided.markers.front().expect("fold").abs;
+		let row = show(&mut s, fold);
+		assert_eq!(s.click_marker(row), Some(MarkerClick::Unfolded));
+		let overflow = s
+			.shell
+			.elided
+			.markers
+			.iter()
+			.find(|m| matches!(m.kind, Kind::Overflow { .. }))
+			.expect("overflow marker");
+		let Kind::Overflow { store, dropped } = &overflow.kind else {
+			unreachable!();
+		};
+		assert_eq!(*dropped, 0);
+		let raw_bytes = store.len * line.len();
+		assert!(
+			store.bytes * 4 < raw_bytes,
+			"expected repetitive overflow store ({} B) to compress well below raw ({raw_bytes} B)",
+			store.bytes
+		);
+		let overflow_abs = overflow.abs;
+		let row = show(&mut s, overflow_abs);
+		let Some(MarkerClick::Output(output)) = s.click_marker(row) else {
+			panic!("overflow marker gives output");
+		};
+		let recovered: Vec<&str> = output.lines().collect();
+		assert_eq!(recovered.len(), total);
+		assert!(recovered.iter().all(|&l| l == line));
 	}
 }

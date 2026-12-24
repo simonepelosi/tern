@@ -21,18 +21,21 @@ const MAX_KEY_LEN: usize = 2046;
 /// The pool never holds more ids than fit in a `u16`.
 const MAX_HYPERLINKS: usize = u16::MAX as usize;
 
-/// How many ids may be added before a compaction is considered.
-const ADDS_BEFORE_GC: u32 = 8192;
+/// Minimum growth between automatic compactions (kitty collects every 8192
+/// additions when the screen has no large linked scrollback).
+const ADDS_BEFORE_GC: usize = 8192;
+
+/// Maximum newly allocated pool key+URL bytes between automatic compactions,
+/// bounding unprinted OSC 8 churn even when historical scrollback links exist.
+const MAX_BYTES_BEFORE_GC: usize = 16 << 20;
 
 /// One pooled hyperlink inside [`HyperlinkPool::arena`].
 ///
 /// The pool stores every `<id>:<url>` key once in `arena`
-/// (`key_off..key_off+key_len`) rather than three separate heap allocations per
-/// link (`Entry.key`, `Entry.url`, and a cloned `HashMap` key). When the URL
-/// bytes are valid UTF-8 (the common case), `url()` borrows directly from
-/// `arena` with zero extra storage; invalid UTF-8 URLs set `url_pos = u16::MAX`
-/// and store their lossily decoded form in [`HyperlinkPool::lossy`] keyed by
-/// id.
+/// (`key_off..key_off+key_len`) rather than one `Arc<[u8]>` + `HashMap` bucket
+/// per link. Valid UTF-8 URLs borrow directly from `arena` with zero extra
+/// storage; rare non-UTF-8 URLs set `url_pos = u16::MAX` and keep their lossy
+/// UTF-8 decoding in [`HyperlinkPool::lossy`] keyed by id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Entry {
 	/// Start of `<id>:<url>` in `arena`.
@@ -46,8 +49,9 @@ struct Entry {
 }
 
 /// Open-addressed hash index mapping a key's bytes to its 1-based hyperlink id
-/// (`0` = empty slot). Backed by `Vec<u16>` (2 bytes/slot) instead of
-/// `HashMap<Vec<u8>, u32>` (~80+ bytes/entry).
+/// (`0` = empty slot). Backed by `Vec<u16>` (2 bytes/slot) and keyed with
+/// `std`'s `SipHash` [`RandomState`] because OSC 8 ids and URLs are untrusted
+/// input.
 #[derive(Clone, Debug, Default)]
 struct Index {
 	slots:  Vec<u16>,
@@ -102,7 +106,6 @@ impl Index {
 	}
 
 	fn insert(&mut self, id: u16, key: &[u8], entries: &[Entry], arena: &[u8]) {
-		// `count` includes the newly pushed entry (id 1..len).
 		self.ensure_capacity(entries.len().saturating_sub(1), entries, arena);
 		let mask = self.slots.len() - 1;
 		let mut slot = (self.hash_key(key) as usize) & mask;
@@ -127,35 +130,35 @@ fn entry_key(entry: Entry, arena: &[u8]) -> &[u8] {
 /// as in kitty.
 #[derive(Clone, Debug)]
 pub(crate) struct HyperlinkPool {
-	/// Entries by id; index 0 is the "no hyperlink" placeholder.
-	entries:       Vec<Entry>,
+	/// Entries by id; index 0 is the "no hyperlink" placeholder (allocated
+	/// lazily on first insertion so link-free panes allocate zero bytes).
+	entries:        Vec<Entry>,
 	/// Contiguous byte arena holding all `<id>:<url>` keys.
-	arena:         Vec<u8>,
+	arena:          Vec<u8>,
 	/// Rare fallback for keys whose URL bytes are not valid UTF-8: `(id,
 	/// decoded)`.
-	lossy:         Vec<(u16, String)>,
+	lossy:          Vec<(u16, String)>,
 	/// Hash table indexing `entries[1..]` by key bytes.
-	index:         Index,
-	/// Ids added since the last compaction.
-	adds_since_gc: u32,
-	/// Next `adds_since_gc` threshold before attempting another periodic GC.
-	/// Starts at [`ADDS_BEFORE_GC`] and backs off when a GC reclaims few ids
-	/// (i.e. links are still live in scrollback) so dense link streams do not
-	/// decompress and re-pack all 200k scrollback lines every 8k links; resets
-	/// to [`ADDS_BEFORE_GC`] as soon as a GC reclaims substantial space.
-	next_gc_adds:  u32,
+	index:          Index,
+	/// New entries inserted since the last compaction.
+	adds_since_gc:  usize,
+	/// Key and URL payload bytes inserted since the last compaction.
+	bytes_since_gc: usize,
+	/// Entry-addition threshold before the next automatic compaction.
+	gc_interval:    usize,
 }
 
 impl HyperlinkPool {
 	/// An empty pool (`id 0` is already taken).
 	pub(super) fn new() -> Self {
 		Self {
-			entries:       Vec::new(),
-			arena:         Vec::new(),
-			lossy:         Vec::new(),
-			index:         Index::default(),
-			adds_since_gc: 0,
-			next_gc_adds:  ADDS_BEFORE_GC,
+			entries:        Vec::new(),
+			arena:          Vec::new(),
+			lossy:          Vec::new(),
+			index:          Index::default(),
+			adds_since_gc:  0,
+			bytes_since_gc: 0,
+			gc_interval:    ADDS_BEFORE_GC,
 		}
 	}
 
@@ -171,13 +174,20 @@ impl HyperlinkPool {
 	/// A pool holding `keys` as ids 1, 2, … (from [`HyperlinkPool::keys`]).
 	pub(super) fn from_keys(keys: Vec<Vec<u8>>) -> Self {
 		let mut pool = Self::new();
-		let total_bytes: usize = keys.iter().map(Vec::len).sum();
-		pool.entries.reserve(keys.len());
-		pool.arena.reserve(total_bytes);
-		for key in keys {
-			let _ = pool.push_raw(&key);
+		if keys.is_empty() {
+			return pool;
 		}
-		pool.adds_since_gc = 0;
+		let total_bytes: usize = keys.iter().map(Vec::len).sum();
+		pool.entries.reserve_exact(keys.len() + 1);
+		pool.arena.reserve_exact(total_bytes);
+		for key in keys {
+			let _ = pool.push_unindexed(&key);
+		}
+		let count = pool.entries.len().saturating_sub(1);
+		if count > 0 {
+			let needed = (count.saturating_mul(3) / 2).max(16).next_power_of_two();
+			pool.index.rebuild(needed, &pool.entries, &pool.arena);
+		}
 		pool
 	}
 
@@ -199,7 +209,7 @@ impl HyperlinkPool {
 		if id == 0 {
 			return Some("");
 		}
-		let entry = self.entries.get(id as usize)?;
+		let entry = *self.entries.get(id as usize)?;
 		if entry.url_pos == u16::MAX {
 			let id16 = id as u16;
 			return self
@@ -208,17 +218,16 @@ impl HyperlinkPool {
 				.ok()
 				.map(|i| self.lossy[i].1.as_str());
 		}
-		let key = entry_key(*entry, &self.arena);
+		let key = entry_key(entry, &self.arena);
 		let url_bytes = &key[usize::from(entry.url_pos)..];
-		// Validated on insertion when `url_pos != u16::MAX`.
-		std::str::from_utf8(url_bytes).ok()
+		// SAFETY: `push_unindexed` verified `url_bytes` is valid UTF-8 whenever
+		// `url_pos != u16::MAX`.
+		Some(unsafe { std::str::from_utf8_unchecked(url_bytes) })
 	}
 
-	/// Appends a pre-built truncated key into the pool without checking for
-	/// duplicates. Appends a pre-built truncated key into `entries`/`arena`
-	/// without inserting into `index` yet (call [`Index::rebuild`] once after
-	/// bulk compaction).
-	fn push_unindexed(&mut self, key: &[u8]) -> Option<u32> {
+	/// Appends a pre-built truncated key into `entries`/`arena` without
+	/// inserting into `index` yet, returning `(new_id, added_payload_bytes)`.
+	fn push_unindexed(&mut self, key: &[u8]) -> Option<(u32, usize)> {
 		if self.entries.is_empty() {
 			self.entries.push(Entry::default());
 		}
@@ -235,58 +244,57 @@ impl HyperlinkPool {
 			self.arena.reserve_exact(grow);
 		}
 		self.arena.extend_from_slice(key);
-		let url_start = key.iter().position(|&b| b == b':').map_or(0, |i| i + 1);
-		let url_pos = match String::from_utf8_lossy(&key[url_start..]) {
-			Cow::Borrowed(_) => url_start as u16,
+		let url_start = memchr::memchr(b':', key).map_or(0, |i| i + 1);
+		let (url_pos, added_bytes) = match String::from_utf8_lossy(&key[url_start..]) {
+			Cow::Borrowed(_) => (url_start as u16, key.len()),
 			Cow::Owned(decoded) => {
+				let bytes = key.len() + decoded.len();
 				self.lossy.push((new_id, decoded));
-				u16::MAX
+				(u16::MAX, bytes)
 			},
 		};
 		self
 			.entries
 			.push(Entry { key_off, key_len: key.len() as u16, url_pos });
-		Some(u32::from(new_id))
+		Some((u32::from(new_id), added_bytes))
 	}
 
-	/// Appends a pre-built truncated key into the pool without checking for
-	/// duplicates.
-	fn push_raw(&mut self, key: &[u8]) -> Option<u32> {
-		let new_id = self.push_unindexed(key)?;
-		let key = entry_key(self.entries[new_id as usize], &self.arena);
+	/// Looks up `key` in the index.
+	fn get(&self, key: &[u8]) -> Option<u32> {
+		self.index.get(key, &self.entries, &self.arena)
+	}
+
+	/// Inserts `key` (already verified absent from `self.index`) into the pool,
+	/// returning `None` when the pool is full.
+	fn insert_new_key(&mut self, key: &[u8]) -> Option<u32> {
+		let (new_id, added_bytes) = self.push_unindexed(key)?;
+		let stored = entry_key(self.entries[new_id as usize], &self.arena);
 		self
 			.index
-			.insert(new_id as u16, key, &self.entries, &self.arena);
+			.insert(new_id as u16, stored, &self.entries, &self.arena);
 		self.adds_since_gc += 1;
+		self.bytes_since_gc += added_bytes;
 		Some(new_id)
 	}
 
 	/// The id for (`id`, `url`), adding it to the pool if new. `None` when
 	/// the pool is full even after discarding scrollback hyperlinks.
+	#[cfg(test)]
 	fn id_for(&mut self, id: &[u8], url: &[u8]) -> Option<u32> {
-		let id_len = id.len().min(MAX_ID_LEN);
-		let url_len = url.len().min(MAX_KEY_LEN - (id_len + 1));
-		let total = id_len + 1 + url_len;
-		let mut stack = [std::mem::MaybeUninit::<u8>::uninit(); MAX_KEY_LEN];
-		// SAFETY: we initialize exactly `total` bytes before slicing `..total`.
-		let key = unsafe {
-			let ptr = stack.as_mut_ptr().cast::<u8>();
-			std::ptr::copy_nonoverlapping(id.as_ptr(), ptr, id_len);
-			*ptr.add(id_len) = b':';
-			std::ptr::copy_nonoverlapping(url.as_ptr(), ptr.add(id_len + 1), url_len);
-			std::slice::from_raw_parts(ptr, total)
-		};
-		if let Some(found) = self.index.get(key, &self.entries, &self.arena) {
+		let mut buf = [0u8; MAX_KEY_LEN];
+		let key = write_pool_key(id, url, &mut buf);
+		if let Some(found) = self.get(key) {
 			return Some(found);
 		}
-		self.push_raw(key)
+		self.insert_new_key(key)
 	}
 
-	/// Whether the pool is close to full, or enough hyperlinks were added
-	/// that a compaction is worth doing (kitty collects every 8192
-	/// additions).
+	/// Whether automatic preserving compaction should run before inserting a
+	/// new entry.
 	const fn needs_collection(&self) -> bool {
-		self.entries.len() >= MAX_HYPERLINKS - 1 || self.adds_since_gc > self.next_gc_adds
+		self.entries.len() >= MAX_HYPERLINKS
+			|| self.adds_since_gc >= self.gc_interval
+			|| self.bytes_since_gc >= MAX_BYTES_BEFORE_GC
 	}
 
 	#[cfg(feature = "bench")]
@@ -303,30 +311,46 @@ impl HyperlinkPool {
 		}
 	}
 
-	/// Replaces the pool with the compacted one built by the caller.
-	fn replace(&mut self, mut compacted: Self, prev_count: usize) {
+	/// Replaces the pool with the compacted one built by the caller and sets
+	/// the next compaction interval.
+	///
+	/// When cold pages carry links, scales the next automatic collection
+	/// interval to amortize full-scrollback remaps against surviving links
+	/// (while [`MAX_BYTES_BEFORE_GC`] and [`MAX_HYPERLINKS`] still bound
+	/// unprinted payload churn and pool capacity).
+	fn replace(&mut self, mut compacted: Self, has_cold_links: bool) {
+		let surviving = compacted.entries.len().saturating_sub(1);
 		compacted.adds_since_gc = 0;
-		compacted.entries.shrink_to_fit();
-		compacted.arena.shrink_to_fit();
-		compacted.lossy.shrink_to_fit();
-		let count = compacted.entries.len().saturating_sub(1);
-		// If compaction freed < 25% of the pool (links are genuinely live in
-		// scrollback), double the periodic GC interval up to the pool ceiling
-		// so we don't repeatedly unpack and repack 200k lines to save 1%.
-		let freed = prev_count.saturating_sub(count);
-		compacted.next_gc_adds = if freed * 4 >= prev_count.max(1) {
-			ADDS_BEFORE_GC
+		compacted.bytes_since_gc = 0;
+		compacted.gc_interval = if has_cold_links {
+			surviving.saturating_mul(2).max(ADDS_BEFORE_GC)
 		} else {
-			(self.next_gc_adds.saturating_mul(2)).min(MAX_HYPERLINKS as u32)
+			ADDS_BEFORE_GC
 		};
-		if count > 0 {
-			let needed = (count.saturating_mul(3) / 2).max(16).next_power_of_two();
+		if surviving > 0 {
+			let needed = (surviving.saturating_mul(3) / 2)
+				.max(16)
+				.next_power_of_two();
 			compacted
 				.index
 				.rebuild(needed, &compacted.entries, &compacted.arena);
 		}
 		*self = compacted;
 	}
+}
+
+/// Formats the pool key into `out`: the identifier truncated to
+/// [`MAX_ID_LEN`] bytes, a colon, the URL, truncated to [`MAX_KEY_LEN`] bytes.
+#[cfg(test)]
+fn write_pool_key<'a>(id: &[u8], url: &[u8], out: &'a mut [u8; MAX_KEY_LEN]) -> &'a [u8] {
+	let id = &id[..id.len().min(MAX_ID_LEN)];
+	let id_len = id.len();
+	out[..id_len].copy_from_slice(id);
+	out[id_len] = b':';
+	let rest = MAX_KEY_LEN - id_len - 1;
+	let url_len = url.len().min(rest);
+	out[id_len + 1..id_len + 1 + url_len].copy_from_slice(&url[..url_len]);
+	&out[..id_len + 1 + url_len]
 }
 
 impl Screen {
@@ -353,16 +377,35 @@ impl Screen {
 			return;
 		}
 		let id = id.unwrap_or_default();
+		let id_len = id.len().min(MAX_ID_LEN);
+		let url_len = url.len().min(MAX_KEY_LEN - id_len - 1);
+		let total = id_len + 1 + url_len;
+		let mut stack = [std::mem::MaybeUninit::<u8>::uninit(); MAX_KEY_LEN];
+		// SAFETY: we initialize exactly `total` bytes before slicing `..total`.
+		let key = unsafe {
+			let ptr = stack.as_mut_ptr().cast::<u8>();
+			std::ptr::copy_nonoverlapping(id.as_ptr(), ptr, id_len);
+			*ptr.add(id_len) = b':';
+			std::ptr::copy_nonoverlapping(url.as_ptr(), ptr.add(id_len + 1), url_len);
+			std::slice::from_raw_parts(ptr, total)
+		};
+		if let Some(found) = self.vt.links.get(key) {
+			self.vt.active_link = found;
+			return;
+		}
 		if self.vt.links.needs_collection() {
+			// When the 16-bit pool is genuinely full, try preserving scrollback
+			// first; if nothing was reclaimed (every slot is still live in
+			// scrollback), fall through to the scrollback-clearing pass below.
 			self.compact_hyperlinks(true, true);
 		}
-		self.vt.active_link = if let Some(new_id) = self.vt.links.id_for(id, url) {
+		self.vt.active_link = if let Some(new_id) = self.vt.links.insert_new_key(key) {
 			new_id
 		} else {
 			// Still full: drop the scrollback's hyperlinks (kitty does the
 			// same) and try once more.
 			self.compact_hyperlinks(false, true);
-			self.vt.links.id_for(id, url).unwrap_or(0)
+			self.vt.links.insert_new_key(key).unwrap_or(0)
 		};
 	}
 
@@ -381,17 +424,18 @@ impl Screen {
 	fn compact_hyperlinks(&mut self, preserve_history: bool, clear_active: bool) {
 		if self.vt.links.is_empty() {
 			self.vt.links.adds_since_gc = 0;
+			self.vt.links.bytes_since_gc = 0;
+			self.vt.links.gc_interval = ADDS_BEFORE_GC;
 			return;
 		}
 		if clear_active {
 			self.vt.active_link = 0;
 		}
-		// Dense remapping table indexed by old id: 0 = unseen, u16::MAX = dropped
-		// (0), otherwise the new 1-based id. `surviving[new]` records the old id
-		// in visit order without allocating or copying any arena bytes during the
-		// scan.
 		let old_len = self.vt.links.entries.len();
-		let mut map = vec![0u16; old_len];
+		// `remap[old]`: `u16::MAX` = unseen, `0` = dropped, else new 1-based id.
+		// `surviving[new]` records the old id in visit order without copying any
+		// arena bytes during the scan.
+		let mut remap = vec![u16::MAX; old_len];
 		let mut surviving: Vec<u16> = vec![0];
 		// A hyperlink set but not yet printed is not referenced by any cell,
 		// so it would be dropped and `active_link` left dangling; keep it.
@@ -400,49 +444,65 @@ impl Screen {
 			if old < old_len && surviving.len() < MAX_HYPERLINKS {
 				let new = surviving.len() as u16;
 				surviving.push(old as u16);
-				map[old] = new;
+				remap[old] = new;
 				self.vt.active_link = u32::from(new);
 			} else {
 				self.vt.active_link = 0;
 			}
 		}
+		// Pages an interactive resize parked come back when it settles.
+		let mut parked = self.scroll.deferred_history.as_mut();
 		if preserve_history {
-			self
-				.scroll
-				.history
-				.for_each_linked_mut(|line| remap_line(line, &mut map, &mut surviving));
+			let mut remap_id = |old| map_link_id(old, &mut remap, &mut surviving);
+			if let Some(parked) = &mut parked {
+				parked.history.remap_links(&mut remap_id);
+			}
+			self.scroll.history.remap_links(&mut remap_id);
 			// Folded and over-budget lines come back into the scrollback.
 			self
 				.shell
 				.elided
-				.for_each_mut(&mut |line| remap_line(line, &mut map, &mut surviving));
+				.for_each_mut(&mut |line| remap_line(line, &mut remap, &mut surviving));
 		} else {
 			// Not preserving them would otherwise leave the scrollback's ids
 			// pointing at unrelated hyperlinks of the new pool; kitty leaves
 			// them dangling, we clear them.
 			let mut clear = |line: &mut Line| {
-				if line.cells().iter().all(|c| c.link() == 0) {
+				if !line.has_links() {
 					return false;
 				}
+				let mut had = false;
 				for cell in line.cells_mut() {
-					cell.set_link(0);
+					if cell.link() != 0 {
+						had = true;
+						cell.set_link(0);
+					}
 				}
-				true
+				line.set_has_links(false);
+				had
 			};
-			self.scroll.history.for_each_linked_mut(&mut clear);
+			if let Some(parked) = &mut parked {
+				parked.history.clear_links();
+			}
+			self.scroll.history.clear_links();
 			self.shell.elided.for_each_mut(&mut clear);
 		}
 		if let Some(main) = &mut self.scroll.main_stash {
 			for line in main.iter_mut() {
-				remap_line(line, &mut map, &mut surviving);
+				remap_line(line, &mut remap, &mut surviving);
 			}
 		}
 		for line in &mut self.grid {
-			remap_line(line, &mut map, &mut surviving);
+			remap_line(line, &mut remap, &mut surviving);
 		}
-		let prev_count = old_len.saturating_sub(1);
-		// If every entry survived with the exact same id (nothing was freed or
-		// renumbered), keep the existing pool with zero arena reallocation.
+		let has_cold_links = preserve_history
+			&& (self.scroll.history.has_linked_cold_pages()
+				|| self
+					.scroll
+					.deferred_history
+					.as_ref()
+					.is_some_and(|parked| parked.history.has_linked_cold_pages()));
+		// Zero-copy no-op compaction when every entry survived with its exact id.
 		if surviving.len() == old_len
 			&& surviving
 				.iter()
@@ -450,9 +510,14 @@ impl Screen {
 				.skip(1)
 				.all(|(new, &old)| usize::from(old) == new)
 		{
+			let count = old_len.saturating_sub(1);
 			self.vt.links.adds_since_gc = 0;
-			self.vt.links.next_gc_adds =
-				(self.vt.links.next_gc_adds.saturating_mul(2)).min(MAX_HYPERLINKS as u32);
+			self.vt.links.bytes_since_gc = 0;
+			self.vt.links.gc_interval = if has_cold_links {
+				count.saturating_mul(2).max(ADDS_BEFORE_GC)
+			} else {
+				ADDS_BEFORE_GC
+			};
 			return;
 		}
 		// Build the compacted pool with exact precomputed capacity (no doubling
@@ -472,52 +537,60 @@ impl Screen {
 				let _ = next_pool.push_unindexed(key);
 			}
 		}
-		self.vt.links.replace(next_pool, prev_count);
+		self.vt.links.replace(next_pool, has_cold_links);
+		// A mirror reads the ids of scrollback pages it has yet to ask for with
+		// the links it was given: once they mean others, it starts over.
+		if remap
+			.iter()
+			.enumerate()
+			.any(|(old, &new)| new != u16::MAX && usize::from(new) != old)
+		{
+			self.renumber(0);
+		}
 	}
+}
+
+/// Maps one non-zero hyperlink id `old` into the compacted pool, assigning a
+/// fresh sequential id on first sight.
+#[inline]
+fn map_link_id(old: u32, remap: &mut [u16], surviving: &mut Vec<u16>) -> u32 {
+	let idx = old as usize;
+	let Some(&mapped) = remap.get(idx) else {
+		return 0;
+	};
+	if mapped != u16::MAX {
+		return u32::from(mapped);
+	}
+	if surviving.len() >= MAX_HYPERLINKS {
+		remap[idx] = 0;
+		return 0;
+	}
+	let next = surviving.len() as u16;
+	surviving.push(old as u16);
+	remap[idx] = next;
+	u32::from(next)
 }
 
 /// Renumbers the hyperlink of every cell of `line`, adding the old ids it
 /// meets to `surviving` as `1, 2, …` in visit order (as kitty does); true
 /// when an id changed.
-fn remap_line(line: &mut Line, map: &mut [u16], surviving: &mut Vec<u16>) -> bool {
-	if line.cells().iter().all(|c| c.link() == 0) {
+fn remap_line(line: &mut Line, remap: &mut [u16], surviving: &mut Vec<u16>) -> bool {
+	if !line.has_links() {
 		return false;
 	}
 	let mut changed = false;
+	let mut any_link = false;
 	for cell in line.cells_mut() {
 		let old = cell.link();
 		if old == 0 {
 			continue;
 		}
-		let mapped = map.get(old as usize).copied().unwrap_or(u16::MAX);
-		if mapped != 0 {
-			let new = if mapped == u16::MAX {
-				0
-			} else {
-				u32::from(mapped)
-			};
-			if new != old {
-				changed = true;
-				cell.set_link(new);
-			}
-			continue;
-		}
-		let new = if surviving.len() < MAX_HYPERLINKS {
-			let id = surviving.len() as u16;
-			surviving.push(old as u16);
-			id
-		} else {
-			u16::MAX
-		};
-		if let Some(slot) = map.get_mut(old as usize) {
-			*slot = new;
-		}
-		let new_u32 = if new == u16::MAX { 0 } else { u32::from(new) };
-		if new_u32 != old {
-			changed = true;
-			cell.set_link(new_u32);
-		}
+		let new = map_link_id(old, remap, surviving);
+		changed |= new != old;
+		any_link |= new != 0;
+		cell.set_link(new);
 	}
+	line.set_has_links(any_link);
 	changed
 }
 
@@ -646,6 +719,72 @@ mod tests {
 		assert_eq!(screen.hyperlink(3), None);
 	}
 
+	/// A screen 40 columns wide that printed `links` lines, each its number
+	/// linked to it, then `plain` empty ones.
+	fn linked_lines(links: usize, plain: usize, scrollback_lines: usize) -> Screen {
+		let config = Config { scrollback_lines, ..Config::default() };
+		let mut screen = Screen::with_config(40, 10, config);
+		for i in 0..links {
+			set_link(&mut screen, &format!("url{i}"), None);
+			screen.feed(format!("{i}\r\n").as_bytes());
+		}
+		set_link(&mut screen, "", None);
+		screen.feed("\r\n".repeat(plain).as_bytes());
+		screen
+	}
+
+	/// Each kept line that shows a number, with the URL its link opens.
+	fn opened(screen: &Screen) -> Vec<(String, Option<String>)> {
+		(0..screen.scroll.history.len())
+			.filter_map(|i| {
+				let line = screen.scroll.history.get(i)?;
+				let text: String = line
+					.cells()
+					.iter()
+					.map(|cell| cell.ch())
+					.filter(char::is_ascii_digit)
+					.collect();
+				let link = line.cells().first()?.link();
+				(!text.is_empty()).then(|| (text, screen.hyperlink(link).map(str::to_owned)))
+			})
+			.collect()
+	}
+
+	/// An interactive resize parks the older scrollback until it settles: a
+	/// collection meanwhile must renumber its links too, or they open
+	/// whatever took their numbers.
+	#[test]
+	fn a_collection_during_an_interactive_resize_keeps_the_parked_links() {
+		let mut screen = linked_lines(2000, 600, 10_000);
+		screen.resize_interactive(39, 10);
+		assert!(screen.scroll.deferred_history.is_some(), "the older lines are parked");
+		set_link(&mut screen, "new", None);
+		screen.feed(b"x");
+		screen.garbage_collect_hyperlinks();
+		screen.settle_reflow();
+		let opened = opened(&screen);
+		assert_eq!(opened.len(), 2000);
+		for (line, url) in opened {
+			assert_eq!(url, Some(format!("url{line}")));
+		}
+	}
+
+	/// A mirror resolves the ids of the scrollback pages it asks for later
+	/// with the links of its first snapshot, so a collection that gives links
+	/// other ids has to change the generation it asks with.
+	#[test]
+	fn a_collection_that_renumbers_links_ends_a_mirrors_paging() {
+		// The oldest linked lines left the scrollback, so the ids move up.
+		let mut screen = linked_lines(500, 100, 400);
+		let (generation, end) = (screen.history_generation(), screen.lines_pushed());
+		screen.garbage_collect_hyperlinks();
+		assert!(!screen.history_numbered_below(generation, end));
+		// Nothing moves the second time: the mirror's pages still tile.
+		let generation = screen.history_generation();
+		screen.garbage_collect_hyperlinks();
+		assert!(screen.history_numbered_below(generation, end));
+	}
+
 	#[test]
 	fn garbage_collection_drops_links_that_left_the_screen() {
 		let config = Config { scrollback_lines: 1, ..Config::default() };
@@ -671,11 +810,177 @@ mod tests {
 	}
 
 	#[test]
+	fn garbage_collection_remaps_cold_scrollback_pages_preserving_urls() {
+		let config = Config { scrollback_lines: 600, ..Config::default() };
+		let mut screen = Screen::with_config(20, 4, config);
+		// Push a dead link that scrolls out past `scrollback_lines`, then
+		// several cold pages with links and link-free pages in between.
+		set_link(&mut screen, "evicted", None);
+		screen.feed(b"evict\r\n");
+		set_link(&mut screen, "", None);
+		for i in 0..700 {
+			if i == 150 {
+				set_link(&mut screen, "https://cold-one.example", None);
+				screen.feed(b"one\r\n");
+				set_link(&mut screen, "", None);
+			} else if i == 450 {
+				set_link(&mut screen, "https://cold-two.example", None);
+				screen.feed("漢\r\n".as_bytes());
+				set_link(&mut screen, "", None);
+			} else {
+				screen.feed(b"plain\r\n");
+			}
+		}
+		set_link(&mut screen, "https://live.example", None);
+		screen.feed(b"live");
+		set_link(&mut screen, "", None);
+		screen.garbage_collect_hyperlinks();
+		// Evicted link is dropped; surviving cold and grid links are renumbered
+		// 1..=3 in oldest-first visit order.
+		assert_eq!(screen.hyperlink(1), Some("https://cold-one.example"));
+		assert_eq!(screen.hyperlink(2), Some("https://cold-two.example"));
+		assert_eq!(screen.hyperlink(3), Some("https://live.example"));
+		assert_eq!(screen.hyperlink(4), None);
+		let grid_link = screen.grid[3].cells()[0].link();
+		assert_eq!(grid_link, 3);
+		let mut cold_links = Vec::new();
+		screen.scroll.history.visit(|line| {
+			for cell in line.cells() {
+				if cell.link() != 0 && cold_links.last() != Some(&cell.link()) {
+					cold_links.push(cell.link());
+				}
+			}
+		});
+		assert_eq!(cold_links, vec![1, 2]);
+	}
+
+	/// Populates `screen` with `count` distinct live hyperlinks distributed
+	/// across cold scrollback lines (100 cells per line) so high-occupancy pool
+	/// tests run quickly without formatting 65k escape sequences.
+	fn populate_scrollback_links(screen: &mut Screen, count: usize) {
+		use crate::cell::{Cell, Line, Style};
+		let mut next = 0usize;
+		while next < count {
+			let n = (count - next).min(100);
+			let mut cells = Vec::with_capacity(n);
+			for i in 0..n {
+				let url = format!("https://h.example/{}", next + i);
+				let id = screen
+					.vt
+					.links
+					.id_for(b"", url.as_bytes())
+					.expect("pool has room");
+				cells.push(Cell::text('x', Style::DEFAULT, id));
+			}
+			screen.scroll.history.push_back(Line::from_cells(cells));
+			next += n;
+		}
+		// Force cold paging beyond the hot tail.
+		for _ in 0..300 {
+			screen
+				.scroll
+				.history
+				.push_back(Line::blank(10, crate::cell::Color::Default));
+		}
+	}
+
+	#[test]
+	fn high_occupancy_pool_preserves_scrollback_links_until_genuinely_full() {
+		let config = Config { scrollback_lines: 2_000, ..Config::default() };
+		let mut screen = Screen::with_config(20, 4, config);
+		populate_scrollback_links(&mut screen, 63_000);
+		assert_eq!(screen.vt.links.entries.len(), 63_001);
+
+		// Re-activating an existing link succeeds without clearing scrollback.
+		set_link(&mut screen, "https://h.example/0", None);
+		assert_eq!(screen.active_hyperlink(), 1);
+		assert_eq!(screen.hyperlink(63_000), Some("https://h.example/62999"));
+
+		// Activating a new link while slots remain preserves every scrollback
+		// link even when automatic collection runs.
+		screen.vt.links.adds_since_gc = super::ADDS_BEFORE_GC;
+		set_link(&mut screen, "https://fresh.example/new", None);
+		let new_id = screen.active_hyperlink();
+		assert_ne!(new_id, 0);
+		assert_eq!(screen.hyperlink(new_id), Some("https://fresh.example/new"));
+		assert_eq!(screen.hyperlink(1), Some("https://h.example/0"));
+		assert_eq!(screen.hyperlink(63_000), Some("https://h.example/62999"));
+	}
+
+	#[test]
+	fn full_pool_drops_scrollback_links_only_when_no_slot_remains() {
+		let config = Config { scrollback_lines: 2_000, ..Config::default() };
+		let mut screen = Screen::with_config(20, 4, config);
+		// Reserve 1 slot for a live grid link and fill all remaining slots
+		// (`MAX_HYPERLINKS - 2`, since id 0 is the placeholder) in scrollback.
+		let scroll_links = super::MAX_HYPERLINKS - 2;
+		populate_scrollback_links(&mut screen, scroll_links);
+		set_link(&mut screen, "https://grid.example/keep", None);
+		screen.feed(b"g");
+		assert_eq!(screen.vt.links.entries.len(), super::MAX_HYPERLINKS);
+
+		// Looking up an existing link at full capacity must still preserve all
+		// scrollback links.
+		set_link(&mut screen, "https://h.example/42", None);
+		assert_eq!(screen.hyperlink(screen.active_hyperlink()), Some("https://h.example/42"));
+		assert_eq!(screen.vt.links.entries.len(), super::MAX_HYPERLINKS);
+
+		// Inserting one genuinely new link now exhausts the 16-bit pool,
+		// dropping scrollback links while preserving the grid link.
+		set_link(&mut screen, "https://overflow.example/new", None);
+		let new_id = screen.active_hyperlink();
+		assert_ne!(new_id, 0);
+		assert_eq!(screen.hyperlink(new_id), Some("https://overflow.example/new"));
+		let grid_link = screen.grid[0].cells()[0].link();
+		assert_ne!(grid_link, 0);
+		assert_eq!(screen.hyperlink(grid_link), Some("https://grid.example/keep"));
+		assert_eq!(screen.vt.links.entries.len(), 3);
+
+		// Snapshot save + restore and direct scrollback reads must both observe
+		// every cleared cold-page cell with link id 0 (no dangling link ids).
+		let snap = screen.scroll.history.save();
+		let restored = crate::screen::scrollback::Scrollback::restore(snap).expect("valid snapshot");
+		restored.visit(|line| {
+			assert!(line.cells().iter().all(|c| c.link() == 0));
+		});
+		screen.scroll.history.visit(|line| {
+			assert!(line.cells().iter().all(|c| c.link() == 0));
+		});
+	}
+
+	#[test]
+	fn one_linked_cold_page_does_not_allow_unbounded_churn() {
+		let config = Config { scrollback_lines: 1_000, ..Config::default() };
+		let mut screen = Screen::with_config(20, 4, config);
+		set_link(&mut screen, "https://historical.example/only", None);
+		screen.feed(b"kept\r\n");
+		set_link(&mut screen, "", None);
+		for _ in 0..400 {
+			screen.feed(b"plain\r\n");
+		}
+		assert!(screen.scroll.history.has_linked_cold_pages());
+
+		// Churn 12,000 large unprinted hyperlinks (~3 KiB each = ~36 MiB if
+		// uncollected); automatic GC must keep the pool small while preserving
+		// the historical cold link.
+		let pad = "a".repeat(1_500);
+		for i in 0..12_000 {
+			let url = format!("https://churn.example/{i}/{pad}");
+			set_link(&mut screen, &url, None);
+		}
+		assert!(
+			screen.vt.links.entries.len() < super::ADDS_BEFORE_GC,
+			"expected churn to be collected, got {} entries",
+			screen.vt.links.entries.len()
+		);
+		assert_eq!(screen.hyperlink(1), Some("https://historical.example/only"));
+	}
+
+	#[test]
 	fn non_utf8_url_and_identity_gc_preserve_lookup() {
 		let mut screen = Screen::new(8, 2);
 		screen.feed(b"\x1b]8;id=bad;https://x.io/\xff\xfe\x07a\x1b]8;;\x07");
 		assert_eq!(screen.hyperlink(1), Some("https://x.io/\u{fffd}\u{fffd}"));
-		// Identity GC keeps ids and lossy URLs intact.
 		screen.garbage_collect_hyperlinks();
 		assert_eq!(screen.hyperlink(1), Some("https://x.io/\u{fffd}\u{fffd}"));
 		assert_eq!(ids(&screen, 0)[0], 1);

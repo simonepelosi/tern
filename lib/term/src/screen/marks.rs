@@ -15,7 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use regex::Regex;
 
-use super::{Screen, pack::Codec, scrollback::PAGE};
+use super::{
+	Screen,
+	pack::{self, Codec},
+	scrollback::PAGE,
+};
 use crate::cell::{Line, Width};
 
 /// The highest mark group a cell can carry.
@@ -155,7 +159,7 @@ pub(crate) enum SnapshotPage {
 }
 
 /// Cheaply captured snapshot of a screen's scrollback and grid for off-thread
-/// cancellable search. Cold pages share their compressed [`Arc<[u8]>`] buffers
+/// cancellable search. Cold pages share their compressed [`Bytes`] buffers
 /// without copying or decompressing on the UI thread.
 pub struct SearchSnapshot {
 	/// Total lines in history (matching `Screen::history_len()` at capture).
@@ -191,8 +195,7 @@ impl SearchSnapshot {
 			}
 			match page {
 				SnapshotPage::Packed { bytes, codec, skip } => {
-					let lines = codec
-						.decode_lines(bytes)
+					let lines = pack::decode_packed(*codec, bytes)
 						.ok()
 						.filter(|lines| lines.len() == PAGE)
 						.unwrap_or_else(|| vec![Line::default(); PAGE]);
