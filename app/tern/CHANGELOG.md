@@ -21,6 +21,7 @@ versions (`src/changelog.rs`).
 
 ### Changed
 
+- **Shared sessions across windows**: desktop windows share all active sessions live, each new window starts a freshly named session, closing a window detaches it without ending sessions, and relaunching opens one window with every active session
 - Tables in chats have padded cells and give long text a readable width: short columns wrap to two lines first, then the table scrolls sideways
 - Scrolling a chat takes the GPU far less work under the composer and the Latest button, most of all in light themes
 - Chats, menus and Settings scroll with less GPU work on phones, most of all with Qualcomm Adreno graphics

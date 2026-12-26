@@ -439,6 +439,7 @@ impl Daemon {
 				(window.clone(), without_panes(&mark_restored(layout, &restored), &lost))
 			})
 			.collect();
+		self.consolidate_window_layouts();
 		self.windows.revise_all();
 		self.tell_notes();
 	}

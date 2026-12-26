@@ -1261,11 +1261,16 @@ fn a_launch_mirrors_the_first_window_of_another_machine_and_not_of_its_own() {
 	let launch = join(&mut daemon, 2);
 	daemon.note(Note::Request(2, hello(None, true)));
 	assert_eq!(welcome(&heard(&launch)), (Some(String::new()), Some(shared)));
-	// …and a second Tern launching here, beside that window, opens one
-	// of its own.
+	// …and a second Tern launching here, beside that window, shares the
+	// empty key with `new_session: true` so it sees all sessions and starts
+	// a fresh generated-name session.
 	let second = join(&mut daemon, 3);
 	daemon.note(Note::Request(3, hello(None, true)));
-	assert_eq!(welcome(&heard(&second)), (Some(String::from("2")), None));
+	let (window, layout) = welcome(&heard(&second));
+	assert_eq!(window.as_deref(), Some(""));
+	let layout: serde_json::Value =
+		serde_json::from_str(layout.as_deref().expect("shared layout")).expect("JSON");
+	assert_eq!(layout["new_session"], true);
 }
 
 #[test]
@@ -1300,15 +1305,16 @@ fn each_window_key_keeps_and_relays_its_own_structure() {
 	assert!(heard(&first).is_empty());
 	daemon.note(Note::Request(1, Request::Layout(String::from(r#"{"panes":[]}"#))));
 	assert!(heard(&second).is_empty());
-	// Window 2 closes: the first window's next welcome names it to
-	// reopen, and window 2's own welcome is its structure.
+	// Window 2 disconnects: a relaunch of the first window opens alone
+	// without auto-reopening detached sibling window keys, while window 2's
+	// own explicit key still keeps its structure until emptied.
 	daemon.note(Note::Gone(2));
 	daemon.note(Note::Gone(3));
 	let relaunch = join(&mut daemon, 4);
 	daemon.note(Note::Request(4, hello("")));
 	let offered = layout_of(&heard(&relaunch)).expect("the first window's structure");
 	let offered: serde_json::Value = serde_json::from_str(&offered).expect("JSON");
-	assert_eq!(offered["windows"], serde_json::json!(["2"]));
+	assert!(offered.get("windows").is_none());
 	let back = join(&mut daemon, 5);
 	daemon.note(Note::Request(5, hello("2")));
 	assert_eq!(layout_of(&heard(&back)), Some(mine));
@@ -1345,7 +1351,7 @@ fn sessions_kept_without_blocks_survive_an_idle_stop_and_a_cold_restore() {
 	daemon.note(Note::Request(1, Request::Layout(locked.to_owned())));
 	assert_eq!(daemon.windows.layouts.get("2").map(String::as_str), Some(locked));
 	// Its window quits; the daemon idles out saving what it keeps, and the
-	// next one gives it to the next launch.
+	// next one consolidates it into the shared pool for the next launch.
 	daemon.note(Note::Gone(1));
 	let saved = daemon.state().expect("a structure to save");
 	let (_wakeup, notes) = channel().expect("channel");
@@ -1354,13 +1360,20 @@ fn sessions_kept_without_blocks_survive_an_idle_stop_and_a_cold_restore() {
 	let launch = join(&mut next, 1);
 	next.note(Note::Request(1, hello("", true)));
 	match &heard(&launch)[..] {
-		[Reply::Welcome { layout, .. }, ..] => assert_eq!(layout.as_deref(), Some(locked)),
+		[Reply::Welcome { window, layout: Some(layout), .. }, ..] => {
+			assert_eq!(window.as_deref(), Some(""));
+			let parsed: serde_json::Value = serde_json::from_str(layout).expect("JSON");
+			assert_eq!(parsed["spaces"][0]["name"], "ledger");
+			assert_eq!(parsed["spaces"][0]["locked"], true);
+		},
 		other => panic!("no welcome: {other:?}"),
 	}
-	// One empty session nobody locked is a window whose blocks are all
-	// closed: it goes.
+	// One empty session nobody locked on an explicit numbered key goes when emptied.
+	let other = join(&mut next, 2);
+	next.note(Note::Request(2, hello("2", false)));
+	heard(&other);
 	next.note(Note::Request(
-		1,
+		2,
 		Request::Layout(String::from(r#"{"panes":[],"spaces":[{"id":2,"name":"ledger"}]}"#)),
 	));
 	assert!(!next.windows.layouts.contains_key("2"));
@@ -2489,18 +2502,17 @@ fn a_launch_whose_first_window_closed_for_good_takes_a_kept_window() {
 	for id in 1..=3 {
 		daemon.note(Note::Gone(id));
 	}
-	// The next launch's first window shows window 2's sessions, not an
-	// empty one beside them, and reopens window 3.
+	// The next launch's first window takes window 2's sessions without
+	// auto-reopening extra windows.
 	let launch = join(&mut daemon, 4);
 	daemon.note(Note::Request(4, hello("", true)));
 	let (key, layout) = welcome(&heard(&launch));
 	assert_eq!(key.as_deref(), Some("2"));
 	let layout: serde_json::Value =
 		serde_json::from_str(&layout.expect("window 2's structure")).expect("JSON");
-	let mut expected: serde_json::Value = serde_json::from_str(kept).expect("JSON");
-	expected["windows"] = serde_json::json!(["3"]);
+	let expected: serde_json::Value = serde_json::from_str(kept).expect("JSON");
 	assert_eq!(layout, expected);
-	// Window 3 reopens as itself.
+	// Window 3 can still be explicitly reopened by key.
 	let reopened = join(&mut daemon, 5);
 	daemon.note(Note::Request(5, hello("3", false)));
 	assert_eq!(welcome(&heard(&reopened)).0.as_deref(), Some("3"));
@@ -2561,13 +2573,13 @@ fn a_launch_whose_first_window_holds_nothing_takes_a_kept_window() {
 	assert_eq!(welcomed, (Some(String::from("2")), Some(kept.to_owned())));
 	assert_eq!(again.as_deref(), Some("2"));
 	// Sessions its user kept empty are something to show: it stays the
-	// first window and reopens window 2 beside it.
+	// first window (without auto-reopening other windows).
 	let kept_empty = r#"{"panes":[],"spaces":[1,2]}"#;
 	let ((key, layout), again) = launched(kept_empty, false);
 	assert_eq!(key.as_deref(), Some(""));
 	let layout: serde_json::Value =
 		serde_json::from_str(&layout.expect("its structure")).expect("JSON");
-	assert_eq!(layout["windows"], serde_json::json!(["2"]));
+	assert!(layout.get("windows").is_none());
 	assert_eq!(again.as_deref(), Some(""));
 	// So is a program still running under its key, which the structure
 	// does not name: taking window 2 would leave it with no window.
@@ -2693,7 +2705,7 @@ fn the_quick_terminal_keeps_its_sessions_and_no_launch_reopens_it() {
 }
 
 #[test]
-fn a_launch_beside_a_window_takes_the_sessions_a_killed_window_left() {
+fn a_launch_beside_a_window_shares_the_session_pool_and_signals_new_session() {
 	let (_wakeup, notes) = channel().expect("channel");
 	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
 	let hello = |window: &str, fresh| Request::Hello {
@@ -2711,129 +2723,67 @@ fn a_launch_beside_a_window_takes_the_sessions_a_killed_window_left() {
 	let shown = join(&mut daemon, 1);
 	daemon.note(Note::Request(1, hello("", true)));
 	heard(&shown);
-	daemon.note(Note::Request(1, Request::Layout(String::from(r#"{"panes":[{"id":6}]}"#))));
-	// Two more Terns launch beside the first window, each in a window of
-	// its own, and are killed: neither closes its window.
-	let left = [
-		(2, "2", r#"{"panes":[{"id":7}],"spaces":[1]}"#),
-		(3, "3", r#"{"panes":[{"id":8}],"spaces":[1]}"#),
-	];
-	for (id, key, layout) in left {
-		let launch = join(&mut daemon, id);
-		daemon.note(Note::Request(id, hello("", true)));
-		assert_eq!(welcome(&heard(&launch)).0.as_deref(), Some(key));
-		daemon.note(Note::Request(id, Request::Layout(layout.to_owned())));
-	}
-	daemon.note(Note::Gone(2));
-	daemon.note(Note::Gone(3));
-	// New Window in the first window's Tern still opens a window of its
-	// own.
-	let new = join(&mut daemon, 4);
-	daemon.note(Note::Request(4, hello("2", true)));
-	assert_eq!(welcome(&heard(&new)), (Some(String::from("4")), None));
-	// Relaunched beside it, each takes a killed window's sessions, the
-	// lowest key first, rather than leaving them running unseen.
-	for (id, (_, key, layout)) in (5..).zip(left) {
-		let relaunch = join(&mut daemon, id);
-		daemon.note(Note::Request(id, hello("", true)));
-		assert_eq!(welcome(&heard(&relaunch)), (Some(key.to_owned()), Some(layout.to_owned())));
-	}
-	// None is left: the next opens a window of its own.
-	let more = join(&mut daemon, 7);
-	daemon.note(Note::Request(7, hello("", true)));
-	assert_eq!(welcome(&heard(&more)), (Some(String::from("5")), None));
-	// A window reconnecting keeps its key, which no launch takes from it.
-	daemon.note(Note::Gone(5));
-	let back = join(&mut daemon, 8);
-	daemon.note(Note::Request(8, hello("2", false)));
-	assert_eq!(welcome(&heard(&back)).0.as_deref(), Some("2"));
-	let beside = join(&mut daemon, 9);
-	daemon.note(Note::Request(9, hello("", true)));
-	assert_eq!(welcome(&heard(&beside)), (Some(String::from("6")), None));
-	// A window closed for good ends its sessions: none are left to take.
-	daemon.note(Note::Request(6, Request::CloseWindow));
-	daemon.note(Note::Gone(6));
-	let after = join(&mut daemon, 10);
-	daemon.note(Note::Request(10, hello("", true)));
-	assert_eq!(welcome(&heard(&after)), (Some(String::from("3")), None));
-}
-
-/// The update report: a Tern launched while another still showed the
-/// first window took a key of its own, then the other quit, leaving the
-/// first window's sessions with no window. Restarting the new Tern
-/// (`tern restart`, an update) reopens every window whose sessions run
-/// on unseen, the first window's among them, in place; a window its
-/// process reopens beside its first reopens none itself.
-#[test]
-fn a_restart_reopens_every_kept_window_whichever_key_it_showed() {
-	let (_wakeup, notes) = channel().expect("channel");
-	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
-	// Connection `id`, of process `pid`.
-	let join_from = |daemon: &mut Daemon, id: u64, pid: u32| {
-		let (tx, rx) = Budget::default().channel();
-		daemon.note(Note::Joined(id, tx, Some(pid)));
-		rx
-	};
-	let hello = |window: &str, fresh| Request::Hello {
-		version: wire::VERSION,
-		identity: None,
-		kind: ClientKind::Window,
-		window: window.to_owned(),
-		fresh,
-		every: false,
-	};
-	let welcome = |replies: &[Reply]| match replies {
-		[Reply::Welcome { window, layout, .. }, ..] => (window.clone(), layout.clone()),
-		other => panic!("no welcome: {other:?}"),
-	};
-	// The keys a welcome's structure names to reopen.
-	let reopens = |layout: Option<String>| {
-		layout
-			.and_then(|layout| serde_json::from_str::<serde_json::Value>(&layout).ok())
-			.and_then(|value| value.get("windows").cloned())
-	};
-	let main = r#"{"panes":[{"id":6}],"spaces":[1]}"#;
-	// Tern (process 100) shows the first window and window 2.
-	let first = join_from(&mut daemon, 1, 100);
-	daemon.note(Note::Request(1, hello("", true)));
-	let second = join_from(&mut daemon, 2, 100);
-	daemon.note(Note::Request(2, hello("2", true)));
-	heard(&first);
-	heard(&second);
-	daemon.note(Note::Request(1, Request::Layout(main.to_owned())));
-	daemon.note(Note::Request(2, Request::Layout(String::from(r#"{"panes":[{"id":7}]}"#))));
-	// A launch (process 200) while it still shows them gets a key of
-	// its own and reopens nothing…
-	let launch = join_from(&mut daemon, 3, 200);
-	daemon.note(Note::Request(3, hello("", true)));
-	let (key, layout) = welcome(&heard(&launch));
-	assert_eq!(key.as_deref(), Some("3"));
-	assert_eq!(reopens(layout), None);
-	daemon.note(Note::Request(3, Request::Layout(String::from(r#"{"panes":[{"id":8}]}"#))));
-	// …and the first Tern quits, keeping its windows' sessions.
+	let initial = r#"{"panes":[{"id":6}],"spaces":[{"id":1,"name":"amber pine"}]}"#;
+	daemon.note(Note::Request(1, Request::Layout(initial.to_owned())));
+	// Another local window launching beside the first shares key "" and
+	// receives the full shared layout marked with `new_session: true`.
+	let beside = join(&mut daemon, 2);
+	daemon.note(Note::Request(2, hello("", true)));
+	let (key, layout) = welcome(&heard(&beside));
+	assert_eq!(key.as_deref(), Some(""));
+	let layout: serde_json::Value =
+		serde_json::from_str(&layout.expect("shared layout")).expect("JSON");
+	assert_eq!(layout["new_session"], true);
+	assert_eq!(layout["spaces"][0]["name"], "amber pine");
+	// Both windows leave: a fresh launch when no window is attached opens on
+	// the kept sessions without forcing a new session.
 	daemon.note(Note::Gone(1));
 	daemon.note(Note::Gone(2));
-	// The new Tern restarts as process 300: its first window takes
-	// window 3 as it is and hears of the first window and window 2.
-	daemon.note(Note::Gone(3));
-	let restarted = join_from(&mut daemon, 4, 300);
-	daemon.note(Note::Request(4, hello("3", false)));
-	let (key, layout) = welcome(&heard(&restarted));
-	assert_eq!(key.as_deref(), Some("3"));
-	assert_eq!(reopens(layout), Some(serde_json::json!(["", "2"])));
-	// The first window reopens beside it in place, with its sessions as
-	// they were, and names nothing more to reopen.
-	let reopened = join_from(&mut daemon, 5, 300);
-	daemon.note(Note::Request(5, hello("", false)));
-	assert_eq!(welcome(&heard(&reopened)), (Some(String::new()), Some(main.to_owned())));
-	let back = join_from(&mut daemon, 6, 300);
-	daemon.note(Note::Request(6, hello("2", false)));
-	assert_eq!(welcome(&heard(&back)).0.as_deref(), Some("2"));
-	// A launch beside them all opens a window of its own: no window's
-	// sessions are left unseen.
-	let beside = join_from(&mut daemon, 7, 400);
-	daemon.note(Note::Request(7, hello("", true)));
-	assert_eq!(welcome(&heard(&beside)), (Some(String::from("4")), None));
+	let relaunch = join(&mut daemon, 3);
+	daemon.note(Note::Request(3, hello("", true)));
+	let (key, layout) = welcome(&heard(&relaunch));
+	assert_eq!(key.as_deref(), Some(""));
+	let layout: serde_json::Value =
+		serde_json::from_str(&layout.expect("shared layout")).expect("JSON");
+	assert!(layout.get("new_session").is_none());
+	assert!(layout.get("windows").is_none());
+}
+
+#[test]
+fn two_windows_sharing_key_size_their_own_shown_panes_and_mirror_shared_panes() {
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	fed_pane(&mut daemon, 7, "");
+	fed_pane(&mut daemon, 8, "");
+	let _w1 = welcomed(&mut daemon, 1);
+	let _w2 = welcomed(&mut daemon, 2);
+	daemon.note(Note::Request(1, Request::Shown { panes: vec![7] }));
+	daemon.note(Note::Request(2, Request::Shown { panes: vec![8] }));
+	daemon.note(Note::Request(1, Request::Focus));
+	daemon.note(Note::Request(1, Request::Resize { pane: 7, cols: 100, rows: 30, width: 0, height: 0 }));
+	daemon.note(Note::Request(2, Request::Resize { pane: 8, cols: 70, rows: 20, width: 0, height: 0 }));
+	assert_eq!(
+		(daemon.panes[&7].term.screen().cols(), daemon.panes[&7].term.screen().rows()),
+		(100, 30)
+	);
+	assert_eq!(
+		(daemon.panes[&8].term.screen().cols(), daemon.panes[&8].term.screen().rows()),
+		(70, 20),
+		"window 2 sizes pane 8 because window 1 does not show pane 8"
+	);
+	// When window 2 switches to mirror pane 7 and takes focus, pane 7 resizes
+	// to window 2's size while pane 8 stays unchanged.
+	daemon.note(Note::Request(2, Request::Shown { panes: vec![7] }));
+	daemon.note(Note::Request(2, Request::Resize { pane: 7, cols: 60, rows: 18, width: 0, height: 0 }));
+	daemon.note(Note::Request(2, Request::Focus));
+	assert_eq!(
+		(daemon.panes[&7].term.screen().cols(), daemon.panes[&7].term.screen().rows()),
+		(60, 18)
+	);
+	assert_eq!(
+		(daemon.panes[&8].term.screen().cols(), daemon.panes[&8].term.screen().rows()),
+		(70, 20)
+	);
 }
 
 /// The window that started the daemon connects after its first frame,

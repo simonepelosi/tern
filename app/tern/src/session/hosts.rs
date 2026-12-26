@@ -1262,6 +1262,18 @@ impl Session {
 	/// name), switches to it and opens its first tab (in the host's home
 	/// directory when it is remote); returns its id.
 	pub fn new_space_on(&mut self, host: HostId, name: Option<String>) -> u64 {
+		self.new_space_on_host_in(host, name, None, true)
+	}
+
+	/// Creates a session on host `host` named `name` (`None`: a random name)
+	/// and optionally opens its first tab in `cwd` (default: start dir / remote home).
+	pub(super) fn new_space_on_host_in(
+		&mut self,
+		host: HostId,
+		name: Option<String>,
+		cwd: Option<PathBuf>,
+		open_tab: bool,
+	) -> u64 {
 		let name = name
 			.map(|n| n.trim().to_owned())
 			.filter(|n| !n.is_empty())
@@ -1278,12 +1290,16 @@ impl Session {
 			park: Park::default(),
 		});
 		self.switch_space(id);
-		let cwd = if host == LOCAL {
-			self.start_dir()
-		} else {
-			remote_home()
-		};
-		self.open_tab(id, cwd);
+		if open_tab {
+			let cwd = cwd.unwrap_or_else(|| {
+				if host == LOCAL {
+					self.start_dir()
+				} else {
+					remote_home()
+				}
+			});
+			self.open_tab(id, cwd);
+		}
 		id
 	}
 
@@ -1314,9 +1330,14 @@ impl Session {
 		self.nav.recent.retain(|&s, _| host_of(s) != id);
 		if self.spaces.is_empty() {
 			let space = self.id_on(LOCAL);
+			let name = if self.ephemeral {
+				String::from(DEFAULT_SPACE)
+			} else {
+				self.random_name()
+			};
 			self.spaces.push(Space {
 				id:        space,
-				name:      String::from(DEFAULT_SPACE),
+				name,
 				key:       super::webdata::space_key(),
 				locked:    false,
 				protected: Vec::new(),

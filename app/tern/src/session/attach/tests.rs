@@ -1076,11 +1076,10 @@ fn a_quitting_window_leaves_its_daemon_and_a_launch_takes_its_sessions() {
 		let inspect = script.inspect().expect("inspect");
 		inspect.clients.iter().any(|c| c.conn == conn)
 	};
-	// While it shows the first key, a launch gets a key of its own.
+	// While it shows the first key, a launch joins the same shared pool.
 	let (beside, welcome) =
 		Client::connect_window(&socket, "", Attach::Fresh).expect("a launch beside it");
-	assert_eq!(welcome.window.as_deref(), Some("2"));
-	beside.close_window();
+	assert_eq!(welcome.window.as_deref(), Some(""));
 	beside.detach();
 	// It quits: gone from the daemon while its process lives on.
 	s.leave_daemon();
@@ -1218,7 +1217,7 @@ fn a_restart_launch_restores_window_geometry_before_starting_programs() {
 		.expect("early wake delivered");
 	assert!(s.local_settled() && s.attached());
 	assert_eq!(s.focus_id(), Some(first));
-	assert_eq!(s.take_reopen(), ["3"]);
+	assert!(s.take_reopen().is_empty(), "restart reopens a single window");
 	previous.leave_daemon();
 	s.close_window();
 }
@@ -1515,50 +1514,15 @@ fn a_window_waits_for_a_silent_daemon_before_running_programs_itself() {
 	assert!(started(&s), "the window runs them itself");
 }
 
+/// Opening a new window against an existing daemon creates a new session with
+/// a generated name while both windows see every active session, mirror when
+/// viewing the same session, propagate session termination everywhere, detach
+/// cleanly without ending sessions on window close, and reopen as one window
+/// with all active sessions on restart.
 #[test]
-fn startup_windows_share_one_limit_across_restart_and_daemon_state() {
-	let previous = || (2..=5).map(|n| n.to_string()).collect();
-	let kept = |end| {
-		(4..=end)
-			.map(|n| n.to_string())
-			.chain([String::new()])
-			.collect()
-	};
-
-	let mut normal = StartupWindows::Awaiting(previous());
-	assert!(!normal.welcome("", kept(8)));
-	assert_eq!(normal.take(), ["2", "3", "4", "5", "6", "7", "8"]);
-
-	let mut large = StartupWindows::Awaiting(previous());
-	assert!(large.welcome("", kept(9)));
-	assert!(large.take().is_empty(), "only the launch window should open");
-	assert!(large.has_others(), "the unseen sessions must survive a daemon upgrade");
-
-	for mut window in [normal, large, StartupWindows::Inactive] {
-		window.welcome("2", vec![String::new()]);
-		assert!(window.take().is_empty(), "no second wave on attach or reconnect");
-	}
-}
-
-/// A restart's replacement shows the windows that quit, the first
-/// window's first, taking each key as it is: while the Tern that quit
-/// still shows it at the daemon (its leaving not seen yet), the
-/// replacement gets that window's sessions, where a launch would get a
-/// window of its own.
-#[test]
-fn a_restart_takes_the_windows_that_quit_even_before_they_left() {
+#[cfg(native)]
+fn shared_windows_create_generated_sessions_mirror_and_reopen_as_one_window() {
 	use std::time::{Duration, Instant};
-
-	use crate::daemon::wire::ClientKind;
-
-	let new = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
-	let launch = new();
-	assert_eq!(launch.boot_attach(), Attach::Fresh, "a launch opens afresh");
-	let mut s = new();
-	s.restore_windows(vec![String::from("2"), String::new(), String::from("4")]);
-	assert_eq!(s.window_key(), "", "the first window's key first");
-	assert_eq!(s.boot_attach(), Attach::Restore);
-	assert!(s.take_reopen().is_empty(), "wait for the daemon before opening siblings");
 
 	let dir = tempfile::tempdir().expect("tmp");
 	let socket = crate::daemon::private_socket(dir.path());
@@ -1566,43 +1530,124 @@ fn a_restart_takes_the_windows_that_quit_even_before_they_left() {
 	stencil_thread::Builder::new("tern-test-daemon", stencil_thread::Qos::User)
 		.spawn(move || crate::daemon::serve(&served))
 		.expect("daemon thread");
-	let deadline = Instant::now() + Duration::from_secs(5);
-	let (quitting, welcome) = loop {
-		match Client::connect_window(&socket, "2", Attach::Fresh) {
-			Ok(attached) => break attached,
-			Err(error) => assert!(Instant::now() < deadline, "no daemon: {error}"),
+	let connect = |attach| {
+		let deadline = Instant::now() + Duration::from_secs(5);
+		loop {
+			match Client::connect_window(&socket, "", attach) {
+				Ok(attached) => break attached,
+				Err(error) => assert!(Instant::now() < deadline, "no daemon: {error}"),
+			}
+			thread::sleep(Duration::from_millis(5));
 		}
-		thread::sleep(Duration::from_millis(5));
 	};
-	let id = welcome.ids + 1;
-	quitting.publish(format!(r#"{{"panes":[{{"id":{id}}}]}}"#));
-	let kept = || {
-		let (probe, welcome) = Client::connect_as(&socket, ClientKind::Cli, "2").expect("probe");
-		probe.detach();
-		welcome.layout.is_some()
+	let settings = || crate::settings::Settings {
+		shell: String::from("/bin/sh"),
+		..crate::settings::Settings::default()
 	};
-	while !kept() {
-		assert!(Instant::now() < deadline, "window 2's structure kept");
-		thread::sleep(Duration::from_millis(10));
+	fn eventually(what: &str, mut probe: impl FnMut() -> bool) {
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !probe() {
+			assert!(Instant::now() < deadline, "waited for {what}");
+			thread::sleep(Duration::from_millis(10));
+		}
 	}
-	let (client, welcome) =
-		Client::connect_window(&socket, s.window_key(), s.boot_attach()).expect("main attaches");
-	s.attach(client, welcome);
-	assert_eq!(s.take_reopen(), ["2", "4"]);
-	assert!(s.take_reopen().is_empty(), "the restore is consumed once");
-	// The Tern that quit still shows window 2.
-	let (_, fresh) =
-		Client::connect_window(&socket, "2", launch.boot_attach()).expect("a launch attaches");
-	assert_ne!(fresh.window.as_deref(), Some("2"), "a launch opens a window of its own");
+
+	// First window attaches to empty daemon: starts with a generated name (not "Default").
+	let (c1, w1) = connect(Attach::Fresh);
+	assert_eq!(w1.window.as_deref(), Some(""));
+	let mut win1 = Session::new(settings(), dir.path().to_path_buf(), false);
+	assert_ne!(win1.current_space().name, DEFAULT_SPACE);
+	assert_eq!(win1.current_space().name.split(' ').count(), 2);
+	win1.attach(c1.clone(), w1);
+	win1.set_wake(Wake::Noop);
+	win1.publish();
+	c1.inspect().expect("win1 layout committed");
+	let space1 = win1.space;
+	let name1 = win1.current_space().name.clone();
+	assert_ne!(name1, DEFAULT_SPACE);
+	assert_eq!(name1.split(' ').count(), 2);
+
+	// Second window opens beside win1 (as ⌘N or a second launch): shares key "",
+	// creates a new generated-name session, and sees ALL active sessions.
+	let (c2, w2) = connect(Attach::Fresh);
+	assert_eq!(w2.window.as_deref(), Some(""));
+	let mut win2 = Session::new(settings(), dir.path().to_path_buf(), false);
+	win2.start_with_new_session();
+	win2.attach(c2.clone(), w2);
+	win2.set_wake(Wake::Noop);
+	win2.publish();
+	let space2 = win2.space;
+	let name2 = win2.current_space().name.clone();
+	assert_ne!(space2, space1, "new window starts on a new session");
+	assert_ne!(name2, DEFAULT_SPACE);
+	assert_ne!(name2, name1, "new window gets a distinct generated name");
+	assert_eq!(name2.split(' ').count(), 2);
+	assert_eq!(win2.spaces.len(), 2, "new window sees all active sessions");
+
+	// Old window sees the new session live while staying on its own session.
+	eventually("win1 sees win2's new session", || {
+		let _ = win1.poll();
+		win1.spaces.len() == 2 && win1.space_of(space2).is_some()
+	});
+	assert_eq!(win1.space, space1, "win1 stays on its own session");
+
+	// Switching win2 to space1 mirrors space1: adding a tab in win1 appears in win2.
+	win2.switch_space(space1);
+	win2.publish();
+	let tabs_before = win2.space_tabs(space1).len();
+	win1.new_tab();
+	win1.publish();
+	eventually("win2 mirrors new tab in space1", || {
+		let _ = win1.poll();
+		let _ = win2.poll();
+		win2.space_tabs(space1).len() == tabs_before + 1
+	});
+
+	// Detaching win2 (window close) leaves both active sessions alive in the daemon.
+	win2.leave_daemon();
+	let _ = win1.poll();
+	assert_eq!(win1.spaces.len(), 2, "detaching a window does not end sessions");
+
+	// Closing space2 explicitly terminates it everywhere.
+	let (c3, w3) = connect(Attach::Restore);
+	let mut win3 = Session::new(settings(), dir.path().to_path_buf(), false);
+	win3.attach(c3, w3);
+	win3.set_wake(Wake::Noop);
+	win3.switch_space(space2);
+	win3.close_space(space2);
+	win3.publish();
+	eventually("win1 sees space2 terminated", || {
+		let _ = win1.poll();
+		win1.space_of(space2).is_none() && win1.spaces.len() == 1
+	});
+
+	// Quitting all windows and restarting reopens one window with all remaining sessions.
+	let space3 = win1.new_space(None);
+	win1.publish();
+	win3.leave_daemon();
+	win1.leave_daemon();
+
+	let (cr, wr) = connect(Attach::Fresh);
+	let mut reopened = Session::new(settings(), dir.path().to_path_buf(), false);
+	reopened.restore_windows(vec![String::new(), String::from("2")]);
+	reopened.attach(cr, wr);
+	assert!(reopened.take_reopen().is_empty(), "reopens a single window");
+	assert!(reopened.space_of(space1).is_some());
+	assert!(reopened.space_of(space3).is_some());
+	assert!(reopened.space_of(space2).is_none());
+	reopened.leave_daemon();
+}
+
+#[test]
+fn a_restart_reopens_a_single_window_taking_the_first_key() {
+	let new = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+	let launch = new();
+	assert_eq!(launch.boot_attach(), Attach::Fresh, "a launch opens afresh");
 	let mut s = new();
-	s.restore_windows(vec![String::from("2")]);
-	let (client, welcome) =
-		Client::connect_window(&socket, s.window_key(), s.boot_attach()).expect("attaches");
-	assert_eq!(welcome.window.as_deref(), Some("2"));
-	assert!(welcome.layout.is_some(), "with the sessions it kept");
-	s.attach(client, welcome);
-	assert_eq!(s.window_key(), "2");
-	drop(quitting);
+	s.restore_windows(vec![String::from("2"), String::new(), String::from("4")]);
+	assert_eq!(s.window_key(), "", "the first window's key first");
+	assert_eq!(s.boot_attach(), Attach::Restore);
+	assert!(s.take_reopen().is_empty(), "restart opens only one window");
 }
 
 #[test]
