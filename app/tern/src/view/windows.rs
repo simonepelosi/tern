@@ -391,7 +391,9 @@ impl Registry {
 	/// An opening failed or its owner closed.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	fn release(&mut self, key: &str, action: &Open) {
-		self.keys.remove(key);
+		if !self.open_keys.values().any(|open| open == key) {
+			self.keys.remove(key);
+		}
 		if matches!(action, Open::Quick) {
 			self.quick_abandoned();
 		}
@@ -1112,61 +1114,49 @@ pub fn is_open_key(key: &str) -> bool {
 	REGISTRY.with_borrow(|r| r.open_keys.values().any(|open| open == key))
 }
 
-/// The window keys of the process's open windows, in the order they opened
-/// (a restart's replacement shows them: [`crate::update::relaunch`]); not
-/// the quick terminal's, which opens again on its hotkey.
+/// The window keys of the process's open windows, deduplicated in the
+/// order they opened (a restart's replacement shows them:
+/// [`crate::update::relaunch`]); not the quick terminal's, which opens
+/// again on its hotkey.
 pub fn open_keys() -> Vec<String> {
 	REGISTRY.with_borrow(|r| {
-		r.open_keys
+		let mut keys = Vec::new();
+		for key in r
+			.open_keys
 			.values()
 			.filter(|key| *key != crate::daemon::QUICK_WINDOW)
-			.cloned()
-			.collect()
+		{
+			if !keys.contains(key) {
+				keys.push(key.clone());
+			}
+		}
+		keys
 	})
 }
 
 /// Whether closing window `app` now ends its sessions.
 ///
-/// It does while another of the process's windows than the quick terminal
-/// stays open and no quit is under way. Closing the last window quits the
-/// app, which keeps them for the next launch.
-pub fn close_ends_sessions(app: &Tern) -> bool {
-	let Some(id) = slot_of(app) else {
-		return false;
-	};
-	REGISTRY.with_borrow(|r| {
-		let quick = r.quick_slot();
-		r.quitting.is_none()
-			&& r
-				.open
-				.iter()
-				.any(|(slot, _)| *slot != id && Some(*slot) != quick)
-	})
+/// Desktop windows share one session pool and detach on window close, leaving
+/// active sessions alive in the daemon; a session is ended explicitly via
+/// Close session (or by closing all its tabs/panes).
+pub const fn close_ends_sessions(_app: &Tern) -> bool {
+	false
 }
 
 /// Window `app` closes now, running its side of quitting first.
 ///
 /// Closed notes within their Undo go, unsaved text and queued settings
-/// saves are written, as for ⌘Q. It closes for good
-/// ([`Session::close_window`]: its sessions end and no launch reopens it)
-/// when [`close_ends_sessions`], else keeping them (`leave_daemon`). The
-/// last open window quits the app with it, so it also installs a
-/// downloaded build.
-///
-/// [`Session::close_window`]: crate::session::Session::close_window
+/// saves are written, as for ⌘Q. Desktop windows share the daemon's
+/// session pool and detach (`leave_daemon`) on close, leaving active
+/// sessions alive for other windows and future launches. The last open
+/// window quits the app with it, so it also installs a downloaded build.
 pub fn close(app: &mut Tern) {
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	take_back(app);
-	let ends = close_ends_sessions(app);
 	let last = alone(app);
 	super::window::quit(app, last);
-	if ends {
-		app.session.close_window();
-	}
 	#[cfg(desktop)]
-	if !ends {
-		leave_daemon(app);
-	}
+	leave_daemon(app);
 	#[cfg(desktop)]
 	if !last {
 		leave_pending(app);
@@ -1292,7 +1282,7 @@ fn refuse(app: &mut Tern) {
 }
 
 /// The lowest window key from 2 up that `taken` lacks.
-#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+#[cfg(test)]
 fn lowest_free(taken: &BTreeSet<String>) -> String {
 	let mut n = 2u64;
 	loop {
@@ -1339,10 +1329,15 @@ pub fn sync(app: &mut Tern, host: &mut Host) {
 			(handed, opened)
 		});
 		if !handed.is_empty() {
-			// A window opened to take them has nothing else to show: the
-			// tab it opened with gives way.
+			// A window opened to take them has nothing else to show in its new
+			// session: only the initial tab of this window's session gives way.
 			let surplus: Vec<u64> = if opened {
-				app.session.tabs.iter().map(|t| t.id).collect()
+				app.session
+					.tabs
+					.iter()
+					.filter(|t| t.space == app.session.space)
+					.map(|t| t.id)
+					.collect()
 			} else {
 				Vec::new()
 			};
@@ -1484,10 +1479,9 @@ fn next_open(app: &mut Tern) -> Option<(String, Open)> {
 			return Some((key, Open::Restore));
 		}
 	}
-	let fresh = || REGISTRY.with_borrow(|r| lowest_free(&r.keys));
 	#[cfg(target_os = "linux")]
 	if !app.windows.launches.is_empty() {
-		return Some((fresh(), Open::Launch(app.windows.launches.remove(0))));
+		return Some((String::new(), Open::Launch(app.windows.launches.remove(0))));
 	}
 	if std::mem::take(&mut app.windows.quick) {
 		return Some((String::from(crate::daemon::QUICK_WINDOW), Open::Quick));
@@ -1502,7 +1496,7 @@ fn next_open(app: &mut Tern) -> Option<(String, Open)> {
 		.map(|p| p.dir.path.clone())
 		.filter(|dir| dir.is_dir())
 		.unwrap_or_else(|| app.session.settings.start_folder_dir());
-	Some((fresh(), Open::New { dir, carried: std::mem::take(&mut app.windows.carried) }))
+	Some((String::new(), Open::New { dir, carried: std::mem::take(&mut app.windows.carried) }))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -1543,17 +1537,23 @@ fn show(
 	if matches!(action, Open::Quick) {
 		session.set_min_window(super::quick::MIN_KEPT);
 	}
+	if matches!(action, Open::New { .. }) {
+		session.start_with_new_session();
+	}
 	#[cfg(target_os = "linux")]
-	if let Open::Launch(launch) = &action
-		&& (launch.asked || launch.command.is_some())
-	{
-		session.launch_in(launch.dir.clone(), launch.command.clone());
+	if let Open::Launch(launch) = &action {
+		session.start_with_new_session();
+		if launch.asked || launch.command.is_some() {
+			session.launch_in(launch.dir.clone(), launch.command.clone());
+		}
 	}
 	if let Some(given) = &welcome.window
 		&& given != session.window_key()
 	{
 		REGISTRY.with_borrow_mut(|r| {
-			r.keys.remove(session.window_key());
+			if !r.open_keys.values().any(|open| open == session.window_key()) {
+				r.keys.remove(session.window_key());
+			}
 			r.keys.insert(given.clone());
 		});
 	}

@@ -574,13 +574,8 @@ pub fn quitting(app: &Tern) {
 				// This window has no saved key of its own to pass on.
 				return (why, update::restored_windows().unwrap_or_default(), update::Place::current());
 			}
-			// The windows the new Tern shows: every window of this process
-			// still open as it quits, or this one alone when none could be
-			// woken.
-			let mut windows = super::windows::open_keys();
-			if windows.is_empty() {
-				windows.push(app.session.window_key().to_owned());
-			}
+			// Reopen as a single window showing the shared session pool.
+			let windows = vec![String::new()];
 			(why, windows, update::Place::current())
 		}),
 	};

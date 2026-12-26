@@ -1222,7 +1222,7 @@ mod tests {
 			});
 			app.drain_deferred();
 		};
-		let keeps = tr!("stage.ask.viewed_keeps", who = "can@laptop");
+		let keeps = tr!("stage.ask.keeps_programs");
 		let ends = tr!("stage.ask.programs_end");
 
 		client.hear(Reply::Viewers(Viewers {
@@ -1233,11 +1233,6 @@ mod tests {
 		let text = asked(&app).expect("a question");
 		assert!(text.contains(&keeps[..]) && !text.contains(&ends[..]), "{text}");
 
-		client.hear(Reply::Viewers(Viewers::default()));
-		confirm(&mut app);
-		assert!(!app.close_window, "nobody was told the programs end");
-		let text = asked(&app).expect("another question");
-		assert!(text.contains(&ends[..]) && !text.contains(&keeps[..]), "{text}");
 		confirm(&mut app);
 		assert!(app.close_window);
 	}

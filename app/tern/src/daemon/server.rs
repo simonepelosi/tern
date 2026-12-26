@@ -1096,9 +1096,10 @@ impl Daemon {
 				revision:   0,
 				dropped:    stencil_hash::HashSet::default(),
 				next_block: 1,
-				focused:    None,
-				sizing:     HashMap::new(),
-				unseen:     stencil_hash::HashMap::default(),
+				focused:     None,
+				sizing:      HashMap::new(),
+				pane_sizing: HashMap::new(),
+				unseen:      stencil_hash::HashMap::default(),
 				checkouts:  stencil_hash::HashMap::default(),
 				every:      0,
 				order:      Vec::new(),
@@ -2584,19 +2585,36 @@ impl Daemon {
 					_ => client.key.window.clone(),
 				};
 				let script = !client.conn.kind.is_window();
-				// The first window to size its key's panes holds the sizes
-				// until another takes them (focus, typing, it leaving), so
-				// two windows' sizes never mix.
-				let holder = match self.windows.sizing.get(&window).copied() {
+				let from_shows = !client.view.said || client.view.shown.contains(&pane);
+				let current_holder = self
+					.windows
+					.pane_sizing
+					.get(&pane)
+					.copied()
+					.or_else(|| self.windows.sizing.get(&window).copied());
+				let holder_shows = current_holder.is_some_and(|holder| {
+					self.clients.get(&holder).is_some_and(|c| {
+						c.conn.ready && !c.key.closed && (!c.view.said || c.view.shown.contains(&pane))
+					})
+				});
+				let holder = match current_holder {
+					Some(holder) if holder == from => holder,
+					Some(_) if !script && from_shows && !holder_shows => {
+						self.windows.pane_sizing.insert(pane, from);
+						self.tell_checkout(pane);
+						from
+					},
 					Some(holder) => holder,
 					None if !script => {
 						self.windows.sizing.insert(window.clone(), from);
+						self.windows.pane_sizing.insert(pane, from);
 						self.tell_checkouts(&window);
 						from
 					},
 					None => from,
 				};
 				if holder == from {
+					self.windows.pane_sizing.insert(pane, from);
 					self.resize_pane(pane, size);
 				}
 			},
@@ -2738,8 +2756,10 @@ impl Daemon {
 					return;
 				};
 				let window = client.conn.kind.is_window();
-				// One showing every window may not hold every key it sized.
-				if client.key.every || self.windows.sizing.get(&client.key.window) != Some(&from) {
+				// Apply this window's sizes to every pane it currently shows
+				// (even if it already holds key sizing, it may have switched
+				// to a session another window previously sized).
+				if window {
 					self.take_sizes(from);
 				}
 				if changed && window {
@@ -2813,6 +2833,11 @@ impl Daemon {
 							wake.push(pane);
 						}
 					}
+				}
+				// When the focused window switches tabs/sessions on a shared
+				// key, apply its sizes to the newly shown panes.
+				if self.windows.focused == Some(from) {
+					self.take_sizes(from);
 				}
 				self.refresh_terminal_themes();
 				self.tell_sight();
@@ -3370,14 +3395,13 @@ impl Daemon {
 			key.known = self.windows.every;
 			self.every_layout(Some(&identity.as_ref().unwrap_or(&self.local).actor()))
 		} else {
-			let first = self.opens_kept(id, &key.window, fresh);
 			if let Some(kept) = self.kept_for_first(&key.window, fresh, kind) {
 				// What the empty key still held was bare: no window reopens it.
 				self.forget_window("", id);
 				key.window = kept;
 			}
 			key.known = self.revision_of(&key.window);
-			self.welcome_layout(&key.window, first, kind)
+			self.welcome_layout(&key.window, fresh, kind)
 		};
 		// A window older than named UI entries or the larger entry limit
 		// hears those plugins failed, with the reason, rather than without

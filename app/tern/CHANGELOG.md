@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Changed
+
+- **Shared sessions across windows**: desktop windows share all active sessions live, each new window starts a freshly named session, closing a window detaches it without ending sessions, and relaunching opens one window with every active session
+
 ## 1.0.4
 
 ### Added

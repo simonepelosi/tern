@@ -173,15 +173,6 @@ fn screen(client: &Client, pane: u64) -> Terminal {
 	}
 }
 
-/// Waits until the daemon told `client` it runs no pane `pane` for it.
-fn runs_none(client: &Client, pane: u64) {
-	let deadline = Instant::now() + Duration::from_secs(10);
-	while client.screen_due(pane) {
-		assert!(Instant::now() < deadline, "pane {pane} still runs for the window");
-		thread::sleep(Duration::from_millis(20));
-	}
-}
-
 /// Connects a window, waiting for the daemon to listen; it takes the
 /// screens of the panes it finds in the daemon's order, as a window does.
 fn connect(socket: &Path) -> (Client, Welcome) {
@@ -1443,7 +1434,7 @@ fn inspect_lists_every_pane_and_client() {
 }
 
 #[test]
-fn a_window_opening_afresh_gets_sessions_of_its_own_and_a_reconnecting_one_mirrors() {
+fn a_window_opening_afresh_shares_the_session_pool_and_a_reconnecting_one_mirrors() {
 	let d = daemon("fresh-window");
 	let (first, welcome) = connect_window(&d.socket, "", Attach::Fresh);
 	assert_eq!(welcome.window.as_deref(), Some(""), "no window shows the first key yet");
@@ -1451,23 +1442,28 @@ fn a_window_opening_afresh_gets_sessions_of_its_own_and_a_reconnecting_one_mirro
 	let _term = first.spawn(pane(id, "/bin/sh", &["-c", "sleep 30"]), Config::default());
 	first.publish(format!(r#"{{"panes":[{{"id":{id}}}]}}"#));
 	eventually("the first window's pane", || first.inspect().ok().filter(|i| !i.panes.is_empty()));
-	// Tern started again from a shell asks for the first key afresh: a
-	// window of its own, as New Window gives, without the first's sessions.
+	// Tern started again from a shell asks for the first key afresh: shares
+	// the default key "", sees every active session/pane, and receives
+	// `new_session: true` so it opens a fresh generated-name session.
 	let (second, welcome) = connect_window(&d.socket, "", Attach::Fresh);
+	assert_eq!(welcome.window.as_deref(), Some(""));
+	let layout: serde_json::Value =
+		serde_json::from_str(welcome.layout.as_deref().expect("shared layout")).expect("JSON");
+	assert_eq!(layout["new_session"], true);
+	screen(&second, id);
+	// Explicit numbered keys still isolate when requested directly.
+	let (_explicit, welcome) = connect_window(&d.socket, "2", Attach::Fresh);
 	assert_eq!(welcome.window.as_deref(), Some("2"));
-	assert_eq!(welcome.layout, None);
-	runs_none(&second, id);
-	// That process's New Window asks for the key its own first window took.
-	let (_third, welcome) = connect_window(&d.socket, "2", Attach::Fresh);
+	let (_next, welcome) = connect_window(&d.socket, "2", Attach::Fresh);
 	assert_eq!(welcome.window.as_deref(), Some("3"));
-	// A window reconnecting keeps the key it asks for and mirrors it.
+	// A window reconnecting keeps the key it asks for and mirrors it without
+	// forcing a new session.
 	let (mirror, welcome) = connect_window(&d.socket, "", Attach::Restore);
 	assert_eq!(welcome.window.as_deref(), Some(""));
-	assert!(
-		welcome
-			.layout
-			.is_some_and(|l| l.contains(&format!(r#""id":{id}"#)))
-	);
+	let layout: serde_json::Value =
+		serde_json::from_str(welcome.layout.as_deref().expect("shared layout")).expect("JSON");
+	assert!(layout.get("new_session").is_none());
+	assert!(layout["panes"].to_string().contains(&format!(r#""id":{id}"#)));
 	screen(&mirror, id);
 }
 
