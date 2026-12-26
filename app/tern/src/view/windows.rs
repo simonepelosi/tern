@@ -102,6 +102,8 @@ struct Registry {
 	badged:     usize,
 	/// The persistent session key of each live slot.
 	open_keys:  BTreeMap<u64, String>,
+	/// The currently shown session id (`Session::space`) of each live slot.
+	spaces:     BTreeMap<u64, u64>,
 	/// The last slot given.
 	next:       u64,
 	/// A quit under way.
@@ -121,9 +123,16 @@ struct Registry {
 	/// Panes on their way to another window ([`hand_over`], [`move_to`]),
 	/// each with the slot of the window to open them.
 	handoffs:   Vec<(u64, Handoff)>,
+	/// Same-pool moves requested for another open window: `(target_slot,
+	/// moving)` executed atomically on the target window in one layout edit,
+	/// or focus requests `(target_slot, focus_pane)` after a source-side
+	/// same-pool move.
+	in_pool:    Vec<(u64, InPoolMove)>,
 	/// Panes on their way to a new window still opening, by its key: they
 	/// go to its slot once it registers ([`attach`]).
 	arriving:   Vec<(String, Handoff)>,
+	/// Same-pool moves targeting a newly opening window (`Target::New`).
+	arriving_in_pool: Vec<(String, Moving)>,
 	/// Each open window's title, as it last set it ([`sync`]): what Move
 	/// pane to window… lists.
 	titles:     BTreeMap<u64, String>,
@@ -227,6 +236,10 @@ pub struct Window {
 	/// Panes moved to the new window [`sync`] opens next ([`move_to`]).
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	carried:  Vec<Handoff>,
+	/// Same-pool moves targeting the new window [`sync`] opens next
+	/// ([`move_to`] with `Target::New` on the shared key).
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	carried_in_pool: Vec<Moving>,
 	/// Launches handed over to this Tern that open windows of their own
 	/// ([`launch`]); [`sync`] opens them.
 	#[cfg(target_os = "linux")]
@@ -257,13 +270,25 @@ struct Opening {
 	dial:   Dial,
 }
 
+/// A same-pool move delivered to a sibling window sharing the daemon key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InPoolMove {
+	/// Move `Moving` into the receiving window's current session in one
+	/// atomic layout edit and focus it.
+	Move(Moving),
+	/// Bring the window to front and focus `pane` (already moved in the
+	/// shared layout by the source window).
+	Focus(u64),
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 enum Open {
 	Restore,
 	Quick,
 	New {
-		dir:     std::path::PathBuf,
-		carried: Vec<Handoff>,
+		dir:             std::path::PathBuf,
+		carried:         Vec<Handoff>,
+		carried_in_pool: Vec<Moving>,
 	},
 	#[cfg(target_os = "linux")]
 	Launch(Launched),
@@ -412,7 +437,9 @@ impl Registry {
 	fn closed(&mut self, slot: u64) {
 		self.open.retain(|(open, _)| *open != slot);
 		self.titles.remove(&slot);
+		self.spaces.remove(&slot);
 		self.opened_for.remove(&slot);
+		self.in_pool.retain(|(to, _)| *to != slot);
 		if let Some(key) = self.open_keys.remove(&slot)
 			&& !self.open_keys.values().any(|open| *open == key)
 		{
@@ -489,6 +516,7 @@ impl Registry {
 /// (once it can be woken): its key is taken from now on.
 pub fn attach(app: &mut Tern, wake: stencil_thread::Wake) {
 	let key = app.session.window_key().to_owned();
+	let space = app.session.space;
 	let quick = app.is_quick();
 	let id = REGISTRY.with_borrow_mut(|r| {
 		r.keys.insert(key.clone());
@@ -500,12 +528,23 @@ pub fn attach(app: &mut Tern, wake: stencil_thread::Wake) {
 			.extract_if(.., |(to, _)| *to == key)
 			.map(|(_, handoff)| handoff)
 			.collect();
-		if !arrived.is_empty() {
+		let arrived_in_pool: Vec<Moving> = r
+			.arriving_in_pool
+			.extract_if(.., |(to, _)| *to == key)
+			.map(|(_, moving)| moving)
+			.collect();
+		if !arrived.is_empty() || !arrived_in_pool.is_empty() {
 			r.opened_for.insert(id);
 		}
 		r.handoffs
 			.extend(arrived.into_iter().map(|handoff| (id, handoff)));
+		r.in_pool.extend(
+			arrived_in_pool
+				.into_iter()
+				.map(|moving| (id, InPoolMove::Move(moving))),
+		);
 		r.open_keys.insert(id, key);
+		r.spaces.insert(id, space);
 		r.open.push((id, wake));
 		if quick {
 			r.quick.window = QuickWindow::Open(id);
@@ -972,16 +1011,87 @@ pub enum Moving {
 /// does, and takes them as it opens; one that can't open gives them back
 /// here. A toast says why when nothing can move.
 pub fn move_to(app: &mut Tern, moving: Moving, to: Target) {
-	let open = match to {
-		Target::Open(slot) => REGISTRY.with_borrow(|r| r.wake_of(slot)).map(Some),
-		Target::New => can_open(app).then_some(None),
+	let (wake, same_pool, target_space) = match to {
+		Target::Open(slot) => {
+			let my_key = app.session.window_key();
+			let info = REGISTRY.with_borrow(|r| {
+				let wake = r.wake_of(slot)?;
+				let same = r.open_keys.get(&slot).is_some_and(|k| k == my_key);
+				let space = r.spaces.get(&slot).copied();
+				Some((Some(wake), same, space))
+			});
+			let Some(info) = info else {
+				return;
+			};
+			info
+		},
+		Target::New => {
+			if !can_open(app) {
+				refuse(app);
+				return;
+			}
+			// A new regular desktop window shares key "" with any regular window.
+			(None, app.session.window_key().is_empty(), None)
+		},
 	};
-	let Some(wake) = open else {
-		if to == Target::New {
-			refuse(app);
+	// Within the shared session pool, move as a single atomic layout edit
+	// instead of releasing from the source and re-adopting in the destination
+	// across two racing paths.
+	if same_pool {
+		let can_move_item = match moving {
+			Moving::Pane(pane) => app.session.pane(pane).is_some(),
+			Moving::Tab(tab) => app.session.tab_by_id(tab).is_some(),
+		};
+		if !can_move_item {
+			return;
 		}
+		match (to, wake) {
+			(Target::Open(slot), Some(wake)) => {
+				// Perform the move atomically in this session if we already
+				// know the destination window's session; otherwise let the
+				// destination perform the atomic move on its own sync.
+				if let Some(space) = target_space
+					&& app.session.space_of(space).is_some()
+				{
+					let focus = match moving {
+						Moving::Pane(pane) => {
+							if app.session.move_pane_to_space(pane, space) {
+								app.session.publish();
+							}
+							Some(pane)
+						},
+						Moving::Tab(tab) => {
+							let focus = app.session.tab_by_id(tab).map(|t| t.focus);
+							if app.session.move_tab_to_space(tab, space) {
+								app.session.publish();
+							}
+							focus
+						},
+					};
+					if let Some(pane) = focus {
+						REGISTRY.with_borrow_mut(|r| {
+							r.in_pool.push((slot, InPoolMove::Focus(pane)));
+						});
+						wake.wake();
+					}
+				} else {
+					REGISTRY.with_borrow_mut(|r| {
+						r.in_pool.push((slot, InPoolMove::Move(moving)));
+					});
+					wake.wake();
+				}
+			},
+			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+			_ => {
+				app.windows.carried_in_pool.push(moving);
+				app.windows.new = true;
+			},
+			#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+			_ => {},
+		}
+		app.render();
 		return;
-	};
+	}
 	let released = match moving {
 		Moving::Pane(pane) => app.session.release_pane(pane),
 		Moving::Tab(tab) => app.session.release_tab(tab),
@@ -1134,14 +1244,6 @@ pub fn open_keys() -> Vec<String> {
 	})
 }
 
-/// Whether closing window `app` now ends its sessions.
-///
-/// Desktop windows share one session pool and detach on window close, leaving
-/// active sessions alive in the daemon; a session is ended explicitly via
-/// Close session (or by closing all its tabs/panes).
-pub const fn close_ends_sessions(_app: &Tern) -> bool {
-	false
-}
 
 /// Window `app` closes now, running its side of quitting first.
 ///
@@ -1202,7 +1304,8 @@ fn take_back(app: &mut Tern) {
 	let mut carried = Vec::new();
 	if matches!(
 		&app.windows.opening,
-		Some(Opening { action: Open::New { carried, .. }, .. }) if !carried.is_empty()
+		Some(Opening { action: Open::New { carried, carried_in_pool, .. }, .. })
+			if !carried.is_empty() || !carried_in_pool.is_empty()
 	) && let Some(Opening { key, action, .. }) = app.windows.opening.take()
 	{
 		REGISTRY.with_borrow_mut(|r| r.release(&key, &action));
@@ -1210,9 +1313,10 @@ fn take_back(app: &mut Tern) {
 			carried = moving;
 		}
 	}
-	if !app.windows.carried.is_empty() {
+	if !app.windows.carried.is_empty() || !app.windows.carried_in_pool.is_empty() {
 		app.windows.new = false;
 		carried.append(&mut app.windows.carried);
+		app.windows.carried_in_pool.clear();
 	}
 	for handoff in carried {
 		app.session.adopt_pane(handoff);
@@ -1306,7 +1410,9 @@ pub fn sync(app: &mut Tern, host: &mut Host) {
 		// get a different key (including one of the keys to reopen).
 		if let Some(slot) = slot_of(app) {
 			let key = app.session.window_key();
+			let space = app.session.space;
 			REGISTRY.with_borrow_mut(|r| {
+				r.spaces.insert(slot, space);
 				if let Some(known) = r.open_keys.get_mut(&slot)
 					&& known != key
 				{
@@ -1317,18 +1423,25 @@ pub fn sync(app: &mut Tern, host: &mut Host) {
 			});
 		}
 		open_windows(app, host);
-		// Panes another window handed over open here, in front.
+		// Panes another window handed over (or moved within the shared pool)
+		// open here, in front.
 		let id = slot_of(app);
-		let (handed, opened) = REGISTRY.with_borrow_mut(|r| {
+		let (handed, in_pool, opened) = REGISTRY.with_borrow_mut(|r| {
 			let handed: Vec<Handoff> = r
 				.handoffs
 				.extract_if(.., |(to, _)| Some(*to) == id)
 				.map(|(_, handoff)| handoff)
 				.collect();
-			let opened = !handed.is_empty() && id.is_some_and(|id| r.opened_for.remove(&id));
-			(handed, opened)
+			let in_pool: Vec<InPoolMove> = r
+				.in_pool
+				.extract_if(.., |(to, _)| Some(*to) == id)
+				.map(|(_, mv)| mv)
+				.collect();
+			let opened =
+				(!handed.is_empty() || !in_pool.is_empty()) && id.is_some_and(|id| r.opened_for.remove(&id));
+			(handed, in_pool, opened)
 		});
-		if !handed.is_empty() {
+		if !handed.is_empty() || !in_pool.is_empty() {
 			// A window opened to take them has nothing else to show in its new
 			// session: only the initial tab of this window's session gives way.
 			let surplus: Vec<u64> = if opened {
@@ -1341,13 +1454,42 @@ pub fn sync(app: &mut Tern, host: &mut Host) {
 			} else {
 				Vec::new()
 			};
+			let mut moved_any = false;
 			for handoff in handed {
 				app.session.adopt_pane(handoff);
+				moved_any = true;
 			}
-			for tab in surplus {
-				if let Some(at) = app.session.tab_index(tab) {
-					app.session.close_tab(at);
+			for mv in in_pool {
+				match mv {
+					InPoolMove::Move(Moving::Pane(pane)) => {
+						let space = app.session.space;
+						if app.session.move_pane_to_space(pane, space) {
+							moved_any = true;
+						}
+						app.session.focus(pane);
+					},
+					InPoolMove::Move(Moving::Tab(tab)) => {
+						let space = app.session.space;
+						let focus = app.session.tab_by_id(tab).map(|t| t.focus);
+						if app.session.move_tab_to_space(tab, space) {
+							moved_any = true;
+						}
+						if let Some(pane) = focus {
+							app.session.focus(pane);
+						}
+					},
+					InPoolMove::Focus(pane) => {
+						app.session.focus(pane);
+					},
 				}
+			}
+			if moved_any {
+				for tab in surplus {
+					if let Some(at) = app.session.tab_index(tab) {
+						app.session.close_tab(at);
+					}
+				}
+				app.session.publish();
 			}
 			host.window().show(true);
 			app.render();
@@ -1452,9 +1594,6 @@ fn open_windows(app: &mut Tern, host: &mut Host) {
 	{
 		return;
 	}
-	if app.session.attached() {
-		app.windows.reopens.extend(app.session.take_reopen());
-	}
 	while let Some((key, action)) = next_open(app) {
 		let attach = match action {
 			Open::Restore | Open::Quick => Attach::Restore,
@@ -1496,7 +1635,14 @@ fn next_open(app: &mut Tern) -> Option<(String, Open)> {
 		.map(|p| p.dir.path.clone())
 		.filter(|dir| dir.is_dir())
 		.unwrap_or_else(|| app.session.settings.start_folder_dir());
-	Some((String::new(), Open::New { dir, carried: std::mem::take(&mut app.windows.carried) }))
+	Some((
+		String::new(),
+		Open::New {
+			dir,
+			carried: std::mem::take(&mut app.windows.carried),
+			carried_in_pool: std::mem::take(&mut app.windows.carried_in_pool),
+		},
+	))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -1568,12 +1714,16 @@ fn show(
 				stencil_window::open_app(host, app, &super::quick::options(), super::quick::TARGET);
 			return;
 		},
-		Open::New { carried, .. } if !carried.is_empty() => {
+		Open::New { carried, carried_in_pool, .. }
+			if !carried.is_empty() || !carried_in_pool.is_empty() =>
+		{
 			let key = app.session.window_key();
 			// Queue before open_app: registration may be synchronous.
 			REGISTRY.with_borrow_mut(|r| {
 				r.arriving
 					.extend(carried.into_iter().map(|h| (key.to_owned(), h)));
+				r.arriving_in_pool
+					.extend(carried_in_pool.into_iter().map(|m| (key.to_owned(), m)));
 			});
 		},
 		#[cfg(target_os = "linux")]

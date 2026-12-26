@@ -2819,10 +2819,27 @@ impl Daemon {
 			Request::Shown { panes } => {
 				let mut wake = Vec::new();
 				let mut every = false;
+				let mut hidden = Vec::new();
+				let mut shown_changed = false;
 				if let Some(client) = self.clients.get_mut(&from) {
 					every = client.key.every;
-					client.view.shown = panes;
+					let was_said = client.view.said;
+					let old_shown = std::mem::replace(&mut client.view.shown, panes);
 					client.view.said = true;
+					shown_changed = !was_said || old_shown != client.view.shown;
+					if was_said {
+						for pane in old_shown {
+							if !client.view.shown.contains(&pane) {
+								hidden.push(pane);
+							}
+						}
+					} else {
+						for (pane, _) in client.view.sizes() {
+							if !client.view.shown.contains(&pane) {
+								hidden.push(pane);
+							}
+						}
+					}
 					for &pane in &client.view.shown {
 						if let Some(p) = self.panes.get_mut(&pane)
 							&& client.key.sees(&p.window)
@@ -2834,9 +2851,15 @@ impl Daemon {
 						}
 					}
 				}
-				// When the focused window switches tabs/sessions on a shared
+				// Release sizing on panes this window stopped showing so a
+				// background viewer still showing them can reclaim its cached
+				// dimensions.
+				if !hidden.is_empty() {
+					self.release_hidden_pane_sizes(from, &hidden);
+				}
+				// When the focused window changes what it shows on a shared
 				// key, apply its sizes to the newly shown panes.
-				if self.windows.focused == Some(from) {
+				if shown_changed && self.windows.focused == Some(from) {
 					self.take_sizes(from);
 				}
 				self.refresh_terminal_themes();
@@ -3395,6 +3418,9 @@ impl Daemon {
 			key.known = self.windows.every;
 			self.every_layout(Some(&identity.as_ref().unwrap_or(&self.local).actor()))
 		} else {
+			if key.window.is_empty() && kind == ClientKind::Window {
+				self.consolidate_live_numbered();
+			}
 			if let Some(kept) = self.kept_for_first(&key.window, fresh, kind) {
 				// What the empty key still held was bare: no window reopens it.
 				self.forget_window("", id);

@@ -895,7 +895,9 @@ impl Daemon {
 	/// on: panes this client shows (or all panes it sized if it has not yet
 	/// reported `Request::Shown`) take the size it last asked for, leaving
 	/// panes shown exclusively by another window on the same key at that
-	/// window's size.
+	/// window's size. Preserves a no-op when `from` already owns those panes
+	/// at the same dimensions and owns the key, so redundant `Focus`
+	/// notifications on input do not dirty pane state or rescan checkouts.
 	fn take_key_sizes(&mut self, from: u64, window: &str) {
 		let Some(client) = self.clients.get(&from) else {
 			return;
@@ -909,12 +911,87 @@ impl Daemon {
 					&& (!filter_shown || client.view.shown.contains(pane))
 			})
 			.collect();
-		self.windows.sizing.insert(window.to_owned(), from);
+		let key_changed = self.windows.sizing.insert(window.to_owned(), from) != Some(from);
+		let mut changed_panes = Vec::new();
 		for (pane, size) in sizes {
-			self.windows.pane_sizing.insert(pane, from);
-			self.resize_pane(pane, size);
+			let owner_changed = self.windows.pane_sizing.insert(pane, from) != Some(from);
+			let size_changed = !self.pane_has_size(pane, size);
+			if owner_changed || size_changed {
+				if size_changed {
+					self.resize_pane(pane, size);
+				}
+				changed_panes.push(pane);
+			}
 		}
-		self.tell_checkouts(window);
+		if key_changed {
+			self.tell_checkouts(window);
+		} else {
+			for pane in changed_panes {
+				self.tell_checkout(pane);
+			}
+		}
+	}
+
+	/// Whether pane `pane` already has dimensions `(cols, rows, width, height)`.
+	fn pane_has_size(&self, pane: u64, (cols, rows, width, height): (u16, u16, u16, u16)) -> bool {
+		let Some(p) = self.panes.get(&pane) else {
+			return false;
+		};
+		if let Some(h) = p.frozen() {
+			return h.meta.cols == cols
+				&& h.meta.rows == rows
+				&& h.meta.pixels == (width, height);
+		}
+		let screen = p.term.screen();
+		let (cols, rows) = if p.shadow.is_some() {
+			(screen.cols(), screen.rows())
+		} else {
+			(cols, rows)
+		};
+		screen.cols() == cols
+			&& screen.rows() == rows
+			&& p.pixels == (width, height)
+	}
+
+	/// Client `from` stopped showing `hidden` panes: any pane among them whose
+	/// sizing `from` owned transfers to a remaining viewer that shows it (if
+	/// one has a cached size), so background windows reclaim sole-viewer sizes
+	/// immediately when the focused window switches away.
+	pub(super) fn release_hidden_pane_sizes(&mut self, from: u64, hidden: &[u64]) {
+		for &pane in hidden {
+			if self.windows.pane_sizing.get(&pane) != Some(&from) {
+				continue;
+			}
+			let Some(window) = self.panes.get(&pane).map(|p| p.window.clone()) else {
+				self.windows.pane_sizing.remove(&pane);
+				continue;
+			};
+			let next = self
+				.clients
+				.iter()
+				.filter_map(|(&conn, c)| {
+					(conn != from
+						&& c.conn.ready
+						&& c.conn.kind.is_window()
+						&& !c.key.closed
+						&& c.key.sees(&window)
+						&& (!c.view.said || c.view.shown.contains(&pane)))
+					.then(|| {
+						let size = c.view.sizes().find(|&(p, _)| p == pane).map(|(_, s)| s)?;
+						Some(((c.conn.kind == ClientKind::Window, conn), (conn, size)))
+					})
+					.flatten()
+				})
+				.max_by_key(|&(rank, _)| rank)
+				.map(|(_, picked)| picked);
+			if let Some((next, size)) = next {
+				self.windows.pane_sizing.insert(pane, next);
+				if !self.pane_has_size(pane, size) {
+					self.resize_pane(pane, size);
+				}
+				self.tell_checkout(pane);
+			}
+		}
 	}
 
 	/// [`Daemon::tell_checkout`] for each pane of window key `window`: a
@@ -1030,48 +1107,113 @@ impl Daemon {
 
 	/// Consolidates any legacy numbered window keys (`"2"`, `"3"`, …) into
 	/// the shared `""` pool so a single reopened window sees every session.
+	/// Preserves the primary desktop layout's view state (`window`,
+	/// `window_at`, `window_zoomed`, `shown`) which `every::merge` omits.
 	pub(super) fn consolidate_window_layouts(&mut self) {
-		let numbered: Vec<String> = self
+		let keys: Vec<String> = self
 			.windows
 			.layouts
 			.keys()
 			.filter(|key| !key.is_empty() && window_key(key))
 			.cloned()
 			.collect();
-		if numbered.is_empty() {
-			return;
-		}
-		let mut parts: Vec<(String, crate::session::attach::Structure)> = self
+		self.consolidate_detached_numbered(keys, false);
+	}
+
+	/// Consolidates detached numbered window keys (`"2"`, `"3"`, …) whose
+	/// sessions no window currently shows into `""` when a local window
+	/// attaches to `""` (e.g. a UI restart or upgrade against a live daemon
+	/// that still holds legacy numbered layouts). Returns `true` if any
+	/// numbered layouts were merged into `""`.
+	pub(super) fn consolidate_live_numbered(&mut self) -> bool {
+		let keys: Vec<String> = self
 			.windows
 			.layouts
-			.iter()
-			.filter(|(key, _)| window_key(key))
-			.filter_map(|(key, json)| {
-				serde_json::from_str(json)
-					.ok()
-					.map(|s| (key.clone(), s))
-			})
+			.keys()
+			.filter(|key| !key.is_empty() && window_key(key) && !self.shows(key))
+			.cloned()
 			.collect();
-		if parts.is_empty() {
-			return;
+		self.consolidate_detached_numbered(keys, true)
+	}
+
+	fn consolidate_detached_numbered(&mut self, numbered: Vec<String>, live: bool) -> bool {
+		if numbered.is_empty() {
+			return false;
+		}
+		let mut merged_keys = Vec::new();
+		let mut parts: Vec<(String, crate::session::attach::Structure)> = Vec::new();
+		if let Some(json) = self.windows.layouts.get("")
+			&& let Ok(s) = serde_json::from_str::<crate::session::attach::Structure>(json)
+		{
+			parts.push((String::new(), s));
+		}
+		for key in &numbered {
+			if let Some(json) = self.windows.layouts.get(key)
+				&& let Ok(s) = serde_json::from_str::<crate::session::attach::Structure>(json)
+			{
+				merged_keys.push(key.clone());
+				parts.push((key.clone(), s));
+			}
+		}
+		if merged_keys.is_empty() {
+			return false;
 		}
 		parts.sort_by(|(a, _), (b, _)| (a.len(), a).cmp(&(b.len(), b)));
-		let merged = every::merge(parts, Some(""), &self.windows.order);
+		// Prefer ""'s desktop view state when present (and non-bare when merging
+		// into a populated numbered key), else the first numbered layout's.
+		let primary = parts
+			.iter()
+			.find(|(key, s)| key.is_empty() && (!s.panes.is_empty() || s.window.is_some() || s.shown.is_some()))
+			.or_else(|| parts.iter().find(|(key, _)| !key.is_empty()))
+			.or_else(|| parts.first())
+			.map(|(key, s)| (key.clone(), s.window, s.window_at, s.window_zoomed, s.shown.clone()));
+		let front = primary.as_ref().map(|(key, ..)| key.as_str());
+		let mut merged = every::merge(parts, front, &self.windows.order);
+		if let Some((_, window, window_at, window_zoomed, shown)) = primary {
+			merged.window = window;
+			merged.window_at = window_at;
+			merged.window_zoomed = window_zoomed;
+			merged.shown = shown;
+		}
 		let Ok(json) = serde_json::to_string(&merged) else {
-			return;
+			return false;
 		};
-		for key in &numbered {
+		for key in &merged_keys {
 			self.windows.layouts.remove(key);
 			self.windows.revisions.remove(key);
 			self.windows.sizing.remove(key);
 			self.windows.dropped.remove(key);
 		}
-		for pane in self.panes.values_mut() {
-			if !pane.window.is_empty() && window_key(&pane.window) {
+		let mut moved = Vec::new();
+		for (&id, pane) in &mut self.panes {
+			if merged_keys.iter().any(|key| key == &pane.window) {
 				pane.window.clear();
+				moved.push(id);
 			}
 		}
-		self.windows.layouts.insert(String::new(), json);
+		self.windows.layouts.insert(String::new(), json.clone());
+		if live {
+			let revision = self.windows.revise("");
+			if let Some(frame) = framed(&Reply::Layout { json, revision }) {
+				for client in self.clients.values().filter(|c| {
+					c.conn.ready
+						&& c.conn.kind.is_window()
+						&& !c.key.every
+						&& c.key.window.is_empty()
+				}) {
+					let _ = client.conn.tx.send(frame.clone());
+				}
+			}
+			if !moved.is_empty() {
+				let mut keys = merged_keys;
+				keys.push(String::new());
+				self.relist(&moved, &keys);
+			}
+			self.saves.relaid = true;
+			self.tell_every(None);
+			self.tell_notes();
+		}
+		true
 	}
 
 	/// Adopts structure `json` client `by` made for window key `window`, as

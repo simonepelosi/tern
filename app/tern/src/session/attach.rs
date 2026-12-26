@@ -103,24 +103,6 @@ const RESTORES: usize = 2;
 /// restored one.
 const RESTORE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 
-/// Reopen queue for startup (empty on launch/restart: desktop reopens as one
-/// window showing the shared session pool).
-#[derive(Default)]
-enum StartupWindows {
-	#[default]
-	Inactive,
-}
-
-impl StartupWindows {
-	fn take(&mut self) -> Vec<String> {
-		Vec::new()
-	}
-
-	#[cfg(native)]
-	const fn has_others(&self) -> bool {
-		false
-	}
-}
 
 /// The window's size and place: as it is, as it opened, and its floor.
 #[derive(Default)]
@@ -261,10 +243,6 @@ pub(super) struct Attached {
 	presence:                HashMap<HostId, Presence>,
 	/// How often another client changed each tab (tagged id).
 	changed:                 HashMap<u64, u32>,
-	/// The keys of the other windows this machine's daemon keeps sessions
-	/// for that no window shows, for the view to open (the first window,
-	/// as it attaches at launch).
-	reopen:                  StartupWindows,
 	/// Scrollback pages that came, by pane (tagged id), oldest first: a poll
 	/// puts one on its pane's screen once that has a terminal
 	/// ([`Session::restore_history`]).
@@ -581,7 +559,7 @@ pub struct Structure {
 	pub(crate) covers:        Vec<(u64, u64)>,
 	/// The remote session the window showed (local structure only).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	shown:                    Option<Shown>,
+	pub(crate) shown:         Option<Shown>,
 	/// A pane every window adopting this structure shows at once (`tern
 	/// focus`); windows never publish it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1224,7 +1202,7 @@ impl Session {
 		&self,
 	) -> impl FnOnce(bool, bool) -> (bool, bool) + Send + 'static + use<> {
 		let client = self.host(LOCAL).and_then(|h| h.link.client().cloned());
-		let inspect = !self.attached.reopen.has_others() && self.daemon.lists_procs();
+		let inspect = self.daemon.lists_procs();
 		let in_place = self.daemon.upgrades_in_place();
 		#[cfg(target_os = "macos")]
 		let hands_on = self.daemon.hands_on();
@@ -1921,7 +1899,6 @@ impl Session {
 			self.window_key = first;
 			self.attached.restore = true;
 		}
-		self.attached.reopen = StartupWindows::Inactive;
 	}
 
 	/// How this window takes its key as it attaches at launch: as it is for
@@ -1934,14 +1911,6 @@ impl Session {
 		} else {
 			Attach::Fresh
 		}
-	}
-
-	/// The keys of the other windows whose sessions this machine's daemon
-	/// keeps but no window shows, as the first window learned them at
-	/// launch, and those of the windows a restart restores
-	/// ([`Session::restore_windows`]): once, for the view to open each.
-	pub fn take_reopen(&mut self) -> Vec<String> {
-		self.attached.reopen.take()
 	}
 
 	/// Closes this window for good, not as the app quits: each host's
@@ -2014,7 +1983,6 @@ impl Session {
 	/// publishes nothing more.
 	#[cfg(native)]
 	pub fn leave_daemon(&mut self) {
-		self.publish_all();
 		self.attached.connecting = None;
 		self.attached.restart = None;
 		if let Some(redial) = self.attached.redial.take()
@@ -2022,10 +1990,106 @@ impl Session {
 		{
 			client.detach();
 		}
-		if let Some(client) = self.host_mut(LOCAL).and_then(|h| h.link.client.take()) {
-			client.detach();
-		}
+		let local_client = self.host_mut(LOCAL).and_then(|h| h.link.client.take());
+		let local_commit = local_client.and_then(|client| {
+			let waits = self.attached.remote_first.is_some();
+			if waits || self.attached.closed {
+				return Some((client, None));
+			}
+			let h = self.host(LOCAL)?;
+			let mine = self.structure(LOCAL);
+			let json = serde_json::to_string(&mine).ok()?;
+			let needs_write = h.ids.sync.waiting() || json != h.ids.persisted;
+			if !needs_write {
+				return Some((client, None));
+			}
+			let base = h.ids.sync.kept();
+			let revision = h.ids.sync.revision;
+			Some((client, Some((base, mine, json, revision))))
+		});
+		// Flush any attached remote hosts before marking closed.
+		self.publish_all();
 		self.attached.closed = true;
+		if let Some((client, commit)) = local_commit {
+			if let Some((base, mine, json, revision)) = commit {
+				Self::commit_and_detach(client, base, mine, json, revision);
+			} else {
+				client.detach();
+			}
+		}
+	}
+
+	/// Commits a closing window's final layout (including any concurrent edits
+	/// or local view state) with acknowledged `swap_layout` + rebase retries,
+	/// then detaches `client`. If another window's edit lands first, fetches
+	/// the daemon's newer layout via `inspect()`, rebases this window's edits
+	/// onto it while preserving this window's view state (space, active,
+	/// recent, window geometry), and retries before detaching.
+	#[cfg(native)]
+	fn commit_and_detach(
+		client: Client,
+		base: Structure,
+		mine: Structure,
+		mut json: String,
+		mut revision: u64,
+	) {
+		if !client.swaps_layouts() {
+			client.publish(json);
+			client.detach();
+			return;
+		}
+		const MAX_RETRIES: usize = 6;
+		for attempt in 0..MAX_RETRIES {
+			match client.swap_layout(revision, json.clone()) {
+				Ok(Some(_)) => break,
+				Ok(None) if attempt + 1 < MAX_RETRIES => {
+					let Ok(inspect) = client.inspect() else {
+						break;
+					};
+					let theirs: Structure = inspect
+						.layout
+						.as_deref()
+						.and_then(|raw| serde_json::from_str(raw).ok())
+						.unwrap_or_default();
+					let mut merged = layout_sync::rebase(&base, &mine, theirs);
+					// Preserve this closing window's view selection, geometry, and
+					// per-tab focus where those entities still exist after rebase.
+					if merged.spaces.iter().any(|s| s.id == mine.space) {
+						merged.space = mine.space;
+						merged.active = mine.active.filter(|&tab| {
+							merged.tabs.iter().any(|t| t.id == tab && t.space == mine.space)
+						});
+					}
+					for tab in &mut merged.tabs {
+						if let Some(local_tab) = mine.tabs.iter().find(|t| t.id == tab.id)
+							&& (tab.root.contains(local_tab.focus)
+								|| tab.pips.iter().any(|p| p.pane == local_tab.focus)
+								|| tab.sheets.iter().any(|s| {
+									s.pane == local_tab.focus
+										|| s.tiles.iter().any(|tile| tile.pane == local_tab.focus)
+								}))
+						{
+							tab.focus = local_tab.focus;
+						}
+					}
+					if mine.window.is_some() {
+						merged.window = mine.window;
+						merged.window_at = mine.window_at;
+						merged.window_zoomed = mine.window_zoomed;
+					}
+					if mine.shown.is_some() {
+						merged.shown = mine.shown.clone();
+					}
+					let Ok(next_json) = serde_json::to_string(&merged) else {
+						break;
+					};
+					json = next_json;
+					revision = inspect.revision;
+				},
+				_ => break,
+			}
+		}
+		client.detach();
 	}
 
 	/// Whether this machine's programs run in its daemon.
@@ -2208,9 +2272,8 @@ impl Session {
 				continue;
 			};
 			if let Some(client) = host.link.client() {
-				let changed = json != host.ids.published;
-				host.ids.publish(client, json);
-				if changed && let Some(shared) = shared_json {
+				let sent = host.ids.publish(client, json, force_view);
+				if sent && let Some(shared) = shared_json {
 					self.attached.shared_published.insert(id, shared);
 				}
 			}
@@ -2412,6 +2475,19 @@ impl Session {
 			})
 			.collect();
 		self.spaces.splice(at..at, spaces);
+		// Preserve each existing tab's local focused pane when adopting an
+		// update so another window clicking a split pane never changes this
+		// window's input target.
+		let prev_focus: HashMap<u64, u64> = if mode == Adopt::Update {
+			self
+				.tabs
+				.iter()
+				.filter(|t| host_of(t.id) == host)
+				.map(|t| (t.id, t.focus))
+				.collect()
+		} else {
+			HashMap::new()
+		};
 		self.tabs.retain(|t| host_of(t.id) != host);
 		self.files.pins.retain(|&id, _| host_of(id) != host);
 		for t in &s.tabs {
@@ -2421,6 +2497,7 @@ impl Session {
 			}
 		}
 		self.tabs.extend(s.tabs.into_iter().map(|t| {
+			let id = tag(t.id);
 			let mut root = t.root;
 			root.map_ids(tag);
 			let mut pips = t.pips;
@@ -2431,14 +2508,26 @@ impl Session {
 			for sheet in &mut sheets {
 				sheet.map_ids(tag);
 			}
+			let incoming_focus = tag(t.focus);
+			let focus = prev_focus
+				.get(&id)
+				.copied()
+				.filter(|&pane| {
+					root.contains(pane)
+						|| pips.iter().any(|pip| pip.pane == pane)
+						|| sheets
+							.iter()
+							.any(|sheet| sheet.pane == pane || sheet.tiles.iter().any(|tile| tile.pane == pane))
+				})
+				.unwrap_or(incoming_focus);
 			Tab {
-				id: tag(t.id),
+				id,
 				space: tag(t.space),
 				name: t.name,
 				color: t.color,
 				limits: t.limits,
 				root,
-				focus: tag(t.focus),
+				focus,
 				zoomed: t.zoomed,
 				pips,
 				sheets,
@@ -3048,7 +3137,7 @@ impl Session {
 						}
 						if let Some(h) = self.host_mut(host) {
 							match own {
-								Ok(own) if !rebased => h.ids.took(revision, own),
+								Ok(own) if !rebased => h.ids.took(revision, json, own),
 								// Its edits made again go out with the next
 								// publish.
 								_ => h.ids.rebased(revision, json),
@@ -3971,14 +4060,19 @@ impl Session {
 	}
 }
 
-/// The shared parts of a [`Structure`] (excluding window-local selection,
-/// navigation history, and window geometry) so sibling windows viewing
-/// different sessions/tabs do not re-broadcast layout updates on navigation.
+/// The shared parts of a [`Structure`] (excluding window-local session/tab/
+/// split-pane focus, navigation history, and window geometry) so sibling
+/// windows viewing different sessions, tabs, or split panes do not
+/// re-broadcast layout updates on navigation or focus changes.
 fn shared_view(s: &Structure) -> Structure {
 	Structure {
 		spaces:        s.spaces.clone(),
 		space:         0,
-		tabs:          s.tabs.clone(),
+		tabs:          s
+			.tabs
+			.iter()
+			.map(|t| SavedTab { focus: 0, ..t.clone() })
+			.collect(),
 		active:        None,
 		panes:         s.panes.clone(),
 		recent:        Vec::new(),

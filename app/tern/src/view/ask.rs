@@ -47,7 +47,7 @@ use crate::{
 	paste::{self, Paste, Target},
 	session::{
 		Clip, Pane,
-		hosts::{self, CloseFate, HostId},
+		hosts::{self, HostId},
 	},
 	settings::Permission,
 };
@@ -406,40 +406,13 @@ pub fn quit(app: &mut Tern, host: HostId, targets: super::procs::Targets, force:
 	ask(app, question, Ask::Quit { host, targets, force });
 }
 
-/// What closing `target` does to the window's programs, host by host:
-/// nothing to say of anything but a window that closes for good.
-fn fate_of(app: &Tern, target: guard::Target) -> CloseFate {
-	if target == guard::Target::Window && super::windows::close_ends_sessions(app) {
-		app.session.close_fate()
-	} else {
-		CloseFate::default()
-	}
-}
-
-/// `names` of other viewers ([`CloseFate`]) in a row, a window without one
-/// as another window.
-fn viewers(names: &[String]) -> String {
-	let names: Vec<String> = names
-		.iter()
-		.map(|name| {
-			if name.is_empty() {
-				tr!("stage.ask.another_window").into_owned()
-			} else {
-				name.clone()
-			}
-		})
-		.collect();
-	names.join(", ")
-}
-
 /// Asks whether to close `targets` (one, or the tabs picked together),
 /// whose `running` programs (labels) would end, in an alert over the
 /// panel: Close (⏎) closes them all, Cancel (Esc) none. A question still
 /// open gives way to this one.
 ///
-/// A window others view says whether its programs run on for them or end
-/// under them ([`fate_of`]). Once more ends than it said as the answer
-/// comes (who kept the programs left), it asks again.
+/// Closing a window detaches it and keeps all active sessions running in the
+/// daemon.
 pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 	let Some(&target) = targets.first() else {
 		return;
@@ -458,51 +431,15 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 		[one] => Some(tr!("stage.ask.is_running", one = AsRef::<str>::as_ref(&one))),
 		many => Some(tr!("stage.ask.programs_running", many_len = many.len())),
 	};
-	// Closing the last window quits the app, which keeps its programs; any
-	// other window ends those nobody else holds ([`super::windows::close`]).
 	let window = target == guard::Target::Window;
-	let keeps = window && !super::windows::close_ends_sessions(app);
-	let fate = fate_of(app, target);
-	let ends = if window {
-		guard::blocks(app, target)
-			.into_iter()
-			.filter(|&id| fate.ends.contains(&hosts::host_of(id)))
-			.filter_map(|id| app.session.pane(id))
-			.any(Pane::runs_program)
+	let ends = !window && !running.is_empty();
+	let detail = if window {
+		tr!("stage.ask.keeps_programs").into_owned()
+	} else if ends {
+		tr!("stage.ask.programs_end").into_owned()
 	} else {
-		!running.is_empty()
+		tr!("stage.ask.shells_end").into_owned()
 	};
-	let mut details: Vec<String> = Vec::new();
-	if keeps {
-		details.push(tr!("stage.ask.keeps_programs").into_owned());
-	} else if fate.stays.is_empty() || !fate.ends.is_empty() {
-		let end = if ends {
-			tr!("stage.ask.programs_end")
-		} else {
-			tr!("stage.ask.shells_end")
-		};
-		details.push(end.into_owned());
-	}
-	if !fate.stays.is_empty() {
-		details.push(if fate.ends.is_empty() && !fate.keeping.is_empty() {
-			let who = viewers(&fate.keeping);
-			tr!("stage.ask.viewed_keeps", who = &who)
-		} else {
-			let names: Vec<&str> = fate
-				.stays
-				.iter()
-				.filter_map(|&id| app.session.host(id))
-				.map(|host| host.name.as_str())
-				.collect();
-			let host = names.join(", ");
-			tr!("stage.ask.host_keeps", host = &host)
-		});
-	}
-	if !fate.losing.is_empty() {
-		let who = viewers(&fate.losing);
-		details.push(tr!("stage.ask.viewed_ends", who = &who));
-	}
-	let detail = details.join(" ");
 	if let Some(open) = app.asks.closing.take() {
 		open.close(&mut app.ui);
 	}
@@ -512,16 +449,10 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 		.icon(if ends { Icon::Warn } else { Icon::Info })
 		.danger(ends)
 		.primary(tr!("stage.ask.close_action"), move |doc| {
-			let (targets, fate) = (targets.clone(), fate.clone());
+			let targets = targets.clone();
 			crate::view::defer(doc, move |app| {
 				if let Some(open) = app.asks.closing.take() {
 					open.close(&mut app.ui);
-				}
-				if fate_of(app, target).exceeds(&fate) {
-					let running = guard::running(app, target);
-					close(app, targets, &running);
-					app.render();
-					return;
 				}
 				for target in targets {
 					guard::perform(app, target);

@@ -433,6 +433,7 @@ impl Daemon {
 			};
 			*layout = super::without_panes(&marked, &lost);
 		}
+		self.consolidate_window_layouts();
 		self.windows.revise_all();
 		// A descriptor no saved pane names (none should) closes.
 		for pane in held.into_values() {

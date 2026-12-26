@@ -2784,6 +2784,121 @@ fn two_windows_sharing_key_size_their_own_shown_panes_and_mirror_shared_panes() 
 		(daemon.panes[&8].term.screen().cols(), daemon.panes[&8].term.screen().rows()),
 		(70, 20)
 	);
+	// When focused window 2 stops showing pane 7 (switches to pane 8),
+	// background window 1 still showing pane 7 reclaims its cached size (100x30).
+	daemon.note(Note::Request(2, Request::Shown { panes: vec![8] }));
+	assert_eq!(
+		(daemon.panes[&7].term.screen().cols(), daemon.panes[&7].term.screen().rows()),
+		(100, 30),
+		"background viewer reclaims cached dimensions when focused viewer switches away"
+	);
+	assert_eq!(daemon.windows.pane_sizing.get(&7), Some(&1));
+	// Redundant Focus from already-focused window 2 does not dirty pane state
+	// when dimensions and ownership are unchanged.
+	daemon.panes.get_mut(&8).expect("pane 8").state_dirty = false;
+	daemon.note(Note::Request(2, Request::Focus));
+	assert!(
+		!daemon.panes[&8].state_dirty,
+		"redundant Focus is a no-op when owner and size are unchanged"
+	);
+	// Dropping a pane cleans up its pane_sizing entry.
+	daemon.drop_pane(7);
+	assert!(
+		!daemon.windows.pane_sizing.contains_key(&7),
+		"drop_pane removes stale pane_sizing entry"
+	);
+}
+
+#[test]
+fn live_restart_and_take_over_consolidate_numbered_layouts_preserving_desktop_view_state() {
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let hello = |window: &str, fresh| Request::Hello {
+		version: wire::VERSION,
+		identity: None,
+		kind: ClientKind::Window,
+		window: window.to_owned(),
+		fresh,
+		every: false,
+	};
+	let first = join(&mut daemon, 1);
+	daemon.note(Note::Request(1, hello("", true)));
+	let second = join(&mut daemon, 2);
+	daemon.note(Note::Request(2, hello("2", true)));
+	heard(&first);
+	heard(&second);
+	fed_pane(&mut daemon, 6, "");
+	fed_pane(&mut daemon, 7, "2");
+	let layout1 = r#"{"spaces":[{"id":1,"name":"amber pine"}],"space":1,"tabs":[{"id":10,"space":1,"name":null,"root":{"Leaf":6},"focus":6,"zoomed":false}],"active":10,"panes":[{"id":6,"cwd":"/tmp","command":null}],"recent":[],"window":[1200,800],"window_at":[50,60],"window_zoomed":true,"shown":{"host":"box","space":9,"tab":99}}"#;
+	let layout2 = r#"{"spaces":[{"id":2,"name":"cedar fog"}],"space":2,"tabs":[{"id":20,"space":2,"name":null,"root":{"Leaf":7},"focus":7,"zoomed":false}],"active":20,"panes":[{"id":7,"cwd":"/tmp","command":null}],"recent":[]}"#;
+	daemon.note(Note::Request(1, Request::Layout(layout1.to_owned())));
+	daemon.note(Note::Request(2, Request::Layout(layout2.to_owned())));
+	// Both legacy windows leave as UI restarts against the live daemon.
+	daemon.note(Note::Gone(1));
+	daemon.note(Note::Gone(2));
+	// Restarted window attaches to "": live consolidation folds "2" into ""
+	// and preserves ""'s desktop view state (`window`, `window_at`,
+	// `window_zoomed`, `shown`) while moving pane 7 under "".
+	let restarted = join(&mut daemon, 3);
+	daemon.note(Note::Request(3, hello("", false)));
+	let layout = match &heard(&restarted)[..] {
+		[Reply::Welcome { window, layout: Some(layout), .. }, ..] => {
+			assert_eq!(window.as_deref(), Some(""));
+			layout.clone()
+		},
+		other => panic!("expected consolidated welcome: {other:?}"),
+	};
+	let parsed: serde_json::Value = serde_json::from_str(&layout).expect("JSON");
+	let space_ids: Vec<u64> = parsed["spaces"]
+		.as_array()
+		.expect("spaces")
+		.iter()
+		.filter_map(|s| s["id"].as_u64())
+		.collect();
+	assert!(space_ids.contains(&1) && space_ids.contains(&2), "{space_ids:?}");
+	assert_eq!(parsed["window"], serde_json::json!([1200, 800]));
+	assert_eq!(parsed["window_at"], serde_json::json!([50, 60]));
+	assert_eq!(parsed["window_zoomed"], true);
+	assert_eq!(parsed["shown"]["host"], "box");
+	assert_eq!(daemon.panes[&7].window, "");
+	assert!(!daemon.windows.layouts.contains_key("2"));
+
+	// Handoff (`take_over`) path also consolidates legacy numbered layouts and
+	// preserves desktop view state.
+	let (_wakeup2, notes2) = channel().expect("channel");
+	let mut next = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes2);
+	let mut layouts = BTreeMap::new();
+	layouts.insert(String::new(), layout1.to_owned());
+	layouts.insert(String::from("2"), layout2.to_owned());
+	next.take_over(wire::Handoff {
+		state: wire::State {
+			next_block: 100,
+			layouts,
+			theme: stencil_term::Theme::default(),
+			surfaces: None,
+			panes: Vec::new(),
+		},
+		panes: Vec::new(),
+		listener: -1,
+		lock: -1,
+		scrollback: 1000,
+		children: Vec::new(),
+		open_files: None,
+	});
+	assert!(!next.windows.layouts.contains_key("2"));
+	let taken: serde_json::Value =
+		serde_json::from_str(next.windows.layouts.get("").expect("consolidated")).expect("JSON");
+	let taken_spaces: Vec<u64> = taken["spaces"]
+		.as_array()
+		.expect("spaces")
+		.iter()
+		.filter_map(|s| s["id"].as_u64())
+		.collect();
+	assert!(taken_spaces.contains(&1) && taken_spaces.contains(&2), "{taken_spaces:?}");
+	assert_eq!(taken["window"], serde_json::json!([1200, 800]));
+	assert_eq!(taken["window_at"], serde_json::json!([50, 60]));
+	assert_eq!(taken["window_zoomed"], true);
+	assert_eq!(taken["shown"]["host"], "box");
 }
 
 /// The window that started the daemon connects after its first frame,

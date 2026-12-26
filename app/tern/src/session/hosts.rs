@@ -434,8 +434,14 @@ pub struct HostLink {
 pub(super) struct HostIds {
 	/// The next id of its block (daemon numbering).
 	pub(super) next:      u64,
-	/// The structure last published to its daemon (JSON).
+	/// The local structure baseline that needs no immediate re-publish (JSON):
+	/// what this window last published, or what it made of another client's
+	/// structure on adoption.
 	pub(super) published: String,
+	/// The structure actually persisted on the daemon (JSON), distinct from
+	/// `published` after adopting another client's structure so closing a
+	/// window with local selection/geometry still writes its own view state.
+	pub(super) persisted: String,
 	/// What this window knows of the structure its daemon keeps: the edits
 	/// it publishes go in over that one ([`super::layout_sync`]).
 	pub(super) sync:      super::layout_sync::LayoutSync,
@@ -573,7 +579,12 @@ impl HostLink {
 impl HostIds {
 	/// A block whose next id is `next`, with nothing published yet.
 	fn new(next: u64) -> Self {
-		Self { next, published: String::new(), sync: super::layout_sync::LayoutSync::default() }
+		Self {
+			next,
+			published: String::new(),
+			persisted: String::new(),
+			sync: super::layout_sync::LayoutSync::default(),
+		}
 	}
 
 	/// Hands out the next id of its block (daemon numbering).
@@ -590,10 +601,11 @@ impl HostIds {
 	}
 
 	/// Its daemon's welcome kept structure `kept` (JSON) for this window,
-	/// which made `own` of it: both are what the daemon holds now.
+	/// which made `own` of it: `kept` is what the daemon holds now.
 	pub(super) fn welcomed(&mut self, kept: String, own: String) {
 		self.sync.welcomed(kept.clone(), own);
-		self.published = kept;
+		self.published = kept.clone();
+		self.persisted = kept;
 	}
 
 	/// Whether its daemon holds structure `json` already: the window
@@ -602,14 +614,16 @@ impl HostIds {
 		json == self.published || self.sync.as_welcomed(json)
 	}
 
-	/// Sends structure `json` to its daemon through `client` when it is not
-	/// the one published last: as an edit over the structure the daemon
-	/// last kept when it swaps layouts ([`Client::swaps_layouts`]; refused
-	/// when another client's came in first, which the window makes its
-	/// edit again over as it takes it), else whole.
-	pub(super) fn publish(&mut self, client: &Client, json: String) {
-		if json == self.published {
-			return;
+	/// Sends structure `json` to its daemon through `client` when it differs
+	/// from the last baseline (`published`), or when `force_view` is set and
+	/// `json` differs from what the daemon actually holds (`persisted`): as an
+	/// edit over the structure the daemon last kept when it swaps layouts
+	/// ([`Client::swaps_layouts`]; refused when another client's came in first,
+	/// which the window makes its edit again over as it takes it), else whole.
+	pub(super) fn publish(&mut self, client: &Client, json: String, force_view: bool) -> bool {
+		let baseline = if force_view { &self.persisted } else { &self.published };
+		if json == *baseline {
+			return false;
 		}
 		if client.swaps_layouts() {
 			let edit = client.publish_over(self.sync.revision, json.clone());
@@ -617,20 +631,26 @@ impl HostIds {
 		} else {
 			client.publish(json.clone());
 		}
+		self.persisted = json.clone();
 		self.published = json;
+		true
 	}
 
-	/// The window took another client's structure at `revision` and makes
-	/// `own` of it: what it would publish now, so nothing goes back.
-	pub(super) fn took(&mut self, revision: u64, own: String) {
-		self.sync.took(revision, own.clone());
+	/// The window took another client's structure `kept` at `revision` and
+	/// makes `own` of it: `own` prevents bouncing local view differences back
+	/// during normal publishes while `persisted` retains `kept` so a forced
+	/// final publish still writes this window's view state.
+	pub(super) fn took(&mut self, revision: u64, kept: String, own: String) {
+		self.sync.took(revision, kept.clone());
+		self.persisted = kept;
 		self.published = own;
 	}
 
 	/// The window took another client's structure `json` at `revision` and
 	/// made its own edits again over it: they go out with the next publish.
 	pub(super) fn rebased(&mut self, revision: u64, json: String) {
-		self.sync.took(revision, json);
+		self.sync.took(revision, json.clone());
+		self.persisted = json;
 		self.published.clear();
 	}
 }
@@ -767,7 +787,7 @@ impl Host {
 /// The remote session a window showed, as the local daemon keeps it for
 /// the next launch.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct Shown {
+pub(crate) struct Shown {
 	/// The host's address.
 	pub host:  String,
 	/// The session (daemon id).

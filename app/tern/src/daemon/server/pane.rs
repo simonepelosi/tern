@@ -368,6 +368,7 @@ impl Daemon {
 		for client in self.clients.values_mut() {
 			client.view.forget(pane);
 		}
+		self.windows.pane_sizing.remove(&pane);
 		self.windows.checkouts.remove(&pane);
 		self.prompts.close(pane);
 		dropped

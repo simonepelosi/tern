@@ -1217,7 +1217,6 @@ fn a_restart_launch_restores_window_geometry_before_starting_programs() {
 		.expect("early wake delivered");
 	assert!(s.local_settled() && s.attached());
 	assert_eq!(s.focus_id(), Some(first));
-	assert!(s.take_reopen().is_empty(), "restart reopens a single window");
 	previous.leave_daemon();
 	s.close_window();
 }
@@ -1755,8 +1754,8 @@ fn shared_windows_create_generated_sessions_mirror_and_reopen_as_one_window() {
 	let (cr, wr) = connect(Attach::Fresh);
 	let mut reopened = Session::new(settings(), dir.path().to_path_buf(), false);
 	reopened.restore_windows(vec![String::new(), String::from("2")]);
+	assert_eq!(reopened.window_key(), "");
 	reopened.attach(cr, wr);
-	assert!(reopened.take_reopen().is_empty(), "reopens a single window");
 	assert!(reopened.space_of(space1).is_some());
 	assert!(reopened.space_of(space3).is_some());
 	assert!(reopened.space_of(space2).is_none());
@@ -1772,7 +1771,185 @@ fn a_restart_reopens_a_single_window_taking_the_first_key() {
 	s.restore_windows(vec![String::from("2"), String::new(), String::from("4")]);
 	assert_eq!(s.window_key(), "", "the first window's key first");
 	assert_eq!(s.boot_attach(), Attach::Restore);
-	assert!(s.take_reopen().is_empty(), "restart opens only one window");
+}
+
+/// Two windows mirroring the same split tab keep independent focused panes:
+/// clicking a split in one window does not change the other window's input
+/// target, even across a subsequent structural edit (e.g. new tab / rename).
+#[test]
+#[cfg(native)]
+fn mirrored_windows_keep_split_pane_focus_window_local_across_structural_edits() {
+	use std::time::{Duration, Instant};
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = crate::daemon::private_socket(dir.path());
+	let served = socket.clone();
+	stencil_thread::Builder::new("tern-test-daemon", stencil_thread::Qos::User)
+		.spawn(move || crate::daemon::serve(&served))
+		.expect("daemon thread");
+	let connect = |attach| {
+		let deadline = Instant::now() + Duration::from_secs(5);
+		loop {
+			match Client::connect_window(&socket, "", attach) {
+				Ok(attached) => break attached,
+				Err(error) => assert!(Instant::now() < deadline, "no daemon: {error}"),
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
+	};
+	let settings = || crate::settings::Settings {
+		shell: String::from("/bin/sh"),
+		..crate::settings::Settings::default()
+	};
+	fn eventually(what: &str, mut probe: impl FnMut() -> bool) {
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !probe() {
+			assert!(Instant::now() < deadline, "waited for {what}");
+			thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	let (c1, w1) = connect(Attach::Fresh);
+	let mut win1 = Session::new(settings(), dir.path().to_path_buf(), false);
+	win1.attach(c1.clone(), w1);
+	win1.set_wake(Wake::Noop);
+	let left = win1.focus_id().expect("left pane");
+	win1.split(crate::layout::Axis::Row);
+	let right = win1.focus_id().expect("right split");
+	assert_ne!(left, right);
+	win1.focus(left);
+	win1.publish();
+	c1.inspect().expect("initial split committed");
+
+	let (c2, w2) = connect(Attach::Restore);
+	let mut win2 = Session::new(settings(), dir.path().to_path_buf(), false);
+	win2.attach(c2.clone(), w2);
+	win2.set_wake(Wake::Noop);
+	// Window 2 focuses the right split pane while window 1 focuses the left.
+	win2.focus(right);
+	win2.publish();
+	let _ = win1.poll();
+	assert_eq!(win1.focus_id(), Some(left), "win2 focus click does not steal win1 focus");
+
+	// Window 1 makes a structural edit (renames the session and adds a second
+	// tab) while still focusing `left`.
+	let space = win1.space;
+	win1.rename_space(space, String::from("shared work"));
+	let tab1_id = win1.tab().expect("tab1").id;
+	win1.new_tab();
+	win1.publish();
+
+	eventually("win2 adopts structural edit", || {
+		let _ = win1.poll();
+		let _ = win2.poll();
+		win2.space_of(space).is_some_and(|s| s.name == "shared work")
+			&& win2.space_tabs(space).len() == 2
+	});
+	// Window 2 stayed on tab1 and kept `right` focused!
+	assert_eq!(win2.tab().map(|t| t.id), Some(tab1_id));
+	assert_eq!(
+		win2.focus_id(),
+		Some(right),
+		"structural edit from win1 does not overwrite win2's split focus"
+	);
+	win1.leave_daemon();
+	win2.leave_daemon();
+}
+
+/// Closing a window (`leave_daemon`) commits both concurrent edits (rebasing
+/// over a sibling window's edit that landed first) and local view state (even
+/// when adopting a sibling's layout without further local edits).
+#[test]
+#[cfg(native)]
+fn leave_daemon_commits_concurrent_edit_and_local_view_state() {
+	use std::time::{Duration, Instant};
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = crate::daemon::private_socket(dir.path());
+	let served = socket.clone();
+	stencil_thread::Builder::new("tern-test-daemon", stencil_thread::Qos::User)
+		.spawn(move || crate::daemon::serve(&served))
+		.expect("daemon thread");
+	let connect = |attach| {
+		let deadline = Instant::now() + Duration::from_secs(5);
+		loop {
+			match Client::connect_window(&socket, "", attach) {
+				Ok(attached) => break attached,
+				Err(error) => assert!(Instant::now() < deadline, "no daemon: {error}"),
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
+	};
+	let settings = || crate::settings::Settings {
+		shell: String::from("/bin/sh"),
+		..crate::settings::Settings::default()
+	};
+	fn eventually(what: &str, mut probe: impl FnMut() -> bool) {
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !probe() {
+			assert!(Instant::now() < deadline, "waited for {what}");
+			thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	let (c1, w1) = connect(Attach::Fresh);
+	let mut win1 = Session::new(settings(), dir.path().to_path_buf(), false);
+	win1.attach(c1.clone(), w1);
+	win1.set_wake(Wake::Noop);
+	let space1 = win1.space;
+	win1.publish();
+	c1.inspect().expect("win1 committed");
+
+	let (c2, w2) = connect(Attach::Fresh);
+	let mut win2 = Session::new(settings(), dir.path().to_path_buf(), false);
+	win2.start_with_new_session();
+	win2.attach(c2.clone(), w2);
+	win2.set_wake(Wake::Noop);
+	let space2 = win2.space;
+	win2.publish();
+	eventually("win1 sees space2", || {
+		let _ = win1.poll();
+		let _ = win2.poll();
+		win1.space_of(space2).is_some()
+	});
+
+	// Race: win1 commits a rename of space1, bumping daemon revision before
+	// win2 polls. Meanwhile win2 renames space2 and immediately closes
+	// (`leave_daemon`) without having polled win1's edit yet.
+	win1.rename_space(space1, String::from("alpha kept"));
+	win1.publish();
+	// Ensure win1's edit landed at the daemon before win2 closes.
+	eventually("daemon holds alpha kept", || {
+		let _ = win1.poll();
+		c1.inspect()
+			.ok()
+			.and_then(|i| i.layout)
+			.is_some_and(|l| l.contains("alpha kept"))
+	});
+
+	win2.rename_space(space2, String::from("beta kept"));
+	win2.leave_daemon();
+
+	// Both edits must survive in the daemon layout, and win2's chosen space
+	// (`space2`) is persisted as the closing window's view.
+	eventually("win1 sees beta kept after win2 closed", || {
+		let _ = win1.poll();
+		win1.space_of(space2).is_some_and(|s| s.name == "beta kept")
+			&& win1.space_of(space1).is_some_and(|s| s.name == "alpha kept")
+	});
+	// Now win1 leaves WITHOUT making any further edit after adopting win2's
+	// layout: win1's own view selection (`space1`) must still be written so
+	// relaunch opens on `space1` rather than win2's `space2`.
+	assert_eq!(win1.space, space1);
+	win1.leave_daemon();
+
+	let (cr, wr) = connect(Attach::Fresh);
+	let mut reopened = Session::new(settings(), dir.path().to_path_buf(), false);
+	reopened.attach(cr, wr);
+	assert_eq!(reopened.space, space1, "relaunch restores last closed window's view");
+	assert_eq!(reopened.space_of(space1).map(|s| s.name.as_str()), Some("alpha kept"));
+	assert_eq!(reopened.space_of(space2).map(|s| s.name.as_str()), Some("beta kept"));
+	reopened.leave_daemon();
 }
 
 #[test]

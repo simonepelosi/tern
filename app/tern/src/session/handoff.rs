@@ -224,26 +224,13 @@ impl Session {
 	/// is none): the programs run here. A window without this machine's
 	/// daemon cannot show them: the programs run on out of every window,
 	/// and the miss is logged.
+	///
+	/// If this window already mirrors any of `handoff`'s panes (same shared
+	/// session pool, when the handoff arrives before the source's layout
+	/// update), moves them cleanly into this window's current session in one
+	/// atomic layout edit rather than dropping or duplicating their placement.
 	pub fn adopt_pane(&mut self, handoff: Handoff) {
 		let Handoff { panes, tab } = handoff;
-		if tab.is_none()
-			&& let [pane] = panes.as_slice()
-			&& self.pane(pane.id).is_some()
-		{
-			self.focus(pane.id);
-			return;
-		}
-		let Some(daemon) = self.host(hosts::LOCAL).and_then(|h| h.link.client.as_ref()) else {
-			tracing::warn!(
-				panes = panes.len(),
-				"no daemon here to show the panes handed over: they run on unseen"
-			);
-			return;
-		};
-		// Mirrors left from an earlier stay here start over.
-		for pane in &panes {
-			daemon.forget(hosts::native(pane.id));
-		}
 		let space = if hosts::host_of(self.space) == hosts::LOCAL {
 			self.space
 		} else {
@@ -253,11 +240,61 @@ impl Session {
 		let Some(first) = panes.first().map(|p| p.id) else {
 			return;
 		};
+		let same_pool = panes.iter().all(|p| self.pane(p.id).is_some());
+		if same_pool {
+			if let Some(Shape { id, .. }) = &tab
+				&& self.tab_by_id(*id).is_some()
+			{
+				let moved = self.move_tab_to_space(*id, space);
+				self.focus(first);
+				if moved {
+					self.publish();
+				}
+				return;
+			}
+			if tab.is_none() && panes.len() == 1 {
+				let moved = self.move_pane_to_space(first, space);
+				self.focus(first);
+				if moved {
+					self.publish();
+				}
+				return;
+			}
+		}
+		let Some(daemon) = self.host(hosts::LOCAL).and_then(|h| h.link.client.clone()) else {
+			tracing::warn!(
+				panes = panes.len(),
+				"no daemon here to show the panes handed over: they run on unseen"
+			);
+			return;
+		};
+		// Detach any stale mirror references in this window if the handoff
+		// arrived before the source's removal layout update.
+		for pane in &panes {
+			if self.pane(pane.id).is_some() {
+				if let Some(at) = self.tab_of(pane.id) {
+					let lone = self.tabs[at].root == Node::Leaf(pane.id);
+					if lone {
+						self.remove_tab(at);
+					} else {
+						let tiles = self.detach(pane.id);
+						self.part(at, pane.id, tiles, pip::OVER_MOVED);
+					}
+				} else {
+					self.unpark(pane.id);
+				}
+				self.panes.retain(|p| p.id != pane.id);
+			}
+			daemon.forget(hosts::native(pane.id));
+		}
 		for pane in panes {
 			self.push_pane(pane);
 		}
 		let tab = match tab {
 			Some(Shape { id, name, color, limits, root, focus, zoomed, pips }) => {
+				if let Some(at) = self.tab_index(id) {
+					self.remove_tab(at);
+				}
 				Tab { pips, name, color, limits, root, focus, zoomed, ..Tab::alone(id, space, focus) }
 			},
 			None => Tab {
@@ -427,5 +464,38 @@ mod tests {
 		assert!(main.pane(kept).is_some_and(|p| p.term.is_some()), "it shows its screen");
 		assert!(!touched(&quick_sent, native), "never ended where it was");
 		assert!(!touched(&main_sent, native), "never started where it went");
+	}
+
+	/// Within a shared session pool, even if `adopt_pane` runs on a window
+	/// that still holds the source layout (mirroring the moved pane before the
+	/// source's layout update arrived), it moves the pane into the destination
+	/// session cleanly without losing its placement.
+	#[test]
+	fn adopting_a_pane_already_mirrored_in_same_pool_moves_it_into_destination_session() {
+		let (mut dst, dst_client, dst_sent) = window("", 1 << 20);
+		dst_client.hear(Reply::Panes { epoch: 1, panes: Vec::new() });
+		dst.poll();
+		let space_a = dst.space;
+		let pane_a = dst.focus_id().expect("pane in space A");
+		let space_b = dst.new_space(Some(String::from("dest")));
+		dst.switch_space(space_b);
+		dst.new_tab();
+		assert_eq!(dst.space, space_b);
+		assert_eq!(dst.pane_space(pane_a), Some(space_a));
+
+		// Simulate a handoff arriving while `dst` still holds `pane_a` in
+		// `space_a` (before any removal layout from the source): build the
+		// Handoff from a mirror session holding the same pane id.
+		let (mut src, src_client, _) = window("", 1 << 20);
+		src_client.hear(Reply::Panes { epoch: 1, panes: Vec::new() });
+		src.poll();
+		assert_eq!(src.focus_id(), Some(pane_a));
+		let handoff = src.release_pane(pane_a).expect("handoff with pane_a");
+		dst_sent.lock().clear();
+		dst.adopt_pane(handoff);
+
+		assert_eq!(dst.pane_space(pane_a), Some(space_b), "pane moved into destination session");
+		assert_eq!(dst.focus_id(), Some(pane_a));
+		assert!(published(&dst_sent).contains(&hosts::native(pane_a)));
 	}
 }
