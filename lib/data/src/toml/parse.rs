@@ -4,7 +4,10 @@
 
 use std::{mem, ops::Range};
 
-use crate::{Comment, Comments, Format, Key, Node, NodeId, SyntaxError, Tree, Value};
+use crate::{
+	Comment, Comments, Format, Key, Node, NodeId, SyntaxError, TOO_DEEP, Tree, Value,
+	binary::MAX_DEPTH,
+};
 
 /// How a node came to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,6 +354,15 @@ impl Parser<'_> {
 
 	#[allow(clippy::type_complexity, reason = "a private tuple read once")]
 	fn statement_line(&mut self) -> Result<(Vec<Part>, usize, Val, Option<Comment>), SyntaxError> {
+		let (parts, eq) = self.assign()?;
+		let table = self.table.map_or(0, |id| self.tree.depth(id));
+		let val = self.value(table + parts.len())?;
+		let after = self.end_line()?;
+		Ok((parts, eq, val, after))
+	}
+
+	/// A key and its `=`, up to the value.
+	fn assign(&mut self) -> Result<(Vec<Part>, usize), SyntaxError> {
 		let parts = self.key()?;
 		self.ws();
 		if self.peek() != Some(b'=') {
@@ -359,9 +371,7 @@ impl Parser<'_> {
 		let eq = self.i;
 		self.i += 1;
 		self.ws();
-		let val = self.value()?;
-		let after = self.end_line()?;
-		Ok((parts, eq, val, after))
+		Ok((parts, eq))
 	}
 
 	/// Places `key = val` in `table`, creating the tables its dotted parts
@@ -377,6 +387,9 @@ impl Parser<'_> {
 		unit: Option<usize>,
 	) -> Result<NodeId, SyntaxError> {
 		let key = parts[0].1.start..parts[parts.len() - 1].1.end;
+		if self.tree.depth(table) + parts.len() > MAX_DEPTH {
+			return Err(error(key, TOO_DEEP));
+		}
 		let (name, span) = parts.pop().unwrap_or_default();
 		let mut at = table;
 		for (part, part_span) in parts {
@@ -511,7 +524,13 @@ impl Parser<'_> {
 		span: Range<usize>,
 		comments: Comments,
 	) -> Result<NodeId, SyntaxError> {
+		// The table's depth, to grow by each list of tables on the way; its
+		// members sit one deeper.
+		let mut depth = parts.len() + usize::from(array);
 		let (name, last) = parts.pop().unwrap_or_default();
+		if depth >= MAX_DEPTH {
+			return Err(error(last, TOO_DEEP));
+		}
 		let mut at = NodeId::ROOT;
 		for (part, part_span) in parts {
 			let Some(c) = self.tree.child(at, &part) else {
@@ -524,7 +543,13 @@ impl Parser<'_> {
 			};
 			let info = &mut self.info[c.index()];
 			at = match info.kind {
-				Kind::Tables => self.tree.node(c).children.last().copied().unwrap_or(c),
+				Kind::Tables => {
+					depth += 1;
+					if depth >= MAX_DEPTH {
+						return Err(error(last, TOO_DEEP));
+					}
+					self.tree.node(c).children.last().copied().unwrap_or(c)
+				},
 				Kind::Table | Kind::Dotted | Kind::Implicit => c,
 				_ => return Err(error(part_span, format!("`{part}` is not a table"))),
 			};
@@ -594,15 +619,17 @@ impl Parser<'_> {
 		}
 	}
 
-	fn value(&mut self) -> Result<Val, SyntaxError> {
+	/// A value whose node will sit `depth` deep.
+	fn value(&mut self, depth: usize) -> Result<Val, SyntaxError> {
 		let start = self.i;
 		let value = match self.peek() {
 			Some(b'"') if self.s[self.i..].starts_with("\"\"\"") => Value::Str(self.ml_basic()?),
 			Some(b'"') => Value::Str(self.basic()?),
 			Some(b'\'') if self.s[self.i..].starts_with("'''") => Value::Str(self.ml_literal()?),
 			Some(b'\'') => Value::Str(self.literal()?),
-			Some(b'[') => return self.array(),
-			Some(b'{') => return self.inline_table(),
+			Some(b'[' | b'{') if depth >= MAX_DEPTH => return self.too_deep(depth),
+			Some(b'[') => return self.array(depth),
+			Some(b'{') => return self.inline_table(depth),
 			_ => {
 				let mut end = start;
 				while self.b.get(end).copied().is_some_and(token) {
@@ -633,7 +660,76 @@ impl Parser<'_> {
 		Ok(Val::scalar(value, start..self.i))
 	}
 
-	fn array(&mut self) -> Result<Val, SyntaxError> {
+	/// Skips the array or inline table at the cursor, which nests too deep to
+	/// keep: a null stands for it. What it holds is read with the open
+	/// collections in a list instead of on the stack, so an unclosed one ends
+	/// where [`Self::array`] or [`Self::inline_table`] would have stopped.
+	/// Past `depth` [`MAX_DEPTH`] its key alone is too deep, which
+	/// [`Self::member`] reports.
+	fn too_deep(&mut self, depth: usize) -> Result<Val, SyntaxError> {
+		let start = self.i;
+		if depth == MAX_DEPTH {
+			self.errors.push(error(start..start + 1, TOO_DEEP));
+		}
+		// Where each open collection starts.
+		let mut open = Vec::new();
+		loop {
+			let mut need_comma = if matches!(self.peek(), Some(b'[' | b'{')) {
+				open.push(self.i);
+				self.i += 1;
+				false
+			} else {
+				self.value(MAX_DEPTH)?;
+				true
+			};
+			// On to the next value, closing what ends before it.
+			loop {
+				let Some(&at) = open.last() else {
+					return Ok(Val::scalar(Value::Null, start..self.i));
+				};
+				let array = self.b[at] == b'[';
+				self.ws();
+				while array && (self.peek() == Some(b'#') || self.newline()) {
+					if self.peek() == Some(b'#') {
+						self.comment();
+					}
+					self.ws();
+				}
+				match self.peek() {
+					Some(b) if b == if array { b']' } else { b'}' } => {
+						self.i += 1;
+						open.pop();
+						need_comma = true;
+					},
+					Some(b',') if need_comma => {
+						if array {
+							self.i += 1;
+						} else {
+							self.member_comma()?;
+						}
+						need_comma = false;
+					},
+					None if array => return Err(error(at..at + 1, "unclosed array")),
+					_ if need_comma => {
+						let message = if array {
+							"expected , or ]"
+						} else {
+							"expected , or }"
+						};
+						return Err(error(self.i..self.i, message));
+					},
+					_ => {
+						if !array {
+							self.assign()?;
+						}
+						break;
+					},
+				}
+			}
+		}
+	}
+
+	fn array(&mut self, depth: usize) -> Result<Val, SyntaxError> {
 		let start = self.i;
 		self.i += 1;
 		let mut items: Vec<Val> = Vec::new();
@@ -678,7 +774,7 @@ impl Parser<'_> {
 				},
 				_ if need_comma => return Err(error(self.i..self.i, "expected , or ]")),
 				_ => {
-					let mut v = self.value()?;
+					let mut v = self.value(depth + 1)?;
 					v.comments.before = mem::take(&mut pending);
 					items.push(v);
 					same_line = Some(items.len() - 1);
@@ -695,7 +791,7 @@ impl Parser<'_> {
 		})
 	}
 
-	fn inline_table(&mut self) -> Result<Val, SyntaxError> {
+	fn inline_table(&mut self, depth: usize) -> Result<Val, SyntaxError> {
 		let start = self.i;
 		self.i += 1;
 		self.ws();
@@ -704,25 +800,12 @@ impl Parser<'_> {
 			self.i += 1;
 		} else {
 			loop {
-				let parts = self.key()?;
-				self.ws();
-				if self.peek() != Some(b'=') {
-					return Err(error(self.i..self.i, "expected = after the key"));
-				}
-				let eq = self.i;
-				self.i += 1;
-				self.ws();
-				let val = self.value()?;
+				let (parts, eq) = self.assign()?;
+				let val = self.value(depth + parts.len())?;
 				members.push(Member { parts, eq, val });
 				self.ws();
 				match self.peek() {
-					Some(b',') => {
-						self.i += 1;
-						self.ws();
-						if self.peek() == Some(b'}') {
-							return Err(error(self.i - 1..self.i, "an inline table ends without a comma"));
-						}
-					},
+					Some(b',') => self.member_comma()?,
 					Some(b'}') => {
 						self.i += 1;
 						break;
@@ -732,6 +815,16 @@ impl Parser<'_> {
 			}
 		}
 		Ok(Val { inline: true, members, ..Val::scalar(Value::Map, start..self.i) })
+	}
+
+	/// The comma after an inline table's member: another member follows it.
+	fn member_comma(&mut self) -> Result<(), SyntaxError> {
+		self.i += 1;
+		self.ws();
+		if self.peek() == Some(b'}') {
+			return Err(error(self.i - 1..self.i, "an inline table ends without a comma"));
+		}
+		Ok(())
 	}
 
 	fn next_char(&self, start: usize) -> Result<char, SyntaxError> {

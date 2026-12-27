@@ -273,6 +273,11 @@ pub trait Device<B: Backend>: Threaded + Debug + 'static {
 		self.wait();
 	}
 
+	/// Releases resources held by completed submissions without waiting for
+	/// the GPU. Only needed where completion is polled rather than automatic.
+	#[cfg(native)]
+	fn retire_completed(&self) {}
+
 	/// Blocks until the GPU ran everything submitted; every stopwatch lap
 	/// that work stamped answers [`Lap::Done`] or [`Lap::Lost`] from then
 	/// on.

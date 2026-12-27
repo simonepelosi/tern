@@ -31,6 +31,7 @@ wait 400
 shot phone-files-open-saving-unsaved
 touch down 2 312 749
 touch up 2 312 749
+expect-node ".ed-ph-save[hidden]"
 file wait saved
 wait 100
 shot phone-files-open-saving-hand

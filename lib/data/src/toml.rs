@@ -4,9 +4,11 @@
 //! `[a.b]` headers nest `Map`s (a table written across `[a]`, `[a.b]` and
 //! dotted keys is one node), `[[x]]` headers make a `List` of `Map`s.
 //! Errors (bad syntax, duplicate keys, redefined tables) are recorded and
-//! reading goes on at the next line. Beside the tree it keeps what edits
-//! need: how each table was defined, every key part naming it, and the
-//! header and `key = value` lines that write it.
+//! reading goes on at the next line. Values nest at most 128 deep: a deeper
+//! array or inline table is skipped with an error, as is a key or header
+//! naming a deeper table. Beside the tree it keeps what edits need: how each
+//! table was defined, every key part naming it, and the header and
+//! `key = value` lines that write it.
 //!
 //! Edits (`edit`) re-read the text for that and answer with splices that
 //! copy the file's layout: `=` alignment and spacing, indentation, quote

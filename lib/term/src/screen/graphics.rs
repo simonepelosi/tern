@@ -533,6 +533,34 @@ mod tests {
 	}
 
 	#[test]
+	fn a_source_outside_the_image_does_not_move_the_cursor_up() {
+		for keys in ["x=1,c=1", "y=1,r=1"] {
+			let mut screen = screen();
+			screen.feed(&apc("a=t,f=24,i=1,s=1,v=1", &rgb(1, 7)));
+			screen.feed(b"\x1b[3;1H");
+			screen.feed(&apc(&format!("a=p,i=1,{keys}"), &[]));
+			assert_eq!(screen.cursor().map(|(row, _)| row), Some(2), "{keys}");
+		}
+	}
+
+	#[test]
+	fn an_image_of_any_height_leaves_the_cursor_on_the_screen() {
+		for rows in [i32::MAX as u32, 1 << 31, u32::MAX] {
+			let mut screen = screen();
+			screen.feed(&apc(&format!("a=T,f=24,i=1,s=1,v=1,c=1,r={rows}"), &rgb(1, 7)));
+			let bottom = 4;
+			assert_eq!(screen.cursor(), Some((bottom, 1)), "{rows}");
+			// Its last row is needed when the text scrolls.
+			screen.feed(b"\n\n");
+			assert_eq!(screen.cursor().map(|(row, _)| row), Some(bottom), "{rows}");
+			// Drawing it adds the size to a row above the screen.
+			let layer = screen.layers().pop().expect("a placement");
+			assert!(layer.row < 0, "{rows}");
+			assert!(layer.dest_rect(CellSize::new(10, 20)).h > 0.0, "{rows}");
+		}
+	}
+
+	#[test]
 	fn a_placement_scrolls_into_history_and_is_dropped_past_the_scrollback() {
 		let mut screen = screen_with_scrollback(5);
 		place(&mut screen, 1);

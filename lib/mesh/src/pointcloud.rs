@@ -225,8 +225,9 @@ pub fn parse_xyz(bytes: &[u8], input: Input) -> Result<Mesh, Error> {
 		let rest = &tokens[3..];
 		match rest.len() {
 			0 => {},
-			// `x y z intensity`
-			1 => {
+			// `x y z intensity`, or `x y z intensity classification` (the class
+			// is not shown)
+			1 | 2 => {
 				if let Ok(inten) = rest[0].parse::<f64>()
 					&& inten.is_finite()
 				{
@@ -1650,6 +1651,15 @@ mod tests {
 		assert_eq!(mesh.stats.points, 2);
 		assert_eq!(mesh.parts[0].primitive, Primitive::Points);
 		assert_eq!(mesh.positions[1], Vec3::new(1.0, 2.0, 3.0));
+
+		// x y z intensity classification
+		let classified = b"0 0 0 10 2\n1 0 0 20 6\n";
+		let mesh = parse_any(Format::Xyz, classified, Input::Complete, &Files::default()).unwrap();
+		let plain = b"0 0 0 10\n1 0 0 20\n";
+		let intensity = parse_any(Format::Xyz, plain, Input::Complete, &Files::default()).unwrap();
+		assert_eq!(mesh.stats.points, 2);
+		assert!(mesh.colors.is_some());
+		assert_eq!(mesh.colors, intensity.colors);
 
 		// x y z r g b (0..255)
 		let rgb255 = b"0 0 0 255 0 0\n1 0 0 0 128 255\n";

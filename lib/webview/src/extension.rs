@@ -130,8 +130,8 @@ impl<D: Doc> Extension<D> for WebViews {
 
 	fn present(&mut self, host: &mut Host, now: f64) {
 		self.views.push(host);
-		if let Some(due) = self.views.due(now) {
-			host.request_frame_after(((due - now) / 1000.0).max(0.0));
+		if self.views.overdue(now) {
+			host.request_frame();
 		}
 	}
 

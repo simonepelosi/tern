@@ -1013,9 +1013,25 @@ impl Host {
 			.start_drag(data, image.map(|(image, at)| (image, at.as_dvec2())), allowed);
 	}
 
-	/// Terminates the application after the current callback returns.
+	/// Terminates the application after the current callback returns: also
+	/// the yes to [`Event::QuitRequested`](crate::Event::QuitRequested). It
+	/// holds though this window closes meanwhile.
 	pub fn quit(&mut self) {
-		self.view.defer(Deferred::Quit);
+		self.answer_quit(window::terminate);
+	}
+
+	/// The no to an [`Event::QuitRequested`](crate::Event::QuitRequested)
+	/// the app consumed: a logout, restart or shutdown waiting for it stops.
+	/// It holds though this window closes meanwhile.
+	pub fn cancel_quit(&mut self) {
+		self.answer_quit(window::cancel_quit);
+	}
+
+	/// Runs `answer` after the current callback returns, whatever becomes of
+	/// this window: the system waits for the app, not for a window.
+	fn answer_quit(&self, answer: fn(MainThreadMarker)) {
+		let command = QueuedCommand(CommandTarget::App(self.view.mtm(), answer));
+		crate::window_commands::submit(command);
 	}
 
 	/// Brings the app to the front from wherever the user is (a global
@@ -1536,6 +1552,8 @@ enum Mutation {
 enum CommandTarget {
 	View(Retained<StencilView>, Deferred),
 	Window(Window, Mutation),
+	/// For the whole app: no window has to be open for it.
+	App(MainThreadMarker, fn(MainThreadMarker)),
 }
 
 pub(crate) struct QueuedCommand(CommandTarget);
@@ -1574,6 +1592,7 @@ impl QueuedCommand {
 				},
 			},
 			CommandTarget::Window(..) => {},
+			CommandTarget::App(mtm, action) => action(mtm),
 		}
 	}
 }

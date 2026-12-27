@@ -212,6 +212,26 @@ message Request {
     // The hub version the window last saw.
     uint64 version = 5;
   }
+  // Give note `handle` back the text a window held when another buffer of
+  // the note (`was`) went away before writing it: `Reply.Resumed` with `id`
+  // once the buffer holds what it lacked of it, `Reply.Failed` when the note
+  // has another text and neither is known to be the newer one.
+  message Recover {
+    uint64 id = 1;
+    // The note, as the window has it open now.
+    uint64 handle = 2;
+    // The disk state the window's text grew from; unset when it was in
+    // conflict with the disk.
+    Disk base = 3;
+    // The handle, replica id and version the window had in the lost buffer.
+    uint64 was = 4;
+    uint64 replica = 5;
+    uint64 version = 6;
+    // The text holds changes the lost buffer never acknowledged.
+    bool pending = 7;
+    // The window's whole text (UTF-8).
+    bytes text = 8;
+  }
   // Bytes `offset..offset + len` of a file (clamped to it), as
   // `Reply.Bytes` pieces.
   message Bytes {
@@ -269,6 +289,18 @@ message Request {
   // Delete a note (`note:<id>`) for good: its buffer and its file.
   message DeleteNote {
     string path = 1;
+  }
+  // A file or folder was renamed or moved from `from` to `to` (absolute, on
+  // the hub's host): its buffers follow. `Reply.Moved` with `id` once they
+  // did.
+  message Moved {
+    uint64 id = 1;
+    string from = 2;
+    string to = 3;
+    // The rename, by a number of its own among all windows': taken once.
+    fixed64 key = 4;
+    // Told as it was made, not again or late after a dropped link.
+    bool fresh = 5;
   }
   // Stage one hunk of a file's text into its repository's index.
   message Stage {
@@ -376,6 +408,8 @@ message Request {
     WorkspaceSymbols workspace_symbols = 21;
     EndWorkspaceSymbols end_workspace_symbols = 22;
     Thumbnail thumbnail = 23;
+    Recover recover = 24;
+    Moved moved = 25;
   }
 }
 
@@ -508,11 +542,15 @@ message Reply {
     Error error = 2;
   }
   // The changes since the version `Request.Resume` named came: the window
-  // is in sync at `version`.
+  // is in sync at `version`. Or the text of `Request.Recover` was taken.
   message Resumed {
     uint64 id = 1;
     uint64 handle = 2;
     uint64 version = 3;
+  }
+  // The buffers follow what `Request.Moved` `id` renamed.
+  message Moved {
+    uint64 id = 1;
   }
   // Whether this window's `Request.Stage` ran.
   enum Staged {
@@ -606,5 +644,6 @@ message Reply {
     Replaced replaced = 17;
     Formatted formatted = 18;
     WorkspaceSymbols workspace_symbols = 19;
+    Moved moved = 20;
   }
 }

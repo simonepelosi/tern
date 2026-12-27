@@ -4,7 +4,9 @@
 
 use serde_json::{Value, json};
 use stencil_math::Vec2;
-use stencil_ui::{InputEvent, Key, Modifiers, NodeId};
+use stencil_ui::{
+	InputEvent, Key, Modifiers, NodeId, ScrollPhase, a11y::accesskit::Role, css::PseudoElement,
+};
 use tern_surface::{Chat, Output, tray, view::MenuItem};
 
 use crate::support::Pane;
@@ -1242,6 +1244,97 @@ fn single_card_model_menu_passes_the_ref_even_without_batch_capability() {
 	assert_eq!(events(&mut p), [act("tray.model", "c")]);
 }
 
+/// Gives card `id` the menu omp sends for a live agent, without Stop turn
+/// when `stop` is false.
+fn agent_menu(p: &mut Pane, id: &str, stop: bool) {
+	let mut menu = vec![json!({"id": format!("agent.steer={id}"), "label": "Steer"})];
+	if stop {
+		menu.push(json!({"id": format!("tray.stop={id}"), "label": "Stop turn"}));
+	}
+	menu.push(json!({"id": format!("tray.kill={id}"), "label": "Kill", "danger": true}));
+	p.frame(json!([["set", id, {"actions": {"menu": menu}}]]));
+	p.sync();
+}
+
+#[test]
+fn an_agent_that_can_only_be_killed_offers_kill_alone_and_asks_again() {
+	let mut p = batch_tray(&[("a", "running"), ("b", "running"), ("c", "running")]);
+	agent_menu(&mut p, "a", true);
+	agent_menu(&mut p, "b", false);
+	let (a, b) = (p.el("a").unwrap(), p.el("b").unwrap());
+	let (_, acts) = hold(&mut p, a).expect("a local agent's menu");
+	assert_eq!(acts, ["tray.stop=a"]);
+	let (_, acts) = hold(&mut p, b).expect("an elsewhere agent's menu");
+	assert_eq!(acts, ["tray.kill=b"]);
+	p.view.menu_chosen("tray", None, "tray.kill=b");
+	p.sync();
+	assert_eq!(events(&mut p), [] as [Value; 0], "the first press only asks again");
+	p.view.menu_chosen("tray", None, "tray.kill=b");
+	p.sync();
+	assert_eq!(events(&mut p), [act("tray.kill", "b")]);
+	// A group's Stop acts on every picked agent: a range passes it over.
+	modified_click(&mut p, "a", Modifiers { primary: true, ..Modifiers::default() });
+	modified_click(&mut p, "c", Modifiers { shift: true, ..Modifiers::default() });
+	grouped(&p, &["a", "c"]);
+}
+
+#[test]
+fn every_form_of_menu_entry_says_whether_an_agent_can_be_stopped() {
+	for (menu, offered) in [
+		(json!(["agent.steer=b", "tray.kill=b"]), "tray.kill=b"),
+		(json!(["tray.stop=b", {"id": "tray.kill=b"}]), "tray.stop=b"),
+		(json!([{"act": "tray.stop=b"}, "tray.kill=b"]), "tray.stop=b"),
+		(json!([{"id": "more", "items": ["tray.stop=b"]}, "tray.kill=b"]), "tray.stop=b"),
+		(json!([{"id": "tray.stop=b", "hidden": true}, "tray.kill=b"]), "tray.kill=b"),
+	] {
+		let mut p = batch_tray(&[("a", "running"), ("b", "running")]);
+		p.frame(json!([["set", "b", {"actions": {"menu": menu}}]]));
+		p.sync();
+		let b = p.el("b").unwrap();
+		let (_, acts) = hold(&mut p, b).expect("the agent's menu");
+		assert_eq!(acts, [offered], "{menu}");
+	}
+}
+
+#[test]
+fn stop_names_esc_only_where_esc_stops() {
+	let named = |p: &Pane, side: PseudoElement| {
+		let stop = p.el("stop").expect("Stop drawn");
+		let ui = &p.app.ui;
+		ui.children(stop)
+			.iter()
+			.any(|&c| ui.node(c).pseudo == Some(side))
+	};
+	let header = json!({"id": "focus", "k": "row", "p": {"role": "omp.composer.focus"}, "c": [
+		{"id": "agent", "k": "text", "p": {"role": "omp.composer.agent", "text": "Scout"}},
+	]});
+	// The header counts wherever in the composer it sits.
+	let wrapped = json!({"id": "top", "k": "col", "c": [header]});
+	for (chat, side) in [(Chat::Spine, PseudoElement::After), (Chat::Console, PseudoElement::Before)]
+	{
+		let mut p = Pane::new();
+		p.chat = chat;
+		p.frame(json!([["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "n", "k": "col", "p": {"role": "omp.editor", "tone": "pending"}, "c": [
+				{"id": "bar", "k": "row", "p": {"role": "omp.composer.bar"}, "c": [
+					{"id": "stop", "k": "text", "p": {"role": "omp.composer.stop", "text": "Stop",
+						"actions": {"click": "interrupt"}}},
+				]},
+			]},
+		]}]]));
+		p.sync();
+		assert!(named(&p, side), "{chat:?}: the main session's Stop names its key");
+		for shown in [&header, &wrapped] {
+			p.frame(json!([["add", shown["id"], "n", "bar", shown]]));
+			p.sync();
+			assert!(!named(&p, side), "{chat:?}: esc leaves a viewed subagent");
+			p.frame(json!([["del", shown["id"]]]));
+			p.sync();
+			assert!(named(&p, side), "{chat:?}: back on the main session");
+		}
+	}
+}
+
 fn batch_tray(cards: &[(&str, &str)]) -> Pane {
 	let mut p = Pane::new();
 	p.chat = Chat::Console;
@@ -2064,6 +2157,72 @@ fn a_press_the_row_scrolls_under_clicks_nothing() {
 	assert_eq!(events(&mut p), [] as [Value; 0]);
 }
 
+/// Turns the wheel by `dy` px at `at`.
+fn wheel(p: &mut Pane, at: Vec2, dy: f32, precise: bool) {
+	p.app.ui.handle_input(InputEvent::Wheel {
+		x: at.x,
+		y: at.y,
+		dx: 0.0,
+		dy,
+		precise,
+		phase: ScrollPhase::None,
+		momentum: ScrollPhase::None,
+		mods: Modifiers::default(),
+	});
+}
+
+#[test]
+fn a_mouse_notch_moves_the_row_one_card_whatever_its_px() {
+	let ids: Vec<String> = (0..12).map(|i| format!("w{i}")).collect();
+	let cards: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), "running")).collect();
+	// A notch's px on macOS, on Linux and on Windows (three lines).
+	for notch in [40.0, 53.0, 100.0] {
+		let mut p = pane(&cards);
+		let s = strip(&p);
+		let at = p.app.ui.rect(s).raw().center();
+		let mut x = |id: &str| {
+			let el = p.el(id).expect("card drawn");
+			p.app.ui.rect(el).raw().x
+		};
+		let card = x("w1") - x("w0");
+		p.move_to(at);
+		// A partial trackpad step the other way must not cancel the first notch.
+		wheel(&mut p, at, -tray::WHEEL_STEP / 2.0, true);
+		for (turns, want) in [(&[1.0][..], 1.0), (&[1.0, 1.0], 3.0), (&[-1.0], 2.0)] {
+			for turn in turns {
+				wheel(&mut p, at, turn * notch, false);
+			}
+			for _ in 0..60 {
+				p.pass(16.0);
+			}
+			let shown = p.app.ui.node(s).scroll.x / card;
+			assert!((shown - want).abs() < 0.05, "{notch} px, {turns:?}: at card {shown}, not {want}");
+		}
+		// A trackpad's travel adds up to a card.
+		for _ in 0..4 {
+			wheel(&mut p, at, tray::WHEEL_STEP / 4.0, true);
+		}
+		for _ in 0..60 {
+			p.pass(16.0);
+		}
+		let shown = p.app.ui.node(s).scroll.x / card;
+		assert!((shown - 3.0).abs() < 0.05, "a trackpad's {} px: at card {shown}", tray::WHEEL_STEP);
+	}
+}
+
+#[test]
+fn on_one_line_a_mouse_notch_rolls_one_card() {
+	let mut p = pane(&[("a", "running"), ("b", "running"), ("c", "running"), ("d", "running")]);
+	room(&mut p, tray::ROW_H);
+	assert_eq!(tier(&p), "tier-row");
+	let at = p.app.ui.rect(p.el("a").expect("card drawn")).raw().center();
+	for (turn, want) in [(0.0, "a"), (1.0, "b"), (-0.0, "b"), (1.0, "c"), (-1.0, "b")] {
+		wheel(&mut p, at, turn * 100.0, false);
+		p.sync();
+		assert_eq!(selected(&p).as_deref(), Some(want));
+	}
+}
+
 #[test]
 fn on_one_line_the_tray_is_an_urgency_bar() {
 	let x = retry_log("x");
@@ -2155,4 +2314,319 @@ fn kill_takes_a_second_press_in_time() {
 	p.view.menu_chosen("tray", None, "tray.kill=c");
 	p.sync();
 	assert_eq!(events(&mut p), [] as [Value; 0], "a late second press is a first one again");
+}
+
+/// Shows the closer look at card `r` with every button omp gives one.
+fn look(p: &mut Pane, r: &str) {
+	let button = |key: &str, act: String| {
+		json!({"id": format!("look.{key}"), "k": "button",
+			"p": {"text": key, "size": "sm", "actions": {"click": act}}})
+	};
+	p.frame(json!([
+		["set", "tray", {"peek": r}],
+		["add", "look", "tray", null, {"id": "look", "k": "col", "p": {"role": "omp.tray.peek", "ref": r}, "c": [
+			{"id": "look.head", "k": "row", "p": {"role": "omp.tray.peek.head"}, "c": [
+				{"id": "look.name", "k": "text", "p": {"role": "omp.tray.name", "text": r}},
+				button("open", format!("tray.open={r}")),
+				button("stop", format!("tray.stop={r}")),
+				button("dismiss", format!("tray.dismiss={r}")),
+				button("kill", format!("tray.kill={r}")),
+				button("close", "tray.peek=".to_owned()),
+			]},
+		]}],
+	]));
+	p.sync();
+	assert!(panel_open(p));
+	// The panel has slid open.
+	later(p, 1000.0);
+}
+
+/// [`four`] with room for the closer look, open at card `a`.
+fn looking() -> Pane {
+	let mut p = four();
+	room(&mut p, 400.0);
+	look(&mut p, "a");
+	events(&mut p);
+	p
+}
+
+/// `act` with `value` on the look's button `key`, as sent.
+fn look_act(key: &str, act: &str, value: &str) -> Value {
+	json!({"ev": "action", "id": format!("look.{key}"), "act": act, "value": value, "sf": "s1"})
+}
+
+/// What a screen reader is told at once.
+fn alerts(p: &Pane) -> Vec<String> {
+	p.app
+		.ui
+		.accessibility_tree(None)
+		.nodes
+		.iter()
+		.filter(|(_, n)| n.role() == Role::Alert)
+		.filter_map(|(_, n)| n.label().map(str::to_owned))
+		.collect()
+}
+
+/// Presses Kill in the look, which only asks again, on the button itself.
+fn arm_look(p: &mut Pane) {
+	assert_eq!(click(p, "look.kill"), [] as [Value; 0], "the first press only asks again");
+	let kill = p.el("look.kill").expect("Kill drawn");
+	let again = p.app.ui.query_all(".sf-tray-again").expect("selector");
+	assert_eq!(again.len(), 1);
+	assert_eq!(p.app.ui.parent(again[0]), Some(kill));
+	assert!(p.app.ui.rect(again[0]).raw().w > 0.0, "seen where it was pressed");
+	assert!(kill_guard(p).is_none(), "said once");
+	assert_eq!(alerts(p), ["Kill? Press again"]);
+	assert!(
+		p.app
+			.ui
+			.has_class(p.el("tray").expect("tray drawn"), "asks-kill")
+	);
+}
+
+/// Whether nothing asks for a second press any more.
+fn disarmed(p: &Pane) -> bool {
+	p.app
+		.ui
+		.query_all(".sf-tray-again")
+		.expect("selector")
+		.is_empty()
+		&& alerts(p).is_empty()
+		&& !p
+			.app
+			.ui
+			.has_class(p.el("tray").expect("tray drawn"), "asks-kill")
+}
+
+#[test]
+fn kill_in_the_closer_look_takes_a_second_press_in_time() {
+	let mut p = looking();
+	arm_look(&mut p);
+	assert_eq!(click(&mut p, "look.kill"), [look_act("kill", "tray.kill", "a")]);
+	assert!(disarmed(&p));
+	arm_look(&mut p);
+	later(&mut p, tray::KILL_MS);
+	assert!(disarmed(&p));
+	arm_look(&mut p);
+}
+
+#[test]
+fn the_looks_kill_asks_again_inside_the_panel_on_every_tier() {
+	for (px, name) in [(400.0, "tier-full"), (80.0, "tier-row"), (20.0, "tier-dots")] {
+		let mut p = looking();
+		room(&mut p, px);
+		assert_eq!(tier(&p), name);
+		assert!(panel_open(&p), "{name}");
+		later(&mut p, 1000.0);
+		arm_look(&mut p);
+		let ui = &mut p.app.ui;
+		let panel = ui
+			.rect(ui.query_all(".sf-tray-peek").expect("selector")[0])
+			.raw();
+		let again = ui
+			.rect(ui.query_all(".sf-tray-again").expect("selector")[0])
+			.raw();
+		assert!(
+			again.x >= panel.x
+				&& again.y >= panel.y
+				&& again.x + again.w <= panel.x + panel.w
+				&& again.y + again.h <= panel.y + panel.h,
+			"{name}: {again:?} in {panel:?}"
+		);
+		assert_eq!(click(&mut p, "look.kill"), [look_act("kill", "tray.kill", "a")], "{name}");
+	}
+}
+
+#[test]
+fn a_long_name_gives_way_while_the_looks_kill_asks() {
+	let mut p = looking();
+	p.frame(json!([["set", "look.name", {"text": "ReviewTheWholeDiff".repeat(12)}]]));
+	p.sync();
+	let width = |p: &mut Pane, id: &str| {
+		let el = p.el(id).expect("drawn");
+		p.app.ui.rect(el).raw().w
+	};
+	let (name, button) = (width(&mut p, "look.name"), width(&mut p, "look.kill"));
+	arm_look(&mut p);
+	assert!(width(&mut p, "look.kill") > button, "the longer words show whole");
+	assert!(width(&mut p, "look.name") < name, "the name gives way");
+	later(&mut p, tray::KILL_MS);
+	assert!(disarmed(&p));
+	assert_eq!(width(&mut p, "look.name"), name);
+}
+
+/// Presses ⏎ at the focused element without releasing it.
+fn enter_down(p: &mut Pane) {
+	p.app.ui.handle_input(InputEvent::KeyDown {
+		key:      Key::Enter,
+		mods:     Modifiers::default(),
+		repeat:   false,
+		physical: Default::default(),
+	});
+	p.sync();
+}
+
+#[test]
+fn an_enter_released_outside_the_look_leaves_the_next_one_a_press() {
+	// The look goes while the key that sent Kill is still down.
+	let mut p = looking();
+	p.app.ui.focus(p.el("look.kill").expect("Kill drawn"));
+	assert_eq!(key(&mut p, Key::Enter), [] as [Value; 0]);
+	enter_down(&mut p);
+	assert_eq!(events(&mut p), [look_act("kill", "tray.kill", "a")]);
+	p.frame(json!([["del", "look"], ["set", "tray", {"peek": null}]]));
+	p.sync();
+	p.app.ui.handle_input(InputEvent::KeyUp {
+		key:      Key::Enter,
+		mods:     Modifiers::default(),
+		physical: Default::default(),
+	});
+	look(&mut p, "c");
+	events(&mut p);
+	p.app.ui.focus(p.el("look.kill").expect("Kill drawn"));
+	assert_eq!(key(&mut p, Key::Enter), [] as [Value; 0]);
+	assert_eq!(alerts(&p), ["Kill? Press again"], "one press asks");
+	assert_eq!(key(&mut p, Key::Enter), [look_act("kill", "tray.kill", "c")]);
+
+	// Another window gets the release.
+	enter_down(&mut p);
+	assert_eq!(alerts(&p), ["Kill? Press again"]);
+	p.app.ui.handle_input(InputEvent::WindowFocus(false));
+	p.app.ui.handle_input(InputEvent::WindowFocus(true));
+	assert_eq!(key(&mut p, Key::Enter), [look_act("kill", "tray.kill", "c")]);
+}
+
+#[test]
+fn a_held_enter_on_the_looks_kill_is_one_press() {
+	let mut p = looking();
+	let kill = p.el("look.kill").expect("Kill drawn");
+	p.app.ui.focus(kill);
+	for repeat in [false, true, true] {
+		p.app.ui.handle_input(InputEvent::KeyDown {
+			key: Key::Enter,
+			mods: Modifiers::default(),
+			repeat,
+			physical: Default::default(),
+		});
+	}
+	// However many repeats came before the view caught up, and after.
+	p.sync();
+	assert_eq!(events(&mut p), [] as [Value; 0]);
+	p.app.ui.handle_input(InputEvent::KeyDown {
+		key:      Key::Enter,
+		mods:     Modifiers::default(),
+		repeat:   true,
+		physical: Default::default(),
+	});
+	p.sync();
+	assert_eq!(events(&mut p), [] as [Value; 0]);
+	assert_eq!(alerts(&p), ["Kill? Press again"]);
+	p.app.ui.handle_input(InputEvent::KeyUp {
+		key:      Key::Enter,
+		mods:     Modifiers::default(),
+		physical: Default::default(),
+	});
+	assert_eq!(key(&mut p, Key::Enter), [look_act("kill", "tray.kill", "a")]);
+}
+
+#[test]
+fn closing_or_turning_the_look_ends_kills_wait() {
+	// Asked to close, before the program answers.
+	let mut p = looking();
+	arm_look(&mut p);
+	assert!(p.view.close_look(p.now));
+	p.sync();
+	assert_eq!(events(&mut p), [act("tray.peek", "")]);
+	arm_look(&mut p);
+	// Closed by the program, then opened again.
+	p.frame(json!([["del", "look"], ["set", "tray", {"peek": null}]]));
+	p.sync();
+	assert!(disarmed(&p));
+	look(&mut p, "a");
+	arm_look(&mut p);
+	// Turned to another agent, its button the same node.
+	p.frame(json!([
+		["set", "tray", {"peek": "c"}],
+		["set", "look", {"ref": "c"}],
+		["set", "look.kill", {"actions": {"click": "tray.kill=c"}}],
+	]));
+	p.sync();
+	assert!(disarmed(&p));
+	arm_look(&mut p);
+	assert_eq!(click(&mut p, "look.kill"), [look_act("kill", "tray.kill", "c")]);
+	// The agent settled: its Kill is gone.
+	arm_look(&mut p);
+	p.frame(json!([["del", "look.kill"]]));
+	p.sync();
+	assert!(disarmed(&p));
+}
+
+#[test]
+fn the_looks_kill_waits_only_while_the_same_action_is_available() {
+	let mut p = looking();
+	arm_look(&mut p);
+	p.frame(json!([["set", "look.kill", {"disabled": true}]]));
+	p.sync();
+	assert!(disarmed(&p));
+	p.frame(json!([["set", "look.kill", {"disabled": false}]]));
+	p.sync();
+	arm_look(&mut p);
+	p.frame(json!([["set", "look.kill", {
+		"text": "Dismiss", "actions": {"click": "tray.dismiss=a"}
+	}]]));
+	p.sync();
+	assert!(disarmed(&p));
+	assert_eq!(click(&mut p, "look.kill"), [look_act("kill", "tray.dismiss", "a")]);
+
+	let mut p = looking();
+	arm_look(&mut p);
+	p.frame(json!([["move", "look.kill", "main", null]]));
+	p.sync();
+	assert!(disarmed(&p));
+}
+
+#[test]
+fn viewing_another_agent_ends_the_looks_kill() {
+	let mut p = looking();
+	arm_look(&mut p);
+	view(&mut p, "c", &[]);
+	assert!(disarmed(&p));
+	events(&mut p);
+	arm_look(&mut p);
+}
+
+#[test]
+fn the_looks_other_buttons_take_one_press_and_end_kills_wait() {
+	for (key, name, value) in [
+		("open", "tray.open", "a"),
+		("stop", "tray.stop", "a"),
+		("dismiss", "tray.dismiss", "a"),
+		("close", "tray.peek", ""),
+	] {
+		let mut p = looking();
+		arm_look(&mut p);
+		assert_eq!(click(&mut p, &format!("look.{key}")), [look_act(key, name, value)]);
+		assert!(disarmed(&p), "{key}");
+		arm_look(&mut p);
+	}
+}
+
+#[test]
+fn only_the_trays_own_look_guards_a_nested_kill() {
+	let mut p = looking();
+	arm_look(&mut p);
+	// The same action in the transcript, even under the look's role.
+	p.frame(json!([["add", "x", "main", null, {"id": "x", "k": "col", "p": {"role": "omp.tray.peek", "ref": "a"}, "c": [
+		{"id": "x.kill", "k": "button", "p": {"text": "Kill", "actions": {"click": "tray.kill=a"}}},
+	]}]]));
+	p.sync();
+	let sent = json!({"ev": "action", "id": "x.kill", "act": "tray.kill", "value": "a", "sf": "s1"});
+	assert_eq!(click(&mut p, "x.kill"), [sent]);
+	// The card's own Kill still asks over the card.
+	p.view.menu_chosen("tray", None, "tray.kill=c");
+	p.sync();
+	assert_eq!(events(&mut p), [] as [Value; 0]);
+	let guard = kill_guard(&p).expect("guard drawn");
+	assert_eq!(p.app.ui.parent(guard), p.el("c"));
+	assert_eq!(alerts(&p), ["Kill? Press again"]);
 }

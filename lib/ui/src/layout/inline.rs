@@ -292,6 +292,7 @@ impl AnonBox {
 	pub(super) fn refresh_content(&mut self, nodes: &Nodes) {
 		if self.built
 			&& !self.para.writing_mode.is_vertical()
+			&& self.para.direction != text::Direction::Auto
 			&& let [child] = self.children.as_slice()
 			&& nodes[*child].parent == Some(self.holder)
 			&& let NodeKind::Text(value) = &nodes[*child].kind
@@ -314,6 +315,11 @@ impl AnonBox {
 	/// boxes, which every measure takes afresh); else they are dropped.
 	fn build(&mut self, nodes: &Nodes, fonts: &mut text::FontSystem, direction: text::Direction) {
 		let holder = &nodes[self.holder].style.computed;
+		let direction = if holder.is(P::UnicodeBidi, K::Plaintext) {
+			text::Direction::Auto
+		} else {
+			direction
+		};
 		let raise = style::text_baseline_shift(holder, fonts);
 		// The first text item supplies the root strut. A direct label uses
 		// the holder's style and can supply it itself unless its baseline
@@ -355,8 +361,10 @@ impl AnonBox {
 		let mut content = String::new();
 		if direction == text::Direction::Auto {
 			for item in &self.items {
-				if let text::InlineItem::Text { text, .. } = item {
-					content.push_str(text);
+				match item {
+					text::InlineItem::Text { text, .. } => content.push_str(text),
+					text::InlineItem::Edge { bidi: Some(control), .. } => content.push(*control),
+					_ => {},
 				}
 			}
 		}
@@ -410,18 +418,21 @@ impl AnonBox {
 				let p = logical_edges(mode, edges(cs, PADDING, 0.0));
 				let first = self.spans.len() as u32;
 				let start = m.left + b.left + p.left;
-				let start_spacer = start != 0.0;
+				let isolate = cs.is(P::UnicodeBidi, K::Isolate);
+				let start_spacer = start != 0.0 || isolate;
 				if start_spacer {
-					self.push_spacer(start, true, c);
+					let rtl = cs.is(P::Direction, K::Rtl);
+					let control = if rtl { '\u{2067}' } else { '\u{2066}' };
+					self.push_spacer(start, true, c, isolate.then_some(control));
 				}
 				let raise = raise + style::text_baseline_shift(cs, fonts);
 				for &child in &node.children {
 					self.walk(nodes, fonts, child, raise);
 				}
 				let end = m.right + b.right + p.right;
-				let end_spacer = end != 0.0;
+				let end_spacer = end != 0.0 || isolate;
 				if end_spacer {
-					self.push_spacer(end, false, c);
+					self.push_spacer(end, false, c, isolate.then_some('\u{2069}'));
 				}
 				self.elements.push(InlineElement {
 					node: c,
@@ -492,6 +503,7 @@ impl AnonBox {
 			|| old.paragraph.lines.len() != 1
 			|| para.white_space != text::WhiteSpace::NoWrap
 			|| para.align != text::Align::Left
+			|| para.direction == text::Direction::Auto
 			|| para.ellipsis
 			|| para.line_clamp.is_some()
 			|| para.fit.is_some()
@@ -581,12 +593,13 @@ impl AnonBox {
 	}
 
 	/// Appends the start or end edge spacer of inline element `node`; the text
-	/// layout glues it to the adjacent content for line breaking.
-	fn push_spacer(&mut self, width: f32, start: bool, node: NodeId) {
+	/// layout glues it to the adjacent content for line breaking. `bidi` is the
+	/// control an isolate opens or closes with.
+	fn push_spacer(&mut self, width: f32, start: bool, node: NodeId, bidi: Option<char>) {
 		let span = self.spans.len() as u32;
 		self
 			.items
-			.push(text::InlineItem::Edge { width, start, span });
+			.push(text::InlineItem::Edge { width, start, span, bidi });
 		self.spans.push(node);
 	}
 }

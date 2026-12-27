@@ -2,6 +2,9 @@
 //! At the live end, the transcript stays pinned to the dock even in the
 //! frame that rewraps it and while another pane has the keys.
 
+use std::fs;
+
+use serde_json::{Value, json};
 use stencil_harness::{Session, Viewport};
 use stencil_window::Json;
 use tern::view::Tern;
@@ -69,6 +72,67 @@ fn resumed_chat_opens_with_its_reply_and_composer_in_place() {
 	run(&mut session, "motion-at 700");
 	let settled = positions(&mut session);
 	assert_eq!(opened, settled, "the reply and draft start at their final positions");
+}
+
+/// omp sends the latest turns of a saved chat first and the older ones in
+/// batches above them. The reply in view keeps its element: one mounted
+/// anew shows its code uncolored until it is highlighted again.
+#[test]
+fn older_turns_arriving_above_keep_the_reply_in_view_mounted() {
+	let dir = tempfile::tempdir().expect("shots");
+	let reply = |i: usize| {
+		json!({"id": format!("r{i}"), "k": "col", "p": {"role": "omp.assistant"}, "c": [
+			{"id": format!("r{i}/md"), "k": "md", "p": {
+				"text": format!("Reply {i}\n\n```rust\n{}```", "let answer = 42;\n".repeat(12)),
+			}},
+		]})
+	};
+	let frame = |seq: usize, ops: Vec<Value>| {
+		let body = json!({"sf": "s:1", "s": seq, "ops": ops});
+		json!({"t": seq, "dir": "out", "verb": "f", "body": body})
+	};
+	let latest: Vec<_> = (80..100).map(reply).collect();
+	let mut lines = vec![
+		json!({"t": 0, "dir": "out", "verb": "o", "body": {
+			"id": "s:1", "mode": "inline", "title": "omp", "role": "omp.session",
+		}}),
+		frame(1, vec![json!(["add", "main", "s:1", null, {"id": "main", "k": "col", "c": latest}])]),
+	];
+	// Each batch lands above the one before it.
+	for (seq, first) in [(2, 40), (3, 0)] {
+		let before = format!("r{}", first + 40);
+		let batch =
+			(first..first + 40).map(|i| json!(["add", format!("r{i}"), "main", before, reply(i)]));
+		lines.push(frame(seq, batch.collect()));
+	}
+	let recording = dir.path().join("history.jsonl");
+	let lines: Vec<_> = lines.iter().map(Value::to_string).collect();
+	fs::write(&recording, lines.join("\n")).expect("recording");
+	let mut session = Session::<Tern>::new(Vec::new()).expect("a GPU and a boot");
+	let viewport = Viewport { width: 1000.0, height: 700.0, scale: 1.0 };
+	session
+		.open("chat-history", dir.path().to_path_buf(), viewport, false, "")
+		.expect("tern boots");
+	let play = format!("surface-play {:?}", recording.display().to_string());
+	for line in ["ready", &format!("{play} until 1"), "wait 700"] {
+		run(&mut session, line);
+	}
+	let last = |session: &mut Session<Tern>| {
+		let ui = &session.app().ui;
+		let el = *ui
+			.query_all(".sf-main .sf-md")
+			.expect("reply selector")
+			.last()
+			.expect("a reply");
+		(ui.text_content(el).starts_with("Reply 99"), el)
+	};
+	let opened = last(&mut session);
+	assert!(opened.0, "the chat opens at its latest reply");
+	for seq in 1..3 {
+		run(&mut session, &format!("{play} from {seq} until {}", seq + 1));
+		run(&mut session, "wait 100");
+		assert_eq!(last(&mut session), opened, "batch {seq} keeps the reply mounted");
+	}
 }
 
 #[test]

@@ -32,10 +32,10 @@ mod store;
 
 use self::send::What;
 pub(super) use self::{
-	live::{Asks, Event, Post, Seen, Step, Surface, mint},
+	live::{ALERT_LIFE, Asks, Event, Post, Seen, Step, Surface, mint},
 	policy::{Desk, Fact, Looker, Push, Watch, Watched, decide, falls_back, watch},
 	poll::{Heard, Polled, Poller},
-	send::{End, Message, Outcome, Sender, Told},
+	send::{Carried, End, Message, Outcome, Sender, Told},
 	store::{Grant, Store},
 };
 use crate::{
@@ -156,15 +156,17 @@ pub(super) fn message(
 	})
 }
 
-/// `post` as the sender posts it for `grant`'s live surface at `now`: its
-/// state, numbered `seq` and said by host `host` at `at` (Unix seconds),
-/// with its text sealed under the grant's key ([`activity::content`]).
+/// `post`, which carries `calls`, as the sender posts it for `grant`'s live
+/// surface at `now`: its state, numbered `seq` and said by host `host` at
+/// `at` (Unix seconds), with its text sealed under the grant's key
+/// ([`activity::content`]).
 ///
 /// # Errors
 /// When the system gives no random nonce or the text cannot be sealed.
 pub(super) fn surface_message(
 	grant: &Grant,
 	post: &Post,
+	calls: Vec<Carried>,
 	seq: u64,
 	host: &str,
 	at: u64,
@@ -184,6 +186,7 @@ pub(super) fn surface_message(
 			urgent: post.urgent(),
 			stale_s: live::STALE_S,
 			dismiss_s: post.dismiss_s,
+			calls,
 		},
 		expires: now + post.life(),
 	})

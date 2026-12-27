@@ -826,6 +826,17 @@ fn chat_subagent_count(doc: &Document) -> usize {
 	0
 }
 
+/// The step a chat's working row, over its composer, shows
+/// (`omp.working.label`), on one line; `None` without one, or while the row
+/// only says that the agent works (`Working…`).
+#[must_use]
+pub fn working_step(doc: &Document) -> Option<String> {
+	let label = find_node(doc, doc.get("dock")?, &|n| role(n) == "omp.working.label")?;
+	let step = collapse_spaces(&node_text(doc, label));
+	let bare = step.trim_end_matches(['…', '.']);
+	(!bare.is_empty() && !bare.eq_ignore_ascii_case("working")).then_some(step)
+}
+
 fn current_step(records: &stencil_term::status::Records, doc: Option<&Document>) -> String {
 	// 1. Active child OSC 7501 record (most recently updated working child).
 	if let Some(child) = records
@@ -849,15 +860,9 @@ fn current_step(records: &stencil_term::status::Records, doc: Option<&Document>)
 		{
 			return truncate_words(&step, 48);
 		}
-		// 3. Working row label (`omp.working.label`).
-		if let Some(dock) = doc.get("dock")
-			&& let Some(label) = find_node(doc, dock, &|n| role(n) == "omp.working.label")
-		{
-			let text = node_text(doc, label);
-			let cleaned = collapse_spaces(&text);
-			if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case("working") {
-				return truncate_words(&cleaned, 48);
-			}
+		// 3. Working row label.
+		if let Some(step) = working_step(doc) {
+			return truncate_words(&step, 48);
 		}
 	}
 	// 4. Current OSC 7501 status message.

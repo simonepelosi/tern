@@ -238,8 +238,7 @@ impl App {
 			return;
 		}
 		if self.draft.composer.key(key) == KeyResult::Submit {
-			let text = self.draft.composer.take();
-			self.submit(ui, &text, Delivery::Interrupt);
+			self.submit_draft(ui, Delivery::Interrupt);
 		}
 	}
 
@@ -276,10 +275,7 @@ impl App {
 			},
 			Shortcut::CycleMode => self.cycle_mode(),
 			Shortcut::Unqueue => self.unqueue(),
-			Shortcut::FollowUp => {
-				let text = self.draft.composer.take();
-				self.submit(ui, &text, Delivery::FollowUp);
-			},
+			Shortcut::FollowUp => self.submit_draft(ui, Delivery::FollowUp),
 			Shortcut::Quit => self.leave.exit = Some(Exit::Quit(0)),
 			Shortcut::SearchHistory => {
 				let picker = picker::Picker::prompts(self.draft.composer.history());
@@ -423,14 +419,12 @@ impl App {
 			dock::Action::Undo => self.draft.composer.undo(),
 			dock::Action::Send(text) => {
 				if text == self.draft.composer.text {
-					self.draft.composer.take();
+					self.submit_draft(ui, Delivery::Interrupt);
+				} else {
+					self.submit(ui, &text, Delivery::Interrupt);
 				}
-				self.submit(ui, &text, Delivery::Interrupt);
 			},
-			dock::Action::Submit => {
-				let text = self.draft.composer.take();
-				self.submit(ui, &text, Delivery::Interrupt);
-			},
+			dock::Action::Submit => self.submit_draft(ui, Delivery::Interrupt),
 			dock::Action::Stop => self.cancel_turn(ui),
 			dock::Action::Model => self.open_model(),
 			dock::Action::Effort => self.cycle_effort(),

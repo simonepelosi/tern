@@ -42,6 +42,7 @@ use crate::{
 	settings::sqlite::SqliteSettings,
 	view::{
 		Tern,
+		ask::Question,
 		file::{self, DocHandle, SaveState},
 		keymap,
 		pathask::{self, PathAsk, PathKind},
@@ -88,6 +89,8 @@ pub struct Tab {
 	host: NodeId,
 	/// Edited since it was opened, saved or loaded.
 	pub modified: bool,
+	/// The version of [`Tab::doc`] whose loss a close accepted.
+	pub(super) let_go: Option<u64>,
 	/// What its last run returned.
 	pub results: Rc<RefCell<results::Results>>,
 	/// Changes on every result replacement, including equal-shaped `RETURNING`
@@ -241,6 +244,7 @@ fn make(app: &mut Tern, id: u64, title: String, text: &str, cursor: usize) -> Op
 		code,
 		host,
 		modified: false,
+		let_go: None,
 		results: Rc::default(),
 		result_version: 0,
 		message: results::Message::default(),
@@ -729,7 +733,7 @@ pub fn ask_close(app: &mut Tern, id: u64, key: Option<u32>) {
 		super::ask(
 			app,
 			id,
-			MessageBox {
+			Question::safe(MessageBox {
 				kind: MessageKind::Warning,
 				title: Some(tr!("sqlite.execute_tabs.unsaved_sql").into_owned()),
 				message,
@@ -749,7 +753,7 @@ pub fn ask_close(app: &mut Tern, id: u64, key: Option<u32>) {
 				default: 0,
 				cancel: Some(2),
 				checkbox: None,
-			},
+			}),
 			Asked::CloseUnsaved(key),
 		);
 		return;
@@ -2014,6 +2018,59 @@ pub fn reload_answer(app: &mut Tern, id: u64, key: u32, button: usize) {
 #[cfg(test)]
 mod tests {
 	use super::duplicate_title;
+
+	/// Quitting asks again about an SQL file edited after Don't Save, while
+	/// Quit Tern's own question was open.
+	#[test]
+	fn an_sql_file_edited_after_dont_save_is_asked_about_again() {
+		use stencil_window::system::DialogResult;
+
+		use crate::{
+			session::{
+				Session,
+				file::Where,
+				sqlite::{Start, Target},
+			},
+			settings::{ConfirmClose, Settings},
+			view::{Tern, commands::Command},
+		};
+
+		let dir = tempfile::tempdir().unwrap();
+		let settings = Settings { confirm_close: ConfirmClose::Always, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		let id = app
+			.session
+			.new_sqlite(Target::Memory, Start::Open, Where::Beside);
+		app.render();
+		let key = super::make(&mut app, id, String::from("a"), "", 0).unwrap();
+		let x = &mut app
+			.stage
+			.registered_mut::<crate::view::sqlite::SqliteView>(id)
+			.unwrap()
+			.execute;
+		x.current = x.index(key).unwrap();
+		let at = x.current;
+		x.tabs[at].file = Some(dir.path().join("a.sql"));
+		let answer = |app: &mut Tern, button| {
+			let [question] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+				panic!("one question is open");
+			};
+			let result = DialogResult::Message { button, checked: false };
+			stencil_window::system::answer_dialog(app, question, result);
+		};
+
+		super::insert_text(&mut app, id, "SELECT 1;");
+		Command::Quit.run(&mut app);
+		// Don't Save, then the question whether to quit.
+		answer(&mut app, 1);
+		super::insert_text(&mut app, id, "SELECT 2;");
+		answer(&mut app, 0);
+		assert!(!app.quit, "the second statement would be lost");
+		answer(&mut app, 1);
+		assert!(app.quit);
+	}
 
 	#[test]
 	fn same_shape_sql_results_repaint_after_replacement_and_tab_switch() {

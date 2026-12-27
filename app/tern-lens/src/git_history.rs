@@ -71,7 +71,7 @@ enum HistoryState {
 	/// `git stash show [-p]`.
 	StashShow { lines: Vec<String> },
 	/// `git blame <path>`.
-	Blame { rows: Vec<OwnedBlameLine>, valid: bool },
+	Blame { rows: Vec<OwnedBlameLine>, valid: bool, date_gaps: usize },
 	/// `git shortlog`.
 	Shortlog { lines: Vec<String> },
 }
@@ -129,9 +129,9 @@ impl Lens for History {
 					items.push(item);
 				}
 			},
-			HistoryState::Blame { rows, valid } => {
+			HistoryState::Blame { rows, valid, date_gaps } => {
 				if *valid {
-					match BlameLine::parse(&line.text) {
+					match BlameLine::parse(&line.text, *date_gaps) {
 						Some(row) => rows.push(row.into_owned()),
 						None => *valid = false,
 					}
@@ -240,12 +240,12 @@ impl Lens for History {
 				};
 				(!files.is_empty()).then(|| build::col(files))
 			},
-			HistoryState::Blame { rows, valid } => {
+			HistoryState::Blame { rows, valid, date_gaps } => {
 				if *valid {
 					let tail_rows: Option<Vec<OwnedBlameLine>> = self
 						.tail
 						.iter()
-						.map(|l| BlameLine::parse(&l.text).map(BlameLine::into_owned))
+						.map(|l| BlameLine::parse(&l.text, *date_gaps).map(BlameLine::into_owned))
 						.collect();
 					tail_rows.and_then(|tail_rows| blame_rows(rows, &tail_rows, now))
 				} else {
@@ -376,7 +376,14 @@ pub fn open(cmd: &Command<'_>) -> Option<Box<dyn Lens>> {
 			if cmd.flag(&porcelain) || rest.iter().any(|a| a == "-c") {
 				return None;
 			}
-			("git.blame", HistoryState::Blame { rows: Vec::new(), valid: true })
+			let date_gaps = cmd
+				.value(&["--date"])
+				.and_then(|s| {
+					s.strip_prefix("format:")
+						.or_else(|| s.strip_prefix("format-local:"))
+				})
+				.map_or(0, |fmt| fmt.split_whitespace().count().saturating_sub(1));
+			("git.blame", HistoryState::Blame { rows: Vec::new(), valid: true, date_gaps })
 		},
 		"shortlog" => {
 			if has_format(cmd) {
@@ -869,7 +876,7 @@ impl LogView<'_> {
 			.iter()
 			.enumerate()
 			.map(move |(i, entry)| match updated {
-				Some((at, _)) if *at == i => entry,
+				Some((at, u)) if *at == i => u,
 				_ => entry,
 			});
 		let extra = self.overlay.into_iter().flat_map(|o| o.extra.iter());
@@ -1426,9 +1433,123 @@ struct BlameLine<'a> {
 	code:     &'a str,
 }
 
+fn all_digits(b: &[u8]) -> bool {
+	!b.is_empty() && b.iter().all(u8::is_ascii_digit)
+}
+
+fn is_tz(b: &[u8]) -> bool {
+	b == b"Z"
+		|| (b.len() == 5 && matches!(b[0], b'+' | b'-') && all_digits(&b[1..]))
+		|| (b.len() == 6
+			&& matches!(b[0], b'+' | b'-')
+			&& all_digits(&b[1..3])
+			&& b[3] == b':'
+			&& all_digits(&b[4..6]))
+}
+
+fn is_clock(b: &[u8]) -> bool {
+	b.len() == 8
+		&& b[2] == b':'
+		&& b[5] == b':'
+		&& all_digits(&b[..2])
+		&& all_digits(&b[3..5])
+		&& all_digits(&b[6..8])
+}
+
+/// `Thu Dec 24 16:51:31 2026` with optional zone (`--date=default` / `local`).
+fn is_ctime(s: &str) -> bool {
+	let mut it = s.split(' ');
+	let (Some(wd), Some(mon), Some(day), Some(cl), Some(year), z) =
+		(it.next(), it.next(), it.next(), it.next(), it.next(), it.next())
+	else {
+		return false;
+	};
+	if it.next().is_some()
+		|| wd.len() != 3
+		|| !wd.bytes().all(|b| b.is_ascii_alphabetic())
+		|| mon.len() != 3
+		|| !mon.bytes().all(|b| b.is_ascii_alphabetic())
+		|| !(1..=2).contains(&day.len())
+		|| !all_digits(day.as_bytes())
+		|| !is_clock(cl.as_bytes())
+		|| year.len() != 4
+		|| !all_digits(year.as_bytes())
+	{
+		return false;
+	}
+	z.is_none_or(|z| is_tz(z.as_bytes()))
+}
+
+/// A whole git blame date field (`--date=` iso/default including `YYYY/MM/DD`,
+/// short, raw, unix, ctime, relative including multi-unit `1 year, 2 months
+/// ago`, or rfc).
+fn is_blame_date(s: &str) -> bool {
+	let b = s.as_bytes();
+	let iso_day = b.len() >= 10
+		&& b[4] == b[7]
+		&& matches!(b[4], b'-' | b'/')
+		&& all_digits(&b[..4])
+		&& all_digits(&b[5..7])
+		&& all_digits(&b[8..10]);
+	if iso_day {
+		if b.len() == 10 {
+			return true;
+		}
+		if b[10] == b' ' {
+			let rest = &b[11..];
+			return is_clock(rest)
+				|| (rest.len() == 14 && is_clock(&rest[..8]) && rest[8] == b' ' && is_tz(&rest[9..]));
+		}
+		if b[10] == b'T' {
+			let rest = &b[11..];
+			return is_clock(rest) || (rest.len() > 8 && is_clock(&rest[..8]) && is_tz(&rest[8..]));
+		}
+		return false;
+	}
+	if let Some(rel) = s.strip_suffix(" ago") {
+		return rel.split(", ").all(|part| {
+			part.split_once(' ').is_some_and(|(n, unit)| {
+				all_digits(n.as_bytes())
+					&& !unit.is_empty()
+					&& unit.bytes().all(|b| b.is_ascii_alphabetic())
+			})
+		});
+	}
+	if is_ctime(s) || all_digits(b) {
+		return true;
+	}
+	if let Some((n, z)) = s.split_once(' ')
+		&& all_digits(n.as_bytes())
+		&& is_tz(z.as_bytes())
+	{
+		return true;
+	}
+	// `--date=rfc`: `Thu, 24 Dec 2026 15:27:07 +0800`.
+	if let Some((day_name, rest)) = s.split_once(", ")
+		&& day_name.len() == 3
+		&& day_name.bytes().all(|b| b.is_ascii_alphabetic())
+	{
+		let mut it = rest.split(' ');
+		if let (Some(d), Some(m), Some(y), Some(cl), Some(z)) =
+			(it.next(), it.next(), it.next(), it.next(), it.next())
+		{
+			return it.next().is_none()
+				&& (1..=2).contains(&d.len())
+				&& all_digits(d.as_bytes())
+				&& m.len() == 3
+				&& m.bytes().all(|b| b.is_ascii_alphabetic())
+				&& y.len() == 4
+				&& all_digits(y.as_bytes())
+				&& is_clock(cl.as_bytes())
+				&& is_tz(z.as_bytes());
+		}
+	}
+	false
+}
+
 impl<'a> BlameLine<'a> {
 	/// Reads a blame line, or `None` when `text` isn't one.
-	fn parse(text: &'a str) -> Option<Self> {
+	fn parse(text: &'a str, date_gaps: usize) -> Option<Self> {
 		let (sha, rest) = text.split_once(' ')?;
 		let (boundary, sha) = sha.strip_prefix('^').map_or((false, sha), |s| (true, s));
 		if !is_sha(sha) {
@@ -1445,9 +1566,23 @@ impl<'a> BlameLine<'a> {
 			}
 			from = close + 1;
 		};
+		// The longest built-in dates (ctime and RFC) span six words. Look
+		// for the longest match there, never inside a custom format's last
+		// words: the year in `%d %b %Y` is not a Unix timestamp.
 		let (author, date) = meta
-			.match_indices(' ')
-			.find(|(i, _)| meta[i + 1..].starts_with(|c: char| c.is_ascii_digit()))
+			.rmatch_indices(' ')
+			.filter(|(i, _)| !meta[i + 1..].starts_with(' '))
+			.take(6)
+			.skip(date_gaps)
+			.filter(|(i, _)| is_blame_date(&meta[i + 1..]))
+			.last()
+			// Custom `--date=format:` / `--date=human` shapes outside `is_blame_date`
+			// keep the previous first-space-before-a-digit boundary.
+			.or_else(|| {
+				meta
+					.match_indices(' ')
+					.find(|(i, _)| meta[i + 1..].starts_with(|c: char| c.is_ascii_digit()))
+			})
 			.map_or((meta, ""), |(i, _)| (meta[..i].trim_end(), &meta[i + 1..]));
 		Some(Self {
 			sha,
@@ -1680,6 +1815,7 @@ fn epoch(date: &str) -> Option<i64> {
 		{
 			(year, month, day) = (digits(y), digits(m), digits(d));
 		} else if word.starts_with(|c: char| c.is_ascii_digit()) && word.contains(':') {
+			let word = word.strip_suffix('Z').unwrap_or(word);
 			let split = word.find(['+', '-']).unwrap_or(word.len());
 			let mut hms = word[..split].split(':').map(digits);
 			clock = hms.next()?? * 3_600
@@ -2255,19 +2391,18 @@ mod tests {
 
 	#[test]
 	fn blame_reads_boundaries_emails_relative_dates_and_parens_in_code() {
-		let line =
-			BlameLine::parse("^a2cbd77 (<me@can.ac> 2026-09-28 07:48:33 +0200 12) fn main() { (1) }")
-				.expect("blame");
+		let text = "^a2cbd77 (<me@can.ac> 2026-09-28 07:48:33 +0200 12) fn main() { (1) }";
+		let line = BlameLine::parse(text, 0).expect("blame");
 		assert!(line.boundary);
 		assert_eq!(
 			(line.sha, line.author, line.line, line.code),
 			("a2cbd77", "<me@can.ac>", 12, "fn main() { (1) }")
 		);
 		let relative =
-			BlameLine::parse("a2cbd77f4 native/Cargo.toml (can1357 2 days ago             2) x")
+			BlameLine::parse("a2cbd77f4 native/Cargo.toml (can1357 2 days ago             2) x", 0)
 				.expect("blame");
 		assert_eq!((relative.author, relative.date, relative.line), ("can1357", "2 days ago", 2));
-		assert!(BlameLine::parse("a2cbd77f4 native/Cargo.toml 1) [workspace]").is_none());
+		assert!(BlameLine::parse("a2cbd77f4 native/Cargo.toml 1) [workspace]", 0).is_none());
 		let failed = lens("git blame Cargo.toml").expect("recognized");
 		assert!(testing::view(failed, "fatal: no such path 'x' in HEAD\n", 128).is_none());
 	}
@@ -2364,6 +2499,260 @@ mod tests {
 		h.tail(vec![lines[1].clone()]);
 		assert!(!h.dirty());
 	}
+
+	#[test]
+	fn live_log_view_substitutes_tail_continuation() {
+		let commit1 = "commit 2222222222222222222222222222222222222222\nAuthor: A <a@b.c>\nDate:   \
+		               Mon Dec 21 10:00:00 2026 +0000\n\n    first subject\n\n";
+		let header2 = "commit 1111111111111111111111111111111111111111\nAuthor: B <b@b.c>\nDate:   \
+		               Mon Dec 21 11:00:00 2026 +0000\n\n    second subject\n";
+		// Each case's tail continues the last committed commit (its next
+		// `--name-status` file line, or a body paragraph after a blank line).
+		let cases = [
+			(
+				"git log --name-status",
+				format!("{commit1}{header2}\n"),
+				"M\tfirst_tail.rs\n",
+				"first_tail.rs",
+				"M\tsecond_tail.rs\n",
+				"second_tail.rs",
+			),
+			(
+				"git log",
+				format!("{commit1}{header2}"),
+				"\n    tail-only body paragraph\n",
+				"tail-only body paragraph",
+				"\n    replacement tail paragraph\n",
+				"replacement tail paragraph",
+			),
+		];
+		for (cmd, committed_raw, tail_raw, tail_marker, tail2_raw, tail2_marker) in cases {
+			let committed_lines = testing::lines(&committed_raw);
+			let tail_lines = testing::lines(tail_raw);
+			let all_raw = format!("{committed_raw}{tail_raw}");
+			let mut all_lines = committed_lines.clone();
+			all_lines.extend(tail_lines.iter().cloned());
+			assert_eq!(testing::lines(&all_raw), all_lines);
+			let batch = testing::view(lens(cmd).expect("recognized"), &all_raw, 0).expect("batch");
+
+			let mut l = lens(cmd).expect("recognized");
+			for line in &committed_lines {
+				l.line(line);
+			}
+			l.tail(tail_lines.clone());
+			assert!(l.dirty());
+			let live = l.view().expect("live view");
+			assert!(live.to_string().contains(tail_marker), "{cmd}: {live}");
+			assert_eq!(live, batch, "{cmd}: live view must match batch with tail");
+
+			// Replacing `tail` must refresh the cached live view.
+			let tail2_lines = testing::lines(tail2_raw);
+			l.tail(tail2_lines);
+			assert!(l.dirty());
+			let live2 = l.view().expect("live view after tail replacement");
+			assert!(live2.to_string().contains(tail2_marker), "{cmd}: {live2}");
+			assert!(!live2.to_string().contains(tail_marker), "{cmd}: old tail still present");
+			let batch2 = testing::view(
+				lens(cmd).expect("recognized"),
+				&format!("{committed_raw}{tail2_raw}"),
+				0,
+			)
+			.expect("batch2");
+			assert_eq!(live2, batch2, "{cmd}: replaced tail must match batch");
+
+			// Once those lines arrive via `line` and `tail` clears, nothing
+			// from the tail is duplicated.
+			for line in &tail_lines {
+				l.line(line);
+			}
+			l.tail(Vec::new());
+			assert_eq!(l.view(), Some(batch.clone()), "{cmd}: after committing tail lines");
+			l.finish(0);
+			assert_eq!(l.view(), Some(batch), "{cmd}: after finish");
+		}
+	}
+
+	#[test]
+	fn blame_numeric_author_parse_keeps_date() {
+		let cases = [
+			(
+				"510ab76 src/old name.txt (Studio 54 Films 2026-12-24 15:27:07 +0800 1) line1",
+				"Studio 54 Films",
+				"2026-12-24 15:27:07 +0800",
+				1,
+			),
+			(
+				"510ab76 src/old name.txt (Studio 54 Films 1 second ago           1) line1",
+				"Studio 54 Films",
+				"1 second ago",
+				1,
+			),
+			(
+				"510ab76 src/old name.txt (Studio 54 Films 3 months ago           2) line2",
+				"Studio 54 Films",
+				"3 months ago",
+				2,
+			),
+			(
+				"510ab76 src/old name.txt (Studio 54 Films 1766544427 3) line3",
+				"Studio 54 Films",
+				"1766544427",
+				3,
+			),
+			("510ab76 src/old name.txt (<a@b> 2 days ago 4) four", "<a@b>", "2 days ago", 4),
+			(
+				"510ab76 src/old name.txt (can1357 2026-09-28 07:48:33 +0200 5) five",
+				"can1357",
+				"2026-09-28 07:48:33 +0200",
+				5,
+			),
+			(
+				"4e54660 src/a.txt (Studio 54 Films 2026-12-24T07:27:07Z 1) x",
+				"Studio 54 Films",
+				"2026-12-24T07:27:07Z",
+				1,
+			),
+		];
+		for (text, author, date, number) in cases {
+			let line = BlameLine::parse(text, 0).expect("blame line");
+			assert_eq!((line.author, line.date, line.line), (author, date, number), "{text}");
+		}
+		assert!(epoch("2026-12-24 15:27:07 +0800").is_some());
+		let z_epoch = epoch("2026-12-24T07:27:07Z");
+		assert!(z_epoch.is_some());
+		assert_eq!(z_epoch, epoch("2026-12-24T07:27:07+0000"));
+	}
+
+	#[test]
+	fn blame_numeric_author_view_keeps_full_name() {
+		let blame = "510ab7600123456789abcdef0123456789abcdef src/old name.txt (Studio 54 Films \
+		             2026-12-24 15:27:07 +0800 1) line1\n510ab7600123456789abcdef0123456789abcdef \
+		             src/old name.txt (Studio 54 Films 2026-12-24 15:27:07 +0800 2) \
+		             line2\n9f8e7d620123456789abcdef0123456789abcdef src/old name.txt (Studio 54 \
+		             Films 1 second ago           3) line3\n";
+		let node = view("git blame src/old name.txt", blame);
+		let blame_rows = rows(&node);
+		assert_eq!(blame_rows.len(), 3);
+		assert!(
+			cell(&blame_rows[0], "commit").contains("Studio 54 Films"),
+			"{}",
+			cell(&blame_rows[0], "commit")
+		);
+		let age = cell(&blame_rows[0], "age");
+		assert!(!age.is_empty() && !age.contains("Films") && !age.contains("2026-12-24"), "{age}");
+		assert!(cell(&blame_rows[1], "commit").is_empty());
+		assert_eq!(cell(&blame_rows[2], "commit"), "9f8e7d62 Studio 54 Films");
+		assert_eq!(cell(&blame_rows[2], "age"), "1 second ago");
+
+		let z_blame = "510ab7600123456789abcdef0123456789abcdef src/a.txt (Studio 54 Films \
+		               2026-12-24T07:27:07Z 1) x\n";
+		let node = view("git blame --date=iso-strict src/a.txt", z_blame);
+		let rows = rows(&node);
+		assert_eq!(rows.len(), 1);
+		assert!(cell(&rows[0], "commit").contains("Studio 54 Films"), "{}", cell(&rows[0], "commit"));
+		let age = cell(&rows[0], "age");
+		assert!(!age.is_empty() && !age.contains("Films"), "{age}");
+		assert_ne!(age, "2026-12-24T07:27:07Z", "Z date should parse to an epoch age");
+	}
+
+	#[test]
+	fn blame_multiline_and_raw_dates_keep_full_author() {
+		let cases = [
+			(
+				"510ab76 src/old name.txt (Alice 1 year, 2 months ago 1) line1",
+				"Alice",
+				"1 year, 2 months ago",
+				1,
+			),
+			(
+				"510ab76 src/old name.txt (Studio 54 Films 1 year, 2 months ago 2) x",
+				"Studio 54 Films",
+				"1 year, 2 months ago",
+				2,
+			),
+			("510ab76 src/old name.txt (Alice 1760925600 +0800 3) x", "Alice", "1760925600 +0800", 3),
+			(
+				"510ab76 src/old name.txt (Studio 54 Films 1760925600 +0800 4) x",
+				"Studio 54 Films",
+				"1760925600 +0800",
+				4,
+			),
+			("510ab76 src/old name.txt (Alice 2026-12-24 5) x", "Alice", "2026-12-24", 5),
+			(
+				"510ab76 src/old name.txt (Alice 2026-12-24T15:27:07+08:00 6) x",
+				"Alice",
+				"2026-12-24T15:27:07+08:00",
+				6,
+			),
+			(
+				"510ab76 src/old name.txt (Alice Thu, 24 Dec 2026 15:27:07 +0800 7) x",
+				"Alice",
+				"Thu, 24 Dec 2026 15:27:07 +0800",
+				7,
+			),
+		];
+		for (text, author, date, number) in cases {
+			let line = BlameLine::parse(text, 0).expect("blame line");
+			assert_eq!((line.author, line.date, line.line), (author, date, number), "{text}");
+		}
+
+		let blame = "510ab7600123456789abcdef0123456789abcdef src/old name.txt (Alice 1 year, 2 \
+		             months ago 1) line1\n";
+		let node = view("git blame src/old name.txt", blame);
+		let rows = rows(&node);
+		assert_eq!(rows.len(), 1);
+		let commit = cell(&rows[0], "commit");
+		assert!(commit.ends_with(" Alice"), "{commit}");
+		assert_eq!(cell(&rows[0], "age"), "1 year, 2 months ago");
+	}
+
+	#[test]
+	fn blame_slash_ctime_and_custom_dates_keep_author_and_date() {
+		let cases = [
+			("c84588c src/a.txt (Alice 2026/12/24 1) x", "Alice", "2026/12/24", 1),
+			("c84588c src/a.txt (Studio 54 Films 2026/12/24 2) x", "Studio 54 Films", "2026/12/24", 2),
+			("4e54660 src/a.txt (Alice 24.12.2026 4) line", "Alice", "24.12.2026", 4),
+			(
+				"4e54660 src/a.txt (Studio 54 Films Thu Dec 24 16:51:31 2026 +0800 5) x",
+				"Studio 54 Films",
+				"Thu Dec 24 16:51:31 2026 +0800",
+				5,
+			),
+			(
+				"4e54660 src/a.txt (Alice Thu Dec 24 16:51:31 2026 6) x",
+				"Alice",
+				"Thu Dec 24 16:51:31 2026",
+				6,
+			),
+		];
+		for (text, author, date, number) in cases {
+			let line = BlameLine::parse(text, 0).expect("blame line");
+			assert_eq!((line.author, line.date, line.line), (author, date, number), "{text}");
+		}
+
+		let blame = "c84588c0123456789abcdef0123456789abcdef src/a.txt (Alice 2026/12/24 1) line 0\n";
+		let node = view("git blame --date=format:%Y/%m/%d src/a.txt", blame);
+		let rows = rows(&node);
+		assert_eq!(rows.len(), 1);
+		let commit = cell(&rows[0], "commit");
+		assert!(commit.ends_with(" Alice"), "{commit}");
+		assert_eq!(cell(&rows[0], "age"), "2026/12/24");
+	}
+
+	#[test]
+	fn blame_keeps_a_custom_dates_numeric_suffix_in_the_age_column() {
+		let cmd = "git blame --date='format:%Y %m %d' src/a.txt";
+		let output = "c84588c (Alice 2026 12 24 1) x\n";
+		let node = view(cmd, output);
+		let row = &rows(&node)[0];
+		assert_eq!(cell(row, "commit"), "c84588c Alice");
+		assert_eq!(cell(row, "age"), "2026 12 24");
+
+		let mut live = lens(cmd).expect("recognized");
+		live.tail(testing::lines(output));
+		assert_eq!(live.view(), Some(node));
+	}
+
 	#[test]
 	fn age_tones_follow_recency() {
 		assert_eq!(age_tone(86_400), "accent");

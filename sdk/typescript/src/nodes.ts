@@ -203,7 +203,8 @@ function isHandler<E>(value: unknown): value is Handler<E> {
 /** A map of handlers by action name, or undefined when `value` isn't one. */
 function handlerMap(value: unknown): Record<string, Handler<ActionEvent>> | undefined {
    if (typeof value !== 'object' || value === null) return undefined;
-   const out: Record<string, Handler<ActionEvent>> = {};
+   // No prototype: the wire's action names are looked up in it.
+   const out: Record<string, Handler<ActionEvent>> = Object.create(null);
    for (const name in value) {
       const fn: unknown = Reflect.get(value, name);
       if (isHandler<ActionEvent>(fn)) out[name] = fn;
@@ -380,7 +381,11 @@ export function createNode(
             continue;
          }
          if (takeHandler(handlers, key, value)) continue;
-         if ((value instanceof Node || value instanceof Span) && SLOTS[kind]?.includes(key)) {
+         if (
+            (value instanceof Node || value instanceof Span) &&
+            Object.hasOwn(SLOTS, kind) &&
+            SLOTS[kind]?.includes(key)
+         ) {
             if (value instanceof Span) {
                slotted.push(new Node('text', { spans: [toJson(value) ?? null], key }));
             } else {
@@ -395,11 +400,11 @@ export function createNode(
    }
    const parts = flatten([fromProps, children]);
    let nodes: Node[] = [];
-   if (SPAN_TEXT[kind] || PLAIN_TEXT[kind]) {
+   if (SPAN_TEXT[kind] === true || PLAIN_TEXT[kind] === true) {
       const run: (string | Span)[] = [];
       for (const part of parts) {
          if (part instanceof Node && kind === 'seg') nodes.push(part);
-         else if (part instanceof Node || (part instanceof Span && PLAIN_TEXT[kind])) {
+         else if (part instanceof Node || (part instanceof Span && PLAIN_TEXT[kind] === true)) {
             throw new TypeError(`${kind} takes text children, got ${describe(part)}`);
          } else run.push(part);
       }

@@ -68,7 +68,7 @@ enum Msg {
 		agents:     Vec<Agent>,
 		/// Whether omp is installed.
 		omp:        bool,
-		/// The `PATH` agents were detected under.
+		/// The search path used for this detection.
 		path:       OsString,
 	},
 	/// A job started a step.
@@ -103,7 +103,7 @@ pub struct Agents {
 	list:       Vec<Agent>,
 	/// Whether omp is installed.
 	omp:        bool,
-	/// The `PATH` agents were detected under, once known.
+	/// The detected path for installs. Refreshes check the login cache anew.
 	path:       Option<OsString>,
 	/// Installs and removals, running or failed.
 	jobs:       Vec<Job>,
@@ -144,12 +144,12 @@ impl Agents {
 		let wake = self.wake.clone();
 		self.generation += 1;
 		let generation = self.generation;
+		let wait_for_path = self.path.is_none();
 		let custom: Vec<Custom> = settings.custom.iter().map(Custom::from).collect();
-		let path = self.path.clone();
 		let tx = self.tx.clone();
 		let spawned =
 			stencil_thread::Builder::new("acp-agents", stencil_thread::Qos::User).spawn(move || {
-				let path = path.unwrap_or_else(login_path);
+				let path = login_path(wait_for_path);
 				let (agents, omp) = detect(&path, &custom);
 				if tx
 					.send(Msg::Detected { generation, agents, omp, path })
@@ -179,11 +179,15 @@ impl Agents {
 		while let Ok(msg) = self.rx.try_recv() {
 			match msg {
 				Msg::Detected { generation, agents, omp, path } => {
-					self.path = Some(path);
 					if generation == self.generation {
 						changed |= self.list != agents || self.omp != omp;
 						self.list = agents;
 						self.omp = omp;
+						self.path = Some(path);
+					} else {
+						// A superseded detection also finished the initial wait,
+						// but must not replace a newer list's install path.
+						self.path.get_or_insert(path);
 					}
 				},
 				Msg::Step { id, step } => {
@@ -308,24 +312,20 @@ impl Agents {
 	}
 }
 
-/// The login shell's `PATH`, waited for up to [`PATH_WAIT`], else the
-/// process's ([`with_fallback`]).
-fn login_path() -> OsString {
-	#[cfg(unix)]
-	{
-		stencil_login::env::warm();
-		let deadline = Instant::now() + PATH_WAIT;
-		loop {
-			if let Some(path) = stencil_login::env::shell_path() {
-				return path.into();
-			}
-			if Instant::now() >= deadline {
-				break;
-			}
-			thread::sleep(PATH_POLL);
+/// Wait up to [`PATH_WAIT`] until a detection has finished. Later
+/// refreshes check the login cache without waiting for its retry.
+#[cfg(unix)]
+fn login_path(wait_for_path: bool) -> OsString {
+	let deadline = Instant::now() + PATH_WAIT;
+	loop {
+		if let Some(path) = stencil_login::env::shell_path() {
+			return path.into();
 		}
+		if !wait_for_path || Instant::now() >= deadline {
+			return with_fallback(std::env::var_os("PATH").unwrap_or_default());
+		}
+		thread::sleep(PATH_POLL);
 	}
-	with_fallback(std::env::var_os("PATH").unwrap_or_default())
 }
 
 /// `process` followed by the directories of the `PATH` a program gets until
@@ -344,10 +344,10 @@ fn with_fallback(process: OsString) -> OsString {
 	std::env::join_paths(dirs).unwrap_or(process)
 }
 
-/// `process` as is: there is no login shell to fall back from.
+/// There is no login shell to fall back from.
 #[cfg(not(unix))]
-const fn with_fallback(process: OsString) -> OsString {
-	process
+fn login_path(_wait_for_path: bool) -> OsString {
+	std::env::var_os("PATH").unwrap_or_default()
 }
 
 /// Every agent under `path` (loading the cached registry, fetched again
@@ -376,4 +376,90 @@ fn detect(path: &OsString, custom: &[Custom]) -> (Vec<Agent>, bool) {
 		custom,
 	});
 	(agents, omp)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn refresh_uses_a_late_login_path() {
+	use std::{
+		fs,
+		os::unix::fs::{PermissionsExt as _, symlink},
+		path::PathBuf,
+		process::Command,
+	};
+
+	// The login environment is shared for the lifetime of a process.
+	const CHILD: &str = "TERN_TEST_AGENT_HOME";
+	let Some(root) = std::env::var_os(CHILD) else {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		let shell = root.join("shell");
+		fs::write(
+			&shell,
+			r#"#!/bin/sh
+while [ ! -f "${0%/*}/ready" ]; do /bin/sleep 0.05; done
+export PATH="${0%/*}:/bin:/usr/bin"
+exec /bin/sh -c "$4"
+"#,
+		)
+		.unwrap();
+		fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+		symlink("/bin/sh", root.join("copilot")).unwrap();
+		let status = Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", "agents::refresh_uses_a_late_login_path"])
+			.env_clear()
+			.env(CHILD, root)
+			.env("HOME", root)
+			.env("SHELL", shell)
+			.env("PATH", "/bin:/usr/bin")
+			.status()
+			.unwrap();
+		assert!(status.success() && root.join("ready").exists());
+		return;
+	};
+	let root = PathBuf::from(root);
+	let cache = Dirs::current().unwrap().cache;
+	fs::create_dir_all(&cache).unwrap();
+	fs::write(cache.join("registry.json"), r#"{"agents":[]}"#).unwrap();
+	let copilot = root.join("copilot");
+	let found = |agents: &Agents| {
+		agents
+			.list()
+			.iter()
+			.any(|a| a.cli_path.as_ref() == Some(&copilot))
+	};
+	let mut agents = Agents::default();
+	let (tx, rx) = flume::unbounded();
+	let settings = AgentSettings::default();
+	agents.start(Wake::Channel(tx), &settings);
+	rx.recv_timeout(Duration::from_secs(15))
+		.expect("initial detection");
+	agents.poll();
+	assert!(!found(&agents));
+
+	// A new window opens while the login retry is still blocked. Refresh
+	// before its first detection finishes: both reads should wait for it.
+	let mut opening = Agents::default();
+	let (wake, detected) = flume::unbounded();
+	opening.start(Wake::Channel(wake), &settings);
+	opening.refresh(&settings);
+	let early = detected.recv_timeout(Duration::from_secs(1)).is_ok();
+	fs::write(root.join("ready"), "").unwrap();
+	for _ in usize::from(early)..2 {
+		detected
+			.recv_timeout(Duration::from_secs(15))
+			.expect("opening detection");
+	}
+	opening.poll();
+	assert!(found(&opening), "an overlapping refresh lost Copilot from the login PATH");
+	let deadline = Instant::now() + Duration::from_secs(15);
+	while stencil_login::env::shell_path().is_none() {
+		assert!(Instant::now() < deadline, "login shell retry");
+		thread::sleep(PATH_POLL);
+	}
+	agents.refresh(&settings);
+	rx.recv_timeout(Duration::from_secs(15))
+		.expect("refreshed detection");
+	agents.poll();
+	assert!(found(&agents), "Copilot is available on the login shell's PATH");
 }

@@ -6,6 +6,13 @@ use std::{
 	time::{Duration, Instant},
 };
 
+#[cfg(all(desktop, unix))]
+use stencil_math::Vec2;
+#[cfg(all(desktop, unix))]
+use stencil_platform::Event;
+#[cfg(all(desktop, unix))]
+use stencil_ui::{Key, Modifiers, Pointer, PointerButton};
+
 use super::{
 	paths::{file_url_text, fold_posix, linked_path},
 	*,
@@ -1415,6 +1422,32 @@ fn a_save_over_an_outside_change_reports_changed() {
 	assert_eq!(std::fs::read_to_string(&file.path).expect("read"), "mine\nx\n");
 }
 
+/// A second save can report a newer outside edit before the first question
+/// is answered. Overwrite in the first must not authorize the newer edit.
+#[test]
+fn an_overwrite_answer_only_covers_the_disk_change_it_reported() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	let file = file_in(dir.path(), "note.md", "original\n");
+	let shown = open(&mut app, Open::new(file.clone(), Where::Beside)).expect("a file block");
+	let h = open_document(&mut app, shown, &file, false);
+	until(&mut app, "the load", |app| loaded(app, h));
+	replace_document(&mut app, h, "mine\n");
+	until(&mut app, "the edit", |app| loses_text(app, shown));
+
+	for outside in ["theirs\n", "a later edit\n"] {
+		std::fs::write(&file.path, outside).expect("outside write");
+		save_block(&mut app, shown).expect("a document");
+		until(&mut app, "the save's answer", |app| !saving(app));
+	}
+	let first = app.system.dialogs().next().expect("an overwrite question");
+	let overwrite = DialogResult::Message { button: 0, checked: false };
+	stencil_window::system::answer_dialog(&mut app, first, overwrite);
+	until(&mut app, "the overwrite's answer", |app| !saving(app));
+	assert_eq!(std::fs::read_to_string(&file.path).expect("read"), "a later edit\n");
+}
+
 /// Another window's save reaches a handle as a disk change.
 #[test]
 fn another_windows_save_moves_the_disk_sequence() {
@@ -1559,6 +1592,125 @@ fn closing_a_tab_writes_each_unsaved_file_before_it_closes() {
 	}
 }
 
+/// Closing an unsaved block again while it asks opens no second question;
+/// another block has its own, though its file has the same name. Once
+/// cancelled, closing asks again, and closing the tab instead takes over
+/// the question: its answer closes the tab.
+#[test]
+fn closing_an_unsaved_block_again_keeps_its_one_question() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	app.session.settings.confirm_close = crate::settings::ConfirmClose::Never;
+	let mut blocks = Vec::new();
+	for folder in ["a", "b"] {
+		std::fs::create_dir(dir.path().join(folder)).expect("a folder");
+		app.session.new_tab();
+		let file = file_in(&dir.path().join(folder), "same.md", "text\n");
+		let shown = open(&mut app, Open::new(file.clone(), Where::Beside)).expect("a file block");
+		let h = open_document(&mut app, shown, &file, false);
+		until(&mut app, "the load", |app| loaded(app, h));
+		replace_document(&mut app, h, "edited\n");
+		blocks.push((shown, app.session.tab().map(|t| t.id).expect("the new tab")));
+	}
+	let [(a, tab_a), (b, _)] = blocks[..] else {
+		panic!("two blocks");
+	};
+	until(&mut app, "the edits", |app| loses_text(app, a) && loses_text(app, b));
+	let dialogs = |app: &Tern| app.system.dialogs().collect::<Vec<_>>();
+	let press = |app: &mut Tern, id, button| {
+		stencil_window::system::answer_dialog(app, id, DialogResult::Message {
+			button,
+			checked: false,
+		});
+	};
+
+	for _ in 0..3 {
+		assert_eq!(guard::close(&mut app, guard::Target::Pane(a)), guard::Closing::Asking);
+	}
+	let [first] = dialogs(&app)[..] else {
+		panic!("one question for three requests");
+	};
+	for _ in 0..2 {
+		assert_eq!(guard::close(&mut app, guard::Target::Pane(b)), guard::Closing::Asking);
+	}
+	let [_, other] = dialogs(&app)[..] else {
+		panic!("the other block asks on its own");
+	};
+
+	press(&mut app, first, 2);
+	assert_eq!(dialogs(&app), [other], "Cancel answers the first alone");
+	assert!(app.session.pane(a).is_some(), "Cancel keeps the block");
+
+	assert_eq!(guard::close(&mut app, guard::Target::Pane(a)), guard::Closing::Asking);
+	assert_eq!(guard::close(&mut app, guard::Target::Tab(tab_a)), guard::Closing::Asking);
+	let [_, again] = dialogs(&app)[..] else {
+		panic!("closing asks again, once for the block and its tab");
+	};
+	press(&mut app, again, 1);
+	assert!(app.session.tabs.iter().all(|t| t.id != tab_a), "the tab closes");
+	assert!(app.session.pane(b).is_some(), "the other block still waits");
+	press(&mut app, other, 1);
+	assert!(app.session.pane(b).is_none());
+	assert!(app.files.asking.is_empty(), "nothing is asked any more");
+}
+
+/// The close question where Tern draws it: closing again leaves the one on
+/// screen, Esc takes it away so that closing asks afresh, and ⏎ saves, on a
+/// button that isn't red.
+#[test]
+fn a_drawn_close_question_opens_once_and_again_after_esc() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	app.session.settings.confirm_close = crate::settings::ConfirmClose::Never;
+	let file = file_in(dir.path(), "note.md", "text\n");
+	let shown = open(&mut app, Open::new(file.clone(), Where::Beside)).expect("a file block");
+	let h = open_document(&mut app, shown, &file, false);
+	until(&mut app, "the load", |app| loaded(app, h));
+	replace_document(&mut app, h, "edited\n");
+	until(&mut app, "the edit", |app| loses_text(app, shown));
+	let drawn = |app: &Tern| {
+		let layers = app.ui.query_all(".mdl-layer").expect("selector");
+		layers
+			.into_iter()
+			.filter(|&layer| !app.ui.is_exiting(layer))
+			.count()
+	};
+	let press = |app: &mut Tern, key| {
+		app.ui.handle_input(stencil_ui::InputEvent::KeyDown {
+			key,
+			mods: stencil_ui::Modifiers::default(),
+			repeat: false,
+			physical: Default::default(),
+		});
+		app.drain_deferred();
+	};
+
+	for key in [stencil_ui::Key::Escape, stencil_ui::Key::Enter] {
+		assert_eq!(guard::close(&mut app, guard::Target::Pane(shown)), guard::Closing::Asking);
+		let [question] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+			panic!("closing asks");
+		};
+		stencil_window::system::answer_dialog(&mut app, question, DialogResult::Unshown);
+		app.render();
+		for _ in 0..2 {
+			assert_eq!(guard::close(&mut app, guard::Target::Pane(shown)), guard::Closing::Asking);
+			app.render();
+		}
+		assert_eq!((drawn(&app), app.system.dialogs().count()), (1, 0), "one question");
+		let save = app.ui.focused().expect("the default button");
+		assert_eq!(app.ui.text_content(save), "Save");
+		assert!(!app.ui.has_class(save, "bad"), "saving loses nothing");
+		assert!(app.session.pane(shown).is_some());
+		press(&mut app, key);
+		assert_eq!(drawn(&app), 0);
+	}
+	until(&mut app, "the save and the close", |app| app.session.pane(shown).is_none());
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "edited\n");
+	assert!(app.files.asking.is_empty(), "nothing is asked any more");
+}
+
 /// Save in a block's close question writes a file that does not exist
 /// yet before the block closes.
 #[test]
@@ -1609,6 +1761,99 @@ fn a_new_note_shows_rendered_markdown_once_loaded() {
 		.and_then(|h| h.view(&app.ui))
 		.expect("file view");
 	assert_eq!(view.mode(), Mode::Rendered);
+}
+
+/// A note typed into while its hub was replaced by one whose file moved on
+/// keeps the file's text, and the window's opens as a note of its own. A
+/// file changed under unsaved text shows the bar, and Keep mine writes it.
+#[test]
+fn a_note_in_conflict_keeps_both_texts_and_saves_only_when_asked() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let start = |name: &str| {
+		let journals = dir.path().join(name).join("buffers");
+		let notes = crate::files::hub::notes_dir(&journals);
+		std::fs::create_dir_all(&notes).expect("the notes' folder");
+		(Arc::new(crate::files::hub::Hub::start(Some(journals)).expect("hub")), notes)
+	};
+	let (old, _) = start("old");
+	let (new, notes) = start("new");
+	let (mut app, _) = window_on(&old, dir.path());
+	let note = app.session.new_note().expect("a note block");
+	app.render();
+	let file = app
+		.session
+		.pane(note)
+		.and_then(Pane::file)
+		.map(|b| b.file.clone())
+		.expect("the note's file");
+	let h = open_document(&mut app, note, &file, true);
+	until(&mut app, "the note loading", |app| loaded(app, h));
+	let name = file.path.to_string_lossy().replace("note:", "");
+	let on_disk = notes.join(format!("{name}.md"));
+	std::fs::write(&on_disk, "theirs\n").expect("the file moved on");
+	replace_document(&mut app, h, "mine\n");
+	app.files.client.in_process(LOCAL, &new);
+	let holds = |app: &Tern, block: u64, text: &str| {
+		app.files
+			.doc_of_block(block)
+			.filter(|d| d.load == Load::Ready)
+			.and_then(|d| d.text.as_ref())
+			.is_some_and(|t| t.borrow().text.to_string() == text)
+	};
+	until(&mut app, "the window's text as a note of its own", |app| {
+		app.session
+			.panes
+			.iter()
+			.any(|p| p.id != note && holds(app, p.id, "mine\n"))
+	});
+	assert!(holds(&app, note, "theirs\n"));
+	new.flush().expect("written");
+	assert_eq!(std::fs::read_to_string(&on_disk).expect("the note"), "theirs\n");
+	// Nothing can be saved until another program's file is there.
+	std::fs::remove_file(&on_disk).expect("removed");
+	std::fs::create_dir(&on_disk).expect("in the way");
+	std::fs::write(on_disk.join("in-the-way"), "").expect("in the way");
+	replace_document(&mut app, h, "mine\n");
+	new.flush().expect("journaled");
+	std::fs::remove_dir_all(&on_disk).expect("removed");
+	std::fs::write(&on_disk, "outside\n").expect("another program's");
+	new.flush().expect("journaled");
+	until(&mut app, "the conflict bar", |app| {
+		app.files
+			.doc_of_handle(h)
+			.is_some_and(|d| d.bar == Bar::Conflict)
+	});
+	assert_eq!(std::fs::read_to_string(&on_disk).expect("the note"), "outside\n");
+	action(&mut app, note, FileAction::KeepMine);
+	until(&mut app, "the save", |_| {
+		std::fs::read_to_string(&on_disk).is_ok_and(|text| text == "mine\n")
+	});
+}
+
+/// The hub let go of a buffer with a change on its way: only this window has
+/// that text, and a note of its own keeps it.
+#[test]
+fn text_only_the_window_has_goes_on_as_a_note() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (mut app, block) = window_on(&hub(), dir.path());
+	let file = file_in(dir.path(), "a.txt", "text\n");
+	let h = open_document(&mut app, block, &file, false);
+	until(&mut app, "the load", |app| loaded(app, h));
+	let doc = app.files.doc_of_handle(h).expect("open").id;
+	replace_document(&mut app, h, "typed\n");
+	let gone = FileEvent::Changed { doc, disk: None, kind: wire::DiskChange::Binary, clean: false };
+	super::events::apply(&mut app, gone, 0.0);
+	until(&mut app, "a note with the text", |app| {
+		app.session.panes.iter().any(|p| {
+			p.file().is_some_and(|b| b.is_note())
+				&& app
+					.files
+					.doc_of_block(p.id)
+					.filter(|d| d.load == Load::Ready)
+					.and_then(|d| d.text.as_ref())
+					.is_some_and(|t| t.borrow().text.to_string() == "typed\n")
+		})
+	});
 }
 
 /// Closing a session's note keeps its file: no Undo runs out on it, and
@@ -1904,4 +2149,270 @@ fn ghost_preserving_edits_keep_the_suggestion_past_the_pause() {
 	app.ui.update(typed_at + DEBOUNCE_MS + 1.0);
 	crate::view::stage::tick(&mut app);
 	assert_eq!(code.view(&app.ui).and_then(|view| view.ghost_text()), Some("beta"));
+}
+
+/// A window with a remote host whose files a daemon in this process serves,
+/// and the host's shell pane, the focused one.
+#[cfg(all(desktop, unix))]
+fn window_on_a_host(dir: &Path) -> (Tern, u64) {
+	use crate::daemon::client::Client;
+	let socket = crate::daemon::private_socket(dir);
+	let path = socket.clone();
+	stencil_thread::Builder::new("tern-daemon", stencil_thread::Qos::User)
+		.spawn(move || crate::daemon::serve(&path))
+		.expect("spawn");
+	let deadline = Instant::now() + Duration::from_secs(5);
+	let (client, welcome) = loop {
+		match Client::connect_to(&socket) {
+			Ok(attached) => break attached,
+			Err(error) => assert!(Instant::now() < deadline, "no daemon: {error}"),
+		}
+		thread::sleep(Duration::from_millis(5));
+	};
+	let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+	let mut app = Tern::new(Session::new(settings, dir.to_path_buf(), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let host = app
+		.session
+		.attach_client("box", client, welcome)
+		.expect("the host attaches");
+	app.session.switch_host(host);
+	super::bind::link_hosts(&mut app);
+	app.render();
+	let pane = app.session.focus_id().expect("the host's pane");
+	assert_eq!(crate::session::hosts::host_of(pane), host);
+	assert!(app.files.reaches(host));
+	(app, pane)
+}
+
+/// Host `event` as the window hands it over: to the extensions, then the
+/// document.
+#[cfg(all(desktop, unix))]
+fn send(app: &mut Tern, event: Event) {
+	let event = <Tern as stencil_window::App>::extensions::<Tern>()
+		.host_event(None, stencil_window::Lent::new(app), event)
+		.expect_err("no extension keeps input");
+	if let Some(input) = stencil_window::translate(event) {
+		app.ui.handle_input(input);
+	}
+	app.drain_deferred();
+}
+
+#[cfg(all(desktop, unix))]
+const NONE: Modifiers = Modifiers {
+	shift:     false,
+	secondary: false,
+	alt:       false,
+	primary:   false,
+	alt_right: false,
+};
+
+/// The `clicks`-th primary mouse press in a row, at `pos`.
+#[cfg(all(desktop, unix))]
+const fn down(pos: Vec2, clicks: u32, mods: Modifiers) -> Event {
+	Event::PointerDown { pos, button: PointerButton::Primary, clicks, pointer: Pointer::MOUSE, mods }
+}
+
+#[cfg(all(desktop, unix))]
+const fn up(pos: Vec2, mods: Modifiers) -> Event {
+	Event::PointerUp { pos, button: PointerButton::Primary, pointer: Pointer::MOUSE, mods }
+}
+
+#[cfg(all(desktop, unix))]
+const fn moved(pos: Vec2, mods: Modifiers) -> Event {
+	Event::PointerMove { pos, pressed: false, pointer: Pointer::MOUSE, mods }
+}
+
+#[cfg(all(desktop, unix))]
+const fn key_down(key: Key) -> Event {
+	Event::Key {
+		key,
+		code: stencil_ui::Code::Unidentified,
+		unshifted: None,
+		chars: String::new(),
+		mods: NONE,
+		repeat: false,
+		down: true,
+	}
+}
+
+#[cfg(all(desktop, unix))]
+fn preedit(text: &str) -> Event {
+	Event::Preedit { text: text.to_owned(), cursor: None }
+}
+
+/// The window's browser block and its page.
+#[cfg(all(desktop, unix))]
+fn browser_page(app: &Tern) -> (u64, stencil_ui::NodeId) {
+	let mut panes = app.session.panes.iter();
+	let block = panes
+		.find(|p| p.page().is_some())
+		.expect("the browser block")
+		.id;
+	let page = crate::view::browser::web(app, block).and_then(|web| web.page(&app.ui));
+	(block, page.expect("its page"))
+}
+
+/// The host reports that `page` took the keyboard.
+#[cfg(all(desktop, unix))]
+fn page_focused(app: &mut Tern, page: stencil_ui::NodeId) {
+	let focus = stencil_webview::WebEvent::Focus(true);
+	assert!(stencil_webview::deliver(&mut app.ui, page, focus));
+	app.drain_deferred();
+}
+
+/// A ⌘-click on a path a remote host has not answered about yet opens nothing
+/// once the user did something else.
+#[cfg(all(desktop, unix))]
+#[test]
+fn a_waiting_path_click_ends_at_the_next_press_or_key() {
+	const LINK: Modifiers = Modifiers { primary: true, ..NONE };
+	const AWAY: Vec2 = Vec2::new(2.0, 2.0);
+	/// What is done, with the path at the point, while the click waits.
+	type Then = fn(&mut Tern, Vec2);
+	let cases: [(&str, Then, bool); 15] = [
+		("nothing", |_, _| {}, true),
+		(
+			"a double click",
+			|app, at| {
+				send(app, up(at, LINK));
+				send(app, down(at, 2, LINK));
+			},
+			true,
+		),
+		(
+			"a double click crossing the edge of the path",
+			|app, at| {
+				send(app, up(at, LINK));
+				send(app, down(Vec2::new(at.x - 1.0, at.y), 2, LINK));
+			},
+			false,
+		),
+		(
+			"a modifier key",
+			|app, _| send(app, key_down(Key::Other(stencil_ui::Code::ShiftLeft))),
+			true,
+		),
+		("a preedit that ends", |app, _| send(app, preedit("")), true),
+		(
+			"scrolling",
+			|app, pos| {
+				let phase = stencil_platform::ScrollPhase::default();
+				let (dx, dy, precise, momentum, mods) = (0.0, -40.0, true, phase, NONE);
+				send(app, Event::Scroll { pos, dx, dy, precise, phase, momentum, mods });
+			},
+			true,
+		),
+		("a plain double press", |app, at| send(app, down(at, 2, NONE)), false),
+		("a link click elsewhere", |app, _| send(app, down(AWAY, 1, LINK)), false),
+		("a key", |app, _| send(app, key_down(Key::Char('a'))), false),
+		("Edit > Paste", |app, _| send(app, Event::Command(stencil_ui::EditCommand::Paste)), false),
+		("text without a key", |app, _| send(app, Event::Text("a".into())), false),
+		("a preedit", |app, _| send(app, preedit("に")), false),
+		(
+			"a press no element gets, on a scrollbar",
+			|app, _| {
+				let [list, rows] = [(); 2].map(|()| app.ui.create(stencil_ui::Tag::Div));
+				app.ui.set_style(
+					list,
+					"position:fixed;right:0;bottom:0;width:100px;height:100px;z-index:9999;overflow-y:\
+					 auto",
+				);
+				app.ui.set_style(rows, "height:1000px");
+				app.ui.append(list, rows);
+				let body = app.ui.body();
+				app.ui.append(body, list);
+				let bar = Vec2::new(1276.0, 750.0);
+				send(app, down(bar, 1, NONE));
+				assert_eq!(app.ui.input().bar(), Some(list), "the press holds the scrollbar");
+				send(app, up(bar, NONE));
+				app.ui.remove(list);
+			},
+			false,
+		),
+		// The page's native view takes the press; its focus is all the app hears.
+		(
+			"a press in a web page",
+			|app, _| {
+				let (block, page) = browser_page(app);
+				assert_ne!(app.session.focus_id(), Some(block), "the terminal has focus");
+				page_focused(app, page);
+				assert_eq!(app.session.focus_id(), Some(block), "the page's block has focus");
+			},
+			false,
+		),
+		// The page reports the focus Tern gives it the same way.
+		(
+			"a web page Tern focused, following the pointer",
+			|app, at| {
+				use stencil_webview::WebDocument as _;
+				app.session.settings.focus_follows_mouse = true;
+				app.session.window_focused = true;
+				let (block, page) = browser_page(app);
+				let root = app.stage.pane_root(block).expect("the block's pane");
+				let over = app.ui.rect(root).raw().center();
+				send(app, up(at, NONE));
+				send(app, moved(over, NONE));
+				assert_eq!(app.session.focus_id(), Some(block), "focus follows the pointer");
+				crate::view::browser::sync(app);
+				assert!(app.ui.web_slot(page).expect("its web view").focused, "Tern asked");
+				page_focused(app, page);
+				app.session.settings.focus_follows_mouse = false;
+			},
+			true,
+		),
+	];
+	let dir = tempfile::tempdir().expect("tmp");
+	let dir = dir.path().canonicalize().expect("canonical");
+	let file = dir.join("a.txt");
+	std::fs::write(&file, "a").expect("fixture");
+	let (mut app, pane) = window_on_a_host(&dir);
+	app.stage.reclaim_terms(&mut app.session);
+	let mut screen = stencil_term::Screen::new(200, 24);
+	screen.feed(b" ");
+	screen.feed(file.display().to_string().as_bytes());
+	app.session.pane_mut(pane).expect("the pane").term = Some(stencil_term::Terminal::remote(
+		screen,
+		crate::session::tests::Played,
+		&stencil_term::Inbox::new(),
+	));
+	app.session
+		.new_browser("https://example.com/", Where::Beside);
+	let mut wrong = Vec::new();
+	for (what, then, opens) in cases {
+		app.session.focus(pane);
+		app.render();
+		// The frame that measures the grid's cells.
+		stencil_window::Doc::tick(&mut app, 16.0);
+		stencil_window::update(&mut app, 16.0);
+		let cell = app
+			.stage
+			.grid(&app.ui, pane)
+			.and_then(|grid| grid.cell_rect(&app.ui, 0, 1, 1))
+			.expect("the first cell of the path");
+		let at = Vec2::new(cell.x + 0.5, cell.center().y);
+		send(&mut app, down(at, 1, LINK));
+		assert!(crate::view::termlinks::pending(&app), "{what}: the click waits for the host");
+		then(&mut app, at);
+		// Over the path again, whose answer is still to come.
+		send(&mut app, up(at, LINK));
+		send(&mut app, moved(at, LINK));
+		assert!(crate::view::termlinks::pending(&app), "{what}: the host has not answered");
+		until(&mut app, "the host's answer", |app| !crate::view::termlinks::pending(app));
+		let mut panes = app.session.panes.iter();
+		let opened = panes
+			.find(|p| p.file().is_some_and(|f| f.file.path == file))
+			.map(|p| p.id);
+		if opened.is_some() != opens {
+			wrong.push(what);
+		}
+		// The next case starts over: the file closed, no composition, and the
+		// link modifier up, so its click asks the host again.
+		if let Some(block) = opened {
+			app.session.close_pane(block);
+		}
+		send(&mut app, preedit(""));
+		send(&mut app, moved(at, NONE));
+	}
+	assert!(wrong.is_empty(), "opened, or did not, against the rule: {wrong:?}");
 }

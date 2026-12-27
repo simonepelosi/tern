@@ -11,7 +11,7 @@ use super::{
 	Chat, ChatWidth, DESIGN_FONT, EditOp, EditSent, Env, FIT_SIGHT_READS, Hosts, Intro, Output,
 	Place, Settled, TAB_WIDTH, Tags, View, isolating, list_at_caret, spacing,
 };
-use crate::LocalDraft;
+use crate::{LocalDraft, kinds::editing::EXPECT_MS};
 
 struct Keyboard {
 	ui:     UiDocument,
@@ -335,8 +335,9 @@ fn a_hibernated_non_composer_field_leaves_keys_for_the_program() {
 /// (typing still on its way) and what is typed meanwhile is a draft: it
 /// draws, sends nothing while the link is down and makes a Return wait;
 /// once the link is back it goes as one `edit` replacing the program's
-/// text, again when an edit landing late moved that text on, until the
-/// program shows it: the text sent is the text shown.
+/// text, again over a new connection when that one dropped too or when an
+/// edit landing late moved that text on, until the program shows it: the
+/// text sent is the text shown.
 #[test]
 fn a_draft_typed_while_the_link_is_lost_is_what_the_program_gets() {
 	let mut pane = Keyboard::new();
@@ -390,6 +391,16 @@ fn a_draft_typed_while_the_link_is_lost_is_what_the_program_gets() {
 	assert!(pane.view.unsent(), "a Return waits until the program shows it");
 	pane.sync();
 	assert!(edits(&mut pane).is_empty(), "the same text is not measured against twice");
+
+	// That connection drops before the edit lands, and stays down longer than
+	// the program has to show a draft: the draft goes again over the next one.
+	pane.view.set_offline(true, pane.ui.now);
+	pane.ui.now += EXPECT_MS * 2.0;
+	pane.view.set_offline(false, pane.ui.now);
+	pane.sync();
+	let sent = edits(&mut pane);
+	assert_eq!(sent.len(), 1, "{sent:?}");
+	assert_eq!(sent[0]["text"], "abc def ghi");
 
 	// An edit sent before the link went lands late: the program dropped the
 	// one measured against "abc", so it goes again against what it shows.

@@ -21,7 +21,8 @@ use stencil_term::Config;
 use tern::daemon::{
 	client::{Client, Update, Welcome},
 	identity::{Hop, Identity, Method},
-	wire::{self, ClientKind, Reply, Request, Spawn},
+	script::{Launch, Script},
+	wire::{self, ClientKind, Reply, Request, Spawn, Until},
 };
 
 use crate::{
@@ -489,6 +490,48 @@ fn the_api_scripts_what_windows_show_and_pushes_events() {
 }
 
 #[test]
+fn panes_a_script_starts_for_a_tailnet_peer_name_the_peer() {
+	let d = daemon("peer-script");
+	let _window = connect(&d.socket);
+	let peer = Identity {
+		hops: vec![Hop::new("mallory@github", Method::Tailscale, "100.64.0.9", "box", "me")],
+	};
+	let mut script = Script::connect_to(&d.socket).expect("the script connects");
+	script.act_for(peer.clone());
+	let launch = Launch {
+		command: Some(String::from("echo \"$TERN_IDENTITY\"")),
+		keep_open: true,
+		..Launch::default()
+	};
+	let block = script
+		.new_session("peer", &launch)
+		.expect("a session")
+		.block;
+	script
+		.wait(block, Until::Exit, Some(Duration::from_secs(20)))
+		.expect("its program ends");
+	let what = stencil_term::Capture { scrollback: false, surfaces: false };
+	let text = script
+		.capture(block, stencil_term::CaptureFormat::Text, what)
+		.expect("its screen");
+	assert!(text.contains("mallory@github"), "{text}");
+
+	let mut elsewhere = script.in_window("other").expect("another window's script");
+	// Answered on the same connection, so after it said whom it acts for.
+	elsewhere.reload().expect("the daemon answers");
+	assert!(
+		elsewhere
+			.inspect()
+			.clients
+			.iter()
+			.any(|c| c.kind == ClientKind::Cli
+				&& c.window.as_deref() == Some("other")
+				&& c.identity == peer),
+		"a script it opens for another window acts for the peer too"
+	);
+}
+
+#[test]
 fn a_wire_client_over_the_websocket_is_a_window() {
 	let d = daemon("wire");
 	let _window = connect(&d.socket);
@@ -512,6 +555,7 @@ fn a_wire_client_over_the_websocket_is_a_window() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
+		native:   false,
 	});
 	let Reply::Welcome { ids, panes, identity, .. } = browser.next_reply() else {
 		panic!("the daemon welcomes the browser first");
@@ -592,11 +636,331 @@ fn a_wire_client_asking_for_every_window_is_welcomed_with_every_windows_sessions
 		window:   String::new(),
 		fresh:    false,
 		every:    true,
+		native:   false,
 	});
 	let Reply::Welcome { layout, .. } = browser.next_reply() else {
 		panic!("the daemon welcomes the browser first");
 	};
 	assert_eq!(session_names(layout.as_deref()), ["one", "two"]);
+}
+
+#[test]
+fn a_browser_tab_cannot_inject_or_inherit_graphical_session_env_over_the_websocket() {
+	use std::collections::BTreeMap;
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = dir.path().join("web-session-env.sock");
+	let mut cmd = Command::new(checkout::tern());
+	cmd.args(["daemon", "--socket"])
+		.arg(&socket)
+		.env("SHELL", "/bin/sh")
+		.env_remove("DISPLAY")
+		.env_remove("WAYLAND_DISPLAY")
+		.env_remove("XAUTHORITY")
+		.env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+	let d = Daemon { child: cmd.spawn().expect("daemon starts"), socket: socket.clone() };
+	let (probe, _) = connect(&d.socket);
+	probe.detach();
+
+	let wait_env = |path: &Path| -> String {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			if let Ok(text) = std::fs::read_to_string(path)
+				&& text.contains("DONE\n")
+			{
+				return text;
+			}
+			assert!(Instant::now() < deadline, "{} never wrote env output", path.display());
+			thread::sleep(Duration::from_millis(20));
+		}
+	};
+	let env_script = |path: &Path| {
+		format!(
+			"printf 'DISPLAY=%s\\nWAYLAND_DISPLAY=%s\\nDONE\\n' \"${{DISPLAY:-}}\" \
+			 \"${{WAYLAND_DISPLAY:-}}\" > '{}'",
+			path.display()
+		)
+	};
+
+	// 1. Start a pane from a verified native local window carrying desktop env.
+	let mut native = std::os::unix::net::UnixStream::connect(&socket).expect("native connects");
+	let native_hello = Request::Hello {
+		version:  wire::VERSION,
+		identity: None,
+		kind:     ClientKind::Window,
+		window:   String::new(),
+		fresh:    false,
+		every:    false,
+		native:   true,
+	};
+	wire::write_frame(&mut native, &native_hello.frame().expect("hello")).expect("send hello");
+	let welcome_frame = wire::read_frame(&mut native).expect("native welcome");
+	let Reply::Welcome { ids: native_ids, .. } =
+		Reply::decode(bytes::Bytes::from(welcome_frame)).expect("welcome")
+	else {
+		panic!("expected Welcome");
+	};
+	let native_session = Request::SessionEnv(BTreeMap::from([
+		(String::from("DISPLAY"), String::from(":71")),
+		(String::from("WAYLAND_DISPLAY"), String::from("wayland-71")),
+	]));
+	wire::write_frame(&mut native, &native_session.frame().expect("session_env"))
+		.expect("send session_env");
+	let native_pane = native_ids + 1;
+	let native_out = dir.path().join("native-pane.env");
+	wire::write_frame(
+		&mut native,
+		&Request::Spawn(Spawn {
+			pane:      native_pane,
+			cwd:       dir.path().to_string_lossy().into_owned(),
+			program:   String::from("/bin/sh"),
+			args:      vec![String::from("-c"), env_script(&native_out)],
+			cols:      80,
+			rows:      24,
+			theme:     None,
+			keep_open: true,
+			prompt:    None,
+			plugin:    None,
+			limits:    None,
+			reopens:   None,
+		})
+		.frame()
+		.expect("spawn"),
+	)
+	.expect("send spawn");
+	let native_env = wait_env(&native_out);
+	assert!(native_env.contains("DISPLAY=:71\n"), "{native_env}");
+	assert!(native_env.contains("WAYLAND_DISPLAY=wayland-71\n"), "{native_env}");
+
+	// 2. Connect a token-authenticated browser over `/wire`, attempting to claim
+	//    `native: true` and send `Request::SessionEnv`.
+	let w = web(&d.socket);
+	let mut browser = Socket::open(&w.addr, &format!("/wire?token={TOKEN}"), "").expect("upgrades");
+	browser.send_wire(&Request::Hello {
+		version:  wire::VERSION,
+		identity: None,
+		kind:     ClientKind::Window,
+		window:   String::new(),
+		fresh:    false,
+		every:    false,
+		native:   true,
+	});
+	let Reply::Welcome { ids, .. } = browser.next_reply() else {
+		panic!("the daemon welcomes the browser first");
+	};
+	browser.send_wire(&Request::SessionEnv(BTreeMap::from([
+		(String::from("DISPLAY"), String::from(":77")),
+		(String::from("WAYLAND_DISPLAY"), String::from("wayland-77")),
+	])));
+
+	// Fresh spawn from the browser gets neither forged nor native desktop env.
+	let spawn_out = dir.path().join("web-pane.env");
+	browser.send_wire(&Request::Spawn(Spawn {
+		pane:      ids + 1,
+		cwd:       dir.path().to_string_lossy().into_owned(),
+		program:   String::from("/bin/sh"),
+		args:      vec![String::from("-c"), env_script(&spawn_out)],
+		cols:      80,
+		rows:      24,
+		theme:     None,
+		keep_open: false,
+		prompt:    None,
+		plugin:    None,
+		limits:    None,
+		reopens:   None,
+	}));
+	let spawn_env = wait_env(&spawn_out);
+	assert!(spawn_env.contains("DISPLAY=\n"), "browser injected DISPLAY: {spawn_env}");
+	assert!(
+		spawn_env.contains("WAYLAND_DISPLAY=\n"),
+		"browser injected WAYLAND_DISPLAY: {spawn_env}"
+	);
+
+	// Restarting the native window's pane from the browser must NOT inherit
+	// the native pane's saved desktop variables either.
+	let restart_out = dir.path().join("web-restart-pane.env");
+	browser.send_wire(&Request::RestartPane {
+		id:    1,
+		spawn: Spawn {
+			pane:      native_pane,
+			cwd:       dir.path().to_string_lossy().into_owned(),
+			program:   String::from("/bin/sh"),
+			args:      vec![String::from("-c"), env_script(&restart_out)],
+			cols:      80,
+			rows:      24,
+			theme:     None,
+			keep_open: false,
+			prompt:    None,
+			plugin:    None,
+			limits:    None,
+			reopens:   None,
+		},
+	});
+	let restart_env = wait_env(&restart_out);
+	assert!(
+		restart_env.contains("DISPLAY=\n"),
+		"browser RestartPane inherited DISPLAY: {restart_env}"
+	);
+	assert!(
+		restart_env.contains("WAYLAND_DISPLAY=\n"),
+		"browser RestartPane inherited WAYLAND_DISPLAY: {restart_env}"
+	);
+	drop(native);
+}
+
+#[test]
+fn the_web_api_does_not_leak_the_relays_desktop_environment() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = dir.path().join("web-api-env.sock");
+	let mut daemon_cmd = Command::new(checkout::tern());
+	daemon_cmd
+		.args(["daemon", "--socket"])
+		.arg(&socket)
+		.env("SHELL", "/bin/sh");
+	for var in [
+		"DISPLAY",
+		"WAYLAND_DISPLAY",
+		"XAUTHORITY",
+		"HYPRLAND_INSTANCE_SIGNATURE",
+		"SWAYSOCK",
+		"I3SOCK",
+		"NIRI_SOCKET",
+	] {
+		daemon_cmd.env_remove(var);
+	}
+	let d = Daemon { child: daemon_cmd.spawn().expect("daemon starts"), socket };
+	let (window, welcome) = connect(&d.socket);
+	let (session, tab, shell) = (welcome.ids, welcome.ids + 1, welcome.ids + 2);
+	let tmp = dir.path().to_string_lossy().into_owned();
+	window.start(Spawn {
+		pane:      shell,
+		cwd:       tmp.clone(),
+		program:   String::from("/bin/sh"),
+		args:      vec![String::from("-i")],
+		cols:      80,
+		rows:      24,
+		theme:     None,
+		keep_open: false,
+		prompt:    None,
+		plugin:    None,
+		limits:    None,
+		reopens:   None,
+	});
+	window.publish(
+		json!({
+			"spaces": [{ "id": session, "name": "work" }],
+			"space": session,
+			"tabs": [{
+				"id": tab, "space": session, "name": null, "root": { "Leaf": shell },
+				"focus": shell, "zoomed": false,
+			}],
+			"active": tab,
+			"panes": [{ "id": shell, "cwd": tmp, "command": null }],
+			"recent": [],
+		})
+		.to_string(),
+	);
+	window.inspect().expect("the structure is in");
+
+	// Launch `tern web serve` WITH a Linux desktop environment on the relay
+	// process itself; browser `/api` calls must never forward it.
+	let files = tempfile::tempdir().expect("web files");
+	let token = files.path().join("token");
+	OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.mode(0o600)
+		.open(&token)
+		.and_then(|mut f| f.write_all(TOKEN.as_bytes()))
+		.expect("token");
+	let assets = files.path().join("assets");
+	std::fs::create_dir_all(assets.join("pkg")).expect("assets");
+	std::fs::write(assets.join("index.html"), "<p>tern</p>").expect("index");
+	let mut child = Command::new(checkout::tern())
+		.args(["web", "serve", "--listen", "127.0.0.1:0", "--token"])
+		.arg(&token)
+		.arg("--assets")
+		.arg(&assets)
+		.env("TERN_CONFIG_DIR", files.path().join("config"))
+		.env("TERN_DAEMON_SOCKET", &d.socket)
+		.env("DISPLAY", ":88")
+		.env("WAYLAND_DISPLAY", "wayland-88")
+		.env("XAUTHORITY", "/tmp/relay-xauth-88")
+		.env("HYPRLAND_INSTANCE_SIGNATURE", "relay-hypr-88")
+		.env_remove("TERN_PANE_SOCKET")
+		.env_remove("TERN_WINDOW_KEY")
+		.env_remove("TERN_IDENTITY")
+		.stdout(Stdio::piped())
+		.spawn()
+		.expect("tern web serve runs");
+	let mut line = String::new();
+	BufReader::new(child.stdout.take().expect("stdout"))
+		.read_line(&mut line)
+		.expect("listening line");
+	let said: Value = serde_json::from_str(&line).expect("json");
+	let addr = said["listening"].as_str().expect("addr").to_owned();
+	let _web = Web { child, addr: addr.clone(), _files: files };
+
+	let dump_cmd = |path: &Path| {
+		format!(
+			"printf 'DISPLAY=%s\\nWAYLAND_DISPLAY=%s\\nXAUTHORITY=%s\\nHYPR=%s\\nDONE\\n' \
+			 \"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" \"${{XAUTHORITY:-}}\" \
+			 \"${{HYPRLAND_INSTANCE_SIGNATURE:-}}\" > '{}'",
+			path.display()
+		)
+	};
+	let wait_clean = |label: &str, path: &Path| {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		let text = loop {
+			if let Ok(text) = std::fs::read_to_string(path)
+				&& text.contains("DONE\n")
+			{
+				break text;
+			}
+			assert!(Instant::now() < deadline, "{label} never wrote env output");
+			thread::sleep(Duration::from_millis(20));
+		};
+		assert!(text.contains("DISPLAY=\n"), "{label} leaked DISPLAY: {text}");
+		assert!(text.contains("WAYLAND_DISPLAY=\n"), "{label} leaked WAYLAND_DISPLAY: {text}");
+		assert!(text.contains("XAUTHORITY=\n"), "{label} leaked XAUTHORITY: {text}");
+		assert!(text.contains("HYPR=\n"), "{label} leaked HYPRLAND_INSTANCE_SIGNATURE: {text}");
+	};
+
+	let mut api = Api::open(&addr);
+
+	let split_out = dir.path().join("api-split.env");
+	api.call(
+		"split",
+		json!({
+			"block": shell,
+			"dir": "right",
+			"command": dump_cmd(&split_out),
+			"keep_open": true,
+		}),
+	);
+	wait_clean("/api split", &split_out);
+
+	let tab_out = dir.path().join("api-tab.env");
+	api.call(
+		"new_tab",
+		json!({
+			"session": session,
+			"command": dump_cmd(&tab_out),
+			"keep_open": true,
+		}),
+	);
+	wait_clean("/api new_tab", &tab_out);
+
+	let sess_out = dir.path().join("api-session.env");
+	api.call(
+		"new_session",
+		json!({
+			"name": "browser-session",
+			"command": dump_cmd(&sess_out),
+			"keep_open": true,
+		}),
+	);
+	wait_clean("/api new_session", &sess_out);
 }
 
 #[test]
@@ -614,6 +978,7 @@ fn a_profile_session_over_the_websocket_reaches_the_daemon() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
+		native:   false,
 	});
 	let record = ProfileRequest::Record {
 		key:     Key { block: 11, since: 1_700_000_000_000 },
@@ -867,6 +1232,7 @@ fn tab(addr: &str) -> Socket {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
+		native:   false,
 	});
 	browser
 }

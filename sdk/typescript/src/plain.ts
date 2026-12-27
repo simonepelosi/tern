@@ -51,10 +51,18 @@ const CHECK_MARKS: Readonly<Record<string, string>> = {
 /** Slider units written against their number (`72%`); any other follows a space (`13 px`). */
 const ATTACHED_UNITS = ['%', '‰', '°', '×', 'x', '′', '″', "'", '"'];
 
-/** CSI, OSC and other escape sequences, for stripping ANSI text. */
-const ESCAPES =
+/**
+ * Escape sequences (a cut one up to the end) and control characters other
+ * than `\n` and `\t`, as the Rust SDK strips them.
+ */
+const CONTROLS =
    // oxlint-disable-next-line no-control-regex
-   /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])/g;
+   /\x1b(?:\[[^@-~]*[@-~]?|[\]_PX^][^\x07\x1b\x9c]*(?:\x1b(?!\\)[^\x07\x1b\x9c]*)*(?:\x07|\x9c|\x1b\\)?|[ -/]+[0-~]?|[^])?|[\0-\x08\x0b-\x1f\x7f-\x9f]/g;
+
+/** `text` without escape sequences and control characters. */
+function strip(text: string): string {
+   return text.replace(CONTROLS, '');
+}
 
 /** The plain text of spans or a string. */
 function spansText(value: Json | undefined): string {
@@ -89,6 +97,9 @@ function list(props: JsonObject, key: string): JsonObject[] {
    const value = props[key];
    return Array.isArray(value) ? value.filter(isJsonObject) : [];
 }
+
+/** The deepest a `shell` row is indented. */
+const MAX_DEPTH = 64;
 
 /** Readable fallback of the same semantic presentation as the native shell. */
 function shellLines(p: JsonObject): string[] {
@@ -129,7 +140,7 @@ function shellLines(p: JsonObject): string[] {
       const meta = prop(value, 'meta');
       return (
          prefix +
-         INDENT.repeat(Math.max(0, numProp(value, 'depth') ?? 0)) +
+         INDENT.repeat(Math.min(MAX_DEPTH, Math.max(0, numProp(value, 'depth') ?? 0))) +
          command +
          annotations +
          (meta ? `  ${meta}` : '')
@@ -137,7 +148,7 @@ function shellLines(p: JsonObject): string[] {
    };
    const out = list(presentation, 'rows').map(row);
    const output = prop(presentation, 'output');
-   if (output) out.push(...output.split('\n'));
+   if (output) for (const line of output.split('\n')) out.push(line);
    const message = prop(presentation, 'message');
    if (message) out.push(message);
    return out;
@@ -145,10 +156,11 @@ function shellLines(p: JsonObject): string[] {
 
 /** `[####----] 50%` for a fraction, `[--------]` when unknown. */
 export function bar(value: number | undefined, width = 20): string {
-   if (value === undefined) return `[${'-'.repeat(width)}]`;
+   const w = width < Infinity ? Math.max(0, width) : 20;
+   if (value === undefined || Number.isNaN(value)) return `[${'-'.repeat(w)}]`;
    const v = Math.min(1, Math.max(0, value));
-   const fill = Math.round(v * width);
-   return `[${'#'.repeat(fill)}${'-'.repeat(width - fill)}] ${Math.round(v * 100)}%`;
+   const fill = Math.round(v * w);
+   return `[${'#'.repeat(fill)}${'-'.repeat(w - fill)}] ${Math.round(v * 100)}%`;
 }
 
 /** A duration in ms as `short` (`3m 05s`) or `clock` (`3:05`) reads it. */
@@ -189,14 +201,20 @@ const SPARKS = '▁▂▃▄▅▆▇█';
 
 /** Values as a block sparkline, scaled to `min`..`max` (default: their own range). */
 export function sparkline(values: readonly number[], min?: number, max?: number): string {
-   if (values.length === 0) return '';
-   const lo = min ?? Math.min(...values);
-   const hi = max ?? Math.max(...values);
-   const span = hi - lo;
+   let least = Infinity;
+   let most = -Infinity;
+   for (const v of values) {
+      if (!Number.isFinite(v)) continue;
+      least = Math.min(least, v);
+      most = Math.max(most, v);
+   }
+   const lo = min ?? least;
+   const span = (max ?? most) - lo;
    let out = '';
    for (const v of values) {
       const at = span > 0 ? Math.round(((v - lo) / span) * (SPARKS.length - 1)) : 0;
-      out += SPARKS[Math.min(SPARKS.length - 1, Math.max(0, at))];
+      // `|| 0`: a value that isn't a number is drawn lowest.
+      out += SPARKS[Math.min(SPARKS.length - 1, Math.max(0, at || 0))];
    }
    return out;
 }
@@ -306,7 +324,7 @@ class Plain {
    readonly cols: number;
 
    constructor(cols: number) {
-      this.cols = cols;
+      this.cols = cols > 0 ? cols : 80;
    }
 
    /** The lines of a list of trees, one after another. */
@@ -390,13 +408,11 @@ class Plain {
          case 'math':
             return prop(p, 'text').split('\n');
          case 'ansi':
-            return prop(p, 'text').replace(ESCAPES, '').split(/\r?\n/);
+            return strip(prop(p, 'text')).split('\n');
          case 'rows': {
             const lines = p['lines'];
             return Array.isArray(lines)
-               ? lines
-                    .filter(line => typeof line === 'string')
-                    .map(line => line.replace(ESCAPES, ''))
+               ? lines.filter(line => typeof line === 'string').map(strip)
                : [];
          }
          case 'diff': {
@@ -598,7 +614,9 @@ class Plain {
                this.headed(
                   prop(phase, 'title'),
                   list(phase, 'items').map(item => {
-                     return `[${CHECK_MARKS[prop(item, 'status')] ?? ' '}] ${prop(item, 'text')}`;
+                     const status = prop(item, 'status');
+                     const mark = Object.hasOwn(CHECK_MARKS, status) ? CHECK_MARKS[status] : ' ';
+                     return `[${mark}] ${prop(item, 'text')}`;
                   })
                )
             );
@@ -845,7 +863,7 @@ class Plain {
       const visit = (node: Tree, depth: number, marker: string): void => {
          if (node.kind !== 'el') {
             end();
-            out.push(...this.lines(node));
+            for (const own of this.lines(node)) out.push(own);
             return;
          }
          const tag = prop(node.props, 'tag') || 'div';
@@ -858,7 +876,7 @@ class Plain {
                else row.children.forEach(walk);
             };
             node.children.forEach(walk);
-            out.push(...columns(rows));
+            for (const row of columns(rows)) out.push(row);
             return;
          }
          if (tag === 'hr') {
@@ -907,6 +925,7 @@ export function plain(view: Renderable, cols = 80): string {
    const regions = View.from(view).regions.filter((tree): tree is Tree => tree !== undefined);
    return regions
       .flatMap(region => renderer.all(region.children))
+      .map(strip)
       .join('\n')
       .replace(/[ \t]+$/gm, '');
 }

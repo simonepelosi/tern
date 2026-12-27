@@ -30,7 +30,9 @@ use std::{borrow::Cow, cell::OnceCell, ops::Range};
 
 use stencil_kit::caret::CaretShape;
 use stencil_math::Vec2;
-use stencil_term::{Attrs, Color, ExtraCursorColor, PLACEHOLDER_CHAR, Palette, Run, Underline};
+use stencil_term::{
+	Attrs, Color, ExtraCursorColor, Multicell, PLACEHOLDER_CHAR, Palette, Run, Underline,
+};
 use stencil_ui::{
 	ComputedStyle, NodeId, PaintCx, Painted,
 	color::{Rgb8, Rgba},
@@ -296,7 +298,7 @@ impl Shaped {
 	/// `starts`: scratch space).
 	fn new(
 		whole: Whole<'_>,
-		para: Paragraph,
+		mut para: Paragraph,
 		fonts: &mut text::FontSystem,
 		m: Metrics,
 		tolerance: f32,
@@ -306,7 +308,35 @@ impl Shaped {
 		let mut shifts = Vec::new();
 		let mut sizes = Vec::new();
 		let mut found = Vec::new();
-		if let (Some(line), Some(w)) = (para.lines.first(), char_cols(&run)) {
+		let cell_w = char_cols(&run);
+		let sized = run.multicell.filter(|&b| is_sized_multicell(b, cell_w));
+		if let (Some(line), Some(block)) = (para.lines.first_mut(), sized) {
+			// Regular paint, links and the covering cursor share this baseline.
+			line.baseline += multicell_y(block, m.h);
+			let box_w = f32::from(run.cols) * m.w;
+			let area_w = box_w * multicell_frac(block).unwrap_or(1.0);
+			let h_slack = box_w - area_w;
+			let x_off = match block.halign() {
+				1 => h_slack,
+				2 => h_slack * 0.5,
+				_ => 0.0,
+			};
+			let (mut min_x, mut max_x) = (0.0f32, line.width);
+			for grun in &line.runs {
+				for g in &grun.glyphs {
+					if let Some(b) = fonts.ink(grun.font, g.glyph) {
+						min_x = min_x.min(g.x + b.x * grun.size);
+						max_x = max_x.max(g.x + (b.x + b.w) * grun.size);
+					}
+				}
+			}
+			let shrink = factor(max_x - min_x, area_w, 0.0);
+			let shift_x = x_off - min_x * shrink;
+			for g in line.runs.iter().flat_map(|r| &r.glyphs) {
+				sizes.push(shrink);
+				shifts.push(shift_x + g.x * (shrink - 1.0));
+			}
+		} else if let (Some(line), Some(w)) = (para.lines.first(), cell_w) {
 			let pitch = f32::from(w) * m.w;
 			cell_starts(&run, starts);
 			found = strokes(&run, line, starts, pitch);
@@ -895,13 +925,16 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 			// A selection fills line boxes contiguously, as macOS does: it
 			// reaches down to the next row's top across the few pixels a
 			// row's placement leaves (never across a prompt bar's gap).
+			let height = run
+				.multicell
+				.map_or(m.h, |b| f32::from(b.cells_high()) * m.h);
 			let bottom = match back {
-				Back::Selected => frame_tops
+				Back::Selected if run.multicell.is_none() => frame_tops
 					.get(r + 1)
 					.map(|&next| oy + next)
 					.filter(|&next| next > top + m.h && next <= top + m.h + 3.0)
 					.unwrap_or(top + m.h),
-				_ => top + m.h,
+				_ => top + height,
 			};
 			let (y0, y1) = (snap(top), snap(bottom));
 			let rect = gfx::Rect::new(x0, y0, x1 - x0, y1 - y0);
@@ -911,7 +944,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 			};
 			let fill = match (back, inks.sel_grad) {
 				(Back::Selected, Some((a, b))) => {
-					let t = f64::from((window_y + below + m.h * 0.5) / window_h);
+					let t = f64::from((window_y + below + height * 0.5) / window_h);
 					Rgba::from(selection_tint(a, b, t, grid_bg))
 				},
 				_ => inks.back(back),
@@ -922,6 +955,15 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 			let rect = gfx::Rect::new(ox + f32::from(col) * m.w, top, f32::from(cols) * m.w, m.h);
 			cx.scene
 				.fill(rect, gfx::Radii::all(MARK_RADIUS), &gfx::Paint::Solid(inks.hit));
+			for run in runs {
+				let (s, e) = (run.col.max(col), (run.col + run.cols).min(col + cols));
+				if let Some(b) = run.multicell.filter(|b| s < e && b.cells_high() > 1) {
+					let h = f32::from(b.cells_high()) * m.h;
+					let r = gfx::Rect::new(ox + f32::from(s) * m.w, top, f32::from(e - s) * m.w, h);
+					cx.scene
+						.fill(r, gfx::Radii::all(MARK_RADIUS), &gfx::Paint::Solid(inks.hit));
+				}
+			}
 		}
 	};
 	let bold_bright = *bold_bright;
@@ -957,22 +999,31 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		if !layered || *composed == Some(r) {
 			backs(cx, r, runs, looks, plates);
 		}
+		let run_style = |attrs, multicell: Option<Multicell>| {
+			let mut s = faces.style(base(), attrs);
+			if let Some(k) = multicell.map(multicell_scale) {
+				s.size *= k;
+				s.line_height = LineHeight::Px(m.h * k);
+			}
+			s
+		};
 		let shapes = row.shaped.get_or_insert_with(|| {
 			looks
 				.iter()
 				.enumerate()
 				.map(|(i, look)| {
 					let whole = Whole::new(runs, i);
-					let style = faces.style(base(), look.attrs);
+					let style = run_style(look.attrs, whole.run.multicell);
 					let item = InlineItem::Text { text: whole.run.text.clone(), style, span: 0 };
 					let laid = text::layout(cx.fonts, &[item], None, &para);
 					// Ink a device pixel over its cell keeps its size, italic
 					// ink up to half a cell (its slant), as kitty keeps them.
-					let tolerance = if look.attrs.contains(Attrs::ITALIC) {
-						m.w * 0.5
-					} else {
-						1.0 / scale
-					};
+					let tolerance =
+						if look.attrs.contains(Attrs::ITALIC) && whole.run.multicell.is_none() {
+							m.w * 0.5
+						} else {
+							1.0 / scale
+						};
 					Shaped::new(whole, laid, cx.fonts, m, tolerance, starts)
 				})
 				.collect()
@@ -1024,6 +1075,16 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 					stroke.sprite.draw(cx, rect, scale, fg);
 				}
 				shaped.place(cx.fonts, (from, baseline), mask, snapping, scale);
+				let clip = run.multicell;
+				if let Some(b) = clip {
+					let box_rect = gfx::Rect::new(
+						left,
+						top,
+						f32::from(run.cols) * m.w,
+						f32::from(b.cells_high()) * m.h,
+					);
+					cx.scene.push_clip(box_rect, gfx::Radii::ZERO);
+				}
 				let found = hit.filter(|h| usize::from(h.0) == r && run.text.contains(joins));
 				if let Some((_, col, cols)) = found {
 					// Letters that join may lie across the match's edges: dark on
@@ -1031,15 +1092,21 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 					let x = |col: u16| snap(ox + f32::from(col) * m.w);
 					let end = runs.last().map_or_default(|last| last.col + last.cols);
 					let edges = [ox - m.w, x(col), x(col + cols), x(end + 1)];
+					let block_h = run
+						.multicell
+						.map_or(m.h, |b| f32::from(b.cells_high()) * m.h);
 					for (i, ink) in [own, Rgba::from(HIT_INK), own].into_iter().enumerate() {
 						let w = edges[i + 1] - edges[i];
-						let part = gfx::Rect::new(edges[i], top - m.h, w, m.h * 3.0);
+						let part = gfx::Rect::new(edges[i], top - m.h, w, block_h + m.h * 2.0);
 						cx.scene.push_clip(part, gfx::Radii::ZERO);
 						cx.scene.glyphs(&shaped.glyphs, &gfx::Paint::Solid(ink));
 						cx.scene.pop_clip();
 					}
 				} else {
 					cx.scene.glyphs(&shaped.glyphs, &gfx::Paint::Solid(fg));
+				}
+				if clip.is_some() {
+					cx.scene.pop_clip();
 				}
 			}
 			let strike = look.attrs.contains(Attrs::STRIKE);
@@ -1048,7 +1115,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 			}
 			// The face the glyphs use; a style without families of its own
 			// keeps the upright face's metrics.
-			let mut style = faces.style(base(), look.attrs);
+			let mut style = run_style(look.attrs, run.multicell);
 			if faces.named(look.attrs).is_none() {
 				style.italic = false;
 			}
@@ -1088,26 +1155,30 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		// The host's link underlines on this row (a ⌘-hovered path), in
 		// `--tv-link`, skipping descenders as the DOM's `skip-ink: auto`.
 		for &(_, col, cols) in links.iter().filter(|l| usize::from(l.0) == r) {
-			let metrics = cx.fonts.metrics(&faces.style(base(), Attrs::EMPTY));
-			let t = snap(metrics.underline_thickness.max(1.0 / scale)).max(1.0 / scale);
-			let (x0, x1) = (ox + f32::from(col) * m.w, ox + f32::from(col + cols) * m.w);
-			let Some(baseline) = shapes
-				.iter()
-				.find_map(|s| s.para.lines.first())
-				.map(|line| snap(top + line.baseline))
-			else {
-				continue;
-			};
-			let y = snap(baseline + metrics.underline_offset);
-			gaps.clear();
 			for (run, shaped) in runs.iter().zip(shapes.iter()) {
-				if run.col + run.cols <= col || run.col >= col + cols {
+				let (s, e) = (run.col.max(col), (run.col + run.cols).min(col + cols));
+				if s >= e {
 					continue;
 				}
-				let left = shaped.left(ox, m);
-				ink_gaps(cx.fonts, shaped, left, (y - baseline, y + t - baseline), t, gaps);
+				let Some(line) = shaped.para.lines.first() else {
+					continue;
+				};
+				let metrics = cx.fonts.metrics(&run_style(Attrs::EMPTY, run.multicell));
+				let t = snap(metrics.underline_thickness.max(1.0 / scale)).max(1.0 / scale);
+				let baseline = snap(top + line.baseline);
+				let y = snap(baseline + metrics.underline_offset);
+				let (x0, x1) = (ox + f32::from(s) * m.w, ox + f32::from(e) * m.w);
+				gaps.clear();
+				ink_gaps(
+					cx.fonts,
+					shaped,
+					shaped.left(ox, m),
+					(y - baseline, y + t - baseline),
+					t,
+					gaps,
+				);
+				skip_ink_line(cx, (x0, x1), y, t, gaps, &gfx::Paint::Solid(inks.link));
 			}
-			skip_ink_line(cx, (x0, x1), y, t, gaps, &gfx::Paint::Solid(inks.link));
 		}
 		// The extra cursors on this row, over its cells; a covering one shows
 		// the character under it in its ink, as the cursor does.
@@ -1143,8 +1214,11 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 			let rect = shape.of(cell, THIN);
 			cx.scene
 				.fill(rect, shape.radii(rect), &gfx::Paint::Solid(fill));
-			// In a word whose letters join, what lies under the cursor.
-			if shape.covers() && in_word(runs, col) {
+			// A joined word or sized block: recolor only the ink inside the
+			// cursor.
+			if shape.covers()
+				&& (under_cursor.is_some_and(|((run, _), _)| sized_ink(run)) || in_word(runs, col))
+			{
 				cx.scene.push_clip(rect, shape.radii(rect));
 				for shaped in shapes.iter().filter(|shaped| shaped.reaches(col)) {
 					cx.scene.glyphs(&shaped.glyphs, &gfx::Paint::Solid(ink));
@@ -1259,10 +1333,14 @@ impl<'a> Whole<'a> {
 		let (mut from, mut to) = (run.col, end);
 		// Up to the next run (one more when that starts with a space); the
 		// row's blank rest after the last.
-		let mut after = runs
-			.get(i + 1)
-			.map_or(1, |next| next.col.saturating_sub(end) + u16::from(next.text.starts_with(' ')));
-		if run.text.contains(joins) {
+		let mut after = if run.multicell.is_some() {
+			0
+		} else {
+			runs
+				.get(i + 1)
+				.map_or(1, |next| next.col.saturating_sub(end) + u16::from(next.text.starts_with(' ')))
+		};
+		if run.multicell.is_none() && run.text.contains(joins) {
 			// One the program gave two columns (OSC 66) stands alone.
 			let letter =
 				|col: u16| matches!(cell_text(runs, col), (text, 1) if text.starts_with(joins));
@@ -1506,6 +1584,34 @@ pub fn cell_fit(
 	sizes.first().copied().filter(|&f| f < 1.0)
 }
 
+fn multicell_frac(b: Multicell) -> Option<f32> {
+	let (n, d) = b.subscale();
+	(n > 0 && d > n).then(|| f32::from(n) / f32::from(d))
+}
+
+fn is_sized_multicell(b: Multicell, cell_w: Option<u16>) -> bool {
+	b.scale() > 1 || multicell_frac(b).is_some() || cell_w.is_none()
+}
+
+/// A covering cursor needs the shaped ink of this block, not a cell glyph.
+pub(super) fn sized_ink(run: &Run) -> bool {
+	run.multicell
+		.is_some_and(|b| is_sized_multicell(b, char_cols(run)))
+}
+
+fn multicell_scale(b: Multicell) -> f32 {
+	f32::from(b.scale()) * multicell_frac(b).unwrap_or(1.0)
+}
+
+fn multicell_y(b: Multicell, row_h: f32) -> f32 {
+	let slack = f32::from(b.cells_high()) * row_h * (1.0 - multicell_frac(b).unwrap_or(1.0));
+	match b.valign() {
+		1 => slack,
+		2 => slack * 0.5,
+		_ => 0.0,
+	}
+}
+
 /// The size a cell's `ink` px is rasterized at to fit `pitch` px: 1 while the
 /// ink fits, else the shrink that fits it. Ink within `tolerance` px of the
 /// cell keeps its size: a glyph a device pixel past its advance reads better
@@ -1654,10 +1760,10 @@ mod tests {
 			.iter()
 			.map(|&(x, cluster)| PlacedGlyph { x, cluster, ..PlacedGlyph::default() })
 			.collect();
-		let line = Line {
-			runs: vec![GlyphRun { glyphs: glyphs.into(), width: end, ..GlyphRun::default() }],
-			..Line::default()
-		};
+		let mut line = Line::default();
+		line
+			.runs
+			.push(GlyphRun { glyphs: glyphs.into(), width: end, ..GlyphRun::default() });
 		let mut shifts = Vec::new();
 		pin(&line, starts, &[], pitch, inset, &mut shifts);
 		line.runs[0]
@@ -2119,5 +2225,95 @@ mod tests {
 		shape(&mut frame);
 		frame.sync_faces(&ui.node(rows).style().computed, 1);
 		assert_eq!(shaped(&frame), 0);
+	}
+
+	#[test]
+	fn osc66_aligns_render_area_bounds_ink_and_keeps_unscaled_sprites() {
+		let mut fonts = fonts();
+		let shape = |fonts: &mut FontSystem, seq: &str, italic: bool| {
+			let mut screen = stencil_term::Screen::new(20, 4);
+			screen.feed(seq.as_bytes());
+			let runs = screen.runs(0);
+			let block = runs[0].multicell.expect("an OSC 66 block");
+			let k = multicell_scale(block);
+			let style = TextStyle {
+				families: font_families("\"Ioskeley Mono Term\""),
+				size: f32::from(LARGE.font) * k,
+				line_height: LineHeight::Px(LARGE.h * k),
+				italic,
+				..TextStyle::default()
+			};
+			let whole = Whole::new(&runs, 0);
+			let item = InlineItem::Text { text: whole.run.text.clone(), style, span: 0 };
+			let para = text::layout(fonts, &[item], None, &ParagraphStyle {
+				white_space: WhiteSpace::Pre,
+				..ParagraphStyle::default()
+			});
+			let mut s = Shaped::new(whole, para, fonts, LARGE, 1.0, &mut Vec::new());
+			s.place(fonts, (0.0, 0.0), GlyphMask::default(), text::TextSnap::default(), 1.0);
+			(block, s)
+		};
+		// Fractional h aligns the render area (`box_w * n/d`): cols 0, 2, 4 in an
+		// 8-col block.
+		let (_, s0) = shape(&mut fonts, "\x1b]66;s=2:w=4:n=1:d=2:h=0;A\x07", false);
+		let (_, s2) = shape(&mut fonts, "\x1b]66;s=2:w=4:n=1:d=2:h=2;A\x07", false);
+		let (_, s1) = shape(&mut fonts, "\x1b]66;s=2:w=4:n=1:d=2:h=1;A\x07", false);
+		assert!((s2.glyphs[0].x - s0.glyphs[0].x - 2.0 * LARGE.w).abs() < 1.0);
+		assert!((s1.glyphs[0].x - s0.glyphs[0].x - 4.0 * LARGE.w).abs() < 1.0);
+		// Without a valid fraction, h and v are ignored; unscaled w=1 keeps its
+		// sprite.
+		let (b_nf, s_nf) = shape(&mut fonts, "\x1b]66;s=2:w=4:h=1:v=1;A\x07", false);
+		assert_eq!((multicell_y(b_nf, LARGE.h), s_nf.shifts.as_slice()), (0.0, &[0.0][..]));
+		let (_, s_sp) = shape(&mut fonts, "\x1b]66;w=1;\u{2588}\x07", false);
+		assert_eq!(s_sp.strokes.len(), 1);
+		// Overflowing fixed-width runs (including italic) keep both ink edges
+		// inside `cols * m.w`.
+		for (seq, cols, italic) in
+			[("\x1b]66;s=2:w=1;WIDE\x07", 2.0, true), ("\x1b]66;w=1;WIDE\x07", 1.0, false)]
+		{
+			let (_, sf) = shape(&mut fonts, seq, italic);
+			let mut i = 0;
+			for r in &sf.para.lines[0].runs {
+				for g in &r.glyphs {
+					if let Some(b) = fonts.ink(r.font, g.glyph) {
+						let sz = r.size * sf.sizes[i];
+						assert!(
+							sf.glyphs[i].x + b.x * sz >= -NEAR
+								&& sf.glyphs[i].x + (b.x + b.w) * sz <= cols * LARGE.w + NEAR
+						);
+					}
+					i += 1;
+				}
+			}
+		}
+		// Overflowing fractional runs keep the same fitted size and stay inside
+		// their `box_w * n/d` render area across h=0, 2, 1.
+		let mut base_sz = None;
+		for (h, start) in [(0, 0.0), (2, 0.5), (1, 1.0)] {
+			let (_, sf) = shape(&mut fonts, &format!("\x1b]66;s=2:w=1:n=1:d=2:h={h};WIDE\x07"), false);
+			assert_eq!(*base_sz.get_or_insert(sf.sizes[0]), sf.sizes[0]);
+			let mut i = 0;
+			for r in &sf.para.lines[0].runs {
+				for g in &r.glyphs {
+					if let Some(b) = fonts.ink(r.font, g.glyph) {
+						let sz = r.size * sf.sizes[i];
+						assert!(sf.glyphs[i].x + b.x * sz >= start * LARGE.w - NEAR);
+						assert!(sf.glyphs[i].x + (b.x + b.w) * sz <= (start + 1.0) * LARGE.w + NEAR);
+					}
+					i += 1;
+				}
+			}
+		}
+		// Ordinary cells flanking a multicell continuation row stay separate
+		// runs.
+		let mut s = stencil_term::Screen::new(10, 3);
+		s.feed(b" \x1b]66;s=2;A\x07\x1b[2;1HL\x1b[2;4HR");
+		let r1 = s.runs(1);
+		assert_eq!(
+			r1.iter()
+				.map(|r| (r.col, r.text.as_str()))
+				.collect::<Vec<_>>(),
+			[(0, "L"), (3, "R")]
+		);
 	}
 }

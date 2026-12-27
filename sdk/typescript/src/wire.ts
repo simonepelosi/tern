@@ -290,22 +290,46 @@ function valueByte(b: number): boolean {
    return b >= 0x21 && b <= 0x7e && b !== 0x3b;
 }
 
+/** Where the run of bytes `member` takes, from a position on, ends. */
+type RunEnd = (at: number) => number;
+
+/** A `RunEnd` over `bytes` that remembers the last run, so nearby positions don't scan it again. */
+function runEnds(bytes: Uint8Array, member: (b: number) => boolean): RunEnd {
+   let from = -1;
+   let end = -1;
+   return at => {
+      if (at >= from && at <= end) return end;
+      let i = at;
+      while (i !== from && i < bytes.length && member(bytes[i] ?? 0)) i++;
+      if (i !== from) end = i;
+      from = at;
+      return end;
+   };
+}
+
 /** Whether `bytes` from `at` leads with a parameter-shaped segment (`key=value;`). */
-export function leadsWithParameter(bytes: Uint8Array, at: number): boolean {
-   let i = at;
-   while (i < bytes.length && keyByte(bytes[i] ?? 0)) i++;
-   if (i === at || bytes[i] !== 0x3d) return false;
-   i++;
-   while (i < bytes.length && valueByte(bytes[i] ?? 0)) i++;
-   return bytes[i] === 0x3b;
+export function leadsWithParameter(
+   bytes: Uint8Array,
+   at: number,
+   keyEnd: RunEnd = runEnds(bytes, keyByte),
+   valueEnd: RunEnd = runEnds(bytes, valueByte)
+): boolean {
+   const eq = keyEnd(at);
+   return eq !== at && bytes[eq] === 0x3d && bytes[valueEnd(eq + 1)] === 0x3b;
 }
 
 /** Where the chunk of `body` starting at `start` ends, as Tern's `chunk_end`. */
-function chunkEnd(body: Uint8Array, start: number, limit: number): number {
+function chunkEnd(
+   body: Uint8Array,
+   start: number,
+   limit: number,
+   keyEnd: RunEnd,
+   valueEnd: RunEnd
+): number {
    const target = start + Math.max(1, limit);
    if (target >= body.length) return body.length;
    const safe = (at: number): boolean =>
-      ((body[at] ?? 0) & 0xc0) !== 0x80 && !leadsWithParameter(body, at);
+      ((body[at] ?? 0) & 0xc0) !== 0x80 && !leadsWithParameter(body, at, keyEnd, valueEnd);
    for (let at = target; at > start; at--) if (safe(at)) return at;
    for (let at = target + 1; at < body.length; at++) if (safe(at)) return at;
    return body.length;
@@ -314,9 +338,11 @@ function chunkEnd(body: Uint8Array, start: number, limit: number): number {
 /** Splits a body into chunk bodies Tern's parser reads back whole (Tern's `tsp_chunks`). */
 export function chunks(body: Uint8Array, limit: number): Uint8Array[] {
    const out: Uint8Array[] = [];
+   const keyEnd = runEnds(body, keyByte);
+   const valueEnd = runEnds(body, valueByte);
    let start = 0;
    while (start < body.length) {
-      const end = chunkEnd(body, start, limit);
+      const end = chunkEnd(body, start, limit, keyEnd, valueEnd);
       out.push(body.subarray(start, end));
       start = end;
    }
@@ -336,31 +362,62 @@ export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
    return out;
 }
 
-/** One APC string: `ESC _ tsp;<verb>;<params>;<body> ESC \`. */
-function apc(verb: string, params: readonly Param[], body: Uint8Array): Uint8Array {
-   let head = `${verb};`;
-   for (const [key, value] of params) head += `${key}=${value};`;
-   return concatBytes([APC_START, encoder.encode(head), body, ST]);
+/**
+ * `verb` as framed. Throws a `RangeError` for a byte the framing does not allow:
+ * an ESC there or in a parameter would end the message early and leave the rest
+ * to the terminal as escape sequences.
+ */
+function encodeVerb(verb: string): Uint8Array {
+   const bytes = encoder.encode(verb);
+   if (bytes.length === 0 || !bytes.every(valueByte)) {
+      throw new RangeError(`invalid verb ${JSON.stringify(verb)}`);
+   }
+   return encoder.encode(`${verb};`);
 }
 
-/** Frames `body` as one message of `verb`, chunked when it is over the limit. */
+/** `params` as framed; throws a `RangeError` as {@link encodeVerb} does. */
+function encodeParams(params: readonly Param[]): Uint8Array {
+   let head = '';
+   for (const [key, value] of params) {
+      if (
+         key === '' ||
+         !encoder.encode(key).every(keyByte) ||
+         !encoder.encode(value).every(valueByte)
+      ) {
+         throw new RangeError(
+            `invalid parameter ${JSON.stringify(key)}=${JSON.stringify(value)}: a value is printable ASCII without spaces or ';'`
+         );
+      }
+      head += `${key}=${value};`;
+   }
+   return encoder.encode(head);
+}
+
+/**
+ * Frames `body` as one message of `verb`, chunked when it is over the limit.
+ * Throws a `RangeError` when the verb, a parameter or the chunk id holds a byte
+ * that the framing does not allow.
+ */
 export function encodeMessage(
    verb: string,
    body: string | Uint8Array,
    options: EncodeOptions = {}
 ): Uint8Array {
    const bytes = typeof body === 'string' ? encoder.encode(body) : body;
-   const params = options.params ?? [];
    const limit = options.limit ?? DEFAULT_APC;
-   if (bytes.length <= limit) return apc(verb, params, bytes);
+   // One APC string: `ESC _ tsp;<verb>;<params>;<body> ESC \`.
+   const start = concatBytes([APC_START, encodeVerb(verb)]);
+   const head = encodeParams(options.params ?? []);
+   if (bytes.length <= limit) return concatBytes([start, head, bytes, ST]);
    const id = options.chunk ? options.chunk() : '0';
+   const last = encodeParams([['c', id]]);
+   const more = concatBytes([last, encodeParams([['m', '1']])]);
    const pieces = chunks(bytes, limit);
    const out: Uint8Array[] = [];
    pieces.forEach((piece, i) => {
-      const last = i === pieces.length - 1;
-      const head: Param[] = i === 0 ? [...params, ['c', id]] : [['c', id]];
-      if (!last) head.push(['m', '1']);
-      out.push(apc(verb, head, piece));
+      out.push(start);
+      if (i === 0) out.push(head);
+      out.push(i === pieces.length - 1 ? last : more, piece, ST);
    });
    return concatBytes(out);
 }
@@ -387,7 +444,10 @@ export function blobId(bytes: Uint8Array): string {
    return createHash('sha256').update(bytes).digest('hex');
 }
 
-/** Encodes a blob (`b`); throws a `RangeError` for more than 16 MiB. */
+/**
+ * Encodes a blob (`b`); throws a `RangeError` for more than 16 MiB, or a `mime`
+ * that is not printable ASCII without spaces or `;`.
+ */
 export function encodeBlob(
    bytes: Uint8Array,
    mime?: string,
@@ -750,6 +810,12 @@ function num(raw: JsonObject, key: string): number | undefined {
    return typeof v === 'number' ? v : undefined;
 }
 
+/** A whole number of at least 1. */
+function count(raw: JsonObject, key: string): number | undefined {
+   const v = num(raw, key);
+   return v !== undefined && v >= 1 && Number.isInteger(v) ? v : undefined;
+}
+
 function bool(raw: JsonObject, key: string): boolean | undefined {
    const v = raw[key];
    return typeof v === 'boolean' ? v : undefined;
@@ -977,8 +1043,8 @@ export function decodeReply(raw: JsonObject): Reply {
             ver: str(raw, 'ver') ?? '',
             kinds: strings(raw, 'kinds') ?? [...KINDS],
             features: strings(raw, 'features') ?? [],
-            apc: num(raw, 'apc') ?? DEFAULT_APC,
-            credits: num(raw, 'credits') ?? DEFAULT_CREDITS,
+            apc: count(raw, 'apc') ?? DEFAULT_APC,
+            credits: count(raw, 'credits') ?? DEFAULT_CREDITS,
             cols: num(raw, 'cols') ?? 80,
             cell: cell(raw) ?? { w: 8, h: 16 },
             dark: bool(raw, 'dark') ?? true,

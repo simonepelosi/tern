@@ -86,9 +86,9 @@ impl Attempts {
 
 /// The daemon's tray helper.
 pub(super) struct Tray {
-	/// The executable and the socket a helper is started with; `None`: this
-	/// daemon starts none.
-	launch:    Option<(PathBuf, PathBuf)>,
+	/// The executable a helper is started with; `None`: this daemon starts
+	/// none.
+	launch:    Option<PathBuf>,
 	/// The helper started last and when, until it is seen to have exited.
 	helper:    Option<(Child, Instant)>,
 	/// The helpers that ended young.
@@ -138,10 +138,11 @@ impl Tray {
 	/// as Tern, and opening Tern would activate it instead of opening a window.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	pub(super) fn of(socket: &Path, wanted: bool, notes: &Arc<super::Notes>) -> Self {
-		let own = stencil_os::user::Env::current()
-			.path(crate::daemon::SOCKET_ENV)
-			.is_none()
-			&& crate::daemon::socket_path().as_deref() == Some(socket);
+		let own = crate::daemon::is_own_daemon(
+			socket,
+			stencil_os::user::Env::current(),
+			crate::daemon::elevated(),
+		);
 		let launch = (own && graphical())
 			.then(std::env::current_exe)
 			.and_then(|exe| {
@@ -152,7 +153,7 @@ impl Tray {
 			})
 			.map(|exe| {
 				let tern = <crate::view::Tern as stencil_window::App>::identity();
-				(stencil_platform::helper_program(&tern, &exe), socket.to_path_buf())
+				stencil_platform::helper_program(&tern, &exe)
 			});
 		let watch = launch.as_ref().and_then(|_| watch_setting(notes));
 		Self { launch, wanted, _watch: watch, ..Self::none() }
@@ -243,10 +244,10 @@ impl Daemon {
 		if attached.is_some() || tray.helper.is_some() || !tray.attempts.may_start(now) {
 			return;
 		}
-		let Some((exe, socket)) = &tray.launch else {
+		let Some(exe) = &tray.launch else {
 			return;
 		};
-		match launch(exe, socket) {
+		match launch(exe) {
 			Ok(child) => {
 				tracing::info!(pid = child.id(), "tray helper started");
 				tray.helper = Some((child, now));
@@ -365,20 +366,29 @@ fn watch_setting(notes: &Arc<super::Notes>) -> Option<FileWatch> {
 	Some(watch)
 }
 
-/// Starts `exe`'s `tern tray` for the daemon on `socket`, as the daemon
-/// itself is started (`client::start_daemon`): no stdio, on Unix its own
-/// process group, on Windows no console.
-///
-/// # Errors
-/// When the process cannot start.
-fn launch(exe: &Path, socket: &Path) -> io::Result<Child> {
+/// `exe`'s `tern tray`, with no stdio. It finds this daemon as windows do
+/// ([`crate::daemon::socket_path`]), for only the user's own daemon starts
+/// one ([`Tray::of`]). [`crate::daemon::SOCKET_ENV`] stays unset: a daemon
+/// or window the helper starts would inherit it, and that daemon would take
+/// itself for one moved elsewhere and show no tray.
+fn helper_command(exe: &Path) -> Command {
 	let mut command = Command::new(exe);
 	command
 		.arg("tray")
-		.env(crate::daemon::SOCKET_ENV, socket)
 		.stdin(Stdio::null())
 		.stdout(Stdio::null())
 		.stderr(Stdio::null());
+	command
+}
+
+/// Starts `exe`'s `tern tray` ([`helper_command`]) as the daemon itself is
+/// started (`client::start_daemon`): on Unix in its own process group, on
+/// Windows with no console.
+///
+/// # Errors
+/// When the process cannot start.
+fn launch(exe: &Path) -> io::Result<Child> {
+	let mut command = helper_command(exe);
 	#[cfg(unix)]
 	{
 		use std::os::unix::process::CommandExt as _;
@@ -475,6 +485,52 @@ mod tests {
 		assert!(!attempts.may_start(now + Duration::from_secs(3600)), "never again");
 	}
 
+	/// A daemon the tray helper starts inherits the helper's environment: it
+	/// shows a tray again on the user's own socket, elevated or not, and one
+	/// moved with [`crate::daemon::SOCKET_ENV`] shows none.
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	#[test]
+	fn a_daemon_the_helper_starts_shows_a_tray_of_its_own() {
+		use std::ffi::{OsStr, OsString};
+
+		use stencil_os::user::Env;
+
+		use crate::daemon::{SOCKET_ENV, is_own_daemon, own_socket_path_in};
+
+		let user = |key: &str| match key {
+			"USERNAME" => Some(OsString::from("alice")),
+			"HOME" => Some(OsString::from("/home/alice")),
+			"XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+			_ => None,
+		};
+		let command = helper_command(Path::new("tern"));
+		// The daemon's environment, with what the command changes in it.
+		let helper = |key: &str| match command.get_envs().find(|(name, _)| *name == key) {
+			Some((_, value)) => value.map(OsStr::to_owned),
+			None => user(key),
+		};
+		for elevated in [false, true] {
+			let own = own_socket_path_in(Env::new(&user), elevated).expect("the user's own socket");
+			if cfg!(windows) {
+				let pipe = if elevated {
+					r"\\.\pipe\tern-alice-admin"
+				} else {
+					r"\\.\pipe\tern-alice"
+				};
+				assert_eq!(own, Path::new(pipe));
+			}
+			assert!(is_own_daemon(&own, Env::new(&helper), elevated), "elevated: {elevated}");
+			let moved = |key: &str| {
+				if key == SOCKET_ENV {
+					Some(own.clone().into_os_string())
+				} else {
+					user(key)
+				}
+			};
+			assert!(!is_own_daemon(&own, Env::new(&moved), elevated), "moved, elevated: {elevated}");
+		}
+	}
+
 	/// Connection `conn` of `daemon` says hello as `kind` for window key
 	/// `window` (with an `identity`: through the network service); its
 	/// frames arrive on the receiver.
@@ -493,6 +549,7 @@ mod tests {
 			window: window.to_owned(),
 			fresh: false,
 			every: false,
+			native: false,
 		};
 		daemon.note(Note::Request(conn, hello));
 		heard(&rx);

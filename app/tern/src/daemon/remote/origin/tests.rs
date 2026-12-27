@@ -1,7 +1,5 @@
 use std::sync::Weak;
 
-use tokio::io::AsyncReadExt as _;
-
 use super::*;
 
 /// A current-thread runtime.
@@ -166,24 +164,143 @@ fn forwarded_ports_let_through_only_what_carries_the_secret() {
 	assert!(!carries(&head("GET /.tern-gate/s3cret/9/app HTTP/1.1", None)));
 }
 
-/// The page's server never sees the gate's cookie: it leaves the request,
-/// the page's own cookies stay, and a `Cookie` header holding only it goes.
+/// The page's server never sees the gate's cookie, persistent connections
+/// are rewritten to close after one request unless both `Connection: upgrade`
+/// and `Upgrade` are present, and ambiguous framing headers are rejected.
 #[test]
-fn forwarded_requests_drop_the_gate_cookie() {
-	let mixed = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\nCookie: a=1; tern-7=s3cret; b=2\r\n\r\n";
+fn forwarded_requests_drop_the_gate_cookie_and_force_close() {
+	let mixed = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: keep-alive\r\nKeep-Alive: \
+	              timeout=5\r\nProxy-Connection: keep-alive\r\nCookie: a=1; tern-7=s3cret; b=2\r\n\r\n";
+	let parsed = forward_head(mixed, "tern-7").expect("valid");
+	assert!(!parsed.head_request);
+	assert_eq!(parsed.body, ForwardBody::Empty);
+	assert!(parsed.upgrade.is_empty());
 	assert_eq!(
-		uncookied(mixed, "tern-7"),
-		b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\nCookie: a=1; b=2\r\n\r\n".to_vec()
+		parsed.head,
+		b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\nCookie: a=1; b=2\r\nConnection: close\r\n\r\n"
 	);
-	let alone = b"GET / HTTP/1.1\r\ncookie: tern-7=s3cret\r\nAccept: */*\r\n\r\n";
-	assert_eq!(uncookied(alone, "tern-7"), b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\n".to_vec());
+
+	let alone = b"HEAD /app HTTP/1.1\r\ncookie: tern-7=s3cret\r\nAccept: */*\r\n\r\n";
+	let parsed = forward_head(alone, "tern-7").expect("valid");
+	assert!(parsed.head_request);
+	assert_eq!(parsed.body, ForwardBody::Empty);
+	assert!(parsed.upgrade.is_empty());
+	assert_eq!(parsed.head, b"HEAD /app HTTP/1.1\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+
+	let upgrade = b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: keep-alive, \
+	                Upgrade\r\nUpgrade: websocket\r\nCookie: a=1; tern-7=s3cret\r\n\r\n";
+	let parsed = forward_head(upgrade, "tern-7").expect("valid");
+	assert!(!parsed.head_request);
+	assert_eq!(parsed.body, ForwardBody::Empty);
+	assert_eq!(parsed.upgrade, vec![b"websocket".to_vec()]);
+	assert_eq!(
+		parsed.head,
+		b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: Upgrade\r\nUpgrade: \
+		  websocket\r\nCookie: a=1\r\n\r\n"
+	);
+
+	// `Upgrade` without `Connection: upgrade` is downgraded to a normal close
+	// request with no upgrade eligibility.
+	let bare_upgrade =
+		b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:9\r\nUpgrade: websocket\r\nCookie: tern-7=s3cret\r\n\r\n";
+	let parsed = forward_head(bare_upgrade, "tern-7").expect("valid");
+	assert!(parsed.upgrade.is_empty());
+	assert_eq!(parsed.head, b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: close\r\n\r\n");
+
+	// `Upgrade` paired with a fixed body still tracks HTTP body framing.
+	let upgrade_with_len = b"POST /ws HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: \
+	                         Upgrade\r\nUpgrade: websocket\r\nContent-Length: 4\r\n\r\n";
+	let parsed = forward_head(upgrade_with_len, "tern-7").expect("valid");
+	assert_eq!(parsed.body, ForwardBody::Fixed(4));
+	assert_eq!(parsed.upgrade, vec![b"websocket".to_vec()]);
+
+	// Valid `Transfer-Encoding` uses chunked framing; non-UTF-8 extension header
+	// bytes survive untouched.
+	let chunked = b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:9\r\nX-Opaque: \
+	                \xff\xfe\r\nTransfer-Encoding: gzip, chunked\r\nCookie: tern-7=s3cret\r\n\r\n";
+	assert!(carries(chunked, "tern-7", "s3cret"));
+	let parsed = forward_head(chunked, "tern-7").expect("valid");
+	assert_eq!(parsed.body, ForwardBody::Chunked);
+	assert_eq!(
+		parsed.head,
+		b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:9\r\nX-Opaque: \xff\xfe\r\nTransfer-Encoding: \
+		  gzip, chunked\r\nConnection: close\r\n\r\n"
+	);
+
+	// Unsupported, non-final, or duplicate `Transfer-Encoding` and conflicting
+	// framing are rejected with `400 Bad Request`.
+	for bad in [
+		&b"POST /api HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10\r\nCookie: tern-7=s3cret\r\n\r\n"[..],
+		b"POST /api HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nCookie: tern-7=s3cret\r\n\r\n",
+		b"POST /api HTTP/1.1\r\nTransfer-Encoding: foo\r\n\r\n",
+		b"POST /api HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+		b"POST /api HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+		b"POST /api HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+		b"GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+	] {
+		assert_eq!(forward_head(bad, "tern-7"), Err(Status::Bad), "{bad:?}");
+	}
+}
+
+#[test]
+fn response_heads_replace_keep_alive_with_close_except_informational_and_upgrade() {
+	let keep = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: \
+	             timeout=5\r\n\r\n";
+	let (out, kind) = close_response_head(keep, false, &[]).expect("valid 200");
+	assert_eq!(kind, ResponseHead::Final(DownBody::Fixed(2)));
+	assert_eq!(out, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n");
+
+	// Non-UTF-8 reason phrase and header bytes still rewrite persistence and
+	// preserve `Content-Length` instead of falling back to close-delimited.
+	let non_utf8 = b"HTTP/1.1 200 \xffOK\r\nX-Note: caf\xe9\r\nContent-Length: 2\r\nConnection: \
+	                 keep-alive\r\n\r\n";
+	let (out, kind) = close_response_head(non_utf8, false, &[]).expect("valid non-utf8 200");
+	assert_eq!(kind, ResponseHead::Final(DownBody::Fixed(2)));
+	assert_eq!(
+		out,
+		b"HTTP/1.1 200 \xffOK\r\nX-Note: caf\xe9\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+	);
+
+	let switching = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: \
+	                  Upgrade\r\n\r\n";
+	let requested = vec![b"websocket".to_vec()];
+	let (out, kind) = close_response_head(switching, false, &requested).expect("matching 101");
+	assert_eq!(kind, ResponseHead::Upgrade);
+	assert_eq!(out, switching);
+
+	// Unexpected, unconfirmed, or protocol-mismatched `101` responses fail.
+	assert_eq!(
+		close_response_head(switching, false, &[])
+			.unwrap_err()
+			.kind(),
+		io::ErrorKind::InvalidData
+	);
+	let missing_conn = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+	assert_eq!(
+		close_response_head(missing_conn, false, &requested)
+			.unwrap_err()
+			.kind(),
+		io::ErrorKind::InvalidData
+	);
+	let mismatched = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: \
+	                   Upgrade\r\n\r\n";
+	assert_eq!(
+		close_response_head(mismatched, false, &requested)
+			.unwrap_err()
+			.kind(),
+		io::ErrorKind::InvalidData
+	);
+
+	let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+	let (out, kind) = close_response_head(interim, false, &requested).expect("100");
+	assert_eq!(kind, ResponseHead::Informational);
+	assert_eq!(out, interim);
 }
 
 /// A `localhost` address loads through the gate on the files server, never
-/// on its forwarded port, where a web view sends a page's next load on a
-/// connection already let through to the host; the gate sets the cookie
-/// and sends the page on to its port (never to another site), and what the
-/// web view reports at either maps back to the host's address. A gate
+/// on its forwarded port, which sends requests on to the host. The gate sets
+/// the cookie and sends the page on to its port (never to another site), and
+/// what the web view reports at either maps back to the host's address. A gate
 /// address with another secret, or of a port not forwarded, opens nothing.
 #[test]
 fn localhost_addresses_open_through_the_files_server() {
@@ -285,5 +402,421 @@ fn the_files_server_streams_what_the_window_reads_from_the_host() {
 		let outside = request(&format!("/{token}/../../.ssh/id_ed25519")).await;
 		assert!(outside.starts_with("HTTP/1.1 403 "), "{outside}");
 		assert!(origin.taken.is_empty(), "nothing asked of the window");
+	});
+}
+
+/// Per-operation timeout for loopback forwarding tests so regressions surface
+/// as explicit failures instead of hanging.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn timed<F: std::future::Future>(label: &str, fut: F) -> F::Output {
+	tokio::time::timeout(IO_TIMEOUT, fut)
+		.await
+		.unwrap_or_else(|_| panic!("{label} timed out"))
+}
+
+async fn read_head_timed(host: &mut tokio::io::DuplexStream) -> Vec<u8> {
+	timed("read request head", async {
+		let mut buf = Vec::new();
+		let mut tmp = [0u8; 1024];
+		while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+			let n = host.read(&mut tmp).await.expect("host reads head");
+			assert!(n > 0, "unexpected EOF reading head");
+			buf.extend_from_slice(&tmp[..n]);
+		}
+		buf
+	})
+	.await
+}
+
+async fn answer_bytes_timed(stream: &mut TcpStream) -> Vec<u8> {
+	timed("client reads answer", async {
+		let mut read = Vec::new();
+		stream.read_to_end(&mut read).await.expect("an answer");
+		read
+	})
+	.await
+}
+
+async fn answer_timed(stream: &mut TcpStream) -> String {
+	String::from_utf8(answer_bytes_timed(stream).await).expect("text")
+}
+
+/// Connects a local client TCP pair through `forward_connection` to an
+/// in-memory `(host_recv, host_send)` tunnel pair.
+async fn spawn_forwarded(
+	raw_request: Vec<u8>,
+	cookie: &str,
+) -> (TcpStream, tokio::io::DuplexStream, tokio::task::JoinHandle<io::Result<()>>) {
+	let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+		.await
+		.expect("listener");
+	let addr = listener.local_addr().expect("addr");
+	let mut client = timed("connect", TcpStream::connect(addr))
+		.await
+		.expect("connect");
+	let (mut proxy_tcp, _) = timed("accept", listener.accept()).await.expect("accept");
+	timed("write request", client.write_all(&raw_request))
+		.await
+		.expect("write request");
+
+	let (head, rest) = timed("read_head", pages::read_head(&mut proxy_tcp))
+		.await
+		.expect("read head");
+	let req = forward_head(&head, cookie).expect("forward_head");
+	let (proxy_end, host_end) = tokio::io::duplex(64 << 10);
+	let (recv, send) = tokio::io::split(proxy_end);
+	let handle = tokio::spawn(forward_connection(proxy_tcp, send, recv, req, rest));
+	(client, host_end, handle)
+}
+
+/// A separator arriving in the same read as the excess byte does not
+/// change the limit on a response head or a chunk line.
+#[test]
+fn forwarded_head_limits_include_the_separator() {
+	runtime().block_on(async {
+		let mut buf = vec![b'x'; MAX_HEAD - 3];
+		let err = read_head_from(&mut &b"\r\n\r\n"[..], &mut buf)
+			.await
+			.expect_err("oversized response head");
+		assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+		let mut buf = vec![b'0'; MAX_HEAD - 1];
+		let err = read_crlf_line(&mut &b"\r\n"[..], &mut buf)
+			.await
+			.expect_err("oversized chunk line");
+		assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+	});
+}
+
+/// The host can reject an upload before it starts. The client ends its
+/// write half on seeing the rejection, but still reads the explanation.
+#[test]
+fn a_refused_upload_still_delivers_the_response_body() {
+	runtime().block_on(async {
+		let req = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nExpect: \
+		            100-continue\r\nCookie: tern-7=s3cret\r\n\r\n";
+		let (mut client, mut host, proxy) = spawn_forwarded(req.to_vec(), "tern-7").await;
+		let _ = read_head_timed(&mut host).await;
+		host
+			.write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\n\r\n")
+			.await
+			.expect("refused");
+		let (head, _) = timed("refusal", pages::read_head(&mut client))
+			.await
+			.expect("head");
+		assert!(head.starts_with(b"HTTP/1.1 413 "));
+		client.shutdown().await.expect("no upload");
+		let mut byte = [0];
+		assert_eq!(
+			timed("end of upload", host.read(&mut byte))
+				.await
+				.expect("read"),
+			0
+		);
+		host.write_all(b"big").await.expect("explanation");
+		assert_eq!(answer_timed(&mut client).await, "big");
+		timed("proxy", proxy)
+			.await
+			.expect("proxy task")
+			.expect("ok");
+	});
+}
+
+#[test]
+fn forwarded_connections_block_keep_alive_and_pipelined_cookie_leaks() {
+	let rt = runtime();
+	rt.block_on(async {
+		let mut tmp = [0u8; 1024];
+
+		// 1. Stubborn Keep-Alive server + pipelined second request carrying
+		//    secret cookie.
+		let reqs = concat!(
+			"GET /first HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nCookie: keep=1; \
+			 tern-7=s3cret\r\n\r\n",
+			"GET /second HTTP/1.1\r\nHost: localhost\r\nCookie: tern-7=s3cret\r\n\r\n",
+		)
+		.as_bytes()
+		.to_vec();
+		let (mut client, mut host, proxy_task) = spawn_forwarded(reqs, "tern-7").await;
+		let buf = read_head_timed(&mut host).await;
+		let received = String::from_utf8_lossy(&buf);
+		assert!(received.contains("Connection: close\r\n"), "{received}");
+		assert!(received.contains("Cookie: keep=1\r\n"), "{received}");
+		assert!(!received.contains("s3cret"), "{received}");
+		assert!(!received.contains("/second"), "{received}");
+
+		host
+			.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+			.await
+			.expect("host replies");
+		let resp = answer_timed(&mut client).await;
+		assert!(resp.contains("Connection: close\r\n"), "{resp}");
+		assert!(resp.ends_with("\r\n\r\nok"), "{resp}");
+		let mut tail = Vec::new();
+		timed("host tail 1", host.read_to_end(&mut tail))
+			.await
+			.expect("eof");
+		let tail_text = String::from_utf8_lossy(&tail);
+		assert!(!tail_text.contains("s3cret") && !tail_text.contains("/second"), "{tail_text}");
+		timed("proxy 1", proxy_task)
+			.await
+			.expect("proxy task")
+			.expect("ok");
+
+		// 2. POST with Content-Length: 5 followed immediately by pipelined second
+		//    request.
+		let post = concat!(
+			"POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nCookie: \
+			 tern-7=s3cret\r\n\r\n",
+			"hello",
+			"GET /leak HTTP/1.1\r\nHost: localhost\r\nCookie: tern-7=s3cret\r\n\r\n",
+		)
+		.as_bytes()
+		.to_vec();
+		let (mut client, mut host, proxy_task) = spawn_forwarded(post, "tern-7").await;
+		let received = timed("read post body", async {
+			let mut received = Vec::new();
+			loop {
+				if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n")
+					&& received.len() >= pos + 4 + 5
+				{
+					return received;
+				}
+				let n = host.read(&mut tmp).await.expect("host reads post");
+				assert!(n > 0);
+				received.extend_from_slice(&tmp[..n]);
+			}
+		})
+		.await;
+		let received_str = String::from_utf8_lossy(&received);
+		assert!(received_str.ends_with("\r\n\r\nhello"), "{received_str}");
+		assert!(
+			!received_str.contains("/leak") && !received_str.contains("s3cret"),
+			"{received_str}"
+		);
+		// Confirm the request write side has not prematurely sent FIN before
+		// server replies.
+		tokio::task::yield_now().await;
+		let mut probe = [0u8; 16];
+		let mut read_buf = tokio::io::ReadBuf::new(&mut probe);
+		let polled = std::future::poll_fn(|cx| {
+			std::task::Poll::Ready(std::pin::Pin::new(&mut host).poll_read(cx, &mut read_buf))
+		})
+		.await;
+		assert!(polled.is_pending(), "host stream should remain open without premature FIN");
+		host
+			.write_all(
+				b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: \
+		                  keep-alive\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+			)
+			.await
+			.expect("host chunked reply");
+		let resp = answer_timed(&mut client).await;
+		assert!(resp.contains("Connection: close\r\n"), "{resp}");
+		assert!(resp.ends_with("2\r\nok\r\n0\r\n\r\n"), "{resp}");
+		let mut tail = Vec::new();
+		timed("host tail 2", host.read_to_end(&mut tail))
+			.await
+			.expect("eof");
+		assert!(!String::from_utf8_lossy(&tail).contains("s3cret"));
+		timed("proxy 2", proxy_task)
+			.await
+			.expect("proxy task")
+			.expect("ok");
+
+		// 3. POST with Transfer-Encoding: chunked followed immediately by
+		//    pipelined `/leak` carrying the secret cookie.
+		let chunked_post = concat!(
+			"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nCookie: \
+			 tern-7=s3cret\r\n\r\n",
+			"5\r\nhello\r\n0\r\n\r\n",
+			"GET /leak HTTP/1.1\r\nHost: localhost\r\nCookie: tern-7=s3cret\r\n\r\n",
+		)
+		.as_bytes()
+		.to_vec();
+		let (mut client, mut host, proxy_task) = spawn_forwarded(chunked_post, "tern-7").await;
+		let received = timed("read chunked post", async {
+			let mut received = Vec::new();
+			loop {
+				if received.windows(5).any(|w| w == b"0\r\n\r\n") {
+					return received;
+				}
+				let n = host.read(&mut tmp).await.expect("host reads chunked post");
+				assert!(n > 0);
+				received.extend_from_slice(&tmp[..n]);
+			}
+		})
+		.await;
+		let received_str = String::from_utf8_lossy(&received);
+		assert!(received_str.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), "{received_str}");
+		assert!(
+			!received_str.contains("/leak") && !received_str.contains("s3cret"),
+			"{received_str}"
+		);
+		host
+			.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+			.await
+			.expect("host chunked post reply");
+		let resp = answer_timed(&mut client).await;
+		assert!(resp.contains("Connection: close\r\n"), "{resp}");
+		assert!(resp.ends_with("\r\n\r\nok"), "{resp}");
+		let mut tail = Vec::new();
+		timed("host tail 3", host.read_to_end(&mut tail))
+			.await
+			.expect("eof");
+		assert!(!String::from_utf8_lossy(&tail).contains("s3cret"));
+		timed("proxy 3", proxy_task)
+			.await
+			.expect("proxy task")
+			.expect("ok");
+
+		// 4. Upgrade with pipelined `/leak` bytes withheld until `101`, then
+		//    discarded when host rejects with `200 OK`.
+		let rejected_ws = concat!(
+			"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: \
+			 websocket\r\nCookie: tern-7=s3cret\r\n\r\n",
+			"GET /leak HTTP/1.1\r\nHost: localhost\r\nCookie: tern-7=s3cret\r\n\r\n",
+		)
+		.as_bytes()
+		.to_vec();
+		let (mut client, mut host, proxy_task) = spawn_forwarded(rejected_ws, "tern-7").await;
+		let head_buf = read_head_timed(&mut host).await;
+		let head_str = String::from_utf8_lossy(&head_buf);
+		assert!(!head_str.contains("s3cret") && !head_str.contains("/leak"), "{head_str}");
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		let mut read_buf = tokio::io::ReadBuf::new(&mut probe);
+		let polled = std::future::poll_fn(|cx| {
+			std::task::Poll::Ready(std::pin::Pin::new(&mut host).poll_read(cx, &mut read_buf))
+		})
+		.await;
+		assert!(polled.is_pending(), "pipelined upgrade bytes must stay buffered before 101");
+		host
+			.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndeny")
+			.await
+			.expect("host reply");
+		let resp = answer_timed(&mut client).await;
+		assert!(resp.contains("Connection: close\r\n"), "{resp}");
+		assert!(resp.ends_with("deny"), "{resp}");
+		let mut tail = Vec::new();
+		timed("host tail 4", host.read_to_end(&mut tail))
+			.await
+			.expect("eof");
+		assert!(!String::from_utf8_lossy(&tail).contains("s3cret"));
+		timed("proxy 4", proxy_task)
+			.await
+			.expect("proxy task")
+			.expect("ok");
+
+		// 5a. Genuine matching `101 Switching Protocols` unlocks full-duplex
+		//     WebSocket tunnel.
+		let ws = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: \
+		           websocket\r\nCookie: keep=1; tern-7=s3cret\r\n\r\n"
+			.to_vec();
+		let (mut client, mut host, proxy_task) = spawn_forwarded(ws, "tern-7").await;
+		let head_buf = read_head_timed(&mut host).await;
+		let head_str = String::from_utf8_lossy(&head_buf);
+		assert!(head_str.contains("Upgrade: websocket") && !head_str.contains("s3cret"));
+		host
+			.write_all(
+				b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: \
+		                  websocket\r\n\r\n",
+			)
+			.await
+			.expect("101");
+		client.write_all(b"ping").await.expect("client frame");
+		let mut ping = [0u8; 4];
+		timed("host reads ping", host.read_exact(&mut ping))
+			.await
+			.expect("host reads frame");
+		assert_eq!(&ping, b"ping");
+		host.write_all(b"pong").await.expect("host frame");
+		drop(host);
+		client.shutdown().await.expect("client shutdown");
+		let resp = answer_timed(&mut client).await;
+		assert!(resp.contains("HTTP/1.1 101 Switching Protocols"));
+		assert!(resp.ends_with("pong"));
+		timed("proxy 5a", proxy_task)
+			.await
+			.expect("proxy task")
+			.expect("ok");
+
+		// 5b. Mismatched `101` (`Upgrade: h2c` vs requested `websocket`) rejects
+		//     the upgrade instead of unlocking raw client forwarding.
+		let mismatch_ws = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: \
+		                    websocket\r\nCookie: tern-7=s3cret\r\n\r\n"
+			.to_vec();
+		let (mut client, mut host, proxy_task) = spawn_forwarded(mismatch_ws, "tern-7").await;
+		let _ = read_head_timed(&mut host).await;
+		host
+			.write_all(
+				b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+			)
+			.await
+			.expect("mismatched 101");
+		let _ = client
+			.write_all(b"GET /leak HTTP/1.1\r\nCookie: tern-7=s3cret\r\n\r\n")
+			.await;
+		let err = timed("proxy 5b", proxy_task)
+			.await
+			.expect("proxy task")
+			.expect_err("mismatched 101 must fail");
+		assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+		let mut tail = Vec::new();
+		timed("host tail 5b", host.read_to_end(&mut tail))
+			.await
+			.expect("eof");
+		assert!(!String::from_utf8_lossy(&tail).contains("s3cret"));
+
+		// 6. Non-UTF-8 response head with `Content-Length: 2` and `Connection:
+		//    keep-alive` on a host that keeps its stream open.
+		let req = b"GET /bytes HTTP/1.1\r\nHost: localhost\r\nCookie: tern-7=s3cret\r\n\r\n".to_vec();
+		let (mut client, mut host, proxy_task) = spawn_forwarded(req, "tern-7").await;
+		let _ = read_head_timed(&mut host).await;
+		host
+			.write_all(
+				b"HTTP/1.1 200 \xffOK\r\nX-Note: caf\xe9\r\nContent-Length: 2\r\nConnection: \
+		                  keep-alive\r\n\r\nhi",
+			)
+			.await
+			.expect("non-utf8 reply");
+		let resp = answer_bytes_timed(&mut client).await;
+		assert!(
+			resp
+				.windows(b"X-Note: caf\xe9".len())
+				.any(|w| w == b"X-Note: caf\xe9")
+		);
+		assert!(
+			resp
+				.windows(b"Connection: close\r\n".len())
+				.any(|w| w == b"Connection: close\r\n")
+		);
+		assert!(resp.ends_with(b"\r\n\r\nhi"));
+		timed("proxy 6", proxy_task)
+			.await
+			.expect("proxy task")
+			.expect("ok");
+		drop(host);
+
+		// 7. Malformed chunk sizes and bad chunk terminators error immediately
+		//    instead of falling back to raw copy and hanging keep-alive hosts.
+		for malformed in [
+			&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\nzz\r\n"[..],
+			b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nokXX",
+		] {
+			let req =
+				b"GET /bad-chunk HTTP/1.1\r\nHost: localhost\r\nCookie: tern-7=s3cret\r\n\r\n".to_vec();
+			let (_client, mut host, proxy_task) = spawn_forwarded(req, "tern-7").await;
+			let _ = read_head_timed(&mut host).await;
+			host
+				.write_all(malformed)
+				.await
+				.expect("malformed chunked response");
+			let err = timed("proxy 7", proxy_task)
+				.await
+				.expect("proxy task")
+				.expect_err("malformed chunk must fail");
+			assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+			drop(host);
+		}
 	});
 }

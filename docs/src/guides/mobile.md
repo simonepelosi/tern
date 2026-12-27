@@ -67,7 +67,7 @@ The phone is told only when nothing nearer to you is:
 
 | Where you are | What the phone does |
 | --- | --- |
-| Tern is in front on the phone | Tern shows everything itself and runs no Live Activity. A wait you leave unanswered for 30 seconds is sent as a notification all the same. |
+| Tern is in front on the phone | Tern shows everything itself and runs no Live Activity. A wait you leave unanswered for 30 seconds is sent as a notification all the same; on an iPhone or iPad showing all of that computer's windows it goes to Notification Center without a banner or a sound. |
 | At the computer: you touched its keyboard or pointer within the last minute, and Tern has a window open there (macOS and Windows) | Nothing. Tern tells you on the computer. No notification is sent and no Live Activity is started, however long you stay. |
 | Away from both | A notification as soon as an agent waits, and a Live Activity while agents work. |
 

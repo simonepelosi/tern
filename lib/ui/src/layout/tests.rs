@@ -3553,3 +3553,22 @@ fn disc_markers_size_in_device_px() {
 	d.set_viewport(800.0, 600.0, 2.0);
 	assert_eq!(marker_at(&mut d), (-17.5, 14.5, 7.5, 5.0));
 }
+
+/// Turning `unicode-bidi` on or off lays the text out again.
+#[test]
+fn a_unicode_bidi_change_lays_out_again() {
+	let mut d = doc("p{margin:0;width:400px;font-size:16px}.auto{unicode-bidi:plaintext}");
+	let body = d.body();
+	let p = el(&mut d, body, Tag::P, "");
+	let text = d.append_text(p, "שלום");
+	let left = |d: &mut Document| {
+		d.flush();
+		let inline = d.node(p).layout.inline.as_ref().unwrap();
+		inline.span_rects(text).next().unwrap().x
+	};
+	assert_eq!(left(&mut d), 0.0);
+	d.add_class(p, "auto");
+	assert!(left(&mut d) > 200.0, "starts from the right");
+	d.remove_class(p, "auto");
+	assert_eq!(left(&mut d), 0.0);
+}

@@ -289,6 +289,17 @@ pub enum Event {
 	/// The window will enter (`true`) or exit (`false`) full screen; on the
 	/// web, the canvas became or stopped being the fullscreen element.
 	Fullscreen(bool),
+	/// The window left the screen: covered, minimized or its app hidden. No
+	/// frame may run until it is back (a display link stops with it), so
+	/// what a frame would let go of goes now.
+	#[cfg(target_os = "macos")]
+	OutOfSight,
+	/// The system is short of memory: the window lets go of the GPU caches it
+	/// can make again. Not [`PowerEvent::LowMemory`](crate::PowerEvent), which
+	/// asks apps to drop views: macOS swaps rather than ending apps, and warns
+	/// often.
+	#[cfg(target_os = "macos")]
+	MemoryPressure,
 	/// The browser's preferred languages changed (`languagechange`).
 	#[cfg(target_arch = "wasm32")]
 	LanguagesChanged,
@@ -316,6 +327,13 @@ pub enum Event {
 	/// window closes after the event; consume it to keep the window open. The
 	/// other hosts close their windows without asking.
 	CloseRequested,
+	/// The system asked the app to quit (macOS: the app menu's or the Dock's
+	/// Quit, a script, logging out, restarting or shutting down). Each window
+	/// is asked, the front one first, until one consumes it; the app ends when
+	/// none does. The one that does answers with [`Host::quit`](crate::Host::quit)
+	/// or `Host::cancel_quit`, now or later: a logout, restart or shutdown
+	/// waits for it.
+	QuitRequested,
 	/// A menu [`Action`](crate::Action) was chosen (from the window's menu
 	/// bar, a context menu, the Dock or tray menu, or by its accelerator):
 	/// its [`id`](crate::Action::id).

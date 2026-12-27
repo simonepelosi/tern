@@ -69,6 +69,11 @@ one. **Open web links in** picks Tern (a browser block) or your default
 browser; ⌥ (Alt) with the click opens the other. File links always open in
 Tern.
 
+A file path needs a folder (`src/main.rs`, `./notes.txt`), a line
+(`main.rs:12`) or quotes to open with a click alone; ⌘-click also opens a
+bare name. In the command you are typing, a click moves the cursor instead,
+and a double-click always selects the path.
+
 Programs can also print links whose text hides the address (OSC 8):
 Settings › Terminal › Security › Program links sets whether they open, ask
 first, or are ignored.

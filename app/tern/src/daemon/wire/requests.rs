@@ -56,6 +56,11 @@ pub enum Request {
 		/// what it starts goes first. An older daemon shows it the window
 		/// `window`.
 		every:    bool,
+		/// True only for a direct native local client (a desktop window or
+		/// local CLI, never a browser tab through `tern web serve` or a remote
+		/// host; [`SESSION_ENV_LEVEL`]). Older relays re-encode `Hello`
+		/// without it so it reads as `false`.
+		native:   bool,
 	},
 	/// Start a program in a new pane.
 	Spawn(Spawn),
@@ -151,6 +156,11 @@ pub enum Request {
 	/// ([`VIEWERS_LEVEL`]), so another window of its key closing for good
 	/// ends nothing. Said once on each connection.
 	Viewed,
+	/// Allowlisted graphical-session variables of a local Linux client
+	/// ([`SESSION_ENV_LEVEL`]): applied only to panes started or restarted
+	/// for that local client when the daemon predates the compositor.
+	/// Ignored for remote clients and browser tabs.
+	SessionEnv(BTreeMap<String, String>),
 	/// List a directory on the daemon's machine; answered by
 	/// [`Reply::Dir`] batches carrying the same `id`.
 	ListDir {
@@ -734,6 +744,15 @@ pub enum Request {
 		id:    u64,
 		/// The grant.
 		grant: PushGrant,
+	},
+	/// Whom this script acts for, as the web server authenticated them: the
+	/// panes it starts from here on are theirs.
+	///
+	/// Heard only from a [`ClientKind::Cli`] client, which is always a local
+	/// connection: whom the network service named stays who they are.
+	ActFor {
+		/// The person.
+		identity: Identity,
 	},
 	/// The daemon forgets grant `grant` and pushes with it no more
 	/// ([`PUSH_LEVEL`]); only a [`ClientKind::Remote`] client may say it.

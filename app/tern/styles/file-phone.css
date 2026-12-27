@@ -4,7 +4,8 @@
    Jump sheet and the ⋯ sheet stand for them), and what stays (Find, the
    view's tools, the mode switch, the changes chip, Edit or Save) floats at
    the foot as one pill: the chat composer's shape and inset, concentric
-   with the screen's corners (--ph-island, phone.css). */
+   with the screen's corners (--ph-bar-inset, phone-layout.css); it nears
+   the sides only where its controls, a finger's size, need the room. */
 
 @layer defaults;
 
@@ -19,18 +20,44 @@
 		.ed.touch {
 			/* the text runs under the pill, its last lines scrolling clear */
 			--ed-pill: 48px;
-			--ed-pill-clear: calc(var(--ed-pill) + var(--ph-island) + 8px);
+			/* The bar follows the interface zoom; the table and byte rows don't. */
+			--ed-pill-clear: calc((var(--ed-pill) + var(--ph-island)) * var(--tn-zoom, 1) + 8px);
+			--ed-pill-pad: 4px;
+			/* the shared bar's width; controls that need more room than it
+		   leaves (a narrow screen, a long translation) take it from the
+		   sides, 12px off them at the most */
+			--ed-pill-min: calc(100% - 2 * var(--ph-bar-inset));
+			--ed-pill-max: calc(100% - 2 * min(12px, var(--ph-bar-inset)));
+			/* its plates (chip, switch, Edit) and its bare glyphs */
+			--ed-pill-ctl: 32px;
+			--ed-pill-ic: 40px;
+			@media (max-width: 429px) {
+				--ed-pill: 56px;
+				--ed-pill-pad: 6px;
+				--ed-pill-ctl: var(--tp-ctl);
+				--ed-pill-ic: var(--tp-ctl);
+			}
+
+			/* Edit stands as far from the pill's end as from its top */
+			--ed-pill-end: calc((var(--ed-pill) - var(--ed-pill-ctl)) / 2 - var(--ed-pill-pad));
 
 			> .ed-bar {
 				position: absolute;
 				z-index: 6;
-				left: var(--ph-island);
-				right: var(--ph-island);
+				left: 0;
+				right: 0;
+				margin: 0 auto;
+				width: max-content;
+				min-width: var(--ed-pill-min);
+				max-width: var(--ed-pill-max);
 				bottom: var(--ph-island);
 				height: var(--ed-pill);
-				padding: 0 4px;
+				padding: 0 var(--ed-pill-pad);
 				gap: 4px;
-				border-radius: 24px;
+				@media (max-width: 359px) {
+					gap: 2px;
+				}
+				border-radius: calc(var(--ed-pill) / 2);
 				border: 0;
 				/* the phone's floating bar (phone.css --ph-bar-*): small glass,
 			   flipping with the text under it both ways */
@@ -50,14 +77,14 @@
 				&:-stencil-backdrop-light:where([data-theme='dark'] *) {
 					color-scheme: light;
 				}
-				/* the desktop's location, history, facts and ⋯ */
+				/* the desktop's location, history, facts and ⋯ with its slot */
 				.ed-nav,
 				.ed-loc,
 				.ed-loc-in,
 				.ed-chips,
 				.ed-facts,
 				.ed-mode-t,
-				.ed-more {
+				.kit-toolbar-menu {
 					display: none;
 				}
 				.ed-ph {
@@ -66,11 +93,118 @@
 						display: none;
 					}
 				}
+				/* short of room (a narrow screen, a long translation) the switch's
+			   labels take a second line first, then Edit, Save and the zoom chip
+			   drop to their glyphs, then the changes chip goes: each is an item
+			   of the bar itself, so none runs under the next. The factors lie far
+			   apart so that a later one's label isn't lost to a hair's width
+			   while an earlier one still gives */
+				.kit-toolbar-actions {
+					display: contents;
+				}
+				.ed-modes,
+				.mode-seg {
+					flex: 0 1000000000 auto;
+					min-width: auto;
+				}
+				/* the changes chip and its ‹ › take the room the rest leaves */
+				.kit-toolbar-title {
+					container: ed-pill-room / inline-size;
+					flex: 1 1 0;
+				}
+				/* the largest text sizes: what still doesn't fit is a swipe away */
+				overflow-x: auto;
+				scrollbar-width: none;
+				touch-action: pan-x;
+			}
+			/* short of that room the chip drops to its count, then ‹ › go (a tap
+		   on the chip still steps), then the chip */
+			> .ed-bar .ed-chip.git {
+				flex: 0 1 auto;
+				> * {
+					flex: none;
+				}
+				> span:last-child {
+					flex: 0 1 auto;
+					min-width: 0;
+					overflow: hidden;
+					text-overflow: ellipsis;
+				}
+			}
+			> .ed-bar .ed-ph-steps {
+				flex: none;
+			}
+			@container ed-pill-room (width < 208px) {
+				> .ed-bar .ed-chip.git {
+					flex: none;
+					max-width: 100%;
+					/* a count too long for the slot drops its dot: the number, as
+				   tall as the chip, comes first, so the dot wraps out of sight */
+					flex-flow: row-reverse wrap;
+					overflow: hidden;
+					> .ed-chip-dot {
+						order: 1;
+					}
+					> .ed-chip-n {
+						flex: 0 1 auto;
+						display: block;
+						align-content: center;
+						margin: calc((var(--ed-pill-ctl) - 14px) / 2) 0;
+						overflow: hidden;
+						text-overflow: ellipsis;
+					}
+					> span:last-child {
+						display: none;
+					}
+				}
+				/* a long count takes its room from ‹ › */
+				> .ed-bar .ed-ph-steps {
+					flex: 0 1 auto;
+					min-width: 0;
+				}
+			}
+			@container ed-pill-room (width < 168px) {
+				> .ed-bar .ed-chip.git {
+					padding: 0 8px;
+					gap: 4px;
+				}
+			}
+			@container ed-pill-room (width < 146px) {
+				@media (max-width: 429px) {
+					> .ed-bar .ed-ph-steps {
+						display: none;
+					}
+				}
+			}
+			@container ed-pill-room (width < 130px) {
+				> .ed-bar .ed-ph-steps {
+					display: none;
+				}
+			}
+			@container ed-pill-room (width < 54px) {
+				> .ed-bar .ed-chip.git {
+					display: none;
+				}
+			}
+			/* the count outlasts the switch's and Edit's labels in one line, but
+		   on the narrowest screens the chip has no room at all */
+			> .ed-bar.has-changes {
+				/* the count can't widen the bar, so a narrow phone gives it the room */
+				@media (max-width: 429px) {
+					min-width: var(--ed-pill-max);
+				}
+			}
+			> .ed-bar.has-changes .kit-toolbar-title {
+				flex-basis: 56px;
+				@media (max-width: 359px) {
+					flex-basis: 0;
+				}
 			}
 			/* the pill's controls are a thumb's: Find a bare glyph */
 			.ed-ph-find {
-				width: 40px;
-				height: 40px;
+				width: var(--ed-pill-ic);
+				height: var(--ed-pill-ic);
+				justify-content: center;
 				border-radius: var(--ctl-r-touch);
 				color: var(--t2);
 				&:active {
@@ -79,16 +213,26 @@
 			}
 			/* Edit (or Save): the view's one primary, solid */
 			.ed-ph-end {
+				flex: 0 10000 auto;
+				min-width: calc(var(--tp-ctl) + var(--ed-pill-end));
 				align-items: center;
 				gap: 6px;
 				margin-left: auto;
 				> button {
+					flex: 0 1 auto;
+					min-width: var(--tp-ctl);
 					display: inline-flex;
+					flex-wrap: wrap;
 					align-items: center;
-					gap: 6px;
-					height: 32px;
-					margin-right: 4px;
+					justify-content: center;
+					gap: 0 6px;
+					height: var(--ed-pill-ctl);
+					margin-right: var(--ed-pill-end);
+					overflow: hidden;
 					padding: 0 14px;
+					@media (max-width: 429px) {
+						padding: 0 12px;
+					}
 					border-radius: var(--ctl-r-touch);
 					font: 550 15px/1 var(--sans);
 					color: #fff;
@@ -103,29 +247,45 @@
 					&[hidden] {
 						display: none;
 					}
+					/* the button's height, so the label under it is out of sight */
 					.ico {
 						width: 15px;
-						height: 15px;
+						height: 100%;
 					}
 				}
 			}
 			/* the git changes chip: `3 changes` in the warn tone, a flat chip */
 			.ed-chip.git {
-				height: 32px;
+				height: var(--ed-pill-ctl);
+				min-width: var(--tp-ctl);
+				justify-content: center;
 				padding: 0 12px;
 				border-radius: var(--ctl-r-touch);
 				font: 500 13px/1 var(--sans);
 			}
 			/* the mode switch: the kit's outlined group at the phone's radius */
 			.mode-seg {
-				height: 32px;
+				/* a segment is never narrower than its longest word */
+				grid-auto-columns: minmax(min-content, auto);
+				height: var(--ed-pill-ctl);
 				padding: 0;
 				border-radius: var(--ctl-r-touch);
 				&::part(segment) {
 					min-width: 64px;
+					@media (max-width: 429px) {
+						min-width: 56px;
+					}
 					height: 100%;
+					padding: 0 8px;
 					border-radius: 0;
-					font: 500 14px/1 var(--sans);
+					font: 500 14px/16px var(--sans);
+					white-space: normal;
+					/* a long word can't take a second line */
+					@media (max-width: 374px) {
+						min-width: var(--ed-pill-ctl);
+						padding: 0 4px;
+						font-size: 13px;
+					}
 				}
 				&::part(thumb) {
 					border-radius: 0;
@@ -203,8 +363,20 @@
 
 		/* the top bar while editing (view/file/phone.rs `sync_bar`): Undo, Redo
 	   and Done take the place of the bar's own tools */
-		#tn-ph-top.ph-editing .ph-tools {
-			display: none;
+		#tn-ph-top.ph-editing {
+			.ph-tools {
+				display: none;
+			}
+			/* Done never leaves the bar: once the title is down to its least,
+		   Back gives way to its glyph, then the title to what is left,
+		   whatever the file is called or Done translates to */
+			#tn-ph-back {
+				flex-shrink: 1000;
+			}
+			#tn-ph-head {
+				flex-shrink: 1;
+				min-width: 0;
+			}
 		}
 		/* hold: Revert to saved */
 		.fp-undo {
@@ -227,6 +399,7 @@
 			/* iOS's bar Done: the bold accent word, a 44pt target, no fill */
 			.fp-done {
 				height: var(--tp-ctl);
+				min-width: var(--tp-ctl);
 				padding: 0 10px;
 				border-radius: 22px;
 				font: 600 var(--tp-title)/var(--tp-title-lh) var(--sans);

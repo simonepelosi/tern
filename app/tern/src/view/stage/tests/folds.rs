@@ -11,15 +11,15 @@ const SETTLED_MS: f64 = 1200.0;
 const SECTION: &str = "[data-id='sec'] > .sf-section-head";
 
 /// A window on one chat pane, and the clock its frames are drawn on.
-struct Chat {
-	app:  Tern,
-	pane: u64,
-	seq:  u64,
-	now:  f64,
+pub(super) struct Chat {
+	pub(super) app: Tern,
+	pane:           u64,
+	seq:            u64,
+	now:            f64,
 }
 
 /// `n` lines of text, the ids starting with `id`.
-fn lines(id: &str, n: usize) -> Vec<Value> {
+pub(super) fn lines(id: &str, n: usize) -> Vec<Value> {
 	(0..n)
 		.map(
 			|i| json!({"id": format!("{id}{i}"), "k": "text", "p": {"text": format!("{id} line {i}")}}),
@@ -38,7 +38,7 @@ fn card(n: usize, collapsed: bool) -> Value {
 
 impl Chat {
 	/// A chat of `above` lines, then `last`, at rest at its end.
-	fn new(above: usize, last: Vec<Value>) -> Self {
+	pub(super) fn new(above: usize, last: Vec<Value>) -> Self {
 		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
 		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
 		app.session.set_wake(stencil_thread::Wake::Noop);
@@ -90,14 +90,14 @@ impl Chat {
 		frame_at(&mut self.app, self.now);
 	}
 
-	fn play(&mut self, ms: f64) {
+	pub(super) fn play(&mut self, ms: f64) {
 		let end = self.now + ms;
 		while self.now < end {
 			self.frame();
 		}
 	}
 
-	fn el(&self, selector: &str) -> NodeId {
+	pub(super) fn el(&self, selector: &str) -> NodeId {
 		let found = self.app.ui.query_all(selector).unwrap();
 		*found
 			.first()
@@ -124,7 +124,7 @@ impl Chat {
 	}
 
 	/// Hands the window `event`, the grid holding its terminal meanwhile.
-	fn input(&mut self, event: InputEvent) {
+	pub(super) fn input(&mut self, event: InputEvent) {
 		self.app.stage.lend_terms(&mut self.app.session);
 		self.app.ui.handle_input(event);
 		deliver(&mut self.app);
@@ -175,7 +175,7 @@ impl Chat {
 		(end - top).abs() < 1.5
 	}
 
-	fn scroll_by(&mut self, lines: i32) {
+	pub(super) fn scroll_by(&mut self, lines: i32) {
 		self.app.stage.reclaim_terms(&mut self.app.session);
 		let pane = self.app.session.pane_mut(self.pane).unwrap();
 		let term = pane.term.as_mut().unwrap();

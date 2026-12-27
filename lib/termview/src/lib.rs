@@ -1413,7 +1413,8 @@ struct Mouse {
 	grabbed:       bool,
 	/// What the drag extends by (double-click: words, triple: lines).
 	mode:          SelectionMode,
-	/// The pointer during a selection drag (viewport px), for auto-scroll.
+	/// The pointer during a selection drag on the cells (viewport px), for
+	/// auto-scroll.
 	pointer:       Option<Vec2>,
 	/// An auto-scroll tick is scheduled.
 	auto:          bool,

@@ -334,21 +334,23 @@ fn csi(b: &[u8], flush: bool) -> Step {
 	}
 }
 
-/// Parses `a;b:c;d` into numeric fields (each a list of `:` parts).
-fn fields(params: &[u8]) -> Option<Vec<Vec<u32>>> {
+/// Parses `a;b:c;d` into numeric fields. Only omitted parts are `None`;
+/// a non-numeric or overflowing part rejects the sequence.
+fn fields(params: &[u8]) -> Option<Vec<Vec<Option<u32>>>> {
 	let text = std::str::from_utf8(params).ok()?;
 	text
 		.split(';')
-		.map(|f| {
-			f.split(':')
-				.map(|n| {
-					if n.is_empty() {
-						Some(0)
+		.map(|part| {
+			part
+				.split(':')
+				.map(|s| {
+					if s.is_empty() {
+						Some(None)
 					} else {
-						n.parse().ok()
+						s.parse::<u32>().ok().map(Some)
 					}
 				})
-				.collect::<Option<Vec<u32>>>()
+				.collect::<Option<Vec<_>>>()
 		})
 		.collect()
 }
@@ -363,10 +365,16 @@ fn csi_key(params: &[u8], fin: u8) -> Option<Key> {
 	}
 	let f = fields(params)?;
 	// Kitty reports releases in the modifier field for every CSI final.
-	if f.get(1).and_then(|v| v.get(1)).copied() == Some(3) {
+	if f.get(1).and_then(|v| v.get(1)).copied().flatten() == Some(3) {
 		return None;
 	}
-	let num = |i: usize| f.get(i).and_then(|v| v.first()).copied().unwrap_or(0);
+	let num = |i: usize| {
+		f.get(i)
+			.and_then(|v| v.first())
+			.copied()
+			.flatten()
+			.unwrap_or(0)
+	};
 	let mods = num(1).max(1);
 	match fin {
 		// A cursor position report, unless it reads as F3 with modifiers
@@ -391,7 +399,24 @@ fn csi_key(params: &[u8], fin: u8) -> Option<Key> {
 		b'Z' => Some(Key { shift: true, ..Key::named("tab") }.with_mods(mods)),
 		b'~' if num(0) == 27 => other_key(num(2), mods),
 		b'~' => tilde(num(0)).map(|name| Key::named(name).with_mods(mods)),
-		b'u' => kitty(&f, mods),
+		b'u' => {
+			// Associated text is decoded once from the parsed fields; C0 and
+			// C1/DEL controls are not text, and an omitted or empty result
+			// leaves `text` absent so the key falls back to its base character.
+			let text = f.get(2).and_then(|t| {
+				if t.iter().all(Option::is_none) {
+					return None;
+				}
+				let s: String = t
+					.iter()
+					.flatten()
+					.filter(|&&cp| cp >= 0x20 && !(0x7f..=0x9f).contains(&cp))
+					.filter_map(|&cp| char::from_u32(cp))
+					.collect();
+				(!s.is_empty()).then_some(s)
+			});
+			kitty(&f, mods, text)
+		},
 		_ => None,
 	}
 }
@@ -470,61 +495,146 @@ fn other_key(code: u32, mods: u32) -> Option<Key> {
 	Some(key)
 }
 
-/// A kitty `CSI code[:alt…][;mods[:event]][;text] u` key.
-fn kitty(f: &[Vec<u32>], mods: u32) -> Option<Key> {
-	let code = f.first().and_then(|v| v.first()).copied()?;
-	let named = |name: &str| Some(Key::named(name).with_mods(mods));
-	let key = match code {
-		27 => named("escape"),
-		13 => named("enter"),
-		9 => named("tab"),
-		127 | 8 => named("backspace"),
-		32 => named("space"),
-		57358 => named("caps_lock"),
-		57359 => named("scroll_lock"),
-		57360 => named("num_lock"),
-		57361 => named("print_screen"),
-		57362 => named("pause"),
-		57363 => named("menu"),
-		57364..=57398 => {
-			let name = format!("f{}", code - 57364 + 1);
-			Some(Key::named(name).with_mods(mods))
-		},
-		57399..=57427 => keypad(code).map(|name| Key::named(name).with_mods(mods)),
+/// A kitty `CSI code[:shifted…][;mods[:event]][;text] u` key.
+fn kitty(f: &[Vec<Option<u32>>], mods: u32, text: Option<String>) -> Option<Key> {
+	let first = f.first()?;
+	let code = first.first().copied().flatten()?;
+	let shifted = first
+		.get(1)
+		.copied()
+		.flatten()
+		.and_then(char::from_u32)
+		.filter(|c| !c.is_control());
+	let named = match code {
+		27 => Some("escape"),
+		13 | 57414 => Some("enter"),
+		9 => Some("tab"),
+		127 | 8 => Some("backspace"),
+		57358 => Some("caps_lock"),
+		57359 => Some("scroll_lock"),
+		57360 => Some("num_lock"),
+		57361 => Some("print_screen"),
+		57362 => Some("pause"),
+		57363 => Some("menu"),
+		57417..=57427 => keypad(code),
+		_ => None,
+	};
+	if let Some(name) = named {
+		return Some(Key { text, ..Key::named(name) }.with_mods(mods));
+	}
+	if (57364..=57398).contains(&code) {
+		let name = format!("f{}", code - 57364 + 1);
+		return Some(Key { text, ..Key::named(name) }.with_mods(mods));
+	}
+	// Code 0 is text without a key identity: deliver its associated text and
+	// drop it when no printable text is present.
+	if code == 0 {
+		let t = text?;
+		let base = t.chars().next()?;
+		return Some(char_kitty(base, None, Some(t), mods, false));
+	}
+	let keypad = matches!(code, 57399..=57413 | 57415..=57416);
+	let base = match code {
+		57399..=57408 => char::from_digit(code - 57399, 10)?,
+		57409 => '.',
+		57410 => '/',
+		57411 => '*',
+		57412 => '-',
+		57413 => '+',
+		57415 => '=',
+		57416 => ',',
 		// Unmapped keys inside Tern's functional table are not delivered.
-		FIRST_FUNCTIONAL..=LAST_FUNCTIONAL => None,
+		FIRST_FUNCTIONAL..=LAST_FUNCTIONAL => return None,
 		_ => {
-			let ch = char::from_u32(code)?;
-			let (name, _) = fold_name(ch);
-			Some(Key::named(name).with_mods(mods))
+			if code < 0x20 || (0x7f..0xa0).contains(&code) {
+				return None;
+			}
+			char::from_u32(code)?
 		},
-	}?;
-	Some(with_text(key, f.get(2), code))
+	};
+	Some(char_kitty(base, shifted, text, mods, keypad))
 }
 
-/// Adds the text a kitty key types: its text field, or for a printable key
-/// without Control, Alt or Meta, the (shifted) character.
-fn with_text(mut key: Key, text: Option<&Vec<u32>>, code: u32) -> Key {
-	if key.ctrl || key.alt || key.meta {
-		return key;
-	}
-	if let Some(cps) = text {
-		let s: String = cps.iter().filter_map(|&c| char::from_u32(c)).collect();
-		if !s.is_empty() {
-			key.text = Some(s);
+/// A kitty character key from its base character and text field: the non-empty
+/// text field when given, else the typed character when only Shift is held (its
+/// reported shifted key, else the US layout's; keypad keys keep their base).
+/// Shift itself only ever comes from `mods`, never from text casing.
+fn char_kitty(
+	base: char,
+	shifted: Option<char>,
+	text: Option<String>,
+	mods: u32,
+	keypad: bool,
+) -> Key {
+	let bits = mods.saturating_sub(1);
+	let typed = text.or_else(|| {
+		if bits & 0x3e != 0 {
+			return None;
 		}
-		return key;
-	}
-	if key.name == "space" {
-		key.text = Some(" ".into());
-	} else if key.name.chars().count() == 1 && code >= 0x20 {
-		key.text = Some(if key.shift {
-			key.name.to_uppercase()
+		let c = if bits & 1 == 0 || keypad {
+			base
 		} else {
-			key.name.clone()
-		});
+			shifted.unwrap_or_else(|| us_shift(base))
+		};
+		Some(c.to_string())
+	});
+	match typed {
+		Some(t) => {
+			let mut chars = t.chars();
+			let name = match (chars.next(), chars.next()) {
+				(Some(c), None) => char_name(c),
+				_ => char_name(base),
+			};
+			Key { text: Some(t), ..Key::named(name) }.with_mods(mods)
+		},
+		None => Key { text: None, ..Key::named(char_name(base)) }.with_mods(mods),
 	}
-	key
+}
+
+/// The name of a kitty character key (`"space"` for `' '`, folded lowercase
+/// otherwise), without deriving Shift from the character's case.
+fn char_name(c: char) -> String {
+	if c == ' ' {
+		"space".into()
+	} else {
+		fold_name(c).0
+	}
+}
+
+/// The character Shift gives key `c` on a US layout. Non-ASCII characters use
+/// their uppercase mapping when it is a single character, else themselves.
+pub fn us_shift(c: char) -> char {
+	match c {
+		'a'..='z' => c.to_ascii_uppercase(),
+		'1' => '!',
+		'2' => '@',
+		'3' => '#',
+		'4' => '$',
+		'5' => '%',
+		'6' => '^',
+		'7' => '&',
+		'8' => '*',
+		'9' => '(',
+		'0' => ')',
+		'-' => '_',
+		'=' => '+',
+		'[' => '{',
+		']' => '}',
+		'\\' => '|',
+		';' => ':',
+		'\'' => '"',
+		',' => '<',
+		'.' => '>',
+		'/' => '?',
+		'`' => '~',
+		_ => {
+			let mut it = c.to_uppercase();
+			match (it.next(), it.next()) {
+				(Some(u), None) => u,
+				_ => c,
+			}
+		},
+	}
 }
 
 /// The character or name a keypad key stands for.

@@ -111,13 +111,115 @@ impl Grid {
 		if self.sizing.metrics.is_none() {
 			return (false, 0.0);
 		}
-		let top = ui.rect_now(self.drawn.rows_el).raw().y;
 		let zoom = self.zoom(ui);
-		let bottom = top + px(self.view.view_h) * zoom;
+		let (top, bottom) = self.edges(ui);
 		if y < top {
 			(true, (top - y) / zoom)
 		} else {
 			(false, ((y - bottom) / zoom).max(0.0))
+		}
+	}
+
+	/// The viewport y of the rows' top and bottom edges.
+	fn edges(&self, ui: &Document) -> (f32, f32) {
+		let top = ui.rect_now(self.drawn.rows_el).raw().y;
+		(top, top + px(self.view.view_h) * self.zoom(ui))
+	}
+
+	/// The pointer of a document text selection drag from a surface block's
+	/// text. The grid scrolls its blocks, no scroll container, so it also
+	/// scrolls them for a drag held past its edge.
+	fn block_drag(&self, ui: &Document) -> Option<Vec2> {
+		let input = ui.input();
+		if !input.selecting_text() {
+			return None;
+		}
+		let anchor = input.selection()?.anchor.node;
+		if !ui.ancestors(anchor).any(|n| n == self.surfaces.blocks_el) {
+			return None;
+		}
+		input.pointer()
+	}
+
+	/// Whether the document scrolls a box inside the block around a
+	/// [`Grid::block_drag`]'s pressed text first: one whose top (`up`) or
+	/// bottom the pointer, at viewport y `y`, is past too and that still
+	/// scrolls that way.
+	fn box_scrolls(&self, ui: &Document, up: bool, y: f32) -> bool {
+		let Some(selection) = ui.input().selection() else {
+			return false;
+		};
+		ui.ancestors(selection.anchor.node)
+			.take_while(|&n| n != self.surfaces.blocks_el)
+			.any(|n| {
+				if !ui.user_scrollable(n)[1] {
+					return false;
+				}
+				let (at, rect) = (ui.node(n).scroll[1], ui.rect_now(n).raw());
+				if up {
+					y < rect.y && at > 0.0
+				} else {
+					y > rect.bottom() && at < ui.max_scroll(n)[1]
+				}
+			})
+	}
+
+	/// Extends a [`Grid::block_drag`] held past an edge at `p` to the text at
+	/// that edge.
+	fn extend_block_drag(&mut self, ui: &mut Document, term: &mut Terminal, p: Vec2) {
+		let Some((at, _)) = self.range_at(ui, term, p.x, p.y) else {
+			return;
+		};
+		if self.leave_lens(term, at) {
+			self.extend_cells(ui, term, at, p);
+			return;
+		}
+		let (top, bottom) = self.edges(ui);
+		let y = p.y.min(bottom - 1.0).max(top);
+		ui.drag_selection_in(self.surfaces.blocks_el, Vec2::new(p.x, y));
+	}
+
+	/// Inside a lens the document selects individual text. Once a drag from
+	/// one leaves its block for range `at`, starts the grid's contiguous
+	/// selection there instead, just as a drag from the command into its
+	/// output does; whether it did.
+	fn leave_lens(&mut self, term: &mut Terminal, at: (i64, u16)) -> bool {
+		let Some(key) = self.mouse.lens_press else {
+			return false;
+		};
+		let Some(&(row, _)) = self.surfaces.anchors.iter().find(|&&(_, k)| k == key) else {
+			return false;
+		};
+		if row == at.0 {
+			return false;
+		}
+		self.mouse.lens_press = None;
+		self.mouse.surface_press = false;
+		self.mouse.mode = SelectionMode::Char;
+		term.screen_mut().begin_selection_range((row, 0));
+		true
+	}
+
+	/// Extends the cells' selection to range `at` under the drag's pointer
+	/// `p`, in place of a document one.
+	fn extend_cells(&mut self, ui: &mut Document, term: &mut Terminal, at: (i64, u16), p: Vec2) {
+		if ui.input().selecting_text() {
+			ui.clear_selection();
+		}
+		self.mouse.pointer = Some(p);
+		term
+			.screen_mut()
+			.extend_selection_range(at, self.mouse.mode);
+		self.draw(ui, term);
+	}
+
+	/// Schedules the auto-scroll of a selection drag while its pointer, at
+	/// viewport y `y`, is past an edge.
+	fn auto_scroll(&mut self, ui: &mut Document, y: f32) {
+		if !self.mouse.auto && self.beyond(ui, y).1 > 0.0 {
+			self.mouse.auto = true;
+			let root = self.root;
+			ui.after_for(root, AUTO_MS, move |doc| autoscroll(doc, root));
 		}
 	}
 }
@@ -443,14 +545,16 @@ fn grid_press(
 
 /// One auto-scroll tick of a selection drag held past an edge: scrolls
 /// toward the pointer (faster the further out it is), extends the selection
-/// to the edge row and schedules the next tick while the drag lasts.
+/// to the edge row (a surface block's text once it is laid out there, on the
+/// next frame) and schedules the next tick while the drag lasts.
 fn autoscroll(doc: &mut Document, root: NodeId) {
 	lend(doc, root, |grid, ui, term| {
 		let Some(term) = term else {
 			return;
 		};
 		grid.mouse.auto = false;
-		let (Some(p), Some(m)) = (grid.mouse.pointer, grid.sizing.metrics) else {
+		let cells = grid.mouse.pointer;
+		let (Some(p), Some(m)) = (cells.or_else(|| grid.block_drag(ui)), grid.sizing.metrics) else {
 			return;
 		};
 		let (up, beyond) = grid.beyond(ui, p.y);
@@ -458,15 +562,30 @@ fn autoscroll(doc: &mut Document, root: NodeId) {
 		if lines == 0 {
 			return;
 		}
-		grid.scroll_by(ui, term, if up { lines } else { -lines });
-		if let Some((at, _)) = grid.range_at(ui, term, p.x, p.y) {
-			term
-				.screen_mut()
-				.extend_selection_range(at, grid.mouse.mode);
+		let back = if up { lines } else { -lines };
+		if cells.is_some() {
+			grid.scroll_by(ui, term, back);
+			if let Some((at, _)) = grid.range_at(ui, term, p.x, p.y) {
+				grid.extend_cells(ui, term, at, p);
+			}
+		} else if !grid.box_scrolls(ui, up, p.y) {
+			grid.scroll_by(ui, term, back);
+			ui.after_for(root, 0.0, move |doc| follow_block_drag(doc, root));
 		}
-		grid.draw(ui, term);
-		grid.mouse.auto = true;
-		ui.after_for(root, AUTO_MS, move |doc| autoscroll(doc, root));
+		grid.auto_scroll(ui, p.y);
+	});
+}
+
+/// Extends a [`Grid::block_drag`] still held past an edge to the text an
+/// [`autoscroll`] tick brought there.
+fn follow_block_drag(doc: &mut Document, root: NodeId) {
+	lend(doc, root, |grid, ui, term| {
+		if let Some(term) = term
+			&& let Some(p) = grid.block_drag(ui)
+			&& grid.beyond(ui, p.y).1 > 0.0
+		{
+			grid.extend_block_drag(ui, term, p);
+		}
 	});
 }
 
@@ -507,6 +626,20 @@ pub fn pointermove(doc: &mut Document, root: NodeId, ev: &mut Event) {
 			}
 			return;
 		}
+		// A drag of surface text held past an edge: the document would extend
+		// it to whatever is out there.
+		if grid.mouse.pointer.is_none()
+			&& grid.block_drag(ui).is_some()
+			&& let (up, beyond) = grid.beyond(ui, ev.y)
+			&& beyond > 0.0
+		{
+			if !grid.box_scrolls(ui, up, ev.y) {
+				ev.prevent();
+				grid.extend_block_drag(ui, term, Vec2::new(ev.x, ev.y));
+			}
+			grid.auto_scroll(ui, ev.y);
+			return;
+		}
 		if grid.mouse.pointer.is_none()
 			&& grid.mouse.lens_press.is_none()
 			&& !term.screen().mouse_reporting()
@@ -516,36 +649,15 @@ pub fn pointermove(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		let Some((at, _)) = grid.range_at(ui, term, ev.x, ev.y) else {
 			return;
 		};
-		// Inside a lens the document selects individual text. Once a drag
-		// leaves the block, switch to the grid's contiguous selection,
-		// just as a drag from the command into its output does.
-		if let Some(key) = grid.mouse.lens_press {
-			let Some(&(row, _)) = grid.surfaces.anchors.iter().find(|&&(_, k)| k == key) else {
-				return;
-			};
-			if row == at.0 {
-				return;
-			}
-			grid.mouse.lens_press = None;
-			grid.mouse.surface_press = false;
-			grid.mouse.mode = SelectionMode::Char;
-			grid.mouse.pointer = Some(Vec2::new(ev.x, ev.y));
-			term.screen_mut().begin_selection_range((row, 0));
-		}
-		if grid.mouse.pointer.is_some() {
+		if grid.leave_lens(term, at) || grid.mouse.pointer.is_some() {
 			if ui.input().selecting_text() {
 				ev.prevent();
-				ui.clear_selection();
 			}
-			grid.mouse.pointer = Some(Vec2::new(ev.x, ev.y));
-			term
-				.screen_mut()
-				.extend_selection_range(at, grid.mouse.mode);
-			grid.draw(ui, term);
-			if !grid.mouse.auto && grid.beyond(ui, ev.y).1 > 0.0 {
-				grid.mouse.auto = true;
-				ui.after_for(root, AUTO_MS, move |doc| autoscroll(doc, root));
-			}
+			grid.extend_cells(ui, term, at, Vec2::new(ev.x, ev.y));
+			grid.auto_scroll(ui, ev.y);
+			return;
+		}
+		if grid.mouse.lens_press.is_some() {
 			return;
 		}
 		if let Some((cell, px)) = grid.cell_at(ui, term, ev.x, ev.y) {

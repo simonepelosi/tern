@@ -6,6 +6,7 @@ import pytest
 
 from tern_sdk import wire
 from tern_sdk.input import DA1, Clipboard, InputParser
+from tern_sdk.keys import Key, KeyDecoder
 
 
 def test_absent_fields_are_omitted_and_null_kept_where_it_means_something() -> None:
@@ -53,6 +54,37 @@ def test_oversized_blob_is_refused() -> None:
         wire.blob(bytes(wire.MAX_BLOB + 1))
     assert wire.blob(b"", None).params == ()
     assert wire.blob_id(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
+BAD_VALUES = [
+    "image/png\x1b\\\x1b]52;c;ZGF0YQ==\x07", "text/plain; charset=utf-8", "a;b", "a b", "a\nb", "a\x7f", "é",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("bad", BAD_VALUES)
+def test_bytes_that_break_the_framing_are_refused(bad: str) -> None:
+    with pytest.raises(ValueError):
+        wire.blob(b"hi", bad)
+    with pytest.raises(ValueError):
+        wire.encode("b", b"", [("mime", bad)])
+    with pytest.raises(ValueError):
+        wire.encode(bad, b"")
+    with pytest.raises(ValueError):
+        wire.encode("f", b"0123456789", limit=5, chunk=bad)
+
+
+@pytest.mark.parametrize("key", ["", "a=b", "a.b", "a\x1b"])
+def test_bad_parameter_keys_are_refused(key: str) -> None:
+    with pytest.raises(ValueError):
+        wire.encode("b", b"", [(key, "v")])
+
+
+def test_encoded_parameters_are_read_back() -> None:
+    params = (("mime", "image/svg+xml"), ("x-1_Y", "a=b"), ("empty", ""))
+    out = wire.encode("b", b"aGk=", params)
+    assert wire.split(out.removeprefix(b"\x1b_tsp;").removesuffix(b"\x1b\\")) == wire.Message("b", params, b"aGk=")
+    with pytest.raises(ValueError):
+        wire.encode("", b"")
 
 
 def test_events_are_typed_and_tolerate_bad_fields() -> None:
@@ -218,3 +250,38 @@ def test_complete_oversized_clipboard_packet_in_one_feed_matches_tsp_delivery(mo
     body = b"x" * 200
     parser = InputParser()
     assert parser.feed(b"\x1b]5522;" + body + b"\x1b\\ok") == [Clipboard(body), b"ok"]
+
+
+def test_chunks_cut_around_long_parameters_in_one_look(monkeypatch: pytest.MonkeyPatch) -> None:
+    looks = 0
+    leads = wire._leads_with_parameter
+
+    def counted(body: bytes, at: int) -> bool:
+        nonlocal looks
+        looks += 1
+        return leads(body, at)
+
+    monkeypatch.setattr(wire, "_leads_with_parameter", counted)
+    limit = 1000
+    body = b"a" * (limit + 10) + b"=" + b"b" * limit + b";"
+    for prefix, want in ((b"", [1010, 1000, 2]), ('{"é'.encode(), [2, 1012, 1000, 2])):
+        pieces = list(wire.chunks(prefix + body, limit))
+        assert [len(p) for p in pieces] == want
+        assert b"".join(pieces) == prefix + body
+    assert looks <= 12
+
+
+@pytest.mark.parametrize("held", [b"\x1b[1111", b"\x1b[1 !!"])
+def test_an_incomplete_csi_is_read_once(held: bytes) -> None:
+    for reader in (InputParser(), KeyDecoder()):
+        reader.feed(held)
+        reader._buf[3] = 0x41  # a final byte among those already read goes unseen
+        assert reader.feed(held[-1:]) == []
+        assert len(reader._buf) == len(held) + 1
+        reader.feed(b"A")
+        assert not reader._buf
+    parser, keys = InputParser(), KeyDecoder()
+    parser.feed(held + b"!A")
+    assert parser.feed(b"\x1b[?1c") == [DA1]
+    keys.feed(held + b"!A")
+    assert keys.feed(b"\x1b[1;5A") == [Key("up", ctrl=True)]

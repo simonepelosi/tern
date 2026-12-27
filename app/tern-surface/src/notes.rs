@@ -203,9 +203,8 @@ pub(crate) struct Notes {
 	/// Each note's line boxes in `main` (window px from its origin), and
 	/// its badge's place there.
 	drawn:     Vec<Drawn>,
-	/// What the boxes were measured from, a stamp per range (`None` for a
-	/// range whose node isn't drawn); `None`: measure them again.
-	stamp:     Option<Vec<Option<Stamp>>>,
+	/// What the boxes and badges were measured from; `None`: measure them again.
+	stamp:     Option<Measurement>,
 	/// The overlay, once made.
 	layer:     Option<NodeId>,
 	/// The note under the pointer.
@@ -214,11 +213,22 @@ pub(crate) struct Notes {
 	listening: bool,
 }
 
-/// A note's boxes, as last measured.
-#[derive(Clone, Default)]
+/// A note's last measurements and the overlay nodes that paint them.
+#[derive(Default)]
 struct Drawn {
-	boxes: Vec<gfx::Rect>,
-	badge: Option<gfx::Vec2>,
+	boxes:  Vec<gfx::Rect>,
+	badge:  Option<gfx::Vec2>,
+	marks:  Vec<NodeId>,
+	button: Option<NodeId>,
+}
+
+/// The room for badges can change even when the marked nodes stay put.
+#[derive(PartialEq)]
+struct Measurement {
+	width:  f32,
+	zoom:   f32,
+	/// One stamp per range, `None` if its node isn't drawn.
+	ranges: Vec<Option<Stamp>>,
 }
 
 /// A drawn range's node element and its place and layout, when measured.
@@ -246,9 +256,7 @@ pub(crate) fn set(ui: &mut Document, st: &mut State, notes: Vec<Note>) -> bool {
 	n.list = notes;
 	n.drawn.clear();
 	n.stamp = None;
-	if n.list.is_empty()
-		&& let Some(layer) = n.layer.take()
-	{
+	if let Some(layer) = n.layer.take() {
 		ui.remove(layer);
 	}
 	st.dirty = true;
@@ -269,15 +277,16 @@ pub(crate) fn fit(cx: &mut Cx<'_>) -> bool {
 		cx.on(main, EventKind::PointerMove, moved);
 		cx.on(main, EventKind::PointerLeave, |st, _, _| hover(st, None));
 	}
-	let origin = cx.ui.rect(main).raw().origin();
+	let region = cx.ui.rect(main).raw();
+	let origin = region.origin();
+	let zoom = cx.ui.current_zoom(main).max(f32::EPSILON);
 	let surface = cx.surface.id();
-	// Each range's node element, where it is and how it was laid out.
-	let mut stamp = Vec::new();
+	let mut stamp = Measurement { width: region.w, zoom, ranges: Vec::new() };
 	for note in &cx.st.chrome.notes.list {
 		let shown = note.surface.as_deref().is_none_or(|s| s == surface);
 		for range in &note.ranges {
 			let el = shown.then(|| drawn_el(cx.ui, cx.st, &range.node)).flatten();
-			stamp.push(el.map(|el| Stamp {
+			stamp.ranges.push(el.map(|el| Stamp {
 				el,
 				layout: cx.ui.layout_revision(el),
 				text: cx.ui.text_revision(el),
@@ -288,17 +297,17 @@ pub(crate) fn fit(cx: &mut Cx<'_>) -> bool {
 	if cx.st.chrome.notes.stamp.as_ref() == Some(&stamp) {
 		return false;
 	}
-	let main_w = cx.ui.rect(main).raw().w;
-	// The badges' CSS px into window px, which the boxes measure.
-	let zoom = cx.ui.current_zoom(main).max(f32::EPSILON);
-	let mut drawn = Vec::new();
+	let main_w = region.w;
+	let notes = &mut cx.st.chrome.notes;
+	notes.drawn.resize_with(notes.list.len(), Drawn::default);
 	let mut badges = Vec::<gfx::Rect>::new();
 	let mut at = 0;
-	for note in &cx.st.chrome.notes.list {
-		let mut boxes = Vec::new();
+	for (note, drawn) in notes.list.iter().zip(&mut notes.drawn) {
+		let boxes = &mut drawn.boxes;
+		boxes.clear();
 		let mut node_right = 0.0_f32;
 		for range in &note.ranges {
-			let drawn_at = stamp[at];
+			let drawn_at = stamp.ranges[at];
 			at += 1;
 			let Some(s) = drawn_at else {
 				continue;
@@ -312,7 +321,7 @@ pub(crate) fn fit(cx: &mut Cx<'_>) -> bool {
 			}
 			boxes.extend(lines.into_iter().map(|b| b - origin));
 		}
-		let badge = note.badge.as_deref().and_then(|label| {
+		drawn.badge = note.badge.as_deref().and_then(|label| {
 			let (first, last) = (boxes.first()?, boxes.last()?);
 			// A flat chip of 11 px text: about 6.5 px a character, padded.
 			let width = (label.chars().count() as f32 * 6.5 + 12.0) * zoom;
@@ -333,12 +342,9 @@ pub(crate) fn fit(cx: &mut Cx<'_>) -> bool {
 			badges.insert(slot, rect);
 			Some(rect.origin())
 		});
-		drawn.push(Drawn { boxes, badge });
 	}
-	let notes = &mut cx.st.chrome.notes;
 	notes.stamp = Some(stamp);
-	notes.drawn = drawn;
-	draw(cx.ui, main, notes);
+	draw(cx.ui, main, notes, zoom);
 	true
 }
 
@@ -383,9 +389,9 @@ fn drawn_span(ui: &Document, el: NodeId, from: usize, to: usize) -> Option<(Text
 	Some((pos(from, false), pos(to, true)))
 }
 
-/// Draws the notes' boxes and badges ([`Notes::drawn`]) in the overlay at
-/// `main`'s origin, made anew.
-fn draw(ui: &mut Document, main: NodeId, notes: &mut Notes) {
+/// Each note owns its marks followed by its badge. Keep the buttons
+/// attached across reflows so they retain keyboard focus and pointer state.
+fn draw(ui: &mut Document, main: NodeId, notes: &mut Notes, zoom: f32) {
 	let layer = *notes.layer.get_or_insert_with(|| {
 		let el = ui.create(Tag::Div);
 		ui.add_class(el, "sf-deco");
@@ -395,16 +401,19 @@ fn draw(ui: &mut Document, main: NodeId, notes: &mut Notes) {
 	if ui.parent(layer) != Some(main) {
 		ui.append(main, layer);
 	}
-	for child in ui.children(layer).to_vec() {
-		ui.remove(child);
-	}
 	// Window px into the region's px.
-	let zoom = ui.current_zoom(main).max(f32::EPSILON);
 	let px = |v: f32| Length::Px(v / zoom);
-	for (i, (note, drawn)) in notes.list.iter().zip(&notes.drawn).enumerate() {
+	// The first mark of the next visible note anchors newly wrapped lines.
+	let mut next = None;
+	for (i, (note, drawn)) in notes.list.iter().zip(&mut notes.drawn).enumerate().rev() {
 		let tone = note.tone.as_deref().unwrap_or("accent");
 		let hovered = notes.hovered == Some(i);
-		for b in &drawn.boxes {
+		if drawn.marks.len() > drawn.boxes.len() {
+			for mark in drawn.marks.drain(drawn.boxes.len()..) {
+				ui.remove(mark);
+			}
+		}
+		drawn.marks.resize_with(drawn.boxes.len(), || {
 			let mark = ui.create(Tag::Span);
 			ui.add_class(mark, "sf-note-mark");
 			ui.set_attr(mark, "aria-hidden", "true");
@@ -412,6 +421,10 @@ fn draw(ui: &mut Document, main: NodeId, notes: &mut Notes) {
 			ui.set_attr(mark, "data-look", note.look.name());
 			ui.set_attr(mark, "data-tone", tone.to_owned());
 			ui.toggle_class(mark, "muted", note.muted);
+			ui.insert_before(layer, mark, drawn.button.or(next));
+			mark
+		});
+		for (&mark, b) in drawn.marks.iter().zip(&drawn.boxes) {
 			ui.toggle_class(mark, "on", hovered);
 			ui.set_style(
 				mark,
@@ -421,28 +434,33 @@ fn draw(ui: &mut Document, main: NodeId, notes: &mut Notes) {
 					.with(Property::Width, px(b.w))
 					.with(Property::Height, px(b.h)),
 			);
-			ui.append(layer, mark);
 		}
 		if let (Some(label), Some(at)) = (note.badge.as_deref(), drawn.badge) {
-			let badge = ui.create(Tag::Button);
-			ui.add_class(badge, "sf-note-badge");
-			ui.set_attr(badge, "type", "button");
-			ui.set_attr(badge, "data-note", i.to_string());
-			ui.set_attr(badge, "data-tone", tone.to_owned());
-			ui.toggle_class(badge, "muted", note.muted);
+			let badge = *drawn.button.get_or_insert_with(|| {
+				let badge = ui.create(Tag::Button);
+				ui.add_class(badge, "sf-note-badge");
+				ui.set_attr(badge, "type", "button");
+				ui.set_attr(badge, "data-note", i.to_string());
+				ui.set_attr(badge, "data-tone", tone.to_owned());
+				ui.toggle_class(badge, "muted", note.muted);
+				if let Some(title) = note.title.as_deref() {
+					ui.set_attr(badge, "aria-label", format!("{label}: {title}"));
+				}
+				ui.set_text(badge, label);
+				ui.insert_before(layer, badge, next);
+				badge
+			});
 			ui.toggle_class(badge, "on", hovered);
-			if let Some(title) = note.title.as_deref() {
-				ui.set_attr(badge, "aria-label", format!("{label}: {title}"));
-			}
-			ui.set_text(badge, label);
 			ui.set_style(
 				badge,
 				InlineStyle::new()
 					.with(Property::Left, px(at.x))
 					.with(Property::Top, px(at.y)),
 			);
-			ui.append(layer, badge);
+		} else if let Some(badge) = drawn.button.take() {
+			ui.remove(badge);
 		}
+		next = drawn.marks.first().copied().or(next);
 	}
 }
 
@@ -489,15 +507,9 @@ fn moved(st: &mut State, ui: &mut Document, ev: &mut Event) {
 	let at = note_at(ui, st, ev.target, ev.x, ev.y);
 	hover(st, at);
 	// The hovered note's marks and badge stand out.
-	let layer = st.chrome.notes.layer;
-	if let Some(layer) = layer.filter(|&l| ui.contains(l)) {
-		for child in ui.children(layer).to_vec() {
-			let mine = ui
-				.attr(child, "data-note")
-				.and_then(|v| v.text().and_then(|v| v.parse::<usize>().ok()));
-			if let Some(i) = mine {
-				ui.toggle_class(child, "on", at == Some(i));
-			}
+	for (i, drawn) in st.chrome.notes.drawn.iter().enumerate() {
+		for child in drawn.marks.iter().copied().chain(drawn.button) {
+			ui.toggle_class(child, "on", at == Some(i));
 		}
 	}
 }

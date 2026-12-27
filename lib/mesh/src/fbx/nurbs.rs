@@ -88,13 +88,23 @@ fn spline(
 		.filter(|&k| knots[k + 1] > knots[k])
 		.count()
 		.max(1);
-	let step = step.clamp(1, (MAX_SAMPLES / spans).max(1));
-	let mut params = Vec::with_capacity(spans * step + 1);
-	for k in (p..count).filter(|&k| knots[k + 1] > knots[k]) {
-		for s in 0..step {
-			params.push(knots[k] + (knots[k + 1] - knots[k]) * s as f64 / step as f64);
+	let mut params = if spans > MAX_SAMPLES {
+		let mut out = Vec::with_capacity(MAX_SAMPLES + 1);
+		for s in 0..MAX_SAMPLES {
+			let t = s as f64 / MAX_SAMPLES as f64;
+			out.push(lo * (1.0 - t) + hi * t);
 		}
-	}
+		out
+	} else {
+		let step = step.clamp(1, (MAX_SAMPLES / spans).max(1));
+		let mut out = Vec::with_capacity(spans * step + 1);
+		for k in (p..count).filter(|&k| knots[k + 1] > knots[k]) {
+			for s in 0..step {
+				out.push(knots[k] + (knots[k + 1] - knots[k]) * s as f64 / step as f64);
+			}
+		}
+		out
+	};
 	params.push(hi);
 	Some(
 		params
@@ -416,8 +426,9 @@ pub fn patch(node: Node, piece: &mut Piece) {
 /// points) and triangulates the grid, normals along `∂u × ∂v` (reversed
 /// when `flip`).
 fn grid(piece: &mut Piece, cps: &[DVec4], nu: usize, u: &[Sample], v: &[Sample], flip: bool) {
+	const MAX_GRID_VERTICES: usize = 262_144;
 	let (a, b) = (u.len(), v.len());
-	if a < 2 || b < 2 {
+	if a < 2 || b < 2 || a.checked_mul(b).is_none_or(|n| n > MAX_GRID_VERTICES) {
 		piece.mesh.stats.skipped += 1;
 		return;
 	}

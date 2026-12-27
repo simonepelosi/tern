@@ -341,25 +341,15 @@ impl Screen {
 	/// `CSI Ps + T`: scrolls the region down, filling the new top rows from
 	/// the scrollback.
 	pub(super) fn unscroll(&mut self, count: usize) {
-		let fill = !self.alt_screen();
-		let limit = if fill {
-			self.rows.max(self.scroll.history.len())
-		} else {
-			self.rows
-		};
-		let n = count.min(limit).min(self.vt.bottom + 1 - self.vt.top);
+		let fill = self.vt.top == 0 && !self.alt_screen();
+		let n = count.min(self.vt.bottom + 1 - self.vt.top);
 		self.graphics_scroll(n as i32, self.vt.top, self.vt.bottom);
 		for _ in 0..n {
 			if let Some(mut line) = fill.then(|| self.pop_history()).flatten() {
 				// The popped row becomes grid row zero. The scrolling rows keep
 				// their absolute numbers, except the discarded bottom row. Fixed
-				// rows outside the margins now have absolute numbers one smaller.
+				// rows below the margin now have absolute numbers one smaller.
 				let old_top = self.scroll.pushed + 1;
-				if self.vt.top > 0 {
-					self
-						.selection
-						.scroll(old_top..old_top + self.vt.top as u64, -1);
-				}
 				self
 					.selection
 					.scroll(old_top + self.vt.bottom as u64..u64::MAX, -1);

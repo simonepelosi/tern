@@ -8,10 +8,16 @@
 use std::path::PathBuf;
 
 use serde_json::{Value as Json, json};
-use stencil_term::surface::{Document, Kind, Node, Surface, part};
+use stencil_term::{
+	Screen, SurfaceId,
+	surface::{Document, Kind, Node, Surface, part},
+};
 
 use crate::{
-	session::{Pane, Session, hosts},
+	session::{
+		Pane, Session, hosts,
+		shell_events::{ACP_SESSION_VAR, OMP_SESSION_VAR, SessionHandle},
+	},
 	settings::AgentPlacement,
 	view::{Tern, read::Caps},
 };
@@ -187,17 +193,162 @@ fn launchable(command: &str, cwd: &std::path::Path, prompt: &str) -> Result<(), 
 /// program is ready ([`poll`]); `carly` marks Carly's turn.
 fn queue(app: &mut Tern, id: u64, prompt: String, carly: bool) {
 	let pane = app.session.pane_mut(id).expect("new agent");
-	pane.agent.prompt = Some(prompt);
+	pane.agent.prompt = Some(QueuedPrompt::new(prompt));
 	pane.agent.pending = true;
 	pane.agent.carly_turn = carly;
 	app.session.wake_pane(id);
 	poll(&mut app.session);
 }
 
+/// A window-owned prompt and the chat allowed to receive it, if identified.
+pub(crate) struct QueuedPrompt {
+	text:   String,
+	chat:   Option<ChatTarget>,
+	launch: Option<(u64, u64)>,
+}
+
+impl QueuedPrompt {
+	/// Holds the first prompt of a newly launched agent until it identifies
+	/// itself.
+	pub(crate) const fn new(text: String) -> Self {
+		Self { text, chat: None, launch: None }
+	}
+
+	fn delivery(&mut self, pane: &Pane) -> Result<Option<Delivery>, DeliveryError> {
+		if self.chat.is_none() {
+			if pane.agent.command.is_none()
+				&& (self.launch != Some((pane.terminal_instance(), pane.commands.generation))
+					|| !pane.is_agent())
+			{
+				return Err(DeliveryError::ChatGone);
+			}
+			self.chat = ChatTarget::capture(pane);
+		}
+		ready(pane, &self.text, self.chat.as_mut())
+	}
+
+	/// Text displayed for an agent whose first prompt is still queued.
+	pub(crate) fn text(&self) -> &str {
+		&self.text
+	}
+
+	/// Delivery error when the pane replaces the recipient of a queued prompt.
+	pub(crate) fn recipient_gone(self) -> String {
+		DeliveryError::ChatGone.message()
+	}
+}
+
+/// A running surface is unique within a terminal instance. Across wake, only
+/// a matching session report can establish which new surface owns the prompt.
+struct ChatTarget {
+	surface: Option<(u64, SurfaceId)>,
+	session: Option<SessionHandle>,
+}
+
+impl ChatTarget {
+	fn capture(pane: &Pane) -> Option<Self> {
+		if pane.hibernated || pane.waking {
+			let session = pane.wake_target();
+			if session.is_none()
+				&& let Some(command) = &pane.agent.command
+				&& !crate::program::Program::launches_chat(command)
+				&& pane
+					.hibernate_meta
+					.as_ref()
+					.is_some_and(|m| m.header.is_empty())
+			{
+				return None;
+			}
+			return Some(Self { surface: None, session });
+		}
+		let screen = pane.term.as_ref()?.screen();
+		let surface = screen
+			.surfaces()
+			.live()
+			.filter(|s| is_chat(pane, screen, s))?;
+		Some(Self {
+			surface: Some((pane.terminal_instance(), surface.key())),
+			session: pane.wake_target(),
+		})
+	}
+
+	/// Rejects a departed or replaced chat; a different surface temporarily
+	/// covering the original chat just delays submission.
+	fn check(
+		&mut self,
+		pane: &Pane,
+		screen: &Screen,
+		live: Option<&Surface>,
+	) -> Result<bool, DeliveryError> {
+		let instance = pane.terminal_instance();
+		if let Some((_, key)) = self.surface.filter(|(bound, _)| *bound == instance) {
+			if screen.surfaces().get(key).is_none_or(|s| !s.listens()) {
+				return Err(DeliveryError::ChatGone);
+			}
+			if !live.is_some_and(|s| s.key() == key) {
+				return Ok(false);
+			}
+		} else if self.session.is_none() {
+			return Err(DeliveryError::ChatGone);
+		}
+		let surface = live
+			.filter(|s| s.listens() && is_chat(pane, screen, s))
+			.ok_or(DeliveryError::ChatGone)?;
+		if self.session.is_none() {
+			self.session = pane.wake_target();
+		}
+		if let Some(session) = &self.session {
+			let (name, expected) = match session {
+				SessionHandle::Omp(file) => (OMP_SESSION_VAR, file),
+				SessionHandle::Acp(id) => (ACP_SESSION_VAR, id),
+			};
+			let current = screen.user_vars().iter().find(|(key, _)| key == name);
+			if current.is_none()
+				&& (screen.surfaces().composer_unready()
+					|| (surface.speaks_omp() && surface.doc().focus().is_none()))
+			{
+				return Ok(false);
+			}
+			if current.is_none_or(|(_, value)| value != expected) {
+				return Err(DeliveryError::ChatGone);
+			}
+		}
+		self.surface = Some((instance, surface.key()));
+		Ok(true)
+	}
+}
+
+fn is_omp(pane: &Pane, screen: &Screen) -> bool {
+	screen.surfaces().app() == Some("omp")
+		|| pane.agent.command.as_deref().is_some_and(|command| {
+			crate::program::Program::of_line(command) == crate::program::Program::Omp
+		})
+}
+
+fn is_chat(pane: &Pane, screen: &Screen, surface: &Surface) -> bool {
+	surface.chat() || is_omp(pane, screen)
+}
+
 /// An atomic native submission or a PTY fallback once the program is ready.
 enum Delivery {
 	Native(Json),
 	Pty,
+}
+
+enum DeliveryError {
+	ChatGone,
+	Unsupported(&'static str),
+}
+
+impl DeliveryError {
+	fn message(self) -> String {
+		match self {
+			Self::ChatGone => {
+				stencil_i18n::tr!("cli.plugins_ops_agents.queued_prompt_chat_gone").into_owned()
+			},
+			Self::Unsupported(message) => message.to_owned(),
+		}
+	}
 }
 
 /// Whether the program can accept this prompt, not merely edit its composer.
@@ -207,34 +358,45 @@ enum Delivery {
 /// or one of a surface that speaks omp's dialect ([`Surface::speaks_omp`]),
 /// must hold the focus; another chat's first shown one takes it. Another
 /// program's surface takes it in its first editable field (by `send` when it
-/// has the feature, else typed); one without a surface is typed at its
-/// prompt. A plugin block is never typed into.
-fn ready(pane: &Pane, prompt: &str) -> Result<Option<Delivery>, String> {
+/// has the feature, else typed); one without a surface is typed at its prompt.
+/// A queued chat prompt never changes recipients.
+fn ready(
+	pane: &Pane,
+	prompt: &str,
+	target: Option<&mut ChatTarget>,
+) -> Result<Option<Delivery>, DeliveryError> {
 	if pane.hibernated || pane.waking || pane.handing_over() {
 		return Ok(None);
 	}
 	let Some(term) = pane.term.as_ref().filter(|_| pane.alive()) else {
 		return Ok(None);
 	};
-	let surfaces = term.screen().surfaces();
-	let omp = surfaces.app() == Some("omp")
-		|| pane.agent.command.as_deref().is_some_and(|command| {
-			crate::program::Program::of_line(command) == crate::program::Program::Omp
-		});
-	if let Some(surface) = surfaces.live() {
+	let screen = term.screen();
+	let surfaces = screen.surfaces();
+	let surface = surfaces.live();
+	if let Some(target) = target
+		&& !target.check(pane, screen, surface)?
+	{
+		return Ok(None);
+	}
+	let omp = is_omp(pane, screen);
+	if let Some(surface) = surface {
 		if surface.state() != stencil_term::SurfaceState::Live {
 			return Ok(None);
 		}
 		let chat = omp || surface.chat();
 		let dialect = omp || surface.speaks_omp();
 		if chat && !surfaces.features().send {
-			return Err(String::from(if dialect {
+			return Err(DeliveryError::Unsupported(if dialect {
 				"native omp does not support prompt send; update omp to a version advertising the TSP \
 				 send feature"
 			} else {
 				"this chat does not support prompt send: its program does not advertise the TSP send \
 				 feature"
 			}));
+		}
+		if chat && !surface.listens() {
+			return Ok(None);
 		}
 		let doc = surface.doc();
 		let target_ready = |node: &Node| {
@@ -262,7 +424,9 @@ fn ready(pane: &Pane, prompt: &str) -> Result<Option<Delivery>, String> {
 			}
 		}));
 	}
-	Ok((!omp && pane.plugin.is_none() && pane.at_prompt()).then_some(Delivery::Pty))
+	// What a starting chat has not read yet, the shell runs once it exits.
+	let typed = !omp && pane.plugin.is_none() && pane.at_prompt() && !pane.starting_chat();
+	Ok(typed.then_some(Delivery::Pty))
 }
 
 /// Delivers window-owned prompts once, independently of their launching VM.
@@ -280,27 +444,27 @@ pub fn poll(session: &mut Session) -> bool {
 			pane.agent.carly_turn = false;
 			continue;
 		}
-		let Some(prompt) = pane
-			.agent
-			.prompt
-			.as_deref()
-			.filter(|_| pane.agent.error.is_none())
-		else {
+		if pane.agent.error.is_some() {
+			continue;
+		}
+		let Some(mut prompt) = pane.agent.prompt.take() else {
 			continue;
 		};
-		match ready(pane, prompt) {
+		match prompt.delivery(pane) {
 			Ok(Some(delivery)) => {
-				let prompt = pane.agent.prompt.take().expect("queued prompt");
-				type_prompt(pane, &prompt, delivery);
+				type_prompt(pane, &prompt.text, delivery);
 				changed = true;
 			},
 			Err(error) => {
-				pane.agent.error = Some(error);
+				if matches!(error, DeliveryError::Unsupported(_)) {
+					pane.agent.prompt = Some(prompt);
+				}
+				pane.agent.error = Some(error.message());
 				pane.agent.pending = false;
 				pane.agent.carly_turn = false;
 				changed = true;
 			},
-			Ok(None) => {},
+			Ok(None) => pane.agent.prompt = Some(prompt),
 		}
 	}
 	changed
@@ -357,15 +521,21 @@ fn admit(app: &mut Tern, id: Option<u64>, prompt: &str, carly: bool) -> Result<A
 	if pane.agent.prompt.is_some() || pane.agent.pending {
 		return Ok(Admission::Busy);
 	}
-	let admission = if let Some(delivery) = ready(pane, prompt)? {
-		type_prompt(pane, prompt, delivery);
-		Admission::Accepted
-	} else {
-		pane.agent.prompt = Some(prompt.to_owned());
-		pane.agent.pending = true;
-		app.session.wake_pane(id);
-		Admission::Queued
-	};
+	let admission =
+		if let Some(delivery) = ready(pane, prompt, None).map_err(DeliveryError::message)? {
+			type_prompt(pane, prompt, delivery);
+			Admission::Accepted
+		} else {
+			let mut queued = QueuedPrompt::new(prompt.to_owned());
+			queued.chat = ChatTarget::capture(pane);
+			if queued.chat.is_none() && pane.agent.command.is_none() {
+				queued.launch = Some((pane.terminal_instance(), pane.commands.generation));
+			}
+			pane.agent.prompt = Some(queued);
+			pane.agent.pending = true;
+			app.session.wake_pane(id);
+			Admission::Queued
+		};
 	if carly && let Some(pane) = app.session.pane_mut(id) {
 		pane.agent.carly_turn = true;
 	}

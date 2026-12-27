@@ -10,7 +10,8 @@
 //! - Past the slop the finger pans the nearest scroll container that can move
 //!   that way (else the nearest one that could on that axis, which
 //!   rubber-bands), after a `PointerCancel` of the press — unless the document
-//!   kept the press (a prevented `PointerDown` or `PointerMove`, or
+//!   kept the press (a prevented `PointerDown` without
+//!   [`crate::Document::let_press_pan`], a prevented `PointerMove`, or
 //!   [`crate::Document::set_pointer_capture`]) or nothing scrolls there; then
 //!   the moves go on as pointer moves and the lift clicks nothing (`:active`
 //!   lets go then, unless the document kept the press from its start). A
@@ -404,8 +405,9 @@ fn pinch_step(
 /// the search stops at a scroll container whose `overscroll-behavior` on the
 /// axis is not `auto` ([`scroll::stops_chain`], whether or not it has
 /// anything to scroll), and at an element whose `touch-action` forbids
-/// panning that axis (only containers below it may pan).
-fn pan_target(doc: &Document, from: NodeId, delta: Vec2) -> Option<NodeId> {
+/// panning that axis (only containers below it may pan), and after `within`
+/// ([`Document::let_press_pan`]).
+fn pan_target(doc: &Document, from: NodeId, delta: Vec2, within: Option<NodeId>) -> Option<NodeId> {
 	let axis = usize::from(delta[1].abs() >= delta[0].abs());
 	let d = delta[axis];
 	let moving = [axis == 0, axis == 1];
@@ -424,7 +426,7 @@ fn pan_target(doc: &Document, from: NodeId, delta: Vec2) -> Option<NodeId> {
 			}
 			edge.get_or_insert(node);
 		}
-		if scroll::stops_chain(doc, node, moving) {
+		if within == Some(node) || scroll::stops_chain(doc, node, moving) {
 			break;
 		}
 	}
@@ -589,16 +591,22 @@ pub(super) fn moved(doc: &mut Document, hit: Option<NodeId>, p: PointerInput) ->
 				.input
 				.press
 				.filter(|press| press.pointer.id == id && doc.contains(press.target));
-			let kept = press.is_none_or(|press| press.claimed || press.explicit);
+			let kept =
+				press.is_none_or(|press| (press.claimed && press.pans.is_none()) || press.explicit);
+			let within = press.and_then(|press| press.pans);
 			let drag = (!kept)
 				.then(|| drag_owner(doc, contact.target, moved))
-				.flatten();
+				.flatten()
+				.filter(|&owner| {
+					within.is_none_or(|within| doc.inclusive_ancestors(owner).any(|n| n == within))
+				});
 			if let Some(owner) = drag {
 				pointer::award(doc, contact.target, owner, p);
 				doc.input.touch.mode = Mode::Held { id };
 				return pointer::moved(doc, hit, p);
 			}
 			if !kept
+				&& within.is_none()
 				&& let Some(edge) = contact.edge
 				&& edge.takes(moved, slop)
 				&& doc.contains(edge.strip)
@@ -613,7 +621,7 @@ pub(super) fn moved(doc: &mut Document, hit: Option<NodeId>, p: PointerInput) ->
 			}
 			let node = press
 				.filter(|_| !kept)
-				.and_then(|press| pan_target(doc, press.target, moved));
+				.and_then(|press| pan_target(doc, press.target, moved, within));
 			let Some(node) = node else {
 				// The document keeps the press: plain moves, no tap. Past the
 				// slop it activates nothing, so it lets go of `:active`, unless

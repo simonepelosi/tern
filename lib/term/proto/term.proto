@@ -301,6 +301,9 @@ message HeldFrame {
   // Whether `cursor_shape` was set explicitly (DECSCUSR).
   bool cursor_shape_set = 7;
   bool cursor_blink = 8;
+  // Whether the lines are the alternate screen's. Unset by older writers:
+  // read as the buffer active when saved.
+  optional bool alt_screen = 9;
 }
 
 // Which part of a CSI sequence a `ParserState` is accumulating.

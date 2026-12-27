@@ -1,9 +1,12 @@
 //! Every entry point of every first-party shader module the renderer and its
 //! crates build translates to MSL, and the generated Metal source has no
 //! gated loop form (`if (!loop_init) { ... }`) that hangs legacy AMD GCN
-//! drivers on OpenCore Legacy Patcher Macs. Runs without a GPU on any host.
+//! drivers on OpenCore Legacy Patcher Macs, nor a buffer that is a bare array
+//! of structs, which Intel's Haswell driver aborts on. Runs without a GPU on
+//! any host.
 
 use naga::{
+	AddressSpace, Module, TypeInner,
 	back::{msl, pipeline_constants},
 	front::wgsl,
 	valid::{Capabilities, ValidationFlags, Validator},
@@ -232,4 +235,39 @@ fn no_entry_point_emits_a_gated_msl_loop() {
 	}
 	assert!(failures.is_empty(), "{failures:#?}");
 	assert!(written > 40, "only {written} entry points were written");
+}
+
+/// The buffers of `module` declared as a bare array of structs. Naga binds
+/// one as a reference to an array (`device T const&`, `T` an array type), and
+/// the Metal compiler plugin of Intel's Haswell driver asserts that a buffer
+/// described by struct metadata points to a struct: it aborts, and every
+/// pipeline reading the buffer fails with "Compiler encountered an internal
+/// error". A struct around the array has the same layout and compiles.
+fn bare_struct_arrays(module: &Module) -> Vec<&str> {
+	module
+		.global_variables
+		.iter()
+		.filter(|(_, var)| matches!(var.space, AddressSpace::Storage { .. } | AddressSpace::Uniform))
+		.filter(|(_, var)| match module.types[var.ty].inner {
+			TypeInner::Array { base, .. } => {
+				matches!(module.types[base].inner, TypeInner::Struct { .. })
+			},
+			_ => false,
+		})
+		.map(|(_, var)| var.name.as_deref().unwrap_or("unnamed"))
+		.collect()
+}
+
+#[test]
+fn no_module_binds_a_bare_array_of_structs() {
+	let mut failures = Vec::new();
+	for (name, source) in modules() {
+		let source = source.replace("SAMPLING", "center");
+		let module = wgsl::parse_str(&source)
+			.unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+		for buffer in bare_struct_arrays(&module) {
+			failures.push(format!("{name}: {buffer}"));
+		}
+	}
+	assert!(failures.is_empty(), "wrap these arrays in a struct: {failures:#?}");
 }

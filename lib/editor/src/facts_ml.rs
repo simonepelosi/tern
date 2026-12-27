@@ -454,12 +454,14 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 /// ASCII case-insensitive `ends_with`.
 fn has_ascii_suffix(s: &str, suffix: &str) -> bool {
-	s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+	strip_ascii_suffix(s, suffix).is_some()
 }
 
 /// ASCII case-insensitive `strip_suffix`.
 fn strip_ascii_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-	has_ascii_suffix(s, suffix).then(|| &s[..s.len() - suffix.len()])
+	let at = s.len().checked_sub(suffix.len())?;
+	let (prefix, tail) = s.split_at_checked(at)?;
+	tail.eq_ignore_ascii_case(suffix).then_some(prefix)
 }
 
 // ---------------------------------------------------------------------------
@@ -3616,6 +3618,21 @@ mod tests {
 		assert!(prev.contains("labels: uint8 [2, 2]  sample=[10, 20, 30, 40]"));
 	}
 
+	#[test]
+	fn npz_ignores_non_array_unicode_names_and_keeps_array_names() {
+		let npy = make_npy(1, "{'descr': '|u1', 'fortran_order': False, 'shape': (1,), }", &[42]);
+		let npz = ZipBuilder::new()
+			.stored("😀a", b"")
+			.stored("日本語.NPY", &npy)
+			.finish(&[]);
+		let sheet = crate::facts::extract(Path::new("dataset.npz"), &npz).expect("npz parsed");
+		assert_eq!(row_val(&sheet, "Arrays"), Some("1"));
+		assert_eq!(row_val(&sheet, "Total Elements"), Some("1"));
+		assert_eq!(sheet.text_preview.as_deref(), Some("日本語: uint8 [1]  sample=[42]"));
+		let unrelated = ZipBuilder::new().stored("😀a", b"").finish(&[]);
+		assert!(extract(Path::new("dataset.npz"), &unrelated).is_none());
+	}
+
 	// --- ONNX .onnx ---
 
 	#[test]
@@ -3910,6 +3927,25 @@ mod tests {
 		let lsheet = extract(Path::new("legacy.pth"), legacy).expect("legacy pth");
 		assert_eq!(lsheet.kind.as_deref(), Some("PyTorch Checkpoint"));
 		assert_eq!(row_val(&lsheet, "Safety"), Some("No unsafe globals detected"));
+	}
+
+	#[test]
+	fn pytorch_zip_handles_unicode_names_when_matching_pickle_suffixes() {
+		let pt = ZipBuilder::new()
+			.stored("😀abcdef", b"")
+			.stored("😀a", b"")
+			.stored("模型.PKL", b"\x80\x02ctorch\nFloatStorage\n.")
+			.stored("archive/data/😀a", &[0; 4])
+			.stored("archive/data/模型.PKL", b"")
+			.finish(&[]);
+		for path in ["checkpoint.pt", "checkpoint.pth"] {
+			let sheet = crate::facts::extract(Path::new(path), &pt).expect("checkpoint parsed");
+			assert_eq!(sheet.kind.as_deref(), Some("PyTorch Checkpoint"));
+			assert_eq!(row_val(&sheet, "Archive Entries"), Some("5"));
+			assert_eq!(row_val(&sheet, "Storage Tensors"), Some("1"));
+			assert_eq!(row_val(&sheet, "Protocol"), Some("Pickle v2"));
+			assert_eq!(row_val(&sheet, "Safety"), Some("No unsafe globals detected"));
+		}
 	}
 
 	#[test]

@@ -15,6 +15,7 @@
 use std::{
 	cell::{Cell, RefCell},
 	mem, ptr,
+	time::Duration,
 };
 
 use stencil_color::{Rgb8, Rgba};
@@ -38,7 +39,7 @@ use windows_sys::{
 		},
 		UI::{
 			HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
-			Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+			Input::KeyboardAndMouse::{GetDoubleClickTime, GetLastInputInfo, LASTINPUTINFO},
 			WindowsAndMessaging::{
 				GetCursorPos, GetWindowRect, MONITORINFOF_PRIMARY, PBT_APMRESUMEAUTOMATIC,
 				PBT_APMSUSPEND, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WTS_SESSION_LOCK,
@@ -142,6 +143,13 @@ impl Shared {
 			self.dispatch(Event::DisplaysChanged);
 		}
 	}
+}
+
+/// The longest gap between the clicks of a double click (Control Panel ›
+/// Mouse › Double-click speed).
+pub fn double_click_time() -> Duration {
+	// SAFETY: a plain system query.
+	Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
 }
 
 /// Seconds since the last keyboard or mouse input in the session.

@@ -30,7 +30,7 @@ pub(super) const MAX_OZ_LINE: i16 = MAX_GRID_TRACKS as i16;
 
 /// A grid line in origin-zero coordinates: 0 at the start of the explicit grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct OriginZeroLine(pub i16);
+pub struct OriginZeroLine(pub i16);
 
 impl Add<u16> for OriginZeroLine {
 	type Output = Self;
@@ -123,7 +123,7 @@ impl Line<OriginZeroLine> {
 /// One end of a grid item's placement in origin-zero coordinates (line 0 is
 /// `auto`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Placement {
+pub enum Placement {
 	/// Placed by the auto-placement algorithm.
 	Auto,
 	/// A grid line.
@@ -416,7 +416,7 @@ impl MaxTrack {
 /// and aligned: gutters size like fixed tracks. Track vectors alternate gutters
 /// (even indexes) and tracks.
 #[derive(Clone, Debug)]
-pub(super) struct GridTrack {
+pub struct GridTrack {
 	/// Whether the track is collapsed (the grid's outer gutters, empty
 	/// `auto-fit` tracks and their gutters): it counts as absent for content
 	/// alignment.

@@ -115,6 +115,11 @@ pub trait LayoutTree {
 	/// box's content box ([`MarkerLine`]).
 	fn marker_line(&mut self, node: NodeId) -> Option<MarkerLine>;
 
+	/// Optional reusable scratch pools for the layout algorithms.
+	fn scratch(&mut self) -> Option<&mut crate::Scratch> {
+		None
+	}
+
 	/// The size of `node` in `axis` for the given constraints.
 	#[expect(clippy::too_many_arguments, reason = "a layout request's fields")]
 	fn measure_child_size(

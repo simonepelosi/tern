@@ -403,6 +403,8 @@ pub struct Event {
 	pub mods:           Modifiers,
 	/// Key for key events.
 	pub key:            Option<Key>,
+	/// Whether a `KeyDown` is the host's auto-repeat of a key held down.
+	pub repeat:         bool,
 	/// The physical key of a `KeyDown` or `KeyUp`.
 	pub physical:       Physical,
 	/// What the drag carries (drag events).
@@ -480,6 +482,7 @@ impl Event {
 				alt_right: false,
 			},
 			key: None,
+			repeat: false,
 			physical: Physical { code: Code::Unidentified, unshifted: None },
 			kinds: DragKinds { files: 0, text: false, urls: false },
 			allowed: DragOps::NONE,
@@ -1153,8 +1156,9 @@ pub struct InputState {
 	caret_animation: CaretAnimation,
 	/// The key press an open IME composition kept from handlers
 	/// (`keys::down`), until the next input other than the IME's commit and
-	/// commands: handed to them if the IME passes it back as a command.
-	ime_key: Option<KeyPress>,
+	/// commands: handed to them if the IME passes it back as a command. With
+	/// whether it was an auto-repeat.
+	ime_key: Option<(KeyPress, bool)>,
 	/// The host's menu bar gets the next key press handlers leave
 	/// ([`Document::set_menus_next`]).
 	menus_next: bool,
@@ -1556,8 +1560,11 @@ struct Press {
 	/// Where it went down (viewport CSS px).
 	origin:   gfx::Vec2,
 	/// A handler prevented the `PointerDown` or a `PointerMove`: the document
-	/// handles the drag (a touch does not pan).
+	/// handles the drag (a touch does not pan, unless `pans`).
 	claimed:  bool,
+	/// A finger's drag pans although the `PointerDown` was prevented, up to
+	/// this scroll container ([`Document::let_press_pan`]).
+	pans:     Option<NodeId>,
 	/// The release clicks nothing (a prevented force click, a touch that
 	/// moved past the slop or long-pressed).
 	no_click: bool,
@@ -2162,8 +2169,8 @@ fn handle(doc: &mut Document, event: InputEvent, hit_test: HitTest<'_>) -> bool 
 			kinetic::track(doc, &wheel);
 			ran
 		},
-		InputEvent::KeyDown { key, mods, physical, .. } => {
-			let handled = keys::down(doc, key, mods, physical);
+		InputEvent::KeyDown { key, mods, repeat, physical } => {
+			let handled = keys::down(doc, KeyPress { key, mods, physical }, repeat);
 			doc.input.menus_next = false;
 			handled
 		},

@@ -23,6 +23,8 @@
 				display: block;
 				position: absolute;
 				inset: 0;
+				/* the pill's room: the view ends its scroll above it */
+				padding-bottom: var(--ed-pill-clear, 96px);
 				overflow: hidden;
 			}
 		}

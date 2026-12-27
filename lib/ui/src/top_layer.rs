@@ -458,8 +458,14 @@ impl Document {
 	}
 
 	/// Set the window-command policy independently from the pointer/focus trap.
+	/// Scoped layers ([`Self::show_scoped_layer`]) cannot seize window-wide
+	/// keys or Back, so [`KeyScope::Local`] and [`KeyScope::Back`] are ignored
+	/// on them.
 	pub fn set_layer_key_scope(&mut self, root: NodeId, scope: KeyScope) {
 		if let Some(e) = self.layers.entries.iter_mut().find(|e| e.root == root) {
+			if e.owner.is_some() && matches!(scope, KeyScope::Local | KeyScope::Back) {
+				return;
+			}
 			e.scope = scope;
 		}
 	}
@@ -514,17 +520,19 @@ impl Document {
 
 	/// Does any active surface own the window's keys before its keymap?
 	pub fn layer_owns_keys(&self) -> bool {
-		self
-			.layers
-			.entries
-			.iter()
-			.any(|e| e.takes_input() && e.scope == KeyScope::Local && self.is_attached(e.root))
+		self.layers.entries.iter().any(|e| {
+			e.owner.is_none()
+				&& e.takes_input()
+				&& e.scope == KeyScope::Local
+				&& self.is_attached(e.root)
+		})
 	}
 
 	/// Does an active surface handle Back through its own keyboard navigation?
 	pub fn layer_owns_back(&self) -> bool {
 		self.layers.entries.iter().any(|e| {
-			e.takes_input()
+			e.owner.is_none()
+				&& e.takes_input()
 				&& matches!(e.scope, KeyScope::Local | KeyScope::Back)
 				&& self.is_attached(e.root)
 		})
@@ -999,6 +1007,27 @@ mod tests {
 		assert_eq!(doc.hit_test(60.0, 60.0), Some(first));
 		doc.remove(first);
 		assert_eq!(doc.hit_test(60.0, 60.0), Some(sheet));
+	}
+
+	#[test]
+	fn scoped_layer_cannot_claim_window_keys_or_back() {
+		let mut doc = Document::new();
+		doc.set_viewport(320.0, 200.0, 1.0);
+		let body = doc.body();
+		let pane = doc.create(Tag::Div);
+		doc.set_style(pane, "width:160px;height:100px");
+		doc.append(body, pane);
+		let card = doc.create(Tag::Div);
+		doc.append(pane, card);
+		doc.show_scoped_layer(card, pane, LayerTier::Popover);
+		doc.update(0.0);
+
+		for scope in [KeyScope::Local, KeyScope::Back] {
+			doc.set_layer_key_scope(card, scope);
+			assert!(!doc.layer_owns_keys(), "scoped layer must not seize window keys");
+			assert!(!doc.layer_owns_back(), "scoped layer must not seize window Back");
+			assert!(!doc.layer_scopes_keys(card), "scoped layer must not take KeyScope::Local");
+		}
 	}
 }
 

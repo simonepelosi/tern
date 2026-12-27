@@ -41,6 +41,8 @@ pub use link::{IncomingSignal, Reaching, RelayLink, SignalReject, SignalRejectKi
 pub use proto::ProtoError;
 use rustls::pki_types::CertificateDer;
 use stencil_i18n::tr;
+use tokio_websockets::{CloseCode, Message};
+use tracing::field::DebugValue;
 use url::Url;
 
 use crate::{
@@ -302,9 +304,11 @@ pub enum RelayError {
 	/// The link broke (the TCP stream or the WebSocket failed).
 	#[error("{}", tr!("relay.broken"))]
 	Broken(#[source] Arc<tokio_websockets::Error>),
-	/// The relay ended the link without saying why.
+	/// The relay ended the link without its protocol's reason
+	/// ([`RelayError::Closed`]); with the WebSocket close frame, when it sent
+	/// one that says something, for the log.
 	#[error("{}", tr!("relay.ended"))]
-	Ended,
+	Ended(Option<CloseFrame>),
 	/// The relay sent something the protocol does not allow.
 	#[error("{}", tr!("relay.protocol"))]
 	Protocol(#[from] ProtoError),
@@ -318,6 +322,54 @@ pub enum RelayError {
 	/// and this node has no Ed25519 key.
 	#[error("{}", tr!("relay.hybrid_only"))]
 	HybridOnly,
+}
+
+impl RelayError {
+	/// The HTTP status the relay (or what is in front of it) refused the
+	/// WebSocket upgrade with.
+	fn upgrade_status(&self) -> Option<u16> {
+		use tokio_websockets::{Error, upgrade};
+		match self {
+			Self::Upgrade(error) => match **error {
+				Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(status)) => Some(status),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
+
+	/// The WebSocket close frame the relay ended the link with.
+	const fn close_frame(&self) -> Option<&CloseFrame> {
+		match self {
+			Self::Ended(close) => close.as_ref(),
+			_ => None,
+		}
+	}
+}
+
+/// What a WebSocket close frame says. The reason is the sender's own text:
+/// the protocol limits it to 123 bytes, but logs must still escape it.
+#[derive(Clone, Debug)]
+pub struct CloseFrame {
+	/// The close code (RFC 6455, section 7.4).
+	code:   u16,
+	/// The reason, often empty.
+	reason: String,
+}
+
+impl CloseFrame {
+	/// What `message` says; `None` when it is not a close message or
+	/// carries no code.
+	fn of(message: &Message) -> Option<Self> {
+		let (code, reason) = message.as_close()?;
+		(code != CloseCode::NO_STATUS_RECEIVED)
+			.then(|| Self { code: code.into(), reason: reason.to_owned() })
+	}
+
+	/// The reason for the log, quoted and escaped; `None` when empty.
+	fn shown_reason(&self) -> Option<DebugValue<&str>> {
+		(!self.reason.is_empty()).then(|| tracing::field::debug(self.reason.as_str()))
+	}
 }
 
 /// Whether `addr` is a relayed peer's synthetic address (of an IPv6

@@ -2029,19 +2029,6 @@ impl Command {
 			tracing::debug!(kind = self.id(), "view operation requested");
 		}
 		menus::close(app);
-		// Unwritten database changes ask first; the answer quits.
-		if self == Self::Quit && super::sqlite::guard_quit(app) {
-			return;
-		}
-		// Unsaved notebooks ask first too.
-		if self == Self::Quit && super::notebook::guard_quit(app) {
-			return;
-		}
-		// Busy programs ask as closing the last window does
-		// (`confirm_close`); the answer quits.
-		if self == Self::Quit && super::guard::quit(app) {
-			return;
-		}
 		let s = &mut app.session;
 		match self {
 			Self::NewTab => s.new_tab(),
@@ -2540,7 +2527,7 @@ impl Command {
 				open_syntaxes_folder(app);
 				return;
 			},
-			Self::Quit => app.quit = true,
+			Self::Quit => super::windows::quit::ask(app),
 			Self::Inbox => {
 				super::inbox::shortcut(app);
 				return;

@@ -18,16 +18,15 @@
 //!   `http://127.0.0.1:Q/x`, a listener of its own for each host port, whose
 //!   connections go over the link to the host's `localhost:N`
 //!   ([`super::tunnel`], as the host's access policy forwards and Settings ›
-//!   Hosts sends `localhost` there: `Settings::remote_localhost`), byte for
-//!   byte, so WebSocket traffic and streamed responses work. Only connections
-//!   from a page the app loaded get through: the address the web view loads
-//!   first passes the link's secret ([`GATE`]) to the files server, answered
-//!   with a cookie holding it and a redirect to the page on its port; a
-//!   connection there whose first request carries no cookie is refused, so
-//!   another program or user on this machine cannot reach the host's
-//!   `localhost` through it. The gate is never the port's own address: a web
-//!   view sends a page's next load on a connection the port let through before,
-//!   which goes to the host as it is.
+//!   Hosts sends `localhost` there: `Settings::remote_localhost`). Each
+//!   connection carries one request and its streamed response, or traffic both
+//!   ways after a confirmed upgrade (WebSocket). Only connections from a page
+//!   the app loaded get through: the address the web view loads first passes
+//!   the link's secret ([`GATE`]) to the files server, answered with a cookie
+//!   holding it and a redirect to the page on its port; a connection there
+//!   whose first request carries no cookie is refused, so another program or
+//!   user on this machine cannot reach the host's `localhost` through it.
+//!   Neither the gate address nor its cookie is sent to the page's server.
 //!
 //! As the app comes back to the front, every one of these servers listens on
 //! its port again ([`Origin::relisten`]): iOS reclaims a suspended app's
@@ -51,19 +50,21 @@ use std::{
 use parking_lot::Mutex;
 use stencil_webview::{WebAddresses, WebRoute};
 use tokio::{
-	io::AsyncWriteExt,
+	io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt},
 	net::{TcpListener, TcpSocket, TcpStream},
 	runtime::Handle,
-	sync::watch,
+	sync::{oneshot, watch},
 };
 
-use super::{pages::Tunnels, tunnel};
+use super::pages::{self, Tunnels};
 use crate::files::wire;
 
 /// The path on the files server a forwarded port's first address starts
 /// with, then the link's secret and the port here: the page's own address
 /// on that port follows.
 pub(super) const GATE: &str = "/.tern-gate/";
+/// The most a response head may take, status line and headers.
+const MAX_HEAD: usize = 32 << 10;
 /// How long a connection may take to send its request's head.
 const HEAD_WAIT: Duration = Duration::from_secs(30);
 
@@ -452,11 +453,12 @@ fn token() -> io::Result<String> {
 }
 
 /// Whether `given` is `token`, in time independent of where they differ.
-fn token_matches(given: &str, token: &str) -> bool {
+pub(super) fn token_matches(given: impl AsRef<[u8]>, token: impl AsRef<[u8]>) -> bool {
+	let (given, token) = (given.as_ref(), token.as_ref());
 	given.len() == token.len()
 		&& given
-			.bytes()
-			.zip(token.bytes())
+			.iter()
+			.zip(token)
 			.fold(0u8, |diff, (a, b)| diff | (a ^ b))
 			== 0
 }
@@ -714,59 +716,484 @@ fn content_type(path: &str) -> &'static str {
 /// `secret` in cookie `cookie`: only then does its connection go on to the
 /// host.
 fn carries(head: &[u8], cookie: &str, secret: &str) -> bool {
-	let Ok(head) = std::str::from_utf8(head) else {
-		return false;
-	};
-	head
-		.split("\r\n")
+	split_crlf_lines(head)
 		.skip(1)
 		.take_while(|line| !line.is_empty())
-		.filter_map(|line| line.split_once(':'))
-		.filter(|(name, _)| name.trim().eq_ignore_ascii_case("cookie"))
-		.flat_map(|(_, value)| value.split(';'))
-		.filter_map(|pair| pair.trim().split_once('='))
+		.filter_map(split_request_header)
+		.filter(|&(_, name, _)| name.eq_ignore_ascii_case(b"cookie"))
+		.flat_map(|(_, _, value)| value.split(|&b| b == b';'))
+		.filter_map(|pair| std::str::from_utf8(trim_ows(pair)).ok()?.split_once('='))
 		.any(|(name, value)| name == cookie && token_matches(value, secret))
 }
 
-/// Request head `head` without cookie `cookie`, the gate's own: the page's
-/// server never sees the secret. A `Cookie` header left empty goes.
-fn uncookied(head: &[u8], cookie: &str) -> Vec<u8> {
-	let Ok(text) = std::str::from_utf8(head) else {
-		return head.to_vec();
-	};
-	let mut out = String::with_capacity(text.len());
-	let mut lines = text.split("\r\n");
-	if let Some(first) = lines.next() {
-		out.push_str(first);
-		out.push_str("\r\n");
+/// How a forwarded request's HTTP body travels after its head so a connection
+/// never forwards pipelined bytes past the end of that request's body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForwardBody {
+	/// No request body (`Content-Length: 0` or neither length nor chunked
+	/// framing).
+	Empty,
+	/// A `Content-Length` body of this many bytes.
+	Fixed(u64),
+	/// A `Transfer-Encoding: chunked` body (with optional earlier standard
+	/// codings).
+	Chunked,
+}
+
+/// Validated outbound request head and framing contract for
+/// [`forward_connection`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ForwardedRequest {
+	/// Rewritten HTTP/1.x request head bytes (gate cookie and hop-by-hop
+	/// persistence removed).
+	head:         Vec<u8>,
+	/// Whether the request method was `HEAD` (so any response carries no body).
+	head_request: bool,
+	/// How the request body on `from_tcp` is delimited.
+	body:         ForwardBody,
+	/// Protocol tokens requested via `Upgrade` when `Connection: upgrade` is
+	/// present; empty otherwise.
+	upgrade:      Vec<Vec<u8>>,
+}
+
+/// How the host server's response head tells [`forward_connection`] to frame
+/// what follows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseHead {
+	/// A `1xx` interim status other than `101`: passed through before the
+	/// next response head.
+	Informational,
+	/// Verified `101 Switching Protocols` matching the request's `Upgrade`:
+	/// passed through before unlocking raw bidirectional forwarding.
+	Upgrade,
+	/// A final response whose body ends after `Content-Length`, chunked
+	/// framing, empty status (`HEAD`, `204`, `304`), or EOF.
+	Final(DownBody),
+}
+
+/// How a final HTTP response body is delimited on [`forward_connection`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownBody {
+	/// No body (`HEAD` request, `204`, `304`, or `Content-Length: 0`).
+	Empty,
+	/// A `Content-Length` body of this many bytes.
+	Fixed(u64),
+	/// `Transfer-Encoding: chunked`.
+	Chunked,
+	/// Wait for the upstream stream to reach EOF.
+	CloseDelimited,
+}
+
+/// Trims optional HTTP whitespace (`SP` / `HTAB`) from both ends of `bytes`.
+const fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+	while let Some((&first, rest)) = bytes.split_first() {
+		if first == b' ' || first == b'\t' {
+			bytes = rest;
+		} else {
+			break;
+		}
 	}
-	for line in lines.by_ref() {
+	trim_end_ows(bytes)
+}
+
+/// Trims optional HTTP whitespace (`SP` / `HTAB`) from the end of `bytes`.
+const fn trim_end_ows(mut bytes: &[u8]) -> &[u8] {
+	while let Some((&last, rest)) = bytes.split_last() {
+		if last == b' ' || last == b'\t' {
+			bytes = rest;
+		} else {
+			break;
+		}
+	}
+	bytes
+}
+
+/// Whether `b` is a valid HTTP token character (`RFC 9110` §5.6.2).
+const fn is_token_byte(b: u8) -> bool {
+	matches!(
+		b,
+		b'!' | b'#'
+			| b'$' | b'%'
+			| b'&' | b'\''
+			| b'*' | b'+'
+			| b'-' | b'.'
+			| b'^' | b'_'
+			| b'`' | b'|'
+			| b'~' | b'0'..=b'9'
+			| b'a'..=b'z'
+			| b'A'..=b'Z'
+	)
+}
+
+/// Splits raw `head` bytes on `\r\n` without requiring UTF-8 in opaque header
+/// values or reason phrases.
+fn split_crlf_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+	std::iter::from_fn(move || {
+		if bytes.is_empty() {
+			return None;
+		}
+		if let Some(pos) = bytes.windows(2).position(|w| w == b"\r\n") {
+			let line = &bytes[..pos];
+			bytes = &bytes[pos + 2..];
+			Some(line)
+		} else {
+			let line = bytes;
+			bytes = &[];
+			Some(line)
+		}
+	})
+}
+
+/// Splits an HTTP/1.x request header line `(line, name, trimmed_value)`,
+/// rejecting empty or whitespace-bearing field names and embedded CR/LF/NUL.
+fn split_request_header(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+	if line.iter().any(|&b| matches!(b, b'\0' | b'\r' | b'\n')) {
+		return None;
+	}
+	let colon = line.iter().position(|&b| b == b':')?;
+	let name = &line[..colon];
+	if name.is_empty() || !name.iter().copied().all(is_token_byte) {
+		return None;
+	}
+	let value = trim_ows(&line[colon + 1..]);
+	Some((line, name, value))
+}
+
+/// Whether comma-separated header `value` contains `needle` case-insensitively.
+fn has_token_ci(value: &[u8], needle: &[u8]) -> bool {
+	value
+		.split(|&b| b == b',')
+		.any(|item| trim_ows(item).eq_ignore_ascii_case(needle))
+}
+
+/// Parses an unsigned decimal integer strictly from non-empty ASCII digits.
+fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
+	if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+		return None;
+	}
+	std::str::from_utf8(bytes).ok()?.parse::<u64>().ok()
+}
+
+/// Whether an `Upgrade` protocol token from the host response matches one
+/// requested by the client (protocol name case-insensitive, version exact).
+fn protocol_matches(requested: &[u8], responded: &[u8]) -> bool {
+	fn split_protocol(proto: &[u8]) -> (&[u8], Option<&[u8]>) {
+		match proto.iter().position(|&b| b == b'/') {
+			Some(pos) => (&proto[..pos], Some(&proto[pos + 1..])),
+			None => (proto, None),
+		}
+	}
+	let (req_name, req_ver) = split_protocol(requested);
+	let (resp_name, resp_ver) = split_protocol(responded);
+	req_name.eq_ignore_ascii_case(resp_name) && req_ver == resp_ver
+}
+
+/// Whether `token` is a standard non-chunked `Transfer-Encoding` coding.
+const fn is_known_non_chunked_coding(token: &[u8]) -> bool {
+	token.eq_ignore_ascii_case(b"gzip")
+		|| token.eq_ignore_ascii_case(b"x-gzip")
+		|| token.eq_ignore_ascii_case(b"deflate")
+		|| token.eq_ignore_ascii_case(b"compress")
+		|| token.eq_ignore_ascii_case(b"x-compress")
+}
+
+/// Joins byte slices into `out` separated by `sep`.
+fn push_joined_bytes(out: &mut Vec<u8>, parts: &[&[u8]], sep: &[u8]) {
+	for (idx, part) in parts.iter().enumerate() {
+		if idx > 0 {
+			out.extend_from_slice(sep);
+		}
+		out.extend_from_slice(part);
+	}
+}
+
+/// Request head `head` without cookie `cookie` (the gate's own so the page's
+/// server never sees the secret), with persistent-connection headers replaced
+/// by `Connection: close` for non-upgrade requests, plus whether the request
+/// method is `HEAD`, how its body is framed, and any requested `Upgrade`
+/// tokens (`Connection: upgrade` + non-empty `Upgrade`).
+///
+/// # Errors
+/// [`Status::Bad`] if the request line or any header is malformed, or if it
+/// carries conflicting or unsupported `Content-Length` / `Transfer-Encoding`
+/// framing headers.
+fn forward_head(head: &[u8], cookie: &str) -> Result<ForwardedRequest, Status> {
+	let mut lines = split_crlf_lines(head);
+	let first = lines.next().ok_or(Status::Bad)?;
+	if first.iter().any(|&b| matches!(b, b'\0' | b'\r' | b'\n')) {
+		return Err(Status::Bad);
+	}
+	let mut request_line = first.split(|&b| b == b' ');
+	let (Some(method), Some(target), Some(version), None) =
+		(request_line.next(), request_line.next(), request_line.next(), request_line.next())
+	else {
+		return Err(Status::Bad);
+	};
+	if method.is_empty()
+		|| !method.iter().copied().all(is_token_byte)
+		|| target.is_empty()
+		|| version.len() != 8
+		|| !version.starts_with(b"HTTP/1.")
+		|| !version[7].is_ascii_digit()
+	{
+		return Err(Status::Bad);
+	}
+	let head_request = method == b"HEAD";
+	let mut headers = Vec::new();
+	for line in lines {
 		if line.is_empty() {
 			break;
 		}
-		match line.split_once(':') {
-			Some((name, value)) if name.trim().eq_ignore_ascii_case("cookie") => {
-				let kept: Vec<&str> = value
-					.split(';')
-					.map(str::trim)
-					.filter(|pair| !pair.is_empty())
-					.filter(|pair| pair.split_once('=').is_none_or(|(n, _)| n != cookie))
-					.collect();
-				if !kept.is_empty() {
-					out.push_str(name);
-					out.push_str(": ");
-					out.push_str(&kept.join("; "));
-					out.push_str("\r\n");
+		headers.push(split_request_header(line).ok_or(Status::Bad)?);
+	}
+
+	let has_conn_upgrade = headers.iter().any(|&(_, name, value)| {
+		name.eq_ignore_ascii_case(b"connection") && has_token_ci(value, b"upgrade")
+	});
+	let mut upgrade = Vec::new();
+	if has_conn_upgrade {
+		for &(_, name, value) in &headers {
+			if name.eq_ignore_ascii_case(b"upgrade") {
+				for item in value.split(|&b| b == b',') {
+					let token = trim_ows(item);
+					if !token.is_empty() {
+						upgrade.push(token.to_vec());
+					}
 				}
-			},
-			_ => {
-				out.push_str(line);
-				out.push_str("\r\n");
-			},
+			}
 		}
 	}
-	out.push_str("\r\n");
-	out.into_bytes()
+	let body = request_body_framing(&headers)?;
+
+	let mut out = Vec::with_capacity(head.len() + 32);
+	out.extend_from_slice(first);
+	out.extend_from_slice(b"\r\n");
+	for &(line, name, value) in &headers {
+		if name.eq_ignore_ascii_case(b"cookie") {
+			let kept: Vec<&[u8]> = value
+				.split(|&b| b == b';')
+				.map(trim_ows)
+				.filter(|pair| !pair.is_empty())
+				.filter(|pair| {
+					pair
+						.iter()
+						.position(|&b| b == b'=')
+						.is_none_or(|eq| trim_ows(&pair[..eq]) != cookie.as_bytes())
+				})
+				.collect();
+			if !kept.is_empty() {
+				out.extend_from_slice(name);
+				out.extend_from_slice(b": ");
+				push_joined_bytes(&mut out, &kept, b"; ");
+				out.extend_from_slice(b"\r\n");
+			}
+			continue;
+		}
+		if name.eq_ignore_ascii_case(b"keep-alive") || name.eq_ignore_ascii_case(b"proxy-connection")
+		{
+			continue;
+		}
+		if upgrade.is_empty() {
+			if name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"upgrade") {
+				continue;
+			}
+		} else if name.eq_ignore_ascii_case(b"connection") {
+			let kept: Vec<&[u8]> = value
+				.split(|&b| b == b',')
+				.map(trim_ows)
+				.filter(|item| !item.is_empty() && !item.eq_ignore_ascii_case(b"keep-alive"))
+				.collect();
+			if !kept.is_empty() {
+				out.extend_from_slice(name);
+				out.extend_from_slice(b": ");
+				push_joined_bytes(&mut out, &kept, b", ");
+				out.extend_from_slice(b"\r\n");
+			}
+			continue;
+		}
+		out.extend_from_slice(line);
+		out.extend_from_slice(b"\r\n");
+	}
+	if upgrade.is_empty() {
+		out.extend_from_slice(b"Connection: close\r\n");
+	}
+	out.extend_from_slice(b"\r\n");
+	Ok(ForwardedRequest { head: out, head_request, body, upgrade })
+}
+
+/// Request body framing derived from `Content-Length` and
+/// `Transfer-Encoding` headers, rejecting ambiguous or unsupported framing.
+fn request_body_framing(headers: &[(&[u8], &[u8], &[u8])]) -> Result<ForwardBody, Status> {
+	let mut te_codings = Vec::new();
+	let mut content_length: Option<u64> = None;
+	for &(_, name, value) in headers {
+		if name.eq_ignore_ascii_case(b"transfer-encoding") {
+			for item in value.split(|&b| b == b',') {
+				let coding = trim_ows(item);
+				if coding.is_empty() {
+					return Err(Status::Bad);
+				}
+				te_codings.push(coding);
+			}
+		} else if name.eq_ignore_ascii_case(b"content-length") {
+			for item in value.split(|&b| b == b',') {
+				let parsed = parse_u64_ascii(trim_ows(item)).ok_or(Status::Bad)?;
+				if content_length.is_some_and(|prev| prev != parsed) {
+					return Err(Status::Bad);
+				}
+				content_length = Some(parsed);
+			}
+		}
+	}
+	if !te_codings.is_empty() && content_length.is_some() {
+		return Err(Status::Bad);
+	}
+	if let Some((&last, earlier)) = te_codings.split_last() {
+		if !last.eq_ignore_ascii_case(b"chunked")
+			|| !earlier.iter().copied().all(is_known_non_chunked_coding)
+		{
+			return Err(Status::Bad);
+		}
+		return Ok(ForwardBody::Chunked);
+	}
+	match content_length {
+		Some(len) if len > 0 => Ok(ForwardBody::Fixed(len)),
+		_ => Ok(ForwardBody::Empty),
+	}
+}
+
+/// Rewrites an HTTP/1.x final response head so persistent connections are
+/// replaced with `Connection: close` even when opaque header values or reason
+/// phrases contain non-UTF-8 bytes, validates `101 Switching Protocols`
+/// against `requested_upgrades`, and leaves `1xx` interim responses untouched.
+fn close_response_head(
+	head: &[u8],
+	head_request: bool,
+	requested_upgrades: &[Vec<u8>],
+) -> io::Result<(Vec<u8>, ResponseHead)> {
+	let mut lines = split_crlf_lines(head);
+	let status_line = lines
+		.next()
+		.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing response status line"))?;
+	if status_line.len() < 12
+		|| !status_line.starts_with(b"HTTP/1.")
+		|| !status_line[7].is_ascii_digit()
+		|| status_line[8] != b' '
+		|| (status_line.len() > 12 && status_line[12] != b' ')
+	{
+		return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed response status line"));
+	}
+	let code = parse_u64_ascii(&status_line[9..12])
+		.and_then(|n| u16::try_from(n).ok())
+		.ok_or_else(|| {
+			io::Error::new(io::ErrorKind::InvalidData, "malformed response status code")
+		})?;
+
+	let mut header_lines = Vec::new();
+	let mut has_conn_upgrade = false;
+	let mut resp_upgrades = Vec::new();
+	let mut te_codings = Vec::new();
+	let mut content_length: Option<u64> = None;
+	let mut ambiguous_length = false;
+
+	for line in lines {
+		if line.is_empty() {
+			break;
+		}
+		header_lines.push(line);
+		let Some(colon) = line.iter().position(|&b| b == b':') else {
+			continue;
+		};
+		let name = trim_ows(&line[..colon]);
+		let value = trim_ows(&line[colon + 1..]);
+		if name.eq_ignore_ascii_case(b"connection") {
+			if has_token_ci(value, b"upgrade") {
+				has_conn_upgrade = true;
+			}
+		} else if name.eq_ignore_ascii_case(b"upgrade") {
+			for item in value.split(|&b| b == b',') {
+				let proto = trim_ows(item);
+				if !proto.is_empty() {
+					resp_upgrades.push(proto);
+				}
+			}
+		} else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+			for item in value.split(|&b| b == b',') {
+				let coding = trim_ows(item);
+				if !coding.is_empty() {
+					te_codings.push(coding);
+				}
+			}
+		} else if name.eq_ignore_ascii_case(b"content-length") {
+			for item in value.split(|&b| b == b',') {
+				if let Some(parsed) = parse_u64_ascii(trim_ows(item)) {
+					if content_length.is_some_and(|prev| prev != parsed) {
+						ambiguous_length = true;
+					}
+					content_length = Some(parsed);
+				} else {
+					ambiguous_length = true;
+				}
+			}
+		}
+	}
+
+	if code == 101 {
+		let valid_upgrade = !requested_upgrades.is_empty()
+			&& has_conn_upgrade
+			&& !resp_upgrades.is_empty()
+			&& resp_upgrades.iter().all(|resp| {
+				requested_upgrades
+					.iter()
+					.any(|req| protocol_matches(req, resp))
+			});
+		if valid_upgrade {
+			return Ok((head.to_vec(), ResponseHead::Upgrade));
+		}
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidData,
+			"unexpected or mismatched 101 switching protocols response",
+		));
+	}
+	if (100..200).contains(&code) {
+		return Ok((head.to_vec(), ResponseHead::Informational));
+	}
+
+	let mut out = Vec::with_capacity(head.len() + 24);
+	out.extend_from_slice(status_line);
+	out.extend_from_slice(b"\r\n");
+	for line in header_lines {
+		let hop_by_hop = line.iter().position(|&b| b == b':').is_some_and(|colon| {
+			let name = trim_ows(&line[..colon]);
+			name.eq_ignore_ascii_case(b"connection")
+				|| name.eq_ignore_ascii_case(b"keep-alive")
+				|| name.eq_ignore_ascii_case(b"proxy-connection")
+		});
+		if !hop_by_hop {
+			out.extend_from_slice(line);
+			out.extend_from_slice(b"\r\n");
+		}
+	}
+	out.extend_from_slice(b"Connection: close\r\n\r\n");
+
+	let body = if head_request || matches!(code, 204 | 304) {
+		DownBody::Empty
+	} else if let Some(&last_te) = te_codings.last() {
+		if last_te.eq_ignore_ascii_case(b"chunked") {
+			DownBody::Chunked
+		} else {
+			DownBody::CloseDelimited
+		}
+	} else if ambiguous_length {
+		DownBody::CloseDelimited
+	} else {
+		match content_length {
+			Some(0) => DownBody::Empty,
+			Some(len) => DownBody::Fixed(len),
+			None => DownBody::CloseDelimited,
+		}
+	};
+	Ok((out, ResponseHead::Final(body)))
 }
 
 /// Takes `listener`'s connections (on loopback `port`), each served on a
@@ -898,11 +1325,11 @@ async fn serve_file(mut client: TcpStream, origin: Arc<Origin>) {
 }
 
 /// Serves one connection to forwarded port `port` of the host's `name`:
-/// its first request carrying the secret ([`carries`]), it goes to the host
-/// and carries both ways from then on.
+/// its first request carrying the secret ([`carries`]), it strips the gate
+/// cookie and forces non-upgrade connections to close after that request so a
+/// subsequent Keep-Alive or pipelined request never leaks the cookie.
 async fn serve_forward(mut client: TcpStream, origin: Arc<Origin>, name: String, port: u16) {
-	let Ok(Ok((head, rest))) =
-		tokio::time::timeout(HEAD_WAIT, super::pages::read_head(&mut client)).await
+	let Ok(Ok((head, rest))) = tokio::time::timeout(HEAD_WAIT, pages::read_head(&mut client)).await
 	else {
 		return;
 	};
@@ -913,28 +1340,308 @@ async fn serve_forward(mut client: TcpStream, origin: Arc<Origin>, name: String,
 			.await;
 		return;
 	}
+	let req = match forward_head(&head, &origin.cookie()) {
+		Ok(parsed) => parsed,
+		Err(status) => {
+			let _ = client.write_all(status.response().as_bytes()).await;
+			return;
+		},
+	};
 	let Some(tunnels) = origin.tunnels.upgrade() else {
 		return;
 	};
-	let (mut send, recv) = match tunnels.dial(&name, port).await {
+	let (send, recv) = match tunnels.dial(&name, port).await {
 		Ok(stream) => stream,
 		Err(error) => {
 			tracing::debug!(kind = ?error.kind(), "forwarded port cannot open a tunnel");
 			let _ = client
-				.write_all(super::pages::bad_gateway(&error.to_string()).as_bytes())
+				.write_all(pages::bad_gateway(&error.to_string()).as_bytes())
 				.await;
 			return;
 		},
 	};
-	let head = uncookied(&head, &origin.cookie());
-	let opened = async {
-		AsyncWriteExt::write_all(&mut send, &head).await?;
-		AsyncWriteExt::write_all(&mut send, &rest).await
+	let _ = forward_connection(client, send, recv, req, rest).await;
+}
+
+/// Forwards a single validated request/response exchange between `client` and
+/// the host tunnel (`send`, `recv`), framing request bodies strictly and only
+/// unlocking raw `Upgrade` forwarding after the host confirms a matching
+/// `101 Switching Protocols` response.
+async fn forward_connection<W, R>(
+	client: TcpStream,
+	mut send: W,
+	mut recv: R,
+	req: ForwardedRequest,
+	rest: Vec<u8>,
+) -> io::Result<()>
+where
+	W: AsyncWrite + Unpin,
+	R: AsyncRead + Unpin,
+{
+	let (mut from_tcp, mut to_tcp) = client.into_split();
+	let (upgrade_tx, mut upgrade_rx) = oneshot::channel::<bool>();
+	let mut upgrade_tx = Some(upgrade_tx);
+	let up = async {
+		let mut req_buf = rest;
+		send.write_all(&req.head).await?;
+		let upload = match req.body {
+			ForwardBody::Empty => Ok(()),
+			ForwardBody::Fixed(len) => {
+				forward_fixed(&mut from_tcp, &mut req_buf, &mut send, len).await
+			},
+			ForwardBody::Chunked => forward_chunked(&mut from_tcp, &mut req_buf, &mut send).await,
+		};
+		if let Err(error) = upload {
+			// The client may stop sending after an early final response (e.g.
+			// a 413 instead of 100 Continue). Still deliver the response body.
+			if error.kind() == io::ErrorKind::UnexpectedEof
+				&& matches!(upgrade_rx.try_recv(), Ok(false))
+			{
+				return send.shutdown().await;
+			}
+			return Err(error);
+		}
+		// Flush without closing the write half prematurely: Node.js servers with
+		// `allowHalfOpen: false` abort responses on early FIN, and pipelined
+		// trailing bytes stay buffered until `down` confirms `101`.
+		send.flush().await?;
+		if !req.upgrade.is_empty() && upgrade_rx.await == Ok(true) {
+			if !req_buf.is_empty() {
+				send.write_all(&req_buf).await?;
+				req_buf.clear();
+			}
+			tokio::io::copy(&mut from_tcp, &mut send).await?;
+			return send.shutdown().await;
+		}
+		req_buf.clear();
+		let _ = tokio::io::copy(&mut from_tcp, &mut tokio::io::sink()).await;
+		let _ = send.shutdown().await;
+		Ok::<(), io::Error>(())
 	};
-	if opened.await.is_err() {
-		return;
+	let down = async {
+		let mut buf = Vec::with_capacity(4 << 10);
+		loop {
+			let Some(head) = read_head_from(&mut recv, &mut buf).await? else {
+				if let Some(tx) = upgrade_tx.take() {
+					let _ = tx.send(false);
+				}
+				if !buf.is_empty() {
+					to_tcp.write_all(&buf).await?;
+				}
+				to_tcp.shutdown().await?;
+				return Ok::<bool, io::Error>(false);
+			};
+			let (rewritten, kind) = close_response_head(&head, req.head_request, &req.upgrade)?;
+			match kind {
+				ResponseHead::Informational => {
+					to_tcp.write_all(&rewritten).await?;
+					to_tcp.flush().await?;
+				},
+				ResponseHead::Upgrade => {
+					to_tcp.write_all(&rewritten).await?;
+					to_tcp.flush().await?;
+					if let Some(tx) = upgrade_tx.take() {
+						let _ = tx.send(true);
+					}
+					if !buf.is_empty() {
+						to_tcp.write_all(&buf).await?;
+					}
+					tokio::io::copy(&mut recv, &mut to_tcp).await?;
+					to_tcp.shutdown().await?;
+					return Ok(true);
+				},
+				ResponseHead::Final(framing) => {
+					if let Some(tx) = upgrade_tx.take() {
+						let _ = tx.send(false);
+					}
+					to_tcp.write_all(&rewritten).await?;
+					match framing {
+						DownBody::Empty => {},
+						DownBody::Fixed(len) => {
+							forward_fixed(&mut recv, &mut buf, &mut to_tcp, len).await?;
+						},
+						DownBody::Chunked => {
+							forward_chunked(&mut recv, &mut buf, &mut to_tcp).await?;
+						},
+						DownBody::CloseDelimited => {
+							if !buf.is_empty() {
+								to_tcp.write_all(&buf).await?;
+							}
+							tokio::io::copy(&mut recv, &mut to_tcp).await?;
+						},
+					}
+					to_tcp.shutdown().await?;
+					return Ok(false);
+				},
+			}
+		}
+	};
+	tokio::pin!(up);
+	tokio::pin!(down);
+	let mut up_done = false;
+	let upgraded = loop {
+		tokio::select! {
+			res = &mut down => break res?,
+			res = &mut up, if !up_done => {
+				up_done = true;
+				res?;
+			},
+		}
+	};
+	if upgraded && !up_done {
+		up.await?;
 	}
-	let _ = tunnel::splice(client, send, recv).await;
+	Ok(())
+}
+
+/// Reads an HTTP/1.x head ending with `\r\n\r\n` from `reader`, preserving any
+/// trailing bytes in `buf`; returns `Ok(None)` if EOF arrives before a head
+/// separator is found.
+async fn read_head_from<R: AsyncRead + Unpin>(
+	reader: &mut R,
+	buf: &mut Vec<u8>,
+) -> io::Result<Option<Vec<u8>>> {
+	let mut checked = 0_usize;
+	let mut chunk = [0u8; 4 << 10];
+	loop {
+		let from = checked.saturating_sub(3);
+		let limit = buf.len().min(MAX_HEAD);
+		if let Some(at) = buf[from..limit].windows(4).position(|w| w == b"\r\n\r\n") {
+			let end = from + at + 4;
+			let rest = buf.split_off(end);
+			let head = std::mem::replace(buf, rest);
+			return Ok(Some(head));
+		}
+		checked = buf.len();
+		if buf.len() >= MAX_HEAD {
+			return Err(io::Error::new(io::ErrorKind::InvalidData, "response head too large"));
+		}
+		let read = reader.read(&mut chunk).await?;
+		if read == 0 {
+			return Ok(None);
+		}
+		buf.extend_from_slice(&chunk[..read]);
+	}
+}
+
+/// Reads exactly `out.len()` bytes from `buf` first, then `recv`.
+async fn read_exact_from<R: AsyncRead + Unpin>(
+	recv: &mut R,
+	buf: &mut Vec<u8>,
+	out: &mut [u8],
+) -> io::Result<()> {
+	let from_buf = out.len().min(buf.len());
+	if from_buf > 0 {
+		out[..from_buf].copy_from_slice(&buf[..from_buf]);
+		buf.drain(..from_buf);
+	}
+	if from_buf < out.len() {
+		recv.read_exact(&mut out[from_buf..]).await?;
+	}
+	Ok(())
+}
+
+/// Forwards `remaining` body bytes from `buf` and `recv` into `to_tcp`,
+/// failing with [`io::ErrorKind::UnexpectedEof`] on premature EOF.
+async fn forward_fixed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+	recv: &mut R,
+	buf: &mut Vec<u8>,
+	to_tcp: &mut W,
+	mut remaining: u64,
+) -> io::Result<()> {
+	let take = usize::try_from(remaining)
+		.unwrap_or(usize::MAX)
+		.min(buf.len());
+	if take > 0 {
+		to_tcp.write_all(&buf[..take]).await?;
+		buf.drain(..take);
+		remaining -= take as u64;
+	}
+	if remaining > 0 {
+		let mut limited = recv.take(remaining);
+		let copied = tokio::io::copy(&mut limited, to_tcp).await?;
+		if copied < remaining {
+			return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated fixed-length body"));
+		}
+	}
+	Ok(())
+}
+
+/// Reads until the next `\r\n` from `buf`/`recv`, returning `None` on EOF
+/// before a line ending is seen.
+async fn read_crlf_line<R: AsyncRead + Unpin>(
+	recv: &mut R,
+	buf: &mut Vec<u8>,
+) -> io::Result<Option<Vec<u8>>> {
+	let mut checked = 0_usize;
+	let mut chunk = [0u8; 4 << 10];
+	loop {
+		let from = checked.saturating_sub(1);
+		let limit = buf.len().min(MAX_HEAD);
+		if let Some(at) = buf[from..limit].windows(2).position(|w| w == b"\r\n") {
+			let end = from + at + 2;
+			let rest = buf.split_off(end);
+			let line = std::mem::replace(buf, rest);
+			return Ok(Some(line));
+		}
+		checked = buf.len();
+		if buf.len() >= MAX_HEAD {
+			return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk header too large"));
+		}
+		let read = recv.read(&mut chunk).await?;
+		if read == 0 {
+			return Ok(None);
+		}
+		buf.extend_from_slice(&chunk[..read]);
+	}
+}
+
+/// Streams a `Transfer-Encoding: chunked` body through to `to_tcp`, stopping
+/// immediately after the terminating `0\r\n...\r\n` chunk and rejecting
+/// malformed chunk headers, premature EOF, or bad chunk terminators.
+async fn forward_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+	recv: &mut R,
+	buf: &mut Vec<u8>,
+	to_tcp: &mut W,
+) -> io::Result<()> {
+	loop {
+		let line = read_crlf_line(recv, buf)
+			.await?
+			.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunked body"))?;
+		let size_field = &line[..line.len() - 2];
+		let size_digits = size_field
+			.split(|&b| b == b';')
+			.next()
+			.map_or(&[][..], trim_end_ows);
+		if size_digits.is_empty() || !size_digits.iter().all(u8::is_ascii_hexdigit) {
+			return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"));
+		}
+		let size = std::str::from_utf8(size_digits)
+			.ok()
+			.and_then(|s| u64::from_str_radix(s, 16).ok())
+			.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+
+		to_tcp.write_all(&line).await?;
+		if size == 0 {
+			loop {
+				let trailer = read_crlf_line(recv, buf).await?.ok_or_else(|| {
+					io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunked trailers")
+				})?;
+				to_tcp.write_all(&trailer).await?;
+				if trailer == b"\r\n" {
+					break;
+				}
+			}
+			return Ok(());
+		}
+		forward_fixed(recv, buf, to_tcp, size).await?;
+		let mut crlf = [0u8; 2];
+		read_exact_from(recv, buf, &mut crlf).await?;
+		if &crlf != b"\r\n" {
+			return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk terminator"));
+		}
+		to_tcp.write_all(&crlf).await?;
+	}
 }
 
 #[cfg(test)]

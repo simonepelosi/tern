@@ -79,6 +79,7 @@ mod fxc;
 mod hlsl;
 mod pipeline;
 mod resources;
+mod seal;
 mod stopwatch;
 mod stream;
 mod surface;

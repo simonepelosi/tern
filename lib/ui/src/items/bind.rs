@@ -223,14 +223,18 @@ impl Document {
 		if prefix.is_empty() {
 			return;
 		}
+		let mut placed = SmallVec::new();
 		for &el in prefix {
 			assert_ne!(el, block, "projection cannot contain its owner");
 			self.insert_child(container, el, Some(block));
-			self.item_prefix_owner.insert(el, block);
+			if self.parent(el) == Some(container) {
+				self.item_prefix_owner.insert(el, block);
+				placed.push(el);
+			}
 		}
-		self
-			.item_prefixes
-			.insert(block, SmallVec::from_slice(prefix));
+		if !placed.is_empty() {
+			self.item_prefixes.insert(block, placed);
+		}
 		self.visibility.touch(container);
 	}
 

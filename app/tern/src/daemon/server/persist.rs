@@ -173,6 +173,11 @@ impl Daemon {
 		if !pane_due && !self.saves.layout_due(now) {
 			return;
 		}
+		// Coalesce before copying screens or consuming dirty flags and retired
+		// files. Only this loop sends saves, so a free slot stays free.
+		if self.saves.store.pending() {
+			return;
+		}
 		if self.windows.layouts.is_empty() {
 			if self.saves.release() {
 				let retire = std::mem::take(&mut self.saves.retire_snapshots);
@@ -507,7 +512,7 @@ impl Daemon {
 			limits:    pane.limits,
 			reopens:   None,
 		};
-		if let Err(error) = self.start_restart(spawn, restart, pane.identity, window) {
+		if let Err(error) = self.start_restart(spawn, restart, pane.identity, window, None) {
 			tracing::warn!(id = pane.pane, error = %error, "cannot restore daemon pane");
 			return false;
 		}
@@ -624,10 +629,13 @@ impl Daemon {
 		restart: Restart,
 		identity: Identity,
 		window: String,
+		session_env: Option<&[(String, String)]>,
 	) -> Result<(), String> {
 		let Restart { program, args, cwd, typed, resume_file, .. } = restart;
 		let spawn = Spawn { program, args, cwd, ..spawn };
-		if let Err(error) = self.start_with(&spawn, identity, window, resume_file.as_deref()) {
+		if let Err(error) =
+			self.start_with(&spawn, identity, window, resume_file.as_deref(), session_env)
+		{
 			if let Some(path) = resume_file {
 				let _ = std::fs::remove_file(path);
 			}

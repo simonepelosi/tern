@@ -1616,11 +1616,12 @@ pub(super) fn scroll_to_focus(app: &mut Tern, i: usize, center: bool, focus: boo
 	});
 }
 
-/// Finishes a layout-deferred scroll: clears the pinned path line, updates it,
-/// and optionally moves focus to the revealed row.
+/// Finishes a layout-deferred scroll: clears the pinned path line, updates it
+/// and the name field, and optionally moves focus to the revealed row.
 fn reveal_done(app: &mut Tern, i: usize, focus: bool) {
 	clear_path(app, i);
 	rows::scrolled(app);
+	ops::place(app);
 	if focus {
 		app.ui.settle_items();
 		if let Some(node) = items(app).and_then(|items| app.ui.item_element(items, i)) {
@@ -1643,7 +1644,7 @@ fn clear_path(app: &mut Tern, i: usize) {
 	let z = zoom::factor(app);
 	for _ in 0..3 {
 		let scroll = app.ui.node(body).scroll[1] / z;
-		let named = rows::folders(flat, scroll, row_h);
+		let named = rows::folders(flat, scroll, row_h, app.tree.ops.naming());
 		let bottom = if named.is_empty() { 0.0 } else { row_h };
 		if named.contains(&i) || top >= scroll + bottom - 0.5 {
 			return;
@@ -1741,7 +1742,9 @@ pub fn collapse_all(app: &mut Tern) {
 	app.render();
 }
 
-/// Picks a local folder and pins it (Open folder…).
+/// Picks a local folder and pins it (Open folder…). An empty session shows
+/// the folder itself, even one inside the shown tree, and its next tab starts
+/// there.
 pub fn open_folder(app: &mut Tern) {
 	let dialog = stencil_window::system::OpenDialog {
 		title: Some(stencil_i18n::tr!("files_carly.files_mod.open_folder_2").into_owned()),
@@ -1754,7 +1757,13 @@ pub fn open_folder(app: &mut Tern) {
 			if let stencil_window::system::DialogResult::Open { files, .. } = result
 				&& let Some(path) = files.into_iter().next()
 			{
-				open_dir(app, &FileRef { host: hosts::LOCAL, path });
+				let dir = FileRef { host: hosts::LOCAL, path };
+				if app.session.tab().is_none() {
+					app.session.start_empty_in(&dir.path);
+					let key = RootKey { host: dir.host, path: dir.path.clone() };
+					filetree::pin(&mut app.session, Some(key));
+				}
+				open_dir(app, &dir);
 			}
 		});
 }

@@ -1007,8 +1007,13 @@ pub fn mount(app: &mut Tern) {
 	let list = handle.list(ui).expect("palette list").root;
 	ui.add_class(list, "tn-pl-list");
 	ui.on_action::<PaletteAct>(handle.root, |doc, request| {
-		let request = request.clone();
-		crate::view::defer(doc, move |app| act(app, request));
+		match request.clone() {
+			// Both draw what they change, in the palette alone.
+			request @ (PaletteAct::Typed | PaletteAct::Avatar { .. }) => {
+				crate::view::defer_tracked(doc, move |app| act(app, request));
+			},
+			request => crate::view::defer(doc, move |app| act(app, request)),
+		}
 		true
 	});
 	app.palette = Palette {
@@ -1027,8 +1032,12 @@ pub fn mount(app: &mut Tern) {
 fn act(app: &mut Tern, act: PaletteAct) {
 	match act {
 		PaletteAct::Typed => {
+			let scope = app.palette.scope;
 			typed(app);
 			render(app);
+			if app.palette.scope != scope {
+				app.render_heard();
+			}
 		},
 		PaletteAct::Scope(scope) => set_scope(app, scope),
 		PaletteAct::Rename(id, row) if app.ui.contains(row) => rename_space(app, id, row),
@@ -3598,6 +3607,8 @@ fn palette_key(doc: &mut Document, ev: &mut Event, handle: PaletteHandle) -> boo
 
 #[cfg(test)]
 mod tests {
+	use stencil_ui::{InputEvent, Key, Modifiers};
+
 	use super::{Action, Command, Scope, Tern};
 	use crate::{session::Session, settings::Settings};
 
@@ -3687,6 +3698,48 @@ mod tests {
 		assert_eq!(app.session.focus_id(), Some(there), "focused the pane");
 	}
 
+	/// ↵ on a session without tabs switches there and stays, though closing
+	/// the palette gave focus back to the terminal it opened over; Escape
+	/// leaves that terminal its focus.
+	#[test]
+	fn choosing_an_empty_session_leaves_the_focused_terminal() {
+		let settings = Settings { close_empty_sessions: false, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let home = app.session.space;
+		let empty = app.session.new_space(Some("empty".to_owned()));
+		app.session.close_tab(app.session.nav.active);
+		app.session.switch_space(home);
+		// A touch client only gives the grid the keys while the user is typing.
+		super::super::softkeys::resume(&mut app, true);
+		app.render();
+		let terminal = app.ui.focused().expect("the terminal has the keys");
+
+		let press = |app: &mut Tern, key| {
+			super::toggle_scope(app, Scope::Sessions);
+			super::set_query(app, "empty");
+			app.ui.handle_input(InputEvent::KeyDown {
+				key,
+				mods: Modifiers::default(),
+				repeat: false,
+				physical: Default::default(),
+			});
+			// The closed palette's focus events, then what they deferred.
+			for _ in 0..3 {
+				app.drain_deferred();
+				app.ui.dispatch_pending();
+			}
+			app.drain_deferred();
+		};
+		press(&mut app, Key::Escape);
+		assert_eq!((app.session.space, app.ui.focused()), (home, Some(terminal)));
+
+		press(&mut app, Key::Enter);
+		assert_eq!(app.session.space, empty, "the chosen session stays shown");
+		assert!(app.session.space_tabs(empty).is_empty(), "and empty");
+		assert_eq!(app.ui.focused(), None, "no pane out of sight has the keys");
+	}
+
 	/// The Running scope lists the panes of every session where a command
 	/// runs, and none of the idle ones beside them.
 	#[test]
@@ -3758,6 +3811,26 @@ mod tests {
 		assert_eq!(app.palette.scope, Scope::Commands, "`>` switches to Commands");
 		backspace(&mut app);
 		assert_eq!(app.palette.scope, Scope::All, "⌫ deletes the `>`");
+	}
+
+	#[test]
+	fn typing_lists_matches_without_presenting_the_other_views() {
+		use stencil_ui::InputEvent;
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		super::open(&mut app);
+		app.drain_deferred();
+		let presents = crate::view::reactive::count_presents(&mut app);
+		let all = app.palette.rows.borrow().len();
+		let input = app.palette.controller().input;
+		app.ui.focus(input);
+		app.ui.handle_input(InputEvent::Text("split".into()));
+		app.drain_deferred();
+		assert_eq!(super::query(&app), "split");
+		let listed = app.palette.rows.borrow().len();
+		assert!(listed > 0 && listed < all, "{listed} of {all} rows match");
+		assert_eq!(presents.get(), 0);
 	}
 
 	#[test]

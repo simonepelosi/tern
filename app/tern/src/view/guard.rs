@@ -20,6 +20,7 @@
 //! any of these, the window and quitting included
 //! (`super::sqlite::guard_close`); notebooks with unsaved changes ask Save
 //! / Don't Save / Cancel the same way (`super::notebook::guard_close`).
+//! Quitting asks about those of every window ([`super::windows::quit`]).
 //! File blocks with unsaved text the close would lose ask Save / Don't Save
 //! / Cancel last, once nothing else stops it ([`perform`]): a block alone
 //! (`super::file::close_pane`), or all of a tab's or session's together
@@ -138,6 +139,9 @@ pub fn window_requested(app: &mut Tern) -> bool {
 	}
 	let running = running(app, Target::Window);
 	if !asks(app.session.settings.confirm_close, running.len()) {
+		if super::windows::quit::instead_of_closing(app) {
+			return true;
+		}
 		super::windows::close(app);
 		return false;
 	}
@@ -240,6 +244,10 @@ pub fn perform(app: &mut Tern, target: Target) -> bool {
 		},
 		Target::Space(id) => app.session.close_space(id),
 		Target::Window => {
+			if super::windows::quit::instead_of_closing(app) {
+				app.render();
+				return false;
+			}
 			super::windows::close(app);
 			app.close_window = true;
 		},

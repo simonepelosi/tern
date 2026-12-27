@@ -286,7 +286,7 @@ fn seg(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 /// is in sight and the notice's stay has not ended since its props arrived;
 /// otherwise it is only recorded: one that came with the snapshot, one in a
 /// pane drawn out of sight (a hidden tab's picture) or one its view draws
-/// late (its tab shown again) is old news.
+/// late (its tab shown again, even frames after it) is old news.
 fn toast(cx: &mut Cx<'_>, node: &Node, m: &Mounted) {
 	let p = Props(node.props());
 	cx.ui.set_attr(m.el, "aria-hidden", "true");
@@ -305,7 +305,7 @@ fn toast(cx: &mut Cx<'_>, node: &Node, m: &Mounted) {
 			(act.to_owned(), label)
 		}),
 	};
-	let quiet = cx.surface.doc().from_snapshot(node) || cx.st.out_of_sight();
+	let quiet = cx.surface.doc().from_snapshot(node) || cx.st.old_notice(cx.doc().node_epoch(node));
 	let t = cx.st.chrome.toasts.entry(node.id().to_owned()).or_default();
 	if t.shown.as_ref() == Some(&next) {
 		return;

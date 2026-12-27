@@ -4038,11 +4038,11 @@
 			}
 			.md :is(ul, ol) {
 				margin: 0 0 12px;
-				padding-left: 22px;
+				padding-inline-start: 22px;
 			}
 			.md li {
 				margin: 0 0 6px;
-				padding-left: 4px;
+				padding-inline-start: 4px;
 			}
 			.md li:last-child {
 				margin-bottom: 0;

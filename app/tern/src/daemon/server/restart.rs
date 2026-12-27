@@ -625,6 +625,7 @@ mod tests {
 			window: String::new(),
 			fresh: false,
 			every: false,
+			native: false,
 		};
 		daemon.note(Note::Request(conn, hello));
 		if relaunches {
@@ -786,6 +787,7 @@ mod tests {
 			window: String::new(),
 			fresh: false,
 			every: false,
+			native: false,
 		};
 		daemon.note(Note::Request(conn, hello));
 		rx
@@ -879,6 +881,7 @@ mod tests {
 			window: String::new(),
 			fresh: false,
 			every: false,
+			native: false,
 		};
 		daemon.note(Note::Request(3, hello(ClientKind::Tray)));
 		assert_eq!(heard(&tray).last(), Some(&Reply::Quit));
@@ -1171,6 +1174,104 @@ mod tests {
 			.save(super::state::StateUpdate::full(saved, Vec::new()));
 		daemon.saves.store.close();
 		assert!(crate::daemon::state::read_state(&path).is_ok(), "saving goes on");
+	}
+
+	/// The handoff file tells a window the daemon is in its `exec`
+	/// (`daemon::rescue`): the state file is saved in full before it is
+	/// written, however long that takes.
+	#[test]
+	#[cfg(unix)]
+	fn the_state_file_is_saved_before_the_handoff_is_written() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let path = dir.path().join("daemon.state");
+		let (_wakeup, notes) = channel().expect("channel");
+		let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(Some(path.clone())), notes);
+		// A directory where the handoff is written first: that fails at once.
+		let handoff = daemon.saves.store.handoff().expect("a handoff path");
+		std::fs::create_dir_all(handoff.with_added_extension("tmp").join("in the way")).expect("dir");
+		daemon.life.held = Some((-1, -1));
+		daemon
+			.windows
+			.layouts
+			.insert(String::new(), String::from(r#"{"panes":[]}"#));
+		let error = daemon.hand_over("tern");
+		assert!(error.starts_with("cannot write the handoff"), "{error}");
+		let saved = crate::daemon::state::read_state(&path).expect("saved before the handoff");
+		assert!(saved.layouts.contains_key(""), "{:?}", saved.layouts);
+	}
+
+	/// A handover by `hand` that fails once the state file's writer closed
+	/// loses no pane: the next save, of a structure alone, keeps the running
+	/// pane it does not touch in the state file, with its screen.
+	#[cfg(unix)]
+	fn untouched_panes_stay_saved_after(hand: fn(&mut Daemon, &str) -> String) {
+		use std::os::fd::AsRawFd as _;
+
+		let dir = tempfile::tempdir().expect("temp dir");
+		let path = dir.path().join("daemon.state");
+		let (_wakeup, notes) = channel().expect("channel");
+		let socket = dir.path().join("daemon.sock");
+		let mut daemon = Daemon::new(&socket, Store::new(Some(path.clone())), notes);
+		let window = join(&mut daemon, 1);
+		daemon.note(Note::Request(1, Request::Hello {
+			version:  wire::VERSION,
+			identity: None,
+			kind:     ClientKind::Window,
+			window:   String::new(),
+			fresh:    false,
+			every:    false,
+			native:   false,
+		}));
+		daemon.note(Note::Request(
+			1,
+			Request::Spawn(wire::Spawn {
+				pane:      5,
+				cwd:       dir.path().to_string_lossy().into_owned(),
+				program:   String::from("/bin/cat"),
+				args:      Vec::new(),
+				cols:      80,
+				rows:      24,
+				theme:     None,
+				keep_open: false,
+				prompt:    None,
+				plugin:    None,
+				limits:    None,
+				reopens:   None,
+			}),
+		));
+		assert!(daemon.panes.contains_key(&5), "{:?}", heard(&window));
+		let layout = |json: &str| Note::Request(1, Request::Layout(json.to_owned()));
+		daemon.note(layout(r#"{"panes":[{"id":5}]}"#));
+		daemon.autosave();
+
+		// What the build after would keep open: any descriptor does.
+		let held = std::fs::File::open(dir.path()).expect("opens");
+		daemon.life.held = Some((held.as_raw_fd(), held.as_raw_fd()));
+		let exe = dir.path().join("no such build");
+		let error = hand(&mut daemon, &exe.to_string_lossy());
+		assert!(error.contains("no such build"), "{error}");
+
+		// Its window moves a divider once structures are due again.
+		daemon.saves.relaid_at = None;
+		daemon.note(layout(r#"{"panes":[{"id":5}],"space":1}"#));
+		daemon.autosave();
+		daemon.saves.store.close();
+		let saved = crate::daemon::state::read_state(&path).expect("reads");
+		let pane = saved.panes.iter().find(|p| p.pane == 5);
+		let pane = pane.expect("the pane stays in the state file");
+		assert!(!pane.screen.is_empty(), "its shard too");
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn a_failed_upgrade_in_place_keeps_untouched_panes_saved() {
+		untouched_panes_stay_saved_after(Daemon::hand_over);
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn a_failed_handing_on_keeps_untouched_panes_saved() {
+		untouched_panes_stay_saved_after(Daemon::hand_on);
 	}
 
 	#[test]

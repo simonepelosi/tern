@@ -32,7 +32,7 @@ use tern_plugins::host::{
 use super::Note;
 use super::{Daemon, Identity, PluginLaunch, Reply, Spawn, state::Opening};
 #[cfg(hosts)]
-use super::{Pane, attention::Attention, expand_home, replay::Replay};
+use super::{Pane, attention::Attention, expand_home};
 use crate::settings::Settings;
 #[cfg(hosts)]
 use crate::{plugins, profile, session::shell_events::HandleTracker};
@@ -271,7 +271,6 @@ impl Daemon {
 		launch: &PluginLaunch,
 		identity: Identity,
 		window: String,
-		instance: u64,
 	) -> Result<(), String> {
 		#[cfg(hosts)]
 		{
@@ -314,6 +313,7 @@ impl Daemon {
 			let inbox = Inbox::new();
 			let term = Terminal::remote(screen, link, &inbox);
 			tracing::debug!(id = spawn.pane, kind = %launch.kind, "plugin block started");
+			let (instance, seq, sent) = self.numbered(spawn.pane);
 			self.panes.insert(spawn.pane, Pane {
 				term,
 				open: true,
@@ -342,8 +342,8 @@ impl Daemon {
 				password: None,
 				shadow: None,
 				cc: None,
-				seq: 0,
-				sent: Replay::default(),
+				seq,
+				sent,
 				attention: Attention::new(),
 				state_dirty: true,
 				persisted: false,
@@ -351,13 +351,14 @@ impl Daemon {
 				keep_awake: false,
 				instance,
 				last_cpu: None,
+				session_env: None,
 			});
 			self.sync_panes();
 			Ok(())
 		}
 		#[cfg(not(hosts))]
 		{
-			let _ = (spawn, identity, window, instance);
+			let _ = (spawn, identity, window);
 			Err(no_block(&launch.kind))
 		}
 	}

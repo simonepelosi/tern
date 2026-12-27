@@ -208,11 +208,11 @@
 	.sf-md .md ul,
 	.sf-md .md ol {
 		margin: 0 0 calc(0.5 * var(--sf-lh));
-		padding-left: calc(2 * var(--sf-cw));
+		padding-inline-start: calc(2 * var(--sf-cw));
 	}
 	.sf-md .md li {
 		margin: 0 0 4px;
-		padding-left: 2px;
+		padding-inline-start: 2px;
 	}
 	.sf-md .md li::marker {
 		color: var(--omp-mdListBullet, var(--t3));

@@ -875,6 +875,40 @@ pub trait Engine {
 }
 
 impl Op {
+	/// Whether this op may change the database, or reports what others
+	/// changed ([`Self::Refresh`]): until its reply nobody knows what closing
+	/// the connection loses.
+	pub const fn may_change(&self) -> bool {
+		!matches!(
+			self,
+			Self::Open { .. }
+				| Self::Close
+				| Self::Configure { .. }
+				| Self::Loaded
+				| Self::AllowCollation(_)
+				| Self::Count { .. }
+				| Self::Page { .. }
+				| Self::Value { .. }
+				| Self::Rows { .. }
+				| Self::LoadCell { .. }
+				| Self::Databases
+				| Self::Pragmas { .. }
+				| Self::CheckFormat { .. }
+				| Self::Verdicts { .. }
+				| Self::Find { .. }
+				| Self::Inserts { .. }
+				| Self::TableProbe
+				| Self::DataCheck { .. }
+				| Self::ProjectXml { .. }
+				| Self::CsvPreview { .. }
+				| Self::CsvSimilar { .. }
+				| Self::CsvDecide { .. }
+				| Self::Export { .. }
+				| Self::ExportTables { .. }
+				| Self::Dump { .. }
+		)
+	}
+
 	/// The reply this op gets when it fails as a whole with `why` before
 	/// the engine ran it (a host out of reach, a reply too large to send);
 	/// `status` stands for the connection's.

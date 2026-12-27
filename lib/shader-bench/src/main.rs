@@ -30,6 +30,7 @@ mod i18n;
 use std::{
 	collections::BTreeSet,
 	io::{self, BufRead, Write},
+	num::NonZeroUsize,
 	path::Path,
 	process::ExitCode,
 	sync::{
@@ -130,7 +131,7 @@ fn run(args: &[String]) -> ExitCode {
 		match flag.as_str() {
 			"--filter" => value.clone_into(&mut filter),
 			"--warmup" => warmup = value.parse().expect("--warmup N"),
-			"--frames" => frames = value.parse().expect("--frames N"),
+			"--frames" => frames = value.parse::<NonZeroUsize>().expect("--frames N").get(),
 			"--dump" => dump = Some(value.to_owned()),
 			other => {
 				let _ =
@@ -311,5 +312,16 @@ fn diff(a: &Path, b: &Path) -> ExitCode {
 		ExitCode::SUCCESS
 	} else {
 		ExitCode::FAILURE
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	#[should_panic(expected = "--frames N")]
+	fn a_run_times_at_least_one_frame() {
+		let _ = run(&["--filter", "no such case", "--frames", "0"].map(str::to_owned));
 	}
 }

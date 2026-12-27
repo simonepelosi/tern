@@ -191,7 +191,7 @@ function diff(old: Tree, now: Tree, ops: Op[]): void {
       changed = true;
    }
    for (const key in old.props) {
-      if (!(text && key === 'text') && !(key in now.props)) {
+      if (!(text && key === 'text') && !Object.hasOwn(now.props, key)) {
          set[key] = null;
          changed = true;
       }

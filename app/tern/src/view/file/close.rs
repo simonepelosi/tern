@@ -2,13 +2,26 @@
 //! answers do.
 
 use super::*;
+use crate::view::ask::Question;
 
-/// Asks `message` about `ask`'s blocks; the answer goes to [`answer`].
-pub(super) fn ask_message(app: &mut Tern, message: MessageBox, ask: Ask) {
-	app.files.asking.extend_from_slice(ask.blocks());
-	crate::view::ask::message_box_then(app, message, move |app: &mut Tern, result| {
-		answer(app, ask, &result);
-	});
+/// Asks `message` about `ask`'s blocks. Only repeated closes can replace
+/// one another: an overwrite authorizes one particular version on disk.
+pub(super) fn ask_message(app: &mut Tern, message: impl Into<Question>, ask: Ask) {
+	if !matches!(ask, Ask::Close(_) | Ask::CloseAll { .. }) {
+		app.files.asking.extend_from_slice(ask.blocks());
+		crate::view::ask::message_box_then(app, message, move |app, result| {
+			answer(app, ask, &result);
+		});
+		return;
+	}
+	let blocks = ask.blocks().to_vec();
+	let opened =
+		crate::view::ask::message_box_once(app, &blocks, message, move |app: &mut Tern, result| {
+			answer(app, ask, &result);
+		});
+	if opened {
+		app.files.asking.extend(blocks);
+	}
 }
 
 /// The app quits: notes closed within their Undo go for good, and an
@@ -56,7 +69,7 @@ pub fn close_pane(app: &mut Tern, id: u64) -> bool {
 		cancel:   Some(2),
 		checkbox: None,
 	};
-	ask_message(app, message, Ask::Close(id));
+	ask_message(app, Question::safe(message), Ask::Close(id));
 	false
 }
 
@@ -171,7 +184,7 @@ pub fn guard_close(app: &mut Tern, target: guard::Target) -> bool {
 		cancel: Some(2),
 		checkbox: None,
 	};
-	ask_message(app, message, Ask::CloseAll { blocks: unsaved, target });
+	ask_message(app, Question::safe(message), Ask::CloseAll { blocks: unsaved, target });
 	true
 }
 
@@ -214,7 +227,7 @@ pub fn show_table(app: &mut Tern, id: u64) {
 		cancel:   Some(2),
 		checkbox: None,
 	};
-	ask_message(app, message, Ask::Table(id));
+	ask_message(app, Question::safe(message), Ask::Table(id));
 }
 
 /// Puts file block `id`'s file's table in its place now.
@@ -346,8 +359,10 @@ pub(super) fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 					.pane(block)
 					.and_then(Pane::file)
 					.map(|b| b.file.clone());
-				if let Some(from) = from {
-					moved(app, &from, &file);
+				if let Some(from) = from
+					&& follow(app, &from, &file)
+				{
+					app.render();
 				}
 			}
 		},

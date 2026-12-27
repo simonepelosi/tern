@@ -901,14 +901,16 @@ fn wire(path: &str, windows: bool) -> std::borrow::Cow<'_, str> {
 /// and any root elsewhere (a browser tab), with `/`.
 #[cfg_attr(unix, allow(dead_code, reason = "non-unix clients only; tested everywhere"))]
 fn join_text(root: &str, rel: &str, windows: bool) -> String {
-	let (sep, rel) = if windows && windows_prefixed(root) {
+	let prefixed = windows_prefixed(root);
+	let (sep, rel) = if windows && prefixed {
 		('\\', std::borrow::Cow::Owned(rel.replace('/', "\\")))
 	} else {
 		('/', std::borrow::Cow::Borrowed(rel))
 	};
 	let mut out = String::with_capacity(root.len() + 1 + rel.len());
 	out.push_str(root);
-	if !out.is_empty() && !out.ends_with(['/', '\\']) {
+	let separated = root.ends_with('/') || (prefixed && root.ends_with('\\'));
+	if !out.is_empty() && !separated {
 		out.push(sep);
 	}
 	out.push_str(&rel);
@@ -1219,6 +1221,7 @@ mod tests {
 	fn browser_clients_keep_backslashes_in_names() {
 		assert_eq!(wire(r"/tmp/a\b.txt", false), r"/tmp/a\b.txt");
 		assert_eq!(join_text("/tmp", r"a\b.txt", false), r"/tmp/a\b.txt");
+		assert_eq!(join_text(r"/tmp/a\", "b.txt", false), r"/tmp/a\/b.txt");
 		assert_eq!(join_text(r"C:\odd", "x", false), r"C:\odd/x");
 	}
 }

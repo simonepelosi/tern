@@ -213,7 +213,9 @@ it to review the run's recorded diffs, independently of the files on disk.
 
 Each step reads as one `div.sf-work-line`: the tool's icon and `intent` (else its
 `title`, with the `command` or `target` beside it), the command and the time on
-hover; a thought step reads "Thought for 3s" by a brain. A tool whose `access` is
+hover. Clicking a `path` target opens the file, as it does on the tool's head;
+clicking anywhere else on the line toggles the step when it is expandable. A thought step reads
+"Thought for 3s" by a brain. A tool whose `access` is
 `"write"` or `"execute"` carries a dot on its icon's corner, amber when it wrote
 files and the accent when it ran an outside program, its tooltip in words
 (`"read"` leaves none). The Spotlight notes on a step (role

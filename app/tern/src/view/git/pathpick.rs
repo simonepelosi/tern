@@ -572,12 +572,12 @@ fn render(
 		old.list().set_anchor(doc, None);
 	}
 	let label = tr!("git.pathpick.paths");
-	let mut popup = None;
+	let (mut popup, mut scroller) = (None, None);
 	ui!(patch doc, picker.root => <div class:repo={repo} class:has={!rows.is_empty()}/>);
 	ui!(retain doc, picker.root =>
 		<div class="pp-pop">
 			<div class="pp-here">{here}</div>
-			<div class="pp-list">
+			<div ref={&mut scroller} class="pp-list">
 				if rows.is_empty() {
 					<Empty body={note()} size={EmptySize::Inline}
 						skin={stencil_kit::EmptySkin { root: "pp-empty", ..Default::default() }}/>
@@ -604,6 +604,9 @@ fn render(
 		.component_state::<Completion>(popup)
 		.expect("mounted path completions");
 	completion.attach_anchor(doc, input);
+	completion
+		.list()
+		.set_scroller(doc, scroller.expect("mounted path list"));
 	completion.select(doc, 0, ListboxReveal::Nearest);
 	for (i, row) in completion.list().shown_nodes(doc) {
 		let entry = &picker.entries[i];

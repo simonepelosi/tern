@@ -115,7 +115,8 @@ pub(super) struct Pane {
 	/// Whether any field serialized into [`PaneState`] changed since this pane
 	/// was last snapshotted for incremental autosave.
 	pub(super) state_dirty:   bool,
-	/// Whether this pane has been sent to [`Store`] at least once.
+	/// Whether this pane has been sent to [`Store`] at least once since its
+	/// writer last started ([`Daemon::unpack`]).
 	pub(super) persisted:     bool,
 	/// Whether it sleeps ([`hibernate`](super::hibernate)): asleep, its
 	/// terminal is a one-cell stand-in and its output reaches nobody.
@@ -129,6 +130,11 @@ pub(super) struct Pane {
 	/// Per-process `(pid, started, cpu_ns)` samples at the last idle scan and
 	/// when they were read, to tell a quiet program from a busy one.
 	pub(super) last_cpu:      Option<(Vec<(u32, u64, u64)>, Instant)>,
+	/// Authoritative allowlisted graphical-session snapshot this local pane
+	/// was started with ([`Request::SessionEnv`]), preserved on native wake,
+	/// restart, and fork; `None` when started without a report, for remote
+	/// panes, and for daemon-restored panes.
+	pub(super) session_env:   Option<Vec<(String, String)>>,
 }
 
 /// What the daemon knows of a tmux client in front of a pane's shell,
@@ -347,6 +353,10 @@ impl Daemon {
 		// Its calls' media stops.
 		self.live_dropped(pane);
 		let mut dropped = self.panes.remove(&pane);
+		// No program ever starts under a tmux mirror's id.
+		if let Some(p) = dropped.as_ref().filter(|p| p.shadow.is_none()) {
+			self.retired.insert(pane, (p.instance, p.seq));
+		}
 		self.sleep_states.remove(&pane);
 		// A start in its place (a restart, a pane waiting for its folder
 		// starting its program) or a close ends its wait.
@@ -372,5 +382,18 @@ impl Daemon {
 		self.windows.checkouts.remove(&pane);
 		self.prompts.close(pane);
 		dropped
+	}
+
+	/// The [`Pane::instance`], [`Pane::seq`] and [`Pane::sent`] a program
+	/// starting as pane `pane` begins with. After another of that id in this
+	/// run ([`Self::drop_pane`]) they go on from it, so windows tell the two
+	/// apart and a mirror of the old one takes a fresh screen.
+	pub(super) fn numbered(&mut self, pane: u64) -> (u64, u64, Replay) {
+		let mut sent = Replay::default();
+		let Some((instance, seq)) = self.retired.remove(&pane) else {
+			return (1, 0, sent);
+		};
+		sent.invalidate(seq + 1);
+		(instance + 1, seq + 1, sent)
 	}
 }

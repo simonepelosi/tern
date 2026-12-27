@@ -58,7 +58,8 @@ a strip at the window's edge and slides out while the pointer rests there;
 section has **Scroll over side tabs to switch tabs**, **Number side tabs
 across sessions** and **Show agent activity in tabs**: while an agent works
 or waits on you, its tab says under its name what the agent reports doing
-(its OSC 7501 status message). Side tabs and the Rail layout show it.
+(its OSC 7501 status message), or the step over its chat's composer when it
+works without sending one, as omp does. Side tabs and the Rail layout show it.
 
 **Peek at tabs** ⌃⌥↓ (Ctrl+Alt+↓) and **Mission Control** ⌃⌥↑ (Ctrl+Alt+↑)
 show your tabs at a glance. On a Mac trackpad, Settings › Terminal ›
@@ -129,7 +130,9 @@ they say. While Files has focus, ⇧⌘N makes a new folder there instead.
 drag a tab onto another session on the same computer to move it there.
 
 With **New tabs start in** set to **Current directory**, an empty session
-remembers its last directory for new tabs until you close the window.
+remembers its last directory for new tabs until you close the window. In a
+session on this computer, a folder you pick with **Files: Open folder…**
+while it is empty takes that directory's place.
 
 The palette (⌘K) finds panes in the current session. **Find pane in all
 sessions…** ⌃⌥⌘K (Ctrl+Alt+Shift+Space), or the palette's Panes tab, finds

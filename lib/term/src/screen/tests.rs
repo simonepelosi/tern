@@ -580,6 +580,92 @@ fn resize_keeps_the_cursor_row_and_pushes_cut_rows_to_history() {
 }
 
 #[test]
+fn resizing_in_the_alternate_screen_does_not_spill_main_content() {
+	// Height-only shrink while the alternate screen's cursor sits on a blank
+	// row below the stashed main screen's content.
+	let mut s = screen(10, 6, "shell 0\r\nshell 1");
+	s.feed(b"\x1b[?1049h\x1b[6;1H");
+	s.resize(10, 4);
+	s.feed(b"\x1b[?1049l");
+	assert_eq!(s.history_len(), 0);
+	assert_eq!(rows(&s), ["shell 0", "shell 1", "", ""]);
+	assert_eq!(s.cursor(), Some((1, 7)));
+
+	// Full rewrap (width + height) with the same alternate-screen cursor.
+	let mut s = screen(10, 6, "shell 0\r\nshell 1");
+	s.feed(b"\x1b[?1049h\x1b[6;1H");
+	s.resize(8, 4);
+	s.feed(b"\x1b[?1049l");
+	assert_eq!(s.history_len(), 0);
+	assert_eq!(rows(&s), ["shell 0", "shell 1", "", ""]);
+	assert_eq!(s.cursor(), Some((1, 7)));
+
+	// `?1047h` switches without saving the main cursor.
+	let mut s = screen(10, 6, "shell 0\r\nshell 1\x1b[?1047h\x1b[6;1H");
+	s.resize(10, 4);
+	s.feed(b"\x1b[?1047l");
+	assert_eq!(s.history_len(), 0);
+	assert_eq!(rows(&s), ["shell 0", "shell 1", "", ""]);
+
+	// A saved main cursor on a blank row still preserves that row.
+	let mut s = screen(10, 6, "shell 0\r\n\r\n\x1b[?1049h\x1b[1;1H");
+	s.resize(10, 4);
+	s.feed(b"\x1b[?1049l");
+	assert_eq!(s.history_len(), 0);
+	assert_eq!(s.cursor(), Some((2, 0)));
+}
+
+#[test]
+fn resize_shorter_keeps_the_cursor_and_savepoint_on_the_first_retained_line() {
+	let mut s = screen(10, 6, "line0\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5");
+	s.feed(b"\x1b[3;2H\x1b7");
+	s.resize(10, 4);
+	assert_eq!(s.history_len(), 2);
+	assert_eq!(text(&s, 0), "line2");
+	assert_eq!(s.cursor(), Some((0, 1)));
+	s.feed(b"\x1b[4;1H\x1b8");
+	assert_eq!(s.cursor(), Some((0, 1)));
+}
+
+#[test]
+fn resize_narrower_tracks_the_cursor_after_wrapped_rows_spill() {
+	let mut s = screen(10, 4, "1234567890\r\nABCD\r\nEFGH\x1b[2;3H");
+	s.resize(4, 4);
+	assert_eq!(rows(&s), ["5678", "90", "ABCD", "EFGH"]);
+	assert_eq!(s.cursor(), Some((2, 2)));
+}
+
+#[test]
+fn narrowing_does_not_replace_wrapped_output_with_history() {
+	let mut s = numbered();
+	s.feed("\rab世\x1b[2;1H".as_bytes());
+	s.resize(3, 3);
+	assert_eq!(rows(&s), ["7", "ab", "世"]);
+	assert_eq!(s.cursor(), Some((0, 0)));
+	s.resize(3, 4);
+	assert_eq!(rows(&s), ["6", "7", "ab", "世"]);
+	assert_eq!(s.cursor(), Some((1, 0)));
+}
+
+#[test]
+fn resize_keeps_input_on_the_cursor_row_when_the_prompt_start_spills() {
+	let mut s = screen(10, 6, "\x1b[6;1H\x1b7\x1b[Hone\r\n\x1b]133;A\x07top\r\n$ x");
+	s.resize(10, 4);
+	s.feed(b"!");
+	assert_eq!(rows(&s), ["top", "$ x!", "", ""]);
+	assert_eq!(s.prompt_mark(0), Prompt::Start);
+}
+
+#[test]
+fn resize_restores_the_prompt_above_a_saved_blank_row() {
+	let mut s = screen(10, 6, "\x1b[6;1H\x1b7\x1b[Hone\r\ntwo\r\n\x1b]133;A\x07top\r\n$ x");
+	s.resize(10, 4);
+	assert_eq!(rows(&s), ["top", "$ x", "", ""]);
+	assert_eq!(s.cursor(), Some((1, 3)));
+	assert_eq!(s.prompt_mark(0), Prompt::Start);
+}
+
+#[test]
 fn row_stamp_stays_stable_for_untouched_rows_while_another_row_updates() {
 	let mut s = screen(20, 4, "row0\r\nrow1\r\nrow2\r\nrow3");
 	let stamps: Vec<u64> = (0..4).map(|row| s.row_stamp(row)).collect();

@@ -627,26 +627,23 @@ fn declare<'c>(
 	if own.is_empty() {
 		return Rc::clone(parent);
 	}
-	let get = |name: &str| parent.get(name).map(Rc::as_ref);
-	let lookup = |name: &str| match own.iter().find(|(n, _)| *n == name) {
-		Some(&(_, raw)) => match raw.trim() {
-			"initial" => None,
-			"inherit" | "unset" => get(name),
-			raw => Some(raw),
-		},
-		None => get(name),
-	};
 	// The values stay borrowed until they go into a new map.
+	let mut resolving = Resolving {
+		own: &own,
+		parent,
+		states: SmallVec::from_elem(State::Pending, own.len()),
+		stack: SmallVec::new(),
+		visits: 0,
+	};
+	for i in 0..own.len() {
+		resolving.visit(i);
+	}
 	let values: SmallVec<[Own<'_>; 4]> = own
 		.iter()
-		.map(|&(name, raw)| {
-			let value = match raw.trim() {
-				"initial" => None,
-				"inherit" | "unset" => get(name).map(Cow::Borrowed),
-				raw if has_var_bytes(raw) => css::substitute_vars(raw, &lookup).map(Cow::Owned),
-				raw => Some(Cow::Borrowed(raw)),
-			};
-			(name, value)
+		.zip(resolving.states)
+		.map(|(&(name, _), state)| match state {
+			State::Done(value) => (name, value),
+			_ => (name, None),
 		})
 		.collect();
 	let values = values.iter().map(|(name, value)| (*name, value.as_deref()));
@@ -656,7 +653,10 @@ fn declare<'c>(
 	{
 		return Rc::clone(old);
 	}
-	if values.clone().all(|(name, value)| get(name) == value) {
+	if values
+		.clone()
+		.all(|(name, value)| parent.get(name).map(Rc::as_ref) == value)
+	{
 		return Rc::clone(parent);
 	}
 	Rc::new(parent.with(values, old.map(Rc::as_ref)))
@@ -665,6 +665,128 @@ fn declare<'c>(
 /// A custom property an element declares and its substituted value (`None`:
 /// guaranteed-invalid), borrowed until it goes into a new map.
 type Own<'a> = (&'a str, Option<Cow<'a, str>>);
+
+/// Resolves the custom properties an element declares, each once and after
+/// those it reads. The ones in a reference cycle (fallbacks count too) are
+/// the strongly connected components, found with Tarjan's algorithm on a stack
+/// of its own: a chain may be as long as the declarations.
+struct Resolving<'a> {
+	/// Names and raw values.
+	own:    &'a [(&'a str, &'a str)],
+	parent: &'a Vars,
+	/// Per entry of `own`.
+	states: SmallVec<[State<'a>; 4]>,
+	/// The visited entries whose component is not complete yet.
+	stack:  SmallVec<[usize; 8]>,
+	visits: usize,
+}
+
+#[derive(Clone)]
+enum State<'a> {
+	Pending,
+	/// On the stack, visited as the n-th.
+	Visited(usize),
+	Done(Option<Cow<'a, str>>),
+}
+
+/// An entry being visited.
+struct Visit {
+	entry:  usize,
+	/// Visited as the n-th.
+	number: usize,
+	/// Where its component starts on [`Resolving::stack`] if it is the first.
+	depth:  usize,
+	/// The entries it reads that are still to be looked at.
+	deps:   SmallVec<[usize; 4]>,
+	/// The earliest visit on the stack it leads to; its own if none.
+	first:  usize,
+	cyclic: bool,
+}
+
+impl Visit {
+	fn leads_to(&mut self, number: usize) {
+		self.first = self.first.min(number);
+		self.cyclic = true;
+	}
+}
+
+impl<'a> Resolving<'a> {
+	/// Resolves `own[entry]` and everything it reads.
+	fn visit(&mut self, entry: usize) {
+		let mut visits: SmallVec<[Visit; 2]> = SmallVec::new();
+		visits.extend(self.enter(entry));
+		while let Some(visit) = visits.last_mut() {
+			if let Some(dep) = visit.deps.pop() {
+				if let State::Visited(number) = self.states[dep] {
+					visit.leads_to(number);
+				} else {
+					visits.extend(self.enter(dep));
+				}
+				continue;
+			}
+			let Some(visit) = visits.pop() else { break };
+			if visit.first < visit.number {
+				if let Some(reader) = visits.last_mut() {
+					reader.leads_to(visit.first);
+				}
+			} else if visit.cyclic {
+				for member in self.stack.drain(visit.depth..) {
+					self.states[member] = State::Done(None);
+				}
+			} else {
+				self.stack.truncate(visit.depth);
+				let raw = self.own[visit.entry].1;
+				let value = css::substitute_vars(raw.trim(), &|name| self.lookup(name));
+				self.states[visit.entry] = State::Done(value.map(Cow::Owned));
+			}
+		}
+	}
+
+	/// Starts on a pending entry: resolves it at once if it reads nothing,
+	/// else returns its visit.
+	fn enter(&mut self, entry: usize) -> Option<Visit> {
+		if !matches!(self.states[entry], State::Pending) {
+			return None;
+		}
+		let own = self.own;
+		let (name, raw) = own[entry];
+		let raw = raw.trim();
+		let value = match raw {
+			"initial" => None,
+			"inherit" | "unset" => self.inherited(name).map(Cow::Borrowed),
+			_ if has_var_bytes(raw) => {
+				let mut deps = SmallVec::new();
+				css::for_each_var(raw, |dep| {
+					deps.extend(own.iter().position(|(n, _)| *n == dep));
+				});
+				let number = self.visits;
+				self.visits += 1;
+				self.states[entry] = State::Visited(number);
+				let depth = self.stack.len();
+				self.stack.push(entry);
+				return Some(Visit { entry, number, depth, deps, first: number, cyclic: false });
+			},
+			_ => Some(Cow::Borrowed(raw)),
+		};
+		self.states[entry] = State::Done(value);
+		None
+	}
+
+	/// The resolved value of `name`.
+	fn lookup(&self, name: &str) -> Option<&str> {
+		match self.own.iter().position(|(n, _)| *n == name) {
+			Some(i) => match &self.states[i] {
+				State::Done(value) => value.as_deref(),
+				_ => None,
+			},
+			None => self.inherited(name),
+		}
+	}
+
+	fn inherited(&self, name: &str) -> Option<&'a str> {
+		self.parent.get(name).map(Rc::as_ref)
+	}
+}
 
 /// Fast ASCII check for a `var(` substring (case-insensitive).
 /// `css::substitute_vars` scans for literal `var(` (not CSS-escaped names) and

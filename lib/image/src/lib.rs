@@ -114,6 +114,7 @@ pub use mips::{fit, halve, halve_premul, mips};
 pub use orient::{Orientation, orient};
 use stencil_color::{PremulRgba8, Rgba8};
 use stencil_filetype::FileType;
+pub use texture::half;
 pub use tile::{Tile, tile};
 
 /// A raster image: rows of pixels of type `P`, straight-alpha [`Rgba8`] by

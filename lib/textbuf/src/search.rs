@@ -7,7 +7,7 @@
 //! insensitive literals run the same scheme with an escaped `(?i)` regex
 //! (Unicode simple case folding, so a match may be longer than the pattern;
 //! the seam window covers four bytes per pattern char). Regexes run
-//! `regex::bytes` per line with the whole line as context (`^`, `$`, `\b`
+//! `regex` per line with the whole line as context (`^`, `$`, `\b`
 //! and look-around see the line), so a pattern that names a line break is
 //! rejected ([`SearchError::Multiline`]); empty matches are skipped.
 //!
@@ -31,7 +31,7 @@ use std::{
 };
 
 use memchr::memmem;
-use regex::bytes::{Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder, bytes};
 
 use crate::{
 	change::ChangeSet,
@@ -114,11 +114,12 @@ enum Engine {
 	/// A case-folded literal; matches are at most `max_len` bytes.
 	Folded {
 		/// The escaped `(?i)` pattern.
-		re:      Regex,
+		re:      bytes::Regex,
 		/// Longest possible match.
 		max_len: usize,
 	},
-	/// A regex, run per line.
+	/// A regex, run per line. Not `bytes`, where `(?-u)` could match part of a
+	/// char.
 	Regex(Regex),
 }
 
@@ -168,7 +169,7 @@ impl Matcher {
 		} else if query.case || !p.chars().any(|c| c.is_lowercase() || c.is_uppercase()) {
 			Engine::Literal(memmem::Finder::new(p.as_bytes()).into_owned())
 		} else {
-			let re = RegexBuilder::new(&regex::escape(p))
+			let re = bytes::RegexBuilder::new(&regex::escape(p))
 				.case_insensitive(true)
 				.build()
 				.map_err(|e| SearchError::Regex(e.to_string()))?;
@@ -330,7 +331,7 @@ impl Matcher {
 		let line = text.byte_to_line(m.start);
 		let start = text.line_to_byte(line);
 		let hay = text.line(line);
-		let caps = re.captures_at(hay.as_bytes(), m.start - start);
+		let caps = re.captures_at(&hay, m.start - start);
 		let Some(caps) = caps.filter(|c| {
 			c.get(0)
 				.is_some_and(|g| g.range() == (m.start - start..m.end - start))
@@ -338,9 +339,7 @@ impl Matcher {
 			out.push_str(template);
 			return;
 		};
-		let mut bytes = Vec::with_capacity(template.len());
-		caps.expand(template.as_bytes(), &mut bytes);
-		out.push_str(&String::from_utf8_lossy(&bytes));
+		caps.expand(template, out);
 	}
 
 	/// One change replacing every match with `template` (one undo group);
@@ -536,7 +535,7 @@ impl Matches<'_> {
 			if ls >= self.bound {
 				return None;
 			}
-			let hay = line.as_bytes();
+			let hay: &str = line;
 			let mut at = self.from.saturating_sub(ls);
 			let found = loop {
 				match re.find_at(hay, at) {

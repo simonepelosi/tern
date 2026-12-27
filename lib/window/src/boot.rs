@@ -705,6 +705,11 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D> + 'static> stenc
 		if let Some(window) = &mut self.window {
 			return window.event(host, event);
 		}
+		// Nothing was done in a window still starting: quitting is for the
+		// open ones to answer, and waits for no GPU.
+		if matches!(event, Event::QuitRequested) {
+			return false;
+		}
 		self.waited.push(event);
 		true
 	}

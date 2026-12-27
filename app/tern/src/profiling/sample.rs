@@ -57,8 +57,8 @@ pub(super) struct Reader {
 	part:    Part,
 	/// The nodes from the current thread down to the last frame read.
 	open:    Vec<Open>,
-	/// The current thread.
-	thread:  u32,
+	/// The current thread, once a depth-0 thread line has been seen.
+	thread:  Option<u32>,
 	/// Scratch for a stack's frames.
 	calls:   Vec<u32>,
 }
@@ -70,7 +70,7 @@ impl Reader {
 			builder: Builder::new(Meta { tool: String::from("sample"), ..Meta::default() }),
 			part:    Part::Header,
 			open:    Vec::new(),
-			thread:  0,
+			thread:  None,
 			calls:   Vec::new(),
 		}
 	}
@@ -102,10 +102,15 @@ impl Reader {
 				};
 				let what = rest[digits..].trim_start();
 				let depth = marks / 2;
-				close(builder, open, calls, *thread, depth);
+				if let Some(current) = *thread {
+					close(builder, open, calls, current, depth);
+				}
 				if depth == 0 {
-					*thread = builder.thread(&thread_name(what));
+					*thread = Some(builder.thread(&thread_name(what)));
 					open.push(Open { depth, frame: None, count, children: 0 });
+					return;
+				}
+				if thread.is_none() {
 					return;
 				}
 				let (symbol, module) = frame(what);
@@ -130,7 +135,9 @@ impl Reader {
 					.into_owned(),
 			));
 		}
-		close(&mut self.builder, &mut self.open, &mut self.calls, self.thread, 0);
+		if let Some(thread) = self.thread {
+			close(&mut self.builder, &mut self.open, &mut self.calls, thread, 0);
+		}
 		Ok(self.builder.finish())
 	}
 }
@@ -253,4 +260,21 @@ fn frame(what: &str) -> (String, Option<&str>) {
 		return (name, Some(module));
 	}
 	(symbol.to_owned(), Some(module))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn ignores_indented_frames_before_any_thread_header() {
+		let mut reader = Reader::new();
+		for line in ["Analysis of sampling x", "Call graph:", "      1 foo"] {
+			reader.line(line);
+		}
+		let profile = reader.finish().expect("report with call graph header");
+		assert!(profile.threads.is_empty());
+		assert!(profile.stacks.is_empty());
+		assert!(profile.thread_samples().is_empty());
+	}
 }

@@ -85,6 +85,11 @@ features = ["hlsl-out", "glsl-out", "spv-out"]
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true
 
+# The Direct3D 11 surface test's check for a desktop session.
+[target.'cfg(windows)'.dev-dependencies.windows]
+workspace = true
+features = ["Win32_System_RemoteDesktop"]
+
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.naga]
 workspace = true
 features = ["glsl-out", "spv-out"]

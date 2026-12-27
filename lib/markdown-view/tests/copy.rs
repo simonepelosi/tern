@@ -173,3 +173,50 @@ fn a_copied_formula_is_its_source() {
 	drag(&mut doc, p, after);
 	assert_eq!(selection_text(&doc), "area $\\pi r^2$ here\n\n$$e^{i\\pi}$$\n\ndone");
 }
+
+/// Right-to-left Markdown copies in reading order across blocks, without the
+/// bidi controls that isolate its inline code, and lays its prose out from
+/// the right.
+#[test]
+fn copied_right_to_left_markdown_reads_in_order_without_bidi_controls() {
+	let mut doc = app("html,body{margin:0;font:16px/20px sans-serif}p{margin:0}");
+	doc.add_sheet("markdown.css", stencil_markdown_view::SHEET.css);
+	let body = doc.body();
+	doc.add_class(body, "md");
+	let first = para(&mut doc, "سلام ");
+	let code = el(&mut doc, first, Tag::Code);
+	doc.append_text(code, "tern docs");
+	doc.append_text(first, " دنیا.");
+	let last = para(&mut doc, "Plain English.");
+	doc.update(0.0);
+	let (chip, line) = (doc.rect(code).raw(), doc.rect(first).raw());
+	assert!(chip.x > line.x + line.w / 2.0, "the prose starts at the right");
+	let (pointer, mods, button) = (Pointer::MOUSE, Modifiers::default(), PointerButton::Primary);
+	let (x, y) = (line.x + line.w - 1.0, line.y + 10.0);
+	doc.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+	let end = doc.rect(last).raw();
+	let (x, y) = (end.x + end.w - 1.0, end.y + 10.0);
+	doc.handle_input(InputEvent::PointerMove { x, y, pointer, mods });
+	doc.handle_input(InputEvent::PointerUp { x, y, button, pointer, mods });
+	assert_eq!(selection_text(&doc), "سلام tern docs دنیا.\n\nPlain English.");
+}
+
+/// A drag past a line ending in inline code takes the code, as one ending in
+/// prose does.
+#[test]
+fn a_drag_past_trailing_inline_code_takes_it() {
+	let mut doc = app("html,body{margin:0;font:16px/20px sans-serif}p{margin:0}");
+	doc.add_sheet("markdown.css", stencil_markdown_view::SHEET.css);
+	let body = doc.body();
+	doc.add_class(body, "md");
+	let p = para(&mut doc, "Read ");
+	let code = el(&mut doc, p, Tag::Code);
+	doc.append_text(code, "help");
+	doc.update(0.0);
+	let (pointer, mods, button) = (Pointer::MOUSE, Modifiers::default(), PointerButton::Primary);
+	doc.handle_input(InputEvent::PointerDown { x: 0.0, y: 10.0, button, clicks: 1, pointer, mods });
+	let x = doc.rect(code).raw().right() + 40.0;
+	doc.handle_input(InputEvent::PointerMove { x, y: 10.0, pointer, mods });
+	doc.handle_input(InputEvent::PointerUp { x, y: 10.0, button, pointer, mods });
+	assert_eq!(selection_text(&doc), "Read help");
+}

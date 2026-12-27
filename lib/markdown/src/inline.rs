@@ -104,9 +104,22 @@ fn each_plain(nodes: &[Inline<'_>], f: &mut impl FnMut(&str)) {
 const KEPT: [&str; 4] = ["http", "https", "mailto", "file"];
 
 /// Whether a link to `href` is kept: `http:`, `https:`, `mailto:`, `file:`
-/// or no scheme at all.
+/// or no scheme at all. Rejects C0 control bytes and applies WHATWG URL
+/// preprocessing (trimming leading/trailing `<= 0x20` and stripping ASCII
+/// `\t`/`\n`/`\r`) before scheme inspection so obfuscated `javascript:` URLs
+/// cannot bypass the filter.
 pub fn allowed(href: &str) -> bool {
-	scheme(href).is_none_or(kept)
+	if href.bytes().any(|b| b <= 0x1f) {
+		return false;
+	}
+	let trimmed = href.trim_matches(|c: char| c <= ' ');
+	if let Some(colon) = trimmed.find(':') {
+		let prefix = &trimmed[..colon];
+		if !prefix.bytes().any(|b| matches!(b, b'/' | b'?' | b'#')) {
+			return is_scheme(prefix) && kept(prefix);
+		}
+	}
+	true
 }
 
 /// Whether links of `scheme` are always kept ([`KEPT`]).

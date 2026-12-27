@@ -1,5 +1,6 @@
 //! omp's subagents on the phone ([`Env::phone`]): the way into an agent, the
-//! way home, and who you are talking to. Nothing here draws on the desktop.
+//! way home, and who you are talking to. On the desktop it only marks the
+//! composer of a viewed agent (`.ag-viewing`).
 //!
 //! - The Task card's agent rows ([`crate::kinds::work`]) enter their agent on a
 //!   tap (`focus:<id>` on the composer, the action the viewing header's crumbs
@@ -19,6 +20,9 @@
 //! - The folded composer's caption says who a message goes to: the agent omp
 //!   shows, else the program ([`addressee`]).
 //! - [`viewing`] tells the host which agent omp shows, for its title.
+//! - The composer wears `.ag-viewing` while it holds the viewing header
+//!   (`omp.composer.focus`), on every host: Esc then goes back to the main
+//!   session, so the chat styles that name it on Stop leave it out.
 //! - The menus answer with local actions (`agent:<verb>[:<id>]`, [`local`]):
 //!   they act on other nodes than the one the menu is for, or confirm first.
 
@@ -202,6 +206,7 @@ pub(crate) fn addressee(cx: &Cx<'_>) -> String {
 /// Keeps what the phone's agent controls act on (see the module docs): the
 /// composer, the way home, the hub and the agents to list; and on the phone
 /// the HUD's agents segment gives way to the composer's hold (`.ag-seg`).
+/// Marks the composer of a viewed agent (`.ag-viewing`) on every host.
 pub(crate) fn sync(cx: &mut Cx<'_>) {
 	let doc = cx.doc();
 	let phone = cx.env.phone;
@@ -236,8 +241,16 @@ pub(crate) fn sync(cx: &mut Cx<'_>) {
 	}
 	// The composer's hold lists the agents ([`list`]); else it is the field's
 	// menu.
-	if let Some(el) = composer.and_then(|n| cx.st.nodes.get(n.id())).map(|m| m.el) {
+	if let Some(node) = composer
+		&& let Some(el) = cx.st.nodes.get(node.id()).map(|m| m.el)
+	{
 		cx.ui.toggle_class(el, "ag-hold", lists);
+		let viewed = first(doc, node, |n| role(n) == Some("omp.composer.focus")).is_some();
+		if cx.ui.has_class(el, "ag-viewing") != viewed {
+			cx.ui.toggle_class(el, "ag-viewing", viewed);
+			// Stop loses or regains its key: the bar's items measure anew.
+			cx.st.composer.bar.refit();
+		}
 	}
 }
 

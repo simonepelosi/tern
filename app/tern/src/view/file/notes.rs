@@ -63,6 +63,27 @@ pub fn seeded_note(app: &mut Tern, text: String) -> Result<u64, String> {
 	Ok(id)
 }
 
+/// Opens each text a note's hub had another one for ([`FileEvent::Draft`]) as
+/// a note of its own; one whose host is away waits. Whether any opened.
+pub(super) fn open_drafts(app: &mut Tern) -> bool {
+	let mut opened = false;
+	for (host, text) in std::mem::take(&mut app.files.drafts) {
+		let file = app
+			.session
+			.new_note_on(host)
+			.and_then(|id| app.session.pane(id))
+			.and_then(Pane::file)
+			.map(|b| b.file.clone());
+		if let Some(file) = file {
+			app.files.seeds.push((file, text.to_string()));
+			opened = true;
+		} else {
+			app.files.drafts.push((host, text));
+		}
+	}
+	opened
+}
+
 /// Closes note block `id`: an empty note goes at once (a session's or a
 /// block's note starts empty again from its command). One with text that
 /// a session or block names stays for its command to bring back; any other

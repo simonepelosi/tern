@@ -325,6 +325,21 @@ pub fn pushed_id(info: &NSDictionary) -> Option<String> {
 	envelope(info).map(|pushed| pushed.id)
 }
 
+/// The grants whose hosts the app shows itself ([`watch`]); the
+/// notification center asks on a thread of its own.
+static WATCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Replaces the grants whose hosts the app in front shows itself.
+pub fn watch(grants: &[String]) {
+	grants.clone_into(&mut WATCHED.lock());
+}
+
+/// Whether the app shows what the pushed notification with payload `info`
+/// says by itself; false for a notification without a known grant.
+pub fn watched(info: &NSDictionary) -> bool {
+	envelope(info).is_some_and(|pushed| WATCHED.lock().contains(&pushed.grant))
+}
+
 /// A pushed payload's `tern` dictionary, when it is version 1 and about an
 /// id of its own grant: any other payload is ignored.
 fn envelope(info: &NSDictionary) -> Option<Pushed> {

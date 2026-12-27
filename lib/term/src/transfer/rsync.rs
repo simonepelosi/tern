@@ -568,7 +568,9 @@ impl Differ {
 	/// Records a matched block, merging it into the pending block range.
 	fn push_match(&mut self, index: u64, out: &mut Vec<u8>) {
 		match self.pending_block {
-			Some((start, end)) if index == end + 1 => self.pending_block = Some((start, index)),
+			Some((start, end)) if end.checked_add(1) == Some(index) => {
+				self.pending_block = Some((start, index));
+			},
 			Some(range) => {
 				emit_blocks(out, range);
 				self.pending_block = Some((index, index));
@@ -985,6 +987,33 @@ mod tests {
 		);
 		let mut differ = Differ::new(file_with(&dir, "src", b"x"));
 		assert!(differ.add_signature_data(&[0u8; 12]).is_err(), "a zero block size must be rejected");
+	}
+
+	#[test]
+	fn the_last_block_index_is_not_followed_by_the_first() {
+		let dir = TempDir::new("rsync-index-wrap");
+		let mut differ = Differ::new(file_with(&dir, "src", b"aaaabbbb"));
+		let mut sig = vec![0u8; 8];
+		sig.extend_from_slice(&4u32.to_le_bytes());
+		for (index, block) in [(u64::MAX, b"aaaa"), (0, b"bbbb")] {
+			sig.extend_from_slice(&index.to_le_bytes());
+			sig.extend_from_slice(&Rolling::default().full(block).to_le_bytes());
+			sig.extend_from_slice(&xxh3_64(block).to_le_bytes());
+		}
+		differ.add_signature_data(&sig).unwrap();
+		differ.finish_signature_data().unwrap();
+		let mut delta = Vec::new();
+		let mut chunk = Vec::new();
+		while differ.next_op(&mut chunk).unwrap() {
+			delta.extend_from_slice(&chunk);
+		}
+		// Two single blocks, then the checksum.
+		let mut blocks = vec![0u8];
+		blocks.extend_from_slice(&u64::MAX.to_le_bytes());
+		blocks.push(0);
+		blocks.extend_from_slice(&0u64.to_le_bytes());
+		assert_eq!(delta[..blocks.len()], blocks);
+		assert_eq!(delta.len(), blocks.len() + 3 + CHECKSUM_SIZE);
 	}
 
 	#[test]

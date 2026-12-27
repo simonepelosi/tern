@@ -390,6 +390,8 @@ fn run(app: &mut Tern, request: Option<Change>) {
 	host.presenting.set(true);
 	let _render = Reset(&host.presenting);
 	let mut pass = |request| {
+		let _span =
+			(request == Some(Change::Full)).then(|| tracing::trace_span!("view_render").entered());
 		host.through.set(None);
 		if let Some(change) = request {
 			// Preserve already-dirty local work even when the next request
@@ -466,6 +468,30 @@ pub(super) fn through(app: &mut Tern, phase: Phase) {
 pub(super) fn blocks(app: &mut Tern) {
 	provide_structural(app);
 	through(app, Phase::Blocks);
+}
+
+/// Counts the full presentations of a test's window from here on.
+#[cfg(test)]
+pub(super) fn count_presents(app: &mut Tern) -> Rc<Cell<usize>> {
+	struct Counter;
+	impl Reaction for Counter {
+		type Props = Rc<Cell<usize>>;
+
+		const INPUTS: &'static [Input] = &[Input::Local];
+		const PHASE: Phase = Phase::Details;
+
+		fn react(_: &mut Tern, _: NodeId, count: &Self::Props, _: Change) {
+			count.set(count.get() + 1);
+		}
+	}
+
+	let count = Rc::new(Cell::new(0));
+	let node = app.ui.create(stencil_ui::Tag::Div);
+	app.ui.append(app.ui.body(), node);
+	install::<Counter>(&mut app.ui, node, count.clone());
+	app.drain_deferred();
+	count.set(0);
+	count
 }
 
 #[cfg(test)]

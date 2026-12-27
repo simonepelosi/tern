@@ -733,10 +733,11 @@ fn decode_dib(bytes: &[u8]) -> Option<(u32, u32, Vec<Rgba8>)> {
 /// `image` as a packed bottom-up 32-bit DIB with straight alpha: a
 /// `BITMAPV5HEADER` with `BI_BITFIELDS` masks and sRGB color space (`v5`),
 /// else a `BITMAPINFOHEADER` with `BI_RGB` pixels (alpha in the reserved
-/// byte). `None` when it has too few pixels.
+/// byte). `None` when it is empty or has too few pixels.
 fn encode_dib(image: &Image, v5: bool) -> Option<Vec<u8>> {
 	let (width, height) = (image.width as usize, image.height as usize);
-	let pixels = image.pixels.get(..width * height)?;
+	let len = width.checked_mul(height).filter(|&len| len > 0)?;
+	let pixels = image.pixels.get(..len)?;
 	let header = if v5 { V5_HEADER } else { INFO_HEADER };
 	let mut dib = Vec::with_capacity(header + pixels.len() * 4);
 	let mut field = |value: u32| dib.extend(value.to_le_bytes());
@@ -903,6 +904,16 @@ mod tests {
 		let (width, height, pixels) = decode_dib(&dib).unwrap();
 		assert_eq!((width, height), (1, 2));
 		assert_eq!(pixels, [Rgba8::from_u32(0x0102_03ff), Rgba8::from_u32(0x1020_30ff)]);
+	}
+
+	#[test]
+	fn an_image_without_pixels_is_no_dib() {
+		for (width, height) in [(0, 0), (0, 1), (1, 0), (1, 1), (u32::MAX, u32::MAX)] {
+			let image = Image { width, height, scale: 1.0, pixels: Arc::default(), template: false };
+			for v5 in [true, false] {
+				assert_eq!(encode_dib(&image, v5), None, "{width}x{height}");
+			}
+		}
 	}
 
 	#[test]

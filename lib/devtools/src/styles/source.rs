@@ -233,7 +233,8 @@ pub fn run(source: &str, at: usize) -> Option<Run> {
 		}
 		if source[i..].starts_with("/*") {
 			let close = comment_end(source, i);
-			let inner = source[i + 2..close.saturating_sub(2).max(i + 2)].trim();
+			let body = &source[i + 2..close];
+			let inner = body.strip_suffix("*/").unwrap_or(body).trim();
 			if let Some(d) = disabled(inner, i..close) {
 				decls.push(d);
 			}
@@ -424,8 +425,14 @@ impl Run {
 		match self.decls.last() {
 			Some(last) => {
 				let at = last.span.end;
-				let semi = if last.semicolon { "" } else { ";" };
-				Some(Splice { range: at..at, text: format!("{semi}{sep}{text};") })
+				let end = if !last.enabled && !source[..at].ends_with("*/") {
+					" */"
+				} else if last.semicolon {
+					""
+				} else {
+					";"
+				};
+				Some(Splice { range: at..at, text: format!("{end}{sep}{text};") })
 			},
 			None if sep == " " => {
 				Some(Splice { range: self.start..self.end, text: format!(" {text}; ") })
@@ -533,6 +540,50 @@ mod tests {
 		assert_eq!((r.decls[0].name.as_str(), r.decls[0].value.as_str()), ("color", "red"));
 		let on = r.toggle(&off, 0, true).unwrap().apply(&off);
 		assert_eq!(on, src);
+	}
+
+	#[test]
+	fn unterminated_comments_are_consumed_to_eof() {
+		for src in ["/*", "/*/", "/*€", "/*中🙂"] {
+			let r = run(src, 0).unwrap();
+			assert_eq!(r.start, 0, "{src}");
+			assert_eq!(r.end, src.len(), "{src}");
+			assert!(r.decls.is_empty(), "{src}");
+		}
+	}
+
+	#[test]
+	fn disabled_declarations_keep_multibyte_values_in_comments() {
+		for (src, comment, expected) in [
+			(
+				".a { color: red; /* content: \"€\"",
+				"/* content: \"€\"",
+				".a { color: red; content: \"€\";",
+			),
+			(
+				".a { color: red; /* content: \"€\" */ }",
+				"/* content: \"€\" */",
+				".a { color: red; content: \"€\"; }",
+			),
+		] {
+			let r = run(src, 0).unwrap();
+			assert_eq!(r.decls.len(), 2);
+			assert!(r.decls[0].enabled);
+			let d = &r.decls[1];
+			assert!(!d.enabled);
+			assert_eq!((d.name.as_str(), d.value.as_str()), ("content", "\"€\""));
+			assert_eq!(&src[d.span.clone()], comment);
+			assert_eq!(r.toggle(src, 1, true).unwrap().apply(src), expected);
+		}
+	}
+
+	#[test]
+	fn appending_after_an_unterminated_comment_keeps_the_new_declaration_enabled() {
+		let src = ".a { color: red; /* opacity:0";
+		let r = run(src, 0).unwrap();
+		let added = r.insert(src, 2, "width: 2px").unwrap().apply(src);
+		assert_eq!(added, ".a { color: red; /* opacity:0 */ width: 2px;");
+		assert_eq!(decls(&parsed(&added), 0), pairs(&[("color", "#ff0000"), ("width", "2px")]));
 	}
 
 	#[test]

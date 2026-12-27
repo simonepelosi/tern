@@ -433,6 +433,16 @@ fn bson_bad_input() {
 		let tree = decode(&bad, Format::Bson);
 		assert_eq!(tree.errors.len(), 1, "{bad:?}: {:?}", tree.errors);
 	}
+	// An empty binary value cut off before its subtype, by the end of the data
+	// and by the end of its document.
+	for bad in
+		[b"\x64\x00\x00\x00\x05\x00\x00\x00\x00\x00".to_vec(), doc(&[(0x05, "b", vec![0; 4])])]
+	{
+		let tree = decode(&bad, Format::Bson);
+		assert_eq!(tree.errors.len(), 1, "{bad:?}: {:?}", tree.errors);
+		assert_eq!(tree.errors[0].message, "the data ends too early");
+		assert_eq!(tree.to_json(NodeId::ROOT), json!({}), "no value is made up");
+	}
 	let mut deep = doc(&[]);
 	for _ in 0..300 {
 		deep = doc(&[(0x03, "d", deep)]);

@@ -88,8 +88,8 @@ mod update;
 /// [`tailscale::TIMEOUT`](stencil_net::tailscale::TIMEOUT)); beyond them
 /// clients fall back to SSH keys.
 const MAX_WHOIS: usize = 4;
-/// How long the service gives its relay link to come up before it says
-/// why not (startup does not wait for it).
+/// How long the service gives its relay link to come up, at startup and
+/// after each loss, before it says why not (startup does not wait for it).
 const RELAY_UP: Duration = Duration::from_secs(10);
 /// How long a silent connection lives (clients keep alive every second).
 const IDLE: Duration = Duration::from_secs(30);
@@ -942,16 +942,32 @@ fn asked_to_stop(held: &mut control::Held) -> io::Result<impl Future<Output = ()
 	})
 }
 
-/// Says once whether the service's link to the relay at `url` came up
-/// within [`RELAY_UP`]: `relay link up`, else why not and what to do
+/// Says each time the service's link to the relay at `url` comes up
+/// (`relay link up`), and, when it is not up within [`RELAY_UP`] of the
+/// start or of a loss, why not and what to do
 /// ([`relay::diag::hint_localized`]). The link keeps redialing either way.
+/// Runs until the service stops.
 async fn watch_relay(link: RelayLink, url: url::Url) {
-	let deadline = tokio::time::Instant::now() + RELAY_UP;
-	while !link.is_up() && tokio::time::Instant::now() < deadline {
-		tokio::time::sleep(Duration::from_millis(100)).await;
-	}
-	if link.is_up() {
-		tracing::info!(relay = %url, "relay link up");
+	let mut within = RELAY_UP;
+	loop {
+		let number = match link.wait_welcomed(within).await {
+			Ok(number) => number,
+			Err(error) => {
+				let hint = relay::diag::hint_localized(&error);
+				tracing::warn!(relay = %url, error = %error, "relay link not up: {hint}");
+				errln!(
+					"{}",
+					stencil_i18n::tr!(
+						"daemon.remote_serve.serve_relay_clients_endpoint_id_reach",
+						url = stencil_i18n::Arg::display(&url),
+						error = stencil_i18n::Arg::display(&error),
+						hint = stencil_i18n::Arg::display(&hint),
+					)
+				);
+				within = Duration::MAX;
+				continue;
+			},
+		};
 		errln!(
 			"{}",
 			stencil_i18n::tr!(
@@ -959,19 +975,8 @@ async fn watch_relay(link: RelayLink, url: url::Url) {
 				url = stencil_i18n::Arg::display(&url),
 			)
 		);
-	} else {
-		let error = link.last_error().unwrap_or(RelayError::Timeout(RELAY_UP));
-		let hint = relay::diag::hint_localized(&error);
-		tracing::warn!(relay = %url, error = %error, "relay link not up: {hint}");
-		errln!(
-			"{}",
-			stencil_i18n::tr!(
-				"daemon.remote_serve.serve_relay_clients_endpoint_id_reach",
-				url = stencil_i18n::Arg::display(&url),
-				error = stencil_i18n::Arg::display(&error),
-				hint = stencil_i18n::Arg::display(&hint),
-			)
-		);
+		link.wait_down(number).await;
+		within = RELAY_UP;
 	}
 }
 

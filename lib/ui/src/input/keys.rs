@@ -52,29 +52,31 @@ fn composing(doc: &Document) -> bool {
 /// composition is open, keys without ⌘ or ⌃ belong to the IME and are not
 /// dispatched; chords go to handlers first and, when they leave them, on
 /// to the IME. Either way the IME may pass the key back ([`command`]).
-pub(super) fn down(doc: &mut Document, key: Key, mods: Modifiers, physical: Physical) -> bool {
+/// `repeat` for the host's auto-repeat.
+pub(super) fn down(doc: &mut Document, press: KeyPress, repeat: bool) -> bool {
+	let mods = press.mods;
 	focus::key_pressed(doc, mods.secondary, mods.alt, mods.primary);
-	let press = KeyPress { key, mods, physical };
 	if !composing(doc) {
-		return pressed(doc, &press);
+		return pressed(doc, &press, repeat);
 	}
 	if !mods.primary && !mods.secondary {
-		doc.input.ime_key = Some(press);
+		doc.input.ime_key = Some((press, repeat));
 		return false;
 	}
-	let handled = pressed(doc, &press);
+	let handled = pressed(doc, &press, repeat);
 	if !handled {
-		doc.input.ime_key = Some(press);
+		doc.input.ime_key = Some((press, repeat));
 	}
 	handled
 }
 
 /// Dispatches key press `press` and runs its default action ([`down`]).
-fn pressed(doc: &mut Document, press: &KeyPress) -> bool {
+fn pressed(doc: &mut Document, press: &KeyPress, repeat: bool) -> bool {
 	let mods = press.mods;
 	let editing = focus::edit_context(doc);
 	let mut event = key_event(doc, EventKind::KeyDown, press.key, mods);
 	event.physical = press.physical;
+	event.repeat = repeat;
 	let ran = dispatch(doc, &mut event);
 	if event.is_prevented() {
 		return true;
@@ -190,9 +192,9 @@ pub(super) fn preedit(doc: &mut Document, preedit: Preedit) -> bool {
 /// or ^A and a form submits. The command applies only when they leave the
 /// key.
 pub(super) fn command(doc: &mut Document, command: EditCommand) -> bool {
-	if let Some(press) = doc.input.ime_key.take()
+	if let Some((press, repeat)) = doc.input.ime_key.take()
 		&& !composing(doc)
-		&& pressed(doc, &press)
+		&& pressed(doc, &press, repeat)
 	{
 		return true;
 	}

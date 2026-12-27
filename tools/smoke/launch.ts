@@ -304,6 +304,31 @@ async function focusRestored(port: number, pane: string, title: string) {
 
 interface Workspace { terminal: string; files: string; chat: string }
 
+// SMOKE_GTK_TRANSITIONS=1 just smoke on Linux with WebKitGTK 2.52.6.
+async function verifyGtkTransitions(port: number) {
+   await ctl(port, 'account signed-in');
+   let result: string | undefined;
+   using server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(request) {
+         if (request.method === 'POST') {
+            result = await request.text();
+            return new Response(null);
+         }
+         return new Response(`<body><main>pending</main><script>
+            const output = document.querySelector("main");
+            if (document.startViewTransition === undefined) output.textContent = "updated";
+            fetch("/", { method: 'POST', body: typeof document.startViewTransition + ":" + output.textContent });
+         </script>`, { headers: { 'Content-Type': 'text/html' } });
+      },
+   });
+   await ctl(port, `browser open ${server.url}`);
+   const report = await waitFor('WebKitGTK page report', async () => result);
+   check(report === 'undefined:updated', `Expected no startViewTransition and a completed fallback, got ${report}`);
+   console.log('PASS WebKitGTK: view transitions disabled and fallback completed');
+}
+
 async function verifyRestored(port: number, { terminal, files, chat }: Workspace) {
    await verifyLayout('restored', port);
    // Check the opened chat before selecting any other tab: the previously
@@ -356,13 +381,7 @@ async function stopDaemon(label: string) {
    finally { await reap(child); }
 }
 
-console.log(`Smoke: ${bin}\nLogs: ${logs}`);
-try {
-   for (const dir of [home, work, config, local, state]) mkdirSync(dir);
-   // The first-run "Install omp?" alert is modal on macOS: it stalls the
-   // window's frames and is not what the smoke checks. Mark it offered.
-   mkdirSync(join(config, 'omp'));
-   writeFileSync(join(config, 'omp', 'state.json'), '{"offered":true}\n');
+async function smokeWorkspace() {
    copyFileSync(join(import.meta.dir, 'fixture.ts'), fixture);
    writeFileSync(note, `# ${markdownHeading}\n\nRestored from the smoke workspace.\n`);
    writeFileSync(image, '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="royalblue"/><circle cx="32" cy="32" r="18" fill="orange"/></svg>');
@@ -380,9 +399,27 @@ try {
    });
    await stopDaemon('restored');
    healthy('restored');
+}
+
+console.log(`Smoke: ${bin}\nLogs: ${logs}`);
+try {
+   for (const dir of [home, work, config, local, state]) mkdirSync(dir);
+   // The first-run "Install omp?" alert is modal on macOS: it stalls the
+   // window's frames and is not what the smoke checks. Mark it offered.
+   mkdirSync(join(config, 'omp'));
+   writeFileSync(join(config, 'omp', 'state.json'), '{"offered":true}\n');
+   if (process.env.SMOKE_GTK_TRANSITIONS === '1') {
+      check(process.platform === 'linux', 'WebKitGTK smoke requires Linux');
+      env.STENCIL_WEBKIT = 'gtk';
+      await windowRun('gtk', verifyGtkTransitions);
+      await stopDaemon('gtk');
+      healthy('gtk');
+   } else {
+      await smokeWorkspace();
+   }
 } catch (error) {
    console.error(`FAIL ${error instanceof Error ? error.message : error}\nLogs: ${logs}`);
-   for (const label of ['fresh', 'restored']) {
+   for (const label of ['fresh', 'restored', 'gtk']) {
       const text = logText(join(logs, `${label}.log`)).trim();
       if (text) console.error(`${label}.log (tail):\n${text.split('\n').slice(-14).join('\n')}`);
    }

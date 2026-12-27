@@ -109,6 +109,8 @@ pub enum Event {
 		/// is unquoted (percent decoded) here. Empty when the shell sent
 		/// none.
 		cmdline: String,
+		/// The shell's last reported working directory at the start marker.
+		cwd:     Option<PathBuf>,
 	},
 	/// OSC 133 A or D: the previous command finished (its output started at
 	/// the last OSC 133;C).

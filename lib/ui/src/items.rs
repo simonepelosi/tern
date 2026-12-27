@@ -892,7 +892,14 @@ impl Virtual {
 		// scroll range through the mapping the next check applies.
 		let at = self.view.1;
 		let to = input::align_axis(start - at, end - at, view[0], view[1], at, block);
-		if to <= 0.0 { to } else { to / self.scale }
+		if to <= 0.0 {
+			to
+		} else {
+			// The larger inverse wins: the 1:1 tail meets the scaled
+			// range at the last full view. Cross-axis clipping can zero
+			// `view_len` without changing that range.
+			(to / self.scale).max(MAX_EXTENT + (to - self.model.total()))
+		}
 	}
 
 	/// Whether the app already told exactly this ([`Document::mount`]): the
@@ -1231,7 +1238,14 @@ pub fn check(doc: &mut Document, geometry: &mut Geometry, containers: &[NodeId])
 		};
 		let real = lo - origin;
 		let at = if v.mapped() {
-			real.max(0.0).mul_add(v.scale, real.min(0.0))
+			// Only the items' own range is mapped: what scrolls before them and
+			// after them (padding, a dock's room) keeps its px.
+			let reach = MAX_EXTENT - view;
+			if real > reach {
+				(total - view) + (real - reach)
+			} else {
+				real.max(0.0).mul_add(v.scale, real.min(0.0))
+			}
 		} else {
 			real
 		};

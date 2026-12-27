@@ -1,9 +1,11 @@
 //! Typed values: how a bare number declares each longhand, and length text
 //! that parses back to the same length.
 
+use std::hint::black_box;
+
 use stencil_css::{
 	DeclValue, Length, LengthContext, Property, Transform, Value, lerp_transforms, parse_inline,
-	parse_inline_value, parse_value, transform_matrix,
+	parse_inline_value, parse_stylesheet, parse_value, transform_matrix,
 };
 
 /// The value `css` declares for `property`.
@@ -26,6 +28,17 @@ fn single_value_bindings_preserve_priority_but_cannot_overwrite_siblings() {
 	);
 	assert!(parse_inline_value(Property::Color, "var(--ink); width: 0").is_err());
 	assert!(parse_inline_value(Property::FontFamily, r#""a;b", serif"#).is_ok());
+}
+
+#[test]
+fn important_accepts_comments_and_escapes_without_changing_the_value() {
+	let decls = parse_inline(r"width: 12px !/* c */important; --gap: var(--x)!\69 mportant", None);
+	assert_eq!(decls.len(), 2);
+	assert!(decls.iter().all(|d| d.important));
+	assert!(matches!(decls[0].value, DeclValue::Value(Value::Length(Length::Px(12.0)))));
+	assert!(
+		matches!(&decls[1].value, DeclValue::Custom { value, .. } if value.as_str() == "var(--x)")
+	);
 }
 
 #[test]
@@ -191,4 +204,191 @@ fn perspective_keeps_authored_depth_but_clamps_before_projection_and_interpolati
 		assert!(parse_value(Property::Perspective, bad).is_err());
 		assert!(parse_value(Property::Transform, &format!("perspective({bad})")).is_err());
 	}
+}
+
+#[test]
+fn deferred_inline_shorthand_sizes_for_single_unresolved_declaration() {
+	let border = parse_inline_value(Property::Border, "var(--border)").unwrap();
+	assert_eq!(border.len(), 1);
+	assert_eq!(border.capacity(), 1);
+	assert!(matches!(&border[0].value, DeclValue::Unresolved(v) if v.as_str() == "var(--border)"));
+}
+
+#[test]
+fn shorthand_failure_rolls_back_emitted_longhands_in_declaration_list() {
+	let mut errors = Vec::new();
+	let decls = parse_inline("opacity: .5; flex: none junk; color: red", Some(&mut errors));
+	assert_eq!(errors.len(), 1, "{errors:?}");
+	let props: Vec<_> = decls.iter().map(|d| d.property).collect();
+	assert_eq!(props, [Property::Opacity, Property::Color]);
+
+	let (sheet, sheet_errors) =
+		parse_stylesheet(".a { opacity: .5; flex: none junk; color: red; }", "test.css");
+	assert_eq!(sheet_errors.len(), 1, "{sheet_errors:?}");
+	let sheet_props: Vec<_> = sheet.rules[0]
+		.declarations
+		.iter()
+		.map(|d| d.property)
+		.collect();
+	assert_eq!(sheet_props, [Property::Opacity, Property::Color]);
+}
+
+#[test]
+fn background_singleton_preserves_signed_zero_position() {
+	let bg = parse_inline_value(Property::Background, "none -0% 0%").unwrap();
+	let pos = bg
+		.iter()
+		.find(|d| d.property == Property::BackgroundPosition)
+		.expect("background-position longhand");
+	let longhand = parsed(Property::BackgroundPosition, "-0% 0%");
+	let DeclValue::Value(pos_val) = &pos.value else {
+		panic!("{pos:?}");
+	};
+	assert_eq!(pos_val.to_string(), "-0% 0%");
+	assert_eq!(pos_val.to_string(), longhand.to_string());
+
+	let default_bg = parse_inline_value(Property::Background, "none 0% 0%").unwrap();
+	let default_pos = default_bg
+		.iter()
+		.find(|d| d.property == Property::BackgroundPosition)
+		.expect("background-position longhand");
+	let DeclValue::Value(default_val) = &default_pos.value else {
+		panic!("{default_pos:?}");
+	};
+	assert_eq!(default_val.to_string(), "0% 0%");
+}
+
+#[test]
+fn container_query_preserves_long_unsupported_math_function_name() {
+	let mixed = format!("{}FooBar", "AbCd".repeat(17));
+	assert!(mixed.len() > 64);
+	let css = format!("@container (width > {mixed}(10px)) {{ .a {{ color: red }} }}");
+	let (_, errors) = parse_stylesheet(&css, "test.css");
+	assert!(!errors.is_empty());
+	let expected = mixed.to_ascii_lowercase();
+	assert!(
+		errors.iter().any(|e| e.message.contains(&expected)),
+		"expected lowercased `{expected}` in {errors:?}"
+	);
+}
+
+#[test]
+fn shared_list_allocations_for_one_two_and_five_items() {
+	// `parse_comma_shared`: 1 alloc for 1..=4 items (no temp Vec), 2 for 5
+	// items (spilled SmallVec moved directly into Arc without a second Vec).
+	assert_eq!(
+		crate::counted(|| {
+			black_box(parse_value(Property::TransitionDuration, "1s").unwrap());
+		}),
+		1,
+		"parse_comma_shared(1)"
+	);
+	assert_eq!(
+		crate::counted(|| {
+			black_box(parse_value(Property::TransitionDuration, "1s, 2s").unwrap());
+		}),
+		1,
+		"parse_comma_shared(2)"
+	);
+	assert_eq!(
+		crate::counted(|| {
+			black_box(parse_value(Property::TransitionDuration, "1s, 2s, 3s, 4s, 5s").unwrap());
+		}),
+		2,
+		"parse_comma_shared(5)"
+	);
+
+	// `transition` shorthand:
+	// - 1 item (all defaults): 1 alloc (output Vec) + 0 for static slices = 1
+	// - 2 items: 1 (output Vec) + 4 (one Arc per column, no temp Vec) = 5
+	// - 5 items: 1 (output Vec) + 1 (SmallVec<[TransitionItem; 4]> spill) + 4
+	//   (one Arc per column) = 6
+	assert_eq!(
+		crate::counted(|| {
+			black_box(parse_inline_value(Property::Transition, "all 0s ease 0s").unwrap());
+		}),
+		1,
+		"transition(1)"
+	);
+	assert_eq!(
+		crate::counted(|| {
+			black_box(
+				parse_inline_value(Property::Transition, "opacity 1s ease 0s, color 2s linear 0s")
+					.unwrap(),
+			);
+		}),
+		5,
+		"transition(2)"
+	);
+	assert_eq!(
+		crate::counted(|| {
+			black_box(
+				parse_inline_value(
+					Property::Transition,
+					"opacity 1s, color 2s, width 3s, height 4s, left 5s",
+				)
+				.unwrap(),
+			);
+		}),
+		6,
+		"transition(5)"
+	);
+
+	// `background` shorthand:
+	// - 1 item (all defaults): 1 (output Vec) + 0 for static slices = 1
+	// - 2 items: 1 (output Vec) + 6 (one Arc per list column) = 7
+	// - 5 items: 1 (output Vec) + 2 (SmallVec<[Layer; 2]> spills 2->4->8) + 6
+	//   (one Arc per list column) = 9
+	assert_eq!(
+		crate::counted(|| {
+			black_box(parse_inline_value(Property::Background, "none").unwrap());
+		}),
+		1,
+		"background(1)"
+	);
+	assert_eq!(
+		crate::counted(|| {
+			black_box(parse_inline_value(Property::Background, "none, none").unwrap());
+		}),
+		7,
+		"background(2)"
+	);
+	assert_eq!(
+		crate::counted(|| {
+			black_box(
+				parse_inline_value(Property::Background, "none, none, none, none, none").unwrap(),
+			);
+		}),
+		9,
+		"background(5)"
+	);
+
+	// `animation` shorthand:
+	// - 1 item (all defaults): 1 (output Vec) + 0 for static slices = 1
+	// - 2 items: 1 (output Vec) + 8 (one Arc per list column) = 9
+	// - 5 items: 1 (output Vec) + 2 (SmallVec<[AnimationItem; 2]> spills) + 8
+	//   (one Arc per list column) = 11
+	assert_eq!(
+		crate::counted(|| {
+			black_box(parse_inline_value(Property::Animation, "none").unwrap());
+		}),
+		1,
+		"animation(1)"
+	);
+	assert_eq!(
+		crate::counted(|| {
+			black_box(parse_inline_value(Property::Animation, "none, none").unwrap());
+		}),
+		9,
+		"animation(2)"
+	);
+	assert_eq!(
+		crate::counted(|| {
+			black_box(
+				parse_inline_value(Property::Animation, "none, none, none, none, none").unwrap(),
+			);
+		}),
+		11,
+		"animation(5)"
+	);
 }

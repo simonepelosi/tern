@@ -11,7 +11,7 @@ use tern_surface::{
 	notes::{Look, Note, NoteAct, Of, Selected, TextRange},
 };
 
-use crate::support::Pane;
+use crate::support::{Pane, apc};
 
 /// A prompt `q` (in `p`) and a reply `r` holding Markdown `m` drawing
 /// `markdown` and a `text` node `t`.
@@ -203,6 +203,153 @@ fn a_note_marks_every_line_it_spans_and_skips_what_is_not_drawn() {
 	let drawn = marks(&mut pane);
 	assert!(drawn.len() >= 2, "a mark per wrapped line: {drawn:?}");
 	assert!(drawn.windows(2).all(|w| w[1].y > w[0].y), "{drawn:?}");
+}
+
+/// A capped paragraph stays put while its margin loses and regains room
+/// for a badge. The note itself never changes.
+#[test]
+fn a_badge_follows_the_available_margin_on_resize() {
+	let mut pane = Pane::new();
+	pane.app.ui.set_viewport(850.0, 600.0, 1.0);
+	// A plugin surface, not a chat whose paragraphs center on resize.
+	pane
+		.screen
+		.feed(&apc("x", &json!({"id": "s1", "keep": false})));
+	pane
+		.screen
+		.feed(&apc("o", &json!({"id": "s1", "mode": "inline"})));
+	pane.app.ui.add_sheet(
+		"note.css",
+		".sf-region.sf-main { padding: 0 } .sf-main > .sf-md { max-width: 288px }",
+	);
+	pane.main(&[json!({"id": "m", "k": "md", "p": {"text": "One word"}})]);
+	let range = TextRange { node: "m".into(), from: 0, to: 3, of: Of::Source };
+	pane
+		.view
+		.set_notes(&mut pane.app.ui, vec![note("q", vec![range], Some("Question"))]);
+	pane.sync();
+	let md = pane.el("m").expect("paragraph");
+	let badge = pane.app.ui.query_all(".sf-note-badge").expect("selector")[0];
+	pane.app.ui.focus(badge);
+	let right = pane.app.ui.rect(md).raw().right();
+	let initial = pane.app.ui.rect(badge).raw();
+	assert!(initial.x >= right);
+
+	pane.app.ui.set_viewport(780.0, 600.0, 1.0);
+	pane.sync();
+	assert_eq!(pane.app.ui.focused(), Some(badge));
+	assert_eq!(pane.app.ui.rect(badge).raw(), initial);
+
+	let at = initial.center();
+	pane.move_to(at);
+	pane.press(at, 1);
+	pane.app.ui.set_viewport(720.0, 600.0, 1.0);
+	pane.sync();
+	assert!(pane.app.ui.matches(badge, ":hover:active"));
+	pane.release(at);
+	assert_eq!(note_outputs(&mut pane), [
+		("review/q".into(), NoteAct::Enter),
+		("review/q".into(), NoteAct::Click),
+	]);
+	pane.move_to(Vec2::new(1.0, 300.0));
+	assert_eq!(note_outputs(&mut pane), [("review/q".into(), NoteAct::Leave)]);
+	pane.app.ui.focus(badge);
+
+	pane.screen.feed(&apc(
+		"s",
+		&json!({
+			"sf": "s1", "name": "decoration",
+			"css": ".sf-notes::before { content: ''; position: absolute }"
+		}),
+	));
+	pane.sync();
+	let narrow = right + 20.0;
+	pane.app.ui.set_viewport(narrow, 600.0, 1.0);
+	pane.sync();
+	assert_eq!(pane.app.ui.focused(), Some(badge));
+	let moved = pane.app.ui.rect(badge).raw();
+	assert!(moved.right() <= narrow, "{moved:?} clipped at {narrow}");
+
+	pane.screen.feed(&apc(
+		"s",
+		&json!({
+			"sf": "s1", "name": "decoration", "css": null
+		}),
+	));
+	pane.sync();
+	let wider = right + 96.0;
+	pane.app.ui.set_viewport(wider, 600.0, 1.0);
+	pane.sync();
+	assert_eq!(pane.app.ui.focused(), Some(badge));
+	assert!(pane.app.ui.rect(badge).raw().x >= right, "back in the margin");
+
+	// Double the badge's size but keep the paragraph at its original scale.
+	pane.app.ui.set_style(pane.host, "zoom: 2");
+	pane.app.ui.set_style(md, "zoom: 0.5");
+	pane.sync();
+	assert_eq!(pane.app.ui.focused(), Some(badge));
+	assert!(pane.app.ui.rect(badge).raw().right() <= wider, "zoomed badge clipped");
+}
+
+#[test]
+fn a_badge_survives_a_rewrap_but_reflects_replaced_notes() {
+	let text =
+		"A long sentence that wraps across several lines when the pane gets narrow. ".repeat(3);
+	let mut pane = chat(&text);
+	pane.app.ui.add_sheet(
+		"decoration.css",
+		".sf-notes::before, .sf-notes::after { content: ''; position: absolute }",
+	);
+	let range = TextRange { node: "m".into(), from: 0, to: text.len(), of: Of::Source };
+	let first = note("one", vec![range.clone()], Some("First"));
+	let mut second = note("two", vec![range], Some("Second"));
+	pane
+		.view
+		.set_notes(&mut pane.app.ui, vec![first, second.clone()]);
+	pane.sync();
+	let badges = pane.app.ui.query_all(".sf-note-badge").expect("selector");
+	let initial = marks(&mut pane);
+	pane.app.ui.focus(badges[1]);
+	pane.app.ui.set_viewport(320.0, 600.0, 1.0);
+	pane.sync();
+	let wrapped = marks(&mut pane);
+	assert_ne!(wrapped, initial);
+	assert_eq!(pane.app.ui.focused(), Some(badges[1]));
+	let paint = pane
+		.app
+		.ui
+		.query_all(".sf-note-mark, .sf-note-badge")
+		.expect("selector");
+	assert_eq!(paint[wrapped.len() / 2], badges[0], "first badge after its own lines");
+	assert_eq!(paint.last(), Some(&badges[1]), "second badge above both highlights");
+	pane.app.ui.set_viewport(800.0, 600.0, 1.0);
+	pane.sync();
+	assert_eq!(marks(&mut pane), initial);
+	assert_eq!(pane.app.ui.focused(), Some(badges[1]));
+	pane.click(badges[1]);
+	assert!(note_outputs(&mut pane).contains(&("review/two".into(), NoteAct::Click)));
+
+	second.badge = Some("Updated".into());
+	second.tone = Some("warning".into());
+	pane.view.set_notes(&mut pane.app.ui, vec![second]);
+	pane.sync();
+	let updated = pane.app.ui.query_all(".sf-note-badge").expect("selector");
+	assert_eq!(updated.len(), 1);
+	assert_eq!(pane.app.ui.text_content(updated[0]), "Updated");
+	assert!(pane.app.ui.matches(updated[0], "[data-tone=warning]"));
+	pane.click(updated[0]);
+	assert!(note_outputs(&mut pane).contains(&("review/two".into(), NoteAct::Click)));
+
+	pane.view.set_notes(&mut pane.app.ui, Vec::new());
+	pane.sync();
+	assert!(
+		pane
+			.app
+			.ui
+			.query_all(".sf-note-badge")
+			.expect("selector")
+			.is_empty()
+	);
 }
 
 /// Badges of notes on the same line stack down out of each other's way,

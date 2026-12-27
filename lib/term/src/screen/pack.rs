@@ -413,6 +413,9 @@ impl<'a> Reader<'a> {
 		for shift in (7..64).step_by(7) {
 			let byte = *self.buf.get(self.at).ok_or(Corrupt)?;
 			self.at += 1;
+			if shift == 63 && byte > 1 {
+				return Err(Corrupt);
+			}
 			value |= u64::from(byte & 0x7f) << shift;
 			if byte < 0x80 {
 				return Ok(value);
@@ -513,7 +516,7 @@ impl<'a> Reader<'a> {
 			let seg = self.u8()?;
 			if live && seg == SEG_BLANK {
 				let len = self.size()?;
-				if len == 0 || line.cells().len() + len > count {
+				if len == 0 || len > count - line.cells().len() {
 					return Err(Corrupt);
 				}
 				let cells = line.cells_mut();
@@ -528,7 +531,7 @@ impl<'a> Reader<'a> {
 			has_links |= link != 0;
 			let mark = if seg & SEG_MARK != 0 { self.u8()? } else { 0 };
 			let len = self.size()?;
-			if len == 0 || line.cells().len() + len > count {
+			if len == 0 || len > count - line.cells().len() {
 				return Err(Corrupt);
 			}
 			let mut base = Cell::text('\0', style, link);
@@ -1138,7 +1141,7 @@ pub(crate) fn live_to_wire_ex(
 			let seg = r.u8()?;
 			if seg == SEG_BLANK {
 				let len = r.size()?;
-				if len == 0 || cells + len > count {
+				if len == 0 || len > count - cells {
 					return Err(Corrupt);
 				}
 				cells += len;
@@ -1192,7 +1195,7 @@ pub(crate) fn live_to_wire_ex(
 			}
 			let link_mark_end = r.at;
 			let len = r.size()?;
-			if len == 0 || cells + len > count {
+			if len == 0 || len > count - cells {
 				return Err(Corrupt);
 			}
 			cells += len;
@@ -1397,7 +1400,7 @@ pub(crate) fn remap_live_links_into(
 			let seg = r.u8()?;
 			if seg == SEG_BLANK {
 				let len = r.size()?;
-				if len == 0 || cells + len > count {
+				if len == 0 || len > count - cells {
 					return Err(Corrupt);
 				}
 				cells += len;
@@ -1449,7 +1452,7 @@ pub(crate) fn remap_live_links_into(
 				let _ = r.u8()?;
 			}
 			let len = r.size()?;
-			if len == 0 || cells + len > count {
+			if len == 0 || len > count - cells {
 				return Err(Corrupt);
 			}
 			cells += len;
@@ -1564,6 +1567,43 @@ mod tests {
 		let mut w = Writer::default();
 		encode_live(&mut w, &lines);
 		assert_eq!(decode_live(&w.0), Ok(lines));
+	}
+
+	#[test]
+	fn an_overflowing_segment_varint_is_corrupt() {
+		// A length of 2^64 + 1 must not truncate to one cell.
+		let raw = [0, 1, SEG_PLAIN, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2, 1, b'a'];
+		assert_eq!(decode_lines(&raw), Err(Corrupt));
+	}
+
+	#[test]
+	fn a_segment_past_the_end_of_its_line_is_corrupt() {
+		for seg in [SEG_BLANK, SEG_PLAIN] {
+			// One cell too many, and a length that wraps the cells read so far.
+			for len in [2, usize::MAX] {
+				let mut w = Writer::default();
+				w.u8(0);
+				w.size(2);
+				w.u8(SEG_PLAIN);
+				w.size(1);
+				w.str("a");
+				w.u8(seg);
+				w.size(len);
+				if seg == SEG_PLAIN {
+					w.str("bc");
+				}
+				// A wrapped cell count could otherwise accept this complete suffix.
+				w.u8(SEG_PLAIN);
+				w.size(2);
+				w.str("cd");
+				assert_eq!(decode_live(&w.0), Err(Corrupt), "segment {seg:#x} of {len}");
+				assert_eq!(live_to_wire_ex(&w.0, &mut Vec::new(), false), Err(Corrupt));
+				assert!(remap_live_links(&w.0, &mut |id| id).is_err());
+				if seg == SEG_PLAIN {
+					assert_eq!(decode_lines(&w.0), Err(Corrupt));
+				}
+			}
+		}
 	}
 
 	#[cfg(native)]

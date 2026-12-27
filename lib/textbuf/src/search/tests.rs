@@ -66,7 +66,7 @@ fn naive_regex(s: &str, re: &Regex, word: bool, range: Range<usize>) -> Vec<Rang
 			}
 			let mut at = pos.saturating_sub(start);
 			while at <= end - start {
-				match re.find_at(&s.as_bytes()[start..end], at) {
+				match re.find_at(&s[start..end], at) {
 					Some(m) if m.is_empty() => {
 						at = m.start()
 							+ s[start + m.start()..]
@@ -185,6 +185,25 @@ fn regex_search_equals_naive_per_line() {
 		Matcher::new(&Query { pattern: "(".into(), regex: true, ..Query::default() }),
 		Err(SearchError::Regex(_))
 	));
+}
+
+#[test]
+fn a_regex_never_matches_part_of_a_char() {
+	let query = |pattern: &str, word| Query {
+		pattern: pattern.into(),
+		word,
+		regex: true,
+		..Query::default()
+	};
+	for pattern in ["(?-u).", r"(?-u)\xc3|", r"(?-u:\W)"] {
+		for word in [false, true] {
+			let made = Matcher::new(&query(pattern, word));
+			assert!(matches!(made, Err(SearchError::Regex(_))), "{pattern}");
+		}
+	}
+	// ASCII classes only match whole chars, so they still work.
+	let rope = Rope::from("é a1 é");
+	assert_eq!(all(&rope, &query(r"(?-u)\w+", true)), vec![Range { start: 3, end: 5 }]);
 }
 
 #[test]

@@ -1315,7 +1315,7 @@ fn deliver(app: &mut Tern, events: &[Event]) {
 				json!({"pane":lua_id(*pane)})
 			},
 			Event::TabCreated { tab } | Event::TabClosed { tab } => json!({"tab":lua_id(*tab)}),
-			Event::CommandStarted { pane, line } => json!({"pane":lua_id(*pane),"line":line}),
+			Event::CommandStarted { pane, line, .. } => json!({"pane":lua_id(*pane),"line":line}),
 			Event::CommandFinished { pane, line, status, took_ms } => {
 				json!({"pane":lua_id(*pane),"line":line,"status":status,"took_ms":took_ms})
 			},

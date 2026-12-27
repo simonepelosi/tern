@@ -235,6 +235,35 @@ fn missing_var_without_fallback_is_unresolvable() {
 }
 
 #[test]
+fn a_value_that_cannot_be_substituted_leaves_the_fallback() {
+	let lookup = |name: &str| match name {
+		"--a" => Some("1px var(--missing)"),
+		"--b" => Some("var(--a) 2px"),
+		"--loop" => Some("var(--loop, 3px)"),
+		_ => None,
+	};
+	assert_eq!(substitute_vars("0 var(--a, 4px) 5px", &lookup).as_deref(), Some("0 4px 5px"));
+	assert_eq!(substitute_vars("var(--b, var(--a, 6px))", &lookup).as_deref(), Some("6px"));
+	assert_eq!(substitute_vars("var(--b)", &lookup), None);
+	assert_eq!(substitute_vars("var(--loop, 7px)", &lookup), None);
+}
+
+#[test]
+fn values_doubling_at_every_step_stop_at_a_limit() {
+	for text in ["x", ""] {
+		let lookup = |name: &str| {
+			let level: u32 = name.strip_prefix("--v")?.parse().ok()?;
+			Some(match level.checked_sub(1) {
+				Some(below) => format!("var(--v{below})var(--v{below})"),
+				None => text.to_owned(),
+			})
+		};
+		assert_eq!(substitute_vars("var(--v4)", &lookup), Some(text.repeat(16)));
+		assert!(substitute_vars("var(--v22)", &lookup).is_none(), "{text:?}");
+	}
+}
+
+#[test]
 fn var_references_include_fallbacks_but_not_strings() {
 	let mut names = Vec::new();
 	for_each_var(
@@ -242,6 +271,10 @@ fn var_references_include_fallbacks_but_not_strings() {
 		|name| names.push(name.to_owned()),
 	);
 	assert_eq!(names, ["--a", "--b-c", "--d", "--h"]);
+	// Escapes belong to the name, as in `substitute_vars`.
+	names.clear();
+	for_each_var(r"var(--a\62,var( --c\2e d ))var(--e", |name| names.push(name.to_owned()));
+	assert_eq!(names, [r"--a\62", r"--c\2e d", "--e"]);
 }
 
 #[test]
@@ -286,6 +319,8 @@ fn blur_interpolates_from_keyframes() {
 #[test]
 fn specificity_follows_selectors_4() {
 	let specificity = |src: &str| parse_selectors(src).expect(src)[0].specificity;
+	assert_eq!(specificity("#a#a"), pack_specificity((2, 0, 0)));
+	assert_eq!(specificity("#a#b"), pack_specificity((2, 0, 0)));
 	assert_eq!(specificity("#crumbs button.seg:hover"), pack_specificity((1, 2, 1)));
 	assert_eq!(specificity(":root:not([data-theme=dark]) .md"), pack_specificity((0, 3, 0)));
 	assert_eq!(specificity("*::before"), pack_specificity((0, 0, 1)));

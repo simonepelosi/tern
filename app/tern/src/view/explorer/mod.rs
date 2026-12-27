@@ -307,7 +307,7 @@ pub fn poll(app: &mut Tern) -> bool {
 		}
 		for done in ops_done {
 			changed = true;
-			ops::handle_op_done(app, done);
+			ops::handle_op_done(app, id, done);
 		}
 		if preview::tick(app, id, true) {
 			changed = true;

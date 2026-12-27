@@ -136,6 +136,10 @@ impl Screen {
 				if let Some(n) = Self::one(csi) {
 					for _ in 0..n.max(1) {
 						self.tab(false);
+						// Further tabs stay in the last column.
+						if self.cursor.col + 1 == self.cols {
+							break;
+						}
 					}
 				}
 			},
@@ -753,6 +757,22 @@ mod tests {
 	}
 
 	#[test]
+	fn cht_stops_at_the_last_column() {
+		// Counted out in full, these take minutes.
+		let mut s = screen(20, 2, "ab");
+		s.feed("\x1b[4294967295I".repeat(16).as_bytes());
+		assert_eq!(s.cursor(), Some((0, 19)));
+		s.feed(b"c");
+		assert_eq!(rows(&s), [format!("ab{}c", " ".repeat(17)), String::new()]);
+		// With a stop in every column a count is as many columns.
+		let mut s = screen(20, 1, &" \x1bH".repeat(19));
+		s.feed(b"\r\x1b[7I");
+		assert_eq!(s.cursor(), Some((0, 7)));
+		s.feed(b"\x1b[12I");
+		assert_eq!(s.cursor(), Some((0, 19)));
+	}
+
+	#[test]
 	fn index_and_reverse_index_match_kitty() {
 		let mut s = screen(5, 5, &"12345".repeat(5));
 		s.feed(b"\x1bD");
@@ -1003,6 +1023,13 @@ mod tests {
 		let s = screen(3, 3, "a\r\nb\r\nc\x1b[2S");
 		assert_eq!(rows(&s), ["c", "", ""]);
 		assert_eq!(s.history_len(), 2);
+	}
+
+	#[test]
+	fn unscroll_below_a_header_leaves_scrollback_alone() {
+		let s = screen(6, 4, "hist\r\nheader\r\na\r\nb\r\nfooter\x1b[2;3r\x1b[1+T");
+		assert_eq!(rows(&s), ["header", "", "a", "footer"]);
+		assert_eq!(s.history_len(), 1);
 	}
 
 	#[test]

@@ -44,7 +44,8 @@ pub(super) fn read(tool: &Tool, cx: &Cx<'_>) -> Card {
 	if let Some(url) = input(tool, "url") {
 		return read_url(tool, url);
 	}
-	let file = ReadFile::of(tool, cx);
+	let mut file = ReadFile::of(tool, cx);
+	file.show_returned(tool);
 	let mut card = Card::new(stencil_i18n::tr!("view_tools_files.read").into_owned(), "path");
 	card.target = Some(file.target());
 	card.href.clone_from(&file.href);
@@ -63,14 +64,19 @@ pub(super) fn read(tool: &Tool, cx: &Cx<'_>) -> Card {
 /// omp's read group (`read-group.tsx` with its default, content previews
 /// off): inline `Read`; one file → its `path:range` head, the reads' content
 /// folded under it as a lone read's is; several → their [`file_names`] over
-/// one row per read (role `omp.tool.file`: range, link, status tone, error
-/// detail), always shown. Completed image reads go in a gallery instead
-/// of file rows, even when the same path was read several times.
+/// one row per read (role `omp.tool.file`: range, link, status tone, the
+/// error or how it was cut short as detail), always shown. Completed image
+/// reads go in a gallery instead of file rows, even when the same path was
+/// read several times.
 pub(super) fn read_group(reads: &[&Tool], cx: &Cx<'_>) -> Card {
-	let files: Vec<ReadFile> = reads.iter().map(|t| ReadFile::of(t, cx)).collect();
+	let mut files: Vec<_> = reads.iter().map(|t| ReadFile::of(t, cx)).collect();
+	// By what was asked for: a cut read and its running follow-up stay one.
 	let mut targets: Vec<String> = files.iter().map(ReadFile::target).collect();
 	targets.sort_unstable();
 	targets.dedup();
+	for (tool, file) in reads.iter().zip(&mut files) {
+		file.show_returned(tool);
+	}
 	let failed = reads.iter().find(|t| t.status == ToolStatus::Error);
 	let mut card = Card::new(stencil_i18n::tr!("view_tools_files.read").into_owned(), "path");
 	card.inline = true;
@@ -118,7 +124,7 @@ pub(super) fn read_group(reads: &[&Tool], cx: &Cx<'_>) -> Card {
 		if failed.is_some() {
 			card.tone = Some("error");
 		}
-		for (tool, file) in reads.iter().zip(&files) {
+		for (tool, file) in reads.iter().zip(files) {
 			if tool.status == ToolStatus::Done && !tool.images.is_empty() {
 				continue;
 			}
@@ -129,14 +135,17 @@ pub(super) fn read_group(reads: &[&Tool], cx: &Cx<'_>) -> Card {
 				ToolStatus::Cancelled => Some("warning"),
 				ToolStatus::Done => None,
 			};
+			let range = file.range.as_deref();
 			card.body.push(file_row(&file.path, FileRow {
-				range: file.range.as_deref(),
-				href: file.href.clone(),
+				range,
+				href: file.href.map(|href| read_row_href(href, range, tool)),
 				icon: error.is_some().then_some("x-circle"),
 				tone,
 				detail: error
 					.as_deref()
-					.map(|e| format!("— {}", e.lines().next().unwrap_or(""))),
+					.map(|e| e.lines().next().unwrap_or(""))
+					.or_else(|| file.shown.as_ref()?.notice?.split(". ").next())
+					.map(|said| format!("— {said}")),
 				key: Some(tool.id.clone()),
 				..FileRow::default()
 			}));
@@ -146,8 +155,25 @@ pub(super) fn read_group(reads: &[&Tool], cx: &Cx<'_>) -> Card {
 	card
 }
 
+/// Unlike a card head, a file row needs the range in its link. Preserve
+/// links already positioned by an ACP location and links to whole files.
+fn read_row_href(href: String, range: Option<&str>, tool: &Tool) -> String {
+	let Some(lines) = range.and_then(|range| range.strip_prefix(':')) else {
+		return href;
+	};
+	// Antigravity displays both an open-ended read from line 1 and a
+	// read of just that line as `:1`. Only the former is a whole file.
+	if href.contains('#') || (lines == "1" && input_u64(tool, "EndLine").is_none()) {
+		return href;
+	}
+	match lines.split_once('-') {
+		Some((start, end)) => line_href(href, Some(format_args!("{start}-L{end}"))),
+		None => line_href(href, Some(lines)),
+	}
+}
+
 /// A grouped read's content once it settled well.
-fn settled_body(tool: &Tool, file: &ReadFile) -> Vec<Node<Msg>> {
+fn settled_body(tool: &Tool, file: &ReadFile<'_>) -> Vec<Node<Msg>> {
 	if tool.status == ToolStatus::Done {
 		read_body(tool, file)
 	} else {
@@ -155,7 +181,7 @@ fn settled_body(tool: &Tool, file: &ReadFile) -> Vec<Node<Msg>> {
 	}
 }
 
-fn read_image(file: &ReadFile, blob: &str, key: &str, role: &str) -> Node<Msg> {
+fn read_image(file: &ReadFile<'_>, blob: &str, key: &str, role: &str) -> Node<Msg> {
 	let mut image = ui::image()
 		.key(key)
 		.role(role)
@@ -175,25 +201,28 @@ fn read_error(tool: &Tool) -> String {
 }
 
 /// The file a read is about, as its head shows it.
-struct ReadFile {
+struct ReadFile<'a> {
 	/// Its display path (cwd-relative, else `~/…`); `…` when unknown.
 	path:  String,
-	/// omp's range selector (`:1-20`, `:40`) from `offset` / `limit`.
+	/// omp's range selector (`:1-20`, `:40`) from `offset` / `limit`, or the
+	/// lines returned ([`Self::show_returned`]).
 	range: Option<String>,
 	/// Its `file://` link.
 	href:  Option<String>,
 	/// Its absolute path.
 	abs:   Option<PathBuf>,
+	/// The range and notice from a finished Antigravity read.
+	shown: Option<ShownLines<'a>>,
 }
 
-impl ReadFile {
+impl<'a> ReadFile<'a> {
 	/// The file of `tool`: its path input (Claude `file_path`, Codex
 	/// `view_image`'s `path`, Antigravity `Path`), else its first location
 	/// (Codex reads), else the path in its title (`Read file '…'`, `View
 	/// Image …`), else Claude's `toolResponse.file.filePath`. The range is
 	/// Claude's `offset` / `limit` or Antigravity's inclusive `StartLine` /
 	/// `EndLine`.
-	fn of(tool: &Tool, cx: &Cx<'_>) -> Self {
+	fn of(tool: &'a Tool, cx: &Cx<'_>) -> Self {
 		let raw = path_input(tool)
 			.map(PathBuf::from)
 			.or_else(|| tool.locations.first().map(|l| l.path.clone()))
@@ -206,10 +235,7 @@ impl ReadFile {
 		let given = |key: &str| input_value(tool, key).is_some();
 		let range = if given("StartLine") || given("EndLine") {
 			let start = input_u64(tool, "StartLine").unwrap_or(1);
-			Some(match input_u64(tool, "EndLine") {
-				Some(end) if end > start => format!(":{start}-{end}"),
-				_ => format!(":{start}"),
-			})
+			Some(line_range(start, input_u64(tool, "EndLine")))
 		} else if given("offset") || given("limit") {
 			let start = input_u64(tool, "offset").unwrap_or(1);
 			Some(match input_u64(tool, "limit") {
@@ -219,6 +245,7 @@ impl ReadFile {
 		} else {
 			None
 		};
+		let shown = ShownLines::from_result(tool);
 		match raw {
 			Some(raw) => {
 				// Without a range of its own, the location's line (ACP
@@ -231,13 +258,26 @@ impl ReadFile {
 					.flatten()
 					.filter(|&line| line > 1);
 				Self {
-					path:  display_path(&raw, cx.cwd),
+					path: display_path(&raw, cx.cwd),
 					range: range.or_else(|| line.map(|l| format!(":{l}"))),
-					href:  Some(line_href(file_href(&raw, cx.cwd), line)),
-					abs:   Some(super::absolute(&raw, cx.cwd)),
+					href: Some(line_href(file_href(&raw, cx.cwd), line)),
+					abs: Some(super::absolute(&raw, cx.cwd)),
+					shown,
 				}
 			},
-			None => Self { path: "…".to_owned(), range, href: None, abs: None },
+			None => Self { path: "…".to_owned(), range, href: None, abs: None, shown },
+		}
+	}
+
+	/// Puts the lines `tool` returned in place of a range it asked for but
+	/// got only a part of.
+	fn show_returned(&mut self, tool: &Tool) {
+		if let Some(shown) = self.shown.as_ref().filter(|shown| shown.notice.is_some())
+			&& ["StartLine", "EndLine"]
+				.into_iter()
+				.any(|key| input_value(tool, key).is_some())
+		{
+			self.range = Some(line_range(shown.first, Some(shown.last)));
 		}
 	}
 
@@ -257,6 +297,14 @@ impl ReadFile {
 	}
 }
 
+/// The range selector of lines `start` to `end`: `:2-4`, `:2`.
+fn line_range(start: u64, end: Option<u64>) -> String {
+	match end {
+		Some(end) if end > start => format!(":{start}-{end}"),
+		_ => format!(":{start}"),
+	}
+}
+
 /// The path in a Codex read title: `Read file 'src/lib.rs'`, `View Image
 /// /work/shot.png`.
 fn title_path(title: &str) -> Option<&str> {
@@ -270,7 +318,7 @@ fn title_path(title: &str) -> Option<&str> {
 
 /// What a settled read shows: its image, notebook cells or text (numbered
 /// `code`, or `md` for Markdown).
-fn read_body(tool: &Tool, file: &ReadFile) -> Vec<Node<Msg>> {
+fn read_body(tool: &Tool, file: &ReadFile<'_>) -> Vec<Node<Msg>> {
 	if let Some((_, blob)) = tool.images.first() {
 		return vec![read_image(file, blob, "image", "omp.tool.read.image")];
 	}
@@ -293,12 +341,13 @@ fn read_body(tool: &Tool, file: &ReadFile) -> Vec<Node<Msg>> {
 		},
 		_ => {},
 	}
-	if input(tool, "Path").is_some()
+	if file.shown.is_none()
+		&& input(tool, "Path").is_some()
 		&& let Some(text) = output_text(tool).filter(|text| without_lines(text))
 	{
 		return vec![note_text(text)];
 	}
-	let Some(text) = read_text(tool) else {
+	let Some(text) = read_text(tool, file.shown.as_ref()) else {
 		return Vec::new();
 	};
 	if text.text.is_empty() {
@@ -363,21 +412,36 @@ fn without_lines(text: &str) -> bool {
 
 /// The lines Antigravity's `read_file` returned, from the head above them.
 struct ShownLines<'a> {
-	/// The first line's number, unless they are a later part of a cut read.
-	first:  Option<u64>,
-	/// Whether they are the whole file.
-	whole:  bool,
-	/// Whether they are only a part of the lines asked for.
-	cut:    bool,
-	/// The head as a notice.
-	notice: &'a str,
+	/// The first line's number.
+	first:    u64,
+	/// The last line's number.
+	last:     u64,
+	/// Later parts of a read cut by bytes don't start at a known line.
+	numbered: bool,
+	/// The head as a notice when the read returned less than requested.
+	notice:   Option<&'a str>,
 }
 
 impl<'a> ShownLines<'a> {
+	/// Borrows the first line from the same result the preview uses, without
+	/// joining or copying its text.
+	fn from_result(tool: &'a Tool) -> Option<Self> {
+		if tool.status != ToolStatus::Done || input(tool, "Path").is_none() {
+			return None;
+		}
+		let mut content = texts(tool).map(unfence);
+		let text = match content.next() {
+			Some(text) if !text.trim().is_empty() => text,
+			Some(_) if content.any(|text| !text.trim().is_empty()) => return None,
+			_ => tool.raw_output.as_ref()?.as_str()?,
+		};
+		Self::of(text.lines().next()?, tool)
+	}
+
 	/// `head` as `Showing lines 2-4 of 5`, or, at agy's size limit, `Partial
 	/// read (lines 1-228 of 228). Showing bytes 0-46080 of 46359 in this line
 	/// range, truncated at the 46080-byte limit. To read the rest …`.
-	fn of(head: &'a str) -> Option<Self> {
+	fn of(head: &'a str, tool: &Tool) -> Option<Self> {
 		let (span, bytes) = if let Some(span) = head.strip_prefix("Showing lines ") {
 			(span, None)
 		} else {
@@ -389,13 +453,18 @@ impl<'a> ShownLines<'a> {
 		let (first, last) = lines.split_once('-')?;
 		let number = |n: &str| n.parse::<u64>().ok();
 		let (first, last, total) = (number(first)?, number(last)?, number(total)?);
+		let start = input_u64(tool, "StartLine").unwrap_or(1).max(1);
+		let end = input_u64(tool, "EndLine").map_or(total, |end| end.min(total));
+		let shortened = bytes.is_some() || first != start || last < end;
 		Some(Self {
-			first:  bytes
-				.is_none_or(|bytes| bytes.starts_with("0-"))
-				.then_some(first),
-			whole:  first == 1 && last == total,
-			cut:    bytes.is_some(),
-			notice: head.split(" To read the rest ").next().unwrap_or(head),
+			first,
+			last,
+			numbered: bytes.is_none_or(|bytes| bytes.starts_with("0-")),
+			notice: shortened.then(|| {
+				head
+					.split_once(" To read the rest ")
+					.map_or(head, |(h, _)| h)
+			}),
 		})
 	}
 }
@@ -405,8 +474,8 @@ impl<'a> ShownLines<'a> {
 /// keep their numbers, Antigravity's count from its head ([`ShownLines`]),
 /// Codex's plain output from the `offset` or 1), else a string `rawOutput`
 /// without its `<system-reminder>`s. Antigravity's head is a notice when it
-/// read part of the file unasked or less than was asked for.
-fn read_text(tool: &Tool) -> Option<ReadText> {
+/// returned less than was asked for.
+fn read_text(tool: &Tool, shown: Option<&ShownLines<'_>>) -> Option<ReadText> {
 	if let Some(response) = tool_response(tool)
 		&& response.get("type").and_then(Value::as_str) == Some("text")
 		&& let Some(file) = response.get("file")
@@ -450,22 +519,21 @@ fn read_text(tool: &Tool) -> Option<ReadText> {
 		body = head;
 	}
 	let (head, rest) = body.split_once('\n').unwrap_or((body, ""));
-	if input(tool, "Path").is_some()
-		&& let Some(shown) = ShownLines::of(head)
-	{
-		let asked = ["StartLine", "EndLine"]
-			.into_iter()
-			.any(|key| input_value(tool, key).is_some());
-		if shown.cut || !shown.whole && !asked {
-			notice = Some(shown.notice.to_owned());
-		}
+	let parsed = if shown.is_none() && input(tool, "Path").is_some() {
+		ShownLines::of(head, tool)
+	} else {
+		None
+	};
+	if let Some(shown) = shown.or(parsed.as_ref()) {
+		notice = shown.notice.map(str::to_owned).or(notice);
+		let start = shown.numbered.then_some(shown.first);
 		// Older versions of agy number them (`2: code`).
 		let lines =
 			numbered_lines(rest, |r| r.strip_prefix(": ").or_else(|| (r == ":").then_some("")))
-				.filter(|lines| Some(lines[0].0) == shown.first);
+				.filter(|lines| Some(lines[0].0) == start);
 		return Some(match lines {
 			Some(lines) => numbered(lines, notice),
-			None => ReadText { start: shown.first, numbers: None, text: rest.to_owned(), notice },
+			None => ReadText { start, numbers: None, text: rest.to_owned(), notice },
 		});
 	}
 	if let Some(lines) =
@@ -1483,6 +1551,7 @@ mod tests {
 					assert!(all(n, "code").is_empty());
 					let rows = all(n, "row");
 					let texts = all(rows[1], "text");
+					assert_eq!(p(texts[0], "spans")[1]["href"], "file:///work/app/src/b.rs#L10-L14");
 					assert_eq!(p(texts[0], "spans")[2]["t"], ":10-14");
 					assert_eq!(p(texts[1], "spans")[0]["t"], "— File does not exist.");
 					assert_eq!(
@@ -1633,6 +1702,136 @@ mod tests {
 		assert_eq!(p(write, "meta"), &json!(["2 lines"]));
 	}
 
+	fn agy_read(id: &str, input: Value, result: &str) -> Value {
+		json!({"sessionUpdate":"tool_call","toolCallId":id,"name":"read_file","kind":"read",
+			"status":"completed","title":"Read file","rawInput":input,
+			"content":[{"type":"content","content":{"type":"text","text":result}}]})
+	}
+
+	fn render_reads(updates: &[Value]) -> Vec<tern_sdk::ui::Node<crate::msg::Msg>> {
+		let mut t = live();
+		apply(&mut t, updates);
+		end(&mut t);
+		render(&t)
+	}
+
+	fn read_notices(n: &tern_sdk::ui::Node<crate::msg::Msg>) -> Vec<&str> {
+		all(n, "text")
+			.into_iter()
+			.filter(|t| p(t, "role") == "omp.tool.notice")
+			.map(|t| p(t, "spans")[0]["t"].as_str().unwrap())
+			.collect()
+	}
+
+	#[test]
+	fn antigravity_read_ranges_describe_shortened_results() {
+		let path = "/work/app/notes.txt";
+		let bounds = |start, end| json!({"Path":path,"StartLine":start,"EndLine":end});
+		let other =
+			agy_read("other", json!({"Path":"/work/app/list.txt"}), "Showing lines 1-1 of 1\nitem");
+		for (input, result, range, shortened) in [
+			(bounds(2, 5), "Showing lines 2-3 of 6\nbeta\ngamma", ":2-3", true),
+			(bounds(2, 3), "Showing lines 2-3 of 6\nbeta\ngamma", ":2-3", false),
+			(bounds(8, 12), "Showing lines 6-6 of 6\nzeta", ":6", true),
+			(bounds(5, 12), "Showing lines 5-6 of 6\nepsilon\nzeta", ":5-12", false),
+			(json!({"Path":path,"StartLine":2}), "Showing lines 2-3 of 6\nbeta\ngamma", ":2-3", true),
+			(json!({"Path":path,"StartLine":5}), "Showing lines 5-6 of 6\nepsilon\nzeta", ":5", false),
+			(json!({"Path":path}), "Showing lines 1-2 of 2\nalpha\nbeta", "", false),
+			(json!({"Path":path}), "Showing lines 1-2 of 6\nalpha\nbeta", "", true),
+		] {
+			let head = result.lines().next().unwrap();
+			let call = agy_read("notes", input, result);
+			let single = render_reads(std::slice::from_ref(&call));
+			let single = tool(&single, "notes");
+			assert_eq!(p(single, "target"), &json!(format!("notes.txt{range}")), "{result}");
+			assert_eq!(read_notices(single), shortened.then_some(head).as_slice(), "{result}");
+
+			let group = render_reads(&[call, other.clone()]);
+			let rows = all(tool(&group, "notes"), "row");
+			let [notes, _] = rows.as_slice() else {
+				panic!("expected two file rows: {rows:?}");
+			};
+			let text = all(notes, "text");
+			assert_eq!(p(text[0], "spans")[1]["t"].as_str().unwrap_or(""), range, "{result}");
+			assert_eq!(
+				text.get(1).and_then(|n| p(n, "spans")[0]["t"].as_str()),
+				shortened.then(|| format!("— {head}")).as_deref(),
+				"{result}",
+			);
+		}
+	}
+
+	const FIRST_BYTES: &str =
+		"Partial read (lines 2-3 of 6). Showing bytes 0-6 of 9 in this line range.\nabc\nde";
+	const LATER_BYTES: &str =
+		"Partial read (lines 2-3 of 6). Showing bytes 6-9 of 9 in this line range.\nfgh";
+
+	#[test]
+	fn antigravity_read_group_marks_a_partial_byte_read() {
+		let group = render_reads(&[
+			agy_read(
+				"first",
+				json!({"Path":"/work/app/notes.txt","StartLine":2,"EndLine":3}),
+				FIRST_BYTES,
+			),
+			agy_read("other", json!({"Path":"/work/app/list.txt"}), "Showing lines 1-1 of 1\nitem"),
+		]);
+		let rows = all(tool(&group, "first"), "row");
+		let [partial, whole] = rows.as_slice() else {
+			panic!("expected two file rows: {rows:?}");
+		};
+		let text = all(partial, "text");
+		assert_eq!(p(text[0], "spans")[1]["t"], ":2-3");
+		assert_eq!(p(text[1], "spans")[0]["t"], "— Partial read (lines 2-3 of 6)");
+		assert_eq!(all(whole, "text").len(), 1);
+	}
+
+	#[test]
+	fn antigravity_read_byte_continuation_stays_unnumbered() {
+		let path = "/work/app/notes.txt";
+		let first = agy_read("first", json!({"Path":path,"StartLine":2,"EndLine":5}), FIRST_BYTES);
+		let later = agy_read(
+			"later",
+			json!({"Path":path,"StartLine":2,"EndLine":5,"ByteOffset":6}),
+			LATER_BYTES,
+		);
+		let mut running = later.clone();
+		running["status"] = json!("in_progress");
+		running["content"] = json!([]);
+		let mut t = live();
+		apply(&mut t, &[first.clone(), running]);
+		assert_eq!(
+			p(tool(&render(&t), "first"), "target"),
+			"notes.txt:2-3",
+			"one head while it runs"
+		);
+
+		let first_nodes = render_reads(std::slice::from_ref(&first));
+		let later_nodes = render_reads(std::slice::from_ref(&later));
+		let group_nodes = render_reads(&[first, later]);
+		let group = tool(&group_nodes, "first");
+		let [before, after] = group.child_nodes() else {
+			panic!("expected two read previews: {group:?}");
+		};
+		let first = tool(&first_nodes, "first");
+		let later = tool(&later_nodes, "later");
+		for card in [first, later, group] {
+			assert_eq!(p(card, "target"), "notes.txt:2-3");
+		}
+		for n in [first, before] {
+			let code = all(n, "code");
+			assert_eq!(p(code[0], "start"), 2);
+			assert_eq!(p(code[0], "text"), "abc\nde");
+			assert_eq!(read_notices(n), [FIRST_BYTES.lines().next().unwrap()]);
+		}
+		for n in [later, after] {
+			let code = all(n, "code");
+			assert!(code[0].props().get("numbers").is_none());
+			assert_eq!(p(code[0], "text"), "fgh");
+			assert_eq!(read_notices(n), [LATER_BYTES.lines().next().unwrap()]);
+		}
+	}
+
 	#[test]
 	fn renders_file_tools() {
 		for case in cases() {
@@ -1644,6 +1843,47 @@ mod tests {
 			eprintln!("case: {}", case.name);
 			(case.check)(n);
 		}
+	}
+
+	#[test]
+	fn grouped_reads_link_to_their_ranges() {
+		let mut t = live();
+		let path = "/work/app/src/a.rs";
+		let read = |id, input, locations| {
+			json!({"sessionUpdate":"tool_call","toolCallId":id,"name":"read_file","kind":"read",
+				"status":"completed","title":"File src/a.rs","rawInput":input,"locations":locations})
+		};
+		let no_line = json!([{"path":path}]);
+		apply(&mut t, &[
+			read("r1", json!({"Path":path,"StartLine":10,"EndLine":14}), &no_line),
+			read("r2", json!({"Path":path,"StartLine":30,"EndLine":35}), &no_line),
+			read("r3", json!({"Path":path}), &no_line),
+			read("r4", json!({"Path":path,"StartLine":1}), &no_line),
+			read("r5", json!({"Path":path,"StartLine":50}), &no_line),
+			read("r6", json!({"Path":path}), &json!([{"path":path,"line":60}])),
+			read("r7", json!({"Path":path,"StartLine":1,"EndLine":1}), &no_line),
+		]);
+		let nodes = render(&t);
+		let links: Vec<_> = all(tool(&nodes, "r1"), "row")
+			.into_iter()
+			.map(|row| {
+				p(all(row, "text")[0], "spans")
+					.as_array()
+					.unwrap()
+					.iter()
+					.find_map(|span| span["href"].as_str())
+					.expect("file row link")
+			})
+			.collect();
+		assert_eq!(links, [
+			"file:///work/app/src/a.rs#L10-L14",
+			"file:///work/app/src/a.rs#L30-L35",
+			"file:///work/app/src/a.rs",
+			"file:///work/app/src/a.rs",
+			"file:///work/app/src/a.rs#L50",
+			"file:///work/app/src/a.rs#L60",
+			"file:///work/app/src/a.rs#L1",
+		]);
 	}
 
 	#[test]

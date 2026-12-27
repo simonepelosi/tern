@@ -333,3 +333,14 @@ func TestCloseJoinsCustomReader(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestModesStayOffOnceClosed(t *testing.T) {
+	w := new(faultWriter)
+	s := memorySession(w)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.armModes(); !errors.Is(err, ErrClosed) || w.Len() != 0 {
+		t.Fatalf("armed a closed session: %v, wrote %q", err, w.String())
+	}
+}

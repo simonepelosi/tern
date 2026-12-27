@@ -79,6 +79,17 @@ fn a_notification_goes_with_its_entry_not_with_the_panes_others() {
 }
 
 #[test]
+fn a_phone_in_the_background_takes_back_what_no_longer_waits() {
+	let dir = tempfile::tempdir().expect("a folder");
+	let mut window = Background::open("stale-phone-notification", dir.path());
+	window.run("app-phase background");
+	window.feed(dir.path(), BLOCKED);
+	assert_eq!(window.shown(), ["Waiting for you: Allow edit?"]);
+	window.feed(dir.path(), WORKING);
+	assert!(window.shown().is_empty(), "gone while the app is still away");
+}
+
+#[test]
 fn a_new_wait_does_not_keep_the_last_ones_notification() {
 	let dir = tempfile::tempdir().expect("a folder");
 	let mut window = Background::open("renewed-wait", dir.path());
@@ -98,6 +109,17 @@ fn a_new_wait_does_not_keep_the_last_ones_notification() {
 
 #[test]
 fn an_approvals_outcome_outlives_the_wait_it_answered() {
+	outcome_outlives_its_wait("approval-outcome", false);
+}
+
+#[test]
+fn an_approvals_outcome_stays_on_a_phone_in_the_background() {
+	outcome_outlives_its_wait("phone-approval-outcome", true);
+}
+
+/// Answers an approval from its notification, on a `phone` in the
+/// background or on a desktop, and clears the inbox: the outcome stays.
+fn outcome_outlives_its_wait(name: &str, phone: bool) {
 	let dir = tempfile::tempdir().expect("a folder");
 	let recording = dir.path().join("ask.jsonl");
 	let open = json!({"t":0,"dir":"out","verb":"o","body":{"id":"s1","mode":"inline"}});
@@ -106,7 +128,10 @@ fn an_approvals_outcome_outlives_the_wait_it_answered() {
 	]}});
 	std::fs::write(&recording, format!("{open}\n{ask}\n")).expect("the recording");
 
-	let mut window = Background::open("approval-outcome", dir.path());
+	let mut window = Background::open(name, dir.path());
+	if phone {
+		window.run("app-phase background");
+	}
 	window.run(&format!("surface-play {:?}", recording.to_str().expect("test path")));
 	window.run(r#"alert waiting "Allow edit?""#);
 	let system = window.run("system").expect("an answer");

@@ -406,7 +406,7 @@ impl Default for Canvases {
 
 /// A random client id (the clock and a counter where the platform gives
 /// no randomness).
-fn client_id() -> u64 {
+pub(crate) fn client_id() -> u64 {
 	#[cfg(native)]
 	{
 		let mut bytes = [0u8; 8];

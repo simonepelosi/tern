@@ -1132,12 +1132,21 @@ public final class StencilActivity extends NativeActivity {
         }
     }
 
-    /** Called on the UI thread with the same preference as the native surface. */
-    public void setPreferredRefreshRate(float hz) {
+    /**
+     * Called on the UI thread with the same preference as the native surface: {@code hz},
+     * and the id of the display's mode at that rate and the resolution shown (0 for none).
+     */
+    public void setPreferredRefreshRate(float hz, int mode) {
+        // One UI leaves the window at 60 Hz with only a rate asked for. A mode id takes the
+        // rate's place and can hold the display at it, so other devices get the rate alone.
+        if (!"samsung".equalsIgnoreCase(Build.MANUFACTURER)) {
+            mode = 0;
+        }
         Window window = getWindow();
         WindowManager.LayoutParams params = window.getAttributes();
-        if (params.preferredRefreshRate != hz) {
+        if (params.preferredRefreshRate != hz || params.preferredDisplayModeId != mode) {
             params.preferredRefreshRate = hz;
+            params.preferredDisplayModeId = mode;
             window.setAttributes(params);
         }
     }

@@ -92,7 +92,7 @@ type plainer struct {
 }
 
 // ansiEscape matches terminal escape sequences, including their C1 forms.
-var ansiEscape = regexp.MustCompile(`(?:\x1b\[|\x{009b})[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x{009d})[^\x07\x1b\x{009c}]*(?:\x07|\x1b\\|\x{009c})|(?:\x1b[PX^_]|\x{0090}|\x{0098}|\x{009e}|\x{009f})[^\x1b\x{009c}]*(?:\x1b\\|\x{009c})|\x1b[ -/]*[@-~]`)
+var ansiEscape = regexp.MustCompile(`(?:\x1b\[|\x{009b})[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x{009d})[^\x07\x1b\x{009c}]*(?:\x07|\x1b\\|\x{009c})|(?:\x1b[PX^_]|\x{0090}|\x{0098}|\x{009e}|\x{009f})[^\x1b\x{009c}]*(?:\x1b\\|\x{009c})|\x1b[ -/]*[0-~]`)
 
 // stripANSI removes escape sequences and stray control characters but tabs
 // and newlines.
@@ -1579,7 +1579,7 @@ func shellLines(pr map[string]any) []string {
 			return prefix + command
 		}
 		depth, _ := num(v["depth"])
-		result := prefix + strings.Repeat("  ", max(0, int(depth))) + command
+		result := prefix + strings.Repeat("  ", int(min(max(depth, 0), 64))) + command
 		if meta := str(v, "meta"); meta != "" {
 			result += "  " + meta
 		}

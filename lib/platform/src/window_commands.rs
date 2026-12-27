@@ -94,6 +94,12 @@ fn schedule(job: Job) {
 	}
 }
 
+/// Whether commands wait: a callback or another command is running.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_held() -> bool {
+	DEPTH.get() != 0 || DRAINING.get()
+}
+
 /// A system tracking/modal loop starts a new event turn. App callbacks it
 /// delivers still release their borrows before their commands run, but do
 /// not wait until a drag or modal dialog has closed.

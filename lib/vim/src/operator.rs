@@ -111,9 +111,7 @@ pub fn apply_range(
 	repeat_indent: usize,
 ) -> OpResult {
 	let mut clipboard = None;
-	let start = rope.floor_char(range.start.min(rope.len()));
-	let end = rope.floor_char(range.end.min(rope.len()));
-	let range = start..end.max(start);
+	let range = clamp_range(rope, &range);
 
 	match op {
 		Operator::Yank => {
@@ -320,6 +318,13 @@ pub fn apply_range(
 	}
 }
 
+/// `range` cut to the text and moved back onto char boundaries.
+fn clamp_range(rope: &Rope, range: &Range<usize>) -> Range<usize> {
+	let start = rope.floor_char(range.start.min(rope.len()));
+	let end = rope.floor_char(range.end.min(rope.len()));
+	start..end.max(start)
+}
+
 /// Applies `op` over blockwise ranges (`VisualBlock`).
 #[allow(clippy::too_many_arguments, reason = "block operator context parameters")]
 pub fn apply_block(
@@ -342,6 +347,8 @@ pub fn apply_block(
 			message:   None,
 		};
 	}
+	let ranges: Vec<_> = ranges.iter().map(|r| clamp_range(rope, r)).collect();
+	let ranges = ranges.as_slice();
 	match op {
 		Operator::Yank => {
 			let joined = ranges

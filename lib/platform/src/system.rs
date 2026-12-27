@@ -51,6 +51,37 @@ pub fn user_idle() -> Option<Duration> {
 	}
 }
 
+/// The longest gap between the presses of a double click: the user's setting
+/// on macOS and Windows, elsewhere the one this crate counts clicks by (iOS
+/// counts taps itself and tells no interval).
+#[must_use]
+pub fn double_click_time() -> Duration {
+	#[cfg(target_os = "macos")]
+	{
+		crate::mac::double_click_time()
+	}
+	#[cfg(windows)]
+	{
+		crate::win::double_click_time()
+	}
+	#[cfg(target_os = "linux")]
+	{
+		Duration::from_secs_f64(crate::linux::MULTI_CLICK.interval)
+	}
+	#[cfg(target_os = "android")]
+	{
+		Duration::from_secs_f64(crate::android::MULTI_CLICK.interval)
+	}
+	#[cfg(wasm)]
+	{
+		Duration::from_secs_f64(crate::web::MULTI_CLICK.interval)
+	}
+	#[cfg(target_os = "ios")]
+	{
+		Duration::from_secs_f64(0.5)
+	}
+}
+
 /// An action's label naming the system's file manager.
 ///
 /// It is the place `Host::reveal_path` and `Host::open_path` of a folder show:

@@ -169,24 +169,24 @@
 	   whatever the shared prose sheet does; nested ones hollow and a step quieter; numbers hang in 22px */
 	:scope [data-role^='omp.assistant'] > .sf-md .md :is(ul, ol) {
 		margin: 0 0 10px;
-		padding-left: 22px;
+		padding-inline-start: 22px;
 	}
 	:scope [data-role^='omp.assistant'] > .sf-md .md li {
 		margin: 0 0 4px;
-		padding-left: 0;
+		padding-inline-start: 0;
 	}
 	:scope [data-role^='omp.assistant'] > .sf-md .md ul:not(.tasks) {
-		padding-left: 0;
+		padding-inline-start: 0;
 		> li {
 			position: relative;
-			padding-left: 16px;
+			padding-inline-start: 16px;
 			&::marker {
 				color: transparent;
 			}
 			&::before {
 				content: '';
 				position: absolute;
-				left: 4px;
+				inset-inline-start: 4px;
 				top: 8px;
 				width: 4px;
 				height: 4px;
@@ -572,7 +572,7 @@
 	:scope .sf-tool-body .sf-md[data-role='omp.tool.edit.change'] .md :is(ul, ol),
 	:scope .sf-card.sf-irc > .sf-card-body > .sf-md .md :is(ul, ol) {
 		margin: 0 0 6px;
-		padding-left: 18px;
+		padding-inline-start: 18px;
 	}
 	:scope .sf-tool-body > .sf-md .md > *:last-child,
 	:scope .sf-tool-body .sf-md[data-role='omp.tool.edit.change'] .md > *:last-child,
@@ -1191,8 +1191,8 @@
 	}
 }
 
-/* the aurora: as the empty chat opens, omp's colors bloom once under the composer and fade to
-   none within 0.9s; at rest the glass carries no hue (apple-craft §5) */
+/* The aurora blooms once as the empty chat opens. Let surface.css pause it under a sheet:
+   canceling it with animation: none would replay it when the sheet closes. */
 @scope (.sf-chat-reader) to (.sf-chat-spine, .sf-chat-console) {
 	:scope.sf-dock.sf-fresh .sf-col[data-role^='omp.editor'] {
 		&::before {
@@ -1206,16 +1206,6 @@
 	}
 }
 
-/* under a sheet the bloom is over, not held mid-glow (surface.css pauses what is covered) */
-@scope (.sf-chat-reader) to (.sf-chat-spine, .sf-chat-console) {
-	:scope.sf-dock.sf-fresh.sf-covered .sf-col[data-role^='omp.editor']::before {
-		animation: none;
-	}
-}
-
-.sf-covered .sf-chat-reader.sf-dock.sf-fresh .sf-col[data-role^='omp.editor']::before {
-	animation: none;
-}
 @keyframes rd-aurora {
 	from {
 		opacity: 0.3;

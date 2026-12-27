@@ -123,7 +123,8 @@ pub enum BuiltinLaunch {
 }
 
 const CLAUDE_ADAPTER: &str = "@agentclientprotocol/claude-agent-acp";
-const CODEX_ADAPTER: &str = "@agentclientprotocol/codex-acp";
+/// Codex's adapter package, which is also its `agentInfo.name`.
+pub(crate) const CODEX_ADAPTER: &str = "@agentclientprotocol/codex-acp";
 
 impl Launch {
 	/// Whether this adapter understands the AIR message-cut extension to

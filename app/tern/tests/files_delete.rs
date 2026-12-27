@@ -1,5 +1,5 @@
-//! Delete, ⇧Delete and New Folder's key in the Files pane, in a headless
-//! window.
+//! Delete, ⇧Delete, F2, the name field and New Folder's key in the Files pane,
+//! in a headless window.
 
 use std::path::PathBuf;
 
@@ -79,6 +79,67 @@ impl Folder {
 			.to_string()
 	}
 
+	/// Shows a new folder holding `files` in the pane.
+	fn show(&mut self, files: &[String]) -> PathBuf {
+		let tree = self.kept.parent().expect("its folder").join("names");
+		let _ = std::fs::remove_dir_all(&tree);
+		std::fs::create_dir_all(&tree).expect("the folder");
+		for name in files {
+			std::fs::write(tree.join(name), "text").expect("a file");
+		}
+		self.run(&format!("files root {}", tree.display()));
+		self.run("files wait");
+		tree
+	}
+
+	/// Each name shown with its top and bottom, from the top down.
+	fn names(&mut self) -> Vec<(String, f32, f32)> {
+		let ui = &mut self.session.app().ui;
+		let mut shown = Vec::new();
+		for name in ui.query_all(".ft-row .lbl").expect("a selector") {
+			if ui.visible(name) {
+				let r = ui.rect(name).raw();
+				shown.push((ui.text_content(name), r.y, r.y + r.h));
+			}
+		}
+		shown.sort_by(|a, b| a.1.total_cmp(&b.1));
+		shown
+	}
+
+	/// The top and bottom of the name field.
+	fn field(&mut self) -> (f32, f32) {
+		let ui = &mut self.session.app().ui;
+		let [node] = ui.query_all(".ft-rename").expect("a selector")[..] else {
+			panic!("one field");
+		};
+		let r = ui.rect(node).raw();
+		(r.y, r.y + r.h)
+	}
+
+	/// The names above and below the name field; panics when one is under it.
+	fn around(&mut self) -> (Vec<String>, Vec<String>) {
+		let (top, bottom) = self.field();
+		let (above, rest): (Vec<_>, Vec<_>) =
+			self.names().into_iter().partition(|name| name.2 <= top);
+		assert!(rest.iter().all(|name| name.1 >= bottom), "{rest:?} under {top}..{bottom}");
+		let texts = |names: Vec<(String, f32, f32)>| names.into_iter().map(|n| n.0).collect();
+		(texts(above), texts(rest))
+	}
+
+	/// Waits until the pane has `rows` rows, as the disk's changes arrive.
+	fn until_rows(&mut self, rows: usize) {
+		for _ in 0..200 {
+			self.run("wait 50");
+			let root = self.session.app().session.files.root().expect("a root");
+			if root.shown().1.len() == rows {
+				self.run("wait 500");
+				return;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(25));
+		}
+		panic!("never {rows} rows");
+	}
+
 	/// The one open system question, drawn by Tern instead (as without a
 	/// system dialog tool).
 	fn draw_question(&mut self) {
@@ -111,6 +172,29 @@ fn delete_trashes_the_selection() {
 	assert!(!folder.doomed.exists());
 	assert!(folder.kept.exists());
 	assert!(trashed.exists(), "moved to the Trash, not deleted");
+}
+
+/// Renaming a file open with unsaved text keeps its block on it: Save writes
+/// the new name.
+#[test]
+fn a_renamed_open_file_saves_under_its_new_name() {
+	let mut folder = Folder::open("files-rename-open");
+	let renamed = folder.doomed.with_file_name("renamed.txt");
+	let _ = std::fs::remove_file(&renamed);
+	folder.run("files hide");
+	folder.run(&format!("file open {}", folder.doomed.display()));
+	folder.run("type x");
+	for line in ["files show", "files wait", "files cursor doomed.txt"] {
+		folder.run(line);
+	}
+	folder.press("F2");
+	folder.run("type renamed");
+	folder.press("Enter");
+	assert!(renamed.exists() && !folder.doomed.exists());
+	folder.run("file save");
+	folder.run("file wait saved");
+	assert!(std::fs::read_to_string(&renamed).unwrap().starts_with('x'));
+	assert!(!folder.doomed.exists(), "the old name came back");
 }
 
 #[test]
@@ -178,6 +262,107 @@ fn shift_delete_confirmed_deletes_the_file() {
 	folder.run("files wait");
 	assert!(!folder.doomed.exists());
 	assert!(folder.kept.exists());
+}
+
+/// The field for a name is see-through in a glass window, so no row's name
+/// may show under it: a renamed row drops its own, and the rows from a new
+/// entry's place on move down until the field closes.
+#[test]
+fn no_name_shows_under_the_name_field() {
+	let mut folder = Folder::open("files-name-field");
+	folder.show(&["a.txt", "b.txt", "zebra.txt"].map(String::from));
+	folder.run("files cursor a.txt");
+	let before = folder.names();
+	assert_eq!(before.len(), 3);
+
+	// `untitled` sorts between `b.txt` and `zebra.txt`.
+	folder.press("cmd+n");
+	let (above, below) = folder.around();
+	assert_eq!((above.len(), below.len()), (2, 1));
+	assert_eq!(folder.names()[..2], before[..2]);
+	folder.press("Escape");
+	assert_eq!(folder.names(), before);
+
+	folder.press("F2");
+	assert_eq!(folder.names(), before[1..]);
+	folder.press("Escape");
+	assert_eq!(folder.names(), before);
+}
+
+/// Files come and go while a name is typed (agents write them): the field
+/// stays with its entry, and only that entry's name is hidden.
+#[test]
+fn the_name_field_follows_its_entry() {
+	let mut folder = Folder::open("files-name-follow");
+	let tree = folder.show(&["b.txt", "c.txt", "d.txt", "zebra.txt"].map(String::from));
+	let write = |name: &str| std::fs::write(tree.join(name), "text").expect("a file");
+	let split = |above: &[&str], below: &[&str]| {
+		let own = |names: &[&str]| names.iter().copied().map(String::from).collect::<Vec<_>>();
+		(own(above), own(below))
+	};
+	folder.run("files cursor c.txt");
+	folder.press("F2");
+	folder.run("type typed");
+	assert_eq!(folder.around(), split(&["b.txt"], &["d.txt", "zebra.txt"]));
+	write("a.txt");
+	folder.until_rows(5);
+	assert_eq!(folder.around(), split(&["a.txt", "b.txt"], &["d.txt", "zebra.txt"]));
+
+	// The renamed file goes away and comes back: what was typed stays, over
+	// no other name.
+	std::fs::remove_file(tree.join("c.txt")).expect("the file");
+	folder.until_rows(4);
+	assert_eq!(folder.around(), split(&["a.txt", "b.txt"], &["d.txt", "zebra.txt"]));
+	write("c.txt");
+	folder.until_rows(5);
+	assert_eq!(folder.around(), split(&["a.txt", "b.txt"], &["d.txt", "zebra.txt"]));
+	folder.press("Enter");
+	assert!(tree.join("typed.txt").exists(), "⏎ renamed the entry");
+	assert!(!tree.join("c.txt").exists());
+
+	// A new entry keeps the place where it will sort.
+	folder.press("cmd+n");
+	let sorted = ["a.txt", "b.txt", "d.txt", "typed.txt"];
+	assert_eq!(folder.around(), split(&sorted, &["zebra.txt"]));
+	std::fs::remove_file(tree.join("a.txt")).expect("the file");
+	folder.until_rows(4);
+	assert_eq!(folder.around(), split(&sorted[1..], &["zebra.txt"]));
+}
+
+/// A new entry that sorts last in a list taller than the pane is named in
+/// view.
+#[test]
+fn a_new_entry_past_the_last_row_scrolls_into_view() {
+	let mut folder = Folder::open("files-name-end");
+	let files: Vec<_> = (10..70).map(|i| format!("f{i}.txt")).collect();
+	folder.show(&files);
+	folder.run("files focus");
+	folder.press("End");
+	folder.run("wait 300");
+	folder.press("cmd+n");
+	folder.run("wait 300");
+	let (above, below) = folder.around();
+	assert_eq!(above.last().map(String::as_str), Some("f69.txt"));
+	assert!(below.is_empty(), "{below:?}");
+	let ui = &mut folder.session.app().ui;
+	let [body] = ui.query_all(".ft-body").expect("a selector")[..] else {
+		panic!("one list");
+	};
+	let body = ui.rect(body).raw();
+	let (top, bottom) = folder.field();
+	assert!(body.y <= top && bottom <= body.y + body.h, "{top}..{bottom} in {body:?}");
+
+	// In Tiles the list runs past its last readable row, into the fade
+	// beside the widget bar. The field must clear it like the last file.
+	folder.press("Escape");
+	folder.run("layout tiles");
+	folder.run("widgets classic");
+	folder.run("files cursor f69.txt");
+	let (_, _, last) = folder.names().pop().expect("last row");
+	folder.press("cmd+n");
+	folder.run("wait 300");
+	let (_, bottom) = folder.field();
+	assert!(bottom <= last + 0.5, "field ends at {bottom}, last file at {last}");
 }
 
 /// ⇧⌘N makes a folder while a row of Files has the focus, though it starts a

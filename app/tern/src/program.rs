@@ -27,7 +27,8 @@ use tern_lens::command::words;
 
 use crate::session::{Pane, dir_name, file::FileGlyph};
 
-/// Longest tidy label (chars) before it ends in `…`.
+/// Longest tidy label (chars) before it ends in `…`; a chat's title has no
+/// limit.
 const TIDY_MAX: usize = 32;
 
 /// Shells: a pane running one of these (or nothing) shows the prompt.
@@ -750,8 +751,14 @@ fn last_component(word: &str) -> String {
 /// Its command line
 /// or title without `user@host:`, paths down to their last component, the
 /// program and its first argument (`nvim notes.md`, `cargo run`,
-/// `Claude Code`); a shell or a bare path names the directory.
+/// `Claude Code`); a shell or a bare path names the directory. A chat's
+/// title is a phrase, not a command line: it stays whole.
 pub fn tidy(pane: &Pane) -> String {
+	if (pane.shows_chat() || pane.omp_asleep())
+		&& let Some(title) = pane.title()
+	{
+		return title.to_owned();
+	}
 	let source = pane
 		.commands
 		.running

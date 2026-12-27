@@ -108,8 +108,17 @@ const CONNECT_TIMEOUT: &str = "ConnectTimeout=10";
 /// an agent's confirmation included.
 const LOGIN_LIMIT: Duration = Duration::from_secs(60);
 
+/// How long `ssh` may take to exit, and then its standard error to close,
+/// once its command said it ended.
+const END_GRACE: Duration = Duration::from_secs(2);
+
 /// How often a waiting login looks at the master and the cancel flag.
 const TICK: Duration = Duration::from_millis(50);
+
+/// The command a login without a control master runs: it does nothing and
+/// succeeds in POSIX shells, `cmd.exe` and PowerShell (Windows has no
+/// `true`).
+const LOGIN_PROBE: &str = "exit 0";
 
 /// How long one probe of the host's UDP port waits for an answer.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -451,9 +460,11 @@ main </dev/null
 /// end of more than 4096 bytes, so reading to it hangs (tern-sdk#373).
 fn bootstrap(len: usize) -> String {
 	format!(
-		"$i = [Console]::OpenStandardInput(); $b = New-Object byte[] {len}; $o = 0; while ($o -lt \
-		 {len}) {{ $r = $i.Read($b, $o, {len} - $o); if ($r -le 0) {{ break }}; $o += $r }}; & \
-		 ([ScriptBlock]::Create((New-Object Text.UTF8Encoding $false).GetString($b, 0, $o)))"
+		"$ProgressPreference = 'SilentlyContinue'; $i = [Console]::OpenStandardInput(); $b = \
+		 New-Object byte[] {len}; $o = 0; while ($o -lt {len}) {{ $r = $i.Read($b, $o, {len} - $o); \
+		 if ($r -le 0) {{ break }}; $o += $r }}; try {{ & ([ScriptBlock]::Create((New-Object \
+		 Text.UTF8Encoding $false).GetString($b, 0, $o))) }} catch {{ \
+		 [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
 	)
 }
 
@@ -607,9 +618,11 @@ Say hasher Get-FileHash
 fn win_receive(len: u64) -> String {
 	format!(
 		r"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $i = [Console]::OpenStandardInput()
-$file = [IO.File]::Create((Join-Path $HOME '.tern-setup.zip'))
+$file = $null
 try {{
+	$file = [IO.File]::Create((Join-Path $HOME '.tern-setup.zip'))
 	$b = New-Object byte[] 65536
 	$left = [long]{len}
 	while ($left -gt 0) {{
@@ -618,8 +631,11 @@ try {{
 		$file.Write($b, 0, $r)
 		$left -= $r
 	}}
+}} catch {{
+	[Console]::Error.WriteLine($_.Exception.Message)
+	exit 1
 }} finally {{
-	$file.Dispose()
+	if ($file) {{ $file.Dispose() }}
 }}
 "
 	)
@@ -716,7 +732,9 @@ try {
 /// [`SERVICE`] for Windows: lets `$key` into
 /// `%USERPROFILE%\.ssh\authorized_keys` (the user service's), starts the
 /// user service with `$tern remote install --user` unless `$start` says it
-/// runs, and reports its host key.
+/// runs, and reports its host key. Its last answer is `@end` and its exit
+/// status: the service may hold the session's pipes, so they need not close
+/// when the script ends.
 const WIN_SERVICE: &str = r#"$dir = Join-Path $env:USERPROFILE '.ssh'
 $keys = Join-Path $dir 'authorized_keys'
 # The same key may be in already with other options or another comment:
@@ -755,7 +773,9 @@ Say started $start
 if ($start -ne 'running') {
 	$ran = Run $tern 'remote install --user' 120
 	if ($ran.Code -ne 0) {
-		Fail "tern remote install --user failed: $(Last "$($ran.Out)`n$($ran.Err)")"
+		Say error "tern remote install --user failed: $(Last "$($ran.Out)`n$($ran.Err)")"
+		Say end 1
+		exit 1
 	}
 	foreach ($line in ("$($ran.Out)`n$($ran.Err)" -split '\r?\n')) {
 		if ($line.StartsWith('WARNING: ')) {
@@ -769,6 +789,7 @@ if ($ran.Code -eq 0) {
 } else {
 	Say hostkey-error (Last $ran.Err)
 }
+Say end 0
 "#;
 
 /// What a setup needs besides the destination.
@@ -942,6 +963,32 @@ impl Shared {
 			if let Some(child) = slot.lock().as_mut() {
 				let _ = child.kill();
 			}
+		}
+	}
+
+	/// Gives the command's `ssh`, whose remote command said it ended, up to
+	/// `wait` to exit, then kills it.
+	fn finish(&self, wait: Duration) {
+		let deadline = Instant::now() + wait;
+		loop {
+			// The lock goes before the sleep: canceling takes it on the UI
+			// thread.
+			let runs = self
+				.command
+				.lock()
+				.as_mut()
+				.is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+			if !runs {
+				return;
+			}
+			if Instant::now() >= deadline {
+				break;
+			}
+			thread::sleep(TICK);
+		}
+		tracing::info!("ssh stays after its command ended; ending it");
+		if let Some(child) = self.command.lock().as_mut() {
+			let _ = child.kill();
 		}
 	}
 
@@ -1429,6 +1476,59 @@ struct HostKey {
 	fingerprint: String,
 }
 
+/// When a remote command is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+	/// Once its output closes.
+	Closed,
+	/// Once it answers `@end` with its exit status, or its output closes:
+	/// what it started may hold the session, and so its output, open.
+	Said,
+}
+
+/// What a command prints on standard error, read on a thread of its own.
+struct Drain {
+	/// What came so far.
+	bytes:  Arc<Mutex<Vec<u8>>>,
+	/// Disconnected once standard error closed.
+	closed: Receiver<()>,
+}
+
+impl Drain {
+	/// Reads `source` until it closes.
+	fn start(mut source: impl Read + Send + 'static) -> Self {
+		let bytes = Arc::new(Mutex::new(Vec::new()));
+		let (open, closed) = flume::bounded(0);
+		let sink = Arc::clone(&bytes);
+		let reader = stencil_thread::Builder::new("tern-setup-stderr", stencil_thread::Qos::User)
+			.spawn(move || {
+				let _open: flume::Sender<()> = open;
+				let mut chunk = [0; 4096];
+				loop {
+					match source.read(&mut chunk) {
+						Ok(0) => break,
+						Ok(len) => sink.lock().extend_from_slice(&chunk[..len]),
+						Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+						Err(_) => break,
+					}
+				}
+			});
+		if let Err(error) = reader {
+			tracing::warn!(%error, "cannot start the setup stderr reader");
+		}
+		Self { bytes, closed }
+	}
+
+	/// All of it once it closed; with `wait`, what came by then.
+	fn text(self, wait: Option<Duration>) -> String {
+		let _ = match wait {
+			Some(wait) => self.closed.recv_timeout(wait).is_ok(),
+			None => self.closed.recv().is_ok(),
+		};
+		String::from_utf8_lossy(&self.bytes.lock()).into_owned()
+	}
+}
+
 /// A remote command's outcome.
 struct Ran {
 	/// How it exited (`ssh`'s own failures exit 255).
@@ -1572,12 +1672,12 @@ impl<'a> Ssh<'a> {
 	}
 
 	/// Logs in: on Unix starts the control master and waits for its socket,
-	/// elsewhere runs `true`.
+	/// elsewhere runs [`LOGIN_PROBE`].
 	fn login(&self) -> Result<(), Halt> {
 		let _span = tracing::debug_span!("remote_setup_login").entered();
 		let step = SetupStep::Login;
 		let Some(control) = &self.control else {
-			let ran = self.run(step, "true", None, &mut |_, _| {})?;
+			let ran = self.run(step, LOGIN_PROBE, None, &mut |_, _| {})?;
 			return ran
 				.status
 				.success()
@@ -1647,15 +1747,33 @@ impl<'a> Ssh<'a> {
 		input: Option<&mut (dyn Read + Send)>,
 		on_pair: &mut dyn FnMut(&str, &str),
 	) -> Result<Ran, Halt> {
-		self.shared.check()?;
+		self.follow(step, self.command(remote), input, on_pair, Ending::Closed)
+	}
+
+	/// `ssh` running `remote` there, through the master when there is one.
+	fn command(&self, remote: &str) -> Command {
 		let mut command = self.ssh();
 		if self.control.is_some() {
 			command.args(["-o", "ControlMaster=no"]);
 		}
-		let mut child = command
+		command
 			.args(["-T", "--"])
 			.arg(&self.destination.target)
-			.arg(remote)
+			.arg(remote);
+		command
+	}
+
+	/// Runs `command`, an `ssh`, as [`Self::run`] does, until `ending`.
+	fn follow(
+		&self,
+		step: SetupStep,
+		mut command: Command,
+		input: Option<&mut (dyn Read + Send)>,
+		on_pair: &mut dyn FnMut(&str, &str),
+		ending: Ending,
+	) -> Result<Ran, Halt> {
+		self.shared.check()?;
+		let mut child = command
 			.stdin(if input.is_some() {
 				Stdio::piped()
 			} else {
@@ -1670,8 +1788,10 @@ impl<'a> Ssh<'a> {
 		if self.shared.canceled() {
 			self.shared.stop();
 		}
+		let errors = stderr.map(Drain::start);
 		let mut pairs = Vec::new();
-		let stderr = thread::scope(|scope| {
+		let mut ended = None;
+		thread::scope(|scope| {
 			if let (Some(mut sink), Some(source)) = (stdin, input) {
 				let fed = stencil_thread::Builder::new("tern-setup-stdin", stencil_thread::Qos::User)
 					.spawn_scoped(scope, move || {
@@ -1680,17 +1800,6 @@ impl<'a> Ssh<'a> {
 				if let Err(error) = fed {
 					tracing::warn!(%error, "cannot start the setup stdin feeder");
 				}
-			}
-			let errors = stencil_thread::Builder::new("tern-setup-stderr", stencil_thread::Qos::User)
-				.spawn_scoped(scope, move || {
-					let mut bytes = Vec::new();
-					if let Some(mut stderr) = stderr {
-						let _ = stderr.read_to_end(&mut bytes);
-					}
-					String::from_utf8_lossy_owned(bytes)
-				});
-			if let Err(error) = &errors {
-				tracing::warn!(%error, "cannot start the setup stderr reader");
 			}
 			if let Some(stdout) = stdout {
 				for line in BufReader::new(stdout).split(b'\n') {
@@ -1703,16 +1812,25 @@ impl<'a> Ssh<'a> {
 						.strip_prefix('@')
 						.and_then(|l| l.split_once('='))
 					{
+						if ending == Ending::Said && key == "end" {
+							ended = value.parse::<i32>().ok();
+							if ended.is_some() {
+								break;
+							}
+							continue;
+						}
 						on_pair(key, value);
 						pairs.push((key.to_owned(), value.to_owned()));
 					}
 				}
 			}
-			errors
-				.ok()
-				.and_then(|errors| errors.join().ok())
-				.unwrap_or_default()
+			if ended.is_some() {
+				self.shared.finish(END_GRACE);
+			}
 		});
+		// The control master, not the `ssh` just ended, may hold standard
+		// error, for as long as the session stays open.
+		let stderr = errors.map_or_else(String::new, |errors| errors.text(ended.map(|_| END_GRACE)));
 		let child = self.shared.command.lock().take();
 		let status = child
 			.map(|mut child| child.wait())
@@ -1725,6 +1843,7 @@ impl<'a> Ssh<'a> {
 			})?;
 		self.shared.check()?;
 		let status = status.ok_or(Halt::Canceled)?;
+		let status = ended.map_or(status, exit_status);
 		tracing::debug!(?step, code = status.code(), "remote command ended");
 		Ok(Ran { status, pairs, stderr })
 	}
@@ -1757,6 +1876,19 @@ impl<'a> Ssh<'a> {
 		let text = ps_text(vars, body);
 		let mut bytes = text.as_bytes();
 		self.run(step, &encoded(&bootstrap(bytes.len())), Some(&mut bytes), on_pair)
+	}
+
+	/// Runs [`WIN_SERVICE`] there with `vars` set, until it says it ended.
+	fn win_service(
+		&self,
+		step: SetupStep,
+		vars: &[(&str, &str)],
+		on_pair: &mut dyn FnMut(&str, &str),
+	) -> Result<Ran, Halt> {
+		let text = ps_text(vars, WIN_SERVICE);
+		let mut bytes = text.as_bytes();
+		let command = self.command(&encoded(&bootstrap(bytes.len())));
+		self.follow(step, command, Some(&mut bytes), on_pair, Ending::Said)
 	}
 
 	/// Runs the install script for `report`'s system with `vars`.
@@ -2011,7 +2143,7 @@ impl<'a> Ssh<'a> {
 			_ => {},
 		};
 		let ran = if report.windows() {
-			self.powershell(step, &vars, WIN_SERVICE, &mut on_pair)?
+			self.win_service(step, &vars, &mut on_pair)?
 		} else {
 			self.script(step, &vars, SERVICE, &mut on_pair)?
 		};
@@ -2330,6 +2462,15 @@ fn download(build: &Build, to: &Path, shared: &Shared) -> Result<(), Halt> {
 	Ok(())
 }
 
+/// The status of a process that exited with `code`.
+fn exit_status(code: i32) -> ExitStatus {
+	#[cfg(windows)]
+	let status = std::os::windows::process::ExitStatusExt::from_raw(code.cast_unsigned());
+	#[cfg(unix)]
+	let status = std::os::unix::process::ExitStatusExt::from_raw((code & 0xff) << 8);
+	status
+}
+
 /// The failure to start `ssh` at `step`.
 fn spawn_failure(step: SetupStep, error: &io::Error) -> Halt {
 	if error.kind() == io::ErrorKind::NotFound {
@@ -2463,7 +2604,9 @@ fn ps_text(vars: &[(&str, &str)], body: &str) -> String {
 /// The command that has Windows PowerShell run `script`, whichever shell
 /// runs the command: `script` encoded (base64 of UTF-16LE), so the
 /// command has no quotes, spaces or characters either shell treats
-/// specially in it.
+/// specially in it. `script` turns `$ProgressPreference` off first: an
+/// encoded command has PowerShell write progress to standard error as XML,
+/// which a failure would show.
 fn encoded(script: &str) -> String {
 	let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
 	format!(
@@ -2769,6 +2912,112 @@ mod tests {
 		assert!(on_windows(Some("Windows_NT"), ""));
 		assert!(!on_windows(Some("Linux"), ""));
 		assert!(!on_windows(None, "sh: 1: uname: not found\n"));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn the_login_probe_succeeds_in_windows_shells() {
+		let system = PathBuf::from(env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
+		for (shell, flag) in
+			[("cmd.exe", "/c"), (r"WindowsPowerShell\v1.0\powershell.exe", "-Command")]
+		{
+			// Without the tools of a Git install on this machine's PATH.
+			let status = Command::new(system.join(shell))
+				.args([flag, LOGIN_PROBE])
+				.env("PATH", &system)
+				.stdin(Stdio::null())
+				.status()
+				.expect("the shell");
+			assert!(status.success(), "{shell}: {status}");
+		}
+	}
+
+	/// What Windows PowerShell prints and exits with, running `script` as
+	/// `ssh` has it, `input` after it.
+	#[cfg(windows)]
+	fn powershell(script: &str, input: &str) -> (String, String, Option<i32>) {
+		let command = encoded(script);
+		let mut words = command.split(' ');
+		let mut child = Command::new(words.next().expect("the program"))
+			.args(words)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()
+			.expect("PowerShell");
+		let mut stdin = child.stdin.take().expect("stdin");
+		stdin.write_all(input.as_bytes()).expect("its input");
+		drop(stdin);
+		let out = child.wait_with_output().expect("its end");
+		let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+		(text(&out.stdout), text(&out.stderr), out.status.code())
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_scripts_say_their_errors_as_text() {
+		for (body, said, printed, code) in [
+			("Say done yes\n", "@done=yes\n", "", 0),
+			("Fail 'no' 3\n", "@error=no\n", "", 3),
+			("throw 'boom'\n", "", "boom\r\n", 1),
+		] {
+			let script = ps_text(&[], body);
+			let ran = powershell(&bootstrap(script.len()), &script);
+			assert_eq!(ran, (said.to_owned(), printed.to_owned(), Some(code)), "{body}");
+		}
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn an_archive_windows_cannot_take_fails_with_its_reason() {
+		let script = win_receive(1);
+		assert!(script.contains("$HOME"));
+		let (_, printed, code) = powershell(&script.replace("$HOME", r"'C:\no such folder'"), "x");
+		assert_eq!(code, Some(1));
+		let last = last_line(&printed).expect("a reason");
+		assert!(last.contains(r"C:\no such folder\.tern-setup.zip"), "{printed}");
+		assert!(!printed.contains("CLIXML"), "{printed}");
+	}
+
+	/// Follows an `ssh` that prints `lines` and exits, leaving a process
+	/// that holds its output and standard error open for 8 s.
+	fn follow(lines: &[&str], ending: Ending) -> (Ran, Duration) {
+		let shell = if cfg!(windows) { "cmd" } else { "sh" };
+		let mut command = Command::new(shell);
+		if cfg!(windows) {
+			let echo = lines.join("& echo ");
+			let script = format!("start /b ping -n 9 127.0.0.1 & echo oops>&2& echo {echo}");
+			command.args(["/d", "/c", &script]);
+		} else {
+			let echo = lines.join("'; echo '");
+			command.args(["-c", &format!("sleep 8 & echo oops >&2; echo '{echo}'")]);
+		}
+		let shared = Shared::default();
+		let destination = Destination::parse("spark").expect("a destination");
+		let ssh = Ssh::new(destination, false, &shared).expect("a folder");
+		let started = Instant::now();
+		let ran = ssh.follow(SetupStep::Service, command, None, &mut |_, _| {}, ending);
+		let Ok(ran) = ran else {
+			panic!("the setup goes on");
+		};
+		(ran, started.elapsed())
+	}
+
+	#[test]
+	fn a_command_that_says_it_ended_is_over_though_its_pipes_stay_open() {
+		let (ran, took) = follow(&["@done=yes", "@end=3"], Ending::Said);
+		assert!(took < Duration::from_secs(6), "{took:?}");
+		assert_eq!(ran.status.code(), Some(3));
+		assert_eq!(ran.get("done"), Some("yes"));
+		assert_eq!(ran.stderr.trim(), "oops");
+	}
+
+	#[test]
+	fn only_a_valid_end_of_a_command_that_says_it_counts() {
+		let (ran, _) = follow(&["@end=3", "@done=yes"], Ending::Closed);
+		assert_eq!((ran.status.code(), ran.get("done")), (Some(0), Some("yes")));
+		let (ran, _) = follow(&["@end=soon", "@done=yes"], Ending::Said);
+		assert_eq!((ran.status.code(), ran.get("done")), (Some(0), Some("yes")));
 	}
 
 	#[cfg(unix)]

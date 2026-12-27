@@ -12,6 +12,10 @@ use std::{
 	time::Duration,
 };
 
+use dispatch2::{
+	_dispatch_source_type_memorypressure, DispatchObject, DispatchQueue, DispatchRetained,
+	DispatchSource, dispatch_source_memorypressure_flags_t,
+};
 use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject, sel};
 use objc2_app_kit::{
 	NSApplication, NSApplicationDidBecomeActiveNotification,
@@ -34,7 +38,7 @@ use objc2_io_kit::{
 use stencil_color::Rgba;
 
 use super::{secure_input, view::StencilView, window};
-use crate::{DVec2, Display, Event, KeepAwake, PowerEvent};
+use crate::{DVec2, Display, Event, KeepAwake, PowerEvent, dispatch::contain};
 
 /// `IOPMAssertionID`.
 type AssertionId = u32;
@@ -74,6 +78,11 @@ thread_local! {
 	static OBSERVER: ManuallyDrop<OnceCell<Retained<SystemObserver>>> =
 		const { ManuallyDrop::new(OnceCell::new()) };
 
+	/// The memory pressure source, installed with the observer and never
+	/// dropped either.
+	static MEMORY: ManuallyDrop<OnceCell<DispatchRetained<DispatchSource>>> =
+		const { ManuallyDrop::new(OnceCell::new()) };
+
 	/// Power assertions held for windows.
 	static AWAKE: RefCell<Vec<Assertion>> = const { RefCell::new(Vec::new()) };
 
@@ -98,31 +107,31 @@ define_class!(
 		#[unsafe(method(stencilWillSleep:))]
 		fn will_sleep(&self, _notification: &NSNotification) {
 			tracing::debug!("system will sleep");
-			broadcast(&Event::Power(PowerEvent::Suspend));
+			self.broadcast(&Event::Power(PowerEvent::Suspend));
 		}
 
 		#[unsafe(method(stencilDidWake:))]
 		fn did_wake(&self, _notification: &NSNotification) {
 			tracing::debug!("system did wake");
-			broadcast(&Event::Power(PowerEvent::Resume));
+			self.broadcast(&Event::Power(PowerEvent::Resume));
 		}
 
 		#[unsafe(method(stencilScreensDidWake:))]
 		fn screens_did_wake(&self, _notification: &NSNotification) {
 			tracing::debug!("displays did wake");
-			broadcast(&Event::Power(PowerEvent::DisplayWake));
+			self.broadcast(&Event::Power(PowerEvent::DisplayWake));
 		}
 
 		#[unsafe(method(stencilScreenLocked:))]
 		fn screen_locked(&self, _notification: &NSNotification) {
 			tracing::debug!("screen locked");
-			broadcast(&Event::Power(PowerEvent::Lock));
+			self.broadcast(&Event::Power(PowerEvent::Lock));
 		}
 
 		#[unsafe(method(stencilScreenUnlocked:))]
 		fn screen_unlocked(&self, _notification: &NSNotification) {
 			tracing::debug!("screen unlocked");
-			broadcast(&Event::Power(PowerEvent::Unlock));
+			self.broadcast(&Event::Power(PowerEvent::Unlock));
 		}
 
 		#[unsafe(method(stencilSystemColorsChanged:))]
@@ -130,14 +139,14 @@ define_class!(
 			let Some(color) = accent_color() else { return };
 			if ACCENT.replace(Some(color)) != Some(color) {
 				tracing::debug!("accent color changed");
-				broadcast(&Event::AccentColor(color));
+				self.broadcast(&Event::AccentColor(color));
 			}
 		}
 
 		#[unsafe(method(stencilScreensChanged:))]
 		fn screens_changed(&self, _notification: &NSNotification) {
 			tracing::debug!("display changed");
-			broadcast(&Event::DisplaysChanged);
+			self.broadcast(&Event::DisplaysChanged);
 		}
 
 		#[unsafe(method(stencilDidBecomeActive:))]
@@ -159,13 +168,29 @@ impl SystemObserver {
 		// SAFETY: `init` is NSObject's designated initializer.
 		unsafe { msg_send![super(this), init] }
 	}
+
+	/// Delivers `event` to every open window, refreshing the shared web
+	/// clock once rather than once per window.
+	fn broadcast(&self, event: &Event) {
+		#[cfg(feature = "webview")]
+		if rebuilds_display_clock(event) {
+			super::wpe::rebuild_display_link(self.mtm());
+		}
+		for view in window::open_views() {
+			view.dispatch(event.clone());
+		}
+	}
 }
 
 /// Starts observing sleep and wake (`NSWorkspace`), screen lock and unlock
 /// (the `com.apple.screenIsLocked`/`screenIsUnlocked` distributed
 /// notifications, delivered even while the app is inactive), system color
-/// changes, screen configuration changes and app activation. Idempotent.
+/// changes, screen configuration changes, app activation and memory
+/// pressure. Idempotent.
 pub fn install(mtm: MainThreadMarker) {
+	MEMORY.with(|cell| {
+		cell.get_or_init(memory_pressure);
+	});
 	OBSERVER.with(|cell| {
 		cell.get_or_init(|| {
 			ACCENT.set(accent_color());
@@ -242,11 +267,43 @@ pub fn install(mtm: MainThreadMarker) {
 	});
 }
 
-/// Delivers `event` to every open window.
-fn broadcast(event: &Event) {
-	for view in window::open_views() {
-		view.dispatch(event.clone());
+/// Wake, unlock and display changes can leave display links bound to a
+/// discarded display object, even if its display ID is unchanged.
+pub(super) fn rebuilds_display_clock(event: &Event) -> bool {
+	matches!(
+		event,
+		Event::Power(PowerEvent::Resume | PowerEvent::DisplayWake | PowerEvent::Unlock)
+			| Event::DisplaysChanged
+	)
+}
+
+/// A started dispatch source that reports the system running short of
+/// memory (warning and critical, not the return to normal) on the main
+/// queue.
+fn memory_pressure() -> DispatchRetained<DispatchSource> {
+	extern "C" fn short(_context: *mut c_void) {
+		contain(|| {
+			tracing::debug!("system is short of memory");
+			for view in window::open_views() {
+				view.dispatch(Event::MemoryPressure);
+			}
+		});
 	}
+	let levels = dispatch_source_memorypressure_flags_t::DISPATCH_MEMORYPRESSURE_WARN.0
+		| dispatch_source_memorypressure_flags_t::DISPATCH_MEMORYPRESSURE_CRITICAL.0;
+	// SAFETY: the type is a constant libdispatch exports; it takes no handle
+	// (0) and these flags as its mask.
+	let source = unsafe {
+		DispatchSource::new(
+			(&raw const _dispatch_source_type_memorypressure).cast_mut(),
+			0,
+			levels as usize,
+			Some(DispatchQueue::main()),
+		)
+	};
+	source.set_event_handler_f(short);
+	source.activate();
+	source
 }
 
 /// Seconds since the last keyboard, mouse or trackpad input in the login
@@ -257,6 +314,12 @@ pub fn idle_seconds() -> f64 {
 		CGEventSourceStateID::CombinedSessionState,
 		CGEventType(!0),
 	)
+}
+
+/// The longest gap between the clicks of a double click (System Settings ›
+/// Mouse › Double-click speed).
+pub fn double_click_time() -> Duration {
+	Duration::from_secs_f64(NSEvent::doubleClickInterval())
 }
 
 /// How long ago the last keyboard, mouse or trackpad input reached the HID

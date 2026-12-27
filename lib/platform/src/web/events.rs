@@ -29,7 +29,7 @@ use crate::{
 
 /// Multi-click limits: AppKit's default double-click interval and a 4 pt
 /// slop.
-const MULTI_CLICK: MultiClick = MultiClick { interval: 0.5, slop: 4.0 };
+pub const MULTI_CLICK: MultiClick = MultiClick { interval: 0.5, slop: 4.0 };
 /// `KeyboardEvent.keyCode` of keys the IME is processing.
 const IME_KEY_CODE: u32 = 229;
 

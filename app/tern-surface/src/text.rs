@@ -569,6 +569,13 @@ fn append_run(ui: &mut Document, parent: NodeId, spans: &[Span], i: usize) -> No
 		ui.set_attr(el, "title", span.t.clone());
 		ui.append_text(el, &cap);
 	} else if classes.contains(&"path") {
+		// Give Markdown's location spans the same isolation as its file chips.
+		if span.href.is_some()
+			&& span.t.contains(':')
+			&& stencil_markdown::location(&span.t).is_some()
+		{
+			ui.add_class(el, "md-loc");
+		}
 		// Dim directory, strong file name, quiet position.
 		let (file, position) = split_line_suffix(&span.t);
 		let cut = file

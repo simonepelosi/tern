@@ -30,7 +30,7 @@ struct MainMeasure {
 }
 
 /// The intermediate results of the algorithm for one flex item.
-struct FlexItem {
+pub(crate) struct FlexItem {
 	/// The item's node.
 	node: NodeId,
 
@@ -171,6 +171,34 @@ struct FlexLine<'a> {
 	cross_size:   f32,
 	/// Its cross offset from `align-content`.
 	offset_cross: f32,
+}
+
+/// Flex lines of a container: stored inline for the common single-line case
+/// (every non-wrapping container and wrapping containers whose items fit on
+/// one line) to avoid a heap allocation per flex container.
+enum FlexLines<'a> {
+	Single([FlexLine<'a>; 1]),
+	Many(Vec<FlexLine<'a>>),
+}
+
+impl<'a> std::ops::Deref for FlexLines<'a> {
+	type Target = [FlexLine<'a>];
+
+	fn deref(&self) -> &[FlexLine<'a>] {
+		match self {
+			Self::Single(one) => one,
+			Self::Many(many) => many,
+		}
+	}
+}
+
+impl<'a> std::ops::DerefMut for FlexLines<'a> {
+	fn deref_mut(&mut self) -> &mut [FlexLine<'a>] {
+		match self {
+			Self::Single(one) => one,
+			Self::Many(many) => many,
+		}
+	}
 }
 
 /// The container's values the algorithm reuses.
@@ -345,11 +373,11 @@ fn compute_preliminary(
 	node: NodeId,
 	input: LayoutInput,
 ) -> LayoutOutput {
-	let LayoutInput { known_dimensions, available_space, run_mode, .. } = input;
+	let run_mode = input.run_mode;
 
 	// Define some general constants we will need for the remainder of the
 	// algorithm.
-	let mut constants = compute_constants(tree, node, input);
+	let constants = compute_constants(tree, node, input);
 
 	let measure_main_only =
 		run_mode == RunMode::ComputeSize && main_axis_is_requested_axis(constants.dir, input.axis);
@@ -368,10 +396,27 @@ fn compute_preliminary(
 
 	// 9. Flex Layout Algorithm
 
+	let mut flex_items = crate::scratch::take(tree, |s| &mut s.flex_items);
+	let output = compute_preliminary_with_items(tree, node, input, constants, &mut flex_items);
+	crate::scratch::give(tree, |s| &mut s.flex_items, flex_items);
+	output
+}
+
+fn compute_preliminary_with_items(
+	tree: &mut impl LayoutTree,
+	node: NodeId,
+	input: LayoutInput,
+	mut constants: AlgoConstants,
+	flex_items: &mut Vec<FlexItem>,
+) -> LayoutOutput {
+	let LayoutInput { known_dimensions, available_space, run_mode, .. } = input;
+	let measure_main_only =
+		run_mode == RunMode::ComputeSize && main_axis_is_requested_axis(constants.dir, input.axis);
+
 	// 9.1. Initial Setup
 
 	// 1. Generate anonymous flex items as described in §4 Flex Items.
-	let mut flex_items = generate_anonymous_flex_items(tree, node, &constants);
+	generate_anonymous_flex_items(tree, node, &constants, flex_items);
 
 	// 9.2. Line Length Determination
 
@@ -379,7 +424,7 @@ fn compute_preliminary(
 	let available_space = determine_available_space(known_dimensions, available_space, &constants);
 
 	// 3. Determine the flex base size and hypothetical main size of each item.
-	determine_flex_base_size(tree, &constants, available_space, &mut flex_items);
+	determine_flex_base_size(tree, &constants, available_space, flex_items);
 
 	// 4. Determine the main size of the flex container
 	// This has already been done as part of compute_constants. The inner size is
@@ -388,7 +433,7 @@ fn compute_preliminary(
 	// 9.3. Main Size Determination
 
 	// 5. Collect flex items into flex lines.
-	let mut flex_lines = collect_flex_lines(&constants, available_space, &mut flex_items);
+	let mut flex_lines = collect_flex_lines(&constants, available_space, flex_items);
 
 	// If container size is undefined, determine the container's main size
 	// and then re-resolve gaps based on newly determined size
@@ -440,14 +485,14 @@ fn compute_preliminary(
 
 	// 6. Resolve the flexible lengths of all the flex items to find their used
 	//    main size.
-	for line in &mut flex_lines {
+	for line in &mut *flex_lines {
 		resolve_flexible_lengths(line, &constants);
 	}
 
 	// 9.4. Cross Size Determination
 
 	// 7. Determine the hypothetical cross size of each item.
-	for line in &mut flex_lines {
+	for line in &mut *flex_lines {
 		determine_hypothetical_cross_size(tree, line, &constants, known_dimensions, available_space);
 	}
 
@@ -544,8 +589,10 @@ fn compute_preliminary(
 		Baselines::from_first(first_vertical_baseline),
 	);
 
-	let candidates = collect_absolute_candidates(tree, node, &constants);
+	let mut candidates = crate::scratch::take(tree, |s| &mut s.abs_candidates);
+	collect_absolute_candidates(tree, node, &constants, &mut candidates);
 	absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
+	crate::scratch::give(tree, |s| &mut s.abs_candidates, candidates);
 	output
 }
 
@@ -714,7 +761,8 @@ fn generate_anonymous_flex_items(
 	tree: &impl LayoutTree,
 	node: NodeId,
 	constants: &AlgoConstants,
-) -> Vec<FlexItem> {
+	flex_items: &mut Vec<FlexItem>,
+) {
 	// Percentage sizes of items resolve against the container's inner size, but
 	// only if that size is definite. A known main size which is derived from
 	// the container's own content is treated as indefinite here.
@@ -726,7 +774,8 @@ fn generate_anonymous_flex_items(
 	let calc = |c, basis| tree.calc(c, basis);
 
 	let children = tree.children(node);
-	let mut flex_items = Vec::new();
+	flex_items.clear();
+	let mut reserved = false;
 	for &child in children {
 		let child_style = tree.flow_style(child);
 		if child_style.position == Position::Absolute || child_style.display == Display::None {
@@ -746,8 +795,9 @@ fn generate_anonymous_flex_items(
 		let inset = child_style
 			.inset
 			.zip_size(constants.node_inner_size, |p, s| p.maybe_resolve(s, calc));
-		if flex_items.capacity() == 0 {
-			flex_items = Vec::with_capacity(children.len());
+		if !reserved {
+			flex_items.reserve(children.len());
+			reserved = true;
 		}
 		flex_items.push(FlexItem {
 			node: child,
@@ -798,7 +848,6 @@ fn generate_anonymous_flex_items(
 			offset_cross: 0.0,
 		});
 	}
-	flex_items
 }
 
 /// Determine the available main and cross space for the flex items.
@@ -1129,14 +1178,18 @@ fn collect_flex_lines<'a>(
 	constants: &AlgoConstants,
 	available_space: Size<AvailableSpace>,
 	flex_items: &'a mut [FlexItem],
-) -> Vec<FlexLine<'a>> {
+) -> FlexLines<'a> {
 	// Wrapping into multiple lines requires a definite main size. If the
 	// container's known main size is derived from its own content (and is
 	// thus indefinite) then all items are collected into a single flex line,
 	// matching how the container was sized under a min/max-content
 	// constraint.
 	if !constants.is_wrap || !constants.known_main_size_is_definite {
-		return vec![FlexLine { items: flex_items, cross_size: 0.0, offset_cross: 0.0 }];
+		return FlexLines::Single([FlexLine {
+			items:        flex_items,
+			cross_size:   0.0,
+			offset_cross: 0.0,
+		}]);
 	}
 	let main_axis_available_space = match constants.max_size.main(constants.dir) {
 		Some(max_size) => AvailableSpace::Definite({
@@ -1172,13 +1225,22 @@ fn collect_flex_lines<'a>(
 		// If we're sizing under a max-content constraint then the flex items will
 		// never wrap (at least for now - future extensions to the CSS spec may
 		// add provisions for forced wrap points)
-		AvailableSpace::MaxContent => {
-			vec![FlexLine { items: flex_items, cross_size: 0.0, offset_cross: 0.0 }]
-		},
+		AvailableSpace::MaxContent => FlexLines::Single([FlexLine {
+			items:        flex_items,
+			cross_size:   0.0,
+			offset_cross: 0.0,
+		}]),
 		// If flex-wrap is Wrap and we're sizing under a min-content constraint,
 		// then we take every possible wrapping opportunity and place each item in
 		// it's own line
 		AvailableSpace::MinContent => {
+			if flex_items.len() == 1 {
+				return FlexLines::Single([FlexLine {
+					items:        flex_items,
+					cross_size:   0.0,
+					offset_cross: 0.0,
+				}]);
+			}
 			let mut lines = Vec::with_capacity(flex_items.len());
 			let mut items = flex_items;
 			while !items.is_empty() {
@@ -1186,18 +1248,16 @@ fn collect_flex_lines<'a>(
 				lines.push(FlexLine { items: line_items, cross_size: 0.0, offset_cross: 0.0 });
 				items = rest;
 			}
-			lines
+			FlexLines::Many(lines)
 		},
 		AvailableSpace::Definite(main_axis_available_space) => {
-			let mut lines = Vec::with_capacity(1);
-			let mut flex_items = flex_items;
+			if flex_items.is_empty() {
+				return FlexLines::Many(Vec::new());
+			}
 			let main_axis_gap = constants.gap.main(constants.dir);
-
-			while !flex_items.is_empty() {
-				// Find index of the first item in the next line
-				// (or the last item if all remaining items are in the current line)
+			let find_break = |items: &[FlexItem]| {
 				let mut line_length = 0.0;
-				let index = flex_items
+				items
 					.iter()
 					.enumerate()
 					.find(|&(idx, child)| {
@@ -1216,13 +1276,28 @@ fn collect_flex_lines<'a>(
 						// item below the line it measured.
 						line_length > main_axis_available_space + 1.0 / 64.0 && idx != 0
 					})
-					.map_or(flex_items.len(), |(idx, _)| idx);
+					.map_or(items.len(), |(idx, _)| idx)
+			};
 
+			let first = find_break(flex_items);
+			if first == flex_items.len() {
+				return FlexLines::Single([FlexLine {
+					items:        flex_items,
+					cross_size:   0.0,
+					offset_cross: 0.0,
+				}]);
+			}
+
+			let mut lines = Vec::with_capacity(2);
+			let (items, mut flex_items) = flex_items.split_at_mut(first);
+			lines.push(FlexLine { items, cross_size: 0.0, offset_cross: 0.0 });
+			while !flex_items.is_empty() {
+				let index = find_break(flex_items);
 				let (items, rest) = flex_items.split_at_mut(index);
 				lines.push(FlexLine { items, cross_size: 0.0, offset_cross: 0.0 });
 				flex_items = rest;
 			}
-			lines
+			FlexLines::Many(lines)
 		},
 	}
 }
@@ -2623,7 +2698,9 @@ fn collect_absolute_candidates(
 	tree: &impl LayoutTree,
 	node: NodeId,
 	constants: &AlgoConstants,
-) -> Vec<Candidate> {
+	candidates: &mut Vec<Candidate>,
+) {
+	candidates.clear();
 	let dir = constants.dir;
 	let container_size = constants.container_size;
 	let content_box_inset = constants.content_box_inset;
@@ -2676,7 +2753,6 @@ fn collect_absolute_candidates(
 	};
 	let main = StaticPosition { area: main_area, edge: main_edge };
 
-	let mut candidates = Vec::new();
 	for &child in tree.children(node) {
 		let child_style = tree.flow_style(child);
 		if child_style.display == Display::None || child_style.position != Position::Absolute {
@@ -2707,7 +2783,6 @@ fn collect_absolute_candidates(
 		};
 		candidates.push(Candidate { node: child, static_position, area, origin: area.offset });
 	}
-	candidates
 }
 
 /// Sums an axis' gaps between `num_items` items or lines.

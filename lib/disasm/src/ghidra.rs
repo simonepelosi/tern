@@ -956,7 +956,7 @@ fn ensure_managed_natives(
 		},
 		Ok(out) => {
 			let stderr = String::from_utf8_lossy(&out.stderr);
-			let tail = &stderr[stderr.len().saturating_sub(1000)..];
+			let tail = native_build_stderr_tail(&stderr);
 			warn!(
 				exit_code = ?out.status.code(),
 				stderr = %tail,
@@ -967,6 +967,11 @@ fn ensure_managed_natives(
 			warn!(error = %e, "could not invoke gradlew for Ghidra natives build");
 		},
 	}
+}
+
+fn native_build_stderr_tail(stderr: &str) -> &str {
+	let start = stderr.ceil_char_boundary(stderr.len().saturating_sub(1_000));
+	&stderr[start..]
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,6 +1234,17 @@ fn ensure_pyghidra_venv(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn native_build_stderr_tail_keeps_whole_characters_within_cap() {
+		assert_eq!(native_build_stderr_tail("échec"), "échec");
+
+		let aligned_tail = format!("é{}", "x".repeat(998));
+		assert_eq!(native_build_stderr_tail(&format!("prefix{aligned_tail}")), aligned_tail);
+
+		let unaligned_tail = "x".repeat(999);
+		assert_eq!(native_build_stderr_tail(&format!("é{unaligned_tail}")), unaligned_tail);
+	}
 
 	#[test]
 	fn parses_ghidra_12_plus_versions() {

@@ -302,7 +302,8 @@ impl Layout {
 			None => name_start(&row.line.text[..row.end], w.get(i)?.0, self.tree)?,
 		};
 		row.exact = false;
-		let mut end = w.iter().position(|x| x.0 >= row.at)?;
+		// A name given by the rows around may start inside this row's columns.
+		let mut end = w.iter().position(|x| x.0 >= row.at).filter(|&e| e >= i)?;
 		let last = cols
 			.iter()
 			.rposition(|c| matches!(c, Col::Time | Col::Fields))?;

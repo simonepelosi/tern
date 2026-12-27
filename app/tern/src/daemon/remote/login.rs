@@ -18,11 +18,12 @@
 //! 5. connects there if the daemon runs — and has one of an older packaged
 //!    build become this one in place, every program running on
 //!    ([`upgrade_outdated`]: after `tern remote update` restarted the service,
-//!    each user's daemon follows as their first window reconnects) — else
-//!    starts `tern daemon` as the user — new session, `setlogin` (macOS), the
-//!    user's groups ([`groups`]), gid, uid, home, the login environment, no
-//!    descriptor but its standard three ([`close_inherited`]) — and waits for
-//!    it;
+//!    each user's daemon follows as their first window reconnects) — else,
+//!    unless the user stopped their sessions at the machine (the client hears
+//!    so: [`session_daemon`]), starts `tern daemon` as the user — new session,
+//!    `setlogin` (macOS), the user's groups ([`groups`]), gid, uid, home, the
+//!    login environment, no descriptor but its standard three
+//!    ([`close_inherited`]) — and waits for it;
 //! 6. prints `ready SOCKET` (or `error MESSAGE`) and waits for end of input,
 //!    then marks the `utmpx` record dead and closes the PAM session.
 //!
@@ -34,7 +35,7 @@ use std::{
 	io::{self, BufRead as _, Write as _},
 	os::unix::{fs::MetadataExt as _, net::UnixStream, process::CommandExt as _},
 	path::Path,
-	process::{Command, ExitCode, Stdio},
+	process::{Child, Command, ExitCode, Stdio},
 	time::{Duration, Instant},
 };
 
@@ -212,14 +213,14 @@ fn outdated(welcome: &Welcome, commit: &str) -> bool {
 		&& welcome.version <= wire::VERSION
 }
 
-/// Starts `tern daemon --socket SOCKET` as `account`: a new session, its
+/// Starts `tern daemon --remote-login` as `account`: a new session, its
 /// login name (macOS), its groups, gid and uid, its home, exactly `env`.
 fn start_daemon_as(
 	account: &Account,
 	groups: Vec<libc::gid_t>,
 	env: &[(String, String)],
 	socket: &Path,
-) -> io::Result<()> {
+) -> io::Result<Child> {
 	let exe = std::env::current_exe()?;
 	let name = CString::new(account.name.as_str()).map_err(|_| {
 		io::Error::other(stencil_i18n::tr!("daemon.remote_login.nul_user_name",).into_owned())
@@ -227,8 +228,7 @@ fn start_daemon_as(
 	let (uid, gid) = (account.uid, account.gid);
 	let mut command = Command::new(exe);
 	command
-		.arg("daemon")
-		.arg("--socket")
+		.args(["daemon", "--remote-login", "--socket"])
 		.arg(socket)
 		.env_clear()
 		.envs(env.iter().map(|(k, v)| (k, v)))
@@ -268,7 +268,7 @@ fn start_daemon_as(
 	}
 	command
 		.spawn()
-		.map(|child| {
+		.inspect(|child| {
 			tracing::debug!(program = "tern", pid = child.id(), "login daemon process spawned");
 		})
 		.inspect_err(|error| {
@@ -402,6 +402,46 @@ fn parse(args: &[String]) -> Result<Args, String> {
 	})
 }
 
+/// Attach to a running daemon even during a stop. Otherwise the child
+/// checks for stopped sessions after dropping root, before it serves.
+///
+/// # Errors
+/// What the client hears: that its sessions were stopped, or that the
+/// daemon did not start.
+fn session_daemon(
+	account: &Account,
+	groups: Vec<libc::gid_t>,
+	env: &[(String, String)],
+	socket: &Path,
+) -> Result<(), String> {
+	if let Ok(daemon) = connect_owned(socket, account.uid) {
+		upgrade_outdated(daemon);
+		return Ok(());
+	}
+	let mut child = start_daemon_as(account, groups, env, socket).map_err(|error| {
+		stencil_i18n::tr!(
+			"daemon.remote_login.start_session",
+			error = stencil_i18n::Arg::display(&error),
+		)
+	})?;
+	let deadline = Instant::now() + STARTUP;
+	while connect_owned(socket, account.uid).is_err() {
+		if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+			if status.code() == Some(i32::from(crate::daemon::HELD_EXIT)) {
+				return Err(crate::daemon::held_message(&crate::daemon::identity::hostname()));
+			}
+			if !status.success() {
+				return Err(format!("the session daemon did not start: {status}"));
+			}
+		}
+		if Instant::now() >= deadline {
+			return Err(String::from("the session daemon did not start"));
+		}
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	Ok(())
+}
+
 /// `tern remote login …` (run by the system service as root, one per
 /// connection; see the [module docs](self)).
 pub(super) fn main(args: &[String]) -> ExitCode {
@@ -451,22 +491,8 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	let Some(socket) = crate::daemon::socket_path_in(Env::new(&lookup)) else {
 		return fail("no directory for the user's daemon socket");
 	};
-	if let Ok(daemon) = connect_owned(&socket, account.uid) {
-		upgrade_outdated(daemon);
-	} else {
-		if let Err(error) = start_daemon_as(&account, groups, &env, &socket) {
-			return fail(&stencil_i18n::tr!(
-				"daemon.remote_login.start_session",
-				error = stencil_i18n::Arg::display(&error),
-			));
-		}
-		let deadline = Instant::now() + STARTUP;
-		while connect_owned(&socket, account.uid).is_err() {
-			if Instant::now() >= deadline {
-				return fail("the session daemon did not start");
-			}
-			std::thread::sleep(Duration::from_millis(20));
-		}
+	if let Err(why) = session_daemon(&account, groups, &env, &socket) {
+		return fail(&why);
 	}
 	stencil_trace::outln!("ready {}", socket.display());
 	let _ = io::stdout().flush();
@@ -486,7 +512,12 @@ mod tests {
 	use std::path::PathBuf;
 
 	use super::*;
-	use crate::daemon::identity::{Hop, Method};
+	use crate::daemon::{
+		SOCKET_ENV,
+		identity::{Hop, Method},
+		state,
+		wire::{Reply, Request},
+	};
 
 	/// A made-up account.
 	fn account() -> Account {
@@ -626,5 +657,62 @@ mod tests {
 		assert!(connect_owned(&path, me).is_ok());
 		let other = connect_owned(&path, me + 1).expect_err("someone else's");
 		assert_eq!(other.kind(), io::ErrorKind::PermissionDenied);
+	}
+
+	#[test]
+	fn a_login_cannot_report_a_marker_only_the_helper_can_see() {
+		let home = tempfile::tempdir().expect("tmp");
+		let config = home.path().join("config");
+		std::os::unix::fs::symlink(home.path(), &config).expect("link");
+		state::hold(&home.path().join("held")).expect("writes");
+		let other =
+			Account { uid: stencil_os::user::uid() + 1, home: home.path().into(), ..account() };
+		let socket = home.path().join("tern/daemon.sock");
+		let env = [
+			(String::from("XDG_RUNTIME_DIR"), home.path().display().to_string()),
+			(String::from(crate::settings::CONFIG_DIR_ENV), config.display().to_string()),
+		];
+		let why = session_daemon(&other, Vec::new(), &env, &socket).expect_err("cannot log in");
+		assert_ne!(why, crate::daemon::held_message(&crate::daemon::identity::hostname()));
+	}
+
+	/// A stop holds once its daemon is gone: until then a login attaches,
+	/// and the daemon tells it to quit.
+	#[test]
+	fn a_daemon_that_still_runs_is_attached_though_its_sessions_are_held() {
+		let home = tempfile::tempdir().expect("tmp");
+		let socket = home.path().join("d.sock");
+		let env = [(String::from(SOCKET_ENV), socket.display().to_string())];
+		state::hold(&home.path().join("d.sock.held")).expect("writes");
+		let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+		let peer = stencil_thread::Builder::new("test-login", stencil_thread::Qos::User)
+			.spawn(move || {
+				let (mut stream, _) = listener.accept().expect("attached");
+				if crate::commit().is_none() {
+					return;
+				}
+				let hello = wire::read_frame(&mut stream).expect("hello");
+				assert!(matches!(
+					Request::decode(hello.into()),
+					Ok(Request::Hello { kind: ClientKind::Window, window, .. }) if window == UPGRADE_KEY
+				));
+				let welcome = Reply::Welcome {
+					ids:      1 << 20,
+					layout:   None,
+					panes:    0,
+					identity: Identity::local(),
+					conn:     1,
+					build:    None,
+					version:  wire::VERSION,
+					plugins:  None,
+					window:   Some(UPGRADE_KEY.to_owned()),
+					room:     None,
+				};
+				wire::write_frame(&mut stream, &welcome.frame().expect("encodes")).expect("welcomes");
+			})
+			.expect("spawn");
+		let me = Account { uid: stencil_os::user::uid(), ..account() };
+		assert_eq!(session_daemon(&me, Vec::new(), &env, &socket), Ok(()));
+		peer.join().expect("accepted");
 	}
 }

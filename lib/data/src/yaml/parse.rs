@@ -9,10 +9,7 @@ use super::scalar::{self, flow_ind, ws};
 /// list counts one): no node sits deeper in the tree. A collection past it
 /// is skipped with an error, so the descent stays off the stack's end.
 pub(super) use crate::binary::MAX_DEPTH;
-use crate::{Comment, Comments, Format, Key, Node, NodeId, SyntaxError, Tree, Value};
-
-/// The error a collection past [`MAX_DEPTH`] gets.
-const TOO_DEEP: &str = "collections nest too deep";
+use crate::{Comment, Comments, Format, Key, Node, NodeId, SyntaxError, TOO_DEEP, Tree, Value};
 
 /// How a value is written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

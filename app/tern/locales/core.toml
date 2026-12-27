@@ -45084,7 +45084,7 @@ tr = "{count, plural, =1 {# eşleşme değiştirildi} other {# eşleşme değiş
 uk = "Замінено {count, plural, one {# збіг} few {# збіги} many {# збігів} other {# збігу}}, невдало: {failed}"
 ur = "{count, plural, =1 {# مماثلت} other {# مماثلتیں}} بدلی گئیں، {failed} ناکام"
 vi = "Đã thay thế {count, plural, other {# kết quả}}, {failed} thất bại"
-zh-Hans = "已替换 {count, plural, other {# 处匹配项}}，{failed} 处失败"
+zh-Hans = "已替换 {count, plural, other {# 处匹配项}}，出现 {failed} 个错误"
 zh-Hant = "已取代 {count, plural, other {# 個相符項目}}，{failed} 個失敗"
 
 [core.search.search_in]

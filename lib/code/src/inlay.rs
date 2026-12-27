@@ -131,10 +131,12 @@ pub struct InlayHints {
 
 impl InlayHints {
 	/// Replaces the hint list (sorted by byte offset; positions clamped to
-	/// `len`).
+	/// `len`, tooltips whose range does not fit their label dropped).
 	pub fn set(&mut self, mut list: Vec<InlayHint>, len: usize) {
 		for h in &mut list {
 			h.byte = h.byte.min(len);
+			h.tooltips
+				.retain(|t| h.label.get(t.range.clone()).is_some());
 		}
 		list.retain(|h| !h.label.is_empty());
 		list.sort_by_key(|h| h.byte);
@@ -205,6 +207,24 @@ mod tests {
 		let cs = ChangeSet::insert(20, 0, "  ");
 		hints.map(&cs);
 		assert_eq!(hints.list[0].byte, 7);
+	}
+
+	#[test]
+	fn tooltips_that_do_not_fit_their_label_are_dropped() {
+		let tooltip = |range| InlayTooltip { range, markdown: "doc".into() };
+		let mut hints = InlayHints::default();
+		hints.set(
+			vec![InlayHint {
+				byte:          0,
+				label:         ": →".into(),
+				kind:          InlayKind::Type,
+				padding_left:  false,
+				padding_right: false,
+				tooltips:      vec![tooltip(3..5), tooltip(2..9), tooltip(2..5)],
+			}],
+			0,
+		);
+		assert_eq!(hints.list[0].tooltips, [tooltip(2..5)]);
 	}
 
 	#[test]

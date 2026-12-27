@@ -474,7 +474,11 @@ fn command_flood_is_bounded_and_yields_to_timers_and_lifecycle() {
 	app.session
 		.plugin
 		.events
-		.extend((0..3 * EVENT_LIMIT).map(|n| Event::CommandStarted { pane: 1, line: n.to_string() }));
+		.extend((0..3 * EVENT_LIMIT).map(|n| Event::CommandStarted {
+			pane: 1,
+			line: n.to_string(),
+			cwd:  None,
+		}));
 	app.session
 		.plugin
 		.events
@@ -1206,6 +1210,189 @@ fn ui_entry_styles_install_with_the_package_sheet() {
 	assert!(sheet.rules > 0, "the scoped rule parses");
 }
 
+/// The headless window's frame clock and tick, one frame at a time.
+struct HeadlessFrames(f64);
+
+impl HeadlessFrames {
+	const fn new() -> Self {
+		Self(0.0)
+	}
+
+	fn frame(&mut self, app: &mut Tern) {
+		self.0 += 16.0;
+		let _ = stencil_window::Doc::tick(app, self.0);
+		stencil_window::update(app, self.0);
+	}
+}
+
+/// Run a layout change in a command or its timer. After startup only
+/// the window's own scheduled work can deliver the resulting events.
+fn idle_layout_events(action: &str, timer: bool) -> Vec<String> {
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		&format!(
+			r#"
+			local tern = require("tern")
+			heard = {{}}
+			local a, b
+			tern.on("focus", function(ev)
+				if a then table.insert(heard, if ev.pane == a then "A" else "B") end
+			end)
+			tern.on("pane_closed", function(ev)
+				if ev.pane == b then table.insert(heard, "closed B") end
+			end)
+			local function change(cx)
+				a = cx.session:focused()
+				for _, p in cx.session:panes() do
+					if p.pane ~= a then b = p.pane end
+				end
+				{action}
+				ran = true
+			end
+			tern.command({{id = "go", title = "Go", run = function(cx)
+				if {timer} then tern.timer(0, change) else change(cx) end
+			end}})
+		"#
+		),
+	);
+	let mut app = event_app(vec![probe]);
+	app.session.split(crate::layout::Axis::Row);
+	app.poll();
+	let mut frames = HeadlessFrames::new();
+	for _ in 0..3 {
+		frames.frame(&mut app);
+	}
+	assert!(run_action(&mut app, "plugin.probe.go"));
+	for _ in 0..5 {
+		frames.frame(&mut app);
+	}
+	let plugin = &app.plugins.registry.plugins[0];
+	assert!(plugin.vm.lua().globals().get::<bool>("ran").unwrap());
+	assert!(app.wakes.plugin_wake.is_none(), "the window should be idle again");
+	heard(plugin)
+}
+
+#[test]
+fn a_timer_focusing_another_pane_wakes_its_listener() {
+	assert_eq!(idle_layout_events("cx.layout:focus(b)", true), ["B"]);
+}
+
+#[test]
+fn a_timer_returning_focus_hears_both_changes() {
+	assert_eq!(idle_layout_events("cx.layout:focus(b); cx.layout:focus(a)", true), ["B", "A"]);
+}
+
+#[test]
+fn a_timer_closing_another_pane_wakes_its_listener() {
+	assert_eq!(idle_layout_events("cx.layout:close(b)", true), ["closed B"]);
+}
+
+#[test]
+fn a_command_returning_focus_hears_both_changes() {
+	assert_eq!(idle_layout_events("cx.layout:focus(b); cx.layout:focus(a)", false), ["B", "A"]);
+}
+
+/// A Carly watch refocuses a pane after the poll drained the session queue.
+/// With no window plugin listening, the resulting focus must schedule its
+/// own delivery, and the window must settle once the queue is drained.
+#[test]
+fn a_carly_watch_focus_wakes_delivery_without_window_plugins() {
+	use serde_json::json;
+	use tern_carly::schedule::By;
+
+	let mut app = event_app(Vec::new());
+	let first = app.session.focus_id().expect("the first pane");
+	app.session.split(crate::layout::Axis::Row);
+	let second = app.session.focus_id().expect("the second pane");
+	app.poll();
+	let check = format!(
+		r#"return function(ev, cx)
+			if ev.ev == "focus" and ev.pane == {} then
+				cx.layout:focus({})
+			end
+		end"#,
+		lua_id(first),
+		lua_id(second),
+	);
+	crate::view::carly::tasks::add(
+		&mut app,
+		json!({"title": "Refocus", "on": "focus", "check": check}),
+		By::User,
+	)
+	.expect("the refocus watch");
+	crate::view::carly::tasks::add(
+		&mut app,
+		json!({
+			"title": "Heard the second focus",
+			"on": "focus",
+			"pane": lua_id(second),
+			"check": format!(
+				"return function(ev) if ev.pane == {} then return 'heard ' .. ev.pane end end",
+				lua_id(second),
+			),
+		}),
+		By::User,
+	)
+	.expect("the focus listener");
+	let heard = |app: &Tern| {
+		crate::view::carly::tasks::rows(app)
+			.into_iter()
+			.find(|row| row.title == "Heard the second focus")
+			.expect("the listener row")
+			.runs
+			.iter()
+			.filter(|run| run.contains(&format!("heard {}", lua_id(second))))
+			.count()
+	};
+	app.session.focus(first);
+	let due = poll(&mut app).expect("a follow-up poll for the watch's focus");
+	app.wake_for_plugins(due);
+	assert!(
+		app.session.plugin.events.iter().any(|event| {
+			matches!(event, crate::plugins::Event::Focus { pane, .. } if *pane == second)
+		}),
+		"the callback's focus is waiting after the drain"
+	);
+	assert_eq!(heard(&app), 0, "the listener has not heard the waiting focus");
+	let mut frames = HeadlessFrames::new();
+	for _ in 0..5 {
+		frames.frame(&mut app);
+	}
+	assert!(
+		!app.session.plugin.events.iter().any(|event| {
+			matches!(event, crate::plugins::Event::Focus { pane, .. } if *pane == second)
+		}),
+		"the callback's focus was delivered"
+	);
+	assert_eq!(heard(&app), 1, "the listener heard the waiting focus");
+	assert!(app.wakes.plugin_wake.is_none(), "the window is idle again");
+}
+
+/// A pending session event schedules a poll even with no listener, and one
+/// poll drains it without scheduling another.
+#[test]
+fn a_queued_event_drains_and_returns_to_idle_without_listeners() {
+	for live in [false, true] {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.plugins.registry.live = live;
+		let first = app.session.focus_id().expect("the first pane");
+		app.session.split(crate::layout::Axis::Row);
+		let _ = poll(&mut app);
+		app.session.focus(first);
+		assert!(!app.session.plugin.events.is_empty(), "the focus is queued");
+		schedule_poll(&mut app);
+		assert!(app.wakes.plugin_wake.is_some(), "a pending event schedules a poll");
+		let mut frames = HeadlessFrames::new();
+		frames.frame(&mut app);
+		assert!(app.session.plugin.events.is_empty(), "the poll drained the focus (live={live})");
+		assert!(app.wakes.plugin_wake.is_none(), "no listener is left to wake (live={live})");
+		frames.frame(&mut app);
+		assert!(app.wakes.plugin_wake.is_none(), "an idle window stays idle (live={live})");
+	}
+}
+
 /// Zoom on, then off, tells `zoom_changed` each time with the tab; a
 /// toggle that leaves the zoom as it was (a tab of one block) tells
 /// nothing.
@@ -1227,24 +1414,19 @@ fn zoom_changed_tells_each_turn_on_and_off_and_nothing_else() {
 	app.session.split(crate::layout::Axis::Row);
 	let tab = app.session.tab().expect("a tab").id;
 	// An idle window's frame: the plugins hear only what woke delivery.
-	let mut t = 0.0;
-	let mut frame = |app: &mut Tern| {
-		t += 16.0;
-		let _ = stencil_window::Doc::tick(app, t);
-		stencil_window::update(app, t);
-	};
-	frame(&mut app);
+	let mut frames = HeadlessFrames::new();
+	frames.frame(&mut app);
 	app.session.toggle_zoom();
-	frame(&mut app);
+	frames.frame(&mut app);
 	app.session.toggle_zoom();
-	frame(&mut app);
+	frames.frame(&mut app);
 	assert_eq!(heard(&app.plugins.registry.plugins[0]), [
 		format!("{tab} true"),
 		format!("{tab} false")
 	]);
 	app.session.new_tab();
 	app.session.toggle_zoom();
-	frame(&mut app);
+	frames.frame(&mut app);
 	assert_eq!(heard(&app.plugins.registry.plugins[0]).len(), 2, "a lone block never zooms");
 }
 

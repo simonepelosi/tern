@@ -179,6 +179,9 @@ pub fn wait(script: &Script, agent: &str, until: Until, timeout: Duration) -> io
 	// The question was open when last looked: the row asked for after that
 	// shows it, not the one before it.
 	let mut open = false;
+	// After an early read, the budget the regular poll would have had.
+	// Zero means the next sleep runs out the clock.
+	let mut poll_reserve = None;
 	// Every question to the window has a number of its own, so that none
 	// gets the answer to an earlier one, of another `tern` either.
 	let mut asks = u64::from(process::id()) << 32;
@@ -210,7 +213,20 @@ pub fn wait(script: &Script, agent: &str, until: Until, timeout: Duration) -> io
 			_ => open = false,
 		}
 		if !open {
-			std::thread::sleep(WAIT_POLL.min(remaining()));
+			let budget = remaining();
+			let delay = if let Some(reserve) = poll_reserve {
+				// Keep the regular poll, counting time spent on the early read.
+				// Once out of polls, reply rejects a read at the deadline.
+				poll_reserve = Some(Duration::ZERO);
+				budget.saturating_sub(reserve)
+			} else if budget <= WAIT_POLL + WAIT_POLL / 4 {
+				// A full interval would leave little or no time for an answer.
+				poll_reserve = Some(budget.saturating_sub(WAIT_POLL));
+				budget.saturating_sub(budget / 4)
+			} else {
+				WAIT_POLL
+			};
+			std::thread::sleep(delay);
 		}
 		let (found, next, next_facts) = get(&line)?;
 		if found != pane {

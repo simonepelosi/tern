@@ -472,7 +472,8 @@ pub(super) fn session(app: &mut Tern) {
 			crate::plugins::cx::cap::publish,
 		);
 	}
-	// Tool waits depend on PTY, browser and file results as well as agent news.
+	// Tool waits depend on PTY, browser, file and process results as well as
+	// agent news.
 	let carly = super::carly::root(app);
 	after_views(
 		app,
@@ -485,6 +486,7 @@ pub(super) fn session(app: &mut Tern) {
 			Plugins,
 			Caps,
 			Runs,
+			Capability::Procs,
 			#[cfg(native)]
 			Capability::Predictions,
 			#[cfg(native)]

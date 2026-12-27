@@ -590,6 +590,7 @@ fn event_json(event: &Event) -> Value {
 		Event::Appearance { dark } => json!({ "kind": "appearance", "dark": dark }),
 		Event::WindowMoved => json!({ "kind": "window-moved" }),
 		Event::CloseRequested => json!({ "kind": "close-requested" }),
+		Event::QuitRequested => json!({ "kind": "quit-requested" }),
 		Event::Menu(id) => json!({ "kind": "menu", "id": id }),
 		other => json!({ "kind": "other", "debug": debug(other) }),
 	}

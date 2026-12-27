@@ -635,7 +635,7 @@ pub fn set_watching(session: &mut Session, on: bool) {
 }
 
 /// The folder the active tab's root should be: its pin, else the focused
-/// block's directory (an editor block's file's folder) on its host.
+/// block's directory. The flag skips project lookup for an exact root.
 pub fn wanted(session: &Session) -> Option<(HostId, PathBuf, bool)> {
 	let tab = session.tab()?;
 	if let Some(pin) = session.files.pins.get(&tab.id) {
@@ -647,7 +647,16 @@ pub fn wanted(session: &Session) -> Option<(HostId, PathBuf, bool)> {
 		// A note has no folder: keep the last root.
 		return (!file.file.is_note()).then(|| {
 			let host = file.file.host;
-			(host, crate::pathlink::tree_dir(host, file.file.dir()), false)
+			let dir = crate::pathlink::tree_dir(host, file.file.dir());
+			// Keep the expanded tree when a file inside it takes focus.
+			if let Some(root) = session.files.root()
+				&& root.key.host == host
+				&& !root.failed()
+				&& crate::pathlink::below(&dir, &root.key.path).is_some()
+			{
+				return (host, root.key.path.clone(), true);
+			}
+			(host, dir, false)
 		});
 	}
 	if pane.dir.host.is_some() {
@@ -678,10 +687,10 @@ pub fn wanted(session: &Session) -> Option<(HostId, PathBuf, bool)> {
 /// Follows the active tab: resolves the focused block's project (cached,
 /// off the UI thread) or its pin, and shows that root.
 pub fn follow(session: &mut Session) {
-	let Some((host, dir, pinned)) = wanted(session) else {
+	let Some((host, dir, exact)) = wanted(session) else {
 		return;
 	};
-	if pinned {
+	if exact {
 		show_root(session, RootKey { host, path: dir });
 		return;
 	}
@@ -827,9 +836,14 @@ pub fn set_tab(session: &mut Session, tab: FilesTab) {
 	session.files.store.set_tab(tab);
 }
 
-/// Pins (or unpins with `None`) the active tab's root.
+/// Pins (or unpins with `None`) the active tab's root. Without a tab there is
+/// nothing to pin to: the root only shows.
 pub fn pin(session: &mut Session, key: Option<RootKey>) {
 	let Some(tab) = session.tab().map(|t| t.id) else {
+		if let Some(key) = key {
+			show_root(session, key);
+			session.files.generation += 1;
+		}
 		return;
 	};
 	if let Some(key) = key {
@@ -1881,6 +1895,53 @@ pub fn under_root(root: &Root, host: HostId, path: &Path) -> Option<RelPath> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::session::file::{FileRef, Open, Where};
+
+	#[cfg(native)]
+	#[test]
+	fn opening_a_file_keeps_the_tree_that_contains_it() {
+		let dir = tempfile::tempdir().unwrap();
+		let project = dir.path().join("project");
+		let repo = project.join("repo");
+		let other = dir.path().join("project-other");
+		let mut session = Session::new(crate::settings::Settings::default(), dir.path().into(), true);
+		session.set_wake(stencil_thread::Wake::Noop);
+		show_root(&mut session, RootKey { host: LOCAL, path: project.clone() });
+		session.files.root_mut().unwrap().scroll = 120.0;
+		for (root, expected) in [(&repo, &project), (&other, &other)] {
+			let src = root.join("src");
+			session
+				.files
+				.projects
+				.insert((LOCAL, src.clone()), root.clone());
+			let file = FileRef::local(src.join("main.rs"));
+			session.open_file(&Open::new(file, Where::Tab)).unwrap();
+			follow(&mut session);
+			let shown = session.files.root().unwrap();
+			assert_eq!(&shown.key.path, expected);
+			if root == &repo {
+				assert_eq!(shown.scroll, 120.0);
+			}
+		}
+	}
+
+	#[test]
+	fn a_windows_file_keeps_its_tree_only_while_the_folder_is_readable() {
+		let mut session =
+			Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+		let path = PathBuf::from("C:/Work");
+		session
+			.files
+			.roots
+			.push(Root::new(RootKey { host: LOCAL, path: path.clone() }));
+		let file = FileRef::local(r"c:\work\repo\src\main.rs");
+		let dir = file.dir();
+		session.open_file(&Open::new(file, Where::Tab)).unwrap();
+		assert_eq!(wanted(&session), Some((LOCAL, path, true)));
+
+		session.files.root_mut().unwrap().error = Some(String::from("Permission denied"));
+		assert_eq!(wanted(&session), Some((LOCAL, dir, false)));
+	}
 
 	#[cfg(windows)]
 	#[test]

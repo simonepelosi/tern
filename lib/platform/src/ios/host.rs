@@ -637,6 +637,14 @@ impl Host {
 		push::set_keys(keys);
 	}
 
+	/// Replaces the grants whose hosts the app shows itself: while it is in
+	/// front, what they push goes to Notification Center without a banner
+	/// or a sound.
+	#[cfg(feature = "notifications")]
+	pub fn set_watched_grants(&mut self, grants: &[String]) {
+		push::watch(grants);
+	}
+
 	/// Whether Live Activities can show now: the system has them (iOS 17.2
 	/// and later) and the user has them turned on for the app. Asks the
 	/// system each time, since the user may change it while the app runs.

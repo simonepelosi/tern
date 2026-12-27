@@ -137,7 +137,7 @@ impl Text for Rope {
 
 /// `at` moved off the middle of a `\r\n` pair onto the `\r`.
 const fn back_off_crlf(b: &[u8], at: usize) -> usize {
-	if at > 0 && at < b.len() && b[at - 1] == b'\r' && b[at] == b'\n' {
+	if lines::splits_crlf(b, at) {
 		at - 1
 	} else {
 		at

@@ -155,9 +155,9 @@ struct Turn {
 }
 
 impl Turn {
-	/// The reply: the messages' text, a blank line apart.
-	fn text(&self) -> String {
-		reply(self.texts.iter().map(|(_, text)| text.as_str()))
+	/// The assistant messages' texts in order.
+	fn texts(&self) -> impl Iterator<Item = &str> {
+		self.texts.iter().map(|(_, text)| text.as_str())
 	}
 
 	/// Message `id`'s text, made on first use.
@@ -526,7 +526,8 @@ impl Agent {
 		{
 			turn.dirty = false;
 			if turn.origin.is_some_and(Origin::shown) {
-				let text = turn.text();
+				// A streamed dot may still turn out to be tool filler.
+				let text = reply(turn.texts().filter(|text| !history::placeholder(text)));
 				self.events.push(Event::Reply(text));
 			}
 		}
@@ -1062,7 +1063,7 @@ impl Agent {
 
 	/// Tells the window how a turn of `origin` ended.
 	fn settle(&mut self, origin: Origin, turn: Option<Turn>, error: Option<String>) {
-		let text = turn.as_ref().map_or_default(Turn::text);
+		let text = turn.as_ref().map_or_default(|turn| reply(turn.texts()));
 		let counts = match origin {
 			Origin::User | Origin::Voice | Origin::Action => true,
 			Origin::Task(_) => !heartbeat::is_ack(&text),

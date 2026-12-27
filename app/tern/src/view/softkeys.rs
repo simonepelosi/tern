@@ -52,6 +52,8 @@ const TYPING: &str = "input,textarea,[contenteditable],[role=textbox],[role=sear
 /// A pane's surface content over or under its cells: a covering view, a
 /// chat's dock, overlays.
 const SURFACE: &str = ".tv-cover,.tv-dock,.tv-layer";
+/// A pane's scrollbar: a grid's, an editor's (inside its text field).
+const SCROLLBAR: &str = ".tv-bar,.ed-sbar";
 
 /// The pane's input policy. The capture phase reads it on the hit grid,
 /// including for panes other than the focused one.
@@ -63,7 +65,8 @@ struct Press {
 	/// The user's last press landed on what takes typing.
 	engaged: bool,
 	/// The touch press under way: whether typing was engaged before it, and
-	/// where it touched down.
+	/// where it touched down. None for one on a scrollbar, whose drag is no
+	/// scroll that ends it ([`moved`]).
 	was:     Option<(bool, Vec2)>,
 	/// The touch press under way doesn't type, though typing was engaged:
 	/// the field lets go when it ends ([`released`], [`scrolled`]).
@@ -250,15 +253,15 @@ pub fn end_typing(app: &mut Tern, pane: u64) {
 	follow_focus(app);
 }
 
-/// Lets go of what the panes may not keep while [`may_focus`] says no
-/// (`stage::focus_grid`).
+/// Lets go of what the panes may not keep while [`may_focus`] says no, or
+/// while the session shown is empty (`stage::focus_grid`).
 ///
 /// That is a pane's input, so the keyboard goes down, and focus resting in
 /// a pane the session's focus left (a canvas, a board's cards). No pane
-/// takes it from there on a touch client, so its queued focus event would
-/// claim the pane back (`stage::mount_pane`) and the drawer's or the
-/// switcher's choice would not stick. The peeked pane, shown over the
-/// focused one, keeps its own.
+/// takes it from there on a touch client or in an empty session, so its
+/// queued focus event would claim the pane back (`stage::mount_pane`) and
+/// the drawer's, the switcher's or the palette's choice would not stick. The
+/// peeked pane, shown over the focused one, keeps its own.
 pub fn let_go(app: &mut Tern) {
 	let Some(focused) = app.ui.focused() else {
 		return;
@@ -316,7 +319,10 @@ pub fn chat(ui: &Document, tv: NodeId) -> bool {
 /// on what takes it, else disengages: at once when typing wasn't engaged,
 /// else as the press ends ([`released`], [`scrolled`]), the field keeping
 /// focus until then; a mouse or trackpad press (an iPad's pointer) goes back
-/// to the desktop's rules.
+/// to the desktop's rules. A scrollbar engages nothing: a chat's lets go as
+/// the finger lifts, however far it dragged (the keyboard going down resizes
+/// the track, which would move the drag's place in the chat), a terminal's or
+/// an editor's leaves typing as it is, as scrolling their text does.
 fn press(doc: &mut Document, ev: &mut Event) {
 	let mut st = press_state(doc);
 	if !doc.has_class(doc.root(), "tn-touch") || ev.button != PointerButton::Primary {
@@ -328,15 +334,29 @@ fn press(doc: &mut Document, ev: &mut Event) {
 		crate::view::defer(doc, follow_focus);
 		return;
 	}
-	let typing = match doc.input().press_focus() {
+	let scrollbar = doc.closest(ev.target, SCROLLBAR);
+	if scrollbar.is_some() {
+		// The platform raises the keyboard over a focused field on any tap
+		// that clicks; a scrollbar acts on the press and takes no click.
+		doc.deny_click();
+	}
+	let mut typing = match doc.input().press_focus() {
 		// Accessory taps also preserve fields opened by a command, without
 		// a prior touch to engage typing.
 		PressFocus::Preserve => return,
 		PressFocus::Field(_) => true,
 		PressFocus::Normal => types(doc, ev.target),
 	};
+	if let Some(bar) = scrollbar.filter(|_| typing) {
+		if !doc.closest(bar, ".tv").is_some_and(|tv| chat(doc, tv)) {
+			return;
+		}
+		typing = false;
+	}
 	let leaving_field = !typing && field_focused_doc(doc);
-	st.was = Some((st.engaged, Vec2::new(ev.x, ev.y)));
+	st.was = scrollbar
+		.is_none()
+		.then(|| (st.engaged, Vec2::new(ev.x, ev.y)));
 	st.leaving = !typing && (st.engaged || leaving_field);
 	st.engaged |= typing;
 	set_press(doc, st);
@@ -520,7 +540,8 @@ mod tests {
 
 	use stencil_math::Vec2;
 	use stencil_ui::{
-		EventKind, InputEvent, Modifiers, NodeId, Pointer, PointerButton, PointerType, Tag, ui,
+		EditContext, EventKind, HostRequest, InputEvent, Modifiers, NodeId, Pointer, PointerButton,
+		PointerType, Tag, ui,
 	};
 
 	use super::super::{Tern, phone};
@@ -760,5 +781,74 @@ mod tests {
 		app.ui.focus(field);
 		super::resume(&mut app, true);
 		assert!(app.ui.has_class(app.regions.panel, "ph-typing"));
+	}
+
+	/// A finger's tap on the scrollbar of a terminal or an editor types
+	/// nothing with the keyboard down, and isn't reported to the platform
+	/// either: over a field a mouse focused, whose keyboard is down while
+	/// typing is engaged, the report alone would raise it.
+	#[test]
+	fn a_scrollbar_tap_never_asks_the_platform_for_the_keyboard() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(1180.0, 820.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the touch client");
+		let body = app.ui.body();
+		let ui = &mut app.ui;
+		let mut field = NodeId::default();
+		let mut track = NodeId::default();
+		let mut editor = NodeId::default();
+		let mut rail = NodeId::default();
+		ui!(retain ui, body =>
+			<div>
+				<input ref={&mut field} style="position:fixed;left:20px;top:200px;width:200px;height:30px;z-index:999"/>
+				<div class="tv" style="position:fixed;left:20px;top:300px;width:200px;height:100px;z-index:999">
+					<div ref={&mut track} class="tv-bar has"/>
+				</div>
+				<div ref={&mut editor} role="textbox" tabindex="0" style="position:fixed;left:20px;top:450px;width:200px;height:100px;z-index:999">
+					<div ref={&mut rail} class="ed-sbar has" style="position:absolute;display:block;right:0;top:0;width:14px;height:100px"/>
+				</div>
+			</div>
+		);
+		app.ui
+			.set_edit_context(editor, Some(EditContext { multiline: true, read_only: false }));
+		for bar in [track, rail] {
+			app.ui.on(bar, EventKind::PointerDown, |_, ev| ev.prevent());
+		}
+		app.render();
+		app.ui.update(1000.0);
+
+		let press = |app: &mut Tern, node: NodeId, kind: PointerType| {
+			let Vec2 { x, y } = app.ui.rect(node).raw().center();
+			let hit = app.ui.hit_test(x, y);
+			assert_eq!(hit, Some(node), "the press lands on it");
+			let pointer = Pointer { kind, id: 1, pressure: 0.5, primary: true, ..Pointer::MOUSE };
+			let (button, mods) = (PointerButton::Primary, Modifiers::default());
+			for ev in [
+				InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods },
+				InputEvent::PointerUp { x, y, button, pointer, mods },
+			] {
+				app.ui.handle_input(ev);
+				app.drain_deferred();
+			}
+			let mut requests = Vec::new();
+			app.ui.drain_host_requests(&mut requests);
+			requests
+				.iter()
+				.any(|r| matches!(r, HostRequest::Tapped(PointerType::Touch)))
+		};
+
+		for bar in [track, rail] {
+			assert!(!press(&mut app, bar, PointerType::Touch), "no tap for the keyboard");
+			assert!(!super::engaged(&app), "a scrollbar takes no typing");
+		}
+		press(&mut app, field, PointerType::Mouse);
+		assert!(super::engaged(&app), "a mouse keeps the desktop's rules");
+		for bar in [track, rail] {
+			assert!(!press(&mut app, bar, PointerType::Touch), "the keyboard stays down");
+			assert_eq!(app.ui.focused(), Some(field), "the field keeps the keys");
+		}
+		assert!(press(&mut app, field, PointerType::Touch), "a tap on the field raises it");
 	}
 }

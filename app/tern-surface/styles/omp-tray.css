@@ -144,6 +144,15 @@
 			height: 152px;
 		}
 
+		/* "Kill? Press again" for a screen reader (tray.rs `arm_kill`) */
+		.sf-tray-say {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			overflow: hidden;
+			clip-path: inset(50%);
+		}
+
 		/* what omp sends for the closer look: a head (dot, name, meta, elapsed, its actions and a close
 		   button), then an agent's task and its last operations, or a job's widget beside its output */
 		.sf-col[data-role='omp.tray.peek'] {
@@ -237,10 +246,27 @@
 					width: 13px;
 					height: 13px;
 				}
+				/* Kill pressed once: it asks for the second press itself (tray.rs `arm_kill`) */
+				&.kill {
+					color: var(--bad-ink);
+					background: var(--bad-tint);
+					&:hover {
+						color: var(--bad-ink);
+						background: var(--bad-tint-strong);
+					}
+					> :not(.sf-tray-again) {
+						display: none;
+					}
+				}
 			}
 			:is([data-role='omp.tray.time'], [data-role='omp.tray.tools']) + .sf-button {
 				margin-left: 2px;
 			}
+		}
+		/* Kill asks again (tray.rs `arm_kill`): its longer words keep the buttons in reach, the name
+		   gives way */
+		&.asks-kill .sf-row[data-role='omp.tray.peek.head'] > [data-role='omp.tray.name'] {
+			flex-shrink: 1;
 		}
 		[data-role='omp.tray.peek.meta'] {
 			flex: 0 3 auto;

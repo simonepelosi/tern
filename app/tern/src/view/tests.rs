@@ -115,6 +115,34 @@ fn plugin_frame(app: &mut super::Tern, ms: f64) {
 	app.deliver_services();
 }
 
+#[cfg(desktop)]
+#[test]
+fn a_key_command_reports_its_budget_pause_before_it_resumes() {
+	use stencil_ui::{Key, KeyPress, Modifiers};
+
+	let (mut app, _dir) = probe_window(
+		r#"
+		local tern = require("tern")
+		tern.on("budget", function(ev)
+			tern.command({id = ev.state, title = ev.state, run = function() end})
+		end)
+		tern.command({id = "spin", title = "Spin", keys = {"Alt+F9"}, run = function()
+			while true do end
+		end})
+	"#,
+	);
+	plugin_frame(&mut app, 100.0);
+	let mods = Modifiers { alt: true, ..Modifiers::default() };
+	super::keys::keydown_app(&mut app, &KeyPress::new(Key::F(9), mods), mods, 100.0);
+	plugin_frame(&mut app, 116.0);
+	let has = |app: &super::Tern, id: &str| app.plugins.commands().iter().any(|c| c.action == id);
+	assert!(has(&app, "plugin.probe.paused"), "the next frame hears the pause");
+	assert!(!has(&app, "plugin.probe.resumed"));
+	let resume = app.wakes.plugin_wake.expect("a poll for the resumption");
+	plugin_frame(&mut app, 132.0);
+	assert!(resume > 132.0 && app.wakes.plugin_wake == Some(resume), "idle until resumption");
+}
+
 /// Plugin source whose `tick` counts itself as a command and re-arms.
 #[cfg(desktop)]
 const TICKING_WINDOW: &str = r#"

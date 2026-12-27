@@ -55,7 +55,7 @@ use crate::{
 	ClipboardData, DVec2, DragData, DragKinds, DragOps, DropOp, Event as AppEvent, Image, Keymap,
 	linux::{
 		fail,
-		payload::{self, Fetch, Payload, Selection},
+		payload::{self, Fetch, Memo, Payload, Selection},
 		shared::Shared,
 		window::Win,
 	},
@@ -1483,7 +1483,7 @@ fn selection(selection: Atom, own: &RefCell<Option<Owned>>) -> Selection {
 	if let Some(own) = own.borrow().as_ref() {
 		return Selection::Served(Arc::clone(&own.payload));
 	}
-	Selection::Remote(Arc::new(Converted { selection, offered: OnceLock::new() }))
+	Selection::Remote(Arc::new(Memo::new(Converted { selection, offered: OnceLock::new() })))
 }
 
 /// Another client's `selection`, converted through the [`Requestor`] when

@@ -684,14 +684,51 @@ pub fn open_files(app: &mut Tern, paths: &[PathBuf]) {
 
 /// A file the tree renamed or moved (or a directory holding open files):
 /// blocks showing it follow to `to`, keeping their text, dirty state and
-/// view; the hub learns the new path at the next save.
+/// view. Its host's hub is told whether or not this window shows it: other
+/// windows, and unsaved text no window shows, follow there
+/// ([`client::Files::moved`]).
 pub fn moved(app: &mut Tern, from: &FileRef, to: &FileRef) {
+	app.files.client.moved(from, to);
 	if follow(app, from, to) {
 		app.render();
 	}
 }
 
-/// [`moved`] without the render: whether any block followed.
+/// Document `doc`'s hub has its buffer at `to` now: renamed or saved there by
+/// any window. The blocks showing it follow, if this window did not move
+/// them itself; whether anything changed.
+pub(super) fn doc_moved(app: &mut Tern, doc: u64, to: &str) -> bool {
+	let Some(d) = app.files.doc_mut(doc) else {
+		return false;
+	};
+	let gone = matches!(d.bar, Bar::Deleted { .. });
+	if gone {
+		// It was not deleted, it is here.
+		d.bar = Bar::None;
+	}
+	if crate::files::client::same_path(&d.file.path.to_string_lossy(), to) {
+		return gone;
+	}
+	d.file.path = PathBuf::from(to);
+	let file = d.file.clone();
+	let shown: Vec<u64> = app
+		.files
+		.blocks
+		.iter()
+		.filter(|s| s.doc == doc)
+		.map(|s| s.id)
+		.collect();
+	for id in shown {
+		let epoch = app.session.move_file(id, &file);
+		if let (Some(epoch), Some(shown)) = (epoch, app.files.block_mut(id)) {
+			shown.epoch = epoch;
+		}
+	}
+	true
+}
+
+/// Has the blocks showing `from`, or a file below it, show `to`, without the
+/// render or a word to the hub (Save As tells it itself): whether any did.
 pub(super) fn follow(app: &mut Tern, from: &FileRef, to: &FileRef) -> bool {
 	app.files.jumps.follow_rename(from, to);
 	let moved = app.session.file_moved(from, to);
@@ -708,9 +745,7 @@ pub(super) fn follow(app: &mut Tern, from: &FileRef, to: &FileRef) -> bool {
 			doc.file = FileRef { host: to.host, path: to.path.join(rest) };
 		}
 	}
-	// The hub keys buffers by path: rebinding keeps the text (the moved
-	// file's contents are identical) and the edits stay local until a
-	// save writes them at the new path.
+	// Rebinding keeps the text: it is the same buffer at its hub.
 	for id in moved {
 		if let Some(shown) = app.files.block_mut(id)
 			&& let Some(block) = app.session.pane(id).and_then(Pane::file)

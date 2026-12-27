@@ -11,6 +11,20 @@ impl GlyphSource for NoGlyphs {
 	}
 }
 
+/// Keeps the courier busy until the test lets go of the sender (also when an
+/// assertion unwinds, so a failure cannot hang the courier's join).
+#[cfg(native)]
+struct Hold(flume::Receiver<()>);
+
+#[cfg(native)]
+impl Cargo for Hold {
+	type Out = ();
+
+	fn run(self) {
+		let _ = self.0.recv();
+	}
+}
+
 fn fill(scene: &mut Scene, rect: Rect, color: Rgba) {
 	scene.fill(rect, Radii::ZERO, &Paint::Solid(color));
 }
@@ -259,7 +273,14 @@ fn a_rounded_pane_split_around_its_corners_draws_the_same_pixels() {
 	let places = [(1.0, 24.0), (1.5, 24.0), (1.5, 21.7), (2.0, 24.25), (1.25, 24.0)];
 	for (scale, at) in places {
 		let px = (460.0 * scale) as usize;
-		for (clips, antialias) in [(1, true), (2, true), (1, false), (2, false)] {
+		for (clips, antialias, fade) in [
+			(1, true, false),
+			(2, true, false),
+			(1, false, false),
+			(2, false, false),
+			(1, true, true),
+			(2, true, true),
+		] {
 			let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
 			fill(&mut scene, Rect::new(0.0, 0.0, 460.0, 300.0), Rgba::new(0.4, 0.2, 0.1, 1.0));
 			let place = Rect::new(at, at, 400.0, 420.0);
@@ -270,7 +291,21 @@ fn a_rounded_pane_split_around_its_corners_draws_the_same_pixels() {
 				edges.push(outer);
 			}
 			scene.push_clip(place, radii);
+			if fade {
+				// A tilted fade ends the opaque region earlier on one side.
+				let mut layer = Layer::new(place);
+				layer.mask = Some(crate::Mask::Linear {
+					start:     place.origin(),
+					end:       place.origin() + Vec2::new(36.0, 420.0),
+					stops:     vec![(0.81, 1.0), (1.0, 0.0)],
+					repeating: false,
+				});
+				scene.push_layer(layer);
+			}
 			scene.fragment(place, &pane);
+			if fade {
+				scene.pop_layer();
+			}
 			for _ in 0..clips {
 				scene.pop_clip();
 			}
@@ -1149,11 +1184,11 @@ fn a_frame_shown_ahead_ends_before_the_next_render() {
 		.fragments
 		.submit_ahead(&gpu.device, rendered, commands);
 	// As `Renderer::present` leaves a frame it handed the courier whole.
-	renderer.ending = true;
+	renderer.ending = Some(Instant::now());
 	renderer.publish_fragment(&fragment(3, FragmentId::next()));
-	assert!(renderer.ending, "publishing a fragment plans nothing");
+	assert!(renderer.ending.is_some(), "publishing a fragment plans nothing");
 	let ahead = renderer.render_to_image(&gpu, &scene, &mut NoGlyphs, 64, 64, 1.0, Rgba::BLACK);
-	assert!(!renderer.ending, "the side render had the frame end");
+	assert!(renderer.ending.is_none(), "the side render had the frame end");
 	assert!(renderer.fragments.ahead.is_none(), "once the courier was done with it");
 	let here =
 		Renderer::new(&gpu).render_to_image(&gpu, &scene, &mut NoGlyphs, 64, 64, 1.0, Rgba::BLACK);
@@ -1173,18 +1208,6 @@ fn a_frame_shown_ahead_ends_before_the_next_render() {
 #[test]
 fn a_capture_goes_to_the_courier_and_holds_nobody_up() {
 	use crate::renderer::Held;
-
-	/// Keeps the courier busy until the test lets go of the sender (also
-	/// when an assertion unwinds, so a failure cannot hang the courier's
-	/// join).
-	struct Hold(flume::Receiver<()>);
-	impl Cargo for Hold {
-		type Out = ();
-
-		fn run(self) {
-			let _ = self.0.recv();
-		}
-	}
 
 	let gpu = Gpu::new().unwrap();
 	if cfg!(target_os = "linux") && gpu.api() != crate::gpu::Api::Vulkan {
@@ -1229,6 +1252,45 @@ fn a_capture_goes_to_the_courier_and_holds_nobody_up() {
 	for (i, (p, q)) in shown.pixels.iter().zip(&expected.pixels).enumerate() {
 		assert_eq!(p.0, q.0, "pixel {} {}", i % 32, i / 32);
 	}
+}
+
+/// A window that left the screen lets go of its spares without waiting for
+/// the frame the courier still has: it is told when that is done, once, and
+/// at once when nothing is left to wait for.
+#[cfg(native)]
+#[test]
+fn a_busy_courier_tells_when_it_landed_instead_of_blocking() {
+	let gpu = Gpu::new().unwrap();
+	let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	scene.fragment(Rect::new(0.0, 0.0, 40.0, 30.0), &fragment(1, FragmentId::next()));
+	let mut renderer = Renderer::new(&gpu);
+	frame(&mut renderer, &gpu, &Scene::new(stencil_color::Rgba8::TRANSPARENT));
+	assert!(!renderer.when_landed(|| panic!("nothing to wait for")));
+	let (mut rendered, _) =
+		renderer.plan_frame(&gpu, &scene, &mut NoGlyphs, 64, 64, 1.0, Rgba::BLACK);
+	let commands = rendered.take_commands(&gpu.device);
+	// Declared after the renderer: dropped first, before it joins the courier.
+	let (gate, held_up) = flume::bounded::<()>(0);
+	assert!(renderer.fragments.courier.send(Flight::new(Hold(held_up))));
+	renderer
+		.fragments
+		.submit_ahead(&gpu.device, rendered, commands);
+	renderer.ending = Some(Instant::now());
+	let (landed, woken) = flume::unbounded();
+	assert!(renderer.when_landed(move || landed.send(()).unwrap()));
+	assert!(woken.is_empty() && renderer.ending.is_some(), "asking neither ran nor awaited it");
+	drop(gate);
+	woken
+		.recv_timeout(Duration::from_secs(5))
+		.expect("the courier tells once it is done");
+	assert!(!renderer.when_landed(|| panic!("it already landed")));
+	renderer.release_spares(&gpu);
+	assert!(renderer.ending.is_none());
+	assert_eq!(
+		woken.recv_timeout(Duration::from_secs(5)),
+		Err(flume::RecvTimeoutError::Disconnected),
+		"told once"
+	);
 }
 
 /// A flight's cargo runs once, whoever gets to it: taken back by the
@@ -1340,6 +1402,101 @@ fn band_blur() -> crate::FilterKind {
 		passes: 2,
 		spatial: Some(crate::Spatial { area: Some(area), ..crate::Spatial::default() }),
 	})
+}
+
+/// The direct copy ends at the blur band even when the mask is still
+/// opaque there. A translucent stripe across the seam exposes gaps and overlap.
+#[test]
+fn aligned_fade_copies_the_opaque_rows_up_to_the_blur_band() {
+	use crate::plan::WHOLE_RASTERS;
+
+	let gpu = test_gpu::device().unwrap();
+	let kind = band_blur();
+	let rect = Rect::new(0.0, 0.0, 400.0, 420.0);
+	let id = FragmentId::next();
+	// A tall canvas can have more rows offscreen than in view.
+	let tall = Rect::new(0.0, 0.0, rect.w, 960.0);
+	let edge = 420.5_f32 / (1.5 * rect.h);
+	let vertical = (Vec2::ZERO, Vec2::new(0.0, rect.h));
+	// At this distance f32 rounds the two coordinates to multiples of
+	// 32 and 16. The mask is already transparent at (390, 287), even
+	// though solving for the first stop rounds its bottom up to 288.
+	let far = (1u32 << 28) as f32;
+	let start = Vec2::new(-far, far);
+	let tilted = (start, start + Vec2::splat(512.0));
+	for (clip, (start, end), stops, should_copy) in [
+		(None, vertical, vec![(0.8, 1.0), (1.0, 0.0)], true),
+		(Some(Radii::ZERO), vertical, vec![(0.8, 1.0), (1.0, 0.0), (1.0, 0.0)], true),
+		(Some(Radii::all(10.0)), vertical, vec![(0.8, 1.0), (1.0, 0.0)], true),
+		(Some(Radii::all(12.0)), vertical, vec![(edge, 1.0), (edge.next_up(), 0.0)], false),
+		(None, tilted, vec![(669.0 / 1024.0, 1.0), (671.0 / 1024.0, 0.0)], false),
+	] {
+		let mut layer = Layer::new(rect);
+		layer.mask = Some(crate::Mask::Linear { start, end, stops, repeating: false });
+		let area = [0.0, 300.25, rect.w, 64.0];
+		layer.filters.push(crate::Filter::Custom {
+			kind,
+			params: vec![area, [0.0; 4], area].into(),
+			aux: None,
+			shape: None,
+		});
+		let mut split = Renderer::new(&gpu);
+		let mut whole = Renderer::new(&gpu);
+		for version in [1, 2] {
+			let mut content = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+			fill(&mut content, tall, Rgba::new(0.1, 0.3, 0.6, 0.5));
+			let stripe = Rect::new(80.0, 298.0 + version as f32, 120.0, 4.0);
+			fill(&mut content, stripe, Rgba::new(1.0, 0.3, 0.1, 0.6));
+			let pane = Arc::new(Fragment {
+				id,
+				version,
+				size: tall.size(),
+				origin: Vec2::ZERO,
+				scene: content,
+			});
+			let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+			if let Some(radii) = clip {
+				scene.push_clip(rect.outset(-8.0), radii);
+			}
+			scene.push_layer(layer.clone());
+			scene.fragment(tall, &pane);
+			scene.pop_layer();
+			if clip.is_some() {
+				scene.pop_clip();
+			}
+			let draw = |renderer: &mut Renderer| {
+				renderer.render_offscreen(&gpu, &scene, &mut NoGlyphs, 600, 630, 1.5, Rgba::BLACK);
+				renderer.offscreen_texels(&gpu)
+			};
+			let actual = draw(&mut split);
+			WHOLE_RASTERS.set(true);
+			let expected = draw(&mut whole);
+			WHOLE_RASTERS.set(false);
+			assert_eq!(actual.len(), 600 * 630 * 4);
+			assert_eq!(actual.len(), expected.len());
+			for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+				assert!(
+					a.abs_diff(b) <= 1,
+					"row {}, clip={clip:?}, version={version}: {a} vs {b}",
+					i / (600 * 4)
+				);
+			}
+			assert!(split.frame_timings().filter_passes >= 2);
+			if version == 1 {
+				let copied = split.root.bufs.ops.iter().any(|op| {
+					let Op::Pass { draws, .. } = op else {
+						return false;
+					};
+					draws.iter().any(|d| {
+						d.pipe == Pipe::CompBlit && d.tex == Tex::Fragment(id) && d.bounds.h > 280.0
+					})
+				});
+				assert_eq!(copied, should_copy, "clip={clip:?}");
+			} else {
+				assert!(!split.frame_timings().full_redraw);
+			}
+		}
+	}
 }
 
 /// A fragment layer blurring a band at its bottom (a scroll edge) filters
@@ -1496,6 +1653,160 @@ fn hidden_canvases_age_without_frames_and_removed_ones_go_at_once() {
 	assert!(renderer.fragments.get(kept).is_none(), "an old hidden canvas goes unframed");
 	let t = frame(&mut renderer, &gpu, &both);
 	assert_eq!(t.canvases, 2, "both draw anew");
+}
+
+/// An idle window draws no frame, yet what it kept only for reuse goes:
+/// the targets of a hidden canvas that aged out, a side render's canvas
+/// and a removed image. A host running [`Renderer::trim_fragments`] when it
+/// says to ends with nothing spare and nothing left to wait for.
+#[test]
+fn an_idle_window_lets_go_of_spare_targets_and_images() {
+	let gpu = Gpu::new().unwrap();
+	let mut renderer = Renderer::new(&gpu);
+	renderer.set_options(&gpu, &RenderOptions {
+		fragment_retain_age: Duration::ZERO,
+		..Default::default()
+	});
+	let mut shown = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	shown.fragment(Rect::new(8.0, 8.0, 40.0, 30.0), &fragment(1, FragmentId::next()));
+	frame(&mut renderer, &gpu, &shown);
+	let blank = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	let image = renderer.render_to_texture(&gpu, &shown, &mut NoGlyphs, 32, 16, 1.0, Rgba::BLACK);
+	frame(&mut renderer, &gpu, &blank);
+	renderer.remove_image(image);
+	let due = renderer.trim_fragments().expect("spares to come back for");
+	assert!(due <= SPARE_AGE);
+	let held = renderer.memory(0);
+	assert!(held.recycler > 0 && held.free_images > 0 && held.scratch.total() > 0);
+
+	// The side canvas's targets go with it, not another wait later.
+	let idle = Instant::now() + SPARE_AGE;
+	assert_eq!(renderer.trim_spares(idle), None, "nothing left to wait for");
+	let held = renderer.memory(0);
+	assert_eq!((held.scratch.count, held.recycler, held.free_images), (0, 0, 0));
+	assert!(held.root.total() > 0, "what the window shows stays");
+}
+
+/// A half transparent layer, whose target returns to the root's pool.
+fn layered(opacity: f32) -> Scene {
+	let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	let mut layer = Layer::new(Rect::new(4.0, 4.0, 40.0, 30.0));
+	layer.opacity = opacity;
+	scene.push_layer(layer);
+	for x in [4.0, 14.0] {
+		fill(&mut scene, Rect::new(x, 4.0, 20.0, 20.0), Rgba::WHITE);
+	}
+	scene.pop_layer();
+	scene
+}
+
+/// Free targets in the root canvas's pool.
+fn pooled(renderer: &Renderer) -> usize {
+	renderer.root.targets.pool.iter().flatten().count()
+}
+
+/// The last frame before a window idles is the courier's, and nothing
+/// collects it until the window wakes to trim: its wait began when it was
+/// handed over, so that wake lets go of everything.
+#[cfg(native)]
+#[test]
+fn a_last_frame_shown_ahead_rests_from_when_it_was_handed_over() {
+	let gpu = Gpu::new().unwrap();
+	let mut renderer = Renderer::new(&gpu);
+	frame(&mut renderer, &gpu, &layered(0.5));
+	frame(&mut renderer, &gpu, &layered(0.4));
+	let blank = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	frame(&mut renderer, &gpu, &blank);
+	let (mut rendered, _) =
+		renderer.plan_frame(&gpu, &blank, &mut NoGlyphs, 64, 64, 1.0, Rgba::BLACK);
+	let commands = rendered.take_commands(&gpu.device);
+	renderer
+		.fragments
+		.submit_ahead(&gpu.device, rendered, commands);
+	// As `Renderer::present` left it, `SPARE_AGE` ago.
+	renderer.ending = Some(Instant::now().checked_sub(SPARE_AGE).unwrap());
+	assert!(pooled(&renderer) > 0);
+	assert_eq!(renderer.trim_fragments(), None, "nothing left to wait for");
+	assert_eq!((pooled(&renderer), renderer.memory(0).recycler), (0, 0));
+	assert!(renderer.root.frame.frame_target.is_some(), "what it shows stays");
+}
+
+/// Under MSAA, a trim drops the multisampled attachments but the one whose
+/// pixels the next damage redraw of the frame loads.
+#[test]
+fn trims_let_go_of_spare_multisampled_attachments() {
+	let gpu = Gpu::new().unwrap();
+	let mut renderer = Renderer::new(&gpu);
+	renderer.set_options(&gpu, &RenderOptions { msaa: 4, ..Default::default() });
+	let holds = |r: &Renderer| -> Vec<Option<Tex>> {
+		r.root.targets.shadows.iter().map(|s| s.holds).collect()
+	};
+	// Larger than the layer, so the two cannot share an attachment.
+	let render = |r: &mut Renderer, opacity| {
+		r.render_offscreen(&gpu, &layered(opacity), &mut NoGlyphs, 256, 256, 1.0, Rgba::BLACK);
+		r.frame_timings().full_redraw
+	};
+	for released in [false, true] {
+		let blank = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		renderer.render_offscreen(&gpu, &blank, &mut NoGlyphs, 256, 256, 1.0, Rgba::BLACK);
+		render(&mut renderer, 0.5);
+		assert!(holds(&renderer).len() > 1, "the layer has one of its own");
+		let before = renderer.memory(0).root.msaa;
+		if released {
+			renderer.release_spares(&gpu);
+		} else {
+			assert_eq!(renderer.trim_pools(Instant::now() + SPARE_AGE), None);
+		}
+		assert_eq!(holds(&renderer), [Some(Tex::Frame)]);
+		assert!(renderer.memory(0).root.msaa < before);
+	}
+	assert!(!render(&mut renderer, 0.7), "the frame's pixels stayed: it redraws in part");
+}
+
+/// Free pool targets of what a window shows age by frames, which an idle
+/// one does not draw: they go once it rested, and what it shows stays.
+#[test]
+fn a_resting_window_lets_go_of_the_pools_of_what_it_shows() {
+	let gpu = Gpu::new().unwrap();
+	let mut renderer = Renderer::new(&gpu);
+	frame(&mut renderer, &gpu, &layered(0.5));
+	frame(&mut renderer, &gpu, &layered(0.4));
+	frame(&mut renderer, &gpu, &Scene::new(stencil_color::Rgba8::TRANSPARENT));
+	assert!(pooled(&renderer) > 0, "the layer's target waits in the pool");
+	let now = Instant::now();
+	assert!(renderer.trim_pools(now).is_some_and(|due| due <= SPARE_AGE));
+	assert!(pooled(&renderer) > 0, "not before the window rested");
+
+	assert_eq!(renderer.trim_pools(now + SPARE_AGE), None);
+	assert_eq!(pooled(&renderer), 0);
+	assert_eq!(renderer.trim_spares(now + SPARE_AGE), None, "as old as the last frame");
+	assert_eq!(renderer.memory(0).recycler, 0);
+	assert!(renderer.root.frame.frame_target.is_some(), "what it shows stays");
+	assert_eq!(renderer.trim_pools(now + SPARE_AGE), None, "once until the next frame");
+	frame(&mut renderer, &gpu, &layered(0.5));
+	assert!(renderer.trim_pools(now).is_some(), "a frame starts the wait again");
+
+	// Out of sight, all of it goes at once.
+	let image =
+		renderer.render_to_texture(&gpu, &layered(0.5), &mut NoGlyphs, 32, 16, 1.0, Rgba::BLACK);
+	renderer.remove_image(image);
+	frame(&mut renderer, &gpu, &Scene::new(stencil_color::Rgba8::TRANSPARENT));
+	assert!(pooled(&renderer) > 0 && renderer.memory(0).free_images > 0);
+	renderer.release_spares(&gpu);
+	let held = renderer.memory(0);
+	assert_eq!(
+		(pooled(&renderer), held.recycler, held.free_images, held.scratch.count),
+		(0, 0, 0, 0)
+	);
+	assert!(renderer.root.frame.frame_target.is_some(), "what it shows stays");
+	assert_eq!(renderer.trim_fragments(), None, "nothing left to wait for");
+
+	frame(&mut renderer, &gpu, &layered(0.5));
+	frame(&mut renderer, &gpu, &Scene::new(stencil_color::Rgba8::TRANSPARENT));
+	assert!(pooled(&renderer) > 0);
+	renderer.release_unseen(&gpu);
+	assert_eq!(pooled(&renderer), 0, "short of memory, at once");
+	assert!(renderer.root.frame.frame_target.is_some(), "what it shows stays");
 }
 
 /// The canvases of a screen switched away from (another tab's panes) stay
@@ -1793,14 +2104,14 @@ fn canvas_allocates_frame_data_only_on_first_upload() {
 	let renderer = Renderer::new(&gpu);
 	let mut canvas = Canvas::new(&gpu.device);
 	assert_eq!(canvas.memory().frame_data, 0);
-	canvas.age_pool(&renderer.sh, POOL_FRAMES);
+	canvas.age_pool(&renderer.sh, POOL_FRAMES, Instant::now());
 	assert_eq!(canvas.memory().frame_data, 0);
 	assert!(canvas.upload(&renderer.sh));
 	assert!(canvas.memory().frame_data > 0);
 	// Idle canvases release even first-sized frame streams once idle past
 	// STREAM_IDLE_FRAMES, and resident_bytes includes them until then.
 	assert_eq!(canvas.resident_bytes(), canvas.memory().total());
-	canvas.age_pool(&renderer.sh, STREAM_IDLE_FRAMES);
+	canvas.age_pool(&renderer.sh, STREAM_IDLE_FRAMES, Instant::now());
 	assert_eq!(canvas.memory().frame_data, 0);
 }
 
@@ -2177,10 +2488,10 @@ fn free_targets_move_between_canvases_through_the_recycler() {
 	assert_eq!(a.timings.created, 1);
 	b.acquire(sh, device, 100, 70);
 	assert_eq!(b.timings.created, 1, "a target freed mid-frame stays with its canvas");
-	a.end_frame(sh, 1);
+	a.end_frame(sh, 1, Instant::now());
 	assert_eq!(sh.recycler.len(), 0, "a target just used stays in its pool");
 	let late = 1 + POOL_FRAMES;
-	a.age_pool(sh, late);
+	a.age_pool(sh, late, Instant::now());
 	assert_eq!(a.targets.pool.iter().flatten().count(), 0, "idle long, it leaves its pool");
 	assert_eq!(sh.recycler.len(), 1);
 	sh.frame = late + 1;
@@ -2196,7 +2507,7 @@ fn free_targets_move_between_canvases_through_the_recycler() {
 	ensure_frame(&mut c, sh, device, [200, 100]);
 	assert_eq!(c.timings.created, 1);
 	let dims = c.frame.frame_dims;
-	c.recycle_into(&sh.recycler);
+	c.recycle_into(&sh.recycler, Instant::now());
 	assert!(c.frame.frame_target.is_none() && c.damage.full_redraw, "a recycled canvas starts over");
 	ensure_frame(&mut b, sh, device, [250, 90]);
 	assert_eq!(b.timings.created, 0, "a dropped canvas's frame serves another frame");
@@ -2235,10 +2546,10 @@ fn a_long_lived_cache_raster_returns_to_the_pool_alive() {
 		if let Some(e) = c.caches.cache.get_mut(&7) {
 			e.used = frame;
 		}
-		c.end_frame(sh, frame);
+		c.end_frame(sh, frame, Instant::now());
 	}
 	assert_eq!(c.caches.cache.len(), 1, "sampled every frame, it stays cached");
-	c.end_frame(sh, last + 1);
+	c.end_frame(sh, last + 1, Instant::now());
 	assert!(c.caches.cache.is_empty(), "unsampled, it returns to the pool");
 	assert_eq!(c.targets.pool.iter().flatten().count(), 1, "alive, not expired at once");
 	assert_eq!(sh.recycler.len(), 0);
@@ -2732,7 +3043,7 @@ fn shadow_index_preserves_reuse_priority_and_eviction() {
 	assert_eq!(canvas.shadow_for(2, &gpu.device, Tex::Pool(p1), 4), 1);
 	canvas.targets.pool[p0].as_mut().unwrap().used = 2;
 	canvas.targets.pool[p1].as_mut().unwrap().used = 2;
-	canvas.end_frame(sh, 1 + POOL_FRAMES);
+	canvas.end_frame(sh, 1 + POOL_FRAMES, Instant::now());
 	assert_eq!(canvas.targets.shadows.len(), 1);
 	assert_eq!(
 		canvas

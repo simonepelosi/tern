@@ -1975,7 +1975,7 @@ tr = "Geri git"
 uk = "Перейти назад"
 ur = "پیچھے جائیں"
 vi = "Nhảy lùi"
-zh-Hans = "向后跳转"
+zh-Hans = "后退"
 zh-Hant = "跳回"
 
 [disasm.jump_forward]
@@ -2020,7 +2020,7 @@ tr = "İleri git"
 uk = "Перейти вперед"
 ur = "آگے جائیں"
 vi = "Nhảy tiến"
-zh-Hans = "向前跳转"
+zh-Hans = "前进"
 zh-Hant = "跳前"
 
 [disasm.jump_to_address]

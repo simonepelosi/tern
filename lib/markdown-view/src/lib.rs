@@ -3396,7 +3396,9 @@ impl<'b> Builder<'b> {
 				p
 			},
 			Block::List { start, tight, tasks, items } => {
-				self.list(parent, *start, ListShape { tight: *tight, tasks: *tasks }, items)
+				let list = self.list(parent, *start, ListShape { tight: *tight, tasks: *tasks }, items);
+				self.doc.toggle_class(list, "rtl", block.reads_rtl());
+				list
 			},
 			Block::Callout { kind, title, blocks } => {
 				let callout = self.el(parent, Tag::Div, &["callout", kind.class()]);
@@ -3516,6 +3518,14 @@ impl<'b> Builder<'b> {
 		let first = start.filter(|&n| n != 1);
 		if let Some(n) = first {
 			self.doc.set_attr(list, "start", n.to_string());
+		}
+		if let Some(extra) = start.and_then(|n| extra_digits(n, items.len())) {
+			// Markers hang to the left of their items: the margin keeps the
+			// longest number starting where a single digit does.
+			self
+				.doc
+				.style(list)
+				.set(P::MarginInlineStart, Length::Ch(extra as f32));
 		}
 		// A long list's items are lazy one by one, like a long code block's
 		// line groups: its block alone would lay out every item once shown.
@@ -4628,6 +4638,13 @@ struct ListShape {
 	tight: bool,
 	/// Some item is a task: `ul.tasks`.
 	tasks: bool,
+}
+
+/// Digits past the first in the last number of an ordered list of `items`
+/// counting from `start`; `None` when every number has one digit.
+fn extra_digits(start: u64, items: usize) -> Option<u32> {
+	let last = start.saturating_add((items as u64).saturating_sub(1));
+	last.checked_ilog10().filter(|&extra| extra > 0)
 }
 
 /// The inline children of a container node.

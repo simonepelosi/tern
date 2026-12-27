@@ -495,7 +495,7 @@ fn parse_org_keyword(trimmed: &str) -> Option<(&str, &str)> {
 /// Parses `#+BEGIN_<KIND> [args]`.
 fn parse_org_block_begin(trimmed: &str) -> Option<(&str, &str)> {
 	let rest = trimmed.strip_prefix("#+")?;
-	if rest.len() < 6 || !rest[..6].eq_ignore_ascii_case("BEGIN_") {
+	if !rest.get(..6)?.eq_ignore_ascii_case("BEGIN_") {
 		return None;
 	}
 	let after = &rest[6..];
@@ -513,7 +513,7 @@ fn parse_org_block_begin(trimmed: &str) -> Option<(&str, &str)> {
 /// Parses `#+END_<KIND>`.
 fn parse_org_block_end(trimmed: &str) -> Option<&str> {
 	let rest = trimmed.strip_prefix("#+")?;
-	if rest.len() < 4 || !rest[..4].eq_ignore_ascii_case("END_") {
+	if !rest.get(..4)?.eq_ignore_ascii_case("END_") {
 		return None;
 	}
 	let kind = rest[4..].trim();
@@ -3041,6 +3041,15 @@ Links: [[https://example.com][Example]] \
 		assert!(md.contains("foo/bar/baz"), "{md}");
 		assert!(md.contains("a+b+c"), "{md}");
 		assert!(md.contains("https://example.com/a_b/c"), "{md}");
+	}
+
+	/// A character may cross the end of `BEGIN_` or `END_`.
+	#[test]
+	fn org_non_ascii_directive_lines_are_text() {
+		let md = org_to_markdown("#+aééé\n\n#+BEGIN_QUOTE\n#+日本語\n#+END_QUOTE\n\nDone.\n");
+		assert!(md.contains("aééé"), "{md}");
+		assert!(md.contains("> #+日本語"), "{md}");
+		assert!(md.contains("\nDone."), "{md}");
 	}
 
 	#[test]

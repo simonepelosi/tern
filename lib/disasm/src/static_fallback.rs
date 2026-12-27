@@ -790,25 +790,24 @@ impl<'a> ExprParser<'a> {
 
 	fn parse_unary(&mut self) -> std::result::Result<u64, String> {
 		self.skip_ws();
-		match self.peek() {
-			Some(b'+') => {
-				self.pos += 1;
-				self.parse_unary()
-			},
-			Some(b'-') => {
-				self.pos += 1;
-				Ok(self.parse_unary()?.wrapping_neg())
-			},
-			Some(b'~') => {
-				self.pos += 1;
-				Ok(!self.parse_unary()?)
-			},
-			Some(b'!') => {
-				self.pos += 1;
-				Ok(u64::from(self.parse_unary()? == 0))
-			},
-			_ => self.parse_primary(),
+		let bytes = self.bytes;
+		let start = self.pos;
+		while matches!(self.peek(), Some(b'+' | b'-' | b'~' | b'!')) {
+			self.pos += 1;
+			self.skip_ws();
 		}
+		let operators = &bytes[start..self.pos];
+		let value = self.parse_primary()?;
+		// Applied here, not by recursion: a run of operators can be any length.
+		Ok(operators
+			.iter()
+			.rev()
+			.fold(value, |value, operator| match operator {
+				b'-' => value.wrapping_neg(),
+				b'~' => !value,
+				b'!' => u64::from(value == 0),
+				_ => value,
+			}))
 	}
 
 	fn parse_primary(&mut self) -> std::result::Result<u64, String> {
@@ -2914,6 +2913,13 @@ mod tests {
 		assert!(r_neg.ok);
 		assert_eq!(r_neg.value, Some(u64::MAX));
 		assert_eq!(r_neg.signed, Some(-1));
+
+		for (expr, value) in [("-~5", 6), ("~-5", 4), ("! - 0", 1), ("-!0", u64::MAX), ("2 - -+3", 5)]
+		{
+			assert_eq!(static_eval_expr(&snap, expr, None).value, Some(value), "{expr}");
+		}
+		let long_run = format!("{}1", "- ".repeat(200_001));
+		assert_eq!(static_eval_expr(&snap, &long_run, None).value, Some(u64::MAX));
 
 		let r_div0 = static_eval_expr(&snap, "10 / 0", None);
 		assert!(!r_div0.ok);

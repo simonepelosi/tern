@@ -644,27 +644,27 @@ describe('input', () => {
    });
 });
 
+/** Joins neighbouring `keys` items so chunk boundaries don't affect comparison. */
+function normalize(items: readonly InputItem[]): InputItem[] {
+   const out: InputItem[] = [];
+   for (const item of items) {
+      const last = out[out.length - 1];
+      if (item.type === 'keys' && last?.type === 'keys') {
+         const joined = new Uint8Array(last.bytes.length + item.bytes.length);
+         joined.set(last.bytes);
+         joined.set(item.bytes, last.bytes.length);
+         out[out.length - 1] = { type: 'keys', bytes: joined };
+      } else {
+         out.push(item);
+      }
+   }
+   return out;
+}
+
 describe('clipboard input', () => {
    const enc = new TextEncoder();
    const bytes = (text: string): Uint8Array => enc.encode(text);
    const hex = (data: Uint8Array): string => Buffer.from(data).toString('hex');
-
-   /** Joins neighbouring `keys` items so chunk boundaries don't affect comparison. */
-   function normalize(items: readonly InputItem[]): InputItem[] {
-      const out: InputItem[] = [];
-      for (const item of items) {
-         const last = out[out.length - 1];
-         if (item.type === 'keys' && last?.type === 'keys') {
-            const joined = new Uint8Array(last.bytes.length + item.bytes.length);
-            joined.set(last.bytes);
-            joined.set(item.bytes, last.bytes.length);
-            out[out.length - 1] = { type: 'keys', bytes: joined };
-         } else {
-            out.push(item);
-         }
-      }
-      return out;
-   }
 
    test('InputParser splits BEL- and ST-terminated packets and keeps surrounding keys', () => {
       const parser = new InputParser();
@@ -844,6 +844,81 @@ describe('clipboard input', () => {
    });
 });
 
+describe('tsp input', () => {
+   const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
+
+   function run(chunks: readonly Uint8Array[]): {
+      items: InputItem[];
+      pending: boolean;
+      flushed: InputItem[];
+   } {
+      const parser = new InputParser();
+      const items: InputItem[] = [];
+      for (const chunk of chunks) items.push(...parser.feed(chunk));
+      return {
+         items: normalize(items),
+         pending: parser.pending,
+         flushed: normalize(parser.flush()),
+      };
+   }
+
+   test('InputParser delivers OSC and APC TSP replies and events in key order', () => {
+      const reply = JSON.stringify(HELLO);
+      const stream = bytes(
+         `a\x1b]877;tsp;r;${reply}\x07b` + tsp('e', { ev: 'ack', sf: 's1', s: 3 }) + 'c'
+      );
+      expect(run([stream]).items).toEqual([
+         { type: 'keys', bytes: bytes('a') },
+         { type: 'reply', reply: expect.objectContaining({ r: 'hello' }) },
+         { type: 'keys', bytes: bytes('b') },
+         { type: 'event', event: expect.objectContaining({ ev: 'ack', sf: 's1', s: 3 }) },
+         { type: 'keys', bytes: bytes('c') },
+      ]);
+   });
+
+   test('an Escape breaking off an open TSP message keeps its bytes and what follows at every split', () => {
+      const streams = [
+         bytes('a\x1b]877;tsp;r;{"x":1}\x1by'),
+         bytes('q\x1b_tsp;r;{"a":"b"}\x1b\x07z'),
+         bytes('q\x1b]877;tsp;r;{"x":1}\x1b[?62;52;c'),
+         bytes('q\x1b]877;tsp;r;{"x":1}\x1b' + tsp('r', HELLO)),
+         bytes('q\x1b_tsp;r;{"a":"b"}\x1b'),
+         bytes('\x1b_tsp;e;{"ev":"theme","dark":false}\x1b\\z'),
+      ];
+      for (const stream of streams) {
+         const whole = run([stream]);
+         const chunksOf = (cuts: number[]): Uint8Array[] => {
+            const stops = [0, ...cuts, stream.length];
+            const out: Uint8Array[] = [];
+            for (let k = 1; k < stops.length; k++) {
+               out.push(stream.subarray(stops[k - 1], stops[k]));
+            }
+            return out;
+         };
+         for (let cut = 1; cut < stream.length; cut++) {
+            expect(run(chunksOf([cut]))).toEqual(whole);
+         }
+         for (let a = 1; a < stream.length - 1; a++) {
+            for (let b = a + 1; b < stream.length; b++) {
+               expect(run(chunksOf([a, b]))).toEqual(whole);
+            }
+         }
+         expect(run(chunksOf(Array.from(stream, (_, i) => i + 1).slice(0, -1)))).toEqual(whole);
+      }
+
+      expect(run([bytes('a\x1b]877;tsp;r;{"x":1}\x1b'), bytes('y')])).toEqual({
+         items: [{ type: 'keys', bytes: bytes('a\x1by') }],
+         pending: false,
+         flushed: [],
+      });
+      expect(run([bytes('q\x1b]877;tsp;r;{"x":1}\x1b'), bytes('[?62;52;c')])).toEqual({
+         items: [{ type: 'keys', bytes: bytes('q') }, { type: 'da1' }],
+         pending: false,
+         flushed: [],
+      });
+   });
+});
+
 describe('close', () => {
    test('close tries x and every reset after output failures, drains and restores', async () => {
       const { term, session } = await connected({}, { ...HELLO, credits: 1 });
@@ -959,6 +1034,17 @@ describe('blobs and recording', () => {
       await session.close();
       expect(await first).toEqual(['aa']);
       expect(await last).toEqual(['cc']);
+   });
+
+   test('a refused blob is not sent', async () => {
+      const { term, session } = await connected();
+      const bytes = new TextEncoder().encode('hello');
+      const blobs = () => term.output.messages().filter(m => m.verb === 'b');
+      expect(() => session.blob(bytes, 'text/plain; charset=utf-8')).toThrow(RangeError);
+      expect(blobs()).toHaveLength(0);
+      session.blob(bytes, 'text/plain');
+      expect(blobs()).toHaveLength(1);
+      await session.close();
    });
 
    test('a blob is sent once per session; blobs asks what Tern holds', async () => {

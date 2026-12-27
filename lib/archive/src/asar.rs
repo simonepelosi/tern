@@ -562,11 +562,19 @@ impl JsonParser<'_> {
 				},
 				0x20..0x80 => out.push(char::from(b)),
 				_ => {
-					// Decode UTF-8 multi-byte sequence starting at pos - 1.
+					// Decode one UTF-8 scalar in O(1) using a bounded 4-byte window
+					// instead of re-validating the entire remaining buffer to EOF.
 					let start = self.pos - 1;
-					let rest = std::str::from_utf8(&self.bytes[start..])
-						.map_err(|_| Error::Malformed("invalid UTF-8 in ASAR JSON".into()))?;
-					let ch = rest
+					let window = &self.bytes[start..(start + 4).min(self.bytes.len())];
+					let valid = match std::str::from_utf8(window) {
+						Ok(s) => s,
+						Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&window[..e.valid_up_to()])
+							.map_err(|_| Error::Malformed("invalid UTF-8 in ASAR JSON".into()))?,
+						Err(_) => {
+							return Err(Error::Malformed("invalid UTF-8 in ASAR JSON".into()));
+						},
+					};
+					let ch = valid
 						.chars()
 						.next()
 						.ok_or_else(|| Error::Malformed("invalid UTF-8 in ASAR JSON".into()))?;

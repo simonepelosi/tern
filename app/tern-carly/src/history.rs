@@ -79,7 +79,7 @@ pub fn exchanges(messages: &[Value], label: impl Fn(&str) -> String) -> Vec<Exch
 					.and_then(Value::as_array)
 					.into_iter()
 					.flatten()
-					.filter(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"));
+					.filter(|block| is_tool_call(block));
 				for call in calls {
 					let label = call
 						.get("intent")
@@ -141,18 +141,36 @@ pub(crate) fn reply<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
 		.join("\n\n")
 }
 
-/// A message's visible text: its text blocks, joined.
+fn is_tool_call(block: &Value) -> bool {
+	block.get("type").and_then(Value::as_str) == Some("toolCall")
+}
+
+/// The filler some models send alongside a tool call.
+pub(crate) fn placeholder(text: &str) -> bool {
+	text.trim().chars().all(|c| matches!(c, '.' | '…'))
+}
+
+/// A message's text blocks, joined, without a tool call's filler.
 pub(crate) fn visible_text(message: &Value) -> String {
 	message
 		.get("content")
 		.and_then(Value::as_array)
 		.map_or_default(|blocks| {
-			blocks
+			let text = blocks
 				.iter()
 				.filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
 				.filter_map(|b| b.get("text").and_then(Value::as_str))
 				.collect::<Vec<_>>()
-				.join("")
+				.join("");
+			if !text.is_empty()
+				&& placeholder(&text)
+				&& message.get("role").and_then(Value::as_str) == Some("assistant")
+				&& blocks.iter().any(is_tool_call)
+			{
+				String::new()
+			} else {
+				text
+			}
 		})
 }
 
@@ -178,6 +196,43 @@ mod tests {
 
 	fn label(name: &str) -> String {
 		format!("label of {name}")
+	}
+
+	#[test]
+	fn reply_drops_tool_placeholders_but_keeps_prefaces_and_literal_answers() {
+		let asked = |text: &str| json!({"role": "user", "content": text});
+		let call = |text: &str| {
+			json!({"role": "assistant", "content": [
+				{"type": "text", "text": text},
+				{"type": "toolCall", "id": "call", "name": "inspect", "arguments": {}},
+			], "stopReason": "toolUse"})
+		};
+		let said = |text: &str| {
+			json!({"role": "assistant", "content": [{"type": "text", "text": text}],
+				"stopReason": "stop"})
+		};
+		let messages = [
+			asked("why?"),
+			call("."),
+			call(" . "),
+			call("…"),
+			call("..."),
+			said("The answer."),
+			asked("check"),
+			call("."),
+			call("…"),
+			asked("why did the build fail?"),
+			call("Checking."),
+			call("."),
+			said("The build ran out of disk."),
+			asked("Relative path to the parent directory only"),
+			said(".."),
+		];
+		let exchanges = exchanges(&messages, label);
+		assert_eq!(exchanges[0].reply, "The answer.");
+		assert_eq!(exchanges[1].reply, "");
+		assert_eq!(exchanges[2].reply, "Checking.\n\nThe build ran out of disk.");
+		assert_eq!(exchanges[3].reply, "..");
 	}
 
 	#[test]

@@ -202,11 +202,11 @@
 	ul,
 	ol {
 		margin: 0 0 16px;
-		padding-left: 22px;
+		padding-inline-start: 22px;
 	}
 	li {
 		margin: 0 0 5px;
-		padding-left: 3px;
+		padding-inline-start: 3px;
 	}
 	ol li::marker {
 		font: 12px var(--sans);
@@ -215,12 +215,12 @@
 	}
 	ul.tasks {
 		list-style: none;
-		padding-left: 0;
+		padding-inline-start: 0;
 		li {
 			display: flex;
 			gap: 10px;
 			align-items: flex-start;
-			padding-left: 0;
+			padding-inline-start: 0;
 		}
 	}
 	.cb {
@@ -463,17 +463,17 @@
    unpainted, so a copy still heads each item's line with `• `. Doc surfaces only: a surface's chat
    Markdown (`.sf-md`) draws its own bullets */
 :is(.md, .prose):not(.sf-md, .sf-md *) ul:not(.tasks) {
-	padding-left: 0;
+	padding-inline-start: 0;
 	> li {
 		position: relative;
-		padding-left: 16px;
+		padding-inline-start: 16px;
 		&::marker {
 			color: transparent;
 		}
 		&::before {
 			content: '';
 			position: absolute;
-			left: 4px;
+			inset-inline-start: 4px;
 			top: var(--li-dot-y, calc(0.75em - 2px));
 			width: 4px;
 			height: 4px;

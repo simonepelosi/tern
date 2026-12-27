@@ -1655,6 +1655,34 @@ mod tests {
 	}
 
 	#[test]
+	fn process_sample_answers_carly_without_a_timer_tick() {
+		if !stencil_procs::SUPPORTED {
+			return;
+		}
+		let mut app = command_app();
+		app.deliver_services();
+		super::super::run_call(&mut app, &Call {
+			id:     String::from("list"),
+			name:   String::from("processes"),
+			args:   json!({}),
+			origin: tern_carly::Origin::User,
+		});
+		app.deliver_services();
+		assert_eq!(app.carly.waits.len(), 1, "waiting for a sample with rates");
+
+		app.procs.land(hosts::LOCAL, stencil_procs::Snapshot {
+			seq:    9,
+			procs:  Vec::new(),
+			totals: stencil_procs::Totals::default(),
+			took:   Duration::ZERO,
+		});
+		app.service_wake(crate::view::services::Capability::Procs)
+			.wake();
+		app.deliver_services();
+		assert!(app.carly.waits.is_empty(), "the sample should settle the tool call");
+	}
+
+	#[test]
 	fn picker_commands_use_the_ordinary_command_handler() {
 		for command in [Command::Rename, Command::RenameSession] {
 			let mut ordinary = command_app();
@@ -1960,7 +1988,7 @@ mod tests {
 		let id = reply["block"].as_u64().expect("block id");
 		let pane = app.session.pane(id).expect("agent block");
 		assert_eq!(super::super::super::read::kind(pane), "agent");
-		assert_eq!(pane.agent.prompt.as_deref(), Some("fix the build"));
+		assert_eq!(pane.agent.prompt.as_ref().map(|p| p.text()), Some("fix the build"));
 		assert!(pane.agent.pending && pane.agent.carly_turn);
 		assert_eq!(app.session.focus_id(), Some(id));
 

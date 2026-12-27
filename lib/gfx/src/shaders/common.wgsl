@@ -49,11 +49,22 @@ struct Comp {
 	extra: vec4f,  // used-extent ratio xy, mask stop index, mask stop count
 };
 
+// Arrays of structs are bound inside a struct, not bare: Intel's Haswell Metal
+// driver aborts compiling a buffer that is itself an array of structs (OCLP
+// Macs). The layout is the same.
+struct Prims {
+	at: array<Prim>,
+};
+
+struct Comps {
+	at: array<Comp>,
+};
+
 const NONE: u32 = 0xffffffffu;
 
 @group(0) @binding(0) var<uniform> g: Globals;
-@group(0) @binding(1) var<storage, read> prims: array<Prim>;
-@group(0) @binding(2) var<storage, read> comps: array<Comp>;
+@group(0) @binding(1) var<storage, read> prims: Prims;
+@group(0) @binding(2) var<storage, read> comps: Comps;
 @group(0) @binding(3) var<storage, read> data: array<vec4f>;
 @group(0) @binding(4) var mono_atlas: texture_2d_array<f32>;
 @group(0) @binding(5) var color_atlas: texture_2d_array<f32>;

@@ -137,8 +137,14 @@ const ALPHA_CUT: f32 = 0.5 / 255.0;
 const PI: f32 = 3.14159265;
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
+// Bound inside a struct, not as a bare array of structs, which Intel's Haswell
+// Metal driver aborts compiling (OCLP Macs). The layout is the same.
+struct Lights {
+	at: array<Light>,
+}
+
 @group(0) @binding(0) var<uniform> u: View;
-@group(0) @binding(1) var<storage, read> lights: array<Light>;
+@group(0) @binding(1) var<storage, read> lights: Lights;
 @group(0) @binding(2) var nodes: texture_2d<f32>;
 @group(1) @binding(0) var<uniform> mat: Material;
 @group(1) @binding(1) var diffuse_map: texture_2d<f32>;
@@ -532,7 +538,7 @@ fn reaches(i: u32) -> bool {
 // VRML light `i` reaching eye-space point `p`: attenuation, radius and
 // cone measured in the light's frame (ISO/IEC 14772-1 4.14.4, Table 4.7).
 fn vrml_light(i: u32, p: vec3<f32>) -> Incoming {
-	let light = lights[i];
+	let light = lights.at[i];
 	if light.place.w < 0.5 {
 		return Incoming(light.place.xyz, light.direct.rgb, light.ambient.rgb);
 	}

@@ -66,6 +66,8 @@ pub struct Command<'a> {
 	/// Whether an argument holds a parameter the shell expands (`$name`,
 	/// `${…}`): the words the program got are not the ones in `args`.
 	pub expands: bool,
+	/// Indices in `args` containing unquoted shell glob metacharacters.
+	pub globs:   Vec<usize>,
 }
 
 impl<'a> Command<'a> {
@@ -93,6 +95,11 @@ impl<'a> Command<'a> {
 			cwd: run.cwd,
 			line: run.line,
 			expands: words[at + 1..].iter().any(|w| w.param),
+			globs: words[at + 1..]
+				.iter()
+				.enumerate()
+				.filter_map(|(i, w)| w.glob.then_some(i))
+				.collect(),
 		})
 	}
 }
@@ -338,6 +345,8 @@ struct Word {
 	/// Whether it holds a parameter expansion (`$name`, `${…}`), unquoted or
 	/// in double quotes.
 	param:  bool,
+	/// Whether an unquoted part of the word can expand to paths.
+	glob:   bool,
 }
 
 /// Whether `$` followed by `next` starts a parameter expansion.
@@ -479,7 +488,20 @@ impl Lexer {
 	/// Reads one word.
 	fn word(&mut self) -> Option<Word> {
 		let mut w = Word::default();
+		// Byte after `[` and its optional negation. A closing `]` must
+		// follow at least one member in the same pathname component.
+		let mut bracket = None;
 		while let Some(c) = self.peek(0) {
+			let at = w.text.len();
+			match c {
+				'*' | '?' => w.glob = true,
+				'[' if bracket.is_none() => {
+					let negated = matches!(self.peek(1), Some('!' | '^'));
+					bracket = Some(at + 1 + usize::from(negated));
+				},
+				']' if bracket.is_some_and(|start| at > start) => w.glob = true,
+				_ => {},
+			}
 			match c {
 				c if c.is_whitespace() => break,
 				c if self.strict && Self::operator(c) => break,
@@ -527,6 +549,10 @@ impl Lexer {
 					w.text.push(c);
 					self.at += 1;
 				},
+			}
+			// Even a quoted or escaped slash separates path components.
+			if bracket.is_some() && w.text[at..].contains('/') {
+				bracket = None;
 			}
 		}
 		Some(w)
@@ -798,6 +824,43 @@ mod tests {
 		let bare = parse("git --version").unwrap();
 		assert_eq!(bare.sub(&valued), None);
 		assert!(bare.rest(&valued).is_empty());
+	}
+
+	#[test]
+	fn pathname_globs_need_complete_unquoted_brackets() {
+		let globs = |line: &str| {
+			let cmd = parse(line).expect(line);
+			cmd.globs
+				.iter()
+				.map(|&i| cmd.args[i].clone())
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(globs("ls [ab]"), ["[ab]"]);
+		assert_eq!(globs("ls [!!] [!^] [^^]"), ["[!!]", "[!^]", "[^^]"]);
+		assert_eq!(globs("ls foo[a-z]?*"), ["foo[a-z]?*"]);
+		assert_eq!(globs(r"ls []ab] [!x] [[ab] [ab]["), ["[]ab]", "[!x]", "[[ab]", "[ab]["]);
+		assert_eq!(globs(r"ls [a\]]"), ["[a]]"]);
+		assert_eq!(globs(r#"ls [a"b"]"#), ["[ab]"]);
+		for line in [
+			"ls data[",
+			"ls data[/archive]",
+			"ls data['/']",
+			r"ls data[\/]",
+			"ls [ab",
+			"ls []",
+			"ls [!]",
+			r"ls \[ab]",
+			"ls '[ab]' \"[ab]\"",
+			r"ls [ab\]",
+			"ls [ab']'",
+			"ls [ab\"]\"",
+			r"ls $'[ab]'",
+		] {
+			assert!(globs(line).is_empty(), "{line:?} should not be a glob");
+		}
+		assert_eq!(args_of("ls [ab']' [ab\"]\""), ["[ab]", "[ab]"]);
+		assert_eq!(globs("ls * ?"), ["*", "?"]);
+		assert_eq!(globs(r"ls '*' \? '[ab]'"), Vec::<String>::new());
 	}
 
 	#[test]

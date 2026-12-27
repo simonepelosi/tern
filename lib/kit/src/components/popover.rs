@@ -26,7 +26,7 @@ use stencil_ui::{
 	Document, EventKind, NodeId, RetainedComponent, Sheet, Tag,
 	placement::Side,
 	sheet,
-	top_layer::{AnchorPlacement, DismissReason, InputTrap, LayerTier},
+	top_layer::{AnchorPlacement, DismissReason, InputTrap, KeyScope, LayerTier},
 };
 
 /// The `data-component` identity of a mounted popover's layer.
@@ -166,29 +166,31 @@ pub fn dismiss_top_layer(doc: &mut Document) -> bool {
 /// Configures an anchored overlay with [`Popover::content`] and
 /// [`Popover::on_close`].
 pub struct Popover {
-	anchor:   Option<PopoverAnchor>,
-	tier:     LayerTier,
-	trap:     InputTrap,
-	prefer:   Side,
-	dismiss:  PopoverDismiss,
-	focus:    PopoverFocus,
-	role:     Option<(String, String)>,
-	on_close: Option<DocClose>,
-	content:  Option<DocContent>,
+	anchor:    Option<PopoverAnchor>,
+	tier:      LayerTier,
+	trap:      InputTrap,
+	key_scope: Option<KeyScope>,
+	prefer:    Side,
+	dismiss:   PopoverDismiss,
+	focus:     PopoverFocus,
+	role:      Option<(String, String)>,
+	on_close:  Option<DocClose>,
+	content:   Option<DocContent>,
 }
 
 impl Default for Popover {
 	fn default() -> Self {
 		Self {
-			anchor:   None,
-			tier:     LayerTier::Popover,
-			trap:     InputTrap::None,
-			prefer:   Side::Below,
-			dismiss:  PopoverDismiss::None,
-			focus:    PopoverFocus::Keep,
-			role:     None,
-			on_close: None,
-			content:  None,
+			anchor:    None,
+			tier:      LayerTier::Popover,
+			trap:      InputTrap::None,
+			key_scope: None,
+			prefer:    Side::Below,
+			dismiss:   PopoverDismiss::None,
+			focus:     PopoverFocus::Keep,
+			role:      None,
+			on_close:  None,
+			content:   None,
 		}
 	}
 }
@@ -211,6 +213,17 @@ impl Popover {
 	pub const fn layer(mut self, tier: LayerTier, trap: InputTrap) -> Self {
 		self.tier = tier;
 		self.trap = trap;
+		self
+	}
+
+	/// Sets how the presented top layer claims keyboard input (defaults to
+	/// [`KeyScope::Local`] for modal traps and [`KeyScope::Window`] otherwise).
+	/// Confined overlays ([`PopoverOwner::Confined`]) ignore window-wide scopes
+	/// ([`KeyScope::Local`] and [`KeyScope::Back`]), just as they ignore window
+	/// traps.
+	#[must_use]
+	pub const fn key_scope(mut self, scope: KeyScope) -> Self {
+		self.key_scope = Some(scope);
 		self
 	}
 
@@ -301,6 +314,12 @@ impl Popover {
 	fn present_attached(self, doc: &mut Document, root: NodeId) -> AttachedPopover {
 		let restore = self.opener(doc);
 		show_overlay(doc, root, None, self.tier, self.trap);
+		let default_scope = if self.trap == InputTrap::Modal {
+			KeyScope::Local
+		} else {
+			KeyScope::Window
+		};
+		doc.set_layer_key_scope(root, self.key_scope.unwrap_or(default_scope));
 		doc.set_layer_return_focus(root, restore);
 		if let Some(anchor) = self.anchor {
 			set_anchor(doc, root, self.prefer, anchor);
@@ -323,6 +342,11 @@ impl Popover {
 			content(doc, handle.root);
 		}
 		present(doc, handle, home, self.tier, self.trap);
+		if let Some(scope) = self.key_scope
+			&& (home.confine.is_none() || !matches!(scope, KeyScope::Local | KeyScope::Back))
+		{
+			doc.set_layer_key_scope(handle.promoted, scope);
+		}
 		let close = move |doc: &mut Document| {
 			if !doc.contains(handle.layer) || doc.is_exiting(handle.root) {
 				return;
@@ -526,7 +550,7 @@ mod tests {
 		css::{Keyword, Property, Value},
 	};
 
-	use super::{Popover, PopoverAnchor, PopoverDismiss, PopoverOwner, dismiss_top_layer};
+	use super::{KeyScope, Popover, PopoverAnchor, PopoverDismiss, PopoverOwner, dismiss_top_layer};
 
 	fn doc(viewport: (f32, f32)) -> Document {
 		let mut doc = Document::new();
@@ -627,7 +651,8 @@ mod tests {
 		assert!(doc.layer_owns_keys());
 	}
 
-	/// A confined owner is scoped to its box and takes no window trap.
+	/// A confined owner is scoped to its box and takes no window trap or
+	/// window-wide key scope.
 	#[test]
 	fn a_confined_owner_is_scoped_and_takes_no_trap() {
 		let mut doc = doc((320.0, 200.0));
@@ -637,6 +662,7 @@ mod tests {
 		doc.append(body, pane);
 		let handle = Popover::new()
 			.dismiss(PopoverDismiss::Modal)
+			.key_scope(KeyScope::Local)
 			.open_in(&mut doc, PopoverOwner::Confined(pane))
 			.expect("live owner");
 		let layer = doc.parent(handle.root).expect("the layer holds the card");
@@ -645,10 +671,22 @@ mod tests {
 		assert_eq!(doc.parent(layer), Some(pane), "mounts under its owner");
 		assert_eq!(doc.top_layer(), Some(layer), "presented scoped to the owner");
 		assert!(doc.modal_root().is_none(), "a confined overlay owns no window trap");
+		assert!(!doc.layer_owns_keys(), "a confined overlay must not claim window keys");
+		assert!(!doc.layer_owns_back(), "a confined overlay must not claim window Back");
+		handle.close(&mut doc);
+		doc.update(0.0);
+
+		let back = Popover::new()
+			.key_scope(KeyScope::Back)
+			.open_in(&mut doc, PopoverOwner::Confined(pane))
+			.expect("live owner");
+		doc.update(0.0);
 		assert!(!doc.layer_owns_keys());
+		assert!(!doc.layer_owns_back(), "a confined Back overlay must not claim window Back");
 		doc.set_style(pane, "display:none");
 		doc.update(0.0);
 		assert!(doc.top_layer().is_none(), "a hidden scope cannot own Escape");
+		back.close(&mut doc);
 	}
 
 	/// The mounted layer takes kit's popover sheet through its `data-component`
@@ -854,5 +892,35 @@ mod tests {
 		doc.update(0.0);
 		assert_eq!(fired.get(), 0, "the cleared hook does not run");
 		assert!(doc.top_layer().is_none(), "without a hook the default hide runs");
+	}
+
+	#[test]
+	fn key_scope_applies_to_mounted_and_attached_popovers() {
+		let mut doc = doc((320.0, 200.0));
+		let mounted = Popover::new()
+			.key_scope(KeyScope::Back)
+			.open_window(&mut doc);
+		assert!(doc.layer_owns_back());
+		assert!(!doc.layer_owns_keys());
+		mounted.close(&mut doc);
+		assert!(!doc.layer_owns_back());
+
+		let root = doc.create(Tag::Div);
+		let body = doc.body();
+		doc.append(body, root);
+		Popover::new()
+			.key_scope(KeyScope::Back)
+			.attach(&mut doc, root);
+		Popover::new().attach(&mut doc, root);
+		assert!(!doc.layer_owns_back(), "reattaching without a scope restores the default");
+
+		let attached = Popover::new()
+			.key_scope(KeyScope::Local)
+			.attach(&mut doc, root);
+		assert!(doc.layer_owns_keys());
+		assert!(doc.layer_owns_back());
+		attached.close(&mut doc);
+		assert!(!doc.layer_owns_keys());
+		assert!(!doc.layer_owns_back());
 	}
 }

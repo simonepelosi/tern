@@ -211,7 +211,7 @@ pub fn decode_prefix_into(text: &[u8], out: &mut Vec<u8>) -> bool {
 		group = (group + 1) % 4;
 		i += 1;
 	}
-	true
+	group != 1
 }
 
 /// The first `len` bytes `text` encodes, for sniffing a file header out of a
@@ -224,7 +224,7 @@ pub fn decode_head(text: &[u8], len: usize) -> Option<Vec<u8>> {
 		.iter()
 		.copied()
 		.filter(|b| !b.is_ascii_whitespace())
-		.take(len.div_ceil(3) * 4)
+		.take(len.div_ceil(3).saturating_mul(4))
 		.collect();
 	let mut bytes = STANDARD_PAD_INDIFFERENT.decode(head).ok()?;
 	bytes.truncate(len);
@@ -411,6 +411,11 @@ mod tests {
 		assert_eq!(decode_prefix(b"YWI=x"), (b"ab".to_vec(), false));
 		assert_eq!(decode_prefix(b"YWJj="), (b"abc".to_vec(), false));
 		assert_eq!(decode_prefix(b"YWJj ZA=="), (b"abc".to_vec(), false));
+		assert_eq!(decode_prefix(b"Y"), (Vec::new(), false));
+		assert_eq!(decode_prefix(b"YWJjZ"), (b"abc".to_vec(), false));
+		// Noncanonical trailing bits are still allowed in complete quanta.
+		assert_eq!(decode_prefix(b"YR"), (b"a".to_vec(), true));
+		assert_eq!(decode_prefix(b"YWJ"), (b"ab".to_vec(), true));
 	}
 
 	#[test]
@@ -458,6 +463,8 @@ mod tests {
 		check(b"Y=Jj", b"", false);
 		check(b"YWI=x", b"ab", false);
 		check(b"YWJj====", b"abc", false);
+		check(b"Y", b"", false);
+		check(b"YWJjZ", b"abc", false);
 	}
 
 	#[test]
@@ -480,6 +487,11 @@ mod tests {
 		// Junk past the head is never read.
 		assert_eq!(decode_head(b"YWJjZGVm!!", 4).unwrap(), b"abcd");
 		assert_eq!(decode_head(b"YW!j", 3), None);
+		for len in [(usize::MAX / 4) * 3 + 1, usize::MAX] {
+			assert_eq!(decode_head(b"SGVsbG8=", len).as_deref(), Some(&b"Hello"[..]));
+			assert_eq!(decode_head(b"SGVs\nbG8=", len).as_deref(), Some(&b"Hello"[..]));
+			assert_eq!(decode_head(b"YW!j", len), None);
+		}
 	}
 
 	#[test]

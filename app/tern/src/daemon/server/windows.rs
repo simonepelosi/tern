@@ -18,7 +18,8 @@ pub(super) struct Windows {
 	pub(super) revision:   u64,
 	/// The window keys whose last window, one of this machine's
 	/// ([`ClientKind::Window`]), left without closing for good (killed,
-	/// crashed, quit, its connection lost) and that no window showed since:
+	/// crashed, quit, its connection lost) and that no window of this
+	/// machine showed since, whether or not another machine mirrors them:
 	/// a launch beside another window takes their sessions
 	/// ([`Daemon::dropped_for_launch`]).
 	pub(super) dropped:    stencil_hash::HashSet<String>,
@@ -418,24 +419,28 @@ impl Daemon {
 		fresh: bool,
 		kind: ClientKind,
 	) -> Option<String> {
-		let layout = self.windows.layouts.get(window)?;
-		if fresh && kind == ClientKind::Window && window.is_empty() && self.shown_here(window) {
-			Some(with_new_session(layout))
-		} else {
-			Some(layout.clone())
+		let beside =
+			fresh && kind == ClientKind::Window && window.is_empty() && self.shown_here(window);
+		match self.windows.layouts.get(window) {
+			Some(layout) if beside => Some(with_new_session(layout)),
+			Some(layout) => Some(layout.clone()),
+			None if beside => Some(String::from(r#"{"new_session":true}"#)),
+			None => None,
 		}
 	}
 
-	/// The keys whose structure no window shows: windows a launch or a
-	/// restart reopens. The quick terminal's ([`QUICK_WINDOW`]) is never
-	/// one: its structure waits for the quick terminal to open again.
+	/// The keys whose structure no window of this machine shows
+	/// ([`Daemon::shown_here`]): windows a launch or a restart reopens,
+	/// beside another machine's window that mirrors one. The quick
+	/// terminal's ([`QUICK_WINDOW`]) is never one: its structure waits for
+	/// the quick terminal to open again.
 	pub(super) fn detached(&self) -> impl Iterator<Item = &str> {
 		self
 			.windows
 			.layouts
 			.keys()
 			.map(String::as_str)
-			.filter(move |&key| reopens(key) && !self.shows(key))
+			.filter(move |&key| reopens(key) && !self.shown_here(key))
 	}
 
 
@@ -444,8 +449,8 @@ impl Daemon {
 	/// asking afresh (`fresh`) for the empty key `window` whose structure
 	/// is gone (that window was closed for good while another stayed open)
 	/// or holds nothing ([`Daemon::first_is_bare`]) takes the lowest key no
-	/// window shows: else it would open an empty session beside the windows
-	/// it reopens, launch after launch.
+	/// window of this machine shows: else it would open an empty session
+	/// beside the windows it reopens, launch after launch.
 	pub(super) fn kept_for_first(
 		&self,
 		window: &str,
@@ -562,9 +567,12 @@ impl Daemon {
 	/// Whether a window of the daemon's own user ([`ClientKind::Window`]:
 	/// not a script, nor a client the network service vouched for) shows
 	/// window key `key`, one closed for good aside: a window opening
-	/// afresh makes way for those alone. Another machine's window keeps
-	/// the key it asked for to mirror this machine's window of that key,
-	/// so this machine's window mirrors it in turn, whichever came first.
+	/// afresh makes way for those alone, and those alone keep a launch
+	/// from reopening the key ([`Daemon::detached`]) or taking the sessions
+	/// its window left ([`Windows::dropped`]). Another machine's window
+	/// keeps the key it asked for to mirror this machine's window of that
+	/// key, so this machine's window mirrors it in turn, whichever came
+	/// first.
 	pub(super) fn shown_here(&self, key: &str) -> bool {
 		self
 			.clients
@@ -634,7 +642,6 @@ impl Daemon {
 			.min_by_key(|key| (key.len(), *key))
 			.map(str::to_owned)
 	}
-
 
 	/// Client `from`'s window closed for good, not as the app quit: it no
 	/// longer shows its key, and unless another window holds that

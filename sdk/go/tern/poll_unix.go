@@ -37,6 +37,9 @@ func pollRead(f *os.File, chunks chan<- readResult, done <-chan struct{}) {
 		if errors.Is(err, unix.EINTR) || err == nil && n == 0 {
 			continue
 		}
+		if err == nil && fds[0].Revents&unix.POLLNVAL != 0 {
+			err = unix.EBADF
+		}
 		if err == nil && fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
 			continue
 		}

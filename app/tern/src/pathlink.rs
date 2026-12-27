@@ -131,7 +131,9 @@ fn windows_root(path: &str) -> Option<(&str, &str)> {
 	}
 	if path.starts_with(r"\\") {
 		let end = |from: usize| path[from..].find(sep).map_or(path.len(), |at| from + at);
-		let server = end(2);
+		// A verbatim share has the same server and share after its longer prefix.
+		let unc = r"\\?\UNC\";
+		let server = end(if path.starts_with(unc) { unc.len() } else { 2 });
 		let share = if server < path.len() {
 			end(server + 1)
 		} else {
@@ -290,18 +292,22 @@ pub fn join(dir: &Path, path: &Path) -> PathBuf {
 	out
 }
 
+/// The folder holding `path`, by the rules of the host that owns it; `None`
+/// for a root, a Windows host's (`C:\`) on any machine too.
+pub fn parent(path: &Path) -> Option<&Path> {
+	match path.to_str().filter(|text| !text.starts_with('/')) {
+		Some(text) if windows_absolute(text).is_some() => {
+			windows_split(text).map(|(dir, _)| Path::new(dir))
+		},
+		_ => path.parent(),
+	}
+}
+
 /// `path`'s sibling `name`, spelled as the file tree spells its entries.
 /// `name` is one name whatever it looks like: a POSIX host may hold a file
 /// called `C:`.
 pub fn with_file_name(path: &Path, name: &str) -> PathBuf {
-	let parent = path
-		.to_str()
-		.filter(|text| !text.starts_with('/'))
-		.and_then(windows_split)
-		.map(|(dir, _)| Path::new(dir))
-		.or_else(|| path.parent())
-		.unwrap_or(path);
-	stencil_files::proto::join(parent, name.as_bytes())
+	stencil_files::proto::join(parent(path).unwrap_or(path), name.as_bytes())
 }
 
 /// Local file trees run in the window, bypassing the daemon's translation
@@ -651,6 +657,14 @@ impl Exists {
 		self.known.clear();
 	}
 
+	/// Forgets which paths were missing, to ask about them again; those found
+	/// stay known.
+	pub fn forget_missing(&mut self) {
+		for known in self.known.values_mut() {
+			known.retain(|_, kind| *kind != Kind::Missing);
+		}
+	}
+
 	/// Takes the worker's answers; true when any arrived.
 	#[cfg(native)]
 	pub fn poll(&mut self) -> bool {
@@ -791,6 +805,23 @@ mod tests {
 		assert_eq!(at("/x/y", Path::new(r"D:\proj")).as_os_str(), r"D:\x\y");
 		// `~` is still the home directory.
 		assert_eq!(at("~/notes.txt", cwd), Path::new("/home/me/notes.txt"));
+	}
+
+	#[test]
+	fn a_folder_s_parent_follows_its_hosts_rules_on_any_machine() {
+		for (path, expected) in [
+			("/home/me/project", Some("/home/me")),
+			("/home/me/C:", Some("/home/me")),
+			("/", None),
+			(r"C:\Users\me", Some(r"C:\Users")),
+			(r"C:\Users", Some(r"C:\")),
+			(r"C:\", None),
+			(r"\\box\share", None),
+			(r"\\?\UNC\box\share\src", Some(r"\\?\UNC\box\share\")),
+			(r"\\?\UNC\box\share", None),
+		] {
+			assert_eq!(parent(Path::new(path)), expected.map(Path::new), "{path}");
+		}
 	}
 
 	#[test]
@@ -1007,6 +1038,24 @@ mod tests {
 			8
 		});
 		assert!(asked, "a fresh hover asks again");
+	}
+
+	#[test]
+	fn only_missing_paths_are_asked_again_without_a_fresh_hover() {
+		let mut exists = Exists::default();
+		let (host, found, missing) = (3, Path::new("~/src/a.rs"), Path::new("~/src/b.rs"));
+		exists.ask(host, found, |_| 7);
+		exists.ask(host, missing, |_| 8);
+		assert!(exists.answer(7, Kind::File) && exists.answer(8, Kind::Missing));
+		exists.forget_missing();
+		exists.ask(host, found, |_| unreachable!("its answer is known"));
+		assert_eq!(exists.get(host, found), Some(Kind::File));
+		let mut asked = false;
+		exists.ask(host, missing, |_| {
+			asked = true;
+			9
+		});
+		assert!(asked, "it may have been written since");
 	}
 
 	#[test]

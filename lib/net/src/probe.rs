@@ -8,6 +8,24 @@ use crate::{
 	tls::{self, TlsOpts},
 };
 
+/// A probe's client endpoint for `addr`. Handshake retries can also
+/// batch datagrams, so Windows needs the direct dialer's send path.
+///
+/// # Errors
+/// When the client socket cannot be bound or registered.
+pub fn endpoint(addr: SocketAddr) -> std::io::Result<noq::Endpoint> {
+	let local = if addr.is_ipv6() {
+		SocketAddr::from(([0u16; 8], 0))
+	} else {
+		SocketAddr::from(([0u8; 4], 0))
+	};
+	if cfg!(windows) {
+		crate::live::endpoint(local)
+	} else {
+		noq::Endpoint::client(local)
+	}
+}
+
 /// The node whose key (hybrid, or Ed25519 before the cutoff) `addr`
 /// presents for `alpn`.
 ///
@@ -35,12 +53,7 @@ pub async fn probe(addr: SocketAddr, alpn: &'static [u8], timeout: Duration) -> 
 		legacy_until:    crate::LEGACY_UNTIL,
 	};
 	let config = tls::probe_config(Arc::default(), &opts).ok()?;
-	let local = if addr.is_ipv6() {
-		SocketAddr::from(([0u16; 8], 0))
-	} else {
-		SocketAddr::from(([0u8; 4], 0))
-	};
-	let endpoint = noq::Endpoint::client(local).ok()?;
+	let endpoint = endpoint(addr).ok()?;
 	let name = std::str::from_utf8(alpn)
 		.ok()
 		.filter(|name| rustls::pki_types::ServerName::try_from(*name).is_ok())

@@ -31,6 +31,7 @@ stencil-textbuf = { workspace = true, optional = true }
 stencil-ui = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tracing.workspace = true
+unicode-bidi.workspace = true
 web-time = { workspace = true, optional = true }
 xutf.workspace = true
 

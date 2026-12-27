@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, TypeAlias, get_args
@@ -117,17 +118,11 @@ def split(inner: bytes) -> Message | None:
     return Message(verb, tuple(params), inner[pos:])
 
 
+_LEADING_PARAMETER: Final = re.compile(rb"[A-Za-z0-9_-]++=[!-:<-~]*+;")
+
+
 def _leads_with_parameter(body: bytes, at: int) -> bool:
-    n = len(body)
-    i = at
-    while i < n and _key_byte(body[i]):
-        i += 1
-    if i == at or i >= n or body[i] != 0x3D:
-        return False
-    i += 1
-    while i < n and _value_byte(body[i]):
-        i += 1
-    return i < n and body[i] == 0x3B
+    return _LEADING_PARAMETER.match(body, at) is not None
 
 
 def _chunk_end(body: bytes, start: int, limit: int) -> int:
@@ -136,16 +131,23 @@ def _chunk_end(body: bytes, start: int, limit: int) -> int:
     if target >= n:
         return n
 
-    def safe(at: int) -> bool:
-        return body[at] & 0xC0 != 0x80 and not _leads_with_parameter(body, at)
-
-    for at in range(target, start, -1):
-        if safe(at):
-            return at
-    for at in range(target + 1, n):
-        if safe(at):
-            return at
-    return n
+    # Every byte of a parameter's key leads with that parameter, and the byte
+    # on either side of the key does not, so one look decides a whole key.
+    at = target
+    if _leads_with_parameter(body, at):
+        while at > start and _key_byte(body[at]):
+            at -= 1
+    while at > start and body[at] & 0xC0 == 0x80:
+        at -= 1
+    if at > start:
+        return at
+    at = target + 1
+    while at < n and body[at] & 0xC0 == 0x80:
+        at += 1
+    if _leads_with_parameter(body, at):
+        while _key_byte(body[at]):
+            at += 1
+    return at
 
 
 def chunks(body: bytes, limit: int) -> Iterator[bytes]:
@@ -155,6 +157,24 @@ def chunks(body: bytes, limit: int) -> Iterator[bytes]:
         end = _chunk_end(body, start, limit)
         yield body[start:end]
         start = end
+
+
+def _head(verb: str, params: Sequence[tuple[str, str]]) -> tuple[bytes, bytes]:
+    """`verb` and `params` as framed; raises `ValueError` for a byte the framing does not allow.
+
+    An ESC there would end the message early and leave the rest to the terminal
+    as escape sequences.
+    """
+    name = verb.encode("utf-8")
+    if not name or not all(_value_byte(b) for b in name):
+        raise ValueError(f"invalid verb {verb!r}")
+    head = bytearray()
+    for key, value in params:
+        segment = f"{key}={value}".encode()
+        if _parameter(segment) != (key, value):
+            raise ValueError(f"invalid parameter {key!r}={value!r}: a value is printable ASCII without spaces or ';'")
+        head += segment + b";"
+    return name, bytes(head)
 
 
 def encode(
@@ -168,20 +188,21 @@ def encode(
     """Frames one message as APC strings, chunked when `body` is over `limit`.
 
     `chunk` is the chunk id, or a function giving one; it is used only when
-    the body has to be chunked.
+    the body has to be chunked. Raises `ValueError` when the verb, a parameter
+    or the chunk id holds a byte that the framing does not allow.
     """
-    head = "".join(f"{k}={v};" for k, v in params).encode("ascii")
-    prefix = b"\x1b_tsp;" + verb.encode("ascii") + b";"
+    name, head = _head(verb, params)
+    prefix = b"\x1b_tsp;" + name + b";"
     if len(body) <= limit:
         return prefix + head + body + ST
-    cid = (chunk() if callable(chunk) else chunk).encode("ascii")
+    _, cid = _head(verb, (("c", chunk() if callable(chunk) else chunk),))
     pieces = list(chunks(body, limit))
     out = bytearray()
     for i, piece in enumerate(pieces):
         out += prefix
         if i == 0:
             out += head
-        out += b"c=" + cid + b";"
+        out += cid
         if i < len(pieces) - 1:
             out += b"m=1;"
         out += piece + ST
@@ -294,11 +315,13 @@ def blob(data: bytes, mime: str | None = None) -> Outgoing:
     """A blob (`b`): body standard base64, `mime` the only parameter.
 
     The id is not sent (Tern hashes the bytes); see `blob_id`.
-    Raises `ValueError` for more than 16 MiB.
+    Raises `ValueError` for more than 16 MiB, or a `mime` that is not printable
+    ASCII without spaces or `;`.
     """
     if len(data) > MAX_BLOB:
         raise ValueError(f"blob of {len(data)} bytes is over {MAX_BLOB}")
     params = (("mime", mime),) if mime is not None else ()
+    _head("b", params)
     return Outgoing("b", base64.b64encode(data).decode("ascii"), params)
 
 

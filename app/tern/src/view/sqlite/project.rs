@@ -38,6 +38,7 @@ use crate::{
 	settings::sqlite::PROJECT_EXTENSION,
 	view::{
 		Tern,
+		ask::Question,
 		file::{self, DocHandle, SaveState},
 		guard,
 		keymap::{self, SqliteChord, sqlite::tools::Key as Chord},
@@ -58,7 +59,7 @@ pub struct Io {
 /// What an [`Io`] does.
 enum Job {
 	/// Reads the file: for the block's open (`open`), else only to know
-	/// what it holds ([`modified`]).
+	/// what it holds ([`unsaved`]).
 	Read {
 		/// The open waits for it.
 		open: bool,
@@ -69,6 +70,8 @@ enum Job {
 		xml:   String,
 		/// Close the project once saved.
 		close: bool,
+		/// The fileless SQL tabs it holds ([`execute::fileless`]).
+		tabs:  Vec<(u32, u64)>,
 	},
 }
 
@@ -85,12 +88,19 @@ pub fn read(app: &mut Tern, id: u64, path: PathBuf) {
 
 /// Writes block `id`'s project `xml` to `path` (its document on the
 /// block's host); once written it is the block's project file ([`saved`]).
-pub fn write(app: &mut Tern, id: u64, path: PathBuf, xml: String, close: bool) {
-	start_io(app, id, path, Job::Write { xml, close });
+pub fn write(
+	app: &mut Tern,
+	id: u64,
+	path: PathBuf,
+	xml: String,
+	close: bool,
+	tabs: Vec<(u32, u64)>,
+) {
+	start_io(app, id, path, Job::Write { xml, close, tabs });
 }
 
 /// Starts `job` on `path` as block `id`'s document, replacing any it had
-/// (a read for [`modified`] only gives way).
+/// (a read for [`unsaved`] only gives way).
 fn start_io(app: &mut Tern, id: u64, path: PathBuf, job: Job) {
 	let file = host_file(id, &path);
 	let create = matches!(job, Job::Write { .. });
@@ -110,7 +120,7 @@ fn start_io(app: &mut Tern, id: u64, path: PathBuf, job: Job) {
 }
 
 /// Takes block `id`'s project file read or write once it ended, and reads
-/// the project file for [`modified`] when its contents aren't known;
+/// the project file for [`unsaved`] when its contents aren't known;
 /// whether anything landed.
 pub fn poll(app: &mut Tern, id: u64) -> bool {
 	let Some(view) = app.stage.registered::<crate::view::sqlite::SqliteView>(id) else {
@@ -180,7 +190,7 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 				super::project_read(app, id, &path, ended);
 			}
 		},
-		Job::Write { xml, close } => match ended {
+		Job::Write { xml, close, tabs } => match ended {
 			Ok(_) => {
 				if let Some(view) = app
 					.stage
@@ -194,7 +204,7 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 					&tr!("sqlite.project.saved_the_project"),
 					&crate::session::display_path(&path),
 				);
-				saved(app, id, &path, close);
+				saved(app, id, &path, close, &tabs);
 			},
 			Err(why) => {
 				tracing::warn!(id, path = %path.display(), error = %why, "couldn't save the project");
@@ -260,10 +270,11 @@ fn has_file(app: &Tern, id: u64) -> bool {
 }
 
 /// Save Project: to the block's project file, or asks where first;
-/// `close` closes the project once saved.
+/// `close` closes the project once saved. Every save that does not start or
+/// fails stops a close waiting for it ([`execute::project_unsaved`]).
 pub fn save(app: &mut Tern, id: u64, close: bool) {
 	if !has_file(app, id) {
-		return;
+		return execute::project_unsaved(app, id);
 	}
 	match app
 		.session
@@ -280,7 +291,7 @@ pub fn save(app: &mut Tern, id: u64, close: bool) {
 /// `.sqbpro`, beside it).
 pub fn ask_save_as(app: &mut Tern, id: u64, close: bool) {
 	if !has_file(app, id) {
-		return;
+		return execute::project_unsaved(app, id);
 	}
 	let block = app.session.pane(id).and_then(Pane::sqlite);
 	let current = block.and_then(|b| b.project_file.clone());
@@ -338,8 +349,9 @@ fn current(app: &Tern, id: u64) -> Option<Project> {
 /// database, read-only, pragmas and attachments); `close` closes it after.
 pub fn save_to(app: &mut Tern, id: u64, path: &Path, close: bool) {
 	execute::flush(app, id);
+	let tabs = execute::fileless(app, id);
 	let Some(project) = current(app, id) else {
-		return;
+		return execute::project_unsaved(app, id);
 	};
 	let expanded = project.structure.expanded.clone();
 	app.session
@@ -349,7 +361,14 @@ pub fn save_to(app: &mut Tern, id: u64, path: &Path, close: bool) {
 		.registered_mut::<crate::view::sqlite::SqliteView>(id)
 		.filter(|v| v.is_open())
 	else {
-		return;
+		// Its XML takes the connection: a project that never opened has none.
+		stencil_kit::toast_level(
+			&mut app.ui,
+			ToastLevel::Error,
+			&tr!("sqlite.project.couldn_t_save_the_project"),
+			&crate::session::display_path(path),
+		);
+		return execute::project_unsaved(app, id);
 	};
 	tools::run_shown(
 		view,
@@ -358,21 +377,24 @@ pub fn save_to(app: &mut Tern, id: u64, path: &Path, close: bool) {
 		Reload::Status,
 		Op::ProjectXml { project: Box::new(project), path: path.to_path_buf() },
 		crate::session::display_path(path),
-		tools::Then::ProjectSaved { path: path.to_path_buf(), close },
+		tools::Then::ProjectSaved { path: path.to_path_buf(), close, tabs },
 	);
+	// A close waiting for it may have waited in the path's dialog before.
+	super::bound_step(app, id);
 	app.render();
 }
 
 /// A save to `path` worked: it is the block's project file now, in the
-/// recent list; a save the close sequence asked for lets it go on.
-pub fn saved(app: &mut Tern, id: u64, path: &Path, close: bool) {
+/// recent list; a save the close sequence asked for lets it go on. `tabs`:
+/// the fileless SQL tabs it holds.
+pub fn saved(app: &mut Tern, id: u64, path: &Path, close: bool, tabs: &[(u32, u64)]) {
 	tracing::debug!(id, path = %path.display(), "project saved");
 	app.session
 		.set_sqlite_project_file(id, Some(path.to_path_buf()));
 	if let Some(block) = app.session.pane(id).and_then(Pane::sqlite).cloned() {
 		super::remember(app, &block, Some(path));
 	}
-	execute::project_saved(app, id);
+	execute::project_saved(app, id, tabs);
 	if close {
 		super::cleared(app, id, super::Stage::Project);
 	}
@@ -398,35 +420,30 @@ pub fn save_all(app: &mut Tern, id: u64) {
 	app.render();
 }
 
-/// Whether saving block `id`'s project now would change its file.
+/// What saving block `id`'s project now would write, if that changes its
+/// file.
 ///
 /// That is something other
 /// than its file holds (the file read back through the same writer, so
 /// only what a project stores counts): its browse settings, tabs and
 /// layout, and the connection's read-only state, project pragmas and
 /// attachments as they are now (DB4S marks the project changed by them).
-pub fn modified(app: &Tern, id: u64) -> bool {
-	let Some(path) = app
+pub fn unsaved(app: &Tern, id: u64) -> Option<String> {
+	let path = app
 		.session
 		.pane(id)
 		.and_then(Pane::sqlite)
-		.and_then(|b| b.project_file.clone())
-	else {
-		return false;
-	};
-	let (Some(view), Some(mut now)) =
-		(app.stage.registered::<crate::view::sqlite::SqliteView>(id), current(app, id))
-	else {
-		return false;
-	};
+		.and_then(|b| b.project_file.clone())?;
+	let view = app
+		.stage
+		.registered::<crate::view::sqlite::SqliteView>(id)?;
+	let mut now = current(app, id)?;
 	let columns = |t: &stencil_db::sqlite::ident::ObjectId| sqbpro::schema_columns(&view.schema, t);
 	// What the file held when last read or written (not known yet: a read
 	// is on its way, nothing to ask about).
-	let Some((_, xml)) = view.project_disk.as_ref().filter(|(p, _)| *p == path) else {
-		return false;
-	};
-	let Some(disk) = sqbpro::read(xml, &path, columns).ok() else {
-		return true;
+	let (_, xml) = view.project_disk.as_ref().filter(|(p, _)| *p == path)?;
+	let Ok(disk) = sqbpro::read(xml, &path, columns) else {
+		return Some(sqbpro::write(&now, &path, columns));
 	};
 	// The database is the block's own: it can't have changed under it. The
 	// rest is the connection as it is now (closed: as the file says).
@@ -440,7 +457,8 @@ pub fn modified(app: &Tern, id: u64) -> bool {
 		now.pragmas.clone_from(&disk.pragmas);
 		now.attached.clone_from(&disk.attached);
 	}
-	sqbpro::write(&now, &path, columns) != sqbpro::write(&disk, &path, columns)
+	Some(sqbpro::write(&now, &path, columns))
+		.filter(|xml| *xml != sqbpro::write(&disk, &path, columns))
 }
 
 /// The close sequence's project question.
@@ -484,7 +502,7 @@ pub fn ask_close(
 		cancel:   Some(2),
 		checkbox: None,
 	};
-	super::message_box_then(app, message, then);
+	super::message_box_once(app, &[id], Question::safe(message), then);
 	true
 }
 

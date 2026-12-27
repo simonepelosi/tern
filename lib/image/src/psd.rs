@@ -476,10 +476,7 @@ fn planes(bytes: &[u8], document: &Document<'_>, needed: usize) -> Result<Vec<Ve
 		},
 		2 | 3 => {
 			let total = plane.checked_mul(needed).ok_or(Error::TooLarge)?;
-			let all = plane
-				.checked_mul(document.channels)
-				.ok_or(Error::TooLarge)?;
-			let inflated = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, all)
+			let mut inflated = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, total)
 				.or_else(|e| match e.status {
 					// Only the needed channels' worth may be read before the
 					// limit stops it; anything else is broken data.
@@ -489,11 +486,9 @@ fn planes(bytes: &[u8], document: &Document<'_>, needed: usize) -> Result<Vec<Ve
 						detail = format!("{:?}", e.status)
 					))),
 				})?;
-			let mut inflated = inflated;
 			if inflated.len() < total {
 				return Err(truncated());
 			}
-			inflated.truncate(total);
 			if compression == 3 {
 				for line in inflated.chunks_exact_mut(row.max(1)) {
 					unpredict(line, document.depth, document.width);
@@ -714,6 +709,23 @@ mod tests {
 		let half = 0.5f32.to_be_bytes();
 		let float = psd((3, 1, 1, 32, 3), &[], &[], None, &raw(&[&one, &half, &[0; 4]]));
 		assert_eq!(pixels(&float), [Rgba8([255, 188, 0, 255])]);
+	}
+
+	#[test]
+	fn zip_stops_after_the_composite_channels() {
+		// A stored block missing the last sample and four-byte zlib checksum.
+		let samples = [10, 20, 30, 40, 50, 60, 70, 80];
+		let data = miniz_oxide::deflate::compress_to_vec_zlib(&samples, 0);
+		for compression in [2u16, 3] {
+			let mut image = compression.to_be_bytes().to_vec();
+			image.extend(&data[..data.len() - 5]);
+
+			// A saved selection can be skipped, but merged alpha is required.
+			let file = psd((4, 1, 2, 8, 3), &[], &[], None, &image);
+			assert_eq!(pixels(&file), [Rgba8([10, 30, 50, 255]), Rgba8([20, 40, 60, 255])]);
+			let file = psd((4, 1, 2, 8, 3), &[], &[], Some(-1), &image);
+			assert!(decode(Format::Psd, &file, Limits::NONE).is_err());
+		}
 	}
 
 	#[test]

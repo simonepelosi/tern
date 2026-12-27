@@ -865,11 +865,11 @@ pub fn classify_custom_format(code: &str) -> DateKind {
 				i += 1;
 			},
 			b'a' | b'A' => {
-				let rest = &trimmed[i..];
-				if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("am/pm") {
+				let rest = &bytes[i..];
+				if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"am/pm") {
 					has_time = true;
 					i += 5;
-				} else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("a/p") {
+				} else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"a/p") {
 					has_time = true;
 					i += 3;
 				} else {
@@ -2385,6 +2385,12 @@ mod tests {
 		assert_eq!(classify_custom_format("[$USD] #,##0.00"), DateKind::None);
 		assert_eq!(classify_custom_format("0.00\" days\""), DateKind::None);
 		assert_eq!(classify_custom_format("General"), DateKind::None);
+		// An 'a'/'A' before a multi-byte character must not slice inside it.
+		assert_eq!(classify_custom_format("a一"), DateKind::None);
+		assert_eq!(classify_custom_format("a一二"), DateKind::None);
+		assert_eq!(classify_custom_format("yyyy\"年\"m\"月\"d\"日\" a一"), DateKind::Date);
+		assert_eq!(classify_custom_format("h:mm AM/PM"), DateKind::Time);
+		assert_eq!(classify_custom_format("h:mm a/p"), DateKind::Time);
 
 		// End-to-end 1904 workbook test via virtual table.
 		let dir = tempfile::tempdir().unwrap();

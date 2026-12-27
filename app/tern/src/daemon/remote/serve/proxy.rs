@@ -346,6 +346,7 @@ pub(super) fn stamp(
 				window:   window.clone(),
 				fresh:    *fresh,
 				every:    *every,
+				native:   false,
 			};
 			Ok(Bytes::from(hello.encode()))
 		},

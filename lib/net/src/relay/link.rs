@@ -62,7 +62,7 @@ use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, Message, WebSocket
 use url::{Host, Url};
 
 use super::{
-	RelayError, RelayIdentity, RelayTarget, Relaying,
+	CloseFrame, RelayError, RelayIdentity, RelayTarget, Relaying,
 	proto::{
 		self, Frame, MAX_DATAGRAM, MAX_MESSAGE, MAX_SIGNAL, OFFER, PATH, PROTOCOL, PROTOCOL_V2,
 		PROTOCOL_V3, PROTOCOL_V4, max_send_to,
@@ -98,12 +98,13 @@ const REDIAL_DOUBLINGS: u32 = 5;
 const PING_EVERY: Duration = Duration::from_secs(15);
 /// How long a ping may go unanswered before the link counts as dead.
 const PONG_WAIT: Duration = Duration::from_secs(5);
-/// How long a [`RelayLink::check`] ping may go unanswered.
+/// How long a [`RelayLink::check`] ping may go unanswered, the write it
+/// waits behind included.
 const CHECK_WAIT: Duration = Duration::from_secs(1);
-/// How long one write (at most [`OUT_CAP`]) may take before the link counts
-/// as dead: no ping goes out, and no deadline is looked at, while the socket
-/// takes nothing. As long as a ping may take, and well within a relayed
-/// connection's idle timeout, so the connection outlives the redial.
+/// How long the connection may take to accept one message before the link
+/// counts as dead. The relay (or a middlebox) can stop taking data without
+/// closing the connection, and no ping gets out behind a blocked write.
+/// Leave time to redial before a relayed connection's idle timeout.
 const WRITE_WAIT: Duration = Duration::from_secs(5);
 /// A link that lived shorter than this counts as a failed dial (so a relay
 /// that drops every link at once is not redialed in a tight loop).
@@ -286,23 +287,23 @@ struct LinkStatus {
 	observed:   Option<SocketAddr>,
 	/// When the current (or last) link came up.
 	up_at:      Option<Instant>,
-	/// Whether the relay welcomed the current (or last) link: it took the
-	/// node's proof, so the link lived.
-	welcomed:   bool,
 }
 
 /// The links as their watchers see them.
 #[derive(Default)]
 struct LinkState {
 	/// Whether a link is up.
-	up:      bool,
+	up:       bool,
+	/// Whether the relay welcomed the current (or last) link: it took the
+	/// node's proof, so the link lived.
+	welcomed: bool,
 	/// How many links came up so far: the current one's number.
-	links:   u64,
+	links:    u64,
 	/// The protocol version the current (or last) link speaks: 1 to 4.
-	version: u8,
+	version:  u8,
 	/// Why the last link that ended did (kept while the next one is up,
 	/// for a watcher that saw neither change).
-	ended:   Option<RelayError>,
+	ended:    Option<RelayError>,
 }
 
 /// The frames for the writer, and whether they may be added to.
@@ -462,7 +463,7 @@ impl Reaching {
 							break Ok(());
 						}
 					},
-					Err(broadcast::error::RecvError::Closed) => break Err(RelayError::Ended),
+					Err(broadcast::error::RecvError::Closed) => break Err(RelayError::Ended(None)),
 				},
 				why = ended(up, *link) => break Err(why),
 			}
@@ -478,8 +479,8 @@ impl Reaching {
 /// that ended ([`RelayError::Ended`] without one).
 async fn ended(up: &mut watch::Receiver<LinkState>, link: u64) -> RelayError {
 	match up.wait_for(|state| !state.up || state.links != link).await {
-		Ok(state) => state.ended.clone().unwrap_or(RelayError::Ended),
-		Err(_) => RelayError::Ended,
+		Ok(state) => state.ended.clone().unwrap_or(RelayError::Ended(None)),
+		Err(_) => RelayError::Ended(None),
 	}
 }
 
@@ -702,6 +703,30 @@ impl RelayLink {
 		}
 	}
 
+	/// Waits (at most `within`) for the relay to have welcomed the node on a
+	/// link that is up: it took the node's proof, and peers reach the node
+	/// there. Returns that link's number for [`RelayLink::wait_down`].
+	///
+	/// # Errors
+	/// As [`RelayLink::wait_up`]'s.
+	pub async fn wait_welcomed(&self, within: Duration) -> Result<u64, RelayError> {
+		let mut up = self.shared.up.subscribe();
+		let welcomed = up.wait_for(|state| state.up && state.welcomed);
+		match tokio::time::timeout(within, welcomed).await {
+			Ok(Ok(state)) => Ok(state.links),
+			_ => Err(self.last_error().unwrap_or(RelayError::Timeout(within))),
+		}
+	}
+
+	/// Waits until the link numbered by [`RelayLink::wait_welcomed`] has
+	/// ended, even if its replacement is already up.
+	pub async fn wait_down(&self, number: u64) {
+		let mut up = self.shared.up.subscribe();
+		let _ = up
+			.wait_for(|state| !state.up || state.links != number)
+			.await;
+	}
+
 	/// Sends `payload` to `peer` as a signal; whether it was queued: not
 	/// when the link is down, does not speak v3 (or, for a hybrid `peer`,
 	/// v4) or its queue is full, or `payload` is longer than 4096 bytes
@@ -876,14 +901,14 @@ impl RelayLink {
 					Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => if let Some(key) = known() {
 						return Ok(key);
 					},
-					Err(broadcast::error::RecvError::Closed) => return Err(RelayError::Ended),
+					Err(broadcast::error::RecvError::Closed) => return Err(RelayError::Ended(None)),
 				},
 				rejected = rejects.recv() => match rejected {
 					Ok(SignalReject { peer: rejected, kind: SignalRejectKind::NoPeer }) if rejected == peer => {
 						return Err(RelayError::NoPeer(peer));
 					},
 					Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {},
-					Err(broadcast::error::RecvError::Closed) => return Err(RelayError::Ended),
+					Err(broadcast::error::RecvError::Closed) => return Err(RelayError::Ended(None)),
 				},
 				why = ended(&mut up, link) => return Err(why),
 			}
@@ -911,10 +936,9 @@ impl RelayLink {
 	}
 
 	/// Asks the link to prove itself now (a relayed connection stalled): a
-	/// ping that, unanswered within a second, has the link redialed. A write
-	/// in progress goes first, and has the link redialed when it is stuck
-	/// ([`WRITE_WAIT`]). A link that is down dials at its soonest rather than
-	/// after a long backoff.
+	/// ping that, unanswered within a second, has the link redialed, a write
+	/// still in progress or not. A link that is down dials at its soonest
+	/// rather than after a long backoff.
 	pub fn check(&self) {
 		self.shared.check.notify_one();
 	}
@@ -977,11 +1001,7 @@ impl Shared {
 	fn came_up(&self, version: u8) {
 		let v2 = version >= 2;
 		let now = Instant::now();
-		{
-			let mut status = self.status.lock();
-			status.up_at = Some(now);
-			status.welcomed = false;
-		}
+		self.status.lock().up_at = Some(now);
 		{
 			let mut table = self.table.lock();
 			table.forget_routes();
@@ -1004,6 +1024,7 @@ impl Shared {
 		self.wake.notify_one();
 		self.up.send_modify(|state| {
 			state.up = true;
+			state.welcomed = false;
 			state.links += 1;
 			state.version = version;
 		});
@@ -1129,11 +1150,9 @@ impl Shared {
 				Frame::Gone { route } => self.gone(route),
 				Frame::Pong(n) => pong = Some(n),
 				Frame::Welcome { observed } => {
-					{
-						let mut status = self.status.lock();
-						status.observed = Some(observed);
-						status.welcomed = true;
-					}
+					self.status.lock().observed = Some(observed);
+					self.up.send_modify(|state| state.welcomed = true);
+					tracing::info!(relay = %self.target.url, "the relay link is up");
 					self.observed.send_if_modified(|current| {
 						let changed = *current != Some(observed);
 						*current = Some(observed);
@@ -1195,8 +1214,16 @@ async fn run(shared: Arc<Shared>) {
 				shared.status.lock().last_error = None;
 				let began = Instant::now();
 				let ended = carry(&shared, link, version).await;
-				let welcomed = shared.status.lock().welcomed;
-				tracing::warn!(error = %ended, welcomed, relay = %shared.target.url, "the relay link ended");
+				let welcomed = shared.up.borrow().welcomed;
+				let close = ended.close_frame();
+				tracing::warn!(
+					error = %ended,
+					close_code = close.map(|close| close.code),
+					close_reason = close.and_then(CloseFrame::shown_reason),
+					welcomed,
+					relay = %shared.target.url,
+					"the relay link ended"
+				);
 				failures = if welcomed && began.elapsed() >= SHORT_LIVED {
 					0
 				} else {
@@ -1210,7 +1237,17 @@ async fn run(shared: Arc<Shared>) {
 			Err(error) => {
 				failures += 1;
 				let wait = redial_after(&error, failures, false);
-				tracing::info!(error = %error, failures, retry_in = ?wait.0, relay = %shared.target.url, "cannot reach the relay");
+				let close = error.close_frame();
+				tracing::info!(
+					error = %error,
+					status = error.upgrade_status(),
+					close_code = close.map(|close| close.code),
+					close_reason = close.and_then(CloseFrame::shown_reason),
+					failures,
+					retry_in = ?wait.0,
+					relay = %shared.target.url,
+					"cannot reach the relay"
+				);
 				shared.status.lock().last_error = Some(error);
 				wait
 			},
@@ -1319,7 +1356,7 @@ async fn dial(shared: &Shared) -> Result<(WebSocketStream<Stream>, u8), RelayErr
 	}
 	let mut first = None;
 	while let Some(opened) = race.join_next().await {
-		let error = match opened.unwrap_or(Err(RelayError::Ended)) {
+		let error = match opened.unwrap_or(Err(RelayError::Ended(None))) {
 			Ok((stream, authority)) => match link_up(shared, stream, &authority).await {
 				Ok(up) => return Ok(up),
 				Err(error) if refused(&error) => return Err(error),
@@ -1329,7 +1366,7 @@ async fn dial(shared: &Shared) -> Result<(WebSocketStream<Stream>, u8), RelayErr
 		};
 		first.get_or_insert(error);
 	}
-	Err(first.unwrap_or(RelayError::Ended))
+	Err(first.unwrap_or(RelayError::Ended(None)))
 }
 
 /// Whether `error` is the relay's own answer, which another connection
@@ -1390,10 +1427,10 @@ async fn link_up(
 	loop {
 		let message = ws::next(&mut link)
 			.await
-			.ok_or(RelayError::Ended)?
+			.ok_or(RelayError::Ended(None))?
 			.map_err(|error| RelayError::Broken(Arc::new(error)))?;
 		if message.is_close() {
-			return Err(RelayError::Ended);
+			return Err(RelayError::Ended(CloseFrame::of(&message)));
 		}
 		if !message.is_binary() {
 			continue;
@@ -1431,7 +1468,9 @@ async fn link_up(
 }
 
 /// Carries the link (speaking protocol `version`) until it ends, and why it
-/// did.
+/// did. One message is written at a time, beside the reads and the
+/// deadlines: a write the relay does not take ends the link after
+/// [`WRITE_WAIT`], as a ping it does not answer does after its own wait.
 async fn carry<S>(shared: &Shared, mut link: WebSocketStream<S>, version: u8) -> RelayError
 where
 	S: AsyncRead + AsyncWrite + Unpin,
@@ -1440,17 +1479,24 @@ where
 	let mut pinged: u64 = 0;
 	let mut next_ping = Instant::now() + PING_EVERY;
 	let mut pong_due: Option<(u64, Instant)> = None;
+	// By when the message being written must be. The next ping waits for it.
+	let mut write_due: Option<Instant> = None;
 	loop {
-		let wake_at = pong_due.map_or(next_ping, |(_, due)| due.min(next_ping));
+		let next = write_due.unwrap_or(next_ping);
+		let wake_at = pong_due.map_or(next, |(_, due)| due.min(next));
 		tokio::select! {
-			message = ws::next(&mut link) => {
-				let message = match message {
-					Some(Ok(message)) => message,
-					Some(Err(error)) => return RelayError::Broken(Arc::new(error)),
-					None => return RelayError::Ended,
+			turn = ws::turn(&mut link, write_due.is_some()) => {
+				let message = match turn {
+					Ok(ws::Turn::Message(message)) => message,
+					Ok(ws::Turn::Written) => {
+						write_due = None;
+						continue;
+					},
+					Ok(ws::Turn::Closed) => return RelayError::Ended(None),
+					Err(error) => return RelayError::Broken(Arc::new(error)),
 				};
 				if message.is_close() {
-					return RelayError::Ended;
+					return RelayError::Ended(CloseFrame::of(&message));
 				}
 				if message.is_binary() {
 					let message = Bytes::from(message.into_payload());
@@ -1461,15 +1507,14 @@ where
 					}
 				}
 			},
-			() = shared.wake.notified() => {
-				let batch = shared.out.lock().take(Instant::now());
+			() = shared.wake.notified(), if write_due.is_none() => {
+				let now = Instant::now();
+				let batch = shared.out.lock().take(now);
 				if let Some(batch) = batch {
-					let sent = ws::send(&mut link, Message::binary(batch));
-					match tokio::time::timeout(WRITE_WAIT, sent).await {
-						Ok(Ok(())) => {},
-						Ok(Err(error)) => return RelayError::Broken(Arc::new(error)),
-						Err(_) => return RelayError::Timeout(WRITE_WAIT),
+					if let Err(error) = ws::queue(&mut link, Message::binary(batch)) {
+						return RelayError::Broken(Arc::new(error));
 					}
+					write_due = Some(now + WRITE_WAIT);
 				}
 			},
 			() = shared.check.notified() => {
@@ -1486,7 +1531,11 @@ where
 				{
 					return RelayError::Timeout(PONG_WAIT);
 				}
-				if now >= next_ping {
+				if let Some(due) = write_due {
+					if now >= due {
+						return RelayError::Timeout(WRITE_WAIT);
+					}
+				} else if now >= next_ping {
 					next_ping = now + PING_EVERY;
 					if pong_due.is_none() {
 						pinged += 1;
@@ -1679,16 +1728,16 @@ mod tests {
 		let secs = Duration::from_secs_f64;
 		// The quick steps: at once, then up to 2 s.
 		for failures in 0..QUICK_STEPS {
-			let (wait, soonest) = redial_after(&RelayError::Ended, failures, false);
+			let (wait, soonest) = redial_after(&RelayError::Ended(None), failures, false);
 			assert_eq!(wait, soonest, "{failures}");
 			assert!(wait <= secs(2.0), "{failures}: {wait:?}");
 		}
 		// Then doubling, jittered by up to a fifth.
-		let (wait, soonest) = redial_after(&RelayError::Ended, QUICK_STEPS, false);
+		let (wait, soonest) = redial_after(&RelayError::Ended(None), QUICK_STEPS, false);
 		assert!((secs(3.2)..=secs(4.0)).contains(&wait), "{wait:?}");
 		assert!(soonest <= secs(2.0), "{soonest:?}");
 		for failures in [QUICK_STEPS + REDIAL_DOUBLINGS, 1000, u32::MAX - 1] {
-			let (wait, soonest) = redial_after(&RelayError::Ended, failures, false);
+			let (wait, soonest) = redial_after(&RelayError::Ended(None), failures, false);
 			assert!((secs(51.2)..=secs(64.0)).contains(&wait), "{failures}: {wait:?}");
 			assert!(soonest <= secs(2.0), "{failures}: {soonest:?}");
 		}
@@ -1843,6 +1892,233 @@ mod tests {
 		});
 		assert!(queued, "the link is up");
 		assert!(matches!(ended, Ok(RelayError::Timeout(_))), "{ended:?}");
+	}
+
+	/// The log says why the relay ended a link, up or not yet, and with what
+	/// HTTP status it refused one. What the relay wrote stays on its line.
+	#[tokio::test]
+	async fn the_log_says_why_the_relay_ended_or_refused_a_link() {
+		use tokio::net::TcpListener;
+		use tokio_websockets::{CloseCode, ServerBuilder};
+
+		#[derive(Clone, Debug, Default)]
+		struct Event {
+			status:       Option<u64>,
+			close_code:   Option<u64>,
+			close_reason: Option<String>,
+		}
+		impl tracing::field::Visit for Event {
+			fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+				match field.name() {
+					"status" => self.status = Some(value),
+					"close_code" => self.close_code = Some(value),
+					_ => {},
+				}
+			}
+
+			fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+				if field.name() == "close_reason" {
+					self.close_reason = Some(format!("{value:?}"));
+				}
+			}
+		}
+		#[derive(Clone, Default)]
+		struct Capture(Arc<Mutex<Vec<Event>>>);
+		impl tracing::Subscriber for Capture {
+			fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+				*meta.level() <= tracing::Level::INFO
+			}
+
+			fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+				tracing::span::Id::from_u64(1)
+			}
+
+			fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+			fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+			fn event(&self, event: &tracing::Event<'_>) {
+				let mut fields = Event::default();
+				event.record(&mut fields);
+				if fields.status.is_some() || fields.close_code.is_some() {
+					self.0.lock().push(fields);
+				}
+			}
+
+			fn enter(&self, _: &tracing::span::Id) {}
+
+			fn exit(&self, _: &tracing::span::Id) {}
+		}
+
+		// With one subscriber in the process, a log call another test's thread
+		// makes first is cached as disabled for all; with two, each is asked.
+		let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+		let capture = Capture::default();
+		// The link's task runs on this thread too.
+		let _logging = tracing::subscriber::set_default(capture.clone());
+
+		let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+		let url = format!("http://{}", listener.local_addr().expect("address"));
+		let relaying = Relaying {
+			identity:   RelayIdentity::ephemeral_until(u64::MAX).expect("identity"),
+			target:     RelayTarget::new(url.parse().expect("relay URL")),
+			proxy:      ProxyMode::Off,
+			user_agent: None,
+		};
+		let _link = RelayLink::start(relaying, false).expect("relay link");
+		let serve = async {
+			let mut links = Vec::new();
+			for (challenge, code, reason) in
+				[(true, 1012, "relay restarting\nforged"), (false, 4001, "too early")]
+			{
+				let (stream, _) = listener.accept().await.expect("connection");
+				let (_, mut ws) = ServerBuilder::new().accept(stream).await.expect("upgrade");
+				if challenge {
+					let mut frame = BytesMut::new();
+					Frame::Challenge { nonce: [7; 32] }.encode(1, &mut frame);
+					let sent = ws::send(&mut ws, Message::binary(frame.freeze())).await;
+					sent.expect("the challenge");
+					let answer = ws::next(&mut ws).await.expect("open").expect("the answer");
+					assert!(answer.is_binary());
+				}
+				let code = CloseCode::try_from(code).expect("a close code");
+				let sent = ws::send(&mut ws, Message::close(Some(code), reason)).await;
+				sent.expect("the close");
+				links.push(ws);
+			}
+			let (mut refused, _) = listener.accept().await.expect("connection");
+			let mut head = Vec::new();
+			while !head.ends_with(b"\r\n\r\n") {
+				head.push(refused.read_u8().await.expect("the request"));
+			}
+			let answer = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+			refused.write_all(answer).await.expect("the refusal");
+			// The next dial comes after the refusal was logged.
+			listener.accept().await.expect("connection");
+			// Open until now, so no reset overtook what was sent.
+			(links, refused)
+		};
+		tokio::time::timeout(Duration::from_secs(20), serve)
+			.await
+			.expect("every dial comes");
+
+		let events = capture.0.lock().clone();
+		let [up, early, refused] = &events[..] else {
+			panic!("an event for each end, not:\n{events:?}");
+		};
+		assert_eq!(up.close_code, Some(1012));
+		let up_reason = up.close_reason.as_deref().expect("a reason");
+		assert!(
+			up_reason.contains("relay restarting\\nforged") && !up_reason.contains('\n'),
+			"{up_reason}"
+		);
+		assert_eq!(early.close_code, Some(4001));
+		assert!(
+			early
+				.close_reason
+				.as_deref()
+				.is_some_and(|r| r.contains("too early")),
+			"{early:?}"
+		);
+		assert_eq!(refused.status, Some(503));
+	}
+
+	/// However long a close reason is and whatever it holds, the log gets a
+	/// short piece of one line; a close frame without a code says nothing.
+	#[test]
+	fn a_close_reason_is_logged_short_and_escaped() {
+		use tokio_websockets::CloseCode;
+
+		let code = Some(CloseCode::try_from(1012).expect("a close code"));
+		let shown = |reason: &str| {
+			let close = CloseFrame::of(&Message::close(code, reason)).expect("a code");
+			assert_eq!(close.code, 1012);
+			close.shown_reason().map(|shown| format!("{shown:?}"))
+		};
+		assert_eq!(shown(""), None);
+		let hostile = shown("a\nb\r\u{1b}[31m\u{202e}\" status=200").expect("a reason");
+		assert!(hostile.chars().all(|c| c.is_ascii() && !c.is_control()), "{hostile}");
+		assert!(hostile.contains("\\\" status"), "it cannot end its own quotes: {hostile}");
+		let long = shown(&"\u{1}".repeat(123)).expect("a reason");
+		assert!(long.len() < 1000, "{} bytes", long.len());
+		assert!(CloseFrame::of(&Message::close(None, "")).is_none());
+	}
+
+	/// Hangs a node's link at the relay while the node sends to a peer
+	/// until its write blocks, asks the link to prove itself when `check`,
+	/// and waits until the node registered again and the peer reaches it:
+	/// how long that took from the blocked write. Panics past `most`.
+	async fn redialed_past_a_blocked_write(check: bool, most: Duration) -> Duration {
+		use crate::testing::relay::LoopbackRelay;
+
+		const WITHIN: Duration = Duration::from_secs(5);
+		let relay = LoopbackRelay::start().await.expect("relay");
+		let start = |identity| {
+			let relaying =
+				Relaying { identity, target: relay.target(), proxy: ProxyMode::Off, user_agent: None };
+			RelayLink::start(relaying, false).expect("relay link")
+		};
+		let identity = || RelayIdentity::ephemeral().expect("key");
+		let (a_identity, b_identity) = (identity(), identity());
+		let (a_id, b_id) = (a_identity.id(), b_identity.id());
+		let (a, b) = (start(a_identity), start(b_identity));
+		let first = a.wait_welcomed(WITHIN).await.expect("a up");
+		b.wait_welcomed(WITHIN).await.expect("b up");
+		let addr = a.reach(b_id, WITHIN).await.expect("a route to b");
+		assert!(relay.hang(&a_id), "a had a link");
+		let datagram = vec![0u8; 60_000];
+		let filling = Instant::now();
+		// What is still queued a while after it was sent waits for a write.
+		loop {
+			a.send(addr, &datagram, None);
+			tokio::time::sleep(Duration::from_millis(1)).await;
+			if a.shared.out.lock().buf.len() > 5 * datagram.len() {
+				break;
+			}
+			assert!(filling.elapsed() < WITHIN, "the socket's buffers fill");
+		}
+		let blocked = Instant::now();
+		if check {
+			a.check();
+		}
+		while relay.registrations() < 3 {
+			assert!(blocked.elapsed() < most, "not redialed after {:?}", blocked.elapsed());
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		let took = blocked.elapsed();
+		let next = a.wait_welcomed(WITHIN).await.expect("a back up");
+		assert_ne!(first, next);
+		// A watcher can miss the whole outage between its two waits.
+		tokio::time::timeout(CHECK_WAIT, a.wait_down(first))
+			.await
+			.expect("the first link ended before the new welcome");
+		b.reach(a_id, WITHIN)
+			.await
+			.expect("b reaches a on its new link");
+		// A cached route on b need not belong to the replacement link.
+		assert!(b.send_signal(a_id, b"probe"));
+		let probe = tokio::time::timeout(WITHIN, a.incoming_signals().recv_async())
+			.await
+			.expect("the new link carries signals")
+			.expect("the signal queue is open");
+		assert_eq!(probe.from, b_id);
+		assert_eq!(&probe.payload[..], b"probe");
+		took
+	}
+
+	/// A relay that stops taking data without closing the connection blocks
+	/// the link's write. The link still ends on its own deadline and is
+	/// redialed.
+	#[tokio::test]
+	async fn a_link_with_a_blocked_write_is_redialed() {
+		redialed_past_a_blocked_write(false, WRITE_WAIT + CHECK_WAIT * 2).await;
+	}
+
+	/// A link asked to prove itself while its write is blocked is redialed
+	/// within the check's wait.
+	#[tokio::test]
+	async fn a_check_redials_a_link_with_a_blocked_write() {
+		redialed_past_a_blocked_write(true, CHECK_WAIT * 3).await;
 	}
 
 	/// A link that is down queues nothing, and one that comes up starts

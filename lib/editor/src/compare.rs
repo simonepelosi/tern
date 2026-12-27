@@ -89,10 +89,50 @@ struct Decided {
 	line:   usize,
 	/// The disk's lines were taken (else yours were kept).
 	took:   bool,
+	/// Its texts start with the line break before their lines ([`sides`]).
+	tail:   bool,
 	/// The disk's text of it.
 	theirs: String,
 	/// Your text of it.
 	mine:   String,
+}
+
+impl Decided {
+	/// The lines of `side` ([`Self::theirs`] or [`Self::mine`]), without the
+	/// break before them.
+	fn lines<'a>(&self, side: &'a str) -> &'a str {
+		if !self.tail {
+			return side;
+		}
+		side
+			.strip_prefix("\r\n")
+			.or_else(|| side.strip_prefix(['\n', '\r']))
+			.unwrap_or(side)
+	}
+
+	/// The disk's lines it put in `text`, `None` when they changed since.
+	fn taken(&self, text: &Rope) -> Option<Range<usize>> {
+		let start = if self.tail {
+			break_before(text, self.line)
+		} else {
+			text.line_to_byte(self.line)
+		};
+		let end = start + self.theirs.len();
+		if end > text.len() || text.floor_char(end) != end || text.text(start..end) != self.theirs {
+			return None;
+		}
+		// Typing on the last of them changes it, and text after them needs
+		// the break yours ends in, or it would join your last line.
+		let line = text.line_range(text.byte_to_line(end));
+		let apart = !self.tail && (self.mine.is_empty() || self.mine.ends_with(['\n', '\r']));
+		(end == line.end || (apart && end == line.start)).then_some(start..end)
+	}
+
+	/// How many lines longer the text gets when it is undone.
+	fn growth(&self) -> isize {
+		let breaks = |side: &str| stencil_textbuf::lines::count(side.as_bytes()).cast_signed();
+		breaks(&self.mine) - breaks(&self.theirs)
+	}
 }
 
 /// One difference: the disk's lines against the buffer's (half-open line
@@ -445,7 +485,7 @@ impl CompareView {
 					stencil_i18n::tr!("data_compare.kept", line = x.line + 1)
 				};
 				let text = if x.took { &x.theirs } else { &x.mine };
-				let lines = xutf::lines_str(text, xutf::LineEnds::Lf)
+				let lines = xutf::lines_str(x.lines(text), xutf::LineEnds::Universal)
 					.take(DONE_LINES)
 					.enumerate();
 				ui!(patch ui, node =>
@@ -642,6 +682,35 @@ fn byte_range(text: &Rope, lines: Range<usize>) -> Range<usize> {
 	at(lines.start)..at(lines.end)
 }
 
+/// The byte where the line break before `line` starts in `text`.
+fn break_before(text: &Rope, line: usize) -> usize {
+	line
+		.checked_sub(1)
+		.map_or(0, |before| text.line_range(before).end)
+}
+
+/// Whether `h` adds or removes lines at the end of the text. The last line
+/// has no break after it, so these come with the one before them.
+const fn at_end(disk: &Rope, mine: &Rope, h: &Hunk) -> bool {
+	h.disk.start == disk.len_lines() || h.mine.start == mine.len_lines()
+}
+
+/// Text to take from disk and the bytes it replaces in the buffer.
+fn sides(disk: &Rope, mine: &Rope, h: &Hunk) -> (String, Range<usize>) {
+	let mut theirs = byte_range(disk, h.disk.clone());
+	let mut yours = byte_range(mine, h.mine.clone());
+	if at_end(disk, mine, h) {
+		theirs.start = break_before(disk, h.disk.start);
+		yours.start = break_before(mine, h.mine.start);
+	}
+	let mut text = disk.text(theirs).into_owned();
+	// Keep the new break separate from a preceding lone CR.
+	if text.starts_with('\n') && yours.start > 0 && mine.byte(yours.start - 1) == b'\r' {
+		text.insert(0, '\r');
+	}
+	(text, yours)
+}
+
 /// Replaces hunk `i`'s buffer lines with the disk's (one undoable edit).
 fn take_disk(ui: &mut UiDocument, file_root: NodeId, root: NodeId, i: usize) {
 	let Some(version) = FileHandle::from_root(file_root)
@@ -653,14 +722,10 @@ fn take_disk(ui: &mut UiDocument, file_root: NodeId, root: NodeId, i: usize) {
 	let edit = with_state::<CompareView, _>(ui, root, |ui, view| {
 		let h = view.hunks.get(i).cloned()?;
 		// The hunks were computed on this text: a newer buffer re-diffs first.
-		if Some(version) != view.version {
+		if Some(version) != view.version || !view.settled() {
 			return None;
 		}
-		let theirs = view
-			.disk
-			.text(byte_range(&view.disk, h.disk.clone()))
-			.into_owned();
-		let mine = byte_range(&view.mine, h.mine.clone());
+		let (theirs, mine) = sides(&view.disk, &view.mine, &h);
 		let last = view.open() == 1;
 		if view.touch {
 			let height = view.card_height(ui, i);
@@ -670,6 +735,7 @@ fn take_disk(ui: &mut UiDocument, file_root: NodeId, root: NodeId, i: usize) {
 				disk:   h.disk.clone(),
 				line:   h.mine.start,
 				took:   true,
+				tail:   at_end(&view.disk, &view.mine, &h),
 				theirs: theirs.clone(),
 				mine:   view.mine.text(mine.clone()).into_owned(),
 			});
@@ -714,20 +780,12 @@ fn undo(ui: &mut UiDocument, file_root: NodeId, root: NodeId, d: usize) {
 			view.render(ui);
 			return Some(Outcome::Kept);
 		}
-		let lines = xutf::lines_str(&x.theirs, xutf::LineEnds::Lf).count();
-		let range = byte_range(&text, x.line..x.line + lines);
 		// Changed since: nothing to give back, the line just goes.
-		if text.text(range.clone()) != x.theirs {
+		let Some(range) = x.taken(&text) else {
 			view.render(ui);
 			return Some(Outcome::Changed);
-		}
-		view.shift(
-			x.line,
-			xutf::lines_str(&x.mine, xutf::LineEnds::Lf)
-				.count()
-				.cast_signed()
-				- lines.cast_signed(),
-		);
+		};
+		view.shift(x.line, x.growth());
 		let changes = ChangeSet::replace(text.len(), range, x.mine.as_str());
 		Some(Outcome::Edit(changes))
 	})
@@ -760,6 +818,7 @@ fn keep_mine(ui: &mut UiDocument, file_root: NodeId, root: NodeId, i: usize) {
 				disk:   h.disk.clone(),
 				line:   h.mine.start,
 				took:   false,
+				tail:   false,
 				theirs: view.disk.text(byte_range(&view.disk, h.disk)).into_owned(),
 				mine:   text.clone(),
 			});
@@ -817,5 +876,79 @@ mod tests {
 			mine.replace(range, &theirs);
 		}
 		assert_eq!(mine.text(0..mine.len()), disk.text(0..disk.len()));
+	}
+
+	/// Text added or removed after a last line without a break, taken and
+	/// undone.
+	#[test]
+	fn taking_the_last_lines_keeps_them_apart_and_undoes() {
+		for (disk, mine) in [
+			("one\ntwo", "one"),
+			("one\ntwo\n", "one"),
+			("one\r\ntwo\r\nthree", "one"),
+			("one\rtwo\rthree", "one"),
+			("one", "one\ntwo"),
+			("one", "one\ntwo\n"),
+			("one\n", "one"),
+			("one", "one\n"),
+			("one\n\n", "one"),
+			("", "one\n"),
+			("one\n", ""),
+		] {
+			let (theirs, yours) = (rope(disk), rope(mine));
+			let found = hunks(&theirs, &yours);
+			let [h] = found.as_slice() else {
+				panic!("{disk:?} against {mine:?}: {found:?}");
+			};
+			let (from, to) = sides(&theirs, &yours, h);
+			let decided = Decided {
+				disk:   h.disk.clone(),
+				line:   h.mine.start,
+				took:   true,
+				tail:   at_end(&theirs, &yours, h),
+				theirs: from,
+				mine:   yours.text(to.clone()).into_owned(),
+			};
+			let mut text = yours.snapshot();
+			text.replace(to, &decided.theirs);
+			assert_eq!(text.text(0..text.len()), disk, "taken over {mine:?}");
+			let mut typed_on = text.snapshot();
+			let back = decided.taken(&text).expect("nothing changed since");
+			text.replace(back, &decided.mine);
+			assert_eq!(text.text(0..text.len()), mine, "{disk:?} undone");
+
+			// A line typed below them leaves them be; typing on them doesn't.
+			if decided.tail {
+				let end = typed_on.len();
+				typed_on.replace(end..end, "\nbelow");
+				let back = decided.taken(&typed_on).expect("only a line below is new");
+				typed_on.replace(back, &decided.mine);
+				assert_eq!(typed_on.text(0..typed_on.len()), format!("{mine}\nbelow"));
+			}
+			if decided.tail && !decided.theirs.is_empty() {
+				let end = theirs.len();
+				let mut typed_on = theirs.snapshot();
+				typed_on.replace(end..end, "é");
+				assert_eq!(decided.taken(&typed_on), None, "{disk:?} changed");
+			}
+		}
+
+		// A new LF must not disappear into an existing lone CR.
+		let (disk, mut mine) = (rope("one\n\n"), rope("one\r"));
+		let (text, range) = sides(&disk, &mine, &hunks(&disk, &mine)[0]);
+		mine.replace(range, &text);
+		assert!(hunks(&disk, &mine).is_empty());
+
+		// Your last line had no break after it, the disk's has.
+		let decided = Decided {
+			disk:   1..3,
+			line:   1,
+			took:   true,
+			tail:   false,
+			theirs: "two\n".to_owned(),
+			mine:   "2".to_owned(),
+		};
+		assert_eq!(decided.taken(&rope("one\ntwo\n")), Some(4..8));
+		assert_eq!(decided.taken(&rope("one\ntwo\nthree")), None, "it would read `2three`");
 	}
 }

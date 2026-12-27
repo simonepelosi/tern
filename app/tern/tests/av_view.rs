@@ -276,6 +276,23 @@ fn video_opens_natively_and_renders_frame_without_webview() {
 	for line in ["size 384 832 1", "phone", "home-indicator 34", "wait 300"] {
 		run(&mut session, line);
 	}
+	// The bar is the round Info alone, in the corner: the rest of the video
+	// takes taps.
+	let ui = &session.app().ui;
+	let rect = |selector: &str| {
+		let nodes = ui.query_all(selector).expect("selector");
+		assert_eq!(nodes.len(), 1, "expected one {selector}");
+		ui.rect_now(nodes[0]).raw()
+	};
+	let view = rect(".ed.touch");
+	let bar = rect(".ed.touch > .ed-bar");
+	let info = rect(".ed-info-btn:not(.ed-off)");
+	assert!((info.w - 44.0).abs() < 0.5 && (info.h - 44.0).abs() < 0.5, "{info:?}");
+	assert!(
+		(bar.w - info.w).abs() < 0.5 && (bar.h - info.h).abs() < 0.5,
+		"the bar {bar:?} is larger than Info {info:?}"
+	);
+	assert!((view.right() - bar.right() - 12.0).abs() < 0.5, "{bar:?} in {view:?}");
 	let tap = |session: &mut Session<Tern>, selector: &str| {
 		let ui = &session.app().ui;
 		let nodes = ui.query_all(selector).expect("selector");

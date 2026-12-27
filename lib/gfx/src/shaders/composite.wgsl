@@ -31,7 +31,7 @@ fn comp_vertex(c: Comp, v: u32, i: u32) -> COut {
 
 @vertex
 fn vs_comp(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> COut {
-	return comp_vertex(comps[i], v, i);
+	return comp_vertex(comps.at[i], v, i);
 }
 
 // The pathless pipeline shades like the general one (its fragment stage
@@ -40,7 +40,7 @@ fn vs_comp(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> CO
 // than passing its seven vectors as flat varyings.
 @vertex
 fn vs_comp_flat(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> COut {
-	return comp_vertex(comps[i], v, i);
+	return comp_vertex(comps.at[i], v, i);
 }
 
 // Where `lp` lies along a linear mask's axis: 0 at its start, 1 at its end.
@@ -236,12 +236,12 @@ fn shade_comp(in: COut, c: Comp) -> vec4f {
 
 @fragment
 fn fs_comp(in: COut) -> @location(0) vec4f {
-	return shade_comp(in, comps[in.idx]);
+	return shade_comp(in, comps.at[in.idx]);
 }
 
 @fragment
 fn fs_comp_flat(in: COut) -> @location(0) vec4f {
-	return shade_comp(in, comps[in.idx]);
+	return shade_comp(in, comps.at[in.idx]);
 }
 
 @group(2) @binding(0) var blend_dst: texture_2d<f32>;
@@ -253,13 +253,13 @@ fn load_blend_dst(in: COut) -> vec4f {
 
 @fragment
 fn fs_comp_blend(in: COut) -> @location(0) vec4f {
-	let c = comps[in.idx];
+	let c = comps.at[in.idx];
 	return css_blend_source(u32(c.params.y) - 4u, shade_comp(in, c), load_blend_dst(in));
 }
 
 @fragment
 fn fs_comp_source_out(in: COut) -> @location(0) vec4f {
-	let c = comps[in.idx];
+	let c = comps.at[in.idx];
 	let src = shade_comp(in, c);
 	let px = max(max(length(dpdx(in.local)), length(dpdy(in.local))), 1e-6);
 	let cov = comp_clip(in, c, px);
@@ -278,7 +278,7 @@ struct BlitOut {
 
 @vertex
 fn vs_comp_blit(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> BlitOut {
-	let c = comps[i];
+	let c = comps.at[i];
 	let corner = vec2f(f32(v & 1u), f32(v >> 1u));
 	let lp = c.quad.xy + corner * c.quad.zw;
 	let h = c.m * vec4f(lp, 0.0, 1.0);
@@ -307,7 +307,7 @@ struct CompBackdropOut {
 
 @vertex
 fn vs_comp_backdrop(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> CompBackdropOut {
-	let c = comps[i];
+	let c = comps.at[i];
 	let corner = vec2f(f32(v & 1u), f32(v >> 1u));
 	let lp = c.quad.xy + corner * c.quad.zw;
 	let h = c.m * vec4f(lp, 0.0, 1.0);
@@ -373,7 +373,7 @@ struct CompEdgeBlitOut {
 
 @vertex
 fn vs_comp_edge_blit(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> CompEdgeBlitOut {
-	let c = comps[i];
+	let c = comps.at[i];
 	let corner = vec2f(f32(v & 1u), f32(v >> 1u));
 	let lp = c.quad.xy + corner * c.quad.zw;
 	let h = c.m * vec4f(lp, 0.0, 1.0);
@@ -411,7 +411,7 @@ struct CompRRectOut {
 
 @vertex
 fn vs_comp_rrect(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> CompRRectOut {
-	let c = comps[i];
+	let c = comps.at[i];
 	let corner = vec2f(f32(v & 1u), f32(v >> 1u));
 	let lp = c.quad.xy + corner * c.quad.zw;
 	let h = c.m * vec4f(lp, 0.0, 1.0);
@@ -476,7 +476,7 @@ struct LinearMaskOut {
 
 @vertex
 fn vs_comp_linear_mask(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> LinearMaskOut {
-	let c = comps[i];
+	let c = comps.at[i];
 	let corner = vec2f(f32(v & 1u), f32(v >> 1u));
 	let lp = c.quad.xy + corner * c.quad.zw;
 	let h = c.m * vec4f(lp, 0.0, 1.0);

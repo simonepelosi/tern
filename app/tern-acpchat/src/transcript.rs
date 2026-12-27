@@ -172,15 +172,13 @@ pub struct Cost {
 	pub currency: String,
 }
 
-/// The session's context window and spend (`usage_update`).
+/// The session's context window (`usage_update`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Usage {
 	/// Tokens in context.
 	pub used: u64,
 	/// The context window.
 	pub size: u64,
-	/// What the session cost so far, when reported.
-	pub cost: Option<Cost>,
 }
 
 /// Session-level state the updates carry.
@@ -194,6 +192,8 @@ pub struct Session {
 	pub config:   Vec<acp::SessionConfigOption>,
 	/// `usage_update`.
 	pub usage:    Option<Usage>,
+	/// A result can report the total before the first context reading.
+	pub cost:     Option<Cost>,
 	/// `session_info_update.title`.
 	pub title:    Option<String>,
 	/// Plan windows arrive one at a time, independently of context usage.
@@ -612,6 +612,7 @@ impl Transcript {
 		self.reset(keep);
 		self.session.title = None;
 		self.session.usage = None;
+		self.session.cost = None;
 		if keep == 0 {
 			self.push(Entry::Welcome);
 		}
@@ -625,23 +626,41 @@ impl Transcript {
 
 	/// One model-only block of prior conversation, never a sequence of
 	/// prompts to run. JSON string quoting keeps even multiline messages
-	/// within their own record. Exclude tools, attachments and thoughts.
-	pub fn rewind_context(&self) -> Option<acp::ContentBlock> {
+	/// within their own record. Exclude tools, attachments and thoughts, and
+	/// the oldest messages once `room` bytes are full: the first one that
+	/// doesn't fit loses its middle, those before it are left out.
+	pub fn rewind_context(&self, mut room: usize) -> Option<acp::ContentBlock> {
 		if self.rewind_prefix == 0 {
 			return None;
 		}
-		let mut history = b"Prior conversation (context only):\n".to_vec();
+		let mut records = Vec::new();
+		let mut left_out = 0;
 		let mut record = |role: &str, text: &str| {
-			history.extend_from_slice(role.as_bytes());
-			history.extend_from_slice(b": ");
-			serde_json::to_writer(&mut history, text).expect("writing a string to memory");
-			history.push(b'\n');
+			let quoted = |text: &str| {
+				let text = serde_json::to_string(text).expect("a string is JSON");
+				format!("{role}: {text}\n")
+			};
+			// JSON is never shorter than the text it quotes.
+			let whole = (text.len() < room).then(|| quoted(text));
+			if let Some(whole) = whole.filter(|whole| whole.len() <= room) {
+				room -= whole.len();
+				records.push(whole);
+				return;
+			}
+			if room > 1024 {
+				// The role, the quotes and the note of the cut take under 64.
+				records.push(quoted(&without_middle(text, room - 64)));
+			} else {
+				left_out += 1;
+			}
+			room = 0;
 		};
-		for item in self.items.iter().take(self.rewind_prefix) {
+		let kept = self.rewind_prefix.min(self.items.len());
+		for item in self.items[..kept].iter().rev() {
 			match &item.entry {
 				Entry::User(user) => record("User", &user.text),
 				Entry::Turn(turn) => {
-					for block in &turn.blocks {
+					for block in turn.blocks.iter().rev() {
 						if let Block::Text(text, _) = block {
 							record("Assistant", text);
 						}
@@ -650,8 +669,12 @@ impl Transcript {
 				_ => {},
 			}
 		}
-		history.extend_from_slice(b"End of prior conversation.\n");
-		let history = String::from_utf8(history).expect("JSON text is UTF-8");
+		let mut history = String::from("Prior conversation (context only):\n");
+		if left_out > 0 {
+			_ = writeln!(history, "({left_out} older messages are left out.)");
+		}
+		history.extend(records.into_iter().rev());
+		history.push_str("End of prior conversation.\n");
 		Some(acp::ContentBlock::Text(
 			acp::TextContent::new(history)
 				.annotations(acp::Annotations::new().audience(vec![acp::Role::Assistant])),
@@ -776,12 +799,7 @@ impl Transcript {
 
 	/// The session's cost so far, when reported.
 	fn session_cost(&self) -> Option<f64> {
-		self
-			.session
-			.usage
-			.as_ref()
-			.and_then(|u| u.cost.as_ref())
-			.map(|c| c.amount)
+		self.session.cost.as_ref().map(|c| c.amount)
 	}
 
 	/// The agent started a turn of its own (Qwen's `_qwencode/start_turn`):
@@ -809,6 +827,30 @@ impl Transcript {
 	pub fn end_agent_turn(&mut self, now: u64) {
 		if self.agent_live {
 			self.end_turn(End::Response(Value::Null), now);
+		}
+	}
+
+	/// What the session cost so far, as the live agent-initiated turn ends:
+	/// that turn takes its share and the next one counts from there.
+	pub fn agent_turn_cost(&mut self, cost: Cost) {
+		if self.agent_live {
+			self.charge(&cost);
+		} else {
+			// Stop already released a prompt. Its cycle hasn't started yet.
+			self.cost_at_start = Some(cost.amount);
+		}
+		self.session.cost = Some(cost);
+	}
+
+	/// The live turn cost what the session's `cost` grew by since it started.
+	fn charge(&mut self, cost: &Cost) {
+		let spent = cost.amount - self.cost_at_start.unwrap_or(0.0);
+		if spent > 0.0
+			&& let Some(index) = self.live
+			&& let Some(Item { entry: Entry::Turn(turn), rev, .. }) = self.items.get_mut(index)
+		{
+			turn.cost = Some(Cost { amount: spent, currency: cost.currency.clone() });
+			*rev += 1;
 		}
 	}
 
@@ -1179,17 +1221,11 @@ impl Transcript {
 				for limit in RateLimit::from_meta(u.meta.as_ref()) {
 					self.session.limits.update(limit);
 				}
-				if let (Some(index), Some(cost)) = (self.live, cost.as_ref()) {
-					let spent = cost.amount - self.cost_at_start.unwrap_or(0.0);
-					if spent > 0.0
-						&& let Some(Item { entry: Entry::Turn(turn), rev, .. }) =
-							self.items.get_mut(index)
-					{
-						turn.cost = Some(Cost { amount: spent, currency: cost.currency.clone() });
-						*rev += 1;
-					}
+				if let Some(cost) = cost {
+					self.charge(&cost);
+					self.session.cost = Some(cost);
 				}
-				self.session.usage = Some(Usage { used: u.used, size: u.size, cost });
+				self.session.usage = Some(Usage { used: u.used, size: u.size });
 				return Effect::Usage;
 			},
 			_ => {},
@@ -2078,6 +2114,27 @@ fn read_image(tool: &Tool, live: bool) -> Option<&Path> {
 		.or_else(|| input?.get("path")?.as_str().map(Path::new))
 		.or_else(|| input?.get("Path")?.as_str().map(Path::new))?;
 	image_mime(path).is_some().then_some(path)
+}
+
+/// The start and the end of `text`, each as long as JSON quotes it in half of
+/// `room` bytes, around a note of how much is gone.
+fn without_middle(text: &str, room: usize) -> String {
+	let half = |chars: &mut dyn Iterator<Item = char>| -> usize {
+		let mut left = room / 2;
+		chars
+			.map_while(|c| {
+				left = left.checked_sub(match c {
+					'"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+					'\0'..' ' => 6,
+					_ => c.len_utf8(),
+				})?;
+				Some(c.len_utf8())
+			})
+			.sum()
+	};
+	let start = half(&mut text.chars());
+	let end = text.len() - half(&mut text.chars().rev());
+	format!("{}<truncated {} bytes>{}", &text[..start], end - start, &text[end..])
 }
 
 /// The image file at `path` (by [`image_mime`]) and its MIME type, up to

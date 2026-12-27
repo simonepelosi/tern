@@ -254,11 +254,17 @@ types:
 | Letters | lowercase: `'a'` (Shift+A is `'a'` with `shift: true`) | `'a'`, `'A'` |
 | Digits, punctuation, other characters | the character: `'1'`, `'+'`, `'é'` | the same |
 | Space | `'space'` | `' '` |
-| Named keys | `'enter'`, `'escape'`, `'tab'`, `'backspace'`, `'up'`, `'down'`, `'left'`, `'right'`, `'home'`, `'end'`, `'page_up'`, `'page_down'`, `'insert'`, `'delete'`, `'f1'`… | none |
+| Named keys | `'enter'`, `'escape'`, `'tab'`, `'backspace'`, `'up'`, `'down'`, `'left'`, `'right'`, `'home'`, `'end'`, `'page_up'`, `'page_down'`, `'insert'`, `'delete'`, `'f1'`… | none, unless kitty associated text is reported |
 | Bracketed paste | `'paste'` | the pasted text |
 
-With Ctrl, Alt or Meta held a key has no `text` (`Ctrl+C` is
-`{ name: 'c', ctrl: true }`).
+With Ctrl, Alt or Meta held a key normally has no `text` (`Ctrl+C` is
+`{ name: 'c', ctrl: true }`). Kitty associated text, when reported and
+printable (C0 and C1 control codes in it are skipped), still supplies
+`text` on named keys and with Ctrl, Alt, Meta (including Super) held. A
+single-character associated text also names the key after that character
+(`CSI 97;3;229u` gives `name: 'å', text: 'å', alt: true`), while
+multi-character associated text keeps the key's base name and carries
+`text` (`CSI 97;1;104:105u` gives `name: 'a', text: 'hi'`).
 
 ## Helpers
 

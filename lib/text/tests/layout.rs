@@ -913,7 +913,7 @@ fn run(text: &str, span: u32) -> InlineItem {
 }
 
 const fn edge(width: f32, start: bool, span: u32) -> InlineItem {
-	InlineItem::Edge { width, start, span }
+	InlineItem::Edge { width, start, span, bidi: None }
 }
 
 /// Lines holding any fragment of `span`.
@@ -1567,6 +1567,38 @@ fn ink_box(pixels: &[[u8; 4]], width: usize, pen: [i32; 2]) -> (i32, i32, u32, u
 	(x0 - pen[0], pen[1] - y0, (x1 - x0) as u32, (y1 - y0) as u32)
 }
 
+#[cfg(not(coretext))]
+fn gid(fonts: &mut FontSystem, family: &str, ch: &str, italic: bool) -> (u32, u16) {
+	let style = TextStyle { families: vec![Family::Named(family.into())], italic, ..sans(50.0) };
+	let paragraph = layout(fonts, &text(ch, &style), None, &ParagraphStyle::default());
+	let run = &paragraph.lines[0].runs[0];
+	(run.font, run.glyphs[0].glyph)
+}
+
+#[cfg(not(coretext))]
+#[test]
+fn oversized_svg_glyph_uses_outline_ink() {
+	let mut fonts = fonts();
+	let plain = std::fs::read(Path::new(FONTS).join("Excalifont-Regular.ttf")).unwrap();
+	let (_, a) = gid(&mut fonts, "Excalifont", "A", false);
+	// At 64 px per em the rectangle fills 2048 rows before atlas padding.
+	let em = u32::from(units_per_em(&plain));
+	let svg = format!(
+		r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="{em}" height="{}"/></svg>"#,
+		em * 32,
+	);
+	let font = with_svg_table(&plain, &[(&[(a, a)], svg)]);
+	fonts
+		.add_face_data("SVG Test", font, (400.0, 400.0), false)
+		.unwrap();
+	let (font, glyph) = gid(&mut fonts, "SVG Test", "A", false);
+	let (_, extent) = fonts.vector_color_svg(font, glyph, 64.0).unwrap();
+	assert!(extent.h > 2048.0, "{extent:?}");
+	let ink = fonts.ink(font, glyph).unwrap();
+	assert!(ink.y < 0.0, "the A outline reaches above the baseline: {ink:?}");
+	assert_eq!(fonts.ink_across(font, glyph, 16.0, 17.0), None);
+}
+
 /// OpenType SVG glyphs draw in color on the GPU on the portable backend:
 /// one document shared by two glyphs renders only each glyph's `glyph{id}`
 /// element, its `viewBox` mapped onto the em square; a single-glyph document
@@ -1588,12 +1620,6 @@ fn opentype_svg_glyphs_draw_in_color_on_the_gpu() {
 	let mut renderer = gfx::Renderer::new(&gpu);
 	let mut fonts = fonts();
 	let plain = std::fs::read(Path::new(FONTS).join("Excalifont-Regular.ttf")).unwrap();
-	let gid = |fonts: &mut FontSystem, family: &str, ch: &str, italic: bool| {
-		let style = TextStyle { families: vec![Family::Named(family.into())], italic, ..sans(50.0) };
-		let paragraph = layout(fonts, &text(ch, &style), None, &ParagraphStyle::default());
-		let run = &paragraph.lines[0].runs[0];
-		(run.font, run.glyphs[0].glyph)
-	};
 	let [a, b, c] = ["A", "B", "C"].map(|ch| gid(&mut fonts, "Excalifont", ch, false).1);
 	let upem = units_per_em(&plain);
 	let shared = format!(
@@ -2404,4 +2430,41 @@ fn font_metrics_round_to_device_px() {
 	assert_eq!(fonts.metrics(&style).ascent, 15.0);
 	fonts.set_device_scale(2.0);
 	assert_eq!(fonts.metrics(&style).ascent, 14.5);
+}
+
+#[test]
+fn an_isolate_orders_its_text_alone_and_adds_no_caret_stop() {
+	let mut fonts = fonts();
+	let isolate =
+		|start, control| InlineItem::Edge { width: 0.0, start, span: 2, bidi: Some(control) };
+	// Right-to-left prose around the command `--x`.
+	let items = [
+		run("אב ", 1),
+		isolate(true, '\u{2066}'),
+		run("--x", 3),
+		isolate(false, '\u{2069}'),
+		run(" גד", 4),
+	];
+	let paragraph = layout(&mut fonts, &items, None, &pre(Direction::Rtl));
+	let x = |span, offset| paragraph.caret(span, offset).0;
+	assert!(x(3, 0) < x(3, 1) && x(3, 1) < x(3, 2), "the dashes stay before the letter");
+	assert!(x(1, 0) > x(3, 2) && x(3, 0) > x(4, 4), "between its neighbors");
+
+	// It decides no direction, and its end is still the end of its text.
+	let items =
+		[run("ab ", 1), isolate(true, '\u{2067}'), run("--x", 3), isolate(false, '\u{2069}')];
+	let paragraph = layout(&mut fonts, &items, None, &pre(Direction::Auto));
+	assert!(!paragraph.is_rtl());
+	assert!(paragraph.caret(3, 0).0 > paragraph.caret(3, 2).0, "a right-to-left isolate");
+}
+
+#[test]
+fn padding_stays_on_both_sides_of_code_ending_a_right_to_left_line() {
+	let mut fonts = fonts();
+	let items = [run("אב ", 1), edge(5.0, true, 2), run("cd", 3), edge(7.0, false, 4)];
+	let paragraph = layout(&mut fonts, &items, None, &pre(Direction::Rtl));
+	let (start, end) = (paragraph.span_rects(2)[0], paragraph.span_rects(4)[0]);
+	let code = paragraph.span_rects(3)[0];
+	assert!((start.x + start.w - code.x).abs() < 1e-3, "{start:?} before {code:?}");
+	assert!((code.x + code.w - end.x).abs() < 1e-3, "{end:?} after {code:?}");
 }

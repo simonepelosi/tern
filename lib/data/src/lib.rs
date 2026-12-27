@@ -46,6 +46,10 @@ pub use edit::{EditError, New, Op, Splice, apply};
 pub use format::Format;
 pub use tree::{Comment, Comments, Key, Node, NodeId, Seg, SyntaxError, Tree, Value};
 
+/// The error a YAML or TOML collection nested past [`binary::MAX_DEPTH`]
+/// gets. It is skipped, so the descent stays off the stack's end.
+const TOO_DEEP: &str = "collections nest too deep";
+
 /// Parses `text` as `format` into a lossless tree; syntax errors land in
 /// [`Tree::errors`] with as much of the tree as could be read. Binary
 /// formats decode the text's bytes ([`decode`]).

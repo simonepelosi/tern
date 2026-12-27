@@ -16,9 +16,10 @@
 //! hiding the view or focusing it away hands the keyboard back. While a
 //! page has focus its keys go to it, except chords with Ctrl, Alt or Super
 //! and function keys, which go through the app first (its shortcuts, then
-//! the menu's accelerators) and reach the page only when unused; a page's
-//! copy, cut and paste chords go through the system clipboard, which the
-//! engines' own clipboards do not reach here ([`clipboard`]). Pages get
+//! the menu's accelerators) and reach the page only when unused; WPE
+//! Platform mirrors its clipboard writes directly to the system clipboard,
+//! while pastes and legacy FDO / WebKitGTK on Wayland go through
+//! [`clipboard`]. Pages get
 //! the input method's composed text only as typed keys (no preedit), and
 //! keep the app's cursor (neither engine reports the page's cursor here).
 //! Neither engine shows a page's context menu here: it is reported
@@ -234,6 +235,14 @@ impl WebViews {
 			},
 		};
 		shared.glib.set(Some(engine.glib()));
+		if !engine.bridges_clipboard_writes() {
+			let clip = Rc::downgrade(shared);
+			engine.set_clipboard_write(move |data| {
+				if let Some(shared) = clip.upgrade() {
+					shared.server.set_clipboard(&shared, data);
+				}
+			});
+		}
 		let events = Rc::clone(&self.events);
 		let report = Box::new(move |event| events.borrow_mut().push((id, event)));
 		let page = match engine.page(store, proxy, report, sink(&web)) {
@@ -1056,17 +1065,19 @@ impl WebViews {
 }
 
 /// Carries clipboard chord `command` of `web`'s page through the system
-/// clipboard, which the engines' own never reach here: WPE WebKit keeps
-/// one in memory, and WebKitGTK's connection to a Wayland compositor never
-/// has the keyboard focus the compositor gives the clipboard to (its reads
-/// fail, and crash WebKitGTK 2.54.0 and 2.54.1; its writes are refused).
-/// A paste takes the system clipboard's text and HTML (only its text when
-/// `plain`): staged on WPE WebKit's clipboard for the key's own paste (a
-/// plain one runs WebKit's `PasteAsPlainText` instead of the key), handed
-/// to a WebKitGTK page with its image too as a `paste` event of the page's
-/// own instead of the key ([`View::paste`](webkit::View::paste); `true`:
-/// the key is used up). What a copy or cut puts on the engine's clipboard
-/// goes on the system's too. WebKitGTK on X11 reaches the clipboard itself.
+/// clipboard, which the engines' own never reach directly unless WPE Platform
+/// mirrors writes via its clipboard subclass: WebKitGTK's connection to a
+/// Wayland compositor never has the keyboard focus the compositor gives the
+/// clipboard to (its reads fail, and crash WebKitGTK 2.54.0 and 2.54.1; its
+/// writes are refused). A paste takes the system clipboard's text and HTML
+/// (only its text when `plain`): staged on WPE WebKit's clipboard for the
+/// key's own paste (a plain one runs WebKit's `PasteAsPlainText` instead of
+/// the key), handed to a WebKitGTK page with its image too as a `paste` event
+/// of the page's own instead of the key ([`View::paste`](webkit::View::paste);
+/// `true`: the key is used up). When WPE Platform bridges writes directly,
+/// copies and cuts already reach the system clipboard with full fidelity; on
+/// legacy FDO and WebKitGTK on Wayland, `watch_copy` forwards copied text
+/// instead. WebKitGTK on X11 reaches the clipboard itself.
 fn clipboard(win: &Win, web: &Web, command: EditCommand, plain: bool) -> bool {
 	let Ok(page) = web.page.try_borrow() else {
 		return false;
@@ -1128,6 +1139,9 @@ fn clipboard(win: &Win, web: &Web, command: EditCommand, plain: bool) -> bool {
 			plain
 		},
 		EditCommand::Copy | EditCommand::Cut => {
+			if Engine::loaded().is_some_and(Engine::bridges_clipboard_writes) {
+				return false;
+			}
 			let shared = Rc::downgrade(shared);
 			view.watch_copy(move |text| {
 				let Some(text) = text.filter(|text| !text.is_empty()) else {

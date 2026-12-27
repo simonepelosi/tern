@@ -76,6 +76,12 @@ impl Host {
 		if period > 0 { 1e9 / period as f64 } else { 0.0 }
 	}
 
+	/// Whether animation frames run: false in the background, without a
+	/// window and while its content is empty.
+	pub fn drawable(&self) -> bool {
+		self.state.drawable()
+	}
+
 	/// Always `true`: Choreographer paces frames; the swapchain owns its
 	/// buffers.
 	pub const fn can_present(&self) -> bool {
@@ -329,8 +335,11 @@ impl Host {
 	/// app committed it itself. The input connection starts again, the old
 	/// one's composition going nowhere.
 	pub fn end_composition(&mut self) {
-		self.state.ime.restart();
-		self.state.sync_keyboard(false);
+		// A focus change already replaced the old input connection.
+		if self.state.ime.composing.get() {
+			self.state.ime.restart();
+			self.state.sync_keyboard(false);
+		}
 	}
 
 	/// Keeps system-bar icons legible over the document's background.
@@ -554,17 +563,9 @@ impl Host {
 		)))
 	}
 
-	/// Answers [`DialogResult::Message`] at once with the cancel button (else
-	/// the default one): no alert shows yet.
-	pub fn message_box(&mut self, message: &MessageBox) -> DialogId {
-		let checked = message
-			.checkbox
-			.as_ref()
-			.is_some_and(|(_, checked)| *checked);
-		self.answer(DialogResult::Message {
-			button: message.cancel.unwrap_or(message.default),
-			checked,
-		})
+	/// Answers [`DialogResult::Unshown`] so the caller can draw its own alert.
+	pub fn message_box(&mut self, _message: &MessageBox) -> DialogId {
+		self.answer(DialogResult::Unshown)
 	}
 
 	/// Posts the answer `result` to a new dialog.

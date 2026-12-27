@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Android's double-tap timeout and a mouse's slop (points).
-const MULTI_CLICK: MultiClick = MultiClick { interval: 0.3, slop: 4.0 };
+pub const MULTI_CLICK: MultiClick = MultiClick { interval: 0.3, slop: 4.0 };
 /// Points a wheel line scrolls (Chrome's).
 const LINE: f64 = 40.0;
 /// How far (points) a finger moves before it drags rather than taps: the

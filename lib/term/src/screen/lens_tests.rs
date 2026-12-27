@@ -649,7 +649,7 @@ fn the_expanded_command_line_is_recognized() {
 	assert!(block(&s).is_some());
 	assert!(
 		s.take_events()
-			.contains(&Event::CommandStarted { cmdline: "ll".to_owned() })
+			.contains(&Event::CommandStarted { cmdline: "ll".to_owned(), cwd: None })
 	);
 	assert_eq!(prop(&s, "line"), "ls -la");
 	assert_eq!(prop(&s, "cmd"), "ll");

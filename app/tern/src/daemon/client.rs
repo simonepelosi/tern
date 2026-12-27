@@ -46,6 +46,8 @@ use stencil_term::{
 	RelayedImage, Screen, Sight, Terminal,
 };
 
+#[cfg(native)]
+use super::identity::Method;
 #[cfg(unix)]
 use super::identity::PANE_SOCKET_ENV;
 #[cfg(native)]
@@ -887,7 +889,7 @@ impl Client {
 		let mut wait = handshake;
 		loop {
 			let stream = transport::connect(socket)?;
-			match Self::handshake(stream, ClientKind::Window, window, attach, wait) {
+			match Self::handshake(stream, ClientKind::Window, window, attach, wait, true) {
 				Err(error)
 					if error.get_ref().is_some_and(|e| e.is::<Stale>()) && Instant::now() < deadline =>
 				{
@@ -1291,6 +1293,28 @@ impl Client {
 		Self::over(transport::connect(socket)?, kind, window)
 	}
 
+	/// Like [`Client::connect_as`], opting into native local provenance and
+	/// (on Linux) graphical-session environment forwarding: for actual local
+	/// CLI entry points, never browser relays or remote proxies.
+	///
+	/// # Errors
+	/// As [`Client::connect_as`].
+	#[cfg(native)]
+	pub(in crate::daemon) fn connect_native(
+		socket: &Path,
+		kind: ClientKind,
+		window: &str,
+	) -> io::Result<(Self, Welcome)> {
+		let _span = tracing::debug_span!(
+			"daemon_connect",
+			path = %socket.display(),
+			kind = ?kind,
+			native = true
+		)
+		.entered();
+		Self::handshake(transport::connect(socket)?, kind, window, Attach::Restore, HANDSHAKE, true)
+	}
+
 	/// [`Client::connect_as`] over `stream`, already connected to the
 	/// daemon (the network service's login helper checks whose daemon it is
 	/// first).
@@ -1303,11 +1327,12 @@ impl Client {
 		kind: ClientKind,
 		window: &str,
 	) -> io::Result<(Self, Welcome)> {
-		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE)
+		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, false)
 	}
 
-	/// [`Client::over`], taking the key as `attach` says and giving the
-	/// daemon `wait` to welcome it.
+	/// [`Client::over`], taking the key as `attach` says, giving the daemon
+	/// `wait` to welcome it, and marking the connection as `native` only when
+	/// opted in by a direct native window or local CLI entry point.
 	#[cfg(native)]
 	fn handshake(
 		mut stream: Stream,
@@ -1315,9 +1340,13 @@ impl Client {
 		window: &str,
 		attach: Attach,
 		wait: Duration,
+		native: bool,
 	) -> io::Result<(Self, Welcome)> {
 		// Asked now: macOS no longer says once a refusing daemon hangs up.
 		let peer = transport::peer_pid(&stream).ok();
+		let native = native
+			&& matches!(kind, ClientKind::Window | ClientKind::Cli)
+			&& Identity::from_env().is_none_or(|id| id.acting().method == Method::Local);
 		timeout(stream.set_write_timeout(Some(wait)))?;
 		wire::write_frame(
 			&mut stream,
@@ -1328,6 +1357,7 @@ impl Client {
 				window: window.to_owned(),
 				fresh: attach == Attach::Fresh,
 				every: false,
+				native,
 			}
 			.frame()?,
 		)?;
@@ -1375,6 +1405,13 @@ impl Client {
 		#[cfg(target_os = "macos")]
 		if let Some(pid) = peer {
 			let _ = shared.daemon_pid.set(pid);
+		}
+		#[cfg(target_os = "linux")]
+		if native && version >= wire::SESSION_ENV_LEVEL && identity.acting().method == Method::Local {
+			let vars = stencil_login::env::desktop_session();
+			if kind == ClientKind::Window || !vars.is_empty() {
+				shared.send(&Request::SessionEnv(vars));
+			}
 		}
 		tracing::debug!(id = conn, kind = ?kind, "daemon connection welcomed");
 		// Older daemons push every pane before switching to live traffic.
@@ -1924,6 +1961,13 @@ impl Client {
 	/// also deliver the asynchronous replies recorded at this level.
 	pub fn hibernates(&self) -> bool {
 		self.shared.level() >= wire::HIBERNATE_LEVEL
+	}
+
+	/// The daemon's run, a random number, once it listed its panes; `None`
+	/// too for one that does not number the programs of a pane.
+	pub(crate) fn run(&self) -> Option<u64> {
+		let run = self.shared.panes.lock().pull.epoch();
+		run.filter(|_| self.hibernates())
 	}
 
 	/// Sends a hibernation request bound to the current connection generation,
@@ -2808,6 +2852,15 @@ impl Client {
 				.shared
 				.send(&Request::PushRevoke { grant: grant.to_owned() });
 		}
+	}
+
+	/// Has the panes this script starts from here on belong to `identity`
+	/// ([`Request::ActFor`]).
+	#[cfg(native)]
+	pub(in crate::daemon) fn act_for(&self, identity: &Identity) {
+		self
+			.shared
+			.send(&Request::ActFor { identity: identity.clone() });
 	}
 
 	/// Tells the host whether this phone's app is in front

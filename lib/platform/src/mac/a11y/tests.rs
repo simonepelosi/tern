@@ -255,6 +255,13 @@ fn transformed_hit_tests_use_local_coordinates_reverse_paint_order_and_clips() {
 }
 
 #[test]
+fn the_tree_window_node_is_a_group_inside_the_native_window() {
+	assert_eq!(roles::role(&node(Role::Window, &[])).to_string(), "AXGroup");
+	assert_eq!(roles::role(&node(Role::Dialog, &[])).to_string(), "AXWindow");
+	assert_eq!(roles::role(&node(Role::AlertDialog, &[])).to_string(), "AXWindow");
+}
+
+#[test]
 fn controls_expose_native_role_pairs_values_and_only_applicable_selectors() {
 	for (kind, role, subrole) in [
 		(Role::Button, "AXButton", None),

@@ -7,8 +7,9 @@
 //!   it instead). `Hunk 1/3` · Show Old · + Stage · Revert: the hover bar's and
 //!   the peek's actions, for a finger.
 //! - **The key strip.** While the text has the keyboard, a 44 px strip at the
-//!   view's foot: ⇥ ⇤, `{ } ( ) : ; " =` and ⌕ (find). Its keys keep the
-//!   keyboard up and play no haptic (typing).
+//!   view's foot: ⇥ ⇤, `{ } ( ) : ; " =` in a run that scrolls sideways, and ⌕
+//!   (find) fixed after it. Its keys keep the keyboard up and play no haptic
+//!   (typing).
 
 use stencil_icons::{Icon, IconHandle};
 use stencil_ui::{EventKind, NodeId, Tag, css::Property as P, ui};
@@ -81,6 +82,9 @@ impl CodeView {
 			ev.keep_focus();
 			ev.stop();
 		});
+		let run = ui.create(Tag::Div);
+		ui.add_class(run, "ed-keys-run");
+		ui.append(strip_root, run);
 		for (key, label, name) in strip() {
 			let b = ui.create(Tag::Button);
 			ui.add_class(b, "ed-key");
@@ -90,9 +94,10 @@ impl CodeView {
 			if !label.is_empty() {
 				ui.append_text(b, label);
 			}
-			ui.append(strip_root, b);
+			let find = matches!(key, StripKey::Find);
+			ui.append(if find { strip_root } else { run }, b);
 			ui.on_event(b, EventKind::Click, move |ui, _| strip_key(ui, root, key));
-			if matches!(key, StripKey::Find) {
+			if find {
 				ui.add_class(b, "find");
 				IconHandle::mount(Icon::Search, ui, b);
 			}

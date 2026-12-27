@@ -17,6 +17,9 @@
 //! - Subagents: `session/update`s tagged `subagent_spawned`
 //!   `{subagentSessionId, name, task, prompt?}` and `subagent_state_update`
 //!   `{subagentSessionId, state}` on the owner session.
+//! - Claude's own turns: `_claude/sdkMessage` `{sessionId, message}` carries
+//!   the Claude Code messages a session asked for ([`claude_turns_meta`],
+//!   [`ClaudeMessage`]).
 //! - API keys: auth methods carrying `_meta["api-key"]` take a key in
 //!   `authenticate._meta["api-key"]` ([`ApiKeyPrompt`]; Gemini too).
 //! - Fork points: `session/fork._meta.jetbrains.air.fork {version: 1,
@@ -52,7 +55,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{acp, news::Version};
+use crate::{acp, catalog::CODEX_ADAPTER, news::Version};
 
 /// `value[key]` as an owned string; `None` when absent or not a string.
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -92,7 +95,7 @@ pub fn steering(init: &acp::InitializeResponse) -> bool {
 }
 
 /// Antigravity's `agentInfo.name` (`agy acp`).
-const ANTIGRAVITY: &str = "Antigravity ACP Server";
+pub const ANTIGRAVITY: &str = "Antigravity ACP Server";
 
 /// Whether the agent steers its running turn with another `session/prompt`.
 ///
@@ -103,6 +106,36 @@ pub fn prompt_steering(init: &acp::InitializeResponse) -> bool {
 		.agent_info
 		.as_ref()
 		.is_some_and(|info| info.name == ANTIGRAVITY)
+}
+
+/// Whether commands steer the running turn instead of waiting for it to end.
+///
+/// Codex's `_session/steering` passes the text to the model unparsed, so its
+/// commands wait for the turn to end. Other agents handle the command.
+pub fn steers_commands(init: &acp::InitializeResponse) -> bool {
+	init
+		.agent_info
+		.as_ref()
+		.is_none_or(|info| info.name != CODEX_ADAPTER)
+}
+
+/// Built-ins of codex-acp 2.13.0 (`getBuiltinCommands`). In ACP v1 the
+/// adapter publishes them asynchronously, after it finishes listing skills.
+pub fn codex_builtin(name: &str) -> bool {
+	const BUILTINS: &[&str] = &[
+		"plan",
+		"mcp",
+		"skills",
+		"status",
+		"review",
+		"review-branch",
+		"review-commit",
+		"compact",
+		"goal",
+		"rename",
+		"logout",
+	];
+	BUILTINS.iter().any(|c| c.eq_ignore_ascii_case(name))
 }
 
 /// `_session/steering` params: `{sessionId, prompt, _meta: {steering:
@@ -613,6 +646,104 @@ impl AgentTurn {
 			_ => return None,
 		};
 		Some(Self { start, source: text(params, "source")?, reason: text(params, "reason") })
+	}
+}
+
+/// `_claude/sdkMessage` (notification): a Claude Code message the session
+/// asked for with [`claude_turns_meta`].
+pub const CLAUDE_SDK_MESSAGE: &str = "_claude/sdkMessage";
+
+/// The `_meta` of a Claude session request that asks for the messages
+/// [`ClaudeMessage`] reads.
+///
+/// AIR's `asyncTasks` capability reports Claude's own turns too, but declaring
+/// it makes the adapter end every background subagent on `session/cancel`.
+pub fn claude_turns_meta() -> acp::Meta {
+	let mut meta = acp::Meta::new();
+	meta.insert(
+		"claudeCode".to_owned(),
+		json!({ "emitRawSDKMessages": [
+			{ "type": "system", "subtype": "init" },
+			{ "type": "system", "subtype": "session_state_changed" },
+			{ "type": "result" },
+		] }),
+	);
+	meta
+}
+
+/// A Claude Code message about where its turns start and end
+/// ([`CLAUDE_SDK_MESSAGE`]). The turns of prompts and the ones Claude starts
+/// itself send the same ones.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClaudeMessage {
+	/// A cycle starts. It may have no work: its result is then a
+	/// [`ClaudeMessage::Placeholder`].
+	Init,
+	/// Claude Code went from idle to running.
+	Running,
+	/// Claude Code went idle, after the result of its last cycle. Not sent
+	/// between cycles, nor while background agents run.
+	Idle,
+	/// A cycle without a model call ended. Background tasks that finish
+	/// together each get one, before or after the cycle that answers them.
+	Placeholder,
+	/// A cycle ended.
+	Result {
+		/// How: `end_turn`, `cancelled` or `error`.
+		reason: &'static str,
+		/// What the session cost so far, in USD. The adapter sends the same
+		/// amount in the `usage_update` that follows.
+		cost:   Option<f64>,
+	},
+}
+
+impl ClaudeMessage {
+	/// From the params of `method`; `None` for other methods and messages.
+	pub fn parse(method: &str, params: &Value) -> Option<Self> {
+		if method != CLAUDE_SDK_MESSAGE {
+			return None;
+		}
+		let message = params.get("message")?;
+		let field = |key: &str| message.get(key).and_then(Value::as_str);
+		match (field("type")?, field("subtype")) {
+			("system", Some("init")) => Some(Self::Init),
+			("system", Some("session_state_changed")) => match field("state")? {
+				"running" => Some(Self::Running),
+				"idle" => Some(Self::Idle),
+				_ => None,
+			},
+			("result", subtype) => {
+				let error = message.get("is_error").and_then(Value::as_bool) == Some(true);
+				if !error && message.get("num_turns").and_then(Value::as_u64) == Some(0) {
+					return Some(Self::Placeholder);
+				}
+				let ended = field("terminal_reason");
+				// Auto mode refusing calls it couldn't check flags work that ran to
+				// its end, as the adapter's `isFailedResult` has it.
+				let unchecked = subtype == Some("success")
+					&& ended == Some("completed")
+					&& message
+						.get("permission_denials")
+						.and_then(Value::as_array)
+						.is_some_and(|denials| {
+							denials
+								.iter()
+								.any(|denial| denial.get("auto_mode_unchecked").is_some())
+						});
+				let reason = if matches!(ended, Some("aborted_streaming" | "aborted_tools")) {
+					"cancelled"
+				} else if error && !unchecked {
+					"error"
+				} else {
+					"end_turn"
+				};
+				Some(Self::Result {
+					reason,
+					cost: message.get("total_cost_usd").and_then(Value::as_f64),
+				})
+			},
+			_ => None,
+		}
 	}
 }
 
@@ -1175,6 +1306,50 @@ mod tests {
 		);
 		assert_eq!(AgentTurn::parse("_qwencode/end_turn", &json!({ "sessionId": "s1" })), None);
 		assert_eq!(AgentTurn::parse("cursor/task", &start), None);
+	}
+
+	#[test]
+	fn claude_messages_tell_placeholders_and_failures_from_ended_work() {
+		let parse = |message: Value| {
+			ClaudeMessage::parse(CLAUDE_SDK_MESSAGE, &json!({ "sessionId": "s1", "message": message }))
+		};
+		let state = |state: &str| {
+			parse(json!({ "type": "system", "subtype": "session_state_changed", "state": state }))
+		};
+		let result = |reason: &'static str| Some(ClaudeMessage::Result { reason, cost: Some(0.5) });
+		assert_eq!(parse(json!({ "type": "system", "subtype": "init" })), Some(ClaudeMessage::Init));
+		assert_eq!(state("running"), Some(ClaudeMessage::Running));
+		assert_eq!(state("idle"), Some(ClaudeMessage::Idle));
+		assert_eq!(state("requires_action"), None);
+		assert_eq!(parse(json!({ "type": "assistant" })), None);
+
+		// As Claude Code sends them, less the fields nobody reads.
+		assert_eq!(
+			parse(json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 0,
+				"result": "", "total_cost_usd": 0.5 })),
+			Some(ClaudeMessage::Placeholder)
+		);
+		assert_eq!(
+			parse(json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 1,
+				"terminal_reason": "completed", "total_cost_usd": 0.5 })),
+			result("end_turn")
+		);
+		assert_eq!(
+			parse(json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
+				"num_turns": 0, "terminal_reason": "aborted_streaming", "total_cost_usd": 0.5 })),
+			result("cancelled")
+		);
+
+		// Refused calls alone don't fail the work; an API error after them does.
+		let refused = |ended: &str, denial: Value| {
+			parse(json!({ "type": "result", "subtype": "success", "is_error": true, "num_turns": 3,
+				"terminal_reason": ended, "permission_denials": [denial], "total_cost_usd": 0.5 }))
+		};
+		let unchecked =
+			json!({ "tool_name": "Bash", "auto_mode_unchecked": { "reason": "timeout" } });
+		assert_eq!(refused("completed", unchecked.clone()), result("end_turn"));
+		assert_eq!(refused("api_error", unchecked), result("error"));
+		assert_eq!(refused("completed", json!({ "tool_name": "Bash" })), result("error"));
 	}
 
 	#[test]

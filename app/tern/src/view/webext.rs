@@ -343,24 +343,23 @@ fn ask_remove(app: &mut Tern, id: String, name: &str) {
 		cancel:   Some(1),
 		checkbox: None,
 	};
-	app.system
-		.message_box_then(question, move |app: &mut Tern, result| {
-			if !matches!(result, DialogResult::Message { button: 0, .. }) {
-				return;
-			}
-			if let Err(error) = crate::webext::remove(&id) {
-				stencil_kit::toast_level(
-					&mut app.ui,
-					ToastLevel::Error,
-					&tr!("prefs.webext.couldn_t_remove"),
-					&error.to_string(),
-				);
-			}
-			if let Some(state) = app.ui.state::<Extensions>(app.stage.root()) {
-				state.dirty.store(true, Ordering::Release);
-				refresh(app);
-			} else if super::prefs::is_open(app) {
-				super::prefs::refresh(app);
-			}
-		});
+	super::ask::message_box_then(app, question, move |app: &mut Tern, result| {
+		if !matches!(result, DialogResult::Message { button: 0, .. }) {
+			return;
+		}
+		if let Err(error) = crate::webext::remove(&id) {
+			stencil_kit::toast_level(
+				&mut app.ui,
+				ToastLevel::Error,
+				&tr!("prefs.webext.couldn_t_remove"),
+				&error.to_string(),
+			);
+		}
+		if let Some(state) = app.ui.state::<Extensions>(app.stage.root()) {
+			state.dirty.store(true, Ordering::Release);
+			refresh(app);
+		} else if super::prefs::is_open(app) {
+			super::prefs::refresh(app);
+		}
+	});
 }

@@ -80,7 +80,10 @@ pub fn place(
 	}
 	let Size { w, h } = size;
 	let ym = margin.min(bounds.h / 2.0);
-	let (top, bottom) = (bounds.y + ym, bounds.bottom() - ym);
+	let top = bounds.y + ym;
+	// Bounds shorter than both margins leave no room, which rounding can turn
+	// into a bottom above the top.
+	let bottom = (bounds.bottom() - ym).max(top);
 	let lower = (anchor.bottom() + gap).clamp(top, bottom);
 	let upper = (anchor.y - gap).clamp(top, bottom);
 	let below = bottom - lower;
@@ -227,6 +230,17 @@ mod tests {
 		assert_eq!(p.side, Side::Above);
 		assert_eq!(p.y, 510.0 - 6.0 - 300.0);
 		assert!(p.y >= PANE.y + 8.0);
+	}
+
+	#[test]
+	fn bounds_shorter_than_the_margins_leave_no_room() {
+		let bounds = Rect::new(0.0, 1000.0, 400.0, 0.3);
+		let anchor = Rect::new(10.0, 1000.0, 20.0, 20.0);
+		for side in [Side::Below, Side::Above] {
+			let p = place(anchor, Size::new(100.0, 100.0), bounds, 4.0, 8.0, side);
+			assert_eq!(p.max_h, 0.0);
+			assert!(p.y >= bounds.y && p.y <= bounds.bottom(), "{p:?}");
+		}
 	}
 
 	#[test]

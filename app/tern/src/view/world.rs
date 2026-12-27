@@ -70,7 +70,8 @@ pub enum World {
 	/// Waits until the path under the pointer has been checked for
 	/// existence.
 	///
-	/// The link modifier held ([`super::termlinks`]).
+	/// The link modifier held, or a plain click opening links
+	/// ([`super::termlinks`]).
 	#[op("link-read")]
 	LinkRead,
 	/// Holds a finger on the first link the phone marks in the focused pane
@@ -2325,7 +2326,7 @@ pub fn mark_typed() {
 /// Whether a person typed the `tern` launching this window, in a shell (its
 /// standard input a terminal) or, on Windows, anywhere `tern.com` runs
 /// ([`mark_typed`]).
-fn typed() -> bool {
+pub(crate) fn typed() -> bool {
 	#[cfg(any(windows, unix))]
 	if TYPED.load(Ordering::Relaxed) {
 		return true;

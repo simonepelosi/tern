@@ -1,8 +1,9 @@
 # What an agent says it is doing (OSC 7501 msg) under its tab's name, with Settings › Appearance ›
 # Show agent activity in tabs (vtabs.rs, tabbar.rs): side tabs wrap it to a second line in meta
 # ink, Rail puts it on the tab's second line in place of the state and directory. It shows while
-# the agent works or waits on you; a shell tab and an agent that says nothing keep one line. Off
-# (the default) first, for the comparison.
+# the agent works or waits on you; a shell tab and an agent that says nothing keep one line. The
+# last tab is an omp chat that reports no text: the step over its composer stands in. Off (the
+# default) first, for the comparison.
 ready
 tabs vertical
 feed "goldens/fixtures/status-activity.txt"
@@ -17,6 +18,8 @@ ready
 feed "goldens/fixtures/status-working.txt"
 tab new
 ready
+surface-play "goldens/fixtures/omp-activity.jsonl" until 1
+feed "goldens/fixtures/status-working.txt"
 wait 400
 shot tab-activity-off
 tabs activity on

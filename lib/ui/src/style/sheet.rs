@@ -1174,15 +1174,22 @@ pub(super) fn order_layers(styles: &Styles) {
 		/// Rank position, set by `place`.
 		position: u32,
 	}
-	/// Gives `nodes[id]`'s sublayers, then `nodes[id]`, the next positions.
-	fn place(nodes: &mut [Node], id: usize, next: &mut u32) {
-		for i in 0..nodes[id].children.len() {
-			let child = nodes[id].children[i];
-			place(nodes, child, next);
+	/// Numbers the layers below the root `nodes[0]` from 0, each after its
+	/// sublayers. Walks from an explicit stack: a sheet can nest layers deeper
+	/// than the native stack holds.
+	fn place(nodes: &mut [Node]) {
+		let mut position = u32::try_from(nodes.len() - 1)
+			.ok()
+			.filter(|&layers| layers <= UNLAYERED)
+			.expect("fewer than 2^24 cascade layers");
+		let mut stack = nodes[0].children.clone();
+		// Popping a layer before its sublayers, the last one first, is the
+		// reverse of the order they rank in, so positions count down.
+		while let Some(id) = stack.pop() {
+			position -= 1;
+			nodes[id].position = position;
+			stack.extend_from_slice(&nodes[id].children);
 		}
-		assert!(*next < UNLAYERED, "fewer than 2^24 cascade layers");
-		nodes[id].position = *next;
-		*next += 1;
 	}
 	// Node 0 of each origin's tree is the root standing for unlayered rules.
 	let root = || Node { name: None, children: Vec::new(), position: UNLAYERED };
@@ -1213,11 +1220,7 @@ pub(super) fn order_layers(styles: &Styles) {
 		})
 		.collect();
 	for nodes in &mut trees {
-		let mut next = 0;
-		for i in 0..nodes[0].children.len() {
-			let child = nodes[0].children[i];
-			place(nodes, child, &mut next);
-		}
+		place(nodes);
 	}
 	for (sheet, map) in styles.sheets.iter().zip(&maps) {
 		let nodes = &trees[sheet.origin.level() as usize];

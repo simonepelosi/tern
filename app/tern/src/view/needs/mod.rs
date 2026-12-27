@@ -2043,6 +2043,68 @@ mod tests {
 	};
 
 	#[test]
+	fn a_late_permission_sheet_updates_the_waiting_card_without_a_focus_change() {
+		let mut session = Session::new(Settings::default(), std::env::temp_dir(), true);
+		let pane = session.focus_id().expect("the focused pane");
+		let output = Inbox::new();
+		let screen = Screen::with_config(80, 24, stencil_term::Config {
+			surfaces: true,
+			..stencil_term::Config::default()
+		});
+		session.pane_mut(pane).unwrap().term = Some(Terminal::remote(screen, Played, &output));
+		let mut app = Tern::new(session);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+		let play = |app: &mut Tern, bytes: &[u8]| {
+			output.push(bytes);
+			// A headless poll wakes unrelated services that force a full render.
+			app.resume_session();
+			app.render_stale_screens();
+		};
+		play(
+			&mut app,
+			b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\",\"role\":\"omp.session\"}\x1b\\",
+		);
+		play(&mut app, b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":1,\"ops\":[\n			[\"add\",\"main\",\"s1\",null,{\"id\":\"main\",\"k\":\"col\",\"c\":[{\"id\":\"tool\",\"k\":\"row\",\"p\":{\"role\":\"omp.tool\",\"status\":\"pending\",\"title\":\"Backup\"}}]}],\n			[\"add\",\"dock\",\"s1\",null,{\"id\":\"dock\",\"k\":\"col\",\"c\":[{\"id\":\"composer\",\"k\":\"col\",\"p\":{\"role\":\"omp.editor\"}}]}]]}\x1b\\");
+		// The program reports it waits on a permission, then paints its sheet in
+		// the next frame, as the ACP chat does on a `session/request_permission`.
+		play(&mut app, b"\x1b]7501;state=blocked:kind=permission:msg=UnN1biBscw==\x07");
+		assert_eq!(app.needs.model.item(Key::Waits(pane)).map(|i| i.group), Some(Group::Approvals));
+		play(&mut app, b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":2,\"ops\":[[\"add\",\"dialog\",\"dock\",null,{\"id\":\"dialog\",\"k\":\"col\",\"p\":{\"role\":\"omp.dock.dialog\"},\"c\":[{\"id\":\"perm\",\"k\":\"col\",\"p\":{\"role\":\"omp.overlay.permission\"},\"c\":[{\"id\":\"q\",\"k\":\"md\",\"p\":{\"role\":\"omp.ask.question\",\"md\":\"Run ls?\"}},{\"id\":\"actions\",\"k\":\"row\",\"p\":{\"role\":\"omp.actions\"},\"c\":[{\"id\":\"deny\",\"k\":\"row\",\"p\":{\"role\":\"omp.btn\",\"title\":\"Deny\",\"tone\":\"accent\"},\"c\":[{\"id\":\"deny.l\",\"k\":\"text\",\"p\":{\"text\":\"Deny\"}}]},{\"id\":\"allow\",\"k\":\"row\",\"p\":{\"role\":\"omp.btn\",\"title\":\"Allow\"},\"c\":[{\"id\":\"allow.l\",\"k\":\"text\",\"p\":{\"text\":\"Allow\"}}]}]}]}]}]]}\x1b\\");
+		let sheet = app
+			.ui
+			.query_all("[data-role='omp.overlay.permission']")
+			.expect("selector");
+		assert_eq!(
+			sheet.len(),
+			1,
+			"the focused chat shows the approval sheet without a focus change"
+		);
+		let buttons = app
+			.ui
+			.query_all("[data-role='omp.overlay.permission'] [data-role='omp.btn']")
+			.expect("selector");
+		assert_eq!(buttons.len(), 2, "Allow and Deny are drawn in the sheet");
+		let key = Key::Waits(pane);
+		let item = app.needs.model.item(key).expect("the wait");
+		let prompt = item
+			.prompt
+			.as_ref()
+			.expect("the structured permission prompt");
+		assert_eq!(prompt.kind, crate::attention::AskKind::Permission);
+		assert_eq!(prompt.options, ["Allow", "Deny"]);
+		assert!(!item.reply, "the card asks with buttons, not a reply field");
+		app.ui.update(ARM_MS);
+		let root = app.needs.stage.cards[&key].root;
+		let expand = inbox::child(&app.ui, root, "tn-nd-more");
+		assert!(app.ui.click(expand));
+		app.drain_deferred();
+		let card = &app.needs.stage.cards[&key];
+		assert_eq!(card::buttons(&app.ui, card).len(), 2, "Allow and Deny rows in the card");
+		assert!(card::reply(&app.ui, card).is_none(), "no reply field");
+	}
+
+	#[test]
 	fn a_wait_changing_stacks_keeps_its_reply_and_updates_its_actions() {
 		// With synchronous exits a departing stack has no grace frame
 		// in which a surviving card can be rescued from its subtree.

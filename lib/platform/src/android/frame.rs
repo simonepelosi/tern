@@ -18,6 +18,7 @@ use jni::{
 };
 use ndk_sys::{AChoreographer, AChoreographerFrameCallbackData};
 
+use super::refresh;
 use crate::FrameTime;
 
 type PostVsync =
@@ -127,35 +128,38 @@ impl Frames {
 
 	/// Votes for the highest refresh at the surface's resolution, lowered to
 	/// the user cap. The OS still chooses the rate (including battery and
-	/// thermal limits).
+	/// thermal limits). Called again when the display's configuration changes:
+	/// mode ids belong to a display and its resolution.
 	pub fn configure(&self, app: &AndroidApp, window: &NativeWindow, limit: Option<f64>) {
-		match highest_rate(app) {
-			Ok(hz) if hz.is_finite() && hz > 0.0 => {
-				let hz = limit
-					.filter(|cap| *cap > 0.0)
-					.map_or(hz, |cap| hz.min(cap as f32));
-				// Some Android window managers cap NativeActivity at 60 Hz
-				// without a window preference, even with a faster surface vote.
-				super::ime::on_ui_thread(app, "set the window refresh rate", move |env, activity| {
-					env.call_method(
-						activity,
-						jni_str!("setPreferredRefreshRate"),
-						jni_sig!("(F)V"),
-						&[JValue::Float(hz)],
-					)?;
-					Ok(())
-				});
-				if let Some(set_rate) = self.set_rate {
-					// SAFETY: the window is live; 0 is
-					// FRAME_RATE_COMPATIBILITY_DEFAULT (interactive UI, not
-					// fixed-rate video). This API only switches seamlessly.
-					let result = unsafe { set_rate(window.ptr().as_ptr(), hz, 0) };
-					if result != 0 {
-						tracing::warn!(result, hz, "cannot request the preferred display rate");
+		match display_modes(app) {
+			Ok(modes) => {
+				if let Some((hz, mode)) = refresh::pick(&modes, limit) {
+					// Some Android window managers cap NativeActivity at 60 Hz
+					// without a window preference, even with a faster surface vote.
+					super::ime::on_ui_thread(
+						app,
+						"set the window refresh rate",
+						move |env, activity| {
+							env.call_method(
+								activity,
+								jni_str!("setPreferredRefreshRate"),
+								jni_sig!("(FI)V"),
+								&[JValue::Float(hz), JValue::Int(mode)],
+							)?;
+							Ok(())
+						},
+					);
+					if let Some(set_rate) = self.set_rate {
+						// SAFETY: the window is live; 0 is
+						// FRAME_RATE_COMPATIBILITY_DEFAULT (interactive UI, not
+						// fixed-rate video). This API only switches seamlessly.
+						let result = unsafe { set_rate(window.ptr().as_ptr(), hz, 0) };
+						if result != 0 {
+							tracing::warn!(result, hz, "cannot request the preferred display rate");
+						}
 					}
 				}
 			},
-			Ok(_) => {},
 			Err(error) => tracing::warn!(%error, "cannot read the display's refresh rates"),
 		}
 		self.read_refresh(app);
@@ -243,13 +247,12 @@ fn display<'local>(
 	.l()
 }
 
-/// The highest refresh rate among the display's supported modes with the
-/// current mode's resolution: modes at another resolution never switch
-/// seamlessly.
-fn highest_rate(app: &AndroidApp) -> jni::errors::Result<f32> {
+/// The display's supported modes with the current mode's resolution: modes at
+/// another resolution never switch seamlessly.
+fn display_modes(app: &AndroidApp) -> jni::errors::Result<Vec<refresh::Mode>> {
 	// SAFETY: the activity owns this VM for the process lifetime.
 	let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
-	vm.attach_current_thread(|env| -> jni::errors::Result<f32> {
+	vm.attach_current_thread(|env| -> jni::errors::Result<Vec<refresh::Mode>> {
 		let display = display(env, app)?;
 		let size = |env: &mut Env<'_>, mode: &JObject<'_>| -> jni::errors::Result<[i32; 2]> {
 			let width = env
@@ -274,20 +277,27 @@ fn highest_rate(app: &AndroidApp) -> jni::errors::Result<f32> {
 			)?
 			.l()?;
 		let modes = env.cast_local::<JObjectArray>(modes)?;
-		let mut highest = 0.0f32;
+		let mut same = Vec::new();
 		for index in 0..modes.len(env)? {
 			// A frame per mode, so local references do not accumulate.
-			let rate = env.with_local_frame(4, |env| -> jni::errors::Result<f32> {
-				let mode = modes.get_element(env, index)?;
-				if size(env, &mode)? != current {
-					return Ok(0.0);
-				}
-				env.call_method(&mode, jni_str!("getRefreshRate"), jni_sig!("()F"), &[])?
-					.f()
-			})?;
-			highest = highest.max(rate);
+			same.extend(env.with_local_frame(
+				4,
+				|env| -> jni::errors::Result<Option<refresh::Mode>> {
+					let mode = modes.get_element(env, index)?;
+					if size(env, &mode)? != current {
+						return Ok(None);
+					}
+					let id = env
+						.call_method(&mode, jni_str!("getModeId"), jni_sig!("()I"), &[])?
+						.i()?;
+					let hz = env
+						.call_method(&mode, jni_str!("getRefreshRate"), jni_sig!("()F"), &[])?
+						.f()?;
+					Ok(Some(refresh::Mode { id, hz }))
+				},
+			)?);
 		}
-		Ok(highest)
+		Ok(same)
 	})
 }
 

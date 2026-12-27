@@ -112,7 +112,7 @@ struct Hover {
 const TAB_CARD: Sheet = stencil_ui::sheet!("../../styles/tab-card.css");
 
 pub(in crate::view) fn install(app: &mut Tern) {
-	app.subscribe(super::tabbar::strip(app), &[Capability::Procs], poll);
+	app.subscribe_tracked(super::tabbar::strip(app), &[Capability::Procs], poll);
 }
 
 /// What a tab's processes use together, and the machines they run on.
@@ -141,29 +141,40 @@ struct Measure {
 /// Has tab `tab`'s row `root` in `list` show the tab's card while the
 /// pointer rests on it. Read the shortcut from the retained row at paint
 /// time: reordering a tab can change its shortcut without replacing it.
+///
+/// No other view reads the card, and it draws itself: the pointer crossing
+/// the tabs presents nothing else.
 pub fn watch(ui: &mut Document, root: NodeId, tab: u64, list: List) {
 	ui.on_event(root, EventKind::PointerEnter, move |doc, _| {
 		let dismissals = doc.input().dismissals();
-		super::defer(doc, move |app| {
+		super::defer_tracked(doc, move |app| {
 			enter(app, Hover { tab, node: root, list, dismissals });
 		});
 	});
 	ui.on_event(root, EventKind::PointerLeave, move |doc, _| {
-		super::defer(doc, move |app| leave(app, root));
+		super::defer_tracked(doc, move |app| leave(app, root));
 	});
 }
 
-/// Brings the card showing up to date with its tab after a render, and
-/// hides it on a press, key or scroll, or while a menu is open.
-pub fn sync(app: &mut Tern) {
-	let (Some(root), Some(hover)) = (app.tabcard.tooltip, &app.tabcard.hover) else {
+/// Hides the card showing after a press, key or scroll, or while a menu is
+/// open.
+pub fn dismiss(app: &mut Tern) {
+	let (Some(_), Some(hover)) = (app.tabcard.tooltip, &app.tabcard.hover) else {
 		return;
 	};
 	if app.ui.input().dismissals() != hover.dismissals || super::menus::is_open(app) {
 		app.tabcard.silenced = Some(hover.node);
 		close(app);
-		return;
 	}
+}
+
+/// Brings the card showing up to date with its tab after a render, or
+/// hides it ([`dismiss`]).
+pub fn sync(app: &mut Tern) {
+	dismiss(app);
+	let (Some(root), Some(hover)) = (app.tabcard.tooltip, &app.tabcard.hover) else {
+		return;
+	};
 	if !live(app, hover.node) {
 		// Its list rebuilt the row: the new row under the pointer takes the
 		// card over ([`enter`]); none did by the next frame, it goes.
@@ -253,7 +264,7 @@ fn enter(app: &mut Tern, hover: Hover) {
 	} else {
 		let node = hover.node;
 		app.tabcard.timer = Some(app.ui.after_for(node, DELAY_MS, move |doc| {
-			super::defer(doc, move |app| {
+			super::defer_tracked(doc, move |app| {
 				if app.tabcard.hover.is_some_and(|h| h.node == node) {
 					app.tabcard.timer = None;
 					open(app, false);
@@ -299,7 +310,7 @@ fn open(app: &mut Tern, warm: bool) {
 	// Over a browser block's native page too.
 	ui.set_native_hole(root, true);
 	ui.on_action::<CheckLive>(root, move |doc, _| {
-		super::defer(doc, move |app| {
+		super::defer_tracked(doc, move |app| {
 			if app.tabcard.tooltip == Some(root)
 				&& app.tabcard.hover.is_some_and(|h| !live(app, h.node))
 			{
@@ -572,6 +583,64 @@ mod tests {
 
 	use super::*;
 	use crate::{session::Session, settings::Settings};
+
+	/// The pointer crossing the tabs shows and hides their card without
+	/// presenting the window's other views.
+	#[test]
+	fn the_pointer_over_the_tabs_presents_no_view() {
+		use stencil_ui::{InputEvent, Modifiers, Pointer, ScrollPhase};
+
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.session.new_tab();
+		app.render();
+		for now in [0.0, 2000.0, 4000.0] {
+			stencil_window::update(&mut app, now);
+		}
+		let presents = super::super::reactive::count_presents(&mut app);
+		let hover = |app: &mut Tern, at: Vec2| {
+			app.ui.handle_input(InputEvent::PointerMove {
+				x:       at.x,
+				y:       at.y,
+				pointer: Pointer::MOUSE,
+				mods:    Modifiers::default(),
+			});
+			app.drain_deferred();
+		};
+		let rest = |app: &mut Tern, until: f64| {
+			app.ui.update(until);
+			app.ui.run_callbacks();
+			app.drain_deferred();
+		};
+		let rows = app.ui.query_all("#tabbar .tt").unwrap();
+		for &row in &rows {
+			let at = app.ui.rect(row).raw().center();
+			hover(&mut app, at);
+			assert_eq!(app.tabcard.hover.map(|h| h.node), Some(row));
+		}
+		rest(&mut app, 4000.0 + 2.0 * DELAY_MS);
+		assert!(app.tabcard.tooltip.is_some(), "the card shows once the pointer rests");
+		hover(&mut app, Vec2::new(640.0, 500.0));
+		assert!(app.tabcard.tooltip.is_none(), "it goes as the pointer leaves");
+
+		let at = app.ui.rect(rows[0]).raw().center();
+		hover(&mut app, at);
+		rest(&mut app, 4000.0 + 4.0 * DELAY_MS);
+		assert!(app.tabcard.tooltip.is_some());
+		app.ui.handle_input(InputEvent::Wheel {
+			x:        at.x,
+			y:        at.y,
+			dx:       0.0,
+			dy:       10.0,
+			precise:  false,
+			phase:    ScrollPhase::None,
+			momentum: ScrollPhase::None,
+			mods:     Modifiers::default(),
+		});
+		app.drain_deferred();
+		assert!(app.tabcard.tooltip.is_none(), "a wheel tick alone dismisses the card");
+		assert_eq!(presents.get(), 0);
+	}
 
 	/// A render with the card showing reads no layout (that would force
 	/// style and layout in the middle of it); the frame's fit puts the card

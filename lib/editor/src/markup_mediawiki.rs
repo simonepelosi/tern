@@ -2728,7 +2728,8 @@ fn extract_attr<'a>(attrs: &'a str, key: &str) -> Option<Cow<'a, str>> {
 	let mut i = 0;
 
 	while i < bytes.len() {
-		while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+		// A name ends at a `/`, so one left here would never be passed.
+		while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
 			i += 1;
 		}
 		if i >= bytes.len() {
@@ -3595,6 +3596,17 @@ raw <text> with ```ticks```
 		assert!(!md.contains("{{citation needed}}"), "{md}");
 		assert!(md.contains("[Spec](https://example.com) (2025)"), "{md}");
 		assert!(md.contains("1. Smith, *Book*, 2024"), "{md}");
+	}
+
+	#[test]
+	fn stray_slashes_between_tag_attributes_are_skipped() {
+		assert_eq!(render("Text<ref //>.").trim(), "Text.");
+
+		let md = render("One<ref name=\"a\">Note</ref> two<ref / name=\"a\" //>.");
+		assert!(md.contains("One[1] two[1]."), "{md}");
+
+		let md = render("<syntaxhighlight line/ lang=\"rust\">\nfn main() {}\n</syntaxhighlight>");
+		assert!(md.contains("```rust\nfn main() {}\n```"), "{md}");
 	}
 
 	#[test]

@@ -367,6 +367,8 @@ pub struct Files {
 	/// New notes waiting for their (empty) text to load, and what they
 	/// start out holding ([`seeded_note`]).
 	seeds:                Vec<(FileRef, String)>,
+	/// Texts to open as notes of their own ([`FileEvent::Draft`]).
+	drafts:               Vec<(HostId, Rope)>,
 	/// Wikilinks' walks for notes and the notes they create ([`wiki`]).
 	wiki:                 wiki::Wiki,
 	/// A recording of where the views stand is due ([`record_soon`]).

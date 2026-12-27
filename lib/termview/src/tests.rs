@@ -2013,6 +2013,10 @@ impl Strip {
 	/// device pixel; `None` between the two. In the cells `inverse` it is the
 	/// other way round, and `None` along their edges.
 	fn shapes(&mut self, inverse: std::ops::Range<u16>) -> Vec<Option<bool>> {
+		self.row_shapes(1.0, inverse)
+	}
+
+	fn row_shapes(&mut self, row: f32, inverse: std::ops::Range<u16>) -> Vec<Option<bool>> {
 		self.grid.draw(&mut self.doc, &mut self.term);
 		self.doc.update(0.0);
 		self.grid.tick(&mut self.doc, Some(&mut self.term), true);
@@ -2024,7 +2028,7 @@ impl Strip {
 		let (start, end) = (edge(inverse.start), edge(inverse.end));
 		let below = |rows: f32| ((Self::PAD + rows * Self::CELL.h) * scale) as u32;
 		let (left, right) = (edge(0) as u32, edge(Self::COLS) as u32);
-		let (top, bottom) = (below(1.0), below(2.0));
+		let (top, bottom) = (below(row), below(row + 1.0));
 		let fonts = &mut self.doc.fonts;
 		let black = stencil_ui::color::Rgba::BLACK;
 		let image = renderer.render_to_image(gpu, &scene, fonts, right, bottom, scale, black);
@@ -2086,6 +2090,66 @@ fn letters_a_program_gives_two_columns_each_stay_apart() {
 	let apart = strip.shapes(0..0);
 	strip.print("\x1b]66;w=2;क\x07\x1b]66;w=2;म\x07");
 	assert!(!differ(&apart, &strip.shapes(0..0)));
+}
+
+#[test]
+fn osc66_scaled_text_draws_into_lower_row_and_survives_top_scroll() {
+	let Some(mut strip) = Strip::new(2.0) else {
+		return;
+	};
+	// `s=2` glyphs and background reach row 1; fractional `n=1/d=2` stays in row
+	// 0 at `v=0`, moves to row 1 at `v=1`.
+	strip.feed("\x1bc\x1b[?25l\x1b]66;s=2;Big\x07");
+	assert!(strip.shapes(0..0).contains(&Some(true)), "2x glyphs reach row 1");
+	strip.feed("\x1bc\x1b[?25l\x1b[7m\x1b]66;s=2; \x07");
+	assert!(strip.shapes(0..0).contains(&Some(true)), "2x background reaches row 1");
+	strip.feed("\x1bc\x1b[?25l\x1b]66;s=2:n=1:d=2:v=0;A\x07");
+	assert!(!strip.shapes(0..0).contains(&Some(true)), "top-aligned 1/2 stays in row 0");
+	strip.feed("\x1bc\x1b[?25l\x1b]66;s=2:n=1:d=2:v=1;A\x07");
+	assert!(strip.shapes(0..0).contains(&Some(true)), "bottom-aligned 1/2 reaches row 1");
+	// A cursor over the origin cannot add a second A above the real one
+	// or repaint the real one in the cursor's ink below its box.
+	let top = strip.row_shapes(0.0, 0..0);
+	let bottom = strip.shapes(0..0);
+	strip.feed("\r\x1b[?25h");
+	assert!(!differ(&top, &strip.row_shapes(0.0, 0..1)));
+	strip.feed("\x1b[?25l\x1b[>1;2:1:1 q");
+	assert!(!differ(&bottom, &strip.shapes(0..0)));
+	// A prompt bar gap on row 2 of a 3-row screen pushes the tail down by one
+	// row (`top[0] = -m.h`), so row 0's origin scrolls above the viewport and
+	// `Grid::shows` clears it while row 1 becomes the first visible row.
+	strip.term = Terminal::remote(stencil_term::Screen::new(Strip::COLS, 3), Silent, &strip.inbox);
+	let bar = r#"{"v":1,"left":[{"k":"dir","t":[{"t":"~","s":"anchor"}]}]}"#;
+	let prompt = format!("\x1b_npp;p;{bar}\x1b\\\x1b]133;A\x07$ \x1b]133;B\x07");
+	for (label, head) in [
+		("scrolled 2x glyphs", "\x1b]66;s=2;Big\x07"),
+		("scrolled 2x background", "\x1b[7m\x1b]66;s=2; \x07\x1b[0m"),
+	] {
+		strip.feed(&format!("\x1bc\x1b[?25l{head}\r\n\r\n{prompt}"));
+		assert!(strip.row_shapes(0.0, 0..0).contains(&Some(true)), "{label} stay visible");
+		strip
+			.grid
+			.set_hit(&mut strip.doc, &mut strip.term, Some((0, 0, 2)));
+		let cells = strip
+			.doc
+			.painted::<Cells>(strip.grid.drawn.rows_el)
+			.unwrap();
+		assert!(cells.frame.tops[0] <= -Strip::CELL.h + 0.5, "{label}: row 0 is offscreen");
+		assert!(
+			cells.frame.rows[0]
+				.runs
+				.as_deref()
+				.is_none_or(<[_]>::is_empty),
+			"{label}: origin slot was cleared"
+		);
+		assert!(
+			cells.frame.hit.is_some_and(|(slot, ..)| slot >= 3),
+			"{label}: hit maps to carried row"
+		);
+		drop(cells);
+		let rect = strip.grid.hit_rect(&strip.doc).expect("carried match");
+		assert_eq!(rect.h, 2.0 * Strip::CELL.h);
+	}
 }
 
 #[test]

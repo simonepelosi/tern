@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use stencil_files::ops::Op;
+use stencil_files::ops::{Op, UndoRecord};
 use stencil_i18n::tr;
 use stencil_kit::ToastLevel;
 
@@ -321,17 +321,13 @@ pub fn commit_rename(app: &mut Tern, pane_id: u64, from: PathBuf, new_name: &str
 		app.render();
 		return;
 	}
-	let host = hosts::host_of(pane_id);
 	if let Some(view) = app
 		.stage
 		.registered_mut::<crate::view::explorer::ExplorerView>(pane_id)
 	{
 		view.pending_select = Some(to.clone());
-		view
-			.backend
-			.run_op(Op::Rename { from: from.clone(), to: to.clone() });
+		view.backend.run_op(Op::Rename { from, to });
 	}
-	file::moved(app, &FileRef { host, path: from }, &FileRef { host, path: to });
 	app.render();
 }
 
@@ -408,8 +404,18 @@ pub fn open_in_default_app(app: &mut Tern, host: HostId, path: &Path) {
 	}
 }
 
-/// Surfaces the outcome of a finished file operation as a toast.
-pub fn handle_op_done(app: &mut Tern, done: OpFinished) {
+/// Has open files follow what a finished file operation in `pane_id` renamed
+/// or moved, and surfaces its outcome as a toast.
+pub fn handle_op_done(app: &mut Tern, pane_id: u64, done: OpFinished) {
+	let pairs = match &done.outcome.record {
+		Some(UndoRecord::Renamed { from, to }) => vec![(from.clone(), to.clone())],
+		Some(UndoRecord::Moved { pairs }) => pairs.clone(),
+		_ => Vec::new(),
+	};
+	let host = hosts::host_of(pane_id);
+	for (from, to) in pairs {
+		file::moved(app, &FileRef { host, path: from }, &FileRef { host, path: to });
+	}
 	if let Some((_, err)) = done.outcome.errors.first() {
 		toast(app, ToastLevel::Error, err.clone());
 		return;

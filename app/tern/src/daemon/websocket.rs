@@ -186,6 +186,7 @@ impl Conn {
 			window:   String::new(),
 			fresh:    false,
 			every:    self.every,
+			native:   false,
 		};
 		Socket(self.socket.clone()).send(&hello);
 	}

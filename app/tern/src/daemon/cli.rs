@@ -443,9 +443,9 @@ impl Args {
 	/// ([`Script::connect_here`]).
 	fn script(&self) -> Result<Script, Fail> {
 		let Some(key) = self.value("--window") else {
-			return Ok(Script::connect_here()?);
+			return Ok(Script::connect_cli_here()?);
 		};
-		let script = Script::connect(key)?;
+		let script = Script::connect_cli(key)?;
 		script.check_window(key)?;
 		Ok(script)
 	}

@@ -97,6 +97,7 @@ use super::{
 use crate::{
 	browse::{self, Entry, Listing, Source},
 	layout::Axis,
+	pathlink,
 	session::{display_path, file::FileRef, hosts::HostId},
 	settings::{Density, Layout, Material},
 };
@@ -1488,9 +1489,9 @@ fn descend(app: &mut Tern) -> bool {
 	let target = {
 		let content = app.picker.content.borrow();
 		match selected(app).and_then(|index| content.rows.get(index)) {
-			Some(Row { pick: Pick::Entry(e), .. }) if e.dir => dir.join(&e.rel),
+			Some(Row { pick: Pick::Entry(e), .. }) if e.dir => e.under(dir),
 			Some(Row { pick: Pick::Up, .. }) => {
-				dir.parent().map_or_else(|| dir.clone(), Path::to_path_buf)
+				pathlink::parent(dir).map_or_else(|| dir.clone(), Path::to_path_buf)
 			},
 			_ => return false,
 		}
@@ -1597,7 +1598,7 @@ fn absolute<'q>(query: &'q str, dir: &Path, windows: bool) -> Option<(PathBuf, &
 /// Goes up to the browsed directory's parent.
 fn up(app: &mut Tern) {
 	let parent = match &app.picker.mode {
-		Some(Mode::Browse { dir, .. }) => dir.parent().map(Path::to_path_buf),
+		Some(Mode::Browse { dir, .. }) => pathlink::parent(dir).map(Path::to_path_buf),
 		_ => None,
 	};
 	if let Some(parent) = parent {
@@ -1707,7 +1708,7 @@ fn browse_rows(p: &Picker, kind: Browse, dir: &Path, query: &str) -> Vec<Row> {
 		if let Some((ask, exts)) = save {
 			rows.extend(save_row(&p.host, ask, exts, dir, query));
 		}
-		if let Some(parent) = dir.parent() {
+		if let Some(parent) = pathlink::parent(dir) {
 			rows.push(Row {
 				pick:  Pick::Up,
 				group: Cow::Borrowed(""),
@@ -1792,7 +1793,8 @@ fn save_name(typed: &str, exts: &[String]) -> Option<String> {
 /// a name. `host` (`host:` or empty) leads the folder it names.
 fn save_row(host: &str, ask: &PathPick, exts: &[String], dir: &Path, typed: &str) -> Option<Row> {
 	let name = save_name(typed, exts)?;
-	let replacing = ask.replace.as_deref() == Some(dir.join(&name).as_path());
+	let target = stencil_files::proto::join(dir, name.as_bytes());
+	let replacing = ask.replace.as_ref() == Some(&target);
 	let (label, sub) = if replacing {
 		(
 			tr!("stage.picker.replace", name = AsRef::<str>::as_ref(&name),),
@@ -2564,10 +2566,10 @@ fn choose(app: &mut Tern, i: usize, split: bool) {
 		(Mode::Browse { kind: Browse::Pick, dir, .. }, pick) => choose_path(app, &dir, pick),
 		(Mode::Browse { kind, dir, origin, pane }, pick) => {
 			let (target, folder) = match &pick {
-				Pick::Entry(e) if e.dir => (dir.join(&e.rel), dir.join(&e.rel)),
+				Pick::Entry(e) if e.dir => (e.under(&dir), e.under(&dir)),
 				Pick::Entry(e) => {
-					let file = dir.join(&e.rel);
-					let folder = file.parent().map_or_else(|| dir.clone(), Path::to_path_buf);
+					let file = e.under(&dir);
+					let folder = pathlink::parent(&file).map_or_else(|| dir.clone(), Path::to_path_buf);
 					(file, folder)
 				},
 				_ => (dir.clone(), dir),
@@ -2669,10 +2671,10 @@ fn choose_path(app: &mut Tern, dir: &Path, pick: Pick) {
 		PathKind::Open { .. } | PathKind::File => None,
 	};
 	match (pick, exts) {
-		(Pick::Entry(e), _) if e.dir => enter_dir(app, Some(dir.join(&e.rel))),
-		(Pick::Entry(e), None) => answer_path(app, dir.join(&e.rel)),
+		(Pick::Entry(e), _) if e.dir => enter_dir(app, Some(e.under(dir))),
+		(Pick::Entry(e), None) => answer_path(app, e.under(dir)),
 		(Pick::Entry(e), Some(_)) => {
-			ask.replace = Some(dir.join(&e.rel));
+			ask.replace = Some(e.under(dir));
 			app.ui.set_input_value(input, e.name());
 			clear_selection(app);
 			render(app);
@@ -2686,7 +2688,7 @@ fn choose_path(app: &mut Tern, dir: &Path, pick: Pick) {
 			let Some(name) = save_name(typed, &exts) else {
 				return;
 			};
-			let target = dir.join(&name);
+			let target = stencil_files::proto::join(dir, name.as_bytes());
 			match app.picker.children.iter().find(|e| e.rel == name) {
 				Some(e) if e.dir => {
 					if let Some(proposed) = saving_name(&app.picker).map(str::to_owned) {
@@ -2900,6 +2902,65 @@ mod tests {
 		}
 		let rows = language_rows(&choices, &current, "fr");
 		assert_eq!(rows[0].pick, Pick::Language(LanguagePref::Fixed(french)));
+	}
+
+	/// Move chat to another folder names the folder as its host spells it:
+	/// a chat on Linux moved from a Windows window, one on Windows moved
+	/// from a Mac.
+	#[cfg(native)]
+	#[test]
+	fn a_chat_moves_to_the_folder_as_its_host_spells_it() {
+		use super::super::stage::tests::{Asleep, asleep};
+		use crate::session::WakeInput;
+
+		let moved = |dir: &str, picks: &[Pick]| {
+			let Asleep { mut app, pane, client, .. } = asleep();
+			app.session.pane_mut(pane).unwrap().dir.path = PathBuf::from(dir);
+			super::open_browse(&mut app, Browse::MoveSession);
+			app.picker.source = super::Source::Remote(client);
+			for pick in picks {
+				if let Pick::Entry(entry) = pick {
+					app.picker.children = vec![entry.clone()];
+					super::render(&mut app);
+				}
+				let row = app
+					.picker
+					.content
+					.borrow()
+					.rows
+					.iter()
+					.position(|row| row.pick == *pick)
+					.expect("the picked row");
+				super::choose(&mut app, row, false);
+			}
+			match app
+				.session
+				.pane_mut(pane)
+				.unwrap()
+				.wake_queue()
+				.take()
+				.as_slice()
+			{
+				[WakeInput::Move(dir)] => dir.clone(),
+				_ => panic!("expected one queued move"),
+			}
+		};
+		let folder = |rel: &str| Pick::Entry(Entry { rel: rel.to_owned(), dir: true });
+
+		let posix = "/home/kelvin/workspace";
+		assert_eq!(moved(posix, &[Pick::Here]), posix);
+		assert_eq!(moved(posix, &[folder("focal")]), "/home/kelvin/workspace/focal");
+		assert_eq!(moved(posix, &[folder("C:")]), "/home/kelvin/workspace/C:");
+		assert_eq!(moved(posix, &[Pick::Up, Pick::Here]), "/home/kelvin");
+
+		let windows = r"C:\Users\kelvin";
+		assert_eq!(moved(windows, &[Pick::Here]), windows);
+		assert_eq!(
+			moved(windows, &[folder("focal")]),
+			format!("{windows}{}focal", std::path::MAIN_SEPARATOR)
+		);
+		assert_eq!(moved(windows, &[Pick::Up, Pick::Here]), r"C:\Users");
+		assert_eq!(moved(windows, &[Pick::Up, Pick::Up, Pick::Here]), r"C:\");
 	}
 
 	/// A picker answering a host path ask of `kind`, browsing `children`

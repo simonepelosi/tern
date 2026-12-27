@@ -12734,6 +12734,9 @@ vi = "lời nhắc tác nhân không được để trống"
 zh-Hans = "智能体提示词不能为空"
 zh-Hant = "智慧代理提示詞不能為空"
 
+[cli.plugins_ops_agents.queued_prompt_chat_gone]
+en = "The queued prompt was not sent because its recipient is no longer available."
+
 [cli.plugins_ops_agents.agent_has_exited]
 en = "agent has exited"
 ar = "أنهى الوكيل عمله"
@@ -20113,6 +20116,9 @@ ur = "{flag} کے لیے 1 یا اس سے بڑا صحیح عدد درکار ہے
 vi = "{flag} cần một số nguyên từ 1 trở lên, không phải {value}"
 zh-Hans = "{flag} 要求使用不小于 1 的整数，不能是 {value}"
 zh-Hant = "{flag} 要求使用不小於 1 的整數，不能是 {value}"
+
+[cli.sandbox_mod.error_joined]
+en = "--joined wants a file descriptor of 3 or higher, not {detail}"
 
 [cli.sandbox_mod.error_name]
 en = "--name wants letters, digits and -, not {detail}"

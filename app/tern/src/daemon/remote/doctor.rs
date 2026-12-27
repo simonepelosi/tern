@@ -464,12 +464,7 @@ fn no_keys(network: Option<Network>) -> Check {
 /// a key in `trusted` (pinned, or vouched for) completes it, so the
 /// connection closes as any other does, and any other key aborts it.
 async fn udp(addr: SocketAddr, trusted: Vec<String>) -> Result<String, String> {
-	let local = if addr.is_ipv6() {
-		SocketAddr::from(([0u16; 8], 0))
-	} else {
-		SocketAddr::from(([0u8; 4], 0))
-	};
-	let endpoint = noq::Endpoint::client(local).map_err(|e| e.to_string())?;
+	let endpoint = stencil_net::probe::endpoint(addr).map_err(|e| e.to_string())?;
 	let seen = Arc::new(Mutex::new(None));
 	let config =
 		tls::client_config(trusted.clone(), Arc::clone(&seen), &profile::tls(UDP_TIMEOUT, true))

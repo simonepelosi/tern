@@ -1243,10 +1243,13 @@ impl CodeView {
 	/// first match at or after the caret becomes current (incremental
 	/// search).
 	pub fn find_changed(&mut self, ui: &mut Document, doc: &crate::Document) {
+		self.find_from(ui, doc, self.selections().primary().start());
+	}
+
+	fn find_from(&mut self, ui: &mut Document, doc: &crate::Document, from: usize) {
 		if self.search.find.mode() != Mode::Find {
 			return;
 		}
-		let from = self.selections().primary().start();
 		if let Some(r) = self.search.find.search(ui, &doc.text, from, waker(doc)) {
 			self.set_selections(ui, doc, Selections::single(Selection::new(r.start, r.end)));
 			self.avoid_bar(ui, doc);
@@ -1310,9 +1313,17 @@ impl CodeView {
 			}
 		};
 		self.apply(ui, doc, &tx);
-		self.find_changed(ui, doc);
-		if !all {
-			self.find_step(ui, doc, false);
+		if all {
+			self.find_changed(ui, doc);
+		} else {
+			let edit = &tx.changes.edits()[0];
+			let find = &mut self.search.find;
+			if find.opts.within
+				&& let Some(scope) = &mut find.within
+			{
+				scope.end = tx.changes.map(scope.end, stencil_textbuf::Bias::After);
+			}
+			self.find_from(ui, doc, edit.range.start + edit.text.len());
 		}
 		Some(tx)
 	}

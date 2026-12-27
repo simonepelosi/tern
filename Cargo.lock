@@ -8531,6 +8531,7 @@ dependencies = [
  "stencil-ui",
  "thiserror 2.0.21",
  "tracing",
+ "unicode-bidi",
  "web-time",
  "xutf",
 ]
@@ -10179,7 +10180,7 @@ dependencies = [
 
 [[package]]
 name = "tern-sdk"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "base64 0.23.1",
  "libc",

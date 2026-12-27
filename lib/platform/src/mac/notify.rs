@@ -81,14 +81,23 @@ define_class!(
 
 	// SAFETY: the method signatures match `UNUserNotificationCenterDelegate`.
 	unsafe impl UNUserNotificationCenterDelegate for NotificationDelegate {
-		/// Shows notifications while the app is frontmost too.
+		/// Shows notifications while the app is frontmost too, but on iOS
+		/// only lists one a host pushed about what the app shows itself.
 		#[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
 		fn will_present(
 			&self,
 			_center: &UNUserNotificationCenter,
-			_notification: &UNNotification,
+			notification: &UNNotification,
 			handler: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
 		) {
+			// Nothing is pushed to a Mac app.
+			#[cfg(target_os = "macos")]
+			let _ = notification;
+			#[cfg(target_os = "ios")]
+			if super::push::watched(&notification.request().content().userInfo()) {
+				handler.call((UNNotificationPresentationOptions::List,));
+				return;
+			}
 			handler.call((UNNotificationPresentationOptions::Banner
 				| UNNotificationPresentationOptions::List
 				| UNNotificationPresentationOptions::Sound,));

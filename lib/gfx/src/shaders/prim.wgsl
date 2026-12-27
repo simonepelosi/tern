@@ -23,7 +23,7 @@ fn quad_corner(v: u32) -> vec2f {
 
 @vertex
 fn vs_prim(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VOut {
-	let pr = prims[i];
+	let pr = prims.at[i];
 	let corner = quad_corner(v);
 	let p = pr.quad.xy + corner * pr.quad.zw;
 	var o: VOut;
@@ -48,7 +48,7 @@ struct FillOut {
 
 @vertex
 fn vs_fill(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> FillOut {
-	let pr = prims[i];
+	let pr = prims.at[i];
 	let corner = quad_corner(v);
 	let p = pr.quad.xy + corner * pr.quad.zw;
 	var o: FillOut;
@@ -71,7 +71,7 @@ struct SolidOut {
 
 @vertex
 fn vs_solid(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> SolidOut {
-	let pr = prims[i];
+	let pr = prims.at[i];
 	let p = pr.quad.xy + quad_corner(v) * pr.quad.zw;
 	return SolidOut(vec4f(to_ndc(p), 0.0, 1.0), pr.color);
 }
@@ -89,7 +89,7 @@ struct ImageOut {
 
 @vertex
 fn vs_image(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> ImageOut {
-	let pr = prims[i];
+	let pr = prims.at[i];
 	let corner = quad_corner(v);
 	let p = pr.quad.xy + corner * pr.quad.zw;
 	return ImageOut(vec4f(to_ndc(p), 0.0, 1.0), corner, pr.p0.xz);
@@ -689,7 +689,7 @@ fn shade_image(pr: Prim, p: vec2f) -> Shaded {
 
 @fragment
 fn fs_prim(in: VOut) -> @location(0) vec4f {
-	let pr = prims[in.idx];
+	let pr = prims.at[in.idx];
 	let p = in.p;
 	let fp = in.pos.xy - g.viewport;
 	let clip = prim_clip(pr, p);
@@ -742,7 +742,7 @@ fn fs_prim(in: VOut) -> @location(0) vec4f {
 // gradient and animated-glyph machinery occupying shader registers.
 @fragment
 fn fs_text(in: VOut) -> @location(0) vec4f {
-	let pr = prims[in.idx];
+	let pr = prims.at[in.idx];
 	let clip = prim_clip(pr, in.p);
 	let texel = glyph_texel(pr, pixel_center(in.p));
 	return select(pr.color * texel.r, texel * pr.color.a, pr.kind == 3u) * clip;
@@ -769,14 +769,14 @@ fn text_lcd_coverage(pr: Prim, texel: vec4f) -> vec3f {
 
 @fragment
 fn fs_text_lcd_darken(in: VOut) -> @location(0) vec4f {
-	let pr = prims[in.idx];
+	let pr = prims.at[in.idx];
 	let clip = prim_clip(pr, in.p);
 	return vec4f(text_lcd_coverage(pr, text_lcd_texel(pr, pixel_center(in.p))) * clip, 0.0);
 }
 
 @fragment
 fn fs_text_lcd_ink(in: VOut) -> @location(0) vec4f {
-	let pr = prims[in.idx];
+	let pr = prims.at[in.idx];
 	let clip = prim_clip(pr, in.p);
 	let texel = text_lcd_texel(pr, pixel_center(in.p));
 	if pr.kind == 11u {
@@ -787,7 +787,7 @@ fn fs_text_lcd_ink(in: VOut) -> @location(0) vec4f {
 
 @fragment
 fn fs_rect(in: VOut) -> @location(0) vec4f {
-	let pr = prims[in.idx];
+	let pr = prims.at[in.idx];
 	let clip = prim_clip(pr, in.p);
 	let s = shade_rrect(pr, in.p);
 	return select(s.color, pr.color * s.scale, s.ink == INK_FILL) * clip;
@@ -795,7 +795,7 @@ fn fs_rect(in: VOut) -> @location(0) vec4f {
 
 @fragment
 fn fs_shadow(in: VOut) -> @location(0) vec4f {
-	let pr = prims[in.idx];
+	let pr = prims.at[in.idx];
 	let clip = prim_clip(pr, in.p);
 	return shade_shadow(pr, in.p) * clip;
 }
@@ -819,7 +819,7 @@ struct ShadowSharpOut {
 
 @vertex
 fn vs_shadow_sharp(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> ShadowSharpOut {
-	let pr = prims[i];
+	let pr = prims.at[i];
 	let p = pr.quad.xy + quad_corner(v) * pr.quad.zw;
 	var o: ShadowSharpOut;
 	o.pos = vec4f(to_ndc(p), 0.0, 1.0);
@@ -873,7 +873,7 @@ struct ShadowSimpleOut {
 
 @vertex
 fn vs_shadow_simple(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> ShadowSimpleOut {
-	let pr = prims[i];
+	let pr = prims.at[i];
 	let p = pr.quad.xy + quad_corner(v) * pr.quad.zw;
 	var o: ShadowSimpleOut;
 	o.pos = vec4f(to_ndc(p), 0.0, 1.0);
@@ -902,14 +902,14 @@ fn fs_shadow_simple(in: ShadowSimpleOut) -> @location(0) vec4f {
 // The path itself still uses full coverage; only the clip chain is pathless.
 @fragment
 fn fs_solid_path(in: VOut) -> @location(0) vec4f {
-	let pr = prims[in.idx];
+	let pr = prims.at[in.idx];
 	let clip = prim_clip(pr, in.p);
 	return pr.color * path_cov(pr.extra, in.p, g.scale) * clip;
 }
 
 @fragment
 fn fs_painted_path(in: VOut) -> @location(0) vec4f {
-	let pr = prims[in.idx];
+	let pr = prims.at[in.idx];
 	let clip = prim_clip(pr, in.p);
 	let cov = path_cov(pr.extra, in.p, g.scale);
 	if cov <= 0.0 {
@@ -923,7 +923,7 @@ fn fs_painted_path(in: VOut) -> @location(0) vec4f {
 // compiling paths, glyphs, shadows and strokes into each registered paint.
 @fragment
 fn fs_painted_fill(in: VOut) -> @location(0) vec4f {
-	let pr = prims[in.idx];
+	let pr = prims.at[in.idx];
 	let clip = prim_clip(pr, in.p);
 	let outer = rrect_cov(in.p, pr.rect, pr.r0, pr.r1, prim_exponent(pr));
 	if outer <= 0.0 {

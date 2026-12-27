@@ -221,6 +221,9 @@ pub struct Model {
 	redo:          Vec<Op>,
 	/// Cells were added, removed, rewritten or ran since the last save.
 	pub changed:   bool,
+	/// Cell operations done, undone and redone, and cells collapsed or
+	/// expanded.
+	ops:           u64,
 	/// Wakes the window when a document's highlighting lands.
 	waker:         stencil_thread::Wake,
 }
@@ -457,6 +460,7 @@ impl Model {
 			undo:      VecDeque::new(),
 			redo:      Vec::new(),
 			changed:   false,
+			ops:       0,
 			waker:     waker.clone(),
 		};
 		for cell in nb.cells {
@@ -586,6 +590,23 @@ impl Model {
 		self.changed || self.cells.iter().any(Cell::edited)
 	}
 
+	/// A digest of what its user edits: it changes with every edit of a cell
+	/// and every cell operation, not with what a run puts out.
+	pub fn stamp(&self) -> u64 {
+		let list = mix(self.cells.rev(), self.ops);
+		self
+			.cells
+			.iter()
+			.fold(list, |acc, cell| mix(mix(acc, u64::from(cell.key)), cell.doc.borrow().version))
+	}
+
+	/// Its user changed something saved with it other than through an [`Op`]
+	/// or a cell's text: what a cell collapses.
+	pub const fn touched(&mut self) {
+		self.changed = true;
+		self.ops += 1;
+	}
+
 	/// Everything is as saved.
 	pub fn mark_saved(&mut self) {
 		self.changed = false;
@@ -613,6 +634,7 @@ impl Model {
 		}
 		self.redo.clear();
 		self.changed = true;
+		self.ops += 1;
 	}
 
 	/// Undoes the last cell operation; whether there was one.
@@ -623,6 +645,7 @@ impl Model {
 		let inverse = self.apply(op);
 		self.redo.push(inverse);
 		self.changed = true;
+		self.ops += 1;
 		true
 	}
 
@@ -634,6 +657,7 @@ impl Model {
 		let inverse = self.apply(op);
 		self.undo.push_back(inverse);
 		self.changed = true;
+		self.ops += 1;
 		true
 	}
 

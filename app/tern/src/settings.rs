@@ -322,8 +322,8 @@ pub struct SavedGpu {
 	pub opengl:   bool,
 }
 
-/// Which click opens a link (a URL in terminal output, a link on a program
-/// surface). ⌘-click always does.
+/// Which click opens a link (a URL or a file path in terminal output, a link
+/// on a program surface). ⌘-click always does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LinkClick {
 	/// A click on its own: a drag still selects, ⇧-click extends a
@@ -718,7 +718,8 @@ pub struct Settings {
 	pub global_tab_numbers:      bool,
 	/// A tab says, under its name, what its agent is doing: the focused
 	/// pane's program status message (OSC 7501 `msg`) while it works or
-	/// waits on you (Settings › Appearance › Show agent activity in tabs).
+	/// waits on you, or the step over its chat's composer while it works
+	/// without one (Settings › Appearance › Show agent activity in tabs).
 	/// Side tabs and the Rail layout's tabs show it: `view::vtabs`,
 	/// `view::tabbar`.
 	pub tab_activity:            bool,

@@ -17,6 +17,8 @@ pub struct Ctx {
 	pub args:    Vec<String>,
 	/// The program (basename).
 	pub program: String,
+	/// Indices of glob patterns in `args` before shell expansion.
+	pub globs:   Vec<usize>,
 }
 
 impl Ctx {
@@ -27,6 +29,7 @@ impl Ctx {
 			cwd:     cmd.cwd.map(PathBuf::from),
 			args:    cmd.args.clone(),
 			program: cmd.program.clone(),
+			globs:   cmd.globs.clone(),
 		}
 	}
 }

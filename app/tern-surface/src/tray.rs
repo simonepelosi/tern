@@ -13,8 +13,9 @@
 //! into the panel.
 //!
 //! DOM: `div.sf-col.sf-tray[data-role=omp.tray][.over][.more-l][.more-r]
-//! [.peek][.free][.closed][.under] > [div.sf-tray-peek (the `omp.tray.peek`
-//! child), div.sf-tray-cards > [div.sf-tray-strip[role=listbox] (the cards,
+//! [.peek][.asks-kill][.free][.closed][.under] > [div.sf-tray-peek (the
+//! `omp.tray.peek` child), div.sf-tray-cards >
+//! [div.sf-tray-strip[role=listbox] (the cards,
 //! each `.sf-tray-card[role=option][aria-selected][data-item][data-status]
 //! [data-waiting][.viewed][.kill]`), button.sf-tray-chev.prev,
 //! button.sf-tray-chev.next, div.sf-tray-scrub[aria-hidden] >
@@ -38,7 +39,8 @@
 //! share the row equally (a lone card at most [`LONE`]), else the row
 //! scrolls sideways a card at a time (`.over`: CSS snaps per card, fades
 //! the side that has more and shows the chevrons there on hover, which page
-//! by `k`; a vertical wheel moves it a card per [`WHEEL_STEP`] px), and the
+//! by `k`; a mouse wheel moves it a card a notch, a trackpad's vertical
+//! travel a card per [`WHEEL_STEP`] px), and the
 //! scrubber under it maps every card: its state's color, the visible window
 //! underlined, a dot over the selection; hovering names the card, a press or
 //! drag scrolls there live and the release selects and centres it. Narrow
@@ -91,14 +93,21 @@
 //! [`Output::Menu`] on the tray node): for an agent under way, one row of
 //! icons — a red Stop (`tray.stop`) that a press held past the host's hold
 //! time turns into Kill (`tray.kill`, no second press), and Switch model
-//! (`tray.model`) when offered; a live job's Cancel (`tray.stop`); a settled
+//! (`tray.model`) when offered; an agent whose own menu (`actions.menu`)
+//! lists `tray.kill` without `tray.stop` has no turn to stop apart from
+//! itself and gets Kill alone; a live job's Cancel (`tray.stop`); a settled
 //! agent's Kill (`tray.kill`), Dismiss (`tray.dismiss`) and, when two or more
 //! agents settled, Dismiss All Finished (`tray.dismiss_all`). Opening and
 //! steering are a click on the card; the done card and a read-only tray have
 //! no menu. A menu Kill takes a second press within
 //! [`KILL_MS`]: the first draws `button.sf-deco.sf-tray-kill` ("Kill? Press
 //! again") over the card's last line, which sends it, as does the menu's item
-//! again.
+//! again. Kill in the closer look waits the same way, the pressed button
+//! itself saying so (`.kill`, `span.sf-deco.sf-tray-again` in place of its
+//! label, the tray `.asks-kill`); closing the look, turning it to another
+//! card or pressing another of its buttons ends that wait, and a held ⏎'s
+//! auto-repeat is no second press. Either says it to a screen reader too
+//! (`div.sf-deco.sf-tray-say[role=alert]`).
 //!
 //! The lane under the cards holds the scrubber, the counts per state (of
 //! agents and jobs: the done card counts as the `count` finished agents it
@@ -346,7 +355,7 @@ pub const MIN_CARD: f32 = 200.0;
 pub const LONE: f32 = 360.0;
 /// Under this row width (CSS px) a page holds one card.
 pub const NARROW: f32 = 420.0;
-/// The vertical wheel distance (px) that moves the row one card.
+/// The vertical trackpad travel (px) that moves the row one card.
 pub const WHEEL_STEP: f32 = 80.0;
 /// The closer look's panel height (CSS px).
 pub const PEEK_H: f32 = 152.0;
@@ -520,6 +529,8 @@ struct Card {
 	agent:        bool,
 	/// Its session offers a model picker.
 	switch_model: bool,
+	/// Its own menu offers Kill without Stop: ending its turn ends it.
+	kill_only:    bool,
 	/// It has a closer look (not `look: false`): else nothing expands for
 	/// it and a click opens it.
 	look:         bool,
@@ -534,7 +545,7 @@ impl Card {
 	}
 
 	fn batchable(&self) -> bool {
-		self.is_agent() && self.live()
+		self.is_agent() && self.live() && !self.kill_only
 	}
 
 	const fn live(&self) -> bool {
@@ -670,12 +681,27 @@ pub struct Tray {
 
 /// Kill pressed once ([`arm_kill`]).
 struct Kill {
-	/// The card's ref.
+	/// The agent's ref.
 	value: String,
 	/// When its second press is no longer waited for (ms).
 	until: f64,
-	/// The "Kill? Press again" button over the card.
+	/// The "Kill? Press again" over the card (a button), or in the closer
+	/// look's pressed button.
 	el:    NodeId,
+	/// The same words for a screen reader: a card's and a button's content
+	/// only names it.
+	say:   NodeId,
+	/// Pressed in the closer look, which it lasts no longer than.
+	look:  Option<Pressed>,
+}
+
+/// Where in the closer look Kill was pressed ([`pressed_in_look`]).
+struct Pressed {
+	/// The look's `ref`.
+	look: String,
+	/// The pressed node, and its element.
+	node: String,
+	el:   NodeId,
 }
 
 /// What a user's move asks the program (or the host) for.
@@ -851,6 +877,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 			el,
 			agent,
 			switch_model: cp.flag("switchModel"),
+			kill_only: cx.st.menu_lists(&cid, "tray.kill") && !cx.st.menu_lists(&cid, "tray.stop"),
 			look: cp.bool("look") != Some(false),
 			count: cp.count("count").unwrap_or(1),
 			id: cid,
@@ -948,6 +975,23 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 		.map(|c| c.id.clone());
 	let was = t.open.clone();
 	t.open = peek_card.filter(|_| was.is_some() || fits(ui, cx_regions, panel));
+	// Kill pressed in a look that closed, turned to another card or no
+	// longer has that button.
+	if let Some(k) = &t.kill
+		&& let Some(at) = &k.look
+		&& (t.open.is_none()
+			|| peek_el.as_ref().is_none_or(|(_, r)| *r != at.look)
+			|| doc.get(&at.node).is_none()
+			|| !ui.contains(k.el)
+			|| !ui.ancestors(k.el).any(|el| el == panel)
+			|| cx
+				.st
+				.click_act(&at.node)
+				.and_then(|act| act.strip_prefix("tray.kill="))
+				!= Some(k.value.as_str()))
+	{
+		disarm(ui, t);
+	}
 	if let Some((el, _)) = &peek_el {
 		let open = t
 			.open
@@ -1333,27 +1377,47 @@ fn counts(ui: &mut UiDocument, t: &mut Tray) {
 	ui.set_attr(el, "title", said.join(" · "));
 }
 
-/// Kill on card `r`: its first press waits [`KILL_MS`] for a second, the
-/// card saying so ("Kill? Press again", which sends it too); the second
-/// sends `tray.kill`. Whether this press was the second.
-fn arm_kill(ui: &mut UiDocument, t: &mut Tray, value: &str) -> bool {
-	let Some(card) = t.cards.iter().find(|c| c.r#ref == value).map(|c| c.el) else {
+/// Kill on agent `value`: its first press waits [`KILL_MS`] for a second,
+/// saying so ("Kill? Press again") in the closer look's pressed button
+/// (`look`), else over the card, where it is a button that sends it too; the
+/// second sends `tray.kill`. Whether this press was the second.
+fn arm_kill(ui: &mut UiDocument, t: &mut Tray, value: &str, look: Option<Pressed>) -> bool {
+	let Some(root) = t.dom.as_ref().map(|d| d.root) else {
 		return false;
+	};
+	let (over, tag, class) = if let Some(at) = &look {
+		(at.el, Tag::Span, "sf-tray-again")
+	} else {
+		let Some(card) = t.cards.iter().find(|c| c.r#ref == value) else {
+			return false;
+		};
+		(card.el, Tag::Button, "sf-tray-kill")
 	};
 	if kill_armed(t, value, ui.now) {
 		disarm(ui, t);
 		return true;
 	}
 	disarm(ui, t);
-	let el = ui.create(Tag::Button);
+	let words = tr!("tray.kill_again");
+	let el = ui.create(tag);
 	ui.add_class(el, "sf-deco");
-	ui.add_class(el, "sf-tray-kill");
-	ui.set_attr(el, "tabindex", "-1");
-	ui.append_text(el, &tr!("tray.kill_again"));
-	ui.append(card, el);
-	ui.add_class(card, "kill");
+	ui.add_class(el, class);
+	if look.is_some() {
+		ui.add_class(root, "asks-kill");
+	} else {
+		ui.set_attr(el, "tabindex", "-1");
+	}
+	ui.append_text(el, &words);
+	ui.append(over, el);
+	ui.add_class(over, "kill");
+	let say = ui.create(Tag::Div);
+	ui.add_class(say, "sf-deco");
+	ui.add_class(say, "sf-tray-say");
+	ui.set_attr(say, "role", "alert");
+	ui.set_attr(say, "aria-label", words);
+	ui.append(root, say);
 	let until = ui.now + KILL_MS;
-	t.kill = Some(Kill { value: value.to_owned(), until, el });
+	t.kill = Some(Kill { value: value.to_owned(), until, el, say, look });
 	ui.wake_at(until);
 	false
 }
@@ -1367,27 +1431,67 @@ fn kill_armed(t: &Tray, value: &str, now: f64) -> bool {
 /// Ends Kill's wait for a second press.
 fn disarm(ui: &mut UiDocument, t: &mut Tray) {
 	let Some(k) = t.kill.take() else { return };
+	if k.look.is_some()
+		&& let Some(d) = &t.dom
+	{
+		ui.remove_class(d.root, "asks-kill");
+	}
 	if ui.contains(k.el) {
-		if let Some(card) = ui.parent(k.el) {
-			ui.remove_class(card, "kill");
+		if let Some(over) = ui.parent(k.el) {
+			ui.remove_class(over, "kill");
 		}
 		ui.remove(k.el);
 	}
+	if ui.contains(k.say) {
+		ui.remove(k.say);
+	}
 }
 
-/// The tray's own act on its node or a card's (a menu's choice,
-/// [`View::menu_chosen`]): Kill's first press, which waits for a second.
-/// Whether it took `act`.
+/// Ends the wait of a Kill pressed in the closer look; a card's goes on.
+fn disarm_look(ui: &mut UiDocument, t: &mut Tray) {
+	if t.kill.as_ref().is_some_and(|k| k.look.is_some()) {
+		disarm(ui, t);
+	}
+}
+
+/// Node `id` as pressed in the closer look of tray `tray`; `None` for a
+/// node anywhere else.
+fn pressed_in_look(cx: &Cx<'_>, tray: &str, id: &str) -> Option<Pressed> {
+	let doc = cx.doc();
+	let mut node = doc.get(id)?;
+	while node.parent()? != tray {
+		node = doc.get(node.parent()?)?;
+	}
+	let p = Props(node.props());
+	if p.str("role") != Some(PEEK) {
+		return None;
+	}
+	Some(Pressed {
+		look: p.str("ref").unwrap_or_default().to_owned(),
+		node: id.to_owned(),
+		el:   cx.st.nodes.get(id)?.el,
+	})
+}
+
+/// The tray's own act on its node, a card's (a menu's choice,
+/// [`View::menu_chosen`]) or one in its closer look: Kill's first press,
+/// which waits for a second. Whether it took `act`.
 ///
 /// [`View::menu_chosen`]: crate::View::menu_chosen
 pub(crate) fn local(cx: &mut Cx<'_>, id: &str, act: &str) -> bool {
 	let Some(tray) = cx.st.chrome.tray.clone() else {
 		return false;
 	};
-	// On the tray, or on one of its cards (omp's own menu of it).
+	// On the tray, on one of its cards (omp's own menu of it), or in its
+	// closer look.
 	let ours =
 		tray == id || tray_mut(cx.st, &tray).is_some_and(|t| t.cards.iter().any(|c| c.id == id));
-	if !ours {
+	let look = if ours {
+		None
+	} else {
+		pressed_in_look(cx, &tray, id)
+	};
+	if !ours && look.is_none() {
 		return false;
 	}
 	// A held Stop is Kill, confirmed by the hold itself.
@@ -1396,18 +1500,22 @@ pub(crate) fn local(cx: &mut Cx<'_>, id: &str, act: &str) -> bool {
 	} else {
 		act.strip_prefix(HELD_KILL).map(|value| (false, value))
 	};
-	if let Some((batch, value)) = held {
+	if let Some((batch, value)) = held.filter(|_| ours) {
 		send(cx.st, &tray, vec![Ask::Kill { batch, value: value.to_owned() }]);
 		return true;
 	}
-	let Some(value) = act.strip_prefix("tray.kill=") else {
-		return false;
-	};
 	let Some(t) = tray_mut(cx.st, &tray) else {
 		return false;
 	};
+	let Some(value) = act.strip_prefix("tray.kill=") else {
+		// Another button of the look: Kill's next press is a first one.
+		if look.is_some() {
+			disarm_look(cx.ui, t);
+		}
+		return false;
+	};
 	// The second press goes on to the program.
-	!arm_kill(cx.ui, t, value)
+	!arm_kill(cx.ui, t, value, look)
 }
 
 /// A held Stop's action on one card (its ref follows), which the tray
@@ -1549,6 +1657,21 @@ fn build(cx: &mut Cx<'_>, el: NodeId, id: &str) -> Dom {
 	cx.on(strip, EventKind::PointerUp, move |st, _ui, _ev| {
 		if let Some(t) = tray_mut(st, &key) {
 			t.press = None;
+		}
+	});
+	// Holding ⏎ on the closer look's Kill presses it once.
+	cx.on_capture(peek, EventKind::KeyDown, |st, ui, ev| {
+		if !ev.repeat || ev.key != Some(Key::Enter) {
+			return;
+		}
+		let kill = ui
+			.attr(ev.target, "data-id")
+			.and_then(|v| v.text())
+			.and_then(|id| st.click_act(&id))
+			.is_some_and(|act| act.starts_with("tray.kill="));
+		if kill {
+			ev.prevent();
+			ev.stop();
 		}
 	});
 	let key = id.to_owned();
@@ -1882,12 +2005,13 @@ fn card_menu(ui: &mut UiDocument, t: &mut Tray, card: NodeId) -> Option<Vec<Menu
 	}
 	let r = &c.r#ref;
 	// A live agent's menu is its toolbar: Stop (held: Kill) and Switch
-	// model. Opening and steering are a click on the card.
-	if c.live() && c.agent {
+	// model. Opening and steering are a click on the card. One that can only
+	// be killed gets the settled agents' Kill, which asks again.
+	if c.live() && c.agent && !c.kill_only {
 		return Some(vec![agent_actions(false, r, c.switch_model)]);
 	}
 	let mut items = Vec::new();
-	if c.live() {
+	if c.live() && !c.agent {
 		items.push(menu_action(format!("tray.stop={r}"), tr!("tray.cancel"), "stop", true));
 	}
 	if c.killable() {
@@ -2129,6 +2253,9 @@ fn keydown(st: &mut State, ui: &mut UiDocument, id: &str, ev: &mut Event) -> Vec
 	let main = (t.backable() || t.on_main) && t.tier != Tier::Dots;
 	let on_main = main && t.on_main;
 	let key = press.key;
+	if key == Key::Escape && m == Modifiers::default() && ui.layer_owns_back() {
+		return Vec::new();
+	}
 	let (asks, then) = match key {
 		Key::Escape => {
 			t.esc_at = Some(ev.time);
@@ -2309,6 +2436,14 @@ fn opening(st: &mut State, ui: &mut UiDocument, id: &str, asks: &[Ask]) {
 
 /// Sends `asks` on tray `id` for a listening program.
 fn send(st: &mut State, id: &str, asks: Vec<Ask>) {
+	// The look closes, turns to another card or gives way to what opens:
+	// Kill pressed in it waits no more ([`tick`] takes its words away).
+	if !asks.is_empty()
+		&& let Some(k) = tray_mut(st, id).and_then(|t| t.kill.as_mut())
+		&& k.look.is_some()
+	{
+		k.until = 0.0;
+	}
 	if !st.host.listens {
 		return;
 	}
@@ -2421,8 +2556,18 @@ fn first_shown(ui: &UiDocument, t: &Tray) -> usize {
 	first
 }
 
+/// Trackpad samples add up. A nonzero mouse tick replaces any leftover
+/// travel so it moves one card even after a nudge the other way.
+const fn wheel_travel(ev: &Event, pending: f32, d: f32) -> f32 {
+	if ev.precise || d == 0.0 {
+		pending + d
+	} else {
+		WHEEL_STEP.copysign(d)
+	}
+}
+
 /// A wheel over the cards: a vertical one moves the row sideways, a card a
-/// [`WHEEL_STEP`]; a sideways one scrolls it natively.
+/// [`WHEEL_STEP`] of [`wheel_travel`]; a sideways one scrolls it natively.
 fn wheel(ui: &mut UiDocument, t: &mut Tray, ev: &mut Event) {
 	let d = ev.delta;
 	if t.tier == Tier::Row {
@@ -2439,7 +2584,7 @@ fn wheel(ui: &mut UiDocument, t: &mut Tray, ev: &mut Event) {
 		t.wheel = (0.0, None, now);
 	}
 	t.wheel.2 = now;
-	t.wheel.0 += if ev.precise { d.y } else { d.y * 33.0 };
+	t.wheel.0 = wheel_travel(ev, t.wheel.0, d.y);
 	#[expect(clippy::cast_possible_truncation, reason = "whole steps")]
 	let steps = (t.wheel.0 / WHEEL_STEP).trunc() as i64;
 	if steps == 0 {
@@ -2463,7 +2608,7 @@ fn wheel(ui: &mut UiDocument, t: &mut Tray, ev: &mut Event) {
 }
 
 /// A wheel over the row tier's line: it rolls through the cards, one per
-/// [`WHEEL_STEP`] px.
+/// [`WHEEL_STEP`] of [`wheel_travel`].
 fn roll(ui: &mut UiDocument, t: &mut Tray, ev: &mut Event, d: f32) {
 	if t.cards.is_empty() {
 		return;
@@ -2475,7 +2620,7 @@ fn roll(ui: &mut UiDocument, t: &mut Tray, ev: &mut Event, d: f32) {
 		t.wheel = (0.0, None, now);
 	}
 	t.wheel.2 = now;
-	t.wheel.0 += if ev.precise { d } else { d * 33.0 };
+	t.wheel.0 = wheel_travel(ev, t.wheel.0, d);
 	#[expect(clippy::cast_possible_truncation, reason = "whole steps")]
 	let steps = (t.wheel.0 / WHEEL_STEP).trunc() as i64;
 	if steps == 0 {
@@ -3367,6 +3512,9 @@ pub(crate) fn sync(cx: &mut Cx<'_>, keyboard: Option<Keyboard>) -> bool {
 			cx.ui.wake_at(now + HOLD_MS);
 		}
 		let was = t.backable();
+		if t.viewing != agent {
+			disarm_look(cx.ui, t);
+		}
 		t.viewing = agent;
 		t.nested = nested;
 		t.exit = exit;

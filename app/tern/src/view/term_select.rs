@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use stencil_i18n::tr;
 use stencil_platform::ShareData;
 use stencil_termview::{GridMenu, TouchSelect};
-use stencil_ui::{NodeId, Tag, ui};
+use stencil_ui::{Document, NodeId, Tag, ui};
 use tern_icons::Icon;
 
 use super::{
@@ -238,7 +238,33 @@ fn show(app: &mut Tern, id: u64) {
 		super::menus::pane_menu(app, pane, menu);
 	});
 	app.ui.set_attr(two, "hidden", true);
+	// Told before the menu first paints, once its place over the selection
+	// is known.
+	app.ui.observe_size(root, |ui, root, _| fit(ui, root));
 	app.phone_ui.term_select.menu = Some(Menu { pane: id, root, pages: [one, two], page: 1 });
+}
+
+/// How far a page's labels step down for room: two lines, 13px, 12px.
+const STEPS: [&str; 3] = ["1", "2", "3"];
+
+/// Sizes menu `root`'s shown page to the terminal: its labels in one line at
+/// full size where they fit, else the first of [`STEPS`] that holds them
+/// within a row's height, else the last.
+fn fit(ui: &mut Document, root: NodeId) {
+	let Some(&pill) = ui.children(root).first() else {
+		return;
+	};
+	ui.remove_attr(root, "data-step");
+	ui.rect(root);
+	let row = ui.box_size(root).h;
+	for step in STEPS {
+		let size = ui.box_size(pill);
+		if ui.scroll_size(pill).w <= ui.client_size(pill).w + 0.5 && size.h <= row + 0.5 {
+			return;
+		}
+		ui.set_attr(root, "data-step", step);
+		ui.rect(root);
+	}
 }
 
 /// Whether the system can share text here (`System::share` does nothing
@@ -305,4 +331,5 @@ fn page(app: &mut Tern, to: u8) {
 			ui.set_attr(p, "hidden", true);
 		}
 	}
+	fit(ui, root);
 }

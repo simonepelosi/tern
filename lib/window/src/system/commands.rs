@@ -151,8 +151,9 @@ pub enum Word {
 	/// documents, global `shortcuts`, `sleep`, `secure_input` (keystrokes
 	/// hidden from other processes: the window is focused and the app or a
 	/// focused password field asks), `backgroundGrace` (a phone app asked
-	/// to keep running a while after leaving the screen), the `accent` and
-	/// `displays` snapshots,
+	/// to keep running a while after leaving the screen), `watchedGrants`
+	/// (the push grants whose hosts it shows in front by itself), the
+	/// `accent` and `displays` snapshots,
 	/// and a `log` of the latest one-shot requests.
 	Inspect,
 	/// `dialog [ID] open PATH... | save PATH | cancel | button N

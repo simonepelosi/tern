@@ -1040,7 +1040,7 @@ impl Worker {
 				due.and_then(|at| self.vm.clock().wait(at)),
 				self
 					.vm
-					.pause_end()
+					.notice_deadline()
 					.map(|at| at.saturating_duration_since(Instant::now())),
 			]
 			.into_iter()

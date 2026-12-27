@@ -130,6 +130,8 @@ pub enum ShellEvent {
 	CommandStarted {
 		/// Command line reported by the shell (may be empty).
 		cmdline: String,
+		/// Working directory at the start marker, if reported.
+		cwd:     Option<String>,
 	},
 	/// Shell command finished (OSC 133;D or A).
 	CommandFinished {
@@ -199,7 +201,14 @@ pub fn classify_event(event: Event) -> ShellEvent {
 			Some(var) => ShellEvent::HandleVar(var),
 			None => ShellEvent::Other(Event::UserVar { name, value }),
 		},
-		Event::CommandStarted { cmdline } => ShellEvent::CommandStarted { cmdline },
+		Event::CommandStarted { cmdline, cwd } => ShellEvent::CommandStarted {
+			cmdline,
+			cwd: cwd.map(|dir| {
+				dir.into_os_string()
+					.into_string()
+					.unwrap_or_else(|s| s.to_string_lossy().into_owned())
+			}),
+		},
 		Event::CommandFinished { exit_status } => {
 			ShellEvent::CommandFinished { exit_status, quit: command_was_quit(exit_status) }
 		},
@@ -297,8 +306,11 @@ mod tests {
 	#[test]
 	fn classifies_command_boundaries_and_shell_events() {
 		assert_eq!(
-			classify_event(Event::CommandStarted { cmdline: String::from("cargo test") }),
-			ShellEvent::CommandStarted { cmdline: String::from("cargo test") }
+			classify_event(Event::CommandStarted {
+				cmdline: String::from("cargo test"),
+				cwd:     None,
+			}),
+			ShellEvent::CommandStarted { cmdline: String::from("cargo test"), cwd: None }
 		);
 		assert_eq!(
 			classify_event(Event::CommandFinished { exit_status: 0 }),

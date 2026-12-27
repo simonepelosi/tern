@@ -429,6 +429,14 @@ def test_blobs_are_sent_once_and_queried(connected: Session, term: Term) -> None
     assert term.messages()[0].body == {"q": "blobs", "ids": [first, "00"]}
 
 
+def test_a_refused_blob_is_not_sent(connected: Session, term: Term) -> None:
+    with pytest.raises(ValueError):
+        connected.blob(b"hello", "text/plain; charset=utf-8")
+    assert term.messages() == []
+    connected.blob(b"hello", "text/plain")
+    assert [m.body for m in term.messages()] == ["aGVsbG8="]
+
+
 def test_late_blob_replies_cannot_answer_the_next_query(connected: Session, term: Term) -> None:
     assert connected.blobs(["a"], timeout=0) == []
     term.send(b'x\x1b_tsp;r;{"r":"blobs","have":["a"]}\x1b\\')

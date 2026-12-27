@@ -8,8 +8,8 @@
 //! (GRO-coalesced datagrams one by one). Datagrams for a relayed peer's
 //! synthetic address ([`is_relayed`]) go to the relay link, one per GSO
 //! segment; those for a peer with a sidecar ([`UdpHandle::attach_sidecar`])
-//! go out that socket; everything else goes out the UDP socket as noq's own
-//! Tokio socket sends it (GSO and GRO kept). Relayed datagrams come up with
+//! go out that socket; everything else goes out the UDP socket, one send
+//! per segment on Windows, GSO elsewhere. Relayed datagrams come up with
 //! their peer's synthetic address, a sidecar's with its peer's. Errors other
 //! than a full socket buffer are logged and the datagram dropped, as noq's
 //! own socket does: an error returned to noq would end the connection.
@@ -25,6 +25,7 @@ use std::{
 	fmt,
 	future::Future,
 	io::{self, IoSliceMut},
+	mem,
 	net::{IpAddr, SocketAddr},
 	num::NonZeroUsize,
 	pin::Pin,
@@ -132,6 +133,48 @@ impl Bound {
 		let io = tokio::net::UdpSocket::from_std(socket)?;
 		Ok(Self { io, state, addr })
 	}
+
+	/// Sends `transmit`, of which `sent` bytes went already: on Windows as
+	/// single datagrams ([`send_apart`]).
+	fn try_send(&self, transmit: &Transmit<'_>, sent: &mut usize) -> io::Result<()> {
+		let send = |transmit: &Transmit<'_>| self.state.try_send((&self.io).into(), transmit);
+		// Filter drivers that take over QUIC flows (AdGuard's SockFilter)
+		// resend a batch as one datagram, without its segment size: the peer
+		// can't decrypt it, and it never arrives above the path's MTU.
+		if cfg!(windows) {
+			send_apart(transmit, sent, send)
+		} else {
+			send(transmit)
+		}
+	}
+}
+
+/// Hands `send` the segments of `transmit` from byte `sent` on, each a
+/// datagram of its own, and advances `sent` past each one taken: after a
+/// full buffer the same `transmit` goes on where it stopped.
+///
+/// # Errors
+/// What `send` returned for the segment at `sent`.
+fn send_apart(
+	transmit: &Transmit<'_>,
+	sent: &mut usize,
+	mut send: impl FnMut(&Transmit<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+	let size = transmit
+		.segment_size
+		.unwrap_or(transmit.contents.len())
+		.max(1);
+	for segment in transmit.contents[*sent..].chunks(size) {
+		send(&Transmit {
+			destination:  transmit.destination,
+			ecn:          transmit.ecn,
+			contents:     segment,
+			segment_size: None,
+			src_ip:       transmit.src_ip,
+		})?;
+		*sent += segment.len();
+	}
+	Ok(())
 }
 
 impl Udp {
@@ -639,6 +682,7 @@ impl AsyncUdpSocket for Mux {
 			sidecars:   Arc::clone(&self.sidecars),
 			permits:    self.permits.clone(),
 			writable:   None,
+			sent:       0,
 			last_error: None,
 		})
 	}
@@ -690,6 +734,9 @@ struct MuxSender {
 	/// Waits for the UDP socket or a sidecar to take more, after a full
 	/// buffer.
 	writable:   Option<Writable>,
+	/// How many bytes of the batch being sent went before the UDP socket's
+	/// buffer filled up: noq polls with the same batch again.
+	sent:       usize,
 	/// When a failed send was last logged.
 	last_error: Option<Instant>,
 }
@@ -707,13 +754,18 @@ impl UdpSender for MuxSender {
 		cx: &mut Context<'_>,
 	) -> Poll<io::Result<()>> {
 		let this = self.get_mut();
+		let mut sent = mem::take(&mut this.sent);
 		if let Some(relay) = &this.relay
 			&& is_relayed(transmit.destination)
 		{
 			relay.send(transmit.destination, transmit.contents, transmit.segment_size);
 			return Poll::Ready(Ok(()));
 		}
-		if let Some(sidecar) = this.sidecars.find(transmit.destination) {
+		// Finish a partial UDP batch on its original route. A sidecar
+		// attached while it waited would restart it from the first byte.
+		if sent == 0
+			&& let Some(sidecar) = this.sidecars.find(transmit.destination)
+		{
 			let now = this.sidecars.millis(Instant::now());
 			sidecar.last_active.store(now, Ordering::Relaxed);
 			loop {
@@ -739,11 +791,15 @@ impl UdpSender for MuxSender {
 			return Poll::Ready(Ok(()));
 		}
 		loop {
-			ready!(poll_writable(&mut this.writable, cx))?;
+			let Poll::Ready(room) = poll_writable(&mut this.writable, cx) else {
+				this.sent = sent;
+				return Poll::Pending;
+			};
+			room?;
 			let udp = this.udp.current();
 			match udp
 				.io
-				.try_io(Interest::WRITABLE, || udp.state.try_send((&udp.io).into(), transmit))
+				.try_io(Interest::WRITABLE, || udp.try_send(transmit, &mut sent))
 			{
 				Ok(()) => return Poll::Ready(Ok(())),
 				Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -780,6 +836,7 @@ fn poll_writable(writable: &mut Option<Writable>, cx: &mut Context<'_>) -> Poll<
 mod tests {
 	use std::{future::poll_fn, net::Ipv6Addr};
 
+	use noq::udp::EcnCodepoint;
 	use tokio::{net::UdpSocket, time::timeout};
 
 	use super::*;
@@ -873,6 +930,39 @@ mod tests {
 		let (datagram, from) = next_datagram(&peer).await;
 		assert_eq!(datagram, b"hello");
 		assert_eq!(from, SocketAddr::from(([127, 0, 0, 1], handle.local_addr().port())));
+	}
+
+	/// A batch sent apart goes on, after a full buffer, with the segment the
+	/// socket did not take: each goes once, in order, marked as the batch is.
+	#[test]
+	fn a_batch_sent_apart_resumes_where_the_buffer_filled() {
+		let contents: Vec<u8> = (0..95).collect();
+		let batch = Transmit {
+			destination:  SocketAddr::from(([127, 0, 0, 1], 9)),
+			ecn:          Some(EcnCodepoint::Ect0),
+			contents:     &contents,
+			segment_size: Some(10),
+			src_ip:       Some(IpAddr::from([127, 0, 0, 2])),
+		};
+		let mut took: Vec<Vec<u8>> = Vec::new();
+		let mut full = false;
+		let mut send = |segment: &Transmit<'_>| {
+			if took.len() == 3 && !mem::replace(&mut full, true) {
+				return Err(io::ErrorKind::WouldBlock.into());
+			}
+			assert_eq!(segment.destination, batch.destination);
+			assert_eq!(segment.ecn, batch.ecn);
+			assert_eq!(segment.src_ip, batch.src_ip);
+			assert_eq!(segment.segment_size, None);
+			took.push(segment.contents.to_vec());
+			Ok(())
+		};
+		let mut sent = 0;
+		let blocked = send_apart(&batch, &mut sent, &mut send).expect_err("the buffer is full");
+		assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+		send_apart(&batch, &mut sent, &mut send).expect("the rest goes");
+		let segments: Vec<Vec<u8>> = contents.chunks(10).map(<[u8]>::to_vec).collect();
+		assert_eq!(took, segments);
 	}
 
 	/// A sidecar carries its peer's datagrams both ways, then, quiet for

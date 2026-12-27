@@ -46,7 +46,10 @@ impl TrackList {
 		let repetition: f32 = repeated.iter().map(|t| fixed(t).max(1.0) + gap).sum();
 		let fit = (space + gap - others) / repetition;
 		let count = if at_most { fit.floor() } else { fit.ceil() };
-		(count as u16).clamp(1, MAX_GRID_TRACKS / (end - start).max(1))
+		// Even a pattern wider than the grid repeats once, then explicit_len
+		// clips it.
+		let limit = (MAX_GRID_TRACKS / (end - start).max(1)).max(1);
+		(count as u16).clamp(1, limit)
 	}
 
 	/// The number of explicit tracks with the auto repetition repeated
@@ -77,5 +80,25 @@ impl TrackList {
 			.map(|track| (track, false))
 			.chain(repeated.map(move |track| (track, fit)))
 			.chain(after.iter().map(|track| (track, false)))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::style::{MaxTrack, MinTrack};
+
+	#[test]
+	fn oversized_auto_repeat_runs_once_before_grid_clamping() {
+		let start = MAX_GRID_TRACKS;
+		let end = start + MAX_GRID_TRACKS + 1;
+		let px = TrackSize { min: MinTrack::Px(1.0), max: MaxTrack::Px(1.0) };
+		let list = TrackList {
+			tracks: vec![px; usize::from(end)],
+			repeat: Some(AutoRepeat { fit: false, start, end }),
+		};
+		let n = list.repetitions(Some(100.0), None, None, Length::ZERO, |_, _| unreachable!());
+		assert_eq!(n, 1);
+		assert_eq!(list.explicit_len(n), MAX_GRID_TRACKS);
 	}
 }

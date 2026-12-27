@@ -67,6 +67,11 @@ pub fn action(app: &mut Tern, id: u64, action: FileAction) {
 			if let Some(d) = doc.and_then(|doc| app.files.doc_mut(doc)) {
 				d.bar = Bar::None;
 				d.over = d.disk.map(|disk| disk.hash);
+				// A note has no save of its own to wait for: its hub holds it
+				// back until this choice.
+				if d.file.is_note() {
+					save_now(app, id);
+				}
 			}
 		},
 		FileAction::Compare => compare(app, id),

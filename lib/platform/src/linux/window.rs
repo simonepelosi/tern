@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// GTK's default double-click time and distance.
-const MULTI_CLICK: MultiClick = MultiClick { interval: 0.4, slop: 5.0 };
+pub const MULTI_CLICK: MultiClick = MultiClick { interval: 0.4, slop: 5.0 };
 /// Points one wheel notch scrolls (Chromium's Linux wheel step).
 const NOTCH: f64 = 53.0;
 /// Width of the resize band inside the edges of a window that resizes from

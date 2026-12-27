@@ -37,6 +37,7 @@ impl Screen {
 
 	/// Marks this screen as hosted behind a local Windows `ConPTY` even if the
 	/// inbox pseudoconsole fell back without emitting `?9001h`.
+	#[cfg(windows)]
 	pub(crate) const fn set_behind_conpty(&mut self) {
 		self.modes.win32_input = true;
 	}

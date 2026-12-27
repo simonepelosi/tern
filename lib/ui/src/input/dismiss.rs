@@ -124,7 +124,10 @@ pub(super) fn outside(
 		doc.clear_layer_light_dismiss(root);
 		doc.dismiss_layer(root, DismissReason::Light);
 		ran = true;
-		if doc.top_layer() == Some(root) {
+		if doc
+			.top_layer()
+			.is_some_and(|top| doc.inclusive_ancestors(top).any(|n| n == root))
+		{
 			break;
 		}
 	}

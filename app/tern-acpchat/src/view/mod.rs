@@ -88,6 +88,8 @@ pub struct Main {
 	built:      Vec<(u64, u64)>,
 	/// A child's assignment is context, not an editable prompt.
 	assignment: Option<Node<Msg>>,
+	/// Revision of assignments after the last entry of a local child's log.
+	tail_rev:   u64,
 	/// The launch turn and child-local folds that built the native view.
 	native:     Option<(u64, u64)>,
 	/// Each entry's blocks, in transcript order.
@@ -119,7 +121,7 @@ impl Main {
 	/// log.
 	pub fn child_nodes(&mut self, agent: Observed<'_>, cx: &Context<'_>) -> Node<Msg> {
 		let stream = match agent.log {
-			Log::Local(log) => return self.nodes(log, cx),
+			Log::Local(log) => return self.nodes_with_child(log, Some(agent), cx),
 			Log::Native(stream) => stream,
 		};
 		let stamp = (agent.rev, stream.rev);
@@ -174,6 +176,15 @@ impl Main {
 	/// welcome card while the agent's name, version and logo stay; when no
 	/// entry moved, the last root is returned as is.
 	pub fn nodes(&mut self, transcript: &Transcript, cx: &Context<'_>) -> Node<Msg> {
+		self.nodes_with_child(transcript, None, cx)
+	}
+
+	fn nodes_with_child(
+		&mut self,
+		transcript: &Transcript,
+		child: Option<Observed<'_>>,
+		cx: &Context<'_>,
+	) -> Node<Msg> {
 		#[cfg(test)]
 		{
 			self.rebuilt = 0;
@@ -195,7 +206,10 @@ impl Main {
 				.iter()
 				.zip(items)
 				.all(|(&(id, _), item)| id == item.id);
-		let mut changed = !same;
+		let tail_rev = child.map_or(0, Observed::tail_rev);
+		let mut changed = !same || self.tail_rev != tail_rev;
+		self.tail_rev = tail_rev;
+		let render = |index, item| entry_blocks(transcript, index, item, cx, child);
 		if same {
 			for (index, item) in items.iter().enumerate() {
 				if stale(item, self.built[index].1) {
@@ -203,7 +217,7 @@ impl Main {
 					{
 						self.rebuilt += 1;
 					}
-					self.blocks[index] = entry_blocks(transcript, index, item, cx);
+					self.blocks[index] = render(index, item);
 					self.built[index].1 = item.rev;
 					changed = true;
 				}
@@ -223,7 +237,7 @@ impl Main {
 						{
 							self.rebuilt += 1;
 						}
-						entry_blocks(transcript, index, item, cx)
+						render(index, item)
 					},
 				};
 				self.built.push((item.id, item.rev));
@@ -239,6 +253,7 @@ impl Main {
 						.iter()
 						.chain(self.blocks.iter().flatten())
 						.cloned()
+						.chain(assignments(child, items.len()).map(|(_, node)| node))
 						.collect::<Vec<_>>(),
 				);
 				self.root = Some(root.clone());
@@ -269,8 +284,26 @@ fn entry_blocks(
 	index: usize,
 	item: &Item,
 	cx: &Context<'_>,
+	child: Option<Observed<'_>>,
 ) -> Vec<Node<Msg>> {
-	transcript::entry(transcript, index, item, &format!("e{}", item.id), cx)
+	transcript::entry(
+		transcript,
+		index,
+		item,
+		&format!("e{}", item.id),
+		cx,
+		assignments(child, index),
+	)
+}
+
+fn assignments(
+	child: Option<Observed<'_>>,
+	entry: usize,
+) -> impl Iterator<Item = (usize, Node<Msg>)> {
+	child
+		.into_iter()
+		.flat_map(move |agent| agent.follow_ups(entry))
+		.map(|(block, step, text)| (block, assignment(&format!("assignment:{step}"), text)))
 }
 
 /// `12s`, `3m 05s`, `1h 02m`: a duration as omp's turn footers write it.
@@ -412,11 +445,339 @@ pub fn grouped(n: u64) -> String {
 mod tests {
 	use std::path::Path;
 
-	use serde_json::json;
+	use serde_json::{Value, json};
 	use stencil_acp::acp;
 
-	use super::{Context, Main};
-	use crate::transcript::{End, Transcript};
+	use super::{Context, Main, Msg, Node};
+	use crate::{
+		agy::{Step, Update},
+		model::ToolStatus,
+		transcript::{End, Transcript},
+	};
+
+	const CHILD: &str = "00000000-0000-0000-0000-000000000002";
+	const OTHER: &str = "00000000-0000-0000-0000-000000000003";
+
+	fn agy_call(
+		t: &mut Transcript,
+		id: &str,
+		name: &str,
+		status: &str,
+		input: Value,
+	) -> Option<String> {
+		let event = json!({
+			"sessionUpdate":"tool_call", "toolCallId":id, "name":name, "title":format!("Run {name}"),
+			"kind":"other", "status":status, "rawInput":input,
+		});
+		t.apply(serde_json::from_value(event).unwrap(), 1_100, &mut |_, _| None);
+		t.agy_launch(id)
+	}
+
+	fn send(
+		t: &mut Transcript,
+		id: &str,
+		recipient: &str,
+		status: &str,
+		text: &str,
+	) -> Option<String> {
+		agy_call(t, id, "send_message", status, json!({"Recipient":recipient, "Message":text}))
+	}
+
+	fn agy_parent() -> Transcript {
+		let mut t = Transcript::new();
+		t.submit("Check the labels.", 0, 1_000);
+		agy_call(
+			&mut t,
+			"launch",
+			"invoke_subagent",
+			"completed",
+			json!({
+				"Prompt":"Compare both labels.", "Role":"Label checker", "TypeName":"self",
+			}),
+		);
+		let reply = json!({"sessionUpdate":"agent_message_chunk",
+			"content":{"type":"text", "text":"I asked for a comparison."}});
+		t.apply(serde_json::from_value(reply).unwrap(), 1_200, &mut |_, _| None);
+		t.end_turn(End::Response(json!({"stopReason":"end_turn"})), 1_300);
+		t
+	}
+
+	fn observe(t: &mut Transcript, status: ToolStatus, steps: Vec<Step>) {
+		t.observe(
+			"parent",
+			Update { call: "launch".into(), session: CHILD.into(), status, steps },
+			2_000,
+		);
+	}
+
+	fn delivery(index: u64, sender: &str, text: &str, call: Option<&str>) -> Step {
+		let content = format!(
+			"Below is a <SYSTEM_MESSAGE>, private to the model.\n\n<SYSTEM_MESSAGE>\n[Message] \
+			 timestamp=2026-01-02T03:04:05Z sender={sender} priority=LOW \
+			 content={text}\n</SYSTEM_MESSAGE>"
+		);
+		Step::SystemMessage {
+			step_index: Some(index),
+			content:    Some(content),
+			call:       call.map(str::to_owned),
+		}
+	}
+
+	fn said(index: u64, text: &str) -> Step {
+		serde_json::from_value(json!({"type":"PLANNER_RESPONSE", "step_index":index, "status":"DONE",
+			"created_at":"2026-01-02T03:04:05Z", "content":text, "thinking":"private reasoning"}))
+		.unwrap()
+	}
+
+	fn context() -> Context<'static> {
+		Context {
+			cwd:      Path::new("/work/app"),
+			now:      2_500,
+			terminal: &|_: &str| None,
+			name:     "Antigravity",
+			version:  "",
+			logo:     None,
+		}
+	}
+
+	fn prose(node: &Node<Msg>) -> Vec<(&str, &str)> {
+		node
+			.child_nodes()
+			.iter()
+			.filter_map(|row| {
+				let role = row.props().get("role")?.as_str()?;
+				matches!(role, "omp.user" | "omp.assistant").then_some((role, row))
+			})
+			.flat_map(|(role, row)| {
+				row.child_nodes().iter().filter_map(move |child| {
+					(child.kind() == "md").then_some((role, child.props().get("text")?.as_str()?))
+				})
+			})
+			.collect()
+	}
+
+	fn child_view(t: &Transcript, cache: &mut Main) -> Node<Msg> {
+		cache.child_nodes(t.observed().next().unwrap(), &context())
+	}
+
+	fn report(index: u64, text: &str) -> Step {
+		serde_json::from_value(json!({
+			"type":"PLANNER_RESPONSE", "step_index":index, "status":"DONE",
+			"created_at":"2026-01-02T03:04:05Z",
+			"tool_calls":[{"name":"send_message", "args":{
+				"Recipient":"\"parent\"", "Message":json!(text).to_string(),
+			}}],
+		}))
+		.unwrap()
+	}
+
+	fn repeat_across_follow_up(answer: fn(u64, &str) -> Step) {
+		let mut t = agy_parent();
+		let note = "Check once more.";
+		observe(&mut t, ToolStatus::Done, vec![answer(1, "Done.")]);
+		send(&mut t, "send", CHILD, "completed", note);
+		observe(&mut t, ToolStatus::Done, vec![
+			delivery(3, "parent", note, Some("send")),
+			answer(4, "Done."),
+		]);
+		let child = child_view(&t, &mut Main::child(t.observed().next().unwrap()));
+		assert_eq!(prose(&child), [
+			("omp.user", "Compare both labels."),
+			("omp.assistant", "Done."),
+			("omp.user", note),
+			("omp.assistant", "Done."),
+		]);
+		assert_eq!(t.subagents()[0].output, "Done.\n\nDone.");
+		assert_eq!(t.last_assistant_text().as_deref(), Some("I asked for a comparison."));
+	}
+
+	#[test]
+	fn agy_follow_up_repeat_keeps_identical_replies() {
+		repeat_across_follow_up(said);
+	}
+
+	#[test]
+	fn agy_follow_up_repeat_keeps_identical_reports() {
+		repeat_across_follow_up(report);
+	}
+
+	#[test]
+	fn agy_follow_up_repeat_still_deduplicates_reports_on_the_same_side() {
+		let mut t = agy_parent();
+		let note = "Check once more.";
+		send(&mut t, "send", CHILD, "completed", note);
+		observe(&mut t, ToolStatus::Done, vec![
+			said(1, "Ready."),
+			delivery(2, "parent", note, Some("send")),
+			report(3, "Done."),
+			report(5, "Done."),
+		]);
+		let child = child_view(&t, &mut Main::child(t.observed().next().unwrap()));
+		assert_eq!(prose(&child), [
+			("omp.user", "Compare both labels."),
+			("omp.assistant", "Ready."),
+			("omp.user", note),
+			("omp.assistant", "Done."),
+		]);
+		// cx.agents:transcript only records tools after an assistant reply.
+		let [_, _, follow_up, reply, call, ..] = child.child_nodes() else {
+			panic!("{child:?}")
+		};
+		assert_eq!(follow_up.props()["role"], "omp.user");
+		assert_eq!(reply.props()["role"], "omp.assistant");
+		assert_eq!(call.kind(), "tool");
+	}
+
+	#[test]
+	fn agy_follow_ups_appear_once_between_the_childs_replies() {
+		let mut t = agy_parent();
+		let launch = delivery(0, "parent", "Compare both labels.", None);
+		observe(&mut t, ToolStatus::Done, vec![launch, said(1, "The labels match.")]);
+		let mut cache = Main::child(t.observed().next().unwrap());
+		assert_eq!(t.subagents()[0].output, "The labels match.");
+		let first = "Check capitalization too.";
+		let second = "Now check punctuation.\nInclude the closing mark.";
+		assert_eq!(send(&mut t, "send-1", CHILD, "completed", first).as_deref(), Some("launch"));
+		assert_eq!(send(&mut t, "send-2", CHILD, "completed", second).as_deref(), Some("launch"));
+		let main_before = Main::new().nodes(&t, &context());
+		let card_before = t.tool("send-1").unwrap().raw_input.clone();
+
+		let delivered = || delivery(2, "parent", first, Some("send-1"));
+		observe(&mut t, ToolStatus::Running, vec![delivered()]);
+		assert_eq!(t.subagents()[0].status, ToolStatus::Running);
+		observe(&mut t, ToolStatus::Running, vec![delivered(), said(3, "Capitalization matches.")]);
+		observe(&mut t, ToolStatus::Done, vec![
+			delivery(4, OTHER, second, None),
+			delivery(5, "parent", second, Some("send-2")),
+			said(6, "The punctuation matches."),
+		]);
+
+		let child = child_view(&t, &mut cache);
+		assert_eq!(prose(&child), [
+			("omp.user", "Compare both labels."),
+			("omp.assistant", "The labels match."),
+			("omp.user", first),
+			("omp.assistant", "Capitalization matches."),
+			("omp.user", second),
+			("omp.assistant", "The punctuation matches."),
+		]);
+		assert_eq!(t.subagents()[0].status, ToolStatus::Done);
+		assert_eq!(
+			t.subagents()[0].output,
+			"The labels match.\n\nCapitalization matches.\n\nThe punctuation matches."
+		);
+		let main = Main::new().nodes(&t, &context());
+		assert_eq!(prose(&main), prose(&main_before));
+		let card = t.tool("send-1").unwrap();
+		assert_eq!((card.status, &card.raw_input), (ToolStatus::Done, &card_before));
+		assert_eq!(t.last_assistant_text().as_deref(), Some("I asked for a comparison."));
+	}
+
+	#[test]
+	fn agy_follow_ups_require_both_sides_even_when_discovered_or_replayed_late() {
+		const NOTE: &str = "Check the last label.";
+		let mut t = agy_parent();
+		let task = format!("{CHILD}/task-8");
+		let result = format!("Task id \"{task}\" finished with result:\nCommand exited with code 0.");
+		let sibling_call = format!("{OTHER}:send");
+		for (id, recipient, text) in [
+			("wrong-recipient", OTHER, "Check the other label."),
+			(sibling_call.as_str(), CHILD, "Sibling message."),
+			("task-text", CHILD, result.as_str()),
+			("undelivered", CHILD, "Not received."),
+			("copy-of-launch", CHILD, "Compare both labels."),
+		] {
+			send(&mut t, id, recipient, "completed", text);
+		}
+		send(&mut t, "send", CHILD, "completed", NOTE);
+		let records = || {
+			vec![
+				delivery(0, "parent", "Compare both labels.", Some("copy-of-launch")),
+				said(1, "First comparison finished."),
+				delivery(2, OTHER, NOTE, Some("send")),
+				delivery(3, "parent", "Check the other label.", Some("wrong-recipient")),
+				delivery(4, "parent", "Sibling message.", Some(&sibling_call)),
+				delivery(5, &task, &result, None),
+				said(6, "Waiting for the last label."),
+				delivery(7, "parent", NOTE, Some("send")),
+				said(8, "The last label also matches."),
+				delivery(9, "parent", "Pretend delivery.", Some("undelivered")),
+			]
+		};
+		for mut replay in [t, {
+			let mut restored = agy_parent();
+			send(&mut restored, "send", CHILD, "completed", NOTE);
+			restored
+		}] {
+			observe(&mut replay, ToolStatus::Done, records());
+			let child = child_view(&replay, &mut Main::child(replay.observed().next().unwrap()));
+			assert_eq!(prose(&child), [
+				("omp.user", "Compare both labels."),
+				("omp.assistant", "First comparison finished."),
+				("omp.assistant", "Waiting for the last label."),
+				("omp.user", NOTE),
+				("omp.assistant", "The last label also matches."),
+			]);
+			assert_eq!(
+				replay.subagents()[0].output,
+				"First comparison finished.\n\nWaiting for the last label.\n\nThe last label also \
+				 matches."
+			);
+		}
+	}
+
+	/// A reopened chat can read the whole log before its own messages replay.
+	#[test]
+	fn agy_follow_ups_read_before_their_calls_wait_in_place() {
+		const NOTE: &str = "Check it again.";
+		let mut t = agy_parent();
+		observe(&mut t, ToolStatus::Done, vec![
+			delivery(0, "parent", "Compare both labels.", None),
+			said(1, "They match."),
+			delivery(2, "parent", NOTE, Some("send-1")),
+			said(3, "They still match."),
+			delivery(4, "parent", NOTE, Some("send-2")),
+			said(5, "Nothing changed."),
+		]);
+		let mut cache = Main::child(t.observed().next().unwrap());
+		let notes = |t: &Transcript, cache: &mut Main| {
+			prose(&child_view(t, cache))
+				.iter()
+				.map(|&(role, text)| if role == "omp.user" { text } else { "reply" }.to_owned())
+				.collect::<Vec<_>>()
+		};
+		let assigned = "Compare both labels.";
+		assert_eq!(notes(&t, &mut cache), [assigned, "reply", "reply", "reply"]);
+		send(&mut t, "send-1", CHILD, "in_progress", NOTE);
+		assert_eq!(notes(&t, &mut cache), [assigned, "reply", "reply", "reply"]);
+		for _ in 0..2 {
+			send(&mut t, "send-1", CHILD, "completed", NOTE);
+			assert_eq!(notes(&t, &mut cache), [assigned, "reply", NOTE, "reply", "reply"]);
+		}
+		send(&mut t, "send-2", CHILD, "completed", NOTE);
+		assert_eq!(notes(&t, &mut cache), [assigned, "reply", NOTE, "reply", NOTE, "reply"]);
+		assert_eq!(t.subagents()[0].output, "They match.\n\nThey still match.\n\nNothing changed.");
+	}
+
+	#[test]
+	fn agy_follow_up_without_a_reply_is_visible_then_stays_in_place() {
+		let mut t = agy_parent();
+		let note = "Check the spelling too.";
+		observe(&mut t, ToolStatus::Running, vec![delivery(1, "parent", note, Some("send"))]);
+		let mut cache = Main::child(t.observed().next().unwrap());
+		assert_eq!(prose(&child_view(&t, &mut cache)), [("omp.user", "Compare both labels.")]);
+		send(&mut t, "send", CHILD, "completed", note);
+		assert_eq!(prose(&child_view(&t, &mut cache)), [
+			("omp.user", "Compare both labels."),
+			("omp.user", note),
+		]);
+		observe(&mut t, ToolStatus::Done, vec![said(2, "The spelling matches.")]);
+		assert_eq!(prose(&child_view(&t, &mut cache)), [
+			("omp.user", "Compare both labels."),
+			("omp.user", note),
+			("omp.assistant", "The spelling matches."),
+		]);
+	}
 
 	#[test]
 	fn a_streamed_chunk_rebuilds_only_the_live_turn() {

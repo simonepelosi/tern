@@ -250,7 +250,7 @@ pub fn unfold(model: &mut Model, key: u32) {
 		if let Some(cell) = model.get_mut(owner) {
 			cell.set_heading_collapsed(false);
 		}
-		model.changed = true;
+		model.touched();
 	}
 }
 

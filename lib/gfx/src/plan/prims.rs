@@ -380,7 +380,7 @@ impl Canvas {
 			&& let Some(quad) = self.aligned_quad(surf, comp)
 			// Trimming vertices changes interpolation rounding, which a hard
 			// stop turns into a visible step.
-			&& (mask != 1.0 || quad == comp.quad || !self.mask_has_hard_stop(comp))
+			&& (mask != 1.0 || quad == comp.quad || !self.mask_has_hard_stop(surf, comp))
 		{
 			comp.quad = quad;
 			comp.params[2] = row_bits(NONE);
@@ -407,7 +407,7 @@ impl Canvas {
 		if !bare && !self.lone_rrect(comp) {
 			return None;
 		}
-		let (rounded, trimmed) = self.trim_to_clips(surf, clip, bounds)?;
+		let (rounded, trimmed) = self.trim_to_clips(surf, clip, bounds, false)?;
 		// The pipeline evaluates one rounded rect.
 		if !bare && rounded != NONE {
 			return None;
@@ -439,7 +439,7 @@ impl Canvas {
 			return true;
 		}
 		let Some((NONE, trimmed)) = project_bounds(&comp.m, &comp.quad)
-			.and_then(|bounds| self.trim_to_clips(surf, clip, bounds))
+			.and_then(|bounds| self.trim_to_clips(surf, clip, bounds, false))
 		else {
 			return false;
 		};
@@ -523,7 +523,10 @@ impl Canvas {
 		if visible.is_empty() || !surf.near_pixel_aligned(bounds) {
 			return None;
 		}
-		let (NONE, trimmed) = self.trim_to_clips(surf, c.params[2].to_bits(), bounds)? else {
+		// Trimming a tilted mask horizontally can shift its interpolated alpha.
+		let vertical = c.params[3] == 1.0 && (c.mask[2] - c.mask[0]).abs() * surf.scale < 2e-3;
+		let (NONE, trimmed) = self.trim_to_clips(surf, c.params[2].to_bits(), bounds, vertical)?
+		else {
 			return None;
 		};
 		Some(if trimmed == bounds {
@@ -546,7 +549,13 @@ impl Canvas {
 	/// the chain's one rounded clip, if any (`NONE`). `None` when a square
 	/// clip's edge partly covers pixels, a second clip is rounded, the chain
 	/// holds other shapes, or nothing is left.
-	fn trim_to_clips(&self, surf: &Surf, mut clip: u32, bounds: Rect) -> Option<(u32, Rect)> {
+	fn trim_to_clips(
+		&self,
+		surf: &Surf,
+		mut clip: u32,
+		bounds: Rect,
+		vertical_fade: bool,
+	) -> Option<(u32, Rect)> {
 		let mut rounded = NONE;
 		let mut trimmed = bounds;
 		let aligned = surf.near_pixel_aligned(bounds);
@@ -556,7 +565,11 @@ impl Canvas {
 				return None;
 			}
 			let rect = Rect::from(rect);
-			if r0 == [0.0; 4] && r1 == [0.0; 4] {
+			// A fade strip between the corner rows sees only straight sides.
+			let middle = vertical_fade
+				&& trimmed.y >= rect.y + r0[1].max(r0[3])
+				&& trimmed.bottom() <= rect.bottom() - r1[1].max(r1[3]);
+			if middle || r0 == [0.0; 4] && r1 == [0.0; 4] {
 				if surf.near_pixel_aligned(rect) {
 					trimmed = trimmed.intersect(&rect);
 				} else {
@@ -580,15 +593,16 @@ impl Canvas {
 		(!trimmed.is_empty()).then_some((rounded, trimmed))
 	}
 
-	/// Whether `c`'s mask steps: two neighboring stops share an offset, or it
-	/// repeats and starts over.
-	fn mask_has_hard_stop(&self, c: &Comp) -> bool {
+	/// Keep the original interpolation for repeats and subpixel alpha changes.
+	fn mask_has_hard_stop(&self, surf: &Surf, c: &Comp) -> bool {
 		let start = c.extra[2] as usize;
 		let stops = &self.bufs.data[start..start + c.extra[3] as usize];
-		stops
-			.first()
-			.is_some_and(|[_, _, repeating, _]| *repeating > 0.5)
-			|| stops.windows(2).any(|pair| pair[1][0] <= pair[0][0])
+		let [x, y, x1, y1] = c.mask;
+		let pixels = Vec2::new(x1 - x, y1 - y).length() * surf.scale;
+		stops.first().is_some_and(|s| s[2] > 0.5)
+			|| stops
+				.windows(2)
+				.any(|s| s[0][1] != s[1][1] && (s[1][0] - s[0][0]) * pixels < 1.0)
 	}
 
 	/// Antialiasing reach of a clip edge on `surf`, in logical px: a pixel
@@ -703,7 +717,13 @@ impl Canvas {
 			self.push_comp(surf, comp, Pipe::Comp(BlendMode::Normal), tex);
 			return;
 		};
-		let outer = comp.quad;
+		// Trim pixel-aligned square clips before emitting the edge strips.
+		let mut outer = comp.quad;
+		if comp.params[3] == 1.0
+			&& let Some(trimmed) = self.aligned_quad(surf, &comp)
+		{
+			outer = trimmed;
+		}
 		let strips = [
 			Rect::new(outer.x, outer.y, outer.w, core.y - outer.y),
 			Rect::new(outer.x, core.bottom(), outer.w, outer.bottom() - core.bottom()),
@@ -716,6 +736,8 @@ impl Canvas {
 			}
 		}
 		let mut copy = Comp { quad: core, ..comp };
+		// The core already lies inside every clip. It needs no clip scissor.
+		copy.params[2] = row_bits(NONE);
 		copy.params[0] *= surf.alpha;
 		let bounds = project_bounds(&copy.m, &core).unwrap_or(surf.bounds);
 		surf.touch(bounds);
@@ -725,7 +747,7 @@ impl Canvas {
 	}
 
 	/// The part of `c`'s source (its local px, on `surf`'s pixel grid) that
-	/// every clip and source edge covers fully, for an unmasked, untransformed
+	/// every clip, mask and source edge covers fully, for a translated
 	/// raster [`Self::narrow_comp`] cannot copy whole. `None` where splitting it
 	/// off would not pay.
 	fn blit_core(&self, surf: &Surf, c: &Comp) -> Option<Rect> {
@@ -734,21 +756,49 @@ impl Canvas {
 			return None;
 		}
 		if c.params[1] != 0.0
-			|| c.params[3] != 0.0
+			|| !matches!(c.params[3], 0.0 | 1.0)
 			|| c.shape != Rect::ZERO
 			|| !self.whole_pixels(surf)
 		{
 			return None;
 		}
 		let shift = c.m.w_axis.truncate().truncate();
-		if c.m != Mat4::from_translation(shift.extend(0.0)) || !c.quad.contains_rect(&c.src) {
+		if c.m != Mat4::from_translation(shift.extend(0.0))
+			|| (c.params[3] == 0.0 && !c.quad.contains_rect(&c.src))
+		{
 			return None;
 		}
-		if self.aligned_quad(surf, c).is_some() {
+		// An aligned masked quad still evaluates the mask in every pixel.
+		if c.params[3] == 0.0 && self.aligned_quad(surf, c).is_some() {
 			return None;
 		}
-		let bounds = c.src + shift;
+		let bounds = c.src.intersect(&c.quad) + shift;
 		let (mut lo, mut hi) = (bounds.origin(), bounds.max());
+		if c.params[3] == 1.0 {
+			// A non-repeating fade holds its first alpha up to the first stop.
+			// Keep hard stops on the original quad to preserve interpolation.
+			let [x, y, x1, y1] = c.mask;
+			let [offset, alpha, _, _] = self.bufs.data[c.extra[2] as usize];
+			if alpha != 1.0 || y1 <= y || self.mask_has_hard_stop(surf, c) {
+				return None;
+			}
+			// Solve mask_linear_offset <= offset at the edge furthest along
+			// the gradient. Even a 180-degree CSS gradient can tilt slightly.
+			let (dx, dy) = (x1 - x, y1 - y);
+			let across = ((c.src.x - x) * dx).max((c.src.right() - x) * dx);
+			let along = offset * (dx * dx + dy * dy);
+			let bottom = y + (along - across) / dy;
+			// With a distant mask origin, the shader's dot product can lose
+			// more than a device pixel to cancellation. Bound the rounding
+			// in local y before relying on the one-pixel inset.
+			let width = x.abs() + c.src.x.abs().max(c.src.right().abs());
+			let magnitude = y.abs() + (along.abs() + width * dx.abs()) / dy;
+			let inset = 1.0 / surf.scale;
+			if !bottom.is_finite() || 8.0 * f32::EPSILON * magnitude > inset {
+				return None;
+			}
+			hi.y = hi.y.min(bottom + shift.y - inset);
+		}
 		let mut clip = c.params[2].to_bits();
 		while clip != NONE {
 			let at = clip as usize;
@@ -758,6 +808,13 @@ impl Canvas {
 			}
 			// Between its corners' rows a rounded rect is its box.
 			let rect = Rect::from(self.bufs.data[at]);
+			// Splitting can move a hard clip edge through a pixel center.
+			if c.params[3] == 1.0
+				&& self.bufs.globals[surf.globals as usize / SLOT as usize].edge == HARD_EDGE
+				&& !surf.near_pixel_aligned(rect)
+			{
+				return None;
+			}
 			let ([_, tl, _, tr], [_, br, _, bl]) = (self.bufs.data[at + 1], self.bufs.data[at + 2]);
 			lo = lo.max(rect.origin() + Vec2::new(0.0, tl.max(tr)));
 			hi = hi.min(rect.max() - Vec2::new(0.0, br.max(bl)));
@@ -773,7 +830,8 @@ impl Canvas {
 		let lo = ((lo - surf.origin) * surf.scale - slack).ceil();
 		let hi = ((hi - surf.origin) * surf.scale + slack).floor();
 		let size = hi - lo;
-		let whole = Vec2::from(c.src.size()) * surf.scale;
+		// Only the visible part of a scrolling canvas pays for compositing.
+		let whole = Vec2::from(bounds.intersect(&surf.visible()).size()) * surf.scale;
 		if !(size.x >= 1.0 && size.y >= 1.0)
 			|| size.x * size.y < MIN_BLIT_CORE.max(0.5 * whole.x * whole.y)
 		{

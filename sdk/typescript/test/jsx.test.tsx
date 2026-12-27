@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { html, node, Node, plain, span, ui, View, type Renderable } from '../src/index.js';
+import { bar, sparkline } from '../src/plain.js';
+import { Surface } from '../src/surface.js';
 
 /** A node (or span) as JSON without ids. */
 function json(value: unknown): unknown {
@@ -491,6 +493,65 @@ describe('plain', () => {
 
    test('ansi escapes are stripped', () => {
       expect(plain([ui.ansi('\x1b[31mred\x1b[0m\r\nnext')])).toBe('red\nnext');
+   });
+   test('no kind lets a control sequence through', () => {
+      const osc = '\x1b]52;c;aGk=\x07';
+      expect(plain([ui.text(`${osc}a\x9b31mb\tc`), ui.md(`d\n\x1b]2;cut`), ui.code('e')])).toBe(
+         'a31mb\tc\nd\n\ne'
+      );
+      expect(plain([ui.badge(`${osc}ok`)])).toBe('[ok]');
+      expect(plain([ui.ansi('\x1b\x1b[0m]52;c;aGk=\x07\x9d52;c;aGk=\x9c')])).toBe(
+         '[0m]52;c;aGk=52;c;aGk='
+      );
+   });
+   test('sizes that are no width are drawn all the same', () => {
+      for (const cols of [-1, 0, Number.NaN]) {
+         expect(plain([ui.rule()], cols)).toBe('-'.repeat(40));
+      }
+      expect(bar(0.5, -1)).toBe('[] 50%');
+      expect(bar(undefined, Infinity)).toBe(`[${'-'.repeat(20)}]`);
+      expect(bar(Number.NaN, 4)).toBe('[----]');
+      expect(sparkline([0, Number.NaN, 10], 0, 10)).toBe('▁▁█');
+      expect(sparkline([0, Number.NaN, 5, Infinity])).toBe('▁▁██');
+   });
+   test('a series of any length is drawn', () => {
+      const long = sparkline(Array.from({ length: 1_000_000 }, (_, i) => i % 8));
+      expect(long.length).toBe(1_000_000);
+      expect(long.slice(0, 8)).toBe('▁▂▃▄▅▆▇█');
+   });
+   test('a shell row is indented 64 levels at most', () => {
+      const row = (depth: number): string =>
+         plain([node('shell', { presentation: { rows: [{ depth, segments: [{ text: 'x' }] }] } })]);
+      expect(row(2)).toBe('    x');
+      expect(row(1e300)).toBe(`${'  '.repeat(64)}x`);
+   });
+   test('names every object inherits are no handler, slot or prop', () => {
+      const link = { send: () => {}, dropped: () => {}, credits: () => 4 };
+      const surface = new Surface(link, 's1', { listen: true });
+      const seen: string[] = [];
+      surface.render(ui.button({ key: 'b', onAction: { ok: () => void seen.push('ok') } }, 'OK'));
+      const act = (name: string) =>
+         surface.dispatch({ ev: 'action', sf: 's1', id: 'main.b', act: name, raw: {} });
+      for (const name of ['__proto__', 'toString', 'constructor']) {
+         expect(act(name)).toBeUndefined();
+      }
+      act('ok')?.();
+      expect(seen).toEqual(['ok']);
+
+      expect(node('toString', { head: 'x' }, [ui.text('y')]).children).toHaveLength(1);
+      expect(() => node('toString', { head: ui.text('x') })).toThrow("can't be a prop value");
+      const before = View.from(node('col', { toString: 'x' }));
+      expect(before.ops(View.from(node('col')), 's1')).toEqual([
+         ['set', 'main.0', { toString: null }],
+      ]);
+   });
+   test('ansi loses escapes with intermediate and private final bytes', () => {
+      // `tput sgr0` (`ESC ( B`), the keypad modes `less` sets (`ESC =`, `ESC >`),
+      // cursor save and restore, line drawing and a reset.
+      const text =
+         '\x1b[1mok\x1b(B\x1b[m done\n\x1b[?1h\x1b=text\x1b[?1l\x1b>\n' +
+         '\x1b7saved\x1b8\n\x1b(0lqk\x1b(B\n\x1bcreset \x1b#8x';
+      expect(plain([ui.ansi(text)])).toBe('ok done\ntext\nsaved\nlqk\nreset x');
    });
 });
 

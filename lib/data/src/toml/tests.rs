@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::{edit, parse};
-use crate::{EditError, New, NodeId, Op, Seg, Tree, Value, apply};
+use crate::{EditError, New, NodeId, Op, Seg, Tree, Value, apply, binary::MAX_DEPTH};
 
 const CARGO: &str = r#"# The Tern binary.
 [package]
@@ -295,6 +295,141 @@ fn errors_are_reported_and_reading_goes_on() {
 	assert!(tree.find(&[Seg::key("t"), Seg::key("y")]).is_none());
 	assert_eq!(tree.node(at(&tree, "u/v/w")).value, Value::Int(1));
 	assert_eq!(tree.node(at(&tree, "z/last")).value, Value::Str("yes".into()));
+}
+
+/// The messages of `tree`'s errors.
+fn messages(tree: &Tree) -> Vec<&str> {
+	tree.errors.iter().map(|e| e.message.as_str()).collect()
+}
+
+/// How deep `tree`'s deepest node sits.
+fn deepest(tree: &Tree) -> usize {
+	tree.ids().map(|id| tree.depth(id)).max().unwrap_or(0)
+}
+
+/// `n` keys joined by dots.
+fn dotted(n: usize) -> String {
+	vec!["k"; n].join(".")
+}
+
+#[test]
+fn nesting_up_to_the_depth_limit_parses() {
+	let arrays = |n: usize| format!("a = {}1{}", "[".repeat(n), "]".repeat(n));
+	let tables = |n: usize| format!("a = {}1{}", "{a = ".repeat(n), "}".repeat(n));
+	// A table 3 deep, a key 2 more and three levels for each `[{k.k = …}]`.
+	let mixed = |n: usize| format!("[t.t.t]\na.a = {}1{}", "[{k.k = ".repeat(n), "}]".repeat(n));
+	// Each text puts a value as deep as may be; the next one, one collection
+	// more, goes past.
+	let cases = [
+		(arrays(MAX_DEPTH - 1), arrays(MAX_DEPTH)),
+		(tables(MAX_DEPTH - 1), tables(MAX_DEPTH)),
+		(mixed(41), mixed(42)),
+		(format!("{} = 1", dotted(MAX_DEPTH)), format!("{} = 1", dotted(MAX_DEPTH + 1))),
+		(
+			format!("a = {{{} = 1}}", dotted(MAX_DEPTH - 1)),
+			format!("a = {{{} = 1}}", dotted(MAX_DEPTH)),
+		),
+		(format!("[{}]\na = 1", dotted(MAX_DEPTH - 1)), format!("[{}]\na = 1", dotted(MAX_DEPTH))),
+		(
+			format!("[[{}]]\na = 1", dotted(MAX_DEPTH - 2)),
+			format!("[[{}]]\na = 1", dotted(MAX_DEPTH - 1)),
+		),
+		(
+			format!("[[k]]\n[{}]\na = 1", dotted(MAX_DEPTH - 2)),
+			format!("[[k]]\n[{}]\na = 1", dotted(MAX_DEPTH - 1)),
+		),
+	];
+	for (within, past) in cases {
+		let tree = parse(&format!("{within}\n[after]\nb = 1\n"));
+		assert_eq!(tree.errors, [], "{within}");
+		assert_eq!(deepest(&tree), MAX_DEPTH, "{within}");
+		let tree = parse(&format!("{past}\n[after]\nb = 1\n"));
+		assert_eq!(messages(&tree), ["collections nest too deep"], "{past}");
+		assert!(deepest(&tree) <= MAX_DEPTH, "{past}");
+		assert_eq!(tree.node(at(&tree, "after/b")).value, Value::Int(1), "{past}");
+	}
+}
+
+#[test]
+fn a_key_past_the_depth_limit_is_reported_once_whatever_its_value() {
+	for value in ["1", "[]", "{}", "[1, {k = [2]}]", "{k = 1}"] {
+		for (open, close, parts) in [("", "", MAX_DEPTH + 1), ("a = {", "}", MAX_DEPTH)] {
+			let key = dotted(parts);
+			let text = format!("{open}{key} = {value}{close}\nb = 1\n");
+			let tree = parse(&text);
+			assert_eq!(messages(&tree), ["collections nest too deep"], "{open}… = {value}");
+			assert_eq!(tree.errors[0].span, open.len()..open.len() + key.len(), "{open}… = {value}");
+			assert_eq!(tree.node(at(&tree, "b")).value, Value::Int(1), "{open}… = {value}");
+		}
+	}
+}
+
+#[test]
+fn values_nested_thousands_deep_are_skipped() {
+	const N: usize = 12_000;
+	let lines = "\nb = 1\n[t]\nc = 2\n";
+	for (open, close) in [("[", "]"), ("{a = ", "}"), ("[{a.b = ", "}]"), ("[\n", "\n]")] {
+		let text = format!("a = {}1{}{lines}", open.repeat(N), close.repeat(N));
+		let tree = parse(&text);
+		assert_eq!(messages(&tree), ["collections nest too deep"], "{open:?}");
+		assert!(deepest(&tree) <= MAX_DEPTH, "{open:?}");
+		assert_eq!(tree.node(at(&tree, "b")).value, Value::Int(1), "{open:?}");
+		assert_eq!(tree.node(at(&tree, "t/c")).value, Value::Int(2), "{open:?}");
+	}
+	// Never closed: the statement is dropped, as a shallow one is.
+	for (open, unclosed) in [("[", "`b` is not a value"), ("{a = ", "expected a value")] {
+		let tree = parse(&format!("a = {}{lines}", open.repeat(N)));
+		assert_eq!(messages(&tree), ["collections nest too deep", unclosed]);
+		assert_eq!(json(&tree), json!({"b": 1, "t": {"c": 2}}));
+	}
+	let tree = parse(&format!("a = {}", "[".repeat(N)));
+	assert_eq!(messages(&tree), ["collections nest too deep", "unclosed array"]);
+	assert_eq!(tree.errors[1].span, N + 3..N + 4);
+	// Keys and headers nest tables too.
+	for text in
+		[format!("{} = 1{lines}", dotted(N)), format!("b = 1\n[{}]\nx = 1{lines}", dotted(N))]
+	{
+		let tree = parse(&text);
+		assert_eq!(messages(&tree), ["collections nest too deep"]);
+		assert_eq!(json(&tree), json!({"b": 1, "t": {"c": 2}}));
+	}
+}
+
+#[test]
+fn a_skipped_value_ends_where_it_closes() {
+	let depth = MAX_DEPTH - 1;
+	for body in [
+		"[]",
+		"{}",
+		"[1, [2, 3], {k = [4]}, ]",
+		"{k = 1, l.m = {n = []}, \"}\" = ']'}",
+		"[ # ] a comment\n\t1, # ]\n\n\t2 # [\n]",
+		"[\"]\", ']', \"\\\"]\", \"\"\"\n]\"\"\", '''\n]''']",
+		"[1979-05-27 07:32:00, inf, 0xff]",
+	] {
+		let open = format!("a = {}", "[".repeat(depth));
+		let text = format!("{open}{body}, \"kept\"{}\nb = 1\n", "]".repeat(depth));
+		let tree = parse(&text);
+		assert_eq!(messages(&tree), ["collections nest too deep"], "{body}");
+		assert_eq!(tree.errors[0].span, open.len()..open.len() + 1, "{body}");
+		let list = at(&tree, &format!("a{}", "/0".repeat(depth - 1)));
+		assert_eq!(tree.to_json(list), json!([null, "kept"]), "{body}");
+		let skipped = tree.node(tree.node(list).children[0]);
+		assert_eq!(&text[skipped.span.clone()], body);
+		assert_eq!(tree.node(at(&tree, "b")).value, Value::Int(1), "{body}");
+	}
+	for (body, message) in [
+		("[1 2]", "expected , or ]"),
+		("{k = 1 l = 2}", "expected , or }"),
+		("{k = 1,}", "an inline table ends without a comma"),
+		("{k 1}", "expected = after the key"),
+		("[x]", "`x` is not a value"),
+	] {
+		let text = format!("a = {}{body}{}\nb = 1\n", "[".repeat(depth), "]".repeat(depth));
+		let tree = parse(&text);
+		assert_eq!(messages(&tree), ["collections nest too deep", message], "{body}");
+		assert_eq!(json(&tree), json!({"b": 1}), "{body}");
+	}
 }
 
 #[test]

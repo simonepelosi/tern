@@ -450,6 +450,11 @@ impl Pull {
 		self.on && (!self.listed || self.panes.contains(&pane))
 	}
 
+	/// The daemon run the last list of panes came from.
+	pub(super) const fn epoch(&self) -> Option<u64> {
+		self.epoch
+	}
+
 	/// Pane `pane`'s mirror is current.
 	pub(super) fn in_sync(&self, pane: u64) -> bool {
 		self

@@ -14,54 +14,69 @@ use crate::{RuleCondition, selectors::PseudoClass, syntax::Extensions};
 const MAX_VARIANTS: usize = 256;
 
 /// Validate registered syntax by name, never embedding a compiler-local id.
-pub(super) fn linked<'i>(
+pub(super) fn linked_into<'i>(
 	extensions: &Extensions,
 	name: CowRcStr<'i>,
 	raw: &'i str,
 	important: bool,
-) -> ResultAt<'i, Vec<Declaration>> {
+	out: &mut Vec<Declaration>,
+) -> ResultAt<'i, ()> {
 	if contains_var(raw) {
 		variable_syntax(&mut Parser::new(raw))?;
 	}
-	let lower = name.to_ascii_lowercase();
+	let mut buf = [0u8; 64];
+	let owned;
+	let lower = if let Some(s) = crate::ascii_lower(&name, &mut buf) {
+		s
+	} else {
+		owned = name.to_ascii_lowercase();
+		&owned
+	};
 	// A registered longhand, or one the runtime parses and drops: what it
 	// holds is checked here (its grammar, what layout implements), once
 	// substituted when it reads tokens.
-	if extensions.property(&lower).is_some() || IGNORED_PROPERTIES.contains(&lower.as_str()) {
+	if extensions.property(lower).is_some() || IGNORED_PROPERTIES.contains(&lower) {
 		let value = raw.trim();
 		if !contains_var(value)
 			&& !contains_light_dark(value)
-			&& let Err(why) = check(extensions, &lower, value)
+			&& let Err(why) = check(extensions, lower, value)
 		{
 			return Err(CssError::custom(Cause::Message(why)));
 		}
 		// Kept as its text under its name, for `validate_sheet`.
-		return Ok(vec![Declaration {
+		out.push(Declaration {
 			property: Property::Custom,
 			value: DeclValue::Custom { name: lower.into(), value: value.into() },
 			important,
-		}]);
+		});
+		return Ok(());
 	}
-	match declarations(name.clone(), raw, important) {
-		Ok(decls) => {
-			if let Some(why) = unsupported_decls(&decls) {
+	let mark = out.len();
+	match declarations_into(name.clone(), raw, important, out) {
+		Ok(()) => {
+			if let Some(why) = unsupported_decls(&out[mark..]) {
+				out.truncate(mark);
 				return Err(CssError::custom(Cause::Message(why)));
 			}
-			Ok(decls)
+			Ok(())
 		},
 		Err(err) => match with_functions(extensions, raw) {
-			Some(probe) => match declarations(name.clone(), &probe, important) {
-				Ok(decls) => {
-					if let Some(why) = unsupported_decls(&decls) {
-						return Err(CssError::custom(Cause::Message(why)));
-					}
-					Ok(vec![Declaration {
-						property: Property::from_name(&lower).unwrap_or(Property::Custom),
-						value: DeclValue::Unresolved(raw.trim().into()),
-						important,
-					}])
-				},
-				Err(_) => Err(err),
+			Some(probe) => {
+				let mut probed = Vec::new();
+				match declarations_into(name.clone(), &probe, important, &mut probed) {
+					Ok(()) => {
+						if let Some(why) = unsupported_decls(&probed) {
+							return Err(CssError::custom(Cause::Message(why)));
+						}
+						out.push(Declaration {
+							property: Property::from_name(lower).unwrap_or(Property::Custom),
+							value: DeclValue::Unresolved(raw.trim().into()),
+							important,
+						});
+						Ok(())
+					},
+					Err(_) => Err(err),
+				}
 			},
 			None => Err(err),
 		},
@@ -86,9 +101,10 @@ fn check(extensions: &Extensions, name: &str, text: &str) -> Result<(), String> 
 		};
 	}
 	let probe = with_functions(extensions, text);
-	let Ok(decls) = declarations(name.into(), probe.as_deref().unwrap_or(text), false) else {
+	let mut decls = Vec::new();
+	if declarations_into(name.into(), probe.as_deref().unwrap_or(text), false, &mut decls).is_err() {
 		return Err(format!("invalid {name} value `{text}`"));
-	};
+	}
 	if decls
 		.iter()
 		.any(|d| matches!(d.value, DeclValue::Unresolved(_)))

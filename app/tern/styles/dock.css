@@ -130,6 +130,11 @@
 			--ov-frost: none;
 			color: var(--t1);
 		}
+		/* a diagram on an ink sheet takes the sheet's ink, not the light theme's */
+		.tn-pane :is(.pk-sheet, .sf-ov-card, .sf-prefs.sf-window > .pf) .mmd {
+			--fig-fg: var(--t1);
+			--fig-muted: var(--t2);
+		}
 		/* a bar pinned in an ink sheet is ink: frosting it would blur the pane's light in at its corners */
 		:scope
 			.tn-pane

@@ -13,12 +13,13 @@
 //! The daemon does, never a window or a person: it runs its own executable
 //! as `tern tray`, or in a macOS bundle the helper app Tern Tray's,
 //! `tern-tray` (`app/tern-tray`, this module alone), with
-//! [`daemon::SOCKET_ENV`] naming its own socket, while
+//! [`daemon::SOCKET_ENV`] unset, as the daemon's own is, while
 //! [`settings::Settings::tray_icon`] is on and it has a desktop to show an
-//! icon on, and again when the helper dies. The helper connects to that
-//! socket as the daemon's tray ([`Client::connect_tray`]) and follows its
-//! summaries ([`Client::attend`]). It never starts a daemon: with none
-//! answering there it logs that and exits ([`main`]).
+//! icon on, and again when the helper dies. The helper connects to its
+//! user's own daemon ([`daemon::socket_path`]) as the daemon's tray
+//! ([`Client::connect_tray`]) and follows its summaries
+//! ([`Client::attend`]). It never starts a daemon: with none answering
+//! there it logs that and exits ([`main`]).
 //!
 //! # What it shows
 //!

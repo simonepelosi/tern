@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use stencil_acp::{
 	Client, Event, HostTools, ProtocolVersion, acp,
 	catalog::{Launch as Via, Source},
+	ext,
 	install::{self, Installed, Progress},
 	launch,
 };
@@ -338,19 +339,22 @@ impl App {
 		self.request(acp::AGENT_METHOD_NAMES.initialize, &request, Pending::Initialize);
 	}
 
-	/// The `_meta` every session request carries: Claude's thinking shown
-	/// (summarized) unless turned off in Settings, and what the launch
-	/// forwards ([`crate::Forward::meta`]).
+	/// The `_meta` every session request carries: for Claude, the messages
+	/// around its turns ([`ext::claude_turns_meta`]) and its thinking shown
+	/// (summarized) unless turned off in Settings; and what the launch forwards
+	/// ([`crate::Forward::meta`]).
 	pub(super) fn session_meta(&self) -> Option<acp::Meta> {
 		let forward = &self.launch.forward.meta;
-		let thinking = (self.launch.agent.id == CLAUDE && self.launch.show_thinking)
-			.then(|| thinking(self.agent.max_thinking_tokens().as_deref()))
-			.flatten()
-			.map(thinking_meta);
-		match thinking {
-			Some(thinking) => Some(merge_meta(Some(thinking), forward.clone())),
-			None => (!forward.is_empty()).then(|| forward.clone()),
+		if self.launch.agent.id != CLAUDE {
+			return (!forward.is_empty()).then(|| forward.clone());
 		}
+		let mut meta = ext::claude_turns_meta();
+		if self.launch.show_thinking
+			&& let Some(thinking) = thinking(self.agent.max_thinking_tokens().as_deref())
+		{
+			meta = merge_meta(Some(meta), thinking_meta(thinking));
+		}
+		Some(merge_meta(Some(meta), forward.clone()))
 	}
 
 	/// The agent couldn't start: an exit card with Restart.

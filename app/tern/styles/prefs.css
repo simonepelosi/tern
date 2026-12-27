@@ -166,13 +166,75 @@
 			height: auto;
 			min-height: 36px;
 		}
-		/* likewise a control wider than the row: a wide field takes the row, a segmented control wraps its options */
+		/* likewise a control wider than the row: a wide field takes the row, a segmented control wraps its options
+		   (kit base.css) */
 		.pf-ctl {
 			max-width: 100%;
 		}
-		.pf-seg {
+		/* a popup choice shortens its value instead (it shrinks as a flex item: a percentage in its `max-width`
+		   would size the control to the whole value, off the row's end) */
+		.pf-pick {
+			min-width: 0;
+		}
+		.pf-ctl > .pf-pop {
+			min-width: 0;
+			max-width: 260px;
+			> .pf-pick {
+				max-width: 100%;
+			}
+		}
+		/* several buttons or steppers take another line at the row's end */
+		.pf-row:not(.stack) > .pf-ctl:is(.acts, .pair) {
 			flex-wrap: wrap;
+			justify-content: flex-end;
+		}
+		.pf-row:not(.stack) > .pf-ctl.acts .pf-btns {
+			min-width: 0;
 			max-width: 100%;
+		}
+		/* a field beside its button gives way first */
+		.pf-inline .pf-in {
+			min-width: 0;
+		}
+		/* a status line keeps its text beside the icon; what follows it (a name, a command to copy) goes below
+		   where both do not fit. An update's stays one row: its words wrap beside the icon and a download's meter
+		   (update.css) */
+		.pf-status:not(.tn-up-line) {
+			flex-wrap: wrap;
+			> span:not(.dim) {
+				max-width: calc(100% - 26px);
+				overflow-wrap: anywhere;
+			}
+			> .dim {
+				max-width: 100%;
+			}
+		}
+		/* a host's icon buttons stay beside its name, which wraps where it is longer than the room they leave. Labeled
+		   ones take them along below it where they would leave too little to read the name and status: there
+		   (`.below`, view/prefs/hosts.rs) the icons show without a hover, on one line: the label's, or the one above
+		   where they do not fit before it */
+		.tn-ph {
+			flex-wrap: wrap;
+		}
+		.tn-ph-who {
+			flex-basis: 48px;
+			.nm {
+				max-width: 100%;
+				overflow-wrap: break-word;
+			}
+		}
+		.tn-ph.labeled > .tn-ph-who {
+			flex-basis: 120px;
+		}
+		.tn-ph-acts {
+			flex: 0 1 auto;
+			flex-wrap: wrap;
+			justify-content: flex-end;
+			max-width: 100%;
+			margin-left: auto;
+		}
+		.tn-ph.below .tn-ph-icons > .icon-btn {
+			opacity: 1;
 		}
 	}
 	/* ---------- the stage's own sheet (the phone shell reparents its stack to <body>; a program's settings sit in
@@ -617,6 +679,21 @@
 		.tn-ps-sw {
 			padding: 5px 8px;
 		}
+		/* a name longer than half a phone's row wraps, and the preset's badge and the check go under it */
+		.tn-ps-h {
+			flex-wrap: wrap;
+			white-space: normal;
+			.nm {
+				min-width: 0;
+				overflow-wrap: anywhere;
+			}
+			.own {
+				max-width: 100%;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				white-space: nowrap;
+			}
+		}
 		/* the short samples (a character, a branch, a path, a time) take two to a line */
 		&[data-part='char'],
 		&[data-part='git'],
@@ -882,6 +959,7 @@
 		}
 		.tn-sd-find {
 			display: flex;
+			flex-wrap: wrap;
 			align-items: center;
 			gap: 8px;
 			.tn-sd-q {
@@ -893,7 +971,10 @@
 				}
 			}
 			.tn-sd-to {
+				/* Left | Right: equal halves */
+				display: grid;
 				flex: none;
+				grid-auto-columns: minmax(0, 1fr);
 			}
 		}
 		.tn-sd-catlist {
@@ -954,6 +1035,7 @@
 				min-width: 0;
 			}
 			.t {
+				overflow-wrap: anywhere;
 				font-size: 13px;
 				line-height: 17px;
 				font-weight: 500;
@@ -990,6 +1072,8 @@
 			gap: 8px;
 			min-height: 26px;
 			.cap {
+				min-width: 0;
+				overflow-wrap: anywhere;
 				font-size: 12px;
 				color: var(--t3);
 			}
@@ -1122,10 +1206,31 @@
 	.pf-ctl.pair .pf-step .v {
 		min-width: 44px;
 	}
+	/* a number being typed takes its value's place and room, so the pair stays on its line */
+	:scope.sheet.stack .pf-ctl.pair .pf-step {
+		.v[hidden] {
+			display: none;
+		}
+		.pf-step-in {
+			width: 72px;
+		}
+	}
+	/* a phone too narrow for two steppers of the usual size */
+	@media (max-width: 399px) {
+		:scope.sheet.stack .pf-ctl.pair .pf-step {
+			.v {
+				min-width: 44px;
+			}
+			.pf-step-in {
+				width: 44px;
+			}
+		}
+	}
 
 	/* ---------- facts and copyable values */
 	.tn-pf-facts {
 		padding: 14px 16px 14px 16px;
+		overflow-wrap: anywhere;
 		dd {
 			user-select: text;
 		}
@@ -1239,6 +1344,11 @@
 		display: flex;
 		align-items: center;
 		gap: 4px;
+		.tn-ph-icons {
+			flex: none;
+			display: flex;
+			gap: 4px;
+		}
 		.icon-btn {
 			width: 26px;
 			height: 26px;

@@ -5,7 +5,7 @@
 //! comments, JSX/HTML elements, and JSON/YAML/TOML containers.
 
 #[cfg(native)]
-use crate::text::SourceText;
+use crate::{text::SourceText, walk};
 
 /// Category of an AST fold range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,7 +37,7 @@ pub struct FoldRange {
 pub fn folds(tree: &tree_sitter::Tree, text: &impl SourceText) -> Vec<FoldRange> {
 	let mut out: Vec<FoldRange> = Vec::new();
 	let root = tree.root_node();
-	collect_folds(root, text, &mut out);
+	walk::named(root, |node| collect_folds(node, text, &mut out));
 	collect_group_folds(root, &mut out);
 
 	// Deduplicate by start_line, preferring the widest fold (and non-comment if
@@ -51,8 +51,13 @@ pub fn folds(tree: &tree_sitter::Tree, text: &impl SourceText) -> Vec<FoldRange>
 	out
 }
 
+/// Adds `node`'s own fold; answers whether the nodes in it may have some.
 #[cfg(native)]
-fn collect_folds(node: tree_sitter::Node<'_>, text: &impl SourceText, out: &mut Vec<FoldRange>) {
+fn collect_folds(
+	node: tree_sitter::Node<'_>,
+	text: &impl SourceText,
+	out: &mut Vec<FoldRange>,
+) -> bool {
 	let start_row = node.start_position().row;
 	let mut end_row = node.end_position().row;
 
@@ -77,24 +82,8 @@ fn collect_folds(node: tree_sitter::Node<'_>, text: &impl SourceText, out: &mut 
 		}
 	}
 
-	// Don't recurse into single-line subtrees (they can't contain multi-line
-	// folds).
-	if end_row <= start_row {
-		return;
-	}
-
-	let mut cursor = node.walk();
-	if cursor.goto_first_child() {
-		loop {
-			let child = cursor.node();
-			if child.is_named() {
-				collect_folds(child, text, out);
-			}
-			if !cursor.goto_next_sibling() {
-				break;
-			}
-		}
-	}
+	// Single-line subtrees can't contain multi-line folds.
+	end_row > start_row
 }
 
 /// Collects runs of consecutive import statements or consecutive single-line

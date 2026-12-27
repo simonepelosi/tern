@@ -65,7 +65,7 @@ const TRIES: u8 = 4;
 
 /// How long a post that calls for the user is worth delivering: past it a
 /// notification tells what it would have.
-const ALERT_LIFE: Duration = Duration::from_secs(30);
+pub(in crate::daemon) const ALERT_LIFE: Duration = Duration::from_secs(30);
 
 /// How many seconds a Lock Screen may answer an approval after it was
 /// first shown one.

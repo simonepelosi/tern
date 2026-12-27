@@ -67,9 +67,12 @@ pub fn has_script(nodes: &[Node]) -> bool {
 	nodes.iter().any(|node| match node {
 		Node::Text(_) => false,
 		Node::Element { tag, attrs, children } => {
-			matches!(tag.as_str(), "script" | "iframe" | "object" | "embed")
+			tag.eq_ignore_ascii_case("script")
+				|| tag.eq_ignore_ascii_case("iframe")
+				|| tag.eq_ignore_ascii_case("object")
+				|| tag.eq_ignore_ascii_case("embed")
 				|| attrs.iter().any(|(name, value)| {
-					(name.len() > 2 && name[..2].eq_ignore_ascii_case("on"))
+					(name.len() > 2 && name.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
 						|| (matches!(
 							name.to_ascii_lowercase().as_str(),
 							"href" | "src" | "action" | "formaction" | "xlink:href" | "data"
@@ -366,8 +369,9 @@ fn markup(html: &str, at: usize, tree: &mut Tree) -> usize {
 				}
 				return body.find("-->").map_or(html.len(), |k| at + 4 + k + 3);
 			}
-			if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("<![CDATA[") {
-				let body = &rest[9..];
+			if let Some((open, body)) = rest.split_at_checked(9)
+				&& open.eq_ignore_ascii_case("<![CDATA[")
+			{
 				let end = body.find("]]>").unwrap_or(body.len());
 				if tree.foreign() {
 					tree.text(&body[..end]);
@@ -1168,6 +1172,9 @@ mod tests {
 			r#"title("T") "b""#
 		);
 		assert_eq!(show(&parse("a < b <3")), r#""a < b <3""#);
+		// A declaration with a character across the end of where `<![CDATA[`
+		// would be.
+		assert_eq!(show(&parse("a<!xxxxxxé>b<!xxxxxx中")), r#""ab""#);
 	}
 
 	#[test]
@@ -1247,10 +1254,17 @@ mod tests {
 	fn script_detection() {
 		assert!(has_script(&parse("<b onclick>no value is still a handler</b>")));
 		assert!(has_script(&parse("<div><script>x()</script></div>")));
+		assert!(has_script(&parse("<svg><ScRiPt/></svg>")));
+		assert!(has_script(&parse("<math><IFRAME/></math>")));
+		assert!(has_script(&parse("<svg><g><Object/></g></svg>")));
+		assert!(has_script(&parse("<math><Embed/></math>")));
+		assert!(!has_script(&parse("<svg><linearGradient/></svg>")));
 		assert!(has_script(&parse("<img src=x onerror=\"alert(1)\">")));
 		assert!(has_script(&parse("<a href=\" Java\tScript:alert(1)\">x</a>")));
 		assert!(has_script(&parse("<iframe src=\"https://x\"></iframe>")));
 		assert!(!has_script(&parse("<a href=\"https://x/javascript:\" title=\"on\">x</a>")));
 		assert!(!has_script(&parse("<p>javascript: is text</p>")));
+		// Names whose second byte ends no character.
+		assert!(!has_script(&parse("<a 中 é😀>x</a>")));
 	}
 }

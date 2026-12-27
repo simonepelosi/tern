@@ -149,7 +149,7 @@ pub fn lost(app: &mut Tern, info: &GpuInfo, reason: Option<&str>) {
 /// Asks `question` ([`stopped`], [`lost`]): Restart Now restarts Tern
 /// ([`Command::RestartTern`]).
 fn ask_restart(app: &mut Tern, question: MessageBox) {
-	crate::view::ask::message_box_then(app, question, |app: &mut Tern, result| {
+	crate::view::ask::system_box_then(app, question, |app: &mut Tern, result| {
 		if matches!(result, DialogResult::Message { button: 0, .. }) {
 			Command::RestartTern.run(app);
 		}

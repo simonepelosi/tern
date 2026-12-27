@@ -407,13 +407,14 @@ fn rows_in(app: &Tern, space: u64, picked: &[u64]) -> Vec<TabRow> {
 				title: deck.beside(title),
 				color: t.color,
 				limits: t.limits,
+				activity: activity.is_some(),
 				// Where the tab lists show a second line (rail, side lists), it
 				// leads with what the tab's icons say in words: the state a
 				// glyph's tint and badge alone would leave to guess. With
 				// Settings::tab_activity, what the agent says it is doing takes
 				// the line while it works: the words for the state, and more.
 				sub: if let Some(activity) = activity {
-					activity.to_owned()
+					activity.into_owned()
 				} else {
 					let place = if panes > 1 {
 						stencil_i18n::tr!("core.tabbar.panes", cwd = cwd.as_str(), count = panes)
@@ -425,7 +426,6 @@ fn rows_in(app: &Tern, space: u64, picked: &[u64]) -> Vec<TabRow> {
 						None => place,
 					}
 				},
-				activity: activity.is_some(),
 				panes,
 				on,
 				picked: picked.contains(&t.id),

@@ -52,12 +52,12 @@ use super::{
 	webkit::{self, Report, View},
 	wpe_platform::{self, Platform},
 };
-#[cfg(target_os = "linux")]
-use crate::{PointerButton, linux::web::egl};
 use crate::{
-	WebInspector, WebProxy, WebStore,
+	ClipboardData, WebInspector, WebProxy, WebStore,
 	dl::{Library, api},
 };
+#[cfg(target_os = "linux")]
+use crate::{PointerButton, linux::web::egl};
 
 #[cfg(target_os = "linux")]
 api! {
@@ -169,56 +169,6 @@ api! {
 	/// only).
 	struct WpePreconnect {
 		fn webkit_network_session_preconnect(*mut c_void, *const c_char);
-	}
-}
-
-#[cfg(not(windows))]
-api! {
-	/// Optional on older system WPE builds.
-	struct Features {
-		fn webkit_settings_get_all_features() -> *mut c_void;
-		fn webkit_feature_list_get_length(*mut c_void) -> usize;
-		fn webkit_feature_list_get(*mut c_void, usize) -> *mut c_void;
-		fn webkit_feature_get_identifier(*mut c_void) -> *const c_char;
-		fn webkit_feature_ref(*mut c_void) -> *mut c_void;
-		fn webkit_feature_unref(*mut c_void);
-		fn webkit_feature_list_unref(*mut c_void);
-		fn webkit_settings_set_feature_enabled(*mut c_void, *mut c_void, c_int);
-	}
-}
-
-/// ABKit discards audio by default. Look up the embedder preference once
-/// per engine, retaining just the feature after releasing the list.
-#[cfg(not(windows))]
-struct AudioOutput {
-	api:     Features,
-	feature: *mut c_void,
-}
-
-#[cfg(not(windows))]
-impl AudioOutput {
-	fn load(lib: Library) -> Option<Self> {
-		let api = Features::load(lib).ok()?;
-		// SAFETY: the list owns its entries and their identifier strings.
-		// The selected entry gets its own reference before the list goes.
-		unsafe {
-			let list = (api.webkit_settings_get_all_features)();
-			let feature = (0..(api.webkit_feature_list_get_length)(list)).find_map(|i| {
-				let entry = (api.webkit_feature_list_get)(list, i);
-				let name = CStr::from_ptr((api.webkit_feature_get_identifier)(entry));
-				(name == c"AudioOutput").then(|| (api.webkit_feature_ref)(entry))
-			});
-			(api.webkit_feature_list_unref)(list);
-			Some(Self { api, feature: feature? })
-		}
-	}
-}
-
-#[cfg(not(windows))]
-impl Drop for AudioOutput {
-	fn drop(&mut self) {
-		// SAFETY: this is the reference taken by `load`.
-		unsafe { (self.api.webkit_feature_unref)(self.feature) };
 	}
 }
 
@@ -437,7 +387,7 @@ pub struct Engine {
 	/// Its connecting ahead of a page, when it has it ([`Self::warm`]).
 	preconnect: Option<WpePreconnect>,
 	#[cfg(not(windows))]
-	audio:      Option<AudioOutput>,
+	audio:      Option<webkit::FeatureSet>,
 }
 
 /// WPE WebKit's library, as the loader knows it.
@@ -644,7 +594,7 @@ impl Engine {
 			proxy,
 			preconnect,
 			#[cfg(not(windows))]
-			audio: AudioOutput::load(lib),
+			audio: webkit::FeatureSet::load(lib, &[c"AudioOutput"]),
 		})
 	}
 
@@ -746,6 +696,34 @@ impl Engine {
 				}
 			},
 			Backend::Platform(platform) => platform.stage_paste(&self.glib, text, html),
+		}
+	}
+
+	/// Installs the host callback receiving local WPE Platform clipboard writes
+	/// (no-op on legacy `WPEBackend-fdo`, which keeps its own pasteboard).
+	#[cfg_attr(
+		not(target_os = "linux"),
+		allow(
+			dead_code,
+			reason = "only Linux installs a host clipboard sink on the in-process engine"
+		)
+	)]
+	pub fn set_clipboard_write(&self, write: impl Fn(&ClipboardData) + 'static) {
+		match &self.backend {
+			#[cfg(target_os = "linux")]
+			Backend::Fdo { .. } => {
+				let _ = write;
+			},
+			Backend::Platform(_) => Platform::set_clipboard_write(write),
+		}
+	}
+
+	/// Whether local clipboard writes are bridged directly through WPE Platform.
+	pub fn bridges_clipboard_writes(&self) -> bool {
+		match &self.backend {
+			#[cfg(target_os = "linux")]
+			Backend::Fdo { .. } => false,
+			Backend::Platform(_) => Platform::has_clipboard_write(),
 		}
 	}
 
@@ -954,7 +932,7 @@ impl Engine {
 			(self.webkit.webkit_settings_set_enable_developer_extras)(settings, extras);
 			#[cfg(not(windows))]
 			if let Some(audio) = &self.audio {
-				(audio.api.webkit_settings_set_feature_enabled)(settings, audio.feature, 1);
+				audio.set_enabled(settings, true);
 			}
 		}
 		Ok(raw)

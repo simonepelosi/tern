@@ -14,7 +14,7 @@ use crate::{
 
 /// The known dimensions computed for an item for one grid area size.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct KnownDimensionsCacheEntry {
+pub struct KnownDimensionsCacheEntry {
 	/// The grid area size they were computed for.
 	grid_area_size:   Size<Option<f32>>,
 	/// The known dimensions.
@@ -24,7 +24,7 @@ pub(super) struct KnownDimensionsCacheEntry {
 /// An in-flow child of the grid container.
 #[derive(Debug)]
 #[expect(clippy::struct_excessive_bools, reason = "independent per-axis track facts")]
-pub(super) struct GridItem {
+pub struct GridItem {
 	/// The child.
 	pub node: NodeId,
 

@@ -43,8 +43,6 @@ const decoder = new TextDecoder();
 interface Collecting {
    parts: Uint8Array[];
    size: number;
-   /** The last byte seen of a TSP message was an ESC that may start ST. */
-   esc: boolean;
    /** An OSC 5522 clipboard packet rather than a TSP message. */
    clipboard: boolean;
 }
@@ -211,13 +209,13 @@ export class InputParser {
                break;
             case 'tsp':
                pass(esc);
-               this.#message = { parts: [], size: 0, esc: false, clipboard: false };
+               this.#message = { parts: [], size: 0, clipboard: false };
                i = found.start;
                keys = i;
                break;
             case 'clipboard':
                pass(esc);
-               this.#message = { parts: [], size: 0, esc: false, clipboard: true };
+               this.#message = { parts: [], size: 0, clipboard: true };
                i = found.start;
                keys = i;
                break;
@@ -273,42 +271,34 @@ export class InputParser {
       return j;
    }
 
-   /** Collects TSP message bytes from `i`; returns where scanning resumes. */
+   /**
+    * Collects TSP message bytes from `i` up to BEL, ST or the key that breaks
+    * it off; returns where scanning resumes. A trailing ESC is held until the
+    * next byte decides it.
+    */
    #collect(bytes: Uint8Array, i: number, out: InputItem[]): number {
-      const msg = this.#message;
-      if (!msg) return i;
-      if (msg.esc) {
-         msg.esc = false;
-         if (bytes[i] === 0x5c) {
-            this.#finish(out);
-            return i + 1;
-         }
-         this.#message = null;
-         return i;
-      }
-      let start = i;
+      if (!this.#message) return i;
       for (let j = i; j < bytes.length; j++) {
          const b = bytes[j];
          if (b !== BEL && b !== ESC) continue;
-         if (b === ESC && bytes[j + 1] !== undefined && bytes[j + 1] !== 0x5c) {
-            this.#append(bytes.subarray(start, j));
-            this.#message = null;
-            return j;
-         }
-         this.#append(bytes.subarray(start, j));
+         this.#append(bytes.subarray(i, j));
          if (b === BEL) {
             this.#finish(out);
             return j + 1;
          }
          const after = bytes[j + 1];
          if (after === undefined) {
-            msg.esc = true;
+            this.#held = bytes.slice(j);
             return j + 1;
+         }
+         if (after !== 0x5c) {
+            this.#message = null;
+            return j;
          }
          this.#finish(out);
          return j + 2;
       }
-      this.#append(bytes.subarray(start));
+      this.#append(bytes.subarray(i));
       return bytes.length;
    }
 

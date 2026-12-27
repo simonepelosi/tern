@@ -679,6 +679,7 @@ pub fn svg_ink(face: &mut Face, font: &FontInstance, px: f32, glyph: u16) -> Opt
 	let Some(bounds) = source.bounds(to_font) else {
 		return Some(SvgInk::default());
 	};
+	let _ = Rect::from_xywh(bounds.x, bounds.y, bounds.w, bounds.h).and_then(canvas)?;
 	let to_px = to_font * Affine2::from_scale(source.doc.scale);
 	Some(match source.node {
 		None => SvgInk::of_group(&source.doc.tree.root, to_px, bounds),
@@ -989,16 +990,16 @@ fn downsample(image: &Pixmap, factor: u32) -> Option<Pixmap> {
 	let (w, h) = (image.width().div_ceil(factor), image.height().div_ceil(factor));
 	let mut out = Pixmap::new(w, h)?;
 	let (src, stride) = (image.data(), image.width() as usize * 4);
-	let area = factor * factor;
+	let area = u64::from(factor) * u64::from(factor);
 	for (i, pixel) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
 		let (ox, oy) = ((i as u32 % w) * factor, (i as u32 / w) * factor);
-		let mut sum = [0u32; 4];
-		for y in oy..(oy + factor).min(image.height()) {
+		let mut sum = [0u64; 4];
+		for y in oy..oy.saturating_add(factor).min(image.height()) {
 			let row = &src[y as usize * stride..][..stride];
-			for x in ox..(ox + factor).min(image.width()) {
+			for x in ox..ox.saturating_add(factor).min(image.width()) {
 				let p = &row[x as usize * 4..][..4];
 				for (total, &channel) in sum.iter_mut().zip(p) {
-					*total += u32::from(channel);
+					*total += u64::from(channel);
 				}
 			}
 		}
@@ -1416,6 +1417,34 @@ const fn blend(mode: CompositeMode) -> BlendMode {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn subpixel_strike_keeps_the_whole_filter_footprint() {
+		let strike = BitmapGlyph {
+			data:             BitmapData::Bgra(&[0, 0, 255, 255]),
+			bearing_x:        0.0,
+			bearing_y:        0.0,
+			inner_bearing_x:  1.0,
+			inner_bearing_y:  0.0,
+			ppem_x:           128.0,
+			ppem_y:           128.0,
+			width:            1,
+			height:           1,
+			advance:          None,
+			placement_origin: Origin::TopLeft,
+		};
+		// One opaque pixel in a 65,536² box rounds to transparent.
+		let px = 128.0 / 65_536.0;
+		let tiny = bitmap(&strike, px / 128.0, px, 0.0, 0.0).unwrap();
+		assert_eq!([tiny.width, tiny.height], [0, 0]);
+
+		// At half scale the box spans x = 0.5..1.5. Shift it onto one
+		// device pixel to read its quarter coverage without interpolation.
+		let bounds = bitmap_bounds(&strike, 0.5, 64.0, 0.0, 0.0).unwrap();
+		assert_eq!(bounds.size, [2, 1]);
+		let aligned = bitmap(&strike, 0.5, 64.0, 0.0, 0.5).unwrap();
+		assert_eq!(aligned.data, [64, 0, 0, 64]);
+	}
 
 	#[test]
 	fn png_strike_extent_does_not_depend_on_decoding_or_alpha_crop() {

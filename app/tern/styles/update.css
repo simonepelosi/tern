@@ -162,6 +162,7 @@
 @scope (.tn-up-line, .pf-ctl) {
 	:scope.tn-up-line .tn-up-say {
 		min-width: 0;
+		overflow-wrap: anywhere;
 		user-select: text;
 	}
 

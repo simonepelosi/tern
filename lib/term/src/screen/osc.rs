@@ -630,7 +630,9 @@ impl Screen {
 				}
 				self.elide_started();
 				self.lens_open(&cmdline, expanded.as_deref());
-				self.events.push(Event::CommandStarted { cmdline });
+				self
+					.events
+					.push(Event::CommandStarted { cmdline, cwd: self.shell.cwd.clone() });
 			},
 			b'D' => {
 				self.shell.prompt_input = None;
@@ -1421,11 +1423,13 @@ mod tests {
 		assert_eq!(screen.prompt_mark(0), Prompt::Output);
 		assert_eq!(screen.take_events(), vec![Event::CommandStarted {
 			cmdline: "ls -la".to_owned(),
+			cwd:     None,
 		}]);
 		// Quotes are resolved too.
 		osc(&mut screen, "\x1b]133;C;cmdline=echo\\ \\\"hi\\ there\\\"\x07");
 		assert_eq!(screen.take_events(), vec![Event::CommandStarted {
 			cmdline: "echo \"hi there\"".to_owned(),
+			cwd:     None,
 		}]);
 		// D ends it with the reported status.
 		osc(&mut screen, "\x1b]133;D;42\x07");
@@ -1440,6 +1444,7 @@ mod tests {
 		osc(&mut screen, "\x1b]133;C;cmdline_url=%2Fbin%2Fsh\x07");
 		assert_eq!(screen.take_events(), vec![Event::CommandStarted {
 			cmdline: "/bin/sh".to_owned(),
+			cwd:     None,
 		}]);
 		// A following A ends the running command with status 0.
 		osc(&mut screen, "\x1b]133;A\x07");

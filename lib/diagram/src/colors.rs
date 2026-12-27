@@ -95,6 +95,14 @@ impl Inks {
 	}
 }
 
+impl Theme {
+	/// Composites a host's paper color over this theme's opaque paper.
+	#[must_use]
+	pub fn with_paper(self, paper: Rgba8) -> Self {
+		Self { paper: over(paper, self.paper), ..self }
+	}
+}
+
 /// `color` composited over opaque `ground`.
 fn over(color: Rgba8, ground: Rgb8) -> Rgb8 {
 	mix(ground, color.rgb(), f32::from(color.a()) / 255.0)

@@ -2489,6 +2489,71 @@ exit
 		let _ = fs::remove_dir_all(&integration);
 	}
 
+	/// Asserts the native prompt started. Only `native-prompt.bash` writes
+	/// this, so it proves the integration found the script beside it.
+	fn assert_native_prompt(output: &str) {
+		assert!(output.contains("\x1b_npp;s;"), "the native prompt did not start:\n{output:?}");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn bash_finds_the_native_prompt_beside_a_path_with_a_backslash() {
+		// A Unix directory name may hold a literal `\`, even alongside spaces.
+		if !Path::new("/bin/bash").exists() {
+			return;
+		}
+		let integration = scratch("bash-cache\\dir with spaces");
+		install(&integration).expect("install");
+		let home = home("bash-backslash-home", ".bashrc");
+		let output =
+			run_shell("/bin/bash", &[], &home, &home, &integration, "exit\n", "native-prompt=rainbow");
+		assert_native_prompt(&output);
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn bash_finds_the_native_prompt_beside_a_windows_env_path() {
+		// Tern passes `ENV` as the Windows spelling
+		// (`C:\Users\me\bash\kitty.bash`), where `%/*` finds no `/`.
+		let Some(bash) = git_bash() else {
+			return;
+		};
+		let integration = scratch("bash-windows-path with spaces");
+		install(&integration).expect("install");
+		let home = home("bash-windows-path-home", ".bashrc");
+		let mut env = base_env(&home);
+		env.set(FLAGS, "native-prompt=rainbow");
+		let mut args = vec!["--noprofile".to_owned(), "-il".to_owned()];
+		assert!(inject(&bash, &mut args, &mut env, &integration));
+		// Run the final prompt hook after login startup, routing its bytes to
+		// stdout instead of /dev/tty: the system ConPTY can swallow APCs.
+		let probe = r#"_ksi_emit() { builtin printf '%s' "$1"; }; _ksi_arm"#;
+		let output = std::process::Command::new(bash)
+			.args(args)
+			.args(["-c", probe])
+			.env_clear()
+			.envs(env.entries().iter().map(|(name, value)| (name, value)))
+			.current_dir(&home)
+			.output()
+			.expect("run Git Bash");
+		assert_native_prompt(&String::from_utf8_lossy(&output.stdout));
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+	}
+
+	/// Git for Windows' bash, which is what a Windows pane runs.
+	#[cfg(windows)]
+	fn git_bash() -> Option<String> {
+		let root = std::env::var_os("ProgramFiles")?;
+		["Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe"]
+			.into_iter()
+			.map(|relative| Path::new(&root).join(relative))
+			.find(|path| path.is_file())
+			.map(|path| path.to_string_lossy().into_owned())
+	}
+
 	#[test]
 	fn bash_reports_its_prompts_and_commands() {
 		if !Path::new("/bin/bash").exists() {
@@ -3159,6 +3224,13 @@ exit
 		assert!(!output.contains("\x1b]133;C\x1b\\"), "{output:?}");
 		// An empty line ran nothing, so nothing ended (and `exit` never does).
 		assert_eq!(output.matches("\x1b]133;D").count(), 1, "{output:?}");
+		// nu's cursor key reset would end a command's native view: it comes once
+		// the command has finished, before the next prompt.
+		let (_, ran) = output.split_once("\x1b]133;C;").expect("a command");
+		let (ran, after) = ran.split_once("\x1b]133;D;").expect("its end");
+		let (after, _) = after.split_once("\x1b]133;A").expect("the next prompt");
+		assert!(!ran.contains("\x1b[?1l"), "reset cursor keys in a command:\n{output:?}");
+		assert!(after.contains("\x1b[?1l"), "never reset cursor keys:\n{output:?}");
 		let _ = fs::remove_dir_all(&home);
 		let _ = fs::remove_dir_all(&cwd);
 		let _ = fs::remove_dir_all(&integration);

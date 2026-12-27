@@ -14,6 +14,7 @@ use super::{
 	Charset, Cursor, CursorShape, Modes, Saved, Screen,
 	links::HyperlinkPool,
 	pack::{Corrupt, Reader},
+	snapshot::grid_size,
 };
 use crate::{
 	Config,
@@ -34,17 +35,10 @@ pub(super) fn screen_v5(bytes: &[u8], config: Config) -> Result<Screen, Corrupt>
 	if r.take(4)? != SCREEN_MAGIC {
 		return Err(Corrupt);
 	}
-	let cols = r.size()?;
-	let rows = r.size()?;
-	let (Ok(c), Ok(rw)) = (u16::try_from(cols), u16::try_from(rows)) else {
-		return Err(Corrupt);
-	};
-	if cols == 0 || rows == 0 {
-		return Err(Corrupt);
-	}
-	let mut s = Screen::with_config(c, rw, config);
+	let (cols, rows) = grid_size(r.size()?, r.size()?)?;
+	let grid = read_lines(&mut r, rows, cols)?;
+	let mut s = Screen::with_grid(grid, cols, config);
 	s.scroll.blocks = true;
-	s.grid = read_lines(&mut r, rows, cols)?;
 	if r.bool()? {
 		s.scroll.main_stash = Some(read_lines(&mut r, rows, cols)?);
 		s.gfx.alt_active = true;

@@ -44,7 +44,11 @@
 //! - After a dropped link, [`Request::Resume`] asks for the changes since the
 //!   version the window last saw ([`Reply::Edited`]s, then [`Reply::Resumed`]);
 //!   a hub that no longer holds that history answers as it answers an open,
-//!   with a new replica.
+//!   with a new replica. A window that held text of a note the lost buffer had
+//!   not written gives it back with [`Request::Recover`].
+//! - The window that renamed or moved a file or folder says so with
+//!   [`Request::Moved`]: the hub's buffers follow, each window showing one gets
+//!   its [`Reply::Meta`] with the new path, then the asker [`Reply::Moved`].
 //!
 //! - Once a file is loaded the hub reads its stored versions in its git
 //!   checkout and sends [`Reply::Git`] (`None` outside one), then again
@@ -338,6 +342,34 @@ pub enum Request {
 		/// The hub version the window last saw.
 		version: u64,
 	},
+	/// Give note `handle` back the text a window held when another buffer of
+	/// the note went away before writing it (its hub was replaced):
+	/// [`Reply::Resumed`] with `id` once the buffer holds what it lacked of
+	/// it, or [`Reply::Failed`] when the buffer has another text neither is
+	/// known to be newer than: the window keeps its own. Sent to hubs from
+	/// [`RECOVER_LEVEL`] on.
+	///
+	/// [`RECOVER_LEVEL`]: crate::daemon::wire::RECOVER_LEVEL
+	Recover {
+		/// The window's id for the answer.
+		id:      u64,
+		/// The note, as the window has it open now.
+		handle:  u64,
+		/// The disk state the window's text grew from (`None`: it was in
+		/// conflict with the disk). The very file, not its content: a text
+		/// typed and undone since leaves the same content.
+		base:    Option<Disk>,
+		/// The handle the window had in the lost buffer.
+		was:     u64,
+		/// The replica id the window had in it.
+		replica: u64,
+		/// The last version of it the window saw.
+		version: u64,
+		/// The text holds changes the lost buffer never acknowledged.
+		pending: bool,
+		/// The window's whole text.
+		text:    Rope,
+	},
 	/// Bytes `offset..offset + len` of `path` (clamped to the file), as
 	/// [`Reply::Bytes`] pieces of at most [`CHUNK`].
 	Bytes {
@@ -417,6 +449,27 @@ pub enum Request {
 	DeleteNote {
 		/// The note's path.
 		path: String,
+	},
+	/// A file or folder was renamed or moved from `from` to `to`: the buffers
+	/// of the files there follow, in every window, then [`Reply::Moved`] with
+	/// `id`, or [`Reply::Failed`] when they did but a save of a file closed
+	/// since could not be brought to the new path. Sent again after a
+	/// dropped link until answered; a hub takes each `key` once, and one
+	/// undone since moves nothing. Sent to hubs from [`MOVED_LEVEL`] on.
+	///
+	/// [`MOVED_LEVEL`]: crate::daemon::wire::MOVED_LEVEL
+	Moved {
+		/// The window's id for the answer.
+		id:    u64,
+		/// The rename, by a number of its own among all windows'.
+		key:   u64,
+		/// Told as it was made, not after a dropped link: what is at the old
+		/// path now can only have come since.
+		fresh: bool,
+		/// The old path, absolute.
+		from:  String,
+		/// The new path, absolute.
+		to:    String,
 	},
 	/// Stage one hunk of `handle`'s text into its repository's index:
 	/// `hunk` is the unified-diff hunk against the index (`@@ … @@` and its
@@ -652,7 +705,7 @@ pub enum Reply {
 	},
 	/// The changes since the version [`Request::Resume`] `id` named came:
 	/// the window is in sync at `version` and re-sends what it has not had
-	/// acknowledged.
+	/// acknowledged. Or the hub took the text of [`Request::Recover`] `id`.
 	Resumed {
 		/// The request.
 		id:      u64,
@@ -660,6 +713,11 @@ pub enum Reply {
 		handle:  u64,
 		/// The buffer's version.
 		version: u64,
+	},
+	/// The buffers follow what [`Request::Moved`] `id` renamed.
+	Moved {
+		/// The request.
+		id: u64,
 	},
 	/// `handle`'s stored versions in its repository (first read, or the
 	/// index or `HEAD` changed them); `None`: it is in no repository, is
@@ -768,6 +826,18 @@ impl From<&Request> for pb::Request {
 				replica: *replica,
 				version: *version,
 			}),
+			Request::Recover { id, handle, base, was, replica, version, pending, text } => {
+				Kind::Recover(w::Recover {
+					id:      *id,
+					handle:  *handle,
+					base:    base.map(pb::Disk::from),
+					was:     *was,
+					replica: *replica,
+					version: *version,
+					pending: *pending,
+					text:    Bytes::from(text.to_string()),
+				})
+			},
 			Request::Bytes { id, path, offset, len } => Kind::Bytes(w::Bytes {
 				id:     *id,
 				path:   path.clone(),
@@ -797,6 +867,13 @@ impl From<&Request> for pb::Request {
 			Request::Close { handle } => Kind::Close(w::Close { handle: *handle }),
 			Request::Stat { id, path } => Kind::Stat(w::Stat { id: *id, path: path.clone() }),
 			Request::DeleteNote { path } => Kind::DeleteNote(w::DeleteNote { path: path.clone() }),
+			Request::Moved { id, key, fresh, from, to } => Kind::Moved(w::Moved {
+				id:    *id,
+				from:  from.clone(),
+				to:    to.clone(),
+				key:   *key,
+				fresh: *fresh,
+			}),
 			Request::Stage { handle, hunk } => {
 				Kind::Stage(w::Stage { handle: *handle, hunk: hunk.clone() })
 			},
@@ -871,6 +948,16 @@ impl TryFrom<pb::Request> for Request {
 				replica: m.replica,
 				version: m.version,
 			},
+			Kind::Recover(m) => Self::Recover {
+				id:      m.id,
+				handle:  m.handle,
+				base:    m.base.map(Disk::from),
+				was:     m.was,
+				replica: m.replica,
+				version: m.version,
+				pending: m.pending,
+				text:    Rope::from(std::str::from_utf8(&m.text).map_err(|_| DecodeError::Malformed)?),
+			},
 			Kind::Bytes(m) => {
 				Self::Bytes { id: m.id, path: m.path, offset: m.offset, len: m.len }
 			},
@@ -893,6 +980,9 @@ impl TryFrom<pb::Request> for Request {
 			Kind::Close(m) => Self::Close { handle: m.handle },
 			Kind::Stat(m) => Self::Stat { id: m.id, path: m.path },
 			Kind::DeleteNote(m) => Self::DeleteNote { path: m.path },
+			Kind::Moved(m) => {
+				Self::Moved { id: m.id, key: m.key, fresh: m.fresh, from: m.from, to: m.to }
+			},
 			Kind::Stage(m) => Self::Stage { handle: m.handle, hunk: m.hunk },
 			Kind::Watch(m) => Self::Watch { id: m.id, path: m.path },
 			Kind::Unwatch(m) => Self::Unwatch { id: m.id },
@@ -1016,6 +1106,7 @@ impl From<&Reply> for pb::Reply {
 			Reply::Resumed { id, handle, version } => {
 				Kind::Resumed(w::Resumed { id: *id, handle: *handle, version: *version })
 			},
+			Reply::Moved { id } => Kind::Moved(w::Moved { id: *id }),
 			Reply::Git { handle, bases, staged } => {
 				let (staged, why) = match staged {
 					None => (w::Staged::None, String::new()),
@@ -1159,6 +1250,7 @@ impl TryFrom<pb::Reply> for Reply {
 				error: Error::try_from(m.error.ok_or(DecodeError::Malformed)?)?,
 			},
 			Kind::Resumed(m) => Self::Resumed { id: m.id, handle: m.handle, version: m.version },
+			Kind::Moved(m) => Self::Moved { id: m.id },
 			Kind::Git(m) => Self::Git {
 				handle: m.handle,
 				bases:  m.bases.map(GitBases::from),
@@ -1696,6 +1788,26 @@ mod tests {
 				replica: 4,
 				version: 5,
 			},
+			Request::Recover {
+				id:      26,
+				handle:  27,
+				base:    Some(Disk { mtime: -5, size: 7, inode: 9, hash: 28 }),
+				was:     29,
+				replica: 30,
+				version: 31,
+				pending: true,
+				text:    Rope::from("held ✓\n"),
+			},
+			Request::Recover {
+				id:      26,
+				handle:  27,
+				base:    None,
+				was:     29,
+				replica: 30,
+				version: 31,
+				pending: false,
+				text:    Rope::new(),
+			},
 			Request::Bytes { id: 6, path: String::from("/b"), offset: 7, len: 8 },
 			Request::Thumbnail { id: 25, path: String::from("~/movie.mp4") },
 			Request::Edit { handle: 9, base: 10, seq: 11, changes: change(20, 3..7, "✓ new") },
@@ -1718,6 +1830,13 @@ mod tests {
 			Request::Close { handle: 17 },
 			Request::Stat { id: 18, path: String::from("/d") },
 			Request::DeleteNote { path: String::from("note:0123abcd") },
+			Request::Moved {
+				id:    32,
+				key:   u64::MAX,
+				fresh: true,
+				from:  String::from("/old"),
+				to:    String::from("/new"),
+			},
 			Request::Stage { handle: 19, hunk: String::from("@@ -1,1 +1,1 @@\n-a\n+b\n") },
 			Request::Watch { id: 20, path: String::from("/f.pdf") },
 			Request::Unwatch { id: 20 },
@@ -1860,6 +1979,7 @@ mod tests {
 			Reply::Failed { id: 23, error: Error::TooLarge(25) },
 			Reply::Resumed { id: 26, handle: 27, version: 28 },
 			Reply::Git { handle: 29, bases: None, staged: None },
+			Reply::Moved { id: 32 },
 			Reply::Git {
 				handle: 30,
 				bases:  Some(GitBases {

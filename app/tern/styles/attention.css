@@ -75,7 +75,8 @@
 		#tn-ph-top.lk-on {
 			/* room for "reconnecting · 59s" under a short title */
 			.ph-head {
-				min-width: 136px;
+				/* the rest is Back's glyph and the bar's three tools */
+				min-width: min(136px, calc(100% - 190px));
 			}
 			.ph-head .ph-sub,
 			.ph-head.quiet .ph-sub {

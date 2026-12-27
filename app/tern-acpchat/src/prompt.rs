@@ -39,6 +39,19 @@ pub struct Prompt {
 }
 
 impl Prompt {
+	/// The bytes of text in its blocks, embedded files included.
+	pub fn text_len(&self) -> usize {
+		let text = |block: &ContentBlock| match block {
+			ContentBlock::Text(text) => text.text.len(),
+			ContentBlock::Resource(file) => match &file.resource {
+				EmbeddedResourceResource::TextResourceContents(file) => file.text.len(),
+				_ => 0,
+			},
+			_ => 0,
+		};
+		self.blocks.iter().map(text).sum()
+	}
+
 	fn media(
 		&mut self,
 		path: &Path,
@@ -495,6 +508,7 @@ mod tests {
 			(contents.uri.as_str(), contents.text.as_str(), contents.mime_type.as_deref()),
 			(url("src/lib.rs").as_str(), "pub fn f() {}\n", Some("text/x-rust"))
 		);
+		assert_eq!(prompt.text_len(), text.len() + contents.text.len());
 		let links: Vec<_> = prompt.blocks[2..]
 			.iter()
 			.map(|block| match block {

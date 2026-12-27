@@ -201,8 +201,8 @@
 
 		/* ---------- the pill's `+`: a bare glyph, not the end's primary */
 		.ed.touch .ed-ph-end > button.ed-tb-add {
-			width: 40px;
-			height: 40px;
+			width: var(--ed-pill-ic);
+			height: var(--ed-pill-ic);
 			margin-right: 0;
 			padding: 0;
 			justify-content: center;

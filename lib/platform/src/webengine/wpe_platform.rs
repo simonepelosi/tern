@@ -8,8 +8,9 @@
 //! released once the presenter is done with it. Input goes in as
 //! `WPEEvent`s, in CSS px. Each view sits in a toplevel of WPE's headless
 //! platform, which only keeps state (size, scale, active), so WebKit sees
-//! it in a window; the clipboard WebKit pastes from is the display's
-//! ([`Platform::stage_paste`]).
+//! it in a window; the display's clipboard (`StencilWPEClipboard`) both
+//! receives staged pastes ([`Platform::stage_paste`]) and mirrors local
+//! WebKit writes to the host clipboard ([`Platform::set_clipboard_write`]).
 
 use std::{
 	cell::{Cell, RefCell},
@@ -34,7 +35,7 @@ use super::{
 #[cfg(target_os = "linux")]
 use crate::linux::web::egl;
 use crate::{
-	PointerButton,
+	ClipboardData, PointerButton,
 	dl::{Library, api},
 };
 
@@ -57,6 +58,7 @@ api! {
 		fn g_object_weak_ref(*mut c_void, WeakNotify, *mut c_void);
 		fn g_object_weak_unref(*mut c_void, WeakNotify, *mut c_void);
 		fn g_bytes_get_data(*mut c_void, *mut usize) -> *const c_void;
+		fn wpe_clipboard_get_type() -> usize;
 		fn wpe_display_get_type() -> usize;
 		fn wpe_view_get_type() -> usize;
 		fn wpe_toplevel_headless_get_type() -> usize;
@@ -68,6 +70,8 @@ api! {
 		fn wpe_clipboard_content_new() -> *mut c_void;
 		fn wpe_clipboard_content_set_text(*mut c_void, *const c_char);
 		fn wpe_clipboard_content_set_bytes(*mut c_void, *const c_char, *mut c_void);
+		fn wpe_clipboard_content_get_text(*mut c_void) -> *const c_char;
+		fn wpe_clipboard_content_get_bytes(*mut c_void, *const c_char) -> *mut c_void;
 		fn wpe_clipboard_content_unref(*mut c_void);
 		fn wpe_drm_device_new(*const c_char, *const c_char) -> *mut c_void;
 		fn wpe_view_get_toplevel(*mut c_void) -> *mut c_void;
@@ -180,7 +184,7 @@ struct DisplayClass {
 	/// `get_keymap`.
 	get_keymap: *mut c_void,
 	/// `get_clipboard`.
-	get_clipboard: *mut c_void,
+	get_clipboard: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
 	/// `get_preferred_buffer_formats`.
 	get_preferred_buffer_formats: *mut c_void,
 	/// `get_n_screens`.
@@ -199,6 +203,23 @@ struct DisplayClass {
 	create_gamepad_manager: *mut c_void,
 	/// Padding.
 	padding: [*mut c_void; 32],
+}
+
+/// `WPEClipboardClass::changed`.
+type ClipboardChanged = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut c_void);
+
+/// `WPEClipboardClass` (WPE Platform 2.54).
+#[repr(C)]
+#[allow(dead_code, reason = "GLib makes class structures; the host only writes into them")]
+struct ClipboardClass {
+	/// `GObjectClass`.
+	parent:  ObjectClass,
+	/// `read`.
+	read:    *mut c_void,
+	/// `changed`.
+	changed: Option<ClipboardChanged>,
+	/// Padding.
+	padding: [*mut c_void; 8],
 }
 
 /// `WPEScreenClass` (WPE Platform 2.54).
@@ -292,36 +313,72 @@ const STATE_KEY: &CStr = c"stencil-wpe-page";
 /// What the classes' functions reach, set once before the display is made.
 struct Shared {
 	/// WPE Platform.
-	api:           Api,
+	api:            Api,
 	/// `g_object_new`.
-	new:           ObjectNew,
+	new:            ObjectNew,
 	/// The host's view type.
-	view_type:     usize,
+	view_type:      usize,
 	/// `WPEToplevelHeadless`.
-	toplevel_type: usize,
+	toplevel_type:  usize,
+	/// The host's clipboard type (`StencilWPEClipboard`).
+	clipboard_type: usize,
 	/// `WPEBufferDMABuf`'s functions and type; `None` in a build without
 	/// GPU buffers (Windows).
-	dmabuf:        Option<(DmabufApi, usize)>,
+	dmabuf:         Option<(DmabufApi, usize)>,
 	/// `WPEBufferSHM`.
-	shm_type:      usize,
+	shm_type:       usize,
 	/// GPU buffers: the host's `EGLDisplay` and the `WPEDRMDevice` behind it
 	/// (kept for the process), as addresses; `None`: shared memory only.
-	gpu:           Option<(usize, usize)>,
+	gpu:            Option<(usize, usize)>,
 	/// The host's screen; `None`: pages run on the engine's own timer.
 	#[cfg(not(target_os = "linux"))]
-	screen:        Option<Screen>,
+	screen:         Option<Screen>,
 	/// `WPEBufferIOSurface`'s functions and type; `None` in a build that
 	/// sends shared memory only.
 	#[cfg(target_os = "macos")]
-	iosurface:     Option<(SurfaceApi, usize)>,
+	iosurface:      Option<(SurfaceApi, usize)>,
 	/// Presenting into the host's windows; `None` in a build that sends
 	/// shared memory only.
 	#[cfg(windows)]
-	window:        Option<WindowApi>,
+	window:         Option<WindowApi>,
 }
 
 /// The process's WPE Platform types and functions.
 static SHARED: OnceLock<Shared> = OnceLock::new();
+
+/// The parent `WPEClipboardClass::changed` handler, chained to before mirroring
+/// writes.
+static PARENT_CLIPBOARD_CHANGED: OnceLock<ClipboardChanged> = OnceLock::new();
+
+/// The singleton `StencilWPEClipboard` created for the primary display, as an
+/// address.
+static CLIPBOARD: OnceLock<usize> = OnceLock::new();
+
+/// Callback receiving local WPE clipboard writes on the main thread.
+type ClipboardWrite = Box<dyn Fn(&ClipboardData)>;
+
+thread_local! {
+	/// Host clipboard sink receiving local WebKit writes.
+	static CLIPBOARD_WRITE: RefCell<Option<ClipboardWrite>> = const { RefCell::new(None) };
+	/// Whether [`Platform::stage_paste`] is writing to the WPE clipboard.
+	static STAGING_PASTE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Restores [`STAGING_PASTE`] on drop so staged pastes never mirror back.
+struct StagingGuard(bool);
+
+impl StagingGuard {
+	/// Marks the current scope as staging a host paste onto WPE's clipboard.
+	fn enter() -> Self {
+		Self(STAGING_PASTE.with(|flag| flag.replace(true)))
+	}
+}
+
+impl Drop for StagingGuard {
+	fn drop(&mut self) {
+		STAGING_PASTE.with(|flag| flag.set(self.0));
+	}
+}
 
 /// WPE Platform, set up: the host's display.
 pub struct Platform {
@@ -380,10 +437,11 @@ impl Platform {
 			tracing::warn!("WPE WebKit has no EGL device on the host's display, frames use shm");
 		}
 		// SAFETY: type getters.
-		let (display_parent, view_parent, toplevel_type, shm_type) = unsafe {
+		let (display_parent, view_parent, clipboard_parent, toplevel_type, shm_type) = unsafe {
 			(
 				(api.wpe_display_get_type)(),
 				(api.wpe_view_get_type)(),
+				(api.wpe_clipboard_get_type)(),
 				(api.wpe_toplevel_headless_get_type)(),
 				(api.wpe_buffer_shm_get_type)(),
 			)
@@ -395,6 +453,12 @@ impl Platform {
 		});
 		let view_type =
 			glib.register(view_parent, c"StencilWPEView", size_of::<ViewClass>(), view_class_init)?;
+		let clipboard_type = glib.register(
+			clipboard_parent,
+			c"StencilWPEClipboard",
+			size_of::<ClipboardClass>(),
+			clipboard_class_init,
+		)?;
 		let display_type = glib.register(
 			display_parent,
 			c"StencilWPEDisplay",
@@ -407,6 +471,7 @@ impl Platform {
 				new,
 				view_type,
 				toplevel_type,
+				clipboard_type,
 				dmabuf,
 				shm_type,
 				gpu,
@@ -452,6 +517,7 @@ impl Platform {
 	/// Puts `text` (and `html`) on the display's clipboard, which WebKit's
 	/// `Paste` reads.
 	pub fn stage_paste(&self, glib: &Glib, text: &str, html: Option<&str>) {
+		let _guard = StagingGuard::enter();
 		let api = &self.shared.api;
 		let text = glib::c_string(text);
 		// SAFETY: a live display, whose clipboard lives with it; the content
@@ -467,6 +533,16 @@ impl Platform {
 			(api.wpe_clipboard_set_content)((api.wpe_display_get_clipboard)(self.display), content);
 			(api.wpe_clipboard_content_unref)(content);
 		}
+	}
+
+	/// Installs the host callback that receives local WebKit clipboard writes.
+	pub fn set_clipboard_write(write: impl Fn(&ClipboardData) + 'static) {
+		CLIPBOARD_WRITE.with(|slot| *slot.borrow_mut() = Some(Box::new(write)));
+	}
+
+	/// Whether a host clipboard-write sink is currently installed.
+	pub fn has_clipboard_write() -> bool {
+		CLIPBOARD_WRITE.with(|slot| slot.borrow().is_some())
 	}
 
 	/// The surface of `web_view` (made on [`display`](Self::display)): its
@@ -617,8 +693,9 @@ unsafe extern "C" fn display_screen(_: *mut c_void, index: c_uint) -> *mut c_voi
 }
 
 /// Fills the display class in: connecting succeeds at once, views are the
-/// host's, toplevels headless; with GPU buffers, the host's EGL display and
-/// its device; with a clock, the host's screen.
+/// host's, toplevels headless, the clipboard bridges to the host's; with GPU
+/// buffers, the host's EGL display and its device; with a clock, the host's
+/// screen.
 unsafe extern "C" fn display_class_init(class: *mut c_void, _: *mut c_void) {
 	let gpu = SHARED.get().is_some_and(|shared| shared.gpu.is_some());
 	let class = class.cast::<DisplayClass>();
@@ -628,6 +705,7 @@ unsafe extern "C" fn display_class_init(class: *mut c_void, _: *mut c_void) {
 		(*class).connect = Some(display_connect);
 		(*class).create_view = Some(display_create_view);
 		(*class).create_toplevel = Some(display_create_toplevel);
+		(*class).get_clipboard = Some(display_get_clipboard);
 		if gpu {
 			(*class).get_egl_display = Some(display_egl);
 			(*class).get_drm_device = Some(display_drm_device);
@@ -644,6 +722,220 @@ unsafe extern "C" fn display_class_init(class: *mut c_void, _: *mut c_void) {
 unsafe extern "C" fn view_class_init(class: *mut c_void, _: *mut c_void) {
 	// SAFETY: as above, for `ViewClass`.
 	unsafe { (*class.cast::<ViewClass>()).render_buffer = Some(view_render_buffer) };
+}
+
+/// Fills the clipboard class in: saves the parent `changed` handler and
+/// intercepts local clipboard writes so they can reach the host clipboard.
+unsafe extern "C" fn clipboard_class_init(class: *mut c_void, _: *mut c_void) {
+	let class = class.cast::<ClipboardClass>();
+	// SAFETY: the class structure GLib made at the parent's size, which
+	// `register` checked covers `ClipboardClass`.
+	unsafe {
+		if let Some(parent) = (*class).changed {
+			let _ = PARENT_CLIPBOARD_CHANGED.set(parent);
+		}
+		(*class).changed = Some(clipboard_changed);
+	}
+}
+
+/// Returns the display's singleton `StencilWPEClipboard` (borrowed;
+/// `wpe_display_get_clipboard` sinks/refs the returned pointer).
+unsafe extern "C" fn display_get_clipboard(display: *mut c_void) -> *mut c_void {
+	if let Some(&cached) = CLIPBOARD.get() {
+		return cached as *mut c_void;
+	}
+	let Some(shared) = SHARED.get() else {
+		return std::ptr::null_mut();
+	};
+	// SAFETY: the clipboard type registered in `Platform::load` with its
+	// `display` construct property, NUL-terminated.
+	let clipboard = unsafe {
+		(shared.new)(shared.clipboard_type, c"display".as_ptr(), display, std::ptr::null::<c_char>())
+	};
+	if clipboard.is_null() {
+		return std::ptr::null_mut();
+	}
+	let _ = CLIPBOARD.set(clipboard.addr());
+	clipboard
+}
+
+/// Forwards local WebKit clipboard writes to the installed host sink after
+/// chaining up to `WPEClipboard`'s own `changed` handler.
+unsafe extern "C" fn clipboard_changed(
+	clipboard: *mut c_void,
+	formats: *mut c_void,
+	is_local: c_int,
+	content: *mut c_void,
+) {
+	if let Some(parent) = PARENT_CLIPBOARD_CHANGED.get() {
+		// SAFETY: parent vfunc invoked with the arguments WPE passed.
+		unsafe { parent(clipboard, formats, is_local, content) };
+	}
+	if content.is_null() {
+		return;
+	}
+	let Some(shared) = SHARED.get() else {
+		return;
+	};
+	dispatch_local_write(is_local != 0, || {
+		// SAFETY: `content` is non-null and borrowed for the duration of
+		// `changed`.
+		unsafe { extract_clipboard(&shared.api, content) }
+	});
+}
+
+/// Raw flavor slices read from a `WPEClipboardContent`.
+#[derive(Default)]
+struct ClipboardParts<'a> {
+	/// Text set via `wpe_clipboard_content_set_text`.
+	text:       Option<String>,
+	/// `text/plain;charset=utf-8` bytes.
+	plain_utf8: Option<&'a [u8]>,
+	/// `text/plain` bytes.
+	plain:      Option<&'a [u8]>,
+	/// `text/html` bytes.
+	html:       Option<&'a [u8]>,
+	/// `text/html;charset=utf-8` bytes.
+	html_utf8:  Option<&'a [u8]>,
+	/// Non-empty pass-through custom flavors.
+	custom:     Vec<(String, Vec<u8>)>,
+}
+
+/// Filters a `text/uri-list` payload, dropping comments, control characters,
+/// and `file:` URIs so web pages cannot expose local filesystem paths.
+fn sanitize_uri_list(bytes: &[u8]) -> Option<Vec<u8>> {
+	let text = std::str::from_utf8(bytes)
+		.ok()?
+		.trim_start_matches('\u{feff}')
+		.trim_end_matches('\0');
+	let kept: Vec<&str> = text
+		.lines()
+		.map(str::trim)
+		.filter(|line| {
+			!line.is_empty()
+				&& !line.starts_with('#')
+				&& !line
+					.chars()
+					.any(|c| c.is_control() || matches!(c, '\u{feff}' | '\u{2028}' | '\u{2029}'))
+				&& !line
+					.as_bytes()
+					.get(..5)
+					.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+		})
+		.collect();
+	if kept.is_empty() {
+		return None;
+	}
+	let mut out = kept.join("\r\n");
+	out.push_str("\r\n");
+	Some(out.into_bytes())
+}
+
+/// Builds [`ClipboardData`] from raw WPE clipboard flavors, returning `None`
+/// when no supported flavor is present (while preserving explicit empty text).
+fn clipboard_data_from_parts(parts: ClipboardParts<'_>) -> Option<ClipboardData> {
+	let utf8 = |bytes: Option<&[u8]>| {
+		bytes
+			.filter(|b| !b.is_empty())
+			.and_then(|b| std::str::from_utf8(b).ok())
+			.map(str::to_owned)
+	};
+	let text = parts
+		.text
+		.or_else(|| utf8(parts.plain_utf8))
+		.or_else(|| utf8(parts.plain));
+	let html = utf8(parts.html).or_else(|| utf8(parts.html_utf8));
+	let custom = parts
+		.custom
+		.into_iter()
+		.filter_map(|(mime, bytes)| {
+			if mime == stencil_filetype::mime::TEXT_URI_LIST {
+				sanitize_uri_list(&bytes).map(|filtered| (mime, filtered))
+			} else if bytes.is_empty() {
+				None
+			} else {
+				Some((mime, bytes))
+			}
+		})
+		.collect();
+	let data = ClipboardData { text, html, custom, ..ClipboardData::default() };
+	(!data.is_empty()).then_some(data)
+}
+
+/// Reads supported flavors from a borrowed `WPEClipboardContent`.
+///
+/// # Safety
+/// `content` must be a live `WPEClipboardContent`.
+unsafe fn extract_clipboard(api: &Api, content: *mut c_void) -> Option<ClipboardData> {
+	use stencil_filetype::mime;
+
+	// SAFETY: `wpe_clipboard_content_get_text` returns a borrowed NUL-terminated
+	// UTF-8 string or null, owned by `content`.
+	let text = unsafe {
+		let ptr = (api.wpe_clipboard_content_get_text)(content);
+		(!ptr.is_null()).then(|| CStr::from_ptr(ptr).to_string_lossy().into_owned())
+	};
+	// SAFETY: `wpe_clipboard_content_get_bytes` returns a borrowed `GBytes` or
+	// null, owned by `content`; `g_bytes_get_data` stays valid for `content`.
+	let bytes_of = |kind: &str| unsafe {
+		let name = glib::c_string(kind);
+		let bytes = (api.wpe_clipboard_content_get_bytes)(content, name.as_ptr());
+		if bytes.is_null() {
+			return None;
+		}
+		let mut len = 0usize;
+		let data = (api.g_bytes_get_data)(bytes, &mut len);
+		(!data.is_null() && len > 0).then(|| std::slice::from_raw_parts(data.cast::<u8>(), len))
+	};
+	let mut custom = Vec::new();
+	for kind in [mime::IMAGE_PNG, mime::IMAGE_SVG_XML, mime::TEXT_URI_LIST] {
+		if let Some(bytes) = bytes_of(kind) {
+			custom.push((String::from(kind), bytes.to_vec()));
+		}
+	}
+	let (plain_utf8, plain) = if text.is_some() {
+		(None, None)
+	} else {
+		let plain_utf8 = bytes_of(mime::TEXT_PLAIN_UTF8);
+		let plain = if plain_utf8.is_some_and(|b| std::str::from_utf8(b).is_ok()) {
+			None
+		} else {
+			bytes_of(mime::TEXT_PLAIN)
+		};
+		(plain_utf8, plain)
+	};
+	let html = bytes_of(mime::TEXT_HTML);
+	let html_utf8 = if html.is_some_and(|b| !b.is_empty() && std::str::from_utf8(b).is_ok()) {
+		None
+	} else {
+		bytes_of(mime::TEXT_HTML_UTF8)
+	};
+	clipboard_data_from_parts(ClipboardParts { text, plain_utf8, plain, html, html_utf8, custom })
+}
+
+/// Invokes the installed host clipboard sink for a local, non-staged write.
+fn dispatch_local_write(is_local: bool, read: impl FnOnce() -> Option<ClipboardData>) {
+	if !is_local || STAGING_PASTE.with(Cell::get) {
+		return;
+	}
+	CLIPBOARD_WRITE.with(|slot| {
+		let Ok(slot) = slot.try_borrow() else {
+			return;
+		};
+		let Some(write) = slot.as_ref() else {
+			return;
+		};
+		let Some(data) = read() else {
+			return;
+		};
+		tracing::debug!(
+			text_bytes = data.text.as_ref().map_or_default(String::len),
+			html_bytes = data.html.as_ref().map_or_default(String::len),
+			custom = data.custom.len(),
+			"WPE clipboard write mirrored to system clipboard"
+		);
+		write(&data);
+	});
 }
 
 /// The display has nothing to connect to.
@@ -1040,7 +1332,10 @@ impl Surface {
 				Input::Button { x, y, button, pressed, buttons, clicks, held } => {
 					self.buttons.set(buttons);
 					let at = crate::DVec2::new(x / scale, y / scale);
-					self.pointer.set(Some(at));
+					// A capture-loss release must not shift the next move's origin.
+					if pressed || clicks != 0 {
+						self.pointer.set(Some(at));
+					}
 					let button = match button {
 						PointerButton::Primary => 1,
 						PointerButton::Auxiliary => 2,
@@ -1187,4 +1482,183 @@ const fn modifiers(held: Held, buttons: Buttons) -> c_uint {
 		bits |= 1 << 12;
 	}
 	bits
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn write_text_and_html_and_custom_flavors_extract_into_clipboard_data() {
+		let data = clipboard_data_from_parts(ClipboardParts {
+			text: Some(String::from("hello")),
+			html: Some(b"<b>hello</b>"),
+			custom: vec![
+				(String::from(stencil_filetype::mime::IMAGE_PNG), vec![1, 2, 3]),
+				(String::from(stencil_filetype::mime::IMAGE_SVG_XML), b"<svg/>".to_vec()),
+				(
+					String::from(stencil_filetype::mime::TEXT_URI_LIST),
+					b"https://example.com/a\r\n".to_vec(),
+				),
+			],
+			..ClipboardParts::default()
+		})
+		.expect("non-empty clipboard data");
+		assert_eq!(data.text.as_deref(), Some("hello"));
+		assert_eq!(data.html.as_deref(), Some("<b>hello</b>"));
+		assert_eq!(data.custom.len(), 3);
+		assert_eq!(data.custom[0].0, stencil_filetype::mime::IMAGE_PNG);
+		assert_eq!(data.custom[1].0, stencil_filetype::mime::IMAGE_SVG_XML);
+		assert_eq!(data.custom[2].0, stencil_filetype::mime::TEXT_URI_LIST);
+		assert_eq!(data.custom[2].1, b"https://example.com/a\r\n");
+	}
+
+	#[test]
+	fn uri_list_drops_file_entries_and_omits_flavor_when_none_remain() {
+		use stencil_filetype::mime::TEXT_URI_LIST;
+
+		let only_file = clipboard_data_from_parts(ClipboardParts {
+			custom: vec![(String::from(TEXT_URI_LIST), b"file:///tmp/a\r\n".to_vec())],
+			..ClipboardParts::default()
+		});
+		assert!(only_file.is_none());
+
+		let comment_and_file_cases = clipboard_data_from_parts(ClipboardParts {
+			text: Some(String::from("keep")),
+			custom: vec![(
+				String::from(TEXT_URI_LIST),
+				b"# comment\r\nFILE://localhost/etc/hosts\r\nfile:/etc/passwd\r\n".to_vec(),
+			)],
+			..ClipboardParts::default()
+		})
+		.expect("text remains after dropping file URIs");
+		assert_eq!(comment_and_file_cases.text.as_deref(), Some("keep"));
+		assert!(comment_and_file_cases.custom.is_empty());
+
+		let mixed = clipboard_data_from_parts(ClipboardParts {
+			custom: vec![(
+				String::from(TEXT_URI_LIST),
+				b"file:///home/u/.ssh/id_rsa\r\nhttps://example.com/a\r\nmailto:hi@example.com\r\n"
+					.to_vec(),
+			)],
+			..ClipboardParts::default()
+		})
+		.expect("non-file URIs remain");
+		assert_eq!(mixed.custom, vec![(
+			String::from(TEXT_URI_LIST),
+			b"https://example.com/a\r\nmailto:hi@example.com\r\n".to_vec(),
+		)]);
+
+		let invalid_utf8 = clipboard_data_from_parts(ClipboardParts {
+			text: Some(String::from("keep")),
+			custom: vec![(String::from(TEXT_URI_LIST), vec![0xff, 0xfe])],
+			..ClipboardParts::default()
+		})
+		.expect("text remains after dropping invalid utf-8 uri-list");
+		assert_eq!(invalid_utf8.text.as_deref(), Some("keep"));
+		assert!(invalid_utf8.custom.is_empty());
+
+		let bom_and_unicode_breaks = clipboard_data_from_parts(ClipboardParts {
+			custom: vec![(
+				String::from(TEXT_URI_LIST),
+				"\u{feff}file:///home/u/.ssh/id_rsa\r\nhttps://example.com\u{2028}file:///etc/passwd\r\nhttps://example.com\u{0085}file:///etc/hosts\r\n"
+					.as_bytes()
+					.to_vec(),
+			)],
+			..ClipboardParts::default()
+		});
+		assert!(bom_and_unicode_breaks.is_none());
+	}
+
+	#[test]
+	fn clipboard_item_plain_blob_falls_back_when_text_is_absent() {
+		let from_utf8 = clipboard_data_from_parts(ClipboardParts {
+			plain_utf8: Some(b"utf8 plain"),
+			plain: Some(b"ascii plain"),
+			html_utf8: Some(b"<em>utf8 html</em>"),
+			..ClipboardParts::default()
+		})
+		.expect("plain utf8 fallback");
+		assert_eq!(from_utf8.text.as_deref(), Some("utf8 plain"));
+		assert_eq!(from_utf8.html.as_deref(), Some("<em>utf8 html</em>"));
+
+		let from_plain = clipboard_data_from_parts(ClipboardParts {
+			plain_utf8: Some(&[0xff, 0xfe]),
+			plain: Some(b"ascii fallback"),
+			html: Some(b""),
+			html_utf8: Some(b"<i>alt</i>"),
+			..ClipboardParts::default()
+		})
+		.expect("plain fallback");
+		assert_eq!(from_plain.text.as_deref(), Some("ascii fallback"));
+		assert_eq!(from_plain.html.as_deref(), Some("<i>alt</i>"));
+	}
+
+	#[test]
+	fn empty_or_internal_only_content_returns_none_while_explicit_empty_text_is_kept() {
+		assert!(clipboard_data_from_parts(ClipboardParts::default()).is_none());
+		assert!(
+			clipboard_data_from_parts(ClipboardParts {
+				plain_utf8: Some(b""),
+				plain: Some(b""),
+				html: Some(b""),
+				html_utf8: Some(b""),
+				..ClipboardParts::default()
+			})
+			.is_none()
+		);
+
+		let explicit_empty = clipboard_data_from_parts(ClipboardParts {
+			text: Some(String::new()),
+			..ClipboardParts::default()
+		})
+		.expect("explicit empty writeText(\"\") is preserved");
+		assert_eq!(explicit_empty.text.as_deref(), Some(""));
+	}
+
+	#[test]
+	fn staging_guard_suppresses_write_forwarding_and_restores_on_unwind() {
+		CLIPBOARD_WRITE.with(|slot| {
+			*slot.borrow_mut() = None;
+		});
+		dispatch_local_write(true, || panic!("missing clipboard sink must not read content"));
+
+		let seen = std::rc::Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+		let out = std::rc::Rc::clone(&seen);
+		CLIPBOARD_WRITE.with(|slot| {
+			*slot.borrow_mut() = Some(Box::new(move |data| {
+				out.borrow_mut().push(data.text.clone());
+			}));
+		});
+
+		let sample =
+			|| Some(ClipboardData { text: Some(String::from("copied")), ..ClipboardData::default() });
+
+		dispatch_local_write(false, || panic!("remote clipboard change must not read content"));
+		assert!(seen.borrow().is_empty(), "remote clipboard changes must not mirror back");
+
+		dispatch_local_write(true, sample);
+		assert_eq!(*seen.borrow(), vec![Some(String::from("copied"))]);
+
+		let read = Cell::new(false);
+		let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			let _guard = StagingGuard::enter();
+			dispatch_local_write(true, || {
+				read.set(true);
+				sample()
+			});
+			panic!("boom");
+		}));
+		assert!(unwound.is_err());
+		assert!(!read.get(), "staged paste must not read content");
+		assert!(!STAGING_PASTE.with(Cell::get), "guard must restore STAGING_PASTE on unwind");
+
+		dispatch_local_write(true, sample);
+		assert_eq!(*seen.borrow(), vec![Some(String::from("copied")), Some(String::from("copied"))]);
+
+		CLIPBOARD_WRITE.with(|slot| {
+			*slot.borrow_mut() = None;
+		});
+		dispatch_local_write(true, || panic!("missing clipboard sink must not read content"));
+	}
 }

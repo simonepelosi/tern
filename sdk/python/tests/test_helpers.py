@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from conftest import Term
 
@@ -66,6 +68,17 @@ def test_plain_tables_align_columns() -> None:
     assert tern_sdk.plain(el).split("\n") == ["Cargo.toml  2.1K", "README.md   14K"]
 
 
+def test_plain_ansi_loses_escapes_with_intermediate_and_private_final_bytes() -> None:
+    # `tput sgr0` (`ESC ( B`), the keypad modes `less` sets (`ESC =`, `ESC >`),
+    # cursor save and restore, line drawing and a reset.
+    text = (
+        "\x1b[1mok\x1b(B\x1b[m done\n\x1b[?1h\x1b=text\x1b[?1l\x1b>\n"
+        "\x1b7saved\x1b8\n\x1b(0lqk\x1b(B\n\x1bcreset \x1b#8x"
+    )
+    assert tern_sdk.plain(ui.ansi(text)).split("\n") == ["ok done", "text", "saved", "lqk", "reset x"]
+    assert tern_sdk.plain(ui.rows(["\x1b(Bone", "two\x1b>"])).split("\n") == ["one", "two"]
+
+
 def test_plain_el_blocks_and_controls() -> None:
     assert tern_sdk.plain(form()).split("\n") == ["Which size?", "( ) Small (*) Large [ Create ]"]
     lst = ui.html.ul(ui.html.li("a"), ui.html.li("b"))
@@ -127,3 +140,45 @@ def test_ask_is_dismissed_by_escape_and_ctrl_c_or_d(connected: Session, term: Te
     term.send(key)
     assert tern_sdk.ask(form(), session=connected) is None
     assert term.messages()[-1].body == {"id": "s1", "keep": True}
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_plain_skips_numbers_that_are_not_finite(value: float) -> None:
+    def text(kind: str, props: dict[str, Any]) -> str:
+        return tern_sdk.plain({"main": {"id": "n", "k": kind, "p": props}})
+
+    assert text("progress", {"value": value}) == "[----------]"
+    assert text("chart", {"kind": "line", "series": [{"values": [0, value, 1]}]}) == "▁█"
+    assert text("elapsed", {"stopped": value}) == "0.0s"
+    spark = {"spark": {"values": [0, value, 1]}}
+    assert text("table", {"cols": [{"id": "a"}], "rows": [{"id": "r", "cells": {"a": spark}}]}) == "▁█"
+
+
+@pytest.mark.parametrize(
+    ("depth", "want"), [(float("inf"), 128), (10**18, 128), (2, 4), (-1, 0), (float("nan"), 0)]
+)
+def test_plain_bounds_shell_depth(depth: float, want: int) -> None:
+    rows = [{"depth": depth, "segments": [{"text": "x"}]}]
+    node = {"id": "s", "k": "shell", "p": {"presentation": {"rows": rows}}}
+    assert tern_sdk.plain({"main": node}) == " " * want + "x"
+
+
+@pytest.mark.parametrize(("length", "want"), [(10**18, "12__________"), (4, "12__"), (-1, "1")])
+def test_plain_bounds_otp_length(length: int, want: str) -> None:
+    assert tern_sdk.plain({"main": {"id": "o", "k": "otp", "p": {"length": length, "text": "12"}}}) == want
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("\x1b]52;c;aGk=\x07hello\x9b31mred\r", "hellored"),
+        ("\x1b\x1b[0m]52;c;aGk=\x07", "]52;c;aGk="),
+        ("a\x9d52;c;aGk=\x9cb\x90q\x1b\\c", "abc"),
+        ("a\x1b]52;unended\n\tb", "a52;unended\n\tb"),
+        ("tab\there é 日本", "tab\there é 日本"),
+    ],
+)
+def test_plain_has_no_escapes_in_any_kind(text: str, want: str) -> None:
+    for node in (ui.text(text), ui.md(text), ui.code(text), ui.ansi(text), ui.button(text)):
+        got = tern_sdk.plain(ui.col(node))
+        assert got.strip("[]") == want.strip("[]")

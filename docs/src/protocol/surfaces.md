@@ -394,7 +394,10 @@ ranges for running or queued agents. All group actions target the same
 picked agents. Set `switchModel:true` on an agent card that can open a
 session-only model picker; the group menu offers it only when every picked
 agent supports it. Opening a chat or dismissing a card remains a
-single-card action.
+single-card action. For an agent whose turn can't be stopped without ending
+it, list `tray.kill=<ref>` and no `tray.stop=<ref>` in the card's
+`actions.menu`: its menu then offers Kill alone, and it can't be picked for
+a group.
 
 What the user does arrives as actions on the `omp.tray` node
 (`{"ev":"action","id":…,"act":…,"value":…}`):
@@ -405,14 +408,15 @@ What the user does arrives as actions on the `omp.tray` node
 | `tray.open` | a card's `ref` | A double click, ⏎ (on the done card ⏎ asks for its closer look instead), a click on a card with `look:false` or when the pane has no room for the closer look, a click on the one-line tier, or a click on a dot when there is no room for cards: the agent's own view, a job's sheet. |
 | `tray.thread` | a card's `ref` | The card's own buttons that say so (Log, Output, Result). |
 | `tray.stop` | a card's `ref` | Stop turn (an agent) or Cancel (a job) in the menu of a card that is queued or runs. |
-| `tray.kill` | a card's `ref` | Stop held down in a running agent's menu; or Kill in a settled agent's menu, pressed a second time within 3 s: the first press draws "Kill? Press again" over the card, which is the second press too. |
+| `tray.kill` | a card's `ref` | Stop held down in a running agent's menu; or Kill in the menu of a settled agent or one that can only be killed, pressed a second time within 3 s: the first press draws "Kill? Press again" over the card, which is the second press too. A button with this action in the closer look waits the same way and says so itself; its event carries the button's `id`. |
 | `tray.model` | a card's `ref` | Switch model on an eligible agent card. |
 | `tray.batch.stop`, `tray.batch.kill`, `tray.batch.model` | a JSON array encoded as a string, containing the picked live agents' `ref`s | The same actions from a group menu. Switch model opens one picker. |
 | `tray.dismiss` | a card's `ref` | Dismiss in the menu of a card that settled. |
 | `fleet.tape` | `on` | The Tape button. |
 | `agents.open` | | A tap on the phone's chip. Nothing else in the tray opens the hub. |
 
-Buttons inside `omp.tray.peek` send their own `actions` as any button does.
+Buttons inside `omp.tray.peek` send their own `actions` as any button does,
+except that `tray.kill` takes a second press.
 
 Set `readonly:true` on `omp.tray` when you can show transcripts but can't
 control the agents. The card menu offers only Open, Tape stays hidden, and

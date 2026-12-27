@@ -51,7 +51,10 @@
 //! they were ([`FADE_OUT_MS`], on a layer over the list, `.tn-vt-ghosts`)
 //! and rows that come fade in ([`FADE_IN_MS`]) as the others slide past.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+	borrow::Cow,
+	collections::{HashMap, HashSet},
+};
 
 use stencil_kit::{
 	FieldAction, FieldHandle, ListboxRow, NavGroup, NavGroupAction, NavGroupHandle, SearchField,
@@ -471,7 +474,7 @@ fn groups(
 						activity: s
 							.settings
 							.tab_activity
-							.then(|| s.pane(tab.focused_leaf())?.activity().map(str::to_owned))
+							.then(|| s.pane(tab.focused_leaf())?.activity().map(Cow::into_owned))
 							.flatten(),
 					})
 				})
@@ -1290,6 +1293,61 @@ pub(in crate::view) mod tests {
 				.expect("parses")
 				.is_empty()
 		);
+	}
+
+	/// omp reports that it works without saying at what; the step on its
+	/// working row, over its composer, stands in under the tab's name. The
+	/// row's default label and a step left up while it waits do not, and
+	/// text it does report comes first.
+	#[test]
+	fn a_silent_omp_tab_says_the_step_over_its_composer() {
+		let settings =
+			Settings { tabs: TabOrientation::Vertical, tab_activity: true, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, PathBuf::from("/tmp"), true));
+		let id = app.session.focus_id().expect("a pane");
+		let (inbox, _written) = crate::session::tests::heard_pane(&mut app.session, id);
+		let play = |app: &mut Tern, output: &str| {
+			inbox.push(output.as_bytes());
+			app.session.poll();
+			app.render();
+			activity_lines(app)
+		};
+		let tsp = |verb: &str, body: serde_json::Value| format!("\x1b_tsp;{verb};{body}\x1b\\");
+		let label = |seq: u64, text: &str| {
+			let ops = serde_json::json!([["set", "label", {"spans": [{"t": text}]}]]);
+			tsp("f", serde_json::json!({"sf": "s1", "s": seq, "ops": ops}))
+		};
+		let open = tsp("o", serde_json::json!({"id": "s1", "mode": "inline", "role": "omp.session"}));
+		let dock = serde_json::json!([["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "working", "k": "row", "p": {"role": "omp.working"}, "c": [
+				{"id": "label", "k": "shimmer", "p": {
+					"role": "omp.working.label",
+					"spans": [{"t": "Working…"}],
+				}},
+			]},
+		]}]]);
+		let dock = tsp("f", serde_json::json!({"sf": "s1", "s": 1, "ops": dock}));
+		let working = "\x1b]7501;state=working:app=omp\x07";
+		assert!(play(&mut app, &format!("{open}{dock}{working}")).is_empty(), "no step yet");
+
+		assert_eq!(play(&mut app, &label(2, "Reading the parser")), ["Reading the parser"]);
+		assert_eq!(play(&mut app, &label(3, "Running the tests")), ["Running the tests"]);
+
+		app.session.settings.tabs = TabOrientation::Horizontal;
+		app.session.settings.layout = Layout::Rail;
+		app.render();
+		let (sub, spoken) = bar_tab(&app);
+		assert_eq!(sub, "Running the tests");
+		assert!(spoken.ends_with(", Running the tests"), "{spoken:?}");
+		app.session.settings.tabs = TabOrientation::Vertical;
+
+		assert!(play(&mut app, "\x1b]7501;state=blocked:kind=permission:app=omp\x07").is_empty());
+		// "Build the docs"
+		let said = "\x1b]7501;state=working:app=omp:msg=QnVpbGQgdGhlIGRvY3M=\x07";
+		assert_eq!(play(&mut app, said), ["Build the docs"]);
+		assert_eq!(play(&mut app, working), ["Running the tests"]);
+		let close = tsp("x", serde_json::json!({"id": "s1", "keep": true}));
+		assert!(play(&mut app, &close).is_empty(), "a closed chat's step is not the next program's");
 	}
 
 	/// A window with tabs down the side and twelve more sessions of four

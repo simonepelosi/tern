@@ -955,7 +955,7 @@ impl Canvas {
 		let ratio = Vec2::new(px[0] as f32 / f.dims[0] as f32, px[1] as f32 / f.dims[1] as f32);
 		for quad in direct.clone() {
 			let c = comp(quad, src, ratio, parent.packed_clip());
-			self.push_comp(parent, c, Pipe::Comp(BlendMode::Normal), canvas);
+			self.push_raster(parent, c, canvas);
 		}
 		let banded = band.map(|band| {
 			let b = self.band_raster(cx, sh, layer, rect, (fragment.id, f), band);

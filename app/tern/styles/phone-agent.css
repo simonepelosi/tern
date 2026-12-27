@@ -15,8 +15,10 @@
 			.ph-head {
 				display: none;
 			}
-			/* the agent's name comes first: Back names the parent in less room */
+			/* the agent's name comes first: Back names the parent in less room,
+		   and keeps that name while the pill truncates */
 			.ph-back {
+				flex-shrink: 0;
 				max-width: 30%;
 			}
 		}

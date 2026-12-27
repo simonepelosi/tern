@@ -1258,12 +1258,16 @@ impl Dial {
 						.map_err(lost(method))?;
 				let local = socket.local_addr().map_err(lost(method))?;
 				let socket = socket.into_std().map_err(lost(method))?;
-				let endpoint = noq::Endpoint::new(
-					self.shared.endpoint_config.clone(),
-					None,
-					socket,
-					Arc::new(noq::TokioRuntime),
-				)
+				let config = self.shared.endpoint_config.clone();
+				let runtime = Arc::new(noq::TokioRuntime);
+				let endpoint = if cfg!(windows) {
+					// Keep the winning port, but send its batches apart just as
+					// on the shared socket.
+					let (mux, _) = Mux::new(socket, None, None).map_err(lost(method))?;
+					noq::Endpoint::new_with_abstract_socket(config, None, Box::new(mux), runtime)
+				} else {
+					noq::Endpoint::new(config, None, socket, runtime)
+				}
 				.map_err(lost(method))?;
 				let connecting = endpoint.connect_with(self.config.clone(), peer, &self.server_name);
 				let conn = handshake(connecting, self.deadline)

@@ -180,8 +180,7 @@ pub enum DialogResult {
 		/// The checkbox state (false without one).
 		checked: bool,
 	},
-	/// No [`MessageBox`] could be shown (Linux without `zenity` or
-	/// `kdialog`): nobody saw it, so nobody answered.
+	/// The host could not show the [`MessageBox`]; no button was chosen.
 	Unshown,
 }
 

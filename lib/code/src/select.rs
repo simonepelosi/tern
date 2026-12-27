@@ -494,7 +494,8 @@ pub fn pick(text: &Rope, unit: Unit, origin: Selection, at: usize) -> Selection 
 /// primary on `to`'s row.
 pub fn column(text: &Rope, map: &mut DisplayMap, from: (u64, f64), to: (u64, f64)) -> Selections {
 	let ((row0, col0), (row, col)) = (from, to);
-	let (lo, hi) = (row0.min(row), row0.max(row));
+	let last = map.rows().saturating_sub(1);
+	let (lo, hi) = (row0.min(row).min(last), row0.max(row).min(last));
 	let (c0, c1) = (col0.min(col), col0.max(col));
 	let mut sels: Vec<Selection> = Vec::with_capacity((hi - lo + 1) as usize);
 	for r in lo..=hi {
@@ -931,5 +932,8 @@ mod tests {
 		let s = column(&text, &mut m, (2, 4.0), (0, 1.0));
 		assert_eq!(heads(&s), [(4, 1), (9, 8), (14, 11)]);
 		assert_eq!(s.primary_index(), 0);
+		// A corner past the last row stops there.
+		let s = column(&text, &mut m, (2, 1.0), (1 << 50, 4.0));
+		assert_eq!(heads(&s), [(11, 14), (17, 17)]);
 	}
 }

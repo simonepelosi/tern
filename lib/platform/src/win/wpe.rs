@@ -52,6 +52,7 @@ use std::{
 	time::Duration,
 };
 
+use stencil_input::Held;
 use stencil_thread::{Builder, Qos, Wake};
 use windows::core::{PCWSTR, w};
 use windows_sys::Win32::{
@@ -68,8 +69,8 @@ use windows_sys::Win32::{
 		Controls::WM_MOUSELEAVE,
 		HiDpi::GetDpiForSystem,
 		Input::KeyboardAndMouse::{
-			EnableWindow, GetDoubleClickTime, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-			TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_F1, VK_F24,
+			EnableWindow, GetCapture, GetDoubleClickTime, ReleaseCapture, SetCapture, SetFocus,
+			TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_F1, VK_F24,
 		},
 		WindowsAndMessaging::{
 			CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GWLP_USERDATA, GetClientRect,
@@ -77,11 +78,11 @@ use windows_sys::Win32::{
 			HWND_MESSAGE, HWND_TOP, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW,
 			RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
 			SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
-			WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-			WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-			WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN,
-			WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-			WS_VISIBLE,
+			WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+			WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+			WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+			WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+			WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
 		},
 	},
 };
@@ -626,6 +627,29 @@ const fn bit(button: PointerButton) -> Buttons {
 	}
 }
 
+/// Pointer buttons in release order when mouse capture is lost.
+const POINTER_BUTTONS: [PointerButton; 5] = [
+	PointerButton::Primary,
+	PointerButton::Secondary,
+	PointerButton::Auxiliary,
+	PointerButton::Back,
+	PointerButton::Forward,
+];
+
+/// Yields `(button, remaining_buttons)` for each button currently set in
+/// `held`, clearing them one by one so the page observes a consistent
+/// button-up sequence.
+fn release_sequence(mut held: Buttons) -> impl Iterator<Item = (PointerButton, Buttons)> {
+	POINTER_BUTTONS.into_iter().filter_map(move |button| {
+		let mask = bit(button);
+		if held & mask == 0 {
+			return None;
+		}
+		held &= !mask;
+		Some((button, held))
+	})
+}
+
 impl PageState {
 	/// The web view it shows, while it exists.
 	fn web(&self) -> Option<Rc<Web>> {
@@ -651,12 +675,11 @@ impl PageState {
 				Some(0)
 			},
 			WM_MOUSELEAVE => {
-				self.hovered.set(false);
-				if self.buttons.get() == 0
-					&& let Some(web) = self.web()
-				{
-					web.with_page(|page| page.input(&Input::Leave));
-				}
+				self.mouse_leave_with(|input| {
+					if let Some(web) = self.web() {
+						web.with_page(|page| page.input(input));
+					}
+				});
 				Some(0)
 			},
 			WM_LBUTTONDOWN | WM_LBUTTONUP => {
@@ -683,6 +706,26 @@ impl PageState {
 			},
 			WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
 				self.wheel(hwnd, msg == WM_MOUSEHWHEEL, wparam, lparam);
+				Some(0)
+			},
+			WM_CAPTURECHANGED => {
+				if lparam as HWND != hwnd {
+					self.release_held_buttons();
+				}
+				Some(0)
+			},
+			WM_CANCELMODE => {
+				if self.buttons.get() != 0 {
+					// SAFETY: releases capture only when this page window still
+					// holds it.
+					unsafe {
+						if GetCapture() == hwnd {
+							ReleaseCapture();
+						}
+					}
+					// Idempotent fallback if capture was not held by `hwnd`.
+					self.release_held_buttons();
+				}
 				Some(0)
 			},
 			WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => self.key(msg, wparam, lparam),
@@ -741,19 +784,28 @@ impl PageState {
 		}
 	}
 
-	/// Pixel `(x, y)` of page window `hwnd` in device px of `web`'s frames.
-	fn at(hwnd: HWND, web: &Web, (x, y): (i32, i32)) -> crate::DVec2 {
+	/// Pixel `(x, y)` of page window `hwnd` in device px for `layout`
+	/// (`(width, height, scale)`).
+	fn at_layout(
+		hwnd: HWND,
+		(width, height, scale): (u32, u32, f64),
+		(x, y): (i32, i32),
+	) -> crate::DVec2 {
 		// SAFETY: plain data, filled by the query of this thread's window.
 		let client = unsafe {
 			let mut client: RECT = std::mem::zeroed();
 			GetClientRect(hwnd, &mut client);
 			client
 		};
-		let (width, height, scale) = web.layout.get();
 		crate::DVec2::new(
 			f64::from(x) * f64::from(width) * scale / f64::from(client.right.max(1)),
 			f64::from(y) * f64::from(height) * scale / f64::from(client.bottom.max(1)),
 		)
+	}
+
+	/// Pixel `(x, y)` of page window `hwnd` in device px of `web`'s frames.
+	fn at(hwnd: HWND, web: &Web, point: (i32, i32)) -> crate::DVec2 {
+		Self::at_layout(hwnd, web.layout.get(), point)
 	}
 
 	/// The pointer moved (a drag included); its leaving is tracked from the
@@ -793,13 +845,33 @@ impl PageState {
 		count
 	}
 
-	/// `button` went down or up: a press focuses the page, and the pointer
-	/// stays the page's while a button is held.
-	fn button(&self, hwnd: HWND, button: PointerButton, pressed: bool, lparam: LPARAM) {
-		let Some(web) = self.web() else {
-			return;
-		};
-		let point = input::lparam_point(lparam);
+	/// Marks the pointer as having left the page, deferring [`Input::Leave`]
+	/// while a mouse button is still held.
+	fn mouse_leave_with(&self, mut emit: impl FnMut(&Input)) {
+		self.hovered.set(false);
+		if self.buttons.get() == 0 {
+			emit(&Input::Leave);
+		}
+	}
+
+	/// Handles a press or release of `button` at client pixel `point` and
+	/// forwards the resulting input through `emit`. A release whose bit was
+	/// already cleared (for example after capture loss) is ignored so the page
+	/// does not see a duplicate `mouseup`.
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "keeps Win32 dispatch decoupled from the page emitter for unit tests"
+	)]
+	fn button_with(
+		&self,
+		hwnd: HWND,
+		button: PointerButton,
+		pressed: bool,
+		point: (i32, i32),
+		layout: (u32, u32, f64),
+		held_mods: Held,
+		mut emit: impl FnMut(&Input),
+	) {
 		let bit = bit(button);
 		let clicks = if pressed {
 			self.buttons.update(|held| held | bit);
@@ -811,14 +883,24 @@ impl PageState {
 			}
 			self.clicks(bit, point)
 		} else {
-			self.buttons.update(|held| held & !bit);
-			if self.buttons.get() == 0 {
-				// SAFETY: releases the capture taken at the press.
-				unsafe { ReleaseCapture() };
+			let before = self.buttons.get();
+			if before & bit == 0 {
+				return;
+			}
+			let after = before & !bit;
+			self.buttons.set(after);
+			if after == 0 {
+				// SAFETY: releases the capture taken at the press if still held
+				// here.
+				unsafe {
+					if GetCapture() == hwnd {
+						ReleaseCapture();
+					}
+				}
 			}
 			1
 		};
-		let at = Self::at(hwnd, &web, point);
+		let at = Self::at_layout(hwnd, layout, point);
 		let input = Input::Button {
 			x: at.x,
 			y: at.y,
@@ -826,9 +908,62 @@ impl PageState {
 			pressed,
 			buttons: self.buttons.get(),
 			clicks,
-			held: input::held(),
+			held: held_mods,
 		};
-		web.with_page(|page| page.input(&input));
+		emit(&input);
+	}
+
+	/// `button` went down or up: a press focuses the page, and the pointer
+	/// stays the page's while a button is held.
+	fn button(&self, hwnd: HWND, button: PointerButton, pressed: bool, lparam: LPARAM) {
+		let Some(web) = self.web() else {
+			return;
+		};
+		let point = input::lparam_point(lparam);
+		self.button_with(hwnd, button, pressed, point, web.layout.get(), input::held(), |input| {
+			web.with_page(|page| page.input(input));
+		});
+	}
+
+	/// Clears any held mouse buttons after Windows takes capture away, emitting
+	/// off-viewport releases (`(-scale, -scale)`, `clicks: 0`) so the engine
+	/// drops its pressed state without activating the control under the live
+	/// cursor, and emits [`Input::Leave`] if the pointer already left while a
+	/// button was held.
+	fn release_held_buttons_with(&self, scale: f64, modifiers: Held, mut emit: impl FnMut(&Input)) {
+		let held = self.buttons.replace(0);
+		if held == 0 {
+			return;
+		}
+		// Match `Input::Leave`'s CSS px (-1, -1) after division by `scale` so
+		// WebKit's viewport-clipped hit test targets no element when canceling.
+		let off = -scale.max(1.0);
+		for (button, remaining) in release_sequence(held) {
+			emit(&Input::Button {
+				x: off,
+				y: off,
+				button,
+				pressed: false,
+				buttons: remaining,
+				clicks: 0,
+				held: modifiers,
+			});
+		}
+		if !self.hovered.get() {
+			emit(&Input::Leave);
+		}
+	}
+
+	/// Clears any held mouse buttons after Windows takes capture away and
+	/// notifies the page when one is attached.
+	fn release_held_buttons(&self) {
+		let Some(web) = self.web() else {
+			self.buttons.set(0);
+			return;
+		};
+		self.release_held_buttons_with(web.layout.get().2, input::held(), |input| {
+			web.with_page(|page| page.input(input));
+		});
 	}
 
 	/// The wheel turned over the page: scrolling in DOM sign (Shift turns a
@@ -1868,5 +2003,280 @@ fn sink(web: &Rc<Web>) -> Sink {
 			web.apply(effects);
 		}),
 		gone:  Box::new(|_| {}),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+	use super::*;
+
+	fn test_state() -> Rc<PageState> {
+		Rc::new(PageState {
+			shared:  Weak::new(),
+			id:      WebViewId(1),
+			web:     RefCell::new(Weak::new()),
+			buttons: Cell::new(0),
+			hovered: Cell::new(false),
+			press:   Cell::default(),
+			frame:   RefCell::new(None),
+			cursor:  Cell::new(Cursor::Default),
+			escapes: Cell::new(false),
+		})
+	}
+
+	#[test]
+	fn release_sequence_clears_each_held_button_monotonically() {
+		assert!(release_sequence(0).next().is_none());
+
+		for button in POINTER_BUTTONS {
+			let mask = bit(button);
+			let releases: Vec<_> = release_sequence(mask).collect();
+			assert_eq!(releases, vec![(button, 0)]);
+		}
+
+		let held =
+			bit(PointerButton::Primary) | bit(PointerButton::Secondary) | bit(PointerButton::Forward);
+		let releases: Vec<_> = release_sequence(held).collect();
+		assert_eq!(releases, vec![
+			(PointerButton::Primary, bit(PointerButton::Secondary) | bit(PointerButton::Forward)),
+			(PointerButton::Secondary, bit(PointerButton::Forward)),
+			(PointerButton::Forward, 0),
+		]);
+	}
+
+	#[test]
+	fn page_window_clears_held_buttons_on_capture_loss_and_cancel_mode() {
+		let state = test_state();
+		// SAFETY: creates a temporary message-only host and child page window
+		// on this thread, sends capture-loss messages, and destroys both.
+		unsafe {
+			let parent = CreateWindowExW(
+				0,
+				w!("STATIC").0,
+				std::ptr::null(),
+				0,
+				0,
+				0,
+				0,
+				0,
+				HWND_MESSAGE,
+				std::ptr::null_mut(),
+				GetModuleHandleW(std::ptr::null()),
+				std::ptr::null(),
+			);
+			assert!(!parent.is_null(), "failed to create message parent window");
+			let page = page_window(parent, &state);
+			assert!(!page.is_null(), "failed to create page window");
+
+			let held = bit(PointerButton::Primary) | bit(PointerButton::Secondary);
+			state.buttons.set(held);
+
+			// Keeping capture on `page` itself must preserve held buttons.
+			SendMessageW(page, WM_CAPTURECHANGED, 0, page as LPARAM);
+			assert_eq!(state.buttons.get(), held);
+
+			// Losing capture to another window (or none) must clear all bits.
+			SendMessageW(page, WM_CAPTURECHANGED, 0, 0);
+			assert_eq!(state.buttons.get(), 0);
+
+			// WM_CANCELMODE must clear held buttons even without holding capture.
+			state.buttons.set(bit(PointerButton::Auxiliary));
+			SendMessageW(page, WM_CANCELMODE, 0, 0);
+			assert_eq!(state.buttons.get(), 0);
+
+			DestroyWindow(page);
+			DestroyWindow(parent);
+		}
+	}
+
+	#[test]
+	fn capture_loss_cancels_off_viewport_defers_leave_and_dedups_physical_up() {
+		let state = test_state();
+		let layout = (100, 50, 2.0);
+		let mods = Held::default();
+		// SAFETY: creates a temporary message-only parent and child page window
+		// sized to 200x100 on this thread, exercises press/leave/cancel/release,
+		// releases capture if still held, and destroys both windows.
+		unsafe {
+			let parent = CreateWindowExW(
+				0,
+				w!("STATIC").0,
+				std::ptr::null(),
+				0,
+				0,
+				0,
+				0,
+				0,
+				HWND_MESSAGE,
+				std::ptr::null_mut(),
+				GetModuleHandleW(std::ptr::null()),
+				std::ptr::null(),
+			);
+			assert!(!parent.is_null(), "failed to create message parent window");
+			let page = page_window(parent, &state);
+			assert!(!page.is_null(), "failed to create page window");
+			SetWindowPos(
+				page,
+				std::ptr::null_mut(),
+				0,
+				0,
+				200,
+				100,
+				SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+			);
+
+			// 1. Capture loss inside the window cancels off-viewport without
+			//    sending Leave, and a subsequent physical button-up is ignored.
+			let mut events = Vec::new();
+			state.hovered.set(true);
+			state.button_with(page, PointerButton::Primary, true, (50, 25), layout, mods, |e| {
+				events.push(e.clone());
+			});
+			assert!(matches!(
+				events.as_slice(),
+				[Input::Button {
+					x,
+					y,
+					button: PointerButton::Primary,
+					pressed: true,
+					buttons: 1,
+					clicks: 1,
+					..
+				}] if (*x - 50.0).abs() < f64::EPSILON && (*y - 25.0).abs() < f64::EPSILON
+			));
+
+			state.release_held_buttons_with(layout.2, mods, |e| events.push(e.clone()));
+			assert!(matches!(
+				events.as_slice(),
+				[
+					Input::Button { pressed: true, .. },
+					Input::Button {
+						x,
+						y,
+						button: PointerButton::Primary,
+						pressed: false,
+						buttons: 0,
+						clicks: 0,
+						..
+					}
+				] if (*x + 2.0).abs() < f64::EPSILON && (*y + 2.0).abs() < f64::EPSILON
+			));
+
+			let count_after_cancel = events.len();
+			state.button_with(page, PointerButton::Primary, false, (50, 25), layout, mods, |e| {
+				events.push(e.clone());
+			});
+			assert_eq!(events.len(), count_after_cancel, "physical up after cancel must not resend");
+
+			// 2. Capture loss after leaving during a drag appends Input::Leave.
+			events.clear();
+			state.press.set(Press::default());
+			state.hovered.set(true);
+			state.button_with(page, PointerButton::Primary, true, (50, 25), layout, mods, |e| {
+				events.push(e.clone());
+			});
+			state.mouse_leave_with(|e| events.push(e.clone()));
+			assert!(!state.hovered.get());
+			assert_eq!(events.len(), 1, "leave must stay deferred while a button is held");
+
+			state.release_held_buttons_with(layout.2, mods, |e| events.push(e.clone()));
+			assert!(matches!(
+				events.as_slice(),
+				[
+					Input::Button { pressed: true, .. },
+					Input::Button {
+						x,
+						y,
+						button: PointerButton::Primary,
+						pressed: false,
+						buttons: 0,
+						clicks: 0,
+						..
+					},
+					Input::Leave,
+				] if (*x + 2.0).abs() < f64::EPSILON && (*y + 2.0).abs() < f64::EPSILON
+			));
+
+			let count_after_leave = events.len();
+			state.button_with(page, PointerButton::Primary, false, (50, 25), layout, mods, |e| {
+				events.push(e.clone());
+			});
+			assert_eq!(events.len(), count_after_leave);
+
+			// 3. Multi-button cancel releases in order off-viewport and dedups
+			//    both physical ups.
+			events.clear();
+			state.press.set(Press::default());
+			state.hovered.set(true);
+			state.button_with(page, PointerButton::Primary, true, (50, 25), layout, mods, |_| {});
+			state.button_with(page, PointerButton::Secondary, true, (50, 25), layout, mods, |_| {});
+			state.release_held_buttons_with(layout.2, mods, |e| events.push(e.clone()));
+			assert!(matches!(
+				events.as_slice(),
+				[
+					Input::Button {
+						x: x1,
+						y: y1,
+						button: PointerButton::Primary,
+						pressed: false,
+						buttons: 2,
+						clicks: 0,
+						..
+					},
+					Input::Button {
+						x: x2,
+						y: y2,
+						button: PointerButton::Secondary,
+						pressed: false,
+						buttons: 0,
+						clicks: 0,
+						..
+					},
+				] if (*x1 + 2.0).abs() < f64::EPSILON
+					&& (*y1 + 2.0).abs() < f64::EPSILON
+					&& (*x2 + 2.0).abs() < f64::EPSILON
+					&& (*y2 + 2.0).abs() < f64::EPSILON
+			));
+			let count_after_multi = events.len();
+			state.button_with(page, PointerButton::Primary, false, (50, 25), layout, mods, |e| {
+				events.push(e.clone());
+			});
+			state.button_with(page, PointerButton::Secondary, false, (50, 25), layout, mods, |e| {
+				events.push(e.clone());
+			});
+			assert_eq!(events.len(), count_after_multi);
+
+			// 4. Normal release dispatches at the live point once, and follow-up
+			//    cancel is a no-op.
+			events.clear();
+			state.press.set(Press::default());
+			state.hovered.set(true);
+			state.button_with(page, PointerButton::Primary, true, (50, 25), layout, mods, |_| {});
+			state.button_with(page, PointerButton::Primary, false, (60, 30), layout, mods, |e| {
+				events.push(e.clone());
+			});
+			assert!(matches!(
+				events.as_slice(),
+				[Input::Button {
+					x,
+					y,
+					button: PointerButton::Primary,
+					pressed: false,
+					buttons: 0,
+					clicks: 1,
+					..
+				}] if (*x - 60.0).abs() < f64::EPSILON && (*y - 30.0).abs() < f64::EPSILON
+			));
+			state.release_held_buttons_with(layout.2, mods, |e| events.push(e.clone()));
+			assert_eq!(events.len(), 1);
+
+			if GetCapture() == page {
+				ReleaseCapture();
+			}
+			DestroyWindow(page);
+			DestroyWindow(parent);
+		}
 	}
 }

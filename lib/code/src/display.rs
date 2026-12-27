@@ -1442,7 +1442,7 @@ impl DisplayMap {
 	/// The logical column of byte `byte` (in the line) of line `line`.
 	pub fn col(&mut self, text: &Rope, line: usize, byte: usize) -> u32 {
 		let range = text.line_range(line);
-		let byte = byte.min(range.len());
+		let byte = text.floor_char(range.start + byte.min(range.len())) - range.start;
 		let from = self.checkpoint_byte(text, line, byte);
 		let s = text.text(range.start + from.0..range.start + byte);
 		cells::col_from(&s, (0, from.1), s.len(), self.tab)
@@ -1592,6 +1592,7 @@ mod tests {
 		assert_eq!(map.hit(&text, 1, 4.2), l);
 		let wide = text.line_to_byte(1) + 5;
 		assert_eq!(map.point(&text, wide), (1, 1, 8));
+		assert_eq!(map.point(&text, wide + 1), (1, 1, 8), "inside 中");
 		assert_eq!(map.hit(&text, 1, 8.9), wide, "left half of 中");
 		assert_eq!(map.hit(&text, 1, 9.1), wide + 3, "right half of 中");
 		assert_eq!(map.hit(&text, 1, 1.9), text.line_to_byte(1), "left half of the tab");

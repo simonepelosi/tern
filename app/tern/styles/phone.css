@@ -104,14 +104,16 @@
 		/* at most under a third of the bar, so the title keeps its room. The
 	   one phone Back (the sheet's, Files' and Settings' match it): accent
 	   ink, regular weight; a name that doesn't fit wraps onto a second line
-	   the button clips, leaving the glyph alone */
+	   the button clips, leaving the glyph alone. It gives way once the title
+	   is down to its least, so the bar's end stays on a narrow screen */
 		.ph-back {
 			-stencil-hold: var(--tp-hold);
-			flex: none;
+			flex: 0 1 auto;
 			display: inline-flex;
 			flex-wrap: wrap;
 			align-items: center;
 			gap: 0 1px;
+			min-width: 44px;
 			max-width: 30%;
 			height: 44px;
 			overflow: hidden;
@@ -192,7 +194,8 @@
 	   and + on a 390pt screen */
 		.ph-head {
 			-stencil-hold: var(--tp-hold-wide);
-			flex: 1 1 auto;
+			/* from its least, not its text: only then does Back give way */
+			flex: 1000 1 120px;
 			min-width: 120px;
 			min-height: 44px;
 			display: flex;

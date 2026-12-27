@@ -407,8 +407,14 @@ impl Device {
 				depth_samples: samples,
 				transient_free: memoryless,
 				max_anisotropy: 16,
-				// Storage arrays are buffers of the stage's argument table.
-				fragment_storage: u32::from(pipeline::MAX_BUFFERS),
+				fragment_storage: if picks_between_buffers(&raw) {
+					// Storage arrays are buffers of the stage's argument table.
+					u32::from(pipeline::MAX_BUFFERS)
+				} else {
+					// The per-frame arrays alone: paths then read their rows
+					// from one buffer (`path_inline.wgsl`).
+					3
+				},
 				timestamps: timestamps.is_some(),
 				parallel_pipelines: true,
 				parallel_recording: true,
@@ -446,6 +452,14 @@ impl Device {
 			Ok(Self::on_queue(hardware, queue))
 		})
 	}
+}
+
+/// Whether a shader of `raw` can choose at run time which of two buffers it
+/// reads. Intel's driver for GPUs before the Mac2 family (seen on Haswell's
+/// Iris 5100, on an OCLP Mac) reads the same one whatever the condition, so
+/// paths kept in the path store vanished.
+fn picks_between_buffers(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
+	!raw.name().to_string().starts_with("Intel") || family(raw, MTLGPUFamily::Mac2)
 }
 
 /// The timestamp counter set of `raw`, where passes can sample it at their

@@ -18,9 +18,12 @@
 //! `tern://` link from outside Tern asks for ([`resume_session`]).
 //! Each message box's answer runs `answer` with what it asked.
 //!
-//! Every message box Tern shows goes through [`message_box_then`]: where
-//! the system has none to show (Linux without `zenity` or `kdialog`), Tern
-//! draws the question as an alert over the panel instead.
+//! Every message box Tern shows goes through [`message_box_then`]: a Linux
+//! window, and any window whose system has none to show (Android), draws it
+//! as an alert over the panel instead. What a close or quit asks goes through
+//! [`message_box_once`], so asking to close again opens no second question.
+//! Only [`super::hangs`] asks the system first everywhere
+//! ([`system_box_then`]).
 //!
 //! [`Settings::clipboard_write`]: crate::settings::Settings::clipboard_write
 //! [`Settings::hyperlinks`]: crate::settings::Settings::hyperlinks
@@ -74,6 +77,16 @@ impl Reaction for AskView {
 	}
 }
 
+/// What a question lies over: the panel, or the whole screen on a phone,
+/// whose open drawer slides the panel away with the window card.
+const fn over(app: &Tern) -> NodeId {
+	if super::phone::on(app) {
+		app.ui.body()
+	} else {
+		app.regions.panel
+	}
+}
+
 /// Characters of copied text a confirmation shows.
 const PREVIEW: usize = 300;
 
@@ -82,11 +95,26 @@ const PREVIEW: usize = 300;
 pub struct Asks {
 	/// The panes with a copy question open.
 	copying: Vec<u64>,
+	/// The questions [`message_box_once`] has open.
+	once:    Vec<Once>,
 	/// The close question on screen ([`close`]).
 	closing: Option<DialogHandle>,
 	/// The pairing question on screen ([`pair`]).
 	#[cfg(native)]
 	pairing: Option<DialogHandle>,
+}
+
+/// What a message box's answer runs.
+type Then = Box<dyn FnOnce(&mut Tern, DialogResult)>;
+
+/// A question open until it is answered ([`message_box_once`]).
+struct Once {
+	/// The blocks it is about, sorted (none: the window).
+	blocks: Vec<u64>,
+	/// Its title: what it asks about them.
+	title:  Option<String>,
+	/// What its answer runs: what the newest request asked for.
+	then:   Then,
 }
 
 /// What a message box asks.
@@ -443,7 +471,7 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 	if let Some(open) = app.asks.closing.take() {
 		open.close(&mut app.ui);
 	}
-	let panel = app.regions.panel;
+	let scope = over(app);
 	let handle = Dialog::new(tr!("stage.ask.close", what = AsRef::<str>::as_ref(&what)))
 		.alert()
 		.icon(if ends { Icon::Warn } else { Icon::Info })
@@ -469,7 +497,7 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 				</div>
 			);
 		})
-		.open(&mut app.ui, panel);
+		.open(&mut app.ui, scope);
 	app.asks.closing = Some(handle);
 }
 
@@ -541,7 +569,7 @@ pub fn quit_tern(app: &mut Tern, running: &[String]) {
 		cancel: Some(1),
 		checkbox: None,
 	};
-	ask(app, question, Ask::QuitTern);
+	message_box_once(app, &[], question, |app, result| answer(app, Ask::QuitTern, &result));
 }
 
 /// Asks whether to disconnect from cloud host `host`, which discards
@@ -777,7 +805,7 @@ pub fn pair(app: &mut Tern, link: crate::daemon::remote::pair::Link) {
 	if let Some(open) = app.asks.pairing.take() {
 		open.close(&mut app.ui);
 	}
-	let panel = app.regions.panel;
+	let scope = over(app);
 	let handle = Dialog::new(tr!("stage.ask.pair_with", name = AsRef::<str>::as_ref(&name)))
 		.alert()
 		.icon(Icon::Smartphone)
@@ -799,7 +827,7 @@ pub fn pair(app: &mut Tern, link: crate::daemon::remote::pair::Link) {
 				</div>
 			);
 		})
-		.open(&mut app.ui, panel);
+		.open(&mut app.ui, scope);
 	app.asks.pairing = Some(handle);
 }
 
@@ -808,20 +836,107 @@ fn ask(app: &mut Tern, question: MessageBox, ask: Ask) {
 	message_box_then(app, question, move |app, result| answer(app, ask, &result));
 }
 
-/// Shows `message` in the system's message box; its answer runs `then`.
-/// Where the system has none to show (Linux without `zenity` or
-/// `kdialog`), Tern asks in an alert it draws instead ([`drawn`]), so
-/// `then` never sees [`DialogResult::Unshown`].
+/// A message box to ask with. The default button of a warning is taken to
+/// lose something (Quit, Delete), and is red where Tern draws it, unless the
+/// question is [`Question::safe`].
+pub struct Question {
+	message: MessageBox,
+	/// The default button keeps the user's work.
+	safe:    bool,
+}
+
+impl Question {
+	/// A warning whose default button is the way to lose nothing: Save, before
+	/// closing.
+	pub const fn safe(message: MessageBox) -> Self {
+		Self { message, safe: true }
+	}
+}
+
+impl From<MessageBox> for Question {
+	fn from(message: MessageBox) -> Self {
+		Self { message, safe: false }
+	}
+}
+
+/// Whether a question of [`message_box_once`] is open in window `app`.
+pub fn any_open(app: &Tern) -> bool {
+	!app.asks.once.is_empty()
+}
+
+/// Asks `question` about `blocks` (none: about the window) unless the same
+/// one about them is open. Returns whether it opened one.
+///
+/// An open question goes on as the newest request says: closing a block and
+/// then its tab asks once, and the answer closes the tab.
+pub fn message_box_once(
+	app: &mut Tern,
+	blocks: &[u64],
+	question: impl Into<Question>,
+	then: impl FnOnce(&mut Tern, DialogResult) + 'static,
+) -> bool {
+	let question = question.into();
+	let mut blocks = blocks.to_vec();
+	blocks.sort_unstable();
+	let title = question.message.title.clone();
+	let then: Then = Box::new(then);
+	if let Some(open) = app
+		.asks
+		.once
+		.iter_mut()
+		.find(|open| open.blocks == blocks && open.title == title)
+	{
+		open.then = then;
+		return false;
+	}
+	app.asks
+		.once
+		.push(Once { blocks: blocks.clone(), title: title.clone(), then });
+	message_box_then(app, question, move |app: &mut Tern, result| {
+		let open = &mut app.asks.once;
+		if let Some(at) = open
+			.iter()
+			.position(|open| open.blocks == blocks && open.title == title)
+		{
+			let asked = open.swap_remove(at);
+			(asked.then)(app, result);
+		}
+	});
+	true
+}
+
+/// Shows `question` in the system's message box; its answer runs `then`.
+///
+/// A Linux window asks in an alert Tern draws instead ([`drawn`]): a
+/// `zenity` or `kdialog` box is a window of its own (`zenity` 4 takes no
+/// parent, a Wayland window has none to give), which can open behind Tern's.
+/// So does any other window whose system has no box to show, Android's
+/// included ([`system_box_then`]).
 pub fn message_box_then(
 	app: &mut Tern,
-	message: MessageBox,
+	question: impl Into<Question>,
 	then: impl FnOnce(&mut Tern, DialogResult) + 'static,
 ) {
-	let fallback = message.clone();
+	if cfg!(target_os = "linux") && app.system.attached() {
+		drawn(app, question.into(), then);
+	} else {
+		system_box_then(app, question, then);
+	}
+}
+
+/// [`message_box_then`] for a window that may not draw any more: a Linux one
+/// asks in the system's message box too. Without one Tern draws the question,
+/// so `then` never sees [`DialogResult::Unshown`].
+pub fn system_box_then(
+	app: &mut Tern,
+	question: impl Into<Question>,
+	then: impl FnOnce(&mut Tern, DialogResult) + 'static,
+) {
+	let question = question.into();
 	app.system
-		.message_box_then(message, move |app: &mut Tern, result| {
+		.message_box_then(question.message.clone(), move |app: &mut Tern, result| {
 			if matches!(result, DialogResult::Unshown) {
-				drawn(app, fallback, then);
+				drawn(app, question, then);
 			} else {
 				then(app, result);
 			}
@@ -835,7 +950,7 @@ struct Drawn {
 	/// The checkbox's state (false without one).
 	checked: Cell<bool>,
 	/// What runs with the answer; the first answer takes it.
-	then:    RefCell<Option<Box<dyn FnOnce(&mut Tern, DialogResult)>>>,
+	then:    RefCell<Option<Then>>,
 }
 
 impl Drawn {
@@ -856,15 +971,12 @@ impl Drawn {
 	}
 }
 
-/// Asks `message` in an alert over the panel, as the system's message box
+/// Asks `question` in an alert over the panel, as the system's message box
 /// would: its default button is the primary action (⏎), its cancel button
 /// answers Esc (the default does without one), the other buttons line up
 /// before them, and a title heads the message where it has one.
-fn drawn(
-	app: &mut Tern,
-	message: MessageBox,
-	then: impl FnOnce(&mut Tern, DialogResult) + 'static,
-) {
+fn drawn(app: &mut Tern, question: Question, then: impl FnOnce(&mut Tern, DialogResult) + 'static) {
+	let Question { message, safe } = question;
 	let MessageBox { kind, title, message, detail, buttons, default, cancel, checkbox } = message;
 	// `&` marks a Windows access key.
 	let mut labels: Vec<String> = buttons
@@ -882,15 +994,15 @@ fn drawn(
 	}
 	let default = default.min(labels.len() - 1);
 	let cancel = cancel.filter(|&c| c < labels.len());
-	let then: Box<dyn FnOnce(&mut Tern, DialogResult)> = Box::new(then);
+	let then: Then = Box::new(then);
 	let state = Rc::new(Drawn {
 		handle:  Cell::new(None),
 		checked: Cell::new(checkbox.as_ref().is_some_and(|(_, on)| *on)),
 		then:    RefCell::new(Some(then)),
 	});
 	let (heading, text) = match title {
-		Some(title) => (title, Some(message)),
-		None => (message, None),
+		Some(title) if title != message => (title, Some(message)),
+		_ => (message, None),
 	};
 	let warns = matches!(kind, MessageKind::Warning | MessageKind::Error);
 	let primary = Rc::clone(&state);
@@ -902,7 +1014,7 @@ fn drawn(
 			MessageKind::Question => Icon::Help,
 			MessageKind::Info | MessageKind::None => Icon::Info,
 		})
-		.danger(warns && cancel != Some(default))
+		.danger(warns && !safe && cancel != Some(default))
 		.primary(labels[default].clone(), move |doc| primary.answer(doc, default))
 		.on_close(move |doc| dismissed.answer(doc, cancel.unwrap_or(default)));
 	dialog = match cancel.filter(|&c| c != default) {
@@ -935,7 +1047,8 @@ fn drawn(
 			});
 		}
 	});
-	let handle = dialog.open(&mut app.ui, app.regions.panel);
+	let scope = over(app);
+	let handle = dialog.open(&mut app.ui, scope);
 	state.handle.set(Some(handle));
 }
 
@@ -968,7 +1081,7 @@ fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 			super::procs::confirmed(app, host, targets, signal);
 		},
 		Ask::Limit { tab, limits } if button == 0 => app.session.limit_tab(tab, limits),
-		Ask::QuitTern if button == 0 => app.quit = true,
+		Ask::QuitTern if button == 0 => super::windows::quit::confirmed(app),
 		Ask::ClearWebData(profile) if button == 0 => app.ui.clear_web_data(&profile),
 		Ask::DeleteProfile(name) if button == 0 => super::webdata::delete_profile(app, &name),
 		#[cfg(desktop)]
@@ -1036,6 +1149,86 @@ mod tests {
 			Some(Running { line: String::from("sleep 300"), started: web_time::Instant::now() });
 		assert!(pane.runs_program());
 		app
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_phone_warning_keeps_its_destructive_action_legible_in_light_mode() {
+		use stencil_ui::{color::Rgba, css::Property};
+
+		use crate::settings::ThemePref;
+
+		let mut app = sleeping(ConfirmClose::RunningPrograms);
+		app.session.settings.theme = ThemePref::Light;
+		app.apply_theme(false);
+		app.ui.set_viewport(390.0, 844.0, 3.0);
+		super::super::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		Command::ClosePane.run(&mut app);
+		app.render();
+		app.ui.update(0.0);
+		let [button] = app
+			.ui
+			.query_all(".mdl-alert .mdl-go.bad")
+			.expect("a selector")[..]
+		else {
+			panic!("one destructive action");
+		};
+		let computed = &app.ui.node(button).style().computed;
+		let ink = computed.color(Property::Color);
+		let tint = computed.color(Property::BackgroundColor);
+		// The phone button's translucent tint over a white sheet.
+		let bg = Rgba::WHITE
+			.premultiply()
+			.lerp(tint.with_alpha(1.0).premultiply(), tint.a());
+		let contrast = ink
+			.to_rgba8()
+			.rgb()
+			.contrast(bg.unpremultiply().to_rgba8().rgb());
+		assert!(contrast >= 4.5, "warning button contrast {contrast:.2}:1 < 4.5:1");
+	}
+
+	#[test]
+	#[cfg(native)]
+	fn closing_another_tab_with_the_phone_drawer_open_keeps_the_alert_on_screen() {
+		let mut app = sleeping(ConfirmClose::RunningPrograms);
+		let target = app.session.tab().expect("busy tab").id;
+		let other = app.session.new_space(Some(String::from("Other")));
+		app.ui.set_viewport(390.0, 844.0, 3.0);
+		super::super::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone client");
+		super::super::phone::open(&mut app);
+		for now in [0.0, 1000.0] {
+			stencil_window::update(&mut app, now);
+		}
+		assert!(app.ui.rect_now(app.regions.panel).raw().x > 0.0, "the drawer shifted the panel");
+		assert_eq!(guard::close(&mut app, guard::Target::Tab(target)), guard::Closing::Asking);
+		for now in [1100.0, 2000.0] {
+			stencil_window::update(&mut app, now);
+		}
+
+		let alert = app.asks.closing.expect("close confirmation");
+		let viewport = app.ui.viewport;
+		for node in [alert.card, alert.primary.expect("Close button")] {
+			let rect = app.ui.rect_now(node).raw();
+			assert!(
+				rect.w > 0.0
+					&& rect.h > 0.0
+					&& rect.x >= 0.0
+					&& rect.y >= 0.0
+					&& rect.x + rect.w <= viewport.w
+					&& rect.y + rect.h <= viewport.h,
+				"close confirmation must fit in the phone viewport: {rect:?}"
+			);
+		}
+		let cancel = app.ui.query_all(".mdl-cancel").expect("Cancel selector")[0];
+		assert!(app.ui.click(cancel));
+		app.drain_deferred();
+		assert!(app.asks.closing.is_none());
+		assert!(app.session.tab_by_id(target).is_some(), "Cancel keeps the busy tab");
+		assert_eq!(app.session.space, other, "Cancel stays in the current session");
 	}
 
 	/// Closing a busy block asks in a dialog Tern draws, never the system's
@@ -1217,16 +1410,40 @@ mod tests {
 		press(&mut app, stencil_ui::Key::Enter);
 		assert_eq!(drawn(&app), 0);
 		assert!(opened.get(), "⏎ opens the link");
+
+		// Only a default that loses something is red.
+		let warning = || MessageBox {
+			kind:     MessageKind::Warning,
+			title:    None,
+			message:  String::from("Close?"),
+			detail:   None,
+			buttons:  vec![String::from("Go on"), String::from("Cancel")],
+			default:  0,
+			cancel:   Some(1),
+			checkbox: None,
+		};
+		for (question, red) in [(warning().into(), true), (Question::safe(warning()), false)] {
+			super::drawn(&mut app, question, |_, _| {});
+			app.render();
+			let button = app.ui.focused().expect("the default button");
+			assert_eq!(app.ui.text_content(button), "Go on");
+			assert_eq!(app.ui.has_class(button, "bad"), red);
+			press(&mut app, stencil_ui::Key::Escape);
+		}
 	}
 
 	/// ⌘Q (Quit Tern) asks as closing the last window does: with a command
 	/// running and Running programs (the default) or Always, never with
 	/// Never; Cancel keeps Tern open and the program running, Quit quits.
+	/// Pressed again while it asks, it opens no second question; once
+	/// cancelled, it asks again.
 	#[test]
 	fn quitting_asks_first_while_a_program_is_busy() {
+		let mut app = sleeping(ConfirmClose::RunningPrograms);
 		for (button, quits) in [(1, false), (0, true)] {
-			let mut app = sleeping(ConfirmClose::RunningPrograms);
-			Command::Quit.run(&mut app);
+			for _ in 0..3 {
+				Command::Quit.run(&mut app);
+			}
 			assert!(!app.quit, "nothing quits before the answer");
 			let [id] = app.system.dialogs().collect::<Vec<_>>()[..] else {
 				panic!("one quit question is open");

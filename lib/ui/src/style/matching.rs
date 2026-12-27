@@ -1864,6 +1864,18 @@ impl AncestorDeps {
 				return None;
 			}
 		}
+		// Invalidation subjects match without a rule's `@scope` root or
+		// component `:host` (`MatchCx::new`): drop those context-bound
+		// pseudo-classes so the subject over-approximates rather than
+		// missing elements whose scope root is not the document root.
+		let stripped: Option<Box<[(Combinator, CompiledCompound)]>> =
+			parts.iter().any(|(_, c)| c.has_context_pseudo()).then(|| {
+				parts
+					.iter()
+					.map(|(link, c)| (*link, c.without_context_pseudos()))
+					.collect()
+			});
+		let parts = stripped.as_deref().unwrap_or(parts);
 		// Only `>` links to the ancestor compound are checked (against the
 		// subject's root); any other link is matched as a descendant one.
 		let ((link, head), tail) = parts.split_first().unwrap();
@@ -2712,6 +2724,76 @@ impl CompiledCompound {
 			})
 			.collect();
 		Self { state: ElementState::default(), pseudo, ..self }
+	}
+
+	/// Whether this compound (including nested selector lists) tests
+	/// `:scope` or `:host`, which depend on a rule's scope/host context.
+	fn has_context_pseudo(&self) -> bool {
+		self.pseudo.iter().any(|p| match p {
+			CompiledPseudo::Scope | CompiledPseudo::Host => true,
+			CompiledPseudo::Not(list) | CompiledPseudo::Is(list) => list
+				.iter()
+				.flat_map(Alternative::compounds)
+				.any(Self::has_context_pseudo),
+			CompiledPseudo::Has(list) => list
+				.iter()
+				.flat_map(|r| r.parts.iter().map(|(_, c)| c))
+				.any(Self::has_context_pseudo),
+			CompiledPseudo::NthChild { of: Some(list), .. } => {
+				list.iter().any(Self::has_context_pseudo)
+			},
+			_ => false,
+		})
+	}
+
+	/// Over-approximates this compound for context-free invalidation
+	/// matching by dropping `:scope` and `:host`. Negated, `:has()` and
+	/// `of S` predicates that mention them are dropped wholesale so
+	/// stripping cannot invert a negation into under-invalidation.
+	fn without_context_pseudos(&self) -> Self {
+		let pseudo = self
+			.pseudo
+			.iter()
+			.filter_map(|p| match p {
+				CompiledPseudo::Scope | CompiledPseudo::Host => None,
+				CompiledPseudo::Is(list) => Some(CompiledPseudo::Is(
+					list
+						.iter()
+						.map(|alt| {
+							Alternative(
+								alt.0
+									.iter()
+									.map(|(link, c)| (*link, c.without_context_pseudos()))
+									.collect(),
+							)
+						})
+						.collect(),
+				)),
+				CompiledPseudo::Not(list)
+					if list
+						.iter()
+						.flat_map(Alternative::compounds)
+						.any(Self::has_context_pseudo) =>
+				{
+					None
+				},
+				CompiledPseudo::Has(list)
+					if list
+						.iter()
+						.flat_map(|r| r.parts.iter().map(|(_, c)| c))
+						.any(Self::has_context_pseudo) =>
+				{
+					None
+				},
+				CompiledPseudo::NthChild { of: Some(list), .. }
+					if list.iter().any(Self::has_context_pseudo) =>
+				{
+					None
+				},
+				other => Some(other.clone()),
+			})
+			.collect();
+		Self { pseudo, ..self.clone() }
 	}
 
 	/// Whether one of this compound's `:is()` / `:not()` alternatives (nested

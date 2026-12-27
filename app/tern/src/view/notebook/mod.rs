@@ -201,8 +201,9 @@ pub struct NotebookView {
 	twice:       Option<(Twice, f64)>,
 	/// When the next autosave is due (document ms).
 	autosave_at: Option<f64>,
-	/// Closing was settled (saved, or its loss accepted).
-	settled:     bool,
+	/// Closing was settled (saved, or its loss accepted) for the notebook at
+	/// this [`Model::stamp`]: editing it asks again.
+	let_go:      Option<u64>,
 	/// A close waits on this block's question.
 	closing:     Option<io::Then>,
 	/// A gutter drag.
@@ -753,6 +754,14 @@ impl NotebookView {
 		self.model.as_ref().is_some_and(Model::dirty)
 	}
 
+	/// Whether closing loses changes its user did not let go of.
+	fn loses(&self) -> bool {
+		self
+			.model
+			.as_ref()
+			.is_some_and(|model| model.dirty() && self.let_go != Some(model.stamp()))
+	}
+
 	/// Whether the kernel runs or waits on something (world commands wait
 	/// for it).
 	pub fn busy(&self) -> bool {
@@ -982,7 +991,7 @@ fn mount(doc: &mut Document, body: NodeId, id: u64, block: &NotebookBlock) -> No
 		font: None,
 		twice: None,
 		autosave_at: None,
-		settled: false,
+		let_go: None,
 		closing: None,
 		drag: None,
 		grip: None,
@@ -1952,14 +1961,45 @@ pub fn guard_close(app: &mut Tern, target: guard::Target) -> bool {
 	io::ask_close(app, &blocks, io::Then::Close(target))
 }
 
-/// [`guard_close`] for quitting: true while it asks (the answer quits).
-pub fn guard_quit(app: &mut Tern) -> bool {
-	let blocks: Vec<u64> = app
-		.stage
+/// Every notebook block of the window.
+fn all_blocks(app: &Tern) -> Vec<u64> {
+	app.stage
 		.registered_views::<crate::view::notebook::NotebookView>()
 		.map(|v| v.id)
-		.collect();
+		.collect()
+}
+
+/// A quit begins: what earlier closes settled is asked about again.
+pub fn start_quit(app: &mut Tern) {
+	let blocks = all_blocks(app);
+	io::start_over(app, &blocks);
+}
+
+/// [`guard_close`] for quitting: true while it asks (the answer goes on
+/// with the quit [`start_quit`] began).
+pub fn guard_quit(app: &mut Tern) -> bool {
+	let blocks = all_blocks(app);
 	io::ask_close(app, &blocks, io::Then::Quit)
+}
+
+/// Whether the window's quit waits for saves here that can end: not one to
+/// a host out of reach, which waits for it to come back.
+pub fn quit_waits(app: &Tern) -> bool {
+	matches!(&app.notebooks.after_saves, Some((blocks, io::Then::Quit)) if blocks
+		.iter()
+		.all(|&id| !io::saving(app, id) || app.session.reaches(hosts::host_of(id))))
+}
+
+/// Goes on with a close whose saves ended ([`io::poll_close`]).
+pub fn poll_close(app: &mut Tern) -> bool {
+	io::poll_close(app)
+}
+
+/// Whether [`guard_quit`] would ask, or wait for a save.
+pub fn quit_loses(app: &Tern) -> bool {
+	app.stage
+		.registered_views::<crate::view::notebook::NotebookView>()
+		.any(|v| v.loses() || io::saving(app, v.id))
 }
 
 /// File menu item ids.
@@ -2532,8 +2572,46 @@ pub fn code_exit(app: &mut Tern, id: u64, exit: stencil_code::Exit) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use super::{code_id, code_of};
+
+	/// A new notebook in window `app`, with an unsaved cell.
+	#[cfg(desktop)]
+	pub(in crate::view) fn draft(app: &mut super::Tern) -> u64 {
+		super::new_notebook(app);
+		app.render();
+		let id = app.session.focus_id().expect("the notebook");
+		assert!(app.session.pane(id).is_some_and(|p| p.notebook().is_some()));
+		let deadline = web_time::Instant::now() + std::time::Duration::from_secs(10);
+		while app
+			.stage
+			.registered::<super::NotebookView>(id)
+			.is_none_or(|view| view.model.is_none())
+		{
+			assert!(web_time::Instant::now() < deadline, "the notebook never opened");
+			app.poll();
+			app.render();
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+		add_cell(app, id);
+		id
+	}
+
+	/// Collapses the input of notebook `id`'s selected cell.
+	#[cfg(desktop)]
+	pub(in crate::view) fn collapse_cell(app: &mut super::Tern, id: u64) {
+		let view = app.stage.registered::<super::NotebookView>(id).unwrap();
+		let key = view.model.as_ref().unwrap().selection.active;
+		super::ops::toggle_input(app, id, key);
+	}
+
+	/// Edits notebook `id`: a new cell.
+	#[cfg(desktop)]
+	pub(in crate::view) fn add_cell(app: &mut super::Tern, id: u64) {
+		use stencil_notebook::CellKind;
+
+		super::ops::insert(app, id, super::ops::Place::Below, CellKind::Code, false);
+	}
 
 	#[test]
 	fn editor_ids_round_trip_and_stay_out_of_sqlite_s() {
@@ -2551,6 +2629,43 @@ mod tests {
 			assert_eq!(code_of(code_id(block, 3)), Some((block, 3)));
 			let sqlite = crate::view::sqlite::code_id(block, 9);
 			assert_eq!(crate::view::sqlite::code_of(sqlite), Some((block, 9)));
+		}
+	}
+
+	/// Closing an unsaved notebook again while it asks opens no second
+	/// question; once cancelled, closing asks again.
+	#[cfg(desktop)]
+	#[test]
+	fn closing_an_unsaved_notebook_again_keeps_its_one_question() {
+		use crate::{
+			session::Session,
+			settings::{ConfirmClose, Settings},
+			view::{Tern, guard},
+		};
+
+		let dir = tempfile::tempdir().expect("tmp");
+		let settings = Settings {
+			shell: String::from("/bin/sh"),
+			confirm_close: ConfirmClose::Never,
+			..Settings::default()
+		};
+		let mut app = Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		let id = draft(&mut app);
+
+		for (button, closes) in [(2, false), (1, true)] {
+			for _ in 0..3 {
+				let asked = guard::close(&mut app, guard::Target::Pane(id));
+				assert_eq!(asked, guard::Closing::Asking);
+			}
+			let [question] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+				panic!("one question for three requests");
+			};
+			let result = stencil_window::system::DialogResult::Message { button, checked: false };
+			stencil_window::system::answer_dialog(&mut app, question, result);
+			assert_eq!(app.system.dialogs().count(), 0, "button {button}");
+			assert_eq!(app.session.pane(id).is_none(), closes, "button {button}");
 		}
 	}
 

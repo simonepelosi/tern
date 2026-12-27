@@ -1075,6 +1075,13 @@ fn nurbs_surfaces_tessellate() {
 	assert!((0..8).all(|t| winding(&mesh, t).z > 0.0));
 	assert_eq!(mesh.uvs.as_ref().unwrap()[one(&mesh, [1.0, 1.0, 0.0])], Vec2::ONE);
 
+	// Each axis fits separately, but 513 × 513 vertices exceed the grid limit.
+	let mut large = nurbs_surface(2, &flat, 2, &[0.0, 0.0, 1.0, 1.0]);
+	let step = large.kids.iter_mut().find(|k| k.name == "Step").unwrap();
+	step.props = vec![P::I32(512), P::I32(512)];
+	let bytes = binary(&single(large), 7400, false);
+	assert!(matches!(parse_bytes(&bytes), Err(Error::Empty)));
+
 	// A rational quadratic quarter circle swept along z: every vertex on
 	// the unit cylinder.
 	let w = std::f64::consts::FRAC_1_SQRT_2;
@@ -1086,6 +1093,35 @@ fn nurbs_surfaces_tessellate() {
 	assert!(mesh.positions.len() >= 6);
 	for p in &mesh.positions {
 		assert!((p[0].hypot(p[1]) - 1.0).abs() < 1e-5, "{p:?}");
+	}
+}
+
+#[test]
+fn nurbs_curve_sampling_at_and_beyond_the_limit() {
+	// A corner halfway through the first unit must survive when every span fits.
+	// Beyond the limit, even a large finite knot domain must give finite
+	// positions.
+	for (spans, scale) in [(1024, 1.0), (1025, 1e303)] {
+		let mut points = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0];
+		let mut knots = vec![0.0, 0.0, 0.5 * scale];
+		for i in 2..=spans {
+			points.extend([f64::from(i), 0.0, 0.0, 1.0]);
+			knots.push(f64::from(i) * scale);
+		}
+		knots.push(f64::from(spans) * scale);
+		let curve = obj("Geometry", 2, "curve", "NurbsCurve", vec![
+			n("Order", vec![P::I32(2)], vec![]),
+			n("Points", vec![P::Ad(points)], vec![]),
+			n("KnotVector", vec![P::Ad(knots)], vec![]),
+		]);
+		let mesh = load(&single(curve));
+		assert_eq!(mesh.stats.lines, 1024);
+		assert!(mesh.positions.iter().all(|p| p.is_finite()));
+		one(&mesh, [0.0, 0.0, 0.0]);
+		one(&mesh, [spans as f32, 0.0, 0.0]);
+		if spans == 1024 {
+			one(&mesh, [1.0, 1.0, 0.0]);
+		}
 	}
 }
 
@@ -1330,6 +1366,21 @@ fn malformed_and_truncated_input() {
 		+ 13;
 	corrupt[at..at + 4].copy_from_slice(&[0xff; 4]);
 	assert!(matches!(parse_bytes(&corrupt), Err(Error::Empty)));
+}
+
+#[test]
+fn oversized_compressed_vertices_are_skipped() {
+	// Only the declared double count exceeds 64 MiB. Keep the valid zlib stream
+	// tiny.
+	let mut bytes =
+		binary(&single(geometry(2, TRIANGLE.to_vec(), vec![0, 1, -3], vec![])), 7400, true);
+	let at = bytes
+		.array_windows()
+		.position(|w| w == b"Verticesd")
+		.unwrap()
+		+ 9;
+	bytes[at..at + 4].copy_from_slice(&8_388_609u32.to_le_bytes());
+	assert!(matches!(parse_bytes(&bytes), Err(Error::Empty)));
 }
 
 #[test]

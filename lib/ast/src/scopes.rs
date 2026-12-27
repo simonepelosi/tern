@@ -41,58 +41,13 @@ pub fn enclosing_scopes(
 	line: usize,
 ) -> Vec<ScopeHeader> {
 	let mut scopes = Vec::new();
-	let root = tree.root_node();
-	collect_scopes(root, text, line, &mut scopes);
+	covering(tree, line, |node, start_row, end_row| {
+		scopes.extend(node_to_scope(node, text, start_row, end_row));
+	});
 	// Deduplicate scopes that share the exact same header line (e.g., an export
 	// wrapper around a class or a decorated function).
 	scopes.dedup_by(|later, kept| later.line == kept.line);
 	scopes
-}
-
-#[cfg(native)]
-fn collect_scopes(
-	node: tree_sitter::Node<'_>,
-	text: &impl SourceText,
-	line: usize,
-	out: &mut Vec<ScopeHeader>,
-) {
-	let start_row = node.start_position().row;
-	let mut end_row = node.end_position().row;
-	if node.end_position().column == 0 && end_row > start_row {
-		end_row -= 1;
-	}
-	if line < start_row || line > end_row {
-		return;
-	}
-
-	if end_row > start_row
-		&& let Some(scope) = node_to_scope(node, text, start_row, end_row)
-	{
-		out.push(scope);
-	}
-
-	let mut cursor = node.walk();
-	if cursor.goto_first_child() {
-		loop {
-			let child = cursor.node();
-			if child.is_named() {
-				let cs = child.start_position().row;
-				let mut ce = child.end_position().row;
-				if child.end_position().column == 0 && ce > cs {
-					ce -= 1;
-				}
-				if line >= cs && line <= ce {
-					collect_scopes(child, text, line, out);
-					// Only one sibling can cover `line` cleanly; stop after
-					// matching.
-					break;
-				}
-			}
-			if !cursor.goto_next_sibling() {
-				break;
-			}
-		}
-	}
 }
 
 /// Invokes `visit(start_line, end_line)` for each enclosing multi-line scope
@@ -106,46 +61,59 @@ pub fn enclosing_scope_lines(
 	mut visit: impl FnMut(usize, usize),
 ) {
 	let mut last_line: Option<usize> = None;
-	let mut cursor = tree.walk();
-	loop {
-		let node = cursor.node();
-		let start_row = node.start_position().row;
-		let mut end_row = node.end_position().row;
-		if node.end_position().column == 0 && end_row > start_row {
-			end_row -= 1;
-		}
-		if line < start_row || line > end_row {
-			break;
-		}
-		if end_row > start_row && scope_kind(node.kind()).is_some() && last_line != Some(start_row) {
+	covering(tree, line, |node, start_row, end_row| {
+		if scope_kind(node.kind()).is_some() && last_line != Some(start_row) {
 			last_line = Some(start_row);
 			visit(start_row, end_row);
 		}
+	});
+}
+
+/// Hands each multi-line node covering 0-based `line` to `visit` with its
+/// first and last line, outermost first.
+#[cfg(native)]
+fn covering<'t>(
+	tree: &'t tree_sitter::Tree,
+	line: usize,
+	mut visit: impl FnMut(tree_sitter::Node<'t>, usize, usize),
+) {
+	let mut cursor = tree.walk();
+	loop {
+		let node = cursor.node();
+		let (start_row, end_row) = rows(node);
+		if line < start_row || line > end_row {
+			return;
+		}
+		if end_row > start_row {
+			visit(node, start_row, end_row);
+		}
 		// Descend into the single named child covering `line`.
 		if !cursor.goto_first_child() {
-			break;
+			return;
 		}
-		let mut found = false;
 		loop {
 			let child = cursor.node();
-			if child.is_named() {
-				let cs = child.start_position().row;
-				let mut ce = child.end_position().row;
-				if child.end_position().column == 0 && ce > cs {
-					ce -= 1;
-				}
-				if line >= cs && line <= ce {
-					found = true;
-					break;
-				}
-			}
-			if !cursor.goto_next_sibling() {
+			let (start_row, end_row) = rows(child);
+			if child.is_named() && line >= start_row && line <= end_row {
 				break;
 			}
+			if !cursor.goto_next_sibling() {
+				return;
+			}
 		}
-		if !found {
-			break;
-		}
+	}
+}
+
+/// The first and last line `node` has text on: one ending at a line's start
+/// ends on the line before.
+#[cfg(native)]
+fn rows(node: tree_sitter::Node<'_>) -> (usize, usize) {
+	let start = node.start_position().row;
+	let end = node.end_position();
+	if end.column == 0 && end.row > start {
+		(start, end.row - 1)
+	} else {
+		(start, end.row)
 	}
 }
 

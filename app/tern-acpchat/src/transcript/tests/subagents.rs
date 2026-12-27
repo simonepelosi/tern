@@ -430,7 +430,7 @@ fn costs_keep_their_currency() {
 	apply(&mut t, usage(1.0), 900);
 	t.submit("hi", 0, 1_000);
 	apply(&mut t, usage(1.42), 1_100);
-	let session = t.session.usage.as_ref().and_then(|u| u.cost.as_ref());
+	let session = t.session.cost.as_ref();
 	assert_eq!(session, Some(&cost(1.42, "EUR")));
 	let spent = turn(&t, 1).cost.as_ref().expect("the turn's cost");
 	assert!((spent.amount - 0.42).abs() < 1e-9 && spent.currency == "EUR", "{spent:?}");

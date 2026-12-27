@@ -468,13 +468,14 @@ pub fn moving(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 		let Some(ts) = grid.fingers.tsel.as_ref().filter(|t| t.on) else {
 			return;
 		};
-		handled = true;
 		if ts.held {
+			handled = true;
 			return;
 		}
 		let Some(drag) = ts.drag else {
 			return;
 		};
+		handled = true;
 		let Some(term) = term else {
 			return;
 		};

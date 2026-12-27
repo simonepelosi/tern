@@ -686,29 +686,67 @@ pub fn markdown(nb: &Notebook, stem: &str) -> (String, Vec<(String, Vec<u8>)>) {
 	(out.trim_start_matches(['\r', '\n']).to_owned(), files)
 }
 
-/// Adds or replaces a file.
-fn add_file(files: &mut Vec<(String, Vec<u8>)>, path: String, bytes: Vec<u8>) {
-	match files.iter_mut().find(|(existing, _)| *existing == path) {
-		Some(file) => file.1 = bytes,
-		None => files.push((path, bytes)),
+/// Adds a file and returns its unique path for the Markdown link.
+fn add_file<'a>(
+	files: &'a mut Vec<(String, Vec<u8>)>,
+	dir: &str,
+	name: &str,
+	bytes: Vec<u8>,
+) -> &'a str {
+	let index = files.len();
+	let mut n = index;
+	let mut path = format!("{dir}/{name}");
+	while files
+		.iter()
+		.any(|(other, _)| other.eq_ignore_ascii_case(&path))
+	{
+		n += 1;
+		path = format!("{dir}/{n}-{name}");
 	}
+	files.push((path, bytes));
+	&files[index].0
+}
+
+/// Extracts a single safe filename component, rejecting path separators,
+/// traversal, NUL bytes, Windows drive prefixes and device names.
+fn sanitize_export_filename(raw: &str) -> Option<&str> {
+	let base = raw.rsplit(['/', '\\']).next()?;
+	let stem = base.split('.').next()?.trim_ascii_end();
+	let port = stem
+		.as_bytes()
+		.split_first_chunk::<3>()
+		.is_some_and(|(kind, digit)| {
+			(kind.eq_ignore_ascii_case(b"COM") || kind.eq_ignore_ascii_case(b"LPT"))
+				&& matches!(digit, [b'0'..=b'9'] | [0xc2, 0xb9 | 0xb2 | 0xb3])
+		});
+	if base.is_empty()
+		|| base.ends_with([' ', '.'])
+		|| base.contains('\0')
+		|| base.contains(':')
+		|| port
+		|| ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+			.iter()
+			.any(|device| stem.eq_ignore_ascii_case(device))
+	{
+		return None;
+	}
+	Some(base)
 }
 
 /// Saves a cell's attachments under `dir` and points its `attachment:`
 /// references at them (`ExtractAttachmentsPreprocessor`).
 fn extract_attachments(cell: &Cell, dir: &str, files: &mut Vec<(String, Vec<u8>)>) -> String {
 	let mut source = cell.source.clone();
-	for (name, bundle) in cell.attachments.iter().flatten() {
-		let file = name.rsplit('/').next().unwrap_or(name);
-		if file.is_empty() {
+	for (name, bundle) in cell.attachments.iter().flatten().rev() {
+		if name.is_empty() {
 			continue;
 		}
 		let Some(data) = bundle.attachment_key().and_then(|key| bundle.text(key)) else {
 			continue;
 		};
-		let path = format!("{dir}/{file}");
-		add_file(files, path.clone(), decode_lenient(data.as_bytes()));
-		source = source.replace(&format!("attachment:{name}"), &path);
+		let file = sanitize_export_filename(name).unwrap_or("attachment");
+		let path = add_file(files, dir, file, decode_lenient(data.as_bytes()));
+		source = source.replace(&format!("attachment:{name}"), &path_url(path));
 	}
 	source
 }
@@ -783,7 +821,7 @@ fn extract_output<'a>(
 		let name = match metadata
 			.get("filename")
 			.and_then(Value::as_str)
-			.filter(|n| !n.is_empty())
+			.and_then(sanitize_export_filename)
 		{
 			Some(name)
 				if name
@@ -795,9 +833,8 @@ fn extract_output<'a>(
 			Some(name) => format!("{name}.{ext}"),
 			None => format!("output_{cell}_{index}.{ext}"),
 		};
-		let path = format!("{dir}/{name}");
-		add_file(files, path.clone(), bytes);
-		names.insert(mime, path);
+		let path = add_file(files, dir, &name, bytes);
+		names.insert(mime, path.to_owned());
 	}
 	names
 }
@@ -1211,6 +1248,34 @@ mod tests {
 			} else {
 				assert!(bytes.starts_with(b"<?xml"), "{name}");
 			}
+		}
+	}
+
+	#[test]
+	fn exported_files_stay_in_their_folder_and_apart() {
+		let nb = Notebook::parse(
+			r#"{"nbformat":4,"nbformat_minor":5,"metadata":{},"cells":[
+			{"id":"a","cell_type":"code","execution_count":1,"metadata":{},"source":"","outputs":[
+			{"output_type":"display_data","metadata":{"filename":"../../one/plot.png"},"data":{"image/png":"b25l"}},
+			{"output_type":"display_data","metadata":{"filename":"..\\two\\Plot.png"},"data":{"image/png":"dHdv"}},
+			{"output_type":"display_data","metadata":{"filename":"NUL.png"},"data":{"image/png":"bnVs"}}]},
+			{"id":"b","cell_type":"markdown","metadata":{},"source":"![up](attachment:../../plot.png)",
+			"attachments":{"../../plot.png":{"image/png":"dXA="}}}]}"#,
+		)
+		.unwrap();
+		let (text, files) = markdown(&nb, "n");
+		let bytes: Vec<&[u8]> = files.iter().map(|(_, bytes)| bytes.as_slice()).collect();
+		assert_eq!(bytes, [b"one".as_slice(), b"two", b"nul", b"up"]);
+		let mut seen = Vec::new();
+		for (path, _) in &files {
+			let name = path
+				.strip_prefix("n_files/")
+				.expect("inside the export's folder");
+			assert!(!name.contains(['/', '\\']) && name != "..", "{path}");
+			assert!(!name.to_ascii_lowercase().starts_with("nul"), "{path}");
+			assert!(!seen.contains(&path.to_ascii_lowercase()), "{path} is written twice");
+			seen.push(path.to_ascii_lowercase());
+			assert!(text.contains(&format!("({path})")), "{path} is not linked in {text}");
 		}
 	}
 

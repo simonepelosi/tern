@@ -335,3 +335,39 @@ func TestParserDropsOversizedClipboardPacket(t *testing.T) {
 		}
 	})
 }
+
+// Bytes of an incomplete sequence are looked at once: a final byte put among
+// those already read goes unseen.
+func TestIncompleteSequencesAreReadOnce(t *testing.T) {
+	for _, tc := range []struct{ start, end string }{
+		{"\x1b[1111", "1A"},
+		{"\x1b[1 !!", "!A"},
+		{"\x1b]1111", "1\x07"},
+	} {
+		var d KeyDecoder
+		d.Feed([]byte(tc.start))
+		d.buf[3] = tc.end[1]
+		if d.Feed([]byte(tc.end[:1])); len(d.buf) != len(tc.start)+1 {
+			t.Errorf("KeyDecoder read %q again", tc.start)
+		}
+		if d.Feed([]byte(tc.end[1:])); len(d.buf) != 0 {
+			t.Errorf("KeyDecoder held %q past its end", tc.start+tc.end)
+		}
+		if got := d.Feed([]byte("\x1b[1;5A")); len(got) != 1 || !got[0].Is("ctrl+up") {
+			t.Errorf("after %q: %v", tc.start+tc.end, got)
+		}
+		if tc.start[1] != '[' {
+			continue
+		}
+		var p Parser
+		p.Feed([]byte(tc.start))
+		p.buf[3] = 'A'
+		if got := p.Feed([]byte(tc.end[:1])); got != nil {
+			t.Errorf("Parser read %q again: %v", tc.start, got)
+		}
+		p.Feed([]byte(tc.end[1:]))
+		if got := p.Feed([]byte("\x1b[?1c")); len(got) != 1 || !got[0].DA1 {
+			t.Errorf("after %q: %v", tc.start+tc.end, got)
+		}
+	}
+}

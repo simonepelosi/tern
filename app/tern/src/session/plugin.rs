@@ -1187,7 +1187,7 @@ impl Session {
 			reason = "no plugins run in this process here"
 		)
 	)]
-	pub(super) fn hook_here(&self, heard: usize, exits: &[(u64, i32)]) {
+	pub(super) fn hook_here(&self, heard: usize, exits: &[(u64, i32, bool)]) {
 		#[cfg(desktop)]
 		{
 			use crate::plugins::Event;
@@ -1197,12 +1197,8 @@ impl Session {
 			let here = |pane: u64| hosts::host_of(pane) == LOCAL;
 			for event in self.plugin.events.get(heard..).unwrap_or_default() {
 				let hook = match event {
-					Event::CommandStarted { pane, line } => HostEvent::CommandStarted {
-						pane: *pane,
-						line: line.clone(),
-						cwd:  self
-							.pane(*pane)
-							.map(|p| p.dir.path.to_string_lossy().into_owned()),
+					Event::CommandStarted { pane, line, cwd } => {
+						HostEvent::CommandStarted { pane: *pane, line: line.clone(), cwd: cwd.clone() }
 					},
 					Event::CommandFinished { pane, line, status, took_ms } => {
 						HostEvent::CommandFinished {
@@ -1222,7 +1218,7 @@ impl Session {
 					local.runtime.hook(hook);
 				}
 			}
-			for &(pane, status) in exits.iter().filter(|(pane, _)| here(*pane)) {
+			for &(pane, status, _) in exits.iter().filter(|(pane, ..)| here(*pane)) {
 				local.runtime.hook(HostEvent::PaneExited { pane, status });
 			}
 		}

@@ -71,7 +71,7 @@ use std::{
 	io::{self, Write as _},
 	path::{Path, PathBuf},
 	thread::JoinHandle,
-	time::{Duration, SystemTime},
+	time::{Duration, Instant, SystemTime},
 };
 
 use bytes::Bytes;
@@ -1159,12 +1159,7 @@ pub(super) fn restartable(line: &str) -> bool {
 /// where a pipe has no directory, `<pipe name>.state` in the state
 /// directory).
 pub(super) fn path(socket: &Path) -> Option<PathBuf> {
-	let unset = |key: &str| {
-		(key != super::SOCKET_ENV)
-			.then(|| std::env::var_os(key))
-			.flatten()
-	};
-	let own = super::socket_path_in(Env::new(&unset));
+	let own = super::default_socket_path_in(Env::current());
 	if own.as_deref() == Some(socket) {
 		return state_dir().map(|dir| dir.join(FILE));
 	}
@@ -1247,7 +1242,16 @@ pub(super) fn hold(marker: &Path) -> io::Result<()> {
 
 /// Whether the held marker `marker` is there.
 pub(super) fn is_held(marker: &Path) -> bool {
-	marker.exists()
+	check_held(marker).unwrap_or(false)
+}
+
+/// A remote login must distinguish a missing marker from a failed lookup.
+pub(super) fn check_held(marker: &Path) -> io::Result<bool> {
+	match std::fs::symlink_metadata(marker) {
+		Ok(_) => Ok(true),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+		Err(error) => Err(error),
+	}
 }
 
 /// Removes the held marker `marker`, if it is there.
@@ -1517,9 +1521,9 @@ impl Assembler {
 pub(super) struct Store {
 	/// The file (`None`: nowhere to keep it).
 	path:   Option<PathBuf>,
-	/// Updates for the thread (started with the first save); deltas coalesce in
-	/// order.
-	tx:     Option<Sender<StateUpdate>>,
+	/// One snapshot may wait behind the one being written. Further changes
+	/// stay dirty in the daemon until the writer takes the queued snapshot.
+	tx:     Option<Sender<(Instant, StateUpdate)>>,
 	/// The thread.
 	thread: Option<JoinHandle<()>>,
 	/// Initial pane snapshots loaded on restore or handoff, moved into the
@@ -1621,38 +1625,51 @@ impl Store {
 		}
 	}
 
-	/// Hands `update` to the writing thread.
+	/// Whether the next autosave would have to wait for the writer.
+	pub(super) fn pending(&self) -> bool {
+		self.tx.as_ref().is_some_and(Sender::is_full)
+	}
+
+	/// Connects the single producer to its writer.
+	pub(super) fn connect_writer(&mut self) -> Receiver<(Instant, StateUpdate)> {
+		let (tx, rx) = flume::bounded(1);
+		self.tx = Some(tx);
+		rx
+	}
+
+	/// Autosaves check [`Self::pending`] before snapshotting. Only a final
+	/// save (shutdown or handoff) may wait here: it must flush before closing.
 	pub(super) fn save(&mut self, update: StateUpdate) {
 		let Some(path) = &self.path else {
 			return;
 		};
 		if self.tx.is_none() {
-			let (tx, rx) = flume::unbounded();
 			let path = path.clone();
+			let rx = self.connect_writer();
 			let seed = std::mem::take(&mut self.seed);
-			let thread = match stencil_thread::Builder::new(
-				"tern-daemon-state",
-				stencil_thread::Qos::Background,
-			)
-			.spawn(move || write_all(&path, &rx, seed))
-			{
-				Ok(thread) => thread,
-				Err(error) => {
-					tracing::error!(error = %error, "cannot start daemon state writer");
-					return;
-				},
-			};
-			self.tx = Some(tx);
+			let thread =
+				match stencil_thread::Builder::new("tern-daemon-state", stencil_thread::Qos::Utility)
+					.spawn(move || write_all(&path, &rx, seed))
+				{
+					Ok(thread) => thread,
+					Err(error) => {
+						self.tx = None;
+						tracing::error!(error = %error, "cannot start daemon state writer");
+						return;
+					},
+				};
 			self.thread = Some(thread);
 		}
 		if let Some(tx) = &self.tx
-			&& tx.send(update).is_err()
+			&& tx.send((Instant::now(), update)).is_err()
 		{
 			tracing::error!("daemon state writer stopped");
 		}
 	}
 
-	/// Waits for the last write.
+	/// Waits for the last write. The writer the next save starts knows none
+	/// of the panes saved before: each is saved whole again, or leaves the
+	/// state file.
 	pub(super) fn close(&mut self) {
 		self.tx = None;
 		if let Some(thread) = self.thread.take()
@@ -1676,20 +1693,23 @@ pub fn read_state(path: &Path) -> io::Result<State> {
 /// The writing thread: merges incoming updates in order (coalescing any queued
 /// updates without dropping dirty pane snapshots), then caps and saves only the
 /// dirty pane shards and the manifest off the daemon event loop.
-fn write_all(path: &Path, rx: &Receiver<StateUpdate>, seed: Vec<PaneState>) {
+fn write_all(path: &Path, rx: &Receiver<(Instant, StateUpdate)>, seed: Vec<PaneState>) {
 	let mut log = Log::new(path);
 	let mut assembler = Assembler::with_seed(seed);
 	let mut retire = Vec::new();
-	while let Ok(update) = rx.recv() {
+	while let Ok((queued, update)) = rx.recv() {
+		let started = Instant::now();
+		let wait_ms = started.duration_since(queued).as_millis();
 		retire.extend(update.retire_snapshots);
 		let mut meta = assembler.apply(update.kind);
-		while let Ok(newer) = rx.try_recv() {
+		if let Ok((_, newer)) = rx.try_recv() {
 			retire.extend(newer.retire_snapshots);
 			meta = assembler.apply(newer.kind);
 		}
 		let manifest = assembler.manifest(&meta);
 		let _span = tracing::debug_span!(
 			"daemon_state_save",
+			wait_ms,
 			count = manifest.panes.len(),
 			dirty = assembler.dirty.len()
 		)
@@ -1711,7 +1731,13 @@ fn write_all(path: &Path, rx: &Receiver<StateUpdate>, seed: Vec<PaneState>) {
 						},
 					}
 				}
-				tracing::debug!(bytes, "daemon state saved");
+				tracing::debug!(
+					bytes,
+					wait_ms,
+					write_ms = started.elapsed().as_millis(),
+					pending = rx.len(),
+					"daemon state saved"
+				);
 			},
 			Err(error) => {
 				tracing::error!(path = %path.display(), error = %error, "cannot save daemon state");

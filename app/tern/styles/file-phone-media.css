@@ -21,7 +21,9 @@
 				}
 				> .ed-bar {
 					inset: 12px 12px auto auto;
+					margin: 0;
 					width: auto;
+					min-width: 0;
 					height: auto;
 					padding: 0;
 					border-radius: 50%;
@@ -75,6 +77,37 @@
 			.ed-mdl-pill {
 				align-items: center;
 				gap: 4px;
+				@media (max-width: 359px) {
+					gap: 2px;
+				}
+			}
+			/* short of room the zoom chip drops to its glyph, beside a whole ⓘ
+		   and Share */
+			&[data-mode='image'] > .ed-bar {
+				.ed-tools {
+					flex: 0 10000 auto;
+					min-width: calc(var(--ed-pill-ic) + 4px + var(--tp-ctl));
+					@media (max-width: 359px) {
+						min-width: calc(var(--ed-pill-ic) + 2px + var(--tp-ctl));
+					}
+				}
+				.ed-img-tools,
+				.ed-img-pill {
+					flex: 0 1 auto;
+					min-width: 0;
+				}
+				.ed-ph-end {
+					flex: none;
+				}
+			}
+			/* these pills hold the most beside the switch */
+			&:is([data-mode='image'], [data-mode='model']) .mode-seg::part(segment) {
+				@media (max-width: 389px) {
+					padding: 0 4px;
+				}
+				@media (max-width: 359px) {
+					font-size: 12px;
+				}
 			}
 			/* bare glyphs: ⓘ, ⌂, Share; a plate only under the finger */
 			.ed-img-info,
@@ -84,8 +117,9 @@
 				display: inline-flex;
 				align-items: center;
 				justify-content: center;
-				width: 40px;
-				height: 40px;
+				width: var(--ed-pill-ic);
+				height: var(--ed-pill-ic);
+				min-width: var(--ed-pill-ic);
 				margin-right: 0;
 				padding: 0;
 				border-radius: var(--ctl-r-touch);
@@ -104,14 +138,21 @@
 					height: 20px;
 				}
 			}
+			.ed-img-info,
+			.ed-mdl-home {
+				flex: none;
+			}
 			/* the zoom chip: where the zoom is, a tap to the other level; a flat chip */
 			.ed-zchip {
+				flex: 0 1 auto;
+				min-width: var(--tp-ctl);
 				display: inline-flex;
+				flex-wrap: wrap;
 				align-items: center;
 				justify-content: center;
-				gap: 6px;
-				height: 32px;
-				min-width: 76px;
+				gap: 0 6px;
+				height: var(--ed-pill-ctl);
+				overflow: hidden;
 				padding: 0 12px;
 				border-radius: var(--ctl-r-touch);
 				font: 500 14px/1 var(--sans);
@@ -124,19 +165,36 @@
 					transform: scale(0.97);
 					transition: transform 0.1s var(--out);
 				}
+				/* the chip's height, so the label under it is out of sight */
 				.ico {
 					width: 14px;
-					height: 14px;
+					height: 100%;
+				}
+				/* `Fit` and `100%` in one width */
+				.ed-zchip-t {
+					min-width: 32px;
+					text-align: center;
+					white-space: nowrap;
 				}
 			}
 			/* VRML's navigation: one flat chip, a tap to the next mode */
 			.ed-mdl-navchip {
 				display: inline-flex;
 				align-items: center;
-				height: 32px;
+				justify-content: center;
+				min-width: var(--tp-ctl);
+				height: var(--ed-pill-ctl);
 				padding: 0 12px;
 				border-radius: var(--ctl-r-touch);
 				font: 500 14px/1 var(--sans);
+				white-space: nowrap;
+				@media (max-width: 429px) {
+					padding: 0 8px;
+				}
+				@media (max-width: 359px) {
+					padding: 0 4px;
+					font-size: 12px;
+				}
 				color: var(--t1);
 				background-color: var(--fill-2);
 				transition: transform 0.3s var(--out);

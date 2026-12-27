@@ -220,8 +220,8 @@ pub struct Hosts {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Place<'a> {
 	/// What the chip reads (`stencil`, `~/notes`), its leading directories
-	/// giving way before its last one. Empty: no chip (the host shows it
-	/// elsewhere, or doesn't know).
+	/// giving way before its last one. Empty: no chip (the host doesn't
+	/// know where the program works).
 	pub label: &'a str,
 	/// The whole path: the chip's tooltip.
 	pub path:  &'a str,
@@ -1762,6 +1762,12 @@ pub struct Host {
 	/// The document shown on return or a conversation switch. Its blocks
 	/// are not live arrivals even if mounted several frames later.
 	settled_through:       Option<EpochId>,
+	/// The document whose notices are old news ([`State::old_notice`]): the
+	/// one settled, or the one the view first came into sight with. Apart
+	/// from [`Self::settled_through`], as a chat that comes in sight
+	/// ([`View::open_cold`]) settles its messages but shows its notices, and
+	/// one still at its opening hides its old notices but plays the rest.
+	notices_through:       Option<EpochId>,
 	/// [`Surface::listens`] at the last sync, or the surface hibernated
 	/// (its controls' events are the host's to wake the program with):
 	/// controls flip only then.
@@ -1803,6 +1809,7 @@ impl Host {
 	fn settle(&mut self, now: f64, epoch: EpochId) {
 		self.back = Some(now);
 		self.settled_through = Some(epoch);
+		self.notices_through = Some(epoch);
 	}
 
 	/// Ends the catch-up of a frame before `now` ([`Host::back`]).

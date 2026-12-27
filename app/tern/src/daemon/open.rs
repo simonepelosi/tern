@@ -823,8 +823,8 @@ fn daemon(window: Option<&str>) -> io::Result<(Script, Option<u64>)> {
 		)
 	})?;
 	let connected = match window {
-		Some(key) => Script::connect_in(&socket, key),
-		None => Script::connect_here_in(&socket),
+		Some(key) => Script::connect_cli_in(&socket, key),
+		None => Script::connect_cli_here_in(&socket),
 	};
 	let script = match connected {
 		Ok(script) => script,
@@ -938,7 +938,7 @@ fn start_daemon(socket: &Path, window: &str) -> io::Result<Script> {
 	super::client::start_daemon(&std::env::current_exe()?, socket)?;
 	let deadline = Instant::now() + DAEMON_STARTUP;
 	loop {
-		match Script::connect_in(socket, window) {
+		match Script::connect_cli_in(socket, window) {
 			Ok(script) => return Ok(script),
 			Err(error) if Instant::now() >= deadline => return Err(error),
 			Err(_) => thread::sleep(Duration::from_millis(10)),

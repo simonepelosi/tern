@@ -216,7 +216,9 @@ pub fn proj_local(g: &Geom, lx: f64, ly: f64, par: Option<&Par>) -> Projected {
 ///
 /// A child of the card at slot `parent` stays on that card's side; children
 /// of the front card (`parent` 0, of which `kids` came before) alternate
-/// sides; past [`SLOTS`] they spread by 1.5 per card.
+/// sides. Past [`SLOTS`] cards spread by 1.5 slots per card, falling back
+/// to the widest open gap when that would put one on the front sheet or
+/// on an earlier card.
 pub fn slot(used: &[f64], parent: f64, kids: usize) -> f64 {
 	let order: Vec<f64> = if parent == 0.0 {
 		if kids % 2 == 1 {
@@ -238,12 +240,52 @@ pub fn slot(used: &[f64], parent: f64, kids: usize) -> f64 {
 			.chain(SLOTS)
 			.collect()
 	};
+	if let Some(named) = order.into_iter().find(|k| !used.contains(k)) {
+		return named;
+	}
+	overflow_slot(used)
+}
+
+/// Keep the usual spread where it fits, then fill open gaps.
+fn overflow_slot(used: &[f64]) -> f64 {
+	const FRONT: f64 = S * 0.75;
+	// The first overflow card at 60° still peeks out above the front sheet.
 	#[expect(clippy::cast_precision_loss, reason = "card counts are tiny")]
 	let spread = used.len() as f64 * 1.5;
-	order
-		.into_iter()
-		.find(|k| !used.contains(k))
-		.unwrap_or(spread)
+	let angle = wrap(spread * S);
+	if angle.abs() >= FRONT && used.iter().all(|&k| wrap(k * S - angle).abs() > 1e-6) {
+		return spread;
+	}
+
+	let mut angles = Vec::with_capacity(used.len() + 1);
+	angles.push(0.0);
+	angles.extend(used.iter().map(|&k| wrap(k * S)));
+	angles.sort_by(f64::total_cmp);
+
+	let mut best_mid = 180.0_f64;
+	let mut best_gap = -1.0_f64;
+	for i in 0..angles.len() {
+		let a = angles[i];
+		let b = if i + 1 < angles.len() {
+			angles[i + 1]
+		} else {
+			angles[0] + 360.0
+		};
+		let gap = b - a;
+		let mid = wrap(a + gap / 2.0);
+		if mid.abs() < FRONT {
+			continue;
+		}
+		// Prefer wider gaps; break near-ties toward the back of the ring
+		// (larger `|mid|`, e.g. `-160°` / `180°` before filling front edges).
+		let better = gap > best_gap + 1e-6
+			|| ((gap - best_gap).abs() <= 1e-6 && mid.abs() > best_mid.abs() + 1e-6);
+		if better {
+			best_gap = gap;
+			best_mid = mid;
+		}
+	}
+	best_mid / S
 }
 
 /// JavaScript's `Math.sign` (0 stays 0).
@@ -319,8 +361,24 @@ mod tests {
 		assert_eq!(used, [1.0, -1.0, 2.0, -2.0]);
 		// A child of the card below the front stays below.
 		assert_eq!(slot(&used, -1.0, 0), -3.0);
-		// Past the named slots they spread out.
-		let full: Vec<f64> = SLOTS.to_vec();
-		assert!((slot(&full, 0.0, 7) - 10.5).abs() < 1e-12);
+		// Keep the first free spread position, but never wrap onto the
+		// front sheet or another card.
+		let mut ring_used: Vec<f64> = SLOTS.to_vec();
+		for kids in SLOTS.len()..30 {
+			let s = slot(&ring_used, 0.0, kids);
+			if kids == SLOTS.len() {
+				assert!((s - 10.5).abs() < 1e-12, "the eighth card stays visible at 60°");
+			}
+			let alpha = wrap(s * S);
+			assert!(
+				alpha.abs() >= S * 0.75,
+				"overflow slot {s} (card #{kids}) wrapped onto front band at {alpha}°"
+			);
+			for &prev in &ring_used {
+				let dist = wrap(alpha - wrap(prev * S)).abs();
+				assert!(dist > 1e-3, "overflow slot {s} ({alpha}°) collided with existing slot {prev}");
+			}
+			ring_used.push(s);
+		}
 	}
 }

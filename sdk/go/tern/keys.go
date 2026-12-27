@@ -50,7 +50,7 @@ func (k Key) Is(chord string) bool { return k.String() == chord }
 type KeyDecoder struct {
 	buf     []byte
 	paste   bool
-	scanned int // Paste bytes already ruled out as the start of pasteOff.
+	scanned int // Bytes of buf already ruled out as the end of what it holds.
 	keys    []Key
 }
 
@@ -95,10 +95,12 @@ func (d *KeyDecoder) run(flush bool) {
 		if n == 0 {
 			if flush {
 				d.buf = nil
+				d.scanned = 0
 			}
 			return
 		}
 		d.buf = d.buf[n:]
+		d.scanned = 0
 		if ok {
 			d.keys = append(d.keys, key)
 		}
@@ -172,11 +174,12 @@ func (d *KeyDecoder) escape(b []byte, flush bool) (Key, int, bool) {
 	case 0x1b:
 		return alt(Key{Name: "escape"}), 2, true
 	case '_', ']', 'P', '^', 'X':
-		for i := 2; i < len(b); i++ {
+		for i := max(d.scanned, 2); i < len(b); i++ {
 			if b[i] == 0x07 || (b[i] == '\\' && b[i-1] == 0x1b) {
 				return Key{}, i + 1, false
 			}
 		}
+		d.scanned = len(b)
 		return Key{}, 0, false
 	case '[':
 		return d.csi(b, flush)
@@ -233,17 +236,12 @@ var kittyKeypad = map[int]rune{
 
 // csi decodes a CSI key sequence.
 func (d *KeyDecoder) csi(b []byte, flush bool) (Key, int, bool) {
-	i := 2
-	for i < len(b) && b[i] >= 0x30 && b[i] <= 0x3f {
-		i++
-	}
-	for i < len(b) && b[i] >= 0x20 && b[i] <= 0x2f {
-		i++
-	}
+	i := csiFinal(b, d.scanned)
 	if i >= len(b) {
 		if flush {
 			return Key{}, len(b), false
 		}
+		d.scanned = len(b)
 		return Key{}, 0, false
 	}
 	final := b[i]

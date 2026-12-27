@@ -16,6 +16,14 @@
 //! ⌘-click opens a file in a file block at the line and column (⌘⌥: in a
 //! split beside), a directory in the Files pane. URLs are the grid's own.
 //!
+//! Under [`LinkClick::Click`] the pointer alone does the same, as it does
+//! for the grid's URLs: a drag selects instead, ⇧ and programs tracking the
+//! mouse keep their clicks. It differs from a URL where paths stand in
+//! ordinary text: only an [`explicit`] or quoted path links (a word can name
+//! a file by chance), none does in the command being typed (a click places
+//! the caret there), and the click opens once a double click's time has
+//! passed since its release, so that a double click still selects the path.
+//!
 //! Paths resolve against the pane's directory (OSC 7) and `~` on the
 //! pane's host: a remote host's pane links that host's files, asking its
 //! file hub whether they exist and opening them there. A pane whose shell
@@ -23,7 +31,8 @@
 //! nothing, since nothing here can reach its files. Existence is asked of
 //! [`crate::pathlink::Exists`] (this machine's worker, else the host's
 //! hub): until it answers there is no underline, and a click made
-//! meanwhile opens when the answer comes (within [`ARM_MS`]).
+//! meanwhile opens when the answer comes (within [`ARM_MS`]), unless a newer
+//! press or key came first.
 //!
 //! A pointer move with the modifier held reuses the row it read (the row's
 //! characters and columns, read again only when the row, the scroll or the
@@ -48,6 +57,7 @@ use std::{
 
 use serde_json::{Value, json};
 use stencil_math::Vec2;
+use stencil_platform::{Event, Host};
 use stencil_term::{Screen, SurfaceMode, SurfaceState};
 use stencil_termview::{
 	Grid,
@@ -56,6 +66,7 @@ use stencil_termview::{
 use stencil_ui::{
 	Document, EventKind, Modifiers, NodeId, PointerButton, Tag, css::Property as P, gfx::Rect, ui,
 };
+use stencil_window::{Extension, Lent};
 
 use super::{
 	Tern,
@@ -67,11 +78,26 @@ use crate::{
 	files::wire::EntryKind,
 	pathlink::{self, Kind},
 	session::hosts::{self, HostId},
+	settings::LinkClick,
 };
 
 pub(in crate::view) fn install(app: &mut Tern) {
 	// Remote paths are asked of the Files service: its answers wake it.
 	app.subscribe(app.stage.root(), &[Capability::Termlinks, Capability::Files], poll);
+	// Whatever takes the event: typing goes where it was going, not into the
+	// file a click before it would open, and a second press makes a click a
+	// double click. Text can come without a key (dictation, an emoji picker),
+	// to a field (a terminal's) as `Input`, to an editor as `BeforeInput`.
+	let body = app.ui.body();
+	for kind in
+		[EventKind::KeyDown, EventKind::Input, EventKind::BeforeInput, EventKind::PointerDown]
+	{
+		app.ui.on_capture(body, kind, |doc, _| {
+			super::defer_tracked(doc, |app| {
+				app.links.armed.take_if(|open| open.plain);
+			});
+		});
+	}
 }
 
 /// How long a click on a path whose existence is still being checked waits
@@ -100,6 +126,8 @@ pub struct TermLinks {
 	target:             Target,
 	/// A click owns its destination until the stat request completes.
 	armed:              Option<PendingOpen>,
+	/// A second press must reach the same link before the click may open.
+	confirming:         bool,
 	/// Existence answers and the worker.
 	exists:             pathlink::Exists,
 	/// This machine's home directory (`~`), once needed.
@@ -117,6 +145,12 @@ pub struct TermLinks {
 }
 
 struct PendingOpen {
+	/// Clicked without the link modifier: a key, typed text or another press
+	/// takes it back ([`install`]), as does its pane losing the focus.
+	plain:    bool,
+	/// When it may open: at once with the link modifier, else once no second
+	/// press can make the click a double click (infinite until the release).
+	from:     f64,
 	until:    f64,
 	pane:     u64,
 	path:     Destination,
@@ -199,6 +233,9 @@ struct Over {
 	y:     f32,
 	/// Over the grid's cells (not a surface block, the scrollbar, the pill).
 	cells: bool,
+	/// A click here needs no link modifier where [`LinkClick::Click`] says
+	/// so: a mouse with ⇧ up that isn't dragging.
+	plain: bool,
 }
 
 /// A visible line's text, across the rows it autowrapped over.
@@ -226,6 +263,8 @@ struct Target {
 	/// Pointer index for a pending wider candidate. Only a press needs
 	/// to resolve the original token before the pointer moves.
 	token: Option<usize>,
+	/// Looked for without the link modifier: only [`explicit`] tokens count.
+	plain: bool,
 	/// The machine it is on (its pane's host).
 	host:  HostId,
 	/// Where it points.
@@ -260,37 +299,42 @@ pub fn attach(ui: &mut Document, body: NodeId, pane: u64) {
 	ui.on_action(body, move |doc, &input: &Input| {
 		super::defer_tracked(doc, move |app| match input {
 			Input::Move(over, mods) => {
-				hover(app, Some(over));
-				let held = link_mod(mods);
-				if held != app.links.held {
-					set_held(app, held);
-				} else if held {
-					update(app);
-				}
+				let was = app.links.target.span();
+				aim(app, over, link_mod(mods));
+				left(app, was);
 			},
-			Input::Leave if app.links.over.is_some_and(|o| o.body == body) => hover(app, None),
-			Input::Wheel if app.links.held => update(app),
-			Input::Leave | Input::Wheel => {},
+			Input::Leave if app.links.over.is_some_and(|o| o.body == body) => {
+				let was = app.links.target.span();
+				hover(app, None);
+				left(app, was);
+			},
+			Input::Leave => {},
+			Input::Wheel => update(app),
 			Input::Down(over, button, mods, clicks, direct) => {
 				if button == PointerButton::Primary && direct {
 					touch_down(app, pane, over.x, over.y);
 				}
 				press(app, over, button, mods, clicks);
 			},
-			Input::Lift(kept) => lift(app, pane, kept),
+			Input::Lift(kept) => {
+				lift(app, pane, kept);
+				release(app, body, kept);
+			},
 			Input::Tap(x, y) => tap(app, pane, x, y),
 		});
 		true
 	});
-	let over = move |doc: &Document, ev: &stencil_ui::Event| Over {
+	let over = move |doc: &Document, ev: &stencil_ui::Event, free: bool| Over {
 		pane,
 		body,
 		x: ev.x,
 		y: ev.y,
 		cells: on_cells(doc, ev.target),
+		plain: free && !ev.mods.shift && !doc.direct(ev.pointer),
 	};
 	ui.on_event(body, EventKind::PointerMove, move |doc, ev| {
-		doc.emit(body, Input::Move(over(doc, ev), ev.mods));
+		let free = doc.input().pressed().is_none();
+		doc.emit(body, Input::Move(over(doc, ev, free), ev.mods));
 	});
 	ui.on_event(body, EventKind::PointerLeave, move |doc, _| {
 		doc.emit(body, Input::Leave);
@@ -299,10 +343,9 @@ pub fn attach(ui: &mut Document, body: NodeId, pane: u64) {
 		doc.emit(body, Input::Wheel);
 	});
 	ui.on_event(body, EventKind::PointerDown, move |doc, ev| {
-		doc.emit(
-			body,
-			Input::Down(over(doc, ev), ev.button, ev.mods, ev.clicks, doc.direct(ev.pointer)),
-		);
+		// The click that brings the window forward (macOS) only focuses.
+		let over = over(doc, ev, !ev.pointer.activating);
+		doc.emit(body, Input::Down(over, ev.button, ev.mods, ev.clicks, doc.direct(ev.pointer)));
 	});
 	ui.on_event(body, EventKind::PointerUp, move |doc, _| {
 		doc.emit(body, Input::Lift(true));
@@ -351,6 +394,27 @@ fn set_held(app: &mut Tern, held: bool) {
 	update(app);
 }
 
+/// The pointer is at `over`, the link modifier `held` or not.
+fn aim(app: &mut Tern, over: Over, held: bool) {
+	hover(app, Some(over));
+	if held == app.links.held {
+		update(app);
+	} else {
+		set_held(app, held);
+	}
+}
+
+/// The pointer moved; `was`: the span it was on. Without the
+/// modifier no press of it asks afresh ([`set_held`]), so leaving a path
+/// asks again about what was missing: a file written since is found when the
+/// pointer returns.
+fn left(app: &mut Tern, was: Option<(u64, u16, u32, u32)>) {
+	let links = &mut app.links;
+	if was.is_some() && was != links.target.span() && !links.held && links.armed.is_none() {
+		links.exists.forget_missing();
+	}
+}
+
 /// Stage changes can retire a grid or turn the phone shell off.
 pub fn sync(app: &mut Tern) {
 	if !phone::on(app) && app.links.has_marks {
@@ -361,9 +425,7 @@ pub fn sync(app: &mut Tern) {
 		}
 		app.links.has_marks = false;
 	}
-	if app.links.held {
-		update(app);
-	}
+	update(app);
 }
 
 /// The worker answered: the underline shows (or not), a click that waited
@@ -409,14 +471,64 @@ impl PendingOpen {
 	}
 }
 
+/// The user went on to something else: a link clicked before it no longer
+/// opens over it.
+pub(super) fn interrupt(app: &mut Tern) {
+	app.links.armed = None;
+	app.links.confirming = false;
+}
+
+/// Ends a clicked link's wait at the next press or key ([`interrupt`]). It
+/// hears the window's events before anything handles them, so also a press
+/// no element gets (on a scrollbar, a window drag).
+#[derive(Default)]
+pub struct Interrupts;
+
+impl<D: 'static> Extension<D> for Interrupts {
+	fn host_event(
+		&mut self,
+		_host: Option<&mut Host>,
+		mut doc: Lent<'_>,
+		event: Event,
+	) -> Result<bool, Event> {
+		// An input method may send only text, the Edit menu only a command.
+		let went_on = match &event {
+			Event::Key { key, down: true, .. } => key.modifier().is_none(),
+			Event::PointerDown { .. } | Event::Text(_) | Event::Command(_) => true,
+			Event::Preedit { text, .. } => !text.is_empty(),
+			_ => false,
+		};
+		if went_on && let Some(app) = doc.any().downcast_mut::<Tern>() {
+			// The host counts by time and distance, not by target. Only `press`
+			// can confirm a double click; a scrollbar may keep it altogether.
+			if let Event::PointerDown { button: PointerButton::Primary, clicks: 2, mods, .. } = &event
+				&& link_mod(*mods)
+			{
+				// A plain click waits to see whether it becomes a double click,
+				// which selects a word instead.
+				app.links.armed.take_if(|open| open.plain);
+				app.links.confirming = app.links.armed.is_some();
+			} else {
+				interrupt(app);
+			}
+		}
+		Err(event)
+	}
+}
+
 /// An existence answer arrived: a click that waited opens, and the
 /// underline follows.
 fn answered(app: &mut Tern) {
+	let now = app.ui.now;
 	if let Some(mut open) = app.links.armed.take()
-		&& app.ui.now <= open.until
+		&& !app.links.confirming
+		&& now <= open.until
 		&& app.session.pane(open.pane).is_some()
+		&& !(open.plain && now >= open.from && app.session.focus_id() != Some(open.pane))
 	{
-		if let Some(kind) = open.resolve(&app.links.exists) {
+		if now >= open.from
+			&& let Some(kind) = open.resolve(&app.links.exists)
+		{
 			let Destination { file, line, col } = open.path;
 			open_path(app, open.pane, file, (line, col), kind, open.beside);
 		} else {
@@ -425,23 +537,32 @@ fn answered(app: &mut Tern) {
 	}
 	if phone::on(app) {
 		fit(app);
+	} else if !app.links.held && app.links.target.pane.is_none() && app.links.armed.is_none() {
+		// A negative answer may have arrived after the pointer left.
+		app.links.exists.forget_missing();
 	}
-	if app.links.held {
-		update(app);
-	}
+	update(app);
 }
 
-/// A press on pane `over.pane`'s body: with the link modifier, on a path
-/// that exists, opens it.
+/// A press on pane `over.pane`'s body, on a path that exists: opens it with
+/// the link modifier, else leaves that to its [`release`].
 fn press(app: &mut Tern, over: Over, button: PointerButton, mods: Modifiers, clicks: u32) {
-	if button != PointerButton::Primary || !link_mod(mods) || clicks > 1 {
+	let held = link_mod(mods);
+	let confirming = std::mem::take(&mut app.links.confirming);
+	if button != PointerButton::Primary || !(held || over.plain) || (clicks > 1 && !confirming) {
 		return;
 	}
-	hover(app, Some(over));
-	if app.links.held {
-		update(app);
-	} else {
-		set_held(app, true);
+	aim(app, over, held);
+	if confirming {
+		let t = &app.links.target;
+		app.links.armed.take_if(|open| {
+			t.pane != Some(open.pane)
+				|| t.host != open.path.file.host
+				|| t.path != open.path.file.path
+				|| (t.line, t.col) != (open.path.line, open.path.col)
+				|| mods.alt != open.beside
+		});
+		return;
 	}
 	let links = &app.links;
 	let t = &links.target;
@@ -451,7 +572,7 @@ fn press(app: &mut Tern, over: Over, button: PointerButton, mods: Modifiers, cli
 	let file = FileRef { host: t.host, path: t.path.clone() };
 	let (line, col) = (t.line, t.col);
 	app.links.armed = None;
-	if let Some(kind) = app.links.exists.get(file.host, &file.path) {
+	if held && let Some(kind) = app.links.exists.get(file.host, &file.path) {
 		open_path(app, over.pane, file, (line, col), kind, mods.alt);
 		return;
 	}
@@ -461,7 +582,7 @@ fn press(app: &mut Tern, over: Over, button: PointerButton, mods: Modifiers, cli
 		let row = app.ui.state::<Row>(over.body)?;
 		let cwd = &app.session.pane(over.pane)?.dir.path;
 		let home = host_home(file.host, &mut app.links.home);
-		row.destination(i, file.host, cwd, home, &mut app.links.written)
+		row.destination(i, !held, file.host, cwd, home, &mut app.links.written)
 	});
 	if let Some(token) = &fallback {
 		let file = &token.file;
@@ -469,13 +590,42 @@ fn press(app: &mut Tern, over: Over, button: PointerButton, mods: Modifiers, cli
 			.exists
 			.ask(file.host, &file.path, |_| app.files.stat(file));
 	}
+	let from = if held { app.ui.now } else { f64::INFINITY };
 	app.links.armed = Some(PendingOpen {
-		until: app.ui.now + ARM_MS,
+		plain: !held,
+		from,
+		until: from + ARM_MS,
 		pane: over.pane,
 		path: Destination { file, line, col },
 		fallback,
 		beside: mods.alt,
 	});
+}
+
+/// The press ended (`kept`: as a click may): one on a path without the link
+/// modifier opens it once the time for a double click's second press is over,
+/// unless the press dragged a selection.
+fn release(app: &mut Tern, body: NodeId, kept: bool) {
+	let Some(mut open) = app.links.armed.take_if(|open| open.from.is_infinite()) else {
+		return;
+	};
+	let clicked = kept
+		&& app
+			.session
+			.pane(open.pane)
+			.and_then(|pane| pane.term.as_ref().or(pane.ended.as_ref()))
+			.is_some_and(|term| !term.screen().has_selection());
+	if !clicked {
+		return;
+	}
+	// Counted from the release, not the press: a second press at the last
+	// moment still arrives first.
+	let wait = stencil_platform::double_click_time().as_secs_f64() * 1000.0;
+	open.from = app.ui.now + wait;
+	open.until = open.from + ARM_MS;
+	app.links.armed = Some(open);
+	app.ui
+		.after_for(body, wait, |doc| super::defer_tracked(doc, answered));
 }
 
 /// Opens `file`, linked in pane `pane`, as ⌘-click does: a file in a file
@@ -542,7 +692,8 @@ fn update(app: &mut Tern) {
 		hover(app, None);
 		return;
 	}
-	if !app.links.held || !over.cells || find(app, over).is_none() {
+	let plain = over.plain && app.session.settings.link_click == LinkClick::Click && !phone::on(app);
+	if !(app.links.held || plain) || !over.cells || find(app, over).is_none() {
 		clear(app, over);
 		return;
 	}
@@ -599,7 +750,8 @@ fn update(app: &mut Tern) {
 	}
 }
 
-/// Cache the parser's scratch on this body, not the last visual location.
+/// The path under the pointer, into the target. The parser's scratch is
+/// cached on this body, not the last visual location.
 fn find(app: &mut Tern, over: Over) -> Option<()> {
 	let Tern { ui, stage, session, links, .. } = app;
 	let handle = stage.grid_handle(over.pane)?;
@@ -618,6 +770,11 @@ fn find(app: &mut Tern, over: Over) -> Option<()> {
 	if screen.url_at(row, col).is_some() {
 		return None;
 	}
+	// A plain click is the program's, or moves the caret in the command.
+	let plain = !links.held;
+	if plain && (screen.mouse_reporting() || screen.input_distance((row, col)).is_some()) {
+		return None;
+	}
 	let (first, rows) = wrapped_span(screen, row);
 	let width = screen.cols();
 	ui.memo::<Row, _>(over.body, (screen.version(), screen.display_offset(), first), |ui, body| {
@@ -630,6 +787,7 @@ fn find(app: &mut Tern, over: Over) -> Option<()> {
 	let i = text.index(u32::from(row - first) * u32::from(width) + u32::from(col))?;
 	let home = host_home(host, &mut links.home);
 	let t = &mut links.target;
+	t.plain = plain;
 	let link = t.locate(text, i, host, &pane.dir.path, home, &mut links.written, &links.exists)?;
 	t.pane = Some(over.pane);
 	t.row = first;
@@ -651,16 +809,42 @@ fn host_home(host: HostId, home: &mut Option<PathBuf>) -> &Path {
 	}
 }
 
+/// Whether `found` in `chars` reads as a path wherever it stands: it has a
+/// separator or a position. A bare word that happens to name a file does not.
+fn explicit(chars: &[char], found: &Found) -> bool {
+	let path = &chars[found.path.clone()];
+	(found.line.is_some() || path.iter().any(|&c| matches!(c, '/' | '\\')))
+		&& !path.iter().all(|&c| matches!(c, '/' | '\\' | '.' | '~'))
+}
+
 impl Row {
+	/// A single token at `i`. `expanded` skips quoted names whose token
+	/// already has the same spelling, but the quotes still make it explicit.
+	fn token(&self, i: usize, plain: bool) -> Option<Found> {
+		let found = at(&self.chars, i)?;
+		if plain && !explicit(&self.chars, &found) {
+			let open = found.span.start.checked_sub(1)?;
+			let quote = self.chars[open];
+			if !matches!(quote, '"' | '\'')
+				|| self.chars.get(found.span.end) != Some(&quote)
+				|| (open > 0 && !breaks(self.chars[open - 1]))
+			{
+				return None;
+			}
+		}
+		Some(found)
+	}
+
 	fn destination(
 		&self,
 		i: usize,
+		plain: bool,
 		host: HostId,
 		cwd: &Path,
 		home: &Path,
 		written: &mut String,
 	) -> Option<Destination> {
-		let token = at(&self.chars, i)?;
+		let token = self.token(i, plain)?;
 		let mut path = PathBuf::new();
 		written.clear();
 		written.extend(&self.chars[token.path]);
@@ -670,6 +854,11 @@ impl Row {
 }
 
 impl Target {
+	/// Moving straight from one path to another also ends a hover.
+	fn span(&self) -> Option<(u64, u16, u32, u32)> {
+		self.pane.map(|pane| (pane, self.row, self.start, self.end))
+	}
+
 	/// Pending is not missing: a click must wait for the wider path even if
 	/// the pointer leaves the row before the answer arrives.
 	fn locate(
@@ -688,10 +877,11 @@ impl Target {
 			pathlink::resolve_in(path, host, written, cwd, home);
 		};
 		self.token = None;
+		let mut missing = None;
 		if let Some(wider) = expanded(&text.chars).find(|f| f.span.contains(&i)) {
 			resolve(&mut self.path, &wider);
 			match exists.get(host, &self.path) {
-				Some(Kind::Missing) => {},
+				Some(Kind::Missing) => missing = Some(wider),
 				Some(_) => return Some(wider),
 				None => {
 					self.token = Some(i);
@@ -699,7 +889,10 @@ impl Target {
 				},
 			}
 		}
-		let token = at(&text.chars, i)?;
+		let Some(token) = text.token(i, self.plain) else {
+			// Keep the missing span until `left`, even without a narrower token.
+			return missing;
+		};
 		resolve(&mut self.path, &token);
 		Some(token)
 	}
@@ -823,11 +1016,11 @@ const fn zero_width(c: char) -> bool {
 pub fn pending(app: &Tern) -> bool {
 	let links = &app.links;
 	let t = &links.target;
-	(links.held && t.pane.is_some() && links.exists.get(t.host, &t.path).is_none())
+	(t.pane.is_some() && links.exists.get(t.host, &t.path).is_none())
 		|| links
 			.armed
 			.as_ref()
-			.is_some_and(|open| app.ui.now <= open.until)
+			.is_some_and(|open| (open.from..=open.until).contains(&app.ui.now))
 		|| app.stage.grid_handles().any(|(_, root, _)| {
 			marks_layer(&app.ui, root)
 				.and_then(|layer| app.ui.state::<PaneMarks>(layer))
@@ -840,7 +1033,7 @@ pub fn pending(app: &Tern) -> bool {
 pub fn state(app: &Tern) -> Value {
 	let links = &app.links;
 	let t = &links.target;
-	let Some(pane) = t.pane.filter(|_| links.held) else {
+	let Some(pane) = t.pane else {
 		return Value::Null;
 	};
 	let width = u32::from(t.width).max(1);
@@ -969,9 +1162,7 @@ fn layer_of(app: &Tern, pane: u64) -> Option<NodeId> {
 /// depends only on terminal text and scrolling, not on this frame's geometry.
 pub fn fit(app: &mut Tern) {
 	if !phone::on(app) {
-		if app.links.held && app.links.over.is_some() {
-			update(app);
-		}
+		update(app);
 		return;
 	}
 	let Tern { stage, ui, session, links, files, .. } = app;
@@ -1105,8 +1296,7 @@ impl Mark {
 
 /// Reads `screen`'s visible rows into `out`: each URL, and each
 /// path (resolved against `cwd` and `home` on `host`; none without `cwd`)
-/// with a separator, a position or explicit quotes. At most
-/// [`MAX_MARKS`].
+/// that is [`explicit`] or quoted. At most [`MAX_MARKS`].
 fn scan(
 	out: &mut Vec<Mark>,
 	line: &mut Row,
@@ -1229,10 +1419,7 @@ fn scan(
 				continue;
 			};
 			i = found.span.end;
-			let path = &chars[found.path.clone()];
-			if (found.line.is_some() || path.iter().any(|&c| matches!(c, '/' | '\\')))
-				&& !path.iter().all(|&c| matches!(c, '/' | '\\' | '.' | '~'))
-			{
+			if explicit(chars, &found) {
 				out.push(path_mark(found));
 			}
 		}
@@ -1424,6 +1611,8 @@ mod tests {
 		};
 		let wide = locate(&mut target, &exists);
 		let mut click = PendingOpen {
+			plain:    false,
+			from:     0.0,
 			until:    1.0,
 			pane:     1,
 			beside:   false,
@@ -1432,7 +1621,7 @@ mod tests {
 				line: wide.line,
 				col:  wide.col,
 			},
-			fallback: row.destination(target.token.unwrap(), host, cwd, cwd, &mut written),
+			fallback: row.destination(target.token.unwrap(), false, host, cwd, cwd, &mut written),
 		};
 		let token = cwd.join("src").join("main.rs");
 		let visible = |exists: &pathlink::Exists| {
@@ -1471,7 +1660,7 @@ mod tests {
 		exists.forget();
 		locate(&mut target, &exists);
 		click.path.file.path.clone_from(&target.path);
-		click.fallback = row.destination(i, host, cwd, cwd, &mut written);
+		click.fallback = row.destination(i, false, host, cwd, cwd, &mut written);
 		exists.ask(host, &target.path, |_| 5);
 		exists.ask(host, &token, |_| 6);
 		assert!(exists.answer(5, Kind::Missing));

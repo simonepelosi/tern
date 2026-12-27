@@ -6,10 +6,11 @@
 //! It holds a Direct3D 11 device on the output's adapter and the output's
 //! duplication, copies each new desktop image's changed rectangles into a
 //! reused staging texture, maps it and hands the rows to every viewer's
-//! sink (turned upright through a scratch buffer on rotated outputs). Lost
-//! access (a mode change, the secure desktop, the lock screen) re-attaches
-//! to the input desktop and duplicates again with backoff; the output
-//! leaving fails the sessions.
+//! sink (turned upright through a scratch buffer on rotated outputs, and
+//! converted to sRGB first where Windows hands out scRGB). Lost access (a
+//! mode change, the secure desktop, the lock screen) re-attaches to the
+//! input desktop and duplicates again with backoff; the output leaving
+//! fails the sessions.
 
 use std::{
 	sync::{
@@ -34,7 +35,8 @@ use windows::{
 			},
 			Dxgi::{
 				Common::{
-					DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+					DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+					DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 				},
 				CreateDXGIFactory1, DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST,
 				DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
@@ -56,8 +58,8 @@ use windows::{
 };
 
 use super::{
-	output::{self, DpiAware},
-	pure::{self, Area, Rotation, ShapeKind},
+	output::{self, DpiAware, Output},
+	pure::{self, Area, Rotation, ScRgb, ShapeKind},
 };
 use crate::{
 	Display, Failure, FailureKind, Rect,
@@ -446,8 +448,9 @@ impl Loop {
 			Ok(dup) => {
 				let changed = {
 					let mut area = self.capture.area.lock();
-					let changed = *area != dup.area;
-					*area = dup.area;
+					let now = dup.output.area();
+					let changed = *area != now;
+					*area = now;
 					changed
 				};
 				self.dup = Some(dup);
@@ -624,6 +627,27 @@ impl Drop for Mapped {
 	}
 }
 
+/// The CPU-readable copy of the desktop image.
+#[derive(Clone)]
+struct Staging {
+	/// The texture.
+	texture: ID3D11Texture2D,
+	/// Its width in px.
+	width:   u32,
+	/// Its height in px.
+	height:  u32,
+	/// Its pixels' format.
+	format:  DXGI_FORMAT,
+}
+
+/// An scRGB desktop image's way to sRGB.
+struct Wide {
+	/// The conversion.
+	scrgb:  ScRgb,
+	/// The whole current image as BGRA, rows `width × 4` bytes apart.
+	pixels: Vec<u8>,
+}
+
 /// One output's duplication and the textures and buffers it reuses.
 struct Duplication {
 	/// The duplication.
@@ -632,12 +656,14 @@ struct Duplication {
 	device:     ID3D11Device,
 	/// Its immediate context.
 	context:    ID3D11DeviceContext,
-	/// The output's rectangle of the desktop.
-	area:       Area,
+	/// The output.
+	output:     Output,
 	/// How the desktop image is turned.
 	rotation:   Rotation,
-	/// The CPU-readable copy of the desktop image, and its size.
-	staging:    Option<(ID3D11Texture2D, u32, u32)>,
+	/// The CPU-readable copy of the desktop image.
+	staging:    Option<Staging>,
+	/// Where the image is scRGB: its conversion.
+	wide:       Option<Wide>,
 	/// The staging texture holds the whole current image.
 	have_image: bool,
 	/// A rotated output's image, upright.
@@ -688,9 +714,10 @@ impl Duplication {
 			stream,
 			device,
 			context,
-			area: found.area(),
+			output: found,
 			rotation: Rotation::from_dxgi(desc.Rotation.0),
 			staging: None,
+			wide: None,
 			have_image: false,
 			scratch: Vec::new(),
 			dirty: Vec::new(),
@@ -711,8 +738,15 @@ impl Duplication {
 		let mut desc = D3D11_TEXTURE2D_DESC::default();
 		// SAFETY: `desc` is a valid out pointer.
 		unsafe { texture.GetDesc(&mut desc) };
-		if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+		let format = desc.Format;
+		if ![
+			DXGI_FORMAT_B8G8R8A8_UNORM,
+			DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+			DXGI_FORMAT_R16G16B16A16_FLOAT,
+		]
+		.contains(&format)
 		{
+			tracing::warn!(format = format.0, "cannot read the desktop image's format");
 			return Err(Lost::Fatal(Failure::new(
 				FailureKind::Unsupported,
 				stencil_i18n::tr!("windows.bad_format"),
@@ -720,14 +754,14 @@ impl Duplication {
 		}
 		let (width, height) = (desc.Width, desc.Height);
 		let staging = match &self.staging {
-			Some((staging, w, h)) if (*w, *h) == (width, height) => staging.clone(),
+			Some(s) if (s.width, s.height, s.format) == (width, height, format) => s.texture.clone(),
 			_ => {
 				let staging_desc = D3D11_TEXTURE2D_DESC {
 					Width:          width,
 					Height:         height,
 					MipLevels:      1,
 					ArraySize:      1,
-					Format:         desc.Format,
+					Format:         format,
 					SampleDesc:     DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
 					Usage:          D3D11_USAGE_STAGING,
 					BindFlags:      0,
@@ -742,16 +776,21 @@ impl Duplication {
 						.device
 						.CreateTexture2D(&staging_desc, None, Some(&mut staging))
 				}?;
-				let staging: ID3D11Texture2D =
+				let texture: ID3D11Texture2D =
 					staging.ok_or_else(|| Lost::Device(Error::from_hresult(E_INVALIDARG)))?;
-				self.staging = Some((staging.clone(), width, height));
+				self.staging = Some(Staging { texture: texture.clone(), width, height, format });
 				self.have_image = false;
+				let bytes = width as usize * height as usize * 4;
 				self.scratch = if self.rotation == Rotation::Identity {
 					Vec::new()
 				} else {
-					vec![0; width as usize * height as usize * 4]
+					vec![0; bytes]
 				};
-				staging
+				self.wide = (format == DXGI_FORMAT_R16G16B16A16_FLOAT).then(|| Wide {
+					scrgb:  ScRgb::new(self.output.sdr_white()),
+					pixels: vec![0; bytes],
+				});
+				texture
 			},
 		};
 		let change = if self.have_image && self.read_dirty(info, width, height) {
@@ -849,7 +888,7 @@ impl Duplication {
 	/// Hands the image to `viewers`: everyone when it changed (`change`),
 	/// whole to fresh ones.
 	fn deliver(&mut self, viewers: &[(Sink, bool)], change: Change) -> Result<(), Lost> {
-		let Some((staging, width, height)) = self.staging.clone() else {
+		let Some(Staging { texture: staging, width, height, .. }) = self.staging.clone() else {
 			return Ok(());
 		};
 		let send = |pixels: &[u8], width: u32, height: u32, stride: usize, dirty: &[Rect]| {
@@ -881,17 +920,29 @@ impl Duplication {
 			let pixels = unsafe {
 				std::slice::from_raw_parts(mapped.pData.cast::<u8>(), stride * height as usize)
 			};
+			let all = [Rect { x: 0, y: 0, width, height }];
+			let rects = match change {
+				Change::None => &[],
+				Change::Full => &all[..],
+				Change::Rects => &self.dirty[..],
+			};
+			let (pixels, stride) = match &mut self.wide {
+				Some(wide) => {
+					let to = width as usize * 4;
+					for &rect in rects {
+						wide
+							.scrgb
+							.convert(pixels, stride, rect, &mut wide.pixels, to);
+					}
+					(&wide.pixels[..], to)
+				},
+				None => (pixels, stride),
+			};
 			if self.rotation == Rotation::Identity {
 				send(pixels, width, height, stride, &self.dirty);
 				return Ok(());
 			}
 			let (upright_width, _) = self.rotation.upright(width, height);
-			let all = [Rect { x: 0, y: 0, width, height }];
-			let rects = if change == Change::Rects {
-				&self.dirty[..]
-			} else {
-				&all[..]
-			};
 			self.upright.clear();
 			for &rect in rects {
 				pure::rotate(
@@ -914,9 +965,9 @@ impl Duplication {
 	}
 }
 
-/// Duplicates `output` for `device`: as B8G8R8A8 through `DuplicateOutput1`
-/// where Windows has it (HDR and wide color desktops convert), else
-/// `DuplicateOutput`.
+/// Requests BGRA8 through `DuplicateOutput1`, falling back to
+/// `DuplicateOutput`. Either call can still yield scRGB on an Advanced Color
+/// desktop, including the first acquired frame when `LastPresentTime` is zero.
 fn duplicate(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGIOutputDuplication, Error> {
 	if let Ok(output5) = output.cast::<IDXGIOutput5>() {
 		// SAFETY: a live device on the output's adapter and a format list.

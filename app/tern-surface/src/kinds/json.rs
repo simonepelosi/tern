@@ -436,6 +436,9 @@ impl Line {
 	/// Every container pushes a bracket before descending, so the cap also
 	/// bounds the depth.
 	fn whole(&mut self, value: &Value, max: usize) -> Option<()> {
+		if self.len > max {
+			return None;
+		}
 		match value {
 			Value::Array(items) => {
 				self.push("[", PUNCT);
@@ -715,6 +718,14 @@ mod tests {
 			self::rows(&json!({"args": {"stream": 0, "line count": 70, "empty": []}}), 0)[0].0,
 			r#"args: {stream: 0, "line count": 70, empty: []}"#
 		);
+	}
+
+	#[test]
+	fn a_one_line_form_stops_descending_once_it_is_too_long() {
+		let deep = (0..100).fold(Value::Null, |v, _| json!([v]));
+		let mut line = Line::default();
+		assert_eq!(line.whole(&deep, INLINE), None);
+		assert_eq!(line.len, INLINE + 1);
 	}
 
 	#[test]

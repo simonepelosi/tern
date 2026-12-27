@@ -210,7 +210,7 @@ fn try_css_func(text: &str, i: usize) -> Option<(usize, Rgba)> {
 		return None;
 	};
 	// Bound closing parenthesis search so malformed lines stay O(1).
-	let search = &rest[prefix_len..rest.len().min(prefix_len + 80)];
+	let search = &rest[prefix_len..rest.floor_char_boundary(prefix_len + 80)];
 	let close = search.find(')')?;
 	let end = i + prefix_len + close + 1;
 	let full = &text[i..end];
@@ -363,6 +363,16 @@ mod tests {
 		assert_eq!(swatches[0].end_col, 14);
 		assert_eq!(swatches[0].square_col, Some(6));
 		assert_eq!(swatches[0].color.to_rgba8(), Rgba8([255, 0, 0, 255]));
+	}
+
+	#[test]
+	fn color_search_can_end_inside_a_character() {
+		let open = format!("rgb({}é #ff0000", "a".repeat(79));
+		let spans = find_color_spans(&open);
+		assert_eq!(spans.len(), 1);
+		assert_eq!(&open[spans[0].0..spans[0].1], "#ff0000");
+		let closed = format!("rgb(1, 2, 3){}é", "a".repeat(71));
+		assert_eq!(find_color_spans(&closed).len(), 1);
 	}
 
 	#[test]

@@ -66,6 +66,10 @@
 		color: var(--t2);
 	}
 
+	/* the count stays whole; the kinds beside it ellipsize */
+	.wgc-sh {
+		white-space: nowrap;
+	}
 	.wgc-cpu-kinds {
 		overflow: hidden;
 		font-weight: 400;

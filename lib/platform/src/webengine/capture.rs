@@ -54,6 +54,17 @@ struct Still {
 	scale: f64,
 }
 
+/// Whether the rounded output and `resample`'s output-width × source-height
+/// rows fit.
+fn capture_fits(width: f64, height: f64, source_height: u32) -> bool {
+	// Bound both weights tables, but allow a document at 1× even when
+	// WPE draws its frame at the lowest scale.
+	const MAX_EDGE: f64 = MAX_FRAME / SCALES.0;
+	(1.0..=MAX_EDGE).contains(&width)
+		&& (1.0..=MAX_EDGE).contains(&height)
+		&& width * height.max(f64::from(source_height)) <= MAX_PIXELS
+}
+
 /// Captures `rect` of the page (the viewport for `None`) or its whole
 /// document (`full`) at `scale`, answered as call `call`; bad arguments
 /// answer at once.
@@ -94,7 +105,7 @@ pub fn capture(
 		};
 		let width = (area.w * scale).round();
 		let height = (area.h * scale).round();
-		if width < 1.0 || height < 1.0 || width * height > MAX_PIXELS {
+		if !capture_fits(width, height, still.image.height) {
 			tracing::debug!(width, height, "capture refused: the image is out of range");
 			inner.answer(call, Err(format!("capture: a {width}×{height} px image is out of range")));
 			return;
@@ -611,6 +622,18 @@ mod tests {
 		split.image.rgba[..8].copy_from_slice(&[255, 255, 255, 255, 255, 255, 255, 255]);
 		let out = resample(&split, DRect { x: 0.0, y: 0.0, w: 4.0, h: 1.0 }, 2, 1);
 		assert!((out[0].0[0] - 255.0).abs() < 0.5 && out[1].0[0].abs() < 0.5);
+	}
+
+	#[test]
+	fn capture_limits_cover_skinny_images_and_resampling_rows() {
+		for edge in [MAX_PIXELS, f64::NAN, f64::INFINITY, 0.0] {
+			assert!(!capture_fits(edge, 1.0, 1));
+			assert!(!capture_fits(1.0, edge, 1));
+		}
+		assert!(capture_fits(16_384.0, 16_384.0, 16_384));
+		assert!(!capture_fits(16_384.0, 16_385.0, 1));
+		assert!(!capture_fits(16_384.0, 1.0, 16_385));
+		assert!(capture_fits(2500.0, 40_000.0, 16_384), "a tall document at 2×");
 	}
 
 	#[test]

@@ -38,8 +38,6 @@ use crate::{
 
 /// How long the host may take to list an attachment's folder.
 const LIST_WAIT: Duration = Duration::from_secs(10);
-/// How often the worker looks at that listing.
-const LIST_POLL: Duration = Duration::from_millis(15);
 
 /// Where the copies' paths go once the files are on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,22 +363,9 @@ fn send(
 /// exist).
 pub(super) fn listed(client: &Client, dir: &str) -> io::Result<(String, Vec<Entry>)> {
 	let listing = client.list_dir(dir, Depth::Children { hidden: true }, false);
-	let deadline = Instant::now() + LIST_WAIT;
-	let mut names = Vec::new();
-	loop {
-		let (entries, done) = listing.drain();
-		names.extend(entries);
-		if done {
-			break;
-		}
-		if Instant::now() >= deadline {
-			return Err(io::Error::new(
-				io::ErrorKind::TimedOut,
-				tr!("stage.upload.host_timed_out").into_owned(),
-			));
-		}
-		std::thread::sleep(LIST_POLL);
-	}
+	let names = listing.wait(LIST_WAIT).ok_or_else(|| {
+		io::Error::new(io::ErrorKind::TimedOut, tr!("stage.upload.host_timed_out").into_owned())
+	})?;
 	let root = listing.root().ok_or_else(|| {
 		io::Error::other(
 			listing

@@ -678,8 +678,14 @@ fn build(
 			doc.set_attr(node, "aria-disabled", "true");
 		}
 		// As in a native menu, choosing a row leaves the document selection
-		// alone, so Copy still finds the text.
-		doc.on_event(node, EventKind::PointerDown, |_: &mut Document, ev: &mut Event| ev.prevent());
+		// alone, so Copy still finds the text. A finger still scrolls a menu
+		// taller than its room.
+		doc.on_event(node, EventKind::PointerDown, move |doc: &mut Document, ev: &mut Event| {
+			ev.prevent();
+			if doc.user_scrollable(root)[1] {
+				doc.let_press_pan(root);
+			}
+		});
 		let index = entries.len();
 		let child = nested.map(|items| {
 			doc.add_class(node, "has-sub");

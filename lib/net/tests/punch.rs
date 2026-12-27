@@ -319,6 +319,13 @@ async fn easy_and_hard_port_guess_connects_directly() {
 			let mut echo = [0];
 			recv.read_exact(&mut echo).await.expect("the echo");
 			assert_eq!(echo, [42]);
+			// A paste spanning several datagrams must get through in both
+			// directions, including on the hard dialer's winning port.
+			let paste = [42; 4096];
+			send.write_all(&paste).await.expect("a paste");
+			let mut reply = [0; 4096];
+			recv.read_exact(&mut reply).await.expect("the paste echoed");
+			assert_eq!(reply, paste);
 		})
 		.await
 		.expect("the guessed path carries data");

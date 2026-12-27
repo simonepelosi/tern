@@ -263,7 +263,13 @@ fn a_tripped_hook_pauses_with_backoff_and_resumes() {
 	assert!(skipped.disabled && !skipped.tripped, "{skipped:?}");
 	// The pause ends: the hook runs again, and that is told once.
 	end_pause(&f);
+	assert!(
+		f.vm
+			.notice_deadline()
+			.is_some_and(|at| at <= Instant::now())
+	);
 	assert_eq!(f.vm.notices(), [Notice::Resumed { hook: String::from("spin") }]);
+	assert_eq!(f.vm.notice_deadline(), None);
 	assert!(f.vm.notices().is_empty());
 	assert!(f.vm.paused().is_empty());
 	assert!(f.vm.call("spin", BUDGET, |_| Ok(())).is_ok());

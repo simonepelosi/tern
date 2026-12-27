@@ -44,6 +44,16 @@ if [[ -n ${_ksi_loaded-} ]]; then
 	return
 fi
 _ksi_loaded=1
+# This file's directory: bash holds `BASH_SOURCE` as the path the terminal
+# passed in `ENV`, spelled with backslashes on Windows
+# (`C:\Users\me\bash\kitty.bash`), where `%/*` finds no `/`. A
+# Unix path may hold a literal `\` of its own, so only the Windows spelling
+# has its separators rewritten.
+_ksi_bash_dir=${BASH_SOURCE[0]}
+case ${OSTYPE-} in
+	msys* | cygwin*) _ksi_bash_dir=${_ksi_bash_dir//\\//} ;;
+esac
+_ksi_bash_dir=${_ksi_bash_dir%/*}
 
 _ksi_value=$KITTY_SHELL_INTEGRATION
 _ksi_inject=${KITTY_BASH_INJECT-}
@@ -510,8 +520,8 @@ _ksi_expand_alias() {
 
 # git aliases (../git/aliases.sh); without that file there are none.
 _ksi_git_alias() { _ksi_git_line=; }
-[[ ! -r ${BASH_SOURCE[0]%/*}/../git/aliases.sh ]] ||
-	builtin source "${BASH_SOURCE[0]%/*}/../git/aliases.sh"
+[[ ! -r $_ksi_bash_dir/../git/aliases.sh ]] ||
+	builtin source "$_ksi_bash_dir/../git/aliases.sh"
 
 # Reports the start of a command's output, with the command line, shell-quoted
 # so that the terminal can show it and run it again, and the line with its
@@ -692,8 +702,8 @@ _ksi_arm() {
 # the shell runs), which needs the marks: the terminal attaches the bar at
 # OSC 133;A.
 if [[ -n $_ksi_native_prompt ]] && (( _ksi_marks )) &&
-	[[ -r ${BASH_SOURCE[0]%/*}/native-prompt.bash ]]; then
-	builtin source "${BASH_SOURCE[0]%/*}/native-prompt.bash"
+	[[ -r $_ksi_bash_dir/native-prompt.bash ]]; then
+	builtin source "$_ksi_bash_dir/native-prompt.bash"
 fi
 builtin unset _ksi_native_prompt _ksi_npp_columns _ksi_npp_env _ksi_npp_file
 # The parts go on lines of their own: the user's prompt command may end in `;`
@@ -748,7 +758,7 @@ fi
 
 # ssh.sh is in ../ssh. A function the startup files defined is kept.
 if (( _ksi_ssh )) && ! builtin declare -F ssh > /dev/null; then
-	_ksi_ssh_script=${BASH_SOURCE[0]%/*}/../ssh/ssh.sh
+	_ksi_ssh_script=$_ksi_bash_dir/../ssh/ssh.sh
 	ssh() {
 		if [[ -r $_ksi_ssh_script ]]; then
 			builtin command sh "$_ksi_ssh_script" "$@"
@@ -840,17 +850,17 @@ if [[ -n ${TERN_EXE-} ]] && ! builtin complete -p tern > /dev/null 2>&1; then
 fi
 
 # A line that starts with `?` asks omp: see tern-ask.bash, next to this file.
-[[ -z ${TERN_EXE-} || ! -r ${BASH_SOURCE[0]%/*}/tern-ask.bash ]] ||
-	builtin source "${BASH_SOURCE[0]%/*}/tern-ask.bash"
+[[ -z ${TERN_EXE-} || ! -r $_ksi_bash_dir/tern-ask.bash ]] ||
+	builtin source "$_ksi_bash_dir/tern-ask.bash"
 # Typed ACP CLIs (including aliases, `command`, wrapper functions and paths):
 # see tern-acp.bash, next to this file.
-[[ -z ${TERN_ACP-} || ! -r ${BASH_SOURCE[0]%/*}/tern-acp.bash ]] ||
-	builtin source "${BASH_SOURCE[0]%/*}/tern-acp.bash"
+[[ -z ${TERN_ACP-} || ! -r $_ksi_bash_dir/tern-acp.bash ]] ||
+	builtin source "$_ksi_bash_dir/tern-acp.bash"
 # Tab opens Tern's native completion list: see tern-complete.bash, next to this
 # file. It edits the line readline holds, which a key's command can from bash 4
 # on: an older bash (macOS's is 3.2) keeps its own completion.
-[[ ${TERN_COMPLETE-} != 1 || ${BASH_VERSINFO[0]} -lt 4 || ! -r ${BASH_SOURCE[0]%/*}/tern-complete.bash ]] ||
-	builtin source "${BASH_SOURCE[0]%/*}/tern-complete.bash"
+[[ ${TERN_COMPLETE-} != 1 || ${BASH_VERSINFO[0]} -lt 4 || ! -r $_ksi_bash_dir/tern-complete.bash ]] ||
+	builtin source "$_ksi_bash_dir/tern-complete.bash"
 (( ! _ksi_nounset )) || builtin set -u
 builtin unset _ksi_nounset
 builtin shopt "$_ksi_aliases" expand_aliases

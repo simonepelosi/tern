@@ -120,7 +120,8 @@
 
 /* ---------- pane header of a tab's only pane: the tab pill names it, the
    header leads with the place (title kept in the header's tooltip) — unless
-   the place lives in the widget bar, when the title is all it has to say */
+   the place lives in the widget bar or the composer's folder chip shows it
+   (stage.css), when the title is all it has to say */
 @scope (.tn-pane) {
 	:scope.lone .tn-head .tn-title {
 		display: none;

@@ -268,16 +268,25 @@ impl CodeView {
 		self.set_selections(ui, doc, sels);
 	}
 
-	/// The link or path at byte `at` ([`link_at`]) with the viewport box of
-	/// its text on the row where it starts (to anchor a peek); `None` when
-	/// there is none or the cell is not measured yet.
+	/// The link or path at byte `at` and its viewport box on the starting row
+	/// (to anchor a peek). Offsets round down to a character boundary; line
+	/// terminators, out-of-range bytes and unmeasured cells give `None`.
 	pub fn link_box(
 		&mut self,
 		ui: &mut stencil_ui::Document,
 		doc: &crate::Document,
 		at: usize,
 	) -> Option<(OpenTarget, stencil_ui::gfx::Rect)> {
-		let (range, target) = link_at(&doc.text, at)?;
+		self.link_box_at(ui, doc, LinkPosition::Byte(at))
+	}
+
+	fn link_box_at(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &crate::Document,
+		position: LinkPosition,
+	) -> Option<(OpenTarget, stencil_ui::gfx::Rect)> {
+		let (range, target) = link_at(&doc.text, position)?;
 		Some((target, self.range_box(ui, doc, range)?))
 	}
 
@@ -834,7 +843,7 @@ impl CodeView {
 		if col - f64::from(shown) >= 1.0 {
 			return None;
 		}
-		link_at(&doc.text, at)
+		link_at(&doc.text, LinkPosition::Caret(at))
 	}
 
 	/// Enables pointer affordances only for capabilities the file's server
@@ -1975,7 +1984,7 @@ fn press(ui: &mut stencil_ui::Document, root: NodeId, ev: &Event) -> bool {
 					&& ev.button == PointerButton::Primary);
 			// A finger's long press on a link or path: its Quick Look.
 			let peek = if secondary && touch && !in_gutter {
-				view.link_box(ui, doc, at)
+				view.link_box_at(ui, doc, LinkPosition::Caret(at))
 			} else {
 				None
 			};
@@ -2005,7 +2014,7 @@ fn press(ui: &mut stencil_ui::Document, root: NodeId, ev: &Event) -> bool {
 				}
 				Then::Menu(MenuContext::Text {
 					selection: view.sels.iter().any(|s| !s.is_empty()),
-					target:    link_at(&doc.text, at).map(|(_, t)| t),
+					target:    link_at(&doc.text, LinkPosition::Caret(at)).map(|(_, t)| t),
 					read_only: doc.read_only(),
 					block:     false,
 					diagram:   false,
@@ -2166,7 +2175,7 @@ fn force_click(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 		let Some((at, ..)) = view.hit_at(ui, doc, ev.x, ev.y) else {
 			return;
 		};
-		found = view.link_box(ui, doc, at);
+		found = view.link_box_at(ui, doc, LinkPosition::Caret(at));
 		if found.is_some()
 			&& let Some(drag) = view.input.drag.take()
 			&& let Some(t) = drag.timer
@@ -2182,21 +2191,29 @@ fn force_click(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 	}
 }
 
-/// The link or path under byte `at` and the byte range of its text: the
-/// whitespace-delimited token around it, trimmed of quotes and brackets;
-/// `scheme://…` is a URL, a token with a slash or an extension is a path
-/// (`path:line:col` accepted).
-pub fn link_at(
+enum LinkPosition {
+	Byte(usize),
+	// A pointer hit on the right half of the last glyph lands at line end.
+	Caret(usize),
+}
+
+/// The link or path and the byte range of its text: the whitespace-delimited
+/// token around the hit, trimmed of quotes and brackets. `scheme://…` is a URL;
+/// a token with a slash or extension is a path (`path:line:col` accepted).
+fn link_at(
 	text: &stencil_textbuf::Rope,
-	at: usize,
+	position: LinkPosition,
 ) -> Option<(std::ops::Range<usize>, OpenTarget)> {
-	let line = text.byte_to_line(at);
-	let range = text.line_range(line);
-	if range.len() > 4096 {
+	let (LinkPosition::Byte(at) | LinkPosition::Caret(at)) = position;
+	let range = text.line_range(text.byte_to_line(at));
+	if range.len() > 4096
+		|| at > range.end
+		|| (at == range.end && matches!(position, LinkPosition::Byte(_)))
+	{
 		return None;
 	}
 	let s = text.text(range.clone());
-	let local = at - range.start;
+	let local = s.floor_char_boundary(at - range.start);
 	// Past the whitespace char itself: NBSP and the ideographic space are
 	// wider than one byte.
 	let start = s[..local]
@@ -2763,7 +2780,10 @@ fn minimap_up(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 mod tests {
 	use stencil_textbuf::Builder;
 
-	use super::*;
+	use super::{
+		LinkPosition::{Byte, Caret},
+		*,
+	};
 
 	fn rope(s: &str) -> stencil_textbuf::Rope {
 		let mut b = Builder::new();
@@ -2777,11 +2797,11 @@ mod tests {
 		// The range is the target's own text (a peek anchors on it): the
 		// comma and the brackets around it stay out.
 		assert_eq!(
-			link_at(&text, 8),
+			link_at(&text, Byte(8)),
 			Some((4..27, OpenTarget::Url("https://stencil.so/docs".into())))
 		);
 		assert_eq!(
-			link_at(&text, 34),
+			link_at(&text, Byte(34)),
 			Some((32..47, OpenTarget::Path {
 				path:     "src/lib.rs".into(),
 				line:     Some(12),
@@ -2790,7 +2810,7 @@ mod tests {
 			}))
 		);
 		assert_eq!(
-			link_at(&text, 55),
+			link_at(&text, Byte(55)),
 			Some((53..57, OpenTarget::Path {
 				path:     "x.py".into(),
 				line:     None,
@@ -2798,12 +2818,41 @@ mod tests {
 				fragment: None,
 			}))
 		);
-		assert_eq!(link_at(&text, 62), None);
+		assert_eq!(link_at(&text, Byte(62)), None);
 		// Comment markers and lone slashes open nothing.
 		let text = rope("//! docs\n/* x */ a / b\n");
-		assert_eq!(link_at(&text, 1), None);
-		assert_eq!(link_at(&text, 10), None);
-		assert_eq!(link_at(&text, 19), None);
+		assert_eq!(link_at(&text, Byte(1)), None);
+		assert_eq!(link_at(&text, Byte(10)), None);
+		assert_eq!(link_at(&text, Byte(19)), None);
+	}
+
+	#[test]
+	fn link_bytes_exclude_line_endings_and_eof() {
+		let url = "https://a.test";
+		let text = rope("https://a.test\r\nhttps://a.test");
+		for at in [url.len(), url.len() + 1, text.len(), text.len() + 1, usize::MAX] {
+			assert_eq!(link_at(&text, Byte(at)), None, "byte {at}");
+		}
+		assert_eq!(
+			link_at(&text, Caret(url.len())),
+			Some((0..url.len(), OpenTarget::Url(url.into())))
+		);
+		assert_eq!(
+			link_at(&text, Byte(url.len() + 2)),
+			Some((url.len() + 2..text.len(), OpenTarget::Url(url.into())))
+		);
+	}
+
+	#[test]
+	fn link_bytes_inside_utf8_characters_round_down() {
+		let url = "https://a.test/é";
+		let prefix = "\u{3000}";
+		let text = rope(&format!("{prefix}{url}"));
+		assert_eq!(
+			link_at(&text, Byte(text.len() - 1)),
+			Some((prefix.len()..text.len(), OpenTarget::Url(url.into())))
+		);
+		assert_eq!(link_at(&text, Byte(1)), None);
 	}
 
 	#[test]
@@ -2817,10 +2866,10 @@ mod tests {
 		// U+00A0 (2 bytes) and U+3000 (3 bytes) are whitespace: the word
 		// starts after the whole char, not one byte into it.
 		let text = rope("ab\u{a0}cd.rs\n");
-		assert_eq!(link_at(&text, 5), Some((4..9, path("cd.rs"))));
+		assert_eq!(link_at(&text, Byte(5)), Some((4..9, path("cd.rs"))));
 		let text = rope("见\u{3000}src/main.rs\n");
-		assert_eq!(link_at(&text, 8), Some((6..17, path("src/main.rs"))));
+		assert_eq!(link_at(&text, Byte(8)), Some((6..17, path("src/main.rs"))));
 		let text = rope("x\u{3000}\u{a0}\n");
-		assert_eq!(link_at(&text, 4), None);
+		assert_eq!(link_at(&text, Byte(4)), None);
 	}
 }

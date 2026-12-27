@@ -50,7 +50,8 @@ type Parser struct {
 	state parserState
 	// open is the length of the opener at the start of buf in stateTSP or stateClipboard.
 	open int
-	// scanned is how far into buf a terminator has been looked for.
+	// scanned is how far into buf a terminator or a CSI's final byte has been
+	// looked for.
 	scanned int
 	items   []Item
 }
@@ -257,13 +258,16 @@ func (p *Parser) ground(flush bool) bool {
 		p.consume(esc)
 	}
 	n, kind := p.sequence()
-	switch kind {
-	case seqUndecided:
+	if kind == seqUndecided {
 		if flush {
 			p.keys(p.buf)
 			p.consume(len(p.buf))
+			p.scanned = 0
 		}
 		return false
+	}
+	p.scanned = 0
+	switch kind {
 	case seqTSP:
 		p.state, p.open, p.scanned = stateTSP, n, n
 	case seqClipboard:
@@ -318,7 +322,11 @@ func (p *Parser) sequence() (int, seqKind) {
 		}
 		return 2, seqKeys
 	case '[':
-		return csi(b)
+		n, kind := csi(b, p.scanned)
+		if kind == seqUndecided {
+			p.scanned = len(b)
+		}
+		return n, kind
 	}
 	return 1, seqKeys
 }
@@ -335,15 +343,26 @@ func opener(b, open []byte, kind seqKind) (int, seqKind) {
 	return 2, seqKeys
 }
 
-// csi decides the CSI sequence at the start of b.
-func csi(b []byte) (int, seqKind) {
-	i := 2
-	for i < len(b) && b[i] >= 0x30 && b[i] <= 0x3f {
-		i++
+// csiFinal is the index of the byte that ends the parameters and intermediates
+// of the CSI sequence at the start of b, len(b) when there is none yet. The
+// first scanned bytes are known to hold none.
+func csiFinal(b []byte, scanned int) int {
+	i := max(scanned, 2)
+	if b[i-1] >= 0x30 { // No intermediate yet.
+		for i < len(b) && b[i] >= 0x30 && b[i] <= 0x3f {
+			i++
+		}
 	}
 	for i < len(b) && b[i] >= 0x20 && b[i] <= 0x2f {
 		i++
 	}
+	return i
+}
+
+// csi decides the CSI sequence at the start of b, whose first scanned bytes
+// did not.
+func csi(b []byte, scanned int) (int, seqKind) {
+	i := csiFinal(b, scanned)
 	if i >= len(b) {
 		return 0, seqUndecided
 	}
@@ -355,7 +374,7 @@ func csi(b []byte) (int, seqKind) {
 	if bytes.Equal(seq, pasteOn) {
 		return n, seqPaste
 	}
-	if b[i] == 'c' && i > 3 && b[2] == '?' && da1Params(seq[3:i]) {
+	if b[i] == 'c' && i >= 3 && b[2] == '?' && da1Params(seq[3:i]) {
 		return n, seqDA1
 	}
 	return n, seqKeys

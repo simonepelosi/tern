@@ -1512,7 +1512,7 @@ builder.
 | `disabled` | `true` \| `string` | Dims the row (`.off`); a string is its tooltip reason. A disabled row still selects but never activates |
 | `hits` | `{ {from, to} }` | Match ranges in the label: positional pairs (JSON `[[0, 2]]`), UTF-16 `[from, to)` offsets, marked with `mark.sf-mark` |
 | `node` | `string` | `timeline`: node style `n-<node>` (`user`, `tool` with its icon, default `assistant`); also `data-node` |
-| `depth` | `number` | `tree`: indent guides |
+| `depth` | `number` | `tree`: indent guides (up to 32 per row) |
 | `open` | `boolean` | `tree`: chevron, rotated when `true`; unset is a leaf |
 | `title` | `string` | Row tooltip (also on a `bar` fact) |
 

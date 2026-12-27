@@ -16,7 +16,7 @@ use stencil_window::system::{MessageBox, MessageKind};
 use super::{Asked, run, tabs};
 use crate::{
 	session::{Pane, sqlite::Target},
-	view::{Tern, sqlite::project},
+	view::{Tern, ask::Question, sqlite::project},
 };
 
 /// One question before the close.
@@ -49,6 +49,9 @@ pub struct Guard {
 	then:    Box<dyn FnOnce(&mut Tern)>,
 	/// Work an answer started that the close waits for.
 	waiting: Option<Wait>,
+	/// The tabs the open question is about, each with its document's version
+	/// as it asked.
+	asked:   Vec<(u32, u64)>,
 }
 
 /// What a tab says to the close: whether it has a file, whether it is
@@ -83,6 +86,52 @@ fn steps(tabs: &[TabFacts], buffers: bool, running: bool) -> VecDeque<Step> {
 	steps
 }
 
+/// The questions closing block `id` asks now: a tab whose loss was accepted
+/// asks again only once it was edited since.
+fn due(app: &Tern, id: u64) -> VecDeque<Step> {
+	let block = app.session.pane(id).and_then(Pane::sqlite);
+	let project_capable = block.is_some_and(|b| !matches!(b.target, Target::Memory));
+	let buffers = app.session.settings.sqlite.ask_sql_tabs && project_capable;
+	let Some(x) = app
+		.stage
+		.registered::<crate::view::sqlite::SqliteView>(id)
+		.map(|v| &v.execute)
+	else {
+		return VecDeque::new();
+	};
+	let facts: Vec<TabFacts> = x
+		.tabs
+		.iter()
+		.map(|t| {
+			let doc = t.doc.borrow();
+			TabFacts {
+				key:      t.key,
+				file:     t.file.is_some(),
+				modified: t.modified && t.let_go != Some(doc.version),
+				text:     !doc.text.to_string().trim().is_empty(),
+			}
+		})
+		.collect();
+	steps(&facts, buffers, x.running.is_some())
+}
+
+/// Whether [`guard_close`] would ask about block `id`, or does.
+pub fn asks_close(app: &Tern, id: u64) -> bool {
+	app.stage
+		.registered::<crate::view::sqlite::SqliteView>(id)
+		.is_some_and(|v| v.execute.guard.is_some())
+		|| !due(app, id).is_empty()
+}
+
+impl super::ExecuteView {
+	/// Forgets the tabs whose loss earlier closes accepted.
+	pub fn start_over(&mut self) {
+		for tab in &mut self.tabs {
+			tab.let_go = None;
+		}
+	}
+}
+
 /// Before block `id` closes: asks about unsaved SQL tabs and running
 /// statements.
 ///
@@ -90,9 +139,7 @@ fn steps(tabs: &[TabFacts], buffers: bool, running: bool) -> VecDeque<Step> {
 /// to ask: runs `then` at once and returns false; else returns true (the
 /// last answer runs it).
 pub fn guard_close(app: &mut Tern, id: u64, then: impl FnOnce(&mut Tern) + 'static) -> bool {
-	let block = app.session.pane(id).and_then(Pane::sqlite);
-	let project_capable = block.is_some_and(|b| !matches!(b.target, Target::Memory));
-	let buffers = app.session.settings.sqlite.ask_sql_tabs && project_capable;
+	let steps = due(app, id);
 	let Some(view) = app
 		.stage
 		.registered_mut::<crate::view::sqlite::SqliteView>(id)
@@ -106,23 +153,12 @@ pub fn guard_close(app: &mut Tern, id: u64, then: impl FnOnce(&mut Tern) + 'stat
 		guard.then = Box::new(then);
 		return true;
 	}
-	let facts: Vec<TabFacts> = x
-		.tabs
-		.iter()
-		.map(|t| TabFacts {
-			key:      t.key,
-			file:     t.file.is_some(),
-			modified: t.modified,
-			text:     !t.doc.borrow().text.to_string().trim().is_empty(),
-		})
-		.collect();
-	let steps = steps(&facts, buffers, x.running.is_some());
 	if steps.is_empty() {
 		then(app);
 		return false;
 	}
 	tracing::debug!(block = id, questions = steps.len(), "sql close asks first");
-	x.guard = Some(Guard { steps, then: Box::new(then), waiting: None });
+	x.guard = Some(Guard { steps, then: Box::new(then), waiting: None, asked: Vec::new() });
 	next(app, id);
 	true
 }
@@ -150,17 +186,21 @@ fn next(app: &mut Tern, id: u64) {
 	};
 	match step {
 		Step::File(key) => {
-			let Some(path) = x.index(key).and_then(|i| {
+			let Some((path, version)) = x.index(key).and_then(|i| {
 				let tab = &x.tabs[i];
-				tab.file.clone().filter(|_| tab.modified)
+				let path = tab.file.clone().filter(|_| tab.modified)?;
+				Some((path, tab.doc.borrow().version))
 			}) else {
 				// Saved or closed since: nothing to ask.
 				return next(app, id);
 			};
+			if let Some(guard) = x.guard.as_mut() {
+				guard.asked = vec![(key, version)];
+			}
 			super::ask(
 				app,
 				id,
-				MessageBox {
+				Question::safe(MessageBox {
 					kind:     MessageKind::Warning,
 					title:    Some(tr!("sqlite.execute_close.unsaved_sql_file").into_owned()),
 					message:  tr!(
@@ -174,11 +214,20 @@ fn next(app: &mut Tern, id: u64) {
 					default:  0,
 					cancel:   Some(2),
 					checkbox: None,
-				},
+				}),
 				Asked::GuardFile(key),
 			);
 		},
 		Step::Buffers => {
+			let asked = x
+				.tabs
+				.iter()
+				.filter(|t| t.modified && t.file.is_none())
+				.map(|t| (t.key, t.doc.borrow().version))
+				.collect();
+			if let Some(guard) = x.guard.as_mut() {
+				guard.asked = asked;
+			}
 			let project = app
 				.session
 				.pane(id)
@@ -194,7 +243,7 @@ fn next(app: &mut Tern, id: u64) {
 			super::ask(
 				app,
 				id,
-				MessageBox {
+				Question::safe(MessageBox {
 					kind: MessageKind::Warning,
 					title: Some(tr!("sqlite.execute_close.unsaved_sql_tabs").into_owned()),
 					message,
@@ -205,7 +254,7 @@ fn next(app: &mut Tern, id: u64) {
 					default: 0,
 					cancel: Some(2),
 					checkbox: None,
-				},
+				}),
 				Asked::GuardBuffers,
 			);
 		},
@@ -261,7 +310,26 @@ pub fn cancel(app: &mut Tern, id: u64) {
 		&& x.guard.take().is_some()
 	{
 		tracing::debug!(block = id, "sql close cancelled");
+		crate::view::sqlite::stay(app, id);
 	}
+}
+
+/// Don't Save: closing may lose the tabs the question was about, as they
+/// were when it asked; the close goes on.
+fn let_go(app: &mut Tern, id: u64) {
+	if let Some(x) = app
+		.stage
+		.registered_mut::<crate::view::sqlite::SqliteView>(id)
+		.map(|v| &mut v.execute)
+		&& let Some(guard) = x.guard.as_mut()
+	{
+		for (key, version) in std::mem::take(&mut guard.asked) {
+			if let Some(i) = x.index(key) {
+				x.tabs[i].let_go = Some(version);
+			}
+		}
+	}
+	next(app, id);
 }
 
 /// Tab `key`'s unsaved-file question answered with `button`: Save writes
@@ -290,7 +358,7 @@ pub fn answer_file(app: &mut Tern, id: u64, key: u32, button: usize) {
 				file_unsaved(app, id, key);
 			}
 		},
-		1 => next(app, id),
+		1 => let_go(app, id),
 		_ => cancel(app, id),
 	}
 }
@@ -310,7 +378,7 @@ pub fn answer_buffers(app: &mut Tern, id: u64, button: usize) {
 			}
 			project::save(app, id, false);
 		},
-		1 => next(app, id),
+		1 => let_go(app, id),
 		_ => cancel(app, id),
 	}
 }
@@ -382,17 +450,35 @@ pub fn file_unsaved(app: &mut Tern, id: u64, key: u32) {
 	}
 }
 
-/// Block `id`'s project was saved: the SQL tabs without a file are saved
-/// with it (DB4S clears their modified mark), and a close waiting for the
-/// save goes on.
-pub fn project_saved(app: &mut Tern, id: u64) {
+/// Block `id`'s SQL tabs without a file, each with its document's version:
+/// what a project saved now holds of them.
+pub fn fileless(app: &Tern, id: u64) -> Vec<(u32, u64)> {
+	app.stage
+		.registered::<crate::view::sqlite::SqliteView>(id)
+		.map_or_default(|v| {
+			v.execute
+				.tabs
+				.iter()
+				.filter(|t| t.file.is_none())
+				.map(|t| (t.key, t.doc.borrow().version))
+				.collect()
+		})
+}
+
+/// Block `id`'s project was saved with `saved` ([`fileless`]): those SQL
+/// tabs are saved with it (DB4S clears their modified mark) unless edited
+/// since, and a close waiting for the save goes on.
+pub fn project_saved(app: &mut Tern, id: u64, saved: &[(u32, u64)]) {
 	if let Some(x) = app
 		.stage
 		.registered_mut::<crate::view::sqlite::SqliteView>(id)
 		.map(|v| &mut v.execute)
 	{
 		for tab in x.tabs.iter_mut().filter(|t| t.file.is_none()) {
-			tab.modified = false;
+			let now = (tab.key, tab.doc.borrow().version);
+			if saved.contains(&now) {
+				tab.modified = false;
+			}
 		}
 	}
 	resume(app, id, Wait::Project);
@@ -409,6 +495,7 @@ pub fn project_unsaved(app: &mut Tern, id: u64) {
 	if waiting {
 		cancel(app, id);
 	}
+	crate::view::sqlite::stay(app, id);
 }
 
 #[cfg(test)]

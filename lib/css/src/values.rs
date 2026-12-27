@@ -1778,8 +1778,9 @@ pub fn number<'i>(input: &mut Parser<'i>) -> ResultAt<'i, f32> {
 	let value = match token {
 		Token::Number { value, .. } => value,
 		Token::Function(name) if is_math_fn(&name) => {
-			let name = name.to_ascii_lowercase();
-			match input.parse_nested_block(|i| dim_math(TIME, name, i))? {
+			let mut buf = [0u8; 64];
+			let lower = crate::ascii_lower(&name, &mut buf).unwrap_or("");
+			match input.parse_nested_block(|i| dim_math(TIME, lower, i))? {
 				(value, false) => value,
 				(_, true) => return reject!("error.expected_a_number_not_a_time"),
 			}
@@ -1840,7 +1841,7 @@ pub fn length_from_unit(value: f32, unit: &str, dpi: f32) -> Option<Length> {
 }
 
 /// Whether `name` is a math function we evaluate.
-fn is_math_fn(name: &str) -> bool {
+pub(crate) fn is_math_fn(name: &str) -> bool {
 	["calc", "min", "max", "clamp"]
 		.iter()
 		.any(|f| name.eq_ignore_ascii_case(f))
@@ -1876,8 +1877,7 @@ fn length_token<'i>(
 		Token::Percentage { unit_value, .. } => Ok(Length::Percent(unit_value * 100.0)),
 		Token::Number { value, .. } if unitless || is_zero(value) => Ok(Length::Px(value)),
 		Token::Function(name) if is_math_fn(&name) => {
-			let name = name.to_ascii_lowercase();
-			let calc = input.parse_nested_block(|i| math_fn_with_dpi(name, i, dpi))?;
+			let calc = input.parse_nested_block(|i| math_fn_token_with_dpi(name, i, dpi))?;
 			Ok(Length::from_calc(calc))
 		},
 		t => unexpected(t),
@@ -1886,22 +1886,76 @@ fn length_token<'i>(
 
 /// Parses the arguments of `calc()` / `min()` / `max()` / `clamp()`.
 pub fn math_fn<'i>(name: String, input: &mut Parser<'i>) -> ResultAt<'i, Calc> {
-	math_fn_with_dpi(name, input, 96.0)
+	math_fn_known(&name, input, &mut CalcContext { dpi: 96.0, operators: 0 })
+		.unwrap_or_else(|| reject!("error.unsupported_math_function", name = name))
 }
 
-fn math_fn_with_dpi<'i>(name: String, input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, Calc> {
-	match name.as_str() {
-		"calc" => calc_sum(input, dpi),
-		"min" | "max" => {
-			let items = input.parse_comma_separated(|i| calc_sum(i, dpi))?;
-			Ok(if name == "min" {
-				Calc::Min(items.into())
-			} else {
-				Calc::Max(items.into())
-			})
-		},
-		"clamp" => {
-			let mut items = input.parse_comma_separated(|i| calc_sum(i, dpi))?;
+/// Parses the arguments of `calc()` / `min()` / `max()` / `clamp()` from a
+/// function token, preserving the lowercased token name on error.
+pub(crate) fn math_fn_token<'i>(name: CowRcStr<'i>, input: &mut Parser<'i>) -> ResultAt<'i, Calc> {
+	math_fn_token_with_dpi(name, input, 96.0)
+}
+
+fn math_fn_token_with_dpi<'i>(
+	name: CowRcStr<'i>,
+	input: &mut Parser<'i>,
+	dpi: f32,
+) -> ResultAt<'i, Calc> {
+	calc_function(name, input, &mut CalcContext { dpi, operators: 0 })
+}
+
+/// A chain of 512 terms has 511 binary operators. Nested functions, groups
+/// and products all contribute to the same recursively processed tree.
+const MAX_CALC_OPERATORS: usize = 511;
+
+/// State shared by one whole math expression, however it nests.
+struct CalcContext {
+	dpi:       f32,
+	operators: usize,
+}
+
+impl CalcContext {
+	/// Counts one binary operator, failing past [`MAX_CALC_OPERATORS`].
+	fn operator<'i>(&mut self) -> ResultAt<'i, ()> {
+		self.operators += 1;
+		if self.operators > MAX_CALC_OPERATORS {
+			return Err(CssError::custom(Cause::Literal("too many operators in calculation")));
+		}
+		Ok(())
+	}
+}
+
+fn calc_function<'i>(
+	name: CowRcStr<'i>,
+	input: &mut Parser<'i>,
+	cx: &mut CalcContext,
+) -> ResultAt<'i, Calc> {
+	math_fn_known(&name, input, cx)
+		.unwrap_or_else(|| reject!("error.unsupported_math_function", name = Text::Lowercase(name)))
+}
+
+fn math_fn_known<'i>(
+	name: &str,
+	input: &mut Parser<'i>,
+	cx: &mut CalcContext,
+) -> Option<ResultAt<'i, Calc>> {
+	if name.eq_ignore_ascii_case("calc") {
+		Some(calc_sum(input, cx))
+	} else if name.eq_ignore_ascii_case("min") {
+		Some(
+			input
+				.parse_comma_separated(|i| calc_sum(i, cx))
+				.map(|items| Calc::Min(items.into())),
+		)
+	} else if name.eq_ignore_ascii_case("max") {
+		Some(
+			input
+				.parse_comma_separated(|i| calc_sum(i, cx))
+				.map(|items| Calc::Max(items.into())),
+		)
+	} else if name.eq_ignore_ascii_case("clamp") {
+		Some((|| {
+			let mut items = input.parse_comma_separated(|i| calc_sum(i, cx))?;
 			if items.len() != 3 {
 				return reject!("error.clamp_takes_three_arguments");
 			}
@@ -1909,23 +1963,26 @@ fn math_fn_with_dpi<'i>(name: String, input: &mut Parser<'i>, dpi: f32) -> Resul
 			let value = items.pop().unwrap_or(Calc::Number(0.0));
 			let min = items.pop().unwrap_or(Calc::Number(0.0));
 			Ok(Calc::Max([min, Calc::Min([value, max].into())].into()))
-		},
-		_ => reject!("error.unsupported_math_function", name = name),
+		})())
+	} else {
+		None
 	}
 }
 
 /// `<calc-sum>`.
-fn calc_sum<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, Calc> {
-	let mut acc = calc_product(input, dpi)?;
+fn calc_sum<'i>(input: &mut Parser<'i>, cx: &mut CalcContext) -> ResultAt<'i, Calc> {
+	let mut acc = calc_product(input, cx)?;
 	loop {
 		let state = input.state();
 		let token = input.next().ok().cloned();
 		match token {
 			Some(Token::Delim('+')) => {
-				acc = Calc::Sum(CssBox::new(acc), CssBox::new(calc_product(input, dpi)?));
+				cx.operator()?;
+				acc = Calc::Sum(CssBox::new(acc), CssBox::new(calc_product(input, cx)?));
 			},
 			Some(Token::Delim('-')) => {
-				acc = Calc::Difference(CssBox::new(acc), CssBox::new(calc_product(input, dpi)?));
+				cx.operator()?;
+				acc = Calc::Difference(CssBox::new(acc), CssBox::new(calc_product(input, cx)?));
 			},
 			_ => {
 				input.reset(&state);
@@ -1936,17 +1993,19 @@ fn calc_sum<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, Calc> {
 }
 
 /// `<calc-product>`.
-fn calc_product<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, Calc> {
-	let mut acc = calc_value(input, dpi)?;
+fn calc_product<'i>(input: &mut Parser<'i>, cx: &mut CalcContext) -> ResultAt<'i, Calc> {
+	let mut acc = calc_value(input, cx)?;
 	loop {
 		let state = input.state();
 		let token = input.next().ok().cloned();
 		match token {
 			Some(Token::Delim('*')) => {
-				acc = Calc::Product(CssBox::new(acc), CssBox::new(calc_value(input, dpi)?));
+				cx.operator()?;
+				acc = Calc::Product(CssBox::new(acc), CssBox::new(calc_value(input, cx)?));
 			},
 			Some(Token::Delim('/')) => {
-				acc = Calc::Quotient(CssBox::new(acc), CssBox::new(calc_value(input, dpi)?));
+				cx.operator()?;
+				acc = Calc::Quotient(CssBox::new(acc), CssBox::new(calc_value(input, cx)?));
 			},
 			_ => {
 				input.reset(&state);
@@ -1957,19 +2016,18 @@ fn calc_product<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, Calc> {
 }
 
 /// `<calc-value>`.
-fn calc_value<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, Calc> {
+fn calc_value<'i>(input: &mut Parser<'i>, cx: &mut CalcContext) -> ResultAt<'i, Calc> {
 	let token = input.next()?.clone();
 	match token {
 		Token::Number { value, .. } => Ok(Calc::Number(value)),
-		Token::Dimension { value, unit, .. } => match length_from_unit(value, &unit, dpi) {
+		Token::Dimension { value, unit, .. } => match length_from_unit(value, &unit, cx.dpi) {
 			Some(l) => Ok(Calc::Leaf(l)),
 			None => reject!("error.unsupported_length_unit_in_calc", unit = unit),
 		},
 		Token::Percentage { unit_value, .. } => Ok(Calc::Leaf(Length::Percent(unit_value * 100.0))),
-		Token::ParenthesisBlock => input.parse_nested_block(|i| calc_sum(i, dpi)),
+		Token::ParenthesisBlock => input.parse_nested_block(|i| calc_sum(i, cx)),
 		Token::Function(name) if is_math_fn(&name) => {
-			let name = name.to_ascii_lowercase();
-			input.parse_nested_block(|i| math_fn_with_dpi(name, i, dpi))
+			input.parse_nested_block(|i| calc_function(name, i, cx))
 		},
 		t => unexpected(t),
 	}
@@ -2037,8 +2095,9 @@ const ANGLE: Dim = Dim { name: "<angle>", unit: angle_unit };
 
 /// Folds math function `name` (its `(` already read) to a value of `dim`.
 fn dim_fn<'i>(dim: Dim, name: &str, input: &mut Parser<'i>) -> ResultAt<'i, f32> {
-	let name = name.to_ascii_lowercase();
-	match input.parse_nested_block(|i| dim_math(dim, name, i))? {
+	let mut buf = [0u8; 64];
+	let lower = crate::ascii_lower(name, &mut buf).unwrap_or("");
+	match input.parse_nested_block(|i| dim_math(dim, lower, i))? {
 		(value, true) => Ok(value),
 		(_, false) => {
 			reject!("error.math_function_does_not_resolve_to_a", detail = dim.name)
@@ -2062,8 +2121,8 @@ pub fn time<'i>(input: &mut Parser<'i>) -> ResultAt<'i, f32> {
 type Folded = (f32, bool);
 
 /// The arguments of a math function over values of `dim` and numbers.
-fn dim_math<'i>(dim: Dim, name: String, input: &mut Parser<'i>) -> ResultAt<'i, Folded> {
-	let items = match name.as_str() {
+fn dim_math<'i>(dim: Dim, name: &str, input: &mut Parser<'i>) -> ResultAt<'i, Folded> {
+	let items = match name {
 		"calc" => return dim_sum(dim, input),
 		_ => input.parse_comma_separated(|i| dim_sum(dim, i))?,
 	};
@@ -2074,12 +2133,12 @@ fn dim_math<'i>(dim: Dim, name: String, input: &mut Parser<'i>) -> ResultAt<'i, 
 		return reject!("error.mixed_types_in_a_math_function", detail = dim.name);
 	}
 	let values = items.iter().map(|&(v, _)| v);
-	let value = match (name.as_str(), items.as_slice()) {
+	let value = match (name, items.as_slice()) {
 		("min", _) => values.fold(f32::INFINITY, f32::min),
 		("max", _) => values.fold(f32::NEG_INFINITY, f32::max),
 		("clamp", &[(lo, _), (v, _), (hi, _)]) => v.min(hi).max(lo),
 		_ => {
-			return Err(CssError::custom(Cause::MathFunction(dim.name, name.into())));
+			return Err(CssError::custom(Cause::MathFunction(dim.name, name.to_owned().into())));
 		},
 	};
 	Ok((value, is_dim))
@@ -2144,8 +2203,9 @@ fn dim_value<'i>(dim: Dim, input: &mut Parser<'i>) -> ResultAt<'i, Folded> {
 		Token::Dimension { value, unit, .. } => Ok((value * (dim.unit)(unit)?, true)),
 		Token::ParenthesisBlock => input.parse_nested_block(|i| dim_sum(dim, i)),
 		Token::Function(name) if is_math_fn(&name) => {
-			let name = name.to_ascii_lowercase();
-			input.parse_nested_block(|i| dim_math(dim, name, i))
+			let mut buf = [0u8; 64];
+			let lower = crate::ascii_lower(&name, &mut buf).unwrap_or("");
+			input.parse_nested_block(|i| dim_math(dim, lower, i))
 		},
 		t => unexpected(t),
 	}
@@ -2313,8 +2373,9 @@ fn scalar_value<'i>(
 		},
 		Token::ParenthesisBlock => input.parse_nested_block(|i| scalar_sum(i, env, percent_ref, hue)),
 		Token::Function(name) if is_math_fn(&name) => {
-			let name = name.to_ascii_lowercase();
-			input.parse_nested_block(|i| scalar_math(name, i, env, percent_ref, hue))
+			let mut buf = [0u8; 64];
+			let lower = crate::ascii_lower(&name, &mut buf).unwrap_or("");
+			input.parse_nested_block(|i| scalar_math(lower, i, env, percent_ref, hue))
 		},
 		t => unexpected(t),
 	}
@@ -2330,7 +2391,7 @@ fn angle_of(token: Token<'_>) -> ResultAt<'_, f32> {
 
 /// The arguments of a math function over channel values.
 fn scalar_math<'i>(
-	name: String,
+	name: &str,
 	input: &mut Parser<'i>,
 	env: &ChannelEnv,
 	percent_ref: f32,
@@ -2340,11 +2401,11 @@ fn scalar_math<'i>(
 		return scalar_sum(input, env, percent_ref, hue);
 	}
 	let items = input.parse_comma_separated(|i| scalar_sum(i, env, percent_ref, hue))?;
-	match (name.as_str(), items.as_slice()) {
+	match (name, items.as_slice()) {
 		("min", [_, ..]) => Ok(items.iter().copied().fold(f32::INFINITY, f32::min)),
 		("max", [_, ..]) => Ok(items.iter().copied().fold(f32::NEG_INFINITY, f32::max)),
 		("clamp", &[lo, v, hi]) => Ok(v.min(hi).max(lo)),
-		_ => reject!("error.invalid_arguments_to", name = name),
+		_ => reject!("error.invalid_arguments_to", name = name.to_owned()),
 	}
 }
 
@@ -2536,11 +2597,12 @@ fn color_mix_args<'i>(input: &mut Parser<'i>) -> ResultAt<'i, AbsColor> {
 /// `[shorter | longer | increasing | decreasing] hue`.
 fn hue_interpolation_method<'i>(input: &mut Parser<'i>) -> ResultAt<'i, HueMethod> {
 	let name = input.expect_ident_cloned()?;
-	let method = match name.to_ascii_lowercase().as_str() {
-		"shorter" => HueMethod::Shorter,
-		"longer" => HueMethod::Longer,
-		"increasing" => HueMethod::Increasing,
-		"decreasing" => HueMethod::Decreasing,
+	let mut buf = [0u8; 64];
+	let method = match crate::ascii_lower(&name, &mut buf) {
+		Some("shorter") => HueMethod::Shorter,
+		Some("longer") => HueMethod::Longer,
+		Some("increasing") => HueMethod::Increasing,
+		Some("decreasing") => HueMethod::Decreasing,
 		_ => return reject!("error.unexpected_in_color_mix", other = Text::Lowercase(name)),
 	};
 	input.expect_ident_matching("hue")?;
@@ -2760,22 +2822,33 @@ pub fn image<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Image> {
 	if let Ok(u) = input.try_parse(url) {
 		return Ok(Image::Url(u.into()));
 	}
-	let name = input.expect_function()?.to_ascii_lowercase();
-	match name.as_str() {
-		"linear-gradient" => input.parse_nested_block(|i| linear_gradient(i, false)),
-		"repeating-linear-gradient" => input.parse_nested_block(|i| linear_gradient(i, true)),
-		"radial-gradient" => input.parse_nested_block(|i| radial_gradient(i, false)),
-		"repeating-radial-gradient" => input.parse_nested_block(|i| radial_gradient(i, true)),
-		"conic-gradient" => input.parse_nested_block(|i| conic_gradient(i, false)),
-		"repeating-conic-gradient" => input.parse_nested_block(|i| conic_gradient(i, true)),
-		"paint" => input.parse_nested_block(paint),
-		_ => match crate::functions::image_fn(&name) {
-			Some((id, parse)) => {
-				let args =
-					input.parse_nested_block(|i| parse(i).map_err(|error| error.into::<Cause<'i>>()))?;
-				Ok(Image::Registered { id, args: args.into() })
-			},
-			None => reject!("error.unsupported_image_function", name = name),
+	let raw_name = input.expect_function()?.clone();
+	let mut buf = [0u8; 64];
+	let lower = crate::ascii_lower(&raw_name, &mut buf);
+	match lower {
+		Some("linear-gradient") => input.parse_nested_block(|i| linear_gradient(i, false)),
+		Some("repeating-linear-gradient") => input.parse_nested_block(|i| linear_gradient(i, true)),
+		Some("radial-gradient") => input.parse_nested_block(|i| radial_gradient(i, false)),
+		Some("repeating-radial-gradient") => input.parse_nested_block(|i| radial_gradient(i, true)),
+		Some("conic-gradient") => input.parse_nested_block(|i| conic_gradient(i, false)),
+		Some("repeating-conic-gradient") => input.parse_nested_block(|i| conic_gradient(i, true)),
+		Some("paint") => input.parse_nested_block(paint),
+		_ => {
+			let owned;
+			let lookup = if let Some(s) = lower {
+				s
+			} else {
+				owned = raw_name.to_ascii_lowercase();
+				&owned
+			};
+			match crate::functions::image_fn(lookup) {
+				Some((id, parse)) => {
+					let args = input
+						.parse_nested_block(|i| parse(i).map_err(|error| error.into::<Cause<'i>>()))?;
+					Ok(Image::Registered { id, args: args.into() })
+				},
+				None => reject!("error.unsupported_image_function", name = Text::Lowercase(raw_name)),
+			}
 		},
 	}
 }
@@ -2783,9 +2856,17 @@ pub fn image<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Image> {
 /// Parses `paint()`'s arguments: a registered paint source's name, then
 /// comma-separated numbers, lengths, colors, strings or URLs.
 fn paint<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Image> {
-	let name = ident_lower(input)?;
-	let Some(source) = crate::functions::paint_source(&name) else {
-		return reject!("error.unknown_paint_source", name = name);
+	let raw_name = input.expect_ident()?.clone();
+	let mut buf = [0u8; 64];
+	let owned;
+	let lookup = if let Some(s) = crate::ascii_lower(&raw_name, &mut buf) {
+		s
+	} else {
+		owned = raw_name.to_ascii_lowercase();
+		&owned
+	};
+	let Some(source) = crate::functions::paint_source(lookup) else {
+		return reject!("error.unknown_paint_source", name = Text::Lowercase(raw_name));
 	};
 	let mut args = Vec::new();
 	while input.try_parse(|i| i.expect_comma()).is_ok() {
@@ -2853,20 +2934,21 @@ fn linear_to<'i>(input: &mut Parser<'i>) -> ResultAt<'i, LinearDirection> {
 	let mut vertical = None;
 	for _ in 0..2 {
 		let before = input.state();
-		let Ok(name) = input.try_parse(ident_lower) else {
+		let Ok(name) = input.try_parse(|i| i.expect_ident_cloned()) else {
 			break;
 		};
-		match name.as_str() {
-			"in" => {
+		let mut buf = [0u8; 64];
+		match crate::ascii_lower(&name, &mut buf) {
+			Some("in") => {
 				input.reset(&before);
 				break;
 			},
-			"left" if horizontal.is_none() => horizontal = Some(false),
-			"right" if horizontal.is_none() => horizontal = Some(true),
-			"top" if vertical.is_none() => vertical = Some(false),
-			"bottom" if vertical.is_none() => vertical = Some(true),
+			Some("left") if horizontal.is_none() => horizontal = Some(false),
+			Some("right") if horizontal.is_none() => horizontal = Some(true),
+			Some("top") if vertical.is_none() => vertical = Some(false),
+			Some("bottom") if vertical.is_none() => vertical = Some(true),
 			_ => {
-				return reject!("error.unexpected_in_gradient_direction", name = name);
+				return reject!("error.unexpected_in_gradient_direction", name = Text::Lowercase(name));
 			},
 		}
 	}
@@ -2926,39 +3008,43 @@ fn linear_gradient<'i>(input: &mut Parser<'i>, repeating: bool) -> ResultAt<'i, 
 fn radial_prelude<'i>(input: &mut Parser<'i>) -> ResultAt<'i, (RadialShape, RadialSize, Position)> {
 	let mut shape = None;
 	let mut extent = None;
-	let mut lengths: Vec<Length> = Vec::new();
+	let mut lengths: [Option<Length>; 2] = [None, None];
+	let mut length_count = 0usize;
 	let mut center = None;
 	let mut any = false;
 	loop {
 		let before = input.state();
-		if let Ok(name) = input.try_parse(ident_lower) {
-			if name == "in" {
+		if let Ok(name) = input.try_parse(|i| i.expect_ident_cloned()) {
+			let mut buf = [0u8; 64];
+			let lower = crate::ascii_lower(&name, &mut buf);
+			if lower == Some("in") {
 				input.reset(&before);
 				break;
 			}
 			any = true;
-			match name.as_str() {
-				"circle" => shape = Some(RadialShape::Circle),
-				"ellipse" => shape = Some(RadialShape::Ellipse),
-				"closest-side" => extent = Some(RadialSize::ClosestSide),
-				"closest-corner" => extent = Some(RadialSize::ClosestCorner),
-				"farthest-side" => extent = Some(RadialSize::FarthestSide),
-				"farthest-corner" => extent = Some(RadialSize::FarthestCorner),
-				"at" => {
+			match lower {
+				Some("circle") => shape = Some(RadialShape::Circle),
+				Some("ellipse") => shape = Some(RadialShape::Ellipse),
+				Some("closest-side") => extent = Some(RadialSize::ClosestSide),
+				Some("closest-corner") => extent = Some(RadialSize::ClosestCorner),
+				Some("farthest-side") => extent = Some(RadialSize::FarthestSide),
+				Some("farthest-corner") => extent = Some(RadialSize::FarthestCorner),
+				Some("at") => {
 					center = Some(position(input)?);
 					break;
 				},
 				_ => {
-					return reject!("error.unexpected_in_radial_gradient", name = name);
+					return reject!("error.unexpected_in_radial_gradient", name = Text::Lowercase(name));
 				},
 			}
 			continue;
 		}
-		if lengths.len() < 2
+		if length_count < 2
 			&& let Ok(l) = input.try_parse(|i| length(i, false))
 		{
 			any = true;
-			lengths.push(l);
+			lengths[length_count] = Some(l);
+			length_count += 1;
 			continue;
 		}
 		break;
@@ -2966,19 +3052,16 @@ fn radial_prelude<'i>(input: &mut Parser<'i>) -> ResultAt<'i, (RadialShape, Radi
 	if !any {
 		return reject!("error.no_radial_gradient_prelude");
 	}
-	let shape = shape.unwrap_or(if lengths.len() == 1 {
+	let shape = shape.unwrap_or(if length_count == 1 {
 		RadialShape::Circle
 	} else {
 		RadialShape::Ellipse
 	});
-	let size = match (extent, lengths.len()) {
-		(Some(e), 0) => e,
-		(None, 0) => RadialSize::FarthestCorner,
-		(None, 1) if shape == RadialShape::Circle => RadialSize::Circle(lengths.remove(0)),
-		(None, 2) if shape == RadialShape::Ellipse => {
-			let ry = lengths.remove(1);
-			RadialSize::Ellipse(lengths.remove(0), ry)
-		},
+	let size = match (extent, lengths) {
+		(Some(e), [None, None]) => e,
+		(None, [None, None]) => RadialSize::FarthestCorner,
+		(None, [Some(r), None]) if shape == RadialShape::Circle => RadialSize::Circle(r),
+		(None, [Some(rx), Some(ry)]) if shape == RadialShape::Ellipse => RadialSize::Ellipse(rx, ry),
 		_ => return reject!("error.invalid_radial_gradient_size"),
 	};
 	Ok((shape, size, center.unwrap_or_else(Position::center)))
@@ -3041,13 +3124,14 @@ pub fn bg_size<'i>(input: &mut Parser<'i>) -> ResultAt<'i, BgSize> {
 		}
 		length(i, false).map(Some)
 	};
-	if let Ok(name) = input.try_parse(ident_lower) {
-		match name.as_str() {
-			"cover" => return Ok(BgSize::Cover),
-			"contain" => return Ok(BgSize::Contain),
-			"auto" => {},
+	if let Ok(name) = input.try_parse(|i| i.expect_ident_cloned()) {
+		let mut buf = [0u8; 64];
+		match crate::ascii_lower(&name, &mut buf) {
+			Some("cover") => return Ok(BgSize::Cover),
+			Some("contain") => return Ok(BgSize::Contain),
+			Some("auto") => {},
 			_ => {
-				return reject!("error.unexpected_in_background_size", name = name);
+				return reject!("error.unexpected_in_background_size", name = Text::Lowercase(name));
 			},
 		}
 		let h = input.try_parse(auto_or_len).unwrap_or(None);
@@ -3071,19 +3155,24 @@ fn repeat_style(name: &str) -> Option<RepeatStyle> {
 
 /// Parses one `background-repeat` layer.
 pub fn bg_repeat<'i>(input: &mut Parser<'i>) -> ResultAt<'i, BgRepeat> {
-	let name = ident_lower(input)?;
-	match name.as_str() {
-		"repeat-x" => return Ok(BgRepeat { x: RepeatStyle::Repeat, y: RepeatStyle::NoRepeat }),
-		"repeat-y" => return Ok(BgRepeat { x: RepeatStyle::NoRepeat, y: RepeatStyle::Repeat }),
+	let name = input.expect_ident_cloned()?;
+	let mut buf = [0u8; 64];
+	let lower = crate::ascii_lower(&name, &mut buf);
+	match lower {
+		Some("repeat-x") => return Ok(BgRepeat { x: RepeatStyle::Repeat, y: RepeatStyle::NoRepeat }),
+		Some("repeat-y") => return Ok(BgRepeat { x: RepeatStyle::NoRepeat, y: RepeatStyle::Repeat }),
 		_ => {},
 	}
-	let Some(x) = repeat_style(&name) else {
-		return reject!("error.unexpected_in_background_repeat", name = name);
+	let Some(x) = lower.and_then(repeat_style) else {
+		return reject!("error.unexpected_in_background_repeat", name = Text::Lowercase(name));
 	};
 	let y = input
 		.try_parse(|i| -> ResultAt<'i, RepeatStyle> {
-			let n = ident_lower(i)?;
-			repeat_style(&n).map_or_else(|| reject!("error.not_a_repeat_keyword"), Ok)
+			let n = i.expect_ident()?;
+			let mut buf = [0u8; 64];
+			crate::ascii_lower(n, &mut buf)
+				.and_then(repeat_style)
+				.map_or_else(|| reject!("error.not_a_repeat_keyword"), Ok)
 		})
 		.unwrap_or(x);
 	Ok(BgRepeat { x, y })
@@ -3096,7 +3185,8 @@ fn shadow<'i>(
 	dpi: f32,
 ) -> ResultAt<'i, Shadow> {
 	let mut inset = false;
-	let mut lengths: Vec<Length> = Vec::new();
+	let mut lengths: [Option<Length>; 4] = [None, None, None, None];
+	let mut length_count = 0usize;
 	let mut color: Option<Option<Rgba>> = None;
 	loop {
 		if allow_inset_spread
@@ -3108,10 +3198,10 @@ fn shadow<'i>(
 			inset = true;
 			continue;
 		}
-		if lengths.is_empty() {
+		if length_count == 0 {
 			let max = if allow_inset_spread { 4 } else { 3 };
-			while lengths.len() < max {
-				let third = lengths.len() == 2;
+			while length_count < max {
+				let third = length_count == 2;
 				match input.try_parse(|i| {
 					if allow_inset_spread {
 						length_with_dpi(i, unitless, dpi)
@@ -3119,11 +3209,14 @@ fn shadow<'i>(
 						length_no_percentage_with_dpi(i, unitless, third, dpi)
 					}
 				}) {
-					Ok(l) => lengths.push(l),
+					Ok(l) => {
+						lengths[length_count] = Some(l);
+						length_count += 1;
+					},
 					Err(_) => break,
 				}
 			}
-			if !lengths.is_empty() {
+			if length_count > 0 {
 				continue;
 			}
 		}
@@ -3135,15 +3228,18 @@ fn shadow<'i>(
 		}
 		break;
 	}
-	if lengths.len() < 2 {
+	if length_count < 2 {
 		return reject!("error.a_shadow_needs_at_least_two_lengths");
 	}
-	let mut it = lengths.into_iter();
-	let x = it.next().unwrap_or(Length::ZERO);
-	let y = it.next().unwrap_or(Length::ZERO);
-	let blur = it.next().unwrap_or(Length::ZERO);
-	let spread = it.next().unwrap_or(Length::ZERO);
-	Ok(Shadow { inset, x, y, blur, spread, color: color.unwrap_or(None) })
+	let [x, y, blur, spread] = lengths;
+	Ok(Shadow {
+		inset,
+		x: x.unwrap_or(Length::ZERO),
+		y: y.unwrap_or(Length::ZERO),
+		blur: blur.unwrap_or(Length::ZERO),
+		spread: spread.unwrap_or(Length::ZERO),
+		color: color.unwrap_or(None),
+	})
 }
 
 /// Parses a `box-shadow` or `text-shadow` list.
@@ -3158,16 +3254,19 @@ pub fn shadows<'i>(input: &mut Parser<'i>, box_shadow: bool) -> ResultAt<'i, Vec
 pub fn timing<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TimingFunction> {
 	let token = input.next()?.clone();
 	match token {
-		Token::Ident(name) => Ok(match name.to_ascii_lowercase().as_str() {
-			"linear" => TimingFunction::Linear,
-			"ease" => TimingFunction::EASE,
-			"ease-in" => TimingFunction::EASE_IN,
-			"ease-out" => TimingFunction::EASE_OUT,
-			"ease-in-out" => TimingFunction::EASE_IN_OUT,
-			"step-start" => TimingFunction::Steps(1, StepPosition::JumpStart),
-			"step-end" => TimingFunction::Steps(1, StepPosition::JumpEnd),
-			_ => return reject!("error.unknown_easing", name = name),
-		}),
+		Token::Ident(name) => {
+			let mut buf = [0u8; 64];
+			Ok(match crate::ascii_lower(&name, &mut buf) {
+				Some("linear") => TimingFunction::Linear,
+				Some("ease") => TimingFunction::EASE,
+				Some("ease-in") => TimingFunction::EASE_IN,
+				Some("ease-out") => TimingFunction::EASE_OUT,
+				Some("ease-in-out") => TimingFunction::EASE_IN_OUT,
+				Some("step-start") => TimingFunction::Steps(1, StepPosition::JumpStart),
+				Some("step-end") => TimingFunction::Steps(1, StepPosition::JumpEnd),
+				_ => return reject!("error.unknown_easing", name = name),
+			})
+		},
 		Token::Function(name) if name.eq_ignore_ascii_case("cubic-bezier") => input
 			.parse_nested_block(|i| {
 				let x1 = number(i)?;
@@ -3197,14 +3296,15 @@ pub fn timing<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TimingFunction> {
 			input.parse_nested_block(|i| {
 				let n = integer(i)?;
 				let position = if i.try_parse(|i| i.expect_comma()).is_ok() {
-					let position = ident_lower(i)?;
-					match position.as_str() {
-						"jump-start" | "start" => StepPosition::JumpStart,
-						"jump-end" | "end" => StepPosition::JumpEnd,
-						"jump-none" => StepPosition::JumpNone,
-						"jump-both" => StepPosition::JumpBoth,
+					let raw = i.expect_ident_cloned()?;
+					let mut buf = [0u8; 64];
+					match crate::ascii_lower(&raw, &mut buf) {
+						Some("jump-start" | "start") => StepPosition::JumpStart,
+						Some("jump-end" | "end") => StepPosition::JumpEnd,
+						Some("jump-none") => StepPosition::JumpNone,
+						Some("jump-both") => StepPosition::JumpBoth,
 						_ => {
-							return reject!("error.unknown_step_position", other = position);
+							return reject!("error.unknown_step_position", other = Text::Lowercase(raw));
 						},
 					}
 				} else {
@@ -3232,7 +3332,7 @@ pub fn transforms<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Transform> {
 	}
 	let list = iter::from_fn(|| {
 		(!input.is_exhausted()).then(|| {
-			let name = input.expect_function()?.to_ascii_lowercase();
+			let name = input.expect_function()?.clone();
 			input.parse_nested_block(|i| transform_fn(name, i))
 		})
 	})
@@ -3270,12 +3370,13 @@ pub fn rotate_property<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Transform> {
 		return Ok(Transform::default());
 	}
 	let axis = |i: &mut Parser<'i>| -> ResultAt<'i, Vec3> {
-		if let Ok(name) = i.try_parse(ident_lower) {
-			return match name.as_str() {
-				"x" => Ok(Vec3::X),
-				"y" => Ok(Vec3::Y),
-				"z" => Ok(Vec3::Z),
-				_ => reject!("error.unexpected_in_rotate", name = name),
+		if let Ok(name) = i.try_parse(|i| i.expect_ident_cloned()) {
+			let mut buf = [0u8; 64];
+			return match crate::ascii_lower(&name, &mut buf) {
+				Some("x") => Ok(Vec3::X),
+				Some("y") => Ok(Vec3::Y),
+				Some("z") => Ok(Vec3::Z),
+				_ => reject!("error.unexpected_in_rotate", name = Text::Lowercase(name)),
 			};
 		}
 		Ok(Vec3::new(number(i)?, number(i)?, number(i)?))
@@ -3328,10 +3429,11 @@ fn scale_factor<'i>(input: &mut Parser<'i>) -> ResultAt<'i, f32> {
 }
 
 /// Parses the arguments of one transform function.
-fn transform_fn<'i>(name: String, input: &mut Parser<'i>) -> ResultAt<'i, Op> {
+fn transform_fn<'i>(name: CowRcStr<'i>, input: &mut Parser<'i>) -> ResultAt<'i, Op> {
 	let comma = |i: &mut Parser<'_>| i.try_parse(|i| i.expect_comma()).is_ok();
-	Ok(match name.as_str() {
-		"translate" => {
+	let mut buf = [0u8; 64];
+	Ok(match crate::ascii_lower(&name, &mut buf) {
+		Some("translate") => {
 			let x = length(input, false)?;
 			let y = if comma(input) {
 				length(input, false)?
@@ -3340,17 +3442,17 @@ fn transform_fn<'i>(name: String, input: &mut Parser<'i>) -> ResultAt<'i, Op> {
 			};
 			Op::Translate(x, y, Length::ZERO)
 		},
-		"translatex" => Op::Translate(length(input, false)?, Length::ZERO, Length::ZERO),
-		"translatey" => Op::Translate(Length::ZERO, length(input, false)?, Length::ZERO),
-		"translatez" => Op::Translate(Length::ZERO, Length::ZERO, length(input, false)?),
-		"translate3d" => {
+		Some("translatex") => Op::Translate(length(input, false)?, Length::ZERO, Length::ZERO),
+		Some("translatey") => Op::Translate(Length::ZERO, length(input, false)?, Length::ZERO),
+		Some("translatez") => Op::Translate(Length::ZERO, Length::ZERO, length(input, false)?),
+		Some("translate3d") => {
 			let x = length(input, false)?;
 			input.expect_comma()?;
 			let y = length(input, false)?;
 			input.expect_comma()?;
 			Op::Translate(x, y, length(input, false)?)
 		},
-		"scale" => {
+		Some("scale") => {
 			let x = scale_factor(input)?;
 			let y = if comma(input) {
 				scale_factor(input)?
@@ -3359,42 +3461,42 @@ fn transform_fn<'i>(name: String, input: &mut Parser<'i>) -> ResultAt<'i, Op> {
 			};
 			Op::Scale(x, y, 1.0)
 		},
-		"scalex" => Op::Scale(scale_factor(input)?, 1.0, 1.0),
-		"scaley" => Op::Scale(1.0, scale_factor(input)?, 1.0),
-		"scalez" => Op::Scale(1.0, 1.0, scale_factor(input)?),
-		"scale3d" => {
+		Some("scalex") => Op::Scale(scale_factor(input)?, 1.0, 1.0),
+		Some("scaley") => Op::Scale(1.0, scale_factor(input)?, 1.0),
+		Some("scalez") => Op::Scale(1.0, 1.0, scale_factor(input)?),
+		Some("scale3d") => {
 			let x = scale_factor(input)?;
 			input.expect_comma()?;
 			let y = scale_factor(input)?;
 			input.expect_comma()?;
 			Op::Scale(x, y, scale_factor(input)?)
 		},
-		"rotate" | "rotatez" => {
+		Some("rotate" | "rotatez") => {
 			Op::Rotate { x: 0.0, y: 0.0, z: 1.0, angle: angle(input)? }
 		},
-		"rotatex" => Op::Rotate { x: 1.0, y: 0.0, z: 0.0, angle: angle(input)? },
-		"rotatey" => Op::Rotate { x: 0.0, y: 1.0, z: 0.0, angle: angle(input)? },
-		"rotate3d" => {
+		Some("rotatex") => Op::Rotate { x: 1.0, y: 0.0, z: 0.0, angle: angle(input)? },
+		Some("rotatey") => Op::Rotate { x: 0.0, y: 1.0, z: 0.0, angle: angle(input)? },
+		Some("rotate3d") => {
 			let [x, y, z] = numbers::<3>(input)?;
 			input.expect_comma()?;
 			Op::Rotate { x, y, z, angle: angle(input)? }
 		},
-		"skew" => {
+		Some("skew") => {
 			let ax = angle(input)?;
 			let ay = if comma(input) { angle(input)? } else { 0.0 };
 			Op::Skew(Vec2::new(ax, ay))
 		},
-		"skewx" => Op::Skew(Vec2::new(angle(input)?, 0.0)),
-		"skewy" => Op::Skew(Vec2::new(0.0, angle(input)?)),
-		"matrix" => {
+		Some("skewx") => Op::Skew(Vec2::new(angle(input)?, 0.0)),
+		Some("skewy") => Op::Skew(Vec2::new(0.0, angle(input)?)),
+		Some("matrix") => {
 			let [a, b, c, d, e, f] = numbers::<6>(input)?;
 			Op::Matrix(Mat4::from_cols_array(&[
 				a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0,
 			]))
 		},
-		"matrix3d" => Op::Matrix(Mat4::from_cols_array(&numbers::<16>(input)?)),
-		"perspective" => Op::Perspective(perspective(input)?),
-		_ => return reject!("error.unsupported_transform_function", name = name),
+		Some("matrix3d") => Op::Matrix(Mat4::from_cols_array(&numbers::<16>(input)?)),
+		Some("perspective") => Op::Perspective(perspective(input)?),
+		_ => return reject!("error.unsupported_transform_function", name = Text::Lowercase(name)),
 	})
 }
 
@@ -3418,7 +3520,7 @@ pub fn filters_with_units<'i>(
 			list.push(FilterFn::Url(u.into()));
 			continue;
 		}
-		let name = input.expect_function()?.to_ascii_lowercase();
+		let name = input.expect_function()?.clone();
 		list.push(input.parse_nested_block(|i| filter_fn(name, i, unitless, dpi))?);
 	}
 	if list.is_empty() {
@@ -3458,8 +3560,7 @@ fn length_no_percentage_with_dpi<'i>(
 	let value = match token {
 		Token::Percentage { .. } => return reject!("error.expected_a_length_not_a_percentage"),
 		Token::Function(name) if is_math_fn(&name) => {
-			let name = name.to_ascii_lowercase();
-			let calc = input.parse_nested_block(|i| math_fn_with_dpi(name, i, dpi))?;
+			let calc = input.parse_nested_block(|i| math_fn_token_with_dpi(name, i, dpi))?;
 			if calc_has_percentage(&calc) {
 				return reject!("error.expected_a_length_not_a_percentage");
 			}
@@ -3495,7 +3596,7 @@ fn length_no_percentage_with_dpi<'i>(
 
 /// Parses the arguments of one filter function.
 fn filter_fn<'i>(
-	name: String,
+	name: CowRcStr<'i>,
 	input: &mut Parser<'i>,
 	unitless: bool,
 	dpi: f32,
@@ -3511,36 +3612,47 @@ fn filter_fn<'i>(
 			Ok(value)
 		}
 	};
-	Ok(match name.as_str() {
-		"blur" => FilterFn::Blur(if input.is_exhausted() {
+	let mut buf = [0u8; 64];
+	let lower = crate::ascii_lower(&name, &mut buf);
+	Ok(match lower {
+		Some("blur") => FilterFn::Blur(if input.is_exhausted() {
 			Length::ZERO
 		} else {
 			length_no_percentage_with_dpi(input, unitless, true, dpi)?
 		}),
-		"brightness" => FilterFn::Brightness(amount(input)?),
-		"contrast" => FilterFn::Contrast(amount(input)?),
-		"grayscale" => FilterFn::Grayscale(amount(input)?),
-		"invert" => FilterFn::Invert(amount(input)?),
-		"opacity" => FilterFn::Opacity(amount(input)?),
-		"saturate" => FilterFn::Saturate(amount(input)?),
-		"sepia" => FilterFn::Sepia(amount(input)?),
-		"hue-rotate" => FilterFn::HueRotate(if input.is_exhausted() {
+		Some("brightness") => FilterFn::Brightness(amount(input)?),
+		Some("contrast") => FilterFn::Contrast(amount(input)?),
+		Some("grayscale") => FilterFn::Grayscale(amount(input)?),
+		Some("invert") => FilterFn::Invert(amount(input)?),
+		Some("opacity") => FilterFn::Opacity(amount(input)?),
+		Some("saturate") => FilterFn::Saturate(amount(input)?),
+		Some("sepia") => FilterFn::Sepia(amount(input)?),
+		Some("hue-rotate") => FilterFn::HueRotate(if input.is_exhausted() {
 			0.0
 		} else {
 			angle(input)?
 		}),
-		"drop-shadow" => FilterFn::DropShadow(shadow(input, false, unitless, dpi)?),
-		"glass" => FilterFn::Glass(glass(input)?),
-		_ => match crate::functions::filter_fn(&name) {
-			Some((id, parse)) => FilterFn::Registered {
-				id,
-				args: parse(input)
-					.map_err(|error| error.into::<Cause<'i>>())?
-					.into(),
-			},
-			None => {
-				return reject!("error.unsupported_filter_function", name = name);
-			},
+		Some("drop-shadow") => FilterFn::DropShadow(shadow(input, false, unitless, dpi)?),
+		Some("glass") => FilterFn::Glass(glass(input)?),
+		_ => {
+			let owned;
+			let lookup = if let Some(s) = lower {
+				s
+			} else {
+				owned = name.to_ascii_lowercase();
+				&owned
+			};
+			match crate::functions::filter_fn(lookup) {
+				Some((id, parse)) => FilterFn::Registered {
+					id,
+					args: parse(input)
+						.map_err(|error| error.into::<Cause<'i>>())?
+						.into(),
+				},
+				None => {
+					return reject!("error.unsupported_filter_function", name = Text::Lowercase(name));
+				},
+			}
 		},
 	})
 }
@@ -3556,10 +3668,12 @@ fn glass<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Glass> {
 		}
 		glass.frost = frost;
 	} else if let Ok(frost) = input.try_parse(|i| -> ResultAt<'i, f32> {
-		match ident_lower(i)?.as_str() {
-			"clear" => Ok(0.0),
-			"regular" => Ok(0.5),
-			"frosted" => Ok(1.0),
+		let name = i.expect_ident()?;
+		let mut buf = [0u8; 64];
+		match crate::ascii_lower(name, &mut buf) {
+			Some("clear") => Ok(0.0),
+			Some("regular") => Ok(0.5),
+			Some("frosted") => Ok(1.0),
 			_ => reject!("error.glass_frost_must_be_a_keyword_or_within_0_and_1"),
 		}
 	}) {
@@ -3614,11 +3728,14 @@ fn track_breadth<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TrackSize> {
 			}
 			Ok(TrackSize::Fr(value))
 		},
-		Token::Ident(name) => match name.to_ascii_lowercase().as_str() {
-			"auto" => Ok(TrackSize::Auto),
-			"min-content" => Ok(TrackSize::MinContent),
-			"max-content" => Ok(TrackSize::MaxContent),
-			_ => reject!("error.unexpected_in_track_list", name = name),
+		Token::Ident(name) => {
+			let mut buf = [0u8; 64];
+			match crate::ascii_lower(&name, &mut buf) {
+				Some("auto") => Ok(TrackSize::Auto),
+				Some("min-content") => Ok(TrackSize::MinContent),
+				Some("max-content") => Ok(TrackSize::MaxContent),
+				_ => reject!("error.unexpected_in_track_list", name = name),
+			}
 		},
 		_ => {
 			input.reset(&state);
@@ -3645,11 +3762,19 @@ enum RepeatCount {
 	Auto { fit: bool },
 }
 
+/// The most tracks a `repeat(<integer>, …)` fills a list up to. Layout drops
+/// the tracks past its own limit, which is the same.
+const MAX_TRACKS: usize = 10_000;
+
 /// Parses a grid track list, `<track-list>` or `<auto-track-list>`:
 /// `repeat(<integer>, …)` expands; one `repeat(auto-fill | auto-fit, …)`
 /// may stand among tracks that are all `<fixed-size>`s, its own included.
+///
+/// An expansion stops at [`MAX_TRACKS`].
 pub fn track_list<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TrackList> {
 	let mut list = TrackList { tracks: CssList::new(), repeat: None };
+	// Counts the tracks an expansion leaves out, too.
+	let mut all_fixed = true;
 	loop {
 		let state = input.state();
 		let at_end = matches!(input.next(), Err(_) | Ok(Token::Delim('/')));
@@ -3661,14 +3786,18 @@ pub fn track_list<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TrackList> {
 			.try_parse(|i| i.expect_function_matching("repeat"))
 			.is_ok();
 		if !is_repeat {
-			list.tracks.push(track_size(input)?);
+			let track = track_size(input)?;
+			all_fixed &= track.is_fixed();
+			list.tracks.push(track);
 			continue;
 		}
 		let (count, inner) =
 			input.parse_nested_block(|i| -> ResultAt<'i, (RepeatCount, Vec<TrackSize>)> {
-				let count = match i.try_parse(ident_lower) {
-					Ok(name) if name == "auto-fill" => RepeatCount::Auto { fit: false },
-					Ok(name) if name == "auto-fit" => RepeatCount::Auto { fit: true },
+				let count = match i.try_parse(|i| i.expect_ident_cloned()) {
+					Ok(name) if name.eq_ignore_ascii_case("auto-fill") => {
+						RepeatCount::Auto { fit: false }
+					},
+					Ok(name) if name.eq_ignore_ascii_case("auto-fit") => RepeatCount::Auto { fit: true },
 					Ok(_) => return reject!("error.invalid_repeat"),
 					Err(_) => RepeatCount::Times(usize::try_from(integer(i)?).unwrap_or(0)),
 				};
@@ -3679,11 +3808,15 @@ pub fn track_list<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TrackList> {
 				}
 				Ok((count, inner))
 			})?;
+		all_fixed &= inner.iter().all(TrackSize::is_fixed);
 		match count {
 			RepeatCount::Times(count) if count > 0 && !inner.is_empty() => {
-				for _ in 0..count {
-					list.tracks.extend(inner.iter().cloned());
-				}
+				let tracks = count
+					.saturating_mul(inner.len())
+					.min(MAX_TRACKS.saturating_sub(list.tracks.len()));
+				list
+					.tracks
+					.extend(inner.iter().cycle().take(tracks).cloned());
 			},
 			RepeatCount::Auto { fit } if list.repeat.is_none() && !inner.is_empty() => {
 				let (Ok(start), Ok(end)) =
@@ -3700,7 +3833,7 @@ pub fn track_list<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TrackList> {
 	if list.tracks.is_empty() {
 		return reject!("error.expected_a_track_list");
 	}
-	if list.repeat.is_some() && !list.tracks.iter().all(TrackSize::is_fixed) {
+	if list.repeat.is_some() && !all_fixed {
 		return reject!("error.invalid_repeat");
 	}
 	Ok(list)
@@ -3708,7 +3841,8 @@ pub fn track_list<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TrackList> {
 
 /// Maps a generic family name.
 fn generic_family(name: &str) -> Option<GenericFamily> {
-	Some(match name.to_ascii_lowercase().as_str() {
+	let mut buf = [0u8; 64];
+	Some(match crate::ascii_lower(name, &mut buf)? {
 		"serif" => GenericFamily::Serif,
 		"sans-serif" => GenericFamily::SansSerif,
 		"monospace" => GenericFamily::Monospace,
@@ -3724,20 +3858,26 @@ fn generic_family(name: &str) -> Option<GenericFamily> {
 }
 
 /// Parses one `font-family` entry.
-fn font_family<'i>(input: &mut Parser<'i>) -> ResultAt<'i, FontFamily> {
+pub(crate) fn font_family<'i>(input: &mut Parser<'i>) -> ResultAt<'i, FontFamily> {
 	if let Ok(s) = input.try_parse(|i| i.expect_string_cloned()) {
 		return Ok(FontFamily::Named(s.as_ref().into()));
 	}
-	let mut words: Vec<String> = vec![input.expect_ident()?.to_string()];
+	let first = input.expect_ident()?.clone();
+	let Ok(second) = input.try_parse(|i| i.expect_ident_cloned()) else {
+		if let Some(g) = generic_family(&first) {
+			return Ok(FontFamily::Generic(g));
+		}
+		return Ok(FontFamily::Named(first.as_ref().into()));
+	};
+	let mut name = String::with_capacity(first.len() + 1 + second.len());
+	name.push_str(&first);
+	name.push(' ');
+	name.push_str(&second);
 	while let Ok(word) = input.try_parse(|i| i.expect_ident_cloned()) {
-		words.push(word.to_string());
+		name.push(' ');
+		name.push_str(&word);
 	}
-	if words.len() == 1
-		&& let Some(g) = generic_family(&words[0])
-	{
-		return Ok(FontFamily::Generic(g));
-	}
-	Ok(FontFamily::Named(words.join(" ").into()))
+	Ok(FontFamily::Named(name.into()))
 }
 
 /// Parses a `font-family` list.

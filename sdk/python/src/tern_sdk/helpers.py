@@ -10,7 +10,7 @@ import sys
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Final, TypeGuard
 
 from .keys import Key
 from .reconcile import REGIONS, AnyView, Region, as_view
@@ -106,7 +106,15 @@ def ask(
 # ---------------------------------------------------------------------------
 # Plain text
 
-_ANSI: Final = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])")
+# Escape sequences with their C1 forms, then any control character but `\t` and
+# `\n`. A string ends unread at the next introducer, so none is scanned twice.
+_ESCAPES: Final = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x90\x98\x9c-\x9f]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x90\x98\x9c-\x9f]*(?:\x1b\\|\x9c)"
+    r"|\x1b[ -/]*[0-~]"
+)
+_CONTROLS: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _BLOCK_TAGS: Final = frozenset(
     "div p section header footer nav aside main article figure blockquote ul ol li dl dt dd "
     "h1 h2 h3 h4 pre hr table thead tbody tr form".split()
@@ -123,7 +131,12 @@ def plain(view: AnyView, cols: int = 80) -> str:
             region = regions.get(name)
             if region is not None:
                 lines += _render(_wire(region), max(cols, 8))
-    return "\n".join(line.rstrip() for line in lines)
+    return "\n".join(_strip(line).rstrip() for line in lines)
+
+
+def _strip(text: str) -> str:
+    """`text` without escape sequences and stray control characters."""
+    return _CONTROLS.sub("", _ESCAPES.sub("", text))
 
 
 def _wire(region: Region) -> Mapping[str, Json]:
@@ -166,9 +179,14 @@ def _indent(lines: list[str], by: str = "  ") -> list[str]:
     return [by + line if line else line for line in lines]
 
 
+def _finite(value: object) -> TypeGuard[float]:
+    """Whether `value` is a number that a float can hold."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= sys.float_info.max
+
+
 def _bar(value: Json) -> str:
     width = 10
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if _finite(value):
         v = min(max(float(value), 0.0), 1.0)
         filled = int(v * width + 0.5)
         return f"[{'#' * filled}{'-' * (width - filled)}] {int(v * 100 + 0.5)}%"
@@ -270,10 +288,10 @@ def _render(node: Mapping[str, Json], cols: int) -> list[str]:
                 return ["•" * len(text)]
             return text.split("\n")
         case "ansi":
-            return _ANSI.sub("", _text(p.get("text"))).split("\n")
+            return _strip(_text(p.get("text"))).split("\n")
         case "rows":
             lines = p.get("lines")
-            return [_ANSI.sub("", s) for s in lines if isinstance(s, str)] if isinstance(lines, list) else []
+            return [_strip(s) for s in lines if isinstance(s, str)] if isinstance(lines, list) else []
         case "diff":
             hunks = p.get("hunks")
             if isinstance(hunks, list):
@@ -392,7 +410,7 @@ def _render(node: Mapping[str, Json], cols: int) -> list[str]:
             return [_text(p.get("label"))]
         case "elapsed":
             ms = p.get("stopped", p.get("age", 0))
-            return [_elapsed(ms if isinstance(ms, (int, float)) else 0)]
+            return [_elapsed(ms if _finite(ms) else 0)]
         case "rate":
             unit = p.get("unit")
             return [f"{p.get('value', 0)}{' ' + unit if isinstance(unit, str) else ''}"]
@@ -517,9 +535,9 @@ def _chart(p: Mapping[str, Json]) -> list[str]:
         out = []
         for point in _items(p, "points"):
             x, y = point.get("x"), point.get("y")
-            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in (x, y)):
+            if not (_finite(x) and _finite(y)):
                 continue
-            if log and x <= 0:  # type: ignore[operator]
+            if log and x <= 0:
                 continue
             shown = (_text(point.get("label")), _chart_value(x, x_unit), _chart_value(y, y_unit))
             out.append(" ".join(s for s in shown if s))
@@ -545,7 +563,7 @@ def _values(points: list[Json], log: bool) -> list[float]:
     out: list[float] = []
     for v in points:
         value = v.get("value") if isinstance(v, Mapping) else v
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and (not log or value > 0):
+        if _finite(value) and (not log or value > 0):
             out.append(math.log10(value) if log else value)
     return out
 
@@ -595,7 +613,7 @@ def _select_shown(p: Mapping[str, Json]) -> str:
 
 def _otp(p: Mapping[str, Json]) -> str:
     length = p.get("length")
-    cells = length if isinstance(length, int) and not isinstance(length, bool) else 6
+    cells = min(max(length, 1), 12) if isinstance(length, int) and not isinstance(length, bool) else 6
     text = _text(p.get("text"))[:cells]
     mask = p.get("mask")
     if mask is True:
@@ -716,7 +734,7 @@ def _shell(p: Mapping[str, Json]) -> list[str]:
         if view == "raw":
             return prefix + command
         depth = value.get("depth")
-        indent = "  " * max(0, int(depth)) if isinstance(depth, (int, float)) else ""
+        indent = "  " * int(min(max(0, depth), 64)) if isinstance(depth, (int, float)) else ""
         meta = _text(value.get("meta"))
         return prefix + indent + command + (f"  {meta}" if meta else "")
 
@@ -765,7 +783,7 @@ def _cell(cell: Json) -> str:
     if isinstance(cell.get("button"), Mapping):
         return f"[{_text(cell['button'].get('text'))}]"
     if isinstance(cell.get("spark"), Mapping):
-        values = [v for v in cell["spark"].get("values") or [] if isinstance(v, (int, float))]
+        values = [v for v in cell["spark"].get("values") or [] if _finite(v)]
         return _spark(values)
     text = _text(cell.get("text"))
     return f"● {text}" if cell.get("dot") is not None else text

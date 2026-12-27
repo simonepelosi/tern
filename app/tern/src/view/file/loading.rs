@@ -186,7 +186,13 @@ pub(super) fn reread(app: &mut Tern, doc: u64, stat: &Result<wire::Stat, wire::E
 			.registered::<stencil_editor::FileHandle>(shown.id)
 			.copied()
 		{
-			handle.with_view(ui, |ui, view| view.reset(ui));
+			handle.with_view(ui, |ui, view| {
+				// The PDF reader needs its old page layout when the new bytes
+				// arrive.
+				if view.mode() != Mode::Pdf {
+					view.reset(ui);
+				}
+			});
 		}
 	}
 	app.render();
@@ -211,8 +217,12 @@ pub(in crate::view) fn failure(error: &wire::Error) -> Failure {
 /// `mine` ([`FileEvent::Reopened`]). The same text changed nothing, and
 /// text without unsaved changes follows the disk; unsaved text goes back on
 /// top, under the conflict bar when the disk changed under it (the deleted
-/// bar when the file went).
+/// bar when the file went). A note's unsaved text goes through its hub
+/// ([`client::Files::keep`]), which raises that bar.
 pub(super) fn reopened(app: &mut Tern, doc: u64, mine: Mine, now: f64) {
+	if app.files.client.keeps(doc) {
+		return;
+	}
 	let Some(d) = app.files.doc_mut(doc) else {
 		return;
 	};
@@ -243,6 +253,25 @@ pub(super) fn reopened(app: &mut Tern, doc: u64, mine: Mine, now: f64) {
 		d.bar = Bar::Conflict;
 	}
 	remote_edit(app, doc, &changes);
+}
+
+/// Document `doc` holds what it should after it loaded (again): what was
+/// asked while it did goes on, except saves over a file that is not the one
+/// the text was changed from any more, which ask first.
+pub(super) fn settle(app: &mut Tern, doc: u64, now: f64) {
+	let Some(d) = app.files.doc(doc) else {
+		return;
+	};
+	let failure = match (d.bar, d.disk) {
+		(Bar::None, _) => None,
+		(Bar::Conflict, Some(disk)) => Some(wire::SaveFailure::Changed(disk)),
+		_ => Some(wire::SaveFailure::Error(wire::Error::NotFound)),
+	};
+	for _ in 0..app.files.client.settled(doc, failure.is_none()) {
+		if let Some(failure) = failure.clone() {
+			events::apply(app, FileEvent::SaveFailed { doc, failure }, now);
+		}
+	}
 }
 
 /// Marks every block showing document `doc` dirty or clean.

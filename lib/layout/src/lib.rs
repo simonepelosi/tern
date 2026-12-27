@@ -53,6 +53,7 @@ pub mod grid;
 pub mod leaf;
 mod overflow;
 mod resolve;
+mod scratch;
 mod style;
 mod tree;
 
@@ -62,6 +63,7 @@ pub use self::{
 	flow::{FlowAxes, FlowStyle, WritingMode, absolute_in_flow, child_in_flow, layout_flow},
 	geometry::{AbsoluteAxis, Line, Point, Rect, Size},
 	resolve::{MaybeMath, MaybeResolve, ResolveOrZero},
+	scratch::Scratch,
 	style::{
 		AlignContent, AlignItems, AutoRepeat, AvailableSpace, BoxKind, BoxSizing, Calc, Clear,
 		Dimension, Display, FlexDirection, FlexWrap, Float, GridAutoFlow, GridPlacement, Length,

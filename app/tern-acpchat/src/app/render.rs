@@ -46,7 +46,6 @@ impl App {
 				.show_pictures(call, &mut |bytes, mime| ui.blob(bytes, mime))
 		{
 			self.screen.dirty = true;
-			self.wake().wake();
 		}
 	}
 
@@ -173,7 +172,7 @@ impl App {
 				effort,
 				mode,
 				context: usage.map(|u| (u.used, u.size)),
-				cost: usage.and_then(|u| u.cost.as_ref()),
+				cost: self.transcript.session.cost.as_ref(),
 				ghost: &ghost,
 				folded: child.is_none() && self.overlays.folded(),
 			},

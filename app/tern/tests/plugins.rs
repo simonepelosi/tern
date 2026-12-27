@@ -556,6 +556,7 @@ impl Raw {
 			window:   String::new(),
 			fresh:    false,
 			every:    false,
+			native:   false,
 		};
 		wire::write_frame(&mut stream, &hello.frame().expect("frame")).expect("hello");
 		let mut raw = Self(stream);

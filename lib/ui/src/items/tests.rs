@@ -102,6 +102,9 @@ fn projected_prefix_follows_reordered_owner_and_detaches_on_release() {
 	d.append(c, b);
 	d.set_projected_item_prefix(c, a, &[head, line]);
 	assert_eq!(d.children(c), &[head, line, a, b]);
+	d.set_projected_item_prefix(c, a, &[head, line, c]);
+	assert_eq!(d.projected_owner(c), None);
+	assert_eq!(d.projected_prefix(a), &[head, line]);
 	d.append(c, a);
 	assert_eq!(d.children(c), &[b, head, line, a]);
 	d.set_projected_item_prefix(c, b, &[head]);
@@ -897,6 +900,49 @@ fn uniform_items_past_the_extent_limit_scroll_monotonically() {
 		assert!(visible.len() <= 14, "the 300px viewport, not its lookahead: {visible:?}");
 	}
 	assert_eq!(d.wanted_items(c).end, len, "the end reaches the last item");
+}
+
+#[test]
+fn what_follows_items_past_the_extent_limit_keeps_its_own_height() {
+	let (mut d, s, c) = scroller(".u{height:24px}.foot{height:200px}");
+	let foot = d.create(Tag::Div);
+	d.add_class(foot, "foot");
+	d.append(s, foot);
+	let mut rows = HashMap::default();
+	let len = 2_100_000;
+	d.set_uniform_items(c, crate::ItemSelection::Mount, len, 24.0);
+	d.flush();
+	mount(&mut d, c, &mut rows, "u");
+	let end = d.max_scroll(s)[1];
+	for (up, below) in [(0.0, 200.0), (150.0, 50.0), (200.0, 0.0)] {
+		d.scroll_to(s, 0.0, end - up, ScrollBehavior::Instant);
+		d.flush();
+		mount(&mut d, c, &mut rows, "u");
+		assert_eq!(d.wanted_items(c).end, len, "{up}px from the end");
+		let last = shown_at(&d, s, rows[&(len - 1)]) + 24.0;
+		// `f32` holds every fourth px at this extent.
+		assert!(
+			(last - (300.0 - below)).abs() <= 4.0,
+			"{up}px from the end the last row ends at {last}"
+		);
+	}
+	d.scroll_to(s, 0.0, 0.0, ScrollBehavior::Instant);
+	d.flush();
+	mount(&mut d, c, &mut rows, "u");
+	d.reveal_item(c, len - 1, ScrollBlock::Start);
+	d.flush();
+	mount(&mut d, c, &mut rows, "u");
+	let top = shown_at(&d, s, rows[&(len - 1)]);
+	assert!((top - 76.0).abs() <= 4.0, "revealed at the top as far as the end lets it: {top}");
+
+	// A scroller off to the side still has the same vertical range.
+	d.set_viewport(800.0, 600.0, 1.0);
+	d.set_style(s, "position:absolute;left:800px;top:0;width:300px");
+	d.scroll_to(s, 0.0, 0.0, ScrollBehavior::Instant);
+	d.flush();
+	assert!(d.visible_items(c).is_empty());
+	d.reveal_item(c, len - 1, ScrollBlock::Start);
+	assert_eq!(d.node(s).scroll[1], end, "horizontal clipping must not change the reveal");
 }
 
 /// A closure-driven container of `len` 20px rows in a 300px scroller.

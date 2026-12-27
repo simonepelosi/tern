@@ -94,13 +94,14 @@ impl Daemon {
 			Ok(packed) => packed,
 			Err(error) => return error,
 		};
+		// Written last, the state file saved in full before it
+		// ([`Daemon::pack`]): a window takes a handoff left untaken for an
+		// `exec` that hung (`daemon::rescue`), which a slow save must not
+		// pass for.
 		if let Err(error) = state::write(&path, &handoff.encode()) {
 			self.unpack(children);
 			return format!("cannot write the handoff: {error}");
 		}
-		// The state file is written in full before the `exec`; the store
-		// starts its writer again with its next save, should that fail.
-		self.saves.store.close();
 		let kept: Vec<RawFd> = handoff.descriptors().collect();
 		let error = match set_on_exec(&kept, OnExec::Inherit) {
 			Ok(()) => {
@@ -138,11 +139,11 @@ impl Daemon {
 	/// ([`Daemon::hand_over`], [`Daemon::hand_on`]): the plugins stop with
 	/// their blocks' state saved; the panes' readers stop, and what they
 	/// read goes on the screens first (what the programs write from now on
-	/// waits in their pseudoterminals for the build after); the state file
-	/// and the canvases are saved; the plugins' children are this image's
-	/// no longer. What the build after gets, its descriptors by this
-	/// process's numbers (`lock` and `listener`: the socket's), else why
-	/// not, everything as it was.
+	/// waits in their pseudoterminals for the build after); the state file,
+	/// the canvases and the open files are saved, the state file in full, its
+	/// writer closed; the plugins' children are this image's no longer. What the
+	/// build after gets, its descriptors by this process's numbers (`lock`
+	/// and `listener`: the socket's), else why not, everything as it was.
 	pub(super) fn pack(&mut self, lock: RawFd, listener: RawFd) -> Result<Packed, String> {
 		if self.sleep_changing()
 			|| self
@@ -198,6 +199,19 @@ impl Daemon {
 				error = stencil_i18n::Arg::display(&error),
 			));
 		}
+		// The build after opens notes and unsaved files from disk too, and no
+		// window may have the text any more.
+		if let Some(hub) = &self.hubs.files
+			&& let Err(error) = hub.flush()
+		{
+			self.resume_reading();
+			self.restart_plugins();
+			return Err(format!("cannot save open files: {error}"));
+		}
+		// The state file is written in full before anything else tells of
+		// the handover; the store starts its writer again with its next
+		// save, should the handover fail ([`Daemon::unpack`]).
+		self.saves.store.close();
 		// From here this image no longer reaps the plugins' processes.
 		let children = self.hand_over_children();
 		let handoff = Handoff {
@@ -214,8 +228,13 @@ impl Daemon {
 
 	/// Takes back what [`Daemon::pack`] readied, the handover having
 	/// failed: the panes are read again, and the plugins start again and
-	/// watch their `children` on.
+	/// watch their `children` on. The state file's writer starts again
+	/// with the next save, knowing none of the panes: that save takes each
+	/// whole, where a pane it left out would leave the state file.
 	pub(super) fn unpack(&mut self, children: Children) {
+		for pane in self.panes.values_mut() {
+			pane.persisted = false;
+		}
 		self.resume_reading();
 		self.restart_plugins();
 		self.adopt_children(children);
@@ -417,6 +436,7 @@ impl Daemon {
 				keep_awake: saved.keep_awake,
 				instance: 1,
 				last_cpu: None,
+				session_env: None,
 			});
 			// The engine starts over; the shell's state comes with its
 			// next prompt.

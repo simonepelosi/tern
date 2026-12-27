@@ -2232,6 +2232,10 @@ impl backend::Device<Vulkan> for Device {
 		stopwatch::stopwatch(&self.core, laps)
 	}
 
+	fn retire_completed(&self) {
+		self.core.poll();
+	}
+
 	fn wait(&self) {
 		self.core.finish_background();
 	}
@@ -2357,6 +2361,36 @@ mod tests {
 		assert_eq!(primary.core.test_faults.lock().queue_idles, 0);
 		worker.finish_background();
 		assert_eq!(primary.read_texture(&texture, [0, 0, 1, 1]).unwrap(), [10, 20, 30, 40]);
+	}
+
+	#[test]
+	fn an_idle_device_releases_the_last_frames_textures_without_another_submit() {
+		use std::sync::Arc;
+
+		use super::{super::instance, Device};
+		use crate::gpu::{Format, TextureDesc, Uses, backend::Device as _, types::InstanceDesc};
+
+		let desc = InstanceDesc { validate: true, ..InstanceDesc::default() };
+		let Some(adapter) = instance::adapters(desc).into_iter().next() else {
+			return; // No headless Vulkan driver installed.
+		};
+		let primary = Device::open(&adapter, Default::default()).unwrap();
+		let core = primary.core();
+		let desc = TextureDesc::new("idle target", Format::Rgba8, [1, 1], Uses::TARGET);
+		let texture = primary.texture(&desc).unwrap();
+		let held = Arc::downgrade(&texture.0);
+		// The initial layout transition keeps the target through submission.
+		core.test_faults.lock().hold_polls = true;
+		primary.submit([], None).unwrap();
+		drop(texture);
+		primary.retire_completed();
+		assert!(held.upgrade().is_some(), "still in flight");
+
+		// SAFETY: the queue lock excludes submissions during the test's wait.
+		unsafe { core.wait_queue_idle(*core.queue.lock()) }.unwrap();
+		core.test_faults.lock().hold_polls = false;
+		primary.retire_completed();
+		assert!(held.upgrade().is_none(), "nothing else draws to retire the flight");
 	}
 
 	#[test]

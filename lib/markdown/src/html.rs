@@ -423,6 +423,12 @@ mod tests {
 	}
 
 	#[test]
+	fn copied_links_check_the_decoded_scheme() {
+		assert_eq!(render("[a](f&#9;tp:x) [b](< ftp:x>) [c](&#1;ftp:x)"), "<p>a b c</p>");
+		assert_eq!(render("[d](docs/a:b)"), "<p><a href=\"docs/a:b\">d</a></p>");
+	}
+
+	#[test]
 	fn img_tags_copy_as_images_with_their_size() {
 		assert_eq!(
 			render("<img src=\"a.png\" alt=\"A\" width=\"50%\" HEIGHT=40px>"),

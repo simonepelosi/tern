@@ -320,24 +320,33 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 		s.abort()
 		return nil, ErrUnsupported
 	}
-	s.mu.Lock()
-	var modes string
-	if !opts.NoPaste {
-		modes += pasteModeOn
-	}
-	if !opts.NoKitty {
-		modes += kittyPush
-	}
-	if modes != "" {
-		s.modesArmed = true
-		err = s.writeModes(modes)
-	}
-	s.mu.Unlock()
-	if err != nil {
+	if err := s.armModes(); err != nil {
 		s.abort()
 		return nil, err
 	}
 	return s, nil
+}
+
+// armModes turns on the terminal modes the options ask for, unless a signal
+// closed the session meanwhile: Close would never undo them.
+func (s *Session) armModes() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	var modes string
+	if !s.opts.NoPaste {
+		modes += pasteModeOn
+	}
+	if !s.opts.NoKitty {
+		modes += kittyPush
+	}
+	if modes == "" {
+		return nil
+	}
+	s.modesArmed = true
+	return s.writeModes(modes)
 }
 
 // capsOf is the capabilities a hello reply gives, with defaults for what it
@@ -637,7 +646,10 @@ func (s *Session) sendLocked(verb string, params []Param, body []byte, trailer s
 	if len(body) > s.caps.APC {
 		s.chunks++
 	}
-	out := Encode(verb, params, body, s.caps.APC, chunkID(s.chunks))
+	out, err := encode(verb, params, body, s.caps.APC, chunkID(s.chunks))
+	if err != nil {
+		return err
+	}
 	out = append(out, trailer...)
 	if verb == VerbBlob {
 		s.rec.recordString("out", verb, params, string(body))

@@ -78,12 +78,12 @@ class InputParser:
         self._buf = bytearray()
         self._paste = False
         self._discard: Literal["tsp", "clipboard"] | None = None
-        self._resume = 0  # where the terminator scan of a held message resumes
+        self._resume = 0  # where the scan for the end of a held message or CSI resumes
 
     @property
     def pending(self) -> bool:
-        """Whether bytes are held waiting for more input."""
-        return bool(self._buf)
+        """Whether a partial buffer or a skipped clipboard packet is being held."""
+        return self._discard == "clipboard" or (self._discard is None and bool(self._buf))
 
     def feed(self, data: bytes) -> list[InputItem]:
         """Parses `data`, returning the items it completes."""
@@ -237,13 +237,14 @@ class InputParser:
                 self._resume = j
             return "hold", i
         if b == 0x5B:  # CSI
-            j = i + 2
-            while j < n and 0x30 <= buf[j] <= 0x3F:
-                j += 1
-            while j < n and 0x20 <= buf[j] <= 0x2F:
-                j += 1
+            j = csi_final(buf, max(i + 2, self._resume) if i == 0 else i + 2)
+            self._resume = 0
             if j >= n:
-                return ("keys", i + 1) if final else ("hold", i)
+                if final:
+                    return "keys", i + 1
+                if i == 0:
+                    self._resume = j
+                return "hold", i
             if not 0x40 <= buf[j] <= 0x7E:
                 return "keys", j
             seq = bytes(buf[i : j + 1])
@@ -253,6 +254,18 @@ class InputParser:
                 self._paste = True
             return "keys", j + 1
         return "keys", i + 1
+
+
+def csi_final(buf: bytearray, j: int) -> int:
+    """Where the parameters and intermediates of a CSI sequence end, scanned on from
+    `j` (past its introducer): the index of its final byte, or the end of `buf`."""
+    n = len(buf)
+    if buf[j - 1] >= 0x30:  # no intermediate yet
+        while j < n and 0x30 <= buf[j] <= 0x3F:
+            j += 1
+    while j < n and 0x20 <= buf[j] <= 0x2F:
+        j += 1
+    return j
 
 
 def _is_da1(seq: bytes) -> bool:

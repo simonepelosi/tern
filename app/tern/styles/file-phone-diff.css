@@ -16,7 +16,7 @@
 			/* ---------- changed / deleted on disk */
 			.ed-disk-card {
 				display: grid;
-				grid-template-columns: 20px 1fr;
+				grid-template-columns: 20px minmax(0, 1fr);
 				gap: 2px 10px;
 				margin: 8px 12px 4px;
 				padding: 12px 12px 12px 14px;
@@ -51,23 +51,28 @@
 				color: var(--t2);
 				text-wrap: pretty;
 			}
+			/* choices share a row while their labels fit; longer ones take the
+		   next row, never cut */
 			.ed-dc-acts {
 				grid-column: 1 / -1;
 				display: flex;
+				flex-wrap: wrap;
 				gap: 8px;
 				margin-top: 10px;
 			}
 			.ed-dc-btn {
-				flex: 1 1 0;
-				min-width: 0;
-				height: var(--tp-ctl);
-				padding: 0 10px;
+				flex: 1 1 auto;
+				min-width: var(--tp-ctl);
+				max-width: 100%;
+				min-height: var(--tp-ctl);
+				overflow-wrap: break-word;
+				padding: 0 8px;
 				border: 0;
 				border-radius: var(--ctl-r-touch);
-				font: 500 15px/1 var(--sans);
+				font: 500 15px/17px var(--sans);
+				text-align: center;
 				color: var(--t1);
 				background-color: var(--fill-2);
-				white-space: nowrap;
 				&.primary {
 					font-weight: 550;
 					color: #fff;
@@ -79,12 +84,16 @@
 			&.comparing > .ed-bar {
 				display: none;
 			}
+			/* the page is Compare and its foot holds the other two choices */
+			&.comparing > .ed-bars > .ed-disk-card:not(.deleted) > .ed-dc-acts {
+				display: none;
+			}
 			.ed-compare.touch {
 				.ed-cmp-head {
 					display: none;
 				}
 				.ed-cmp-list {
-					padding: 4px 12px calc(var(--ed-pill-clear) + 16px);
+					padding: 4px 12px 4px;
 				}
 			}
 			.ed-cmp-lead {
@@ -151,15 +160,21 @@
 			}
 			.ed-cmp-acts {
 				display: flex;
+				flex-wrap: wrap;
 				gap: 8px;
 				padding: 10px 12px 12px;
 				box-shadow: inset 0 1px 0 var(--l1);
 				button {
-					flex: 1 1 0;
-					height: var(--tp-ctl);
+					flex: 1 1 auto;
+					min-width: var(--tp-ctl);
+					max-width: 100%;
+					min-height: var(--tp-ctl);
+					overflow-wrap: break-word;
+					padding: 0 6px;
 					border: 0;
 					border-radius: var(--ctl-r-touch);
-					font: 500 15px/1 var(--sans);
+					font: 500 15px/17px var(--sans);
+					text-align: center;
 					color: var(--t1);
 					background-color: var(--fill-2);
 				}
@@ -196,17 +211,18 @@
 				color: var(--accent-ink);
 				background-color: transparent;
 			}
+			/* under the list, not over it: a card's choices are never beneath it */
 			.ed-cmp-foot {
-				position: absolute;
-				z-index: 6;
-				left: var(--ph-island);
-				right: var(--ph-island);
-				bottom: var(--ph-island);
+				flex: none;
+				width: max-content;
+				min-width: var(--ed-pill-min);
+				max-width: var(--ed-pill-max);
+				margin: 8px auto max(8px, var(--ph-bar-foot));
 				display: flex;
+				flex-wrap: wrap;
 				align-items: center;
-				gap: 6px;
-				height: 56px;
-				padding: 0 6px;
+				gap: 4px 6px;
+				padding: 6px;
 				border-radius: 28px;
 				/* the phone's floating bar (phone.css --ph-bar-*): small glass,
 			   flipping with the text under it both ways */
@@ -227,21 +243,22 @@
 					color-scheme: light;
 				}
 				button {
-					height: var(--tp-ctl);
+					flex: 1 1 auto;
+					max-width: 100%;
+					min-height: var(--tp-ctl);
+					overflow-wrap: break-word;
+					padding: 0 12px;
 					border: 0;
 					border-radius: var(--ctl-r-touch);
-					font: 500 15px/1 var(--sans);
+					font: 500 15px/17px var(--sans);
+					text-align: center;
 				}
 			}
 			.ed-cmp-all {
-				flex: 1;
-				padding: 0 14px;
-				text-align: left;
 				color: var(--t2);
 				background-color: transparent;
 			}
 			.ed-cmp-use {
-				padding: 0 20px;
 				font-weight: 550;
 				color: #fff;
 				background-color: var(--accent-fill);
@@ -253,7 +270,7 @@
 				inset: 0;
 				z-index: 5;
 				overflow: auto;
-				padding: 8px 0 calc(var(--ed-pill-clear) + 16px);
+				padding: 8px 0;
 				background: var(--bg-3);
 				font: 13px/1.6 var(--code-font, var(--tv-font, var(--mono)));
 				color: var(--t1);
@@ -355,21 +372,25 @@
 			}
 			.ed-mg-acts {
 				display: flex;
+				flex-wrap: wrap;
 				gap: 8px;
 				padding: 10px;
 				button {
-					flex: 1 1 0;
-					min-width: 0;
+					flex: 1 1 auto;
+					min-width: var(--tp-ctl);
 					display: inline-flex;
 					align-items: center;
 					justify-content: center;
-					height: var(--tp-ctl);
+					max-width: 100%;
+					min-height: var(--tp-ctl);
+					overflow-wrap: break-word;
+					padding: 0 6px;
 					border: 0;
 					border-radius: var(--ctl-r-touch);
-					font: 500 14px/1 var(--sans);
+					font: 500 14px/17px var(--sans);
 					color: var(--t1);
 					background-color: var(--fill-2);
-					white-space: nowrap;
+					text-align: center;
 				}
 				.ed-mg-ours {
 					color: var(--accent-ink);
@@ -381,21 +402,35 @@
 				}
 			}
 
-			/* the pill while merging: what is left, the steppers, Stage Resolved */
+			/* the pill while merging: what is left, the steppers, Stage Resolved
+		   (on a row of its own when a translation needs it). Under the text,
+		   not over it: a conflict's choices are never beneath it */
+			&.merging > .ed-bar {
+				position: relative;
+				order: 1;
+				left: 0;
+				right: 0;
+				bottom: 0;
+				margin: 8px auto max(8px, var(--ph-bar-foot));
+				height: auto;
+				min-height: var(--ed-pill);
+				padding: var(--ed-pill-pad);
+			}
 			&.merging > .ed-bar > :not(.ed-mg-pill) {
 				display: none;
 			}
 			&.merging > .ed-bar > .ed-mg-pill {
 				display: flex;
 				flex: 1;
+				flex-wrap: wrap;
 				align-items: center;
 				gap: 4px;
-				padding-left: 12px;
+				min-width: 0;
 			}
 			.ed-mg-left {
 				flex: none;
 				white-space: nowrap;
-				margin-right: 6px;
+				margin: 0 6px;
 				font: 500 14px/1 var(--sans);
 				font-variant-numeric: tabular-nums;
 				color: var(--warn-ink);
@@ -406,8 +441,8 @@
 			.ed-mg-step {
 				display: grid;
 				place-items: center;
-				width: 40px;
-				height: 40px;
+				width: var(--ed-pill-ic);
+				height: var(--ed-pill-ic);
 				border: 0;
 				border-radius: var(--ctl-r-touch);
 				color: var(--t2);
@@ -426,19 +461,23 @@
 				}
 			}
 			.ed-mg-stage {
+				flex: 1 1 0;
+				min-width: auto;
 				display: inline-flex;
 				align-items: center;
+				justify-content: center;
 				gap: 6px;
-				margin-left: auto;
-				height: 32px;
-				padding: 0 16px;
+				max-width: 100%;
+				min-height: var(--ed-pill-ctl);
+				overflow-wrap: break-word;
+				padding: 4px 12px;
 				border: 0;
 				border-radius: var(--ctl-r-touch);
-				font: 550 15px/1 var(--sans);
+				font: 550 15px/17px var(--sans);
 				color: var(--t3);
 				background-color: var(--fill-2);
-				white-space: nowrap;
 				.ico {
+					flex: none;
 					width: 15px;
 					height: 15px;
 				}

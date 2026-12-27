@@ -3,7 +3,7 @@
 # with the pointer on either. ⌘-click on the second row opens the file at 120:4 beside; the narrower
 # pane rewraps the line (`sam` / `ple.rs:120:4`) and the pointer, ⌘ still held, is left over blank
 # cells: no underline is left where the link was. Moving onto the rewrapped path underlines it on both
-# rows again; releasing ⌘ clears it.
+# rows again; releasing ⌘ keeps it, since a plain click opens links by default.
 ready
 run "cd \"{fixtures}\" && clear && printf '%*s%s\\n' $((COLUMNS-6)) '' 'sample.rs:120:4'"
 ready

@@ -66,12 +66,15 @@ pub fn count(bytes: &[u8]) -> usize {
 	lines - usize::from(bytes.last().is_some_and(|&b| !is_break_byte(b)))
 }
 
+pub(crate) const fn splits_crlf(bytes: &[u8], at: usize) -> bool {
+	at > 0 && at < bytes.len() && bytes[at - 1] == b'\r' && bytes[at] == b'\n'
+}
+
 /// Number of breaks in `bytes` ending at or before `at`: a `\r` at `at - 1`
 /// whose `\n` sits at `at` is not complete yet.
 #[must_use]
 pub fn count_before(bytes: &[u8], at: usize) -> usize {
-	let split = at > 0 && at < bytes.len() && bytes[at - 1] == b'\r' && bytes[at] == b'\n';
-	count(&bytes[..at]) - usize::from(split)
+	count(&bytes[..at]) - usize::from(splits_crlf(bytes, at))
 }
 
 /// The end of the `n`th break (1-based) in `bytes`, if it has `n` breaks.
@@ -100,6 +103,8 @@ pub fn nth_end(bytes: &[u8], n: usize) -> Option<usize> {
 /// The first break starting at or after `from`.
 #[must_use]
 pub fn next_break(bytes: &[u8], from: usize) -> Option<std::ops::Range<usize>> {
+	// A CRLF straddling `from` started before the search range.
+	let from = from + usize::from(splits_crlf(bytes, from));
 	let at = from + memchr2(b'\n', b'\r', &bytes[from..])?;
 	let two = bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n');
 	Some(at..at + 1 + usize::from(two))
@@ -154,6 +159,20 @@ pub fn utf16_count(bytes: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn next_break_skips_a_crlf_that_started_before_from() {
+		assert_eq!(next_break(b"a\r\n", 2), None);
+		assert_eq!(next_break(b"a\r\nb\r\n", 2), Some(4..6));
+	}
+
+	#[test]
+	fn next_break_includes_breaks_starting_at_from() {
+		let bytes = b"\r\n\n";
+		assert_eq!(next_break(bytes, 0), Some(0..2));
+		assert_eq!(next_break(bytes, 1), Some(2..3));
+		assert_eq!(next_break(bytes, 2), Some(2..3));
+	}
 
 	#[test]
 	fn crlf_is_one_break_and_lone_cr_counts() {

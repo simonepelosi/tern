@@ -44,7 +44,7 @@ use super::{Conn, dispatch::State};
 use crate::{
 	ClipboardData, DVec2, DragData, DragKinds, DragOps, DropOp, Event, Image, Keymap,
 	linux::{
-		payload::{self, Fetch, Payload, Selection},
+		payload::{self, Fetch, Memo, Payload, Selection},
 		shared::Shared,
 		window::Win,
 	},
@@ -564,11 +564,11 @@ fn remote<O: Offer + Clone + Send + Sync + 'static>(conn: &Connection, offer: &O
 	let Some(offered) = offered(offer) else {
 		return Selection::Empty;
 	};
-	Selection::Remote(Arc::new(Received {
+	Selection::Remote(Arc::new(Memo::new(Received {
 		conn:  conn.clone(),
 		offer: offer.clone(),
 		mimes: offered.mimes(),
-	}))
+	})))
 }
 
 /// A selection offer read through pipes on whichever thread reads it: the

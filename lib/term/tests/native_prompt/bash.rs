@@ -134,7 +134,7 @@ fn started(term: &mut Terminal) -> Vec<String> {
 		.events()
 		.into_iter()
 		.filter_map(|event| match event {
-			Event::CommandStarted { cmdline } => Some(cmdline),
+			Event::CommandStarted { cmdline, .. } => Some(cmdline),
 			_ => None,
 		})
 		.collect()
@@ -643,7 +643,7 @@ fn bash_tab_after_a_history_search_keeps_the_found_line() {
 		let reported: Vec<_> = events
 			.into_iter()
 			.filter_map(|event| match event {
-				Event::CommandStarted { cmdline } => Some(cmdline),
+				Event::CommandStarted { cmdline, .. } => Some(cmdline),
 				_ => None,
 			})
 			.collect();

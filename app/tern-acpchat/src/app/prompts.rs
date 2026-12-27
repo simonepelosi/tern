@@ -16,6 +16,7 @@ use super::{
 	sign_in::auth_need,
 };
 use crate::{
+	agy,
 	composer::Attachment,
 	model::{self, Entry, Tone, User},
 	osc, prompt,
@@ -93,6 +94,9 @@ pub(super) struct Gate {
 	pub(super) steers:   bool,
 	/// A refused steer asked for a sign-in, which the queue waits for.
 	pub(super) owed:     bool,
+	/// The submission is a command the agent runs only as a prompt of its
+	/// own, or goes behind one ([`App::held`]).
+	pub(super) held:     bool,
 }
 
 impl Gate {
@@ -100,8 +104,9 @@ impl Gate {
 	/// unanswered steer: while one is out, and while there is no session,
 	/// submissions queue. A new turn waits for the settings the chat set to
 	/// land. A running turn takes one that interrupts as a steer when the
-	/// agent supports them, else stops for it; a follow-up, and anything
-	/// while the turn is already stopping, waits for it to end.
+	/// agent supports them, else stops for it; a follow-up, a command the
+	/// agent wouldn't run from a steer with what is sent after it, and
+	/// anything while the turn is already stopping, waits for it to end.
 	pub(super) const fn lane(self, delivery: Delivery) -> Lane {
 		if !self.session || self.steering {
 			return Lane::Queue;
@@ -116,7 +121,7 @@ impl Gate {
 		if self.stopping || matches!(delivery, Delivery::FollowUp) {
 			Lane::Queue
 		} else if self.steers {
-			Lane::Steer
+			if self.held { Lane::Queue } else { Lane::Steer }
 		} else {
 			Lane::Interrupt
 		}
@@ -270,6 +275,19 @@ impl App {
 		}
 	}
 
+	/// Rejects a blank draft before taking it; empty Enter still controls the
+	/// queue.
+	pub(super) fn submit_draft(&mut self, ui: &mut Ui, delivery: Delivery) {
+		if !self.draft.composer.text.is_empty()
+			&& self.draft.composer.text.trim().is_empty()
+			&& self.draft.composer.attachments().is_empty()
+		{
+			return;
+		}
+		let text = self.draft.composer.take();
+		self.submit(ui, &text, delivery);
+	}
+
 	/// Sends what the user wrote with the composer's images: a local command
 	/// runs here; else it goes where [`Gate::lane`] says for `delivery`. An
 	/// empty submit that interrupts while a turn runs and prompts are queued
@@ -277,7 +295,8 @@ impl App {
 	pub(super) fn submit(&mut self, ui: &mut Ui, raw: &str, delivery: Delivery) {
 		let text = raw.trim();
 		if text.is_empty() && self.draft.composer.attachments().is_empty() {
-			if delivery == Delivery::Interrupt
+			if raw.is_empty()
+				&& delivery == Delivery::Interrupt
 				&& self.prompts.turn.is_some()
 				&& !self.prompts.queue.is_empty()
 			{
@@ -292,8 +311,10 @@ impl App {
 			text: text.to_owned(),
 			attachments: self.draft.composer.take_attachments(),
 			delivery,
+			held: delivery == Delivery::Interrupt && self.held(text),
 		};
-		match self.gate().lane(delivery) {
+		let gate = Gate { held: prompt.held, ..self.gate() };
+		match gate.lane(delivery) {
 			Lane::Steer => self.steer(prompt),
 			Lane::Interrupt => {
 				enqueue(&mut self.prompts.queue, prompt);
@@ -332,6 +353,8 @@ impl App {
 				.as_ref()
 				.is_some_and(|init| ext::steering(init) || ext::prompt_steering(init)),
 			owed:     self.sign_in.owed,
+			// About a submission: [`App::submit`] fills it in.
+			held:     false,
 		}
 	}
 
@@ -343,6 +366,37 @@ impl App {
 			.init
 			.as_ref()
 			.is_some_and(|init| !ext::steering(init) && ext::prompt_steering(init))
+	}
+
+	/// Whether `text` waits for the running turn to end instead of steering
+	/// into it ([`Gate::held`]): a slash command for an agent that runs none
+	/// from a steer (Codex passes steered text to the model unparsed), and
+	/// what is sent while such a command, or a prompt behind it, still waits.
+	/// `/plan`, then `design X`, plans X.
+	fn held(&self, text: &str) -> bool {
+		let Some(init) = self.agent.init.as_ref() else {
+			return false;
+		};
+		if ext::steers_commands(init) {
+			return false;
+		}
+		let queue = &self.prompts.queue;
+		if queue[..ahead(queue)].last().is_some_and(|q| q.held) {
+			return true;
+		}
+		let Some(name) = text
+			.strip_prefix('/')
+			.and_then(|rest| rest.split_whitespace().next())
+		else {
+			return false;
+		};
+		let commands = &self.transcript.session.commands;
+		if commands.is_empty() {
+			return ext::codex_builtin(name);
+		}
+		commands
+			.iter()
+			.any(|command| !command.name.starts_with('$') && command.name.eq_ignore_ascii_case(name))
 	}
 
 	/// Whether a `session/prompt` is in flight. An agent steered with another
@@ -437,6 +491,18 @@ impl App {
 		self.drain_queue(ui);
 	}
 
+	/// What goes ahead of `new` in a session that began without the messages
+	/// before it: all of them, for Antigravity as many as it reads along.
+	pub(super) fn earlier_messages(&self, new: &prompt::Prompt) -> Option<acp::ContentBlock> {
+		let server = self.agent.init.as_ref().and_then(|i| i.agent_info.as_ref());
+		let room = if self.agy() || server.is_some_and(|info| info.name == ext::ANTIGRAVITY) {
+			agy::REWOUND_PROMPT.saturating_sub(new.text_len())
+		} else {
+			usize::MAX
+		};
+		self.transcript.rewind_context(room)
+	}
+
 	/// Sends `prompt` as `session/prompt`.
 	fn prompt(&mut self, ui: &mut Ui, prompt: Queued) {
 		let Some(session) = self.session.id.clone() else {
@@ -446,7 +512,7 @@ impl App {
 		if built.blocks.is_empty() {
 			return;
 		}
-		if let Some(history) = self.transcript.rewind_context() {
+		if let Some(history) = self.earlier_messages(&built) {
 			built.blocks.insert(0, history);
 		}
 		self.transcript.submit_user(User {

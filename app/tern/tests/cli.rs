@@ -1093,6 +1093,34 @@ fn agents_asks_the_windows_for_their_agents_and_waits_until_one_is_idle() {
 }
 
 #[test]
+fn agents_wait_reads_a_reply_ready_during_the_last_poll_interval() {
+	let d = daemon("agents-last-poll");
+	let (window, _) = connect(&d.socket);
+	window.take_controls();
+	window.inspect().expect("the daemon answers");
+
+	// The agent finishes after the first snapshot, or in the last case
+	// after the early read but in time for the regular poll.
+	for (timeout, working) in [("0.25", 1), ("0.26", 1), ("0.31", 2)] {
+		let mut polls = 0;
+		let (output, _) = tern_answered(
+			&d.socket,
+			&[&window],
+			&["agents", "wait", "7", "--timeout", timeout],
+			|_, _| {
+				polls += 1;
+				if polls <= working {
+					Some(agent_answer(agent_row(7, "working", None), false, None))
+				} else {
+					Some(agent_answer(agent_row(7, "idle", Some("done")), false, Some("reply")))
+				}
+			},
+		);
+		assert_eq!(printed(&output), "done\n", "timeout {timeout}");
+	}
+}
+
+#[test]
 fn agents_wait_times_out_when_a_connected_window_does_not_answer_in_time() {
 	let d = daemon("agents-timeout");
 	let (window, _) = connect(&d.socket);

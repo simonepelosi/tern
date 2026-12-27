@@ -2,8 +2,6 @@
 //! `Mode::Pdf` without touching a platform webview (`.ed-ext-page`), renders
 //! its page graphics cleanly, and switches to hex and back.
 
-use std::fmt::Write as _;
-
 use stencil_harness::{Session, Viewport};
 use stencil_image::{Format, Limits, decode};
 use stencil_window::Json;
@@ -15,9 +13,8 @@ fn run(session: &mut Session<Tern>, line: &str) -> Option<Json> {
 	result.unwrap_or_else(|e| panic!("{line}: {e}"))
 }
 
-/// Builds a valid 2-page PDF 1.4 with a vivid red rectangle on page 1 and a
-/// vivid blue rectangle on page 2.
-fn two_page_pdf() -> Vec<u8> {
+/// Builds a PDF with a red rectangle on the first page and blue on the rest.
+fn test_pdf(heights: &[u32]) -> Vec<u8> {
 	let mut pdf = Vec::new();
 	pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 	let mut offsets = vec![0usize];
@@ -30,28 +27,29 @@ fn two_page_pdf() -> Vec<u8> {
 		pdf.extend_from_slice(b"\nendobj\n");
 	};
 
-	// 1: Catalog
 	push_obj(b"<< /Type /Catalog /Pages 2 0 R >>");
-	// 2: Pages (2 pages)
-	push_obj(b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>");
-	// 3: Page 1 (400 × 300 pt)
-	push_obj(
-		b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Contents 4 0 R >>",
-	);
-	// 4: Page 1 content stream (red filled rectangle)
-	let s1 = "0.85 0.15 0.15 rg 40 40 320 220 re f\n";
-	let mut obj4 = String::new();
-	let _ = write!(obj4, "<< /Length {} >>\nstream\n{s1}endstream", s1.len());
-	push_obj(obj4.as_bytes());
-	// 5: Page 2 (400 × 300 pt)
-	push_obj(
-		b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Contents 6 0 R >>",
-	);
-	// 6: Page 2 content stream (blue filled rectangle)
-	let s2 = "0.15 0.35 0.85 rg 40 40 320 220 re f\n";
-	let mut obj6 = String::new();
-	let _ = write!(obj6, "<< /Length {} >>\nstream\n{s2}endstream", s2.len());
-	push_obj(obj6.as_bytes());
+	let kids = (0..heights.len())
+		.map(|i| format!("{} 0 R", 3 + i * 2))
+		.collect::<Vec<_>>()
+		.join(" ");
+	push_obj(format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", heights.len()).as_bytes());
+	for (i, height) in heights.iter().enumerate() {
+		let contents = 4 + i * 2;
+		push_obj(
+			format!(
+				"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 {height}] /Resources << >> /Contents \
+				 {contents} 0 R >>"
+			)
+			.as_bytes(),
+		);
+		let rgb = if i == 0 {
+			"0.85 0.15 0.15"
+		} else {
+			"0.15 0.35 0.85"
+		};
+		let stream = format!("{rgb} rg 40 40 320 220 re f\n");
+		push_obj(format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()).as_bytes());
+	}
 
 	let xref_offset = pdf.len();
 	let count = offsets.len();
@@ -67,6 +65,64 @@ fn two_page_pdf() -> Vec<u8> {
 	pdf
 }
 
+#[test]
+fn disk_reload_preserves_pdf_position_and_falls_back_to_a_short_last_page() {
+	use std::time::{Duration, Instant};
+
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("watched.pdf");
+	std::fs::write(&path, test_pdf(&[300, 300])).unwrap();
+	let mut session = Session::<Tern>::new(Vec::new()).unwrap();
+	let viewport = Viewport { width: 1100.0, height: 500.0, scale: 1.0 };
+	session
+		.open("pdf-reload", dir.path().join("shots"), viewport, false, "")
+		.unwrap();
+	for line in [
+		"ready",
+		&format!("file open {path:?} tab"),
+		"file wait",
+		"move 550 260",
+		"wheel 0 900",
+		"wait 600",
+	] {
+		run(&mut session, line);
+	}
+
+	let position = |session: &mut Session<Tern>| {
+		let ui = &session.app().ui;
+		let page = *ui.query_all(".ed-pdf-page").unwrap().first()?;
+		let scroll = *ui.query_all(".ed-pdf-scroll").unwrap().first()?;
+		Some((ui.text_content(page), ui.node(scroll).scroll.y))
+	};
+	let (page, offset) = position(&mut session).unwrap();
+	assert_eq!(page, "2 / 2");
+	assert!(offset > 0.0);
+
+	// Advance the debounce clock while waiting for the real file watcher.
+	// A missed notification must not pass with the old reading position.
+	let reload = |session: &mut Session<Tern>, heights: &[u32]| {
+		std::fs::write(&path, test_pdf(heights)).unwrap();
+		let suffix = format!(" / {}", heights.len());
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !position(session).is_some_and(|(page, _)| page.ends_with(&suffix)) {
+			assert!(Instant::now() < deadline, "PDF did not reload: {:?}", position(session));
+			run(session, "wait 100");
+		}
+		run(session, "file wait");
+		position(session).unwrap()
+	};
+	let (page, after) = reload(&mut session, &[300, 300, 300]);
+	assert_eq!(page, "2 / 3");
+	assert!((after - offset).abs() < 1.0, "{offset} -> {after}");
+
+	run(&mut session, "wheel 0 900");
+	run(&mut session, "wait 600");
+	assert_eq!(position(&mut session).unwrap().0, "3 / 3");
+	assert_eq!(reload(&mut session, &[300, 60]).0, "2 / 2");
+	// Another rebuild must keep that short page even below the viewport center.
+	assert_eq!(reload(&mut session, &[300, 60, 300]).0, "2 / 3");
+}
+
 /// How many elements `selector` matches.
 fn count(session: &mut Session<Tern>, selector: &str) -> usize {
 	let dump = run(session, &format!("dump {selector}")).expect("dump");
@@ -77,7 +133,7 @@ fn count(session: &mut Session<Tern>, selector: &str) -> usize {
 fn pdf_opens_natively_and_renders_pixels_without_webview() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let pdf_path = dir.path().join("multi-page.pdf");
-	std::fs::write(&pdf_path, two_page_pdf()).expect("write pdf");
+	std::fs::write(&pdf_path, test_pdf(&[300, 300])).expect("write pdf");
 	let out_dir = dir.path().join("shots");
 
 	let args = vec![String::from("--dir"), dir.path().to_string_lossy().into_owned()];

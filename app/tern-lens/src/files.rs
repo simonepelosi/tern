@@ -103,16 +103,23 @@ pub fn open(cmd: &Command<'_>) -> Option<Box<dyn Lens>> {
 
 /// eza's arguments with each short option that takes a value written long
 /// (`-ls=age` → `-l --sort=age`), so the value's letters are not read as flags.
-fn spell_out_eza(args: &[String]) -> Vec<String> {
-	let mut out = Vec::with_capacity(args.len());
-	let mut words = args.iter();
-	while let Some(word) = words.next() {
+fn spell_out_eza(ctx: &mut Ctx) {
+	let mut out = Vec::with_capacity(ctx.args.len());
+	let mut globs = Vec::new();
+	let mut words = ctx.args.iter().enumerate();
+	let mut options = true;
+	while let Some((i, word)) = words.next() {
 		if word == "--" {
-			out.push(word.clone());
-			out.extend(words.by_ref().cloned());
-			break;
+			options = false;
 		}
-		let Some(short) = word.strip_prefix('-').filter(|s| !s.starts_with('-')) else {
+		let Some(short) = word
+			.strip_prefix('-')
+			.filter(|s| options && !s.starts_with('-'))
+		else {
+			// Rewriting option bundles and their values moves later operands.
+			if ctx.globs.binary_search(&i).is_ok() {
+				globs.push(out.len());
+			}
 			out.push(word.clone());
 			continue;
 		};
@@ -134,13 +141,14 @@ fn spell_out_eza(args: &[String]) -> Vec<String> {
 		};
 		let rest = &short[at + 1..];
 		let value = if rest.is_empty() {
-			words.next().map_or("", String::as_str)
+			words.next().map_or("", |(_, word)| word.as_str())
 		} else {
 			rest.strip_prefix('=').unwrap_or(rest)
 		};
 		out.push(format!("--{long}={value}"));
 	}
-	out
+	ctx.args = out;
+	ctx.globs = globs;
 }
 
 /// Opens a `files.tree` lens: incremental for standard trees, collected for
@@ -165,7 +173,7 @@ const FIND_ACTIONS: &[&str] = &[
 /// name.
 fn ls_open(cmd: &Command<'_>, mut ctx: Ctx) -> Option<Box<dyn Lens>> {
 	if matches!(cmd.program.as_str(), "eza" | "exa") {
-		ctx.args = spell_out_eza(&ctx.args);
+		spell_out_eza(&mut ctx);
 	}
 	let a = ctx.args.as_slice();
 	let (tree, listing) = match cmd.program.as_str() {
@@ -234,31 +242,43 @@ fn value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 	})
 }
 
-/// Non-option arguments; short options among `valued` take the next word
-/// (or the rest of their bundle) as their value, long ones among `longs` the
-/// next word unless written `--name=value`.
-fn positional<'a>(args: &'a [String], valued: &str, longs: &[&str]) -> Vec<&'a str> {
+/// Operands, whether `-d`/`--directory` lists them directly, and whether
+/// any operand is a glob. Option values may have the same text as a path.
+fn ls_operands<'a>(ctx: &'a Ctx, valued: &str, longs: &[&str]) -> (Vec<&'a str>, bool, bool) {
+	let mut glob = false;
 	let mut out = Vec::new();
-	let mut words = args.iter();
-	while let Some(a) = words.next() {
+	let mut directory = false;
+	let mut words = ctx.args.iter().enumerate().peekable();
+	while let Some((i, a)) = words.next() {
 		if a == "--" {
-			out.extend(words.by_ref().map(String::as_str));
+			glob |= ctx.globs.last().is_some_and(|&j| j > i);
+			out.extend(words.by_ref().map(|(_, word)| word.as_str()));
+			break;
+		} else if a == "--directory" {
+			directory = true;
 		} else if a.strip_prefix("--").is_some_and(|l| longs.contains(&l)) {
 			words.next();
 		} else if let Some(short) = a
 			.strip_prefix('-')
 			.filter(|s| !s.is_empty() && !s.starts_with('-'))
 		{
-			if let Some(at) = short.find(|c| valued.contains(c))
-				&& at + 1 == short.len()
-			{
-				words.next();
-			}
+			let flags = short.find(|c| valued.contains(c)).map_or(short, |at| {
+				if at + 1 == short.len() {
+					// BSD -T and -w take no value. Only consume a GNU tab
+					// size or width, not the following pathname pattern.
+					words.next_if(|(_, v)| {
+						!matches!(&short[at..], "T" | "w") || v.bytes().all(|b| b.is_ascii_digit())
+					});
+				}
+				&short[..at]
+			});
+			directory |= flags.contains('d');
 		} else if !a.starts_with("--") {
+			glob |= ctx.globs.binary_search(&i).is_ok();
 			out.push(a);
 		}
 	}
-	out
+	(out, directory, glob)
 }
 
 /// What a listed path is.
@@ -630,7 +650,11 @@ type Table = Vec<Vec<Option<Range<usize>>>>;
 /// Entries of a column listing in listing order (`across` = row-major), or
 /// `None` when column starts aren't consistent over the rows or a cell
 /// looks like two names run together.
-fn grid<'l>(lines: &[&'l OutputLine], across: bool) -> Option<Vec<(&'l OutputLine, Range<usize>)>> {
+fn grid<'l>(
+	lines: &[&'l OutputLine],
+	across: bool,
+	dir: Option<&Path>,
+) -> Option<Vec<(&'l OutputLine, Range<usize>)>> {
 	// A printable ASCII row without whitespace occupies exactly one cell:
 	// there are no column boundaries to infer or glyph widths to measure.
 	if lines
@@ -650,7 +674,7 @@ fn grid<'l>(lines: &[&'l OutputLine], across: bool) -> Option<Vec<(&'l OutputLin
 	});
 	// BSD never quotes; a quoted listing is GNU's, with columns of their own
 	// widths.
-	if !quoted && let Some(table) = uniform(&rows, lines) {
+	if !quoted && let Some(table) = uniform(&rows, lines, dir) {
 		return Some(in_order(lines, &table, across));
 	}
 	let ended = |row: &[Glyph], c: usize| row.last().is_none_or(|x| x.col < c);
@@ -714,12 +738,47 @@ fn grid<'l>(lines: &[&'l OutputLine], across: bool) -> Option<Vec<(&'l OutputLin
 /// for a space in a name (`projects Research` read as one name). `None`
 /// unless some width puts every name of every row at a multiple of it, each
 /// narrower than it, and fits the longest name as one of those two paddings.
-fn uniform(rows: &[Vec<Glyph>], lines: &[&OutputLine]) -> Option<Table> {
-	rows
+fn uniform(rows: &[Vec<Glyph>], lines: &[&OutputLine], dir: Option<&Path>) -> Option<Table> {
+	let mut candidates = rows
 		.first()?
 		.iter()
 		.filter(|g| g.start && g.col > 0)
-		.find_map(|g| uniform_cells(rows, lines, g.col))
+		.filter_map(|g| uniform_cells(rows, lines, g.col));
+	let first = candidates.next()?;
+	let Some(dir) = dir else { return Some(first) };
+	// A missing entry alone is not evidence against a split: the directory
+	// may have changed since ls ran. Require a wider reading or whole rows
+	// on disk first. Usually the first combined name rules that out.
+	let wider = candidates.find(|table| table_on_disk(table, lines, dir));
+	if (wider.is_some() || lines.iter().all(|l| listed_on_disk(dir, &l.text)))
+		&& !table_on_disk(&first, lines, dir)
+	{
+		return wider;
+	}
+	Some(first)
+}
+
+/// Whether every cell of `table` names an entry in `dir`.
+fn table_on_disk(table: &Table, lines: &[&OutputLine], dir: &Path) -> bool {
+	table.iter().zip(lines).all(|(row, line)| {
+		row.iter()
+			.flatten()
+			.all(|range| listed_on_disk(dir, &line.text[range.clone()]))
+	})
+}
+
+/// Whether a listed name (with optional icons, quoting and `-F` indicator)
+/// exists under `dir`.
+fn listed_on_disk(dir: &Path, raw: &str) -> bool {
+	let name = unquote(strip_icon(raw));
+	let exists = |name: &str| !name.is_empty() && dir.join(name).symlink_metadata().is_ok();
+	if exists(&name) {
+		return true;
+	}
+	let Some((at, last)) = name.char_indices().next_back() else {
+		return false;
+	};
+	at > 0 && Kind::of_suffix(last).is_some() && exists(&name[..at])
 }
 
 /// [`uniform`]'s cells for column width `w`.
@@ -867,8 +926,8 @@ fn ls_view(lines: &[OutputLine], status: Option<i32>, ctx: &Ctx) -> Option<Node>
 		sections.remove(0);
 	}
 	// Options whose value is the next word, not a listed path.
-	let args = match ctx.program.as_str() {
-		"eza" | "exa" => positional(a, "LsItwX", &[
+	let (args, directory, glob) = match ctx.program.as_str() {
+		"eza" | "exa" => ls_operands(ctx, "LsItwX", &[
 			"sort",
 			"time",
 			"time-style",
@@ -877,7 +936,7 @@ fn ls_view(lines: &[OutputLine], status: Option<i32>, ctx: &Ctx) -> Option<Node>
 			"width",
 			"color-scale-mode",
 		]),
-		"lsd" => positional(a, "I", &[
+		"lsd" => ls_operands(ctx, "I", &[
 			"color",
 			"icon",
 			"icon-theme",
@@ -897,7 +956,7 @@ fn ls_view(lines: &[OutputLine], status: Option<i32>, ctx: &Ctx) -> Option<Node>
 		_ => {
 			// BSD `-D FORMAT` (GNU's `-D` takes no value).
 			let bsd_d = long::short_value(a, 'D').is_some_and(|f| f.contains('%'));
-			positional(a, if bsd_d { "IwTD" } else { "IwT" }, &[
+			ls_operands(ctx, if bsd_d { "IwTD" } else { "IwT" }, &[
 				"block-size",
 				"format",
 				"hide",
@@ -916,9 +975,28 @@ fn ls_view(lines: &[OutputLine], status: Option<i32>, ctx: &Ctx) -> Option<Node>
 	let mut body: Vec<Node> = Vec::new();
 	let titled = sections.len() > 1;
 	for (dir, rows) in &sections {
-		let mut entries = ls_entries(rows, ctx)?;
+		// What a pattern matched is printed relative to the cwd.
+		let root = (*dir).or_else(|| (single && !glob).then(|| args[0]));
+		let mut entries = ls_entries(rows, ctx, root)?;
 		let base = match dir {
 			Some(d) => Some(*d),
+			None if glob => {
+				// An unheaded section before a directory header lists direct
+				// operands, as does -d. Without either, a printed path with a
+				// directory component distinguishes operands from bare children.
+				// A pattern match alone cannot: `ls *.pdf` could list a.pdf
+				// inside the sole matching directory reports.pdf/.
+				if !titled
+					&& !directory
+					&& !entries.is_empty()
+					&& !entries
+						.iter()
+						.any(|e| e.name.trim_end_matches('/').contains('/'))
+				{
+					return None;
+				}
+				None
+			},
 			None if single && !(entries.len() == 1 && entries[0].name == args[0]) => Some(args[0]),
 			None => None,
 		};
@@ -1007,7 +1085,7 @@ fn stat_kinds(entries: &mut [Entry], dir: &Path) {
 }
 
 /// The entries of one listing section, or `None` when a line can't be read.
-fn ls_entries(rows: &[&OutputLine], ctx: &Ctx) -> Option<Vec<Entry>> {
+fn ls_entries(rows: &[&OutputLine], ctx: &Ctx, dir: Option<&str>) -> Option<Vec<Entry>> {
 	let a = &ctx.args;
 	let classify = has(a, "Fp", &["classify", "indicator-style", "file-type"]);
 	if let Some(layout) = long::Layout::of(ctx) {
@@ -1048,7 +1126,20 @@ fn ls_entries(rows: &[&OutputLine], ctx: &Ctx) -> Option<Vec<Entry>> {
 		} else if one {
 			rows.iter().map(|l| (*l, 0..l.text.len())).collect()
 		} else {
-			grid(&rows, across)?
+			// A single operand printed as-is (a file or `ls -d`) is itself
+			// relative to the cwd, not a directory holding the listed names.
+			let cwd = ctx.cwd.as_deref();
+			let subdir = cwd
+				.zip(dir)
+				.filter(|(_, d)| {
+					let raw = rows[0].text.as_str();
+					let name = raw
+						.strip_suffix(|c| classify && Kind::of_suffix(c).is_some())
+						.unwrap_or(raw);
+					rows.len() != 1 || name.trim_end_matches('/') != d.trim_end_matches('/')
+				})
+				.map(|(cwd, d)| cwd.join(d));
+			grid(&rows, across, subdir.as_deref().or(cwd))?
 		};
 	Some(
 		cells
@@ -2775,6 +2866,64 @@ mod tests {
 	}
 
 	#[test]
+	fn glob_listings_link_printed_paths_without_prefixing_the_pattern() {
+		for (command, output, expected) in [
+			("ls", "a.pdf\n", "a.pdf"),
+			("ls data[", "child.pdf\n", "data%5B/child.pdf"),
+			("ls data[/archive]", "child.pdf\n", "data%5B/archive%5D/child.pdf"),
+			("gls -T 8 -w 80 docs", "child.pdf\n", "docs/child.pdf"),
+			("ls notes/?.pdf", "notes/a.pdf\n", "notes/a.pdf"),
+			("ls -d [ab].pdf", "a.pdf\nb.pdf\n", "a.pdf"),
+			("ls -d docs*", "docs-one\n", "docs-one"),
+			("ls 'report[final]'/*.pdf", "report[final]/a.pdf\n", "report%5Bfinal%5D/a.pdf"),
+			(r"ls ./report\[final\]*.pdf", "./report[final]-1.pdf\n", "report%5Bfinal%5D-1.pdf"),
+			("ls 'docs*'", "a.pdf\n", "docs%2A/a.pdf"),
+			("gls -I [a] '[a]'", "child.pdf\n", "%5Ba%5D/child.pdf"),
+			(r"ls docs\*", "a.pdf\n", "docs%2A/a.pdf"),
+		] {
+			let node = run(command, output).expect(command);
+			let first = &find(&node, "text")[0]["p"]["spans"][0];
+			assert_eq!(first["href"], format!("file:///tmp/lensdemo/{expected}"), "{command}");
+		}
+		let node =
+			run("ls -l notes/*.pdf", "-rw-r--r--  1 sam staff  940 Dec 22 19:41 notes/a.pdf\n")
+				.expect("long listing");
+		assert_eq!(
+			find(&node, "table")[0]["p"]["rows"][0]["cells"]["name"]["text"][0]["href"],
+			"file:///tmp/lensdemo/notes/a.pdf"
+		);
+	}
+
+	#[test]
+	fn glob_listings_use_directory_headers_when_present() {
+		let node = run("ls *.pdf", "a.pdf\n\nreports.pdf:\nchild.pdf\n").expect("listing");
+		let names = find(&node, "text");
+		assert_eq!(names[0]["p"]["spans"][0]["href"], "file:///tmp/lensdemo/a.pdf");
+		assert_eq!(names[1]["p"]["spans"][0]["href"], "file:///tmp/lensdemo/reports.pdf/child.pdf");
+	}
+
+	#[test]
+	fn ambiguous_glob_listings_keep_the_terminal_output() {
+		// reports.pdf/ could be the sole expansion, and its children can
+		// themselves match the glob, with no indication of their parent.
+		for (command, output) in [
+			("ls *.pdf", "a.pdf\n"),
+			("ls *.pdf", "a.pdf\nb.pdf\n"),
+			("ls docs*", "child.pdf\n"),
+			("eza -I ignore docs*", "child.pdf\n"),
+			("ls -- docs*", "child.pdf\n"),
+			("ls [!!].pdf", "child.pdf\n"),
+			("ls -w *.pdf", "child.pdf\n"),
+			("ls -lT *.pdf", "-rw-r--r--  1 can  wheel  2 Oct 29 00:18:00 2026 child.pdf\n"),
+			("ls -p *.pdf", "a.pdf/\n"),
+			("ls -I -d *.pdf", "a.pdf\n"),
+			("ls -I-d *.pdf", "a.pdf\n"),
+		] {
+			assert!(run(command, output).is_none(), "{command}: {output:?}");
+		}
+	}
+
+	#[test]
 	fn shell_quoted_names_stay_whole() {
 		let names = |fixture: &str| {
 			let mut names = texts(&run("gls --color=always", fixture).expect("view"));
@@ -2862,6 +3011,12 @@ mod tests {
 		assert_eq!(names("ls", "ab cd  xyz\n"), ["ab cd", "xyz"]);
 	}
 
+	fn view_in(cwd: &Path, line: &str, output: &str) -> Option<Node> {
+		let run = Invocation { line, typed: line, cwd: Some(cwd) };
+		let lens = open(&Command::parse(&run).expect("simple command")).expect("recognized");
+		view(lens, output, 0)
+	}
+
 	#[test]
 	fn bsd_split_directories_read_as_directories() {
 		let dir = std::env::temp_dir().join(format!("stencil-lens-ls-{}", std::process::id()));
@@ -2877,6 +3032,65 @@ mod tests {
 			("projects".into(), "folder".into()),
 			("Research".into(), "folder".into())
 		]);
+	}
+
+	#[test]
+	fn bsd_spaced_names_on_disk_stay_whole() {
+		let dir =
+			std::env::temp_dir().join(format!("stencil-lens-ls775-spaced-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		for name in ["Waypoint Demo Vault", "Application Support", "hello world"] {
+			std::fs::create_dir_all(dir.join(name)).expect("mkdir");
+		}
+		let names = |line: &str, output: &str| texts(&view_in(&dir, line, output).expect("view"));
+		assert_eq!(names("ls", "Waypoint Demo Vault\n"), ["Waypoint Demo Vault"]);
+		assert_eq!(names("ls -F", "Waypoint Demo Vault/\n"), ["Waypoint Demo Vault"]);
+		assert_eq!(names("ls -dF 'Application Support'", "Application Support/\n"), [
+			"Application Support"
+		]);
+		assert_eq!(names("ls -d App*", "Application Support\n"), ["Application Support"]);
+		assert_eq!(names("ls -G", "Application Support\n"), ["Application Support"]);
+		assert_eq!(names("ls -G", concat!("hello world", "          ", "Waypoint Demo Vault\n"),), [
+			"hello world",
+			"Waypoint Demo Vault"
+		]);
+		assert_eq!(names("ls", "Waypoint Demo Vault\nhello world\n"), [
+			"Waypoint Demo Vault",
+			"hello world"
+		]);
+		std::fs::remove_dir_all(&dir).expect("cleanup");
+	}
+
+	#[test]
+	fn bsd_listing_dir_from_args_and_headers_resolves_splits() {
+		let dir =
+			std::env::temp_dir().join(format!("stencil-lens-ls775-paths-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		let sub = dir.join("Waypoint Demo Vault");
+		for name in ["projects", "Research"] {
+			std::fs::create_dir_all(sub.join(name)).expect("mkdir");
+		}
+		assert_eq!(
+			texts(&view_in(&dir, "ls \"Waypoint Demo Vault\"", "projects Research\n").expect("view"),),
+			["projects", "Research"]
+		);
+		assert_eq!(
+			texts(
+				&view_in(&dir, "ls -R", "Waypoint Demo Vault:\nprojects Research\n",).expect("view"),
+			),
+			["projects", "Research"]
+		);
+		assert_eq!(
+			texts(&view_in(&dir.join("missing"), "ls", "projects Research\n").expect("view")),
+			["projects", "Research"]
+		);
+		// One entry disappeared before the command finished. Neither the
+		// surviving directory nor the stale name is a single spaced name.
+		std::fs::remove_dir(sub.join("Research")).expect("remove entry");
+		assert_eq!(texts(&view_in(&sub, "ls -G", "projects Research\n").expect("view")), [
+			"projects", "Research"
+		]);
+		std::fs::remove_dir_all(&dir).expect("cleanup");
 	}
 
 	#[cfg(unix)]
@@ -3122,6 +3336,15 @@ mod tests {
 		assert!(names[0].ends_with("docs") && names[1].ends_with("src"));
 		assert!(names.iter().any(|n| n.ends_with("my notes.txt")));
 		assert!(column(&node, "owner")[0].starts_with("can"));
+	}
+
+	#[test]
+	fn a_long_listing_whose_names_cannot_line_up_prints_raw() {
+		let output = concat!(
+			".rw-r--r-- 1 a 1 Jan 00:00 x\n",
+			".rw-r--r-- 100000000000000 verylongusername unk foo\n"
+		);
+		assert_eq!(run("eza -l", output), None);
 	}
 
 	#[test]

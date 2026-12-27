@@ -2825,7 +2825,7 @@ fn shell_integration_resume_file_emits_command_lifecycle_in_bash_and_zsh() {
 			term.pump();
 			for event in term.events() {
 				match event {
-					crate::Event::CommandStarted { cmdline } => started.push(cmdline),
+					crate::Event::CommandStarted { cmdline, .. } => started.push(cmdline),
 					crate::Event::CommandFinished { exit_status } => finished.push(exit_status),
 					_ => {},
 				}

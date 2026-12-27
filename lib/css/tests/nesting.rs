@@ -133,6 +133,57 @@ fn expansions_that_cannot_match_are_dropped() {
 	assert_eq!(selector.parts, parse_selectors("span").unwrap()[0].parts);
 	// `span:is(div, span)`: the type written plus the parent's.
 	assert_eq!(selector.specificity, pack_specificity((0, 0, 2)));
+
+	// One-parent fast path drops impossible tag/id conflicts identically and
+	// preserves compatible splices.
+	for css in ["div{span&{color:red}}", "#a{#b&{color:red}}"] {
+		let sheet = parse(css);
+		let [rule] = sheet.rules.as_slice() else {
+			panic!("{css}: {:#?}", sheet.rules)
+		};
+		assert!(rule.selectors.is_empty(), "{css}: {:?}", rule.selectors);
+	}
+	let sheet = parse("div{div&.active{color:red}}");
+	let [rule] = sheet.rules.as_slice() else {
+		panic!("{:#?}", sheet.rules)
+	};
+	let [selector] = rule.selectors.as_slice() else {
+		panic!("{:#?}", rule.selectors)
+	};
+	assert_eq!(selector.parts, parse_selectors("div.active").unwrap()[0].parts);
+	assert_eq!(selector.specificity, pack_specificity((0, 1, 2)));
+}
+
+#[test]
+fn invalid_trailing_selector_rejects_whole_list() {
+	let (sheet, errs) = stencil_css::parse_stylesheet(".a,.b,.c{& & &,> &{color:red}}", "test.css");
+	assert!(sheet.rules.is_empty());
+	assert!(!errs.is_empty());
+	let (sheet, errs) =
+		stencil_css::parse_stylesheet(".a,.b,.c{& & &,.ok,123bad{color:red}}", "test.css");
+	assert!(sheet.rules.is_empty());
+	assert!(!errs.is_empty());
+
+	// Cloning a 32-compound parent for each of 32 drafts would allocate at
+	// least 32 × 32 class strings before the invalid final selector is read.
+	let css = format!("{}{{{}123bad{{color:red}}}}", ".a ".repeat(32), "&,".repeat(32));
+	let allocations = crate::counted(|| {
+		let (sheet, errs) = parse_stylesheet(&css, "test.css");
+		assert!(sheet.rules.is_empty());
+		assert!(!errs.is_empty());
+	});
+	assert!(allocations < 32 * 32, "{allocations} allocations");
+}
+
+#[test]
+fn conflicting_selectors_do_not_retain_space_for_the_cartesian_product() {
+	let parents = ["div"; 32].join(",");
+	let children = ["span&"; 32].join(",");
+	let sheet = parse(&format!("{parents}{{{children}{{color:red}}}}"));
+	let rule = sheet.rules.into_iter().next().unwrap();
+	let selectors = rule.selectors.into_vec();
+	assert!(selectors.is_empty());
+	assert!(selectors.capacity() <= 32, "{} slots retained", selectors.capacity());
 }
 
 #[test]

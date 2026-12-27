@@ -107,6 +107,7 @@ fn viewer(daemon: &mut Daemon, id: u64, version: u32, shows: &[u64], hosts: bool
 		window: String::new(),
 		fresh: false,
 		every: false,
+		native: false,
 	}));
 	if hosts {
 		daemon.note(Note::Request(id, Request::LiveAudio));
@@ -190,6 +191,7 @@ fn audio_endpoints_list_remote_hosts_showing_the_pane_with_the_last_typist_activ
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
+		native:   false,
 	}));
 	daemon.note(Note::Request(1, Request::LiveAudio));
 	daemon.note(Note::Request(1, Request::Shown { panes: vec![7] }));

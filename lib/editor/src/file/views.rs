@@ -280,7 +280,7 @@ impl FileView {
 				let sep =
 					crate::table::separator(self.disk.shown.as_ref().map_or("", |s| s.path.as_str()));
 				let body = self.frame.body;
-				let end = ui.parent(self.touch.parts.save).unwrap_or(self.head.bar);
+				let end = self.touch.parts.end;
 				let fresh = self.views.csv.is_none();
 				let table = *self
 					.views
@@ -293,7 +293,7 @@ impl FileView {
 					table.show(ui, doc, sep);
 				});
 				if fresh {
-					// The pill's Find now has a view to search.
+					// The pill's Find now has a view to search, its end a `+`.
 					self.sync_touch(ui);
 				}
 			},
@@ -778,6 +778,7 @@ impl FileView {
 		self.git.blame.clear();
 		self.git.shown = None;
 		ui.remove_class(self.head.git_chip, "on");
+		ui.remove_class(self.head.bar, "has-changes");
 	}
 
 	/// Starts over as a view just mounted ([`Self::mount`]) for a `kind`

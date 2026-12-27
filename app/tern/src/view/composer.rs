@@ -451,16 +451,21 @@ fn sleeping_return(app: &mut Tern, press: &KeyPress) -> Option<bool> {
 	let term = pane.term.as_mut()?;
 	let views = app.stage.surfaces_only_mut(id)?;
 	let draft = views.keep_draft(&app.ui, term)?;
-	// The next key edits a fresh draft, even in the same dispatch turn.
-	if !views.redraft(&mut app.ui, term, &draft.node, "", 0) {
+	// ACP keeps nonempty whitespace. Keep editing that draft here too:
+	// replay expects an empty editor after each submission. A composer
+	// with attachments cannot hibernate.
+	let submit = term.screen().surfaces().active_inline()?.id() != "acp"
+		|| draft.text.is_empty()
+		|| !draft.text.trim().is_empty();
+	if submit && !views.redraft(&mut app.ui, term, &draft.node, "", 0) {
 		return None;
 	}
 	pane.wake_queue().push(WakeInput::Draft {
-		node:   draft.node,
-		text:   draft.text,
+		node: draft.node,
+		text: draft.text,
 		cursor: draft.cursor,
-		decor:  draft.decor,
-		submit: true,
+		decor: draft.decor,
+		submit,
 	});
 	app.session.wake_pane(id);
 	publish(app);

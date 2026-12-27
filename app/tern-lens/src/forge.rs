@@ -575,10 +575,13 @@ fn jj_status(lines: &[OutputLine], status: Option<i32>, ctx: &Ctx) -> Option<Nod
 		{
 			changes.push((kind, path.to_string()));
 		} else if in_conflicts {
-			let path = t.split_whitespace().next().unwrap_or(t);
+			let conflict = t.trim_start();
+			let (path, detail) = conflict
+				.split_once(char::is_whitespace)
+				.unwrap_or((conflict, ""));
 			conflicts.push(Item {
 				label: vec![build::path(path, cwd)],
-				detail: vec![span(t[path.len()..].trim(), "muted")],
+				detail: vec![span(detail.trim_start(), "muted")],
 				tone: Some("error"),
 				icon: Some("alert".into()),
 				..Item::default()
@@ -691,6 +694,7 @@ mod tests {
 			cwd: Some(Path::new("/tmp")),
 			line,
 			expands: false,
+			globs: Vec::new(),
 		}
 	}
 
@@ -869,6 +873,31 @@ mod tests {
 		assert!(
 			view(open(&cmd("jj st")).unwrap(), "Error: There is no jj repo in \".\"\n", 1).is_none()
 		);
+	}
+
+	#[test]
+	fn jj_status_conflict_path_without_detail() {
+		let view = run("jj st", "There are unresolved conflicts at these paths:\n café\n");
+		let item = &find(&view, "item")[0]["p"];
+		assert_eq!(item["label"][0]["t"], "café");
+		assert_eq!(item["detail"][0]["t"], "");
+	}
+
+	#[test]
+	fn jj_status_conflict_detail_excludes_the_path() {
+		let view = run(
+			"jj status",
+			concat!(
+				"There are unresolved conflicts at these paths:\n",
+				"café   2-sided conflict\n",
+				"  foo   2-sided conflict\n",
+			),
+		);
+		let items = find(&view, "item");
+		assert_eq!(items[0]["p"]["label"][0]["t"], "café");
+		assert_eq!(items[0]["p"]["detail"][0]["t"], "2-sided conflict");
+		assert_eq!(items[1]["p"]["label"][0]["t"], "foo");
+		assert_eq!(items[1]["p"]["detail"][0]["t"], "2-sided conflict");
 	}
 
 	#[test]

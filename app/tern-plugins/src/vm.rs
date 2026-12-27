@@ -1196,17 +1196,19 @@ impl Vm {
 			.min()
 	}
 
-	/// When the earliest pause of a hook ends, in real time ([`Vm::notices`]
-	/// has news then).
+	/// When [`Vm::notices`] next has news, in real time: now for a new
+	/// pause, otherwise when the first unreported resumption is due.
 	#[must_use]
-	pub fn pause_end(&self) -> Option<Instant> {
-		let now = Instant::now();
+	pub fn notice_deadline(&self) -> Option<Instant> {
+		if !self.state.notices.borrow().is_empty() {
+			return Some(Instant::now());
+		}
 		self
 			.state
 			.paused
 			.borrow()
 			.values()
-			.filter(|p| !p.resumed && p.until > now)
+			.filter(|p| !p.resumed)
 			.map(|p| p.until)
 			.min()
 	}

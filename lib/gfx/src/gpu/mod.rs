@@ -795,6 +795,12 @@ impl<B: Backend> Device<B> {
 		self.0.raw.stopwatch(laps).map(Stopwatch)
 	}
 
+	/// Releases completed submissions' resources without waiting for the GPU.
+	#[cfg(native)]
+	pub(crate) fn retire_completed(&self) {
+		self.0.raw.retire_completed();
+	}
+
 	/// Blocks until the GPU ran everything submitted; the stopwatch laps
 	/// that work stamped are read by then.
 	#[cfg(native)]

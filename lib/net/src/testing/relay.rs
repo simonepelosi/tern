@@ -18,7 +18,7 @@
 //! idle routes or queue bounds: those are the service's own tests' business
 //! (`apps/relay/node_test.go`). What it can do that the service does not,
 //! for tests: refuse every proof, be slow toward one node, stall TLS
-//! handshakes ([`Behaviour`]).
+//! handshakes ([`Behaviour`]), hang on a link ([`LoopbackRelay::hang`]).
 //!
 //! # Example
 //! ```ignore
@@ -244,6 +244,9 @@ enum Out {
 	Frame(Bytes),
 	/// Why the link ends, and how long the node should wait.
 	Close(Reason, Duration),
+	/// Nothing more is read from the link or sent on it, its connection
+	/// left open.
+	Hang,
 }
 
 impl LoopbackRelay {
@@ -330,6 +333,19 @@ impl LoopbackRelay {
 			.out
 			.send((Instant::now(), Out::Close(Reason::Restarting, Duration::ZERO)))
 			.is_ok()
+	}
+
+	/// Hangs the link `node` (any id it registered) is on: the relay reads
+	/// and sends nothing more on it but keeps its connection open, so what
+	/// the node writes fills the socket's buffers and then waits. Whether
+	/// it had one.
+	pub fn hang(&self, node: &NodeId) -> bool {
+		let state = self.hub.state.lock();
+		state
+			.nodes
+			.get(node)
+			.and_then(|link| state.links.get(link))
+			.is_some_and(|entry| entry.out.send((Instant::now(), Out::Hang)).is_ok())
 	}
 
 	/// Restarts the relay on the same port: every node is asked back and
@@ -903,6 +919,10 @@ async fn carry<S>(
 								let _ = ws::send(ws, Message::binary(batch.freeze())).await;
 							}
 							close(ws, reason, retry_after).await;
+							return;
+						},
+						Out::Hang => {
+							let _ = stop.changed().await;
 							return;
 						},
 					}

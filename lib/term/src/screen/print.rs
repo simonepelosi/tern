@@ -793,7 +793,7 @@ impl Screen {
 			}
 			self.grid[row].cells_mut()[col].set_width(Width::Narrow);
 			if self.cursor.row == row && self.cursor.col > col {
-				self.cursor.col -= 1;
+				self.cursor_back(1, false);
 			}
 			state.prev = Some((row, col));
 			state.anchor_ok = true;
@@ -1977,6 +1977,16 @@ mod tests {
 			})
 			.collect();
 		assert_eq!(widths, [2, 2, 2, 2, 1]);
+	}
+
+	#[test]
+	fn narrowing_an_emoji_at_the_right_margin_frees_the_last_column() {
+		let mut s = screen(4, 2);
+		s.feed("ab\u{231a}\u{fe0e}".as_bytes());
+		assert!(!s.wrap_pending());
+		s.feed(b"cd");
+		assert_eq!(line(&s, 0), "ab\u{231a}\u{fe0e}c");
+		assert_eq!(line(&s, 1), "d");
 	}
 
 	#[test]

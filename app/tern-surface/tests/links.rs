@@ -19,6 +19,18 @@ fn pane(props: Value) -> Pane {
 	p
 }
 
+#[test]
+fn a_file_location_leaves_the_list_and_its_line_to_the_prose() {
+	let p = pane(json!({"text": "1. src/a.rs:4 שלום."}));
+	let ui = &p.app.ui;
+	let item = ui.query_all(".sf-md ol .li-t").expect("selector")[0];
+	let link = ui.query_all(".sf-md .sf-t-path.sf-link").expect("selector")[0];
+	let line = ui.rect_now(item).raw();
+	let marker = ui.children(ui.parent(item).unwrap())[0];
+	assert!(ui.rect_now(marker).raw().x >= line.right() - 1.0, "number on the right");
+	assert!(ui.rect_now(link).raw().x > line.x + line.w / 2.0);
+}
+
 /// The pane's `md` links: the claimed ones, then all of them.
 fn links(p: &Pane) -> (Vec<NodeId>, Vec<NodeId>) {
 	let ui = &p.app.ui;

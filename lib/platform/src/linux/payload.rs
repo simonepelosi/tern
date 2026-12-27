@@ -182,6 +182,42 @@ pub trait Fetch: Send + Sync {
 	fn fetch(&self, mime: &str) -> Option<Vec<u8>>;
 }
 
+/// Another client's selection, reusing successful transfers. A paste can
+/// read the same text or picture through [`Clipboard::data`],
+/// [`Clipboard::data_undecoded`] and [`Clipboard::flavors`]. An owner that
+/// encodes on request need only do so once. A failed transfer can still
+/// succeed when a paste falls back from the raw flavor to the decoded
+/// image.
+pub struct Memo<F> {
+	inner: F,
+	/// The answer per media type; held while the owner is asked, so
+	/// concurrent readers share one request.
+	read:  parking_lot::Mutex<Vec<(String, Vec<u8>)>>,
+}
+
+impl<F: Fetch> Memo<F> {
+	/// `inner`'s selection, reusing successful transfers.
+	pub fn new(inner: F) -> Self {
+		Self { inner, read: parking_lot::Mutex::default() }
+	}
+}
+
+impl<F: Fetch> Fetch for Memo<F> {
+	fn offered(&self) -> Vec<String> {
+		self.inner.offered()
+	}
+
+	fn fetch(&self, mime: &str) -> Option<Vec<u8>> {
+		let mut read = self.read.lock();
+		if let Some((_, answer)) = read.iter().find(|(kind, _)| kind == mime) {
+			return Some(answer.clone());
+		}
+		let bytes = self.inner.fetch(mime)?;
+		read.push((mime.to_owned(), bytes.clone()));
+		Some(bytes)
+	}
+}
+
 /// The clipboard or the primary selection as a read found it: this
 /// process's own, answered from memory, or another client's, fetched from
 /// it ([`Fetch`]). Sendable and cheap to clone, so a paste reads it on a
@@ -246,7 +282,13 @@ impl Selection {
 	fn read(&self, decode: bool) -> ClipboardData {
 		match self {
 			Self::Empty => ClipboardData::default(),
-			Self::Served(payload) if decode => payload.clip.clone(),
+			Self::Served(payload) if decode => {
+				let mut clip = payload.clip.clone();
+				if clip.image.is_none() && clip.files.is_empty() {
+					clip.image = payload.bytes(PNG).and_then(|png| decode_png(&png));
+				}
+				clip
+			},
 			Self::Served(payload) => ClipboardData { image: None, ..payload.clip.clone() },
 			Self::Remote(remote) => {
 				let offered = remote.offered();
@@ -412,6 +454,58 @@ mod tests {
 	}
 
 	#[test]
+	fn a_memoized_selection_asks_its_owner_once_per_type() {
+		let owner = Arc::new(Owner {
+			offered: vec![String::from("UTF8_STRING"), String::from(PNG)],
+			asked:   parking_lot::Mutex::default(),
+		});
+		/// The owner, shared so the test reads what it was asked.
+		struct Shared(Arc<Owner>);
+		impl Fetch for Shared {
+			fn offered(&self) -> Vec<String> {
+				self.0.offered()
+			}
+
+			fn fetch(&self, mime: &str) -> Option<Vec<u8>> {
+				self.0.fetch(mime)
+			}
+		}
+		let selection = Selection::Remote(Arc::new(Memo::new(Shared(Arc::clone(&owner)))));
+		let detached = selection.detach().unwrap();
+		assert_eq!(detached.data_undecoded().text.as_deref(), Some("UTF8_STRING"));
+		assert_eq!(detached.text().as_deref(), Some("UTF8_STRING"));
+		let _ = detached.data();
+		assert_eq!(detached.flavors(&[PNG])[0].1, PNG.as_bytes());
+		assert_eq!(detached.flavors(&[PNG])[0].1, PNG.as_bytes());
+		assert_eq!(*owner.asked.lock(), ["UTF8_STRING", PNG]);
+	}
+
+	#[test]
+	fn a_failed_raw_transfer_can_still_paste_the_decoded_image() {
+		use stencil_color::Rgba8;
+
+		const PIXEL: Rgba8 = Rgba8([19, 17, 13, 255]);
+		struct Busy(parking_lot::Mutex<bool>);
+		impl Fetch for Busy {
+			fn offered(&self) -> Vec<String> {
+				vec![String::from(PNG)]
+			}
+
+			fn fetch(&self, _: &str) -> Option<Vec<u8>> {
+				if std::mem::take(&mut *self.0.lock()) {
+					return None;
+				}
+				let mut png = Vec::new();
+				stencil_image::encode_png(1, 1, &[PIXEL], &mut png).unwrap();
+				Some(png)
+			}
+		}
+		let selection = Selection::Remote(Arc::new(Memo::new(Busy(parking_lot::Mutex::new(true)))));
+		assert!(selection.flavors(&[PNG]).is_empty());
+		assert_eq!(&*selection.data().image.unwrap().pixels, &[PIXEL]);
+	}
+
+	#[test]
 	fn reading_text_fetches_the_text_alone() {
 		let (owner, selection) = remote(&[HTML, "UTF8_STRING", PNG]);
 		assert_eq!(selection.detach().unwrap().text().as_deref(), Some("UTF8_STRING"));
@@ -432,5 +526,41 @@ mod tests {
 		);
 		assert_eq!(clip.text.as_deref(), Some("UTF8_STRING"), "UTF-8 text before Latin-1");
 		assert_eq!(asked, ["UTF8_STRING", "text/uri-list"], "only offered types are read");
+	}
+
+	#[test]
+	fn served_selection_lazily_decodes_custom_png_on_data_only() {
+		use stencil_color::Rgba8;
+
+		let image = Image {
+			width:    2,
+			height:   1,
+			scale:    1.0,
+			pixels:   [Rgba8([19, 17, 13, 255]), Rgba8([7, 5, 3, 255])].into(),
+			template: false,
+		};
+		let png = crate::clipboard_png::encode(&image).expect("encode test png");
+
+		let data =
+			ClipboardData { custom: vec![(PNG.to_owned(), png.clone())], ..ClipboardData::default() };
+		let selection = Selection::Served(Arc::new(Payload::clipboard(&data)));
+		assert!(selection.data_undecoded().image.is_none());
+
+		let decoded = selection
+			.data()
+			.image
+			.expect("served raw PNG decodes on data()");
+		assert_eq!(decoded.width, 2);
+		assert_eq!(decoded.height, 1);
+		assert!((decoded.scale - 1.0).abs() < f64::EPSILON);
+		assert_eq!(&*decoded.pixels, &*image.pixels);
+
+		let with_files = ClipboardData {
+			files: vec![PathBuf::from("/tmp/a.png")],
+			custom: vec![(PNG.to_owned(), png)],
+			..ClipboardData::default()
+		};
+		let with_files_selection = Selection::Served(Arc::new(Payload::clipboard(&with_files)));
+		assert!(with_files_selection.data().image.is_none());
 	}
 }

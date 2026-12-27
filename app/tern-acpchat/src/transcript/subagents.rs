@@ -1,12 +1,12 @@
 //! Subagent rows and fold lookups: tracking spawned agents and revealing their
 //! cards.
 
-use std::ops::Range;
+use std::ops::{Deref, Range};
 
 use super::*;
 use crate::agy;
 
-/// About how many bytes of pictures [`Transcript::show_pictures`] uploads at a
+/// About how many bytes of pictures [`Transcript::show_pictures`] reads at a
 /// time. Most subagents looked at less in all, some at over 30 MB.
 const PICTURES_AT_ONCE: usize = 2 << 20;
 
@@ -15,7 +15,7 @@ const PICTURES_AT_ONCE: usize = 2 << 20;
 #[derive(Debug)]
 pub enum Log {
 	/// Antigravity's separately recorded conversation.
-	Local(Box<Transcript>),
+	Local(Box<LocalLog>),
 	/// ACP updates in the parent transcript.
 	Native(Stream),
 }
@@ -24,7 +24,7 @@ impl Log {
 	/// Fold a call only in this child's view.
 	pub fn toggle(&mut self, key: &str, collapsed: bool) {
 		match self {
-			Self::Local(t) => t.toggle(key, collapsed),
+			Self::Local(t) => t.transcript.toggle(key, collapsed),
 			Self::Native(s) => {
 				s.folds.overrides.insert(key.to_owned(), collapsed);
 				s.rev += 1;
@@ -36,7 +36,7 @@ impl Log {
 	pub fn expand_all(&mut self) {
 		match self {
 			Self::Local(t) => {
-				t.expand_all();
+				t.transcript.expand_all();
 			},
 			Self::Native(s) => {
 				s.folds.expand_all();
@@ -44,6 +44,81 @@ impl Log {
 			},
 		}
 	}
+}
+
+/// An agy transcript with the positions of receipts for its parent's messages.
+#[derive(Debug, Default)]
+pub struct LocalLog {
+	transcript: Transcript,
+	deliveries: Vec<Delivery>,
+	/// Invalidates the view for messages after the last entry.
+	tail_rev:   u64,
+}
+
+#[derive(Debug)]
+struct Delivery {
+	entry: usize,
+	block: usize,
+	step:  u64,
+	call:  String,
+	text:  String,
+}
+
+impl Deref for LocalLog {
+	type Target = Transcript;
+
+	fn deref(&self) -> &Transcript {
+		&self.transcript
+	}
+}
+
+impl LocalLog {
+	fn step(&mut self, step: agy::Step, parent: &str, child: &str) {
+		let Some((index, call, text)) = step.delivered(parent) else {
+			let last_delivery = self.deliveries.last().map(|d| (d.entry, d.block));
+			self
+				.transcript
+				.apply_step(step, parent, child, last_delivery);
+			return;
+		};
+		if self
+			.deliveries
+			.iter()
+			.any(|d| d.step == index || d.call == call)
+		{
+			return;
+		}
+		// Keep the boundary outside the turn's blocks: reports, tools and their
+		// results must still use the original turn.
+		let end = self.items.len();
+		let (entry, block) = match self.items.last().map(|item| &item.entry) {
+			Some(Entry::Turn(turn)) => (end - 1, turn.blocks.len()),
+			_ => (end, 0),
+		};
+		self.deliveries.push(Delivery {
+			entry,
+			block,
+			step: index,
+			call: call.to_owned(),
+			text: text.to_owned(),
+		});
+		self.invalidate(entry);
+	}
+
+	fn invalidate(&mut self, entry: usize) {
+		if let Some(item) = self.transcript.items.get_mut(entry) {
+			item.rev += 1;
+		} else {
+			self.tail_rev += 1;
+		}
+	}
+}
+
+fn agy_name(tool: &Tool) -> Option<&str> {
+	tool
+		.given
+		.as_deref()
+		.or_else(|| tool.title.strip_prefix("Run "))
 }
 
 /// The native view's references into its parent card, plus local fold choices.
@@ -143,13 +218,54 @@ pub struct Observed<'a> {
 	pub prompt: &'a str,
 	/// Its visible conversation, never submitted to the parent.
 	pub log:    &'a Log,
-	/// Where the native view looks up calls and messages.
+	/// Where the child view looks up parent calls and messages.
 	pub parent: &'a Transcript,
 	/// The revision of the turn containing the launch and all nested calls.
 	pub rev:    u64,
+	session:    &'a str,
 }
 
 impl<'a> Observed<'a> {
+	/// The local view's revision for deliveries after its last entry.
+	pub(crate) fn tail_rev(self) -> u64 {
+		match self.log {
+			Log::Local(log) => log.tail_rev,
+			Log::Native(_) => 0,
+		}
+	}
+
+	/// Assignments within or before an entry, in delivery order. The log can
+	/// be read before ACP replays the corresponding completed call.
+	pub(crate) fn follow_ups(self, entry: usize) -> impl Iterator<Item = (usize, u64, &'a str)> {
+		let deliveries = match self.log {
+			Log::Local(log) => log.deliveries.as_slice(),
+			Log::Native(_) => &[],
+		};
+		let start = deliveries.partition_point(|delivery| delivery.entry < entry);
+		deliveries[start..]
+			.iter()
+			.take_while(move |delivery| delivery.entry == entry)
+			.filter_map(move |delivery| {
+				let loc = self.parent.tools.get(&delivery.call)?;
+				if loc.entry < self.parent.session_start || !matches!(loc.slot, Slot::Block(_)) {
+					return None;
+				}
+				let tool = self.parent.tool(&delivery.call)?;
+				if tool.status != ToolStatus::Done
+					|| agy_name(tool) != Some("send_message")
+					|| agy::caller(&tool.id).is_some()
+				{
+					return None;
+				}
+				let input = tool.raw_input.as_ref()?;
+				let text = input.get("Message")?.as_str()?;
+				(input.get("Recipient")?.as_str()? == self.session
+					&& text == delivery.text
+					&& !text.trim().is_empty())
+				.then_some((delivery.block, delivery.step, text))
+			})
+	}
+
 	/// Number of tools launched, including calls still running.
 	pub fn tools(&self) -> usize {
 		match self.log {
@@ -382,9 +498,7 @@ impl Transcript {
 	/// successful message to an existing child can wake it again.
 	pub(crate) fn agy_launch(&mut self, id: &str) -> Option<String> {
 		let tool = self.tool(id)?;
-		if tool.status != ToolStatus::Done {
-			return None;
-		}
+		let given = agy_name(tool)?;
 		let input = |key: &str| {
 			tool
 				.raw_input
@@ -393,19 +507,32 @@ impl Transcript {
 				.as_str()
 				.filter(|s| !s.is_empty())
 		};
-		let given = tool
-			.given
-			.as_deref()
-			.or_else(|| tool.title.strip_prefix("Run "))?;
 		if given == "send_message" {
-			let recipient = input("Recipient")?;
-			return self
-				.agents
-				.iter()
-				.find(|a| matches!(a.log, Log::Local(_)) && a.id == recipient)
-				.map(|a| a.call.clone());
+			let wake = if tool.status == ToolStatus::Done
+				&& let Some(recipient) = input("Recipient")
+			{
+				self
+					.agents
+					.iter()
+					.find(|a| matches!(a.log, Log::Local(_)) && a.id == recipient)
+					.map(|a| a.call.clone())
+			} else {
+				None
+			};
+			// Receipts already observed during replay now see the updated card.
+			for agent in &mut self.agents {
+				if let Log::Local(log) = &mut agent.log
+					&& let Some(delivery) = log.deliveries.iter().find(|d| d.call == id)
+				{
+					log.invalidate(delivery.entry);
+				}
+			}
+			return wake;
 		}
-		if given != "invoke_subagent" || self.agents.iter().any(|a| a.call == id) {
+		if tool.status != ToolStatus::Done
+			|| given != "invoke_subagent"
+			|| self.agents.iter().any(|a| a.call == id)
+		{
 			return None;
 		}
 
@@ -460,7 +587,7 @@ impl Transcript {
 		}
 		agent.id = update.session;
 		for step in update.steps {
-			log.apply_step(step, parent, &agent.id);
+			log.step(step, parent, &agent.id);
 		}
 		let disconnected = update.status == ToolStatus::Pending;
 		let status = if disconnected {
@@ -469,7 +596,7 @@ impl Transcript {
 			update.status
 		};
 		if status.settled() {
-			for item in &mut log.items {
+			for item in &mut log.transcript.items {
 				if let Entry::Turn(turn) = &mut item.entry {
 					settle(turn, status, &HashSet::new(), now);
 					item.rev += 1;
@@ -562,6 +689,7 @@ impl Transcript {
 				log: &a.log,
 				parent: self,
 				rev: self.items[self.tools[&a.call].entry].rev,
+				session: &a.id,
 			})
 		})
 	}
@@ -581,15 +709,19 @@ impl Transcript {
 		let Some(Log::Local(log)) = self.observed_mut(call) else {
 			return false;
 		};
-		let mut sent = 0;
-		while sent < PICTURES_AT_ONCE
+		let log = &mut log.transcript;
+		let mut read = 0;
+		while read < PICTURES_AT_ONCE
 			&& let Some((tool, path)) = log.pictures.pop()
 		{
-			let Some((bytes, mime)) = drawn_image(&path) else {
+			let Some((bytes, mime)) = local_image(&path) else {
 				continue;
 			};
-			sent += bytes.len();
-			if let Some(id) = blob(bytes, mime) {
+			// One that Tern doesn't draw took as long to read.
+			read += bytes.len();
+			if drawable(&bytes, mime)
+				&& let Some(id) = blob(bytes, mime)
+			{
 				// In place of the text saying that agy looked at it.
 				log.with_tool(&tool, |tool| tool.images.insert(0, (0, id)));
 			}

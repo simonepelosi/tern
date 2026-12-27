@@ -53,7 +53,10 @@ impl Dec<'_, '_> {
 			return Err(Fail::new(at, format!("a length of {n} is too short")));
 		}
 		let n = n as usize;
-		if n > limit.saturating_sub(at + skip) {
+		let Some(room) = limit.checked_sub(at + skip) else {
+			return Err(Fail::eof(limit));
+		};
+		if n > room {
 			return Err(Fail::new(at, format!("a length of {n} runs past the end")));
 		}
 		Ok(n)

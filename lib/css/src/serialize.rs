@@ -1672,6 +1672,24 @@ mod tests {
 	}
 
 	#[test]
+	fn calc_limits_arithmetic_across_groups_and_precedence() {
+		for step in [" + 1%", " - 1%", " * 1", " / 1"] {
+			let text = format!("calc(1px{})", step.repeat(512));
+			assert!(parse_value(Property::Width, &text).is_err(), "{step}");
+		}
+
+		let tail = " + 1%".repeat(511);
+		round_trip(Property::Width, &format!("calc(1px{tail})"));
+		for text in [
+			format!("calc((1px{tail}) + 1%)"),
+			format!("calc(calc(1px{tail}) + 1%)"),
+			format!("calc(1px * 1{tail})"),
+		] {
+			assert!(parse_value(Property::Width, &text).is_err(), "{text}");
+		}
+	}
+
+	#[test]
 	fn numbers_integers_and_coercion() {
 		all(Property::Opacity, &["0.5", "50%", "1", "0"]);
 		all(Property::FlexGrow, &["2", "0.25"]);
@@ -2350,12 +2368,29 @@ mod tests {
 			assert_eq!(round_trip(Property::GridTemplateRows, text), serialized);
 			assert!(parse_value(Property::GridAutoRows, text).is_err(), "{text}");
 		}
+		// An integer `repeat()` stops at the tracks layout can use, and what
+		// follows it stays.
+		for (text, len) in [
+			("repeat(9999, 1px)", 9_999),
+			("repeat(10001, 1px)", 10_000),
+			("repeat(2147483647, 1px)", 10_000),
+			("5px repeat(2147483647, 1px 2px)", 10_000),
+			("repeat(2147483647, 1px) repeat(2147483647, 2px)", 10_000),
+			("repeat(2147483647, 1px) 2px", 10_001),
+			("repeat(2147483647, 1px) repeat(auto-fill, 2px)", 10_001),
+		] {
+			let Ok(Value::GridTracks(list)) = parse_value(Property::GridTemplateRows, text) else {
+				panic!("{text}");
+			};
+			assert_eq!(list.tracks.len(), len, "{text}");
+		}
 		for bad in [
 			"repeat(auto-fill, 1fr)",
 			"auto repeat(auto-fill, 10px)",
 			"repeat(auto-fill, 10px) repeat(auto-fit, 10px)",
 			"repeat(auto-fill, fit-content(10px))",
 			"repeat(2, auto) repeat(auto-fill, 10px)",
+			"repeat(10000, 1px) repeat(1, auto) repeat(auto-fill, 1px)",
 			"repeat(auto-fill)",
 			"repeat(auto, 10px)",
 		] {

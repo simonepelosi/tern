@@ -121,15 +121,63 @@
 		background: var(--fill-2);
 	}
 }
-/* stretched across a row (a stacked settings row, a dialog's tabs): the spare width shared out, labels never crowded */
-.pf-row.stack .pf-seg,
+/* a settings row's group (.pf-seg) takes more lines where its segments do not fit on one, each line sharing out the
+   whole width. `--seg-h`: a line's height. Lines overlap by the hairline between them, so a plate meets it as it meets
+   the outline */
+.pf-seg.mode-seg {
+	--seg-h: var(--ctl-h);
+	display: flex;
+	flex-wrap: wrap;
+	height: auto;
+	max-width: 100%;
+	padding-top: 1px;
+	/* the hairlines between lines; the image ends short of the outline's bottom edge, which closes the last line */
+	/* controls-lint: allow the gradient is those hairlines */
+	background: repeating-linear-gradient(
+			transparent 0 calc(var(--seg-h) - 2px),
+			var(--l2) 0 calc(var(--seg-h) - 1px)
+		)
+		0 1px / 100% calc(100% - 4px) no-repeat;
+	> button {
+		flex: 1 0 0;
+		max-width: 100%;
+		height: var(--seg-h);
+		min-height: 0;
+		margin-top: -1px;
+	}
+	/* a label wider than the whole row ends in an ellipsis (`clip` keeps its width as the segment's minimum) */
+	> button:not(:has(> .ico)) {
+		display: block;
+		overflow: clip;
+		text-overflow: ellipsis;
+	}
+	/* no selector knows a line's first segment, so each draws the hairline after it, which the track clips at a line's
+	   end. The first one's shows its focus ring instead, the next segment's hairline over it */
+	> button:not(:first-of-type:focus-visible) {
+		/* controls-lint: allow the hairline after the segment */
+		box-shadow: 1px 0 0 var(--l2);
+	}
+	> button:first-of-type:focus-visible + button {
+		/* controls-lint: allow the hairlines before and after the segment */
+		box-shadow:
+			inset 1px 0 0 var(--l2),
+			1px 0 0 var(--l2);
+	}
+}
+/* stretched across a row (a dialog's tabs): the spare width shared out, labels never crowded */
 .mdl .seg.mode-seg {
 	grid-auto-columns: minmax(max-content, 1fr);
 }
 /* a small segmented control (Segmented::small): the dense tier */
+.seg.mode-seg.sm {
+	height: var(--ctl-h-sm);
+}
+.pf-seg.mode-seg.sm {
+	--seg-h: var(--ctl-h-sm);
+	height: auto;
+}
 .seg.mode-seg.sm,
 .pf-seg.sm {
-	height: var(--ctl-h-sm);
 	border-radius: var(--ctl-r-sm);
 	button {
 		padding: 0 9px;

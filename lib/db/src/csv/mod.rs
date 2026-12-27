@@ -228,7 +228,14 @@ impl Record {
 	/// refused it.
 	fn emit(&mut self, on_row: &mut impl FnMut(usize, &Row<'_>) -> bool) -> bool {
 		let blank = !self.touched;
-		let ok = if let Ok(text) = std::str::from_utf8(&self.bytes) {
+		// Bytes invalid in their own fields may make a character together.
+		let whole = std::str::from_utf8(&self.bytes).ok().filter(|text| {
+			self
+				.spans
+				.iter()
+				.all(|span| text.is_char_boundary(span.start) && text.is_char_boundary(span.end))
+		});
+		let ok = if let Some(text) = whole {
 			on_row(self.rows, &Row { text, spans: &self.spans, blank })
 		} else {
 			// Invalid UTF-8 (input not decoded): repair each field.
@@ -508,6 +515,18 @@ mod tests {
 
 	fn opts(separator: Option<char>, quote: Option<char>, trim: bool) -> ParseOptions {
 		ParseOptions { separator, quote, trim }
+	}
+
+	#[test]
+	fn a_character_split_between_fields_is_repaired_in_each() {
+		let mut rows = Vec::new();
+		let input: &[u8] = b"\xc3,\xa9\n\xc3\xa9,\xe4\xb8, \xad\n";
+		let outcome = parse(input, &opts(Some(','), None, true), None, &mut |_| true, |_, row| {
+			rows.push(row.to_vec());
+			true
+		});
+		assert_eq!(outcome.unwrap(), Outcome::Success);
+		assert_eq!(rows, [vec!["\u{fffd}", "\u{fffd}"], vec!["é", "\u{fffd}", "\u{fffd}"]]);
 	}
 
 	#[test]

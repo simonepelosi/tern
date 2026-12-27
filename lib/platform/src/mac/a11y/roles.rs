@@ -6,7 +6,11 @@ pub(super) fn scroll(n: &Node) -> bool {
 }
 pub(super) fn role(n: &Node) -> &'static NSString {
 	match n.role() {
-		Role::Window | Role::Dialog | Role::AlertDialog => ns_string!("AXWindow"),
+		// AppKit's `NSWindow` is the window; the tree's root is its content,
+		// not a second `AXWindow` that would stop a window manager resolving
+		// the element under the pointer.
+		Role::Window => ns_string!("AXGroup"),
+		Role::Dialog | Role::AlertDialog => ns_string!("AXWindow"),
 		Role::Button if n.toggled().is_none() => ns_string!("AXButton"),
 		Role::Button | Role::CheckBox | Role::Switch => ns_string!("AXCheckBox"),
 		Role::Tab | Role::RadioButton => ns_string!("AXRadioButton"),

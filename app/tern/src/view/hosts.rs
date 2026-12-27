@@ -1321,7 +1321,10 @@ fn wire_dialog(doc: &mut Document, owner: NodeId) {
 		super::defer(doc, move |app| match action {
 			DialogAction::Scan => scan_code(app),
 			DialogAction::Cancel => cancel_dialog(app),
-			DialogAction::Retry => submit(app),
+			DialogAction::Retry => {
+				commit_fields(app);
+				submit(app);
+			},
 			DialogAction::Primary => press_primary(app),
 			DialogAction::Trust => trust(app),
 			DialogAction::Copy => copy_print(app),
@@ -1335,6 +1338,7 @@ fn wire_dialog(doc: &mut Document, owner: NodeId) {
 }
 
 fn pick_suggestion(app: &mut Tern, address: String, ssh: bool) {
+	commit_fields(app);
 	let host = app.hosts.dialog.host;
 	app.ui.set_input_value(host, &address);
 	app.hosts.dialog.ssh_pick = ssh.then_some(address);
@@ -1444,6 +1448,9 @@ fn mount_fields(app: &mut Tern, parent: NodeId) {
 		.render(ui, user_row)
 		.input;
 	ui.add_class(user, "tn-hd-user");
+	for field in [host.input, user] {
+		ui.set_attr(field, "data-commit-on-blur", true);
+	}
 	#[cfg(not(hosts))]
 	{
 		match crate::device::key(&stencil_secrets::secrets()) {
@@ -1543,6 +1550,20 @@ pub fn fingerprint_blocks(fingerprint: &str) -> Vec<&str> {
 /// Opens Add remote host with `address` filled in (and, in a window, looks
 /// for peers on the tailnet and hosts in `~/.ssh/config`).
 pub fn open_dialog(app: &mut Tern, address: &str) {
+	if dialog_open(app)
+		&& address.is_empty()
+		&& app.hosts.dialog.pending.is_none()
+		&& !setting_up(app)
+	{
+		// Already adding a host: keep the draft the user is editing and
+		// put focus back in it instead of clearing both fields.
+		palette::close(app);
+		close_popover(app);
+		let host = app.hosts.dialog.host;
+		app.ui.focus(host);
+		sync_dialog(app);
+		return;
+	}
 	open_titled(app, address, &tr!("stage.hosts.add_host"));
 }
 
@@ -1901,6 +1922,17 @@ fn address(app: &Tern) -> String {
 	}
 }
 
+/// Commits compositions the keyboard still shows in the dialog's fields, so
+/// an action that reads them sees the typed text (and a blurring field never
+/// loses it).
+fn commit_fields(app: &mut Tern) {
+	let host = app.hosts.dialog.host;
+	app.ui.commit_composition(host);
+	if let Some(user) = user_input(&app.ui, app.hosts.dialog.card) {
+		app.ui.commit_composition(user);
+	}
+}
+
 /// Connect: adds the host (or retries the one waiting).
 fn submit(app: &mut Tern) {
 	app.hosts.dialog.error = None;
@@ -1943,6 +1975,7 @@ fn primary(app: &Tern) -> Primary {
 
 /// The primary button (↵ from a field): connects, or sets up over SSH.
 fn press_primary(app: &mut Tern) {
+	commit_fields(app);
 	match primary(app) {
 		Primary::Connect => submit(app),
 		Primary::SetUp | Primary::SetUpInstead => {
@@ -2493,6 +2526,144 @@ mod tests {
 			.collect();
 		assert_eq!(rows, [(18, 3, true), (20, 1, false)]);
 		assert!(others.iter().all(|o| o.name == "me@laptop"));
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn phone_add_host_keeps_typed_entries_through_discovery_and_error() {
+		use std::path::PathBuf;
+
+		use stencil_ui::InputEvent;
+
+		use crate::{session::Session, settings::Settings};
+
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		crate::view::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("phone client");
+		app.render();
+		open_dialog(&mut app, "");
+		app.render();
+		let host = app.hosts.dialog.host;
+		let user = user_input(&app.ui, app.hosts.dialog.card).expect("user field");
+		app.ui.focus(host);
+		app.ui.handle_input(InputEvent::Text("10.0.0.4".into()));
+		app.ui.dispatch_pending();
+		app.drain_deferred();
+		app.ui.focus(user);
+		app.ui.handle_input(InputEvent::Text("me".into()));
+		app.ui.dispatch_pending();
+		app.drain_deferred();
+		assert_eq!(app.ui.input_value(host), "10.0.0.4");
+		assert_eq!(app.ui.input_value(user), "me");
+
+		set_ssh_hosts(&mut app, vec!["spark".into()]);
+		set_peers(&mut app, vec![Peer {
+			name:    "devbox".into(),
+			address: "10.0.0.5:8376".into(),
+			detail:  "tailnet".into(),
+		}]);
+		app.render();
+		open_dialog(&mut app, "");
+		app.render();
+		assert_eq!(app.ui.input_value(host), "10.0.0.4", "discovery and reopening kept the address");
+		assert_eq!(app.ui.input_value(user), "me", "discovery and reopening kept the username");
+
+		app.ui.set_input_value(host, "10.0.0.4:notaport");
+		press_primary(&mut app);
+		app.ui.dispatch_pending();
+		app.drain_deferred();
+		app.render();
+		assert!(app.hosts.dialog.error.is_some(), "the invalid port reports an error");
+		assert_eq!(app.ui.input_value(host), "10.0.0.4:notaport", "the error kept the address");
+		assert_eq!(app.ui.input_value(user), "me", "the error kept the username");
+		assert_eq!(app.hosts.dialog.pending, None);
+		assert!(
+			!app
+				.session
+				.hosts()
+				.iter()
+				.any(|h| h.address().contains("10.0.0.4")),
+			"nothing was added"
+		);
+
+		#[cfg(desktop)]
+		{
+			stage_setup(&mut app, "spark");
+			open_dialog(&mut app, "");
+			assert!(!setting_up(&app), "Add host returns from setup to the address form");
+		}
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn phone_add_host_keeps_typed_and_composing_fields() {
+		use std::path::PathBuf;
+
+		use stencil_ui::InputEvent;
+
+		use crate::{session::Session, settings::Settings};
+
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		crate::view::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("phone client");
+		app.render();
+		open_dialog(&mut app, "");
+		app.render();
+		let host = app.hosts.dialog.host;
+		let user = user_input(&app.ui, app.hosts.dialog.card).expect("user field");
+
+		// The Android keyboard holds an address as composing text until the
+		// field commits it; switching to the username commits it into the draft.
+		app.ui.focus(host);
+		app.ui
+			.handle_input(InputEvent::Preedit { text: "10.0.0.4:notaport".into(), cursor: None });
+		assert_eq!(app.ui.input_value(host), "", "composing, not committed yet");
+		app.ui.focus(user);
+		assert_eq!(app.ui.input_value(host), "10.0.0.4:notaport", "focus left the host field");
+		assert!(app.ui.node(host).input().preedit().is_none());
+
+		// A username still composing survives discovery and a redraw.
+		app.ui
+			.handle_input(InputEvent::Preedit { text: "me".into(), cursor: None });
+		set_ssh_hosts(&mut app, vec!["spark".into()]);
+		set_peers(&mut app, vec![Peer {
+			name:    "devbox".into(),
+			address: "10.0.0.5:8376".into(),
+			detail:  "tailnet".into(),
+		}]);
+		app.ui.dispatch_pending();
+		app.drain_deferred();
+		app.render();
+		assert_eq!(app.ui.input_value(host), "10.0.0.4:notaport");
+		assert_eq!(
+			app.ui.node(user).input().preedit().map(|p| p.text.as_str()),
+			Some("me"),
+			"the username composition stays in the field"
+		);
+
+		// Connect commits the composing username before validating; the error
+		// keeps both entries instead of clearing them.
+		press_primary(&mut app);
+		app.ui.dispatch_pending();
+		app.drain_deferred();
+		app.render();
+		assert_eq!(app.ui.input_value(host), "10.0.0.4:notaport");
+		assert_eq!(app.ui.input_value(user), "me");
+		assert!(app.ui.node(user).input().preedit().is_none());
+		assert!(app.hosts.dialog.error.is_some(), "the invalid port reports an error");
+		assert_eq!(app.hosts.dialog.pending, None);
+		assert!(
+			!app
+				.session
+				.hosts()
+				.iter()
+				.any(|h| h.address().contains("10.0.0.4")),
+			"nothing was added"
+		);
 	}
 
 	#[cfg(native)]

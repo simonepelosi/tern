@@ -123,9 +123,6 @@ impl Daemon {
 				return error;
 			},
 		};
-		// The successor saves the state file from now on; the store starts
-		// its writer again with its next save, should the handover fail.
-		self.saves.store.close();
 		let exe = Path::new(exe);
 		let passed = start(exe, &self.socket)
 			.map_err(|error| {

@@ -10870,6 +10870,61 @@ fn a_picker_row_follows_its_item_and_redraws_only_when_its_item_changes() {
 }
 
 #[test]
+fn two_taps_on_a_phone_picker_row_dont_activate_it_three_times() {
+	let mut pane = Pane::new();
+	pane.phone = true;
+	open_picker(
+		&mut pane,
+		json!({
+			"title": "Snippets", "items": [{"id":"a","label":"Alpha"}, {"id":"b","label":"Beta"}],
+			"selected": "a"
+		}),
+	);
+	pane.pass(600.0);
+	pane.events();
+	let row = all(&pane, "#pk-b")[0];
+	let at = pane.middle(row);
+	for clicks in 1..=2 {
+		pane.app.ui.handle_input(InputEvent::PointerDown {
+			x: at.x,
+			y: at.y,
+			button: PointerButton::Primary,
+			clicks,
+			pointer: crate::support::FINGER,
+			mods: Modifiers::default(),
+		});
+		pane.lift(at);
+		pane.sync();
+		assert_eq!(pane.events(), [
+			json!({"ev":"select", "sf":"s1", "id":"pk", "item":"b"}),
+			json!({"ev":"activate", "sf":"s1", "id":"pk", "item":"b"}),
+		]);
+	}
+}
+
+#[test]
+fn picker_tree_bounds_indent_guides() {
+	let mut pane = Pane::new();
+	pane.frame(json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
+	["add", "pk", "layer", null, {"id": "pk", "k": "picker", "p": {
+		"layout": "tree", "items": [{"id": "a", "label": "Alpha", "depth": 0}],
+	}}]]));
+	pane.sync();
+	assert_eq!(only_text(&pane, "#pk-a .pk-label"), "Alpha");
+	assert!(all(&pane, "#pk-a .pk-g").is_empty());
+
+	// Check the first excess depth before u32::MAX so an uncapped renderer
+	// fails the assertion without attempting a huge allocation.
+	for (depth, guides) in [(2, 2), (32, 32), (33, 32), (u32::MAX, 32), (1, 1)] {
+		pane.frame(json!([["set", "pk", {
+			"items": [{"id": "a", "label": "Alpha", "depth": depth}],
+		}]]));
+		pane.sync();
+		assert_eq!(all(&pane, "#pk-a .pk-g").len(), guides, "depth {depth}");
+	}
+}
+
+#[test]
 fn a_select_only_phone_picker_commits_by_action_but_desktop_still_activates() {
 	let mut pane = Pane::new();
 	pane.phone = true;
@@ -12700,6 +12755,44 @@ fn a_tabs_strip_selects_through_the_kit_tablist_and_keeps_its_label_spans() {
 	assert_eq!(all(&pane, ".sf-tab"), tabs, "the tabs keep their elements");
 	assert!(pane.app.ui.has_class(tabs[1], "on"));
 	assert_eq!(all(&pane, ".sf-t-muted").len(), 1, "the label spans stay drawn");
+}
+
+/// Re-patching a `tabs` strip must not restore the kit's plain fallback text
+/// into a `label_slot` whose rich spans are unchanged.
+#[test]
+fn tabs_strip_with_multispan_labels_does_not_duplicate_on_repatch() {
+	let mut pane = Pane::new();
+	let items = |count: &str| {
+		json!([
+			{"id": "changing", "label": [{"t": "Count "}, {"t": count, "s": "muted"}]},
+			{"id": "static", "label": [{"t": "Static "}, {"t": "0", "s": "muted"}]},
+			{"id": "styled", "label": [{"t": "Styled", "s": "muted"}]},
+			{"id": "single", "label": [{"t": "Single"}]},
+			{"id": "plain", "label": "Plain"},
+		])
+	};
+	let texts = |pane: &Pane| -> Vec<String> {
+		all(pane, ".sf-tab")
+			.into_iter()
+			.map(|tab| pane.app.ui.text_content(tab))
+			.collect()
+	};
+
+	pane.main(&[json!({"id": "t", "k": "tabs", "p": {
+		"active": "changing",
+		"items": items("1"),
+	}})]);
+	assert_eq!(texts(&pane), ["Count 1", "Static 0", "Styled", "Single", "Plain"]);
+
+	// A second patch with unchanged items must not double any tab's label.
+	pane.frame(json!([["set", "t", {"active": "changing", "items": items("1")}]]));
+	pane.sync();
+	assert_eq!(texts(&pane), ["Count 1", "Static 0", "Styled", "Single", "Plain"]);
+
+	// Updating one multi-span tab leaves the other tabs rendered once.
+	pane.frame(json!([["set", "t", {"active": "static", "items": items("2")}]]));
+	pane.sync();
+	assert_eq!(texts(&pane), ["Count 2", "Static 0", "Styled", "Single", "Plain"]);
 }
 
 /// The jobs sheet with more tabs than its strip fits, `active` selected.
@@ -17327,6 +17420,266 @@ fn ran(id: &str, intent: &str, status: &str) -> Value {
 	let mut call = bash(id, intent, status);
 	call["c"] = json!([{"id": format!("{id}.output"), "k": "ansi", "p": {"text": "ok"}}]);
 	call
+}
+
+/// An omp read call with the intent "Look". `props` override the defaults
+/// (`null` removes one); `body` gives it output to unfold.
+fn read_call(props: &Value, body: bool) -> Value {
+	let mut p = json!({"role": "omp.tool.read", "name": "read", "title": "Read",
+		"intent": "Look", "status": "done", "targetKind": "path"});
+	for (key, value) in props.as_object().expect("props") {
+		if value.is_null() {
+			p.as_object_mut().expect("props").remove(key);
+		} else {
+			p[key] = value.clone();
+		}
+	}
+	let mut call = json!({"id": "t0", "k": "tool", "p": p});
+	if body {
+		call["c"] = json!([{"id": "t0.output", "k": "ansi", "p": {"text": "ok"}}]);
+	}
+	call
+}
+
+/// A pane with a finished run: the [`read_call`] and a bash call, each folded
+/// to its line.
+fn folded_read(props: &Value, body: bool) -> Pane {
+	let mut pane = Pane::new();
+	pane.work = true;
+	pane.main(&[
+		json!({"id": "q", "k": "md", "p": {"text": "Why is it so?"}}),
+		read_call(props, body),
+		bash("t1", "Test it", "done"),
+		answer("a"),
+	]);
+	pane.pass(FOLDED_MS);
+	pane.view.take();
+	pane
+}
+
+/// The element holding the target's text on the line of step `text`.
+fn line_target(pane: &Pane, text: &str) -> NodeId {
+	let row = pane.child(work_line(pane, text), "sf-work-row");
+	let cmd = pane.child(row, "sf-work-cmd");
+	pane
+		.app
+		.ui
+		.children(cmd)
+		.first()
+		.copied()
+		.expect("missing inner command span")
+}
+
+/// Hovers `el` near its left edge, then clicks there holding `mods`.
+fn hover_and_click(pane: &mut Pane, el: NodeId, mods: Modifiers) {
+	let r = pane.app.ui.rect(el).raw();
+	pane.move_to(Vec2::new(r.x + 4.0, r.center().y));
+	pane.app.ui.update(pane.now);
+	pane.click_with(el, mods);
+	pane.sync();
+}
+
+/// Takes the queued outputs and returns the files they ask the host to open.
+fn take_opened(pane: &mut Pane) -> Vec<(String, Modifiers)> {
+	pane
+		.view
+		.take()
+		.into_iter()
+		.filter_map(|out| match out {
+			Output::Open { target, mods } => Some((target, mods)),
+			_ => None,
+		})
+		.collect()
+}
+
+#[test]
+fn clicking_the_path_of_a_failed_read_without_a_body_opens_the_file() {
+	let props = json!({"status": "error", "target": "work/shot.png",
+		"note": "Vision model returned no text output."});
+	let mut pane = folded_read(&props, false);
+	let line = work_line(&pane, "Look");
+	assert_eq!(attr_of(&pane, line, "role"), None, "the line itself is no button");
+	let path = line_target(&pane, "Look");
+	assert_eq!(pane.app.ui.text_content(path), "work/shot.png");
+	let mods = Modifiers { primary: true, ..Modifiers::default() };
+	for mods in [Modifiers::default(), mods] {
+		hover_and_click(&mut pane, path, mods);
+		assert_eq!(take_opened(&mut pane), [("work/shot.png".to_owned(), mods)]);
+	}
+	let text = pane.child(pane.child(line, "sf-work-row"), "sf-work-text");
+	hover_and_click(&mut pane, text, Modifiers::default());
+	assert_eq!(take_opened(&mut pane), []);
+	assert!(folds(&pane, "t0"));
+}
+
+#[test]
+fn clicking_the_path_opens_the_file_and_the_rest_of_the_line_toggles_the_step() {
+	let mut pane = folded_read(&json!({"target": "src/a.rs"}), true);
+	let path = line_target(&pane, "Look");
+	hover_and_click(&mut pane, path, Modifiers::default());
+	assert_eq!(take_opened(&mut pane), [("src/a.rs".to_owned(), Modifiers::default())]);
+	assert!(folds(&pane, "t0"), "clicking the path leaves the step folded");
+	// The empty space right of the path belongs to the line.
+	let line = work_line(&pane, "Look");
+	let row = pane.child(line, "sf-work-row");
+	let end = pane.app.ui.rect(path).raw().max().x;
+	let beside = Vec2::new(end + 20.0, pane.middle(row).y);
+	pane.move_to(beside);
+	pane.app.ui.update(pane.now);
+	pane.press(beside, 1);
+	pane.release(beside);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert!(!folds(&pane, "t0"));
+	let text = pane.child(row, "sf-work-text");
+	hover_and_click(&mut pane, text, Modifiers::default());
+	pane.pass(FOLDED_MS);
+	assert!(folds(&pane, "t0"));
+	assert_eq!(take_opened(&mut pane), []);
+}
+
+#[test]
+fn the_path_on_a_folded_line_opens_the_same_file_as_its_card() {
+	for (props, file) in [
+		(json!({"target": "shot.png?q=Describe a/b, at 10:30"}), "shot.png"),
+		(json!({"target": "src/a.rs:3-9?q=why"}), "src/a.rs#L3-L9"),
+		(json!({"target": "src/a.rs:3-9"}), "src/a.rs#L3-L9"),
+		(json!({"target": "src/a.rs", "meta": [":12"]}), "src/a.rs#L12"),
+		(json!({"target": "a.rs:7", "href": "file:///w/a.rs"}), "file:///w/a.rs#L7"),
+		(json!({"target": "a?q=b.txt", "name": "write"}), "a?q=b.txt"),
+		// Without a `name`, the role names the tool; with both, `name` wins.
+		(json!({"target": "shot.png?q=why", "name": null}), "shot.png"),
+		(json!({"target": "a?q=b.txt", "name": null, "role": "omp.tool.write"}), "a?q=b.txt"),
+		(json!({"target": "a.txt?q=why", "role": "omp.tool.write"}), "a.txt"),
+	] {
+		// The card, before its run folds.
+		let mut pane = Pane::new();
+		pane.main(&[read_call(&props, false)]);
+		let head = pane.child(pane.el("t0").expect("drawn"), "sf-tool-head");
+		let target = pane.child(pane.child(head, "sf-tool-line"), "sf-tool-target");
+		pane.click(target);
+		assert_eq!(
+			take_opened(&mut pane),
+			[(file.to_owned(), Modifiers::default())],
+			"card: {props}"
+		);
+
+		let mut pane = folded_read(&props, false);
+		let path = line_target(&pane, "Look");
+		assert_eq!(pane.app.ui.text_content(path), props["target"].as_str().expect("target"));
+		hover_and_click(&mut pane, path, Modifiers::default());
+		assert_eq!(
+			take_opened(&mut pane),
+			[(file.to_owned(), Modifiers::default())],
+			"line: {props}"
+		);
+	}
+}
+
+#[test]
+fn a_folded_line_without_a_path_target_has_no_link() {
+	for props in [
+		json!({"target": "fn main", "targetKind": "query"}),
+		json!({"target": "3 files", "targetKind": "text"}),
+		json!({"target": "make all", "targetKind": "command"}),
+		json!({"target": "src/a.rs", "command": "cat src/a.rs"}),
+	] {
+		let mut pane = folded_read(&props, true);
+		let target = line_target(&pane, "Look");
+		assert_eq!(attr_of(&pane, target, "role"), None, "{props}");
+		assert_eq!(attr_of(&pane, target, "tabindex"), None, "{props}");
+		hover_and_click(&mut pane, target, Modifiers::default());
+		pane.pass(FOLDED_MS);
+		assert_eq!(take_opened(&mut pane), [], "{props}");
+		assert!(!folds(&pane, "t0"), "{props}");
+	}
+}
+
+#[test]
+fn a_blank_path_target_is_no_link_on_the_line_or_the_card() {
+	let is_link = |pane: &Pane, el| {
+		attr_of(pane, el, "role").is_some() || attr_of(pane, el, "tabindex").is_some()
+	};
+	for target in ["", "  "] {
+		let props = json!({"target": target, "href": "file:///w/a.rs"});
+		let mut pane = Pane::new();
+		pane.main(&[read_call(&props, false)]);
+		let card = with_class(&pane, "sf-tool-target")
+			.into_iter()
+			.any(|el| is_link(&pane, el));
+
+		let pane = folded_read(&props, false);
+		let line = is_link(&pane, line_target(&pane, "Look"));
+		assert_eq!((card, line), (false, false), "(card, line) for {target:?}");
+	}
+}
+
+#[test]
+fn enter_and_space_on_the_path_open_the_file_without_toggling_the_step() {
+	let mut pane = folded_read(&json!({"target": "src/a.rs"}), true);
+	let path = line_target(&pane, "Look");
+	assert_eq!(attr_of(&pane, path, "role").as_deref(), Some("button"));
+	let shown = |pane: &mut Pane| {
+		pane.pass(FOLDED_MS);
+		let cmd = pane.app.ui.parent(path).expect("in the line");
+		let style = pane.app.ui.node(cmd).style();
+		style.computed.number(Property::Opacity) != Some(0.0)
+	};
+	assert!(!shown(&mut pane), "hidden beside the intent");
+	let line = work_line(&pane, "Look");
+	pane.app.ui.focus(line);
+	pane.key(stencil_ui::Key::Tab);
+	assert_eq!(pane.app.ui.focused(), Some(path), "Tab goes from the line to its path");
+	assert!(shown(&mut pane), "visible once focused");
+	assert_eq!(pane.app.ui.accessibility_tree(None).focus, stencil_ui::a11y::node_id(path));
+	for key in [stencil_ui::Key::Enter, stencil_ui::Key::Space] {
+		pane.key(key);
+		pane.sync();
+		assert_eq!(take_opened(&mut pane), [("src/a.rs".to_owned(), Modifiers::default())]);
+		assert!(folds(&pane, "t0"));
+	}
+	let line = work_line(&pane, "Look");
+	pane.app.ui.focus(line);
+	pane.key(stencil_ui::Key::Enter);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(take_opened(&mut pane), []);
+	assert!(!folds(&pane, "t0"), "Enter on the line unfolds the step");
+}
+
+#[test]
+fn tapping_where_the_path_is_hidden_toggles_the_step() {
+	// Touch has no hover, so a line that shows its intent keeps the path hidden.
+	let mut pane = folded_read(&json!({"target": "src/a.rs"}), true);
+	let at = pane.middle(line_target(&pane, "Look"));
+	pane.tap_at(at);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(take_opened(&mut pane), []);
+	assert!(!folds(&pane, "t0"));
+}
+
+#[test]
+fn tapping_an_always_visible_path_opens_the_file_and_tapping_the_title_toggles_the_step() {
+	// Without an intent the path is always shown (`.sf-work-line.bare`), so a
+	// tap on it opens the file without unfolding; tapping the title unfolds the
+	// step.
+	let mut pane = folded_read(&json!({"intent": null, "target": "src/a.rs"}), true);
+	let line = work_line(&pane, "Read");
+	let at = pane.middle(line_target(&pane, "Read"));
+	pane.tap_at(at);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(take_opened(&mut pane), [("src/a.rs".to_owned(), Modifiers::default())]);
+	assert!(folds(&pane, "t0"));
+
+	let title = pane.child(pane.child(line, "sf-work-row"), "sf-work-text");
+	let at = pane.middle(title);
+	pane.tap_at(at);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(take_opened(&mut pane), []);
+	assert!(!folds(&pane, "t0"));
 }
 
 /// omp's thought `id` in `role` (`omp.thinking`, or `omp.thinking.live`

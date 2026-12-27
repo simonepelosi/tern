@@ -4,15 +4,17 @@
 use windows::{
 	Win32::{
 		Devices::Display::{
-			DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-			DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+			DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+			DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_MODE_INFO,
+			DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
 			DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
 			QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 		},
 		Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
 		Graphics::{
 			Dxgi::{
-				DXGI_ERROR_NOT_FOUND, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput,
+				Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_ERROR_NOT_FOUND,
+				DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput6,
 			},
 			Gdi::{GetMonitorInfoW, MONITORINFO},
 		},
@@ -24,7 +26,7 @@ use windows::{
 			WindowsAndMessaging::MONITORINFOF_PRIMARY,
 		},
 	},
-	core::Result,
+	core::{Interface, Result},
 };
 
 use super::pure::Area;
@@ -51,6 +53,29 @@ impl Output {
 	pub const fn area(&self) -> Area {
 		let r = self.desc.DesktopCoordinates;
 		Area { left: r.left, top: r.top, width: r.right - r.left, height: r.bottom - r.top }
+	}
+
+	/// The scRGB value it shows SDR white as.
+	///
+	/// On an HDR display that follows the SDR content brightness set in
+	/// Windows (scRGB 1 is 80 nits); elsewhere, automatic color management
+	/// included, it is 1.
+	pub fn sdr_white(&self) -> f32 {
+		let hdr = self
+			.dxgi
+			.cast::<IDXGIOutput6>()
+			// SAFETY: plain COM call on a live output.
+			.and_then(|output| unsafe { output.GetDesc1() })
+			.is_ok_and(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+		if !hdr {
+			return 1.0;
+		}
+		let id = self.id();
+		active_paths()
+			.iter()
+			.filter(|path| source_name(path).is_some_and(|name| name == id))
+			.find_map(sdr_white_level)
+			.unwrap_or(1.0)
 	}
 
 	/// Whether it is the main display.
@@ -153,13 +178,11 @@ pub fn displays(factory: &IDXGIFactory1) -> Result<Vec<Display>> {
 	Ok(displays)
 }
 
-/// The monitors' friendly names (from their EDID) by the GDI device name
-/// of the source showing them; empty when the display configuration cannot
-/// be read. A source mirrored to several monitors takes the first named.
-fn friendly_names() -> Vec<(String, String)> {
+/// The active paths from a source (a piece of the desktop) to a monitor;
+/// empty when the display configuration cannot be read.
+fn active_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
 	let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
 	let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
-	let mut read = false;
 	// The configuration can change between sizing and reading: try again.
 	for _ in 0..3 {
 		let (mut path_count, mut mode_count) = (0, 0);
@@ -186,38 +209,59 @@ fn friendly_names() -> Vec<(String, String)> {
 		};
 		if result == ERROR_SUCCESS {
 			paths.truncate(path_count as usize);
-			read = true;
-			break;
+			return paths;
 		}
 		if result != ERROR_INSUFFICIENT_BUFFER {
-			return Vec::new();
+			break;
 		}
 	}
-	if !read {
-		return Vec::new();
-	}
+	Vec::new()
+}
+
+/// The GDI device name of `path`'s source ([`Output::id`]).
+fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+	let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+	source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+	source.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+	source.header.adapterId = path.sourceInfo.adapterId;
+	source.header.id = path.sourceInfo.id;
+	// SAFETY: the header starts the packet whose type and full size it
+	// states, as the call requires; it fills the rest of that packet.
+	let ok = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == 0;
+	ok.then(|| wide(&source.viewGdiDeviceName))
+}
+
+/// The scRGB value `path`'s monitor shows SDR white as.
+fn sdr_white_level(path: &DISPLAYCONFIG_PATH_INFO) -> Option<f32> {
+	let mut level = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+	level.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+	level.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+	level.header.adapterId = path.targetInfo.adapterId;
+	level.header.id = path.targetInfo.id;
+	// SAFETY: as in `source_name`.
+	let ok = unsafe { DisplayConfigGetDeviceInfo(&mut level.header) } == 0;
+	// Thousandths of 80 nits.
+	(ok && level.SDRWhiteLevel > 0).then_some(level.SDRWhiteLevel as f32 / 1000.0)
+}
+
+/// The monitors' friendly names (from their EDID) by the GDI device name
+/// of the source showing them; empty when the display configuration cannot
+/// be read. A source mirrored to several monitors takes the first named.
+fn friendly_names() -> Vec<(String, String)> {
 	let mut names: Vec<(String, String)> = Vec::new();
-	for path in &paths {
-		let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-		source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-		source.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
-		source.header.adapterId = path.sourceInfo.adapterId;
-		source.header.id = path.sourceInfo.id;
+	for path in &active_paths() {
+		let Some(gdi) = source_name(path) else {
+			continue;
+		};
 		let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
 		target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
 		target.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
 		target.header.adapterId = path.targetInfo.adapterId;
 		target.header.id = path.targetInfo.id;
-		// SAFETY: each header starts the packet whose type and full size it
-		// states, as the call requires; it fills the rest of that packet.
-		let ok = unsafe {
-			DisplayConfigGetDeviceInfo(&mut source.header) == 0
-				&& DisplayConfigGetDeviceInfo(&mut target.header) == 0
-		};
-		if !ok {
+		// SAFETY: as in `source_name`.
+		if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0 {
 			continue;
 		}
-		let gdi = wide(&source.viewGdiDeviceName);
 		let name = wide(&target.monitorFriendlyDeviceName);
 		if !name.is_empty() && !names.iter().any(|(g, _)| *g == gdi) {
 			names.push((gdi, name));

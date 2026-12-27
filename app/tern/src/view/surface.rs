@@ -126,7 +126,9 @@ struct Mounted {
 	/// Hidden while a screen surface stands in for it
 	/// ([`stencil_term::Surfaces::stand_in`]), its DOM kept for its return.
 	under:     bool,
-	/// The last frame drawn (and acknowledged).
+	/// The last frame drawn. The program may count from 1 again (an adopted
+	/// surface), so [`stencil_term::Surface::unacked`] says what to
+	/// acknowledge.
 	seq:       u64,
 	/// The last `reveal` request handled.
 	reveal:    u64,
@@ -192,6 +194,10 @@ pub struct Views {
 	notes_rev:     Option<u64>,
 	/// Whether the pane has the keys ([`Views::follow_keys`]).
 	keys:          Rc<Cell<Keys>>,
+	/// The pane drew in sight, its screen there yet or not ([`Views::enter`]),
+	/// and has not left since ([`Views::leave`]): a surface not mounted yet
+	/// came as the user watched.
+	in_sight:      bool,
 }
 
 /// Whether a pane has the keys ([`PaneCx::focused`]).
@@ -325,6 +331,10 @@ pub struct Cx {
 	stage_tick: Option<u64>,
 	session:    u64,
 	look:       Look,
+	/// The cell another grid measured, on the client that warms no pane up:
+	/// a chat first shown there estimates its blocks by it until its own grid
+	/// is laid out ([`cell`]).
+	cell:       Option<stencil_termview::Cell>,
 	/// The window's image cache (the notebooks'): the `md` images of a
 	/// pane's chats resolve through it, against the pane's directory
 	/// ([`tern_surface::Env::images`]).
@@ -389,6 +399,9 @@ impl Cx {
 			stage_tick:            app.stage.surface_tick().filter(|_| visible),
 			session:               app.session.version,
 			look:                  Look::of(app, visible),
+			cell:                  super::phone::client(app)
+				.then(|| super::stage::measured(app))
+				.flatten(),
 			images:                app.notebooks.images.clone(),
 			#[cfg(native)]
 			routes:                Routes::snapshot(&mut app.stage.routes, &app.session),
@@ -502,8 +515,8 @@ pub struct PaneCx<'a> {
 	/// folded composer's caption.
 	pub caption:  Caption<'a>,
 	/// The pane's directory for the composer bar
-	/// ([`tern_surface::Env::place`]), none when the window shows it
-	/// already (the widget bar's Directory widget, a pane header).
+	/// ([`tern_surface::Env::place`]), its folder chip the way to move the
+	/// session elsewhere.
 	pub place:    Option<&'a Place>,
 	/// Shell code blocks offer Run ([`tern_surface::Env::run_code`]):
 	/// the pane's program runs on this machine ([`runs::here`]).
@@ -940,11 +953,16 @@ fn activated_file(doc: &stencil_term::Document, event: &Value) -> Option<String>
 }
 
 /// The measured cell of `grid` and its face's advance
-/// ([`tern_surface::Env::advance`]), else the pty's whole-pixel cell of
+/// ([`tern_surface::Env::advance`]), else the `other` grid's ([`Cx::cell`]),
+/// else the pty's whole-pixel cell of
 /// `screen` as wide as the advance: `--sf-cw` widths must hold as many
 /// glyphs as they count.
-fn cell(grid: &Grid, screen: &stencil_term::Screen) -> (Size, f32) {
-	grid.cell().map_or_else(
+fn cell(
+	grid: &Grid,
+	screen: &stencil_term::Screen,
+	other: Option<stencil_termview::Cell>,
+) -> (Size, f32) {
+	grid.cell().or(other).map_or_else(
 		|| {
 			let c = screen.cell_size();
 			(Size::new(px(c.width), px(c.height)), px(c.width))
@@ -1133,7 +1151,7 @@ impl Views {
 			self.page = page.map(|key| Page { key, drawn: None, shown: false });
 		}
 		grid.set_cover(ui, self.cover());
-		let cell = cell(grid, screen);
+		let cell = cell(grid, screen, cx.cell);
 		self.follow_keys(ui, grid.root(), cx, pane);
 		let held = self.keys.get().hold_fold();
 		let mut environment = None;
@@ -1171,6 +1189,10 @@ impl Views {
 				// A transcript the pane first shows fills in over frames; a
 				// page fills unseen at once ([`Page`]).
 				view.pace(!cover);
+				// The touch client warms no pane up ([`super::stage`]).
+				if cx.look.touch_client {
+					view.open_cold(ui, surface, cover, self.in_sight);
+				}
 				// The pane's notes reach it at the next [`Views::sync_notes`].
 				self.notes_rev = None;
 				let mut m = Mounted {
@@ -1318,6 +1340,18 @@ impl Views {
 		changed
 	}
 
+	/// The pane drew with `cx`: in sight, what starts in it from now on
+	/// starts as the user watches.
+	pub(super) const fn enter(&mut self, cx: &Cx) {
+		self.in_sight |= cx.look.hidden.is_none();
+	}
+
+	/// The pane went out of sight: what starts in it until it shows again
+	/// started unseen.
+	pub(super) const fn leave(&mut self) {
+		self.in_sight = false;
+	}
+
 	/// Lets the grid go of the content's end where the user opened a fold
 	/// ([`View::hold_fold`]). A cover scrolls itself.
 	fn hold_folds(&self, ui: &mut Document, grid: &mut Grid) {
@@ -1349,7 +1383,7 @@ impl Views {
 	) -> bool {
 		let screen = term.screen();
 		let surfaces = screen.surfaces();
-		let cell = cell(grid, screen);
+		let cell = cell(grid, screen, cx.cell);
 		let held = self.keys.get().hold_fold();
 		let mut marked = false;
 		let mut environment = None;
@@ -1434,6 +1468,7 @@ impl Views {
 				continue;
 			};
 			let (open, seq, hibernated) = (surface.is_open(), surface.seq(), surface.is_hibernated());
+			let unacked = surface.unacked();
 			// A command block's program has exited (or never listened): its
 			// view's events go to the plugin whose lens shows it, if any.
 			let block = surface.mode() == SurfaceMode::Block;
@@ -1464,12 +1499,10 @@ impl Views {
 					asks.push(Ask::EndTyping { pane });
 				}
 			}
-			if seq > m.seq {
-				m.seq = seq;
-				if open {
-					let key = m.key;
-					term.respond(|s| s.surface_rendered(key, seq));
-				}
+			m.seq = seq;
+			if unacked {
+				let key = m.key;
+				term.respond(|s| s.surface_rendered(key, seq));
 			}
 			// The link to the program is lost: a click now acts on a frame it
 			// may no longer show (a confirmation it already withdrew), and it
@@ -2094,6 +2127,7 @@ impl Views {
 		self.told = None;
 		self.checkout_told = None;
 		self.stepping = false;
+		self.leave();
 		self.fit_pending = true;
 		grid.set_cover(ui, Cover::Off);
 		grid.set_floor(None);
@@ -2619,7 +2653,6 @@ impl Views {
 		pane: u64,
 		sizing: Sizing,
 		focused: bool,
-		places: bool,
 		run_code: bool,
 	) -> Option<Planned> {
 		let screen = term.screen();
@@ -2635,7 +2668,7 @@ impl Views {
 				ui.generation(),
 				ui.placement_epoch(),
 				cx.inputs(pane),
-				(sizing, focused, places, run_code),
+				(sizing, focused, run_code),
 				screen.version(),
 				screen.display_offset(),
 				(screen.alt_screen(), screen.paste_events(), cell.width, cell.height),
@@ -2653,7 +2686,8 @@ impl Views {
 				!m.held.is_empty()
 					|| (m.send.is_some() && !term.input_held())
 					|| surfaces.get(m.key).is_none_or(|s| {
-						m.seq < s.seq()
+						m.seq != s.seq()
+							|| s.unacked()
 							|| s.reveal().is_some_and(|r| r.serial > m.reveal)
 							|| !m.view.fit_settled(ui, s)
 							|| (s.is_open()
@@ -2856,7 +2890,7 @@ pub fn sync_copies(
 	cx: &Cx,
 ) -> bool {
 	let surfaces = term.screen().surfaces();
-	let cell = cell(grid, term.screen());
+	let cell = cell(grid, term.screen(), cx.cell);
 	let mut ready = true;
 	for m in &mut views.mounted {
 		let Some(surface) = surfaces.get(m.key).filter(|_| !m.under) else {
@@ -3286,6 +3320,9 @@ pub(super) fn tray_key(doc: &mut Document, ev: &mut stencil_ui::Event) -> bool {
 	let (Some(press), Some(tray)) = (ev.key_press(), doc.focused()) else {
 		return false;
 	};
+	if press.key == Key::Escape && press.mods == Modifiers::default() && doc.layer_owns_back() {
+		return false;
+	}
 	// An agent can open and the user can start typing before the next
 	// keymap publication. Route the first character from the live widget.
 	let Some(grid) = super::owning_grid(doc, tray) else {

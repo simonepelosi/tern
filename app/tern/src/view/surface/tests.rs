@@ -427,3 +427,63 @@ fn parses_bounds_and_pace() {
 		.expect("parses");
 	assert_eq!(play.to_string(), "surface-play /a.jsonl until s:1#4 paced 2");
 }
+
+#[cfg(native)]
+#[test]
+fn escape_dismisses_an_open_widget_card_ahead_of_a_focused_chat_tray() {
+	use crate::{
+		session::{Session, tests::heard_pane},
+		settings::Settings,
+		widgets::Placed,
+	};
+
+	let settings = Settings {
+		shell: String::from("/bin/sh"),
+		widgets: vec![Placed::new("clock")],
+		..Settings::default()
+	};
+	let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	crate::view::keys::apply(&mut app);
+	let pane = app.session.focus_id().unwrap();
+	let (_inbox, written) = heard_pane(&mut app.session, pane);
+	let recording = include_str!("../../../goldens/fixtures/omp-tray-viewing.jsonl");
+	let first = "1".parse().unwrap();
+	let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+	term
+		.screen_mut()
+		.feed(&replay(recording, None, Some(&first)).unwrap());
+	draw_frame(&mut app);
+
+	press_key(&mut app, Key::Left);
+	press_key(&mut app, Key::Left);
+	assert!(in_tray(&app, pane));
+	let tray_focus = app.ui.focused().expect("tray has focus");
+
+	crate::view::widgets::Script::Card(Some(String::from("clock")))
+		.run(&mut app)
+		.expect("opens clock card");
+	draw_frame(&mut app);
+	assert_eq!(crate::view::widgets::state(&app)["card"], "clock");
+	assert_eq!(app.ui.focused(), Some(tray_focus));
+	assert!(in_tray(&app, pane));
+
+	// First plain Escape closes the widget card without folding the tray,
+	// moving focus, or sending Escape to the terminal.
+	written.lock().clear();
+	press_key(&mut app, Key::Escape);
+	assert_eq!(
+		crate::view::widgets::state(&app)["card"],
+		Value::Null,
+		"first Escape dismisses the widget card"
+	);
+	assert_eq!(app.ui.focused(), Some(tray_focus), "focus stays on the tray");
+	assert!(in_tray(&app, pane), "tray remains focused and unfolded");
+	assert!(written.lock().is_empty(), "Escape does not reach the terminal");
+
+	// Second plain Escape now reaches the focused tray and hands focus back.
+	press_key(&mut app, Key::Escape);
+	assert!(!in_tray(&app, pane), "second Escape leaves the tray");
+	assert_ne!(app.ui.focused(), Some(tray_focus));
+}

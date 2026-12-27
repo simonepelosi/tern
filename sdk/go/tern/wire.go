@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 )
 
@@ -349,18 +350,30 @@ func chunkEnd(body []byte, start, limit int) int {
 	if target >= len(body) {
 		return len(body)
 	}
-	safe := func(at int) bool { return body[at]&0xc0 != 0x80 && !leadsWithParam(body[at:]) }
-	for at := target; at > start; at-- {
-		if safe(at) {
-			return at
+	// Every byte of a parameter's key leads with that parameter, and the byte
+	// on either side of the key does not, so one look decides a whole key.
+	at := target
+	if leadsWithParam(body[at:]) {
+		for at > start && keyByte(body[at]) {
+			at--
 		}
 	}
-	for at := target + 1; at < len(body); at++ {
-		if safe(at) {
-			return at
+	for at > start && body[at]&0xc0 == 0x80 {
+		at--
+	}
+	if at > start {
+		return at
+	}
+	at = target + 1
+	for at < len(body) && body[at]&0xc0 == 0x80 {
+		at++
+	}
+	if leadsWithParam(body[at:]) {
+		for keyByte(body[at]) {
+			at++
 		}
 	}
-	return len(body)
+	return at
 }
 
 // Chunks splits body into pieces of at most limit bytes that Tern's parser
@@ -379,9 +392,37 @@ func Chunks(body []byte, limit int) [][]byte {
 	return out
 }
 
+// checkHead returns an error when verb or a parameter holds a byte that a
+// parser would not read back as part of it. An ESC there would end the message
+// early and leave the rest to the terminal as escape sequences.
+func checkHead(verb string, params []Param) error {
+	if verb == "" || !validParam(nil, []byte(verb)) {
+		return fmt.Errorf("tern: invalid verb %q", verb)
+	}
+	for _, p := range params {
+		if p.Key == "" || !validParam([]byte(p.Key), []byte(p.Value)) {
+			return fmt.Errorf("tern: invalid parameter %q=%q: a value is printable ASCII without spaces or ';'", p.Key, p.Value)
+		}
+	}
+	return nil
+}
+
 // Encode frames body as one TSP message of verb with params, chunked with
-// chunk id chunk when body is over limit.
+// chunk id chunk when body is over limit. It returns nil when verb, a parameter
+// or chunk holds a byte that the framing does not allow.
 func Encode(verb string, params []Param, body []byte, limit int, chunk string) []byte {
+	out, err := encode(verb, params, body, limit, chunk)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+// encode is Encode with the reason a message was refused.
+func encode(verb string, params []Param, body []byte, limit int, chunk string) ([]byte, error) {
+	if err := checkHead(verb, params); err != nil {
+		return nil, err
+	}
 	var out bytes.Buffer
 	head := func(params []Param) {
 		out.WriteString("\x1b_tsp;")
@@ -398,7 +439,10 @@ func Encode(verb string, params []Param, body []byte, limit int, chunk string) [
 		head(params)
 		out.Write(body)
 		out.WriteString("\x1b\\")
-		return out.Bytes()
+		return out.Bytes(), nil
+	}
+	if err := checkHead(verb, []Param{{"c", chunk}}); err != nil {
+		return nil, err
 	}
 	pieces := Chunks(body, limit)
 	for i, piece := range pieces {
@@ -414,7 +458,7 @@ func Encode(verb string, params []Param, body []byte, limit int, chunk string) [
 		out.Write(piece)
 		out.WriteString("\x1b\\")
 	}
-	return out.Bytes()
+	return out.Bytes(), nil
 }
 
 // ErrBlobTooLarge is returned for a blob over MaxBlob bytes.
@@ -438,7 +482,11 @@ func EncodeBlob(data []byte, mime string, limit int, chunk string) ([]byte, stri
 		params = append(params, Param{"mime", mime})
 	}
 	body := []byte(encodeBase64(data))
-	return Encode(VerbBlob, params, body, limit, chunk), id, nil
+	out, err := encode(VerbBlob, params, body, limit, chunk)
+	if err != nil {
+		return nil, "", err
+	}
+	return out, id, nil
 }
 
 // encodeBase64 is data in standard base64.

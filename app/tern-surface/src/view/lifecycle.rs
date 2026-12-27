@@ -131,6 +131,35 @@ impl View {
 		self.st.borrow_mut().transcript.pacing.visible = on;
 	}
 
+	/// The pane first opens this surface, on a client that warmed nothing up;
+	/// `page`: it covers the pane; `watched`: the pane was in sight as the
+	/// surface came. A chat's conversation from before shows as one switched
+	/// to does ([`Self::switch_chat`]): any the pane comes into sight with,
+	/// else saved turns or a restored screen's. A chat that only starts plays
+	/// its opening. Notices of any surface from before the pane came into
+	/// sight stay hidden; those that came as the user watched show.
+	pub fn open_cold(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		surface: &Surface,
+		page: bool,
+		watched: bool,
+	) {
+		let doc = surface.doc();
+		let held = !page
+			&& surface.chat()
+			&& opening(doc).is_none()
+			&& doc.get("main").is_some_and(|main| {
+				!watched
+					|| restoring_history(doc)
+					|| doc.children(main).any(|node| doc.from_snapshot(node))
+			});
+		if held {
+			self.switch_chat(ui, surface);
+		}
+		self.st.borrow_mut().host.notices_through = (!watched).then(|| doc.epoch());
+	}
+
 	/// The pane is switching to this chat. Present its existing messages
 	/// and dock together on the first frame, even on a fresh mount.
 	pub fn switch_chat(&mut self, ui: &mut stencil_ui::Document, surface: &Surface) {
@@ -769,9 +798,15 @@ impl View {
 			return false;
 		}
 		st.fit.settled = None;
-		// On a switch the grid just positioned the transcript at its end.
-		// Don't materialize the previous clip before that placement lands.
-		if (synced || st.transcript.fill.replacing) && ui.needs_flush() {
+		// The grid just placed the transcript (at its end on a switch, or on
+		// the same reply below history that arrived above it), so the window
+		// the engine wants is still the previous clip's. Mounting it would
+		// drop what shows, only to mount it anew once that placement lands.
+		// A view with nothing mounted yet has nothing to drop.
+		let shows = !ui.children(st.regions[0]).is_empty();
+		if (synced || st.transcript.fill.replacing || shows && ui.items_pending(st.regions[0]))
+			&& ui.needs_flush()
+		{
 			return true;
 		}
 		if !ui.node(st.regions[0]).layout().has_box {

@@ -7,12 +7,12 @@
 //! not the place) and four quick tiles: Files and Git at the pane's folder,
 //! Find, and the pane's Note. Then **This pane**: Watch in corner (picture in
 //! picture), Park pane (with an Undo toast), Move to… (a page: another tab or
-//! another session), Restart shell, a Text size stepper, and Close pane in a
-//! split tab. Then **This tab**: Rename…, its color as a line of dots, Send
-//! to cloud (or Bring back), Limits (a page of vCPU and RAM steppers that
-//! applies as you leave it) and Close tab, last and red. Each row runs the
-//! command that does it from the palette and the desktop's menus; a row that
-//! opens more UI closes the sheet first.
+//! another session), Restart shell (red, asking first while a program runs), a
+//! Text size stepper, and Close pane in a split tab. Then **This tab**:
+//! Rename…, its color as a line of dots, Send to cloud (or Bring back), Limits
+//! (a page of vCPU and RAM steppers that applies as you leave it) and Close
+//! tab, last and red. Each row runs the command that does it from the palette
+//! and the desktop's menus; a row that opens more UI closes the sheet first.
 
 use std::{
 	cell::Cell,
@@ -30,7 +30,7 @@ use super::{
 	deck::{self, Deck},
 	guard, menus, palette, park,
 	phone_sheet::{self, Detent, Parts, Row, Spec, Tile},
-	tabbar,
+	tabbar, term_actions,
 	touch::{self, Haptic},
 };
 use crate::{limits::Limits, session::TabColor};
@@ -197,8 +197,11 @@ fn this_pane(app: &mut Tern, page: NodeId) {
 		.key("move")
 		.on_click(|doc| crate::view::defer(doc, move_page))
 		.mount(ui, group);
-	command_row(Command::Restart)
+	Row::new(Command::Restart.label())
+		.icon(Icon::Refresh)
+		.destructive()
 		.key("restart")
+		.on_click(move |doc| crate::view::defer(doc, move |app| term_actions::restart(app, pane)))
 		.mount(ui, group);
 	text_size(app, group);
 	if split {

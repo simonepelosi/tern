@@ -540,6 +540,11 @@ impl<A: Pairable, B: Pairable> Device<Either<A, B>> for EitherDevice<A::Device, 
 	}
 
 	#[cfg(native)]
+	fn retire_completed(&self) {
+		each!(&self.raw, device => device.retire_completed(), device.retire_completed());
+	}
+
+	#[cfg(native)]
 	fn wait(&self) {
 		each!(&self.raw, device => device.wait(), device.wait());
 	}

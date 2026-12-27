@@ -139,6 +139,10 @@ enum Usage {
 		/// What it was given.
 		value: String,
 	},
+	/// Not a descriptor above standard input, output and error.
+	#[cfg(target_os = "linux")]
+	#[error("{}", stencil_i18n::tr!("cli.sandbox_mod.error_joined", detail = _0.as_str()))]
+	Joined(String),
 	/// A name that isn't ASCII letters, digits and `-`.
 	#[error("{}", stencil_i18n::tr!("cli.sandbox_mod.error_name", detail = _0.as_str()))]
 	Name(String),
@@ -206,7 +210,12 @@ fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Args, Usage> {
 					if joined.is_some() {
 						return Err(Usage::Twice(flag));
 					}
-					joined = Some(value.parse::<i32>().map_err(|_| number())?);
+					let invalid = || Usage::Joined(value.clone().into_owned());
+					let fd = value.parse::<i32>().map_err(|_| invalid())?;
+					if fd < 3 {
+						return Err(invalid());
+					}
+					joined = Some(fd);
 				}
 			},
 		}
@@ -290,6 +299,17 @@ mod tests {
 		assert_eq!(args.limits, Limits { cpus: NonZeroU16::new(2), memory_mib: None });
 		assert_eq!(args.program, "--memory");
 		assert_eq!(args.arguments, ["--"]);
+	}
+
+	/// Only a descriptor above standard error can be the launcher's lock.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn joined_requires_a_descriptor_above_stdio() {
+		let joined = |fd: &str| parse_words(&["--name", "a", "--joined", fd, "--", "sh"]);
+		for fd in ["-2", "-1", "0", "1", "2", "2147483648", "x"] {
+			assert!(joined(fd).is_err(), "{fd}");
+		}
+		assert_eq!(joined("3").unwrap().joined, Some(3));
 	}
 
 	/// A wrong command line is refused, never guessed at.

@@ -407,11 +407,14 @@ pub fn target_label(target: &str) -> String {
 		return target.to_owned();
 	};
 	let mut parser = Cfg { text: inner, at: 0 };
-	match parser.expr() {
+	match parser.expr(MAX_CFG_DEPTH) {
 		Some(expr) if parser.rest().is_empty() => label(&expr, false),
 		_ => target.to_owned(),
 	}
 }
+
+/// How many predicates deep a `cfg(…)` is read; a deeper one stays as written.
+const MAX_CFG_DEPTH: usize = 64;
 
 /// A `cfg(…)` predicate.
 enum Expr {
@@ -457,7 +460,9 @@ impl Cfg<'_> {
 		Some(ident)
 	}
 
-	fn expr(&mut self) -> Option<Expr> {
+	/// Reads a predicate at most `depth` deep.
+	fn expr(&mut self, depth: usize) -> Option<Expr> {
+		let depth = depth.checked_sub(1)?;
 		let name = self.ident()?;
 		if self.eat('=') {
 			let rest = self.rest().strip_prefix('"')?;
@@ -471,7 +476,7 @@ impl Cfg<'_> {
 		}
 		let mut args = Vec::new();
 		while !self.eat(')') {
-			args.push(self.expr()?);
+			args.push(self.expr(depth)?);
 			if !self.eat(',') && !self.rest().starts_with(')') {
 				return None;
 			}
@@ -752,6 +757,11 @@ stencil-ui = { path = "crates/ui" }
 		];
 		for (target, expected) in cases {
 			assert_eq!(target_label(target), expected, "{target}");
+		}
+		let nested = |depth| format!("cfg({}unix{})", "all(".repeat(depth), ")".repeat(depth));
+		assert_eq!(target_label(&nested(MAX_CFG_DEPTH - 1)), "Unix");
+		for depth in [MAX_CFG_DEPTH, 100_000] {
+			assert_eq!(target_label(&nested(depth)), nested(depth));
 		}
 	}
 

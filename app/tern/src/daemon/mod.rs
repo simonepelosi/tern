@@ -164,7 +164,7 @@
 //!
 //! The daemon shows itself in the menu bar or system tray through a helper
 //! process, `tern tray`, which it starts itself (never a window): this
-//! executable with [`SOCKET_ENV`] naming the daemon's socket, while
+//! executable with [`SOCKET_ENV`] unset, as the daemon's own is, while
 //! Settings › Sessions › Show in the menu bar (`tray_icon`) is on, the
 //! daemon is its user's own (`tern daemon` on [`socket_path`] with
 //! [`SOCKET_ENV`] unset; an in-process stand-in, a daemon beside it on
@@ -805,6 +805,8 @@ pub use state::{handoff_token, own_acp, read_state, state_dir, window_journals};
 use state::{held_marker, is_held};
 use stencil_os::user::Env;
 use stencil_platform::Agent;
+#[cfg(windows)]
+use transport::sid::elevated;
 #[cfg(native)]
 pub use whoami::main as whoami;
 
@@ -856,23 +858,47 @@ pub const LOGIN: Agent = Agent::login("login", &["daemon", "--login"]);
 /// its state apart (`tern-%USERNAME%-admin.state`); the two never attach to
 /// each other's daemon.
 pub fn socket_path() -> Option<PathBuf> {
-	let env = Env::current();
-	let path = socket_path_in(env)?;
-	#[cfg(windows)]
-	if env.path(SOCKET_ENV).is_none() && transport::sid::elevated() {
-		let mut name = path.into_os_string();
-		name.push("-admin");
-		return Some(PathBuf::from(name));
+	Env::current().path(SOCKET_ENV).or_else(own_socket_path)
+}
+
+/// Where the user's own daemon listens: [`socket_path`] unmoved by
+/// [`SOCKET_ENV`].
+fn own_socket_path() -> Option<PathBuf> {
+	own_socket_path_in(Env::current(), elevated())
+}
+
+/// [`own_socket_path`] for a process in `env`, `elevated` or not.
+fn own_socket_path_in(env: Env<'_>, elevated: bool) -> Option<PathBuf> {
+	let path = default_socket_path_in(env)?;
+	if !elevated {
+		return Some(path);
 	}
-	Some(path)
+	let mut name = path.into_os_string();
+	name.push("-admin");
+	Some(PathBuf::from(name))
+}
+
+/// Whether this process runs elevated, which only Windows tells apart.
+#[cfg(not(windows))]
+const fn elevated() -> bool {
+	false
+}
+
+/// Whether a `tern daemon` on `socket`, started in `env`, is its user's own:
+/// the one that shows a tray ([module docs](self#tray)).
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn is_own_daemon(socket: &std::path::Path, env: Env<'_>, elevated: bool) -> bool {
+	env.path(SOCKET_ENV).is_none() && own_socket_path_in(env, elevated).as_deref() == Some(socket)
 }
 
 /// [`socket_path`] for `env`: the network service finds a user's daemon
 /// from that user's login environment.
 pub fn socket_path_in(env: Env<'_>) -> Option<PathBuf> {
-	if let Some(path) = env.path(SOCKET_ENV) {
-		return Some(path);
-	}
+	env.path(SOCKET_ENV).or_else(|| default_socket_path_in(env))
+}
+
+/// [`socket_path_in`] unmoved by [`SOCKET_ENV`].
+pub(crate) fn default_socket_path_in(env: Env<'_>) -> Option<PathBuf> {
 	if cfg!(windows) {
 		let user = env.var("USERNAME")?;
 		return Some(PathBuf::from(format!(r"\\.\pipe\tern-{}", user.display())));
@@ -929,9 +955,13 @@ pub fn release() {
 /// it; `None` when they are not, and one may start.
 #[cfg(desktop)]
 pub(crate) fn held_refusal(socket: &std::path::Path, host: &str) -> Option<String> {
-	held_on(socket).then(|| {
-		format!("Sessions on {host} were stopped there. Open Tern on it to start them again.")
-	})
+	held_on(socket).then(|| held_message(host))
+}
+
+/// The same refusal whether the service or the account's child found the hold.
+#[cfg(desktop)]
+fn held_message(host: &str) -> String {
+	format!("Sessions on {host} were stopped there. Open Tern on it to start them again.")
 }
 
 /// A browser automation error answer ([module docs](self#browser-automation)):
@@ -965,6 +995,10 @@ pub fn private_socket(dir: &std::path::Path) -> PathBuf {
 	dir.join("daemon.sock")
 }
 
+/// `daemon --remote-login` found the account's sessions held.
+#[cfg(native)]
+const HELD_EXIT: u8 = 3;
+
 /// `tern daemon [--socket PATH] [--handoff PATH] [--login]`: serves until
 /// nothing needs it. `tern daemon stop [--socket PATH]` stops the one
 /// serving there for its user instead ([`cli::stop`]).
@@ -982,12 +1016,14 @@ pub fn main() -> ExitCode {
 	let mut socket = None;
 	let mut handoff = None;
 	let mut login = false;
+	let mut remote_login = false;
 	let mut stop = false;
 	while let Some(arg) = args.next() {
 		match arg.as_str() {
 			"--socket" => socket = args.next().map(PathBuf::from),
 			"--handoff" => handoff = args.next().map(PathBuf::from),
 			"--login" => login = true,
+			"--remote-login" => remote_login = true,
 			"stop" => stop = true,
 			other => {
 				stencil_trace::errln!(
@@ -1015,6 +1051,18 @@ pub fn main() -> ExitCode {
 	// daemon's helpers inherit the home directory.
 	if let Err(error) = std::env::set_current_dir(crate::session::home_dir()) {
 		tracing::warn!(error = %error, "cannot work from the home directory");
+	}
+	// Only the child has the account's credentials, environment and final
+	// working directory. Check before serving would clear the marker.
+	if remote_login && let Some(marker) = held_marker(&socket) {
+		match state::check_held(&marker) {
+			Ok(true) => return ExitCode::from(HELD_EXIT),
+			Ok(false) => {},
+			Err(error) => {
+				tracing::error!(error = %error, "cannot check for stopped sessions");
+				return ExitCode::FAILURE;
+			},
+		}
 	}
 	// Typed keys and the output they bring wait on the daemon's threads:
 	// they run in the class they ask for even when a window, not launchd,

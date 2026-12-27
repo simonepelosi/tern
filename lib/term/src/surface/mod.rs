@@ -497,10 +497,18 @@ impl Surface {
 		&self.doc
 	}
 
-	/// The last applied frame's sequence number.
+	/// The last applied frame's sequence number: 0 before the first one
+	/// since the program opened or adopted the surface.
 	#[must_use]
 	pub const fn seq(&self) -> u64 {
 		self.seq
+	}
+
+	/// Whether its program waits for the `ack` of the last applied frame: the
+	/// host owes it once it drew that ([`crate::Screen::surface_rendered`]).
+	#[must_use]
+	pub const fn unacked(&self) -> bool {
+		self.listens() && self.seq > self.acked
 	}
 
 	/// The latest `reveal` request (compare its `serial`).

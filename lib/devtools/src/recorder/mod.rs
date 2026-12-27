@@ -264,6 +264,18 @@ struct Replay {
 pub(crate) fn serve(state: &mut State, cx: &mut Cx<'_>, model: &mut Model, request: Request) {
 	state.dirty = true;
 	state.copied = false;
+	// Closing flushes a held key press into a new step: do it before the
+	// status and published slots are sized to the steps.
+	if matches!(
+		request,
+		Request::Record(false)
+			| Request::Edit { .. }
+			| Request::Insert { .. }
+			| Request::Delete(_)
+			| Request::Replay
+	) {
+		state.rec.close();
+	}
 	state.status.resize(state.rec.steps.len(), Status::Idle);
 	// Film marks live on the published steps. Keep their slots aligned even
 	// when several edits arrive together or identical commands repeat.
@@ -283,8 +295,6 @@ pub(crate) fn serve(state: &mut State, cx: &mut Cx<'_>, model: &mut Model, reque
 				state.replay = None;
 				state.saved = None;
 				state.clock.read(cx);
-			} else {
-				state.rec.close();
 			}
 			state.recording = on;
 		},
@@ -297,21 +307,18 @@ pub(crate) fn serve(state: &mut State, cx: &mut Cx<'_>, model: &mut Model, reque
 			state.saved = None;
 		},
 		Request::Edit { index, line } => {
-			state.rec.close();
 			if let Some(step) = state.rec.steps.get_mut(index) {
 				line.trim().clone_into(step);
 				state.status[index] = Status::Idle;
 			}
 		},
 		Request::Insert { index, line } => {
-			state.rec.close();
 			let index = index.min(state.rec.steps.len());
 			state.rec.steps.insert(index, line.trim().to_owned());
 			state.status.insert(index, Status::Idle);
 			model.steps.insert(index, Step::default());
 		},
 		Request::Delete(index) => {
-			state.rec.close();
 			if index < state.rec.steps.len() {
 				state.rec.steps.remove(index);
 				state.status.remove(index);
@@ -326,7 +333,6 @@ pub(crate) fn serve(state: &mut State, cx: &mut Cx<'_>, model: &mut Model, reque
 		},
 		Request::Replay => {
 			state.recording = false;
-			state.rec.close();
 			state.status.iter_mut().for_each(|s| *s = Status::Idle);
 			if let Some(first) = state.status.first_mut() {
 				*first = Status::Running;
@@ -716,6 +722,31 @@ mod tests {
 				.iter()
 				.all(|s| s.status == Status::Done)
 		);
+	}
+
+	#[test]
+	fn a_held_key_press_becomes_a_step_before_an_edit_applies() {
+		let requests = [
+			(R::Record(false), &["size 1024 768", "key a"][..]),
+			(R::Insert { index: usize::MAX, line: "wait 1".to_owned() }, &[
+				"size 1024 768",
+				"key a",
+				"wait 1",
+			]),
+			(R::Edit { index: 1, line: "key b".to_owned() }, &["size 1024 768", "key b"]),
+			(R::Delete(1), &["size 1024 768"]),
+			(R::Replay, &["size 1024 768", "key a"]),
+		];
+		for (request, expected) in requests {
+			let mut p = recording();
+			// No text or key-up yet: the press is still held by the recording.
+			let (key, mods) = (Key::Char('a'), Modifiers::default());
+			let physical = Physical::default();
+			input(&mut p, InputEvent::KeyDown { key, mods, repeat: false, physical });
+			p.send(Request::Recorder(request));
+			p.settle();
+			assert_eq!(lines(&p), expected);
+		}
 	}
 
 	#[test]

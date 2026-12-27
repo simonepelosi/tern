@@ -539,23 +539,34 @@ const INKS: [&str; 6] =
 /// A diagram element's [`INKS`] as last read: parsed again only when one
 /// changes.
 #[derive(Default)]
-struct Inks([VarColor; INKS.len()]);
+struct Inks {
+	colors:  [VarColor; INKS.len()],
+	backing: VarColor,
+}
 
 impl Inks {
 	/// The colors `style` holds, each unset (or not a color) one `base`'s.
-	/// The paper is taken opaque.
+	/// Translucent paper is composited over the theme's popover face.
 	fn theme(&mut self, style: &ComputedStyle, base: &Theme) -> Theme {
-		for (color, name) in self.0.iter_mut().zip(INKS) {
+		for (color, name) in self.colors.iter_mut().zip(INKS) {
 			color.sync(style, name);
 		}
-		let ink = |at: usize, or: Rgba8| self.0[at].color().map_or(or, |c| c.to_rgba8());
+		let ink = |at: usize, or: Rgba8| self.colors[at].color().map_or(or, |c| c.to_rgba8());
+		let paper = ink(0, base.paper.into());
+		let paper = if paper.a() == 255 {
+			paper.rgb()
+		} else {
+			self.backing.sync(style, "--bg-6");
+			let backing = self.backing.get(base.paper.into()).to_rgba8();
+			base.with_paper(backing).with_paper(paper).paper
+		};
 		Theme {
-			paper:   self.0[0].color().map_or(base.paper, |c| c.to_rgba8().rgb()),
-			fg:      ink(1, base.fg),
-			muted:   ink(2, base.muted),
+			paper,
+			fg: ink(1, base.fg),
+			muted: ink(2, base.muted),
 			surface: ink(3, base.surface),
-			border:  ink(4, base.border),
-			accent:  ink(5, base.accent),
+			border: ink(4, base.border),
+			accent: ink(5, base.accent),
 		}
 	}
 }
@@ -1103,9 +1114,33 @@ fn record(cx: &mut PaintCx<'_>, shot: &Shot, fit: DiagramFit) {
 
 #[cfg(test)]
 mod tests {
+	use stencil_color::Rgb8;
 	use stencil_ui::Document;
 
 	use super::*;
+
+	#[test]
+	fn translucent_floating_paper_keeps_diagram_labels_readable() {
+		let mut doc = Document::new();
+		let host = doc.create(Tag::Div);
+		doc.append(doc.body(), host);
+		let svg = doc.create(Tag::Svg);
+		doc.append(host, svg);
+		let wash = "rgb(from var(--fig-fg) r g b / 3%)";
+		for (appearance, backing, ink, paper, expected) in [
+			(Appearance::Light, "#eceff4", "#3b4252", wash, 0xe6eaef),
+			(Appearance::Dark, "#2e3440", "#eceff4", wash, 0x343a46),
+			(Appearance::Light, "#2e3440", "#3b4252", "#e1e7ed", 0xe1e7ed),
+			(Appearance::Light, "initial", "#3b4252", wash, 0xf9f9fa),
+		] {
+			appearance.apply(&mut doc);
+			doc.set_style(host, format!("--bg-6:{backing};--fig-fg:{ink};--fig-paper:{paper}"));
+			doc.update(0.0);
+			let theme = theme_at(&doc, svg);
+			assert_eq!(theme.paper, Rgb8::from_u32(expected), "{appearance:?} {paper}");
+			assert!(theme.fg.rgb().contrast(theme.paper) >= 4.5, "{appearance:?} {paper}");
+		}
+	}
 
 	/// `DiagramView::mount` and `patch_component` work directly on `&mut
 	/// Document`.

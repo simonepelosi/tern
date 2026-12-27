@@ -249,7 +249,12 @@ impl Array<'_> {
 			b'd' | b'l' => 8,
 			_ => 1,
 		};
+		const MAX_ARRAY_BYTES: usize = 64 << 20;
 		let need = count.checked_mul(size)?;
+		if need > MAX_ARRAY_BYTES {
+			tracing::debug!(need, limit = MAX_ARRAY_BYTES, "fbx array exceeds size limit");
+			return None;
+		}
 		if zlib {
 			match decompress_to_vec_zlib_with_limit(data, need) {
 				Ok(bytes) => Some((kind, Cow::Owned(bytes))),

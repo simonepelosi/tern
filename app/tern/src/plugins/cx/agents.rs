@@ -522,11 +522,14 @@ fn wait_idle(
 mod tests {
 	use std::path::PathBuf;
 
-	use tern_plugins::clock::Clock;
+	use tern_plugins::{
+		clock::Clock,
+		vm::{Awaitable, Context, Owner, Profile, Setup, Vm},
+	};
 
 	use super::*;
 	use crate::{
-		plugins::ops::agents::{inspect, poll, submit},
+		plugins::ops::agents::{QueuedPrompt, inspect, poll, submit},
 		session::{Session, hosts},
 		settings::Settings,
 		view::read::Caps,
@@ -853,7 +856,7 @@ mod tests {
 		submit(&mut app, asking, "hello").expect("queued");
 		assert!(input.lock().is_empty(), "an asking composer takes no prompt");
 		let pane = app.session.pane(asking).expect("agent");
-		assert_eq!(pane.agent.prompt.as_deref(), Some("hello"));
+		assert_eq!(pane.agent.prompt.as_ref().map(QueuedPrompt::text), Some("hello"));
 	}
 
 	#[test]
@@ -951,7 +954,13 @@ mod tests {
 		drop(lua);
 		let id = app.session.focus_id().expect("agent");
 		assert_eq!(
-			app.session.pane(id).expect("agent").agent.prompt.as_deref(),
+			app.session
+				.pane(id)
+				.expect("agent")
+				.agent
+				.prompt
+				.as_ref()
+				.map(QueuedPrompt::text),
 			Some("first\nsecond")
 		);
 		assert!(!poll(&mut app.session));
@@ -966,7 +975,7 @@ mod tests {
 		assert_ne!(editor.props().get("readonly").and_then(Json::as_bool), Some(true));
 		assert_ne!(editor.props().get("disabled").and_then(Json::as_bool), Some(true));
 		assert_eq!(editor.props().get("sendable").and_then(Json::as_bool), Some(false));
-		assert_eq!(pane.agent.prompt.as_deref(), Some("first\nsecond"));
+		assert_eq!(pane.agent.prompt.as_ref().map(QueuedPrompt::text), Some("first\nsecond"));
 		assert!(pane.agent.pending && pane.agent.error.is_none());
 		sendability(&mut app.session, id, 100, true);
 		assert!(poll(&mut app.session));
@@ -1014,7 +1023,13 @@ mod tests {
 		assert!(!poll(&mut app.session));
 		assert!(input.lock().is_empty());
 		assert_eq!(
-			app.session.pane(id).expect("agent").agent.prompt.as_deref(),
+			app.session
+				.pane(id)
+				.expect("agent")
+				.agent
+				.prompt
+				.as_ref()
+				.map(QueuedPrompt::text),
 			Some("ask first\nask second")
 		);
 		feed(&mut app.session, id, b"\x1b]9;4;3\x07\x1b]9;4;0\x07");
@@ -1054,7 +1069,10 @@ mod tests {
 		assert!(!poll(&mut app.session));
 		assert!(input.lock().is_empty());
 		let pane = app.session.pane(id).expect("agent");
-		assert_eq!(pane.agent.prompt.as_deref(), Some("  ask first\nask second  "));
+		assert_eq!(
+			pane.agent.prompt.as_ref().map(QueuedPrompt::text),
+			Some("  ask first\nask second  ")
+		);
 		assert!(pane.agent.pending && pane.agent.error.is_none());
 		sendability(&mut app.session, id, 100, true);
 		assert!(poll(&mut app.session));
@@ -1079,7 +1097,7 @@ mod tests {
 				.contains("update omp")
 		);
 		let pane = app.session.pane_mut(id).expect("agent");
-		pane.agent.prompt = Some(String::from("start\nprompt"));
+		pane.agent.prompt = Some(QueuedPrompt::new(String::from("start\nprompt")));
 		pane.agent.pending = true;
 		assert!(poll(&mut app.session));
 		let pane = app.session.pane(id).expect("agent");
@@ -1091,7 +1109,7 @@ mod tests {
 				.expect("delivery error")
 				.contains("update omp")
 		);
-		assert_eq!(pane.agent.prompt.as_deref(), Some("start\nprompt"));
+		assert_eq!(pane.agent.prompt.as_ref().map(QueuedPrompt::text), Some("start\nprompt"));
 		assert_eq!(state(pane), "waiting_input");
 		assert!(!poll(&mut app.session));
 		assert!(input.lock().is_empty());
@@ -1124,6 +1142,131 @@ mod tests {
 			lua.load(code).exec()
 		})
 		.expect("agent API");
+	}
+
+	fn report_omp_session(session: &mut Session, pane: u64, name: &str) {
+		use stencil_encoding::base64::{Engine as _, STANDARD};
+
+		let dir = if cfg!(windows) {
+			r"C:\sessions"
+		} else {
+			"/tmp"
+		};
+		let path = PathBuf::from(dir).join(name);
+		let value = STANDARD.encode(path.to_str().expect("session path"));
+		feed(session, pane, format!("\x1b]1337;SetUserVar=omp_session_file={value}\x07").as_bytes());
+	}
+
+	#[test]
+	fn agents_queued_chat_prompts_end_with_their_recipient() {
+		let (_dir, vm) = agent_vm();
+		let lua = vm.lua();
+		let plugin = Caller::Plugin("test".into());
+		for asleep in [false, true] {
+			let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+			app.session.new_block(crate::settings::BlockKind::Shell);
+			let id = app.session.focus_id().expect("shell pane");
+			let input = fixture(&mut app.session, id);
+			report_omp_session(&mut app.session, id, "original.jsonl");
+			feed(
+				&mut app.session,
+				id,
+				b"\x1b_tsp;f;{\"sf\":\"s:1\",\"s\":100,\"ops\":[[\"focus\",null]]}\x1b\\",
+			);
+			app.session.pane_mut(id).expect("chat pane").hibernated = asleep;
+			lua.globals().set("pane", lua_id(id)).expect("pane");
+			agent_lua(
+				lua,
+				&mut app,
+				&plugin,
+				"assert(cx.agents:try_ask(pane, 'review the notes').status == 'queued')
+				waiting = cx.agents:wait(pane)",
+			);
+			let waiting: mlua::AnyUserData = lua.globals().get("waiting").expect("wait");
+			let waiter = waiting.borrow::<Awaitable>().expect("awaitable").id;
+			assert!(vm.outcome(waiter).is_none());
+			assert!(!poll(&mut app.session));
+
+			app.session.pane_mut(id).expect("chat pane").hibernated = false;
+			feed(
+				&mut app.session,
+				id,
+				b"\x1b_tsp;x;{\"id\":\"s:1\"}\x1b\\\x1b]133;A\x07> \x1b]133;B\x07",
+			);
+			assert!(poll(&mut app.session));
+			crate::plugins::pending::poll(&mut app);
+			let Some(Err(error)) = vm.outcome(waiter) else {
+				panic!("a wait must reject when its queued prompt loses its recipient");
+			};
+			assert_eq!(row(&app, app.session.pane(id).expect("shell pane"))["delivery_error"], error);
+			assert!(input.lock().is_empty(), "the shell must receive no prompt or Return");
+			assert!(!poll(&mut app.session));
+		}
+	}
+
+	#[test]
+	fn agents_prompts_queued_before_the_chat_opens_never_reach_the_shell() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.session.new_block(crate::settings::BlockKind::Shell);
+		let id = app.session.focus_id().expect("shell pane");
+		let input = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+		let output = stencil_term::Inbox::new();
+		app.session.pane_mut(id).expect("shell pane").term = Some(stencil_term::Terminal::remote(
+			stencil_term::Screen::new(80, 24),
+			Input(std::sync::Arc::clone(&input)),
+			&output,
+		));
+		output.push(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C;cmdline=omp\x07");
+		app.session.poll();
+		assert!(app.session.pane(id).expect("shell pane").is_agent());
+
+		submit(&mut app, id, "rm -rf notes").expect("queued ask");
+		assert!(!poll(&mut app.session), "omp has not opened its chat yet");
+		assert_eq!(String::from_utf8_lossy(&input.lock()), "");
+
+		output.push(b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+		app.session.poll();
+		poll(&mut app.session);
+		assert!(row(&app, app.session.pane(id).expect("shell pane"))["delivery_error"].is_string());
+		assert!(input.lock().is_empty(), "the shell must receive no prompt or Return");
+	}
+
+	#[test]
+	fn agents_queued_chat_prompts_follow_only_the_original_session() {
+		for (asleep, same_session) in [(true, true), (true, false), (false, false)] {
+			let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+			let id = app
+				.session
+				.new_agent(PathBuf::from("/tmp"), "omp".into(), None);
+			let mut input = fixture_features(&mut app.session, id, &["send"], false);
+			report_omp_session(&mut app.session, id, "original.jsonl");
+			app.session.pane_mut(id).expect("chat").hibernated = asleep;
+			submit(&mut app, id, "review the notes").expect("queued");
+			assert!(!poll(&mut app.session));
+			assert!(input.lock().is_empty());
+
+			if asleep {
+				input = fixture_features(&mut app.session, id, &["send"], false);
+				app.session.pane_mut(id).expect("chat").hibernated = false;
+			}
+			let name = if same_session {
+				"original.jsonl"
+			} else {
+				"next.jsonl"
+			};
+			report_omp_session(&mut app.session, id, name);
+			sendability(&mut app.session, id, 100, true);
+			assert!(poll(&mut app.session));
+			if same_session {
+				assert_eq!(*input.lock(), event("review the notes"));
+			} else {
+				let pane = app.session.pane(id).expect("chat");
+				assert!(row(&app, pane)["delivery_error"].is_string());
+				assert!(input.lock().is_empty(), "the replacement chat must receive no prompt");
+				submit(&mut app, id, "new prompt").expect("new ask to the replacement chat");
+				assert_eq!(*input.lock(), event("new prompt"));
+			}
+		}
 	}
 
 	#[test]
@@ -1264,7 +1407,7 @@ mod tests {
 		assert!(poll(&mut app.session));
 		agent_lua(&lua, &mut app, &plugin, errors);
 		let pane = app.session.pane_mut(id).expect("agent");
-		assert_eq!(pane.agent.prompt.as_deref(), Some("original"));
+		assert_eq!(pane.agent.prompt.as_ref().map(QueuedPrompt::text), Some("original"));
 		pane.agent.prompt = None;
 		pane.agent.error = None;
 		agent_lua(&lua, &mut app, &plugin, errors);
@@ -1338,37 +1481,28 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn agents_wait_observes_status_input_timeout_and_exit() {
-		use tern_plugins::vm::{Awaitable, Context, Owner, Profile, Setup, Vm};
-
-		struct Dir(PathBuf);
-		impl Drop for Dir {
-			fn drop(&mut self) {
-				let _ = std::fs::remove_dir_all(&self.0);
-			}
-		}
-		let unique = std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.expect("clock")
-			.as_nanos();
-		let dir =
-			Dir(std::env::temp_dir().join(format!("tern-agents-{}-{unique}", std::process::id())));
-		std::fs::create_dir_all(&dir.0).expect("VM dir");
+	fn agent_vm() -> (tempfile::TempDir, Vm) {
+		let dir = tempfile::tempdir().expect("VM dir");
 		let vm = Vm::new(Setup {
 			context: Context::Window,
 			owner:   Owner {
 				id: "test".into(),
 				name: "Test".into(),
-				dir: dir.0.clone(),
+				dir: dir.path().to_path_buf(),
 				..Owner::default()
 			},
-			data:    dir.0.join("data"),
+			data:    dir.path().join("data"),
 			wake:    stencil_thread::Wake::Noop,
 			clock:   Clock::default(),
 			profile: Profile::Plugin,
 		})
 		.expect("VM");
+		(dir, vm)
+	}
+
+	#[test]
+	fn agents_wait_observes_status_input_timeout_and_exit() {
+		let (_dir, vm) = agent_vm();
 		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
 		let pane = app
 			.session

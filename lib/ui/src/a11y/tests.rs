@@ -709,6 +709,126 @@ fn secret_fields_expose_only_masks() {
 	}
 }
 
+/// Secret field values stay masked on the field itself and are omitted from
+/// ancestor and ARIA-referenced names and descriptions, while explicit
+/// `aria-label` values and non-secret field values still participate.
+#[test]
+fn secret_fields_are_omitted_from_names_and_descriptions() {
+	let mut app = app();
+	let body = app.ui.body();
+	let table = el(&mut app, body, Tag::Table, &[]);
+	let tbody = el(&mut app, table, Tag::Tbody, &[]);
+
+	let mut row =
+		|label: &'static str, tag: Tag, attrs: &[(&str, &'static str)], secret: bool, val: &str| {
+			let tr = el(&mut app, tbody, Tag::Tr, &[]);
+			let key = el(&mut app, tr, Tag::Td, &[]);
+			app.ui.append_text(key, label);
+			let td = el(&mut app, tr, Tag::Td, &[]);
+			let field = el(&mut app, td, tag, attrs);
+			if secret {
+				app.ui.set_secret(field, true);
+			}
+			app.ui.set_input_value(field, val);
+			(tr, td, field)
+		};
+
+	let (tr_pw, td_pw, pw) =
+		row("API Key", Tag::Input, &[("type", "password"), ("id", "pw")], false, "s3cr3t");
+	let (tr_tok, td_tok, tok) = row("Token", Tag::Input, &[("id", "tok")], true, "tok-val");
+	let (tr_ta, td_ta, ta) = row("Notes", Tag::Textarea, &[("id", "sec-ta")], true, "note-val");
+	let (tr_lbl, td_lbl, lbl_pw) = row(
+		"Key",
+		Tag::Input,
+		&[("type", "password"), ("id", "pw-lbl"), ("aria-label", "Hidden key")],
+		false,
+		"lbl-val",
+	);
+	let (tr_plain, td_plain, plain) = row("User", Tag::Input, &[("id", "user")], false, "alice");
+	let (tr_plain_ta, td_plain_ta, plain_ta) =
+		row("Bio", Tag::Textarea, &[("id", "bio")], false, "writer");
+
+	let btn_pw = el(&mut app, body, Tag::Button, &[]);
+	app.ui.append_text(btn_pw, "Reveal ");
+	let btn_pw_field = el(&mut app, btn_pw, Tag::Input, &[("type", "password")]);
+	app.ui.set_input_value(btn_pw_field, "btn-secret");
+
+	let btn_lbl = el(&mut app, body, Tag::Button, &[]);
+	app.ui.append_text(btn_lbl, "Copy ");
+	let btn_lbl_field =
+		el(&mut app, btn_lbl, Tag::Input, &[("type", "password"), ("aria-label", "Token")]);
+	app.ui.set_input_value(btn_lbl_field, "copy-secret");
+
+	let btn_plain = el(&mut app, body, Tag::Button, &[]);
+	app.ui.append_text(btn_plain, "Send ");
+	let btn_plain_field = el(&mut app, btn_plain, Tag::Input, &[]);
+	app.ui.set_input_value(btn_plain_field, "hello");
+
+	let ref_pw = el(&mut app, body, Tag::Div, &[
+		("role", "group"),
+		("aria-labelledby", "pw"),
+		("aria-describedby", "pw"),
+	]);
+	let ref_tok = el(&mut app, body, Tag::Div, &[
+		("role", "group"),
+		("aria-labelledby", "tok"),
+		("aria-describedby", "tok"),
+	]);
+	let ref_ta = el(&mut app, body, Tag::Div, &[
+		("role", "group"),
+		("aria-labelledby", "sec-ta"),
+		("aria-describedby", "sec-ta"),
+	]);
+	let ref_lbl = el(&mut app, body, Tag::Div, &[
+		("role", "group"),
+		("aria-labelledby", "pw-lbl"),
+		("aria-describedby", "pw-lbl"),
+	]);
+	let ref_plain = el(&mut app, body, Tag::Div, &[
+		("role", "group"),
+		("aria-labelledby", "user"),
+		("aria-describedby", "bio"),
+	]);
+
+	let update = tree(&mut app);
+
+	assert_eq!(node(&update, td_pw).label(), None);
+	assert_eq!(node(&update, tr_pw).label(), Some("API Key"));
+	assert_eq!(node(&update, td_tok).label(), None);
+	assert_eq!(node(&update, tr_tok).label(), Some("Token"));
+	assert_eq!(node(&update, td_ta).label(), None);
+	assert_eq!(node(&update, tr_ta).label(), Some("Notes"));
+	assert_eq!(node(&update, btn_pw).label(), Some("Reveal"));
+
+	assert_eq!(node(&update, ref_pw).label(), None);
+	assert_eq!(node(&update, ref_pw).description(), None);
+	assert_eq!(node(&update, ref_tok).label(), None);
+	assert_eq!(node(&update, ref_tok).description(), None);
+	assert_eq!(node(&update, ref_ta).label(), None);
+	assert_eq!(node(&update, ref_ta).description(), None);
+
+	assert_eq!(node(&update, td_lbl).label(), Some("Hidden key"));
+	assert_eq!(node(&update, tr_lbl).label(), Some("Key Hidden key"));
+	assert_eq!(node(&update, btn_lbl).label(), Some("Copy Token"));
+	assert_eq!(node(&update, ref_lbl).label(), Some("Hidden key"));
+	assert_eq!(node(&update, ref_lbl).description(), Some("Hidden key"));
+
+	assert_eq!(node(&update, td_plain).label(), Some("alice"));
+	assert_eq!(node(&update, tr_plain).label(), Some("User alice"));
+	assert_eq!(node(&update, td_plain_ta).label(), Some("writer"));
+	assert_eq!(node(&update, tr_plain_ta).label(), Some("Bio writer"));
+	assert_eq!(node(&update, btn_plain).label(), Some("Send hello"));
+	assert_eq!(node(&update, ref_plain).label(), Some("alice"));
+	assert_eq!(node(&update, ref_plain).description(), Some("writer"));
+
+	assert_eq!(node(&update, pw).value(), Some("••••••"));
+	assert_eq!(node(&update, tok).value(), Some("•••••••"));
+	assert_eq!(node(&update, ta).value(), Some("••••••••"));
+	assert_eq!(node(&update, lbl_pw).value(), Some("•••••••"));
+	assert_eq!(node(&update, plain).value(), Some("alice"));
+	assert_eq!(node(&update, plain_ta).value(), Some("writer"));
+}
+
 #[test]
 fn name_precedence_follows_accname() {
 	let mut app = app();

@@ -381,8 +381,11 @@ impl TabNodes {
 				doc.insert_before(button, self.label, Some(badge));
 			}
 		}
-		// A rich label may have replaced the fallback with a live editor.
-		if doc.contains(self.fallback) {
+		// A rich label may have replaced the fallback with a live editor, or
+		// reused it as an empty text node before appending rich spans.
+		if doc.contains(self.fallback)
+			&& (!tab.label_slot || doc.children(self.label) == [self.fallback])
+		{
 			doc.set_text(self.fallback, &tab.label);
 		}
 		match (tab.icon, self.icon) {
@@ -568,5 +571,61 @@ impl RetainedComponent for Tabs<()> {
 
 	fn patch(doc: &mut Document, root: NodeId, state: &mut TabsState, props: Tabs<()>) {
 		Self::sync(doc, root, state, props);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use stencil_ui::{Document, Tag};
+
+	use super::{Tab, Tabs};
+
+	#[test]
+	fn patch_preserves_rich_label_slot_children_and_syncs_plain_labels() {
+		let mut doc = Document::new();
+		let body = doc.body();
+		let props = |slot_title: &str, plain_title: &str| {
+			Tabs::<()>::default()
+				.tabs(vec![
+					Tab::new("rich", "Static 0").label_slot(),
+					Tab::new("slot", slot_title).label_slot(),
+					Tab::new("plain", plain_title),
+				])
+				.selected("rich")
+		};
+		let root = doc.mount_component::<Tabs<()>>(body, props("Initial", "Plain 0"));
+		let buttons = doc.children(root).to_vec();
+		let rich_slot = doc
+			.children(buttons[0])
+			.iter()
+			.copied()
+			.find(|&n| doc.has_class(n, "kit-tab-label"))
+			.expect("rich label slot");
+		let slot_only = doc
+			.children(buttons[1])
+			.iter()
+			.copied()
+			.find(|&n| doc.has_class(n, "kit-tab-label"))
+			.expect("plain label slot");
+
+		// Simulate a host rendering multi-span rich content into the slot:
+		// `set_text(slot, "")` reuses the single fallback text node in place,
+		// then spans are appended after it.
+		doc.set_text(rich_slot, "");
+		let first = doc.create(Tag::Span);
+		doc.append_text(first, "Static ");
+		doc.append(rich_slot, first);
+		let second = doc.create(Tag::Span);
+		doc.append_text(second, "0");
+		doc.append(rich_slot, second);
+		assert_eq!(doc.text_content(rich_slot), "Static 0");
+
+		// Patching again must not write `tab.label` back into the reused
+		// fallback text node alongside the rich spans, while untouched
+		// `label_slot` tabs and plain tabs continue syncing their labels.
+		doc.patch_component::<Tabs<()>>(root, props("Renamed", "Plain 1"));
+		assert_eq!(doc.text_content(rich_slot), "Static 0");
+		assert_eq!(doc.text_content(slot_only), "Renamed");
+		assert_eq!(doc.text_content(buttons[2]), "Plain 1");
 	}
 }

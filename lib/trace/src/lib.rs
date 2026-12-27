@@ -140,7 +140,6 @@ pub mod summary;
 pub use crash::crash_context;
 #[cfg(native)]
 pub use native::image_base;
-#[cfg(native)]
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::filter::Targets;
 
@@ -336,8 +335,9 @@ fn ours(config: &Config<'_>) -> Vec<String> {
 		.collect()
 }
 
-/// `warn` for dependencies and `level` for every target in `ours`, then
-/// `extra` (the log's default with `info`, a profile's with `trace`).
+/// Default profile directives: `warn` for dependencies, `level` for every
+/// target in `ours`, then the app's `extra` directives.
+#[cfg(any(native, test))]
 fn directives(ours: &[String], level: &str, extra: Option<&str>) -> String {
 	let mut directives = String::from("warn");
 	for target in ours {
@@ -356,9 +356,9 @@ fn directives(ours: &[String], level: &str, extra: Option<&str>) -> String {
 /// The log's filter without `<prefix>_LOG`: our targets from `info`,
 /// dependencies from `warn`.
 fn log_default(ours: &[String]) -> Targets {
-	directives(ours, "info", None)
-		.parse()
-		.expect("the default directives parse")
+	Targets::new()
+		.with_default(LevelFilter::WARN)
+		.with_targets(ours.iter().map(|target| (target, LevelFilter::INFO)))
 }
 
 /// The directives `var` (`STENCIL_LOG`) sets (`None` when unset or blank),
@@ -426,6 +426,24 @@ mod tests {
 		);
 		let app = ours(&Config::new("App", "app").with_targets(&["myapp"]));
 		assert_eq!(directives(&app, "info", None), "warn,stencil=info,myapp=info");
+	}
+
+	#[test]
+	fn log_default_treats_targets_as_literal_prefixes() {
+		let config = Config::new("App", "app").with_targets(&["myapp", "app=debug", "a,b"]);
+		let ours = ours(&config);
+		let filter = log_default(&ours);
+		assert_eq!(filter.default_level(), Some(LevelFilter::WARN));
+		let mut targets = filter.iter().collect::<Vec<_>>();
+		targets.sort_unstable();
+		assert_eq!(targets, [
+			("a,b", LevelFilter::INFO),
+			("app=debug", LevelFilter::INFO),
+			("myapp", LevelFilter::INFO),
+			("stencil", LevelFilter::INFO),
+		]);
+		#[cfg(native)]
+		assert_eq!(dependency_level(&filter, &ours), LevelFilter::WARN);
 	}
 
 	#[test]

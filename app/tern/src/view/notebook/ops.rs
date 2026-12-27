@@ -648,7 +648,7 @@ fn toggle_selected(app: &mut Tern, id: u64, what: Toggle) {
 		}
 	}
 	if what != Toggle::Numbers {
-		model.changed = true;
+		model.touched();
 	}
 }
 
@@ -659,7 +659,7 @@ pub fn toggle_input(app: &mut Tern, id: u64, key: u32) {
 	{
 		let on = !cell.input_hidden();
 		cell.set_input_hidden(on);
-		model.changed = true;
+		model.touched();
 	}
 	app.render();
 }
@@ -671,7 +671,7 @@ pub fn toggle_output(app: &mut Tern, id: u64, key: u32) {
 	{
 		let on = !cell.output_hidden();
 		cell.set_output_hidden(on);
-		model.changed = true;
+		model.touched();
 	}
 	app.render();
 }
@@ -684,7 +684,7 @@ pub fn toggle_heading(app: &mut Tern, id: u64, key: u32) {
 	{
 		let on = !cell.heading_collapsed();
 		cell.set_heading_collapsed(on);
-		model.changed = true;
+		model.touched();
 		if on
 			&& folds(model).hidden.contains(&model.selection.active)
 			&& let Some(index) = model.index(key)

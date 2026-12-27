@@ -252,6 +252,66 @@ fn a_modal_sheet_dims_the_layer_and_a_plain_one_does_not() {
 	}
 }
 
+#[cfg(native)]
+#[test]
+fn dismissing_a_sheet_does_not_replay_the_reader_welcome_glow() {
+	let mut pane = Pane::new();
+	pane.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "welcome", "k": "card", "p": {"role": "omp.welcome"}},
+		]}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "composer", "k": "col", "p": {"role": "omp.editor"}, "c": [
+				{"id": "input", "k": "editor", "p": {"text": ""}},
+			]},
+		]}],
+		["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
+	]));
+	pane.sync();
+	let gpu = gfx::Gpu::new().expect("GPU");
+	let mut renderer = gfx::Renderer::new(&gpu);
+	let mut capture = |pane: &mut Pane| {
+		let ui = &mut pane.app.ui;
+		let size = ui.viewport;
+		let (scene, fonts) = ui.frame(&gpu, &mut renderer);
+		renderer.render_to_image(
+			&gpu,
+			scene,
+			fonts,
+			size.w as u32,
+			size.h as u32,
+			1.0,
+			stencil_ui::color::Rgba::WHITE,
+		)
+	};
+	pane.pass(250.0);
+	let arriving = capture(&mut pane);
+	pane.pass(2750.0);
+	let before = capture(&mut pane);
+	let composer = pane.el("composer").expect("Reader composer");
+	let rect = pane.app.ui.rect(composer).raw();
+	let left = (rect.x + rect.w * 0.1) as u32;
+	let right = (rect.x + rect.w * 0.9) as u32;
+	let top = rect.bottom().ceil() as u32;
+	let matches = |image: &gfx::Image| {
+		(top..top + 28)
+			.all(|row| (left..right).all(|col| image.pixel(col, row) == before.pixel(col, row)))
+	};
+	assert!(!matches(&arriving), "the welcome glow was visible below the composer");
+
+	pane.frame(json!([["add", "report", "layer", null, {"id": "report", "k": "overlay",
+		"p": {"role": "omp.overlay.report", "modal": true, "head": "Context Window"}}]]));
+	pane.sync();
+	pane.pass(500.0);
+	assert!(pane.view.covered());
+	pane.frame(json!([["del", "report"]]));
+	pane.sync();
+	assert!(!pane.view.covered());
+	assert!(matches(&capture(&mut pane)), "glow replayed at dismissal");
+	pane.pass(230.0);
+	assert!(matches(&capture(&mut pane)), "glow replayed after dismissal");
+}
+
 /// A plain screen surface (its `main` and `layer` side by side with no
 /// stacking of their own, as the pane cover holds them) with `content` in
 /// `main` and a full-size modal sheet of 20 wide clickable rows

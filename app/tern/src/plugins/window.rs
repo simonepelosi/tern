@@ -809,7 +809,7 @@ impl WindowPlugin {
 			data: package.data_dir(paths),
 			wake: wake.clone(),
 			// Real time in a window; a headless session's virtual time, so
-			// its `wait` fires them ([`poll`] and [`wake_for_timers`] turn
+			// its `wait` fires them ([`poll`] and [`schedule_poll`] turn
 			// their deadlines into delays for `Tern::wake_for_plugins`).
 			clock,
 		})?;
@@ -1334,7 +1334,7 @@ fn event_table(lua: &Lua, event: &Event) -> mlua::Result<Table> {
 			t.set("pane", lua_id(*pane))?;
 		},
 		Event::TabCreated { tab } | Event::TabClosed { tab } => t.set("tab", lua_id(*tab))?,
-		Event::CommandStarted { pane, line } => {
+		Event::CommandStarted { pane, line, .. } => {
 			t.set("pane", lua_id(*pane))?;
 			t.set("line", line.as_str())?;
 		},
@@ -1618,17 +1618,16 @@ fn learn_repos(app: &mut Tern) {
 /// plugins), then puts it back: installs the sheets and reads the
 /// registrations the call made, runs a reload asked meanwhile, and (with
 /// `render`) re-renders when the call changed the session or queued
-/// toasts. Code run outside [`poll`] has none after it, so a timer it armed
-/// gets its poll scheduled here ([`wake_for_timers`]).
+/// toasts. Code run outside [`poll`] has none after it, so schedule one
+/// for any events it queued or timers it armed.
 fn with<R>(app: &mut Tern, render: bool, f: impl FnOnce(&mut Window, &mut Tern) -> R) -> R {
 	let out = with_inner(app, render, f);
-	wake_for_timers(app);
+	schedule_poll(app);
 	out
 }
 
-/// [`with`] without scheduling the poll for the plugins' timers: [`poll`]
-/// reads their deadlines itself at its end, so its own entry skips the
-/// second scan.
+/// [`with`] without scheduling the next poll: [`poll`] checks for more
+/// work itself at its end, so its own entry skips the second scan.
 fn with_inner<R>(app: &mut Tern, render: bool, f: impl FnOnce(&mut Window, &mut Tern) -> R) -> R {
 	let mut window = std::mem::take(&mut app.plugins);
 	app.plugins.host.out = true;
@@ -1662,11 +1661,16 @@ fn with_inner<R>(app: &mut Tern, render: bool, f: impl FnOnce(&mut Window, &mut 
 	out
 }
 
-/// When the plugins' earliest timer or pause end is due, as a real instant:
-/// a manual clock (headless) is virtual, so the wait is as many real
-/// milliseconds as it has left.
-fn timers_deadline(window: &Window, real: Instant) -> Option<Instant> {
-	window
+/// When to poll next, as a real instant: at once for queued events, else when
+/// the plugins' earliest timer or budget notice is due. A callback can queue
+/// events after the poll took its batch, or outside a poll altogether.
+fn poll_deadline(app: &Tern, real: Instant) -> Option<Instant> {
+	if !app.session.plugin.events.is_empty() {
+		return Some(real);
+	}
+	// A manual clock (headless) is virtual, so the wait is as many real
+	// milliseconds as it has left.
+	app.plugins
 		.registry
 		.plugins
 		.iter()
@@ -1679,16 +1683,15 @@ fn timers_deadline(window: &Window, real: Instant) -> Option<Instant> {
 					at
 				}
 			});
-			timer.into_iter().chain(p.vm.pause_end())
+			timer.into_iter().chain(p.vm.notice_deadline())
 		})
 		.min()
 }
 
-/// Schedules the window's poll for the plugins' earliest timer, for code
-/// that ran outside [`poll`]; a poll already scheduled for then or earlier
-/// stays the only one ([`Tern::wake_for_plugins`]).
-fn wake_for_timers(app: &mut Tern) {
-	if let Some(due) = timers_deadline(&app.plugins, Instant::now()) {
+/// Schedules a poll for work left by code that ran outside [`poll`].
+/// An earlier scheduled poll stays the only one ([`Tern::wake_for_plugins`]).
+fn schedule_poll(app: &mut Tern) {
+	if let Some(due) = poll_deadline(app, Instant::now()) {
 		app.wake_for_plugins(due);
 	}
 }
@@ -1828,7 +1831,7 @@ pub fn reload(app: &mut Tern) {
 	if settled {
 		window_start(app);
 	}
-	wake_for_timers(app);
+	schedule_poll(app);
 	app.render();
 }
 
@@ -2010,7 +2013,7 @@ pub fn reload_one(app: &mut Tern, id: &str) {
 	app.plugins = window;
 	settle(app);
 	crate::view::keys::apply(app);
-	wake_for_timers(app);
+	schedule_poll(app);
 	app.render();
 }
 
@@ -2976,7 +2979,7 @@ pub fn poll(app: &mut Tern) -> Option<Instant> {
 	if more {
 		return Some(real);
 	}
-	let deadline = timers_deadline(&app.plugins, real)
+	let deadline = poll_deadline(app, real)
 		.into_iter()
 		.chain(app.plugins.agents.due)
 		.min();

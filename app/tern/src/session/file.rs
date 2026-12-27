@@ -1174,6 +1174,18 @@ impl Session {
 		true
 	}
 
+	/// File block `id` shows its file at the path of `to`, where another
+	/// window put it, keeping its text, dirty state and view: its epoch.
+	pub fn move_file(&mut self, id: u64, to: &FileRef) -> Option<u64> {
+		let pane = self.pane_mut(id)?;
+		let block = pane.file_mut()?;
+		block.file = to.clone();
+		let epoch = block.epoch;
+		pane.dir.path = to.dir();
+		self.touch();
+		Some(epoch)
+	}
+
 	/// A tree rename or move: blocks showing `from` (or a file under it,
 	/// when it was a directory) show the file at its new path, keeping
 	/// their text, dirty state and view.
@@ -1438,8 +1450,13 @@ impl Session {
 	/// host) and focuses it; its block id, `None` when the host is not
 	/// attached.
 	pub fn new_note(&mut self) -> Option<u64> {
+		self.new_note_on(self.current_host())
+	}
+
+	/// [`Self::new_note`] on `host`.
+	pub fn new_note_on(&mut self, host: HostId) -> Option<u64> {
 		let id = self.new_note_id();
-		let file = FileRef::note(self.current_host(), &id);
+		let file = FileRef::note(host, &id);
 		self
 			.open_file(&Open::new(file, Where::Beside))
 			.map(|o| o.id)

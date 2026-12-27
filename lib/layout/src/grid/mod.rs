@@ -24,13 +24,16 @@ mod types;
 
 use self::{
 	alignment::{align_and_position_item, align_tracks},
-	item::GridItem,
 	placement::{CellOccupancyMatrix, compute_grid_size_estimate, place_grid_items, primary_axis},
 	track_sizing::{
 		determine_if_item_crosses_flexible_or_intrinsic_tracks, resolve_item_track_indexes,
 		track_sizing_algorithm,
 	},
-	types::{GridTrack, Placement, TrackCounts},
+	types::TrackCounts,
+};
+pub(crate) use self::{
+	item::GridItem,
+	types::{GridTrack, Placement},
 };
 use crate::{
 	absolute::{self, Area, Candidate, StaticPosition},
@@ -204,10 +207,63 @@ impl Container {
 /// Resolves the explicit grid, places the items (resolving the implicit
 /// grid), sizes the tracks, aligns the tracks and items, and places the
 /// absolutely positioned children in their grid areas.
-#[expect(clippy::too_many_lines, reason = "the grid algorithm's phases, in order")]
 pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> LayoutOutput {
-	let LayoutInput { known_dimensions, run_mode, .. } = input;
+	let run_mode = input.run_mode;
 
+	let container = Container::new(&*tree, node, input);
+	let outer_node_size = container.outer_node_size;
+
+	// Short-circuit layout if the container's size is fully determined by the
+	// container's size and the run mode is ComputeSize (and thus the
+	// container's size is all that we're interested in)
+	if run_mode == RunMode::ComputeSize {
+		if let Size { width: Some(width), height: Some(height) } = outer_node_size {
+			return LayoutOutput::from_outer_size(Size { width, height });
+		}
+
+		// We can also short-circuit if the width is known and only the width has
+		// been requested.
+		if input.axis == RequestedAxis::Horizontal
+			&& let Some(width) = outer_node_size.width
+		{
+			return LayoutOutput::from_outer_size(Size { width, height: 0.0 });
+		}
+	}
+
+	let mut items = crate::scratch::take(tree, |s| &mut s.grid_items);
+	let mut placements = crate::scratch::take(tree, |s| &mut s.grid_placements);
+	let mut columns = crate::scratch::take(tree, |s| &mut s.grid_tracks);
+	let mut rows = crate::scratch::take(tree, |s| &mut s.grid_tracks);
+	let output = layout_with_scratch(
+		tree,
+		node,
+		input,
+		container,
+		&mut items,
+		&mut placements,
+		&mut columns,
+		&mut rows,
+	);
+	crate::scratch::give(tree, |s| &mut s.grid_tracks, rows);
+	crate::scratch::give(tree, |s| &mut s.grid_tracks, columns);
+	crate::scratch::give(tree, |s| &mut s.grid_placements, placements);
+	crate::scratch::give(tree, |s| &mut s.grid_items, items);
+	output
+}
+
+#[expect(clippy::too_many_lines, reason = "the grid algorithm's phases, in order")]
+#[expect(clippy::too_many_arguments, reason = "reused per-pass scratch buffers")]
+fn layout_with_scratch(
+	tree: &mut impl LayoutTree,
+	node: NodeId,
+	input: LayoutInput,
+	container: Container,
+	items: &mut Vec<GridItem>,
+	placements: &mut Vec<InBothAbsAxis<Line<Placement>>>,
+	columns: &mut Vec<GridTrack>,
+	rows: &mut Vec<GridTrack>,
+) -> LayoutOutput {
+	let LayoutInput { known_dimensions, run_mode, .. } = input;
 	let Container {
 		padding,
 		border,
@@ -227,24 +283,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		inner_min_size,
 		inner_max_size,
 		mut inner_node_size,
-	} = Container::new(&*tree, node, input);
-
-	// Short-circuit layout if the container's size is fully determined by the
-	// container's size and the run mode is ComputeSize (and thus the
-	// container's size is all that we're interested in)
-	if run_mode == RunMode::ComputeSize {
-		if let Size { width: Some(width), height: Some(height) } = outer_node_size {
-			return LayoutOutput::from_outer_size(Size { width, height });
-		}
-
-		// We can also short-circuit if the width is known and only the width has
-		// been requested.
-		if input.axis == RequestedAxis::Horizontal
-			&& let Some(width) = outer_node_size.width
-		{
-			return LayoutOutput::from_outer_size(Size { width, height: 0.0 });
-		}
-	}
+	} = container;
 
 	// 2. Resolve the explicit grid: repeat the auto repetitions to fill the
 	//    container, then clamp to MAX_GRID_TRACKS tracks in each axis
@@ -274,8 +313,10 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 	//    `display: none` children do not take part in grid placement and do not
 	//    create implicit tracks.
 	let child_count = tree.children(node).len();
-	let mut items: Vec<GridItem> = Vec::with_capacity(child_count);
-	let mut placements = Vec::with_capacity(child_count);
+	items.clear();
+	placements.clear();
+	items.reserve(child_count);
+	placements.reserve(child_count);
 	for &child in tree.children(node) {
 		let child_style = tree.flow_style(child);
 		if child_style.display == Display::None || child_style.position == Position::Absolute {
@@ -290,7 +331,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 
 	// 4. Implicit Grid: Estimate Track Counts
 	let (est_col_counts, est_row_counts) =
-		compute_grid_size_estimate(explicit_col_count, explicit_row_count, &placements);
+		compute_grid_size_estimate(explicit_col_count, explicit_row_count, placements);
 
 	// 5. Grid Item Placement
 	// Match items (children) to a definite grid position (row start/end and
@@ -298,7 +339,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 	let flow = tree.style(node).grid_auto_flow;
 	let mut cell_occupancy_matrix =
 		CellOccupancyMatrix::with_track_counts(est_col_counts, est_row_counts, primary_axis(flow));
-	place_grid_items(&mut cell_occupancy_matrix, &mut items, &placements, flow.is_dense());
+	place_grid_items(&mut cell_occupancy_matrix, items, placements, flow.is_dense());
 
 	// Extract track counts from previous step (auto-placement can expand the
 	// number of tracks)
@@ -310,31 +351,33 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 	// This resolves the min and max track sizing functions for all tracks and
 	// gutters, and collapses the empty `auto-fit` ones
 	let style = tree.flow_style(node);
-	let mut columns = initialize_grid_tracks(
+	initialize_grid_tracks(
 		&cell_occupancy_matrix,
 		AbsoluteAxis::Horizontal,
 		&style.grid_template_columns,
 		repetitions.width,
 		&style.grid_auto_columns,
 		style.gap.width,
+		columns,
 	);
-	let mut rows = initialize_grid_tracks(
+	initialize_grid_tracks(
 		&cell_occupancy_matrix,
 		AbsoluteAxis::Vertical,
 		&style.grid_template_rows,
 		repetitions.height,
 		&style.grid_auto_rows,
 		style.gap.height,
+		rows,
 	);
 
 	// 6. Track Sizing
 
 	// Convert grid placements in origin-zero coordinates to indexes into the
 	// GridTrack (rows and columns) vectors
-	resolve_item_track_indexes(&mut items, final_col_counts, final_row_counts);
+	resolve_item_track_indexes(items, final_col_counts, final_row_counts);
 	// For each item, and in each axis, determine whether the item crosses any
 	// flexible (fr) tracks
-	determine_if_item_crosses_flexible_or_intrinsic_tracks(&mut items, &columns, &rows);
+	determine_if_item_crosses_flexible_or_intrinsic_tracks(items, columns, rows);
 
 	// Determine if the grid has any baseline aligned items
 	let has_baseline_aligned_item = items
@@ -351,9 +394,9 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		align_content,
 		available_grid_space,
 		inner_node_size,
-		&mut columns,
-		&mut rows,
-		&mut items,
+		columns,
+		rows,
+		items,
 		max_track_size_estimate,
 		has_baseline_aligned_item,
 	);
@@ -372,7 +415,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		return LayoutOutput::from_outer_size(Size { width, height: 0.0 });
 	}
 
-	for item in &mut items {
+	for item in items.iter_mut() {
 		item.grid_area_size_cache = None;
 	}
 
@@ -386,9 +429,9 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		justify_content,
 		available_grid_space,
 		inner_node_size,
-		&mut rows,
-		&mut columns,
-		&mut items,
+		rows,
+		columns,
+		items,
 		base_size_estimate,
 		false, // Row sizing applies no baseline shims.
 	);
@@ -441,7 +484,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 
 	if rerun_column_sizing {
 		// Clear intrinsic width caches
-		for item in &mut items {
+		for item in items.iter_mut() {
 			item.grid_area_size_cache = None;
 			item.min_content_contribution_cache.width = None;
 			item.max_content_contribution_cache.width = None;
@@ -458,8 +501,8 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 				tree,
 				item,
 				AbstractAxis::Inline,
-				&columns,
-				&rows,
+				columns,
+				rows,
 				inner_node_size,
 			);
 			intrinsic_column_contribution_changed |= has_changed;
@@ -481,7 +524,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 
 	if rerun_row_sizing {
 		// Clear intrinsic height caches
-		for item in &mut items {
+		for item in items.iter_mut() {
 			item.grid_area_size_cache = None;
 			item.min_content_contribution_cache.height = None;
 			item.max_content_contribution_cache.height = None;
@@ -500,9 +543,9 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 			align_content,
 			available_grid_space,
 			inner_node_size,
-			&mut columns,
-			&mut rows,
-			&mut items,
+			columns,
+			rows,
+			items,
 			base_size_estimate,
 			has_baseline_aligned_item,
 		);
@@ -519,8 +562,8 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 					tree,
 					item,
 					AbstractAxis::Block,
-					&rows,
-					&columns,
+					rows,
+					columns,
 					inner_node_size,
 				);
 				intrinsic_row_contribution_changed |= has_changed;
@@ -540,9 +583,9 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 			justify_content,
 			available_grid_space,
 			inner_node_size,
-			&mut rows,
-			&mut columns,
-			&mut items,
+			rows,
+			columns,
+			items,
 			base_size_estimate,
 			false, // Row sizing applies no baseline shims.
 		);
@@ -577,7 +620,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		container_content_box.get(AbstractAxis::Inline),
 		Line { start: padding.left, end: padding.right },
 		Line { start: border.left, end: border.right },
-		&mut columns,
+		columns,
 		justify_content,
 		content_overflow.end,
 	);
@@ -586,7 +629,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		container_content_box.get(AbstractAxis::Block),
 		Line { start: padding.top, end: padding.bottom },
 		Line { start: border.top, end: border.bottom },
-		&mut rows,
+		rows,
 		align_content,
 		content_overflow.start,
 	);
@@ -598,7 +641,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		InBothAbsAxis { horizontal: justify_items, vertical: align_items };
 
 	// Position in-flow children (stored in items vector)
-	for item in &mut items {
+	for item in items.iter_mut() {
 		let grid_area = Rect {
 			top:    rows[item.row_indexes.start as usize + 1].offset,
 			bottom: rows[item.row_indexes.end as usize].offset,
@@ -631,7 +674,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		top:    absolute_position_offset.y,
 		bottom: absolute_position_offset.y + absolute_position_area.height,
 	};
-	let mut candidates = Vec::new();
+	let mut candidates = crate::scratch::take(tree, |s| &mut s.abs_candidates);
 	for index in 0..tree.children(node).len() {
 		let child = tree.children(node)[index];
 		let child_style = tree.flow_style(child);
@@ -656,19 +699,19 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 			grid_column,
 			final_row_counts,
 			final_col_counts,
-			&rows,
-			&columns,
+			rows,
+			columns,
 			border,
 			container_border_box,
 		);
 		// The containing block: the grid area its placement names, sides naming
 		// `auto` or a line outside the grid falling back to the padding box
 		// (https://www.w3.org/TR/css-grid-1/#abspos-items)
-		let columns_area = absolute_grid_axis(grid_column, final_col_counts, &columns, Line {
+		let columns_area = absolute_grid_axis(grid_column, final_col_counts, columns, Line {
 			start: padding_box.left,
 			end:   padding_box.right,
 		});
-		let rows_area = absolute_grid_axis(grid_row, final_row_counts, &rows, Line {
+		let rows_area = absolute_grid_axis(grid_row, final_row_counts, rows, Line {
 			start: padding_box.top,
 			end:   padding_box.bottom,
 		});
@@ -737,6 +780,7 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		Baselines::from_first(grid_container_baseline),
 	);
 	absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
+	crate::scratch::give(tree, |s| &mut s.abs_candidates, candidates);
 	output
 }
 
@@ -816,9 +860,11 @@ fn initialize_grid_tracks(
 	repetitions: u16,
 	auto_tracks: &[TrackSize],
 	gap: Length,
-) -> Vec<GridTrack> {
+	tracks: &mut Vec<GridTrack>,
+) {
 	let counts = occupancy.track_counts(axis);
-	let mut tracks = Vec::with_capacity((counts.len() * 2) + 1);
+	tracks.clear();
+	tracks.reserve((counts.len() * 2) + 1);
 	tracks.push(GridTrack::gutter(gap));
 
 	/// `grid-auto-rows`/`-columns: auto`.
@@ -838,7 +884,7 @@ fn initialize_grid_tracks(
 	let n = auto_tracks.len();
 	let before = usize::from(counts.negative_implicit);
 	for k in (1..=before).rev() {
-		push(&mut tracks, &auto_tracks[n - 1 - (k - 1) % n]);
+		push(tracks, &auto_tracks[n - 1 - (k - 1) % n]);
 	}
 	let mut collapsed = false;
 	for (index, (track, fit)) in template
@@ -846,7 +892,7 @@ fn initialize_grid_tracks(
 		.take(usize::from(counts.explicit))
 		.enumerate()
 	{
-		push(&mut tracks, track);
+		push(tracks, track);
 		if fit && occupancy.is_empty_track(axis, before + index) {
 			let at = tracks.len() - 2;
 			tracks[at].collapse();
@@ -858,11 +904,11 @@ fn initialize_grid_tracks(
 		.cycle()
 		.take(usize::from(counts.positive_implicit))
 	{
-		push(&mut tracks, track);
+		push(tracks, track);
 	}
 
 	if collapsed {
-		collapse_gutters(&mut tracks);
+		collapse_gutters(tracks);
 	}
 	// Mark first and last grid lines as collapsed
 	if let Some(first) = tracks.first_mut() {
@@ -871,7 +917,6 @@ fn initialize_grid_tracks(
 	if let Some(last) = tracks.last_mut() {
 		last.collapse();
 	}
-	tracks
 }
 
 /// Collapses the gutters beside collapsed tracks: the gutters of a run of

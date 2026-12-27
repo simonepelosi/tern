@@ -19,6 +19,7 @@
 #   OSC 2              the window title: the directory, or the running command
 #   CSI 5 SP q         the cursor is a bar while the prompt is up
 #   CSI 2 SP q         the cursor is a block while a command runs
+#   CSI ? 1 l          the cursor keys are reset, before each prompt
 #
 # The marks are part of the prompt nu draws: the start in front of
 # PROMPT_COMMAND, the end after the prompt indicator (whichever of the
@@ -28,7 +29,10 @@
 # prompt set later (by hand, or by an overlay) is taken over at the next
 # prompt. nu's own marks, directory and title (`$env.config.shell_integration`
 # osc133, osc7 and osc9_9, osc2) are turned off where the integration sends
-# them instead: nu's command mark carries no command line.
+# them instead: nu's command mark carries no command line. So is its reset of
+# the cursor keys (reset_application_mode), which nu sends before the command
+# is marked finished: there it reads as the command's own, and an interactive
+# program's output gets no native view.
 #
 # `ssh` (ssh.nu, which gives the host a TERM it knows) and the ACP agent
 # CLIs (acp.nu) are files of their own, which the terminal has nu read after
@@ -93,8 +97,15 @@ do --env {
 		try { ^id -u | str trim | into int } catch { null }
 	}
 
+	# Whether nu resets the cursor keys after a command line, for a program
+	# that left them in application mode.
+	let reset_keys = $marks and ($env.config.shell_integration?.reset_application_mode? | default false)
+
 	try {
-		if $marks { $env.config.shell_integration.osc133 = false }
+		if $marks {
+			$env.config.shell_integration.osc133 = false
+			$env.config.shell_integration.reset_application_mode = false
+		}
 		if $cwd {
 			$env.config.shell_integration.osc7 = false
 			$env.config.shell_integration.osc9_9 = false
@@ -393,6 +404,7 @@ do --env {
 		if $env.__tern.ran and $marks {
 			do $emit $"\e]133;D;($env.LAST_EXIT_CODE? | default 0)\a"
 		}
+		if $reset_keys { do $emit "\e[?1l" }
 	}
 
 	# Last of the prompt hooks: what the user's hooks changed is in.

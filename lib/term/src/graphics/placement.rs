@@ -98,11 +98,19 @@ impl Placement {
 	}
 }
 
+/// The most cells a placement covers in either direction. A client may ask for
+/// any `u32`; this leaves room to add the size to an `i32` position.
+pub const MAX_CELLS: u32 = 1 << 30;
+
 /// Compute how many cells the placement covers, from the cells the client asked
-/// for and the aspect ratio of the source rectangle, exactly as kitty does.
+/// for and the aspect ratio of the source rectangle, as kitty does. A source
+/// rectangle outside the image is empty and has no aspect ratio: the direction
+/// the client left open is then zero cells.
 pub fn update_dest_rect(placement: &mut Placement, cell: CellSize) {
 	let cw = cell.width.max(1) as f64;
 	let ch = cell.height.max(1) as f64;
+	placement.num_cols = placement.num_cols.min(MAX_CELLS);
+	placement.num_rows = placement.num_rows.min(MAX_CELLS);
 	let auto_cols = placement.num_cols == 0;
 	let auto_rows = placement.num_rows == 0;
 	let mut num_cols = placement.num_cols;
@@ -114,7 +122,7 @@ pub fn update_dest_rect(placement: &mut Placement, cell: CellSize) {
 			if f64::from(t) > f64::from(num_cols) * cw {
 				num_cols += 1;
 			}
-		} else {
+		} else if placement.src_height > 0.0 {
 			let height_px = ch * f64::from(num_rows) + f64::from(placement.cell_y_offset);
 			let width_px =
 				height_px * f64::from(placement.src_width) / f64::from(placement.src_height);
@@ -128,15 +136,15 @@ pub fn update_dest_rect(placement: &mut Placement, cell: CellSize) {
 			if f64::from(t) > f64::from(num_rows) * ch {
 				num_rows += 1;
 			}
-		} else {
+		} else if placement.src_width > 0.0 {
 			let width_px = cw * f64::from(num_cols) + f64::from(placement.cell_x_offset);
 			let height_px =
 				width_px * f64::from(placement.src_height) / f64::from(placement.src_width);
 			num_rows = (height_px / ch).ceil() as u32;
 		}
 	}
-	placement.effective_num_cols = num_cols;
-	placement.effective_num_rows = num_rows;
+	placement.effective_num_cols = num_cols.min(MAX_CELLS);
+	placement.effective_num_rows = num_rows.min(MAX_CELLS);
 }
 
 /// Where a placement ends up on screen.
@@ -311,6 +319,24 @@ mod tests {
 		// Two 10x20 cells are 40px tall, a 50x100 image fits in 20px of that.
 		let p = placement(50.0, 100.0, 0, 2);
 		assert_eq!((p.effective_num_cols, p.effective_num_rows), (2, 2));
+	}
+
+	#[test]
+	fn an_empty_source_has_no_aspect_ratio() {
+		let p = placement(0.0, 1.0, 1, 0);
+		assert_eq!((p.effective_num_cols, p.effective_num_rows), (1, 0));
+		let p = placement(1.0, 0.0, 0, 1);
+		assert_eq!((p.effective_num_cols, p.effective_num_rows), (0, 1));
+	}
+
+	#[test]
+	fn a_huge_size_still_has_a_last_row() {
+		for n in [i32::MAX as u32, 1 << 31, u32::MAX] {
+			let mut p = placement(1.0, 1.0, n, n);
+			assert_eq!((p.effective_num_cols, p.effective_num_rows), (MAX_CELLS, MAX_CELLS));
+			p.start_row = 100;
+			assert_eq!(p.last_row(), 99 + (1 << 30));
+		}
 	}
 
 	#[test]

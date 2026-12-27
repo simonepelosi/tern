@@ -36,12 +36,24 @@ pub struct SvgInk {
 /// A row without ink.
 const EMPTY: (f32, f32) = (f32::INFINITY, f32::NEG_INFINITY);
 
+/// Maximum row count allocated for a single SVG glyph ink pass.
+const MAX_INK_ROWS: usize = 8_192;
+
+fn row_span(bounds: Rect) -> (i32, usize) {
+	if !bounds.y.is_finite() || !bounds.h.is_finite() || bounds.h <= 0.0 {
+		return (0, 0);
+	}
+	let first = bounds.y.floor() as i64;
+	let last = bounds.bottom().ceil() as i64;
+	let count = last.saturating_sub(first).clamp(0, MAX_INK_ROWS as i64) as usize;
+	(first.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32, count)
+}
+
 impl SvgInk {
 	/// The ink of `node` through `to_px` (document units to px) in the rows
 	/// `bounds` (px) covers: its own effects apply, its ancestors' do not.
 	pub(super) fn of(node: &Node, to_px: Affine2, bounds: Rect) -> Self {
-		let first = bounds.y.floor() as i32;
-		let count = (bounds.bottom().ceil() as i32 - first).max(0) as usize;
+		let (first, count) = row_span(bounds);
 		let mut ink = Self { first, rows: vec![EMPTY; count] };
 		ink.node(node, to_px);
 		ink
@@ -49,8 +61,7 @@ impl SvgInk {
 
 	/// [`Self::of`] a whole group (a document's root).
 	pub(super) fn of_group(group: &Group, to_px: Affine2, bounds: Rect) -> Self {
-		let first = bounds.y.floor() as i32;
-		let count = (bounds.bottom().ceil() as i32 - first).max(0) as usize;
+		let (first, count) = row_span(bounds);
 		let mut ink = Self { first, rows: vec![EMPTY; count] };
 		ink.group(group, to_px);
 		ink

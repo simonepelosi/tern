@@ -446,4 +446,8 @@ impl<T: LayoutTree> LayoutTree for FlowTree<'_, T> {
 	fn marker_line(&mut self, node: NodeId) -> Option<MarkerLine> {
 		self.tree.marker_line(node)
 	}
+
+	fn scratch(&mut self) -> Option<&mut crate::Scratch> {
+		self.tree.scratch()
+	}
 }

@@ -525,6 +525,28 @@ fn has_network_address() -> bool {
 			.is_ok_and(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified())
 }
 
+/// The service's standard error says when its relay link is back after a
+/// loss, and, once it has been gone for a while, that clients cannot reach
+/// the host.
+#[test]
+fn a_host_says_when_its_relay_link_comes_back_and_when_it_stays_down() {
+	let (_tmp, dir) = scratch();
+	authorize(&dir, &[&key(&dir.join("id_me"))]);
+	let runtime = tokio::runtime::Runtime::new().expect("runtime");
+	let relay = runtime
+		.block_on(LoopbackRelay::start())
+		.expect("the relay starts");
+	let server = serve_env(&dir, 0, &["--relay", relay.url().as_str()], &[]);
+	server.logged("its relay link up", |l| l.contains("relay link up"));
+	server.log.lock().clear();
+	let node = server.endpoint_id.parse().expect("an endpoint id");
+	assert!(relay.disconnect(&node), "the host had a link");
+	server.logged("its relay link up again", |l| l.contains("relay link up"));
+	drop(relay);
+	drop(runtime);
+	server.logged("its relay link down", |l| l.contains("until the link is up"));
+}
+
 /// A server on every address, linked to `relay`, that offers only its own
 /// addresses: what public STUN servers and the router say depends on the
 /// network the tests run in.
@@ -1342,6 +1364,44 @@ fn a_host_whose_udp_never_answers_is_unreachable_naming_the_way_tried_and_the_wa
 		},
 		other => panic!("a silent host got {other:?}"),
 	}
+	drop(silent);
+}
+
+/// What a reconnect attempt sent while the app was away went nowhere: the
+/// app coming back to the front starts a fresh one instead of waiting for it.
+#[test]
+fn the_app_back_in_front_replaces_an_attempt_in_flight() {
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let server = serve(&dir, 0);
+	let spec = pinned(&dir, &server, None);
+	let (client, _) = connect_with(&spec, &options(&dir, &dir.join("id_me"))).expect("logs in");
+	let first_attempt =
+		|u: &Update| matches!(u, Update::Link(LinkState::Reconnecting { attempt: 1, .. }));
+	let port = server.port;
+	drop(server);
+	// A socket in the host's place that swallows every packet, like the
+	// network of an app that left the front.
+	let silent = std::net::UdpSocket::bind(("127.0.0.1", port)).expect("bind");
+	client.check_link();
+	wait_update(&client, "the link noticing", first_attempt);
+	// Reconnecting is announced before the backoff. Wait for the handshake's
+	// long header, ignoring short headers from the old connection.
+	silent.set_read_timeout(Some(WAIT)).expect("read timeout");
+	let mut header = [0];
+	loop {
+		let (len, _) = silent.recv_from(&mut header).expect("a handshake packet");
+		if len != 0 && header[0] & 0x80 != 0 {
+			break;
+		}
+	}
+	let back = Instant::now();
+	client.check_link();
+	wait_update(&client, "a fresh attempt", first_attempt);
+	// Left alone, the first attempt waits four seconds for an answer.
+	assert!(back.elapsed() < Duration::from_secs(2), "it came after {:?}", back.elapsed());
+	client.detach();
 	drop(silent);
 }
 

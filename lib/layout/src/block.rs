@@ -58,7 +58,7 @@ fn align_content_offset(
 }
 
 /// Per-child data accumulated over the algorithm.
-struct BlockItem {
+pub(crate) struct BlockItem {
 	/// The child.
 	node_id:                  NodeId,
 	/// Tables are not stretch-sized.
@@ -202,12 +202,25 @@ pub fn layout(
 /// Block layout of `node` once its known dimensions are settled;
 /// `parent_floats` are the floats of its parent's block formatting context
 /// when it takes part in it, `None` when it is the root of its own.
-#[expect(clippy::too_many_lines, reason = "the block layout algorithm's steps")]
 fn inner(
 	tree: &mut impl LayoutTree,
 	node: NodeId,
 	input: LayoutInput,
 	parent_floats: Option<Floats<'_>>,
+) -> LayoutOutput {
+	let mut items = crate::scratch::take(tree, |s| &mut s.block_items);
+	let output = inner_with_items(tree, node, input, parent_floats, &mut items);
+	crate::scratch::give(tree, |s| &mut s.block_items, items);
+	output
+}
+
+#[expect(clippy::too_many_lines, reason = "the block layout algorithm's steps")]
+fn inner_with_items(
+	tree: &mut impl LayoutTree,
+	node: NodeId,
+	input: LayoutInput,
+	parent_floats: Option<Floats<'_>>,
+	items: &mut Vec<BlockItem>,
 ) -> LayoutOutput {
 	let LayoutInput {
 		known_dimensions,
@@ -301,14 +314,14 @@ fn inner(
 	let justify_items = style.justify_items;
 
 	// 1. Generate items
-	let mut items = generate_item_list(&*tree, node, container_content_box_size);
+	generate_item_list(&*tree, node, container_content_box_size, items);
 
 	// 2. Compute container width
 	let container_outer_width = known_dimensions.width.unwrap_or_else(|| {
 		let available_width = available_space
 			.width
 			.maybe_sub(content_box_inset.horizontal_axis_sum());
-		let intrinsic_width = determine_content_based_container_width(tree, &items, available_width)
+		let intrinsic_width = determine_content_based_container_width(tree, items, available_width)
 			+ content_box_inset.horizontal_axis_sum();
 		intrinsic_width
 			.maybe_clamp(min_size.width, max_size.width)
@@ -363,7 +376,7 @@ fn inner(
 	) = perform_final_layout_on_in_flow_children(
 		tree,
 		run_mode,
-		&mut items,
+		items,
 		container_outer_width,
 		container_percentage_resolution_height,
 		resolved_content_box_inset,
@@ -422,7 +435,7 @@ fn inner(
 		let free_space = container_inner_height - inflow_content_height;
 		let group_offset = align_content_offset(align_content, align_content_overflow, free_space);
 		first_baseline = first_baseline.map(|baseline| baseline + group_offset);
-		for item in &mut items {
+		for item in items.iter_mut() {
 			if let Some(layout) = item.final_layout.as_mut() {
 				layout.location.y += group_offset;
 			}
@@ -435,7 +448,7 @@ fn inner(
 		let any_in_flow = items.iter().any(|item| item.final_layout.is_some());
 		if any_in_flow {
 			inflow_overflow_rect = Rect::ZERO;
-			for item in &items {
+			for item in items.iter() {
 				if let Some(layout) = item.final_layout.as_ref() {
 					let contribution_location = Point {
 						x: layout.location.x - resolved_border.left,
@@ -501,7 +514,7 @@ fn inner(
 	}
 
 	// Commit deferred child layouts to the tree.
-	for item in &items {
+	for item in items.iter() {
 		if let Some(layout) = item.final_layout.as_ref() {
 			tree.set_layout(item.node_id, layout);
 		}
@@ -512,37 +525,37 @@ fn inner(
 	let absolute_position_area = final_outer_size - resolved_border.sum_axes();
 	let absolute_position_offset = Point { x: resolved_border.left, y: resolved_border.top };
 	let area = Area { size: absolute_position_area, offset: absolute_position_offset };
-	let candidates: Vec<Candidate> = items
-		.iter()
-		.filter(|item| item.position == Position::Absolute)
-		.map(|item| {
-			// The static-position rectangle of an absolutely positioned child of a
-			// block container spans the container's content box in the
-			// inline axis, and is a zero-height line at the child's
-			// hypothetical position in the block axis. The child's self-alignment
-			// properties determine how it is aligned within that rectangle.
-			// <https://www.w3.org/TR/css-position-3/#staticpos-rect>
-			let inline_area = Line {
-				start: resolved_content_box_inset.left,
-				end:   container_outer_width - resolved_content_box_inset.right,
-			};
-			let block_area = Line { start: item.static_position.y, end: item.static_position.y };
-			// A `justify_self` of `None` takes the container's `justify-items`.
-			// Block containers have no `align-items`, so an `align_self`
-			// of `None` behaves as `normal`.
-			let justify_self = item.justify_self.unwrap_or(justify_items);
-			let align_self = item.align_self.unwrap_or(AlignItems::Normal);
-			Candidate {
-				node: item.node_id,
-				static_position: Point {
-					x: StaticPosition::aligned(justify_self, inline_area),
-					y: StaticPosition::aligned(align_self, block_area),
-				},
-				area,
-				origin: absolute_position_offset,
-			}
-		})
-		.collect();
+	let mut candidates = crate::scratch::take(tree, |s| &mut s.abs_candidates);
+	for item in items.iter() {
+		if item.position != Position::Absolute {
+			continue;
+		}
+		// The static-position rectangle of an absolutely positioned child of a
+		// block container spans the container's content box in the
+		// inline axis, and is a zero-height line at the child's
+		// hypothetical position in the block axis. The child's self-alignment
+		// properties determine how it is aligned within that rectangle.
+		// <https://www.w3.org/TR/css-position-3/#staticpos-rect>
+		let inline_area = Line {
+			start: resolved_content_box_inset.left,
+			end:   container_outer_width - resolved_content_box_inset.right,
+		};
+		let block_area = Line { start: item.static_position.y, end: item.static_position.y };
+		// A `justify_self` of `None` takes the container's `justify-items`.
+		// Block containers have no `align-items`, so an `align_self`
+		// of `None` behaves as `normal`.
+		let justify_self = item.justify_self.unwrap_or(justify_items);
+		let align_self = item.align_self.unwrap_or(AlignItems::Normal);
+		candidates.push(Candidate {
+			node: item.node_id,
+			static_position: Point {
+				x: StaticPosition::aligned(justify_self, inline_area),
+				y: StaticPosition::aligned(align_self, block_area),
+			},
+			area,
+			origin: absolute_position_offset,
+		});
+	}
 
 	// A scroll container's own padding at the end of the content is part of its
 	// scrollable overflow region, so it is included in the in-flow overflow
@@ -572,6 +585,7 @@ fn inner(
 
 	// 6. Place the absolutely positioned children
 	absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
+	crate::scratch::give(tree, |s| &mut s.abs_candidates, candidates);
 
 	output
 }
@@ -582,15 +596,21 @@ fn generate_item_list(
 	tree: &impl LayoutTree,
 	node: NodeId,
 	node_inner_size: Size<Option<f32>>,
-) -> Vec<BlockItem> {
+	items: &mut Vec<BlockItem>,
+) {
 	let calc = |c, basis| tree.calc(c, basis);
 	let children = tree.children(node);
 	let parent_axes = tree.algorithm_axes();
-	let mut items = Vec::with_capacity(children.len());
+	items.clear();
+	let mut reserved = false;
 	for &child in children {
 		let child_style = tree.flow_style(child);
 		if child_style.display == Display::None {
 			continue;
+		}
+		if !reserved {
+			items.reserve(children.len());
+			reserved = true;
 		}
 		let padding = child_style
 			.padding
@@ -661,7 +681,6 @@ fn generate_item_list(
 			final_layout: None,
 		});
 	}
-	items
 }
 
 /// The offset `position: relative` gives a box by its `inset` (CSS2.2

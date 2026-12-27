@@ -17,8 +17,27 @@
 	.br {
 		display: block;
 	}
+	/* each block reads by its own first strong letter */
+	:is(p, h1, h2, h3, h4, .li-t, th, td, dt, dd, .md-summary) {
+		unicode-bidi: plaintext;
+	}
+	/* Inline code and file locations leave their paragraph's direction to the prose. */
+	:not(pre) > code,
+	span.md-loc {
+		direction: ltr;
+		unicode-bidi: isolate;
+	}
+	/* a list whose text reads right to left (`Block::reads_rtl`) hangs its markers on the right */
+	:is(ul, ol) {
+		direction: ltr;
+		&.rtl {
+			direction: rtl;
+		}
+	}
 	li > .li-t {
 		display: block;
+		/* Only the marker takes the list's direction. Prose resolves above; fences and diffs stay LTR. */
+		direction: ltr;
 	}
 	/* an empty item keeps a line, whatever its line-height: skins drawing their
 	   bullets as an absolute ::before would otherwise lay them over what follows
@@ -41,17 +60,17 @@
 	}
 	ul.tasks li ul {
 		list-style-type: disc;
-		padding-left: 22px;
+		padding-inline-start: 22px;
 		li {
 			display: list-item;
-			padding-left: 3px;
+			padding-inline-start: 3px;
 		}
 		&.tasks {
 			list-style-type: none;
-			padding-left: 0;
+			padding-inline-start: 0;
 			li {
 				display: flex;
-				padding-left: 0;
+				padding-inline-start: 0;
 			}
 		}
 	}

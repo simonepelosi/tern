@@ -114,8 +114,8 @@
 				var(--tn-card-in) - 26px * var(--tn-zoom, 1) - var(--tn-wg-lift) - var(--tn-inset)
 			);
 			.ft-body {
-				padding-bottom: 28px;
-				scroll-padding-bottom: 28px;
+				--ft-end: 28px;
+				scroll-padding-bottom: var(--ft-end);
 				mask-image: linear-gradient(#000 calc(100% - 28px), transparent);
 				&.scrolled {
 					mask-image: linear-gradient(
@@ -683,7 +683,11 @@
 		overflow-y: auto;
 		overflow-x: hidden;
 		outline: none;
-		padding-bottom: 6px;
+		padding-bottom: var(--ft-end, 6px);
+		/* Keep room for the name field as well as the fade over the widget bar. */
+		&.naming {
+			padding-bottom: calc(var(--ft-end, 6px) + 24px);
+		}
 	}
 	/* the selection's label color changes at once (macOS source lists), only the background fades: a color transition
    would restyle the label on every frame of it; the indent is the chevron's margin (rows.rs), not kit's `--d` padding.
@@ -1342,6 +1346,13 @@
 			background-color: var(--bg-3);
 			background-image: none;
 		}
+	}
+	/* the rows give way to it: its fill is see-through in a glass window */
+	.ft-row.pushed {
+		translate: 0 var(--tree-row-h);
+	}
+	.ft-row.renamed > :not(.tw, .ft-ic) {
+		visibility: hidden;
 	}
 	.ft-rename-msg {
 		position: absolute;

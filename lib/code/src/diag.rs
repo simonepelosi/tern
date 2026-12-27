@@ -9,7 +9,7 @@
 
 use std::ops::Range;
 
-use stencil_textbuf::{Bias, ChangeSet};
+use stencil_textbuf::{Bias, ChangeSet, Rope};
 use stencil_ui::css::Property as P;
 
 use crate::{CodeView, Document};
@@ -85,11 +85,12 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
-	/// Replaces the list (sorted by start; ranges clamped to `len`).
-	pub fn set(&mut self, mut list: Vec<Diagnostic>, len: usize) {
+	/// Replaces the list (sorted by start; ranges clamped to `text` and
+	/// widened to whole characters).
+	pub fn set(&mut self, mut list: Vec<Diagnostic>, text: &Rope) {
 		for d in &mut list {
-			d.range.start = d.range.start.min(len);
-			d.range.end = d.range.end.clamp(d.range.start, len);
+			d.range.start = text.floor_char(d.range.start);
+			d.range.end = text.ceil_char(d.range.end).max(d.range.start);
 		}
 		list.sort_by_key(|d| d.range.start);
 		self.list = list;
@@ -139,7 +140,7 @@ impl CodeView {
 		list: Vec<Diagnostic>,
 	) {
 		self.catch_up(doc);
-		self.diags.set(list, doc.text.len());
+		self.diags.set(list, &doc.text);
 		self.close_note(ui);
 		self.layout(ui, doc);
 	}
@@ -327,7 +328,7 @@ mod tests {
 	fn ranges_follow_edits_before_and_inside_them() {
 		let text = "SELECT * FROM nope;";
 		let mut d = Diagnostics::default();
-		d.set(vec![Diagnostic::error(14..18, "no such table: nope")], text.len());
+		d.set(vec![Diagnostic::error(14..18, "no such table: nope")], &Rope::from(text));
 		// Insert two bytes at the start: the range shifts.
 		let cs = ChangeSet::insert(text.len(), 0, "  ");
 		d.map(&cs);
@@ -341,7 +342,8 @@ mod tests {
 	#[test]
 	fn the_caret_names_the_diagnostic_it_touches_and_hover_wins() {
 		let mut d = Diagnostics::default();
-		d.set(vec![Diagnostic::error(10..12, "b"), Diagnostic::error(0..4, "a")], 20);
+		let text = Rope::from("a".repeat(20).as_str());
+		d.set(vec![Diagnostic::error(10..12, "b"), Diagnostic::error(0..4, "a")], &text);
 		assert_eq!(d.list[0].message, "a", "sorted by start");
 		assert_eq!(d.shown(4), Some(0), "the end touches");
 		assert_eq!(d.shown(6), None);
@@ -351,9 +353,13 @@ mod tests {
 	}
 
 	#[test]
-	fn ranges_clamp_to_the_text() {
+	fn ranges_clamp_to_the_text_and_whole_characters() {
 		let mut d = Diagnostics::default();
-		d.set(vec![Diagnostic::error(30..40, "x")], 20);
-		assert_eq!(d.list[0].range, 20..20);
+		let text = Rope::from("{é中}");
+		d.set(vec![Diagnostic::error(30..40, "x")], &text);
+		assert_eq!(d.list[0].range, 7..7);
+		d.set(vec![Diagnostic::error(1..2, "x"), Diagnostic::error(4..5, "y")], &text);
+		assert_eq!(d.list[0].range, 1..3);
+		assert_eq!(d.list[1].range, 3..6);
 	}
 }

@@ -474,6 +474,8 @@ pub enum Event {
 		pane: u64,
 		/// The command line.
 		line: String,
+		/// Directory at the start marker, for the standalone host hook.
+		cwd:  Option<String>,
 	},
 	/// The command line ended (`command_finished`).
 	CommandFinished {

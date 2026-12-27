@@ -22,6 +22,11 @@ use crate::gpu::{
 	types::{PassDesc, TextureCopy},
 };
 
+/// Imagination's PCI vendor id. On its `PowerVR` GPUs, a pass whose vertex
+/// shaders start while an earlier pass still draws can leave tiles, or the
+/// whole frame, in the clear color (seen on a Pixel 10 Pro).
+const IMAGINATION: u32 = 0x1010;
+
 /// A layout transition to record as a pass ends.
 #[derive(Clone, Copy, Debug)]
 struct Transition {
@@ -306,14 +311,20 @@ impl Commands {
 		true
 	}
 
-	/// The stages of a pass that wait for earlier work: the vertex shader
-	/// too once a layout samples textures there.
+	/// The stages of a pass that wait for earlier work ([`pass_stages`]).
 	fn pass_stages(&self) -> vk::PipelineStageFlags {
-		if self.core.vertex_textures.load(Ordering::Acquire) {
-			sync::PASS | vk::PipelineStageFlags::VERTEX_SHADER
-		} else {
-			sync::PASS
-		}
+		pass_stages(self.core.vendor, self.core.vertex_textures.load(Ordering::Acquire))
+	}
+}
+
+/// The stages of a pass that wait for earlier work: the vertex shader too
+/// once a layout samples textures there, and on `PowerVR`
+/// ([`IMAGINATION`]).
+fn pass_stages(vendor: u32, vertex_textures: bool) -> vk::PipelineStageFlags {
+	if vertex_textures || vendor == IMAGINATION {
+		sync::PASS | vk::PipelineStageFlags::VERTEX_SHADER
+	} else {
+		sync::PASS
 	}
 }
 
@@ -747,10 +758,19 @@ mod tests {
 	use ash::vk::{self, Handle as _};
 	use smallvec::smallvec;
 
-	use super::{BoundSet, MAX_GROUPS, bound_set, is_bound};
+	use super::{BoundSet, IMAGINATION, MAX_GROUPS, bound_set, is_bound, pass_stages};
 
 	fn set(id: u64) -> vk::DescriptorSet {
 		vk::DescriptorSet::from_raw(id)
+	}
+
+	/// `PowerVR` can blank a frame whose vertex work overlaps an earlier pass;
+	/// other GPUs keep the overlap, which is faster.
+	#[test]
+	fn powervr_passes_wait_before_their_vertex_shaders() {
+		let vertex = vk::PipelineStageFlags::VERTEX_SHADER;
+		assert!(pass_stages(IMAGINATION, false).contains(vertex));
+		assert!(!pass_stages(0x5143, false).intersects(vertex));
 	}
 
 	#[test]

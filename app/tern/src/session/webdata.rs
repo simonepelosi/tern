@@ -173,6 +173,16 @@ fn folder_label(root: &Path) -> String {
 	if let Some((_, name)) = root.to_str().and_then(crate::pathlink::windows_split) {
 		return name.to_owned();
 	}
+	// A server's share is a root, named by its share.
+	if let Some((_, share)) = root
+		.to_str()
+		.filter(|path| path.starts_with(r"\\"))
+		.and_then(|path| path.trim_end_matches(['/', '\\']).rsplit_once(['/', '\\']))
+		&& !share.is_empty()
+		&& !share.contains(':')
+	{
+		return share.to_owned();
+	}
 	root
 		.file_name()
 		.map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned())

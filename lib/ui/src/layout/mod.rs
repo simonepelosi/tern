@@ -249,6 +249,25 @@ impl InlineLayout {
 		layout
 	}
 
+	/// Lays out other content in place of this one's: [`Self::new`] in the
+	/// existing buffers.
+	fn replace(
+		&mut self,
+		paragraph: Rc<text::Paragraph>,
+		spans: &[NodeId],
+		origin: Vec2,
+		elements: &[inline::InlineElement],
+	) {
+		self.origin = origin;
+		self.spans.clear();
+		self.spans.extend_from_slice(spans);
+		self.elements.clear();
+		self.elements.extend_from_slice(elements);
+		self.paragraph = paragraph;
+		self.stop_bounds.set(None);
+		inline::index_fragments(self);
+	}
+
 	/// The top-left and bottom-right corners of the union of the
 	/// paragraph's caret stop boxes ([`text::Paragraph::stop_boxes`]) from
 	/// `origin`; infinitely inverted without any. Worked out once: hit tests
@@ -351,6 +370,8 @@ pub struct LayoutState {
 	calcs:         convert::Calcs,
 	/// Converted styles recent boxes share ([`tree::SharedStyle`]).
 	shared:        tree::StyleShare,
+	/// Reusable item and track buffers for the layout algorithms.
+	scratch:       stencil_layout::Scratch,
 }
 
 impl LayoutState {

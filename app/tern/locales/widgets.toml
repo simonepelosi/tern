@@ -40497,7 +40497,7 @@ tr = "çalışıyor, %{pct} tamamlandı"
 uk = "запусків, виконано {pct}%"
 ur = "بار چلایا گیا، {pct}% مکمل"
 vi = "lần chạy, {pct}% hoàn tất"
-zh-Hans = "次运行，已完成 {pct}%"
+zh-Hans = "正在运行，已完成 {pct}%"
 zh-Hant = "次執行，已完成 {pct}%"
 
 [widgets.skins_run.runs_waiting]
@@ -40542,7 +40542,7 @@ tr = "çalışıyor, beklemede"
 uk = "запусків, очікування"
 ur = "بار چلایا گیا، انتظار جاری ہے"
 vi = "lần chạy, đang chờ"
-zh-Hans = "次运行，等待中"
+zh-Hans = "正在运行，等待中"
 zh-Hant = "次執行，等待中"
 
 [widgets.skins_run.status]
@@ -45221,7 +45221,7 @@ tr = "çalışıyor"
 uk = "запусків"
 ur = "بار چلایا گیا"
 vi = "lần chạy"
-zh-Hans = "次运行"
+zh-Hans = "正在运行"
 zh-Hant = "次執行"
 
 [widgets.skins_run.command_fallback]

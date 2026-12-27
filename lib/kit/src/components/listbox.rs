@@ -441,6 +441,11 @@ impl Listbox {
 		let input = self.input.or(field);
 		let root = ui.create(Tag::Div);
 		ui.set_attr(root, "role", "listbox");
+		// Capture handlers decide whether a pan lets go of the keyboard
+		// before the option can prevent the press. Keep its anchor focused.
+		if self.keep_focus {
+			ui.set_attr(root, "data-preserve-focus", true);
+		}
 		let id = format!("listbox-{root:?}");
 		ui.set_attr(root, "id", id.clone());
 		if let Some(input) = input {
@@ -468,6 +473,7 @@ impl Listbox {
 			group_slot: self.group_slot,
 			keys: Vec::new(),
 			anchor: input,
+			scroller: root,
 			hover_select: self.hover_select,
 			empty_nodes: None,
 			keep_focus: self.keep_focus,
@@ -554,6 +560,9 @@ struct State {
 	/// The input the list is the popup of (`aria-controls`, its active
 	/// descendant), while it has one ([`ListboxHandle::set_anchor`]).
 	anchor:            Option<NodeId>,
+	/// The outermost box that scrolls the options: the list, or a host's box
+	/// around it ([`ListboxHandle::set_scroller`]).
+	scroller:          NodeId,
 	/// Hovering an option highlights it ([`Listbox::hover_select`]).
 	hover_select:      bool,
 	/// The eager empty slot's children while nothing matches (an empty
@@ -858,7 +867,19 @@ impl ListboxHandle {
 		if !head {
 			let keep = ui.state::<State>(self.root).is_some_and(|s| s.keep_focus);
 			if keep {
-				ui.on_event(node, EventKind::PointerDown, |_, ev| ev.prevent());
+				// A finger still scrolls a list taller than its room.
+				ui.on_event(node, EventKind::PointerDown, move |doc, ev| {
+					ev.prevent();
+					let scroller = doc
+						.state::<State>(self.root)
+						.map_or(self.root, |s| s.scroller);
+					if [self.root, scroller]
+						.into_iter()
+						.any(|node| doc.user_scrollable(node)[1])
+					{
+						doc.let_press_pan(scroller);
+					}
+				});
 			}
 			// The option reads where it shows as the event arrives: a retained
 			// one moves as the rows reorder.
@@ -1188,6 +1209,15 @@ impl ListboxHandle {
 		self.sync_active(ui);
 	}
 
+	/// Names the host's box around the list that scrolls it: a finger dragging
+	/// over the options scrolls the list, then that box, and nothing around
+	/// them.
+	pub fn set_scroller(self, ui: &mut Document, scroller: NodeId) {
+		if let Some(s) = ui.state_mut::<State>(self.root) {
+			s.scroller = scroller;
+		}
+	}
+
 	/// Activates the highlighted source row: emits
 	/// [`ListboxAction::Activate`].
 	pub fn activate(self, ui: &mut Document, activation: &Activation) {
@@ -1255,6 +1285,45 @@ mod tests {
 		assert_eq!(shown.len(), 1);
 		assert_eq!(doc.text_content(shown[0].1), "c");
 		assert_eq!(shown[0].0, 0);
+	}
+
+	/// A finger dragging over the options scrolls the list; the sheet around
+	/// it, which scrolls and follows vertical drags itself, stays still, also
+	/// once the list is at its end.
+	#[test]
+	fn a_finger_scrolls_the_list_and_leaves_the_sheet_around_it() {
+		use stencil_ui::{InputEvent, Pointer, PointerButton, PointerType};
+
+		let mut doc = Document::new();
+		doc.set_viewport(320.0, 400.0, 1.0);
+		let body = doc.body();
+		let sheet = doc.create(Tag::Div);
+		doc.append(body, sheet);
+		doc.set_style(sheet, "height:200px;overflow-y:auto");
+		doc.set_attr(sheet, "data-gesture-drag", "y");
+		let rows = (0..20).map(|i| row(&format!("row {i}"), i)).collect();
+		let list = Listbox::new(rows).keep_focus(true).mount(&mut doc, sheet);
+		doc.set_style(list.root(), "height:150px;overflow-y:auto");
+		let rest = doc.create(Tag::Div);
+		doc.append(sheet, rest);
+		doc.set_style(rest, "height:400px");
+		doc.update(0.0);
+		assert!(doc.user_scrollable(sheet)[1], "the sheet has room to scroll");
+		let end = doc.max_scroll(list.root()).y;
+		let pointer = Pointer { kind: PointerType::Touch, id: 1, ..Pointer::MOUSE };
+		let (button, mods) = (PointerButton::Primary, Modifiers::default());
+		let at = doc.rect(list.root()).raw().center();
+		let (x, y) = (at.x, at.y + 50.0);
+		for (from, to) in [(0.0, 100.0), (end, end)] {
+			doc.set_scroll(list.root(), 0.0, from);
+			doc.update(doc.now + 2_000.0);
+			doc.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+			doc.handle_input(InputEvent::PointerMove { x, y: y - 100.0, pointer, mods });
+			assert!(!doc.gesture_won(sheet), "the sheet does not follow the finger");
+			doc.handle_input(InputEvent::PointerCancel { id: 1 });
+			assert_eq!(doc.node(list.root()).scroll[1], to);
+			assert_eq!(doc.node(sheet).scroll[1], 0.0, "the sheet stays still");
+		}
 	}
 
 	/// New rows that reorder or stream in keep the highlight, and so Enter,

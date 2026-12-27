@@ -202,7 +202,8 @@ impl Columns {
 /// px scroll range. Scrolled `real` px past the rows' start, the
 /// scrollport's top shows row px `real × scale` and the rows in view lie
 /// end to end from there, so the last row ends at the bottom at the end
-/// of the range. Below the cap, `scale` is 1.
+/// of the range. What scrolls before and after the rows (the header,
+/// padding) keeps its px. Below the cap, `scale` is 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rows {
 	/// Row count.
@@ -215,6 +216,8 @@ pub struct Rows {
 	pub view:   f32,
 	/// Row px per scrolled px.
 	scale:      f64,
+	/// Scrolled px the scale holds for, from the rows' start.
+	reach:      f64,
 }
 
 impl Rows {
@@ -223,12 +226,12 @@ impl Rows {
 	pub fn new(count: usize, stride: f32, head: f32, view: f32, cap: f32) -> Self {
 		let total = float(count) * f64::from(stride);
 		let (cap, v) = (f64::from(cap), f64::from(view));
-		let scale = if total > cap && cap > v {
-			(total - v) / (cap - v)
+		let (scale, reach) = if total > cap && cap > v {
+			((total - v) / (cap - v), cap - v)
 		} else {
-			1.0
+			(1.0, f64::INFINITY)
 		};
-		Self { count, stride, head, view, scale }
+		Self { count, stride, head, view, scale, reach }
 	}
 
 	/// Row px per scrolled px (1 unless the rows pass the cap).
@@ -240,7 +243,8 @@ impl Rows {
 	/// (negative while the header's part of the content shows).
 	pub fn virt(&self, offset: f32) -> f64 {
 		let real = f64::from(offset - self.head);
-		real.max(0.0).mul_add(self.scale, real.min(0.0))
+		let scaled = real.clamp(0.0, self.reach);
+		scaled.mul_add(self.scale, real - scaled)
 	}
 
 	/// Rows intersecting the part of the scrollport under the header at
@@ -292,7 +296,8 @@ impl Rows {
 		};
 		// The row px the scrollport's top must show, back to scrolled px.
 		let at = top - target;
-		let real = if at > 0.0 { at / self.scale } else { at };
+		let scaled = (at / self.scale).clamp(0.0, self.reach);
+		let real = scaled + scaled.mul_add(-self.scale, at);
 		px((head + real).max(0.0))
 	}
 }
@@ -367,6 +372,11 @@ mod tests {
 		assert_eq!(vis.len(), 24);
 		assert_eq!(rows.at(view - 1.0, max), Some(999_999));
 		assert!((rows.y(999_999, max) - (view - 24.0)).abs() < 0.01);
+		// Past it (padding under the rows), they move up px for px.
+		assert!((rows.y(999_999, max + 84.0) - (view - 24.0 - 84.0)).abs() < 0.01);
+		assert_eq!(rows.visible(max + 84.0).start, 999_979);
+		let end = rows.reveal(999_999, 0.0, true);
+		assert!((rows.y(999_999, end) - 303.0).abs() <= 1.0, "centered, at {end}");
 		assert_eq!(rows.at(head, 0.0), Some(0));
 		// Revealing a deep row lands it whole under the header.
 		let off = rows.reveal(654_321, 0.0, false);

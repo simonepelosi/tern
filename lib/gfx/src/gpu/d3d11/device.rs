@@ -629,6 +629,9 @@ impl Device {
 			immediate.replay(shared, &commands);
 		}
 		immediate.close_stamps();
+		if let Some(drawable) = &present {
+			drawable.seal(immediate);
+		}
 		immediate.mark_submission(shared);
 		if present.is_none() {
 			// SAFETY: hands the replayed work to the GPU.

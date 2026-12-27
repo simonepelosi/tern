@@ -73,6 +73,29 @@ fn a_long_press_selection_in_a_phone_terminal_keeps_the_keyboard_down() {
 }
 
 #[test]
+fn panning_away_from_the_handles_keeps_the_terminal_selection() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut session = phone(&dir);
+	run(&mut session, &output(&dir, &"word\n".repeat(80)));
+	for line in [
+		"wait 300",
+		"touch down 1 20 420",
+		"wait 600",
+		"touch up 1 20 420",
+		"wait 300",
+		"touch down 2 255 495",
+		"touch move 2 255 595 steps 8",
+		"touch up 2 255 595",
+	] {
+		run(&mut session, line);
+	}
+	let pane = session.app().session.focused().unwrap();
+	let screen = pane.term.as_ref().unwrap().screen();
+	assert!(screen.display_offset() > 0, "the pan scrolls into history");
+	assert_eq!(screen.selection_text().as_deref(), Some("word"));
+}
+
+#[test]
 fn a_tablet_long_press_selects_shell_output_in_the_desktop_layout() {
 	let dir = tempfile::tempdir().expect("shots");
 	let mut session = Session::<Tern>::new(Vec::new()).expect("a GPU and a boot");
@@ -98,7 +121,12 @@ fn a_tablet_long_press_selects_shell_output_in_the_desktop_layout() {
 }
 
 fn phone(dir: &tempfile::TempDir) -> Session<Tern> {
-	let args = vec![String::from("--dir"), dir.path().to_string_lossy().into_owned()];
+	phone_in(dir, dir.path())
+}
+
+/// A phone whose shell starts in `folder`, which a file page's Back names.
+fn phone_in(dir: &tempfile::TempDir, folder: &std::path::Path) -> Session<Tern> {
+	let args = vec![String::from("--dir"), folder.to_string_lossy().into_owned()];
 	let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
 	let viewport = Viewport { width: 390.0, height: 844.0, scale: 3.0 };
 	session
@@ -137,6 +165,37 @@ fn typing(session: &mut Session<Tern>) -> bool {
 	let ui = &session.app().ui;
 	ui.focused()
 		.is_some_and(|node| ui.has_class(node, "tv-input"))
+}
+
+#[test]
+fn full_width_chat_bars_clear_the_home_indicator_and_keyboard_on_phones() {
+	for (style, size) in [("Spine", 13), ("Console", 13), ("Console", 10)] {
+		let dir = tempfile::tempdir().expect("shots");
+		let mut session = phone(&dir);
+		run(&mut session, "home-indicator 34");
+		run(&mut session, &format!("ui-font-size {size}"));
+		run(&mut session, &format!(r#"palette "Chat style: {style}""#));
+		run(&mut session, "key Enter");
+		run(&mut session, r#"surface-play "goldens/fixtures/omp-chat.jsonl" until 3"#);
+		run(&mut session, "wait 900");
+		for folded in [true, false] {
+			if !folded {
+				tap(&mut session, ".sf-folded .sf-caption");
+				keyboard_up(&mut session);
+				assert!(typing(&mut session));
+			}
+			let ui = &session.app().ui;
+			let rect = |sel| ui.rect_now(ui.query_all(sel).unwrap()[0]).raw();
+			let bar = rect("[data-role='omp.composer.bar']");
+			let foot = if folded { 844.0 - 34.0 } else { 470.0 };
+			assert!(
+				bar.x >= 0.0 && bar.x + bar.w <= 390.0 && bar.y + bar.h <= foot,
+				"{style}: bar {bar:?} spills past the sides or foot ({foot})"
+			);
+			let mark = rect("[data-role='omp.composer.context'] .sf-mt-mark > svg");
+			assert!(mark.y + mark.h <= bar.y, "{style}: context mark {mark:?} in bar {bar:?}");
+		}
+	}
 }
 
 #[test]
@@ -228,6 +287,129 @@ fn a_tap_below_the_tablet_grip_reaches_the_terminal() {
 	assert!(typing(&mut session), "the drag target stole a tap on the terminal");
 	tap(&mut session, ".tn-grip");
 	assert_eq!(run(&mut session, "state").unwrap()["menu"], true);
+}
+
+/// The touch layouts: the phone shell, a phone on its side and a tablet, both
+/// of which keep the desktop's layout.
+const LAYOUTS: [(&str, &str, bool); 3] = [
+	("phone", "size 390 844 3", true),
+	("phone on its side", "size 844 390 3", false),
+	("tablet", "size 1180 820 2", false),
+];
+
+/// A touch client in the layout `size` gives it.
+fn touch_layout(dir: &tempfile::TempDir, size: &str, shell: bool) -> Session<Tern> {
+	let mut session = phone(dir);
+	run(&mut session, size);
+	run(&mut session, "wait 500");
+	let ui = &session.app().ui;
+	assert_eq!(ui.has_class(ui.root(), "tn-phone"), shell, "{size}: the phone shell");
+	session
+}
+
+/// Fills the pane with a chat, or a terminal's output, that overflows it.
+fn overflow(session: &mut Session<Tern>, dir: &tempfile::TempDir, chat: bool) {
+	if chat {
+		run(session, r#"surface-play "goldens/fixtures/omp-scrollback.jsonl" until s:1#141"#);
+	} else {
+		run(session, &output(dir, &"scrollback\n".repeat(200)));
+		run(session, r#"expect "scrollback""#);
+	}
+	run(session, "wait 900");
+}
+
+/// Where a finger reaches the pane's scrollbar, near its outer edge: scrolled
+/// first, since it may take touches only while it shows.
+fn scrollbar(session: &mut Session<Tern>) -> (f32, f32) {
+	run(session, "scroll 3");
+	run(session, "wait 100");
+	let ui = &session.app().ui;
+	let bar = ui.query_all(".tv-bar.has").unwrap()[0];
+	let r = ui.rect_now(bar).raw();
+	let (x, y) = (r.right() - 4.0, r.center().y);
+	let hit = ui.hit_test(x, y).expect("the scrollbar");
+	assert_eq!(ui.closest(hit, ".tv-bar"), Some(bar), "the scrollbar takes the touch");
+	(x, y)
+}
+
+/// Presses the scrollbar (`tap`, `hold` or `drag`) and checks that typing is
+/// `on` or off as the finger lands, before it lifts and after.
+fn press_scrollbar(session: &mut Session<Tern>, layout: &str, press: &str, on: bool) {
+	let check = |session: &mut Session<Tern>, when: &str| {
+		assert_eq!(
+			(typing(session), engaged(session)),
+			(on, on),
+			"{layout}: a {press} on the scrollbar, {when}: (field focused, typing)"
+		);
+	};
+	let (x, mut y) = scrollbar(session);
+	run(session, &format!("touch down 1 {x} {y}"));
+	check(session, "landed");
+	match press {
+		"hold" => drop(run(session, "wait 700")),
+		"drag" => {
+			y -= 60.0;
+			run(session, &format!("touch move 1 {x} {y} steps 6"));
+		},
+		_ => {},
+	}
+	check(session, "before it lifts");
+	run(session, &format!("touch up 1 {x} {y}"));
+	run(session, "wait 300");
+	check(session, "lifted");
+}
+
+fn engaged(session: &mut Session<Tern>) -> bool {
+	run(session, "state").unwrap()["softkeys"]["typing"] == true
+}
+
+#[test]
+fn a_chats_scrollbar_never_raises_the_keyboard_and_its_composer_does() {
+	for (layout, size, shell) in LAYOUTS {
+		let dir = tempfile::tempdir().expect("shots");
+		let mut session = touch_layout(&dir, size, shell);
+		overflow(&mut session, &dir, true);
+		press_scrollbar(&mut session, layout, "drag", false);
+		press_scrollbar(&mut session, layout, "hold", false);
+		tap(&mut session, "[data-role='omp.editor']");
+		assert!(typing(&mut session) && engaged(&mut session), "{layout}: the composer types");
+		let (x, y) = scrollbar(&mut session);
+		run(&mut session, &format!("touch down 1 {x} {y}"));
+		assert!(typing(&mut session), "{layout}: the field stays while the finger is down");
+		// Held, the finger grabs the rail; the keyboard going down under its
+		// drag would resize the track and jump to another turn.
+		run(&mut session, "wait 400");
+		run(&mut session, &format!("touch move 1 {x} {} steps 6", y - 60.0));
+		assert!(
+			typing(&mut session) && engaged(&mut session),
+			"{layout}: the keyboard stays up until the drag lifts"
+		);
+		run(&mut session, &format!("touch up 1 {x} {}", y - 60.0));
+		run(&mut session, "wait 300");
+		assert!(
+			!typing(&mut session) && !engaged(&mut session),
+			"{layout}: the keyboard goes down as the finger lifts"
+		);
+		press_scrollbar(&mut session, layout, "tap", false);
+	}
+}
+
+#[test]
+fn a_terminals_scrollbar_neither_raises_the_keyboard_nor_puts_it_away() {
+	for (layout, size, shell) in LAYOUTS {
+		let dir = tempfile::tempdir().expect("shots");
+		let mut session = touch_layout(&dir, size, shell);
+		overflow(&mut session, &dir, false);
+		for press in ["tap", "hold", "drag"] {
+			press_scrollbar(&mut session, layout, press, false);
+		}
+		let (x, y) = scrollbar(&mut session);
+		tap_at(&mut session, x - 150.0, y);
+		assert!(typing(&mut session) && engaged(&mut session), "{layout}: the cells type");
+		for press in ["tap", "hold", "drag"] {
+			press_scrollbar(&mut session, layout, press, true);
+		}
+	}
 }
 
 #[test]
@@ -398,5 +580,964 @@ fn the_drawer_reveals_a_session_that_moved_to_the_top() {
 	for selector in [".dw-space.on .dw-sh", ".dw-tab.on"] {
 		let row = ui.rect_now(ui.query_all(selector).unwrap()[0]).raw();
 		assert!(row.y >= visible.y && row.bottom() <= visible.bottom(), "{selector} off screen");
+	}
+}
+
+/// The narrowest phone, its keyboard down.
+fn narrow(dir: &tempfile::TempDir) -> Session<Tern> {
+	let mut session = phone(dir);
+	run(&mut session, "size 320 568 3");
+	run(&mut session, "wait 300");
+	session
+}
+
+/// Every `selector` takes a tap and lies whole within the screen's width.
+fn assert_in_reach(session: &mut Session<Tern>, selector: &str) {
+	let ui = &session.app().ui;
+	let nodes = ui.query_all(selector).unwrap();
+	assert!(!nodes.is_empty(), "no {selector}");
+	for node in nodes {
+		let rect = ui.rect_now(node).raw();
+		assert!(rect.x >= 0.0 && rect.right() <= 320.0, "{selector} is cut off: {rect:?}");
+		let at = rect.center();
+		assert!(
+			ui.hit_test(at.x, at.y)
+				.is_some_and(|hit| ui.inclusive_ancestors(hit).any(|el| el == node)),
+			"{selector} is covered at {at:?}"
+		);
+	}
+}
+
+fn editing(session: &mut Session<Tern>) -> bool {
+	!session
+		.app()
+		.ui
+		.query_all(".ph-editing")
+		.unwrap()
+		.is_empty()
+}
+
+#[test]
+fn done_ends_editing_on_the_narrowest_phone_even_with_a_long_name_or_a_conflict() {
+	let dir = tempfile::tempdir().unwrap();
+	let long = dir
+		.path()
+		.join("a_file_name_much_longer_than_the_top_bar.rs");
+	std::fs::write(&long, "fn main() {}\n".repeat(20)).unwrap();
+	let open = format!("file open {:?}", long.to_str().unwrap());
+	let conflict = [
+		"file scratch sample.rs",
+		"file select 2833 2835",
+		r#"type "14""#,
+		r#"file disk-line 26 "pub const RETRY_MS: u64 = 2_000;""#,
+	];
+	for (name, lines) in
+		[("long name", vec![open.as_str(), "file wait"]), ("conflict", conflict.to_vec())]
+	{
+		let mut session = narrow(&dir);
+		for line in lines {
+			run(&mut session, line);
+		}
+		run(&mut session, "wait 300");
+		if !editing(&mut session) {
+			assert_in_reach(&mut session, ".ph-add");
+			tap(&mut session, ".ed-ph-edit");
+		}
+		assert!(editing(&mut session), "{name}: editing");
+		assert_in_reach(&mut session, "#tn-ph-back");
+		assert_in_reach(&mut session, ".fp-done");
+		tap(&mut session, ".fp-done");
+		assert!(!editing(&mut session), "{name}: Done did not end editing");
+	}
+}
+
+#[test]
+fn comparing_with_the_disk_keeps_each_choice_clear_of_the_footer() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut session = narrow(&dir);
+	for line in [
+		"file scratch sample.rs",
+		"file select 2833 2835",
+		r#"type "14""#,
+		r#"file disk-line 26 "pub const RETRY_MS: u64 = 2_000;""#,
+		"file choose compare",
+		"wait 600",
+	] {
+		run(&mut session, line);
+	}
+	assert_in_reach(&mut session, ".ed-cmp-all");
+	assert_in_reach(&mut session, ".ed-cmp-use");
+	let ui = &mut session.app().ui;
+	let foot = ui.rect_now(ui.query_all(".ed-cmp-foot").unwrap()[0]).raw();
+	let first = ui.query_all(".ed-cmp-keep").unwrap()[0];
+	ui.scroll_into_view(first, stencil_ui::ScrollBlock::Nearest);
+	let keep = ui.rect(first).raw();
+	assert!(keep.bottom() <= foot.y, "Keep mine {keep:?} under the footer {foot:?}");
+}
+
+#[test]
+fn comparing_shows_no_cut_off_choice_in_a_long_translation() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut session = narrow(&dir);
+	for line in [
+		"home-indicator 34",
+		"locale de",
+		"file scratch sample.rs",
+		"file select 2833 2835",
+		r#"type "14""#,
+		r#"file disk-line 26 "pub const RETRY_MS: u64 = 2_000;""#,
+		"wait 600",
+	] {
+		run(&mut session, line);
+	}
+	assert_in_reach(&mut session, ".ed-dc-btn");
+	run(&mut session, "file choose compare");
+	run(&mut session, "wait 600");
+	let ui = &session.app().ui;
+	let card = ui.rect_now(ui.query_all(".ed-bars").unwrap()[0]).raw();
+	for choice in ui.query_all(".ed-dc-btn").unwrap() {
+		let rect = ui.rect_now(choice).raw();
+		assert!(
+			rect.h <= 0.0 || rect.bottom() <= card.bottom() + 0.5,
+			"{:?} {rect:?} is cut off by the card {card:?}",
+			ui.text_content(choice)
+		);
+	}
+	// Compare's own foot still decides for the whole file.
+	assert_in_reach(&mut session, ".ed-cmp-all");
+	assert_in_reach(&mut session, ".ed-cmp-use");
+}
+
+/// A phone `width` wide editing sample.rs, the keyboard up.
+fn code_keys(dir: &tempfile::TempDir, width: u32) -> Session<Tern> {
+	let mut session = phone(dir);
+	run(&mut session, "file scratch sample.rs");
+	run(&mut session, "file goto 26");
+	run(&mut session, "home-indicator 0");
+	run(&mut session, &format!("size {width} 470 3"));
+	run(&mut session, "wait 700");
+	tap_at(&mut session, 220.0, 200.0);
+	session
+}
+
+/// Asserts that Find is whole on screen, a finger wide, and that a tap
+/// anywhere across it opens Find rather than typing a key.
+fn assert_find_key(session: &mut Session<Tern>, when: &str) {
+	let ui = &session.app().ui;
+	let find = ui.query_all(".ed-key.find").unwrap()[0];
+	let rect = ui.rect_now(find).raw();
+	let width = ui.rect_now(ui.body()).raw().w;
+	assert!(rect.x >= 0.0 && rect.right() <= width, "{when}: Find {rect:?} is off a {width} screen");
+	assert!(rect.w >= 44.0 && rect.h >= 44.0, "{when}: Find is {rect:?}");
+	let y = rect.center().y;
+	for x in [rect.x + 1.0, rect.center().x, rect.right() - 1.0] {
+		assert!(
+			ui.hit_test(x, y)
+				.is_some_and(|hit| ui.inclusive_ancestors(hit).any(|el| el == find)),
+			"{when}: a tap on Find at {x} lands on another key"
+		);
+	}
+}
+
+#[test]
+fn find_stays_on_screen_beside_the_editor_keys_at_every_phone_width() {
+	let dir = tempfile::tempdir().unwrap();
+	for width in [320, 360, 390, 430] {
+		let mut session = code_keys(&dir, width);
+		assert_find_key(&mut session, &format!("at {width}"));
+		let ui = &session.app().ui;
+		for key in ui.query_all(".ed-key").unwrap() {
+			assert!(ui.rect_now(key).raw().w >= 44.0, "at {width}: a key is too narrow for a finger");
+		}
+		tap(&mut session, ".ed-key.find");
+		assert_tappable(&mut session, ".find-bar.dock.on .find-done");
+	}
+}
+
+#[test]
+fn docked_find_takes_the_file_bars_place_in_markdown_and_hex() {
+	let dir = tempfile::tempdir().unwrap();
+	for (name, text) in [("notes.md", "# Notes\n"), ("bytes.bin", "\0abc")] {
+		let path = dir.path().join(name);
+		std::fs::write(&path, text).unwrap();
+		let mut session = phone(&dir);
+		open_page(&mut session, &path);
+		tap(&mut session, ".ed-ph-find");
+		keyboard_up(&mut session);
+		assert_tappable(&mut session, ".find-bar.dock.on .find-button.down");
+		tap(&mut session, ".find-bar.dock.on .find-done");
+		assert!(
+			session
+				.app()
+				.ui
+				.query_all(".find-bar.dock.on")
+				.unwrap()
+				.is_empty(),
+			"{name}"
+		);
+	}
+}
+
+#[test]
+fn a_swipe_along_the_editor_keys_reaches_every_key_and_types_nothing() {
+	let dir = tempfile::tempdir().unwrap();
+	for width in [320, 390] {
+		let mut session = code_keys(&dir, width);
+		let before = run(&mut session, "state").unwrap();
+		let ui = &session.app().ui;
+		let keys = ui.query_all(".ed-key:not(.find)").unwrap();
+		let y = ui.rect_now(keys[0]).raw().center().y;
+		for _ in 0..2 {
+			run(&mut session, &format!("touch down 1 250 {y}"));
+			run(&mut session, &format!("touch move 1 20 {y} steps 12"));
+			run(&mut session, &format!("touch up 1 20 {y}"));
+			run(&mut session, "wait 900");
+		}
+		let after = run(&mut session, "state").unwrap();
+		assert_eq!(after["file_blocks"], before["file_blocks"], "at {width}: the swipe typed");
+		assert!(editing(&mut session), "at {width}: the keyboard went down");
+		assert_find_key(&mut session, &format!("at {width}, swiped"));
+		let ui = &session.app().ui;
+		let last = *keys.last().unwrap();
+		let find = ui.query_all(".ed-key.find").unwrap()[0];
+		let (last, find) = (ui.rect_now(last).raw(), ui.rect_now(find).raw());
+		assert!(last.right() <= find.x, "at {width}: the last key {last:?} lies under Find {find:?}");
+		let caret = after["file_blocks"][0]["caret"].clone();
+		tap_at(&mut session, last.center().x, y);
+		let typed = run(&mut session, "state").unwrap();
+		assert_ne!(typed["file_blocks"][0]["caret"], caret, "at {width}: the last key does not type");
+	}
+}
+
+/// Every button of the terminal menu's page lies whole inside the pill, which
+/// clips what runs past it, holds its whole label and takes a tap.
+fn assert_menu_whole(session: &mut Session<Tern>, items: &[&str], when: &str) {
+	let ui = &session.app().ui;
+	let only = |selector: &str| {
+		let nodes = ui.query_all(selector).unwrap();
+		assert_eq!(nodes.len(), 1, "{when}: {selector}");
+		nodes[0]
+	};
+	let pill = ui.rect_now(only(".ts-pill")).raw();
+	for item in items {
+		let button = only(item);
+		let rect = ui.rect_now(button).raw();
+		assert!(
+			rect.w >= 43.5 && rect.x >= pill.x - 0.5 && rect.right() <= pill.right() + 0.5,
+			"{when}: {item} {rect:?} is cut off by the menu {pill:?}"
+		);
+		let (room, label) = (ui.client_size(button), ui.scroll_size(button));
+		assert!(
+			label.w <= room.w + 0.5 && label.h <= room.h + 0.5,
+			"{when}: the label of {item} needs {label:?}, has {room:?}"
+		);
+		let at = rect.center();
+		assert!(
+			ui.hit_test(at.x, at.y)
+				.is_some_and(|hit| ui.inclusive_ancestors(hit).any(|el| el == button)),
+			"{when}: {item} is covered at {at:?}"
+		);
+	}
+}
+
+#[test]
+fn every_page_of_the_terminal_menu_is_whole_on_every_phone_width() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut session = phone(&dir);
+	let feed = output(&dir, "error[E0425]: cannot find value `total` in this scope\n");
+	run(&mut session, &feed);
+	run(&mut session, r#"expect "error[E0425]""#);
+	// The languages with the widest labels, and English.
+	// Holding the other word opens the menu afresh with the keyboard still
+	// down: a tap beside the selection would raise it.
+	let mut words = [40, 145].into_iter().cycle();
+	for language in ["en", "ru", "el", "de", "it", "uk", "hu", "fr", "nl", "ro"] {
+		run(&mut session, &format!("locale {language}"));
+		for size in [
+			"320 568", "375 667", "390 844", "393 852", "402 874", "430 932", "480 844", "500 844",
+			"520 844",
+		] {
+			let when = format!("{language} at {size}");
+			let x = words.next().unwrap();
+			for line in [
+				&format!("size {size} 3"),
+				"wait 300",
+				&format!("touch down 1 {x} 70"),
+				"wait 600",
+				&format!("touch up 1 {x} 70"),
+				"wait 400",
+			] {
+				run(&mut session, line);
+			}
+			let first = [".ts-copy", ".ts-paste", ".ts-line", ".ts-block", ".ts-arrow.next"];
+			assert!(!typing(&mut session), "{when}: the keyboard is down");
+			assert_menu_whole(&mut session, &first, &when);
+			tap(&mut session, ".ts-arrow.next");
+			run(&mut session, "wait 400");
+			assert_menu_whole(&mut session, &[".ts-arrow.prev", ".ts-find", ".ts-more"], &when);
+			tap(&mut session, ".ts-arrow.prev");
+			run(&mut session, "wait 400");
+			assert_menu_whole(&mut session, &first, &when);
+		}
+	}
+}
+
+#[test]
+fn the_terminal_menu_keeps_its_full_size_where_its_labels_fit() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut session = phone(&dir);
+	let feed = output(&dir, "error[E0425]: cannot find value `total` in this scope\n");
+	run(&mut session, &feed);
+	run(&mut session, r#"expect "error[E0425]""#);
+	let labels = [".ts-copy", ".ts-paste", ".ts-line", ".ts-block"];
+	let mut roomy = Vec::new();
+	let mut words = [40, 145].into_iter().cycle();
+	for size in ["590 844", "375 667", "390 844", "402 874"] {
+		let x = words.next().unwrap();
+		for line in [
+			&format!("size {size} 3"),
+			"wait 300",
+			&format!("touch down 1 {x} 70"),
+			"wait 600",
+			&format!("touch up 1 {x} 70"),
+			"wait 400",
+		] {
+			run(&mut session, line);
+		}
+		let ui = &session.app().ui;
+		let widths: Vec<f32> = labels
+			.iter()
+			.map(|label| ui.rect_now(ui.query_all(label).unwrap()[0]).raw().w)
+			.collect();
+		if roomy.is_empty() {
+			roomy = widths;
+		} else {
+			assert!(
+				widths.iter().zip(&roomy).all(|(a, b)| (a - b).abs() < 0.5),
+				"at {size}: {widths:?}, with room {roomy:?}"
+			);
+		}
+	}
+}
+
+#[test]
+fn a_markdown_page_keeps_find_both_views_and_edit_in_reach() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("notes.md");
+	std::fs::write(&path, "# Notes\n\nText\n").unwrap();
+	// A label of two words wraps; Russian's one long word can't.
+	for language in ["en", "uk", "ru"] {
+		let mut session = narrow(&dir);
+		run(&mut session, &format!("locale {language}"));
+		run(&mut session, &format!("file open {:?}", path.to_str().unwrap()));
+		run(&mut session, "file wait");
+		run(&mut session, "wait 400");
+		for control in [".ed-ph-find", ".ed-modes .seg button", ".ed-ph-edit"] {
+			assert_in_reach(&mut session, control);
+		}
+		pill_controls(&mut session, language);
+		assert_segments_whole(&mut session, language);
+	}
+}
+
+/// Each segment of the pill's view switch holds its whole label.
+fn assert_segments_whole(session: &mut Session<Tern>, when: &str) {
+	let ui = &session.app().ui;
+	for segment in ui.query_all(".ed-modes .seg button").unwrap() {
+		let (room, label) = (ui.client_size(segment), ui.scroll_size(segment));
+		assert!(
+			label.w <= room.w + 0.5 && label.h <= room.h + 0.5,
+			"{when}: {:?} needs {label:?}, has {room:?}",
+			ui.text_content(segment)
+		);
+	}
+}
+
+#[test]
+fn save_short_of_room_drops_to_a_whole_glyph_that_saves() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("notes.md");
+	std::fs::write(&path, "# Notes\n\nText\n").unwrap();
+	let mut session = narrow(&dir);
+	run(&mut session, "locale el");
+	run(&mut session, "file autosave off");
+	run(&mut session, &format!("file open {:?}", path.to_str().unwrap()));
+	run(&mut session, "file wait");
+	run(&mut session, "wait 400");
+	tap(&mut session, ".ed-ph-edit");
+	run(&mut session, r#"type "zz""#);
+	run(&mut session, "wait 300");
+	tap(&mut session, ".fp-done");
+	run(&mut session, "wait 400");
+	assert_in_reach(&mut session, ".ed-ph-save");
+	pill_controls(&mut session, "unsaved");
+	let ui = &session.app().ui;
+	let save = ui.rect_now(ui.query_all(".ed-ph-save").unwrap()[0]).raw();
+	let glyphs = ui.query_all(".ed-ph-save .ico").unwrap();
+	let &[glyph] = glyphs.as_slice() else {
+		panic!("Save has no glyph to fall back to: its label is cut");
+	};
+	let glyph = ui.rect_now(glyph).raw();
+	// As tall as the button, the glyph leaves the label's line out of sight;
+	// alone on its line, it stands in the middle.
+	assert!(glyph.y >= save.y && glyph.bottom() <= save.bottom(), "{glyph:?} in {save:?}");
+	assert!((glyph.center().x - save.center().x).abs() < 1.0, "{glyph:?} in {save:?}");
+	tap(&mut session, ".ed-ph-save");
+	run(&mut session, "file wait saved");
+	assert!(std::fs::read_to_string(&path).unwrap().contains("zz"), "Save did not save");
+}
+
+#[test]
+fn a_picture_page_keeps_share_clear_of_the_view_switch() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("icon.svg");
+	let drawing = r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64"/></svg>"#;
+	std::fs::write(&path, drawing).unwrap();
+	// Long zoom labels (fr, nl), and the longest switch (uk).
+	for language in ["fr", "nl", "uk", "en"] {
+		let mut session = phone(&dir);
+		run(&mut session, "home-indicator 34");
+		run(&mut session, &format!("locale {language}"));
+		run(&mut session, &format!("file open {:?}", path.to_str().unwrap()));
+		run(&mut session, "file wait");
+		// Without a home indicator the pill keeps the same width at 320.
+		for (home, size) in
+			[(34, "390 844"), (34, "320 568"), (0, "320 568"), (34, "360 780"), (34, "430 932")]
+		{
+			run(&mut session, &format!("home-indicator {home}"));
+			run(&mut session, &format!("size {size} 3"));
+			run(&mut session, "wait 300");
+			let when = format!("{language} at {size}");
+			let shown = pill_controls(&mut session, &when);
+			let names: Vec<_> = shown.iter().map(|(name, ..)| *name).collect();
+			assert_eq!(names, [".ed-img-info", ".ed-zchip", ".mode-seg", ".ed-ph-share"], "{when}");
+			assert_segments_whole(&mut session, &when);
+			for control in names {
+				assert_tappable(&mut session, control);
+			}
+		}
+	}
+}
+
+/// The top bar's Back shows its label, not the chevron alone.
+fn assert_back_is_named(session: &mut Session<Tern>, when: &str) {
+	let ui = &session.app().ui;
+	let rect = |id| ui.rect_now(ui.get_element_by_id(id).unwrap()).raw();
+	let (back, label) = (rect("tn-ph-back"), rect("tn-ph-to"));
+	assert!(
+		label.w > 0.0
+			&& label.x >= back.x
+			&& label.right() <= back.right()
+			&& label.y >= back.y
+			&& label.bottom() <= back.bottom(),
+		"{when}: the label {label:?} is cut off by Back {back:?}"
+	);
+}
+
+#[test]
+fn back_keeps_its_label_while_a_long_file_name_can_still_shorten() {
+	let dir = tempfile::tempdir().unwrap();
+	let folder = dir.path().join("tern");
+	std::fs::create_dir(&folder).unwrap();
+	for name in ["twenty_two_chars_abc.rs", "a_file_name_much_longer_than_the_top_bar.rs"] {
+		let mut session = phone_in(&dir, &folder);
+		let path = folder.join(name);
+		std::fs::write(&path, "fn main() {}\n").unwrap();
+		run(&mut session, &format!("file open {:?}", path.to_str().unwrap()));
+		run(&mut session, "file wait");
+		for size in ["390 844 3", "430 932 3"] {
+			run(&mut session, &format!("size {size}"));
+			run(&mut session, "wait 400");
+			assert_back_is_named(&mut session, &format!("{name} at {size}"));
+			assert_tappable(&mut session, ".ph-add");
+		}
+		run(&mut session, "size 390 844 3");
+		run(&mut session, "wait 400");
+		tap(&mut session, ".ed-ph-edit");
+		assert!(editing(&mut session), "{name}: editing");
+		assert_back_is_named(&mut session, &format!("{name} while editing"));
+		assert_tappable(&mut session, ".fp-done");
+	}
+}
+
+#[test]
+fn back_names_the_main_chat_beside_a_subagent_on_the_narrowest_phone() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut session = narrow(&dir);
+	run(&mut session, r#"surface-play "goldens/fixtures/phone-nav-subagent.jsonl""#);
+	run(&mut session, "wait 700");
+	assert_tappable(&mut session, ".ph-agent");
+	assert_back_is_named(&mut session, "subagent");
+	assert_in_reach(&mut session, ".ph-add");
+}
+
+#[test]
+fn the_changes_chip_gives_way_to_the_view_switch_on_the_narrowest_phone() {
+	let dir = tempfile::tempdir().unwrap();
+	// Short labels leave the count its room.
+	let mut session = narrow(&dir);
+	run(&mut session, "file fixture gitmd");
+	run(&mut session, "file wait");
+	run(&mut session, "wait 400");
+	pill_controls(&mut session, "en");
+	assert_tappable(&mut session, ".ed-chip.git");
+	// Long ones don't.
+	let mut session = narrow(&dir);
+	run(&mut session, "locale uk");
+	run(&mut session, "file fixture gitmd");
+	run(&mut session, "file wait");
+	run(&mut session, "wait 400");
+	let ui = &session.app().ui;
+	let chip = ui.query_all(".ed-chip.git").unwrap()[0];
+	assert!(!ui.text_content(chip).is_empty(), "the file has changes");
+	let rect = ui.rect_now(chip).raw();
+	assert!(rect.w <= 0.0, "the chip crowds the view switch: {rect:?}");
+	for control in [".ed-ph-find", ".ed-modes .seg button", ".ed-ph-edit"] {
+		assert_in_reach(&mut session, control);
+	}
+	// A code file has no switch: its count stays.
+	let mut session = narrow(&dir);
+	run(&mut session, "file fixture git");
+	run(&mut session, "file wait");
+	run(&mut session, "wait 400");
+	assert_tappable(&mut session, ".ed-chip.git");
+}
+
+/// The file page of `fixture` on a phone with a home indicator.
+fn file_page(dir: &tempfile::TempDir, fixture: &str) -> Session<Tern> {
+	let mut session = phone(dir);
+	run(&mut session, "home-indicator 34");
+	run(&mut session, &format!("file fixture {fixture}"));
+	run(&mut session, "file wait");
+	run(&mut session, "wait 400");
+	session
+}
+
+/// The boxes of the pill's shown controls, from its start to its end; none
+/// runs into the next or past the pill.
+fn pill_controls(session: &mut Session<Tern>, when: &str) -> Vec<(&'static str, f32, f32)> {
+	let ui = &session.app().ui;
+	let mut shown = Vec::new();
+	for selector in [
+		".ed-ph-find",
+		".ed-img-info",
+		".ed-zchip",
+		".ed-chip.git",
+		".ed-ph-step",
+		".mode-seg",
+		".ed-tb-add",
+		".ed-ph-info",
+		".ed-ph-share",
+		".ed-ph-save",
+		".ed-ph-edit",
+	] {
+		for node in ui.query_all(selector).unwrap() {
+			let rect = ui.rect_now(node).raw();
+			if rect.w > 0.0 {
+				shown.push((selector, rect.x, rect.right()));
+			}
+		}
+	}
+	for pair in shown.windows(2) {
+		assert!(pair[0].2 <= pair[1].1 + 0.5, "{when}: overlap in {shown:?}");
+	}
+	let bar = ui.rect_now(ui.query_all(".ed-bar").unwrap()[0]).raw();
+	assert!(
+		shown
+			.iter()
+			.all(|&(_, start, end)| start >= bar.x - 0.5 && end <= bar.right() + 0.5),
+		"{when}: {shown:?} run past the pill {bar:?}"
+	);
+	shown
+}
+
+#[test]
+fn the_change_count_and_steppers_stay_beside_the_view_switch_where_they_fit() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut session = file_page(&dir, "gitmd");
+	for (width, steppers) in [(360, 0), (390, 0), (430, 0), (540, 2), (600, 2)] {
+		run(&mut session, &format!("size {width} 800 3"));
+		run(&mut session, "wait 300");
+		let when = format!("at {width}");
+		let shown = pill_controls(&mut session, &when);
+		let count = |name| {
+			shown
+				.iter()
+				.filter(|(selector, ..)| *selector == name)
+				.count()
+		};
+		assert_eq!(count(".ed-ph-step"), steppers, "{when}: {shown:?}");
+		assert_eq!(count(".ed-chip.git"), 1, "{when}: {shown:?}");
+		assert_tappable(&mut session, ".ed-chip.git");
+	}
+	// Without a switch the steppers fit the narrowest phone.
+	let mut session = file_page(&dir, "git");
+	run(&mut session, "size 320 568 3");
+	run(&mut session, "wait 300");
+	let shown = pill_controls(&mut session, "a code file at 320");
+	assert_eq!(shown.len(), 5, "{shown:?}");
+}
+
+/// A committed Markdown file in `dir` with `count` paragraphs edited since,
+/// each a change of its own.
+fn changed_notes(dir: &tempfile::TempDir, count: usize) -> std::path::PathBuf {
+	let folder = dir.path().join(format!("changes-{count}"));
+	std::fs::create_dir(&folder).unwrap();
+	let path = folder.join("notes.md");
+	let notes = |edited: usize| {
+		let paragraph = |n| format!("Paragraph {n}{}", if n < edited { " edited" } else { "" });
+		(0..count + 3)
+			.map(paragraph)
+			.collect::<Vec<_>>()
+			.join("\n\n")
+			+ "\n"
+	};
+	std::fs::write(&path, notes(0)).unwrap();
+	for args in [&["init", "-q"][..], &["add", "."], &["commit", "-q", "-m", "notes"]] {
+		let status = std::process::Command::new("git")
+			.args(["-c", "user.name=Tern", "-c", "user.email=tern@example.com"])
+			.args(["-c", "commit.gpgsign=false"])
+			.args(args)
+			.current_dir(&folder)
+			.status()
+			.unwrap();
+		assert!(status.success(), "git {args:?}");
+	}
+	std::fs::write(&path, notes(count)).unwrap();
+	path
+}
+
+#[test]
+fn a_long_change_count_stays_whole_and_clear_of_the_view_switch() {
+	let dir = tempfile::tempdir().unwrap();
+	for count in [120, 1200] {
+		let path = changed_notes(&dir, count);
+		// Labels that leave the chip no more than its reserved room.
+		for language in ["de", "uk"] {
+			let mut session = phone(&dir);
+			run(&mut session, "home-indicator 34");
+			run(&mut session, &format!("locale {language}"));
+			open_page(&mut session, &path);
+			for size in ["360 780", "390 844", "430 932"] {
+				run(&mut session, &format!("size {size} 3"));
+				run(&mut session, "wait 300");
+				let when = format!("{count} changes in {language} at {size}");
+				pill_controls(&mut session, &when);
+				assert_tappable(&mut session, ".ed-chip.git");
+				let ui = &session.app().ui;
+				let number = ui.query_all(".ed-chip-n").unwrap()[0];
+				assert_eq!(ui.text_content(number), count.to_string(), "{when}");
+				let chip = ui.rect_now(ui.query_all(".ed-chip.git").unwrap()[0]).raw();
+				let shown = ui.rect_now(number).raw();
+				let (room, label) = (ui.client_size(number), ui.scroll_size(number));
+				assert!(
+					label.w <= room.w + 0.5 && shown.x >= chip.x && shown.right() <= chip.right(),
+					"{when}: {label:?} is cut to {shown:?} in {chip:?}"
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn the_file_bar_keeps_the_shared_inset_and_a_fingers_height() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("notes.md");
+	std::fs::write(&path, "# Notes\n\nText\n").unwrap();
+	let mut session = phone(&dir);
+	run(&mut session, "home-indicator 34");
+	open_page(&mut session, &path);
+	for (width, height) in
+		[(375.0_f32, 56.0_f32), (390.0, 56.0), (429.0, 56.0), (430.0, 48.0), (590.0, 48.0)]
+	{
+		run(&mut session, &format!("size {width} 844 3"));
+		run(&mut session, "wait 300");
+		let ui = &session.app().ui;
+		let bar = ui.rect_now(ui.query_all(".ed-bar").unwrap()[0]).raw();
+		// 38px, the island's inset over a home indicator; the bar's ends are
+		// round.
+		assert!((bar.x - 38.0).abs() < 0.5, "at {width}: {bar:?}");
+		assert!((width - bar.right() - 38.0).abs() < 0.5, "at {width}: {bar:?}");
+		assert!((bar.h - height).abs() < 0.5, "at {width}: {bar:?}");
+	}
+}
+
+#[test]
+fn a_byte_picked_low_on_a_hex_page_ends_above_the_inspector() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("counted.bin");
+	// NULs open it in hex; no row is all zero, so none folds.
+	let bytes: Vec<u8> = (0..4096_u32).map(|i| (i % 256) as u8).collect();
+	std::fs::write(&path, bytes).unwrap();
+	for (width, height) in [(390, 844), (430, 932)] {
+		for (home, font) in [(34, 13), (0, 13), (0, 18)] {
+			let when = format!("at {width} with a home indicator of {home}, UI font {font}");
+			let mut session = phone(&dir);
+			run(&mut session, &format!("ui-font-size {font}"));
+			run(&mut session, &format!("home-indicator {home}"));
+			run(&mut session, &format!("size {width} {height} 3"));
+			open_page(&mut session, &path);
+			tap_at(&mut session, 200.0, (height - 154) as f32);
+			// The inspector rises into place.
+			run(&mut session, "wait 800");
+			let ui = &session.app().ui;
+			let cell = ui.query_all(".ed-hx-b.on").unwrap();
+			assert_eq!(cell.len(), 1, "{when}: one byte is picked");
+			let cell = ui.rect_now(cell[0]).raw();
+			let card = ui.rect_now(ui.query_all(".ed-hx-insp").unwrap()[0]).raw();
+			assert!(card.h > 0.0, "{when}: the inspector shows");
+			assert!(cell.bottom() <= card.y, "{when}: {card:?} covers the picked {cell:?}");
+
+			// The last byte must still be reachable with the inspector open.
+			run(&mut session, "wheel 0 100000");
+			run(&mut session, "wait 300");
+			let last_row = |session: &mut Session<Tern>| {
+				let ui = &session.app().ui;
+				let rows = ui.query_all(".ed-hx-row").unwrap();
+				ui.rect_now(*rows.last().unwrap()).raw()
+			};
+			let last = last_row(&mut session);
+			assert!(last.bottom() <= card.y, "{when}: {card:?} covers the last row {last:?}");
+			tap_at(&mut session, 200.0, last.center().y);
+			// Tapping the picked byte again closes the inspector. The last row
+			// fills its place but still clears the bar.
+			tap(&mut session, ".ed-hx-b.on");
+			let last = last_row(&mut session);
+			let ui = &session.app().ui;
+			let bar = ui.rect_now(ui.query_all(".ed-bar").unwrap()[0]).raw();
+			let gap = bar.y - last.bottom();
+			assert!((8.0..=24.0).contains(&gap), "{when}: {gap}px from the last row to the bar");
+		}
+	}
+}
+
+/// Asserts that every shown node of `selectors` is 44px wide and high, and
+/// that a tap by its top and bottom edge still hits it.
+fn assert_finger_sized(session: &mut Session<Tern>, selectors: &[&str], when: &str) {
+	let ui = &session.app().ui;
+	for selector in selectors {
+		let mut shown = 0;
+		for node in ui.query_all(selector).unwrap() {
+			let rect = ui.rect_now(node).raw();
+			if rect.w <= 0.0 {
+				continue;
+			}
+			shown += 1;
+			assert!(rect.w >= 43.9 && rect.h >= 43.9, "{when}: {selector} is {rect:?}");
+			for y in [rect.y + 1.0, rect.bottom() - 1.0] {
+				assert!(
+					ui.hit_test(rect.center().x, y)
+						.is_some_and(|hit| ui.inclusive_ancestors(hit).any(|el| el == node)),
+					"{when}: a tap at {y} misses {selector} {rect:?}"
+				);
+			}
+		}
+		assert!(shown > 0, "{when}: no {selector}");
+	}
+}
+
+#[test]
+fn the_file_bars_controls_are_finger_sized_on_a_narrow_phone() {
+	let dir = tempfile::tempdir().unwrap();
+	let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/fixtures");
+	let (find, modes) = (".ed-ph-find", ".mode-seg");
+	for (file, controls) in [
+		("files/notes.md", &[find, modes, ".ed-ph-edit"][..]),
+		("files/icon.svg", &[modes, ".ed-img-info", ".ed-zchip", ".ed-ph-share"][..]),
+		("files/models/scene.wrl", &[".ed-mdl-home", ".ed-mdl-navchip", ".ed-ph-info"][..]),
+		("sqlite/people.csv", &[find, modes, ".ed-tb-add"][..]),
+	] {
+		let mut session = phone(&dir);
+		run(&mut session, "home-indicator 34");
+		open_page(&mut session, &fixtures.join(file));
+		for size in ["320 568", "360 780", "390 844", "429 932"] {
+			run(&mut session, &format!("size {size} 3"));
+			run(&mut session, "wait 300");
+			assert_finger_sized(&mut session, controls, &format!("{file} at {size}"));
+		}
+	}
+	let mut session = file_page(&dir, "gitmd");
+	for size in ["360 780", "390 844", "429 932"] {
+		run(&mut session, &format!("size {size} 3"));
+		run(&mut session, "wait 300");
+		assert_finger_sized(&mut session, &[".ed-chip.git"], &format!("changes at {size}"));
+	}
+	let mut session = phone(&dir);
+	run(&mut session, "home-indicator 34");
+	run(&mut session, "file scratch rows.rs");
+	run(&mut session, "wait 500");
+	for size in ["320 568", "390 844", "429 932"] {
+		run(&mut session, &format!("size {size} 3"));
+		run(&mut session, "wait 300");
+		let when = format!("a conflict at {size}");
+		assert_finger_sized(&mut session, &[".ed-mg-step", ".ed-mg-stage"], &when);
+	}
+}
+
+#[test]
+fn a_models_navigation_chip_is_a_finger_wide_on_a_narrow_phone() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut session = phone(&dir);
+	run(&mut session, "home-indicator 34");
+	run(&mut session, "locale da");
+	let scene = concat!(env!("CARGO_MANIFEST_DIR"), "/goldens/fixtures/files/models/scene.wrl");
+	run(&mut session, &format!("file open {scene:?}"));
+	run(&mut session, "file wait");
+	run(&mut session, "wait 400");
+	for size in ["390 844", "360 780", "320 568"] {
+		run(&mut session, &format!("size {size} 3"));
+		run(&mut session, "wait 300");
+		assert_tappable(&mut session, ".ed-mdl-navchip");
+		let ui = &session.app().ui;
+		let chip = ui
+			.rect_now(ui.query_all(".ed-mdl-navchip").unwrap()[0])
+			.raw();
+		let bar = ui.rect_now(ui.query_all(".ed-bar").unwrap()[0]).raw();
+		assert!(chip.w >= 44.0, "at {size}: {chip:?}");
+		assert!(chip.x >= bar.x && chip.right() <= bar.right(), "at {size}: {chip:?} in {bar:?}");
+	}
+}
+
+/// Opens `path` as a file page.
+fn open_page(session: &mut Session<Tern>, path: &std::path::Path) {
+	run(session, &format!("file open {:?}", path.to_str().unwrap()));
+	run(session, "file wait");
+	run(session, "wait 400");
+}
+
+/// The pill's last shown control and the room between it and the pill's end.
+fn pill_end(session: &mut Session<Tern>, when: &str) -> (&'static str, f32) {
+	let shown = pill_controls(session, when);
+	let &(last, _, end) = shown.last().unwrap();
+	let ui = &session.app().ui;
+	let bar = ui.rect_now(ui.query_all(".ed-bar").unwrap()[0]).raw();
+	(last, bar.right() - end)
+}
+
+const PHONES: [&str; 3] = ["320 568", "390 844", "430 932"];
+
+#[test]
+fn the_view_switch_ends_the_file_bar_where_a_page_has_no_end_button() {
+	let dir = tempfile::tempdir().unwrap();
+	let files = [
+		("data.json", "{\"name\": \"example\", \"port\": 8080}\n"),
+		("package.json", "{\"name\": \"example\", \"version\": \"1.0.0\"}\n"),
+		("flow.mmd", "flowchart LR\n  A --> B\n"),
+	];
+	let mut faults = Vec::new();
+	for (name, text) in files {
+		let path = dir.path().join(name);
+		std::fs::write(&path, text).unwrap();
+		let mut session = phone(&dir);
+		run(&mut session, "home-indicator 34");
+		open_page(&mut session, &path);
+		for size in PHONES {
+			run(&mut session, &format!("size {size} 3"));
+			run(&mut session, "wait 300");
+			let when = format!("{name} at {size}");
+			let (last, gap) = pill_end(&mut session, &when);
+			assert_eq!(last, ".mode-seg", "{when}");
+			// The bar's own padding, 12px at most.
+			if gap > 12.5 {
+				faults.push(format!("{when}: {gap}px after the switch"));
+			}
+		}
+	}
+	assert!(faults.is_empty(), "{faults:#?}");
+}
+
+#[test]
+fn a_tables_add_button_comes_and_goes_with_the_table() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("people.csv");
+	std::fs::write(&path, "name,city\nAda,London\n").unwrap();
+	// Text that can't be edited has no Edit to take the button's place.
+	let mut locked = std::fs::metadata(&path).unwrap().permissions();
+	locked.set_readonly(true);
+	std::fs::set_permissions(&path, locked).unwrap();
+	let mut session = phone(&dir);
+	run(&mut session, "home-indicator 34");
+	open_page(&mut session, &path);
+	for size in PHONES {
+		run(&mut session, &format!("size {size} 3"));
+		run(&mut session, "wait 300");
+		for (view, end) in [(1, ".mode-seg"), (0, ".ed-tb-add")] {
+			let ui = &session.app().ui;
+			let segment = ui.query_all(".ed-modes .seg button").unwrap()[view];
+			let at = ui.rect_now(segment).raw().center();
+			tap_at(&mut session, at.x, at.y);
+			run(&mut session, "wait 400");
+			let when = format!("view {view} at {size}");
+			let (last, gap) = pill_end(&mut session, &when);
+			assert_eq!(last, end, "{when}");
+			assert!(gap <= 12.5, "{when}: {gap}px after {last}");
+		}
+		assert_tappable(&mut session, ".ed-tb-add");
+	}
+}
+
+#[test]
+fn pages_with_an_end_button_keep_it_at_the_file_bars_end() {
+	let dir = tempfile::tempdir().unwrap();
+	let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/fixtures/files");
+	for (file, button) in [
+		("notes.md", ".ed-ph-edit"),
+		("icon.svg", ".ed-ph-share"),
+		("models/scene.wrl", ".ed-ph-info"),
+	] {
+		let mut session = phone(&dir);
+		run(&mut session, "home-indicator 34");
+		open_page(&mut session, &fixtures.join(file));
+		for size in PHONES {
+			run(&mut session, &format!("size {size} 3"));
+			run(&mut session, "wait 300");
+			let when = format!("{file} at {size}");
+			let (last, gap) = pill_end(&mut session, &when);
+			assert_eq!(last, button, "{when}");
+			assert!(gap <= 12.5, "{when}: {gap}px after {last}");
+			assert_tappable(&mut session, button);
+		}
+	}
+}
+
+/// The open drawer slides the panel off screen: a question about closing one
+/// of its rows must stay where a finger reaches it.
+#[test]
+fn closing_a_tab_from_the_phone_drawer_asks_on_screen() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	for line in ["confirm-close always", "tab new", "ready", "click .ph-menu", "wait 600"] {
+		run(&mut session, line);
+	}
+	let tabs = |session: &mut Session<Tern>| {
+		session
+			.app()
+			.ui
+			.query_all("#tn-drawer .dw-tab")
+			.unwrap()
+			.len()
+	};
+	assert_eq!(tabs(&mut session), 2);
+	for (answer, left) in [(".mdl-cancel", 2), (".mdl-go", 1)] {
+		let ui = &session.app().ui;
+		let row = ui
+			.rect_now(ui.query_all("#tn-drawer .dw-tab").unwrap()[0])
+			.raw();
+		let (x, y) = (row.right() - 20.0, row.center().y);
+		for line in [
+			format!("touch down 1 {x} {y}"),
+			format!("touch move 1 {} {y} steps 8", x - 140.0),
+			format!("touch up 1 {} {y}", x - 140.0),
+			String::from("wait 600"),
+		] {
+			run(&mut session, &line);
+		}
+		tap(&mut session, ".ph-sw-act[data-tone='close']");
+		let ui = &session.app().ui;
+		let card = ui.rect_now(ui.query_all(".mdl-alert").unwrap()[0]).raw();
+		assert!(card.x >= 0.0 && card.right() <= 390.0, "the question is off screen: {card:?}");
+		assert_tappable(&mut session, answer);
+		tap(&mut session, answer);
+		assert_eq!(tabs(&mut session), left, "{answer}");
 	}
 }

@@ -141,6 +141,7 @@
 	.wgc-memory-procs {
 		font: 400 11px var(--sans);
 		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
 		color: var(--t4);
 	}
 	.wgc-memory-spark {

@@ -63,6 +63,7 @@ impl CodeView {
 					match change {
 						Change::Edit(cs, splices) => {
 							self.sels.map(cs);
+							self.vim.state.on_changes(cs);
 							self.diags.map(cs);
 							self.inlays.map(cs);
 							self.semantic.map(cs);

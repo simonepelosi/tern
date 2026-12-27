@@ -7,7 +7,7 @@ use std::fmt;
 ///
 /// [`Self::new`] is the one rejection point: a non-finite input yields
 /// `None` and the boundary taking it leaves its state as it was.
-#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FiniteF32(f32);
 
 impl FiniteF32 {
@@ -73,7 +73,14 @@ impl Eq for FiniteF32 {}
 impl Ord for FiniteF32 {
 	#[inline]
 	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-		self.0.total_cmp(&other.0)
+		self.0.partial_cmp(&other.0).expect("finite")
+	}
+}
+
+impl PartialOrd for FiniteF32 {
+	#[inline]
+	fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+		Some(self.cmp(other))
 	}
 }
 
@@ -86,6 +93,15 @@ impl fmt::Display for FiniteF32 {
 #[cfg(test)]
 mod tests {
 	use super::{FiniteF32, NotFinite};
+
+	#[test]
+	fn signed_zeros_compare_equal() {
+		let negative = FiniteF32::new(-0.0).unwrap();
+		let positive = FiniteF32::ZERO;
+		assert_eq!(negative, positive);
+		assert_eq!(negative.cmp(&positive), std::cmp::Ordering::Equal);
+		assert_eq!(negative.partial_cmp(&positive), Some(std::cmp::Ordering::Equal));
+	}
 
 	#[test]
 	fn rejects_nan_and_infinities_and_keeps_zero_and_extremes() {

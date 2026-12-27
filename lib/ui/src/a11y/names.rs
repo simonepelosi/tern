@@ -179,7 +179,9 @@ fn referenced(doc: &Document, names: &Names, n: &Node, attr: crate::Atom) -> Opt
 		if let Some(label) = attr_text(t, names.aria_label) {
 			text.push(&label);
 		} else if t.tag().is_some_and(Tag::is_text_field) {
-			text.push(&t.input.field().value);
+			if !doc.is_secret(target) {
+				text.push(&t.input.field().value);
+			}
 		} else if t.tag() == Some(Tag::Svg) {
 			if let Some(title) = svg_metadata(doc, target, SvgElement::Title) {
 				text.push(&title);
@@ -247,7 +249,9 @@ fn content(doc: &Document, names: &Names, node: NodeId, skip: NodeId, out: &mut 
 				out.push(&alt);
 			}
 		} else if tag.is_text_field() {
-			out.push(&c.input.field().value);
+			if !doc.is_secret(child) {
+				out.push(&c.input.field().value);
+			}
 		} else if tag == Tag::Svg {
 			if let Some(title) = svg_metadata(doc, child, SvgElement::Title) {
 				out.push(&title);

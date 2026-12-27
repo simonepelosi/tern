@@ -35,7 +35,7 @@ use std::{ffi::c_void, fs, io, path::Path};
 #[cfg(feature = "associations")]
 use block2::RcBlock;
 use objc2::{
-	DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+	DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
 	rc::Retained,
 	runtime::{AnyObject, ProtocolObject},
 };
@@ -266,15 +266,32 @@ pub fn launch_opens() -> Vec<String> {
 		});
 	}
 	app.setDelegate(None);
+	COLLECTED.set(Some(collector.ivars().opens.take()));
 	collector.ivars().args.take()
+}
+
+type LaunchOpens = Vec<Retained<NSArray<NSURL>>>;
+
+thread_local! {
+	/// A successful handoff exits. On refusal this process runs instead,
+	/// after AppKit has already sent its launch notifications and opens.
+	static COLLECTED: Cell<Option<LaunchOpens>> = const { Cell::new(None) };
+}
+
+/// The original open events if this thread already finished launching,
+/// including an empty list for a launch without a document or URL.
+pub(super) fn take_collected() -> Option<LaunchOpens> {
+	COLLECTED.take()
 }
 
 /// Instance variables of [`LaunchCollector`].
 struct LaunchCollectorIvars {
 	/// The open requests as arguments.
-	args: RefCell<Vec<String>>,
+	args:  RefCell<Vec<String>>,
+	/// The original events, for a launch the other process does not take.
+	opens: RefCell<LaunchOpens>,
 	/// Whether the open request arrived or launching finished.
-	done: Cell<bool>,
+	done:  Cell<bool>,
 }
 
 define_class!(
@@ -298,6 +315,7 @@ define_class!(
 
 		#[unsafe(method(application:openURLs:))]
 		fn application_open_urls(&self, _sender: &NSApplication, urls: &NSArray<NSURL>) {
+			self.ivars().opens.borrow_mut().push(urls.retain());
 			let mut args = self.ivars().args.borrow_mut();
 			for url in urls {
 				if url.isFileURL()
@@ -319,8 +337,9 @@ impl LaunchCollector {
 	/// An empty collector.
 	fn new(mtm: MainThreadMarker) -> Retained<Self> {
 		let this = Self::alloc(mtm).set_ivars(LaunchCollectorIvars {
-			args: RefCell::new(Vec::new()),
-			done: Cell::new(false),
+			args:  RefCell::new(Vec::new()),
+			opens: RefCell::new(Vec::new()),
+			done:  Cell::new(false),
 		});
 		// SAFETY: `init` is NSObject's designated initializer.
 		unsafe { msg_send![super(this), init] }

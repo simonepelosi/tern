@@ -100,11 +100,12 @@ pub fn entry(
 	item: &Item,
 	key: &str,
 	cx: &Context<'_>,
+	assignments: impl Iterator<Item = (usize, Node<Msg>)>,
 ) -> Vec<Node<Msg>> {
 	let node = match &item.entry {
-		Entry::Turn(turn) => return self::turn(transcript, turn, item.id, key, cx),
+		Entry::Turn(turn) => return self::turn(transcript, turn, item.id, key, cx, assignments),
 		Entry::Welcome => super::welcome::node(key, cx),
-		Entry::News(None) => return Vec::new(),
+		Entry::News(None) => return assignments.map(|(_, node)| node).collect(),
 		Entry::News(Some(notes)) => super::news::node(transcript, notes, item.id, key),
 		Entry::User(user) => user_node(user, index, key),
 		Entry::Notice { tone, text, href } => {
@@ -119,7 +120,10 @@ pub fn entry(
 		},
 		Entry::Setup { name, step, output, state } => setup_card(key, name, step, output, *state),
 	};
-	vec![node]
+	assignments
+		.map(|(_, node)| node)
+		.chain(std::iter::once(node))
+		.collect()
 }
 
 /// A prompt's card offers Edit (rewinding to it) beside Copy.
@@ -222,6 +226,7 @@ fn turn(
 	entry: u64,
 	key: &str,
 	cx: &Context<'_>,
+	assignments: impl Iterator<Item = (usize, Node<Msg>)>,
 ) -> Vec<Node<Msg>> {
 	let live = turn.status == TurnStatus::Live;
 	let tcx = tools::Cx { view: cx, transcript, folds: &transcript.folds };
@@ -243,11 +248,26 @@ fn turn(
 				.into(),
 		);
 	}
+	let mut assignments = assignments.peekable();
 	let mut i = 0;
 	while i < turn.blocks.len() {
 		let at = i;
+		if assignments.peek().is_some_and(|(block, _)| *block == at) {
+			// A tool-first answer needs an assistant row for cx.agents. Reuse
+			// the empty opening reply at zero, before any blocks were laid out.
+			if at != 0 {
+				out.close();
+			}
+			while let Some((_, node)) = assignments.next_if(|(block, _)| *block == at) {
+				out.blocks.push(node);
+			}
+			out.reply(at);
+		}
 		// A run of file reads draws as one group (omp's read group).
-		let run = read_run(&turn.blocks[i..]);
+		let end = assignments
+			.peek()
+			.map_or(turn.blocks.len(), |(block, _)| *block);
+		let run = read_run(&turn.blocks[i..end]);
 		if run.len() > 1 {
 			i += run.len();
 			out.block(tools::reads(&run, &tcx));
@@ -286,6 +306,9 @@ fn turn(
 			Block::Notice(n) => out.block(notice(n, &format!("{key}-n{at}"))),
 			Block::Compaction(c) => out.block(compaction(transcript, c, cx)),
 		}
+	}
+	for (_, node) in assignments {
+		out.block(node);
 	}
 	let end = turn.blocks.len();
 	match turn.status {

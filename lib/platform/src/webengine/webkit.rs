@@ -145,6 +145,83 @@ api! {
 	}
 }
 
+#[cfg(not(windows))]
+api! {
+	/// WebKit's feature toggle API (optional on older system builds).
+	struct FeatureApi {
+		fn webkit_settings_get_all_features() -> *mut c_void;
+		fn webkit_feature_list_get_length(*mut c_void) -> usize;
+		fn webkit_feature_list_get(*mut c_void, usize) -> *mut c_void;
+		fn webkit_feature_get_identifier(*mut c_void) -> *const c_char;
+		fn webkit_feature_ref(*mut c_void) -> *mut c_void;
+		fn webkit_feature_unref(*mut c_void);
+		fn webkit_feature_list_unref(*mut c_void);
+		fn webkit_settings_set_feature_enabled(*mut c_void, *mut c_void, c_int);
+	}
+}
+
+/// Retained `WebKitFeature` handles looked up once per engine and toggled on
+/// each view's `WebKitSettings`.
+#[cfg(not(windows))]
+pub struct FeatureSet {
+	api:      FeatureApi,
+	features: Vec<*mut c_void>,
+}
+
+#[cfg(not(windows))]
+impl FeatureSet {
+	/// Looks up every feature whose identifier is in `names`, retaining only
+	/// the matched handles after releasing the list. Returns `None` when the
+	/// library lacks the feature API or matches none of `names`.
+	pub fn load(lib: crate::dl::Library, names: &[&CStr]) -> Option<Self> {
+		let api = FeatureApi::load(lib).ok()?;
+		// SAFETY: the list owns its entries and their identifier strings.
+		// Each matched entry gets its own reference before the list goes.
+		let features = unsafe {
+			let list = (api.webkit_settings_get_all_features)();
+			if list.is_null() {
+				return None;
+			}
+			let mut found = Vec::new();
+			for i in 0..(api.webkit_feature_list_get_length)(list) {
+				let entry = (api.webkit_feature_list_get)(list, i);
+				let id = (api.webkit_feature_get_identifier)(entry);
+				if !id.is_null() && names.contains(&CStr::from_ptr(id)) {
+					found.push((api.webkit_feature_ref)(entry));
+				}
+			}
+			(api.webkit_feature_list_unref)(list);
+			found
+		};
+		(!features.is_empty()).then_some(Self { api, features })
+	}
+
+	/// Enables or disables every retained feature on `settings`.
+	///
+	/// # Safety
+	///
+	/// `settings` must be a live `WebKitSettings` pointer from the same
+	/// library `load` opened.
+	pub unsafe fn set_enabled(&self, settings: *mut c_void, enabled: bool) {
+		let on = c_int::from(enabled);
+		for &feature in &self.features {
+			// SAFETY: `settings` is live per the caller's contract and each
+			// `feature` is retained by `self`.
+			unsafe { (self.api.webkit_settings_set_feature_enabled)(settings, feature, on) };
+		}
+	}
+}
+
+#[cfg(not(windows))]
+impl Drop for FeatureSet {
+	fn drop(&mut self) {
+		for &feature in &self.features {
+			// SAFETY: each handle is a reference taken by `load`.
+			unsafe { (self.api.webkit_feature_unref)(feature) };
+		}
+	}
+}
+
 /// `WEBKIT_NETWORK_PROXY_MODE_CUSTOM`.
 pub const PROXY_CUSTOM: c_uint = 2;
 

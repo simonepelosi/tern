@@ -74,11 +74,10 @@ pub fn length<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Length> {
 	let state = input.state();
 	let token = input.next()?.clone();
 	let length = if let cssparser::Token::Function(name) = token {
-		let name = name.to_ascii_lowercase();
-		if !matches!(name.as_str(), "calc" | "min" | "max" | "clamp") {
+		if !values::is_math_fn(&name) {
 			return reject!("error.expected_a_length_calculation");
 		}
-		let calc = input.parse_nested_block(|i| values::math_fn(name, i))?;
+		let calc = input.parse_nested_block(|i| values::math_fn_token(name, i))?;
 		if calc_dimension(&calc) != Some(true) || !finite_calc(&calc) {
 			return reject!("error.invalid_dimensions_or_nonfinite_length_calculation");
 		}
@@ -112,12 +111,13 @@ pub fn property<'i>(property: Property, input: &mut Parser<'i>) -> ResultAt<'i, 
 	use Property as P;
 	Ok(match property {
 		P::StencilCaretAnimation => {
-			Value::CaretAnimation(if let Ok(name) = input.try_parse(values::ident_lower) {
-				match name.as_str() {
-					"auto" => None,
-					"blink" => Some([0.5, 0.5, 0.0]),
-					"breathe" => Some([0.68, 0.32, 0.07]),
-					"steady" => Some([0.5, 0.0, 0.0]),
+			Value::CaretAnimation(if let Ok(name) = input.try_parse(|i| i.expect_ident_cloned()) {
+				let mut buf = [0u8; 64];
+				match crate::ascii_lower(&name, &mut buf) {
+					Some("auto") => None,
+					Some("blink") => Some([0.5, 0.5, 0.0]),
+					Some("breathe") => Some([0.68, 0.32, 0.07]),
+					Some("steady") => Some([0.5, 0.0, 0.0]),
 					_ => return reject!("error.unknown_caret_animation"),
 				}
 			} else {

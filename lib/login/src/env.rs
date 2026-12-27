@@ -56,7 +56,7 @@
 
 #[cfg(windows)]
 use std::sync::OnceLock;
-use std::{borrow::Cow, process::Command};
+use std::{borrow::Cow, collections::BTreeMap, process::Command};
 #[cfg(unix)]
 use std::{
 	env::var_os,
@@ -127,20 +127,102 @@ fn app() -> App {
 	*APP.get_or_init(App::default)
 }
 
-/// Variables a program keeps from this process's environment: locale and
-/// time zone, the per-user temporary directory, the SSH agent, the macOS
-/// session (`__CF_USER_TEXT_ENCODING`, `COMMAND_MODE`), what shell
-/// integration reads (`ZDOTDIR`, `XDG_DATA_DIRS`, `TERMINFO_DIRS`), the
-/// user's XDG base directories, the desktop session (X11, Wayland, D-Bus,
-/// and the compositor's IPC socket: Hyprland's instance, Sway's, i3's and
-/// niri's, which `hyprctl`, `swaymsg` and the like need) and the HTTP proxy
-/// (`HTTPS_PROXY`, `NO_PROXY`, … in either case, as a service or a desktop
-/// session sets them); the app's own relocations are
-/// [`App::kept`]. `XAUTHORITY` goes with `DISPLAY`: display managers keep
-/// the X server's cookie outside `~/.Xauthority` (SDDM's and GDM's under
-/// `$XDG_RUNTIME_DIR`), so X clients and `ssh -X` would find none.
+/// Variables describing a Unix desktop / graphical session: X11, Wayland,
+/// D-Bus, XDG desktop/runtime directories, and compositor IPC sockets
+/// (`hyprctl`, `swaymsg`, `i3-msg`, `niri`). `XAUTHORITY` goes with
+/// `DISPLAY`: display managers keep the X server's cookie outside
+/// `~/.Xauthority` (SDDM's and GDM's under `$XDG_RUNTIME_DIR`), so X clients
+/// and `ssh -X` would find none.
+const DESKTOP_SESSION: [&str; 11] = [
+	"DISPLAY",
+	"XAUTHORITY",
+	"WAYLAND_DISPLAY",
+	"XDG_RUNTIME_DIR",
+	"XDG_CURRENT_DESKTOP",
+	"XDG_CONFIG_DIRS",
+	"DBUS_SESSION_BUS_ADDRESS",
+	"HYPRLAND_INSTANCE_SIGNATURE",
+	"SWAYSOCK",
+	"I3SOCK",
+	"NIRI_SOCKET",
+];
+
+/// Prefixes of desktop-session variable families ([`DESKTOP_SESSION`]):
+/// `XDG_SESSION_*` (`XDG_SESSION_TYPE`, `XDG_SESSION_DESKTOP`, …) and
+/// `KDE_*` (`KDE_SESSION_VERSION`, which `xdg-open` reads, `KDE_FULL_SESSION`,
+/// …).
+const DESKTOP_SESSION_PREFIXES: [&str; 2] = ["XDG_SESSION_", "KDE_"];
+
+/// Maximum number of desktop-session variables accepted by
+/// [`filter_desktop_session`].
+const MAX_DESKTOP_SESSION_VARS: usize = 64;
+/// Maximum byte length of a desktop-session variable name.
+const MAX_DESKTOP_SESSION_KEY: usize = 128;
+/// Maximum byte length of a desktop-session variable value.
+const MAX_DESKTOP_SESSION_VALUE: usize = 4096;
+
+/// Whether `key` is an allowlisted Unix desktop-session variable name:
+/// one of [`DESKTOP_SESSION`] or a valid POSIX variable name under
+/// [`DESKTOP_SESSION_PREFIXES`].
+#[must_use]
+pub fn is_desktop_session(key: &str) -> bool {
+	DESKTOP_SESSION.contains(&key)
+		|| (key.len() <= MAX_DESKTOP_SESSION_KEY
+			&& DESKTOP_SESSION_PREFIXES
+				.iter()
+				.any(|p| key.len() > p.len() && key.starts_with(p))
+			&& key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+/// Keeps only allowlisted desktop-session entries from `vars`: valid names
+/// ([`is_desktop_session`]) with non-empty, NUL-free, bounded values, up to
+/// [`MAX_DESKTOP_SESSION_VARS`] entries.
+#[must_use]
+pub fn filter_desktop_session<I, K, V>(vars: I) -> BTreeMap<String, String>
+where
+	I: IntoIterator<Item = (K, V)>,
+	K: Into<String>,
+	V: Into<String>,
+{
+	let mut out = BTreeMap::new();
+	for (key, value) in vars {
+		if out.len() >= MAX_DESKTOP_SESSION_VARS {
+			break;
+		}
+		let key: String = key.into();
+		let value: String = value.into();
+		if is_desktop_session(&key)
+			&& !value.is_empty()
+			&& value.len() <= MAX_DESKTOP_SESSION_VALUE
+			&& !value.contains('\0')
+		{
+			out.insert(key, value);
+		}
+	}
+	out
+}
+
+/// Allowlisted desktop-session variables currently set in this process's
+/// environment ([`filter_desktop_session`]).
 #[cfg(unix)]
-const KEPT: [&str; 32] = [
+#[must_use]
+pub fn desktop_session() -> BTreeMap<String, String> {
+	filter_desktop_session(
+		std::env::vars_os()
+			.filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?))),
+	)
+}
+
+/// Variables a program keeps from this process's environment (besides
+/// [`DESKTOP_SESSION`]): locale and time zone, the per-user temporary
+/// directory, the SSH agent, the macOS session (`__CF_USER_TEXT_ENCODING`,
+/// `COMMAND_MODE`), what shell integration reads (`ZDOTDIR`,
+/// `XDG_DATA_DIRS`, `TERMINFO_DIRS`), the user's XDG base directories, and
+/// the HTTP proxy (`HTTPS_PROXY`, `NO_PROXY`, … in either case, as a service
+/// or a desktop session sets them); the app's own relocations are
+/// [`App::kept`].
+#[cfg(unix)]
+const KEPT: [&str; 21] = [
 	"LANG",
 	"TZ",
 	"TMPDIR",
@@ -154,17 +236,6 @@ const KEPT: [&str; 32] = [
 	"XDG_STATE_HOME",
 	"XDG_CACHE_HOME",
 	"TERMINFO_DIRS",
-	"DISPLAY",
-	"XAUTHORITY",
-	"WAYLAND_DISPLAY",
-	"XDG_RUNTIME_DIR",
-	"XDG_CURRENT_DESKTOP",
-	"XDG_CONFIG_DIRS",
-	"DBUS_SESSION_BUS_ADDRESS",
-	"HYPRLAND_INSTANCE_SIGNATURE",
-	"SWAYSOCK",
-	"I3SOCK",
-	"NIRI_SOCKET",
 	"HTTPS_PROXY",
 	"https_proxy",
 	"HTTP_PROXY",
@@ -175,17 +246,21 @@ const KEPT: [&str; 32] = [
 	"no_proxy",
 ];
 
-/// Prefixes of the variable families a program keeps ([`KEPT`]): the
-/// locale categories, the macOS XPC session and the desktop session (KDE's
-/// `KDE_SESSION_VERSION`, which `xdg-open` reads, among them).
+/// Prefixes of the variable families a program keeps (besides
+/// [`DESKTOP_SESSION_PREFIXES`]): the locale categories and the macOS XPC
+/// session.
 #[cfg(unix)]
-const KEPT_PREFIXES: [&str; 4] = ["LC_", "XPC_", "XDG_SESSION_", "KDE_"];
+const KEPT_PREFIXES: [&str; 2] = ["LC_", "XPC_"];
 
 /// Whether a program keeps `key` from this process's environment: one of
-/// [`KEPT`], of the app's own (`kept`) or of the [`KEPT_PREFIXES`] families.
+/// [`KEPT`], [`is_desktop_session`], of the app's own (`kept`) or of the
+/// [`KEPT_PREFIXES`] families.
 #[cfg(unix)]
 fn is_kept(key: &str, kept: &[&str]) -> bool {
-	KEPT.contains(&key) || kept.contains(&key) || KEPT_PREFIXES.iter().any(|p| key.starts_with(p))
+	KEPT.contains(&key)
+		|| is_desktop_session(key)
+		|| kept.contains(&key)
+		|| KEPT_PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
 /// How long the login shell gets to report its `PATH` the first time
@@ -1066,6 +1141,77 @@ mod tests {
 		assert!(is_kept("TERN_HOME", &["TERN_HOME"]));
 		assert!(!is_kept("NO_COLOR", &[]));
 		assert!(!is_kept("KDEDIR", &[]));
+	}
+
+	#[test]
+	fn desktop_session_allowlist_filters_narrowly() {
+		for allowed in [
+			"DISPLAY",
+			"XAUTHORITY",
+			"WAYLAND_DISPLAY",
+			"XDG_RUNTIME_DIR",
+			"XDG_CURRENT_DESKTOP",
+			"XDG_CONFIG_DIRS",
+			"DBUS_SESSION_BUS_ADDRESS",
+			"HYPRLAND_INSTANCE_SIGNATURE",
+			"SWAYSOCK",
+			"I3SOCK",
+			"NIRI_SOCKET",
+			"XDG_SESSION_TYPE",
+			"XDG_SESSION_DESKTOP",
+			"KDE_SESSION_VERSION",
+			"KDE_FULL_SESSION",
+		] {
+			assert!(is_desktop_session(allowed), "{allowed} should be allowlisted");
+		}
+		for denied in [
+			"PATH",
+			"HOME",
+			"LD_PRELOAD",
+			"NO_COLOR",
+			"CI",
+			"SSH_AUTH_SOCK",
+			"XDG_CONFIG_HOME",
+			"KDEDIR",
+			"KDE_",
+			"XDG_SESSION_",
+			"KDE_BAD-NAME",
+			"XDG_SESSION_BAD=1",
+			"KDE_NUL\0KEY",
+		] {
+			assert!(!is_desktop_session(denied), "{denied} should be rejected");
+		}
+
+		let oversized = "x".repeat(MAX_DESKTOP_SESSION_VALUE + 1);
+		let filtered = filter_desktop_session([
+			("DISPLAY", ":0"),
+			("WAYLAND_DISPLAY", "wayland-0"),
+			("XAUTHORITY", "/run/user/1000/.mutter-Xwaylandauth.1"),
+			("XDG_SESSION_TYPE", "wayland"),
+			("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+			("SWAYSOCK", ""),
+			("I3SOCK", "has\0nul"),
+			("NIRI_SOCKET", oversized.as_str()),
+			("NO_COLOR", "1"),
+			("LD_PRELOAD", "/tmp/evil.so"),
+		]);
+		assert_eq!(
+			filtered,
+			BTreeMap::from([
+				(
+					String::from("DBUS_SESSION_BUS_ADDRESS"),
+					String::from("unix:path=/run/user/1000/bus")
+				),
+				(String::from("DISPLAY"), String::from(":0")),
+				(String::from("WAYLAND_DISPLAY"), String::from("wayland-0")),
+				(String::from("XAUTHORITY"), String::from("/run/user/1000/.mutter-Xwaylandauth.1")),
+				(String::from("XDG_SESSION_TYPE"), String::from("wayland")),
+			])
+		);
+
+		let many = (0..(MAX_DESKTOP_SESSION_VARS + 10))
+			.map(|i| (format!("XDG_SESSION_VAR_{i}"), String::from("1")));
+		assert_eq!(filter_desktop_session(many).len(), MAX_DESKTOP_SESSION_VARS);
 	}
 
 	/// A home holding `files` (name, contents) and the environment a capture

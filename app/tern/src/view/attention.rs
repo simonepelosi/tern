@@ -36,7 +36,7 @@ use std::{
 };
 
 use stencil_i18n::tr;
-use stencil_kit::MenuItem;
+use stencil_kit::{MenuItem, ToastLevel};
 use stencil_ui::{
 	Document, EventKind, NodeId, PointerButton, Tag,
 	css::{Property as P, Transform},
@@ -1078,13 +1078,51 @@ fn entry_page(app: &mut Tern, page: NodeId, row: &Row) {
 
 /// Runs `line` at pane `pane`'s prompt (an entry's Run again, Run in on
 /// Carly's code cards): the sheet sinks and the pane shows, running it.
+///
+/// The button may have been drawn long ago: a program that runs there by now
+/// would take the line for its own input, so nothing is written to it and a
+/// toast says why.
 pub(super) fn run_in(app: &mut Tern, pane: u64, line: &str) {
-	touch::haptic(app, Haptic::Light);
 	phone_sheet::close(app);
 	app.session.focus(pane);
-	if let Some(t) = app.session.pane_mut(pane).and_then(|p| p.term.as_mut()) {
-		t.write(format!("{line}\r").as_bytes());
-	}
+	let Some(p) = app.session.pane_mut(pane) else {
+		app.render();
+		return;
+	};
+	// What a lost link holds back, or a sleeping pane, is typed later, to
+	// whatever runs then.
+	let term = p.term.as_ref();
+	let ready =
+		!p.hibernated && !p.waking && term.is_some_and(|t| !t.deferring_input() && !t.input_held());
+	// A program that rests between turns takes input too. After a reattach
+	// the screen alone knows of a command its shell started without naming it.
+	// Even without shell marks a program can own the screen or ask for a
+	// password.
+	let busy = p.busy()
+		|| p.commands.running.is_some()
+		|| p.is_agent()
+		|| term.is_some_and(|t| {
+			let screen = t.screen();
+			screen.command_running()
+				|| screen.alt_screen()
+				|| screen.surfaces().live().is_some()
+				|| t.password_input()
+		});
+	let Some(term) = p.term.as_mut().filter(|_| ready && !busy) else {
+		let name = p.label();
+		let why = if ready {
+			tr!("phone.attention.not_run_busy", name = &name)
+		} else {
+			tr!("phone.attention.not_run_unready", name = &name)
+		};
+		touch::haptic(app, Haptic::Warning);
+		// A warning shows even while an Undo toast is up.
+		stencil_kit::toast_level(&mut app.ui, ToastLevel::Warning, &why, "");
+		app.render();
+		return;
+	};
+	term.write(format!("{line}\r").as_bytes());
+	touch::haptic(app, Haptic::Light);
 	app.render();
 	stage::focus_grid(app);
 }

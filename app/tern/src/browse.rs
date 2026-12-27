@@ -55,6 +55,11 @@ impl Entry {
 	pub fn name(&self) -> &str {
 		self.rel.rsplit('/').next().unwrap_or(&self.rel)
 	}
+
+	/// Its path, listed below `dir`, spelled as `dir`'s host does.
+	pub fn under(&self, dir: &Path) -> PathBuf {
+		stencil_files::proto::join(dir, self.rel.as_bytes())
+	}
 }
 
 /// Sorts `entries` into Files' order ([`stencil_files::sort::order`]:

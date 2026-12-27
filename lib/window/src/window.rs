@@ -179,6 +179,12 @@ pub struct DocWindow<D: Doc> {
 	/// frame lets go of what it does not draw (the renderer's
 	/// `release_unseen`), after the app let go of what is out of sight.
 	short_of_memory:        bool,
+	/// The window left the screen and has yet to let go of the renderer's
+	/// spares ([`Self::trim_unseen`]).
+	left_screen:            bool,
+	/// [`Self::trim_unseen`] waits for the wake that follows the frame the
+	/// renderer's courier thread has.
+	trim_waits:             bool,
 	/// The device was lost ([`Gpu::lost`]) and the app told
 	/// ([`GpuPolicy::lost`](crate::GpuPolicy::lost)): frames render no more,
 	/// as each would fail.
@@ -755,6 +761,19 @@ const fn on_screen(_: &Host) -> bool {
 	true
 }
 
+/// Lets go of what `renderer` keeps out of sight and unused too long, all of
+/// it when the system is `short` of memory, and asks for the frame that does
+/// so next. Turns that draw nothing run it too, in idle windows and in
+/// hidden ones whose host still runs frames.
+fn trim(renderer: &mut Renderer, gpu: &Gpu, short: &mut bool, host: &mut Host) {
+	if std::mem::take(short) {
+		renderer.release_unseen(gpu);
+	}
+	if let Some(due) = renderer.trim_fragments() {
+		host.request_frame_after(due.as_secs_f64());
+	}
+}
+
 /// Skip painting while the drawable pool or swap queue is full.
 #[cfg(not(target_os = "ios"))]
 fn drawable_ready(_: &Host, surface: Option<&Surface>) -> bool {
@@ -956,6 +975,8 @@ impl<D: Doc> DocWindow<D> {
 			failures,
 			woke: false,
 			short_of_memory: false,
+			left_screen: false,
+			trim_waits: false,
 			lost: false,
 			setup,
 			told: None,
@@ -1825,8 +1846,12 @@ impl<D: Doc> DocWindow<D> {
 		} else {
 			surface.set_options(&self.gpu, &options);
 			self.renderer.set_options(&self.gpu, &options);
+			// Compare the sample count we can draw, not one still compiling.
 			// The frame cap changes when we draw, not the pixels we show.
-			let look = Some((RenderOptions { max_fps: None, ..options }, clear));
+			let look = Some((
+				RenderOptions { msaa: self.renderer.samples(), max_fps: None, ..options },
+				clear,
+			));
 			let forced = std::mem::take(&mut self.stale) || self.look != look;
 			self.look = look;
 			let stale = forced || ui.needs_paint();
@@ -1856,12 +1881,7 @@ impl<D: Doc> DocWindow<D> {
 		};
 		// Hidden canvases age even while idle. Trim before present: trimming
 		// afterward would join the just-scheduled courier submission here.
-		if std::mem::take(&mut self.short_of_memory) {
-			self.renderer.release_unseen(&self.gpu);
-		}
-		if let Some(due) = self.renderer.trim_fragments() {
-			host.request_frame_after(due.as_secs_f64());
-		}
+		trim(&mut self.renderer, &self.gpu, &mut self.short_of_memory, host);
 		if let Some(Prepared { scale, clear, web, now: painted_at }) = scene {
 			let source = if cfg!(any(target_os = "android", target_os = "ios", target_os = "macos")) {
 				FrameSource::Scene { scale, clear }
@@ -1877,6 +1897,8 @@ impl<D: Doc> DocWindow<D> {
 			self.present(host, web, painted_at, source);
 			self.stale |= redraw;
 			self.drawn_at = Some(now);
+			// The trim above ran before this frame, perhaps the last for long.
+			host.request_frame_after(Renderer::REST.as_secs_f64());
 			sample.web = web;
 			sample.gfx = self.renderer.frame_timings();
 		}
@@ -2033,6 +2055,36 @@ impl<D: Doc> DocWindow<D> {
 		handled
 	}
 
+	/// Lets go of memory while the window is out of sight, where the frame
+	/// that would do it may only run once it is back in view. Never waits for
+	/// the renderer's courier thread, which the GPU or the window server can
+	/// hold for long: while it still has a frame, its end wakes the window to
+	/// do it ([`PlatformApp::wake`], which needs no frame).
+	fn trim_unseen(&mut self, host: &mut Host) {
+		self.trim_waits = false;
+		// Android also runs none without a surface or with empty content.
+		#[cfg(target_os = "android")]
+		let frames = host.drawable();
+		#[cfg(not(target_os = "android"))]
+		let frames = on_screen(host);
+		if frames || self.device_lost() {
+			self.left_screen = false;
+			return;
+		}
+		#[cfg(native)]
+		{
+			let proxy = host.proxy();
+			self.trim_waits = self.renderer.when_landed(move || proxy.wake());
+			if self.trim_waits {
+				return;
+			}
+		}
+		if std::mem::take(&mut self.left_screen) {
+			self.renderer.release_spares(&self.gpu);
+		}
+		trim(&mut self.renderer, &self.gpu, &mut self.short_of_memory, host);
+	}
+
 	/// Dispatches one platform event (see [`PlatformApp::event`]) that
 	/// happened at host time `time`, when known.
 	fn handle(&mut self, host: &mut Host, event: Event, time: Option<f64>) -> bool {
@@ -2056,6 +2108,8 @@ impl<D: Doc> DocWindow<D> {
 		self.catch_up(host);
 		if matches!(event, Event::CloseRequested) {
 			tracing::info!(window = self.name, "window close requested");
+		} else if matches!(event, Event::QuitRequested) {
+			tracing::info!(window = self.name, "quit requested");
 		}
 		// Ahead of the document's system, which takes the event as its own.
 		// The event path requests the frame that makes up for it.
@@ -2135,6 +2189,16 @@ impl<D: Doc> DocWindow<D> {
 			Event::Fullscreen(_) => {
 				self.sync_inset(host);
 				self.doc.host_event(host, &event)
+			},
+			#[cfg(target_os = "macos")]
+			Event::MemoryPressure => {
+				self.short_of_memory = true;
+				true
+			},
+			#[cfg(target_os = "macos")]
+			Event::OutOfSight => {
+				self.left_screen = true;
+				true
 			},
 			Event::Menu(id) => {
 				tracing::debug!(%id, "menu action");
@@ -2649,6 +2713,7 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		let waiting = (full && DRAWABLE_RETURNS).then(|| self.doc.ui().generation());
 		let scene = if !visible {
 			self.stale = true;
+			self.trim_unseen(host);
 			None
 		} else if lost {
 			None
@@ -2858,6 +2923,10 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		self.sync(host);
 		self.deliver_queued(host);
 		host.request_frame();
+		if self.left_screen || self.short_of_memory {
+			// After the app let go of what is out of sight.
+			self.trim_unseen(host);
+		}
 		handled
 	}
 
@@ -2894,6 +2963,9 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		let now = ((host.now() - self.start) * 1000.0).max(self.now);
 		let wait = self.paced(now).unwrap_or(0.0);
 		self.deliver_queued(host);
+		if self.trim_waits {
+			self.trim_unseen(host);
+		}
 		host.request_frame_after(wait);
 	}
 }

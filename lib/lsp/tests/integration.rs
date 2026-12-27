@@ -8,7 +8,8 @@
 
 use std::{
 	borrow::Cow,
-	io::BufWriter,
+	ffi::OsString,
+	io::{BufWriter, Write},
 	path::Path,
 	sync::Arc,
 	time::{Duration, Instant},
@@ -38,12 +39,13 @@ static SEARCH_GATE: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>> = Mu
 /// Level and error of each failed start logged since the last
 /// [`failed_starts`].
 static FAILED_STARTS: Mutex<Vec<(Level, String)>> = Mutex::new(Vec::new());
+static STDERR_DRAINED: Mutex<Option<flume::Sender<()>>> = Mutex::new(None);
 
 struct StartLog;
 
 impl Subscriber for StartLog {
 	fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-		metadata.target() == "stencil_lsp::manager"
+		metadata.target() == "stencil_lsp::manager" || metadata.fields().field("stderr").is_some()
 	}
 
 	fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
@@ -55,6 +57,13 @@ impl Subscriber for StartLog {
 	fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
 
 	fn event(&self, event: &Event<'_>) {
+		if event.metadata().fields().field("stderr").is_some() {
+			let drained = STDERR_DRAINED.lock().take();
+			if let Some(drained) = drained {
+				drained.send(()).unwrap();
+			}
+			return;
+		}
 		struct ErrorField(Option<String>);
 		impl Visit for ErrorField {
 			fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
@@ -145,6 +154,17 @@ fn run_mock_server() {
 					continue;
 				}
 				if method == "initialize" && Path::new("fail-initialize").is_file() {
+					// A nonempty marker gates the reply until the parent observes
+					// the stderr tail.
+					let tail = std::fs::read_to_string("fail-initialize").unwrap();
+					if !tail.is_empty() {
+						writeln!(std::io::stderr().lock(), "{tail}").unwrap();
+						let deadline = Instant::now() + Duration::from_secs(5);
+						while Path::new("fail-initialize").exists() {
+							assert!(Instant::now() < deadline, "initialize not released");
+							std::thread::sleep(Duration::from_millis(5));
+						}
+					}
 					write_frame(&mut writer, &OutgoingResponse {
 						jsonrpc: "2.0",
 						id,
@@ -851,47 +871,96 @@ fn run_tests() {
 /// for the program again. Only news about it is worth a warning.
 fn repeated_start_failures(dir: &Path, exe: &Path) {
 	let workspace = dir.join("late");
-	std::fs::create_dir_all(&workspace).unwrap();
-	std::fs::write(workspace.join("package.json"), "{}").unwrap();
+	let other_workspace = dir.join("late-other");
+	for workspace in [&workspace, &other_workspace] {
+		std::fs::create_dir_all(workspace).unwrap();
+		std::fs::write(workspace.join("package.json"), "{}").unwrap();
+	}
 	let refuse = workspace.join("fail-initialize");
 	let file = workspace.join("main.ts");
-	let program = dir.join(format!("late-server{}", std::env::consts::EXE_SUFFIX));
+	let other_refuse = other_workspace.join("fail-initialize");
+	let other_file = other_workspace.join("main.ts");
+	// Change discovery without unlinking a running executable on Windows.
+	static SEARCH_PATH: Mutex<OsString> = Mutex::new(OsString::new());
+	let installed = || exe.parent().unwrap().as_os_str().to_owned();
 	let mut cfg = LspConfig { enabled: true, idle_timeout_secs: 0, ..LspConfig::default() };
 	cfg.servers.insert(
 		"vtsls".to_owned(),
-		serde_json::from_value(json!({ "command": program, "args": ["--mock-server"] })).unwrap(),
+		serde_json::from_value(
+			json!({ "command": exe.file_name().unwrap().to_str().unwrap(), "args": ["--mock-server"] }),
+		)
+		.unwrap(),
 	);
-	let mgr = LspManager::with_host_env(cfg, test_env);
-	// Opens and closes the file; its server must fail with `error` each time.
-	let fail = |error: &str| {
-		mgr.did_open(file.clone(), 1, Rope::from("const x = 1"));
-		let failed = await_status(&mgr, &file, |s| !matches!(s, ServerStatus::Starting));
+	let mgr =
+		LspManager::with_host_env(cfg, |_| HostEnvironment::Inherit(SEARCH_PATH.lock().clone()));
+	let open = |file: &Path| mgr.did_open(file.to_owned(), 1, Rope::from("const x = 1"));
+	let finish = |file: &Path, error: &str| {
+		let failed = await_status(&mgr, file, |s| !matches!(s, ServerStatus::Starting));
 		assert!(
 			matches!(&failed.status, ServerStatus::Error(msg) if msg.contains(error)),
 			"{:?}",
 			failed.status
 		);
-		mgr.did_close(&file);
+		mgr.did_close(file);
 		let logged = failed_starts();
 		assert_eq!(logged.len(), 1, "{logged:?}");
 		assert!(logged[0].1.contains(error), "{logged:?}");
 		logged[0].0
 	};
+	let fail = |file: &Path, error: &str| {
+		open(file);
+		finish(file, error)
+	};
 	failed_starts();
-	assert_eq!([(); 3].map(|()| fail("not found")), [Level::WARN, Level::DEBUG, Level::DEBUG]);
+	assert_eq!([(); 3].map(|()| fail(&file, "not found")), [
+		Level::WARN,
+		Level::DEBUG,
+		Level::DEBUG
+	]);
+	// Executable discovery is group-wide: another workspace looking for the
+	// same missing program repeats the same news.
+	assert_eq!([(); 2].map(|()| fail(&other_file, "not found")), [Level::DEBUG, Level::DEBUG]);
 
-	// The installed program is found on the next open; its own error is new.
-	std::fs::write(&refuse, "").unwrap();
-	std::fs::copy(exe, &program).unwrap();
-	assert_eq!([(); 2].map(|()| fail("workspace unavailable")), [Level::WARN, Level::DEBUG]);
-
-	// A successful run makes the same error news again.
+	let start_gated = |tail: &str| {
+		*SEARCH_PATH.lock() = installed();
+		std::fs::write(&refuse, tail).unwrap();
+		let (tx, rx) = flume::bounded(1);
+		*STDERR_DRAINED.lock() = Some(tx);
+		open(&file);
+		rx.recv_timeout(Duration::from_secs(5)).unwrap();
+	};
+	// A's lookup recovers before B misses. Finishing A must not erase B's newer
+	// failure.
+	start_gated("pid 1");
+	SEARCH_PATH.lock().clear();
+	assert_eq!(fail(&other_file, "not found"), Level::WARN);
 	std::fs::remove_file(&refuse).unwrap();
-	mgr.did_open(file.clone(), 1, Rope::from("const x = 1"));
+	assert_eq!(finish(&file, "workspace unavailable: pid 1"), Level::WARN);
+	assert_eq!(fail(&other_file, "not found"), Level::DEBUG);
+
+	start_gated("pid 2");
+	std::fs::remove_file(&refuse).unwrap();
+	assert_eq!(finish(&file, "workspace unavailable: pid 2"), Level::DEBUG);
+	std::fs::write(&other_refuse, "").unwrap();
+	assert_eq!([(); 2].map(|()| fail(&other_file, "workspace unavailable")), [
+		Level::WARN,
+		Level::DEBUG
+	]);
+
+	// Discovery recovered even though neither workspace initialized.
+	SEARCH_PATH.lock().clear();
+	assert_eq!(fail(&file, "not found"), Level::WARN);
+	assert_eq!(fail(&other_file, "not found"), Level::DEBUG);
+	*SEARCH_PATH.lock() = installed();
+
+	// A successful run makes the same error news again in its own workspace;
+	// another workspace still remembers the failure.
+	open(&file);
 	await_status(&mgr, &file, |s| matches!(s, ServerStatus::Ready));
 	mgr.did_close(&file);
+	assert_eq!(fail(&other_file, "workspace unavailable"), Level::DEBUG);
 	std::fs::write(&refuse, "").unwrap();
-	assert_eq!([(); 2].map(|()| fail("workspace unavailable")), [Level::WARN, Level::DEBUG]);
+	assert_eq!([(); 2].map(|()| fail(&file, "workspace unavailable")), [Level::WARN, Level::DEBUG]);
 	mgr.shutdown_all();
 }
 

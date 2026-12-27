@@ -210,7 +210,8 @@ async fn a_dial_on_a_v1_relay_waits_for_the_route() {
 
 /// A relay that refuses the node's proof is redialed with backoff, as a
 /// failed dial is, not in a loop: the first retry is after about 250 ms
-/// and the next is not until about 700 ms.
+/// and the next is not until about 700 ms. Its links never count as
+/// welcomed, and waiting for one says the relay's reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_proof_is_redialed_with_backoff() {
 	let relay = LoopbackRelay::with(Behaviour { refuse_proofs: true, ..Behaviour::default() })
@@ -218,9 +219,12 @@ async fn a_refused_proof_is_redialed_with_backoff() {
 		.expect("the relay starts");
 	let (key, _) = support::upgraded_key();
 	let bound = raw_dialer(&relay, &key);
+	let link = bound.link.clone().expect("a relay link");
 	let watch = Duration::from_millis(450);
-	tokio::time::sleep(watch).await;
+	let refused = link.wait_welcomed(watch).await.expect_err("no welcome");
+	assert!(matches!(refused, RelayError::Closed { .. }), "{refused:?}");
 	let dials = relay.accepted();
+	drop(link);
 	drop(bound);
 	assert!((2..=3).contains(&dials), "{dials} dials in {watch:?}");
 	assert_eq!(relay.registrations(), 0);

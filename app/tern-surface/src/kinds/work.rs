@@ -727,6 +727,7 @@ fn agent(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 				st.toggle(ui, &key);
 			} else if ev.key == Some(Key::Escape)
 				&& !(ev.mods.shift || ev.mods.alt || ev.mods.primary || ev.mods.secondary)
+				&& !ui.layer_owns_back()
 			{
 				fold(st, ui, &key, ev);
 			}

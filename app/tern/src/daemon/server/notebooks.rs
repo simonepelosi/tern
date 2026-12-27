@@ -876,6 +876,7 @@ mod tests {
 			window:   String::from("w"),
 			fresh:    false,
 			every:    false,
+			native:   false,
 		}));
 		if let Some(identity) = identity {
 			daemon.clients.get_mut(&id).expect("joined").conn.identity = identity;

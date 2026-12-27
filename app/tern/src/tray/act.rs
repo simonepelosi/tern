@@ -444,16 +444,9 @@ pub fn launch() -> Result<(), String> {
 /// executable starts instead and inherits it.
 #[cfg(target_os = "macos")]
 fn bundle(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-	use crate::daemon::{SOCKET_ENV, socket_path, socket_path_in};
+	use crate::daemon::{default_socket_path_in, socket_path};
 
-	let unset = |key: &str| {
-		if key == SOCKET_ENV {
-			None
-		} else {
-			std::env::var_os(key)
-		}
-	};
-	let default = socket_path_in(stencil_os::user::Env::new(&unset));
+	let default = default_socket_path_in(stencil_os::user::Env::current());
 	crate::firstrun::bundle_of(exe).filter(|_| default.is_some() && default == socket_path())
 }
 

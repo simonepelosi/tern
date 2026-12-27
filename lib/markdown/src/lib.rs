@@ -73,6 +73,7 @@ mod block;
 mod chunk;
 mod content;
 mod diffs;
+mod direction;
 mod directive;
 #[cfg(feature = "editor")]
 pub mod edit;
@@ -305,6 +306,13 @@ pub enum Block<'a> {
 }
 
 impl<'a> Block<'a> {
+	/// Whether the block's prose reads right to left: the side a list hangs its
+	/// markers on. Its first strong letter tells, passing over what is not
+	/// prose, such as code, math and image names.
+	pub fn reads_rtl(&self) -> bool {
+		direction::block(self).unwrap_or(false)
+	}
+
 	/// Calls `f` with each run of blocks nested in this one, in document
 	/// order: list items', a quote's, callout's or fold's body, every pane's,
 	/// step's and tile's blocks, a tree's nodes' blocks (nested nodes after

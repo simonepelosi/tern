@@ -609,6 +609,11 @@ impl Views {
 				|| live.freeze != live.frozen
 				|| (live.show && live.next != live.look);
 		}
+		// A snapshot requested at the deadline needs the app's host sync,
+		// even when no native geometry changes and nothing paints.
+		if let Some(due) = self.due(now) {
+			doc.wake_at(due);
+		}
 		changed || self.next != self.order
 	}
 
@@ -657,14 +662,28 @@ impl Views {
 		}
 	}
 
-	/// When the next frame is due for the views' own sake (document ms): a
-	/// stand-in still to refresh, a cover whose wait for a still runs out,
-	/// or a cover whose still the next frame paints (`now`).
+	/// When the views next need a frame for their own sake, after `now`
+	/// (document ms).
 	pub fn due(&self, now: f64) -> Option<f64> {
+		self
+			.deadlines(now)
+			.filter(|due| *due > now)
+			.reduce(f64::min)
+	}
+
+	/// Whether the views need the very next frame.
+	pub fn overdue(&self, now: f64) -> bool {
+		self.deadlines(now).any(|due| due <= now)
+	}
+
+	/// The document times (ms) at which the views need a frame: a stand-in
+	/// still to refresh, a cover whose wait for a still runs out, or a cover
+	/// whose still the next frame paints (`now`).
+	fn deadlines(&self, now: f64) -> impl Iterator<Item = f64> + '_ {
 		self
 			.live
 			.iter()
-			.flat_map(|l| {
+			.flat_map(move |l| {
 				let cover = match l.cover {
 					Cover::Off | Cover::On { painted: true } => None,
 					Cover::Waiting { since, .. } => Some(since + COVER_WAIT_MS),
@@ -673,7 +692,6 @@ impl Views {
 				[l.stand_in, cover, l.retake]
 			})
 			.flatten()
-			.reduce(f64::min)
 	}
 
 	/// Whether a page waits for a still to cover it with: a still arriving
@@ -929,7 +947,14 @@ mod tests {
 		);
 		frame(&mut doc, &mut views, page, 10.0);
 		assert_eq!(views.due(10.0), Some(10.0 + COVER_WAIT_MS));
+		assert!(!views.overdue(10.0));
+		let late = 11.0 + COVER_WAIT_MS;
+		assert!(views.overdue(late), "the wait ran out");
+		views.live[0].retake = Some(late + 5.0);
+		assert_eq!(views.due(late), Some(late + 5.0), "a past deadline hides no later one");
+		views.live[0].retake = None;
 		assert_eq!(frame(&mut doc, &mut views, page, 10.0 + COVER_WAIT_MS), (true, false));
+		assert!(views.overdue(10.0 + COVER_WAIT_MS), "the next frame paints the still");
 		assert_eq!(frame(&mut doc, &mut views, page, 20.0 + COVER_WAIT_MS), (true, true));
 	}
 
@@ -948,18 +973,24 @@ mod tests {
 		assert_eq!(frame(&mut doc, &mut views, page, 30.0), (true, true));
 		assert_eq!(views.live[0].next.rect, Rect::new(0.0, 0.0, 200.0, 200.0), "where it was");
 
+		// Resize after the original cover timeout, with no animation left.
+		doc.update(300.0);
 		doc.set_style(page, "position:absolute;left:0;top:0;width:300px;height:200px");
-		assert_eq!(frame(&mut doc, &mut views, page, 40.0), (true, true), "still covered");
+		assert_eq!(frame(&mut doc, &mut views, page, 300.0), (true, true), "still covered");
 		assert_eq!(
 			views.live[0].next.rect,
 			Rect::new(0.0, 0.0, 300.0, 200.0),
 			"the page lays out at its new size out of sight"
 		);
 		assert!(!doc.take_web_requests(page).snapshot, "not before the size holds");
-		assert_eq!(views.due(40.0), Some(40.0 + RETAKE_MS));
-		frame(&mut doc, &mut views, page, 40.0 + RETAKE_MS);
+		let retake = 300.0 + RETAKE_MS;
+		assert_eq!(views.due(300.0), Some(retake));
+		doc.wake_at(310.0);
+		doc.update(310.0);
+		assert_eq!(doc.next_app_timer_due(), Some(retake), "the retake still gets a host sync");
+		frame(&mut doc, &mut views, page, retake);
 		assert!(doc.take_web_requests(page).snapshot, "then its still is taken again");
-		frame(&mut doc, &mut views, page, 50.0 + RETAKE_MS);
+		frame(&mut doc, &mut views, page, retake + 10.0);
 		assert!(!doc.take_web_requests(page).snapshot, "once");
 	}
 }

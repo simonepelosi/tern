@@ -238,6 +238,7 @@ fn compose(cmd: &Command<'_>) -> Option<Dispatch> {
 /// The command `cmd` runs after its subcommand, as a command of its own
 /// (`docker compose ps`).
 fn nested<'a>(cmd: &Command<'a>, rest: &[String]) -> Command<'a> {
+	let offset = cmd.args.len() - rest.len();
 	Command {
 		program: cmd.program.clone(),
 		args:    rest.to_vec(),
@@ -245,6 +246,11 @@ fn nested<'a>(cmd: &Command<'a>, rest: &[String]) -> Command<'a> {
 		cwd:     cmd.cwd,
 		line:    cmd.line,
 		expands: cmd.expands,
+		globs:   cmd
+			.globs
+			.iter()
+			.filter_map(|i| i.checked_sub(offset))
+			.collect(),
 	}
 }
 

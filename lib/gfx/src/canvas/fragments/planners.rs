@@ -373,9 +373,11 @@ pub(in crate::canvas) trait Fly: Send + Sync {
 /// what it yields ([`Self::land`]).
 #[cfg(native)]
 pub(in crate::canvas) struct Flight<C: Cargo> {
-	pub(in crate::canvas) state:  Mutex<FlightState<C>>,
+	pub(in crate::canvas) state: Mutex<FlightState<C>>,
 	/// Signalled when the courier is done with it.
 	pub(in crate::canvas) landed: Condvar,
+	/// Runs once the cargo ran ([`Self::when_done`]).
+	done: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Where a [`Flight`]'s cargo is.
@@ -394,7 +396,11 @@ pub(in crate::canvas) enum FlightState<C: Cargo> {
 #[cfg(native)]
 impl<C: Cargo> Flight<C> {
 	pub(in crate::canvas) fn new(cargo: C) -> Arc<Self> {
-		Arc::new(Self { state: Mutex::new(FlightState::Queued(cargo)), landed: Condvar::new() })
+		Arc::new(Self {
+			state:  Mutex::new(FlightState::Queued(cargo)),
+			landed: Condvar::new(),
+			done:   Mutex::new(None),
+		})
 	}
 
 	/// What the cargo yields, once: runs it here when the courier has not
@@ -406,7 +412,9 @@ impl<C: Cargo> Flight<C> {
 			match std::mem::replace(&mut *state, FlightState::Taken) {
 				FlightState::Queued(cargo) => {
 					drop(state);
-					return Some(cargo.run());
+					let out = cargo.run();
+					self.tell_done();
+					return Some(out);
 				},
 				FlightState::Flying => {
 					*state = FlightState::Flying;
@@ -426,6 +434,28 @@ impl<C: Cargo> Flight<C> {
 		let mut state = self.state.lock();
 		while matches!(*state, FlightState::Flying) {
 			self.landed.wait(&mut state);
+		}
+	}
+
+	/// Has `wake` run once the cargo ran, on the thread that ran it, in
+	/// place of the one asked for before. False, dropping `wake`, when it
+	/// already ran. Never blocks on the cargo.
+	pub(in crate::canvas) fn when_done(&self, wake: impl FnOnce() + Send + 'static) -> bool {
+		let state = self.state.lock();
+		let pending = matches!(*state, FlightState::Queued(_) | FlightState::Flying);
+		if pending {
+			// Under the state's lock: the cargo cannot be done in between and
+			// miss it.
+			*self.done.lock() = Some(Box::new(wake));
+		}
+		pending
+	}
+
+	/// Runs what [`Self::when_done`] was given.
+	fn tell_done(&self) {
+		let wake = self.done.lock().take();
+		if let Some(wake) = wake {
+			wake();
 		}
 	}
 
@@ -452,6 +482,7 @@ impl<C: Cargo> Fly for Flight<C> {
 		let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || cargo.run()));
 		*self.state.lock() = FlightState::Landed(out.ok());
 		self.landed.notify_all();
+		self.tell_done();
 	}
 }
 

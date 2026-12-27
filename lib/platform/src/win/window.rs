@@ -58,9 +58,8 @@ use windows_sys::{
 			Input::{
 				Ime::ISC_SHOWUICOMPOSITIONWINDOW,
 				KeyboardAndMouse::{
-					GetActiveWindow, GetDoubleClickTime, GetFocus, ReleaseCapture, SetCapture,
-					TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_F11, VK_MENU,
-					VK_PACKET, VK_PROCESSKEY,
+					GetActiveWindow, GetFocus, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT,
+					TRACKMOUSEEVENT, TrackMouseEvent, VK_F11, VK_MENU, VK_PACKET, VK_PROCESSKEY,
 				},
 				Pointer::POINTER_FLAG_CANCELED,
 			},
@@ -2356,11 +2355,10 @@ impl Shared {
 	/// rectangle), in seconds and points.
 	fn multi_click(&self) -> MultiClick {
 		// SAFETY: plain system queries.
-		let (ms, width, height) = unsafe {
-			(GetDoubleClickTime(), GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK))
-		};
+		let (width, height) =
+			unsafe { (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)) };
 		MultiClick {
-			interval: f64::from(ms) / 1000.0,
+			interval: system::double_click_time().as_secs_f64(),
 			slop:     f64::from(width.max(height)) / 2.0 / self.scale.get(),
 		}
 	}

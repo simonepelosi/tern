@@ -1999,7 +1999,7 @@ fn open_rename(
 	let offered = tidy.clone().unwrap_or_default();
 	let pop = ui!(retain ui, body =>
 		<div class="pop tn-rename" role="dialog" aria-label={title.to_owned()}>
-			<div class="tn-rename-row sel" ref={&mut row}>
+			<div class="tn-rename-row sel" data-field="" ref={&mut row}>
 				<i:pen/>
 				<div class="tn-rename-slot" ref={&mut field}></div>
 				<span class="tn-rename-act">{title.to_owned()}</span>
@@ -2030,6 +2030,11 @@ fn open_rename(
 			.label(title)
 			.class("tn-rename-in"),
 	);
+	// The slot is nested, so bind the whole row to its input explicitly.
+	// A previous popover can still be fading when this one opens.
+	let field_id = format!("tn-rename-{row:?}");
+	ui.set_attr(row, "for", field_id.clone());
+	ui.set_attr(edit_root, "id", field_id);
 	ui.set_attr(edit_root, "placeholder", blank.to_owned());
 	// The highlight: on the field (↵ saves what it holds) or on the offer.
 	let pick = move |doc: &mut Document, offered: bool| {
@@ -2320,6 +2325,119 @@ mod tests {
 		super::open_at(&mut app, 100.0, 300.0, vec![MenuItem::new("Rename")]);
 		assert!(!super::pressed_input(&mut app));
 		assert!(super::is_open(&app), "a menu no right-click opened stays");
+	}
+
+	#[test]
+	#[cfg(native)]
+	fn phone_session_rename_row_padding_accepts_a_touch_and_saves() {
+		use stencil_math::Vec2;
+		use stencil_ui::{HostRequest, Key};
+
+		let dir = tempfile::tempdir().expect("session directory");
+		let mut app = Tern::new(Session::new(Settings::default(), dir.path().to_path_buf(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		let space = app.session.space;
+		app.session.rename_space(space, "Before".into());
+		app.ui.set_viewport(390.0, 844.0, 3.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone client");
+		phone::open(&mut app);
+
+		let mut now = 0.0;
+		let mut settle = |app: &mut Tern| {
+			for elapsed in [0.0, 1000.0] {
+				now += elapsed;
+				stencil_window::update(app, now);
+				app.drain_deferred();
+			}
+		};
+		settle(&mut app);
+
+		let tap = |app: &mut Tern, at: Vec2| {
+			let pointer = Pointer {
+				kind: PointerType::Touch,
+				id: 1,
+				pressure: 0.5,
+				primary: true,
+				..Pointer::MOUSE
+			};
+			let (button, mods) = (PointerButton::Primary, Modifiers::default());
+			app.ui.handle_input(InputEvent::PointerDown {
+				x: at.x,
+				y: at.y,
+				button,
+				clicks: 1,
+				pointer,
+				mods,
+			});
+			app.drain_deferred();
+			app.ui
+				.handle_input(InputEvent::PointerUp { x: at.x, y: at.y, button, pointer, mods });
+			app.drain_deferred();
+		};
+
+		let actions = app
+			.ui
+			.query_all(".dw-space.on .dw-smore")
+			.expect("session actions selector")
+			.into_iter()
+			.next()
+			.expect("active session's actions");
+		let at = app.ui.rect_now(actions).raw().center();
+		tap(&mut app, at);
+		settle(&mut app);
+		let label = stencil_i18n::tr!("phone.switch.rename");
+		let rename = app
+			.ui
+			.query_all(".pw-space .ps-row")
+			.expect("session action rows")
+			.into_iter()
+			.find(|&node| app.ui.text_content(node).trim() == &*label)
+			.expect("Rename action");
+		let at = app.ui.rect_now(rename).raw().center();
+		tap(&mut app, at);
+		settle(&mut app);
+
+		let field = app
+			.ui
+			.query_all(".tn-rename-in")
+			.expect("rename field selector")
+			.into_iter()
+			.next()
+			.expect("session rename field");
+		let row = app.ui.closest(field, ".tn-rename-row").expect("rename row");
+		let outer = app.ui.rect_now(row).raw();
+		let inner = app.ui.rect_now(field).raw();
+		assert!(outer.y < inner.y, "the input has padding above it within the row");
+		let padding = Vec2::new(inner.center().x, f32::midpoint(outer.y, inner.y));
+		let mut requests = Vec::new();
+		app.ui.drain_host_requests(&mut requests);
+		requests.clear();
+		tap(&mut app, padding);
+		settle(&mut app);
+
+		assert!(super::editing(&app), "tapping the row padding must not dismiss the editor");
+		assert_eq!(app.ui.focused(), Some(field), "the tapped field takes text input");
+		app.ui.drain_host_requests(&mut requests);
+		assert!(
+			requests
+				.iter()
+				.any(|request| matches!(request, HostRequest::Tapped(PointerType::Touch))),
+			"the touch reaches the keyboard host"
+		);
+
+		app.ui.select_input_range(field, 0, "Before".len());
+		app.ui.handle_input(InputEvent::Text("After".into()));
+		app.ui.handle_input(InputEvent::KeyDown {
+			key:      Key::Enter,
+			mods:     Modifiers::default(),
+			repeat:   false,
+			physical: Default::default(),
+		});
+		app.drain_deferred();
+		assert_eq!(app.session.space_of(space).expect("renamed session").name, "After");
+		assert!(!super::editing(&app), "the editor closes after saving");
 	}
 
 	#[test]

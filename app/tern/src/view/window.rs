@@ -44,8 +44,12 @@ use stencil_window::{
 };
 
 use super::{
-	Tern, commands::Command, menus, palette, peek, services::Capability, stage, tabbar,
-	windows::Quit,
+	Tern,
+	commands::Command,
+	menus, palette, peek,
+	services::Capability,
+	stage, tabbar,
+	windows::{Quit, quit::Turn},
 };
 use crate::{
 	session::{attach::MIN_WINDOW, hosts},
@@ -1696,6 +1700,10 @@ impl Doc for Tern {
 		if matches!(event, Event::CloseRequested) {
 			return super::guard::window_requested(self);
 		}
+		if matches!(event, Event::QuitRequested) {
+			super::windows::quit::requested(self);
+			return true;
+		}
 		false
 	}
 
@@ -2211,9 +2219,16 @@ impl Tern {
 			// The pointer lock of a grab, the full screen of a screen block.
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			super::screen::host_sync(self, host);
+			let turn = super::windows::quit::turn(self);
+			#[cfg(target_os = "macos")]
+			if turn == Turn::Declined {
+				host.cancel_quit();
+			}
 			// A click on an agent's notification brings this window, the one
-			// holding its pane, in front of Tern's others.
-			let raise = super::notices::take_raise(self);
+			// holding its pane, in front of Tern's others, as its question
+			// about quitting does.
+			let raise =
+				super::notices::take_raise(self) | (turn == Turn::Asks && !self.ui.window_focused());
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			if raise && self.is_quick() {
 				super::quick::reveal(self);
@@ -2225,9 +2240,7 @@ impl Tern {
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			super::clawdi::sync(self, host);
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-			if super::quick::sync(self, host) {
-				return;
-			}
+			super::quick::sync(self, host);
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			if !self.is_quick() && super::csd::apply(self, host) {
 				return;
@@ -2674,6 +2687,73 @@ mod tests {
 		paste(&mut app, super::super::Paste::Pane, &hi);
 		until(&mut app, "the text pasted", |t| {
 			t.screen().scrollback_text().contains("^[[200~hi^[[201~")
+		});
+	}
+
+	#[test]
+	fn an_unshown_paste_confirmation_still_lets_you_decide() {
+		use stencil_window::system::{DialogResult, answer_dialog};
+
+		let mut app = showing_pastes();
+		let pane = app.session.focus_id().expect("the terminal pane");
+		let set_mode = |app: &mut Tern, sequence: &[u8]| {
+			app.session
+				.pane_mut(pane)
+				.and_then(|p| p.term.as_mut())
+				.expect("a terminal")
+				.screen_mut()
+				.feed(sequence);
+		};
+		set_mode(&mut app, b"\x1b[?2004l");
+		app.ui.set_viewport(390.0, 844.0, 2.0);
+		app.render();
+
+		let paste_text = |app: &mut Tern, text: &str| {
+			let clipboard = ClipboardData { text: Some(text.to_owned()), ..ClipboardData::default() };
+			paste(app, super::super::Paste::Pane, &clipboard);
+		};
+		let lines = "one\ntwo\nthree\nfour";
+		let answer = |app: &mut Tern, label: &str| {
+			paste_text(app, lines);
+			let [id] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+				panic!("one multi-line paste confirmation");
+			};
+			answer_dialog(app, id, DialogResult::Unshown);
+			app.render();
+			let button = app
+				.ui
+				.query_all(".mdl-layer.alert:not([inert]) button")
+				.expect("a selector")
+				.into_iter()
+				.find(|&node| app.ui.text_content(node) == label)
+				.unwrap_or_else(|| panic!("confirmation offers {label}"));
+			app.ui.click(button);
+			app.drain_deferred();
+		};
+
+		answer(&mut app, &stencil_i18n::tr!("stage.ask.cancel"));
+		paste_text(&mut app, "single");
+		assert_eq!(app.system.dialogs().count(), 0, "single-line paste needs no answer");
+		until(&mut app, "single-line paste after Cancel", |t| {
+			let output = t.screen().scrollback_text();
+			assert!(!output.contains("one"), "Cancel sent clipboard text: {output}");
+			output.contains("single")
+		});
+
+		for (label, expected) in [
+			(stencil_i18n::tr!("stage.ask.paste_anyway"), "one^Mtwo^Mthree^Mfour"),
+			(stencil_i18n::tr!("stage.ask.sanitize_and_paste"), "one^[Etwo^[Ethree^[Efour"),
+		] {
+			answer(&mut app, &label);
+			until(&mut app, expected, |t| t.screen().scrollback_text().contains(expected));
+		}
+
+		set_mode(&mut app, b"\x1b[?2004h");
+		paste_text(&mut app, lines);
+		assert_eq!(app.system.dialogs().count(), 0, "bracketed lines need no answer");
+		until(&mut app, "bracketed paste sends the original lines", |t| {
+			let output = t.screen().scrollback_text();
+			output.contains("^[[200~one") && output.contains("four^[[201~")
 		});
 	}
 

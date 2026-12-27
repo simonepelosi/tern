@@ -38,10 +38,10 @@ window half with two windows open hears each window event once per window.
 | `title` | `(ev, cx)` | `{pane: number, title: string}` |
 | `pane_exited` | `(ev, cx)` | `{pane: number, status: number}` |
 | `process_exit` | `(ev, cx)` | See [`unload` and `process_exit`](#unload-and-process_exit) |
-| `widget_action` | `(ev, cx)` | `{widget: string, row: string, act: string, value: number?, window: string?}`; see [`widget_action`](#widget_action) |
-| `message` | `(ev, cx) -> any` | `{data: any, window: string?}` with `ev:reply(value)`: a message from the plugin's window half (`cx.hosts:send`); see [Messages from the window half](api-host.md#messages-from-the-window-half) |
+| `widget_action` | `(ev, cx)` | `{widget: string, row: string, act: string, value: number?, window: string?, client: number?}`; see [`widget_action`](#widget_action) |
+| `message` | `(ev, cx) -> any` | `{data: any, window: string?, client: number?}` with `ev:reply(value)`: a message from the plugin's window half (`cx.hosts:send`); see [Messages from the window half](api-host.md#messages-from-the-window-half) |
 | `unload` | `(cx)` | None |
-| `spawn` | `(spec) -> spec?` | See [The spawn filter](#the-spawn-filter) |
+| `spawn` | `(spec: SpawnSpec) -> SpawnSpec \| SpawnResult?` | See [The spawn filter](#the-spawn-filter) |
 | `reopen` | `(ev) -> string?` | See [The reopen filter](#the-reopen-filter) |
 | `locale` | `(ev)` | `{locale: string, prev: string, dir: "ltr" \| "rtl"}` |
 
@@ -152,7 +152,7 @@ end)
 `spawn` is not a notification: it is a synchronous filter over every process
 pane this host is about to start (shells, and panes started with a command).
 Plugin blocks are not filtered. The handler receives a `SpawnSpec` and returns
-a spec to use instead, or `nil` to keep it.
+the modified spec, a partial `SpawnResult`, or `nil` to keep it.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -166,7 +166,7 @@ A returned table is read field by field:
 | Field returned | Effect |
 | --- | --- |
 | `program`, `args` | Replace the old value; absent keeps it |
-| `cwd` | Replaces the directory when it names an existing directory (a leading `~` is expanded); absent, or not a directory, keeps the pane's directory |
+| `cwd` | Absent gives the next handler `nil`. The pane keeps its original directory unless the final value names an existing directory (the daemon expands a leading `~`). |
 | `env` | The complete set of variables: names missing from it are removed, names already present keep their position, new names follow sorted. Absent removes them all |
 
 Modify and return the table you received rather than building a partial
@@ -638,6 +638,7 @@ every handler runs; its `cx` effects go to the clicking window, and
 | `act` | The button's `id`; `"change"` for the row's slider |
 | `value` | The step the row's slider ended on; `nil` for a button |
 | `window` | Host half: the clicking window's key, when known |
+| `client` | Host half: the clicking client's connection number, when known |
 
 A window attached to a host whose Tern predates widget actions shows the
 buttons of that host's widgets disabled, and one whose Tern predates card

@@ -75,7 +75,7 @@
 			}
 			ul,
 			ol {
-				padding-left: 18px;
+				padding-inline-start: 18px;
 			}
 			li {
 				margin: 0 0 4px;

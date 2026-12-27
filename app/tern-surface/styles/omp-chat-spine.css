@@ -470,24 +470,24 @@
 		font-size: 0.86em;
 	}
 	:scope.sf-main .sf-md .md ul {
-		padding-left: 0;
+		padding-inline-start: 0;
 		list-style: none;
 	}
 	:scope.sf-main .sf-md .md ol {
-		padding-left: 20px;
+		padding-inline-start: 20px;
 	}
 	:scope.sf-main .sf-md .md li {
 		margin: 0 0 4px;
-		padding-left: 0;
+		padding-inline-start: 0;
 	}
 	:scope.sf-main .sf-md .md ul:not(.tasks) > li {
 		position: relative;
-		padding-left: 16px;
+		padding-inline-start: 16px;
 	}
 	:scope.sf-main .sf-md .md ul:not(.tasks) > li::before {
 		content: '';
 		position: absolute;
-		left: 3px;
+		inset-inline-start: 3px;
 		top: 0.72em;
 		width: 4px;
 		height: 4px;
@@ -1020,6 +1020,10 @@
 		margin-left: 6px;
 		font: 12px/1 var(--sans);
 		color: var(--t3);
+	}
+	/* viewing a subagent (agents.rs `sync`), esc goes back to the main session: not Stop's key */
+	:scope .ag-viewing [data-role='omp.composer.stop']::after {
+		content: none;
 	}
 	:scope [data-role='omp.composer.stop']:hover {
 		background: var(--fill-3);

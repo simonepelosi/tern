@@ -1850,7 +1850,8 @@ impl Document {
 	/// Inserts `child` into `parent` before `before` (or last when `None`),
 	/// detaching it first. A removed `child` inserts nothing; under a removed
 	/// `parent`, `child` is removed with it (a removed tree takes nothing
-	/// back, so rendering into one leaves nothing behind).
+	/// back, so rendering into one leaves nothing behind). A `child` that is
+	/// or contains `parent` stays where it is.
 	///
 	/// `before` addresses its whole projected group
 	/// ([`Self::set_projected_item_prefix`]): a sibling inserted before a
@@ -1885,7 +1886,6 @@ impl Document {
 	/// group too: the prefix reconciler's placement
 	/// ([`Self::set_projected_item_prefix`]).
 	pub(crate) fn insert_child(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
-		debug_assert!(parent != child, "a node cannot contain itself");
 		if !self.contains(child) {
 			return;
 		}
@@ -1893,11 +1893,18 @@ impl Document {
 			self.remove(child);
 			return;
 		}
-		if before == Some(child) && self.parent(child) == Some(parent) {
+		let node = &self.nodes[child];
+		let reorder = node.parent == Some(parent);
+		if parent == child
+			|| !reorder && !node.children.is_empty() && self.ancestors(parent).any(|n| n == child)
+		{
+			return;
+		}
+		if before == Some(child) && reorder {
 			return;
 		}
 		// Sibling reorders keep a projected prefix attached to its owner.
-		let prefix = if !self.item_prefixes.is_empty() && self.parent(child) == Some(parent) {
+		let prefix = if !self.item_prefixes.is_empty() && reorder {
 			self.item_prefixes.remove(&child)
 		} else {
 			None
@@ -3256,6 +3263,34 @@ mod tests {
 			assert_eq!(doc.text_content(gone), "");
 			assert_eq!(doc.node(gone).tag(), None);
 		}
+	}
+
+	/// A node put into itself or into its own subtree would make a cycle that
+	/// no walk leaves.
+	#[test]
+	fn a_node_never_moves_into_its_own_subtree() {
+		let mut doc = Document::new();
+		let [a, b, c] = [(); 3].map(|()| doc.create(Tag::Div));
+		doc.append(doc.body(), a);
+		doc.append(a, b);
+		doc.append(b, c);
+		doc.append_text(c, "text");
+		let version = |doc: &Document| [a, b, c].map(|n| (doc.parent(n), doc.children(n).to_vec()));
+		let before = version(&doc);
+		for (parent, child) in [(a, a), (b, a), (c, a), (c, b), (c, c)] {
+			doc.append(parent, child);
+			assert_eq!(version(&doc), before);
+			doc.insert_before(parent, child, doc.children(parent).first().copied());
+			assert_eq!(version(&doc), before);
+		}
+		assert_eq!(doc.children(doc.body()), [a]);
+		assert!(doc.is_attached(c));
+		assert_eq!(doc.text_content(a), "text");
+
+		// The other way round is a plain move.
+		doc.append(a, c);
+		assert_eq!(doc.children(a), [b, c]);
+		assert_eq!(doc.parent(c), Some(a));
 	}
 
 	/// Changes through a removed id change nothing: no live node moves or

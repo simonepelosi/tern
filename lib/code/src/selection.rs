@@ -218,7 +218,6 @@ impl CodeView {
 	pub fn apply(&mut self, ui: &mut stencil_ui::Document, doc: &mut Document, tx: &Transaction) {
 		let _span = tracing::trace_span!("code_edit").entered();
 		doc.apply(tx);
-		self.vim.state.on_changes(&tx.changes);
 		if let Some(session) = &mut self.snippet {
 			session.map_changes(&tx.changes);
 		}

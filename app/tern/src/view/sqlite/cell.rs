@@ -797,6 +797,16 @@ impl CellView {
 		self.modified || self.resolving.is_some()
 	}
 
+	/// Whether edits are being resolved: asked about, or applied.
+	pub const fn resolves(&self) -> bool {
+		self.resolving.is_some()
+	}
+
+	/// Whether closing asks about edits here ([`resolve_then`]).
+	pub const fn unresolved(&self) -> bool {
+		self.resolving.is_some() || (self.modified && self.cell.is_some())
+	}
+
 	/// Whether keyboard focus is inside the sheet.
 	fn focused(&self, ui: &Document) -> bool {
 		ui.focused()
@@ -1008,6 +1018,7 @@ fn cancel_resolving(app: &mut Tern, id: u64) {
 		tracing::debug!(block = id, "cell edits kept");
 		show(ui, cv, settings);
 	}
+	super::stay(app, id);
 	app.render();
 }
 

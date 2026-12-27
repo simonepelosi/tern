@@ -1266,7 +1266,7 @@ fn saved_profile_starts_the_agent_in_tern_not_the_profiled_project() {
 		pane
 			.agent
 			.prompt
-			.as_deref()
-			.is_some_and(|p| p.contains(&dir.display().to_string()))
+			.as_ref()
+			.is_some_and(|p| p.text().contains(&dir.display().to_string()))
 	);
 }

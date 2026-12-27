@@ -212,10 +212,15 @@ pub fn now() -> f64 {
 /// its pages is shown).
 static TICK: parking_lot::Mutex<Option<Tick>> = parking_lot::Mutex::new(None);
 
+struct Link {
+	link:  Retained<CADisplayLink>,
+	stale: bool,
+}
+
 thread_local! {
 	/// The pages' display link, on the main run loop; paused while there is
 	/// no [`TICK`].
-	static LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
+	static LINK: RefCell<Option<Link>> = const { RefCell::new(None) };
 }
 
 define_class!(
@@ -244,22 +249,9 @@ fn clock(mtm: MainThreadMarker) -> Option<Clock> {
 	if !screen.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
 		return None;
 	}
-	LINK.with_borrow_mut(|link| {
-		if link.is_some() {
-			return;
-		}
-		// SAFETY: a new object of the class defined above, which has no state.
-		let target: Retained<WebClock> = unsafe { msg_send![WebClock::alloc(mtm), init] };
-		let target: &AnyObject = &target;
-		// SAFETY: the target implements `stencilWebTick:` taking the
-		// CADisplayLink, which retains it.
-		let new = unsafe { screen.displayLinkWithTarget_selector(target, sel!(stencilWebTick:)) };
-		new.setPaused(true);
-		// SAFETY: scheduling on the main run loop from the main thread; the
-		// mode is an immutable Foundation constant.
-		unsafe { new.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-		*link = Some(new);
-	});
+	if LINK.with_borrow(|slot| slot.as_ref().is_none_or(|link| link.stale)) {
+		install_link(&screen, mtm);
+	}
 	let size = screen.frame().size;
 	let hz = screen.maximumFramesPerSecond() as f64;
 	Some(Clock {
@@ -270,15 +262,59 @@ fn clock(mtm: MainThreadMarker) -> Option<Clock> {
 	})
 }
 
+fn install_link(screen: &NSScreen, mtm: MainThreadMarker) {
+	// SAFETY: a new object of the class defined above, which has no state.
+	let target: Retained<WebClock> = unsafe { msg_send![WebClock::alloc(mtm), init] };
+	let target: &AnyObject = &target;
+	// SAFETY: the target implements `stencilWebTick:` taking the
+	// CADisplayLink, which retains it.
+	let new = unsafe { screen.displayLinkWithTarget_selector(target, sel!(stencilWebTick:)) };
+	let paused = TICK.lock().is_none();
+	new.setPaused(paused);
+	// SAFETY: scheduling on the main run loop from the main thread; the
+	// mode is an immutable Foundation constant.
+	unsafe { new.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+	// A page opened during AppKit's calls may have already installed a link.
+	if let Some(other) = LINK.replace(Some(Link { link: new, stale: false })) {
+		other.link.invalidate();
+	}
+}
+
+/// Rebinds the shared web clock to the live main screen, if it was started.
+pub(super) fn rebuild_display_link(mtm: MainThreadMarker) {
+	let Some(mut old) = LINK.take() else {
+		return;
+	};
+	let Some(screen) = NSScreen::mainScreen(mtm) else {
+		// A display change can arrive before a replacement screen is ready.
+		old.stale = true;
+		LINK.set(Some(old));
+		return;
+	};
+	old.link.invalidate();
+	install_link(&screen, mtm);
+}
+
+/// Retries a wake that arrived before the main screen was ready.
+pub(super) fn retry_display_link(mtm: MainThreadMarker) {
+	if LINK.with_borrow(|link| link.as_ref().is_some_and(|link| link.stale)) {
+		rebuild_display_link(mtm);
+	}
+}
+
 /// Starts ([`Tick`]) or stops the display link's ticks; the engine calls
 /// from any thread, the link is the main thread's.
 fn run(tick: Option<Tick>) {
 	*TICK.lock() = tick;
 	DispatchQueue::main().post(|| {
 		let paused = TICK.lock().is_none();
+		// A page can resume in a window whose occlusion never changed.
+		if !paused && let Some(mtm) = MainThreadMarker::new() {
+			retry_display_link(mtm);
+		}
 		LINK.with_borrow(|link| {
-			if let Some(link) = link {
-				link.setPaused(paused);
+			if let Some(slot) = link {
+				slot.link.setPaused(paused);
 			}
 		});
 	});

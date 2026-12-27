@@ -399,6 +399,11 @@ impl Images {
 			Src::Path(path) => Source::Path(path.to_owned()),
 			Src::Host(block, path) => {
 				state.wanted.push((block, path.to_owned()));
+				// Nothing else is sure to make the window read it
+				// ([`Self::wanted`]): a chat may be all that runs.
+				let wake = state.wake.clone();
+				drop(state);
+				wake.wake();
 				return;
 			},
 			#[cfg(wasm)]
@@ -900,6 +905,28 @@ mod tests {
 	use stencil_math::Size;
 
 	use super::*;
+
+	/// A chat may be all that runs in the window: no other news would have
+	/// it look for the files its images wait for.
+	#[test]
+	fn an_image_on_another_host_wakes_the_window_to_read_it() {
+		let (tx, rx) = flume::unbounded();
+		let images = Images::default();
+		images.set_wake(stencil_thread::Wake::Channel(tx));
+		let mut doc = Document::new();
+		let block = hosts::tagged(1, 2);
+		let mut ask = || {
+			images
+				.lookup(&mut doc, block, Path::new("/srv"), None, "/srv/.shots/a.png")
+				.1
+		};
+		assert!(matches!(ask(), Picture::Loading { .. }));
+		assert!(rx.try_recv().is_ok(), "the window hears of the file to read");
+		assert_eq!(images.wanted(), [(block, PathBuf::from("/srv/.shots/a.png"))]);
+		// Asked for already: drawing it again is no news.
+		assert!(matches!(ask(), Picture::Loading { .. }));
+		assert!(rx.try_recv().is_err());
+	}
 
 	#[test]
 	fn svg_jobs_retain_vectors_larger_than_raster_limits() {

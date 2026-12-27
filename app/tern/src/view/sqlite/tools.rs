@@ -56,6 +56,8 @@ pub enum Then {
 		path:  PathBuf,
 		/// Close the project (and its database) once saved.
 		close: bool,
+		/// The fileless SQL tabs it holds ([`execute::fileless`]).
+		tabs:  Vec<(u32, u64)>,
 	},
 	/// Save Database As… copied the database to `path` and the connection
 	/// continues there: the block holds that file now.
@@ -197,8 +199,8 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 		// The project's XML goes to its file as the block's document; that
 		// write says how it went.
 		let reply = match (reply, &task.then) {
-			(Reply::Text(Ok(xml)), Then::ProjectSaved { path, close }) => {
-				writes.push((path.clone(), xml, *close));
+			(Reply::Text(Ok(xml)), Then::ProjectSaved { path, close, tabs }) => {
+				writes.push((path.clone(), xml, *close, tabs.clone()));
 				continue;
 			},
 			(reply, _) => reply,
@@ -227,8 +229,8 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 		landed.push((task, result));
 	}
 	let any = !landed.is_empty() || !writes.is_empty();
-	for (path, xml, close) in writes {
-		project::write(app, id, path, xml, close);
+	for (path, xml, close, tabs) in writes {
+		project::write(app, id, path, xml, close, tabs);
 	}
 	for (task, result) in landed {
 		match result {
@@ -254,7 +256,7 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 fn follow(app: &mut Tern, id: u64, then: Then) {
 	match then {
 		Then::Nothing => {},
-		Then::ProjectSaved { path, close } => project::saved(app, id, &path, close),
+		Then::ProjectSaved { path, close, tabs } => project::saved(app, id, &path, close, &tabs),
 		Then::SavedAs { path } => super::saved_as(app, id, path),
 	}
 }
