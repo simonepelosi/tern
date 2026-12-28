@@ -75,6 +75,15 @@ use crate::{
 	surface::SurfaceId,
 };
 
+/// How much of a saved screen to build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extent {
+	/// All of it.
+	Whole,
+	/// Passing over what its surfaces hold ([`Screen::outline`]).
+	Outline,
+}
+
 impl Screen {
 	/// The screen, without its scrollback, as bytes [`Screen::restore`]
 	/// reads back (see the module docs).
@@ -159,6 +168,29 @@ impl Screen {
 		Ok(screen)
 	}
 
+	/// The outline ([`Screen::outline`]) of the screen [`Screen::save`] bytes
+	/// hold: its documents and images are never built.
+	///
+	/// # Errors
+	/// When the bytes are not a screen snapshot.
+	pub fn restore_outline(bytes: &[u8], config: Config) -> Result<Self, Corrupt> {
+		if bytes.starts_with(snapshot_legacy::SCREEN_MAGIC) {
+			let mut screen = Self::restore(bytes, config)?;
+			screen.outline();
+			return Ok(screen);
+		}
+		let _span = tracing::debug_span!("screen_restore_outline", bytes = bytes.len()).entered();
+		let mut message = pb::Screen::decode(bytes).map_err(|_| Corrupt)?;
+		message.graphics_main = None;
+		message.graphics_alt = None;
+		let mut screen = Self::build(message, config, Extent::Outline)?;
+		screen.shed_drawing();
+		if screen.synchronized() && screen.held().is_none() {
+			screen.freeze();
+		}
+		Ok(screen)
+	}
+
 	/// The scrollback as bytes [`Screen::restore_history`] reads back.
 	#[must_use]
 	pub fn save_history(&self) -> Vec<u8> {
@@ -232,6 +264,9 @@ impl Screen {
 	/// # Errors
 	/// When the bytes are not a scrollback snapshot (nothing changes).
 	pub fn restore_history(&mut self, bytes: &[u8]) -> Result<(), Corrupt> {
+		if self.outlined {
+			return Ok(());
+		}
 		let _span = tracing::debug_span!("history_restore", bytes = bytes.len()).entered();
 		self.touch();
 		self.settle_reflow();
@@ -297,9 +332,15 @@ impl Screen {
 
 	/// The screen a `Screen` message describes, with `config`.
 	fn from_message(m: pb::Screen, config: Config) -> Result<Self, Corrupt> {
+		Self::build(m, config, Extent::Whole)
+	}
+
+	/// `extent` of the screen a `Screen` message describes, with `config`.
+	fn build(m: pb::Screen, config: Config, extent: Extent) -> Result<Self, Corrupt> {
 		let (cols, rows) = grid_size(size_of(m.cols)?, size_of(m.rows)?)?;
 		let grid = grid_of(&m.grid, &m.grid_statuses, rows, cols)?;
 		let mut s = Self::with_grid(grid, cols, config);
+		s.outlined = extent == Extent::Outline;
 		s.scroll.blocks = m.blocks.unwrap_or(true);
 		if let Some(main) = &m.main_stash {
 			s.scroll.main_stash = Some(grid_of(main, &m.main_stash_statuses, rows, cols)?);
@@ -346,7 +387,8 @@ impl Screen {
 		s.host
 			.notifications
 			.set_progress(progress_of(m.progress)?, percent);
-		s.host.status = Records::restore(&m.status, m.status_reported, m.status_mapped);
+		s.host.status =
+			Records::restore(&m.status, [m.status_reported, m.status_mapped, m.status_superseded]);
 		s.vt.active_link = m.active_link;
 		s.vt.links = HyperlinkPool::from_keys(m.link_keys);
 		s.scroll.cleared = m.cleared;
@@ -380,6 +422,12 @@ impl Screen {
 			..Bars::default()
 		};
 		s.restore_surfaces(m.surfaces_next, &m.surfaces, true);
+		if let Some(chunks) = m.surface_chunks {
+			s.tsp.surfaces.chunks.restore(chunks);
+			if extent == Extent::Outline {
+				s.tsp.surfaces.chunks.outline();
+			}
+		}
 		if m.cell_width > 0 && m.cell_height > 0 {
 			let cell = crate::CellSize::new(m.cell_width, m.cell_height);
 			s.cell_px = cell;
@@ -420,7 +468,7 @@ impl From<&Screen> for pb::Screen {
 /// when `surfaces`, and its live parser/graphics state only when `live`.
 fn message(s: &Screen, surfaces: bool, live: bool) -> pb::Screen {
 	let (progress, percent) = s.progress().unwrap_or_default();
-	let (status, status_reported, status_mapped) = s.host.status.save();
+	let (status, [status_reported, status_mapped, status_superseded]) = s.host.status.save();
 	pb::Screen {
 		cols: size_code(s.cols),
 		rows: size_code(s.rows),
@@ -499,6 +547,12 @@ fn message(s: &Screen, surfaces: bool, live: bool) -> pb::Screen {
 		status,
 		status_reported,
 		status_mapped,
+		status_superseded,
+		surface_chunks: if live {
+			s.tsp.surfaces.chunks.save()
+		} else {
+			None
+		},
 		grid_statuses: pack::bar_statuses(&s.grid),
 		main_stash_statuses: s
 			.scroll
@@ -1090,6 +1144,120 @@ mod tests {
 		assert!(round_trip(&s).command_drew());
 	}
 
+	/// An outline still says whose session is open, what it reports and when
+	/// it ends, however it was made, and never takes documents, images or
+	/// scrollback in again.
+	/// A live mirror taken between two chunks of a frame gets the first with
+	/// its screen, so the frame applies once the rest reaches it as output.
+	#[test]
+	fn a_live_snapshot_carries_a_half_received_frame() {
+		let config = Config { surfaces: true, ..Config::default() };
+		let mut host = Screen::with_config(80, 24, config.clone());
+		host.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[]}\x1b\\");
+		host.feed(b"\x1b_tsp;o;{\"id\":\"s1\"}\x1b\\");
+		host.feed(b"\x1b_tsp;f;c=k;m=1;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"m\",\x1b\\");
+		let rest: &[u8] =
+			b"\x1b_tsp;f;c=k;\"s1\",null,{\"id\":\"m\",\"k\":\"text\",\"p\":{\"text\":\"whole\"}}]]}\x1b\\";
+		let drawn = |s: &Screen| {
+			s.surfaces()
+				.live()
+				.is_some_and(|live| live.doc().get("m").is_some())
+		};
+		let mut mirror = Screen::restore(&host.save_live(), config.clone()).unwrap();
+		let mut stored = Screen::restore(&host.save(), config.clone()).unwrap();
+		let mut outline = Screen::restore_outline(&host.save_live(), config.clone()).unwrap();
+		for s in [&mut host, &mut mirror, &mut stored, &mut outline] {
+			assert!(!drawn(s));
+			s.feed(rest);
+		}
+		assert!(drawn(&host) && drawn(&mirror));
+		assert!(!drawn(&stored), "a copy that gets no more output holds no half");
+		assert!(!drawn(&outline));
+
+		// What an outline knows of its surfaces survives the cut too, also as
+		// a whole screen becomes one: here the session's end.
+		host.feed(b"\x1b_tsp;x;c=k;m=1;{\"id\":\x1b\\");
+		let mut cut = Screen::restore(&host.save_live(), config.clone()).unwrap();
+		cut.outline();
+		let mut restored = Screen::restore_outline(&host.save_live(), config).unwrap();
+		for s in [&mut cut, &mut restored] {
+			assert!(s.surfaces().live().is_some());
+			s.feed(b"\x1b_tsp;x;c=k;\"s1\"}\x1b\\");
+			assert!(s.surfaces().live().is_none());
+		}
+	}
+
+	/// Neither a large frame that reaches an outline nor one put off as the
+	/// screen became it is prepared for it.
+	#[test]
+	fn an_outline_puts_no_frame_off_for_a_worker() {
+		let config = Config { surfaces: true, ..Config::default() };
+		let mut s = Screen::with_config(80, 24, config);
+		s.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[]}\x1b\\");
+		s.feed(b"\x1b_tsp;o;{\"id\":\"s1\"}\x1b\\");
+		let text = "transcript ".repeat(1024);
+		let frame = format!(
+			"\x1b_tsp;f;{{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"m\",\"s1\",null,{{\"id\":\"m\",\"\
+			 k\":\"text\",\"p\":{{\"text\":\"{text}\"}}}}]]}}\x1b\\"
+		);
+		s.feed_yielding(frame.as_bytes());
+		assert!(s.has_deferred_frame());
+		let before = s.surface_generation();
+		s.outline();
+		assert!(!s.has_deferred_frame());
+		assert_ne!(s.surface_generation(), before, "one on a worker is of the screen it was");
+		s.feed_yielding(frame.as_bytes());
+		assert!(!s.has_deferred_frame());
+	}
+
+	#[test]
+	fn an_outline_follows_its_program_without_what_drawing_it_takes() {
+		let config = Config { surfaces: true, scrollback_lines: 1000, ..Config::default() };
+		let mut host = Screen::with_config(80, 4, config.clone());
+		host.set_cell_size(crate::CellSize::new(10, 20));
+		host.feed(b"\x1b_Ga=T,f=24,i=7,s=1,v=1,q=2;QUJD\x1b\\\r\n");
+		host.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[]}\x1b\\");
+		host.feed(b"\x1b_tsp;o;{\"id\":\"s:1\",\"role\":\"omp.session\",\"closable\":true}\x1b\\");
+		let frame = |s: u32| {
+			let text = "transcript ".repeat(8192);
+			let frame = serde_json::json!({"sf": "s:1", "s": s, "ops": [
+				["add", format!("m{s}"), "s:1", null, {"id": format!("m{s}"), "k": "text", "p": {"text": text}}],
+			]});
+			format!("\x1b_tsp;f;{frame}\x1b\\")
+		};
+		host.feed(frame(1).as_bytes());
+		// Stops inside a title, which only the output after it ends.
+		host.feed(b"\x1b]2;wor");
+		let bytes = host.save_live();
+		let mut cut = Screen::restore(&bytes, config.clone()).unwrap();
+		assert!(cut.surfaces().weight() > 8192 && !cut.layers().is_empty());
+		cut.outline();
+		let restored = Screen::restore_outline(&bytes, config).unwrap();
+		for mut s in [Box::new(cut), Box::new(restored)] {
+			assert!(s.is_outline());
+			s.feed(b"king\x07");
+			assert_eq!(s.title(), "working");
+			let bare = s.surfaces().weight();
+			assert!(bare < 1024, "{bare}");
+			s.feed(frame(2).as_bytes());
+			s.feed(b"\x1b_Ga=T,f=24,i=8,s=1,v=1,q=2;QUJD\x1b\\");
+			s.set_scrollback_lines(1000);
+			s.feed(&b"line\r\n".repeat(500));
+			s.restore_history(&host.save_history()).unwrap();
+			assert_eq!(s.surfaces().weight(), bare);
+			assert!(s.layers().is_empty());
+			assert!(s.history_len() <= 4);
+			// Its anchor is long gone; the session is not.
+			assert!(s.surfaces().live().is_some_and(crate::Surface::chat));
+			assert_eq!(s.surfaces().app(), Some("omp"));
+			assert!(s.surfaces().closable());
+			s.feed(b"\x1b]7501;state=blocked:kind=question:app=omp:msg=T2s/\x07");
+			assert_eq!(s.status().current().and_then(|r| r.msg.as_deref()), Some("Ok?"));
+			s.feed(b"\x1b_tsp;x;{\"id\":\"s:1\"}\x1b\\");
+			assert!(s.surfaces().live().is_none());
+		}
+	}
+
 	#[test]
 	fn live_snapshot_preserves_mid_sequence_parser_and_graphics() {
 		let mut host = Screen::with_config(20, 4, Config::default());
@@ -1218,6 +1386,16 @@ mod tests {
 		assert_eq!(copy.status(), s.status());
 		copy.feed(b"\x1b]9;4;0\x07");
 		assert!(copy.status().is_empty());
+		// So does a command having started since an outcome.
+		let mut s = Screen::new(20, 4);
+		s.feed(b"\x1b]7501;state=error:id=a\x07\x1b]133;A\x07\x1b]133;C;cmdline=omp\x07");
+		let mut copy = round_trip(&s);
+		assert_eq!(copy.status(), s.status());
+		for screen in [&mut s, &mut copy] {
+			screen.feed(b"\x1b]7501;state=working\x07");
+			assert!(screen.status().get("a").is_none());
+		}
+		assert_eq!(copy.status(), s.status());
 	}
 
 	#[test]

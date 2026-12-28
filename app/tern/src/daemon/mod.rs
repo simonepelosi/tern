@@ -736,6 +736,8 @@ pub mod client;
 pub mod copy;
 #[cfg(native)]
 pub mod ctl;
+#[cfg(unix)]
+pub mod demo;
 pub mod git;
 pub mod identity;
 #[cfg(native)]
@@ -1005,7 +1007,10 @@ const HELD_EXIT: u8 = 3;
 ///
 /// `--handoff` names what the image before an upgrade in place left this
 /// one (the daemon passes it to itself); `--login` (what [`LOGIN`] runs)
-/// starts the daemon on the socket unless one answers there, and exits.
+/// starts the daemon on the socket unless one answers there, and exits. The
+/// system service's logins run `--remote-login` (serves unless the account's
+/// sessions are held) and `--remote-upgrade` (has an older daemon there
+/// become this build, and exits: [`remote::upgrade_own`]).
 /// The daemon exits when no window is attached and no
 /// program runs, when a window asks it to stop, or (on Unix) on
 /// SIGTERM, SIGHUP or SIGINT, which exit with 128 plus the signal after the
@@ -1017,6 +1022,8 @@ pub fn main() -> ExitCode {
 	let mut handoff = None;
 	let mut login = false;
 	let mut remote_login = false;
+	#[cfg(all(unix, hosts))]
+	let mut remote_upgrade = false;
 	let mut stop = false;
 	while let Some(arg) = args.next() {
 		match arg.as_str() {
@@ -1024,6 +1031,8 @@ pub fn main() -> ExitCode {
 			"--handoff" => handoff = args.next().map(PathBuf::from),
 			"--login" => login = true,
 			"--remote-login" => remote_login = true,
+			#[cfg(all(unix, hosts))]
+			"--remote-upgrade" => remote_upgrade = true,
 			"stop" => stop = true,
 			other => {
 				stencil_trace::errln!(
@@ -1046,6 +1055,11 @@ pub fn main() -> ExitCode {
 	}
 	if login {
 		return start_at_login(&socket);
+	}
+	#[cfg(all(unix, hosts))]
+	if remote_upgrade {
+		remote::upgrade_own(&socket);
+		return ExitCode::SUCCESS;
 	}
 	// launchd starts the launch agent in `/`; whatever started it, the
 	// daemon's helpers inherit the home directory.

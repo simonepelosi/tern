@@ -20,7 +20,7 @@ use skrifa::{
 	raw::{TableProvider, tables::gasp::GaspRangeBehavior},
 };
 use smallvec::SmallVec;
-use stencil_color::Rgb8;
+use stencil_color::{LcdInk, Rgb8};
 use windows::Win32::{
 	Foundation::ERROR_SUCCESS,
 	Graphics::{
@@ -354,13 +354,11 @@ pub fn glyph_mask(_smoothing: FontSmoothing, rgb: Rgb8) -> GlyphMask {
 	GlyphMask::PreBlended(gamma_table(rgb, 1, 1))
 }
 
-/// The `ClearType` mask for text color `rgb`, each stripe pre-blended for
-/// its own channel like Chrome's LCD text on Windows, while the system
-/// smooths text with `ClearType` ([`CLEARTYPE`]).
-pub fn subpixel_mask(rgb: Rgb8) -> Option<GlyphMask> {
-	// Skia's LCD pre-blend keeps the canonical color (3 bits a channel)
-	// rather than its luminance.
-	CLEARTYPE.map(|stripes| GlyphMask::Lcd { tables: rgb.0.map(|c| c >> 5), stripes })
+/// The `ClearType` mask for `ink`'s LCD coverage bucket, each stripe
+/// pre-blended for its own channel like Chrome's LCD text on Windows, while
+/// the system smooths text with `ClearType` ([`CLEARTYPE`]).
+pub fn subpixel_mask(ink: LcdInk) -> Option<GlyphMask> {
+	CLEARTYPE.map(|stripes| GlyphMask::Lcd { tables: ink.tables(), stripes })
 }
 
 /// Applies the three gamma tables to RGBA stripe coverage.

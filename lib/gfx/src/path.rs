@@ -15,7 +15,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use stencil_hash::HashMap;
+use stencil_hash::{HashMap, HashSet};
 use stencil_math::{Affine2, DRect, DVec2, Mat2, Size, Vec2};
 use stencil_path::{FillRule, Path, StrokeStyle};
 use tiny_skia::{PathSegment, Stroke};
@@ -42,8 +42,9 @@ pub enum Edges {
 /// versions of the path.
 #[derive(Clone, Debug)]
 pub struct PreparedStroke {
-	stroke: Arc<Stroke>,
-	key:    u64,
+	stroke:     Arc<Stroke>,
+	key:        u64,
+	style_hash: u64,
 }
 
 impl PreparedStroke {
@@ -75,6 +76,10 @@ impl PreparedStroke {
 	pub(crate) fn is_visible(&self) -> bool {
 		let width = self.stroke.width;
 		width > 0.0 && width.is_finite()
+	}
+
+	pub(crate) const fn style_hash(&self) -> u64 {
+		self.style_hash
 	}
 }
 
@@ -170,9 +175,27 @@ pub fn prepare_stroke(path: &Path, stroke: &StrokeStyle) -> PreparedStroke {
 		styles[i..].rotate_left(1);
 		return styles.last().expect("promoted entry").1.clone();
 	}
+	let mut hasher = stencil_hash::hasher();
+	hasher.write_u32(stroke.width.to_bits());
+	hasher.write_u32(stroke.miter_limit.to_bits());
+	hasher.write_u8(stroke.cap as u8);
+	hasher.write_u8(stroke.join as u8);
+	match &stroke.dash {
+		Some((intervals, offset)) => {
+			hasher.write_u8(1);
+			hasher.write_usize(intervals.len());
+			for &v in intervals.iter() {
+				hasher.write_u32(v.to_bits());
+			}
+			hasher.write_u32(offset.to_bits());
+		},
+		None => hasher.write_u8(0),
+	}
+	let style_hash = hasher.finish().max(1);
 	let prepared = PreparedStroke {
-		key:    NEXT.fetch_add(1, Ordering::Relaxed),
+		key: NEXT.fetch_add(1, Ordering::Relaxed),
 		stroke: Arc::new(stroke.skia_stroke()),
+		style_hash,
 	};
 	if styles.len() == 16 {
 		styles.remove(0);
@@ -183,6 +206,272 @@ pub fn prepare_stroke(path: &Path, stroke: &StrokeStyle) -> PreparedStroke {
 
 pub fn path_hash(path: &Path) -> u64 {
 	render_path(path).source(path).hash
+}
+
+/// Subpixel phases per axis of rasterized path atlas entries, `0.25` device px
+/// apart.
+pub const PATH_SUBPIXELS: u32 = 4;
+
+/// Maximum pending path-atlas rasterizations queued per frame per canvas.
+const MAX_PENDING_PATH_ATLAS: usize = 64;
+/// Maximum unique visible path shapes tracked across two frames per canvas.
+const MAX_SEEN_PATH_SHAPES: usize = 1024;
+
+/// Shape identity (outline, stroke, fill rule, linear transform, scale) shared
+/// across subpixel phases of a rasterized path.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PathShapeKey {
+	curves: u64,
+	stroke: u64,
+	rule:   u8,
+	linear: [u32; 4],
+	scale:  u32,
+}
+
+/// Key for a rasterized monochrome path stored in the glyph atlas, including
+/// its quantized device-pixel phase (`0..PATH_SUBPIXELS`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PathAtlasKey {
+	shape: PathShapeKey,
+	phase: [u8; 2],
+}
+
+impl PathAtlasKey {
+	pub(crate) const fn shape(self) -> PathShapeKey {
+		self.shape
+	}
+}
+
+pub fn path_shape_key(
+	path: &Path,
+	rule: FillRule,
+	stroke: Option<&PreparedStroke>,
+	linear: Mat2,
+	scale: f32,
+) -> PathShapeKey {
+	let canonical = |v: f32| (if v == 0.0 { 0.0 } else { v }).to_bits();
+	PathShapeKey {
+		curves: path_hash(path),
+		stroke: stroke.map_or(0, PreparedStroke::style_hash),
+		rule:   u8::from(stroke.is_none() && rule == FillRule::EvenOdd),
+		linear: linear.to_cols_array().map(canonical),
+		scale:  scale.to_bits(),
+	}
+}
+
+pub const fn path_atlas_key(shape: PathShapeKey, phase: [u8; 2]) -> PathAtlasKey {
+	PathAtlasKey { shape, phase }
+}
+
+/// Quantizes `transform.translation` (relative to `origin` at `scale`) into an
+/// integer device-pixel offset and a subpixel phase in `0..PATH_SUBPIXELS`.
+/// Returns `None` unless the translation lies exactly on the phase grid:
+/// coverage counts discrete samples, so even the smallest shift of an edge
+/// next to one would change the path when it promotes.
+pub fn quantize_path_translation(
+	translation: Vec2,
+	origin: Vec2,
+	scale: f32,
+) -> Option<([i32; 2], [u8; 2])> {
+	// In f64: f32 products round translations just off the grid onto it.
+	let steps = |t: f32, o: f32| {
+		let steps = (f64::from(t) - f64::from(o)) * f64::from(scale) * f64::from(PATH_SUBPIXELS);
+		(steps.fract() == 0.0 && steps.abs() <= 4e7).then_some(steps as i32)
+	};
+	let x = steps(translation.x, origin.x)?;
+	let y = steps(translation.y, origin.y)?;
+	let n = PATH_SUBPIXELS as i32;
+	Some(([x.div_euclid(n), y.div_euclid(n)], [x.rem_euclid(n) as u8, y.rem_euclid(n) as u8]))
+}
+
+#[derive(Debug)]
+pub struct PathAtlasRequest {
+	pub key:    PathAtlasKey,
+	pub path:   Path,
+	pub rule:   FillRule,
+	pub stroke: Option<PreparedStroke>,
+	pub linear: Mat2,
+	pub scale:  f32,
+	pub phase:  [u8; 2],
+}
+
+/// Per-canvas admission queue for small smooth paths entering the mono glyph
+/// atlas. Only visibly drawn paths whose [`PathShapeKey`] repeats unchanged
+/// across frames are queued for rasterization; offscreen and continuously
+/// animating paths never occupy atlas slots.
+#[derive(Debug, Default)]
+pub struct PathAtlasQueue {
+	seen_prev:  HashSet<PathShapeKey>,
+	seen_curr:  HashSet<PathShapeKey>,
+	seen_frame: u64,
+	pending:    HashMap<PathAtlasKey, PathAtlasRequest>,
+}
+
+impl PathAtlasQueue {
+	/// Advances the two-frame visibility window on a new frame (only after
+	/// this canvas recorded visible paths) and drains queued promotions.
+	pub(crate) fn begin_prepass(
+		&mut self,
+		frame: u64,
+	) -> impl Iterator<Item = PathAtlasRequest> + '_ {
+		if !self.seen_curr.is_empty() && self.seen_frame != frame {
+			std::mem::swap(&mut self.seen_prev, &mut self.seen_curr);
+			self.seen_curr.clear();
+		}
+		self.pending.drain().map(|(_, req)| req)
+	}
+
+	/// Records a visibly drawn cold path and queues rasterization once the
+	/// same shape was already drawn visibly in an earlier frame.
+	#[expect(clippy::too_many_arguments, reason = "a path draw's fields")]
+	pub(crate) fn note_visible_miss(
+		&mut self,
+		key: PathAtlasKey,
+		path: &Path,
+		rule: FillRule,
+		stroke: Option<&PreparedStroke>,
+		linear: Mat2,
+		scale: f32,
+		phase: [u8; 2],
+		frame: u64,
+	) {
+		let shape = key.shape();
+		if self.seen_prev.contains(&shape) && self.pending.len() < MAX_PENDING_PATH_ATLAS {
+			self.pending.entry(key).or_insert_with(|| PathAtlasRequest {
+				key,
+				path: path.clone(),
+				rule,
+				stroke: stroke.cloned(),
+				linear,
+				scale,
+				phase,
+			});
+		}
+		self.mark_seen(shape, frame);
+	}
+
+	/// Keeps a visibly drawn shape admitted across subpixel phase changes.
+	pub(crate) fn mark_seen(&mut self, shape: PathShapeKey, frame: u64) {
+		if self.seen_curr.len() < MAX_SEEN_PATH_SHAPES {
+			self.seen_curr.insert(shape);
+			self.seen_frame = frame;
+		}
+	}
+}
+
+pub struct RasterizedPath {
+	pub ox:   i32,
+	pub oy:   i32,
+	pub w:    u32,
+	pub h:    u32,
+	pub data: Vec<u8>,
+}
+
+pub enum PathRaster {
+	/// Covers nothing for certain: its draw can be dropped.
+	Empty,
+	Raster(RasterizedPath),
+	/// Left to GPU path coverage.
+	Skip,
+}
+
+/// Rasterizes `path` (optionally stroked) into an A8 mask with a 1-texel
+/// transparent border on all four sides, shifted by quantized subpixel `phase`
+/// (`0..PATH_SUBPIXELS`) in device px.
+///
+/// Evaluates the exact same [`Tiles`] bin structure, reference windings, and
+/// 4×4 `edge_crossing_det` supersampling as GPU `path_cov`, so pixel coverage
+/// does not change when a path promotes into the mono glyph atlas.
+pub fn rasterize_path_mask(
+	path: &Path,
+	rule: FillRule,
+	stroke: Option<&PreparedStroke>,
+	linear: Mat2,
+	scale: f32,
+	phase: [u8; 2],
+	max_dim: u32,
+) -> PathRaster {
+	if !scale.is_finite() || scale <= 0.0 || !linear.is_finite() || linear.determinant() == 0.0 {
+		return PathRaster::Skip;
+	}
+	if let Some(s) = stroke
+		&& !s.is_visible()
+	{
+		return PathRaster::Empty;
+	}
+	let eff_scale = scale * stretch(Affine2::from_mat2(linear));
+	if !eff_scale.is_finite() || eff_scale <= 0.0 {
+		return PathRaster::Skip;
+	}
+	let edges = render_path(path).edges(path, eff_scale, stroke);
+	if edges.is_empty() {
+		return PathRaster::Empty;
+	}
+	let mut tiles = Tiles::default();
+	let Some(extent) = tiles.local(&edges, linear, scale) else {
+		return PathRaster::Empty;
+	};
+	let off = DVec2::new(
+		f64::from(phase[0]) / f64::from(PATH_SUBPIXELS),
+		f64::from(phase[1]) / f64::from(PATH_SUBPIXELS),
+	);
+	let scale64 = f64::from(scale);
+	let mut min_x = f64::INFINITY;
+	let mut min_y = f64::INFINITY;
+	let mut max_x = f64::NEG_INFINITY;
+	let mut max_y = f64::NEG_INFINITY;
+	for &[a, b] in &tiles.edges {
+		let ta = a * scale64 + off;
+		let tb = b * scale64 + off;
+		min_x = min_x.min(ta.x).min(tb.x);
+		min_y = min_y.min(ta.y).min(tb.y);
+		max_x = max_x.max(ta.x).max(tb.x);
+		max_y = max_y.max(ta.y).max(tb.y);
+	}
+	let max_dim = max_dim.min(128);
+	// However thin, a path can straddle a sample and cover it, but at such
+	// extents rounding decides whether it does.
+	let extents = 1e-4..=f64::from(max_dim);
+	if !extents.contains(&(max_x - min_x))
+		|| !extents.contains(&(max_y - min_y))
+		|| min_x.abs() > 1e7
+		|| min_y.abs() > 1e7
+	{
+		return PathRaster::Skip;
+	}
+	let ox = min_x.floor() as i32;
+	let oy = min_y.floor() as i32;
+	let cw = (max_x.ceil() as i32 - ox) as u32;
+	let ch = (max_y.ceil() as i32 - oy) as u32;
+	if cw > max_dim || ch > max_dim {
+		return PathRaster::Skip;
+	}
+	let t = off / scale64;
+	let inv_scale = 1.0 / scale;
+	let target_bounds = Rect::new(
+		ox as f32 * inv_scale,
+		oy as f32 * inv_scale,
+		cw as f32 * inv_scale,
+		ch as f32 * inv_scale,
+	);
+	let (origin, width, height) = lattice(extent, target_bounds, t, scale);
+	tiles.bin(origin, width, height, scale);
+	let corner = grid_corner(origin, t);
+
+	let w = cw + 2;
+	let h = ch + 2;
+	let mut data = vec![0u8; (w * h) as usize];
+	let evenodd = stroke.is_none() && rule == FillRule::EvenOdd;
+	for py in 0..ch {
+		let y = ((oy + py as i32) as f32 + 0.5) * inv_scale;
+		let row = ((py + 1) * w + 1) as usize;
+		for px in 0..cw {
+			let x = ((ox + px as i32) as f32 + 0.5) * inv_scale;
+			let cov = tiles.sample_cov(corner, Vec2::new(x, y), scale, evenodd);
+			data[row + px as usize] = (cov * 255.0 + 0.5) as u8;
+		}
+	}
+	PathRaster::Raster(RasterizedPath { ox, oy, w, h, data })
 }
 
 fn prepare_edges(path: &tiny_skia::Path, scale: f32, stroke: Option<&Stroke>) -> Arc<[[Vec2; 2]]> {
@@ -897,6 +1186,135 @@ impl Tiles {
 		}
 	}
 
+	/// Evaluates 4×4 antialiased coverage at `p` using the exact same bin
+	/// traversal, reference winding, and `edge_crossing_det` math as GPU
+	/// `path_cov` (`shaders/common.wgsl`).
+	fn sample_cov(&self, corner: Vec2, p: Vec2, scale: f32, evenodd: bool) -> f32 {
+		let rel = p - corner;
+		let cell = (rel / self.size).floor();
+		if cell.x < 0.0
+			|| cell.y < 0.0
+			|| cell.x as usize >= self.width
+			|| cell.y as usize >= self.height
+		{
+			return 0.0;
+		}
+		let mut bin = cell.y as usize * self.width + cell.x as usize;
+		let mut local = rel - cell * self.size;
+		let mut size = self.size;
+		let radius = 0.5 / scale;
+		for depth in 0..MAX_BIN_SPLITS {
+			let [factor, first] = self.splits[bin];
+			if factor == 0 {
+				break;
+			}
+			if depth + 1 == MAX_BIN_SPLITS {
+				return self.sample_split_cov(first, factor, size, local, radius, evenodd);
+			}
+			size /= factor as f32;
+			let sub = (local / size)
+				.floor()
+				.clamp(Vec2::ZERO, Vec2::splat(factor as f32 - 1.0));
+			bin = first as usize + sub.y as usize * factor as usize + sub.x as usize;
+			local -= sub * size;
+		}
+		let reference = self.references[bin];
+		let initial = reference[2] as i32;
+		let list = &self.bins[bin];
+		let count = list.len().min(MAX_BIN_EDGES as usize);
+		if count == 0 {
+			return path_inside_cov(initial, evenodd);
+		}
+		let r = Vec2::new(reference[0], reference[1]);
+		let ray = local - r;
+		let mut winding = initial;
+		let mut distance2 = 1e30_f32;
+		for &idx in &list[..count] {
+			let e = self.tile_edges[idx as usize];
+			let delta = e[1] - e[0];
+			let t = ((local - e[0]).dot(delta) / delta.dot(delta).max(1e-30)).clamp(0.0, 1.0);
+			let d = local - (e[0] + delta * t);
+			distance2 = distance2.min(d.dot(d));
+			winding += edge_crossing_cpu(e[0] - r, e[1] - r, ray);
+		}
+		if distance2 > 2.0 * radius * radius {
+			return path_inside_cov(winding, evenodd);
+		}
+		let offsets = [-0.75 * radius, -0.25 * radius, 0.25 * radius, 0.75 * radius];
+		let bound_r = 0.76 * radius;
+		let mut coverage = 0.0_f32;
+		for &oy in &offsets {
+			let mut w = [initial; 4];
+			for &idx in &list[..count] {
+				let e = self.tile_edges[idx as usize];
+				let a = e[0] - r;
+				let b = e[1] - r;
+				let na0 = ray.perp_dot(a);
+				let nb0 = ray.perp_dot(b);
+				let ma = bound_r * (a.x.abs() + a.y.abs()) + 1e-5;
+				let mb = bound_r * (b.x.abs() + b.y.abs()) + 1e-5;
+				if (na0 > ma && nb0 > mb) || (na0 < -ma && nb0 < -mb) {
+					continue;
+				}
+				let det = a.perp_dot(b - a);
+				if na0 < -ma && nb0 > mb && det > 0.0 && det <= (nb0 - mb) - (na0 + ma) {
+					for wi in &mut w {
+						*wi -= 1;
+					}
+					continue;
+				}
+				if na0 > ma && nb0 < -mb && det < 0.0 && det >= (nb0 + mb) - (na0 - ma) {
+					for wi in &mut w {
+						*wi += 1;
+					}
+					continue;
+				}
+				for (col, &ox) in offsets.iter().enumerate() {
+					w[col] += edge_crossing_det_cpu(a, b, det, local + Vec2::new(ox, oy) - r);
+				}
+			}
+			for wi in w {
+				coverage += path_inside_cov(wi, evenodd);
+			}
+		}
+		coverage / 16.0
+	}
+
+	fn sample_split_cov(
+		&self,
+		first: u32,
+		split: u32,
+		size: f32,
+		local: Vec2,
+		radius: f32,
+		evenodd: bool,
+	) -> f32 {
+		let cell_size = size * 1.5 / split as f32;
+		let center = local + Vec2::splat(size * 0.25);
+		let mut coverage = 0.0_f32;
+		for i in 0..16u32 {
+			let offset =
+				(Vec2::new((i % 4) as f32, (i / 4) as f32) * 0.5 - Vec2::splat(0.75)) * radius;
+			let point = center + offset;
+			let cell = (point / cell_size)
+				.floor()
+				.clamp(Vec2::ZERO, Vec2::splat(split as f32 - 1.0));
+			let bin = first as usize + cell.y as usize * split as usize + cell.x as usize;
+			let reference = self.references[bin];
+			let r = Vec2::new(reference[0], reference[1]);
+			let mut winding = reference[2] as i32;
+			let sample_local = point - cell * cell_size;
+			let ray = sample_local - r;
+			let list = &self.bins[bin];
+			for &idx in &list[..list.len().min(MAX_BIN_EDGES as usize)] {
+				let e = self.tile_edges[idx as usize];
+				winding += edge_crossing_cpu(e[0] - r, e[1] - r, ray);
+			}
+			coverage += path_inside_cov(winding, evenodd);
+		}
+		coverage / 16.0
+	}
+
 	/// The bin holding `p` and `p` relative to that bin's corner, found as
 	/// `path_cov` finds them.
 	#[cfg(test)]
@@ -923,6 +1341,46 @@ impl Tiles {
 			local -= sub * size;
 		}
 		(bin, local)
+	}
+}
+
+/// CPU mirror of `edge_crossing` in `shaders/common.wgsl`.
+#[inline]
+fn edge_crossing_cpu(a: Vec2, b: Vec2, ray: Vec2) -> i32 {
+	let na = ray.perp_dot(a);
+	let nb = ray.perp_dot(b);
+	if (na <= 0.0 && nb > 0.0) || (nb <= 0.0 && na > 0.0) {
+		let t = a.perp_dot(b - a) / (nb - na);
+		if t > 0.0 && t <= 1.0 {
+			return if nb > na { -1 } else { 1 };
+		}
+	}
+	0
+}
+
+/// CPU mirror of `edge_crossing_det` in `shaders/common.wgsl`.
+#[inline]
+fn edge_crossing_det_cpu(a: Vec2, b: Vec2, det: f32, ray: Vec2) -> i32 {
+	let na = ray.perp_dot(a);
+	let nb = ray.perp_dot(b);
+	if (na <= 0.0 && nb > 0.0) || (nb <= 0.0 && na > 0.0) {
+		let d = nb - na;
+		if (d > 0.0 && det > 0.0 && det <= d) || (d < 0.0 && det < 0.0 && det >= d) {
+			return if nb > na { -1 } else { 1 };
+		}
+	}
+	0
+}
+
+/// CPU mirror of `path_inside` in `shaders/common.wgsl`.
+#[inline]
+const fn path_inside_cov(winding: i32, evenodd: bool) -> f32 {
+	if evenodd {
+		(winding.unsigned_abs() % 2) as f32
+	} else if winding != 0 {
+		1.0
+	} else {
+		0.0
 	}
 }
 
@@ -2254,5 +2712,117 @@ mod tests {
 			panic!("expected a trimmed cubic");
 		};
 		assert!(end.distance(Vec2::new(5.0, 0.0)) < 0.1, "{end}");
+	}
+
+	#[test]
+	fn path_atlas_mask_has_border_rule_stroke_and_reflection() {
+		let mut b = PathBuilder::new();
+		b.push_rect(2.0, 3.0, 10.0, 8.0, 0.0, 0.0);
+		b.push_rect(4.0, 5.0, 6.0, 4.0, 0.0, 0.0);
+		let nested = b.finish().unwrap();
+
+		let PathRaster::Raster(eo) =
+			rasterize_path_mask(&nested, FillRule::EvenOdd, None, Mat2::IDENTITY, 2.0, [0, 0], 128)
+		else {
+			panic!("expected rasterized EvenOdd path");
+		};
+		assert_eq!((eo.ox, eo.oy, eo.w, eo.h), (4, 6, 22, 18));
+		// 1-texel transparent border on all four sides.
+		for x in 0..eo.w {
+			assert_eq!(eo.data[x as usize], 0);
+			assert_eq!(eo.data[((eo.h - 1) * eo.w + x) as usize], 0);
+		}
+		for y in 0..eo.h {
+			assert_eq!(eo.data[(y * eo.w) as usize], 0);
+			assert_eq!(eo.data[(y * eo.w + eo.w - 1) as usize], 0);
+		}
+		// Center hole is empty under EvenOdd and filled under NonZero.
+		let center = (eo.h / 2) * eo.w + eo.w / 2;
+		assert_eq!(eo.data[center as usize], 0);
+		let PathRaster::Raster(nz) =
+			rasterize_path_mask(&nested, FillRule::NonZero, None, Mat2::IDENTITY, 2.0, [0, 0], 128)
+		else {
+			panic!("expected rasterized NonZero path");
+		};
+		assert_eq!(nz.data[center as usize], 255);
+
+		// Oversized path skips cleanly.
+		assert!(matches!(
+			rasterize_path_mask(&nested, FillRule::NonZero, None, Mat2::IDENTITY, 20.0, [0, 0], 128),
+			PathRaster::Skip
+		));
+
+		// Reflected nonuniform transform flips bounds as expected.
+		let rect = PathBuilder::from_rect(Rect::new(10.0, 4.0, 6.0, 4.0)).unwrap();
+		let refl = Mat2::from_cols(Vec2::new(-2.0, 0.0), Vec2::new(0.0, 1.0));
+		let PathRaster::Raster(rf) =
+			rasterize_path_mask(&rect, FillRule::NonZero, None, refl, 1.0, [0, 0], 128)
+		else {
+			panic!("expected rasterized reflected path");
+		};
+		assert_eq!((rf.ox, rf.oy, rf.w, rf.h), (-32, 4, 14, 6));
+
+		let half_bar = PathBuilder::from_rect(Rect::new(4.5, 2.0, 2.0, 4.0)).unwrap();
+		let ([ix, iy], phase) =
+			quantize_path_translation(Vec2::new(0.5, 0.0), Vec2::ZERO, 1.0).unwrap();
+		assert_eq!(([ix, iy], phase), ([0, 0], [2, 0]));
+		let PathRaster::Raster(bar) =
+			rasterize_path_mask(&half_bar, FillRule::NonZero, None, Mat2::IDENTITY, 1.0, phase, 128)
+		else {
+			panic!("expected rasterized shifted bar");
+		};
+		assert_eq!((bar.ox, bar.oy, bar.w, bar.h), (5, 2, 4, 6));
+		assert_eq!(bar.data[(2 * bar.w + 1) as usize], 255);
+		assert_eq!(bar.data[(2 * bar.w + 2) as usize], 255);
+
+		// Stroked path uses style_hash and rasterizes outline.
+		let s1 = prepare_stroke(&rect, &StrokeStyle { width: 2.0, ..StrokeStyle::default() });
+		let s2 = prepare_stroke(&rect, &StrokeStyle { width: 4.0, ..StrokeStyle::default() });
+		let k1 = path_atlas_key(
+			path_shape_key(&rect, FillRule::NonZero, Some(&s1), Mat2::IDENTITY, 1.0),
+			[0, 0],
+		);
+		let k2 = path_atlas_key(
+			path_shape_key(&rect, FillRule::NonZero, Some(&s2), Mat2::IDENTITY, 1.0),
+			[0, 0],
+		);
+		assert_ne!(k1, k2);
+		let PathRaster::Raster(st) =
+			rasterize_path_mask(&rect, FillRule::NonZero, Some(&s1), Mat2::IDENTITY, 1.0, [0, 0], 128)
+		else {
+			panic!("expected rasterized stroked path");
+		};
+		assert_eq!((st.ox, st.oy, st.w, st.h), (9, 3, 10, 8));
+	}
+
+	/// An edge at 4.1245 moved by 0.0009 px crosses the sample at 4.125, so a
+	/// raster that leaves the 0.0009 out covers another sample column.
+	#[test]
+	fn only_translations_exactly_on_the_phase_grid_promote() {
+		let quantize =
+			|x: f32, scale| quantize_path_translation(Vec2::new(x, 0.0), Vec2::ZERO, scale);
+		assert_eq!(quantize(3.75, 1.0), Some(([3, 0], [3, 0])));
+		assert_eq!(quantize(-0.25, 1.0), Some(([-1, 0], [3, 0])));
+		assert_eq!(quantize(10.0, 1.25), Some(([12, 0], [2, 0])));
+		// 10.4 is no f32, so at 1.25 it lands just short of 13.
+		for (x, scale) in [(0.13, 1.0), (0.0009, 1.0), (0.2499, 1.0), (10.4, 1.25)] {
+			assert_eq!(quantize(x, scale), None, "{x} at {scale}");
+		}
+		for x in [f32::NAN, f32::INFINITY, 1e9] {
+			assert_eq!(quantize(x, 1.0), None, "{x}");
+		}
+	}
+
+	/// A sliver narrower than rounding can still lie over a column of samples:
+	/// it must not be taken for a path that draws nothing.
+	#[test]
+	fn a_sliver_over_a_sample_column_is_left_to_the_gpu() {
+		let sliver = PathBuilder::from_rect(Rect::new(4.12498, 2.0, 0.00005, 4.0)).unwrap();
+		let bounds = sliver.bounds();
+		assert!(bounds.x < 4.125 && bounds.right() > 4.125, "{bounds:?}");
+		assert!(matches!(
+			rasterize_path_mask(&sliver, FillRule::NonZero, None, Mat2::IDENTITY, 1.0, [0, 0], 128),
+			PathRaster::Skip
+		));
 	}
 }

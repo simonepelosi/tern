@@ -41,8 +41,8 @@
 	   its top corners (zoomed: divided by the zoom), its body the bottom ones. The body's right corners go to the
 	   terminal's scrollbar too (--tv-corner-tr/-br, termview.css), so its track's ends clear them */
 		.tn-body {
-			--tv-corner-tr: 0px;
-			--tv-corner-br: 0px;
+			--bar-corner-tr: 0px;
+			--bar-corner-br: 0px;
 			border-radius: 0;
 		}
 		&.edge-t.edge-l {
@@ -59,7 +59,7 @@
 				border-top-right-radius: var(--tn-card-r);
 			}
 			.tn-body {
-				--tv-corner-tr: var(--tn-card-r);
+				--bar-corner-tr: var(--tn-card-r);
 			}
 		}
 		&.foot.edge-r {
@@ -68,7 +68,7 @@
 				border-bottom-right-radius: var(--tn-card-br, var(--tn-card-r));
 			}
 			.tn-body {
-				--tv-corner-br: var(--tn-card-br, var(--tn-card-r));
+				--bar-corner-br: var(--tn-card-br, var(--tn-card-r));
 			}
 		}
 		&.foot.edge-l {
@@ -91,7 +91,7 @@
 			}
 			&.edge-t .tn-body,
 			.tn-body {
-				--tv-corner-tr: 0px;
+				--bar-corner-tr: 0px;
 				border-top-left-radius: 0;
 				border-top-right-radius: 0;
 			}
@@ -117,10 +117,10 @@
    these. Not under a pane header, nor on a phone, whose screen corners and home indicator are its own */
 	:scope:not(.tn-phone, .win-square) {
 		.tn-stage.win-tr > .tn-pane.edge-t.edge-r:not(.headed) {
-			--tv-corner-tr: var(--win-r, 16px);
+			--bar-corner-tr: var(--win-r, 16px);
 		}
 		.tn-stage.win-br > .tn-pane.foot.edge-r {
-			--tv-corner-br: var(--win-r, 16px);
+			--bar-corner-br: var(--win-r, 16px);
 		}
 	}
 

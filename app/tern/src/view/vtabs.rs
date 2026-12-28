@@ -51,10 +51,7 @@
 //! they were ([`FADE_OUT_MS`], on a layer over the list, `.tn-vt-ghosts`)
 //! and rows that come fade in ([`FADE_IN_MS`]) as the others slide past.
 
-use std::{
-	borrow::Cow,
-	collections::{HashMap, HashSet},
-};
+use std::collections::{HashMap, HashSet};
 
 use stencil_kit::{
 	FieldAction, FieldHandle, ListboxRow, NavGroup, NavGroupAction, NavGroupHandle, SearchField,
@@ -134,33 +131,32 @@ const WHEEL_STEP: f32 = 24.0;
 /// Borrowed by the retained row for one layout pass.
 struct Row {
 	/// Tab id.
-	tab:      u64,
+	tab:    u64,
 	/// Title.
-	title:    String,
+	title:  String,
 	/// Its color label.
-	color:    Option<TabColor>,
+	color:  Option<TabColor>,
 	/// Its resource limits (a gauge shows while it has any).
-	limits:   Limits,
+	limits: Limits,
 	/// Filter hits in the title.
-	hits:     Vec<usize>,
+	hits:   Vec<usize>,
 	/// The active tab of the current session.
-	on:       bool,
+	on:     bool,
 	/// Picked with other tabs ([`tabbar::picked`]).
-	picked:   bool,
+	picked: bool,
 	/// Its deck.
-	deck:     Deck,
+	deck:   Deck,
 	/// Its title is a name ([`tabbar::tab_name`]): its `title` heads its
 	/// blocks with it ([`tabbar::tooltip`]).
-	named:    bool,
+	named:  bool,
 	/// Its blocks' labels ([`Session::tab_labels`]): its `title`'s lines.
-	labels:   Vec<String>,
+	labels: Vec<String>,
 	/// Its place among the numbered tabs ([`Session::numbered_tabs`]: what
 	/// its shortcut and number pick); `None` for a tab they leave out
 	/// (another session's, unless the numbers run through every session).
-	nth:      Option<usize>,
-	/// What its focused pane's agent says it is doing, while
-	/// [`Settings::tab_activity`](crate::settings::Settings) shows it.
-	activity: Option<String>,
+	nth:    Option<usize>,
+	/// Its second line.
+	line:   Option<tabrow::Line>,
 }
 
 /// One host's head ([`heads`]).
@@ -459,6 +455,7 @@ fn groups(
 					let title = deck.beside(title);
 					let option = ListboxRow { label: title, ..ListboxRow::default() };
 					let hits = option.matches(query)?.hits;
+					let line = tabrow::Line::of(s, &deck);
 					Some(Row {
 						tab: tab.id,
 						title: option.label,
@@ -471,11 +468,7 @@ fn groups(
 						named,
 						labels: s.tab_labels(tab),
 						nth: (global || current).then_some(first + nth),
-						activity: s
-							.settings
-							.tab_activity
-							.then(|| s.pane(tab.focused_leaf())?.activity().map(Cow::into_owned))
-							.flatten(),
+						line,
 					})
 				})
 				.collect();
@@ -766,10 +759,7 @@ fn patch_row(doc: &mut Document, root: NodeId, row: &Row) {
 		on:      row.on,
 		picked:  row.picked,
 		nth:     row.nth,
-		content: tabrow::Content::Vertical {
-			hits:     &row.hits,
-			activity: row.activity.as_deref().unwrap_or_default(),
-		},
+		content: tabrow::Content::Vertical { hits: &row.hits, line: row.line.as_ref() },
 	});
 }
 
@@ -1328,7 +1318,7 @@ pub(in crate::view) mod tests {
 		]}]]);
 		let dock = tsp("f", serde_json::json!({"sf": "s1", "s": 1, "ops": dock}));
 		let working = "\x1b]7501;state=working:app=omp\x07";
-		assert!(play(&mut app, &format!("{open}{dock}{working}")).is_empty(), "no step yet");
+		assert_eq!(play(&mut app, &format!("{open}{dock}{working}")), ["Working"], "no step yet");
 
 		assert_eq!(play(&mut app, &label(2, "Reading the parser")), ["Reading the parser"]);
 		assert_eq!(play(&mut app, &label(3, "Running the tests")), ["Running the tests"]);
@@ -1339,15 +1329,174 @@ pub(in crate::view) mod tests {
 		let (sub, spoken) = bar_tab(&app);
 		assert_eq!(sub, "Running the tests");
 		assert!(spoken.ends_with(", Running the tests"), "{spoken:?}");
+		inbox.push(b"output");
+		app.session.poll();
+		app.render_screens();
+		assert_eq!(bar_tab(&app), (sub, spoken), "output alone changes no line");
 		app.session.settings.tabs = TabOrientation::Vertical;
 
-		assert!(play(&mut app, "\x1b]7501;state=blocked:kind=permission:app=omp\x07").is_empty());
+		let blocked = "\x1b]7501;state=blocked:kind=permission:app=omp\x07";
+		assert_eq!(play(&mut app, blocked), ["Needs approval"]);
 		// "Build the docs"
 		let said = "\x1b]7501;state=working:app=omp:msg=QnVpbGQgdGhlIGRvY3M=\x07";
 		assert_eq!(play(&mut app, said), ["Build the docs"]);
 		assert_eq!(play(&mut app, working), ["Running the tests"]);
 		let close = tsp("x", serde_json::json!({"id": "s1", "keep": true}));
-		assert!(play(&mut app, &close).is_empty(), "a closed chat's step is not the next program's");
+		assert_eq!(
+			play(&mut app, &close),
+			["Working"],
+			"a closed chat's step is not the next program's"
+		);
+	}
+
+	/// The step speaks for the agent: after its own text, before its jobs'
+	/// and for whichever block of a split says the tab's line.
+	#[test]
+	fn a_step_speaks_before_a_job_and_from_an_unfocused_block() {
+		let settings =
+			Settings { tabs: TabOrientation::Vertical, tab_activity: true, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, PathBuf::from("/tmp"), true));
+		let id = app.session.focus_id().expect("a pane");
+		app.session.split(crate::layout::Axis::Row);
+		assert_ne!(app.session.focus_id(), Some(id));
+		let (inbox, _written) = crate::session::tests::heard_pane(&mut app.session, id);
+		let play = |app: &mut Tern, output: &str| {
+			inbox.push(output.as_bytes());
+			app.session.poll();
+			app.render();
+			activity_lines(app)
+		};
+		let tsp = |verb: &str, body: serde_json::Value| format!("\x1b_tsp;{verb};{body}\x1b\\");
+		let open = tsp("o", serde_json::json!({"id": "s1", "mode": "inline", "role": "omp.session"}));
+		let dock = serde_json::json!([["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "label", "k": "shimmer", "p": {"role": "omp.working.label", "text": "Reading"}},
+		]}]]);
+		let dock = tsp("f", serde_json::json!({"sf": "s1", "s": 1, "ops": dock}));
+		play(&mut app, &format!("{open}{dock}"));
+		// "Job", "Own"
+		let job = "\x1b]7501;id=jobs/1:state=working:msg=Sm9i\x07";
+		assert_eq!(play(&mut app, "\x1b]7501;state=working:app=omp\x07"), ["Reading"]);
+		assert_eq!(play(&mut app, job), ["Reading"], "the agent before its job");
+		assert_eq!(play(&mut app, "\x1b]7501;state=working:msg=T3du\x07"), ["Own"]);
+		assert_eq!(play(&mut app, "\x1b]7501;state=idle\x07"), ["Job"], "only the job works");
+		assert_eq!(play(&mut app, "\x1b]7501;state=error\x07"), ["Failed"]);
+	}
+
+	/// The one side tab's label.
+	fn row_label(app: &Tern) -> String {
+		let [row] = app.ui.query_all(".tn-vt .nav-row").expect("parses")[..] else {
+			panic!("one side tab")
+		};
+		let label = app.ui.attr(row, "aria-label").expect("a label");
+		label.text().expect("text").into_owned()
+	}
+
+	/// A step or a notification of any length, whatever it hides, reaches
+	/// the side tab and its label as one clean line of a bounded length.
+	#[test]
+	fn a_long_disguised_step_or_notification_is_cut_and_cleaned() {
+		let settings =
+			Settings { tabs: TabOrientation::Vertical, tab_activity: true, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, PathBuf::from("/tmp"), true));
+		let id = app.session.focus_id().expect("a pane");
+		app.session.split(crate::layout::Axis::Row);
+		let (inbox, _written) = crate::session::tests::heard_pane(&mut app.session, id);
+		let disguised =
+			|lead: &str| format!("{lead}\u{202e}\u{2066}\r\n\u{7}{}", "long words ".repeat(1000));
+		let check = |app: &Tern, lead: &str| {
+			let lines = activity_lines(app);
+			let [line] = &lines[..] else {
+				panic!("one line, not {}", lines.len())
+			};
+			assert!(line.starts_with(&format!("{lead} long words long")), "{line:?}");
+			assert!(line.ends_with('…'), "{line:?}");
+			assert!(line.len() <= crate::attention::LINE_LIMIT, "{} bytes", line.len());
+			let hidden = |c: char| c.is_control() || stencil_term::status::invisible(c);
+			assert!(!line.contains(hidden), "{line:?}");
+			let label = row_label(app);
+			assert!(label.ends_with(&format!(", {line}")), "{label:?}");
+			assert!(!label.contains(hidden), "{label:?}");
+		};
+
+		let tsp = |verb: &str, body: serde_json::Value| format!("\x1b_tsp;{verb};{body}\x1b\\");
+		let open = tsp("o", serde_json::json!({"id": "s1", "mode": "inline", "role": "omp.session"}));
+		let step = disguised("Reading");
+		let dock = serde_json::json!([["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "label", "k": "shimmer", "p": {"role": "omp.working.label", "text": step}},
+		]}]]);
+		let dock = tsp("f", serde_json::json!({"sf": "s1", "s": 1, "ops": dock}));
+		inbox.push(format!("{open}{dock}\x1b]7501;state=working:app=omp\x07").as_bytes());
+		app.session.poll();
+		app.render();
+		check(&app, "Reading");
+
+		let notice = disguised("Allow edit?");
+		app.session
+			.record(id, crate::session::Alert::Waiting, notice);
+		app.render();
+		check(&app, "Allow edit?");
+	}
+
+	/// With no text from the agent the side tab words its state, which its
+	/// label speaks once; Rail keeps its state and directory.
+	#[test]
+	fn a_silent_agents_tab_says_its_state() {
+		let settings =
+			Settings { tabs: TabOrientation::Vertical, tab_activity: true, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, PathBuf::from("/tmp"), true));
+		app.session.rename_tab(Some("build"));
+
+		print(&mut app, b"\x1b]7501;state=blocked:kind=permission:app=omp\x07");
+		assert_eq!(activity_lines(&app), ["Needs approval"]);
+		assert_eq!(row_label(&app), "build · Needs approval");
+		print(&mut app, b"\x1b]7501;state=error:app=omp:msg=QnVpbGQgZmFpbGVk\x07");
+		assert_eq!(activity_lines(&app), ["Build failed"]);
+		assert_eq!(row_label(&app), "build · failed, Build failed");
+
+		app.session.settings.tabs = TabOrientation::Horizontal;
+		app.session.settings.layout = Layout::Rail;
+		app.render();
+		assert_eq!(bar_tab(&app).0, "Build failed");
+		print(&mut app, b"\x1b]7501;state=blocked:kind=permission:app=omp\x07");
+		let (sub, label) = bar_tab(&app);
+		assert!(sub.starts_with("Waiting for you · "), "{sub:?}");
+		assert_eq!(label, "build · waiting for you");
+	}
+
+	/// In a split, the most pressing block that has a line speaks for the
+	/// tab, the focused one among equals.
+	#[test]
+	fn the_most_pressing_block_of_a_split_speaks_for_its_tab() {
+		let settings =
+			Settings { tabs: TabOrientation::Vertical, tab_activity: true, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, PathBuf::from("/tmp"), true));
+		app.session.rename_tab(Some("build"));
+		let other = app.session.focus_id().expect("a pane");
+		app.session.split(crate::layout::Axis::Row);
+		let focused = app.session.focus_id().expect("a pane");
+		assert_ne!(other, focused);
+		// "Focused", "Other"
+		let working = b"\x1b]7501;state=working:msg=Rm9jdXNlZA==\x07";
+		print_to(&mut app, focused, working);
+		print_to(&mut app, other, b"\x1b]7501;state=working:msg=T3RoZXI=\x07");
+		assert_eq!(activity_lines(&app), ["Focused"]);
+
+		print_to(&mut app, other, b"\x1b]7501;state=blocked:kind=question\x07");
+		assert_eq!(activity_lines(&app), ["Has a question"]);
+
+		// Progress (OSC 9;4) that paused marks the tab but asks nothing.
+		print_to(&mut app, other, b"\x1b]9;4;4;50\x07");
+		assert_eq!(activity_lines(&app), ["Focused"]);
+
+		// A plain command's failure marks the tab but has nothing to say.
+		print_to(&mut app, other, b"");
+		app.session
+			.record(other, crate::session::Alert::Done(1), String::from("make · exit 1"));
+		app.render();
+		assert_eq!(activity_lines(&app), ["Focused"]);
+		print_to(&mut app, focused, b"\x1b]7501;state=working\x07");
+		assert_eq!(activity_lines(&app), ["Working"]);
+		assert_eq!(row_label(&app), "build · failed, Working");
 	}
 
 	/// A window with tabs down the side and twelve more sessions of four

@@ -27,6 +27,7 @@ prost.workspace = true
 dunce.workspace = true
 # Canvas blocks: the canvas editor's view and page points.
 jiff.workspace = true
+indexmap.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -168,11 +169,6 @@ stencil-thread = { workspace = true, features = ["ureq"] }
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 # The live audio a viewer hosts for an omp on another machine (`live_audio`).
 omp-voice.workspace = true
-# omp-voice's libopus, built without SIMD: its NEON paths fail under clang-cl
-# (Windows Arm64: MSVC's `__emit`, an undeclared `celt_inner_prod_neon`) and
-# its AVX2 paths under the Linux builds' GCC 8 (no `_mm_loadu_si64`). Plain C
-# is ample for one voice call.
-opusic-sys = { workspace = true, features = ["no-simd"] }
 # The serving side of the transport: host key files, policies, publishing.
 stencil-net = { workspace = true, features = ["server"] }
 toml.workspace = true
@@ -197,10 +193,18 @@ sysinfo.workspace = true
 # The browser bridge's WebSocket handshake (`daemon::web::ws`).
 sha1.workspace = true
 
+# The demo computer a phone can open without one of its own.
+[target.'cfg(unix)'.dependencies]
+tern-demo.workspace = true
+
 # The desktop pet (Clawdi) the palette turns on (`view::clawdi`): its window,
 # agent hooks and usage limits, on the hosts that open its window. tempfile:
 # the launch record's atomic rewrite (`launch_guard`), and on macOS a private,
 # short-lived editor for `crontab -e` when the user opts into a boot-time host.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# The remote login helper's bounded connect to a user's socket.
+socket2.workspace = true
+
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 tempfile.workspace = true
 tern-clawdi = { workspace = true, default-features = false }

@@ -3,13 +3,50 @@
 
 use stencil_i18n::tr;
 use stencil_icons::AnyIcon;
+use stencil_ui::PointerType;
 
 use super::*;
+
+const RESTORE_DISTANCE: f32 = 32.0;
+
+/// A finger that went down on a phone stash tab, which holds it until it
+/// lifts: only where it lifts decides whether the card comes back.
+struct Pull {
+	pointer: u32,
+	side:    Side,
+	start:   Vec2,
+}
+
+impl Pull {
+	fn begin(doc: &mut Document, ev: &Event, side: Side) {
+		let node = ev.current;
+		doc.set_state(node, Self { pointer: ev.pointer.id, side, start: Vec2::new(ev.x, ev.y) });
+		doc.set_pointer_capture(node);
+	}
+
+	fn end(doc: &mut Document, ev: &Event) -> Option<Self> {
+		let node = ev.current;
+		doc.state::<Self>(node)
+			.filter(|pull| pull.pointer == ev.pointer.id)?;
+		doc.take_state::<Self>(node)
+	}
+
+	fn restores(&self, ev: &Event, side: Option<Side>) -> bool {
+		let delta = Vec2::new(ev.x, ev.y) - self.start;
+		let inward = if self.side == Side::Left {
+			delta.x
+		} else {
+			-delta.x
+		};
+		side == Some(self.side) && inward >= RESTORE_DISTANCE && inward > delta.y.abs()
+	}
+}
 
 /// A stash tab stays attached to its pane when neighboring cards move.
 pub(super) fn sync_tabs(app: &mut Tern, tabs: &[Stashed], prev: &[Placed]) {
 	let host = app.pip.tabs;
 	let size = app.pip.stage;
+	let phone = crate::view::phone::on(app);
 	let ui = &mut app.ui;
 	let session = &app.session;
 	let last = &app.pip.tabs_laid;
@@ -17,6 +54,11 @@ pub(super) fn sync_tabs(app: &mut Tern, tabs: &[Stashed], prev: &[Placed]) {
 	let draw = |doc: &mut Document, node: NodeId, t: &Stashed| {
 		let id = t.pane;
 		let right = t.side == Side::Right;
+		let pull_side = if phone {
+			session.pip(id).and_then(|pip| pip.stashed)
+		} else {
+			None
+		};
 		let fresh = !last.iter().any(|x| x.pane == id) && prev.iter().any(|p| p.pane == id);
 		let pane = session.pane(id);
 		let name = pane.map_or_default(|p| p.label());
@@ -27,7 +69,26 @@ pub(super) fn sync_tabs(app: &mut Tern, tabs: &[Stashed], prev: &[Placed]) {
 			<button class="tn-pip-tab on" class:r={right} class:arrive={fresh}
 				title={tr!("blocks.pip.show_name_shortcut", name = &name, shortcut = Command::PipStashAll.shortcut())}
 				aria-label={tr!("blocks.pip.show_name", name = stencil_i18n::Arg::display(&name))}
-				on:pointerdown={|_, ev| ev.stop()}
+				on:pointerdown={move |doc, ev| {
+					ev.stop();
+					if ev.button == PointerButton::Primary && ev.pointer.kind == PointerType::Touch
+						&& let Some(side) = pull_side
+					{
+						Pull::begin(doc, ev, side);
+					}
+				}}
+				on:pointercancel={|doc, ev| { Pull::end(doc, ev); }}
+				on:pointerup={move |doc, ev| {
+					// A long press sends a secondary press and release while
+					// the finger is still down.
+					if ev.button == PointerButton::Primary
+						&& let Some(pull) = Pull::end(doc, ev)
+						&& pull.restores(ev, pull_side)
+					{
+						ev.stop();
+						super::super::defer(doc, move |app| unstash(app, id));
+					}
+				}}
 				on:click={move |doc, ev| {
 					ev.stop();
 					super::super::defer(doc, move |app| unstash(app, id));

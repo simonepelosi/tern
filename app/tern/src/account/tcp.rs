@@ -26,8 +26,8 @@ use ureq::unversioned::transport::{
 /// The least time an address gets to answer while others wait their turn.
 const MIN_SHARE: Duration = Duration::from_millis(10);
 
-/// ureq's default chain (a CONNECT proxy from the environment, TCP, then
-/// rustls) with [`Tcp`] for its TCP.
+/// ureq's default chain (a configured CONNECT proxy, TCP, then rustls)
+/// with [`Tcp`] for its TCP.
 pub(super) fn connector() -> impl Connector {
 	().chain(ConnectProxyConnector::default())
 		.chain(Tcp)

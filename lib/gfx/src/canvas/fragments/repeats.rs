@@ -5,6 +5,29 @@
 
 use super::*;
 
+#[derive(Debug)]
+struct RootRef {
+	id:      FragmentId,
+	version: u64,
+	source:  Weak<Fragment>,
+	plain:   bool,
+}
+
+#[inline]
+fn is_plain(f: &Fragment) -> bool {
+	!f.scene.has_repeat_drawings() && f.scene.fragment_commands().len() == 0
+}
+
+fn same_children(a: &Scene, b: &Scene) -> bool {
+	if a.fragment_commands().len() != b.fragment_commands().len() {
+		return false;
+	}
+	let mut br = b.fragments();
+	a.fragments()
+		.all(|af| br.next().is_some_and(|bf| Arc::ptr_eq(af, bf)))
+		&& br.next().is_none()
+}
+
 #[derive(Debug, Default)]
 pub(in crate::canvas) struct RepeatPlan {
 	/// Only the last render graph is retained, whether window or side render.
@@ -13,19 +36,26 @@ pub(in crate::canvas) struct RepeatPlan {
 	published:   usize,
 	/// A rebuilt root with the same direct placements and references can
 	/// keep every pane's choice without visiting the rest of the graph.
-	root_refs:   Vec<Weak<Fragment>>,
+	root_refs:   Vec<RootRef>,
 	root_ink:    Vec<FragmentId>,
 	reachable:   HashSet<FragmentId>,
 	shared:      HashSet<FragmentId>,
-	/// Counting scratch kept from one discovery to the next.
-	seen_ink:    HashSet<FragmentId>,
+	/// Counting scratch kept from one discovery to the next: `false` once
+	/// seen, `true` once promoted to `next_shared`.
+	seen_ink:    HashMap<FragmentId, bool>,
 	next_shared: HashSet<FragmentId>,
 	root:        Option<Arc<Scene>>,
 	panes:       HashMap<FragmentId, Arc<Fragment>>,
+	/// Reachable panes republished with identical repeat drawings and child
+	/// references: only their own realization needs refreshing.
+	stale_panes: Vec<FragmentId>,
 	/// Raw discovery is also the scheduler's discovery. Lowering may only
 	/// add references to shared, immutable leaf drawings.
 	latest:      HashMap<FragmentId, Arc<Fragment>>,
 	repeated:    HashMap<FragmentId, bool>,
+	/// Scratch buffers for `post_order` when multiple versions are present.
+	post_stack:  Vec<FragmentId>,
+	post_order:  Vec<FragmentId>,
 	prepared:    bool,
 }
 
@@ -55,16 +85,63 @@ impl RepeatPlan {
 			if let Some(new) = new {
 				// A replacement leaf with no late-bound ink cannot affect
 				// reachability or the sharing count of any drawing.
-				let plain = |f: &Fragment| {
-					!f.scene.has_repeat_drawings() && f.scene.fragment_commands().len() == 0
-				};
-				self.dirty |=
-					self.panes.contains_key(&id) || !plain(new) || !selected.is_some_and(plain);
+				if !self.panes.contains_key(&id) && is_plain(new) && selected.is_some_and(is_plain) {
+					return;
+				}
+				if !self.dirty {
+					let prev_raw = match old {
+						Some(old)
+							if self
+								.panes
+								.get(&id)
+								.is_some_and(|p| p.version == old.version)
+								|| self.stale_panes.contains(&id)
+								|| (!self.panes.contains_key(&id)
+									&& selected.is_some_and(|s| s.version == old.version)) =>
+						{
+							Some(old)
+						},
+						None if !self.panes.contains_key(&id) => selected,
+						_ => None,
+					};
+					if let Some(prev) = prev_raw
+						&& new.version > prev.version
+						&& new.scene.repeat_ids().eq(prev.scene.repeat_ids())
+						&& same_children(&new.scene, &prev.scene)
+					{
+						if new.scene.has_repeat_drawings() && !self.stale_panes.contains(&id) {
+							self.stale_panes.push(id);
+						}
+						return;
+					}
+				}
+				self.dirty = true;
 			} else {
 				// Explicit removal releases the old published recording's
 				// realization and any children it alone reached immediately.
 				*self = Self { published: self.published, ..Self::default() };
 			}
+		}
+	}
+
+	fn refresh_stale_panes(&mut self, published: &HashMap<FragmentId, Arc<Fragment>>) {
+		for id in self.stale_panes.drain(..) {
+			let Some(source) = published.get(&id) else {
+				continue;
+			};
+			if source.scene.repeat_ids().len() == 0 {
+				continue;
+			}
+			self.panes.insert(
+				id,
+				Arc::new(Fragment {
+					id,
+					version: source.version,
+					size: source.size,
+					origin: source.origin,
+					scene: source.scene.realize(&self.shared),
+				}),
+			);
 		}
 	}
 
@@ -81,28 +158,36 @@ impl RepeatPlan {
 		}
 		let stamp = scene.stamp();
 		if self.stamp == stamp && !self.dirty {
+			if !self.stale_panes.is_empty() {
+				self.refresh_stale_panes(published);
+			}
 			return false;
 		}
 		let same_root = self.stamp == stamp;
 		let prev = std::mem::replace(&mut self.stamp, stamp);
 		if prev != 0 && !self.dirty && scene.repeat_ids().eq(self.root_ink.iter().copied()) && {
 			let mut refs = scene.fragments();
-			self
-				.root_refs
-				.iter()
-				.all(|r| refs.next().is_some_and(|f| same_recording(r, f)))
-				&& refs.next().is_none()
+			self.root_refs.iter().all(|r| {
+				refs.next().is_some_and(|f| {
+					same_recording(&r.source, f)
+						|| (r.plain && r.id == f.id && f.version >= r.version && is_plain(f))
+				})
+			}) && refs.next().is_none()
 		} {
+			for (r, f) in self.root_refs.iter_mut().zip(scene.fragments()) {
+				if !same_recording(&r.source, f) {
+					r.source = Arc::downgrade(f);
+					r.version = f.version;
+				}
+			}
+			if !self.stale_panes.is_empty() {
+				self.refresh_stale_panes(published);
+			}
 			self.root = (!self.root_ink.is_empty()).then(|| Arc::new(scene.realize(&self.shared)));
 			return false;
 		}
 		self.dirty = false;
-		if !same_root {
-			self.root_refs.clear();
-			self.root_refs.extend(scene.fragments().map(Arc::downgrade));
-			self.root_ink.clear();
-			self.root_ink.extend(scene.repeat_ids());
-		}
+		self.stale_panes.clear();
 
 		let latest = &mut self.latest;
 		latest.clear();
@@ -110,10 +195,13 @@ impl RepeatPlan {
 		latest_versions(scene, 0, published, None, latest, &mut self.repeated);
 		self.prepared = true;
 		self.reachable.clear();
-		if self.repeated.values().any(|&different| different) {
+		let has_different = self.repeated.values().any(|&different| different);
+		if has_different {
 			// An older version can have different children. Count only those
 			// reached through the selected version.
-			post_order(scene, latest, &mut Vec::new(), &mut self.reachable, &mut Vec::new());
+			self.post_stack.clear();
+			self.post_order.clear();
+			post_order(scene, latest, &mut self.post_stack, &mut self.reachable, &mut self.post_order);
 		} else {
 			self.reachable.extend(latest.keys().copied());
 		}
@@ -122,14 +210,28 @@ impl RepeatPlan {
 		shared.clear();
 		let mut count = |s: &Scene| {
 			for id in s.repeat_ids() {
-				if !self.seen_ink.insert(id) {
-					shared.insert(id);
+				match self.seen_ink.entry(id) {
+					std::collections::hash_map::Entry::Vacant(e) => {
+						e.insert(false);
+					},
+					std::collections::hash_map::Entry::Occupied(mut e) => {
+						if !*e.get() {
+							*e.get_mut() = true;
+							shared.insert(id);
+						}
+					},
 				}
 			}
 		};
 		count(scene);
-		for id in &self.reachable {
-			count(&latest[id].scene);
+		if has_different {
+			for id in &self.reachable {
+				count(&latest[id].scene);
+			}
+		} else {
+			for source in latest.values() {
+				count(&source.scene);
+			}
 		}
 		let shared_changed = self.shared != *shared;
 		// A publication can change the recording but not which drawing ids
@@ -146,25 +248,50 @@ impl RepeatPlan {
 		self
 			.panes
 			.retain(|id, _| self.reachable.contains(id) && latest[id].scene.repeat_ids().len() != 0);
-		for id in &self.reachable {
-			let source = &latest[id];
+		let mut realize_pane = |id: FragmentId, source: &Arc<Fragment>| {
 			if source.scene.repeat_ids().len() == 0 {
-				continue;
+				return;
 			}
-			let had = self.panes.get(id);
+			let had = self.panes.get(&id);
 			if had.is_some_and(|p| p.version == source.version) && !changed(&source.scene) {
-				continue;
+				return;
 			}
 			self.panes.insert(
-				*id,
+				id,
 				Arc::new(Fragment {
-					id:      *id,
+					id,
 					version: source.version,
-					size:    source.size,
-					origin:  source.origin,
-					scene:   source.scene.realize(shared),
+					size: source.size,
+					origin: source.origin,
+					scene: source.scene.realize(shared),
 				}),
 			);
+		};
+		if has_different {
+			for &id in &self.reachable {
+				realize_pane(id, &latest[&id]);
+			}
+		} else {
+			for (&id, source) in latest.iter() {
+				realize_pane(id, source);
+			}
+		}
+		if !same_root {
+			self.root_refs.clear();
+			self.root_refs.extend(scene.fragments().map(|f| {
+				let sel = latest.get(&f.id);
+				let plain = sel.is_some_and(|s| is_plain(s))
+					&& !self.panes.contains_key(&f.id)
+					&& !self.repeated.get(&f.id).copied().unwrap_or(false);
+				RootRef {
+					id: f.id,
+					version: sel.map_or(f.version, |s| s.version),
+					source: Arc::downgrade(f),
+					plain,
+				}
+			}));
+			self.root_ink.clear();
+			self.root_ink.extend(scene.repeat_ids());
 		}
 		std::mem::swap(&mut self.shared, shared);
 		// New source versions are checked by the graph itself. Only a

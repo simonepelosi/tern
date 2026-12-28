@@ -400,7 +400,7 @@ it belongs to, with each example's included files written out.
 | --- | --- |
 | `tern docs` | Every page's path and title, under its part of the book |
 | `tern docs PAGE` | The page's Markdown. `PAGE` is its path (`guide/remote`, `guide/remote.md`, `docs/src/guide/remote.md`; a folder names its `index` page) or its title (`"Remote Hosts and Phones"`), in any case |
-| `tern docs search WORD...` | The sections holding every word, best first, a line each: `PAGE:LINE  HEADING — EXCERPT`. Words match anywhere in a word and ignore case; a page that holds them only across sections comes after the sections. At most 20 hits unless `--limit N` says |
+| `tern docs search WORD...` | The sections holding every word, best first, a line each: `PAGE:LINE  HEADING — EXCERPT`. Words match at the start of a word and ignore case; a page that holds them only across sections comes after the sections. Queries over 16 distinct words or 4096 bytes return no hits. At most 20 hits unless `--limit N` says |
 | `tern docs --pane [PAGE \| search WORD...]` | Nothing: it opens the book's contents, the page, or the best hit's page at its line in a file block of the running Tern (starting one when none runs), beside the pane it runs in, as `tern open` does |
 
 With `--json`, the list is an array of `{"path", "title", "part"}`, a page

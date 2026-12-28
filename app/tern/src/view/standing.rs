@@ -20,7 +20,8 @@ pub enum Group {
 	Failed,
 	/// It works.
 	Working,
-	/// It finished a piece of work you have not seen.
+	/// It finished a piece of work: its program still says so, seen or not,
+	/// or it finished unseen.
 	Done,
 	/// It rests between turns (or its program ended).
 	Idle,
@@ -30,9 +31,9 @@ impl Group {
 	/// Every group, most pressing first.
 	pub const ALL: [Self; 5] = [Self::Waiting, Self::Failed, Self::Working, Self::Done, Self::Idle];
 
-	/// Pane `p`'s group: what its icon says about it ([`Mark::of`]: what its
-	/// program says now, and what happened there unseen, as its tab shows
-	/// it), a bell aside.
+	/// Pane `p`'s group: what its program says now, and what happened there
+	/// unseen ([`Mark::of`]), a bell aside. A finish its program still
+	/// reports counts once seen, when its tab's icon no longer shows it.
 	pub fn of(p: &Pane) -> Self {
 		match Mark::of(p) {
 			Some(Mark::Waiting) => Self::Waiting,

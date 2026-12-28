@@ -1039,22 +1039,30 @@ pub struct AgentTurn {
 /// progress.
 pub struct PaneSignals {
 	/// The newest unseen [`Alert`] (the inbox keeps the rest).
-	pub alert:        Option<Alert>,
+	pub alert:          Option<Alert>,
 	/// Bells rung so far (the view flashes when it grows).
-	pub bells:        u32,
+	pub bells:          u32,
 	/// Pieces of work its program said it finished so far (OSC 7501
 	/// `done`; the view closes the edge ring when it grows).
-	pub turns:        u32,
+	pub turns:          u32,
 	/// The composer should not highlight a failure from the current status
 	/// after it has been seen. A new status resets this.
-	pub failure_seen: bool,
+	pub failure_seen:   bool,
 	/// When its program's status ([`Pane::state`]) last changed
 	/// ([`stencil_time::clock::now`]: pinned in headless runs); `None` before
 	/// it said any or once it cleared it. The Agents widget's card tells how
 	/// long each agent has been working or waiting.
-	pub since:        Option<jiff::Timestamp>,
+	pub since:          Option<jiff::Timestamp>,
 	/// Progress the program reported (OSC 9;4): state and percent.
-	pub progress:     Option<(ProgressState, u8)>,
+	pub progress:       Option<(ProgressState, u8)>,
+	/// Its program said so itself (OSC 7501) when it last failed out of
+	/// sight, not its progress alone (OSC 9;4): what lets its tab say it.
+	pub said_failed:    bool,
+	/// The status records the poll last read for the tab's line
+	/// ([`Records::revision`]), while [`Settings::tab_activity`] shows it.
+	pub(super) records: u64,
+	/// What the line could read of them ([`crate::attention::line_hash`]).
+	pub(super) line:    u64,
 }
 
 /// What views other than a pane's surface views read of its program's
@@ -1135,8 +1143,7 @@ impl SurfaceFacts {
 /// the tabs can start showing the step between frames, when the setting
 /// changes or a status message clears.
 fn silent_step(screen: &stencil_term::Screen) -> Option<String> {
-	let record = screen.status().current()?;
-	if record.state != State::Working || crate::attention::record_text(record).is_some() {
+	if !attention::works_silently(screen.status()) {
 		return None;
 	}
 	let chat = crate::agent_snapshot::chat_surface(screen).filter(|chat| chat.is_open())?;
@@ -1210,6 +1217,9 @@ impl Pane {
 				failure_seen: false,
 				since:        None,
 				progress:     None,
+				said_failed:  false,
+				records:      0,
+				line:         0,
 			},
 			ended: None,
 			body: Body::Program,
@@ -1312,20 +1322,10 @@ impl Pane {
 		!self.hibernated && self.state().is_some_and(State::under_way)
 	}
 
-	/// What its program says it is doing while [mid-work](Self::working):
-	/// its current status record's text ([`crate::attention::record_text`]),
-	/// else the [step](crate::agent_snapshot::working_step) its chat shows.
-	pub fn activity(&self) -> Option<Cow<'_, str>> {
-		if !self.working() {
-			return None;
-		}
-		crate::attention::record_text(self.status()?)
-			.map(Cow::Borrowed)
-			.or_else(|| {
-				silent_step(self.term.as_ref()?.screen())
-					.filter(|step| !step.is_empty())
-					.map(Cow::Owned)
-			})
+	/// The step its chat shows while it works without saying at what
+	/// ([`crate::agent_snapshot::working_step`]).
+	pub fn step(&self) -> Option<String> {
+		silent_step(self.term.as_ref()?.screen()).filter(|step| !step.is_empty())
 	}
 
 	/// Whether it works: while the running command reports its status (omp
@@ -1434,9 +1434,18 @@ impl Pane {
 			&& program::Program::launches_chat(line)
 	}
 
+	/// Whether its terminal is only an outline of its program's screen
+	/// ([`Session::outline_pane`]).
+	pub fn outlined(&self) -> bool {
+		self
+			.term
+			.as_ref()
+			.is_some_and(|term| term.with_screen_summary(|s| s.outline))
+	}
+
 	/// Whether its live surface is a chat session
 	/// ([`stencil_term::Surface::chat`]).
-	pub(super) fn chat_surface(&self) -> bool {
+	pub(crate) fn chat_surface(&self) -> bool {
 		self
 			.term
 			.as_ref()
@@ -1531,37 +1540,42 @@ impl Pane {
 	/// A program speaking the surface protocol (omp) names its session in
 	/// the title, so that title stands even when it reads like a directory,
 	/// and until it sets one the title its surface opened with stands in.
-	pub fn title(&self) -> Option<&str> {
+	pub fn title(&self) -> Option<Cow<'_, str>> {
 		match &self.body {
 			Body::Browser(tabs) => {
-				return Some(tabs.shown().title.trim()).filter(|t| !t.is_empty());
+				return Some(tabs.shown().title.trim())
+					.filter(|t| !t.is_empty())
+					.map(Cow::Borrowed);
 			},
-			Body::File(file) => return Some(file.name()),
-			Body::Procs(_) => return Some(procs::TITLE),
-			Body::Git(block) => return Some(block.name()),
-			Body::Sqlite(block) => return Some(block.name()),
-			Body::Notebook(block) => return Some(block.name()),
-			Body::Board(block) => return Some(block.name()),
-			Body::Canvas(_) => return Some(canvas::TITLE),
-			Body::Screen(_) => return Some(screen::TITLE),
-			Body::Profile(block) => return Some(&block.process),
-			Body::Disasm(block) => return Some(block.name()),
-			Body::Carly => return Some(carly::TITLE),
-			Body::Workplane(_) => return Some(workplane::TITLE),
-			Body::Chooser => return Some(chooser::TITLE),
-			Body::Explorer(block) => return Some(block.name()),
-			Body::GitHub(block) => return Some(block.name()),
+			Body::File(file) => return Some(Cow::Borrowed(file.name())),
+			Body::Procs(_) => return Some(Cow::Borrowed(procs::TITLE)),
+			Body::Git(block) => return Some(Cow::Borrowed(block.name())),
+			Body::Sqlite(block) => return Some(Cow::Borrowed(block.name())),
+			Body::Notebook(block) => return Some(Cow::Borrowed(block.name())),
+			Body::Board(block) => return Some(Cow::Borrowed(block.name())),
+			Body::Canvas(_) => return Some(Cow::Borrowed(canvas::TITLE)),
+			Body::Screen(_) => return Some(Cow::Borrowed(screen::TITLE)),
+			Body::Profile(block) => return Some(Cow::Borrowed(&block.process)),
+			Body::Disasm(block) => return Some(Cow::Borrowed(block.name())),
+			Body::Carly => return Some(Cow::Borrowed(carly::TITLE)),
+			Body::Workplane(_) => return Some(Cow::Borrowed(workplane::TITLE)),
+			Body::Chooser => return Some(Cow::Borrowed(chooser::TITLE)),
+			Body::Explorer(block) => return Some(Cow::Borrowed(block.name())),
+			Body::GitHub(block) => return Some(Cow::Borrowed(block.name())),
 			Body::Program => {},
 		}
-		self
-			.program_title()
-			.or_else(|| self.plugin.as_ref().map(|p| p.title.as_str()))
+		self.program_title().or_else(|| {
+			self
+				.plugin
+				.as_ref()
+				.map(|p| Cow::Borrowed(p.title.as_str()))
+		})
 	}
 
 	/// The card form of its [`title`](Self::title) (an omp session's
 	/// `🧪 FLAKY: Fix flaky park tests`), whose icon its Deck tile wears.
 	pub fn mark(&self) -> Option<mark::Mark<'_>> {
-		self.title().and_then(mark::Mark::of)
+		self.title().and_then(mark::Mark::of_cow)
 	}
 
 	/// The glyph lists of blocks show for it: its body's, or a plugin
@@ -1575,26 +1589,31 @@ impl Pane {
 	}
 
 	/// [`Self::title`] of a pane running a program.
-	pub(super) fn program_title(&self) -> Option<&str> {
+	pub(super) fn program_title(&self) -> Option<Cow<'_, str>> {
 		let title = self.title.trim();
 		// Asleep, an omp's title (the one its daemon showed it with) names
 		// its session, as its surface did awake, though no surface listens.
 		if !title.is_empty() && self.omp_asleep() {
-			return Some(title);
+			return Some(Cow::Borrowed(title));
 		}
-		let surfaces = self
-			.term
-			.as_ref()
-			.map(|t| t.screen().surfaces())
-			.filter(|s| s.listening());
-		if let Some(surfaces) = surfaces {
-			return Some(title).filter(|t| !t.is_empty()).or_else(|| {
-				surfaces
-					.live()
-					.and_then(|s| s.title())
-					.map(str::trim)
-					.filter(|t| !t.is_empty())
+		if let Some(term) = self.term.as_ref() {
+			let listened = term.with_screen_summary(|s| {
+				if !s.listening {
+					return None;
+				}
+				if !title.is_empty() {
+					return Some(Some(Cow::Borrowed(title)));
+				}
+				Some(
+					s.live_title
+						.map(str::trim)
+						.filter(|t| !t.is_empty())
+						.map(|t| Cow::Owned(t.to_owned())),
+				)
 			});
+			if let Some(found) = listened {
+				return found;
+			}
 		}
 		// The machine `cwd` is on: the host that reported it, else this one
 		// (a remote host's pane, whose machine the pane doesn't know, takes
@@ -1625,7 +1644,7 @@ impl Pane {
 				echoes
 			},
 		};
-		(!echoes).then_some(title)
+		(!echoes).then_some(Cow::Borrowed(title))
 	}
 
 	/// The session file of the omp it runs: the one omp reported since this
@@ -1661,7 +1680,7 @@ impl Pane {
 			return None;
 		}
 		Some(
-			Path::new(self.omp_session()?)
+			shell_events::host_omp_session(self.omp_session()?)?
 				.with_extension("")
 				.join("local"),
 		)
@@ -1670,8 +1689,21 @@ impl Pane {
 	/// Whether the pane shows an omp chat: its program's live surface speaks
 	/// omp's dialect ([`stencil_term::Surface::speaks_omp`]).
 	pub fn shows_omp(&self) -> bool {
-		self
-			.live_surface()
+		let Some(term) = self.term.as_ref() else {
+			return false;
+		};
+		let (live, omp_chat) =
+			term.with_screen_summary(|s| (s.live, s.live_chat && s.app == Some("omp")));
+		if !live {
+			return false;
+		}
+		if omp_chat {
+			return true;
+		}
+		term
+			.screen()
+			.surfaces()
+			.live()
 			.is_some_and(stencil_term::Surface::speaks_omp)
 	}
 
@@ -1679,15 +1711,7 @@ impl Pane {
 	/// live surface is a chat session ([`stencil_term::Surface::chat`]),
 	/// standing over the terminal's grid and scrollback.
 	pub fn shows_chat(&self) -> bool {
-		self.live_surface().is_some_and(stencil_term::Surface::chat)
-	}
-
-	/// Its program's live surface ([`stencil_term::Surfaces::live`]).
-	fn live_surface(&self) -> Option<&stencil_term::Surface> {
-		self
-			.term
-			.as_ref()
-			.and_then(|t| t.screen().surfaces().live())
+		self.chat_surface()
 	}
 
 	/// What to call the pane: the program's [`title`](Self::title), else the
@@ -1736,7 +1760,7 @@ impl Pane {
 			Body::File(file) if file.is_note() && file.title.is_none() => {
 				stencil_i18n::tr!("cli.session_pane.untitled_note")
 			},
-			_ => return self.title().map(std::borrow::Cow::Borrowed),
+			_ => return self.title(),
 		})
 	}
 

@@ -242,7 +242,14 @@ impl Host {
 	/// The scale the host draws new blocks at before their pages lay them
 	/// out: the display's.
 	fn scale(&self) -> f64 {
-		self.clock.map_or(1.0, |clock| clock.scale)
+		#[cfg(not(target_os = "linux"))]
+		{
+			self.clock.map_or(1.0, |clock| clock.scale)
+		}
+		#[cfg(target_os = "linux")]
+		{
+			1.0
+		}
 	}
 }
 

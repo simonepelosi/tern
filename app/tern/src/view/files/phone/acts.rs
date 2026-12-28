@@ -1235,7 +1235,7 @@ fn fill_picker(app: &mut Tern) {
 	let mut ask = None;
 	if let Some(n) = node {
 		if tree.load(n) == Load::Loaded {
-			let view = filetree::view_of(&app.session.settings.file_tree);
+			let view = filetree::view_of(&app.session);
 			for &k in tree.kids(n) {
 				if tree.kind(k).is_dir() && view.shows(tree, k) {
 					let name = tree.name_str(k).into_owned();

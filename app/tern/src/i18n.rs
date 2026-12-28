@@ -22,6 +22,7 @@ stencil_i18n::catalog! {
 		"locales/files_carly.toml",
 		"locales/daemon.toml",
 		"locales/cli.toml",
+		"locales/tour.toml",
 	],
 }
 

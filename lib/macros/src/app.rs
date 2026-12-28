@@ -91,8 +91,7 @@ struct Args {
 	bundle:        Option<Expr>,
 	/// `web_views = crate::WEB_VIEWS` (a `stencil_window::WebViewPolicy`).
 	web_views:     Option<Expr>,
-	/// `icon = "assets/icon/app"` (relative to the crate's manifest
-	/// directory).
+	/// `icon = "../assets/icon/app"` (relative to the invoking file).
 	icon:          Option<LitStr>,
 	/// The bare `single_instance` flag.
 	single:        bool,
@@ -128,7 +127,7 @@ fn entry(expr: &Expr) -> syn::Result<Entry> {
 /// Pixel sizes of the PNG renders an `icon` provides.
 const ICON_PNG_SIZES: [u32; 8] = [16, 32, 48, 64, 128, 256, 512, 1024];
 
-/// The files of `icon = "<dir>/<stem>"`, relative to the manifest directory:
+/// The files of `icon = "<dir>/<stem>"`, relative to the invoking file:
 /// `<dir>/<stem>.icns`, `<dir>/<stem>.ico` and `<dir>/png/<stem>-<px>.png`
 /// for every [`ICON_PNG_SIZES`].
 struct IconFiles {
@@ -258,8 +257,8 @@ impl Args {
 					if IconFiles::new(&icon.value()).is_none() {
 						return Err(syn::Error::new(
 							icon.span(),
-							"expected the icon files' path prefix relative to the crate \
-							 (`assets/icon/app`)",
+							"expected the icon files' path prefix relative to this file \
+							 (`../assets/icon/app`)",
 						));
 					}
 					args.icon = Some(icon);
@@ -392,9 +391,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 		.map(|v| quote!(#native const WEB_VIEWS: ::std::option::Option<#rt::WebViewPolicy> = ::std::option::Option::Some(#v);));
 	let icon = args.icon.and_then(|prefix| {
 		let files = IconFiles::new(&prefix.value())?;
+		// Relative to the invoking file: an absolute path would tie the build to
+		// its checkout, and compiler caches could not share it.
 		let include = |file: &str| {
-			let file = LitStr::new(&format!("/{file}"), prefix.span());
-			quote!(::std::include_bytes!(::std::concat!(::std::env!("CARGO_MANIFEST_DIR"), #file)))
+			let file = LitStr::new(file, prefix.span());
+			quote!(::std::include_bytes!(#file))
 		};
 		let (icns, ico) = (include(&files.icns), include(&files.ico));
 		let png = files.png.iter().map(|(px, file)| {
@@ -946,17 +947,17 @@ mod tests {
 
 	#[test]
 	fn an_icon_prefix_names_the_icns_the_ico_and_the_png_renders() {
-		let files = IconFiles::new("assets/icon/app").expect("a prefix with a stem");
-		assert_eq!(files.icns, "assets/icon/app.icns");
-		assert_eq!(files.ico, "assets/icon/app.ico");
-		assert_eq!(files.png.first(), Some(&(16, String::from("assets/icon/png/app-16.png"))));
-		assert_eq!(files.png.last(), Some(&(1024, String::from("assets/icon/png/app-1024.png"))));
+		let files = IconFiles::new("../assets/icon/app").expect("a prefix with a stem");
+		assert_eq!(files.icns, "../assets/icon/app.icns");
+		assert_eq!(files.ico, "../assets/icon/app.ico");
+		assert_eq!(files.png.first(), Some(&(16, String::from("../assets/icon/png/app-16.png"))));
+		assert_eq!(files.png.last(), Some(&(1024, String::from("../assets/icon/png/app-1024.png"))));
 		let bare = IconFiles::new("app").expect("a bare stem");
 		assert_eq!(bare.png[0].1, "png/app-16.png");
 
 		let rejected =
-			"expected the icon files' path prefix relative to the crate (`assets/icon/app`)";
-		assert_eq!(parse_error(quote!(icon = "assets/icon/")), rejected);
+			"expected the icon files' path prefix relative to this file (`../assets/icon/app`)";
+		assert_eq!(parse_error(quote!(icon = "../assets/icon/")), rejected);
 		assert_eq!(parse_error(quote!(icon = "/abs/app")), rejected);
 		assert_eq!(parse_error(quote!(icon = "")), rejected);
 	}

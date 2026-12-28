@@ -21,6 +21,7 @@ use std::{
 
 use stencil_color::{Rgb8, Rgba8};
 use stencil_encoding::base64::{Engine as _, STANDARD_NO_PAD, decode_forgiving};
+use stencil_image::{Bitmap, Format, Limits};
 
 /// The OSC number that carries the protocol.
 const DND_CODE: u32 = 72;
@@ -32,6 +33,8 @@ const MAX_BASE64_CHUNK: usize = 3072;
 const MIME_LIST_CAP: usize = 1024 * 1024;
 /// Cap on the data pre-sent for a drag (`kitty` guarantees at least 64 MiB).
 const PRESENT_DATA_CAP: usize = 64 * 1024 * 1024;
+/// Cap on the decoded images of one drag, in bytes.
+const DECODED_IMAGES_CAP: usize = 2 * PRESENT_DATA_CAP;
 /// Cap on queued drop data requests before the drop is denied with `EMFILE`.
 const MAX_DATA_REQUESTS: usize = 128;
 /// Number of drag image slots.
@@ -1166,8 +1169,11 @@ impl Dnd {
 			let Ok(raw) = decode_forgiving(&slot.b64) else {
 				return self.abort(Errno::Einval, "could not base64 decode drag thumbnail data");
 			};
-			let image = match image_data(slot, raw) {
+			let image = match image_data(slot, raw, DECODED_IMAGES_CAP - total) {
 				Ok(image) => image,
+				Err(Errno::Efbig) => {
+					return self.abort(Errno::Efbig, "too large a drag thumbnail");
+				},
 				Err(e) => return self.abort(e, "invalid drag thumbnail"),
 			};
 			let len = match &image {
@@ -1175,7 +1181,7 @@ impl Dnd {
 				DragImage::Text { text, .. } => text.len(),
 			};
 			total += len;
-			if total > 2 * PRESENT_DATA_CAP {
+			if total > DECODED_IMAGES_CAP {
 				return self.abort(Errno::Efbig, "too large a drag thumbnail");
 			}
 			images.push(image);
@@ -1654,7 +1660,12 @@ fn parse_errno_name(data: &[u8]) -> Errno {
 }
 
 /// Validates the data of one image slot and converts it for the embedder.
-fn image_data(slot: &ImageSlot, raw: Vec<u8>) -> Result<DragImage, Errno> {
+///
+/// # Errors
+/// [`Errno::Efbig`] when a PNG's header states more than `max_bytes` of
+/// pixels, before any is allocated; [`Errno::Einval`] when the data is
+/// malformed or does not match the slot.
+fn image_data(slot: &ImageSlot, raw: Vec<u8>, max_bytes: usize) -> Result<DragImage, Errno> {
 	let squared = |w: u32, h: u32, mul: u64| u64::from(w) * u64::from(h) * mul;
 	match slot.fmt {
 		// Text is rendered by the embedder, which owns the fonts.
@@ -1684,12 +1695,12 @@ fn image_data(slot: &ImageSlot, raw: Vec<u8>) -> Result<DragImage, Errno> {
 			Ok(DragImage::Rgb { width: slot.width, height: slot.height, pixels })
 		},
 		100 => {
-			let stencil_image::Bitmap { width, height, pixels } =
-				stencil_image::decode(stencil_image::Format::Png, &raw, stencil_image::Limits::NONE)
-					.map_err(|e| match e {
-						stencil_image::Error::TooLarge => Errno::Enomem,
-						stencil_image::Error::Malformed(_) => Errno::Einval,
-					})?;
+			let limits = Limits { pixels: (max_bytes / size_of::<Rgba8>()) as u64, ..Limits::NONE };
+			let Bitmap { width, height, pixels } = stencil_image::decode(Format::Png, &raw, limits)
+				.map_err(|e| match e {
+					stencil_image::Error::TooLarge => Errno::Efbig,
+					stencil_image::Error::Malformed(_) => Errno::Einval,
+				})?;
 			Ok(DragImage::Rgb { width, height, pixels })
 		},
 		_ => Err(Errno::Einval),
@@ -2155,6 +2166,44 @@ mod tests {
 				opacity: 512,
 			}],
 		})]);
+	}
+
+	/// The error starting a drag with `images` (`y` format key, data) is
+	/// answered with.
+	fn thumbnail_error(images: &[(u32, &[u8])]) -> String {
+		let mut d = Dnd::default();
+		d.osc72(b"t=o:x=1");
+		d.osc72(b"t=o:o=1;text/plain");
+		for (i, (fmt, data)) in images.iter().enumerate() {
+			let msg = format!("t=p:x=-{}:y={fmt}:X=1:Y=1;{}", i + 1, STANDARD_NO_PAD.encode(data));
+			assert!(d.osc72(msg.as_bytes()).is_empty());
+		}
+		String::from_utf8(reply(&d.osc72(b"t=P:x=-1"))).unwrap()
+	}
+
+	#[test]
+	fn oversized_png_thumbnails_are_refused_from_their_header() {
+		// An RGBA PNG that states a size and holds no pixels.
+		let header_only = |width, height| {
+			let mut file = Vec::new();
+			let mut encoder = png::Encoder::new(&mut file, width, height);
+			encoder.set_color(png::ColorType::Rgba);
+			let mut writer = encoder.write_header().unwrap();
+			writer.write_chunk(png::chunk::IDAT, &[]).unwrap();
+			drop(writer);
+			file
+		};
+		let too_large = "\x1b]72;t=E:m=0;EFBIG:too large a drag thumbnail\x1b\\";
+		let invalid = "\x1b]72;t=E:m=0;EINVAL:invalid drag thumbnail\x1b\\";
+
+		// 900 TB of pixels.
+		assert_eq!(thumbnail_error(&[(100, &header_only(15_000_000, 15_000_000))]), too_large);
+		// Exactly the cap passes the size check and fails on its missing pixels.
+		let at_cap = header_only(8192, 4096);
+		assert_eq!(thumbnail_error(&[(100, &at_cap)]), invalid);
+		assert_eq!(thumbnail_error(&[(100, &header_only(8192, 4097))]), too_large);
+		// Images before it count against the same cap.
+		assert_eq!(thumbnail_error(&[(0, b"x"), (100, &at_cap)]), too_large);
 	}
 
 	#[test]

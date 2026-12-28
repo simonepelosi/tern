@@ -238,7 +238,7 @@ pub fn new_entry(app: &mut Tern, dir: bool) {
 	let Some(root) = app.session.files.root() else {
 		return;
 	};
-	let view = filetree::view_of(&app.session.settings.file_tree);
+	let view = filetree::view_of(&app.session);
 	let (tree, flat, _) = root.shown();
 	let dir_node = folder
 		.and_then(|f| flat.get(f))
@@ -445,7 +445,7 @@ pub(super) fn follow(app: &mut Tern) {
 			(row.and_then(|i| Some((i, flat.get(i)?.depth))), false)
 		},
 		Edit::New { parent, dir, name } => {
-			let view = filetree::view_of(&app.session.settings.file_tree);
+			let view = filetree::view_of(&app.session);
 			let at = node(parent).and_then(|n| {
 				let folder = if n == tree.root() {
 					None

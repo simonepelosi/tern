@@ -102,6 +102,77 @@ pub use stencil_math::Rect;
 /// The whole tab area, in fractions.
 pub const FULL: Rect = Rect::new(0.0, 0.0, 1.0, 1.0);
 
+/// Minimum-cost assignment of `from` panes to `to` slots: returns the index
+/// in `to` each pane in `from` takes, minimizing squared center distance
+/// with reading-order displacement as tiebreaker.
+fn assign(from: &[(u64, Rect)], to: &[(u64, Rect)]) -> Vec<usize> {
+	let n = from.len();
+	let cost = |i: usize, j: usize| -> i64 {
+		let (a, b) = (from[i].1, to[j].1);
+		let dx = (a.x + a.w * 0.5) - (b.x + b.w * 0.5);
+		let dy = (a.y + a.h * 0.5) - (b.y + b.h * 0.5);
+		#[expect(clippy::cast_possible_truncation, reason = "unit square distance")]
+		let dist = ((dx * dx + dy * dy) * 10_000.0).round() as i64;
+		dist * 1024 + i64::try_from(i.abs_diff(j)).unwrap_or(i64::MAX)
+	};
+	// 1-indexed Kuhn-Munkres (Hungarian) algorithm: O(n^3).
+	let mut u = vec![0_i64; n + 1];
+	let mut v = vec![0_i64; n + 1];
+	let mut p = vec![0_usize; n + 1];
+	let mut way = vec![0_usize; n + 1];
+	for i in 1..=n {
+		p[0] = i;
+		let mut j0 = 0_usize;
+		let mut minv = vec![i64::MAX; n + 1];
+		let mut used = vec![false; n + 1];
+		loop {
+			used[j0] = true;
+			let i0 = p[j0];
+			let mut delta = i64::MAX;
+			let mut j1 = 0_usize;
+			for j in 1..=n {
+				if used[j] {
+					continue;
+				}
+				let cur = cost(i0 - 1, j - 1) - u[i0] - v[j];
+				if cur < minv[j] {
+					minv[j] = cur;
+					way[j] = j0;
+				}
+				if minv[j] < delta {
+					delta = minv[j];
+					j1 = j;
+				}
+			}
+			for j in 0..=n {
+				if used[j] {
+					u[p[j]] += delta;
+					v[j] -= delta;
+				} else {
+					minv[j] -= delta;
+				}
+			}
+			j0 = j1;
+			if p[j0] == 0 {
+				break;
+			}
+		}
+		loop {
+			let j1 = way[j0];
+			p[j0] = p[j1];
+			j0 = j1;
+			if j0 == 0 {
+				break;
+			}
+		}
+	}
+	let mut out = vec![0_usize; n];
+	for (j, &pane) in p.iter().enumerate().skip(1) {
+		out[pane - 1] = j - 1;
+	}
+	out
+}
+
 /// Splits `rect` along `axis` at `ratio`: the first and second part.
 fn cut(rect: Rect, axis: Axis, ratio: f32) -> (Rect, Rect) {
 	match axis {
@@ -287,30 +358,40 @@ pub enum Placement {
 /// crowding it ([`Node::placement`]).
 const GRID: (usize, usize) = (3, 2);
 
+/// The least share of a tab's width a pane stacked under another settles
+/// for where the tab is too narrow for the asked pixels.
+const SLIVER: f32 = 1.0 / 3.0;
+
 /// How well one option of [`Node::placement`] fits; lower fields win, in
 /// order.
 #[derive(Clone, Copy, Debug)]
 struct Fit {
 	/// Rules broken: 0 none, 1 balance, 2 crowding.
 	broken: u8,
-	/// The tab is no longer rows of panes side by side.
+	/// The tab is neither [rows](Node::is_rows) nor
+	/// [columns](Node::columns).
 	unruly: bool,
 	/// Rows after it.
 	rows:   usize,
 	/// Columns after it.
 	cols:   usize,
+	/// Its columns differ in height, but for a pane beside
+	/// [two stacked](Node::is_main_and_stack).
+	uneven: bool,
 }
 
 impl Fit {
 	/// Rates the tab laid out `after` (new pane `new`), formerly `before`,
 	/// in a tab `tab` px; `None` when a pane it shrinks, or the new one,
-	/// ends up smaller than `min` px (but for width, when the tab is one pane
-	/// wider than tall: its first split goes side by side), or `new` was
-	/// not placed.
+	/// ends up smaller than `min` px, or `new` was not placed. Width is let
+	/// off twice: a tab of one pane wider than tall splits side by side
+	/// whatever that leaves, and a pane stacked under another takes its width
+	/// down to a [`SLIVER`] of the tab.
 	fn rate(before: &[(u64, Rect)], after: &Node, new: u64, tab: Size, min: Size) -> Option<Self> {
 		let (panes, _) = after.layout(FULL);
 		let mut fresh = None;
 		let mut landscape = false;
+		let mut narrowed = false;
 		let alone = before.len() == 1;
 		for &(id, r) in &panes {
 			if id == new {
@@ -318,15 +399,22 @@ impl Fit {
 				continue;
 			}
 			let was = before.iter().find(|&&(b, _)| b == id)?.1;
-			let thin = r.w < was.w - EPS && r.w * tab.w < min.w;
+			let narrower = r.w < was.w - EPS;
+			let thin = narrower && r.w * tab.w < min.w;
 			let low = r.h < was.h - EPS && r.h * tab.h < min.h;
 			if low || thin && !(alone && was.w * tab.w >= was.h * tab.h) {
 				return None;
 			}
 			landscape |= thin;
+			narrowed |= narrower;
 		}
 		let fresh = fresh?;
-		if fresh.h * tab.h < min.h || fresh.w * tab.w < min.w && !landscape {
+		let width = if narrowed {
+			min.w
+		} else {
+			min.w.min(tab.w * SLIVER)
+		};
+		if fresh.h * tab.h < min.h || fresh.w * tab.w < width && !landscape {
 			return None;
 		}
 		let (cols, rows) = (crossing(&panes, Axis::Row), crossing(&panes, Axis::Column));
@@ -335,12 +423,19 @@ impl Fit {
 		} else {
 			u8::from(cols > rows + 1)
 		};
-		Some(Self { broken, unruly: !after.is_rows(), rows, cols })
+		let in_rows = after.is_rows();
+		Some(Self {
+			broken,
+			unruly: !in_rows && after.columns().is_none(),
+			rows,
+			cols,
+			uneven: !in_rows && !after.is_main_and_stack(),
+		})
 	}
 
 	/// Whether it fits better than `other`; ties keep `other`.
 	fn beats(&self, other: &Self) -> bool {
-		let key = |f: &Self| (f.broken, f.unruly, f.rows, f.cols);
+		let key = |f: &Self| (f.broken, f.unruly, f.rows, f.cols, f.uneven);
 		key(self) < key(other)
 	}
 }
@@ -427,14 +522,17 @@ impl Node {
 	/// 1. room: the new pane, and every pane it shrinks, keeps `min` px (options
 	///    without it are out; a tab of one pane wider than tall may still be
 	///    halved side by side whatever width that leaves: the first split of a
-	///    landscape tab goes left to right);
+	///    landscape tab goes left to right; one stacked under a pane may be as
+	///    narrow as it, down to a [`SLIVER`] of the tab);
 	/// 2. crowding: at most [`GRID`] columns and rows;
-	/// 3. balance: at most one column more than rows (`x x` gets a row across
-	///    under it rather than a third column);
-	/// 4. form: the tab stays rows of panes side by side (that row spans the tab
-	///    rather than sitting under one pane);
+	/// 3. balance: at most one column more than rows (`x x` gets a second row
+	///    rather than a third column);
+	/// 4. form: the tab stays rows of panes side by side, or columns of one or
+	///    two panes;
 	/// 5. fewest rows, then fewest columns;
-	/// 6. `focus`, then reading order, the edges last.
+	/// 6. evenness: columns are equally tall, but for the third pane of a tab,
+	///    which stacks under the right one and leaves the left one whole;
+	/// 7. `focus`, then reading order, the edges last.
 	///
 	/// When no option keeps room, the largest pane (`focus` on ties) is
 	/// halved along its longer side.
@@ -470,6 +568,60 @@ impl Node {
 			Axis::Row
 		};
 		Placement::Split(pane, axis)
+	}
+
+	/// Rebuilds this tree into the shape [`Self::placement`] would grow for
+	/// its panes in a tab of `tab` px (least room `min`), reusing its split
+	/// ids and assigning each pane to the slot nearest where it sat (visual
+	/// reading order on ties).
+	pub fn relayout(&mut self, tab: Size, min: Size) {
+		let (mut current, _) = self.layout(FULL);
+		let n = current.len();
+		if n <= 1 {
+			return;
+		}
+		let mut ids = Vec::with_capacity(n - 1);
+		self.split_ids(&mut ids);
+		let mut template = Self::Leaf(0);
+		let mut splits = ids.into_iter();
+		for slot in 1..n {
+			let id = u64::try_from(slot).unwrap_or(u64::MAX);
+			let at = template.placement(tab, min, id - 1);
+			let split = splits.next().unwrap_or(id);
+			template.place(at, id, split);
+		}
+		let (mut slots, _) = template.layout(FULL);
+		#[expect(clippy::cast_possible_truncation, reason = "unit square coordinates")]
+		let reading =
+			|&(_, r): &(u64, Rect)| ((r.y * 1000.0).round() as i32, (r.x * 1000.0).round() as i32);
+		current.sort_by_key(reading);
+		slots.sort_by_key(reading);
+		let pairs = assign(&current, &slots);
+		let mut map = vec![0_u64; n];
+		for (pane_idx, slot_idx) in pairs.into_iter().enumerate() {
+			if let Ok(slot_id) = usize::try_from(slots[slot_idx].0)
+				&& let Some(entry) = map.get_mut(slot_id)
+			{
+				*entry = current[pane_idx].0;
+			}
+		}
+		template.remap(&map);
+		*self = template;
+	}
+
+	/// Replaces each placeholder leaf `i` with `map[i]`.
+	fn remap(&mut self, map: &[u64]) {
+		match self {
+			Self::Leaf(id) => {
+				if let Some(&pane) = usize::try_from(*id).ok().and_then(|i| map.get(i)) {
+					*id = pane;
+				}
+			},
+			Self::Split(s) => {
+				s.a.remap(map);
+				s.b.remap(map);
+			},
+		}
 	}
 
 	/// Puts new pane `new` where `at` says, as split `split`; false when
@@ -540,21 +692,39 @@ impl Node {
 	}
 
 	/// Whether this node is rows of panes side by side: a run of `Column`
-	/// splits over [rows](Self::is_row).
+	/// splits over [columns](Self::columns) as tall as each other.
 	fn is_rows(&self) -> bool {
 		match self {
 			Self::Split(s) if s.axis == Axis::Column => s.a.is_rows() && s.b.is_rows(),
-			_ => self.is_row(),
+			_ => self.columns().is_some_and(|(low, high)| low == high),
 		}
 	}
 
-	/// Whether this node is one row: a pane or a run of `Row` splits over
-	/// panes.
-	fn is_row(&self) -> bool {
+	/// The panes in the shortest and the tallest of this node's columns:
+	/// a run of `Row` splits over panes and [stacks](Self::is_stack);
+	/// `None` when it is anything else.
+	fn columns(&self) -> Option<(usize, usize)> {
 		match self {
-			Self::Leaf(_) => true,
-			Self::Split(s) => s.axis == Axis::Row && s.a.is_row() && s.b.is_row(),
+			Self::Leaf(_) => Some((1, 1)),
+			Self::Split(s) if s.axis == Axis::Row => {
+				let (a, b) = (s.a.columns()?, s.b.columns()?);
+				Some((a.0.min(b.0), a.1.max(b.1)))
+			},
+			Self::Split(_) => self.is_stack().then_some((2, 2)),
 		}
+	}
+
+	/// Whether this node is one pane over another.
+	fn is_stack(&self) -> bool {
+		matches!(self, Self::Split(s) if s.axis == Axis::Column
+			&& matches!((&*s.a, &*s.b), (Self::Leaf(_), Self::Leaf(_))))
+	}
+
+	/// Whether this node is a pane with a [stack](Self::is_stack) right of
+	/// it.
+	fn is_main_and_stack(&self) -> bool {
+		matches!(self, Self::Split(s) if s.axis == Axis::Row
+			&& matches!(*s.a, Self::Leaf(_)) && s.b.is_stack())
 	}
 
 	/// Finds the largest leaf without materializing pane and divider lists.
@@ -874,10 +1044,12 @@ impl Node {
 	}
 
 	/// How many equal shares this node takes along `axis`: the panes of a
-	/// run of `axis` splits, else one.
+	/// run of `axis` splits, down [columns](Self::columns) side by side those
+	/// of the tallest, else one.
 	fn weight(&self, axis: Axis) -> usize {
 		match self {
 			Self::Split(s) if s.axis == axis => s.a.weight(axis) + s.b.weight(axis),
+			Self::Split(_) if axis == Axis::Column => self.columns().map_or(1, |(_, tallest)| tallest),
 			_ => 1,
 		}
 	}
@@ -1139,28 +1311,61 @@ mod tests {
 	}
 
 	#[test]
-	fn automatic_placement_fills_rows_of_at_most_three_then_crowds_a_row_across() {
+	fn automatic_placement_fills_three_columns_of_two_then_crowds_a_row_across() {
 		let wide = Size::new(2560.0, 1440.0);
 		assert_eq!(grow(wide, 2), [(1, [0, 0, 3, 6]), (2, [3, 0, 3, 6])]);
-		// A row across under the two, not a third column.
-		assert_eq!(grow(wide, 3), [(1, [0, 0, 3, 3]), (2, [3, 0, 3, 3]), (3, [0, 3, 6, 3])]);
+		// Under the right one, the left one whole.
+		assert_eq!(grow(wide, 3), [(1, [0, 0, 3, 6]), (2, [3, 0, 3, 3]), (3, [3, 3, 3, 3])]);
 		assert_eq!(grow(wide, 4), [
 			(1, [0, 0, 3, 3]),
+			(4, [0, 3, 3, 3]),
 			(2, [3, 0, 3, 3]),
-			(3, [0, 3, 3, 3]),
-			(4, [3, 3, 3, 3]),
+			(3, [3, 3, 3, 3]),
 		]);
-		// Rows take a third pane each, shared evenly.
-		assert_eq!(grow(wide, 6), [
+		// A third column, the width shared evenly, then a pane under it.
+		assert_eq!(grow(wide, 5), [
 			(1, [0, 0, 2, 3]),
-			(6, [2, 0, 2, 3]),
-			(2, [4, 0, 2, 3]),
-			(3, [0, 3, 2, 3]),
-			(4, [2, 3, 2, 3]),
-			(5, [4, 3, 2, 3]),
+			(4, [0, 3, 2, 3]),
+			(2, [2, 0, 2, 3]),
+			(3, [2, 3, 2, 3]),
+			(5, [4, 0, 2, 6]),
 		]);
-		// Past three by two: a third row across rather than 640px columns.
-		assert_eq!(grow(wide, 7)[6], (7, [0, 4, 6, 2]));
+		assert_eq!(grow(wide, 6)[4..], [(5, [4, 0, 2, 3]), (6, [4, 3, 2, 3])]);
+		// Past three by two: a row across, a third of the height like the two
+		// above it, rather than 640px columns.
+		assert_eq!(grow(wide, 7), [
+			(1, [0, 0, 2, 2]),
+			(4, [0, 2, 2, 2]),
+			(2, [2, 0, 2, 2]),
+			(3, [2, 2, 2, 2]),
+			(5, [4, 0, 2, 2]),
+			(6, [4, 2, 2, 2]),
+			(7, [0, 4, 6, 2]),
+		]);
+	}
+
+	#[test]
+	fn automatic_placement_stacks_a_third_pane_on_the_right_whatever_has_focus() {
+		let mut root = Node::Leaf(1);
+		assert!(root.split(1, 2, 10, Axis::Row));
+		let laptop = Size::new(1500.0, 1000.0);
+		let right = Placement::Join(2, Axis::Column);
+		assert_eq!(root.placement(laptop, ROOM, 1), right);
+		// Dragged to 600px, it still stacks.
+		root.set_ratio(10, 0.6, Floor::NONE);
+		assert_eq!(root.placement(laptop, ROOM, 2), right);
+		// A 300px sliver does not: a row across.
+		root.set_ratio(10, 0.8, Floor::NONE);
+		assert_eq!(root.placement(laptop, ROOM, 2), Placement::Edge(Axis::Column));
+	}
+
+	#[test]
+	fn automatic_placement_keeps_a_row_across_under_three_columns() {
+		let mut root = Node::Leaf(1);
+		assert!(root.place(Placement::Join(1, Axis::Row), 2, 10));
+		assert!(root.place(Placement::Join(2, Axis::Row), 3, 11));
+		let at = root.placement(Size::new(2560.0, 1440.0), ROOM, 3);
+		assert_eq!(at, Placement::Edge(Axis::Column));
 	}
 
 	#[test]
@@ -1169,8 +1374,14 @@ mod tests {
 		// 640px columns lack the room, but a lone pane wider than tall splits
 		// side by side all the same.
 		assert_eq!(grow(narrow, 2), [(1, [0, 0, 3, 6]), (2, [3, 0, 3, 6])]);
-		// Then a row across rather than a third 427px column.
-		assert_eq!(grow(narrow, 3), [(1, [0, 0, 3, 3]), (2, [3, 0, 3, 3]), (3, [0, 3, 6, 3])]);
+		// Stacking narrows neither, so both halves then stack at 640px.
+		assert_eq!(grow(narrow, 3), [(1, [0, 0, 3, 6]), (2, [3, 0, 3, 3]), (3, [3, 3, 3, 3])]);
+		assert_eq!(grow(narrow, 4), [
+			(1, [0, 0, 3, 3]),
+			(4, [0, 3, 3, 3]),
+			(2, [3, 0, 3, 3]),
+			(3, [3, 3, 3, 3]),
+		]);
 	}
 
 	#[test]
@@ -1179,6 +1390,82 @@ mod tests {
 		// Neither 450px columns nor, once two are stacked, anything else has
 		// room for a lone portrait pane: it stacks.
 		assert_eq!(grow(tall, 2), [(1, [0, 0, 6, 3]), (2, [0, 3, 6, 3])]);
+	}
+
+	#[test]
+	fn relayout_turns_stacked_pair_side_by_side_and_keeps_portrait_stacked() {
+		let mut root = Node::Leaf(2);
+		assert!(root.split(2, 3, 77, Axis::Column));
+		root.relayout(Size::new(1500.0, 950.0), ROOM);
+		let (panes, dividers) = root.layout(FULL);
+		assert_eq!(panes, [
+			(2, Rect { x: 0.0, y: 0.0, w: 0.5, h: 1.0 }),
+			(3, Rect { x: 0.5, y: 0.0, w: 0.5, h: 1.0 }),
+		]);
+		assert_eq!(dividers.len(), 1);
+		assert_eq!(dividers[0].split, 77);
+
+		// A portrait tab stacks the pair back.
+		root.relayout(Size::new(900.0, 1400.0), ROOM);
+		assert_eq!(root.layout(FULL).0, [
+			(2, Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.5 }),
+			(3, Rect { x: 0.0, y: 0.5, w: 1.0, h: 0.5 }),
+		]);
+	}
+
+	#[test]
+	fn relayout_fixes_lopsided_shapes_without_scrambling_already_ideal_panes() {
+		let wide = Size::new(2560.0, 1440.0);
+		let sixths = |root: &Node| -> Vec<(u64, [u8; 4])> {
+			#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "sixths")]
+			let s = |v: f32| (v * 6.0).round() as u8;
+			root
+				.layout(FULL)
+				.0
+				.into_iter()
+				.map(|(id, r)| (id, [s(r.x), s(r.y), s(r.w), s(r.h)]))
+				.collect()
+		};
+		let grown = |last: u64| {
+			let mut root = Node::Leaf(1);
+			for pane in 2..=last {
+				let at = root.placement(wide, ROOM, pane - 1);
+				assert!(root.place(at, pane, pane + 100));
+			}
+			root
+		};
+
+		// Closing top-right (2) from 2x2 leaves (1/4)|3: 1 takes full left,
+		// 3 stays top-right, 4 slides to bottom-right.
+		let mut root = grown(4);
+		assert!(root.remove(2));
+		root.relayout(wide, ROOM);
+		assert_eq!(sixths(&root), [(1, [0, 0, 3, 6]), (3, [3, 0, 3, 3]), (4, [3, 3, 3, 3])]);
+
+		// Closing bottom-left (4) from 2x2 leaves 1|(2/3), already ideal.
+		let mut root = grown(4);
+		assert!(root.remove(4));
+		root.relayout(wide, ROOM);
+		assert_eq!(sixths(&root), [(1, [0, 0, 3, 6]), (2, [3, 0, 3, 3]), (3, [3, 3, 3, 3])]);
+
+		// Closing the 5th pane leaves an already-ideal 2x2: every pane stays
+		// in its own corner.
+		let mut root = grown(5);
+		assert!(root.remove(5));
+		let before = sixths(&root);
+		root.relayout(wide, ROOM);
+		assert_eq!(sixths(&root), before);
+
+		// Closing 1 from 5 panes leaves 4|(2/3)|5: relayout makes an even 2x2.
+		let mut root = grown(5);
+		assert!(root.remove(1));
+		root.relayout(wide, ROOM);
+		assert_eq!(sixths(&root), [
+			(4, [0, 0, 3, 3]),
+			(3, [0, 3, 3, 3]),
+			(2, [3, 0, 3, 3]),
+			(5, [3, 3, 3, 3]),
+		]);
 	}
 
 	#[test]

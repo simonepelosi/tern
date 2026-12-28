@@ -287,7 +287,7 @@ pub(super) fn scroll(cx: &mut Cx<'_>) {
 	if to.clamp(0.0, cx.ui.max_scroll(scroller)[1]) != top
 		&& let Some(m) = cx.st.nodes.values_mut().find(|m| m.slot == Some(scroller))
 	{
-		crate::kinds::scroll::program_scrolled(m);
+		crate::kinds::scroll::program_scrolled(cx.ui, m);
 	}
 	cx.ui.scroll_to(scroller, left, to, ScrollBehavior::Instant);
 }

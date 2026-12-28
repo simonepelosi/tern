@@ -595,7 +595,7 @@ fn decode_jpeg_tiff(
 	width: u32,
 	height: u32,
 ) -> Result<(Bitmap, Orientation), Error> {
-	let _ = image.channels()?;
+	let channels = image.channels()? as usize;
 	let (w, h) = (width as usize, height as usize);
 	let total_pixels = w.checked_mul(h).ok_or(Error::TooLarge)?;
 
@@ -652,7 +652,19 @@ fn decode_jpeg_tiff(
 	let mut pixels = vec![Rgba8::TRANSPARENT; total_pixels];
 	let mut merged = Vec::new();
 
-	if image.planar && spp > 1 {
+	// Only separate planes are sized and indexed by the TIFF's sample count.
+	// Interleaved segments decode to the JPEG stream's own component count.
+	if image.planar {
+		if spp < channels || spp > 16 {
+			return Err(malformed(stencil_i18n::tr!("error.unsupported_tiff_samples_per_pixel")));
+		}
+		// JPEG is lossy, so it cannot hold palette indexes.
+		if image.photometric == PALETTE {
+			return Err(malformed(stencil_i18n::tr!(
+				"error.unsupported_tiff_color_model",
+				other = image.photometric.to_string()
+			)));
+		}
 		let mut plane_samples = vec![0u8; total_pixels.checked_mul(spp).ok_or(Error::TooLarge)?];
 		let mut seg_buf = Vec::new();
 		for plane in 0..spp {
@@ -1852,6 +1864,51 @@ mod tests {
 		tiff_old.extend_from_slice(&jpeg);
 		let decoded_old = decode(Format::Tiff, &tiff_old, Limits::NONE).unwrap();
 		assert_eq!(decoded_old.pixels, decoded.pixels);
+	}
+
+	/// A `4 × 4` planar JPEG-in-TIFF of `samples` planes whose one strip, the
+	/// first plane, holds `data`.
+	fn planar_jpeg(photometric: u16, samples: u32, data: &[u8]) -> Vec<u8> {
+		let mut fields = fields(true, (4, 4), 8, 1, photometric, 7);
+		fields.retain(|f| f.0 != tag::SAMPLES);
+		fields.push((tag::SAMPLES, 4, 1, long(true, samples)));
+		fields.push((tag::PLANAR, 3, 1, short(true, 2)));
+		file(true, &fields, false, data)
+	}
+
+	#[test]
+	fn planar_jpeg_in_tiff_rejects_too_few_samples() {
+		// RGB and YCbCr need three planes, CMYK four; JPEG has no palette form.
+		for (photometric, samples) in [(2, 2), (6, 2), (5, 2), (5, 3), (3, 2), (3, 3)] {
+			let decoded =
+				decode(Format::Tiff, &planar_jpeg(photometric, samples, &[]), Limits::EMBEDDED);
+			assert!(
+				matches!(decoded, Err(Error::Malformed(_))),
+				"photometric {photometric}, {samples} samples"
+			);
+		}
+	}
+
+	#[test]
+	fn planar_jpeg_in_tiff_rejects_too_many_samples() {
+		for samples in [u32::MAX, 17] {
+			let decoded = decode(Format::Tiff, &planar_jpeg(2, samples, &[]), Limits::EMBEDDED);
+			assert!(matches!(decoded, Err(Error::Malformed(_))), "{samples} samples");
+		}
+	}
+
+	#[test]
+	fn planar_jpeg_in_tiff_decodes_supported_sample_counts() {
+		let mut jpeg = Vec::new();
+		encode_jpeg(4, 4, &[Rgba8::new(200, 200, 200, 255); 16], 95, &mut jpeg).unwrap();
+		for samples in [3, 16] {
+			let decoded =
+				decode(Format::Tiff, &planar_jpeg(2, samples, &jpeg), Limits::EMBEDDED).unwrap();
+			for Rgba8([r, g, b, a]) in decoded.pixels {
+				assert!(r.abs_diff(200) <= 2, "{samples} samples: red {r}");
+				assert_eq!([g, b, a], [0, 0, 255]);
+			}
+		}
 	}
 
 	#[test]

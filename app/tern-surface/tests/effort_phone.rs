@@ -75,6 +75,34 @@ fn a_model_sheet_stop_sets_the_level_through_the_effort_chip() {
 }
 
 #[test]
+fn a_model_sheet_with_a_level_of_no_steps_draws_no_stops() {
+	// The program has its own levels, none for this model: the composer chip's
+	// stops would set a level the program does not take.
+	let mut pane = Pane::phone_composer();
+	pane.frame(json!([["add", "models", "layer", null, {"id": "models", "k": "picker", "p": {
+		"noun": "models", "size": "md", "state": "ready",
+		"items": [{"id": "a", "label": "a"}, {"id": "b", "label": "b"}], "order": ["a", "b"],
+		"selected": "a", "level": {"label": "Thinking", "value": "low",
+			"steps": [{"id": "low", "label": "low"}, {"id": "high", "label": "high"}]}
+	}}]]));
+	pane.sync();
+	pane.sync();
+	let stops = |pane: &Pane| {
+		let sheet = pane.el("models").expect("the picker");
+		pane.app.ui.has_class(sheet, "ph-think")
+	};
+	assert!(!stops(&pane), "the slider stands in for the stops");
+	pane.frame(json!([["set", "models", {"selected": "b", "level": {"steps": []}}]]));
+	pane.sync();
+	pane.sync();
+	assert!(!stops(&pane), "no levels, no stops");
+	pane.frame(json!([["set", "models", {"level": null}]]));
+	pane.sync();
+	pane.sync();
+	assert!(stops(&pane), "without a level of its own the sheet has the chip's");
+}
+
+#[test]
 fn a_programs_models_picker_keeps_its_primary_action_on_a_phone() {
 	let mut pane = Pane::new();
 	pane.phone = true;

@@ -5,6 +5,7 @@
 //! `symphonia-opus` for Opus streams, feeding platform-native streaming PCM
 //! sinks from [`stencil_platform::audio`].
 
+mod opus;
 mod player;
 mod probe;
 
@@ -17,8 +18,8 @@ use symphonia::core::{
 	formats::probe::Hint,
 	io::{MediaSource as SymphoniaSource, MediaSourceStream, MediaSourceStreamOptions},
 };
-use symphonia_opus::OpusDecoder;
 
+use self::opus::OpusDecoder;
 pub use self::{
 	player::{AudioPlayer, AudioState},
 	probe::{AudioInfo, AudioMetadata, extract_waveform, probe_audio},
@@ -29,7 +30,7 @@ use crate::{
 };
 
 /// Builds a `symphonia` [`CodecRegistry`] with every enabled built-in audio
-/// decoder plus [`OpusDecoder`] from `symphonia-opus`.
+/// decoder plus [`OpusDecoder`] backed by `etude`.
 pub fn make_codec_registry() -> CodecRegistry {
 	let mut registry = CodecRegistry::new();
 	symphonia::default::register_enabled_codecs(&mut registry);

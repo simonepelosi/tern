@@ -13,7 +13,7 @@
 //! ([`crate::worker::Job::Blob`]): a media node naming a revision, a 3D
 //! model's sibling files at its revision.
 
-#[cfg(desktop)]
+#[cfg(native)]
 use std::borrow::Cow;
 use std::{
 	fs,
@@ -21,12 +21,12 @@ use std::{
 	sync::Arc,
 };
 
-#[cfg(desktop)]
+#[cfg(native)]
 use stencil_i18n::tr;
 use stencil_image::Format;
 
 use crate::model::Scope;
-#[cfg(desktop)]
+#[cfg(native)]
 use crate::{
 	GitError, Repo,
 	diff::{EMPTY_TREE, first_parent},
@@ -240,7 +240,7 @@ pub enum Source {
 	Worktree(String),
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// One side of a change and what is known of it so far.
 #[derive(Debug)]
 pub struct Known {
@@ -253,7 +253,7 @@ pub struct Known {
 	bytes:      Option<Vec<u8>>,
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 impl Known {
 	/// The side at `source`, nothing known of it yet.
 	const fn new(source: Source) -> Self {
@@ -288,7 +288,7 @@ impl Known {
 			None => return Content::Missing,
 			Some(size) if size > MAX_FILE_BYTES => return Content::Large(size),
 			Some(_) => match &self.source {
-				Source::Worktree(path) => fs::read(repo.abs(path)).ok().map(Cow::Owned),
+				Source::Worktree(path) => repo.abs(path).and_then(fs::read).ok().map(Cow::Owned),
 				Source::Blob(_) => self.bytes.as_deref().map(Cow::Borrowed),
 				Source::None => None,
 			},
@@ -297,7 +297,7 @@ impl Known {
 	}
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// What is known of a side's size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Size {
@@ -309,7 +309,7 @@ enum Size {
 	Bytes(u64),
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 impl Size {
 	/// `size` looked up (`None`: the side does not exist).
 	const fn of(size: Option<u64>) -> Self {
@@ -328,7 +328,7 @@ impl Size {
 	}
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// A side's content as far as classifying it goes.
 enum Content<'a> {
 	/// It does not exist (or could not be read).
@@ -339,7 +339,7 @@ enum Content<'a> {
 	Bytes(Cow<'a, [u8]>),
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// Both sides of a [`DiffRequest`]: where they come from, what is known of
 /// them so far, the first parent a commit or range diffs against and, for
 /// an unstaged change, whether its path is untracked.
@@ -363,7 +363,7 @@ pub struct Sides {
 	untracked:  Option<bool>,
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 impl Sides {
 	/// The sides of `req`, a commit's or range's first parent looked up;
 	/// nothing else is read yet.
@@ -417,13 +417,13 @@ impl Sides {
 				known.size = match &known.source {
 					Source::None => Size::Missing,
 					Source::Worktree(path) => {
-						Size::of(fs::metadata(repo.abs(path)).ok().map(|m| m.len()))
+						Size::of(repo.abs(path).and_then(fs::metadata).ok().map(|m| m.len()))
 					},
 					Source::Blob(_) => Size::Unknown,
 				};
 			}
 		}
-		if self.untracked.is_none() && fs::symlink_metadata(repo.abs(&req.path)).is_err() {
+		if self.untracked.is_none() && repo.abs(&req.path).and_then(fs::symlink_metadata).is_err() {
 			self.untracked = Some(false);
 		}
 		let pending = [self.old.size, self.new.size].map(|size| size == Size::Unknown);
@@ -531,13 +531,13 @@ impl Sides {
 	}
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// Whether `spec` fits on one line of a `git cat-file` batch.
 fn batchable(spec: &str) -> bool {
 	!spec.contains(['\n', '\r'])
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// `specs` as `git cat-file` batch input, one per line.
 fn batch_input(specs: &[String]) -> Vec<u8> {
 	let mut input = Vec::with_capacity(specs.iter().map(|spec| spec.len() + 1).sum());
@@ -548,7 +548,7 @@ fn batch_input(specs: &[String]) -> Vec<u8> {
 	input
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// The size of each object `specs` name (`None`: no such object), from one
 /// `git cat-file --batch-check` (one `cat-file -s` each when a spec cannot
 /// go on a line).
@@ -578,7 +578,7 @@ fn batch_sizes(repo: &Repo, specs: &[String]) -> Result<Vec<Option<u64>>, GitErr
 		.collect())
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// The content of each blob `specs` name (`None`: no such blob), from one
 /// `git cat-file --batch` (one `cat-file blob` each when a spec cannot go
 /// on a line).
@@ -609,7 +609,7 @@ fn batch_blobs(repo: &Repo, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>, Gi
 		.collect())
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// Reads `spec` (`<rev>:<repo-relative path>`, `:0:<path>` for the index)
 /// for a viewer: its bytes up to [`MAX_BLOB_BYTES`], an LFS pointer
 /// resolved from the local store.
@@ -658,7 +658,7 @@ pub fn blob(repo: &Repo, spec: &str) -> Blob {
 	}
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// The local LFS object directory: `lfs.storage` (relative to the common
 /// git dir) or `<common-dir>/lfs`, plus `objects`.
 fn lfs_store(repo: &Repo) -> Option<PathBuf> {

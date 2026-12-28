@@ -9,11 +9,11 @@
 
 use std::borrow::Cow;
 
-#[cfg(desktop)]
+#[cfg(native)]
 pub(crate) use exec::{
 	EMPTY_TREE, diff_sides, first_parent, git_diff, is_binary, patch_under, unstaged_patch,
 };
-#[cfg(desktop)]
+#[cfg(native)]
 pub use exec::{bases, diff, file, whole, whole_sides};
 
 use crate::{
@@ -21,7 +21,7 @@ use crate::{
 	model::{DiffRow, Hunk, Line, RowKind},
 };
 
-#[cfg(desktop)]
+#[cfg(native)]
 mod exec;
 #[cfg(test)]
 pub(crate) use exec::tests;
@@ -210,7 +210,7 @@ fn texts(bytes: &[u8], encoding: Encoding) -> (String, Option<Box<str>>) {
 
 /// Diff-line bytes as display text: one trailing CR dropped, decoded,
 /// tabs expanded.
-#[cfg(desktop)]
+#[cfg(native)]
 pub(crate) fn display(bytes: &[u8], encoding: Encoding) -> String {
 	let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
 	expand_tabs(&encoding.decode(bytes)).into_owned()

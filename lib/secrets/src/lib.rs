@@ -46,7 +46,10 @@ use std::{
 	collections::BTreeMap,
 	fs, io,
 	path::Path,
-	sync::{Arc, LazyLock, Once, OnceLock},
+	sync::{
+		Arc, LazyLock, Once, OnceLock,
+		atomic::{AtomicU64, Ordering},
+	},
 };
 
 #[cfg(native)]
@@ -331,15 +334,20 @@ impl Files {
 	}
 
 	/// Replaces file `name` with `bytes`: written owner-only to a temporary
-	/// file, then renamed over, so readers never see half a secret.
+	/// file of this write's own, then renamed over, so readers never see half
+	/// a secret and concurrent writes never share a file.
 	fn write(&self, name: &str, bytes: &[u8]) -> Result<(), HostError> {
+		static WRITES: AtomicU64 = AtomicU64::new(0);
+		let write = WRITES.fetch_add(1, Ordering::Relaxed);
 		let dir = &self.0;
 		let path = dir.join(name);
-		let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+		let tmp = dir.join(format!("{}.{write}.tmp", std::process::id()));
 		stencil_os::fs::private_dirs()
 			.recursive(true)
 			.create(dir)
 			.map_err(|e| file_failure(dir, &e))?;
+		// Not `create_new`: a crashed process with the same id may have left
+		// this name behind.
 		let mut file = stencil_os::fs::private_files()
 			.write(true)
 			.create(true)
@@ -426,7 +434,7 @@ impl Files {
 	/// The accounts with a file, sorted.
 	fn accounts(&self) -> Vec<String> {
 		// Missing directory: nothing stored yet. In-flight temporary files
-		// (`<name>.<pid>.tmp`) do not decode.
+		// (`<pid>.<write>.tmp`) do not decode.
 		let mut accounts: Vec<String> = fs::read_dir(&self.0)
 			.into_iter()
 			.flatten()
@@ -651,6 +659,28 @@ mod tests {
 		assert!(!files.is_deleted("session"), "a write clears the mark");
 		system.fail(None);
 		assert_eq!(files.get_over(&system, "session"), Ok(Some(b"again".to_vec())));
+	}
+
+	#[test]
+	fn concurrent_writes_of_one_account_all_succeed_and_never_mix() {
+		let (_dir, files) = files();
+		std::thread::scope(|scope| {
+			for writer in 0..8 {
+				let files = &files;
+				stencil_thread::Builder::new("secrets-writer", stencil_thread::Qos::User)
+					.spawn_scoped(scope, move || {
+						for _ in 0..100 {
+							files.set("session", &[writer; 4096]).expect("set");
+							let secret = files.get("session").expect("get").expect("a secret");
+							assert_eq!(secret.len(), 4096, "a whole secret");
+							assert!(secret.iter().all(|b| *b == secret[0]), "one writer's secret");
+						}
+					})
+					.expect("a writer");
+			}
+		});
+		let left = fs::read_dir(&files.0).expect("the directory").count();
+		assert_eq!(left, 1, "no temporary file stays behind");
 	}
 
 	#[test]

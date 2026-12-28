@@ -49,7 +49,7 @@ use crate::{
 	ClipboardData, DialogKind, DownloadState, Rect, WebAnswer, WebCall, WebCookie, WebEdit,
 	WebPageEvent, WebScript, WebViewEvent, WebWorld,
 	webdrive::{
-		ARGS, FRAME, MESSAGE, allow_rules, eval_body, fnv, host_allowed, host_of, tagged, unique_path,
+		ARGS, AllowedHosts, FRAME, MESSAGE, eval_body, fnv, host_of, tagged, unique_path, web_scratch,
 	},
 	webview::SCRIPT_WORLD,
 };
@@ -248,7 +248,7 @@ struct Drive {
 	/// The last download id given.
 	last_load:   u64,
 	/// The hosts navigations may go to.
-	allow:       Option<Vec<String>>,
+	allow:       Option<AllowedHosts>,
 	/// The content filter in force for them (a reference of ours).
 	filter:      Option<*mut c_void>,
 	/// Bumped by every [`WebCall::Allow`]: a filter compiled for an older
@@ -1361,21 +1361,15 @@ impl Inner {
 		hosts: Option<Vec<String>>,
 	) -> Option<Result<WebAnswer, String>> {
 		tracing::debug!(hosts = hosts.as_ref().map(Vec::len), "web navigation limits set");
-		let (generation, old) = {
+		let generation = {
 			let mut drive = self.drive.borrow_mut();
 			drive.allow_calls += 1;
-			drive.allow.clone_from(&hosts);
-			(
-				drive.allow_calls,
-				if hosts.is_none() {
-					drive.filter.take()
-				} else {
-					None
-				},
-			)
+			drive.allow_calls
 		};
 		let Some(hosts) = hosts else {
-			if let Some(old) = old {
+			let mut drive = self.drive.borrow_mut();
+			drive.allow = None;
+			if let Some(old) = drive.filter.take() {
 				// SAFETY: a filter this driver added, released once.
 				unsafe {
 					(self.api.webkit_user_content_manager_remove_filter)(self.manager, old);
@@ -1384,52 +1378,65 @@ impl Inner {
 			}
 			return Some(Ok(WebAnswer::Done));
 		};
-		let dir = std::env::temp_dir().join("stencil-web-rules");
-		if let Err(why) = std::fs::create_dir_all(&dir) {
-			return Some(Err(format!("allow: {why}")));
-		}
-		let rules = allow_rules(&hosts);
+		let (hosts, dir) = match AllowedHosts::new(hosts).and_then(|hosts| {
+			web_scratch()
+				.map(|dir| (hosts, dir))
+				.map_err(|e| format!("allow: {e}"))
+		}) {
+			Ok(prepared) => prepared,
+			Err(e) => return Some(Err(e)),
+		};
+		let rules = hosts.rules();
 		let id = glib::c_string(&format!("allow-{:016x}", fnv(&rules)));
-		let dir = glib::c_string(&dir.to_string_lossy());
+		let path = glib::c_string(&dir.path().to_string_lossy());
 		let this = Rc::downgrade(self);
+		let (api, glib) = (self.api, self.glib);
 		let (callback, data) = glib::ready(move |store, result| {
-			let Some(this) = this.upgrade() else {
-				return;
-			};
 			let mut error: *mut GError = std::ptr::null_mut();
-			// SAFETY: the call's store and result; the filter is ours.
+			// SAFETY: the call's store and result; the filter owns its mapped
+			// data.
 			let filter = unsafe {
-				(this.api.webkit_user_content_filter_store_save_finish)(store, result, &raw mut error)
+				(api.webkit_user_content_filter_store_save_finish)(store, result, &raw mut error)
 			};
 			// SAFETY: the store `allow` made, released once its call is done.
-			unsafe { this.glib.unref(store) };
-			let answer = if filter.is_null() {
-				// SAFETY: an error of ours (or null).
-				Err(format!("allow: {}", unsafe {
-					glib::take_error(this.glib, error, "the rules did not compile")
-				}))
-			} else {
+			unsafe { glib.unref(store) };
+			drop(dir);
+			let this = this.upgrade();
+			let current = this
+				.as_ref()
+				.filter(|this| this.drive.borrow().allow_calls == generation);
+			let answer = if let Some(this) = current
+				&& !filter.is_null()
+			{
 				let mut drive = this.drive.borrow_mut();
+				drive.allow = Some(hosts);
 				// SAFETY: a live manager; the filters are references of ours.
 				unsafe {
-					if drive.allow_calls == generation {
-						if let Some(old) = drive.filter.replace(filter) {
-							(this.api.webkit_user_content_manager_remove_filter)(this.manager, old);
-							(this.api.webkit_user_content_filter_unref)(old);
-						}
-						(this.api.webkit_user_content_manager_add_filter)(this.manager, filter);
-					} else {
-						(this.api.webkit_user_content_filter_unref)(filter);
+					if let Some(old) = drive.filter.replace(filter) {
+						(api.webkit_user_content_manager_remove_filter)(this.manager, old);
+						(api.webkit_user_content_filter_unref)(old);
 					}
+					(api.webkit_user_content_manager_add_filter)(this.manager, filter);
 				}
 				Ok(WebAnswer::Done)
+			} else if filter.is_null() {
+				// SAFETY: an error of ours (or null).
+				Err(format!("allow: {}", unsafe {
+					glib::take_error(glib, error, "the rules did not compile")
+				}))
+			} else {
+				// SAFETY: the compiled filter has not been installed.
+				unsafe { (api.webkit_user_content_filter_unref)(filter) };
+				Err(String::from("allow: superseded by a newer call"))
 			};
-			this.answer(call, answer);
+			if let Some(this) = this {
+				this.answer(call, answer);
+			}
 		});
 		// SAFETY: a fresh store at a directory of ours, and the rules as
 		// bytes (copied by GLib); WebKit calls `callback` once.
 		unsafe {
-			let store = (self.api.webkit_user_content_filter_store_new)(dir.as_ptr());
+			let store = (self.api.webkit_user_content_filter_store_new)(path.as_ptr());
 			let bytes = (self.glib.api.g_bytes_new)(rules.as_ptr().cast(), rules.len());
 			(self.api.webkit_user_content_filter_store_save)(
 				store,
@@ -1824,21 +1831,18 @@ impl Inner {
 				glib::text((api.webkit_uri_request_get_uri)(request))
 			}
 		};
-		let Some(uri) = uri else {
-			return 0;
-		};
-		let blocked = {
-			let drive = self.drive.borrow();
-			match (&drive.allow, host_of(&uri)) {
-				(Some(allow), Some(host)) => !host_allowed(&host, allow),
-				_ => false,
-			}
-		};
+		let blocked = self
+			.drive
+			.borrow()
+			.allow
+			.as_ref()
+			.is_some_and(|allow| !allow.permits(uri.as_deref().unwrap_or_default()));
 		if !blocked {
 			return 0;
 		}
 		// SAFETY: per the caller.
 		unsafe { (api.webkit_policy_decision_ignore)(decision) };
+		let uri = uri.unwrap_or_default();
 		tracing::debug!(host = ?host_of(&uri), "web navigation blocked");
 		self.page(WebPageEvent::Blocked(uri));
 		1

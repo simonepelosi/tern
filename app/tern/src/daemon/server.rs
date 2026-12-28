@@ -100,6 +100,8 @@ use super::{
 		Until,
 	},
 };
+#[cfg(unix)]
+use super::{demo::Demo, transport::Stream};
 use crate::{
 	browse::{self, Batch, Walk},
 	canvas,
@@ -136,6 +138,8 @@ mod carly;
 mod cast;
 mod cc;
 mod client;
+#[cfg(unix)]
+mod demo;
 mod every;
 mod fork;
 #[cfg(unix)]
@@ -287,10 +291,6 @@ enum Note {
 		id:     u64,
 	},
 	/// A client's git session has events ready.
-	#[cfg_attr(
-		not(hosts),
-		expect(dead_code, reason = "nothing sends it in a build that hosts none")
-	)]
 	Git {
 		/// The client.
 		client: u64,
@@ -463,6 +463,13 @@ struct Waiter {
 
 /// The daemon's state.
 struct Daemon {
+	/// The machine whose programs its panes run, when this is the demo
+	/// computer's daemon.
+	#[cfg(unix)]
+	demo:         Option<Arc<tern_demo::Machine>>,
+	/// The sessions of the demo computer's blocks.
+	#[cfg(unix)]
+	demo_blocks:  demo::Blocks,
 	/// Panes by id.
 	panes:        BTreeMap<u64, Pane>,
 	/// Panes windows closed while their programs ran, oldest first, for a
@@ -709,6 +716,32 @@ enum Host<'a> {
 		#[cfg_attr(windows, expect(dead_code, reason = "only a Unix daemon is handed over"))]
 		Option<&'a Path>,
 	),
+	/// As the demo computer's, inside Tern: on no socket, its panes'
+	/// programs the machine's own.
+	#[cfg(unix)]
+	Demo(&'a Demo),
+}
+
+/// Where a daemon's connections come from.
+enum Incoming {
+	/// Its socket.
+	Socket(Listener),
+	/// This process hands them over.
+	#[cfg(unix)]
+	Handed(Receiver<Stream>),
+}
+
+/// Serves `demo` until no window shows it, its state in `dir`.
+///
+/// # Errors
+/// When its home cannot be entered or the loop cannot start.
+#[cfg(unix)]
+pub(super) fn serve_demo(dir: &Path, demo: &Demo) -> io::Result<()> {
+	let home = Arc::new(stencil_login::home::Home::at(demo.machine.home())?);
+	stencil_login::home::enter(&home);
+	stencil_git::builtin::set_home(demo.machine.home());
+	// Names the state file and the panes' control directory; nothing binds it.
+	serve_with(&dir.join("daemon"), Host::Demo(demo)).map(drop)
 }
 
 /// Whether this daemon has macOS ask for Local Network access as it starts:
@@ -734,19 +767,26 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 		Host::Process(None) => successor::receive(socket),
 		_ => None,
 	};
+	let bind = || -> io::Result<Option<(Claim, Incoming)>> {
+		#[cfg(unix)]
+		if let Host::Demo(demo) = host {
+			return Ok(Some((Claim::private(), Incoming::Handed(demo.windows.clone()))));
+		}
+		Ok(transport::bind(socket)?.map(|(claim, listener)| (claim, Incoming::Socket(listener))))
+	};
 	let (claimed, handoff) = match taken {
 		#[cfg(unix)]
 		Some(taken) => match transport::adopt(socket, taken.lock, taken.listener) {
-			Ok(claimed) => (Some(claimed), Some(taken)),
+			Ok((claim, listener)) => (Some((claim, Incoming::Socket(listener))), Some(taken)),
 			Err(error) => {
 				tracing::error!(error = %error, "cannot take over the daemon's socket");
 				handoff::release(&taken);
-				(transport::bind(socket)?, None)
+				(bind()?, None)
 			},
 		},
-		none => (transport::bind(socket)?, none),
+		none => (bind()?, none),
 	};
-	let Some((claim, listener)) = claimed else {
+	let Some((claim, incoming)) = claimed else {
 		return Ok(None);
 	};
 	tracing::info!(path = %socket.display(), handed = handoff.is_some(), "daemon started");
@@ -780,7 +820,10 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 		let _ = stencil_platform::repair_login_agent(&crate::daemon::LOGIN);
 	}
 	#[cfg(unix)]
-	let held = process.then(|| transport::descriptors(&claim, &listener));
+	let held = match &incoming {
+		Incoming::Socket(listener) if process => transport::descriptors(&claim, listener),
+		_ => None,
+	};
 	let (wakeup, notes) = channel()?;
 	if process {
 		#[cfg(unix)]
@@ -796,6 +839,10 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 			.expect("cannot start daemon blob cache pruning");
 	}
 	let mut daemon = Daemon::new(socket, Store::new(state::path(socket)), notes);
+	#[cfg(unix)]
+	if let Host::Demo(demo) = host {
+		daemon.demo = Some(Arc::clone(&demo.machine));
+	}
 	// Its machine has a user, who is told there while they are at it.
 	#[cfg(hosts)]
 	daemon.push.idle_from(stencil_platform::user_idle);
@@ -840,7 +887,7 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 	if process {
 		daemon.tray = tray::Tray::of(socket, settings.tray_icon, &daemon.notes);
 	}
-	accept(listener, Arc::clone(&daemon.notes))?;
+	accept(incoming, Arc::clone(&daemon.notes))?;
 	let mut gc_ok = true;
 	match handoff {
 		#[cfg(unix)]
@@ -912,8 +959,38 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 }
 
 /// Starts the accept task: each window gets a connection task.
-fn accept(listener: Listener, notes: Arc<Notes>) -> io::Result<()> {
-	let mut listener = listener.into_async()?;
+fn accept(incoming: Incoming, notes: Arc<Notes>) -> io::Result<()> {
+	let mut listener = match incoming {
+		Incoming::Socket(listener) => listener.into_async()?,
+		#[cfg(unix)]
+		Incoming::Handed(windows) => {
+			stencil_os::io(stencil_thread::Qos::User).spawn(async move {
+				for id in 1u64.. {
+					let Ok(stream) = windows.recv_async().await else {
+						break;
+					};
+					let stream = stream
+						.set_nonblocking(true)
+						.and_then(|()| tokio::net::UnixStream::from_std(stream));
+					match stream {
+						Ok(stream) => {
+							tokio::spawn(connection(
+								id,
+								stream,
+								None,
+								Arc::clone(&notes),
+								Budget::default(),
+							));
+						},
+						Err(error) => {
+							tracing::warn!(error = %error, "cannot take a handed connection");
+						},
+					}
+				}
+			});
+			return Ok(());
+		},
+	};
 	stencil_os::io(stencil_thread::Qos::User).spawn(async move {
 		for id in 1u64.. {
 			let stream = match listener.accept().await {
@@ -1071,6 +1148,14 @@ fn decode_request(id: u64, payload: Vec<u8>, is_json: bool) -> Result<Note, Deco
 }
 
 impl Daemon {
+	/// Whether this is the demo computer's daemon, which only unix serves.
+	const fn is_demo(&self) -> bool {
+		cfg_select! {
+			unix => self.demo.is_some(),
+			_ => false,
+		}
+	}
+
 	/// A daemon without panes or clients, listening on `socket`, saving to
 	/// `store`; Files tree engines (and on Windows panes) report through
 	/// `notes`.
@@ -1089,6 +1174,10 @@ impl Daemon {
 		#[cfg(hosts)]
 		let push = push::Pushes::new(store.push_grants(), &notes);
 		Self {
+			#[cfg(unix)]
+			demo: None,
+			#[cfg(unix)]
+			demo_blocks: demo::Blocks::default(),
 			panes: BTreeMap::new(),
 			closed: VecDeque::new(),
 			retired: HashMap::new(),
@@ -1096,19 +1185,19 @@ impl Daemon {
 			clients: HashMap::new(),
 			waits: Vec::new(),
 			windows: Windows {
-				layouts:    BTreeMap::new(),
-				revisions:  HashMap::new(),
-				revision:   0,
-				dropped:    stencil_hash::HashSet::default(),
-				next_block: 1,
+				layouts:     BTreeMap::new(),
+				revisions:   HashMap::new(),
+				revision:    0,
+				dropped:     stencil_hash::HashSet::default(),
+				next_block:  1,
 				focused:     None,
 				sizing:      HashMap::new(),
 				pane_sizing: HashMap::new(),
 				unseen:      stencil_hash::HashMap::default(),
-				checkouts:  stencil_hash::HashMap::default(),
-				every:      0,
-				order:      Vec::new(),
-				showing:    stencil_hash::HashMap::default(),
+				checkouts:   stencil_hash::HashMap::default(),
+				every:       0,
+				order:       Vec::new(),
+				showing:     stencil_hash::HashMap::default(),
 			},
 			defaults: ScreenDefaults {
 				looks:     Looks { surfaces: surfaces_of(&Settings::default()), ..Looks::default() },
@@ -2372,6 +2461,8 @@ impl Daemon {
 					// Its kernels park, or end with a window closed for good.
 					#[cfg(hosts)]
 					self.notebooks_gone(id, client.key.closed);
+					#[cfg(unix)]
+					self.demo_gone(id);
 					// Its databases park, or close with a window closed for
 					// good.
 					self.sqlites_gone(id, client.key.closed);
@@ -3084,6 +3175,11 @@ impl Daemon {
 				} else {
 					self.send(from, &Reply::Error { id, error: String::from(NO_PANE) });
 				}
+			},
+			// The demo computer has parts of its own for these.
+			#[cfg(unix)]
+			request @ (Request::Procs { .. } | Request::Notebook { .. }) if self.is_demo() => {
+				self.demo_request(from, request);
 			},
 			Request::Fs { id, request } => self.fs_request(from, id, request),
 			Request::Git { id, json } => self.git_request(from, id, &json),
@@ -4432,6 +4528,35 @@ impl Daemon {
 		}
 		env.extend_from_slice(extra_env);
 		self.filter_spawn(&mut program, &mut args, &mut cwd, &mut env);
+		#[cfg(unix)]
+		if let Some(machine) = &self.demo {
+			let (notes, pane) = (self.notes.clone(), spawn.pane);
+			let mut term = super::demo::spawn(
+				machine,
+				super::demo::Start {
+					program: &spawn.program,
+					args:    &spawn.args,
+					cwd:     &cwd,
+					env:     &env,
+					size:    tern_demo::Size { cols: spawn.cols, rows: spawn.rows },
+					config:  profile::daemon_config(
+						self
+							.terminal_theme(spawn.pane, window)
+							.or(spawn.theme.as_deref())
+							.copied()
+							.unwrap_or(self.defaults.looks.theme),
+						self.defaults.looks.scrollback,
+						self.lenses_for(spawn.pane),
+					),
+				},
+				stencil_thread::Wake::new(move || {
+					let _ = notes.send(Note::Pane(pane));
+				}),
+			)
+			.map_err(|error| error.to_string())?;
+			self.dress(term.screen_mut());
+			return Ok(Spawned { term, program, args, cwd });
+		}
 		// The pane keeps `args` as written: a restore reads them back.
 		let run = state::own_acp(&program, &args);
 		#[cfg(desktop)]

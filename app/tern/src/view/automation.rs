@@ -1679,6 +1679,10 @@ fn page_report(app: &mut Tern, block: u64, node: NodeId, event: &WebPageEvent) {
 	let Some(at) = app.automation.blocks.iter().position(|d| d.block == block) else {
 		return;
 	};
+	#[cfg(target_os = "macos")]
+	if matches!(event, WebPageEvent::Committed(_)) {
+		super::thumbs::page_committed(app, block, node);
+	}
 	let mut json = webcall::page_json(event);
 	let driven = &mut app.automation.blocks[at];
 	let answer = match event {

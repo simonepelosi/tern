@@ -621,7 +621,11 @@ impl HostIds {
 	/// ([`Client::swaps_layouts`]; refused when another client's came in first,
 	/// which the window makes its edit again over as it takes it), else whole.
 	pub(super) fn publish(&mut self, client: &Client, json: String, force_view: bool) -> bool {
-		let baseline = if force_view { &self.persisted } else { &self.published };
+		let baseline = if force_view {
+			&self.persisted
+		} else {
+			&self.published
+		};
 		if json == *baseline {
 			return false;
 		}
@@ -1316,7 +1320,8 @@ impl Session {
 	}
 
 	/// Creates a session on host `host` named `name` (`None`: a random name)
-	/// and optionally opens its first tab in `cwd` (default: start dir / remote home).
+	/// and optionally opens its first tab in `cwd` (default: start dir / remote
+	/// home).
 	pub(super) fn new_space_on_host_in(
 		&mut self,
 		host: HostId,
@@ -1332,6 +1337,7 @@ impl Session {
 		self.spaces.push(Space {
 			id,
 			name,
+			shared_tab: None,
 			key: super::webdata::space_key(),
 			locked: false,
 			protected: Vec::new(),
@@ -1349,6 +1355,7 @@ impl Session {
 				}
 			});
 			self.open_tab(id, cwd);
+			self.share_first_tab_name(id);
 		}
 		id
 	}
@@ -1386,17 +1393,19 @@ impl Session {
 				self.random_name()
 			};
 			self.spaces.push(Space {
-				id:        space,
+				id: space,
 				name,
-				key:       super::webdata::space_key(),
-				locked:    false,
+				shared_tab: None,
+				key: super::webdata::space_key(),
+				locked: false,
 				protected: Vec::new(),
-				folded:    false,
-				note:      None,
-				park:      Park::default(),
+				folded: false,
+				note: None,
+				park: Park::default(),
 			});
 			self.space = space;
 			self.open_tab(space, self.local_home());
+			self.share_first_tab_name(space);
 		}
 		if current {
 			let local = self
@@ -1536,6 +1545,17 @@ impl Session {
 	/// When the address does not parse, or every host slot is taken.
 	pub fn add_shared_host(&mut self, offered: &Offered) -> Result<HostId, String> {
 		self.add_named(&offered.address, Some(offered.name.clone()))
+	}
+
+	/// Shows the demo computer ([`HostSpec::demo`]), adding it the first
+	/// time.
+	///
+	/// # Errors
+	/// When every host slot is taken.
+	#[cfg(unix)]
+	pub fn open_demo(&mut self) -> Result<HostId, String> {
+		let name = stencil_i18n::tr!("cli.session_hosts.demo_computer").into_owned();
+		self.add_named(&HostSpec::demo().to_string(), Some(name))
 	}
 
 	/// [`Self::add_host`], called `name` unless the hosts file names it.

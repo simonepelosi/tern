@@ -30,7 +30,7 @@ use stencil_kit::{
 };
 use stencil_lsp::{
 	ServerStatus,
-	position::text_edits_to_changeset,
+	position::{lsp_range_to_byte, text_edits_to_changeset},
 	registry::{ServerPreference, language_id_for_path, language_id_for_text, preferred_server},
 	types::{
 		CodeActionOrCommand, CompletionContext, CompletionItem, CompletionList,
@@ -70,8 +70,14 @@ enum Pending {
 	SignatureHelp { block: u64, doc: u64 },
 	/// Jump to definition / type definition / implementation.
 	Goto(Navigation),
-	/// Find references list.
-	References { block: u64, doc: u64, host: HostId },
+	/// Find references list. An automatic fallback carries the definition
+	/// query's text version and byte offset.
+	References {
+		block:           u64,
+		doc:             u64,
+		host:            HostId,
+		definition_site: Option<(u64, usize)>,
+	},
 	/// Code actions quick-fix popup.
 	CodeActions { block: u64, host: HostId },
 	/// `prepareRename` before opening the inline rename input.
@@ -103,13 +109,32 @@ struct Navigation {
 }
 
 impl Navigation {
+	fn is_self_definition(&self, doc: &Doc, loc: &Location) -> bool {
+		if self.method != "definition" || self.beside {
+			return false;
+		}
+		let Some(text) = &doc.text else { return false };
+		let text = text.borrow();
+		// The host's path is also the one given to the server, even if the
+		// window opened the file by a different path (e.g. remote `~`).
+		if !uri_to_path(&loc.uri).is_ok_and(|path| path == Path::new(&text.meta.path)) {
+			return false;
+		}
+		// A plain `Location` may span the whole item, recursive uses included:
+		// only the name the range starts with is the definition. A name can hold
+		// more than an identifier does (`--a-b`, `$x`).
+		let range = lsp_range_to_byte(&text.text, loc.range);
+		let into_name: usize = text
+			.text
+			.chars_before(self.byte)
+			.take_while(|&c| c.is_alphanumeric() || matches!(c, '_' | '-' | '$' | '@' | '#' | '\''))
+			.map(char::len_utf8)
+			.sum();
+		range.contains(&self.byte) && self.byte - into_name <= range.start
+	}
+
 	fn current(&self, app: &Tern) -> bool {
-		current_source(app, self.block, self.doc)
-			&& app
-				.files
-				.doc(self.doc)
-				.and_then(|d| d.text.as_ref())
-				.is_some_and(|t| t.borrow().version == self.version)
+		current_source(app, self.block, self.doc) && current_text_version(app, self.doc, self.version)
 	}
 }
 
@@ -559,10 +584,16 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 	let Some(pending) = app.files.lsp.pending.remove(&ticket) else {
 		return false;
 	};
-	if let Pending::Goto(nav) = &pending
-		&& !nav.current(app)
-	{
-		return false;
+	match &pending {
+		Pending::Goto(nav) if !nav.current(app) => return false,
+		Pending::References { block, doc, definition_site: Some((version, byte)), .. }
+			if !current_source(app, *block, *doc)
+				|| !current_text_version(app, *doc, *version)
+				|| !caret_rests_at(app, *block, *byte) =>
+		{
+			return false;
+		},
+		_ => {},
 	}
 	if !ok {
 		let msg = serde_json::from_str::<String>(&payload_json).unwrap_or(payload_json);
@@ -652,32 +683,46 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 			}
 			close_signature(app);
 		},
-		Pending::Goto(Navigation { block, doc, beside, fallback, .. }) => {
-			let host = app
-				.files
-				.doc(doc)
-				.expect("current navigation document")
-				.file
-				.host;
+		Pending::Goto(nav) => {
+			let Navigation { block, doc, byte, version, beside, .. } = nav;
+			let source = app.files.doc(doc).expect("current navigation document");
+			let host = source.file.host;
 			if let Ok(locs) = serde_json::from_str::<Vec<Location>>(&payload_json) {
-				if locs.is_empty() {
-					missing_target(app, block, doc, fallback, tr!("files_carly.editor.no_definition"));
-				} else if locs.len() == 1 {
-					jump_to_location(app, block, host, &locs[0], beside);
-				} else {
-					show_references(
+				match locs.as_slice() {
+					[] => missing_target(
+						app,
+						block,
+						doc,
+						nav.fallback,
+						tr!("files_carly.editor.no_definition"),
+					),
+					[loc] => {
+						if nav.is_self_definition(source, loc)
+							&& app
+								.files
+								.lsp
+								.capabilities(doc)
+								.is_some_and(|caps| caps.references)
+							&& app.files.client.lsp_synced(doc)
+							&& find_references(app, block, doc, host, byte, Some(version))
+						{
+							return true;
+						}
+						jump_to_location(app, block, host, loc, beside);
+					},
+					_ => show_references(
 						app,
 						block,
 						host,
 						locs,
 						&stencil_i18n::tr!("files_carly.editor.definitions"),
 						beside,
-					);
+					),
 				}
 				return true;
 			}
 		},
-		Pending::References { block, doc, host } => {
+		Pending::References { block, doc, host, .. } => {
 			if !current_source(app, block, doc) {
 				return false;
 			}
@@ -1095,6 +1140,24 @@ fn current_source(app: &Tern, block: u64, doc: u64) -> bool {
 	focused(app) == Some(block) && app.files.doc_of_block(block).is_some_and(|d| d.id == doc)
 }
 
+fn current_text_version(app: &Tern, doc: u64, version: u64) -> bool {
+	app.files
+		.doc(doc)
+		.and_then(|d| d.text.as_ref())
+		.is_some_and(|t| t.borrow().version == version)
+}
+
+/// Whether `block`'s caret is still at `byte` and nothing else (its find bar,
+/// a dialog) took the keyboard. A touch client reads with nothing focused.
+fn caret_rests_at(app: &Tern, block: u64, byte: usize) -> bool {
+	views::code_handle(app, block).is_some_and(|code| {
+		app.ui.focused().is_none_or(|node| node == code.root())
+			&& code
+				.view(&app.ui)
+				.is_some_and(|view| view.primary_head() == byte)
+	})
+}
+
 /// A dotted expression can also be a filename. Only follow the latter if the
 /// host confirms it exists; `open` alone would create an empty `value.member`
 /// buffer.
@@ -1160,13 +1223,30 @@ fn navigate(
 		beside,
 		fallback,
 	};
-	app.files
-		.lsp
-		.pending
-		.retain(|_, req| !matches!(req, Pending::Goto(_)));
+	drop_lookups(app);
 	app.files.lsp.navigation = Some(nav);
 	sync_queries(app);
 	true
+}
+
+/// Forgets every definition and references query under way: a late answer to
+/// one would replace what the newest gesture shows.
+fn drop_lookups(app: &mut Tern) {
+	app.files.lsp.navigation = None;
+	app.files
+		.lsp
+		.pending
+		.retain(|_, req| !matches!(req, Pending::Goto(_) | Pending::References { .. }));
+}
+
+/// Whether the uses of a definition were asked for and not answered yet.
+#[cfg(test)]
+pub(super) fn awaits_uses(app: &Tern) -> bool {
+	app.files
+		.lsp
+		.pending
+		.values()
+		.any(|req| matches!(req, Pending::References { definition_site: Some(_), .. }))
 }
 
 fn request_references(app: &mut Tern) {
@@ -1176,13 +1256,30 @@ fn request_references(app: &mut Tern) {
 	let Some((block, doc, host, byte)) = focused_code_context(app) else {
 		return;
 	};
-	let params = json!({ "byte": byte, "includeDeclaration": true }).to_string();
-	if let Some(ticket) = app.files.client.lsp_request(doc, "references", params) {
-		app.files
-			.lsp
-			.pending
-			.insert(ticket, Pending::References { block, doc, host });
-	}
+	drop_lookups(app);
+	find_references(app, block, doc, host, byte, None);
+}
+
+fn find_references(
+	app: &mut Tern,
+	block: u64,
+	doc: u64,
+	host: HostId,
+	byte: usize,
+	definition_version: Option<u64>,
+) -> bool {
+	let params =
+		json!({ "byte": byte, "includeDeclaration": definition_version.is_none() }).to_string();
+	let Some(ticket) = app.files.client.lsp_request(doc, "references", params) else {
+		return false;
+	};
+	app.files.lsp.pending.insert(ticket, Pending::References {
+		block,
+		doc,
+		host,
+		definition_site: definition_version.map(|version| (version, byte)),
+	});
+	true
 }
 
 fn request_code_actions(app: &mut Tern) {
@@ -2031,7 +2128,7 @@ fn accept_completion(app: &mut Tern) {
 	let Some(text) = d.text.clone() else { return };
 	let mut doc = text.borrow_mut();
 	let bytes = |r| {
-		let range = stencil_lsp::position::lsp_range_to_byte(&doc.text, r);
+		let range = lsp_range_to_byte(&doc.text, r);
 		(stencil_lsp::position::byte_range_to_lsp(&doc.text, range.clone()) == r).then_some(range)
 	};
 	let (range, body) = if let Some(edit) = item.text_edit {

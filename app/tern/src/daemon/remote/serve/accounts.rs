@@ -21,7 +21,7 @@ use stencil_os::strict;
 use stencil_os::user::Account;
 use stencil_sshkey::AuthorizedKey;
 
-use super::{Mode, Refusal, Server};
+use super::{Mode, Refusal, Server, connection::Authed};
 use crate::daemon::remote::access::Forward;
 #[cfg(unix)]
 use crate::daemon::remote::access::{self, Pam};
@@ -54,14 +54,18 @@ impl Server {
 		}
 	}
 
-	/// Where the service connects for this connection's login, as the
-	/// policy says (system mode's file read afresh, as for the login; one
-	/// that cannot be read forwards nothing).
+	/// Where the service connects for the login `authed`: nowhere when its
+	/// key's `authorized_keys` entry forbids it, else as the policy says
+	/// (system mode's file read afresh, as for the login; one that cannot be
+	/// read forwards nothing).
 	#[cfg_attr(
 		not(unix),
 		expect(clippy::missing_const_for_fn, reason = "only Unix reads the access policy")
 	)]
-	pub(super) fn forward(&self) -> Forward {
+	pub(super) fn forward(&self, authed: &Authed) -> Forward {
+		if !authed.port_forwarding {
+			return Forward::Off;
+		}
 		match &self.mode {
 			Mode::User { forward, .. } => *forward,
 			#[cfg(unix)]

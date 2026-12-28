@@ -42,8 +42,9 @@ pub const PRODUCT_TOKENS: Sheet = sheet!("../styles/product.css");
 /// items, the Review row) in the pen's ink.
 pub const PRODUCT_SKINS: Sheet = sheet!("../styles/product-skins.css");
 
-/// Geist Glass.
-pub const GEIST: ThemePack = ThemePack {
+/// Geist Glass. A `static`, not a `const`: every crate naming a `const` pack
+/// compiles its own copy of the fonts into the binary.
+pub static GEIST: ThemePack = ThemePack {
 	tokens:    &[FONTS, THEME],
 	skins:     &[SHELL, SIDEBAR, DOC, PALETTE, MOTION],
 	fonts:     &FACES,
@@ -65,14 +66,14 @@ pub const GEIST: ThemePack = ThemePack {
 
 /// The apps' product overlay, installed after [`GEIST`]: [`PRODUCT_TOKENS`]
 /// and [`PRODUCT_SKINS`], no fonts of its own.
-pub const PRODUCT: ThemePack =
+pub static PRODUCT: ThemePack =
 	ThemePack { tokens: &[PRODUCT_TOKENS], skins: &[PRODUCT_SKINS], ..ThemePack::EMPTY };
 
 /// The faces of the `@font-face` families.
 const FACES: [FontFace; 5] = [
 	FontFace {
 		family: "Geist",
-		data:   include_bytes!("../fonts/GeistVariable.ttf"),
+		data:   &stencil_fonts_geist::GEIST,
 		weight: (100.0, 900.0),
 		italic: false,
 	},
@@ -84,7 +85,7 @@ const FACES: [FontFace; 5] = [
 	},
 	FontFace {
 		family: "Ioskeley Mono Term",
-		data:   include_bytes!("../fonts/IoskeleyMonoTerm-Regular.ttf"),
+		data:   &stencil_fonts_geist::IOSKELEY_MONO,
 		weight: (400.0, 400.0),
 		italic: false,
 	},

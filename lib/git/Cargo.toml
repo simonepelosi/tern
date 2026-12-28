@@ -35,14 +35,16 @@ tracing.workspace = true
 web-time.workspace = true
 xutf.workspace = true
 
-# The in-process engine (`stencil_git::IN_PROCESS`): a browser tab and iOS
-# run git on an attached host instead.
 [build-dependencies]
 stencil-cfg.workspace = true
 
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
-stencil-os.workspace = true
+# The engine; without programs (iOS, Android) it runs on `builtin`.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+gix.workspace = true
 stencil-files.workspace = true
+stencil-os.workspace = true
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 sha2.workspace = true
 # `console::windowless`: git starts without a console window on Windows.
 ureq.workspace = true

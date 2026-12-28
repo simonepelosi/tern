@@ -16,7 +16,7 @@ use super::{
 use crate::{
 	filetree::{self, RootKey},
 	session::hosts,
-	settings::{FileTreeSettings, FilesSort},
+	settings::{FileTreeSettings, FilesLayout, FilesSort},
 	view::{commands::Command, menus},
 };
 
@@ -450,8 +450,11 @@ fn general(app: &Tern) -> Vec<MenuItem> {
 		super::open_folder,
 	));
 	let view = vec![
-		MenuItem::submenu(stencil_i18n::tr!("files_carly.files_menu.sort_by"), sort_rows(s))
-			.lead(Icon::ListOrdered),
+		MenuItem::submenu(
+			stencil_i18n::tr!("files_carly.files_menu.sort_by"),
+			sort_rows(app.session.window_chrome().files),
+		)
+		.lead(Icon::ListOrdered),
 		row(
 			&stencil_i18n::tr!("files_carly.files_menu.show_hidden_files"),
 			Icon::EyeOff,
@@ -516,23 +519,27 @@ fn general(app: &Tern) -> Vec<MenuItem> {
 
 /// Sort By: the keys, then the direction (none for a manual order). Picking
 /// a date shows the newest first, a name A first.
-fn sort_rows(s: &FileTreeSettings) -> Vec<MenuItem> {
+fn sort_rows(shown: FilesLayout) -> Vec<MenuItem> {
 	let key = |label: std::borrow::Cow<'static, str>, icon: Icon, sort: FilesSort| {
 		row(&label, icon, "", move |app| {
-			toggle(app, |s| {
-				if s.sort != sort {
-					s.sort = sort;
-					s.descending = matches!(sort, FilesSort::Modified | FilesSort::Created);
+			app.change_chrome(|c| {
+				if c.files.sort != sort {
+					c.files.sort = sort;
+					c.files.descending = matches!(sort, FilesSort::Modified | FilesSort::Created);
 				}
 			});
+			app.render();
 		})
-		.checked(s.sort == sort)
+		.checked(shown.sort == sort)
 	};
-	let manual = s.sort == FilesSort::Manual;
+	let manual = shown.sort == FilesSort::Manual;
 	let direction = |label: std::borrow::Cow<'static, str>, icon: Icon, descending: bool| {
-		row(&label, icon, "", move |app| toggle(app, |s| s.descending = descending))
-			.checked(!manual && s.descending == descending)
-			.disabled(manual)
+		row(&label, icon, "", move |app| {
+			app.change_chrome(|c| c.files.descending = descending);
+			app.render();
+		})
+		.checked(!manual && shown.descending == descending)
+		.disabled(manual)
 	};
 	vec![
 		key(stencil_i18n::tr!("files_carly.files_menu.sort_name"), Icon::Type, FilesSort::Name),

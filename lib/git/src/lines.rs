@@ -546,7 +546,7 @@ mod tests {
 		temp.write("gone", "bye\n");
 		temp.commit("base");
 		temp.write("a", numbered(&[(2, "two"), (18, "eighteen")]));
-		std::fs::remove_file(temp.repo().abs("gone")).unwrap();
+		std::fs::remove_file(temp.dir.join("gone")).unwrap();
 		let paths = [String::from("a"), String::from("gone"), String::from("clean")];
 		let files = unstaged_hunks(&temp.repo(), &paths).unwrap();
 		assert_eq!(files.len(), 2, "clean paths are left out");

@@ -72,6 +72,7 @@ libc.workspace = true
 luau-jit = ["mlua/luau-jit"]
 
 [dev-dependencies]
+stencil-checkout.workspace = true
 tempfile.workspace = true
 
 # The bounded-read tests make FIFOs.

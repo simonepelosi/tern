@@ -1,0 +1,22 @@
+# Bold, italic and bold italic text turned off one by one (the switches beside Settings ›
+# Appearance › Text's style fonts): each then draws as regular text, keeping its color, while the
+# others stay. Then the styles back on without synthetic italics: the built-in font has no italic,
+# so italic text stands upright. Last the settings themselves, Bold and Synthetic italics off.
+ready
+run "printf 'regular \\033[1mbold\\033[0m \\033[3mitalic\\033[0m \\033[1;3mbold italic\\033[0m \\033[1;34mDocuments\\033[0m\\n'"
+font-style bold off
+shot font-styles-bold-off
+font-style italic off
+font-style bold-italic off
+shot font-styles-all-off
+font-style bold on
+font-style italic on
+font-style bold-italic on
+font-synthesis off
+shot font-styles-upright
+font-style bold off
+prefs appearance
+wait 300
+a11y scroll-into-view "[role=switch][aria-label='Synthetic italics']"
+wait 400
+shot font-styles-settings

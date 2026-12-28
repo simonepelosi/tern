@@ -1,7 +1,7 @@
 //! Card metadata read from a card's text: tags, a due date and the inline
 //! spans (text, code, links) left to show.
 
-use std::fmt::Write as _;
+use std::{collections::HashMap, fmt::Write as _};
 
 use crate::Date;
 
@@ -40,20 +40,16 @@ impl Meta {
 			return text.to_string();
 		}
 		let mut out = String::with_capacity(text.len());
+		let mut scan = Scan::default();
 		let mut i = 0;
 		while i < text.len() {
-			let inline = match text.as_bytes()[i] {
-				b'`' => code(text, i),
-				b'[' => link(text, i),
-				_ => None,
-			};
-			if let Some((_, end)) = inline {
+			if let Some((_, end)) = scan.inline(text, i) {
 				out.push_str(&text[i..end]);
 				i = end;
 				continue;
 			}
 			if text.as_bytes()[i] == b'`' {
-				let len = text[i..].bytes().take_while(|&b| b == b'`').count();
+				let len = ticks(&text[i..]);
 				out.push_str(&text[i..i + len]);
 				i += len;
 				continue;
@@ -100,23 +96,24 @@ impl Meta {
 pub fn parse(text: &str) -> Meta {
 	let mut meta = Meta::default();
 	let bytes = text.as_bytes();
+	let mut scan = Scan::default();
 	let mut plain = 0;
 	let mut i = 0;
 	while i < bytes.len() {
-		let found = match bytes[i] {
-			b'`' => code(text, i),
-			b'[' => link(text, i),
-			_ => None,
-		};
-		if let Some((span, end)) = found {
+		if let Some((inline, end)) = scan.inline(text, i) {
 			words(text, plain, i, &mut meta);
-			meta.spans.push(span);
+			meta.spans.push(match inline {
+				Inline::Code(code) => Span::Code(code.to_owned()),
+				Inline::Link { label, url } => {
+					Span::Link { text: unemphasize(label), url: url.to_owned() }
+				},
+			});
 			i = end;
 			plain = end;
 		} else if bytes[i] == b'`' {
 			// An unmatched run is literal as a whole: a shorter run inside it
 			// opens nothing either.
-			i += bytes[i..].iter().take_while(|&&b| b == b'`').count();
+			i += ticks(&text[i..]);
 		} else {
 			i += 1;
 		}
@@ -126,42 +123,83 @@ pub fn parse(text: &str) -> Meta {
 	meta
 }
 
-/// The code span opening at `start` and the byte after it.
-fn code(text: &str, start: usize) -> Option<(Span, usize)> {
-	let run = text[start..].bytes().take_while(|&b| b == b'`').count();
-	let from = start + run;
-	let mut i = from;
-	while let Some(found) = text[i..].find('`') {
-		let at = i + found;
-		let len = text[at..].bytes().take_while(|&b| b == b'`').count();
-		if len == run {
-			let mut code = &text[from..at];
-			if code.len() > 1
-				&& code.starts_with(' ')
-				&& code.ends_with(' ')
-				&& !code.trim().is_empty()
-			{
-				code = &code[1..code.len() - 1];
-			}
-			return Some((Span::Code(code.to_string()), at + len));
-		}
-		i = at + len;
-	}
-	None
+/// Inline text borrowed until the caller decides whether to render it.
+enum Inline<'a> {
+	Code(&'a str),
+	Link { label: &'a str, url: &'a str },
 }
 
-/// The link `[text](url)` opening at `start` and the byte after it.
-fn link(text: &str, start: usize) -> Option<(Span, usize)> {
-	let close = start + 1 + text[start + 1..].find(']')?;
-	let label = &text[start + 1..close];
-	let rest = text[close + 1..].strip_prefix('(')?;
-	let end = rest.find(')')?;
-	let url = rest[..end].split_whitespace().next()?;
-	if label.contains('[') {
-		return None;
+/// The length of the backtick run starting `text`.
+fn ticks(text: &str) -> usize {
+	text.bytes().take_while(|&b| b == b'`').count()
+}
+
+/// Lookahead shared by successive inline candidates in one left-to-right scan.
+#[derive(Default)]
+struct Scan {
+	/// Last position per distinct run width, not per byte of the widest run.
+	last:      HashMap<usize, usize>,
+	/// A code span search reached the end of the text.
+	exhausted: bool,
+	/// A link destination search found no more closing parentheses.
+	no_close:  bool,
+}
+
+impl Scan {
+	/// The inline opening at `start` and the byte after it.
+	fn inline<'a>(&mut self, text: &'a str, start: usize) -> Option<(Inline<'a>, usize)> {
+		match text.as_bytes()[start] {
+			b'`' => self.code(text, start),
+			b'[' if !self.no_close => self.link(text, start),
+			_ => None,
+		}
 	}
-	let span = Span::Link { text: unemphasize(label), url: url.to_string() };
-	Some((span, close + 2 + end + 1))
+
+	fn code<'a>(&mut self, text: &'a str, start: usize) -> Option<(Inline<'a>, usize)> {
+		let run = ticks(&text[start..]);
+		// Successful searches consume everything they scan. After the first
+		// failure, only search when another run of this width is known to exist.
+		if self.exhausted && self.last.get(&run).is_none_or(|&at| at <= start) {
+			return None;
+		}
+		let from = start + run;
+		let mut i = from;
+		while let Some(found) = text[i..].find('`') {
+			let at = i + found;
+			let len = ticks(&text[at..]);
+			if len == run {
+				let mut code = &text[from..at];
+				if code.len() > 1
+					&& code.starts_with(' ')
+					&& code.ends_with(' ')
+					&& !code.trim().is_empty()
+				{
+					code = &code[1..code.len() - 1];
+				}
+				return Some((Inline::Code(code), at + len));
+			}
+			if !self.exhausted {
+				self.last.insert(len, at);
+			}
+			i = at + len;
+		}
+		self.exhausted = true;
+		None
+	}
+
+	fn link<'a>(&mut self, text: &'a str, start: usize) -> Option<(Inline<'a>, usize)> {
+		// Labels can't nest. Stop at the next opener instead of searching
+		// the same suffix for a closing bracket from both.
+		let close = start + 1 + text[start + 1..].find(['[', ']'])?;
+		let rest = text[close..].strip_prefix("](")?;
+		let Some(end) = rest.find(')') else {
+			self.no_close = true;
+			return None;
+		};
+		let url = rest[..end].split_whitespace().next()?;
+		let label = &text[start + 1..close];
+		Some((Inline::Link { label, url }, close + 2 + end + 1))
+	}
 }
 
 /// Reads the plain text `text[start..end]`: tags and due dates come out,

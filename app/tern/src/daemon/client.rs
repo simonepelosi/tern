@@ -606,7 +606,7 @@ pub enum Update {
 	/// [`Client::shared_hosts`].
 	SharedHosts(Vec<wire::SharedHost>),
 	/// The daemon's plugin catalog (JSON) after a reload of `plugin` (empty:
-	/// all of them).
+	/// all of them), or as a reconnected link's welcome gave it (all).
 	Plugins {
 		/// The catalog.
 		catalog: String,
@@ -889,7 +889,7 @@ impl Client {
 		let mut wait = handshake;
 		loop {
 			let stream = transport::connect(socket)?;
-			match Self::handshake(stream, ClientKind::Window, window, attach, wait, true) {
+			match Self::handshake(stream, ClientKind::Window, window, attach, wait, true, false) {
 				Err(error)
 					if error.get_ref().is_some_and(|e| e.is::<Stale>()) && Instant::now() < deadline =>
 				{
@@ -1312,7 +1312,8 @@ impl Client {
 			native = true
 		)
 		.entered();
-		Self::handshake(transport::connect(socket)?, kind, window, Attach::Restore, HANDSHAKE, true)
+		let stream = transport::connect(socket)?;
+		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, true, false)
 	}
 
 	/// [`Client::connect_as`] over `stream`, already connected to the
@@ -1327,12 +1328,27 @@ impl Client {
 		kind: ClientKind,
 		window: &str,
 	) -> io::Result<(Self, Welcome)> {
-		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, false)
+		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, false, false)
+	}
+
+	/// A window's client over `stream`, connected to a daemon inside this
+	/// process; `every` as [`crate::daemon::remote::Options::every`].
+	///
+	/// # Errors
+	/// As [`Client::connect_as`], once connected.
+	#[cfg(unix)]
+	pub(in crate::daemon) fn in_process(
+		stream: Stream,
+		window: &str,
+		every: bool,
+	) -> io::Result<(Self, Welcome)> {
+		Self::handshake(stream, ClientKind::Window, window, Attach::Restore, HANDSHAKE, false, every)
 	}
 
 	/// [`Client::over`], taking the key as `attach` says, giving the daemon
 	/// `wait` to welcome it, and marking the connection as `native` only when
-	/// opted in by a direct native window or local CLI entry point.
+	/// opted in by a direct native window or local CLI entry point; `every`
+	/// asks for every window's sessions at once.
 	#[cfg(native)]
 	fn handshake(
 		mut stream: Stream,
@@ -1341,6 +1357,7 @@ impl Client {
 		attach: Attach,
 		wait: Duration,
 		native: bool,
+		every: bool,
 	) -> io::Result<(Self, Welcome)> {
 		// Asked now: macOS no longer says once a refusing daemon hangs up.
 		let peer = transport::peer_pid(&stream).ok();
@@ -1356,7 +1373,7 @@ impl Client {
 				kind,
 				window: window.to_owned(),
 				fresh: attach == Attach::Fresh,
-				every: false,
+				every,
 				native,
 			}
 			.frame()?,
@@ -1400,7 +1417,9 @@ impl Client {
 				stencil_i18n::tr!("daemon.client.did_say_hello",).into_owned(),
 			));
 		};
-		let shared = Arc::new(Shared::new(Socket::open(stream.try_clone()?, SEND_BUDGET)?));
+		let mut shared = Shared::new(Socket::open(stream.try_clone()?, SEND_BUDGET)?);
+		shared.every = every;
+		let shared = Arc::new(shared);
 		shared.welcomed(conn, version, room);
 		#[cfg(target_os = "macos")]
 		if let Some(pid) = peer {
@@ -1681,10 +1700,10 @@ impl Client {
 					let (tx, rx) = flume::bounded(1);
 					pending.restoring = Some(rx);
 					let snapshot = std::mem::take(&mut pending.screen);
-					let size = pending.size;
+					let (size, outline) = (pending.size, pending.outline);
 					panes.restoring += 1;
 					drop(panes);
-					self.restore_later(pane, snapshot, size, config, tx);
+					self.restore_later(pane, snapshot, size, config, outline, tx);
 					return None;
 				}
 			}
@@ -1692,6 +1711,7 @@ impl Client {
 		};
 		let Pending {
 			screen,
+			outline,
 			size,
 			inbox,
 			instance,
@@ -1713,8 +1733,8 @@ impl Client {
 				screen.set_scrollback_lines(config.scrollback_lines);
 				screen
 			},
-			None => Screen::restore(&screen, config.clone())
-				.unwrap_or_else(|_| Screen::with_config(size.0, size.1, config)),
+			None => decode(&screen, config.clone(), outline)
+				.unwrap_or_else(|| Screen::with_config(size.0, size.1, config)),
 		};
 		let surfaces = self.shared.session.lock().looks.surfaces;
 		screen.set_surface_env(surfaces);
@@ -1736,6 +1756,7 @@ impl Client {
 		bytes: Bytes,
 		size: (u16, u16),
 		config: Config,
+		outline: bool,
 		tx: Sender<Box<Screen>>,
 	) {
 		let shared = Arc::downgrade(&self.shared);
@@ -1744,7 +1765,7 @@ impl Client {
 				let screen = crate::unwind::isolate(
 					"snapshot",
 					pane,
-					std::panic::AssertUnwindSafe(|| Screen::restore(&bytes, config.clone()).ok()),
+					std::panic::AssertUnwindSafe(|| decode(&bytes, config.clone(), outline)),
 				)
 				.flatten()
 				.unwrap_or_else(|| Screen::with_config(size.0, size.1, config));
@@ -1768,17 +1789,45 @@ impl Client {
 	/// sync again after reconnecting even without a call here.
 	pub fn prioritize(&self, order: &[u64], shown: usize) {
 		self.shared.schedule(|panes, out| {
-			panes.pull.prioritize(order, shown, order.is_empty(), out);
+			panes
+				.pull
+				.prioritize(order, shown, order.is_empty(), None, out);
 		});
 	}
 
 	/// [`Self::prioritize`] for a window's layout: only the panes it names
 	/// (every pane it can show) are pulled, so an empty layout pulls none,
-	/// not every pane in the daemon's order.
-	pub(crate) fn prioritize_layout(&self, order: &[u64], shown: usize) {
+	/// not every pane in the daemon's order. With `whole`, the mirrors of the
+	/// panes it leaves out are outlines ([`Screen::outline`]) until a later
+	/// call names them.
+	pub(crate) fn prioritize_layout(&self, order: &[u64], shown: usize, whole: Option<&[u64]>) {
 		self.shared.schedule(|panes, out| {
-			panes.pull.prioritize(order, shown, false, out);
+			panes.pull.prioritize(order, shown, false, whole, out);
 		});
+	}
+
+	/// Whether pane `pane`'s mirror can be cut down to its outline
+	/// ([`Client::outline`]).
+	pub(crate) fn can_outline(&self, pane: u64) -> bool {
+		let panes = self.shared.panes.lock();
+		!panes.waits(pane) && panes.pull.can_outline(pane)
+	}
+
+	/// Cuts pane `pane`'s mirror `term` down to its outline
+	/// ([`Screen::outline`]) if its daemon can send the screen again when
+	/// the window needs it whole; true when it did.
+	pub(crate) fn outline(&self, pane: u64, term: &mut Terminal) -> bool {
+		let mut outlined = false;
+		self.shared.schedule(|panes, out| {
+			outlined = !panes.waits(pane) && panes.pull.can_outline(pane);
+			if outlined {
+				panes.pull.outlined(pane, out);
+			}
+		});
+		if outlined {
+			term.screen_mut().outline();
+		}
+		outlined
 	}
 
 	/// The view scrolled to the top of pane `pane`'s scrollback: its next
@@ -2945,6 +2994,12 @@ impl Client {
 		self.shared.every && self.shared.level() >= wire::EVERY_LEVEL
 	}
 
+	/// Whether a live screen the daemon sends carries the chunked message its
+	/// program is in the middle of ([`wire::SURFACE_CHUNKS_LEVEL`]).
+	pub(crate) fn sends_chunks(&self) -> bool {
+		self.shared.level() >= wire::SURFACE_CHUNKS_LEVEL
+	}
+
 	/// Whether the daemon (as its last welcome said) takes a structure only
 	/// over the one it was edited from ([`Client::swap_layout`],
 	/// [`wire::SWAP_LEVEL`]); a replayed recording, which answers nothing,
@@ -3521,6 +3576,16 @@ impl Transport for Recorder {
 	}
 }
 
+/// The screen, or its `outline`, a daemon's snapshot `bytes` hold; `None`
+/// when they do not read.
+fn decode(bytes: &[u8], config: Config, outline: bool) -> Option<Screen> {
+	if outline {
+		Screen::restore_outline(bytes, config).ok()
+	} else {
+		Screen::restore(bytes, config).ok()
+	}
+}
+
 /// A client of a daemon at protocol `level` on a machine with `room`, which
 /// records what it would send instead (window tests).
 #[cfg(all(test, desktop))]
@@ -3529,6 +3594,17 @@ pub(crate) fn recording(level: u32, room: Option<Room>) -> (Client, Arc<Mutex<Ve
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, level, room);
 	(Client::from_shared(shared), sent)
+}
+
+/// [`recording`] for a phone, which shows every window's sessions
+/// ([`Client::shows_every`]).
+#[cfg(all(test, desktop))]
+pub(crate) fn recording_every(level: u32) -> (Client, Arc<Mutex<Vec<Request>>>) {
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let mut shared = Shared::new(Recorder(Arc::clone(&sent)));
+	shared.every = true;
+	shared.welcomed(0, level, None);
+	(Client::from_shared(Arc::new(shared)), sent)
 }
 
 #[cfg(all(test, desktop))]

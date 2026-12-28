@@ -188,6 +188,32 @@ fn a_chat_shows_nothing_of_the_inspector_while_its_setting_is_off() {
 }
 
 #[test]
+#[cfg(native)]
+fn inspector_toggle_and_width_are_local_to_each_window() {
+	use crate::{settings, view::inspector_dock};
+
+	let dir = tempfile::tempdir().unwrap();
+	let window = |settings| Tern::new(Session::new(settings, dir.path().to_owned(), true));
+	let (mut a, mut b) = (window(Settings::default()), window(Settings::default()));
+	let inspector = |app: &Tern| {
+		let chrome = app.session.window_chrome();
+		(chrome.agent_inspector, chrome.inspector_width)
+	};
+
+	let initial = inspector(&b);
+	let width = settings::INSPECTOR_WIDTH_RANGE.1;
+	inspector_dock::toggle(&mut a);
+	inspector_dock::set_width(&mut a, width);
+
+	// Headless sessions don't publish their saves.
+	settings::publish(&a.session.settings);
+	assert!(b.session.follow_saved().is_some(), "the other window takes the save on");
+	assert_eq!(inspector(&a), (true, width));
+	assert_eq!(inspector(&b), initial);
+	assert_eq!(inspector(&window(b.session.settings.clone())), (true, width));
+}
+
+#[test]
 fn controls_follow_the_live_agent_not_a_stale_pane_or_turn() {
 	let dir = tempfile::tempdir().unwrap();
 	let (mut app, pane) = chat(dir.path(), true);

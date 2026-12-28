@@ -1630,6 +1630,18 @@ fn host_items(app: &Tern) -> Vec<Item> {
 			keys:   Command::AddRemoteHost.keys(),
 			danger: false,
 		});
+		if Command::TryDemo.available(app) {
+			out.push(Item {
+				action: Action::Run(Command::TryDemo),
+				group:  "Add".into(),
+				icon:   Command::TryDemo.icon().any(),
+				label:  Command::TryDemo.label().into_owned(),
+				sub:    stencil_i18n::tr!("core.palette.a_pretend_computer_inside_the_app")
+					.into_owned(),
+				keys:   Command::TryDemo.keys(),
+				danger: false,
+			});
+		}
 		if Command::ConnectMobile.available(app) {
 			out.push(Item {
 				action: Action::Run(Command::ConnectMobile),
@@ -1910,7 +1922,11 @@ fn command_items(app: &Tern, query: &str) -> Vec<Item> {
 	out.extend(block_items(app));
 	#[cfg(desktop)]
 	out.extend(agent_items(app));
+	let shared_name = s.shared_name_tab(s.space).is_some();
 	for command in Command::ALL.into_iter().filter(|c| c.available(app)) {
+		if shared_name && command == Command::RenameSession {
+			continue;
+		}
 		let sub = match command {
 			Command::Theme => s
 				.themes
@@ -2070,6 +2086,7 @@ fn command_items(app: &Tern, query: &str) -> Vec<Item> {
 					stencil_i18n::tr!("core.palette.show_widget_bar")
 				},
 				Command::WidgetBar => stencil_i18n::tr!("core.palette.hide_widget_bar"),
+				Command::Rename if shared_name => Command::RenameSession.label_in(app),
 				_ => command.label_in(app),
 			}
 			.into_owned(),

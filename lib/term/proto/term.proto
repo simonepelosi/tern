@@ -280,6 +280,31 @@ message Screen {
   // window attaching after a program reported one (omp its session file)
   // still reads it. Left out of public copies.
   repeated UserVar user_vars = 54;
+  // The shell started a command since the last status report: the `done` and
+  // `error` records are an earlier command's, and go with the next report.
+  bool status_superseded = 55;
+  // The chunked TSP message half received (`Reassembler`), for a live mirror
+  // to go on joining: its remaining chunks reach the mirror as output. Left
+  // out of every other copy.
+  SurfaceChunks surface_chunks = 56;
+}
+
+// A chunked TSP message as far as it came.
+message SurfaceChunks {
+  string verb = 1;
+  // The sender's chunk id (`c=`).
+  string chunk = 2;
+  // The first chunk's parameters, bar `c` and `m`.
+  repeated SurfaceParam params = 3;
+  // The bodies so far; absent once they passed the message's limit, its
+  // remaining chunks then being skipped.
+  optional bytes body = 4;
+}
+
+// A parameter of a TSP message.
+message SurfaceParam {
+  string name = 1;
+  string value = 2;
 }
 
 // An OSC 1337 user variable (`SetUserVar`).

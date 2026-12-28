@@ -76,6 +76,7 @@ mod popover;
 pub mod popup;
 pub mod prefs;
 pub mod rows;
+mod scrollbar;
 mod segmented;
 mod select;
 mod selection;
@@ -124,6 +125,7 @@ pub use self::{
 	palette::*,
 	popover::*,
 	popup::*,
+	scrollbar::*,
 	segmented::*,
 	select::*,
 	selection::*,

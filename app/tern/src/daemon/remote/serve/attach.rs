@@ -8,15 +8,15 @@ use std::{
 	time::{Duration, Instant},
 };
 #[cfg(unix)]
-use std::{
-	path::PathBuf,
-	process::{Child, Stdio},
-};
+use std::{path::PathBuf, process::Stdio};
 
 #[cfg(unix)]
 use stencil_net::gate::PeerAddr;
 #[cfg(unix)]
-use tokio::net::UnixStream;
+use tokio::{
+	net::UnixStream,
+	process::{Child, Command},
+};
 
 #[cfg(unix)]
 use super::{Server, connection::Authed};
@@ -26,6 +26,15 @@ use crate::daemon::{identity, transport::AsyncClientStream};
 
 /// How long a freshly started daemon (user mode) gets to answer.
 const STARTUP: Duration = Duration::from_secs(5);
+/// How long the login helper gets to say how the login went: well past what
+/// its own waits on the user's daemon add up to ([`login`]), as PAM's
+/// modules may ask a directory server.
+#[cfg(unix)]
+const LOGIN: Duration = Duration::from_mins(1);
+/// How long a helper told to end gets to close its login before it is
+/// killed.
+#[cfg(unix)]
+const LEAVE: Duration = Duration::from_secs(10);
 
 /// The session daemon an authenticated client is relayed to.
 pub(super) struct Attached {
@@ -136,61 +145,118 @@ pub(super) async fn login_session(
 	let identity = authed.identity.to_env();
 	let from = peer.origin();
 	let pam = server.pam().map_err(io::Error::other)?;
-	stencil_os::unblock(stencil_thread::Qos::User, move || {
-		let (socket, child) = login_helper(&user, &from, &identity, pam)?;
+	let (socket, child) = login_helper(&user, &from, &identity, pam).await?;
+	let stream = stencil_os::unblock(stencil_thread::Qos::User, move || {
 		let stream = login::connect_owned(&socket, uid)?;
 		stream.set_nonblocking(true)?;
-		Ok((stream, child))
+		Ok::<_, io::Error>(stream)
 	})
-	.await?
-	.and_then(|(stream, child)| {
-		Ok(Attached { daemon: UnixStream::from_std(stream)?, login: Some(child) })
-	})
+	.await??;
+	Ok(Attached { daemon: UnixStream::from_std(stream)?, login: Some(child) })
+}
+
+/// Applies the system service's PAM account policy to an authenticated update.
+#[cfg(unix)]
+pub(super) async fn check_update_account(
+	server: &Server,
+	authed: &Authed,
+	peer: &PeerAddr,
+) -> io::Result<()> {
+	let pam = server.pam().map_err(io::Error::other)?;
+	let mut command = login_command(&authed.account.name, &peer.origin(), pam)?;
+	// A PAM module may block. The handshake bounds the wait and dropping
+	// the command's future kills the helper, leaving the event loop free.
+	let output = command
+		.arg("--account-only")
+		.stdin(Stdio::null())
+		.kill_on_drop(true)
+		.output()
+		.await?;
+	if output.status.success() {
+		return Ok(());
+	}
+	let reply = String::from_utf8_lossy(&output.stdout);
+	let why = reply.trim_end().strip_prefix("error ");
+	Err(io::Error::other(
+		why.map_or_else(|| format!("login helper exited with {}", output.status), str::to_owned),
+	))
+}
+
+/// Builds the helper command shared by account checks and full logins.
+#[cfg(unix)]
+fn login_command(user: &str, from: &str, pam: Pam) -> io::Result<Command> {
+	let pam = match pam {
+		Pam::Required => "required",
+		Pam::Optional => "optional",
+	};
+	let mut command = Command::new(std::env::current_exe()?);
+	command
+		.args(["remote", "login", "--user", user, "--from", from, "--pam", pam])
+		.stdout(Stdio::piped())
+		.stderr(Stdio::inherit());
+	Ok(command)
 }
 
 /// Starts `tern remote login` for `user` and waits for its `ready SOCKET`.
 #[cfg(unix)]
 #[tracing::instrument(level = "debug", skip_all, name = "remote_login_helper")]
-fn login_helper(user: &str, from: &str, identity: &str, pam: Pam) -> io::Result<(PathBuf, Child)> {
-	use std::{io::BufRead as _, os::unix::process::CommandExt as _};
-	let pam = match pam {
-		Pam::Required => "required",
-		Pam::Optional => "optional",
-	};
-	let mut command = std::process::Command::new(std::env::current_exe()?);
-	command
-		.args([
-			"remote",
-			"login",
-			"--user",
-			user,
-			"--from",
-			from,
-			"--identity",
-			identity,
-			"--pam",
-			pam,
-		])
-		.stdin(Stdio::piped())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::inherit());
+async fn login_helper(
+	user: &str,
+	from: &str,
+	identity: &str,
+	pam: Pam,
+) -> io::Result<(PathBuf, Child)> {
+	let mut command = login_command(user, from, pam)?;
+	command.args(["--identity", identity]).stdin(Stdio::piped());
 	// SAFETY: `restore` is async-signal-safe. The helper finds (and gives
 	// the user's daemon) the service's open-file limit, not the one this
 	// process raised to.
 	unsafe { command.pre_exec(stencil_os::open_files::restore) };
-	let mut child = command.spawn()?;
+	let child = command.spawn()?;
 	tracing::debug!(program = "tern", pid = child.id(), "login helper spawned");
+	ready(child, LOGIN).await
+}
+
+/// The socket the login helper `child` says is `ready` within `within`, and
+/// the helper. One that fails or runs late is told to end, and killed when
+/// it does not ([`LEAVE`]).
+///
+/// # Errors
+/// Why the login failed, or [`io::ErrorKind::TimedOut`].
+#[cfg(unix)]
+pub(super) async fn ready(mut child: Child, within: Duration) -> io::Result<(PathBuf, Child)> {
+	use tokio::io::{AsyncBufReadExt as _, BufReader};
+
 	let mut line = String::new();
-	if let Some(stdout) = child.stdout.take() {
-		std::io::BufReader::new(stdout).read_line(&mut line)?;
-	}
-	match line.trim_end().split_once(' ') {
-		Some(("ready", socket)) => Ok((PathBuf::from(socket), child)),
-		other => {
-			drop(child.stdin.take());
-			let _ = child.wait();
-			let why = other.map_or("the login helper said nothing", |(_, why)| why);
-			Err(io::Error::other(format!("login: {why}")))
+	let said = match child.stdout.take() {
+		Some(stdout) => {
+			let mut stdout = BufReader::new(stdout);
+			tokio::time::timeout(within, stdout.read_line(&mut line))
+				.await
+				.unwrap_or_else(|_| {
+					Err(io::Error::new(
+						io::ErrorKind::TimedOut,
+						"login: the login helper did not answer in time",
+					))
+				})
 		},
-	}
+		None => Ok(0),
+	};
+	let error = match (said, line.trim_end().split_once(' ')) {
+		(Ok(_), Some(("ready", socket))) => return Ok((PathBuf::from(socket), child)),
+		(Ok(_), other) => {
+			let why = other.map_or("the login helper said nothing", |(_, why)| why);
+			io::Error::other(format!("login: {why}"))
+		},
+		(Err(error), _) => error,
+	};
+	// The client hears why without waiting for the login to close.
+	tokio::spawn(async move {
+		let pid = child.id();
+		drop(child.stdin.take());
+		if let Err(error) = stencil_os::process::reap(child, LEAVE).await {
+			tracing::warn!(pid, error = %error, "cannot reap login helper");
+		}
+	});
+	Err(error)
 }

@@ -140,12 +140,14 @@ pub(super) fn rebase(base: &Structure, mine: &Structure, mut theirs: Structure) 
 	for tab in &mine.tabs {
 		let was = base.tabs.iter().find(|t| t.id == tab.id);
 		match (theirs.tabs.iter().position(|t| t.id == tab.id), was) {
-			// Only the window changed it (compare tabs without window-local focus).
+			// Only the window changed it (compare tabs without window-local
+			// focus).
 			(Some(at), Some(was)) if same_tab(was, &theirs.tabs[at]) => {
 				let their_focus = theirs.tabs[at].focus;
 				let mut merged = tab.clone();
 				if !same_tab(was, tab) {
-					// Keep our structural edits; focus stays local to whoever adopts.
+					// Keep our structural edits; focus stays local to whoever
+					// adopts.
 					merged.focus = tab.focus;
 				} else {
 					merged.focus = their_focus;

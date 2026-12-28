@@ -34,7 +34,12 @@
 //! of one build fetches its manifest once ([`manifest`]) and downloads each
 //! file checked against it ([`download`]).
 
-use std::{str, sync::LazyLock, time::Duration};
+use std::{
+	borrow::Cow,
+	str,
+	sync::LazyLock,
+	time::{Duration, Instant},
+};
 
 use rsa::{RsaPublicKey, pkcs1v15, pkcs8::DecodePublicKey as _, signature::Verifier as _};
 use sha2::{Digest as _, Sha256};
@@ -42,6 +47,11 @@ use stencil_encoding::{
 	base64::{Engine as _, STANDARD},
 	hex,
 };
+use ureq::{
+	Body, Error, Timeout,
+	http::{Response, header},
+};
+use url::Url;
 
 use crate::{account, managed::compare_versions};
 
@@ -57,6 +67,9 @@ const SIGNATURE_MAX: u64 = 1024;
 
 /// How long fetching each file may take.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum hops when the build service redirects a manifest or file.
+const FETCH_REDIRECTS: u32 = 3;
 
 /// Public keys (SPKI PEM) a manifest may be signed with: Stencil Labs, Inc.'s
 /// Cloud KMS signing key (`stencil-labs-authenticode`, RSA 3072), which also
@@ -334,13 +347,7 @@ pub(crate) fn download(
 /// GETs `url`, at most `max` bytes.
 fn fetch(url: &str, max: u64) -> Result<Vec<u8>, Refusal> {
 	let fail = |e: &dyn std::fmt::Display| Refusal::Fetch(e.to_string());
-	let mut response = account::http_agent(Some(FETCH_TIMEOUT))
-		.get(url)
-		.config()
-		.max_redirects(3)
-		.build()
-		.call()
-		.map_err(|e| fail(&e))?;
+	let mut response = get(url).map_err(|e| fail(&e))?;
 	match response.status().as_u16() {
 		200 => {},
 		404 => return Err(Refusal::Absent),
@@ -357,6 +364,38 @@ fn fetch(url: &str, max: u64) -> Result<Vec<u8>, Refusal> {
 			ureq::Error::BodyExceedsLimit(_) => Refusal::Size,
 			e => fail(&e),
 		})
+}
+
+/// Resolves the build proxy for every redirect, preserving the total request
+/// budget and each destination's system bypass rules.
+fn get(url: &str) -> Result<Response<Body>, Error> {
+	let start = Instant::now();
+	let mut url = Cow::Borrowed(url);
+	for redirects in 0..=FETCH_REDIRECTS {
+		let remaining = FETCH_TIMEOUT.saturating_sub(start.elapsed());
+		if remaining.is_zero() {
+			return Err(Error::Timeout(Timeout::Global));
+		}
+		let response = account::build_http_agent(&url, Some(remaining))
+			.get(url.as_ref())
+			.call()?;
+		if !response.status().is_redirection() {
+			return Ok(response);
+		}
+		if redirects == FETCH_REDIRECTS {
+			break;
+		}
+		let location = response
+			.headers()
+			.get(header::LOCATION)
+			.and_then(|value| value.to_str().ok())
+			.ok_or(Error::RedirectFailed)?;
+		let next = Url::parse(&url)
+			.and_then(|base| base.join(location))
+			.map_err(|_| Error::RedirectFailed)?;
+		url = Cow::Owned(next.into());
+	}
+	Err(Error::TooManyRedirects)
 }
 
 /// Checks `signature` over `manifest` with the trusted keys, then reads the

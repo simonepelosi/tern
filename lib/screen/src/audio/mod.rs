@@ -14,7 +14,7 @@ use std::{
 	thread::JoinHandle,
 };
 
-use opus_rs::{Application, OpusEncoder};
+use etude::{Application, Bitrate, Channels, Encoder};
 use parking_lot::Mutex;
 use stencil_platform::audio::{AudioError, Captured, SystemCapture};
 use stencil_thread::{Builder, Qos};
@@ -212,7 +212,7 @@ fn encode(
 	if shared.bitrate.load(Ordering::Relaxed) == 0 {
 		return Ok(());
 	}
-	let mut encoder = OpusEncoder::new(AUDIO_RATE.cast_signed(), CHANNELS, Application::Audio)
+	let mut encoder = Encoder::new(AUDIO_RATE, Channels::Stereo, Application::Audio)
 		.map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
 	let _tone;
 	let _capture;
@@ -243,9 +243,10 @@ fn encode(
 		if kbps == 0 {
 			break;
 		}
-		encoder.bitrate_bps = i32::try_from(kbps.saturating_mul(1000)).unwrap_or(i32::MAX);
+		let bps = i32::try_from(kbps.saturating_mul(1000)).unwrap_or(i32::MAX);
+		encoder.set_bitrate(Bitrate::Bits(bps));
 		let len = encoder
-			.encode(&pcm, AUDIO_FRAME, &mut packet)
+			.encode_float(&pcm, &mut packet)
 			.map_err(|error| Failure::new(FailureKind::Other, error.to_string()))?;
 		if shared.bitrate.load(Ordering::Relaxed) == 0 {
 			break;

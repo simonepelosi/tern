@@ -1132,6 +1132,15 @@ impl Host {
 		false
 	}
 
+	/// Whether web view `id`'s page stops being presented while it is kept
+	/// live out of sight ([`WebViewLook::offstage`](crate::WebViewLook::offstage)),
+	/// so that it must leave that state as soon as nothing keeps it live:
+	/// no, a page here draws on, muted until it shows.
+	#[cfg(feature = "webview")]
+	pub const fn webview_suspends(&self, _id: crate::WebViewId) -> bool {
+		false
+	}
+
 	/// The time of the input message being handled (seconds on
 	/// [`now`](Self::now)'s clock): `GetMessageTime`, aged against the tick
 	/// count.

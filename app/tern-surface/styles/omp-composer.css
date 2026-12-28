@@ -2743,7 +2743,8 @@
 			}
 		}
 	}
-	.sf-dock [data-role='omp.composer.rate'] {
+	/* A restored rate already has a value; don't freeze its entrance at zero opacity. */
+	.sf-dock:not(.sf-hibernated) [data-role='omp.composer.rate'] {
 		animation: omp-act-fade 240ms var(--out) backwards;
 	}
 }

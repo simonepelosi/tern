@@ -18,7 +18,7 @@ use std::{borrow::Cow, io};
 
 use serde_json::Value;
 
-use crate::graphics::MAX_DATA_SZ;
+use crate::{graphics::MAX_DATA_SZ, pb::term as pb};
 
 /// The APC prefix of every TSP message (after `ESC _`).
 pub(crate) const PREFIX: &[u8] = b"tsp;";
@@ -165,6 +165,7 @@ pub(crate) struct Message {
 
 impl Message {
 	/// A parameter's value.
+	#[cfg(test)]
 	pub(crate) fn param(&self, key: &str) -> Option<&str> {
 		self
 			.params
@@ -172,44 +173,162 @@ impl Message {
 			.find(|(k, _)| k == key)
 			.map(|(_, v)| v.as_str())
 	}
+
+	/// Borrows this message as a [`MessageRef`].
+	pub(crate) fn as_ref(&self) -> MessageRef<'_> {
+		let mut params = ParamsRef::new();
+		for (k, v) in &self.params {
+			params.push((k.as_str(), v.as_str()));
+		}
+		MessageRef { verb: Cow::Borrowed(self.verb.as_str()), params, body: self.body.as_slice() }
+	}
 }
 
-/// Splits the APC data after `tsp;` into a message, `None` when it has no
-/// verb.
-pub(crate) fn split(inner: &[u8]) -> Option<Message> {
-	let Some(semi) = inner.iter().position(|&b| b == b';') else {
-		return (!inner.is_empty()).then(|| Message {
-			verb:   String::from_utf8_lossy(inner).into_owned(),
-			params: Vec::new(),
-			body:   Vec::new(),
+/// Borrowed `key=value` parameters, kept inline for the common small counts
+/// (`c=...;m=1`, `mime=...`, snapshot `key=...;buf=...`) so chunked frames
+/// allocate nothing per chunk.
+#[derive(Clone, Debug)]
+pub(crate) enum ParamsRef<'a> {
+	Inline { items: [(&'a str, &'a str); 4], len: u8 },
+	Spill(Vec<(&'a str, &'a str)>),
+}
+
+impl<'a> ParamsRef<'a> {
+	const fn new() -> Self {
+		Self::Inline { items: [("", ""); 4], len: 0 }
+	}
+
+	pub(crate) fn as_slice(&self) -> &[(&'a str, &'a str)] {
+		match self {
+			Self::Inline { items, len } => &items[..usize::from(*len)],
+			Self::Spill(vec) => vec.as_slice(),
+		}
+	}
+
+	pub(crate) const fn is_empty(&self) -> bool {
+		match self {
+			Self::Inline { len, .. } => *len == 0,
+			Self::Spill(vec) => vec.is_empty(),
+		}
+	}
+
+	fn push(&mut self, pair: (&'a str, &'a str)) {
+		match self {
+			Self::Inline { items, len } => {
+				let at = usize::from(*len);
+				if at < items.len() {
+					items[at] = pair;
+					*len += 1;
+				} else {
+					let mut vec = Vec::with_capacity(8);
+					vec.extend_from_slice(items);
+					vec.push(pair);
+					*self = Self::Spill(vec);
+				}
+			},
+			Self::Spill(vec) => vec.push(pair),
+		}
+	}
+}
+
+impl PartialEq for ParamsRef<'_> {
+	fn eq(&self, other: &Self) -> bool {
+		self.as_slice() == other.as_slice()
+	}
+}
+
+impl Eq for ParamsRef<'_> {}
+
+/// One borrowed TSP message: verb, parameters and body slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MessageRef<'a> {
+	/// The one-letter verb (longer ones are carried and ignored).
+	pub(crate) verb:   Cow<'a, str>,
+	/// `key=value` parameters, in order.
+	pub(crate) params: ParamsRef<'a>,
+	/// The raw body.
+	pub(crate) body:   &'a [u8],
+}
+
+impl MessageRef<'_> {
+	/// A parameter's value.
+	pub(crate) fn param(&self, key: &str) -> Option<&str> {
+		self
+			.params
+			.as_slice()
+			.iter()
+			.find(|(k, _)| *k == key)
+			.map(|(_, v)| *v)
+	}
+
+	/// Clones into an owned [`Message`].
+	pub(crate) fn to_owned(&self) -> Message {
+		Message {
+			verb:   self.verb.as_ref().to_owned(),
+			params: self
+				.params
+				.as_slice()
+				.iter()
+				.map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+				.collect(),
+			body:   self.body.to_vec(),
+		}
+	}
+}
+
+/// Splits the APC data after `tsp;` into a borrowed message, `None` when it
+/// has no verb. Stops on byte 0 of a JSON payload (`{`, `[`, `"`) without
+/// scanning the body for `;`.
+pub(crate) fn split_ref(inner: &[u8]) -> Option<MessageRef<'_>> {
+	let Some(semi) = memchr::memchr(b';', inner) else {
+		return (!inner.is_empty()).then(|| MessageRef {
+			verb:   String::from_utf8_lossy(inner),
+			params: ParamsRef::new(),
+			body:   &[],
 		});
 	};
 	if semi == 0 {
 		return None;
 	}
-	let verb = String::from_utf8_lossy(&inner[..semi]).into_owned();
-	let mut params = Vec::new();
+	let verb = String::from_utf8_lossy(&inner[..semi]);
+	let mut params = ParamsRef::new();
 	let mut pos = semi + 1;
-	while let Some(len) = inner[pos..].iter().position(|&b| b == b';') {
-		let segment = &inner[pos..pos + len];
-		let Some((key, value)) = parameter(segment) else {
-			break;
-		};
+	while let Some((key, value, consumed)) = next_parameter(&inner[pos..]) {
 		params.push((key, value));
-		pos += len + 1;
+		pos += consumed;
 	}
-	Some(Message { verb, params, body: inner[pos..].to_vec() })
+	Some(MessageRef { verb, params, body: &inner[pos..] })
 }
 
-/// A `key=value` segment (`^[A-Za-z0-9_-]+=[\x21-\x3a\x3c-\x7e]*$`).
-fn parameter(segment: &[u8]) -> Option<(String, String)> {
-	let eq = segment.iter().position(|&b| b == b'=')?;
-	let (key, value) = (&segment[..eq], &segment[eq + 1..]);
-	let key_ok = !key.is_empty() && key.iter().copied().all(key_byte);
-	let value_ok = value.iter().copied().all(value_byte);
-	(key_ok && value_ok).then(|| {
-		(String::from_utf8_lossy(key).into_owned(), String::from_utf8_lossy(value).into_owned())
-	})
+/// Splits the APC data after `tsp;` into an owned message, `None` when it has
+/// no verb.
+#[cfg(test)]
+pub(crate) fn split(inner: &[u8]) -> Option<Message> {
+	split_ref(inner).map(|message| message.to_owned())
+}
+
+/// Parses one leading `key=value;` parameter segment
+/// (`^[A-Za-z0-9_-]+=[\x21-\x3a\x3c-\x7e]*;`), returning `(key, value, len)`
+/// including the trailing `;`. Stops immediately on any byte that cannot
+/// start a key (such as `{`, `"`, `[`).
+fn next_parameter(rest: &[u8]) -> Option<(&str, &str, usize)> {
+	let key_len = rest.iter().take_while(|&&b| key_byte(b)).count();
+	if key_len == 0 || rest.get(key_len) != Some(&b'=') {
+		return None;
+	}
+	let val_start = key_len + 1;
+	let val_len = rest[val_start..]
+		.iter()
+		.take_while(|&&b| value_byte(b))
+		.count();
+	let end = val_start + val_len;
+	if rest.get(end) != Some(&b';') {
+		return None;
+	}
+	// Both slices matched ASCII-only predicates above.
+	let key = std::str::from_utf8(&rest[..key_len]).ok()?;
+	let value = std::str::from_utf8(&rest[val_start..end]).ok()?;
+	Some((key, value, end + 1))
 }
 
 /// A byte of a parameter key.
@@ -218,19 +337,15 @@ const fn key_byte(b: u8) -> bool {
 }
 
 /// A byte of a parameter value: printable ASCII other than `;`.
-fn value_byte(b: u8) -> bool {
-	(0x21..=0x7e).contains(&b) && b != b';'
+const fn value_byte(b: u8) -> bool {
+	b >= 0x21 && b <= 0x7e && b != b';'
 }
 
-/// Whether [`split`] would take the start of `rest`, placed right after a
+/// Whether [`split_ref`] would take the start of `rest`, placed right after a
 /// message's parameters, as one more parameter: a `key=value` segment with
 /// a `;` after it.
 fn leads_with_parameter(rest: &[u8]) -> bool {
-	let key = rest.iter().take_while(|&&b| key_byte(b)).count();
-	if key == 0 || rest.get(key) != Some(&b'=') {
-		return false;
-	}
-	rest[key + 1..].iter().find(|&&b| !value_byte(b)) == Some(&b';')
+	next_parameter(rest).is_some()
 }
 
 /// Splits a TSP message body into chunk bodies that a receiver's parser reads
@@ -287,9 +402,11 @@ pub(crate) struct Pending {
 
 /// What feeding one message to the reassembler gave.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Joined {
-	/// A whole message to handle.
-	Whole(Message),
+pub(crate) enum Joined<'a> {
+	/// A whole non-chunked message, borrowed straight from the APC input.
+	Borrowed(MessageRef<'a>),
+	/// A whole reassembled chunked message.
+	Owned(Message),
 	/// A chunk was stored; nothing to handle yet.
 	Partial,
 }
@@ -312,28 +429,34 @@ impl Reassembler {
 		})
 	}
 
-	/// Feeds one message. Returns what to handle, plus
-	/// the error message of a sequence it dropped on the way.
-	pub(crate) fn feed(&mut self, message: Message) -> (Option<Joined>, Option<String>) {
+	/// Feeds one borrowed message directly into the reassembler, copying its
+	/// body once into the joined buffer for chunked messages and never for
+	/// unchunked ones. Returns what to handle, plus the error message of a
+	/// sequence it dropped on the way.
+	pub(crate) fn feed<'a>(
+		&mut self,
+		message: MessageRef<'a>,
+	) -> (Option<Joined<'a>>, Option<String>) {
 		let mut dropped = None;
-		let chunk = message.param("c").map(str::to_owned);
+		let chunk = message.param("c");
 		let more = message.param("m") == Some("1");
 		if self.pending.as_ref().is_some_and(|pending| {
-			chunk.as_deref() != Some(pending.chunk.as_str()) || message.verb != pending.verb
+			chunk != Some(pending.chunk.as_str()) || message.verb.as_ref() != pending.verb
 		}) {
 			dropped = self.interrupt();
 		}
 		let Some(chunk) = chunk else {
-			return (Some(Joined::Whole(message)), dropped);
+			return (Some(Joined::Borrowed(message)), dropped);
 		};
 		let pending = self.pending.get_or_insert_with(|| Pending {
-			verb:   message.verb.clone(),
-			chunk:  chunk.clone(),
+			verb:   message.verb.as_ref().to_owned(),
+			chunk:  chunk.to_owned(),
 			params: message
 				.params
+				.as_slice()
 				.iter()
-				.filter(|(k, _)| k != "c" && k != "m")
-				.cloned()
+				.filter(|(k, _)| *k != "c" && *k != "m")
+				.map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
 				.collect(),
 			body:   Some(Vec::new()),
 		});
@@ -344,7 +467,7 @@ impl Reassembler {
 			}
 			return (None, dropped);
 		};
-		let limit = if message.verb == "f" {
+		let limit = if pending.verb == "f" {
 			MAX_FRAME
 		} else {
 			MAX_MESSAGE
@@ -359,19 +482,57 @@ impl Reassembler {
 				Some(format!("chunked {} message c={chunk} dropped: over {limit} bytes", message.verb)),
 			);
 		}
-		body.extend_from_slice(&message.body);
+		body.extend_from_slice(message.body);
 		if more {
 			return (Some(Joined::Partial), dropped);
 		}
 		let Pending { verb, params, body, .. } = self.pending.take().expect("just stored");
 		let body = body.expect("still joining");
-		(Some(Joined::Whole(Message { verb, params, body })), dropped)
+		(Some(Joined::Owned(Message { verb, params, body })), dropped)
 	}
 
 	/// Forgets the sequence in progress, silently (RIS, or the program went
 	/// away).
 	pub(crate) fn reset(&mut self) {
 		self.pending = None;
+	}
+
+	/// Drops a sequence of what a screen's outline passes over; one that opens
+	/// or closes a surface, or asks, goes on.
+	pub(crate) fn outline(&mut self) {
+		self
+			.pending
+			.take_if(|pending| !matches!(pending.verb.as_str(), "q" | "o" | "x"));
+	}
+
+	/// The sequence in progress, for a mirror that gets the rest of it
+	/// ([`Self::restore`]).
+	pub(crate) fn save(&self) -> Option<pb::SurfaceChunks> {
+		self.pending.as_ref().map(|pending| pb::SurfaceChunks {
+			verb:   pending.verb.clone(),
+			chunk:  pending.chunk.clone(),
+			params: pending
+				.params
+				.iter()
+				.map(|(name, value)| pb::SurfaceParam { name: name.clone(), value: value.clone() })
+				.collect(),
+			body:   pending.body.clone(),
+		})
+	}
+
+	/// Goes on with the sequence another reassembler had in progress
+	/// ([`Self::save`]).
+	pub(crate) fn restore(&mut self, saved: pb::SurfaceChunks) {
+		self.pending = Some(Pending {
+			verb:   saved.verb,
+			chunk:  saved.chunk,
+			params: saved
+				.params
+				.into_iter()
+				.map(|p| (p.name, p.value))
+				.collect(),
+			body:   saved.body,
+		});
 	}
 }
 
@@ -408,6 +569,10 @@ mod tests {
 
 	fn msg(s: &str) -> Message {
 		split(s.as_bytes()).expect("a message")
+	}
+
+	fn msg_ref(s: &str) -> MessageRef<'_> {
+		split_ref(s.as_bytes()).expect("a message")
 	}
 
 	#[test]
@@ -470,20 +635,20 @@ mod tests {
 	#[test]
 	fn chunks_join_and_interruptions_drop_them() {
 		let mut r = Reassembler::default();
-		assert_eq!(r.feed(msg("f;c=1;m=1;ab")), (Some(Joined::Partial), None));
-		let (whole, dropped) = r.feed(msg("f;c=1;cd"));
+		assert_eq!(r.feed(msg_ref("f;c=1;m=1;ab")), (Some(Joined::Partial), None));
+		let (whole, dropped) = r.feed(msg_ref("f;c=1;cd"));
 		assert_eq!(
 			whole,
-			Some(Joined::Whole(Message {
+			Some(Joined::Owned(Message {
 				verb:   "f".into(),
 				params: vec![],
 				body:   b"abcd".to_vec(),
 			}))
 		);
 		assert!(dropped.is_none());
-		r.feed(msg("f;c=2;m=1;ab"));
-		let (whole, dropped) = r.feed(msg("o;{}"));
-		assert!(matches!(whole, Some(Joined::Whole(m)) if m.verb == "o"));
+		r.feed(msg_ref("f;c=2;m=1;ab"));
+		let (whole, dropped) = r.feed(msg_ref("o;{}"));
+		assert!(matches!(whole, Some(Joined::Borrowed(m)) if m.verb == "o"));
 		assert!(dropped.is_some_and(|d| d.contains("interrupted")));
 	}
 
@@ -491,10 +656,10 @@ mod tests {
 	fn a_sequence_over_its_limit_drops_whole_and_its_tail_is_no_message() {
 		let mut r = Reassembler::default();
 		let body = vec![b'A'; MAX_MESSAGE / 3];
-		let chunk = |more: bool| {
-			let head: &[u8] = if more { b"b;c=1;m=1;" } else { b"b;c=1;" };
-			split(&[head, &body].concat()).expect("a message")
-		};
+		let more_buf = [b"b;c=1;m=1;".as_slice(), &body].concat();
+		let last_buf = [b"b;c=1;".as_slice(), &body].concat();
+		let chunk =
+			|more: bool| split_ref(if more { &more_buf } else { &last_buf }).expect("a message");
 		let overflow = |r: &mut Reassembler| {
 			for _ in 0..3 {
 				assert_eq!(r.feed(chunk(true)), (Some(Joined::Partial), None));
@@ -506,9 +671,11 @@ mod tests {
 		// Its remaining chunks join nothing and report nothing.
 		assert_eq!(r.feed(chunk(true)), (None, None));
 		assert_eq!(r.feed(chunk(false)), (None, None));
-		assert!(matches!(r.feed(msg("o;{}")), (Some(Joined::Whole(m)), None) if m.verb == "o"));
+		assert!(
+			matches!(r.feed(msg_ref("o;{}")), (Some(Joined::Borrowed(m)), None) if m.verb == "o")
+		);
 		// Cut short by another message, it isn't reported again.
 		overflow(&mut r);
-		assert!(matches!(r.feed(msg("o;{}")), (Some(Joined::Whole(_)), None)));
+		assert!(matches!(r.feed(msg_ref("o;{}")), (Some(Joined::Borrowed(_)), None)));
 	}
 }

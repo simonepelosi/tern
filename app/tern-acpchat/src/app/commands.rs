@@ -15,7 +15,13 @@ use crate::{
 	model::Tone,
 	osc,
 	overlay::{self, Feed},
-	overlays::{auth::SignOut, help::Help, picker::Picker, roster::Roster, traffic::Traffic},
+	overlays::{
+		auth::SignOut,
+		help::Help,
+		picker::{Level, Picker},
+		roster::Roster,
+		traffic::Traffic,
+	},
 	view,
 };
 
@@ -114,9 +120,10 @@ impl App {
 						stencil_i18n::tr!("app_commands.has_no_settings_to_change", agent = self.name()),
 					);
 				} else {
+					let config = &self.transcript.session.config;
 					self
 						.overlays
-						.open(Picker::config(&self.transcript.session.config));
+						.open(Picker::config(config, self.thinking_slider().as_ref()));
 				}
 			},
 			"sessions" if self.agent.can_list() || self.session.index.is_some() => {
@@ -344,19 +351,33 @@ impl App {
 		}
 	}
 
-	/// The model switcher over the `category: model` option's values, else
-	/// the legacy `models` state's, its slider over the thought level's.
-	pub(super) fn open_model(&mut self) {
+	/// The model switcher's thinking slider: the thought level option's
+	/// values, or with Antigravity each model's own levels.
+	fn thinking_slider(&self) -> Option<Level> {
 		let config = &self.transcript.session.config;
 		let effort = select_of(config, &acp::SessionConfigOptionCategory::ThoughtLevel)
 			.map(|(option, _)| option);
+		if self.agy()
+			&& let Some((_, models)) = select_of(config, &acp::SessionConfigOptionCategory::Model)
+			&& let Some(legacy) = &self.session.legacy
+		{
+			return Level::antigravity(effort, models, legacy);
+		}
+		effort.and_then(Level::of)
+	}
+
+	/// The model switcher over the `category: model` option's values, else
+	/// the legacy `models` state's, with its thinking slider.
+	pub(super) fn open_model(&mut self) {
+		let config = &self.transcript.session.config;
+		let level = self.thinking_slider();
 		let picker = match select_of(config, &acp::SessionConfigOptionCategory::Model) {
-			Some((option, _)) => Picker::models(option, effort),
+			Some((option, _)) => Picker::models(option, level),
 			None => self
 				.session
 				.legacy
 				.as_ref()
-				.map(|models| Picker::legacy_models(models, effort)),
+				.map(|models| Picker::legacy_models(models, level)),
 		};
 		match picker {
 			Some(picker) => self.overlays.open(picker),

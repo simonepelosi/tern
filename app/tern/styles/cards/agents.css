@@ -5,8 +5,9 @@
    legend of the non-zero groups), then a section per group of two-line
    rows: the pane's deck tile (its state pip as on its tab) · title and
    time / blocker tag, line and where it lives. Each group carries its ink
-   as --ag (data-group), the deck's state colors: needs you and failed
-   --bad, working --accent, done --ok, idle a neutral line. The foot opens a
+   as --ag (data-group), the tabs' state colors (deck.css) but for needs
+   you: needs you --bad (--warn on a tab and in the tile's pip), failed
+   --bad, working --live, done --ok, idle a neutral line. The foot opens a
    new agent block. `.wgc-agents-none` (no agent): the empty state replaces
    tally and list. */
 
@@ -18,7 +19,7 @@
 		--ag: var(--bad);
 	}
 	[data-group='working'] {
-		--ag: var(--accent);
+		--ag: var(--live);
 	}
 	[data-group='done'] {
 		--ag: var(--ok);

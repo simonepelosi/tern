@@ -200,7 +200,7 @@ pub enum Create {
 impl Create {
 	/// Runs it with `config` on this machine, then finds the new worktree's
 	/// root.
-	#[cfg(desktop)]
+	#[cfg(native)]
 	pub fn run(&self, config: &GitConfig) -> Found {
 		let made = match self {
 			Self::Init { dir, branch } => crate::ops::init(config, dir, branch),

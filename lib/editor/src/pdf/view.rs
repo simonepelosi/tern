@@ -341,6 +341,8 @@ pub struct PdfView {
 	outline_list:    NodeId,
 	/// `.ed-pdf-scroll` native scroll viewport.
 	scroll:          NodeId,
+	/// Shared overlay scrollbar attached to [`Self::scroll`].
+	scrollbar:       stencil_kit::ScrollbarHandle,
 	/// `.ed-pdf-canvas` painted multi-page surface.
 	canvas:          NodeId,
 	/// `.ed-pdf-overlay` password prompt or error card.
@@ -458,7 +460,16 @@ pub struct PdfView {
 impl PdfView {
 	/// Mounts a PDF viewer into `parent` and its toolbar controls into `tools`.
 	pub fn mount(ui: &mut Document, parent: NodeId, tools: NodeId, waker: &Wake) -> PdfHandle {
-		let (mut sidebar, mut outline_list, mut scroll, mut canvas, mut overlay, mut find_host) = (
+		let (
+			mut shell,
+			mut sidebar,
+			mut outline_list,
+			mut scroll,
+			mut canvas,
+			mut overlay,
+			mut find_host,
+		) = (
+			NodeId::default(),
 			NodeId::default(),
 			NodeId::default(),
 			NodeId::default(),
@@ -468,7 +479,7 @@ impl PdfView {
 		);
 		let root = ui!(retain ui, parent =>
 			<div class="ed-pdf" tabindex="0" role="document" aria-label="PDF document">
-				<div class="ed-pdf-shell">
+				<div ref={&mut shell} class="ed-pdf-shell">
 					<aside ref={&mut sidebar} class="ed-pdf-outline ed-off" aria-label="Document outline">
 						<div class="ed-pdf-outline-head">
 							<span class="ed-pdf-outline-title">"Outline"</span>
@@ -483,6 +494,7 @@ impl PdfView {
 				<div ref={&mut find_host} class="ed-findhost"/>
 			</div>
 		);
+		let scrollbar = stencil_kit::Scrollbar::attach(ui, shell, scroll).observe_content(ui, canvas);
 
 		let (
 			mut outline_slot,
@@ -644,6 +656,7 @@ impl PdfView {
 			sidebar,
 			outline_list,
 			scroll,
+			scrollbar,
 			canvas,
 			overlay,
 			pw_input: None,
@@ -1905,7 +1918,12 @@ impl PdfView {
 		scene.scale = scale;
 		scene.rotation = self.rotation;
 
-		let canvas_w = vp_w.max(max_pt_w * scale + STAGE_PAD_X * 2.0).ceil();
+		let content_w = max_pt_w * scale + STAGE_PAD_X * 2.0;
+		let canvas_w = if content_w <= vp_w + 0.5 {
+			vp_w
+		} else {
+			content_w.ceil()
+		};
 		let mut y = STAGE_PAD_Y;
 		for page in &mut scene.pages {
 			let sz = eff_size(page.base_size);
@@ -1915,13 +1933,19 @@ impl PdfView {
 			page.rect = Rect::new(x, y, w, h);
 			y += h + PAGE_GAP;
 		}
-		let canvas_h = (y - PAGE_GAP + STAGE_PAD_Y).max(vp_h).ceil();
+		let content_h = y - PAGE_GAP + STAGE_PAD_Y;
+		let canvas_h = if content_h <= vp_h + 0.5 {
+			vp_h
+		} else {
+			content_h.ceil()
+		};
 		drop(scene);
 
 		self.canvas_size = Size::new(canvas_w, canvas_h);
 		ui.style(self.canvas)
 			.set(P::Width, Length::Px(canvas_w))
 			.set(P::Height, Length::Px(canvas_h));
+		self.scrollbar.sync_flash(ui);
 	}
 
 	/// Checks for viewport resize or scroll movement, updates `current_page`,

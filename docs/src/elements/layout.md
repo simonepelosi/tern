@@ -26,7 +26,7 @@ which size a node inside its parent `col` or `row`, and `hidden`. They go on the
 | --- | --- | --- |
 | `grow` | number | Inline `flex-grow` |
 | `shrink` | number | Inline `flex-shrink` |
-| `basis` | number or `"content"` | A number is a fraction of the parent (`0.5` → `flex-basis: 50%`). `"content"` sets `flex-basis: auto` and `flex-shrink: 0`: the node keeps its content size. Other values are ignored |
+| `basis` | number, `"<n>ch"`, `"<n>lines"` or `"content"` | A number is a fraction of the parent (`0.5` → `flex-basis: 50%`). `"60ch"` is 60 character cells and `"10lines"` ten text lines, in each viewer's own font. `"content"` sets `flex-basis: auto` and `flex-shrink: 0`: the node keeps its content size. Negative or other values are ignored |
 | `min` | `{ w?, h? }` | Inline `min-width` / `min-height` |
 | `max` | `{ w?, h? }` | Inline `max-width` / `max-height`. A `max.h` also adds class `sf-clip` (`overflow: hidden`), and `sf-clipped` while it cuts something, whose last two lines then fade out. To keep what runs past reachable, use [`scroll`](#scroll) |
 | `hidden` | boolean | Adds `sf-hidden` (`display: none !important`) |
@@ -140,6 +140,10 @@ return {
 A horizontal flex row (`display: flex; flex-direction: row; align-items: center; min-width: 0`). Every direct child
 gets `min-width: 0`, so long text shrinks and truncates instead of pushing the row wider. Children are vertically
 centered unless `align` says otherwise.
+
+With `wrap = true`, children that don't fit on a line move to the next. Give each a `basis` such as `"60ch"` and
+`grow = 1` for columns that stack where the pane is narrow: a child alone on its line shrinks below its basis when there
+is less room. Each window showing the surface wraps by its own width.
 
 A row's children are always laid out. Empty rows get `sf-void` exactly like columns (see [`col`](#col)); a `row` with `grow > 0`
 and no children stays as a spacer, which is the usual way to push the following children to the far end.

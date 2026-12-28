@@ -32,18 +32,13 @@ impl Titles {
 	) -> Result<Self, String> {
 		let mut doc = Document::new();
 		doc.fonts
-			.add_face_data(
-				"Geist",
-				include_bytes!("../../theme-geist/fonts/GeistVariable.ttf").as_slice(),
-				(100., 900.),
-				false,
-			)
+			.add_face_data("Geist", stencil_fonts_geist::GEIST.as_slice(), (100., 900.), false)
 			.map_err(|e| e.to_string())?;
 		if card.is_some_and(|c| c.install.is_some()) {
 			doc.fonts
 				.add_face_data(
 					"Ioskeley Mono Term",
-					include_bytes!("../../theme-geist/fonts/IoskeleyMonoTerm-Regular.ttf").as_slice(),
+					stencil_fonts_geist::IOSKELEY_MONO.as_slice(),
 					(400., 400.),
 					false,
 				)

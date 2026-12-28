@@ -59,6 +59,8 @@ func TestPointersSayZero(t *testing.T) {
 		{ui.Code{Text: "x", Start: new(0)}, `{"start":0,"text":"x"}`},
 		{ui.Editor{Field: ui.Field{Text: "ab", Cursor: new(0)}}, `{"cursor":0,"text":"ab"}`},
 		{ui.Col{Common: ui.Common{Shrink: new(0.0), Grow: 1}}, `{"grow":1,"shrink":0}`},
+		{ui.Col{Common: ui.Common{Basis: ui.BasisCh(60)}}, `{"basis":"60ch"}`},
+		{ui.Col{Common: ui.Common{Basis: ui.BasisLines(2.5)}}, `{"basis":"2.5lines"}`},
 		{ui.Col{Common: ui.Common{Transition: ui.TransitionLayout, TransitionMs: new(300.0), MotionKey: "card-7"}}, `{"motionKey":"card-7","transition":"layout","transitionMs":300}`},
 		{ui.Col{Common: ui.Common{Drag: "reorder-layer", Drop: "move-fact"}}, `{"drag":"reorder-layer","drop":"move-fact"}`},
 		{ui.Tool{Collapsible: true, Collapsed: new(false)}, `{"collapsed":false,"collapsible":true}`},

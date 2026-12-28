@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
 	DRect, DSize, ImageEncoding, WebAnswer, WebViewSnapshot, WebWorld,
-	webdrive::{EXTENT, MAX_PIXELS},
+	webdrive::{EXTENT, MAX_PIXELS, web_scratch},
 };
 
 /// How long a WPE page may take to draw a capture's frame (ms).
@@ -183,18 +183,19 @@ pub fn pdf(inner: &Rc<Inner>, call: u64) -> Option<Result<WebAnswer, String>> {
 		});
 		return None;
 	}
-	static PRINTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-	let n = PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-	let path = std::env::temp_dir().join(format!("stencil-print-{}-{n}.pdf", std::process::id()));
+	let dir = match web_scratch() {
+		Ok(dir) => dir,
+		Err(e) => return Some(Err(format!("pdf: {e}"))),
+	};
+	let path = dir.path().join("page.pdf");
 	let file = path.clone();
 	page.print_pdf(&path, move |result| {
 		let result = result.and_then(|()| {
-			let data = std::fs::read(&file).map_err(|e| format!("pdf: {e}"));
-			if let Err(e) = std::fs::remove_file(&file) {
-				tracing::debug!(error = %e, "cannot remove the printed pdf");
-			}
-			data.map(WebAnswer::Pdf)
+			std::fs::read(&file)
+				.map(WebAnswer::Pdf)
+				.map_err(|e| format!("pdf: {e}"))
 		});
+		drop(dir);
 		if let Err(e) = &result {
 			tracing::warn!(error = %e, "web pdf failed");
 		}

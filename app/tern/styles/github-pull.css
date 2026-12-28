@@ -10,6 +10,7 @@
 @scope (.gh) {
 	/* ---------- the page */
 	.gh-pv {
+		position: relative;
 		--gh-pv-max: 1180px;
 		--gh-gut: 32px;
 		flex: 1;
@@ -176,7 +177,6 @@
 		flex: 1;
 		min-height: 0;
 		overflow-y: auto;
-		scrollbar-width: thin;
 	}
 	.gh-pv-convo {
 		display: grid;

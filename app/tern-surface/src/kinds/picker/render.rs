@@ -343,9 +343,17 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 		.and_then(|o| o.get("caret"))
 		.and_then(Value::as_str)
 		.map(str::to_owned);
-	ps.at_composer = (anchor.and_then(Value::as_str) == Some("composer") || anchor_caret.is_some())
+	let at_composer = (anchor.and_then(Value::as_str) == Some("composer") || anchor_caret.is_some())
 		&& ps.phone.is_none();
-	ps.anchor_caret = if ps.at_composer { anchor_caret } else { None };
+	let anchor_caret = anchor_caret.filter(|_| at_composer);
+	// Another anchor is another place: no height held for the last one picks
+	// the side of this one.
+	let reanchored = at_composer != ps.at_composer || anchor_caret != ps.anchor_caret;
+	if reanchored {
+		ps.hold_h = 0.0;
+	}
+	ps.at_composer = at_composer;
+	ps.anchor_caret = anchor_caret;
 	if !ps.at_composer && ps.placed.take().is_some() {
 		ui.remove_class(root, "at-composer");
 		ui.remove_class(root, "drop");
@@ -509,7 +517,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 	let moved =
 		changed(&mut ps.drawn, "scope", get("scope")) | changed(&mut ps.drawn, "tab", get("tab"));
 	ps.reveal_scope |= moved;
-	ps.rescoped |= moved && !opened;
+	ps.reshaped |= moved && !opened;
 	let scope_style = p.str("scopeStyle");
 	let rail = scope_style == Some("rail");
 	ui.toggle_class(root, "sc-rail", rail);
@@ -836,7 +844,12 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 	if changed(&mut ps.drawn, "level", get("level"))
 		&& let Some(lv) = &mut ps.level
 	{
+		let shown = lv.shown();
 		picker_level::draw(ui, lv, p.obj("level"));
+		ps.reshaped |= shown != lv.shown() && !opened;
+	}
+	if opened || reanchored {
+		ps.level_held = ps.level.as_ref().is_some_and(picker_level::Level::shown);
 	}
 	if let Some(ph) = &mut ps.phone {
 		picker_phone::render(ui, ph, &ps.drawn, p.get("level").is_some(), cx.surface.speaks_omp());

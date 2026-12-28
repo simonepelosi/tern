@@ -226,6 +226,37 @@ impl WebViews {
 			grabbing: RefCell::new(None),
 		});
 		self.views.borrow_mut().push(Rc::clone(&web));
+		// Opt-in out-of-process ABHost over shared-memory arena
+		// (`STENCIL_WEBKIT=agent`), falling back to in-process WPE/GTK when
+		// ABHost is unavailable or older than `shm`.
+		let use_agent = proxy.is_none()
+			&& std::env::var_os("STENCIL_WEBKIT").is_some_and(|v| v == "agent")
+			&& crate::webengine::agent::verdict().is_none()
+			&& crate::webengine::wpe::host().is_some();
+		if use_agent {
+			let waker = std::sync::Arc::clone(&shared.waker);
+			let wake = stencil_thread::Wake::new(move || {
+				waker.send(crate::linux::shared::Message::WebHost);
+			});
+			let events = Rc::clone(&self.events);
+			let report = Box::new(move |event| events.borrow_mut().push((id, event)));
+			match crate::webengine::agent::Host::get(caps, wake)
+				.and_then(|host| host.page(web.store.as_deref(), url, report, sink(&web), |_| {}))
+			{
+				Ok(page) => {
+					let resumed = page.resumed();
+					web.page.replace(Some(Page::Agent(page)));
+					self.place(win, id, rect, None);
+					if !url.is_empty() && !resumed {
+						web.with_page(|page| page.load(url));
+					}
+					return id;
+				},
+				Err(why) => {
+					tracing::warn!(error = %why, "ABHost unavailable on Linux; falling back to in-process engine");
+				},
+			}
+		}
 		let engine = match Engine::get(caps) {
 			Ok(engine) => engine,
 			Err(why) => {
@@ -391,8 +422,23 @@ impl WebViews {
 		let Some(dir) = engine::store_dir(store) else {
 			return;
 		};
+		if let Some(host) = crate::webengine::agent::Host::running() {
+			let pages: Vec<Weak<Web>> = self
+				.views
+				.borrow()
+				.iter()
+				.filter(|web| web.store.as_ref() == Some(&dir))
+				.map(Rc::downgrade)
+				.collect();
+			host.clear(&dir, move || {
+				for web in pages.iter().filter_map(Weak::upgrade) {
+					web.with_page(|page| page.go(WebNav::Reload));
+				}
+			});
+		}
 		let Some(engine) = Engine::loaded() else {
 			engine::remove_store(&dir);
+			crate::webengine::agent::remove_profile(&dir);
 			return;
 		};
 		let erased: Vec<(String, Vec<Weak<Web>>)> = {
@@ -443,6 +489,12 @@ impl WebViews {
 			tracing::debug!(id = id.0, call, "web call refused: no such web view");
 			return Some(Err(format!("no web view {}", id.0)));
 		};
+		if let Ok(page) = web.page.try_borrow()
+			&& let Some(Page::Agent(page)) = page.as_ref()
+		{
+			let clipboard = SystemClipboard(Rc::downgrade(&win.shared));
+			return page.call(call, op, clipboard);
+		}
 		let Some(engine) = Engine::loaded() else {
 			tracing::debug!(id = id.0, call, "web call refused: no web engine");
 			return Some(Err(stencil_i18n::tr!("web_error.no_engine").into_owned()));
@@ -1032,15 +1084,24 @@ impl WebViews {
 		let Some(web) = self.find(id) else {
 			return;
 		};
-		let name = match command {
-			EditCommand::Undo => c"Undo",
-			EditCommand::Redo => c"Redo",
-			EditCommand::Cut => c"Cut",
-			EditCommand::Copy => c"Copy",
-			EditCommand::Paste => c"Paste",
-			EditCommand::SelectAll => c"SelectAll",
+		let (agent_edit, name) = match command {
+			EditCommand::Undo => (crate::webengine::agent::Edit::Undo, c"Undo"),
+			EditCommand::Redo => (crate::webengine::agent::Edit::Redo, c"Redo"),
+			EditCommand::Cut => (crate::webengine::agent::Edit::Cut, c"Cut"),
+			EditCommand::Copy => (crate::webengine::agent::Edit::Copy, c"Copy"),
+			EditCommand::Paste => (crate::webengine::agent::Edit::Paste, c"Paste"),
+			EditCommand::SelectAll => (crate::webengine::agent::Edit::SelectAll, c"SelectAll"),
 			_ => return,
 		};
+		if let Ok(page) = web.page.try_borrow()
+			&& let Some(Page::Agent(page)) = page.as_ref()
+		{
+			#[cfg(feature = "webview-drive")]
+			page.edit(agent_edit, SystemClipboard(Rc::downgrade(&win.shared)));
+			#[cfg(not(feature = "webview-drive"))]
+			let _ = (agent_edit, page);
+			return;
+		}
 		if clipboard(win, &web, command, false) {
 			return;
 		}

@@ -41,6 +41,8 @@ pub const METER: Sheet = sheet!("../styles/meter.css");
 pub const JSON_TREE: Sheet = sheet!("../styles/json-tree.css");
 /// Decks of cards stacked in depth.
 pub const CARD_STACK: Sheet = sheet!("../styles/card-stack.css");
+/// Shared overlay scrollbar (`.kit-bar`).
+pub const SCROLLBAR: Sheet = sheet!("../styles/scrollbar.css", rail);
 
 /// The widget sheets in cascade order, after a theme's skins
 /// ([`crate::install`]).
@@ -58,6 +60,7 @@ pub const SHEETS: &[Sheet] = &[
 	METER,
 	JSON_TREE,
 	CARD_STACK,
+	SCROLLBAR,
 ];
 
 /// Adds `sheets` to `doc` in order, after every sheet so far, kit's

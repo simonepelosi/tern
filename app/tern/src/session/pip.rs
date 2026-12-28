@@ -721,6 +721,7 @@ mod tests {
 	#[test]
 	fn a_focused_pip_names_its_tab_after_its_owner() {
 		let (mut s, a, b) = two();
+		s.rename_tab(None);
 		for (id, title) in [(a, "vim notes.md"), (b, "Example Domain")] {
 			s.pane_mut(id).expect("pane").title = title.to_owned();
 		}

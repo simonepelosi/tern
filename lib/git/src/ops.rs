@@ -3,14 +3,16 @@
 
 use std::path::PathBuf;
 
-#[cfg(desktop)]
+#[cfg(native)]
 pub use exec::{clone, execute, init};
-#[cfg(desktop)]
-pub(crate) use exec::{current_branch, delete_branches, git, git_input, kind, rev, switch_to};
+#[cfg(native)]
+pub(crate) use exec::{
+	current_branch, delete_branches, git, git_input, kind, operand, rev, switch_to,
+};
 
 use crate::model::{LfsOp, LineSel, Oid, PullMode, Record, ResetMode, Scope};
 
-#[cfg(desktop)]
+#[cfg(native)]
 mod exec;
 #[cfg(test)]
 pub(crate) use exec::{local_exists, tests};
@@ -110,7 +112,7 @@ pub enum Op {
 	},
 	/// Delete local branches in one go (none checked out in any worktree).
 	DeleteBranches(Vec<String>),
-	/// Delete a branch on its remote (`git push <remote> --delete <name>`).
+	/// Delete a branch on its remote.
 	DeleteRemoteBranch {
 		/// The remote.
 		remote: String,
@@ -199,7 +201,7 @@ pub enum Op {
 	},
 	/// Remove a remote.
 	RemoveRemote(String),
-	/// Write `git format-patch -1 <id> --stdout` to a file.
+	/// Write a commit as a mailbox patch.
 	SavePatch {
 		/// The commit.
 		id:   Oid,

@@ -157,79 +157,31 @@
 	pointer-events: none;
 }
 
-/* ---------- scrollbar (kit's rail: the thumb, the git changes, find and
-   occurrence ticks; a press on a mark goes there). Over the text it appears
-   while scrolling (.on) or under the pointer, fades after, and widens under
-   the pointer and while dragged. */
+/* ---------- scrollbar: shares .kit-bar (kit/styles/scrollbar.css); here
+   only the editor's mark colors and the inline/railed layout hooks. */
 .ed-sbar {
-	-stencil-rail-thumb: light-dark(rgba(0, 0, 0, 0.28), rgba(255, 255, 255, 0.3));
 	-stencil-rail-find: rgba(245, 177, 61, 0.9);
 	-stencil-rail-occur: var(--accent);
 	-stencil-rail-error: var(--bad);
 	-stencil-rail-warn: var(--warn);
-	position: absolute;
-	top: 2px;
-	bottom: 2px;
-	right: 2px;
-	width: 6px;
-	z-index: 3;
-	opacity: 0;
-	display: none;
-	transition:
-		opacity 0.25s var(--ease),
-		width 0.15s var(--ease);
-	&.has {
-		display: block;
-	}
-	&.on,
-	.ed-code:hover &.has:hover,
-	&.drag {
-		opacity: 1;
-	}
-	&:hover,
-	&.drag {
-		width: 9px;
-	}
 	.ed-code.inline & {
 		display: none;
 	}
 }
-/* A railed view (CodeView::set_railed: a file's view) stands the rail beside
-   the text as the git block's rail: its marks and viewport thumb always
-   shown, but no trough at rest; under the pointer (or a drag) it widens and
-   takes a quiet track. The text stops short of it. */
+/* A railed view (CodeView::set_railed: a file's view) reserves the rail's
+   column so text never runs under its marks, keeping .kit-bar's thumb and
+   floating glass platter intact. */
 .ed-code.railed {
-	--ed-rail-inset: 3px;
-	--ed-rail-w: 11px;
 	> .ed-text {
-		right: calc(var(--ed-rail-inset) + var(--ed-rail-w) + 2px);
+		right: 17px;
 	}
-	/* the find bar floats clear of the rail */
 	> .ed-findhost {
 		right: 4px;
 	}
-	> .ed-sbar {
-		-stencil-rail-thumb: light-dark(rgb(24 26 44 / 10%), rgb(255 255 255 / 10%));
-		-stencil-rail-edge: transparent;
-		display: block;
-		top: 4px;
-		bottom: 4px;
-		right: var(--ed-rail-inset);
-		width: 8px;
+	> .ed-sbar.marked {
+		pointer-events: auto;
+		visibility: visible;
 		opacity: 1;
-		border-radius: 4px;
-		background: transparent;
-		transition:
-			width 0.2s var(--ease),
-			background-color 0.2s var(--ease),
-			-stencil-rail-thumb 0.2s var(--ease);
-		&:hover,
-		&.drag {
-			width: var(--ed-rail-w);
-			background: var(--fill-2);
-			-stencil-rail-thumb: light-dark(rgb(24 26 44 / 14%), rgb(255 255 255 / 14%));
-			transition: none;
-		}
 	}
 }
 

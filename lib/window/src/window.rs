@@ -182,8 +182,7 @@ pub struct DocWindow<D: Doc> {
 	/// The window left the screen and has yet to let go of the renderer's
 	/// spares ([`Self::trim_unseen`]).
 	left_screen:            bool,
-	/// [`Self::trim_unseen`] waits for the wake that follows the frame the
-	/// renderer's courier thread has.
+	/// [`Self::trim_unseen`] waits for the courier or the GPU to finish.
 	trim_waits:             bool,
 	/// The device was lost ([`Gpu::lost`]) and the app told
 	/// ([`GpuPolicy::lost`](crate::GpuPolicy::lost)): frames render no more,
@@ -2055,6 +2054,16 @@ impl<D: Doc> DocWindow<D> {
 		handled
 	}
 
+	/// An event or wake can retire another image long after the window
+	/// left the screen. No frame need follow to hand it back.
+	fn trim_after_turn(&mut self, host: &mut Host, pending: bool) {
+		#[cfg(target_os = "macos")]
+		let pending = pending || self.doc.ui().has_removed_images();
+		if pending {
+			self.trim_unseen(host);
+		}
+	}
+
 	/// Lets go of memory while the window is out of sight, where the frame
 	/// that would do it may only run once it is back in view. Never waits for
 	/// the renderer's courier thread, which the GPU or the window server can
@@ -2079,10 +2088,17 @@ impl<D: Doc> DocWindow<D> {
 				return;
 			}
 		}
+		#[cfg(target_os = "macos")]
+		self.doc.ui().release_removed_images(&mut self.renderer);
 		if std::mem::take(&mut self.left_screen) {
 			self.renderer.release_spares(&self.gpu);
 		}
 		trim(&mut self.renderer, &self.gpu, &mut self.short_of_memory, host);
+		#[cfg(target_os = "macos")]
+		{
+			let proxy = host.proxy();
+			self.trim_waits = self.renderer.when_images_idle(move || proxy.wake());
+		}
 	}
 
 	/// Dispatches one platform event (see [`PlatformApp::event`]) that
@@ -2923,10 +2939,7 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		self.sync(host);
 		self.deliver_queued(host);
 		host.request_frame();
-		if self.left_screen || self.short_of_memory {
-			// After the app let go of what is out of sight.
-			self.trim_unseen(host);
-		}
+		self.trim_after_turn(host, self.left_screen || self.short_of_memory);
 		handled
 	}
 
@@ -2963,9 +2976,7 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		let now = ((host.now() - self.start) * 1000.0).max(self.now);
 		let wait = self.paced(now).unwrap_or(0.0);
 		self.deliver_queued(host);
-		if self.trim_waits {
-			self.trim_unseen(host);
-		}
+		self.trim_after_turn(host, self.trim_waits);
 		host.request_frame_after(wait);
 	}
 }

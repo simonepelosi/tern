@@ -101,7 +101,7 @@ use crate::{
 	WebAnswer, WebCall, WebCookie, WebEdit, WebInput, WebPageEvent, WebScript, WebViewEvent,
 	WebViewId, WebWorld,
 	webdrive::{
-		ARGS, EXTENT, FRAME, MAX_PIXELS, MESSAGE, eval_body, host_allowed, host_of, tagged,
+		ARGS, AllowedHosts, EXTENT, FRAME, MAX_PIXELS, MESSAGE, eval_body, host_of, tagged,
 		unique_path,
 	},
 	webview::SCRIPT_WORLD,
@@ -189,7 +189,7 @@ struct State {
 	/// The last download id given.
 	last_load:     u64,
 	/// The hosts navigations and loads may go to.
-	allow:         Option<Vec<String>>,
+	allow:         Option<AllowedHosts>,
 	/// The `*` resource filter is registered.
 	filtering:     bool,
 	/// HTTP authentication's user name and password.
@@ -681,14 +681,14 @@ impl Inner {
 		Ok(())
 	}
 
-	/// Whether [`WebCall::Allow`]'s hosts keep `uri` out (the page's private
-	/// origin and addresses without a host stay in).
+	/// Whether the active [`WebCall::Allow`] policy keeps `uri` out.
 	fn blocks(&self, uri: &str) -> bool {
-		let state = self.state.borrow();
-		let Some(hosts) = &state.allow else {
-			return false;
-		};
-		!Scope::owns(self.id, uri) && host_of(uri).is_some_and(|host| !host_allowed(&host, hosts))
+		self
+			.state
+			.borrow()
+			.allow
+			.as_ref()
+			.is_some_and(|allow| !allow.permits(uri))
 	}
 
 	/// A navigation of the page or a frame starts: canceled and reported
@@ -1416,12 +1416,9 @@ impl Inner {
 	/// [`WebCall::Allow`]: keeps `hosts`, registering the `*` resource filter
 	/// while there are any (removing it without).
 	fn allow(&self, web: &ICoreWebView2, hosts: Option<Vec<String>>) -> Result<WebAnswer, String> {
+		let hosts = hosts.map(AllowedHosts::new).transpose()?;
 		let filter = hosts.is_some();
-		let filtering = {
-			let mut state = self.state.borrow_mut();
-			state.allow = hosts;
-			state.filtering
-		};
+		let filtering = self.state.borrow().filtering;
 		if filter != filtering {
 			// SAFETY: (un)registering a resource filter on a live web view on
 			// its thread.
@@ -1437,8 +1434,10 @@ impl Inner {
 				tracing::warn!(error = %e, filter, "WebView2 refused the allowed-hosts filter");
 				return Err(format!("allow: {}", e.message()));
 			}
-			self.state.borrow_mut().filtering = filter;
 		}
+		let mut state = self.state.borrow_mut();
+		state.filtering = filter;
+		state.allow = hosts;
 		Ok(WebAnswer::Done)
 	}
 

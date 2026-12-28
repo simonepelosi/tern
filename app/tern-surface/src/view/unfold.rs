@@ -130,7 +130,7 @@ impl View {
 		}
 		for id in std::mem::take(&mut fold.stuck) {
 			if let Some(m) = st.nodes.get_mut(&id) {
-				kinds::scroll::release(ui, m, st.zoom);
+				kinds::scroll::release(ui, m);
 			}
 		}
 		st.scrolling.unfold = None;

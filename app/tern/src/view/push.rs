@@ -449,6 +449,11 @@ pub fn sync(app: &mut Tern) {
 	hold(app);
 	if !app.push.asked
 		&& super::notices::asks_ahead(&app.session.settings.agents, app.session.hosts())
+		&& app
+			.session
+			.hosts()
+			.iter()
+			.any(|host| pushes(&app.session, host) && host.link.state == HostState::Connected)
 	{
 		app.push.asked = true;
 		app.system.register_push();
@@ -522,6 +527,15 @@ fn link<'a>(session: &'a Session, host: &Host) -> Option<&'a crate::daemon::clie
 	attached.then(|| session.screen_client(host.id)).flatten()
 }
 
+/// Whether `host` may push: a remote host, but not the demo computer, which
+/// runs inside this app and tells it everything itself.
+fn pushes(session: &Session, host: &Host) -> bool {
+	!host.is_local()
+		&& !session
+			.host_spec(host.id)
+			.is_some_and(|spec| spec.is_demo())
+}
+
 /// Tells the system whose pushes the app in front shows by itself: those of
 /// the hosts that answer it now. One it lost, or never reached, says nothing
 /// here, so its push shows as ever. Older hosts push for every window but
@@ -561,7 +575,7 @@ fn changed(app: &Tern) -> bool {
 		|| !session
 			.hosts()
 			.iter()
-			.filter(|h| !h.is_local())
+			.filter(|h| pushes(session, h))
 			.map(|h| (h.address(), h.name.as_str(), link(session, h).is_some()))
 			.eq(
 				seen
@@ -579,7 +593,12 @@ fn want(app: &mut Tern) {
 	let before = app.push.seen.take();
 	let mut hosts = Vec::new();
 	let mut wants = Vec::new();
-	for host in app.session.hosts().iter().filter(|h| !h.is_local()) {
+	for host in app
+		.session
+		.hosts()
+		.iter()
+		.filter(|h| pushes(&app.session, h))
+	{
 		let client = link(&app.session, host);
 		let conn = client.map(|client| {
 			let kept = before
@@ -611,7 +630,10 @@ fn want(app: &mut Tern) {
 	}
 	// A saved host out of the window (disconnected, not forgotten) keeps
 	// its grant.
-	for saved in remote::hosts() {
+	for saved in remote::hosts()
+		.into_iter()
+		.filter(|saved| !saved.spec.is_demo())
+	{
 		let address = saved.spec.to_string();
 		if !wants.iter().any(|w| w.address == address) {
 			let label = saved.name.unwrap_or_else(|| saved.spec.name());

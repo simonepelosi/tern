@@ -646,6 +646,47 @@ fn write_rar5_vint(mut val: u64, out: &mut Vec<u8>) {
 	}
 }
 
+/// Frames a RAR5 header body with its CRC-32 and size.
+fn frame_rar5_header(body: &[u8]) -> Vec<u8> {
+	let mut sized = Vec::new();
+	write_rar5_vint(body.len() as u64, &mut sized);
+	sized.extend_from_slice(body);
+	let mut out = Vec::with_capacity(4 + sized.len());
+	out.extend_from_slice(&crc32(&sized).to_le_bytes());
+	out.extend_from_slice(&sized);
+	out
+}
+
+/// Builds a RAR5 archive holding one symlink, `link` → `target`, whose header
+/// declares `name_size` and `target_size` whatever the real lengths are.
+fn pack_rar5_symlink(name_size: u64, target_size: u64) -> Vec<u8> {
+	let mut rec = Vec::new();
+	write_rar5_vint(5, &mut rec); // extra record type 5 = redirection
+	write_rar5_vint(1, &mut rec); // Unix symlink
+	write_rar5_vint(0, &mut rec); // flags
+	write_rar5_vint(target_size, &mut rec);
+	rec.extend_from_slice(b"target");
+	let mut extra = Vec::new();
+	write_rar5_vint(rec.len() as u64, &mut extra);
+	extra.extend_from_slice(&rec);
+
+	let mut file_hdr = Vec::new();
+	write_rar5_vint(2, &mut file_hdr); // header type 2 = file
+	write_rar5_vint(1, &mut file_hdr); // flags: extra area
+	write_rar5_vint(extra.len() as u64, &mut file_hdr);
+	for _ in 0..5 {
+		write_rar5_vint(0, &mut file_hdr); // file flags, size, attributes, compression, host OS
+	}
+	write_rar5_vint(name_size, &mut file_hdr);
+	file_hdr.extend_from_slice(b"link");
+	file_hdr.extend_from_slice(&extra);
+
+	let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+	out.extend_from_slice(&frame_rar5_header(&[1, 0, 0])); // main header
+	out.extend_from_slice(&frame_rar5_header(&file_hdr));
+	out
+}
+
 /// Builds a RAR4 stored archive.
 fn pack_rar4_stored(files: &[(&str, &[u8])]) -> Vec<u8> {
 	let mut out = vec![0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00];
@@ -703,15 +744,6 @@ fn pack_rar5(name: &str, data: &[u8], password: Option<&str>, encrypt_headers: b
 		}
 		padded
 	};
-	let frame_plain_hdr = |body: &[u8]| -> Vec<u8> {
-		let mut sized = Vec::new();
-		write_rar5_vint(body.len() as u64, &mut sized);
-		sized.extend_from_slice(body);
-		let mut out = Vec::with_capacity(4 + sized.len());
-		out.extend_from_slice(&crc32(&sized).to_le_bytes());
-		out.extend_from_slice(&sized);
-		out
-	};
 	let derive =
 		|pw: &str, salt: &[u8; 16], kdf_count: u8| -> ([u8; 32], [u8; 32], [u8; 8], [u8; 4]) {
 			type HmacSha256 = Hmac<Sha256>;
@@ -767,11 +799,11 @@ fn pack_rar5(name: &str, data: &[u8], password: Option<&str>, encrypt_headers: b
 		enc_hdr.extend_from_slice(&hdr_salt);
 		enc_hdr.extend_from_slice(&check);
 		enc_hdr.extend_from_slice(&csum);
-		out.extend_from_slice(&frame_plain_hdr(&enc_hdr));
+		out.extend_from_slice(&frame_rar5_header(&enc_hdr));
 	}
 
 	let push_block = |out: &mut Vec<u8>, body: &[u8], iv_seed: u8| {
-		let framed = frame_plain_hdr(body);
+		let framed = frame_rar5_header(body);
 		if let Some(key) = &hdr_key {
 			let iv = [iv_seed; 16];
 			out.extend_from_slice(&iv);
@@ -1282,6 +1314,125 @@ fn tar_and_all_compressed_tar_variants() {
 	}
 }
 
+/// One tar block group: a header of `kind` named `name`, plus its payload.
+fn append_tar_entry(
+	builder: &mut ::tar::Builder<Vec<u8>>,
+	kind: ::tar::EntryType,
+	name: &str,
+	data: &[u8],
+) {
+	let mut header = ::tar::Header::new_ustar();
+	header.set_entry_type(kind);
+	header.set_path(name).unwrap();
+	header.set_size(data.len() as u64);
+	header.set_cksum();
+	builder.append(&header, data).unwrap();
+}
+
+/// Encodes PAX `<len> <key>=<value>\n` records, where `len` counts itself.
+fn pax_records(records: &[(&str, &str)]) -> Vec<u8> {
+	let mut out = Vec::new();
+	for (key, value) in records {
+		let rest = key.len() + value.len() + 3;
+		let mut len = rest + 1;
+		while len != rest + len.to_string().len() {
+			len = rest + len.to_string().len();
+		}
+		writeln!(out, "{len} {key}={value}").unwrap();
+	}
+	out
+}
+
+#[test]
+fn tar_global_pax_names_apply_until_overridden() {
+	use ::tar::EntryType;
+
+	let mut builder = ::tar::Builder::new(Vec::new());
+	let global = pax_records(&[("path", "shared/name"), ("linkpath", "target"), ("mtime", "7")]);
+	append_tar_entry(&mut builder, EntryType::XGlobalHeader, "g", &global);
+	append_tar_entry(&mut builder, EntryType::Regular, "own", b"one");
+	let local = pax_records(&[("path", "local"), ("mtime", "9")]);
+	append_tar_entry(&mut builder, EntryType::XHeader, "x", &local);
+	append_tar_entry(&mut builder, EntryType::Symlink, "own", b"");
+	append_tar_entry(&mut builder, EntryType::XHeader, "x", &pax_records(&[("mtime", "11")]));
+	append_tar_entry(&mut builder, EntryType::Regular, "own", b"");
+	let raw = builder.into_inner().unwrap();
+
+	let ar = Archive::open(&raw, Format::Tar, Limits::DEFAULT).unwrap();
+	let seen: Vec<_> = ar
+		.entries()
+		.iter()
+		.map(|e| (e.path.as_str(), e.link_target.as_deref(), e.modified))
+		.collect();
+	assert_eq!(seen, [
+		("shared/name", None, Some(7)),
+		("local", Some("target"), Some(9)),
+		("shared/name", None, Some(11)),
+	]);
+	assert_eq!(ar.read("shared/name", Limits::DEFAULT).unwrap().as_ref(), b"one");
+}
+
+#[test]
+fn tar_global_pax_names_are_bounded_across_entries() {
+	use ::tar::EntryType;
+
+	let long = "a".repeat(250_000);
+	let blank = "/".repeat(250_000);
+	// (global key, its value, type of the zero-byte entries repeating it)
+	for (key, value, kind) in [
+		("path", &long, EntryType::Regular),
+		("linkpath", &long, EntryType::Symlink),
+		("linkpath", &long, EntryType::Link),
+		// Normalizes to nothing, so no entry is listed, but still costs work.
+		("path", &blank, EntryType::Regular),
+	] {
+		let mut builder = ::tar::Builder::new(Vec::new());
+		append_tar_entry(&mut builder, EntryType::XGlobalHeader, "g", &pax_records(&[(key, value)]));
+		for _ in 0..400 {
+			append_tar_entry(&mut builder, kind, "own", b"");
+		}
+		let raw = builder.into_inner().unwrap();
+		let tgz = gzip::tests::pack(&raw, None);
+		for (bytes, format) in [(&raw, Format::Tar), (&tgz, Format::TarGz)] {
+			assert!(
+				matches!(Archive::open(bytes, format, Limits::DEFAULT), Err(Error::TooLarge(_))),
+				"{key} on {kind:?} as {format:?}"
+			);
+		}
+	}
+}
+
+#[test]
+fn tar_with_many_long_names_of_its_own_opens() {
+	// 20 MB of names, more than entries may inherit from a global header.
+	let dir = "long-directory-name/".repeat(500);
+	let names: Vec<_> = (0..2_000).map(|i| format!("{dir}{i}")).collect();
+	let files: Vec<_> = names.iter().map(|name| (name.as_str(), &b""[..])).collect();
+
+	let raw = pack_tar(&files);
+	let ar = Archive::open(&raw, Format::Tar, Limits::DEFAULT).unwrap();
+	assert!(ar.entries().iter().map(|e| &e.path).eq(&names));
+}
+
+#[test]
+fn tar_hard_links_read_their_target() {
+	use ::tar::EntryType;
+
+	let mut builder = ::tar::Builder::new(Vec::new());
+	append_tar_entry(&mut builder, EntryType::Regular, "first", b"1");
+	append_tar_entry(&mut builder, EntryType::Regular, "Second", b"two");
+	for (name, target) in [("exact", "Second"), ("folded", "second")] {
+		let local = pax_records(&[("path", name), ("linkpath", target)]);
+		append_tar_entry(&mut builder, EntryType::XHeader, "x", &local);
+		append_tar_entry(&mut builder, EntryType::Link, "own", b"");
+	}
+	let raw = builder.into_inner().unwrap();
+
+	let ar = Archive::open(&raw, Format::Tar, Limits::DEFAULT).unwrap();
+	assert_eq!(ar.read("exact", Limits::DEFAULT).unwrap().as_ref(), b"two");
+	assert_eq!(ar.read("folded", Limits::DEFAULT).unwrap().as_ref(), b"two");
+}
+
 #[test]
 fn single_stream_compressors_and_limits() {
 	let body = b"line one\nline two\n".repeat(40);
@@ -1450,6 +1601,30 @@ fn archive_rar4_and_rar5_plain_and_encrypted() {
 
 	// Truncated RAR.
 	assert!(Archive::open(&rar5[..12], Format::Rar, Limits::DEFAULT).is_err());
+}
+
+#[test]
+fn rar5_lengths_past_their_area_are_rejected() {
+	let valid = pack_rar5_symlink(4, 6);
+	let ar = Archive::open(&valid, Format::Rar, Limits::DEFAULT).unwrap();
+	assert_eq!(ar.entries()[0].path, "link");
+	assert_eq!(ar.entries()[0].link_target.as_deref(), Some("target"));
+
+	// Sizes just past the area, and every size that would wrap an unchecked
+	// `cursor + size` back into the archive.
+	let wrapping = (0..=valid.len() as u64).map(|back| u64::MAX - back);
+	for size in [64, i64::MAX as u64].into_iter().chain(wrapping) {
+		let name = pack_rar5_symlink(size, 6);
+		assert!(
+			matches!(Archive::open(&name, Format::Rar, Limits::DEFAULT), Err(Error::Malformed(_))),
+			"name size {size:#x}"
+		);
+
+		// A redirection record that does not fit is ignored, like an unknown one.
+		let target = pack_rar5_symlink(4, size);
+		let ar = Archive::open(&target, Format::Rar, Limits::DEFAULT).unwrap();
+		assert_eq!(ar.entries()[0].link_target, None, "target size {size:#x}");
+	}
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

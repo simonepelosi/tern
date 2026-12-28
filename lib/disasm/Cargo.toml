@@ -22,10 +22,12 @@ stencil-cfg.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 flate2.workspace = true
 flume.workspace = true
+getrandom.workspace = true
 sha2.workspace = true
 stencil-os.workspace = true
 stencil-thread.workspace = true
 tar.workspace = true
+tempfile.workspace = true
 ureq.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -35,7 +37,6 @@ libc.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

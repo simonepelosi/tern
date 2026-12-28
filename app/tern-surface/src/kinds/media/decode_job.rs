@@ -12,13 +12,17 @@ use parking_lot::Mutex;
 #[cfg(native)]
 use stencil_thread::Qos;
 
+use super::Cut;
+
 /// Premultiplied decoded frames, ready for a UI-thread upload.
 type Raster = super::Decoded;
 
 /// Source and result, shared with one pool job.
 struct State {
 	bytes:    Option<Arc<[u8]>>,
-	/// The longest side it decodes to ([`super::decode`]).
+	/// What it decodes to ([`super::decode`]).
+	cut:      Cut,
+	/// The longest side it decodes to.
 	side:     u32,
 	#[expect(clippy::option_option, reason = "outer: finished; inner: decode succeeded")]
 	result:   Option<Option<Raster>>,
@@ -31,16 +35,16 @@ struct Shared(Mutex<State>);
 impl Shared {
 	/// Decodes without holding the result lock.
 	fn run(&self) {
-		let (bytes, side) = {
+		let (bytes, cut, side) = {
 			let mut state = self.0.lock();
 			if state.canceled {
 				return;
 			}
-			(state.bytes.take(), state.side)
+			(state.bytes.take(), state.cut, state.side)
 		};
 		let Some(bytes) = bytes else { return };
 		let _span = tracing::trace_span!("surface_image_decode", bytes = bytes.len()).entered();
-		let decoded = super::decode(&bytes, side);
+		let decoded = super::decode(&bytes, cut, side);
 		self.finish(decoded);
 	}
 
@@ -58,11 +62,12 @@ impl Shared {
 pub(super) struct Job(Arc<Shared>);
 
 impl Job {
-	/// Queues shared source bytes to decode to at most `side` px a side;
-	/// never decodes in this call.
-	pub(super) fn start(bytes: Arc<[u8]>, side: u32) -> Self {
+	/// Queues shared source bytes to decode to their `cut`, at most `side` px
+	/// a side; never decodes in this call.
+	pub(super) fn start(bytes: Arc<[u8]>, cut: Cut, side: u32) -> Self {
 		let shared = Arc::new(Shared(Mutex::new(State {
 			bytes: Some(bytes),
+			cut,
 			side,
 			result: None,
 			canceled: false,

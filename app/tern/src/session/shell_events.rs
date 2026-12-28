@@ -21,13 +21,21 @@ pub const OMP_SESSION_VAR: &str = "omp_session_file";
 pub const ACP_SESSION_VAR: &str = "tern_acp_session";
 
 /// Validates an omp session file path: an absolute path ending in `.jsonl`
-/// without control characters.
+/// without control characters. On Windows an omp in WSL reports a POSIX path,
+/// which [`host_omp_session`] tells apart.
 pub fn parse_omp_session(value: &str) -> Option<&str> {
 	let path = Path::new(value);
-	(path.is_absolute()
+	((path.is_absolute() || value.starts_with('/'))
 		&& path.extension().is_some_and(|ext| ext == "jsonl")
 		&& !value.chars().any(char::is_control))
 	.then_some(value)
+}
+
+/// Omp session file `file` as this machine's own programs open it: `None` on
+/// Windows for the POSIX path an omp in WSL reports.
+pub fn host_omp_session(file: &str) -> Option<&Path> {
+	let path = Path::new(file);
+	path.is_absolute().then_some(path)
 }
 
 /// Validates a `tern acp` chat session identifier: `<agent>:<session>`, where
@@ -254,6 +262,12 @@ mod tests {
 		}
 		assert_eq!(tracker.handle, Some(SessionHandle::Omp(session_path.to_owned())));
 
+		// An omp in WSL reports a POSIX path on Windows too.
+		assert_eq!(
+			classify_user_var(OMP_SESSION_VAR, Some("/home/me/.omp/s.jsonl")),
+			Some(HandleVar::OmpSession(Some(String::from("/home/me/.omp/s.jsonl"))))
+		);
+
 		// Clearing ACP does not clear an active omp handle.
 		tracker.apply_var(HandleVar::AcpSession(None));
 		assert!(matches!(tracker.handle, Some(SessionHandle::Omp(_))));
@@ -346,7 +360,7 @@ mod tests {
 			ShellEvent::PromptState { state: ShellState::default(), new_prompt: true }
 		);
 		assert_eq!(classify_event(Event::Bell), ShellEvent::Bell);
-		let status = Update { record: None, entered: true };
+		let status = Update { record: None, entered: true, mapped: false };
 		assert_eq!(classify_event(Event::Status(status.clone())), ShellEvent::Status(status));
 		let notice = Notification {
 			id:              String::from("n1"),

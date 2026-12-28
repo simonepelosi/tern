@@ -864,10 +864,8 @@ mod tests {
 		app.ui.set_viewport(1600.0, 1000.0, 1.0);
 		let repo = dir.path().join("stencil-hq/tern");
 		std::fs::create_dir_all(repo.join("contents/src")).expect("fixture dir");
-		let pull = concat!(
-			env!("CARGO_MANIFEST_DIR"),
-			"/goldens/fixtures/github/stencil-hq/tern/pull-91.json"
-		);
+		let pull = stencil_checkout::crate_dir!()
+			.join("goldens/fixtures/github/stencil-hq/tern/pull-91.json");
 		std::fs::copy(pull, repo.join("pull-91.json")).expect("fixture");
 		let line = |i: u32| format!("let x{i} = {i};");
 		let new: Vec<String> = (1..=60)

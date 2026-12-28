@@ -9,7 +9,10 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
-use stencil_acp::ext::{AuthKind, AuthStatus, LimitStatus, RateLimit};
+use stencil_acp::{
+	acp,
+	ext::{AuthKind, AuthStatus, LimitStatus, RateLimit},
+};
 use tern_sdk::{
 	Node,
 	ui::{self, Actions},
@@ -130,8 +133,9 @@ pub struct Dock<'a> {
 	pub now:         u64,
 	/// The model chip's text.
 	pub model:       &'a str,
-	/// The thought level, when the agent has one.
-	pub effort:      Option<&'a str>,
+	/// The thought level, when the agent has one: the ring draws its value,
+	/// the tooltip says its name.
+	pub effort:      Option<&'a acp::SessionConfigSelectOption>,
 	/// The mode's name, when there are two or more.
 	pub mode:        Option<&'a str>,
 	/// Context tokens used and the window, when known.
@@ -578,10 +582,10 @@ fn model(cx: &Dock<'_>) -> Node<Msg> {
 		.title(stencil_i18n::tr!("view_dock.model_title", model = cx.model))
 		.on_click(msg(Action::Model));
 	let lead: Node<Msg> = match cx.effort {
-		Some(effort) => ui::effort(effort.to_ascii_lowercase())
+		Some(effort) => ui::effort(&*effort.value.0)
 			.key("effort")
 			.role("omp.composer.model.effort")
-			.title(stencil_i18n::tr!("view_dock.thinking_title", effort = effort))
+			.title(stencil_i18n::tr!("view_dock.thinking_title", effort = effort.name.as_str()))
 			.on_click(msg(Action::Effort))
 			.into(),
 		None => ui::icon("model").key("icon").into(),

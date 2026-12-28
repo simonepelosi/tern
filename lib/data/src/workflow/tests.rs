@@ -445,6 +445,30 @@ jobs:
 }
 
 #[test]
+fn quoted_if_expression_spans() {
+	for (text, recovered, expected) in [
+		("if: \"é", true, Some("é")),
+		("if: 'é", true, Some("é")),
+		("if: \"", true, Some("")),
+		("if: '", true, Some("")),
+		("if: \"github.ref == 'x'", true, None),
+		(r#"if: "github.ref == 'x\""#, true, Some(r#"'x\""#)),
+		(r#"if: "github.ref == 'x\\""#, false, Some(r"'x\\")),
+		("if: 'github.ref == ''", true, None),
+		("if: 'github.ref == '''", false, None),
+		("if: \"githb.ref\"", false, Some("githb")),
+		("if: 'githb.ref'", false, Some("githb")),
+	] {
+		let tree = crate::parse(crate::Format::Yaml, text);
+		assert_eq!(!tree.errors.is_empty(), recovered, "{text}");
+		let workflow = Workflow::read(&tree);
+		let problems = lint(&workflow, &tree, text);
+		let spans: Vec<_> = problems.iter().map(|p| &text[p.span.clone()]).collect();
+		assert_eq!(spans, expected.as_slice(), "{text}");
+	}
+}
+
+#[test]
 fn expression_parser() {
 	let e = expr::parse("!(a.b[0].c || contains(x.*.y, 'it''s')) && 0x10 >= -1.5e2").unwrap();
 	let mut members = Vec::new();

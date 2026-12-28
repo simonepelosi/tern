@@ -5895,6 +5895,9 @@ vi = "Stash thay đổi"
 zh-Hans = "贮藏更改"
 zh-Hant = "擱置變更"
 
+[git.changes_wip.checkouts]
+en = "Checkouts"
+
 [git.changes_wip.working_tree_clean]
 en = "Working tree clean"
 ar = "شجرة العمل بلا تغييرات"

@@ -1,6 +1,8 @@
 //! Glyph atlas keys and bitmaps; rasterization itself lives in the platform
 //! backend.
 
+#[cfg(dwrite)]
+use stencil_color::LcdInk;
 use stencil_color::{Rgb8, linear_to_srgb, srgb_to_linear};
 use stencil_math::Rect;
 use stencil_svg::{Pixels, Tree};
@@ -165,7 +167,7 @@ impl GlyphKey {
 	/// masks [`GlyphMask::new`] picks, as color glyph coverage
 	/// ([`Self::alpha_only`]) has no stripes.
 	#[cfg(dwrite)]
-	pub fn subpixel(self, ink: Rgb8) -> Option<Self> {
+	pub fn subpixel(self, ink: LcdInk) -> Option<Self> {
 		if self.0 & Self::ALPHA_ONLY != 0 || !matches!(self.mask(), GlyphMask::PreBlended(_)) {
 			return None;
 		}

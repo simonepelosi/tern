@@ -2,8 +2,8 @@
 //! [`Policy`] and two switches of Tern's own:
 //!
 //! ```toml
-//! # Hosts without libpam may log users in without a PAM session; with the
-//! # default ("required") a missing libpam refuses every login.
+//! # Hosts without libpam may allow logins and remote updates; with the
+//! # default ("required") a missing libpam refuses both.
 //! pam = "optional"
 //! # Where the service connects for a login's browser blocks (`super::pages`):
 //! # "any" (the default), "private", "local" or "off".

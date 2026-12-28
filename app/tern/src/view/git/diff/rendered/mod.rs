@@ -401,6 +401,7 @@ fn build(app: &mut Tern, id: u64, key: (u64, bool), texts: &[String; 2], aligned
 		ui.set_attr(host, "role", "document");
 		ui.set_attr(host, "aria-label", label.into_owned());
 		ui.append(view, host);
+		let _ = stencil_kit::Scrollbar::attach(ui, view, host);
 		host
 	});
 	let (_, split_layout) = key;

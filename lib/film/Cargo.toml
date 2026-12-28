@@ -22,6 +22,7 @@ sha2.workspace = true
 smallvec.workspace = true
 stencil-color.workspace = true
 stencil-encoding.workspace = true
+stencil-fonts-geist.workspace = true
 stencil-gfx.workspace = true
 stencil-hash.workspace = true
 stencil-image.workspace = true

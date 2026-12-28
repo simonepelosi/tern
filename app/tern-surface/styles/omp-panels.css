@@ -54,7 +54,7 @@
 			padding: 0 10px;
 			border-radius: 8px;
 		}
-		.sf-ov-card .sf-list .sf-item.sel {
+		.sf-ov-card .sf-list:where(:not([data-role='omp.plan.options'])) .sf-item.sel {
 			background-color: var(--fill-2);
 		}
 		.sf-ov-card .sf-list .sf-item.sel::after {
@@ -2049,7 +2049,7 @@
 			> .sf-row:not([data-role]) {
 				align-items: stretch;
 			}
-			> .sf-row:not([data-role]) > *,
+			> .sf-row:not([data-role]) > :where(:not(.kit-bar)),
 			> [data-role='omp.plan.body'] {
 				min-height: 0;
 				overflow-y: auto;

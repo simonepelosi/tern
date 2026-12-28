@@ -5,7 +5,8 @@
 //! quick-xml: whitespace-only text between tags is dropped, an element
 //! holding only text stays on one line, childless elements become `<a/>`,
 //! and markup is otherwise kept as written. Errors carry the byte offset,
-//! line and column of the problem (Edit Cell underlines it).
+//! line and column of the problem (Edit Cell underlines it). Documents
+//! more than 256 elements deep are rejected before formatting.
 
 use quick_xml::{
 	Reader,
@@ -13,6 +14,9 @@ use quick_xml::{
 };
 
 use super::Invalid;
+
+/// Maximum element depth, including the root, before formatting and drop.
+const MAX_DEPTH: usize = 256;
 
 /// A parsed node, text kept escaped as written.
 #[derive(Debug)]
@@ -155,6 +159,9 @@ fn parse(text: &str) -> Result<Vec<Node>, Invalid> {
 				Some(open) => open.2.push(Node::Text(chunk)),
 				None => return Err(Invalid::at(text, text_at, stencil_i18n::tr!("xml.outside_root"))),
 			}
+		}
+		if stack.len() == MAX_DEPTH && matches!(event, Event::Start(_) | Event::Empty(_)) {
+			return Err(Invalid::at(text, at, stencil_i18n::tr!("data.nesting_too_deep")));
 		}
 		let node = match event {
 			Event::Start(e) => {
@@ -304,7 +311,7 @@ fn save(nodes: &[Node], depth: usize, indent: Option<usize>, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-	use super::{check, compact, pretty};
+	use super::{MAX_DEPTH, check, compact, pretty};
 
 	const DOC: &str = "<?xml version=\"1.0\"?>\n<root a='1' b=\"x\">\n  <item>one &amp; \
 	                   two</item>\n  <empty></empty>\n  <!-- note -->\n  <mixed>hi <b>there</b> \
@@ -328,6 +335,34 @@ mod tests {
 			 note --><mixed>hi <b>there</b> you</mixed><![CDATA[<raw>]]></root>"
 		);
 		assert_eq!(compact("<a q='say \"hi\"'/>").unwrap(), "<a q=\"say &quot;hi&quot;\"/>");
+	}
+
+	#[test]
+	fn formats_elements_at_the_depth_limit() {
+		let open = "<a>".repeat(MAX_DEPTH - 1);
+		let close = "</a>".repeat(MAX_DEPTH - 1);
+		let expected = format!("{open}<leaf/>{close}");
+		let deepest_line = format!("{}<leaf/>", " ".repeat(MAX_DEPTH - 1));
+		for leaf in ["<leaf/>", "<leaf></leaf>"] {
+			let doc = format!("{open}{leaf}{close}");
+			check(&doc).unwrap();
+			assert_eq!(compact(&doc).unwrap(), expected);
+			let formatted = pretty(&doc, 1).unwrap();
+			assert!(formatted.lines().any(|line| line == deepest_line));
+		}
+	}
+
+	#[test]
+	fn rejects_the_first_element_beyond_the_depth_limit() {
+		let open = "<a>".repeat(MAX_DEPTH);
+		let close = "</a>".repeat(MAX_DEPTH);
+		for leaf in ["<leaf/>", "<leaf></leaf>"] {
+			let doc = format!("{open}\n  {leaf}{close}");
+			let err = check(&doc).unwrap_err();
+			assert_eq!((err.offset, err.line, err.column), (open.len() + 3, 2, 3));
+			assert_eq!(compact(&doc).unwrap_err(), err);
+			assert_eq!(pretty(&doc, 4).unwrap_err(), err);
+		}
 	}
 
 	#[test]

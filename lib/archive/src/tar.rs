@@ -3,7 +3,7 @@
 //! Handles plain `.tar` slices zero-copy and decompressed tar streams from
 //! `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.tar.Z`, and `.deb`.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, mem};
 
 use crate::{
 	Entry, EntryKind, Error, Limits, Method, normalize_path,
@@ -14,12 +14,15 @@ use crate::{
 const BLOCK_SIZE: usize = 512;
 /// Maximum byte length accepted for a GNU long name/link or PAX header block.
 const MAX_META_BLOCK: u64 = 1 << 20;
+/// Maximum bytes of `path` and `linkpath` that all entries together may
+/// inherit from global PAX headers. Every other name is stored in the archive
+/// once per entry, but one global name repeats for each 512-byte header.
+const MAX_INHERITED_NAMES: usize = 16 << 20;
 
-/// Metadata for a single parsed tar entry.
+/// Payload location of a single parsed tar entry, parallel to the [`Entry`]
+/// list returned by [`TarArchive::open`].
 #[derive(Clone, Debug)]
 struct TarRecord {
-	/// Normalized path.
-	path:   String,
 	/// Byte offset of payload inside `TarArchive::data`.
 	offset: usize,
 	/// Payload byte length.
@@ -33,7 +36,7 @@ pub struct TarArchive<'a> {
 }
 
 /// PAX extended attributes parsed from a `x` (per-entry) or `g` (global) block.
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct PaxAttrs {
 	path:     Option<String>,
 	linkpath: Option<String>,
@@ -69,13 +72,14 @@ impl<'a> TarArchive<'a> {
 	pub(crate) fn open(data: Cow<'a, [u8]>, limits: Limits) -> Result<(Self, Vec<Entry>), Error> {
 		let bytes = data.as_ref();
 		let mut offset = 0usize;
-		let mut entries = Vec::new();
+		let mut entries: Vec<Entry> = Vec::new();
 		let mut records: Vec<TarRecord> = Vec::new();
 		let mut total_size = 0u64;
 		let mut gnu_long_name: Option<String> = None;
 		let mut gnu_long_link: Option<String> = None;
 		let mut global_pax = PaxAttrs::default();
-		let mut next_pax: Option<PaxAttrs> = None;
+		let mut next_pax = PaxAttrs::default();
+		let mut inherited_names = 0usize;
 		let mut saw_header = false;
 
 		while offset + BLOCK_SIZE <= bytes.len() {
@@ -132,9 +136,8 @@ impl<'a> TarArchive<'a> {
 					if typeflag == b'g' {
 						parse_pax_records(payload, &mut global_pax)?;
 					} else {
-						let mut attrs = global_pax.clone();
-						parse_pax_records(payload, &mut attrs)?;
-						next_pax = Some(attrs);
+						next_pax = PaxAttrs::default();
+						parse_pax_records(payload, &mut next_pax)?;
 					}
 					offset = advance_blocks(offset, len, bytes.len())?;
 					continue;
@@ -142,22 +145,31 @@ impl<'a> TarArchive<'a> {
 				_ => {},
 			}
 
-			let pax = next_pax.take().unwrap_or_else(|| global_pax.clone());
-			let size = pax.size.unwrap_or(header_size);
-			let modified = pax.mtime.or(header_mtime).filter(|&t| t != 0);
+			let pax = mem::take(&mut next_pax);
+			let size = pax.size.or(global_pax.size).unwrap_or(header_size);
+			let modified = pax
+				.mtime
+				.or(global_pax.mtime)
+				.or(header_mtime)
+				.filter(|&t| t != 0);
 
-			let raw_name = if let Some(long) = gnu_long_name.take() {
-				long
-			} else if let Some(pax_path) = pax.path {
-				pax_path
+			let raw_name = if let Some(name) = gnu_long_name.take().or(pax.path) {
+				Cow::Owned(name)
+			} else if let Some(name) = global_pax.path.as_deref() {
+				charge_inherited_name(&mut inherited_names, name)?;
+				Cow::Borrowed(name)
 			} else {
-				ustar_name(header)
+				Cow::Owned(ustar_name(header))
 			};
 
-			let raw_link = if let Some(long_link) = gnu_long_link.take() {
-				Some(long_link)
-			} else if let Some(pax_link) = pax.linkpath {
-				Some(pax_link)
+			let own_link = gnu_long_link.take().or(pax.linkpath);
+			let raw_link = if !matches!(typeflag, b'1' | b'2') {
+				None
+			} else if own_link.is_some() {
+				own_link
+			} else if let Some(link) = global_pax.linkpath.as_deref() {
+				charge_inherited_name(&mut inherited_names, link)?;
+				Some(link.to_owned())
 			} else {
 				let link_bytes = strip_trailing_nul(&header[157..257]);
 				if link_bytes.is_empty() {
@@ -170,7 +182,7 @@ impl<'a> TarArchive<'a> {
 			let payload_len = usize::try_from(size).map_err(|_| {
 				Error::TooLarge(stencil_i18n::tr!(
 					"error.entry_exceeds_size_limit",
-					name = raw_name.as_str()
+					name = raw_name.as_ref()
 				))
 			})?;
 			let data_offset = offset;
@@ -196,14 +208,18 @@ impl<'a> TarArchive<'a> {
 				b'1' => {
 					// Hard link: resolve to target's data slice if already indexed.
 					let target_norm = raw_link.as_deref().map(normalize_path);
-					if let Some(target_rec) = target_norm.as_deref().and_then(|target| {
-						records.iter().find(|rec| rec.path == target).or_else(|| {
-							records
-								.iter()
-								.find(|rec| rec.path.eq_ignore_ascii_case(target))
-						})
+					if let Some(target) = target_norm.as_deref().and_then(|target| {
+						entries
+							.iter()
+							.position(|entry| entry.path == target)
+							.or_else(|| {
+								entries
+									.iter()
+									.position(|entry| entry.path.eq_ignore_ascii_case(target))
+							})
 					}) {
-						(EntryKind::File, target_rec.offset, target_rec.size, None)
+						let target = &records[target];
+						(EntryKind::File, target.offset, target.size, None)
 					} else {
 						(EntryKind::Symlink, data_offset, 0u64, raw_link)
 					}
@@ -223,7 +239,7 @@ impl<'a> TarArchive<'a> {
 			check_total_size(total_size, limits)?;
 
 			let index = records.len();
-			records.push(TarRecord { path: path.clone(), offset: entry_offset, size: entry_size });
+			records.push(TarRecord { offset: entry_offset, size: entry_size });
 			entries.push(Entry::new(
 				path,
 				kind,
@@ -244,18 +260,20 @@ impl<'a> TarArchive<'a> {
 		Ok((Self { data, records }, entries))
 	}
 
-	/// Reads the entry at `index` under `limits`.
-	pub(crate) fn read_entry(&self, index: usize, limits: Limits) -> Result<Cow<'a, [u8]>, Error> {
+	/// Reads the entry at `index` under `limits`, calling it `name` in errors.
+	pub(crate) fn read_entry(
+		&self,
+		index: usize,
+		limits: Limits,
+		name: &str,
+	) -> Result<Cow<'a, [u8]>, Error> {
 		let rec = self
 			.records
 			.get(index)
 			.ok_or_else(|| Error::Malformed("invalid tar entry index".into()))?;
-		check_entry_size(rec.size, limits, &rec.path)?;
+		check_entry_size(rec.size, limits, name)?;
 		let len = usize::try_from(rec.size).map_err(|_| {
-			Error::TooLarge(stencil_i18n::tr!(
-				"error.entry_exceeds_size_limit",
-				name = rec.path.as_str()
-			))
+			Error::TooLarge(stencil_i18n::tr!("error.entry_exceeds_size_limit", name = name))
 		})?;
 		let end = rec.offset.checked_add(len).ok_or_else(truncated)?;
 		match &self.data {
@@ -269,6 +287,20 @@ impl<'a> TarArchive<'a> {
 			},
 		}
 	}
+}
+
+/// Adds a `name` taken from a global PAX header to the archive's `used` bytes.
+///
+/// # Errors
+/// [`Error::TooLarge`] once `used` passes [`MAX_INHERITED_NAMES`].
+fn charge_inherited_name(used: &mut usize, name: &str) -> Result<(), Error> {
+	*used = used.saturating_add(name.len());
+	if *used > MAX_INHERITED_NAMES {
+		return Err(Error::TooLarge(
+			stencil_i18n::tr!("error.it_exceeds_the_size_limit").into_owned(),
+		));
+	}
+	Ok(())
 }
 
 /// Advances `offset` past `payload_len` bytes rounded up to a 512-byte

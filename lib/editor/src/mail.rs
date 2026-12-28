@@ -23,9 +23,11 @@ use stencil_textbuf::encoding::{Encoding, WINDOWS_1252};
 
 use crate::doc_import::{Attachment, DocImporter, ImportedDoc, TocEntry};
 
-/// Maximum MIME nesting depth before recursion stops.
+/// Maximum MIME nesting depth before recursion stops, counted through
+/// forwarded messages.
 const MAX_MIME_DEPTH: usize = 32;
-/// Maximum MIME parts processed per message.
+/// Maximum MIME parts processed per message; each forwarded message has its
+/// own count, so long digests render whole.
 const MAX_PARTS_PER_MESSAGE: usize = 256;
 /// Maximum messages processed from a single `.mbox` file.
 const MAX_MESSAGES: usize = 500;
@@ -118,7 +120,7 @@ pub fn parse_eml(bytes: &[u8]) -> Result<ImportedDoc, String> {
 	} else {
 		bytes
 	};
-	let parsed = parse_message(msg_bytes, None)?;
+	let parsed = parse_message(msg_bytes, None, 0)?;
 	let mut markdown = String::new();
 	if let Some(subject) = parsed.subject.as_deref().filter(|s| !s.is_empty()) {
 		let _ = writeln!(markdown, "# {}\n", clean_heading_text(subject));
@@ -170,7 +172,7 @@ pub fn parse_mbox(bytes: &[u8]) -> Result<ImportedDoc, String> {
 		let num = idx + 1;
 		let prefix = format!("m{num}/");
 		let unescaped = unescape_mbox_body(raw);
-		let Ok(msg) = parse_message(&unescaped, Some(&prefix)) else {
+		let Ok(msg) = parse_message(&unescaped, Some(&prefix), 0) else {
 			continue;
 		};
 
@@ -315,8 +317,13 @@ struct ParsedMessage {
 }
 
 /// Parses one RFC 5322 message into headers, Markdown body, media, and
-/// attachments.
-fn parse_message(bytes: &[u8], media_prefix: Option<&str>) -> Result<ParsedMessage, String> {
+/// attachments. `depth` is the MIME nesting depth of its root entity: 0 for a
+/// top-level message, deeper for a forwarded one.
+fn parse_message(
+	bytes: &[u8],
+	media_prefix: Option<&str>,
+	depth: usize,
+) -> Result<ParsedMessage, String> {
 	let (head_end, body_start) = split_header_body_offsets(bytes);
 	let headers = parse_headers(&bytes[..head_end]);
 	if headers.is_empty() {
@@ -349,7 +356,7 @@ fn parse_message(bytes: &[u8], media_prefix: Option<&str>) -> Result<ParsedMessa
 
 	let body_bytes = &bytes[body_start..];
 	let collected =
-		parse_entity(&headers, body_bytes, stencil_filetype::mime::TEXT_PLAIN, 0, &mut state);
+		parse_entity(&headers, body_bytes, stencil_filetype::mime::TEXT_PLAIN, depth, &mut state);
 
 	// Resolve HTML vs plain text at the message root.
 	let mut body = finalize_body(collected, &mut state);
@@ -543,10 +550,12 @@ fn parse_entity(
 		decoded
 	};
 
-	// Embedded forwarded RFC 822 message.
+	// Embedded forwarded RFC 822 message. One nested too deep to render falls
+	// through to the attachments below.
 	if mime == stencil_filetype::mime::MESSAGE_RFC822
 		&& disp_type != "attachment"
-		&& let Ok(inner) = parse_message(&decoded, Some(state.media_prefix))
+		&& depth + 1 < MAX_MIME_DEPTH
+		&& let Ok(inner) = parse_message(&decoded, Some(state.media_prefix), depth + 1)
 	{
 		let mut md = String::new();
 		md.push_str("### Forwarded Message\n\n");
@@ -1679,7 +1688,8 @@ fn parse_html_attrs(s: &str) -> HashMap<String, String> {
 	let bytes = s.as_bytes();
 	let mut i = 0;
 	while i < bytes.len() {
-		while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+		// A name ends at a `/`, so one left here would never be passed.
+		while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
 			i += 1;
 		}
 		if i >= bytes.len() {
@@ -2220,6 +2230,24 @@ mod tests {
 	}
 
 	#[test]
+	fn eml_skips_slashes_between_html_attributes() {
+		let render = |html: &str| {
+			let raw = format!("From: a@b\r\nContent-Type: text/html\r\n\r\n{html}");
+			parse_eml(raw.as_bytes())
+				.expect("html mail parses")
+				.markdown
+		};
+		let md = render("<a/href=x>link</a>");
+		assert!(md.contains("[link](x)"), "{md}");
+
+		let md = render("<a title=\"t\"/ / href=\"https://example.com/a/b\" //>link</a>");
+		assert!(md.contains("[link](https://example.com/a/b)"), "{md}");
+
+		let md = render("<img/src=\"https://example.com/a.png\"/alt=\"Pic\">");
+		assert!(md.contains("![Pic](https://example.com/a.png)"), "{md}");
+	}
+
+	#[test]
 	fn mail_caps_deep_mime_nesting() {
 		let mut msg =
 			String::from("From: deep@example.com\r\nSubject: Deep\r\nMIME-Version: 1.0\r\n");
@@ -2229,5 +2257,46 @@ mod tests {
 		msg.push_str("Content-Type: text/plain\r\n\r\nToo deep\r\n");
 		// Must terminate cleanly without stack overflow.
 		let _ = parse_eml(msg.as_bytes()).expect("deep nesting terminates safely");
+	}
+
+	#[test]
+	fn mail_caps_forwarded_message_nesting_and_keeps_the_rest_attached() {
+		let forward = "Content-Type: message/rfc822\n\n";
+		let raw = format!("{}Subject: Innermost\n\nHi\n", forward.repeat(4000));
+		let doc = parse_eml(raw.as_bytes()).expect("deep forwards parse");
+		assert_eq!(doc.markdown.matches("### Forwarded Message").count(), MAX_MIME_DEPTH - 1);
+		let [rest] = doc.attachments.as_slice() else {
+			panic!("one attachment holds the unrendered messages");
+		};
+		assert_eq!(rest.mime.as_deref(), Some("message/rfc822"));
+		assert_eq!(rest.name, "attachment-1.eml");
+		assert!(rest.bytes.ends_with(b"Subject: Innermost\n\nHi\n"));
+	}
+
+	#[test]
+	fn mail_caps_forwards_nested_through_multiparts() {
+		let mut raw = String::from("Subject: Outer\n");
+		for i in 0..2000 {
+			let _ = write!(
+				raw,
+				"Content-Type: multipart/mixed; boundary=\"b{i}\"\n\n--b{i}\nContent-Type: \
+				 message/rfc822\n\n"
+			);
+		}
+		raw.push_str("Subject: Innermost\n\nHi\n");
+		let doc = parse_eml(raw.as_bytes()).expect("deep forwards parse");
+		assert_eq!(doc.attachments.len(), 1);
+	}
+
+	#[test]
+	fn eml_digest_renders_every_message_with_its_own_part_budget() {
+		let mut raw = String::from("Subject: Digest\nContent-Type: multipart/digest; boundary=d\n\n");
+		for i in 0..200 {
+			let _ = write!(raw, "--d\n\nSubject: Post {i}\n\nBody {i}.\n");
+		}
+		raw.push_str("--d--\n");
+		let doc = parse_eml(raw.as_bytes()).expect("digest parses");
+		assert_eq!(doc.markdown.matches("### Forwarded Message").count(), 200);
+		assert!(doc.markdown.contains("Body 199."));
 	}
 }

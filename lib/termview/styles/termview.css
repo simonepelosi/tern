@@ -7,7 +7,9 @@
    measures the cell again, and the next paint shapes the rows again, when
    the font size, the family or the weight changes); --tv-font-bold,
    --tv-font-italic and --tv-font-bold-italic, when set, name the families
-   those runs shape with ahead of --tv-font; --tv-thicken, when set, thickens
+   those runs shape with ahead of --tv-font, or draw them as regular text
+   when none; --tv-font-synthesis: none keeps italic text upright where its
+   font has no italic; --tv-thicken, when set, thickens
    the cells' text by that -stencil-font-thicken strength. It is the host's
    Thicken text: the code and program output views in the terminal's face
    (surface code, diff, shell and json rows, the editor's text, notebook
@@ -1037,89 +1039,13 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 	}
 }
 
-/* ---------- overlay scrollbar: a kit rail (Grid::bar) painting the thumb
-   and the marks' ticks into its content box, the track, which presses map
-   through too (rail::track_rect); the padding sets it in from the
-   element's sides and ends. It appears on the frame of the scroll (.on)
-   or when the pointer nears the right edge, fades after; the thumb
-   (-stencil-rail-thumb, a color that transitions) brightens and widens
-   under the pointer at once and while dragged, and eases back over .15s.
-   Under the pointer the bar stands on a platter, as a page control's dots
-   do (UIPageControl's automatic background): the element itself becomes a
-   capsule of the popovers' glass with their edge and shadow, forming at
-   once and letting go over .15s, the thumb and ticks on it, the thumb
-   concentric, 3px in all round.
-   The capsule keeps 3px clear of the pane's side and square ends
-   (--tv-bar-end: the element's end inset, which a dock's lift adds to,
-   Grid::dock_styles). Where the host rounds the corner an end runs into
-   (--tv-corner-tr, --tv-corner-br: the pane's top-right and bottom-right
-   radii), the capsule's end centre sits level with the corner's, so it
-   runs concentric with it and the gap holds round the curve: the corner's
-   radius less the capsule's (--tv-bar-r) inside the pane's end */
+/* ---------- overlay scrollbar: shares .kit-bar (kit/styles/scrollbar.css);
+   here only the terminal/chat hooks: --tv-aside, .docked bottom clearance,
+   the chat's .marked prompt dashes, and the phone scrubber (.scrub). */
 .tv-bar {
-	--tv-bar-end: 3px;
-	--tv-bar-r: 7px;
-	position: absolute;
-	top: max(var(--tv-bar-end), calc(var(--tv-corner-tr, 0px) - var(--tv-bar-r)));
-	right: calc(var(--tv-aside, 0px) + 3px);
-	bottom: max(var(--tv-bar-end), calc(var(--tv-corner-br, 0px) - var(--tv-bar-r)));
-	z-index: 4;
-	box-sizing: border-box;
-	width: 14px;
-	padding: 3px 3px 3px 5px;
-	border-radius: var(--tv-bar-r);
-	pointer-events: none;
-	visibility: hidden;
-	opacity: 0;
-	cursor: default;
-	-stencil-rail-thumb: var(--t3);
-	-stencil-rail-mark: var(--t3);
-	-stencil-rail-lit: var(--accent);
-	-stencil-rail-hover: var(--t1);
-	box-shadow: none;
-	transition:
-		opacity 0.35s var(--ease),
-		padding-left 0.15s var(--ease),
-		backdrop-filter 0.15s var(--ease),
-		box-shadow 0.15s var(--ease),
-		-stencil-rail-thumb 0.15s var(--ease);
+	--bar-aside: var(--tv-aside, 0px);
 	&.docked {
-		bottom: calc(var(--tv-dock-h) + var(--tv-py, 0px) + var(--tv-bar-end));
-	}
-	&.has {
-		pointer-events: auto;
-		visibility: visible;
-	}
-	&.on,
-	&.always {
-		opacity: 1;
-		transition:
-			opacity 0s,
-			padding-left 0.15s var(--ease),
-			backdrop-filter 0.15s var(--ease),
-			box-shadow 0.15s var(--ease),
-			-stencil-rail-thumb 0.15s var(--ease);
-	}
-	&:hover,
-	&.drag {
-		opacity: 1;
-		padding-left: 3px;
-		-stencil-rail-thumb: var(--t2);
-		background-color: var(--pop-fill);
-		backdrop-filter: var(--pop-filter);
-		box-shadow: var(--pop-shadow);
-		transition:
-			opacity 0s,
-			padding-left 0s,
-			backdrop-filter 0s,
-			box-shadow 0s,
-			-stencil-rail-thumb 0s;
-	}
-	&.at-mark {
-		cursor: pointer;
-	}
-	&.never {
-		display: none;
+		bottom: calc(var(--tv-dock-h) + var(--tv-py, 0px) + var(--bar-end));
 	}
 }
 /* marks (Grid::set_marks): a chat's prompts as a minimap of dashes that
@@ -1132,7 +1058,7 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
    of the reading's way, and slide into place as the bar shows or the
    pointer comes */
 .tv-bar.has.marked {
-	--tv-bar-r: 6px;
+	--bar-r: 6px;
 	opacity: 1;
 	right: calc(var(--tv-aside, 0px) + 1px);
 	padding: 2px 0 2px 2px;
@@ -1505,6 +1431,16 @@ html.tn-phone {
 /* a row too narrow even for the shortened directory clips git first */
 .tv-pb-chip.k-dir {
 	flex-shrink: 0;
+}
+.tv-pb:not(.past) button.tv-pb-chip.k-dir {
+	pointer-events: auto;
+	cursor: pointer;
+	&:hover {
+		background: var(--fill-3);
+	}
+	&:active {
+		background: var(--fill-4);
+	}
 }
 .tv-pb-t .sp {
 	margin-left: 0.6em;

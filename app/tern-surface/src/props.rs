@@ -89,7 +89,7 @@ impl<'a> Props<'a> {
 	}
 }
 
-/// A size bound (the common `min`/`max` props): `"40ch"`, `"10lines"` or a
+/// A size (the common `min`/`max`/`basis` props): `"40ch"`, `"10lines"` or a
 /// fraction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Extent {
@@ -127,8 +127,8 @@ impl Extent {
 		}
 	}
 
-	/// Adds a common `min` or `max` bound. Each axis needs its own count:
-	/// one node can carry all four bounds with different units.
+	/// Adds a common `min` or `max` bound or the flex basis. Each property
+	/// needs its own count: one node can carry all five with different units.
 	pub fn bound(self, style: InlineStyle, property: Property) -> InlineStyle {
 		macro_rules! relative {
 			($name:literal) => {
@@ -148,7 +148,8 @@ impl Extent {
 			Property::MinHeight => relative!("--sf-min-h"),
 			Property::MaxWidth => relative!("--sf-max-w"),
 			Property::MaxHeight => relative!("--sf-max-h"),
-			_ => unreachable!("not a size bound"),
+			Property::FlexBasis => relative!("--sf-basis"),
+			_ => unreachable!("not a size bound or flex basis"),
 		}
 	}
 

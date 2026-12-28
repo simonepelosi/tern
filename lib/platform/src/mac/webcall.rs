@@ -50,7 +50,7 @@ use super::{
 use crate::{
 	DialogKind, DownloadState, WebAnswer, WebCall, WebPageEvent, WebScript, WebViewEvent, WebWorld,
 	webdrive::{
-		ARGS, FRAME, MESSAGE, allow_rules, eval_body, fnv, host_allowed, tagged, unique_path,
+		ARGS, AllowedHosts, FRAME, MESSAGE, eval_body, fnv, tagged, unique_path, web_scratch,
 	},
 };
 
@@ -118,7 +118,7 @@ struct Drive {
 	/// The last download id given.
 	last_load:   u64,
 	/// The hosts navigations may go to.
-	allow:       Option<Vec<String>>,
+	allow:       Option<AllowedHosts>,
 	/// The content rule list in force for them.
 	rules:       Option<Retained<WKContentRuleList>>,
 	/// Bumped by every [`WebCall::Allow`]: a compiled list older than the
@@ -702,13 +702,10 @@ impl Driver {
 			.and_then(|u| u.absoluteString())
 			.map_or_default(|u| u.to_string());
 		let drive = self.ivars().drive.borrow();
-		let host = url
+		if drive
+			.allow
 			.as_ref()
-			.and_then(|u| u.host())
-			.map(|h| h.to_string())
-			.filter(|h| !h.is_empty());
-		if let (Some(allow), Some(host)) = (&drive.allow, &host)
-			&& !host_allowed(host, allow)
+			.is_some_and(|allow| !allow.permits(&address))
 		{
 			drop(drive);
 			tracing::debug!(id = self.ivars().target.id(), "navigation blocked by the allow list");
@@ -945,62 +942,61 @@ impl Driver {
 	) -> Option<Result<WebAnswer, String>> {
 		// SAFETY: main-thread WebKit calls with valid arguments.
 		let content = unsafe { web.configuration().userContentController() };
-		let (generation, old) = {
+		let generation = {
 			let mut drive = self.ivars().drive.borrow_mut();
 			drive.allow_calls += 1;
-			drive.allow.clone_from(&hosts);
-			(
-				drive.allow_calls,
-				if hosts.is_none() {
-					drive.rules.take()
-				} else {
-					None
-				},
-			)
+			drive.allow_calls
 		};
 		let Some(hosts) = hosts else {
-			if let Some(old) = old {
+			let mut drive = self.ivars().drive.borrow_mut();
+			drive.allow = None;
+			if let Some(old) = drive.rules.take() {
 				// SAFETY: removing a list this driver added.
 				unsafe { content.removeContentRuleList(&old) };
 			}
 			return Some(Ok(WebAnswer::Done));
 		};
-		let dir = std::env::temp_dir().join("stencil-web-rules");
-		let made = std::fs::create_dir_all(&dir);
-		if let Err(e) = &made {
-			tracing::warn!(
-				directory = %dir.display(),
-				error = %e,
-				"cannot create the rules directory"
-			);
-		}
-		let Some(store) = made.ok().and_then(|()| {
-			let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
-			// SAFETY: a store at a directory of ours.
-			unsafe { WKContentRuleListStore::storeWithURL(Some(&url), self.mtm()) }
-		}) else {
-			tracing::warn!("no content rule list store");
+		let (hosts, dir) = match AllowedHosts::new(hosts).and_then(|hosts| {
+			web_scratch()
+				.map(|dir| (hosts, dir))
+				.map_err(|e| format!("allow: {e}"))
+		}) {
+			Ok(prepared) => prepared,
+			Err(e) => return Some(Err(e)),
+		};
+		let Some(url) = NSURL::from_file_path(dir.path()) else {
+			return Some(Err(String::from("allow: invalid content rule list directory")));
+		};
+		// SAFETY: a store at a directory of ours on the main thread.
+		let Some(store) = (unsafe { WKContentRuleListStore::storeWithURL(Some(&url), self.mtm()) })
+		else {
 			return Some(Err(String::from("allow: no content rule list store")));
 		};
-		let count = hosts.len();
+		let rules = hosts.rules();
+		let prepared = RefCell::new(Some((hosts, dir)));
 		let this = Weak::from(self);
 		let target = self.ivars().target.clone();
 		let done = RcBlock::new(move |list: *mut WKContentRuleList, error: *mut NSError| {
+			let Some((hosts, _dir)) = prepared.borrow_mut().take() else {
+				return;
+			};
 			// SAFETY: WebKit hands a valid list or null, and an error or null.
 			let (list, error) = unsafe { (list.as_ref(), error.as_ref()) };
 			let result = match (list, this.load()) {
 				(Some(list), Some(this)) => {
 					let mut drive = this.ivars().drive.borrow_mut();
-					if drive.allow_calls == generation {
+					if drive.allow_calls != generation {
+						Err(String::from("allow: superseded by a newer call"))
+					} else {
+						drive.allow = Some(hosts);
 						if let Some(old) = drive.rules.replace(list.retain()) {
 							// SAFETY: removing a list this driver added.
 							unsafe { content.removeContentRuleList(&old) };
 						}
-						// SAFETY: adding a compiled list.
+						// SAFETY: adding a compiled list backed by mapped data.
 						unsafe { content.addContentRuleList(list) };
+						Ok(WebAnswer::Done)
 					}
-					tracing::debug!(hosts = count, "content rule list in force");
-					Ok(WebAnswer::Done)
 				},
 				(None, _) => Err(format!(
 					"allow: {}",
@@ -1016,7 +1012,6 @@ impl Driver {
 			}
 			target.report(WebViewEvent::Answer { call, result });
 		});
-		let rules = allow_rules(&hosts);
 		// SAFETY: WebKit copies the block and calls it on the main thread.
 		unsafe {
 			store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(

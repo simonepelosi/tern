@@ -178,6 +178,7 @@ fn still(frame: &Frame<'_>, aspect: f64) -> Option<WebViewSnapshot> {
 		|width: u32, height: u32| (f64::from(width) - aspect * f64::from(height)).abs() <= 2.0;
 	match frame {
 		Frame::Shm(shm) => fits(shm.width, shm.height).then(|| shm.still()),
+		Frame::Patch(_) => None,
 		Frame::Dmabuf(dmabuf) => fits(dmabuf.width, dmabuf.height)
 			.then(|| egl::read_back(dmabuf))
 			.flatten(),

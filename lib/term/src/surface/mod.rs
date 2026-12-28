@@ -1242,6 +1242,20 @@ impl Surfaces {
 		Some(self.list.remove(at))
 	}
 
+	/// Empties every surface's document and drops its stylesheets and the
+	/// blobs, keeping what its open said ([`crate::Screen::outline`]).
+	pub(crate) fn empty_documents(&mut self) {
+		for surface in &mut self.list {
+			surface.doc = Document::new(&surface.id);
+			surface.sheets = Vec::new();
+			surface.paged = None;
+			surface.wire = WireCache::default();
+		}
+		self.blobs = HashMap::default();
+		self.blob_len = 0;
+		self.sought = HashSet::default();
+	}
+
 	/// Total retention weight of every document.
 	pub(crate) fn weight(&self) -> usize {
 		self.list.iter().map(|s| s.doc.weight()).sum()

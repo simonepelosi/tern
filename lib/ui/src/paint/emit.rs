@@ -2448,16 +2448,47 @@ impl<'a> Emitter<'a> {
 			self.animating = true;
 			alpha
 		};
-		let color = match n.style.computed.get(Property::ScrollbarColor) {
+		let base = match n.style.computed.get(Property::ScrollbarColor) {
 			Value::Colors(c) if !c.is_empty() => c[0],
 			_ => Rgba::new(0.0, 0.0, 0.0, 0.42),
-		}
-		.fade(alpha);
-		let paint = gfx::Paint::Solid(color);
-		let radii = gfx::Radii::all(policy.thumb * 0.5);
+		};
+		let held_axis = doc
+			.input
+			.bar_axis()
+			.filter(|&(n, _)| n == node)
+			.map(|(_, a)| a);
 		let g = snapped.geometry(doc, node);
-		for bar in scrollbar::bars(doc, node, &g).into_iter().flatten() {
-			self.scene.fill(bar.thumb, radii, &paint);
+		let bars = scrollbar::bars(doc, node, &g);
+		for (axis, bar) in bars.into_iter().enumerate() {
+			let Some(bar) = bar else {
+				continue;
+			};
+			let held = held_axis == Some(axis);
+			if held {
+				// Widens 2px inward, with no track behind it: it paints under the
+				// scroller's own mask, whose edge fades would cut a track visibly.
+				let mut thumb = bar.thumb;
+				if axis == 1 {
+					thumb.x -= 2.0;
+					thumb.w += 2.0;
+				} else {
+					thumb.y -= 2.0;
+					thumb.h += 2.0;
+				}
+				let fg = n.style.computed.color(Property::Color);
+				let stronger = base
+					.premultiply()
+					.lerp(fg.premultiply(), 0.35)
+					.unpremultiply();
+				let radii = gfx::Radii::all((policy.thumb + 2.0) * 0.5);
+				self
+					.scene
+					.fill(thumb, radii, &gfx::Paint::Solid(stronger.fade(alpha)));
+			} else {
+				let paint = gfx::Paint::Solid(base.fade(alpha));
+				let radii = gfx::Radii::all(policy.thumb * 0.5);
+				self.scene.fill(bar.thumb, radii, &paint);
+			}
 		}
 	}
 }

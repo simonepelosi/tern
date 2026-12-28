@@ -45,6 +45,20 @@ The palette also changes the look directly: **Change theme…** ⌃⌘T
 **Decrease font size** ⌘- (Ctrl+Shift+-) and **Reset font size** ⌘0
 (Ctrl+Shift+Backspace).
 
+## Bold and italic text
+
+**Settings › Appearance › Text** has a font for each of the terminal's
+bold, italic and bold italic text, and a switch beside each. Turn a switch
+off to draw that text in the regular font; its color stays. The switches are
+independent, so turn off both **Bold font** and **Bold italic font** for no
+bold at all.
+
+Tern slants italic text when its font has no italic. Turn off **Synthetic
+italics** to keep it upright. Tern never thickens a font that has no bold.
+
+In `settings.json` these are `font_style_bold`, `font_style_italic`,
+`font_style_bold_italic` and `font_synthetic_style`, all `true` by default.
+
 ## Terminal backgrounds
 
 On desktop, open **Settings › Appearance › Background**. In **Source**,

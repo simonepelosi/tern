@@ -3,28 +3,31 @@
 //! Each open binary/database runs in its own isolated Python worker speaking
 //! NDJSON v2 over a Unix domain socket (or loopback TCP port file on Windows),
 //! authenticated by a per-session secret token (`OMP_DISASM_WORKER_TOKEN`).
+//! The script it runs, its endpoint and its log live in a directory only the
+//! user may enter, made for the session and removed with it.
 //! Requests execute FIFO on a dedicated `Qos::User` supervisor thread, wake the
 //! UI on every event via [`stencil_thread::Wake`], support live cancellation
 //! (SIGINT for IDA/Binja on Unix; `{"interrupt": id}` frame for Ghidra and
 //! Windows), and autosave dirty databases after 10 seconds of inactivity.
 
 use std::{
-	fs::{self, File, OpenOptions},
-	io::{BufRead, BufReader, Read, Write},
+	fs::File,
+	io::{self, BufRead, BufReader, Read, Write},
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
 	sync::{
 		Arc,
 		atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 	},
-	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+	time::{Duration, Instant},
 };
 
 use flume::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use stencil_os::fs::private_files;
 use stencil_thread::{Builder, Qos, Wake};
+use tempfile::TempDir;
 
 use crate::{
 	binja,
@@ -32,7 +35,7 @@ use crate::{
 	ghidra, ida,
 	ops::{DisasmEvent, DisasmOp, DisasmReply, OpenOptions as DisasmOpenOptions},
 	store::{
-		DatabaseLocation, FileLock, acquire_lock, locate_database, prepare_store_dir,
+		DatabaseLocation, FileLock, acquire_lock, hex_encode, locate_database, prepare_store_dir,
 		remove_creation_leftovers,
 	},
 	types::{
@@ -56,8 +59,6 @@ const EXIT_GRACE: Duration = Duration::from_secs(10);
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
 /// Maximum lines included from the worker log tail.
 const LOG_TAIL_LINES: usize = 20;
-
-static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Return the embedded Python worker script source for `backend`.
 pub const fn worker_script(backend: BackendId) -> &'static str {
@@ -396,7 +397,7 @@ fn run_supervisor(
 	let (open_val, mut dirty) = match worker.rpc("open", open_params) {
 		Ok(pair) => pair,
 		Err(err) => {
-			worker.kill_and_cleanup();
+			worker.kill();
 			if !loc.is_inplace && loc.is_new {
 				remove_creation_leftovers(&loc);
 			}
@@ -494,8 +495,6 @@ fn run_supervisor(
 			},
 		}
 	}
-
-	worker.cleanup_files();
 }
 
 /// Resolve the Python runtime for `backend`, forwarding progress notifications
@@ -552,17 +551,66 @@ fn extract_saved_path(val: &Value, fallback: &str) -> String {
 // Worker process lifecycle & NDJSON v2 RPC framing
 // ---------------------------------------------------------------------------
 
+/// One worker's files, in a randomly named directory only the user may enter:
+/// the script it runs, its IPC endpoint, its log and Ghidra's project link.
+/// Dropping it removes the directory.
+struct SessionDir(TempDir);
+
+impl SessionDir {
+	fn create() -> io::Result<Self> {
+		let mut builder = tempfile::Builder::new();
+		// Ghidra refuses project paths with a hidden component, so no leading
+		// dot.
+		builder.prefix("tern-disasm-");
+		#[cfg(unix)]
+		{
+			use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+			builder.permissions(Permissions::from_mode(0o700));
+		}
+		builder.tempdir().map(Self)
+	}
+
+	/// Write the embedded worker script of `backend` and return its path.
+	fn stage_script(&self, backend: BackendId) -> io::Result<PathBuf> {
+		let path = self.0.path().join(format!("{}_worker.py", backend.code()));
+		create_file(&path)?.write_all(worker_script(backend).as_bytes())?;
+		Ok(path)
+	}
+
+	/// The worker's Unix socket, or on Windows the file naming its TCP port.
+	fn endpoint(&self) -> PathBuf {
+		self.0.path().join(if cfg!(windows) {
+			"worker.port"
+		} else {
+			"worker.sock"
+		})
+	}
+
+	fn log(&self) -> PathBuf {
+		self.0.path().join("worker.log")
+	}
+
+	/// Link to the store directory, for backends that
+	/// [need an alias](BackendId::needs_project_alias).
+	fn project(&self) -> PathBuf {
+		self.0.path().join("project")
+	}
+}
+
+/// Create a file only the user may read, failing if anything is at `path`.
+fn create_file(path: &Path) -> io::Result<File> {
+	private_files().write(true).create_new(true).open(path)
+}
+
 struct WorkerProcess {
-	backend:   BackendId,
-	id:        String,
-	child:     Child,
-	reader:    WorkerReader,
-	cancel:    Arc<CancelState>,
-	endpoint:  PathBuf,
-	log_path:  PathBuf,
-	alias_dir: Option<PathBuf>,
-	_lock:     FileLock,
-	next_id:   u64,
+	backend: BackendId,
+	id:      String,
+	child:   Child,
+	reader:  WorkerReader,
+	cancel:  Arc<CancelState>,
+	dir:     SessionDir,
+	_lock:   FileLock,
+	next_id: u64,
 }
 
 impl WorkerProcess {
@@ -573,35 +621,16 @@ impl WorkerProcess {
 		lock: FileLock,
 		cancel: &Arc<CancelState>,
 	) -> Result<Self> {
-		let script_path = stage_worker_script(backend)?;
-		let token = generate_token();
-		let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-		let pid = std::process::id();
-
-		let tmp_root = std::env::temp_dir();
-		let endpoint = if cfg!(windows) {
-			tmp_root.join(format!("tern-disasm-{pid}-{seq}.port"))
-		} else {
-			tmp_root.join(format!("tern-disasm-{pid}-{seq}.sock"))
-		};
-		let _ = fs::remove_file(&endpoint);
-
-		let log_path = tmp_root.join(format!("tern-disasm-{pid}-{seq}.log"));
-		let log_file = OpenOptions::new()
-			.create(true)
-			.write(true)
-			.truncate(true)
-			.open(&log_path)?;
+		let token = generate_token()?;
+		let dir = SessionDir::create()?;
+		let script_path = dir.stage_script(backend)?;
+		let endpoint = dir.endpoint();
+		let log_path = dir.log();
+		let log_file = create_file(&log_path)?;
 		let log_err = log_file.try_clone()?;
-
-		let alias_dir = if backend.needs_project_alias() {
-			let dir = tmp_root.join(format!("tern-ghidra-proj-{pid}-{seq}"));
-			fs::create_dir_all(&dir)?;
-			create_dir_link(&loc.dir, &dir.join("project"))?;
-			Some(dir)
-		} else {
-			None
-		};
+		if backend.needs_project_alias() {
+			create_dir_link(&loc.dir, &dir.project())?;
+		}
 
 		let listen_flag = if cfg!(windows) {
 			"--port-file"
@@ -631,19 +660,13 @@ impl WorkerProcess {
 			cmd.creation_flags(CREATE_NO_WINDOW);
 		}
 
-		let mut child = match cmd.spawn() {
-			Ok(c) => c,
-			Err(err) => {
-				if let Some(ref alias) = alias_dir {
-					let _ = fs::remove_dir_all(alias);
-				}
-				return Err(DisasmError::Worker(format!(
-					"failed to spawn {} Python worker ({}): {err}",
-					backend.label(),
-					runtime.python_path.display()
-				)));
-			},
-		};
+		let mut child = cmd.spawn().map_err(|err| {
+			DisasmError::Worker(format!(
+				"failed to spawn {} Python worker ({}): {err}",
+				backend.label(),
+				runtime.python_path.display()
+			))
+		})?;
 
 		let child_pid = child.id();
 		cancel.worker_pid.store(child_pid, Ordering::Release);
@@ -657,10 +680,6 @@ impl WorkerProcess {
 			Err(err) => {
 				let _ = child.kill();
 				let _ = child.wait();
-				let _ = fs::remove_file(&endpoint);
-				if let Some(ref alias) = alias_dir {
-					let _ = fs::remove_dir_all(alias);
-				}
 				return Err(err);
 			},
 		};
@@ -670,10 +689,6 @@ impl WorkerProcess {
 		if let Err(err) = writer.write_line(&auth_frame) {
 			let _ = child.kill();
 			let _ = child.wait();
-			let _ = fs::remove_file(&endpoint);
-			if let Some(ref alias) = alias_dir {
-				let _ = fs::remove_dir_all(alias);
-			}
 			return Err(DisasmError::Worker(format!("failed to authenticate worker: {err}")));
 		}
 
@@ -685,16 +700,17 @@ impl WorkerProcess {
 			child,
 			reader,
 			cancel: Arc::clone(cancel),
-			endpoint,
-			log_path,
-			alias_dir,
+			dir,
 			_lock: lock,
 			next_id: 1,
 		})
 	}
 
 	fn alias_project_path(&self) -> Option<PathBuf> {
-		self.alias_dir.as_ref().map(|d| d.join("project"))
+		self
+			.backend
+			.needs_project_alias()
+			.then(|| self.dir.project())
 	}
 
 	fn has_exited(&mut self) -> bool {
@@ -708,7 +724,7 @@ impl WorkerProcess {
 			.ok()
 			.flatten()
 			.map_or_else(|| String::from("exited"), |s| format!("exited ({s})"));
-		let tail = read_log_tail(&self.log_path);
+		let tail = read_log_tail(&self.dir.log());
 		if tail.is_empty() {
 			format!("{} worker for {} {status}", self.backend.label(), self.id)
 		} else {
@@ -831,20 +847,11 @@ impl WorkerProcess {
 		res.map(|_| ())
 	}
 
-	fn kill_and_cleanup(&mut self) {
+	fn kill(&mut self) {
 		*self.cancel.writer.lock() = None;
 		self.cancel.worker_pid.store(0, Ordering::Release);
 		let _ = self.child.kill();
 		let _ = self.child.wait();
-		self.cleanup_files();
-	}
-
-	fn cleanup_files(&self) {
-		let _ = fs::remove_file(&self.endpoint);
-		let _ = fs::remove_file(&self.log_path);
-		if let Some(ref alias) = self.alias_dir {
-			let _ = fs::remove_dir_all(alias);
-		}
 	}
 }
 
@@ -905,7 +912,7 @@ fn try_dial(endpoint: &Path) -> Option<(WorkerReader, WorkerWriter)> {
 	#[cfg(windows)]
 	{
 		use std::net::TcpStream;
-		let text = fs::read_to_string(endpoint).ok()?;
+		let text = std::fs::read_to_string(endpoint).ok()?;
 		let port: u16 = text.trim().parse().ok()?;
 		let stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
 		let writer = stream.try_clone().ok()?;
@@ -913,49 +920,12 @@ fn try_dial(endpoint: &Path) -> Option<(WorkerReader, WorkerWriter)> {
 	}
 }
 
-/// Write the embedded Python worker script to a content-hashed file in the temp
-/// cache directory.
-fn stage_worker_script(backend: BackendId) -> Result<PathBuf> {
-	let source = worker_script(backend);
-	let hash = stencil_hash::stable_hash(source.as_bytes());
-	let dir = std::env::temp_dir().join("tern-disasm-workers");
-	fs::create_dir_all(&dir)?;
-	let dest = dir.join(format!("{}-{hash:016x}.py", backend.code()));
-	if !dest.exists() {
-		let tmp = dir.join(format!("{}-{hash:016x}.{}.tmp", backend.code(), std::process::id()));
-		fs::write(&tmp, source.as_bytes())?;
-		if fs::rename(&tmp, &dest).is_err() {
-			let _ = fs::remove_file(&tmp);
-		}
-	}
-	Ok(dest)
-}
-
 /// Generate a 256-bit hex secret token for authenticating the worker IPC
-/// socket.
-fn generate_token() -> String {
-	let mut hasher = Sha256::new();
-	let now = SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default();
-	hasher.update(now.as_nanos().to_le_bytes());
-	hasher.update(std::process::id().to_le_bytes());
-	hasher.update(SESSION_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-	#[cfg(unix)]
-	if let Ok(mut f) = File::open("/dev/urandom") {
-		let mut entropy = [0u8; 32];
-		if f.read_exact(&mut entropy).is_ok() {
-			hasher.update(entropy);
-		}
-	}
-	let digest = hasher.finalize();
-	const HEX: &[u8; 16] = b"0123456789abcdef";
-	let mut out = String::with_capacity(64);
-	for b in digest {
-		out.push(char::from(HEX[usize::from(b >> 4)]));
-		out.push(char::from(HEX[usize::from(b & 0x0f)]));
-	}
-	out
+/// connection, from the OS's randomness.
+fn generate_token() -> io::Result<String> {
+	let mut secret = [0u8; 32];
+	getrandom::fill(&mut secret).map_err(io::Error::other)?;
+	Ok(hex_encode(&secret))
 }
 
 /// Create a directory symlink (Unix) or junction (Windows) for Ghidra
@@ -1289,6 +1259,50 @@ mod tests {
 	use crate::types::{
 		DataKind, DecompileOptions, ExportKind, FindNextKind, ListSort, OperandRepr, StringEncoding,
 	};
+
+	#[cfg(unix)]
+	#[test]
+	fn session_files_are_private_and_go_with_the_session() {
+		use std::os::unix::fs::PermissionsExt as _;
+		let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+
+		let store = tempfile::tempdir().unwrap();
+		let database = store.path().join("omp.gpr");
+		std::fs::write(&database, "db").unwrap();
+
+		let dir = SessionDir::create().unwrap();
+		let script = dir.stage_script(BackendId::Ghidra).unwrap();
+		create_dir_link(store.path(), &dir.project()).unwrap();
+		let root = dir.0.path().to_owned();
+		assert_eq!(mode(&root), 0o700);
+		assert_eq!(mode(&script), 0o600);
+		assert_eq!(std::fs::read_to_string(&script).unwrap(), worker_script(BackendId::Ghidra));
+
+		drop(dir);
+		assert!(!root.exists());
+		assert!(database.exists(), "the linked store outlives the session");
+	}
+
+	#[test]
+	fn session_files_never_reuse_what_is_already_there() {
+		let dir = SessionDir::create().unwrap();
+		let planted = dir.0.path().join("ida_worker.py");
+		std::fs::write(&planted, "planted").unwrap();
+		assert_eq!(
+			dir.stage_script(BackendId::Ida).unwrap_err().kind(),
+			io::ErrorKind::AlreadyExists
+		);
+		assert_eq!(std::fs::read_to_string(&planted).unwrap(), "planted");
+
+		#[cfg(unix)]
+		{
+			let target = dir.0.path().join("target");
+			std::fs::write(&target, "kept").unwrap();
+			std::os::unix::fs::symlink(&target, dir.log()).unwrap();
+			assert!(create_file(&dir.log()).is_err());
+			assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+		}
+	}
 
 	#[test]
 	fn encode_op_maps_all_new_methods() {

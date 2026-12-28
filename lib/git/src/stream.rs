@@ -309,6 +309,20 @@ fn read_blob(
 	max_bytes: u64,
 	cancel: &AtomicBool,
 ) -> std::io::Result<Read> {
+	if crate::builtin::selected(&repo.config.program) {
+		let args = ["cat-file", "blob", spec];
+		let answer = repo
+			.command(&args)
+			.and_then(|command| crate::output(command, &repo.config.program, &args, None))
+			.map_err(std::io::Error::other)?;
+		let whole = read_chunks(stream, side, answer.stdout.as_slice(), max_bytes, cancel)?;
+		stream.finish_side(side);
+		return Ok(match (whole, answer.code == Some(0)) {
+			(false, _) => Read::Nothing,
+			(true, true) => Read::Blob,
+			(true, false) => Read::Missing,
+		});
+	}
 	let started = Instant::now();
 	let mut child = repo
 		.command(&["cat-file", "blob", spec])
@@ -388,7 +402,14 @@ fn read_source(
 			Ok(Read::Missing)
 		},
 		Source::Worktree(path) => {
-			read_file(stream, side, &repo.abs(path), MAX_FILE_BYTES, cancel).map(|()| Read::Nothing)
+			match repo.abs(path) {
+				Ok(abs) => read_file(stream, side, &abs, MAX_FILE_BYTES, cancel)?,
+				Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+					stream.finish_side(side);
+				},
+				Err(error) => return Err(error),
+			}
+			Ok(Read::Nothing)
 		},
 		Source::Blob(spec) => read_blob(repo, stream, side, spec, MAX_FILE_BYTES, cancel),
 	}
@@ -855,6 +876,24 @@ mod tests {
 		let assets = huge.assets.unwrap();
 		assert_eq!(assets.old, asset::Side::Text { size: 128, lfs: None });
 		assert_eq!(assets.new, asset::Side::TooLarge { size: MAX_FILE_BYTES + 64, lfs: None });
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_streamed_file_behind_a_symlink_is_deleted() {
+		let temp = TempRepo::new();
+		let target = TempRepo::new();
+		let text = "line\n".repeat(STREAM_BYTES as usize / 4);
+		temp.write("dir/a.txt", &text);
+		temp.commit("base");
+		std::fs::remove_dir_all(temp.dir.join("dir")).unwrap();
+		target.write("a.txt", format!("{text}outside\n"));
+		std::os::unix::fs::symlink(&target.dir, temp.dir.join("dir")).unwrap();
+
+		let (doc, updates) = run(&temp, &request("dir/a.txt", Scope::Unstaged));
+		assert!(!updates.is_empty(), "streams");
+		assert!(updates.iter().all(|update| update.new_lines.is_empty()));
+		assert_eq!((doc.adds, doc.dels), (0, STREAM_BYTES as u32 / 4));
 	}
 
 	#[test]

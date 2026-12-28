@@ -353,7 +353,7 @@ returns.
 | --- | --- |
 | `cx.pane` | The pane's id on its host |
 | `cx.cwd` | The pane's working directory when the block started, or `nil` |
-| `cx.cols`, `cx.rows` | The pane's current size in cells (updated before `resize` runs) |
+| `cx.cols`, `cx.rows` | The pane's current size in cells, in the window used last (updated before `resize` runs) |
 | `cx:render()` | Queues a render: `view`, title, `save`, as after a handler. Use it after changing state from a timer, process or fetch callback |
 | `cx:save()` | Queues `save` and stores the result now if it changed |
 | `cx:exit(code?)` | Ends the block with exit status `code` (default `0`): its surface closes and the pane's program has exited |

@@ -59,7 +59,7 @@
 //! | ⇧⌘N (PCs: Ctrl+Shift+F9) | new session (focused Files keep ⇧⌘N for a new folder) |
 //! | ⌃⌘H / ⌃⌘N | switch host (the palette's Hosts scope) / add a remote host |
 //! | ⌘D / ⇧⌘D | split right / split down |
-//! | ⌘W / ⌥⌘W | close pane / close tab |
+//! | ⌘W / ⌥⌘W | close pane (and the window with its final tab) / close tab |
 //! | ⇧⌘↵ | zoom the focused pane, or restore it |
 //! | ⌘] ⌘[ | next / previous pane |
 //! | ⌥⌘←↑→↓ | focus the pane in that direction |
@@ -330,7 +330,7 @@ fn advance(app: &Tern, press: &KeyPress) -> (Option<Resolved>, Sequence) {
 		&app.ui,
 		&keymap,
 		press,
-		|action| applies_at(app, &here, action),
+		|action| applies_at(app, &here, None, action),
 		|mods| option_types(app, mods),
 		app.session.settings.keyboard(),
 		media,
@@ -547,7 +547,7 @@ const fn is_tern(action: &Action) -> bool {
 /// over the stage, what acts on the stage behind it ([`moves_stage`])
 /// applies nowhere.
 fn applies(app: &Tern, action: &Action) -> bool {
-	applies_at(app, &Here::new(app), action)
+	applies_at(app, &Here::new(app), None, action)
 }
 
 /// The press a binding's keycap denotes. When the binding names a character
@@ -670,7 +670,7 @@ pub(super) fn available_caps(app: &Tern, action: &Action) -> Vec<Cow<'static, st
 	let here = LazyCell::new(|| Here::new(app));
 	map.keys(action)
 		.find(|keys| {
-			wins(&map, keys, action, |other| other == action || applies_at(app, &here, other))
+			wins(&map, keys, action, |other| other == action || applies_at(app, &here, None, other))
 		})
 		.map_or_default(keymap::caps)
 }
@@ -682,7 +682,7 @@ pub(super) fn data_keeps(app: &Tern, mode: Mode, press: &KeyPress) -> bool {
 		Here { embed: app.is_embed(), file: Some(mode), editor: Some(mode), ..Here::default() };
 	is_kept(
 		first(&keymap::current(), press, |action| {
-			editor_claim(mode, action).unwrap_or_else(|| applies_at(app, &here, action))
+			editor_claim(mode, action).unwrap_or_else(|| applies_at(app, &here, None, action))
 		})
 		.0,
 	)
@@ -773,8 +773,14 @@ fn code_applies(
 	}
 }
 
-/// [`applies`] where focus is `here`.
-fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
+/// [`applies`] where focus is `here`, reusing precomputed `composer` keys
+/// when publishing a whole keymap.
+fn applies_at(
+	app: &Tern,
+	here: &Here<'_>,
+	composer: Option<&super::composer::Keys>,
+	action: &Action,
+) -> bool {
 	if here.embed
 		&& !matches!(
 			action,
@@ -840,7 +846,10 @@ fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
 					.ui
 					.focused()
 					.is_some_and(|n| is_field(app, n) || app.ui.edit_context(n).is_some()))
-				|| super::composer::applies(app, *command)
+				|| composer.map_or_else(
+					|| super::composer::applies(app, *command),
+					|keys| keys.applies_command(*command),
+				)
 		},
 		// Only while a closed note's or canvas's Undo toast is up; else ⌘Z
 		// stays the focused view's (the editor's undo).
@@ -882,6 +891,7 @@ fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
 		Action::Run(command @ (Command::Save | Command::SaveAs | Command::Revert)) => {
 			command.available(app)
 		},
+		Action::Run(Command::CopyWorkingDirectory) => Command::CopyWorkingDirectory.available(app),
 		Action::Run(Command::LspGoToDefinition)
 			if draft.is_none()
 				&& !super::files::has_focus(app)
@@ -1249,6 +1259,7 @@ pub(super) fn refresh(app: &mut Tern) {
 pub(super) fn publish(app: &mut Tern) {
 	let keymap = keymap::current();
 	let here = Here::new(app);
+	let composer = super::composer::Keys::of(app);
 	// Sized as last time: the set grows without rehashing as it fills.
 	let before = KeyContext::current(&app.ui).map_or(0, |ctx| ctx.applies.len());
 	let mut applies = stencil_hash::HashSet::with_capacity_and_hasher(before, Default::default());
@@ -1257,18 +1268,22 @@ pub(super) fn publish(app: &mut Tern) {
 			.binds()
 			.iter()
 			.flat_map(|(_, actions)| actions)
-			.filter(|action| applies_at(app, &here, action))
+			.filter(|action| applies_at(app, &here, Some(&composer), action))
 			.map(address),
 	);
 	let escape = KeyPress::new(Key::Escape, Modifiers::default());
 	let ctrl_c = KeyPress::new(Key::Char('c'), Modifiers { primary: true, ..Modifiers::default() });
 	// Only visible panes (not hidden tabs with `.off`) can receive keyboard
 	// dispatch, so skip hidden panes to avoid locking background parsers or
-	// walking surface trees for off-screen tabs on every turn.
+	// walking surface trees for off-screen tabs on every turn. One whose grid
+	// still holds typing asks when to let it go.
 	let ids: Vec<u64> = app
 		.stage
 		.grid_handles()
-		.filter(|&(_, root, _)| !app.ui.has_class(root, "off"))
+		.filter(|&(_, root, grid)| {
+			!app.ui.has_class(root, "off")
+				|| grid.get(&app.ui).is_some_and(stencil_termview::Grid::holds)
+		})
 		.map(|(id, ..)| id)
 		.collect();
 	let mut panes = stencil_hash::HashMap::with_capacity_and_hasher(ids.len(), Default::default());
@@ -1292,7 +1307,7 @@ pub(super) fn publish(app: &mut Tern) {
 		option: settings.option_as_alt.alt(),
 		keyboard: settings.keyboard(),
 		media: media_focused(app),
-		composer: super::composer::Keys::of(app),
+		composer,
 		copies: super::transcript::takes(app, &ctrl_c),
 		closes_popover: closes_popover(app, &escape),
 		leaves_agent: super::surface::leaves_agent(app, &escape),
@@ -2646,6 +2661,66 @@ mod tests {
 			assert!(!apple.keyboard().is_pc());
 			assert_eq!(titles(apple), ["Rendered  ⌘E", "Source  ⌘E"]);
 		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn close_block_key_leaves_siblings_and_closes_the_window_with_the_last_tab() {
+		use crate::{
+			session::file::Where,
+			settings::{ConfirmClose, Settings},
+		};
+
+		let dir = tempfile::tempdir().expect("tmp");
+		let settings = Settings {
+			shell: String::from("/bin/sh"),
+			confirm_close: ConfirmClose::Never,
+			..Default::default()
+		};
+		let keyboard = settings.keyboard();
+		let mut app =
+			Tern::new(crate::session::Session::new(settings, dir.path().to_path_buf(), true));
+		apply(&mut app);
+		let first = app.session.focus_id().expect("first pane");
+		app.session.new_tab();
+		let shell = app.session.focus_id().expect("second tab's shell");
+		let tab = app.session.tab().expect("second tab").id;
+		let browser = app
+			.session
+			.new_browser("https://example.com/", Where::Beside);
+		app.render();
+		let mods = if keyboard.is_pc() {
+			Held { shift: true, ctrl: true, ..Held::default() }.modifiers(keyboard.keymap())
+		} else {
+			META
+		};
+		let close = letter('w', mods);
+
+		assert_eq!(app.session.focus_id(), Some(browser));
+		type_key(&mut app, &close);
+		assert!(app.session.pane(browser).is_none());
+		assert_eq!(app.session.focus_id(), Some(shell));
+		assert_eq!(app.session.tab().map(|t| t.id), Some(tab));
+		assert!(!app.close_window);
+
+		type_key(&mut app, &close);
+		assert!(app.session.tab_by_id(tab).is_none());
+		assert_eq!(app.session.focus_id(), Some(first));
+		assert!(!app.close_window);
+
+		let cover = app
+			.session
+			.new_browser("https://example.com/", Where::Over(first));
+		app.render();
+		type_key(&mut app, &close);
+		assert!(app.session.pane(cover).is_none());
+		assert_eq!(app.session.focus_id(), Some(first), "the covered pane comes back");
+		assert!(!app.close_window);
+
+		type_key(&mut app, &close);
+		assert!(app.session.pane(first).is_none());
+		assert!(app.session.tabs.is_empty());
+		assert!(app.close_window);
 	}
 
 	/// With Settings open and focus outside it, Close block's key closes

@@ -519,7 +519,8 @@ impl Head {
 /// The pictures a run's tools showed, in boxes
 /// shaped like them right under its head: `div.sf-deco.sf-work-shots >
 /// div.sf-work-shot×n`, each a thumbnail ([`media::thumb`]) a click zooms and
-/// a rest previews larger (the hover card) as its `image` node would.
+/// a rest previews larger (the hover card) as its `image` node would. One that
+/// can't be drawn reads its name instead (`div.sf-work-shot-ph`).
 struct Shots {
 	el:    NodeId,
 	/// The pictures drawn, a box each.
@@ -544,11 +545,17 @@ impl Shot {
 	/// Pictures from a tool body or a read gallery carried by the run, never an
 	/// answer.
 	pub(crate) fn of(doc: &Document, node: &Node) -> Vec<Self> {
+		if node.subtree_images() == 0 {
+			return Vec::new();
+		}
 		let mut shots = Vec::new();
 		if node.kind() == Kind::Tool || part::omp_tool(node).is_some() {
 			Self::collect(doc, node, &mut shots);
 		} else if reads_only(doc, node) {
-			for child in doc.children(node).filter(|n| gallery(n)) {
+			for child in doc
+				.children(node)
+				.filter(|n| n.subtree_images() > 0 && gallery(n))
+			{
 				Self::collect(doc, child, &mut shots);
 			}
 		}
@@ -558,11 +565,11 @@ impl Shot {
 	/// Collects pictures in display order, even when the fold never mounts the
 	/// tool body.
 	fn collect(doc: &Document, node: &Node, shots: &mut Vec<Self>) {
-		let p = Props(node.props());
-		if p.flag("hidden") {
+		if node.subtree_images() == 0 || node.is_hidden() {
 			return;
 		}
 		if node.kind() == Kind::Image {
+			let p = Props(node.props());
 			if let Some(blob) = p.str("blob").filter(|b| !b.is_empty()) {
 				shots.push(Self {
 					id:   node.id().to_owned(),
@@ -572,7 +579,7 @@ impl Shot {
 			}
 			return;
 		}
-		for child in doc.children(node) {
+		for child in doc.children(node).filter(|c| c.subtree_images() > 0) {
 			Self::collect(doc, child, shots);
 		}
 	}
@@ -629,6 +636,11 @@ fn sync_shots_dom(cx: &mut Cx<'_>, key: &str) {
 			ev.stop();
 			view::run_zoom(st, ui, &id, gallery.clone(), ev.mods);
 		});
+		let ph = el_in(cx.ui, b, Tag::Div, "sf-work-shot-ph");
+		let icon = el_in(cx.ui, ph, Tag::Span, "sf-img-ic");
+		chips::append_icon(cx.ui, icon, Icon::Image);
+		let name = el_in(cx.ui, ph, Tag::Span, "sf-img-alt");
+		cx.ui.append_text(name, &shot.name);
 		media::thumb(cx, &shot.key(), b, Some(&shot.blob), 8.0);
 		drawn.push(b);
 	}
@@ -952,17 +964,28 @@ impl Stat {
 	/// write whose meta counts no lines by its code
 	/// ([`work_changes::written_stat`]).
 	pub(crate) fn of(doc: &Document, node: &Node) -> Self {
+		if node.subtree_tools() == 0 {
+			return Self::default();
+		}
 		let tool = node.kind() == Kind::Tool || part::omp_tool(node).is_some();
-		let mut stat = Props(node.props())
-			.arr("meta")
-			.iter()
-			.filter(|_| tool)
-			.fold(Self::default(), |acc, meta| acc + Self::words(meta.as_str().unwrap_or_default()));
+		let mut stat = if tool && node.has_meta() {
+			Props(node.props())
+				.arr("meta")
+				.iter()
+				.fold(Self::default(), |acc, meta| acc + Self::words(meta.as_str().unwrap_or_default()))
+		} else {
+			Self::default()
+		};
 		if tool && stat == Self::default() {
 			stat = work_changes::written_stat(doc, node).unwrap_or_default();
 		}
-		doc.children(node)
-			.fold(stat, |acc, kid| acc + Self::of(doc, kid))
+		if node.subtree_tools() > u32::from(tool) {
+			doc.children(node)
+				.filter(|kid| kid.subtree_tools() > 0)
+				.fold(stat, |acc, kid| acc + Self::of(doc, kid))
+		} else {
+			stat
+		}
 	}
 
 	/// What meta string `meta` says changed: its `+N` and `−N` (`-N`) words.
@@ -1114,10 +1137,10 @@ impl Spot {
 	/// Note `node` (role `omp.tool.spotlight`) as a spot; `None` for other
 	/// blocks and a note without a figure in its words.
 	fn of(node: &Node) -> Option<Self> {
-		let p = Props(node.props());
-		if p.str("role") != Some("omp.tool.spotlight") {
+		if node.role() != Some("omp.tool.spotlight") {
 			return None;
 		}
+		let p = Props(node.props());
 		let spans = p.spans_or_text();
 		let icon = |s: &&Span| s.has("icon") || (!s.t.is_empty() && s.t.chars().all(text::is_icon));
 		let words: String = spans
@@ -1336,7 +1359,7 @@ impl Event {
 	/// (with notes), itself alone in an `omp.activity`; `None` for anything
 	/// else.
 	fn of(doc: &Document, node: &Node) -> Option<Self> {
-		let role = Props(node.props()).str("role")?;
+		let role = node.role()?;
 		if node.kind() == Kind::Card && IRC.contains(&role) {
 			return Some(Self::irc(doc, node));
 		}
@@ -1475,11 +1498,11 @@ impl Ended {
 /// `omp.status-block` (its other children are notes), or those of the one
 /// block of an `omp.activity`; empty for anything else.
 fn receipts<'d>(doc: &'d Document, node: &'d Node) -> Vec<&'d Node> {
-	match Props(node.props()).str("role") {
+	match node.role() {
 		Some("omp.fleet.receipt") => vec![node],
 		Some("omp.status-block") => doc
 			.children(node)
-			.filter(|k| Props(k.props()).str("role") == Some("omp.fleet.receipt"))
+			.filter(|k| k.role() == Some("omp.fleet.receipt"))
 			.collect(),
 		Some("omp.activity") => {
 			let mut kids = doc.children(node);
@@ -1495,7 +1518,7 @@ fn receipts<'d>(doc: &'d Document, node: &'d Node) -> Vec<&'d Node> {
 /// `node`'s first descendant with role `role`, depth first.
 fn by_role<'d>(doc: &'d Document, node: &'d Node, role: &str) -> Option<&'d Node> {
 	doc.children(node).find_map(|kid| {
-		if Props(kid.props()).str("role") == Some(role) {
+		if kid.role() == Some(role) {
 			Some(kid)
 		} else {
 			by_role(doc, kid, role)
@@ -3197,7 +3220,7 @@ fn runs(
 fn packed<'d>(doc: &Document, node: &'d Node) -> Option<&'d [Arc<str>]> {
 	let work =
 		|n: &Node| n.kind() == Kind::Tool || n.kind() == Kind::Card && part::omp_tool(n).is_some();
-	(Props(node.props()).str("role") == Some(COMPACT)
+	(node.role() == Some(COMPACT)
 		&& !node.children().is_empty()
 		&& doc.children(node).all(|n| work(n) || carried(doc, n)))
 	.then(|| node.children())
@@ -3208,8 +3231,7 @@ fn packed<'d>(doc: &Document, node: &'d Node) -> Option<&'d [Arc<str>]> {
 /// request's card): an interrupted reply's partial text answers nothing.
 fn answer(doc: &Document, node: &Node) -> bool {
 	let failed = |n: &Node| {
-		Props(n.props())
-			.str("role")
+		n.role()
 			.is_some_and(|r| r.starts_with("omp.assistant.abort") || r.starts_with("omp.error"))
 	};
 	part::reply_shaped(node)
@@ -3245,7 +3267,7 @@ fn streams(doc: &Document, node: &Node) -> bool {
 
 /// Whether `node` is omp's gallery of what a turn's reads showed.
 pub(crate) fn gallery(node: &Node) -> bool {
-	Props(node.props()).str("role") == Some("omp.reads")
+	node.role() == Some("omp.reads")
 }
 
 /// Whether `node` is a reply holding only a reads gallery ([`gallery`]) and
@@ -3264,7 +3286,7 @@ fn reads_only(doc: &Document, node: &Node) -> bool {
 /// interrupted, or switched to another model, before it answered) answers
 /// nothing.
 pub(crate) fn footer(node: &Node) -> bool {
-	Props(node.props()).str("role") == Some("omp.turn.usage")
+	node.role() == Some("omp.turn.usage")
 }
 
 impl Step {
@@ -3477,7 +3499,7 @@ fn carried(doc: &Document, block: &Node) -> bool {
 		|| annotation(doc, block)
 		|| reads_only(doc, block)
 		|| empty_reply(doc, block)
-		|| Props(block.props()).flag("hidden")
+		|| block.is_hidden()
 }
 
 /// Whether `block` is a `col` omp wraps around a note on the work before
@@ -3489,7 +3511,7 @@ pub(crate) fn annotation(doc: &Document, block: &Node) -> bool {
 		&& doc
 			.children(block)
 			.next()
-			.and_then(|kid| Props(kid.props()).str("role"))
+			.and_then(Node::role)
 			.is_some_and(|role| role == "omp.usage.turn" || role.starts_with("omp.notice."))
 }
 
@@ -3594,13 +3616,13 @@ fn ended(doc: &Document, step: &Step) -> Option<f64> {
 /// ([`Event::of`]); `None` for everything else (messages, answers, notices)
 /// and hidden blocks.
 fn work(doc: &Document, node: &Node) -> Option<Work> {
-	let p = Props(node.props());
-	if p.flag("hidden") {
+	if node.is_hidden() {
 		return None;
 	}
 	if let Some(event) = Event::of(doc, node) {
 		return Some(Work::Event(event));
 	}
+	let p = Props(node.props());
 	match node.kind() {
 		Kind::Tool => Some(call(doc, node, p.str("title").or_else(|| p.str("name")))),
 		Kind::Card => part::omp_tool(node).map(|name| call(doc, node, Some(name))),

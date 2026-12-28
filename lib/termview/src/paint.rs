@@ -22,7 +22,8 @@
 //! grid.
 //! Bold, italic and bold-italic runs shape with the families the host names
 //! in `--tv-font-bold`, `--tv-font-italic` and `--tv-font-bold-italic`
-//! ([`Faces`]), else with the grid's own family; a change drops the shaping.
+//! ([`Faces`]), else with the grid's own family, or as regular text where one
+//! is `none`; a change drops the shaping.
 //! With `--tv-sel-a`/`--tv-sel-b` the selection takes the wash's color at
 //! its height in the window ([`selection_tint`]).
 
@@ -170,6 +171,14 @@ impl Face {
 /// runs shape with (CSS family lists), in [`Faces`] slot order.
 const FACE_VARS: [&str; 3] = ["--tv-font-bold", "--tv-font-italic", "--tv-font-bold-italic"];
 
+/// The custom property that keeps italic runs upright where their face has
+/// no italic, while it is [`NONE`] (CSS `font-synthesis-style`).
+const SYNTHESIS_VAR: &str = "--tv-font-synthesis";
+
+/// The keyword turning off a style ([`FACE_VARS`]) or synthetic italics
+/// ([`SYNTHESIS_VAR`]). A family of that name is quoted.
+const NONE: &str = "none";
+
 /// The face and the families bold, italic and bold-italic runs shape with,
 /// read from the grid element's computed style and [`FACE_VARS`] at paint
 /// time.
@@ -185,7 +194,12 @@ const FACE_VARS: [&str; 3] = ["--tv-font-bold", "--tv-font-italic", "--tv-font-b
 /// without an italic face draws its upright one as it is, not slanted (the
 /// face named is the one the text gets), one with an italic face draws
 /// that, and a glyph falling back to the grid's families slants as it
-/// would with nothing named ([`TextStyle::unsynthesized`]).
+/// would with nothing named ([`TextStyle::unsynthesized`]). With
+/// [`SYNTHESIS_VAR`] `none` nothing slants.
+///
+/// A style whose property is `none` is off: its runs draw as regular text
+/// ([`Self::drawn`]). Each style is off on its own, so bold italic runs keep
+/// both while only bold is off.
 #[derive(Default)]
 struct Faces {
 	/// The face rows were last shaped in (`None`: none yet).
@@ -194,6 +208,10 @@ struct Faces {
 	read:     [Option<String>; 3],
 	/// The families parsed from it (empty: none named).
 	families: [Vec<text::Family>; 3],
+	/// Whether it turns the style off ([`NONE`]).
+	off:      [bool; 3],
+	/// Whether italic is never synthesized ([`SYNTHESIS_VAR`]).
+	upright:  bool,
 }
 
 impl Faces {
@@ -207,44 +225,68 @@ impl Faces {
 			self.face = Some(Face::of(style));
 			true
 		};
-		for ((read, families), name) in self.read.iter_mut().zip(&mut self.families).zip(FACE_VARS) {
+		for (slot, name) in FACE_VARS.into_iter().enumerate() {
 			let now = style.var(name).map(str::trim).filter(|v| !v.is_empty());
-			if read.as_deref() == now {
+			if self.read[slot].as_deref() == now {
 				continue;
 			}
-			*read = now.map(str::to_owned);
-			*families = now.map_or_default(font_families);
+			self.read[slot] = now.map(str::to_owned);
+			self.off[slot] = now == Some(NONE);
+			self.families[slot] = now.filter(|&v| v != NONE).map_or_default(font_families);
 			changed = true;
 		}
+		let upright = style.var(SYNTHESIS_VAR).map(str::trim) == Some(NONE);
+		changed |= std::mem::replace(&mut self.upright, upright) != upright;
 		changed
+	}
+
+	/// The [`FACE_VARS`] slot of runs with `attrs` (bold, italic or both);
+	/// `None` for regular text.
+	const fn slot(attrs: Attrs) -> Option<usize> {
+		match (attrs.contains(Attrs::BOLD), attrs.contains(Attrs::ITALIC)) {
+			(false, false) => None,
+			(true, false) => Some(0),
+			(false, true) => Some(1),
+			(true, true) => Some(2),
+		}
+	}
+
+	/// `attrs` as their runs draw: without bold and italic when that style
+	/// is off.
+	fn drawn(&self, mut attrs: Attrs) -> Attrs {
+		if Self::slot(attrs).is_some_and(|slot| self.off[slot]) {
+			attrs.remove(Attrs::BOLD);
+			attrs.remove(Attrs::ITALIC);
+		}
+		attrs
 	}
 
 	/// The families named for runs with `attrs` (bold, italic or both),
 	/// `None` when the style has none of its own.
 	fn named(&self, attrs: Attrs) -> Option<&[text::Family]> {
-		let slot = match (attrs.contains(Attrs::BOLD), attrs.contains(Attrs::ITALIC)) {
-			(false, false) => return None,
-			(true, false) => 0,
-			(false, true) => 1,
-			(true, true) => 2,
-		};
-		Some(&self.families[slot])
+		Some(&self.families[Self::slot(attrs)?])
 			.filter(|f| !f.is_empty())
 			.map(Vec::as_slice)
 	}
 
 	/// The text style runs with `attrs` shape in over the grid's `base`.
 	fn style(&self, base: &TextStyle, attrs: Attrs) -> TextStyle {
+		let attrs = self.drawn(attrs);
 		let mut style = base.clone();
 		if attrs.contains(Attrs::BOLD) {
 			style.weight = bold(style.weight);
 		}
 		style.italic |= attrs.contains(Attrs::ITALIC);
+		if self.upright {
+			style.unsynthesized = TextStyle::NEVER_SLANTED;
+		}
 		let Some(named) = self.named(attrs) else {
 			return style;
 		};
 		style.families = named.to_vec();
-		style.unsynthesized = named.len();
+		if !self.upright {
+			style.unsynthesized = named.len();
+		}
 		style
 			.families
 			.extend(base.families.iter().filter(|f| !named.contains(f)).cloned());
@@ -1018,12 +1060,13 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 					let laid = text::layout(cx.fonts, &[item], None, &para);
 					// Ink a device pixel over its cell keeps its size, italic
 					// ink up to half a cell (its slant), as kitty keeps them.
-					let tolerance =
-						if look.attrs.contains(Attrs::ITALIC) && whole.run.multicell.is_none() {
-							m.w * 0.5
-						} else {
-							1.0 / scale
-						};
+					let tolerance = if faces.drawn(look.attrs).contains(Attrs::ITALIC)
+						&& whole.run.multicell.is_none()
+					{
+						m.w * 0.5
+					} else {
+						1.0 / scale
+					};
 					Shaped::new(whole, laid, cx.fonts, m, tolerance, starts)
 				})
 				.collect()
@@ -2157,6 +2200,54 @@ mod tests {
 			fonts.resolved_family(&bold),
 			fonts.resolved_family(&TextStyle { weight: 700.0, ..base.clone() })
 		);
+	}
+
+	/// `none` turns off one style alone (bold italic text keeps both while
+	/// bold is off), a family of that name is quoted, and synthetic italics
+	/// stay off for named families and the grid's alike.
+	#[test]
+	fn styles_and_synthetic_italics_turn_off_on_their_own() {
+		use stencil_ui::Document;
+		let mut ui = Document::new();
+		let body = ui.body();
+		let base =
+			TextStyle { families: font_families("\"Ioskeley Mono Term\""), ..TextStyle::default() };
+		let mut bold_italic = Attrs::BOLD;
+		bold_italic.insert(Attrs::ITALIC);
+		let mut faces = Faces::default();
+		let mut set = |faces: &mut Faces, css: &str| {
+			ui.set_style(body, css);
+			ui.update(ui.now);
+			faces.sync(&ui.node(body).style().computed)
+		};
+		let look = |faces: &Faces, attrs: Attrs| {
+			let style = faces.style(&base, attrs);
+			(style.weight, style.italic)
+		};
+
+		set(&mut faces, "");
+		assert!(set(&mut faces, "--tv-font-bold:none"), "rows shape again");
+		assert!(!set(&mut faces, "--tv-font-bold:none"), "once");
+		assert_eq!(look(&faces, Attrs::BOLD), (400.0, false));
+		assert_eq!(faces.style(&base, Attrs::BOLD).families, base.families);
+		assert_eq!(look(&faces, Attrs::ITALIC), (400.0, true));
+		assert_eq!(look(&faces, bold_italic), (700.0, true));
+
+		set(&mut faces, "--tv-font-italic:none;--tv-font-bold-italic:none");
+		assert_eq!(look(&faces, Attrs::BOLD), (700.0, false));
+		assert_eq!(look(&faces, Attrs::ITALIC), (400.0, false));
+		assert_eq!(look(&faces, bold_italic), (400.0, false));
+
+		set(&mut faces, "--tv-font-bold:\"none\"");
+		let bold = faces.style(&base, Attrs::BOLD);
+		assert_eq!((bold.weight, bold.families.len()), (700.0, 2), "a family named none");
+
+		assert!(set(&mut faces, "--tv-font-italic:Excalifont;--tv-font-synthesis:none"));
+		for attrs in [Attrs::ITALIC, bold_italic] {
+			let style = faces.style(&base, attrs);
+			assert!(style.italic, "an italic face still draws");
+			assert_eq!(style.unsynthesized, TextStyle::NEVER_SLANTED);
+		}
 	}
 
 	#[test]

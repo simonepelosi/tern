@@ -106,7 +106,7 @@ mod tests {
 
 	#[test]
 	fn the_cache_keys_name_the_naga_cargo_lock_resolves() {
-		let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+		let lock = std::fs::read_to_string(stencil_checkout::crate_dir!().join("../../Cargo.lock"))
 			.expect("the workspace's Cargo.lock");
 		let versions: Vec<&str> = lock
 			.split("[[package]]")

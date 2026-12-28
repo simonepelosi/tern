@@ -3,7 +3,8 @@
 	:scope {
 		--an-who: 216px;
 		--an-gutter-l: 12px;
-		--an-gutter-r: 16px;
+		/* the right edge clears the scrollbar's capsule (.kit-bar) */
+		--an-gutter-r: 20px;
 		--an-transition: var(--accent);
 		--an-css: light-dark(#a33ea1, #c58af9);
 		--an-waapi: light-dark(#b25e00, #f0a35e);

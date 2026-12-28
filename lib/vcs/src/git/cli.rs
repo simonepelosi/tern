@@ -53,6 +53,19 @@ pub struct CliBytes {
 	pub truncated: bool,
 }
 
+/// A git in this process: runs a command line in a directory, answering its
+/// exit code and stdout.
+pub type InProcess = fn(&Path, &[String]) -> (i32, Vec<u8>);
+
+/// The git [`set_in_process`] set.
+static IN_PROCESS: std::sync::OnceLock<InProcess> = std::sync::OnceLock::new();
+
+/// Sets the git that stands in for the executable where no program can be
+/// started; elsewhere it changes nothing.
+pub fn set_in_process(run: InProcess) {
+	let _ = IN_PROCESS.set(run);
+}
+
 /// Apply the non-interactive environment contract to a command builder:
 /// prompts rejected, editors disabled, ambient repo-location and pathspec
 /// overrides stripped, `LC_MESSAGES=C` for parseable errors while preserving a
@@ -127,6 +140,15 @@ pub fn run_sync_bytes(
 	timeout: Duration,
 	limit: usize,
 ) -> Result<CliBytes> {
+	if cfg!(not(hosts)) {
+		let run = IN_PROCESS
+			.get()
+			.ok_or_else(|| spawn_error(cwd, std::io::ErrorKind::Unsupported.into()))?;
+		let (exit_code, mut stdout) = run(cwd, args);
+		let truncated = stdout.len() > limit;
+		stdout.truncate(limit);
+		return Ok(CliBytes { exit_code, stdout, truncated });
+	}
 	let _span = tracing::debug_span!("git", cmd = subcommand(args)).entered();
 	let started = std::time::Instant::now();
 	let mut cmd = Command::new(super::program::program().map_err(Error::NoGit)?);

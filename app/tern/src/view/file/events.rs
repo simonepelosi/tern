@@ -120,6 +120,7 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				d.load = Load::Loading { done: 0, total: size };
 			} else if let Some(text) = &d.text {
 				let mut text = text.borrow_mut();
+				text.meta.path = meta.path;
 				text.meta.stored = meta.text;
 				text.meta.lossy = meta.lossy;
 				text.meta.read_only.clone_from(&d.read_only);

@@ -318,6 +318,9 @@ pub enum WebViewEvent {
 	/// The still [`Host::webview_snapshot`](crate::Host::webview_snapshot)
 	/// asked for.
 	Snapshot(WebViewSnapshot),
+	/// A requested still could not be produced. The page itself did not
+	/// fail: a caller waiting to draw a preview can use its fallback now.
+	SnapshotFailed,
 	/// A new frame of a page that shows in the app's own scene
 	/// ([`Host::webview_in_scene`](crate::Host::webview_in_scene)): the app
 	/// draws it where the page's element shows; the page shows nowhere
@@ -408,10 +411,42 @@ impl std::fmt::Debug for WebFrame {
 	}
 }
 
+/// A sub-rectangle inside a page frame, in device pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WebRect {
+	/// Left edge in device pixels.
+	pub x:      u32,
+	/// Top edge in device pixels.
+	pub y:      u32,
+	/// Width in device pixels.
+	pub width:  u32,
+	/// Height in device pixels.
+	pub height: u32,
+}
+
+/// Dirty-region updates into a page frame's existing texture
+/// ([`WebPixels::Patch`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebPatch {
+	/// Full frame width in device pixels.
+	pub width:   u32,
+	/// Full frame height in device pixels.
+	pub height:  u32,
+	/// Changed sub-rectangles paired with tightly packed premultiplied RGBA8
+	/// rows.
+	pub regions: Vec<(WebRect, Vec<u8>)>,
+}
+
 /// A page frame's pixels ([`WebFrame`]).
 pub enum WebPixels {
+	/// Retire the frame without replacing it: its presentation is ending.
+	#[cfg(target_os = "macos")]
+	Clear,
 	/// Pixels copied out of the engine's memory.
 	Still(WebViewSnapshot),
+	/// Partial dirty-region updates into the current frame texture of
+	/// `width × height` device pixels.
+	Patch(WebPatch),
 	/// The engine's GPU buffer: a 32-bit premultiplied BGRA `IOSurface`, top
 	/// row first, which the engine draws into again only once `release`
 	/// handed it back (macOS).

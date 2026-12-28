@@ -138,11 +138,11 @@ pub fn css_impl(input: TokenStream) -> TokenStream {
 /// `System::register_associations` declare, its `Info.plist` policy and
 /// Linux desktop entry. `web_views = crate::WEB_VIEWS` (a
 /// `stencil_window::WebViewPolicy`) is what its web views let pages do
-/// (`App::WEB_VIEWS`). `icon = "assets/icon/app"` (a path
-/// prefix under the crate) embeds the app icon (`App::ICON`), each target
-/// only what it reads: `assets/icon/app.icns` on macOS,
-/// `assets/icon/app.ico` on Windows and
-/// `assets/icon/png/app-{16,32,48,64,128,256,512,1024}.png` off Apple
+/// (`App::WEB_VIEWS`). `icon = "../assets/icon/app"` (a path
+/// prefix relative to the invoking file, as for `include_bytes!`) embeds the
+/// app icon (`App::ICON`), each target only what it reads:
+/// `../assets/icon/app.icns` on macOS, `../assets/icon/app.ico` on Windows and
+/// `../assets/icon/png/app-{16,32,48,64,128,256,512,1024}.png` off Apple
 /// platforms. The bare `single_instance` flag makes the
 /// window mode single-instance under the app id (`App::SINGLE_INSTANCE`): a
 /// launch while another instance runs hands its arguments to that one (its

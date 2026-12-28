@@ -155,17 +155,20 @@ fn sheet(
 	let mut head = NodeId::default();
 	let mut scroll = NodeId::default();
 	let mut foot = NodeId::default();
+	let mut bar_host = NodeId::default();
 	let mut pill = None;
 	ui!(retain doc, host =>
 		<div class="ki" class:gp-ki={phone} class:ki-wip={matches!(frame, Some(Frame::Tree(_)))}>
 			<div ref={&mut head} class="ki-head"/>
 			<div ref={&mut scroll} class="ki-scroll"/>
 			<div ref={&mut foot} class="ki-foot"/>
+			<div ref={&mut bar_host} class="kit-bar-host"/>
 			if phone && matches!(frame, Some(Frame::Commit(_))) {
 				<div ref={&mut pill} class="gp-pill gp-cpill" role="toolbar"/>
 			}
 		</div>
 	);
+	let _ = stencil_kit::Scrollbar::attach(doc, bar_host, scroll);
 	(head, scroll, foot, pill)
 }
 
@@ -228,7 +231,7 @@ fn frame(app: &mut Tern, id: u64) -> Option<Frame> {
 		Some((path, named)) => (Place::new(own.host, path), Some(named)),
 		None => (own, None),
 	};
-	let (root, view) = changes::follow(app, dir);
+	let (root, view) = changes::follow(app, dir, Sheet::Block(id));
 	// Until the repository is read its snapshot is a placeholder (`HEAD`
 	// on `main`) or the cache's.
 	let branch = app

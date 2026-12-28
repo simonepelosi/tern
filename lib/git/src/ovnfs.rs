@@ -229,6 +229,10 @@ struct Changed {
 impl Cli {
 	/// The user's ovnfs: the first on the search path git is found on.
 	fn find() -> Option<Self> {
+		if cfg!(not(hosts)) {
+			// No programs run here.
+			return None;
+		}
 		stencil_vcs::git::program::on_path("ovnfs").map(|program| Self { program })
 	}
 

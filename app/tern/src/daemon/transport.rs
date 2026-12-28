@@ -95,20 +95,33 @@ pub(in crate::daemon) fn into_async(stream: Stream) -> io::Result<AsyncClientStr
 /// the lock; on Windows the listener stops and closes its waiting
 /// instance).
 pub(in crate::daemon) struct Claim {
-	/// The socket file.
+	/// The socket held; `None` for a daemon reached only inside this process
+	/// ([`Claim::private`]).
 	#[cfg(unix)]
+	bound: Option<Bound>,
+	/// Stops the accept task when the claim is given up.
+	stop:  Arc<Notify>,
+}
+
+/// A socket file a daemon listens on.
+#[cfg(unix)]
+struct Bound {
+	/// The socket file.
 	socket: PathBuf,
 	/// The socket file's device and inode, as bound.
-	#[cfg(unix)]
 	file:   (u64, u64),
 	/// The lock file, locked.
-	#[cfg(unix)]
 	lock:   File,
-	/// Stops the accept task when the claim is given up.
-	stop:   Arc<Notify>,
 }
 
 impl Claim {
+	/// The claim of a daemon that listens on no socket: it is handed its
+	/// connections, so nothing can take it from the daemon.
+	#[cfg(unix)]
+	pub(in crate::daemon) fn private() -> Self {
+		Self { bound: None, stop: Arc::default() }
+	}
+
 	/// Whether windows can still reach this daemon: on Unix, false once its
 	/// socket file was removed (its temporary directory cleaned up, say) or
 	/// replaced, so a daemon nothing can reach any more ends instead of
@@ -124,7 +137,9 @@ impl Claim {
 	pub(in crate::daemon) fn held(&self) -> bool {
 		#[cfg(unix)]
 		{
-			std::fs::symlink_metadata(&self.socket).is_ok_and(|m| (m.dev(), m.ino()) == self.file)
+			self.bound.as_ref().is_none_or(|bound| {
+				std::fs::symlink_metadata(&bound.socket).is_ok_and(|m| (m.dev(), m.ino()) == bound.file)
+			})
 		}
 		#[cfg(windows)]
 		{
@@ -137,8 +152,10 @@ impl Drop for Claim {
 	fn drop(&mut self) {
 		self.stop.notify_one();
 		#[cfg(unix)]
-		if self.held() {
-			let _ = std::fs::remove_file(&self.socket);
+		if let Some(bound) = &self.bound
+			&& self.held()
+		{
+			let _ = std::fs::remove_file(&bound.socket);
 		}
 	}
 }
@@ -309,7 +326,8 @@ pub(in crate::daemon) fn bind(socket: &Path) -> io::Result<Option<(Claim, Listen
 		},
 	};
 	let stop = Arc::new(Notify::new());
-	let claim = Claim { socket: socket.to_path_buf(), file, lock, stop: Arc::clone(&stop) };
+	let bound = Bound { socket: socket.to_path_buf(), file, lock };
+	let claim = Claim { bound: Some(bound), stop: Arc::clone(&stop) };
 	let me = stencil_os::user::uid();
 	Ok(Some((claim, Listener { socket: listener, me, stop })))
 }
@@ -331,10 +349,11 @@ pub(in crate::daemon) fn bind(socket: &Path) -> io::Result<Option<(Claim, Listen
 
 /// The descriptors behind `claim` and `listener` (the lock file, the
 /// listening socket), for a daemon handing them to the image it `exec`s
-/// ([`adopt`]).
+/// ([`adopt`]); `None` for a claim on no socket.
 #[cfg(unix)]
-pub(in crate::daemon) fn descriptors(claim: &Claim, listener: &Listener) -> (RawFd, RawFd) {
-	(claim.lock.as_raw_fd(), listener.socket.as_raw_fd())
+pub(in crate::daemon) fn descriptors(claim: &Claim, listener: &Listener) -> Option<(RawFd, RawFd)> {
+	let bound = claim.bound.as_ref()?;
+	Some((bound.lock.as_raw_fd(), listener.socket.as_raw_fd()))
 }
 
 /// Claims `socket` again from the lock file `lock` and listening socket
@@ -368,12 +387,8 @@ pub(in crate::daemon) fn adopt(
 	}
 	let meta = std::fs::symlink_metadata(socket)?;
 	let stop = Arc::new(Notify::new());
-	let claim = Claim {
-		socket: socket.to_path_buf(),
-		file: (meta.dev(), meta.ino()),
-		lock,
-		stop: Arc::clone(&stop),
-	};
+	let bound = Bound { socket: socket.to_path_buf(), file: (meta.dev(), meta.ino()), lock };
+	let claim = Claim { bound: Some(bound), stop: Arc::clone(&stop) };
 	let me = stencil_os::user::uid();
 	Ok((claim, Listener { socket: listener, me, stop }))
 }

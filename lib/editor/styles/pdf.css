@@ -24,6 +24,7 @@
 		}
 	}
 	.ed-pdf-shell {
+		position: relative;
 		flex: 1;
 		display: flex;
 		min-width: 0;
@@ -123,7 +124,6 @@
 		min-width: 0;
 		min-height: 0;
 		overflow: auto;
-		scrollbar-width: thin;
 	}
 	.ed-pdf-canvas {
 		position: relative;

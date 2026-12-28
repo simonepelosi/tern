@@ -1,13 +1,13 @@
 //! The Agents widget in the bar: the agent panes of every tab and session
 //! at a glance, most pressing first, and a click that goes to the one that
-//! most needs you (waiting on you, then failed, then a result unseen, then
+//! most needs you (waiting on you, then failed, then finished, then
 //! working).
 //!
 //! - **Dots** (the default): one dot per agent in its state's color (needs you
-//!   and failed `--bad`, working `--accent` breathing as its tab's pip does,
-//!   done `--ok`, idle a hollow ring), then what matters most in words (`1
-//!   needs you`, `2 working`). Glanceable and narrow, and it still says the one
-//!   thing worth reading.
+//!   and failed `--bad`, working `--live` breathing as its tab's pip does, done
+//!   `--ok`, idle a hollow ring), then what matters most in words (`1 needs
+//!   you`, `2 working`). Glanceable and narrow, and it still says the one thing
+//!   worth reading.
 //! - **Tiles**: the agents' app icons side by side like avatars, each wearing
 //!   its state's pip, `+N` past [`TILES`].
 //! - **Chips**: a tinted count per state that has any (needs you, failed,
@@ -78,7 +78,8 @@ enum Group {
 	Failed,
 	/// It works.
 	Working,
-	/// It finished a piece of work you have not seen.
+	/// It finished a piece of work: its program still says so, seen or not,
+	/// or it finished unseen.
 	Done,
 	/// It rests between turns.
 	Idle,
@@ -88,9 +89,9 @@ impl Group {
 	/// Every group, most pressing first.
 	const ALL: [Self; 5] = [Self::Waiting, Self::Failed, Self::Working, Self::Done, Self::Idle];
 
-	/// Pane `p`'s group: what its tab's icon says about it ([`Mark::of`]:
-	/// what its program says now, and what happened there unseen), a bell
-	/// aside.
+	/// Pane `p`'s group: what its program says now, and what happened there
+	/// unseen ([`Mark::of`]), a bell aside. A finish its program still
+	/// reports counts once seen, when its tab's icon no longer shows it.
 	fn of(p: &Pane) -> Self {
 		match Mark::of(p) {
 			Some(Mark::Waiting) => Self::Waiting,

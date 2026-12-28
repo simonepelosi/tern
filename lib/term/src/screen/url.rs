@@ -14,6 +14,8 @@
 //! `http://`: a `www.` host at a word start (as chat markdown links it) and
 //! `localhost` or `127.0.0.1` followed by a port.
 
+use std::borrow::Cow;
+
 use super::{
 	Screen,
 	selection::{Point, Selection, SelectionMode},
@@ -742,6 +744,26 @@ fn starts_word(before: char) -> bool {
 			before,
 			'.' | '-' | '_' | '@' | '/' | ':' | '\\' | '%' | '#' | '?' | '&' | '+' | '~'
 		)
+}
+
+/// The web address `text` is as a whole, for text outside a screen: an
+/// `http://` or `https://` URL, or one written without a scheme (`www.` host,
+/// `localhost:3000`), given `http://`. `None` for a URL among other words
+/// (`curl http://x.io`) or with a placeholder in it (`http://<host>/`).
+#[must_use]
+pub fn web_url(text: &str) -> Option<Cow<'_, str>> {
+	if !text
+		.chars()
+		.all(|ch| matches!(ch, '[' | ']') || Screen::url_legal(ch))
+	{
+		return None;
+	}
+	if let Some((scheme, rest)) = text.split_once("://") {
+		return (matches!(scheme, "http" | "https")
+			&& rest.starts_with(|ch: char| ch == '[' || ch.is_alphanumeric()))
+		.then_some(Cow::Borrowed(text));
+	}
+	is_bare_url(text).then(|| Cow::Owned(format!("{BARE_SCHEME}{text}")))
 }
 
 /// Whether `text` is a URL written without its scheme: a `www.` host of at

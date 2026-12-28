@@ -25,6 +25,9 @@ license = "MIT"
 # side that lacks features the other side enables. Drop one once its crate
 # leaves that other side, or it compiles a copy nothing else needs.
 [workspace.dependencies]
+# tern-demo: its Python's integers (versions already in Cargo.lock through parquet).
+num-bigint = "0.5.1"
+num-traits = "0.2.19"
 # Workspace crates.
 stencil-acp = { path = "lib/acp" }
 stencil-archive = { path = "lib/archive" }
@@ -54,6 +57,7 @@ stencil-encoding = { path = "lib/encoding" }
 stencil-files = { path = "lib/files" }
 stencil-filetype = { path = "lib/filetype" }
 stencil-film = { path = "lib/film" }
+stencil-fonts-geist = { path = "lib/fonts-geist" }
 stencil-fonts-symbols = { path = "lib/fonts-symbols" }
 stencil-gfx = { path = "lib/gfx" }
 stencil-git = { path = "lib/git" }
@@ -122,6 +126,7 @@ tern-ask = { path = "app/tern-ask" }
 tern-carly = { path = "app/tern-carly" }
 tern-clawdi = { path = "app/tern-clawdi" }
 tern-docs = { path = "app/tern-docs" }
+tern-demo = { path = "app/tern-demo" }
 tern-lens = { path = "app/tern-lens" }
 tern-plugins = { path = "app/tern-plugins" }
 tern-prompt = { path = "app/tern-prompt" }
@@ -130,8 +135,7 @@ tern-sdk = { path = "sdk/rust" }
 # oh-my-pi's crates/voice: a Tern viewing a pane on another machine hosts its
 # omp's `/live` audio (app/tern/src/live_audio.rs).
 omp-voice = { git = "https://github.com/can1357/oh-my-pi" }
-# omp-voice's libopus; Tern builds it without SIMD (app/tern/Cargo.toml).
-opusic-sys = "0.7.9"
+
 
 # stencil-ui's incremental accessibility updates feed a native AppKit bridge
 # and the Windows UI Automation adapter. UI tests use the reference consumer.
@@ -378,6 +382,8 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
 	"AVCaptureVideoDataOutput",
 	"AVMediaFormat",
 ] }
+# stencil-os (macOS): resolve manual HTTP(S) proxies and exceptions per URL.
+objc2-cf-network = { version = "0.3.2", default-features = false, features = ["CFProxySupport"] }
 # stencil-platform (macOS): the sample buffers ScreenCaptureKit records the
 # computer's sound into (`audio`).
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["CoreAudioBaseTypes"] }
@@ -486,8 +492,7 @@ objc2-service-management = { version = "0.3.2", default-features = false, featur
 	"objc2-foundation",
 ] }
 # stencil-platform (macOS): the Bonjour local host name, standing in for a
-# kernel host name that is not a valid DNS name, and the network settings'
-# HTTPS proxy.
+# kernel host name that is not a valid DNS name, and network settings.
 objc2-system-configuration = { version = "0.3.2", default-features = false, features = [
 	"std",
 	"SCDynamicStore",
@@ -502,9 +507,8 @@ objc2-web-kit = "0.3.2"
 # through Oniguruma's Perl syntax; already in the tree through
 # syntect's `regex-onig`.
 onig = { version = "6.5.3", default-features = false }
-# stencil-screen: pure-Rust Opus for a shared screen's sound (hosts encode,
-# viewers decode on every target, the browser's included).
-opus-rs = "0.1.42"
+# Pure-Rust RFC 6716 Opus audio codec (stencil-screen, stencil-av).
+etude = { git = "https://github.com/stencil-hq/etude" }
 # Tern remoting: `ecdsa-sha2-nistp256/384/521` SSH keys (and security keys'
 # `sk-ecdsa-sha2-nistp256`): key files sign, hosts verify.
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
@@ -536,8 +540,8 @@ phf_shared = { version = "0.14.0", default-features = false, features = ["std"] 
 # One build: phf_macros 0.13 (cssparser 0.36, merman-core's lol_html) takes
 # the defaults; runtime phf leaves them off.
 phf_shared_0_13 = { package = "phf_shared", version = "0.13.1" }
-# stencil-editor: binary/XML Apple plist decoding (already in Cargo.lock).
-plist = "1.10.3"
+# stencil-editor uses the binary event reader, which is unstable across minor versions.
+plist = "~1.10.3"
 png = "0.18.1"
 # stencil-gfx: waits on the adapter and device requests the browser alone
 # answers later; stencil-platform, stencil-screen (Linux): blocking threads
@@ -630,8 +634,7 @@ snap = "1.1.2"
 # stencil-av: pure-Rust audio/media container demuxing and audio decoding
 # (MP3, AAC, FLAC, Vorbis, ALAC, PCM, ADPCM, WAV, AIFF, Ogg, MP4, MKV/WebM).
 symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "all-meta", "all-codecs", "all-formats", "exp-video-codecs"] }
-# stencil-av: pure-Rust Opus audio decoder plugin for Symphonia.
-symphonia-opus = "0.1.3"
+
 # stencil-highlight selects Oniguruma on native (faster and much smaller
 # compiled regexes) and fancy-regex on wasm. Native and the grammar compiler
 # share features so they use the same syntect build.
@@ -647,7 +650,8 @@ simd-adler32 = "0.3.10"
 servo_arc = "0.4.3"
 slotmap = "1.1.1"
 smallvec = { version = "1.16", features = ["union", "const_generics"] }
-# stencil-net: UDP socket buffer sizing and enum names.
+# stencil-net: UDP socket buffer sizing and enum names. tern: a connect to a
+# Unix socket with a deadline.
 socket2 = "0.6.5"
 strum = { version = "0.28.0", features = ["derive"] }
 syn = { version = "3", features = ["full"] }
@@ -1113,11 +1117,15 @@ too_many_lines = "allow"     # Arbitrary limits don't account for necessary comp
 # `release-profiling` when you need line info in a profiler. Disable LTO for
 # the whole dev graph: rustc otherwise runs crate-local ThinLTO at opt-level
 # above 0, even across unchanged codegen units in an incremental rebuild.
+# Through `rustflags`, not `lto = "off"`: cargo passes that on to proc macros'
+# dependencies only when it also builds a proc-macro crate itself, so `-p` and
+# `--workspace` builds would compile all that uses them separately.
 # Mirrored in .cargo/config.toml so user-global config cannot override it.
 [profile.dev]
 opt-level = 1
 debug = false
-lto = "off"
+lto = false
+rustflags = ["-Clto=off"]
 
 # Dependencies build at opt-level 1 in dev: avoids opt-level 0 slowdowns without
 # paying opt-level 3 LLVM time on 600+ cold crates; hot render/text/codec crates
@@ -1199,7 +1207,7 @@ opt-level = 3
 # 12 s (the whole unit 158 s -> 62 s) and those tests run no slower.
 [profile.dev.package.tern]
 opt-level = 0
-rustflags = ["-Zthreads=8"]
+rustflags = ["-Clto=off", "-Zthreads=8"]
 
 # Keep codegen cheap in the app and plugin consumers while optimizing the
 # engines they call. Canvas recognition and Lens output parsing also benefit

@@ -316,6 +316,76 @@ mod tests {
 	}
 
 	#[test]
+	fn destinations_nest_to_the_depth_limit_and_no_deeper() {
+		let nested =
+			|depth: usize| format!("{}[1 0 R /Fit]{}", "<< /D ".repeat(depth), " >>".repeat(depth));
+		let mut pdf = PdfBuilder::new();
+		pdf.add_object(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>");
+		pdf.add_object(b"<< /Type /Pages /Kids [1 0 R] /Count 1 >>");
+		let catalog = format!(
+			"<< /Type /Catalog /Pages 2 0 R /Dests << /deepest {} /deeper {} >> >>",
+			nested(64),
+			nested(65)
+		);
+		let catalog_id = pdf.add_object(catalog.as_bytes());
+		let doc =
+			get_document(pdf.finish(catalog_id, None), DocumentOptions::default()).expect("open PDF");
+
+		let dests = doc.destinations();
+		assert_eq!(dests["deepest"].page_index, Some(0));
+		assert!(!dests.contains_key("deeper"));
+	}
+
+	#[test]
+	fn cyclic_destinations_resolve_to_none() {
+		let mut pdf = PdfBuilder::new();
+		// 1: refers to itself; 2 and 3: refer to each other; 4: valid.
+		pdf.add_object(b"<< /D 1 0 R >>");
+		pdf.add_object(b"<< /D 3 0 R >>");
+		pdf.add_object(b"<< /D 2 0 R >>");
+		pdf.add_object(b"<< /D << /D [5 0 R /Fit] >> >>");
+		let page_id = pdf.add_object(
+			b"<< /Type /Page /Parent 6 0 R /MediaBox [0 0 612 792] /Annots [\
+			<< /Subtype /Link /Rect [0 0 9 9] /Dest 1 0 R >> \
+			<< /Subtype /Link /Rect [0 0 9 9] /A << /S /GoTo /D 2 0 R >> >> \
+			<< /Subtype /Link /Rect [0 0 9 9] /Dest 4 0 R >>] >>",
+		);
+		assert_eq!(page_id, 5);
+		let pages_id = pdf.add_object(b"<< /Type /Pages /Kids [5 0 R] /Count 1 >>");
+		assert_eq!(pages_id, 6);
+		pdf.add_object(b"<< /Title (Loop) /Next 8 0 R /Dest 1 0 R >>");
+		pdf.add_object(b"<< /Title (Valid) /Dest 4 0 R >>");
+		let catalog_id = pdf.add_object(
+			b"<< /Type /Catalog /Pages 6 0 R /Outlines << /First 7 0 R /Last 8 0 R >> \
+			/Dests << /loop 1 0 R /pair 2 0 R /valid 4 0 R >> >>",
+		);
+		let doc =
+			get_document(pdf.finish(catalog_id, None), DocumentOptions::default()).expect("open PDF");
+
+		let dests = doc.destinations();
+		assert_eq!(dests.len(), 1);
+		assert_eq!(dests["valid"].page_index, Some(0));
+
+		let outline = doc.outline();
+		assert_eq!(outline.len(), 2);
+		assert_eq!(outline[0].dest, None);
+		assert_eq!(outline[1].dest.as_ref().and_then(|d| d.page_index), Some(0));
+
+		let annots = doc
+			.page(0)
+			.expect("page")
+			.annotations()
+			.expect("annotations");
+		assert_eq!(annots.len(), 3);
+		assert_eq!(annots[0].action, None);
+		assert_eq!(annots[1].action, None);
+		assert!(matches!(
+			&annots[2].action,
+			Some(AnnotationAction::GoTo(dest)) if dest.page_index == Some(0)
+		));
+	}
+
+	#[test]
 	fn text_only_mode_and_compile_uncached_parity() {
 		let mut pdf = PdfBuilder::new();
 

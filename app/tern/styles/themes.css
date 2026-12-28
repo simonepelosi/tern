@@ -74,6 +74,8 @@
 		--modal-filter: glass(var(--glass-frost), var(--glass-tint));
 		/* the light dim is ink, not page: page over a page-colored window dimmed nothing */
 		--modal-dim: light-dark(rgb(from var(--t1) r g b/8%), rgb(0 0 0/30%));
+		/* the demo tour's: dark enough that the lit control stands out */
+		--tour-dim: light-dark(rgb(0 0 0/36%), rgb(0 0 0/62%));
 		--modal-dim-filter: none;
 		/* the edge of what floats is light inside, dark outside: glass lights its rim itself, solid
 	   raised surfaces take `-stencil-rim: var(--rim)` (white, strongest at the top, faint down the
@@ -269,18 +271,16 @@
 		--row-press: var(--fill-4);
 	}
 
-	/* the glows' light (stage.css): an agent's edge runs from the accent to --live and back the
-   short way round the hue circle (purple and pink from a blue or teal accent, never through
-   green); a finished turn's ring closes behind a head brighter than --ok; a recorded pane's
+	/* the glows' light (stage.css): an agent's edge runs from the accent to --live and back round
+   the hue circle through --tn-glow-near, -mid and -far (themes.rs glow), which keep it off green
+   (purple and pink from a teal accent to an orange --live, or from a pink accent to a cyan one); a finished
+   turn's ring closes behind a head brighter than --ok; a recorded pane's
    red runs into a deeper (light) or brighter (dark) red and back */
 	:scope.tn-themed {
 		.tn-glow {
 			--tn-glow-stops:
-				var(--accent) 0%,
-				color-mix(in oklch increasing hue, var(--accent) 60%, var(--live)) 16%,
-				color-mix(in oklch increasing hue, var(--accent) 25%, var(--live)) 32%, var(--live) 44%,
-				color-mix(in oklch increasing hue, var(--accent), var(--live)) 62%,
-				var(--accent-ring) 82%, var(--accent) 100%;
+				var(--accent) 0%, var(--tn-glow-near) 16%, var(--tn-glow-far) 32%, var(--live) 44%,
+				var(--tn-glow-mid) 62%, var(--accent-ring) 82%, var(--accent) 100%;
 		}
 		.tn-pane.finished .tn-glow {
 			--tn-done-tail: var(--ok-ring);

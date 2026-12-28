@@ -245,6 +245,18 @@ pub fn general(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel
 		|s| s.new_splits,
 		|s, v| s.new_splits = v,
 	);
+	stepper(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.pages.relayout_on_close"),
+		&stencil_i18n::tr!("prefs.pages.relayout_on_close_hint"),
+		|s| i64::from(s.relayout_on_close),
+		|s, v| s.relayout_on_close = u8::try_from(v).unwrap_or(0),
+		Steps::new(0, i64::from(settings::MAX_RELAYOUT_ON_CLOSE), 1)
+			.zero(stencil_i18n::tr!("prefs.zero.never")),
+	);
 	segmented(
 		doc,
 		prefs,

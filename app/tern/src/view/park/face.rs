@@ -498,7 +498,7 @@ fn missed(app: &mut Tern, tried: Face) {
 
 /// Whether pane `pane`'s face shows: its card is in the pile's front, or
 /// the hand previews it.
-fn shown(app: &Tern, pane: u64) -> bool {
+pub(super) fn shown(app: &Tern, pane: u64) -> bool {
 	pile::visible(app, pane) || app.park.hand.previewed() == Some(pane)
 }
 

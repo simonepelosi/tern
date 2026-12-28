@@ -21,7 +21,7 @@ webview = [
 	"dep:xkbcommon-dl",
 ]
 # Driving web views' pages (`Host::webview_call`, `WebCall`).
-webview-drive = ["webview", "dep:getrandom", "dep:serde_json"]
+webview-drive = ["webview", "dep:getrandom", "dep:serde_json", "dep:tempfile", "dep:url"]
 # The camera (`camera`).
 camera = ["dep:objc2-av-foundation", "dep:objc2-core-media", "dep:objc2-core-video"]
 # The system's secret store and safe storage (`secrets`).
@@ -95,6 +95,7 @@ stencil-cfg.workspace = true
 
 [dev-dependencies]
 quick-xml.workspace = true
+regex.workspace = true
 serde_json.workspace = true
 # The `tray` example's log.
 stencil-trace.workspace = true
@@ -107,6 +108,8 @@ dunce.workspace = true
 flume.workspace = true
 stencil-os.workspace = true
 stencil-thread.workspace = true
+tempfile = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 aes-gcm = { workspace = true, optional = true }
@@ -186,6 +189,7 @@ futures-core.workspace = true
 getrandom = { workspace = true, optional = true }
 libc.workspace = true
 pollster.workspace = true
+serde_json = { workspace = true, optional = true }
 stencil-image.workspace = true
 wayland-backend.workspace = true
 wayland-client.workspace = true
@@ -213,6 +217,9 @@ wasm-bindgen-futures.workspace = true
 # The silent audio sink's pacing clock (`std::time::Instant` panics there).
 web-time = { workspace = true, optional = true }
 web-sys = { workspace = true, features = ["HtmlImageElement"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
 
 [[example]]
 name = "tray"

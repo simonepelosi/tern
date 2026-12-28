@@ -306,7 +306,7 @@ fn stylesheets_parse() -> std::io::Result<()> {
 	for sheet in sheets {
 		check(sheet.name, sheet.css);
 	}
-	check_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("styles"))
+	check_dir(&stencil_checkout::crate_dir!().join("styles"))
 }
 
 /// Shared class names must not leak styles between unrelated components.

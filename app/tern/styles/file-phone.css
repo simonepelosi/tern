@@ -200,6 +200,13 @@
 					flex-basis: 0;
 				}
 			}
+			/* the count outlasts Contents, whose headings the Jump sheet lists
+		   too, but an open list keeps the button that closes it */
+			> .ed-bar.has-changes .ed-contents-toggle:not([aria-expanded='true']) {
+				@media (max-width: 479px) {
+					display: none;
+				}
+			}
 			/* the pill's controls are a thumb's: Find a bare glyph */
 			.ed-ph-find {
 				width: var(--ed-pill-ic);
@@ -209,6 +216,16 @@
 				color: var(--t2);
 				&:active {
 					background-color: var(--fill-2);
+				}
+			}
+			.ed-contents-toggle {
+				width: 40px;
+				height: 40px;
+				border-radius: var(--ctl-r-touch);
+				color: var(--t2);
+				.ico {
+					width: 16px;
+					height: 16px;
 				}
 			}
 			/* Edit (or Save): the view's one primary, solid */
@@ -280,8 +297,9 @@
 					border-radius: 0;
 					font: 500 14px/16px var(--sans);
 					white-space: normal;
-					/* a long word can't take a second line */
-					@media (max-width: 374px) {
+					/* a long word can't take a second line, and Markdown's Contents
+				   leaves the labels less room */
+					@media (max-width: 399px) {
 						min-width: var(--ed-pill-ctl);
 						padding: 0 4px;
 						font-size: 13px;

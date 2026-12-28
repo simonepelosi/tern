@@ -1,9 +1,10 @@
 # Pane states on their icons (deck.rs Mark): each block's icon in a tab shows its own pane's
 # state, the focused pane's icon beside the title it names. Text tabs draw every icon as a
 # monochrome symbol (a color emoji too) and a state recolors it: an agent working (OSC 7501)
-# breathes a neutral gray, one waiting on you is --accent; out of sight, a finish is --ok, a
+# breathes --live, one waiting on you is --warn; out of sight, a finish is --ok, a
 # failure --bad, the bell --accent. Full-color Deck tiles wear the state as a pip instead. A tab's
-# color label ends its row. Tiles (text tabs), rail (Deck icons) and the vertical list.
+# color label ends its row. Tiles (text tabs), dock and float (their own faces), rail (Deck icons)
+# and the vertical list.
 ready
 layout tiles
 split right
@@ -32,6 +33,12 @@ ready
 feed "goldens/fixtures/status-blocked.txt"
 wait 400
 shot tab-status
+layout dock
+wait 400
+shot tab-status-dock
+layout float
+wait 400
+shot tab-status-float
 layout rail
 wait 400
 shot tab-status-rail

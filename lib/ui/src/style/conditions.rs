@@ -70,6 +70,18 @@ impl ScopeMask {
 	pub(super) const fn contains(self, required: Self) -> bool {
 		(self.0[0] & required.0[0]) == required.0[0] && (self.0[1] & required.0[1]) == required.0[1]
 	}
+
+	pub(super) const fn is_empty(self) -> bool {
+		(self.0[0] | self.0[1]) == 0
+	}
+
+	pub(super) const fn overlaps(self, other: Self) -> bool {
+		((self.0[0] & other.0[0]) | (self.0[1] & other.0[1])) != 0
+	}
+
+	pub(super) const fn union(self, other: Self) -> Self {
+		Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
+	}
 }
 
 /// Inclusive scope membership and the nearest component boundaries. A part
@@ -91,6 +103,11 @@ impl ActiveScopes {
 	/// Whether the subject could be inside every required scope.
 	pub(super) const fn contains(&self, required: ScopeMask) -> bool {
 		self.mask.contains(required)
+	}
+
+	/// Whether the subject is inside at least one scope in `union`.
+	pub(super) const fn overlaps(&self, union: ScopeMask) -> bool {
+		self.mask.overlaps(union)
 	}
 
 	fn host(&self, doc: &Document, component: &str, through_part: bool) -> Option<Host> {

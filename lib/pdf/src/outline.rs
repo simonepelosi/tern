@@ -90,26 +90,30 @@ pub struct OutlineItem {
 
 /// Parses a PDF destination object (explicit array, dictionary with `/D`, or
 /// named destination).
+///
+/// Returns `None` when `/D` dictionaries form a cycle or nest deeper than
+/// [`MAX_TREE_DEPTH`].
 pub(crate) fn parse_destination(
 	obj: &Object,
 	xref: &XRef,
 	page_refs: &HashMap<ObjRef, usize>,
 	named_dests: Option<&HashMap<String, Destination>>,
 ) -> Option<Destination> {
-	let resolved = xref.resolve(obj).ok()?;
-	match resolved.as_ref() {
-		Object::Name(name) => Some(resolve_named_dest(name.as_ref(), named_dests)),
-		Object::String(bytes) => {
-			let key = decode_pdf_string(bytes);
-			Some(resolve_named_dest(&key, named_dests))
-		},
-		Object::Dict(dict) => {
-			let inner = dict.get("D")?;
-			parse_destination(inner, xref, page_refs, named_dests)
-		},
-		Object::Array(arr) => parse_explicit_dest_array(arr, xref, page_refs),
-		_ => None,
+	let mut resolved = xref.resolve(obj).ok()?;
+	for depth in 0..=MAX_TREE_DEPTH {
+		let inner = match resolved.as_ref() {
+			Object::Name(name) => return Some(resolve_named_dest(name.as_ref(), named_dests)),
+			Object::String(bytes) => {
+				let key = decode_pdf_string(bytes);
+				return Some(resolve_named_dest(&key, named_dests));
+			},
+			Object::Array(arr) => return parse_explicit_dest_array(arr, xref, page_refs),
+			Object::Dict(dict) if depth < MAX_TREE_DEPTH => xref.resolve(dict.get("D")?).ok()?,
+			_ => return None,
+		};
+		resolved = inner;
 	}
+	None
 }
 
 fn resolve_named_dest(

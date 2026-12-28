@@ -311,7 +311,7 @@ impl Pane {
 		let env = Env {
 			surfaces:          self.screen.surfaces(),
 			dark:              false,
-			reduce_motion:     false,
+			reduce_motion:     self.app.ui.reduced_motion,
 			font:              DESIGN_FONT,
 			ui_font:           self.ui_font,
 			cell:              self.cell,

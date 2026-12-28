@@ -378,7 +378,6 @@ impl Fragments {
 		let mut writers = false;
 		for id in &schedule.order {
 			if let (Some(f), Some(recording)) = (self.map.get_mut(id), schedule.latest.get(id)) {
-				f.canvas.prepare_paths(sh, gpu, &recording.scene, f.scale);
 				f.uploads = f.canvas.prepare_recording(sh, gpu, recording, glyphs);
 				writers |= f.uploads;
 			}
@@ -391,6 +390,16 @@ impl Fragments {
 			}
 		}
 		writers
+	}
+
+	/// Resolves and opportunistically promotes fragment paths after all frame
+	/// glyphs have already been placed in the shared atlas.
+	pub(crate) fn prepare_paths(&mut self, sh: &mut Shared, gpu: &Gpu, schedule: &Schedule) {
+		for id in &schedule.order {
+			if let (Some(f), Some(recording)) = (self.map.get_mut(id), schedule.latest.get(id)) {
+				f.canvas.prepare_paths(sh, gpu, &recording.scene, f.scale);
+			}
+		}
 	}
 
 	/// The canvases of `level` (of `schedule`) that plan, once the levels

@@ -3,13 +3,12 @@
 //! Renders a virtualized viewport over millions of virtual rows
 //! (`LinearMetrics::total_rows`) by mounting only the visible slice
 //! (`~(viewport_h / row_height) + 2` rows) inside a sub-row translated
-//! `.da-linear-rows` layer, paired with an interactive `.da-linear-scroll`
-//! scrollbar track (`role="scrollbar"`). Supports per-operand click targeting,
+//! `.da-linear-rows` layer, paired with kit's shared overlay scrollbar
+//! ([`stencil_kit::Scrollbar`]). Supports per-operand click targeting,
 //! Shift+Click / Shift+Arrow multi-line range selection with `⌘C` copy, user
 //! item color tinting, and a breadcrumb pane header.
 
 use std::{
-	cell::Cell,
 	fmt::Write as _,
 	hash::{Hash as _, Hasher as _},
 	rc::Rc,
@@ -17,7 +16,7 @@ use std::{
 
 use stencil_color::Rgba;
 use stencil_disasm::{DisasmLine, LinearRowKind, TokenKind};
-use stencil_kit::{MenuItem, ToastLevel};
+use stencil_kit::{MenuItem, Scrollbar, ToastLevel};
 use stencil_ui::{
 	Document, EventKind, Key, NodeId, PointerButton, RetainedComponent, Tag, css::Transform, ui,
 };
@@ -38,8 +37,6 @@ const DEFAULT_ROW_HEIGHT: f32 = 21.0;
 const DEFAULT_VIEWPORT_H: f32 = 520.0;
 /// Extra rows rendered past the bottom edge for smooth sub-row gliding.
 const OVERSCAN_ROWS: usize = 2;
-/// Minimum height of the scrollbar thumb in local CSS px.
-const MIN_THUMB_H: f32 = 24.0;
 /// Multiplier applied to discrete mouse-wheel deltas to match ~3 rows/notch.
 const DISCRETE_WHEEL_SCALE: f64 = 1.4;
 
@@ -145,13 +142,6 @@ impl LinearRowData {
 	}
 }
 
-#[derive(Clone, Copy, Default)]
-struct ScrollThumb {
-	top:     f32,
-	height:  f32,
-	percent: u32,
-}
-
 #[derive(Clone, Default)]
 struct LinearProps {
 	is_split:   bool,
@@ -160,7 +150,6 @@ struct LinearProps {
 	show_bytes: bool,
 	row_h:      f32,
 	rows_y:     f32,
-	thumb:      ScrollThumb,
 	total_rows: u64,
 	rows:       Rc<Vec<LinearRowData>>,
 }
@@ -354,18 +343,7 @@ impl RetainedComponent for LinearPane {
 							}
 						</div>
 					</div>
-					<div
-						class="da-linear-scroll"
-						class:is-empty={p.thumb.height == 0.0}
-						role="scrollbar"
-						aria-label="Disassembly scroll position"
-						aria-orientation="vertical"
-						aria-valuemin="0"
-						aria-valuemax="100"
-						aria-valuenow={p.thumb.percent.to_string()}
-					>
-						<div class="da-linear-thumb" style:top={p.thumb.top} style:height={p.thumb.height}/>
-					</div>
+					<div class="kit-bar-host"/>
 				</div>
 			</div>
 		);
@@ -383,12 +361,11 @@ fn linear_root(doc: &Document, view: &DisasmView) -> Option<NodeId> {
 	super::stage_surface_node(doc, view.root, "da-linear")
 }
 
-fn linear_parts(doc: &Document, root: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
+fn linear_parts(doc: &Document, root: NodeId) -> Option<(NodeId, NodeId)> {
 	let body = child_with_class(doc, root, "da-linear-body")?;
 	let list = child_with_class(doc, body, "da-linear-list")?;
-	let rail = child_with_class(doc, body, "da-linear-scroll")?;
-	let thumb = child_with_class(doc, rail, "da-linear-thumb")?;
-	Some((list, rail, thumb))
+	let bar_host = child_with_class(doc, body, "kit-bar-host")?;
+	Some((list, bar_host))
 }
 
 fn line_at(doc: &Document, root: NodeId, row_idx: u64) -> Option<&LineRowData> {
@@ -404,7 +381,11 @@ fn line_at(doc: &Document, root: NodeId, row_idx: u64) -> Option<&LineRowData> {
 /// Mounts the infinite-scroll linear disassembly surface under `parent`.
 pub fn mount(ui: &mut Document, parent: NodeId, id: u64, state: &mut LinearState) {
 	let root = ui.mount_component::<LinearPane>(parent, LinearProps::default());
-	let (_, rail, _) = linear_parts(ui, root).expect("mounted linear pane");
+	let (_, bar_host) = linear_parts(ui, root).expect("mounted linear pane");
+	let bar = Scrollbar::mount(ui, bar_host).on_drag(ui, move |doc, top_row| {
+		crate::view::defer(doc, move |app| on_rail_scroll(app, id, top_row));
+	});
+	state.scrollbar = Some(bar);
 
 	if state.row_height <= 4.0 {
 		state.row_height = DEFAULT_ROW_HEIGHT;
@@ -558,43 +539,6 @@ pub fn mount(ui: &mut Document, parent: NodeId, id: u64, state: &mut LinearState
 		ev.stop();
 		crate::view::defer(doc, move |app| on_wheel(app, id, dy, precise));
 	});
-
-	// Clicking or dragging the vertical scrollbar track/thumb.
-	let rail_dragging = Rc::new(Cell::new(false));
-	let drag_down = Rc::clone(&rail_dragging);
-	ui.on(rail, EventKind::PointerDown, move |doc, ev| {
-		if ev.button != PointerButton::Primary {
-			return;
-		}
-		ev.prevent();
-		ev.stop();
-		drag_down.set(true);
-		doc.toggle_class(rail, "is-dragging", true);
-		doc.set_pointer_capture(rail);
-		let y = ev.y;
-		crate::view::defer(doc, move |app| on_rail_down(app, id, y));
-	});
-
-	let drag_move = Rc::clone(&rail_dragging);
-	ui.on(rail, EventKind::PointerMove, move |doc, ev| {
-		if !drag_move.get() {
-			return;
-		}
-		ev.prevent();
-		let y = ev.y;
-		crate::view::defer(doc, move |app| on_rail_move(app, id, y));
-	});
-
-	for end_kind in [EventKind::PointerUp, EventKind::PointerCancel, EventKind::LostPointerCapture] {
-		let drag_end = Rc::clone(&rail_dragging);
-		ui.on(rail, end_kind, move |doc, _| {
-			if drag_end.replace(false) {
-				doc.toggle_class(rail, "is-dragging", false);
-				doc.release_pointer_capture();
-			}
-			crate::view::defer(doc, move |app| on_rail_end(app, id));
-		});
-	}
 }
 
 /// Synchronizes the visible virtualized disassembly rows and scrollbar thumb.
@@ -602,7 +546,7 @@ pub fn sync(ui: &mut Document, view: &mut DisasmView, block: &DisasmBlock) {
 	let Some(root) = linear_root(ui, view) else {
 		return;
 	};
-	let Some((list, ..)) = linear_parts(ui, root) else {
+	let Some((list, _)) = linear_parts(ui, root) else {
 		return;
 	};
 
@@ -649,10 +593,13 @@ pub fn sync(ui: &mut Document, view: &mut DisasmView, block: &DisasmBlock) {
 		show_bytes: block.show_bytes,
 		row_h,
 		rows_y: (-sub_px * 100.0).round_ties_even() / 100.0,
-		thumb: compute_scrollbar(viewport_h, row_h, total, view.linear.top_row),
 		total_rows: total,
 		rows,
 	});
+	if let Some(bar) = view.linear.scrollbar {
+		let vis_rows = f64::from((viewport_h / row_h).max(1.0));
+		bar.set_view(ui, vis_rows, total as f64, view.linear.top_row);
+	}
 }
 
 /// Copies the active multi-line EA selection (or current selected row) as
@@ -883,100 +830,25 @@ fn on_wheel(app: &mut Tern, id: u64, delta_y: f32, precise: bool) {
 	};
 
 	if changed {
+		if let Some(bar) = app
+			.stage
+			.registered::<DisasmView>(id)
+			.and_then(|v| v.linear.scrollbar)
+		{
+			bar.flash(&mut app.ui);
+		}
 		ensure_visible_pages(app, id);
 		app.render();
 	}
 }
 
-fn on_rail_down(app: &mut Tern, id: u64, pointer_y: f32) {
-	let Some((_, rail, thumb)) = app
-		.stage
-		.registered::<DisasmView>(id)
-		.and_then(|v| linear_root(&app.ui, v))
-		.and_then(|root| linear_parts(&app.ui, root))
-	else {
-		return;
-	};
-
-	let track_rect = app.ui.rect(rail).raw();
-	let thumb_rect = app.ui.rect(thumb).raw();
-	let on_thumb = pointer_y >= thumb_rect.y && pointer_y <= thumb_rect.y + thumb_rect.h;
-	let grab_offset = if on_thumb {
-		pointer_y - thumb_rect.y
-	} else {
-		thumb_rect.h * 0.5
-	};
-
-	if let Some(view) = app
-		.stage
-		.registered_mut::<crate::view::disasm::DisasmView>(id)
-	{
-		view.linear.dragging_thumb = true;
-		view.linear.drag_grab_offset = grab_offset;
-	}
-	app.ui.toggle_class(rail, "is-dragging", true);
-
-	if !on_thumb {
-		scrub_to_pointer(app, id, track_rect.y, track_rect.h, thumb_rect.h, grab_offset, pointer_y);
-	}
-}
-
-fn on_rail_move(app: &mut Tern, id: u64, pointer_y: f32) {
-	let Some((rail, thumb, dragging, grab_offset)) = app
-		.stage
-		.registered::<crate::view::disasm::DisasmView>(id)
-		.and_then(|v| {
-			let (_, rail, thumb) = linear_parts(&app.ui, linear_root(&app.ui, v)?)?;
-			Some((rail, thumb, v.linear.dragging_thumb, v.linear.drag_grab_offset))
-		})
-	else {
-		return;
-	};
-	if !dragging {
-		return;
-	}
-	let track_rect = app.ui.rect(rail).raw();
-	let thumb_rect = app.ui.rect(thumb).raw();
-	scrub_to_pointer(app, id, track_rect.y, track_rect.h, thumb_rect.h, grab_offset, pointer_y);
-}
-
-fn on_rail_end(app: &mut Tern, id: u64) {
-	let Some((rail, was_dragging)) = app
-		.stage
-		.registered_mut::<crate::view::disasm::DisasmView>(id)
-		.and_then(|v| {
-			let (_, rail, _) = linear_parts(&app.ui, linear_root(&app.ui, v)?)?;
-			let was = std::mem::replace(&mut v.linear.dragging_thumb, false);
-			Some((rail, was))
-		})
-	else {
-		return;
-	};
-	if was_dragging {
-		app.ui.toggle_class(rail, "is-dragging", false);
-		app.ui.release_pointer_capture();
-	}
-}
-
-fn scrub_to_pointer(
-	app: &mut Tern,
-	id: u64,
-	track_y: f32,
-	track_h: f32,
-	thumb_h: f32,
-	grab_offset: f32,
-	pointer_y: f32,
-) {
-	let travel = (track_h - thumb_h).max(1.0);
-	let pos = (pointer_y - track_y - grab_offset).clamp(0.0, travel);
-	let frac = f64::from(pos / travel).clamp(0.0, 1.0);
-
+fn on_rail_scroll(app: &mut Tern, id: u64, top_row: f64) {
 	if let Some(view) = app
 		.stage
 		.registered_mut::<crate::view::disasm::DisasmView>(id)
 	{
 		let max_top = max_top_row(view.linear.metrics.total_rows);
-		view.linear.top_row = (frac * max_top).clamp(0.0, max_top);
+		view.linear.top_row = top_row.clamp(0.0, max_top);
 	}
 	ensure_visible_pages(app, id);
 	app.render();
@@ -1352,24 +1224,6 @@ fn format_breadcrumb(view: &DisasmView) -> String {
 		(None, Some(f)) => f.to_owned(),
 		(None, None) => String::from("Disassembly"),
 	}
-}
-
-fn compute_scrollbar(viewport_h: f32, row_h: f32, total_rows: u64, top_row: f64) -> ScrollThumb {
-	if total_rows <= 1 {
-		return ScrollThumb::default();
-	}
-	let max_top = max_top_row(total_rows);
-	let track_h = viewport_h.max(MIN_THUMB_H);
-	let vis_rows = f64::from((viewport_h / row_h).max(1.0));
-	let ratio = (vis_rows / total_rows as f64).clamp(0.0, 1.0);
-	let thumb_h = ((ratio as f32) * track_h).clamp(MIN_THUMB_H, track_h);
-	let frac = if max_top > 0.0 {
-		(top_row / max_top).clamp(0.0, 1.0)
-	} else {
-		0.0
-	};
-	let thumb_top = (frac as f32) * (track_h - thumb_h).max(0.0);
-	ScrollThumb { top: thumb_top, height: thumb_h, percent: (frac * 100.0).round() as u32 }
 }
 
 const fn row_kind_class(kind: LinearRowKind) -> &'static str {

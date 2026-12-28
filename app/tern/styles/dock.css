@@ -117,6 +117,9 @@
 			--row-press: rgb(from var(--dock-fg) r g b/20%);
 			--sel-bg: var(--fill-3);
 			--accent-ink: color-mix(in oklab, var(--accent), var(--dock-fg) 35%);
+			/* a pane's state marks (deck.css): a light theme's own hues are too dark on ink */
+			--st-live: var(--live-ink);
+			--st-ok: var(--ok-ink);
 			/* glass tinted the ink at 90%: what lies behind shows only as color */
 			--pop-fill: transparent;
 			--pop-filter: glass(var(--glass-frost), rgb(from var(--dock-ink) r g b/90%));
@@ -268,6 +271,8 @@
 		}
 		#tabbar .tt.on {
 			color: var(--tt-ink-on);
+			/* a working icon's own hue would sink into the accent's fill */
+			--st-live: var(--tt-ink-on);
 			transition: box-shadow 0.12s var(--ease);
 		}
 		.tt.on[data-tc],

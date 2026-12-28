@@ -1116,8 +1116,10 @@ fn checkout() -> Option<PathBuf> {
 			.map(Path::to_owned)
 	};
 	let root = source.dir().as_deref().and_then(workspace);
-	// Never embed a build machine's source path in a shipping binary.
-	#[cfg(not(stencil_shipping))]
+	// Finder starts an installed developer bundle outside every checkout. Never
+	// embed a build machine's source path in a shipping binary, nor where it
+	// only makes each checkout build its own tern.
+	#[cfg(all(target_os = "macos", not(stencil_shipping)))]
 	let root = root.or_else(|| workspace(Path::new(env!("CARGO_MANIFEST_DIR"))));
 	root
 }

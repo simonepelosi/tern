@@ -55,6 +55,7 @@ fn stay_keeps_the_session_for_single_presses_and_switch_switches() {
 		"rename \"home\"",
 		"session new \"side\"",
 		"rename \"away\"",
+		"session rename \"side\"",
 		"session switch \"main\"",
 		"ready",
 	] {

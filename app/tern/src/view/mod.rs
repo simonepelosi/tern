@@ -229,6 +229,8 @@ pub mod theme_picker;
 pub mod thumbs;
 pub mod tmux;
 pub mod touch;
+#[cfg(unix)]
+pub mod tour;
 mod transcript;
 #[cfg(desktop)]
 pub mod transfer;
@@ -635,6 +637,9 @@ pub struct Tern {
 	/// The in-app scanner for pairing codes ([`scan`]).
 	#[cfg(native)]
 	pub scan:                 scan::Sheet,
+	/// The demo computer's guided tour ([`tour`]).
+	#[cfg(unix)]
+	pub tour:                 tour::Tour,
 	/// What the git blocks and the Files pane's git tabs share.
 	pub git:                  git::Git,
 	/// Carly, the assistant: her pill, last answer and agent.
@@ -788,6 +793,24 @@ pub struct DaemonPrompts {
 }
 
 impl Tern {
+	/// Changes this window's chrome and updates defaults for future windows.
+	pub fn change_chrome(&mut self, change: impl FnOnce(&mut crate::settings::WindowChrome)) {
+		let was = self.session.window_chrome().clone();
+		let mut next = was.clone();
+		change(&mut next);
+		next.clamp();
+		if next == was {
+			return;
+		}
+		self.session.set_window_chrome(next.clone());
+		if !self.is_quick() {
+			let mut defaults = self.session.settings.window_chrome();
+			if defaults.apply_diff(&was, &next) && self.session.settings.set_window_chrome(&defaults) {
+				self.session.save_settings();
+			}
+		}
+	}
+
 	/// Whether this window is a chrome-free embedded terminal.
 	pub const fn is_embed(&self) -> bool {
 		#[cfg(wasm)]
@@ -966,6 +989,8 @@ impl Tern {
 			icons: favicons::Icons::default(),
 			#[cfg(native)]
 			scan: scan::Sheet::default(),
+			#[cfg(unix)]
+			tour: tour::Tour::default(),
 			git,
 			carly: carly::Carly::default(),
 			plugins: crate::plugins::Window::default(),
@@ -1607,6 +1632,7 @@ fn handle_term_action(app: &mut Tern, id: u64, action: TermAction) {
 		TermAction::Back => grid_back(app, id),
 		TermAction::Typed => grid_typed(app, id),
 		TermAction::Selected => grid_selected(app, id),
+		TermAction::CopyPromptDirectory => commands::copy_working_directory(app, id),
 		TermAction::OpenUrl { url, mods } => open_url(app, id, &url, mods),
 		TermAction::LinkRested(url) => link_rested(app, id, &url),
 		TermAction::OpenHyperlink { url, mods } => open_hyperlink(app, id, &url, mods),

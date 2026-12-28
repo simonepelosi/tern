@@ -327,11 +327,16 @@ fn code_at(ui: &UiDocument, el: NodeId, md: NodeId) -> Option<CodeAt> {
 		.iter()
 		.copied()
 		.find(|&n| ui.node(n).tag() == Some(Tag::Pre))?;
-	// The head's label says `text` for a fence without a language.
+	// The head's label, a word or an icon named by it, says `text` for a fence
+	// without a language.
 	let lang = ui
 		.children(head)
 		.first()
-		.map(|&label| ui.text_content(label))
+		.map(|&label| {
+			ui.attr(label, "aria-label")
+				.and_then(|v| v.text())
+				.map_or_else(|| ui.text_content(label), |name| name.into_owned())
+		})
 		.filter(|l| l != "text")
 		.unwrap_or_default();
 	let run = ui

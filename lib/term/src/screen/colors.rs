@@ -317,6 +317,20 @@ mod tests {
 	}
 
 	#[test]
+	fn osc21_ignores_unknown_keys_without_dropping_known_queries() {
+		let mut screen = Screen::new(4, 2);
+		let unknown = "\x1b]21;nonsense=#000000;256=?;transparent_background_color0=?;\
+		               transparent_background_color9=?\x07";
+		assert!(feed(&mut screen, unknown).is_empty());
+		assert!(screen.take_events().is_empty());
+
+		assert_eq!(
+			feed(&mut screen, "\x1b]21;255=?;unknown=?;transparent_background_color8=?\x1b\\"),
+			b"\x1b]21;255=rgb:ee/ee/ee;transparent_background_color8=\x1b\\"
+		);
+	}
+
+	#[test]
 	fn color_stack_round_trips() {
 		let mut screen = Screen::new(4, 2);
 		assert!(feed(&mut screen, "\x1b[#P").is_empty());

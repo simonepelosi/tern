@@ -260,8 +260,9 @@ struct Pan {
 	last:    Vec2,
 	/// Finger travel past the edges ([`momentum::drag`]).
 	stretch: Vec2,
-	/// Recent finger positions with their document times (moves within one
-	/// frame share a sample).
+	/// Recent finger positions with their event times (the document's where
+	/// the host gave none): a frame may move the document clock past a move
+	/// before the lift that follows it arrives.
 	samples: momentum::Tracker,
 }
 
@@ -639,7 +640,7 @@ pub(super) fn moved(doc: &mut Document, hit: Option<NodeId>, p: PointerInput) ->
 			let stretch = momentum::grab(doc, node);
 			let mut pan =
 				Pan { id, node, last: start, stretch, samples: momentum::Tracker::default() };
-			pan.samples.sample(doc.now, start);
+			pan.samples.sample(doc.input.time.unwrap_or(doc.now), start);
 			pan_to(doc, &mut pan, p.pos, ScrollPhase::Began);
 			doc.input.touch.mode = Mode::Pan(pan);
 			true
@@ -736,7 +737,7 @@ fn go_raw(doc: &mut Document, id: u32) {
 fn pan_to(doc: &mut Document, pan: &mut Pan, pos: Vec2, phase: ScrollPhase) {
 	let delta = pan.last - pos;
 	pan.last = pos;
-	pan.samples.sample(doc.now, pos);
+	pan.samples.sample(doc.input.time.unwrap_or(doc.now), pos);
 	momentum::drag(doc, pan.node, delta, &mut pan.stretch, phase);
 }
 
@@ -830,6 +831,14 @@ pub(super) fn up(doc: &mut Document, hit: Option<NodeId>, p: PointerInput) -> bo
 	}
 	let hit = contact.edge.map_or(hit, |e| e.below(doc, hit, p.pos));
 	let mode = doc.input.touch.mode.clone();
+	// A host may report the finger's travel only with its lift: past the slop
+	// that is no tap either.
+	if let Mode::Press { id: pressing, start } = mode
+		&& pressing == id
+		&& (start - p.pos).length() > doc.host.tuning.touch_slop
+	{
+		doc.deny_click();
+	}
 	match mode {
 		Mode::Press { id: pressing, .. } | Mode::Held { id: pressing } if pressing == id => {
 			let selected = doc.input.touch.select;

@@ -9,7 +9,7 @@
 //! preset's, else Tern's default (a ⌘ chord on Apple keyboards, kitty's
 //! Ctrl+Shift one on PCs).
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path};
 
 use stencil_i18n::Locale;
 use stencil_macros::keymap;
@@ -21,7 +21,7 @@ use tern_surface::Chat;
 use super::{Tern, find, hosts, keymap, menus, palette, picker, prefs, theme_picker, vtabs};
 use crate::{
 	layout::{Axis, Corner, Dir, Share},
-	session::Scroll,
+	session::{Pane, Scroll},
 	settings::{
 		self, BlockKind, FocusEdge, Headings, Layout, MarkdownColors, PaneHeaders, TabOrientation,
 		ThemePref, prompt::Part as PromptPart,
@@ -34,6 +34,26 @@ pub const DOCS_URL: &str = "https://docs.stencil.so/tern/";
 
 /// The Custom Syntax Highlighting guide: how to give Tern a language.
 pub const SYNTAXES_GUIDE_URL: &str = "https://docs.stencil.so/tern/guides/syntaxes.html";
+
+/// The tracked path on the pane's host, not the label drawn in the prompt.
+fn working_directory(pane: &Pane) -> Option<&Path> {
+	let path = pane.dir.path.as_path();
+	(!path.is_empty()).then_some(path)
+}
+
+/// Copies the named pane's working directory and confirms it in the window.
+pub(super) fn copy_working_directory(app: &mut Tern, id: u64) {
+	let Some(path) = app.session.pane(id).and_then(working_directory) else {
+		return;
+	};
+	let path = path.to_string_lossy().into_owned();
+	stencil_kit::toast(
+		&mut app.ui,
+		&stencil_i18n::tr!("core.command_feedback.copied_working_directory"),
+		&path,
+	);
+	app.ui.copy(path);
+}
 
 /// An app command.
 #[keymap(
@@ -131,6 +151,9 @@ pub enum Command {
 	/// Connect to a remote host (address or a tailnet peer).
 	#[key(label = "core.commands.add_remote_host", icon = Icon::Plus)]
 	AddRemoteHost,
+	/// Open the demo computer, which runs inside the app, and start its tour.
+	#[key(label = "core.commands.try_demo", icon = Icon::Play)]
+	TryDemo,
 	/// Show a QR code the phone's camera scans to connect to this machine.
 	#[key(label = "core.commands.connect_mobile", icon = Icon::Smartphone)]
 	ConnectMobile,
@@ -808,7 +831,7 @@ pub enum Command {
 		keywords = "core.command_keywords.open_syntaxes_folder",
 	)]
 	OpenSyntaxesFolder,
-	/// Close the focused pane, or the window when no tab is open.
+	/// Close the focused pane, taking the desktop window with its final tab.
 	#[key(label = "core.commands.close_pane", icon = Icon::X)]
 	ClosePane,
 	/// Close the active tab (with the tabs picked with it,
@@ -850,6 +873,9 @@ pub enum Command {
 	/// what `tern capture`, `tern process` and `tern wait` take on its host).
 	#[key(label = "core.commands.copy_pane_id", icon = Icon::Copy)]
 	CopyPaneId,
+	/// Copy the focused pane's full working directory path.
+	#[key(label = "core.commands.copy_working_directory", icon = Icon::Copy)]
+	CopyWorkingDirectory,
 	/// Record the focused pane's output and upload it to live.omp.sh, or
 	/// stop recording it (`record`).
 	#[key(
@@ -1649,6 +1675,9 @@ impl Command {
 		}
 		match self {
 			Self::BroadcastInput => super::broadcast::available(app),
+			Self::Carly | Self::CarlyNewConversation | Self::CarlyTasks | Self::NewCarlyBlock => {
+				super::carly::offered(app)
+			},
 			Self::Save | Self::SaveAs | Self::Revert => {
 				file.is_some_and(|b| super::file::editor_host::can_save(b.kind, b.mode))
 			},
@@ -1848,6 +1877,8 @@ impl Command {
 			Self::UpdateRemoteHost => false,
 			// A window that saves the hosts it adds (a browser tab has none).
 			Self::ForgetHost => cfg!(native) && !app.session.is_ephemeral(),
+			// A device that runs no programs of its own.
+			Self::TryDemo => cfg!(all(unix, not(hosts))),
 			// A machine that serves its sessions: macOS, Linux and Windows.
 			Self::ConnectMobile => {
 				cfg!(desktop)
@@ -1894,6 +1925,8 @@ impl Command {
 					|| !crate::session::hosts::on_this_machine(app.session.current_host())
 			},
 			Self::NewFilesBlock => true,
+			// The demo computer has no display to show.
+			Self::NewScreenBlock => !app.session.on_demo(),
 			// Windows that ask GitHub (not headless sessions, phones or
 			// browser tabs).
 			Self::ListPullRequests | Self::ListIssues | Self::ListActionsRuns => {
@@ -1960,6 +1993,7 @@ impl Command {
 				.focus_id()
 				.and_then(|id| app.session.pane(id))
 				.is_some_and(|p| p.term.is_some()),
+			Self::CopyWorkingDirectory => app.session.focused().and_then(working_directory).is_some(),
 			// The devtools' meter.
 			Self::Fps => cfg!(feature = "devtools"),
 			// A desktop window, which keeps and sends reports; one
@@ -2225,8 +2259,7 @@ impl Command {
 			Self::SplitRight => s.split(Axis::Row),
 			Self::SplitDown => s.split(Axis::Column),
 			Self::ClosePane => {
-				let pane = s.focus_id().map(super::guard::Target::Pane);
-				super::guard::close_or_window(app, pane);
+				super::guard::close_focused(app);
 				return;
 			},
 			Self::CloseTab => {
@@ -2605,6 +2638,12 @@ impl Command {
 					);
 				}
 			},
+			Self::CopyWorkingDirectory => {
+				palette::close(app);
+				if let Some(id) = app.session.focus_id() {
+					copy_working_directory(app, id);
+				}
+			},
 			Self::RecordPane => {
 				palette::close(app);
 				super::record::toggle_focused(app);
@@ -2769,6 +2808,20 @@ impl Command {
 			},
 			Self::AddRemoteHost => {
 				hosts::open_dialog(app, "");
+				return;
+			},
+			Self::TryDemo => {
+				#[cfg(unix)]
+				match app.session.open_demo() {
+					Ok(_) => super::tour::start(app),
+					Err(error) => stencil_kit::toast_level(
+						&mut app.ui,
+						stencil_kit::ToastLevel::Error,
+						&stencil_i18n::tr!("core.commands.could_not_open_the_demo"),
+						&error,
+					),
+				}
+				app.render();
 				return;
 			},
 			Self::ConnectMobile => {

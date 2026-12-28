@@ -20,6 +20,10 @@ use std::{
 
 use stencil_encoding::{base32, hex};
 
+/// The demo computer's host name ([`HostSpec::demo`]). Names under
+/// `.invalid` never resolve (RFC 2606), so it can hide no real host.
+const DEMO: &str = "demo.tern.invalid";
+
 /// The UDP port `tern remote serve` listens on ("TERN" on a phone keypad).
 pub const DEFAULT_PORT: u16 = 8376;
 
@@ -45,6 +49,17 @@ pub struct HostSpec {
 }
 
 impl HostSpec {
+	/// The demo computer, which runs inside the app
+	/// (`crate::daemon::demo`).
+	pub fn demo() -> Self {
+		Self { host: DEMO.to_owned(), port: DEFAULT_PORT, user: None }
+	}
+
+	/// Whether this names the demo computer.
+	pub fn is_demo(&self) -> bool {
+		self.host == DEMO
+	}
+
 	/// `host:port` (`[v6]:port`): what connecting resolves and what
 	/// `known_hosts` pins.
 	pub fn authority(&self) -> String {

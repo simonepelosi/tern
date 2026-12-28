@@ -159,11 +159,11 @@ pub enum WebCall {
 	/// ([`WebPageEvent::Download`]); `None`: the engine's default. Answers
 	/// [`WebAnswer::Done`].
 	Downloads(Option<PathBuf>),
-	/// Blocks navigations and subresource loads to hosts other than these
-	/// (exact host names; `*.example.com` allows `example.com` and its
-	/// subdomains) and reports each blocked navigation
-	/// ([`WebPageEvent::Blocked`]); `None`: everything loads. Answers
-	/// [`WebAnswer::Done`] once in force.
+	/// Restricts navigations and network subresource loads to HTTP(S) URLs
+	/// without user information at these hosts (exact host names or
+	/// `*.example.com` for a domain and its subdomains). Reports blocked
+	/// navigations ([`WebPageEvent::Blocked`]); `None` clears the restriction.
+	/// Answers [`WebAnswer::Done`] once in force.
 	Allow(Option<Vec<String>>),
 	/// Answers HTTP authentication challenges with this user name and
 	/// password (`None`: the engine's default). Answers [`WebAnswer::Done`].

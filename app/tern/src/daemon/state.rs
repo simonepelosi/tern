@@ -88,6 +88,7 @@ use crate::session::shell_events::{ACP_SESSION_VAR, OMP_SESSION_VAR, command_was
 pub(super) use crate::session::shell_events::{
 	SessionHandle as Handle, parse_acp_session as acp_session,
 };
+use crate::{pathlink::wsl_at, profile::command_args};
 /// Grace window after an OSC 7577 owning process exits during which its record
 /// still counts as running if the terminal shuts down (protocol guidance:
 /// 1–2s).
@@ -131,13 +132,31 @@ impl Handle {
 		}
 	}
 
-	/// Whether the session can still be reopened: an omp's file is on disk;
-	/// an ACP agent keeps its own sessions.
-	pub(super) fn exists(&self) -> bool {
+	/// Whether the session, reported in a pane running `shell` in `cwd`, can
+	/// still be reopened: an omp's file is on disk; an ACP agent keeps its own
+	/// sessions. An omp's file in WSL is looked for where Windows reaches it
+	/// ([`wsl_at`]), and taken to be there when Windows can't say.
+	pub(super) fn exists(&self, shell: Option<Flavor>, cwd: &str) -> bool {
 		match self {
-			Self::Omp(file) => Path::new(file).is_file(),
+			Self::Omp(file) if shell == Some(Flavor::Wsl) => {
+				posix_path(file)
+					&& wsl_at(Path::new(file), Path::new(cwd), true)
+						.is_none_or(|file| file.try_exists().unwrap_or(true))
+			},
+			Self::Omp(file) => {
+				crate::session::shell_events::host_omp_session(file).is_some_and(Path::is_file)
+			},
 			Self::Acp(_) => true,
 		}
+	}
+
+	/// Whether `shell`, working in `cwd`, can be handed the session: it is
+	/// well formed and still there, and no ACP chat in WSL, where the
+	/// `tern acp` that reopens it is not this executable.
+	fn opens_in(&self, shell: Flavor, cwd: &str) -> bool {
+		self.valid()
+			&& !(shell == Flavor::Wsl && matches!(self, Self::Acp(_)))
+			&& self.exists(Some(shell), cwd)
 	}
 
 	/// The chat it is, as the plugins' `reopen` filters name it: `omp` or
@@ -231,6 +250,10 @@ pub(super) enum Flavor {
 	/// nu, which ignores the arguments after `-c COMMAND`: the file is a
 	/// quoted literal in the command, single-quoted unless it holds a `'`.
 	Nu,
+	/// wsl.exe, whose command goes through the distribution's login shell
+	/// ([`command_args`]): the file is a literal in it, quoted as POSIX shells
+	/// and fish read.
+	Wsl,
 }
 
 impl Flavor {
@@ -248,8 +271,25 @@ impl Flavor {
 			"fish" => Some(Self::Fish),
 			"pwsh" | "powershell" => Some(Self::PowerShell),
 			"nu" => Some(Self::Nu),
+			"wsl" => Some(Self::Wsl),
 			_ => None,
 		}
+	}
+
+	/// Splits this shell's `args` before the command they run: the options up
+	/// to its flag, and the command with any arguments after it. wsl.exe's is
+	/// one command whose words are arguments of their own. `None` when they
+	/// run no command, or a wsl.exe's not as [`command_args`] writes it.
+	fn split_command(self, args: &[String]) -> Option<(&[String], Cow<'_, [String]>)> {
+		if self == Self::Wsl {
+			let at = args.iter().position(|a| a == "--")?;
+			let (options, words) = args.split_at(at + 1);
+			return (options == ["--shell-type", "login", "--"])
+				.then(|| (options, Cow::Owned(vec![words.join(" ")])));
+		}
+		let at = args.iter().position(|a| a == "-c")?;
+		let (options, run) = args.split_at(at + 1);
+		Some((options, Cow::Borrowed(run)))
 	}
 
 	/// What a command relaunched to `reopen` its session file gets appended
@@ -257,7 +297,7 @@ impl Flavor {
 	const fn suffix(self, reopen: Reopen) -> &'static str {
 		match self {
 			Self::Fish => reopen.fish(),
-			Self::Posix | Self::PowerShell | Self::Nu => reopen.posix(),
+			Self::Posix | Self::PowerShell | Self::Nu | Self::Wsl => reopen.posix(),
 		}
 	}
 
@@ -267,7 +307,7 @@ impl Flavor {
 		match self {
 			Self::PowerShell => "& ",
 			Self::Nu => "^",
-			Self::Posix | Self::Fish => "",
+			Self::Posix | Self::Fish | Self::Wsl => "",
 		}
 	}
 
@@ -301,7 +341,7 @@ impl Flavor {
 	pub(super) fn with_env(self, key: &str, value: &str, line: &str) -> String {
 		let mut command = String::new();
 		match self {
-			Self::Posix => {
+			Self::Posix | Self::Wsl => {
 				command.push_str(key);
 				command.push('=');
 				self.word_into(value, &mut command);
@@ -356,7 +396,7 @@ impl Flavor {
 		});
 		self.quoted_into(cwd, &mut command);
 		command.push_str(match self {
-			Self::Posix => " && ",
+			Self::Posix | Self::Wsl => " && ",
 			Self::Fish => "; and ",
 			Self::PowerShell | Self::Nu => "; ",
 		});
@@ -367,7 +407,7 @@ impl Flavor {
 	/// Whether `word` must be quoted to reach a command as itself.
 	fn needs_quotes(self, word: &str) -> bool {
 		let safe = match self {
-			Self::Posix | Self::Fish => "@%+=:,./_-",
+			Self::Posix | Self::Fish | Self::Wsl => "@%+=:,./_-",
 			// `@`, `%`, `,` and `+` mean something to PowerShell; `\` doesn't.
 			Self::PowerShell => ":./_-\\",
 			// `@` and `%` start a nu attribute or sigil; `\` means nothing.
@@ -406,7 +446,7 @@ impl Flavor {
 		line.push('\'');
 		for c in text.chars() {
 			match self {
-				Self::Posix if c == '\'' => line.push_str("'\\''"),
+				Self::Posix | Self::Wsl if c == '\'' => line.push_str("'\\''"),
 				Self::Fish if matches!(c, '\'' | '\\') => {
 					line.push('\\');
 					line.push(c);
@@ -423,9 +463,9 @@ impl Flavor {
 
 	/// The text of `literal` when it is one whole quoted word as
 	/// [`Self::quoted_into`] writes it in PowerShell (two quotes in a row
-	/// are one, a lone quote closes it) or nu (single-quoted, or
-	/// double-quoted with `\"` and `\\`); `None` otherwise, and in the
-	/// shells that pass the file as an argument.
+	/// are one, a lone quote closes it), nu (single-quoted, or double-quoted
+	/// with `\"` and `\\`) or WSL (single-quoted, each quote in it `'\''`);
+	/// `None` otherwise, and in the shells that pass the file as an argument.
 	fn unquote(self, literal: &str) -> Option<String> {
 		let mut text = String::with_capacity(literal.len());
 		match self {
@@ -460,12 +500,17 @@ impl Flavor {
 					}
 				}
 			},
+			Self::Wsl => {
+				let inside = literal.strip_circumfix('\'', '\'')?;
+				let whole = !inside.split(r"'\''").any(|part| part.contains('\''));
+				whole.then(|| inside.replace(r"'\''", "'"))
+			},
 			Self::Posix | Self::Fish => None,
 		}
 	}
 
 	/// `command` as a relaunch in a shell that quotes the session into it
-	/// (PowerShell, nu) left it: the command it ran again, the session it
+	/// (PowerShell, nu, WSL) left it: the command it ran again, the session it
 	/// opened and how, when it ends in a [`Reopen::flag`] and one whole
 	/// quoted word ([`Self::unquote`]).
 	fn relaunched(self, command: &str) -> Option<(&str, String, Reopen)> {
@@ -602,15 +647,17 @@ pub(super) struct Opening<'a> {
 
 /// The arguments that run a saved agent pane's chat again, opening the
 /// session it reported (`handle`) as `reopen` says, in its shell `program`
-/// ([`relaunch_in`]); `None` in a shell of no known [`Flavor`].
+/// working in `cwd` ([`relaunch_in`]); `None` in a shell of no known
+/// [`Flavor`].
 pub(super) fn relaunch(
 	program: &str,
 	args: &[String],
+	cwd: &str,
 	handle: Option<&Handle>,
 	reopen: Reopen,
 	filter: impl FnOnce(Opening<'_>) -> Option<String>,
 ) -> Option<Vec<String>> {
-	relaunch_in(Flavor::of(program)?, args, handle, reopen, filter)
+	relaunch_in(Flavor::of(program)?, args, cwd, handle, reopen, filter)
 }
 
 /// The arguments that run a saved agent pane's chat again in a `shell`
@@ -621,22 +668,25 @@ pub(super) fn relaunch(
 /// `[FLAGS…, "-c", COMMAND --resume "$1", "tern", SESSION]` in a POSIX shell
 /// (`"$argv[2]"` in fish; `--restore` or `--fork` as `reopen` says),
 /// `[FLAGS…, "-c", "COMMAND --resume 'SESSION'"]` in PowerShell (each quote
-/// in SESSION doubled) and nu (SESSION double-quoted when it holds a `'`).
-/// `args` may be such a relaunch: its command runs
-/// again, without the handoff a [`hand_over`] gave its first start, and
-/// with no session reported since, it opens its own the way it did (an ACP
-/// chat's when it is an `<agent>:<session>`, else an omp's file).
+/// in SESSION doubled) and nu (SESSION double-quoted when it holds a `'`);
+/// wsl.exe's `["--shell-type", "login", "--", COMMAND's words…]` get that
+/// flag and quoted SESSION as words too. `args` may be such a relaunch: its
+/// command runs again, without the handoff a [`hand_over`] gave its first
+/// start, and with no session reported since, it opens its own the way it did
+/// (an ACP chat's when it is an `<agent>:<session>`, else an omp's file).
 /// `None` (restore a login shell) when `args` run no command or more than
-/// it, or the session is not well formed or (an omp's) not on disk.
+/// it, `shell` can't open the session ([`Handle::opens_in`]), or a wsl.exe's
+/// command line can't carry its file.
 fn relaunch_in(
 	shell: Flavor,
 	args: &[String],
+	cwd: &str,
 	handle: Option<&Handle>,
 	reopen: Reopen,
 	filter: impl FnOnce(Opening<'_>) -> Option<String>,
 ) -> Option<Vec<String>> {
-	let at = args.iter().position(|a| a == "-c")?;
-	let (command, opened) = match (shell, &args[at + 1..]) {
+	let (options, run) = shell.split_command(args)?;
+	let (command, opened) = match (shell, run.as_ref()) {
 		(Flavor::Posix | Flavor::Fish, [command]) => (command.as_str(), None),
 		(Flavor::Posix | Flavor::Fish, [command, name, opened]) if name == RELAUNCHED => {
 			let command = without_handoff(command);
@@ -645,7 +695,7 @@ fn relaunch_in(
 				Some((command, Some((Cow::Borrowed(opened.as_str()), was))))
 			})?
 		},
-		(Flavor::PowerShell | Flavor::Nu, [command]) => {
+		(Flavor::PowerShell | Flavor::Nu | Flavor::Wsl, [command]) => {
 			match shell.relaunched(without_handoff(command)) {
 				Some((command, opened, was)) => (command, Some((Cow::Owned(opened), was))),
 				None => (command.as_str(), None),
@@ -668,51 +718,63 @@ fn relaunch_in(
 		},
 		(None, None) => return None,
 	};
-	if command.trim().is_empty() || !handle.valid() || !handle.exists() {
+	if command.trim().is_empty() || !handle.opens_in(shell, cwd) {
 		return None;
 	}
 	let own = handle.launcher().unwrap_or(command);
 	let filtered = filter(Opening { handle, reopen, command: own });
 	let command = filtered.as_deref().unwrap_or(own);
 	let text = handle.text();
-	let mut relaunched = args[..=at].to_vec();
+	let quoted_line = || {
+		let mut line = format!("{command} {} ", reopen.flag());
+		shell.quoted_into(text, &mut line);
+		line
+	};
+	let mut relaunched = options.to_vec();
 	match shell {
 		Flavor::Posix | Flavor::Fish => relaunched.extend([
 			format!("{command}{}", shell.suffix(reopen)),
 			RELAUNCHED.to_owned(),
 			text.to_owned(),
 		]),
-		Flavor::PowerShell | Flavor::Nu => {
-			let mut line = format!("{command} {} ", reopen.flag());
-			shell.quoted_into(text, &mut line);
-			relaunched.push(line);
+		Flavor::PowerShell | Flavor::Nu => relaunched.push(quoted_line()),
+		Flavor::Wsl => {
+			// The words are joined by single spaces, and wsl.exe leaves the
+			// escape of a `"` in what the shell reads.
+			if text.contains('"') || !text.split_whitespace().eq(text.split(' ')) {
+				return None;
+			}
+			return Some(command_args("wsl", &quoted_line()));
 		},
 	}
 	Some(relaunched)
 }
 
-/// What a login shell `program` (its `args` run no command) is typed at its
-/// first prompt to open the chat session `handle` as `reopen` says, quoted
-/// for the shell: `omp --resume 'FILE'` (`omp --restore 'FILE'`, `tern acp
-/// --resume 'AGENT:SESSION'`) in a restored shell whose saved pane was
-/// running that chat, so it comes back as if typed again; `--fork` in a
+/// What a login shell `program` working in `cwd` (its `args` run no command)
+/// is typed at its first prompt to open the chat session `handle` as `reopen`
+/// says, quoted for the shell: `omp --resume 'FILE'` (`omp --restore 'FILE'`,
+/// `tern acp --resume 'AGENT:SESSION'`) in a restored shell whose saved pane
+/// was running that chat, so it comes back as if typed again; `--fork` in a
 /// shell a chat forks into. `filter` may name the command typed in place of
 /// `omp` (or of `tern acp`). `None` when `args` run a command (`-c`:
-/// [`relaunch`] runs it again), the shell is of no known [`Flavor`], or the
-/// session is not well formed or (an omp's) not on disk.
+/// [`relaunch`] runs it again) or are any at all for wsl.exe (a restored one
+/// starts without them, maybe in another distribution), the shell is of no
+/// known [`Flavor`], or it can't open the session ([`Handle::opens_in`]).
 pub(super) fn typed_reopen(
 	program: &str,
 	args: &[String],
+	cwd: &str,
 	handle: Option<&Handle>,
 	reopen: Reopen,
 	filter: impl FnOnce(Opening<'_>) -> Option<String>,
 ) -> Option<String> {
-	if args.iter().any(|a| a == "-c") {
-		return None;
-	}
 	let shell = Flavor::of(program)?;
+	let runs_command = match shell {
+		Flavor::Wsl => !args.is_empty(),
+		_ => args.iter().any(|a| a == "-c"),
+	};
 	let handle = handle?;
-	if !handle.valid() || !handle.exists() {
+	if runs_command || !handle.opens_in(shell, cwd) {
 		return None;
 	}
 	let own = handle.typed_prefix(shell);
@@ -753,7 +815,6 @@ pub fn typed_resume(shell: Option<&str>, file: &str) -> Option<String> {
 
 /// Whether `file` is a path as hosts other than Windows write them: rooted
 /// at `/`, and no drive in a `file:` URL's form (`/C:/x`).
-#[cfg(hosts)]
 fn posix_path(file: &str) -> bool {
 	file.starts_with('/') && crate::pathlink::windows_absolute(file).is_none()
 }
@@ -768,15 +829,14 @@ fn plain_in_every_shell(word: &str) -> bool {
 }
 
 /// The arguments a restore starts agent pane `program` (a login shell
-/// running `args`, `[FLAGS…, "-c", COMMAND]`) with when it relaunches no
-/// chat session ([`relaunch`]): its own, so its program starts again, when
-/// COMMAND is a `tern acp` chat (one that reported no session: Claude
-/// Code's own interface, say) or [`restartable`]. `None` (a login shell)
+/// running `args`, `[FLAGS…, "-c", COMMAND]` or wsl.exe's) with when it
+/// relaunches no chat session ([`relaunch`]): its own, so its program starts
+/// again, when COMMAND is a `tern acp` chat (one that reported no session:
+/// Claude Code's own interface, say) or [`restartable`]. `None` (a login shell)
 /// otherwise, and in a shell of no known [`Flavor`].
 pub(super) fn rerun(program: &str, args: &[String]) -> Option<Vec<String>> {
-	Flavor::of(program)?;
-	let at = args.iter().position(|a| a == "-c")?;
-	let [command] = &args[at + 1..] else {
+	let (_, run) = Flavor::of(program)?.split_command(args)?;
+	let [command] = run.as_ref() else {
 		return None;
 	};
 	let acp = command
@@ -2080,10 +2140,10 @@ mod tests {
 		let own = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 		let agent = own(&["-l", "-c", "printf '%s\\n'"]);
 		let fork = |args: &[String], file: Option<&str>| {
-			relaunch("/bin/sh", args, file.map(omp).as_ref(), Reopen::Fork, |_| None)
+			relaunch("/bin/sh", args, "/", file.map(omp).as_ref(), Reopen::Fork, |_| None)
 		};
 		let relaunch = |args: &[String], file: Option<&str>| {
-			relaunch("/bin/sh", args, file.map(omp).as_ref(), Reopen::Resume, |_| None)
+			relaunch("/bin/sh", args, "/", file.map(omp).as_ref(), Reopen::Resume, |_| None)
 		};
 		let args = relaunch(&agent, Some(file)).expect("relaunches");
 		let run = |args: &[String]| {
@@ -2154,13 +2214,13 @@ mod tests {
 		let own = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 		let agent = own(&["-l", "-c", "printf '%s\\n'"]);
 		let resume = |shell, args: &[String], file: Option<&str>| {
-			relaunch(shell, args, file.map(omp).as_ref(), Reopen::Resume, |_| None)
+			relaunch(shell, args, "/", file.map(omp).as_ref(), Reopen::Resume, |_| None)
 		};
 		let args = resume("/usr/bin/fish", &agent, Some(file)).expect("relaunches");
 		assert_eq!(args, own(&["-l", "-c", "printf '%s\\n' --resume \"$argv[2]\"", "tern", file]));
 		assert_eq!(resume("fish", &args, None), Some(args.clone()));
 		let forked =
-			relaunch("fish", &agent, Some(&omp(file)), Reopen::Fork, |_| None).expect("forks");
+			relaunch("fish", &agent, "/", Some(&omp(file)), Reopen::Fork, |_| None).expect("forks");
 		assert_eq!(forked[2], "printf '%s\\n' --fork \"$argv[2]\"");
 		assert_eq!(resume("fish", &forked, Some(file)), Some(args.clone()));
 		// Where fish is installed, it prints the file whole.
@@ -2181,10 +2241,12 @@ mod tests {
 		let file = file.to_str().expect("UTF-8");
 		let own = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 		let fork = |args: &[String], file: Option<&str>| {
-			relaunch_in(Flavor::PowerShell, args, file.map(omp).as_ref(), Reopen::Fork, |_| None)
+			relaunch_in(Flavor::PowerShell, args, "/", file.map(omp).as_ref(), Reopen::Fork, |_| None)
 		};
 		let relaunch = |args: &[String], file: Option<&str>| {
-			relaunch_in(Flavor::PowerShell, args, file.map(omp).as_ref(), Reopen::Resume, |_| None)
+			relaunch_in(Flavor::PowerShell, args, "/", file.map(omp).as_ref(), Reopen::Resume, |_| {
+				None
+			})
 		};
 		let agent = own(&["-NoLogo", "-c", "omp"]);
 		let args = relaunch(&agent, Some(file)).expect("relaunches");
@@ -2247,7 +2309,7 @@ mod tests {
 		let other = other.to_str().expect("UTF-8");
 		let agent = own(&["-l", "-c", "^printf '%s\\n'"]);
 		let reopen = |args: &[String], file: Option<&str>, how| {
-			relaunch(nu, args, file.map(omp).as_ref(), how, |_| None)
+			relaunch(nu, args, "/", file.map(omp).as_ref(), how, |_| None)
 		};
 		// Single-quoted, and double-quoted once the file holds a `'`.
 		for name in ["a $HOME (x) \\n.jsonl", "it's a \"session\" \\n `x`.jsonl"] {
@@ -2267,7 +2329,7 @@ mod tests {
 					reopen(&agent, Some(other), Reopen::Resume)
 				);
 			}
-			let typed = typed_reopen(nu, &own(&["-l"]), Some(&omp(file)), Reopen::Fork, |_| None)
+			let typed = typed_reopen(nu, &own(&["-l"]), "/", Some(&omp(file)), Reopen::Fork, |_| None)
 				.expect("typed");
 			let stub = "def --wrapped omp [...rest] { ^printf '%s\\n' ...$rest }; ";
 			for (line, expected) in [
@@ -2295,6 +2357,59 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn a_wsl_pane_reopens_its_omp_by_the_path_wsl_knows() {
+		let wsl = r"C:\Windows\System32\wsl.exe";
+		let agent = |command: &str| command_args(wsl, command);
+		let reopen = |args: &[String], file: Option<&str>, how| {
+			relaunch(wsl, args, r"C:\Users\me", file.map(omp).as_ref(), how, |_| None)
+		};
+		let typed = |args: &[String], cwd, handle: &Handle, how| {
+			typed_reopen(wsl, args, cwd, Some(handle), how, |_| None)
+		};
+		let file = "/home/me/.omp/agent/sessions/-tmp/a.jsonl";
+		// At a prompt, and forked.
+		for (how, line) in [
+			(Reopen::Resume, format!("omp --resume '{file}'")),
+			(Reopen::Fork, format!("omp --fork '{file}'")),
+		] {
+			assert_eq!(typed(&[], r"C:\Users\me", &omp(file), how), Some(line));
+		}
+		// A pane whose command is omp, each word an argument of wsl.exe's.
+		let omp_id = agent("omp --session-id x");
+		let resumed = reopen(&omp_id, Some(file), Reopen::Resume).expect("relaunches");
+		assert_eq!(resumed, agent(&format!("omp --session-id x --resume '{file}'")));
+		let forked = reopen(&omp_id, Some(file), Reopen::Fork).expect("forks");
+		assert_eq!(forked, agent(&format!("omp --session-id x --fork '{file}'")));
+		// Restored again, it opens what its omp reported since, else its own.
+		for spaced in ["/home/me/my dir/b.jsonl", "/home/it's/b.jsonl"] {
+			let next = reopen(&resumed, Some(spaced), Reopen::Resume).expect("relaunches");
+			assert_eq!(Some(&next), reopen(&omp_id, Some(spaced), Reopen::Resume).as_ref());
+			assert_eq!(reopen(&next, None, Reopen::Resume), Some(next));
+		}
+		assert_eq!(reopen(&forked, None, Reopen::Resume), Some(forked));
+		// wsl.exe's command line would change these; a prompt takes them.
+		for changed in ["/home/a  b/c.jsonl", "/home/a\"b/c.jsonl"] {
+			assert_eq!(reopen(&omp_id, Some(changed), Reopen::Resume), None, "{changed}");
+			assert!(typed(&[], "/", &omp(changed), Reopen::Resume).is_some(), "{changed}");
+		}
+		// Without a session, its agent command runs again as it was.
+		assert_eq!(rerun(wsl, &omp_id), Some(omp_id.clone()));
+		assert_eq!(rerun(wsl, &agent("make -j8")), None);
+		assert_eq!(rerun(wsl, &[]), None);
+		// Nothing is typed into a pane with a command or options of its own,
+		// nor for a chat WSL can't open: a Windows path, one whose file the
+		// distribution its directory names lacks, or Tern's own ACP chat.
+		let options = ["-d", "Debian"].map(str::to_owned);
+		assert_eq!(typed(&omp_id, "/", &omp(file), Reopen::Resume), None);
+		assert_eq!(typed(&options, "/", &omp(file), Reopen::Resume), None);
+		let gone = r"\\wsl.localhost\no-such-distribution\home\me";
+		let acp = Handle::Acp(String::from("claude:abc"));
+		for (cwd, handle) in [("/", &omp(r"C:\s.jsonl")), (gone, &omp(file)), ("/", &acp)] {
+			assert_eq!(typed(&[], cwd, handle, Reopen::Resume), None, "{handle:?} in {cwd}");
+		}
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn a_typed_reopen_reaches_omp_as_one_argument_in_each_shell() {
@@ -2309,12 +2424,12 @@ mod tests {
 			("fish", "function omp; printf '%s\\n' $argv; end; "),
 		];
 		let typed = |shell, args: &[String], file: Option<&str>| {
-			typed_reopen(shell, args, file.map(omp).as_ref(), Reopen::Resume, |_| None)
+			typed_reopen(shell, args, "/", file.map(omp).as_ref(), Reopen::Resume, |_| None)
 		};
 		for (shell, stub) in shells {
 			for (reopen, flag) in [(Reopen::Resume, "--resume"), (Reopen::Fork, "--fork")] {
 				let line =
-					typed_reopen(shell, &login, Some(&omp(file)), reopen, |_| None).expect("typed");
+					typed_reopen(shell, &login, "/", Some(&omp(file)), reopen, |_| None).expect("typed");
 				// Where the shell is installed, omp gets the file whole.
 				if let Ok(out) = std::process::Command::new(shell)
 					.args(["-c", &format!("{stub}{line}")])
@@ -2537,16 +2652,17 @@ mod tests {
 			(opening.command == "omp").then(|| String::from("sandbox -k omp"))
 		};
 		// A shell that ran omp gets the wrapper typed before the flag.
-		let typed = typed_reopen("/bin/sh", &own(&["-l"]), Some(&omp(file)), Reopen::Resume, sandbox);
+		let typed =
+			typed_reopen("/bin/sh", &own(&["-l"]), "/", Some(&omp(file)), Reopen::Resume, sandbox);
 		assert_eq!(typed, Some(format!("sandbox -k omp --resume '{file}'")));
 		// An agent pane relaunches in it and keeps it: a restore with no
 		// session reported since runs the wrapper again.
 		let agent = own(&["-l", "-c", "omp"]);
-		let relaunched = relaunch("/bin/sh", &agent, Some(&omp(file)), Reopen::Resume, sandbox)
+		let relaunched = relaunch("/bin/sh", &agent, "/", Some(&omp(file)), Reopen::Resume, sandbox)
 			.expect("relaunches");
 		assert_eq!(relaunched, own(&["-l", "-c", "sandbox -k omp --resume \"$1\"", "tern", file]));
 		assert_eq!(
-			relaunch("/bin/sh", &relaunched, None, Reopen::Resume, |_| None),
+			relaunch("/bin/sh", &relaunched, "/", None, Reopen::Resume, |_| None),
 			Some(relaunched.clone())
 		);
 		// A wrapped ACP chat stays one, its filter asked again with `tern acp`.
@@ -2555,13 +2671,17 @@ mod tests {
 		let wrapped = relaunch(
 			"/bin/sh",
 			&own(&["-l", "-c", "tern acp claude"]),
+			"/",
 			Some(&acp),
 			Reopen::Resume,
 			wrap,
 		)
 		.expect("relaunches");
 		assert_eq!(wrapped[2], "sandbox -k tern acp --resume \"$1\"");
-		assert_eq!(relaunch("/bin/sh", &wrapped, None, Reopen::Resume, wrap), Some(wrapped.clone()));
+		assert_eq!(
+			relaunch("/bin/sh", &wrapped, "/", None, Reopen::Resume, wrap),
+			Some(wrapped.clone())
+		);
 	}
 
 	#[test]
@@ -2570,7 +2690,7 @@ mod tests {
 		let handle = Handle::Acp(String::from("claude:abc"));
 		let agent = own(&["-l", "-c", "tern acp claude"]);
 		let resume = |shell, args: &[String], handle: Option<&Handle>| {
-			relaunch_in(shell, args, handle, Reopen::Resume, |_| None)
+			relaunch_in(shell, args, "/", handle, Reopen::Resume, |_| None)
 		};
 		for (shell, expected) in [
 			(Flavor::Posix, own(&["-l", "-c", "tern acp --resume \"$1\"", "tern", "claude:abc"])),
@@ -2597,7 +2717,7 @@ mod tests {
 		assert_eq!(relaunched, own(&["-l", "-c", "omp --resume \"$1\"", "tern", file]));
 		assert_eq!(resume(Flavor::Posix, &relaunched, None), Some(relaunched.clone()));
 		assert_eq!(
-			typed_reopen("/bin/sh", &own(&["-l"]), Some(&handle), Reopen::Resume, |_| None),
+			typed_reopen("/bin/sh", &own(&["-l"]), "/", Some(&handle), Reopen::Resume, |_| None),
 			Some(format!("{} --resume 'claude:abc'", acp_launcher(Flavor::Posix)))
 		);
 	}

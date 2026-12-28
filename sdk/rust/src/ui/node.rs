@@ -610,7 +610,8 @@ macro_rules! base_methods {
 			self
 		}
 
-		/// Flex basis: a fraction of the parent, or the content's size.
+		/// Flex basis: a fraction of the parent, character cells, text lines or
+		/// the content's size.
 		pub fn basis(mut self, basis: impl Into<$crate::ui::Basis>) -> Self {
 			$crate::ui::node::AsNode::as_node(&mut self).set("basis", &basis.into());
 			self

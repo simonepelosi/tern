@@ -590,6 +590,8 @@
 			opacity: 0;
 			pointer-events: none;
 		}
+		&.t-changes .ft-main > .kit-bar-host,
+		&.t-refs .ft-main > .kit-bar-host,
 		&.t-changes .ft-filter,
 		&.t-refs .ft-filter,
 		&.t-changes .ft-rv:not(.ft-plugin),
@@ -822,14 +824,14 @@
 		display: none;
 	}
 	/* the git mark keeps one column, the row's last (a 6px dot and its margins): the open file's dot stands before
-   it, never between it and the edge */
+   it, never between it and the edge. Its right margin clears the scrollbar's capsule (.kit-bar) */
 	.ft-st {
 		display: block;
 		flex: none;
 		order: 2;
 		width: 6px;
 		height: 6px;
-		margin: 0 1px;
+		margin: 0 6px 0 1px;
 		border-radius: 50%;
 	}
 	.ft-dot {

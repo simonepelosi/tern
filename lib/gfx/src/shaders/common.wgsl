@@ -154,13 +154,15 @@ fn rrect_cov(p: vec2f, rect: vec4f, r0: vec4f, r1: vec4f, e: f32) -> f32 {
 	return edge_cov(rrect_sd(p, rect, r0, r1, e) * g.scale);
 }
 
-// Abramowitz-Stegun 7.1.26, max abs error ~1.5e-7.
+// Abramowitz-Stegun 7.1.27, max abs error ~5e-4 (< 0.13 LSB in 8-bit),
+// avoiding `exp()` so shadow quadrature stays ALU-light on mobile GPUs.
+// Clamp `a` so `t^4` cannot overflow `f32::MAX` for wide boxes (`a = 8` is
+// exact to f32 precision).
 fn erf_approx(x: f32) -> f32 {
-	let a = abs(x);
-	let t = 1.0 / (1.0 + 0.3275911 * a);
-	let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
-		+ 0.254829592) * t;
-	return sign(x) * (1.0 - poly * exp(-a * a));
+	let a = min(abs(x), 8.0);
+	let t = 1.0 + a * (0.278393 + a * (0.230389 + a * (0.000972 + a * 0.078108)));
+	let t2 = t * t;
+	return sign(x) * (1.0 - 1.0 / (t2 * t2));
 }
 
 // Standard normal CDF of x / sigma, for inv_s = 1 / (sigma * sqrt(2)).

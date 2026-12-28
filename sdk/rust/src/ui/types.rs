@@ -1458,6 +1458,11 @@ impl Bound {
 pub enum Basis {
 	/// A fraction of the parent.
 	Fraction(f64),
+	/// Character cells. Children of a wrapping row with one wrap by each
+	/// viewer's own width.
+	Ch(f64),
+	/// Text lines.
+	Lines(f64),
 	/// The node's own size, without shrinking.
 	Content,
 }
@@ -1465,7 +1470,9 @@ pub enum Basis {
 impl Serialize for Basis {
 	fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
 		match *self {
-			Self::Fraction(f) => s.serialize_f64(f),
+			Self::Fraction(f) => Extent::Fraction(f).serialize(s),
+			Self::Ch(n) => Extent::Ch(n).serialize(s),
+			Self::Lines(n) => Extent::Lines(n).serialize(s),
 			Self::Content => s.serialize_str("content"),
 		}
 	}

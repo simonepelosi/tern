@@ -560,7 +560,7 @@
 		/* scrollbars never show on a passive card: the grid's indicator, and the
      page's own (the runtime hides it without changing the page's layout) */
 		&.pip-glance {
-			.tv-bar {
+			.kit-bar {
 				display: none;
 			}
 			.kit-web-page {

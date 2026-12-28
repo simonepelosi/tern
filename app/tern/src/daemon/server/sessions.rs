@@ -2,7 +2,6 @@
 //! git engines, process samplers, profile followers, omp gateway posts and
 //! directory listings, each started, fed and ended on a client's behalf.
 
-#[cfg(hosts)]
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
@@ -19,14 +18,9 @@ pub(super) struct Sessions {
 	)]
 	pub(super) screens:   HashMap<u64, Screen>,
 	/// Its git sessions' engines by session id.
-	#[cfg_attr(
-		not(hosts),
-		expect(clippy::zero_sized_map_values, reason = "no such session exists in this build")
-	)]
 	pub(super) gits:      HashMap<u64, GitWorker>,
 	/// One checkout reader for the window's visible panes, not a repository
 	/// engine (history, refs and diffs) per terminal.
-	#[cfg(hosts)]
 	summaries:            Option<Box<SummaryWatch>>,
 	/// Its process sessions by session id.
 	#[cfg_attr(
@@ -38,7 +32,6 @@ pub(super) struct Sessions {
 	/// ([`MAX_PROFILES`] at most).
 	pub(super) profiles:  HashMap<u64, crate::daemon::profile::Key>,
 	/// Its errands running on threads of their own.
-	#[cfg(hosts)]
 	pub(super) errands:   Arc<Errands>,
 	/// Its git sessions' avatar fetcher, once one asked.
 	#[cfg(hosts)]
@@ -63,10 +56,10 @@ impl Sessions {
 		retire(self.screens.drain().map(|(_, screen)| screen).collect());
 		retire(self.gits.drain().map(|(_, worker)| worker).collect());
 		retire(self.procs.drain().map(|(_, feed)| feed).collect());
+		self.errands.leave();
+		self.summaries = None;
 		#[cfg(hosts)]
 		{
-			self.errands.leave();
-			self.summaries = None;
 			retire(self.avatars.take().into_iter().collect());
 			for (_, posts) in self.omps.drain() {
 				posts.close();
@@ -95,7 +88,6 @@ impl Sessions {
 	}
 }
 
-#[cfg(hosts)]
 #[derive(Default)]
 struct SummaryWatch {
 	id:   u64,
@@ -103,7 +95,6 @@ struct SummaryWatch {
 	info: crate::gitinfo::GitInfo,
 }
 
-#[cfg(hosts)]
 impl SummaryWatch {
 	fn publish(&self, tx: &Outbox) {
 		let summaries = self
@@ -181,7 +172,7 @@ fn room<V>(sessions: &HashMap<u64, V>, id: u64, max: usize) -> bool {
 }
 
 #[cfg(not(hosts))]
-pub(super) use mobile::{GitWorker, ProcsFeed, Screen};
+pub(super) use mobile::{ProcsFeed, Screen};
 
 /// Most Files tree sessions one client may keep open.
 pub(super) const MAX_TREES: usize = 8;
@@ -190,7 +181,6 @@ pub(super) const MAX_TREES: usize = 8;
 pub(super) const MAX_SCREENS: usize = 4;
 
 /// Most git sessions (repository engines) one client may keep open.
-#[cfg(hosts)]
 pub(super) const MAX_GITS: usize = 32;
 
 /// Most profile sessions (recordings followed) one client may keep open.
@@ -202,11 +192,9 @@ pub(super) const MAX_PROCS: usize = 4;
 
 /// Most omp gateway posts one client may have in flight, across its omp
 /// sessions (AI staging fans out 16 at once).
-#[cfg(hosts)]
 pub(super) const MAX_OMP_POSTS: usize = 64;
 
 /// Most `omp usage` runs one client may have going: each is a process.
-#[cfg(hosts)]
 pub(super) const MAX_OMP_USAGES: usize = 2;
 
 /// A client's process session: the sampler, and the last sample sent.
@@ -269,7 +257,6 @@ impl Sampler {
 }
 
 /// A git session's engine (one repository's git thread).
-#[cfg(hosts)]
 pub(super) type GitWorker = stencil_git::worker::Worker;
 
 /// A screen sharing session the daemon hosts.
@@ -371,7 +358,6 @@ pub(super) fn send_omp(tx: &Outbox, id: u64, reply: &crate::daemon::omp::OmpRepl
 
 /// Sends git session `id`'s `reply` on a client's frame queue (from the
 /// loop or a thread of its own).
-#[cfg(hosts)]
 pub(super) fn send_git(tx: &Outbox, id: u64, reply: &crate::daemon::git::GitReply) {
 	if let Some(json) = git_json(id, reply, GIT_REPLY_MAX) {
 		queue(tx, &Reply::Git { id, json });
@@ -380,13 +366,11 @@ pub(super) fn send_git(tx: &Outbox, id: u64, reply: &crate::daemon::git::GitRepl
 
 /// The most JSON one git reply carries: well inside a frame
 /// ([`wire::MAX_FRAME`]), which a remote link refuses to pass whole.
-#[cfg(hosts)]
 pub(super) const GIT_REPLY_MAX: usize = wire::MAX_FRAME / 4;
 
 /// `reply` as JSON of at most `max` bytes: a larger event is answered in
 /// its place with a failure under its ticket (`Event::Done` failing for an
 /// operation), so its asker stops waiting and the link stays up.
-#[cfg(hosts)]
 pub(super) fn git_json(
 	id: u64,
 	reply: &crate::daemon::git::GitReply,
@@ -428,7 +412,6 @@ pub(super) fn git_json(
 /// A connection's errands on threads of their own (repository finds,
 /// clones and inits, omp posts): capped per kind, and answering nobody once
 /// the connection went.
-#[cfg(hosts)]
 #[derive(Debug, Default)]
 pub(super) struct Errands {
 	/// Repository finds running ([`MAX_GIT_FINDS`] at most).
@@ -445,8 +428,8 @@ pub(super) struct Errands {
 }
 
 /// A kind of errand, each capped on its own.
-#[cfg(hosts)]
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(hosts), expect(dead_code, reason = "omp does not run in such a build"))]
 pub(super) enum Errand {
 	/// A repository find.
 	Find,
@@ -458,7 +441,6 @@ pub(super) enum Errand {
 	Usage,
 }
 
-#[cfg(hosts)]
 impl Errands {
 	/// The count of `errand`s running and the most that may.
 	const fn count(&self, errand: Errand) -> (&AtomicUsize, usize) {
@@ -487,7 +469,6 @@ impl Errands {
 }
 
 /// An errand running, counted against its connection's cap until dropped.
-#[cfg(hosts)]
 pub(super) struct Running {
 	/// Its connection's errands.
 	errands: Arc<Errands>,
@@ -495,7 +476,6 @@ pub(super) struct Running {
 	errand:  Errand,
 }
 
-#[cfg(hosts)]
 impl Running {
 	/// Ends the errand: whether its connection is still there to answer.
 	fn end(self) -> bool {
@@ -505,7 +485,6 @@ impl Running {
 	}
 }
 
-#[cfg(hosts)]
 impl Drop for Running {
 	/// Frees the errand's place under its kind's cap.
 	fn drop(&mut self) {
@@ -518,11 +497,9 @@ impl Drop for Running {
 }
 
 /// Most repository finds one client may have running at once.
-#[cfg(hosts)]
 pub(super) const MAX_GIT_FINDS: usize = 8;
 
 /// Most clones and inits one client may have running at once.
-#[cfg(hosts)]
 pub(super) const MAX_GIT_CREATES: usize = 2;
 
 /// Most distinct avatars one client may ask for; more are dropped.
@@ -532,7 +509,6 @@ pub(super) const MAX_GIT_AVATARS: usize = 4096;
 /// Creates the repository `how` says for client `client`'s git session `id`
 /// on a thread of its own (at most [`MAX_GIT_CREATES`] at once), then
 /// answers the new worktree's root ([`crate::daemon::git::GitReply::Created`]).
-#[cfg(hosts)]
 pub(super) fn git_create(
 	client: &Client,
 	id: u64,
@@ -886,7 +862,6 @@ impl Daemon {
 	}
 }
 
-#[cfg(hosts)]
 impl Daemon {
 	/// Hands client `from`'s git session `id` a request
 	/// ([`crate::daemon::git::GitRequest`] JSON): `Find` answers from a thread
@@ -904,13 +879,22 @@ impl Daemon {
 
 		use crate::daemon::git::{GitReply, GitRequest};
 
-		let request = match serde_json::from_str::<GitRequest>(json) {
+		let mut request = match serde_json::from_str::<GitRequest>(json) {
 			Ok(request) => request,
 			Err(error) => {
 				tracing::warn!(from, id, %error, "malformed git request");
 				return;
 			},
 		};
+		// The demo computer has no programs, git included.
+		let demo = self.is_demo();
+		if demo
+			&& let GitRequest::Find { config, .. }
+			| GitRequest::Open { config, .. }
+			| GitRequest::Create { config, .. } = &mut request
+		{
+			config.program = String::from(stencil_git::builtin::PROGRAM);
+		}
 		let Some(client) = self.clients.get_mut(&from) else {
 			return;
 		};
@@ -1009,7 +993,10 @@ impl Daemon {
 			},
 			GitRequest::Close => retire(client.sessions.gits.remove(&id).into_iter().collect()),
 			GitRequest::Create { how, config } => git_create(client, id, how, config),
-			GitRequest::Avatar { email, github } => {
+			// The demo computer has no network: authors keep their initials, as
+			// those without a picture do.
+			#[cfg(hosts)]
+			GitRequest::Avatar { email, github } if !demo => {
 				let notes = Arc::clone(&self.notes);
 				client
 					.sessions
@@ -1017,21 +1004,7 @@ impl Daemon {
 					.get_or_insert_with(|| GitAvatars::new(from, notes))
 					.ask(id, email, github);
 			},
-		}
-	}
-
-	/// Sends client `client` the avatars its fetcher resolved, each under
-	/// the git session that last asked for it.
-	pub(super) fn git_avatars(&self, client: u64) {
-		let Some(c) = self.clients.get(&client) else {
-			return;
-		};
-		let Some(avatars) = &c.sessions.avatars else {
-			return;
-		};
-		for (email, avatar) in avatars.fetcher.drain() {
-			let id = avatars.asked.get(&email).copied().unwrap_or_default();
-			send_git(&c.conn.tx, id, &crate::daemon::git::GitReply::Avatar { email, avatar });
+			GitRequest::Avatar { .. } => {},
 		}
 	}
 
@@ -1051,6 +1024,24 @@ impl Daemon {
 		};
 		for (ticket, event) in worker.drain() {
 			send_git(&c.conn.tx, id, &crate::daemon::git::GitReply::Event { ticket, event });
+		}
+	}
+}
+
+#[cfg(hosts)]
+impl Daemon {
+	/// Sends client `client` the avatars its fetcher resolved, each under
+	/// the git session that last asked for it.
+	pub(super) fn git_avatars(&self, client: u64) {
+		let Some(c) = self.clients.get(&client) else {
+			return;
+		};
+		let Some(avatars) = &c.sessions.avatars else {
+			return;
+		};
+		for (email, avatar) in avatars.fetcher.drain() {
+			let id = avatars.asked.get(&email).copied().unwrap_or_default();
+			send_git(&c.conn.tx, id, &crate::daemon::git::GitReply::Avatar { email, avatar });
 		}
 	}
 
@@ -1319,11 +1310,6 @@ mod mobile {
 	#[expect(clippy::empty_enums, reason = "uninhabited: this build never has one")]
 	pub(in crate::daemon::server) enum ProcsFeed {}
 
-	/// A git session's engine: never one where the git client core is not
-	/// built.
-	#[expect(clippy::empty_enums, reason = "uninhabited: this build never has one")]
-	pub(in crate::daemon::server) enum GitWorker {}
-
 	/// A screen sharing session the daemon hosts: never one on a target that
 	/// cannot host ([`stencil_screen::SUPPORTED`]).
 	#[expect(clippy::empty_enums, reason = "uninhabited: this build never has one")]
@@ -1349,16 +1335,6 @@ mod mobile {
 	}
 
 	impl Daemon {
-		/// Drops git requests: this build has no git client core.
-		#[expect(clippy::unused_self, reason = "the desktop build's signature")]
-		pub(in crate::daemon::server) fn git_request(&self, from: u64, id: u64, _: &str) {
-			tracing::warn!(from, id, "git request on a daemon without git");
-		}
-
-		/// Never called: there is no git session.
-		#[allow(clippy::unused_self, reason = "the desktop build's signature")]
-		pub(in crate::daemon::server) const fn git_events(&self, _: u64, _: u64) {}
-
 		/// Answers process requests: this machine cannot read its processes.
 		pub(in crate::daemon::server) fn procs_request(&self, from: u64, id: u64, _: &str) {
 			if let Some(client) = self.clients.get(&from) {

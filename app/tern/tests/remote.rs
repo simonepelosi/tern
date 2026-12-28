@@ -57,7 +57,7 @@ use tern::{
 		hosts::{self, HostId, host_of},
 	},
 	settings::Settings,
-	view::{self, Tern},
+	view::{self, Tern, file::Where},
 };
 
 use crate::{
@@ -847,6 +847,99 @@ fn two_people_on_two_connections_share_one_session_live() {
 	theirs.detach();
 }
 
+#[test]
+fn closing_the_last_remote_tab_removes_it_from_the_other_window() {
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let server = serve(&dir, 0);
+
+	let mut closing = window(&dir);
+	let host = attach(&mut closing, &dir, &server);
+	let writer = closing
+		.session
+		.screen_client(host)
+		.expect("remote connection")
+		.clone();
+	let space = closing.session.current_space().id;
+	let first = hosts::native(closing.session.tab().expect("first remote tab").id);
+	closing.session.new_tab();
+	let second = closing.session.tab().expect("second remote tab").id;
+	closing.session.publish();
+	let layout = writer.inspect().expect("host layout").layout;
+	assert_eq!(session_names(layout.as_deref()).len(), 1);
+
+	let mut watching = window(&dir);
+	let observer = attach(&mut watching, &dir, &server);
+	let reader = watching
+		.session
+		.screen_client(observer)
+		.expect("remote connection")
+		.clone();
+	let old = watching.session.current_space().id;
+	watching.session.switch_host(hosts::LOCAL);
+	let local = watching.session.current_space().id;
+	watching.session.publish();
+	reader.inspect().expect("viewer layout");
+	writer.inspect().expect("writer sees it");
+	closing.session.poll();
+
+	let index = closing
+		.session
+		.tabs
+		.iter()
+		.position(|tab| tab.id == second)
+		.expect("second tab");
+	closing.session.close_tab(index);
+	closing.session.publish();
+	writer.inspect().expect("host has the first close");
+	reader.inspect().expect("viewer has the first close");
+	watching.session.poll();
+	let remote_tabs = |app: &Tern| {
+		app.session
+			.tabs
+			.iter()
+			.filter(|tab| host_of(tab.id) == observer)
+			.map(|tab| hosts::native(tab.id))
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(remote_tabs(&watching), [first]);
+
+	closing.session.close_space(space);
+	closing.session.publish();
+	let closed = writer.inspect().expect("host has the last close");
+	assert!(
+		session_names(closed.layout.as_deref()).is_empty(),
+		"the last session closed on the host"
+	);
+	reader.inspect().expect("viewer has the last close");
+	watching.session.poll();
+	let remaining = remote_tabs(&watching);
+	let shown = watching.session.current_space().id;
+
+	// Selecting the old session id must not republish a dead tab.
+	watching.session.switch_space(old);
+	watching.session.publish();
+	let after = reader.inspect().expect("host layout after selection");
+	assert!(
+		remaining.is_empty() && session_names(after.layout.as_deref()).is_empty(),
+		"viewer still lists {remaining:?}; host sessions after selection: {:?}",
+		session_names(after.layout.as_deref())
+	);
+	assert_eq!(shown, local);
+	assert_eq!(watching.session.current_space().id, local);
+
+	watching.session.switch_host(observer);
+	assert_ne!(watching.session.current_space().id, old, "a new session, not the closed one");
+	view_until(&mut watching, "a live shell in the new session", |app| {
+		app.session
+			.pane(app.session.focus_id()?)?
+			.term
+			.as_ref()
+			.map(|_| ())
+	});
+}
+
 /// A phone asking for every window, through the network service, is
 /// welcomed with every window's sessions together, and its edit of one
 /// window's session reaches that window's structure alone.
@@ -1191,6 +1284,96 @@ fn a_pasted_image_reaches_a_program_there_that_reads_no_pastes_as_a_file_on_the_
 			.map(f32::round),
 		Some(144.0)
 	);
+}
+
+/// Writes the `hello` plugin into `dir`'s served config, its block's UI
+/// showing `text`.
+fn write_hello(dir: &Path, text: &str) {
+	let plugin = dir.join("server/plugins/hello");
+	std::fs::create_dir_all(&plugin).expect("the plugin directory");
+	let manifest = r#"
+schema = 1
+id = "hello"
+name = "Hello"
+version = "1.0.0"
+service = "host.luau"
+
+[ui.main]
+entry = "ui.luau"
+
+[[blocks]]
+id = "hello"
+title = "Hello"
+ui = "main"
+"#;
+	let service = r#"
+tern.block.define("hello", {
+	init = function(_cx) return {} end,
+	model = function(_state) return {} end,
+})
+"#;
+	let ui = format!(
+		r#"
+return {{
+	mount = function(ui, _model)
+		ui.el("text", "", "p")
+		ui.text("text", "{text}")
+	end,
+}}
+"#
+	);
+	for (name, content) in [("plugin.toml", manifest), ("host.luau", service), ("ui.luau", &ui)] {
+		std::fs::write(plugin.join(name), content).expect("a plugin file");
+	}
+}
+
+/// A plugin updated while the link was down: the host's catalog comes with
+/// the reconnect, so its blocks, open and new, draw its current UI.
+#[test]
+fn a_plugin_updated_while_the_link_was_down_shows_its_new_ui_after_the_reconnect() {
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	write_hello(&dir, "version 1");
+	let (mut server, home) = serve_home(&dir);
+	let mut app = window(&dir);
+	let host = attach(&mut app, &dir, &server);
+	let open = |app: &mut Tern| {
+		app.session
+			.new_plugin_block(host, "hello.hello", Vec::new(), None, Where::Beside)
+			.expect("the host's plugin defines the block")
+	};
+	let draws = |app: &mut Tern, pane: u64, text: &str| {
+		view_until(app, &format!("block {pane} drawing {text:?}"), |app| {
+			let (bundle, _) = app.session.plugin_ui(pane)?;
+			bundle.source.contains(text).then_some(())
+		});
+	};
+	let kept = open(&mut app);
+	draws(&mut app, kept, "version 1");
+
+	// The service goes; the daemon behind it runs on and reloads the plugin.
+	let port = server.port;
+	stencil_os::process::signal(server.child.id(), stencil_os::process::Signal::Terminate)
+		.expect("the service is asked to stop");
+	server.child.wait().expect("the service stops");
+	drop(server);
+	write_hello(&dir, "version 2");
+	let reloaded = Command::new(checkout::tern())
+		.args(["plugin", "reload"])
+		.env("TERN_CONFIG_DIR", dir.join("server"))
+		.env("TERN_DAEMON_SOCKET", dir.join(DAEMON_SOCKET))
+		.output()
+		.expect("tern plugin reload");
+	assert!(reloaded.status.success(), "{reloaded:?}");
+	let _server = serve_env(&dir, port, &["--relay", "none"], &[(
+		"HOME",
+		home.to_str().expect("a UTF-8 path"),
+	)]);
+
+	draws(&mut app, kept, "version 2");
+	let new = open(&mut app);
+	draws(&mut app, new, "version 2");
 }
 
 #[test]

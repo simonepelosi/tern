@@ -110,56 +110,78 @@ const LEAD: usize = 40;
 /// repeating a word all over doesn't drown out the rest.
 const COUNT_CAP: u32 = 10;
 
+/// The manual searches synchronously as the palette query changes. Limit
+/// both the bytes considered for deduplication and the passes over the book.
+const MAX_QUERY_BYTES: usize = 4096;
+const MAX_WORDS: usize = 16;
+
 /// Ranked full-text search over every page: the sections (else pages)
 /// holding every word of `query`, case-insensitively, best first;
-/// headings and titles weigh more. At most `limit` hits.
+/// headings and titles weigh more. At most `limit` hits. Queries over 4096
+/// bytes or 16 distinct words return no hits rather than matching a prefix.
 #[must_use]
 pub fn search(query: &str, limit: usize) -> Vec<Hit> {
+	if limit == 0 || query.len() > MAX_QUERY_BYTES {
+		return Vec::new();
+	}
 	let mut words: Vec<&str> = Vec::new();
 	for word in query.split_whitespace() {
-		if !words.iter().any(|seen| seen.eq_ignore_ascii_case(word)) {
-			words.push(word);
+		// At most MAX_WORDS comparisons per word, without allocating folded
+		// copies.
+		if words.iter().any(|seen| seen.eq_ignore_ascii_case(word)) {
+			continue;
 		}
+		if words.len() == MAX_WORDS {
+			return Vec::new();
+		}
+		words.push(word);
 	}
-	if words.is_empty() || limit == 0 {
+	if words.is_empty() {
 		return Vec::new();
 	}
 	let mut found: Vec<Found> = Vec::new();
-	let mut on_page = vec![false; words.len()];
-	for (order, page) in PAGES.iter().enumerate() {
-		let in_title = |word: &str| find(page.title, word).is_some();
-		on_page.fill(false);
-		let mut sectioned = false;
-		for section in sections(page.text) {
-			let body = &page.text[section.text.clone()];
-			let mut all = true;
-			let mut frequency = 0;
-			for (word, seen) in words.iter().zip(&mut on_page) {
-				let n = occurrences(body, word);
-				*seen |= n > 0;
-				all &= n > 0;
-				frequency += n;
-			}
-			if all {
-				sectioned = true;
-				let in_heading = |word: &str| {
-					section
-						.heading
-						.is_some_and(|heading| find(heading, word).is_some())
-				};
-				let named = count(
-					words
-						.iter()
-						.filter(|word| in_heading(word) || in_title(word)),
-				);
-				let headed = count(words.iter().filter(|word| in_heading(word)));
-				found.push(Found { rank: (named, true, frequency, headed), order, section });
+	'pages: for (order, page) in PAGES.iter().enumerate() {
+		// Only multi-word queries can match across sections. Rule a page
+		// out on its first missing word before scanning its sections.
+		let mut page_frequency = 0;
+		if words.len() > 1 {
+			for word in &words {
+				let n = occurrences(page.text, word);
+				if n == 0 {
+					continue 'pages;
+				}
+				page_frequency += n;
 			}
 		}
-		if !sectioned && on_page.iter().all(|seen| *seen) {
-			let frequency = words.iter().map(|word| occurrences(page.text, word)).sum();
+		let in_title = |word: &str| find(page.title, word).is_some();
+		let mut sectioned = false;
+		'sections: for section in sections(page.text) {
+			let body = &page.text[section.text.clone()];
+			let mut frequency = 0;
+			for word in &words {
+				let n = occurrences(body, word);
+				if n == 0 {
+					continue 'sections;
+				}
+				frequency += n;
+			}
+			sectioned = true;
+			let in_heading = |word: &str| {
+				section
+					.heading
+					.is_some_and(|heading| find(heading, word).is_some())
+			};
+			let named = count(
+				words
+					.iter()
+					.filter(|word| in_heading(word) || in_title(word)),
+			);
+			let headed = count(words.iter().filter(|word| in_heading(word)));
+			found.push(Found { rank: (named, true, frequency, headed), order, section });
+		}
+		if !sectioned && page_frequency > 0 {
 			found.push(Found {
-				rank: (count(words.iter().filter(|word| in_title(word))), false, frequency, 0),
+				rank: (count(words.iter().filter(|word| in_title(word))), false, page_frequency, 0),
 				order,
 				section: Section { heading: None, line: 1, text: 0..page.text.len() },
 			});
@@ -468,6 +490,31 @@ mod tests {
 		);
 		assert!(search("unattended zqxjvw", 5).is_empty());
 		assert!(search("", 5).is_empty());
+	}
+
+	#[test]
+	fn search_limits_apply_to_whole_queries_and_distinct_words() {
+		let query = format!("{} boot", "unattended UNATTENDED ".repeat(MAX_WORDS));
+		let hits = search(&query, 1);
+		assert_eq!(hits[0].page.path, "guide/remote");
+		assert!(search(&format!("{query} zqxjvw"), 1).is_empty());
+		assert!(search(&format!("remote{}", " ".repeat(MAX_QUERY_BYTES)), 1).is_empty());
+
+		// Take distinct words that really do occur on one page. Adding a
+		// word beyond the limit must not return a partial match.
+		let mut words: Vec<&str> = Vec::new();
+		for word in page("guide/remote").unwrap().text.split_whitespace() {
+			if word.starts_with(|c: char| c.is_ascii_alphabetic())
+				&& !words.iter().any(|seen| seen.eq_ignore_ascii_case(word))
+			{
+				words.push(word);
+				if words.len() > MAX_WORDS {
+					break;
+				}
+			}
+		}
+		assert!(!search(&words[..MAX_WORDS].join(" "), 1).is_empty());
+		assert!(search(&words.join(" "), 1).is_empty());
 	}
 
 	#[test]

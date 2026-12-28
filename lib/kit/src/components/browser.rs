@@ -358,6 +358,7 @@ impl Page {
 			WebEvent::Focus(_)
 			| WebEvent::NewWindow(_)
 			| WebEvent::Snapshot { .. }
+			| WebEvent::SnapshotFailed
 			| WebEvent::Inspector(_)
 			| WebEvent::Scrolled { .. }
 			| WebEvent::Painted => {},
@@ -604,11 +605,9 @@ pub enum BrowserAction {
 	/// hand its image over with [`BrowserView::show_icon`], or `None` when it
 	/// could not load. Tabs keep their globe meanwhile.
 	FetchIcon(String),
-	/// A still of the view's page arrived ([`stencil_webview::WebSlot::still`],
-	/// asked for by [`BrowserView::prepare`], [`BrowserView::freeze`] or the
-	/// window's driver covering the page); a frozen or covered view's page
-	/// area draws it from its next paint. A host capturing the view (a
-	/// thumbnail of it) captures it now.
+	/// The still requested by [`BrowserView::prepare`], [`BrowserView::freeze`]
+	/// or a cover is ready, or the request failed. A host capturing the
+	/// view can now draw [`stencil_webview::WebSlot::still`] or its fallback.
 	PageStill,
 }
 
@@ -2754,6 +2753,9 @@ fn reported(doc: &mut Document, root: NodeId, key: u64, ev: &Event) {
 		WebEvent::NewWindow(url) => new_window(doc, root, key, url),
 		WebEvent::Inspector(inspector) => {
 			doc.emit(root, BrowserAction::Inspector(inspector.clone()));
+		},
+		WebEvent::SnapshotFailed => {
+			doc.emit(root, BrowserAction::PageStill);
 		},
 		// The slot keeps it; the still draws once the page area repaints.
 		WebEvent::Snapshot { .. } => {

@@ -7,7 +7,10 @@ three places:
   the focused block's checkout, beside it. It shows the commit graph,
   branches, a commit's details and diffs, and your working changes.
 - **The Files pane**'s Changes and Refs tabs, for the same work next to
-  your files ([Files and the Editor](files.md#the-files-pane)).
+  your files ([Files and the Editor](files.md#the-files-pane)). **Checkouts**
+  in Changes lists the repository's ovnfs checkouts with uncommitted changes
+  and their changed-file counts. Select one to review its changes without
+  moving the agent session.
 - **Review changes**: reviews the focused block's checkout's changes over
   the tab. A click on the branch widget does the same.
 

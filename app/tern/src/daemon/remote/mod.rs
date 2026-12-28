@@ -233,12 +233,13 @@
 //!   a name the password database answers under another spelling admits
 //!   nobody). `authorized_keys` entries with options Tern cannot enforce
 //!   (`command=`, `from=`, `restrict`, `expiry-time=`, `no-pty`, …) are ignored
-//!   rather than widened; the system service reads a user's `authorized_keys`
-//!   only if it, `.ssh` and the home are the user's (or root's) and writable by
-//!   nobody else — a group of the user's alone counts as nobody, as for
-//!   Debian's sshd ([`stencil_os::strict`]) — checking each as opened with no
-//!   symlinks below the home, so nothing can be swapped in between check and
-//!   read.
+//!   rather than widened, and one with `no-port-forwarding` logs in with
+//!   nothing forwarded, whatever the policy's `forward` says; the system
+//!   service reads a user's `authorized_keys` only if it, `.ssh` and the home
+//!   are the user's (or root's) and writable by nobody else — a group of the
+//!   user's alone counts as nobody, as for Debian's sshd
+//!   ([`stencil_os::strict`]) — checking each as opened with no symlinks below
+//!   the home, so nothing can be swapped in between check and read.
 //! - **Spoofed tailnet sources**: Tailscale identities count only when the
 //!   policy turns them on and the connection was addressed to this host's
 //!   tailnet address on the Tailscale interface — told by its name, or on macOS
@@ -271,7 +272,8 @@
 //! - **Logins installing code as root**: the system service updates over the
 //!   link only to the newest build the build service (its own `TERN_BUILD_URL`,
 //!   over TLS) names, never to a build, link or checksum a client sends; a
-//!   login can choose only when the host takes the newest build.
+//!   login can choose only when the host takes the newest build. Update
+//!   connections must pass PAM account checks, but open no PAM session.
 //!
 //! Trusted, not defended against:
 //! - The host's root, the target user's own processes (they can connect to
@@ -424,6 +426,8 @@ pub use client::{
 };
 #[cfg(native)]
 pub use discover::{Peer, PeerSource, discover};
+#[cfg(all(unix, hosts))]
+pub(super) use login::upgrade_own;
 #[cfg(native)]
 pub use origin::FileAsk;
 #[cfg(native)]

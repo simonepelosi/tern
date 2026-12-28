@@ -1497,6 +1497,9 @@
 			.hl-scan + .hl-addr {
 				margin-top: 0;
 			}
+			.hl-demo {
+				color: var(--accent-ink);
+			}
 		}
 		.hl-nav {
 			position: static;

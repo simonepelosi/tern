@@ -99,27 +99,38 @@ pub enum ProxyError {
 /// no proxy.
 ///
 /// On macOS, where none of those variables is set (a launchd service, an
-/// app opened from the Dock), the HTTPS proxy and bypass list of the
-/// network settings count as `HTTPS_PROXY` and `NO_PROXY`
-/// (`stencil_os::net::system_https_proxy`).
+/// app opened from the Dock), falls back to [`system_proxy_for`].
 ///
 /// # Errors
 /// When the proxy named is not an `http` or `https` URL (the relay link
 /// tunnels with `CONNECT` only).
 pub fn proxy_for(target: &Url) -> Result<Option<Url>, ProxyError> {
-	#[cfg(target_os = "macos")]
-	if PROXY_NAMES
-		.iter()
-		.all(|name| std::env::var_os(name).is_none())
-		&& let Some((proxy, bypass)) = stencil_os::net::system_https_proxy()
-	{
-		return proxy_in(target, |name| match name {
-			"HTTPS_PROXY" => Some(proxy.clone()),
-			"NO_PROXY" => Some(bypass.clone()),
-			_ => None,
-		});
+	if let Some(proxy) = system_proxy_for(target.as_str()) {
+		return Ok(Some(proxy));
 	}
 	proxy_in(target, |name| std::env::var(name).ok())
+}
+
+/// The manual macOS system proxy for `target`, when no proxy environment
+/// overrides are set. None on other platforms or when macOS bypasses the URL.
+#[must_use]
+pub fn system_proxy_for(target: &str) -> Option<Url> {
+	cfg_select! {
+		target_os = "macos" => {
+			if PROXY_NAMES
+				.iter()
+				.any(|name| std::env::var_os(name).is_some())
+			{
+				return None;
+			}
+			let proxy = stencil_os::net::system_http_proxy(target)?;
+			Url::parse(&proxy).ok()
+		},
+		_ => {
+			let _ = target;
+			None
+		},
+	}
 }
 
 /// Every variable [`proxy_in`] reads.

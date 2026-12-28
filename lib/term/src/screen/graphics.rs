@@ -120,6 +120,9 @@ impl Screen {
 	/// An APC string (kitty graphics commands start with `G`), and what it
 	/// was to a direct upload this screen relays.
 	pub(super) fn apc_dispatch(&mut self, data: &[u8]) -> Chunk {
+		if self.outlined {
+			return Chunk::None;
+		}
 		let Some(body) = data.strip_prefix(b"G") else {
 			return Chunk::None;
 		};
@@ -162,7 +165,9 @@ impl Screen {
 	/// Queues an image a host relayed ([`crate::Inbox::push_image`]) for the
 	/// reference to it in the output that follows.
 	pub(crate) fn queue_relayed_image(&mut self, image: RelayedImage) {
-		self.gfx.image_relay.incoming.push_back(image);
+		if !self.outlined {
+			self.gfx.image_relay.incoming.push_back(image);
+		}
 	}
 
 	/// Takes the images of the direct uploads this screen relayed since the

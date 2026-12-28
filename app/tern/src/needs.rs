@@ -416,6 +416,9 @@ impl Needs {
 				.then(|| pane.status().filter(|r| r.state == State::Blocked))
 				.flatten();
 			let prompt = asked(&mut self.asked, pane.id, term.screen());
+			// What an outline's program asks is on its way: a Return or text
+			// could answer a choice nobody saw.
+			let loading = term.with_screen_summary(|s| s.outline);
 			let group = Group::of(prompt.as_ref().map(|p| p.kind), record.and_then(|r| r.blocker));
 			let title = said(prompt.as_ref().map(|p| p.text.clone()))
 				.or_else(|| said(record.and_then(|r| r.msg.clone())))
@@ -438,9 +441,9 @@ impl Needs {
 				group,
 				alert: Alert::Waiting,
 				title,
-				reply: prompt.is_none(),
+				reply: prompt.is_none() && !loading,
 				prompt,
-				notice: notice.is_some(),
+				notice: notice.is_some() && !loading,
 				at: None,
 				seq: None,
 				in_sight: sight == Some(pane.id),

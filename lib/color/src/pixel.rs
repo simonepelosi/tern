@@ -15,6 +15,24 @@ use bytemuck::{Pod, Zeroable};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable)]
 pub struct Rgb8(pub [u8; 3]);
 
+/// The ink bucket for LCD text coverage, using the top three bits of each sRGB
+/// channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LcdInk([u8; 3]);
+
+impl LcdInk {
+	/// The red, green and blue pre-blend table indices, each in `0..=7`.
+	pub const fn tables(self) -> [u8; 3] {
+		self.0
+	}
+}
+
+impl From<Rgb8> for LcdInk {
+	fn from(ink: Rgb8) -> Self {
+		Self(ink.0.map(|channel| channel >> 5))
+	}
+}
+
 /// A straight-alpha (unassociated) sRGB color, 8 bits per channel.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable)]

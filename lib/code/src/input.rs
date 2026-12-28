@@ -92,6 +92,7 @@ pub fn wire(
 	doc.on_event(bar, EventKind::PointerDown, move |ui, ev| bar_down(ui, root, ev));
 	doc.on_event(bar, EventKind::PointerMove, move |ui, ev| bar_move(ui, root, ev));
 	doc.on_event(bar, EventKind::PointerUp, move |ui, ev| bar_up(ui, root, ev));
+	stencil_kit::Scrollbar::register_edge(doc, bar, move |ui, ev| bar_down(ui, root, ev));
 	doc.on_event(bar, EventKind::PointerLeave, move |ui, _| {
 		if let Some(bar_node) = ui.state::<host::CodeNode>(root).map(|n| n.view.nodes.bar) {
 			rail::hover(ui, bar_node, None);

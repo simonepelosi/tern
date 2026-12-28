@@ -31,10 +31,12 @@ pub mod ai_stage;
 pub mod asset;
 pub mod avatars;
 pub mod blame;
-#[cfg(desktop)]
+#[cfg(native)]
+pub mod builtin;
+#[cfg(native)]
 pub mod cache;
 pub mod diff;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod fastforward;
 #[cfg(desktop)]
 pub mod fixture;
@@ -42,43 +44,47 @@ pub mod forge;
 pub mod formatting;
 pub mod graph;
 mod i18n;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod lines;
 pub mod model;
 pub mod notes;
 #[cfg(desktop)]
 pub mod omp;
 pub mod ops;
-#[cfg(desktop)]
+#[cfg(native)]
 mod ovnfs;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod read;
 pub mod repo;
 pub mod repos;
-#[cfg(desktop)]
+#[cfg(native)]
 mod run;
 pub mod settings;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod stream;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod undo;
 mod wire;
 pub mod worker;
 
-use std::path::PathBuf;
+use std::{
+	io,
+	path::{Component, Path, PathBuf},
+};
 
-#[cfg(desktop)]
+#[cfg(native)]
 pub use run::{base_command, discover, run};
-#[cfg(desktop)]
-pub(crate) use run::{log_exit, redact};
+#[cfg(native)]
+pub(crate) use run::{output, redact};
 use serde::{Deserialize, Serialize};
 use stencil_i18n::tr;
 
 /// Whether this build runs git in process.
 ///
 /// That is its own repositories with the `git` executable, worker threads,
-/// omp and avatar fetches. A browser tab and iOS run none of that; their
-/// repositories run on an attached host.
+/// omp and avatar fetches. A browser tab and iOS start no programs; their
+/// repositories run on an attached host, which may be in the app itself and
+/// run them on [`builtin`].
 pub const IN_PROCESS: bool = cfg!(desktop);
 
 /// A failed git call or repository operation.
@@ -212,7 +218,8 @@ impl Encoding {
 /// Settings every git call honors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitConfig {
-	/// The git executable (Preferences › Experimental).
+	/// The git executable (Preferences › Experimental), or
+	/// `builtin::PROGRAM` for the one in this process.
 	pub program:      String,
 	/// Author and committer override for commits, tags and merges.
 	pub identity:     Option<Identity>,
@@ -274,8 +281,42 @@ pub struct Repo {
 }
 
 impl Repo {
-	/// An absolute path for repository-relative `path`.
-	pub fn abs(&self, path: &str) -> PathBuf {
-		self.root.join(path)
+	/// The absolute path of worktree file `path` (repository-relative), to
+	/// read or delete it.
+	///
+	/// Like git, never through a symlink: `path` may name one, but nothing
+	/// beyond it is in the worktree.
+	///
+	/// # Errors
+	/// [`io::ErrorKind::InvalidInput`] when `path` is empty, absolute or has a
+	/// `.` or `..` part; [`io::ErrorKind::NotFound`] when a folder on the way
+	/// is a symlink (git reports the files it had there as deleted).
+	pub fn abs(&self, path: &str) -> io::Result<PathBuf> {
+		let outside = |kind| {
+			let root = self.root.display();
+			let root = stencil_i18n::Arg::display(&root);
+			io::Error::new(kind, tr!("error.path-outside", path = path, root = root))
+		};
+		let mut abs = self.root.clone();
+		let mut parts = Path::new(path).components().peekable();
+		// `components` skips every `.` part but a leading one.
+		if parts.peek().is_none() || path.split(std::path::is_separator).any(|part| part == ".") {
+			return Err(outside(io::ErrorKind::InvalidInput));
+		}
+		while let Some(part) = parts.next() {
+			let Component::Normal(name) = part else {
+				return Err(outside(io::ErrorKind::InvalidInput));
+			};
+			abs.push(name);
+			// On Windows a later part can be a drive (`a/C:/b`), which `push`
+			// jumps to.
+			if !abs.starts_with(&self.root) {
+				return Err(outside(io::ErrorKind::InvalidInput));
+			}
+			if parts.peek().is_some() && abs.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+				return Err(outside(io::ErrorKind::NotFound));
+			}
+		}
+		Ok(abs)
 	}
 }

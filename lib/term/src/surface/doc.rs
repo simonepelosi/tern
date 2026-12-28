@@ -41,6 +41,7 @@ use std::{
 };
 
 use serde_json::{Map, Value};
+use stencil_hash::{HashMap as FastHashMap, HashSet as FastHashSet};
 use xutf::Text as _;
 
 use super::part;
@@ -209,6 +210,97 @@ impl Kind {
 /// advances ([`Node::nested_age_at`]).
 const AGENT_AGES: [&str; 3] = ["stats", "tool", "retry"];
 
+/// Bitmask flags cached on [`Node`] for common prop presence/boolean checks.
+const FLAG_TEXT: u8 = 1 << 0;
+const FLAG_LINES: u8 = 1 << 1;
+const FLAG_HUNKS: u8 = 1 << 2;
+const FLAG_META: u8 = 1 << 3;
+const FLAG_HIDDEN: u8 = 1 << 4;
+
+/// Running counts of notable node categories at or below a [`Node`] in the
+/// program tree (card/shadow nodes are excluded from program node counts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SubtreeCounts {
+	tools:     u32,
+	omp_tools: u32,
+	images:    u32,
+	agents:    u32,
+	content:   u32,
+}
+
+impl SubtreeCounts {
+	const fn is_zero(self) -> bool {
+		self.tools == 0
+			&& self.omp_tools == 0
+			&& self.images == 0
+			&& self.agents == 0
+			&& self.content == 0
+	}
+
+	const fn add_assign(&mut self, other: Self) {
+		self.tools += other.tools;
+		self.omp_tools += other.omp_tools;
+		self.images += other.images;
+		self.agents += other.agents;
+		self.content += other.content;
+	}
+
+	const fn sub_assign(&mut self, other: Self) {
+		self.tools -= other.tools;
+		self.omp_tools -= other.omp_tools;
+		self.images -= other.images;
+		self.agents -= other.agents;
+		self.content -= other.content;
+	}
+}
+
+/// Blob ids and media node ids named by a frame's `add` and `set` ops,
+/// collected in the same pass as applying or pre-building the frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FrameNamed {
+	/// Blob ids named by `image` nodes and `editor`/`input` `decor` ranges.
+	pub(crate) blobs: Vec<String>,
+	/// Ids of `media` nodes added or whose `path`/`rev` was set.
+	pub(crate) media: Vec<Arc<str>>,
+}
+
+/// One frame op prepared off-lock for [`Document::apply_prepared_ops`].
+#[derive(Debug)]
+pub(crate) enum PreparedOp {
+	/// An `add` op whose wire subtree was pre-built off-lock.
+	Add(PreparedAdd),
+	/// An `add` op whose wire subtree failed off-lock validation; live
+	/// parent/sibling/duplicate/limit errors that precede it in reference
+	/// validation order still take priority when applied.
+	BadAdd(PrebuildError),
+	/// Any other op (or an `add` whose id/wire shape failed before subtree
+	/// build), applied directly by value.
+	Raw(Value),
+}
+
+/// Pre-built `add` op ready to validate against live `Document` state and
+/// insert without parsing JSON or cloning props under the screen lock.
+#[derive(Debug)]
+pub(crate) struct PreparedAdd {
+	parent:        Value,
+	before:        Value,
+	built:         Vec<Node>,
+	hosts:         Vec<Arc<str>>,
+	named:         FrameNamed,
+	max_rel_depth: usize,
+}
+
+/// Off-lock validation failure for an `add` op, preserving the validated
+/// prefix so live checks keep exact reference error precedence.
+#[derive(Debug)]
+pub(crate) struct PrebuildError {
+	parent:  Value,
+	before:  Value,
+	checked: Vec<(Arc<str>, u8)>,
+	at_id:   Option<(Arc<str>, u8)>,
+	msg:     String,
+}
+
 /// One node of a surface document.
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -220,6 +312,10 @@ pub struct Node {
 	props:    Map<String, Value>,
 	/// The role and chat classifications derived from the current props.
 	chat:     part::ChatProps,
+	/// Cached prop presence/visibility bitmask (`FLAG_*`).
+	flags:    u8,
+	/// Running subtree counts (incl. self) over program children.
+	counts:   SubtreeCounts,
 	/// Child ids in order.
 	children: Vec<Arc<str>>,
 	/// Parent id (`None` for the root).
@@ -279,6 +375,81 @@ impl Node {
 	#[must_use]
 	pub fn role(&self) -> Option<&str> {
 		self.chat.role()
+	}
+
+	/// Whether the node carries a `text` prop.
+	#[must_use]
+	pub const fn has_text(&self) -> bool {
+		self.flags & FLAG_TEXT != 0
+	}
+
+	/// Whether the node carries a `lines` prop.
+	#[must_use]
+	pub const fn has_lines(&self) -> bool {
+		self.flags & FLAG_LINES != 0
+	}
+
+	/// Whether the node carries a `hunks` prop.
+	#[must_use]
+	pub const fn has_hunks(&self) -> bool {
+		self.flags & FLAG_HUNKS != 0
+	}
+
+	/// Whether the node carries a `meta` prop.
+	#[must_use]
+	pub const fn has_meta(&self) -> bool {
+		self.flags & FLAG_META != 0
+	}
+
+	/// Whether the node carries `hidden: true`.
+	#[must_use]
+	pub const fn is_hidden(&self) -> bool {
+		self.flags & FLAG_HIDDEN != 0
+	}
+
+	/// Program subtree count (incl. self) where `kind == Kind::Tool ||
+	/// part::omp_tool(node).is_some()`.
+	#[must_use]
+	pub const fn subtree_tools(&self) -> u32 {
+		self.counts.tools
+	}
+
+	/// Program subtree count (incl. self) where
+	/// `part::omp_tool(node).is_some()`.
+	#[must_use]
+	pub const fn subtree_omp_tools(&self) -> u32 {
+		self.counts.omp_tools
+	}
+
+	/// Program subtree count (incl. self) where `kind == Kind::Image`.
+	#[must_use]
+	pub const fn subtree_images(&self) -> u32 {
+		self.counts.images
+	}
+
+	/// Program subtree count (incl. self) where `kind == Kind::Agent`.
+	#[must_use]
+	pub const fn subtree_agents(&self) -> u32 {
+		self.counts.agents
+	}
+
+	/// Program subtree count (incl. self) where `has_text() || has_lines() ||
+	/// has_hunks()`.
+	#[must_use]
+	pub const fn subtree_content(&self) -> u32 {
+		self.counts.content
+	}
+
+	/// This node's own contribution to [`SubtreeCounts`].
+	const fn own_counts(&self) -> SubtreeCounts {
+		let omp_tool = self.chat.is_omp_tool();
+		SubtreeCounts {
+			tools:     (matches!(self.kind, Kind::Tool) || omp_tool) as u32,
+			omp_tools: omp_tool as u32,
+			images:    matches!(self.kind, Kind::Image) as u32,
+			agents:    matches!(self.kind, Kind::Agent) as u32,
+			content:   (self.flags & (FLAG_TEXT | FLAG_LINES | FLAG_HUNKS) != 0) as u32,
+		}
 	}
 
 	/// The cached classifications used by the capability-part queries.
@@ -665,6 +836,9 @@ pub struct Document {
 	/// `agent` nodes sit in the tree: one added, moved or removed, alone or
 	/// with what holds it ([`Document::agents_epoch`]).
 	agents:    u64,
+	/// Stamp of the last change to an omp tool node (`part::omp_tool`) or its
+	/// subtree, or to where one sits in the tree ([`Document::tools_epoch`]).
+	tools:     u64,
 	/// Snapshot provenance boundary; not an identity or a cache key.
 	restored:  u64,
 	/// Nodes with `settled` set.
@@ -686,6 +860,8 @@ impl Document {
 			kind:     Kind::Col,
 			props:    Map::new(),
 			chat:     part::ChatProps::default(),
+			flags:    0,
+			counts:   SubtreeCounts::default(),
 			children: Vec::new(),
 			parent:   None,
 			born:     1,
@@ -718,6 +894,7 @@ impl Document {
 			stamp: 1,
 			version: 1,
 			agents: 1,
+			tools: 1,
 			restored: 0,
 			settled: 0,
 			weight,
@@ -766,7 +943,7 @@ impl Document {
 	fn shown(&self, id: &str) -> bool {
 		let mut node = &self.nodes[id];
 		loop {
-			if node.prop("hidden").and_then(Value::as_bool) == Some(true) {
+			if node.is_hidden() {
 				return false;
 			}
 			let Some(parent) = &node.parent else {
@@ -901,6 +1078,16 @@ impl Document {
 	#[must_use]
 	pub const fn agents_epoch(&self) -> EpochId {
 		EpochId::new(self.instance.0, self.agents)
+	}
+
+	/// Cache key for every omp tool node (`part::omp_tool(node).is_some()`) of
+	/// the program's tree with its subtree, and for their membership and order:
+	/// mirrors [`Self::agents_epoch`], advancing whenever an omp tool node is
+	/// added, removed, moved (alone or inside a moved ancestor), or touched
+	/// (including a `set` that flips `omp_tool` on/off).
+	#[must_use]
+	pub const fn tools_epoch(&self) -> EpochId {
+		EpochId::new(self.instance.0, self.tools)
 	}
 
 	/// Whether this node's current state came from a restored snapshot,
@@ -1137,6 +1324,26 @@ impl Document {
 				"{} agents stamp",
 				node.id
 			);
+			assert!(
+				part::omp_tool(node).is_none() || self.tools >= node.subtree,
+				"{} tools stamp",
+				node.id
+			);
+			assert_eq!(node.has_text(), node.props.contains_key("text"), "{} has_text", node.id);
+			assert_eq!(node.has_lines(), node.props.contains_key("lines"), "{} has_lines", node.id);
+			assert_eq!(node.has_hunks(), node.props.contains_key("hunks"), "{} has_hunks", node.id);
+			assert_eq!(node.has_meta(), node.props.contains_key("meta"), "{} has_meta", node.id);
+			assert_eq!(
+				node.is_hidden(),
+				node.props.get("hidden").and_then(Value::as_bool) == Some(true),
+				"{} is_hidden",
+				node.id
+			);
+			let mut expected = node.own_counts();
+			for child in self.children(node) {
+				expected.add_assign(child.counts);
+			}
+			assert_eq!(node.counts, expected, "{} subtree counts", node.id);
 			assert_eq!(self.overlays.contains(&node.id), node.blocking_overlay());
 			assert_eq!(self.models.contains(&node.id), part::model(node));
 			assert_eq!(self.agent_ids.contains(&node.id), node.kind == Kind::Agent);
@@ -1169,6 +1376,23 @@ impl Document {
 					for child in &node.children {
 						assert_eq!(self.cards[child].parent.as_deref(), Some(node.id()));
 					}
+					assert_eq!(
+						node.has_text(),
+						node.props.contains_key("text"),
+						"{} card has_text",
+						node.id
+					);
+					assert_eq!(
+						node.is_hidden(),
+						node.props.get("hidden").and_then(Value::as_bool) == Some(true),
+						"{} card is_hidden",
+						node.id
+					);
+					let mut expected = node.own_counts();
+					for child in self.children(node) {
+						expected.add_assign(child.counts);
+					}
+					assert_eq!(node.counts, expected, "{} card subtree counts", node.id);
 					assert!(node.subtree >= node.version, "{} stamps", node.id);
 					assert!(host.subtree >= node.subtree, "{} stamped after its host", node.id);
 				});
@@ -1269,17 +1493,132 @@ impl Document {
 	/// Applies a frame's ops one by one; returns the rejected ones as
 	/// `(op index, message)`. `now` is the surface clock (for `age` props).
 	pub(crate) fn apply_frame(&mut self, ops: &[Value], now: u64) -> Vec<(usize, String)> {
+		self.apply_frame_with_named(ops, now).0
+	}
+
+	/// Like [`Self::apply_frame`], also returning the blob ids and media node
+	/// ids named by the frame's `add` and `set` ops in the same pass.
+	pub(crate) fn apply_frame_with_named(
+		&mut self,
+		ops: &[Value],
+		now: u64,
+	) -> (Vec<(usize, String)>, FrameNamed) {
 		let mut errors = Vec::new();
+		let mut named = FrameNamed::default();
 		for (i, op) in ops.iter().enumerate() {
-			if let Err(msg) = self.apply(op, now) {
+			if let Err(msg) = self.apply(op, now, &mut named) {
 				errors.push((i, msg));
 			}
 		}
-		errors
+		(errors, named)
 	}
 
-	/// Applies one op.
-	fn apply(&mut self, op: &Value, now: u64) -> Result<(), String> {
+	/// Applies an owned frame's ops one by one, moving prop maps and strings
+	/// out of `ops` instead of deep-cloning them, and collecting named blobs
+	/// and media ids in the same pass.
+	pub(crate) fn apply_frame_owned(
+		&mut self,
+		ops: &mut [Value],
+		now: u64,
+	) -> (Vec<(usize, String)>, FrameNamed) {
+		let mut errors = Vec::new();
+		let mut named = FrameNamed::default();
+		for (i, op) in ops.iter_mut().enumerate() {
+			if let Err(msg) = self.apply_owned(op, now, &mut named) {
+				errors.push((i, msg));
+			}
+		}
+		(errors, named)
+	}
+
+	/// Pre-builds `add` subtrees from owned wire `ops` off the screen lock so
+	/// [`Self::apply_prepared_ops`] only validates against live state and
+	/// inserts into `self.nodes`.
+	pub(crate) fn prepare_ops(ops: Vec<Value>) -> Vec<PreparedOp> {
+		let mut out = Vec::with_capacity(ops.len());
+		for op in ops {
+			let is_add = matches!(
+				&op,
+				Value::Array(items) if items.first().and_then(Value::as_str) == Some("add")
+			);
+			if !is_add {
+				out.push(PreparedOp::Raw(op));
+				continue;
+			}
+			let Value::Array(mut items) = op else {
+				unreachable!("checked above");
+			};
+			let wire_id = items
+				.get(4)
+				.and_then(Value::as_object)
+				.and_then(|o| o.get("id"));
+			if !js_strict_eq(wire_id, items.get(1)) || !items.get(4).is_some_and(Value::is_object) {
+				out.push(PreparedOp::Raw(Value::Array(items)));
+				continue;
+			}
+			let parent = std::mem::take(&mut items[2]);
+			let before = std::mem::take(&mut items[3]);
+			let mut wire = std::mem::take(&mut items[4]);
+			let mut sink = BuildSink::default();
+			let mut max_rel_depth = 0usize;
+			let mut checked_depths: Vec<u8> = Vec::new();
+			match prebuild_subtree(
+				&mut wire,
+				None,
+				0,
+				&mut sink,
+				&mut checked_depths,
+				&mut max_rel_depth,
+			) {
+				Ok(()) => {
+					out.push(PreparedOp::Add(PreparedAdd {
+						parent,
+						before,
+						built: sink.built,
+						hosts: sink.hosts,
+						named: sink.named,
+						max_rel_depth,
+					}));
+				},
+				Err(PrebuildFail { at_id, msg }) => {
+					let checked = sink
+						.built
+						.iter()
+						.zip(checked_depths.iter().copied())
+						.map(|(node, d)| (Arc::clone(&node.id), d))
+						.collect();
+					discard_nodes(sink.built);
+					out.push(PreparedOp::BadAdd(PrebuildError { parent, before, checked, at_id, msg }));
+				},
+			}
+		}
+		out
+	}
+
+	/// Applies ops prepared by [`Self::prepare_ops`] against the live
+	/// document.
+	pub(crate) fn apply_prepared_ops(
+		&mut self,
+		ops: Vec<PreparedOp>,
+		now: u64,
+	) -> (Vec<(usize, String)>, FrameNamed) {
+		let mut errors = Vec::new();
+		let mut named = FrameNamed::default();
+		for (i, op) in ops.into_iter().enumerate() {
+			let res = match op {
+				PreparedOp::Add(add) => self.apply_prepared_add(add, now, &mut named),
+				PreparedOp::BadAdd(bad) => self.apply_prebuild_error(bad),
+				PreparedOp::Raw(mut raw) => self.apply_owned(&mut raw, now, &mut named),
+			};
+			if let Err(msg) = res {
+				errors.push((i, msg));
+			}
+		}
+		(errors, named)
+	}
+
+	/// Applies one borrowed op.
+	fn apply(&mut self, op: &Value, now: u64, named: &mut FrameNamed) -> Result<(), String> {
 		let args: &[Value] = op.as_array().map_or_default(Vec::as_slice);
 		let arg = |i: usize| args.get(i);
 		let name = match op {
@@ -1287,56 +1626,13 @@ impl Document {
 			_ => None,
 		};
 		match name {
-			Some("add") => self.op_add(arg(1), arg(2), arg(3), arg(4), now),
+			Some("add") => self.op_add(arg(1), arg(2), arg(3), arg(4), now, named),
 			Some("set") => {
 				let id = self.node_id(arg(1))?;
 				let Some(props) = arg(2).and_then(Value::as_object) else {
 					return Err("set props must be an object".to_owned());
 				};
-				let node = self.nodes.get_mut(&id).expect("looked up");
-				let mut chat_changed = false;
-				for (key, value) in props {
-					let old = if value.is_null() {
-						node.props.shift_remove(key)
-					} else {
-						node.props.insert(key.clone(), value.clone())
-					};
-					node.stamp(key, old.as_ref(), now);
-					node.arrived = now;
-					chat_changed = chat_changed || part::ChatProps::changed(key, old.as_ref(), value);
-					if key == "role" {
-						let blocks = |v: Option<&Value>| {
-							v.and_then(Value::as_str)
-								.is_some_and(part::blocking_overlay_role)
-						};
-						match (blocks(old.as_ref()), blocks(Some(value))) {
-							(false, true) => {
-								self.overlays.insert(Arc::clone(&id));
-							},
-							(true, false) => {
-								self.overlays.remove(&id);
-							},
-							_ => {},
-						}
-					}
-				}
-				if chat_changed {
-					node.chat.refresh(&node.props);
-				}
-				if props.contains_key("role") || props.contains_key("composerPart") {
-					if part::model(node) {
-						self.models.insert(Arc::clone(&id));
-					} else {
-						self.models.remove(&id);
-					}
-				}
-				self.reweigh(&id);
-				self.unsettle(&id);
-				self.touch(&id);
-				let kind = self.nodes[&id].kind;
-				if props.keys().any(|key| derives_cards(kind, key)) {
-					self.sync_card(&id, self.stamp, now);
-				}
+				self.op_set_iter(id, props.iter().map(|(k, v)| (k.clone(), v.clone())), now, named);
 				Ok(())
 			},
 			Some("text") => {
@@ -1344,27 +1640,218 @@ impl Document {
 				let Some(text) = arg(3).and_then(Value::as_str) else {
 					return Err("text must be a string".to_owned());
 				};
-				let node = self.nodes.get_mut(&id).expect("looked up");
-				match arg(2).and_then(Value::as_str) {
-					Some("append") => match node.props.get_mut("text") {
-						Some(Value::String(current)) => current.push_str(text),
-						_ => {
-							node.props.insert("text".into(), Value::String(text.into()));
-						},
-					},
-					Some("replace") => {
-						node.props.insert("text".into(), Value::String(text.into()));
-					},
-					_ => {
-						return Err(format!("unknown text mode {mode}", mode = js_str(arg(2))));
-					},
-				}
-				node.arrived = now;
-				self.reweigh(&id);
-				self.unsettle(&id);
-				self.touch(&id);
+				let mode = arg(2);
+				self.op_text(id, mode, text, None, now)
+			},
+			_ => self.apply_common(name, args, op, now),
+		}
+	}
+
+	/// Applies one owned op, moving maps/strings out of `op` where possible.
+	fn apply_owned(
+		&mut self,
+		op: &mut Value,
+		now: u64,
+		named: &mut FrameNamed,
+	) -> Result<(), String> {
+		let name_kind = match op {
+			Value::Array(items) => match items.first().and_then(Value::as_str) {
+				Some("add") => 1,
+				Some("set") => 2,
+				Some("text") => 3,
+				_ => 0,
+			},
+			_ => 0,
+		};
+		match name_kind {
+			1 => {
+				let Value::Array(items) = op else {
+					unreachable!();
+				};
+				self.op_add_owned(items, now, named)
+			},
+			2 => {
+				let Value::Array(items) = op else {
+					unreachable!();
+				};
+				let id = self.node_id(items.get(1))?;
+				let Some(props) = items.get_mut(2).and_then(Value::as_object_mut) else {
+					return Err("set props must be an object".to_owned());
+				};
+				let props = std::mem::take(props);
+				self.op_set_iter(id, props.into_iter(), now, named);
 				Ok(())
 			},
+			3 => {
+				let Value::Array(items) = op else {
+					unreachable!();
+				};
+				let id = self.text_node(items.get(1))?;
+				if !items.get(3).is_some_and(Value::is_string) {
+					return Err("text must be a string".to_owned());
+				}
+				let mode_is_replace = items.get(2).and_then(Value::as_str) == Some("replace");
+				if mode_is_replace {
+					let Some(Value::String(owned)) = items.get_mut(3).map(std::mem::take) else {
+						unreachable!();
+					};
+					self.op_text(id, items.get(2), "", Some(owned), now)
+				} else {
+					let text = items.get(3).and_then(Value::as_str).expect("checked");
+					let mode = items.get(2);
+					self.op_text(id, mode, text, None, now)
+				}
+			},
+			_ => {
+				let op: &Value = op;
+				let args: &[Value] = op.as_array().map_or_default(Vec::as_slice);
+				let name = match op {
+					Value::Array(items) => items.first().and_then(Value::as_str),
+					_ => None,
+				};
+				self.apply_common(name, args, op, now)
+			},
+		}
+	}
+
+	/// Shared implementation of `set` consuming an owned `(key, value)` stream.
+	fn op_set_iter(
+		&mut self,
+		id: Arc<str>,
+		entries: impl Iterator<Item = (String, Value)>,
+		now: u64,
+		named: &mut FrameNamed,
+	) {
+		let node = self.nodes.get_mut(&id).expect("looked up");
+		let kind = node.kind;
+		let before_counts = node.own_counts();
+		let had_omp_tool = node.chat.is_omp_tool();
+		let mut chat_changed = false;
+		let mut model_dirty = false;
+		let mut card_dirty = false;
+		let mut media_touched = false;
+		for (key, value) in entries {
+			if kind == Kind::Image
+				&& key == "blob"
+				&& let Some(blob) = value.as_str()
+			{
+				named.blobs.push(blob.to_owned());
+			} else if matches!(kind, Kind::Editor | Kind::Input) && key == "decor" {
+				named
+					.blobs
+					.extend(super::decor_blobs(Some(&value)).map(str::to_owned));
+			} else if kind == Kind::Media && (key == "path" || key == "rev") {
+				media_touched = true;
+			}
+			if key == "role" || key == "composerPart" {
+				model_dirty = true;
+			}
+			if derives_cards(kind, &key) {
+				card_dirty = true;
+			}
+			let is_role = key == "role";
+			update_flag(&mut node.flags, &key, &value);
+			let role_blocks = is_role && value.as_str().is_some_and(part::blocking_overlay_role);
+			let old = if value.is_null() {
+				let old = node.props.shift_remove(&key);
+				chat_changed = chat_changed || part::ChatProps::changed(&key, old.as_ref(), &value);
+				old
+			} else {
+				let old = node.props.insert(key.clone(), value);
+				let inserted = node.props.get(&key).expect("just inserted");
+				chat_changed = chat_changed || part::ChatProps::changed(&key, old.as_ref(), inserted);
+				old
+			};
+			node.stamp(&key, old.as_ref(), now);
+			node.arrived = now;
+			if is_role {
+				let old_blocks = old
+					.as_ref()
+					.and_then(Value::as_str)
+					.is_some_and(part::blocking_overlay_role);
+				match (old_blocks, role_blocks) {
+					(false, true) => {
+						self.overlays.insert(Arc::clone(&id));
+					},
+					(true, false) => {
+						self.overlays.remove(&id);
+					},
+					_ => {},
+				}
+			}
+		}
+		if media_touched {
+			named.media.push(Arc::clone(&id));
+		}
+		if chat_changed {
+			node.chat.refresh(&node.props);
+		}
+		if model_dirty {
+			if part::model(node) {
+				self.models.insert(Arc::clone(&id));
+			} else {
+				self.models.remove(&id);
+			}
+		}
+		let after_counts = node.own_counts();
+		self.adjust_counts(&id, before_counts, after_counts);
+		self.reweigh(&id);
+		self.unsettle(&id);
+		self.touch(&id);
+		if had_omp_tool {
+			self.tools = self.stamp;
+		}
+		if card_dirty {
+			self.sync_card(&id, self.stamp, now);
+		}
+	}
+
+	/// Shared implementation of `text` (`append` or `replace`).
+	fn op_text(
+		&mut self,
+		id: Arc<str>,
+		mode: Option<&Value>,
+		text: &str,
+		owned_replace: Option<String>,
+		now: u64,
+	) -> Result<(), String> {
+		let node = self.nodes.get_mut(&id).expect("looked up");
+		let before_counts = node.own_counts();
+		match mode.and_then(Value::as_str) {
+			Some("append") => match node.props.get_mut("text") {
+				Some(Value::String(current)) => current.push_str(text),
+				_ => {
+					node.props.insert("text".into(), Value::String(text.into()));
+				},
+			},
+			Some("replace") => {
+				let s = owned_replace.unwrap_or_else(|| text.to_owned());
+				node.props.insert("text".into(), Value::String(s));
+			},
+			_ => {
+				return Err(format!("unknown text mode {mode}", mode = js_str(mode)));
+			},
+		}
+		node.flags |= FLAG_TEXT;
+		node.arrived = now;
+		let after_counts = node.own_counts();
+		self.adjust_counts(&id, before_counts, after_counts);
+		self.reweigh(&id);
+		self.unsettle(&id);
+		self.touch(&id);
+		Ok(())
+	}
+
+	/// Ops that do not clone wire subtrees or prop maps.
+	fn apply_common(
+		&mut self,
+		name: Option<&str>,
+		args: &[Value],
+		op: &Value,
+		now: u64,
+	) -> Result<(), String> {
+		let arg = |i: usize| args.get(i);
+		match name {
 			Some("splice") => {
 				let id = self.text_node(arg(1))?;
 				let node = self.nodes.get_mut(&id).expect("looked up");
@@ -1404,8 +1891,12 @@ impl Document {
 				next.push_str(&current[..start]);
 				next.push_str(&insert);
 				next.push_str(&current[end..]);
+				let before_counts = node.own_counts();
 				node.props.insert("text".into(), Value::String(next));
+				node.flags |= FLAG_TEXT;
 				node.arrived = now;
+				let after_counts = node.own_counts();
+				self.adjust_counts(&id, before_counts, after_counts);
 				self.reweigh(&id);
 				self.unsettle(&id);
 				self.touch(&id);
@@ -1430,8 +1921,8 @@ impl Document {
 				if !node.settled {
 					node.settled = true;
 					self.settled += 1;
+					self.bump_doc();
 				}
-				self.touch(&id);
 				Ok(())
 			},
 			Some("focus") => {
@@ -1511,7 +2002,7 @@ impl Document {
 		}
 	}
 
-	/// `["add", id, parent, before, node]`.
+	/// `["add", id, parent, before, node]` (borrowed).
 	fn op_add(
 		&mut self,
 		id: Option<&Value>,
@@ -1519,6 +2010,7 @@ impl Document {
 		before: Option<&Value>,
 		wire: Option<&Value>,
 		now: u64,
+		named: &mut FrameNamed,
 	) -> Result<(), String> {
 		let wire_id = wire.and_then(Value::as_object).and_then(|o| o.get("id"));
 		if !js_strict_eq(wire_id, id) {
@@ -1531,27 +2023,179 @@ impl Document {
 		let parent = self.node_id(parent)?;
 		let index = self.insert_index(&parent, before)?;
 		let depth = self.depth(&parent) + 1;
-		let mut built = Vec::new();
-		let mut seen = std::collections::HashSet::new();
+		let mut sink = BuildSink::default();
 		let wire = wire.unwrap_or(&Value::Null);
-		self.build(wire, &parent, depth, &mut seen, &mut built, now)?;
+		if let Err(err) = self.build(wire, &parent, depth, &mut sink, now) {
+			discard_nodes(sink.built);
+			return Err(err);
+		}
+		self.commit_built(parent, index, sink.built, sink.hosts, now);
+		named.blobs.extend(sink.named.blobs);
+		named.media.extend(sink.named.media);
+		Ok(())
+	}
+
+	/// `["add", id, parent, before, node]` (owned, zero prop-map cloning).
+	fn op_add_owned(
+		&mut self,
+		items: &mut [Value],
+		now: u64,
+		named: &mut FrameNamed,
+	) -> Result<(), String> {
+		let wire_id = items
+			.get(4)
+			.and_then(Value::as_object)
+			.and_then(|o| o.get("id"));
+		if !js_strict_eq(wire_id, items.get(1)) {
+			return Err(format!(
+				"add id {id} does not match node id {node}",
+				id = js_str(items.get(1)),
+				node = js_str(wire_id)
+			));
+		}
+		let parent = self.node_id(items.get(2))?;
+		let index = self.insert_index(&parent, items.get(3))?;
+		let depth = self.depth(&parent) + 1;
+		let mut sink = BuildSink::default();
+		let mut null = Value::Null;
+		let wire = items.get_mut(4).unwrap_or(&mut null);
+		if let Err(err) = self.build_owned(wire, &parent, depth, &mut sink, now) {
+			discard_nodes(sink.built);
+			return Err(err);
+		}
+		self.commit_built(parent, index, sink.built, sink.hosts, now);
+		named.blobs.extend(sink.named.blobs);
+		named.media.extend(sink.named.media);
+		Ok(())
+	}
+
+	/// Validates and commits an off-lock [`PreparedAdd`] against live state.
+	fn apply_prepared_add(
+		&mut self,
+		mut add: PreparedAdd,
+		now: u64,
+		named: &mut FrameNamed,
+	) -> Result<(), String> {
+		let parent = match self.node_id(Some(&add.parent)) {
+			Ok(parent) => parent,
+			Err(err) => {
+				discard_nodes(add.built);
+				return Err(err);
+			},
+		};
+		let index = match self.insert_index(&parent, Some(&add.before)) {
+			Ok(index) => index,
+			Err(err) => {
+				discard_nodes(add.built);
+				return Err(err);
+			},
+		};
+		let base_depth = self.depth(&parent) + 1;
+		let over_nodes = self.nodes.len() + add.built.len() > MAX_NODES;
+		let over_depth = base_depth + add.max_rel_depth > MAX_DEPTH;
+		if !over_nodes && !over_depth {
+			for node in &add.built {
+				if self.nodes.contains_key(&node.id) {
+					let err = format!("duplicate id {}", node.id);
+					discard_nodes(add.built);
+					return Err(err);
+				}
+			}
+		} else {
+			let mut depths: FastHashMap<&str, usize> = FastHashMap::default();
+			depths.reserve(add.built.len());
+			for (i, node) in add.built.iter().enumerate() {
+				let rel_depth = if i == 0 {
+					0
+				} else {
+					let pid = node.parent.as_deref().expect("descendant has parent");
+					depths[pid] + 1
+				};
+				depths.insert(node.id.as_ref(), rel_depth);
+				if self.nodes.contains_key(&node.id) {
+					let err = format!("duplicate id {}", node.id);
+					discard_nodes(add.built);
+					return Err(err);
+				}
+				if self.nodes.len() + i >= MAX_NODES {
+					discard_nodes(add.built);
+					return Err(format!("surface node limit ({MAX_NODES}) reached"));
+				}
+				if base_depth + rel_depth > MAX_DEPTH {
+					let err = format!("{} exceeds the depth limit ({MAX_DEPTH})", node.id);
+					discard_nodes(add.built);
+					return Err(err);
+				}
+			}
+		}
+		add.built[0].parent = Some(Arc::clone(&parent));
+		self.commit_built(parent, index, add.built, add.hosts, now);
+		named.blobs.extend(add.named.blobs);
+		named.media.extend(add.named.media);
+		Ok(())
+	}
+
+	/// Replays live validation checks before reporting an off-lock build
+	/// error, preserving exact reference error order.
+	fn apply_prebuild_error(&self, bad: PrebuildError) -> Result<(), String> {
+		let parent = self.node_id(Some(&bad.parent))?;
+		let _ = self.insert_index(&parent, Some(&bad.before))?;
+		let base_depth = self.depth(&parent) + 1;
+		for (i, (id, rel)) in bad.checked.iter().enumerate() {
+			if self.nodes.contains_key(id) {
+				return Err(format!("duplicate id {id}"));
+			}
+			if self.nodes.len() + i >= MAX_NODES {
+				return Err(format!("surface node limit ({MAX_NODES}) reached"));
+			}
+			if base_depth + usize::from(*rel) > MAX_DEPTH {
+				return Err(format!("{id} exceeds the depth limit ({MAX_DEPTH})"));
+			}
+		}
+		if let Some((id, rel)) = bad.at_id {
+			if self.nodes.contains_key(&id) {
+				return Err(format!("duplicate id {id}"));
+			}
+			if self.nodes.len() + bad.checked.len() >= MAX_NODES {
+				return Err(format!("surface node limit ({MAX_NODES}) reached"));
+			}
+			if base_depth + usize::from(rel) > MAX_DEPTH {
+				return Err(format!("{id} exceeds the depth limit ({MAX_DEPTH})"));
+			}
+		}
+		Err(bad.msg)
+	}
+
+	/// Registers a validated subtree `built` under `parent` at `index`.
+	fn commit_built(
+		&mut self,
+		parent: Arc<str>,
+		index: usize,
+		built: Vec<Node>,
+		hosts: Vec<Arc<str>>,
+		now: u64,
+	) {
 		let top = Arc::clone(&built[0].id);
-		let hosts: Vec<Arc<str>> = built
-			.iter()
-			.filter(|node| node.props.keys().any(|key| derives_cards(node.kind, key)))
-			.map(|node| Arc::clone(&node.id))
-			.collect();
+		let top_counts = built[0].counts;
 		self
 			.nodes
 			.get_mut(&parent)
 			.expect("looked up")
 			.children
-			.insert(index, Arc::clone(&top));
+			.insert(index, top);
 		let stamp = self.next_stamp();
+		self.nodes.reserve(built.len());
 		for mut node in built {
 			node.born = stamp;
 			node.version = stamp;
 			node.subtree = stamp;
+			node.received = now;
+			node.arrived = now;
+			if !node.nested.is_empty() {
+				for (_, t) in &mut node.nested {
+					*t = now;
+				}
+			}
 			self.weight += node.weight;
 			if node.blocking_overlay() {
 				self.overlays.insert(Arc::clone(&node.id));
@@ -1560,17 +2204,22 @@ impl Document {
 				self.models.insert(Arc::clone(&node.id));
 			}
 			if node.kind == Kind::Agent {
-				self.agents = stamp;
 				self.agent_ids.insert(Arc::clone(&node.id));
 			}
 			self.nodes.insert(Arc::clone(&node.id), node);
 		}
+		if top_counts.agents > 0 {
+			self.agents = stamp;
+		}
+		if top_counts.omp_tools > 0 {
+			self.tools = stamp;
+		}
+		self.add_counts_ancestors(&parent, top_counts);
 		for host in &hosts {
 			self.sync_card(host, stamp, now);
 		}
 		self.unsettle(&parent);
 		self.touch(&parent);
-		Ok(())
 	}
 
 	/// `["move", id, parent, before]`.
@@ -1614,9 +2263,13 @@ impl Document {
 				node = node.as_ref()
 			));
 		}
-		let agents = self.holds_agent(&node);
+		let moved_counts = self.nodes[&node].counts;
 		let old = self.nodes[&node].parent.clone().expect("not the root");
 		self.detach(&node, &old);
+		if old != target {
+			self.sub_counts_ancestors(&old, moved_counts);
+			self.add_counts_ancestors(&target, moved_counts);
+		}
 		let index = self.insert_index(&target, before).expect("validated above");
 		self
 			.nodes
@@ -1630,21 +2283,23 @@ impl Document {
 		self.touch(&old);
 		self.touch(&target);
 		self.touch(&node);
-		if agents {
+		if moved_counts.agents > 0 {
 			self.agents = self.stamp;
+		}
+		if moved_counts.omp_tools > 0 {
+			self.tools = self.stamp;
 		}
 		Ok(())
 	}
 
-	/// Validates the wire subtree `wire` and appends its nodes (parents
-	/// first) to `out`; nothing is registered.
+	/// Validates borrowed wire subtree `wire` and appends its nodes (parents
+	/// first) to `sink.built`; nothing is registered.
 	fn build(
 		&self,
 		wire: &Value,
 		parent: &Arc<str>,
 		depth: usize,
-		seen: &mut std::collections::HashSet<Arc<str>>,
-		out: &mut Vec<Node>,
+		sink: &mut BuildSink,
 		now: u64,
 	) -> Result<(), String> {
 		let object = wire.as_object();
@@ -1656,17 +2311,17 @@ impl Document {
 		let Some(kind) = field("k").and_then(Value::as_str).and_then(Kind::parse) else {
 			return Err(format!("unknown kind {kind}", kind = js_str(field("k"))));
 		};
-		if self.nodes.contains_key(id) || seen.contains(id) {
+		if self.nodes.contains_key(id) || sink.seen.contains(id) {
 			return Err(format!("duplicate id {id}"));
 		}
-		if self.nodes.len() + out.len() >= MAX_NODES {
+		if self.nodes.len() + sink.built.len() >= MAX_NODES {
 			return Err(format!("surface node limit ({MAX_NODES}) reached"));
 		}
 		if depth > MAX_DEPTH {
 			return Err(format!("{id} exceeds the depth limit ({MAX_DEPTH})"));
 		}
 		let id: Arc<str> = Arc::from(id);
-		seen.insert(Arc::clone(&id));
+		sink.seen.insert(Arc::clone(&id));
 		let mut props = Map::new();
 		if let Some(Value::Object(p)) = field("p") {
 			for (key, value) in p {
@@ -1675,46 +2330,84 @@ impl Document {
 				}
 			}
 		}
-		let nested = props
-			.iter()
-			.filter(|(_, v)| v.get("age").is_some_and(Value::is_number))
-			.map(|(k, _)| (k.clone(), now))
-			.collect();
-		let slot = out.len();
-		let node = out.push_mut(Node {
-			id: Arc::clone(&id),
-			kind,
-			chat: part::ChatProps::from_props(&props),
-			props,
-			children: Vec::new(),
-			parent: Some(Arc::clone(parent)),
-			born: 0,
-			version: 0,
-			subtree: 0,
-			settled: false,
-			received: now,
-			arrived: now,
-			nested,
-			weight: 0,
-			card: None,
-			parts: Vec::new(),
-			shadow: false,
-		});
-		node.weight = weight_of(node);
+		let slot = push_built_node(Arc::clone(&id), kind, props, Some(Arc::clone(parent)), now, sink);
+		let mut counts = sink.built[slot].own_counts();
 		match field("c") {
 			None | Some(Value::Null | Value::Bool(false)) => {},
 			Some(Value::Array(children)) => {
+				sink.built[slot].children.reserve(children.len());
 				for child in children {
-					let child_slot = out.len();
-					self.build(child, &id, depth + 1, seen, out, now)?;
-					let child_id = Arc::clone(&out[child_slot].id);
-					out[slot].children.push(child_id);
+					let child_slot = sink.built.len();
+					self.build(child, &id, depth + 1, sink, now)?;
+					let child_id = Arc::clone(&sink.built[child_slot].id);
+					counts.add_assign(sink.built[child_slot].counts);
+					sink.built[slot].children.push(child_id);
 				}
 			},
 			Some(Value::String(s)) if s.is_empty() => {},
 			Some(Value::Number(n)) if n.as_f64() == Some(0.0) => {},
 			Some(_) => return Err("node without id".to_owned()),
 		}
+		sink.built[slot].counts = counts;
+		Ok(())
+	}
+
+	/// Validates owned wire subtree `wire`, moving prop maps out of `wire`,
+	/// and appends its nodes (parents first) to `sink.built`; nothing is
+	/// registered.
+	fn build_owned(
+		&self,
+		wire: &mut Value,
+		parent: &Arc<str>,
+		depth: usize,
+		sink: &mut BuildSink,
+		now: u64,
+	) -> Result<(), String> {
+		let Some(object) = wire.as_object_mut() else {
+			return Err("node without id".to_owned());
+		};
+		let id = match object.get("id") {
+			Some(Value::String(id)) if !id.is_empty() => id.as_str(),
+			_ => return Err("node without id".to_owned()),
+		};
+		let Some(kind) = object
+			.get("k")
+			.and_then(Value::as_str)
+			.and_then(Kind::parse)
+		else {
+			return Err(format!("unknown kind {kind}", kind = js_str(object.get("k"))));
+		};
+		if self.nodes.contains_key(id) || sink.seen.contains(id) {
+			return Err(format!("duplicate id {id}"));
+		}
+		if self.nodes.len() + sink.built.len() >= MAX_NODES {
+			return Err(format!("surface node limit ({MAX_NODES}) reached"));
+		}
+		if depth > MAX_DEPTH {
+			return Err(format!("{id} exceeds the depth limit ({MAX_DEPTH})"));
+		}
+		let id: Arc<str> = Arc::from(id);
+		sink.seen.insert(Arc::clone(&id));
+		let props = take_wire_props(object);
+		let slot = push_built_node(Arc::clone(&id), kind, props, Some(Arc::clone(parent)), now, sink);
+		let mut counts = sink.built[slot].own_counts();
+		match object.get_mut("c") {
+			None | Some(Value::Null | Value::Bool(false)) => {},
+			Some(Value::Array(children)) => {
+				sink.built[slot].children.reserve(children.len());
+				for child in children {
+					let child_slot = sink.built.len();
+					self.build_owned(child, &id, depth + 1, sink, now)?;
+					let child_id = Arc::clone(&sink.built[child_slot].id);
+					counts.add_assign(sink.built[child_slot].counts);
+					sink.built[slot].children.push(child_id);
+				}
+			},
+			Some(Value::String(s)) if s.is_empty() => {},
+			Some(Value::Number(n)) if n.as_f64() == Some(0.0) => {},
+			Some(_) => return Err("node without id".to_owned()),
+		}
+		sink.built[slot].counts = counts;
 		Ok(())
 	}
 
@@ -1724,7 +2417,7 @@ impl Document {
 	/// children) is kept with its stamps and clocks; the others get `stamp`,
 	/// as does every node above a change.
 	fn sync_card(&mut self, host: &Arc<str>, stamp: u64, now: u64) {
-		let mut old = HashMap::new();
+		let mut old = FastHashMap::default();
 		let node = self.nodes.get_mut(host).expect("looked up");
 		let (card, parts) = (node.card.take(), std::mem::take(&mut node.parts));
 		for root in card.iter().chain(parts.iter().map(|(_, root)| root)) {
@@ -1751,7 +2444,8 @@ impl Document {
 		// Children follow their parent in `built` (each tree after the one
 		// before): backwards, every child is stamped before its parent looks
 		// at it.
-		let mut stamped: HashMap<Arc<str>, u64> = HashMap::with_capacity(built.len());
+		let mut stamped: FastHashMap<Arc<str>, (u64, SubtreeCounts)> = FastHashMap::default();
+		stamped.reserve(built.len());
 		for node in built.iter_mut().rev() {
 			let kept = old.get(&node.id).is_some_and(|o: &Node| {
 				o.kind == node.kind && o.props == node.props && o.children == node.children
@@ -1761,11 +2455,26 @@ impl Document {
 			} else {
 				node.born = stamp;
 				node.version = stamp;
+				let mut counts = node.own_counts();
+				for child in &node.children {
+					if let Some(&(_, child_counts)) = stamped.get(child) {
+						counts.add_assign(child_counts);
+					}
+				}
+				node.counts = counts;
 			}
-			if !kept || node.children.iter().any(|c| stamped.get(c) == Some(&stamp)) {
+			if !kept
+				|| node
+					.children
+					.iter()
+					.any(|c| stamped.get(c).is_some_and(|&(s, _)| s == stamp))
+			{
 				node.subtree = stamp;
 			}
-			stamped.insert(Arc::clone(&node.id), node.subtree);
+			stamped.insert(Arc::clone(&node.id), (node.subtree, node.counts));
+		}
+		if old.len() > 64 {
+			discard_nodes(old.into_values().collect());
 		}
 		for node in built {
 			self.weight += node.weight;
@@ -1777,7 +2486,7 @@ impl Document {
 	}
 
 	/// Takes card node `id` and its subtree out of the index into `out`.
-	fn take_card(&mut self, id: &str, out: &mut HashMap<Arc<str>, Node>) {
+	fn take_card(&mut self, id: &str, out: &mut FastHashMap<Arc<str>, Node>) {
 		let Some((key, node)) = self.cards.remove_entry(id) else {
 			return;
 		};
@@ -1861,17 +2570,46 @@ impl Document {
 			.unwrap_or(0)
 	}
 
-	/// Whether `id` or a node below it is an `agent`.
-	fn holds_agent(&self, id: &str) -> bool {
-		let mut stack = vec![id];
-		while let Some(id) = stack.pop() {
-			let node = &self.nodes[id];
-			if node.kind == Kind::Agent {
-				return true;
-			}
-			stack.extend(node.children.iter().map(|c| &**c));
+	/// Adds `delta` to the subtree counts of `start` and all its ancestors.
+	fn add_counts_ancestors(&mut self, start: &str, delta: SubtreeCounts) {
+		if delta.is_zero() {
+			return;
 		}
-		false
+		let mut at = self.nodes.get_key_value(start).map(|(k, _)| Arc::clone(k));
+		while let Some(current) = at.take() {
+			let node = self.nodes.get_mut(&current).expect("an indexed ancestor");
+			node.counts.add_assign(delta);
+			at.clone_from(&node.parent);
+		}
+	}
+
+	/// Subtracts `delta` from the subtree counts of `start` and all its
+	/// ancestors.
+	fn sub_counts_ancestors(&mut self, start: &str, delta: SubtreeCounts) {
+		if delta.is_zero() {
+			return;
+		}
+		let mut at = self.nodes.get_key_value(start).map(|(k, _)| Arc::clone(k));
+		while let Some(current) = at.take() {
+			let node = self.nodes.get_mut(&current).expect("an indexed ancestor");
+			node.counts.sub_assign(delta);
+			at.clone_from(&node.parent);
+		}
+	}
+
+	/// Applies a single node's `own_counts` change (`before` → `after`) to
+	/// `id` and every ancestor.
+	fn adjust_counts(&mut self, id: &str, before: SubtreeCounts, after: SubtreeCounts) {
+		if before == after {
+			return;
+		}
+		let mut at = self.nodes.get_key_value(id).map(|(k, _)| Arc::clone(k));
+		while let Some(current) = at.take() {
+			let node = self.nodes.get_mut(&current).expect("an indexed ancestor");
+			node.counts.sub_assign(before);
+			node.counts.add_assign(after);
+			at.clone_from(&node.parent);
+		}
 	}
 
 	/// Takes `id` out of `parent`'s child list.
@@ -1884,37 +2622,93 @@ impl Document {
 	}
 
 	/// Drops `id` and its subtree from the index (settle hints and focus
-	/// with them).
+	/// with them). Large subtrees are dropped on the background pool so
+	/// freeing thousands of `Node`s never holds the screen lock.
 	fn unregister(&mut self, id: &str) {
-		let Some(node) = self.nodes.remove(id) else {
+		let Some(root_node) = self.nodes.remove(id) else {
 			return;
 		};
+		let counts = root_node.counts;
+		if let Some(parent) = root_node.parent.as_deref() {
+			self.sub_counts_ancestors(parent, counts);
+		}
+		if counts.agents > 0 || counts.omp_tools > 0 {
+			let stamp = self.next_stamp();
+			if counts.agents > 0 {
+				self.agents = stamp;
+			}
+			if counts.omp_tools > 0 {
+				self.tools = stamp;
+			}
+		}
+		if root_node.children.is_empty() && root_node.card.is_none() && root_node.parts.is_empty() {
+			self.unregister_bookkeeping(&root_node);
+			return;
+		}
+		let mut trash = Vec::with_capacity(root_node.children.len() + 1);
+		trash.push(root_node);
+		let mut cursor = 0;
+		while cursor < trash.len() {
+			if trash[cursor].shadow {
+				cursor += 1;
+				continue;
+			}
+			self.unregister_bookkeeping(&trash[cursor]);
+			if trash[cursor].card.is_some() || !trash[cursor].parts.is_empty() {
+				let card = trash[cursor].card.take();
+				let parts = std::mem::take(&mut trash[cursor].parts);
+				for root in card.iter().chain(parts.iter().map(|(_, root)| root)) {
+					self.drop_card_into(root, &mut trash);
+				}
+			}
+			let children = std::mem::take(&mut trash[cursor].children);
+			for child in children {
+				if let Some(child_node) = self.nodes.remove(&child) {
+					trash.push(child_node);
+				}
+			}
+			cursor += 1;
+		}
+		discard_nodes(trash);
+	}
+
+	/// Updates document bookkeeping for one removed program node.
+	fn unregister_bookkeeping(&mut self, node: &Node) {
 		self.weight -= node.weight;
 		if !self.overlays.is_empty() && node.blocking_overlay() {
-			self.overlays.remove(id);
+			self.overlays.remove(&node.id);
 		}
 		if !self.models.is_empty() {
-			self.models.remove(id);
+			self.models.remove(&node.id);
 		}
 		if node.settled {
 			self.settled -= 1;
 		}
 		if node.kind == Kind::Agent {
-			self.agents = self.next_stamp();
-			self.agent_ids.remove(id);
+			self.agent_ids.remove(&node.id);
 		}
-		if self.focus.as_deref() == Some(id) {
+		if self.focus.as_deref() == Some(&*node.id) {
 			self.focus = None;
 		}
-		for root in node
-			.card
-			.iter()
-			.chain(node.parts.iter().map(|(_, root)| root))
-		{
-			self.take_card(root, &mut HashMap::new());
-		}
-		for child in &node.children {
-			self.unregister(child);
+	}
+
+	/// Removes card subtree `root` from `self.cards`, subtracting its weight
+	/// and pushing the removed shadow nodes onto `trash` for deferred drop.
+	fn drop_card_into(&mut self, root: &str, trash: &mut Vec<Node>) {
+		let Some(node) = self.cards.remove(root) else {
+			return;
+		};
+		let mut cursor = trash.len();
+		trash.push(node);
+		while cursor < trash.len() {
+			self.weight -= trash[cursor].weight;
+			let children = std::mem::take(&mut trash[cursor].children);
+			for child in children {
+				if let Some(child_node) = self.cards.remove(&child) {
+					trash.push(child_node);
+				}
+			}
+			cursor += 1;
 		}
 	}
 
@@ -1935,7 +2729,7 @@ impl Document {
 	}
 
 	/// Stamps `id`'s version and the subtree stamp of it and its ancestors,
-	/// and the agents stamp when one of them is an `agent`.
+	/// and the agents/tools stamps when one of them is an `agent` or omp tool.
 	fn touch(&mut self, id: &str) {
 		let stamp = self.next_stamp();
 		self.version = stamp;
@@ -1945,15 +2739,20 @@ impl Document {
 		node.version = stamp;
 		node.subtree = stamp;
 		let mut agent = node.kind == Kind::Agent;
+		let mut tool = node.chat.is_omp_tool();
 		let mut at = node.parent.clone();
 		while let Some(current) = at.take() {
 			let node = self.nodes.get_mut(&current).expect("an indexed ancestor");
 			node.subtree = stamp;
 			agent |= node.kind == Kind::Agent;
+			tool |= node.chat.is_omp_tool();
 			at.clone_from(&node.parent);
 		}
 		if agent {
 			self.agents = stamp;
+		}
+		if tool {
+			self.tools = stamp;
 		}
 	}
 
@@ -2166,11 +2965,14 @@ fn card_nodes(
 		.filter(|(_, v)| v.get("age").is_some_and(Value::is_number))
 		.map(|(k, _)| (k.clone(), now))
 		.collect();
+	let flags = prop_flags(&props);
 	let slot = out.len();
 	let node = out.push_mut(Node {
 		id: Arc::clone(&id),
 		kind,
 		chat: part::ChatProps::from_props(&props),
+		flags,
+		counts: SubtreeCounts::default(),
 		props,
 		children: Vec::new(),
 		parent: Some(Arc::clone(parent)),
@@ -2210,6 +3012,231 @@ fn write_str(out: &mut Vec<u8>, s: &str) {
 	serde_json::to_writer(out, s).expect("strings serialize into memory");
 }
 
+/// Drops removed nodes, offloading large batches onto the background thread
+/// pool so `mi_free` never stalls the screen lock or the parser thread.
+pub(crate) fn discard_nodes(nodes: Vec<Node>) {
+	#[cfg(native)]
+	if nodes.len() > 64 {
+		stencil_thread::pool(stencil_thread::Qos::Background).spawn(move || drop(nodes));
+		return;
+	}
+	drop(nodes);
+}
+
+/// Computes [`Node`]'s cached `FLAG_*` bitmask from its non-null props.
+fn prop_flags(props: &Map<String, Value>) -> u8 {
+	let mut flags = 0u8;
+	for (key, value) in props {
+		match key.as_str() {
+			"text" => flags |= FLAG_TEXT,
+			"lines" => flags |= FLAG_LINES,
+			"hunks" => flags |= FLAG_HUNKS,
+			"meta" => flags |= FLAG_META,
+			"hidden" if value.as_bool() == Some(true) => flags |= FLAG_HIDDEN,
+			_ => {},
+		}
+	}
+	flags
+}
+
+/// Updates one prop's bit in `flags` during a `set` op.
+fn update_flag(flags: &mut u8, key: &str, value: &Value) {
+	match key {
+		"text" => set_bit(flags, FLAG_TEXT, !value.is_null()),
+		"lines" => set_bit(flags, FLAG_LINES, !value.is_null()),
+		"hunks" => set_bit(flags, FLAG_HUNKS, !value.is_null()),
+		"meta" => set_bit(flags, FLAG_META, !value.is_null()),
+		"hidden" => set_bit(flags, FLAG_HIDDEN, value.as_bool() == Some(true)),
+		_ => {},
+	}
+}
+
+const fn set_bit(flags: &mut u8, bit: u8, on: bool) {
+	if on {
+		*flags |= bit;
+	} else {
+		*flags &= !bit;
+	}
+}
+
+/// Moves a wire node's `"p"` object out of `object`, stripping `null` entries
+/// in place without cloning keys or values.
+fn take_wire_props(object: &mut Map<String, Value>) -> Map<String, Value> {
+	match object.get_mut("p") {
+		Some(Value::Object(p)) => {
+			let mut props = std::mem::take(p);
+			props.retain(|_, v| !v.is_null());
+			props
+		},
+		_ => Map::new(),
+	}
+}
+
+/// Accumulator buffers shared across one recursive subtree build.
+#[derive(Default)]
+struct BuildSink {
+	seen:  FastHashSet<Arc<str>>,
+	built: Vec<Node>,
+	hosts: Vec<Arc<str>>,
+	named: FrameNamed,
+}
+
+/// Validation failure produced by [`prebuild_subtree`].
+struct PrebuildFail {
+	at_id: Option<(Arc<str>, u8)>,
+	msg:   String,
+}
+
+/// Constructs one [`Node`] in `sink.built`, collecting flags, nested ages,
+/// weight, card hosts and named blobs/media in a single pass over `props`.
+fn push_built_node(
+	id: Arc<str>,
+	kind: Kind,
+	props: Map<String, Value>,
+	parent: Option<Arc<str>>,
+	now: u64,
+	sink: &mut BuildSink,
+) -> usize {
+	let chat = part::ChatProps::from_props(&props);
+	let mut flags = 0u8;
+	let mut nested = Vec::new();
+	let mut props_weight = 0usize;
+	let mut is_host = false;
+	for (key, value) in &props {
+		match key.as_str() {
+			"text" => flags |= FLAG_TEXT,
+			"lines" => flags |= FLAG_LINES,
+			"hunks" => flags |= FLAG_HUNKS,
+			"meta" => flags |= FLAG_META,
+			"hidden" if value.as_bool() == Some(true) => flags |= FLAG_HIDDEN,
+			_ => {},
+		}
+		if derives_cards(kind, key) {
+			is_host = true;
+		}
+		if value.get("age").is_some_and(Value::is_number) {
+			nested.push((key.clone(), now));
+		}
+		if kind == Kind::Image
+			&& key == "blob"
+			&& let Some(blob) = value.as_str()
+		{
+			sink.named.blobs.push(blob.to_owned());
+		} else if matches!(kind, Kind::Editor | Kind::Input) && key == "decor" {
+			sink
+				.named
+				.blobs
+				.extend(super::decor_blobs(Some(value)).map(str::to_owned));
+		}
+		props_weight += key.len() + value_weight(value);
+	}
+	if kind == Kind::Media {
+		sink.named.media.push(Arc::clone(&id));
+	}
+	if is_host {
+		sink.hosts.push(Arc::clone(&id));
+	}
+	let weight = NODE_OVERHEAD + id.len() + chat.role().map_or(0, str::len) + props_weight;
+	let slot = sink.built.len();
+	sink.built.push(Node {
+		id,
+		kind,
+		chat,
+		flags,
+		counts: SubtreeCounts::default(),
+		props,
+		children: Vec::new(),
+		parent,
+		born: 0,
+		version: 0,
+		subtree: 0,
+		settled: false,
+		received: now,
+		arrived: now,
+		nested,
+		weight,
+		card: None,
+		parts: Vec::new(),
+		shadow: false,
+	});
+	slot
+}
+
+/// Off-lock recursive subtree builder used by [`Document::prepare_ops`].
+fn prebuild_subtree(
+	wire: &mut Value,
+	parent: Option<Arc<str>>,
+	rel_depth: usize,
+	sink: &mut BuildSink,
+	depths: &mut Vec<u8>,
+	max_rel_depth: &mut usize,
+) -> Result<(), PrebuildFail> {
+	let Some(object) = wire.as_object_mut() else {
+		return Err(PrebuildFail { at_id: None, msg: "node without id".to_owned() });
+	};
+	let id = match object.get("id") {
+		Some(Value::String(id)) if !id.is_empty() => id.as_str(),
+		_ => return Err(PrebuildFail { at_id: None, msg: "node without id".to_owned() }),
+	};
+	let Some(kind) = object
+		.get("k")
+		.and_then(Value::as_str)
+		.and_then(Kind::parse)
+	else {
+		return Err(PrebuildFail {
+			at_id: None,
+			msg:   format!("unknown kind {kind}", kind = js_str(object.get("k"))),
+		});
+	};
+	if sink.seen.contains(id) {
+		return Err(PrebuildFail { at_id: None, msg: format!("duplicate id {id}") });
+	}
+	let rel_u8 = u8::try_from(rel_depth).unwrap_or(u8::MAX);
+	if sink.built.len() >= MAX_NODES {
+		return Err(PrebuildFail {
+			at_id: Some((Arc::from(id), rel_u8)),
+			msg:   format!("surface node limit ({MAX_NODES}) reached"),
+		});
+	}
+	if rel_depth > MAX_DEPTH {
+		return Err(PrebuildFail {
+			at_id: Some((Arc::from(id), rel_u8)),
+			msg:   format!("{id} exceeds the depth limit ({MAX_DEPTH})"),
+		});
+	}
+	*max_rel_depth = (*max_rel_depth).max(rel_depth);
+	let id: Arc<str> = Arc::from(id);
+	sink.seen.insert(Arc::clone(&id));
+	let props = take_wire_props(object);
+	let slot = push_built_node(Arc::clone(&id), kind, props, parent, 0, sink);
+	depths.push(rel_u8);
+	let mut counts = sink.built[slot].own_counts();
+	match object.get_mut("c") {
+		None | Some(Value::Null | Value::Bool(false)) => {},
+		Some(Value::Array(children)) => {
+			sink.built[slot].children.reserve(children.len());
+			for child in children {
+				let child_slot = sink.built.len();
+				prebuild_subtree(
+					child,
+					Some(Arc::clone(&id)),
+					rel_depth + 1,
+					sink,
+					depths,
+					max_rel_depth,
+				)?;
+				let child_id = Arc::clone(&sink.built[child_slot].id);
+				counts.add_assign(sink.built[child_slot].counts);
+				sink.built[slot].children.push(child_id);
+			}
+		},
+		Some(Value::String(s)) if s.is_empty() => {},
+		Some(Value::Number(n)) if n.as_f64() == Some(0.0) => {},
+		Some(_) => return Err(PrebuildFail { at_id: None, msg: "node without id".to_owned() }),
+	}
+	sink.built[slot].counts = counts;
+	Ok(())
+}
 /// The retention weight of a node's own state.
 fn weight_of(node: &Node) -> usize {
 	NODE_OVERHEAD

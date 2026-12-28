@@ -8,6 +8,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+stencil-fonts-geist.workspace = true
 stencil-kit.workspace = true
 stencil-ui.workspace = true
 

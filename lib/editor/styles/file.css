@@ -528,6 +528,107 @@
 		transition: transform 0.14s var(--ease);
 	}
 
+	/* ---------- Markdown contents */
+	:scope.ed[data-kind='markdown'] {
+		container: ed-markdown / inline-size;
+	}
+	.ed-contents-toggle {
+		width: 26px;
+		height: 26px;
+		border-radius: var(--ctl-r-sm);
+		color: var(--t3);
+		&[aria-expanded='true'] {
+			background: var(--fill-3);
+			color: var(--t1);
+		}
+		&[hidden] {
+			display: none;
+		}
+		.ico {
+			width: 14px;
+			height: 14px;
+		}
+	}
+	.ed-contents {
+		order: 1;
+		flex: none;
+		display: flex;
+		flex-direction: column;
+		width: 216px;
+		min-height: 0;
+		overflow: hidden;
+		background: var(--bg-3);
+		border-inline-start: 1px solid var(--l1);
+		font: 13px var(--sans);
+		color: var(--t2);
+	}
+	.ed-contents-title {
+		flex: none;
+		padding: 10px 12px;
+		color: var(--t2);
+		font-weight: 550;
+		text-box: trim-both cap alphabetic;
+	}
+	.ed-contents-list {
+		flex: 1;
+		min-height: 0;
+		overflow: auto;
+		scrollbar-width: thin;
+		padding: 0 4px 4px;
+		outline: none;
+		.ed-contents.empty & {
+			flex: none;
+			padding: 0;
+		}
+	}
+	.ed-contents-row {
+		display: flex;
+		align-items: center;
+		min-width: 0;
+		border-radius: var(--ctl-r-sm);
+		user-select: none;
+		cursor: pointer;
+		&:hover {
+			background: var(--fill-2);
+			color: var(--t1);
+		}
+		&.cur {
+			background: var(--row-cur);
+			color: var(--t1);
+		}
+		.ed-contents-list:focus-visible &.key {
+			outline: 1px solid var(--t3);
+			outline-offset: -1px;
+		}
+	}
+	.ed-contents-label {
+		min-width: 0;
+		padding-inline-end: 8px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		text-box: trim-both cap alphabetic;
+	}
+	.ed-contents-empty {
+		padding: 8px 12px 12px;
+		color: var(--t3);
+	}
+	@container ed-markdown (width < 560px) {
+		.ed-body.contents-open {
+			flex-direction: column;
+		}
+		.ed-contents {
+			order: -1;
+			width: auto;
+			height: min(32%, 160px);
+			border-inline-start: 0;
+			border-bottom: 1px solid var(--l1);
+			&.empty {
+				height: auto;
+			}
+		}
+	}
+
 	/* ---------- body and cards */
 	.ed-body {
 		position: relative;

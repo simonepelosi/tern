@@ -20,7 +20,7 @@ use stencil_ui::{
 use tern_surface::{
 	Attachment, AttachmentKind, Chat, ChatWidth, Checkout, CommitCard, EditOp, EditSent, Edited,
 	Env, Intro, OMP_RICHTEXT_FLAVOR, Output, Place, Ran, RunId, Shell, Tags,
-	kinds::editing::EXPECT_MS,
+	kinds::editing::{EXPECT_MS, HOLD_MS},
 	view::{DESIGN_FONT, TAB_WIDTH, View},
 };
 
@@ -54,6 +54,72 @@ fn phone_select_text_closes_on_the_first_outside_touch() {
 	assert!(all(&pane, ".sf-hold").is_empty());
 	pane.lift(outside);
 	assert!(pane.events().is_empty());
+}
+
+/// One document drawn by a wide and a narrow viewer: each wraps a row of `ch`
+/// bases by its own width and cell size.
+#[test]
+fn ch_basis_wraps_by_each_viewers_width() {
+	let row = json!({"id": "row", "k": "row", "p": {"wrap": true, "gap": "sm"}, "c": [
+		{"id": "a", "k": "col", "p": {"basis": "60ch", "grow": 1}, "c": [
+			{"id": "at", "k": "text", "p": {"text": "before ".repeat(40)}},
+		]},
+		{"id": "b", "k": "col", "p": {"basis": "60ch", "grow": 1}, "c": [
+			{"id": "bt", "k": "text", "p": {"text": "after"}},
+		]},
+	]});
+	let mut computer = Pane::new();
+	computer.app.ui.set_viewport(1440.0, 900.0, 1.0);
+	let mut phone = Pane::new();
+	phone.app.ui.set_viewport(390.0, 844.0, 1.0);
+	phone.cell = Size::new(7.0, 16.0);
+	for pane in [&mut computer, &mut phone] {
+		pane.main(std::slice::from_ref(&row));
+	}
+	let rects =
+		|pane: &mut Pane| ["row", "a", "b"].map(|id| pane.app.ui.rect(pane.el(id).unwrap()).raw());
+
+	let [row, a, b] = rects(&mut computer);
+	assert!(b.x >= a.x + a.w, "side by side: {a:?} {b:?}");
+	assert!((a.w - b.w).abs() < 1.0 && a.w >= 60.0 * 7.2, "equal columns: {a:?} {b:?}");
+	assert!((b.x + b.w - row.x - row.w).abs() < 1.0, "the line is filled: {b:?} in {row:?}");
+
+	let [row, a, b] = rects(&mut phone);
+	assert!(b.y >= a.y + a.h, "stacked: {a:?} {b:?}");
+	assert!(row.w < 60.0 * 7.0, "narrower than one basis: {row:?}");
+	for item in [a, b] {
+		assert!((item.w - row.w).abs() < 1.0, "as wide as there is room: {item:?} in {row:?}");
+	}
+
+	// The same viewer made wide unstacks without another frame from the program.
+	phone.app.ui.set_viewport(1440.0, 900.0, 1.0);
+	phone.sync();
+	let [_, a, b] = rects(&mut phone);
+	assert!(b.x >= a.x + a.w, "side by side again: {a:?} {b:?}");
+}
+
+#[test]
+fn basis_takes_extents_and_ignores_the_rest() {
+	let mut pane = Pane::new();
+	let bases = [json!("20ch"), json!(0.5), json!("-20ch"), json!("20px"), json!(-0.5), Value::Null];
+	let rows: Vec<Value> = bases
+		.iter()
+		.enumerate()
+		.map(|(i, basis)| {
+			json!({"id": format!("r{i}"), "k": "row", "c": [
+				{"id": format!("n{i}"), "k": "text", "p": {"text": "x", "basis": basis}},
+			]})
+		})
+		.collect();
+	pane.main(&rows);
+	let cell = pane.cell.w;
+	let mut width = |id: String| pane.app.ui.rect(pane.el(&id).unwrap()).raw().w;
+	assert!((width("n0".into()) - 20.0 * cell).abs() < 1.0);
+	assert!((width("n1".into()) - width("r1".into()) / 2.0).abs() < 1.0);
+	let own = width("n5".into());
+	for (i, basis) in bases.iter().enumerate().take(5).skip(2) {
+		assert_eq!(width(format!("n{i}")), own, "{basis} is ignored");
+	}
 }
 
 #[test]
@@ -1207,6 +1273,38 @@ fn clicking_inline_code_copies_it_but_a_drag_over_it_only_selects() {
 
 	pane.click_with(code, Modifiers { shift: true, ..Modifiers::default() });
 	assert!(copies(&mut pane).is_empty(), "a modified click is not a copy");
+}
+
+#[test]
+fn clicking_a_url_as_inline_code_opens_it_instead_of_copying() {
+	let click = |code: &str, mods: Modifiers| {
+		let mut pane = Pane::new();
+		pane.plain = true;
+		pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "m", "k": "md", "p": {"text": format!("Test `{code}` now.")}},
+		]}]]));
+		pane.sync();
+		pane.view.take();
+		let el = all(&pane, ".md code")[0];
+		pane.click_with(el, mods);
+		pane.sync();
+		pane.view.take()
+	};
+	let plain = Modifiers::default();
+	let alt = Modifiers { alt: true, ..plain };
+	let primary = Modifiers { primary: true, ..plain };
+	let page = "http://localhost:4301/tern#sandbox";
+	for mods in [plain, alt, primary] {
+		assert_eq!(click(page, mods), [Output::Open { target: page.into(), mods }]);
+	}
+	assert_eq!(click("localhost:4301/tern", plain), [Output::Open {
+		target: "http://localhost:4301/tern".into(),
+		mods:   plain,
+	}]);
+	// A command or a pattern around a URL is code to copy.
+	for code in ["curl http://localhost:4301", "http://<host>/tern", "https://"] {
+		assert_eq!(click(code, plain), [Output::Copy { text: code.into(), node: None }]);
+	}
 }
 
 #[test]
@@ -3586,10 +3684,9 @@ fn annotate_hands_the_host_the_picture_or_the_program_the_act() {
 
 #[test]
 fn raster_errors_become_truthful_placeholders_without_uploads() {
-	for (blob, wire) in [
-		image_blob(b"\x89PNG\r\n\x1a\nnot a valid PNG", "image/png"),
-		image_png(tern_surface::kinds::media::MAX_SIDE + 1, 1),
-	] {
+	for (blob, wire) in
+		[image_blob(b"\x89PNG\r\n\x1a\nnot a valid PNG", "image/png"), image_png(16_385, 1)]
+	{
 		let mut pane = Pane::new();
 		pane.screen.feed(&wire);
 		pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
@@ -4138,6 +4235,59 @@ fn a_paced_fill_ends_while_the_timeline_stands_still() {
 		}
 	}
 	panic!("the fill never ends while `now` stands at {}", pane.now);
+}
+
+#[test]
+fn replacing_user_cards_with_folded_calls_does_not_show_the_old_messages() {
+	for (ids, separate) in [(["u1", "u2"], false), (["t1", "t2"], false), (["u1", "u2"], true)] {
+		let mut pane = Pane::new();
+		pane.work = true;
+		pane.app.ui.set_reduced_motion(true);
+		pane.main(&[
+			json!({"id": "u1", "k": "card", "p": {"role": "omp.user"}, "c": [
+				{"id": "u1.body", "k": "md", "p": {"text": "Earlier message one"}}
+			]}),
+			json!({"id": "u2", "k": "card", "p": {"role": "omp.user"}, "c": [
+				{"id": "u2.body", "k": "md", "p": {"text": "Earlier message two"}}
+			]}),
+			answer("answer"),
+		]);
+		pane.pass(500.0);
+		let old = [pane.el("u1").unwrap(), pane.el("u2").unwrap()];
+		assert!(old.iter().all(|&el| pane.app.ui.node(el).layout().has_box));
+
+		let mut ops = vec![json!(["del", "u1"]), json!(["del", "u2"])];
+		if separate {
+			pane.frame(json!(std::mem::take(&mut ops)));
+			pane.sync();
+		}
+		ops.extend([
+			json!(["add", ids[0], "main", "answer", ran(ids[0], "First step", "done")]),
+			json!(["add", ids[1], "main", "answer", ran(ids[1], "Second step", "done")]),
+		]);
+		pane.frame(json!(ops));
+		pane.sync();
+
+		let ui = &pane.app.ui;
+		assert!(
+			!old
+				.iter()
+				.any(|&el| ui.contains(el) && ui.node(el).layout().has_box),
+			"deleted user cards must not be visible (ids: {ids:?}, separate frame: {separate})"
+		);
+		assert_eq!(work_lines(&pane), ["First step", "Second step"]);
+		for (id, step) in ids.into_iter().zip(["First step", "Second step"]) {
+			let output = format!("{id}.output");
+			assert!(
+				pane
+					.el(&output)
+					.is_none_or(|el| !pane.app.ui.node(el).layout().has_box)
+			);
+			pane.click(work_line(&pane, step));
+			pane.sync();
+			assert!(pane.app.ui.node(pane.el(&output).unwrap()).layout().has_box);
+		}
+	}
 }
 
 #[test]
@@ -7012,9 +7162,9 @@ fn native_edits_fit_the_text_the_program_will_hold() {
 			json!({"ev": "edit", "sf": "s1", "id": "ed", "from": 5, "to": 5, "text": "", "cursor": 5, "len": 11})
 		)
 	);
-	// A key whose effect is unknown: the program's own text stands.
+	// Return sends the text: the program's own stands.
 	pane.view.sent(&mut pane.app.ui, EditSent::Text("!"));
-	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.view.sent(&mut pane.app.ui, EditSent::Submit);
 	let host = pane.view.host_text(&mut pane.app.ui, false);
 	assert_eq!(host, None, "not shown to the host");
 	let host = pane
@@ -7049,8 +7199,9 @@ fn typing_drawn(pane: &Pane) -> String {
 /// stays however long the program draws nothing (still starting, or busy),
 /// with the program's ghost going on after it while the ghost leads with
 /// it, and goes when a frame shows it, or once the program drew on without
-/// showing it for the wait. A key of unknown effect (Return) leaves the
-/// program's own text.
+/// showing it for the wait. A key of unknown effect (an arrow, a paste)
+/// leaves it drawn until the program answers, for a shorter wait; Return
+/// leaves the program's own text.
 #[test]
 fn typing_draws_at_the_caret_until_the_program_shows_it() {
 	let mut pane = Pane::new();
@@ -7088,10 +7239,34 @@ fn typing_draws_at_the_caret_until_the_program_shows_it() {
 	assert_eq!(typing_drawn(&pane), "hey{!}|");
 	wait(&mut pane, 2.0);
 	assert_eq!(typing_drawn(&pane), "hey|");
+	// An arrow after typing: the typing stays until the program answers, and
+	// what is typed after it waits for the program to place it.
+	pane.view.sent(&mut pane.app.ui, EditSent::Text("?"));
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.view.sent(&mut pane.app.ui, EditSent::Text("x"));
+	assert_eq!(typing_drawn(&pane), "hey{?}|");
+	pane.frame(json!([["set", "ed", {"text": "hey?", "cursor": 4}]]));
+	pane.sync();
+	assert_eq!(typing_drawn(&pane), "hey?|");
+	pane.frame(json!([["set", "ed", {"text": "heyx?", "cursor": 4}]]));
+	pane.sync();
+	assert_eq!(typing_drawn(&pane), "heyx|?");
+	// Read in one go, a word typed and deleted leaves the text as it was:
+	// the program draws on without a new one, and the short wait ends it.
+	pane.frame(json!([["set", "ed", {"text": "hey", "cursor": 3}]]));
+	pane.sync();
+	pane.view.sent(&mut pane.app.ui, EditSent::Text(" you"));
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.frame(json!([["set", "ed", {"placeholder": "Ask anything"}]]));
+	pane.sync();
+	wait(&mut pane, HOLD_MS);
+	assert_eq!(typing_drawn(&pane), "hey{ you}|");
+	wait(&mut pane, 2.0);
+	assert_eq!(typing_drawn(&pane), "hey|");
 	// Return after typing: the program's own text until it shows what
 	// those did.
 	pane.view.sent(&mut pane.app.ui, EditSent::Text("?"));
-	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.view.sent(&mut pane.app.ui, EditSent::Submit);
 	assert_eq!(typing_drawn(&pane), "hey|");
 	pane.frame(json!([["set", "ed", {"text": "", "cursor": 0}]]));
 	pane.sync();
@@ -8342,6 +8517,25 @@ fn the_composer_bar_shows_only_the_host_chips_it_takes() {
 	pane.frame(json!([["set", "bar", {"hostChips": null}]]));
 	pane.sync();
 	assert_eq!(shown(&pane), [true, true, true], "a bar naming none takes them all");
+}
+
+#[test]
+fn a_hibernated_composer_shows_its_last_generation_rate_on_first_paint() {
+	let mut pane = Pane::new();
+	pane.frame(json!([["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+		{"id": "n", "k": "col", "p": {"role": "omp.editor"}, "c": [
+			{"id": "bar", "k": "row", "p": {"role": "omp.composer.bar"}, "c": [
+				{"id": "rate", "k": "rate", "p": {"role": "omp.composer.rate", "value": 29.4, "unit": "tok/s"}},
+			]},
+		]},
+	]}]]));
+	assert!(pane.screen.hibernate_live_surfaces());
+	pane.sync();
+
+	let ui = &pane.app.ui;
+	let rate = pane.el("rate").expect("the last generation rate");
+	assert!(pane.shown(rate));
+	assert_eq!(ui.node(rate).style().computed.number(Property::Opacity), Some(1.0));
 }
 
 #[test]
@@ -15023,6 +15217,14 @@ fn only_text(pane: &Pane, selector: &str) -> String {
 	pane.app.ui.text_content(el)
 }
 
+/// The word of the one Run button, an icon named by it.
+fn run_word(pane: &Pane) -> String {
+	let [run] = all(pane, ".code-run")[..] else {
+		panic!("one Run button: {:?}", all(pane, ".code-run"))
+	};
+	attr(pane, run, "aria-label").expect("a named icon button")
+}
+
 /// Presses the one Run button and returns the run it asked the host for.
 fn press_run(pane: &mut Pane) -> (RunId, Shell, String) {
 	let [run] = all(pane, ".code-run")[..] else {
@@ -15285,8 +15487,9 @@ fn markdown_copy_sticks_until_the_next_code_block() {
 }
 
 /// An `md` node's props shape its code blocks: `cwd` goes with the run it
-/// asks for, `icons` makes Run and Copy icons named by their words,
-/// `head = "always"` keeps the head shown, and `run = false` offers no Run.
+/// asks for, `icons` makes Run and Copy icons named by their words (`false`
+/// keeps the words), `head = "always"` keeps the head shown, and `run = false`
+/// offers no Run.
 #[test]
 fn md_props_set_the_run_folder_and_shape_the_code_head() {
 	let mut pane = Pane::new();
@@ -15295,7 +15498,7 @@ fn md_props_set_the_run_folder_and_shape_the_code_head() {
 		{"id": "m", "k": "md", "p": {
 			"text": "```sh\npwd\n```\n", "cwd": "/usr", "icons": true, "head": "always",
 		}},
-		{"id": "n", "k": "md", "p": {"text": "```sh\nls\n```\n", "run": false}},
+		{"id": "n", "k": "md", "p": {"text": "```sh\nls\n```\n", "run": false, "icons": false}},
 	]}]]));
 	pane.sync();
 	let [run] = all(&pane, ".code-run")[..] else {
@@ -15323,6 +15526,41 @@ fn md_props_set_the_run_folder_and_shape_the_code_head() {
 	assert_eq!(cwd.as_deref(), Some("/usr"));
 }
 
+/// Reader and Spine draw a code block's language and Copy as icons, Console
+/// spells them out, and a switch redraws the blocks on screen. A language
+/// without an icon keeps its word in every style.
+#[test]
+fn code_heads_are_icons_in_reader_and_spine_and_words_in_console() {
+	let mut pane = Pane::new();
+	pane.chat = Chat::Reader;
+	markdown(&mut pane, "```rust\nfn f() {}\n```\n\n```zzz\n1\n```\n\n```\nplain\n```\n");
+	for chat in [Chat::Reader, Chat::Console, Chat::Spine] {
+		pane.chat = chat;
+		pane.sync();
+		let icons = chat != Chat::Console;
+		let [rust, unknown, plain] = all(&pane, ".code-head > span")[..] else {
+			panic!("a language per code block")
+		};
+		let ui = &pane.app.ui;
+		let shown = [rust, unknown, plain].map(|label| ui.text_content(label));
+		let words = if icons {
+			["", "zzz", ""]
+		} else {
+			["rust", "zzz", "text"]
+		};
+		assert_eq!(shown, words, "{chat:?}");
+		assert_eq!(attr(&pane, rust, "title").as_deref(), icons.then_some("rust"));
+		assert_eq!(attr(&pane, plain, "title").as_deref(), icons.then_some("text"));
+		let tinted = [rust, unknown, plain].map(|label| ui.has_class(label, "tinted"));
+		assert_eq!(tinted, [icons, false, false], "only a language wears a color");
+		let copies: Vec<_> = all(&pane, ".code-copy")
+			.into_iter()
+			.map(|copy| ui.text_content(copy))
+			.collect();
+		assert_eq!(copies, [if icons { "" } else { "Copy" }; 3], "{chat:?}");
+	}
+}
+
 #[test]
 fn a_run_streams_its_output_under_the_code_and_says_how_it_ended() {
 	let mut pane = Pane::new();
@@ -15330,7 +15568,7 @@ fn a_run_streams_its_output_under_the_code_and_says_how_it_ended() {
 	markdown(&mut pane, "```bash\nmake test\n```\n");
 	let (id, shell, _) = press_run(&mut pane);
 	assert_eq!(shell, Shell::Bash);
-	assert_eq!(only_text(&pane, ".code-run"), "Stop");
+	assert_eq!(run_word(&pane), "Stop");
 	assert_eq!(only_text(&pane, ".code-out-state"), "Running");
 	let lines: Vec<String> = (1..=20).map(|i| format!("line {i}")).collect();
 	let (head, tail) = lines.split_at(10);
@@ -15362,7 +15600,7 @@ fn a_run_streams_its_output_under_the_code_and_says_how_it_ended() {
 	pane.sync();
 	assert_eq!(only_text(&pane, ".code-out-state"), "exit 2");
 	assert_eq!(only_text(&pane, ".code-out-time"), "1.5s");
-	assert_eq!(only_text(&pane, ".code-run"), "Run");
+	assert_eq!(run_word(&pane), "Run");
 	let card = all(&pane, ".code")[0];
 	assert!(pane.app.ui.has_class(card, "failed"));
 	assert!(!pane.app.ui.has_class(card, "running"));
@@ -15404,7 +15642,7 @@ fn stop_interrupts_a_run_and_clear_takes_its_output_away() {
 	pane.click(stop);
 	pane.sync();
 	assert_eq!(pane.view.take(), [Output::Stop(id)]);
-	assert_eq!(only_text(&pane, ".code-run"), "Stopping…");
+	assert_eq!(run_word(&pane), "Stopping…");
 	pane.click(stop);
 	pane.sync();
 	assert_eq!(pane.view.take(), [], "pressing Stop again while it stops asks nothing more");
@@ -15419,7 +15657,7 @@ fn stop_interrupts_a_run_and_clear_takes_its_output_away() {
 	pane.sync();
 	assert!(all(&pane, ".code-out").is_empty(), "Clear takes the output away");
 	assert_eq!(pane.view.run_status_visible(&mut pane.app.ui, id), None);
-	assert_eq!(only_text(&pane, ".code-run"), "Run");
+	assert_eq!(run_word(&pane), "Run");
 	pane.view.ran(&mut pane.app.ui, id, Ran::Output(b"late"));
 	pane.sync();
 	assert!(all(&pane, ".code-out").is_empty(), "a cleared run takes no more output");
@@ -15444,7 +15682,7 @@ fn a_run_follows_its_code_block_and_ends_when_the_code_does() {
 	// The block is drawn anew at another width: the output shows again.
 	pane.app.ui.set_viewport(500.0, 600.0, 1.0);
 	pane.sync();
-	assert_eq!(only_text(&pane, ".code-run"), "Stop");
+	assert_eq!(run_word(&pane), "Stop");
 	assert_eq!(all(&pane, ".code-out").len(), 1);
 	assert_eq!(pane.view.take(), []);
 	// Other code in the block: the run that ran the old code ends.
@@ -15454,7 +15692,7 @@ fn a_run_follows_its_code_block_and_ends_when_the_code_does() {
 	pane.sync();
 	assert_eq!(pane.view.take(), [Output::Forget(id)]);
 	assert!(all(&pane, ".code-out").is_empty());
-	assert_eq!(only_text(&pane, ".code-run"), "Run");
+	assert_eq!(run_word(&pane), "Run");
 	// A block whose node leaves the document ends its run too.
 	let (id, ..) = press_run(&mut pane);
 	pane.frame(json!([["del", "m"]]));
@@ -16401,10 +16639,11 @@ fn an_svg_read_fills_its_tile_and_appears_in_folded_work_when_its_blob_arrives()
 	folded.work = true;
 	folded.main(&[bash("t", "Inspect icons", "done"), reads, answer("a")]);
 	let shot = with_class(&folded, "sf-work-shot")[0];
-	assert!(folded.app.ui.children(shot).is_empty());
+	assert!(!folded.app.ui.has_class(shot, "sf-thumb-ready"));
 	folded.screen.feed(&wire);
 	folded.sync();
-	let frame = folded.app.ui.children(shot)[0];
+	assert!(folded.app.ui.has_class(shot, "sf-thumb-ready"));
+	let frame = *folded.app.ui.children(shot).last().expect("its picture");
 	assert_eq!(folded.app.ui.box_size(frame), folded.app.ui.box_size(shot));
 	folded.click(shot);
 	folded.sync();
@@ -18221,9 +18460,68 @@ fn what_the_reads_showed_rides_with_the_run_over_its_head_in_a_mosaic() {
 	assert_eq!(cells(&pane), loading, "the cells stay put as the pictures land");
 	for &b in &boxes {
 		let ui = &pane.app.ui;
-		let thumb = ui.children(b)[0];
+		let thumb = *ui.children(b).last().expect("its picture");
 		assert_eq!(ui.box_size(thumb), ui.box_size(b), "each covers its cell");
 	}
+}
+
+#[test]
+fn a_runs_page_long_screenshots_fill_their_tiles_and_a_broken_one_reads_its_name() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let blobs = [
+		image_png(1200, 5440),
+		image_png(5440, 300),
+		image_blob(b"\x89PNG\r\n\x1a\nnot a valid PNG", "image/png"),
+	];
+	for (_, wire) in &blobs {
+		pane.screen.feed(wire);
+	}
+	let image = |i: usize, name: &str| json!({"id": format!("i{i}"), "k": "image", "p": {"role": "omp.reads.image", "blob": blobs[i].0, "alt": name}});
+	pane.main(&[
+		json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+		bash("t0", "Shoot it", "done"),
+		json!({"id": "g", "k": "col", "p": {"role": "omp.assistant"}, "c": [
+			{"id": "g.r", "k": "col", "p": {"role": "omp.reads"}, "c": [
+				{"id": "g.r.i", "k": "row", "p": {"role": "omp.reads.images"}, "c": [
+					image(0, "page.png"),
+					image(1, "strip.png"),
+					image(2, "broken.png"),
+				]},
+			]},
+		]}),
+		bash("t1", "Shoot again", "done"),
+		answer("a"),
+	]);
+	let tiles = with_class(&pane, "sf-work-shot");
+	assert_eq!(tiles.len(), 3);
+	let names = with_class(&pane, "sf-work-shot-ph");
+	pane.app.ui.update(pane.now);
+	let named = |pane: &Pane| -> Vec<bool> {
+		names
+			.iter()
+			.map(|&n| pane.app.ui.box_size(n).h > 0.0)
+			.collect()
+	};
+	assert_eq!(named(&pane), [false; 3], "quiet while they load");
+	image_callbacks_until(&mut pane, |pane| {
+		let has = |tile: NodeId, class: &str| pane.app.ui.has_class(tile, class);
+		has(tiles[0], "sf-thumb-ready")
+			&& has(tiles[1], "sf-thumb-ready")
+			&& has(tiles[2], "sf-thumb-failed")
+	});
+	pane.app.ui.update(pane.now);
+	assert_eq!(named(&pane), [false, false, true], "only what can't be drawn is named");
+	// The folded gallery's own `image` nodes hold no full-size copies.
+	let mut held: Vec<[u32; 2]> = pane
+		.app
+		.ui
+		.images
+		.values()
+		.map(|image| image.size)
+		.collect();
+	held.sort_unstable();
+	assert_eq!(held, [[768, 1536], [1200, 300]]);
 }
 
 /// The lightbox steps through tool results and read galleries in transcript
@@ -20611,6 +20909,147 @@ fn a_sheet_by_the_composer_hugs_the_rows_a_query_leaves() {
 	pane.frame(json!([["set", "pk", {"query": "", "items": rows(12), "selected": "i0"}]]));
 	settle(&mut pane);
 	assert!((pane.app.ui.rect(sheet).raw().h - full.h).abs() < 0.5);
+}
+
+/// Lets a model sheet place itself and its height ease out.
+fn settle_model_sheet(pane: &mut Pane) {
+	for _ in 0..3 {
+		pane.sync();
+		pane.now += 2000.0;
+		pane.app.ui.update(pane.now);
+	}
+}
+
+/// A model sheet (`pk`) of five rows by the composer under `lines` lines of
+/// chat, with the slider `level`.
+fn model_sheet(lines: usize, level: &Value) -> Pane {
+	let mut pane = Pane::new();
+	pane.app.ui.set_viewport(1200.0, 700.0, 1.0);
+	let chat: Vec<Value> = (0..lines)
+		.map(|i| json!({"id": format!("m{i}"), "k": "text", "p": {"text": format!("line {i}")}}))
+		.collect();
+	let items: Vec<Value> = (0..5)
+		.map(|i| json!({"id": format!("i{i}"), "label": format!("item {i}")}))
+		.collect();
+	pane.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col", "c": chat}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "composer", "k": "col", "p": {"composerPart": "composer"}, "c": [
+				{"id": "ed", "k": "editor", "p": {"text": "", "cursor": 0}},
+			]},
+		]}],
+		["add", "layer", "s1", null, {"id": "layer", "k": "col", "c": [
+			{"id": "pk", "k": "picker", "p": {"size": "md", "search": "list", "anchor": "composer",
+				"query": "", "items": items, "selected": "i0", "level": level}},
+		]}],
+	]));
+	settle_model_sheet(&mut pane);
+	pane
+}
+
+/// Whether the model sheet hangs under the composer.
+fn model_sheet_drops(pane: &Pane) -> bool {
+	let picker = pane.el("pk").expect("the picker");
+	pane.app.ui.has_class(picker, "drop")
+}
+
+/// A thinking slider at its first step, with a step per id.
+fn thinking(ids: &[&str]) -> Value {
+	let steps: Vec<Value> = ids
+		.iter()
+		.map(|id| json!({"id": id, "label": id}))
+		.collect();
+	json!({"label": "Thinking", "value": ids.first(), "steps": steps})
+}
+
+#[test]
+fn a_model_sheet_stays_on_its_side_of_the_composer_as_its_slider_goes() {
+	// The model switcher's slider goes while a model without thinking levels
+	// is highlighted. Where only the sheet without it fits over the composer,
+	// the shorter sheet jumped from under the composer to over it.
+	let level = thinking(&["low", "high"]);
+	let mut between = 0;
+	// Each line of chat seats the composer lower.
+	for lines in 1..20 {
+		let mut pane = model_sheet(lines, &level);
+		let side = model_sheet_drops(&pane);
+		between += usize::from(side != model_sheet_drops(&model_sheet(lines, &Value::Null)));
+		pane.frame(json!([["set", "pk", {"level": null, "selected": "i4"}]]));
+		settle_model_sheet(&mut pane);
+		assert_eq!(model_sheet_drops(&pane), side, "without the slider, {lines} lines");
+		pane.frame(json!([["set", "pk", {"level": level, "selected": "i0"}]]));
+		settle_model_sheet(&mut pane);
+		assert_eq!(model_sheet_drops(&pane), side, "with it again, {lines} lines");
+	}
+	assert!(between > 0, "no seat where only the shorter sheet fits over the composer");
+}
+
+#[test]
+fn a_model_sheet_stays_on_its_side_of_the_composer_as_its_slider_comes() {
+	// Opened on a model without thinking levels, the sheet grows by the slider
+	// of the next model highlighted: where only the shorter sheet fits over
+	// the composer, it jumped under it.
+	let level = thinking(&["low", "high"]);
+	let mut between = 0;
+	for lines in 1..20 {
+		let mut pane = model_sheet(lines, &json!({"steps": []}));
+		let side = model_sheet_drops(&pane);
+		between += usize::from(side != model_sheet_drops(&model_sheet(lines, &level)));
+		for (level, selected) in [(&level, "i4"), (&Value::Null, "i0"), (&level, "i4")] {
+			pane.frame(json!([["set", "pk", {"level": level, "selected": selected}]]));
+			settle_model_sheet(&mut pane);
+			assert_eq!(model_sheet_drops(&pane), side, "level {level}, {lines} lines");
+		}
+	}
+	assert!(between > 0, "no seat where only the shorter sheet fits over the composer");
+}
+
+#[test]
+fn a_slider_drag_ends_when_its_steps_are_replaced() {
+	// The keys move the highlight to another model while the pointer holds
+	// the slider: the release indexed the new steps with the old step.
+	/// Presses the slider's last step; returns where.
+	fn press_top(pane: &mut Pane) -> Vec2 {
+		let track = all(pane, ".pk-lv-track")[0];
+		let r = pane.app.ui.rect(track).raw();
+		let at = Vec2::new(r.right() - 2.0, r.center().y);
+		pane.press(at, 1);
+		assert!(pane.app.ui.has_class(all(pane, ".pk-level")[0], "drag"));
+		at
+	}
+	/// The steps the slider sent.
+	fn sent(pane: &mut Pane) -> Vec<Value> {
+		pane
+			.events()
+			.into_iter()
+			.filter(|ev| ev["act"] == "level")
+			.map(|ev| ev["value"].clone())
+			.collect()
+	}
+	let neon = thinking(&["low", "high", "xhigh"]);
+	let mut pane = model_sheet(3, &neon);
+	let at = press_top(&mut pane);
+	pane.release(at);
+	assert_eq!(sent(&mut pane), [json!("xhigh")]);
+
+	for next in [
+		thinking(&["low", "high"]),
+		thinking(&["low", "medium", "max"]),
+		json!({"steps": []}),
+		Value::Null,
+	] {
+		let mut pane = model_sheet(3, &neon);
+		let at = press_top(&mut pane);
+		pane.frame(json!([["set", "pk", {"level": next, "selected": "i4"}]]));
+		settle_model_sheet(&mut pane);
+		pane.release(at);
+		assert_eq!(sent(&mut pane), Vec::<Value>::new(), "{next}");
+		assert!(!pane.app.ui.has_class(all(&pane, ".pk-level")[0], "drag"), "{next}");
+		// Back on the first model the slider shows the program's step.
+		pane.frame(json!([["set", "pk", {"level": neon, "selected": "i0"}]]));
+		settle_model_sheet(&mut pane);
+		assert_eq!(only_text(&pane, ".pk-lv-name"), "low", "{next}");
+	}
 }
 
 #[test]

@@ -142,7 +142,9 @@ Language Servers › **Idle timeout** changes it; **Off** stops the server at on
 `settings.json` it is `lsp.idle_timeout_secs`, in seconds (`0` for Off).
 
 With a ready server, press **F12** or **⌘-click** (**Ctrl-click** on PCs) on a symbol to
-go to its definition. Hold **Shift** as well to go to its **type definition**, or add
+go to its definition. If you're already on the only definition, Tern lists its uses
+instead, without the declaration. **Shift+F12** still finds references including the
+declaration. Hold **Shift** while clicking to go to its **type definition**, or add
 **Option** (**Alt** on PCs) to open the result beside the current file. Option/Alt-click
 alone still adds a caret. Right-click a symbol for navigation, references, rename and
 code actions, including **Open Definition Beside** without a modifier key.

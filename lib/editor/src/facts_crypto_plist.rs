@@ -14,7 +14,10 @@ use std::{
 	path::Path,
 };
 
-use plist::Value as PlistValue;
+use plist::{
+	Value as PlistValue,
+	stream::{BinaryReader, Event},
+};
 use stencil_code::Kind;
 use stencil_encoding::base64;
 use stencil_sshkey::{
@@ -38,6 +41,14 @@ pub const PROVIDER: FactProvider = FactProvider { name: "crypto-plist", extract 
 
 /// Maximum decoded text preview size rendered in `.ed-meta-pre` (512 KiB).
 const MAX_PREVIEW_BYTES: usize = 512 * 1024;
+/// Bounds the binary reader's eager object table and reference allocations.
+const MAX_BINARY_PLIST_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum expanded events, including dictionary keys and collection ends.
+const MAX_BINARY_PLIST_EVENTS: u64 = 100_000;
+/// Maximum nesting of binary plist arrays and dictionaries.
+const MAX_BINARY_PLIST_DEPTH: usize = 64;
+/// Maximum cumulative decoded bytes in strings, keys and data.
+const MAX_BINARY_PLIST_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of PEM blocks scanned in a single file.
 const MAX_PEM_BLOCKS: usize = 64;
 /// Maximum ASN.1 nesting depth for the defensive BER/DER inspector.
@@ -296,10 +307,50 @@ fn format_entitlement_keys(dict: &plist::Dictionary) -> Option<String> {
 	Some(summary)
 }
 
+fn parse_binary_plist(bytes: &[u8]) -> Option<PlistValue> {
+	if bytes.len() > MAX_BINARY_PLIST_BYTES {
+		return None;
+	}
+
+	let mut depth = 0;
+	let mut events_left = MAX_BINARY_PLIST_EVENTS - 1; // Root event.
+	let mut payload_left = MAX_BINARY_PLIST_PAYLOAD_BYTES;
+	let events = BinaryReader::new(Cursor::new(bytes)).map_while(|event| {
+		let Ok(event) = event else { return Some(event) };
+		match &event {
+			Event::StartArray(len) | Event::StartDictionary(len) => {
+				depth += 1;
+				if depth > MAX_BINARY_PLIST_DEPTH {
+					return None;
+				}
+				// Charge children and the closing event before the builder reserves
+				// space for this collection. Count each occurrence of a shared
+				// object.
+				let len = (*len)?;
+				let children = if matches!(event, Event::StartDictionary(_)) {
+					len.checked_mul(2)?
+				} else {
+					len
+				};
+				events_left = events_left.checked_sub(children.checked_add(1)?)?;
+			},
+			Event::EndCollection => depth -= 1,
+			Event::String(text) => payload_left = payload_left.checked_sub(text.len())?,
+			Event::Data(data) => payload_left = payload_left.checked_sub(data.len())?,
+			_ => {},
+		}
+		Some(Ok(event))
+	});
+
+	// BinaryReader emits exactly one root. Cutting it short leaves no complete
+	// root for the builder, even if the cutoff falls on the first or last event.
+	PlistValue::from_events(events).ok()
+}
+
 /// Decodes a binary Apple plist (or binary `.entitlements` file) into summary
 /// facts plus XML `text_preview`.
 fn extract_binary_plist(bytes: &[u8], is_entitlements: bool) -> Option<FactSheet> {
-	let value = PlistValue::from_reader(Cursor::new(bytes)).ok()?;
+	let value = parse_binary_plist(bytes)?;
 	let version = std::str::from_utf8(&bytes[..8]).unwrap_or("bplist");
 	let mut rows = Vec::new();
 	push_row(&mut rows, "Format", version);
@@ -2661,6 +2712,41 @@ mod tests {
 
 		// Plain XML plist is NOT sniffed as binary plist.
 		assert_eq!(sniff_magic(Path::new("Info.plist"), preview.as_bytes()), None);
+	}
+
+	fn binary_plist_facts(value: &PlistValue) -> Option<FactSheet> {
+		let mut bin = Vec::new();
+		value.to_writer_binary(&mut bin).expect("encode bplist");
+		crate::facts::extract(Path::new("test.plist"), &bin)
+	}
+
+	#[test]
+	fn binary_plist_caps_expanded_events() {
+		let count = usize::try_from(MAX_BINARY_PLIST_EVENTS - 2).unwrap();
+		let mut value = PlistValue::Array(vec![PlistValue::Boolean(true); count]);
+		let sheet = binary_plist_facts(&value).expect("within event limit");
+		assert_eq!(row_value(&sheet, "Items").and_then(|items| items.parse().ok()), Some(count));
+		value
+			.as_array_mut()
+			.unwrap()
+			.push(PlistValue::Boolean(false));
+		assert!(binary_plist_facts(&value).is_none());
+	}
+
+	#[test]
+	fn binary_plist_caps_nesting() {
+		let nested = (0..MAX_BINARY_PLIST_DEPTH)
+			.fold(PlistValue::Boolean(true), |child, _| PlistValue::Array(vec![child]));
+		let sheet = binary_plist_facts(&nested).expect("within depth limit");
+		assert_eq!(row_value(&sheet, "Root Type"), Some("Array"));
+		assert!(binary_plist_facts(&PlistValue::Array(vec![nested])).is_none());
+	}
+
+	#[test]
+	fn binary_plist_caps_total_payload_and_input_bytes() {
+		let data = PlistValue::Data(vec![0; MAX_BINARY_PLIST_PAYLOAD_BYTES / 2 + 1]);
+		assert!(binary_plist_facts(&PlistValue::Array(vec![data.clone(), data])).is_none());
+		assert!(binary_plist_facts(&PlistValue::Data(vec![0; MAX_BINARY_PLIST_BYTES])).is_none());
 	}
 
 	#[test]

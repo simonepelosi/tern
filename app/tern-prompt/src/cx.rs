@@ -5,6 +5,8 @@ use std::{
 	cell::{OnceCell, RefCell},
 	collections::HashMap,
 	ffi::OsString,
+	fs::{self, File, Metadata},
+	io::Read as _,
 	path::{Path, PathBuf},
 	sync::Arc,
 	time::{Duration, SystemTime},
@@ -35,11 +37,11 @@ pub(crate) struct Stamp(Option<(SystemTime, u64)>);
 impl Stamp {
 	/// `path`'s state now (following symbolic links).
 	pub(crate) fn of(path: &Path) -> Self {
-		Self(
-			std::fs::metadata(path)
-				.ok()
-				.map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len())),
-		)
+		Self::from_metadata(fs::metadata(path).ok().as_ref())
+	}
+
+	fn from_metadata(metadata: Option<&Metadata>) -> Self {
+		Self(metadata.map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len())))
 	}
 
 	/// Whether the file exists.
@@ -195,15 +197,16 @@ impl<'a> Cx<'a> {
 			.find(|path| std::fs::symlink_metadata(path).is_ok())
 	}
 
-	/// A text file's content (lossy UTF-8), cached until its modification
-	/// time or size changes; `None` when it is missing, unreadable or over
-	/// 4 MiB. Recorded as a dependency, missing or not. Not for `/proc` and
-	/// `/sys`, whose files keep their time and size: read those directly.
+	/// A regular text file's content (lossy UTF-8), cached until its
+	/// modification time or size changes; `None` when it is missing, unreadable
+	/// or over 4 MiB. Recorded as a dependency, missing or not. Not for `/proc`
+	/// and `/sys`, whose files keep their time and size: read those directly.
 	pub fn read(&self, path: &Path) -> Option<Arc<str>> {
-		let stamp = Stamp::of(path);
+		let metadata = fs::metadata(path).ok();
+		let stamp = Stamp::from_metadata(metadata.as_ref());
 		self.deps.borrow_mut().push((path.to_owned(), stamp));
-		let (_, len) = stamp.0?;
-		if len > READ_LIMIT {
+		let metadata = metadata?;
+		if !metadata.is_file() || metadata.len() > READ_LIMIT {
 			return None;
 		}
 		if let Some((cached, text)) = self.caches.reads.lock().get(path)
@@ -211,13 +214,32 @@ impl<'a> Cx<'a> {
 		{
 			return Some(Arc::clone(text));
 		}
-		let bytes = std::fs::read(path).ok()?;
+		let mut options = File::options();
+		options.read(true);
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::OpenOptionsExt as _;
+
+			// The path may now name a FIFO; opening it must not wait for a writer.
+			options.custom_flags(libc::O_NONBLOCK);
+		}
+		let file = options.open(path).ok()?;
+		let metadata = file.metadata().ok()?;
+		if !metadata.is_file() || metadata.len() > READ_LIMIT {
+			return None;
+		}
+		let mut bytes = Vec::with_capacity(usize::try_from(metadata.len() + 1).ok()?);
+		let mut limited = file.take(READ_LIMIT + 1);
+		limited.read_to_end(&mut bytes).ok()?;
+		if limited.limit() == 0 {
+			return None;
+		}
 		let text: Arc<str> = String::from_utf8_lossy(&bytes).into();
 		let mut reads = self.caches.reads.lock();
 		if reads.len() >= CACHE_LIMIT {
 			reads.clear();
 		}
-		reads.insert(path.to_owned(), (stamp, Arc::clone(&text)));
+		reads.insert(path.to_owned(), (Stamp::from_metadata(Some(&metadata)), Arc::clone(&text)));
 		Some(text)
 	}
 
@@ -341,8 +363,6 @@ fn parents(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-	use std::fs;
-
 	use super::*;
 	use crate::testing::Fixture;
 
@@ -405,5 +425,44 @@ mod tests {
 		fs::write(&file, "a").expect("write");
 		assert_eq!(cx.read(&file).as_deref(), Some("a"));
 		assert_eq!(cx.into_deps().len(), 1);
+	}
+
+	#[test]
+	fn prompt_reads_enforce_the_size_limit() {
+		let dir = tempfile::tempdir().unwrap();
+		let fx = Fixture::new(dir.path(), &[]);
+		let cx = fx.cx(&crate::segments::core::TIME);
+		let path = dir.path().join("text");
+		let file = File::create(&path).unwrap();
+		file.set_len(READ_LIMIT).unwrap();
+		assert_eq!(cx.read(&path).unwrap().len(), usize::try_from(READ_LIMIT).unwrap());
+		file.set_len(READ_LIMIT + 1).unwrap();
+		assert_eq!(cx.read(&path), None);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn prompt_reads_follow_regular_file_links_but_skip_special_files() {
+		use std::{ffi::CString, os::unix::fs::symlink};
+
+		let dir = tempfile::tempdir().unwrap();
+		let fx = Fixture::new(dir.path(), &[]);
+		let cx = fx.cx(&crate::segments::core::TIME);
+		let text = dir.path().join("text");
+		fs::write(&text, "work").unwrap();
+		let link = dir.path().join("environment");
+		symlink(&text, &link).unwrap();
+		assert_eq!(cx.read(&link).as_deref(), Some("work"));
+
+		fs::remove_file(&link).unwrap();
+		symlink("/dev/null", &link).unwrap();
+		assert_eq!(cx.read(&link), None);
+		assert_eq!(cx.read(dir.path()), None);
+
+		let fifo = dir.path().join("pipe");
+		let name = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+		// SAFETY: name is a live NUL-terminated path in the temporary directory.
+		assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+		assert_eq!(cx.read(&fifo), None);
 	}
 }

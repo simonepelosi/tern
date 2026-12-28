@@ -377,6 +377,16 @@ fn holds_height(node: &Node) -> bool {
 	})
 }
 
+/// Outer placement of an `auto` box for [`judge`], skipping inner-clip
+/// cuts, fixed-height style lookups and leaf memo entries.
+#[derive(Clone, Copy)]
+struct OuterPlace {
+	origin: gfx::Vec2,
+	clip:   Clips,
+	item:   bool,
+	paced:  bool,
+}
+
 /// Boxes placed in the viewport during one pass over many of them, each
 /// ancestor walked once.
 #[derive(Default)]
@@ -397,6 +407,51 @@ impl Geometry {
 	pub fn place(&mut self, doc: &Document, node: NodeId) -> Option<Place> {
 		if !doc.nodes[node].layout.has_box {
 			return None;
+		}
+		self.place_chain(doc, node)
+	}
+
+	/// Outer placement of `node` without computing its inner clip or caching
+	/// a leaf entry. Its ancestors are still memoized through
+	/// [`Self::place_chain`], so sibling `auto` boxes share their parent's
+	/// placement in one lookup.
+	fn place_outer(&mut self, doc: &Document, node: NodeId) -> Option<OuterPlace> {
+		let n = &doc.nodes[node];
+		if !n.layout.has_box {
+			return None;
+		}
+		if let Some(&place) = self.memo.get(&node) {
+			return Some(OuterPlace {
+				origin: place.origin,
+				clip:   place.clip,
+				item:   place.item,
+				paced:  place.paced,
+			});
+		}
+		let above = layout::layout_parent(doc, node).and_then(|parent| self.place_chain(doc, parent));
+		let n = &doc.nodes[node];
+		let l = &n.layout;
+		let (origin, clip) = match above {
+			Some(parent) => (parent.content + gfx::Vec2::new(l.x, l.y), parent.inner),
+			None => (
+				gfx::Vec2::new(l.x, l.y),
+				Clips::viewport(gfx::Rect::from_origin_size(gfx::Vec2::ZERO, doc.viewport)),
+			),
+		};
+		let item = above.is_some_and(|parent| parent.inner_item)
+			|| (!doc.virtuals.is_empty()
+				&& n
+					.parent
+					.and_then(|parent| doc.virtuals.get(&parent))
+					.is_some_and(|v| v.owns(node)));
+		let paced = n.visibility.pace_items || above.is_some_and(|p| p.paced);
+		Some(OuterPlace { origin, clip, item, paced })
+	}
+
+	/// Memoizes the layout-parent chain ending at `node`.
+	fn place_chain(&mut self, doc: &Document, node: NodeId) -> Option<Place> {
+		if let Some(&place) = self.memo.get(&node) {
+			return Some(place);
 		}
 		self.chain.clear();
 		let mut at = node;
@@ -785,7 +840,7 @@ fn relevance(doc: &mut Document, geometry: &mut Geometry, focus: &Focus) -> bool
 fn judge(doc: &mut Document, geometry: &mut Geometry, focus: &Focus, id: NodeId) -> bool {
 	// Boxless (under `display: none` or a skipped ancestor): it keeps its
 	// state until it has a place again.
-	let Some(place) = geometry.place(doc, id) else {
+	let Some(place) = geometry.place_outer(doc, id) else {
 		return false;
 	};
 	let rect = gfx::Rect::from_origin_size(place.origin, doc.box_size(id));

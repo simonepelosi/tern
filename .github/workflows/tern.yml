@@ -496,7 +496,7 @@ jobs:
       permissions:
          contents: read
          # The OIDC token build.stencil.so authenticates publishes with, and
-         # tools/build/codesign.ts reaches the Cloud KMS signing key with.
+         # tools/build/codesign.ts proves this run to the codesign service with.
          id-token: write
       steps:
          - *checkout

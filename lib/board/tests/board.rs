@@ -333,6 +333,27 @@ fn meta_reads_tags_due_dates_and_spans() {
 }
 
 #[test]
+fn unmatched_markdown_preserves_later_links_code_and_metadata() {
+	let body = "Task [[[**docs**](guide) ```` `a `` b` ``#keep`` [x]( [y]( `#also` [[[";
+	let text = format!("{body} #old due:2026-02-28");
+	let meta = Board::parse(&format!("- [ ] {text}")).lanes[0].cards[0].meta();
+	assert_eq!(meta.tags, ["old"]);
+	assert_eq!(meta.due, Date::parse("2026-02-28"));
+	assert_eq!(meta.spans, [
+		Span::Text("Task [[".into()),
+		Span::Link { text: "docs".into(), url: "guide".into() },
+		Span::Text(" ```` ".into()),
+		Span::Code("a `` b".into()),
+		Span::Text(" ".into()),
+		Span::Code("#keep".into()),
+		Span::Text(" [x]( [y]( ".into()),
+		Span::Code("#also".into()),
+		Span::Text(" [[[".into()),
+	]);
+	assert_eq!(Meta::replace(&text, Some(&["new".into()]), Some(None)), format!("{body} #new"));
+}
+
+#[test]
 fn dates_validate_days_per_month() {
 	assert!(Date::parse("2024-02-29").is_some());
 	assert!(Date::parse("2100-02-29").is_none());

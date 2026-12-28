@@ -29,8 +29,8 @@
 //! (`pageBg`, `cardBg`) but no terminal palette, so [`derive`] grows a
 //! [`Variant`] from them: the export page is the terminal background, the
 //! semantic tokens become the chrome (accent, `--ok`/`--bad`/`--warn`,
-//! `--t3`/`--t4` from `muted`/`dim`, `--live` from its orange) and the ANSI
-//! colors (red, green and
+//! `--t3`/`--t4` from `muted`/`dim`, `--live` from its orange, or its blue or
+//! cyan where that is taken) and the ANSI colors (red, green and
 //! yellow from `error`, `success` and `warning`; blue, magenta and cyan the
 //! theme's colors nearest those hues), every text color relit until it
 //! reads on the background.
@@ -1458,12 +1458,16 @@ const ORANGE_REACH: f64 = 15.0;
 
 /// Readable activity ink: the theme's orange when unoccupied, else a cool
 /// information hue distinct from focus, failure, warning and success.
+///
+/// It keeps further from the warning than from focus and failure: work that
+/// runs must not read as work that waits on you, and an orange beside an
+/// amber does.
 fn live(orange: Rgb8, blue: Rgb8, cyan: Rgb8, taken: [Rgb8; 4], bg: Rgb8) -> Rgb8 {
 	let taken = taken.map(|c| c.to_oklch());
 	let clearance = |h| {
 		taken
 			.iter()
-			.zip([15.0, 15.0, 15.0, 40.0])
+			.zip([15.0, 15.0, 40.0, 40.0])
 			.fold(180.0_f64, |gap, (t, min)| {
 				if t.0[1] < 0.05 {
 					gap
@@ -1499,6 +1503,27 @@ fn live(orange: Rgb8, blue: Rgb8, cyan: Rgb8, taken: [Rgb8; 4], bg: Rgb8) -> Rgb
 		0.52
 	};
 	lch(l, 0.13, h).with_contrast(bg, 4.5)
+}
+
+/// The stops of an agent's glow (`themes.css`) between `accent` and `live`,
+/// 40%, 50% and 75% of the way round the hue circle on the arc that stays
+/// clear of green, which would read as done. A gray end has no hue, so it
+/// takes the other's; CSS counts a near-gray's faint hue and would mix
+/// toward it across green, so no stop is left for it to mix.
+fn glow(accent: Rgb8, live: Rgb8) -> [Rgb8; 3] {
+	/// Between [`HUES`]' yellow and green; exactly one arc crosses it.
+	const LIME: f64 = 118.0;
+	let (Oklch([l1, c1, h1]), Oklch([l2, c2, h2])) = (accent.to_oklch(), live.to_oklch());
+	let (h1, h2) = (if c1 < 0.01 { h2 } else { h1 }, if c2 < 0.01 { h1 } else { h2 });
+	let up = (h2 - h1).rem_euclid(360.0);
+	let arc = if (LIME - h1).rem_euclid(360.0) < up {
+		up - 360.0
+	} else {
+		up
+	};
+	[0.4, 0.5, 0.75].map(|t: f64| {
+		lch((l2 - l1).mul_add(t, l1), (c2 - c1).mul_add(t, c1), arc.mul_add(t, h1).rem_euclid(360.0))
+	})
 }
 
 /// The theme's orange, the hue ANSI lacks: the palette color nearest it
@@ -1909,9 +1934,13 @@ impl Variant {
 			.reduce(|a, b| if (a.1 < b.1) == dark { b } else { a })
 			.expect("six surfaces");
 		let (grad_ink, grad_face) = gradient_label(c.grad);
+		let [glow_near, glow_mid, glow_far] = glow(c.accent, c.live);
 		[
 			("--live", c.live),
 			("--live-fill", c.live.with_contrast(Rgb8::WHITE, 4.5)),
+			("--tn-glow-near", glow_near),
+			("--tn-glow-mid", glow_mid),
+			("--tn-glow-far", glow_far),
 			("--bg-1", bg1),
 			("--tn-bg-2", bg2),
 			("--bg-4", bg4),
@@ -2547,34 +2576,72 @@ mod tests {
 	}
 
 	#[test]
-	fn running_work_takes_the_themes_orange_apart_from_the_accent() {
-		let live = |colors: &str| {
+	fn running_work_takes_the_themes_orange_apart_from_the_accent_and_the_warning() {
+		let derived = |warning: &str, colors: &str| {
 			let theme = json(&format!(
-				r##"{{"colors":{{"error":"#ff5f5f","success":"#5fd75f","warning":"#d7af5f",
+				r##"{{"colors":{{"error":"#ff5f5f","success":"#5fd75f","warning":"{warning}",
 				"thinkingHigh":"#d75fd7","text":"",{colors}}},
 				"export":{{"pageBg":"#101014"}}}}"##
 			));
-			derive(&theme).1.chrome.live
+			derive(&theme).1.chrome
 		};
+		let hue = |c: Rgb8| c.to_oklch().0[2];
+		// A warning well clear of orange, which leaves it to running work.
+		let lemon = "#d7d75f";
 		// The palette's own orange, not the red or yellow beside it.
-		assert_eq!(live(r##""accent":"#00d7ff","mdHeading":"#fe8019""##), Rgb8::from_u32(0xfe_80_19));
+		let own = derived(lemon, r##""accent":"#00d7ff","mdHeading":"#fe8019""##);
+		assert_eq!(own.live, Rgb8::from_u32(0xfe_80_19));
 		// None: the theme's red and yellow blended.
-		let blend = live(r##""accent":"#00d7ff""##);
-		assert!((40.0..70.0).contains(&blend.to_oklch().0[2]), "{blend}");
+		let blend = derived(lemon, r##""accent":"#00d7ff""##).live;
+		assert!((40.0..70.0).contains(&hue(blend)), "{blend}");
 		// When the accent occupies orange, the running dot reads cool even in
 		// a scheme whose other accent is magenta or green.
 		for second in ["#d75fd7", "#8ec07c"] {
-			let run = live(&format!(r##""accent":"#fe8019","borderAccent":"{second}""##));
-			assert!((185.0..=280.0).contains(&run.to_oklch().0[2]));
+			let run =
+				derived(lemon, &format!(r##""accent":"#fe8019","borderAccent":"{second}""##)).live;
+			assert!((185.0..=280.0).contains(&hue(run)), "{run}");
 		}
-		// An orange warning keeps it too: running work never looks warned.
-		let warned = json(
-			r##"{"colors":{"error":"#ff5f5f","success":"#5fd75f","warning":"#fe8019",
-			"accent":"#00d7ff","borderAccent":"#5f87ff","text":""},
-			"export":{"pageBg":"#101014"}}"##,
-		);
-		let (_, v) = derive(&warned);
-		assert!(hue_gap(v.chrome.live.to_oklch().0[2], v.chrome.status[2].to_oklch().0[2]) >= 15.0);
+		// An orange or amber warning turns it cool too, though the palette has
+		// an orange: running work never looks like work that waits on you.
+		for warning in ["#fe8019", "#d7af5f"] {
+			let warned = derived(
+				warning,
+				r##""accent":"#00d7ff","borderAccent":"#5f87ff","mdHeading":"#fe8019""##,
+			);
+			let run = warned.live;
+			assert!((185.0..=280.0).contains(&hue(run)), "{warning}: {run}");
+			assert!(hue_gap(hue(run), hue(warned.status[2])) >= 40.0, "{warning}: {run}");
+		}
+	}
+
+	#[test]
+	fn an_agents_glow_goes_round_green() {
+		let stops = |accent: u32, live: u32| {
+			glow(Rgb8::from_u32(accent), Rgb8::from_u32(live)).map(|c| c.to_oklch().0[2])
+		};
+		let mid = |accent: u32, live: u32| stops(accent, live)[1];
+		// Teal to orange through violet, pink to cyan through violet, purple
+		// to blue the short way.
+		assert!((290.0..340.0).contains(&mid(0x00_b4_c8, 0xfb_91_57)));
+		assert!((270.0..330.0).contains(&mid(0xe9_53_78, 0x26_bb_d9)));
+		assert!((260.0..310.0).contains(&mid(0xcb_a6_f7, 0x89_b4_fa)));
+		// A gray accent keeps to the running color's hue, and the other way
+		// round.
+		for (accent, live) in [(0xc8_c8_c8, 0xfb_91_57), (0xfb_91_57, 0xc8_c8_c8)] {
+			assert!((35.0..65.0).contains(&mid(accent, live)));
+		}
+		// No stop is green, beside a warm near-gray either.
+		for (accent, live) in [
+			(0x00_b4_c8, 0xfb_91_57),
+			(0xe9_53_78, 0x26_bb_d9),
+			(0xc8_c8_c8, 0xfb_91_57),
+			(0x5a_b8_e6, 0xb2_b0_ad),
+			(0xb2_b0_ad, 0x5a_b8_e6),
+		] {
+			for hue in stops(accent, live) {
+				assert!(hue_gap(hue, 145.0) >= 40.0, "{accent:06x} to {live:06x}: {hue}");
+			}
+		}
 	}
 
 	#[test]

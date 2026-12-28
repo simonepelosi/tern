@@ -217,7 +217,7 @@ fn build(session: &Session, p: &super::Page, git: &Git) -> Vec<Entry> {
 	if !tree.is_live(node) || !tree.kind(node).is_dir() || tree.load(node) != Load::Loaded {
 		return Vec::new();
 	}
-	let view = filetree::view_of(&session.settings.file_tree);
+	let view = filetree::view_of(session);
 	let mut out = Vec::with_capacity(tree.kids(node).len());
 	for &kid in tree.kids(node) {
 		if !view.shows(tree, kid) {
@@ -752,7 +752,7 @@ pub(super) fn sync(app: &mut Tern, repo: Option<&Place>) {
 			.map(|r| (r.tree.generation(), r.repaint)),
 		p.dir.clone(),
 		p.sort,
-		filetree::view_of(&app.session.settings.file_tree),
+		filetree::view_of(&app.session),
 		repo.cloned(),
 		app.session.repos.version,
 		stencil_i18n::revision(),

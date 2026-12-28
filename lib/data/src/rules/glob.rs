@@ -1,99 +1,100 @@
 //! Gitignore-style wildcard matching (git's `wildmatch` with
 //! `WM_PATHNAME`), for the static lint.
 
-/// Whether `pat` matches all of `path` (`/`-separated): `*` and `?` stop
-/// at `/`, `**` as a whole path part spans folders, `[…]` classes, `\`
-/// escapes.
-pub(super) fn matches(pat: &[u8], path: &[u8]) -> bool {
-	let (mut p, mut t) = (0, 0);
-	while p < pat.len() {
-		match pat[p] {
-			b'\\' if p + 1 < pat.len() => {
-				if path.get(t) != Some(&pat[p + 1]) {
-					return false;
-				}
-				p += 2;
-				t += 1;
-			},
-			b'?' => {
-				if path.get(t).is_none_or(|&c| c == b'/') {
-					return false;
-				}
+/// Match a whole path in O(pattern × path) time and O(path) space.
+/// `*` and `?` stop at `/`; a whole-part `**` spans folders.
+pub(super) fn matches(pat: &[u8], mut path: &[u8]) -> bool {
+	let mut p = 0;
+	let mut classes = true;
+	// Until the first branching wildcard, the only position is the start of
+	// `path`.
+	let mut reachable = Vec::new();
+	while let Some(&byte) = pat.get(p) {
+		let start = p;
+		p += 1;
+		let matched = match byte {
+			b'\\' if p < pat.len() => {
+				let literal = pat[p];
 				p += 1;
-				t += 1;
+				advance(&mut path, &mut reachable, |c| c == literal)
 			},
+			b'?' => advance(&mut path, &mut reachable, |c| c != b'/'),
 			b'*' => {
-				let start = p;
-				while p < pat.len() && pat[p] == b'*' {
+				while pat.get(p) == Some(&b'*') {
 					p += 1;
 				}
 				let whole = p - start == 2
 					&& (start == 0 || pat[start - 1] == b'/')
 					&& (p == pat.len() || pat[p] == b'/');
+				if p == pat.len() {
+					if whole {
+						return true;
+					}
+					if reachable.is_empty() {
+						return !path.contains(&b'/');
+					}
+				}
+				if reachable.is_empty() {
+					reachable.resize(path.len() + 1, false);
+					reachable[0] = true;
+				}
+				let mut seen = reachable[0];
 				if whole {
-					if p == pat.len() {
-						return true;
-					}
-					// `**/`: zero or more folders.
-					let rest = &pat[p + 1..];
-					let mut k = t;
-					loop {
-						if matches(rest, &path[k..]) {
-							return true;
-						}
-						match path[k..].iter().position(|&c| c == b'/') {
-							Some(j) => k += j + 1,
-							None => return false,
-						}
-					}
-				}
-				let rest = &pat[p..];
-				let mut k = t;
-				loop {
-					if matches(rest, &path[k..]) {
-						return true;
-					}
-					if k >= path.len() || path[k] == b'/' {
-						return false;
-					}
-					k += 1;
-				}
-			},
-			b'[' => match class(pat, p, path.get(t).copied()) {
-				Some((true, next)) => {
-					p = next;
-					t += 1;
-				},
-				Some((false, _)) => return false,
-				None => {
-					if path.get(t) != Some(&b'[') {
-						return false;
-					}
+					// `**/` may stop immediately or just after any later slash.
 					p += 1;
-					t += 1;
-				},
-			},
-			c => {
-				if path.get(t) != Some(&c) {
-					return false;
+					for (&c, ok) in path.iter().zip(&mut reachable[1..]) {
+						let after_slash = seen && c == b'/';
+						seen |= *ok;
+						*ok |= after_slash;
+					}
+				} else {
+					for (&c, ok) in path.iter().zip(&mut reachable[1..]) {
+						*ok |= seen && c != b'/';
+						seen = *ok;
+					}
 				}
-				p += 1;
-				t += 1;
+				continue;
 			},
+			b'[' if classes => {
+				if let Some((set, next)) = class(pat, p) {
+					p = next;
+					advance(&mut path, &mut reachable, |c| set[usize::from(c)])
+				} else {
+					// No unescaped closing bracket remains for any later class.
+					classes = false;
+					advance(&mut path, &mut reachable, |c| c == b'[')
+				}
+			},
+			literal => advance(&mut path, &mut reachable, |c| c == literal),
+		};
+		if !matched {
+			return false;
 		}
 	}
-	t == path.len()
+	reachable.last().copied().unwrap_or(path.is_empty())
 }
 
-/// The class opening at `pat[at]` against `c`: whether it matches and the
-/// byte after its `]` (`None`: unterminated, so a literal `[`).
-fn class(pat: &[u8], at: usize, c: Option<u8>) -> Option<(bool, usize)> {
-	let mut p = at + 1;
+fn advance(path: &mut &[u8], reachable: &mut [bool], hit: impl Fn(u8) -> bool) -> bool {
+	if reachable.is_empty() {
+		return path.split_off_first().is_some_and(|&c| hit(c));
+	}
+	let mut any = false;
+	for (i, &c) in path.iter().enumerate().rev() {
+		let ok = reachable[i] && hit(c);
+		reachable[i + 1] = ok;
+		any |= ok;
+	}
+	reachable[0] = false;
+	any
+}
+
+/// The class starting after `[`, and the offset after `]` if terminated.
+fn class(pat: &[u8], mut p: usize) -> Option<([bool; 256], usize)> {
 	let negated = matches!(pat.get(p), Some(b'!' | b'^'));
 	if negated {
 		p += 1;
 	}
-	let mut hit = false;
+	let mut set = [negated; 256];
 	let mut first = true;
 	loop {
 		let mut lo = *pat.get(p)?;
@@ -115,10 +116,10 @@ fn class(pat: &[u8], at: usize, c: Option<u8>) -> Option<(bool, usize)> {
 			}
 			p += 2;
 		}
-		if c.is_some_and(|c| (lo..=hi).contains(&c)) {
-			hit = true;
+		if let Some(range) = set.get_mut(usize::from(lo)..=usize::from(hi)) {
+			range.fill(!negated);
 		}
 	}
-	let ok = c.is_some_and(|c| c != b'/') && hit != negated;
-	Some((ok, p + 1))
+	set[usize::from(b'/')] = false;
+	Some((set, p + 1))
 }

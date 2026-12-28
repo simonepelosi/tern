@@ -738,6 +738,10 @@ pub fn drawer_meta(app: &Tern) -> Option<String> {
 
 /// `path` as the location line spells it.
 fn tilde(path: &Path) -> String {
+	#[cfg(unix)]
+	if crate::daemon::demo::home().is_some_and(|home| path.starts_with(home)) {
+		return crate::session::display_path(path);
+	}
 	path.to_string_lossy().replace('\\', "/")
 }
 

@@ -1,18 +1,18 @@
 //! Git blame engine: porcelain parsing, relative-time formatting, and
 //! `(repo, path, HEAD)` caching for instant file switching.
 
-#[cfg(desktop)]
+#[cfg(native)]
 use std::{
 	collections::VecDeque,
 	path::{Path, PathBuf},
 	sync::{Arc, LazyLock},
 };
 
-#[cfg(desktop)]
+#[cfg(native)]
 use parking_lot::Mutex;
 use stencil_hash::HashMap;
 
-#[cfg(desktop)]
+#[cfg(native)]
 use crate::{GitConfig, GitError, Repo};
 
 /// The 40-zero SHA git blame emits for uncommitted working-tree lines.
@@ -261,7 +261,7 @@ pub fn format_relative_short(author_time: i64, now_secs: i64) -> String {
 	format!("{years}y")
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 impl Repo {
 	/// Runs `git blame --porcelain -- <rel_path>` and parses the result.
 	pub fn blame(&self, rel_path: &str) -> Result<BlameFile, GitError> {
@@ -279,11 +279,11 @@ impl Repo {
 }
 
 /// Maximum number of `(repo, path, HEAD)` blame files held in memory.
-#[cfg(desktop)]
+#[cfg(native)]
 const CACHE_CAP: usize = 128;
 
 /// Cache key: `(worktree root, repo-relative path, HEAD SHA)`.
-#[cfg(desktop)]
+#[cfg(native)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlameCacheKey {
 	/// Worktree root directory.
@@ -296,19 +296,19 @@ pub struct BlameCacheKey {
 
 /// Bounded FIFO/LRU cache of parsed [`BlameFile`]s keyed by `(repo, path,
 /// HEAD)`.
-#[cfg(desktop)]
+#[cfg(native)]
 pub struct BlameCache {
 	inner: Mutex<BlameCacheInner>,
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 struct BlameCacheInner {
 	entries: HashMap<BlameCacheKey, Arc<BlameFile>>,
 	order:   VecDeque<BlameCacheKey>,
 	cap:     usize,
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 impl BlameCache {
 	/// Creates a cache holding at most `cap` blame files.
 	#[must_use]
@@ -387,7 +387,7 @@ impl BlameCache {
 }
 
 /// Process-wide blame cache shared across file views.
-#[cfg(desktop)]
+#[cfg(native)]
 pub fn shared_cache() -> &'static BlameCache {
 	static CACHE: LazyLock<BlameCache> = LazyLock::new(|| BlameCache::new(CACHE_CAP));
 	&CACHE
@@ -395,7 +395,7 @@ pub fn shared_cache() -> &'static BlameCache {
 
 /// Blames `rel_path` in `repo`, returning a cached result for the current
 /// `HEAD` when available.
-#[cfg(desktop)]
+#[cfg(native)]
 pub fn cached_blame(repo: &Repo, rel_path: &str) -> Result<Arc<BlameFile>, GitError> {
 	let head = repo.head_oid();
 	shared_cache().get_or_load(repo, rel_path, &head)
@@ -403,7 +403,7 @@ pub fn cached_blame(repo: &Repo, rel_path: &str) -> Result<Arc<BlameFile>, GitEr
 
 /// Discovers the repository containing `abs_path` and runs cached blame on it,
 /// returning `(repo_root, rel_path, blame)`.
-#[cfg(desktop)]
+#[cfg(native)]
 pub fn blame_path(
 	abs_path: &Path,
 	config: GitConfig,
@@ -542,7 +542,7 @@ filename src/main.rs
 		assert_eq!(format_relative_short(now - 800 * 86_400, now), "2y");
 	}
 
-	#[cfg(desktop)]
+	#[cfg(native)]
 	#[test]
 	fn cache_keys_by_repo_path_and_head_and_evicts() {
 		let cache = BlameCache::new(2);

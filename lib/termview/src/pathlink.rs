@@ -392,13 +392,16 @@ fn literal(text: &[char], s: usize, e: usize) -> Option<Found> {
 /// `s..e` without trailing punctuation or unbalanced brackets; `None` when
 /// nothing is left.
 fn trim(text: &[char], mut s: usize, mut e: usize) -> Option<(usize, usize)> {
-	loop {
-		if s >= e {
-			return None;
+	// Punctuation and paired wrappers leave the balance unchanged.
+	let mut balance = 0isize;
+	for c in &text[s..e] {
+		match c {
+			'[' => balance += 1,
+			']' => balance -= 1,
+			_ => {},
 		}
-		let t = &text[s..e];
-		let opens = t.iter().filter(|&&c| c == '[').count();
-		let closes = t.iter().filter(|&&c| c == ']').count();
+	}
+	while s < e {
 		match (text[s], text[e - 1]) {
 			(_, '.' | ',' | ':' | ';' | '!' | '?') => e -= 1,
 			// `[path:4]`: a note's brackets around the path.
@@ -406,11 +409,18 @@ fn trim(text: &[char], mut s: usize, mut e: usize) -> Option<(usize, usize)> {
 				s += 1;
 				e -= 1;
 			},
-			(_, ']') if closes > opens => e -= 1,
-			('[', _) if opens > closes => s += 1,
+			(_, ']') if balance < 0 => {
+				e -= 1;
+				balance += 1;
+			},
+			('[', _) if balance > 0 => {
+				s += 1;
+				balance -= 1;
+			},
 			_ => return Some((s, e)),
 		}
 	}
+	None
 }
 
 /// A GitHub-style `#L…` fragment ending the token `s..e`: `#L12`,
@@ -748,6 +758,15 @@ mod tests {
 		);
 		assert_eq!(find("--path=conf/a.toml", "conf"), "conf/a.toml | conf/a.toml | -:-");
 		assert_eq!(find("a b", " "), "none");
+	}
+
+	#[test]
+	fn hover_excludes_nested_wrappers_but_keeps_balanced_route_names() {
+		let line = "[[app/[slug]/page.tsx:12:3...]]?!";
+		assert_eq!(find(line, "12"), "app/[slug]/page.tsx:12:3 | app/[slug]/page.tsx | 12:3");
+		assert_eq!(find(line, "..."), "none");
+		assert_eq!(find("app/[slug]]].]...", "slug"), "app/[slug] | app/[slug] | -:-");
+		assert_eq!(find("[[[id]/page.tsx...", "id"), "[id]/page.tsx | [id]/page.tsx | -:-");
 	}
 
 	#[test]

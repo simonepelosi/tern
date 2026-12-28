@@ -705,19 +705,20 @@ impl Daemon {
 					let line = pane.command.as_deref();
 					self.filter_reopen(pane.pane, &pane.cwd, &pane.program, line, opening)
 				};
-				let relaunch = state::relaunch(&pane.program, &pane.args, handle, reopen, filter)
-					.or_else(|| {
-						pane
-							.exited
-							.is_none()
-							.then(|| state::rerun(&pane.program, &pane.args))
-							.flatten()
-					});
+				let relaunch =
+					state::relaunch(&pane.program, &pane.args, &pane.cwd, handle, reopen, filter)
+						.or_else(|| {
+							pane
+								.exited
+								.is_none()
+								.then(|| state::rerun(&pane.program, &pane.args))
+								.flatten()
+						});
 				let relaunched = relaunch.is_some();
 				let args = relaunch.unwrap_or_else(login);
 				let typed = (pane.cut_off || running)
 					.then(|| {
-						state::typed_reopen(&pane.program, &pane.args, handle, reopen, filter)
+						state::typed_reopen(&pane.program, &pane.args, &pane.cwd, handle, reopen, filter)
 							.or_else(|| state::typed_rerun(&pane.args, pane.command.as_deref()))
 					})
 					.flatten();

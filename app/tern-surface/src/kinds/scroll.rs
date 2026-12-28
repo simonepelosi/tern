@@ -1,13 +1,13 @@
 //! Scroll areas (`docs/src/elements/layout.md`).
 //!
 //! `scroll` is a box that scrolls its children inside its `max.h` (or the
-//! height a parent gives it) instead of cutting them, with kit's thin overlay
-//! scrollbar ([`stencil_kit::scrollbar`] geometry).
+//! height a parent gives it) instead of cutting them, with kit's shared
+//! overlay scrollbar ([`stencil_kit::Scrollbar`], `.kit-bar`).
 //!
 //! - `variant: "bar"` (default): the thumb shows while the user scrolls the
 //!   view (not for the program's `scroll` op), when the pointer comes in and
-//!   once when it first has something to scroll, then fades; its 12px band
-//!   takes a press and drags like a native scrollbar. `bar: "always"` keeps it
+//!   once when it first has something to scroll, then fades; hovering or
+//!   dragging raises the floating glass platter. `bar: "always"` keeps it
 //!   showing.
 //! - `variant: "fade"`: the edges where content continues fade out, and a "N
 //!   more ↓" chip counts the children wholly below the fold; a click on it
@@ -27,7 +27,7 @@
 //!
 //! DOM: `div.sf-scroll[.fade][.stick][.can][.always]` holding
 //! `div.sf-scroll-view` (the children's slot; `role=log` when stuck),
-//! `div.sf-scroll-bar(aria-hidden) > div.sf-scroll-thumb`,
+//! `div.kit-bar(aria-hidden)`,
 //! `button.sf-scroll-more` and `div.sf-scroll-dock > button.sf-scroll-jump`.
 //!
 //! Everything here is the viewer's, so an inert surface scrolls the same.
@@ -41,11 +41,9 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use stencil_hash::HashSet;
 use stencil_i18n::tr;
-use stencil_kit::scrollbar;
+use stencil_kit::{Scrollbar, ScrollbarHandle};
 use stencil_term::Node;
-use stencil_ui::{
-	Document, EventKind, NodeId, PointerButton, ScrollBehavior, Tag, TimerId, css::Property as P,
-};
+use stencil_ui::{Document, EventKind, NodeId, PointerButton, ScrollBehavior, Tag, TimerId};
 use tern_icons::Icon;
 
 use crate::{
@@ -67,10 +65,8 @@ const SETTLE_MS: f64 = 120.0;
 struct Scroll {
 	/// The scroller: the children's slot.
 	view:    NodeId,
-	/// The thumb's track and grab band.
-	bar:     NodeId,
-	/// The thumb.
-	thumb:   NodeId,
+	/// Shared overlay scrollbar attached to [`Self::view`].
+	bar:     ScrollbarHandle,
 	/// The "N more" chip (`fade`).
 	more:    NodeId,
 	/// Its count and words.
@@ -93,15 +89,6 @@ struct Scroll {
 	pinned:  Option<bool>,
 	/// What was last written, so unchanged refreshes write nothing.
 	shown:   Shown,
-	/// Which of the two flash animations ran last (restarting it takes the
-	/// other name).
-	flash:   bool,
-	/// The program's `scroll` op moved the view: its Scroll event, still to
-	/// come, shows no thumb (only the user's scrolling does).
-	quiet:   bool,
-	/// Where in the thumb the pointer holds it while dragging (window px
-	/// from the thumb's top).
-	grab:    Option<f32>,
 	/// `report: true`: the program hears where the view rests.
 	report:  bool,
 	/// The rest that sends `scroll`, while the view moves.
@@ -112,14 +99,12 @@ struct Scroll {
 #[derive(Default, PartialEq)]
 struct Shown {
 	/// The view has something to scroll.
-	can:   bool,
-	/// The thumb's top and length in the track (window px).
-	thumb: Option<(f32, f32)>,
+	can:  bool,
 	/// Children wholly below the fold (`fade` without `stick`), when the
 	/// view has more below.
-	more:  Option<usize>,
+	more: Option<usize>,
 	/// Children not seen yet, while unpinned (`stick`).
-	new:   Option<usize>,
+	new:  Option<usize>,
 }
 
 /// How a `stick: "end"` view keeps to its end.
@@ -214,9 +199,11 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 		s.noun = noun;
 		s.relabel = true;
 	}
+	let always = p.str("bar") == Some("always");
 	ui.toggle_class(el, "fade", s.fade);
 	ui.toggle_class(el, "stick", stick);
-	ui.toggle_class(el, "always", p.str("bar") == Some("always"));
+	ui.toggle_class(el, "always", always);
+	s.bar.set_always(ui, always);
 	if stick {
 		ui.set_attr(s.view, "role", "log");
 	} else {
@@ -250,9 +237,7 @@ fn build(cx: &mut Cx<'_>, id: &str, m: &mut Mounted) {
 	let ui = &mut *cx.ui;
 	ui.add_class(el, "scroll");
 	let view = div(ui, el, "sf-scroll-view");
-	let bar = div(ui, el, "sf-scroll-bar");
-	ui.set_attr(bar, "aria-hidden", "true");
-	let thumb = div(ui, bar, "sf-scroll-thumb");
+	let bar = Scrollbar::attach(ui, el, view);
 	let more = ui.create(Tag::Button);
 	ui.add_class(more, "sf-scroll-more");
 	ui.set_attr(more, "title", tr!("scroll.scroll_down"));
@@ -276,7 +261,6 @@ fn build(cx: &mut Cx<'_>, id: &str, m: &mut Mounted) {
 	m.state = Some(Box::new(Scroll {
 		view,
 		bar,
-		thumb,
 		more,
 		more_n,
 		more_w,
@@ -289,34 +273,23 @@ fn build(cx: &mut Cx<'_>, id: &str, m: &mut Mounted) {
 		pin: Pin::default(),
 		pinned: None,
 		shown: Shown::default(),
-		flash: false,
-		quiet: false,
-		grab: None,
 		report: false,
 		settle: None,
 	}));
 	m.fit = Some(FitWhen { resize: true, box_size: true, ..FitWhen::default() });
-	hook(cx, id, el, view, bar, more, jump);
+	hook(cx, id, view, more, jump);
 }
 
-/// Hooks scrolling, the pointer coming in, the thumb's drag and the chip
-/// and pill clicks of node `id`.
-fn hook(
-	cx: &mut Cx<'_>,
-	id: &str,
-	el: NodeId,
-	view: NodeId,
-	bar: NodeId,
-	more: NodeId,
-	jump: NodeId,
-) {
+/// Hooks scrolling and the chip and pill clicks of node `id` (the overlay
+/// scrollbar itself is driven by [`Scrollbar`]).
+fn hook(cx: &mut Cx<'_>, id: &str, view: NodeId, more: NodeId, jump: NodeId) {
 	let key = id.to_owned();
 	let rc = Rc::downgrade(cx.rc);
 	cx.on(view, EventKind::Scroll, move |st: &mut State, ui, ev| {
 		if ev.target != view {
 			return;
 		}
-		let (zoom, listens) = (st.zoom, st.host.listens);
+		let listens = st.host.listens;
 		let Some(m) = st.nodes.get_mut(&key) else {
 			return;
 		};
@@ -327,12 +300,11 @@ fn hook(
 			// Content changed above and the offset followed it: what shows
 			// did not move, so it is not the user's scroll.
 			s.pin.top = ui.node(view).scroll[1];
-		} else if !std::mem::take(&mut s.quiet) {
-			flash(ui, s);
+		} else {
 			// The user scrolls: where they go decides again.
 			s.pin.held = false;
 		}
-		refresh(ui, m, zoom);
+		refresh(ui, m);
 		// The program hears where the view rests, once per stretch of
 		// scrolling.
 		if !ev.anchored
@@ -348,64 +320,6 @@ fn hook(
 			s.settle = Some(view::after(ui, view, &rc, SETTLE_MS, move |st, ui| report(st, ui, &key)));
 		}
 	});
-	let key = id.to_owned();
-	cx.on(el, EventKind::PointerEnter, move |st: &mut State, ui, _ev| {
-		if let Some(s) = st.nodes.get_mut(&key).and_then(scroll_of) {
-			flash(ui, s);
-		}
-	});
-	let key = id.to_owned();
-	cx.on(bar, EventKind::PointerDown, move |st: &mut State, ui, ev| {
-		if ev.button != PointerButton::Primary {
-			return;
-		}
-		ev.stop();
-		ev.prevent();
-		ev.keep_focus();
-		let Some(s) = st.nodes.get_mut(&key).and_then(scroll_of) else {
-			return;
-		};
-		let Some((top, len)) = s.shown.thumb else {
-			return;
-		};
-		let y = ev.y - ui.rect(bar).raw().y;
-		// On the thumb it holds where pressed; elsewhere the thumb centers
-		// under the pointer first.
-		let grab = if (top..top + len).contains(&y) {
-			y - top
-		} else {
-			len / 2.0
-		};
-		s.grab = Some(grab);
-		ui.add_class(bar, "held");
-		drag(ui, s, y);
-	});
-	let key = id.to_owned();
-	cx.on(bar, EventKind::PointerMove, move |st: &mut State, ui, ev| {
-		let Some(s) = st.nodes.get_mut(&key).and_then(scroll_of) else {
-			return;
-		};
-		if s.grab.is_none() {
-			return;
-		}
-		if ui.input().pressed() != Some(PointerButton::Primary) {
-			s.grab = None;
-			ui.remove_class(bar, "held");
-			return;
-		}
-		ev.stop();
-		let y = ev.y - ui.rect(bar).raw().y;
-		drag(ui, s, y);
-	});
-	for kind in [EventKind::PointerUp, EventKind::PointerCancel] {
-		let key = id.to_owned();
-		cx.on(bar, kind, move |st: &mut State, ui, _ev| {
-			if let Some(s) = st.nodes.get_mut(&key).and_then(scroll_of) {
-				s.grab = None;
-			}
-			ui.remove_class(bar, "held");
-		});
-	}
 	for button in [more, jump] {
 		cx.on(button, EventKind::PointerDown, |_: &mut State, _ui, ev| {
 			if ev.button == PointerButton::Primary {
@@ -426,7 +340,6 @@ fn hook(
 	let key = id.to_owned();
 	cx.on(jump, EventKind::Click, move |st: &mut State, ui, ev| {
 		ev.stop();
-		let zoom = st.zoom;
 		let Some(m) = st.nodes.get_mut(&key) else {
 			return;
 		};
@@ -438,30 +351,8 @@ fn hook(
 		s.pin.seen.clear();
 		// Pinned again: the pill goes at once and [`refresh`] takes the
 		// view to the end (gliding there, following what arrives meanwhile).
-		refresh(ui, m, zoom);
+		refresh(ui, m);
 	});
-}
-
-/// Scrolls so the thumb's grabbed point sits at `y` px down the track.
-fn drag(ui: &mut Document, s: &Scroll, y: f32) {
-	let (Some(grab), Some((_, len))) = (s.grab, s.shown.thumb) else {
-		return;
-	};
-	let track = ui.box_size(s.bar).h;
-	let max = ui.max_scroll(s.view)[1];
-	let to = scrollbar::offset_at(track, len, y - grab, f64::from(max)) as f32;
-	ui.scroll_to(s.view, 0.0, to, ScrollBehavior::Instant);
-}
-
-/// Restarts the thumb's show-then-fade, when there is something to scroll.
-fn flash(ui: &mut Document, s: &mut Scroll) {
-	if !s.shown.can {
-		return;
-	}
-	let (on, off) = if s.flash { ("fb", "fa") } else { ("fa", "fb") };
-	ui.remove_class(s.bar, off);
-	ui.add_class(s.bar, on);
-	s.flash = !s.flash;
 }
 
 /// Sends `scroll` for node `id`: where its view rests, its size and its
@@ -493,9 +384,9 @@ fn report(st: &mut State, ui: &Document, id: &str) {
 
 /// Notes that the program's `scroll` op moved `m`'s view (when `m` is a
 /// `scroll` node), so the Scroll event it queued leaves the thumb hidden.
-pub(crate) fn program_scrolled(m: &mut Mounted) {
+pub(crate) fn program_scrolled(ui: &mut Document, m: &mut Mounted) {
 	if let Some(s) = scroll_of(m) {
-		s.quiet = true;
+		s.bar.set_quiet(ui);
 	}
 }
 
@@ -522,16 +413,17 @@ pub(crate) fn hold(ui: &mut Document, m: &mut Mounted) -> bool {
 
 /// The fold `m` was unpinned for ([`hold`]) has settled: its end pins again
 /// if it is in view.
-pub(crate) fn release(ui: &mut Document, m: &mut Mounted, zoom: f32) {
+pub(crate) fn release(ui: &mut Document, m: &mut Mounted) {
 	if let Some(s) = scroll_of(m) {
 		s.pin.held = false;
-		refresh(ui, m, zoom);
+		refresh(ui, m);
 	}
 }
 
-/// Pins the view of `m` to its end while stuck there, then draws the thumb,
-/// the fades, the chip and the pill for where it is. Layout is up to date.
-fn refresh(ui: &mut Document, m: &mut Mounted, zoom: f32) {
+/// Pins the view of `m` to its end while stuck there, then syncs the shared
+/// scrollbar, the fades, the chip and the pill for where it is. Layout is up
+/// to date.
+fn refresh(ui: &mut Document, m: &mut Mounted) {
 	let el = m.el;
 	let Some(s) = scroll_of(m) else {
 		return;
@@ -554,12 +446,12 @@ fn refresh(ui: &mut Document, m: &mut Mounted, zoom: f32) {
 		s.pin.top = top;
 	}
 	let client = ui.client_size(view).h;
-	let total = ui.scroll_size(view).h;
 	let bottom = top + client;
 	let can = max > 0.5;
 	let down = top < max - SLACK;
 	ui.toggle_class(view, "up", top > 0.5);
 	ui.toggle_class(view, "down", down);
+	s.bar.sync_flash(ui);
 	// The drawn children (by their `data-id`; a hidden one has no box, a
 	// leaving one no id) wholly below the fold, and those of them not seen
 	// yet while unpinned; the others count as seen.
@@ -589,29 +481,11 @@ fn refresh(ui: &mut Document, m: &mut Mounted, zoom: f32) {
 	s.pin.caught = false;
 	let more = (s.fade && !s.pin.stick && down).then_some(below);
 	let new = counting.then_some(new);
-	let thumb = if can {
-		let track = ui.box_size(s.bar).h;
-		scrollbar::thumb(track, f64::from(client), f64::from(total), f64::from(top))
-	} else {
-		None
-	};
-	let shown = Shown { can, thumb, more, new };
+	let shown = Shown { can, more, new };
 	if shown == s.shown && !s.relabel {
 		return;
 	}
-	if can && !s.shown.can {
-		// Overflowing for the first time: show the bar once, as a scroll
-		// view does when it appears.
-		s.shown.can = true;
-		flash(ui, s);
-	}
 	ui.toggle_class(el, "can", can);
-	if let Some((t, len)) = thumb
-		&& s.shown.thumb != thumb
-	{
-		let z = zoom.max(0.01);
-		ui.style(s.thumb).set(P::Top, t / z).set(P::Height, len / z);
-	}
 	if more != s.shown.more || s.relabel {
 		label_more(ui, s, more);
 	}
@@ -678,7 +552,7 @@ fn label_new(ui: &mut Document, s: &Scroll, new: Option<usize>) {
 /// Pins a stuck view to its end and redraws its bar, fades, chip and pill
 /// after the level's fits are laid out (children growing, a resize).
 pub fn settle(cx: &mut Cx<'_>, m: &mut Mounted) {
-	refresh(cx.ui, m, cx.st.zoom);
+	refresh(cx.ui, m);
 }
 
 /// A `div.<class>` appended to `parent`.

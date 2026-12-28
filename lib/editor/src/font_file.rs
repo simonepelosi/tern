@@ -538,12 +538,10 @@ pub fn build_sample_layout(
 
 #[cfg(test)]
 mod tests {
-	use std::path::PathBuf;
-
 	use super::*;
 
 	fn bundled_font(name: &str) -> Vec<u8> {
-		let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+		let path = stencil_checkout::crate_dir!()
 			.join("../theme-geist/fonts")
 			.join(name);
 		std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))

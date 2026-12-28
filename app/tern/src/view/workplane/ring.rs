@@ -953,11 +953,14 @@ fn chip(app: &mut Tern, id: u64) {
 				.map(|r| r.sheet)
 		});
 	let name = turned.map(|sheet| {
-		let card = super::chrome::title(app, sheet);
+		let card = super::chrome::title(app, sheet).map(std::borrow::Cow::Borrowed);
 		card
 			.or_else(|| app.session.pane(sheet).and_then(|p| p.title()))
 			.filter(|t| !t.is_empty())
-			.map_or_else(|| tr!("stage.workplane_ring.agent").into_owned(), str::to_owned)
+			.map_or_else(
+				|| tr!("stage.workplane_ring.agent").into_owned(),
+				std::borrow::Cow::into_owned,
+			)
 	});
 	let Tern { ui, stage, .. } = app;
 	let Some(view) = stage.registered_mut::<crate::view::workplane::WorkplaneView>(id) else {

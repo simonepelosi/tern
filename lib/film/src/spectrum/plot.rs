@@ -128,12 +128,7 @@ pub(super) fn save(lua: &Lua, s: &Signal, (path, spec): (String, Value)) -> Resu
 	let chart: Chart = lua.from_value(spec)?;
 	let mut doc = Document::new();
 	doc.fonts
-		.add_face_data(
-			"Geist",
-			include_bytes!("../../../theme-geist/fonts/GeistVariable.ttf").as_slice(),
-			(100., 900.),
-			false,
-		)
+		.add_face_data("Geist", stencil_fonts_geist::GEIST.as_slice(), (100., 900.), false)
 		.map_err(|e| Error::runtime(e.to_string()))?;
 	doc.set_viewport(chart.width as f32, chart.height as f32, 1.);
 	let errors = doc.add_sheet("spectrum.css", &chart.css);

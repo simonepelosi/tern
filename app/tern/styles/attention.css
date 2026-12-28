@@ -507,6 +507,9 @@
 		/* Clear leads the header; Chat and ⋯ sit before Done on their pages */
 		.at-clear,
 		.at-hb {
+			&[hidden] {
+				display: none;
+			}
 			flex: none;
 			display: inline-flex;
 			align-items: center;
@@ -905,6 +908,9 @@
 
 		/* Carly is the sheet's only footer. */
 		.at-dock {
+			&[hidden] {
+				display: none;
+			}
 			flex: 1;
 			min-width: 0;
 			display: flex;

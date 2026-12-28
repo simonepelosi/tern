@@ -1,3 +1,12 @@
+[file_contents.title]
+en = "Contents"
+
+[file_contents.empty]
+en = "No headings yet"
+
+[file_contents.untitled]
+en = "Untitled heading"
+
 [file_toolbar.file]
 en = "File"
 ar = "ملف"

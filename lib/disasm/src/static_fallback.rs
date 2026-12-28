@@ -1361,15 +1361,23 @@ fn parse_elf(module: &str, bytes: &[u8]) -> Result<StaticSnapshot> {
 	}
 	segments.sort_by_key(|s| s.start_ea);
 
-	// Parse .symtab (SHT_SYMTAB = 2) and .dynsym (SHT_DYNSYM = 11).
+	// Parse .symtab (SHT_SYMTAB = 2) and .dynsym (SHT_DYNSYM = 11). ELF allows
+	// one of each, so only the first non-empty one is read: headers may alias
+	// the same table, which would multiply MAX_SYMBOLS by the section count.
 	let mut functions = Vec::new();
 	let mut imports = Vec::new();
 	let mut exports = Vec::new();
+	let mut seen_symtab = false;
+	let mut seen_dynsym = false;
 	for sec in &sections {
-		if sec.sh_type != 2 && sec.sh_type != 11 {
+		let (is_dyn, seen) = match sec.sh_type {
+			2 => (false, &mut seen_symtab),
+			11 => (true, &mut seen_dynsym),
+			_ => continue,
+		};
+		if *seen {
 			continue;
 		}
-		let is_dyn = sec.sh_type == 11;
 		let strtab = sections
 			.get(sec.link as usize)
 			.and_then(|s| slice_range(bytes, s.offset, s.size))
@@ -1388,6 +1396,7 @@ fn parse_elf(module: &str, bytes: &[u8]) -> Result<StaticSnapshot> {
 			continue;
 		};
 		let count = (table.len() / sym_size).min(MAX_SYMBOLS);
+		*seen = count > 0;
 		for i in 0..count {
 			let off = i * sym_size;
 			let (st_name, st_info, st_shndx, st_value, st_size) = if is_64 {
@@ -2779,6 +2788,58 @@ mod tests {
 		assert_eq!(w_snap.meta.format, "WebAssembly");
 		assert_eq!(w_snap.exports.len(), 1);
 		assert_eq!(w_snap.exports[0].name, "run");
+	}
+
+	#[test]
+	fn elf_reads_one_symbol_table_of_each_kind() {
+		const STRTAB: &[u8] = b"\0exported\0puts\0local\0";
+		let symbol = |name: u32, info: u8, shndx: u16, value: u64| {
+			let mut sym = [0u8; 24];
+			sym[0..4].copy_from_slice(&name.to_le_bytes());
+			sym[4] = info;
+			sym[6..8].copy_from_slice(&shndx.to_le_bytes());
+			sym[8..16].copy_from_slice(&value.to_le_bytes());
+			sym
+		};
+		let section = |sh_type: u32, offset: usize, size: usize| {
+			let mut sec = [0u8; 64];
+			sec[4..8].copy_from_slice(&sh_type.to_le_bytes());
+			sec[24..32].copy_from_slice(&(offset as u64).to_le_bytes());
+			sec[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+			sec[40..44].copy_from_slice(&1u32.to_le_bytes()); // sh_link = string table
+			sec[56..64].copy_from_slice(&24u64.to_le_bytes()); // sh_entsize
+			sec
+		};
+
+		let mut elf = minimal_elf64();
+		let strtab = elf.len();
+		elf.extend_from_slice(STRTAB);
+		let dynsym = elf.len();
+		elf.extend_from_slice(&symbol(1, 0x12, 1, 0x40_1010)); // GLOBAL FUNC "exported"
+		elf.extend_from_slice(&symbol(10, 0x12, 0, 0)); // undefined GLOBAL FUNC "puts"
+		let symtab = elf.len();
+		elf.extend_from_slice(&symbol(15, 0x02, 1, 0x40_1020)); // LOCAL FUNC "local"
+		let shoff = elf.len();
+		let sections = [
+			section(0, 0, 0),
+			section(3, strtab, STRTAB.len()),
+			section(11, dynsym, 0), // empty: must not hide the real table
+			section(11, dynsym, 48),
+			section(11, dynsym, 48), // alias
+			section(2, symtab, 24),
+			section(11, dynsym, 48), // alias
+		];
+		elf.extend_from_slice(sections.as_flattened());
+		elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+		elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+		elf[60..62].copy_from_slice(&(sections.len() as u16).to_le_bytes()); // e_shnum
+
+		let snap = analyze_static_bytes("app", Path::new("app"), &elf, None).unwrap();
+		let exports: Vec<_> = snap.exports.iter().map(|e| e.name.as_str()).collect();
+		let imports: Vec<_> = snap.imports.iter().map(|i| i.name.as_str()).collect();
+		assert_eq!(exports, ["exported"]);
+		assert_eq!(imports, ["puts"]);
+		assert!(snap.functions.iter().any(|f| f.name == "local"));
 	}
 
 	fn sample_snapshot() -> StaticSnapshot {

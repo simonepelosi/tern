@@ -1,25 +1,40 @@
-# What an agent says it is doing (OSC 7501 msg) under its tab's name, with Settings › Appearance ›
-# Show agent activity in tabs (vtabs.rs, tabbar.rs): side tabs wrap it to a second line in meta
-# ink, Rail puts it on the tab's second line in place of the state and directory. It shows while
-# the agent works or waits on you; a shell tab and an agent that says nothing keep one line. The
-# last tab is an omp chat that reports no text: the step over its composer stands in. Off (the
-# default) first, for the comparison.
+# What a tab's agent says (OSC 7501 msg) under the tab's name, else its state in words, with
+# Settings › Appearance › Show agent activity in tabs (tabrow.rs Line): side tabs put it on a
+# second line in meta ink, Rail puts the agent's own text on the tab's second line in place of the
+# state and directory. In order: working with text and without, needs approval without text, asking
+# with a long question, failed with text and without, a split whose unfocused pane is blocked, an
+# omp chat that reports no text (the step over its composer stands in), a shell with nothing to
+# say. Off (the default) first, for the comparison.
 ready
 tabs vertical
 feed "goldens/fixtures/status-activity.txt"
 tab new
 ready
-feed "goldens/fixtures/status-progress.txt"
-tab new
-ready
-feed "goldens/fixtures/status-blocked.txt"
-tab new
-ready
 feed "goldens/fixtures/status-working.txt"
+tab new
+ready
+feed "goldens/fixtures/status-permission.txt"
+tab new
+ready
+feed "goldens/fixtures/status-question.txt"
+tab new
+ready
+feed "goldens/fixtures/status-error.txt"
+tab new
+ready
+feed "goldens/fixtures/status-failed.txt"
+tab new
+ready
+split right
+feed "goldens/fixtures/status-blocked.txt"
+focus left
+feed "goldens/fixtures/status-progress.txt"
 tab new
 ready
 surface-play "goldens/fixtures/omp-activity.jsonl" until 1
 feed "goldens/fixtures/status-working.txt"
+tab new
+ready
 wait 400
 shot tab-activity-off
 tabs activity on

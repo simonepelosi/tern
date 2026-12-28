@@ -365,13 +365,26 @@ pub fn claims(id_token: &str) -> Result<Account, String> {
 	})
 }
 
-/// The HTTP agent for Stencil (the issuer, the updater): rustls with the
-/// platform's trust store, connecting within 10 s, non-2xx statuses as
-/// responses, redirects not followed, over TCP connections that read an
-/// answer the server reset after rather than fail ([`tcp`]). `total`
-/// bounds each request, headers and body (`None`: only the body, within an
-/// hour: a download).
+/// The HTTP agent for Stencil: rustls with the platform's trust store,
+/// connecting within 10 s, non-2xx statuses as responses, redirects not
+/// followed, over TCP connections that read an answer the server reset
+/// after rather than fail ([`tcp`]). `total` bounds each request, headers
+/// and body (`None`: only the body, within an hour: a download).
 pub(crate) fn http_agent(total: Option<Duration>) -> ureq::Agent {
+	http_agent_with(total, None)
+}
+
+/// The build service's agent for `url`, falling back to macOS proxy settings
+/// only when the process has no proxy environment overrides.
+pub(crate) fn build_http_agent(url: &str, total: Option<Duration>) -> ureq::Agent {
+	let proxy = stencil_net::infra::system_proxy_for(url)
+		.and_then(|proxy| ureq::Proxy::new(proxy.as_str()).ok());
+	http_agent_with(total, proxy)
+}
+
+/// Shares the Stencil transport, keeping ureq's environment proxy unless
+/// a system proxy has been selected for this request.
+fn http_agent_with(total: Option<Duration>, system_proxy: Option<ureq::Proxy>) -> ureq::Agent {
 	let tls = TlsConfig::builder()
 		.provider(TlsProvider::Rustls)
 		.root_certs(RootCerts::PlatformVerifier)
@@ -384,9 +397,13 @@ pub(crate) fn http_agent(total: Option<Duration>) -> ureq::Agent {
 		.timeout_recv_body(total.is_none().then_some(Duration::from_hours(1)))
 		.http_status_as_error(false)
 		.max_redirects(0)
-		.user_agent(format!("Tern/{}", crate::VERSION))
-		.build();
-	ureq::Agent::with_parts(config, tcp::connector(), stencil_thread::ureq::Resolver)
+		.user_agent(format!("Tern/{}", crate::VERSION));
+	let config = if let Some(proxy) = system_proxy {
+		config.proxy(Some(proxy))
+	} else {
+		config
+	};
+	ureq::Agent::with_parts(config.build(), tcp::connector(), stencil_thread::ureq::Resolver)
 }
 
 /// Posts `form` to `{origin}{path}`: the status and body.

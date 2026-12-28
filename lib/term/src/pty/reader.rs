@@ -194,6 +194,11 @@ impl Shared {
 		}
 	}
 
+	/// What wakes the consumer.
+	pub(super) const fn waker(&self) -> &Wake {
+		&self.wake
+	}
+
 	/// Whether the queue or the reader's current batch holds more output.
 	pub(super) fn pending(&self) -> bool {
 		let queue = self.queue.lock();

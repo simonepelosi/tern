@@ -1,0 +1,1 @@
+\e]2;🔐 DEPLOY: Ship the staging build\a\e]7501;state=blocked:kind=permission:app=omp\a\e[1mRun\e[0m just deploy staging \e[2m·\e[0m Allow? (y/n) \e[?25h

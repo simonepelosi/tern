@@ -148,7 +148,10 @@ impl Session {
 			changed |= follow_ratios(&mut tab.root, &root);
 		}
 		if let Some(name) = name {
+			let (space, id) = (tab.space, tab.id);
 			tab.name = Some(name);
+			// A tab named by its session would show that name instead.
+			self.unlink_tab_name(space, id);
 			changed = true;
 		}
 		changed

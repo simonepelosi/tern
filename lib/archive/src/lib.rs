@@ -870,7 +870,7 @@ impl<'a> Archive<'a> {
 					.ok_or_else(|| Error::NotFound(entry.path.clone()))?;
 				archive.read_with_password(target, limits, effective_pw)
 			},
-			Inner::Tar(archive) => archive.read_entry(entry.index, limits),
+			Inner::Tar(archive) => archive.read_entry(entry.index, limits, &entry.path),
 			Inner::SevenZ(archive) => archive
 				.read_entry(entry.index, limits, effective_pw)
 				.map(Cow::Owned),
@@ -880,7 +880,7 @@ impl<'a> Archive<'a> {
 			Inner::Iso(archive) => archive.read_entry(entry.index, limits),
 			Inner::Cpio(archive) => archive.read_entry(entry.index, limits),
 			Inner::UnixAr(archive) => archive.read_entry(entry.index, limits),
-			Inner::Deb(archive) => archive.read_entry(entry.index, limits),
+			Inner::Deb(archive) => archive.read_entry(entry.index, limits, &entry.path),
 			Inner::Lzh(archive) => archive.read_entry(entry.index, limits),
 			Inner::Arj(archive) => archive.read_entry(entry.index, limits),
 			Inner::Xar(archive) => archive.read_entry(entry.index, limits),

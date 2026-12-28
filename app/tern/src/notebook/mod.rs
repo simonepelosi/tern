@@ -5,7 +5,7 @@
 //! process targets: the daemon serves it to other hosts' windows and this
 //! machine's view calls it directly.
 
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod host;
 
 use std::path::{Path, PathBuf};

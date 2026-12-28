@@ -325,7 +325,7 @@ html.glass {
 /* Geist's native scrollbars are compact unless a component overrides them. */
 * {
 	scrollbar-width: thin;
-	scrollbar-color: var(--l3) transparent;
+	scrollbar-color: var(--t3) transparent;
 }
 html,
 body {

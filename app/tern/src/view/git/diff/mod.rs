@@ -17,7 +17,8 @@
 //!   missing-LFS cards.
 //! - [`rendered`]: a Markdown file's change drawn as documents, its changed
 //!   blocks and words marked (Rendered Markdown), in place of the rows.
-//! - [`minimap`]: the change rail beside the rows, their scrollbar.
+//! - [`minimap`]: the shared overlay scrollbar (`.kit-bar`) over the rows,
+//!   carrying find-hit marks while searching.
 //! - [`history`]: the file's commits (History mode).
 //! - [`phone`]: the page it is on the phone: one control row, a pinned hunk bar
 //!   and a floating thumb bar instead of the header and the floating
@@ -48,6 +49,7 @@ use stencil_git::{
 	repo::{Open, OpenMode},
 };
 use stencil_i18n::tr;
+use stencil_kit::{Scrollbar, ScrollbarHandle};
 use stencil_math::Vec2;
 use stencil_ui::{Document, EventKind, Key, Modifiers, NodeId, ScrollBehavior, ScrollPhase, ui};
 
@@ -69,13 +71,24 @@ use crate::{
 };
 
 /// Long-lived renderer endpoints: the surface, scroll viewport, virtual
-/// model and rail. The markup owns the ordinary presentation slots.
-#[derive(Clone, Copy, Debug, Default)]
+/// model and shared scrollbar. The markup owns the ordinary presentation slots.
+#[derive(Clone, Copy, Debug)]
 struct Nodes {
 	root:   NodeId,
 	scroll: NodeId,
 	space:  NodeId,
-	mini:   NodeId,
+	bar:    Option<ScrollbarHandle>,
+}
+
+impl Default for Nodes {
+	fn default() -> Self {
+		Self {
+			root:   NodeId::default(),
+			scroll: NodeId::default(),
+			space:  NodeId::default(),
+			bar:    None,
+		}
+	}
 }
 
 /// Resolve a fixed, direct child of the frame. Never search through the
@@ -90,7 +103,7 @@ fn child(ui: &Document, host: NodeId, class: &str) -> NodeId {
 
 impl Nodes {
 	fn body(self, ui: &Document) -> NodeId {
-		ui.parent(self.mini).expect("rail inside diff body")
+		ui.parent(self.view(ui)).expect("view inside diff body")
 	}
 
 	fn view(self, ui: &Document) -> NodeId {
@@ -117,8 +130,6 @@ pub struct Diff {
 	media:    media::Media,
 	/// A Markdown change drawn rendered.
 	rendered: rendered::Rendered,
-	/// What the minimap's marks stand for.
-	mini:     minimap::Mini,
 	/// The unrounded text size (px) while a pinch is under way.
 	pinch:    Option<f32>,
 	/// The comment being written (a review's).
@@ -173,7 +184,6 @@ pub fn mount(app: &mut Tern, id: u64) {
 	let mut view = NodeId::default();
 	let mut scroll = NodeId::default();
 	let mut space = NodeId::default();
-	let mut mini = NodeId::default();
 	let mut cmt = NodeId::default();
 	let root = ui!(retain ui, surface =>
 		<div class="kd">
@@ -192,12 +202,17 @@ pub fn mount(app: &mut Tern, id: u64) {
 					</div>
 					<div class="kd-state"/>
 				</div>
-				<div ref={&mut mini} class="kd-mini"/>
 			</div>
 			<div class="kd-foot"/>
 			<div ref={&mut cmt} class="kd-cmt"/>
 		</div>
 	);
+	let scrollbar = Scrollbar::attach(ui, view, scroll)
+		.add_class(ui, "kd-mini")
+		.observe_content(ui, space)
+		.on_mark(ui, move |doc, hit| {
+			crate::view::defer(doc, move |app| minimap::jump(app, id, hit));
+		});
 	ui.on(scroll, EventKind::Scroll, move |doc, _| {
 		// The minimap and phone pin patch themselves.
 		crate::view::defer_tracked(doc, move |app| body::scrolled(app, id));
@@ -212,10 +227,6 @@ pub fn mount(app: &mut Tern, id: u64) {
 			crate::view::defer(doc, move |app| body::enter(app, id));
 		}
 	});
-	ui.on(mini, EventKind::PointerDown, move |doc, ev| minimap::press(doc, id, mini, ev));
-	ui.on(mini, EventKind::PointerMove, move |doc, ev| minimap::drag(doc, id, mini, ev));
-	ui.on(mini, EventKind::PointerUp, move |doc, _| minimap::release(doc, id, mini));
-	ui.on(mini, EventKind::PointerLeave, move |doc, _| minimap::leave(doc, mini));
 	head::install(ui, root, id);
 	phone::install(ui, root, id);
 	comments::install(ui, cmt, id);
@@ -259,7 +270,7 @@ pub fn mount(app: &mut Tern, id: u64) {
 	});
 	ui.set_state(root, false);
 	if let Some(diff) = surface_mut(app, id) {
-		diff.n = Nodes { root, scroll, space, mini };
+		diff.n = Nodes { root, scroll, space, bar: Some(scrollbar) };
 	}
 	app.ui.on(root, EventKind::Magnify, move |doc, ev| {
 		// An image view zooms under its own pinch.
@@ -272,7 +283,6 @@ pub fn mount(app: &mut Tern, id: u64) {
 		let y = ev.y;
 		crate::view::defer(doc, move |app| pinch(app, id, scale, phase, y));
 	});
-	minimap::install(app, id);
 }
 
 /// The text size the diff and the whole file show (px): the file blocks'.

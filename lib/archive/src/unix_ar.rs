@@ -324,12 +324,17 @@ impl<'a> DebArchive<'a> {
 		Ok((Self { outer, tars, sources }, entries))
 	}
 
-	/// Reads the entry at `index` under `limits`.
-	pub(crate) fn read_entry(&self, index: usize, limits: Limits) -> Result<Cow<'a, [u8]>, Error> {
+	/// Reads the entry at `index` under `limits`, calling it `name` in errors.
+	pub(crate) fn read_entry(
+		&self,
+		index: usize,
+		limits: Limits,
+		name: &str,
+	) -> Result<Cow<'a, [u8]>, Error> {
 		match self.sources.get(index) {
 			Some(DebSource::Outer(outer_idx)) => self.outer.read_entry(*outer_idx, limits),
 			Some(DebSource::Tar { tar_idx, entry_idx }) => {
-				let bytes = self.tars[*tar_idx].read_entry(*entry_idx, limits)?;
+				let bytes = self.tars[*tar_idx].read_entry(*entry_idx, limits, name)?;
 				Ok(Cow::Owned(bytes.into_owned()))
 			},
 			None => Err(Error::Malformed("invalid deb entry index".into())),

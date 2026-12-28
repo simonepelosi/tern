@@ -56,6 +56,149 @@ fn dropping_a_path_query_cancels_its_outstanding_rpc() {
 }
 
 #[test]
+fn go_to_definition_lists_uses_only_at_the_definition() {
+	use stencil_ui::{Key, KeyPress, Modifiers};
+
+	use crate::view::commands::Command;
+
+	let dir = tempfile::tempdir().unwrap();
+	let hub = hub();
+	let (mut app, block) = window_on_source(&hub, dir.path(), "symbol example.rs");
+
+	let definition = TWICE.find("twice").unwrap();
+	let recursive = TWICE.find("    twice").unwrap() + 4;
+	let unused = TWICE.find("unused").unwrap();
+	let head = |app: &Tern| code_head(app, block);
+	let set_head = |app: &mut Tern, at| set_code_head(app, block, at);
+	let click = |app: &mut Tern, byte| {
+		let mods = Modifiers { primary: true, ..Modifiers::default() };
+		assert!(lsp::on_cmd_click(app, block, byte, mods, None));
+	};
+	let list = |app: &Tern| app.ui.get_element_by_id("tn-lsp-list");
+	let pick_first = |app: &mut Tern| {
+		assert!(lsp::on_key(app, block, &KeyPress::new(Key::Enter, Modifiers::default())));
+		assert!(list(app).is_none());
+	};
+	let check_uses = |app: &mut Tern| {
+		until(app, "references", |app| list(app).is_some());
+		pick_first(app);
+		assert_eq!(head(app), recursive, "the first reference is the recursive call");
+	};
+
+	click(&mut app, recursive + 1);
+	until(&mut app, "jump to declaration from the function body", |app| head(app) == definition);
+	assert!(list(&app).is_none());
+
+	click(&mut app, definition + 1);
+	check_uses(&mut app);
+
+	set_head(&mut app, definition + 2);
+	lsp::run_command(&mut app, Command::LspGoToDefinition);
+	check_uses(&mut app);
+
+	set_head(&mut app, definition + 2);
+	lsp::run_command(&mut app, Command::LspFindReferences);
+	until(&mut app, "explicit references", |app| list(app).is_some());
+	pick_first(&mut app);
+	assert_eq!(head(&app), definition, "explicit Find References still includes the declaration");
+
+	set_head(&mut app, definition + "twice".len());
+	lsp::run_command(&mut app, Command::LspGoToDefinition);
+	until(&mut app, "jump from the exclusive end of the definition range", |app| {
+		head(app) == definition
+	});
+	assert!(list(&app).is_none());
+
+	click(&mut app, unused + 1);
+	let empty = stencil_i18n::tr!("files_carly.editor.no_references");
+	until(&mut app, "no references for the unused symbol", |app| {
+		let ui = &app.ui;
+		ui.children(ui.body()).iter().any(|&node| {
+			ui.has_class(node, "toast") && ui.text_content(node).ends_with(empty.as_ref())
+		})
+	});
+	assert!(list(&app).is_none());
+	assert_eq!(head(&app), unused + 1);
+}
+
+#[test]
+fn a_definitions_uses_give_way_to_what_the_user_did_since() {
+	use stencil_ui::{Key, KeyPress, Modifiers};
+
+	use crate::view::commands::Command;
+
+	let dir = tempfile::tempdir().unwrap();
+	let hub = hub();
+	let (mut app, block) = window_on_source(&hub, dir.path(), "symbol example.rs");
+	let definition = TWICE.find("twice").unwrap();
+	let unused = TWICE.find("unused").unwrap();
+	let ask = |app: &mut Tern| {
+		set_code_head(app, block, definition + 2);
+		lsp::run_command(app, Command::LspGoToDefinition);
+		until(app, "the uses asked for", lsp::awaits_uses);
+	};
+	let list = |app: &Tern| app.ui.get_element_by_id("tn-lsp-list");
+
+	ask(&mut app);
+	set_code_head(&mut app, block, unused);
+	until(&mut app, "the late answer", |app| !lsp::awaits_uses(app));
+	assert!(list(&app).is_none(), "uses of a symbol the caret left");
+	assert_eq!(code_head(&app, block), unused);
+
+	ask(&mut app);
+	lsp::run_command(&mut app, Command::LspFindReferences);
+	assert!(!lsp::awaits_uses(&app), "the newer request replaces the older one");
+	until(&mut app, "explicit references", |app| list(app).is_some());
+	assert!(lsp::on_key(&mut app, block, &KeyPress::new(Key::Enter, Modifiers::default())));
+	assert_eq!(code_head(&app, block), definition, "the list includes the declaration");
+}
+
+/// The server answers with a plain `Location` over the whole function, which
+/// its recursive call is inside of too.
+#[test]
+fn a_use_inside_its_definitions_range_goes_to_the_definition() {
+	use crate::view::commands::Command;
+
+	let dir = tempfile::tempdir().unwrap();
+	let hub = hub();
+	let (mut app, block) = window_on_source(&hub, dir.path(), "enclosing.rs");
+	let definition = TWICE.find("twice").unwrap();
+	let recursive = TWICE.find("    twice").unwrap() + 4;
+	let list = |app: &Tern| app.ui.get_element_by_id("tn-lsp-list");
+
+	set_code_head(&mut app, block, recursive + 1);
+	lsp::run_command(&mut app, Command::LspGoToDefinition);
+	until(&mut app, "jump from the recursive call", |app| code_head(app, block) == definition);
+	assert!(list(&app).is_none());
+
+	set_code_head(&mut app, block, definition + 1);
+	lsp::run_command(&mut app, Command::LspGoToDefinition);
+	until(&mut app, "uses from the name itself", |app| list(app).is_some());
+}
+
+#[test]
+fn a_renamed_files_text_knows_its_new_path() {
+	let dir = tempfile::tempdir().unwrap();
+	let hub = hub();
+	let (mut app, block) = window_on(&hub, dir.path());
+	let old = file_in(dir.path(), "old.txt", "text\n");
+	open(&mut app, Open::new(old.clone(), Where::Replace(block))).expect("a block");
+	until(&mut app, "loaded text", |app| text(app, block).as_deref() == Some("text\n"));
+	let new = FileRef::local(old.path.with_file_name("new.txt"));
+	std::fs::rename(&old.path, &new.path).unwrap();
+	app.files.client.moved(&old, &new);
+	until(&mut app, "the new path", |app| {
+		app.files.doc_of_block(block).is_some_and(|d| {
+			d.file == new
+				&& d
+					.text
+					.as_ref()
+					.is_some_and(|t| Path::new(&t.borrow().meta.path) == new.path)
+		})
+	});
+}
+
+#[test]
 fn markdown_images_resolve_against_the_file() {
 	let tmp = tempfile::tempdir().expect("a temporary folder");
 	let repo = tmp.path().join("repo");
@@ -871,6 +1014,51 @@ fn window_on(hub: &Arc<crate::files::hub::Hub>, dir: &Path) -> (Tern, u64) {
 	let block = open(&mut app, Open::new(file, Where::Default)).expect("a block");
 	until(&mut app, "bound document", |app| app.files.doc_of_block(block).is_some());
 	(app, block)
+}
+
+/// A function that calls itself, one nobody calls and a call from outside,
+/// where the mock language server expects them.
+const TWICE: &str =
+	"/*🙂*/ fn twice() {\n    twice();\n}\nfn unused() {}\nfn main() { twice(); }\n";
+
+/// A window on a file `name` holding [`TWICE`] in `root`, focused and served
+/// by the mock language server, which answers by the file's name.
+fn window_on_source(hub: &Arc<crate::files::hub::Hub>, root: &Path, name: &str) -> (Tern, u64) {
+	use crate::view::commands::Command;
+
+	std::fs::write(root.join("Cargo.toml"), "").expect("fixture");
+	let file = file_in(root, name, TWICE);
+	let (mut app, block) = window_on(hub, root);
+	app.session.settings.lsp.servers = crate::files::tests::mock_lsp().servers;
+	app.session.settings.lsp.idle_timeout_secs = 0;
+	open(&mut app, Open::new(file, Where::Replace(block))).expect("source editor");
+	app.render();
+	until(&mut app, "ready language server", |app| {
+		lsp::supports(app, block, Command::LspGoToDefinition)
+			&& views::code_handle(app, block).is_some()
+	});
+	views::code_handle(&app, block)
+		.expect("a code view")
+		.focus(&mut app.ui);
+	(app, block)
+}
+
+/// The caret of file block `id`'s code view, in bytes.
+fn code_head(app: &Tern, id: u64) -> usize {
+	views::code_handle(app, id)
+		.expect("a code view")
+		.view(&app.ui)
+		.expect("mounted")
+		.primary_head()
+}
+
+/// Puts the caret of file block `id`'s code view at byte `at`.
+fn set_code_head(app: &mut Tern, id: u64, at: usize) {
+	let doc = app.files.doc_of_block(id).expect("a document");
+	let text = doc.text.as_ref().expect("its text");
+	views::code_handle(app, id)
+		.expect("a code view")
+		.with_view(&mut app.ui, |ui, view| view.set_caret(ui, &text.borrow(), at));
 }
 
 /// A hub without journals.
@@ -1709,6 +1897,43 @@ fn a_drawn_close_question_opens_once_and_again_after_esc() {
 	until(&mut app, "the save and the close", |app| app.session.pane(shown).is_none());
 	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "edited\n");
 	assert!(app.files.asking.is_empty(), "nothing is asked any more");
+}
+
+#[cfg(desktop)]
+#[test]
+fn the_last_panes_unsaved_file_keeps_the_window_open_until_saved() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	app.session.settings.confirm_close = crate::settings::ConfirmClose::Never;
+	app.session.close_tab(0);
+	let file = file_in(dir.path(), "last.md", "original\n");
+	let pane = open(&mut app, Open::new(file.clone(), Where::Tab)).expect("an editor");
+	let h = open_document(&mut app, pane, &file, false);
+	until(&mut app, "the editor load", |app| {
+		loaded(app, h)
+			&& app
+				.files
+				.doc_of_block(pane)
+				.is_some_and(|d| d.load == Load::Ready)
+	});
+	replace_document(&mut app, h, "edited\n");
+
+	for button in [2, 0] {
+		guard::close_focused(&mut app);
+		let [id] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+			panic!("one unsaved-file question");
+		};
+		assert!(app.session.pane(pane).is_some());
+		assert!(!app.close_window);
+		stencil_window::system::answer_dialog(&mut app, id, DialogResult::Message {
+			button,
+			checked: false,
+		});
+	}
+	until(&mut app, "the window closing after save", |app| app.close_window);
+	assert!(app.session.pane(pane).is_none());
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "edited\n");
 }
 
 /// Save in a block's close question writes a file that does not exist

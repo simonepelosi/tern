@@ -104,6 +104,23 @@ impl Scene {
 			..Self::new(self.ground)
 		};
 		out.cmds.reserve(self.cmds.len() + self.repeats.len());
+		out.refs.reserve(
+			self.refs.len()
+				+ if shared.is_empty() {
+					0
+				} else {
+					self.repeats.len()
+				},
+		);
+		out.structure.reserve(self.structure.len());
+		out.paths.reserve(self.paths.len());
+		out.images.reserve(self.images.len());
+		out.slots.reserve(self.slots.len());
+		out.pieces.reserve(self.pieces.len());
+		out.fixups.reserve(self.fixups.len());
+		out.glyph_runs.reserve(self.glyph_runs.len());
+		#[cfg(feature = "custom-gpu")]
+		out.nodes.reserve(self.nodes.len());
 		let mut cursor = CopyRuns {
 			scene: self,
 			refs: &self.refs,
@@ -115,29 +132,39 @@ impl Scene {
 			nodes: &self.nodes,
 		};
 		let mut from = Ref { cmd: 0, images: 0, slots: 0 };
-		// Whether each open layer rotates or skews, innermost last.
-		let mut turned = Vec::new();
-		let mut structure = self.structure.iter().peekable();
-		for p in &self.repeats {
-			cursor.copy(from, p.at, &mut out);
-			from = p.at;
-			while let Some(&at) = structure.next_if(|&&at| at < p.at.cmd) {
-				match self.command(at as usize) {
-					(owner, Cmd::PushLayer(layer)) => {
-						turned.push(crate::raster::turns(&owner.data.layer(*layer).transform));
-					},
-					(_, Cmd::PopLayer) => {
-						turned.pop();
-					},
-					_ => {},
-				}
+		if shared.is_empty() {
+			for p in &self.repeats {
+				cursor.copy(from, p.at, &mut out);
+				from = p.at;
+				(p.drawing.paint)(&mut out, p.origin);
 			}
-			// A retained raster in a turned layer would be resampled at an
-			// angle, and keeps the layer from drawing through its transform
-			// (`Canvas::affine_folded`): direct ink stays sharp there.
-			if shared.contains(&p.drawing.id) && turned.last() != Some(&true) {
-				p.drawing.paint_fragment(&mut out, p.origin);
-			} else {
+		} else {
+			// Whether each open layer rotates or skews, innermost last.
+			let mut turned = Vec::new();
+			let mut structure = self.structure.iter().peekable();
+			for p in &self.repeats {
+				cursor.copy(from, p.at, &mut out);
+				from = p.at;
+				if shared.contains(&p.drawing.id) {
+					while let Some(&at) = structure.next_if(|&&at| at < p.at.cmd) {
+						match self.command(at as usize) {
+							(owner, Cmd::PushLayer(layer)) => {
+								turned.push(crate::raster::turns(&owner.data.layer(*layer).transform));
+							},
+							(_, Cmd::PopLayer) => {
+								turned.pop();
+							},
+							_ => {},
+						}
+					}
+					// A retained raster in a turned layer would be resampled at an
+					// angle, and keeps the layer from drawing through its transform
+					// (`Canvas::affine_folded`): direct ink stays sharp there.
+					if turned.last() != Some(&true) {
+						p.drawing.paint_fragment(&mut out, p.origin);
+						continue;
+					}
+				}
 				(p.drawing.paint)(&mut out, p.origin);
 			}
 		}
@@ -161,13 +188,38 @@ struct CopyRuns<'a> {
 	nodes:     &'a [u32],
 }
 
+#[inline]
 fn prefix<'a, T>(remaining: &mut &'a [T], before: impl Fn(&T) -> bool) -> &'a [T] {
+	if remaining.first().is_none_or(|x| !before(x)) {
+		return &[];
+	}
+	if remaining.last().is_some_and(&before) {
+		return std::mem::take(remaining);
+	}
 	let (first, rest) = remaining.split_at(remaining.partition_point(before));
 	*remaining = rest;
 	first
 }
 
 impl CopyRuns<'_> {
+	fn copy_local(&mut self, range: Range<usize>, out: &mut Scene) {
+		let delta = out.cmds.len() - range.start;
+		let fixups = prefix(&mut self.fixups, |&i| (i as usize) < range.end);
+		if delta == 0 {
+			out.fixups.extend_from_slice(fixups);
+		} else {
+			out.fixups.extend(fixups.iter().map(|i| i + delta as u32));
+		}
+		let glyphs = prefix(&mut self.glyphs, |&(i, _)| i < range.end);
+		if delta == 0 {
+			out.glyph_runs.extend_from_slice(glyphs);
+		} else {
+			out.glyph_runs
+				.extend(glyphs.iter().map(|&(i, key)| (i + delta, key)));
+		}
+		out.cmds.extend_from_slice(&self.scene.cmds[range]);
+	}
+
 	fn copy(&mut self, from: Ref, to: Ref, out: &mut Scene) {
 		if from.cmd == to.cmd {
 			return;
@@ -175,17 +227,23 @@ impl CopyRuns<'_> {
 		let shift = arena_index(out.command_count()) - from.cmd;
 		let images = arena_index(out.images.len()) - from.images;
 		let slots = arena_index(out.slots.len()) - from.slots;
-		out.refs.extend(
-			prefix(&mut self.refs, |r| r.cmd < to.cmd)
-				.iter()
-				.map(|r| Ref {
-					cmd:    r.cmd + shift,
-					images: r.images + images,
-					slots:  r.slots + slots,
-				}),
-		);
+		let refs = prefix(&mut self.refs, |r| r.cmd < to.cmd);
+		if shift == 0 && images == 0 && slots == 0 {
+			out.refs.extend_from_slice(refs);
+		} else {
+			out.refs.extend(refs.iter().map(|r| Ref {
+				cmd:    r.cmd + shift,
+				images: r.images + images,
+				slots:  r.slots + slots,
+			}));
+		}
 		let indices = |src: &mut &[u32], dst: &mut Vec<u32>| {
-			dst.extend(prefix(src, |&i| i < to.cmd).iter().map(|i| i + shift));
+			let slice = prefix(src, |&i| i < to.cmd);
+			if shift == 0 {
+				dst.extend_from_slice(slice);
+			} else {
+				dst.extend(slice.iter().map(|i| i + shift));
+			}
 		};
 		indices(&mut self.structure, &mut out.structure);
 		indices(&mut self.paths, &mut out.paths);
@@ -195,6 +253,10 @@ impl CopyRuns<'_> {
 			.extend_from_slice(&self.scene.images[from.images as usize..to.images as usize]);
 		out.slots
 			.extend_from_slice(&self.scene.slots[from.slots as usize..to.slots as usize]);
+		if self.scene.pieces.is_empty() {
+			self.copy_local(from.cmd as usize..to.cmd as usize, out);
+			return;
+		}
 		for (owner, range) in self.scene.runs(from.cmd as usize..to.cmd as usize) {
 			if let Some(owner) = owner {
 				out.pieces.push(Piece {
@@ -204,18 +266,7 @@ impl CopyRuns<'_> {
 					owner: Arc::clone(owner),
 				});
 			} else {
-				let delta = out.cmds.len() - range.start;
-				out.fixups.extend(
-					prefix(&mut self.fixups, |&i| (i as usize) < range.end)
-						.iter()
-						.map(|i| i + delta as u32),
-				);
-				out.glyph_runs.extend(
-					prefix(&mut self.glyphs, |&(i, _)| i < range.end)
-						.iter()
-						.map(|&(i, key)| (i + delta, key)),
-				);
-				out.cmds.extend_from_slice(&self.scene.cmds[range]);
+				self.copy_local(range, out);
 			}
 		}
 	}

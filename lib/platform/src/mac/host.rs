@@ -1497,6 +1497,16 @@ impl Host {
 		self.wpe.has(id)
 	}
 
+	/// Whether web view `id`'s page stops being presented while it is kept
+	/// live out of sight ([`WebViewLook::offstage`](crate::WebViewLook::offstage)),
+	/// so that it must leave that state as soon as nothing keeps it live. An
+	/// `ABHost`'s pages do; one an engine draws in the app's process, and
+	/// `WKWebView`'s, draw on, muted until they show.
+	#[cfg(feature = "webview")]
+	pub fn webview_suspends(&self, id: crate::WebViewId) -> bool {
+		self.wpe.hosted(id)
+	}
+
 	/// The timestamp of the input event being delivered (seconds on
 	/// [`now`](Self::now)'s clock: `NSEvent.timestamp`), `None` outside one.
 	pub fn event_time(&self) -> Option<f64> {

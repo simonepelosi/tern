@@ -2620,7 +2620,8 @@ fn handshake_marks_native_only_when_opted_in_and_gates_session_env_on_level() {
 			})
 			.expect("spawn peer");
 		let (client, _welcome) =
-			Client::handshake(ours, kind, "", Attach::Restore, HANDSHAKE, native).expect("handshake");
+			Client::handshake(ours, kind, "", Attach::Restore, HANDSHAKE, native, false)
+				.expect("handshake");
 		client.detach();
 		handle.join().expect("peer thread")
 	};
@@ -2703,4 +2704,44 @@ fn handshake_marks_native_only_when_opted_in_and_gates_session_env_on_level() {
 			.any(|req| matches!(req, Request::SessionEnv(_))),
 		"{follow_new:?}"
 	);
+}
+
+/// Of the panes a phone lists, only those it needs hold their chat; the rest
+/// still say whose session runs in them, also from a daemon's first screens
+/// for more of them than it decodes at once.
+#[test]
+fn only_the_panes_a_phone_needs_hold_their_chats() {
+	let (client, _sent) = recording(wire::VERSION, None);
+	let config = Config { surfaces: true, ..Config::default() };
+	let mut host = Screen::with_config(80, 24, config.clone());
+	host.feed(b"\x1b_tsp;o;{\"id\":\"s:1\",\"role\":\"omp.session\"}\x1b\\");
+	let frame = serde_json::json!({"sf": "s:1", "s": 1, "ops": [
+		["add", "m", "s:1", null, {"id": "m", "k": "text", "p": {"text": "a chat reply"}}],
+	]});
+	host.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+	let checkpoint = Bytes::from(host.save_live());
+	let panes: Vec<u64> = (1..=48).collect();
+	client.prioritize_layout(&panes, 1, Some(&[1]));
+	client.hear(Reply::Panes { epoch: 7, panes: panes.clone() });
+	for &pane in &panes {
+		client.hear(Reply::Snapshot {
+			pane,
+			cols: 80,
+			rows: 24,
+			exited: None,
+			keep_open: false,
+			screen: checkpoint.clone(),
+			instance: 1,
+			restart_id: 0,
+		});
+		client.hear(synced(pane, 1, 0));
+	}
+	for pane in panes {
+		let term = client
+			.take_terminal(pane, config.clone())
+			.expect("its screen");
+		let live = term.screen().surfaces().live().expect("its session");
+		assert!(live.chat());
+		assert_eq!(live.doc().get("m").is_some(), pane == 1, "pane {pane}");
+	}
 }

@@ -112,7 +112,7 @@ pub(super) fn bars(doc: &Document, node: NodeId, g: &BoxGeom) -> [Option<Bar>; 2
 	let l = &n.layout;
 	let [sx, sy] = convert::overflow_scroll(style);
 	let corners = g.padding_radii();
-	let v = sy && l.scroll_height > pb.h + 0.5;
+	let v = sy && !n.input.own_bar && l.scroll_height > pb.h + 0.5;
 	let hz = sx && l.scroll_width > pb.w + 0.5;
 	let ScrollbarPolicy { thumb: width, inset, grab, .. } = doc.host.scrollbars;
 	let cross = width + inset;

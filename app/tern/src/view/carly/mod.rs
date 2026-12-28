@@ -1001,6 +1001,12 @@ pub fn bottom(app: &Tern) -> Option<f32> {
 	(r.h > 0.0).then_some(r.y + r.h)
 }
 
+/// Whether Carly can be asked: not on the demo computer, which runs no real
+/// agent for her to think with.
+pub fn offered(app: &Tern) -> bool {
+	!app.session.on_demo()
+}
+
 /// Opens Carly with the keys, or closes her when she has them (⌘ twice).
 pub fn toggle(app: &mut Tern) {
 	let held = app
@@ -1021,6 +1027,9 @@ pub fn toggle(app: &mut Tern) {
 /// gesture), and when that shows her (she was closed or only peeking),
 /// Settings › Carly › Start with voice turns the microphone on.
 pub fn summon(app: &mut Tern) {
+	if !offered(app) {
+		return;
+	}
 	// On the phone she lives at the Attention sheet's foot.
 	if super::phone::on(app) && !super::attention::holds_carly(app) {
 		super::attention::open(app, true);
@@ -1045,6 +1054,9 @@ pub fn summon(app: &mut Tern) {
 /// Opens Carly with the keys in her field, knowing the block the user is
 /// on.
 pub fn open(app: &mut Tern) {
+	if !offered(app) {
+		return;
+	}
 	app.carly.peek = false;
 	app.carly.peek_epoch = app.carly.peek_epoch.wrapping_add(1);
 	super::menus::close(app);
@@ -1111,6 +1123,9 @@ pub(super) const fn turns(app: &Tern) -> usize {
 
 /// Asks Carly `text` about pane `pane` from the phone's Attention sheet.
 pub(super) fn ask_about(app: &mut Tern, pane: u64, text: &str) {
+	if !offered(app) {
+		return;
+	}
 	reveal(app);
 	app.carly.target = Some(pane);
 	app.ui.set_input_value(app.carly.input(&app.ui), text);
@@ -1152,6 +1167,9 @@ pub fn close(app: &mut Tern) {
 
 /// Opens Carly and submits a question from a plugin's user-initiated handler.
 pub fn ask(app: &mut Tern, text: &str) {
+	if !offered(app) {
+		return;
+	}
 	if super::phone::on(app) && !super::attention::holds_carly(app) {
 		super::attention::open(app, false);
 	}
@@ -1275,6 +1293,9 @@ pub fn act(app: &mut Tern, pane: u64, payload: &str) {
 
 /// Starts a new conversation: Carly saves what matters first.
 pub fn new_conversation(app: &mut Tern) {
+	if !offered(app) {
+		return;
+	}
 	// Settle host calls before the engine queues its reset. Dropping a wait
 	// alone leaves omp's host-tool promise unresolved.
 	for (id, _) in app.carly.waits.drain(..) {

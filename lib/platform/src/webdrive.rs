@@ -95,71 +95,98 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
 		.unwrap_or(path)
 }
 
-/// The host of address `uri` (lowercase, without user info, port or IPv6
-/// brackets), if it has one.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "`NSURL` gives macOS its hosts"))]
+/// The URL's host without credentials, port or IPv6 brackets, for TLS and logs.
+#[cfg(feature = "webview-drive")]
 pub fn host_of(uri: &str) -> Option<String> {
-	let rest = uri.split_once("://")?.1;
-	let authority = rest.split(['/', '?', '#']).next()?;
-	let authority = authority
-		.rsplit_once('@')
-		.map_or(authority, |(_, host)| host);
-	let host = if let Some(v6) = authority.strip_prefix('[') {
-		v6.split(']').next()?
-	} else {
-		authority.split(':').next()?
-	};
-	(!host.is_empty()).then(|| host.to_ascii_lowercase())
+	let url = url::Url::parse(uri).ok()?;
+	Some(url.host_str()?.trim_matches(['[', ']']).to_owned())
 }
 
-/// Whether navigations may go to `host` under the allowed `hosts`: exact
-/// names, and `*.name` for a name and its subdomains (case-insensitive).
-pub fn host_allowed(host: &str, hosts: &[String]) -> bool {
-	let host = host.trim_end_matches('.').to_ascii_lowercase();
-	hosts.iter().any(|allowed| {
-		let allowed = allowed.to_ascii_lowercase();
-		match allowed.strip_prefix("*.") {
-			Some(domain) => {
-				host == domain
-					|| host
-						.strip_suffix(domain)
-						.is_some_and(|sub| sub.ends_with('.'))
-			},
-			None => host == allowed,
+/// A validated host policy shared by desktop navigation and resource filters.
+#[cfg(feature = "webview-drive")]
+pub struct AllowedHosts(Vec<(bool, String)>);
+
+#[cfg(feature = "webview-drive")]
+impl AllowedHosts {
+	/// Canonicalizes host names and IP addresses; only domain names accept `*.`.
+	pub fn new(hosts: Vec<String>) -> Result<Self, String> {
+		use url::Host;
+
+		let mut entries = Vec::with_capacity(hosts.len());
+		for entry in hosts {
+			let (subdomains, host) = entry
+				.strip_prefix("*.")
+				.map_or((false, entry.as_str()), |host| (true, host));
+			let host = host.trim_end_matches('.');
+			let parsed = host.parse().map(Host::Ipv6).or_else(|_| Host::parse(host));
+			match parsed {
+				Ok(host) if !subdomains || matches!(host, Host::Domain(_)) => {
+					entries.push((subdomains, host.to_string()));
+				},
+				_ => return Err(format!("allow: invalid host {entry:?}")),
+			}
 		}
-	})
+		Ok(Self(entries))
+	}
+
+	/// Permits only HTTP(S) URLs without user information, to an allowed host.
+	pub fn permits(&self, uri: &str) -> bool {
+		let Ok(url) = url::Url::parse(uri) else {
+			return false;
+		};
+		if !matches!(url.scheme(), "http" | "https")
+			|| !url.username().is_empty()
+			|| url.password().is_some()
+		{
+			return false;
+		}
+		url.host_str().is_some_and(|host| {
+			let host = host.trim_end_matches('.');
+			self.0.iter().any(|(subdomains, name)| {
+				host == name
+					|| (*subdomains && host.strip_suffix(name).is_some_and(|p| p.ends_with('.')))
+			})
+		})
+	}
+
+	/// Compiles the same HTTP(S) authority policy into WebKit content rule JSON.
+	pub fn rules(&self) -> String {
+		let mut rules = Vec::with_capacity(self.0.len() + 1);
+		rules.push(serde_json::json!({"trigger": {"url-filter": ".*"}, "action": {"type": "block"}}));
+		for (subdomains, host) in &self.0 {
+			let escaped: String = host
+				.chars()
+				.flat_map(|c| {
+					let special = ".*+?^$()[]{}|\\/".contains(c);
+					[special.then_some('\\'), Some(c)].into_iter().flatten()
+				})
+				.collect();
+			let prefix = if *subdomains { r"([^/:@?#\\]*\.)?" } else { "" };
+			// WebKit matches the serialized URL, which always has a path for
+			// HTTP(S). Requiring its slash also rules out userinfo after a port.
+			let filter = format!(r"^https?://{prefix}{escaped}\.*(:[0-9]+)?/");
+			rules.push(serde_json::json!({
+				"trigger": {"url-filter": filter},
+				"action": {"type": "ignore-previous-rules"},
+			}));
+		}
+		serde_json::Value::Array(rules).to_string()
+	}
 }
 
-/// The content rule list (`WebKit` content blocker JSON) blocking loads
-/// from hosts other than `hosts`: every load with a host is blocked, then
-/// allowed hosts' loads are exempted.
-#[cfg_attr(windows, allow(dead_code, reason = "WebView2 has no content rule lists"))]
-pub fn allow_rules(hosts: &[String]) -> String {
-	let mut rules =
-		vec![String::from(r#"{"trigger":{"url-filter":"^[^:]+://[^/]"},"action":{"type":"block"}}"#)];
-	for host in hosts {
-		let host = host.to_ascii_lowercase();
-		let (sub, name) = host
-			.strip_prefix("*.")
-			.map_or((false, host.as_str()), |name| (true, name));
-		let escaped: String = name
-			.chars()
-			.flat_map(|c| {
-				let special = ".*+?^$()[]{}|\\/".contains(c);
-				[special.then_some('\\'), Some(c)].into_iter().flatten()
-			})
-			.collect();
-		let filter = if sub {
-			format!("^[^:]+://([^/:]+\\.)?{escaped}[:/]")
-		} else {
-			format!("^[^:]+://{escaped}[:/]")
-		};
-		let filter = filter.replace('\\', "\\\\").replace('"', "\\\"");
-		rules.push(format!(
-			r#"{{"trigger":{{"url-filter":"{filter}"}},"action":{{"type":"ignore-previous-rules"}}}}"#
-		));
+/// An exclusively created, owner-only directory for an engine's temporary
+/// output.
+#[cfg(feature = "webview-drive")]
+pub fn web_scratch() -> std::io::Result<tempfile::TempDir> {
+	let mut temp = tempfile::Builder::new();
+	temp.prefix("stencil-web-");
+	#[cfg(unix)]
+	{
+		use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+		temp.permissions(Permissions::from_mode(0o700));
 	}
-	format!("[{}]", rules.join(","))
+	temp.tempdir()
 }
 
 /// FNV-1a of `text`: a short stable name for a rule list.
@@ -172,23 +199,96 @@ pub fn fnv(text: &str) -> u64 {
 mod tests {
 	use super::*;
 
+	#[cfg(feature = "webview-drive")]
 	#[test]
-	fn allowed_hosts_match_exactly_or_by_domain() {
-		let hosts = [String::from("example.com"), String::from("*.test.dev")];
-		assert!(host_allowed("example.com", &hosts));
-		assert!(host_allowed("EXAMPLE.com.", &hosts));
-		assert!(!host_allowed("www.example.com", &hosts), "exact names allow no subdomains");
-		assert!(host_allowed("test.dev", &hosts));
-		assert!(host_allowed("a.b.test.dev", &hosts));
-		assert!(!host_allowed("attest.dev", &hosts), "a domain is matched at a dot");
+	fn navigation_and_webkit_resources_use_the_same_host_policy() {
+		let hosts = AllowedHosts::new(
+			["Allowed.Example.", "*.test.dev", "::1", "bücher.example", "127.0.0.1"]
+				.map(String::from)
+				.into(),
+		)
+		.unwrap();
+		let rules: Vec<serde_json::Value> = serde_json::from_str(&hosts.rules()).unwrap();
+		let filters: Vec<_> = rules
+			.iter()
+			.map(|rule| {
+				let pattern = rule["trigger"]["url-filter"].as_str().unwrap();
+				let action = rule["action"]["type"].as_str().unwrap();
+				(
+					regex::RegexBuilder::new(pattern)
+						.case_insensitive(true)
+						.build()
+						.unwrap(),
+					action,
+				)
+			})
+			.collect();
+		for (uri, allowed) in [
+			("HTTPS://allowed.example?x=1", true),
+			("http://allowed.example.:8443/a", true),
+			("https://www.allowed.example/", false),
+			("https://test.dev/", true),
+			("https://a.b.test.dev/", true),
+			("https://attest.dev/", false),
+			("https://allowed.example.other.invalid/", false),
+			("http://[0:0:0:0:0:0:0:1]:80/", true),
+			("https://bücher.example/", true),
+			("http://127.1/", true),
+			(r"https://other.invalid\@allowed.example/a", false),
+			("https://allowed.example:123@other.invalid/a", false),
+			("https://other.invalid@a.test.dev/a", false),
+			("https://user:pass@allowed.example/a", false),
+			("https://allowed.example/a@b", true),
+			("file:///tmp/local.html", false),
+			("file://allowed.example/a", false),
+			("data:text/html,test", false),
+			("javascript:void(0)", false),
+			("about:blank", false),
+			("ftp://allowed.example/a", false),
+		] {
+			assert_eq!(hosts.permits(uri), allowed, "navigation: {uri}");
+			let serialized = url::Url::parse(uri).unwrap();
+			let action = filters
+				.iter()
+				.rfind(|(filter, _)| filter.is_match(serialized.as_str()))
+				.map(|(_, action)| *action);
+			let expected = if allowed {
+				"ignore-previous-rules"
+			} else {
+				"block"
+			};
+			assert_eq!(action, Some(expected), "content rule: {uri}");
+		}
+		assert!(!hosts.permits("https://allowed.example:invalid/"));
+		assert!(
+			!AllowedHosts::new(Vec::new())
+				.unwrap()
+				.permits("https://allowed.example/")
+		);
 	}
 
+	#[cfg(feature = "webview-drive")]
 	#[test]
-	fn hosts_come_without_user_port_or_brackets() {
-		assert_eq!(host_of("https://user:pw@Example.COM:8443/a?b#c").as_deref(), Some("example.com"));
-		assert_eq!(host_of("http://[::1]:80/").as_deref(), Some("::1"));
-		assert_eq!(host_of("about:blank"), None, "no authority");
-		assert_eq!(host_of("file:///C:/a.pdf"), None, "an empty host");
+	fn host_entries_cannot_name_an_authority_or_wildcard_ip() {
+		for invalid in ["", "*.127.0.0.1", "example.com:80", "example.com/a", "user@example.com"] {
+			assert!(AllowedHosts::new(vec![invalid.into()]).is_err(), "{invalid}");
+		}
+	}
+
+	#[cfg(all(feature = "webview-drive", unix))]
+	#[test]
+	fn engine_scratch_is_private_and_removes_partial_output_on_drop() {
+		use std::{fs, os::unix::fs::PermissionsExt};
+
+		let first = web_scratch().unwrap();
+		let second = web_scratch().unwrap();
+		assert_ne!(first.path(), second.path());
+		assert_eq!(fs::metadata(first.path()).unwrap().permissions().mode() & 0o777, 0o700);
+		let path = first.path().to_owned();
+		fs::write(path.join("partial.pdf"), b"partial print").unwrap();
+		drop(first);
+		assert!(!path.exists());
+		assert!(second.path().is_dir());
 	}
 
 	#[cfg(feature = "webview-drive")]

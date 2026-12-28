@@ -925,7 +925,10 @@ impl PrefsModel for TernPrefsModel {
 				|| old.files.math_input != next.files.math_input
 				|| old.hibernate.enabled != next.hibernate.enabled
 				|| old.renderer != next.renderer;
+			let old_chrome = old.window_chrome();
+			let new_chrome = next.window_chrome();
 			app.session.settings = next;
+			app.session.apply_settings_chrome(&old_chrome, &new_chrome);
 			app.session.save_settings();
 			if keys {
 				super::keys::apply(app);

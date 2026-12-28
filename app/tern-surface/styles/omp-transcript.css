@@ -261,6 +261,24 @@
 		height: 100%;
 		object-fit: cover;
 	}
+	/* a picture that can't be drawn says which one it is */
+	.sf-work-shot-ph {
+		display: none;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 8px;
+		height: 100%;
+		padding: 0 10px;
+		font: 12px/1.3 var(--sans);
+		color: var(--t3);
+		.sf-thumb-failed > & {
+			display: flex;
+		}
+		.sf-img-alt {
+			max-width: 100%;
+		}
+	}
 	/* the steps an open run holds while its last ones show: its own clickable line below the head,
 	   with their tools' icons and "+12" */
 	.sf-main .sf-work-more {

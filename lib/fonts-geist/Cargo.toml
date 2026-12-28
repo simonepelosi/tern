@@ -1,0 +1,11 @@
+[package]
+name = "stencil-fonts-geist"
+description = "The Geist and Ioskeley Mono Term faces shared by the Geist Glass theme and the renderers beneath it."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

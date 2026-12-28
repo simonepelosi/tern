@@ -14,7 +14,7 @@
 //! which sync their screens and scrollback as for any pane they run, while
 //! the giving key's windows hear no more of them.
 
-use super::{Pane, Session, Tab, TabColor, hosts, pip};
+use super::{Alert, Pane, Session, Tab, TabColor, hosts, pip};
 use crate::{
 	layout::{Node, Pip},
 	limits::Limits,
@@ -188,6 +188,24 @@ impl Session {
 		{
 			moving.agent.listed_omp_session = moving.omp_session().map(str::to_owned);
 		}
+		// Its inbox entries stay behind, and with them what tells an agent's
+		// end from a plain command's once the command's own alert is the mark:
+		// the agent's alert goes along as the mark instead.
+		let outcome = match moving.signals.alert {
+			Some(Alert::Done(0)) => Some(Alert::Finished),
+			// A failure its progress alone showed is no agent's.
+			Some(Alert::Done(_)) if moving.signals.said_failed => Some(Alert::Failed),
+			_ => None,
+		};
+		if let Some(outcome) = outcome
+			&& self
+				.inbox
+				.entries()
+				.iter()
+				.any(|e| e.pane == pane && e.alert == outcome)
+		{
+			moving.signals.alert = Some(outcome);
+		}
 		moving.term = None;
 		self.let_go(pane);
 		self
@@ -338,6 +356,7 @@ mod tests {
 			identity::Identity,
 			wire::{HANDOFF_LEVEL, Reply, Request},
 		},
+		layout::Axis,
 		session::{attach::Structure, file::Where},
 		settings::Settings,
 	};
@@ -387,6 +406,74 @@ mod tests {
 			Request::Kill { pane: p } => *p == pane,
 			_ => false,
 		})
+	}
+
+	/// A split tab moved to another window keeps its panes' unseen marks,
+	/// which came without their inbox entries: a bell there replaces none.
+	#[test]
+	fn a_bell_keeps_the_mark_a_pane_brought_from_another_window() {
+		let (mut from, client, _) = window("from", 1 << 20);
+		let (mut to, ..) = window("", 2 << 20);
+		let marked = from.focus_id().expect("a shell");
+		from.split(Axis::Row);
+		client.hear(Reply::Panes { epoch: 1, panes: Vec::new() });
+		from.poll();
+		from.record(marked, Alert::Finished, String::from("Ready"));
+		let tab = from.tab().expect("the split tab").id;
+		to.adopt_pane(from.release_tab(tab).expect("the tab goes"));
+		let mark = |s: &Session| s.pane(marked).and_then(|p| p.signals.alert);
+		assert_ne!(to.focus_id(), Some(marked), "the other pane has the focus");
+		assert_eq!((mark(&to), to.inbox.len()), (Some(Alert::Finished), 0));
+		to.record(marked, Alert::Bell, String::new());
+		assert_eq!((mark(&to), to.inbox.len()), (Some(Alert::Finished), 1));
+		// Taking the bell out, back in (Undo) or away leaves the mark.
+		let bell = to.inbox.entries()[0].seq;
+		let taken = to.take_entries(&[bell]);
+		assert_eq!((mark(&to), to.inbox.len()), (Some(Alert::Finished), 0));
+		to.restore_entries(taken);
+		assert_eq!((mark(&to), to.inbox.len()), (Some(Alert::Finished), 1));
+		to.dismiss_entry(bell);
+		assert_eq!((mark(&to), to.inbox.len()), (Some(Alert::Finished), 0));
+		to.record(marked, Alert::Waiting, String::new());
+		assert_eq!(mark(&to), Some(Alert::Waiting));
+	}
+
+	/// The command an agent ran as marks its pane over the agent's own
+	/// outcome, which only the entries left behind tell from a plain
+	/// command's: the outcome moves as the mark.
+	#[test]
+	fn an_agents_outcome_moves_to_another_window_as_its_mark() {
+		for (outcome, said_failed, end, moved) in [
+			(Some(Alert::Finished), false, Alert::Done(0), Alert::Finished),
+			(Some(Alert::Failed), true, Alert::Done(1), Alert::Failed),
+			// Failed progress alone, and plain commands.
+			(Some(Alert::Failed), false, Alert::Done(1), Alert::Done(1)),
+			(None, false, Alert::Done(0), Alert::Done(0)),
+			(None, false, Alert::Done(1), Alert::Done(1)),
+		] {
+			let (mut from, client, _) = window("from", 1 << 20);
+			let (mut to, ..) = window("", 2 << 20);
+			let marked = from.focus_id().expect("a shell");
+			from.split(Axis::Row);
+			client.hear(Reply::Panes { epoch: 1, panes: Vec::new() });
+			from.poll();
+			if let Some(outcome) = outcome {
+				from.record(marked, outcome, String::from("Ready"));
+			}
+			from
+				.pane_mut(marked)
+				.expect("the shell")
+				.signals
+				.said_failed = said_failed;
+			from.record(marked, end, String::from("omp"));
+			let tab = from.tab().expect("the split tab").id;
+			to.adopt_pane(from.release_tab(tab).expect("the tab goes"));
+			assert_eq!(
+				to.pane(marked).and_then(|p| p.signals.alert),
+				Some(moved),
+				"{outcome:?} (said: {said_failed}), then {end:?}"
+			);
+		}
 	}
 
 	/// The quick terminal's shell kept in the main window: the quick window

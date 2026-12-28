@@ -56,10 +56,12 @@ list every session's tabs. With **Hide side tabs** on, the list tucks into
 a strip at the window's edge and slides out while the pointer rests there;
 **Show/hide sidebar** ⌘B (Ctrl+Alt+Shift+\\) hides or shows it. The same
 section has **Scroll over side tabs to switch tabs**, **Number side tabs
-across sessions** and **Show agent activity in tabs**: while an agent works
-or waits on you, its tab says under its name what the agent reports doing
-(its OSC 7501 status message), or the step over its chat's composer when it
-works without sending one, as omp does. Side tabs and the Rail layout show it.
+across sessions** and **Show agent activity in tabs**: while an agent works,
+waits on you, has failed, or has finished and you haven't looked yet, its tab
+says under its name what the agent reports (its OSC 7501 status message). When
+it reports no text, the tab says the step over its chat's composer while it
+works, as with omp, or else its state. In a split tab, the block that needs you
+most speaks for the tab. Side tabs and the Rail layout show it.
 
 **Peek at tabs** ⌃⌥↓ (Ctrl+Alt+↓) and **Mission Control** ⌃⌥↑ (Ctrl+Alt+↑)
 show your tabs at a glance. On a Mac trackpad, Settings › Terminal ›
@@ -87,13 +89,16 @@ Run the command again or switch tabs to stop broadcasting.
 
 Blocks that place themselves (a new agent, a page or file opened beside,
 a parked pane brought back, a block dropped onto a tab or moved there
-with **Move pane to tab…**) fill the tab in rows: a tab wider than tall
-splits left to right first, then blocks go side by side while each keeps
-about 800px of width, with a row across the whole tab below, up to three
-blocks across and two rows down; a row a block joins shares its width
-evenly. Past that, or in a tab too small for it, the block takes a third
-row, or else halves the largest block. **Split right** and **Split down**
-always split the focused block.
+with **Move pane to tab…**) fill the tab evenly: a tab wider than tall
+splits left to right first, a third block stacks below the right one and
+leaves the left one at full height, and a fourth goes below the left one.
+A fifth starts a third column if every column keeps about 800px of width,
+and a sixth goes below it. Past that, or without the width, the block takes
+a row across the whole tab, or else halves the largest block. Set
+**Relayout on close** in Settings › General › Tabs and splits to
+re-arrange remaining blocks into those shapes whenever closing one leaves
+fewer than the chosen count. **Split right** and **Split down** always
+split the focused block.
 
 **Move pane to tab…**, **Move pane to session…** and **Move pane to
 window…** move a block elsewhere. **Park pane** ⌃⇧↓ (Ctrl+Shift+↓) puts a
@@ -128,6 +133,13 @@ A session is a set of tabs with a name, like a tmux session.
 they say. While Files has focus, ⇧⌘N makes a new folder there instead.
 **Lock session** keeps a session from being closed. With tabs down the side,
 drag a tab onto another session on the same computer to move it there.
+
+A new session and its first tab share a name. While that tab is alone,
+**Rename session…** (also available from the tab) names the window,
+session and tab together. With other tabs open, you can rename the session
+and tabs separately. To give even a one-tab session an independent name,
+use `tern rename session SESSION NAME`. Clear the tab name to go back to
+its pane's title.
 
 With **New tabs start in** set to **Current directory**, an empty session
 remembers its last directory for new tabs until you close the window. In a

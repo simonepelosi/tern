@@ -1,0 +1,127 @@
+# Tern catalog — the demo computer's guided tour.
+
+[tour.step_of]
+en = "{number} of {count}"
+
+[tour.next]
+en = "Next"
+
+[tour.done]
+en = "Done"
+
+[tour.skip]
+en = "Skip tour"
+
+[tour.hello.title]
+en = "A computer inside your phone"
+
+[tour.hello.text]
+en = "This is a demo computer. It runs inside Tern, needs no network, and is all yours to try. Next shows you around; use anything yourself at any time."
+
+[tour.terminal.title]
+en = "Terminals"
+
+[tour.terminal.text]
+en = "With Tern, your phone shows your computer's own shells. They keep running when you leave. Next types a command."
+
+[tour.run.title]
+en = "Run anything"
+
+[tour.run.text]
+en = "Programs run on the computer, and their output arrives here as it is written."
+
+[tour.new.title]
+en = "New tab"
+
+[tour.new.text]
+en = "Everything opens from here: terminals, agents, Git, files, notes, databases and more."
+
+[tour.agent.title]
+en = "Coding agents"
+
+[tour.agent.text]
+en = "Agents run on the computer and chat with you here. This one is scripted for the demo; on your computer it is the real thing."
+
+[tour.ask.title]
+en = "Ask for a change"
+
+[tour.ask.text]
+en = "Say what you want in your own words. Next sends a request."
+
+[tour.approve.title]
+en = "You decide"
+
+[tour.approve.text]
+en = "An agent waits for your approval before it runs a command. Approve or deny it here, or from a notification when Tern is closed."
+
+[tour.bell.title]
+en = "Needs you"
+
+[tour.bell.text]
+en = "Whatever waits for you, on any computer, collects under the bell."
+
+[tour.git.title]
+en = "Git"
+
+[tour.git.text]
+en = "Read the history, review and stage changes, commit, branch and push."
+
+[tour.files.title]
+en = "Files"
+
+[tour.files.text]
+en = "Browse the computer's folders and open code, images, PDFs and tables in place."
+
+[tour.notes.title]
+en = "Notes and documents"
+
+[tour.notes.text]
+en = "Markdown shows formatted, with tables and diagrams, and is edited where you read it."
+
+[tour.database.title]
+en = "Databases"
+
+[tour.database.text]
+en = "Open SQLite files, browse and edit rows, and run queries."
+
+[tour.notebook.title]
+en = "Notebooks"
+
+[tour.notebook.text]
+en = "Run Jupyter notebooks cell by cell. The code runs on the computer."
+
+[tour.board.title]
+en = "Task boards"
+
+[tour.board.text]
+en = "A plain Markdown file as a board: add cards, drag them, check them off."
+
+[tour.browser.title]
+en = "Browser"
+
+[tour.browser.text]
+en = "Preview sites that run on the computer, even on its localhost."
+
+[tour.canvas.title]
+en = "Canvas"
+
+[tour.canvas.text]
+en = "Sketch with a finger or Apple Pencil. Agents can read and draw on it too."
+
+[tour.processes.title]
+en = "Processes"
+
+[tour.processes.text]
+en = "See what is running and what it uses, and stop what should not."
+
+[tour.drawer.title]
+en = "Everything in one place"
+
+[tour.drawer.text]
+en = "Sessions, tabs and hosts are in the menu. Swipe in from the left edge to open it."
+
+[tour.end.title]
+en = "That's Tern"
+
+[tour.end.text]
+en = "Keep exploring as long as you like. To use your own computer, open Hosts and scan its code."

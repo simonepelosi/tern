@@ -21,12 +21,15 @@
 //! [`Line::into_buffer`] with their dirty span recorded so
 //! [`Line::from_buffer`] can blank them lazily via [`Line::stale`] instead of
 //! zeroing every cell eagerly across cores before the screen overwrites them.
+//! A terminal about to go quiet asks to be woken when its last job is over
+//! ([`Packed::wake_when_done`]): no further seal would collect that answer.
 
 use std::{cell::OnceCell, sync::Arc};
 #[cfg(native)]
 use std::{
 	cell::RefCell,
 	collections::VecDeque,
+	fmt,
 	panic::{self, AssertUnwindSafe},
 	sync::{
 		LazyLock,
@@ -34,10 +37,11 @@ use std::{
 	},
 };
 
+use bytes::{Bytes, BytesMut};
 #[cfg(native)]
 use parking_lot::{Condvar, Mutex};
 #[cfg(native)]
-use stencil_thread::{Builder, Qos};
+use stencil_thread::{Builder, Qos, Wake};
 
 use super::pack::{self, Codec, Corrupt, Writer};
 use crate::cell::{Cell, Line};
@@ -48,7 +52,7 @@ pub(super) type Buffer = (Vec<Cell>, usize);
 /// Pages waiting for the packer at most; sealing one more packs it in place,
 /// bounding unpacked in-flight cell buffers while keeping the packer fed.
 #[cfg(native)]
-const BACKLOG: usize = 8;
+const BACKLOG: usize = 4;
 
 /// Packer threads per process: one thread handles streaming bursts without
 /// cross-core lock or allocator contention; overflow packs in place on the
@@ -56,22 +60,154 @@ const BACKLOG: usize = 8;
 #[cfg(native)]
 const PACKERS: usize = 1;
 
+/// Adaptive slab chunk bounds for packing consecutive cold pages together via
+/// [`BytesMut::split`].
+///
+/// Each [`super::scrollback::Scrollback`] owns its own [`PageSlab`] so pages
+/// from different panes never pin each other's memory, FIFO eviction frees
+/// whole slabs cleanly (and recycles up to 2 full slabs in place), and dense
+/// pages avoid macOS xzone bucket rounding (`33–50 KiB → 64 KiB`). A page over
+/// the upper bound gets an allocation of its own, freed with it, so no pane
+/// holds more than the bound per slab for ordinary output.
+const SLAB_MIN_BYTES: usize = 16 * 1024;
+const SLAB_MAX_BYTES: usize = 256 * 1024;
+
+/// Per-`Scrollback` bump-allocated slab that carves shared immutable [`Bytes`]
+/// slices in strict FIFO page order and recycles evicted slabs.
+#[derive(Debug, Default)]
+pub(super) struct PageSlab {
+	buf:       BytesMut,
+	/// Up to 2 evicted slabs waiting for immediate reuse on wrap.
+	spares:    Vec<BytesMut>,
+	next_size: usize,
+	/// Adaptive target ceiling for this scrollback's slabs (`16 KiB..=256 KiB`).
+	cap_size:  usize,
+}
+
+impl Clone for PageSlab {
+	fn clone(&self) -> Self {
+		// Cloned scrollbacks start a fresh slab for future appends; existing
+		// pages already share their immutable `Bytes`.
+		Self::default()
+	}
+}
+
+impl PageSlab {
+	/// Allocates a [`Bytes`] slice holding `data` inside this scrollback's slab.
+	pub(super) fn alloc(&mut self, data: &[u8]) -> Bytes {
+		if data.len() > SLAB_MAX_BYTES {
+			return Bytes::copy_from_slice(data);
+		}
+		if self.buf.capacity() < data.len() {
+			// Target ~32 pages per slab (power of two in 16 KiB..=256 KiB).
+			let target_cap = (data.len().saturating_mul(32))
+				.clamp(SLAB_MIN_BYTES, SLAB_MAX_BYTES)
+				.next_power_of_two()
+				.min(SLAB_MAX_BYTES);
+			self.cap_size = self.cap_size.max(target_cap);
+
+			// Rewind our current slab in place if all earlier slices were evicted.
+			self.buf.clear();
+			if !self.buf.try_reclaim(data.len().max(SLAB_MIN_BYTES)) {
+				if let Some(pos) = self.spares.iter().position(|s| s.capacity() >= data.len()) {
+					self.buf = self.spares.swap_remove(pos);
+				} else {
+					let chunk = if self.next_size == 0 {
+						SLAB_MIN_BYTES
+					} else {
+						(self.next_size * 2).min(self.cap_size)
+					};
+					self.next_size = chunk;
+					self.buf = BytesMut::with_capacity(chunk.max(data.len()));
+				}
+			}
+		}
+		self.buf.extend_from_slice(data);
+		self.buf.split().freeze()
+	}
+
+	/// Reclaims an evicted page's backing slab when it was the last slice
+	/// referencing it (`Bytes::try_into_mut`), keeping up to 2 full-sized
+	/// spare slabs ready for the next wrap without hitting the system allocator.
+	/// The allocation of a page too large for a slab is freed instead.
+	pub(super) fn recycle(&mut self, bytes: Bytes) {
+		if self.spares.len() >= 2 {
+			return;
+		}
+		let min_recycle = self.cap_size.max(SLAB_MIN_BYTES);
+		if let Ok(mut bm) = bytes.try_into_mut() {
+			bm.clear();
+			if bm.try_reclaim(min_recycle) && bm.capacity() <= SLAB_MAX_BYTES {
+				self.spares.push(bm);
+			}
+		}
+	}
+
+	/// Retained unused slab capacity held by this scrollback: the active slab's
+	/// remaining tail plus any recycled spare slabs waiting for reuse.
+	pub(super) fn retained_bytes(&self) -> usize {
+		let spares: usize = self.spares.iter().map(BytesMut::capacity).sum();
+		self.buf.capacity() + spares
+	}
+
+	/// Releases cached spare slabs (e.g. when scrollback shrinks).
+	pub(super) fn drop_spares(&mut self) {
+		self.spares.clear();
+	}
+}
+
+/// Small pool of reusable staging buffers handed from the packer thread to the
+/// owning `Scrollback` so background packing performs zero per-page heap
+/// allocations in steady state.
+#[cfg(native)]
+static STAGE_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+#[cfg(native)]
+fn take_stage_buf() -> Vec<u8> {
+	let mut buf = STAGE_POOL.lock().pop().unwrap_or_default();
+	buf.clear();
+	buf
+}
+
+#[cfg(native)]
+fn return_stage_buf(mut buf: Vec<u8>) {
+	buf.clear();
+	if buf.capacity() > 64 * 1024 {
+		return;
+	}
+	let mut pool = STAGE_POOL.lock();
+	if pool.len() < BACKLOG + PACKERS + 2 {
+		pool.push(buf);
+	}
+}
+
 /// A page's packed bytes, possibly still being packed.
+///
+/// Settled pages store `pending: None` (`Box` keeps `Packed` at 48 bytes
+/// instead of 64 bytes by moving `Slot` and in-place `spares` out of cold
+/// pages).
 #[derive(Debug)]
 pub(super) struct Packed {
 	/// The packed bytes and codec, once known.
-	data:    OnceCell<(Arc<[u8]>, Codec)>,
-	/// The job packing the page while `data` is unset.
-	pending: Option<Arc<Slot>>,
+	data:    OnceCell<(Bytes, Codec)>,
+	/// In-flight job or uncollected in-place spares; `None` once settled.
+	pending: Option<Box<Pending>>,
+}
+
+/// In-flight job or uncollected in-place spares for a [`Packed`] page.
+#[derive(Debug)]
+struct Pending {
+	/// The background job slot (`None` when packed in place with only `spares`).
+	slot:   Option<Arc<Slot>>,
 	/// The cell buffers of lines packed in place, until [`Packed::poll`]
 	/// hands them back.
-	spares:  Vec<Buffer>,
+	spares: Vec<Buffer>,
 }
 
 /// Shared hand-off state between a [`Packed`] page and the packer thread:
 /// avoids allocating a separate channel and mutex per page, and lets
 /// [`Packed::poll`] check completion with a single atomic load.
-#[derive(Debug)]
+#[cfg_attr(wasm, derive(Debug))]
 #[cfg_attr(wasm, allow(dead_code, reason = "wasm32 packs every page in place"))]
 struct Slot {
 	/// Fast-path flag set once `state` holds `Done` or `Disconnected`.
@@ -81,6 +217,19 @@ struct Slot {
 	state: Mutex<SlotState>,
 	#[cfg(native)]
 	wake:  Condvar,
+	/// Woken once the job is over ([`Packed::wake_when_done`]).
+	#[cfg(native)]
+	owner: Mutex<Wake>,
+}
+
+#[cfg(native)]
+impl fmt::Debug for Slot {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Slot")
+			.field("done", &self.done)
+			.field("state", &self.state)
+			.finish_non_exhaustive()
+	}
 }
 
 #[cfg(native)]
@@ -91,7 +240,7 @@ enum SlotState {
 	/// Taken by the packer thread and currently being encoded.
 	Running,
 	/// Finished; ready for [`Packed::poll`] or [`Packed::resolved`].
-	Done(Arc<[u8]>, Codec, Vec<Buffer>),
+	Done(Vec<u8>, Codec, Vec<Buffer>),
 	/// Already consumed by [`Packed::poll`].
 	Taken,
 	/// The packer job dropped without publishing an answer.
@@ -105,6 +254,7 @@ impl Slot {
 			done:  AtomicBool::new(false),
 			state: Mutex::new(SlotState::Queued(lines)),
 			wake:  Condvar::new(),
+			owner: Mutex::new(Wake::Noop),
 		})
 	}
 
@@ -120,12 +270,31 @@ impl Slot {
 		None
 	}
 
-	/// Publishes the finished packed bytes and recycled cell buffers.
-	fn finish(&self, bytes: Arc<[u8]>, codec: Codec, spares: Vec<Buffer>) {
+	/// Publishes the finished packed staging bytes and recycled cell buffers.
+	fn finish(&self, bytes: Vec<u8>, codec: Codec, spares: Vec<Buffer>) {
 		let mut state = self.state.lock();
 		*state = SlotState::Done(bytes, codec, spares);
 		self.done.store(true, Ordering::Release);
 		self.wake.notify_all();
+	}
+
+	/// Registers `wake` for the end of the job; false when it is over.
+	fn wake_when_done(&self, wake: &Wake) -> bool {
+		// Under the state's lock: the job changes the state before it looks
+		// for whom to wake, so it cannot miss a wake registered here.
+		let state = self.state.lock();
+		if !matches!(*state, SlotState::Queued(_) | SlotState::Running) {
+			return false;
+		}
+		*self.owner.lock() = wake.clone();
+		true
+	}
+
+	/// Wakes whoever asked for it ([`Slot::wake_when_done`]).
+	fn wake_owner(&self) {
+		// The wake runs the host's code, so no lock may be held by then.
+		let owner = std::mem::take(&mut *self.owner.lock());
+		owner.wake();
 	}
 
 	/// Marks the slot disconnected when a job unwinds without publishing.
@@ -139,7 +308,7 @@ impl Slot {
 	}
 
 	/// Non-blocking poll for completion.
-	fn try_take(&self) -> Option<(Arc<[u8]>, Codec, Vec<Buffer>)> {
+	fn try_take(&self) -> Option<(Vec<u8>, Codec, Vec<Buffer>)> {
 		if !self.done.load(Ordering::Acquire) {
 			return None;
 		}
@@ -155,27 +324,71 @@ impl Slot {
 		}
 	}
 
-	/// Blocks for the packed bytes, or packs queued lines in place if the job
-	/// has not started yet.
-	fn resolve(&self) -> (Arc<[u8]>, Codec) {
+	/// Blocks for the packed bytes into `slab` (used by `bench`
+	/// `drain_pending`), or packs queued lines in place if the job has not
+	/// started yet.
+	#[cfg(feature = "bench")]
+	fn finish_in(&self, slab: &mut PageSlab) -> (Bytes, Codec, Vec<Buffer>) {
 		let mut state = self.state.lock();
 		if matches!(*state, SlotState::Queued(_)) {
 			let prev = std::mem::replace(&mut *state, SlotState::Taken);
 			drop(state);
 			if let SlotState::Queued(lines) = prev {
-				return pack_live(&lines);
+				let (bytes, codec) = pack_live_in(&lines, Effort::Quick, slab);
+				let mut spares = Vec::with_capacity(lines.len());
+				for line in lines {
+					spares.push(line.into_buffer());
+				}
+				return (bytes, codec, spares);
 			}
 			unreachable!();
 		}
 		loop {
 			match &*state {
 				SlotState::Done(..) => {
-					let SlotState::Done(bytes, codec, _spares) =
+					let SlotState::Done(buf, codec, spares) =
 						std::mem::replace(&mut *state, SlotState::Taken)
 					else {
 						unreachable!();
 					};
 					drop(state);
+					let bytes = slab.alloc(&buf);
+					return_stage_buf(buf);
+					return (bytes, codec, spares);
+				},
+				SlotState::Disconnected => panic!("scrollback packer disconnected"),
+				SlotState::Running => self.wake.wait(&mut state),
+				SlotState::Queued(_) | SlotState::Taken => {
+					panic!("scrollback packer disconnected")
+				},
+			}
+		}
+	}
+
+	/// Blocks for the packed bytes, copying out of the staging buffer and
+	/// returning it to [`STAGE_POOL`], or packs queued lines in place if the
+	/// job has not started yet.
+	fn resolve(&self) -> (Bytes, Codec) {
+		let mut state = self.state.lock();
+		if matches!(*state, SlotState::Queued(_)) {
+			let prev = std::mem::replace(&mut *state, SlotState::Taken);
+			drop(state);
+			if let SlotState::Queued(lines) = prev {
+				return pack_live_standalone(&lines, Effort::Quick);
+			}
+			unreachable!();
+		}
+		loop {
+			match &*state {
+				SlotState::Done(..) => {
+					let SlotState::Done(buf, codec, _spares) =
+						std::mem::replace(&mut *state, SlotState::Taken)
+					else {
+						unreachable!();
+					};
+					drop(state);
+					let bytes = Bytes::copy_from_slice(&buf);
+					return_stage_buf(buf);
 					return (bytes, codec);
 				},
 				SlotState::Disconnected => panic!("scrollback packer disconnected"),
@@ -190,29 +403,31 @@ impl Slot {
 
 #[cfg(wasm)]
 impl Slot {
-	fn try_take(&self) -> Option<(Arc<[u8]>, Codec, Vec<Buffer>)> {
+	fn try_take(&self) -> Option<(Vec<u8>, Codec, Vec<Buffer>)> {
 		panic!("scrollback packer disconnected")
 	}
 
-	fn resolve(&self) -> (Arc<[u8]>, Codec) {
+	#[cfg(feature = "bench")]
+	fn finish_in(&self, _slab: &mut PageSlab) -> (Bytes, Codec, Vec<Buffer>) {
+		panic!("scrollback packer disconnected")
+	}
+
+	fn resolve(&self) -> (Bytes, Codec) {
 		panic!("scrollback packer disconnected")
 	}
 }
 
 impl Packed {
-	/// Bytes compressed with `codec` already (a restored page).
-	pub(super) fn new(bytes: Box<[u8]>, codec: Codec) -> Self {
-		Self {
-			data:    OnceCell::from((Arc::from(bytes), codec)),
-			pending: None,
-			spares:  Vec::new(),
-		}
+	/// Bytes compressed with `codec` already (a restored page), placed in
+	/// `slab`.
+	pub(super) fn new_in(bytes: &[u8], codec: Codec, slab: &mut PageSlab) -> Self {
+		Self { data: OnceCell::from((slab.alloc(bytes), codec)), pending: None }
 	}
 
-	/// Stores freshly rewritten uncompressed `raw` bytes (from link remapping),
-	/// re-compressing with the reusable thread-local fast LZ4 table when the
-	/// original page used LZ4.
-	pub(super) fn repack_live(raw: &[u8], codec: Codec) -> Self {
+	/// Stores freshly rewritten uncompressed `raw` bytes (from link remapping)
+	/// into `slab`, re-compressing with LZ4 or entropy coding matching the
+	/// page's previous compression strategy.
+	pub(super) fn repack_live_in(raw: &[u8], codec: Codec, slab: &mut PageSlab) -> Self {
 		let data = if codec.is_lz4() {
 			#[cfg(native)]
 			{
@@ -224,9 +439,13 @@ impl Packed {
 						&mut s.lz4_large,
 					) && lz4.len() < raw.len()
 					{
-						(Arc::from(lz4), codec)
+						(slab.alloc(lz4), codec)
+					} else if let Some(kind) =
+						pack::compress_entropy_into(raw, raw.len(), &mut s.entropy_out)
+					{
+						(slab.alloc(&s.entropy_out), codec.as_entropy(kind))
 					} else {
-						(Arc::from(raw), codec.as_raw())
+						(slab.alloc(raw), codec.as_raw())
 					}
 				})
 			}
@@ -234,50 +453,88 @@ impl Packed {
 			{
 				let lz4 = codec.compress(raw);
 				if lz4.len() < raw.len() {
-					(Arc::from(lz4), codec)
+					(slab.alloc(&lz4), codec)
 				} else {
-					(Arc::from(raw), codec.as_raw())
+					(slab.alloc(raw), codec.as_raw())
+				}
+			}
+		} else if codec.is_compressed_live() {
+			#[cfg(native)]
+			{
+				SCRATCH.with_borrow_mut(|s| {
+					if let Some(kind) = pack::compress_entropy_into(raw, raw.len(), &mut s.entropy_out) {
+						(slab.alloc(&s.entropy_out), codec.as_entropy(kind))
+					} else {
+						(slab.alloc(raw), codec.as_raw())
+					}
+				})
+			}
+			#[cfg(wasm)]
+			{
+				let mut out = Vec::new();
+				if let Some(kind) = pack::compress_entropy_into(raw, raw.len(), &mut out) {
+					(slab.alloc(&out), codec.as_entropy(kind))
+				} else {
+					(slab.alloc(raw), codec.as_raw())
 				}
 			}
 		} else {
-			(Arc::from(raw), codec)
+			(slab.alloc(raw), codec)
 		};
-		Self { data: OnceCell::from(data), pending: None, spares: Vec::new() }
+		Self { data: OnceCell::from(data), pending: None }
 	}
 
-	/// `lines`, packed by a packer thread when the backlog has room.
-	pub(super) fn lines(lines: Vec<Line>) -> Self {
+	/// `lines`, packed by a packer thread when the backlog has room, or in place
+	/// into `slab` otherwise.
+	pub(super) fn lines_in(lines: Vec<Line>, slab: &mut PageSlab) -> Self {
 		match send(lines) {
-			Ok(pending) => {
-				Self { data: OnceCell::new(), pending: Some(pending), spares: Vec::new() }
+			Ok(slot) => Self {
+				data:    OnceCell::new(),
+				pending: Some(Box::new(Pending { slot: Some(slot), spares: Vec::new() })),
 			},
-			Err(lines) => Self::here(lines),
+			Err(lines) => Self::here_in(lines, slab),
 		}
 	}
 
 	/// Submits a batch of pages to the packer thread under a single lock and
-	/// wakeup; any pages past [`BACKLOG`] pack in place.
-	pub(super) fn batch(pages: Vec<Vec<Line>>) -> Vec<Self> {
-		send_batch(pages)
+	/// wakeup; any pages past [`BACKLOG`] pack in place into `slab`.
+	pub(super) fn batch_in(pages: Vec<Vec<Line>>, slab: &mut PageSlab) -> Vec<Self> {
+		send_batch(pages, slab)
 	}
 
-	/// `lines`, packed on this thread; [`Packed::poll`] hands their cell
-	/// buffers back.
-	pub(super) fn here(lines: Vec<Line>) -> Self {
-		let mut packed =
-			Self { data: OnceCell::from(pack_live(&lines)), pending: None, spares: Vec::new() };
+	/// `lines`, packed on this thread into `slab`; [`Packed::poll`] hands their
+	/// cell buffers back.
+	pub(super) fn here_in(lines: Vec<Line>, slab: &mut PageSlab) -> Self {
+		let data = pack_live_in(&lines, Effort::Quick, slab);
 		let mut spares = Vec::with_capacity(lines.len());
 		for line in lines {
 			spares.push(line.into_buffer());
 		}
-		packed.spares = spares;
-		packed
+		Self {
+			data:    OnceCell::from(data),
+			pending: Some(Box::new(Pending { slot: None, spares })),
+		}
+	}
+
+	/// `lines`, packed on this thread into a standalone [`Bytes`] buffer (used
+	/// by `elide.rs` and detached paths without a [`PageSlab`]).
+	pub(super) fn here(lines: Vec<Line>) -> Self {
+		let data = pack_live_standalone(&lines, Effort::Full);
+		Self { data: OnceCell::from(data), pending: None }
 	}
 
 	/// How many packed bytes the page takes; `None` while its job still
 	/// packs it.
 	pub(super) fn packed_len(&self) -> Option<usize> {
 		self.data.get().map(|(bytes, _)| bytes.len())
+	}
+
+	/// Consumes this packed page and offers its backing [`Bytes`] slice back
+	/// to `slab` for zero-allocation FIFO recycling.
+	pub(super) fn recycle_into(mut self, slab: &mut PageSlab) {
+		if let Some((bytes, _)) = self.data.take() {
+			slab.recycle(bytes);
+		}
 	}
 
 	/// The packed lines, decoded (waiting for live work).
@@ -293,33 +550,48 @@ impl Packed {
 	/// When `strip_links` is `true`, drops stale OSC 8 hyperlink ids while
 	/// transcoding without materializing `Line`/`Vec<Cell>`.
 	///
+	/// # Errors
+	/// When the bytes need transcoding and do not decompress or parse (a
+	/// corrupt snapshot page). One stored as snapshots store it, its links
+	/// kept, is copied unread.
+	///
 	/// # Panics
-	/// If an unresolved job disconnects, or a live page fails to
-	/// transcode (memory the job wrote).
-	pub(super) fn deflated(&self, strip_links: bool) -> Box<[u8]> {
+	/// If an unresolved job disconnects.
+	pub(super) fn deflated(&self, strip_links: bool) -> Result<Box<[u8]>, Corrupt> {
 		let (bytes, codec) = self.resolved();
 		if !strip_links {
 			return match codec {
-				Codec::Deflate => bytes.as_ref().into(),
-				Codec::Wire => Codec::Deflate.compress(bytes),
-				Codec::WireLz4 | Codec::Live | Codec::LiveLz4 => deflate_live(bytes, *codec, false),
+				Codec::Deflate => Ok(bytes.as_ref().into()),
+				Codec::Wire => Ok(Codec::Deflate.compress(bytes)),
+				Codec::WireLz4
+				| Codec::WireHuff
+				| Codec::WireUtf8Bp
+				| Codec::Live
+				| Codec::LiveLz4
+				| Codec::LiveHuff
+				| Codec::LiveUtf8Bp => deflate_live(bytes, *codec, false),
 			};
 		}
 		deflate_live(bytes, *codec, true)
 	}
 
 	/// Resolves the page (dropping any pending slot and spare buffers) and
-	/// LZ4-compresses uncompressed live/wire bytes whenever that shrinks them,
+	/// compresses uncompressed live/wire bytes whenever that shrinks them,
 	/// so bounded overflow stores retain as much output as possible.
 	pub(super) fn into_compressed(mut self) -> Self {
 		let (bytes, codec) = self.shared();
 		self.pending = None;
-		self.spares.clear();
 		let data = match codec {
 			Codec::Wire | Codec::Live => compress_to_smallest(&bytes, codec),
-			Codec::WireLz4 | Codec::LiveLz4 | Codec::Deflate => (bytes, codec),
+			Codec::WireLz4
+			| Codec::WireHuff
+			| Codec::WireUtf8Bp
+			| Codec::LiveLz4
+			| Codec::LiveHuff
+			| Codec::LiveUtf8Bp
+			| Codec::Deflate => (bytes, codec),
 		};
-		Self { data: OnceCell::from(data), pending: None, spares: Vec::new() }
+		Self { data: OnceCell::from(data), pending: None }
 	}
 
 	/// The bytes and codec, waiting for a running job, or packing the lines
@@ -328,13 +600,17 @@ impl Packed {
 	///
 	/// # Panics
 	/// If an unresolved job disconnects instead of publishing history.
-	fn resolved(&self) -> &(Arc<[u8]>, Codec) {
+	fn resolved(&self) -> &(Bytes, Codec) {
 		self.data.get_or_init(|| {
 			let pending = self
 				.pending
-				.as_ref()
+				.as_deref()
 				.expect("scrollback packer disconnected");
-			pending.resolve()
+			pending
+				.slot
+				.as_ref()
+				.expect("scrollback packer disconnected")
+				.resolve()
 		})
 	}
 
@@ -347,38 +623,84 @@ impl Packed {
 	}
 
 	/// The bytes and their codec, sharing the packed buffer.
-	pub(super) fn shared(&self) -> (Arc<[u8]>, Codec) {
+	pub(super) fn shared(&self) -> (Bytes, Codec) {
 		let (bytes, codec) = self.resolved();
-		(Arc::clone(bytes), *codec)
+		(bytes.clone(), *codec)
 	}
 
-	/// `None` while packing; otherwise takes the recycled buffers (possibly
-	/// empty) and caches the bytes. Panics on unresolved job disconnection.
-	pub(super) fn poll(&mut self) -> Option<Vec<Buffer>> {
+	/// `None` while packing; otherwise copies finished staging bytes into
+	/// `slab`, returns the staging buffer to [`STAGE_POOL`], and returns the
+	/// recycled cell buffers. Panics on unresolved job disconnection.
+	pub(super) fn poll(&mut self, slab: &mut PageSlab) -> Option<Vec<Buffer>> {
 		if self.data.get().is_some() {
-			self.pending = None;
-			return Some(std::mem::take(&mut self.spares));
+			let spares = self.pending.take().map_or_default(|p| p.spares);
+			return Some(spares);
 		}
-		let pending = self
+		let slot = self
 			.pending
-			.as_ref()
+			.as_deref()
+			.and_then(|p| p.slot.as_ref())
 			.expect("scrollback packer disconnected");
-		let (bytes, codec, spares) = pending.try_take()?;
+		let (buf, codec, spares) = slot.try_take()?;
 		self.pending = None;
+		let bytes = slab.alloc(&buf);
+		#[cfg(native)]
+		return_stage_buf(buf);
 		let _ = self.data.set((bytes, codec));
 		Some(spares)
+	}
+
+	/// Wakes `wake` once the packer is through with the page, for a
+	/// [`Packed::poll`] that found it packing; false when the page's answer is
+	/// there to poll already.
+	#[cfg(native)]
+	pub(super) fn wake_when_done(&self, wake: &Wake) -> bool {
+		self
+			.pending
+			.as_deref()
+			.and_then(|pending| pending.slot.as_ref())
+			.is_some_and(|slot| slot.wake_when_done(wake))
+	}
+
+	/// Blocks until this page is packed into `slab` and returns its cell
+	/// buffers.
+	#[cfg(feature = "bench")]
+	pub(super) fn finish(&mut self, slab: &mut PageSlab) -> Vec<Buffer> {
+		if self.data.get().is_some() {
+			return self.pending.take().map_or_default(|p| p.spares);
+		}
+		let Some(pending) = self.pending.take() else {
+			return Vec::new();
+		};
+		let slot = pending.slot.expect("scrollback packer disconnected");
+		let (bytes, codec, spares) = slot.finish_in(slab);
+		let _ = self.data.set((bytes, codec));
+		spares
 	}
 }
 
 impl Clone for Packed {
 	fn clone(&self) -> Self {
-		Self { data: OnceCell::from(self.shared()), pending: None, spares: Vec::new() }
+		Self { data: OnceCell::from(self.shared()), pending: None }
 	}
 }
 
-/// Encodes `lines` for live scrollback storage on the current thread, keeping
-/// LZ4 compression when it shrinks the page meaningfully.
-fn pack_live(lines: &[Line]) -> (Arc<[u8]>, Codec) {
+/// How much time packing a page may take.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effort {
+	/// LZ4 at most: the terminal waits for this page, or more pages do.
+	/// Entropy coding here would slow down a flood of output by a third.
+	Quick,
+	/// Entropy coding too, for text LZ4 does not shrink.
+	Full,
+}
+
+/// Encodes `lines` on the current thread and hands the winning compressed slice
+/// and codec to `emit`, keeping fast LZ4 when it beats `7/8` of raw and falling
+/// back, with [`Effort::Full`], to canonical 11-bit Huffman / UTF-8 codepoint
+/// bitpack on high-entropy pages so incompressible text still shrinks 15–35%
+/// without taxing fast logs.
+fn pack_live_with<R>(lines: &[Line], effort: Effort, emit: impl FnOnce(&[u8], Codec) -> R) -> R {
 	let _span = tracing::trace_span!("scrollback_pack", lines = lines.len()).entered();
 	#[cfg(native)]
 	{
@@ -387,18 +709,31 @@ fn pack_live(lines: &[Line]) -> (Arc<[u8]>, Codec) {
 			let used_live = pack::encode_live(&mut s.raw, lines);
 			let base = if used_live { Codec::Live } else { Codec::Wire };
 			let raw = &s.raw.0;
+			let mut lz4_len = None;
 			if pack::looks_compressible(raw)
 				&& let Some(lz4) = pack::compress_fast_lz4_into(
 					raw,
 					&mut s.lz4_out,
 					&mut s.fast_table,
 					&mut s.lz4_large,
-				)
-				&& lz4.len() <= raw.len() * 7 / 8
-			{
-				return (Arc::from(lz4), base.as_lz4());
+				) {
+				if lz4.len() <= raw.len() * 7 / 8 {
+					return emit(lz4, base.as_lz4());
+				}
+				if lz4.len() < raw.len() {
+					lz4_len = Some(lz4.len());
+				}
 			}
-			(Arc::from(raw.as_slice()), base)
+			let budget = lz4_len.unwrap_or(raw.len());
+			if effort == Effort::Full
+				&& let Some(kind) = pack::compress_entropy_into(raw, budget, &mut s.entropy_out)
+			{
+				return emit(&s.entropy_out, base.as_entropy(kind));
+			}
+			if let Some(n) = lz4_len {
+				return emit(&s.lz4_out[..n], base.as_lz4());
+			}
+			emit(raw, base)
 		})
 	}
 	#[cfg(wasm)]
@@ -408,35 +743,72 @@ fn pack_live(lines: &[Line]) -> (Arc<[u8]>, Codec) {
 		let base = if used_live { Codec::Live } else { Codec::Wire };
 		let lz4 = base.as_lz4().compress(&w.0);
 		if lz4.len() <= w.0.len() * 7 / 8 {
-			(Arc::from(lz4), base.as_lz4())
-		} else {
-			(Arc::from(w.0.into_boxed_slice()), base)
+			return emit(&lz4, base.as_lz4());
 		}
+		let budget = lz4.len().min(w.0.len());
+		let mut ent = Vec::new();
+		if effort == Effort::Full
+			&& let Some(kind) = pack::compress_entropy_into(&w.0, budget, &mut ent)
+		{
+			return emit(&ent, base.as_entropy(kind));
+		}
+		if lz4.len() < w.0.len() {
+			return emit(&lz4, base.as_lz4());
+		}
+		emit(&w.0, base)
 	}
 }
 
-/// Compresses uncompressed `raw` bytes with LZ4 whenever that makes them
-/// strictly smaller (used by bounded overflow stores).
-fn compress_to_smallest(raw: &[u8], base: Codec) -> (Arc<[u8]>, Codec) {
+fn pack_live_in(lines: &[Line], effort: Effort, slab: &mut PageSlab) -> (Bytes, Codec) {
+	pack_live_with(lines, effort, |slice, codec| (slab.alloc(slice), codec))
+}
+
+fn pack_live_standalone(lines: &[Line], effort: Effort) -> (Bytes, Codec) {
+	pack_live_with(lines, effort, |slice, codec| (Bytes::copy_from_slice(slice), codec))
+}
+
+#[cfg(native)]
+fn pack_live_staged(lines: &[Line], effort: Effort) -> (Vec<u8>, Codec) {
+	pack_live_with(lines, effort, |slice, codec| {
+		let mut stage = take_stage_buf();
+		stage.extend_from_slice(slice);
+		(stage, codec)
+	})
+}
+
+/// Compresses uncompressed `raw` bytes with LZ4 (or entropy coding if LZ4 does
+/// not shrink them) whenever that makes them strictly smaller (used by bounded
+/// overflow stores).
+fn compress_to_smallest(raw: &[u8], base: Codec) -> (Bytes, Codec) {
 	#[cfg(native)]
 	{
 		SCRATCH.with_borrow_mut(|s| {
-			if let Some(lz4) =
+			let lz4_len =
 				pack::compress_live_lz4_into(raw, &mut s.lz4_out, &mut s.lz4_small, &mut s.lz4_large)
-				&& lz4.len() < raw.len()
-			{
-				return (Arc::from(lz4), base.as_lz4());
+					.filter(|lz4| lz4.len() < raw.len())
+					.map(<[u8]>::len);
+			let budget = lz4_len.unwrap_or(raw.len());
+			if let Some(kind) = pack::compress_entropy_into(raw, budget, &mut s.entropy_out) {
+				return (Bytes::copy_from_slice(&s.entropy_out), base.as_entropy(kind));
 			}
-			(Arc::from(raw), base)
+			if let Some(n) = lz4_len {
+				return (Bytes::copy_from_slice(&s.lz4_out[..n]), base.as_lz4());
+			}
+			(Bytes::copy_from_slice(raw), base)
 		})
 	}
 	#[cfg(wasm)]
 	{
 		let lz4 = base.as_lz4().compress(raw);
+		let budget = lz4.len().min(raw.len());
+		let mut ent = Vec::new();
+		if let Some(kind) = pack::compress_entropy_into(raw, budget, &mut ent) {
+			return (Bytes::from(ent), base.as_entropy(kind));
+		}
 		if lz4.len() < raw.len() {
-			(Arc::from(lz4), base.as_lz4())
+			(Bytes::from(lz4.into_vec()), base.as_lz4())
 		} else {
-			(Arc::from(raw), base)
+			(Bytes::copy_from_slice(raw), base)
 		}
 	}
 }
@@ -444,43 +816,46 @@ fn compress_to_smallest(raw: &[u8], base: Codec) -> (Arc<[u8]>, Codec) {
 /// Transcodes live, wire, or deflated page bytes directly into deflated
 /// snapshot wire bytes without materializing `Line`/`Vec<Cell>`, optionally
 /// stripping stale OSC 8 hyperlink ids.
-fn deflate_live(bytes: &[u8], codec: Codec, strip_links: bool) -> Box<[u8]> {
+///
+/// # Errors
+/// When the bytes do not decompress or parse (a corrupt snapshot page).
+fn deflate_live(bytes: &[u8], codec: Codec, strip_links: bool) -> Result<Box<[u8]>, Corrupt> {
 	#[cfg(native)]
 	{
 		SCRATCH.with_borrow_mut(|s| {
 			let decoded_deflate;
-			let raw: &[u8] = if codec.is_lz4() {
-				pack::decompress_live_lz4_into(bytes, &mut s.decode).expect("live pages decompress");
+			let raw: &[u8] = if codec.is_compressed_live() {
+				codec.decompress_into(bytes, &mut s.decode)?;
 				&s.decode
 			} else if codec == Codec::Deflate {
-				decoded_deflate = codec.decompress(bytes).expect("deflated pages decompress");
+				decoded_deflate = codec.decompress(bytes)?;
 				&decoded_deflate
 			} else {
 				bytes
 			};
 			if !strip_links && codec.is_wire() {
-				return Codec::Deflate.compress(raw);
+				return Ok(Codec::Deflate.compress(raw));
 			}
 			s.wire.clear();
-			pack::live_to_wire_ex(raw, &mut s.wire, strip_links).expect("live pages transcode");
-			Codec::Deflate.compress(&s.wire)
+			pack::live_to_wire_ex(raw, codec, &mut s.wire, strip_links)?;
+			Ok(Codec::Deflate.compress(&s.wire))
 		})
 	}
 	#[cfg(wasm)]
 	{
 		let decoded;
-		let raw = if codec.is_lz4() || codec == Codec::Deflate {
-			decoded = codec.decompress(bytes).expect("live pages decompress");
+		let raw = if codec.is_compressed_live() || codec == Codec::Deflate {
+			decoded = codec.decompress(bytes)?;
 			decoded.as_slice()
 		} else {
 			bytes
 		};
 		if !strip_links && codec.is_wire() {
-			return Codec::Deflate.compress(raw);
+			return Ok(Codec::Deflate.compress(raw));
 		}
 		let mut wire = Vec::new();
-		pack::live_to_wire_ex(raw, &mut wire, strip_links).expect("live pages transcode");
-		Codec::Deflate.compress(&wire)
+		pack::live_to_wire_ex(raw, codec, &mut wire, strip_links)?;
+		Ok(Codec::Deflate.compress(&wire))
 	}
 }
 
@@ -528,6 +903,8 @@ impl Job {
 		let Self { completion, slot } = self;
 		PACKER.waiting.fetch_sub(1, Ordering::Relaxed);
 		let Some(lines) = slot.take_queued() else {
+			// The pages queued before this one are packed all the same.
+			slot.wake_owner();
 			drop(completion);
 			return;
 		};
@@ -540,7 +917,14 @@ impl Job {
 			}
 		}
 		let mut guard = Guard(&slot, false);
-		let (bytes, codec) = pack_live(&lines);
+		// Pages waiting behind this one mean output outruns the packer; the
+		// next that find the queue full pack on the terminal's own thread.
+		let effort = if PACKER.waiting.load(Ordering::Relaxed) == 0 {
+			Effort::Full
+		} else {
+			Effort::Quick
+		};
+		let (bytes, codec) = pack_live_staged(&lines, effort);
 		let mut spares = Vec::with_capacity(lines.len());
 		for line in lines {
 			spares.push(line.into_buffer());
@@ -548,6 +932,7 @@ impl Job {
 		slot.finish(bytes, codec, spares);
 		guard.1 = true;
 		drop(guard);
+		slot.wake_owner();
 		drop(slot);
 		drop(completion);
 	}
@@ -643,33 +1028,36 @@ static PACKER: LazyLock<Packer> = LazyLock::new(|| {
 
 #[cfg(native)]
 struct Scratch {
-	/// Encoded [`Codec::Live`] bytes before copying into `Arc<[u8]>`.
-	raw:        Writer,
+	/// Encoded [`Codec::Live`] bytes before compression/slab copy.
+	raw:         Writer,
 	/// Reusable LZ4 output buffer (4-byte LE size prefix + block).
-	lz4_out:    Vec<u8>,
+	lz4_out:     Vec<u8>,
+	/// Reusable Huffman / UTF-8 bitpack output buffer.
+	entropy_out: Vec<u8>,
 	/// Reusable 8 KiB L1-resident hash table for fast live LZ4 compression.
-	fast_table: Box<[u16; 4096]>,
+	fast_table:  Box<[u16; 4096]>,
 	/// Reusable 8 KiB LZ4 hash table for full-effort overflow compression.
-	lz4_small:  lz4_flex::block::CompressTable,
+	lz4_small:   lz4_flex::block::CompressTable,
 	/// Lazily allocated 16 KiB LZ4 hash table for pages at or over 64 KiB.
-	lz4_large:  Option<lz4_flex::block::CompressTable>,
+	lz4_large:   Option<lz4_flex::block::CompressTable>,
 	/// Transcoded wire bytes during snapshot saves.
-	wire:       Vec<u8>,
+	wire:        Vec<u8>,
 	/// Decompressed [`Codec::Live`] bytes during snapshot saves.
-	decode:     Vec<u8>,
+	decode:      Vec<u8>,
 }
 
 #[cfg(native)]
 impl Default for Scratch {
 	fn default() -> Self {
 		Self {
-			raw:        Writer::default(),
-			lz4_out:    Vec::new(),
-			fast_table: Box::new([0; 4096]),
-			lz4_small:  lz4_flex::block::CompressTable::small(),
-			lz4_large:  None,
-			wire:       Vec::new(),
-			decode:     Vec::new(),
+			raw:         Writer::default(),
+			lz4_out:     Vec::new(),
+			entropy_out: Vec::new(),
+			fast_table:  Box::new([0; 4096]),
+			lz4_small:   lz4_flex::block::CompressTable::small(),
+			lz4_large:   None,
+			wire:        Vec::new(),
+			decode:      Vec::new(),
 		}
 	}
 }
@@ -722,13 +1110,19 @@ fn send(lines: Vec<Line>) -> Result<Arc<Slot>, Vec<Line>> {
 /// admitted jobs are published so the worker runs concurrently with fallback
 /// packing.
 #[cfg(native)]
-fn send_batch(pages: Vec<Vec<Line>>) -> Vec<Packed> {
+fn send_batch(pages: Vec<Vec<Line>>, slab: &mut PageSlab) -> Vec<Packed> {
 	if pages.len() <= 1 || stencil_time::clock::pinned().is_some() {
-		return pages.into_iter().map(Packed::lines).collect();
+		return pages
+			.into_iter()
+			.map(|p| Packed::lines_in(p, slab))
+			.collect();
 	}
 	let packer = &*PACKER;
 	let Some(queue) = &packer.queue else {
-		return pages.into_iter().map(Packed::here).collect();
+		return pages
+			.into_iter()
+			.map(|p| Packed::here_in(p, slab))
+			.collect();
 	};
 	let mut out: Vec<Option<Packed>> = Vec::with_capacity(pages.len());
 	let mut queued_jobs = Vec::with_capacity(pages.len());
@@ -744,8 +1138,7 @@ fn send_batch(pages: Vec<Vec<Line>>) -> Vec<Packed> {
 				.push(Job { slot: Arc::clone(&slot), completion: packer.progress.begin() });
 			out.push(Some(Packed {
 				data:    OnceCell::new(),
-				pending: Some(slot),
-				spares:  Vec::new(),
+				pending: Some(Box::new(Pending { slot: Some(slot), spares: Vec::new() })),
 			}));
 		}
 	}
@@ -760,7 +1153,7 @@ fn send_batch(pages: Vec<Vec<Line>>) -> Vec<Packed> {
 		}
 	}
 	for (idx, lines) in overflow {
-		out[idx] = Some(Packed::here(lines));
+		out[idx] = Some(Packed::here_in(lines, slab));
 	}
 	out.into_iter()
 		.map(|packed| packed.expect("every batch page was populated"))
@@ -774,8 +1167,11 @@ const fn send(lines: Vec<Line>) -> Result<Arc<Slot>, Vec<Line>> {
 }
 
 #[cfg(wasm)]
-fn send_batch(pages: Vec<Vec<Line>>) -> Vec<Packed> {
-	pages.into_iter().map(Packed::here).collect()
+fn send_batch(pages: Vec<Vec<Line>>, slab: &mut PageSlab) -> Vec<Packed> {
+	pages
+		.into_iter()
+		.map(|p| Packed::here_in(p, slab))
+		.collect()
 }
 
 #[cfg(all(test, native))]
@@ -791,34 +1187,54 @@ mod tests {
 			done:  AtomicBool::new(false),
 			state: Mutex::new(SlotState::Running),
 			wake:  Condvar::new(),
+			owner: Mutex::new(Wake::Noop),
 		});
-		let packed =
-			Packed { data: OnceCell::new(), pending: Some(Arc::clone(&slot)), spares: Vec::new() };
+		let packed = Packed {
+			data:    OnceCell::new(),
+			pending: Some(Box::new(Pending { slot: Some(Arc::clone(&slot)), spares: Vec::new() })),
+		};
 		(slot, packed)
 	}
 
 	#[test]
+	fn a_page_too_large_for_a_slab_is_not_kept_after_it_leaves() {
+		let mut slab = PageSlab::default();
+		let small = slab.alloc(&[1; 100]);
+		let retained = slab.retained_bytes();
+		let large = vec![7; 4 * SLAB_MAX_BYTES];
+		let page = slab.alloc(&large);
+		assert_eq!(page, large);
+		assert_eq!(slab.retained_bytes(), retained, "the current slab stays in use");
+		slab.recycle(page);
+		assert_eq!(slab.retained_bytes(), retained, "the page's allocation is no spare");
+		assert_eq!(small, [1u8; 100].as_slice());
+	}
+
+	#[test]
 	fn live_results_distinguish_pending_cached_and_disconnected() {
+		let mut slab = PageSlab::default();
 		let (slot, mut packed) = taken();
-		assert!(packed.poll().is_none());
+		assert!(packed.poll(&mut slab).is_none());
 		let lines = vec![Line::blank(2, Color::Indexed(4))];
 		let mut raw = Writer::default();
 		pack::encode_live(&mut raw, &lines);
-		let bytes = Arc::from(raw.0.as_slice());
-		slot.finish(Arc::clone(&bytes), Codec::Live, Vec::new());
-		assert_eq!(packed.bytes(), &*bytes);
-		assert_eq!(packed.poll(), Some(Vec::new()));
+		let bytes = raw.0.clone();
+		slot.finish(bytes.clone(), Codec::Live, Vec::new());
+		assert_eq!(packed.bytes(), bytes.as_slice());
+		assert_eq!(packed.poll(&mut slab), Some(Vec::new()));
 		assert_eq!(packed.decode_lines().expect("valid"), lines);
-		assert_eq!(pack::unpack_lines(&packed.deflated(false)).expect("valid"), lines);
+		let deflated = packed.deflated(false).expect("transcodes");
+		assert_eq!(pack::unpack_lines(&deflated).expect("valid"), lines);
 
 		for read_bytes in [true, false] {
 			let (slot, mut packed) = taken();
 			slot.disconnect();
 			let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+				let mut slab = PageSlab::default();
 				if read_bytes {
 					packed.bytes();
 				} else {
-					packed.poll();
+					packed.poll(&mut slab);
 				}
 			}));
 			let error = failed.expect_err("a dead job must not produce blank history");
@@ -833,23 +1249,27 @@ mod tests {
 
 	#[test]
 	fn a_page_needed_before_its_job_starts_packs_in_place() {
+		let mut slab = PageSlab::default();
 		let lines = vec![Line::blank(2, Color::Indexed(4))];
 		let slot = Slot::queued(lines.clone());
-		let mut packed =
-			Packed { data: OnceCell::new(), pending: Some(Arc::clone(&slot)), spares: Vec::new() };
-		assert!(packed.poll().is_none(), "the job has not answered");
+		let mut packed = Packed {
+			data:    OnceCell::new(),
+			pending: Some(Box::new(Pending { slot: Some(Arc::clone(&slot)), spares: Vec::new() })),
+		};
+		assert!(packed.poll(&mut slab).is_none(), "the job has not answered");
 		assert_eq!(packed.decode_lines().expect("valid"), lines);
 		// The job finds its lines already taken.
 		assert!(slot.take_queued().is_none());
-		assert_eq!(packed.poll(), Some(Vec::new()));
+		assert_eq!(packed.poll(&mut slab), Some(Vec::new()));
 	}
 
 	#[test]
 	fn pages_pack_on_the_packers() {
+		let mut slab = PageSlab::default();
 		let lines = vec![Line::blank(3, Color::Indexed(2)); 4];
-		let mut packed = Packed::lines(lines.clone());
+		let mut packed = Packed::lines_in(lines.clone(), &mut slab);
 		assert_eq!(packed.decode_lines().expect("valid"), lines);
-		assert!(packed.poll().is_some());
+		assert!(packed.poll(&mut slab).is_some());
 		settle();
 	}
 
@@ -889,29 +1309,31 @@ mod tests {
 
 	#[test]
 	fn resolving_a_finished_job_releases_its_cell_buffers() {
+		let mut slab = PageSlab::default();
 		let (slot, mut packed) = taken();
 		let lines = vec![Line::blank(80, Color::Indexed(4)); 4];
 		let mut raw = Writer::default();
 		pack::encode_live(&mut raw, &lines);
-		let bytes = Arc::from(raw.0.as_slice());
+		let bytes = raw.0.clone();
 		let spares: Vec<Buffer> = lines.clone().into_iter().map(Line::into_buffer).collect();
-		slot.finish(Arc::clone(&bytes), Codec::Live, spares);
+		slot.finish(bytes.clone(), Codec::Live, spares);
 		// Resolving via `bytes()` (the path overflow `Store::push_page` takes
 		// after an incomplete `poll()`) must consume `SlotState::Done` and
 		// release the recycled cell buffers rather than retaining them inside
 		// `Slot`.
-		assert_eq!(packed.bytes(), &*bytes);
+		assert_eq!(packed.bytes(), bytes.as_slice());
 		assert!(matches!(*slot.state.lock(), SlotState::Taken));
-		assert_eq!(packed.poll(), Some(Vec::new()));
+		assert_eq!(packed.poll(&mut slab), Some(Vec::new()));
 		assert_eq!(packed.decode_lines().expect("valid"), lines);
 	}
 
 	#[test]
 	fn send_batch_preserves_order_across_queued_and_overflow_pages() {
+		let mut slab = PageSlab::default();
 		let pages: Vec<Vec<Line>> = (0..BACKLOG + 4)
 			.map(|i| vec![Line::blank(4, Color::Indexed((i % 200) as u8)); 2])
 			.collect();
-		let packed = Packed::batch(pages.clone());
+		let packed = Packed::batch_in(pages.clone(), &mut slab);
 		assert_eq!(packed.len(), pages.len());
 		for (got, expected) in packed.iter().zip(&pages) {
 			assert_eq!(got.decode_lines().expect("valid"), *expected);

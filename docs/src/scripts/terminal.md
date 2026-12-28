@@ -82,6 +82,8 @@ shot split-status
 | `ui-font-size [<px>]` | Sets the interface's font size, clamped like `font`; no argument makes it follow the terminal font size again. |
 | `font-family ["<families>"]` | Sets regular terminal font families; no argument or an empty string restores built-in faces. |
 | `font-family bold\|italic\|bold-italic "<families>"` | Sets a styled terminal face; an empty string inherits regular families. |
+| `font-style bold\|italic\|bold-italic on\|off` | Turns a style on or off; off, its text draws in the regular font. |
+| `font-synthesis on\|off` | Turns synthetic italics on or off: slanting italic text whose font has no italic. |
 | `font-weight <n>` | Sets terminal font weight, clamped to 100–900. |
 | `adjust-cell-height <px>\|<n>%` | Adds whole pixels or a finite percentage to terminal row height. |
 | `adjust-cell-height ""` | Resets the row-height adjustment. |
@@ -203,7 +205,9 @@ Working and blocked percentages appear in the pane's progress bar and the
 Last command widget; an active surface may draw its own progress instead.
 A report's `app` selects its program icon and is inherited from the nearest
 ancestor. A new shell prompt drops working and blocked records, while done
-and error records survive.
+and error records survive until a command started after it reports. That
+start is `OSC 133 ; C` with a `cmdline` or `cmdline_url`, as Tern's shell
+integration sends it; a program's own bare `OSC 133` marks don't count.
 
 Out of sight, blocked, done and error reports enter the inbox and follow the
 same notification settings as other attention events. Task titles (or child

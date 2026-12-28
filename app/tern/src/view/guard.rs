@@ -1,7 +1,8 @@
 //! Guards on closing: what ⌘W, ⌥⌘W, Close session, a middle-click on a tab
 //! and the window's close button go through before they end programs.
 //!
-//! ⌘W and ⌥⌘W with no tab open close the window ([`close_or_window`]).
+//! On desktop, ⌘W closes the window when it closes the last tab's last
+//! pane ([`close_focused`]). ⌘W and ⌥⌘W also close an already empty window.
 //!
 //! A locked session ([`crate::session::Space::locked`], Lock session in the
 //! palette and the session menus) refuses to close it or the tabs and
@@ -35,13 +36,15 @@ use stencil_i18n::tr;
 use stencil_kit::ToastLevel;
 
 use super::Tern;
-use crate::{limits::Limits, session::Pane, settings::ConfirmClose};
+use crate::{layout::Node, limits::Limits, session::Pane, settings::ConfirmClose};
 
 /// What is being closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
 	/// Block `id`.
 	Pane(u64),
+	/// Block `id`, then the window if this closes its final tab.
+	PaneThenWindow(u64),
 	/// The tab with id `id`.
 	Tab(u64),
 	/// Session (space) `id`.
@@ -111,6 +114,25 @@ pub fn close(app: &mut Tern, target: Target) -> Closing {
 	} else {
 		Closing::Asking
 	}
+}
+
+/// Closes the focused pane, taking the desktop window with its final tab.
+/// The quick terminal instead hides with a fresh shell (`super::quick`).
+pub(super) fn close_focused(app: &mut Tern) {
+	let s = &app.session;
+	let target = s.focus_id().map(|id| {
+		if cfg!(desktop)
+			&& !app.is_quick()
+			&& let [tab] = s.tabs.as_slice()
+			&& tab.root == Node::Leaf(id)
+			&& tab.sheets.is_empty()
+		{
+			Target::PaneThenWindow(id)
+		} else {
+			Target::Pane(id)
+		}
+	});
+	close_or_window(app, target);
 }
 
 /// Closes `target`, else the window (the last one quits the app): ⌘W and
@@ -235,7 +257,34 @@ fn refuse_locked(app: &mut Tern, space: u64) {
 pub fn perform(app: &mut Tern, target: Target) -> bool {
 	match target {
 		Target::Pane(id) => return super::file::close_pane(app, id),
-		Target::Tab(_) | Target::Space(_) if super::file::guard_close(app, target) => return false,
+		Target::PaneThenWindow(_) | Target::Tab(_) | Target::Space(_)
+			if super::file::guard_close(app, target) =>
+		{
+			return false;
+		},
+		Target::PaneThenWindow(id) => {
+			let in_tab = app.session.tab_of(id).is_some();
+			super::file::close_now(app, id);
+			// A covered pane can return, a PiP can land, or a tab can have
+			// opened while the close question was up. A deleted note or canvas
+			// keeps the window while its toast offers Undo.
+			if in_tab
+				&& app.session.tabs.is_empty()
+				&& !super::file::note_undo_pending(app)
+				&& !super::canvas::undo_pending(app)
+			{
+				if !app.session.panes.is_empty() {
+					// Parked panes can still be running.
+					close(app, Target::Window);
+				} else if let Some(space) = locked(app, Target::Window) {
+					refuse_locked(app, space);
+				} else {
+					// The confirmation already covered everything that closed.
+					perform(app, Target::Window);
+				}
+			}
+			return true;
+		},
 		Target::Tab(id) => {
 			let s = &mut app.session;
 			if let Some(index) = s.tab_index(id) {
@@ -279,7 +328,7 @@ const fn asks(policy: ConfirmClose, running: usize) -> bool {
 fn locked(app: &Tern, target: Target) -> Option<u64> {
 	let s = &app.session;
 	let space = match target {
-		Target::Pane(id) => {
+		Target::Pane(id) | Target::PaneThenWindow(id) => {
 			let space = s.space_of(s.pane_space(id)?)?;
 			return (space.locked && space.protected.contains(&id)).then_some(space.id);
 		},
@@ -313,7 +362,7 @@ pub(super) fn running(app: &Tern, target: Target) -> Vec<String> {
 pub(super) fn blocks(app: &Tern, target: Target) -> Vec<u64> {
 	let s = &app.session;
 	match target {
-		Target::Pane(id) => vec![id],
+		Target::Pane(id) | Target::PaneThenWindow(id) => vec![id],
 		Target::Tab(id) => s.tab_by_id(id).map_or_default(|t| t.blocks()),
 		Target::Space(id) => s
 			.tabs
@@ -321,7 +370,8 @@ pub(super) fn blocks(app: &Tern, target: Target) -> Vec<u64> {
 			.filter(|t| t.space == id)
 			.flat_map(|t| t.blocks())
 			.collect(),
-		Target::Window => s.tabs.iter().flat_map(|t| t.blocks()).collect(),
+		// Parked blocks too: no tab holds those.
+		Target::Window => s.panes.iter().map(|p| p.id).collect(),
 	}
 }
 
@@ -371,9 +421,9 @@ mod tests {
 		let window = cfg!(any(target_os = "macos", target_os = "linux", windows));
 		for command in [Command::ClosePane, Command::CloseTab] {
 			let mut app = app();
-			command.run(&mut app);
-			assert!(app.session.tabs.is_empty(), "{}", command.id());
-			assert!(!app.close_window, "{}: the last tab leaves the empty state", command.id());
+			Command::CloseTab.run(&mut app);
+			assert!(app.session.tabs.is_empty());
+			assert!(!app.close_window, "explicitly closing a tab leaves the empty state");
 			command.run(&mut app);
 			assert_eq!(
 				app.close_window,

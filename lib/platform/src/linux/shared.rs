@@ -172,6 +172,9 @@ pub enum Message {
 	/// The user chose a row of window `id`'s tray menu.
 	#[cfg(feature = "tray")]
 	Menu(u64, Command),
+	/// An `ABHost` background thread heard something (`agent::drain`).
+	#[cfg(feature = "webview")]
+	WebHost,
 }
 
 /// Wakes the event loop from any thread with [`Message`]s.
@@ -579,6 +582,8 @@ impl Shared {
 						}
 					}
 				},
+				#[cfg(feature = "webview")]
+				Message::WebHost => crate::webengine::agent::drain(),
 			}
 		}
 	}

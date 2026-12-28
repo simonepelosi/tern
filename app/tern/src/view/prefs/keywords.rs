@@ -57,7 +57,7 @@ pub(super) fn tag(doc: &mut Document, prefs: prefs::Prefs) {
 		(stencil_i18n::tr!("prefs.agents.thought_lines"), "thought lines thinking lines max lines"),
 		(
 			stencil_i18n::tr!("prefs.agents.hibernate_enabled"),
-			"hibernation sleep suspend idle memory ram experimental enable",
+			"hibernation sleep suspend idle memory ram enable",
 		),
 		(
 			stencil_i18n::tr!("prefs.agents.hibernate_hidden"),

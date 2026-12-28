@@ -125,7 +125,9 @@ fn fill(app: &mut Tern) {
 	scope_bar(app);
 	let page = app.phone_ui.bar.new.page;
 	let git = git_line(app);
+	let carly = super::carly::offered(app);
 	let agent = app.session.settings.agent_command.trim().to_owned();
+	let screen = Command::NewScreenBlock.available(app);
 	let ui = &mut app.ui;
 	ui.on_action::<NewAction>(page, |doc, &action| {
 		super::defer(doc, move |app| match action {
@@ -179,6 +181,9 @@ fn fill(app: &mut Tern) {
 		),
 	];
 	for (label, icon, meta, kind, key) in common {
+		if key == "carly" && !carly {
+			continue;
+		}
 		Tile::new(label, icon)
 			.meta(meta)
 			.key(key)
@@ -218,6 +223,9 @@ fn fill(app: &mut Tern) {
 			Command::NewScreenBlock,
 		),
 	];
+	let more = more
+		.into_iter()
+		.filter(|(.., command)| screen || *command != Command::NewScreenBlock);
 	for (label, icon, value, command) in more {
 		Row::new(label)
 			.icon(icon)

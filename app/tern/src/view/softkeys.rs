@@ -52,8 +52,8 @@ const TYPING: &str = "input,textarea,[contenteditable],[role=textbox],[role=sear
 /// A pane's surface content over or under its cells: a covering view, a
 /// chat's dock, overlays.
 const SURFACE: &str = ".tv-cover,.tv-dock,.tv-layer";
-/// A pane's scrollbar: a grid's, an editor's (inside its text field).
-const SCROLLBAR: &str = ".tv-bar,.ed-sbar";
+/// A pane's scrollbar: any shared `.kit-bar` (grid, editor, PDF, diff, …).
+const SCROLLBAR: &str = ".kit-bar,.tv-bar,.ed-sbar";
 
 /// The pane's input policy. The capture phase reads it on the hit grid,
 /// including for panes other than the focused one.
@@ -804,10 +804,10 @@ mod tests {
 			<div>
 				<input ref={&mut field} style="position:fixed;left:20px;top:200px;width:200px;height:30px;z-index:999"/>
 				<div class="tv" style="position:fixed;left:20px;top:300px;width:200px;height:100px;z-index:999">
-					<div ref={&mut track} class="tv-bar has"/>
+					<div ref={&mut track} class="kit-bar tv-bar has"/>
 				</div>
 				<div ref={&mut editor} role="textbox" tabindex="0" style="position:fixed;left:20px;top:450px;width:200px;height:100px;z-index:999">
-					<div ref={&mut rail} class="ed-sbar has" style="position:absolute;display:block;right:0;top:0;width:14px;height:100px"/>
+					<div ref={&mut rail} class="kit-bar ed-sbar has" style="position:absolute;display:block;right:0;top:0;width:14px;height:100px"/>
 				</div>
 			</div>
 		);

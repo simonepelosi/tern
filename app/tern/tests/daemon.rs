@@ -1524,7 +1524,11 @@ fn a_window_opening_afresh_shares_the_session_pool_and_a_reconnecting_one_mirror
 	let layout: serde_json::Value =
 		serde_json::from_str(welcome.layout.as_deref().expect("shared layout")).expect("JSON");
 	assert!(layout.get("new_session").is_none());
-	assert!(layout["panes"].to_string().contains(&format!(r#""id":{id}"#)));
+	assert!(
+		layout["panes"]
+			.to_string()
+			.contains(&format!(r#""id":{id}"#))
+	);
 	screen(&mirror, id);
 }
 

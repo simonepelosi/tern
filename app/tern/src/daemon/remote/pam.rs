@@ -13,13 +13,15 @@
 //! session are logged. Whether a host without libpam may log users in at
 //! all is the policy's call ([`Pam`](super::access::Pam)).
 //!
-//! Only the system service (root) opens real sessions; the tests drive the
-//! same code against a stub library.
+//! Only the system service (root) checks accounts and opens real sessions;
+//! the tests drive the same code against a stub library.
 
 use std::{
 	ffi::{CStr, CString, c_char, c_int, c_void},
 	ptr,
 };
+
+use super::access::Pam;
 
 /// `PAM_SUCCESS`.
 const SUCCESS: c_int = 0;
@@ -196,8 +198,18 @@ unsafe extern "C" fn converse(
 	SUCCESS
 }
 
-/// An open PAM session; dropping it closes the session, deletes the
-/// credentials and ends the transaction.
+/// Which resources PAM opened and still needs to release.
+#[derive(Clone, Copy)]
+enum Stage {
+	/// A transaction only; no credentials or session.
+	Account,
+	/// Credentials, but no open session.
+	Credentials,
+	/// Credentials and an open session.
+	Open,
+}
+
+/// A PAM transaction; dropping it releases only the resources it opened.
 pub(super) struct Session {
 	/// libpam.
 	lib:    Lib,
@@ -205,25 +217,69 @@ pub(super) struct Session {
 	handle: *mut c_void,
 	/// The conversation, which must outlive the handle.
 	_conv:  Box<Conv>,
+	/// Resources to release.
+	stage:  Stage,
+	/// The last failure to pass to `pam_end`.
+	status: c_int,
+}
+
+/// Applies `policy` only when libpam is unavailable, not when PAM refuses an
+/// account.
+fn library(policy: Pam) -> Result<Option<Lib>, String> {
+	match Lib::load() {
+		Some(lib) => Ok(Some(lib)),
+		None if policy == Pam::Optional => {
+			tracing::warn!("libpam unavailable; continuing without pam");
+			Ok(None)
+		},
+		None => Err(String::from("this host has no libpam and the policy requires PAM")),
+	}
+}
+
+/// Checks the account for a system-service update without opening a login
+/// session.
+///
+/// # Errors
+/// PAM denied the account or was unavailable and required by policy.
+pub(super) fn check_account(user: &str, rhost: &str, tty: &str, policy: Pam) -> Result<(), String> {
+	if let Some(lib) = library(policy)? {
+		Session::check_account_with(lib, user, rhost, tty)?;
+	}
+	Ok(())
 }
 
 impl Session {
 	/// Opens a session for `user` from `rhost` on line `tty`; `Ok(None)`
-	/// when this system has no PAM.
+	/// only when libpam is unavailable and policy allows it.
 	///
 	/// # Errors
-	/// When PAM refuses: the account is expired or locked, logins are
-	/// disabled (`/etc/nologin`), or a required module fails.
-	pub(super) fn open(user: &str, rhost: &str, tty: &str) -> Result<Option<Self>, String> {
+	/// PAM is required but unavailable, denies the account or fails to open the
+	/// session.
+	pub(super) fn open(
+		user: &str,
+		rhost: &str,
+		tty: &str,
+		policy: Pam,
+	) -> Result<Option<Self>, String> {
 		let _span = tracing::debug_span!("pam_open").entered();
-		let Some(lib) = Lib::load() else {
-			return Ok(None);
-		};
-		Self::open_with(lib, user, rhost, tty).map(Some)
+		library(policy)?
+			.map(|lib| Self::open_with(lib, user, rhost, tty))
+			.transpose()
 	}
 
-	/// [`open`](Self::open) with `lib`.
+	/// Opens a full login session after checking its account.
 	fn open_with(lib: Lib, user: &str, rhost: &str, tty: &str) -> Result<Self, String> {
+		let mut session = Self::check_account_with(lib, user, rhost, tty)?;
+		session.step("credentials", session.lib.setcred, consts::ESTABLISH_CRED)?;
+		session.stage = Stage::Credentials;
+		session.step("session", session.lib.open_session, 0)?;
+		session.stage = Stage::Open;
+		Ok(session)
+	}
+
+	/// Begins a transaction and validates the account without establishing
+	/// credentials.
+	fn check_account_with(lib: Lib, user: &str, rhost: &str, tty: &str) -> Result<Self, String> {
 		let cstr = |s: &str| CString::new(s).map_err(|_| String::from("NUL in a PAM item"));
 		let (service, user, rhost, tty) = (cstr("tern")?, cstr(user)?, cstr(rhost)?, cstr(tty)?);
 		let conv = Box::new(Conv { conv: converse, data: ptr::null_mut() });
@@ -237,56 +293,35 @@ impl Session {
 				rc = stencil_i18n::Arg::display(&rc),
 			));
 		}
-		let mut session = Self { lib, handle, _conv: conv };
+		let mut session = Self { lib, handle, _conv: conv, stage: Stage::Account, status: SUCCESS };
 		for (what, item, value) in [("PAM_RHOST", ITEM_RHOST, &rhost), ("PAM_TTY", ITEM_TTY, &tty)] {
 			// SAFETY: a live handle and a valid C string, copied by libpam.
 			let rc = unsafe { (session.lib.set_item)(handle, item, value.as_ptr().cast()) };
 			if rc != SUCCESS {
-				let error = format!("PAM {what}: {}", session.strerror(rc));
-				session.abort(false);
-				return Err(error);
+				session.status = rc;
+				return Err(format!("PAM {what}: {}", session.strerror(rc)));
 			}
 		}
-		let steps = [
-			("account", session.lib.acct_mgmt, 0),
-			("credentials", session.lib.setcred, consts::ESTABLISH_CRED),
-			("session", session.lib.open_session, 0),
-		];
-		for (i, (what, f, flags)) in steps.into_iter().enumerate() {
-			if let Err(error) = session.step(what, f, flags) {
-				session.abort(i == 2);
-				return Err(error);
-			}
-		}
+		session.step("account", session.lib.acct_mgmt, 0)?;
 		Ok(session)
 	}
 
-	/// Ends the transaction after a failed step (deleting the credentials
-	/// first once they were established); [`Drop`] then does nothing.
-	fn abort(&mut self, established: bool) {
-		for error in self.finish(false, established, SUCCESS + 1) {
-			tracing::warn!(error = %error, "cannot close pam session");
-		}
-	}
-
-	/// Ends the transaction once: closes the session (`close`), deletes the
-	/// credentials (`established`), ends the handle (with `status` unless
-	/// closing failed). Returns what failed.
-	fn finish(&mut self, close: bool, established: bool, status: c_int) -> Vec<String> {
+	/// Ends the transaction once and reports any cleanup failures.
+	fn finish(&mut self) -> Vec<String> {
 		if self.handle.is_null() {
 			return Vec::new();
 		}
 		let mut errors = Vec::new();
-		let mut status = status;
+		let mut status = self.status;
 		// SAFETY: a live handle, ended exactly once (then forgotten).
 		unsafe {
-			if close {
+			if matches!(self.stage, Stage::Open) {
 				status = (self.lib.close_session)(self.handle, 0);
 				if status != SUCCESS {
 					errors.push(format!("PAM close session: {}", self.strerror(status)));
 				}
 			}
-			if established {
+			if matches!(self.stage, Stage::Credentials | Stage::Open) {
 				let rc = (self.lib.setcred)(self.handle, consts::DELETE_CRED);
 				if rc != SUCCESS {
 					errors.push(format!("PAM delete credentials: {}", self.strerror(rc)));
@@ -316,13 +351,14 @@ impl Session {
 	}
 
 	/// Runs one PAM step on the handle.
-	fn step(&self, what: &str, f: FlagsFn, flags: c_int) -> Result<(), String> {
+	fn step(&mut self, what: &str, f: FlagsFn, flags: c_int) -> Result<(), String> {
 		let _span = tracing::debug_span!("pam_step", kind = what).entered();
 		// SAFETY: a live handle.
 		let rc = unsafe { f(self.handle, flags) };
 		if rc == SUCCESS {
 			return Ok(());
 		}
+		self.status = rc;
 		tracing::warn!(kind = what, status = rc, "pam step failed");
 		Err(stencil_i18n::tr!(
 			"daemon.remote_pam.pam",
@@ -358,8 +394,8 @@ impl Session {
 
 impl Drop for Session {
 	fn drop(&mut self) {
-		for error in self.finish(true, true, SUCCESS) {
-			tracing::warn!(error = %error, "cannot close pam session");
+		for error in self.finish() {
+			tracing::warn!(error = %error, "cannot end pam transaction");
 		}
 	}
 }
@@ -373,6 +409,8 @@ mod tests {
 	thread_local! {
 		/// The item `pam_set_item` refuses.
 		static REFUSED_ITEM: Cell<Option<c_int>> = const { Cell::new(None) };
+		/// The account module's decision.
+		static ACCOUNT: Cell<c_int> = const { Cell::new(SUCCESS) };
 		/// What the cleanup calls return.
 		static CLEANUP: Cell<c_int> = const { Cell::new(SUCCESS) };
 		/// The calls made, in order.
@@ -408,7 +446,7 @@ mod tests {
 	/// `pam_acct_mgmt`.
 	unsafe extern "C" fn acct_mgmt(_: *mut c_void, _: c_int) -> c_int {
 		called("account");
-		SUCCESS
+		ACCOUNT.get()
 	}
 	/// `pam_setcred`: deleting returns [`CLEANUP`].
 	unsafe extern "C" fn setcred(_: *mut c_void, flags: c_int) -> c_int {
@@ -486,6 +524,26 @@ mod tests {
 	}
 
 	#[test]
+	fn an_account_check_ends_without_establishing_credentials_or_opening_a_session() {
+		for status in [SUCCESS, 6] {
+			ACCOUNT.set(status);
+			let decision = Session::check_account_with(stub(), "me", "192.0.2.1", "tern/1");
+			ACCOUNT.set(SUCCESS);
+			match decision {
+				Ok(account) => {
+					assert_eq!(status, SUCCESS, "PAM account denial must refuse the connection");
+					drop(account);
+				},
+				Err(error) => {
+					assert_ne!(status, SUCCESS, "{error}");
+					assert_eq!(error, "PAM account: stub failure");
+				},
+			}
+			assert_eq!(calls(), ["start", "set_item", "set_item", "account", "end"]);
+		}
+	}
+
+	#[test]
 	fn a_session_runs_every_step_and_reports_failed_cleanup() {
 		REFUSED_ITEM.set(None);
 		CLEANUP.set(SUCCESS);
@@ -502,14 +560,14 @@ mod tests {
 		assert_eq!(&calls()[6..], ["close session", "delete credentials", "end"]);
 		let mut session = Session::open_with(stub(), "me", "192.0.2.1", "tern/1").expect("opens");
 		CLEANUP.set(4);
-		let errors = session.finish(true, true, SUCCESS);
+		let errors = session.finish();
 		CLEANUP.set(SUCCESS);
 		assert_eq!(errors, [
 			"PAM close session: stub failure",
 			"PAM delete credentials: stub failure",
 			"PAM end: error 4"
 		]);
-		assert!(session.finish(true, true, SUCCESS).is_empty(), "ended once");
+		assert!(session.finish().is_empty(), "ended once");
 		drop(session);
 		assert_eq!(
 			calls().iter().filter(|c| **c == "end").count(),

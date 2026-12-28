@@ -6,51 +6,51 @@ use super::*;
 /// Window keys, their structures and whose sizes apply.
 pub(super) struct Windows {
 	/// The structure the last window of each key sent, by window key.
-	pub(super) layouts:    BTreeMap<String, String>,
+	pub(super) layouts:     BTreeMap<String, String>,
 	/// The revision of each window key's structure, by window key: what
 	/// `revision` was when it changed last ([`Windows::revise`]), also when
 	/// that left nothing to keep in `layouts`, until no client uses the key
 	/// ([`Daemon::retire_revision`]); a key without one has none (0). A
 	/// script's edit goes in only over the revision it edited
 	/// ([`Request::SwapLayout`]).
-	pub(super) revisions:  HashMap<String, u64>,
+	pub(super) revisions:   HashMap<String, u64>,
 	/// The last revision a structure got.
-	pub(super) revision:   u64,
+	pub(super) revision:    u64,
 	/// The window keys whose last window, one of this machine's
 	/// ([`ClientKind::Window`]), left without closing for good (killed,
 	/// crashed, quit, its connection lost) and that no window of this
 	/// machine showed since, whether or not another machine mirrors them:
 	/// a launch beside another window takes their sessions
 	/// ([`Daemon::dropped_for_launch`]).
-	pub(super) dropped:    stencil_hash::HashSet<String>,
+	pub(super) dropped:     stencil_hash::HashSet<String>,
 	/// The next window's id block.
-	pub(super) next_block: u64,
+	pub(super) next_block:  u64,
 	/// The window focused last (browser ops go to it).
-	pub(super) focused:    Option<u64>,
+	pub(super) focused:     Option<u64>,
 	/// The window whose sizes apply, by window key.
-	pub(super) sizing:     HashMap<String, u64>,
+	pub(super) sizing:      HashMap<String, u64>,
 	/// The window whose size applies to each pane (when two windows share a
 	/// window key and view different panes, each sizes the panes it shows; a
 	/// pane both show takes the focused/most recently sizing window's size).
 	pub(super) pane_sizing: HashMap<u64, u64>,
 	/// The panes no window shows, and the live surface last told it is
 	/// hidden (TSP `visible`, [`Daemon::tell_sight`]).
-	pub(super) unseen:     stencil_hash::HashMap<u64, Option<SurfaceId>>,
+	pub(super) unseen:      stencil_hash::HashMap<u64, Option<SurfaceId>>,
 	/// What each pane's live surface last heard of its checkout (TSP
 	/// `checkout`, [`Daemon::tell_checkout`]): the surface (`None`: none
 	/// was live) and whether the window whose sizes apply shows it.
-	pub(super) checkouts:  stencil_hash::HashMap<u64, (Option<SurfaceId>, bool)>,
+	pub(super) checkouts:   stencil_hash::HashMap<u64, (Option<SurfaceId>, bool)>,
 	/// The revision of every window key's structures together, as windows
 	/// showing every window hold them ([`Daemon::every_layout`]): the last
 	/// one a window key's structure got, or a later one when one went or
 	/// their sessions were reordered.
-	pub(super) every:      u64,
+	pub(super) every:       u64,
 	/// The session order of every window key's structures together, as a
 	/// window showing every window last published it ([`every::merge`]).
-	pub(super) order:      Vec<u64>,
+	pub(super) order:       Vec<u64>,
 	/// What each device's window showing every window last showed itself: its
 	/// next one opens there ([`Daemon::every_layout`]).
-	pub(super) showing:    stencil_hash::HashMap<crate::daemon::identity::Actor, every::Showing>,
+	pub(super) showing:     stencil_hash::HashMap<crate::daemon::identity::Actor, every::Showing>,
 }
 
 impl Windows {
@@ -442,7 +442,6 @@ impl Daemon {
 			.map(String::as_str)
 			.filter(move |&key| reopens(key) && !self.shown_here(key))
 	}
-
 
 	/// The kept window a launch's first window takes instead of the empty
 	/// key, `None` to keep it. A local window ([`ClientKind::Window`])
@@ -945,9 +944,7 @@ impl Daemon {
 			return false;
 		};
 		if let Some(h) = p.frozen() {
-			return h.meta.cols == cols
-				&& h.meta.rows == rows
-				&& h.meta.pixels == (width, height);
+			return h.meta.cols == cols && h.meta.rows == rows && h.meta.pixels == (width, height);
 		}
 		let screen = p.term.screen();
 		let (cols, rows) = if p.shadow.is_some() {
@@ -955,9 +952,7 @@ impl Daemon {
 		} else {
 			(cols, rows)
 		};
-		screen.cols() == cols
-			&& screen.rows() == rows
-			&& p.pixels == (width, height)
+		screen.cols() == cols && screen.rows() == rows && p.pixels == (width, height)
 	}
 
 	/// Client `from` stopped showing `hidden` panes: any pane among them whose
@@ -1091,16 +1086,13 @@ impl Daemon {
 				.clients
 				.iter()
 				.filter_map(|(&conn, c)| {
-					(c.conn.ready
-						&& c.conn.kind.is_window()
-						&& !c.key.closed
-						&& c.key.sees(&window))
-					.then(|| {
-						let size = c.view.sizes().find(|&(p, _)| p == pane).map(|(_, s)| s)?;
-						let shown = !c.view.said || c.view.shown.contains(&pane);
-						Some(((shown, c.conn.kind == ClientKind::Window, conn), (conn, size)))
-					})
-					.flatten()
+					(c.conn.ready && c.conn.kind.is_window() && !c.key.closed && c.key.sees(&window))
+						.then(|| {
+							let size = c.view.sizes().find(|&(p, _)| p == pane).map(|(_, s)| s)?;
+							let shown = !c.view.said || c.view.shown.contains(&pane);
+							Some(((shown, c.conn.kind == ClientKind::Window, conn), (conn, size)))
+						})
+						.flatten()
 				})
 				.max_by_key(|&(rank, _)| rank)
 				.map(|(_, picked)| picked);
@@ -1170,7 +1162,9 @@ impl Daemon {
 		// into a populated numbered key), else the first numbered layout's.
 		let primary = parts
 			.iter()
-			.find(|(key, s)| key.is_empty() && (!s.panes.is_empty() || s.window.is_some() || s.shown.is_some()))
+			.find(|(key, s)| {
+				key.is_empty() && (!s.panes.is_empty() || s.window.is_some() || s.shown.is_some())
+			})
 			.or_else(|| parts.iter().find(|(key, _)| !key.is_empty()))
 			.or_else(|| parts.first())
 			.map(|(key, s)| (key.clone(), s.window, s.window_at, s.window_zoomed, s.shown.clone()));
@@ -1203,10 +1197,7 @@ impl Daemon {
 			let revision = self.windows.revise("");
 			if let Some(frame) = framed(&Reply::Layout { json, revision }) {
 				for client in self.clients.values().filter(|c| {
-					c.conn.ready
-						&& c.conn.kind.is_window()
-						&& !c.key.every
-						&& c.key.window.is_empty()
+					c.conn.ready && c.conn.kind.is_window() && !c.key.every && c.key.window.is_empty()
 				}) {
 					let _ = client.conn.tx.send(frame.clone());
 				}

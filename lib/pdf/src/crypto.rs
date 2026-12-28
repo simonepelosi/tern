@@ -322,7 +322,9 @@ fn resolve_v5_ciphers(encrypt: &Dict) -> Result<(CipherMethod, CipherMethod)> {
 	Ok((str_cipher, stm_cipher))
 }
 
-/// Looks up a single named crypt filter inside `/CF`.
+/// Looks up a single named crypt filter inside `/CF`: its cipher and, when
+/// `/Length` is present, the V=4 file key length in bytes (5 to 16, the size of
+/// the MD5 digest the key is cut from).
 fn lookup_crypt_filter(
 	cf: Option<&Dict>,
 	name: &str,
@@ -346,15 +348,10 @@ fn lookup_crypt_filter(
 			)));
 		},
 	};
-	let len = entry.get_i64("Length").and_then(|v| {
-		if v <= 0 {
-			None
-		} else if v >= 40 {
-			// Tolerate generators that wrote bit length instead of byte length.
-			Some((v as usize / 8).clamp(5, 32))
-		} else {
-			Some((v as usize).clamp(5, 32))
-		}
+	let len = entry.get_i64("Length").filter(|&v| v > 0).map(|v| {
+		// Tolerate generators that wrote bit length instead of byte length.
+		let bytes = if v >= 40 { v / 8 } else { v };
+		bytes.clamp(5, 16) as usize
 	});
 	Ok((cipher, len))
 }
@@ -1056,10 +1053,9 @@ mod tests {
 		assert_eq!(aes_cbc_decrypt_with_iv(&key, &payload), b"Hello PDF AES-128-CBC!");
 	}
 
-	#[test]
-	fn standard_security_handler_v2_r3_roundtrip() {
-		let id0 = b"0123456789abcdef";
-		let p: i32 = -4;
+	/// Builds the 128-bit file key and the `/O` and `/U` entries for user
+	/// password `secret` and owner password `owner` at revision `r` (3 or 4).
+	fn standard_entries(id0: &[u8], p: i32, r: i64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 		let owner_pw = b"owner";
 		let user_pw = b"secret";
 
@@ -1075,7 +1071,7 @@ mod tests {
 		}
 
 		// Build /U (Algorithm 5).
-		let key = compute_key_r2_r4(user_pw, &o_val, p as u32, id0, 3, 16, true);
+		let key = compute_key_r2_r4(user_pw, &o_val, p as u32, id0, r, 16, true);
 		let mut u_in = PASSWORD_PADDING.to_vec();
 		u_in.extend_from_slice(id0);
 		let mut u_val = md5(&u_in).to_vec();
@@ -1084,6 +1080,14 @@ mod tests {
 			u_val = rc4(&step_key, &u_val);
 		}
 		u_val.extend_from_slice(&[0u8; 16]);
+		(key, o_val, u_val)
+	}
+
+	#[test]
+	fn standard_security_handler_v2_r3_roundtrip() {
+		let id0 = b"0123456789abcdef";
+		let p: i32 = -4;
+		let (key, o_val, u_val) = standard_entries(id0, p, 3);
 
 		let mut dict = Dict::new();
 		dict.insert("Filter", Object::Name("Standard".into()));
@@ -1118,5 +1122,53 @@ mod tests {
 		let ciphertext = rc4(&obj_key, b"Confidential PDF String");
 		assert_eq!(h_user.decrypt_string(obj_ref, &ciphertext), b"Confidential PDF String");
 		assert_eq!(h_owner.decrypt_string(obj_ref, &ciphertext), b"Confidential PDF String");
+	}
+
+	#[test]
+	fn v4_crypt_filter_length_is_capped_at_the_md5_digest() {
+		let id0 = b"0123456789abcdef";
+		let p: i32 = -4;
+		let (key, o_val, u_val) = standard_entries(id0, p, 4);
+
+		let obj_ref = ObjRef::new(5, 0);
+		let iv = [0x11u8; 16];
+		let mut padded = b"Confidential".to_vec();
+		padded.extend([4; 4]);
+		let mut payload = iv.to_vec();
+		payload.extend(aes_128_cbc_encrypt_raw(
+			&derive_object_key(&key, obj_ref, true),
+			&iv,
+			&padded,
+		));
+
+		// Byte lengths, then the same field written in bits.
+		for length in [16, 17, 32, 39, 128, 136, 256, i64::MAX] {
+			let mut filter = Dict::new();
+			filter.insert("CFM", Object::Name("AESV2".into()));
+			filter.insert("Length", Object::Int(length));
+			let mut filters = Dict::new();
+			filters.insert("StdCF", Object::Dict(filter));
+
+			let mut dict = Dict::new();
+			dict.insert("Filter", Object::Name("Standard".into()));
+			dict.insert("V", Object::Int(4));
+			dict.insert("R", Object::Int(4));
+			dict.insert("P", Object::Int(i64::from(p)));
+			dict.insert("O", Object::String(o_val.clone()));
+			dict.insert("U", Object::String(u_val.clone()));
+			dict.insert("CF", Object::Dict(filters));
+			dict.insert("StmF", Object::Name("StdCF".into()));
+			dict.insert("StrF", Object::Name("StdCF".into()));
+
+			for password in ["secret", "owner"] {
+				let handler = SecurityHandler::from_encrypt_dict(&dict, id0, password)
+					.unwrap_or_else(|e| panic!("/Length {length}, password {password}: {e}"));
+				assert_eq!(handler.decrypt_stream(obj_ref, &payload), b"Confidential");
+			}
+			assert!(matches!(
+				SecurityHandler::from_encrypt_dict(&dict, id0, "wrong"),
+				Err(PdfError::InvalidPassword)
+			));
+		}
 	}
 }

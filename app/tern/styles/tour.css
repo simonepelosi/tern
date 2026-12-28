@@ -1,0 +1,106 @@
+/* The demo computer's guided tour (view/tour.rs): the window dims but for one control, a card beside it says what it is. */
+
+@layer defaults;
+
+.tn-tour {
+	position: fixed;
+	inset: 0;
+	/* the hole lets touches through to the lit control */
+	pointer-events: none;
+	animation: tourIn 0.3s var(--out);
+	.tr-dim {
+		position: absolute;
+		inset: 0;
+		pointer-events: auto;
+		background: var(--tour-dim);
+		&[hidden] {
+			display: none;
+		}
+	}
+	.tr-ring {
+		position: absolute;
+		border-radius: 14px;
+		box-shadow: 0 0 0 2px var(--accent);
+		&[hidden] {
+			display: none;
+		}
+	}
+	.tr-card {
+		position: absolute;
+		left: 16px;
+		right: 16px;
+		max-width: 420px;
+		margin: 0 auto;
+		padding: 16px;
+		border-radius: 20px;
+		pointer-events: auto;
+		color: var(--t1);
+		background: var(--modal-fill);
+		backdrop-filter: var(--modal-filter);
+		box-shadow: var(--modal-shadow);
+		animation: tourCard 0.28s var(--out);
+		&[hidden] {
+			display: none;
+		}
+	}
+	.tr-head {
+		display: flex;
+		align-items: baseline;
+		gap: 12px;
+	}
+	.tr-t {
+		flex: 1;
+		margin: 0;
+		font: 550 17px/22px var(--sans);
+		letter-spacing: -0.014em;
+	}
+	.tr-n {
+		font: 400 13px/16px var(--sans);
+		font-variant-numeric: tabular-nums;
+		color: var(--t3);
+	}
+	.tr-p {
+		margin: 6px 0 0;
+		font: 400 15px/21px var(--sans);
+		color: var(--t2);
+	}
+	.tr-acts {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		margin-top: 14px;
+	}
+	.tr-skip {
+		height: 44px;
+		padding: 0;
+		border: 0;
+		background: none;
+		font: 400 15px/20px var(--sans);
+		color: var(--t2);
+		&[hidden] {
+			display: none;
+		}
+	}
+	.tr-next {
+		min-width: 96px;
+		height: 44px;
+		justify-content: center;
+		margin-left: auto;
+		padding: 0 18px;
+		border-radius: var(--ctl-r-touch);
+		font-size: 15px;
+	}
+}
+
+@keyframes tourIn {
+	from {
+		opacity: 0;
+	}
+}
+
+@keyframes tourCard {
+	from {
+		opacity: 0;
+		transform: translateY(6px);
+	}
+}

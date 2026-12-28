@@ -1,7 +1,8 @@
 //! Connections the host makes for a logged-in client, carried over the
 //! link: the client opens a bidirectional stream beside control and says
 //! where with its first frame ([`Open::Dial`]); the host checks its access
-//! policy's `forward` ([`Forward`]) against every address the name
+//! policy's `forward` ([`Forward`]; off for a key whose `authorized_keys`
+//! entry says `no-port-forwarding`) against every address the name
 //! resolves to, connects to the first allowed one that answers and says
 //! how that went ([`Opened`]); from then on the stream carries the TCP
 //! connection's bytes both ways, each way until its side finishes.
@@ -107,7 +108,7 @@ async fn serve(mut send: SendStream, mut recv: RecvStream, forward: Forward) {
 #[cfg(hosts)]
 async fn dial(host: &str, port: u16, forward: Forward) -> Result<TcpStream, String> {
 	if forward == Forward::Off {
-		return Err(String::from("this host's access policy forwards no connections"));
+		return Err(String::from("this host forwards no connections for this login"));
 	}
 	let resolved = stencil_os::lookup(host, port).await.map_err(|e| {
 		stencil_i18n::tr!(

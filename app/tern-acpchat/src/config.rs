@@ -14,12 +14,16 @@ pub fn choices(select: &acp::SessionConfigSelect) -> Vec<&acp::SessionConfigSele
 	}
 }
 
-/// The name of a select option's current value.
-pub fn current_name(select: &acp::SessionConfigSelect) -> Option<&str> {
+/// A select option's current value, with its name.
+pub fn current(select: &acp::SessionConfigSelect) -> Option<&acp::SessionConfigSelectOption> {
 	choices(select)
 		.into_iter()
 		.find(|o| o.value == select.current_value)
-		.map(|o| o.name.as_str())
+}
+
+/// The name of a select option's current value.
+pub fn current_name(select: &acp::SessionConfigSelect) -> Option<&str> {
+	current(select).map(|o| o.name.as_str())
 }
 
 /// The model, thinking level and mode already have their own controls.

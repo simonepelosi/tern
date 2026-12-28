@@ -279,9 +279,9 @@ fn system(history: &std::collections::VecDeque<Vitals>, b: Builtin) -> Option<Me
 	Some(Meter { icon, ..m })
 }
 
-/// The Agents widget: how many agents work, wait on the user, and have
-/// results unseen, across every tab; a click focuses the one that most
-/// needs the user.
+/// The Agents widget: how many agents work, wait on the user, and say they
+/// are done, seen or not, across every tab; a click focuses the one that
+/// most needs the user.
 fn agents(app: &Tern) -> Meter {
 	let (mut working, mut waiting, mut done) = (0, 0, 0);
 	let mut title = String::new();

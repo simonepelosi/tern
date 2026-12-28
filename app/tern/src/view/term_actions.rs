@@ -220,9 +220,9 @@ pub(super) fn restart(app: &mut Tern, id: u64) {
 		.map(|r| r.line.as_str())
 		.filter(|line| !line.is_empty())
 		.or(pane.agent.command.as_deref())
+		.map(std::borrow::Cow::Borrowed)
 		.or_else(|| pane.title())
-		.unwrap_or(&name)
-		.to_owned();
+		.map_or_else(|| name.clone(), std::borrow::Cow::into_owned);
 	let ask = term_run::Confirm::new(
 		tr!("phone.term_actions.restart_shell_question"),
 		tr!("phone.term_actions.restart", name = &name),

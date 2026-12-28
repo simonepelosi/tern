@@ -117,6 +117,7 @@ use crate::{
 	gpu::{self, Bind, BufferUses, Load, PassDesc, TextureCopy, TextureDesc, Uses},
 	gpu_types::{Comp, FParams, Globals, Prim, fmode},
 	memory::{CanvasMemory, FragmentMemory},
+	path::{PathAtlasQueue, PathMemo, TileCache, rasterize_path_mask},
 	renderer::{
 		BackdropAtlas, BackdropEntry, CacheEntry, Draw, Op, Pipe, Raster, SLOT, Shared, SharedRef,
 		TARGET_FORMAT, Target, Tex, create_sense_target, create_target, shared_mut,
@@ -788,9 +789,12 @@ pub struct TargetPool {
 pub struct LayerCaches {
 	/// Path tile bins of recent plans, reused by paths drawn again, and the
 	/// scratch preparing new ones.
-	pub(crate) path_tiles:       crate::path::TileCache,
+	pub(crate) path_tiles:       TileCache,
 	/// Two-row headers for the path placements prepared in the shared store.
-	pub(crate) path_memo:        crate::path::PathMemo,
+	pub(crate) path_memo:        PathMemo,
+	/// Two-frame visible admission queue for small smooth paths entering the
+	/// mono glyph atlas.
+	pub(crate) path_atlas:       PathAtlasQueue,
 	pub(crate) cache:            HashMap<u64, CacheEntry>,
 	/// Cached backdrop-filter results by input key.
 	pub(crate) backdrops:        HashMap<u64, BackdropEntry>,
@@ -888,7 +892,7 @@ fn place_glyphs(
 		// Subpixel variants are for the run's ink, so its record is too.
 		#[cfg(windows)]
 		let hash = run.ink.map_or(hash, |ink| {
-			let [r, g, b] = ink.0;
+			let [r, g, b] = ink.tables();
 			mix(hash, u64::from(u32::from_le_bytes([r, g, b, 1])))
 		});
 		let epoch = sh.atlas.epoch();
@@ -1161,8 +1165,9 @@ impl Canvas {
 				sense:        None,
 			},
 			caches:   LayerCaches {
-				path_tiles:       crate::path::TileCache::default(),
-				path_memo:        crate::path::PathMemo::default(),
+				path_tiles:       TileCache::default(),
+				path_memo:        PathMemo::default(),
+				path_atlas:       PathAtlasQueue::default(),
 				cache:            HashMap::default(),
 				backdrops:        HashMap::default(),
 				backdrop_atlases: HashMap::default(),
@@ -1208,6 +1213,28 @@ impl Canvas {
 			scene,
 			scale,
 		);
+		if !self.compact {
+			return;
+		}
+		let frame = sh.frame;
+		for req in self.caches.path_atlas.begin_prepass(frame) {
+			sh.atlas.get_path(
+				gpu,
+				req.key,
+				|max| {
+					rasterize_path_mask(
+						&req.path,
+						req.rule,
+						req.stroke.as_ref(),
+						req.linear,
+						req.scale,
+						req.phase,
+						max,
+					)
+				},
+				frame,
+			);
+		}
 	}
 
 	/// Places the glyphs of `recording` in serial atlas order. When the same

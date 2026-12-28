@@ -995,7 +995,7 @@ fn ask(
 	url: &str,
 	query: &[(&str, &str)],
 ) -> Result<Option<Offer>, String> {
-	let mut response = account::http_agent(Some(API_TIMEOUT))
+	let mut response = account::build_http_agent(url, Some(API_TIMEOUT))
 		.get(url)
 		.query_pairs(query.iter().copied())
 		.header("Accept", stencil_filetype::mime::APPLICATION_JSON)

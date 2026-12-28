@@ -1,3 +1,8 @@
+use std::sync::{
+	Arc,
+	atomic::{AtomicBool, Ordering},
+};
+
 use stencil_kit::Select;
 use stencil_platform::PowerEvent;
 use stencil_ui::{InputEvent, Key, KeyPress, Modifiers, Pointer, PointerButton};
@@ -138,6 +143,14 @@ fn chat_surface(turns: usize) -> Vec<u8> {
 /// A screen its program drew [`chat_surface`] of `turns` turns on.
 fn chat_screen(turns: usize) -> stencil_term::Screen {
 	let mut screen = surface_screen();
+	screen.feed(&chat_surface(turns));
+	screen
+}
+
+/// [`chat_screen`] of a program that takes edits, as omp's composer does.
+fn editing_chat(turns: usize) -> stencil_term::Screen {
+	let mut screen = surface_screen();
+	screen.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[\"edit\",\"send\"]}\x1b\\");
 	screen.feed(&chat_surface(turns));
 	screen
 }
@@ -428,17 +441,17 @@ fn asleep_with_surface(id: &str) -> Asleep {
 /// may lose; a sleeping pane's draft rides its wake, so it goes all the
 /// same.
 #[test]
-fn a_memory_warning_sheds_panes_out_of_sight_but_awake_drafts() {
-	let held = |id, placed, asleep, draft| Held { id, placed, mounted: true, asleep, draft };
+fn a_memory_warning_sheds_panes_out_of_sight_but_unsent_input() {
+	let held = |id, placed, asleep, unsent| Held { id, placed, mounted: true, asleep, unsent };
 	let dropped = sheddable([
 		held(1, true, false, false),
 		held(2, false, false, false),
 		held(3, false, false, true),
 		held(4, false, true, true),
 		held(5, true, true, false),
-		Held { id: 6, placed: false, mounted: false, asleep: false, draft: false },
+		Held { id: 6, placed: false, mounted: false, asleep: false, unsent: false },
 	]);
-	assert_eq!(dropped, [2, 4], "out of sight with views, and no awake draft");
+	assert_eq!(dropped, [2, 4], "out of sight with views, and nothing unsent awake");
 }
 
 /// After a memory warning a pane out of sight has let go of its views and
@@ -529,6 +542,297 @@ fn a_phone_mounts_a_tab_only_as_it_shows() {
 		deliver(&mut app);
 		assert!(mounted(&app, away), "it mounts as it shows");
 	}
+}
+
+/// A phone whose host runs an omp chat in each of three tabs, the first in
+/// front, and the panes (tagged ids).
+struct PhoneHost {
+	app:    Tern,
+	client: Client,
+	sent:   std::sync::Arc<parking_lot::Mutex<Vec<wire::Request>>>,
+	panes:  Vec<u64>,
+	seq:    u64,
+}
+
+impl PhoneHost {
+	fn new() -> Self {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let (client, sent) = crate::daemon::client::recording_every(wire::VERSION);
+		app.session.attach(client.clone(), Welcome {
+			ids:      1,
+			layout:   None,
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  wire::VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		});
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(414.0, 896.0, 2.0);
+		crate::view::phone::Script::Phone(None)
+			.run(&mut app)
+			.unwrap();
+		app.session.new_tab();
+		app.session.new_tab();
+		let panes: Vec<u64> = app.session.tabs.iter().map(|t| t.focus).collect();
+		app.session.select_tab(0);
+		app.render();
+		let mut host = Self { app, client, sent, panes, seq: 1 };
+		host.client.hear(wire::Reply::Panes {
+			epoch: 7,
+			panes: host.panes.iter().map(|&p| Self::native(p)).collect(),
+		});
+		for at in 0..3 {
+			host.send_screen(at);
+		}
+		host
+	}
+
+	const fn native(pane: u64) -> u64 {
+		crate::session::hosts::native(pane)
+	}
+
+	/// The daemon answers a sync of tab `at`'s pane with its whole screen.
+	fn send_screen(&mut self, at: usize) {
+		let pane = Self::native(self.panes[at]);
+		self.client.hear(wire::Reply::Snapshot {
+			pane,
+			cols: 80,
+			rows: 24,
+			exited: None,
+			keep_open: false,
+			screen: bytes::Bytes::from(editing_chat(60).save_live()),
+			instance: 1,
+			restart_id: 0,
+		});
+		self.client.hear(wire::Reply::Synced {
+			pane,
+			seq: self.seq,
+			lines: 0,
+			replayed: false,
+			gone: false,
+			generation: 0,
+			child_pid: None,
+		});
+		for _ in 0..200 {
+			self.app.stage.reclaim_terms(&mut self.app.session);
+			self.app.session.poll();
+			if !self.client.screen_waits(pane) {
+				break;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+	}
+
+	/// Shows tab `at` from `t` ms and draws its chat once its screen came.
+	fn load(&mut self, at: usize, t: f64) {
+		self.show(at, t);
+		self.send_screen(at);
+		self.app.render();
+		frame_at(&mut self.app, t + 8.33);
+		deliver(&mut self.app);
+		assert!(self.mounted(at));
+	}
+
+	/// The program of tab `at`'s pane writes `bytes`.
+	fn output(&mut self, at: usize, bytes: &'static [u8]) {
+		self.seq += 1;
+		self.client.hear(wire::Reply::Output {
+			pane:   Self::native(self.panes[at]),
+			seq:    self.seq,
+			bytes:  bytes::Bytes::from_static(bytes),
+			credit: 0,
+		});
+		self.app.stage.reclaim_terms(&mut self.app.session);
+		self.app.session.poll();
+	}
+
+	/// Shows tab `at` on the frame at `t` ms.
+	fn show(&mut self, at: usize, t: f64) {
+		self.app.session.select_tab(at);
+		self.app.render();
+		frame_at(&mut self.app, t);
+		deliver(&mut self.app);
+	}
+
+	fn outlined(&mut self) -> Vec<bool> {
+		self.app.stage.reclaim_terms(&mut self.app.session);
+		self
+			.panes
+			.iter()
+			.map(|&p| self.app.session.pane(p).expect("a pane").outlined())
+			.collect()
+	}
+
+	fn mounted(&self, at: usize) -> bool {
+		self
+			.app
+			.stage
+			.surfaces(self.panes[at])
+			.is_some_and(|v| !v.is_empty())
+	}
+
+	/// Whether the window asked for tab `at`'s whole screen since last asked.
+	fn asked(&self, at: usize) -> bool {
+		let pane = Self::native(self.panes[at]);
+		std::mem::take(&mut *self.sent.lock())
+			.iter()
+			.any(|r| matches!(r, wire::Request::Sync { pane: p, have: None, .. } if *p == pane))
+	}
+}
+
+/// A phone holds the chat it shows; of the others it follows only who runs
+/// there. One loads as its tab shows, stays for a quick way back, and goes
+/// again once it was out of sight a while.
+#[test]
+fn a_phone_loads_a_chat_as_its_tab_shows_and_lets_it_go_again() {
+	let mut phone = PhoneHost::new();
+	assert_eq!(phone.outlined(), [false, true, true]);
+	let away = phone.app.session.pane(phone.panes[1]).expect("a pane");
+	assert!(away.is_agent() && away.chat_surface(), "a chat still, typed at a shell");
+
+	phone.asked(1);
+	phone.show(1, 100.0);
+	assert!(phone.asked(1));
+	assert!(!phone.mounted(1), "nothing of an outline is drawn as its chat");
+	phone.send_screen(1);
+	phone.app.render();
+	frame_at(&mut phone.app, 108.33);
+	deliver(&mut phone.app);
+	assert!(phone.mounted(1));
+
+	phone.show(0, 200.0);
+	assert_eq!(phone.outlined(), [false, false, true], "a quick way back");
+	assert!(!phone.asked(0), "the first tab's never went");
+	outlast(&mut phone.app, 200.0);
+	assert_eq!(phone.outlined(), [false, true, true]);
+	assert!(!phone.mounted(1));
+}
+
+/// A memory warning takes the chats out of sight at once, not the one shown;
+/// each loads again as it shows.
+#[test]
+fn a_memory_warning_on_a_phone_takes_the_chats_out_of_sight() {
+	let mut phone = PhoneHost::new();
+	phone.show(1, 100.0);
+	phone.send_screen(1);
+	phone.show(0, 200.0);
+	assert_eq!(phone.outlined(), [false, false, true]);
+	phone
+		.app
+		.system_event(&SystemEvent::Power(PowerEvent::LowMemory));
+	assert_eq!(phone.outlined(), [false, true, true]);
+	phone.asked(1);
+	phone.show(1, 300.0);
+	assert!(phone.asked(1));
+}
+
+/// Text typed into a chat that cannot read it yet stays with its view, out
+/// of sight for however long and through a memory warning; an empty composer
+/// keeps nothing.
+#[test]
+fn a_phone_keeps_a_chat_whose_program_has_not_read_what_was_typed() {
+	let mut phone = PhoneHost::new();
+	phone.load(1, 100.0);
+	let chat = phone.panes[1];
+	let holds = |phone: &PhoneHost| {
+		let views = phone.app.stage.surfaces(chat).expect("its views");
+		views.holds_input()
+	};
+	phone.app.stage.reclaim_terms(&mut phone.app.session);
+	let term = phone.app.session.pane(chat).and_then(|p| p.term.as_ref());
+	let composer = phone
+		.app
+		.stage
+		.surfaces(chat)
+		.and_then(|views| views.editing(term.expect("a terminal")));
+	assert!(composer.is_some_and(|view| view.has_draft(&phone.app.ui)), "it takes edits");
+	assert!(!holds(&phone), "an empty composer holds nothing");
+
+	phone.output(
+		1,
+		b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":2,\"ops\":[[\"set\",\"ed\",{\"typeahead\":true}]]}\x1b\\",
+	);
+	phone.app.render();
+	frame_at(&mut phone.app, 150.0);
+	deliver(&mut phone.app);
+	// A tap on the composer raises the keyboard.
+	let root = phone.app.stage.pane_root(chat).expect("its view");
+	let ui = &mut phone.app.ui;
+	let field = ui
+		.query_all(".tv-input")
+		.unwrap()
+		.into_iter()
+		.find(|&n| ui.ancestors(n).any(|a| a == root))
+		.expect("its input field");
+	ui.focus(field);
+	assert!(crate::view::composer::insert(&mut phone.app, "half a thought"));
+	assert!(holds(&phone), "typed, and kept from the program");
+
+	phone.show(0, 200.0);
+	outlast(&mut phone.app, 200.0);
+	assert_eq!(phone.outlined(), [false, false, true]);
+	phone
+		.app
+		.system_event(&SystemEvent::Power(PowerEvent::LowMemory));
+	assert_eq!(phone.outlined(), [false, false, true]);
+	assert!(holds(&phone));
+}
+
+/// A chat the user scrolled back in keeps its place out of sight, which a
+/// fresh screen would not have, until memory runs short.
+#[test]
+fn a_phone_keeps_the_place_read_in_a_chat_until_memory_runs_short() {
+	let mut phone = PhoneHost::new();
+	phone.load(1, 100.0);
+	let handle = phone.app.stage.grid_handle(phone.panes[1]).expect("a grid");
+	phone.app.stage.reclaim_terms(&mut phone.app.session);
+	let Tern { ui, session, .. } = &mut phone.app;
+	let term = session
+		.pane_mut(phone.panes[1])
+		.and_then(|p| p.term.as_mut());
+	handle.with_term(ui, term, |grid, ui, term| {
+		grid.scroll_by(ui, term.expect("a terminal"), 20);
+		assert!(!grid.follows());
+	});
+
+	phone.show(0, 200.0);
+	outlast(&mut phone.app, 200.0);
+	assert_eq!(phone.outlined(), [false, false, true], "its place is kept");
+	phone
+		.app
+		.system_event(&SystemEvent::Power(PowerEvent::LowMemory));
+	assert_eq!(phone.outlined(), [false, true, true]);
+}
+
+/// A chat out of sight that asks something loads, since the answers offered
+/// come from what it shows, and stays through a memory warning until it is
+/// answered. A turn ending there still counts.
+#[test]
+fn a_chat_asking_out_of_sight_loads_on_a_phone() {
+	let mut phone = PhoneHost::new();
+	let away = phone.panes[2];
+	phone.asked(2);
+	phone.output(2, b"\x1b]7501;state=blocked:kind=question:app=omp:msg=T2s/\x07");
+	phone.app.render();
+	phone.app.session.poll();
+	assert!(phone.asked(2));
+	phone.send_screen(2);
+	phone.output(2, b"\x1b]7501;state=blocked:kind=question:app=omp:msg=T2s/\x07");
+	assert_eq!(phone.outlined(), [false, true, false]);
+	phone
+		.app
+		.system_event(&SystemEvent::Power(PowerEvent::LowMemory));
+	assert_eq!(phone.outlined(), [false, true, false]);
+
+	let turns =
+		|phone: &PhoneHost, pane| phone.app.session.pane(pane).expect("a pane").signals.turns;
+	let (before, outline) = (turns(&phone, phone.panes[1]), phone.panes[1]);
+	phone.output(1, b"\x1b]7501;state=working:app=omp\x07\x1b]7501;state=done:app=omp\x07");
+	assert_eq!(turns(&phone, outline), before + 1);
+	assert!(phone.app.session.pane(away).is_some());
 }
 
 /// The touch client, `width` px wide, with one tab.
@@ -1502,37 +1806,71 @@ fn a_shown_chat_that_adopts_its_surface_keeps_its_frame_credits() {
 	assert!(draw(&mut app, b"").is_empty(), "each is acknowledged once");
 }
 
+/// A link that is lost while its flag is set.
+struct Lossy(flume::Sender<Vec<u8>>, Arc<AtomicBool>);
+
+impl stencil_term::Link for Lossy {
+	fn write(&mut self, bytes: &[u8]) {
+		self.0.send(bytes.to_vec()).unwrap();
+	}
+
+	fn holds_input(&self) -> bool {
+		self.1.load(Ordering::Relaxed)
+	}
+
+	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		None
+	}
+
+	fn clear(&mut self) {}
+}
+
+/// Text typed just before its tab was left, which the program had not shown
+/// as the link was lost, survives a memory warning.
+#[test]
+fn typing_on_its_way_from_a_hidden_chat_outlives_a_lost_link_and_a_memory_warning() {
+	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let pane = app.session.focus_id().unwrap();
+	let (tx, _rx) = flume::unbounded();
+	let lost = Arc::new(AtomicBool::new(false));
+	app.session.pane_mut(pane).unwrap().term = Some(stencil_term::Terminal::remote(
+		editing_chat(1),
+		Lossy(tx, Arc::clone(&lost)),
+		&stencil_term::Inbox::new(),
+	));
+	app.render();
+	frame_at(&mut app, 0.0);
+	deliver(&mut app);
+	focus_grid(&mut app);
+	app.stage.lend_terms(&mut app.session);
+	app.ui
+		.handle_input(InputEvent::Text(String::from("half a thought")));
+	app.stage.reclaim_terms(&mut app.session);
+	deliver(&mut app);
+
+	app.session.new_tab();
+	app.render();
+	frame_at(&mut app, 8.33);
+	lost.store(true, Ordering::Relaxed);
+	app.render();
+	frame_at(&mut app, 16.67);
+	app.system_event(&SystemEvent::Power(PowerEvent::LowMemory));
+	let kept = app
+		.stage
+		.surfaces(pane)
+		.is_some_and(super::super::surface::Views::holds_input);
+	assert!(kept, "the typing is a draft for the link to be back");
+}
+
 /// Send pressed while the link to a remote chat is lost reaches the agent
 /// once, when the link is back; a confirmation pressed meanwhile never does.
 #[test]
 fn send_pressed_while_the_link_is_lost_goes_once_when_it_is_back() {
-	use std::sync::{
-		Arc,
-		atomic::{AtomicBool, Ordering},
-	};
-
-	/// A link that is lost while its flag is set.
-	struct Lossy(flume::Sender<Vec<u8>>, Arc<AtomicBool>);
-	impl stencil_term::Link for Lossy {
-		fn write(&mut self, bytes: &[u8]) {
-			self.0.send(bytes.to_vec()).unwrap();
-		}
-
-		fn holds_input(&self) -> bool {
-			self.1.load(Ordering::Relaxed)
-		}
-
-		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
-
-		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
-
-		fn exit_status(&mut self) -> Option<i32> {
-			None
-		}
-
-		fn clear(&mut self) {}
-	}
-
 	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
 	app.ui.set_viewport(1280.0, 800.0, 1.0);
 	let pane = app.session.focus_id().unwrap();
@@ -1579,6 +1917,18 @@ fn send_pressed_while_the_link_is_lost_goes_once_when_it_is_back() {
 		t += 100.0;
 	}
 	assert!(actions().is_empty(), "nothing goes while the link is lost");
+
+	// Nor does it go missing with the pane out of sight and memory short.
+	app.session.new_tab();
+	app.render();
+	frame_at(&mut app, t);
+	app.system_event(&SystemEvent::Power(PowerEvent::LowMemory));
+	app.session.select_tab(0);
+	app.render();
+	frame_at(&mut app, t + 50.0);
+	deliver(&mut app);
+	t += 100.0;
+	assert!(actions().is_empty(), "the link is still lost");
 
 	lost.store(false, Ordering::Relaxed);
 	for _ in 0..2 {
@@ -2427,7 +2777,6 @@ fn a_full_screen_terminal_fits_the_visible_width_while_files_slides() {
 	let mut app = Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
 	app.session.set_wake(stencil_thread::Wake::Noop);
 	app.ui.set_viewport(1280.0, 800.0, 1.0);
-	app.tree.own = Some(false);
 	app.session.split(crate::layout::Axis::Row);
 	let id = app.session.focus_id().unwrap();
 	install_full_screen_terminal(&mut app, id);
@@ -2809,6 +3158,131 @@ fn desktop_termlinks_sync_does_not_touch_dom_without_phone_marks() {
 	let gen_before = app.ui.generation();
 	super::super::termlinks::sync(&mut app);
 	assert_eq!(app.ui.generation(), gen_before);
+}
+
+#[test]
+fn copy_working_directory_uses_the_pane_not_the_prompt_label() {
+	use crate::{layout::Axis, settings::Binding};
+
+	let temp = tempfile::tempdir().unwrap();
+	let left_dir = temp.path().join("first worktree");
+	let right_dir = temp.path().join("second worktree");
+	let mut app = Tern::new(Session::new(Settings::default(), left_dir.clone(), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let left = app.session.focus_id().unwrap();
+	app.session.split_in(Axis::Row, right_dir.clone());
+	let right = app.session.focus_id().unwrap();
+
+	let prompt = |abbreviated| {
+		let bar = serde_json::json!({"v": 1, "left": [
+			{"k": "dir", "t": [{"t": abbreviated, "s": "anchor"}]}
+		]});
+		format!("\x1b_npp;p;{bar}\x1b\\\x1b]133;A\x07$ \x1b]133;B\x07")
+	};
+	let mut screen = stencil_term::Screen::new(80, 24);
+	screen.feed(prompt("~/old").as_bytes());
+	screen.feed(b"cd ~/short\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+	screen.feed(prompt("~/short").as_bytes());
+	let pane = app.session.pane_mut(left).unwrap();
+	pane.dir.host = Some(String::from("remote.example"));
+	pane.term = Some(stencil_term::Terminal::remote(screen, Played, &stencil_term::Inbox::new()));
+	app.session.pane_mut(right).unwrap().term = Some(stencil_term::Terminal::remote(
+		stencil_term::Screen::new(80, 24),
+		Played,
+		&stencil_term::Inbox::new(),
+	));
+
+	app.render();
+	frame_at(&mut app, 0.0);
+	frame_at(&mut app, 1000.0);
+	deliver(&mut app);
+	let click = |app: &mut Tern, node| {
+		let c = app.ui.rect(node).raw().center();
+		let (button, pointer, mods) = (PointerButton::Primary, Pointer::MOUSE, Modifiers::default());
+		app.ui.handle_input(InputEvent::PointerDown {
+			x: c.x,
+			y: c.y,
+			button,
+			clicks: 1,
+			pointer,
+			mods,
+		});
+		deliver(app);
+		app.ui
+			.handle_input(InputEvent::PointerUp { x: c.x, y: c.y, button, pointer, mods });
+		deliver(app);
+	};
+	let press = |app: &mut Tern, key| {
+		app.ui.handle_input(InputEvent::KeyDown {
+			key,
+			mods: Modifiers::default(),
+			repeat: false,
+			physical: Default::default(),
+		});
+		deliver(app);
+	};
+
+	let left_root = app.stage.pane_root(left).unwrap();
+	let past = app
+		.ui
+		.query_all_in(left_root, ".tv-pb.past:not(.gone) .k-dir")
+		.unwrap()[0];
+	click(&mut app, past);
+	assert_eq!(app.ui.copied(), None, "a historical directory must not copy today's path");
+
+	app.session.focus(right);
+	app.render();
+	deliver(&mut app);
+	let live = app
+		.ui
+		.query_all_in(left_root, ".tv-pb:not(.past):not(.gone) .k-dir")
+		.unwrap()[0];
+	click(&mut app, live);
+	assert_eq!(app.ui.copied(), left_dir.to_str(), "the live prompt copies the clicked pane");
+
+	app.session.focus(right);
+	app.render();
+	deliver(&mut app);
+	super::super::palette::open_commands(&mut app);
+	super::super::palette::set_query(&mut app, "Copy working directory");
+	press(&mut app, Key::Enter);
+	assert_eq!(app.ui.copied(), right_dir.to_str(), "the palette follows focus");
+
+	frame_at(&mut app, 1250.0);
+	super::super::menus::pane_menu(&mut app, left, stencil_termview::GridMenu {
+		x: 100.0,
+		y: 200.0,
+		..Default::default()
+	});
+	frame_at(&mut app, 1500.0);
+	let menu = app.menus.root().expect("the terminal pane menu");
+	let row = app
+		.ui
+		.query_all_in(menu, ".mi")
+		.unwrap()
+		.into_iter()
+		.find(|&row| app.ui.text_content(row).contains("Copy working directory"))
+		.expect("the pane menu's copy directory item");
+	app.ui.click(row);
+	deliver(&mut app);
+	assert_eq!(app.ui.copied(), left_dir.to_str(), "the menu follows the clicked pane");
+
+	let updated_dir = left_dir.join("nested");
+	app.session
+		.pane_mut(left)
+		.unwrap()
+		.dir
+		.path
+		.clone_from(&updated_dir);
+	app.session
+		.settings
+		.keybinds
+		.insert("f6".into(), Binding::One("copy_working_directory".into()));
+	super::super::keys::apply(&mut app);
+	app.render();
+	frame_at(&mut app, 1750.0);
+	press(&mut app, Key::F(6));
+	assert_eq!(app.ui.copied(), updated_dir.to_str(), "the shortcut uses the current directory");
 }
 
 #[test]

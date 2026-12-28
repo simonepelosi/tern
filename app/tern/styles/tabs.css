@@ -109,7 +109,7 @@
 			color: var(--t2);
 		}
 	}
-	/* what a tab's agent says it is doing (tabrow.rs .act; Settings › Appearance › Show agent
+	/* what a tab's agent says, else its state (tabrow.rs .act; Settings › Appearance › Show agent
    activity in tabs): a second line under the title, in meta ink and cut at its tail. The row
    grows to hold it; one-line rows keep the column's 30px (shell.css) */
 	#sidebar .tn-vt .nav-row.act-on {

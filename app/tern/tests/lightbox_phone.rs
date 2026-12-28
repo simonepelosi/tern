@@ -24,10 +24,10 @@ fn rect(session: &mut Session<Tern>, selector: &str) -> [f32; 4] {
 #[test]
 fn phone_lightbox_stays_sized_and_styled_when_rotated_to_landscape() {
 	let dir = tempfile::tempdir().expect("shots");
-	let here = env!("CARGO_MANIFEST_DIR");
+	let here = crate::checkout::crate_dir().display().to_string();
 	let fixture = format!("{here}/goldens/fixtures/omp-mermaid.jsonl");
 	let play = format!(r#"surface-play "{fixture}" until 1"#);
-	let args = vec![String::from("--dir"), String::from(here)];
+	let args = vec![String::from("--dir"), here];
 	let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
 	let portrait = Viewport { width: 390.0, height: 844.0, scale: 3.0 };
 	session

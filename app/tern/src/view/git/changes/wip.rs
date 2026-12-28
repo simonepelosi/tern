@@ -10,9 +10,10 @@
 use std::hash::{Hash, Hasher};
 
 use stencil_git::{
-	model::{Change, Operation, Scope, Working},
+	model::{Change, Operation, Scope, Working, Worktree, WorktreeKind},
 	ops::Op,
 	repo::{Only, RepoSession},
+	repos::Place,
 };
 use stencil_i18n::tr;
 use stencil_kit::Empty;
@@ -34,6 +35,7 @@ enum WipAction {
 	PhoneAiStage(Sheet),
 	DismissAiStage(Sheet),
 	UndoAiStage(Sheet),
+	ReviewCheckout(Place),
 	Run(Origin, Op),
 	RunHaptic(Origin, Op),
 }
@@ -71,6 +73,7 @@ fn handle_action(app: &mut Tern, act: &WipAction) -> bool {
 			touch::haptic(app, Haptic::Light);
 			app.render();
 		},
+		WipAction::ReviewCheckout(root) => git::review::open(app, root, None),
 		WipAction::Run(origin, op) => {
 			git::run(app, origin, op.clone());
 			app.render();
@@ -99,6 +102,8 @@ pub struct WipFrame {
 	tree:       bool,
 	/// Whether an AI staging banner is present and still blocks Stage.
 	stage_busy: Option<bool>,
+	/// Fingerprint of the dirty ovnfs checkout rows, only in Files › Changes.
+	checkouts:  Option<u64>,
 	/// A clean tree's next step: commits ahead of the upstream (`None`
 	/// without one), and whether there is a remote to fetch.
 	next:       Option<(Option<u32>, bool)>,
@@ -119,9 +124,15 @@ pub(in crate::view::git) fn fingerprint(working: &Working) -> u64 {
 	h.finish()
 }
 
-/// The working-tree frame.
-pub fn frame(repo: &RepoSession, tree: bool) -> WipFrame {
+/// The working-tree frame, including related checkouts in the Files pane.
+pub fn frame(repo: &RepoSession, tree: bool, sheet: Sheet) -> WipFrame {
 	let working = &repo.snap.working;
+	let mut checkouts = None;
+	if sheet == Sheet::Changes {
+		for w in dirty_checkouts(repo) {
+			(&w.path, &w.name, w.changes).hash(checkouts.get_or_insert_with(stencil_hash::hasher));
+		}
+	}
 	WipFrame {
 		status: fingerprint(working),
 		checked: repo.checked.len(),
@@ -138,7 +149,16 @@ pub fn frame(repo: &RepoSession, tree: bool) -> WipFrame {
 			(ahead, !snap.remotes.is_empty())
 		}),
 		stage_busy: repo.staging.as_ref().map(|s| s.done.is_none()),
+		checkouts: checkouts.map(|h| h.finish()),
 	}
+}
+
+fn dirty_checkouts(repo: &RepoSession) -> impl Iterator<Item = &Worktree> {
+	repo
+		.snap
+		.worktrees
+		.iter()
+		.filter(|w| w.kind == WorktreeKind::Checkout && w.changes > 0)
 }
 
 /// Mounts the working tree's lists into `sheet`'s body and its header
@@ -166,6 +186,45 @@ pub fn mount(app: &mut Tern, sheet: Sheet, acts: NodeId, f: &WipFrame) {
 	let phone = crate::view::phone::on(app);
 	let checked = (!phone && f.checked > 0).then(|| repo.checked.iter().cloned().collect());
 
+	let unstaged_n = unstaged_all.len();
+	let staged_n = staged_all.len();
+	let mut specs = Vec::with_capacity(8);
+	let compact_clean = !dirty && !phone && f.checkouts.is_some();
+	if dirty && phone {
+		specs.push(("tools", Tag::Div));
+	}
+	if f.op.is_some() {
+		specs.push(("op", Tag::Section));
+	}
+	if f.stage_busy.is_some() {
+		specs.push(("staging", Tag::Section));
+	}
+	if dirty {
+		specs.push(("unstaged", Tag::Section));
+		if unstaged_n > 0 {
+			specs.push(("unstaged_list", Tag::Div));
+		}
+		specs.push(("staged", Tag::Section));
+		if staged_n > 0 {
+			specs.push(("staged_list", Tag::Div));
+		}
+	} else if phone {
+		specs.push(("clean", Tag::Div));
+	} else if !compact_clean {
+		specs.push(("empty", Tag::Div));
+	}
+	if f.checkouts.is_some() {
+		specs.push(("checkouts", Tag::Section));
+	}
+
+	on_wip_action(&mut app.ui, scroll);
+	let mut slots = super::reconcile_slots(&mut app.ui, scroll, &specs).into_iter();
+	if f.checkouts.is_some() {
+		let slot = slots.next_back().expect("checkouts section");
+		mount_checkouts(&mut app.ui, slot, &origin.root, repo, compact_clean);
+	}
+	let mut next_slot = || slots.next().expect("working tree section");
+
 	if dirty && !phone {
 		let act_slots = super::reconcile_slots(&mut app.ui, acts, &[
 			("wip_mode", Tag::Div),
@@ -182,37 +241,6 @@ pub fn mount(app: &mut Tern, sheet: Sheet, acts: NodeId, f: &WipFrame) {
 	} else {
 		super::reconcile_slots(&mut app.ui, acts, &[]);
 	}
-
-	let unstaged_n = unstaged_all.len();
-	let staged_n = staged_all.len();
-	let mut specs = Vec::with_capacity(7);
-	if dirty && phone {
-		specs.push(("tools", Tag::Div));
-	}
-	if f.op.is_some() {
-		specs.push(("op", Tag::Section));
-	}
-	if f.stage_busy.is_some() {
-		specs.push(("staging", Tag::Section));
-	}
-	if !dirty && phone {
-		specs.push(("clean", Tag::Div));
-	} else if !dirty {
-		specs.push(("empty", Tag::Div));
-	} else {
-		specs.push(("unstaged", Tag::Section));
-		if unstaged_n > 0 {
-			specs.push(("unstaged_list", Tag::Div));
-		}
-		specs.push(("staged", Tag::Section));
-		if staged_n > 0 {
-			specs.push(("staged_list", Tag::Div));
-		}
-	}
-
-	on_wip_action(&mut app.ui, scroll);
-	let mut slots = super::reconcile_slots(&mut app.ui, scroll, &specs).into_iter();
-	let mut next_slot = || slots.next().expect("working tree section");
 
 	if dirty && phone {
 		let s = next_slot();
@@ -234,6 +262,9 @@ pub fn mount(app: &mut Tern, sheet: Sheet, acts: NodeId, f: &WipFrame) {
 		return;
 	}
 	if !dirty {
+		if compact_clean {
+			return;
+		}
 		let s = next_slot();
 		let props = Empty::default()
 			.icon(Icon::Check)
@@ -394,6 +425,35 @@ pub fn mount(app: &mut Tern, sheet: Sheet, acts: NodeId, f: &WipFrame) {
 		let list_slot = next_slot();
 		files::mount(app, sheet, list_slot, ListKind::Staged, staged);
 	}
+}
+
+fn mount_checkouts(
+	doc: &mut Document,
+	slot: NodeId,
+	root: &Place,
+	repo: &RepoSession,
+	clean: bool,
+) {
+	let icon = git::ref_label::CHECKOUT;
+	ui!(patch doc, slot =>
+		<section class="ki-sec ki-group ki-checkouts" class:compact={clean}>
+			if clean {
+				<div class="ki-clean-note">{tr!("git.changes_wip.working_tree_clean")}</div>
+			}
+			<div class="ki-ghead"><span class="ki-gtitle">{tr!("git.changes_wip.checkouts")}</span></div>
+			for w in dirty_checkouts(repo), key = w.path.clone() {
+				<button class="ki-row" type="button"
+					aria-label={format!("{} · {}", w.name,
+						tr!("git.pages.count_plural_one_changed_file_other", count = w.changes))}
+					on:click={WipAction::ReviewCheckout(root.at(w.path.clone()))}>
+					<i:{icon}/>
+					<span class="ki-name">{w.name.as_str()}</span>
+					<span class="ki-fn">{w.changes.to_string()}</span>
+					<i:chev-r/>
+				</button>
+			}
+		</section>
+	);
 }
 
 /// `entries` as a list showing only `only` changes shows them (`None`:

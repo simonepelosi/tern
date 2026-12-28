@@ -1187,8 +1187,7 @@ description = "Une grappe"
 
 	#[test]
 	fn sdk_syntax_example_loads() {
-		let example =
-			Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/plugins/examples/zed-syntax");
+		let example = stencil_checkout::crate_dir!().join("../../sdk/plugins/examples/zed-syntax");
 		let loaded = package(&example).expect("the example is a valid package");
 		assert_eq!(loaded.syntaxes, [example.join("syntaxes/zed.sublime-syntax")]);
 	}

@@ -7,8 +7,12 @@
 
 use serde_json::json;
 use stencil_harness::{Session, Viewport};
-use stencil_window::Json;
-use tern::view::Tern;
+use stencil_math::{Rect, Vec2};
+use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton, PointerType};
+use stencil_window::{Doc, Json};
+use tern::{session, settings::Settings, view::Tern};
+
+use crate::checkout;
 
 /// Runs control line `line`; panics on an error.
 fn run(session: &mut Session<Tern>, line: &str) -> Option<Json> {
@@ -43,8 +47,7 @@ fn assert_tappable(session: &mut Session<Tern>, selector: &str) {
 #[test]
 fn a_long_press_selection_in_a_phone_terminal_keeps_the_keyboard_down() {
 	let dir = tempfile::tempdir().expect("fixtures and shots");
-	let here = env!("CARGO_MANIFEST_DIR");
-	let args = vec![String::from("--dir"), String::from(here)];
+	let args = vec![String::from("--dir"), checkout::crate_dir().display().to_string()];
 	let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
 	let viewport = Viewport { width: 390.0, height: 844.0, scale: 3.0 };
 	session
@@ -93,6 +96,279 @@ fn panning_away_from_the_handles_keeps_the_terminal_selection() {
 	let screen = pane.term.as_ref().unwrap().screen();
 	assert!(screen.display_offset() > 0, "the pan scrolls into history");
 	assert_eq!(screen.selection_text().as_deref(), Some("word"));
+}
+
+fn numbered_lines(prefix: &str, count: usize) -> impl Iterator<Item = Json> {
+	(0..count)
+		.map(move |i| json!({"id": format!("{prefix}{i}"), "k": "text", "p": {"text": format!("{prefix} line {i}")}}))
+}
+
+const FINGER: Pointer =
+	Pointer { kind: PointerType::Touch, id: 1, pressure: 0.5, ..Pointer::MOUSE };
+
+struct SelectionChat {
+	app: Tern,
+	now: f64,
+}
+
+impl SelectionChat {
+	fn new(lines: Vec<Json>) -> Self {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(session::Session::new(settings, std::env::temp_dir(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let open = json!({"id": "s:1", "mode": "inline", "chat": true});
+		let frame = json!({"sf": "s:1", "s": 1, "ops": [
+			["add", "main", "s:1", null, {"id": "main", "k": "col", "c": lines}],
+			["add", "dock", "s:1", null, {"id": "dock", "k": "col", "c": [
+				{"id": "ed", "k": "editor", "p": {"text": "composer sentinel"}}
+			]}]
+		]});
+		let pane = app.session.focus_id().unwrap();
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		term
+			.screen_mut()
+			.feed(format!("\x1b_tsp;o;{open}\x1b\\\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		app.render();
+		let mut chat = Self { app, now: 0.0 };
+		chat.play(1200.0);
+		chat
+	}
+
+	fn play(&mut self, ms: f64) {
+		let until = self.now + ms;
+		while self.now < until {
+			self.now += 16.0;
+			Doc::tick(&mut self.app, self.now);
+			stencil_window::update(&mut self.app, self.now);
+		}
+	}
+
+	fn scroll(&mut self, lines: i32) {
+		let app = &mut self.app;
+		app.render();
+		let pane = app.session.focus_id().unwrap();
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		let grid = app.stage.grid_handle(pane).unwrap();
+		grid.with_grid(&mut app.ui, |grid, ui| grid.scroll_by(ui, term, lines));
+		self.play(16.0);
+	}
+
+	fn rect(&self, selector: &str) -> Rect {
+		let ui = &self.app.ui;
+		ui.rect_now(ui.query_all(selector).unwrap()[0]).raw()
+	}
+
+	fn word(&self, selector: &str, from: f32, to: f32) -> Vec2 {
+		let ui = &self.app.ui;
+		let line = ui
+			.query_all(selector)
+			.unwrap()
+			.into_iter()
+			.map(|n| ui.rect_now(n).raw())
+			.find(|r| r.center().y > from && r.center().y < to)
+			.expect("a line of text in view");
+		Vec2::new(line.x + 12.0, line.center().y)
+	}
+
+	fn down(&mut self, p: Vec2, pointer: Pointer) {
+		Doc::ui(&mut self.app).handle_input(InputEvent::PointerDown {
+			x: p.x,
+			y: p.y,
+			button: PointerButton::Primary,
+			clicks: 1,
+			pointer,
+			mods: Modifiers::default(),
+		});
+	}
+
+	fn hold(&mut self, p: Vec2) {
+		self.down(p, FINGER);
+		self.play(600.0);
+		assert_eq!(self.selected(), "reply", "the long press selects a word");
+	}
+
+	fn move_to(&mut self, p: Vec2, pointer: Pointer) {
+		Doc::ui(&mut self.app).handle_input(InputEvent::PointerMove {
+			x: p.x,
+			y: p.y,
+			pointer,
+			mods: Modifiers::default(),
+		});
+	}
+
+	fn up(&mut self, p: Vec2, pointer: Pointer) {
+		Doc::ui(&mut self.app).handle_input(InputEvent::PointerUp {
+			x: p.x,
+			y: p.y,
+			button: PointerButton::Primary,
+			pointer,
+			mods: Modifiers::default(),
+		});
+	}
+
+	fn selected(&self) -> String {
+		stencil_ui::input::selection_text(&self.app.ui)
+	}
+}
+
+enum ChatEdge {
+	Top,
+	Bottom,
+}
+
+fn finger_drag_at_chat_edge(edge: ChatEdge) {
+	let mut chat = SelectionChat::new(numbered_lines("reply", 300).collect());
+	chat.scroll(130);
+	chat.play(300.0);
+	let top = chat.rect(".tv-rows").y;
+	let bottom = chat.rect(".tv-dock").y;
+	let word = chat.word("[data-id^='reply']", f32::midpoint(top, bottom), bottom - 44.0);
+	chat.hold(word);
+	let (inside, outside, direction) = match edge {
+		ChatEdge::Top => (top + 4.0, top - 12.0, 1.0),
+		ChatEdge::Bottom => (bottom - 4.0, bottom + 12.0, -1.0),
+	};
+	for y in [inside, outside] {
+		chat.move_to(Vec2::new(word.x, y), FINGER);
+		let shown = chat.selected();
+		let at = chat.rect(".sf-main").y;
+		chat.play(500.0);
+		let now = chat.rect(".sf-main").y;
+		assert!((now - at) * direction > 0.0, "holding at y={y} should scroll");
+		let held = chat.selected();
+		assert!(held.len() > shown.len(), "selection extends into the text scrolled in");
+		assert!(held.lines().all(|line| line.starts_with("reply")), "{held:?}");
+		match edge {
+			ChatEdge::Top => assert_eq!(held.lines().next_back(), shown.lines().next_back()),
+			ChatEdge::Bottom => assert_eq!(held.lines().next(), shown.lines().next()),
+		}
+	}
+
+	chat.move_to(word, FINGER);
+	let at = chat.rect(".sf-main").y;
+	chat.play(500.0);
+	assert_eq!(chat.rect(".sf-main").y, at, "leaving the edge stops the scroll");
+
+	let p = Vec2::new(word.x, outside);
+	chat.move_to(p, FINGER);
+	chat.play(96.0);
+	chat.up(p, FINGER);
+	let at = chat.rect(".sf-main").y;
+	let selected = chat.selected();
+	chat.play(500.0);
+	assert_eq!(chat.rect(".sf-main").y, at, "lifting the finger stops the scroll");
+	assert_eq!(chat.selected(), selected);
+}
+
+#[test]
+fn a_finger_held_inside_the_top_edge_scrolls_the_chat_back() {
+	finger_drag_at_chat_edge(ChatEdge::Top);
+}
+
+#[test]
+fn a_finger_held_inside_the_bottom_edge_scrolls_the_chat_on() {
+	finger_drag_at_chat_edge(ChatEdge::Bottom);
+}
+
+#[test]
+fn a_finger_must_move_before_a_chat_selection_scrolls() {
+	let mut chat = SelectionChat::new(numbered_lines("reply", 300).collect());
+	chat.scroll(130);
+	chat.play(300.0);
+	let bottom = chat.rect(".tv-dock").y;
+	let word = chat.word("[data-id^='reply']", bottom - 43.0, bottom - 2.0);
+	let at = chat.rect(".sf-main").y;
+	chat.hold(word);
+	assert_eq!(chat.rect(".sf-main").y, at, "a resting long press does not scroll");
+	chat.move_to(word + Vec2::new(4.0, 0.0), FINGER);
+	chat.play(500.0);
+	assert_eq!(chat.rect(".sf-main").y, at, "a nudge does not scroll");
+	chat.move_to(word + Vec2::new(24.0, 0.0), FINGER);
+	chat.play(400.0);
+	assert!(chat.rect(".sf-main").y < at, "a drag arms scrolling");
+}
+
+#[test]
+fn a_mouse_selection_still_scrolls_only_outside_the_chat_edge() {
+	let mut chat = SelectionChat::new(numbered_lines("reply", 300).collect());
+	chat.scroll(130);
+	chat.play(300.0);
+	let bottom = chat.rect(".tv-dock").y;
+	let word = chat.word("[data-id^='reply']", bottom - 200.0, bottom - 80.0);
+	chat.down(word, Pointer::MOUSE);
+	chat.move_to(Vec2::new(word.x, bottom - 4.0), Pointer::MOUSE);
+	let at = chat.rect(".sf-main").y;
+	chat.play(300.0);
+	assert_eq!(chat.rect(".sf-main").y, at);
+	chat.move_to(Vec2::new(word.x, bottom + 12.0), Pointer::MOUSE);
+	let shown = chat.selected();
+	chat.play(400.0);
+	assert!(chat.rect(".sf-main").y < at);
+	assert!(chat.selected().len() > shown.len());
+}
+
+const SELECTION_BOX: &str = "[data-id='box'] > .sf-scroll-view";
+
+fn chat_with_selection_box(rows: usize, n: usize, offset: f32) -> SelectionChat {
+	let mut lines: Vec<Json> = numbered_lines("above", 100).collect();
+	lines.push(json!({"id": "box", "k": "scroll",
+		"p": {"max": {"h": format!("{rows}lines")}},
+		"c": numbered_lines("inside", n).collect::<Vec<_>>()}));
+	lines.extend(numbered_lines("below", 40));
+	let mut chat = SelectionChat::new(lines);
+	for _ in 0..180 {
+		chat.scroll(1);
+		chat.play(32.0);
+		let ui = &chat.app.ui;
+		if let Some(&node) = ui.query_all(SELECTION_BOX).unwrap().first()
+			&& ui.rect_now(node).raw().bottom() >= chat.rect(".tv-dock").y + offset
+		{
+			return chat;
+		}
+	}
+	panic!("scroll box did not reach the chat edge");
+}
+
+#[test]
+fn a_finger_selection_scrolls_an_inner_box_before_the_chat() {
+	let mut chat = chat_with_selection_box(6, 18, -30.0);
+	let rect = chat.rect(SELECTION_BOX);
+	let bottom = chat.rect(".tv-dock").y;
+	let word = chat.word("[data-id^='inside']", rect.y, rect.bottom() - 30.0);
+	chat.down(word, FINGER);
+	chat.play(600.0);
+	assert_eq!(chat.selected(), "inside");
+	chat.move_to(Vec2::new(word.x, rect.bottom().min(bottom) - 4.0), FINGER);
+	let scroll = |chat: &SelectionChat| {
+		let ui = &chat.app.ui;
+		let node = ui.query_all(SELECTION_BOX).unwrap()[0];
+		(ui.node(node).scroll[1], ui.max_scroll(node)[1])
+	};
+	chat.play(96.0);
+	assert!(scroll(&chat).0 > 0.0, "the inner box takes the drag");
+	assert_eq!(chat.rect(SELECTION_BOX).y, rect.y, "the chat waits");
+	chat.play(2200.0);
+	let (at, max) = scroll(&chat);
+	assert_eq!(at, max);
+	assert!(chat.rect(SELECTION_BOX).y < rect.y, "then the chat scrolls");
+}
+
+#[test]
+fn a_finger_selection_scrolls_the_chat_to_reach_a_clipped_inner_edge() {
+	let mut chat = chat_with_selection_box(30, 60, 75.0);
+	let rect = chat.rect(SELECTION_BOX);
+	let bottom = chat.rect(".tv-dock").y;
+	let word = chat.word("[data-id^='inside']", rect.y, bottom - 50.0);
+	chat.down(word, FINGER);
+	chat.play(600.0);
+	assert_eq!(chat.selected(), "inside");
+	chat.move_to(Vec2::new(word.x, bottom - 4.0), FINGER);
+	chat.play(500.0);
+	let ui = &chat.app.ui;
+	let node = ui.query_all(SELECTION_BOX).unwrap()[0];
+	assert!(ui.rect_now(node).raw().y < rect.y, "the chat brings the box edge into reach");
+	assert!(ui.node(node).scroll[1] > 0.0, "then the box scrolls");
 }
 
 #[test]
@@ -1339,7 +1615,7 @@ fn assert_finger_sized(session: &mut Session<Tern>, selectors: &[&str], when: &s
 #[test]
 fn the_file_bars_controls_are_finger_sized_on_a_narrow_phone() {
 	let dir = tempfile::tempdir().unwrap();
-	let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/fixtures");
+	let fixtures = checkout::crate_dir().join("goldens/fixtures");
 	let (find, modes) = (".ed-ph-find", ".mode-seg");
 	for (file, controls) in [
 		("files/notes.md", &[find, modes, ".ed-ph-edit"][..]),
@@ -1380,7 +1656,7 @@ fn a_models_navigation_chip_is_a_finger_wide_on_a_narrow_phone() {
 	let mut session = phone(&dir);
 	run(&mut session, "home-indicator 34");
 	run(&mut session, "locale da");
-	let scene = concat!(env!("CARGO_MANIFEST_DIR"), "/goldens/fixtures/files/models/scene.wrl");
+	let scene = checkout::crate_dir().join("goldens/fixtures/files/models/scene.wrl");
 	run(&mut session, &format!("file open {scene:?}"));
 	run(&mut session, "file wait");
 	run(&mut session, "wait 400");
@@ -1479,7 +1755,7 @@ fn a_tables_add_button_comes_and_goes_with_the_table() {
 #[test]
 fn pages_with_an_end_button_keep_it_at_the_file_bars_end() {
 	let dir = tempfile::tempdir().unwrap();
-	let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/fixtures/files");
+	let fixtures = checkout::crate_dir().join("goldens/fixtures/files");
 	for (file, button) in [
 		("notes.md", ".ed-ph-edit"),
 		("icon.svg", ".ed-ph-share"),

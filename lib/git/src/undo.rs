@@ -18,7 +18,7 @@ use stencil_i18n::tr;
 use crate::{
 	GitError, Repo,
 	model::{Record, ResetMode},
-	ops::{current_branch, delete_branches, git, git_input, rev, switch_to},
+	ops::{current_branch, delete_branches, git, git_input, operand, rev, switch_to},
 };
 
 /// Reverses `record`.
@@ -30,7 +30,8 @@ pub fn undo(repo: &Repo, record: &Record) -> Result<(), GitError> {
 		Record::Head { before, mode, .. } => reset(repo, *mode, before),
 		Record::Checkout { previous, .. } => switch_to(repo, previous),
 		Record::BranchCreate { branch, target, previous } => {
-			if current_branch(repo)?.as_deref() == Some(branch.as_str()) {
+			let branch = operand(branch)?;
+			if current_branch(repo)?.as_deref() == Some(branch) {
 				switch_to(repo, previous)?;
 			}
 			match rev(repo, &format!("refs/heads/{branch}"))? {
@@ -40,16 +41,20 @@ pub fn undo(repo: &Repo, record: &Record) -> Result<(), GitError> {
 			}
 		},
 		Record::BranchDelete { branches, upstreams } => {
-			// One transaction: a branch recreated since fails the lot.
+			// One transaction: a branch recreated since fails the lot. NUL
+			// separates each protocol field, not just each command.
 			let mut script = String::new();
 			for (branch, target) in branches {
-				let _ = writeln!(script, "create refs/heads/{branch} {target}");
+				if branch.contains(['\n', '\r', '\0']) || target.contains(['\n', '\r', '\0']) {
+					return Err(GitError::Invalid(tr!("error.invalid-undo-ref").into_owned()));
+				}
+				let _ = write!(script, "create refs/heads/{branch}\0{target}\0");
 			}
-			git_input(repo, &["update-ref", "--stdin"], Some(script.as_bytes()))?;
+			git_input(repo, &["update-ref", "--stdin", "-z"], Some(script.as_bytes()))?;
 			// Deleting dropped what each tracked: it tracks it again.
 			for up in upstreams {
-				git(repo, &["config", &format!("branch.{}.remote", up.branch), &up.remote])?;
-				git(repo, &["config", &format!("branch.{}.merge", up.branch), &up.merge])?;
+				git(repo, &["config", "--", &format!("branch.{}.remote", up.branch), &up.remote])?;
+				git(repo, &["config", "--", &format!("branch.{}.merge", up.branch), &up.merge])?;
 			}
 			Ok(())
 		},
@@ -66,7 +71,7 @@ pub fn redo(repo: &Repo, record: &Record) -> Result<(), GitError> {
 		Record::Head { after, mode, .. } => reset(repo, *mode, after),
 		Record::Checkout { target, .. } => switch_to(repo, target),
 		Record::BranchCreate { branch, target, .. } => {
-			git(repo, &["switch", "-c", branch, target])?;
+			git(repo, &["switch", "-c", operand(branch)?, "--", operand(target)?])?;
 			Ok(())
 		},
 		Record::BranchDelete { branches, .. } => {
@@ -79,19 +84,19 @@ pub fn redo(repo: &Repo, record: &Record) -> Result<(), GitError> {
 
 /// `git reset --<mode> <to>`.
 fn reset(repo: &Repo, mode: ResetMode, to: &str) -> Result<(), GitError> {
-	git(repo, &["reset", "-q", &format!("--{}", mode.as_str()), to])?;
+	git(repo, &["reset", "-q", &format!("--{}", mode.as_str()), operand(to)?, "--"])?;
 	Ok(())
 }
 
 /// Force-deletes local branch `branch`.
 fn delete(repo: &Repo, branch: &str) -> Result<(), GitError> {
-	git(repo, &["branch", "-D", branch])?;
+	git(repo, &["branch", "-D", "--", branch])?;
 	Ok(())
 }
 
 /// Renames local branch `from` to `to`.
 fn rename(repo: &Repo, from: &str, to: &str) -> Result<(), GitError> {
-	git(repo, &["branch", "-m", from, to])?;
+	git(repo, &["branch", "-m", "--", operand(from)?, operand(to)?])?;
 	Ok(())
 }
 
@@ -205,6 +210,50 @@ mod tests {
 		t.git(&["branch", "feature/b"]);
 		assert!(undo(&t.repo, &record).is_err());
 		assert!(!local_exists(&t.repo, "feature/a").unwrap());
+	}
+
+	#[test]
+	fn undo_rejects_malformed_ref_fields_before_restoring_any_branch() {
+		let t = TempRepo::with_commit();
+		let head = t.head();
+		for byte in ['\n', '\r', '\0'] {
+			for invalid in [
+				(format!("topic{byte}"), head.clone()),
+				(String::from("topic"), format!("{head}{byte}")),
+			] {
+				let record = Record::BranchDelete {
+					branches:  vec![(String::from("valid"), head.clone()), invalid],
+					upstreams: Vec::new(),
+				};
+				let result = undo(&t.repo, &record);
+				assert!(matches!(result, Err(GitError::Invalid(_))), "{record:?}: {result:?}");
+				assert!(!local_exists(&t.repo, "valid").unwrap());
+				assert!(!local_exists(&t.repo, "topic").unwrap());
+			}
+		}
+	}
+
+	#[test]
+	fn undo_and_redo_reject_options_in_journal_revisions() {
+		let t = TempRepo::with_commit();
+		t.write("a.txt", "local edit\n");
+		let reset = Record::Head {
+			before: "--hard".into(),
+			after:  "--hard".into(),
+			mode:   ResetMode::Mixed,
+			label:  "reset".into(),
+		};
+		let branch = Record::BranchCreate {
+			branch:   "topic".into(),
+			target:   "--quiet".into(),
+			previous: "main".into(),
+		};
+		assert!(matches!(undo(&t.repo, &reset), Err(GitError::Invalid(_))));
+		assert!(matches!(redo(&t.repo, &reset), Err(GitError::Invalid(_))));
+		assert!(matches!(redo(&t.repo, &branch), Err(GitError::Invalid(_))));
+		assert_eq!(t.read("a.txt").as_deref(), Some("local edit\n"));
+		assert_eq!(t.branch().as_deref(), Some("main"));
+		assert!(!local_exists(&t.repo, "topic").unwrap());
 	}
 
 	#[test]

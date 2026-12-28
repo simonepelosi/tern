@@ -333,7 +333,7 @@ unsafe extern "C" fn frame(start: libc::c_long, data: *mut c_void) {
 	let target = (start as f64 + clock.period.load(Ordering::Relaxed) as f64) / 1e9;
 	clock
 		.ready
-		.set(Some(FrameTime { now: super::now(), target }));
+		.set(Some(FrameTime { now: start as f64 / 1e9, target }));
 	clock.pending.set(false);
 }
 

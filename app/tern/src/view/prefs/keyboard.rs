@@ -1271,6 +1271,7 @@ const fn topic(command: Command) -> usize {
 		| Command::Sidebar
 		| Command::SwitchHost
 		| Command::AddRemoteHost
+		| Command::TryDemo
 		| Command::ConnectMobile
 		| Command::NewSessionOnHost
 		| Command::DisconnectHost
@@ -1315,6 +1316,7 @@ const fn topic(command: Command) -> usize {
 		| Command::MovePane(_)
 		| Command::MovePaneToTab
 		| Command::MovePaneToSession
+		| Command::CopyWorkingDirectory
 		| Command::RecordPane
 		| Command::HibernatePane
 		| Command::WakePane

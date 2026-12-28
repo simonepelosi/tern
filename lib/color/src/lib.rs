@@ -36,7 +36,7 @@ mod space;
 mod transfer;
 pub mod xcolor;
 
-pub use pixel::{PremulRgba8, Rgb8, Rgba8, mul8};
+pub use pixel::{LcdInk, PremulRgba8, Rgb8, Rgba8, mul8};
 pub use rgba::{PremulRgba, Rgba};
 pub use space::{
 	ColorSpace, DisplayP3, Hsl, Hsv, Hwb, Lab, Lch, LinearSrgb, Oklab, Oklch, Srgb, XyzD50, XyzD65,

@@ -667,32 +667,9 @@
 		}
 	}
 
-	/* ---------- minimap: the rows' rail (minimap.rs, stencil_kit::rail), painted over its
-   track: the viewport as a window with edges, the change bands, the current hunk's stripe
-   and the find hits */
+	/* ---------- scrollbar: kit's shared .kit-bar (kit/styles/scrollbar.css)
+   over the rows, carrying find hits while searching */
 	.gb-surface {
-		.kd-mini {
-			width: 12px;
-			flex: none;
-			margin: 4px 3px 4px 2px;
-			border-radius: 4px;
-			background: light-dark(var(--fill-2), var(--fill-1));
-			-stencil-rail-thumb: light-dark(rgb(24 26 44 / 6%), rgb(255 255 255 / 6%));
-			-stencil-rail-edge: light-dark(rgb(24 26 44 / 16%), rgb(255 255 255 / 16%));
-			transition:
-				-stencil-rail-thumb 0.2s var(--ease),
-				-stencil-rail-edge 0.2s var(--ease);
-			/* the window deepens under the pointer at once and eases back */
-			&:hover,
-			&.drag {
-				-stencil-rail-thumb: light-dark(rgb(24 26 44 / 10%), rgb(255 255 255 / 10%));
-				-stencil-rail-edge: light-dark(rgb(24 26 44 / 28%), rgb(255 255 255 / 28%));
-				transition: none;
-			}
-			&.at-mark {
-				cursor: pointer;
-			}
-		}
 		.kd-body.nomini .kd-mini {
 			display: none;
 		}

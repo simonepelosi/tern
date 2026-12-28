@@ -571,7 +571,7 @@ pub(crate) fn exact(base: &str, target: &str, version: &str) -> Result<Option<Of
 
 /// A `GET url` of the build service, answered in JSON.
 fn request(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
-	account::http_agent(Some(API_TIMEOUT))
+	account::build_http_agent(url, Some(API_TIMEOUT))
 		.get(url)
 		.header("Accept", stencil_filetype::mime::APPLICATION_JSON)
 }
@@ -2264,12 +2264,15 @@ pub(crate) fn download(
 ) -> Result<(), String> {
 	let _span = tracing::debug_span!("update_download", bytes = size).entered();
 	tracing::info!(bytes = size, "update download started");
-	let mut response = account::http_agent(None).get(url).call().map_err(|e| {
-		stencil_i18n::tr!(
-			"core.update.couldn_t_download_the_update_e",
-			e = stencil_i18n::Arg::display(&e)
-		)
-	})?;
+	let mut response = account::build_http_agent(url, None)
+		.get(url)
+		.call()
+		.map_err(|e| {
+			stencil_i18n::tr!(
+				"core.update.couldn_t_download_the_update_e",
+				e = stencil_i18n::Arg::display(&e)
+			)
+		})?;
 	let status = response.status().as_u16();
 	if status != 200 {
 		tracing::warn!(status, "update download rejected");
@@ -3576,13 +3579,22 @@ pub(crate) mod tests {
 					// Exactly the version every answer names, 0.1.0, is published.
 					let (status, body) = if path.starts_with("/api/products/tern/versions/0.1.0/") {
 						("200 OK", latest.clone().into_bytes())
-					} else if path.starts_with("/web/tern/0.1.0/tern-build-manifest.txt") {
-						if !signed.load(Ordering::SeqCst) {
+					} else if path == "/web/tern/0.1.0/tern-build-manifest.txt" {
+						let _ = (&stream).write_all(
+							b"HTTP/1.1 302 Found\r\nLocation: manifest.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+						);
+						continue;
+					} else if path == "/web/tern/0.1.0/manifest.txt" {
+						if signed.load(Ordering::SeqCst) {
+							("200 OK", manifest.lock().clone())
+						} else {
 							("404 Not Found", Vec::new())
-						} else if path == "/web/tern/0.1.0/tern-build-manifest.txt.sig" {
+						}
+					} else if path == "/web/tern/0.1.0/tern-build-manifest.txt.sig" {
+						if signed.load(Ordering::SeqCst) {
 							("200 OK", signature.lock().clone())
 						} else {
-							("200 OK", manifest.lock().clone())
+							("404 Not Found", Vec::new())
 						}
 					} else if path.starts_with("/api/products/tern/latest/") {
 						queries

@@ -115,6 +115,8 @@ pub struct Externals {
 	/// Let go of, each after the serial of the last command buffer that may
 	/// read it, ascending.
 	stamped:   VecDeque<(u64, Retired)>,
+	/// Last serial a hidden window already arranged a wake for.
+	waiting:   Option<u64>,
 }
 
 impl Externals {
@@ -125,6 +127,7 @@ impl Externals {
 			live:      HashMap::default(),
 			unstamped: Vec::new(),
 			stamped:   VecDeque::new(),
+			waiting:   None,
 		}
 	}
 
@@ -162,6 +165,24 @@ impl Externals {
 			.extend(self.unstamped.drain(..).map(|retired| (serial, retired)));
 	}
 
+	/// After a window left the screen there may be no next frame to poll
+	/// the final fence. Wait on a worker, then wake the renderer's owner
+	/// to run the releases there as usual.
+	pub(crate) fn when_idle(&mut self, wake: impl FnOnce() + Send + 'static) -> bool {
+		let Some(&(serial, _)) = self.stamped.back() else {
+			return false;
+		};
+		if self.waiting.replace(serial) == Some(serial) {
+			return true;
+		}
+		let device = self.device.clone();
+		stencil_thread::pool(stencil_thread::Qos::Utility).spawn(move || {
+			device.finish_background();
+			wake();
+		});
+		true
+	}
+
 	/// Hands back the stamped images whose command buffers all completed.
 	pub(crate) fn poll(&mut self) {
 		if self.stamped.is_empty() {
@@ -174,6 +195,9 @@ impl Externals {
 			.is_some_and(|&(serial, _)| serial <= completed)
 		{
 			self.stamped.pop_front();
+		}
+		if self.stamped.is_empty() {
+			self.waiting = None;
 		}
 	}
 }
@@ -197,4 +221,71 @@ impl fmt::Debug for Externals {
 			.field("stamped", &self.stamped.len())
 			.finish_non_exhaustive()
 	}
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_retirement_at_the_completed_serial_needs_no_second_wake() {
+	use std::{sync::Arc, time::Duration};
+
+	use objc2_core_foundation::{CFDictionary, CFNumber, CFType};
+	use objc2_io_surface::{
+		kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+	};
+	use parking_lot::{Condvar, Mutex};
+
+	let Ok(gpu) = crate::Gpu::new() else {
+		return;
+	};
+	let mut renderer = crate::Renderer::new(&gpu);
+	let side = CFNumber::new_i32(1);
+	let bytes = CFNumber::new_i32(4);
+	let bgra = CFNumber::new_i32(i32::from_be_bytes(*b"BGRA"));
+	// SAFETY: immutable IOSurface framework constants.
+	let keys = unsafe {
+		[kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat]
+	};
+	let values: [&CFType; 4] = [&side, &side, &bytes, &bgra];
+	let properties = CFDictionary::from_slices(&keys, &values);
+	// SAFETY: the four numeric properties describe a single BGRA8 pixel.
+	let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }.unwrap();
+	let returned = Arc::new(Mutex::new(Vec::new()));
+	let [first, late] = [1, 2].map(|n| {
+		let out = Arc::clone(&returned);
+		let image = ExternalImage::iosurface(surface.clone(), move || out.lock().push(n));
+		renderer.import_image(&gpu, image)
+	});
+
+	// Separate stamping from polling so the wake is armed even on an idle GPU.
+	gpu.device.finish_background();
+	let serial = gpu.device.committed();
+	let sh = crate::renderer::shared_mut(&mut renderer.sh);
+	let entry = sh.images.remove(&first.0).unwrap();
+	assert!(sh.externals.retire(first.0, entry).is_none());
+	sh.externals.stamp();
+	let signal = Arc::new((Mutex::new(false), Condvar::new()));
+	let notify = Arc::clone(&signal);
+	assert!(sh.externals.when_idle(move || {
+		*notify.0.lock() = true;
+		notify.1.notify_one();
+	}));
+	let mut woke = signal.0.lock();
+	if !*woke {
+		assert!(
+			!signal
+				.1
+				.wait_for(&mut woke, Duration::from_secs(5))
+				.timed_out()
+		);
+	}
+	assert!(*woke);
+	assert!(returned.lock().is_empty(), "only the owner releases the image");
+	sh.externals.poll();
+	assert_eq!(&*returned.lock(), &[1]);
+	assert_eq!(sh.externals.waiting, None);
+
+	renderer.remove_image(late);
+	assert_eq!(gpu.device.committed(), serial);
+	assert_eq!(&*returned.lock(), &[1, 2]);
+	assert!(!renderer.when_images_idle(|| unreachable!()));
 }

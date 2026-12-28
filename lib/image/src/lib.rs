@@ -23,6 +23,9 @@
 //!   than the full decode, for showing a fitted picture while the full
 //!   resolution decodes. A JPEG with restart markers decodes (full or reduced)
 //!   on several threads.
+//! - **Thumbnails** ([`Format::shrink`]): part of an image, averaged to a
+//!   smaller size as it decodes, so a page-long screenshot never is in memory
+//!   whole.
 //! - **Animations** ([`decode_frames`]): every frame of a GIF, APNG or animated
 //!   WebP, composited onto the full canvas (disposal and blending applied), so
 //!   each [`Frame`] is ready to display. Stills come through as one frame, so a
@@ -92,6 +95,7 @@ mod psd;
 mod qoi;
 mod raw;
 mod sgi;
+mod shrink;
 mod sunras;
 mod texture;
 mod tga;
@@ -112,6 +116,7 @@ pub use info::{ColorType, Info, components, info, info_page, page_count, read as
 pub use jpeg::{Reduced, decode_reduced, thumbnail};
 pub use mips::{fit, halve, halve_premul, mips};
 pub use orient::{Orientation, orient};
+pub use shrink::Crop;
 use stencil_color::{PremulRgba8, Rgba8};
 use stencil_filetype::FileType;
 pub use texture::half;

@@ -20,7 +20,7 @@ stencil-math.workspace = true
 stencil-platform = { workspace = true, features = ["audio"] }
 stencil-thread.workspace = true
 symphonia.workspace = true
-symphonia-opus.workspace = true
+etude.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zune-jpeg.workspace = true

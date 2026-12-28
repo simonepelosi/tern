@@ -431,7 +431,7 @@ fn installed(file: &str) -> Option<PathBuf> {
 /// The engine's host process's executable: `ABHost` (`ABHost.exe`) in the
 /// user's engine directory ([`installed`]). `None` when there is none: an
 /// app that was not told which engine to use then keeps the system's.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub fn host() -> Option<PathBuf> {
 	const HOST: &str = if cfg!(windows) {
 		"ABHost.exe"

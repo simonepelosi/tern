@@ -125,8 +125,8 @@ pub fn edit(app: &mut Tern) {
 	if editing(app) || !super::has_bar(app) {
 		return;
 	}
-	if app.session.settings.widgets_hidden {
-		app.session.set_widgets_hidden(false);
+	if app.session.window_chrome().widgets_hidden {
+		app.change_chrome(|c| c.widgets_hidden = false);
 	}
 	super::super::menus::close(app);
 	let body = app.ui.body();

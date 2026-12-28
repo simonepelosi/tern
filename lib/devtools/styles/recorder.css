@@ -119,7 +119,8 @@
 				grid-template-columns: 32px 16px 1fr auto auto;
 				align-items: center;
 				min-height: 28px;
-				padding: 0 6px 0 0;
+				/* the tools at the end clear the scrollbar's capsule (.kit-bar) */
+				padding: 0 20px 0 0;
 				&:hover {
 					background: var(--dt-hover);
 					.dt-rec-tools {

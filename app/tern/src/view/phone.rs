@@ -329,6 +329,8 @@ struct Sheet {
 	spaces: Vec<Space>,
 	/// The current session's parked panes.
 	parked: usize,
+	/// Whether Carly can be asked ([`super::carly::offered`]).
+	carly:  bool,
 	/// Where Files opens (its row's line).
 	files:  Option<String>,
 	/// Its tabs show as cards.
@@ -620,7 +622,7 @@ pub fn mount(app: &mut Tern) {
 					})}>
 					<i:cards/><span class="lbl">{tr!("phone.shell.parked_for_later")}</span><span id="tn-dw-count" class="meta"/>
 				</button>
-				<button class="dw-row tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::Carly))}>
+				<button id="tn-dw-carly" class="dw-row tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::Carly))}>
 					<i:sparkle/><span class="lbl">{tr!("phone.shell.carly")}</span>
 				</button>
 				<button class="dw-row dw-files tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::Files))}>
@@ -669,6 +671,7 @@ pub fn mount(app: &mut Tern) {
 	};
 	let mut hello_card = NodeId::default();
 	let mut scan = NodeId::default();
+	let mut demo = NodeId::default();
 	let hello = ui!(retain ui, panel =>
 		<section id="tn-hello" class="tn-hello" aria-labelledby="tn-hello-t" hidden>
 			<nav class="hl-nav" aria-label={tr!("phone.shell.connect")}>
@@ -707,11 +710,15 @@ pub fn mount(app: &mut Tern) {
 					<button class="btn hl-add hl-addr tp-press tp-btn" on:click={|doc, _| crate::view::defer(doc, |app| Command::AddRemoteHost.run(app))}>
 						<i:server/>{tr!("phone.shell.add_a_host_by_address")}
 					</button>
+					<button ref={&mut demo} class="btn quiet hl-add hl-demo tp-press tp-btn" on:click={|doc, _| crate::view::defer(doc, |app| Command::TryDemo.run(app))}>
+						{tr!("phone.shell.try_a_demo")}
+					</button>
 				</div>
 			</div>
 		</section>
 	);
 	ui.set_attr(scan, "hidden", !stencil_platform::camera::SUPPORTED);
+	ui.set_attr(demo, "hidden", !cfg!(unix));
 	ui.attach_component_sheets(hello, "tn-hello", &[PHONE, super::attention::ATTENTION]);
 	let (wait, _) = super::link::mount_cold(app, hello, hello_card);
 	app.ui.set_attr(wait, "id", "tn-hello-wait");
@@ -1250,6 +1257,7 @@ fn sheet(app: &Tern) -> Sheet {
 		top,
 		spaces,
 		parked: s.park().len(),
+		carly: super::carly::offered(app),
 		files: super::files::phone::drawer_meta(app),
 		cards,
 	}
@@ -1269,7 +1277,7 @@ fn mark(s: &crate::session::Session, leaves: &[u64]) -> Option<Mark> {
 	};
 	let alert = leaves
 		.iter()
-		.filter_map(|&p| s.inbox.latest(p))
+		.filter_map(|&p| s.inbox.mark(p))
 		.min_by_key(rank);
 	let needs = |words: &str, tone| Some(Mark { words: words.to_owned(), tone, needs: true });
 	match alert {
@@ -1431,6 +1439,7 @@ fn sync_drawer(app: &mut Tern) {
 		</div>
 	);
 	ui.set_attr(slot(ui, "tn-dw-parked"), "hidden", next.parked == 0);
+	ui.set_attr(slot(ui, "tn-dw-carly"), "hidden", !next.carly);
 	ui.set_text(slot(ui, "tn-dw-count"), next.parked.format_into(&mut std::fmt::NumBuffer::new()));
 	ui.set_text(slot(ui, "tn-dw-files"), next.files.as_deref().unwrap_or_default());
 }
@@ -2177,6 +2186,11 @@ pub enum Script {
 	/// the shell, the phone client there wears the desktop's sizes.
 	#[op("phone large [{on}]")]
 	Large(Option<OnOff>),
+	/// Opens the demo computer, as Try a demo does, and waits for its shell's
+	/// prompt.
+	#[cfg(unix)]
+	#[op("phone demo")]
+	Demo,
 	/// Makes the window's screen a foldable phone's opened up (bare: on), or
 	/// not: there, under 960 px either way, the phone client takes the shell
 	/// at any width.
@@ -2190,6 +2204,17 @@ pub enum Script {
 	Phone(Option<OnOff>),
 }
 
+/// Whether the demo computer shows, its shells at their prompts.
+#[cfg(all(native, unix))]
+fn demo_ready(app: &Tern) -> bool {
+	let id = app.session.current_host();
+	app.session
+		.host(id)
+		.is_some_and(|host| host.link.state == crate::session::hosts::HostState::Connected)
+		&& app.session.host_spec(id).is_some_and(|spec| spec.is_demo())
+		&& super::world::ready(app)
+}
+
 impl Script {
 	/// Runs it and settles.
 	#[cfg(native)]
@@ -2200,6 +2225,11 @@ impl Script {
 				app.session
 					.stage_host(address)
 					.map_err(CommandError::Failed)?;
+			},
+			#[cfg(unix)]
+			Self::Demo => {
+				Command::TryDemo.run(app);
+				return Ok(Settle::Until { done: demo_ready, then: 450.0 });
 			},
 			Self::Large(on) => app.phone_ui.bar.large = on.is_none_or(OnOff::on),
 			Self::Unfolded(on) => app.phone_ui.bar.unfolded = on.is_none_or(OnOff::on),

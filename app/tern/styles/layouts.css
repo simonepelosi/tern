@@ -350,7 +350,7 @@
 		.tn-pane:not(.glimpse) > &:has(> .tn-hb:hover) {
 			--hp-out: 0s;
 			--hp-to: 0px;
-			&:has(> :is(.tn-zoomb, .tn-split + .tn-split):hover) {
+			&:has(> .tn-zoomb:hover, > .tn-split + .tn-split:hover) {
 				--hp-to: var(--hp-d);
 			}
 			&:has(> .tn-close:hover) {

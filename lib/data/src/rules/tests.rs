@@ -437,6 +437,44 @@ fn lint_reinclude() {
 }
 
 #[test]
+fn lint_reinclude_with_mixed_wildcards() {
+	for (pattern, dir, excluded) in [
+		("src/**/cache-*[0-9]", "src/cache-v2", true),
+		("src/**/cache-*[0-9]", "src/pkg/lib/cache-v2", true),
+		("src/**/cache-*[0-9]", "src/pkg/lib/cache-vx", false),
+		("src/**/cache-*[0-9]", "src/pkg/lib/cache-v/2", false),
+		("src/**/cache-*[!0-9]", "src/pkg/lib/cache-vx", true),
+		("src/**/cache-*[!0-9]", "src/pkg/lib/cache-v2", false),
+		("src/*-?/cache/**", "src/pkg-a/cache/icons", true),
+		("src/*-?/cache/**", "src/pkg/sub-a/cache/icons", false),
+	] {
+		let text = format!("{pattern}\n!{dir}/keep\n");
+		let lints = lint(&parse(&text, Flavor::Ignore));
+		assert_eq!(lints.len(), usize::from(excluded), "{text}{lints:?}");
+		if let Some(lint) = lints.first() {
+			assert_eq!(
+				(lint.rule, lint.severity, &text[lint.span.clone()]),
+				(1, Severity::Error, pattern)
+			);
+		}
+	}
+}
+
+#[test]
+fn glob_brackets_and_escapes() {
+	for (pattern, path, matched) in [
+		(r"src/**/cache\[-*", "src/pkg/cache[-v2", true),
+		(r"src/**/cache\[-*", "src/pkg/cache]-v2", false),
+		("src/**/cache[[-*", "src/pkg/cache[[-v2", true),
+		("src/**/cache[[-*", "src/pkg/cache[-v2", false),
+		("src/**/cache[!a]v2", "src/pkg/cache/v2", false),
+		("src/**/cache[]a]v2", "src/pkg/cache]v2", true),
+	] {
+		assert_eq!(glob::matches(pattern.as_bytes(), path.as_bytes()), matched, "{pattern} | {path}");
+	}
+}
+
+#[test]
 fn lint_repeats_and_shadows() {
 	assert_eq!(lints("*.log\nx\n*.log\n", Flavor::Ignore), [(
 		2,
@@ -532,6 +570,54 @@ fn lint_attributes() {
 		(Severity::Error, "Attributes files cannot negate patterns: git skips this line")
 	);
 	assert!(lint(&parse(ATTRS, Flavor::Attributes)).is_empty());
+}
+
+#[test]
+fn lint_attributes_macro_order() {
+	let text = "\
+[attr]raw -text
+[attr]raw text
+[attr]layer raw diff
+[attr]packed binary layer -text
+*.first packed eol=lf
+*.second packed layer eol=lf
+*.third layer binary eol=crlf
+*.fourth -packed eol=lf
+*.fifth packed !text eol=lf
+[attr]binary text
+";
+	// The file's `binary` definition takes precedence, even after the rules.
+	let lints = lints(text, Flavor::Attributes);
+	assert_eq!(lints, [(0, "eol=lf".into(), "eol has no effect: text is unset".into(), None)]);
+}
+
+#[test]
+fn lint_attributes_macro_depth() {
+	let text = "\
+[attr]one two
+[attr]two three
+[attr]three four
+[attr]four five
+[attr]five six
+[attr]six seven
+[attr]seven wrapped
+[attr]wrapped raw
+[attr]raw -text
+[attr]cycle-a -text cycle-b
+[attr]cycle-b cycle-a
+*.deep one eol=lf
+*.direct wrapped eol=crlf
+*.boundary two eol=lf
+*.cycle cycle-a eol=lf
+";
+	let lints = lints(text, Flavor::Attributes);
+	assert_eq!(
+		lints
+			.iter()
+			.map(|(rule, span, ..)| (*rule, span.as_str()))
+			.collect::<Vec<_>>(),
+		[(1, "eol=crlf"), (2, "eol=lf"), (3, "eol=lf")]
+	);
 }
 
 #[test]

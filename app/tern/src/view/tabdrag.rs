@@ -1572,7 +1572,7 @@ mod tests {
 		send(&mut app, InputEvent::PointerMove { x, y: y - 8.0, pointer, mods });
 		assert!(lifted(&app));
 
-		vtabs::tests::print_to(&mut app, pane, b"\x1b]7501;state=done:app=omp\x07");
+		vtabs::tests::print_to(&mut app, pane, b"\x1b]7501;state=idle:app=omp\x07");
 		app.ui.update(3000.0);
 		app.ui.run_callbacks();
 		app.drain_deferred();

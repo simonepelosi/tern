@@ -211,7 +211,7 @@ fn named(key: &str, code: Option<&str>) -> Option<Stroke> {
 /// The DOM key value of keysym `keysym`, [`stroke`]'s inverse: a named
 /// key's name (a keypad key's is what it types), else the character the
 /// keysym stands for. `None` for a keysym no key value stands for.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub fn dom_key(keysym: u32) -> Option<String> {
 	let named = match keysym {
 		sym::Return | sym::KP_Enter => "Enter",

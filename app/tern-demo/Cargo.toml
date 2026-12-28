@@ -1,0 +1,40 @@
+[package]
+name = "tern-demo"
+description = "The demo computer for Tern: a machine that exists only inside the app, with a home directory, a shell and an agent written in Rust, and the script of the guided tour."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+flume.workspace = true
+hashbrown.workspace = true
+indexmap.workspace = true
+jiff.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+parking_lot.workspace = true
+png.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+stencil-diff.workspace = true
+stencil-encoding.workspace = true
+stencil-filetype.workspace = true
+stencil-git.workspace = true
+stencil-hash.workspace = true
+stencil-os.workspace = true
+stencil-textbuf.workspace = true
+stencil-thread.workspace = true
+stencil-time.workspace = true
+tern-sdk.workspace = true
+tracing.workspace = true
+xutf.workspace = true
+
+[dev-dependencies]
+stencil-term.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -7,14 +7,12 @@
 //! scrolls down. Runs from [`super::tick`] on every frame it scrolls.
 //!
 //! A finger cannot go past a box that runs to the screen's edge, so a
-//! dragged selection handle ([`super::handles`]) starts scrolling
-//! [`TOUCH_EDGE`] inside the edge, the speed growing as it nears the edge
-//! and past it, once the finger has really moved it (a handle nudged where
-//! it stands by the edge scrolls nothing).
+//! selection drag (including a handle, [`super::handles`]) starts scrolling
+//! [`TOUCH_EDGE`] inside the edge, once the finger has moved [`ARM`] px.
 
 use super::{Drag, TextPos, Unit, handles, scroll, select};
 use crate::{
-	Document, NodeId, gfx,
+	Document, NodeId, Pointer, gfx,
 	paint::{hit_test, to_local},
 };
 
@@ -33,6 +31,62 @@ const EDGE: f32 = 16.0;
 /// quarter of the box).
 const TOUCH_EDGE: f32 = 44.0;
 
+/// How far a finger must move before a selection drag can autoscroll.
+pub(super) const ARM: f32 = TOUCH_EDGE / 2.0;
+
+impl Document {
+	/// The pointer and viewport position for a document text drag's autoscroll.
+	/// A resting long press or a nudge near an edge doesn't scroll.
+	pub fn text_autoscroll_pointer(&self) -> Option<(Pointer, gfx::Vec2)> {
+		if !self.input.selecting_text() {
+			return None;
+		}
+		let press = self.input.press?;
+		let pos = if self.direct(press.pointer) {
+			press.armed.then_some(press.pos)?
+		} else {
+			self.input.pointer?
+		};
+		Some((press.pointer, pos))
+	}
+
+	/// Signed depth into a touch autoscroll edge at viewport `pos`, or zero
+	/// when `node` can't scroll vertically that way. A view with its own
+	/// autoscroll lets nested scroll containers go first.
+	pub fn touch_autoscroll_y(&self, node: NodeId, pos: gfx::Vec2) -> f32 {
+		let Some(sc) = scroll::scroller(self, node).filter(|sc| sc.user[1] && sc.max[1] > 0.0) else {
+			return 0.0;
+		};
+		let Some(local) = to_local(self, node, pos.x, pos.y) else {
+			return 0.0;
+		};
+		let n = self.node(node);
+		let past = touch_past(local.y, n.layout.height);
+		if can_scroll(past, n.scroll[1], sc.max[1]) {
+			past
+		} else {
+			0.0
+		}
+	}
+}
+
+fn touch_past(pos: f32, extent: f32) -> f32 {
+	let band = TOUCH_EDGE.min(extent / 4.0);
+	past_edge(pos, band, extent - band)
+}
+
+fn past_edge(pos: f32, lo: f32, hi: f32) -> f32 {
+	if pos < lo {
+		pos - lo
+	} else {
+		(pos - hi).max(0.0)
+	}
+}
+
+fn can_scroll(past: f32, at: f32, max: f32) -> bool {
+	(past < 0.0 && at > 0.0) || (past > 0.0 && at < max)
+}
+
 /// What a running selection drag extends.
 #[derive(Clone, Copy)]
 enum Dragged {
@@ -48,20 +102,21 @@ enum Dragged {
 pub(super) fn tick(doc: &mut Document) -> bool {
 	let _span = tracing::trace_span!("autoscroll_tick").entered();
 	let was = doc.input.autoscroll_at.is_some();
-	let dragged = match (doc.input.drag, doc.input.pointer) {
-		(Some(Drag::Text { unit, origin }), Some(pos)) => {
-			Some((Dragged::Text { unit, origin }, origin.0.node, pos))
-		},
-		_ => handles::dragging_text(doc).map(|(anchor, pos)| (Dragged::Handle, anchor, pos)),
+	let dragged = match doc.input.drag {
+		Some(Drag::Text { unit, origin }) => doc.text_autoscroll_pointer().map(|(pointer, pos)| {
+			(Dragged::Text { unit, origin }, origin.0.node, pos, doc.direct(pointer))
+		}),
+		_ => handles::dragging_text(doc).map(|(anchor, pos)| (Dragged::Handle, anchor, pos, true)),
 	};
-	let Some((dragged, anchor, pos)) = dragged.filter(|&(_, anchor, _)| doc.contains(anchor)) else {
+	let Some((dragged, anchor, pos, touch)) =
+		dragged.filter(|&(_, anchor, ..)| doc.contains(anchor))
+	else {
 		doc.input.autoscroll_at = None;
 		if was {
 			tracing::debug!("autoscroll stopped");
 		}
 		return false;
 	};
-	let touch = matches!(dragged, Dragged::Handle);
 	let now = doc.now;
 	let dt = doc
 		.input
@@ -91,26 +146,18 @@ pub(super) fn tick(doc: &mut Document) -> bool {
 			let extent = if axis == 0 { size.w } else { size.h };
 			// A pointer: the border, then up to EDGE of padding, on each
 			// side. A finger: TOUCH_EDGE in from the border box.
-			let (b0, b1) = if touch {
-				let band = TOUCH_EDGE.min(extent / 4.0);
-				(band, band)
-			} else if axis == 0 {
-				let (b, p) = (&l.border, &l.padding);
-				(b.left + p.left.min(EDGE), b.right + p.right.min(EDGE))
+			let past = if touch {
+				touch_past(local[axis], extent)
 			} else {
 				let (b, p) = (&l.border, &l.padding);
-				(b.top + p.top.min(EDGE), b.bottom + p.bottom.min(EDGE))
+				let (start, end) = if axis == 0 {
+					(b.left + p.left.min(EDGE), b.right + p.right.min(EDGE))
+				} else {
+					(b.top + p.top.min(EDGE), b.bottom + p.bottom.min(EDGE))
+				};
+				past_edge(local[axis], start, extent - end)
 			};
-			let (lo, hi) = (b0, extent - b1);
-			let past = if local[axis] < lo {
-				local[axis] - lo
-			} else if local[axis] > hi {
-				local[axis] - hi
-			} else {
-				continue;
-			};
-			let at = doc.node(node).scroll[axis];
-			if (past < 0.0 && at <= 0.0) || (past > 0.0 && at >= sc.max[axis]) {
+			if !can_scroll(past, doc.node(node).scroll[axis], sc.max[axis]) {
 				continue;
 			}
 			taken[axis] = true;

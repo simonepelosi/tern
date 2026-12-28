@@ -8,6 +8,7 @@
 use super::{
 	ChainKind, Cursor, Drag, Event, EventKind, Modifiers, Pointer, PointerButton, PointerType,
 	Press, aim,
+	autoscroll::ARM,
 	dispatch::{dispatch, element_of},
 	field, focus, host_text, resizer, scrollbar, select, set_chain, touch,
 };
@@ -156,6 +157,7 @@ pub(super) fn down(doc: &mut Document, hit: Option<NodeId>, mut p: PointerInput)
 		pointer: p.pointer,
 		pos: p.pos,
 		origin: p.pos,
+		armed: false,
 		claimed: false,
 		pans: None,
 		no_click: false,
@@ -367,10 +369,14 @@ pub(super) fn moved(doc: &mut Document, mut hit: Option<NodeId>, mut p: PointerI
 	if p.pointer.kind == PointerType::Mouse {
 		p.pointer.pressure = if doc.input.press.is_some() { 0.5 } else { 0.0 };
 	}
+	let direct_text_drag = doc.direct(p.pointer) && doc.input.selecting_text();
 	if let Some(press) = &mut doc.input.press
 		&& press.pointer.id == p.pointer.id
 	{
 		press.pos = p.pos;
+		if direct_text_drag && !press.armed {
+			press.armed = p.pos.distance(press.origin) >= ARM;
+		}
 	}
 	if !touch {
 		// Drags never aim.
@@ -395,7 +401,7 @@ pub(super) fn moved(doc: &mut Document, mut hit: Option<NodeId>, mut p: PointerI
 			_ => {},
 		}
 		if doc.input.press.is_none() {
-			let bar = scrollbar::at(doc, hit, p.pos).map(|(node, ..)| node);
+			let bar = scrollbar::at(doc, hit, p.pos).map(|(node, axis, ..)| (node, axis));
 			scrollbar::hold(doc, bar);
 		}
 	}
@@ -471,7 +477,7 @@ pub(super) fn up(doc: &mut Document, hit: Option<NodeId>, mut p: PointerInput) -
 	{
 		doc.input.press = None;
 		doc.input.drag = None;
-		let bar = scrollbar::at(doc, hit, p.pos).map(|(node, ..)| node);
+		let bar = scrollbar::at(doc, hit, p.pos).map(|(node, axis, ..)| (node, axis));
 		scrollbar::hold(doc, bar);
 		update_cursor(doc, p.pos);
 		return true;

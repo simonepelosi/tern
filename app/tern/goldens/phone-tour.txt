@@ -1,0 +1,37 @@
+# The demo computer's guided tour: the window dims but for the control a step is about, which stays live; Next has Tern do the step.
+size 390 844 3
+phone
+phone no-host
+home-indicator 34
+ready
+phone demo
+wait 400
+shot phone-tour-hello
+click .tr-next
+wait 400
+shot phone-tour-terminal
+click .tr-next
+wait 3000
+shot phone-tour-run
+click .tr-next
+wait 3000
+shot phone-tour-new
+click .tr-next
+wait 1500
+shot phone-tour-agent
+click .tr-next
+wait 900
+expect-node ".tn-pane.on [data-composer-part=composer]"
+wait 700
+shot phone-tour-ask
+click .tr-next
+wait 2500
+expect-node ".tn-pane.on [data-role='omp.overlay.permission']"
+wait 600
+shot phone-tour-approval
+click .tr-next
+wait 400
+shot phone-tour-bell
+click .tr-next
+wait 1600
+shot phone-tour-git

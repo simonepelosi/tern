@@ -95,7 +95,8 @@ feature-unification = "workspace"
 trim-paths = "all"
 opt-level = 1
 debug = false
-lto = "off"
+lto = false
+rustflags = ["-Clto=off"]
 
 [profile.dev.package."*"]
 opt-level = 1

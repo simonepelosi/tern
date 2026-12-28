@@ -22,8 +22,9 @@
 //!
 //! An `md` node's props shape its code blocks ([`CodeOpts`]): `cwd` the
 //! folder Run runs in (the host resolves it), `run = false` no Run at all,
-//! `icons` an icon-only head (Run a play icon, Copy a copy icon turning into
-//! a check; their words in `title` and `aria-label`), `head = "always"` a
+//! `icons` an icon-only head (the language's icon in its color, Run a play
+//! icon, Copy a copy icon turning into a check; their words in `title` and
+//! `aria-label`; the default in Reader and Spine chats), `head = "always"` a
 //! head that always shows instead of on hover, as it does on a phone shell
 //! ([`crate::Env::phone`]), where nothing hovers.
 //!
@@ -53,7 +54,7 @@ use crate::{
 	clock::{self, Format, Timer},
 	kinds::{chips, term::Panel},
 	props::Props,
-	view::{Cx, Output, Resources, State},
+	view::{Chat, Cx, Output, Resources, State},
 };
 
 /// Lines of the output's tail the panel shows under "N earlier lines".
@@ -106,7 +107,8 @@ pub(crate) struct CodeOpts {
 	cwd:              Option<String>,
 	/// Shell code offers Run (`run`, unless `false`).
 	run:              bool,
-	/// The head's buttons are icons (`icons`).
+	/// The head's language and buttons are icons (`icons`, else the chat
+	/// style's [`Chat::icon_heads`]).
 	pub(crate) icons: bool,
 	/// The head always shows (`head = "always"`), not on hover alone.
 	shown:            bool,
@@ -120,15 +122,17 @@ impl CodeOpts {
 }
 
 impl CodeOpts {
-	/// The options node props `p` give.
-	pub(crate) fn of(p: Props<'_>) -> Self {
+	/// The options node props `p` give in a surface wearing chat style `skin`.
+	pub(crate) fn of(p: Props<'_>, skin: Option<Chat>) -> Self {
 		Self {
 			cwd:   p
 				.str("cwd")
 				.filter(|c| !c.trim().is_empty())
 				.map(str::to_owned),
 			run:   p.bool("run") != Some(false),
-			icons: p.flag("icons"),
+			icons: p
+				.bool("icons")
+				.unwrap_or_else(|| skin.is_some_and(Chat::icon_heads)),
 			shown: p.str("head") == Some("always"),
 		}
 	}

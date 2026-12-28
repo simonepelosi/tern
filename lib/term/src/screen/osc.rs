@@ -234,10 +234,9 @@ impl Screen {
 	pub(super) fn change_status(&mut self, change: impl FnOnce(&mut Records) -> status::Change) {
 		let change = change(&mut self.host.status);
 		if change.changed {
-			self.events.push(Event::Status(status::Update {
-				record:  self.host.status.current().cloned(),
-				entered: change.entered,
-			}));
+			self
+				.events
+				.push(Event::Status(self.host.status.update(change.entered)));
 		}
 	}
 
@@ -616,6 +615,11 @@ impl Screen {
 					);
 				self.prompt_bar_command_line(&cmdline);
 				tracing::debug!("shell command started");
+				// Without a command line it may be the running program's own
+				// mark (omp prints one per message).
+				if params.is_some_and(|params| params.starts_with(b"cmdline")) {
+					self.host.status.command();
+				}
 				self.shell.command_running = true;
 				self.shell.command_line.clone_from(&cmdline);
 				self.shell.command_drew = false;
@@ -1569,7 +1573,7 @@ mod tests {
 				.take_events()
 				.into_iter()
 				.filter_map(|e| match e {
-					Event::Status(Update { record: Some(record), entered }) => {
+					Event::Status(Update { record: Some(record), entered, .. }) => {
 						Some((record.id, record.state, record.msg, entered))
 					},
 					_ => None,
@@ -1606,6 +1610,43 @@ mod tests {
 		osc(&mut screen, "\x1b]7501;state=working:id=build/a:progress=75\x07");
 		assert_eq!(take(&mut screen), [(String::from("build/a"), State::Working, None, false)]);
 		assert_eq!(screen.status().current().and_then(|r| r.progress), Some(75));
+	}
+
+	#[test]
+	fn outcomes_outlive_a_programs_own_marks_but_not_the_next_commands_report() {
+		let mut screen = Screen::new(10, 2);
+		osc(&mut screen, "\x1b]133;A\x07\x1b]133;C;cmdline=omp\x07\x1b]7501;state=working\x07");
+		osc(&mut screen, "\x1b]7501;state=error:id=job\x07");
+		// omp marks a message as a whole command.
+		osc(&mut screen, "\x1b]133;A\x07\x1b]133;B\x07hi\x1b]133;C\x07\x1b]133;D;0\x07");
+		osc(&mut screen, "\x1b]7501;state=working\x07");
+		assert!(screen.status().get("job").is_some(), "its own marks");
+		osc(&mut screen, "\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;C;cmdline_url=ls\x07");
+		assert!(screen.status().get("job").is_some(), "ls reports nothing");
+		statuses(&mut screen);
+		osc(&mut screen, "\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;C;cmdline=omp\x07");
+		osc(&mut screen, "\x1b]7501;state=working\x07");
+		assert_eq!(statuses(&mut screen), [Some(State::Working)]);
+		assert!(screen.status().get("job").is_none());
+	}
+
+	#[test]
+	fn a_status_event_tells_progress_standing_in_from_a_report() {
+		let mut screen = Screen::new(10, 2);
+		let mut mapped = |output: &str| {
+			osc(&mut screen, output);
+			screen
+				.take_events()
+				.into_iter()
+				.filter_map(|e| match e {
+					Event::Status(update) => Some(update.mapped),
+					_ => None,
+				})
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(mapped("\x1b]9;4;2\x07"), [true]);
+		assert_eq!(mapped("\x1b]7501;state=error\x07"), [false], "the same state, now said");
+		assert!(mapped("\x1b]7501;state=error\x07").is_empty());
 	}
 
 	#[test]

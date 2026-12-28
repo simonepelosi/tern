@@ -88,6 +88,9 @@ vi = "Đầu vào terminal"
 zh-Hans = "终端输入"
 zh-Hant = "終端機輸入"
 
+[grid.copy_working_directory]
+en = "Copy working directory"
+
 [grid.copied]
 en = "Copied"
 ar = "تم النسخ"

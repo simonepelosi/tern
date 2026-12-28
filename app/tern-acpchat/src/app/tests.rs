@@ -814,7 +814,7 @@ fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
 	// From step 8 on they are wider than Tern draws.
 	let result = |step: u64| {
 		let path = dir.path().join(format!("media_{step}.png"));
-		let width = if step < 8 { 1 } else { 5_000 };
+		let width = if step < 8 { 1 } else { 20_000 };
 		let mut png = Vec::new();
 		stencil_image::encode_png(width, 1, &vec![Default::default(); width as usize], &mut png)
 			.expect("a PNG");
@@ -1267,8 +1267,8 @@ impl Chat {
 		self.wire_until(|sent| sent.len() >= count)
 	}
 
-	/// The dock's limit facts: each fact's text and tooltip.
-	fn limit_facts(&self) -> Vec<(String, Option<String>)> {
+	/// The idle chat's dock, with its limits and thought level.
+	fn dock(&self) -> Vec<Node<Msg>> {
 		let cx = Dock {
 			composer:    &self.app.draft.composer,
 			placeholder: "".into(),
@@ -1284,18 +1284,37 @@ impl Chat {
 			child:       None,
 			now:         10_000,
 			model:       "Model",
-			effort:      None,
+			effort:      self.app.active_effort(),
 			mode:        None,
 			context:     None,
 			cost:        None,
 			ghost:       "",
 			folded:      false,
 		};
+		dock::nodes(&cx, None)
+	}
+
+	/// The dock's limit facts: each fact's text and tooltip.
+	fn limit_facts(&self) -> Vec<(String, Option<String>)> {
 		let mut facts = Vec::new();
-		for node in dock::nodes(&cx, None) {
+		for node in self.dock() {
 			collect_facts(&node, &mut facts);
 		}
 		facts
+	}
+
+	/// The level the composer's thinking ring draws, and its tooltip.
+	fn ring(&self) -> Option<(String, String)> {
+		fn find(nodes: &[Node<Msg>]) -> Option<(String, String)> {
+			nodes.iter().find_map(|node| {
+				let prop = |name| node.props().get(name).and_then(Value::as_str);
+				if prop("role") == Some("omp.composer.model.effort") {
+					return Some((prop("level")?.to_owned(), prop("title")?.to_owned()));
+				}
+				find(node.child_nodes())
+			})
+		}
+		find(&self.dock())
 	}
 
 	/// The texts of the prompts sent to the agent, once `count` went out.
@@ -1867,6 +1886,162 @@ fn a_saved_antigravity_model_lands_before_the_launch_prompt() {
 		"session/set_config_option",
 		"session/prompt"
 	]);
+}
+
+#[test]
+fn shift_tab_to_antigravitys_extra_level_fills_the_ring_as_xhigh() {
+	let mut chat = Chat::agy();
+	chat.app.transcript.session.config =
+		serde_json::from_value(agy_session()["configOptions"].clone()).expect("options");
+	let shows = |level: &str, name: &str| {
+		let title = stencil_i18n::tr!("view_dock.thinking_title", effort = name);
+		Some((level.to_owned(), title))
+	};
+	assert_eq!(chat.ring(), shows("high", "High"));
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("shift+tab")));
+	// The ring knows levels by id; the tooltip keeps agy's name.
+	assert_eq!(chat.ring(), shows("xhigh", "Extra"));
+}
+
+/// A thought level option with `levels`, at `current`.
+fn agy_levels(current: &str, levels: &[&str]) -> Value {
+	let levels: Vec<Value> = levels
+		.iter()
+		.map(|level| json!({"value": level, "name": level}))
+		.collect();
+	json!({"id": "thought_level", "name": "Thinking Level", "category": "thought_level",
+		"type": "select", "currentValue": current, "options": levels})
+}
+
+/// A model option at `current`, listing Neon, Carbon and an orchestrator.
+fn agy_models(current: &str) -> Value {
+	json!({"id": "model", "name": "Model", "category": "model", "type": "select",
+		"currentValue": current, "options": [
+			{"value": "gemini-4-neon", "name": "Gemini Neon"},
+			{"value": "gemini-4-carbon", "name": "Gemini Carbon"},
+			{"value": "orchestrator-neon", "name": "Orchestrator (Neon)"}]})
+}
+
+/// An Antigravity chat with `config`, whose `models` list has Neon and Carbon
+/// once per level and the orchestrator once.
+fn agy_choosing(config: &[Value]) -> Chat {
+	let mut chat = Chat::agy();
+	chat.app.session.legacy = legacy::Models::from_response(&json!({"models": {
+		"currentModelId": "gemini-4-neon-high", "availableModels": [
+			{"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+			{"modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)"},
+			{"modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon (XHigh)"},
+			{"modelId": "gemini-4-carbon-low", "name": "Gemini Carbon (Low)"},
+			{"modelId": "gemini-4-carbon-high", "name": "Gemini Carbon (High)"},
+			{"modelId": "orchestrator-neon", "name": "Orchestrator (Neon)"}]}}));
+	chat.app.transcript.session.config = serde_json::from_value(json!(config)).expect("options");
+	chat
+}
+
+/// The levels the open model switcher's slider offers, then the one it shows.
+fn slider(chat: &Chat) -> Option<(String, String)> {
+	let node = chat.app.overlays.nodes().pop().expect("the switcher");
+	let level = node.props().get("level")?;
+	let ids: Vec<&str> = level["steps"]
+		.as_array()?
+		.iter()
+		.filter_map(|step| step["id"].as_str())
+		.collect();
+	Some((ids.join(" "), level["value"].as_str()?.to_owned()))
+}
+
+#[test]
+fn an_antigravity_model_is_switched_to_with_a_level_it_has() {
+	let neon = || {
+		agy_choosing(&[agy_models("gemini-4-neon"), agy_levels("high", &["low", "high", "xhigh"])])
+	};
+	let press = |chat: &mut Chat, key: &str| {
+		chat
+			.app
+			.input(&mut chat.ui, tern_sdk::Input::Key(chord(key)));
+	};
+	let shows = |levels: &str, at: &str| Some((levels.to_owned(), at.to_owned()));
+	// The level set after the model, once the agent answered with `then`.
+	let follows = |chat: &mut Chat, model: &str, then: &[Value]| {
+		assert_eq!(chat.wire(1)[0]["params"]["value"], model);
+		chat.reply(|p| matches!(p, Pending::SetConfig { .. }), Ok(json!({"configOptions": then})));
+		assert!(
+			!chat
+				.app
+				.transcript
+				.items()
+				.iter()
+				.any(|item| matches!(item.entry, Entry::Notice { .. })),
+			"{model} warns"
+		);
+		(!chat.app.requests.ids(|_| true).is_empty())
+			.then(|| chat.wire(2)[1]["params"]["value"].clone())
+	};
+
+	// The slider follows the highlight, and keeps the level it was moved to
+	// for the models that have it.
+	let mut chat = neon();
+	chat.app.open_model();
+	press(&mut chat, "right");
+	assert_eq!(slider(&chat), shows("low high xhigh", "xhigh"));
+	press(&mut chat, "down");
+	assert_eq!(slider(&chat), shows("low high", "high"));
+	press(&mut chat, "down");
+	assert_eq!(slider(&chat), None);
+	press(&mut chat, "right");
+	press(&mut chat, "up");
+	press(&mut chat, "up");
+	assert_eq!(slider(&chat), shows("low high xhigh", "xhigh"));
+	// Carbon takes the highest it has, even if it opens on another.
+	press(&mut chat, "down");
+	press(&mut chat, "enter");
+	let carbon = [agy_models("gemini-4-carbon"), agy_levels("low", &["low", "high"])];
+	assert_eq!(follows(&mut chat, "gemini-4-carbon", &carbon), Some(json!("high")));
+
+	let mut chat = neon();
+	chat.app.open_model();
+	for key in ["right", "down", "down", "enter"] {
+		press(&mut chat, key);
+	}
+	let orchestrator = [agy_models("orchestrator-neon")];
+	assert_eq!(follows(&mut chat, "orchestrator-neon", &orchestrator), None);
+
+	// From an orchestrator, which has no level option: Neon's, without a
+	// slider on the orchestrator itself. The level shown is the one set.
+	let mut chat = agy_choosing(&orchestrator);
+	chat.app.open_model();
+	assert_eq!(slider(&chat), None);
+	press(&mut chat, "up");
+	press(&mut chat, "up");
+	assert_eq!(slider(&chat), shows("low high xhigh", "high"));
+	press(&mut chat, "right");
+	press(&mut chat, "enter");
+	let opened = [agy_models("gemini-4-neon"), agy_levels("high", &["low", "high", "xhigh"])];
+	assert_eq!(follows(&mut chat, "gemini-4-neon", &opened), Some(json!("xhigh")));
+}
+
+#[test]
+fn a_model_without_levels_keeps_an_empty_level_prop() {
+	// Without the prop a phone draws omp's thinking stops in the sheet, which
+	// do nothing in an ACP chat.
+	let mut chat = agy_choosing(&[agy_models("orchestrator-neon")]);
+	chat.app.open_model();
+	let node = chat.app.overlays.nodes().pop().expect("the switcher");
+	assert_eq!(node.props().get("level"), Some(&json!({"steps": []})));
+}
+
+#[test]
+fn a_model_antigravity_tells_no_levels_for_offers_the_sessions() {
+	let mut models = agy_models("gemini-4-neon");
+	models["options"][1] = json!({"value": "gemini-5", "name": "Gemini 5"});
+	let mut chat = agy_choosing(&[models, agy_levels("high", &["low", "high"])]);
+	chat.app.open_model();
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("down")));
+	assert_eq!(slider(&chat), Some(("low high".to_owned(), "high".to_owned())));
 }
 
 #[test]

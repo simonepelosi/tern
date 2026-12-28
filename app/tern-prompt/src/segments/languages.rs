@@ -1148,30 +1148,19 @@ impl Segment for LaravelVersion {
 	}
 
 	fn watch(&self) -> Watch {
-		Watch { cwd: true, files: &["artisan", "composer.lock"], ..Watch::default() }
+		Watch { files: &["artisan"], ..Watch::default() }
 	}
 
 	fn compute(&self, cx: &Cx<'_>) -> Out {
-		if cx.which("php").is_none() {
-			return Out::Hidden;
-		}
 		let Some(dir) = upfind(cx, "artisan", Kind::Any) else {
 			return Out::Hidden;
 		};
-		let artisan = dir.join("artisan");
-		let app = dir.join(LARAVEL_APP);
-		if fs::File::open(&app).is_err() {
-			return Out::Hidden;
-		}
-		let Some(artisan_arg) = artisan.to_str() else {
+		// Artisan marks the project root; never run it to discover the version.
+		let Some(app) = cx.read(&dir.join(LARAVEL_APP)) else {
 			return Out::Hidden;
 		};
-		match cx
-			.run_keyed("php", &[artisan_arg, "--version"], &[&artisan, &app])
-			.as_deref()
-			.and_then(laravel_version)
-		{
-			Some(v) => one("maroon", "white", "LARAVEL_ICON", v),
+		match laravel_version(&app) {
+			Some(version) => one("maroon", "white", "LARAVEL_ICON", version),
 			None => Out::Hidden,
 		}
 	}
@@ -1181,39 +1170,26 @@ impl Segment for LaravelVersion {
 	}
 }
 
-/// The version in `artisan --version`'s `Laravel Framework 11.15.0` (one SGR
-/// color around it dropped).
-fn laravel_version(out: &str) -> Option<String> {
-	let v = out.strip_prefix("Laravel Framework ")?;
-	let v = strip_sgr_start(v);
-	let v = strip_sgr_end(v);
-	(!v.is_empty()).then(|| v.to_owned())
-}
-
-/// `text` without one leading `ESC [ <digits> m`.
-fn strip_sgr_start(text: &str) -> &str {
-	let Some(rest) = text.strip_prefix("\x1b[") else {
-		return text;
-	};
-	let digits = rest
-		.find(|c: char| !c.is_ascii_digit())
-		.unwrap_or(rest.len());
-	match rest[digits..].strip_prefix('m') {
-		Some(after) if digits > 0 => after,
-		_ => text,
-	}
-}
-
-/// `text` without one trailing `ESC [ <digits> m`.
-fn strip_sgr_end(text: &str) -> &str {
-	let Some(body) = text.strip_suffix('m') else {
-		return text;
-	};
-	let digits = body.len() - body.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-	match body[..body.len() - digits].strip_suffix("\x1b[") {
-		Some(head) if digits > 0 => head,
-		_ => text,
-	}
+/// The literal version declared in the installed framework's `Application.php`.
+fn laravel_version(app: &str) -> Option<&str> {
+	app.lines().find_map(|line| {
+		let (declaration, value) = line.split_once('=')?;
+		let mut declaration = declaration.split_ascii_whitespace().peekable();
+		declaration.next_if_eq(&"public");
+		if !declaration.eq(["const", "VERSION"]) {
+			return None;
+		}
+		let (value, _) = value.split_once(';')?;
+		let value = value.trim_ascii();
+		let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+		let version = value.strip_circumfix(quote, quote)?;
+		(version.len() <= 64
+			&& version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+			&& version
+				.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')))
+		.then_some(version)
+	})
 }
 
 /// The swift version.
@@ -2242,12 +2218,11 @@ mod tests {
 	}
 
 	#[test]
-	fn php_and_laravel_versions() {
+	fn php_version_shows_in_php_projects() {
 		let w = World::new();
 		w.program(
 			"php",
-			r#"if [ "$2" = "--version" ]; then echo "Laravel Framework 11.15.0"; else
-printf 'PHP 8.3.9 (cli) (built: Jul  2 2024)\nCopyright (c) The PHP Group\n'; fi"#,
+			r#"printf 'PHP 8.3.9 (cli) (built: Jul  2 2024)\nCopyright (c) The PHP Group\n'"#,
 		);
 		w.dir("home/plain");
 		assert_eq!(content(w.pane("home/plain", &[]).compute(&PhpVersion)), None);
@@ -2259,20 +2234,29 @@ printf 'PHP 8.3.9 (cli) (built: Jul  2 2024)\nCopyright (c) The PHP Group\n'; fi
 			"PHP_ICON".into(),
 			"8.3.9".into()
 		)]);
-		w.file("home/site/artisan", "<?php");
-		assert_eq!(
-			content(w.pane("home/site", &[]).compute(&LaravelVersion)),
-			None,
-			"no framework installed"
+	}
+
+	#[test]
+	fn laravel_version_uses_the_installed_framework_without_php() {
+		let w = World::new();
+		let app = format!("home/site/{LARAVEL_APP}");
+		let pane = w.pane("home/site/app", &[]);
+		w.file("home/site/artisan", "");
+		assert_eq!(content(pane.compute(&LaravelVersion)), None, "no framework installed");
+
+		w.file(&app, "");
+		assert_eq!(content(pane.compute(&LaravelVersion)), None, "empty framework file");
+		w.file(&app, "<?php\nclass Application {\n    const VERSION = '11.15.0';\n}\n");
+		assert_eq!(content(pane.compute(&LaravelVersion)).as_deref(), Some("11.15.0"));
+
+		w.file(
+			&app,
+			"<?php\nclass Application {\n    public const VERSION = \"12.0.0-beta.1\";\n}\n",
 		);
-		w.file(&format!("home/site/{LARAVEL_APP}"), "<?php");
-		assert_eq!(shown(w.pane("home/site/app", &[]).compute(&LaravelVersion)), [(
-			String::new(),
-			"maroon".into(),
-			"white".into(),
-			"LARAVEL_ICON".into(),
-			"11.15.0".into()
-		)]);
+		assert_eq!(content(pane.compute(&LaravelVersion)).as_deref(), Some("12.0.0-beta.1"));
+
+		w.file("home/site/app/artisan", "");
+		assert_eq!(content(pane.compute(&LaravelVersion)), None, "nearest app has no framework");
 	}
 
 	#[test]
@@ -2282,11 +2266,6 @@ printf 'PHP 8.3.9 (cli) (built: Jul  2 2024)\nCopyright (c) The PHP Group\n'; fi
 			Some("1.8.0_412")
 		);
 		assert_eq!(php_version("PHP Warning: x\nPHP 8.2.1 (cli)").as_deref(), Some("8.2.1"));
-		assert_eq!(
-			laravel_version("Laravel Framework \x1b[32m10.48.4\x1b[39m").as_deref(),
-			Some("10.48.4")
-		);
-		assert_eq!(laravel_version("Could not open input file"), None);
 	}
 
 	#[test]

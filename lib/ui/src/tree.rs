@@ -943,6 +943,9 @@ pub struct Document {
 	pub fonts: text::FontSystem,
 	/// Registered images.
 	pub images: HashMap<ImageKey, ImageEntry>,
+	/// A window without frames owes the renderer at least one removal.
+	#[cfg(target_os = "macos")]
+	pub(crate) removed_images: bool,
 	/// Optional seek hooks for time-driven custom painters.
 	pub(crate) painter_timelines: HashMap<NodeId, crate::PainterTimeline>,
 	/// Element extensions' instances and the built-ins' state
@@ -1172,6 +1175,8 @@ impl Document {
 			occluded: false,
 			fonts: text::FontSystem::new(),
 			images: HashMap::default(),
+			#[cfg(target_os = "macos")]
+			removed_images: false,
 			painter_timelines: HashMap::default(),
 			extensions: crate::extension::Extensions::new(),
 			next_image: 0,
@@ -2664,6 +2669,10 @@ impl Document {
 			return entry.remove().owner;
 		}
 		self.paint.dirty = true;
+		#[cfg(target_os = "macos")]
+		{
+			self.removed_images = true;
+		}
 		let entry = entry.get_mut();
 		entry.size = [0, 0];
 		entry.owner.take()

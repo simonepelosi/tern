@@ -1890,7 +1890,7 @@ mod tests {
 		assert!(app.session.park_pane(parked));
 		let text = context(&mut app, Some(running));
 		assert!(text.contains(&format!("  Parked\n    [{parked}] terminal")), "{text}");
-		assert!(text.contains("Session \"Default\" (current)"), "{text}");
+		assert!(text.contains("Session \"Build\" (current)"), "{text}");
 		assert!(text.contains("\"Build\""), "{text}");
 		assert!(text.contains("\"Workers\" (active)"), "{text}");
 		assert!(text.contains("Tree:"), "{text}");

@@ -233,7 +233,7 @@ impl Attention {
 	#[cfg(unix)]
 	pub(super) fn of(screen: &Screen) -> Self {
 		let mut taken = Self::new();
-		taken.reported(Update { record: screen.status().current().cloned(), entered: true });
+		taken.reported(screen.status().update(true));
 		taken.settle(screen);
 		// How it stood before the takeover is no news to a phone.
 		#[cfg(hosts)]

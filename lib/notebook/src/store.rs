@@ -1,12 +1,12 @@
 //! Notebook files written to disk: what an export writes and, on process
 //! targets, writing it, shared by the daemon and this machine's view.
 
-#[cfg(desktop)]
+#[cfg(native)]
 use std::{io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(desktop)]
+#[cfg(native)]
 use crate::{Notebook, export};
 
 /// What an export writes.
@@ -33,7 +33,7 @@ impl Export {
 
 /// Writes `nb` exported as `what` to `path` (a Markdown export's images go
 /// beside it); the page title and image names come from the file stem.
-#[cfg(desktop)]
+#[cfg(native)]
 pub fn export_to(nb: &Notebook, what: Export, path: &Path) -> io::Result<()> {
 	let stem = path
 		.file_stem()

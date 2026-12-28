@@ -483,6 +483,9 @@ fn mount(ui: &mut Document, body: NodeId, id: u64) -> CarlyView {
 
 /// Opens a Carly block beside the focused pane; its field takes the keys.
 pub fn open(app: &mut Tern) {
+	if !super::offered(app) {
+		return;
+	}
 	tracing::debug!("carly block opening");
 	// A hosted Carly another window holds comes here.
 	super::take(app);

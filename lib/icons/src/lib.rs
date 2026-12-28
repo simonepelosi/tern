@@ -41,7 +41,7 @@ use std::{
 	ptr,
 };
 
-pub use files::Entry;
+pub use files::{Entry, language_color};
 pub use paint::IconHandle;
 /// Re-exported for generated sets: the `viewBox` size type
 /// ([`stencil_math::Size`]).

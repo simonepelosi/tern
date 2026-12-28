@@ -75,6 +75,9 @@ struct Frame {
 	/// the overlay is open.
 	native:          u64,
 	native_revision: u64,
+	/// Driven documents whose stills this image actually contains. Never
+	/// use the old image in place of a different page's failed capture.
+	preview:         Option<u64>,
 	image:           Option<Image>,
 	/// What the image shows ([`fresh`]).
 	stamp:           u64,
@@ -298,6 +301,8 @@ struct Job {
 	geometry:     u64,
 	native:       (u64, u64),
 	native_stale: bool,
+	/// The driven documents at the start of this job.
+	preview:      Option<u64>,
 	/// The stage's size the scene is drawn at (px).
 	size:         Size,
 	/// Each pane's place in the scene (fractions of the stage).
@@ -504,6 +509,7 @@ pub fn sync(app: &mut Tern) {
 				shape,
 				native: 0,
 				native_revision: 0,
+				preview: None,
 				image: None,
 				stamp: 0,
 				geometry: 0,
@@ -606,6 +612,66 @@ pub fn geometry_changed(app: &mut Tern) {
 	app.thumbs.round.served.clear();
 }
 
+/// A driven page can change entirely without a change to the browser's
+/// chrome. Ask once per opening, through the same bounded queue. Keep the
+/// existing thumbnail while a refresh of those same documents is pending
+/// or failed; a successful still dirties it through `page_still`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preview {
+	Ask,
+	Waiting,
+	Ready,
+}
+
+fn preview(app: &Tern, frame: &Frame) -> Option<(u64, Preview)> {
+	use stencil_webview::WebDocument as _;
+
+	if !cfg!(target_os = "macos") {
+		return None;
+	}
+	let mut hash = stencil_hash::hasher();
+	let mut state = None;
+	for &(id, _) in &frame.panes {
+		let Some(view) = app
+			.stage
+			.registered::<stencil_kit::browser::Browser>(id)
+			.and_then(|web| web.view(&app.ui))
+		else {
+			continue;
+		};
+		let node = view.page();
+		let slot = app.ui.web_slot(node)?;
+		node.hash(&mut hash);
+		slot.url.hash(&mut hash);
+		if !slot.in_scene || slot.offstage.is_none() || slot.url.is_empty() {
+			continue;
+		}
+		if let Some(page) = app.thumbs.frozen.iter().find(|p| p.pane == id) {
+			if state != Some(Preview::Ask) && (page.waiting || slot.still.is_none()) {
+				state = Some(Preview::Waiting);
+			} else {
+				state.get_or_insert(Preview::Ready);
+			}
+		} else if !view.frozen() {
+			state = Some(Preview::Ask);
+		}
+	}
+	let state = state?;
+	// A changed layout or terminal beside the browser also needs its
+	// own recording. Only the browser still itself may be substituted.
+	stamp_native(app, frame, (0, 0)).hash(&mut hash);
+	Some((hash.finish(), state))
+}
+
+/// A matching image covers a pending page, but not new content beside it.
+fn needs_capture(app: &Tern, f: &Frame) -> bool {
+	match preview(app, f) {
+		Some((_, Preview::Ask)) => true,
+		Some((key, Preview::Waiting)) if f.image.is_some() && f.preview == Some(key) => false,
+		_ => !fresh(app, f),
+	}
+}
+
 /// Selects the bounded working set. More than 48 tabs cannot thrash the GPU
 /// cache: offscreen evicted frames wait until their cards become visible.
 fn dirty(app: &mut Tern) -> (Option<u64>, Vec<Candidate>) {
@@ -625,7 +691,14 @@ fn dirty(app: &mut Tern) -> (Option<u64>, Vec<Candidate>) {
 			continue;
 		}
 		let f = &app.thumbs.frames[at];
-		if !fresh(app, f) {
+		// Its last picture stands until its panes' screens load again
+		// ([`super::stage::keep_whole`]).
+		let loading = f.panes.iter().any(|&(id, _)| {
+			app.session
+				.pane(id)
+				.is_some_and(crate::session::Pane::outlined)
+		});
+		if !loading && needs_capture(app, f) {
 			dirty.push(Candidate { tab: id, visible, missing: f.image.is_none(), taken: f.taken });
 		}
 	}
@@ -637,6 +710,7 @@ pub fn schedule(app: &mut Tern) {
 	if !peek::resting(app) || app.thumbs.job.is_some() || app.thumbs.wake.is_some() {
 		return;
 	}
+	super::stage::keep_whole(app);
 	let (_, candidates) = dirty(app);
 	if candidates.is_empty() {
 		return;
@@ -707,6 +781,20 @@ fn start(app: &mut Tern, tab: u64) {
 	let Some(f) = app.thumbs.frames.iter().find(|f| f.tab == tab) else {
 		return;
 	};
+	let pages = preview(app, f);
+	if let Some((key, Preview::Ask)) = pages
+		&& f.image.is_some()
+		&& f.preview == Some(key)
+	{
+		// No darkroom job or 300 ms head-of-line wait while a useful
+		// preview is already on screen. Other tabs can develop meanwhile.
+		app.thumbs.last_start = Some(app.ui.now);
+		for (id, _) in f.panes.clone() {
+			freeze_page(app, id);
+		}
+		schedule(app);
+		return;
+	}
 	let (panes, pips, focus, native) =
 		(f.panes.clone(), f.pips.clone(), f.focus, (f.native, f.native_revision));
 	let zoomed = f.zoomed.clone();
@@ -738,6 +826,7 @@ fn start(app: &mut Tern, tab: u64) {
 		geometry: app.thumbs.geometry,
 		native,
 		native_stale: false,
+		preview: pages.map(|(key, _)| key),
 		size,
 		panes: Vec::new(),
 	};
@@ -823,8 +912,9 @@ pub fn open(app: &mut Tern) {
 /// once more, out of sight, and the next paint records each ([`develop`]).
 /// The stage calls it as the tab leaves; [`open`] for the tab the overlay
 /// covers. A tab with pictures in picture, a browser page or sheets on a
-/// Workplane is left to the darkroom, which draws those; a newer take of
-/// the tab replaces one in flight.
+/// Workplane is left to the darkroom, which draws those, and so is one with
+/// a screen still loading ([`crate::session::Pane::outlined`]), whose last
+/// picture stands; a newer take of the tab replaces one in flight.
 pub fn take(app: &mut Tern, tab: u64, panes: &[(u64, Rect)]) {
 	let Some(shape) = app
 		.thumbs
@@ -846,6 +936,10 @@ pub fn take(app: &mut Tern, tab: u64, panes: &[(u64, Rect)]) {
 			app.stage
 				.registered::<stencil_kit::browser::Browser>(id)
 				.is_some()
+				|| app
+					.session
+					.pane(id)
+					.is_some_and(crate::session::Pane::outlined)
 		}) {
 		return;
 	}
@@ -973,8 +1067,17 @@ fn freeze_page(app: &mut Tern, id: u64) -> bool {
 		return false;
 	};
 	let frozen = web.with(ui, |ui, view| {
-		if view.frozen() || ui.web_slot(view.page()).is_none_or(|s| s.url.is_empty()) {
+		let page = view.page();
+		let Some(slot) = ui
+			.web_slot(page)
+			.filter(|s| !s.url.is_empty() && !view.frozen())
+		else {
 			return false;
+		};
+		// One that came too late for the last opening may be of a page left
+		// since: if this capture fails it must not pass for its result.
+		if slot.in_scene {
+			ui.release_web_still(page);
 		}
 		view.prepare(ui);
 		view.freeze(ui);
@@ -989,6 +1092,36 @@ fn freeze_page(app: &mut Tern, id: u64) -> bool {
 	true
 }
 
+/// Even a reload at the same address invalidates a retained preview. If
+/// the overview shows the page, replace the old document's still or its
+/// request.
+#[cfg(target_os = "macos")]
+pub(super) fn page_committed(app: &mut Tern, id: u64, node: NodeId) {
+	use stencil_webview::WebDocument as _;
+
+	for f in &mut app.thumbs.frames {
+		if f.panes.iter().any(|&(pane, _)| pane == id) {
+			f.preview = None;
+			f.native_revision = f.native_revision.wrapping_add(1);
+		}
+	}
+	if let Some(job) = &mut app.thumbs.job
+		&& job.natives.iter().any(|n| n.pane == id)
+	{
+		job.native_stale = true;
+	}
+	if let Some(page) = app.thumbs.frozen.iter_mut().find(|p| p.pane == id) {
+		page.waiting = true;
+		page.asked = app.ui.now;
+		// A page in a native view has nothing else to show while it is out
+		// of sight: its still stays until the next one replaces it.
+		if app.ui.web_slot(node).is_some_and(|s| s.in_scene) {
+			app.ui.release_web_still(node);
+		}
+		app.ui.web_snapshot(node);
+	}
+}
+
 /// Browser still callback. Only the current job can consume the answer;
 /// a late still also invalidates the retained native frame for the next job.
 pub fn page_still(app: &mut Tern, id: u64) {
@@ -996,8 +1129,24 @@ pub fn page_still(app: &mut Tern, id: u64) {
 		return;
 	};
 	page.waiting = false;
+	// A driven page still waiting (or one whose capture failed) must not
+	// keep the whole tab's old image over the new still of another page,
+	// driven or not.
+	#[cfg(target_os = "macos")]
+	let refreshed = {
+		use stencil_webview::WebDocument as _;
+
+		super::browser::web(app, id)
+			.and_then(|web| web.page(&app.ui))
+			.and_then(|node| app.ui.web_slot(node))
+			.is_some_and(|slot| slot.still.is_some())
+	};
 	for f in &mut app.thumbs.frames {
 		if f.panes.iter().any(|(pane, _)| *pane == id) {
+			#[cfg(target_os = "macos")]
+			if refreshed {
+				f.preview = None;
+			}
 			f.native_revision = f.native_revision.wrapping_add(1);
 		}
 	}
@@ -1194,6 +1343,16 @@ fn complete(app: &mut Tern, token: u64, recorded: Recorded) {
 	}
 	let mut job = app.thumbs.job.take().expect("matched capture job");
 	let tab = job.tab;
+	let captured = job.preview.filter(|&key| {
+		!job.native_stale
+			&& app
+				.thumbs
+				.frames
+				.iter()
+				.find(|f| f.tab == tab)
+				.and_then(|f| preview(app, f))
+				== Some((key, Preview::Ready))
+	});
 	if let Ok(fragment) = recorded
 		&& peek::resting(app)
 		&& job.geometry == app.thumbs.geometry
@@ -1201,6 +1360,7 @@ fn complete(app: &mut Tern, token: u64, recorded: Recorded) {
 	{
 		let panes = std::mem::take(&mut job.panes);
 		f.image = Some(Image::Scene(Rc::new(Capture { fragment, size: job.size, panes })));
+		f.preview = captured;
 		f.stamp = job.stamp;
 		f.geometry = job.geometry;
 		f.taken = app.ui.now;
@@ -1305,6 +1465,208 @@ pub fn state(app: &Tern) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_pending_or_failed_refresh_can_only_reuse_the_same_documents_preview() {
+		use stencil_webview::{WebDocument as _, WebEvent, deliver};
+
+		use crate::session::{Session, file::Where};
+
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let id = app.session.new_browser("https://example.com/", Where::Tab);
+		app.render();
+		sync(&mut app);
+		let node = super::super::browser::web(&app, id)
+			.unwrap()
+			.page(&app.ui)
+			.unwrap();
+		app.ui.set_web_in_scene(node, true);
+		app.ui.set_web_offstage(node, Some(Size::new(640.0, 480.0)));
+		let current = |app: &Tern| {
+			let frame = app
+				.thumbs
+				.frames
+				.iter()
+				.find(|f| f.panes.iter().any(|&(pane, _)| pane == id))
+				.unwrap();
+			preview(app, frame).unwrap()
+		};
+		let (first, state) = current(&app);
+		assert_eq!(state, Preview::Ask);
+		assert!(freeze_page(&mut app, id));
+		assert_eq!(current(&app), (first, Preview::Waiting));
+		deliver(&mut app.ui, node, WebEvent::SnapshotFailed);
+		app.ui.update(0.0);
+		app.drain_deferred();
+		assert!(!freeze_page(&mut app, id), "no timeout wait after a capture error");
+		assert_eq!(current(&app), (first, Preview::Waiting));
+		app.ui.take_web_requests(node);
+		page_committed(&mut app, id, node);
+		assert!(
+			app.ui.take_web_requests(node).snapshot,
+			"even a same-address reload needs a new still"
+		);
+		app.ui.embed_web(node, "https://example.org/");
+		assert_ne!(current(&app).0, first);
+		close(&mut app);
+		assert_eq!(current(&app).1, Preview::Ask, "a later opening can retry");
+	}
+
+	/// A still of web page `node` arrives.
+	#[cfg(target_os = "macos")]
+	fn still(app: &mut Tern, node: NodeId) {
+		use stencil_webview::{WebEvent, deliver};
+
+		let image = app.ui.add_image_for(node, gfx::ImageData {
+			width:  1,
+			height: 1,
+			format: gfx::ImageFormat::Rgba8Premul,
+			bytes:  vec![255; 4],
+		});
+		deliver(&mut app.ui, node, WebEvent::Snapshot { key: image, size: [1, 1] });
+		app.ui.update(0.0);
+		app.drain_deferred();
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_navigation_drops_only_an_in_scene_still_that_is_asked_for_again() {
+		use stencil_webview::WebDocument as _;
+
+		use crate::session::{Session, file::Where};
+
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let id = app.session.new_browser("https://example.com/", Where::Tab);
+		app.render();
+		sync(&mut app);
+		let node = super::super::browser::web(&app, id)
+			.unwrap()
+			.page(&app.ui)
+			.unwrap();
+		let shown = |app: &Tern| app.ui.web_slot(node).unwrap().still;
+
+		// A menu covers the page in its native view, which draws its still.
+		app.ui.set_web_covered(node, true);
+		still(&mut app, node);
+		let covering = shown(&app);
+		assert!(covering.is_some());
+		app.ui.take_web_requests(node);
+		page_committed(&mut app, id, node);
+		assert_eq!(shown(&app), covering);
+		assert!(!app.ui.take_web_requests(node).snapshot);
+
+		assert!(freeze_page(&mut app, id));
+		app.ui.take_web_requests(node);
+		page_committed(&mut app, id, node);
+		assert_eq!(shown(&app), covering, "until the one asked for replaces it");
+		assert!(app.ui.take_web_requests(node).snapshot);
+
+		app.ui.set_web_in_scene(node, true);
+		page_committed(&mut app, id, node);
+		assert_eq!(shown(&app), None);
+		assert!(app.ui.take_web_requests(node).snapshot);
+
+		// The capture lands after the overview closed.
+		close(&mut app);
+		still(&mut app, node);
+		let late = shown(&app);
+		assert!(late.is_some());
+		app.ui.take_web_requests(node);
+		page_committed(&mut app, id, node);
+		assert_eq!(shown(&app), late, "nothing asks for another");
+		assert!(freeze_page(&mut app, id));
+		assert_eq!(shown(&app), None, "the page left is no preview of this one");
+		assert!(app.ui.take_web_requests(node).snapshot);
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_waiting_driven_page_does_not_hold_back_its_neighbors_still() {
+		refresh_beside_a_driven_page(false, false);
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_waiting_or_failed_driven_page_does_not_hold_back_another_driven_one() {
+		refresh_beside_a_driven_page(true, false);
+		refresh_beside_a_driven_page(true, true);
+	}
+
+	/// A still of one page reaches its tab's image while the driven page
+	/// beside it waits for its own, or (`failed`) got none. `both`: the
+	/// refreshed page is driven too.
+	#[cfg(target_os = "macos")]
+	fn refresh_beside_a_driven_page(both: bool, failed: bool) {
+		use stencil_webview::{WebDocument as _, WebEvent, deliver};
+
+		use crate::session::{Session, file::Where};
+
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let driven = app.session.new_browser("https://example.com/", Where::Tab);
+		let normal = app
+			.session
+			.new_browser("https://example.org/", Where::Beside);
+		app.render();
+		sync(&mut app);
+		let [page, neighbor] = [driven, normal].map(|id| {
+			super::super::browser::web(&app, id)
+				.unwrap()
+				.page(&app.ui)
+				.unwrap()
+		});
+		for node in [Some(page), both.then_some(neighbor)].into_iter().flatten() {
+			app.ui.set_web_in_scene(node, true);
+			app.ui.set_web_offstage(node, Some(Size::new(640.0, 480.0)));
+		}
+		let at = app
+			.thumbs
+			.frames
+			.iter()
+			.position(|f| f.panes.iter().any(|&(id, _)| id == driven))
+			.unwrap();
+		let current = |app: &Tern| preview(app, &app.thumbs.frames[at]).unwrap();
+		let (key, state) = current(&app);
+		assert_eq!(state, Preview::Ask);
+		let size = Size::new(1280.0, 480.0);
+		let previous = stamp(&app, &app.thumbs.frames[at]);
+		let frame = &mut app.thumbs.frames[at];
+		frame.stamp = previous;
+		frame.preview = Some(key);
+		frame.image = Some(Image::Scene(Rc::new(Capture {
+			fragment: Arc::new(gfx::Fragment {
+				id: gfx::FragmentId::next(),
+				version: 1,
+				size,
+				origin: Vec2::ZERO,
+				scene: gfx::Scene::new(stencil_color::Rgba8::TRANSPARENT),
+			}),
+			size,
+			panes: frame.panes.clone(),
+		})));
+		assert!(freeze_page(&mut app, driven));
+		assert!(freeze_page(&mut app, normal));
+		assert_eq!(current(&app), (key, Preview::Waiting));
+		if failed {
+			deliver(&mut app.ui, page, WebEvent::SnapshotFailed);
+			app.ui.update(0.0);
+			app.drain_deferred();
+			assert_eq!(current(&app), (key, Preview::Waiting));
+		}
+		assert!(!needs_capture(&app, &app.thumbs.frames[at]));
+
+		still(&mut app, neighbor);
+		assert!(!freeze_page(&mut app, normal));
+		assert_eq!(current(&app), (key, Preview::Waiting));
+		assert!(needs_capture(&app, &app.thumbs.frames[at]), "the tab must develop again");
+		still(&mut app, page);
+		assert_eq!(current(&app), (key, Preview::Ready));
+		app.ui.embed_web(neighbor, "https://example.net/");
+		assert_ne!(current(&app).0, key);
+	}
 
 	#[test]
 	fn selected_priority_and_visible_first_are_bounded_by_a_fair_round() {

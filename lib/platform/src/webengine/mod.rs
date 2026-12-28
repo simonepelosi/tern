@@ -28,7 +28,7 @@
 //! [`Web`] is one web view's state as both sides see it: the host places
 //! and feeds it, the driver reads its layout and grabs its frames.
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub mod agent;
 #[cfg(feature = "webview-drive")]
 pub mod capture;
@@ -275,7 +275,7 @@ impl KeptProxy {
 
 /// The scales a page draws at (device px per CSS px): what `ABHost` takes
 /// for a block, and what a WPE capture renders its frame at (`capture`).
-#[cfg(any(target_os = "macos", windows, feature = "webview-drive"))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", feature = "webview-drive"))]
 pub const SCALES: (f64, f64) = (0.25, 8.0);
 
 /// What a frame the presenter grabbed goes to.

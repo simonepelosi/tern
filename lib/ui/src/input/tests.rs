@@ -5937,6 +5937,23 @@ fn a_long_press_opens_the_context_menu_instead_of_clicking() {
 	assert_eq!(app.log, ["down", "move", "up"]);
 }
 
+#[test]
+fn a_lift_past_the_slop_without_a_move_is_no_tap() {
+	let mut app = app();
+	let body = app.ui.body();
+	let button = el(&mut app, body, Tag::Button);
+	log_presses(&mut app, button);
+	let slop = tuning().touch_slop;
+	send(&mut app, touch_down(1, 5.0, 5.0), Some(button));
+	send(&mut app, touch_up(1, 5.0, 6.0 + slop), Some(button));
+	assert_eq!(app.log, ["down", "up"]);
+
+	app.log.clear();
+	send(&mut app, touch_down(1, 5.0, 5.0), Some(button));
+	send(&mut app, touch_up(1, 5.0, 4.0 + slop), Some(button));
+	assert_eq!(app.log, ["down", "up", "click"]);
+}
+
 /// The scale `node`'s animations give it now (1 without one).
 fn animated_scale(app: &App, node: NodeId) -> f32 {
 	let overlay = app.ui.node(node).anim.overlay();
@@ -7120,6 +7137,45 @@ fn a_selection_drag_past_a_scroller_edge_autoscrolls_it() {
 	app.ui.update(t);
 	assert_eq!(app.ui.node(p).scroll[0], x, "inside the edge it stops");
 	send_real(&mut app, release_at(50.0, 5.0));
+}
+
+#[test]
+fn a_long_press_selection_drag_autoscrolls_inside_the_scroller_edge() {
+	let mut app = app();
+	let errors = app.ui.add_sheet(
+		"touch-auto.css",
+		"html,body{margin:0}.p{width:200px;height:200px;overflow-y:auto;white-space:pre}",
+	);
+	assert!(errors.is_empty(), "{errors:?}");
+	let body = app.ui.body();
+	let p = el(&mut app, body, Tag::Div);
+	app.ui.add_class(p, "p");
+	let text: String = (0..80).map(|i| format!("line {i}\n")).collect();
+	app.ui.append_text(p, &text);
+	app.ui.update(0.0);
+
+	send_real(&mut app, touch_down(1, 4.0, 174.0));
+	let mut t = tuning().long_press_ms;
+	app.ui.update(t);
+	app.ui.run_callbacks();
+	assert_eq!(selection_text(&app.ui), "line");
+	send_real(&mut app, touch_move(1, 4.0, 181.0));
+	t += 200.0;
+	app.ui.update(t);
+	assert_eq!(app.ui.node(p).scroll[1], 0.0, "a nudge at the edge does not scroll");
+	send_real(&mut app, touch_move(1, 4.0, 197.0));
+	let first = selection_text(&app.ui).len();
+	for _ in 0..20 {
+		t += 16.0;
+		app.ui.update(t);
+	}
+	let y = app.ui.node(p).scroll[1];
+	assert!(y > 0.0, "a drag held inside the bottom edge scrolls");
+	assert!(selection_text(&app.ui).len() > first, "the selection follows into new text");
+
+	send_real(&mut app, touch_up(1, 4.0, 197.0));
+	app.ui.update(t + 300.0);
+	assert_eq!(app.ui.node(p).scroll[1], y, "lifting the finger stops scrolling");
 }
 
 /// Wheeling a scroller while a selection drag holds the button still extends

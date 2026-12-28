@@ -1264,8 +1264,10 @@ The same in TSX (TypeScript SDK):
 
 ## `image`
 
-An image from a blob you send, or one Tern ships. A raster blob (PNG, JPEG, GIF, WebP, at most 4096 px a side) is
-decoded off the main thread and painted with a 6px radius and a faint `--l1` ring. An SVG blob (`image/svg+xml`, at
+An image from a blob you send, or one Tern ships. A raster blob (PNG, JPEG, GIF, WebP) is decoded off the main
+thread and painted with a 6px radius and a faint `--l1` ring. A PNG or JPEG may be up to 16,384 px a side and 64
+megapixels, any other still 16 megapixels; past 4096 px a side it is scaled down. An animation past 4096 px a side
+shows its first frame. An SVG blob (`image/svg+xml`, at
 most 256 KiB) can mount as live SVG elements, which your sheets can style and animate. Other SVGs draw as a
 separate picture (see **SVG** below).
 

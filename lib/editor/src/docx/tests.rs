@@ -1,6 +1,6 @@
 use stencil_markdown::{Block, Math, Options};
 
-use super::{DocxError, parse};
+use super::{DocxError, MAX_TABLE_COLS, MAX_TABLE_ROWS, parse, parse_with_limit};
 
 /// The Word-written-like fixture the document scenarios open: deflated
 /// parts, styles, numbering, a table, a picture and a hyperlink.
@@ -64,13 +64,18 @@ fn zip(files: &[(&str, &str)]) -> Vec<u8> {
 	out
 }
 
-/// The Markdown of a document whose body is `body`, with `extra` parts
-/// beside it (`word/…`).
-fn markdown(body: &str, extra: &[(&str, &str)]) -> String {
+/// A Word package with `body` and any additional parts.
+fn package(body: &str, extra: &[(&str, &str)]) -> Vec<u8> {
 	let document = format!("<w:document {NS}><w:body>{body}</w:body></w:document>");
 	let mut files = vec![("word/document.xml", document.as_str())];
 	files.extend_from_slice(extra);
-	parse(&zip(&files)).expect("the document reads").markdown
+	zip(&files)
+}
+
+fn markdown(body: &str, extra: &[(&str, &str)]) -> String {
+	parse(&package(body, extra))
+		.expect("the document reads")
+		.markdown
 }
 
 #[test]
@@ -189,6 +194,47 @@ fn merged_cells_keep_their_columns() {
 		markdown(&body, &[]),
 		"| Name |  | Note \\| pipe |\n| --- | --- | --- |\n| A | 1 | x |\n|  | 2 | y |\n"
 	);
+}
+
+#[test]
+fn table_column_limit_counts_merged_columns() {
+	let body = |span| {
+		format!(
+			r#"<w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val="{span}"/></w:tcPr></w:tc><w:tc><w:p><w:r><w:t>Last column</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+		)
+	};
+	let md = markdown(&body(MAX_TABLE_COLS - 1), &[]);
+	assert!(md.lines().next().unwrap().ends_with(" Last column |"));
+	assert_eq!(md.lines().nth(1).unwrap().matches(" --- |").count(), MAX_TABLE_COLS);
+	assert!(matches!(parse(&package(&body(MAX_TABLE_COLS), &[])), Err(DocxError::TableTooLarge)));
+}
+
+#[test]
+fn table_row_limit_counts_rows_inside_controls() {
+	let body = |rows| {
+		let row = "<w:tr><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr>";
+		format!("<w:tbl><w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt></w:tbl>", row.repeat(rows))
+	};
+	let md = markdown(&body(MAX_TABLE_ROWS), &[]);
+	assert_eq!(md.lines().filter(|line| *line == "| Value |").count(), MAX_TABLE_ROWS);
+	assert!(matches!(
+		parse(&package(&body(MAX_TABLE_ROWS + 1), &[])),
+		Err(DocxError::TableTooLarge)
+	));
+}
+
+#[test]
+fn markdown_budget_is_shared_across_blocks_and_counts_padding() {
+	let paragraph = "<w:p><w:r><w:t>Été | notes</w:t></w:r></w:p>";
+	let table =
+		format!("<w:tbl><w:tr><w:tc>{paragraph}</w:tc><w:tc/></w:tr><w:tr><w:tc/></w:tr></w:tbl>");
+	let bytes = package(&format!("{paragraph}{table}{table}"), &[]);
+	let section = "| Été \\| notes |  |\n| --- | --- |\n|  |  |";
+	let expected = format!("Été \\| notes\n\n{section}\n\n{section}\n");
+	assert_eq!(parse_with_limit(&bytes, expected.len()).unwrap().markdown, expected);
+	for limit in [1, expected.len() - 3, expected.len() - 1] {
+		assert!(matches!(parse_with_limit(&bytes, limit), Err(DocxError::OutputTooLarge)));
+	}
 }
 
 #[test]

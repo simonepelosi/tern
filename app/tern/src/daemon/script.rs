@@ -65,6 +65,7 @@ use crate::{
 		place::{TargetKind, classify_target},
 		profiler::ProfileBlock,
 		sqlite::{SqliteBlock, Start, Startup, Target as SqliteTarget},
+		tab::{override_space_name, rename_shared_tab},
 	},
 };
 
@@ -840,7 +841,11 @@ impl Script {
 						TabView {
 							id:     tab.id,
 							number: n + 1,
-							name:   tab.name.clone(),
+							name:   if space.shared_tab == Some(tab.id) {
+								Some(space.name.clone())
+							} else {
+								tab.name.clone()
+							},
 							shown:  Some(at) == shown,
 							zoomed: tab.zoomed,
 							blocks: tab
@@ -1325,14 +1330,15 @@ impl Script {
 				return Err(invalid(format!("a session is already called `{name}`")));
 			}
 			s.structure.spaces.push(SavedSpace {
-				id:        session,
-				name:      name.to_owned(),
-				key:       key.clone(),
-				locked:    false,
-				protected: None,
-				folded:    false,
-				note:      None,
-				park:      Park::default(),
+				id:         session,
+				name:       name.to_owned(),
+				shared_tab: Some(tab),
+				key:        key.clone(),
+				locked:     false,
+				protected:  None,
+				folded:     false,
+				note:       None,
+				park:       Park::default(),
 			});
 			s.structure.open_tab(session, tab, pane.clone());
 			Ok(())
@@ -1350,7 +1356,7 @@ impl Script {
 		self.end(&ended)
 	}
 
-	/// Renames session `session`.
+	/// Gives session `session` an independent name, preserving its tab's title.
 	///
 	/// # Errors
 	/// When the name is blank or there is no such session.
@@ -1363,10 +1369,10 @@ impl Script {
 			let space = s
 				.structure
 				.spaces
-				.iter_mut()
-				.find(|x| x.id == session)
+				.iter()
+				.position(|x| x.id == session)
 				.ok_or_else(|| invalid("no such session"))?;
-			name.clone_into(&mut space.name);
+			s.structure.override_session_name(space, name);
 			Ok(())
 		})
 	}
@@ -1581,8 +1587,8 @@ impl Script {
 		self.commit(&[], |s| s.structure.dock(pane, dir, split).map_err(invalid))
 	}
 
-	/// Names block `pane`'s tab (`None` or blank: back to its block's
-	/// label).
+	/// Names block `pane`'s tab, including its session while they share a
+	/// name. A blank name goes back to the block's label.
 	///
 	/// # Errors
 	/// When `pane` is in no tab.
@@ -1590,7 +1596,7 @@ impl Script {
 		let name = name.map(str::trim).filter(|n| !n.is_empty());
 		self.commit(&[], |s| {
 			let at = s.structure.tab_of(pane).ok_or_else(|| not_in_tab(pane))?;
-			s.structure.tabs[at].name = name.map(str::to_owned);
+			s.structure.name_tab(at, name);
 			Ok(())
 		})
 	}
@@ -2247,7 +2253,7 @@ impl Script {
 			(None, None) => {
 				let space = match anchor.and_then(|a| self.structure.tab_of(a)) {
 					Some(at) => self.structure.tabs[at].space,
-					None => self.home_space(),
+					None => self.home_space(split),
 				};
 				self.structure.open_tab(space, split, pane);
 			},
@@ -2255,7 +2261,7 @@ impl Script {
 	}
 
 	/// The session shown, else the first; a new one when there is none.
-	fn home_space(&mut self) -> u64 {
+	fn home_space(&mut self, tab: u64) -> u64 {
 		if let Ok(space) = self.shown_session() {
 			return space;
 		}
@@ -2263,6 +2269,7 @@ impl Script {
 		self.structure.spaces.push(SavedSpace {
 			id,
 			name: String::from(DEFAULT_SPACE),
+			shared_tab: Some(tab),
 			key: crate::session::webdata::space_key(),
 			locked: false,
 			protected: None,
@@ -2783,6 +2790,32 @@ impl Structure {
 		}
 	}
 
+	/// Gives a session a separate name without changing the title of its tab.
+	fn override_session_name(&mut self, at: usize, name: &str) {
+		let space = &mut self.spaces[at];
+		override_space_name(&mut space.name, &mut space.shared_tab, name, |linked| {
+			self
+				.tabs
+				.iter_mut()
+				.find(|t| t.space == space.id && t.id == linked)
+				.map(|t| &mut t.name)
+		});
+	}
+
+	/// Names a tab without changing an independent or multi-tab session's title.
+	fn name_tab(&mut self, at: usize, name: Option<&str>) {
+		let tab = &self.tabs[at];
+		if let Some(space) = self.spaces.iter_mut().find(|s| s.id == tab.space) {
+			rename_shared_tab(&mut space.name, &mut space.shared_tab, tab.id, name, || {
+				!self
+					.tabs
+					.iter()
+					.any(|t| t.space == tab.space && t.id != tab.id)
+			});
+		}
+		self.tabs[at].name = name.map(str::to_owned);
+	}
+
 	/// Opens tab `tab` holding `pane` right after tab `at`, in its session
 	/// and held to its ceilings (a fork's tab); the tab shown stays.
 	pub(super) fn open_tab_after(&mut self, at: usize, tab: u64, pane: SavedPane) {
@@ -2946,6 +2979,13 @@ impl Structure {
 	/// session (else the previous) shown in its place; returns it.
 	fn drop_tab(&mut self, at: usize) -> SavedTab {
 		let tab = self.tabs.remove(at);
+		if let Some(space) = self
+			.spaces
+			.iter_mut()
+			.find(|s| s.id == tab.space && s.shared_tab == Some(tab.id))
+		{
+			space.shared_tab = None;
+		}
 		self.recent.retain(|&(_, t)| t != tab.id);
 		if self.active == Some(tab.id) {
 			let next = self.tabs[at..].iter().find(|t| t.space == tab.space);
@@ -3020,14 +3060,18 @@ impl Structure {
 			.map(|s| s.id);
 		let space = space.unwrap_or_else(|| {
 			self.spaces.push(SavedSpace {
-				id:        new_space,
-				name:      String::from(DEFAULT_SPACE),
-				key:       crate::session::webdata::space_key(),
-				locked:    false,
-				protected: None,
-				folded:    false,
-				note:      None,
-				park:      Park::default(),
+				id:         new_space,
+				name:       tab
+					.name
+					.clone()
+					.unwrap_or_else(|| String::from(DEFAULT_SPACE)),
+				shared_tab: Some(tab.id),
+				key:        crate::session::webdata::space_key(),
+				locked:     false,
+				protected:  None,
+				folded:     false,
+				note:       None,
+				park:       Park::default(),
 			});
 			new_space
 		});
@@ -3500,24 +3544,26 @@ mod tests {
 		let mut s = Structure::default();
 		s.spaces = vec![
 			SavedSpace {
-				id:        1,
-				name:      String::from("work"),
-				key:       String::new(),
-				locked:    false,
-				protected: None,
-				folded:    false,
-				note:      None,
-				park:      Park::default(),
+				id:         1,
+				name:       String::from("work"),
+				shared_tab: None,
+				key:        String::new(),
+				locked:     false,
+				protected:  None,
+				folded:     false,
+				note:       None,
+				park:       Park::default(),
 			},
 			SavedSpace {
-				id:        5,
-				name:      String::from("play"),
-				key:       String::new(),
-				locked:    false,
-				protected: None,
-				folded:    false,
-				note:      None,
-				park:      Park::default(),
+				id:         5,
+				name:       String::from("play"),
+				shared_tab: None,
+				key:        String::new(),
+				locked:     false,
+				protected:  None,
+				folded:     false,
+				note:       None,
+				park:       Park::default(),
 			},
 		];
 		s.open_tab(1, 10, pane(2));
@@ -3526,6 +3572,40 @@ mod tests {
 		s.open_tab(1, 11, pane(4));
 		s.open_tab(5, 12, pane(6));
 		s
+	}
+
+	#[test]
+	fn script_renames_a_shared_project_then_keeps_an_explicit_session_override() {
+		let mut s = structure();
+		s.drop_tab(1);
+		s.spaces[0].shared_tab = Some(10);
+
+		s.name_tab(0, Some("Lobster"));
+		assert_eq!(s.session_named("Lobster"), Some(1));
+
+		s.override_session_name(0, "Projects");
+		assert_eq!(s.tabs[0].name.as_deref(), Some("Lobster"));
+		s.name_tab(0, Some("Build"));
+		assert_eq!(s.session_named("Projects"), Some(1));
+		assert_eq!(s.tabs[0].name.as_deref(), Some("Build"));
+	}
+
+	#[test]
+	fn a_renamed_shared_tab_keeps_its_name_in_each_window_it_moves_to() {
+		let mut s = structure();
+		s.drop_tab(1);
+		s.spaces[0].shared_tab = Some(10);
+		s.name_tab(0, Some("Lobster"));
+
+		// Into a window with no session, whose new one it names.
+		let (tab, panes) = s.take_tab(3).expect("takes");
+		let mut to = Structure::default();
+		to.land_tab(tab, panes, 70);
+		assert_eq!(to.session_named("Lobster"), Some(70));
+		let (tab, panes) = to.take_tab(3).expect("takes again");
+		s.land_tab(tab, panes, 71);
+		let landed = s.tabs.iter().find(|t| t.id == 10).expect("landed");
+		assert_eq!(landed.name.as_deref(), Some("Lobster"));
 	}
 
 	/// A block called `title`, going by `names`.
@@ -3924,14 +4004,15 @@ mod tests {
 
 		let mut to = Structure::default();
 		to.spaces.push(SavedSpace {
-			id:        60,
-			name:      String::from("other"),
-			key:       String::new(),
-			locked:    false,
-			protected: None,
-			folded:    false,
-			note:      None,
-			park:      Park::default(),
+			id:         60,
+			name:       String::from("other"),
+			shared_tab: None,
+			key:        String::new(),
+			locked:     false,
+			protected:  None,
+			folded:     false,
+			note:       None,
+			park:       Park::default(),
 		});
 		to.open_tab(60, 61, pane(62));
 		to.land_tab(tab, panes, 70);

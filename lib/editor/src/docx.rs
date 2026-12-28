@@ -28,7 +28,7 @@
 mod tests;
 mod view;
 
-use std::{fmt::Write as _, sync::Arc};
+use std::sync::Arc;
 
 use quick_xml::{Reader, XmlVersion, events::Event};
 use stencil_archive::zip::Archive;
@@ -43,6 +43,12 @@ const MAX_ELEMENTS: usize = 4_000_000;
 const MAX_DEPTH: usize = 512;
 /// Longest `basedOn` chain followed (cycles stop here too).
 const MAX_STYLE_DEPTH: usize = 16;
+/// Most logical columns (including spans) rendered in one table.
+const MAX_TABLE_COLS: usize = 64;
+/// Most rows rendered in one table.
+const MAX_TABLE_ROWS: usize = 4_096;
+/// Maximum total Markdown size, including table padding and the final newline.
+const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
 /// The relationship type of a package's main document part.
 const OFFICE_DOCUMENT: &str = "/officeDocument";
@@ -70,16 +76,26 @@ pub enum DocxError {
 	/// A part's XML is malformed or too large: why.
 	#[error("{}", stencil_i18n::tr!("data_docx.malformed_xml", detail = .0.as_str()))]
 	Xml(String),
+	/// A table exceeded the supported number of rows or columns.
+	#[error("{}", stencil_i18n::tr!("data_docx.table_too_large"))]
+	TableTooLarge,
+	/// The rendered document exceeded the Markdown byte limit.
+	#[error("{}", stencil_i18n::tr!("data_docx.output_too_large"))]
+	OutputTooLarge,
 }
 
 /// Reads the Word document `bytes` (a `.docx` file) as Markdown.
 ///
 /// # Errors
 ///
-/// [`DocxError`]: no ZIP package, no main document part, or its XML is
-/// malformed. Missing styles, numbering or pictures only cost their
-/// formatting.
+/// [`DocxError`]: invalid ZIP or XML, missing document part, or a table or
+/// Markdown output exceeding the import limits. Missing styles, numbering
+/// or pictures only cost their formatting.
 pub fn parse(bytes: &[u8]) -> Result<Docx, DocxError> {
+	parse_with_limit(bytes, MAX_OUTPUT_BYTES)
+}
+
+fn parse_with_limit(bytes: &[u8], limit: usize) -> Result<Docx, DocxError> {
 	let _span = tracing::debug_span!("docx_parse", bytes = bytes.len()).entered();
 	let archive = Archive::open(bytes)?;
 	let main = main_part(&archive);
@@ -92,9 +108,12 @@ pub fn parse(bytes: &[u8]) -> Result<Docx, DocxError> {
 	let numbering = part(&archive, &rels.target_of("/numbering", dir, "word/numbering.xml"))
 		.map_or_else(Numbering::default, |tree| Numbering::read(&tree));
 	let cx = Cx { tree: &document, rels: &rels, styles: &styles, numbering: &numbering, dir };
-	let mut writer = Writer::default();
+	let mut writer = Writer { out: Markdown { text: String::new(), limit }, ..Writer::default() };
 	if let Some(body) = document.child(0, "body") {
-		writer.blocks(&cx, body);
+		writer.blocks(&cx, body)?;
+	}
+	if !writer.out.text.is_empty() {
+		writer.out.push('\n')?;
 	}
 	let mut media = HashMap::default();
 	for src in writer.pictures {
@@ -111,11 +130,7 @@ pub fn parse(bytes: &[u8]) -> Result<Docx, DocxError> {
 			None => tracing::debug!(%src, "a document picture is missing from its package"),
 		}
 	}
-	let mut markdown = writer.out;
-	if !markdown.is_empty() {
-		markdown.push('\n');
-	}
-	Ok(Docx { markdown, media })
+	Ok(Docx { markdown: writer.out.text, media })
 }
 
 /// The main document part's path: the package relationship of type
@@ -722,7 +737,7 @@ enum Last {
 #[derive(Debug, Default)]
 struct Writer {
 	/// The Markdown so far.
-	out:      String,
+	out:      Markdown,
 	/// What the last block was.
 	last:     Last,
 	/// The open list's content indents, one per level.
@@ -737,30 +752,31 @@ struct Writer {
 
 impl Writer {
 	/// Writes the blocks in `el` (the body, a cell, a content control).
-	fn blocks(&mut self, cx: &Cx<'_>, el: usize) {
+	fn blocks(&mut self, cx: &Cx<'_>, el: usize) -> Result<(), DocxError> {
 		let tree = cx.tree;
 		for kid in tree.children(el) {
 			match tree.tag(kid) {
-				"p" => self.paragraph(cx, kid),
-				"tbl" => self.table(cx, kid),
+				"p" => self.paragraph(cx, kid)?,
+				"tbl" => self.table(cx, kid)?,
 				"sdt" => {
 					if let Some(content) = tree.child(kid, "sdtContent") {
-						self.blocks(cx, content);
+						self.blocks(cx, content)?;
 					}
 				},
-				"customXml" | "ins" | "moveTo" => self.blocks(cx, kid),
+				"customXml" | "ins" | "moveTo" => self.blocks(cx, kid)?,
 				"AlternateContent" => {
 					if let Some(choice) = tree.child(kid, "Choice") {
-						self.blocks(cx, choice);
+						self.blocks(cx, choice)?;
 					}
 				},
 				_ => {},
 			}
 		}
+		Ok(())
 	}
 
 	/// Writes paragraph `p`: a heading, a list item, a quote or prose.
-	fn paragraph(&mut self, cx: &Cx<'_>, p: usize) {
+	fn paragraph(&mut self, cx: &Cx<'_>, p: usize) -> Result<(), DocxError> {
 		let tree = cx.tree;
 		let ppr = tree.child(p, "pPr");
 		let style = ppr.and_then(|ppr| tree.val(ppr, "pStyle"));
@@ -778,7 +794,7 @@ impl Writer {
 		let mut inline = Inline::default();
 		self.runs(cx, p, &mut inline, None);
 		if inline.is_blank() {
-			return;
+			return Ok(());
 		}
 		if let (None, Some((id, depth, level))) = (heading, level) {
 			let number = self.number(id, depth, level);
@@ -795,22 +811,23 @@ impl Writer {
 			let indent = " ".repeat(self.lists.iter().sum());
 			self.lists.push(marker.len() + 1);
 			let content = " ".repeat(self.lists.iter().sum());
-			self.start(Last::Item);
-			let _ = write!(self.out, "{indent}{marker} ");
-			render(&mut self.out, &inline, &format!("\\\n{content}"), true);
-			return;
+			self.start(Last::Item)?;
+			self.out.push_str(&indent)?;
+			self.out.push_str(&marker)?;
+			self.out.push(' ')?;
+			return render(&mut self.out, &inline, &format!("\\\n{content}"), true);
 		}
 		self.lists.clear();
-		self.start(Last::Block);
+		self.start(Last::Block)?;
 		if let Some(level) = heading {
-			let hashes = "#".repeat(usize::from(level.min(6)));
-			let _ = write!(self.out, "{hashes} ");
-			render(&mut self.out, &inline, " ", true);
+			self.out.push_str(&"######"[..usize::from(level.min(6))])?;
+			self.out.push(' ')?;
+			render(&mut self.out, &inline, " ", true)
 		} else if quote {
-			self.out.push_str("> ");
-			render(&mut self.out, &inline, "\\\n> ", true);
+			self.out.push_str("> ")?;
+			render(&mut self.out, &inline, "\\\n> ", true)
 		} else {
-			render(&mut self.out, &inline, "\\\n", true);
+			render(&mut self.out, &inline, "\\\n", true)
 		}
 	}
 
@@ -829,13 +846,14 @@ impl Writer {
 
 	/// Separates the block about to be written from the one before: a
 	/// line break between items of a list, a blank line otherwise.
-	fn start(&mut self, now: Last) {
+	fn start(&mut self, now: Last) -> Result<(), DocxError> {
 		match (self.last, now) {
 			(Last::None, _) => {},
-			(Last::Item, Last::Item) => self.out.push('\n'),
-			_ => self.out.push_str("\n\n"),
+			(Last::Item, Last::Item) => self.out.push('\n')?,
+			_ => self.out.push_str("\n\n")?,
 		}
 		self.last = now;
+		Ok(())
 	}
 
 	/// Reads the runs in `el` (a paragraph, a hyperlink, a field) into
@@ -1026,119 +1044,116 @@ impl Writer {
 		inline.pieces.push(Piece::Picture { src, alt: clean(alt) });
 	}
 
-	/// Writes table `tbl` as a Markdown table, its first row the header.
-	fn table(&mut self, cx: &Cx<'_>, tbl: usize) {
+	/// Validates the rectangular table before streaming any of its cells.
+	fn table(&mut self, cx: &Cx<'_>, tbl: usize) -> Result<(), DocxError> {
 		let tree = cx.tree;
-		let mut rows: Vec<Vec<String>> = Vec::new();
-		for tr in rows_of(tree, tbl) {
-			let mut row = Vec::new();
-			for tc in cells_of(tree, tr) {
+		let mut columns = 0;
+		for (i, tr) in table_children(tree, tbl, "tr").enumerate() {
+			if i == MAX_TABLE_ROWS {
+				return Err(DocxError::TableTooLarge);
+			}
+			let mut width = 0;
+			for tc in table_children(tree, tr, "tc") {
+				let span = cell_span(tree, tree.child(tc, "tcPr"));
+				if span > MAX_TABLE_COLS - width {
+					return Err(DocxError::TableTooLarge);
+				}
+				width += span;
+			}
+			columns = columns.max(width);
+		}
+		if columns == 0 {
+			return Ok(());
+		}
+		self.lists.clear();
+		self.start(Last::Block)?;
+		for (i, tr) in table_children(tree, tbl, "tr").enumerate() {
+			if i > 0 {
+				self.out.push('\n')?;
+			}
+			self.out.push('|')?;
+			let mut width = 0;
+			for tc in table_children(tree, tr, "tc") {
 				let tcpr = tree.child(tc, "tcPr");
-				let span = tcpr
-					.and_then(|p| tree.val(p, "gridSpan"))
-					.and_then(|v| v.parse::<usize>().ok())
-					.unwrap_or(1)
-					.clamp(1, 64);
-				// The cells a vertical merge continues stay empty: the text is
-				// in the first.
+				let span = cell_span(tree, tcpr);
+				// The cells a vertical merge continues stay empty.
 				let continued = tcpr
 					.and_then(|p| tree.child(p, "vMerge"))
 					.is_some_and(|m| tree.attr(m, "val").is_none_or(|v| v == "continue"));
-				let text = if continued {
-					String::new()
-				} else {
-					self.cell(cx, tc)
-				};
-				row.push(text);
-				row.extend(std::iter::repeat_n(String::new(), span - 1));
+				self.out.push(' ')?;
+				if !continued {
+					self.cell(cx, tc)?;
+				}
+				self.out.push_str(" |")?;
+				for _ in 1..span {
+					self.out.push_str("  |")?;
+				}
+				width += span;
 			}
-			rows.push(row);
-		}
-		let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-		if columns == 0 {
-			return;
-		}
-		self.lists.clear();
-		self.start(Last::Block);
-		for (i, row) in rows.iter().enumerate() {
-			if i > 0 {
-				self.out.push('\n');
-			}
-			self.out.push('|');
-			for column in 0..columns {
-				let text = row.get(column).map_or("", String::as_str);
-				let _ = write!(self.out, " {text} |");
+			for _ in width..columns {
+				self.out.push_str("  |")?;
 			}
 			if i == 0 {
-				self.out.push_str("\n|");
+				self.out.push_str("\n|")?;
 				for _ in 0..columns {
-					self.out.push_str(" --- |");
+					self.out.push_str(" --- |")?;
 				}
 			}
 		}
+		Ok(())
 	}
 
-	/// Cell `tc`'s content on one line: its paragraphs (nested tables'
-	/// too) joined with spaces.
-	fn cell(&mut self, cx: &Cx<'_>, tc: usize) -> String {
+	/// Writes a cell's paragraphs (including nested tables' text) on one line.
+	fn cell(&mut self, cx: &Cx<'_>, tc: usize) -> Result<(), DocxError> {
 		let tree = cx.tree;
-		let mut parts = Vec::new();
 		let mut stack = vec![tc];
-		let mut paragraphs = Vec::new();
-		// Paragraphs in document order, through nested tables and controls.
+		let mut first = true;
 		while let Some(el) = stack.pop() {
-			if tree.tag(el) == "p" {
-				paragraphs.push(el);
+			if tree.tag(el) != "p" {
+				stack.extend(tree.children(el).rev());
 				continue;
 			}
-			stack.extend(tree.children(el).rev());
-		}
-		for p in paragraphs {
 			let mut inline = Inline::default();
-			self.runs(cx, p, &mut inline, None);
+			self.runs(cx, el, &mut inline, None);
 			if inline.is_blank() {
 				continue;
 			}
-			let mut text = String::new();
-			render(&mut text, &inline, " ", false);
-			parts.push(text);
+			if !std::mem::replace(&mut first, false) {
+				self.out.push(' ')?;
+			}
+			render(&mut self.out, &inline, " ", false)?;
 		}
-		parts.join(" ")
+		Ok(())
 	}
 }
 
-/// Table `tbl`'s rows, through content controls.
-fn rows_of(tree: &Tree, tbl: usize) -> Vec<usize> {
-	let mut rows = Vec::new();
-	for kid in tree.children(tbl) {
-		match tree.tag(kid) {
-			"tr" => rows.push(kid),
-			"sdt" | "customXml" => {
-				if let Some(content) = tree.child(kid, "sdtContent").or(Some(kid)) {
-					rows.extend(tree.children(content).filter(|&r| tree.tag(r) == "tr"));
-				}
-			},
-			_ => {},
-		}
-	}
-	rows
+/// Iterates a table's rows or a row's cells, including those in controls.
+fn table_children<'a>(
+	tree: &'a Tree,
+	parent: usize,
+	tag: &'static str,
+) -> impl Iterator<Item = usize> + 'a {
+	tree.children(parent).flat_map(move |kid| {
+		let kind = tree.tag(kid);
+		let direct = (kind == tag).then_some(kid);
+		let wrapper =
+			matches!(kind, "sdt" | "customXml").then(|| tree.child(kid, "sdtContent").unwrap_or(kid));
+		direct
+			.into_iter()
+			.chain(wrapper.into_iter().flat_map(move |el| {
+				tree
+					.children(el)
+					.filter(move |&child| tree.tag(child) == tag)
+			}))
+	})
 }
 
-/// Row `tr`'s cells, through content controls.
-fn cells_of(tree: &Tree, tr: usize) -> Vec<usize> {
-	let mut cells = Vec::new();
-	for kid in tree.children(tr) {
-		match tree.tag(kid) {
-			"tc" => cells.push(kid),
-			"sdt" | "customXml" => {
-				if let Some(content) = tree.child(kid, "sdtContent").or(Some(kid)) {
-					cells.extend(tree.children(content).filter(|&c| tree.tag(c) == "tc"));
-				}
-			},
-			_ => {},
-		}
-	}
-	cells
+fn cell_span(tree: &Tree, props: Option<usize>) -> usize {
+	props
+		.and_then(|p| tree.val(p, "gridSpan"))
+		.and_then(|v| v.parse::<usize>().ok())
+		.unwrap_or(1)
+		.max(1)
 }
 
 /// The address a `HYPERLINK "…"` field instruction links to (a `\l`
@@ -1172,6 +1187,29 @@ fn clean(text: &str) -> String {
 
 // ------------------------------------------------------------------ markdown
 
+/// Shared byte budget for every part of the rendered Markdown.
+#[derive(Debug, Default)]
+struct Markdown {
+	text:  String,
+	limit: usize,
+}
+
+impl Markdown {
+	fn check(&self, additional: usize) -> Result<(), DocxError> {
+		(self.text.len() + additional <= self.limit).ok_or(DocxError::OutputTooLarge)
+	}
+
+	fn push_str(&mut self, text: &str) -> Result<(), DocxError> {
+		self.check(text.len())?;
+		self.text.push_str(text);
+		Ok(())
+	}
+
+	fn push(&mut self, ch: char) -> Result<(), DocxError> {
+		self.push_str(ch.encode_utf8(&mut [0; char::MAX_LEN_UTF8]))
+	}
+}
+
 /// Strikethrough, bold and italic in the order they open.
 const MARK_ORDER: [InlineMark; 3] = [InlineMark::Strike, InlineMark::Bold, InlineMark::Italic];
 
@@ -1191,47 +1229,51 @@ struct Marks {
 impl Marks {
 	/// Writes `text` in `fmt`: delimiters close and open only where the
 	/// formatting changes, and always hug the text (emphasis needs it).
-	fn text(&mut self, out: &mut String, text: &str, fmt: Fmt) {
+	fn text(&mut self, out: &mut Markdown, text: &str, fmt: Fmt) -> Result<(), DocxError> {
 		let inner = text.trim();
 		if inner.is_empty() {
 			self.pending |= !text.is_empty();
-			return;
+			return Ok(());
 		}
 		let needed: Vec<InlineMark> = [fmt.strike, fmt.bold, fmt.italic]
 			.into_iter()
 			.zip(MARK_ORDER)
 			.filter_map(|(on, mark)| on.then_some(mark))
 			.collect();
-		self.open.close_unneeded(out, &needed);
+		self.open.close_unneeded(&mut out.text, &needed);
 		if (self.pending || text.starts_with(char::is_whitespace)) && !self.line_start {
-			out.push(' ');
+			out.push(' ')?;
 		}
 		self.pending = false;
-		self.open.open_needed(out, &needed);
+		self.open.open_needed(&mut out.text, &needed);
 		// After a delimiter the text no longer starts the line.
-		let mut start = self.line_start && self.open.is_empty();
-		escape(out, inner, &mut start);
-		self.open.settle(out);
+		let start = self.line_start && self.open.is_empty();
+		escape(out, inner, start)?;
+		self.settle(out)?;
 		self.line_start = false;
 		self.pending = text.ends_with(char::is_whitespace);
+		Ok(())
 	}
 
 	/// Closes every open delimiter.
-	fn close(&mut self, out: &mut String) {
-		self.open.close_all(out);
+	fn close(&mut self, out: &mut Markdown) {
+		self.open.close_all(&mut out.text);
 	}
 
 	/// Settles closed emphasis delimiters against the text now in `out`.
-	fn settle(&mut self, out: &mut String) {
-		self.open.settle(out);
+	fn settle(&mut self, out: &mut Markdown) -> Result<(), DocxError> {
+		// InlineMarks can add a few delimiter bytes when switching to HTML.
+		self.open.settle(&mut out.text);
+		out.check(0)
 	}
 
 	/// Writes the whitespace waiting, unless the line is empty.
-	fn flush(&mut self, out: &mut String) {
+	fn flush(&mut self, out: &mut Markdown) -> Result<(), DocxError> {
 		if self.pending && !self.line_start {
-			out.push(' ');
+			out.push(' ')?;
 		}
 		self.pending = false;
+		Ok(())
 	}
 }
 
@@ -1239,121 +1281,144 @@ impl Marks {
 /// (`"\\\n"` with the block's continuation prefix, or a space where no
 /// break fits). `block`: it starts a block's line, where text that would
 /// open another block is escaped (not in a table cell).
-fn render(out: &mut String, inline: &Inline, brk: &str, block: bool) {
+fn render(out: &mut Markdown, inline: &Inline, brk: &str, block: bool) -> Result<(), DocxError> {
 	let mut marks =
 		Marks { open: InlineMarks::default(), pending: false, line_start: block };
 	let mut link: Option<usize> = None;
-	for piece in trim(&inline.pieces) {
-		let next = match &piece {
+	let pieces = trim(&inline.pieces);
+	for (i, piece) in pieces.iter().enumerate() {
+		let next = match piece {
 			Piece::Text { link, .. } => *link,
 			Piece::Break | Piece::Picture { .. } => None,
 		};
 		if next != link {
 			marks.close(out);
 			if let Some(index) = link {
-				let _ = write!(out, "]({})", destination(&inline.links[index]));
+				destination(out, &inline.links[index])?;
 			}
-			marks.flush(out);
+			marks.flush(out)?;
 			if next.is_some() {
-				out.push('[');
+				out.push('[')?;
 				marks.line_start = false;
 			}
-			marks.settle(out);
+			marks.settle(out)?;
 			link = next;
 		}
 		match piece {
-			Piece::Text { text, fmt, .. } => marks.text(out, &text, fmt),
+			Piece::Text { text, fmt, .. } => {
+				let mut text = text.as_str();
+				if i == 0 {
+					text = text.trim_start();
+				}
+				if i + 1 == pieces.len() {
+					text = text.trim_end();
+				}
+				marks.text(out, text, *fmt)?;
+			},
 			Piece::Break => {
 				marks.close(out);
-				out.push_str(brk);
-				marks.settle(out);
+				out.push_str(brk)?;
+				marks.settle(out)?;
 				marks.pending = false;
 				marks.line_start = true;
 			},
 			Piece::Picture { src, alt } => {
 				marks.close(out);
-				marks.flush(out);
-				out.push_str("![");
-				escape(out, &alt, &mut false);
-				let _ = write!(out, "](<{src}>)");
-				marks.settle(out);
+				marks.flush(out)?;
+				out.push_str("![")?;
+				escape(out, alt, false)?;
+				out.push_str("](<")?;
+				out.push_str(src)?;
+				out.push_str(">)")?;
+				marks.settle(out)?;
 				marks.line_start = false;
 			},
 		}
 	}
 	marks.close(out);
 	if let Some(index) = link {
-		let _ = write!(out, "]({})", destination(&inline.links[index]));
+		destination(out, &inline.links[index])?;
 	}
-	marks.settle(out);
+	marks.settle(out)
 }
 
-/// `pieces` without the breaks and whitespace at their start and end.
-fn trim(pieces: &[Piece]) -> Vec<Piece> {
-	let mut pieces = pieces.to_vec();
-	let blank = |piece: &Piece| match piece {
-		Piece::Break => true,
-		Piece::Text { text, .. } => text.trim().is_empty(),
-		Piece::Picture { .. } => false,
+/// `pieces` without leading or trailing blank pieces.
+fn trim(pieces: &[Piece]) -> &[Piece] {
+	let visible = |piece: &Piece| match piece {
+		Piece::Break => false,
+		Piece::Text { text, .. } => !text.trim().is_empty(),
+		Piece::Picture { .. } => true,
 	};
-	while pieces.last().is_some_and(blank) {
-		pieces.pop();
-	}
-	let lead = pieces.iter().take_while(|piece| blank(piece)).count();
-	pieces.drain(..lead);
-	if let Some(Piece::Text { text, .. }) = pieces.first_mut() {
-		*text = text.trim_start().to_owned();
-	}
-	if let Some(Piece::Text { text, .. }) = pieces.last_mut() {
-		*text = text.trim_end().to_owned();
-	}
-	pieces
+	let (Some(first), Some(last)) =
+		(pieces.iter().position(visible), pieces.iter().rposition(visible))
+	else {
+		return &[];
+	};
+	&pieces[first..=last]
 }
 
 /// Writes `text` to `out` with every character that could read as Markdown
 /// escaped; at a line's start (`line_start`) also those that would open a
 /// block there (`#`, `-`, `+`, `=`, a number's `.` or `)`).
-fn escape(out: &mut String, text: &str, line_start: &mut bool) {
-	let mut number_end = None;
-	for (at, ch) in text.char_indices() {
-		if std::mem::take(line_start) {
-			match ch {
-				'#' | '-' | '+' | '=' => out.push('\\'),
-				'0'..='9' => {
-					let digits = text[at..]
-						.find(|c: char| !c.is_ascii_digit())
-						.map_or(text.len(), |n| at + n);
-					if matches!(text[digits..].chars().next(), Some('.' | ')')) {
-						number_end = Some(digits);
-					}
-				},
-				_ => {},
-			}
+fn escape(out: &mut Markdown, text: &str, line_start: bool) -> Result<(), DocxError> {
+	out.check(text.len())?;
+	let block_marker = if line_start {
+		match text.as_bytes().first() {
+			Some(b'#' | b'-' | b'+' | b'=') => Some(0),
+			Some(b'0'..=b'9') => text
+				.bytes()
+				.position(|byte| !byte.is_ascii_digit())
+				.filter(|&i| matches!(text.as_bytes()[i], b'.' | b')')),
+			_ => None,
 		}
-		if number_end == Some(at)
+	} else {
+		None
+	};
+	let mut start = 0;
+	for (at, byte) in text.bytes().enumerate() {
+		if block_marker == Some(at)
 			|| matches!(
-				ch,
-				'\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '$' | '&' | '!'
+				byte,
+				b'\\'
+					| b'`'
+					| b'*'
+					| b'_'
+					| b'['
+					| b']'
+					| b'<'
+					| b'>'
+					| b'|'
+					| b'~'
+					| b'$'
+					| b'&'
+					| b'!'
 			) {
-			out.push('\\');
+			out.push_str(&text[start..at])?;
+			out.push('\\')?;
+			start = at;
 		}
-		out.push(ch);
 	}
+	out.push_str(&text[start..])
 }
 
-/// A link destination, with what cannot stand in one percent-encoded.
-fn destination(url: &str) -> String {
-	let mut out = String::with_capacity(url.len());
-	for ch in url.chars() {
-		match ch {
-			' ' => out.push_str("%20"),
-			'<' => out.push_str("%3C"),
-			'>' => out.push_str("%3E"),
-			'(' => out.push_str("%28"),
-			')' => out.push_str("%29"),
-			ch if ch.is_control() => {},
-			ch => out.push(ch),
-		}
+/// Writes a closing link destination, percent-encoding its delimiters.
+fn destination(out: &mut Markdown, url: &str) -> Result<(), DocxError> {
+	out.push_str("](")?;
+	let mut start = 0;
+	for (i, ch) in url.char_indices() {
+		let escaped = match ch {
+			' ' => "%20",
+			'<' => "%3C",
+			'>' => "%3E",
+			'(' => "%28",
+			')' => "%29",
+			ch if ch.is_control() => "",
+			_ => continue,
+		};
+		out.push_str(&url[start..i])?;
+		out.push_str(escaped)?;
+		start = i + ch.len_utf8();
 	}
-	out
+	out.push_str(&url[start..])?;
+	out.push(')')
 }

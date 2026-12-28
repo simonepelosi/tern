@@ -117,17 +117,22 @@
 	}
 
 	/* ---------- state (deck.rs Mark): --st is the color of an icon's pane's
-   state, the most pressing one: its program working --accent, pulsing
-   (below), and any other running command --accent, still (deck.rs
-   Card::still: nothing about it changes while it runs, so nothing draws);
-   waiting on you --warn; a failure
+   state, the most pressing one: its program working --live, pulsing
+   (below), and any other running command --live, still (deck.rs
+   Card::still: nothing about it changes while it runs, so nothing draws).
+   Not --accent, which a theme may set next to its --bad; --live keeps clear
+   of both (themes.rs live). Waiting on you --warn; a failure
    --bad, its program's while it says so (the focused pane's too), a
-   command's until seen; the bell, out of sight, --accent. A finish marks
-   no tab (deck.rs Card::mark): the inbox keeps it.
+   command's until seen; a finish --ok, until seen (deck.rs Card::mark);
+   the bell, out of sight, --accent. A surface whose appearance is not the
+   theme's (the dock's ink, float's glass) sets --st-live and --st-ok to the
+   hues' inks, which follow its own color-scheme.
    A text-only tab's monochrome face takes it as its ink (layouts.css); a
    full-color tile wears it as a pip on its lower right corner. */
 	:is(.tn-dk-c, .tn-face) {
-		&[data-st='working'],
+		&[data-st='working'] {
+			--st: var(--st-live, var(--live));
+		}
 		&[data-st='bell'] {
 			--st: var(--accent);
 		}
@@ -137,6 +142,13 @@
 		&[data-st='failed'] {
 			--st: var(--bad);
 		}
+		&[data-st='done'] {
+			--st: var(--st-ok, var(--ok));
+		}
+	}
+	html.lay-float #tabbar .tn-face {
+		--st-live: var(--live-ink);
+		--st-ok: var(--ok-ink);
 	}
 	/* working: a face pulses, a tile's gloss sweeps across it (its pip
    breathing), on the beat of the title's shimmer (tabs.css tnTabShimmer:
@@ -234,9 +246,11 @@
 
 	/* the state's shape, not only its color (tab lists, the switcher), in the
    fleet's grammar (omp-fleet.css): waiting on you a diamond, a failure a
-   triangle, a bell a ring, a running command the plain dot; each also has
-   its words (tooltip, rail's second line). The diamond and the triangle are
-   half the pip's size: they ask for a look, not a shout */
+   triangle, a finish a check, a bell a ring, a running command the plain
+   dot; each also has its words (tooltip, rail's second line). The diamond
+   and the triangle are half the pip's size: they ask for a look, not a
+   shout. The check is larger than the dot, or its stroke would be a
+   hairline */
 	.tn-dk-c {
 		&[data-st='waiting']::after {
 			right: 0;
@@ -257,6 +271,15 @@
 			border-style: solid;
 			border-color: transparent transparent var(--st);
 			border-width: 0 2px 3.5px;
+		}
+		&[data-st='done']::after {
+			right: -14%;
+			bottom: -14%;
+			width: 52%;
+			height: 52%;
+			border-radius: 0;
+			box-shadow: none;
+			clip-path: polygon(0 54%, 19% 35%, 37% 53%, 81% 9%, 100% 28%, 37% 91%);
 		}
 		&[data-st='bell']::after {
 			background: transparent;
@@ -304,6 +327,11 @@
 			border-color: transparent transparent var(--st);
 			border-width: 0 2px 3.5px;
 		}
+		&[data-st='done']::after {
+			border-radius: 0;
+			box-shadow: none;
+			clip-path: polygon(0 54%, 19% 35%, 37% 53%, 81% 9%, 100% 28%, 37% 91%);
+		}
 		&[data-st='bell']::after {
 			background: var(--tn-bg-2, var(--bg-2));
 			box-shadow: inset 0 0 0 1.5px var(--st);
@@ -330,6 +358,9 @@
 		font: 500 11px/16px var(--sans);
 		color: var(--sh);
 		white-space: nowrap;
+		&[data-st='working'] {
+			--sh: var(--live-ink);
+		}
 		&[data-st='waiting'] {
 			--sh: var(--warn);
 		}

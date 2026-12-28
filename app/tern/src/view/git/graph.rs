@@ -816,6 +816,7 @@ fn history_view(
 	let mut scroller = NodeId::default();
 	let mut rows = NodeId::default();
 	let mut foot = NodeId::default();
+	let mut bar_host = NodeId::default();
 	ui!(patch ui, root =>
 		<div class="kg" class:searching={search.is_some()}>
 			<button class="kg-find"
@@ -850,6 +851,7 @@ fn history_view(
 				<div ref={&mut rows} class="kg-rows"/>
 				<div ref={&mut foot} class="kg-foot"/>
 			</div>
+			<div ref={&mut bar_host} class="kit-bar-host"/>
 		</div>
 	);
 	if opening && let Some(s) = search {
@@ -861,6 +863,7 @@ fn history_view(
 	if !mount {
 		return handle;
 	}
+	let _ = stencil_kit::Scrollbar::attach(ui, bar_host, scroller).observe_content(ui, rows);
 
 	let mut track = NodeId::default();
 	let mut g_refs = NodeId::default();

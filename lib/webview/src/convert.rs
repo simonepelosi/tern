@@ -44,6 +44,7 @@ pub fn web_event(event: platform::WebViewEvent) -> WebIn {
 		E::Scrolled { y, down } => WebEvent::Scrolled { y, down },
 		E::Painted => WebEvent::Painted,
 		E::Snapshot(still) => return WebIn::Still(still),
+		E::SnapshotFailed => WebEvent::SnapshotFailed,
 		E::Frame(frame) => return WebIn::Frame(frame),
 		E::Answer { call, result } => return WebIn::Report(WebReport::Answer { call, result }),
 		E::Page(event) => return WebIn::Report(WebReport::Page(event)),

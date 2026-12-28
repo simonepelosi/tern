@@ -288,7 +288,7 @@ const fn blocked(app: &Tern) -> bool {
 		|| super::super::menus::is_open(app)
 		|| !super::has_bar(app)
 		|| app.session.settings.widgets.is_empty()
-		|| app.session.settings.widgets_hidden
+		|| app.session.window_chrome().widgets_hidden
 }
 
 /// What the pointer is over.

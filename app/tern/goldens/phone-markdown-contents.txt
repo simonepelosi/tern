@@ -1,0 +1,15 @@
+# The Contents list stays above the document at phone width.
+size 390 844 3
+phone on
+ready
+file open guide-outline.md tab
+file wait
+touch down 1 270 812
+touch up 1 270 812
+expect-node .ed-contents-row:nth-child(2)
+expect-node ".ed.touch:not(.editing) .ed-contents-toggle[aria-expanded='true']"
+shot markdown-contents-compact
+touch down 1 140 148
+touch up 1 140 148
+expect-node .ed-contents-row.cur:nth-child(2)
+expect-node ".ed.touch:not(.editing) .ed-contents-toggle[aria-expanded='true']"

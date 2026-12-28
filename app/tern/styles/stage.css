@@ -151,9 +151,8 @@
 	}
 	/* A page covers the inline dock; a stand-in keeps the previous dock mounted but hidden. */
 	.tn-pane:has(
-		:is(.tv:not(.covered) > .tv-dock, .tv.covered > .tv-cover)
-			> .sf-dock:not(.sf-folded, .sf-hidden)
-			.sf-place:not(.sf-cut)
+		.tv:not(.covered) > .tv-dock > .sf-dock:not(.sf-folded, .sf-hidden) .sf-place:not(.sf-cut),
+		.tv.covered > .tv-cover > .sf-dock:not(.sf-folded, .sf-hidden) .sf-place:not(.sf-cut)
 	) {
 		> .tn-head .tn-cwd {
 			display: none;
@@ -619,8 +618,8 @@
 	}
 	/* an agent at work on Carly's prompt (session.rs `Pane::carly_working`: she prompted the turn through cx.agents and
    it reports progress; the user's own turns stay plain): light running round the body's edge, --accent
-   turning into --live and back the warm way round the hue circle (oklch, increasing from the accent: through violet
-   and pink from a blue or teal accent, never through green), as a crisp 1.5px ring over a wider blurred band that
+   turning into --live and back round the hue circle on the arc clear of green (--tn-glow-mid, themes.css), as a
+   crisp 1.5px ring over a wider blurred band that
    the body's rounded box clips, so the bloom only spills inward. The phase turns and holds
    while the agent rests, so it comes back where it stopped; it fades in over .45s and out over .3s, and stands
    still in an inactive window. */

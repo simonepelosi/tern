@@ -20,5 +20,8 @@ stencil-svg-gfx.workspace = true
 stencil-text.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+stencil-checkout.workspace = true
+
 [lints]
 workspace = true

@@ -22,7 +22,7 @@ from every loaded plugin.
 
 ## Commands
 
-Tern has 180 built-in commands. The id is what `tern.override`, `cx:command`, `tern.bind` and `settings.json` `keybinds` take; the label is the palette row. Ids with a `:` are one command per value (`layout:rail`, `layout:float`, …); each value is its own id, and the bare prefix (`layout`) is not a command.
+The id of a built-in command is what `tern.override`, `cx:command`, `tern.bind` and `settings.json` `keybinds` take; the label is the palette row. Ids with a `:` are one command per value (`layout:rail`, `layout:float`, …); each value is its own id, and the bare prefix (`layout`) is not a command.
 
 ```lua
 tern.override("split_right", function(cx)
@@ -66,6 +66,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `show_previous_tab` | Show previous tab | ⌃⇧Tab | Ctrl+Shift+Tab | |
 | `tidy_tab_title` | Tidy tab title | | | Rename tab… offers the same name under its field |
 | `copy_pane_id` | Copy pane ID | | | The focused pane's id in its daemon (`$TERN_PANE`), for `tern capture`, `tern process` and `tern wait` on its host, a remote one included |
+| `copy_working_directory` | Copy working directory | | | Copies the focused pane's full path on its host. Also available in the shell pane menu and by clicking the directory in the current Native prompt |
 | `copy_session_link` | Copy link to chat | ⌥⇧⌘C | Ctrl+Alt+Shift+C | The focused omp chat's (from the palette, the tab's omp chat); the `tern://omp` link brings Tern forward on it, or resumes its session once its block closed |
 | `focus_tabs` | Focus tab list | | | |
 | `peek` | Peek at tabs | ⌃⌥↓ | Ctrl+Alt+↓ | |
@@ -165,7 +166,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `clear` | Clear screen and scrollback | ⇧⌘K | Ctrl+Shift+K | |
 | `record_pane` | Record pane | | | Records the focused terminal's output (its pane menu too; signed in to Stencil); on a recorded pane it reads Stop recording, which uploads the clip to live.omp.sh and copies its link |
 | `restart` | Restart shell | | | |
-| `hibernate_pane` | Hibernate pane | | | Stops the focused pane's process to free memory, keeping its scrollback; it resumes when woken. Needs Settings › Agents › Hibernate idle panes (experimental, off by default) |
+| `hibernate_pane` | Hibernate pane | | | Stops the focused pane's process to free memory, keeping its scrollback; it resumes when woken. Needs Settings › Agents › Hibernate idle panes (on by default) |
 | `wake_pane` | Wake pane | | | Resumes a hibernated pane |
 | `toggle_keep_awake` | Keep pane awake | | | Toggles whether the focused pane is exempt from automatic hibernation |
 | `goto_directory` | Go to directory… | ⇧⌘G | Ctrl+Shift+G | |

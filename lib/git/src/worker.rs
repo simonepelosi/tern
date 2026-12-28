@@ -14,7 +14,7 @@
 
 #[cfg(all(desktop, test))]
 pub(crate) use runner::WATCHED_WORKTREES;
-#[cfg(desktop)]
+#[cfg(native)]
 pub use runner::Worker;
 
 use crate::{
@@ -26,7 +26,7 @@ use crate::{
 	ops::{Op, Outcome},
 };
 
-#[cfg(desktop)]
+#[cfg(native)]
 mod runner;
 
 /// Commits a snapshot reads until the UI pages for more.

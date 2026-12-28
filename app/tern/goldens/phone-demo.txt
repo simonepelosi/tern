@@ -1,0 +1,17 @@
+# The demo computer, for a phone with no computer of its own: Try a demo under the welcome's other ways in, then its shell, whose files, tabs and sessions are kept by the real session daemon inside the app.
+size 390 844 3
+phone
+phone no-host
+home-indicator 34
+ready
+shot phone-demo-hello
+phone demo
+click .tr-skip
+wait 400
+shot phone-demo
+type "cd hello-tern"
+key Enter
+type "ls"
+key Enter
+wait 400
+shot phone-demo-ls

@@ -2416,7 +2416,7 @@ fn installed(ran: &Ran, emit: &mut dyn FnMut(SetupEvent)) -> String {
 fn download(build: &Build, to: &Path, shared: &Shared) -> Result<(), Halt> {
 	let _span = tracing::debug_span!("remote_setup_download").entered();
 	let fail = |error: String| Halt::failed(SetupStep::Install, error);
-	let mut response = account::http_agent(None)
+	let mut response = account::build_http_agent(&build.url, None)
 		.get(&build.url)
 		.call()
 		.map_err(|e| {

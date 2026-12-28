@@ -8,27 +8,66 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Space {
 	/// Stable id.
-	pub id:               u64,
+	pub id:                u64,
 	/// What the user calls it ("drifting cedar").
-	pub name:             String,
+	pub name:              String,
+	/// The tab created with this session, while the two go by one name: this
+	/// session's, whatever the tab has stored.
+	pub(crate) shared_tab: Option<u64>,
 	/// Its own random key (128 bits, hex), made when it is created and kept
 	/// in the published structure: what names its browser blocks' website
 	/// data store ([`webdata`]), so the store outlives restarts and renames
 	/// and no later session shares it.
-	pub key:              String,
+	pub key:               String,
 	/// Locked by the user against closing (`view::guard`).
-	pub locked:           bool,
+	pub locked:            bool,
 	/// Tabs and blocks protected when locked. Later additions are temporary
 	/// until the next lock; IDs share the host's allocator.
-	pub(crate) protected: Vec<u64>,
+	pub(crate) protected:  Vec<u64>,
 	/// Folded in the vertical tab list: its group shows only its head.
-	pub folded:           bool,
+	pub folded:            bool,
 	/// The session's note (`note:<id>`, [`Session::session_note`]): the
 	/// structure names it, so it outlives every block showing it.
-	pub note:             Option<String>,
+	pub note:              Option<String>,
 	/// Its parked panes (the deck): out of every tab, their programs still
 	/// running ([`park`]).
-	pub park:             Park,
+	pub park:              Park,
+}
+
+/// Renames a session independently, keeping the title on its linked tab.
+pub fn override_space_name<'a>(
+	name: &mut String,
+	shared_tab: &mut Option<u64>,
+	next: &str,
+	tab_name: impl FnOnce(u64) -> Option<&'a mut Option<String>>,
+) {
+	if let Some(title) = shared_tab.take().and_then(tab_name) {
+		*title = Some(std::mem::replace(name, next.to_owned()));
+	} else {
+		next.clone_into(name);
+	}
+}
+
+/// Renames the session along with its linked tab `tab` when that is its only
+/// one; otherwise (or with the name cleared) the two part. The caller gives
+/// the tab the name either way: a tab keeps it when it leaves the session.
+pub fn rename_shared_tab(
+	name: &mut String,
+	shared_tab: &mut Option<u64>,
+	tab: u64,
+	next: Option<&str>,
+	is_alone: impl FnOnce() -> bool,
+) {
+	if *shared_tab != Some(tab) {
+		return;
+	}
+	if let Some(next) = next
+		&& is_alone()
+	{
+		next.clone_into(name);
+	} else {
+		*shared_tab = None;
+	}
 }
 
 /// A tab: panes in a split tree.

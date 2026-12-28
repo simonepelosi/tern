@@ -6,6 +6,8 @@
 //! ([`receive`], on a thread of its own). The app answers with the buffers
 //! it no longer shows ([`released`]) and its display's refreshes
 //! ([`tick`]), and closes the service once its host is gone ([`close`]).
+//! It also sends its own service a [`fence`], to learn that everything the
+//! host sent before was received.
 //!
 //! Messages are plain `mach_msg` messages: `msgh_id` is the kind, and the
 //! payload is native-endian 32-bit words right after the header, or after
@@ -39,6 +41,8 @@ const BYE: u32 = 5;
 const RELEASED: u32 = 16;
 /// `tick`: the app's display refreshed.
 const TICK: u32 = 17;
+/// The app's message to its own service ([`fence`]): no kind of the host's.
+const FENCE: u32 = 64;
 
 /// The channel's version, which `hello` carries.
 pub const VERSION: u32 = 1;
@@ -55,6 +59,9 @@ const COMPLEX: u32 = 0x8000_0000;
 /// `MACH_MSG_TYPE_COPY_SEND`: the header's remote port is a send right the
 /// sender keeps.
 const COPY_SEND: u32 = 19;
+/// `MACH_MSG_TYPE_MAKE_SEND`: the header's remote port is a receive right of
+/// the sender's, which the kernel makes the message's send right from.
+const MAKE_SEND: u32 = 20;
 /// `MACH_MSG_TYPE_PORT_SEND`: a received descriptor carries a send right
 /// (its type, `MACH_MSG_PORT_DESCRIPTOR`, is 0).
 const PORT_SEND: u32 = 17;
@@ -160,6 +167,14 @@ pub enum Event {
 		/// The block.
 		block: u32,
 	},
+	/// The app's own [`fence`]: whatever the host sent before it was sent
+	/// was received.
+	Fence {
+		/// The block.
+		block: u32,
+		/// Which of the block's stops it was sent for.
+		stop:  u32,
+	},
 }
 
 /// The event a received message stands for: `words` starts with its header.
@@ -186,6 +201,7 @@ pub fn decode(words: &[u32]) -> Option<Event> {
 		(FRAME, None, &[block, buffer, ..]) => Event::Frame { block, buffer },
 		(GONE, None, &[block, buffer, ..]) => Event::Gone { block, buffer },
 		(BYE, None, &[block, ..]) => Event::Bye { block },
+		(FENCE, None, &[block, stop, ..]) => Event::Fence { block, stop },
 		_ => return None,
 	})
 }
@@ -201,6 +217,12 @@ const fn header(port: Port, id: u32, words: usize) -> [u32; HEADER] {
 const fn released_message(port: Port, block: u32, buffer: u32) -> [u32; HEADER + 2] {
 	let [bits, size, remote, local, voucher, id] = header(port, RELEASED, HEADER + 2);
 	[bits, size, remote, local, voucher, id, block, buffer]
+}
+
+/// A [`fence`] for `port`, a receive right.
+const fn fence_message(port: Port, block: u32, stop: u32) -> [u32; HEADER + 2] {
+	let [_, size, remote, local, voucher, id] = header(port, FENCE, HEADER + 2);
+	[MAKE_SEND, size, remote, local, voucher, id, block, stop]
 }
 
 /// A `tick` message for `port`.
@@ -339,6 +361,14 @@ pub fn released(block: u32, buffer: u32) -> bool {
 	port != 0 && send(&mut released_message(port, block, buffer), PATIENCE)
 }
 
+/// Queues [`Event::Fence`] for stop `stop` of block `block` at service
+/// `port` ([`check_in`]'s receive right, not closed yet). A port's messages
+/// are received in the order they were queued, so [`receive`] hands it on
+/// after everything the host sent before. Whether it was queued.
+pub fn fence(port: Port, block: u32, stop: u32) -> bool {
+	send(&mut fence_message(port, block, stop), PATIENCE)
+}
+
 /// Tells the host the app's display refreshed; from any thread. A host too
 /// busy to take it misses that refresh.
 pub fn tick() {
@@ -437,6 +467,27 @@ mod tests {
 		ended
 			.recv_timeout(std::time::Duration::from_secs(5))
 			.expect("the receiver returned");
+	}
+
+	#[test]
+	fn a_fence_is_received_after_what_the_service_already_held() {
+		let port = check_in(&format!("so.stencil.test.webfence.{}", std::process::id()))
+			.expect("the service checks in");
+		let mut bye = [MAKE_SEND, 28, port, 0, 0, BYE, 3];
+		assert!(send(&mut bye, 0));
+		assert!(fence(port, 3, 7));
+		let (heard, events) = flume::unbounded();
+		stencil_thread::Builder::new("test-web-fence", stencil_thread::Qos::Utility)
+			.spawn(move || {
+				receive(port, |event| {
+					let _ = heard.send(event);
+				});
+			})
+			.expect("the thread starts");
+		let next = || events.recv_timeout(std::time::Duration::from_secs(5));
+		assert_eq!(next(), Ok(Event::Bye { block: 3 }));
+		assert_eq!(next(), Ok(Event::Fence { block: 3, stop: 7 }));
+		close(port);
 	}
 
 	#[test]

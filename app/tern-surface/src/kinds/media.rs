@@ -6,35 +6,36 @@
 //!   inline. A formula that does not typeset shows its source, titled with the
 //!   error. DOM: `div.sf-math[.display] > div.md > …`.
 //! - `image`: the blob `blob` (the sha256 of a `b` verb's bytes) decoded
-//!   natively (PNG, JPEG, GIF, WebP; at most [`MAX_SIDE`] px a side), uploaded
-//!   premultiplied and painted into a frame with the image's aspect ratio:
-//!   `w`/`h` (source px) give the natural size and ratio (else the decoded
-//!   size), the frame fills the width but never grows past it, and `max` bounds
-//!   it (its width through the common props, its height here). Raster pixels
-//!   are placed in the frame by its `object-fit` (`contain` unless a sheet says
-//!   otherwise) and sampled by `image-rendering`. Animated GIF, APNG and WebP
-//!   blobs upload every frame (see `anim`) and play on the document clock. SVG
-//!   frames use the same intrinsic sizing as rasters; their figure tokens
-//!   (`var(--fg)` …) draw in the palette the image holds (`--fig-*`,
-//!   `content.css`), as figures do; a transparent one drawn for the other
-//!   appearance stands on the ground it was drawn for ([`plate`]). `alt` names
-//!   it. Children are drawn over the picture in `div.sf-img-over` (the slot). A
-//!   blob that is missing (not sent, or evicted) or does not decode shows a
-//!   calm placeholder card instead: `div.sf-image.missing > div.sf-img-card >
-//!   (image icon + alt)`. DOM when shown: `div.sf-image > img.sf-img-frame +
-//!   div.sf-img-over`. The upload is shared by blob id within the view;
-//!   [`unmount`] returns it to a bounded idle cache so scrolling an image away
-//!   and back does not decode it again. Raster misses decode on a bounded
-//!   native worker pool, showing a loading card until a weak-view callback
-//!   installs the pixels. wasm defers decoding to the view's next timer turn. A
-//!   blob arriving after its image drew (a program may send the frame first)
-//!   shows on the next sync ([`arrived`]). `builtin` names an image Tern ships
-//!   ([`BUILTIN_IMAGES`]), drawn instead of any blob. A click on a drawn blob
-//!   image (`.sf-zoom`, a zoom-in cursor) zooms it (the `zoom` action:
-//!   [`crate::Output::Zoom`]) unless the node has a click action of its own; an
-//!   `annotate` one ([`crate::Output::Annotate`]) marks it `.sf-annotate` and
-//!   lays a pen over the picture (`div.sf-img-edit`, after the slot) that shows
-//!   on hover.
+//!   natively (PNG, JPEG, GIF, WebP; a still past [`MAX_SIDE`] px a side
+//!   shrinks to it as it decodes, [`Format::shrink`]), uploaded premultiplied
+//!   and painted into a frame with the image's aspect ratio: `w`/`h` (source
+//!   px) give the natural size and ratio (else the decoded size), the frame
+//!   fills the width but never grows past it, and `max` bounds it (its width
+//!   through the common props, its height here). Raster pixels are placed in
+//!   the frame by its `object-fit` (`contain` unless a sheet says otherwise)
+//!   and sampled by `image-rendering`. Animated GIF, APNG and WebP blobs upload
+//!   every frame (see `anim`) and play on the document clock. SVG frames use
+//!   the same intrinsic sizing as rasters; their figure tokens (`var(--fg)` …)
+//!   draw in the palette the image holds (`--fig-*`, `content.css`), as figures
+//!   do; a transparent one drawn for the other appearance stands on the ground
+//!   it was drawn for ([`plate`]). `alt` names it. Children are drawn over the
+//!   picture in `div.sf-img-over` (the slot). A blob that is missing (not sent,
+//!   or evicted) or does not decode shows a calm placeholder card instead:
+//!   `div.sf-image.missing > div.sf-img-card > (image icon + alt)`. DOM when
+//!   shown: `div.sf-image > img.sf-img-frame + div.sf-img-over`. The upload is
+//!   shared by blob id within the view (a thumbnail's crop, [`thumb`], apart
+//!   from the whole picture); [`unmount`] returns it to a bounded idle cache so
+//!   scrolling an image away and back does not decode it again. Raster misses
+//!   decode on a bounded native worker pool, showing a loading card until a
+//!   weak-view callback installs the pixels. wasm defers decoding to the view's
+//!   next timer turn. A blob arriving after its image drew (a program may send
+//!   the frame first) shows on the next sync ([`arrived`]). `builtin` names an
+//!   image Tern ships ([`BUILTIN_IMAGES`]), drawn instead of any blob. A click
+//!   on a drawn blob image (`.sf-zoom`, a zoom-in cursor) zooms it (the `zoom`
+//!   action: [`crate::Output::Zoom`]) unless the node has a click action of its
+//!   own; an `annotate` one ([`crate::Output::Annotate`]) marks it
+//!   `.sf-annotate` and lays a pen over the picture (`div.sf-img-edit`, after
+//!   the slot) that shows on hover.
 
 use std::{
 	cell::{Cell, RefCell},
@@ -50,7 +51,7 @@ use stencil_diagram_view::figure::{self, Palette, PaletteVars};
 use stencil_filetype::FileType;
 use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;
-use stencil_image::{Format, Limits};
+use stencil_image::{Crop, Format, Limits};
 use stencil_markdown::Options;
 use stencil_markdown_view::MarkdownHandle;
 use stencil_math::Size;
@@ -80,7 +81,7 @@ use decode_job::Job;
 use plate::Plates;
 pub(crate) use thumb::{thumb, thumb_release};
 
-/// The longest image side decoded, in px.
+/// The longest side images decode to, in px.
 pub const MAX_SIDE: u32 = 4096;
 
 /// Most decoded bytes of one animation's frames; a larger animation (or one
@@ -316,8 +317,8 @@ struct Upload {
 struct Decoded {
 	width:   u32,
 	height:  u32,
-	/// The source's size, px: the picture's natural size, which a decode
-	/// fitted to a smaller side ([`decode`]) keeps.
+	/// The picture's natural size, px: the source's, which a decode fitted to
+	/// a smaller side ([`decode`]) keeps, or a thumbnail's own.
 	natural: (u32, u32),
 	/// Each frame's pixels and delay in ms (one frame for a still).
 	frames:  Vec<(Vec<u8>, u32)>,
@@ -351,6 +352,33 @@ impl UploadBatch {
 			ui.set_state(root, Self { refresh, bytes });
 		}
 		true
+	}
+}
+
+/// What a raster blob decodes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Cut {
+	/// All of it, for an `image` node.
+	Whole,
+	/// The small middle part a thumbnail shows ([`thumb::crop`]).
+	Thumb,
+}
+
+/// One decode of a blob in the [`ImageCache`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RasterKey {
+	/// The blob id.
+	blob: String,
+	cut:  Cut,
+}
+
+impl RasterKey {
+	fn whole(blob: &str) -> Self {
+		Self { blob: blob.to_owned(), cut: Cut::Whole }
+	}
+
+	fn thumb(blob: &str) -> Self {
+		Self { blob: blob.to_owned(), cut: Cut::Thumb }
 	}
 }
 
@@ -395,11 +423,11 @@ type Completed = (Result<Upload, Missing>, Vec<String>);
 /// idle queue. Keys cannot cross UI documents. Blob ids are content hashes;
 /// callers still check the blob store before reusing a cached upload.
 pub(crate) struct ImageCache {
-	entries:  HashMap<String, CachedImage>,
-	/// Unused entries by id, least recently released first, weighted by their
+	entries:  HashMap<RasterKey, CachedImage>,
+	/// Unused entries by key, least recently released first, weighted by their
 	/// resident bytes. Unbudgeted: [`ImageCache::trim`] evicts so the GPU
 	/// frames of what goes are released too.
-	idle:     Lru<String, ()>,
+	idle:     Lru<RasterKey, ()>,
 	/// Skip the active-entry eviction walk once every decoder has finished.
 	decoding: usize,
 	/// Mounted thumbnails by key ([`thumb`]).
@@ -451,7 +479,7 @@ impl ImageCache {
 
 	/// Acquires a mounted reference. A miss only queues shared bytes; no
 	/// raster decoding or upload happens on the native UI thread.
-	fn acquire(&mut self, id: &str, node: &str, bytes: Arc<[u8]>) -> Acquired {
+	fn acquire(&mut self, id: &RasterKey, node: &str, bytes: Arc<[u8]>) -> Acquired {
 		if self.entries.get(id).is_some_and(|image| {
 			image.users.is_empty() && matches!(image.data, CachedData::Missing(Missing::Absent))
 		}) {
@@ -465,7 +493,7 @@ impl ImageCache {
 			if matches!(image.data, CachedData::Missing(Missing::Absent)) {
 				// The source returned before the old poll installed its absent
 				// card. Reuse that pending generation and all its subscribers.
-				image.data = CachedData::Loading(Job::start(bytes, self.side));
+				image.data = CachedData::Loading(Job::start(bytes, id.cut, self.side));
 				self.decoding += 1;
 			}
 			image.users.insert(node.to_owned());
@@ -477,8 +505,8 @@ impl ImageCache {
 		}
 		let epoch = IMAGE_GENERATION.fetch_add(1, Ordering::Relaxed);
 		self.decoding += 1;
-		self.entries.insert(id.to_owned(), CachedImage {
-			data: CachedData::Loading(Job::start(bytes, self.side)),
+		self.entries.insert(id.clone(), CachedImage {
+			data: CachedData::Loading(Job::start(bytes, id.cut, self.side)),
 			users: HashSet::<_>::from_iter([node.to_owned()]),
 			epoch,
 		});
@@ -491,7 +519,7 @@ impl ImageCache {
 		&mut self,
 		ui: &mut Document,
 		owner: NodeId,
-		id: &str,
+		id: &RasterKey,
 		epoch: u64,
 	) -> Option<Completed> {
 		let image = self
@@ -549,7 +577,7 @@ impl ImageCache {
 	}
 
 	/// Whether this callback still has a live decode to drive.
-	fn pending(&self, id: &str, epoch: u64) -> bool {
+	fn pending(&self, id: &RasterKey, epoch: u64) -> bool {
 		self
 			.entries
 			.get(id)
@@ -557,7 +585,7 @@ impl ImageCache {
 	}
 
 	/// Returns a mounted reference; keep recent unused uploads for remounts.
-	fn release(&mut self, ui: &mut Document, id: &str, node: &str) {
+	fn release(&mut self, ui: &mut Document, id: &RasterKey, node: &str) {
 		let Some(image) = self.entries.get_mut(id) else {
 			return;
 		};
@@ -570,7 +598,7 @@ impl ImageCache {
 			self.entries.remove(id);
 			return;
 		}
-		self.idle.insert(id.to_owned(), (), image.bytes());
+		self.idle.insert(id.clone(), (), image.bytes());
 		self.trim(ui, IDLE_IMAGE_BYTES);
 	}
 
@@ -597,7 +625,7 @@ impl ImageCache {
 	/// retain its idle upload; mounted images keep their current pixels.
 	pub(crate) fn prune(&mut self, ui: &mut Document, surfaces: &Surfaces) {
 		self.idle.retain(|id, ()| {
-			if surfaces.blob(id).is_some() {
+			if surfaces.blob(&id.blob).is_some() {
 				return true;
 			}
 			if let Some(image) = self.entries.remove(id)
@@ -609,7 +637,7 @@ impl ImageCache {
 		});
 		if self.decoding != 0 {
 			for (id, image) in &mut self.entries {
-				if matches!(image.data, CachedData::Loading(_)) && surfaces.blob(id).is_none() {
+				if matches!(image.data, CachedData::Loading(_)) && surfaces.blob(&id.blob).is_none() {
 					// The existing poll installs an absent card, not pixels whose
 					// source vanished before decoding completed.
 					image.data = CachedData::Missing(Missing::Absent);
@@ -643,14 +671,42 @@ enum Missing {
 	Undecodable,
 }
 
-/// Decodes `bytes` to premultiplied RGBA8 frames, each fitted to at most
-/// `side` px a side (its natural size kept): every frame of an animation
-/// within [`ANIMATION_BYTES`] and [`MAX_FRAMES`], else the first. A frame
-/// that fails to decode ends the animation where it is.
-fn decode(bytes: &[u8], side: u32) -> Option<Decoded> {
+/// Decodes `bytes` to premultiplied RGBA8 frames: an animation, else the
+/// picture's `cut`, shrunk as it decodes, so that long screenshots shown
+/// together never are in memory at their full size.
+fn decode(bytes: &[u8], cut: Cut, side: u32) -> Option<Decoded> {
 	let format = Format::sniff(bytes)?;
-	let limits = Limits { side: MAX_SIDE, pixels: u64::from(MAX_SIDE) * u64::from(MAX_SIDE) };
-	let mut source = stencil_image::decode_frames(format, bytes, limits).ok()?;
+	let info = stencil_image::read_info(format, bytes).ok()?;
+	if info.frames > 1
+		&& let Some(animation) = animation(format, bytes, side)
+	{
+		return Some(animation);
+	}
+	let size = [info.width, info.height];
+	let crop = match cut {
+		Cut::Whole => Crop::fit(size, side),
+		Cut::Thumb => thumb::crop(size),
+	};
+	let bitmap = format.shrink(bytes, crop)?;
+	let (width, height) = (bitmap.width, bitmap.height);
+	Some(Decoded {
+		width,
+		height,
+		natural: match cut {
+			Cut::Whole => (info.width, info.height),
+			Cut::Thumb => (width, height),
+		},
+		frames: vec![(bytemuck::allocation::cast_vec(bitmap.pixels), 0)],
+		plays: 1,
+	})
+}
+
+/// Decodes the frames of an animation, each fitted to at most `side` px a
+/// side (its natural size kept): every one within [`ANIMATION_BYTES`] and
+/// [`MAX_FRAMES`], else the first. A frame that fails to decode ends the
+/// animation where it is.
+fn animation(format: Format, bytes: &[u8], side: u32) -> Option<Decoded> {
+	let mut source = stencil_image::decode_frames(format, bytes, Limits::EMBEDDED).ok()?;
 	let count = source.frame_count();
 	let frame_bytes = u64::from(source.width()) * u64::from(source.height()) * 4;
 	let animate = (2..=MAX_FRAMES).contains(&count)
@@ -731,7 +787,10 @@ fn picture(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 		if s.raster
 			&& let Some(old) = &s.shown
 		{
-			cx.st.resources.images.release(ui, &old.blob, node.id());
+			cx.st
+				.resources
+				.images
+				.release(ui, &RasterKey::whole(&old.blob), node.id());
 		}
 		s.frames = None;
 		s.raster = false;
@@ -765,7 +824,8 @@ fn picture(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 				s.raster = true;
 				let images = &mut cx.st.resources.images;
 				images.fit_to(decode_side(ui, cx.env.phone));
-				match images.acquire(&shown.blob, node.id(), blob.shared()) {
+				let key = RasterKey::whole(&shown.blob);
+				match images.acquire(&key, node.id(), blob.shared()) {
 					Acquired::Ready(upload) => {
 						s.frames = Some(upload.frames);
 						s.pixels = upload.pixels;
@@ -774,13 +834,7 @@ fn picture(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 					Acquired::Loading { epoch, start } => {
 						s.loading = Some(epoch);
 						if start {
-							poll_image(
-								ui,
-								cx.st.regions[0],
-								Rc::downgrade(cx.rc),
-								shown.blob.clone(),
-								epoch,
-							);
+							poll_image(ui, cx.st.regions[0], Rc::downgrade(cx.rc), key, epoch);
 						}
 						Some(Missing::Loading)
 					},
@@ -885,10 +939,16 @@ fn size_image(ui: &mut Document, el: NodeId, s: &ImageState, shown: &Shown) {
 	}
 }
 
-/// Polls once per frame only while this blob's generation is pending.
+/// Polls once per frame only while this decode's generation is pending.
 /// The view's main region owns the poll and upload, not the first subscriber:
 /// thumbnails and virtualized images can leave while others still need them.
-fn poll_image(ui: &mut Document, owner: NodeId, rc: Weak<RefCell<State>>, id: String, epoch: u64) {
+fn poll_image(
+	ui: &mut Document,
+	owner: NodeId,
+	rc: Weak<RefCell<State>>,
+	id: RasterKey,
+	epoch: u64,
+) {
 	let delay = if cfg!(wasm) { 0.0 } else { 16.0 };
 	ui.after_for(owner, delay, move |ui| {
 		let Some(strong) = rc.upgrade() else { return };
@@ -912,7 +972,7 @@ fn poll_image(ui: &mut Document, owner: NodeId, rc: Weak<RefCell<State>>, id: St
 fn land_images(
 	ui: &mut Document,
 	st: &mut State,
-	id: &str,
+	id: &RasterKey,
 	epoch: u64,
 	result: Result<Upload, Missing>,
 	nodes: Vec<String>,
@@ -937,7 +997,7 @@ fn land_images(
 			st.resources.images.release(ui, id, &node);
 			continue;
 		};
-		if s.loading != Some(epoch) || s.shown.as_ref().is_none_or(|shown| shown.blob != id) {
+		if s.loading != Some(epoch) || s.shown.as_ref().is_none_or(|shown| shown.blob != id.blob) {
 			st.resources.images.release(ui, id, &node);
 			continue;
 		}
@@ -1330,7 +1390,9 @@ pub fn unmount(ui: &mut Document, st: &mut State, m: &Mounted) {
 			.and_then(|v| v.text())
 			.map(|id| id.into_owned());
 		if let Some(id) = id {
-			st.resources.images.release(ui, &shown.blob, &id);
+			st.resources
+				.images
+				.release(ui, &RasterKey::whole(&shown.blob), &id);
 		}
 	}
 }
@@ -1381,12 +1443,17 @@ mod tests {
 
 	#[test]
 	fn animated_gifs_decode_every_frame_with_delays_and_plays() {
-		let decoded = decode(&gif(true), MAX_SIDE).expect("GIF");
+		let decoded = decode(&gif(true), Cut::Whole, MAX_SIDE).expect("GIF");
 		assert_eq!((decoded.width, decoded.height, decoded.plays), (1, 1, 0));
 		assert_eq!(decoded.frames, [(vec![255, 0, 0, 255], 100), (vec![0, 0, 255, 255], 200)]);
-		assert_eq!(decode(&gif(false), MAX_SIDE).expect("GIF").plays, 1);
+		assert_eq!(
+			decode(&gif(false), Cut::Whole, MAX_SIDE)
+				.expect("GIF")
+				.plays,
+			1
+		);
 		// A still decodes to one frame with no delay.
-		let still = decode(&png(2, 1), MAX_SIDE).expect("PNG");
+		let still = decode(&png(2, 1), Cut::Whole, MAX_SIDE).expect("PNG");
 		assert_eq!((still.width, still.frames.len(), still.frames[0].1), (2, 1, 0));
 	}
 
@@ -1394,17 +1461,52 @@ mod tests {
 	/// side, laid out at its own size all the same, and never upscaled.
 	#[test]
 	fn pictures_decode_fitted_to_the_screen_and_keep_their_natural_size() {
-		let wide = decode(&png(64, 32), 16).expect("PNG");
+		let wide = decode(&png(64, 32), Cut::Whole, 16).expect("PNG");
 		assert_eq!((wide.width, wide.height), (16, 8), "fitted to the side");
 		assert_eq!(wide.frames[0].0.len(), 16 * 8 * 4, "only the fitted pixels");
 		assert_eq!(wide.natural, (64, 32), "laid out at its own size");
-		let small = decode(&png(8, 4), 16).expect("PNG");
+		let small = decode(&png(8, 4), Cut::Whole, 16).expect("PNG");
 		assert_eq!((small.width, small.height, small.natural), (8, 4, (8, 4)), "never upscaled");
 
 		let mut ui = Document::new();
 		ui.set_viewport(390.0, 844.0, 3.0);
 		assert_eq!(decode_side(&ui, true), 2532, "the screen's long side in device px");
 		assert_eq!(decode_side(&ui, false), MAX_SIDE, "a window decodes as large as it may");
+	}
+
+	#[test]
+	fn a_page_long_screenshot_decodes_whole_and_its_thumbnail_stays_small() {
+		let page = png(1440, 8000);
+		let whole = decode(&page, Cut::Whole, MAX_SIDE).expect("PNG");
+		assert_eq!((whole.width, whole.height), (738, 4096), "fitted");
+		assert_eq!(whole.natural, (1440, 8000), "laid out at its own size");
+		let tile = decode(&page, Cut::Thumb, MAX_SIDE).expect("PNG");
+		assert_eq!((tile.width, tile.height), (768, 1536), "its middle, as wide as a tile");
+		assert_eq!(tile.natural, (768, 1536), "placed by its own ratio");
+		assert_eq!(tile.frames[0].0[..4], [60, 40, 20, 128], "premultiplied");
+	}
+
+	#[test]
+	fn a_thumbnail_and_its_picture_share_a_blob_but_not_their_pixels() {
+		let (mut ui, main, mut cache) = cache_view();
+		let page = png(4, 40);
+		let whole = queued(&mut cache, "page", "image", Arc::clone(&page));
+		let Acquired::Loading { epoch, start: true } =
+			cache.acquire(&RasterKey::thumb("page"), "tile", page)
+		else {
+			panic!("the crop is its own decode")
+		};
+		let (whole, users) = complete(&mut cache, &mut ui, main, "page", whole);
+		assert_eq!((whole.expect("picture").pixels, users), ((4, 40), vec!["image".to_owned()]));
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		let (tile, users) = loop {
+			if let Some(done) = cache.complete(&mut ui, main, &RasterKey::thumb("page"), epoch) {
+				break done;
+			}
+			assert!(std::time::Instant::now() < deadline, "decode timed out");
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		};
+		assert_eq!((tile.expect("tile").pixels, users), ((4, 8), vec!["tile".to_owned()]));
 	}
 
 	/// Real straight-alpha pixels shared by the cache/job regressions.
@@ -1420,9 +1522,13 @@ mod tests {
 		bytes.into()
 	}
 
+	fn whole(blob: &str) -> RasterKey {
+		RasterKey::whole(blob)
+	}
+
 	/// Acquiring a miss never installs an upload, even if its worker finishes.
 	fn queued(cache: &mut ImageCache, id: &str, node: &str, bytes: Arc<[u8]>) -> u64 {
-		let Acquired::Loading { epoch, start: true } = cache.acquire(id, node, bytes) else {
+		let Acquired::Loading { epoch, start: true } = cache.acquire(&whole(id), node, bytes) else {
 			panic!("a cache miss queues one job")
 		};
 		epoch
@@ -1445,7 +1551,7 @@ mod tests {
 	) -> Completed {
 		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
 		loop {
-			if let Some(completed) = cache.complete(ui, main, id, epoch) {
+			if let Some(completed) = cache.complete(ui, main, &whole(id), epoch) {
 				return completed;
 			}
 			assert!(std::time::Instant::now() < deadline, "decode timed out");
@@ -1475,7 +1581,7 @@ mod tests {
 		let epoch = queued(&mut cache, "first", "a", Arc::clone(&png));
 		assert!(ui.images.is_empty(), "a miss does not decode/upload synchronously");
 		assert!(matches!(
-			cache.acquire("first", "b", Arc::clone(&png)),
+			cache.acquire(&whole("first"), "b", Arc::clone(&png)),
 			Acquired::Loading { epoch: shared, start: false } if shared == epoch
 		));
 		let (first, users) = complete(&mut cache, &mut ui, main, "first", epoch);
@@ -1491,19 +1597,19 @@ mod tests {
 			[60, 40, 20, 128],
 			"workers preserve premultiplied RGBA8"
 		);
-		cache.release(&mut ui, "first", "a");
+		cache.release(&mut ui, &whole("first"), "a");
 		cache.trim(&mut ui, 0);
 		assert!(matches!(
-			cache.acquire("first", "c", Arc::clone(&png)),
+			cache.acquire(&whole("first"), "c", Arc::clone(&png)),
 			Acquired::Ready(upload) if Rc::ptr_eq(&upload.frames, &first.frames)
 		));
-		cache.release(&mut ui, "first", "b");
-		cache.release(&mut ui, "first", "c");
+		cache.release(&mut ui, &whole("first"), "b");
+		cache.release(&mut ui, &whole("first"), "c");
 		assert!(matches!(
-			cache.acquire("first", "d", Arc::clone(&png)),
+			cache.acquire(&whole("first"), "d", Arc::clone(&png)),
 			Acquired::Ready(upload) if Rc::ptr_eq(&upload.frames, &first.frames)
 		));
-		cache.release(&mut ui, "first", "d");
+		cache.release(&mut ui, &whole("first"), "d");
 		cache.trim(&mut ui, 0);
 		assert!(!ui.images.contains_key(&first.frames.keys[0]));
 		let epoch = queued(&mut cache, "first", "e", png);
@@ -1511,7 +1617,7 @@ mod tests {
 			.0
 			.expect("new upload");
 		assert_ne!(next.frames.keys[0], first.frames.keys[0]);
-		cache.release(&mut ui, "first", "e");
+		cache.release(&mut ui, &whole("first"), "e");
 		cache.prune(&mut ui, &Surfaces::default());
 		assert!(!ui.images.contains_key(&next.frames.keys[0]));
 		cache.clear(&mut ui);
@@ -1523,7 +1629,7 @@ mod tests {
 		let (mut ui, main, mut cache) = cache_view();
 		for (id, bytes) in [
 			("invalid", Arc::<[u8]>::from(&b"\x89PNG\r\n\x1a\ninvalid"[..])),
-			("oversized", png(MAX_SIDE + 1, 1)),
+			("oversized", png(16_385, 1)),
 		] {
 			let epoch = queued(&mut cache, id, "node", Arc::clone(&bytes));
 			assert!(matches!(
@@ -1531,10 +1637,10 @@ mod tests {
 				Err(Missing::Undecodable)
 			));
 			assert!(matches!(
-				cache.acquire(id, "node", bytes),
+				cache.acquire(&whole(id), "node", bytes),
 				Acquired::Missing(Missing::Undecodable)
 			));
-			cache.release(&mut ui, id, "node");
+			cache.release(&mut ui, &whole(id), "node");
 		}
 		assert!(ui.images.is_empty(), "errors never allocate uploads");
 	}
@@ -1544,12 +1650,12 @@ mod tests {
 		let (mut ui, main, mut cache) = cache_view();
 		let bytes = png(2, 1);
 		let old = queued(&mut cache, "same", "node", Arc::clone(&bytes));
-		cache.release(&mut ui, "same", "node");
-		assert!(cache.complete(&mut ui, main, "same", old).is_none());
-		assert!(!cache.pending("same", old));
+		cache.release(&mut ui, &whole("same"), "node");
+		assert!(cache.complete(&mut ui, main, &whole("same"), old).is_none());
+		assert!(!cache.pending(&whole("same"), old));
 		let new = queued(&mut cache, "same", "node", bytes);
 		assert_ne!(old, new);
-		assert!(cache.complete(&mut ui, main, "same", old).is_none());
+		assert!(cache.complete(&mut ui, main, &whole("same"), old).is_none());
 		let upload = complete(&mut cache, &mut ui, main, "same", new)
 			.0
 			.expect("replacement");
@@ -1562,10 +1668,14 @@ mod tests {
 		);
 		cache.clear(&mut ui);
 		assert!(!ui.images.contains_key(&upload.frames.keys[0]));
-		assert!(cache.complete(&mut ui, main, "same", new).is_none());
+		assert!(cache.complete(&mut ui, main, &whole("same"), new).is_none());
 		let pending = queued(&mut cache, "pending", "node", png(1, 1));
 		cache.clear(&mut ui);
-		assert!(cache.complete(&mut ui, main, "pending", pending).is_none());
+		assert!(
+			cache
+				.complete(&mut ui, main, &whole("pending"), pending)
+				.is_none()
+		);
 		assert!(cache.entries.is_empty());
 	}
 
@@ -1576,11 +1686,11 @@ mod tests {
 		let epoch = queued(&mut cache, "source", "node", Arc::clone(&bytes));
 		cache.prune(&mut ui, &Surfaces::default());
 		assert!(matches!(
-			cache.complete(&mut ui, main, "source", epoch),
+			cache.complete(&mut ui, main, &whole("source"), epoch),
 			Some((Err(Missing::Absent), _))
 		));
 		assert!(ui.images.is_empty());
-		cache.release(&mut ui, "source", "node");
+		cache.release(&mut ui, &whole("source"), "node");
 		let replacement = queued(&mut cache, "source", "node", bytes);
 		assert_ne!(replacement, epoch);
 		assert!(
@@ -1595,7 +1705,7 @@ mod tests {
 		let epoch = queued(&mut cache, "race", "old", Arc::clone(&bytes));
 		cache.prune(&mut ui, &Surfaces::default());
 		assert!(matches!(
-			cache.acquire("race", "new", bytes),
+			cache.acquire(&whole("race"), "new", bytes),
 			Acquired::Loading { epoch: same, start: false } if same == epoch
 		));
 		let (upload, users) = complete(&mut cache, &mut ui, main, "race", epoch);
@@ -1611,7 +1721,7 @@ mod tests {
 			let id = format!("image{i}");
 			let epoch = queued(&mut cache, &id, "node", png(u32::try_from(i + 1).expect("small"), 1));
 			assert!(complete(&mut cache, &mut ui, main, &id, epoch).0.is_ok());
-			cache.release(&mut ui, &id, "node");
+			cache.release(&mut ui, &whole(&id), "node");
 		}
 		assert_eq!(cache.entries.len(), IDLE_IMAGES);
 		assert_eq!(cache.idle.len(), IDLE_IMAGES);

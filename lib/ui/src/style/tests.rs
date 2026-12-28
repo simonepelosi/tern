@@ -2369,7 +2369,7 @@ fn has_leaf_invalidation_keeps_unkeyed_alternatives_and_stateful_descendants() {
 
 #[test]
 fn has_anchors_in_tern_sheets_are_keyed() {
-	let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+	let root = stencil_checkout::crate_dir!().join("../..");
 	let mut doc = doc_with("");
 	for package in ["app/tern", "app/tern-surface", "lib/kit", "lib/theme-geist"] {
 		let mut dirs = vec![root.join(package).join("styles")];
@@ -5817,4 +5817,270 @@ fn an_ancestor_change_restyles_only_what_its_rules_name() {
 		doc.add_class(panes[0][0], "on");
 	});
 	assert_eq!(restyled, [named, panes[0]].concat());
+}
+
+/// Replacing or removing a program-scoped sheet (`Binding::Program`) only
+/// restyles descendants of `[data-scope="<scope>"]`, never sibling panes, and
+/// re-installing an identical clean sheet is a complete no-op.
+#[test]
+fn replace_scoped_sheet_restyles_only_its_scope_subtree() {
+	let mut doc = Document::new();
+	let body = doc.body();
+	let build_pane = |doc: &mut Document, scope: &'static str| {
+		let host = el(doc, body, Tag::Div, "pane");
+		doc.set_attr(host, "data-scope", scope);
+		let mut rows = Vec::new();
+		for _ in 0..40 {
+			let row = el(doc, host, Tag::Div, "row");
+			el(doc, row, Tag::Span, "lbl");
+			rows.push(row);
+		}
+		(host, rows)
+	};
+	let (s1, s1_rows) = build_pane(&mut doc, "s1");
+	let (s2, s2_rows) = build_pane(&mut doc, "s2");
+	let outside = el(&mut doc, body, Tag::Div, "row");
+	restyle(&mut doc);
+
+	let in_s2_or_outside = |nodes: &[NodeId]| {
+		nodes
+			.iter()
+			.any(|&n| n == s2 || n == outside || s2_rows.contains(&n))
+	};
+
+	// First install: restyles only s1's subtree.
+	let r1 = restyled_by(&mut doc, |d| {
+		assert!(
+			d.replace_scoped_sheet("prog.css", ".row { margin-left: 4px; }", "s1")
+				.is_empty()
+		);
+	});
+	assert!(!r1.is_empty());
+	assert!(!in_s2_or_outside(&r1), "sibling scope and outside must stay untouched");
+	assert_eq!(px(&doc.nodes[s1_rows[0]].style.computed, Property::MarginLeft), 4.0);
+	assert_eq!(px(&doc.nodes[s2_rows[0]].style.computed, Property::MarginLeft), 0.0);
+	assert_eq!(px(&doc.nodes[outside].style.computed, Property::MarginLeft), 0.0);
+
+	// Identical clean re-install: complete no-op.
+	let r_noop = restyled_by(&mut doc, |d| {
+		assert!(
+			d.replace_scoped_sheet("prog.css", ".row { margin-left: 4px; }", "s1")
+				.is_empty()
+		);
+	});
+	assert!(r_noop.is_empty(), "identical clean scoped sheet must not restyle");
+
+	// Changed source: restyles only s1's subtree and resolves pending path
+	// reads.
+	assert!(
+		doc.replace_scoped_sheet("prog.css", ".row { margin-left: 9px; }", "s1")
+			.is_empty()
+	);
+	doc.resolve_pending_styles(s1_rows[0]);
+	assert_eq!(px(&doc.nodes[s1_rows[0]].style.computed, Property::MarginLeft), 9.0);
+	let r2 = restyled_by(&mut doc, |_| {});
+	assert!(!in_s2_or_outside(&r2));
+	assert_eq!(px(&doc.nodes[s1_rows[39]].style.computed, Property::MarginLeft), 9.0);
+	assert_eq!(px(&doc.nodes[s2_rows[0]].style.computed, Property::MarginLeft), 0.0);
+
+	// Removal: restyles only s1's subtree and clears its scoped declarations.
+	let r3 = restyled_by(&mut doc, |d| {
+		assert_eq!(d.remove_sheet("prog.css"), 1);
+	});
+	assert!(!r3.is_empty());
+	assert!(!in_s2_or_outside(&r3));
+	assert_eq!(px(&doc.nodes[s1_rows[0]].style.computed, Property::MarginLeft), 0.0);
+	let _ = s1;
+}
+
+/// Toggling unrelated classes (`scrolled`, `far`, `live`, `caret-idle`) on
+/// `.tv` during `grid_update` must not rematch the `.tv` pane's entire
+/// descendant subtree, even when another rule has a `:has(:is(.tv:not(.covered)
+/// > ...))` context compound; toggling `.covered` itself must still flip the
+/// `:has()`.
+#[test]
+fn has_context_ignores_unrelated_class_toggles_on_tv() {
+	let mut doc = doc_with(
+		".nbo.scrolled { opacity: 0.5 }
+		 .tv .tv-back.scrolled { display: inline-flex }
+		 .tv .tv-back.far { opacity: 1 }
+		 .tv.live .tv-back { margin-left: 2px }
+		 .tv.caret-idle .sf-caret { opacity: 0.8 }
+		 .tn-pane:has(:is(.tv:not(.covered) > .tv-dock, .tv.covered > .tv-cover) > .sf-dock .sf-place) > \
+		 .tn-head .tn-cwd { display: none }",
+	);
+	let body = doc.body();
+	let pane = el(&mut doc, body, Tag::Div, "tn-pane");
+	let head = el(&mut doc, pane, Tag::Div, "tn-head");
+	let cwd = el(&mut doc, head, Tag::Span, "tn-cwd");
+	let tn_body = el(&mut doc, pane, Tag::Div, "tn-body");
+	let tv = el(&mut doc, tn_body, Tag::Div, "tv");
+	let grid = el(&mut doc, tv, Tag::Div, "tv-grid");
+	let blocks = el(&mut doc, grid, Tag::Div, "tv-blocks");
+	for _ in 0..100 {
+		let row = el(&mut doc, blocks, Tag::Div, "sf-row");
+		el(&mut doc, row, Tag::Span, "sf-text");
+	}
+	let pill = el(&mut doc, tv, Tag::Button, "tv-back");
+	let dock = el(&mut doc, tv, Tag::Div, "tv-dock");
+	let sf_dock = el(&mut doc, dock, Tag::Div, "sf-dock");
+	el(&mut doc, sf_dock, Tag::Div, "sf-place");
+	let _cover = el(&mut doc, tv, Tag::Div, "tv-cover");
+	restyle(&mut doc);
+
+	assert_eq!(doc.nodes[cwd].style.computed.keyword(Property::Display), Some(Keyword::None));
+
+	for class in ["scrolled", "far", "live", "caret-idle"] {
+		let on = restyled_by(&mut doc, |d| {
+			d.toggle_class(tv, class, true);
+			if matches!(class, "scrolled" | "far") {
+				d.toggle_class(pill, class, true);
+			}
+		});
+		assert!(
+			on.len() <= 5,
+			"toggling +{class} on .tv restyled {} nodes instead of O(affected controls)",
+			on.len()
+		);
+		let off = restyled_by(&mut doc, |d| {
+			d.toggle_class(tv, class, false);
+			if matches!(class, "scrolled" | "far") {
+				d.toggle_class(pill, class, false);
+			}
+		});
+		assert!(
+			off.len() <= 5,
+			"toggling -{class} on .tv restyled {} nodes instead of O(affected controls)",
+			off.len()
+		);
+	}
+
+	// Toggling `.covered` (which the context compound tests) MUST still flip
+	// `.tn-cwd`!
+	doc.toggle_class(tv, "covered", true);
+	restyle(&mut doc);
+	assert_ne!(doc.nodes[cwd].style.computed.keyword(Property::Display), Some(Keyword::None));
+	doc.toggle_class(tv, "covered", false);
+	restyle(&mut doc);
+	assert_eq!(doc.nodes[cwd].style.computed.keyword(Property::Display), Some(Keyword::None));
+}
+
+/// Comma-separated `:has()` (as in `stage.css`) matches identically to the
+/// nested `:is()` form when `.covered` flips, and only restyles the affected
+/// pane/header controls rather than the pane's whole chat subtree.
+#[test]
+fn comma_separated_pane_has_does_not_rematch_chat_subtree() {
+	let mut doc = doc_with(
+		".tn-pane:has(
+			.tv:not(.covered) > .tv-dock > .sf-dock:not(.sf-folded, .sf-hidden) .sf-place:not(.sf-cut),
+			.tv.covered > .tv-cover > .sf-dock:not(.sf-folded, .sf-hidden) .sf-place:not(.sf-cut)
+		) > .tn-head .tn-cwd { display: none }",
+	);
+	let body = doc.body();
+	let pane = el(&mut doc, body, Tag::Div, "tn-pane");
+	let head = el(&mut doc, pane, Tag::Div, "tn-head");
+	let cwd = el(&mut doc, head, Tag::Span, "tn-cwd");
+	let tn_body = el(&mut doc, pane, Tag::Div, "tn-body");
+	let tv = el(&mut doc, tn_body, Tag::Div, "tv");
+	let blocks = el(&mut doc, tv, Tag::Div, "tv-blocks");
+	for _ in 0..80 {
+		let row = el(&mut doc, blocks, Tag::Div, "sf-row");
+		el(&mut doc, row, Tag::Span, "sf-text");
+	}
+	let dock = el(&mut doc, tv, Tag::Div, "tv-dock");
+	let sf_dock = el(&mut doc, dock, Tag::Div, "sf-dock");
+	el(&mut doc, sf_dock, Tag::Div, "sf-place");
+	let cover = el(&mut doc, tv, Tag::Div, "tv-cover");
+	restyle(&mut doc);
+	assert_eq!(doc.nodes[cwd].style.computed.keyword(Property::Display), Some(Keyword::None));
+
+	let covered_on = restyled_by(&mut doc, |d| d.toggle_class(tv, "covered", true));
+	assert!(covered_on.len() <= 5, "flipping covered restyled {} nodes", covered_on.len());
+	assert_ne!(doc.nodes[cwd].style.computed.keyword(Property::Display), Some(Keyword::None));
+
+	let cover_dock = el(&mut doc, cover, Tag::Div, "sf-dock");
+	el(&mut doc, cover_dock, Tag::Div, "sf-place");
+	restyle(&mut doc);
+	assert_eq!(doc.nodes[cwd].style.computed.keyword(Property::Display), Some(Keyword::None));
+}
+
+/// Pruned `:has()` matching (subtree class bits + leading `>` narrowing +
+/// deep fallback past 16 levels + sibling `~`/`+` chains) stays exact.
+#[test]
+fn pruned_has_matches_deep_and_sibling_selectors() {
+	let mut doc = doc_with(
+		".root:has(> .a > .b .deep-hit) { margin-left: 3px }
+		 .sib-anchor:has(+ .mid > .sib-hit) { margin-top: 5px }
+		 .sib-anchor:has(~ .later .far-hit) { margin-right: 7px }",
+	);
+	let body = doc.body();
+	let root = el(&mut doc, body, Tag::Div, "root");
+	let a = el(&mut doc, root, Tag::Div, "a");
+	let b = el(&mut doc, a, Tag::Div, "b");
+	// Nest 20 levels deep to exercise search_has_deep.
+	let mut cur = b;
+	for _ in 0..20 {
+		cur = el(&mut doc, cur, Tag::Div, "wrap");
+	}
+	let leaf = el(&mut doc, cur, Tag::Span, "leaf");
+
+	let anchor = el(&mut doc, body, Tag::Div, "sib-anchor");
+	let mid = el(&mut doc, body, Tag::Div, "mid");
+	let mid_child = el(&mut doc, mid, Tag::Span, "x");
+	let later = el(&mut doc, body, Tag::Div, "later");
+	let later_child = el(&mut doc, later, Tag::Span, "y");
+	restyle(&mut doc);
+
+	assert_eq!(px(&doc.nodes[root].style.computed, Property::MarginLeft), 0.0);
+	assert_eq!(px(&doc.nodes[anchor].style.computed, Property::MarginTop), 0.0);
+	assert_eq!(px(&doc.nodes[anchor].style.computed, Property::MarginRight), 0.0);
+
+	doc.add_class(leaf, "deep-hit");
+	doc.add_class(mid_child, "sib-hit");
+	doc.add_class(later_child, "far-hit");
+	restyle(&mut doc);
+	assert_eq!(px(&doc.nodes[root].style.computed, Property::MarginLeft), 3.0);
+	assert_eq!(px(&doc.nodes[anchor].style.computed, Property::MarginTop), 5.0);
+	assert_eq!(px(&doc.nodes[anchor].style.computed, Property::MarginRight), 7.0);
+
+	doc.remove_class(leaf, "deep-hit");
+	doc.remove_class(mid_child, "sib-hit");
+	doc.remove_class(later_child, "far-hit");
+	restyle(&mut doc);
+	assert_eq!(px(&doc.nodes[root].style.computed, Property::MarginLeft), 0.0);
+	assert_eq!(px(&doc.nodes[anchor].style.computed, Property::MarginTop), 0.0);
+	assert_eq!(px(&doc.nodes[anchor].style.computed, Property::MarginRight), 0.0);
+}
+
+/// Scoped buckets partition unscoped and per-ScopeMask rules cleanly across
+/// matching and sheet removal.
+#[test]
+fn scoped_bucket_partition_matches_and_removes_cleanly() {
+	let mut doc = Document::new();
+	doc.add_sheet("base.css", ".item { margin-left: 1px }");
+	doc.add_sheet(
+		"scopes.css",
+		"@scope (.sa) { :scope * { margin-top: 2px } :scope .item { margin-left: 4px } }
+		 @scope (.sb) { :scope * { margin-top: 6px } }",
+	);
+	let body = doc.body();
+	let plain = el(&mut doc, body, Tag::Div, "item");
+	let sa = el(&mut doc, body, Tag::Div, "sa");
+	let sa_item = el(&mut doc, sa, Tag::Div, "item");
+	let sb = el(&mut doc, body, Tag::Div, "sb");
+	let sb_item = el(&mut doc, sb, Tag::Div, "item");
+	restyle(&mut doc);
+
+	assert_eq!(px(&doc.nodes[plain].style.computed, Property::MarginLeft), 1.0);
+	assert_eq!(px(&doc.nodes[plain].style.computed, Property::MarginTop), 0.0);
+	assert_eq!(px(&doc.nodes[sa_item].style.computed, Property::MarginLeft), 4.0);
+	assert_eq!(px(&doc.nodes[sa_item].style.computed, Property::MarginTop), 2.0);
+	assert_eq!(px(&doc.nodes[sb_item].style.computed, Property::MarginLeft), 1.0);
+	assert_eq!(px(&doc.nodes[sb_item].style.computed, Property::MarginTop), 6.0);
+
+	assert_eq!(doc.remove_sheet("scopes.css"), 1);
+	restyle(&mut doc);
+	assert_eq!(px(&doc.nodes[sa_item].style.computed, Property::MarginLeft), 1.0);
+	assert_eq!(px(&doc.nodes[sa_item].style.computed, Property::MarginTop), 0.0);
+	assert_eq!(px(&doc.nodes[sb_item].style.computed, Property::MarginTop), 0.0);
 }

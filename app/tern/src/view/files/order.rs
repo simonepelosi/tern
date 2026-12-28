@@ -11,7 +11,7 @@ use crate::{filetree, settings::FilesSort};
 
 /// Whether the tree shows a manual order (not the filter's results).
 pub fn manual(app: &Tern) -> bool {
-	app.session.settings.file_tree.sort == FilesSort::Manual
+	app.session.window_chrome().files.sort == FilesSort::Manual
 		&& app.session.files.root().is_some_and(|r| !r.filtering())
 }
 
@@ -45,7 +45,7 @@ fn plan(app: &Tern, down: bool) -> Option<(NodeIx, Vec<NodeIx>, NodeIx, bool)> {
 	{
 		return None;
 	}
-	let view = filetree::view_of(&app.session.settings.file_tree);
+	let view = filetree::view_of(&app.session);
 	let kids = view.kids(tree, dir);
 	let shown = kids.iter().copied().filter(|&k| view.shows(tree, k));
 	let anchor = if down {

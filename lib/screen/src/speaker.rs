@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use opus_rs::OpusDecoder;
+use etude::{Channels, Decoder};
 use parking_lot::Mutex;
 
 use crate::proto::{AUDIO_CHANNELS, AUDIO_FRAME, AUDIO_RATE};
@@ -33,7 +33,7 @@ struct Inner {
 	target:    usize,
 	buffering: bool,
 	missing:   usize,
-	decoder:   Option<OpusDecoder>,
+	decoder:   Option<Decoder>,
 	decoded:   [f32; PACKET_SAMPLES],
 	offset:    usize,
 }
@@ -160,7 +160,7 @@ impl Inner {
 		self.played += 1;
 		let decoded = if let Some(packet) = self.queue.remove(&self.played) {
 			self.missing = 0;
-			decoder.decode(&packet, AUDIO_FRAME, &mut self.decoded) == Ok(AUDIO_FRAME)
+			decoder.decode_float(&packet, &mut self.decoded, false) == Ok(AUDIO_FRAME)
 		} else {
 			self.missing += 1;
 			false
@@ -177,8 +177,8 @@ impl Inner {
 }
 
 /// Fills `pcm` with the decoder's guess at a packet that never came.
-fn conceal(decoder: &mut OpusDecoder, pcm: &mut [f32; PACKET_SAMPLES]) {
-	if decoder.decode(&[], AUDIO_FRAME, pcm).is_err() {
+fn conceal(decoder: &mut Decoder, pcm: &mut [f32; PACKET_SAMPLES]) {
+	if decoder.decode_float(&[], pcm, false).is_err() {
 		pcm.fill(0.0);
 	}
 }
@@ -196,20 +196,20 @@ fn ramp(pcm: &mut [f32], gain: impl Fn(f32) -> f32) {
 	}
 }
 
-fn new_decoder() -> OpusDecoder {
-	OpusDecoder::new(AUDIO_RATE as i32, CHANNELS).expect("48 kHz stereo is a valid Opus format")
+fn new_decoder() -> Decoder {
+	Decoder::new(AUDIO_RATE, Channels::Stereo).expect("48 kHz stereo is a valid Opus format")
 }
 
 #[cfg(test)]
 mod tests {
-	use opus_rs::{Application, OpusEncoder};
+	use etude::{Application, Bitrate, Encoder};
 
 	use super::*;
 
 	fn packets(count: usize) -> Vec<Vec<u8>> {
 		let mut encoder =
-			OpusEncoder::new(AUDIO_RATE as i32, CHANNELS, Application::RestrictedLowDelay).unwrap();
-		encoder.bitrate_bps = 128_000;
+			Encoder::new(AUDIO_RATE, Channels::Stereo, Application::RestrictedLowDelay).unwrap();
+		encoder.set_bitrate(Bitrate::Bits(128_000));
 		let mut pcm = [0.0; PACKET_SAMPLES];
 		let mut packet = [0; 1276];
 		(0..count)
@@ -219,7 +219,7 @@ mod tests {
 					let phase = std::f32::consts::TAU * frequency * j as f32 / AUDIO_RATE as f32;
 					frame.copy_from_slice(&[0.4 * phase.sin(), 0.3 * phase.cos()]);
 				}
-				let len = encoder.encode(&pcm, AUDIO_FRAME, &mut packet).unwrap();
+				let len = encoder.encode_float(&pcm, &mut packet).unwrap();
 				packet[..len].to_vec()
 			})
 			.collect()
@@ -244,9 +244,9 @@ mod tests {
 		assert_eq!(pull(speaker)[FADED..], expected[FADED..]);
 	}
 
-	fn decode(decoder: &mut OpusDecoder, packet: &[u8]) -> [f32; PACKET_SAMPLES] {
+	fn decode(decoder: &mut Decoder, packet: &[u8]) -> [f32; PACKET_SAMPLES] {
 		let mut pcm = [0.0; PACKET_SAMPLES];
-		assert_eq!(decoder.decode(packet, AUDIO_FRAME, &mut pcm), Ok(AUDIO_FRAME));
+		assert_eq!(decoder.decode_float(packet, &mut pcm, false), Ok(AUDIO_FRAME));
 		pcm
 	}
 
@@ -331,8 +331,8 @@ mod tests {
 	#[test]
 	fn starving_and_catching_up_do_not_click() {
 		const HZ: f32 = 440.0;
-		let mut encoder = OpusEncoder::new(AUDIO_RATE as i32, CHANNELS, Application::Audio).unwrap();
-		encoder.bitrate_bps = 128_000;
+		let mut encoder = Encoder::new(AUDIO_RATE, Channels::Stereo, Application::Audio).unwrap();
+		encoder.set_bitrate(Bitrate::Bits(128_000));
 		let mut packet = [0; 1276];
 		let mut packets = (0..).map(|i| {
 			let mut pcm = [0.0; PACKET_SAMPLES];
@@ -340,7 +340,7 @@ mod tests {
 				let cycles = (i * AUDIO_FRAME + j) as f32 * HZ / AUDIO_RATE as f32;
 				frame.fill(0.4 * (std::f32::consts::TAU * cycles.fract()).sin());
 			}
-			let len = encoder.encode(&pcm, AUDIO_FRAME, &mut packet).unwrap();
+			let len = encoder.encode_float(&pcm, &mut packet).unwrap();
 			(i as u64 + 1, packet[..len].to_vec())
 		});
 

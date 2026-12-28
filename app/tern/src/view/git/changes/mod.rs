@@ -140,6 +140,7 @@ pub fn mount(app: &mut Tern) {
 			<div ref={&mut foot} class="ki-foot"/>
 		</div>
 	);
+	let _ = stencil_kit::Scrollbar::attach(&mut app.ui, root, scroll);
 	app.ui.attach_component_sheets(root, "tn-git-changes", &[
 		git::GRAPH,
 		git::INSPECTOR,
@@ -161,7 +162,7 @@ pub fn sync(app: &mut Tern) {
 		app.git.changes.panel.root = None;
 		return;
 	}
-	let next = git::focused_root(app).map(|dir| follow(app, dir));
+	let next = git::focused_root(app).map(|dir| follow(app, dir, Sheet::Changes));
 	app.git.changes.panel.root = next
 		.as_ref()
 		.map(|(root, _)| root)
@@ -196,16 +197,15 @@ pub(in crate::view::git) fn sync_sheet(app: &mut Tern, sheet: Sheet) {
 	wip::sync_staging(app, sheet);
 }
 
-/// The repository at (or around) `dir`, opening it: its root once found,
-/// and what its working tree's sheet shows.
-pub(in crate::view::git) fn follow(app: &mut Tern, dir: Place) -> (Place, View) {
+/// Opens the repository at (or around) `dir` and builds its frame for `sheet`.
+pub(in crate::view::git) fn follow(app: &mut Tern, dir: Place, sheet: Sheet) -> (Place, View) {
 	match app.session.repos.open(&dir) {
 		// A provisional (cached) snapshot refuses changes: the lists show
 		// once the repository is read.
 		Opening::Open(root) => {
 			let view = match app.session.repos.get(&root) {
 				Some(repo) if repo.ready => {
-					View::Wip(wip::frame(repo, app.session.settings.git.path_tree))
+					View::Wip(wip::frame(repo, app.session.settings.git.path_tree, sheet))
 				},
 				_ => View::Opening,
 			};
@@ -389,10 +389,14 @@ mod tests {
 	use std::{
 		path::{Path, PathBuf},
 		process::Command,
+		rc::Rc,
 		time::{Duration, Instant},
 	};
 
-	use stencil_git::repo::RepoSession;
+	use stencil_git::{
+		model::{Worktree, WorktreeKind},
+		repo::RepoSession,
+	};
 	use stencil_ui::{InputEvent, Key, Modifiers, ScrollBehavior};
 
 	use super::*;
@@ -478,6 +482,72 @@ mod tests {
 	fn input(app: &mut Tern, event: InputEvent) {
 		app.ui.handle_input(event);
 		app.drain_deferred();
+	}
+
+	#[test]
+	fn checkout_counts_follow_the_source_snapshot_and_open_the_checkout_review() {
+		let source = TempRepo::new("checkout-source");
+		source.git(&["commit", "-qm", "start clean"]);
+		let checkout = TempRepo::new("checkout-task");
+		std::fs::write(checkout.0.join("task.txt"), "checkout edit\n").unwrap();
+		let mut app = changes_app(&source.0);
+		let pane = app.session.focus_id().unwrap();
+		let dir = app.session.pane(pane).unwrap().dir.path.clone();
+		let root = app.git.changes.panel.root.clone().unwrap();
+		let row = |name: &str, path: PathBuf, kind, changes| Worktree {
+			name: name.to_owned(),
+			path,
+			branch: None,
+			head: None,
+			changes,
+			locked: false,
+			kind,
+		};
+		let selector = ".ki-checkouts .ki-row";
+		assert!(app.ui.query_all(selector).unwrap().is_empty());
+
+		app.session.repos.with(&root, |repo, _| {
+			Rc::make_mut(&mut repo.snap).worktrees = vec![
+				row("task", checkout.0.clone(), WorktreeKind::Checkout, 2),
+				row("finished", root.root.join("finished"), WorktreeKind::Checkout, 1),
+				row("clean", root.root.join("clean"), WorktreeKind::Checkout, 0),
+				row("linked", root.root.join("linked"), WorktreeKind::Linked, 4),
+			];
+		});
+		app.render();
+		let rows = app.ui.query_all(selector).unwrap();
+		assert_eq!(rows.len(), 2);
+		let task = rows[0];
+		let label = |app: &Tern, node| {
+			app.ui
+				.attr(node, "aria-label")
+				.unwrap()
+				.text()
+				.unwrap()
+				.to_string()
+		};
+		assert_eq!(label(&app, task), "task · 2 changed files");
+
+		checkout.git(&["commit", "-qm", "finish staged work"]);
+		app.session.repos.with(&root, |repo, _| {
+			let trees = &mut Rc::make_mut(&mut repo.snap).worktrees;
+			trees[0].changes = 1;
+			trees[1].changes = 0;
+		});
+		app.render();
+		assert_eq!(app.ui.query_all(selector).unwrap(), [task]);
+		assert_eq!(label(&app, task), "task · 1 changed file");
+
+		assert!(app.ui.click(task));
+		app.drain_deferred();
+		let review = app.session.glimpse().unwrap().pane;
+		settle(&mut app, |app| {
+			git::review::showing(app, review)
+				.is_some_and(|shown| shown.path.as_deref() == Some("task.txt"))
+		});
+		assert_eq!(git::root(&app, review), Some(root.at(checkout.0.canonicalize().unwrap())));
+		assert_eq!(app.session.pane(pane).unwrap().dir.path, dir);
+		assert!(source.git(&["status", "--porcelain"]).is_empty());
 	}
 
 	#[test]

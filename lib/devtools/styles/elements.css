@@ -310,7 +310,8 @@
 			align-items: center;
 			gap: 8px;
 			height: 22px;
-			padding: 0 8px 0 12px;
+			/* the right edge clears the scrollbar's capsule (.kit-bar) */
+			padding: 0 20px 0 12px;
 			&:hover {
 				background: var(--dt-hover);
 			}

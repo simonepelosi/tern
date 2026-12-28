@@ -124,15 +124,9 @@ pub fn patch_under(repo: &Repo, scope: &Scope, path: &str) -> Result<Vec<u8>, Gi
 }
 
 /// Runs a `git diff --no-index`, which exits 1 when the files differ.
-fn no_index(mut command: Command, program: &str, args: &[&str]) -> Result<Vec<u8>, GitError> {
-	let _span = tracing::debug_span!("git", cmd = "diff --no-index").entered();
-	let started = std::time::Instant::now();
-	let output = command.output().map_err(|source| {
-		tracing::warn!(program, error = %source, "cannot start git");
-		GitError::Spawn { program: program.to_owned(), source }
-	})?;
-	crate::log_exit(args, output.status.code(), output.stdout.len(), started);
-	match output.status.code() {
+fn no_index(command: Command, program: &str, args: &[&str]) -> Result<Vec<u8>, GitError> {
+	let output = crate::output(command, program, args, None)?;
+	match output.code {
 		Some(0 | 1) => Ok(output.stdout),
 		code => Err(GitError::Failed {
 			args: args.join(" "),
@@ -144,7 +138,7 @@ fn no_index(mut command: Command, program: &str, args: &[&str]) -> Result<Vec<u8
 
 /// Whether `path` exists in the worktree but not in the index.
 fn untracked(repo: &Repo, path: &str) -> Result<bool, GitError> {
-	if fs::symlink_metadata(repo.abs(path)).is_err() {
+	if repo.abs(path).and_then(fs::symlink_metadata).is_err() {
 		return Ok(false);
 	}
 	Ok(repo
@@ -375,7 +369,7 @@ fn new_side(scope: &Scope) -> Rev {
 fn present(repo: &Repo, path: &str, rev: &Rev) -> bool {
 	match rev {
 		Rev::Worktree => !matches!(
-			fs::symlink_metadata(repo.abs(path)),
+			repo.abs(path).and_then(fs::symlink_metadata),
 			Err(error) if error.kind() == std::io::ErrorKind::NotFound
 		),
 		Rev::Index => repo.git(&["cat-file", "-e", &format!(":0:{path}")]).is_ok(),
@@ -419,7 +413,7 @@ pub fn bases(repo: &Repo, req: &DiffRequest) -> Result<FileBases, GitError> {
 /// The worktree content of `path` (a symlink's target path; a submodule's
 /// checkout, a directory, its [`subproject`] line).
 pub fn worktree_bytes(repo: &Repo, path: &str) -> Result<Vec<u8>, GitError> {
-	let abs = repo.abs(path);
+	let abs = repo.abs(path)?;
 	let meta = fs::symlink_metadata(&abs)?;
 	if meta.file_type().is_symlink() {
 		return Ok(fs::read_link(&abs)?.into_os_string().into_encoded_bytes());
@@ -595,6 +589,44 @@ pub mod tests {
 		assert!(
 			whole(&t.repo(), &request("guide.md", Scope::Unstaged)).is_err(),
 			"File mode still fails"
+		);
+	}
+
+	#[test]
+	fn worktree_reads_refuse_paths_outside_the_worktree() {
+		let t = TempRepo::new();
+		let repo = Repo { root: t.dir.join("repo"), config: GitConfig::default() };
+		std::fs::create_dir(&repo.root).unwrap();
+		t.write("outside.txt", "outside\n");
+		let outside = t.dir.join("outside.txt");
+		for path in ["../outside.txt", outside.to_str().unwrap()] {
+			assert!(file(&repo, path, &Rev::Worktree).is_err(), "{path}");
+			assert!(whole_sides(&repo, &request(path, Scope::Unstaged)).is_err(), "{path}");
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_folder_replaced_by_a_symlink_reads_as_deleted_files() {
+		let t = TempRepo::new();
+		let target = TempRepo::new();
+		t.write("dir/a.txt", "one\n");
+		t.commit("add");
+		std::fs::remove_dir_all(t.dir.join("dir")).unwrap();
+		target.write("a.txt", "outside\n");
+		std::os::unix::fs::symlink(&target.dir, t.dir.join("dir")).unwrap();
+
+		assert!(file(&t.repo(), "dir/a.txt", &Rev::Worktree).is_err());
+		let req = request("dir/a.txt", Scope::Unstaged);
+		assert_eq!(whole_sides(&t.repo(), &req).unwrap().text.to_string(), "");
+		let doc = diff(&t.repo(), &req).unwrap();
+		assert_eq!((doc.adds, doc.dels), (0, 1));
+
+		let link = file(&t.repo(), "dir", &Rev::Worktree).unwrap();
+		assert_eq!(
+			link.text.to_string(),
+			target.dir.to_str().unwrap(),
+			"the link reads as its target"
 		);
 	}
 

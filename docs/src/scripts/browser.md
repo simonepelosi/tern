@@ -26,7 +26,9 @@ they would there. The toolbar names the host (`.kit-web-via`). The host's
 `access.toml` decides where it connects with `forward`: `"any"` (the
 default), `"private"` (the host itself and private networks), `"local"`
 (the host itself) or `"off"`, which loads pages from this machine as a
-host running an older Tern does. Pages load this way on macOS 14 and later
+host running an older Tern does. A login by a key whose `authorized_keys`
+line says `no-port-forwarding` gets `"off"` whatever `access.toml` says.
+Pages load this way on macOS 14 and later
 and on Linux; Windows, iOS, Android and ABKit's separate host process
 (ABHost) on macOS load them from this machine, reaching only the host's
 `localhost` through the link.

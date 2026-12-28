@@ -241,6 +241,44 @@ fn a_program_exiting_after_pty_eof_wakes_the_terminal_again() {
 	let _ = child.wait();
 }
 
+/// The host pumps only when woken, and a silent program wakes it no more:
+/// the scrollback pages still packing after its last output or a resize do.
+#[test]
+fn a_program_gone_quiet_has_its_packed_scrollback_collected() {
+	let (wake, wakes) = flume::unbounded();
+	let mut term = Terminal::spawn_command(
+		"/bin/sh",
+		&["-c", "exec cat"],
+		&std::env::temp_dir(),
+		80,
+		8,
+		stencil_thread::Wake::Channel(wake),
+	)
+	.expect("spawn /bin/sh");
+	let mut text = String::new();
+	for n in 0..1000 {
+		let _ = write!(text, "line {n}\r\n");
+	}
+	let Backend::Pty(local) = &term.backend else {
+		panic!("a local program")
+	};
+	local.out().inject(text.as_bytes());
+	let deadline = Instant::now() + Duration::from_secs(30);
+	while term.screen().history_len() == 0 || !term.screen().history_collected() {
+		wakes
+			.recv_deadline(deadline)
+			.expect("the last pack job wakes the host");
+		term.pump();
+	}
+	term.resize(40, 8);
+	while !term.screen().history_collected() {
+		wakes
+			.recv_deadline(deadline)
+			.expect("the last page rewrapped wakes the host");
+		term.pump();
+	}
+}
+
 #[test]
 fn adoption_requires_a_positive_process_id() {
 	let (master, _slave) = spawn::open(80, 5).expect("a PTY");

@@ -5,7 +5,7 @@ use tern_sdk::{View, ui};
 
 use super::{App, DIALOG_ID, INPUT_ID, Ui};
 use crate::{
-	config::{choices, current_name, select_of},
+	config::{choices, current, current_name, select_of},
 	transcript::now_ms,
 	view::{Context, dock},
 };
@@ -35,6 +35,12 @@ impl App {
 			Some((_, s)) => current_name(s),
 			None => self.session.legacy.as_ref().map(legacy_current),
 		}
+	}
+
+	/// The session's thought level, when the agent has one.
+	pub(super) fn active_effort(&self) -> Option<&acp::SessionConfigSelectOption> {
+		select_of(&self.transcript.session.config, &acp::SessionConfigOptionCategory::ThoughtLevel)
+			.and_then(|(_, s)| current(s))
 	}
 
 	/// Uploads what the open subagent looked at. The loop comes back for the
@@ -109,8 +115,7 @@ impl App {
 		});
 		let config = &self.transcript.session.config;
 		let model = self.active_model().unwrap_or(&self.launch.agent.name);
-		let effort = select_of(config, &acp::SessionConfigOptionCategory::ThoughtLevel)
-			.and_then(|(_, s)| current_name(s));
+		let effort = self.active_effort();
 		let mode = match self
 			.session
 			.modes

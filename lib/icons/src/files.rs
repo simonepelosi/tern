@@ -1,4 +1,6 @@
-//! Icons for files and folders by name: [`Icon::for_entry`].
+//! Icons for files and folders by name ([`Icon::for_entry`]) and for the
+//! languages code fences name ([`Icon::for_language`], in GitHub's colors:
+//! [`language_color`]).
 //!
 //! The `mi-*` glyphs and the tables are VS Code's Material Icon Theme as
 //! Celestial Icons sets it up, in one color (`tools/icons/file-icons.ts`
@@ -16,6 +18,8 @@
 
 #[rustfmt::skip]
 mod table;
+
+use stencil_color::Rgb8;
 
 use crate::Icon;
 
@@ -61,6 +65,33 @@ impl Icon {
 				.unwrap_or(if exec { table::EXEC } else { table::FILE }),
 		}
 	}
+
+	/// The icon of the language a code fence names `name` (in any case): a VS
+	/// Code language id or alias (`rust`, `c#`), else a file extension (`rs`,
+	/// `tsx`); `None` for a name that is neither.
+	pub fn for_language(name: &str) -> Option<Self> {
+		let mut buf = [0_u8; TAIL];
+		let (name, whole) = lowercase(name, &mut buf);
+		if !whole {
+			return None;
+		}
+		find(&table::LANGS, name)
+			.or_else(|| find(&table::FILE_EXTS, name))
+			.or_else(|| find(&table::LANG_EXTS, name))
+	}
+}
+
+/// The color GitHub gives the language a code fence names `name` (in any
+/// case).
+///
+/// Languages sharing an icon keep their own (Bash green, Batch lime). One color
+/// serves light and dark, so a sheet holds it to a lightness that reads on its
+/// surface. `None` for plain text, languages GitHub leaves uncolored and
+/// extensions several languages share (`h`).
+pub fn language_color(name: &str) -> Option<Rgb8> {
+	let mut buf = [0_u8; TAIL];
+	let (name, whole) = lowercase(name, &mut buf);
+	whole.then(|| find(&table::COLORS, name)).flatten()
 }
 
 /// `name`'s last [`TAIL`] bytes (from a character boundary) ASCII-lowercased
@@ -93,7 +124,9 @@ fn extensions(name: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
-	use super::{Entry, Icon};
+	use stencil_color::Rgb8;
+
+	use super::{Entry, Icon, language_color};
 
 	const FILE: Entry = Entry::File { exec: false };
 
@@ -124,6 +157,45 @@ mod tests {
 		assert_eq!(Icon::for_entry("zzz", Entry::Folder { open: false }), Icon::MiFolder);
 		assert_eq!(Icon::for_entry("zzz", Entry::Folder { open: true }), Icon::MiFolderOpen);
 		assert_eq!(Icon::for_entry("src", FILE), Icon::MiFile);
+	}
+
+	#[test]
+	fn fences_name_languages_by_id_alias_or_extension() {
+		for (names, icon) in [
+			(&["rust", "Rust", "rs"][..], Icon::MiRust),
+			(&["typescript", "ts"], Icon::MiTypescript),
+			(&["bash", "sh", "shell", "console", "zsh"], Icon::MiConsole),
+			(&["c#", "csharp", "cs"], Icon::MiCsharp),
+			(&["text", "plaintext", "txt"], Icon::MiDocument),
+		] {
+			for name in names {
+				assert_eq!(Icon::for_language(name), Some(icon), "{name}");
+			}
+		}
+		assert_eq!(Icon::for_language("zzz"), None);
+		assert_eq!(Icon::for_language(""), None);
+		assert_eq!(Icon::for_language(&format!("{}.rs", "x".repeat(80))), None);
+	}
+
+	#[test]
+	fn fences_wear_their_languages_github_color() {
+		for (names, color) in [
+			(&["rust", "RS"][..], 0xdea584),
+			(&["ts", "tsx", "typescriptreact"], 0x3178c6),
+			// VS Code's names, GitHub's language.
+			(&["bash", "sh", "shellscript", "console"], 0x89e051),
+			// Bash's icon, a color of its own.
+			(&["bat"], 0xc1f12e),
+			// Claimed by several languages: the icon's.
+			(&["m", "objective-c"], 0x438eff),
+		] {
+			for name in names {
+				assert_eq!(language_color(name), Some(Rgb8::from_u32(color)), "{name}");
+			}
+		}
+		for name in ["text", "txt", "diff", "h", "zzz", ""] {
+			assert_eq!(language_color(name), None, "{name}");
+		}
 	}
 
 	#[test]

@@ -1,9 +1,11 @@
-//! Running the `git` executable: the commands every call starts from, the
-//! runner that waits for them, worktree discovery and the [`Repo`] calls
+//! Running git, the executable or the one in this process
+//! ([`crate::builtin`]): the commands every call starts from, the runner that
+//! waits for them, worktree discovery and the [`Repo`] calls
 //! built on them. Native only ([`crate::IN_PROCESS`]).
 
+#[cfg(hosts)]
+use std::io::Write as _;
 use std::{
-	io::Write as _,
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
 	time::Instant,
@@ -94,7 +96,10 @@ impl Repo {
 /// would point it at another repository are gone
 /// ([`stencil_vcs::git::AMBIENT_OVERRIDES`]).
 pub fn base_command(config: &GitConfig) -> Result<Command, GitError> {
-	let mut command = if config.program == "git" {
+	let mut command = if crate::builtin::selected(&config.program) {
+		// Never started: it carries the arguments and the environment.
+		Command::new(crate::builtin::PROGRAM)
+	} else if config.program == "git" {
 		Command::new(stencil_vcs::git::program::program().map_err(GitError::NoGit)?)
 	} else {
 		Command::new(&config.program)
@@ -139,13 +144,69 @@ pub fn base_command(config: &GitConfig) -> Result<Command, GitError> {
 /// Runs `command` (whose arguments are `args`, for errors) to completion,
 /// feeding `input` on stdin; returns stdout.
 pub fn run(
-	mut command: Command,
+	command: Command,
 	program: &str,
 	args: &[&str],
 	input: Option<&[u8]>,
 ) -> Result<Vec<u8>, GitError> {
+	let output = output(command, program, args, input)?;
+	if output.code == Some(0) {
+		return Ok(output.stdout);
+	}
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	let message = if stderr.trim().is_empty() {
+		String::from_utf8_lossy(&output.stdout).trim().to_owned()
+	} else {
+		stderr.trim().to_owned()
+	};
+	Err(GitError::Failed { args: args.join(" "), code: output.code, message })
+}
+
+/// What a git call answered.
+pub(crate) struct Answer {
+	/// Its exit code (`None` when killed by a signal).
+	pub code:   Option<i32>,
+	/// Its output.
+	pub stdout: Vec<u8>,
+	/// Its errors.
+	pub stderr: Vec<u8>,
+}
+
+/// Runs `command` as [`run`] does, whatever its exit code: in this process
+/// when `program` is the builtin git, else as a program.
+pub(crate) fn output(
+	command: Command,
+	program: &str,
+	args: &[&str],
+	input: Option<&[u8]>,
+) -> Result<Answer, GitError> {
 	let _span = tracing::debug_span!("git", cmd = subcommand(args)).entered();
 	let started = Instant::now();
+	let answer = if crate::builtin::selected(program) {
+		let output = crate::builtin::run_command(&command, input);
+		Answer { code: Some(output.code), stdout: output.stdout, stderr: output.stderr }
+	} else {
+		spawn(command, program, args, input)?
+	};
+	log_exit(args, answer.code, answer.stdout.len(), started);
+	Ok(answer)
+}
+
+/// No program can be started here.
+#[cfg(not(hosts))]
+fn spawn(_: Command, program: &str, _: &[&str], _: Option<&[u8]>) -> Result<Answer, GitError> {
+	let source = std::io::ErrorKind::Unsupported.into();
+	Err(GitError::Spawn { program: program.to_owned(), source })
+}
+
+/// Starts `command` and waits for it, feeding it `input`.
+#[cfg(hosts)]
+fn spawn(
+	mut command: Command,
+	program: &str,
+	args: &[&str],
+	input: Option<&[u8]>,
+) -> Result<Answer, GitError> {
 	command.stdout(Stdio::piped()).stderr(Stdio::piped());
 	if input.is_some() {
 		command.stdin(Stdio::piped());
@@ -181,17 +242,7 @@ pub fn run(
 		tracing::warn!(program, cmd = subcommand(args), error = %source, "cannot wait for git");
 		GitError::Spawn { program: program.to_owned(), source }
 	})?;
-	log_exit(args, output.status.code(), output.stdout.len(), started);
-	if output.status.success() {
-		return Ok(output.stdout);
-	}
-	let stderr = String::from_utf8_lossy(&output.stderr);
-	let message = if stderr.trim().is_empty() {
-		String::from_utf8_lossy(&output.stdout).trim().to_owned()
-	} else {
-		stderr.trim().to_owned()
-	};
-	Err(GitError::Failed { args: args.join(" "), code: output.status.code(), message })
+	Ok(Answer { code: output.status.code(), stdout: output.stdout, stderr: output.stderr })
 }
 
 /// Logs how a git call ended: its subcommand and our own flags (never

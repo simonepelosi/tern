@@ -15,6 +15,9 @@ pub(super) struct GlassShape {
 	pub(super) radius: f32,
 	/// Its short side, local px.
 	pub(super) short:  f32,
+	/// Guaranteed-interior rect `[x0, y0, x1, y1]` (local px) where distance to
+	/// the boundary is `>= max(band, 16.0)`; inverted when disabled.
+	pub(super) inner:  [f32; 4],
 }
 
 /// One region of a glass batch ([`Canvas::glass`]).
@@ -52,12 +55,34 @@ impl Canvas {
 					row: self.push_shape(&interior, Vec2::ZERO),
 					radius,
 					short: bounds.w.min(bounds.h),
+					inner: [1.0, 1.0, -1.0, -1.0],
 				}
 			},
-			None => GlassShape {
-				row:    self.push_rrect_shape(shape, radii.clamped(&shape)),
-				radius: corner(&shape, &radii),
-				short:  shape.w.min(shape.h),
+			None => {
+				let r = radii.clamped(&shape);
+				let radius = corner(&shape, &radii);
+				// `16.0` mirrors the rim-bead cutoff in `glass.wgsl`. For a
+				// circular corner of radius `R`, a point inset by `d` along both
+				// axes is at distance `(sqrt(2) - 1) * R + sqrt(2) * (d - R)` ->
+				// safe inset `(1 - 1/sqrt(2)) * R + reach / sqrt(2) ≈ 0.293 * R +
+				// 0.708 * reach`.
+				let reach = Glass::band(radius).max(16.0);
+				let max_r = [r.tl, r.tr, r.br, r.bl]
+					.into_iter()
+					.map(|c| c.x.max(c.y))
+					.fold(0.0_f32, f32::max);
+				let inset = reach.max(0.293 * max_r + 0.708 * reach) + 0.5;
+				let inner = if shape.w > 2.0 * inset && shape.h > 2.0 * inset {
+					[shape.x + inset, shape.y + inset, shape.right() - inset, shape.bottom() - inset]
+				} else {
+					[1.0, 1.0, -1.0, -1.0]
+				};
+				GlassShape {
+					row: self.push_rrect_shape(shape, r),
+					radius,
+					short: shape.w.min(shape.h),
+					inner,
+				}
 			},
 		}
 	}
@@ -79,13 +104,28 @@ impl Canvas {
 		release: bool,
 		tight: bool,
 	) -> Tex {
-		let (wide, _, factor) =
-			self.blur_low(sh, device, src, ext, glass.sigma() * scale, true, ops, release);
+		let faces: Vec<_> = slots
+			.iter()
+			.map(|slot| glass.face(slot.shape.short))
+			.collect();
+		let frosted = faces.iter().all(|f| f.tone[0] == 0.0 && f.tone[1] == 0.0);
+		let sigma = glass.sigma() * scale;
+		let (src_use, ext_use, folded) = if release && frosted {
+			match self.fold_downsample(sh, device, src, ext, sigma, ops) {
+				Some((t, w, f)) => (t, w, f as f32),
+				None => (src, ext, 1.0),
+			}
+		} else {
+			(src, ext, 1.0)
+		};
+		let (wide, _, blur_factor) =
+			self.blur_low(sh, device, src_use, ext_use, sigma / folded, true, ops, release);
+		let factor = blur_factor * folded;
 		let target = Tex::Pool(self.acquire(sh, device, ext[0], ext[1]));
 		let draws = slots
 			.iter()
-			.map(|slot| {
-				let face = glass.face(slot.shape.short);
+			.zip(&faces)
+			.map(|(slot, face)| {
 				let mut light = face.light;
 				light[1] = Glass::band(slot.shape.radius);
 				let [x, y, w, h] = slot.rect;
@@ -97,12 +137,16 @@ impl Canvas {
 				p.v[2] = light;
 				p.v[3] = [x as f32, y as f32, (x + w) as f32, (y + h) as f32];
 				p.v[4] = [factor, face.cap, 0.0, 0.0];
+				p.v[7] = slot.shape.inner;
 				(self.push_fparams(p), if tight { slot.scissor } else { slot.rect })
 			})
 			.collect();
-		ops.push(Op::Glass { target, extent: ext, src, aux: wide, slots: draws });
-		if release && wide != src {
+		ops.push(Op::Glass { target, extent: ext, src: src_use, aux: wide, slots: draws });
+		if release && wide != src_use {
 			self.release(wide);
+		}
+		if release && src_use != src {
+			self.release(src_use);
 		}
 		target
 	}

@@ -2743,6 +2743,12 @@ vi = "không phải UTF-8"
 zh-Hans = "不是 UTF-8 编码"
 zh-Hant = "不是 UTF-8 編碼"
 
+[data_docx.table_too_large]
+en = "The Word document contains a table with too many rows or columns"
+
+[data_docx.output_too_large]
+en = "The Word document is too large to display as Markdown"
+
 [data_docx.part_too_large]
 en = "the part is too large"
 ar = "حجم الجزء أكبر من المسموح"

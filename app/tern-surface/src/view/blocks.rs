@@ -52,7 +52,7 @@ pub(super) fn sync_region(cx: &mut Cx<'_>, id: &str, el: NodeId, reflow: bool) -
 		.st
 		.nodes
 		.remove_entry(id)
-		.unwrap_or_else(|| (id.to_owned().into(), Mounted::new(node, el)));
+		.unwrap_or_else(|| (id.to_owned().into(), Mounted::new(node, el, doc.birth_epoch(node))));
 	let force = cx.st.look.force;
 	let epoch = doc.node_epoch(node);
 	let subtree = doc.subtree_epoch(node);
@@ -104,6 +104,7 @@ pub(super) fn sync_region(cx: &mut Cx<'_>, id: &str, el: NodeId, reflow: bool) -
 	if reflow || fresh {
 		rewrap(cx, node);
 	}
+	estimate_unfolded(cx);
 	// A new child list or new units leave the engine's window as of the old
 	// ones: the units mounted, followed to where they are now, stay until
 	// the next layout says what it wants.
@@ -130,6 +131,7 @@ pub(super) fn sync_region(cx: &mut Cx<'_>, id: &str, el: NodeId, reflow: bool) -
 	if decor || mounted || unfolded || force {
 		fold::sync(cx, el, &changed, unfolded);
 		thoughts::sync(cx, node, decor);
+		estimate_unfolded(cx);
 	}
 	// Seating the runs can change their units (a line leaving at once): the
 	// items and the window follow in this sync.
@@ -205,7 +207,10 @@ impl Blocks {
 			self.folded.insert(Arc::clone(id))
 		} else {
 			let unfolded = self.folded.remove(&**id);
-			self.unfolded |= unfolded;
+			if unfolded {
+				self.unfolded = true;
+				self.wraps.mark_unfolded(id);
+			}
 			unfolded
 		};
 		self.regroup |= changed && !self.decorated.contains(&**id);
@@ -731,10 +736,15 @@ pub(super) fn blocks(cx: &mut Cx<'_>, node: &Node, rebuild: bool, decor: &mut bo
 				// Covered by `fresh`: every listed block has both.
 				continue;
 			};
+			let folded = b.folded.contains(&**id);
 			let wraps = &mut b.wraps;
 			cx.ui
 				.restamp_item(main, key, doc.subtree_epoch(block).stamp(), || {
-					wraps.rows(doc, id, cols).max(ESTIMATE_LINES) * line
+					if folded {
+						ESTIMATE_LINES * line
+					} else {
+						wraps.rows(doc, id, cols).max(ESTIMATE_LINES) * line
+					}
 				});
 			let sig = decor_sig(doc, block);
 			if *old_sig != sig {
@@ -770,8 +780,35 @@ fn rewrap(cx: &mut Cx<'_>, node: &Node) {
 	let ids = node.children();
 	for &i in &b.units {
 		let id = &ids[i];
+		if b.folded.contains(&**id) {
+			continue;
+		}
 		let px = b.wraps.rows(doc, id, cols).max(ESTIMATE_LINES) * line;
 		cx.ui.set_item_estimate(main, b.keys[id], px);
+	}
+}
+
+/// Restores real content-row estimates for blocks that were skipped while
+/// folded (`boxless`) and have since unfolded.
+fn estimate_unfolded(cx: &mut Cx<'_>) {
+	if cx.st.transcript.blocks.wraps.deferred.is_empty() {
+		return;
+	}
+	let main = cx.st.regions[0];
+	let cols = cx.cols(cx.ui.node(main).layout().width);
+	let line = cx.st.text_line();
+	let doc = cx.doc();
+	let b = &mut cx.st.transcript.blocks;
+	let deferred = std::mem::take(&mut b.wraps.deferred);
+	for id in deferred {
+		if b.folded.contains(&*id) {
+			continue;
+		}
+		let Some(&key) = b.keys.get(&id) else {
+			continue;
+		};
+		let px = b.wraps.rows(doc, &id, cols).max(ESTIMATE_LINES) * line;
+		cx.ui.set_item_estimate(main, key, px);
 	}
 }
 
@@ -853,7 +890,14 @@ pub(super) fn regroup(cx: &mut Cx<'_>, node: &Node, fresh: bool) -> bool {
 			Slot::Cold(k) => (cold[k].key, u64::from(cold[k].height.to_bits())),
 		}),
 		|item, _| match slot(cold, item) {
-			Slot::Unit(u) => wraps.rows(doc, &ids[units[u]], cols).max(ESTIMATE_LINES) * line,
+			Slot::Unit(u) => {
+				let id = &ids[units[u]];
+				if folded.contains(&**id) {
+					ESTIMATE_LINES * line
+				} else {
+					wraps.rows(doc, id, cols).max(ESTIMATE_LINES) * line
+				}
+			},
 			Slot::Cold(k) => cold[k].height,
 		},
 	);
@@ -872,7 +916,15 @@ pub(super) fn regroup(cx: &mut Cx<'_>, node: &Node, fresh: bool) -> bool {
 /// these, reading a block's content again only once its `subtree` stamp
 /// moved.
 #[derive(Default)]
-pub struct Wraps(HashMap<Arc<str>, Derived<Wrap>>);
+pub struct Wraps {
+	blocks:   HashMap<Arc<str>, Derived<Wrap>>,
+	/// Per-child caches for large composite blocks (`children.len() > 16` or
+	/// `subtree_content() > 64`), so editing one child re-walks only that
+	/// child instead of every sibling.
+	children: HashMap<Arc<str>, HashMap<Arc<str>, Derived<Wrap>>>,
+	/// Blocks unfolded since the last estimate refresh (skipped while folded).
+	deferred: Vec<Arc<str>>,
+}
 
 impl Wraps {
 	/// The rows block `id`'s content takes wrapped at `cols` columns,
@@ -883,20 +935,77 @@ impl Wraps {
 			return 0.0;
 		};
 		let epoch = doc.subtree_epoch(block);
-		if let Some(cache) = self.0.get_mut(&**id) {
-			return cache.update(epoch, |_| Wrap::of(doc, block)).rows(cols);
+		if let Some(wrap) = self.blocks.get(&**id).and_then(|c| c.get(epoch)) {
+			return wrap.rows(cols);
 		}
+		let wrap = self.compute(doc, id, block);
+		let rows = wrap.rows(cols);
+		if let Some(cache) = self.blocks.get_mut(&**id) {
+			cache.update(epoch, |_| wrap);
+		} else {
+			let mut cache = Derived::default();
+			cache.update(epoch, |_| wrap);
+			self.blocks.insert(Arc::clone(id), cache);
+		}
+		rows
+	}
+
+	/// Cached mount cost for block `id` at its current subtree epoch, if any.
+	fn cost(&self, doc: &Document, id: &str) -> Option<usize> {
+		let block = doc.get(id)?;
 		self
-			.0
-			.entry(Arc::clone(id))
-			.or_default()
-			.update(epoch, |_| Wrap::of(doc, block))
-			.rows(cols)
+			.blocks
+			.get(id)?
+			.get(doc.subtree_epoch(block))
+			.map(|wrap| wrap.cost)
+	}
+
+	/// Marks `id` as needing its real estimate after unfolding from a folded
+	/// (boxless) state.
+	fn mark_unfolded(&mut self, id: &Arc<str>) {
+		self.deferred.push(Arc::clone(id));
+	}
+
+	fn compute(&mut self, doc: &Document, id: &Arc<str>, block: &Node) -> Wrap {
+		let kids = block.children();
+		let composite = !kids.is_empty() && (kids.len() > 16 || block.subtree_content() > 64);
+		if !composite {
+			self.children.remove(&**id);
+			return Wrap::of(doc, block);
+		}
+		let child_cache = self.children.entry(Arc::clone(id)).or_default();
+		let mut acc = Wrap::own(block);
+		for child_id in kids {
+			let Some(child) = doc.get(child_id) else {
+				continue;
+			};
+			if child.subtree_content() == 0 {
+				continue;
+			}
+			let child_epoch = doc.subtree_epoch(child);
+			let child_wrap = if let Some(entry) = child_cache.get_mut(&**child_id) {
+				entry.update(child_epoch, |_| Wrap::of(doc, child))
+			} else {
+				child_cache
+					.entry(Arc::clone(child_id))
+					.or_default()
+					.update(child_epoch, |_| Wrap::of(doc, child))
+			};
+			acc.add(child_wrap);
+		}
+		if child_cache.len() > kids.len() {
+			let live: HashSet<&str> = kids.iter().map(Arc::as_ref).collect();
+			child_cache.retain(|cid, _| live.contains(&**cid));
+		}
+		acc.compute_cost();
+		acc
 	}
 
 	/// Forgets the blocks `keep` turns down.
 	pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
-		self.0.retain(|id, _| keep(id));
+		self.blocks.retain(|id, _| keep(id));
+		self.children.retain(|id, _| self.blocks.contains_key(id));
+		self.deferred.retain(|id| keep(id));
 	}
 }
 
@@ -912,6 +1021,9 @@ struct Wrap {
 	/// Rows at any width an estimate wraps at (at least [`ESTIMATE_COLS`]):
 	/// the lines no wider, terminal lines and diff hunk heads.
 	fixed: usize,
+	/// Total display cells across all lines, kept so `Wrap` is strictly
+	/// additive across children when deriving `cost`.
+	total: usize,
 	/// Mount credits, counted along with the estimate, independent of wrapping.
 	cost:  usize,
 	/// The cells of each line wider than [`ESTIMATE_COLS`].
@@ -921,24 +1033,45 @@ struct Wrap {
 impl Wrap {
 	/// Counts `block`'s subtree ([`content_lines`]).
 	fn of(doc: &Document, block: &Node) -> Self {
-		let mut fixed = 0;
-		let mut wide = Vec::new();
-		let mut total = 0;
-		content_lines(doc, block, |cells, filled| {
-			total += cells;
-			if cells > ESTIMATE_COLS {
-				wide.push(u32::try_from(cells).unwrap_or(u32::MAX));
-			} else if cells > 0 || filled {
-				fixed += 1;
-			}
-		});
+		let mut wrap = Self { fixed: 0, total: 0, cost: 1, wide: Vec::new() };
+		content_lines(doc, block, |cells, filled| wrap.push_line(cells, filled));
+		wrap.compute_cost();
+		wrap
+	}
+
+	/// Counts only `node`'s own content props without recursing into children.
+	fn own(node: &Node) -> Self {
+		let mut wrap = Self { fixed: 0, total: 0, cost: 1, wide: Vec::new() };
+		{
+			let mut lines = Lines { col: 0, line: |cells, filled| wrap.push_line(cells, filled) };
+			node_content_lines(node, &mut lines);
+		}
+		wrap.compute_cost();
+		wrap
+	}
+
+	fn push_line(&mut self, cells: usize, filled: bool) {
+		self.total += cells;
+		if cells > ESTIMATE_COLS {
+			self.wide.push(u32::try_from(cells).unwrap_or(u32::MAX));
+		} else if cells > 0 || filled {
+			self.fixed += 1;
+		}
+	}
+
+	fn add(&mut self, other: &Self) {
+		self.fixed += other.fixed;
+		self.total += other.total;
+		self.wide.extend_from_slice(&other.wide);
+	}
+
+	fn compute_cost(&mut self) {
 		// Short rows and long wrapped prose both cost work to draw. Reuse
 		// this scan rather than reading a reply again on every window shift.
-		let cost = (fixed + wide.len())
+		self.cost = (self.fixed + self.wide.len())
 			.div_ceil(16)
-			.max(total.div_ceil(1024))
+			.max(self.total.div_ceil(1024))
 			.max(1);
-		Self { fixed, cost, wide }
 	}
 
 	/// The rows it takes wrapped at `cols` columns.
@@ -954,15 +1087,16 @@ impl Wrap {
 	}
 }
 
-/// Walks the lines of `block`'s subtree as wrapped-height estimates count
-/// them: its texts split at newlines, terminal lines (a row each) and diff
-/// lines. `line` takes each line's cells (a wide character, CJK or emoji,
-/// takes two) and whether it takes a row even when empty: every line but a
-/// text's last.
-fn content_lines(doc: &Document, block: &Node, line: impl FnMut(usize, bool)) {
-	let mut lines = Lines { col: 0, line };
-	let mut stack = vec![block];
-	while let Some(node) = stack.pop() {
+/// Feeds `node`'s own content props (`text`, `lines`, `hunks`) into `lines`,
+/// returning whether `node` carried any of those props.
+fn node_content_lines<F: FnMut(usize, bool)>(node: &Node, lines: &mut Lines<F>) -> bool {
+	let has_text = node.has_text();
+	let has_lines = node.has_lines();
+	let has_hunks = node.has_hunks();
+	if !(has_text || has_lines || has_hunks) {
+		return false;
+	}
+	if has_text {
 		match node.prop("text") {
 			Some(Value::String(s)) => lines.text(s),
 			Some(Value::Array(spans)) => {
@@ -978,29 +1112,48 @@ fn content_lines(doc: &Document, block: &Node, line: impl FnMut(usize, bool)) {
 			},
 			_ => {},
 		}
-		if let Some(Value::Array(rows)) = node.prop("lines") {
-			for _ in rows {
-				(lines.line)(0, true);
+	}
+	if has_lines && let Some(Value::Array(rows)) = node.prop("lines") {
+		for _ in rows {
+			(lines.line)(0, true);
+		}
+	}
+	if has_hunks && let Some(Value::Array(hunks)) = node.prop("hunks") {
+		// A diff's lines wrap: one row each at least.
+		for hunk in hunks {
+			(lines.line)(0, true);
+			for diff_line in hunk
+				.get("lines")
+				.and_then(Value::as_array)
+				.into_iter()
+				.flatten()
+			{
+				let cells = diff_line
+					.as_str()
+					.map_or_default(stencil_textbuf::segment::width);
+				(lines.line)(cells, true);
 			}
 		}
-		if let Some(Value::Array(hunks)) = node.prop("hunks") {
-			// A diff's lines wrap: one row each at least.
-			for hunk in hunks {
-				(lines.line)(0, true);
-				for diff_line in hunk
-					.get("lines")
-					.and_then(Value::as_array)
-					.into_iter()
-					.flatten()
-				{
-					let cells = diff_line
-						.as_str()
-						.map_or_default(stencil_textbuf::segment::width);
-					(lines.line)(cells, true);
-				}
-			}
+	}
+	true
+}
+
+/// Walks the lines of `block`'s subtree as wrapped-height estimates count
+/// them: its texts split at newlines, terminal lines (a row each) and diff
+/// lines. `line` takes each line's cells (a wide character, CJK or emoji,
+/// takes two) and whether it takes a row even when empty: every line but a
+/// text's last.
+fn content_lines(doc: &Document, block: &Node, line: impl FnMut(usize, bool)) {
+	if block.subtree_content() == 0 {
+		return;
+	}
+	let mut lines = Lines { col: 0, line };
+	let mut stack = vec![block];
+	while let Some(node) = stack.pop() {
+		let own = u32::from(node_content_lines(node, &mut lines));
+		if node.subtree_content() > own {
+			stack.extend(doc.children(node).filter(|c| c.subtree_content() > 0));
 		}
-		stack.extend(doc.children(node));
 	}
 }
 
@@ -1299,20 +1452,26 @@ fn mount_block(cx: &mut Cx<'_>, id: &Arc<str>) -> Option<(NodeId, bool)> {
 	// anyway) or keeps the stub it has; `sync_node` hydrates it in place
 	// when the fold opens.
 	if cx.st.transcript.blocks.folded.contains(&**id) {
+		let node = cx.doc().get(id)?;
+		let born = cx.doc().birth_epoch(node);
 		if let Some(m) = cx.st.nodes.get_mut(&**id) {
-			m.drawn = cx.st.walk.pass;
-			return Some((m.el, false));
+			if m.born == born {
+				m.drawn = cx.st.walk.pass;
+				return Some((m.el, false));
+			}
+			// A delete and add can reuse the wire id between draws. Its
+			// previous element and children are not this block's stub.
+			drop_node(cx.ui, cx.st, cx.surface.doc(), id);
 		}
 		if cx.st.walk.orphans.contains_key(&**id) {
 			return sync_node(cx, id).map(|el| (el, false));
 		}
-		let node = cx.doc().get(id)?;
 		let el = cx.ui.create(kinds::tag(node));
 		cx.ui.add_class(el, "sf");
 		cx.ui.add_class(el, "sf-work");
 		cx.ui.add_class(el, "sf-folded");
 		cx.ui.set_attr(el, "data-id", id.to_string());
-		let mut m = Mounted::new(node, el);
+		let mut m = Mounted::new(node, el, born);
 		m.folded_stub = true;
 		m.drawn = cx.st.walk.pass;
 		cx.st.nodes.insert(id.to_string(), m);
@@ -1377,9 +1536,7 @@ fn paced(
 		if held.contains(&u) || blocks.folded.contains(&**id) {
 			0
 		} else {
-			doc.get(id)
-				.and_then(|block| blocks.wraps.0.get(id)?.get(doc.subtree_epoch(block)))
-				.map_or(1, |wrap| wrap.cost)
+			blocks.wraps.cost(doc, id).unwrap_or(1)
 		}
 	};
 	let charge = |range: Range<usize>| range.map(cost).sum::<usize>();

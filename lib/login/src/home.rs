@@ -89,7 +89,9 @@ thread_local! {
 #[derive(Debug)]
 pub struct Home {
 	/// The directory.
-	dir: PathBuf,
+	dir:  PathBuf,
+	/// Whether the directory outlives this value ([`Home::at`]).
+	kept: bool,
 }
 
 impl Home {
@@ -104,7 +106,7 @@ impl Home {
 		let dir = std::env::temp_dir().join(format!("stencil-home-{id}-{random:016x}"));
 		stencil_os::fs::private_dirs().create(&dir)?;
 		// Removed again should a step below fail.
-		let mut home = Self { dir };
+		let mut home = Self { dir, kept: false };
 		// The temporary directory is reached through a symlink on macOS
 		// (`/var`): what keys files by their resolved path (file blocks) must
 		// find them under the prefix `HOME` has, to show them as `~/…`.
@@ -122,9 +124,27 @@ impl Home {
 		Ok(home)
 	}
 
+	/// The home already at `dir`, which stays when this drops: the demo
+	/// computer's, on a device whose app has no home of its own to show.
+	///
+	/// # Errors
+	/// When `dir` or its temporary directory cannot be made or resolved.
+	pub fn at(dir: &Path) -> io::Result<Self> {
+		let home = Self { dir: dir.canonicalize()?, kept: true };
+		stencil_os::fs::private_dirs()
+			.recursive(true)
+			.create(home.tmp())?;
+		Ok(home)
+	}
+
 	/// The directory: `HOME`.
 	pub fn path(&self) -> &Path {
 		&self.dir
+	}
+
+	/// Whether the directory stays when this drops ([`Home::at`]).
+	pub const fn is_kept(&self) -> bool {
+		self.kept
 	}
 
 	/// Its temporary directory: `TMPDIR`.
@@ -168,6 +188,9 @@ impl Drop for Home {
 		const TRIES: u32 = 10;
 		/// The wait before another try.
 		const PAUSE: std::time::Duration = std::time::Duration::from_millis(25);
+		if self.kept {
+			return;
+		}
 		sweep();
 		{
 			let mut removed = REMOVED.lock();

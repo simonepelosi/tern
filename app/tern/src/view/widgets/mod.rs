@@ -237,16 +237,16 @@ fn external(app: &Tern) -> bool {
 		})
 }
 
-/// Whether the user put the bar away ([`toggle`]), or `None` with no bar
-/// to put away: none in this window ([`has_bar`]), or no widget in it.
+/// Whether the user put the bar away in this window ([`toggle`]), or `None`
+/// with no bar to put away: none in this window ([`has_bar`]), or no widget
+/// in it.
 pub fn hidden(app: &Tern) -> Option<bool> {
 	let settings = &app.session.settings;
 	(has_bar(app) && (!settings.widgets.is_empty() || external(app)))
-		.then_some(settings.widgets_hidden)
+		.then_some(app.session.window_chrome().widgets_hidden)
 }
 
-/// Puts the bar away, keeping its widgets, or shows it again, and saves it
-/// ([`Settings::widgets_hidden`](crate::settings::Settings::widgets_hidden)).
+/// Puts this window's widget bar away, keeping its widgets, or shows it again.
 /// The editor closes first; a toast names the keys that bring the bar back.
 pub fn toggle(app: &mut Tern) {
 	let Some(hidden) = hidden(app) else {
@@ -255,7 +255,7 @@ pub fn toggle(app: &mut Tern) {
 	if editing(app) {
 		done(app);
 	}
-	app.session.set_widgets_hidden(!hidden);
+	app.change_chrome(|c| c.widgets_hidden = !hidden);
 	if !hidden {
 		let keys = super::commands::Command::WidgetBar.shortcut();
 		let sub = if keys.is_empty() {
@@ -1033,5 +1033,47 @@ mod tests {
 		done(&mut app);
 		assert_eq!(hidden(&app), Some(false));
 		assert!(app.ui.has_class(html, "tn-widgets") && app.ui.has_class(html, "tn-w-cwd"));
+	}
+
+	#[test]
+	fn each_window_hides_or_shows_its_own_widget_bar() {
+		let window = |settings: Settings| {
+			let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+			app.ui.set_viewport(1280.0, 800.0, 1.0);
+			app.render();
+			app.ui.update(0.0);
+			app
+		};
+		let mut base = Settings::default();
+		base.widgets = vec![Placed::new("cwd"), Placed::new("clock")];
+		let (mut a, mut b) = (window(base.clone()), window(base));
+
+		toggle(&mut a);
+		crate::settings::publish(&a.session.settings);
+		assert!(b.session.follow_saved().is_some(), "the other window takes the save on");
+		sync(&mut b);
+		assert_eq!((hidden(&a), hidden(&b)), (Some(true), Some(false)));
+		assert_eq!(
+			hidden(&window(a.session.settings.clone())),
+			Some(true),
+			"a new window starts hidden"
+		);
+
+		toggle(&mut b);
+		crate::settings::publish(&b.session.settings);
+		assert_eq!(hidden(&b), Some(true));
+
+		// Opening the widget editor in window A unhides only A's bar.
+		edit(&mut a);
+		done(&mut a);
+		crate::settings::publish(&a.session.settings);
+		assert!(b.session.follow_saved().is_some(), "the other window takes the save on");
+		sync(&mut b);
+		assert_eq!((hidden(&a), hidden(&b)), (Some(false), Some(true)));
+		assert_eq!(
+			hidden(&window(a.session.settings.clone())),
+			Some(false),
+			"a new window starts shown"
+		);
 	}
 }

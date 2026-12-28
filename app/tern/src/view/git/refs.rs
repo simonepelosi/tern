@@ -703,7 +703,6 @@ fn clear_filter(app: &mut Tern) {
 fn fold(app: &mut Tern, kind: Kind, folded: bool) {
 	if app.git.refs.query.trim().is_empty() {
 		set_folded(app, kind, folded);
-		app.session.save_settings();
 	} else if folded {
 		app.git.refs.shut.insert(kind);
 	} else {
@@ -712,13 +711,14 @@ fn fold(app: &mut Tern, kind: Kind, folded: bool) {
 	sync(app);
 }
 
-/// Folds or unfolds section `kind` in the settings (not saved).
+/// Folds or unfolds section `kind` in this window.
 pub fn set_folded(app: &mut Tern, kind: Kind, folded: bool) {
-	let list = &mut app.session.settings.git.sidebar_folded;
-	list.retain(|k| k != kind.key());
-	if folded {
-		list.push(kind.key().to_owned());
-	}
+	app.change_chrome(|c| {
+		c.refs_folded.retain(|k| k != kind.key());
+		if folded {
+			c.refs_folded.push(kind.key().to_owned());
+		}
+	});
 }
 
 /// Whether the tab (its filter or list) has keyboard focus.
@@ -753,7 +753,7 @@ pub fn state(app: &Tern) -> serde_json::Value {
 		.collect();
 	serde_json::json!({
 		"filter": app.git.refs.query,
-		"folded": app.session.settings.git.sidebar_folded,
+		"folded": app.session.window_chrome().refs_folded,
 		"sections": sections,
 	})
 }
@@ -763,9 +763,8 @@ pub fn state(app: &Tern) -> serde_json::Value {
 fn folded(app: &Tern, kind: Kind) -> bool {
 	if app.git.refs.query.trim().is_empty() {
 		app.session
-			.settings
-			.git
-			.sidebar_folded
+			.window_chrome()
+			.refs_folded
 			.iter()
 			.any(|k| k == kind.key())
 	} else {
@@ -1847,6 +1846,24 @@ mod tests {
 	use std::cmp::Ordering;
 
 	use super::{Item, Keys, Meta, Row, fold_line, least, nest, stash_label, version_cmp};
+
+	#[cfg(native)]
+	#[test]
+	fn folding_refs_does_not_change_another_open_window() {
+		use super::{Kind, Tern, folded, set_folded};
+		use crate::{session::Session, settings};
+
+		let window = |settings| Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let mut a = window(settings::Settings::default());
+		let mut b = window(settings::Settings::default());
+		set_folded(&mut a, Kind::Branches, true);
+		settings::publish(&a.session.settings);
+		assert!(b.session.follow_saved().is_some());
+
+		assert!(folded(&a, Kind::Branches));
+		assert!(!folded(&b, Kind::Branches));
+		assert!(folded(&window(a.session.settings.clone()), Kind::Branches));
+	}
 
 	fn leaf(name: &&str, label: String, depth: u8) -> Row {
 		Row {

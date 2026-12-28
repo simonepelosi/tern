@@ -6,7 +6,7 @@
 //! code for its index, on both sides, and the title for its back
 //! (`view::park`).
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 /// Most chars an icon has.
 const ICON_MAX: usize = 8;
@@ -14,14 +14,27 @@ const ICON_MAX: usize = 8;
 const CODE_MAX: usize = 8;
 
 /// A title in the card form, in pieces ([`Pane::mark`](super::Pane::mark)).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark<'a> {
 	/// The icon picturing the work.
 	pub icon:  Glyph,
 	/// 1-8 capitals or digits naming it (`FLAKY`, `Z3`).
-	pub code:  &'a str,
+	pub code:  Cow<'a, str>,
 	/// The title after the card.
-	pub title: &'a str,
+	pub title: Cow<'a, str>,
+}
+
+fn split(title: &str) -> Option<(Glyph, &str, &str)> {
+	let (head, title) = title.split_once(": ")?;
+	let (icon, code) = head.split_once(' ')?;
+	let title = title.trim();
+	let icon_ok =
+		(1..=ICON_MAX).contains(&icon.chars().count()) && icon.chars().all(|c| !c.is_ascii());
+	let code_ok = (1..=CODE_MAX).contains(&code.len())
+		&& code
+			.bytes()
+			.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+	(icon_ok && code_ok && !title.is_empty()).then(|| (Glyph::new(icon), code, title))
 }
 
 impl<'a> Mark<'a> {
@@ -29,20 +42,24 @@ impl<'a> Mark<'a> {
 	/// none of them ASCII, a space, the code, `: ` and a title. An ordinary
 	/// title with a colon (`Fix: the parser`) has none.
 	pub fn of(title: &'a str) -> Option<Self> {
-		let (head, title) = title.split_once(": ")?;
-		let (icon, code) = head.split_once(' ')?;
-		let title = title.trim();
-		let icon_ok =
-			(1..=ICON_MAX).contains(&icon.chars().count()) && icon.chars().all(|c| !c.is_ascii());
-		let code_ok = (1..=CODE_MAX).contains(&code.len())
-			&& code
-				.bytes()
-				.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-		(icon_ok && code_ok && !title.is_empty()).then(|| Self {
-			icon: Glyph::new(icon),
-			code,
-			title,
-		})
+		let (icon, code, title) = split(title)?;
+		Some(Self { icon, code: Cow::Borrowed(code), title: Cow::Borrowed(title) })
+	}
+
+	/// [`Self::of`] over a borrowed or owned title, borrowing without
+	/// allocating when `title` is borrowed.
+	pub fn of_cow(title: Cow<'a, str>) -> Option<Self> {
+		match title {
+			Cow::Borrowed(s) => Self::of(s),
+			Cow::Owned(s) => {
+				let (icon, code, rest) = split(&s)?;
+				Some(Self {
+					icon,
+					code: Cow::Owned(code.to_owned()),
+					title: Cow::Owned(rest.to_owned()),
+				})
+			},
+		}
 	}
 }
 
@@ -82,13 +99,16 @@ mod tests {
 	use super::Mark;
 
 	/// `title`'s icon, code and title, when it is in the card form.
-	fn parts(title: &str) -> Option<(String, &str, &str)> {
-		Mark::of(title).map(|m| (m.icon.as_str().to_owned(), m.code, m.title))
+	fn parts(title: &str) -> Option<(String, String, String)> {
+		Mark::of(title)
+			.map(|m| (m.icon.as_str().to_owned(), m.code.into_owned(), m.title.into_owned()))
 	}
 
 	#[test]
 	fn a_card_form_title_splits_into_icon_code_and_title() {
-		let card = |icon: &str, code, title| Some((String::from(icon), code, title));
+		let card = |icon: &str, code: &str, title: &str| {
+			Some((icon.to_owned(), code.to_owned(), title.to_owned()))
+		};
 		assert_eq!(
 			parts("🧪 FLAKY: Fix flaky park tests"),
 			card("🧪", "FLAKY", "Fix flaky park tests")

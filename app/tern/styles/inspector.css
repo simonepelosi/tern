@@ -262,8 +262,8 @@
 	.selected .ai-sub {
 		color: var(--t2);
 	}
-	/* the tray's state colors (omp-fleet.css, omp-tray.css). working: the accent; waiting on its own agents or jobs:
-	   the accent at rest; queued: an outline; failed: red; done: a grey tick */
+	/* working: the accent (--live in the tray, omp-fleet.css); waiting on its own agents or jobs: the accent at rest;
+	   queued: an outline; failed: red; done: a grey tick */
 	.ai-mark {
 		flex: none;
 		display: flex;

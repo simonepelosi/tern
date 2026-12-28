@@ -16,7 +16,7 @@
 
 use std::{
 	fs::File,
-	io::{self, Read},
+	io::{self, Read, Write as _},
 	process::ExitCode,
 	str::FromStr,
 };
@@ -32,7 +32,8 @@ fn main() -> ExitCode {
 	match run() {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(message) => {
-			eprintln!("bench: {message}");
+			// With stderr gone too, the exit code alone reports the failure.
+			let _ = writeln!(io::stderr().lock(), "bench: {message}");
 			ExitCode::from(2)
 		},
 	}
@@ -64,12 +65,17 @@ fn run() -> Result<(), String> {
 	} else {
 		Box::new(File::open(&data).map_err(|err| format!("{data}: {err}"))?)
 	};
+	let stats = std::env::var_os("TERN_BENCH_STATS").is_some();
 	let read = match action.as_str() {
 		"+terminal-stream" => {
 			let config = Config { scrollback_lines: scrollback, surfaces: true, ..Config::default() };
 			let mut stream = Stream::new(cols, rows, config);
 			let read = feed_all(&mut *input, |bytes| stream.feed(bytes));
 			stream.settle();
+			if stats {
+				let m = stream.mem_stats();
+				writeln!(io::stderr().lock(), "STATS {m:?}").map_err(|err| format!("stderr: {err}"))?;
+			}
 			read
 		},
 		"+terminal-parser" => {

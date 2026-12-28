@@ -11,8 +11,8 @@ use std::{
 };
 
 use parking_lot::Mutex;
-#[cfg(windows)]
-use stencil_color::Rgb8;
+#[cfg(any(windows, test))]
+use stencil_color::LcdInk;
 use stencil_color::{Rgba, Rgba8};
 use stencil_hash::HashSet;
 use stencil_math::Affine2;
@@ -700,13 +700,12 @@ pub trait GlyphSource {
 		}
 	}
 
-	/// The subpixel (`ClearType`) variant of grayscale glyph `key` for text in
-	/// `ink`: the key of a [`GlyphFormat::Lcd`] image the renderer draws
-	/// instead where each of a pixel's color stripes can blend on its own
-	/// (an opaque backing, on the display's pixel grid), keeping `key`
-	/// elsewhere. `None` (the default) draws `key` everywhere.
-	#[cfg(windows)]
-	fn subpixel(&mut self, _key: GlyphKey, _ink: Rgb8) -> Option<GlyphKey> {
+	/// The subpixel (`ClearType`) variant of grayscale glyph `key` for the
+	/// LCD ink bucket: a [`GlyphFormat::Lcd`] image drawn where the pixel's
+	/// stripes can blend on their own (an opaque backing on the display's
+	/// pixel grid). `None` (the default) draws `key` everywhere.
+	#[cfg(any(windows, test))]
+	fn subpixel(&mut self, _key: GlyphKey, _ink: LcdInk) -> Option<GlyphKey> {
 		None
 	}
 }
@@ -722,7 +721,7 @@ pub struct RunGlyphs<'a> {
 	/// Its solid ink when it draws without effects: the ink its glyphs'
 	/// subpixel variants are for (`GlyphSource::subpixel`).
 	#[cfg(windows)]
-	pub ink:    Option<Rgb8>,
+	pub ink:    Option<LcdInk>,
 }
 
 /// A positioned glyph.
@@ -2451,10 +2450,28 @@ impl Scene {
 		self.paths.iter().map(|&at| self.command(at as usize))
 	}
 
-	/// The ordered glyph-key fold already computed when recording this command.
-	pub(crate) fn local_glyph_keys(&self, cmd: usize) -> u64 {
+	/// The ordered glyph-key fold already computed when recording this command,
+	/// advancing a monotonic cursor into `glyph_runs`.
+	#[inline]
+	pub(crate) fn local_glyph_keys_at(&self, cmd: usize, cursor: &mut usize) -> u64 {
+		if let Some(&(at, keys)) = self.glyph_runs.get(*cursor)
+			&& at == cmd
+		{
+			*cursor += 1;
+			return keys;
+		}
 		let i = self.glyph_runs.partition_point(|&(at, _)| at < cmd);
+		*cursor = i + 1;
 		self.glyph_runs[i].1
+	}
+
+	#[inline]
+	pub(crate) fn glyph_run_cursor(&self, start: usize) -> usize {
+		if start == 0 || self.glyph_runs.is_empty() {
+			0
+		} else {
+			self.glyph_runs.partition_point(|&(at, _)| at < start)
+		}
 	}
 
 	/// Each physically indexed glyph run in logical order.
@@ -2482,7 +2499,7 @@ impl Scene {
 					glyphs,
 					#[cfg(windows)]
 					ink: match cmd {
-						Cmd::Glyphs { paint: PaintRef::Solid(c), .. } => Some(c.to_rgba8().rgb()),
+						Cmd::Glyphs { paint: PaintRef::Solid(c), .. } => Some(c.to_rgba8().rgb().into()),
 						_ => None,
 					},
 				}

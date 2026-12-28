@@ -417,6 +417,33 @@ impl Rail {
 		Some(hit)
 	}
 
+	/// Like [`Self::press_at`], except a press on the bare track centers the
+	/// thumb under `y`, holds it there for immediate 1:1 dragging, and returns
+	/// the centered scroll offset.
+	fn press_jump_at(&mut self, h: f32, y: f32, at: f32) -> Option<(Hit, Option<f64>)> {
+		let hit = self.hit(h, y)?;
+		match hit {
+			Hit::Mark(_) => {
+				self.held = None;
+				Some((hit, None))
+			},
+			Hit::Thumb => {
+				let (top, _) = self.thumb(h)?;
+				let mark = self.mark_at(h, y).map(|i| (i, at));
+				self.held = Some(Held::Thumb { grab: y - top, mark });
+				Some((hit, None))
+			},
+			Hit::Track(_) => {
+				let (_, len) = self.thumb(h)?;
+				let grab = len * 0.5;
+				let scrollable = (self.total - self.view).max(0.0);
+				let offset = scrollbar::offset_at(h, len, y - grab, scrollable);
+				self.held = Some(Held::Thumb { grab, mark: None });
+				Some((Hit::Track(offset), Some(offset)))
+			},
+		}
+	}
+
 	/// Follows a held press to `y` px down a track `h` px tall, at viewport
 	/// y `at` ([`drag`]).
 	fn drag_to(&mut self, h: f32, y: f32, at: f32) -> Option<Drag> {
@@ -513,6 +540,34 @@ impl Painted for Rail {
 		let snap = |v: f32| (v * scale).round() / scale;
 		let solid = gfx::Paint::Solid;
 		let w = c.w;
+		let mut animating = false;
+		// Pass 1: quiet change bands tucked to the left edge under the thumb,
+		// so dense git changes never obscure where the thumb sits.
+		for (i, m) in self.marks.iter().enumerate() {
+			if !m.tone.band() {
+				continue;
+			}
+			let (top, len) = self.span(c.h, m);
+			let y = c.y + snap(top);
+			let len = snap(len).max(1.0 / scale);
+			let hover = self.hovered(i, now);
+			let lit = self.lit(i, now);
+			animating |= (hover > 0.0 && hover < 1.0) || (lit > 0.0 && lit < 1.0);
+			let color = match m.tone {
+				Tone::Added => colors.add,
+				Tone::Deleted => colors.del,
+				_ => colors.chg,
+			};
+			let band_w = (2.0 + hover).min(w);
+			let rect = gfx::Rect::new(c.x, y, band_w, len);
+			cx.scene.fill(rect, gfx::Radii::all(1.0), &solid(color));
+			if lit > 0.0 {
+				let stripe = gfx::Rect::new(c.x, y, 2.0f32.min(w), len.max(4.0));
+				let paint = solid(colors.lit.with_alpha(colors.lit.a() * lit));
+				cx.scene.fill(stripe, gfx::Radii::all(1.0), &paint);
+			}
+		}
+		// Pass 2: viewport thumb, always cleanly legible over change bands.
 		if let Some((top, len)) = self.thumb(c.h) {
 			let r = gfx::Rect::new(c.x, c.y + top, w, len);
 			cx.scene
@@ -525,9 +580,13 @@ impl Painted for Rail {
 				}
 			}
 		}
-		let mut animating = false;
+		// Pass 3: point ticks (find, occurrences, diagnostics) and landmarks
+		// over the thumb.
 		let mut last: Option<(Tone, f32)> = None;
 		for (i, m) in self.marks.iter().enumerate() {
+			if m.tone.band() {
+				continue;
+			}
 			let (top, len) = self.span(c.h, m);
 			let y = c.y + snap(top);
 			let len = snap(len).max(1.0 / scale);
@@ -535,27 +594,11 @@ impl Painted for Rail {
 			let lit = self.lit(i, now);
 			animating |= (hover > 0.0 && hover < 1.0) || (lit > 0.0 && lit < 1.0);
 			// Points landing on the device pixel of the one before add nothing.
-			if !m.tone.band() && lit == 0.0 && hover == 0.0 && last == Some((m.tone, y)) {
+			if lit == 0.0 && hover == 0.0 && last == Some((m.tone, y)) {
 				continue;
 			}
 			last = Some((m.tone, y));
 			match m.tone {
-				Tone::Added | Tone::Deleted | Tone::Changed => {
-					let color = match m.tone {
-						Tone::Added => colors.add,
-						Tone::Deleted => colors.del,
-						_ => colors.chg,
-					};
-					let left = 4.0f32.min(w / 3.0) - hover;
-					let right = 3.0f32.min(w / 3.0) - hover;
-					let rect = gfx::Rect::new(c.x + left, y, (w - left - right).max(MIN_MARK), len);
-					cx.scene.fill(rect, gfx::Radii::all(1.0), &solid(color));
-					if lit > 0.0 {
-						let stripe = gfx::Rect::new(c.x + 0.5, y, 2.0, len.max(4.0));
-						let paint = solid(colors.lit.with_alpha(colors.lit.a() * lit));
-						cx.scene.fill(stripe, gfx::Radii::all(1.0), &paint);
-					}
-				},
 				Tone::Found | Tone::Occurrence | Tone::Error | Tone::Warning => {
 					let color = match m.tone {
 						Tone::Found => colors.find,
@@ -574,6 +617,7 @@ impl Painted for Rail {
 					let rect = gfx::Rect::new(c.x + w - 2.0 - dash, y, dash, len);
 					cx.scene.fill(rect, gfx::Radii::all(1.0), &solid(color));
 				},
+				Tone::Added | Tone::Deleted | Tone::Changed => unreachable!(),
 			}
 		}
 		if animating {
@@ -670,6 +714,18 @@ pub fn press(doc: &mut Document, el: NodeId, ev: &Event) -> Option<Hit> {
 		doc.add_class(el, "drag");
 	}
 	Some(hit)
+}
+
+/// Like [`press`], except a press on the bare track immediately centers and
+/// grabs the thumb for 1:1 dragging, returning the jumped scroll offset.
+pub fn press_jump(doc: &mut Document, el: NodeId, ev: &Event) -> Option<(Hit, Option<f64>)> {
+	let (h, y) = track(doc, el, ev.y);
+	let result = doc.painted_mut::<Rail>(el)?.press_jump_at(h, y, ev.y)?;
+	if !matches!(result.0, Hit::Mark(_)) {
+		doc.set_pointer_capture(el);
+		doc.add_class(el, "drag");
+	}
+	Some(result)
 }
 
 /// A move of the pointer while a press holds the rail: where it took the
@@ -851,5 +907,18 @@ mod tests {
 		r.replace([a.lit(true)], 2000.0);
 		assert_eq!(r.lit(0, 2000.0), 0.0);
 		assert_eq!(r.lit(0, 2000.0 + EASE_MS), 1.0);
+	}
+
+	#[test]
+	fn press_jump_centers_the_thumb_and_drags_from_there() {
+		// 500px track, 100/1000 view/total -> 50px thumb, 450px travel over 900
+		// scrollable.
+		let mut r = rail(0.0, &[]);
+		let (hit, jumped) = r.press_jump_at(500.0, 250.0, 250.0).expect("track press");
+		assert_eq!(hit, Hit::Track(450.0));
+		assert_eq!(jumped, Some(450.0));
+		assert_eq!(r.drag_to(500.0, 475.0, 475.0), Some(Drag::Thumb(900.0)));
+		assert_eq!(r.drag_to(500.0, 25.0, 25.0), Some(Drag::Thumb(0.0)));
+		assert_eq!(r.let_go(), None);
 	}
 }

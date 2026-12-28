@@ -23810,6 +23810,9 @@ vi = "Không thể tin cậy khóa mới của {name}"
 zh-Hans = "无法将 {name} 的新密钥设为受信任"
 zh-Hant = "無法將 {name} 的新金鑰設為受信任"
 
+[cli.session_hosts.demo_computer]
+en = "Demo computer"
+
 [cli.session_hosts.could_not_remember_the_host]
 en = "Could not remember the host"
 ar = "تعذّر حفظ المضيف"

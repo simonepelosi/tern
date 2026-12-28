@@ -541,6 +541,12 @@ impl Presenter {
 					return effects;
 				}
 			},
+			Frame::Patch(patch) => {
+				if !self.patch_rgba(wl, &patch) {
+					effects.frame_done = true;
+					return effects;
+				}
+			},
 			Frame::Dmabuf(dmabuf) => {
 				let key = dmabuf.key;
 				let fallback = self.read_back || wl.globals.dmabuf.is_none();
@@ -870,6 +876,60 @@ impl Presenter {
 			.zip(frame.rgba.as_chunks::<4>().0)
 		{
 			*to = [from[2], from[1], from[0], from[3]];
+		}
+		slot.busy = true;
+		self.shown = Shown::Shm(index);
+		true
+	}
+
+	/// Applies dirty-region RGBA8 updates into a free slot (seeding from the
+	/// previously shown slot when switching buffers) and makes it the one shown.
+	fn patch_rgba(&mut self, wl: &Conn, patch: &crate::WebPatch) -> bool {
+		let prev = match self.shown {
+			Shown::Shm(idx)
+				if self.shm[idx]
+					.as_ref()
+					.is_some_and(|s| s.width == patch.width && s.height == patch.height) =>
+			{
+				Some(idx)
+			},
+			_ => None,
+		};
+		let Some(prev_idx) = prev else {
+			return false;
+		};
+		let Some(index) = self.slot(wl, patch.width, patch.height) else {
+			return false;
+		};
+		let stride = patch.width as usize * 4;
+		if index != prev_idx {
+			let len = self.shm[prev_idx].as_ref().expect("prev exists").len;
+			let src = self.shm[prev_idx].as_ref().expect("prev exists").map;
+			let dst = self.shm[index].as_ref().expect("slot exists").map;
+			// SAFETY: distinct mapped slots of equal length `len`.
+			unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+		}
+		let slot = self.shm[index].as_mut().expect("just found");
+		// SAFETY: `slot.map` maps `slot.len == stride * height` writable bytes.
+		let to = unsafe { std::slice::from_raw_parts_mut(slot.map, slot.len) };
+		for (rect, bytes) in &patch.regions {
+			let row_bytes = rect.width as usize * 4;
+			for r in 0..rect.height as usize {
+				let dst_off = (rect.y as usize + r) * stride + rect.x as usize * 4;
+				let src_off = r * row_bytes;
+				if let (Some(dst), Some(src)) =
+					(to.get_mut(dst_off..dst_off + row_bytes), bytes.get(src_off..src_off + row_bytes))
+				{
+					for (d, s) in dst
+						.as_chunks_mut::<4>()
+						.0
+						.iter_mut()
+						.zip(src.as_chunks::<4>().0)
+					{
+						*d = [s[2], s[1], s[0], s[3]];
+					}
+				}
+			}
 		}
 		slot.busy = true;
 		self.shown = Shown::Shm(index);

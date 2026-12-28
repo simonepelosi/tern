@@ -682,6 +682,12 @@ impl Chat {
 		matches!(self, Self::Console)
 	}
 
+	/// Whether code block heads are icons unless their node says otherwise:
+	/// not Console's, which spell the fence out (```` ```rust ````).
+	pub(crate) const fn icon_heads(self) -> bool {
+		!matches!(self, Self::Console)
+	}
+
 	/// The class the regions carry.
 	const fn class(self) -> &'static str {
 		match self {
@@ -1083,6 +1089,13 @@ pub enum Output {
 		/// What happened.
 		act:   crate::notes::NoteAct,
 	},
+}
+
+impl Output {
+	/// Whether it is the user's input for the program, lost if it is dropped.
+	pub const fn is_input(&self) -> bool {
+		matches!(self, Self::Event(_) | Self::Typed(_) | Self::Escape | Self::Press(_))
+	}
 }
 
 /// What a commit chip's hover card shows of its commit, as the host found
@@ -1497,6 +1510,8 @@ pub struct Mounted {
 	pub el:                 NodeId,
 	/// Where container kinds put their children (default: `el`).
 	pub slot:               Option<NodeId>,
+	/// The birth of this node, even if it is only a folded stub.
+	born:                   EpochId,
 	/// The `version` drawn.
 	pub version:            Option<EpochId>,
 	/// The `subtree` stamp drawn.
@@ -1849,7 +1864,7 @@ pub(crate) struct Look {
 	chat: Chat,
 	/// The chat style the regions carry: [`Env::chat`] while the surface is
 	/// chat-styled ([`Surface::chat_styled`]), else none.
-	skin: Option<Chat>,
+	pub(crate) skin: Option<Chat>,
 	/// [`Env::chat_width`] the DOM was drawn with.
 	chat_width: ChatWidth,
 	/// [`Env::intro`] the DOM was drawn with.

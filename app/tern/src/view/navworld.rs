@@ -184,10 +184,7 @@ impl Nav {
 				}
 				return Ok(Settle::After(TRAVEL_MS));
 			},
-			Self::TabsAutohide(on) => {
-				app.session.settings.tabs_autohide = on.on();
-				app.session.save_settings();
-			},
+			Self::TabsAutohide(on) => super::sidebar::set_hidden(app, on.on()),
 			Self::TabsResizable(on) => {
 				app.session.settings.tabs_resizable = on.on();
 				app.session.save_settings();

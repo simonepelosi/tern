@@ -6,6 +6,59 @@ use web_time::Instant;
 
 use crate::{Document, NodeId, anim, css, gfx, input, layout, paint, style, text};
 
+/// Retired uploads leave the renderer before the next scene uses them.
+fn keep_image(entry: &mut crate::tree::ImageEntry, renderer: &mut gfx::Renderer) -> bool {
+	if entry.size != [0, 0] {
+		return true;
+	}
+	if let Some(id) = entry.uploaded.take() {
+		renderer.remove_image(id);
+	}
+	false
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn an_occluded_window_can_retire_its_last_image_without_uploading_the_next() {
+	let Ok(gpu) = gfx::Gpu::new() else {
+		return;
+	};
+	let mut renderer = gfx::Renderer::new(&gpu);
+	let mut doc = Document::new();
+	let pixel = || gfx::ImageData {
+		width:  1,
+		height: 1,
+		format: gfx::ImageFormat::Rgba8Premul,
+		bytes:  vec![255; 4],
+	};
+	let old = doc.add_image_for(doc.body(), pixel());
+	let late = doc.add_image_for(doc.body(), pixel());
+	doc.prepare_images(&mut renderer, &gpu);
+	doc.set_occluded(true);
+	doc.remove_image(old);
+	doc.release_removed_images(&mut renderer);
+	renderer.release_spares(&gpu);
+	assert!(!doc.images.contains_key(&old));
+	assert!(!doc.has_removed_images());
+
+	// A second page leaves after the window already gave up its spares.
+	let next = doc.add_image_for(doc.body(), pixel());
+	doc.remove_image(late);
+	assert!(doc.has_removed_images());
+	doc.release_removed_images(&mut renderer);
+	assert!(!doc.has_removed_images());
+	assert!(!doc.images.contains_key(&late));
+	assert!(doc.images[&next].pending.is_some());
+	assert!(doc.images[&next].uploaded.is_none());
+
+	doc.set_occluded(false);
+	doc.prepare_images(&mut renderer, &gpu);
+	doc.remove_image(next);
+	assert!(doc.has_removed_images());
+	doc.prepare_images(&mut renderer, &gpu);
+	assert!(!doc.has_removed_images());
+}
+
 /// The appearance and accessibility preferences a document follows
 /// ([`Document::set_preferences`]): the system's, unless the app keeps
 /// settings of its own.
@@ -904,15 +957,32 @@ impl Document {
 		}
 	}
 
+	/// Whether an uploaded image was removed since the last scene or trim.
+	#[cfg(target_os = "macos")]
+	pub const fn has_removed_images(&self) -> bool {
+		self.removed_images
+	}
+
+	/// Retires removed images without preparing a scene or uploading any
+	/// new ones. An occluded window can stop painting while it still owes
+	/// an engine the last frame it imported.
+	#[cfg(target_os = "macos")]
+	pub fn release_removed_images(&mut self, renderer: &mut gfx::Renderer) {
+		if std::mem::take(&mut self.removed_images) {
+			self.images.retain(|_, entry| keep_image(entry, renderer));
+		}
+	}
+
 	/// Uploads newly registered images (imports an engine's buffers, on
 	/// macOS), writes the regions [`Self::update_image`] rewrote into
 	/// uploaded ones and releases removed ones.
 	pub fn prepare_images(&mut self, renderer: &mut gfx::Renderer, gpu: &gfx::Gpu) {
+		#[cfg(target_os = "macos")]
+		{
+			self.removed_images = false;
+		}
 		self.images.retain(|_, entry| {
-			if entry.size == [0, 0] {
-				if let Some(id) = entry.uploaded.take() {
-					renderer.remove_image(id);
-				}
+			if !keep_image(entry, renderer) {
 				return false;
 			}
 			if let Some(data) = entry.pending.take() {

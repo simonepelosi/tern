@@ -725,6 +725,9 @@ pub struct NodeInput {
 	/// Document time (ms) of the last scroll of this container (overlay
 	/// scrollbar fade).
 	pub last_scroll: f64,
+	/// An element stands in for this container's vertical overlay scrollbar
+	/// ([`Document::replace_vertical_scrollbar`]).
+	pub(crate) own_bar: bool,
 	/// Rubber-band displacement of a scroll container's content past its
 	/// scroll range `[x, y]` in CSS px, in scroll-offset terms (negative past
 	/// the start, positive past the end): a touch pan stretching past an edge,
@@ -776,6 +779,7 @@ crate::lazy::vacant!(NodeInput, NodeInput {
 	scroll_revision:     0,
 	scroll_x:            0.0,
 	last_scroll:         0.0,
+	own_bar:             false,
 	overscroll:          gfx::Vec2::ZERO,
 	ime_off:             false,
 	secret:              false,
@@ -1123,9 +1127,9 @@ pub struct InputState {
 	/// Document time of the last selection drag autoscroll step, while the
 	/// pointer is past a scrollable edge ([`autoscroll`]).
 	autoscroll_at: Option<f64>,
-	/// The scroll container whose overlay scrollbar the pointer is over or
-	/// drags ([`scrollbar`]).
-	bar: Option<NodeId>,
+	/// The scroll container and axis (`0` horizontal, `1` vertical) whose
+	/// overlay scrollbar the pointer is over or drags ([`scrollbar`]).
+	bar: Option<(NodeId, usize)>,
 	/// Last pointer position in the window.
 	pointer: Option<gfx::Vec2>,
 	/// Changes that can affect a still pointer's target since the last hit
@@ -1350,6 +1354,15 @@ impl InputState {
 	/// The scroll container whose overlay scrollbar the pointer is over or
 	/// drags; paint shows it fully meanwhile.
 	pub const fn bar(&self) -> Option<NodeId> {
+		match self.bar {
+			Some((node, _)) => Some(node),
+			None => None,
+		}
+	}
+
+	/// The scroll container and axis (`0` horizontal, `1` vertical) whose
+	/// overlay scrollbar the pointer holds.
+	pub const fn bar_axis(&self) -> Option<(NodeId, usize)> {
 		self.bar
 	}
 
@@ -1559,6 +1572,8 @@ struct Press {
 	pos:      gfx::Vec2,
 	/// Where it went down (viewport CSS px).
 	origin:   gfx::Vec2,
+	/// A direct text drag moved far enough to autoscroll.
+	armed:    bool,
 	/// A handler prevented the `PointerDown` or a `PointerMove`: the document
 	/// handles the drag (a touch does not pan, unless `pans`).
 	claimed:  bool,

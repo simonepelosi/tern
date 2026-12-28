@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use stencil_hash::HashMap;
+
 use super::{Attr, Flavor, Lint, Rule, Rules, State, edit::key};
 use crate::schema::Severity;
 
@@ -36,6 +38,14 @@ const MAX_MACRO_DEPTH: usize = 8;
 
 pub(super) fn lint(rules: &Rules) -> Vec<Lint> {
 	let mut out = Vec::new();
+	let mut macros = MacroText {
+		definitions: rules
+			.macros
+			.iter()
+			.map(|m| (m.name.as_str(), m.attrs.as_slice()))
+			.collect(),
+		cache:       HashMap::default(),
+	};
 	for (i, r) in rules.rules.iter().enumerate() {
 		if star_misuse(&r.pattern) {
 			out.push(warn(
@@ -60,7 +70,7 @@ pub(super) fn lint(rules: &Rules) -> Vec<Lint> {
 					reinclude(rules, i, &mut out);
 				}
 			},
-			Flavor::Attributes => attributes(rules, i, &mut out),
+			Flavor::Attributes => attributes(r, i, &mut macros, &mut out),
 		}
 		repeats(rules, i, &mut out);
 	}
@@ -235,8 +245,7 @@ fn line_break(rules: &Rules) -> &'static str {
 }
 
 /// Attributes-file problems of rule `i`.
-fn attributes(rules: &Rules, i: usize, out: &mut Vec<Lint>) {
-	let r = &rules.rules[i];
+fn attributes<'a>(r: &'a Rule, i: usize, macros: &mut MacroText<'a>, out: &mut Vec<Lint>) {
 	if r.negated {
 		out.push(Lint {
 			severity: Severity::Error,
@@ -263,7 +272,8 @@ fn attributes(rules: &Rules, i: usize, out: &mut Vec<Lint>) {
 				fix: fix.map(|f| (f.to_owned(), format!("use {f}"))),
 				..warn(i, a.span.clone(), "crlf is deprecated; use text and eol")
 			});
-		} else if !KNOWN.contains(&a.name.as_str()) && !rules.macros.iter().any(|m| m.name == a.name)
+		} else if !KNOWN.contains(&a.name.as_str())
+			&& !macros.definitions.contains_key(a.name.as_str())
 		{
 			out.push(match closest(&a.name) {
 				Some(known) => Lint {
@@ -275,19 +285,13 @@ fn attributes(rules: &Rules, i: usize, out: &mut Vec<Lint>) {
 			});
 		}
 	}
-	let mut states = Vec::new();
-	expand(rules, &r.attrs, 0, &mut states);
-	let text_unset = states
+	let mut eols = r
+		.attrs
 		.iter()
-		.rev()
-		.find(|(n, _)| n == "text")
-		.is_some_and(|(_, s)| *s == State::Unset);
-	if text_unset {
-		for a in r
-			.attrs
-			.iter()
-			.filter(|a| a.name == "eol" && matches!(a.state, State::Value(_)))
-		{
+		.filter(|a| a.name == "eol" && matches!(a.state, State::Value(_)))
+		.peekable();
+	if eols.peek().is_some() && macros.unsets_text(&r.attrs, MAX_MACRO_DEPTH) == Some(true) {
+		for a in eols {
 			out.push(warn(i, a.span.clone(), "eol has no effect: text is unset"));
 		}
 	}
@@ -299,20 +303,39 @@ fn name_span(a: &Attr) -> std::ops::Range<usize> {
 	start..start + a.name.len()
 }
 
-/// `attrs` with set macros expanded, in order.
-fn expand(rules: &Rules, attrs: &[Attr], depth: usize, out: &mut Vec<(String, State)>) {
-	for a in attrs {
-		out.push((a.name.clone(), a.state.clone()));
-		if a.state != State::Set || depth >= MAX_MACRO_DEPTH {
-			continue;
-		}
-		if let Some(m) = rules.macros.iter().rev().find(|m| m.name == a.name) {
-			expand(rules, &m.attrs, depth + 1, out);
-		} else if a.name == "binary" {
-			for name in ["diff", "merge", "text"] {
-				out.push((name.to_owned(), State::Unset));
+/// The last definition of each macro and its `text` effect at each remaining
+/// depth.
+struct MacroText<'a> {
+	definitions: HashMap<&'a str, &'a [Attr]>,
+	cache:       HashMap<(&'a str, usize), Option<bool>>,
+}
+
+impl<'a> MacroText<'a> {
+	/// Whether the last `text` assignment unsets it; `None` means no assignment.
+	fn unsets_text(&mut self, attrs: &'a [Attr], remaining: usize) -> Option<bool> {
+		attrs.iter().rev().find_map(|attr| {
+			let name = attr.name.as_str();
+			if remaining > 0 && attr.state == State::Set {
+				if let Some(&definition) = self.definitions.get(name) {
+					// Remaining depth decreases even on a cycle; each summary is
+					// computed once.
+					let key = (name, remaining);
+					let unset = if let Some(&cached) = self.cache.get(&key) {
+						cached
+					} else {
+						let unset = self.unsets_text(definition, remaining - 1);
+						self.cache.insert(key, unset);
+						unset
+					};
+					if unset.is_some() {
+						return unset;
+					}
+				} else if name == "binary" {
+					return Some(true);
+				}
 			}
-		}
+			(name == "text").then_some(attr.state == State::Unset)
+		})
 	}
 }
 

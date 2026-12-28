@@ -31,19 +31,18 @@ use super::{ProofDomain, agent, ssh_config::HostConfig};
 
 /// `authorized_keys` options that restrict nothing a proof grants.
 ///
-/// The login it admits forwards no ports, agents or X11 and runs no
-/// `~/.ssh/rc`. An entry with any other option (`command=`, `from=`,
-/// `restrict`, `no-pty`, `cert-authority`, …) is ignored: it cannot be
-/// honored. `no-touch-required` and `verify-required` are honored by
-/// [`verify`] ([`SkRequirement::OPTIONS`]). The checks from here on are the
-/// server's (feature `server`).
+/// The login it admits forwards no agents or X11 and runs no `~/.ssh/rc`.
+/// An entry with any other option (`command=`, `from=`, `restrict`,
+/// `no-pty`, `cert-authority`, …) is ignored: it cannot be honored.
+/// `no-touch-required` and `verify-required` are honored by [`verify`]
+/// ([`SkRequirement::OPTIONS`]), `no-port-forwarding` by whoever acts on
+/// the [`Grant`] it returns ([`AuthorizedKey::PORT_FORWARDING_OPTIONS`]).
+/// The checks from here on are the server's (feature `server`).
 #[cfg(feature = "server")]
-pub const HARMLESS_OPTIONS: [&str; 10] = [
-	"no-port-forwarding",
+pub const HARMLESS_OPTIONS: [&str; 8] = [
 	"no-agent-forwarding",
 	"no-x11-forwarding",
 	"no-user-rc",
-	"port-forwarding",
 	"agent-forwarding",
 	"x11-forwarding",
 	"user-rc",
@@ -438,7 +437,8 @@ pub fn parse_authorized_keys(text: &str) -> Vec<AuthorizedKey> {
 }
 
 /// Whether every option on `entry` is honored: by construction
-/// ([`HARMLESS_OPTIONS`]), or by [`verify`] ([`SkRequirement::OPTIONS`]).
+/// ([`HARMLESS_OPTIONS`]), by [`verify`] ([`SkRequirement::OPTIONS`]) or
+/// through its [`Grant`] ([`AuthorizedKey::PORT_FORWARDING_OPTIONS`]).
 #[cfg(feature = "server")]
 fn honorable(entry: &AuthorizedKey) -> bool {
 	entry.options.iter().all(|opt| {
@@ -446,15 +446,27 @@ fn honorable(entry: &AuthorizedKey) -> bool {
 		HARMLESS_OPTIONS.contains(&name.as_str())
 			|| SkRequirement::OPTIONS
 				.iter()
+				.chain(&AuthorizedKey::PORT_FORWARDING_OPTIONS)
 				.any(|o| opt.eq_ignore_ascii_case(o))
 	})
 }
 
+/// What the `authorized_keys` entry a proof was checked against lets its
+/// login do; the service must hold the login to it.
+#[cfg(feature = "server")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grant {
+	/// Whether the service may open connections for the login
+	/// ([`AuthorizedKey::port_forwarding`]).
+	pub port_forwarding: bool,
+}
+
 /// Checks a proof: `offered` is authorized, `signature` (SSHSIG PEM) is by
-/// it, in `domain`'s namespace, over `message`.
+/// it, in `domain`'s namespace, over `message`. The first entry listing the
+/// key decides what the login may do.
 ///
-/// A security key's signature must also attest what the first entry listing
-/// the key asks ([`AuthorizedKey::sk_requirement`]).
+/// A security key's signature must also attest what that entry asks
+/// ([`AuthorizedKey::sk_requirement`]).
 ///
 /// # Errors
 /// The first [`Reject`] that applies.
@@ -466,7 +478,7 @@ pub fn verify(
 	authorized: &[AuthorizedKey],
 	signature: &str,
 	message: &[u8],
-) -> Result<(), Reject> {
+) -> Result<Grant, Reject> {
 	let Some(entry) = authorized.iter().find(|e| e.key.blob() == offered.blob()) else {
 		return Err(Reject::NotAuthorized);
 	};
@@ -482,7 +494,8 @@ pub fn verify(
 		.map_err(|e| match e {
 			sshkey::Error::NotAttested => Reject::NotAttested,
 			_ => Reject::BadSignature,
-		})
+		})?;
+	Ok(Grant { port_forwarding: entry.port_forwarding() })
 }
 
 // The service's checks and a Unix `ssh-agent`.
@@ -498,6 +511,8 @@ mod tests {
 	};
 	/// [`DOMAIN`]'s SSHSIG namespace.
 	const NAMESPACE: &str = DOMAIN.sshsig_namespace;
+	/// What an entry without options grants.
+	const FULL: Grant = Grant { port_forwarding: true };
 	/// No home: `Auto` finds no default key files there.
 	const NO_HOME: &str = "/nonexistent";
 
@@ -525,7 +540,7 @@ mod tests {
 		let (a, b, nonce) = ([1; 32], [2; 32], [3; 32]);
 		let message = transcript(&DOMAIN, &a, &nonce, "me", &pem);
 		let proof = credential(&me).sign(&DOMAIN, &message).expect("signs");
-		assert_eq!(verify(&DOMAIN, me.public(), &authorized, &proof, &message), Ok(()));
+		assert_eq!(verify(&DOMAIN, me.public(), &authorized, &proof, &message), Ok(FULL));
 		// Replayed on another connection (another exporter), for another
 		// user, or answering another nonce.
 		assert_eq!(
@@ -636,7 +651,7 @@ mod tests {
 		// User present.
 		let signed = agent_signature(reply(&data, 0x01, 7)).expect("decodes");
 		let signed = Sshsig::new(&sk, NAMESPACE, signed);
-		assert_eq!(verify(&DOMAIN, &sk, &authorized, &signed.to_pem(), &message), Ok(()));
+		assert_eq!(verify(&DOMAIN, &sk, &authorized, &signed.to_pem(), &message), Ok(FULL));
 		// The counter is signed: a proof claiming another one fails.
 		let mut forged = reply(&data, 0x01, 7);
 		let last = forged.len() - 1;
@@ -658,16 +673,40 @@ mod tests {
 		// Untouched: refused unless the entry waives the touch.
 		assert_eq!(check(&line(""), 0x00), Err(Reject::NotAttested));
 		assert_eq!(check(&line("no-port-forwarding "), 0x00), Err(Reject::NotAttested));
-		assert_eq!(check(&line("no-touch-required "), 0x00), Ok(()));
-		assert_eq!(check(&line("No-Touch-Required,no-agent-forwarding "), 0x00), Ok(()));
+		assert_eq!(check(&line("no-touch-required "), 0x00), Ok(FULL));
+		assert_eq!(check(&line("No-Touch-Required,no-agent-forwarding "), 0x00), Ok(FULL));
 		// An option it cannot honor still leaves the entry out.
 		assert_eq!(check(&line("no-touch-required,no-pty "), 0x00), Err(Reject::NotAuthorized));
 		// Asking for the user verified: a touch alone is refused.
 		assert_eq!(check(&line("verify-required "), 0x01), Err(Reject::NotAttested));
-		assert_eq!(check(&line("verify-required "), 0x05), Ok(()));
+		assert_eq!(check(&line("verify-required "), 0x05), Ok(FULL));
 		// The first entry listing the key decides.
 		let both = [line(""), line("no-touch-required ")].concat();
 		assert_eq!(check(&both, 0x00), Err(Reject::NotAttested));
+	}
+
+	#[test]
+	fn a_proof_grants_port_forwarding_as_the_first_entry_listing_its_key_says() {
+		let me = key("me");
+		let message = transcript(&DOMAIN, &[1; 32], &[2; 32], "me", &me.public().to_openssh());
+		let proof = credential(&me).sign(&DOMAIN, &message).expect("signs");
+		let line = |options: &str| format!("{options}{}\n", me.public().to_openssh());
+		let check = |text: &str| {
+			verify(&DOMAIN, me.public(), &parse_authorized_keys(text), &proof, &message)
+				.map(|grant| grant.port_forwarding)
+		};
+		assert_eq!(check(&line("")), Ok(true));
+		assert_eq!(check(&line("no-port-forwarding ")), Ok(false));
+		assert_eq!(check(&line("No-Port-Forwarding,no-agent-forwarding ")), Ok(false));
+		// The last of the two decides.
+		assert_eq!(check(&line("no-port-forwarding,port-forwarding ")), Ok(true));
+		assert_eq!(check(&line("port-forwarding,no-port-forwarding ")), Ok(false));
+		// Text in another option's value is no option.
+		assert_eq!(check(&line("environment=\"A=b,no-port-forwarding\" ")), Ok(true));
+		// The flag takes no value: the entry is left out, not widened.
+		assert_eq!(check(&line("no-port-forwarding=\"yes\" ")), Err(Reject::NotAuthorized));
+		assert_eq!(check(&[line("no-port-forwarding "), line("")].concat()), Ok(false));
+		assert_eq!(check(&[line(""), line("no-port-forwarding ")].concat()), Ok(true));
 	}
 
 	#[test]
@@ -806,7 +845,7 @@ mod tests {
 				.unwrap_or_else(|e| panic!("proof {i} by {}: {e}", credential.openssh()));
 			assert_eq!(
 				verify(&DOMAIN, credential.public(), authorized, &proof, &message),
-				Ok(()),
+				Ok(FULL),
 				"proof {i} by {}",
 				credential.openssh()
 			);

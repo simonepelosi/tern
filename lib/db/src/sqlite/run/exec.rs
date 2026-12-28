@@ -98,8 +98,10 @@ impl Run {
 	/// Executes the selected bytes `range` of `text` (Execute selection):
 	/// nothing after the selection runs, offsets stay those of `text`.
 	pub fn selection(conn: &Conn, text: &str, range: Range<usize>) -> Self {
-		let end = range.end.min(text.len());
-		Self::new(conn, text[..end].to_owned(), range.start.min(end), end)
+		// Only execute complete characters inside the selection.
+		let end = text.floor_char_boundary(range.end);
+		let start = text.ceil_char_boundary(range.start).min(end);
+		Self::new(conn, text[..end].to_owned(), start, end)
 	}
 
 	/// Executes the line holding byte `cursor` of `text` (Execute current
@@ -107,7 +109,7 @@ impl Run {
 	/// of the buffer) to the line's end; a statement running past the line
 	/// still runs to its end.
 	pub fn line(conn: &Conn, text: &str, cursor: usize) -> Self {
-		let cursor = cursor.min(text.len());
+		let cursor = text.floor_char_boundary(cursor);
 		let line_start = text[..cursor].rfind('\n').map_or_default(|i| i + 1);
 		let line_end = text[cursor..].find('\n').map_or(text.len(), |i| cursor + i);
 		let line_end = if text[..line_end].ends_with('\r') {
@@ -163,12 +165,16 @@ impl Run {
 	/// with that statement failing "Execution aborted by user", its keyword
 	/// marked.
 	pub fn refuse_commit(&mut self, conn: &mut Conn) -> Result<Statement> {
-		let (range, sql) = self.trimmed(self.pos, self.script.statement_end(self.pos));
-		let keyword = range.start..(range.start + 6).min(range.end);
+		let pending = &self.script.text[self.pos..];
+		let token = lexer::lex(pending)
+			.find(|t| !t.is_trivia())
+			.ok_or(Error::Interrupted)?;
+		let keyword = self.pos + token.span.start..self.pos + token.span.end;
+		let sql = token.text(pending);
 		let statement = Statement {
-			line:              self.line_of(range.start),
-			sql:               self.script.text[keyword.clone()].to_owned(),
-			kind:              lexer::statement_kind(&sql),
+			line:              self.line_of(keyword.start),
+			sql:               sql.to_owned(),
+			kind:              lexer::statement_kind(sql),
 			outcome:           Outcome::Error {
 				message: stencil_i18n::tr!("run.aborted").into_owned(),
 				offset:  None,
@@ -662,6 +668,28 @@ mod tests {
 	}
 
 	#[test]
+	fn declining_a_commit_marks_the_keyword_after_unicode_comments() {
+		let mut conn = memory("CREATE TABLE t(v);");
+		conn
+			.execute("INSERT INTO t VALUES (1)", Source::App)
+			.unwrap();
+		for (sql, keyword, kind) in [
+			("VaCuUm;", "VaCuUm", StatementKind::Vacuum),
+			("pragma user_version = 3;", "pragma", StatementKind::Pragma),
+		] {
+			let text = format!("SELECT 1;\n/*ab€*/ -- résumé\n  {sql}");
+			let mut run = Run::all(&conn, &text);
+			assert!(matches!(run.step(&mut conn).unwrap(), Some(Step::Statement(_))));
+			assert!(matches!(run.step(&mut conn).unwrap(), Some(Step::NeedsCommit { .. })));
+			let refused = run.refuse_commit(&mut conn).unwrap();
+			assert_eq!((refused.line, refused.kind), (3, kind));
+			assert_eq!(&text[refused.range], keyword);
+			assert_eq!(refused.sql, keyword);
+			assert!(run.done() && conn.dirty());
+		}
+	}
+
+	#[test]
 	fn defer_foreign_keys_runs_inside_the_transaction() {
 		let mut conn = memory("CREATE TABLE t(v);");
 		conn
@@ -763,6 +791,24 @@ mod tests {
 		assert_eq!(done[0].sql, "SELECT\n1;");
 		assert_eq!(Scope::Line.header("Query 1"), "-- EXECUTING LINE IN 'Query 1'\n--");
 		assert!(Run::all(&conn, " ; ").done());
+	}
+
+	#[test]
+	fn selection_and_line_scopes_respect_multibyte_boundaries() {
+		let mut conn = memory("");
+		let text = "先SELECT 'é';後";
+		let done = all(&mut conn, |c| Run::selection(c, text, 1..text.len() - 1));
+		assert_eq!(done.len(), 1);
+		assert_eq!(done[0].sql, "SELECT 'é';");
+		assert_eq!(&text[done[0].range.clone()], done[0].sql);
+		assert!(Run::selection(&conn, text, 1..2).done());
+
+		let text = "SELECT 1;\nSELECT '€';\nSELECT 3;";
+		let cursor = text.find('€').unwrap() + 1;
+		let done = all(&mut conn, |c| Run::line(c, text, cursor));
+		assert_eq!(done.len(), 1);
+		assert_eq!(done[0].line, 2);
+		assert_eq!(done[0].sql, "SELECT '€';");
 	}
 
 	#[test]

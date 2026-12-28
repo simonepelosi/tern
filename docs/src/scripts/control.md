@@ -275,7 +275,7 @@ in parentheses are optional.
 | `webcall <selector> {"op":"dialog","accept":<bool>}` | Answers a page dialog; optional `text` supplies prompt text. |
 | `webcall <selector> {"op":"files"[,"paths":<array\|null>]}` | Supplies chooser paths, or cancels. |
 | `webcall <selector> {"op":"downloads"[,"dir":<string\|null>]}` | Sets or clears the download directory. |
-| `webcall <selector> {"op":"allow"[,"hosts":<array\|null>]}` | Sets or clears the allowed-host list. |
+| `webcall <selector> {"op":"allow"[,"hosts":<array\|null>]}` | Restricts navigations and network loads to HTTP(S) URLs without user information at the listed hosts. `*.example.com` includes the domain and its subdomains; `null` or omission clears the restriction. |
 | `webcall <selector> {"op":"credentials"[,"username":<string>,"password":<string>]}` | Sets authentication credentials; both absent/null clears them, only one fails. |
 | `webcall <selector> {"op":"insecure","value":<bool>}` | Changes insecure-connection permission. |
 | `webcall <selector> {"op":"find","text":<string>[,"backwards":<bool>]}` | Finds `text` (any case, wrapping) with the engine's find: without `backwards` a new search from the top, with it the previous (`true`) or next (`false`) match; empty `text` ends the search. Returns `{count,current}` where the engine counts matches (`current` 1-based or null), else success. |

@@ -281,6 +281,28 @@ impl FontStyle {
 		}
 	}
 
+	/// Whether its text draws in it: a style turned off draws as regular
+	/// text. Regular text always does.
+	pub const fn drawn(self, s: &Settings) -> bool {
+		match self {
+			Self::Regular => true,
+			Self::Bold => s.font_style_bold,
+			Self::Italic => s.font_style_italic,
+			Self::BoldItalic => s.font_style_bold_italic,
+		}
+	}
+
+	/// [`Self::drawn`]'s setting, to change; `None` for regular text, which
+	/// has none.
+	pub const fn drawn_mut(self, s: &mut Settings) -> Option<&mut bool> {
+		match self {
+			Self::Regular => None,
+			Self::Bold => Some(&mut s.font_style_bold),
+			Self::Italic => Some(&mut s.font_style_italic),
+			Self::BoldItalic => Some(&mut s.font_style_bold_italic),
+		}
+	}
+
 	/// The CSS weight and italic its faces are matched at, over the
 	/// regular weight 400 (the grid draws bold 300 heavier, at least 700).
 	const fn matched(self) -> (f32, bool) {

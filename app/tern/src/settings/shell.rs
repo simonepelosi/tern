@@ -98,7 +98,7 @@ pub enum TabDir {
 #[serde(rename_all = "snake_case")]
 pub enum SplitDir {
 	/// Where the tab has room ([`crate::layout::Node::placement`]): side by
-	/// side first, then in rows.
+	/// side first, then stacked, the right column before the left.
 	#[default]
 	Auto,
 	/// Right of the focused block, its row sharing the width evenly.

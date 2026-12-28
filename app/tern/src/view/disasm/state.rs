@@ -318,10 +318,8 @@ pub struct LinearState {
 	pub viewport_h:        f32,
 	/// Viewport width in CSS px.
 	pub viewport_w:        f32,
-	/// Scrollbar thumb drag active.
-	pub dragging_thumb:    bool,
-	/// Pointer offset from thumb top when drag started.
-	pub drag_grab_offset:  f32,
+	/// Shared overlay scrollbar mounted on the linear view.
+	pub scrollbar:         Option<stencil_kit::ScrollbarHandle>,
 }
 
 impl LinearState {

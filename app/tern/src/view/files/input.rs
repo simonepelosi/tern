@@ -438,7 +438,7 @@ pub(super) fn set_title(app: &mut Tern, node: NodeId, i: usize) {
 /// ignored ones, at most [`DEEP_LIMIT`] new rows).
 pub fn toggle_row(app: &mut Tern, i: usize, deep: bool) {
 	let now = app.ui.now;
-	let view = filetree::view_of(&app.session.settings.file_tree);
+	let view = filetree::view_of(&app.session);
 	let files = &mut app.session.files;
 	let Some(root) = files.root_mut() else { return };
 	let filtering = root.filtering();
@@ -1054,7 +1054,7 @@ fn sibling(app: &Tern, i: usize, down: bool) -> Option<usize> {
 
 /// ⌘→: opens every listed folder.
 fn expand_all(app: &mut Tern) {
-	let view = filetree::view_of(&app.session.settings.file_tree);
+	let view = filetree::view_of(&app.session);
 	if let Some(root) = app.session.files.root_mut() {
 		let mut stack = vec![root.tree.root()];
 		while let Some(at) = stack.pop() {

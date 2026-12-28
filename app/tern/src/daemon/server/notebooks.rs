@@ -320,7 +320,7 @@ fn stop(kernels: Vec<Hosted>) {
 }
 
 /// Sends notebook session `id` `reply`.
-fn send_notebook(tx: &Outbox, id: u64, reply: &NotebookReply) {
+pub(super) fn send_notebook(tx: &Outbox, id: u64, reply: &NotebookReply) {
 	match serde_json::to_string(reply) {
 		Ok(json) => {
 			queue(tx, &Reply::Notebook { id, json });

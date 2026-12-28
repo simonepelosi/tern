@@ -547,11 +547,13 @@ fn parse_rar5(
 					));
 				}
 				let _host_os = read_vint(h, &mut cursor, extra_start)?;
-				let name_size = read_vint(h, &mut cursor, extra_start)? as usize;
-				if cursor + name_size > extra_start {
-					return Err(Error::Malformed("truncated RAR5 file name".into()));
-				}
-				let raw_name = std::str::from_utf8(&h[cursor..cursor + name_size])
+				let name_size = read_vint(h, &mut cursor, extra_start)?;
+				let name_end = usize::try_from(name_size)
+					.ok()
+					.and_then(|size| cursor.checked_add(size))
+					.filter(|&end| end <= extra_start)
+					.ok_or_else(|| Error::Malformed("truncated RAR5 file name".into()))?;
+				let raw_name = std::str::from_utf8(&h[cursor..name_end])
 					.map_err(|_| Error::Malformed("invalid UTF-8 in RAR5 name".into()))?
 					.to_owned();
 
@@ -619,10 +621,14 @@ fn parse_rar5(
 						5 => {
 							let _rtype = read_vint(h, &mut ecur, rec_end)?;
 							let _rflags = read_vint(h, &mut ecur, rec_end)?;
-							let tsize = read_vint(h, &mut ecur, rec_end)? as usize;
-							if ecur + tsize <= rec_end {
+							let tsize = read_vint(h, &mut ecur, rec_end)?;
+							if let Some(target_end) = usize::try_from(tsize)
+								.ok()
+								.and_then(|size| ecur.checked_add(size))
+								.filter(|&end| end <= rec_end)
+							{
 								link_target =
-									Some(String::from_utf8_lossy(&h[ecur..ecur + tsize]).into_owned());
+									Some(String::from_utf8_lossy(&h[ecur..target_end]).into_owned());
 							}
 						},
 						_ => {},

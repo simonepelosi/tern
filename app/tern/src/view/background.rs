@@ -308,7 +308,9 @@ mod tests {
 	use super::*;
 	use crate::{session::Session, settings::Settings};
 
-	const PHOTO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/goldens/fixtures/files/photo.jpg");
+	fn photo() -> PathBuf {
+		stencil_checkout::crate_dir!().join("goldens/fixtures/files/photo.jpg")
+	}
 
 	fn window(source: BackgroundSource) -> (Tern, flume::Receiver<()>) {
 		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
@@ -332,7 +334,7 @@ mod tests {
 	#[test]
 	fn a_covered_window_holds_both_in_flight_and_due_slides_until_visible() {
 		let folder = tempfile::tempdir().unwrap();
-		std::fs::copy(PHOTO, folder.path().join("a.jpg")).unwrap();
+		std::fs::copy(photo(), folder.path().join("a.jpg")).unwrap();
 		let second = folder.path().join("b.jpg");
 		std::fs::write(&second, b"not yet a picture").unwrap();
 		let source = BackgroundSource::Folder(folder.path().to_string_lossy().into_owned());
@@ -358,7 +360,7 @@ mod tests {
 		assert!(app.desktop.background.timer.is_none());
 		assert!(matches!(app.desktop.background.next, Some(Next::Draw(_))));
 		// Reading this slide while hidden would have discarded it as invalid.
-		std::fs::copy(PHOTO, second).unwrap();
+		std::fs::copy(photo(), second).unwrap();
 		app.ui.set_occluded(false);
 		tick(&mut app);
 		wait_for(&mut app, &rx, |bg| bg.frame.is_some_and(|f| f.current.key != first));
@@ -376,7 +378,7 @@ mod tests {
 	fn slides_wait_while_no_terminal_shows() {
 		let folder = tempfile::tempdir().unwrap();
 		for name in ["a.jpg", "b.jpg"] {
-			std::fs::copy(PHOTO, folder.path().join(name)).unwrap();
+			std::fs::copy(photo(), folder.path().join(name)).unwrap();
 		}
 		let source = BackgroundSource::Folder(folder.path().to_string_lossy().into_owned());
 		let (mut app, rx) = window(source);
@@ -425,7 +427,7 @@ mod tests {
 
 	#[test]
 	fn a_picture_follows_the_grid_as_it_becomes_an_agent_and_clears_immediately() {
-		let (mut app, rx) = window(BackgroundSource::File(PHOTO.into()));
+		let (mut app, rx) = window(BackgroundSource::File(photo().display().to_string()));
 		let (pane, _, grid) = app.stage.grid_handles().next().expect("shell");
 		let root = grid.root();
 		wait_for(&mut app, &rx, |bg| bg.frame.is_some());

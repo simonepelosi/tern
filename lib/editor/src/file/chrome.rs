@@ -330,6 +330,7 @@ impl FileView {
 				self.show_document_text(ui, doc);
 			}
 			self.tick_data(ui, Some(doc));
+			self.sync_contents(ui, doc);
 		} else {
 			self.tick_data(ui, None);
 		}
@@ -425,7 +426,28 @@ impl FileView {
 		if let Some(slides) = self.views.slides.filter(|_| self.mode == Mode::Slides) {
 			slides.with(ui, |ui, s| s.fit(ui));
 		}
+		self.reclaim_focus(ui);
 		self.fit_bar(ui);
+	}
+
+	/// Gives the shown view the keyboard when the toolbar control holding it
+	/// was disabled or is out of this frame's layout: a control keeps focus
+	/// while hidden, and typing would go nowhere.
+	fn reclaim_focus(&mut self, ui: &mut UiDocument) {
+		// On touch the text's focus raises the keyboard, which is the user's
+		// to ask for.
+		if self.touch.on {
+			return;
+		}
+		let bar = self.head.bar;
+		let Some(held) = ui.focused().filter(|&f| ui.ancestors(f).any(|a| a == bar)) else {
+			return;
+		};
+		let shown = |node: NodeId| ui.rect_now(node).raw().w > 0.0;
+		// A bar out of sight as a whole (a PiP strip) lost no control.
+		if shown(bar) && (!shown(held) || ui.attr(held, "disabled").is_some()) {
+			self.focus(ui);
+		}
 	}
 
 	/// Relabels mounted controls after the host's keymap changes.
@@ -565,6 +587,7 @@ impl FileView {
 		}
 		ui.set_attr(self.root, "data-kind", kind_name(spec.kind));
 		ui.set_attr(self.root, "data-mode", spec.mode.name());
+		self.sync_contents_button(ui);
 		ui.toggle_class(self.head.tools, "ed-off", !spec.tools);
 		self.head.fitting.widths = None;
 		self.sync_mode_toggle(ui, spec, &self.head.mode_keys);

@@ -209,6 +209,12 @@ impl Reaction for View {
 	}
 }
 
+/// Whether pane `pane` is parked with its face in sight
+/// ([`super::stage::keep_whole`]).
+pub(in crate::view) fn shows_face(app: &Tern, pane: u64) -> bool {
+	app.session.parked(pane) && face::shown(app, pane)
+}
+
 pub(in crate::view) fn install(app: &mut Tern) {
 	reactive::install::<View>(&mut app.ui, app.park.root(), ());
 }
@@ -696,7 +702,7 @@ mod tests {
 		let (mut app, _, right) = split_app();
 		app.session.settings.layout = Layout::Tiles;
 		app.session.settings.widgets = vec![Placed::new("clock")];
-		app.session.settings.park_pile_size = 1.5;
+		pile::size(&mut app, 1.5);
 		park(&mut app, right);
 		laid_out(&mut app);
 		app.ui.update(2000.0);
@@ -869,6 +875,8 @@ mod tests {
 		input(&mut app, InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
 		input(&mut app, InputEvent::PointerMove { x: x - 30.0, y: y - 4.0, pointer, mods });
 		input(&mut app, InputEvent::PointerMove { x: x - 200.0, y: y - 6.0, pointer, mods });
+		assert_eq!(app.session.window_chrome().park_pile, 0.5, "only a preview");
+		assert_eq!(app.session.settings.window_chrome().park_pile, 0.5);
 		input(&mut app, InputEvent::PointerUp { x: x - 200.0, y: y - 6.0, button, pointer, mods });
 		app.render();
 		assert!(app.pane_drag.dragging().is_none(), "no pane drag");
@@ -878,7 +886,9 @@ mod tests {
 		assert!((before.x - 200.0 - after.x).abs() < 0.5, "it followed the pointer");
 		let stage = app.ui.rect(app.stage.root()).raw();
 		let share = (after.center().x - stage.x) / stage.w;
-		assert!((app.session.settings.park_pile - share).abs() < 1e-3, "and keeps that place");
+		let kept = app.session.window_chrome().park_pile;
+		assert!((kept - share).abs() < 1e-3, "and keeps that place");
+		assert_eq!(app.session.settings.window_chrome().park_pile, kept);
 	}
 
 	/// A card dragged up with the secondary button grows the pile about its
@@ -909,6 +919,8 @@ mod tests {
 		input(&mut app, InputEvent::PointerMove { x, y: y - 120.0, pointer, mods });
 		app.render();
 		let grown = app.ui.rect(pile).raw();
+		assert_eq!(app.session.window_chrome().park_pile_size, 1.0, "only a preview");
+		assert_eq!(app.session.settings.window_chrome().park_pile_size, 1.0);
 		assert!((grown.w - 2.0 * before.w).abs() < 0.5, "120 px up doubles it");
 		let middle = |r: gfx::Rect| r.center().x;
 		assert!((middle(grown) - middle(before)).abs() < 0.5, "about its center");
@@ -917,12 +929,42 @@ mod tests {
 		input(&mut app, InputEvent::PointerMove { x, y: y + 360.0, pointer, mods });
 		input(&mut app, InputEvent::PointerUp { x, y: y + 360.0, button, pointer, mods });
 		app.render();
-		assert_eq!(app.session.settings.park_pile_size, PARK_PILE_SIZE_RANGE.0);
+		assert_eq!(app.session.window_chrome().park_pile_size, PARK_PILE_SIZE_RANGE.0);
+		assert_eq!(app.session.settings.window_chrome().park_pile_size, PARK_PILE_SIZE_RANGE.0);
 		let shrunk = app.ui.rect(pile).raw();
 		assert!((shrunk.w - before.w * PARK_PILE_SIZE_RANGE.0).abs() < 0.5);
 		assert!(app.pane_drag.dragging().is_none(), "no pane drag");
 		assert_eq!(leaves(&app), [left], "nothing dealt");
 		assert_eq!(app.session.park().cards().collect::<Vec<_>>(), [right]);
+	}
+
+	#[test]
+	fn moving_and_sizing_the_pile_only_changes_this_window_and_future_defaults() {
+		let (mut a, ..) = split_app();
+		let (mut b, ..) = split_app();
+		let placement = |app: &Tern| {
+			let chrome = app.session.window_chrome();
+			(chrome.park_pile, chrome.park_pile_size)
+		};
+		let before = placement(&b);
+
+		pile::put(&mut a, 0.25);
+		pile::size(&mut a, 1.5);
+		let (at, size) = placement(&a);
+		assert!((at - 0.25).abs() < 1e-3);
+		assert_eq!(size, 1.5);
+
+		// Ephemeral windows don't publish their settings to the save bus.
+		crate::settings::publish(&a.session.settings);
+		assert!(b.session.follow_saved().is_some());
+		assert_eq!(placement(&b), before);
+
+		let new = Tern::new(crate::session::Session::new(
+			b.session.settings.clone(),
+			std::env::temp_dir(),
+			true,
+		));
+		assert_eq!(placement(&new), placement(&a));
 	}
 
 	/// A window whose deck holds `n` parked panes, laid out, and those panes

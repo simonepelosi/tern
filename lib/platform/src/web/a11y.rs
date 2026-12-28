@@ -470,7 +470,8 @@ impl Tree {
 		}
 	}
 
-	/// Removes node `id`'s element and forgets it and its descendants.
+	/// Removes node `id`'s element and forgets it and its descendants, except
+	/// those another parent adopted (their elements moved there).
 	fn remove(&mut self, id: NodeId) {
 		if let Some(entry) = self.nodes.get(&id) {
 			entry.element.remove();
@@ -478,7 +479,12 @@ impl Tree {
 		let mut stack = vec![id];
 		while let Some(id) = stack.pop() {
 			if let Some(entry) = self.nodes.remove(&id) {
-				stack.extend_from_slice(entry.node.children());
+				stack.extend(entry.node.children().iter().copied().filter(|child| {
+					self
+						.nodes
+						.get(child)
+						.is_some_and(|entry| entry.parent == Some(id))
+				}));
 			}
 		}
 	}
@@ -1059,6 +1065,100 @@ fn semantics(node: &Node, set_size: Option<usize>, prefix: &str) -> Semantics {
 		out.set("tabindex", "-1");
 	}
 	out
+}
+
+#[cfg(test)]
+mod web_tests {
+	use std::rc::Rc;
+
+	use accesskit::TreeInfo;
+	use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
+
+	use super::*;
+
+	wasm_bindgen_test_configure!(run_in_browser);
+
+	/// A node of `role` with `children`.
+	fn node(role: Role, children: &[u64]) -> Node {
+		let mut node = Node::new(role);
+		node.set_children(children.iter().copied().map(NodeId).collect::<Vec<_>>());
+		node
+	}
+
+	/// Sends `nodes` to `shared`'s mirror; `root` names the root of a first
+	/// tree.
+	fn send(shared: &Shared, root: Option<u64>, nodes: Vec<(u64, Node)>) {
+		shared.a11y.update(shared, TreeUpdate {
+			nodes:   nodes
+				.into_iter()
+				.map(|(id, node)| (NodeId(id), node))
+				.collect(),
+			tree:    root.map(|root| TreeInfo::new(NodeId(root))),
+			tree_id: TreeId::ROOT,
+			focus:   NodeId(1),
+		});
+	}
+
+	/// The mirror's elements in document order, as `(parent, node)` ids
+	/// (the container is parent 0).
+	fn elements(shared: &Shared) -> Vec<(u64, u64)> {
+		fn walk(prefix: &str, parent: u64, element: &Element, out: &mut Vec<(u64, u64)>) {
+			let mut next = element.first_element_child();
+			while let Some(child) = next {
+				let id = child
+					.id()
+					.strip_prefix(prefix)
+					.and_then(|id| id.parse().ok())
+					.expect("node id");
+				out.push((parent, id));
+				walk(prefix, id, &child, out);
+				next = child.next_element_sibling();
+			}
+		}
+		let mut out = Vec::new();
+		walk(&shared.a11y.prefix, 0, &shared.a11y.root, &mut out);
+		out
+	}
+
+	/// A mirror whose wrappers 3 and 6 left while the dialog they were in
+	/// adopted 4 and 7 from them, as a sheet page that slid in leaves its
+	/// content to the sheet.
+	fn unwrapped() -> Rc<Shared> {
+		let canvas = web_sys::window()
+			.and_then(|window| window.document())
+			.expect("a page")
+			.create_element("canvas")
+			.expect("canvas is a valid element name")
+			.unchecked_into();
+		let shared = Shared::new(canvas);
+		send(&shared, Some(1), vec![
+			(1, node(Role::Window, &[2])),
+			(2, node(Role::Dialog, &[3])),
+			(3, node(Role::GenericContainer, &[4, 6])),
+			(4, node(Role::Group, &[5])),
+			(5, node(Role::Button, &[])),
+			(6, node(Role::GenericContainer, &[7, 8])),
+			(7, node(Role::Button, &[])),
+			(8, node(Role::Label, &[])),
+		]);
+		send(&shared, None, vec![(2, node(Role::Dialog, &[4, 7]))]);
+		assert_eq!(elements(&shared), [(0, 1), (1, 2), (2, 4), (4, 5), (2, 7)]);
+		shared
+	}
+
+	#[wasm_bindgen_test]
+	fn adopted_content_leaves_with_its_new_parent() {
+		let shared = unwrapped();
+		send(&shared, None, vec![(2, node(Role::Dialog, &[]))]);
+		assert_eq!(elements(&shared), [(0, 1), (1, 2)]);
+	}
+
+	#[wasm_bindgen_test]
+	fn adopted_content_still_takes_updates() {
+		let shared = unwrapped();
+		send(&shared, None, vec![(4, node(Role::Group, &[5, 9])), (9, node(Role::Button, &[]))]);
+		assert_eq!(elements(&shared), [(0, 1), (1, 2), (2, 4), (4, 5), (4, 9), (2, 7)]);
+	}
 }
 
 #[cfg(test)]

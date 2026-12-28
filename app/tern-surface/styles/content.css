@@ -390,7 +390,22 @@
 	.sf-md .md .code.head-shown > .code-head {
 		opacity: 1;
 	}
-	/* an icon head (an `md` node's icons): square buttons, their words in title and aria-label */
+	/* an icon head (an `md` node's icons, Reader and Spine chats): the language's glyph and square
+	   buttons, their words in title and aria-label. The glyph wears the language's GitHub color
+	   (--lang) at a lightness that reads on the card; plain text keeps the head's ink */
+	.sf-md .md .code-head > .code-lang {
+		display: flex;
+	}
+	.sf-md .md .code-head > .code-lang.tinted {
+		color: light-dark(
+			oklch(from var(--lang) min(l, 0.62) c h),
+			oklch(from var(--lang) max(l, 0.7) c h)
+		);
+	}
+	.sf-md .md .code-head > .code-lang .ico {
+		width: 14px;
+		height: 14px;
+	}
 	.sf-md .md .code-head > .code-icon {
 		justify-content: center;
 		width: 22px;

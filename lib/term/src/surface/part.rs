@@ -278,6 +278,11 @@ impl ChatProps {
 	pub(super) fn role(&self) -> Option<&str> {
 		self.role.as_deref()
 	}
+
+	/// Whether the role names an omp tool card (`omp.tool.<name>`).
+	pub(super) const fn is_omp_tool(&self) -> bool {
+		self.omp_tool
+	}
 }
 
 /// `node`'s chat part: its `chatPart`, else what its omp role means.

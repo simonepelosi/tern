@@ -55,9 +55,9 @@ impl Canvas {
 		// the subpixel variants of the glyphs on its opaque backing.
 		#[cfg(windows)]
 		let subpixel = match paint {
-			Paint::Solid(ink) if pipe == Pipe::Text && surf.alpha == 1.0 => {
-				surf.lcd_opaque.map(|opaque| (opaque, ink.to_rgba8().rgb()))
-			},
+			Paint::Solid(ink) if pipe == Pipe::Text && surf.alpha == 1.0 => surf
+				.lcd_opaque
+				.map(|opaque| (opaque, ink.to_rgba8().rgb().into())),
 			_ => None,
 		};
 		let start = self.bufs.prim_count as u32;

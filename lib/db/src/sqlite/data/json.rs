@@ -65,7 +65,7 @@ impl<'a> Parser<'a> {
 
 	fn value(&mut self, depth: usize) -> Result<Node, Invalid> {
 		if depth > MAX_DEPTH {
-			return Err(self.error(stencil_i18n::tr!("json.nesting_too_deep")));
+			return Err(self.error(stencil_i18n::tr!("data.nesting_too_deep")));
 		}
 		match self.bytes.get(self.pos) {
 			None => {

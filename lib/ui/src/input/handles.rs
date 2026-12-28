@@ -26,7 +26,9 @@
 use stencil_color::Rgba;
 
 use super::{
-	BeforeInput, EditMenu, Selection, TextPos, assist, edit, field,
+	BeforeInput, EditMenu, Selection, TextPos, assist,
+	autoscroll::ARM,
+	edit, field,
 	host_text::{self, FieldLine},
 	select,
 };
@@ -41,10 +43,6 @@ const DROP: f32 = 11.0;
 const DOT: f32 = 5.0;
 /// Width of the lollipop's bar, CSS px.
 const BAR: f32 = 2.0;
-/// How far the finger moves a grabbed handle before holding it by a scroll
-/// container's edge scrolls (half a touch target, CSS px): a nudge where it
-/// stands does not.
-const ARM: f32 = 22.0;
 
 /// Whose selection the handles stand at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

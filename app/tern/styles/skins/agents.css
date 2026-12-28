@@ -1,9 +1,10 @@
 /* The Agents widget in the bar (view/widgets/skins/agents.rs), over
    widgets.css: `.wg[data-widget='agents']`, classes `.wg-agents-*`.
 
-   Each state carries its ink as --ag (data-group), the deck's and the
-   Agents card's colors: needs you and failed --bad, working --accent, done
-   --ok, idle --t4. Dots: a 6px dot per agent (working breathes as its tab's
+   Each state carries its color as --ag (data-group), the Agents card's and,
+   but for needs you, the tabs' (deck.css): needs you --bad (--warn on a
+   tab), failed --bad, working --live (--ag-ink in text), done --ok, idle
+   --t4. Dots: a 6px dot per agent (working breathes as its tab's
    pip does; idle is a hollow ring), then the headline in the bar's sans.
    Tiles: 14px app icons a hair apart, each with its state's pip. Chips: a
    tinted 16px count per state. `.off` hides an empty slot. */
@@ -14,7 +15,8 @@
 		--ag: var(--bad);
 	}
 	[data-group='working'] {
-		--ag: var(--accent);
+		--ag: var(--live);
+		--ag-ink: var(--live-ink);
 	}
 	[data-group='done'] {
 		--ag: var(--ok);
@@ -126,7 +128,7 @@
 		border-radius: 5px;
 		font: 500 11px/16px var(--sans);
 		font-variant-numeric: tabular-nums;
-		color: var(--ag);
+		color: var(--ag-ink, var(--ag));
 		background: rgb(from var(--ag) r g b / 13%);
 		&[data-group='idle'] {
 			color: var(--t3);

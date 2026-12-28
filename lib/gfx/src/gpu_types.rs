@@ -35,6 +35,8 @@ pub mod kind {
 	/// component-alpha text draws (`Pipe::TextLcd`).
 	#[cfg(windows)]
 	pub const GLYPH_LCD: u32 = 11;
+	/// Solid or painted smooth path sampled from the mono glyph atlas.
+	pub const PATH_ATLAS: u32 = 12;
 
 	/// The bits of [`Prim::kind`](super::Prim::kind) naming the kind. The
 	/// bits above carry the corner exponent of the prim's `rect`/`r0`/`r1`
@@ -156,6 +158,13 @@ pub struct Comp {
 	/// and the guarded tile origin, both in original image texels.
 	pub sr1:    [f32; 4],
 	/// Mask geometry (local): linear `x0 y0 x1 y1` or radial `cx cy rx ry`.
+	/// When `params[3] == 0.0` (unmasked narrow layer composites):
+	/// - `Pipe::CompEdgeBlit`: optional fractional square clip `[cx, cy, hx,
+	///   hy]` in local px (`hx < 0.0` when absent), whose record `params[2]`
+	///   names for the draw's scissor alone.
+	/// - `Pipe::CompRRect` (with `params[2] != NONE`): `mask[0]` carries the
+	///   bitcast `u32` data index of an optional second rounded clip (`NONE` if
+	///   absent).
 	pub mask:   [f32; 4],
 	/// Opacity, mode, bitcast u32 clip data index (`NONE` if absent), mask kind
 	/// (0 none, 1 linear, 2 radial, 3 conic) or `-1 - sampling` for standalone

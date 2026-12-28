@@ -9,11 +9,13 @@
 //! that answers it from outside its own buttons ([`Approval::event`]): a
 //! notification's, or a phone's Lock Screen through the daemon.
 
+use std::ops::ControlFlow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stencil_term::{
 	Notification, Screen,
-	status::{Record, State},
+	status::{Record, Records, State, invisible},
 	surface::{Document, Kind, Node},
 };
 
@@ -105,6 +107,121 @@ pub fn record_text(record: &Record) -> Option<&str> {
 		.or(record.title.as_deref())
 		.map(str::trim)
 		.filter(|text| !text.is_empty())
+}
+
+/// What `read` takes from `records` in `state`: from the root record (the
+/// program itself), else from the most recently updated child that has it.
+pub fn read_first<'a, T>(
+	records: &'a Records,
+	state: State,
+	read: impl Fn(&'a Record) -> Option<T>,
+) -> Option<T> {
+	let mut first = First::NONE;
+	for record in records.iter().filter(|r| r.state == state) {
+		first.offer(record, read(record));
+	}
+	first.value
+}
+
+/// What [`read_first`] holds of the records seen so far, least recently
+/// updated first.
+struct First<T> {
+	value: Option<T>,
+	/// It is the root record's, which no child's replaces.
+	root:  bool,
+}
+
+impl<T> First<T> {
+	const NONE: Self = Self { value: None, root: false };
+
+	/// Takes what `record` has, when it has any and comes first.
+	fn offer(&mut self, record: &Record, value: Option<T>) {
+		if value.is_some() && !self.root {
+			*self = Self { value, root: record.id.is_empty() };
+		}
+	}
+}
+
+/// Whether a program of `records` works without saying at what itself, so
+/// that the step its chat shows speaks for it. A job's text is not its own.
+pub fn works_silently(records: &Records) -> bool {
+	records.current().is_some_and(|r| r.state == State::Working)
+		&& records
+			.get("")
+			.is_none_or(|root| root.state == State::Working && record_text(root).is_none())
+}
+
+/// A hash of all a tab's line and mark can read of `records` ([`read_first`],
+/// [`works_silently`], [`Records::reported`]), 0 without any: what else a
+/// report updates (progress, tokens) leaves it be.
+pub fn line_hash(records: &Records) -> u64 {
+	if records.is_empty() {
+		return 0;
+	}
+	let mut states = [State::Blocked, State::Error, State::Working, State::Done]
+		.map(|state| (state, false, First::NONE, First::NONE));
+	for record in records.iter() {
+		let held = states.iter_mut().find(|(state, ..)| *state == record.state);
+		if let Some((_, any, text, blocker)) = held {
+			*any = true;
+			text.offer(record, record_text(record));
+			blocker.offer(record, record.blocker);
+		}
+	}
+	let read = states.map(|(_, any, text, blocker)| (any, text.value, blocker.value));
+	stencil_hash::hash((records.reported(), works_silently(records), read))
+}
+
+/// Most bytes of a [`OneLine`], as of a status report's message: a notice and
+/// a chat's text have no such limit of their own.
+pub(crate) const LINE_LIMIT: usize = 2048;
+
+/// Text on one line, taken piece by piece: whitespace and control characters
+/// collapsed to single spaces, invisible formatting dropped, as status reports
+/// arrive, and cut with `…` at [`LINE_LIMIT`].
+#[derive(Default)]
+pub struct OneLine {
+	text: String,
+	/// A space goes before the next character.
+	gap:  bool,
+}
+
+impl OneLine {
+	/// Adds `text`; breaks once the line is full, after which it takes no
+	/// more.
+	pub fn push(&mut self, text: &str) -> ControlFlow<()> {
+		self
+			.text
+			.reserve(text.len().min(LINE_LIMIT - self.text.len()));
+		for c in text.chars().filter(|&c| !invisible(c)) {
+			if c.is_whitespace() || c.is_control() {
+				self.gap = !self.text.is_empty();
+				continue;
+			}
+			let gap = std::mem::take(&mut self.gap);
+			if self.text.len() + usize::from(gap) + c.len_utf8() > LINE_LIMIT - '…'.len_utf8() {
+				self.text.push('…');
+				return ControlFlow::Break(());
+			}
+			if gap {
+				self.text.push(' ');
+			}
+			self.text.push(c);
+		}
+		ControlFlow::Continue(())
+	}
+
+	/// The line.
+	pub fn finish(self) -> String {
+		self.text
+	}
+}
+
+/// `text` as [`OneLine`].
+pub fn one_line(text: &str) -> String {
+	let mut line = OneLine::default();
+	let _ = line.push(text);
+	line.finish()
 }
 
 /// A status report's task label and message for inboxes and notifications;

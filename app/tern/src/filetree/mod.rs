@@ -484,23 +484,27 @@ impl Files {
 	}
 
 	/// The listing options the engines use.
-	const fn opts(session_settings: &crate::settings::FileTreeSettings) -> Opts {
+	const fn opts(session: &Session) -> Opts {
+		let settings = &session.settings.file_tree;
 		Opts {
-			hidden:         session_settings.hidden,
-			search_ignored: session_settings.search_ignored,
-			metadata:       session_settings.sort.by().needs_meta(),
+			hidden:         settings.hidden,
+			search_ignored: settings.search_ignored,
+			metadata:       session.window_chrome().files.sort.by().needs_meta(),
 		}
 	}
 }
 
-/// The row view settings.
-pub const fn view_of(settings: &crate::settings::FileTreeSettings) -> View {
+/// How `session`'s window shows the rows: the settings, sorted as its own
+/// layout says.
+pub const fn view_of(session: &Session) -> View {
+	let settings = &session.settings.file_tree;
+	let layout = &session.window_chrome().files;
 	View {
 		hidden:     settings.hidden,
 		ignored:    settings.ignored,
 		compact:    settings.compact,
-		by:         settings.sort.by(),
-		descending: settings.descending,
+		by:         layout.sort.by(),
+		descending: layout.descending,
 	}
 }
 
@@ -751,7 +755,7 @@ pub fn show_root(session: &mut Session, key: RootKey) {
 	root.opened_at = Instant::now();
 	root.asked.clear();
 	root.identity = identity;
-	let opts = Files::opts(&session.settings.file_tree);
+	let opts = Files::opts(session);
 	let files = &mut session.files;
 	files.roots.insert(0, root);
 	files.roots.truncate(KEPT_ROOTS);
@@ -834,6 +838,9 @@ pub fn restore_tab(session: &mut Session) {
 pub fn set_tab(session: &mut Session, tab: FilesTab) {
 	session.files.tab = tab;
 	session.files.store.set_tab(tab);
+	let mut chrome = session.window_chrome().clone();
+	chrome.files_tab = Some(tab);
+	session.set_window_chrome(chrome);
 }
 
 /// Pins (or unpins with `None`) the active tab's root. Without a tab there is
@@ -866,7 +873,7 @@ pub fn poll(session: &mut Session) -> Option<Vec<Effect>> {
 	let mut effects = Vec::new();
 	let mut changed = false;
 	let hosts: Vec<HostId> = session.files.backends.iter().map(|(h, _)| *h).collect();
-	let view = view_of(&session.settings.file_tree);
+	let view = view_of(session);
 	for host in hosts {
 		let backend = session
 			.files
@@ -1489,7 +1496,7 @@ pub fn reveal(session: &mut Session, rel: RelPath, focus: bool) {
 /// Opens `rel`'s ancestors in the shown root's rows, listing the first
 /// unlisted one, and selects `rel` once it shows (at once when it does).
 fn open_to(session: &mut Session, rel: RelPath, focus: bool) {
-	let view = view_of(&session.settings.file_tree);
+	let view = view_of(session);
 	let files = &mut session.files;
 	let Some(root) = files.roots.first_mut() else {
 		return;
@@ -1603,7 +1610,7 @@ pub fn undo(session: &mut Session, redo: bool) -> bool {
 
 /// An operation finished: history, toast, selection and editor blocks.
 fn op_done(session: &mut Session, id: u32, outcome: Outcome, effects: &mut Vec<Effect>) {
-	let view = view_of(&session.settings.file_tree);
+	let view = view_of(session);
 	let files = &mut session.files;
 	let Some(pending) = files.pending.remove(&id) else {
 		return;
@@ -1788,7 +1795,7 @@ fn lower_first(text: &str) -> String {
 /// (`after`: after) its child `anchor` in `dir`'s manual order, which is
 /// kept for that folder; the rows move to match. Folders stay first.
 pub fn reorder(session: &mut Session, dir: NodeIx, moving: &[NodeIx], anchor: NodeIx, after: bool) {
-	let view = view_of(&session.settings.file_tree);
+	let view = view_of(session);
 	let files = &mut session.files;
 	let Some(root) = files.roots.first_mut() else {
 		return;
@@ -1826,8 +1833,8 @@ pub fn reorder(session: &mut Session, dir: NodeIx, moving: &[NodeIx], anchor: No
 pub fn rebuild_rows(session: &mut Session) {
 	let _span =
 		tracing::trace_span!("filetree_refresh", count = session.files.roots.len()).entered();
-	let view = view_of(&session.settings.file_tree);
-	let opts = Files::opts(&session.settings.file_tree);
+	let view = view_of(session);
+	let opts = Files::opts(session);
 	let files = &mut session.files;
 	for root in &mut files.roots {
 		root.rebuild(view);

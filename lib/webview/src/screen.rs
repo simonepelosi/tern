@@ -14,7 +14,7 @@
 
 use stencil_platform::WebPixels;
 use stencil_ui::{
-	Document, NodeId, PaintCx, Painted, Tag,
+	AttrValue, Document, NodeId, PaintCx, Painted, Tag,
 	gfx::{self, ImageData, ImageFormat},
 };
 
@@ -78,9 +78,57 @@ pub fn show(doc: &mut Document, node: NodeId, pixels: WebPixels) {
 	}
 	#[cfg(target_os = "macos")]
 	let external = matches!(pixels, WebPixels::Surface { .. });
+	// Fast path: rewrite dirty regions (or a same-size still) in place on the
+	// existing GPU texture instead of reallocating and re-uploading unchanged
+	// texels. An engine's own buffer is never written, nor is a frame retired by
+	// `Clear`: the slot has none then.
+	let existing_mutable = doc.web_slot(node).and_then(|s| {
+		#[cfg(target_os = "macos")]
+		if s.external_frame {
+			return None;
+		}
+		s.frame
+	});
 	let (key, size) = match pixels {
+		#[cfg(target_os = "macos")]
+		WebPixels::Clear => {
+			if let Some((key, _)) = slot_mut(doc, node).and_then(|s| {
+				s.external_frame = false;
+				s.frame.take()
+			}) {
+				doc.remove_image(key);
+				repaint(doc, node);
+			}
+			return;
+		},
+		WebPixels::Patch(patch) => {
+			let Some((key, size)) = existing_mutable else {
+				return;
+			};
+			if size != [patch.width, patch.height] || patch.regions.is_empty() {
+				return;
+			}
+			for (rect, bytes) in patch.regions {
+				let region = gfx::ImageRegion {
+					x:      rect.x,
+					y:      rect.y,
+					width:  rect.width,
+					height: rect.height,
+				};
+				doc.update_image(key, region, &bytes, rect.width as usize * 4);
+			}
+			replaced(doc, node);
+			return;
+		},
 		WebPixels::Still(still) => {
 			let size = [still.width, still.height];
+			if let Some((key, _)) = existing_mutable.filter(|&(_, old)| old == size) {
+				let region =
+					gfx::ImageRegion { x: 0, y: 0, width: still.width, height: still.height };
+				doc.update_image(key, region, &still.rgba, still.width as usize * 4);
+				replaced(doc, node);
+				return;
+			}
 			let image = ImageData {
 				width:  still.width,
 				height: still.height,
@@ -105,9 +153,26 @@ pub fn show(doc: &mut Document, node: NodeId, pixels: WebPixels) {
 	});
 	if let Some((old, _)) = old {
 		doc.remove_image(old);
+		replaced(doc, node);
+	} else {
+		sync(doc, node);
+		repaint(doc, node);
 	}
+}
+
+/// Repaints element `node`'s screen, whose frame another took the place of:
+/// it stretches over the same box and changes no geometry or accessible
+/// content ([`sync`] records any tree or style edits). Keeps normal
+/// invalidation for a screen the app exposed.
+fn replaced(doc: &mut Document, node: NodeId) {
 	sync(doc, node);
-	repaint(doc, node);
+	if let Some((screen, _)) = doc.web_slot(node).and_then(|s| s.screen)
+		&& matches!(doc.attr(screen, "aria-hidden"), Some(AttrValue::Str(v)) if v == "true")
+	{
+		doc.mark_repaint(screen);
+	} else {
+		repaint(doc, node);
+	}
 }
 
 /// Makes element `node`'s screen, last in it.
@@ -183,4 +248,45 @@ impl Painted for Screen {
 		cx.scene
 			.image(rect, gfx::Radii::ZERO, image, 1.0, gfx::Sampling::Linear);
 	}
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn retiring_the_screen_drops_its_frame_and_allows_a_fresh_one() {
+	let mut doc = Document::new();
+	let node = doc.create(Tag::Div);
+	doc.append(doc.body(), node);
+	doc.embed_web(node, "https://example.com/");
+	doc.set_web_in_scene(node, true);
+	let frame = || {
+		WebPixels::Still(stencil_platform::WebViewSnapshot {
+			width:  1,
+			height: 1,
+			rgba:   vec![255; 4],
+		})
+	};
+	show(&mut doc, node, frame());
+	let old = doc.web_slot(node).unwrap().frame.unwrap().0;
+	show(&mut doc, node, WebPixels::Clear);
+	assert!(doc.web_slot(node).unwrap().frame.is_none());
+	assert!(
+		doc.images
+			.get(&old)
+			.is_none_or(|image| image.size == [0, 0])
+	);
+	// A patch of the retired frame that comes late has nothing to go into.
+	let patch = stencil_platform::WebPatch {
+		width:   1,
+		height:  1,
+		regions: vec![(stencil_platform::WebRect { x: 0, y: 0, width: 1, height: 1 }, vec![9; 4])],
+	};
+	show(&mut doc, node, WebPixels::Patch(patch));
+	assert!(doc.web_slot(node).unwrap().frame.is_none());
+	assert!(
+		doc.images
+			.get(&old)
+			.is_none_or(|image| image.size == [0, 0])
+	);
+	show(&mut doc, node, frame());
+	assert_ne!(doc.web_slot(node).unwrap().frame.unwrap().0, old);
 }

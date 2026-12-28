@@ -113,6 +113,7 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, target: &Target) {
 	let (mut rail_host, mut tl_host, mut merge_host, mut cmp_host) = (None, None, None, None);
 	let (mut commits_host, mut checks_host, mut files_host, mut tools_host) =
 		(None, None, None, None);
+	let (mut scroll_el, mut bar_host) = (NodeId::default(), NodeId::default());
 	ui!(retain &mut app.ui, host =>
 		<div class="gh-pv">
 			<header class="gh-pv-head">
@@ -157,7 +158,7 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, target: &Target) {
 					}
 				</nav>
 			</header>
-			<div class="gh-pv-scroll">
+			<div ref={&mut scroll_el} class="gh-pv-scroll">
 				<div class="gh-pv-convo" class:gone={tab != PullTab::Conversation}>
 					<div class="gh-pv-main">
 						<div class="gh-pv-host" ref={&mut tl_host}/>
@@ -170,8 +171,10 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, target: &Target) {
 				<div class="gh-pv-tab-host" class:gone={tab != PullTab::Checks} ref={&mut checks_host}/>
 				<div class="gh-pv-tab-host" class:gone={tab != PullTab::Files} ref={&mut files_host}/>
 			</div>
+			<div ref={&mut bar_host} class="kit-bar-host"/>
 		</div>
 	);
+	let _ = stencil_kit::Scrollbar::attach(&mut app.ui, bar_host, scroll_el);
 	if let Some(tools_host) = tools_host {
 		more::sync(app, id, tools_host, &tools);
 	}

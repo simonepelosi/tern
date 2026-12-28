@@ -35,14 +35,14 @@ use stencil_term::{
 	},
 };
 use stencil_ui::{
-	Document, InlineStyle, NodeId, Tag,
+	Document, EventKind, InlineStyle, NodeId, PointerButton, Tag,
 	css::{Length, Property as P},
 	style::text_style,
 	text::{self, InlineItem, ParagraphStyle, WhiteSpace},
 };
 
 use crate::{
-	Metrics, TermPolicy,
+	Metrics, TermAction, TermPolicy,
 	paint::{Face, Frame, Row},
 	shape::{self, Plates, Slab, Strip},
 };
@@ -777,17 +777,44 @@ pub fn plan(m: &Measure, avail: f32) -> Plan {
 	Plan { cut, keep }
 }
 
+/// Routes clicks on a live directory through the owning grid. Other
+/// buttons still reach the grid's menu and paste handlers.
+pub fn wire_directory_copy(ui: &mut Document, host: NodeId, grid: NodeId) {
+	const LIVE_DIR: &str = ".tv-pb:not(.past) button.k-dir";
+	ui.on_event(host, EventKind::PointerDown, |doc, ev| {
+		if ev.button == PointerButton::Primary
+			&& !crate::pointer::secondary(ev)
+			&& !doc.direct(ev.pointer)
+			&& doc.closest(ev.target, LIVE_DIR).is_some()
+		{
+			ev.keep_focus();
+			ev.stop();
+		}
+	});
+	ui.on_event(host, EventKind::Click, move |doc, ev| {
+		if !ev.pointer.activating
+			&& !crate::pointer::secondary(ev)
+			&& doc.closest(ev.target, LIVE_DIR).is_some()
+		{
+			ev.stop();
+			doc.emit(grid, TermAction::CopyPromptDirectory);
+		}
+	});
+}
+
 /// The native bars shown in the grid's prompt gaps.
 #[derive(Default)]
 pub struct Bars {
 	/// `.tv-pbars`.
-	host:   NodeId,
+	host:              NodeId,
 	/// The app's glyphs for the chips.
-	glyphs: PromptGlyphs,
+	glyphs:            PromptGlyphs,
+	/// Whether the live directory is interactive (not in previews).
+	directory_buttons: bool,
 	/// Bar elements, shown or kept for reuse.
-	slots:  Vec<Rc<RefCell<Slot>>>,
+	slots:             Vec<Rc<RefCell<Slot>>>,
 	/// Last viewport height applied to the clipping host.
-	height: Option<f32>,
+	height:            Option<f32>,
 }
 
 /// The immutable prompt that supplied a side's chips. A live prompt
@@ -828,7 +855,13 @@ struct Slot {
 impl Bars {
 	/// Bars in `host` (`.tv-pbars`), their chips drawn with `glyphs`.
 	pub const fn new(host: NodeId, glyphs: PromptGlyphs) -> Self {
-		Self { host, glyphs, slots: Vec::new(), height: None }
+		Self { host, glyphs, directory_buttons: false, slots: Vec::new(), height: None }
+	}
+
+	/// Makes the directory in the grid's live bar clickable.
+	pub const fn with_directory_buttons(mut self) -> Self {
+		self.directory_buttons = true;
+		self
 	}
 
 	/// Update runtime icons in place, keeping each bar's size observer.
@@ -913,7 +946,7 @@ impl Bars {
 				});
 			let mut slot = self.slots[i].borrow_mut();
 			slot.used = true;
-			slot.show(ui, bar, self.glyphs);
+			slot.show(ui, bar, self.glyphs, self.directory_buttons);
 			*found = Some(i);
 		}
 		for ((top, _), found) in shown.iter().zip(&at) {
@@ -993,11 +1026,24 @@ impl Slot {
 	}
 
 	/// Show `bar`, reusing the chips while its prompt stays the same.
-	fn show(&mut self, ui: &mut Document, bar: &RowBar, glyphs: PromptGlyphs) {
+	fn show(
+		&mut self,
+		ui: &mut Document,
+		bar: &RowBar,
+		glyphs: PromptGlyphs,
+		directory_buttons: bool,
+	) {
 		let el = self.el;
 		let same = self.bar.bar == bar.bar && !ui.children(el).is_empty();
 		self.bar = bar.clone();
-		ui.toggle_class(el, "past", !self.bar.live());
+		ui.toggle_class(el, "past", !bar.live());
+		if directory_buttons {
+			if bar.live() {
+				ui.remove_attr(el, "aria-hidden");
+			} else {
+				ui.set_attr(el, "aria-hidden", "true");
+			}
+		}
 		self.cell = None;
 		self.fit = None;
 		if same {
@@ -1033,12 +1079,12 @@ impl Slot {
 				match side {
 					0 => {
 						for segment in left {
-							chip(doc, node, segment, glyphs, dir);
+							chip(doc, node, segment, glyphs, dir, directory_buttons);
 						}
 					},
 					2 => {
 						for segment in right {
-							let c = chip(doc, node, segment, glyphs, dir);
+							let c = chip(doc, node, segment, glyphs, dir, directory_buttons);
 							right_nodes.push(c);
 						}
 					},
@@ -1411,12 +1457,25 @@ fn chip(
 	segment: &Segment,
 	glyphs: PromptGlyphs,
 	dir: &mut Vec<(Span, NodeId)>,
+	directory_buttons: bool,
 ) -> NodeId {
-	let el = ui.mount_component::<Chip<()>>(
-		parent,
-		Chip::<()>::default().class("tv-pb-chip").label_slot(true),
-	);
-	let text = ui.children(el)[0];
+	let (el, text) = if directory_buttons && segment.kind == "dir" {
+		let button = ui.create(Tag::Button);
+		ui.add_classes(button, "kit-chip tv-pb-chip");
+		ui.set_attr(button, "type", "button");
+		ui.set_attr(button, "tabindex", "-1");
+		ui.set_attr(button, "aria-description", stencil_i18n::tr!("grid.copy_working_directory"));
+		let text = ui.create(Tag::Span);
+		ui.append(button, text);
+		ui.append(parent, button);
+		(button, text)
+	} else {
+		let chip = ui.mount_component::<Chip<()>>(
+			parent,
+			Chip::<()>::default().class("tv-pb-chip").label_slot(true),
+		);
+		(chip, ui.children(chip)[0])
+	};
 	ui.add_class(el, &format!("k-{}", segment.kind.replace('_', "-")));
 	let tone = match segment.tone {
 		Some(tone) => tone,

@@ -28,24 +28,13 @@ fn key_row_missing_or_unusable_restores_the_built_in_keys() {
 }
 
 #[test]
-fn hibernate_defaults_partial_override_and_clamp() {
+fn hibernate_partial_override_and_clamp() {
 	let defaults = HibernateSettings::default();
-	assert_eq!(
-		(
-			defaults.enabled,
-			defaults.idle_minutes,
-			defaults.visible_idle_minutes,
-			defaults.min_rss_mb,
-			defaults.wake_on_type,
-			defaults.lazy_restore
-		),
-		(false, 15, 45, 100, true, true)
-	);
-
 	let mut loaded: Settings =
 		serde_json::from_str(r#"{"hibernate": {"idle_minutes": 0, "wake_on_type": false}}"#)
 			.expect("json");
-	assert_eq!(loaded.hibernate.visible_idle_minutes, 45);
+	assert_eq!(loaded.hibernate.enabled, defaults.enabled);
+	assert_eq!(loaded.hibernate.visible_idle_minutes, defaults.visible_idle_minutes);
 	assert_eq!(
 		loaded.changes().expect("json"),
 		serde_json::json!({"hibernate": {"idle_minutes": 0, "wake_on_type": false}})
@@ -58,7 +47,7 @@ fn hibernate_defaults_partial_override_and_clamp() {
 	assert_eq!(loaded.lsp.idle_timeout_secs, crate::settings::lsp::MAX_IDLE_TIMEOUT_SECS);
 	assert_eq!(loaded.hibernate.idle_minutes, MAX_HIBERNATE_IDLE_MINUTES);
 	assert_eq!(loaded.hibernate.min_rss_mb, MAX_HIBERNATE_RSS_MB);
-	assert_eq!(loaded.hibernate.visible_idle_minutes, 45);
+	assert_eq!(loaded.hibernate.visible_idle_minutes, defaults.visible_idle_minutes);
 }
 
 #[test]

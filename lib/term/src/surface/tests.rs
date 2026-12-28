@@ -788,7 +788,7 @@ fn a_program_going_away_drops_its_unfinished_chunk_sequence_silently() {
 		close(&mut s);
 		// Nothing is left that the next program's first message would
 		// interrupt.
-		let next = super::wire::split(br#"o;{"id":"s2"}"#).expect("a message");
+		let next = super::wire::split_ref(br#"o;{"id":"s2"}"#).expect("a message");
 		assert_eq!(s.surfaces().chunks.clone().feed(next).1, None, "{end}");
 		s.feed(&msg("o", &json!({"id": "s2"})));
 		let errors: Vec<_> = messages(&s.take_replies())
@@ -3668,4 +3668,375 @@ fn local_navigation_suppresses_mouse_and_host_reports() {
 	s.set_local_navigation(false);
 	assert!(!s.local_navigation());
 	assert!(s.mouse_reporting());
+}
+
+#[test]
+fn node_prop_flags_subtree_counts_and_tools_epoch_stay_exact_across_all_ops() {
+	let mut doc = Document::new("s1");
+	let mut seen_tools = doc.tools_epoch();
+	let tools_moved = |doc: &Document, seen: &mut EpochId| {
+		doc.check();
+		let now = doc.tools_epoch();
+		std::mem::replace(seen, now) != now
+	};
+
+	// Build a tree with plain tool, omp tool card, image, agent, content
+	// variants, hidden/meta flags, and a hovercard shadow tree (which must stay
+	// out of program subtree counts).
+	let errs = doc.apply_frame(
+		&[json!(["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "b1", "k": "col", "p": {"meta": {"k": 1}, "hidden": true}, "c": [
+				{"id": "plain_tool", "k": "tool", "p": {"title": "ls"}},
+				{"id": "omp_card", "k": "card", "p": {"role": "omp.tool.read", "hovercard": {
+					"k": "col", "c": [
+						{"k": "tool"},
+						{"k": "image", "p": {"blob": "aa"}},
+						{"k": "agent"},
+						{"k": "text", "p": {"text": "shadow"}}
+					]
+				}}, "c": [
+					{"id": "omp_body", "k": "text", "p": {"text": "reading"}}
+				]},
+				{"id": "img1", "k": "image", "p": {"blob": "bb"}},
+				{"id": "ag1", "k": "agent", "p": {"name": "Explore"}},
+				{"id": "code1", "k": "code", "p": {"lines": ["a"], "hunks": [{"a": 1}]}}
+			]},
+			{"id": "b2", "k": "col", "c": [
+				{"id": "empty_txt", "k": "text"}
+			]}
+		]}])],
+		10,
+	);
+	assert!(errs.is_empty(), "{errs:?}");
+	assert!(tools_moved(&doc, &mut seen_tools), "adding an omp tool advances tools_epoch");
+
+	// PropFlags checks.
+	let b1 = doc.get("b1").unwrap();
+	assert!(b1.has_meta() && b1.is_hidden() && !b1.has_text() && !b1.has_lines() && !b1.has_hunks());
+	let omp_body = doc.get("omp_body").unwrap();
+	assert!(omp_body.has_text() && !omp_body.is_hidden());
+	let code1 = doc.get("code1").unwrap();
+	assert!(code1.has_lines() && code1.has_hunks() && !code1.has_text());
+	let empty_txt = doc.get("empty_txt").unwrap();
+	assert!(!empty_txt.has_text());
+
+	// Card shadow subtree has its own counts, never added into program
+	// host/ancestors.
+	let card_root = doc
+		.get(doc.get("omp_card").unwrap().card().unwrap())
+		.unwrap();
+	assert_eq!(card_root.subtree_tools(), 1);
+	assert_eq!(card_root.subtree_images(), 1);
+	assert_eq!(card_root.subtree_agents(), 1);
+	assert_eq!(card_root.subtree_content(), 1);
+
+	// Program subtree counts exclude shadow nodes.
+	assert_eq!(b1.subtree_tools(), 2, "plain_tool + omp_card");
+	assert_eq!(b1.subtree_omp_tools(), 1, "only omp_card");
+	assert_eq!(b1.subtree_images(), 1);
+	assert_eq!(b1.subtree_agents(), 1);
+	assert_eq!(b1.subtree_content(), 2, "omp_body(text) + code1(lines+hunks)");
+	assert_eq!(doc.root().subtree_tools(), 2);
+	assert_eq!(doc.root().subtree_omp_tools(), 1);
+	assert_eq!(doc.root().subtree_content(), 2);
+
+	// Editing unrelated node (plain tool, text/splice on b2) must NOT move
+	// tools_epoch.
+	assert!(
+		doc.apply_frame(
+			&[
+				json!(["set", "plain_tool", {"title": "pwd"}]),
+				json!(["text", "empty_txt", "append", "hello"]),
+				json!(["splice", "empty_txt", 0, 1, "H"]),
+			],
+			20,
+		)
+		.is_empty()
+	);
+	assert!(!tools_moved(&doc, &mut seen_tools));
+	assert!(doc.get("empty_txt").unwrap().has_text());
+	assert_eq!(doc.get("b2").unwrap().subtree_content(), 1);
+	assert_eq!(doc.root().subtree_content(), 3);
+
+	// Removing only `lines` from `code1` keeps `content` count because `hunks`
+	// remains.
+	assert!(
+		doc.apply_frame(
+			&[
+				json!(["set", "code1", {"lines": null}]),
+				json!(["set", "b1", {"hidden": false, "meta": null}]),
+			],
+			30,
+		)
+		.is_empty()
+	);
+	assert!(!doc.get("code1").unwrap().has_lines() && doc.get("code1").unwrap().has_hunks());
+	assert!(!doc.get("b1").unwrap().is_hidden() && !doc.get("b1").unwrap().has_meta());
+	assert_eq!(doc.get("b1").unwrap().subtree_content(), 2);
+	assert!(!tools_moved(&doc, &mut seen_tools));
+
+	// Removing `hunks` too drops `code1`'s content contribution.
+	assert!(
+		doc.apply_frame(&[json!(["set", "code1", {"hunks": null}])], 35)
+			.is_empty()
+	);
+	assert_eq!(doc.get("b1").unwrap().subtree_content(), 1);
+	assert_eq!(doc.root().subtree_content(), 2);
+
+	// Touching a descendant of an omp tool advances tools_epoch.
+	assert!(
+		doc.apply_frame(&[json!(["text", "omp_body", "append", "!"])], 40)
+			.is_empty()
+	);
+	assert!(tools_moved(&doc, &mut seen_tools));
+
+	// Moving an ancestor holding an omp tool advances tools_epoch and transfers
+	// counts.
+	assert!(
+		doc.apply_frame(&[json!(["move", "omp_card", "b2", null])], 50)
+			.is_empty()
+	);
+	assert!(tools_moved(&doc, &mut seen_tools));
+	assert_eq!(doc.get("b1").unwrap().subtree_tools(), 1);
+	assert_eq!(doc.get("b1").unwrap().subtree_omp_tools(), 0);
+	assert_eq!(doc.get("b1").unwrap().subtree_content(), 0);
+	assert_eq!(doc.get("b2").unwrap().subtree_tools(), 1);
+	assert_eq!(doc.get("b2").unwrap().subtree_omp_tools(), 1);
+	assert_eq!(doc.get("b2").unwrap().subtree_content(), 2);
+
+	// Flipping `omp_tool` off via `set` advances tools_epoch and updates counts.
+	assert!(
+		doc.apply_frame(&[json!(["set", "omp_card", {"role": null}])], 60)
+			.is_empty()
+	);
+	assert!(tools_moved(&doc, &mut seen_tools));
+	assert_eq!(doc.get("b2").unwrap().subtree_tools(), 0);
+	assert_eq!(doc.get("b2").unwrap().subtree_omp_tools(), 0);
+
+	// Flipping `omp_tool` on a `Kind::Tool` updates `subtree_omp_tools` without
+	// double-counting `subtree_tools`.
+	assert!(
+		doc.apply_frame(&[json!(["set", "plain_tool", {"role": "omp.tool.bash"}])], 70)
+			.is_empty()
+	);
+	assert!(tools_moved(&doc, &mut seen_tools));
+	assert_eq!(doc.get("b1").unwrap().subtree_tools(), 1);
+	assert_eq!(doc.get("b1").unwrap().subtree_omp_tools(), 1);
+
+	// Deleting a subtree holding an omp tool advances tools_epoch and clears
+	// counts.
+	assert!(doc.apply_frame(&[json!(["del", "b1"])], 80).is_empty());
+	assert!(tools_moved(&doc, &mut seen_tools));
+	assert_eq!(doc.root().subtree_tools(), 0);
+	assert_eq!(doc.root().subtree_omp_tools(), 0);
+	assert_eq!(doc.root().subtree_images(), 0);
+	assert_eq!(doc.root().subtree_agents(), 0);
+	assert_eq!(doc.root().subtree_content(), 2);
+}
+
+#[test]
+fn settle_does_not_bump_node_or_subtree_epochs_and_preserves_eviction() {
+	let mut doc = Document::new("s1");
+	assert!(
+		doc.apply_frame(
+			&[json!(["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+				{"id": "turn1", "k": "col", "c": [
+					{"id": "tool1", "k": "card", "p": {"role": "omp.tool.grep"}},
+					{"id": "ag1", "k": "agent", "p": {"name": "Search"}}
+				]}
+			]}])],
+			1,
+		)
+		.is_empty()
+	);
+	let doc_before = doc.epoch();
+	let main_node = doc.node_epoch(doc.get("main").unwrap());
+	let main_sub = doc.subtree_epoch(doc.get("main").unwrap());
+	let turn_node = doc.node_epoch(doc.get("turn1").unwrap());
+	let turn_sub = doc.subtree_epoch(doc.get("turn1").unwrap());
+	let agents_before = doc.agents_epoch();
+	let tools_before = doc.tools_epoch();
+
+	// Settling `turn1` flips settled false -> true, bumps doc.epoch(), but
+	// leaves node_epoch, subtree_epoch, agents_epoch, and tools_epoch untouched.
+	assert!(doc.apply_frame(&[json!(["settle", "turn1"])], 2).is_empty());
+	assert!(doc.get("turn1").unwrap().settled());
+	assert_eq!(settled(&doc), vec!["turn1"]);
+	assert!(doc.epoch().newer_than(Some(doc_before)));
+	assert_eq!(doc.node_epoch(doc.get("main").unwrap()), main_node);
+	assert_eq!(doc.subtree_epoch(doc.get("main").unwrap()), main_sub);
+	assert_eq!(doc.node_epoch(doc.get("turn1").unwrap()), turn_node);
+	assert_eq!(doc.subtree_epoch(doc.get("turn1").unwrap()), turn_sub);
+	assert_eq!(doc.agents_epoch(), agents_before);
+	assert_eq!(doc.tools_epoch(), tools_before);
+
+	// Re-settling an already-settled node is a complete no-op (even
+	// doc.epoch()).
+	let after_first = doc.epoch();
+	assert!(doc.apply_frame(&[json!(["settle", "turn1"])], 3).is_empty());
+	assert_eq!(doc.epoch(), after_first);
+
+	// Snapshot provenance (`from_snapshot`) and `evict_settled` still work.
+	doc.mark_restored();
+	assert!(doc.from_snapshot(doc.get("turn1").unwrap()));
+	assert_eq!(doc.evict_settled().as_deref(), Some("turn1"));
+	assert!(doc.settled_ids().is_empty());
+	doc.check();
+}
+
+#[test]
+fn wire_split_ref_handles_json_semicolons_param_edge_cases_and_chunked_reassembly() {
+	use super::wire::{Joined, Reassembler, split_ref};
+
+	// JSON payloads starting with `{`, `[`, `"` stop parameter parsing on byte 0
+	// even when containing `;` and `=`.
+	for body in [
+		br#"{"sf":"s1","ops":[["text","a","replace","k=v;x=y;"]]}"#.as_slice(),
+		br#"["k=v;"]"#.as_slice(),
+		br#""a=b;c=d""#.as_slice(),
+		br#"{"no_semicolon":true}"#.as_slice(),
+	] {
+		let mut raw = b"f;".to_vec();
+		raw.extend_from_slice(body);
+		let parsed = split_ref(&raw).expect("valid message");
+		assert_eq!(parsed.verb, "f");
+		assert!(parsed.params.is_empty());
+		assert_eq!(parsed.body, body);
+	}
+
+	// Parameter edge cases: empty value, `=` in value, invalid space stops
+	// params, and spilling past 4 inline parameters.
+	let edge = split_ref(b"o;a=;b=x=y;c=1;d=2;e=3;bad key=1;{\"ok\":true}").expect("edge");
+	assert_eq!(edge.verb, "o");
+	assert_eq!(edge.param("a"), Some(""));
+	assert_eq!(edge.param("b"), Some("x=y"));
+	assert_eq!(edge.param("e"), Some("3"));
+	assert_eq!(edge.param("bad key"), None);
+	assert_eq!(edge.body, b"bad key=1;{\"ok\":true}");
+
+	// Reassembler returns Borrowed for unchunked and Owned for chunked.
+	let mut r = Reassembler::default();
+	let single = split_ref(br#"f;{"sf":"s1","s":1,"ops":[]}"#).unwrap();
+	assert!(matches!(r.feed(single), (Some(Joined::Borrowed(m)), None) if m.verb == "f"));
+
+	let payload = br#"{"sf":"s1","s":2,"ops":[["text","t","replace","k=v;hello;world"]]}"#;
+	let pieces: Vec<&[u8]> = super::wire::tsp_chunks(payload, 13).collect();
+	assert!(pieces.len() > 2);
+	let mut out = None;
+	for (i, piece) in pieces.iter().enumerate() {
+		let more = i + 1 < pieces.len();
+		let head: &[u8] = if more {
+			b"f;c=chunk1;m=1;"
+		} else {
+			b"f;c=chunk1;"
+		};
+		let raw = [head, piece].concat();
+		let msg_ref = split_ref(&raw).unwrap();
+		let (joined, dropped) = r.feed(msg_ref);
+		assert!(dropped.is_none());
+		if more {
+			assert_eq!(joined, Some(Joined::Partial));
+		} else {
+			out = joined.map(|j| match j {
+				Joined::Owned(m) => m,
+				other => panic!("expected Owned, got {other:?}"),
+			});
+		}
+	}
+	assert_eq!(out.unwrap().body, payload);
+}
+
+#[test]
+fn off_lock_prepared_frame_matches_synchronous_surface_message() {
+	use crate::screen::PreparedSurfaceFrame;
+
+	let blob_a = "a".repeat(64);
+	let blob_b = "b".repeat(64);
+	let blob_c = "c".repeat(64);
+
+	let make_screen = || {
+		let mut s = screen(40, 10, 100, crate::SURFACE_BUDGET);
+		s.set_surface_clock(1234);
+		s.feed(&msg("o", &json!({"id": "s1", "mode": "inline"})));
+		s.take_replies();
+		s.take_events();
+		s
+	};
+
+	let mut sync_s = make_screen();
+	let mut prep_s = make_screen();
+
+	let frames: Vec<Vec<u8>> = vec![
+		// Frame 1: rich subtree with images, editor decor, media, omp tool,
+		// agent, hovercard, plus a second op referencing a parent added in the
+		// same frame, plus error cases (unknown parent, duplicate id, bad kind
+		// after live dup, invalid `c`, bad id mismatch).
+		serde_json::to_vec(&json!({
+			"sf": "s1",
+			"s": 1,
+			"ops": [
+				["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+					{"id": "img1", "k": "image", "p": {"blob": blob_a, "x": null}},
+					{"id": "ed1", "k": "editor", "p": {"text": "draft", "decor": [{"blob": blob_b}]}},
+					{"id": "med1", "k": "media", "p": {"path": "foo.png", "rev": "HEAD"}},
+					{"id": "t1", "k": "card", "p": {"role": "omp.tool.read", "age": 500}}
+				]}],
+				["add", "child_later", "main", "ed1", {"id": "child_later", "k": "text", "p": {"text": "mid"}}],
+				// Error precedence: live duplicate ("img1") beats later unknown kind.
+				["add", "bad1", "main", null, {"id": "bad1", "k": "col", "c": [
+					{"id": "img1", "k": "text"},
+					{"id": "bad_kind", "k": "not_a_kind"}
+				]}],
+				// Error precedence: unknown parent beats unknown kind.
+				["add", "bad2", "no_such_parent", null, {"id": "bad2", "k": "not_a_kind"}],
+				// Error: invalid `c` after valid node.
+				["add", "bad3", "main", null, {"id": "bad3", "k": "col", "c": 42}],
+				// Error: mismatched id.
+				["add", "x", "main", null, {"id": "y", "k": "col"}],
+				// Valid `set` naming a new blob and clearing media rev.
+				["set", "img1", {"blob": blob_c}],
+				["set", "med1", {"rev": null}],
+				["settle", "main"]
+			]
+		}))
+		.unwrap(),
+		// Frame 2: malformed JSON.
+		b"{not valid json".to_vec(),
+		// Frame 3: missing `sf`.
+		br#"{"s": 3, "ops": []}"#.to_vec(),
+		// Frame 4: unknown surface.
+		br#"{"sf": "ghost", "s": 4, "ops": []}"#.to_vec(),
+		// Frame 5: non-array ops.
+		br#"{"sf": "s1", "s": 5, "ops": "nope"}"#.to_vec(),
+	];
+
+	for body in frames {
+		sync_s.feed(&apc("f", "", &body));
+		let message = super::wire::Message { verb: "f".into(), params: Vec::new(), body };
+		let prepared = PreparedSurfaceFrame::prepare(message);
+		prep_s.apply_prepared_frame(prepared);
+	}
+
+	let sync_doc = sync_s.surfaces().live().unwrap().doc();
+	let prep_doc = prep_s.surfaces().live().unwrap().doc();
+	sync_doc.check();
+	prep_doc.check();
+	assert_eq!(sync_doc.to_wire(), prep_doc.to_wire());
+	assert_eq!(settled(sync_doc), settled(prep_doc));
+	assert_eq!(sync_doc.root().subtree_tools(), prep_doc.root().subtree_tools());
+	assert_eq!(sync_doc.root().subtree_omp_tools(), prep_doc.root().subtree_omp_tools());
+	assert_eq!(sync_doc.root().subtree_images(), prep_doc.root().subtree_images());
+	assert_eq!(sync_doc.root().subtree_content(), prep_doc.root().subtree_content());
+	assert_eq!(sync_s.take_missing_blobs(), prep_s.take_missing_blobs());
+	assert_eq!(sync_s.take_replies(), prep_s.take_replies());
+	let media_events = |s: &mut Screen| {
+		s.take_events()
+			.into_iter()
+			.filter_map(|e| match e {
+				crate::Event::MediaNamed(m) => Some(m),
+				_ => None,
+			})
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(media_events(&mut sync_s), media_events(&mut prep_s));
 }

@@ -125,7 +125,7 @@ impl GraphRead<'_> {
 		if self.has_stash {
 			snap.stashes = stashes(self.repo)?;
 		}
-		if self.repo.abs(".gitmodules").is_file() {
+		if self.repo.root.join(".gitmodules").is_file() {
 			snap.submodules = submodules(self.repo)?;
 		}
 		for index in self.count {
@@ -416,7 +416,7 @@ pub fn patch(repo: &Repo, scope: &Scope, max_bytes: usize) -> Result<String, Git
 /// The first `max_bytes` of the worktree root's `AGENTS.md` (lossy UTF-8);
 /// `None` when it is absent, unreadable or blank.
 pub fn agents_md(repo: &Repo, max_bytes: usize) -> Option<String> {
-	let path = repo.abs("AGENTS.md");
+	let path = repo.root.join("AGENTS.md");
 	let mut bytes = Vec::new();
 	let read = fs::File::open(&path).and_then(|file| {
 		file
@@ -512,7 +512,7 @@ pub fn repo_prefs(repo: &Repo) -> Result<RepoPrefs, GitError> {
 	} else {
 		None
 	};
-	let attributes = fs::read_to_string(repo.abs(".gitattributes")).unwrap_or_default();
+	let attributes = fs::read_to_string(repo.root.join(".gitattributes")).unwrap_or_default();
 	Ok(RepoPrefs { lfs_patterns: lfs_patterns(&attributes), lfs_installed, sparse })
 }
 
@@ -1302,8 +1302,10 @@ impl UntrackedBudget {
 /// index-v4 worktree.
 fn working(repo: &Repo) -> Result<Working, GitError> {
 	let out = repo.git_bytes(&["status", "--porcelain=v2", "-z", "--untracked-files=all"], None)?;
+	// Paths git itself just listed join the root unchecked ([`Repo::abs`]
+	// stats every folder on the way, on each refresh).
 	let mut working =
-		parse_status(&String::from_utf8_lossy(&out), |path| worktree_stat(&repo.abs(path)));
+		parse_status(&String::from_utf8_lossy(&out), |path| worktree_stat(&repo.root.join(path)));
 	if !working.files.is_empty() {
 		let stats = |cached: bool| -> HashMap<String, (u32, u32)> {
 			let files: Vec<String> = working
@@ -1343,7 +1345,7 @@ fn working(repo: &Repo) -> Result<Working, GitError> {
 				.then(|| staged.get(&file.path).copied())
 				.flatten();
 			file.unstaged_stat = if file.unstaged == Some(Change::Untracked) {
-				untracked_stat(&repo.abs(&file.path), &mut bytes, &mut budget)
+				untracked_stat(&repo.root.join(&file.path), &mut bytes, &mut budget)
 			} else {
 				numstat_counts(file.unstaged)
 					.then(|| unstaged.get(&file.path).copied())
@@ -1771,7 +1773,7 @@ mod tests {
 
 		/// Writes `content` to repository-relative `path`.
 		fn write(&self, path: &str, content: &str) {
-			let abs = self.repo.abs(path);
+			let abs = self.repo.root.join(path);
 			fs::create_dir_all(abs.parent().unwrap()).unwrap();
 			fs::write(abs, content).unwrap();
 		}
@@ -2165,7 +2167,7 @@ mod tests {
 		t.write("dir with space/untracked.txt", "first\r\n\nlast");
 		t.write("binary.bin", "not\0text\n");
 		t.write("empty.txt", "");
-		fs::File::create(t.repo.abs("large.txt"))
+		fs::File::create(t.repo.root.join("large.txt"))
 			.unwrap()
 			.set_len(MAX_FILE_BYTES + 1)
 			.unwrap();
@@ -2272,7 +2274,7 @@ mod tests {
 		assert!(bin.binary);
 		assert_eq!(d.tree.as_deref(), Some(&["a.txt".to_owned(), "bin.dat".to_owned()][..]));
 
-		fs::create_dir_all(t.repo.abs("b dir")).unwrap();
+		fs::create_dir_all(t.repo.root.join("b dir")).unwrap();
 		t.git(&["mv", "a.txt", "b dir/b ü.txt"]);
 		t.write("b dir/b ü.txt", "one\ntwo\nthree\n");
 		t.git(&["add", "-A"]);
@@ -2673,7 +2675,7 @@ mod tests {
 		t.write("empty.txt", "");
 		let mut bytes = Vec::new();
 		let mut budget = UntrackedBudget { files: 4, bytes: 10 };
-		let mut stat = |path: &str| untracked_stat(&t.repo.abs(path), &mut bytes, &mut budget);
+		let mut stat = |path: &str| untracked_stat(&t.repo.root.join(path), &mut bytes, &mut budget);
 		assert_eq!(stat("a.txt"), Some((2, 0)));
 		// 7 bytes with 6 left: not read.
 		assert_eq!(stat("b.txt"), None);

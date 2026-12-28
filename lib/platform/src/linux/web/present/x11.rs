@@ -607,6 +607,61 @@ impl Presenter {
 					});
 				})
 			},
+			Frame::Patch(patch) => {
+				let Some(prev_idx) = self.shown else {
+					effects.frame_done = true;
+					return effects;
+				};
+				let matches = self.images[prev_idx]
+					.as_ref()
+					.is_some_and(|img| img.width == patch.width && img.height == patch.height);
+				if !matches {
+					effects.frame_done = true;
+					return effects;
+				}
+				let Some(index) = self.slot(patch.width, patch.height) else {
+					effects.frame_done = true;
+					return effects;
+				};
+				if index != prev_idx {
+					let prev_bytes = self.images[prev_idx]
+						.as_ref()
+						.expect("prev exists")
+						.bytes()
+						.to_vec();
+					if let Some(img) = self.images[index].as_mut() {
+						img.bytes_mut().copy_from_slice(&prev_bytes);
+					}
+				}
+				if let Some(img) = self.images[index].as_mut() {
+					let stride = patch.width as usize * 4;
+					let to = img.bytes_mut();
+					for (rect, bytes) in &patch.regions {
+						let row_bytes = rect.width as usize * 4;
+						for r in 0..rect.height as usize {
+							let dst_off = (rect.y as usize + r) * stride + rect.x as usize * 4;
+							let src_off = r * row_bytes;
+							if let (Some(dst), Some(src)) = (
+								to.get_mut(dst_off..dst_off + row_bytes),
+								bytes.get(src_off..src_off + row_bytes),
+							) {
+								for (d, s) in dst
+									.as_chunks_mut::<4>()
+									.0
+									.iter_mut()
+									.zip(src.as_chunks::<4>().0)
+								{
+									*d = target.pixel([s[2], s[1], s[0], s[3]], false);
+								}
+							}
+						}
+					}
+					self.shown = Some(index);
+					true
+				} else {
+					false
+				}
+			},
 			Frame::Dmabuf(dmabuf) => match egl::read_back(&dmabuf) {
 				Some(pixels) => {
 					let (w, h) = fit(pixels.width, pixels.height);

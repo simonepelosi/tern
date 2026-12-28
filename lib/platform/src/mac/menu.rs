@@ -56,13 +56,33 @@ pub struct Built {
 	/// The menu.
 	pub menu: Retained<NSMenu>,
 	/// Its Window menu ([`BranchKind::Window`]).
-	windows:  Option<Retained<NSMenu>>,
+	windows:  Option<WindowMenu>,
 	/// Its Help menu ([`BranchKind::Help`]).
 	help:     Option<Retained<NSMenu>>,
 	/// Its Services menu ([`BranchKind::Services`]).
 	services: Option<Retained<NSMenu>>,
 	/// The shortcuts the app gave its items.
 	keys:     Rc<[Accelerator]>,
+}
+
+/// A Window menu and the rows the app gave it, without those AppKit adds.
+struct WindowMenu {
+	/// The menu.
+	menu: Retained<NSMenu>,
+	/// The app's rows, in order.
+	rows: Vec<Retained<NSMenuItem>>,
+}
+
+impl WindowMenu {
+	/// Drops the rows AppKit added. `setWindowsMenu:` adds the tiling rows and
+	/// Remove Window from Set on every call, without looking for those of an
+	/// earlier one, and a window's bar is installed each time it becomes key.
+	fn reset(&self) {
+		self.menu.removeAllItems();
+		for row in &self.rows {
+			self.menu.addItem(row);
+		}
+	}
 }
 
 impl Built {
@@ -86,8 +106,11 @@ impl Built {
 	/// Services menus.
 	pub fn install(&self, mtm: MainThreadMarker) {
 		let app = NSApplication::sharedApplication(mtm);
+		if let Some(windows) = &self.windows {
+			windows.reset();
+		}
 		app.setMainMenu(Some(&self.menu));
-		app.setWindowsMenu(self.windows.as_deref());
+		app.setWindowsMenu(self.windows.as_ref().map(|windows| &*windows.menu));
 		app.setHelpMenu(self.help.as_deref());
 		if let Some(services) = &self.services {
 			app.setServicesMenu(Some(services));
@@ -135,13 +158,18 @@ impl Built {
 		let submenu = new_menu(mtm, &branch.label);
 		self.fill(mtm, &submenu, &branch.entries, view, mode);
 		let slot = match branch.kind {
-			BranchKind::Plain | BranchKind::App => None,
-			BranchKind::Window => Some(&mut self.windows),
+			BranchKind::Plain | BranchKind::App | BranchKind::Window => None,
 			BranchKind::Help => Some(&mut self.help),
 			BranchKind::Services => Some(&mut self.services),
 		};
 		if let Some(slot) = slot {
 			slot.get_or_insert_with(|| submenu.clone());
+		}
+		if branch.kind == BranchKind::Window {
+			self.windows.get_or_insert_with(|| WindowMenu {
+				menu: submenu.clone(),
+				rows: submenu.itemArray().to_vec(),
+			});
 		}
 		let row = new_item(mtm, &branch.label, None, "");
 		row.setSubmenu(Some(&submenu));

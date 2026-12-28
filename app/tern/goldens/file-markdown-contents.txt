@@ -1,0 +1,9 @@
+# Markdown Contents docks beside the editor without covering the document.
+size 1440 900
+ready
+file open guide-outline.md tab
+file wait
+click .ed-contents-toggle
+file goto 6:5
+expect-node .ed-contents-row.cur:first-child
+shot markdown-contents-desktop

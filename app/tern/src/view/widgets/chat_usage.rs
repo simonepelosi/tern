@@ -19,7 +19,13 @@ pub(in crate::view::widgets) fn observe(app: &mut Tern) {
 	let now = stencil_time::clock::now();
 	let session = &app.session;
 	let live = session.panes.iter().filter_map(|pane| {
-		let surface = pane.term.as_ref()?.screen().surfaces().active_inline()?;
+		let term = pane.term.as_ref()?;
+		// ACP chats always listen and never advertise `app == "omp"`. Skip
+		// shells, hibernated panes and omp chats without locking their screen.
+		if !term.with_screen_summary(|s| s.listening && s.app != Some("omp")) {
+			return None;
+		}
+		let surface = term.screen().surfaces().active_inline()?;
 		if surface.id() != "acp" || surface.state() != stencil_term::SurfaceState::Live {
 			return None;
 		}

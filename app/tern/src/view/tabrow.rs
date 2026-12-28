@@ -4,16 +4,175 @@
 
 use std::{borrow::Borrow, rc::Rc};
 
+use stencil_i18n::tr;
 use stencil_kit::Kbd;
+use stencil_term::status::{Blocker, Records, State};
 use stencil_ui::{Document, Event, EventKind, Key, Modifiers, NodeId, PointerButton, Tag, ui};
 use tern_icons::Icon;
 
 use super::{
-	deck::{self, Card, Deck},
+	deck::{self, Card, Deck, Mark},
 	keymap, panedrag, tabbar, tabcard,
 	tabdrag::{self, List},
 };
-use crate::{limits::Limits, session::TabColor};
+use crate::{
+	attention::{one_line, read_first, record_text},
+	inbox::Kind,
+	limits::Limits,
+	session::{Alert, Pane, Session, TabColor},
+};
+
+/// A tab's second line ([`Settings::tab_activity`](crate::settings::Settings)):
+/// what a program in it says, else its state in words.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Line {
+	/// What it reads.
+	pub text: String,
+	/// `text` is the program's own.
+	pub own:  bool,
+	/// The state it tells of.
+	mark:     Mark,
+}
+
+/// The pane that speaks for its tab, before any text is read from it.
+struct Source<'a> {
+	/// Its card's mark.
+	mark:   Mark,
+	pane:   &'a Pane,
+	/// The notification it waits by, its program having reported no status.
+	notice: Option<&'a str>,
+}
+
+impl Line {
+	/// The line of the most pressing of `deck`'s cards that has one, the
+	/// focused pane's among equals.
+	pub fn of(s: &Session, deck: &Deck) -> Option<Self> {
+		let source = Source::of(s, deck)?;
+		let said = source.said();
+		let own = said.is_some();
+		let text = said.unwrap_or_else(|| source.state());
+		Some(Self { text, own, mark: source.mark })
+	}
+
+	/// [`Self::of`]'s text while it is the program's own.
+	pub fn said(s: &Session, deck: &Deck) -> Option<String> {
+		Source::of(s, deck)?.said()
+	}
+}
+
+impl<'a> Source<'a> {
+	/// The most pressing of `deck`'s cards with a line, the first among
+	/// equals.
+	fn of(s: &'a Session, deck: &Deck) -> Option<Self> {
+		if !s.settings.tab_activity {
+			return None;
+		}
+		let mut first: Option<Self> = None;
+		for card in &deck.cards {
+			// Reading a card's records takes its screen from its parser: not
+			// for one that could not come first.
+			if let Some(mark) = card
+				.mark
+				.filter(|&mark| first.as_ref().is_none_or(|first| mark < first.mark))
+				&& let Some(source) = Self::of_card(s, card, mark)
+			{
+				first = Some(source);
+			}
+		}
+		first
+	}
+
+	/// `card`, which wears `mark`; `None` when that is a plain command's or a
+	/// bell's.
+	fn of_card(s: &'a Session, card: &Card, mark: Mark) -> Option<Self> {
+		let pane = s.pane(card.pane)?;
+		let in_state = |state| {
+			pane
+				.statuses()
+				.filter(|r| r.iter().any(|r| r.state == state))
+		};
+		let unseen = |kind| {
+			let mut entries = s.inbox.entries().iter();
+			entries.find(|e| e.pane == card.pane && e.kind() == kind)
+		};
+		let mut notice = None;
+		let speaks = match mark {
+			Mark::Waiting => {
+				let blocked = in_state(State::Blocked);
+				blocked.is_some_and(Records::reported) || {
+					// A program that reports no status waits by its
+					// notification. Progress (OSC 9;4) that only paused asks
+					// nothing of you.
+					notice = unseen(Kind::Waiting).map(|e| e.detail.as_str());
+					notice.is_some() || blocked.is_none()
+				}
+			},
+			// The command's end puts its own alert over the program's, whose
+			// inbox entry stays.
+			Mark::Failed => {
+				pane.signals.said_failed && s.failed_unseen(card.pane)
+					|| in_state(State::Error).is_some_and(Records::reported)
+			},
+			Mark::Working => !card.still,
+			Mark::Done => {
+				pane.signals.alert == Some(Alert::Finished) || unseen(Kind::Finished).is_some()
+			},
+			Mark::Bell => false,
+		};
+		speaks.then_some(Self { mark, pane, notice })
+	}
+
+	/// What its program says in its own words.
+	fn said(&self) -> Option<String> {
+		if let Some(notice) = self.notice {
+			return Some(one_line(notice)).filter(|text| !text.is_empty());
+		}
+		let state = match self.mark {
+			Mark::Waiting => State::Blocked,
+			Mark::Failed => State::Error,
+			Mark::Working => {
+				// The step stands in for the agent's own text, before its jobs'.
+				if let Some(step) = self.pane.step() {
+					return Some(step);
+				}
+				State::Working
+			},
+			Mark::Done => State::Done,
+			Mark::Bell => return None,
+		};
+		read_first(self.pane.statuses()?, state, record_text).map(str::to_owned)
+	}
+
+	/// Its state in words.
+	fn state(&self) -> String {
+		let blocker = if self.mark == Mark::Waiting {
+			self
+				.pane
+				.statuses()
+				.and_then(|records| read_first(records, State::Blocked, |r| r.blocker))
+		} else {
+			None
+		};
+		match blocker {
+			Some(Blocker::Permission) => tr!("stage.deck.needs_approval").into_owned(),
+			Some(Blocker::Question) => tr!("stage.deck.has_a_question").into_owned(),
+			Some(Blocker::Auth) => tr!("stage.deck.needs_sign_in").into_owned(),
+			None => self.mark.sentence(),
+		}
+	}
+}
+
+/// How a row's label speaks its second line.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Speaks {
+	/// Not at all: it is where the tab works.
+	#[default]
+	Never,
+	/// After the state its icons show.
+	After,
+	/// In place of that state, which it words.
+	Instead,
+}
 
 /// Inputs small enough to compare and replace together. The keymap and
 /// locale can change shortcuts and accessible text without a session edit.
@@ -31,8 +190,7 @@ struct Props {
 	peer:   u32,
 	headed: bool,
 	locale: u64,
-	/// Its second line is its agent's activity, which its label speaks.
-	speaks: bool,
+	speaks: Speaks,
 }
 
 /// The last projection on this particular button, not its position in the
@@ -64,6 +222,12 @@ pub(super) fn id(doc: &Document, root: NodeId) -> Option<u64> {
 
 pub(super) fn number(doc: &Document, root: NodeId) -> Option<usize> {
 	doc.state::<Target>(root)?.props.nth
+}
+
+/// What bar tab `root` was last painted to say ([`Line::said`]).
+pub(super) fn said(doc: &Document, root: NodeId) -> Option<&str> {
+	let last = doc.state::<Target>(root)?;
+	(last.props.speaks == Speaks::After).then_some(last.sub.as_str())
 }
 
 pub(super) fn keys(doc: &Document, root: NodeId) -> String {
@@ -159,19 +323,18 @@ pub(super) fn mount(doc: &mut Document, parent: NodeId, tab: u64, list: List) ->
 
 pub(super) enum Content<'a> {
 	/// `headed`: its panes' headers name them ([`tabbar::TabRow::headed`]),
-	/// so the title shows only to the screen reader. `activity`: `sub` is
-	/// its agent's activity ([`tabbar::TabRow::activity`]).
+	/// so the title shows only to the screen reader. `said`: `sub` is what
+	/// its program says ([`tabbar::TabRow::said`]).
 	Bar {
-		faces:    &'a [Card],
-		sub:      &'a str,
-		activity: bool,
-		post:     bool,
-		peer:     u32,
-		headed:   bool,
+		faces:  &'a [Card],
+		sub:    &'a str,
+		said:   bool,
+		post:   bool,
+		peer:   u32,
+		headed: bool,
 	},
-	/// `activity`: what the tab's agent says it is doing, a second line
-	/// under the title (empty: none; [`Settings::tab_activity`](crate::settings::Settings)).
-	Vertical { hits: &'a [usize], activity: &'a str },
+	/// `line`: its second line, under the title.
+	Vertical { hits: &'a [usize], line: Option<&'a Line> },
 }
 
 pub(super) struct Row<'a> {
@@ -192,11 +355,17 @@ pub(super) struct Row<'a> {
 pub(super) fn patch(doc: &mut Document, root: NodeId, row: Row<'_>) -> bool {
 	let (tab, nth) = (row.tab, row.nth);
 	let (bar, faces, sub, speaks, post, peer, headed, hits) = match row.content {
-		Content::Bar { faces, sub, activity, post, peer, headed } => {
-			(true, faces, sub, activity, post, peer, headed, &[][..])
+		Content::Bar { faces, sub, said, post, peer, headed } => {
+			let speaks = if said { Speaks::After } else { Speaks::Never };
+			(true, faces, sub, speaks, post, peer, headed, &[][..])
 		},
-		Content::Vertical { hits, activity } => {
-			(false, &[][..], activity, !activity.is_empty(), false, 0, false, hits)
+		Content::Vertical { hits, line } => {
+			let speaks = match line {
+				None => Speaks::Never,
+				Some(line) if !line.own && row.deck.mark() == Some(line.mark) => Speaks::Instead,
+				Some(_) => Speaks::After,
+			};
+			(false, &[][..], line.map_or("", |l| &l.text), speaks, false, 0, false, hits)
 		},
 	};
 	let props = Props {
@@ -242,11 +411,15 @@ pub(super) fn patch(doc: &mut Document, root: NodeId, row: Row<'_>) -> bool {
 	} else {
 		faces
 	};
-	let mut spoken =
-		format!("{}{}{}", row.title, deck::spoken(cards), tabbar::spoken_limits(limited.as_deref()));
 	// The label replaces the row's text for a screen reader, so it carries the
-	// activity line.
-	if speaks {
+	// second line, without wording one state twice.
+	let state = if speaks == Speaks::Instead {
+		tr!("stage.deck.mark_suffix", mark = sub)
+	} else {
+		deck::spoken(cards)
+	};
+	let mut spoken = format!("{}{state}{}", row.title, tabbar::spoken_limits(limited.as_deref()));
+	if speaks == Speaks::After {
 		spoken.push_str(", ");
 		spoken.push_str(sub);
 	}
@@ -341,10 +514,319 @@ fn runs<'a>(title: &'a str, hits: &'a [usize]) -> impl Iterator<Item = (usize, &
 	})
 }
 
-#[cfg(test)]
+#[cfg(all(test, native))]
 mod tests {
+	use std::path::PathBuf;
+
+	use stencil_encoding::base64::{Engine as _, STANDARD};
+
 	use super::*;
-	use crate::program::Program;
+	use crate::{
+		program::Program,
+		session::{Running, tests::Played},
+		settings::Settings,
+	};
+
+	/// An OSC 7501 report of `keys`, with `msg` when not empty.
+	fn report(keys: &str, msg: &str) -> String {
+		format!("\x1b]7501;{keys}:msg={}\x07", STANDARD.encode(msg))
+	}
+
+	/// A session with the setting on whose one pane's program wrote `output`.
+	fn session(output: &str) -> (Session, u64) {
+		let settings = Settings { tab_activity: true, ..Settings::default() };
+		let mut s = Session::new(settings, PathBuf::from("/tmp"), true);
+		let id = s.focus_id().expect("a pane");
+		let mut screen = stencil_term::Screen::new(80, 24);
+		screen.feed(output.as_bytes());
+		let inbox = stencil_term::Inbox::new();
+		s.pane_mut(id).expect("the pane").term =
+			Some(stencil_term::Terminal::remote(screen, Played, &inbox));
+		(s, id)
+	}
+
+	/// The first tab's line and whether it is the program's own text.
+	fn line(s: &Session) -> Option<(String, bool)> {
+		Line::of(s, &Deck::of(s, &s.tabs[0])).map(|l| (l.text, l.own))
+	}
+
+	fn own(text: &str) -> (String, bool) {
+		(text.to_owned(), true)
+	}
+
+	fn words(text: &str) -> (String, bool) {
+		(text.to_owned(), false)
+	}
+
+	#[test]
+	fn a_line_is_what_the_program_says_else_its_state_in_words() {
+		for (keys, fallback) in [
+			("state=blocked:kind=permission", "Needs approval"),
+			("state=blocked:kind=question", "Has a question"),
+			("state=blocked:kind=auth", "Needs sign-in"),
+			("state=blocked", "Waiting for you"),
+			("state=error", "Failed"),
+			("state=working", "Working"),
+		] {
+			assert_eq!(line(&session(&report(keys, " On it ")).0), Some(own("On it")), "{keys}");
+			assert_eq!(line(&session(&report(keys, "")).0), Some(words(fallback)), "{keys}");
+		}
+		for keys in ["state=idle", "state=done"] {
+			assert_eq!(line(&session(&report(keys, "On it")).0), None, "{keys}");
+		}
+		assert_eq!(line(&session("\x1b]9;4;3\x07").0), Some(words("Working")), "OSC 9;4 progress");
+	}
+
+	/// A program that reports no status waits by its notification.
+	#[test]
+	fn an_unseen_notification_is_the_line() {
+		let (mut s, id) = session("");
+		s.record(id, Alert::Waiting, String::from("Build ready: Check the output"));
+		s.record(id, Alert::Bell, String::from("zsh"));
+		s.record(id, Alert::Waiting, String::from("Build ready: Check it"));
+		assert_eq!(line(&s), Some(own("Build ready: Check it")));
+		s.record(id, Alert::Waiting, String::from("Allow\r\n\t \u{202e}edit?\u{200b} \u{2066}\n"));
+		assert_eq!(line(&s), Some(own("Allow edit?")), "one line, nothing disguised");
+		s.record(id, Alert::Waiting, String::from(" \n\u{202e}"));
+		assert_eq!(line(&s), Some(words("Waiting for you")));
+		s.clear_alert(id);
+		assert_eq!(line(&s), None, "seen");
+	}
+
+	/// A shell in the one pane of a session with the setting on, out of sight
+	/// and polled as its output arrives.
+	struct Shell {
+		s:    Session,
+		pane: u64,
+		feed: stencil_term::Inbox,
+	}
+
+	impl Shell {
+		fn new() -> Self {
+			let (mut s, pane) = session("");
+			s.set_window_focused(false);
+			let feed = stencil_term::Inbox::new();
+			s.pane_mut(pane).expect("the pane").term =
+				Some(stencil_term::Terminal::remote(stencil_term::Screen::new(80, 24), Played, &feed));
+			Self { s, pane, feed }
+		}
+
+		/// Its program wrote `output`.
+		fn play(&mut self, output: &str) {
+			self.feed.push(output.as_bytes());
+			self.s.poll();
+		}
+
+		/// A command printed `output` and exited with `status`, all in one
+		/// read (`at_once`) or each step in its own.
+		fn run(&mut self, output: &str, status: i32, at_once: bool) {
+			let steps = [
+				"\x1b]133;A\x07$ \x1b]133;C;cmdline=run\x07",
+				output,
+				&format!("\x1b]133;D;{status}\x07"),
+				"\x1b]133;A\x07$ ",
+			];
+			if at_once {
+				self.play(&steps.concat());
+			} else {
+				for step in steps {
+					self.play(step);
+				}
+			}
+		}
+
+		/// [`Self::run`] for a command long enough to alert as it ends.
+		fn run_long(&mut self, output: &str, status: i32) {
+			self.play("\x1b]133;A\x07$ \x1b]133;C;cmdline=run\x07");
+			let pane = self.s.pane_mut(self.pane).expect("the pane");
+			pane.commands.running.as_mut().expect("a command").started -=
+				std::time::Duration::from_secs(60);
+			self.play(output);
+			self.play(&format!("\x1b]133;D;{status}\x07"));
+			self.play("\x1b]133;A\x07$ ");
+			assert_eq!(self.alert(), Some(Alert::Done(status)));
+		}
+
+		fn alert(&self) -> Option<Alert> {
+			self.s.pane(self.pane).and_then(|p| p.signals.alert)
+		}
+
+		/// The pane's mark on its tab.
+		fn mark(&self) -> Option<Mark> {
+			Deck::of(&self.s, &self.s.tabs[0]).mark()
+		}
+
+		fn line(&self) -> Option<(String, bool)> {
+			line(&self.s)
+		}
+	}
+
+	/// An agent's failure outlives its command until it is seen, long enough
+	/// a command to alert itself or not. A plain command's says nothing.
+	#[test]
+	fn an_agents_unseen_failure_outlives_its_command() {
+		for (msg, said) in [("Rate limited", own("Rate limited")), ("", words("Failed"))] {
+			let output = report("state=error", msg);
+			let mut shell = Shell::new();
+			shell.run_long(&output, 1);
+			assert_eq!((shell.mark(), shell.line()), (Some(Mark::Failed), Some(said.clone())));
+			shell.s.clear_alert(shell.pane);
+			assert_eq!((shell.mark(), shell.line()), (None, None), "seen");
+			shell.run_long("", 1);
+			assert_eq!((shell.mark(), shell.line()), (Some(Mark::Failed), None), "a plain one");
+			for at_once in [false, true] {
+				let mut shell = Shell::new();
+				shell.run(&output, 1, at_once);
+				assert_eq!((shell.mark(), shell.line()), (Some(Mark::Failed), Some(said.clone())));
+			}
+		}
+		let mut shell = Shell::new();
+		shell.run_long("\x1b]9;4;1;50\x07\x1b]9;4;2;50\x07", 1);
+		assert_eq!((shell.mark(), shell.line()), (Some(Mark::Failed), None));
+	}
+
+	/// Progress (OSC 9;4) failing or pausing marks and alerts as before, but
+	/// is no agent's word.
+	#[test]
+	fn progress_alone_leaves_no_line() {
+		for (output, alert) in [
+			("\x1b]9;4;2;50\x07", Some(Alert::Failed)),
+			("\x1b]9;4;2;50\x07\x1b]9;4;0\x07", Some(Alert::Failed)),
+			("\x1b]9;4;4;50\x07", None),
+			("\x1b]9;4;4;50\x07\x1b]9;4;0\x07", None),
+			("\x1b]9;4;1;50\x07\x1b]9;4;0\x07", None),
+		] {
+			for at_once in [false, true] {
+				let mut shell = Shell::new();
+				shell.run(output, 1, at_once);
+				assert_eq!((shell.alert(), shell.line()), (alert, None), "{output:?} {at_once}");
+			}
+		}
+		let mut shell = Shell::new();
+		shell.play("\x1b]133;A\x07$ \x1b]133;C;cmdline=run\x07\x1b]9;4;2\x07");
+		assert_eq!((shell.mark(), shell.line()), (Some(Mark::Failed), None), "still running");
+		let mut paused = Shell::new();
+		paused.play("\x1b]133;A\x07$ \x1b]133;C;cmdline=run\x07\x1b]9;4;4;50\x07");
+		assert_eq!((paused.mark(), paused.line()), (Some(Mark::Waiting), None), "paused");
+		paused.play("\x1b]9;Allow edit?\x07");
+		assert_eq!(paused.line(), Some(own("Allow edit?")), "its notification asks");
+		// The program says so itself after all.
+		shell.play(&report("state=error", ""));
+		shell.play("\x1b]133;D;1\x07\x1b]133;A\x07$ ");
+		assert_eq!(shell.line(), Some(words("Failed")));
+		let mut shell = Shell::new();
+		shell.run(&("\x1b]9;4;2\x07".to_owned() + &report("state=error", "")), 1, true);
+		assert_eq!(shell.line(), Some(words("Failed")), "in one read");
+	}
+
+	/// An unseen failure the agent moved on from still reads as one, its text
+	/// gone with its record; progress failing after it changes nothing.
+	#[test]
+	fn an_unseen_failure_outlives_its_record() {
+		let mut shell = Shell::new();
+		shell.play(&report("state=error", "Rate limited"));
+		shell.play(&report("state=working", "Trying again"));
+		assert_eq!((shell.mark(), shell.line()), (Some(Mark::Failed), Some(words("Failed"))));
+		shell.play("\x1b]133;A\x07$ ");
+		shell.run("\x1b]9;4;2\x07", 1, false);
+		assert_eq!(shell.line(), Some(words("Failed")));
+		shell.s.clear_alert(shell.pane);
+		shell.run("\x1b]9;4;2\x07", 1, false);
+		assert_eq!((shell.alert(), shell.line()), (Some(Alert::Failed), None));
+	}
+
+	/// A failed job of an earlier command, already seen, does not come back
+	/// when the next command reports.
+	#[test]
+	fn a_seen_failure_stays_gone_when_the_next_command_reports() {
+		let job = report("state=working", "Old") + &report("state=error:id=jobs/1", "Old failure");
+		let next = "\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;C;cmdline=omp\x07".to_owned()
+			+ &report("state=working", "New work");
+		let mut shell = Shell::new();
+		shell.s.set_window_focused(true);
+		shell.play("\x1b]133;A\x07$ \x1b]133;C;cmdline=omp\x07");
+		shell.play(&job);
+		assert_eq!((shell.alert(), shell.line()), (None, Some(own("Old failure"))));
+		shell.play(&next);
+		assert_eq!((shell.mark(), shell.line()), (Some(Mark::Working), Some(own("New work"))));
+	}
+
+	/// An agent's finish outlives its command, and a bell after it, until it
+	/// is seen. A plain command's says nothing.
+	#[test]
+	fn an_agents_unseen_finish_outlives_its_command() {
+		let finished = |output: &str| {
+			let mut shell = Shell::new();
+			shell.run_long(output, 0);
+			let first = shell.line();
+			assert_eq!(shell.mark(), Some(Mark::Done), "{output:?}");
+			shell.play("\x07");
+			assert_eq!((shell.mark(), shell.line()), (Some(Mark::Done), first.clone()), "a bell");
+			shell.s.clear_alert(shell.pane);
+			assert_eq!((shell.mark(), shell.line()), (None, None), "seen");
+			shell.run_long("", 0);
+			assert_eq!(shell.mark(), Some(Mark::Done), "a plain one");
+			[first, shell.line()]
+		};
+		assert_eq!(finished(&report("state=done", "4 files")), [Some(own("4 files")), None]);
+		assert_eq!(finished(&report("state=done", "")), [Some(words("Finished")), None]);
+		assert_eq!(finished("done"), [None, None]);
+		assert_eq!(finished("\x1b]9;4;1;50\x07\x1b]9;4;0\x07"), [None, None]);
+	}
+
+	/// Only the alert tells an agent's finish from its command's while the
+	/// agent's record still stands.
+	#[test]
+	fn an_unseen_finish_is_the_agents_or_its_commands() {
+		let finished = |msg: &str, alert| {
+			let (mut s, id) = session(&report("state=done", msg));
+			s.record(id, alert, String::from("detail"));
+			line(&s)
+		};
+		assert_eq!(finished("4 files changed", Alert::Finished), Some(own("4 files changed")));
+		assert_eq!(finished("", Alert::Finished), Some(words("Finished")));
+		assert_eq!(finished("4 files changed", Alert::Done(0)), None);
+	}
+
+	#[test]
+	fn a_plain_command_has_no_line() {
+		let (mut s, id) = session("");
+		s.pane_mut(id).expect("the pane").commands.running =
+			Some(Running { line: "vim".into(), started: stencil_time::clock::instant() });
+		assert_eq!(Deck::of(&s, &s.tabs[0]).mark(), Some(Mark::Working));
+		assert_eq!(line(&s), None, "running");
+		s.pane_mut(id).expect("the pane").commands.running = None;
+		for (alert, mark) in [
+			(Alert::Done(1), Mark::Failed),
+			(Alert::Exited(130), Mark::Failed),
+			(Alert::Bell, Mark::Bell),
+		] {
+			s.record(id, alert, String::from("detail"));
+			assert_eq!(Deck::of(&s, &s.tabs[0]).mark(), Some(mark));
+			assert_eq!(line(&s), None, "{alert:?}");
+			s.clear_alert(id);
+		}
+	}
+
+	/// The program's own record speaks before its jobs', a job's fills in for
+	/// one that says nothing, and only records in the shown state speak.
+	#[test]
+	fn the_root_record_speaks_first_then_the_newest_job_in_the_same_state() {
+		let root = report("state=working", "Refactoring");
+		let old = report("state=working:id=jobs/1", "Building");
+		let new = report("state=working:id=jobs/2", "Testing");
+		let mute = report("state=working:id=jobs/3", "");
+		let said = |reports: &[&str]| line(&session(&reports.concat()).0);
+		assert_eq!(said(&[&root, &old, &new]), Some(own("Refactoring")));
+		let silent = report("state=working", "");
+		assert_eq!(said(&[&old, &new, &mute, &silent]), Some(own("Testing")));
+
+		let blocked = report("state=blocked:kind=permission", "");
+		assert_eq!(said(&[&blocked, &new]), Some(words("Needs approval")), "a working job's text");
+		let asks = report("state=blocked:id=jobs/1:kind=question", "");
+		assert_eq!(said(&[&blocked, &asks]), Some(words("Needs approval")));
+		assert_eq!(said(&[&root, &asks]), Some(words("Has a question")));
+	}
 
 	#[test]
 	fn retained_icons_and_spoken_state_follow_independent_marks() {
@@ -376,7 +858,7 @@ mod tests {
 				content: Content::Bar {
 					faces,
 					sub: "",
-					activity: false,
+					said: false,
 					post: false,
 					peer: 0,
 					headed: false,

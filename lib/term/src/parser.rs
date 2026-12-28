@@ -45,6 +45,12 @@ const MAX_CSI_DIGITS: u8 = 16;
 /// chunks instead of being abandoned.
 pub(crate) const MAX_ESCAPE_CODE_LENGTH: usize = 262_144;
 
+/// Capacity ceiling kept between escape sequences / text runs on [`Parser`]'s
+/// scratch buffers (`string`, `print`): larger one-off bursts (e.g. a 256 KiB
+/// OSC 52 paste or TSP APC frame) release their heap buffer once dispatched so
+/// idle panes do not retain 256 KiB each forever.
+const SCRATCH_CAP: usize = 8 * 1024;
+
 /// The start of the DCS string a `tmux -CC` client stays in while in
 /// control mode (`ESC P 1000 p`, iTerm2's tmux integration).
 pub(crate) const TMUX_CONTROL: &[u8] = b"1000p";
@@ -109,6 +115,11 @@ pub(crate) trait Handler {
 	fn pm(&mut self, data: &[u8]);
 	/// A SOS string (`ESC X`).
 	fn sos(&mut self, data: &[u8]);
+	/// Whether [`Parser::advance_yielding`] should stop immediately after the
+	/// last step and return the consumed byte count.
+	fn should_yield(&self) -> bool {
+		false
+	}
 }
 
 /// A parsed CSI sequence (for example `CSI ? 1049 h`), borrowed from the
@@ -1189,6 +1200,30 @@ impl Parser {
 		self.flush_print(handler);
 	}
 
+	/// Like [`Self::advance`], stopping right after any step where
+	/// `handler.should_yield()` becomes true and returning the bytes consumed.
+	pub(crate) fn advance_yielding<H: Handler>(&mut self, handler: &mut H, bytes: &[u8]) -> usize {
+		self.apc_ends.clear();
+		let mut at = 0;
+		while at < bytes.len() {
+			at = match self.state {
+				State::Normal => self.consume_normal(handler, bytes, at),
+				State::Esc => self.consume_esc(handler, bytes, at),
+				State::Csi => self.consume_csi(handler, bytes, at),
+				State::Str(kind) => self.consume_string(handler, kind, bytes, at),
+			};
+			if handler.should_yield() {
+				break;
+			}
+		}
+		self.base += at as u64;
+		if at == bytes.len() {
+			self.finish(handler);
+		}
+		self.flush_print(handler);
+		at
+	}
+
 	/// [`Parser::advance`], also appending the output parsed so far to the
 	/// copies given, for mirrors of the screen: `blobless` without its TSP
 	/// `b` messages (`ESC _ tsp;b;… ST`), which a mirror parses next to the
@@ -1660,7 +1695,11 @@ impl Parser {
 					}
 					// Silently dropped, like kitty: the terminator, if it
 					// ever comes, is ordinary text by then.
-					self.string.clear();
+					if self.string.capacity() > SCRATCH_CAP {
+						self.string = Vec::new();
+					} else {
+						self.string.clear();
+					}
 					self.string_ends_with_esc = false;
 					self.state = State::Normal;
 				}
@@ -1701,8 +1740,10 @@ impl Parser {
 	) {
 		let string = std::mem::take(&mut self.string);
 		self.dispatch_string(handler, kind, &string, bell, end);
-		self.string = string;
-		self.string.clear();
+		if string.capacity() <= SCRATCH_CAP {
+			self.string = string;
+			self.string.clear();
+		}
 	}
 
 	/// Hands string payload `data`, whose terminator ends before index `end`
@@ -1799,7 +1840,11 @@ impl Parser {
 			return;
 		}
 		handler.print(&self.print);
-		self.print.clear();
+		if self.print.capacity() > SCRATCH_CAP {
+			self.print = String::new();
+		} else {
+			self.print.clear();
+		}
 	}
 }
 

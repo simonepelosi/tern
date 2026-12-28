@@ -271,6 +271,7 @@
 	}
 
 	.ki {
+		position: relative;
 		flex: 1;
 		min-height: 0;
 		display: flex;
@@ -1602,6 +1603,38 @@
 				margin-top: 8px;
 				box-shadow: inset 0 1px 0 var(--l1);
 				padding-top: 10px;
+			}
+		}
+		.ki-checkouts {
+			box-shadow: inset 0 1px 0 var(--l1);
+			&.compact {
+				box-shadow: none;
+			}
+			.ki-clean-note {
+				padding-bottom: 8px;
+				font-size: 12px;
+				color: var(--t3);
+			}
+			.ki-row {
+				--ki-row: 28px;
+				width: 100%;
+				text-align: start;
+				&:focus-visible {
+					background-color: var(--row-cur);
+				}
+				.ico {
+					width: 14px;
+					height: 14px;
+					flex: none;
+					color: var(--t3);
+				}
+				.ki-name {
+					flex: 1;
+					min-width: 0;
+				}
+				.ki-fn {
+					font-variant-numeric: tabular-nums;
+				}
 			}
 		}
 		.ki-gtools {

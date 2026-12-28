@@ -40,6 +40,7 @@ use stencil_net::{
 	tls::{self, Presented, TlsOpts},
 };
 use stencil_sshkey::PrivateKey;
+use tern_plugins::catalog::Catalog;
 use tokio::{sync::mpsc, time::Instant};
 
 #[cfg(desktop)]
@@ -542,6 +543,11 @@ pub fn connect(spec: &HostSpec) -> Result<(Client, Welcome), ConnectError> {
 /// # Errors
 /// See [`ConnectError`].
 pub fn connect_with(spec: &HostSpec, options: &Options) -> Result<(Client, Welcome), ConnectError> {
+	#[cfg(unix)]
+	if spec.is_demo() {
+		return crate::daemon::demo::connect(&options.window, options.every)
+			.map_err(ConnectError::unreachable);
+	}
 	let known = KnownHosts::at(&options.known_hosts);
 	let link = Link::new(spec, options, &known);
 	let (pinned, seen, trusted) = (link.pinned.clone(), Arc::clone(&link.seen), link.trusted());
@@ -1906,6 +1912,12 @@ impl Link {
 						return None;
 					}
 					let state = shared.upgrade()?;
+					// Before the layout, whose panes open the lenses the plugins
+					// claim. None is told too: this daemon may be an older build.
+					let catalog = welcome
+						.plugins
+						.unwrap_or_else(|| Catalog::default().to_json());
+					state.push(Update::Plugins { catalog, plugin: String::new() });
 					// None kept is told too: the window's next edit goes over
 					// none, not over a revision this daemon no longer has.
 					let layout = welcome.layout.unwrap_or_else(|| String::from("{}"));

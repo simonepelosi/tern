@@ -347,8 +347,18 @@ impl Lint<'_> {
 			let src = &self.text[node.span.clone()];
 			if node.name() == Some("if") && !value.contains("${{") {
 				let (base, body) = match src.as_bytes().first() {
-					Some(b'"' | b'\'') if src.len() >= 2 => {
-						(node.span.start + 1, &src[1..src.len() - 1])
+					Some(&quote @ (b'"' | b'\'')) => {
+						let body = &src[1..];
+						// An escaped final quote is part of the expression.
+						let escape = if quote == b'"' { b'\\' } else { quote };
+						let body = body
+							.strip_suffix(char::from(quote))
+							.filter(|s| {
+								let escapes = s.bytes().rev().take_while(|&b| b == escape).count();
+								escapes.is_multiple_of(2)
+							})
+							.unwrap_or(body);
+						(node.span.start + 1, body)
 					},
 					Some(b'|' | b'>') => (node.span.start, value.as_str()),
 					_ => (node.span.start, src),

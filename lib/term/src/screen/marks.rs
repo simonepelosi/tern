@@ -10,11 +10,9 @@
 //! [`Run::mark`](crate::Run::mark) reports the group of each cell a renderer
 //! draws, and [`Screen::scroll_to_mark`] jumps between marked lines.
 
-use std::sync::{
-	Arc,
-	atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use bytes::Bytes;
 use regex::Regex;
 
 use super::{
@@ -154,14 +152,14 @@ impl Marker {
 /// One page inside a [`SearchSnapshot`]: either shared compressed bytes
 /// (unpacked lazily on the search thread) or already-unpacked lines.
 pub(crate) enum SnapshotPage {
-	/// Compressed cold page sharing its underlying `Arc<[u8]>`.
-	Packed { bytes: Arc<[u8]>, codec: Codec, skip: usize },
+	/// Compressed cold page sharing its underlying [`Bytes`] slice.
+	Packed { bytes: Bytes, codec: Codec, skip: usize },
 	/// Lines copied from an already-unpacked page, hot tail, or grid.
 	Lines(Vec<Line>),
 }
 
 /// Cheaply captured snapshot of a screen's scrollback and grid for off-thread
-/// cancellable search. Cold pages share their compressed [`Arc<[u8]>`] buffers
+/// cancellable search. Cold pages share their compressed [`Bytes`] buffers
 /// without copying or decompressing on the UI thread.
 pub struct SearchSnapshot {
 	/// Total lines in history (matching `Screen::history_len()` at capture).

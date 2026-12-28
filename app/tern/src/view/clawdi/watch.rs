@@ -82,6 +82,10 @@ struct Watched {
 	overlay:         Option<Ask>,
 	/// The chat looked at, and its document version then.
 	doc:             Option<ChatStamp>,
+	/// [`Document::agents_epoch`] when `agent_rows` last walked `main`.
+	agents_epoch:    Option<EpochId>,
+	/// [`Document::tools_epoch`] when `tools` last walked `main`.
+	tools_epoch:     Option<EpochId>,
 	/// The model its chat showed then.
 	model:           String,
 	/// Tool calls already reported, or done before the watch began, by key.
@@ -155,6 +159,8 @@ impl Watched {
 			waiting:         None,
 			overlay:         None,
 			doc:             None,
+			agents_epoch:    None,
+			tools_epoch:     None,
 			model:           String::new(),
 			tools:           HashSet::new(),
 			agent_rows:      Vec::new(),
@@ -220,6 +226,8 @@ impl Watched {
 	) {
 		let Some(surface) = stamp.and_then(|_| chat(pane)) else {
 			self.doc = None;
+			self.agents_epoch = None;
+			self.tools_epoch = None;
 			self.overlay = None;
 			self.subagents.clear();
 			self.agent_rows.clear();
@@ -264,12 +272,22 @@ impl Watched {
 				.or_else(|| dock.and_then(|dock| asks(doc, dock)));
 		}
 		if since.is_none() {
+			self.agents_epoch = None;
+			self.tools_epoch = None;
 			self.agent_rows.clear();
 		}
 		let main = doc.get("main");
 		let rows_changed = if let Some(main) = main {
-			agent_rows(doc, main, since, &mut self.agent_rows)
+			let agents_epoch = doc.agents_epoch();
+			if since.is_some() && self.agents_epoch == Some(agents_epoch) {
+				false
+			} else {
+				let changed = agent_rows(doc, main, since, &mut self.agent_rows);
+				self.agents_epoch = Some(agents_epoch);
+				changed
+			}
 		} else {
+			self.agents_epoch = None;
 			let changed = !self.agent_rows.is_empty();
 			self.agent_rows.clear();
 			changed
@@ -287,10 +305,16 @@ impl Watched {
 			self.main = agents.main;
 		}
 		let Some(main) = main else {
+			self.tools_epoch = None;
 			return;
 		};
+		let tools_epoch = doc.tools_epoch();
+		if since.is_some() && self.tools_epoch == Some(tools_epoch) {
+			return;
+		}
 		let mut edits = Vec::new();
 		tools(doc, main, since, &mut self.tools, &mut edits);
+		self.tools_epoch = Some(tools_epoch);
 		if let (Some(news), Some(_), true, false) = (news, since, busy, edits.is_empty()) {
 			news.push(AgentNews::Edited {
 				cwd: Some(pane.dir.path.to_string_lossy().into_owned()),
@@ -448,10 +472,11 @@ fn agent_rows(
 	since: Option<EpochId>,
 	rows: &mut Vec<(String, bool, String)>,
 ) -> bool {
-	if !doc.subtree_epoch(node).newer_than(since) {
+	if node.subtree_agents() == 0 || !doc.subtree_epoch(node).newer_than(since) {
 		return false;
 	}
-	let mut changed = node.kind() == Kind::Agent && doc.node_epoch(node).newer_than(since);
+	let is_agent = node.kind() == Kind::Agent;
+	let mut changed = is_agent && doc.node_epoch(node).newer_than(since);
 	if changed {
 		let props = node.props();
 		if let Some(name) = props
@@ -477,8 +502,12 @@ fn agent_rows(
 			changed = false;
 		}
 	}
-	for child in doc.children(node) {
-		changed |= agent_rows(doc, child, since, rows);
+	if node.subtree_agents() > u32::from(is_agent) {
+		for child in doc.children(node) {
+			if child.subtree_agents() > 0 {
+				changed |= agent_rows(doc, child, since, rows);
+			}
+		}
 	}
 	changed
 }
@@ -513,10 +542,11 @@ fn tools(
 	seen: &mut HashSet<String>,
 	edits: &mut Vec<FileEdit>,
 ) {
-	if !doc.subtree_epoch(node).newer_than(since) {
+	if node.subtree_omp_tools() == 0 || !doc.subtree_epoch(node).newer_than(since) {
 		return;
 	}
-	if part::omp_tool(node).is_some()
+	let is_tool = part::omp_tool(node).is_some();
+	if is_tool
 		&& doc.node_epoch(node).newer_than(since)
 		&& node.props().get("status").and_then(|s| s.as_str()) == Some("done")
 		&& let Some(key) = node.props().get("key").and_then(|k| k.as_str())
@@ -525,8 +555,12 @@ fn tools(
 	{
 		edits.push(edit);
 	}
-	for child in doc.children(node) {
-		tools(doc, child, since, seen, edits);
+	if node.subtree_omp_tools() > u32::from(is_tool) {
+		for child in doc.children(node) {
+			if child.subtree_omp_tools() > 0 {
+				tools(doc, child, since, seen, edits);
+			}
+		}
 	}
 }
 
@@ -550,7 +584,7 @@ fn name(pane: &Pane) -> String {
 
 /// The session's title.
 fn title(pane: &Pane) -> Option<String> {
-	pane.title().map(str::to_owned)
+	pane.title().map(std::borrow::Cow::into_owned)
 }
 
 #[cfg(test)]

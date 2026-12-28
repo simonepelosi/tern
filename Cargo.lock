@@ -1001,15 +1001,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cmake"
-version = "0.1.58"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2009,8 +2000,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
+
+[[package]]
+name = "etude"
+version = "0.1.0"
+source = "git+https://github.com/stencil-hq/etude#d874059b3b8987a55eafe3aa2089470c62dadd43"
 
 [[package]]
 name = "euclid"
@@ -2779,7 +2775,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7518b930f6aeb75e871d32ce873c2ae46e35cef19b5a0b039d4337f651d897cd"
 dependencies = [
  "bstr",
- "hashbrown 0.17.1",
+ "hashbrown 0.15.5",
 ]
 
 [[package]]
@@ -4825,7 +4821,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4995,6 +4991,15 @@ dependencies = [
  "objc2",
  "objc2-core-media",
  "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-cf-network"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b4c9e30e636e2cd7d7414f320af2e0aa86f686adfc6f1bbe50b92366e4309c8"
+dependencies = [
+ "objc2-core-foundation",
 ]
 
 [[package]]
@@ -5342,14 +5347,14 @@ dependencies = [
 
 [[package]]
 name = "omp-voice"
-version = "19.8.3"
-source = "git+https://github.com/can1357/oh-my-pi#15fa4caa8e0e0d6ac55de904a615846b316f1ab0"
+version = "19.8.15"
+source = "git+https://github.com/can1357/oh-my-pi#ef700f5d19f1ce9d7e23f553002a7c27f246ed2e"
 dependencies = [
  "async-trait",
  "bytes",
+ "etude",
  "flume",
  "libc",
- "opus",
  "parking_lot",
  "rtc",
  "sonora",
@@ -5404,31 +5409,6 @@ name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
-
-[[package]]
-name = "opus"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33718946cc77d4032911d4efe03a66dbcbfbd2bb16c3da06aaeadcc637c32216"
-dependencies = [
- "opusic-sys",
-]
-
-[[package]]
-name = "opus-rs"
-version = "0.1.42"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bafbcaf2ed381cdf68ced4ed8d16517de90ffd7424e36f0b9e45d67fbe30b1f9"
-
-[[package]]
-name = "opusic-sys"
-version = "0.7.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c7b752cb64088a92cecccb3de3a6f23db8c237faa3ed2191f3ba4479af91532"
-dependencies = [
- "cmake",
- "pkg-config",
-]
 
 [[package]]
 name = "ordered-float"
@@ -6179,7 +6159,7 @@ dependencies = [
  "libc",
  "log",
  "socket2",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6846,7 +6826,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6904,7 +6884,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -7432,7 +7412,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -7691,6 +7671,7 @@ name = "stencil-av"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "etude",
  "flume",
  "libloading",
  "ndk",
@@ -7713,7 +7694,6 @@ dependencies = [
  "stencil-platform",
  "stencil-thread",
  "symphonia",
- "symphonia-opus",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -8013,6 +7993,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "flume",
+ "getrandom 0.4.3",
  "libc",
  "parking_lot",
  "serde",
@@ -8064,6 +8045,7 @@ dependencies = [
  "stencil-av",
  "stencil-cache",
  "stencil-cfg",
+ "stencil-checkout",
  "stencil-code",
  "stencil-color",
  "stencil-data",
@@ -8185,6 +8167,7 @@ dependencies = [
  "smallvec",
  "stencil-color",
  "stencil-encoding",
+ "stencil-fonts-geist",
  "stencil-gfx",
  "stencil-hash",
  "stencil-image",
@@ -8197,6 +8180,10 @@ dependencies = [
  "tempfile",
  "zstd",
 ]
+
+[[package]]
+name = "stencil-fonts-geist"
+version = "0.1.0"
 
 [[package]]
 name = "stencil-fonts-symbols"
@@ -8253,6 +8240,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "flume",
+ "gix",
  "jiff",
  "parking_lot",
  "regex",
@@ -8577,6 +8565,7 @@ name = "stencil-media"
 version = "0.1.0"
 dependencies = [
  "parking_lot",
+ "stencil-checkout",
  "stencil-color",
  "stencil-css",
  "stencil-gfx",
@@ -8727,6 +8716,7 @@ dependencies = [
  "flume",
  "libc",
  "objc2",
+ "objc2-cf-network",
  "objc2-core-foundation",
  "objc2-foundation",
  "objc2-system-configuration",
@@ -8836,6 +8826,7 @@ dependencies = [
  "parking_lot",
  "pollster",
  "quick-xml 0.42.0",
+ "regex",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -8856,8 +8847,10 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-bindgen-test",
  "wayland-backend",
  "wayland-client",
  "wayland-cursor",
@@ -8902,6 +8895,7 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "dispatch2",
+ "etude",
  "flume",
  "futures-core",
  "libc",
@@ -8915,7 +8909,6 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation",
  "objc2-screen-capture-kit",
- "opus-rs",
  "parking_lot",
  "pollster",
  "prost",
@@ -8949,6 +8942,7 @@ dependencies = [
  "stencil-i18n",
  "stencil-os",
  "stencil-platform",
+ "stencil-thread",
  "stencil-ui",
  "stencil-window",
  "tempfile",
@@ -9172,6 +9166,7 @@ name = "stencil-theme-geist"
 version = "0.1.0"
 dependencies = [
  "stencil-cfg",
+ "stencil-fonts-geist",
  "stencil-kit",
  "stencil-ui",
 ]
@@ -9680,17 +9675,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "symphonia-opus"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5af6bc6d58f41f4f5107f0b58c2f128fd24531b104bc3ef13e1e50785994c63c"
-dependencies = [
- "log",
- "symphonia-core",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9787,10 +9771,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9814,6 +9798,7 @@ dependencies = [
  "flate2",
  "flume",
  "getrandom 0.4.3",
+ "indexmap 2.14.2",
  "jiff",
  "js-sys",
  "libc",
@@ -9823,7 +9808,6 @@ dependencies = [
  "mlua",
  "noq",
  "omp-voice",
- "opusic-sys",
  "parking_lot",
  "prost",
  "prost-build",
@@ -9840,6 +9824,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "smallvec",
+ "socket2",
  "stencil-acp",
  "stencil-archive",
  "stencil-ast",
@@ -9911,6 +9896,7 @@ dependencies = [
  "tern-ask",
  "tern-carly",
  "tern-clawdi",
+ "tern-demo",
  "tern-docs",
  "tern-icons",
  "tern-lens",
@@ -10054,6 +10040,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "tern-demo"
+version = "0.1.0"
+dependencies = [
+ "flume",
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "jiff",
+ "num-bigint 0.5.1",
+ "num-traits",
+ "parking_lot",
+ "png",
+ "regex",
+ "rusqlite",
+ "serde_json",
+ "stencil-diff",
+ "stencil-encoding",
+ "stencil-filetype",
+ "stencil-git",
+ "stencil-hash",
+ "stencil-os",
+ "stencil-term",
+ "stencil-textbuf",
+ "stencil-thread",
+ "stencil-time",
+ "tempfile",
+ "tern-sdk",
+ "tracing",
+ "xutf",
+]
+
+[[package]]
 name = "tern-docs"
 version = "0.1.0"
 
@@ -10126,6 +10143,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "stencil-cfg",
+ "stencil-checkout",
  "stencil-diagram-view",
  "stencil-encoding",
  "stencil-hash",
@@ -10180,7 +10198,7 @@ dependencies = [
 
 [[package]]
 name = "tern-sdk"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -10844,7 +10862,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11643,7 +11661,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11954,7 +11972,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

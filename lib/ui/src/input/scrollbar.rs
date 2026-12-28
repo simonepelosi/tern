@@ -41,19 +41,32 @@ pub(super) fn at(
 	})
 }
 
-/// Makes `node` the container whose scrollbar the pointer holds
+impl Document {
+	/// Stops drawing `node`'s vertical overlay scrollbar, for a widget that
+	/// shows its own; the horizontal one stays.
+	pub fn replace_vertical_scrollbar(&mut self, node: NodeId) {
+		self.node_mut(node).input.own_bar = true;
+		self.mark_repaint(node);
+	}
+}
+
+/// Makes `held` the container and axis whose scrollbar the pointer holds
 /// ([`super::InputState::bar`]). The one that lets go keeps showing for the
 /// usual hold and fade after a scroll.
-pub(super) fn hold(doc: &mut Document, node: Option<NodeId>) {
+pub(super) fn hold(doc: &mut Document, held: Option<(NodeId, usize)>) {
 	let old = doc.input.bar;
-	if old == node {
+	if old == held {
 		return;
 	}
-	doc.input.bar = node;
-	if let Some(old) = old.filter(|&n| doc.contains(n)) {
-		flash(doc, old);
+	doc.input.bar = held;
+	if let Some((old_node, _)) = old.filter(|&(n, _)| doc.contains(n)) {
+		if held.map(|(n, _)| n) != Some(old_node) {
+			flash(doc, old_node);
+		} else {
+			doc.mark_repaint(old_node);
+		}
 	}
-	if let Some(node) = node {
+	if let Some((node, _)) = held {
 		doc.mark_repaint(node);
 	}
 }
@@ -92,7 +105,7 @@ pub(super) fn press(
 	let along = local[axis];
 	let grabbed = along >= start && along < start + len;
 	let grab = if grabbed { along - start } else { len * 0.5 };
-	hold(doc, Some(node));
+	hold(doc, Some((node, axis)));
 	drag(doc, node, axis, grab, local);
 	tracing::debug!(id = ?node, axis, grabbed, "scrollbar drag started");
 	Drag::Thumb { node, axis, grab }

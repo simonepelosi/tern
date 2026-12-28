@@ -29,6 +29,7 @@ tracing.workspace = true
 dispatch2.workspace = true
 libc.workspace = true
 objc2.workspace = true
+objc2-cf-network.workspace = true
 objc2-core-foundation.workspace = true
 objc2-foundation.workspace = true
 objc2-system-configuration.workspace = true

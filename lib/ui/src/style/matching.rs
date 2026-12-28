@@ -243,17 +243,29 @@ fn follows_any(parts: &[(Combinator, CompiledCompound)]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Relative {
 	/// Compounds left to right.
-	parts: Box<[(Combinator, CompiledCompound)]>,
+	parts:           Box<[(Combinator, CompiledCompound)]>,
 	/// The sibling steps (`+`, `~`) it starts with: the elements tested are
 	/// in the subtree of the anchor's element sibling that many after it (0:
 	/// below the anchor).
-	span:  usize,
+	span:            usize,
 	/// One of those steps is a `~`: every sibling from that one on is tested.
-	far:   bool,
+	far:             bool,
 	/// How many levels below the anchor (or that sibling) the elements tested
 	/// stand: its `>` steps. `None` for any: a descendant step, or an
 	/// `:is()` / `:not()` alternative with a context, which may stand anywhere.
-	depth: Option<usize>,
+	depth:           Option<usize>,
+	/// Precomputed: whether any compound can never match.
+	never:           bool,
+	/// Positive class bits required on the subject (last) compound: any
+	/// subtree whose [`NodeStyle::subtree_classes`] lacks them is skipped.
+	subject_classes: u64,
+	/// Positive class bits required in the top searched subtree (`parts[..]`
+	/// for `span == 0`, `parts[span - 1..]` for `span > 0`).
+	all_classes:     u64,
+	/// Leading `>` child steps (when `span == 0`) followed by a non-sibling
+	/// step: we narrow through children matching each prefix compound locally
+	/// before searching below.
+	lead_children:   usize,
 }
 
 impl Relative {
@@ -267,7 +279,27 @@ impl Relative {
 			.collect();
 		let RelativeSearch { span, far, depth } =
 			RelativeSearch::new(&parts, CompiledCompound::nests_ancestor_contexts);
-		Self { parts, span, far, depth }
+		let never = parts.iter().any(|(_, c)| c.never);
+		let compound_bits = |c: &CompiledCompound| {
+			c.classes
+				.iter()
+				.fold(0u64, |bits, class| bits | class.bit())
+		};
+		let subject_classes = parts.last().map_or(0, |(_, c)| compound_bits(c));
+		let from = span.saturating_sub(1);
+		let all_classes = parts[from..]
+			.iter()
+			.fold(0u64, |bits, (_, c)| bits | compound_bits(c));
+		let mut lead_children = 0;
+		if span == 0 {
+			while lead_children + 1 < parts.len()
+				&& parts[lead_children].0 == Combinator::Child
+				&& !parts[lead_children + 1].0.is_sibling()
+			{
+				lead_children += 1;
+			}
+		}
+		Self { parts, span, far, depth, never, subject_classes, all_classes, lead_children }
 	}
 
 	/// Every compound.
@@ -276,8 +308,65 @@ impl Relative {
 	}
 
 	/// Whether no element can ever match it.
-	fn never(&self) -> bool {
-		self.compounds().any(|c| c.never)
+	const fn never(&self) -> bool {
+		self.never
+	}
+
+	/// Evaluates this `:has()` argument against `anchor`, pruning subtrees
+	/// whose [`NodeStyle::subtree_classes`] cannot satisfy the required
+	/// positive classes and narrowing leading `>` child prefixes.
+	fn matches_anchor(&self, cx: MatchCx<'_>, anchor: NodeId) -> bool {
+		if self.never || self.parts.is_empty() {
+			return false;
+		}
+		let nodes = &cx.doc.nodes;
+		if self.span == 0 {
+			if self.all_classes != 0
+				&& (nodes[anchor].style.subtree_classes & self.all_classes) != self.all_classes
+			{
+				return false;
+			}
+			let test = |e| matches_relative(cx, &self.parts, e, anchor, anchor);
+			if self.lead_children > 0 {
+				return self.walk_lead(cx, anchor, 0, &test);
+			}
+			return search_has_subtree(cx, anchor, false, self.depth, 16, self.subject_classes, &test);
+		}
+		let Some(stop) = cx.parent(anchor) else {
+			return false;
+		};
+		let test = |e| matches_relative(cx, &self.parts, e, anchor, stop);
+		cx.following(anchor)
+			.skip(self.span - 1)
+			.take(if self.far { usize::MAX } else { 1 })
+			.any(|top| {
+				(self.all_classes == 0
+					|| (nodes[top].style.subtree_classes & self.all_classes) == self.all_classes)
+					&& search_has_subtree(cx, top, true, self.depth, 16, self.subject_classes, &test)
+			})
+	}
+
+	fn walk_lead(
+		&self,
+		cx: MatchCx<'_>,
+		parent: NodeId,
+		step: usize,
+		test: &impl Fn(NodeId) -> bool,
+	) -> bool {
+		let compound = &self.parts[step].1;
+		let nodes = &cx.doc.nodes;
+		let next = step + 1;
+		cx.children(parent).any(|child| {
+			(self.subject_classes == 0
+				|| (nodes[child].style.subtree_classes & self.subject_classes) == self.subject_classes)
+				&& compound.matches_local(&cx, child)
+				&& if next < self.lead_children {
+					self.walk_lead(cx, child, next, test)
+				} else {
+					let rem = self.depth.map(|d| d.saturating_sub(self.lead_children));
+					search_has_subtree(cx, child, false, rem, 16, self.subject_classes, test)
+				}
+		})
 	}
 
 	/// The compounds, relaxed, when only an element matching one of them
@@ -1472,15 +1561,18 @@ pub(super) struct HasChange {
 	/// The `:has()` argument groups the element is in, and was in before
 	/// the change ([`AncestorDeps::has_groups`]; every group when unknown,
 	/// only its present ones when it is new where it stands).
-	pub groups:  u32,
+	pub groups:          u32,
 	/// For a state flip alone, which state inputs it matches. The named
 	/// groups are immaterial then: state inputs carry their own filters.
-	pub states:  Option<u32>,
+	pub states:          Option<u32>,
 	/// The element comes or goes with everything below it (an insertion, a
 	/// removal), rather than changing a feature where it stands.
-	pub subtree: bool,
+	pub subtree:         bool,
 	/// Its index in its parent's child list, when the caller has it.
-	pub index:   Option<usize>,
+	pub index:           Option<usize>,
+	/// Whether a feature tested by [`AncestorDeps::has_contexts`] may have
+	/// flipped on the changed element.
+	pub context_changed: bool,
 }
 
 /// Sources of state changes inside `:has()` arguments: a flag and a
@@ -1653,79 +1745,84 @@ const fn reach_bit(reach: HasReach) -> u8 {
 
 pub(super) struct AncestorDeps {
 	/// Compounds whose own contents are tested by `:empty`.
-	empty:               EmptyTests,
+	empty:                  EmptyTests,
 	/// Descendant invalidation entries by class.
-	descendant_classes:  HashMap<Atom, Vec<DescendantEntry>>,
+	descendant_classes:     HashMap<Atom, Vec<DescendantEntry>>,
 	/// Descendant invalidation entries by attribute name (`id` included).
-	descendant_attrs:    HashMap<Atom, Vec<DescendantEntry>>,
+	descendant_attrs:       HashMap<Atom, Vec<DescendantEntry>>,
 	/// Descendant invalidation entries by state flag ([`STATES`] order).
-	descendant_states:   [Vec<DescendantEntry>; STATES.len()],
+	descendant_states:      [Vec<DescendantEntry>; STATES.len()],
 	/// Descendant invalidation entries of ancestor compounds holding a
 	/// `:has()` ([`Feature::Has`]).
-	descendant_has:      Vec<DescendantEntry>,
+	descendant_has:         Vec<DescendantEntry>,
 	/// The `:has()`s whose anchors are ancestors of the elements their
 	/// argument tests, by what a change elsewhere can flip
 	/// ([`AncestorDeps::has_anchors`]).
-	has_inside:          HasAnchors,
+	has_inside:             HasAnchors,
 	/// The `:has()`s whose argument starts with a `+` or `~` step: their
 	/// anchors are siblings of the changed element or of one of its
 	/// ancestors.
-	has_beside:          HasAnchors,
+	has_beside:             HasAnchors,
 	/// The arguments only elements matching them can flip.
-	has_args:            HasArgs,
+	has_args:               HasArgs,
 	/// The context compounds of `:is()` / `:not()` alternatives inside
 	/// `:has()` arguments, relaxed: a change on an element meeting one may
 	/// flip a `:has()` anywhere below its parent.
-	has_contexts:        RelaxedSet,
+	has_contexts:           RelaxedSet,
+	/// Classes and attributes tested by those context compounds: an in-place
+	/// change of an unrelated class or attribute cannot flip them.
+	has_context_classes:    HashSet<Atom>,
+	has_context_attrs:      HashSet<Atom>,
+	has_context_structural: bool,
 	/// Argument state inputs and the subset tested by `:is()` / `:not()`
 	/// contexts (which may stand outside an anchor's subtree).
-	has_states:          HasStates,
-	has_context_states:  u32,
+	has_states:             HasStates,
+	has_context_states:     u32,
 	/// Interned subjects of the entries and their hashes (reused on table
 	/// growth, without visiting the compounds again).
-	subjects:            HashTable<(u64, Subject)>,
+	subjects:               HashTable<(u64, Subject)>,
 	/// Every descendant entry added, by feature, filter and subject address
 	/// ([`AncestorDeps::add_descendant`]): adding one stays O(1) instead of
 	/// scanning its list, which made compiling large sheets quadratic.
-	descendant_seen:     HashSet<(DescendantKey, Relaxed, usize)>,
+	descendant_seen:        HashSet<(DescendantKey, Relaxed, usize)>,
 	/// Classes any selector tests, on any compound: toggling another one
 	/// cannot change what anything matches.
-	classes:             HashSet<Atom>,
+	classes:                HashSet<Atom>,
 	/// Per state flag, the relaxed compounds testing it outside `:has()`
 	/// arguments. These need a style mark on the element whose flag flipped;
 	/// an argument needs one on its anchors instead.
-	state_compounds:     [RelaxedSet; STATES.len()],
+	state_compounds:        [RelaxedSet; STATES.len()],
 	/// Per tested attribute (`id` included), buckets of the elements whose
 	/// change may flip a selector. None means a test has no independent key.
-	selector_attrs:      HashMap<Atom, Option<SmallVec<[BucketKey; 2]>>>,
+	selector_attrs:         HashMap<Atom, Option<SmallVec<[BucketKey; 2]>>>,
 	/// Attribute names with an exact value tested by an ancestor filter.
-	pub bloom_values:    BloomValues,
+	pub bloom_values:       BloomValues,
 	/// Selector prefixes up to a subject or ancestor compound that tests the
 	/// element's position among its siblings (`:nth-*`, `:first-child`…) or
 	/// follows a `~` step (the siblings before it decide), and up to an
 	/// ancestor compound that follows a `+` step (an element they match
 	/// whose previous sibling changed re-matches its subtree)
 	/// ([`AncestorDeps::sibling_change`]).
-	prefixes:            PrefixIndex,
+	prefixes:               PrefixIndex,
 	/// Everything some prefix tests of its element's place: a change no
 	/// selector tests re-matches nothing.
-	pub placed:          Placement,
+	pub placed:             Placement,
 	/// Some prefix follows a `+` step.
-	adjacent:            bool,
+	adjacent:               bool,
 	/// Classes tested on an element's siblings: on a `+` step's previous
 	/// sibling, a `~` step's earlier ones and in `:nth-child(… of S)`
 	/// filters. Only these (with
 	/// [`AncestorDeps::sibling_attrs`]) make a change among siblings.
-	pub sibling_classes: HashSet<Atom>,
+	pub sibling_classes:    HashSet<Atom>,
 	/// Attribute names tested on siblings (`id` included), as
 	/// [`AncestorDeps::sibling_classes`].
-	pub sibling_attrs:   HashSet<Atom>,
+	pub sibling_attrs:      HashSet<Atom>,
 	/// State flags tested on siblings (`.a:hover + .b`), as
 	/// [`AncestorDeps::sibling_classes`].
-	sibling_states:      ElementState,
+	sibling_states:         ElementState,
 	/// The compounds that test each flag on a sibling. A hovered pane is
 	/// not a different sibling just because `.cy-pill:hover + …` exists.
-	sibling_state_tests: [RelaxedSet; STATES.len()],
+	sibling_state_tests:    [RelaxedSet; STATES.len()],
 }
 
 impl AncestorDeps {
@@ -2106,6 +2203,41 @@ impl AncestorDeps {
 		self.tracks_has() && !self.has_contexts.is_empty() && self.has_contexts.matches_node(n)
 	}
 
+	/// Whether an in-place feature change on styled element `n` (whose last
+	/// match saw `old_classes` and `old_attrs`) can flip any context compound
+	/// of a `:has()` argument: ignores changes to classes/attributes none of
+	/// those context compounds test.
+	pub(super) fn has_context_changed(
+		&self,
+		n: &Node,
+		old_classes: &[Atom],
+		old_attrs: &[(Atom, u64)],
+	) -> bool {
+		if !self.tracks_has() || self.has_contexts.is_empty() {
+			return false;
+		}
+		let relevant = self.has_context_structural
+			|| (!self.has_context_classes.is_empty()
+				&& n.classes.iter().chain(old_classes).any(|c| {
+					(!old_classes.contains(c) || !n.classes.contains(c))
+						&& self.has_context_classes.contains(c)
+				}))
+			|| (!self.has_context_attrs.is_empty() && {
+				let new_attrs = super::MatchSig::attributes(&n.attrs);
+				new_attrs.iter().chain(old_attrs).any(|entry| {
+					(!old_attrs.contains(entry) || !new_attrs.contains(entry))
+						&& self.has_context_attrs.contains(&entry.0)
+				})
+			});
+		if !relevant {
+			return false;
+		}
+		self.has_contexts.matches_node(n)
+			|| self
+				.has_contexts
+				.any_matches(n.tag(), old_classes, &|name| old_attrs.iter().any(|(a, _)| *a == name))
+	}
+
 	/// Pushes onto `out` (once each) the elements whose `:has()` may match
 	/// differently after `change` at element `node` (its features changed,
 	/// it was inserted or is about to leave), with what each flip
@@ -2135,7 +2267,7 @@ impl AncestorDeps {
 		let n = &nodes[node];
 		if change
 			.states
-			.map_or_else(|| self.has_context(n), |states| states & self.has_context_states != 0)
+			.map_or(change.context_changed, |states| states & self.has_context_states != 0)
 		{
 			out.push((node, HasReach::Siblings));
 		}
@@ -2889,6 +3021,7 @@ impl CompiledCompound {
 						let last = alt.0.len() - 1;
 						for (_, context) in &alt.0[..last] {
 							deps.has_contexts.insert(Relaxed::default().with(context));
+							context.record_has_context_features(deps);
 							context.each_state(&Relaxed::default(), &mut |i, source| {
 								deps.has_context_states |= deps.has_states.intern(i, source);
 							});
@@ -2900,6 +3033,36 @@ impl CompiledCompound {
 					list.iter().for_each(|c| c.record_has_contexts(deps));
 				},
 				_ => {},
+			}
+		}
+	}
+
+	/// Records every class, attribute, or non-local pseudo-class tested by a
+	/// `:has()` context compound so unrelated in-place feature edits skip
+	/// [`HasReach::Siblings`].
+	fn record_has_context_features(&self, deps: &mut AncestorDeps) {
+		deps
+			.has_context_classes
+			.extend(self.classes.iter().copied());
+		deps
+			.has_context_attrs
+			.extend(self.attrs.iter().map(|(name, _)| *name));
+		if self.id.is_some() {
+			deps.has_context_attrs.insert(Atom::ID);
+		}
+		for pseudo in &self.pseudo {
+			match pseudo {
+				CompiledPseudo::State(_) => {},
+				CompiledPseudo::Not(list) | CompiledPseudo::Is(list) => {
+					for alt in list {
+						if alt.0.len() > 1 {
+							deps.has_context_structural = true;
+						}
+						alt.compounds()
+							.for_each(|c| c.record_has_context_features(deps));
+					}
+				},
+				_ => deps.has_context_structural = true,
 			}
 		}
 	}
@@ -3689,7 +3852,9 @@ impl<'doc> SelectorCompound<MatchCx<'doc>> for CompiledCompound {
 			CompiledPseudo::Empty => SelectorPseudo::Empty,
 			CompiledPseudo::Not(list) => SelectorPseudo::Not(list),
 			CompiledPseudo::Is(list) => SelectorPseudo::Is(list),
-			CompiledPseudo::Has(list) => SelectorPseudo::Has(list),
+			CompiledPseudo::Has(list) => {
+				SelectorPseudo::State(list.iter().any(|rel| rel.matches_anchor(*cx, node)))
+			},
 		})
 	}
 }
@@ -3699,6 +3864,125 @@ fn matches_attribute(value: Option<&AttrValue>, selector: &AttrSelector) -> bool
 		return value.is_some_and(|value| *value != AttrValue::Bool(false));
 	}
 	with_attribute_text(value, |text| selector.matches(text))
+}
+
+fn matches_relative(
+	cx: MatchCx<'_>,
+	parts: &[(Combinator, CompiledCompound)],
+	element: NodeId,
+	anchor: NodeId,
+	stop: NodeId,
+) -> bool {
+	let Some(((link, compound), before)) = parts.split_last() else {
+		return false;
+	};
+	if !SelectorMatcher(cx).compound_matches(compound, element) {
+		return false;
+	}
+	if before.is_empty() {
+		return match link {
+			Combinator::Child => cx.parent(element) == Some(anchor),
+			Combinator::NextSibling => cx.preceding(element).next() == Some(anchor),
+			Combinator::SubsequentSibling => cx.preceding(element).any(|s| s == anchor),
+			_ => true,
+		};
+	}
+	let test = |e| matches_relative(cx, before, e, anchor, stop);
+	match link {
+		Combinator::Child => cx.parent(element).is_some_and(|p| p != stop && test(p)),
+		Combinator::NextSibling => cx.preceding(element).next().is_some_and(test),
+		Combinator::SubsequentSibling => cx.preceding(element).any(test),
+		Combinator::Part => {
+			let mut at = cx.parent(element);
+			while let Some(parent) = at.filter(|&p| p != stop) {
+				if cx.is_component_host(parent) {
+					return test(parent);
+				}
+				at = cx.parent(parent);
+			}
+			false
+		},
+		Combinator::Descendant => {
+			let mut at = cx.parent(element);
+			while let Some(parent) = at.filter(|&p| p != stop) {
+				if test(parent) {
+					return true;
+				}
+				at = cx.parent(parent);
+			}
+			false
+		},
+	}
+}
+
+fn search_has_subtree(
+	cx: MatchCx<'_>,
+	top: NodeId,
+	include_top: bool,
+	depth: Option<usize>,
+	frames: usize,
+	subject_classes: u64,
+	test: &impl Fn(NodeId) -> bool,
+) -> bool {
+	if include_top && depth.is_none_or(|d| d == 0) && test(top) {
+		return true;
+	}
+	if depth == Some(0) {
+		return false;
+	}
+	if frames == 0 {
+		return search_has_deep(cx, top, depth, subject_classes, test);
+	}
+	let nodes = &cx.doc.nodes;
+	cx.children(top).any(|child| {
+		(subject_classes == 0
+			|| (nodes[child].style.subtree_classes & subject_classes) == subject_classes)
+			&& search_has_subtree(
+				cx,
+				child,
+				true,
+				depth.map(|d| d - 1),
+				frames - 1,
+				subject_classes,
+				test,
+			)
+	})
+}
+
+fn search_has_deep(
+	cx: MatchCx<'_>,
+	top: NodeId,
+	depth: Option<usize>,
+	subject_classes: u64,
+	test: &impl Fn(NodeId) -> bool,
+) -> bool {
+	let nodes = &cx.doc.nodes;
+	let mut stack = Vec::new();
+	let mut children = cx.children(top).peekable();
+	loop {
+		let level = stack.len() + 1;
+		if let Some(element) = children.next() {
+			if subject_classes != 0
+				&& (nodes[element].style.subtree_classes & subject_classes) != subject_classes
+			{
+				continue;
+			}
+			if depth.is_none_or(|d| d == level) && test(element) {
+				return true;
+			}
+			if depth.is_none_or(|d| level < d) {
+				let mut nested = cx.children(element).peekable();
+				if nested.peek().is_some() {
+					stack.push(children);
+					children = nested;
+				}
+			}
+		} else if let Some(parent_children) = stack.pop() {
+			children = parent_children;
+		} else {
+			return false;
+		}
+	}
 }
 
 /// Exposes native attribute text to selector and index lookups without an

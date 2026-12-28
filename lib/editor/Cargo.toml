@@ -17,7 +17,7 @@ flume.workspace = true
 jiff.workspace = true
 memchr.workspace = true
 miniz_oxide.workspace = true
-plist.workspace = true
+plist = { workspace = true, features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 # The document view reads `.docx` parts (XML in a ZIP package via
 # `stencil-archive`).
 quick-xml.workspace = true
@@ -78,6 +78,7 @@ stencil-cfg.workspace = true
 
 [dev-dependencies]
 gif.workspace = true
+stencil-checkout.workspace = true
 stencil-theme-geist.workspace = true
 
 [lints]

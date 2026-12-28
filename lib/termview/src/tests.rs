@@ -49,6 +49,7 @@ fn minimap_and_thumb_reset_when_overflow_ends_or_alt_screen_starts() {
 		<stencil_effects::Effects as stencil_ui::Plugin>::register();
 		<stencil_kit::Kit as stencil_ui::Plugin>::register();
 		let mut doc = Document::new();
+		doc.add_compiled(&stencil_kit::sheets::SCROLLBAR);
 		doc.add_compiled(&SHEET);
 		doc.set_viewport(800.0, 600.0, 1.0);
 		let body = doc.body();

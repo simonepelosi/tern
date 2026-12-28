@@ -94,66 +94,66 @@ struct Registry {
 	/// takes one: a window's key leaves with it ([`Registry::closed`]), for
 	/// the next new window to take again (the daemon still gives that one
 	/// another key while it keeps sessions under it).
-	keys:       BTreeSet<String>,
+	keys:             BTreeSet<String>,
 	/// The open windows' slots and wakes.
-	open:       Vec<(u64, stencil_thread::Wake)>,
+	open:             Vec<(u64, stencil_thread::Wake)>,
 	/// Each window's nonzero count of panes with unread agent activity.
 	#[cfg(any(target_os = "macos", test))]
-	unread:     BTreeMap<u64, usize>,
+	unread:           BTreeMap<u64, usize>,
 	/// The count last sent to the process-wide Dock tile; zero clears it.
 	#[cfg(any(target_os = "macos", test))]
-	badged:     usize,
+	badged:           usize,
 	/// The persistent session key of each live slot.
-	open_keys:  BTreeMap<u64, String>,
+	open_keys:        BTreeMap<u64, String>,
 	/// The currently shown session id (`Session::space`) of each live slot.
-	spaces:     BTreeMap<u64, u64>,
+	spaces:           BTreeMap<u64, u64>,
 	/// The last slot given.
-	next:       u64,
+	next:             u64,
 	/// A quit whose windows are still being asked ([`quit`]).
-	review:     Option<quit::Review>,
+	review:           Option<quit::Review>,
 	/// The system asked to quit and has not heard that Tern stays.
-	waits:      bool,
+	waits:            bool,
 	/// A quit under way: every window agreed, or it asks nobody (an
 	/// update's restart).
-	quitting:   Option<Quitting>,
+	quitting:         Option<Quitting>,
 	/// The settings every window follows, as the window that last changed
 	/// one has them ([`sync_global`]).
-	global:     Common,
+	global:           Common,
 	/// The global hotkeys the process registers (from [`Registry::global`]).
-	hotkeys:    Hotkeys,
+	hotkeys:          Hotkeys,
 	/// The window with focus.
-	focused:    Option<u64>,
+	focused:          Option<u64>,
 	/// The window other than the quick terminal that had the focus last:
 	/// panes the quick terminal hands over open there.
-	main:       Option<u64>,
+	main:             Option<u64>,
 	/// The quick terminal.
-	quick:      Quick,
+	quick:            Quick,
 	/// Panes on their way to another window ([`hand_over`], [`move_to`]),
 	/// each with the slot of the window to open them.
-	handoffs:   Vec<(u64, Handoff)>,
+	handoffs:         Vec<(u64, Handoff)>,
 	/// Same-pool moves requested for another open window: `(target_slot,
 	/// moving)` executed atomically on the target window in one layout edit,
 	/// or focus requests `(target_slot, focus_pane)` after a source-side
 	/// same-pool move.
-	in_pool:    Vec<(u64, InPoolMove)>,
+	in_pool:          Vec<(u64, InPoolMove)>,
 	/// Panes on their way to a new window still opening, by its key: they
 	/// go to its slot once it registers ([`attach`]).
-	arriving:   Vec<(String, Handoff)>,
+	arriving:         Vec<(String, Handoff)>,
 	/// Same-pool moves targeting a newly opening window (`Target::New`).
 	arriving_in_pool: Vec<(String, Moving)>,
 	/// Each open window's title, as it last set it ([`sync`]): what Move
 	/// pane to window… lists.
-	titles:     BTreeMap<u64, String>,
+	titles:           BTreeMap<u64, String>,
 	/// New windows opened to take panes moved to them ([`move_to`]): the
 	/// tab each opened with gives way to those panes.
-	opened_for: BTreeSet<u64>,
+	opened_for:       BTreeSet<u64>,
 	/// The window that carries the updater and the
 	/// tool managers, once one does ([`Registry::inherits`]).
-	carrier:    Option<u64>,
+	carrier:          Option<u64>,
 	/// What the carrier left under way as it closed, for the window that
 	/// takes over ([`leave_pending`]).
 	#[cfg(desktop)]
-	pending:    Pending,
+	pending:          Pending,
 }
 
 /// What the window carrying the updater and the tool managers still did
@@ -236,12 +236,12 @@ thread_local! {
 pub struct Window {
 	/// One hello at a time, preserving the order of restored windows.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	opening:  Option<Opening>,
+	opening:         Option<Opening>,
 	/// ⌘N asked for a new window; [`sync`] opens it.
-	new:      bool,
+	new:             bool,
 	/// Panes moved to the new window [`sync`] opens next ([`move_to`]).
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	carried:  Vec<Handoff>,
+	carried:         Vec<Handoff>,
 	/// Same-pool moves targeting the new window [`sync`] opens next
 	/// ([`move_to`] with `Target::New` on the shared key).
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -249,26 +249,26 @@ pub struct Window {
 	/// Launches handed over to this Tern that open windows of their own
 	/// ([`launch`]); [`sync`] opens them.
 	#[cfg(target_os = "linux")]
-	launches: Vec<Launched>,
+	launches:        Vec<Launched>,
 	/// Window keys the tray asked to reopen ([`tray_asked`]); [`sync`]
 	/// opens them.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	reopens:  Vec<String>,
+	reopens:         Vec<String>,
 	/// The quick terminal's hotkey asked for it while none was open:
 	/// [`sync`] opens it.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	quick:    bool,
+	quick:           bool,
 	/// Its entry among the open windows, once it can be woken.
-	slot:     Option<Slot>,
+	slot:            Option<Slot>,
 	/// Quitting despite the busy programs was confirmed here ([`quit`]).
-	certain:  bool,
+	certain:         bool,
 	/// The process-wide settings as this window last saw them.
-	seen:     Common,
+	seen:            Common,
 	/// The process's window saves of settings as this window last counted
 	/// them ([`follow_saves`]).
-	saves:    u64,
+	saves:           u64,
 	/// The global hotkeys this window holds for the process.
-	held:     Hotkeys,
+	held:            Hotkeys,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -1252,7 +1252,6 @@ pub fn open_keys() -> Vec<String> {
 	})
 }
 
-
 /// Window `app` closes now, running its side of quitting first.
 ///
 /// Closed notes within their Undo go, unsaved text and queued settings
@@ -1441,8 +1440,8 @@ pub fn sync(app: &mut Tern, host: &mut Host) {
 				.extract_if(.., |(to, _)| Some(*to) == id)
 				.map(|(_, mv)| mv)
 				.collect();
-			let opened =
-				(!handed.is_empty() || !in_pool.is_empty()) && id.is_some_and(|id| r.opened_for.remove(&id));
+			let opened = (!handed.is_empty() || !in_pool.is_empty())
+				&& id.is_some_and(|id| r.opened_for.remove(&id));
 			(handed, in_pool, opened)
 		});
 		if !handed.is_empty() || !in_pool.is_empty() {
@@ -1639,14 +1638,11 @@ fn next_open(app: &mut Tern) -> Option<(String, Open)> {
 		.map(|p| p.dir.path.clone())
 		.filter(|dir| dir.is_dir())
 		.unwrap_or_else(|| app.session.settings.start_folder_dir());
-	Some((
-		String::new(),
-		Open::New {
-			dir,
-			carried: std::mem::take(&mut app.windows.carried),
-			carried_in_pool: std::mem::take(&mut app.windows.carried_in_pool),
-		},
-	))
+	Some((String::new(), Open::New {
+		dir,
+		carried: std::mem::take(&mut app.windows.carried),
+		carried_in_pool: std::mem::take(&mut app.windows.carried_in_pool),
+	}))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -1701,7 +1697,11 @@ fn show(
 		&& given != session.window_key()
 	{
 		REGISTRY.with_borrow_mut(|r| {
-			if !r.open_keys.values().any(|open| open == session.window_key()) {
+			if !r
+				.open_keys
+				.values()
+				.any(|open| open == session.window_key())
+			{
 				r.keys.remove(session.window_key());
 			}
 			r.keys.insert(given.clone());

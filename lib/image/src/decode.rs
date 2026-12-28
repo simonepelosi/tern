@@ -140,7 +140,7 @@ pub fn decode_page(
 }
 
 /// The orientation an EXIF block states (normal when it states none).
-fn orientation(block: Option<&[u8]>) -> Orientation {
+pub fn orientation(block: Option<&[u8]>) -> Orientation {
 	block
 		.and_then(|block| exif::parse(block).orientation)
 		.unwrap_or_default()

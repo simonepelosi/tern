@@ -208,22 +208,40 @@ impl Program {
 		if let Some(block) = pane.github() {
 			return Self::GitHub(block.target.page());
 		}
-		let app = pane
-			.term
-			.as_ref()
-			.and_then(|t| t.screen().surfaces().app())
-			.or_else(|| pane.status_app())
-			.map(|app| Self::named(&app.to_lowercase()));
+		let (surface_app, live_chat, has_status) = pane.term.as_ref().map_or_else(
+			|| {
+				(
+					None,
+					false,
+					pane
+						.ended
+						.as_ref()
+						.is_some_and(|t| t.with_screen_summary(|s| s.status.is_some())),
+				)
+			},
+			|t| {
+				t.with_screen_summary(|s| {
+					let program = s.app.map(|app| {
+						if app.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
+							Self::named(&app.to_lowercase())
+						} else {
+							Self::named(app)
+						}
+					});
+					(program, s.live_chat, s.status.is_some())
+				})
+			},
+		);
+		let app = surface_app.or_else(|| {
+			has_status
+				.then(|| pane.status_app())
+				.flatten()
+				.map(|app| Self::named(&app.to_lowercase()))
+		});
 		if let Some(program) = app.filter(|&p| p != Self::Other) {
 			return program;
 		}
-		if app == Some(Self::Other)
-			&& pane.term.as_ref().is_some_and(|t| {
-				t.screen()
-					.surfaces()
-					.live()
-					.is_some_and(stencil_term::Surface::chat)
-			}) {
+		if app == Some(Self::Other) && live_chat {
 			return Self::Agent;
 		}
 		let running = pane
@@ -238,7 +256,9 @@ impl Program {
 				return program;
 			}
 		}
-		let titled = pane.title().map_or(Self::Other, Self::of_line);
+		let titled = pane
+			.title()
+			.map_or(Self::Other, |title| Self::of_line(&title));
 		match titled {
 			Self::Other if pane.commands.running.is_some() => Self::Other,
 			Self::Other => Self::Shell,
@@ -757,7 +777,7 @@ pub fn tidy(pane: &Pane) -> String {
 	if (pane.shows_chat() || pane.omp_asleep())
 		&& let Some(title) = pane.title()
 	{
-		return title.to_owned();
+		return title.into_owned();
 	}
 	let source = pane
 		.commands

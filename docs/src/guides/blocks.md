@@ -295,7 +295,7 @@ and can still affect the windows after the block ends.
 | --- | --- |
 | `cx.pane` | The pane's id on its host |
 | `cx.cwd` | The pane's working directory when the block started, or `nil` |
-| `cx.cols`, `cx.rows` | The pane's size in cells, updated before `resize` runs |
+| `cx.cols`, `cx.rows` | The pane's size in cells in the window used last, updated before `resize` runs |
 | `cx:render()` | Re-renders: `view`, title and `save`, as after a handler |
 | `cx:save()` | Runs `save` and stores the result now if it changed |
 | `cx:exit(code)` | Ends the block with exit status `code` |
@@ -411,10 +411,31 @@ return value doesn't route keys: a key `key` ignores is not passed anywhere
 else.
 
 When the pane resizes, `cx.cols` and `cx.rows` change and the block
-re-renders, so a `view` that lays out by `cx.cols` follows the pane with no
-`resize` handler. A `resize` handler runs first when there is one (to
-recompute something from the new size), then the block renders and saves;
-without one it only renders.
+re-renders. A `resize` handler runs first when there is one (to recompute
+something from the new size), then the block renders and saves; without one
+it only renders.
+
+### Lay out by each viewer's width
+
+A block open on a computer and a phone at once has one `view` and one
+`cx.cols`, that of the window used last, so a view that branches on
+`cx.cols` changes on both screens. For columns, use a wrapping `row`
+instead, which each window lays out by its own width:
+
+```lua
+local ui = tern.ui
+return {
+	main = ui.node("row", { wrap = true, gap = "md", align = "start" }, {
+		ui.node("col", { basis = "60ch", grow = 1 }, { ui.text("Before") }),
+		ui.node("col", { basis = "60ch", grow = 1 }, { ui.text("After") }),
+	}),
+}
+```
+
+The columns share a line where 120 cells and the gap fit, and stack where
+they don't. `grow = 1` fills the line, and a column alone on a line narrower
+than 60 cells shrinks to fit, which `min.w` would not let it do. Keep
+`cx.cols` for what has to be cut or drawn in cells.
 
 ## Events from the view
 

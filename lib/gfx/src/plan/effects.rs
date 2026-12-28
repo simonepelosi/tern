@@ -1365,7 +1365,11 @@ impl Canvas {
 			return None;
 		}
 		let (mut s, mut cw, mut f) = (sigma, ext, 1_u32);
-		while s > 4.0 && cw[0] > 4 && cw[1] > 4 {
+		// Cap folded box-filter factor at 2 (single bilinear tap via
+		// `fs_extract_2x`): larger factors fall back to the full `fs_filter`
+		// uber-shader and are several times slower on mobile tile GPUs than
+		// cascaded 2x halvings.
+		while f < 2 && s > 4.0 && cw[0] > 4 && cw[1] > 4 {
 			cw = [cw[0].div_ceil(2), cw[1].div_ceil(2)];
 			s *= 0.5;
 			f *= 2;

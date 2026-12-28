@@ -558,8 +558,8 @@ impl Grid {
 	/// How deep viewport y `y` is in the band [`TARGET`] px inside the
 	/// rows' top (`true`) or bottom edge, or past it (px); 0 between the
 	/// bands. A finger cannot go past rows that run to the screen's foot, so
-	/// a held handle scrolls from inside the edge.
-	fn touch_edge(&self, ui: &Document, y: f32) -> (bool, f32) {
+	/// a touch selection drag scrolls from inside the edge.
+	pub(super) fn touch_edge(&self, ui: &Document, y: f32) -> (bool, f32) {
 		if self.sizing.metrics.is_none() {
 			return (false, 0.0);
 		}

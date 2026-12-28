@@ -4,8 +4,9 @@
 //! Supports both `"sampled"` profiles (`samples` + `weights`) and `"evented"`
 //! profiles (`O` open / `C` close timestamp events).
 
+use indexmap::{IndexMap, map::Entry};
 use serde::Deserialize;
-use stencil_hash::HashMap;
+use stencil_hash::FixedState;
 
 use super::{Builder, Error, Meta, Profile, demangle};
 
@@ -191,9 +192,8 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 		})
 		.collect();
 
-	let mut stacks: Vec<(u32, Vec<u32>, u64)> = Vec::new();
-	let mut stack_index: HashMap<(u32, Vec<u32>), usize> = HashMap::default();
-	let mut total_calls = 0usize;
+	let mut stacks = ThreadStacks::default();
+	let mut calls: Vec<u32> = Vec::new();
 
 	for (prof_idx, prof) in file.profiles.iter().enumerate() {
 		let unit = Unit::parse(&prof.unit);
@@ -216,8 +216,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 						"speedscope sampled profile samples and weights length mismatch",
 					)));
 				}
-				let mut acc_order: Vec<Vec<u32>> = Vec::new();
-				let mut acc_weight: HashMap<Vec<u32>, f64> = HashMap::default();
+				let mut replayed = ReplayedStacks::default();
 				for (sample, &raw_weight) in prof.samples.iter().zip(&prof.weights) {
 					if !raw_weight.is_finite() || raw_weight < 0.0 {
 						return Err(Error::Unreadable(String::from(
@@ -227,7 +226,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 					if raw_weight == 0.0 || sample.is_empty() {
 						continue;
 					}
-					let mut calls = Vec::with_capacity(sample.len());
+					calls.clear();
 					for &frame_idx in sample {
 						let &id = frames.get(frame_idx).ok_or_else(|| {
 							Error::Unreadable(String::from("speedscope sample references unknown frame"))
@@ -238,27 +237,14 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 					if !scaled.is_finite() {
 						return Err(Error::Unreadable(String::from("speedscope sample weight overflow")));
 					}
-					if let Some(existing) = acc_weight.get_mut(&calls) {
-						*existing += scaled;
-					} else {
-						acc_order.push(calls.clone());
-						acc_weight.insert(calls, scaled);
-					}
+					replayed.add(&calls, scaled)?;
 				}
-				flush_accumulated(
-					&mut stacks,
-					&mut stack_index,
-					&mut total_calls,
-					thread,
-					acc_order,
-					acc_weight,
-				)?;
+				stacks.merge(thread, replayed)?;
 			},
 			"evented" => {
 				let mut open_stack: Vec<usize> = Vec::new();
 				let mut last_at: Option<f64> = None;
-				let mut acc_order: Vec<Vec<u32>> = Vec::new();
-				let mut acc_weight: HashMap<Vec<u32>, f64> = HashMap::default();
+				let mut replayed = ReplayedStacks::default();
 
 				for ev in &prof.events {
 					if !ev.at.is_finite() {
@@ -278,13 +264,9 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 						if dt > 0.0 && dt.is_finite() {
 							let scaled = dt * factor;
 							if scaled.is_finite() && scaled > 0.0 {
-								let calls: Vec<u32> = open_stack.iter().map(|&i| frames[i]).collect();
-								if let Some(existing) = acc_weight.get_mut(&calls) {
-									*existing += scaled;
-								} else {
-									acc_order.push(calls.clone());
-									acc_weight.insert(calls, scaled);
-								}
+								calls.clear();
+								calls.extend(open_stack.iter().map(|&i| frames[i]));
+								replayed.add(&calls, scaled)?;
 							}
 						}
 					}
@@ -309,14 +291,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 						},
 					}
 				}
-				flush_accumulated(
-					&mut stacks,
-					&mut stack_index,
-					&mut total_calls,
-					thread,
-					acc_order,
-					acc_weight,
-				)?;
+				stacks.merge(thread, replayed)?;
 			},
 			other => {
 				return Err(Error::Unreadable(format!("unknown speedscope profile type: {other}")));
@@ -324,45 +299,79 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 		}
 	}
 
-	for (thread, calls, weight) in stacks {
+	for ((thread, calls), weight) in stacks.weights {
 		builder.stack(thread, &calls, weight);
 	}
 	Ok(builder.finish())
 }
 
-fn flush_accumulated(
-	stacks: &mut Vec<(u32, Vec<u32>, u64)>,
-	stack_index: &mut HashMap<(u32, Vec<u32>), usize>,
-	total_calls: &mut usize,
-	thread: u32,
-	acc_order: Vec<Vec<u32>>,
-	mut acc_weight: HashMap<Vec<u32>, f64>,
-) -> Result<(), Error> {
-	for calls in acc_order {
-		let val = acc_weight.remove(&calls).unwrap_or(0.0);
-		if !val.is_finite() || val <= 0.0 {
-			continue;
-		}
-		if val > u64::MAX as f64 {
-			return Err(Error::Unreadable(String::from("speedscope weight overflow")));
-		}
-		let weight = (val.round() as u64).max(1);
-		if let Some(&idx) = stack_index.get(&(thread, calls.clone())) {
-			stacks[idx].2 = stacks[idx].2.saturating_add(weight);
-			continue;
-		}
-		*total_calls = total_calls
-			.checked_add(calls.len())
-			.ok_or_else(|| Error::Unreadable(String::from("speedscope profile too large")))?;
-		if *total_calls > MAX_CALLS {
+/// Call frames held by distinct stacks, refused past [`MAX_CALLS`].
+#[derive(Default)]
+struct CallCount(usize);
+
+impl CallCount {
+	/// Counts a new stack of `len` calls, before it is stored.
+	fn add(&mut self, len: usize) -> Result<(), Error> {
+		self.0 = self.0.saturating_add(len);
+		if self.0 > MAX_CALLS {
 			return Err(Error::Unreadable(String::from("speedscope profile too large")));
 		}
-		let idx = stacks.len();
-		let key_calls = calls.clone();
-		stacks.push((thread, calls, weight));
-		stack_index.insert((thread, key_calls), idx);
+		Ok(())
 	}
-	Ok(())
+}
+
+/// One profile's distinct stacks with their unrounded weights, in the order
+/// first seen.
+#[derive(Default)]
+struct ReplayedStacks {
+	weights: IndexMap<Vec<u32>, f64, FixedState>,
+	calls:   CallCount,
+}
+
+impl ReplayedStacks {
+	/// Adds `weight` to the stack `calls`.
+	fn add(&mut self, calls: &[u32], weight: f64) -> Result<(), Error> {
+		if let Some(existing) = self.weights.get_mut(calls) {
+			*existing += weight;
+			return Ok(());
+		}
+		self.calls.add(calls.len())?;
+		self.weights.insert(calls.to_vec(), weight);
+		Ok(())
+	}
+}
+
+/// The file's distinct stacks by thread with their rounded weights, in the
+/// order first seen. Profiles of one name share a thread.
+#[derive(Default)]
+struct ThreadStacks {
+	weights: IndexMap<(u32, Vec<u32>), u64, FixedState>,
+	calls:   CallCount,
+}
+
+impl ThreadStacks {
+	/// Moves one profile's stacks into `thread`.
+	fn merge(&mut self, thread: u32, replayed: ReplayedStacks) -> Result<(), Error> {
+		for (calls, weight) in replayed.weights {
+			if !weight.is_finite() || weight <= 0.0 {
+				continue;
+			}
+			if weight > u64::MAX as f64 {
+				return Err(Error::Unreadable(String::from("speedscope weight overflow")));
+			}
+			let weight = (weight.round() as u64).max(1);
+			match self.weights.entry((thread, calls)) {
+				Entry::Occupied(mut entry) => {
+					*entry.get_mut() = entry.get().saturating_add(weight);
+				},
+				Entry::Vacant(entry) => {
+					self.calls.add(entry.key().1.len())?;
+					entry.insert(weight);
+				},
+			}
+		}
+		Ok(())
+	}
 }
 
 #[cfg(test)]
@@ -480,6 +489,64 @@ mod tests {
 
 		let tree = p.tree(Shape::default());
 		assert_eq!(tree.nodes[0].total, 100);
+	}
+
+	/// An evented profile holding `depth` frames open while `leaves` distinct
+	/// ones open and close above them, then an event naming no known frame.
+	fn deep_evented_profile(depth: usize, leaves: usize) -> String {
+		use std::fmt::Write as _;
+
+		let mut json = String::from(r#"{"shared":{"frames":["#);
+		for i in 0..depth + leaves {
+			let comma = if i == 0 { "" } else { "," };
+			write!(json, r#"{comma}{{"name":"f{i}"}}"#).unwrap();
+		}
+		json.push_str(r#"]},"profiles":[{"type":"evented","name":"t","unit":"none","events":["#);
+		for i in 0..depth {
+			write!(json, r#"{{"type":"O","frame":{i},"at":0}},"#).unwrap();
+		}
+		for i in 0..leaves {
+			let (frame, open, close) = (depth + i, i + 1, i + 2);
+			write!(
+				json,
+				r#"{{"type":"O","frame":{frame},"at":{open}}},{{"type":"C","frame":{frame},"at":{close}}},"#
+			)
+			.unwrap();
+		}
+		write!(json, r#"{{"type":"C","frame":{},"at":{}}}]}}]}}"#, depth + leaves, leaves + 2)
+			.unwrap();
+		json
+	}
+
+	#[test]
+	fn replay_stops_at_the_call_limit() {
+		// The bad last event is reached only by a replay that ran past the limit.
+		let message = |leaves| match parse(&deep_evented_profile(MAX_STACK_DEPTH - 1, leaves)) {
+			Err(Error::Unreadable(message)) => message,
+			other => panic!("expected an unreadable profile, got {other:?}"),
+		};
+		assert_eq!(message(8), "speedscope event references unknown frame");
+		assert_eq!(message(MAX_CALLS / MAX_STACK_DEPTH + 1), "speedscope profile too large");
+	}
+
+	#[test]
+	fn profiles_of_one_name_share_stacks() {
+		let json = r#"{
+			"shared": {"frames": [{"name": "a"}, {"name": "b"}]},
+			"profiles": [
+				{"type": "sampled", "name": "t", "unit": "none", "samples": [[0, 1], [0]], "weights": [2, 1]},
+				{"type": "sampled", "name": "t", "unit": "none", "samples": [[0], [0, 1]], "weights": [4, 8]},
+				{"type": "sampled", "name": "u", "unit": "none", "samples": [[0]], "weights": [16]}
+			]
+		}"#;
+		let p = parse(json).expect("profiles sharing a name");
+		assert_eq!(p.threads, ["t", "u"]);
+		let stacks: Vec<_> = p
+			.stacks
+			.iter()
+			.map(|s| (s.thread, p.calls(s).len(), s.weight))
+			.collect();
+		assert_eq!(stacks, [(0, 2, 10), (0, 1, 5), (1, 1, 16)]);
 	}
 
 	#[test]

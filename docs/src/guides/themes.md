@@ -195,7 +195,9 @@ Without one, it builds the table: red, green and yellow come from `error`,
 the theme's colors closest to those hues. The bright colors are lighter
 versions of the normal ones. Tern looks for those hues among every color in
 `vars` and `colors`, except tokens ending in `Bg`. The same colors supply
-the theme's orange, which marks running work.
+the theme's orange, which marks running work. When that orange is close to
+the accent, the error or the warning color, running work is blue or cyan
+instead.
 
 Programs see the theme too: a program that asks the terminal for its colors
 (OSC 4, 10, 11 and 12) gets the theme's ANSI colors, background, foreground

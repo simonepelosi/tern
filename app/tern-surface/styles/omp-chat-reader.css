@@ -263,56 +263,43 @@
 		> :is(h1, h2, h3, h4):first-child {
 		margin-top: 0;
 	}
-	/* fences: a card with a header row (language · Copy, always shown) */
+	/* fences: a card with a header row (language … Run, Copy; always shown). The card rounds the header by
+	   clipping it and draws its ring over it: a fence also sits on tinted bubbles and see-through
+	   panes, where no color painted around the corners matches */
 	:scope .sf-md .md .code {
-		--fence-radius: 12px;
 		margin: 4px 0 12px;
-		border-radius: var(--fence-radius);
+		border-radius: 12px;
 		background: var(--bg-4);
-		box-shadow: inset 0 0 0 1px var(--rd-ring, var(--l2));
-	}
-	/* The same header paints the top edge at rest and while pinned. */
-	:scope .sf-md .md .code:has(> .code-head) {
-		border-radius: 0 0 var(--fence-radius) var(--fence-radius);
-		box-shadow: inset 0 -1px 0 1px var(--rd-ring, var(--l2));
+		-stencil-rim: linear-gradient(var(--rd-ring, var(--l2)), var(--rd-ring, var(--l2)));
+		-stencil-rim-width: 1px;
 	}
 	:scope .sf-md .md .code-head {
-		box-sizing: border-box;
 		display: flex;
 		align-items: center;
 		gap: 6px;
 		height: 32px;
-		padding: 0 5px 0 13px;
+		padding: 0 5px 0 14px;
 		opacity: 1;
-		border: 1px solid var(--rd-ring, var(--l2));
-		border-bottom-color: var(--rd-line, var(--l1));
-		border-radius: var(--fence-radius) var(--fence-radius) 0 0;
-		/* Mask the scrolling code behind the corners without covering the next line. */
-		box-shadow: 0 calc(-1 * var(--fence-radius)) 0 var(--fence-radius) var(--bg-3);
+		border-radius: 0;
+		box-shadow: inset 0 -1px 0 var(--rd-line, var(--l1));
 		font: 12px/1 var(--sans);
 		color: var(--t3);
 	}
-	:scope .sf-md .md .code-head > .code-copy {
-		margin-left: auto;
+	:scope .sf-md .md .code-head > .btn {
 		height: 22px;
-		padding: 0 8px;
-		font: 12px/1 var(--sans);
 		color: var(--t3);
 	}
-	:scope .sf-md .md .code-head > .code-copy:hover {
-		color: var(--t1);
-	}
-	/* Run before Copy at the right; the output a section of the card under a hairline */
-	:scope .sf-md .md .code-head > .code-run {
-		margin-left: auto;
-		height: 22px;
-		padding: 0 8px;
-		font: 12px/1 var(--sans);
-		color: var(--t3);
-	}
-	:scope .sf-md .md .code-head > .code-run:hover,
+	:scope .sf-md .md .code-head > .btn:hover,
 	:scope .sf-md .md .code.running > .code-head > .code-run {
 		color: var(--t1);
+	}
+	:scope .sf-md .md .code-head > .code-icon .ico {
+		width: 14px;
+		height: 14px;
+	}
+	/* Run before Copy at the right; the output a section of the card under a hairline */
+	:scope .sf-md .md .code-head > :is(.code-run, .code-copy) {
+		margin-left: auto;
 	}
 	:scope .sf-md .md .code-head > .code-run + .code-copy {
 		margin-left: 0;

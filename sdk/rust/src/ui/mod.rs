@@ -3163,6 +3163,8 @@ mod tests {
 				"basis": "content", "key": 7, "future": [1]
 			}})
 		);
+		assert_eq!(wire(col::<()>().basis(Basis::Ch(60.0)))["p"], json!({"basis": "60ch"}));
+		assert_eq!(wire(col::<()>().basis(Basis::Lines(2.5)))["p"], json!({"basis": "2.5lines"}));
 	}
 
 	#[test]

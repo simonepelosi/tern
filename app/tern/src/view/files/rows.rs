@@ -850,7 +850,7 @@ fn run(app: &mut Tern, motion: Option<Motion>) {
 		.as_ref()
 		.filter(|f| f.answered)
 		.map(|f| (&f.matched, PathMatcher::new(&f.query)));
-	let settings = crate::filetree::view_of(&session.settings.file_tree);
+	let settings = crate::filetree::view_of(session);
 	let (domain, query) = domain(root);
 	view.sets.validate((tree.generation(), settings, query));
 	let mut fill = Fill {

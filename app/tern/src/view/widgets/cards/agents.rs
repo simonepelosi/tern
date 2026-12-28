@@ -1,7 +1,7 @@
 //! The Agents widget's card: every agent pane across every tab and session,
 //! grouped by what it asks of you — waiting on you, failed, working, done
-//! with a result unseen, then idle — so the bar's three counts become the
-//! agents themselves.
+//! (seen or not, while its program says so), then idle — so the bar's three
+//! counts become the agents themselves.
 //!
 //! The head counts them all; a tally under it splits that count by state as
 //! one segmented bar with a legend. Each row is the pane's app icon (its

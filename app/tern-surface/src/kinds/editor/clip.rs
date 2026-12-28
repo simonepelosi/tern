@@ -340,7 +340,7 @@ fn escape(out: &mut String, text: &str, attr: bool) {
 }
 
 /// `image` decoded for the clipboard's picture flavor; `None` when it does
-/// not decode or exceeds what Tern draws ([`MAX_SIDE`]).
+/// not decode or is over [`MAX_SIDE`] px a side.
 fn bitmap(image: &Shown<'_>) -> Option<Image> {
 	let limits = Limits { side: MAX_SIDE, pixels: u64::from(MAX_SIDE) * u64::from(MAX_SIDE) };
 	let decoded = stencil_image::decode(image.format, image.bytes, limits)

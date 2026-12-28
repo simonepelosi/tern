@@ -2,7 +2,7 @@
 //! (feature `gfx`).
 
 #[cfg(dwrite)]
-use stencil_color::Rgb8;
+use stencil_color::LcdInk;
 use stencil_gfx::{GlyphFormat, GlyphImage, GlyphKey as AtlasKey};
 #[cfg(not(coretext))]
 use stencil_gfx::{GlyphScene, Scene};
@@ -64,7 +64,7 @@ impl stencil_gfx::GlyphSource for FontSystem {
 	}
 
 	#[cfg(dwrite)]
-	fn subpixel(&mut self, key: AtlasKey, ink: Rgb8) -> Option<AtlasKey> {
+	fn subpixel(&mut self, key: AtlasKey, ink: LcdInk) -> Option<AtlasKey> {
 		GlyphKey(key.0).subpixel(ink).map(|key| AtlasKey(key.0))
 	}
 }

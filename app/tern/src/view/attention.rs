@@ -276,6 +276,10 @@ pub fn toggle(app: &mut Tern) {
 /// for it), a medium impact.
 pub fn hold(app: &mut Tern) {
 	touch::haptic(app, Haptic::Medium);
+	if !carly::offered(app) {
+		open(app, false);
+		return;
+	}
 	open(app, true);
 	super::softkeys::resume(app, true);
 	app.ui.raise_keyboard();
@@ -284,6 +288,7 @@ pub fn hold(app: &mut Tern) {
 /// Fills the sheet: Clear before the title, Chat and ⋯ before Done, the list,
 /// and Carly docked at the foot.
 fn build(app: &mut Tern, parts: phone_sheet::Parts) {
+	let offered = carly::offered(app);
 	let ui = &mut app.ui;
 	ui.on_action(parts.root, |doc, action: &AttentionAction| {
 		let action = *action;
@@ -321,6 +326,8 @@ fn build(app: &mut Tern, parts: phone_sheet::Parts) {
 	ui.insert_before(parts.end, chat, Some(parts.done));
 	ui.insert_before(parts.end, more, Some(parts.done));
 	let dock = ui!(retain ui, parts.foot => <div class="at-dock"/>);
+	ui.set_attr(chat, "hidden", !offered);
+	ui.set_attr(dock, "hidden", !offered);
 	// Carly docks at the foot; she goes back where she was once it closes.
 	let carly = carly::root(app);
 	let home = app.ui.parent(carly);
@@ -336,7 +343,9 @@ fn build(app: &mut Tern, parts: phone_sheet::Parts) {
 		opened: None,
 		home,
 	});
-	carly::reveal(app);
+	if offered {
+		carly::reveal(app);
+	}
 }
 
 /// The sheet closed: Carly goes back where she was, and closes.
@@ -988,6 +997,8 @@ fn entry_page(app: &mut Tern, page: NodeId, row: &Row) {
 	let output = pane
 		.and_then(|p| p.term.as_ref())
 		.filter(|_| command.is_some() || matches!(row.alert, Alert::Exited(_)))
+		// An outline keeps no scrollback: it would copy only the output's end.
+		.filter(|t| !t.with_screen_summary(|s| s.outline))
 		.and_then(|t| t.screen().last_command_output())
 		.filter(|o| !o.trim().is_empty());
 	let busy = pane.is_some_and(crate::session::Pane::busy);
@@ -1162,6 +1173,8 @@ fn more_menu(app: &mut Tern, more: NodeId) {
 		.session
 		.pane(row.pane)
 		.and_then(|p| p.term.as_ref())
+		// As in the entry's own preview ([`detail`]): never only its end.
+		.filter(|t| !t.with_screen_summary(|s| s.outline))
 		.and_then(|t| t.screen().last_command_output());
 	let tab = app
 		.session
@@ -1172,10 +1185,14 @@ fn more_menu(app: &mut Tern, more: NodeId) {
 		MenuItem::new(tr!("phone.attention.open_pane"))
 			.lead(Icon::Open)
 			.on_click(move |doc| super::defer(doc, move |app| open_pane(app, pane))),
-		MenuItem::new(tr!("phone.attention.ask_carly"))
-			.lead(Icon::Sparkle)
-			.on_click(|doc| super::defer(doc, ask_shown)),
 	];
+	if carly::offered(app) {
+		items.push(
+			MenuItem::new(tr!("phone.attention.ask_carly"))
+				.lead(Icon::Sparkle)
+				.on_click(|doc| super::defer(doc, ask_shown)),
+		);
+	}
 	if let Some(output) = output {
 		items.push(
 			MenuItem::new(tr!("phone.attention.copy_output"))

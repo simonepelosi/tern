@@ -1767,28 +1767,6 @@
 		}
 	}
 
-	.da-linear-scroll {
-		flex: none;
-		position: relative;
-		width: 10px;
-		background: transparent;
-		box-shadow: inset 1px 0 0 var(--l1);
-	}
-
-	.da-linear-thumb {
-		position: absolute;
-		left: 2px;
-		right: 2px;
-		min-height: 24px;
-		border-radius: 3px;
-		background: var(--fill-4);
-		transition: background-color 0.15s var(--ease);
-		&:hover,
-		&.is-dragging {
-			background: var(--t4);
-			transition: none;
-		}
-	}
 
 	.da-linear-empty {
 		position: absolute;

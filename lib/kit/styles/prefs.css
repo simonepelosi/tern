@@ -171,7 +171,6 @@
 		min-width: 0;
 		overflow-y: auto;
 		overflow-x: hidden;
-		scrollbar-width: thin;
 	}
 	.pf-top {
 		position: absolute;

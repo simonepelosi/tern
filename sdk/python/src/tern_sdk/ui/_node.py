@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypeAlias, TypedDict
+from typing import Any, TypeAlias, TypedDict
 
 from ..wire import (
     ActionEvent,
@@ -23,7 +23,7 @@ from ..wire import (
     UncommentEvent,
     UndoEvent,
 )
-from ._types import Actions, Bounds, Mark, Text, Tone, Transition
+from ._types import Actions, Bounds, Extent, Mark, Text, Tone, Transition
 
 Handler: TypeAlias = Callable[[Any], object]
 """A function run on an event routed to its node."""
@@ -92,7 +92,10 @@ class BaseProps(Handlers, total=False):
     href: str | None
     grow: float | None
     shrink: float | None
-    basis: float | Literal["content"] | None
+    basis: Extent | None
+    """The size before growing and shrinking, or `"content"` for the node's
+    own size without shrinking. Children of a wrapping row with a `"<n>ch"`
+    basis wrap by each viewer's own width."""
     transition: Transition | str | None
     """Makes the node a layout-transition container: descendants with a
     `motion_key` glide to their new boxes when a later render moves them."""

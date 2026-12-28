@@ -137,6 +137,8 @@ pub enum WebEvent {
 		/// Width and height in device pixels.
 		size: [u32; 2],
 	},
+	/// The requested still failed, not the page. No new image was installed.
+	SnapshotFailed,
 	/// The Web Inspector asked for with [`WebDocument::web_inspect`] did not
 	/// open in a window of its own: where it is instead.
 	Inspector(WebInspector),
@@ -1149,6 +1151,7 @@ pub fn take_in(doc: &mut Document, node: NodeId, event: &WebEvent) -> bool {
 		WebEvent::Title(title) => title.clone_into(&mut slot.title),
 		WebEvent::Url(url) if !url.is_empty() => url.clone_into(&mut slot.url),
 		WebEvent::Focus(focused) => slot.focused = *focused,
+		WebEvent::SnapshotFailed => slot.capture = None,
 		WebEvent::Snapshot { key, size } => {
 			replaced = slot
 				.still
@@ -1287,6 +1290,119 @@ mod tests {
 		assert!(derive(&mut doc).0[0].escapes);
 	}
 
+	fn show_frame(doc: &mut Document, page: NodeId, red: u8) {
+		use stencil_platform::{WebPixels, WebViewSnapshot};
+
+		let still = WebViewSnapshot { width: 1, height: 1, rgba: vec![red, 0, 0, 255] };
+		crate::screen::show(doc, page, WebPixels::Still(still));
+	}
+
+	#[test]
+	fn web_frames_leave_accessibility_idle_but_page_changes_reach_the_tree() {
+		use stencil_ui::a11y::{Pending, accesskit, node_id};
+
+		fn exposed(tree: &accesskit::TreeUpdate, id: NodeId) -> Option<&accesskit::Node> {
+			tree
+				.nodes
+				.iter()
+				.find(|(key, _)| *key == node_id(id))
+				.map(|(_, node)| node)
+		}
+
+		let (mut doc, _, page) = scene("position:relative;width:100px;height:100px");
+		doc.set_attr(page, "role", "group");
+		doc.set_attr(page, "aria-label", "Browser");
+		doc.set_web_in_scene(page, true);
+		show_frame(&mut doc, page, 0);
+		let (screen, _) = doc.web_slot(page).unwrap().screen.unwrap();
+		// Give the screen a name so its absence really tests pruning.
+		doc.set_attr(screen, "role", "img");
+		doc.set_attr(screen, "aria-label", "Preview");
+		doc.update(0.0);
+		let tree = doc.accessibility_update(None, true).unwrap();
+		assert_eq!(exposed(&tree, page).unwrap().label(), Some("Browser"));
+		assert!(exposed(&tree, screen).is_none());
+
+		let generation = doc.generation();
+		for red in [16, 32, 48] {
+			show_frame(&mut doc, page, red);
+			doc.update(f64::from(red));
+			assert_eq!(doc.accessibility_pending(None), Pending::None);
+			assert!(!doc.accessibility_dirty(None));
+		}
+		assert_eq!(doc.generation(), generation);
+
+		doc.set_style(page, "position:relative;width:160px;height:100px");
+		show_frame(&mut doc, page, 64);
+		doc.update(64.0);
+		let moved = doc.accessibility_update(None, false).unwrap();
+		let bounds = exposed(&moved, page).unwrap().bounds().unwrap();
+		assert_eq!(bounds.x1 - bounds.x0, 160.0);
+
+		doc.set_attr(page, "aria-label", "Documentation");
+		show_frame(&mut doc, page, 80);
+		doc.update(80.0);
+		let named = doc.accessibility_update(None, false).unwrap();
+		assert_eq!(exposed(&named, page).unwrap().label(), Some("Documentation"));
+		assert!(exposed(&named, screen).is_none());
+
+		doc.remove_attr(screen, "aria-hidden");
+		doc.update(96.0);
+		let shown = doc.accessibility_update(None, false).unwrap();
+		assert_eq!(exposed(&shown, screen).unwrap().label(), Some("Preview"));
+		assert!(!doc.accessibility_dirty(None));
+		show_frame(&mut doc, page, 112);
+		assert!(doc.accessibility_dirty(None), "an exposed screen keeps normal invalidation");
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn replacing_a_web_frame_repaints_the_screen_without_layout() {
+		use stencil_ui::{
+			Dirty,
+			color::{Rgba, Rgba8},
+			gfx,
+		};
+
+		let Ok(gpu) = gfx::Gpu::new() else {
+			tracing::warn!("no GPU for web frame readback");
+			return;
+		};
+		let mut renderer = gfx::Renderer::new(&gpu);
+		let (mut doc, _, page) = scene("position:relative;width:100px;height:100px");
+		doc.set_web_in_scene(page, true);
+		for red in [0, 255] {
+			show_frame(&mut doc, page, red);
+			let (screen, _) = doc.web_slot(page).unwrap().screen.unwrap();
+			assert!(doc.node(screen).dirty().contains(Dirty::CONTENT));
+			if red != 0 {
+				assert!(!doc.needs_flush());
+			}
+			doc.update(f64::from(red));
+			let scene = doc.scene(&gpu, &mut renderer).clone();
+			let image =
+				renderer.render_to_image(&gpu, &scene, &mut doc.fonts, 400, 300, 1.0, Rgba::WHITE);
+			assert_eq!(image.pixel(50, 50), Rgba8([red, 0, 0, 255]));
+			assert!(!doc.node(screen).dirty().contains(Dirty::CONTENT));
+		}
+	}
+
+	#[test]
+	fn a_failed_capture_cannot_claim_the_next_unrelated_still() {
+		let (mut doc, _, page) = scene("width:100px;height:100px");
+		assert!(doc.take_web_requests(page).load);
+		doc.web_capture(page);
+		assert!(doc.take_web_requests(page).snapshot);
+		assert!(take_in(&mut doc, page, &WebEvent::SnapshotFailed));
+		doc.web_snapshot(page);
+		keep_capture(&mut doc, page, &stencil_platform::WebViewSnapshot {
+			width:  1,
+			height: 1,
+			rgba:   vec![255; 4],
+		});
+		assert!(doc.take_web_capture(page).is_none());
+	}
+
 	#[test]
 	fn a_still_handed_over_outlives_its_web_view() {
 		let (mut doc, _, page) = scene("width:100px;height:100px");
@@ -1422,5 +1538,39 @@ mod tests {
 		doc.embed_web(page, "https://example.com/");
 		let slot = doc.web_slot(page).expect("the slot");
 		assert_eq!(slot.load_url(), "https://example.com/");
+	}
+
+	#[test]
+	fn dirty_region_patch_updates_existing_frame_in_place_without_reallocating() {
+		use stencil_platform::{WebPatch, WebPixels, WebRect, WebViewSnapshot};
+
+		let (mut doc, _, page) = scene("position:relative;width:100px;height:100px");
+		doc.set_web_in_scene(page, true);
+		let full = WebViewSnapshot { width: 4, height: 4, rgba: vec![0; 4 * 4 * 4] };
+		crate::screen::show(&mut doc, page, WebPixels::Still(full));
+		let (first_key, first_size) = doc.web_slot(page).unwrap().frame.unwrap();
+		assert_eq!(first_size, [4, 4]);
+
+		let patch = WebPatch {
+			width:   4,
+			height:  4,
+			regions: vec![(WebRect { x: 1, y: 1, width: 2, height: 2 }, vec![255; 2 * 2 * 4])],
+		};
+		crate::screen::show(&mut doc, page, WebPixels::Patch(patch));
+		let (after_patch_key, after_patch_size) = doc.web_slot(page).unwrap().frame.unwrap();
+		assert_eq!(after_patch_key, first_key, "patch must update existing texture key in place");
+		assert_eq!(after_patch_size, [4, 4]);
+
+		// Same-size full frame also updates in place without changing image key.
+		let full2 = WebViewSnapshot { width: 4, height: 4, rgba: vec![128; 4 * 4 * 4] };
+		crate::screen::show(&mut doc, page, WebPixels::Still(full2));
+		assert_eq!(doc.web_slot(page).unwrap().frame.unwrap().0, first_key);
+
+		// A resized frame allocates a new image key.
+		let resized = WebViewSnapshot { width: 6, height: 4, rgba: vec![64; 6 * 4 * 4] };
+		crate::screen::show(&mut doc, page, WebPixels::Still(resized));
+		let (resized_key, resized_size) = doc.web_slot(page).unwrap().frame.unwrap();
+		assert_ne!(resized_key, first_key);
+		assert_eq!(resized_size, [6, 4]);
 	}
 }

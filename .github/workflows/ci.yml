@@ -125,6 +125,11 @@ jobs:
            name: Check the runner image
            run: tools/ci/namespace/check.sh
 
+         # Once, up front: the check's parallel rustfmts would each install a
+         # component the image lacks, and fail on one another's downloads.
+         - name: Install the pinned toolchain
+           run: rustup toolchain install
+
          - name: Check formatting
            run: just fmt-check
 
