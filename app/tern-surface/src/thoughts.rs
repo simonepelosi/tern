@@ -292,7 +292,8 @@ pub(crate) fn sync_tail(cx: &mut Cx<'_>, main: &Node) {
 
 /// Whether a node can follow a thought without closing its rail.
 pub(crate) fn aside(node: &Node) -> bool {
-	matches!(part::chat(node), Some(Chat::Note | Chat::Notice))
+	node.kind() == Kind::Toast
+		|| matches!(part::chat(node), Some(Chat::Note | Chat::Notice))
 		|| fold::gallery(node)
 		|| fold::footer(node)
 		|| Props(node.props()).flag("hidden")

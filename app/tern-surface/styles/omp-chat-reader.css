@@ -2622,7 +2622,7 @@
 	:scope.sf-main .sf-work-line:not(.inert):hover {
 		color: var(--t1);
 	}
-	:scope.sf-main > .sf-work {
+	:scope.sf-main > .sf-work:not(.sf-closing) {
 		animation: sf-work-arrive 0.22s var(--out) backwards;
 	}
 }

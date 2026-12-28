@@ -2607,41 +2607,6 @@ fn apply(ui: &mut UiDocument, st: &mut State, key: &str, model: bool) {
 		// A thought shown in part: its rails' first steps stay out of sight,
 		// and a block whose every rail they cover folds with them.
 		let held = if show == Show::Inline { held } else { 0 };
-		if model {
-			let mut seated: Vec<Seat> = Vec::with_capacity(step.bodies.len());
-			let mut left = held;
-			// The last finished rail shown so far, which the next one joins.
-			let mut above: Option<usize> = None;
-			for body in &step.bodies {
-				let skip = left.min(body.steps);
-				left -= skip;
-				let mut seat = Seat { skip, ..Seat::default() };
-				if rail && skip < body.steps {
-					if body.live {
-						above = None;
-					} else {
-						if let Some(i) = above {
-							seated[i].below = true;
-							seat.above = true;
-						}
-						above = Some(seated.len());
-					}
-				}
-				seated.push(seat);
-			}
-			for (body, seat) in step.bodies.iter().zip(seated) {
-				if st
-					.transcript
-					.rail_seats
-					.get(&body.md)
-					.copied()
-					.unwrap_or_default()
-					!= seat
-				{
-					seats.push((body.md.clone(), seat));
-				}
-			}
-		}
 		let mut closing = false;
 		for (j, id) in step.ids.iter().enumerate() {
 			let el = st.nodes.get(id).map(|m| m.el);
@@ -2681,6 +2646,43 @@ fn apply(ui: &mut UiDocument, st: &mut State, key: &str, model: bool) {
 				ui.toggle_class(el, "sf-work-now", show == Show::Now);
 				ui.toggle_class(el, "sf-work-open", show == Show::Open);
 				ui.toggle_class(el, "sf-work-inline", inline);
+			}
+		}
+		// Keep a closing thought's rail seated as it showed until the closing
+		// finishes: resetting `skip` mid-close puts held steps back on screen.
+		if model && !closing {
+			let mut seated: Vec<Seat> = Vec::with_capacity(step.bodies.len());
+			let mut left = held;
+			// The last finished rail shown so far, which the next one joins.
+			let mut above: Option<usize> = None;
+			for body in &step.bodies {
+				let skip = left.min(body.steps);
+				left -= skip;
+				let mut seat = Seat { skip, ..Seat::default() };
+				if rail && skip < body.steps {
+					if body.live {
+						above = None;
+					} else {
+						if let Some(i) = above {
+							seated[i].below = true;
+							seat.above = true;
+						}
+						above = Some(seated.len());
+					}
+				}
+				seated.push(seat);
+			}
+			for (body, seat) in step.bodies.iter().zip(seated) {
+				if st
+					.transcript
+					.rail_seats
+					.get(&body.md)
+					.copied()
+					.unwrap_or_default()
+					!= seat
+				{
+					seats.push((body.md.clone(), seat));
+				}
 			}
 		}
 		// A reply whose opening thoughts show (opened under their line, read
