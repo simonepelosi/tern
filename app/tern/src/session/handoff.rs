@@ -14,11 +14,8 @@
 //! which sync their screens and scrollback as for any pane they run, while
 //! the giving key's windows hear no more of them.
 
-use super::{Alert, Pane, Session, Tab, TabColor, hosts, pip};
-use crate::{
-	layout::{Node, Pip},
-	limits::Limits,
-};
+use super::{Alert, Pane, Session, Tab, hosts, pip};
+use crate::layout::Node;
 
 /// Program panes on their way from one of this process's windows to
 /// another ([`Session::release_pane`] or [`Session::release_tab`] →
@@ -34,28 +31,7 @@ pub struct Handoff {
 	panes: Vec<Pane>,
 	/// The tab they made up, when a whole tab moves; `None`: one pane,
 	/// which gets a tab of its own.
-	tab:   Option<Shape>,
-}
-
-/// A tab moving whole ([`Session::release_tab`]): what it keeps besides
-/// its panes.
-struct Shape {
-	/// Its id, which stays (ids are the daemon's, unique across windows).
-	id:     u64,
-	/// The name the user gave it.
-	name:   Option<String>,
-	/// Its color label.
-	color:  Option<TabColor>,
-	/// Its resource ceilings.
-	limits: Limits,
-	/// Its split tree.
-	root:   Node,
-	/// Its focused pane.
-	focus:  u64,
-	/// The focused pane fills it.
-	zoomed: bool,
-	/// Its pictures in picture.
-	pips:   Vec<Pip>,
+	tab:   Option<Tab>,
 }
 
 impl Session {
@@ -152,24 +128,23 @@ impl Session {
 	///
 	/// The view calls it for Move tab to window…, then
 	/// [`Session::adopt_pane`] on the window it goes to, where the tab keeps
-	/// its splits, pictures in picture, focus, name, color and limits.
+	/// its layout, focus, name, color and limits.
 	pub fn release_tab(&mut self, tab: u64) -> Option<Handoff> {
 		if !self.can_hand_off_tab(tab) {
 			return None;
 		}
 		let at = self.tab_index(tab)?;
 		tracing::debug!(id = tab, "tab released to another window");
-		let Tab { id, name, color, limits, root, focus, zoomed, pips, .. } = self.remove_tab(at);
-		let shape = Shape { id, name, color, limits, root, focus, zoomed, pips };
-		let panes = shape
+		let tab = self.remove_tab(at);
+		let panes = tab
 			.root
 			.leaves()
 			.into_iter()
-			.chain(shape.pips.iter().map(|p| p.pane))
+			.chain(tab.pips.iter().map(|p| p.pane))
 			.filter_map(|pane| self.let_go_pane(pane))
 			.collect();
 		self.released();
-		Some(Handoff { panes, tab: Some(shape) })
+		Some(Handoff { panes, tab: Some(tab) })
 	}
 
 	/// Pane `pane`, already out of every tab, leaves this window for
@@ -260,7 +235,7 @@ impl Session {
 		};
 		let same_pool = panes.iter().all(|p| self.pane(p.id).is_some());
 		if same_pool {
-			if let Some(Shape { id, .. }) = &tab
+			if let Some(Tab { id, .. }) = &tab
 				&& self.tab_by_id(*id).is_some()
 			{
 				let moved = self.move_tab_to_space(*id, space);
@@ -309,25 +284,13 @@ impl Session {
 			self.push_pane(pane);
 		}
 		let tab = match tab {
-			Some(Shape { id, name, color, limits, root, focus, zoomed, pips }) => {
-				if let Some(at) = self.tab_index(id) {
+			Some(tab) => {
+				if let Some(at) = self.tab_index(tab.id) {
 					self.remove_tab(at);
 				}
-				Tab { pips, name, color, limits, root, focus, zoomed, ..Tab::alone(id, space, focus) }
+				Tab { space, ..tab }
 			},
-			None => Tab {
-				id: self.id_on(hosts::LOCAL),
-				space,
-				name: None,
-				color: None,
-				limits: Limits::NONE,
-				root: Node::Leaf(first),
-				focus: first,
-				zoomed: false,
-				pips: Vec::new(),
-				sheets: Vec::new(),
-				glimpse: None,
-			},
+			None => Tab::alone(self.id_on(hosts::LOCAL), space, first),
 		};
 		let (id, focus) = (tab.id, tab.focus);
 		tracing::debug!(id, space, "tab created for panes handed over");
@@ -419,8 +382,10 @@ mod tests {
 		client.hear(Reply::Panes { epoch: 1, panes: Vec::new() });
 		from.poll();
 		from.record(marked, Alert::Finished, String::from("Ready"));
+		from.set_files_width(384);
 		let tab = from.tab().expect("the split tab").id;
 		to.adopt_pane(from.release_tab(tab).expect("the tab goes"));
+		assert_eq!(to.files_width(), 384);
 		let mark = |s: &Session| s.pane(marked).and_then(|p| p.signals.alert);
 		assert_ne!(to.focus_id(), Some(marked), "the other pane has the focus");
 		assert_eq!((mark(&to), to.inbox.len()), (Some(Alert::Finished), 0));

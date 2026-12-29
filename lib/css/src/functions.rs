@@ -18,10 +18,9 @@ use std::sync::{
 	atomic::{AtomicUsize, Ordering},
 };
 
-use cssparser::Parser;
 use parking_lot::Mutex;
 
-use crate::{PResult, Value};
+use crate::{PResult, Value, parser::Parser};
 
 /// Parses a registered function's arguments into the values it keeps.
 ///

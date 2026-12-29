@@ -3811,7 +3811,9 @@ pub(crate) fn place_layer_anchors(doc: &mut Document) {
 			| AnchorSizing::Within(_)
 			| AnchorSizing::EndAt(_) => None,
 			AnchorSizing::Joined { .. } => Some(Overflow::Flip),
-			AnchorSizing::Fixed(overflow) | AnchorSizing::Centered(overflow) => Some(overflow),
+			AnchorSizing::Fixed(overflow)
+			| AnchorSizing::Centered(overflow)
+			| AnchorSizing::ViewportFit(overflow) => Some(overflow),
 			AnchorSizing::Menu { min_room } if fit.is_some_and(|p| p.max_h < min_room) => {
 				Some(Overflow::Prefer)
 			},
@@ -3854,10 +3856,16 @@ pub(crate) fn place_layer_anchors(doc: &mut Document) {
 				height < natural,
 			)
 		} else if let Some(overflow) = fixed {
+			let height = if matches!(sizing, AnchorSizing::ViewportFit(_)) {
+				natural.min((bounds.h - 2.0 * spec.margin).max(0.0))
+			} else {
+				natural
+			};
+			let size = gfx::Size { h: height, ..size };
 			(
 				place_fixed(aligned, size, bounds, spec.gap, spec.margin, spec.prefer, overflow),
-				natural,
-				false,
+				height,
+				height < natural,
 			)
 		} else {
 			let fit = fit.expect("a fit policy computed its space");

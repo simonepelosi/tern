@@ -564,6 +564,19 @@ pub(super) fn validate_resume_owner(pid: u32, child_pid: Option<u32>) -> Option<
 	}
 }
 
+/// The live process's parent, where this host can inspect process ancestry.
+pub(super) fn parent(pid: u32) -> Option<u32> {
+	#[cfg(any(target_os = "macos", target_os = "linux"))]
+	{
+		live_meta(pid).map(|meta| meta.ppid)
+	}
+	#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+	{
+		let _ = pid;
+		None
+	}
+}
+
 /// Process `pid`'s OS start stamp, as [`same_alive`] compares it; `None` when
 /// it is gone or a zombie.
 pub(super) fn started(pid: u32) -> Option<u64> {

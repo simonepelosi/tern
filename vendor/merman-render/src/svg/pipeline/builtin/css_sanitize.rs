@@ -1,6 +1,6 @@
 use crate::Result;
-use cssparser::{
-    AtRuleParser, BasicParseErrorKind, CowRcStr, ParseError, Parser, ParserState,
+use crate::css::{
+    AtRuleParser, BasicParseError, CowRcStr, Delimiter, ParseError, Parser, ParserState,
     QualifiedRuleParser, SourcePosition, StyleSheetParser, ToCss, Token,
 };
 use std::borrow::Cow;
@@ -511,7 +511,7 @@ fn rewrite_declaration_list(
             return Ok(output);
         }
 
-        let declaration = input.parse_until_after(cssparser::Delimiter::Semicolon, |declaration| {
+        let declaration = input.parse_until_after(Delimiter::SEMICOLON, |declaration| {
             let prefix_start = declaration.position();
             let property = declaration.expect_ident_cloned()?;
             declaration.expect_colon()?;
@@ -575,7 +575,7 @@ fn rewrite_component_values(
         let token_start = input.position();
         let token = match input.next_including_whitespace_and_comments() {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
+            Err(BasicParseError::EndOfInput) => {
                 output.push_str(input.slice_from(token_start));
                 return Ok(output);
             }
@@ -792,7 +792,7 @@ fn consume_component_values(
         control.step()?;
         let token = match input.next_including_whitespace() {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => return Ok(()),
+            Err(BasicParseError::EndOfInput) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         if matches!(
@@ -828,9 +828,9 @@ fn selector_contains_root(
     control: &mut CssParseControl<'_>,
 ) -> std::result::Result<bool, CssViolation> {
     let mut parser = Parser::new(selector);
-    parser_contains_root_selector(&mut parser, depth, control).map_err(|error| match error.kind {
-        cssparser::ParseErrorKind::Custom(violation) => violation,
-        cssparser::ParseErrorKind::Basic(_) => CssViolation::BadToken,
+    parser_contains_root_selector(&mut parser, depth, control).map_err(|error| match error {
+        ParseError::Custom(violation) => violation,
+        ParseError::Basic(_) => CssViolation::BadToken,
     })
 }
 
@@ -844,7 +844,7 @@ fn parser_contains_root_selector(
         control.step()?;
         let token = match input.next_including_whitespace() {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
+            Err(BasicParseError::EndOfInput) => {
                 return Ok(false);
             }
             Err(error) => return Err(error.into()),
@@ -882,10 +882,7 @@ fn parser_contains_root_selector(
 }
 
 fn is_cancelled_parse_error(error: &ParseError<CssViolation>) -> bool {
-    matches!(
-        &error.kind,
-        cssparser::ParseErrorKind::Custom(CssViolation::Cancelled)
-    )
+    matches!(error, ParseError::Custom(CssViolation::Cancelled))
 }
 
 fn format_parse_error(error: ParseError<CssViolation>) -> String {

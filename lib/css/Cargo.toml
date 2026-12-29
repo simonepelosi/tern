@@ -13,7 +13,6 @@ reduce-transparency = []
 
 [dependencies]
 stencil-i18n.workspace = true
-cssparser.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, optional = true }
 servo_arc.workspace = true
@@ -23,6 +22,7 @@ stencil-math.workspace = true
 stencil-path.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+xutf.workspace = true
 
 # One test binary for every file in tests/ (it.rs): see its docs.
 [[test]]

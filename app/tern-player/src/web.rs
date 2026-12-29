@@ -7,11 +7,13 @@
 //! player's [`Handle`] (shared state the document drains each app frame)
 //! for the page, beside the `Mounted`.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, hint::black_box};
 
+use js_sys::{Date, Promise};
 use stencil_color::Rgba;
 use stencil_window::{App, WindowOptions, web::Mounted};
 use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
 use web_sys::HtmlCanvasElement;
 
 use crate::{Handle, Player};
@@ -21,7 +23,55 @@ thread_local! {
 	static BOOTING: RefCell<(u32, Vec<(u32, Player)>)> = RefCell::default();
 }
 
+/// Memory a mounted player comes to use, in bytes (measured: about 20 MB).
+const ROOM: usize = 24 << 20;
+
+/// How long a player is built for before the page has a turn, in ms.
+const TURN_MS: f64 = 5.0;
+
+/// A stretch of work on the page's thread, broken off for the page to draw
+/// and take input.
+pub struct Turn {
+	/// When it began (`Date.now()`, ms).
+	since: f64,
+}
+
+#[expect(clippy::future_not_send, reason = "promises belong to the page's thread")]
+impl Turn {
+	/// Begins now.
+	pub fn start() -> Self {
+		Self { since: Date::now() }
+	}
+
+	/// [`Self::pass`], once [`TURN_MS`] have gone by.
+	pub async fn pass_if_spent(&mut self) {
+		if Date::now() - self.since >= TURN_MS {
+			self.pass().await;
+		}
+	}
+
+	/// Goes on in a later task of the page.
+	pub async fn pass(&mut self) {
+		let next = Promise::new(&mut |resolve, _reject| {
+			if let Some(window) = web_sys::window() {
+				let _ = window.set_timeout_with_callback(&resolve);
+			}
+		});
+		let _ = JsFuture::from(next).await;
+		*self = Self::start();
+	}
+}
+
+/// Grows the module's memory by [`ROOM`] at once if that much is not free.
+/// The allocator grows it 64 KB at a time, each a call into the browser that
+/// takes a tenth of a millisecond, and a player needs hundreds.
+fn make_room() {
+	drop(black_box(Vec::<u8>::with_capacity(ROOM)));
+}
+
 /// Mounts a player on `canvas`: a blank `cols`×`rows` Tern pane.
+///
+/// The page goes on drawing meanwhile, but for the pane's own first frame.
 ///
 /// # Errors
 /// The browser offers no WebGPU (`navigator.gpu`), adapter or device.
@@ -34,7 +84,8 @@ pub async fn mount(
 	dark: bool,
 ) -> Result<TernPlayer, JsError> {
 	let scale = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio()) as f32;
-	let (player, handle) = Player::new(cols, rows, dark, scale);
+	make_room();
+	let (player, handle) = Box::pin(Player::new_in_turns(cols, rows, dark, scale)).await;
 	let id = BOOTING.with_borrow_mut(|(next, players)| {
 		*next += 1;
 		players.push((*next, player));

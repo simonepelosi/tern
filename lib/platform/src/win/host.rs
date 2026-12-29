@@ -34,9 +34,9 @@ use crate::ShareData;
 #[cfg(feature = "tray")]
 use crate::Tray;
 use crate::{
-	Accelerator, App, Backdrop, ClipboardData, Contents, Cursor, Decorations, DialogId, Display,
-	DragData, DragOps, DropOp, HostError, Image, KeepAwake, Menu, MessageBox, OpenDialog, Progress,
-	Rect, SaveDialog, Size, TextFieldFrame, TextInput, Vec2, WindowOptions,
+	Accelerator, App, Backdrop, ClipboardData, Contents, Cursor, DSize, Decorations, DialogId,
+	Display, DragData, DragOps, DropOp, HostError, Image, KeepAwake, Menu, MessageBox, OpenDialog,
+	Progress, Rect, SaveDialog, Size, TextFieldFrame, TextInput, Vec2, WindowAnchor, WindowOptions,
 };
 #[cfg(feature = "webview")]
 use crate::{EditCommand, WebNav, WebViewId};
@@ -203,14 +203,29 @@ impl Host {
 		self.shared.maximize();
 	}
 
-	/// While the window is maximized (not in full screen), where it restores
-	/// to: its content size in points and its frame's top-left corner in
-	/// screen points (the space of [`Window::frame`]); `None` otherwise.
-	pub fn restored_place(&self) -> Option<(Size, Vec2)> {
+	/// The client size in points and the outer frame anchor to save on close.
+	/// A maximized window gives its normal bounds and sets the last field.
+	/// A minimized window has no visible place to save.
+	pub fn windowed_place(&self) -> Option<(DSize, WindowAnchor, bool)> {
+		// SAFETY: plain query of this window.
+		if unsafe { IsIconic(self.shared.hwnd()) } != 0 {
+			return None;
+		}
+		let (size, frame, maximized) = self.shared.windowed_place();
+		Some((size, WindowAnchor::WindowsPixels(frame), maximized))
+	}
+
+	/// Schedules a saved placement if it remains reachable. The client
+	/// size is in points; `None` keeps the current size.
+	pub fn restore_window_place(&mut self, anchor: WindowAnchor, size: Option<DSize>) -> bool {
+		let size = size.unwrap_or(self.shared.size.get());
+		let Some((at, scale)) = accessory::restore_target(anchor, size, &self.displays()) else {
+			return false;
+		};
 		self
 			.shared
-			.restored_place()
-			.map(|(size, at)| (size.as_size(), at.as_vec2()))
+			.defer(Deferred::RestorePlace { size, at, scale });
+		true
 	}
 
 	/// Enters or leaves full screen (F11) after the current callback

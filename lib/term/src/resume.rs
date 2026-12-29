@@ -36,8 +36,8 @@ use web_time::{SystemTime, UNIX_EPOCH};
 pub const TOKEN_ENV: &str = "OSC7577_TOKEN";
 
 /// Environment variable carrying the path to a one-time file of
-/// newline-delimited resume arguments handed to an integrated shell at its
-/// first prompt.
+/// newline-delimited resume arguments handed to an integrated shell, which
+/// runs them at (fish: just before) its first prompt.
 pub const RESUME_FILE_ENV: &str = "TERN_RESUME_FILE";
 
 /// Maximum total byte length of a report sequence (`OSC` through `ST`).

@@ -1,9 +1,8 @@
 //! `plugins load DIR` runs a package of the author's own in a headless
 //! session: a package in a directory outside any plugins directory loads,
-//! its block opens and counts, and its data stays in the session's scratch
-//! directory; a directory holding no package, or one that does not load,
-//! fails the step and names it. `tern plugin test DIR` runs a package's
-//! scenarios that way, and exits as they went.
+//! its lens claims commands, its block opens and counts, and its data stays
+//! in the session's scratch directory. A missing or unloadable package fails
+//! the step. `tern plugin test DIR` runs a package's scenarios the same way.
 
 use std::{
 	path::Path,
@@ -54,15 +53,21 @@ fn hello(dir: &Path) -> std::path::PathBuf {
 
 /// `tern plugin test PACKAGE ARGS…`, away from any window or daemon.
 fn plugin_test(package: &Path, args: &[&Path]) -> Output {
-	Command::new(checkout::tern())
+	let mut command = Command::new(checkout::tern());
+	command
 		.args(["plugin", "test"])
 		.arg(package)
 		.args(args)
+		.current_dir(package)
 		.env_remove("TERN_PANE_SOCKET")
 		.env_remove("TERN_WINDOW_SOCKET")
-		.env_remove("TERN_WINDOW_KEY")
-		.output()
-		.expect("tern runs")
+		.env_remove("TERN_WINDOW_KEY");
+	// The integration does not load in macOS's bash 3.2 as a login shell.
+	#[cfg(target_os = "macos")]
+	command.env("SHELL", "/bin/zsh");
+	#[cfg(all(unix, not(target_os = "macos")))]
+	command.env("SHELL", "/bin/bash");
+	command.output().expect("tern runs")
 }
 
 #[test]
@@ -138,6 +143,57 @@ fn plugin_test_runs_the_scenarios_in_a_package_s_tests_directory() {
 	assert!(!shots.starts_with(&package), "shots outside the watched package: {}", shots.display());
 	assert!(!tests.join("shots").exists(), "nothing written into the package");
 	std::fs::remove_dir_all(shots.parent().expect("the run's directory")).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_test_applies_a_lens_to_the_initial_shell() {
+	let dir = tempfile::tempdir().expect("a package and shots");
+	let package = dir.path().join("demo");
+	let tests = package.join("tests");
+	std::fs::create_dir_all(&tests).expect("the tests directory");
+	std::fs::write(
+		package.join("plugin.toml"),
+		r#"
+schema = 1
+id = "demo"
+name = "Demo"
+version = "0.1.0"
+host = "host.luau"
+
+[[lenses]]
+id = "seq"
+match = ["seq *"]
+"#,
+	)
+	.expect("a manifest with a lens");
+	std::fs::write(
+		package.join("host.luau"),
+		r#"
+tern.lens.define("seq", {
+	open = function() return { sum = 0, finished = false } end,
+	line = function(state, line) state.sum += tonumber(line.text) or 0 end,
+	finish = function(state) state.finished = true end,
+	view = function(state)
+		if state.finished then return tern.ui.text("Sum: " .. tostring(state.sum)) end
+	end,
+})
+"#,
+	)
+	.expect("a lens summing command output");
+	std::fs::write(
+		tests.join("seq.txt"),
+		"size 800 600 1\nready\nrun \"seq 12\"\nplugins expect \"Sum: 78\"\n",
+	)
+	.expect("a scenario running the command");
+
+	let output = plugin_test(&package, &[Path::new("--out"), &dir.path().join("shots")]);
+	assert!(
+		output.status.success(),
+		"{}\n{}",
+		String::from_utf8_lossy(&output.stdout),
+		String::from_utf8_lossy(&output.stderr)
+	);
 }
 
 #[test]

@@ -43,20 +43,20 @@ impl<'a> SequenceConfigView<'a> {
     }
 
     fn parse_font_weight(value: &Value) -> Option<String> {
-        use cssparser::ToCss;
+        use crate::css::ToCss;
 
         let raw = match value {
             Value::String(value) => value.clone(),
             Value::Number(value) => value.to_string(),
             _ => return None,
         };
-        let mut parser = cssparser::Parser::new(&raw);
+        let mut parser = crate::css::Parser::new(&raw);
         let token = parser.next().ok()?;
         let css = match token {
-            cssparser::Token::Number { value, .. } if (1.0..=1000.0).contains(value) => {
+            crate::css::Token::Number { value, .. } if (1.0..=1000.0).contains(value) => {
                 token.to_css_string()
             }
-            cssparser::Token::Ident(value)
+            crate::css::Token::Ident(value)
                 if [
                     "normal",
                     "bold",

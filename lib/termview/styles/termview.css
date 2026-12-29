@@ -1054,9 +1054,8 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
    each easing there (the painter's own ease). The thumb becomes a soft lens
    over them, there on the frame the bar would show and fading over .35s
    after; it is 2px in from the platter's sides and ends, which round at its
-   4px radius plus those 2px. At rest the ticks wait 4px further right, out
-   of the reading's way, and slide into place as the bar shows or the
-   pointer comes */
+   4px radius plus those 2px. The ticks slide in on the track's padding;
+   the bar's outer bounds stay put so hover cannot move its own hit target. */
 .tv-bar.has.marked {
 	--bar-r: 6px;
 	opacity: 1;
@@ -1064,7 +1063,6 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 	padding: 2px 0 2px 2px;
 	-stencil-rail-thumb: transparent;
 	transition:
-		right 0.35s var(--ease),
 		padding-right 0.35s var(--ease),
 		backdrop-filter 0.15s var(--ease),
 		box-shadow 0.15s var(--ease),
@@ -1072,13 +1070,11 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 	&.on,
 	&:hover,
 	&.drag {
-		right: calc(var(--tv-aside, 0px) + 3px);
 		padding-right: 2px;
 	}
 	&.on {
 		-stencil-rail-thumb: var(--l2);
 		transition:
-			right 0.2s var(--ease),
 			padding-right 0.2s var(--ease),
 			backdrop-filter 0.15s var(--ease),
 			box-shadow 0.15s var(--ease),
@@ -1088,7 +1084,6 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 	&.drag {
 		-stencil-rail-thumb: var(--l3);
 		transition:
-			right 0.2s var(--ease),
 			padding-right 0.2s var(--ease),
 			backdrop-filter 0s,
 			box-shadow 0s,
@@ -1107,7 +1102,6 @@ html.tn-phone {
 	.tv-bar.has.marked {
 		transition:
 			opacity 0.35s var(--ease),
-			right 0.2s var(--ease),
 			width 0.2s var(--ease),
 			padding-right 0.2s var(--ease),
 			-stencil-rail-thumb 0.35s var(--ease);
@@ -1188,7 +1182,6 @@ html.tn-phone {
 @media (prefers-reduced-motion: reduce) {
 	/* the ticks keep their place instead of sliding into it */
 	.tv-bar.has.marked {
-		right: calc(var(--tv-aside, 0px) + 3px);
 		padding-right: 2px;
 	}
 	html.tn-phone .tv-bar.has.marked,

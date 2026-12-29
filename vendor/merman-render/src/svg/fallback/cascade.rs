@@ -5,9 +5,9 @@ use crate::svg::pipeline::{
     find_with_checkpoints, start_tag_name, trim_with_checkpoints,
 };
 use crate::text::{HtmlWhiteSpace, TextStyle};
-use cssparser::{
-    AtRuleParser, BasicParseErrorKind, CowRcStr, ParseError, Parser, ParserState,
-    QualifiedRuleParser, StyleSheetParser, Token,
+use crate::css::{
+    AtRuleParser, BasicParseError, CowRcStr, ParseError, Parser, ParserState, QualifiedRuleParser,
+    StyleSheetParser, Token,
 };
 use merman_core::theme_color::ThemeColor;
 use std::collections::{HashMap, HashSet};
@@ -1528,9 +1528,9 @@ fn is_admitted_paint(value: &str) -> bool {
     if value.starts_with('#') {
         return value
             .strip_prefix('#')
-            .is_some_and(|hex| cssparser::color::parse_hash_color(hex.as_bytes()).is_ok());
+            .is_some_and(|hex| crate::css::color::parse_hash_color(hex.as_bytes()).is_ok());
     }
-    if cssparser::color::parse_named_color(value).is_ok() {
+    if crate::css::color::parse_named_color(value).is_ok() {
         return true;
     }
     let Some(open) = value.find('(') else {
@@ -1587,7 +1587,7 @@ fn consume_css_parser_tokens(input: &mut Parser<'_>) -> Result<(), ParseError<()
     loop {
         match input.next_including_whitespace_and_comments() {
             Ok(_) => {}
-            Err(error) if matches!(&error.kind, BasicParseErrorKind::EndOfInput) => break,
+            Err(BasicParseError::EndOfInput) => break,
             Err(error) => return Err(error.into()),
         }
     }

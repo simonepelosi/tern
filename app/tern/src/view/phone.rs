@@ -44,16 +44,17 @@
 //!   focuses it; a swipe left on either offers Park and Close
 //!   ([`super::phone_swipe`]), a long press on a tab its menu. As cards, each
 //!   tab shows its last picture instead ([`super::thumbs`]). Then New session,
-//!   Parked for later (while any are), Carly, Files and Settings, the list
-//!   running to the screen's foot. The Deck opens it; the scrim, Esc or
-//!   choosing a row closes it. At the focused pane's root a finger pulls it in
-//!   from the left edge (`#tn-ph-edge`; in a child page that edge pops the page
-//!   instead) and pushes it back out (a sideways drag on it or the scrim),
-//!   following 1:1; let go, it settles by how far it is out and how fast it
-//!   moved ([`FLING`]); cancellation keeps its prior open state. On Android,
-//!   the system owns its reserved Back edges: completing Back, after the
-//!   keyboard and other transients dismiss, closes the open drawer, else goes
-//!   up a level of a child page, else opens the drawer.
+//!   plugins' `sidebar.panel` mounts (`#tn-dw-panels`), Parked for later (while
+//!   any are), Carly, Files and Settings, the list running to the screen's
+//!   foot. The Deck opens it; the scrim, Esc or choosing a row closes it. At
+//!   the focused pane's root a finger pulls it in from the left edge
+//!   (`#tn-ph-edge`; in a child page that edge pops the page instead) and
+//!   pushes it back out (a sideways drag on it or the scrim), following 1:1;
+//!   let go, it settles by how far it is out and how fast it moved ([`FLING`]);
+//!   cancellation keeps its prior open state. On Android, the system owns its
+//!   reserved Back edges: completing Back, after the keyboard and other
+//!   transients dismiss, closes the open drawer, else goes up a level of a
+//!   child page, else opens the drawer.
 //! - **One pane at a time**: a split tab shows its focused pane over the whole
 //!   stage, as a zoom would (`stage`); the drawer reaches the others. The
 //!   parked panes' pile, which would cover a chat's composer, hides.
@@ -65,8 +66,9 @@
 //!   ([`stencil_kit::prefs::set_stacked`]): the pages as a list, each one
 //!   pushed with a back arrow.
 //!
-//! The bell and the settings sheet move into place when the shell comes and
-//! back when it goes ([`apply`]), so each keeps its one set of handlers.
+//! The bell, the settings sheet and plugins' sidebar mounts move into place
+//! when the shell comes and back when it goes ([`apply`]), so each keeps its
+//! one set of handlers.
 //!
 //! Wider than the shell, the client keeps the desktop layouts. An iPad sizes
 //! them for a finger (`html.tn-touch`, `styles/touch.css`); Android on a large
@@ -97,7 +99,11 @@ use stencil_ui::{
 };
 use stencil_window::grammar::{Grammar, OnOff};
 use tern_icons::Icon;
+#[cfg(native)]
+use tern_plugins::replica::slots::Slot;
 
+#[cfg(native)]
+use super::replica::mount::rehost;
 use super::{
 	Tern, account,
 	commands::Command,
@@ -614,6 +620,7 @@ pub fn mount(app: &mut Tern) {
 				<button class="dw-row dw-new tp-press" on:click={|doc, _| crate::view::defer(doc, |app| run(app, Command::NewSession))}>
 					<i:stack/><span class="lbl">{tr!("phone.shell.new_session")}</span>
 				</button>
+				<div id="tn-dw-panels" class="dw-panels"/>
 				<div class="dw-sep"/>
 				<button id="tn-dw-parked" class="dw-row tp-press" aria-haspopup="dialog"
 					on:click={|doc, _| crate::view::defer(doc, |app| {
@@ -880,8 +887,9 @@ fn desk_wanted(app: &Tern) -> bool {
 
 /// Turns the shell on or off as the window's width and the client call for it.
 ///
-/// `html.tn-phone`, the bell into the top bar and the settings sheet over the
-/// whole window, or back. Runs before the views sync (they read [`on`]).
+/// `html.tn-phone`, the bell into the top bar, plugins' `sidebar.panel` mounts
+/// into the drawer and the settings sheet over the whole window, or back. Runs
+/// before the views sync (they read [`on`]).
 pub fn apply(app: &mut Tern) {
 	let desk = desk_wanted(app);
 	if desk != app.phone_ui.bar.desk {
@@ -930,6 +938,15 @@ pub fn apply(app: &mut Tern) {
 			let strip = tabbar::strip(app);
 			app.ui.append(strip, bell);
 		}
+	}
+	#[cfg(native)]
+	{
+		let panels = if on {
+			slot(&app.ui, "tn-dw-panels")
+		} else {
+			app.regions.sidebar
+		};
+		rehost(&mut app.ui, Slot::Sidebar, panels);
 	}
 	let sheet = prefs::root(app);
 	let to = if on { app.ui.body() } else { app.stage.root() };

@@ -7,21 +7,26 @@ publish.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = ["gfx"]
+# Headless document consumers only need the resolved tree and font bridge.
+gfx = ["dep:stencil-svg-gfx", "stencil-text/gfx"]
+
 [dependencies]
 parking_lot.workspace = true
 stencil-color.workspace = true
 stencil-css.workspace = true
-stencil-gfx.workspace = true
 stencil-image.workspace = true
 stencil-math.workspace = true
 stencil-path.workspace = true
 stencil-svg.workspace = true
-stencil-svg-gfx.workspace = true
+stencil-svg-gfx = { workspace = true, optional = true }
 stencil-text.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 stencil-checkout.workspace = true
+stencil-gfx.workspace = true
 
 [lints]
 workspace = true

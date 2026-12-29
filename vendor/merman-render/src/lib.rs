@@ -34,6 +34,9 @@ pub mod class;
     )
 )]
 mod config;
+// stencil patch: adapter over stencil-css + stencil-color replacing cssparser.
+#[allow(dead_code)]
+mod css;
 #[cfg(feature = "diagram-cynefin")]
 pub mod cynefin;
 #[cfg(any(

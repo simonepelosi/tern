@@ -1,13 +1,11 @@
 use std::{path::PathBuf, sync::Arc};
 
-use stencil_color::Rgba;
-use stencil_gfx::{Gpu, Rect, Renderer, Scene};
 use stencil_math::Affine2;
 use stencil_path::PathBuilder;
 use stencil_svg::{Font, FontFamily, FontStretch, TextFlow, TypesetSpan};
 use stencil_text::FontSystem;
 
-use crate::{Look, Svg, SvgFonts, probe};
+use crate::{Svg, SvgFonts};
 
 fn fixtures() -> PathBuf {
 	stencil_checkout::crate_dir!().join("../text/tests/fixtures")
@@ -164,8 +162,13 @@ fn stretch_does_not_scale_a_face_without_width_variants() {
 	assert_eq!(probe(FontStretch::ExtraCondensed), normal);
 }
 
+#[cfg(feature = "gfx")]
 #[test]
 fn parse_draws_text_and_an_embedded_png() {
+	use stencil_color::Rgba;
+	use stencil_gfx::{Gpu, Rect, Renderer, Scene};
+
+	use crate::{Look, probe};
 	let markup = br#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="32">
 		<text x="4" y="25" font-family="Geist" font-size="20">SVG</text>
 		<image x="64" y="4" width="8" height="8" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg=="/>

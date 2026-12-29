@@ -93,7 +93,7 @@ pub enum Files {
 	/// Watches the root again.
 	#[op("files watch")]
 	Watch,
-	/// Sets the pane's width in px.
+	/// Sets the current tab's Files pane width in px.
 	#[op("files width {px}")]
 	Width(u16),
 	/// Reveals a path relative to the shown root and focuses its row.
@@ -296,9 +296,7 @@ impl Files {
 				app.render();
 				return Ok(Settle::Until { done: live_known, then: SETTLED_MS });
 			},
-			Self::Width(px) => {
-				app.change_chrome(|c| c.files.width = *px);
-			},
+			Self::Width(px) => app.session.set_files_width(*px),
 			Self::Reveal(rel) => {
 				files::set_open(app, true);
 				app.render();

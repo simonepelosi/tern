@@ -23,9 +23,9 @@
 
 use std::{fmt::Write as _, process::ExitCode};
 
-use cssparser::{Parser, Token};
 use stencil_css::{
-	Combinator, DeclValue, Declaration, Keyframes, Selector, StyleRule, Stylesheet, parse_stylesheet,
+	Combinator, DeclValue, Declaration, Keyframes, Parser, Selector, StyleRule, Stylesheet,
+	SyntaxError, Token, parse_stylesheet,
 };
 
 fn main() -> ExitCode {
@@ -186,7 +186,7 @@ fn push_tokens(input: &mut Parser<'_>, out: &mut Vec<Tok>) {
 			if matches!(token, Token::Function(_)) {
 				out.push(Tok::Open('('));
 			}
-			let _ = input.parse_nested_block(|i| -> Result<(), cssparser::ParseError<()>> {
+			let _ = input.parse_nested_block(|i| -> Result<(), SyntaxError<()>> {
 				push_tokens(i, out);
 				Ok(())
 			});

@@ -16,7 +16,7 @@ const MAX_VARIANTS: usize = 256;
 /// Validate registered syntax by name, never embedding a compiler-local id.
 pub(super) fn linked_into<'i>(
 	extensions: &Extensions,
-	name: CowRcStr<'i>,
+	name: CowStr<'i>,
 	raw: &'i str,
 	important: bool,
 	out: &mut Vec<Declaration>,

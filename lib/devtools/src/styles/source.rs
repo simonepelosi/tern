@@ -91,8 +91,8 @@ impl Splice {
 	}
 }
 
-/// The byte offset of 1-based `line` and `column` (cssparser's: UTF-16
-/// code units) in `source`.
+/// The byte offset of 1-based `line` and `column` (UTF-16 code units) in
+/// `source`.
 pub fn offset(source: &str, line: u32, column: u32) -> Option<usize> {
 	let mut at = 0;
 	for _ in 1..line {

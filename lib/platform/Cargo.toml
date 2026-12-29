@@ -111,6 +111,9 @@ stencil-thread.workspace = true
 tempfile = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+stencil-clipboard.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 aes-gcm = { workspace = true, optional = true }
 block2.workspace = true

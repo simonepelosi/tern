@@ -1,7 +1,7 @@
 use crate::resources::{RenderResourcePolicy, ResourceLimitId};
 use crate::{Error, Result};
-use cssparser::{
-    AtRuleParser, BasicParseErrorKind, CowRcStr, ParseError, ParseErrorKind, Parser, ParserState,
+use crate::css::{
+    AtRuleParser, BasicParseError, CowRcStr, Delimiter, ParseError, Parser, ParserState,
     QualifiedRuleParser, StyleSheetParser, Token,
 };
 use std::collections::{BTreeSet, HashMap};
@@ -676,9 +676,9 @@ fn validate_stylesheet_scope(
             root_dimension_limit,
             control,
         )
-        .map_err(|error| match error.kind {
-            ParseErrorKind::Custom(message) => message,
-            ParseErrorKind::Basic(error) => {
+        .map_err(|error| match error {
+            ParseError::Custom(message) => message,
+            ParseError::Basic(error) => {
                 format!("rendered SVG contains invalid scoped CSS: {error}")
             }
         })
@@ -902,7 +902,7 @@ fn validate_selector_list_scope(
         css_parse_checkpoint(control)?;
         let token = match input.next_including_whitespace_and_comments() {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
+            Err(BasicParseError::EndOfInput) => {
                 if saw_root && !expects_root {
                     return Ok(SelectorScope {
                         targets_root: any_targets_root || current_targets_root,
@@ -976,9 +976,9 @@ fn validate_root_layout_declaration_text(
     run_css_validation(execution, |control| {
         let mut input = Parser::new(css);
         validate_root_layout_declarations(&mut input, 0, root_dimension_limit, control).map_err(
-            |error| match error.kind {
-                ParseErrorKind::Custom(message) => message,
-                ParseErrorKind::Basic(error) => {
+            |error| match error {
+                ParseError::Custom(message) => message,
+                ParseError::Basic(error) => {
                     format!("rendered SVG contains invalid root CSS: {error}")
                 }
             },
@@ -1010,7 +1010,7 @@ fn validate_root_layout_declarations(
     }
     while !input.is_exhausted() {
         css_parse_checkpoint(control)?;
-        input.parse_until_after(cssparser::Delimiter::Semicolon, |declaration| {
+        input.parse_until_after(Delimiter::SEMICOLON, |declaration| {
             css_parse_checkpoint(control)?;
             let property = declaration.expect_ident_cloned()?;
             declaration.expect_colon()?;
@@ -1261,7 +1261,7 @@ fn consume_scoped_css_tokens(
         css_parse_checkpoint(control)?;
         let token = match input.next_including_whitespace_and_comments() {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => return Ok(()),
+            Err(BasicParseError::EndOfInput) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         if matches!(
@@ -1293,7 +1293,7 @@ fn validate_css_parser(
         css_checkpoint(control)?;
         let token = match input.next_including_whitespace_and_comments() {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => return Ok(()),
+            Err(BasicParseError::EndOfInput) => return Ok(()),
             Err(error) => return Err(format!("rendered SVG contains invalid CSS: {error:?}")),
         };
         match token {
@@ -1336,9 +1336,9 @@ fn validate_css_parser(
 }
 
 fn nested_css_error(error: ParseError<String>, context: &str) -> String {
-    match error.kind {
-        ParseErrorKind::Custom(message) => message,
-        ParseErrorKind::Basic(error) => {
+    match error {
+        ParseError::Custom(message) => message,
+        ParseError::Basic(error) => {
             format!("rendered SVG contains an invalid CSS {context}: {error}")
         }
     }
@@ -1355,7 +1355,7 @@ fn validate_quoted_css_url(
         css_checkpoint(control)?;
         let token = match input.next_including_whitespace_and_comments() {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => break,
+            Err(BasicParseError::EndOfInput) => break,
             Err(error) => {
                 return Err(format!(
                     "rendered SVG contains an invalid CSS URL: {error:?}"

@@ -19,7 +19,7 @@ pub mod clipboard;
 mod detect;
 pub mod mime;
 mod profile;
-pub use detect::{BINARY_HEAD_BYTES, HEAD_BYTES, sniff_binary};
+pub use detect::{BINARY_HEAD_BYTES, HEAD_BYTES, SHEBANG_HEAD_BYTES, sniff_binary};
 
 /// The broad family a format belongs to, independent of how a client displays
 /// it.

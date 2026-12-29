@@ -789,12 +789,13 @@
 		color: var(--bad);
 	}
 }
-/* ---------- code minimap: GPU-painted miniature overview beside the rail */
+/* ---------- code minimap: GPU-painted miniature overview, clear of the
+   scrollbar's 17px column (.kit-bar) */
 .ed-minimap {
 	position: absolute;
 	top: 0;
 	bottom: 0;
-	right: 14px;
+	right: 17px;
 	width: 64px;
 	z-index: 2;
 	display: none;
@@ -806,13 +807,7 @@
 		display: block;
 	}
 	> .ed-text {
-		right: 78px;
-	}
-	&.railed > .ed-minimap {
-		right: calc(var(--ed-rail-inset) + var(--ed-rail-w) + 2px);
-	}
-	&.railed > .ed-text {
-		right: calc(var(--ed-rail-inset) + var(--ed-rail-w) + 68px);
+		right: 81px;
 	}
 }
 .ed-code.inline > .ed-minimap {

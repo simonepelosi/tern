@@ -252,7 +252,7 @@ What each slot does for a mount:
 
 | Slot | Where it shows | Input | Dismissed by |
 | --- | --- | --- | --- |
-| `sidebar.panel` | In the sidebar | Like the sidebar's | Never |
+| `sidebar.panel` | In the sidebar; on a phone, in the drawer under the sessions | Like the sidebar's | Never |
 | `statusbar.widget` | A row of the widget bar | Like the widget bar's | Never |
 | `overlay.modal` | Above the window, as a dialog | Presses, keys and focus stay in the mount | Escape |
 | `statusbar.popover` | Above dialogs | Window shortcuts stand down | Escape, a press outside |

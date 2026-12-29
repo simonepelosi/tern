@@ -1,8 +1,8 @@
 use crate::svg::pipeline::SvgPostprocessExecution;
 use crate::{Error, Result};
-use cssparser::{
-    AtRuleParser, BasicParseErrorKind, CowRcStr, Delimiter, ParseError, ParseErrorKind, Parser,
-    ParserState, QualifiedRuleParser, StyleSheetParser, Token,
+use crate::css::{
+    AtRuleParser, BasicParseError, CowRcStr, Delimiter, ParseError, Parser, ParserState,
+    QualifiedRuleParser, StyleSheetParser, Token,
 };
 use std::fmt;
 
@@ -173,7 +173,7 @@ fn consume_css_component_values<'i>(
         cadence.step()?;
         let token = match input.next_including_whitespace_and_comments() {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
+            Err(BasicParseError::EndOfInput) => {
                 if let Some(expected_close) = expected_close
                     && source
                         .as_bytes()
@@ -484,7 +484,7 @@ fn write_selector_list<W: fmt::Write>(
         let token_start = input.position().byte_index();
         let token = match input.next_including_whitespace_and_comments() {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
+            Err(BasicParseError::EndOfInput) => {
                 write_selector_part(
                     &selector[part_start..],
                     body,
@@ -701,7 +701,7 @@ fn write_expanded_selector_parser<'i, W: fmt::Write>(
         let token_start = input.position();
         let token = match input.next_including_whitespace_and_comments() {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => return Ok(()),
+            Err(BasicParseError::EndOfInput) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         let token_end = input.position();
@@ -760,7 +760,7 @@ fn has_only_safe_root_declarations(
         {
             continue;
         }
-        let allowed = parser.parse_until_after(Delimiter::Semicolon, |declaration| {
+        let allowed = parser.parse_until_after(Delimiter::SEMICOLON, |declaration| {
             cadence.step()?;
             let property = declaration.expect_ident_cloned()?;
             declaration.expect_colon()?;
@@ -789,9 +789,9 @@ fn write_css(
 }
 
 fn map_scoped_css_parse_error(error: ParseError<Error>) -> Error {
-    match error.kind {
-        ParseErrorKind::Custom(error) => error,
-        ParseErrorKind::Basic(error) => {
+    match error {
+        ParseError::Custom(error) => error,
+        ParseError::Basic(error) => {
             Error::svg_postprocess("scoped-css", format!("invalid scoped CSS: {error}"))
         }
     }

@@ -337,6 +337,30 @@ fn a_railed_view_marks_its_changes_and_a_press_goes_to_one() {
 	assert!((landed - place).abs() < 0.5, "{landed} lands on {place}");
 }
 
+/// The minimap stands between the text and the scrollbar, railed or not:
+/// the text keeps the rest of the view, and none of the three overlap.
+#[test]
+fn a_minimap_stands_between_the_text_and_the_scrollbar() {
+	for railed in [true, false] {
+		let (mut app, _) = app(&"some code\n".repeat(200), Layout::Block, 480.0, 200.0);
+		app.code.with(&mut app.ui, |ui, view, doc| {
+			view.set_railed(ui, railed);
+			view.set_minimap(ui, doc, true);
+		});
+		frame(&mut app, 0.0);
+		frame(&mut app, 16.0);
+		let nodes = &app.code.view(&app.ui).expect("mounted").nodes;
+		let [root, text, minimap, bar] =
+			[nodes.root, nodes.text, nodes.minimap, nodes.bar].map(|n| app.ui.rect(n).raw());
+		assert!(text.w > root.w * 0.75, "railed {railed}: the text is {} of {}", text.w, root.w);
+		assert!(minimap.w >= 64.0, "railed {railed}: the minimap is {} wide", minimap.w);
+		assert!(
+			text.x + text.w <= minimap.x && minimap.x + minimap.w <= bar.x,
+			"railed {railed}: text {text:?}, minimap {minimap:?}, scrollbar {bar:?}"
+		);
+	}
+}
+
 /// Every text row in the frame holds what the display map says that row
 /// holds (its bytes, first column and indent), and a caret inside it
 /// lands on it and hits back to itself.

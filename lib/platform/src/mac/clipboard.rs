@@ -3,20 +3,14 @@
 //! read, PNG written), file URLs and raw flavors of any UTI.
 
 use objc2::{
-	AnyThread,
 	rc::{Retained, autoreleasepool},
 	runtime::ProtocolObject,
 };
 use objc2_app_kit::{
-	NSBitmapImageRep, NSPasteboard, NSPasteboardItem, NSPasteboardType, NSPasteboardTypeHTML,
-	NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
+	NSPasteboard, NSPasteboardItem, NSPasteboardType, NSPasteboardTypeHTML, NSPasteboardTypePNG,
+	NSPasteboardTypeString, NSPasteboardWriting,
 };
-use objc2_core_graphics::{
-	CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
-	kCGColorSpaceSRGB,
-};
-use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString, NSURL};
-use stencil_color::PremulRgba8;
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 
 use super::drag;
 use crate::{ClipboardData, Image};
@@ -61,19 +55,16 @@ pub fn read() -> ClipboardData {
 		let mut data = read_undecoded();
 		// Copied files carry their icon: it is not a pasted image.
 		if data.files.is_empty() {
-			let pasteboard = NSPasteboard::generalPasteboard();
-			// SAFETY: immutable AppKit pasteboard-type constants.
-			let (png, tiff) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
-			if pasteboard
-				.availableTypeFromArray(&NSArray::from_slice(&[png, tiff]))
-				.is_some()
-			{
-				let _span = tracing::debug_span!("clipboard_decode").entered();
-				data.image = pasteboard
-					.dataForType(png)
-					.or_else(|| pasteboard.dataForType(tiff))
-					.and_then(|data| decode(&data));
-			}
+			data.image = stencil_clipboard::mac::bitmap()
+				.ok()
+				.flatten()
+				.map(|bitmap| Image {
+					width:    bitmap.width,
+					height:   bitmap.height,
+					scale:    1.0,
+					pixels:   bitmap.pixels.into(),
+					template: false,
+				});
 		}
 		data
 	})
@@ -206,58 +197,12 @@ pub fn write(data: &ClipboardData) {
 
 /// Plain text on the general pasteboard.
 pub fn text() -> Option<String> {
-	autoreleasepool(|_| {
-		// SAFETY: immutable AppKit pasteboard-type constant.
-		let kind = unsafe { NSPasteboardTypeString };
-		let pasteboard = NSPasteboard::generalPasteboard();
-		if pasteboard
-			.availableTypeFromArray(&NSArray::from_slice(&[kind]))
-			.is_none()
-		{
-			return None;
-		}
-		pasteboard.stringForType(kind).map(|text| text.to_string())
-	})
+	stencil_clipboard::text().ok().flatten()
 }
 
 /// Replaces the general pasteboard's contents with plain text.
 pub fn set_text(text: &str) {
-	let pasteboard = NSPasteboard::generalPasteboard();
-	pasteboard.clearContents();
-	// SAFETY: immutable AppKit pasteboard-type constant.
-	let kind = unsafe { NSPasteboardTypeString };
-	pasteboard.setString_forType(&NSString::from_str(text), kind);
-}
-
-/// Decodes PNG or TIFF `data` (its first image) to straight-alpha sRGB RGBA8
-/// at scale 1.
-fn decode(data: &NSData) -> Option<Image> {
-	let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), data)?;
-	let image = rep.CGImage()?;
-	let width = CGImage::width(Some(&image));
-	let height = CGImage::height(Some(&image));
-	let row = width.checked_mul(4)?;
-	if width == 0 || height == 0 {
-		return None;
+	if let Err(error) = stencil_clipboard::set_text(text) {
+		tracing::warn!(%error, "could not write pasteboard text");
 	}
-	let mut premul = vec![PremulRgba8::default(); width.checked_mul(height)?];
-	// SAFETY: immutable CoreGraphics color-space name constant.
-	let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
-	let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
-	// SAFETY: `premul` holds `height` rows of `row` bytes (4 per pixel) and
-	// outlives the context, which is dropped before `premul` is read.
-	let context = unsafe {
-		CGBitmapContextCreate(premul.as_mut_ptr().cast(), width, height, 8, row, Some(&space), info)
-	}?;
-	#[expect(clippy::cast_precision_loss, reason = "image sides are far below 2^52")]
-	let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width as f64, height as f64));
-	CGContext::draw_image(Some(&context), bounds, Some(&image));
-	drop(context);
-	Some(Image {
-		width:    u32::try_from(width).ok()?,
-		height:   u32::try_from(height).ok()?,
-		scale:    1.0,
-		pixels:   premul.iter().map(|pixel| pixel.unpremultiply()).collect(),
-		template: false,
-	})
 }

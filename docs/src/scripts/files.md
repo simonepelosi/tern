@@ -15,7 +15,7 @@ states and large-tree measurements.
 | `files focus` | Gives the Files pane keyboard focus. |
 | `files root <path>` | Opens the pane and pins the current tab's root to a local path. |
 | `files follow` | Removes the current tab's pin so the root follows the focused block again. |
-| `files width <px>` | Sets the pane width in pixels. |
+| `files width <px>` | Sets the Files pane width in pixels for the current tab. |
 
 Quote paths containing spaces. `root` does not require a readable directory:
 an unreadable or missing root is shown as a pane error, rather than failing

@@ -211,7 +211,7 @@ pub(super) enum TreeAction {
 	OpenFolder,
 	GripDown { current: NodeId, x: f32 },
 	GripMove(f32),
-	GripUp(NodeId),
+	GripUp,
 	ResetWidth,
 	FlushStore,
 	SlideEnd,
@@ -428,9 +428,7 @@ impl RetainedComponent for FilesPane {
 					on:pointermove={|doc, ev| {
 						doc.emit(ev.current, TreeAction::GripMove(ev.x));
 					}}
-					on:pointerup={|doc, ev| {
-						doc.emit(ev.current, TreeAction::GripUp(ev.current));
-					}}
+					on:pointerup={TreeAction::GripUp}
 					on:dblclick={TreeAction::ResetWidth}/>
 			</nav>
 		);
@@ -697,7 +695,7 @@ fn on_tree_action(app: &mut Tern, action: &TreeAction) -> bool {
 		TreeAction::OpenFolder => open_folder(app),
 		TreeAction::GripDown { current, x } => grip_down(app, *current, *x),
 		TreeAction::GripMove(x) => grip_move(app, *x),
-		TreeAction::GripUp(current) => grip_up(app, *current),
+		TreeAction::GripUp => grip_up(app),
 		TreeAction::ResetWidth => set_width(app, DEFAULT_TREE_WIDTH),
 		TreeAction::FlushStore => app.session.files.store.flush_due(false),
 		TreeAction::SlideEnd => end_slide(app),
@@ -911,6 +909,14 @@ pub fn here(app: &Tern) -> Option<NodeIx> {
 /// header, rows and cards.
 pub fn sync(app: &mut Tern) {
 	let _span = tracing::trace_span!("files_sync").entered();
+	// A keyboard tab switch can interrupt a pointer drag.
+	if let Some(grip) = app.tree.grip
+		&& app.session.tab().map(|t| t.id) != Some(grip.tab)
+	{
+		app.tree.grip = None;
+		app.ui.remove_class(grip.edge, "dragging");
+		app.ui.remove_class(app.tree.root, "collapsing");
+	}
 	let on_phone = super::phone::on(app);
 	if on_phone || phone::is_open(app) {
 		phone::sync(app);
@@ -1329,24 +1335,25 @@ fn clamp_width(app: &Tern, width: u16) -> u16 {
 	width.clamp(MIN_TREE_WIDTH, MAX_TREE_WIDTH.min(max))
 }
 
-/// The pane's width in this window (px): where a drag of its edge has it,
-/// else the one kept.
+/// The active tab's Files width (px), following its edge during a drag.
 pub fn width(app: &Tern) -> u16 {
 	app.tree
 		.grip
-		.map_or(app.session.window_chrome().files.width, |grip| grip.width)
+		.map_or_else(|| app.session.files_width(), |grip| grip.width)
 }
 
-/// Keeps a new width.
+/// Keeps a new width for this tab.
 fn set_width(app: &mut Tern, width: u16) {
-	let width = clamp_width(app, width);
-	app.change_chrome(|c| c.files.width = width);
+	app.session.set_files_width(width);
 	app.render();
 }
 
 /// A drag of the pane's edge, whose width is kept on release.
 #[derive(Clone, Copy)]
 struct Grip {
+	/// The tab and edge where the drag began.
+	tab:   u64,
+	edge:  NodeId,
 	/// Where the pointer took the edge (viewport px).
 	x:     f32,
 	/// The width it started from.
@@ -1356,10 +1363,13 @@ struct Grip {
 }
 
 /// Starts dragging the pane's edge.
-fn grip_down(app: &mut Tern, current: NodeId, x: f32) {
-	app.ui.add_class(current, "dragging");
-	let from = app.session.window_chrome().files.width;
-	app.tree.grip = Some(Grip { x, from, width: from });
+fn grip_down(app: &mut Tern, edge: NodeId, x: f32) {
+	let Some(tab) = app.session.tab().map(|t| t.id) else {
+		return;
+	};
+	app.ui.add_class(edge, "dragging");
+	let from = clamp_width(app, app.session.files_width());
+	app.tree.grip = Some(Grip { tab, edge, x, from, width: from });
 }
 
 /// Follows the pointer with the pane's edge.
@@ -1379,11 +1389,11 @@ fn grip_move(app: &mut Tern, x: f32) {
 }
 
 /// Ends the drag and keeps the width.
-fn grip_up(app: &mut Tern, current: NodeId) {
+fn grip_up(app: &mut Tern) {
 	let Some(grip) = app.tree.grip.take() else {
 		return;
 	};
-	app.ui.remove_class(current, "dragging");
+	app.ui.remove_class(grip.edge, "dragging");
 	let root = app.tree.root;
 	if app.ui.has_class(root, "collapsing") {
 		app.ui.remove_class(root, "collapsing");
@@ -1391,8 +1401,9 @@ fn grip_up(app: &mut Tern, current: NodeId) {
 		toggle(app);
 		return;
 	}
-	app.change_chrome(|c| c.files.width = grip.width);
-	app.render();
+	if grip.width != grip.from {
+		set_width(app, grip.width);
+	}
 }
 
 /// The header (root name, host chip, pin) and footer props.
@@ -2001,7 +2012,7 @@ mod tests {
 	}
 
 	#[test]
-	fn each_window_sizes_and_sorts_its_own_pane() {
+	fn each_window_sorts_its_own_pane_and_each_tab_keeps_its_width() {
 		let window = || {
 			let mut settings = Settings::default();
 			settings.file_tree.open = true;
@@ -2015,7 +2026,7 @@ mod tests {
 			let pane = app.tree.root;
 			grip_down(app, pane, 500.0);
 			grip_move(app, 500.0 + by);
-			grip_up(app, pane);
+			grip_up(app);
 			app.ui.update(0.0);
 		};
 		let pane_width = |app: &mut Tern| app.ui.rect(app.tree.root).raw().w;
@@ -2032,7 +2043,6 @@ mod tests {
 		b.render();
 		b.ui.update(0.0);
 		assert_eq!(a.session.window_chrome().files, FilesLayout {
-			width: kept.width + 60,
 			sort: FilesSort::Modified,
 			descending: true,
 			..kept
@@ -2051,7 +2061,26 @@ mod tests {
 		// Dragged shut, it comes back as wide as it was.
 		drag(&mut a, -500.0);
 		assert!(!is_open(&a));
-		assert_eq!(a.session.window_chrome().files.width, kept.width + 60);
+		toggle(&mut a);
+		assert_eq!(width(&a), kept.width + 60);
+
+		// Even tabs following the same directory resize independently.
+		a.session.new_tab_in(std::env::temp_dir());
+		a.render();
+		a.ui.update(0.0);
+		assert_eq!(pane_width(&mut a), shown);
+		drag(&mut a, 100.0);
+		assert_eq!(pane_width(&mut a), shown + 100.0);
+		a.session.select_tab(0);
+		a.render();
+		a.ui.update(0.0);
+		assert_eq!(pane_width(&mut a), shown + 60.0);
+		drag(&mut a, 20.0);
+		assert_eq!(pane_width(&mut a), shown + 80.0);
+		a.session.select_tab(1);
+		a.render();
+		a.ui.update(0.0);
+		assert_eq!(pane_width(&mut a), shown + 100.0);
 	}
 
 	#[test]

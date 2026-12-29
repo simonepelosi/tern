@@ -14,6 +14,8 @@ use std::{
 
 use json_script::JsonScript;
 use serde_json::{Value, json};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use tern::daemon::wire::Spawn;
 use tern::daemon::{
 	client::{Client, Update, Welcome},
 	wire::ClientKind,
@@ -94,16 +96,24 @@ fn answer_of(output: &Output) -> (Value, bool) {
 
 /// The next op window `window` is asked to run: its call id and JSON.
 fn next_call(window: &Client) -> (u64, Value) {
+	let (_, call, op) = next_window_call(&[window]);
+	(call, op)
+}
+
+/// The next browser call and which window received it.
+fn next_window_call(windows: &[&Client]) -> (usize, u64, Value) {
 	let deadline = Instant::now() + Duration::from_secs(10);
 	loop {
-		let call = window.updates().into_iter().find_map(|u| match u {
-			Update::BrowserCall { call, json, .. } => Some((call, json)),
-			_ => None,
-		});
-		if let Some((call, json)) = call {
-			return (call, serde_json::from_str(&json).expect("ops are JSON"));
+		for (index, window) in windows.iter().enumerate() {
+			let call = window.updates().into_iter().find_map(|u| match u {
+				Update::BrowserCall { call, json, .. } => Some((call, json)),
+				_ => None,
+			});
+			if let Some((call, json)) = call {
+				return (index, call, serde_json::from_str(&json).expect("ops are JSON"));
+			}
 		}
-		assert!(Instant::now() < deadline, "the window got no op");
+		assert!(Instant::now() < deadline, "no window got an op");
 		thread::sleep(Duration::from_millis(10));
 	}
 }
@@ -218,6 +228,81 @@ fn a_json_script_greets_and_gets_each_answer_under_its_own_id() {
 	window.answer_browser(state, String::from(r#"{"ok":"#));
 	let broken = script.next();
 	assert_eq!((&broken["id"], &broken["browser"]["error"]["kind"]), (&json!(9), &json!("failed")));
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_json_browser_script_follows_its_panes_window() {
+	const CHILD: &str = "TERN_TEST_BROWSER_PANE_CHILD";
+	const OPS: [(&str, &str); 3] = [
+		(r#"{"op":"blocks"}"#, r#"{"ok":{"blocks":[{"block":42,"url":"https://example.com/"}]}}"#),
+		(r#"{"op":"state","block":42}"#, r#"{"ok":{"block":42}}"#),
+		(r#"{"op":"open","owner":7,"url":"https://example.com/"}"#, r#"{"ok":{"block":43}}"#),
+	];
+
+	if std::env::var_os(CHILD).is_some() {
+		let socket = PathBuf::from(std::env::var_os("TERN_PANE_SOCKET").expect("pane socket"));
+		let (mut script, _) = JsonScript::connect(&socket);
+		for (id, (op, _)) in OPS.iter().enumerate() {
+			let op: Value = serde_json::from_str(op).expect("browser op");
+			script.send(&json!({ "id": id, "browser": op }));
+			assert_eq!(script.next()["id"], id);
+		}
+		return;
+	}
+
+	let d = daemon("json-pane");
+	let (first, _) = connect(&d.socket, ClientKind::Window);
+	let (second, _) = Client::connect_as(&d.socket, ClientKind::Window, "2").expect("window 2");
+	offer(&first);
+	offer(&second);
+	take_focus(&first);
+	let test = std::env::current_exe().expect("test binary");
+	let _term = second.spawn(
+		Spawn {
+			pane:      7,
+			cwd:       std::env::temp_dir().to_string_lossy().into_owned(),
+			program:   String::from("/bin/sh"),
+			args:      vec![
+				String::from("-c"),
+				String::from(
+					"env \"$1=1\" \"$2\" --exact \
+					 browser::a_json_browser_script_follows_its_panes_window; exit $?",
+				),
+				String::from("sh"),
+				CHILD.to_owned(),
+				test.to_string_lossy().into_owned(),
+			],
+			cols:      80,
+			rows:      24,
+			theme:     None,
+			keep_open: false,
+			prompt:    None,
+			plugin:    None,
+			limits:    None,
+			reopens:   None,
+		},
+		stencil_term::Config::default(),
+	);
+	let windows = [&first, &second];
+	let mut misrouted = Vec::new();
+	for (expected, answer) in OPS {
+		let (index, call, op) = next_window_call(&windows);
+		assert_eq!(op, serde_json::from_str::<Value>(expected).expect("browser op"));
+		let answer = if index == 1 {
+			answer.to_owned()
+		} else {
+			let answer = if op["op"] == "blocks" {
+				String::from(r#"{"ok":{"blocks":[]}}"#)
+			} else {
+				tern::daemon::browser_error("not_found", "the requested block is not in this window")
+			};
+			misrouted.push(format!("{op} reached the first window: {answer}"));
+			answer
+		};
+		windows[index].answer_browser(call, answer);
+	}
+	assert!(misrouted.is_empty(), "{}", misrouted.join("\n"));
 }
 
 /// Window `window` runs browser ops, and the daemon has heard it.

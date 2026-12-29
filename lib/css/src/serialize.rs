@@ -29,7 +29,6 @@
 
 use std::fmt::{self, Display, Formatter};
 
-use cssparser::{serialize_identifier, serialize_string};
 use stencil_color::Rgba;
 
 use crate::{
@@ -39,7 +38,9 @@ use crate::{
 	LinearDirection, LinearGradient, MediaQuery, Nth, PaintFallback, Position, Property,
 	PseudoClass, PseudoElement, RadialGradient, RadialShape, RadialSize, RepeatStyle, Scheme,
 	ScrollAxis, Scroller, Selector, Shadow, StepPosition, Syntax, TextFit, Timeline, TimingFunction,
-	TrackList, TrackSize, Transform, TransitionTarget, Value, transform::Op,
+	TrackList, TrackSize, Transform, TransitionTarget, Value,
+	parser::{serialize_identifier, serialize_string},
+	transform::Op,
 };
 
 // ---------------------------------------------------------------------------
@@ -178,7 +179,7 @@ fn exact_byte(c: f32) -> Option<u8> {
 }
 
 /// One non-hex `rgb()` channel: a number `n` with `n / 255 == c` when one
-/// exists near `c * 255`, else a percentage (cssparser divides those in
+/// exists near `c * 255`, else a percentage (our parser divides those in
 /// `f64`, which lands on every `f32` exactly).
 struct Channel(f32);
 
@@ -1391,7 +1392,7 @@ impl Display for PseudoElement {
 			Self::SpellingError => "::spelling-error",
 			Self::Highlight(name) => {
 				f.write_str("::highlight(")?;
-				name.with_name(|text| cssparser::serialize_identifier(text, f))?;
+				name.with_name(|text| serialize_identifier(text, f))?;
 				")"
 			},
 		};

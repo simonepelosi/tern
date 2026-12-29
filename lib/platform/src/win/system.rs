@@ -266,21 +266,29 @@ fn points(rect: RECT, scale: f64) -> DRect {
 /// The frame of window `hwnd` in screen points: its pixels divided by its
 /// scale, which is the scale of the monitor showing most of it.
 pub fn window_frame(hwnd: HWND) -> DRect {
+	let [x, y, w, h] = window_pixels(hwnd);
+	// SAFETY: plain query of this window.
+	let dpi = unsafe { GetDpiForWindow(hwnd) };
+	accessory::to_points(x, y, x + w, y + h, f64::from(dpi.max(1)) / BASE_DPI)
+}
+
+/// The outer frame `[left, top, width, height]` in virtual-screen pixels.
+pub(super) fn window_pixels(hwnd: HWND) -> [i32; 4] {
 	let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-	// SAFETY: `rect` is writable; plain queries of the window.
-	let dpi = unsafe {
-		GetWindowRect(hwnd, &mut rect);
-		GetDpiForWindow(hwnd)
-	};
-	points(rect, f64::from(dpi.max(1)) / BASE_DPI)
+	// SAFETY: `rect` is writable.
+	unsafe { GetWindowRect(hwnd, &mut rect) };
+	[rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top]
 }
 
 /// Moves and resizes window `hwnd` to `frame` (screen points) in pixels at
-/// the scale of the display under it ([`accessory::to_pixels`]). Arriving
-/// on a monitor of another scale, the window took the system's suggested
-/// rect (`WM_DPICHANGED`, sized for the old scale), so it is placed again.
+/// the scale of the display under it ([`accessory::to_pixels`]).
 pub fn set_window_frame(hwnd: HWND, frame: DRect) {
-	let [x, y, width, height] = accessory::to_pixels(frame, &displays());
+	set_window_pixels(hwnd, accessory::to_pixels(frame, &displays()));
+}
+
+/// Places a window at a physical outer frame. A DPI change applies Windows'
+/// suggested rect during the move, so place the requested frame again.
+pub(super) fn set_window_pixels(hwnd: HWND, [x, y, width, height]: [i32; 4]) {
 	let place = || {
 		// SAFETY: positioning a window of this thread.
 		unsafe {

@@ -30,7 +30,7 @@
 //! scrollback.
 
 use std::{
-	cell::{OnceCell, RefCell},
+	cell::{Cell, OnceCell, RefCell},
 	collections::VecDeque,
 	ops::Range,
 };
@@ -45,7 +45,7 @@ use super::{
 	packer::{Buffer, Packed, PageSlab},
 };
 use crate::{
-	cell::{Cell, Line},
+	cell::{Cell as TermCell, Line, Prompt},
 	pb::term as pb,
 	prompt_bar::RowBar,
 	surface::SurfaceId,
@@ -136,22 +136,26 @@ enum PageLandmarks {
 }
 
 impl PageLandmarks {
-	fn of(lines: &[Line]) -> Self {
+	/// Scans `lines` once to collect both its compact landmarks and its
+	/// [`Prompt::Start`] count.
+	fn of(lines: &[Line]) -> (Self, PromptCount) {
+		debug_assert!(lines.len() <= PAGE);
 		let mut has_links = false;
 		let mut any_landmark = false;
+		let mut prompts = 0usize;
 		for line in lines {
 			has_links |= line.has_links();
 			any_landmark |= line.surface.is_some() || line.bar.is_some();
+			prompts += usize::from(line.prompt == Prompt::Start);
 		}
-		if !any_landmark {
-			return Self::Empty(has_links);
-		}
-		let l = Landmarks::of(lines);
-		if l.is_empty() {
-			Self::Empty(has_links)
+		let prompts =
+			PromptCount::known(u8::try_from(prompts).expect("page prompt count fits in u8"));
+		let landmarks = if any_landmark {
+			Self::from_known(Landmarks::of(lines))
 		} else {
-			Self::Some(Box::new(l))
-		}
+			Self::Empty(has_links)
+		};
+		(landmarks, prompts)
 	}
 
 	fn from_known(l: Landmarks) -> Self {
@@ -262,6 +266,77 @@ pub(crate) enum Landmark<'a> {
 	Bar(&'a RowBar),
 }
 
+/// Cached count of [`Prompt::Start`] lines on a full cold [`Page`]
+/// (`0..=PAGE`), or [`Self::UNKNOWN`] for a restored page not counted yet.
+/// Fits in a single byte of [`Page`]'s padding.
+#[derive(Clone, Debug)]
+struct PromptCount(Cell<u8>);
+
+impl PromptCount {
+	const UNKNOWN: u8 = u8::MAX;
+
+	const fn unknown() -> Self {
+		Self(Cell::new(Self::UNKNOWN))
+	}
+
+	const fn known(count: u8) -> Self {
+		const { assert!(PAGE < Self::UNKNOWN as usize) };
+		debug_assert!(count as usize <= PAGE);
+		Self(Cell::new(count))
+	}
+
+	fn of(lines: &[Line]) -> Self {
+		Self::known(Self::count(lines))
+	}
+
+	fn count(lines: &[Line]) -> u8 {
+		debug_assert!(lines.len() <= PAGE);
+		let n = lines
+			.iter()
+			.filter(|line| line.prompt == Prompt::Start)
+			.count();
+		u8::try_from(n).expect("page prompt count fits in u8")
+	}
+
+	fn get(&self) -> Option<usize> {
+		let v = self.0.get();
+		(v != Self::UNKNOWN).then_some(usize::from(v))
+	}
+
+	fn set(&self, count: u8) {
+		self.0.set(count);
+	}
+}
+
+impl Default for PromptCount {
+	fn default() -> Self {
+		Self::unknown()
+	}
+}
+
+/// Retained [`Prompt::Start`] count for `pages[0]` from `skip..PAGE`,
+/// cached per `(base, skip)` so repeated counts do not re-unpack a trimmed
+/// first page.
+#[derive(Clone, Copy, Debug)]
+struct FrontPrompts {
+	base:  u64,
+	skip:  usize,
+	count: u8,
+}
+
+#[cfg(test)]
+thread_local! {
+	/// Cold page decodes on this thread, for tests distinguishing cache hits
+	/// from transient unpacks.
+	static UNPACKS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Total cold page unpacks performed on the current thread.
+#[cfg(test)]
+pub(super) fn unpack_count() -> usize {
+	UNPACKS.with(Cell::get)
+}
+
 /// A cold page.
 #[derive(Clone, Debug, Default)]
 struct Page {
@@ -282,18 +357,36 @@ struct Page {
 	/// snapshot save, or `remove_pages` strips link ids lazily, turning
 	/// full-pool scrollback clears from O(pages * bytes) into O(pages).
 	links_cleared: bool,
+	/// Prompt starts on the whole page, learned on demand for restored pages.
+	prompts:       PromptCount,
 }
 
 impl Page {
 	/// A page packing `lines`.
 	fn new(lines: Vec<Line>, slab: &mut PageSlab) -> Self {
-		let landmarks = PageLandmarks::of(&lines);
+		let (landmarks, prompts) = PageLandmarks::of(&lines);
 		Self {
 			packed: Some(Packed::lines_in(lines, slab)),
 			lines: OnceCell::new(),
 			landmarks,
 			links_cleared: false,
+			prompts,
 		}
+	}
+
+	/// Counts [`Prompt::Start`] lines on the whole page without opening it in
+	/// `self.lines`.
+	fn prompt_starts(&self) -> usize {
+		if let Some(lines) = self.lines.get() {
+			return usize::from(PromptCount::count(lines));
+		}
+		if let Some(known) = self.prompts.get() {
+			return known;
+		}
+		let lines = self.unpack();
+		let full = PromptCount::count(&lines);
+		self.prompts.set(full);
+		usize::from(full)
 	}
 
 	/// The surface line `index` anchors, unpacking only a page whose
@@ -319,6 +412,8 @@ impl Page {
 	/// The packed lines, decoded, with the exit statuses their landmarks
 	/// keep for their bars (blank lines for a page that does not unpack).
 	fn unpack(&self) -> Vec<Line> {
+		#[cfg(test)]
+		UNPACKS.with(|n| n.set(n.get() + 1));
 		let _span = tracing::trace_span!("scrollback_unpack").entered();
 		self
 			.packed
@@ -467,39 +562,42 @@ fn page_mut(pages: &mut VecDeque<Page>, base: u64, name: u64) -> Option<&mut Pag
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scrollback {
 	/// Cold pages, oldest first.
-	pages:   VecDeque<Page>,
+	pages:         VecDeque<Page>,
 	/// Lines of the first page already dropped.
-	skip:    usize,
+	skip:          usize,
 	/// Recent lines, unpacked.
-	hot:     VecDeque<Line>,
+	hot:           VecDeque<Line>,
 	/// Blank cell buffers of packed lines, for rows scrolling in
 	/// ([`Scrollback::spare`]).
-	spares:  Vec<Buffer>,
+	spares:        Vec<Buffer>,
 	/// Contiguous FIFO slab backing this scrollback's cold pages.
-	slab:    PageSlab,
+	slab:          PageSlab,
 	/// The number of `pages[0]` counting every page ever dropped from the
 	/// front: pages are named by these numbers below, which stay valid as
 	/// the front moves. A name past the end (a page popped from the back) is
 	/// stale and skipped.
-	base:    u64,
+	base:          u64,
 	/// Pages whose packer answer is not collected yet, oldest first.
-	pending: VecDeque<u64>,
+	pending:       VecDeque<u64>,
 	/// Pages unpacked, the least recently read first (see [`OPEN_PAGES`]).
-	open:    RefCell<VecDeque<u64>>,
+	open:          RefCell<VecDeque<u64>>,
+	/// Cached retained prompt count for a trimmed `pages[0]` (`skip > 0`).
+	front_prompts: Cell<Option<FrontPrompts>>,
 }
 
 impl Scrollback {
 	/// An empty scrollback.
 	pub(crate) fn new() -> Self {
 		Self {
-			pages:   VecDeque::new(),
-			skip:    0,
-			hot:     VecDeque::new(),
-			spares:  Vec::new(),
-			slab:    PageSlab::default(),
-			base:    0,
-			pending: VecDeque::new(),
-			open:    RefCell::new(VecDeque::new()),
+			pages:         VecDeque::new(),
+			skip:          0,
+			hot:           VecDeque::new(),
+			spares:        Vec::new(),
+			slab:          PageSlab::default(),
+			base:          0,
+			pending:       VecDeque::new(),
+			open:          RefCell::new(VecDeque::new()),
+			front_prompts: Cell::new(None),
 		}
 	}
 
@@ -513,6 +611,9 @@ impl Scrollback {
 	/// Page `page`'s lines for changing, noting the page as the most
 	/// recently read.
 	fn write(&mut self, page: usize) -> &mut Vec<Line> {
+		if page == 0 {
+			*self.front_prompts.get_mut() = None;
+		}
 		let p = &mut self.pages[page];
 		touch(self.open.get_mut(), self.base + page as u64);
 		p.lines_mut()
@@ -643,7 +744,7 @@ impl Scrollback {
 		let spares_bytes: usize = self
 			.spares
 			.iter()
-			.map(|(cells, _)| cells.capacity() * size_of::<Cell>())
+			.map(|(cells, _)| cells.capacity() * size_of::<TermCell>())
 			.sum();
 		let page_vec_bytes = self.pages.capacity() * size_of::<Page>();
 		crate::bench::ScrollbackStats {
@@ -688,7 +789,7 @@ impl Scrollback {
 		let spares: usize = self
 			.spares
 			.iter()
-			.map(|(cells, _)| cells.capacity() * size_of::<Cell>())
+			.map(|(cells, _)| cells.capacity() * size_of::<TermCell>())
 			.sum();
 		pages + self.slab.retained_bytes() + hot + spares
 	}
@@ -777,15 +878,15 @@ impl Scrollback {
 			return;
 		}
 		let mut raw_pages = Vec::with_capacity(count);
-		let mut landmarks = Vec::with_capacity(count);
+		let mut meta = Vec::with_capacity(count);
 		for _ in 0..count {
 			let page = take_page(&mut self.hot);
-			landmarks.push(PageLandmarks::of(&page));
+			meta.push(PageLandmarks::of(&page));
 			raw_pages.push(page);
 		}
-		for (mut packed, marks) in Packed::batch_in(raw_pages, &mut self.slab)
+		for (mut packed, (landmarks, prompts)) in Packed::batch_in(raw_pages, &mut self.slab)
 			.into_iter()
-			.zip(landmarks)
+			.zip(meta)
 		{
 			if let Some(returned) = packed.poll(&mut self.slab) {
 				self.spares.extend(returned);
@@ -793,10 +894,11 @@ impl Scrollback {
 				self.pending.push_back(self.base + self.pages.len() as u64);
 			}
 			self.pages.push_back(Page {
-				packed:        Some(packed),
-				lines:         OnceCell::new(),
-				landmarks:     marks,
+				packed: Some(packed),
+				lines: OnceCell::new(),
+				landmarks,
 				links_cleared: false,
+				prompts,
 			});
 		}
 		self.spares.truncate(spare_cap);
@@ -840,6 +942,7 @@ impl Scrollback {
 			}
 			self.base += 1;
 			self.skip = 0;
+			*self.front_prompts.get_mut() = None;
 		}
 	}
 
@@ -849,6 +952,7 @@ impl Scrollback {
 			&& let Some(mut page) = self.pages.pop_back()
 		{
 			let skip = if self.pages.is_empty() {
+				*self.front_prompts.get_mut() = None;
 				std::mem::take(&mut self.skip)
 			} else {
 				0
@@ -875,6 +979,9 @@ impl Scrollback {
 		let count = count.min(self.pages.len().saturating_sub(first));
 		if !at.is_multiple_of(PAGE) || count == 0 {
 			return Vec::new();
+		}
+		if first == 0 {
+			*self.front_prompts.get_mut() = None;
 		}
 		// Page names past the gap move down with their pages; names inside
 		// it go with theirs.
@@ -944,6 +1051,12 @@ impl Scrollback {
 		self.pending.is_empty() && self.spares.len() <= PAGE
 	}
 
+	/// Number of cold pages currently stored.
+	#[cfg(test)]
+	pub(super) const fn cold_pages(&self) -> usize {
+		self.pages.len()
+	}
+
 	/// Collects all finished packer answers into `self.slab` and `self.spares`,
 	/// matching the idle post-poll state [`Scrollback::poll_ready`] leaves
 	/// behind in production (keeping the slab and `PAGE` spare buffers intact).
@@ -993,7 +1106,9 @@ impl Scrollback {
 			} else {
 				decoded = page.unpack();
 				if page.landmarks.is_unknown() {
-					page.landmarks = PageLandmarks::of(&decoded);
+					(page.landmarks, page.prompts) = PageLandmarks::of(&decoded);
+				} else if page.prompts.get().is_none() {
+					page.prompts = PromptCount::of(&decoded);
 				}
 				&decoded
 			};
@@ -1024,6 +1139,55 @@ impl Scrollback {
 					.skip(if i == 0 { skip } else { 0 })
 			})
 			.chain(self.hot)
+	}
+
+	/// Counts OSC 133 prompt starts without opening cold pages in the read
+	/// cache.
+	pub(crate) fn prompt_starts(&self) -> usize {
+		let mut pages = self.pages.iter();
+		let first = match pages.next() {
+			Some(front) if self.skip > 0 => self.front_prompt_starts(front),
+			Some(front) => front.prompt_starts(),
+			None => 0,
+		};
+		let rest: usize = pages.map(Page::prompt_starts).sum();
+		let hot = self
+			.hot
+			.iter()
+			.filter(|line| line.prompt == Prompt::Start)
+			.count();
+		first + rest + hot
+	}
+
+	/// Counts [`Prompt::Start`] lines in `self.skip..PAGE` on `pages[0]`
+	/// (`self.skip > 0`), caching the retained count for `(self.base,
+	/// self.skip)`.
+	fn front_prompt_starts(&self, page: &Page) -> usize {
+		if let Some(lines) = page.lines.get() {
+			return usize::from(PromptCount::count(&lines[self.skip..]));
+		}
+		if page.prompts.get() == Some(0) {
+			return 0;
+		}
+		if let Some(cached) = self.front_prompts.get()
+			&& cached.base == self.base
+			&& cached.skip == self.skip
+		{
+			return usize::from(cached.count);
+		}
+		let lines = page.unpack();
+		let retained = PromptCount::count(&lines[self.skip..]);
+		if page.prompts.get().is_none() {
+			page
+				.prompts
+				.set(PromptCount::count(&lines[..self.skip]) + retained);
+		}
+		self.front_prompts.set(Some(FrontPrompts {
+			base:  self.base,
+			skip:  self.skip,
+			count: retained,
+		}));
+		usize::from(retained)
 	}
 
 	/// The index of the newest line matching `pred`
@@ -1159,7 +1323,7 @@ impl Scrollback {
 					.set_has_links(lines[from..].iter().any(Line::has_links));
 				continue;
 			}
-			let landmarks = PageLandmarks::of(&lines);
+			let (landmarks, prompts) = PageLandmarks::of(&lines);
 			if let Some(old) = page.packed.take() {
 				old.recycle_into(&mut self.slab);
 			}
@@ -1172,8 +1336,13 @@ impl Scrollback {
 					.into_iter()
 					.take(room),
 			);
-			*page =
-				Page { packed: Some(packed), lines: OnceCell::new(), landmarks, links_cleared: false };
+			*page = Page {
+				packed: Some(packed),
+				lines: OnceCell::new(),
+				landmarks,
+				links_cleared: false,
+				prompts,
+			};
 		}
 		apply_lines(self.hot.make_contiguous(), &mut remap_id);
 	}
@@ -1263,6 +1432,9 @@ impl Scrollback {
 				// Open already (so noted): sealed with the others.
 				if apply(&mut lines[from..]) {
 					page.packed = None;
+					if i == 0 {
+						*self.front_prompts.get_mut() = None;
+					}
 				}
 				continue;
 			}
@@ -1278,7 +1450,10 @@ impl Scrollback {
 			if !apply(&mut lines[from..]) {
 				continue;
 			}
-			let landmarks = PageLandmarks::of(&lines);
+			if i == 0 {
+				*self.front_prompts.get_mut() = None;
+			}
+			let (landmarks, prompts) = PageLandmarks::of(&lines);
 			if let Some(old) = page.packed.take() {
 				old.recycle_into(&mut self.slab);
 			}
@@ -1291,8 +1466,13 @@ impl Scrollback {
 					.into_iter()
 					.take(room),
 			);
-			*page =
-				Page { packed: Some(packed), lines: OnceCell::new(), landmarks, links_cleared: false };
+			*page = Page {
+				packed: Some(packed),
+				lines: OnceCell::new(),
+				landmarks,
+				links_cleared: false,
+				prompts,
+			};
 		}
 		apply(self.hot.make_contiguous());
 	}
@@ -1474,7 +1654,13 @@ impl Scrollback {
 					Some(m) => PageLandmarks::from_known(Landmarks::try_from(m)?),
 					None => PageLandmarks::Unknown,
 				};
-				Ok(Page { packed, lines: OnceCell::new(), landmarks, links_cleared: false })
+				Ok(Page {
+					packed,
+					lines: OnceCell::new(),
+					landmarks,
+					links_cleared: false,
+					prompts: PromptCount::unknown(),
+				})
 			})
 			.collect::<Result<_, Corrupt>>()?;
 		let mut hot = pack::unpack_lines(&history.hot)?;
@@ -1518,6 +1704,7 @@ impl Scrollback {
 			older.pages.append(&mut self.pages);
 			self.pages = older.pages;
 			self.skip = older.skip;
+			*self.front_prompts.get_mut() = None;
 			let new_base = old_base;
 			for name in &mut self.pending {
 				*name = new_base + added + (*name - old_base);
@@ -1634,6 +1821,7 @@ impl Scrollback {
 			base: prefix_base,
 			pending: prefix_pending,
 			open: RefCell::new(prefix_open),
+			front_prompts: Cell::new(self.front_prompts.take()),
 		})
 	}
 }
@@ -2073,5 +2261,200 @@ mod tests {
 		assert_eq!(all.len(), PAGE * 2 + 3);
 		assert_eq!(all[0], line(0));
 		assert_eq!(all[all.len() - 1], line(8));
+	}
+
+	#[test]
+	fn prompt_counts_track_cold_edits_restores_and_page_size() {
+		#[allow(
+			dead_code,
+			clippy::box_collection,
+			reason = "mirrors Page without PromptCount to check padding"
+		)]
+		struct WithoutPrompts {
+			packed:        Option<Packed>,
+			lines:         OnceCell<Box<Vec<Line>>>,
+			landmarks:     PageLandmarks,
+			links_cleared: bool,
+		}
+		assert_eq!(
+			size_of::<Page>(),
+			size_of::<WithoutPrompts>(),
+			"PromptCount must fit in Page's existing padding"
+		);
+		let total = PAGE * (OPEN_PAGES + 4) + HOT;
+		let mut sb = Scrollback::new();
+		for n in 0..total {
+			let mut l = line(n);
+			if n == 5 || n == 11 || n == PAGE / 2 || n == PAGE * 2 + 3 || n == total - 1 {
+				l.prompt = Prompt::Start;
+			}
+			sb.push_back(l);
+		}
+		// Trim past the first prompt on page 0 so page 0 has skip > 0 and
+		// still retains prompts at lines 11 and PAGE / 2.
+		for _ in 0..10 {
+			sb.drop_front();
+		}
+		let packed = |s: &Scrollback| s.pages.iter().all(|p| p.lines.get().is_none());
+		assert!(packed(&sb));
+		let before = unpack_count();
+		assert_eq!(sb.prompt_starts(), 4);
+		assert_eq!(unpack_count() - before, 1, "first count unpacks only the trimmed front page");
+		assert!(packed(&sb));
+		// Repeated count at the same skip hits the front-page cache with zero
+		// decodes.
+		let before = unpack_count();
+		assert_eq!(sb.prompt_starts(), 4);
+		assert_eq!(unpack_count() - before, 0, "repeat count must hit the front-page cache");
+		assert!(packed(&sb));
+
+		// Advancing skip invalidates the cached front count; dropping past line
+		// 11 reduces the retained count by one, then caches the new offset.
+		sb.drop_front();
+		sb.drop_front();
+		let before = unpack_count();
+		assert_eq!(sb.prompt_starts(), 3);
+		assert_eq!(unpack_count() - before, 1, "new skip unpacks the trimmed front page once");
+		let before = unpack_count();
+		assert_eq!(sb.prompt_starts(), 3);
+		assert_eq!(unpack_count() - before, 0, "repeat count at updated skip hits cache");
+		assert!(packed(&sb));
+
+		// Restored snapshots — both with and without landmarks — learn every
+		// page's count and the trimmed front count once without populating
+		// `page.lines`.
+		let saved = sb.save();
+		let mut legacy = saved.clone();
+		legacy.landmarks.clear();
+		for history in [saved, legacy] {
+			let restored = Scrollback::restore(history).expect("restores");
+			assert!(packed(&restored));
+			let before = unpack_count();
+			assert_eq!(restored.prompt_starts(), 3);
+			assert_eq!(unpack_count() - before, restored.pages.len());
+			assert!(packed(&restored));
+			// Second call hits both per-page counts and the front-page cache.
+			let before = unpack_count();
+			assert_eq!(restored.prompt_starts(), 3);
+			assert_eq!(unpack_count() - before, 0, "second restored count must decode nothing");
+			assert!(packed(&restored));
+		}
+
+		// Cold in-place edits via `for_each_mut` mutate page 0 and must
+		// invalidate the cached trimmed front count.
+		let mut added = 0;
+		sb.for_each_mut(|l| {
+			if l.prompt != Prompt::Start && added < 2 {
+				l.prompt = Prompt::Start;
+				added += 1;
+				return true;
+			}
+			false
+		});
+		assert!(packed(&sb));
+		let before = unpack_count();
+		assert_eq!(sb.prompt_starts(), 5);
+		assert_eq!(unpack_count() - before, 1, "cold edit on page 0 invalidates front cache");
+		let before = unpack_count();
+		assert_eq!(sb.prompt_starts(), 5);
+		assert_eq!(unpack_count() - before, 0);
+
+		// Open-page edit on the trimmed front page via `get_mut` is visible
+		// immediately and survives sealing back to cold without returning a stale
+		// cache.
+		let front_non_prompt = (0..(PAGE - sb.skip))
+			.find(|&i| sb.get(i).is_some_and(|l| l.prompt != Prompt::Start))
+			.expect("non-prompt on page 0");
+		sb.get_mut(front_non_prompt).expect("front").prompt = Prompt::Start;
+		let before = unpack_count();
+		assert_eq!(sb.prompt_starts(), 6);
+		assert_eq!(unpack_count() - before, 0, "open page 0 counts directly without unpack");
+		for p in 1..sb.pages.len() {
+			assert!(sb.get(p * PAGE - sb.skip).is_some());
+		}
+		sb.trim_open();
+		assert!(sb.pages[0].lines.get().is_none(), "edited front page sealed");
+		let before = unpack_count();
+		assert_eq!(sb.prompt_starts(), 6);
+		assert_eq!(unpack_count() - before, 1, "sealed front page re-populates cache once");
+		let before = unpack_count();
+		assert_eq!(sb.prompt_starts(), 6);
+		assert_eq!(unpack_count() - before, 0);
+
+		// Open-page edit on a later cold page is visible immediately and survives
+		// sealing back to cold with zero decodes once sealed.
+		let cold_idx = PAGE * 3;
+		assert_ne!(sb.get(cold_idx).expect("cold").prompt, Prompt::Start);
+		sb.get_mut(cold_idx).expect("cold").prompt = Prompt::Start;
+		assert_eq!(sb.prompt_starts(), 7);
+		let edited_page = (cold_idx + sb.skip) / PAGE;
+		for p in 0..sb.pages.len() {
+			if p != edited_page {
+				assert!(sb.get(p * PAGE).is_some());
+			}
+		}
+		sb.trim_open();
+		assert!(sb.pages[edited_page].lines.get().is_none(), "edited page sealed");
+		let before = unpack_count();
+		assert_eq!(sb.prompt_starts(), 7);
+		assert_eq!(unpack_count() - before, 0, "later sealed page needs no unpack");
+
+		// Emptying the sole trimmed page via `pop_back` must not leave a stale
+		// front cache behind for a new page at the same `(base, skip)`.
+		let mut single = Scrollback::new();
+		for n in 0..(HOT + PAGE) {
+			let mut l = line(n);
+			if n == 20 {
+				l.prompt = Prompt::Start;
+			}
+			single.push_back(l);
+		}
+		assert_eq!(single.pages.len(), 1);
+		for _ in 0..5 {
+			single.drop_front();
+		}
+		assert_eq!(single.prompt_starts(), 1);
+		while single.pop_back().is_some() {}
+		for n in 0..(HOT + PAGE) {
+			let mut l = line(n);
+			if n == 20 || n == 40 {
+				l.prompt = Prompt::Start;
+			}
+			single.push_back(l);
+		}
+		for _ in 0..5 {
+			single.drop_front();
+		}
+		let before = unpack_count();
+		assert_eq!(single.prompt_starts(), 2);
+		assert_eq!(unpack_count() - before, 1);
+		let before = unpack_count();
+		assert_eq!(single.prompt_starts(), 2);
+		assert_eq!(unpack_count() - before, 0);
+
+		// Dropping across a full page boundary invalidates the previous page 0's
+		// cache even if the new front page lands at the same `skip`.
+		let mut two = Scrollback::new();
+		for n in 0..(HOT + 2 * PAGE) {
+			let mut l = line(n);
+			if n == 20 || n == PAGE + 20 || n == PAGE + 40 {
+				l.prompt = Prompt::Start;
+			}
+			two.push_back(l);
+		}
+		for _ in 0..5 {
+			two.drop_front();
+		}
+		assert_eq!(two.prompt_starts(), 3);
+		for _ in 0..PAGE {
+			two.drop_front();
+		}
+		assert_eq!(two.skip, 5);
+		let before = unpack_count();
+		assert_eq!(two.prompt_starts(), 2);
+		assert_eq!(unpack_count() - before, 1);
+		let before = unpack_count();
+		assert_eq!(two.prompt_starts(), 2);
+		assert_eq!(unpack_count() - before, 0);
 	}
 }

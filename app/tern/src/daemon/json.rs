@@ -28,7 +28,8 @@
 //!
 //! Members and message kinds a side does not know are skipped; a frame
 //! that is no such object ends the connection. A JSON script is a
-//! [`ClientKind::Cli`] client of the first window's key.
+//! [`ClientKind::Cli`]. Its browser ops use the window of the op's owner or
+//! of the pane that launched the script, when known.
 //!
 //! A connection's first frame picks its protocol ([`opens`]): a JSON object
 //! starts with `{`, which no protobuf `Request` does (0x7B would be field 15

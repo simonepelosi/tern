@@ -7,8 +7,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Body, Pane, Session, file::Where};
-use crate::github::{Page, Target};
+use super::{Body, Pane, Session, file::Where, hosts::HostId};
+use crate::{
+	daemon::client::GitHubFound,
+	github::{Page, Target},
+};
 
 /// How many pages Back remembers.
 const HISTORY: usize = 64;
@@ -163,6 +166,21 @@ impl Session {
 		self.push_pane(Pane::github_block(id, cwd, GitHubBlock::new(target)));
 		self.put(focus, id, how);
 		id
+	}
+
+	/// Asks host `at`, where pane `id`'s directory is, for the github.com
+	/// repository of the checkout there
+	/// ([`crate::daemon::client::GitLink::github`]); `done` hears it, or why
+	/// the host cannot say, on any thread.
+	pub fn find_github(&self, at: HostId, id: u64, done: GitHubFound) {
+		let host = self.host(at);
+		match (host.and_then(|h| h.git.as_ref()), self.pane(id)) {
+			(Some(git), Some(pane)) => git.github(&pane.dir.path, done),
+			_ => done(Err(stencil_i18n::tr!(
+				"cli.session_hosts.is_not_connected",
+				name = host.map_or("", |h| h.name.as_str()),
+			))),
+		}
 	}
 
 	/// Shows `target` in GitHub block `id`; false when it is none or shows

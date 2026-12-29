@@ -581,6 +581,47 @@ mod tests {
 		assert!(app.ui.attr(node, "hidden").is_none(), "and never hides it");
 	}
 
+	/// Regression: a `sidebar.panel` mount stayed in `#sidebar`, which the
+	/// phone shell hides, so no phone ever showed it.
+	#[test]
+	fn a_sidebar_mount_moves_to_the_drawer_while_the_phone_shell_shows() {
+		use crate::view::phone;
+
+		let (mut app, _dir) = window(
+			r#"local tern = require("tern")
+			tern.ui.mount("panel", { slot = "sidebar.panel", model = { label = "One" } })
+			tern.bind("cmd+1", function()
+				tern.ui.mount("late", { slot = "sidebar.panel", model = { label = "Late" } })
+			end)"#,
+		);
+		let within = |app: &Tern, node, host: &str| app.ui.closest(node, host).is_some();
+		let node = panel(&app).expect("mounted");
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		phone::Script::Phone(None).run(&mut app).expect("phone");
+		assert!(phone::on(&app));
+		phone::open(&mut app);
+		frame(&mut app);
+		assert_eq!(panel(&app), Some(node), "the live mount moves, never remounts");
+		assert!(within(&app, node, "#tn-drawer"));
+		let shown = app.ui.rect_now(node).raw();
+		assert!(shown.w > 0.0 && shown.h > 0.0, "it has room in the drawer: {shown:?}");
+
+		assert!(run_action(&mut app, "plugin.side.bind.0"));
+		let late = mounted(&app, "late").expect("mounted");
+		assert!(within(&app, late, "#tn-drawer"), "a mount opened on the phone joins it");
+
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+		assert!(!phone::on(&app));
+		assert!(within(&app, node, "#sidebar"));
+		assert!(
+			app.ui
+				.children(app.regions.sidebar)
+				.ends_with(&[node, late]),
+			"both return, in the order they mounted"
+		);
+	}
+
 	#[test]
 	fn an_update_patches_the_mount_and_unmount_or_reload_retires_it() {
 		let (mut app, _dir) = window(

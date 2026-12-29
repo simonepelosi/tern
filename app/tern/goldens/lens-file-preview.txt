@@ -1,0 +1,10 @@
+# Hover a terminal lens's file link to an extensionless script.
+ready
+plugins load "app/tern/goldens/fixtures/lens-file-preview"
+feed "goldens/fixtures/lens-file-preview/feed.txt"
+plugins expect "deploy"
+expect-node .sf-file
+hover .sf-file
+wait 400
+expect-node ".sf-peek-code .tk-keyword"
+shot lens-file-preview

@@ -687,21 +687,21 @@ fn a_minimized_window_keeps_its_last_place_and_a_saved_one_opens_once() {
 	let mut s = new();
 	assert!(!s.set_window_place(
 		DSize::new(0.0, 0.0),
-		Some(DVec2::new(-32000.0, -32000.0)),
+		Some(WindowAnchor::ScreenPoints((-32000, -32000))),
 		Some(false)
 	));
 	assert!(!s.set_window_place(DSize::new(1280.0, 100.0), None, None));
 	assert_eq!(kept(&s), (None, None));
 	assert!(s.set_window_place(
 		DSize::new(1280.0, 800.0),
-		Some(DVec2::new(1920.4, -120.6)),
+		Some(WindowAnchor::ScreenPoints((1920, -121))),
 		Some(false)
 	));
 	assert_eq!(kept(&s), (Some((1280, 800)), Some((1920, -121))));
 	// Minimized as it quits: where it was before stays.
 	assert!(!s.set_window_place(
 		DSize::new(0.0, 0.0),
-		Some(DVec2::new(-32000.0, -32000.0)),
+		Some(WindowAnchor::ScreenPoints((-32000, -32000))),
 		Some(false)
 	));
 	// A size change alone keeps the corner last read.
@@ -720,16 +720,16 @@ fn a_minimized_window_keeps_its_last_place_and_a_saved_one_opens_once() {
 	// opened by default) does not replace it.
 	let mut s = new();
 	s.attached.geometry.open_size = Some((900, 600));
-	s.attached.geometry.open_at = Some((2000, 40));
+	s.attached.geometry.open_at = Some(WindowAnchor::ScreenPoints((2000, 40)));
 	assert!(!s.set_window_place(
 		DSize::new(1280.0, 800.0),
-		Some(DVec2::new(320.0, 120.0)),
+		Some(WindowAnchor::ScreenPoints((320, 120))),
 		Some(false)
 	));
 	assert_eq!(kept(&s), (Some((900, 600)), Some((2000, 40))));
 	let saved = Place {
 		size:   Some(DSize::new(900.0, 600.0)),
-		at:     Some(DVec2::new(2000.0, 40.0)),
+		at:     Some(WindowAnchor::ScreenPoints((2000, 40))),
 		zoomed: false,
 	};
 	assert_eq!(s.take_open_place(), saved);
@@ -741,30 +741,27 @@ fn a_minimized_window_keeps_its_last_place_and_a_saved_one_opens_once() {
 fn a_compositor_placed_window_keeps_its_restore_size_without_a_screen_origin() {
 	let mut s = Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
 	let size = DSize::new(1100.0, 700.0);
-	assert!(s.set_window_place(size, Some(DVec2::new(0.0, 0.0)), Some(false)));
+	assert!(s.set_window_place(size, Some(WindowAnchor::ScreenPoints((0, 0))), Some(false)));
 	assert!(s.set_window_place(size, None, Some(true)));
 	let saved = s.structure(LOCAL);
 	assert_eq!(saved.window_at, None);
 	s.attached
 		.geometry
-		.opens_at(saved.window, saved.window_at, saved.window_zoomed);
+		.opens_at(saved.window, saved.window_anchor(), saved.window_zoomed);
 	assert_eq!(s.take_open_place(), Place { size: Some(size), at: None, zoomed: true });
 }
 
 #[test]
 fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	let new = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+	let anchor = Some(WindowAnchor::ScreenPoints((200, 80)));
 	let saved = |s: &Session| {
 		let json = serde_json::to_string(&s.structure(LOCAL)).expect("structure serializes");
 		let back: Structure = serde_json::from_str(&json).expect("structure parses");
 		(json, back)
 	};
 	let mut s = new();
-	assert!(s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(false)
-	));
+	assert!(s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(false)));
 	// A structure that never kept the flag (an older build's) opens the
 	// window as it was: not maximized.
 	let (json, back) = saved(&s);
@@ -772,16 +769,8 @@ fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	assert!(!back.window_zoomed);
 
 	// Quit maximized: the place it restores to and the flag.
-	assert!(s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(true)
-	));
-	assert!(!s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(true)
-	));
+	assert!(s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(true)));
+	assert!(!s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(true)));
 	// The size each turn reads leaves the flag alone.
 	assert!(!s.set_window_place(DSize::new(1100.0, 700.0), None, None));
 	let (_, back) = saved(&s);
@@ -793,25 +782,66 @@ fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	// The next launch: the window opens there, maximized, once.
 	let mut s = new();
 	s.attached.geometry.open_size = back.window;
-	s.attached.geometry.open_at = back.window_at;
+	s.attached.geometry.open_at = back.window_anchor();
 	s.attached.geometry.open_zoomed = back.window_zoomed;
 	assert!(saved(&s).1.window_zoomed, "kept until the view applies it");
-	assert!(!s.set_window_place(DSize::new(1280.0, 800.0), Some(DVec2::new(0.0, 0.0)), Some(false)));
-	let place = Place {
-		size:   Some(DSize::new(1100.0, 700.0)),
-		at:     Some(DVec2::new(200.0, 80.0)),
-		zoomed: true,
-	};
+	assert!(!s.set_window_place(
+		DSize::new(1280.0, 800.0),
+		Some(WindowAnchor::ScreenPoints((0, 0))),
+		Some(false)
+	));
+	let place = Place { size: Some(DSize::new(1100.0, 700.0)), at: anchor, zoomed: true };
 	assert_eq!(s.take_open_place(), place);
 	assert_eq!(s.take_open_place(), Place::default(), "once");
 	assert!(saved(&s).1.window_zoomed);
 	// Restored before it quits: the flag goes.
-	assert!(s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(false)
-	));
+	assert!(s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(false)));
 	assert!(!saved(&s).1.window_zoomed);
+}
+
+#[cfg(desktop)]
+#[test]
+fn a_windows_frame_survives_the_daemon_welcome_without_losing_its_pixel_space() {
+	use crate::daemon::{
+		client::{self, Welcome},
+		identity::Identity,
+		wire::VERSION,
+	};
+
+	let window = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+	let mut previous = window();
+	let size = DSize::new(1189.0, 760.0);
+	let frame = WindowAnchor::WindowsPixels([1952, -18, 1808, 1152]);
+	assert!(previous.set_window_place(size, Some(frame), Some(true)));
+	let restore = |layout| {
+		let mut next = window();
+		next.attach(client::recording(VERSION, None).0, Welcome {
+			ids:      1 << 20,
+			layout:   Some(layout),
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		});
+		next.take_open_place()
+	};
+	let mut json = serde_json::to_value(previous.structure(LOCAL)).expect("structure serializes");
+	assert_eq!(restore(json.to_string()), Place {
+		size:   Some(size),
+		at:     Some(frame),
+		zoomed: true,
+	});
+	let legacy = json.as_object_mut().expect("structure is an object");
+	legacy.remove("window_frame_px");
+	legacy.remove("window_zoomed");
+	legacy.insert("window_at".to_owned(), serde_json::json!([1301, 12]));
+	assert_eq!(restore(json.to_string()), Place {
+		size:   Some(size),
+		at:     Some(WindowAnchor::ScreenPoints((1301, 12))),
+		zoomed: false,
+	});
 }
 
 /// A window keeps its chrome across launches; older saves use settings
@@ -868,11 +898,16 @@ fn a_window_reopens_with_its_own_chrome() {
 	};
 	let mut s = window(settings.clone());
 	s.set_window_chrome(own.clone());
+	s.new_tab();
+	s.set_files_width(416);
 	let mut saved = s.structure(LOCAL);
 
 	let mut restored = relaunched(&saved, settings.clone());
 	assert_eq!(restored.window_chrome(), &own);
 	assert_eq!(restored.files.tab, FilesTab::Refs);
+	assert_eq!(restored.files_width(), 416);
+	restored.select_tab(0);
+	assert_eq!(restored.files_width(), own.files.width, "unresized tab uses the saved window width");
 	assert!(restored.take_files_landing(), "restores the Files pane without a slide");
 	assert!(!restored.take_files_landing(), "the landing is consumed once");
 

@@ -7,7 +7,6 @@ use std::{
 	sync::Arc,
 };
 
-use cssparser::{Delimiter, ParseError as CssError, Parser, Token};
 use smallvec::SmallVec;
 use stencil_color::Rgba;
 
@@ -16,6 +15,7 @@ use crate::{
 	diagnostic::{Cause, ResultAt, Text, reject, unexpected},
 	keywords::Keyword as K,
 	parse::parse_comma_small,
+	parser::{Delimiter, ParseError as CssError, Parser, Token},
 	registry::Syntax,
 	timing::TimingFunction,
 	values::{
@@ -164,14 +164,12 @@ macro_rules! properties {
 			/// Every shorthand.
 			pub const SHORTHANDS: &'static [Self] = &[$(Self::$sv,)*];
 
-			/// Exact standard-name lookup (lowercase input) among the built-ins.
-			pub(crate) fn lookup(lower: &str) -> Option<Self> {
-				Some(match lower {
-					$($lname => Self::$lv,)*
-					$($sname => Self::$sv,)*
-					_ => return None,
-				})
-			}
+			/// Every built-in property name (longhands, then shorthands) for the
+			/// compile-time lookup table.
+			const BUILTIN_NAMES: &'static [(&'static str, Self)] = &[
+				$(($lname, Self::$lv),)*
+				$(($sname, Self::$sv),)*
+			];
 		}
 	};
 }
@@ -871,22 +869,92 @@ pub const ALIASES: &[(&str, Property)] = &[
 pub const IGNORED_PROPERTIES: &[&str] =
 	&["-moz-osx-font-smoothing", "-webkit-tap-highlight-color", "-webkit-box-orient"];
 
+const PROP_TABLE_SIZE: usize = 1024;
+const PROP_TABLE_MASK: usize = PROP_TABLE_SIZE - 1;
+const PROP_EMPTY: u16 = u16::MAX;
+const PROP_BUILTIN_COUNT: usize = Property::BUILTIN_NAMES.len();
+
+/// Case-folding 10-bit hash for CSS property names (all ASCII lowercase + `-`).
+#[inline]
+const fn prop_hash(bytes: &[u8]) -> usize {
+	let mut h: u32 = 0x811c_9dc5 ^ (bytes.len() as u32);
+	let mut i = 0;
+	while i < bytes.len() {
+		h = (h ^ ((bytes[i] | 0x20) as u32)).wrapping_mul(0x0100_0193);
+		i += 1;
+	}
+	((h ^ (h >> 16)) as usize) & PROP_TABLE_MASK
+}
+
+/// Compile-time open-addressed index over [`Property::BUILTIN_NAMES`] followed
+/// by [`ALIASES`].
+const PROP_INDEX: [u16; PROP_TABLE_SIZE] = const {
+	let mut table = [PROP_EMPTY; PROP_TABLE_SIZE];
+	let mut i = 0;
+	while i < PROP_BUILTIN_COUNT {
+		let mut slot = prop_hash(Property::BUILTIN_NAMES[i].0.as_bytes());
+		while table[slot] != PROP_EMPTY {
+			slot = (slot + 1) & PROP_TABLE_MASK;
+		}
+		table[slot] = i as u16;
+		i += 1;
+	}
+	let mut j = 0;
+	while j < ALIASES.len() {
+		let mut slot = prop_hash(ALIASES[j].0.as_bytes());
+		while table[slot] != PROP_EMPTY {
+			slot = (slot + 1) & PROP_TABLE_MASK;
+		}
+		table[slot] = (PROP_BUILTIN_COUNT + j) as u16;
+		j += 1;
+	}
+	table
+};
+
 impl Property {
 	/// Looks up a property by name (ASCII case-insensitive), including vendor
 	/// aliases and the longhands registered so far
 	/// ([`crate::register_property`]).
+	/// Case-insensitive O(1) lookup among built-in longhands, shorthands, and
+	/// aliases.
+	#[inline]
+	pub(crate) fn lookup_builtin(name: &str) -> Option<Self> {
+		let bytes = name.as_bytes();
+		if bytes.is_empty() || bytes.len() > 40 {
+			return None;
+		}
+		let mut slot = prop_hash(bytes);
+		loop {
+			let idx = PROP_INDEX[slot];
+			if idx == PROP_EMPTY {
+				return None;
+			}
+			let idx = usize::from(idx);
+			let (entry_name, prop) = if idx < PROP_BUILTIN_COUNT {
+				Property::BUILTIN_NAMES[idx]
+			} else {
+				ALIASES[idx - PROP_BUILTIN_COUNT]
+			};
+			if entry_name.eq_ignore_ascii_case(name) {
+				return Some(prop);
+			}
+			slot = (slot + 1) & PROP_TABLE_MASK;
+		}
+	}
+
+	/// Looks up a property by name (ASCII case-insensitive), including vendor
+	/// aliases and the longhands registered so far
+	/// ([`crate::register_property`]).
 	#[must_use]
+	#[inline]
 	pub fn from_name(name: &str) -> Option<Self> {
-		let mut buf = [0u8; 64];
-		if let Some(lower) = crate::ascii_lower(name, &mut buf) {
-			if let Some(p) = Self::lookup(lower) {
-				return Some(p);
-			}
-			if let Some((_, p)) = ALIASES.iter().find(|(n, _)| *n == lower) {
-				return Some(*p);
-			}
+		if let Some(prop) = Self::lookup_builtin(name) {
+			return Some(prop);
 		}
 		let registered = &Self::all_longhands()[BUILTIN_LONGHAND_COUNT..];
+		if registered.is_empty() {
+			return None;
+		}
 		registered
 			.iter()
 			.copied()
@@ -1161,7 +1229,7 @@ fn parse_comma_shared<'i, T>(
 	mut parse: impl FnMut(&mut Parser<'i>) -> ResultAt<'i, T>,
 ) -> ResultAt<'i, CssShared<T>> {
 	input.skip_whitespace();
-	let first = input.parse_until_before(Delimiter::Comma, &mut parse)?;
+	let first = input.parse_until_before(Delimiter::COMMA, &mut parse)?;
 	if input.next().is_err() {
 		return Ok(CssShared::from(Arc::from([first])));
 	}
@@ -1169,7 +1237,7 @@ fn parse_comma_shared<'i, T>(
 	items.push(first);
 	loop {
 		input.skip_whitespace();
-		items.push(input.parse_until_before(Delimiter::Comma, &mut parse)?);
+		items.push(input.parse_until_before(Delimiter::COMMA, &mut parse)?);
 		match input.next() {
 			Err(_) => return Ok(shared_from_small(items)),
 			Ok(&Token::Comma) => {},
@@ -2533,7 +2601,9 @@ impl Property {
 /// Parses a longhand value including CSS-wide keywords, requiring full
 /// consumption.
 pub fn longhand_value<'i>(property: Property, input: &mut Parser<'i>) -> ResultAt<'i, Value> {
-	if let Ok(w) = input.try_parse(|i| i.parse_entirely(css_wide)) {
+	if input.starts_with_css_wide_hint()
+		&& let Ok(w) = input.try_parse(|i| i.parse_entirely(css_wide))
+	{
 		return Ok(Value::Wide(w));
 	}
 	input.parse_entirely(|i| longhand(property, i))
@@ -3788,7 +3858,9 @@ pub fn shorthand_value_into<'i>(
 	input: &mut Parser<'i>,
 	mut emit: impl FnMut(Property, Value),
 ) -> ResultAt<'i, ()> {
-	if let Ok(w) = input.try_parse(|i| i.parse_entirely(css_wide)) {
+	if input.starts_with_css_wide_hint()
+		&& let Ok(w) = input.try_parse(|i| i.parse_entirely(css_wide))
+	{
 		for &p in shorthand.longhands() {
 			emit(p, Value::Wide(w));
 		}

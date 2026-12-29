@@ -1,7 +1,7 @@
 //! Syntax highlighting for code views.
 //!
-//! Syntect loads bat's curated grammars from `two-face`. Native adds the
-//! grammar overrides in `syntaxes/` and user grammars ([`user_syntaxes`]:
+//! `stencil-syntax` provides bat's grammars and native overrides. Native
+//! also adds user grammars ([`user_syntaxes`]:
 //! plugins' and the user's syntax folder) and runs Oniguruma on worker
 //! threads. The browser uses bat's fancy-regex pack and highlights in
 //! bounded animation-frame slices.

@@ -44,6 +44,9 @@ impl Screen {
 	/// one logical line per line of output, each ending in a newline.
 	#[must_use]
 	pub fn capture(&self, format: CaptureFormat, what: Capture) -> String {
+		if format == CaptureFormat::Text && self.tsp.surfaces.is_empty() {
+			return self.capture_plain(what.scrollback);
+		}
 		let raw = format == CaptureFormat::Ansi;
 		if what.surfaces
 			&& !raw
@@ -69,6 +72,19 @@ impl Screen {
 			CaptureFormat::Html => self.capture_html(&lines),
 			CaptureFormat::Ansi => capture_ansi(&lines),
 		}
+	}
+
+	/// The active screen's rows as plain text, read a page of the history at a
+	/// time: references to its cells would keep every page unpacked.
+	fn capture_plain(&self, scrollback: bool) -> String {
+		let mut lines = LogicalLines::<PlainLines>::default();
+		if scrollback && !self.alt_screen() {
+			self.scroll.history.visit(|line| lines.row(line));
+		}
+		for line in self.grid.iter().take(self.rows) {
+			lines.row(line);
+		}
+		lines.finish().out
 	}
 
 	/// The first range row a capture covers.
@@ -103,9 +119,7 @@ impl Screen {
 		raw: bool,
 		surfaces: bool,
 	) -> Vec<Captured<'a>> {
-		let mut lines: Vec<Captured<'a>> = Vec::new();
-		let mut current: Vec<(&Line, usize)> = Vec::new();
-		let mut open = false;
+		let mut lines = LogicalLines::<CellLines<'a>>::default();
 		let mut skip = 0usize;
 		for row in first..self.rows as i64 {
 			let Some(line) = self.line_at_range(row) else {
@@ -118,65 +132,32 @@ impl Screen {
 				}
 				skip = 0;
 			}
-			let block = line
-				.surface
-				.and_then(|key| self.tsp.surfaces.get(key))
-				.filter(|s| s.mode() == SurfaceMode::Block);
-			if let Some(block) = block {
-				if open {
-					lines.push(Captured::Cells(std::mem::take(&mut current)));
-					open = false;
-				}
+			let surface = line.surface.and_then(|key| self.tsp.surfaces.get(key));
+			if let Some(block) = surface.filter(|s| s.mode() == SurfaceMode::Block) {
 				if raw {
-					lines.push(Captured::Raw(block.block_raw().unwrap_or_default()));
+					lines.insert([Captured::Raw(block.block_raw().unwrap_or_default())]);
 				} else if let Some((_, screen)) = blocks.iter().find(|(key, _)| *key == block.key()) {
-					lines.extend(screen.capture_lines(screen.capture_first(true), &[], false, false));
+					lines.insert(screen.capture_lines(screen.capture_first(true), &[], false, false));
+				} else {
+					lines.close();
 				}
 				skip = block.covered_rows().saturating_sub(1);
 				continue;
 			}
 			if surfaces
 				&& !raw
-				&& let Some(surface) = line.surface.and_then(|key| self.tsp.surfaces.get(key))
+				&& let Some(surface) = surface
 			{
-				if open {
-					lines.push(Captured::Cells(std::mem::take(&mut current)));
-					open = false;
-				}
 				let mut text = surface.doc.text();
 				if text.ends_with('\n') {
 					text.pop();
 				}
-				if !text.is_empty() {
-					lines.push(Captured::Text(text));
-				}
+				lines.insert((!text.is_empty()).then_some(Captured::Text(text)));
 				continue;
 			}
-			// A row anchoring a surface holds no text.
-			if line.surface.is_none() {
-				current.extend((0..line.cells().len()).map(|col| (line, col)));
-			}
-			open = line.wrapped;
-			if !open {
-				lines.push(Captured::Cells(std::mem::take(&mut current)));
-			}
+			lines.row(line);
 		}
-		if open {
-			lines.push(Captured::Cells(current));
-		}
-		for line in &mut lines {
-			if let Captured::Cells(cells) = line {
-				while cells
-					.pop_if(|&mut (line, col)| plain_blank(line, col))
-					.is_some()
-				{}
-			}
-		}
-		while lines
-			.pop_if(|line| matches!(line, Captured::Cells(cells) if cells.is_empty()))
-			.is_some()
-		{}
-		lines
+		lines.finish().out
 	}
 
 	/// `lines` as a `<pre>` in the screen's default colors, a `<span>`
@@ -282,6 +263,144 @@ enum Captured<'a> {
 	Raw(&'a str),
 	/// A surface document's main-region text.
 	Text(String),
+}
+
+/// Joins wrapped rows and defers empty lines until something follows them.
+#[derive(Default)]
+struct LogicalLines<L> {
+	store: L,
+	open:  bool,
+	/// Cells accumulated so far, including padding between wrapped rows.
+	width: usize,
+	/// Cell count through the last cell that survives `plain_blank`.
+	end:   usize,
+	empty: usize,
+}
+
+/// Plain text copies each row before its page goes away. Other captures
+/// keep references to the cells until rendering.
+trait StoreLines<'a> {
+	fn row(&mut self, line: &'a Line, len: usize);
+	/// Keep the first `end` cells of the joined line, or discard it at zero.
+	fn finish_line(&mut self, end: usize);
+	fn push_empty(&mut self);
+}
+
+impl<'a, L: StoreLines<'a>> LogicalLines<L> {
+	fn row(&mut self, line: &'a Line) {
+		// A row anchoring a surface holds no text.
+		if line.surface.is_none() {
+			let mut end = line.content_len();
+			while end > 0 && plain_blank(line, end - 1) {
+				end -= 1;
+			}
+			if end > 0 {
+				self.end = self.width + end;
+			}
+			let len = if line.wrapped {
+				line.cells().len()
+			} else {
+				end
+			};
+			self.store.row(line, len);
+			self.width += len;
+		}
+		self.open = true;
+		if !line.wrapped {
+			self.close();
+		}
+	}
+
+	fn close(&mut self) {
+		if !self.open {
+			return;
+		}
+		if self.end == 0 {
+			self.empty += 1;
+		} else {
+			self.flush_empty();
+		}
+		self.store.finish_line(self.end);
+		self.open = false;
+		self.width = 0;
+		self.end = 0;
+	}
+
+	fn flush_empty(&mut self) {
+		for _ in 0..std::mem::take(&mut self.empty) {
+			self.store.push_empty();
+		}
+	}
+
+	fn finish(mut self) -> L {
+		self.close();
+		self.store
+	}
+}
+
+impl<'a> LogicalLines<CellLines<'a>> {
+	/// Even an empty surface ends a wrap, but only output commits blank lines.
+	fn insert(&mut self, lines: impl IntoIterator<Item = Captured<'a>>) {
+		self.close();
+		for line in lines {
+			self.flush_empty();
+			self.store.out.push(line);
+		}
+	}
+}
+
+/// Logical lines as plain text, trailing whitespace trimmed.
+#[derive(Default)]
+struct PlainLines {
+	out:  String,
+	text: String,
+}
+
+impl<'a> StoreLines<'a> for PlainLines {
+	fn row(&mut self, line: &'a Line, len: usize) {
+		for col in 0..len {
+			line.push_text(col, &mut self.text);
+		}
+	}
+
+	fn finish_line(&mut self, end: usize) {
+		// A styled space keeps the line even when trim_end removes its text.
+		if end > 0 {
+			self.out.push_str(self.text.trim_end());
+			self.out.push('\n');
+		}
+		self.text.clear();
+	}
+
+	fn push_empty(&mut self) {
+		self.out.push('\n');
+	}
+}
+
+/// Logical lines as their cells, trailing blanks trimmed.
+#[derive(Default)]
+struct CellLines<'a> {
+	out:     Vec<Captured<'a>>,
+	current: Vec<(&'a Line, usize)>,
+}
+
+impl<'a> StoreLines<'a> for CellLines<'a> {
+	fn row(&mut self, line: &'a Line, len: usize) {
+		self.current.extend((0..len).map(|col| (line, col)));
+	}
+
+	fn finish_line(&mut self, end: usize) {
+		self.current.truncate(end);
+		if end > 0 {
+			self
+				.out
+				.push(Captured::Cells(std::mem::take(&mut self.current)));
+		}
+	}
+
+	fn push_empty(&mut self) {
+		self.out.push(Captured::Cells(Vec::new()));
+	}
 }
 
 /// Whether cell `col` of `line` shows nothing: a blank or a space in the

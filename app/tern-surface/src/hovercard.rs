@@ -64,9 +64,9 @@
 //! [`InputState::tooltip_warm`]: stencil_ui::input::InputState::tooltip_warm
 //! [`InputState::dismissals`]: stencil_ui::input::InputState::dismissals
 
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, path::Path, rc::Rc};
 
-use stencil_filetype::FileType;
+use stencil_filetype::{FileType, SHEBANG_HEAD_BYTES};
 use stencil_hash::HashMap;
 use stencil_highlight::Grammar;
 use stencil_i18n::tr;
@@ -369,8 +369,8 @@ fn file_card(ui: &mut Document, card: NodeId, path: &str, line: Option<u32>) -> 
 
 /// Fills file card area `code` with the lines of `text` around `line`
 /// ([`crate::files::excerpt`]), numbered, the linked one marked `.on` and
-/// highlighted for `path`'s language; without any (unreadable, binary,
-/// past its end) the card keeps its head alone.
+/// highlighted using the path or the file's shebang; without any lines
+/// (unreadable, binary, past its end) the card keeps its head alone.
 fn fill_code(ui: &mut Document, code: NodeId, path: &str, line: Option<u32>, text: &str) {
 	let Some((first, lines)) = crate::files::excerpt(text, line) else {
 		ui.remove(code);
@@ -386,8 +386,13 @@ fn fill_code(ui: &mut Document, code: NodeId, path: &str, line: Option<u32>, tex
 		ui.append_text(tx, &text);
 		fill.push((tx, text));
 	}
-	let path = crate::files::readable(path).into_owned();
-	stencil_highlight::fill(ui, Grammar::Path(path), fill);
+	let path = crate::files::readable(path);
+	let head = &text[..text.floor_char_boundary(SHEBANG_HEAD_BYTES)];
+	// An installed grammar may list an extension `FileType` does not know.
+	let grammar = FileType::shebang_language(Path::new(path.as_ref()), head.as_bytes())
+		.filter(|_| stencil_highlight::language(&path).is_none())
+		.map_or_else(|| Grammar::Path(path.into_owned()), |name| Grammar::Name(name.to_owned()));
+	stencil_highlight::fill(ui, grammar, fill);
 }
 
 /// Draws into card `el` commit `c` (see the module docs), its age against

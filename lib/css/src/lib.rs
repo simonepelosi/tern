@@ -29,6 +29,7 @@ mod native;
 mod native_interpolate;
 mod native_value;
 mod parse;
+mod parser;
 /// Shared analytic spring and following solvers.
 pub mod physics;
 mod properties;
@@ -48,7 +49,11 @@ mod urls;
 pub mod values;
 
 /// The CSS tokenizer-parser a [`Syntax::Native`] grammar reads.
-pub use cssparser::Parser;
+pub use parser::{
+	BasicParseError, CowStr, Delimiter, ParseError as SyntaxError, Parser, ParserState,
+	SourceLocation, SourcePosition, Token, parse_important, serialize_identifier, serialize_name,
+	serialize_string, serialize_string_contents,
+};
 // Constructor paths for compiled sheet expressions, including in crates
 // that only depend on the UI facade.
 #[doc(hidden)]
@@ -173,12 +178,12 @@ pub struct ParseError {
 }
 
 impl ParseError {
-	/// Wraps a cssparser error.
+	/// Wraps an internal syntax or grammar error.
 	pub(crate) fn from_css(
 		file: &str,
 		line: u32,
 		column: u32,
-		error: &cssparser::ParseError<diagnostic::Cause<'_>>,
+		error: &parser::ParseError<diagnostic::Cause<'_>>,
 	) -> Self {
 		Self { file: file.to_owned(), line, column, message: error.to_string() }
 	}
@@ -382,9 +387,9 @@ pub enum RuleCondition {
 	/// The nearest matching ancestor (inclusive), excluding limit subtrees.
 	Scope {
 		/// Selector list introducing a scope, empty for an implicit root.
-		roots:  CssList<Selector>,
+		roots:  CssShared<Selector>,
 		/// Selector list excluding subtrees within that scope.
-		limits: CssList<Selector>,
+		limits: CssShared<Selector>,
 	},
 	/// A size query against the nearest eligible ancestor with the given name.
 	Container(ContainerQuery),
@@ -437,7 +442,7 @@ pub struct ContainerQuery {
 	/// The optional case-sensitive container name.
 	pub name:   Option<CssText>,
 	/// Feature comparisons in prelude order, in local CSS pixels.
-	pub bounds: CssList<(SizeAxis, SizeComparison, SizeThreshold)>,
+	pub bounds: CssShared<(SizeAxis, SizeComparison, SizeThreshold)>,
 }
 
 /// A size query reads custom properties on the selected container, not on

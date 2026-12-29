@@ -8,9 +8,8 @@
 
 use std::{fmt, iter, time::Duration};
 
-use cssparser::{CowRcStr, ParseError as CssError, Parser, Token};
 use stencil_color::{
-	Hsl, Rgb8, Rgba, Rgba8, Srgb,
+	Hsl, Rgba, Rgba8, Srgb,
 	css::{self as color, AbsColor, HueMethod, Space},
 };
 use stencil_math::{Mat4, Vec2, Vec3};
@@ -19,6 +18,7 @@ use crate::{
 	CssBox, CssList, CssShared, CssText, Transform,
 	diagnostic::{Cause, ResultAt, Text, reject, unexpected},
 	keywords::Keyword,
+	parser::{CowStr, ParseError as CssError, Parser, Token},
 	properties::Property,
 	timing::{StepPosition, TimingFunction},
 	transform::Op,
@@ -1757,10 +1757,10 @@ pub fn ident_lower<'i>(input: &mut Parser<'i>) -> ResultAt<'i, String> {
 
 /// Parses one of `allowed` keywords.
 pub fn keyword<'i>(input: &mut Parser<'i>, allowed: &[Keyword]) -> ResultAt<'i, Keyword> {
-	let name = input.expect_ident()?;
-	match matching_keyword(name, allowed) {
+	let name = input.expect_ident_cloned()?;
+	match matching_keyword(&name, allowed) {
 		Some(keyword) => Ok(keyword),
-		None => reject!("error.unexpected_keyword", name = Text::Lowercase(name.clone())),
+		None => reject!("error.unexpected_keyword", name = Text::Lowercase(name)),
 	}
 }
 
@@ -1892,12 +1892,12 @@ pub fn math_fn<'i>(name: String, input: &mut Parser<'i>) -> ResultAt<'i, Calc> {
 
 /// Parses the arguments of `calc()` / `min()` / `max()` / `clamp()` from a
 /// function token, preserving the lowercased token name on error.
-pub(crate) fn math_fn_token<'i>(name: CowRcStr<'i>, input: &mut Parser<'i>) -> ResultAt<'i, Calc> {
+pub(crate) fn math_fn_token<'i>(name: CowStr<'i>, input: &mut Parser<'i>) -> ResultAt<'i, Calc> {
 	math_fn_token_with_dpi(name, input, 96.0)
 }
 
 fn math_fn_token_with_dpi<'i>(
-	name: CowRcStr<'i>,
+	name: CowStr<'i>,
 	input: &mut Parser<'i>,
 	dpi: f32,
 ) -> ResultAt<'i, Calc> {
@@ -1926,7 +1926,7 @@ impl CalcContext {
 }
 
 fn calc_function<'i>(
-	name: CowRcStr<'i>,
+	name: CowStr<'i>,
 	input: &mut Parser<'i>,
 	cx: &mut CalcContext,
 ) -> ResultAt<'i, Calc> {
@@ -2060,7 +2060,7 @@ pub fn angle_unit_degrees(unit: &str) -> Option<f32> {
 	})
 }
 
-fn angle_unit(unit: CowRcStr<'_>) -> ResultAt<'_, f32> {
+fn angle_unit(unit: CowStr<'_>) -> ResultAt<'_, f32> {
 	match angle_unit_degrees(&unit) {
 		Some(factor) => Ok(factor),
 		None => reject!("error.unsupported_angle_unit", unit = unit),
@@ -2068,7 +2068,7 @@ fn angle_unit(unit: CowRcStr<'_>) -> ResultAt<'_, f32> {
 }
 
 /// Seconds per unit of a `<time>` dimension.
-fn time_unit(unit: CowRcStr<'_>) -> ResultAt<'_, f32> {
+fn time_unit(unit: CowStr<'_>) -> ResultAt<'_, f32> {
 	if unit.eq_ignore_ascii_case("s") {
 		Ok(1.0)
 	} else if unit.eq_ignore_ascii_case("ms") {
@@ -2084,7 +2084,7 @@ struct Dim {
 	/// The type, for errors (`<time>`).
 	name: &'static str,
 	/// The factor from a unit to the canonical one (seconds, degrees).
-	unit: for<'i> fn(CowRcStr<'i>) -> ResultAt<'i, f32>,
+	unit: for<'i> fn(CowStr<'i>) -> ResultAt<'i, f32>,
 }
 
 /// `<time>`, in seconds.
@@ -2219,7 +2219,7 @@ pub fn color_or_current<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Option<Rgba>
 /// Parses a color keeping its color space and `none` components (needed by
 /// `color-mix()`); `Ok(None)` is `currentColor`.
 fn abs_color_or_current<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Option<AbsColor>> {
-	let token = input.next()?.clone();
+	let token = input.next_owned()?;
 	let srgb = match token {
 		Token::Hash(v) | Token::IDHash(v) => match Rgba8::parse_hex(&v) {
 			Some(c) => c.into(),
@@ -2232,9 +2232,9 @@ fn abs_color_or_current<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Option<AbsCo
 			if name.eq_ignore_ascii_case("transparent") {
 				Rgba::TRANSPARENT
 			} else {
-				match cssparser::color::parse_named_color(&name) {
-					Ok((r, g, b)) => Rgb8::new(r, g, b).into(),
-					Err(()) => return reject!("error.unknown_color", name = name),
+				match color::named(&name) {
+					Some(rgb) => rgb.into(),
+					None => return reject!("error.unknown_color", name = name),
 				}
 			}
 		},
@@ -3429,7 +3429,7 @@ fn scale_factor<'i>(input: &mut Parser<'i>) -> ResultAt<'i, f32> {
 }
 
 /// Parses the arguments of one transform function.
-fn transform_fn<'i>(name: CowRcStr<'i>, input: &mut Parser<'i>) -> ResultAt<'i, Op> {
+fn transform_fn<'i>(name: CowStr<'i>, input: &mut Parser<'i>) -> ResultAt<'i, Op> {
 	let comma = |i: &mut Parser<'_>| i.try_parse(|i| i.expect_comma()).is_ok();
 	let mut buf = [0u8; 64];
 	Ok(match crate::ascii_lower(&name, &mut buf) {
@@ -3596,7 +3596,7 @@ fn length_no_percentage_with_dpi<'i>(
 
 /// Parses the arguments of one filter function.
 fn filter_fn<'i>(
-	name: CowRcStr<'i>,
+	name: CowStr<'i>,
 	input: &mut Parser<'i>,
 	unitless: bool,
 	dpi: f32,

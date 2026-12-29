@@ -3671,6 +3671,39 @@ fn a_git_session_creates_repositories_on_the_daemons_machine_two_at_a_time() {
 }
 
 #[test]
+fn a_git_session_names_the_github_repository_of_a_directorys_checkout() {
+	use super::super::git::{GitReply, GitRequest};
+	use crate::github::Repo;
+
+	let tmp = tempfile::tempdir().expect("tmp");
+	let git = tmp.path().join("repo/.git");
+	let dir = tmp.path().join("repo/src");
+	for path in [&git.join("objects"), &git.join("refs"), &dir] {
+		std::fs::create_dir_all(path).expect("dir");
+	}
+	std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+	let (mut daemon, wakeup, rx) = git_daemon();
+	let mut ask = |id: u64, dir: &Path| {
+		let dir = stencil_files::proto::path_string(dir);
+		send_git_request(&mut daemon, id, &GitRequest::GitHub { dir });
+		git_reply(&mut daemon, &wakeup, &rx, |of, reply| match reply {
+			GitReply::GitHub(found) if of == id => Some(found),
+			_ => None,
+		})
+	};
+	let remotes = |config: &str| std::fs::write(git.join("config"), config).expect("config");
+
+	remotes(
+		"[remote \"origin\"]\n\turl = git@github.com:me/fork.git\n[remote \"upstream\"]\n\turl = \
+		 https://github.com/stencil-hq/tern.git\n",
+	);
+	assert_eq!(ask(1, &dir), Ok(Some(Repo::new("stencil-hq", "tern"))), "upstream before origin");
+	remotes("[remote \"origin\"]\n\turl = git@example.com:me/x.git\n");
+	assert_eq!(ask(2, &dir), Ok(None), "no github.com remote");
+	assert_eq!(ask(3, tmp.path()), Ok(None), "no checkout");
+}
+
+#[test]
 fn a_git_session_reads_ai_staging_units_on_the_daemons_machine() {
 	use stencil_git::{
 		GitConfig,
@@ -7757,6 +7790,62 @@ mod hibernation {
 		);
 	}
 
+	/// A program resumed by its login shell wakes only once it has a
+	/// foreground process group of its own, whichever shell runs it.
+	#[test]
+	fn a_program_resumed_by_its_shell_wakes() {
+		if stencil_os::user::is_elevated() {
+			return; // OSC resume is disabled for an elevated daemon.
+		}
+		let path = std::env::var_os("PATH").unwrap_or_default();
+		let shells = ["bash", "fish"]
+			.into_iter()
+			.filter_map(|shell| stencil_os::path::which(shell, &path, None));
+		for shell in shells {
+			// Older ones (macOS's 3.2) do not load the integration as login
+			// shells.
+			if shell.ends_with("bash")
+				&& !std::process::Command::new(&shell)
+					.args(["--noprofile", "--norc", "-c"])
+					.arg("(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 ))")
+					.status()
+					.unwrap()
+					.success()
+			{
+				continue;
+			}
+			let dir = tempfile::tempdir().unwrap();
+			let (wakeup, notes) = channel().unwrap();
+			let store = Store::new(Some(dir.path().join("daemon.state")));
+			let mut daemon = Daemon::new(&dir.path().join("daemon.sock"), store, notes);
+			fed_pane(&mut daemon, 7, "");
+			let mut saved = Daemon::snapshot_pane(7, &daemon.panes[&7], 0);
+			daemon.drop_pane(7);
+			saved.program = shell.to_string_lossy().into_owned();
+			saved.args = Vec::new();
+			saved.cwd = dir.path().to_string_lossy().into_owned();
+			saved.resume = vec![ResumeRecord {
+				pid:           3,
+				argv:          vec!["/bin/cat".into()],
+				cwd:           None,
+				process_cwd:   None,
+				first_process: false,
+				ancestors:     vec![2],
+				user:          stencil_os::user::current_id().unwrap(),
+				started:       Some(1),
+				exited_at_ms:  None,
+			}];
+			assert!(daemon.restore_lazily(&saved, ""));
+			daemon.wake(7).unwrap();
+			settle_sleep(&mut daemon, &wakeup);
+			assert!(daemon.panes[&7].sleep.is_awake(), "{}", shell.display());
+			let term = &daemon.panes[&7].term;
+			let group = term.foreground_pgid().unwrap() as u32;
+			assert_ne!(Some(group), term.child_pid(), "{}", shell.display());
+			assert_eq!(process::name(group).as_deref(), Some("cat"), "{}", shell.display());
+		}
+	}
+
 	#[test]
 	fn the_quick_terminal_never_sleeps_idle_asked_or_restored() {
 		if stencil_os::user::is_elevated() {
@@ -8390,6 +8479,88 @@ mod hibernation {
 		assert!(state::at_prompt(kept.screen()));
 		assert!(process::same_alive(shell_pid, None));
 		assert!(!process::same_alive(group, None));
+	}
+
+	enum HibernateTrigger {
+		Manual,
+		Idle,
+	}
+
+	fn assert_exec_replaced_shell_keeps_chat_awake(trigger: HibernateTrigger) {
+		let dir = tempfile::tempdir().unwrap();
+		let (wakeup, notes) = channel().unwrap();
+		let store = Store::new(Some(dir.path().join("daemon.state")));
+		let mut daemon = Daemon::new(&dir.path().join("daemon.sock"), store, notes);
+		let window = hello_at(&mut daemon, 1, wire::VERSION);
+		install_chat(dir.path());
+		// A recognized shell with a different resume syntax: Bash under
+		// Nushell's name, without requiring that to be installed. macOS kills
+		// copies of its programs, so there it is fish, when installed.
+		#[cfg(target_os = "macos")]
+		let (name, replace) = {
+			let path = std::env::var_os("PATH").unwrap_or_default();
+			let Some(fish) = stencil_os::path::which("fish", &path, None) else {
+				return;
+			};
+			("fish", format!("exec {} --no-config\r", fish.display()))
+		};
+		#[cfg(not(target_os = "macos"))]
+		let (name, replace) = {
+			std::fs::copy("/bin/bash", dir.path().join("nu")).unwrap();
+			("nu", String::from("exec ./nu --noprofile --norc -i\r"))
+		};
+		let mut spawn = shell(dir.path(), &[]);
+		spawn.program = "/bin/bash".into();
+		daemon.request(1, Request::Spawn(spawn));
+		let term = &daemon.panes[&7].term;
+		assert!(term.integrated());
+		let shell_pid = term.child_pid().unwrap();
+		run_until(&mut daemon, &wakeup, &[], |daemon, _| {
+			state::at_prompt(daemon.panes[&7].term.screen())
+		});
+		daemon.request(1, Request::Input { pane: 7, bytes: Bytes::from(replace) });
+		run_until(&mut daemon, &wakeup, &[], |_, _| {
+			process::name(shell_pid).as_deref() == Some(name)
+		});
+		daemon
+			.request(1, Request::Input { pane: 7, bytes: Bytes::from(format!("{CHAT_PROGRAM}\r")) });
+		run_until(&mut daemon, &wakeup, &[], |daemon, _| daemon.panes[&7].handles.handle.is_some());
+
+		let job = idle_job(&mut daemon);
+		match trigger {
+			HibernateTrigger::Manual => daemon.request(1, Request::Hibernate { id: 1, pane: 7 }),
+			HibernateTrigger::Idle => daemon.scan_idle_with(daemon.defaults.hibernate.clone()),
+		}
+		settle_sleep(&mut daemon, &wakeup);
+		assert!(daemon.panes[&7].sleep.is_awake());
+		assert!(job.alive(), "the pane stayed awake but lost the foreground chat");
+		if let HibernateTrigger::Manual = trigger {
+			assert!(
+				heard(&window)
+					.iter()
+					.any(|reply| matches!(reply, Reply::SleepAnswer {
+						id:    1,
+						pane:  7,
+						error: Some(_),
+						input: false,
+					}))
+			);
+		}
+
+		daemon.request(1, Request::Input { pane: 7, bytes: Bytes::from_static(b"still here\r") });
+		run_until(&mut daemon, &wakeup, &[], |_, _| {
+			std::fs::read(dir.path().join("received")).is_ok_and(|text| text == b"still here\n")
+		});
+	}
+
+	#[test]
+	fn manual_hibernation_leaves_chat_running_after_shell_exec() {
+		assert_exec_replaced_shell_keeps_chat_awake(HibernateTrigger::Manual);
+	}
+
+	#[test]
+	fn idle_hibernation_leaves_chat_running_after_shell_exec() {
+		assert_exec_replaced_shell_keeps_chat_awake(HibernateTrigger::Idle);
 	}
 
 	/// A job that takes the terminal as the chat leaves is a prompt hook

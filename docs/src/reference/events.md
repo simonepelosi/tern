@@ -221,7 +221,7 @@ back.
 | `agent` | `"omp" \| "acp"` | omp, or a `tern acp` chat |
 | `session` | `string` | omp's session file, or the `tern acp` chat's `<agent>:<session>` |
 | `how` | `"resume" \| "restore" \| "fork"` | The flag that follows the command: `--restore` for an omp that understands it, `--resume` otherwise, `--fork` in a fork |
-| `command` | `string` | What Tern runs before the flag: `omp` in a shell where it was typed, an agent pane's own command, or `tern acp` |
+| `command` | `string` | What Tern runs before the flag: `omp` in a shell where it was typed, an agent pane's own command (an omp's without its first prompt), or `tern acp` |
 | `line` | `string?` | The command line the pane's shell was running (`sandbox -k omp --model x`); `nil` when unknown, as in an agent pane |
 
 Return the command to run in place of `command`, or `nil` to keep it. Tern

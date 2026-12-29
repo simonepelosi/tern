@@ -761,6 +761,7 @@ impl Session {
 				.filter(|p| p.plugin.is_some() && hosts::host_of(p.id) == LOCAL && p.term.is_some())
 				.map(|p| p.id)
 				.collect();
+			self.plugin.lenses.clear();
 			self.plugin.local = None;
 			if !self.attached() {
 				self.set_host_widgets(LOCAL, Vec::new());
@@ -802,6 +803,7 @@ impl Session {
 			Runtime::load(paths.clone(), switches, wake, self.plugin.clock.clone())
 		});
 		let catalog = runtime.catalog().clone();
+		runtime.bind_lenses(&self.plugin.lenses);
 		self.plugin.local = Some(Local {
 			runtime,
 			paths: Some(paths),
@@ -823,18 +825,14 @@ impl Session {
 	/// The lenses of pane `id` running here: its plugins' claims run on
 	/// their workers, the rest are the built-in lenses this window leaves on.
 	#[cfg(native)]
-	#[cfg_attr(
-		not(hosts),
-		expect(clippy::needless_pass_by_ref_mut, reason = "no plugins run in this process here")
-	)]
-	pub(super) fn lenses_here(&mut self, id: u64) -> Arc<dyn stencil_term::Lenses> {
-		let builtin = self.lenses.clone();
+	pub(super) fn lenses_here(&self, id: u64) -> Arc<dyn stencil_term::Lenses> {
 		#[cfg(hosts)]
-		if let Some(local) = self.local_plugins() {
-			return local.runtime.lenses_for(id, builtin);
+		return tern_plugins::lens::Lenses::host(id, self.plugin.lenses.clone(), self.lenses.clone());
+		#[cfg(not(hosts))]
+		{
+			let _ = id;
+			Arc::new(self.lenses.clone())
 		}
-		let _ = id;
-		Arc::new(builtin)
 	}
 
 	/// Runs the plugins' `spawn` filters on a shell about to start here:

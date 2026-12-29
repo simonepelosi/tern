@@ -16493,6 +16493,51 @@ fn a_link_to_a_file_previews_its_lines_around_the_linked_one() {
 	);
 }
 
+#[test]
+fn a_file_hover_highlights_from_the_shebang_even_outside_the_excerpt() {
+	for (path, shebang, body, keyword) in [
+		("deploy", "#!/usr/bin/env bash", "if true; then echo ready; fi", Some("if")),
+		("task.rs", "#!/usr/bin/env bash", "fn main() {}", Some("fn")),
+		("instructions", "#!/bin/unknown", "if true; then echo ready; fi", None),
+	] {
+		let mut pane = Pane::new();
+		pane.main(&[json!({"id": "a", "k": "text", "p": {"spans": [
+			{"t": path, "s": "path", "href": format!("file:///work/{path}#L8")},
+		]}})]);
+		for (id, _) in stats(&mut pane) {
+			pane.view.file_stat(id, tern_surface::FileKind::File);
+		}
+		pane.sync();
+		let link = link_text(&pane, path);
+		point_at_el(&mut pane, link);
+		wait(&mut pane, 400.0);
+		let id = pane
+			.view
+			.take()
+			.into_iter()
+			.find_map(|out| match out {
+				Output::ReadFile { id, .. } => Some(id),
+				_ => None,
+			})
+			.expect("hover reads the file");
+
+		pane
+			.view
+			.file_read(id, Ok(format!("{shebang}\n\n\n\n\n\n\n{body}\n")));
+		pane.sync();
+		stencil_highlight::settle();
+		pane.app.ui.update(pane.now);
+		pane.app.ui.run_callbacks();
+
+		let ui = &pane.app.ui;
+		let linked = all(&pane, ".sf-peek-ln.on .tx");
+		assert_eq!(ui.text_content(linked[0]), body);
+		let tokens = all(&pane, ".sf-peek-ln.on .tk-keyword");
+		let first = tokens.first().map(|&el| ui.text_content(el));
+		assert_eq!(first.as_deref(), keyword, "{path}");
+	}
+}
+
 /// The commit lookups the view asked of the host: each request and hash.
 fn commit_reads(pane: &mut Pane) -> Vec<(tern_surface::ReadId, String)> {
 	pane

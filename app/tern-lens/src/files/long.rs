@@ -567,6 +567,39 @@ pub(super) fn rows<'l>(lines: &[&'l OutputLine], layout: &Layout) -> Option<Vec<
 	Some(out)
 }
 
+/// The rows of a section eza printed for a command that doesn't say so
+/// (`alias ls='eza -al'`, which fish reports as `ls`), or `None` unless they
+/// hold eza's default long columns. The alias's flags are unknown, so every row
+/// must read left to right up to a single name: words left before it are
+/// columns the default layout doesn't have (`--git`'s status). Nor may a line
+/// be left out, a size be a word, a name hold an arrow without being a link,
+/// or one end in an `-F` indicator the command didn't ask for (`classify`).
+pub(super) fn aliased_rows<'l>(lines: &[&'l OutputLine], classify: bool) -> Option<Vec<Row<'l>>> {
+	let rows = rows(lines, &eza(&[]))?;
+	let named = |r: &Row<'_>| {
+		let sized = r
+			.meta
+			.size
+			.as_deref()
+			.is_some_and(|s| s == "-" || s.starts_with(|c: char| c.is_ascii_digit()));
+		let raw = &r.line.text[r.at..r.end];
+		let link = r.meta.mode.as_deref().is_some_and(|m| m.starts_with('l'));
+		let name = match raw.split_once(" -> ") {
+			Some((name, _)) if link => name,
+			Some(_) => return false,
+			None if raw.contains(" ⇒ ") => return false,
+			None => raw,
+		};
+		r.exact
+			&& sized
+			&& (classify || !name.ends_with(|c| Kind::of_suffix(c).is_some()))
+			&& shell_words(raw)
+				.first()
+				.is_some_and(|w| *w == (0..name.len()))
+	};
+	(!rows.is_empty() && rows.len() == lines.len() && rows.iter().all(named)).then_some(rows)
+}
+
 impl Layout {
 	/// Starts every row's name column in one column: where rows read left to
 	/// right put it (one apart at most: GNU pads unquoted names to line up
@@ -662,10 +695,18 @@ fn mode(m: &str) -> Option<Kind> {
 }
 
 /// `ls`'s columns from links through the size: links, owner, the group with
-/// whatever follows it, the size (`3, 2` for a device).
+/// whatever follows it, the size (`3, 2` for a device). `None` for the columns
+/// eza prints when `ls` is an alias for it: a file's mode starts with `.`, and
+/// the owner stands where `ls` has the size.
 fn fields(f: &Words<'_>, meta: &mut Meta) -> Option<()> {
 	let k = f.len();
-	if k < 2 || !f[0].1.bytes().all(|b| b.is_ascii_digit()) {
+	if k < 2
+		|| !f[0].1.bytes().all(|b| b.is_ascii_digit())
+		|| !f[k - 1]
+			.1
+			.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+		|| meta.mode.as_ref().is_some_and(|m| m.starts_with('.'))
+	{
 		return None;
 	}
 	let (size, names) = if k >= 3 && f[k - 2].1.ends_with(',') {

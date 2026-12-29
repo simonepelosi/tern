@@ -9,7 +9,7 @@
 
 #[cfg(feature = "global-input")]
 use crate::GlobalInput;
-use crate::{Chrome, DRect, DVec2, Display, Level, WindowOptions};
+use crate::{Chrome, DRect, DSize, DVec2, Display, Level, WindowAnchor, WindowOptions};
 
 /// `WS_POPUP`: no caption or border.
 pub const WS_POPUP: u32 = 0x8000_0000;
@@ -159,6 +159,56 @@ pub fn to_pixels(frame: DRect, displays: &[Display]) -> [i32; 4] {
 		.min_by(|a, b| distance(&a.frame.as_drect()).total_cmp(&distance(&b.frame.as_drect())))
 		.map_or(1.0, |display| display.scale);
 	[frame.x, frame.y, frame.w, frame.h].map(|value| (value * scale).round() as i32)
+}
+
+/// Resolves a saved window to its physical origin and destination scale, only
+/// if enough of its title bar is still reachable.
+pub fn restore_target(
+	anchor: WindowAnchor,
+	size: DSize,
+	displays: &[Display],
+) -> Option<([i32; 2], f64)> {
+	let intersection = |a: DRect, b: DRect| {
+		let size = (a.max().min(b.max()) - a.origin().max(b.origin())).max(DVec2::ZERO);
+		size.x * size.y
+	};
+	match anchor {
+		WindowAnchor::WindowsPixels([x, y, w, h]) => {
+			let origin = DVec2::new(f64::from(x), f64::from(y));
+			let saved = DRect::from_origin_size(origin, DSize::new(f64::from(w), f64::from(h)));
+			// Win32 assigns a spanning window to the monitor showing most of it.
+			let candidates = displays.iter().map(|display| {
+				let frame = display.frame.as_drect();
+				let scale = display.scale;
+				let pixels = DRect::from_origin_size(frame.origin() * scale, frame.size() * scale);
+				(display, intersection(pixels, saved))
+			});
+			let (display, area) = candidates.min_by(|a, b| b.1.total_cmp(&a.1))?;
+			let size_px = size * display.scale;
+			(area > 0.0
+				&& displays.iter().any(|d| {
+					d.shows_window_grip(
+						DRect::from_origin_size(origin / d.scale, size_px / d.scale),
+						display.scale / d.scale,
+					)
+				}))
+			.then_some(([x, y], display.scale))
+		},
+		WindowAnchor::ScreenPoints((x, y)) => {
+			let frame = DRect::from_origin_size(DVec2::new(f64::from(x), f64::from(y)), size);
+			// Older saves lack the monitor's scale. Prefer the interpretation
+			// that keeps the most of the window on its candidate display.
+			let display = displays
+				.iter()
+				.filter(|d| d.shows_window_grip(frame, 1.0))
+				.min_by(|a, b| {
+					intersection(b.frame.as_drect(), frame)
+						.total_cmp(&intersection(a.frame.as_drect(), frame))
+				})?;
+			let scale = display.scale;
+			Some(([frame.x, frame.y].map(|v| (v * scale).round() as i32), scale))
+		},
+	}
 }
 
 /// A virtual-screen pixel rect (`left, top, right, bottom`) in screen
@@ -343,6 +393,36 @@ mod tests {
 		assert_eq!(to_pixels(pet, &[]), [100, 50, 200, 100]);
 		let back = to_points(150, 75, 450, 225, 1.5);
 		assert_eq!(back, pet);
+	}
+
+	#[test]
+	fn a_saved_mixed_dpi_window_reopens_on_the_150_percent_display() {
+		let primary = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+		let secondary = Rect::new(1280.0, -182.0 / 1.5, 2560.0 / 1.5, 960.0);
+		let displays =
+			[Display { frame: primary, work_area: primary, scale: 1.0, primary: true }, Display {
+				frame:     secondary,
+				work_area: secondary,
+				scale:     1.5,
+				primary:   false,
+			}];
+		let size = DSize::new(1189.0, 760.0);
+		let at = WindowAnchor::WindowsPixels([1952, 18, 1808, 1152]);
+		assert_eq!(restore_target(at, size, &displays), Some(([1952, 18], 1.5)));
+		assert_eq!(
+			restore_target(WindowAnchor::ScreenPoints((1301, 12)), size, &displays),
+			Some(([1952, 18], 1.5)),
+		);
+		assert_eq!(restore_target(at, size, &displays[..1]), None);
+		// The same physical corner remains valid if that display's DPI changes.
+		let unscaled = Rect::new(1920.0, -182.0, 2560.0, 1440.0);
+		let rescaled =
+			Display { frame: unscaled, work_area: unscaled, scale: 1.0, primary: false };
+		assert_eq!(restore_target(at, size, &[displays[0], rescaled]), Some(([1952, 18], 1.0)));
+		// Explicit pixels also keep a window whose top-left is on the primary
+		// display, but whose larger share is on the secondary.
+		let spanning = WindowAnchor::WindowsPixels([1700, 18, 1808, 1152]);
+		assert_eq!(restore_target(spanning, size, &displays), Some(([1700, 18], 1.5)));
 	}
 
 	#[cfg(feature = "global-input")]

@@ -3,11 +3,10 @@
 //! ([`crate::grammar`]). Clocks are seconds; geometry uses length-percentages
 //! (including `calc()`).
 
-use cssparser::Parser;
-
 use crate::{
 	Length, Property, Value,
 	diagnostic::{ResultAt, reject},
+	parser::{Parser, Token},
 	values,
 };
 
@@ -73,7 +72,7 @@ fn calc_dimension(calc: &crate::Calc) -> Option<bool> {
 pub fn length<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Length> {
 	let state = input.state();
 	let token = input.next()?.clone();
-	let length = if let cssparser::Token::Function(name) = token {
+	let length = if let Token::Function(name) = token {
 		if !values::is_math_fn(&name) {
 			return reject!("error.expected_a_length_calculation");
 		}

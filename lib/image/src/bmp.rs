@@ -214,15 +214,45 @@ pub fn decode(bytes: &[u8], limits: Limits) -> Result<Bitmap, Error> {
 	match header.compression {
 		PNG => crate::decode(Format::Png, data, limits),
 		JPEG => crate::decode(Format::Jpeg, data, limits),
-		_ => pixels(&header, data, limits, false),
+		_ => pixels(&header, data, limits, Source::File),
 	}
+}
+
+/// Decodes a packed Windows clipboard DIB (`CF_DIB` or `CF_DIBV5`) starting
+/// with a `BITMAPINFOHEADER` or later. Unlike a BMP file, a packed DIB has
+/// no file header or pixel offset, and the spare byte of 32-bit `BI_RGB`
+/// is always padding. Explicit alpha masks are honored.
+///
+/// Fails on an invalid header, missing raster data or dimensions over `limits`.
+pub fn decode_dib(bytes: &[u8], limits: Limits) -> Result<Bitmap, Error> {
+	let short = || malformed(stencil_i18n::tr!("error.truncated_bmp_header"));
+	let size = u32_at(bytes, 0).ok_or_else(short)? as usize;
+	if !(40..=bytes.len()).contains(&size) {
+		return Err(short());
+	}
+	let header = dib(bytes, false)?;
+	// A high-color DIB can also carry a color table for palette devices.
+	// Its pixels don't index the table, but it precedes them all the same.
+	let mut offset = header.end;
+	if header.bpp > 8 {
+		let colors = u32_at(bytes, 32).ok_or_else(short)? as usize;
+		offset = colors
+			.checked_mul(4)
+			.and_then(|n| offset.checked_add(n))
+			.ok_or(Error::TooLarge)?;
+	}
+	let data = bytes
+		.get(offset..)
+		.filter(|data| !data.is_empty())
+		.ok_or_else(short)?;
+	pixels(&header, data, limits, Source::Clipboard)
 }
 
 /// Decodes an icon's DIB (header, pixels, then the AND mask).
 pub fn decode_icon(bytes: &[u8], limits: Limits) -> Result<Bitmap, Error> {
 	let header = dib(bytes, true)?;
 	let data = bytes.get(header.end..).unwrap_or_default();
-	let mut bitmap = pixels(&header, data, limits, true)?;
+	let mut bitmap = pixels(&header, data, limits, Source::Icon)?;
 	if header.bpp == 32 && bitmap.pixels.iter().any(|p| p.a() != 0) {
 		return Ok(bitmap);
 	}
@@ -281,9 +311,16 @@ impl Channel {
 	}
 }
 
-/// The pixels `data` hold under `dib`, rows top to bottom; `icon`: a
-/// 32-bit `BI_RGB` icon, whose fourth byte is always alpha.
-fn pixels(dib: &Dib, data: &[u8], limits: Limits, icon: bool) -> Result<Bitmap, Error> {
+/// The container determines how to interpret the fourth byte of `BI_RGB`.
+#[derive(Clone, Copy)]
+enum Source {
+	File,
+	Icon,
+	Clipboard,
+}
+
+/// The pixels `data` hold under `dib`, rows top to bottom.
+fn pixels(dib: &Dib, data: &[u8], limits: Limits, source: Source) -> Result<Bitmap, Error> {
 	let (width, height) = admit(dib.width as usize, dib.height as usize, limits)?;
 	let (w, h) = (width as usize, height as usize);
 	match dib.compression {
@@ -305,6 +342,11 @@ fn pixels(dib: &Dib, data: &[u8], limits: Limits, icon: bool) -> Result<Bitmap, 
 		)));
 	}
 	let stride = dib.stride().ok_or(Error::TooLarge)?;
+	if matches!(source, Source::Clipboard)
+		&& stride.checked_mul(h).ok_or(Error::TooLarge)? > data.len()
+	{
+		return Err(malformed(stencil_i18n::tr!("error.decoded_pixels_do_not_match_the_image_size")));
+	}
 	let rows = |y: usize| {
 		let at = (if dib.top_down { y } else { h - 1 - y }) * stride;
 		data.get(at..).map_or_default(|r| &r[..r.len().min(stride)])
@@ -313,7 +355,11 @@ fn pixels(dib: &Dib, data: &[u8], limits: Limits, icon: bool) -> Result<Bitmap, 
 	// A 32-bit BI_RGB BMP uses its fourth byte only when some pixel sets it.
 	let rgb_alpha = bpp == 32
 		&& dib.compression == RGB
-		&& (icon || (0..h).any(|y| rows(y).as_chunks::<4>().0.iter().any(|p| p[3] != 0)));
+		&& match source {
+			Source::File => (0..h).any(|y| rows(y).as_chunks::<4>().0.iter().any(|p| p[3] != 0)),
+			Source::Icon => true,
+			Source::Clipboard => false,
+		};
 	let opaque = Rgba8::new(0, 0, 0, 255);
 	let mut out = vec![Rgba8::TRANSPARENT; w * h];
 	for (y, dst) in out.chunks_exact_mut(w).enumerate() {
@@ -532,6 +578,9 @@ mod tests {
 		assert_eq!(pixels(&file), [BLUE, RED]);
 		let file = bmp(2, 1, 32, 0, &[], &[255, 0, 0, 128, 0, 0, 255, 0]);
 		assert_eq!(pixels(&file), [Rgba8::new(0, 0, 255, 128), Rgba8::new(255, 0, 0, 0)]);
+		let dib = &file[14..];
+		assert_eq!(crate::decode_dib(dib, Limits::NONE).unwrap().pixels, [BLUE, RED]);
+		assert!(crate::decode_dib(&dib[..dib.len() - 1], Limits::NONE).is_err());
 	}
 
 	#[test]

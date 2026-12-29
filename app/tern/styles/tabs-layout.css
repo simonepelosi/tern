@@ -26,6 +26,17 @@
 		}
 	}
 
+	/* the widths stop at the boxes placed by them, whose contents read 0px (list a new reader here): dragging the
+   column's edge changes them on html at every step, and every element inheriting them, each node of a long chat,
+   would take a new style */
+	body > :not(#sidebar, #tabbar, #widgetbar, #panel, #pal, #pick, #thm),
+	:is(#sidebar, #tabbar, #widgetbar, #pal, #pick, #thm, .tp, .tn-stage) > *,
+	#panel > :not(.tp, .tn-stage) {
+		--vt-w: 0px;
+		--vt-room: 0px;
+		--rail-w: 0px;
+	}
+
 	/* ---------- vertical: #sidebar is a tab column at the left edge (list and
    filter only); the bar keeps its tools, the rail's bar (already a column
    of tabs) becomes the column's head. The column runs to the window's

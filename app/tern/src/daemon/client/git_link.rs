@@ -7,13 +7,20 @@ use stencil_git::worker::{Event, Job};
 use stencil_hash::{HashMap, HashSet};
 
 use super::*;
-use crate::daemon::git::{GitReply, GitRequest};
+use crate::{
+	daemon::git::{GitReply, GitRequest},
+	github::Repo,
+};
 
 /// Why a git session's operation or find ended without an answer.
 pub(super) const GIT_LOST: &str = "lost the connection to the host";
 
 /// What a git find ([`GitLink`]'s `find`) calls with the root or why not.
 pub(super) type GitFound = Box<dyn FnOnce(Result<std::path::PathBuf, String>) + Send>;
+
+/// What a [`GitLink::github`] ask calls with the checkout's github.com
+/// repository (`None`: it has none) or why the host did not say.
+pub type GitHubFound = Box<dyn FnOnce(Result<Option<Repo>, String>) + Send>;
 
 /// The git id avatar asks go under (the daemon answers each there).
 pub(super) const GIT_AVATARS_ID: u64 = 0;
@@ -182,6 +189,9 @@ pub(super) struct LineState {
 	/// Clones and inits in flight by git id (never asked again: one may
 	/// have run).
 	creates:           HashMap<u64, GitFound>,
+	/// GitHub repository asks in flight by git id (never asked again: the
+	/// user who waits for one hears that the link dropped).
+	githubs:           HashMap<u64, GitHubFound>,
 	/// Only the latest set of visible directories survives a reconnect or
 	/// accepts a reply. The slot holds the newest unread snapshot.
 	watch:             Option<(u64, GitRequest)>,
@@ -211,6 +221,7 @@ impl GitLine {
 				tracks:    HashMap::default(),
 				finds:     HashMap::default(),
 				creates:   HashMap::default(),
+				githubs:   HashMap::default(),
 				watch:     None,
 				summaries: None,
 				avatars:   AvatarAsks::default(),
@@ -280,6 +291,12 @@ impl GitLine {
 					done(created.map(std::path::PathBuf::from));
 				}
 			},
+			Ok(GitReply::GitHub(found)) => {
+				let done = self.state.lock().githubs.remove(&id);
+				if let Some(done) = done {
+					done(found);
+				}
+			},
 			Ok(GitReply::Avatar { email, avatar }) => {
 				let whole = u64::from(avatar.width) * u64::from(avatar.height);
 				if whole != avatar.pixels.len() as u64 {
@@ -297,19 +314,23 @@ impl GitLine {
 	/// The connection dropped: git requests wait for the reopen, those
 	/// still queued on the link are dropped (a new epoch), and every
 	/// operation in flight gets a failed `Event::Done` (whether it ran is
-	/// unknown; it never runs on the next connection), as does every create.
-	/// Finds and reads are asked again after the reconnect.
+	/// unknown; it never runs on the next connection), as does every create
+	/// and GitHub repository ask. Finds and reads are asked again after the
+	/// reconnect.
 	pub(super) fn end(&self) {
-		let creates = {
+		let (creates, githubs) = {
 			let mut state = self.state.lock();
 			state.down = true;
 			self.epoch.fetch_add(1, Ordering::Relaxed);
 			for track in state.tracks.values() {
 				track.end_ops();
 			}
-			std::mem::take(&mut state.creates)
+			(std::mem::take(&mut state.creates), std::mem::take(&mut state.githubs))
 		};
 		for (_, done) in creates {
+			done(Err(GIT_LOST.to_owned()));
+		}
+		for (_, done) in githubs {
 			done(Err(GIT_LOST.to_owned()));
 		}
 	}
@@ -485,6 +506,34 @@ impl GitLink {
 			omp.lock().reattach(client);
 		}
 		true
+	}
+
+	/// Asks the host for the github.com repository of the checkout holding
+	/// `dir` there; `done` hears it on any thread.
+	///
+	/// Fails at once, sending nothing, while the link is down or when the
+	/// daemon is below [`wire::GITHUB_REPO_LEVEL`]; an ask in flight fails
+	/// when the link drops.
+	pub fn github(&self, dir: &Path, done: GitHubFound) {
+		let mut state = self.line.state.lock();
+		if state.down {
+			drop(state);
+			done(Err(GIT_LOST.to_owned()));
+			return;
+		}
+		if !state
+			.conn
+			.upgrade()
+			.is_some_and(|shared| shared.names_github_repos())
+		{
+			drop(state);
+			done(Err(git_too_old(&self.host, &stencil_i18n::tr!("github.open_its_lists_here"))));
+			return;
+		}
+		let id = self.line.id();
+		let request = GitRequest::GitHub { dir: stencil_files::proto::path_string(dir) };
+		self.line.send(&state, id, &request);
+		state.githubs.insert(id, done);
 	}
 
 	/// Host's omp as an AI gateway; `Err` when its daemon is too old to run

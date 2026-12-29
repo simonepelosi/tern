@@ -20,10 +20,11 @@
 
 #[cfg(native)]
 use std::cell::RefCell;
-use std::{collections::VecDeque, ops::Range, sync::Arc};
+use std::{collections::VecDeque, ops::Range, path::Path, sync::Arc};
 
 use smallvec::SmallVec;
 use stencil_ast::{FoldRange, Lang, OutlineSymbol, Runnable, ScopeHeader, TreeTracker};
+use stencil_filetype::{FileType, SHEBANG_HEAD_BYTES};
 use stencil_highlight::{Grammar, Lines, Tracker};
 use stencil_textbuf::{
 	ChangeSet, History, Rope, Transaction,
@@ -108,23 +109,16 @@ impl FileMeta {
 	/// `~/bin/backup`) from the interpreter line of its first bytes
 	/// (`#!/usr/bin/env bash`); whether [`Self::language`] changed.
 	pub fn detect_interpreter(&mut self, head: &[u8]) -> bool {
-		use stencil_filetype::FileType;
-		let named = FileType::from_path(std::path::Path::new(&self.path)).is_some();
-		if self.language.is_some() || named {
+		if self.language.is_some() {
 			return false;
 		}
-		let head = &head[..head.len().min(INTERPRETER_HEAD)];
-		let Some(language) = FileType::from_shebang(head).and_then(FileType::extension) else {
+		let Some(language) = FileType::shebang_language(Path::new(&self.path), head) else {
 			return false;
 		};
 		self.language = Some(language.to_owned());
 		true
 	}
 }
-
-/// The leading bytes [`Document::detect_interpreter`] reads for an
-/// interpreter line.
-const INTERPRETER_HEAD: usize = 256;
 
 /// The text of one indentation level.
 pub const fn indent_unit(indent: Indent) -> &'static str {
@@ -370,7 +364,9 @@ impl Document {
 	/// [`FileMeta::detect_interpreter`] over the loaded text: highlighting
 	/// and the syntax tree switch to the language its interpreter line names.
 	pub fn detect_interpreter(&mut self) {
-		let end = self.text.floor_char(self.text.len().min(INTERPRETER_HEAD));
+		let end = self
+			.text
+			.floor_char(self.text.len().min(SHEBANG_HEAD_BYTES));
 		let changed = self
 			.meta
 			.detect_interpreter(self.text.text(0..end).as_bytes());

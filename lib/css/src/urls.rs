@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use cssparser::{ParseError as CssError, Parser, Token};
+use crate::parser::{Parser, Token, serialize_string};
 
 /// Rewrites every `url()` in `src` through `f`.
 ///
@@ -12,6 +12,11 @@ use cssparser::{ParseError as CssError, Parser, Token};
 /// replaces it with `url("<new>")`, `None` keeps it as written. Strings and
 /// comments are skipped. Borrows `src` when nothing changed.
 pub fn rewrite_urls<'a>(src: &'a str, f: &mut dyn FnMut(&str) -> Option<String>) -> Cow<'a, str> {
+	if xutf::find_ignore_ascii_case::<xutf::Utf8>(src.as_bytes(), b"url(").is_none()
+		&& !src.as_bytes().contains(&b'\\')
+	{
+		return Cow::Borrowed(src);
+	}
 	let mut edits = Vec::new();
 	walk(&mut Parser::new(src), f, &mut edits);
 	if edits.is_empty() {
@@ -23,7 +28,7 @@ pub fn rewrite_urls<'a>(src: &'a str, f: &mut dyn FnMut(&str) -> Option<String>)
 		out.push_str(&src[copied..start]);
 		out.push_str("url(");
 		// Writing into a `String` cannot fail.
-		let _ = cssparser::serialize_string(&url, &mut out);
+		let _ = serialize_string(&url, &mut out);
 		out.push(')');
 		copied = end;
 	}
@@ -31,8 +36,8 @@ pub fn rewrite_urls<'a>(src: &'a str, f: &mut dyn FnMut(&str) -> Option<String>)
 	Cow::Owned(out)
 }
 
-/// Collects `(start, end, new url)` byte spans of the `url()`s `f` rewrites.
-/// Consumes the whole input so nested blocks parse to exhaustion.
+/// Collects `(start, end, new url)` byte spans iteratively across all nesting
+/// depths.
 fn walk(
 	input: &mut Parser<'_>,
 	f: &mut dyn FnMut(&str) -> Option<String>,
@@ -40,36 +45,31 @@ fn walk(
 ) {
 	loop {
 		let start = input.position().byte_index();
-		let Ok(token) = input.next_including_whitespace_and_comments() else {
+		let Some(token) = input.next_raw_token() else {
 			break;
 		};
-		match token.clone() {
+		match token {
 			Token::UnquotedUrl(url) => {
 				if let Some(new) = f(&url) {
 					edits.push((start, input.position().byte_index(), new));
 				}
 			},
 			Token::Function(name) if name.eq_ignore_ascii_case("url") => {
-				// `url("…")`: exactly one string (modifiers stay as written).
-				let url = input
-					.parse_nested_block(|i| {
-						let url = i.expect_string_cloned()?;
-						i.expect_exhausted()?;
-						Ok::<_, CssError<()>>(url)
-					})
-					.ok();
-				if let Some(new) = url.and_then(|url| f(&url)) {
-					edits.push((start, input.position().byte_index(), new));
+				// `url("…")`: exactly one string followed by `)` (modifiers stay as
+				// written).
+				let after_open = input.state();
+				input.skip_whitespace();
+				if let Ok(url) = input.expect_string_cloned() {
+					input.skip_whitespace();
+					if input.bytes().get(input.position().byte_index()) == Some(&b')') {
+						input.advance_one();
+						if let Some(new) = f(&url) {
+							edits.push((start, input.position().byte_index(), new));
+						}
+						continue;
+					}
 				}
-			},
-			Token::Function(_)
-			| Token::ParenthesisBlock
-			| Token::SquareBracketBlock
-			| Token::CurlyBracketBlock => {
-				let _ = input.parse_nested_block(|i| {
-					walk(i, f, edits);
-					Ok::<(), CssError<()>>(())
-				});
+				input.reset(&after_open);
 			},
 			_ => {},
 		}

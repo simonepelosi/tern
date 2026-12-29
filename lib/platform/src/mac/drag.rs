@@ -9,7 +9,7 @@
 //! Mail attachments, Photos) are not read: the view registers for file URLs,
 //! URLs and plain text only, so promise-only drags do not enter.
 
-use std::{cell::Cell, path::PathBuf};
+use std::cell::Cell;
 
 use objc2::{
 	AnyThread,
@@ -209,12 +209,8 @@ pub fn read(pasteboard: &NSPasteboard) -> DragData {
 	for item in pasteboard.pasteboardItems().unwrap_or_default() {
 		let types = item.types();
 		if types.containsObject(file) {
-			if let Some(location) = item.stringForType(file)
-				&& let Some(path) = NSURL::URLWithString(&location)
-					.and_then(|url| url.filePathURL())
-					.and_then(|url| url.path())
-			{
-				data.files.push(PathBuf::from(path.to_string()));
+			if let Some(path) = stencil_clipboard::mac::file_path(&item) {
+				data.files.push(path.into());
 			}
 		} else if types.containsObject(url)
 			&& let Some(location) = item.stringForType(url)

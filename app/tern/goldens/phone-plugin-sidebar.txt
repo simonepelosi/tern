@@ -1,0 +1,9 @@
+# A plugin's `sidebar.panel` mount in the phone's drawer: under the sessions, over the destinations.
+size 390 844 3
+phone
+home-indicator 34
+ready
+plugins load "goldens/fixtures/plugin-mixed"
+click .ph-menu
+wait 600
+shot phone-plugin-sidebar

@@ -540,6 +540,16 @@ impl PdfPage {
 		if let Some(cached) = cached {
 			return Ok(cached);
 		}
+		let text = Arc::new(self.text_content_uncached()?);
+		let mut slot = entry.cache.text_content.lock();
+		let text = Arc::clone(slot.get_or_insert_with(|| text));
+		Ok(text)
+	}
+
+	/// Extracts text without retaining the page's glyphs in the document cache.
+	/// Use for single-pass conversions that process one page at a time.
+	pub fn text_content_uncached(&self) -> Result<TextContent> {
+		let entry = self.entry();
 		let content_bytes = collect_page_content_bytes(&entry.dict, &self.doc.xref)?;
 		let (_, runs) = interpret_content_with_text(
 			&content_bytes,
@@ -551,10 +561,7 @@ impl PdfPage {
 			Some(&self.doc.font_cache),
 			None,
 		);
-		let text = Arc::new(TextContent::from_runs(runs));
-		let mut slot = entry.cache.text_content.lock();
-		let text = Arc::clone(slot.get_or_insert_with(|| text));
-		Ok(text)
+		Ok(TextContent::from_runs(runs))
 	}
 
 	/// Parses (or returns the cached) page annotations (`/Annots`).

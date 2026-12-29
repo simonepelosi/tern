@@ -3490,11 +3490,6 @@ fn continue_close(app: &mut Tern, then: Then) {
 	}
 	app.sqlite.continuing = true;
 	match then {
-		Then::Close(guard::Target::Window) => {
-			if !guard::window_requested(app) {
-				app.close_window = true;
-			}
-		},
 		Then::Close(target) => {
 			guard::close(app, target);
 		},

@@ -173,7 +173,8 @@ The filter also runs when a window runs its panes without a daemon. There
 When the session daemon starts again after it ended (a crash, an update, a
 reboot), a pane that was running omp or a `tern acp` chat comes back running
 it again on the same session: `omp --restore FILE` typed at the shell's
-first prompt, or the agent pane's own command relaunched with the flag.
+first prompt, or the agent pane's own command, without the prompt it gave
+omp, relaunched with the flag.
 Reopen closed tab brings back its panes' chats the same way with
 `--resume`, and a chat's `/fork` opens its pane with `--fork`. Tern only knows
 `omp` and the agent command, not a wrapper you started the chat in, so

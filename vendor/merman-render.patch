@@ -44,20 +44,29 @@ long as merman-render is vendored.
 Reapply on a fresh copy of a newer merman-render:
 `patch -p1 -d vendor/merman-render < vendor/merman-render.patch`.
 
+Replaces cssparser 0.38 with stencil-css and stencil-color via src/css.rs
+(Cargo.toml, src/lib.rs, src/css.rs, and the CSS helper callers).
+
 diff -r a/Cargo.toml b/Cargo.toml
---- a/Cargo.toml
-+++ b/Cargo.toml
-@@ -147,9 +147,6 @@
- [dependencies.cssparser]
- version = "0.38.0"
+--- a/Cargo.toml	2026-12-28 04:30:44
++++ b/Cargo.toml	2026-12-28 04:25:58
+@@ -144,11 +144,11 @@
+ [dependencies.base64]
+ version = "0.23.1"
+ 
+-[dependencies.cssparser]
+-version = "0.38.0"
++[dependencies.stencil-color]
++path = "../../lib/color"
  
 -[dependencies.data-url]
 -version = "0.3.2"
--
++[dependencies.stencil-css]
++path = "../../lib/css"
+ 
  [dependencies.dugong]
  version = "0.9.2"
- 
-@@ -205,9 +202,6 @@
+@@ -205,9 +205,6 @@
  default-features = false
  package = "roughr-merman"
  
@@ -67,7 +76,7 @@ diff -r a/Cargo.toml b/Cargo.toml
  [dependencies.rustc-hash]
  version = "2.1.3"
  
-@@ -221,6 +215,14 @@
+@@ -221,6 +218,14 @@
  [dependencies.serde_json]
  version = "1.0.154"
  
@@ -82,7 +91,7 @@ diff -r a/Cargo.toml b/Cargo.toml
  [dependencies.svgtypes]
  version = "0.16.1"
  
-@@ -255,3 +257,8 @@
+@@ -255,3 +260,8 @@
  [dev-dependencies.serde_json]
  version = "1.0.154"
  features = ["float_roundtrip"]
@@ -92,8 +101,8 @@ diff -r a/Cargo.toml b/Cargo.toml
 +[lints.rust]
 +warnings = "allow"
 diff -r a/assets/README.md b/assets/README.md
---- a/assets/README.md
-+++ b/assets/README.md
+--- a/assets/README.md	2026-12-28 04:30:44
++++ b/assets/README.md	2026-12-08 19:59:18
 @@ -2,7 +2,7 @@
  
  This directory contains renderer support files whose loading and provenance are owned by `merman-render`.
@@ -103,9 +112,209 @@ diff -r a/assets/README.md b/assets/README.md
  - `zenuml/*.svg` contains source-backed ZenUML symbols embedded into the Rust library with `include_str!`; [`zenuml/README.md`](zenuml/README.md) records their exact upstream version, hashes, and license.
  
  New assets must state whether they are loaded at runtime or embedded at compile time, remain within this crate's ownership boundary, and carry the required upstream provenance and license material.
+diff -r a/src/css.rs b/src/css.rs
+--- a/src/css.rs	1970-01-01 01:00:00
++++ b/src/css.rs	2026-12-28 04:28:04
+@@ -0,0 +1,196 @@
++// stencil patch: adapt merman-render's CSS tokenization and rule-list helpers
++// onto stencil-css + stencil-color instead of cssparser.
++
++use std::fmt;
++
++pub(crate) use stencil_css::{
++    BasicParseError, CowStr as CowRcStr, Delimiter, Parser, ParserState, SourceLocation,
++    SourcePosition, SyntaxError as ParseError, Token, parse_important, serialize_identifier,
++    serialize_name,
++};
++
++pub(crate) trait ToCss {
++    fn to_css_string(&self) -> String;
++}
++
++impl ToCss for Token<'_> {
++    fn to_css_string(&self) -> String {
++        Token::to_css_string(self)
++    }
++}
++
++pub(crate) struct CssStringWriter<'a, W: fmt::Write + ?Sized> {
++    inner: &'a mut W,
++}
++
++impl<'a, W: fmt::Write + ?Sized> CssStringWriter<'a, W> {
++    pub(crate) fn new(inner: &'a mut W) -> Self {
++        Self { inner }
++    }
++}
++
++impl<W: fmt::Write + ?Sized> fmt::Write for CssStringWriter<'_, W> {
++    fn write_str(&mut self, s: &str) -> fmt::Result {
++        stencil_css::serialize_string_contents(s, &mut self.inner)
++    }
++}
++
++pub(crate) mod color {
++    pub(crate) fn parse_named_color(name: &str) -> Result<(u8, u8, u8), ()> {
++        stencil_color::css::named(name)
++            .map(|rgb| (rgb.r(), rgb.g(), rgb.b()))
++            .ok_or(())
++    }
++
++    pub(crate) fn parse_hash_color(bytes: &[u8]) -> Result<(u8, u8, u8, u8), ()> {
++        let hex = std::str::from_utf8(bytes).map_err(|_| ())?;
++        if hex.starts_with('#') {
++            return Err(());
++        }
++        stencil_color::Rgba8::parse_hex(hex)
++            .map(|c| {
++                let [r, g, b, a] = c.0;
++                (r, g, b, a)
++            })
++            .ok_or(())
++    }
++}
++
++pub(crate) trait AtRuleParser<'i> {
++    type Prelude;
++    type AtRule;
++    type Error;
++
++    fn parse_prelude(
++        &mut self,
++        _name: CowRcStr<'i>,
++        _input: &mut Parser<'i>,
++    ) -> Result<Self::Prelude, ParseError<Self::Error>> {
++        Err(BasicParseError::AtRuleInvalid.into())
++    }
++
++    fn rule_without_block(
++        &mut self,
++        _prelude: Self::Prelude,
++        _start: &ParserState,
++    ) -> Result<Self::AtRule, ()> {
++        Err(())
++    }
++
++    fn parse_block(
++        &mut self,
++        _prelude: Self::Prelude,
++        _start: &ParserState,
++        _input: &mut Parser<'i>,
++    ) -> Result<Self::AtRule, ParseError<Self::Error>> {
++        Err(BasicParseError::AtRuleBodyInvalid.into())
++    }
++}
++
++pub(crate) trait QualifiedRuleParser<'i> {
++    type Prelude;
++    type QualifiedRule;
++    type Error;
++
++    fn parse_prelude(
++        &mut self,
++        _input: &mut Parser<'i>,
++    ) -> Result<Self::Prelude, ParseError<Self::Error>> {
++        Err(BasicParseError::QualifiedRuleInvalid.into())
++    }
++
++    fn parse_block(
++        &mut self,
++        _prelude: Self::Prelude,
++        _start: &ParserState,
++        _input: &mut Parser<'i>,
++    ) -> Result<Self::QualifiedRule, ParseError<Self::Error>> {
++        Err(BasicParseError::QualifiedRuleInvalid.into())
++    }
++}
++
++pub(crate) struct StyleSheetParser<'i, 'a, P> {
++    input: &'a mut Parser<'i>,
++    parser: &'a mut P,
++}
++
++impl<'i, 'a, P> StyleSheetParser<'i, 'a, P> {
++    pub(crate) fn new(input: &'a mut Parser<'i>, parser: &'a mut P) -> Self {
++        Self { input, parser }
++    }
++}
++
++impl<'i, P, R, E> Iterator for StyleSheetParser<'i, '_, P>
++where
++    P: QualifiedRuleParser<'i, QualifiedRule = R, Error = E>
++        + AtRuleParser<'i, AtRule = R, Error = E>,
++{
++    type Item = Result<R, (ParseError<E>, &'i str, SourceLocation)>;
++
++    fn next(&mut self) -> Option<Self::Item> {
++        let start = loop {
++            self.input.skip_whitespace();
++            let state = self.input.state();
++            match self.input.next() {
++                Ok(Token::CDO | Token::CDC) => continue,
++                Ok(_) => {
++                    self.input.reset(&state);
++                    break state;
++                }
++                Err(_) => return None,
++            }
++        };
++        let start_pos = start.position();
++        let start_loc = self.input.current_source_location();
++        let res = match self.input.next().cloned() {
++            Ok(Token::AtKeyword(name)) => {
++                let prelude = self.input.parse_until_before(
++                    Delimiter::CURLY_BRACKET_BLOCK | Delimiter::SEMICOLON,
++                    |sub| AtRuleParser::parse_prelude(self.parser, name, sub),
++                );
++                match self.input.next() {
++                    Ok(Token::CurlyBracketBlock) => match prelude {
++                        Ok(prelude) => self.input.parse_nested_block(|sub| {
++                            AtRuleParser::parse_block(self.parser, prelude, &start, sub)
++                        }),
++                        Err(err) => {
++                            let _ = self.input.parse_nested_block(|_| Ok::<(), ParseError<()>>(()));
++                            Err(err)
++                        }
++                    },
++                    Ok(Token::Semicolon) | Err(_) => match prelude {
++                        Ok(prelude) => AtRuleParser::rule_without_block(self.parser, prelude, &start)
++                            .map_err(|()| BasicParseError::AtRuleInvalid.into()),
++                        Err(err) => Err(err),
++                    },
++                    Ok(_) => Err(BasicParseError::AtRuleInvalid.into()),
++                }
++            }
++            Ok(_) => {
++                self.input.reset(&start);
++                let prelude = self
++                    .input
++                    .parse_until_before(Delimiter::CURLY_BRACKET_BLOCK, |sub| {
++                        QualifiedRuleParser::parse_prelude(self.parser, sub)
++                    });
++                match self.input.next() {
++                    Ok(Token::CurlyBracketBlock) => match prelude {
++                        Ok(prelude) => self.input.parse_nested_block(|sub| {
++                            QualifiedRuleParser::parse_block(self.parser, prelude, &start, sub)
++                        }),
++                        Err(err) => {
++                            let _ = self.input.parse_nested_block(|_| Ok::<(), ParseError<()>>(()));
++                            Err(err)
++                        }
++                    },
++                    _ => match prelude {
++                        Ok(_) => Err(BasicParseError::EndOfInput.into()),
++                        Err(err) => Err(err),
++                    },
++                }
++            }
++            Err(_) => return None,
++        };
++        Some(res.map_err(|err| (err, self.input.slice_from(start_pos), start_loc)))
++    }
++}
 diff -r a/src/family.rs b/src/family.rs
---- a/src/family.rs
-+++ b/src/family.rs
+--- a/src/family.rs	2026-12-28 04:30:44
++++ b/src/family.rs	2026-12-08 19:59:18
 @@ -2225,7 +2225,7 @@
      }
  
@@ -134,8 +343,8 @@ diff -r a/src/family.rs b/src/family.rs
              .descendants()
              .find(|node| {
 diff -r a/src/flowchart/node.rs b/src/flowchart/node.rs
---- a/src/flowchart/node.rs
-+++ b/src/flowchart/node.rs
+--- a/src/flowchart/node.rs	2026-12-28 04:30:44
++++ b/src/flowchart/node.rs	2026-12-08 19:59:18
 @@ -289,12 +289,10 @@
          let padding_y = if neo { 24.0 } else { padding };
          let h = label_height.max(0.0) + padding_y;
@@ -153,9 +362,22 @@ diff -r a/src/flowchart/node.rs b/src/flowchart/node.rs
          let radius = h / 2.0;
          let mut points = vec![(-w / 2.0 + radius, -h / 2.0), (w / 2.0 - radius, -h / 2.0)];
          points.extend(sampled_circle_points(
+diff -r a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-28 04:21:19
++++ b/src/lib.rs	2026-12-28 04:25:58
+@@ -34,6 +34,9 @@
+     )
+ )]
+ mod config;
++// stencil patch: adapter over stencil-css + stencil-color replacing cssparser.
++#[allow(dead_code)]
++mod css;
+ #[cfg(feature = "diagram-cynefin")]
+ pub mod cynefin;
+ #[cfg(any(
 diff -r a/src/math.rs b/src/math.rs
---- a/src/math.rs
-+++ b/src/math.rs
+--- a/src/math.rs	2026-12-28 04:30:44
++++ b/src/math.rs	2026-12-08 19:59:18
 @@ -14,7 +14,7 @@
  use std::collections::HashMap;
  use std::fmt::Write as _;
@@ -209,9 +431,73 @@ diff -r a/src/math.rs b/src/math.rs
              let mut width_em = 0.0_f64;
              let mut height_em = 0.0_f64;
              let mut line_count = 0;
+diff -r a/src/sequence/config.rs b/src/sequence/config.rs
+--- a/src/sequence/config.rs	2026-12-28 04:21:19
++++ b/src/sequence/config.rs	2026-12-28 04:26:36
+@@ -43,20 +43,20 @@
+     }
+ 
+     fn parse_font_weight(value: &Value) -> Option<String> {
+-        use cssparser::ToCss;
++        use crate::css::ToCss;
+ 
+         let raw = match value {
+             Value::String(value) => value.clone(),
+             Value::Number(value) => value.to_string(),
+             _ => return None,
+         };
+-        let mut parser = cssparser::Parser::new(&raw);
++        let mut parser = crate::css::Parser::new(&raw);
+         let token = parser.next().ok()?;
+         let css = match token {
+-            cssparser::Token::Number { value, .. } if (1.0..=1000.0).contains(value) => {
++            crate::css::Token::Number { value, .. } if (1.0..=1000.0).contains(value) => {
+                 token.to_css_string()
+             }
+-            cssparser::Token::Ident(value)
++            crate::css::Token::Ident(value)
+                 if [
+                     "normal",
+                     "bold",
+diff -r a/src/sequence/metrics.rs b/src/sequence/metrics.rs
+--- a/src/sequence/metrics.rs	2026-12-28 04:21:19
++++ b/src/sequence/metrics.rs	2026-12-28 04:26:36
+@@ -59,27 +59,27 @@
+ /// Accept the static family-list grammar using CSS tokens, including quoted semicolons and
+ /// escaped identifiers. A declaration separator is never a family value passed to CSSOM.
+ pub(crate) fn sequence_inline_font_family(style: &TextStyle) -> Option<String> {
+-    use cssparser::ToCss;
++    use crate::css::ToCss;
+     let family = style.font_family.as_deref()?;
+-    let mut parser = cssparser::Parser::new(family);
++    let mut parser = crate::css::Parser::new(family);
+     let mut has_name = false;
+     let mut quoted = false;
+     let mut css = String::new();
+     while !parser.is_exhausted() {
+         match parser.next() {
+-            Ok(token @ cssparser::Token::Ident(_)) if !quoted => {
++            Ok(token @ crate::css::Token::Ident(_)) if !quoted => {
+                 if has_name {
+                     css.push(' ');
+                 }
+                 css.push_str(&token.to_css_string());
+                 has_name = true;
+             }
+-            Ok(token @ cssparser::Token::QuotedString(_)) if !has_name => {
++            Ok(token @ crate::css::Token::QuotedString(_)) if !has_name => {
+                 css.push_str(&token.to_css_string());
+                 has_name = true;
+                 quoted = true;
+             }
+-            Ok(cssparser::Token::Comma) if has_name => {
++            Ok(crate::css::Token::Comma) if has_name => {
+                 css.push_str(", ");
+                 has_name = false;
+                 quoted = false;
 diff -r a/src/sequence/root_bounds.rs b/src/sequence/root_bounds.rs
---- a/src/sequence/root_bounds.rs
-+++ b/src/sequence/root_bounds.rs
+--- a/src/sequence/root_bounds.rs	2026-12-28 04:30:44
++++ b/src/sequence/root_bounds.rs	2026-12-08 19:59:18
 @@ -15,6 +15,10 @@
      pub(super) diagram_title: Option<&'a str>,
      pub(super) nodes: &'a [LayoutNode],
@@ -235,8 +521,8 @@ diff -r a/src/sequence/root_bounds.rs b/src/sequence/root_bounds.rs
              ctx.checkpoints.checkpoint_loop(edge_index)?;
              if e.id.starts_with("lifeline-") {
 diff -r a/src/sequence.rs b/src/sequence.rs
---- a/src/sequence.rs
-+++ b/src/sequence.rs
+--- a/src/sequence.rs	2026-12-28 04:30:44
++++ b/src/sequence.rs	2026-12-08 19:59:18
 @@ -519,6 +519,8 @@
          diagram_title,
          nodes: &nodes,
@@ -247,8 +533,8 @@ diff -r a/src/sequence.rs b/src/sequence.rs
          bounds_stop_x,
          actor_index: &actor_index,
 diff -r a/src/state/label.rs b/src/state/label.rs
---- a/src/state/label.rs
-+++ b/src/state/label.rs
+--- a/src/state/label.rs	2026-12-28 04:30:44
++++ b/src/state/label.rs	2026-12-08 19:59:18
 @@ -302,7 +302,7 @@
          assert!(html.contains(
              r#"<img src="x" style="display: flex; flex-direction: column; width: 100%;" />"#
@@ -258,9 +544,46 @@ diff -r a/src/state/label.rs b/src/state/label.rs
              .expect("State label fragment must be valid XHTML");
      }
  
+diff -r a/src/svg/fallback/cascade.rs b/src/svg/fallback/cascade.rs
+--- a/src/svg/fallback/cascade.rs	2026-12-28 04:21:19
++++ b/src/svg/fallback/cascade.rs	2026-12-28 04:26:36
+@@ -5,9 +5,9 @@
+     find_with_checkpoints, start_tag_name, trim_with_checkpoints,
+ };
+ use crate::text::{HtmlWhiteSpace, TextStyle};
+-use cssparser::{
+-    AtRuleParser, BasicParseErrorKind, CowRcStr, ParseError, Parser, ParserState,
+-    QualifiedRuleParser, StyleSheetParser, Token,
++use crate::css::{
++    AtRuleParser, BasicParseError, CowRcStr, ParseError, Parser, ParserState, QualifiedRuleParser,
++    StyleSheetParser, Token,
+ };
+ use merman_core::theme_color::ThemeColor;
+ use std::collections::{HashMap, HashSet};
+@@ -1528,9 +1528,9 @@
+     if value.starts_with('#') {
+         return value
+             .strip_prefix('#')
+-            .is_some_and(|hex| cssparser::color::parse_hash_color(hex.as_bytes()).is_ok());
++            .is_some_and(|hex| crate::css::color::parse_hash_color(hex.as_bytes()).is_ok());
+     }
+-    if cssparser::color::parse_named_color(value).is_ok() {
++    if crate::css::color::parse_named_color(value).is_ok() {
+         return true;
+     }
+     let Some(open) = value.find('(') else {
+@@ -1587,7 +1587,7 @@
+     loop {
+         match input.next_including_whitespace_and_comments() {
+             Ok(_) => {}
+-            Err(error) if matches!(&error.kind, BasicParseErrorKind::EndOfInput) => break,
++            Err(BasicParseError::EndOfInput) => break,
+             Err(error) => return Err(error.into()),
+         }
+     }
 diff -r a/src/svg/fallback.rs b/src/svg/fallback.rs
---- a/src/svg/fallback.rs
-+++ b/src/svg/fallback.rs
+--- a/src/svg/fallback.rs	2026-12-28 04:30:44
++++ b/src/svg/fallback.rs	2026-12-08 19:59:18
 @@ -397,10 +397,13 @@
                          .find(|(property, _)| property == "overflow")
                          .map_or("hidden", |(_, value)| value.as_str());
@@ -421,8 +744,8 @@ diff -r a/src/svg/fallback.rs b/src/svg/fallback.rs
                  .descendants()
                  .filter(|node| node.has_tag_name("text"))
 diff -r a/src/svg/icon_registry/xml.rs b/src/svg/icon_registry/xml.rs
---- a/src/svg/icon_registry/xml.rs
-+++ b/src/svg/icon_registry/xml.rs
+--- a/src/svg/icon_registry/xml.rs	2026-12-28 04:30:44
++++ b/src/svg/icon_registry/xml.rs	2026-12-08 19:59:18
 @@ -765,7 +765,7 @@
      retained_plan_bytes_used: usize,
      build_work_units_used: usize,
@@ -469,8 +792,8 @@ diff -r a/src/svg/icon_registry/xml.rs b/src/svg/icon_registry/xml.rs
      base_count: usize,
      maximum: usize,
 diff -r a/src/svg/parity/edge_label_geometry.rs b/src/svg/parity/edge_label_geometry.rs
---- a/src/svg/parity/edge_label_geometry.rs
-+++ b/src/svg/parity/edge_label_geometry.rs
+--- a/src/svg/parity/edge_label_geometry.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/edge_label_geometry.rs	2026-12-08 19:59:18
 @@ -111,19 +111,11 @@
          return dagre_anchor;
      }
@@ -527,8 +850,8 @@ diff -r a/src/svg/parity/edge_label_geometry.rs b/src/svg/parity/edge_label_geom
  
      #[test]
 diff -r a/src/svg/parity/flowchart/browser_measurement_tests.rs b/src/svg/parity/flowchart/browser_measurement_tests.rs
---- a/src/svg/parity/flowchart/browser_measurement_tests.rs
-+++ b/src/svg/parity/flowchart/browser_measurement_tests.rs
+--- a/src/svg/parity/flowchart/browser_measurement_tests.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/flowchart/browser_measurement_tests.rs	2026-12-08 19:59:18
 @@ -203,9 +203,9 @@
                  .join(format!("{name}.svg")),
          )
@@ -569,8 +892,8 @@ diff -r a/src/svg/parity/flowchart/browser_measurement_tests.rs b/src/svg/parity
                      .find_iter(n.attribute("d").unwrap())
                      .map(|m| m.as_str().parse::<f64>().unwrap())
 diff -r a/src/svg/parity/flowchart/label.rs b/src/svg/parity/flowchart/label.rs
---- a/src/svg/parity/flowchart/label.rs
-+++ b/src/svg/parity/flowchart/label.rs
+--- a/src/svg/parity/flowchart/label.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/flowchart/label.rs	2026-12-08 19:59:18
 @@ -298,7 +298,7 @@
                  (r"\\<span style='font-size:64px'>AVAVAV\\</span>", "AVAVAV"),
              ] {
@@ -590,8 +913,8 @@ diff -r a/src/svg/parity/flowchart/label.rs b/src/svg/parity/flowchart/label.rs
              .descendants()
              .find(|node| node.has_tag_name("span"))
 diff -r a/src/svg/parity/flowchart/svg_emit.rs b/src/svg/parity/flowchart/svg_emit.rs
---- a/src/svg/parity/flowchart/svg_emit.rs
-+++ b/src/svg/parity/flowchart/svg_emit.rs
+--- a/src/svg/parity/flowchart/svg_emit.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/flowchart/svg_emit.rs	2026-12-08 19:59:18
 @@ -796,7 +796,7 @@
              .to_string()
          };
@@ -602,8 +925,8 @@ diff -r a/src/svg/parity/flowchart/svg_emit.rs b/src/svg/parity/flowchart/svg_em
                  .descendants()
                  .find(|n| n.attribute("data-points").is_some())
 diff -r a/src/svg/parity/flowchart/viewbox_node_bounds.rs b/src/svg/parity/flowchart/viewbox_node_bounds.rs
---- a/src/svg/parity/flowchart/viewbox_node_bounds.rs
-+++ b/src/svg/parity/flowchart/viewbox_node_bounds.rs
+--- a/src/svg/parity/flowchart/viewbox_node_bounds.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/flowchart/viewbox_node_bounds.rs	2026-12-08 19:59:18
 @@ -619,7 +619,7 @@
                  true,
              );
@@ -659,8 +982,8 @@ diff -r a/src/svg/parity/flowchart/viewbox_node_bounds.rs b/src/svg/parity/flowc
                  let circle = doc
                      .descendants()
 diff -r a/src/svg/parity/requirement/render.rs b/src/svg/parity/requirement/render.rs
---- a/src/svg/parity/requirement/render.rs
-+++ b/src/svg/parity/requirement/render.rs
+--- a/src/svg/parity/requirement/render.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/requirement/render.rs	2026-12-08 19:59:18
 @@ -1773,7 +1773,7 @@
          assert_eq!(svg.matches(r#"marker-start="url(#"#).count(), 1, "{svg}");
          assert_eq!(svg.matches(r#"marker-end="url(#"#).count(), 1, "{svg}");
@@ -680,8 +1003,8 @@ diff -r a/src/svg/parity/requirement/render.rs b/src/svg/parity/requirement/rend
              document
                  .descendants()
 diff -r a/src/svg/parity/root_svg.rs b/src/svg/parity/root_svg.rs
---- a/src/svg/parity/root_svg.rs
-+++ b/src/svg/parity/root_svg.rs
+--- a/src/svg/parity/root_svg.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/root_svg.rs	2026-12-08 19:59:18
 @@ -1445,7 +1445,7 @@
              .unwrap();
  
@@ -692,8 +1015,8 @@ diff -r a/src/svg/parity/root_svg.rs b/src/svg/parity/root_svg.rs
          assert_eq!(root.attribute("id"), Some(diagram_id.as_str()));
          assert_eq!(root.attribute("viewBox"), Some("1 2 30 40"));
 diff -r a/src/svg/parity/sequence/block_text.rs b/src/svg/parity/sequence/block_text.rs
---- a/src/svg/parity/sequence/block_text.rs
-+++ b/src/svg/parity/sequence/block_text.rs
+--- a/src/svg/parity/sequence/block_text.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/sequence/block_text.rs	2026-12-08 19:59:18
 @@ -309,7 +309,7 @@
                      .unwrap();
                  }
@@ -704,8 +1027,8 @@ diff -r a/src/svg/parity/sequence/block_text.rs b/src/svg/parity/sequence/block_
                      .descendants()
                      .filter(|n| n.has_tag_name("text"))
 diff -r a/src/svg/parity/sequence/messages.rs b/src/svg/parity/sequence/messages.rs
---- a/src/svg/parity/sequence/messages.rs
-+++ b/src/svg/parity/sequence/messages.rs
+--- a/src/svg/parity/sequence/messages.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/sequence/messages.rs	2026-12-08 19:59:18
 @@ -713,7 +713,7 @@
              )
              .unwrap();
@@ -716,8 +1039,8 @@ diff -r a/src/svg/parity/sequence/messages.rs b/src/svg/parity/sequence/messages
                  .descendants()
                  .filter(|n| n.has_tag_name("text"))
 diff -r a/src/svg/parity/sequence/notes.rs b/src/svg/parity/sequence/notes.rs
---- a/src/svg/parity/sequence/notes.rs
-+++ b/src/svg/parity/sequence/notes.rs
+--- a/src/svg/parity/sequence/notes.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/sequence/notes.rs	2026-12-08 19:59:18
 @@ -208,7 +208,7 @@
              )
              .unwrap();
@@ -728,8 +1051,8 @@ diff -r a/src/svg/parity/sequence/notes.rs b/src/svg/parity/sequence/notes.rs
                  .descendants()
                  .filter(|n| n.has_tag_name("text"))
 diff -r a/src/svg/parity/state/render.rs b/src/svg/parity/state/render.rs
---- a/src/svg/parity/state/render.rs
-+++ b/src/svg/parity/state/render.rs
+--- a/src/svg/parity/state/render.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/state/render.rs	2026-12-08 19:59:18
 @@ -1084,10 +1084,10 @@
              })
          };
@@ -753,8 +1076,8 @@ diff -r a/src/svg/parity/state/render.rs b/src/svg/parity/state/render.rs
                      .descendants()
                      .find(|node| node.attribute("class") == Some("edgeLabels"))
 diff -r a/src/svg/parity/usecase/shapes.rs b/src/svg/parity/usecase/shapes.rs
---- a/src/svg/parity/usecase/shapes.rs
-+++ b/src/svg/parity/usecase/shapes.rs
+--- a/src/svg/parity/usecase/shapes.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/usecase/shapes.rs	2026-12-08 19:59:18
 @@ -402,30 +402,40 @@
      // The fragment is our own complete label group, so byte ranges can be applied
      // without reparsing the entire diagram or depending on literal label content.
@@ -814,8 +1137,8 @@ diff -r a/src/svg/parity/usecase/shapes.rs b/src/svg/parity/usecase/shapes.rs
      }
      Ok(())
 diff -r a/src/svg/parity/util.rs b/src/svg/parity/util.rs
---- a/src/svg/parity/util.rs
-+++ b/src/svg/parity/util.rs
+--- a/src/svg/parity/util.rs	2026-12-28 04:30:44
++++ b/src/svg/parity/util.rs	2026-12-08 19:59:18
 @@ -778,7 +778,7 @@
  
          let xml = format!("<text>{expected}</text>");
@@ -826,9 +1149,12 @@ diff -r a/src/svg/parity/util.rs b/src/svg/parity/util.rs
      }
  
 diff -r a/src/svg/pipeline/builtin/attr_sanitize.rs b/src/svg/pipeline/builtin/attr_sanitize.rs
---- a/src/svg/pipeline/builtin/attr_sanitize.rs
-+++ b/src/svg/pipeline/builtin/attr_sanitize.rs
-@@ -3,6 +3,8 @@
+--- a/src/svg/pipeline/builtin/attr_sanitize.rs	2026-12-28 04:30:44
++++ b/src/svg/pipeline/builtin/attr_sanitize.rs	2026-12-28 04:26:36
+@@ -1,8 +1,10 @@
+ use crate::Result;
+-use cssparser::{Delimiter, Parser};
++use crate::css::{Delimiter, Parser};
  use merman_core::svg_security::{MermaidSvgUriRepresentation, admit_mermaid_svg_uri_attribute};
  use std::borrow::Cow;
  use std::convert::Infallible;
@@ -882,6 +1208,24 @@ diff -r a/src/svg/pipeline/builtin/attr_sanitize.rs b/src/svg/pipeline/builtin/a
  }
  
  fn normalize_px_attribute(name: &str, value: &str) -> Option<String> {
+@@ -639,7 +626,7 @@
+ 
+     while !parser.is_exhausted() {
+         checkpoint()?;
+-        let declaration = parser.parse_until_after(Delimiter::Semicolon, |declaration| {
++        let declaration = parser.parse_until_after(Delimiter::SEMICOLON, |declaration| {
+             let property = declaration.expect_ident_cloned()?.to_string();
+             declaration.expect_colon()?;
+             let value_start = declaration.position();
+@@ -647,7 +634,7 @@
+             // sanitizer below validates the raw value after this iterative boundary scan.
+             while declaration.next_including_whitespace().is_ok() {}
+             let value = declaration.slice_from(value_start).trim().to_string();
+-            Ok::<_, cssparser::ParseError<()>>((property, value))
++            Ok::<_, crate::css::ParseError<()>>((property, value))
+         });
+         checkpoint()?;
+         if let Ok(declaration) = declaration {
 @@ -1201,7 +1188,7 @@
          let svg = r#"<svg><text style="font-family:&quot;a;b&quot;,sans-serif;--data:url(data:image/png;base64,AAAA);stroke:#333"/></svg>"#;
  
@@ -891,9 +1235,138 @@ diff -r a/src/svg/pipeline/builtin/attr_sanitize.rs b/src/svg/pipeline/builtin/a
  
          assert!(
              out.contains("font-family:&quot;a;b&quot;,sans-serif"),
+diff -r a/src/svg/pipeline/builtin/css_sanitize.rs b/src/svg/pipeline/builtin/css_sanitize.rs
+--- a/src/svg/pipeline/builtin/css_sanitize.rs	2026-12-28 04:21:19
++++ b/src/svg/pipeline/builtin/css_sanitize.rs	2026-12-28 04:26:36
+@@ -1,6 +1,6 @@
+ use crate::Result;
+-use cssparser::{
+-    AtRuleParser, BasicParseErrorKind, CowRcStr, ParseError, Parser, ParserState,
++use crate::css::{
++    AtRuleParser, BasicParseError, CowRcStr, Delimiter, ParseError, Parser, ParserState,
+     QualifiedRuleParser, SourcePosition, StyleSheetParser, ToCss, Token,
+ };
+ use std::borrow::Cow;
+@@ -511,7 +511,7 @@
+             return Ok(output);
+         }
+ 
+-        let declaration = input.parse_until_after(cssparser::Delimiter::Semicolon, |declaration| {
++        let declaration = input.parse_until_after(Delimiter::SEMICOLON, |declaration| {
+             let prefix_start = declaration.position();
+             let property = declaration.expect_ident_cloned()?;
+             declaration.expect_colon()?;
+@@ -575,7 +575,7 @@
+         let token_start = input.position();
+         let token = match input.next_including_whitespace_and_comments() {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
++            Err(BasicParseError::EndOfInput) => {
+                 output.push_str(input.slice_from(token_start));
+                 return Ok(output);
+             }
+@@ -792,7 +792,7 @@
+         control.step()?;
+         let token = match input.next_including_whitespace() {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => return Ok(()),
++            Err(BasicParseError::EndOfInput) => return Ok(()),
+             Err(error) => return Err(error.into()),
+         };
+         if matches!(
+@@ -828,9 +828,9 @@
+     control: &mut CssParseControl<'_>,
+ ) -> std::result::Result<bool, CssViolation> {
+     let mut parser = Parser::new(selector);
+-    parser_contains_root_selector(&mut parser, depth, control).map_err(|error| match error.kind {
+-        cssparser::ParseErrorKind::Custom(violation) => violation,
+-        cssparser::ParseErrorKind::Basic(_) => CssViolation::BadToken,
++    parser_contains_root_selector(&mut parser, depth, control).map_err(|error| match error {
++        ParseError::Custom(violation) => violation,
++        ParseError::Basic(_) => CssViolation::BadToken,
+     })
+ }
+ 
+@@ -844,7 +844,7 @@
+         control.step()?;
+         let token = match input.next_including_whitespace() {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
++            Err(BasicParseError::EndOfInput) => {
+                 return Ok(false);
+             }
+             Err(error) => return Err(error.into()),
+@@ -882,10 +882,7 @@
+ }
+ 
+ fn is_cancelled_parse_error(error: &ParseError<CssViolation>) -> bool {
+-    matches!(
+-        &error.kind,
+-        cssparser::ParseErrorKind::Custom(CssViolation::Cancelled)
+-    )
++    matches!(error, ParseError::Custom(CssViolation::Cancelled))
+ }
+ 
+ fn format_parse_error(error: ParseError<CssViolation>) -> String {
 diff -r a/src/svg/pipeline/builtin/id_rebase.rs b/src/svg/pipeline/builtin/id_rebase.rs
---- a/src/svg/pipeline/builtin/id_rebase.rs
-+++ b/src/svg/pipeline/builtin/id_rebase.rs
+--- a/src/svg/pipeline/builtin/id_rebase.rs	2026-12-28 04:30:44
++++ b/src/svg/pipeline/builtin/id_rebase.rs	2026-12-28 04:26:36
+@@ -3,8 +3,8 @@
+     is_svg_idref_attribute, validate_well_formed_svg_with_controls,
+ };
+ use crate::{Error, Result};
+-use cssparser::{
+-    BasicParseErrorKind, CssStringWriter, Parser, SourcePosition, Token, serialize_identifier,
++use crate::css::{
++    BasicParseError, CssStringWriter, Parser, SourcePosition, Token, serialize_identifier,
+     serialize_name,
+ };
+ use quick_xml::XmlVersion;
+@@ -753,7 +753,7 @@
+         cadence.checkpoint()?;
+         let token = match token {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
++            Err(BasicParseError::EndOfInput) => {
+                 write_rebased(output, input.slice_from(start))?;
+                 break;
+             }
+@@ -804,7 +804,7 @@
+                         Ok(()) => Ok(()),
+                         Err(error) => {
+                             rewrite_error = Some(error);
+-                            Err(cssparser::ParseError::<()>::custom(()))
++                            Err(crate::css::ParseError::<()>::custom(()))
+                         }
+                     }
+                 });
+@@ -839,7 +839,7 @@
+                         Ok(()) => Ok(()),
+                         Err(error) => {
+                             rewrite_error = Some(error);
+-                            Err(cssparser::ParseError::<()>::custom(()))
++                            Err(crate::css::ParseError::<()>::custom(()))
+                         }
+                     }
+                 });
+@@ -888,7 +888,7 @@
+         cadence.checkpoint()?;
+         let token = match token {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
++            Err(BasicParseError::EndOfInput) => {
+                 write_rebased(output, input.slice_from(start))?;
+                 break;
+             }
+@@ -1108,7 +1108,7 @@
+         cadence.checkpoint()?;
+         let token = match token {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
++            Err(BasicParseError::EndOfInput) => {
+                 break input.position();
+             }
+             Err(error) => return Err(rebase_error(format!("invalid CSS URL: {error:?}"))),
 @@ -1200,7 +1200,7 @@
          ] {
              assert!(output.contains(expected), "missing {expected:?}: {output}");
@@ -932,9 +1405,81 @@ diff -r a/src/svg/pipeline/builtin/id_rebase.rs b/src/svg/pipeline/builtin/id_re
  
      #[test]
 diff -r a/src/svg/pipeline/builtin/id_suffix.rs b/src/svg/pipeline/builtin/id_suffix.rs
---- a/src/svg/pipeline/builtin/id_suffix.rs
-+++ b/src/svg/pipeline/builtin/id_suffix.rs
-@@ -346,7 +346,7 @@
+--- a/src/svg/pipeline/builtin/id_suffix.rs	2026-12-28 04:30:44
++++ b/src/svg/pipeline/builtin/id_suffix.rs	2026-12-28 04:26:54
+@@ -15,7 +15,7 @@
+ 
+ use crate::svg::pipeline::SvgPostprocessExecution;
+ use crate::{Error, Result};
+-use cssparser::{Delimiter, ParseErrorKind, Parser, ToCss, Token};
++use crate::css::{BasicParseError, Delimiter, ParseError, Parser, ToCss, Token};
+ use quick_xml::{Reader, events::Event};
+ use std::borrow::Cow;
+ 
+@@ -23,9 +23,9 @@
+     Error::svg_postprocess("lower-id-suffix-selectors", format!("{message:?}"))
+ }
+ 
+-fn css_error(parse_error: cssparser::ParseError<Error>) -> Error {
+-    match parse_error.kind {
+-        ParseErrorKind::Custom(error) => error,
++fn css_error(parse_error: ParseError<Error>) -> Error {
++    match parse_error {
++        ParseError::Custom(error) => error,
+         _ => error(parse_error),
+     }
+ }
+@@ -143,15 +143,14 @@
+     input: &mut Parser<'_>,
+     execution: SvgPostprocessExecution<'_>,
+     depth: u8,
+-) -> std::result::Result<(), cssparser::ParseError<Error>> {
++) -> std::result::Result<(), crate::css::ParseError<Error>> {
+     loop {
+         execution
+             .checkpoint()
+-            .map_err(cssparser::ParseError::custom)?;
++            .map_err(crate::css::ParseError::custom)?;
+         let token = match input.next_including_whitespace_and_comments() {
+             Ok(token) => token.clone(),
+-            Err(parse_error)
+-                if matches!(parse_error.kind, cssparser::BasicParseErrorKind::EndOfInput) =>
++            Err(BasicParseError::EndOfInput) =>
+             {
+                 return Ok(());
+             }
+@@ -165,7 +164,7 @@
+                 | Token::CurlyBracketBlock
+         ) {
+             if depth == 64 {
+-                return Err(cssparser::ParseError::custom(error("CSS nesting limit")));
++                return Err(crate::css::ParseError::custom(error("CSS nesting limit")));
+             }
+             input.parse_nested_block(|nested| consume_values(nested, execution, depth + 1))?;
+         }
+@@ -241,7 +240,7 @@
+     while !input.is_exhausted() {
+         execution.checkpoint()?;
+         let selector = input
+-            .parse_until_before(Delimiter::Comma, |branch| {
++            .parse_until_before(Delimiter::COMMA, |branch| {
+                 let start = branch.position();
+                 consume_values(branch, execution, 0)?;
+                 Ok(branch.slice_from(start).to_string())
+@@ -279,10 +278,10 @@
+                 let suffix = input
+                     .parse_nested_block(|attribute| {
+                         if attribute.expect_ident()?.as_ref() != "id" {
+-                            return Err(cssparser::ParseError::<()>::custom(()));
++                            return Err(crate::css::ParseError::<()>::custom(()));
+                         }
+                         if *attribute.next()? != Token::SuffixMatch {
+-                            return Err(cssparser::ParseError::<()>::custom(()));
++                            return Err(crate::css::ParseError::<()>::custom(()));
+                         }
+                         let suffix = attribute.expect_ident_or_string()?.to_string();
+                         attribute.expect_exhausted()?;
+@@ -346,7 +345,7 @@
      fn expands_actual_ids_and_keeps_selector_context_and_declarations() {
          let svg = r#"<svg><style>defs [id$='-arrowhead'] path,[id$='-missing'],.fallback{fill:transparent!important;stroke:red}</style><g id='b-arrowhead'/><g id='a-arrowhead'/></svg>"#;
          let out = lower(svg);
@@ -943,7 +1488,7 @@ diff -r a/src/svg/pipeline/builtin/id_suffix.rs b/src/svg/pipeline/builtin/id_su
          let css = doc
              .descendants()
              .find(|n| n.has_tag_name("style"))
-@@ -381,7 +381,7 @@
+@@ -381,7 +380,7 @@
      fn handles_cdata_entities_and_escaped_id_values() {
          let svg = r#"<svg><style><![CDATA[[id$='-end']{fill:red}]]></style><path id='a&quot;&amp;-end'/></svg>"#;
          let out = lower(svg);
@@ -952,7 +1497,7 @@ diff -r a/src/svg/pipeline/builtin/id_suffix.rs b/src/svg/pipeline/builtin/id_su
          let css = doc
              .descendants()
              .find(|n| n.has_tag_name("style"))
-@@ -410,7 +410,7 @@
+@@ -410,7 +409,7 @@
              .with_postprocessor(ScopedCssPostprocessor::new(css))
              .process_to_string(svg, &session)
              .unwrap();
@@ -961,7 +1506,7 @@ diff -r a/src/svg/pipeline/builtin/id_suffix.rs b/src/svg/pipeline/builtin/id_su
          let css = doc
              .descendants()
              .find(|n| n.has_tag_name("style"))
-@@ -474,7 +474,7 @@
+@@ -474,7 +473,7 @@
              .with_rebased_ids("embed")
              .process_to_string(svg, &session)
              .unwrap();
@@ -970,9 +1515,96 @@ diff -r a/src/svg/pipeline/builtin/id_suffix.rs b/src/svg/pipeline/builtin/id_su
          let id = doc
              .descendants()
              .find(|n| n.has_tag_name("path"))
+diff -r a/src/svg/pipeline/builtin/root_background.rs b/src/svg/pipeline/builtin/root_background.rs
+--- a/src/svg/pipeline/builtin/root_background.rs	2026-12-28 04:21:19
++++ b/src/svg/pipeline/builtin/root_background.rs	2026-12-28 04:26:36
+@@ -1,5 +1,5 @@
+ use crate::Result;
+-use cssparser::{Delimiter, Parser};
++use crate::css::{Delimiter, Parser};
+ use std::borrow::Cow;
+ 
+ use super::util::{escape_xml_attr, find_quoted_attr_value_span, find_tag_end};
+@@ -104,10 +104,10 @@
+     let mut replaced = false;
+ 
+     while !parser.is_exhausted() {
+-        let declaration = parser.parse_until_after(Delimiter::Semicolon, |declaration| {
++        let declaration = parser.parse_until_after(Delimiter::SEMICOLON, |declaration| {
+             let start = declaration.position();
+             while declaration.next_including_whitespace().is_ok() {}
+-            Ok::<_, cssparser::ParseError<()>>(declaration.slice_from(start).trim().to_string())
++            Ok::<_, crate::css::ParseError<()>>(declaration.slice_from(start).trim().to_string())
+         });
+         let Ok(trimmed) = declaration else {
+             continue;
+diff -r a/src/svg/pipeline/builtin/scoped_css/rewrite.rs b/src/svg/pipeline/builtin/scoped_css/rewrite.rs
+--- a/src/svg/pipeline/builtin/scoped_css/rewrite.rs	2026-12-28 04:21:19
++++ b/src/svg/pipeline/builtin/scoped_css/rewrite.rs	2026-12-28 04:26:36
+@@ -1,8 +1,8 @@
+ use crate::svg::pipeline::SvgPostprocessExecution;
+ use crate::{Error, Result};
+-use cssparser::{
+-    AtRuleParser, BasicParseErrorKind, CowRcStr, Delimiter, ParseError, ParseErrorKind, Parser,
+-    ParserState, QualifiedRuleParser, StyleSheetParser, Token,
++use crate::css::{
++    AtRuleParser, BasicParseError, CowRcStr, Delimiter, ParseError, Parser, ParserState,
++    QualifiedRuleParser, StyleSheetParser, Token,
+ };
+ use std::fmt;
+ 
+@@ -173,7 +173,7 @@
+         cadence.step()?;
+         let token = match input.next_including_whitespace_and_comments() {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
++            Err(BasicParseError::EndOfInput) => {
+                 if let Some(expected_close) = expected_close
+                     && source
+                         .as_bytes()
+@@ -484,7 +484,7 @@
+         let token_start = input.position().byte_index();
+         let token = match input.next_including_whitespace_and_comments() {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
++            Err(BasicParseError::EndOfInput) => {
+                 write_selector_part(
+                     &selector[part_start..],
+                     body,
+@@ -701,7 +701,7 @@
+         let token_start = input.position();
+         let token = match input.next_including_whitespace_and_comments() {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => return Ok(()),
++            Err(BasicParseError::EndOfInput) => return Ok(()),
+             Err(error) => return Err(error.into()),
+         };
+         let token_end = input.position();
+@@ -760,7 +760,7 @@
+         {
+             continue;
+         }
+-        let allowed = parser.parse_until_after(Delimiter::Semicolon, |declaration| {
++        let allowed = parser.parse_until_after(Delimiter::SEMICOLON, |declaration| {
+             cadence.step()?;
+             let property = declaration.expect_ident_cloned()?;
+             declaration.expect_colon()?;
+@@ -789,9 +789,9 @@
+ }
+ 
+ fn map_scoped_css_parse_error(error: ParseError<Error>) -> Error {
+-    match error.kind {
+-        ParseErrorKind::Custom(error) => error,
+-        ParseErrorKind::Basic(error) => {
++    match error {
++        ParseError::Custom(error) => error,
++        ParseError::Basic(error) => {
+             Error::svg_postprocess("scoped-css", format!("invalid scoped CSS: {error}"))
+         }
+     }
 diff -r a/src/svg/pipeline/embedding.rs b/src/svg/pipeline/embedding.rs
---- a/src/svg/pipeline/embedding.rs
-+++ b/src/svg/pipeline/embedding.rs
+--- a/src/svg/pipeline/embedding.rs	2026-12-28 04:30:44
++++ b/src/svg/pipeline/embedding.rs	2026-12-08 19:59:18
 @@ -16,12 +16,13 @@
          return Ok(svg);
      }
@@ -1019,8 +1651,8 @@ diff -r a/src/svg/pipeline/embedding.rs b/src/svg/pipeline/embedding.rs
                  .descendants()
                  .filter(|node| node.attribute("id") == Some("embed-node"))
 diff -r a/src/svg/pipeline/mod.rs b/src/svg/pipeline/mod.rs
---- a/src/svg/pipeline/mod.rs
-+++ b/src/svg/pipeline/mod.rs
+--- a/src/svg/pipeline/mod.rs	2026-12-28 04:30:44
++++ b/src/svg/pipeline/mod.rs	2026-12-08 19:59:18
 @@ -804,7 +804,7 @@
                  .process_to_string(svg, &session)
                  .unwrap();
@@ -1040,8 +1672,8 @@ diff -r a/src/svg/pipeline/mod.rs b/src/svg/pipeline/mod.rs
                      .descendants()
                      .find(|node| node.attribute("id") == Some("inline-exact"))
 diff -r a/src/svg/pipeline/preset.rs b/src/svg/pipeline/preset.rs
---- a/src/svg/pipeline/preset.rs
-+++ b/src/svg/pipeline/preset.rs
+--- a/src/svg/pipeline/preset.rs	2026-12-28 04:30:44
++++ b/src/svg/pipeline/preset.rs	2026-12-08 19:59:18
 @@ -229,7 +229,7 @@
              .into_string();
  
@@ -1052,8 +1684,18 @@ diff -r a/src/svg/pipeline/preset.rs b/src/svg/pipeline/preset.rs
              .descendants()
              .find(|node| node.has_tag_name("circle"))
 diff -r a/src/svg/pipeline/static_validation.rs b/src/svg/pipeline/static_validation.rs
---- a/src/svg/pipeline/static_validation.rs
-+++ b/src/svg/pipeline/static_validation.rs
+--- a/src/svg/pipeline/static_validation.rs	2026-12-28 04:30:44
++++ b/src/svg/pipeline/static_validation.rs	2026-12-28 04:27:39
+@@ -1,7 +1,7 @@
+ use crate::resources::{RenderResourcePolicy, ResourceLimitId};
+ use crate::{Error, Result};
+-use cssparser::{
+-    AtRuleParser, BasicParseErrorKind, CowRcStr, ParseError, ParseErrorKind, Parser, ParserState,
++use crate::css::{
++    AtRuleParser, BasicParseError, CowRcStr, Delimiter, ParseError, Parser, ParserState,
+     QualifiedRuleParser, StyleSheetParser, Token,
+ };
+ use std::collections::{BTreeSet, HashMap};
 @@ -80,7 +80,7 @@
      let limits = execution.resource_policy();
      let mut checkpoint = || execution.checkpoint();
@@ -1117,9 +1759,93 @@ diff -r a/src/svg/pipeline/static_validation.rs b/src/svg/pipeline/static_valida
      execution: SvgPostprocessExecution<'_>,
  ) -> Result<bool> {
      let mut checkpoint = || execution.checkpoint();
+@@ -676,9 +676,9 @@
+             root_dimension_limit,
+             control,
+         )
+-        .map_err(|error| match error.kind {
+-            ParseErrorKind::Custom(message) => message,
+-            ParseErrorKind::Basic(error) => {
++        .map_err(|error| match error {
++            ParseError::Custom(message) => message,
++            ParseError::Basic(error) => {
+                 format!("rendered SVG contains invalid scoped CSS: {error}")
+             }
+         })
+@@ -902,7 +902,7 @@
+         css_parse_checkpoint(control)?;
+         let token = match input.next_including_whitespace_and_comments() {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
++            Err(BasicParseError::EndOfInput) => {
+                 if saw_root && !expects_root {
+                     return Ok(SelectorScope {
+                         targets_root: any_targets_root || current_targets_root,
+@@ -976,9 +976,9 @@
+     run_css_validation(execution, |control| {
+         let mut input = Parser::new(css);
+         validate_root_layout_declarations(&mut input, 0, root_dimension_limit, control).map_err(
+-            |error| match error.kind {
+-                ParseErrorKind::Custom(message) => message,
+-                ParseErrorKind::Basic(error) => {
++            |error| match error {
++                ParseError::Custom(message) => message,
++                ParseError::Basic(error) => {
+                     format!("rendered SVG contains invalid root CSS: {error}")
+                 }
+             },
+@@ -1010,7 +1010,7 @@
+     }
+     while !input.is_exhausted() {
+         css_parse_checkpoint(control)?;
+-        input.parse_until_after(cssparser::Delimiter::Semicolon, |declaration| {
++        input.parse_until_after(Delimiter::SEMICOLON, |declaration| {
+             css_parse_checkpoint(control)?;
+             let property = declaration.expect_ident_cloned()?;
+             declaration.expect_colon()?;
+@@ -1261,7 +1261,7 @@
+         css_parse_checkpoint(control)?;
+         let token = match input.next_including_whitespace_and_comments() {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => return Ok(()),
++            Err(BasicParseError::EndOfInput) => return Ok(()),
+             Err(error) => return Err(error.into()),
+         };
+         if matches!(
+@@ -1293,7 +1293,7 @@
+         css_checkpoint(control)?;
+         let token = match input.next_including_whitespace_and_comments() {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => return Ok(()),
++            Err(BasicParseError::EndOfInput) => return Ok(()),
+             Err(error) => return Err(format!("rendered SVG contains invalid CSS: {error:?}")),
+         };
+         match token {
+@@ -1336,9 +1336,9 @@
+ }
+ 
+ fn nested_css_error(error: ParseError<String>, context: &str) -> String {
+-    match error.kind {
+-        ParseErrorKind::Custom(message) => message,
+-        ParseErrorKind::Basic(error) => {
++    match error {
++        ParseError::Custom(message) => message,
++        ParseError::Basic(error) => {
+             format!("rendered SVG contains an invalid CSS {context}: {error}")
+         }
+     }
+@@ -1355,7 +1355,7 @@
+         css_checkpoint(control)?;
+         let token = match input.next_including_whitespace_and_comments() {
+             Ok(token) => token.clone(),
+-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => break,
++            Err(BasicParseError::EndOfInput) => break,
+             Err(error) => {
+                 return Err(format!(
+                     "rendered SVG contains an invalid CSS URL: {error:?}"
 diff -r a/src/text/deterministic.rs b/src/text/deterministic.rs
---- a/src/text/deterministic.rs
-+++ b/src/text/deterministic.rs
+--- a/src/text/deterministic.rs	2026-12-28 04:30:44
++++ b/src/text/deterministic.rs	2026-12-08 19:59:18
 @@ -22,12 +22,20 @@
  struct LineWidthAccumulator {
      heuristic_em: f64,
@@ -1255,8 +1981,8 @@ diff -r a/src/text/deterministic.rs b/src/text/deterministic.rs
          Self::measure_wrapped_impl_with_width(
              text,
 diff -r a/src/text/markdown_label.rs b/src/text/markdown_label.rs
---- a/src/text/markdown_label.rs
-+++ b/src/text/markdown_label.rs
+--- a/src/text/markdown_label.rs	2026-12-28 04:30:44
++++ b/src/text/markdown_label.rs	2026-12-08 19:59:18
 @@ -586,7 +586,7 @@
  /// malformed fragment remains on the structured HTML path.
  pub(crate) fn mermaid_xhtml_label_plain_text(fragment: &str) -> Option<String> {
@@ -1293,9 +2019,49 @@ diff -r a/src/text/markdown_label.rs b/src/text/markdown_label.rs
          let spans: Vec<_> = document
              .descendants()
              .filter(|node| node.has_tag_name("span"))
+diff -r a/src/text/metrics.rs b/src/text/metrics.rs
+--- a/src/text/metrics.rs	2026-12-28 04:21:19
++++ b/src/text/metrics.rs	2026-12-28 04:26:36
+@@ -2670,7 +2670,7 @@
+     unsupported_properties: &[&str],
+     control: &merman_core::OperationControl,
+ ) -> Result<Option<String>, merman_core::OperationCancelled> {
+-    use cssparser::{Delimiter, Parser};
++    use crate::css::{Delimiter, Parser};
+     use quick_xml::{Reader, events::Event};
+ 
+     control.checkpoint()?;
+@@ -2720,15 +2720,15 @@
+         let mut declarations = Parser::new(&style);
+         while !declarations.is_exhausted() {
+             control.checkpoint()?;
+-            let declaration = declarations.parse_until_after(Delimiter::Semicolon, |declaration| {
++            let declaration = declarations.parse_until_after(Delimiter::SEMICOLON, |declaration| {
+                 let property = declaration.expect_ident_cloned()?.to_ascii_lowercase();
+                 declaration.expect_colon()?;
+                 let first = declaration.next().ok().cloned();
+                 let inherits = matches!(
+                     &first,
+-                    Some(cssparser::Token::Ident(value)) if value.eq_ignore_ascii_case("inherit")
++                    Some(crate::css::Token::Ident(value)) if value.eq_ignore_ascii_case("inherit")
+                 ) && (declaration.is_exhausted()
+-                    || (declaration.try_parse(cssparser::parse_important).is_ok()
++                    || (declaration.try_parse(crate::css::parse_important).is_ok()
+                         && declaration.is_exhausted()));
+                 while declaration.next().is_ok() {}
+                 // Inheritance can override the intrinsic emphasis or code face modeled below.
+@@ -2738,7 +2738,7 @@
+                     "code" => matches!(property.as_str(), "font-family" | "font"),
+                     _ => false,
+                 };
+-                Ok::<_, cssparser::ParseError<()>>((
++                Ok::<_, crate::css::ParseError<()>>((
+                     property,
+                     first.is_some(),
+                     inherits && !overrides_element,
 diff -r a/src/xml.rs b/src/xml.rs
---- a/src/xml.rs
-+++ b/src/xml.rs
+--- a/src/xml.rs	2026-12-28 04:30:44
++++ b/src/xml.rs	2026-12-08 19:59:18
 @@ -395,7 +395,7 @@
  
          let rooted = format!("<root>{normalized}</root>");
@@ -1314,3 +2080,15 @@ diff -r a/src/xml.rs b/src/xml.rs
          let input = document
              .descendants()
              .find(|node| node.has_tag_name("input"))
+diff -r a/src/zenuml.rs b/src/zenuml.rs
+--- a/src/zenuml.rs	2026-12-28 04:21:19
++++ b/src/zenuml.rs	2026-12-28 04:26:36
+@@ -2242,7 +2242,7 @@
+ 
+ fn is_zenuml_css_color(value: &str) -> bool {
+     value.bytes().all(|byte| !byte.is_ascii_uppercase())
+-        && cssparser::color::parse_named_color(value).is_ok()
++        && crate::css::color::parse_named_color(value).is_ok()
+ }
+ 
+ fn resolve_bracket_emojis(values: &[String]) -> Vec<(String, &'static str)> {

@@ -16,6 +16,9 @@ pub const HEAD_BYTES: usize = 8192;
 /// Window for git's NUL heuristic, applied after known file signatures.
 pub const BINARY_HEAD_BYTES: usize = 8000;
 
+/// Maximum leading bytes examined for a file's interpreter line.
+pub const SHEBANG_HEAD_BYTES: usize = 256;
+
 /// Whether a text editor needs bytes rather than decoded text. UTF-16 BOMs
 /// allow NULs; a PDF's metadata can fill the whole head without one.
 pub fn sniff_binary(head: &[u8]) -> bool {
@@ -266,6 +269,17 @@ impl FileType {
 			None if !head.is_empty() && sniff_binary(head) => hint.filter(|h| !h.is_text()),
 			None => hint,
 		}
+	}
+
+	/// The canonical language token from the shebang of a file whose name
+	/// does not identify a type; used by file editors and previews.
+	pub fn shebang_language(path: &Path, head: &[u8]) -> Option<&'static str> {
+		let head = &head[..head.len().min(SHEBANG_HEAD_BYTES)];
+		let kind = Self::from_shebang(head)?;
+		if Self::from_path(path).is_some() {
+			return None;
+		}
+		kind.extension()
 	}
 
 	/// The script language an interpreter line names (`#!/bin/bash`,

@@ -1193,11 +1193,15 @@ fn an_omp_that_understands_restore_is_relaunched_with_it_after_a_crash() {
 	let (client, welcome) = connect(&d.socket);
 	let (a, b) = (welcome.ids + 1, welcome.ids + 2);
 	let restoring = restoring.to_str().expect("UTF-8");
-	let older = older.to_str().expect("UTF-8");
+	// Started on a prompt, which its session holds once it is relaunched.
+	let prompted = format!("{} 'Reply with: HELLO.'", older.display());
 	let _a = client.spawn(pane(a, "/bin/sh", &["-l", "-c", restoring]), Config::default());
-	let _b = client.spawn(pane(b, "/bin/sh", &["-l", "-c", older]), Config::default());
+	let _b = client.spawn(pane(b, "/bin/sh", &["-l", "-c", &prompted]), Config::default());
 	capture_until(&client, a, "the omp that restores", |t| t.contains("omp-up"));
 	capture_until(&client, b, "the older omp", |t| t.contains("omp-up"));
+	let started = dir.join("older/argv");
+	assert_eq!(std::fs::read_to_string(&started).expect("its prompt"), "Reply with: HELLO.\n");
+	std::fs::remove_file(&started).expect("forgets it");
 	// The structure is saved at once, with the sessions the omps reported.
 	client.publish(format!(r#"{{"panes":[{{"id":{a}}},{{"id":{b}}}]}}"#));
 	let state = d.state();

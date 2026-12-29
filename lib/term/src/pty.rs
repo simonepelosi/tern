@@ -2383,7 +2383,9 @@ fn shell_dir() -> Option<&'static Path> {
 	static FILES: std::sync::LazyLock<CacheFiles> = std::sync::LazyLock::new(|| {
 		CacheFiles::new(
 			"shell integration",
-			cache_dir().map(|dir| dir.join("shell-integration")),
+			// Versions that start the scripts differently share this cache: raise
+			// the number when scripts and the code that starts them must match.
+			cache_dir().map(|dir| dir.join("shell-integration").join("v2")),
 			shell::installed,
 			shell::install,
 		)

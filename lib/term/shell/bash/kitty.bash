@@ -72,6 +72,9 @@ builtin unset KITTY_BASH_POSIX_ENV ENV
 
 _ksi_sourceable() { [[ -f $1 && -r $1 ]]; }
 
+# ble.sh looks for this marker to defer attaching until the prompt hooks are
+# installed. Otherwise a ble-attach in a startup file draws an unmarked prompt.
+kitty_bash_inject=1
 if [[ $_ksi_inject == *posix* ]]; then
 	# POSIX mode makes bash read $ENV instead of its startup files, so run that
 	# file too, the way bash would have.
@@ -127,7 +130,7 @@ if [[ $- == *u* ]]; then
 	builtin set +u
 fi
 builtin unset -f _ksi_sourceable
-builtin unset _ksi_file _ksi_rcfile _ksi_posix_env
+builtin unset kitty_bash_inject _ksi_file _ksi_rcfile _ksi_posix_env
 
 # The directories TERN_PATH_PREPEND named go first on PATH, in their order and
 # each once, now that the startup files have run.
@@ -173,12 +176,9 @@ case ${OSTYPE-} in msys* | cygwin*) _ksi_cygwin=1 ;; esac
 builtin unset _ksi_value _ksi_flag _ksi_inject
 
 # What the trap knows of the command line: 1 while one runs and until the
-# prompt command after it, 0 at the prompt, 2 in a prompt command that no
-# command line preceded (an empty line, Ctrl+C, a syntax error). 1 until the
-# first prompt has been printed, so that the trap which fires before the
-# prompt command has something to close.
-_ksi_state=1
-_ksi_seen_prompt=0
+# prompt command after it, 0 at the prompt, 2 in a prompt command with no
+# command to close (startup, an empty line, Ctrl+C, or a syntax error).
+_ksi_state=2
 # The statuses of the last pipeline, space-separated, as the trap found them
 # when the prompt command started.
 _ksi_pipestatus=
@@ -407,10 +407,9 @@ _ksi_prompt_command() {
 	[[ $- != *u* ]] || { _ksi_nounset_off _ksi_prompt_command; return 0; }
 	(( ! _ksi_npp )) || _npp_begin
 	_ksi_unhint
-	if [[ $_ksi_state == 1 ]] && (( _ksi_seen_prompt )) && (( _ksi_marks )); then
+	if [[ $_ksi_state == 1 ]] && (( _ksi_marks )); then
 		_ksi_osc "133;D;$_ksi_status"
 	fi
-	_ksi_seen_prompt=1
 	_ksi_report_cwd
 	_ksi_set_title "$PWD"
 	(( _ksi_cursor )) && _ksi_emit "$_ksi_bar"
@@ -739,7 +738,7 @@ if [[ -n $_ksi_ble ]]; then
 		def=$(builtin declare -f ble-edit/exec/.adjust-eol 2> /dev/null) || return 0
 		builtin eval "_ksi_ble_adjust_eol() ${def#*$'\n'}"
 		ble-edit/exec/.adjust-eol() {
-			if [[ $_ksi_state == 1 ]] && (( _ksi_seen_prompt && _ksi_marks )); then
+			if [[ $_ksi_state == 1 ]] && (( _ksi_marks )); then
 				_ksi_osc "133;D;${_ble_edit_exec_lastexit:-0}"
 				_ksi_state=2
 			fi

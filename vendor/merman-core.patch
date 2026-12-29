@@ -1,0 +1,54 @@
+Stencil's patch on merman-core 0.9.2 (crates.io), vendored as
+vendor/merman-core.
+
+Allows warnings in Cargo.toml (`[lints.rust] warnings = "allow"`): Cargo caps
+lints only for registry dependencies, not path ones, so the vendored copy stays
+as quiet as the registry one on Stencil's toolchain.
+
+Replaces cssparser 0.38 with stencil-css (Cargo.toml,
+src/config/source_presentation.rs).
+
+diff -ruN --exclude=.cargo-ok --exclude=.cargo_vcs_info.json --exclude=Cargo.lock a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2006-07-24 03:21:28
++++ b/Cargo.toml	2026-12-28 04:30:17
+@@ -232,8 +232,8 @@
+ name = "zenuml_grammar_test"
+ path = "tests/zenuml_grammar_test.rs"
+ 
+-[dependencies.cssparser]
+-version = "0.38.0"
++[dependencies.stencil-css]
++path = "../../lib/css"
+ 
+ [dependencies.euclid]
+ version = "0.22.14"
+@@ -324,3 +324,6 @@
+ 
+ [dev-dependencies.regex]
+ version = "1.13.1"
++
++[lints.rust]
++warnings = "allow"
+diff -ruN --exclude=.cargo-ok --exclude=.cargo_vcs_info.json --exclude=Cargo.lock a/src/config/source_presentation.rs b/src/config/source_presentation.rs
+--- a/src/config/source_presentation.rs	2006-07-24 03:21:28
++++ b/src/config/source_presentation.rs	2026-12-28 04:25:58
+@@ -5,8 +5,9 @@
+ //! policies have separate owners; this is deliberately not a stylesheet sanitizer.
+ 
+ use crate::{OperationControl, OperationControlResult};
+-use cssparser::{BasicParseErrorKind, ParseError, Parser, Token};
+ use serde_json::Value;
++// stencil patch: use stencil-css instead of cssparser.
++use stencil_css::{BasicParseError, Parser, SyntaxError as ParseError, Token};
+ 
+ pub(super) fn filter(value: &mut Value, control: &OperationControl) -> OperationControlResult<()> {
+     let mut stack = vec![(value, false)];
+@@ -86,7 +87,7 @@
+         let start = parser.position().byte_index();
+         let token = match parser.next_including_whitespace_and_comments() {
+             Ok(token) => token.clone(),
+-            Err(error) if depth > 0 && matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
++            Err(BasicParseError::EndOfInput) if depth > 0 => {
+                 return Ok(());
+             }
+             Err(error) => return Err(error.into()),

@@ -1066,6 +1066,17 @@
 		.dw-row[hidden] {
 			display: none;
 		}
+		/* plugins' sidebar mounts, spaced as in the desktop's column, between the rule's ends */
+		.dw-panels {
+			flex: none;
+			display: flex;
+			flex-direction: column;
+			gap: 10px;
+			padding: 8px 20px 0;
+			&:empty {
+				display: none;
+			}
+		}
 		.dw-sep {
 			flex: none;
 			height: 1px;

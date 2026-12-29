@@ -590,15 +590,17 @@
 //! goes to the window its `block` lives in: the one whose `open` answered
 //! with it, until a `close` of it succeeds; else to the focused window of
 //! the script's key, else that key's window that said hello last, else the
-//! same among every key's (a JSON script always says the first window's
-//! key, though its pane may show in another window or the first may be
-//! closed). With no such window on this machine, the op goes to a client
+//! same among every key's. For a JSON script, the key is the current window
+//! of the `open` owner, then that of the pane that launched the script
+//! (identified from the socket peer), else the first window. With no
+//! such window on this machine, the op goes to a client
 //! on another machine that runs browser ops (from
 //! [`wire::REMOTE_BROWSERS_LEVEL`] on; a desktop Tern attached over `tern
 //! remote serve` says so while this host's pages load through it) and
 //! shows the session the op belongs to, the window key of the pane its
-//! `owner` names, else the script's: the one showing that pane, else the
-//! focused one, else the one that said hello last; one showing another
+//! `owner` names, else the pane that launched the JSON script, else the
+//! script's key: the one showing that pane, else the focused one, else
+//! the one that said hello last; one showing another
 //! session never gets it. There the window runs it on this host's blocks
 //! alone, in this daemon's ids (`crate::view::automation`). Remote clients
 //! never send ops: only this machine's scripts drive browsers, so a client

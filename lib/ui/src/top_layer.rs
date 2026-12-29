@@ -109,6 +109,9 @@ pub enum AnchorSizing {
 	Fit,
 	/// Keep the intrinsic box size; flip and clamp its origin.
 	Fixed(Overflow),
+	/// Flip and clamp like `Fixed`, but cap the height to the full viewport
+	/// (inside the anchor margin), even if that covers the anchor.
+	ViewportFit(Overflow),
 	/// Like `Fixed`, but align the panel's horizontal center to the anchor
 	/// center.
 	Centered(Overflow),

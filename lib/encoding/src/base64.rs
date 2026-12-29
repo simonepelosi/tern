@@ -43,6 +43,10 @@ pub static STANDARD: LazyLock<Accelerated> = LazyLock::new(|| standard(general_p
 pub static STANDARD_NO_PAD: LazyLock<Accelerated> =
 	LazyLock::new(|| standard(general_purpose::NO_PAD));
 
+/// URL-safe alphabet with canonical padding, as used by direnv's environment
+/// exports.
+pub static URL_SAFE: LazyLock<Accelerated> = LazyLock::new(|| url_safe(general_purpose::PAD));
+
 /// URL-safe alphabet; never pads, rejects padding when decoding (JWT
 /// segments, PKCE).
 pub static URL_SAFE_NO_PAD: LazyLock<Accelerated> =

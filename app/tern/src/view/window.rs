@@ -29,8 +29,8 @@ use stencil_platform::{
 	AccelMods, Accelerator, Action, Backdrop, Chrome, EditCommand, Event, Host, Key, Material, Menu,
 	Role, Size, Submenu, SubmenuKind, WindowOptions,
 };
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use stencil_platform::{Display, Rect};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use stencil_platform::{Display, Rect, WindowAnchor};
 use stencil_termview::Keyboard;
 use stencil_thread::Wake;
 use stencil_ui::{
@@ -142,30 +142,13 @@ pub fn options() -> WindowOptions {
 	}
 }
 
-/// How far below its top edge a window is dragged by (points): past the
-/// invisible resize border a maximized Windows window hangs above its
-/// screen, inside any title bar.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-const GRIP_DEPTH: f64 = 16.0;
-/// How much of the line it is dragged by a display must show for a window
-/// to reopen where it was (points).
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-const GRIP_WIDTH: f64 = 64.0;
-
-/// Whether a window at `frame` (screen points) can be dragged on one of
-/// `displays`: a work area holds [`GRIP_WIDTH`] points of the line
-/// [`GRIP_DEPTH`] below its top edge. False once the display it was on is
-/// gone, or moved away from under it.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+/// Whether a connected display still shows enough of the saved title bar to
+/// drag.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn draggable(frame: Rect, displays: &[Display]) -> bool {
-	let (x, w) = (f64::from(frame.x), f64::from(frame.w));
-	let y = f64::from(frame.y) + GRIP_DEPTH;
-	displays.iter().map(|d| d.work_area).any(|area| {
-		let (ax, ay) = (f64::from(area.x), f64::from(area.y));
-		let (aw, ah) = (f64::from(area.w), f64::from(area.h));
-		let wide = (x + w).min(ax + aw) - x.max(ax);
-		(ay..ay + ah).contains(&y) && wide >= GRIP_WIDTH
-	})
+	displays
+		.iter()
+		.any(|d| d.shows_window_grip(frame.as_drect(), 1.0))
 }
 
 /// Whether the window server has already been asked to show the window.
@@ -179,9 +162,9 @@ enum Reopen {
 /// Sizes and places window `app` as the saved structure kept it, once
 /// ([`Session::take_open_place`](crate::session::Session::take_open_place)):
 /// a restart or relaunch reopens it on the display it was on, where that
-/// display still shows it ([`draggable`]), maximized again when it was;
-/// else it stays where the system opened it.
-#[cfg(native)]
+/// display still shows it, maximized again when it was; else it stays where
+/// the system opened it.
+#[cfg(all(native, not(windows)))]
 fn reopen(app: &mut Tern, host: &mut Host, when: Reopen) {
 	let place = app.session.take_open_place();
 	#[cfg(target_os = "linux")]
@@ -203,15 +186,16 @@ fn reopen(app: &mut Tern, host: &mut Host, when: Reopen) {
 		}
 		return;
 	}
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	if let Some(at) = place.at {
+	#[cfg(any(target_os = "macos", target_os = "linux"))]
+	if let Some(WindowAnchor::ScreenPoints((x, y))) = place.at {
 		let window = host.window();
 		// The content size set above applies with the window's commands: the
 		// frame reads the old size until then.
 		let size = place
 			.size
 			.map_or_else(|| window.frame().size(), |size| size.as_size());
-		let frame = Rect::from_origin_size(at.as_vec2(), size);
+		let at = DVec2::new(f64::from(x), f64::from(y)).as_vec2();
+		let frame = Rect::from_origin_size(at, size);
 		if draggable(frame, &host.displays()) {
 			window.set_position(frame.origin());
 			if place.zoomed {
@@ -221,11 +205,27 @@ fn reopen(app: &mut Tern, host: &mut Host, when: Reopen) {
 	}
 }
 
+/// Applies the saved size and virtual-screen placement together on Windows.
+#[cfg(windows)]
+fn reopen(app: &mut Tern, host: &mut Host, _when: Reopen) {
+	let place = app.session.take_open_place();
+	if place
+		.at
+		.is_some_and(|at| host.restore_window_place(at, place.size))
+	{
+		if place.zoomed {
+			host.maximize();
+		}
+	} else if let Some(size) = place.size {
+		host.set_content_size(size.as_size());
+	}
+}
+
 /// Keeps where window `app` is for the structure as it quits or closes, so
 /// the next launch reopens it there: a maximized window where it restores
 /// to, and that it was maximized. Read then rather than every turn: the
 /// window's frame is a server round trip on X11.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn keep_place(app: &mut Tern, host: &Host) {
 	let restored = host.restored_place();
 	let size = restored.map_or_else(|| host.size(), |(size, _)| size);
@@ -234,13 +234,26 @@ fn keep_place(app: &mut Tern, host: &Host) {
 	#[cfg(not(target_os = "linux"))]
 	let positioned = true;
 	let at = positioned.then(|| {
-		restored
-			.map_or_else(|| host.window().frame().origin(), |(_, at)| at)
-			.as_dvec2()
+		let at = restored.map_or_else(|| host.window().frame().origin(), |(_, at)| at);
+		#[expect(clippy::cast_possible_truncation, reason = "whole points on the desktop")]
+		WindowAnchor::ScreenPoints((at.x.round() as i32, at.y.round() as i32))
 	});
 	if app
 		.session
 		.set_window_place(DSize::from(size), at, Some(restored.is_some()))
+	{
+		app.session.publish();
+	}
+}
+
+/// Keeps the Windows frame in virtual-screen pixels, not ambiguous screen
+/// points.
+#[cfg(windows)]
+fn keep_place(app: &mut Tern, host: &Host) {
+	if let Some((size, anchor, maximized)) = host.windowed_place()
+		&& app
+			.session
+			.set_window_place(size, Some(anchor), Some(maximized))
 	{
 		app.session.publish();
 	}
@@ -1697,8 +1710,10 @@ impl Doc for Tern {
 		{
 			return true;
 		}
+		#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 		if matches!(event, Event::CloseRequested) {
-			return super::guard::window_requested(self);
+			super::guard::close(self, super::guard::Target::Window);
+			return true;
 		}
 		if matches!(event, Event::QuitRequested) {
 			super::windows::quit::requested(self);
@@ -2153,6 +2168,18 @@ impl stencil_webview::HasWebViews for Tern {
 }
 
 impl Tern {
+	/// Finishes an approved close while the window and its daemon link are live.
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	fn finish_close(&mut self, host: &mut Host) -> bool {
+		if !std::mem::take(&mut self.close_window) {
+			return false;
+		}
+		keep_place(self, host);
+		super::windows::close(self);
+		host.close();
+		true
+	}
+
 	/// One window turn of [`Doc::sync`], before the session releases its
 	/// screens.
 	fn turn(&mut self, host: &mut Host) {
@@ -2164,9 +2191,7 @@ impl Tern {
 		super::keys::refresh(self);
 		{
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-			if std::mem::take(&mut self.close_window) {
-				keep_place(self, host);
-				host.close();
+			if self.finish_close(host) {
 				return;
 			}
 			// The window runs to the screen's foot, under the home indicator,
@@ -2243,7 +2268,10 @@ impl Tern {
 			super::quick::sync(self, host);
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			if !self.is_quick() && super::csd::apply(self, host) {
-				return;
+				super::guard::close(self, super::guard::Target::Window);
+				if self.finish_close(host) {
+					return;
+				}
 			}
 			#[cfg(windows)]
 			if !self.is_quick() {
@@ -2832,7 +2860,7 @@ mod tests {
 
 	/// A window reopens where it was while a display still shows enough of
 	/// its top to drag it by, else where the system opens it.
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	#[cfg(any(target_os = "macos", target_os = "linux"))]
 	#[test]
 	fn a_window_reopens_where_a_display_still_shows_its_top() {
 		let display = |x: f32, w: f32, h: f32| Display {

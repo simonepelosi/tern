@@ -60,6 +60,24 @@ pub enum Error {
 	NoMemory,
 }
 
+/// Output and working-memory constraints for applying a patch.
+#[derive(Clone, Copy, Debug)]
+pub struct ApplyLimits {
+	/// Exact size required by the caller, checked before writing any output.
+	pub expected_size:   Option<u64>,
+	/// Largest declared step (cover and residual codes), in bytes.
+	pub max_step_size:   u64,
+	/// Largest zstd decoding window, in bytes, for each compressed frame.
+	pub max_window_size: u64,
+}
+
+impl Default for ApplyLimits {
+	fn default() -> Self {
+		// Match HDiffPatch's ZSTD_d_windowLogMax = 30.
+		Self { expected_size: None, max_step_size: u64::MAX, max_window_size: 1 << 30 }
+	}
+}
+
 /// Applies a single-stream patch to `old`, writing `new` in order and returning
 /// its size in bytes.
 ///
@@ -78,6 +96,25 @@ where
 	P: Read + Seek,
 	W: Write,
 {
+	apply_with_limits(old, patch, new, ApplyLimits::default())
+}
+
+/// Like [`apply`], but also enforce the caller's output and memory limits.
+///
+/// # Errors
+/// In addition to [`apply`]'s errors, an unexpected result size, oversized
+/// step or oversized zstd window returns [`Error::Corrupt`].
+pub fn apply_with_limits<O, P, W>(
+	old: &mut O,
+	patch: &mut P,
+	new: &mut W,
+	limits: ApplyLimits,
+) -> Result<u64, Error>
+where
+	O: Read + Seek,
+	P: Read + Seek,
+	W: Write,
+{
 	let old_size = old.seek(SeekFrom::End(0))?;
 	let patch_size = patch.seek(SeekFrom::End(0))?;
 	old.rewind()?;
@@ -87,7 +124,12 @@ where
 		let source = PatchSource { inner: patch, error: &mut error };
 		let mut patch = Reader::new(BufReader::with_capacity(CACHE_SIZE, source), patch_size);
 		let header = Header::read(&mut patch)?;
-		if header.old_size != old_size {
+		if header.old_size != old_size
+			|| limits
+				.expected_size
+				.is_some_and(|size| size != header.new_size)
+			|| header.step_size > limits.max_step_size
+		{
 			return Err(Error::Corrupt);
 		}
 		let stored_size = if header.compressed_size == 0 {
@@ -108,7 +150,7 @@ where
 				return Err(Error::Unsupported);
 			}
 			let data = Reader {
-				inner:      zstd::Decoder::new(payload),
+				inner:      zstd::Decoder::new(payload, limits.max_window_size),
 				remaining:  header.data_size,
 				compressed: true,
 			};

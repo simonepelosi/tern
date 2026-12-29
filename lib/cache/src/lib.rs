@@ -89,13 +89,15 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
 		}
 		let stamp = self.next();
 		self.log.push_back((stamp, key.clone()));
-		self.weight += weight;
 		let old = self.map.insert(key, (stamp, weight, value));
 		let old = old.map(|(_, w, v)| {
 			self.weight -= w;
 			v
 		});
-		self.evict();
+		// The new entry is last in the log. Make room among the older
+		// entries before adding its weight, even if the budget is usize::MAX.
+		self.evict(self.budget - weight);
+		self.weight += weight;
 		self.sweep();
 		old
 	}
@@ -162,7 +164,7 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
 	/// kept weight fits it.
 	pub fn set_budget(&mut self, budget: usize) {
 		self.budget = budget;
-		self.evict();
+		self.evict(budget);
 		self.sweep();
 	}
 
@@ -191,10 +193,9 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
 		Some(value)
 	}
 
-	/// Drops the least recently used entries while the weight passes the
-	/// budget.
-	fn evict(&mut self) {
-		while self.weight > self.budget && self.pop_lru().is_some() {}
+	/// Drops the least recently used entries until the weight fits `limit`.
+	fn evict(&mut self, limit: usize) {
+		while self.weight > limit && self.pop_lru().is_some() {}
 	}
 
 	/// Drops the stale uses once they outnumber the kept keys.
@@ -267,6 +268,33 @@ mod tests {
 		assert_eq!(lru.len(), 1);
 		assert_eq!(lru.weight(), 10);
 		assert!(lru.contains_key(&4));
+	}
+
+	#[test]
+	fn evicts_when_the_combined_weight_exceeds_usize() {
+		let heavy = usize::MAX / 2 + 1;
+		let mut lru = Lru::new(heavy + 5);
+		lru.insert(1, 1, heavy);
+		lru.insert(2, 2, 5);
+		lru.insert(3, 3, heavy);
+		assert_eq!(lru.weight(), heavy + 5);
+		assert_eq!(drain(&mut lru), [2, 3]);
+		assert_eq!(lru.weight(), 0);
+	}
+
+	#[test]
+	fn replacing_at_the_weight_limit_only_evicts_the_excess() {
+		let mut lru = Lru::new(usize::MAX);
+		lru.insert(1, 10, usize::MAX - 1);
+		lru.insert(2, 20, 1);
+		assert_eq!(lru.insert(1, 11, usize::MAX - 1), Some(10));
+		assert_eq!(lru.weight(), usize::MAX);
+		assert_eq!(lru.peek(&2), Some(&20));
+
+		assert_eq!(lru.insert(1, 12, usize::MAX), Some(11));
+		assert_eq!(lru.weight(), usize::MAX);
+		assert_eq!(lru.pop_lru(), Some((1, 12)));
+		assert_eq!(lru.weight(), 0);
 	}
 
 	#[test]

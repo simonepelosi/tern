@@ -535,7 +535,7 @@ mod tests {
 		attach(&mut quick, stencil_thread::Wake::Noop);
 		draft(&mut quick);
 
-		assert!(guard::window_requested(&mut last), "it stays open");
+		assert_eq!(guard::close(&mut last, guard::Target::Window), guard::Closing::Asking);
 		assert_eq!(sync(&mut quick), (Turn::Asks, Quit::No));
 		answer(&mut quick, CANCEL);
 		assert_eq!(sync(&mut quick), (Turn::Idle, Quit::No));
@@ -543,7 +543,7 @@ mod tests {
 		assert!(!last.close_window);
 		assert_eq!(REGISTRY.with_borrow(Registry::holder), slot_of(&last));
 
-		assert!(guard::window_requested(&mut last));
+		assert_eq!(guard::close(&mut last, guard::Target::Window), guard::Closing::Asking);
 		assert_eq!(sync(&mut quick), (Turn::Asks, Quit::No));
 		answer(&mut quick, DONT_SAVE);
 		assert_eq!(sync(&mut quick), (Turn::Idle, Quit::Own));

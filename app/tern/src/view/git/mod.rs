@@ -1141,7 +1141,11 @@ pub fn pane_dir(app: &Tern) -> Result<Place, String> {
 	Ok(Place::new(pane_host(app, pane)?, pane.dir.path.clone()))
 }
 
-fn pane_host(app: &Tern, pane: &Pane) -> Result<crate::session::hosts::HostId, String> {
+/// The host of `pane`'s directory, as [`pane_dir`] finds it.
+///
+/// # Errors
+/// The machine its shell reported is not attached to Tern.
+pub(super) fn pane_host(app: &Tern, pane: &Pane) -> Result<crate::session::hosts::HostId, String> {
 	use crate::session::hosts;
 
 	let Some(name) = pane.dir.host.as_deref() else {

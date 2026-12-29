@@ -1,5 +1,5 @@
 [workspace]
-members = ["lib/*", "app/*", "sdk/rust"]
+members = ["lib/*", "lib/theme-geist/fonts", "app/*", "sdk/rust"]
 # Patched third-party sources (see `[patch.crates-io]`) are not members.
 exclude = ["vendor/*"]
 resolver = "3"
@@ -39,6 +39,7 @@ stencil-hash = { path = "lib/hash" }
 stencil-canvas = { path = "lib/canvas" }
 stencil-cfg = { path = "lib/cfg" }
 stencil-checkout = { path = "lib/checkout" }
+stencil-clipboard = { path = "lib/clipboard" }
 stencil-code = { path = "lib/code" }
 stencil-color = { path = "lib/color" }
 stencil-css = { path = "lib/css" }
@@ -57,7 +58,7 @@ stencil-encoding = { path = "lib/encoding" }
 stencil-files = { path = "lib/files" }
 stencil-filetype = { path = "lib/filetype" }
 stencil-film = { path = "lib/film" }
-stencil-fonts-geist = { path = "lib/fonts-geist" }
+stencil-fonts-geist = { path = "lib/theme-geist/fonts" }
 stencil-fonts-symbols = { path = "lib/fonts-symbols" }
 stencil-gfx = { path = "lib/gfx" }
 stencil-git = { path = "lib/git" }
@@ -97,6 +98,7 @@ stencil-sshkey = { path = "lib/sshkey" }
 tern-surface = { path = "app/tern-surface" }
 stencil-svg = { path = "lib/svg" }
 stencil-svg-gfx = { path = "lib/svg-gfx" }
+stencil-syntax = { path = "lib/syntax" }
 stencil-xml = { path = "lib/xml" }
 stencil-term = { path = "lib/term" }
 stencil-termview = { path = "lib/termview" }
@@ -196,7 +198,6 @@ console_error_panic_hook = "0.1.7"
 # (stencil-kit build script) leaves them off.
 crc32fast = "1.5.3"
 criterion = { version = "0.8.2", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
-cssparser = "0.38.0"
 # stencil-archive: AES-CTR stream mode for WinZip AES decryption (already in Cargo.lock).
 ctr = { version = "0.10.1", default-features = false }
 # stencil-net: `punch::seal`'s Ed25519→X25519 offer sealing (already in the
@@ -298,6 +299,9 @@ hmac = { version = "0.13.0", default-features = false }
 http = { version = "1.5.0", default-features = false, features = ["std"] }
 # Loopback fixture requests for trusted film production scripts.
 httparse = "1.10.1"
+# SIXEL resamples into an exact terminal cell rectangle with Lanczos3.
+# All codec work belongs to stencil-image.
+image = { version = "0.25", default-features = false }
 # stencil-image: WebP decoding.
 image-webp = "0.2.4"
 # One build: runtime enables `serde`; prost-build (petgraph) and
@@ -534,9 +538,6 @@ parquet = { version = "60.1.0", default-features = false, features = [
 # 0.13 while lol_html and htmlize do: cssparser 0.38's phf 0.14 builds only
 # for runtime.
 phf = { version = "0.13.1", features = ["macros"] }
-# One build: runtime enables `std` (only); phf_macros 0.14 (cssparser's,
-# stencil-css) leaves it off.
-phf_shared = { version = "0.14.0", default-features = false, features = ["std"] }
 # One build: phf_macros 0.13 (cssparser 0.36, merman-core's lol_html) takes
 # the defaults; runtime phf leaves them off.
 phf_shared_0_13 = { package = "phf_shared", version = "0.13.1" }
@@ -1307,6 +1308,8 @@ codegen-units = 1
 [profile.wasm-player.package.tern]
 rustflags = ["-Zlocation-detail=none", "--cfg=stencil_shipping", "-Zthreads=8"]
 
+# merman-core 0.9.2 with `// stencil patch:` replacing cssparser 0.38 with
+# stencil-css (vendor/merman-core.patch, to reapply on an upgrade).
 # merman-render 0.9.2 with `// stencil patch:` fixes that match the web
 # prototype's mermaid 11.16 (PLAN.md, diagram section) and omit invalid
 # `transform: none` from plain-SVG fallback labels, and that parse XML and
@@ -1381,6 +1384,7 @@ rustflags = ["-Zlocation-detail=none", "--cfg=stencil_shipping", "-Zthreads=8"]
 [patch.crates-io]
 android-activity = { path = "vendor/android-activity" }
 khronos-egl = { path = "vendor/khronos-egl" }
+merman-core = { path = "vendor/merman-core" }
 merman-render = { path = "vendor/merman-render" }
 mio = { path = "vendor/mio" }
 noq-proto = { path = "vendor/noq-proto" }

@@ -3,22 +3,18 @@
 
 use std::fmt;
 
-use cssparser::{CowRcStr, ParseError, Token};
-
-use crate::i18n::{t, tf};
+use crate::{
+	i18n::{t, tf},
+	parser::{CowStr, ParseError, Token},
+};
 
 /// The result of parsing a component in a registered grammar.
 pub type PResult<T> = Result<T, ParseError<GrammarError>>;
 
 /// A custom error returned by a registered grammar.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[error("{0}")]
 pub struct GrammarError(Cause<'static>);
-
-impl fmt::Display for GrammarError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		fmt::Display::fmt(&self.0, f)
-	}
-}
 
 /// Builds a custom error for an extension grammar with an already owned
 /// message.
@@ -64,8 +60,8 @@ impl Fragment {
 pub enum Text<'i> {
 	Borrowed(&'i str),
 	Owned(String),
-	Token(CowRcStr<'i>),
-	Lowercase(CowRcStr<'i>),
+	Token(CowStr<'i>),
+	Lowercase(CowStr<'i>),
 	Fragment(Fragment, bool),
 }
 
@@ -81,8 +77,8 @@ impl From<String> for Text<'_> {
 	}
 }
 
-impl<'i> From<CowRcStr<'i>> for Text<'i> {
-	fn from(value: CowRcStr<'i>) -> Self {
+impl<'i> From<CowStr<'i>> for Text<'i> {
+	fn from(value: CowStr<'i>) -> Self {
 		Self::Token(value)
 	}
 }
@@ -254,10 +250,10 @@ fn own_token(token: Token<'_>) -> Cause<'static> {
 
 macro_rules! reject {
 	($key:literal $(,)?) => {
-		Err(cssparser::ParseError::custom($crate::diagnostic::Cause::Key($key)))
+		Err($crate::parser::ParseError::custom($crate::diagnostic::Cause::Key($key)))
 	};
 	($key:literal, $arg:ident = $text:expr $(,)?) => {
-		Err(cssparser::ParseError::custom($crate::diagnostic::Cause::Argument(
+		Err($crate::parser::ParseError::custom($crate::diagnostic::Cause::Argument(
 			&($key, stringify!($arg)),
 			$crate::diagnostic::Text::from($text),
 		)))
@@ -272,7 +268,7 @@ pub fn unexpected<T>(token: Token<'_>) -> ResultAt<'_, T> {
 
 #[cfg(test)]
 mod tests {
-	use cssparser::Token;
+	use crate::parser::Token;
 
 	#[test]
 	fn unexpected_token_message() {

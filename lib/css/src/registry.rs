@@ -16,7 +16,6 @@ use std::sync::{
 	atomic::{AtomicUsize, Ordering},
 };
 
-use cssparser::Parser;
 use parking_lot::Mutex;
 use stencil_math::Vec2;
 
@@ -24,9 +23,8 @@ use crate::{
 	CssText, PResult,
 	diagnostic::{Cause, ResultAt, Text, reject},
 	keywords::Keyword,
-	properties::{
-		ALIASES, BUILTIN_LONGHAND_COUNT, IGNORED_PROPERTIES, Invalidation, Meta, Property,
-	},
+	parser::Parser,
+	properties::{BUILTIN_LONGHAND_COUNT, IGNORED_PROPERTIES, Invalidation, Meta, Property},
 	values::{self, Length, Value},
 };
 
@@ -229,8 +227,7 @@ pub fn register_property(desc: PropertyDesc) -> Property {
 		panic!("initial value `{initial}` of registered property `{name}` does not parse: {error:?}");
 	}
 	let mut count = STATE.lock();
-	let taken = Property::lookup(name).is_some()
-		|| ALIASES.iter().any(|(n, _)| *n == name)
+	let taken = Property::lookup_builtin(name).is_some()
 		|| IGNORED_PROPERTIES.contains(&name)
 		|| REGISTERED[..*count]
 			.iter()

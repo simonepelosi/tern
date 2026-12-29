@@ -695,8 +695,12 @@ fn fs_prim(in: VOut) -> @location(0) vec4f {
 	var s = shaded_color(vec4f(0.0));
 	// Not a `switch`: WARP (Windows 10) loses the `scale` and `ink` its cases
 	// assign, which filled borders and drew all their sides in one color.
+	// Retained paths come first: Metal on Intel HD 530 loses their coverage
+	// when their test follows the others, leaving every path blank.
 	let kind = prim_kind(pr);
-	if kind == 0u {
+	if RETAINED_PATHS && kind == 10u {
+		s = shaded_fill(path_cov(pr.extra, p, g.scale));
+	} else if kind == 0u {
 		s = shade_rrect(pr, p);
 	} else if kind == 1u {
 		s = shaded_color(shade_shadow(pr, p));
@@ -718,8 +722,6 @@ fn fs_prim(in: VOut) -> @location(0) vec4f {
 		s = shaded_fill(edge_cov(shape_sample(pr.extra, p).z * g.scale));
 	} else if kind == 8u || kind == 9u {
 		s = shade_glyph_effect(pr, pixel_center(p));
-	} else if RETAINED_PATHS && kind == 10u {
-		s = shaded_fill(path_cov(pr.extra, p, g.scale));
 	} else if kind == 12u {
 		let local = (pixel_center(p) - pr.quad.xy) / pr.quad.zw * pr.r0.zw;
 		let at = vec2i(pr.r0.xy + clamp(floor(local), vec2f(0.0), pr.r0.zw - vec2f(1.0)));

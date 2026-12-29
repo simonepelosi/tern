@@ -1,5 +1,5 @@
 use crate::Result;
-use cssparser::{Delimiter, Parser};
+use crate::css::{Delimiter, Parser};
 use std::borrow::Cow;
 
 use super::util::{escape_xml_attr, find_quoted_attr_value_span, find_tag_end};
@@ -104,10 +104,10 @@ fn set_background_in_style_attr(style: &str, background_color: &str) -> String {
     let mut replaced = false;
 
     while !parser.is_exhausted() {
-        let declaration = parser.parse_until_after(Delimiter::Semicolon, |declaration| {
+        let declaration = parser.parse_until_after(Delimiter::SEMICOLON, |declaration| {
             let start = declaration.position();
             while declaration.next_including_whitespace().is_ok() {}
-            Ok::<_, cssparser::ParseError<()>>(declaration.slice_from(start).trim().to_string())
+            Ok::<_, crate::css::ParseError<()>>(declaration.slice_from(start).trim().to_string())
         });
         let Ok(trimmed) = declaration else {
             continue;

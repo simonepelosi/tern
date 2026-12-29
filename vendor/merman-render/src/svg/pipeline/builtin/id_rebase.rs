@@ -3,8 +3,8 @@ use crate::svg::pipeline::{
     is_svg_idref_attribute, validate_well_formed_svg_with_controls,
 };
 use crate::{Error, Result};
-use cssparser::{
-    BasicParseErrorKind, CssStringWriter, Parser, SourcePosition, Token, serialize_identifier,
+use crate::css::{
+    BasicParseError, CssStringWriter, Parser, SourcePosition, Token, serialize_identifier,
     serialize_name,
 };
 use quick_xml::XmlVersion;
@@ -753,7 +753,7 @@ fn rewrite_parser<W: fmt::Write>(
         cadence.checkpoint()?;
         let token = match token {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
+            Err(BasicParseError::EndOfInput) => {
                 write_rebased(output, input.slice_from(start))?;
                 break;
             }
@@ -804,7 +804,7 @@ fn rewrite_parser<W: fmt::Write>(
                         Ok(()) => Ok(()),
                         Err(error) => {
                             rewrite_error = Some(error);
-                            Err(cssparser::ParseError::<()>::custom(()))
+                            Err(crate::css::ParseError::<()>::custom(()))
                         }
                     }
                 });
@@ -839,7 +839,7 @@ fn rewrite_parser<W: fmt::Write>(
                         Ok(()) => Ok(()),
                         Err(error) => {
                             rewrite_error = Some(error);
-                            Err(cssparser::ParseError::<()>::custom(()))
+                            Err(crate::css::ParseError::<()>::custom(()))
                         }
                     }
                 });
@@ -888,7 +888,7 @@ fn rewrite_attribute_selector_to<W: fmt::Write>(
         cadence.checkpoint()?;
         let token = match token {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
+            Err(BasicParseError::EndOfInput) => {
                 write_rebased(output, input.slice_from(start))?;
                 break;
             }
@@ -1108,7 +1108,7 @@ fn rewrite_url_or_nested_to<W: fmt::Write>(
         cadence.checkpoint()?;
         let token = match token {
             Ok(token) => token.clone(),
-            Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
+            Err(BasicParseError::EndOfInput) => {
                 break input.position();
             }
             Err(error) => return Err(rebase_error(format!("invalid CSS URL: {error:?}"))),

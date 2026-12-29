@@ -2670,7 +2670,7 @@ pub fn unsupported_html_label_style(
     unsupported_properties: &[&str],
     control: &merman_core::OperationControl,
 ) -> Result<Option<String>, merman_core::OperationCancelled> {
-    use cssparser::{Delimiter, Parser};
+    use crate::css::{Delimiter, Parser};
     use quick_xml::{Reader, events::Event};
 
     control.checkpoint()?;
@@ -2720,15 +2720,15 @@ pub fn unsupported_html_label_style(
         let mut declarations = Parser::new(&style);
         while !declarations.is_exhausted() {
             control.checkpoint()?;
-            let declaration = declarations.parse_until_after(Delimiter::Semicolon, |declaration| {
+            let declaration = declarations.parse_until_after(Delimiter::SEMICOLON, |declaration| {
                 let property = declaration.expect_ident_cloned()?.to_ascii_lowercase();
                 declaration.expect_colon()?;
                 let first = declaration.next().ok().cloned();
                 let inherits = matches!(
                     &first,
-                    Some(cssparser::Token::Ident(value)) if value.eq_ignore_ascii_case("inherit")
+                    Some(crate::css::Token::Ident(value)) if value.eq_ignore_ascii_case("inherit")
                 ) && (declaration.is_exhausted()
-                    || (declaration.try_parse(cssparser::parse_important).is_ok()
+                    || (declaration.try_parse(crate::css::parse_important).is_ok()
                         && declaration.is_exhausted()));
                 while declaration.next().is_ok() {}
                 // Inheritance can override the intrinsic emphasis or code face modeled below.
@@ -2738,7 +2738,7 @@ pub fn unsupported_html_label_style(
                     "code" => matches!(property.as_str(), "font-family" | "font"),
                     _ => false,
                 };
-                Ok::<_, cssparser::ParseError<()>>((
+                Ok::<_, crate::css::ParseError<()>>((
                     property,
                     first.is_some(),
                     inherits && !overrides_element,

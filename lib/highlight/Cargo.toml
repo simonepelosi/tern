@@ -11,17 +11,12 @@ license.workspace = true
 stencil-filetype.workspace = true
 stencil-hash.workspace = true
 parking_lot.workspace = true
+stencil-syntax.workspace = true
 stencil-thread.workspace = true
 stencil-ui.workspace = true
 tracing.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-syntect = { workspace = true, features = ["default-themes", "regex-onig", "yaml-load"] }
-
-# Use the pack tested against fancy-regex, not the native Oniguruma pack.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-syntect = { workspace = true, features = ["regex-fancy"] }
-two-face = { workspace = true, features = ["syntect-fancy"] }
 wasm-bindgen.workspace = true
 web-sys.workspace = true
 web-time.workspace = true
@@ -33,16 +28,11 @@ tempfile.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test.workspace = true
 
-# build.rs precompiles the grammar set (bat's + vendored syntaxes).
 [build-dependencies]
-syntect = { workspace = true, features = ["default-themes", "regex-onig", "yaml-load"] }
-two-face = { workspace = true, features = ["syntect-onig"] }
-# Unused: the runtime features of syntect's, merman's and cssparser's
-# build-time dependencies, so they build once ("One build", workspace
-# manifest).
+# Unused: the runtime features of syntect's and merman's build-time
+# dependencies, so they build once ("One build", workspace manifest).
 crc32fast.workspace = true
 phf.workspace = true
-phf_shared.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 simd-adler32.workspace = true

@@ -1,5 +1,5 @@
 use crate::Result;
-use cssparser::{Delimiter, Parser};
+use crate::css::{Delimiter, Parser};
 use merman_core::svg_security::{MermaidSvgUriRepresentation, admit_mermaid_svg_uri_attribute};
 use std::borrow::Cow;
 use std::convert::Infallible;
@@ -626,7 +626,7 @@ fn parse_css_declarations<E>(
 
     while !parser.is_exhausted() {
         checkpoint()?;
-        let declaration = parser.parse_until_after(Delimiter::Semicolon, |declaration| {
+        let declaration = parser.parse_until_after(Delimiter::SEMICOLON, |declaration| {
             let property = declaration.expect_ident_cloned()?.to_string();
             declaration.expect_colon()?;
             let value_start = declaration.position();
@@ -634,7 +634,7 @@ fn parse_css_declarations<E>(
             // sanitizer below validates the raw value after this iterative boundary scan.
             while declaration.next_including_whitespace().is_ok() {}
             let value = declaration.slice_from(value_start).trim().to_string();
-            Ok::<_, cssparser::ParseError<()>>((property, value))
+            Ok::<_, crate::css::ParseError<()>>((property, value))
         });
         checkpoint()?;
         if let Ok(declaration) = declaration {

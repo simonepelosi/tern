@@ -214,11 +214,9 @@ pub(super) fn pick_window(
 /// The window a browser op of window key `window`'s script goes to among
 /// `clients`: `pinned` (the window its block lives in) while it is
 /// connected, else `focused`, else the one that said hello last among the
-/// windows of that key, else among any key's (a JSON script, omp's
-/// `browser` tool, always says the first window's key, which may be closed
-/// or not the one showing its pane); only local windows that run browser
-/// ops ([`Request::Browsers`]: not a browser tab of `tern web serve`, which
-/// drives none).
+/// windows of that key, else among any key's. Only local windows that run
+/// browser ops qualify ([`Request::Browsers`]: not a browser tab of
+/// `tern web serve`, which drives none).
 ///
 /// With no such window on this machine, a client on another machine that
 /// runs them ([`ClientKind::Remote`], [`wire::REMOTE_BROWSERS_LEVEL`]) and
@@ -814,6 +812,26 @@ impl Daemon {
 			.map_or(own, |(key, _)| key.clone())
 	}
 
+	/// The pane that launched a JSON script, found from its socket peer
+	/// rather than the focused window or a window key saved at launch.
+	pub(super) fn browser_script_pane(&self, mut pid: u32) -> Option<u64> {
+		let daemon = std::process::id();
+		for _ in 0..32 {
+			if pid <= 1 || pid == daemon {
+				break;
+			}
+			if let Some((&pane, _)) = self
+				.panes
+				.iter()
+				.find(|(_, p)| p.exited.is_none() && p.term.child_pid() == Some(pid))
+			{
+				return Some(pane);
+			}
+			pid = process::parent(pid)?;
+		}
+		None
+	}
+
 	/// The window key of client `id` (empty when it is gone).
 	pub(super) fn window_of(&self, id: u64) -> String {
 		self
@@ -1167,12 +1185,22 @@ impl Daemon {
 			})
 			.or_else(|| parts.iter().find(|(key, _)| !key.is_empty()))
 			.or_else(|| parts.first())
-			.map(|(key, s)| (key.clone(), s.window, s.window_at, s.window_zoomed, s.shown.clone()));
+			.map(|(key, s)| {
+				(
+					key.clone(),
+					s.window,
+					s.window_at,
+					s.window_frame_px,
+					s.window_zoomed,
+					s.shown.clone(),
+				)
+			});
 		let front = primary.as_ref().map(|(key, ..)| key.as_str());
 		let mut merged = every::merge(parts, front, &self.windows.order);
-		if let Some((_, window, window_at, window_zoomed, shown)) = primary {
+		if let Some((_, window, window_at, window_frame_px, window_zoomed, shown)) = primary {
 			merged.window = window;
 			merged.window_at = window_at;
+			merged.window_frame_px = window_frame_px;
 			merged.window_zoomed = window_zoomed;
 			merged.shown = shown;
 		}

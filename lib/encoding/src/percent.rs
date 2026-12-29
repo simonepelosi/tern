@@ -12,6 +12,14 @@ pub fn decode_strict(bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
 	decode_impl::<true>(bytes)
 }
 
+/// Decodes a URI component, rejecting malformed escapes and invalid UTF-8.
+pub fn decode_str_strict(text: &str) -> Option<Cow<'_, str>> {
+	match decode_strict(text.as_bytes())? {
+		Cow::Borrowed(_) => Some(Cow::Borrowed(text)),
+		Cow::Owned(bytes) => String::from_utf8(bytes).ok().map(Cow::Owned),
+	}
+}
+
 /// Decodes `%XX` escapes, preserving malformed escapes but rejecting invalid
 /// UTF-8.
 pub fn decode_str(text: &str) -> Option<Cow<'_, str>> {
@@ -88,5 +96,7 @@ mod tests {
 			assert!(decode_strict(input.as_bytes()).is_none(), "{input}");
 		}
 		assert_eq!(decode_strict(b"a%FFb+").as_deref(), Some(&b"a\xffb+"[..]));
+		assert!(decode_str_strict("a%FFb+").is_none());
+		assert_eq!(decode_str_strict("%C3%A9+").as_deref(), Some("é+"));
 	}
 }

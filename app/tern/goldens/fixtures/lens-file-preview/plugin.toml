@@ -1,0 +1,9 @@
+schema = 1
+id = "lens-file-preview"
+name = "Lens file preview"
+version = "0.1.0"
+host = "host.luau"
+
+[[lenses]]
+id = "file"
+match = ["tern-preview *"]

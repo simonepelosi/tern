@@ -2515,8 +2515,13 @@ impl Daemon {
 			#[cfg(hosts)]
 			Note::Answers(polled) => self.push_answers(&polled),
 			Note::JsonHello(id) => {
+				let pane = self
+					.clients
+					.get(&id)
+					.and_then(|c| c.conn.pid)
+					.and_then(|pid| self.browser_script_pane(pid));
 				if let Some(client) = self.clients.get_mut(&id) {
-					client.conn.json = true;
+					client.conn.json = Some(client::JsonScript { pane });
 				}
 				self.hubs.relay.session(id);
 				let hello = Request::Hello {
@@ -3195,25 +3200,30 @@ impl Daemon {
 			Request::Canvas(request) => self.canvas(from, request),
 			// Scripts drive browsers; windows and remote clients do not.
 			Request::Browser { id, json } => {
-				if self
-					.clients
-					.get(&from)
-					.is_some_and(|c| c.conn.kind == ClientKind::Cli)
+				let Self {
+					hubs: Hubs { relay, .. },
+					clients,
+					windows: Windows { focused, .. },
+					panes,
+					..
+				} = self;
+				if let Some(script) = clients.get(&from)
+					&& script.conn.kind == ClientKind::Cli
 				{
-					let window = self.window_of(from);
-					let Self {
-						hubs: Hubs { relay, .. },
-						clients,
-						windows: Windows { focused, .. },
-						panes,
-						..
-					} = self;
 					let (to, reply) = relay.ask(from, id, json, |pinned, owner| {
-						// The pane an op's `owner` names (an `open`'s)
-						// picks the session it shows in; else the
-						// script's own key does.
-						let owner = owner.and_then(|o| Some((o, panes.get(&o)?.window.as_str())));
-						browser_window(clients, &window, *focused, pinned, owner)
+						let scope = |pane| Some((pane, panes.get(&pane)?.window.as_str()));
+						let owner = owner.and_then(scope);
+						let window = script.key.window.as_str();
+						let (window, owner) = match script.conn.json {
+							// Unlike `tern browser`, a JSON script's hello has no
+							// window key.
+							Some(context) => {
+								let owner = owner.or_else(|| context.pane.and_then(scope));
+								(owner.map_or(window, |(_, key)| key), owner)
+							},
+							None => (window, owner),
+						};
+						browser_window(clients, window, *focused, pinned, owner)
 					});
 					self.send(to, &reply);
 				}
@@ -3637,7 +3647,7 @@ impl Daemon {
 			self.windows.dropped.remove(&client.key.window);
 		}
 		// A JSON script asks for no files or canvases.
-		if !client.conn.json {
+		if client.conn.json.is_none() {
 			// Scripts only look; windows edit as the daemon's user could.
 			let access = if client.conn.kind.is_window() {
 				Access::Edit
@@ -4079,7 +4089,7 @@ impl Daemon {
 		let Some(p) = self.panes.get_mut(&pane) else {
 			return;
 		};
-		let have = have.filter(|_| !client.conn.json && epoch == current);
+		let have = have.filter(|_| client.conn.json.is_none() && epoch == current);
 		p.term.set_surface_clock(clock);
 		let numbering = p.term.screen().history_generation();
 		p.sent.numbered(p.seq, numbering);

@@ -2242,7 +2242,7 @@ fn is_colon_emoji(value: &str) -> bool {
 
 fn is_zenuml_css_color(value: &str) -> bool {
     value.bytes().all(|byte| !byte.is_ascii_uppercase())
-        && cssparser::color::parse_named_color(value).is_ok()
+        && crate::css::color::parse_named_color(value).is_ok()
 }
 
 fn resolve_bracket_emojis(values: &[String]) -> Vec<(String, &'static str)> {

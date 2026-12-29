@@ -187,6 +187,15 @@ pub enum Deferred {
 	Frame(DRect),
 	/// Move the window without undoing a preceding resize.
 	Position(DVec2),
+	/// Restore the client size and physical corner at the destination scale.
+	RestorePlace {
+		/// Client size in points.
+		size:  DSize,
+		/// Physical virtual-screen corner.
+		at:    [i32; 2],
+		/// Destination device pixels per point.
+		scale: f64,
+	},
 	/// Switching a native caption delivers WM_SIZE synchronously.
 	Decorations(Decorations),
 	/// Change a window's visibility or keyboard ownership.
@@ -1375,11 +1384,16 @@ impl Shared {
 	/// window's DPI, styles and menu bar (one row); the custom frame has no
 	/// caption or top border.
 	fn frame_size(&self, size: DSize) -> (i32, i32) {
+		// SAFETY: plain query of this window.
+		self.frame_size_at(size, unsafe { GetDpiForWindow(self.hwnd()) })
+	}
+
+	/// Outer window size for a client area of `size` points at `dpi`.
+	fn frame_size_at(&self, size: DSize, dpi: u32) -> (i32, i32) {
 		let hwnd = self.hwnd();
 		// SAFETY: plain queries of this window.
-		let (dpi, style, ex_style, menu) = unsafe {
+		let (style, ex_style, menu) = unsafe {
 			(
-				GetDpiForWindow(hwnd),
 				GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
 				GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
 				BOOL::from(!GetMenu(hwnd).is_null()),
@@ -1747,6 +1761,17 @@ impl Shared {
 			Deferred::Position(at) => {
 				let size = system::window_frame(hwnd).size();
 				system::set_window_frame(hwnd, DRect::from_origin_size(at, size));
+			},
+			Deferred::RestorePlace { size, at: [x, y], scale } => {
+				let dpi = (scale * BASE_DPI).round() as u32;
+				let (w, h) = self.frame_size_at(size, dpi);
+				system::set_window_pixels(hwnd, [x, y, w, h]);
+				// Windows may assign a different DPI to a spanning frame;
+				// native menus can also wrap at the destination width.
+				// SAFETY: plain query of this window.
+				if unsafe { GetDpiForWindow(hwnd) } != dpi || self.has_bar() {
+					self.set_content_size(size);
+				}
 			},
 			Deferred::Decorations(decorations) => self.request_decorations(decorations),
 			#[cfg(feature = "webview")]
@@ -2623,14 +2648,13 @@ impl Shared {
 		self.show_maximized.take()
 	}
 
-	/// While the window is maximized (not in full screen), where it restores
-	/// to: its client size in points and its frame's top-left corner in
-	/// screen points (as [`system::window_frame`] measures it).
-	pub fn restored_place(&self) -> Option<(DSize, DVec2)> {
+	/// The client size in points and outer frame in pixels; for a maximized
+	/// window, the normal bounds and a flag to maximize after reopening.
+	pub fn windowed_place(&self) -> (DSize, [i32; 4], bool) {
 		let hwnd = self.hwnd();
 		// SAFETY: plain query of this window.
 		if self.is_fullscreen() || unsafe { IsZoomed(hwnd) } == 0 {
-			return None;
+			return (self.size.get(), system::window_pixels(hwnd), false);
 		}
 		// SAFETY: `WINDOWPLACEMENT` is plain data; all-zero is valid.
 		let mut placement: WINDOWPLACEMENT = unsafe { mem::zeroed() };
@@ -2664,9 +2688,13 @@ impl Shared {
 			w: f64::from(normal.right - normal.left - border_width) / scale,
 			h: f64::from(normal.bottom - normal.top - border_height) / scale,
 		};
-		let at =
-			DVec2 { x: f64::from(normal.left + dx) / scale, y: f64::from(normal.top + dy) / scale };
-		Some((size, at))
+		let frame = [
+			normal.left + dx,
+			normal.top + dy,
+			normal.right - normal.left,
+			normal.bottom - normal.top,
+		];
+		(size, frame, true)
 	}
 
 	/// Resizes the client area to `size` points (restoring a maximized

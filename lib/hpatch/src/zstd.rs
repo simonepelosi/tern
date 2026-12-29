@@ -14,10 +14,9 @@ pub struct Decoder<R: BufRead> {
 
 impl<R: BufRead> Decoder<R> {
 	/// Defers frame decoding until the patch consumer reads.
-	pub fn new(source: R) -> Self {
+	pub fn new(source: R, max_window_size: u64) -> Self {
 		let mut frame = FrameDecoder::new();
-		// Match the old plugin's ZSTD_d_windowLogMax = 30.
-		frame.set_max_window_size(1 << 30);
+		frame.set_max_window_size(max_window_size);
 		Self { source, frame, active: false, content_size: None, decoded: 0 }
 	}
 

@@ -73,15 +73,21 @@ impl Screen {
 
 	/// Command blocks the scrollback and the screen hold: the lines the
 	/// shell marked as a prompt's start (`OSC 133;A`, shell integration).
-	/// A pass over every kept line; zero without shell integration.
+	/// Zero without shell integration.
 	#[must_use]
 	pub fn prompt_starts(&self) -> usize {
-		let history = (0..self.scroll.history.len()).filter_map(|i| self.scroll.history.get(i));
-		let grid = (0..self.rows).filter_map(|r| self.grid.get(r));
-		history
-			.chain(grid)
+		let deferred = self
+			.scroll
+			.deferred_history
+			.as_ref()
+			.map_or(0, |d| d.history.prompt_starts());
+		let grid = self
+			.grid
+			.iter()
+			.take(self.rows)
 			.filter(|line| line.prompt == Prompt::Start)
-			.count()
+			.count();
+		deferred + self.scroll.history.prompt_starts() + grid
 	}
 
 	/// Bytes the scrollback holds in memory, about: its compressed pages,

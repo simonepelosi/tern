@@ -14,7 +14,7 @@
 //! glyphs rasterize at the canvas's own device pixels, so text stays crisp
 //! at any size, and the device pixels covered stay the canvas's.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, slice};
 
 use stencil_kit::Theme;
 use stencil_math::Size;
@@ -161,21 +161,61 @@ pub struct Player {
 	dirty:  bool,
 }
 
+/// An empty document with the kit, its themes and the pane's fonts, still
+/// lacking the pane's [`sheets`].
+fn unstyled() -> Document {
+	<stencil_effects::Effects as Plugin>::register();
+	<stencil_kit::Kit as Plugin>::register();
+	<stencil_markdown_view::Markdown as Plugin>::register();
+	let mut ui = Document::new();
+	<stencil_markdown_view::Markdown as Plugin>::install(&mut ui);
+	stencil_kit::install(&mut ui, &[&stencil_theme_geist::GEIST, &stencil_theme_geist::PRODUCT]);
+	stencil_termview::add_symbols(&mut ui.fonts);
+	ui
+}
+
+/// The pane's sheets, in cascade order after the kit's.
+fn sheets() -> impl Iterator<Item = &'static Sheet> {
+	stencil_markdown_view::SHEETS
+		.iter()
+		.chain([&stencil_termview::SHEET])
+		.chain(tern_surface::SHEETS)
+		.chain([&SHEET])
+}
+
 impl Player {
 	/// A player of a blank `cols`×`rows` pane, its grid measured at device
 	/// `scale`, and the page's handle on it.
 	pub fn new(cols: u16, rows: u16, dark: bool, scale: f32) -> (Self, Handle) {
-		<stencil_effects::Effects as Plugin>::register();
-		<stencil_kit::Kit as Plugin>::register();
-		<stencil_markdown_view::Markdown as Plugin>::register();
-		let mut ui = Document::new();
-		<stencil_markdown_view::Markdown as Plugin>::install(&mut ui);
-		stencil_kit::install(&mut ui, &[&stencil_theme_geist::GEIST, &stencil_theme_geist::PRODUCT]);
-		stencil_kit::add_sheets(&mut ui, stencil_markdown_view::SHEETS);
-		stencil_termview::add_symbols(&mut ui.fonts);
-		stencil_kit::add_sheets(&mut ui, &[stencil_termview::SHEET]);
-		stencil_kit::add_sheets(&mut ui, tern_surface::SHEETS);
-		stencil_kit::add_sheets(&mut ui, &[SHEET]);
+		let mut ui = unstyled();
+		for sheet in sheets() {
+			stencil_kit::add_sheets(&mut ui, slice::from_ref(sheet));
+		}
+		Self::styled(ui, cols, rows, dark, scale)
+	}
+
+	/// [`Self::new`] for a page that goes on moving: compiling the sheets
+	/// takes many frames' time, so the page has a turn every few ms of it.
+	#[cfg(wasm)]
+	#[expect(clippy::future_not_send, reason = "the document lives on the page's thread")]
+	pub(crate) async fn new_in_turns(
+		cols: u16,
+		rows: u16,
+		dark: bool,
+		scale: f32,
+	) -> (Self, Handle) {
+		let mut ui = unstyled();
+		let mut turn = crate::web::Turn::start();
+		for sheet in sheets() {
+			turn.pass_if_spent().await;
+			stencil_kit::add_sheets(&mut ui, slice::from_ref(sheet));
+		}
+		turn.pass().await;
+		Self::styled(ui, cols, rows, dark, scale)
+	}
+
+	/// The player whose document `ui` has every sheet.
+	fn styled(mut ui: Document, cols: u16, rows: u16, dark: bool, scale: f32) -> (Self, Handle) {
 		let stage = ui.create(Tag::Div);
 		ui.add_class(stage, "tp-stage");
 		let body = ui.body();

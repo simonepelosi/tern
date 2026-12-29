@@ -59,27 +59,27 @@ pub(crate) fn wrap_sequence_label_like_mermaid_lines(
 /// Accept the static family-list grammar using CSS tokens, including quoted semicolons and
 /// escaped identifiers. A declaration separator is never a family value passed to CSSOM.
 pub(crate) fn sequence_inline_font_family(style: &TextStyle) -> Option<String> {
-    use cssparser::ToCss;
+    use crate::css::ToCss;
     let family = style.font_family.as_deref()?;
-    let mut parser = cssparser::Parser::new(family);
+    let mut parser = crate::css::Parser::new(family);
     let mut has_name = false;
     let mut quoted = false;
     let mut css = String::new();
     while !parser.is_exhausted() {
         match parser.next() {
-            Ok(token @ cssparser::Token::Ident(_)) if !quoted => {
+            Ok(token @ crate::css::Token::Ident(_)) if !quoted => {
                 if has_name {
                     css.push(' ');
                 }
                 css.push_str(&token.to_css_string());
                 has_name = true;
             }
-            Ok(token @ cssparser::Token::QuotedString(_)) if !has_name => {
+            Ok(token @ crate::css::Token::QuotedString(_)) if !has_name => {
                 css.push_str(&token.to_css_string());
                 has_name = true;
                 quoted = true;
             }
-            Ok(cssparser::Token::Comma) if has_name => {
+            Ok(crate::css::Token::Comma) if has_name => {
                 css.push_str(", ");
                 has_name = false;
                 quoted = false;

@@ -15,7 +15,7 @@
 
 use crate::svg::pipeline::SvgPostprocessExecution;
 use crate::{Error, Result};
-use cssparser::{Delimiter, ParseErrorKind, Parser, ToCss, Token};
+use crate::css::{BasicParseError, Delimiter, ParseError, Parser, ToCss, Token};
 use quick_xml::{Reader, events::Event};
 use std::borrow::Cow;
 
@@ -23,9 +23,9 @@ fn error(message: impl std::fmt::Debug) -> Error {
     Error::svg_postprocess("lower-id-suffix-selectors", format!("{message:?}"))
 }
 
-fn css_error(parse_error: cssparser::ParseError<Error>) -> Error {
-    match parse_error.kind {
-        ParseErrorKind::Custom(error) => error,
+fn css_error(parse_error: ParseError<Error>) -> Error {
+    match parse_error {
+        ParseError::Custom(error) => error,
         _ => error(parse_error),
     }
 }
@@ -143,15 +143,14 @@ fn consume_values(
     input: &mut Parser<'_>,
     execution: SvgPostprocessExecution<'_>,
     depth: u8,
-) -> std::result::Result<(), cssparser::ParseError<Error>> {
+) -> std::result::Result<(), crate::css::ParseError<Error>> {
     loop {
         execution
             .checkpoint()
-            .map_err(cssparser::ParseError::custom)?;
+            .map_err(crate::css::ParseError::custom)?;
         let token = match input.next_including_whitespace_and_comments() {
             Ok(token) => token.clone(),
-            Err(parse_error)
-                if matches!(parse_error.kind, cssparser::BasicParseErrorKind::EndOfInput) =>
+            Err(BasicParseError::EndOfInput) =>
             {
                 return Ok(());
             }
@@ -165,7 +164,7 @@ fn consume_values(
                 | Token::CurlyBracketBlock
         ) {
             if depth == 64 {
-                return Err(cssparser::ParseError::custom(error("CSS nesting limit")));
+                return Err(crate::css::ParseError::custom(error("CSS nesting limit")));
             }
             input.parse_nested_block(|nested| consume_values(nested, execution, depth + 1))?;
         }
@@ -241,7 +240,7 @@ fn lower_selector_list(
     while !input.is_exhausted() {
         execution.checkpoint()?;
         let selector = input
-            .parse_until_before(Delimiter::Comma, |branch| {
+            .parse_until_before(Delimiter::COMMA, |branch| {
                 let start = branch.position();
                 consume_values(branch, execution, 0)?;
                 Ok(branch.slice_from(start).to_string())
@@ -279,10 +278,10 @@ fn lower_selector(
                 let suffix = input
                     .parse_nested_block(|attribute| {
                         if attribute.expect_ident()?.as_ref() != "id" {
-                            return Err(cssparser::ParseError::<()>::custom(()));
+                            return Err(crate::css::ParseError::<()>::custom(()));
                         }
                         if *attribute.next()? != Token::SuffixMatch {
-                            return Err(cssparser::ParseError::<()>::custom(()));
+                            return Err(crate::css::ParseError::<()>::custom(()));
                         }
                         let suffix = attribute.expect_ident_or_string()?.to_string();
                         attribute.expect_exhausted()?;

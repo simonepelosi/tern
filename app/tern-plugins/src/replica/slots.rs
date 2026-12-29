@@ -19,7 +19,7 @@ pub enum Slot {
 	/// Actions of the owning pane's header.
 	#[serde(rename = "pane.header.actions")]
 	Header,
-	/// Window sidebar.
+	/// Window sidebar: the tab column, or the phone shell's drawer.
 	#[serde(rename = "sidebar.panel")]
 	Sidebar,
 	/// Window widget bar row.

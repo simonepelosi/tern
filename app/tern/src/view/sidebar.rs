@@ -474,7 +474,7 @@ pub fn out(app: &Tern) -> bool {
 
 #[cfg(all(test, native))]
 mod tests {
-	use std::path::PathBuf;
+	use std::{path::PathBuf, rc::Rc};
 
 	use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton};
 
@@ -594,6 +594,44 @@ mod tests {
 		dblclick(&mut app, r.center().x, r.center().y);
 		assert_width(&app, None);
 		assert!((app.ui.rect(app.regions.sidebar).raw().w - COLUMN).abs() < 1.0);
+	}
+
+	/// A step of the drag costs the chrome's styles, not those of every node
+	/// in every open chat: the panes move beside the column with the styles
+	/// they had.
+	#[test]
+	fn dragging_the_edge_moves_the_panes_without_restyling_their_contents() {
+		let vertical = Layout::ALL.map(|layout| (layout, TabOrientation::Vertical, ".tn-vt-grip"));
+		let rail = (Layout::Rail, TabOrientation::Horizontal, ".tn-rail-grip");
+		for (layout, tabs, selector) in vertical.into_iter().chain([rail]) {
+			let mut app = app(layout, tabs);
+			let styles = |app: &Tern| {
+				app.ui
+					.query_all(".tn-pane *")
+					.expect("parses")
+					.into_iter()
+					.map(|node| (node, Rc::clone(&app.ui.node(node).style().computed)))
+					.collect::<Vec<_>>()
+			};
+			let drag_by = |app: &mut Tern, dx: f32| {
+				let at = app.ui.rect(grip(app, selector)).raw().center();
+				drag(app, at.x, at.y, at.x + dx);
+			};
+			// The terminal measures its cells at the first resize.
+			drag_by(&mut app, 20.0);
+			let pane = grip(&app, ".tn-pane");
+			let before = styles(&app);
+			assert!(!before.is_empty(), "{layout:?}: a pane is open");
+			let x = app.ui.rect(pane).raw().x;
+
+			drag_by(&mut app, 60.0);
+			let moved = app.ui.rect(pane).raw().x - x;
+			assert!((moved - 60.0).abs() < 1.0, "{layout:?} {tabs:?}: the pane moved {moved}px");
+			for ((node, old), (same, new)) in before.iter().zip(styles(&app)) {
+				assert_eq!(*node, same);
+				assert!(Rc::ptr_eq(old, &new), "{layout:?} {tabs:?}: {node:?} took a new style");
+			}
+		}
 	}
 
 	#[test]

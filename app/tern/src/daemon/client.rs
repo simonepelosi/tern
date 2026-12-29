@@ -91,7 +91,7 @@ mod sqlite_session;
 pub use fs_session::FsSession;
 use fs_session::Tree;
 use git_link::GitLine;
-pub use git_link::{GitLink, GitSession};
+pub use git_link::{GitHubFound, GitLink, GitSession};
 #[cfg(native)]
 pub(super) use launch::*;
 use listing::Listed;

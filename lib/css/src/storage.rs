@@ -248,6 +248,17 @@ impl<T> From<Arc<[T]>> for CssShared<T> {
 		Self::Owned(items)
 	}
 }
+impl<T> CssShared<T> {
+	/// Views the underlying slice.
+	#[inline]
+	#[must_use]
+	pub fn as_slice(&self) -> &[T] {
+		match self {
+			Self::Static(items) => items,
+			Self::Owned(items) => items,
+		}
+	}
+}
 impl<T: Clone> CssShared<T> {
 	/// Hand the shared list to an API that requires a reference-counted buffer.
 	pub fn into_arc(self) -> Arc<[T]> {

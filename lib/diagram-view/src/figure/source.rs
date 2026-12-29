@@ -4,6 +4,7 @@
 use std::{borrow::Cow, ops::Range};
 
 use stencil_color::Rgba8;
+use stencil_hash::HashMap;
 use stencil_math::Size;
 use stencil_media::probe;
 use stencil_xml::{self as xml, Document, ParsingOptions, XLINK_NS};
@@ -269,6 +270,9 @@ fn root_tag(src: &str) -> Option<(Range<usize>, &str)> {
 /// Content after the root's end tag is dropped.
 pub fn repair(partial: &str) -> Option<String> {
 	let mut open: Vec<&str> = Vec::new();
+	// A well-nested stream needs only the stack. Index it on the first
+	// mismatch so stray end tags never rescan the same open elements.
+	let mut counts: Option<HashMap<&str, usize>> = None;
 	let mut dropped: Vec<Range<usize>> = Vec::new();
 	let mut rooted = false;
 	let mut cut = partial.len();
@@ -299,12 +303,38 @@ pub fn repair(partial: &str) -> Option<String> {
 				}
 				if !closed {
 					open.push(name);
+					if let Some(counts) = &mut counts {
+						*counts.entry(name).or_default() += 1;
+					}
 				}
 			},
-			Mark::End(name) => match open.iter().rposition(|n| *n == name) {
-				Some(depth) => open.truncate(depth),
-				// Nothing open to close: the end tag is dropped.
-				None => dropped.push(start..past),
+			Mark::End(name) if counts.is_none() && open.last() == Some(&name) => {
+				open.pop();
+			},
+			Mark::End(name) => {
+				let counts = counts.get_or_insert_with(|| {
+					let mut counts = HashMap::default();
+					for &tag in &open {
+						*counts.entry(tag).or_default() += 1;
+					}
+					counts
+				});
+				if counts.contains_key(name) {
+					// Close through the nearest matching element, counting each
+					// intervening element out of the index as well.
+					while let Some(tag) = open.pop() {
+						let count = counts.get_mut(tag).expect("open tag counted");
+						*count -= 1;
+						if *count == 0 {
+							counts.remove(tag);
+						}
+						if tag == name {
+							break;
+						}
+					}
+				} else {
+					dropped.push(start..past);
+				}
 			},
 			Mark::Other => {},
 		}
@@ -372,6 +402,26 @@ mod tests {
 		let repaired = repair(&format!("{ROOT}<g><rect/></g></g></svg>")).expect("rooted");
 		Svg::parse_with(normalize(&repaired).as_bytes(), Options::default())
 			.unwrap_or_else(|e| panic!("{e}: {repaired}"));
+	}
+
+	#[test]
+	fn stray_end_tags_leave_nested_groups_open() {
+		let groups = "<g>".repeat(512);
+		let ends = "</g>".repeat(512);
+		let stray = "</path>".repeat(512);
+		let partial = format!("{groups}{stray}<path></path>{stray}{ends}</g><text>label");
+		assert_eq!(
+			fixed(&partial),
+			Some(format!("{groups}<path></path>{ends}<text>label</text></svg>"))
+		);
+	}
+
+	#[test]
+	fn closing_an_ancestor_forgets_only_the_intervening_elements() {
+		assert_eq!(
+			fixed("<g><a><g><text></g></text></a></g></g>").as_deref(),
+			Some("<g><a><g><text></g></a></g></svg>")
+		);
 	}
 
 	#[test]

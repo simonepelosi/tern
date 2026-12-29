@@ -124,6 +124,13 @@ impl SharedImageCache {
 	}
 }
 
+/// Counts missing mappings even for text operators with no extractable runs.
+#[derive(Default)]
+pub(crate) struct RawText {
+	pub runs:            Vec<RawTextRun>,
+	pub unmapped_glyphs: usize,
+}
+
 /// A contiguous raw text run recorded during content-stream interpretation for
 /// text extraction.
 #[derive(Clone, Debug)]
@@ -174,11 +181,11 @@ pub(crate) fn interpret_content_with_text(
 	collect_text: bool,
 	shared_fonts: Option<&SharedFontCache>,
 	shared_images: Option<&SharedImageCache>,
-) -> (OperatorList, Vec<RawTextRun>) {
+) -> (OperatorList, RawText) {
 	let mut font_cache = FontCache { shared: shared_fonts, by_key: HashMap::default() };
 	let mut type3_cache = Type3Cache::default();
 	let mut ops = OperatorList::new();
-	let mut text_runs = Vec::new();
+	let mut text_runs = RawText::default();
 	interpret_inner(
 		content,
 		resources,
@@ -317,7 +324,7 @@ fn interpret_inner(
 	shared_images: Option<&SharedImageCache>,
 	type3_cache: &mut Type3Cache,
 	ops: &mut OperatorList,
-	text_runs: &mut Vec<RawTextRun>,
+	text_runs: &mut RawText,
 ) {
 	if depth > MAX_RECURSION_DEPTH || content.is_empty() {
 		return;
@@ -1160,7 +1167,7 @@ fn resolve_scn_paint(
 			.and_then(|o| xref.resolve_dict(o).ok().flatten());
 
 		let mut pat_ops = OperatorList::new();
-		let mut ignored_text = Vec::new();
+		let mut ignored_text = RawText::default();
 		interpret_inner(
 			&bytes,
 			pat_resources.as_ref().or(resources),
@@ -1382,7 +1389,7 @@ fn compile_soft_mask(
 		});
 
 	let mut mask_ops = OperatorList::new();
-	let mut ignored_text = Vec::new();
+	let mut ignored_text = RawText::default();
 	interpret_inner(
 		&bytes,
 		form_resources.as_ref().or(resources),
@@ -1425,7 +1432,7 @@ fn execute_xobject(
 	shared_images: Option<&SharedImageCache>,
 	type3_cache: &mut Type3Cache,
 	ops: &mut OperatorList,
-	text_runs: &mut Vec<RawTextRun>,
+	text_runs: &mut RawText,
 ) {
 	let Some(xobj_entry) = lookup_resource(resources, "XObject", name, xref) else {
 		return;
@@ -1603,7 +1610,7 @@ fn show_text_bytes(
 	shared_images: Option<&SharedImageCache>,
 	type3_cache: &mut Type3Cache,
 	glyphs_out: &mut Vec<PositionedGlyph>,
-	text_runs: &mut Vec<RawTextRun>,
+	text_runs: &mut RawText,
 ) {
 	let decoded: Vec<DecodedChar> = match &state.font {
 		Some(font) => font.decode_string(bytes),
@@ -1692,7 +1699,9 @@ fn show_text_bytes(
 			});
 		}
 
-		if collect_text && !ch.unicode.is_empty() {
+		if collect_text && ch.unicode.is_empty() {
+			text_runs.unmapped_glyphs += 1;
+		} else if collect_text {
 			let page_trm = state.ctm * trm;
 			let char_count = ch.unicode.chars().count().max(1);
 			let w_em = ch.width_em.max(0.01);
@@ -1728,7 +1737,7 @@ fn show_text_bytes(
 			.max(axis_len)
 			.max(1.0);
 
-		text_runs.push(RawTextRun {
+		text_runs.runs.push(RawTextRun {
 			font_name: Arc::clone(&state.font_name),
 			is_vertical,
 			font_size,
@@ -1761,7 +1770,7 @@ fn compile_type3_glyph(
 	}
 	let bytes = font.type3_char_proc(code)?;
 	let mut ops = OperatorList::new();
-	let mut ignored_text = Vec::new();
+	let mut ignored_text = RawText::default();
 	interpret_inner(
 		bytes,
 		font.type3_resources().or(parent_resources),

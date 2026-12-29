@@ -156,7 +156,10 @@ impl Relay {
 			return (script, Reply::Browser { id, json: error });
 		};
 		let block = op.get("block").and_then(Json::as_u64);
-		let pinned = block.and_then(|b| self.pins.get(&b).copied());
+		// A block the script took over stays with its window when the script's
+		// own pane moves to another.
+		let held = self.sessions.get(&script);
+		let pinned = block.and_then(|b| self.pins.get(&b).or_else(|| held?.get(&b)).copied());
 		let Some(window) = choose(pinned, op.get("owner").and_then(Json::as_u64)) else {
 			let error = browser_error(
 				"no_window",
@@ -550,6 +553,18 @@ mod tests {
 		// A window leaving takes its blocks out of what sessions hold.
 		relay.session(omp);
 		op(&mut relay, omp, r#"{"op":"goto","block":5}"#, second, r#"{"ok":{}}"#);
+		let next = |relay: &mut Relay, script| {
+			let mut pinned = None;
+			let json = String::from(r#"{"op":"state","block":5}"#);
+			let frame = relay.ask(script, 2, json, |at, _| {
+				pinned = at;
+				Some(second)
+			});
+			relay.answer(second, self::call(frame, second), String::from(r#"{"ok":{}}"#));
+			pinned
+		};
+		assert_eq!(next(&mut relay, omp), Some(second), "it stays with the window it was found in");
+		assert_eq!(next(&mut relay, cli), None, "no other script's hold decides");
 		assert!(relay.left(second).is_empty());
 		assert!(relay.left(omp).is_empty());
 	}

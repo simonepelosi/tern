@@ -12,7 +12,8 @@
 //! frame settled and after the last resize. Options: `--clip FILE` (default
 //! `fixtures/tern.ompcast`), `--out DIR` (default
 //! `target/tern-player/render`), `--light`, `--width PX` (the canvas's CSS
-//! width; its height follows the pane's aspect, 2× device pixels).
+//! width; its height follows the pane's aspect, 2× device pixels),
+//! `--frames N` (frames run before each shot, 16 ms apart; default 90).
 
 use std::{
 	path::{Path, PathBuf},
@@ -30,8 +31,8 @@ use tern_player::{Handle, Player, i18n};
 const CLIP: &str = "fixtures/tern.ompcast";
 /// Device pixels per CSS px.
 const SCALE: f32 = 2.0;
-/// Frames run before each shot (16 ms apart): the views fill in, motion
-/// settles.
+/// Frames run before each shot (16 ms apart) unless `--frames` says: the
+/// views fill in, motion settles.
 const FRAMES: u32 = 90;
 
 /// One event of the clip.
@@ -143,16 +144,17 @@ fn moments(clip: &Clip) -> Vec<u64> {
 	times
 }
 
-/// Runs `player` as a window would for [`FRAMES`] frames, then renders it
-/// to `path`.
+/// Runs `player` as a window would for `frames` frames, then renders it to
+/// `path`.
 fn shoot(
 	player: &mut Player,
 	(gpu, renderer): &mut (gfx::Gpu, gfx::Renderer),
+	frames: u32,
 	path: &Path,
 ) -> Result<(), String> {
 	let mut state = stencil_window::FrameState::default();
 	let mut now = 0.0;
-	for _ in 0..FRAMES {
+	for _ in 0..frames {
 		now += 16.0;
 		let tick = state.begin(player, now, now);
 		state.finish(player, tick);
@@ -200,6 +202,7 @@ fn main() -> ExitCode {
 	let mut out = PathBuf::from("target/tern-player/render");
 	let mut dark = true;
 	let mut width = 900.0_f32;
+	let mut frames = FRAMES;
 	let mut times = Vec::new();
 	let mut args = std::env::args().skip(1);
 	while let Some(arg) = args.next() {
@@ -208,6 +211,7 @@ fn main() -> ExitCode {
 			"--out" => out = args.next().map(PathBuf::from).unwrap_or(out),
 			"--light" => dark = false,
 			"--width" => width = args.next().and_then(|w| w.parse().ok()).unwrap_or(width),
+			"--frames" => frames = args.next().and_then(|n| n.parse().ok()).unwrap_or(frames),
 			ms => {
 				let Ok(ms) = ms.parse() else {
 					eprintln!("{}", tr!("render.unknown_argument", argument = ms));
@@ -267,7 +271,7 @@ fn main() -> ExitCode {
 		let height = (width * natural.h / natural.w).round();
 		player.ui().set_viewport(width, height, SCALE);
 		let path = out.join(format!("t{t:05}.{}.png", if dark { "dark" } else { "light" }));
-		if let Err(e) = shoot(&mut player, &mut gfx, &path) {
+		if let Err(e) = shoot(&mut player, &mut gfx, frames, &path) {
 			eprintln!("{}", tr!("render.time_error", time = t, error = e));
 			return ExitCode::FAILURE;
 		}

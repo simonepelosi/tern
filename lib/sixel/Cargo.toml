@@ -1,0 +1,19 @@
+[package]
+name = "stencil-sixel"
+description = "SIXEL terminal graphics: bounded decoding to RGBA or PNG and alpha-aware image resizing, quantization and encoding."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+image.workspace = true
+stencil-color.workspace = true
+stencil-filetype.workspace = true
+stencil-image.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

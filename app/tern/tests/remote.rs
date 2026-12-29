@@ -1187,6 +1187,85 @@ fn attach(app: &mut Tern, dir: &Path, server: &Server) -> HostId {
 	host
 }
 
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hibernation_switch_tracks_the_daemon_after_reconnect() {
+	use tern::{
+		daemon::remote::Service,
+		view::prefs::{self, Page},
+	};
+
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let config = dir.join("server");
+	std::fs::create_dir_all(&config).expect("host config directory");
+	let settings = config.join("settings.json");
+	std::fs::write(&settings, r#"{"hibernate":{"enabled":false}}"#)
+		.expect("a host with hibernation off");
+	let (mut server, home) = serve_home(&dir);
+	let mut app = window(&dir);
+	app.session.settings.hibernate.enabled = false;
+	let host = attach(&mut app, &dir, &server);
+	app.session.set_host_service(host, Service {
+		target: format!("{}-test", std::env::consts::OS),
+		..Service::default()
+	});
+	prefs::open(&mut app, Some(Page::Agents));
+	let switch = |app: &Tern| {
+		let label = tern::i18n::t("prefs.agents.hibernate_enabled");
+		app.ui
+			.query_all("[role=switch]")
+			.unwrap()
+			.into_iter()
+			.find(|&node| {
+				app.ui
+					.attr(node, "aria-label")
+					.and_then(|v| v.text())
+					.as_deref()
+					== Some(label.as_ref())
+			})
+			.expect("Hibernate idle panes switch")
+	};
+	let checked = |app: &Tern, expected: &str| {
+		app.ui
+			.attr(switch(app), "aria-checked")
+			.and_then(|v| v.text())
+			.as_deref()
+			== Some(expected)
+	};
+	view_until(&mut app, "Hibernate idle panes to show the host override off", |app| {
+		checked(app, "false").then_some(())
+	});
+
+	// Model an updated host now using its on-by-default policy; keep the
+	// same settings window and let its client reconnect automatically.
+	let port = server.port;
+	stencil_os::process::signal(server.child.id(), stencil_os::process::Signal::Terminate)
+		.expect("the service is asked to stop");
+	server.child.wait().expect("the service stops");
+	drop(server);
+	view_until(&mut app, "the link going down", |app| (!app.session.reaches(host)).then_some(()));
+	std::fs::remove_file(&settings).expect("remove the old default override");
+	let _server = serve_env(&dir, port, &["--relay", "none"], &[(
+		"HOME",
+		home.to_str().expect("a UTF-8 path"),
+	)]);
+	view_until(&mut app, "the link returning", |app| app.session.reaches(host).then_some(()));
+	view_until(&mut app, "Hibernate idle panes to show the host default on", |app| {
+		checked(app, "true").then_some(())
+	});
+
+	let toggle = switch(&app);
+	app.ui.click(toggle);
+	view_until(&mut app, "the switch to turn off and save on the host", |app| {
+		let saved: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(&settings).ok()?).ok()?;
+		(checked(app, "false") && saved["hibernate"]["enabled"].as_bool() == Some(false))
+			.then_some(())
+	});
+}
+
 /// Runs `line` in pane `pane`'s shell on the host, then has the shell report
 /// where it is (OSC 7) as Tern's shell integration does at every prompt:
 /// the served account's login shell need not load the integration (macOS's

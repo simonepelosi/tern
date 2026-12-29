@@ -1257,6 +1257,11 @@ pub const MIN_TREE_WIDTH: u16 = 180;
 /// window).
 pub const MAX_TREE_WIDTH: u16 = 560;
 
+/// Bounds a saved Files width independently of the current window size.
+pub(crate) fn clamp_files_width(width: u16) -> u16 {
+	width.clamp(MIN_TREE_WIDTH, MAX_TREE_WIDTH)
+}
+
 /// What the Files pane sorts each folder's entries by
 /// ([`FileTreeSettings::sort`]); folders always come first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1293,7 +1298,7 @@ impl FilesSort {
 pub struct FilesLayout {
 	/// The pane shows.
 	pub open:       bool,
-	/// Its width (px, [`MIN_TREE_WIDTH`]–[`MAX_TREE_WIDTH`]).
+	/// Default for unresized tabs (px, [`MIN_TREE_WIDTH`]–[`MAX_TREE_WIDTH`]).
 	pub width:      u16,
 	/// What each folder's entries sort by.
 	pub sort:       FilesSort,
@@ -1404,7 +1409,7 @@ fn clamp_chrome(
 	park_pile: &mut f32,
 	park_pile_size: &mut f32,
 ) {
-	*files_width = (*files_width).clamp(MIN_TREE_WIDTH, MAX_TREE_WIDTH);
+	*files_width = clamp_files_width(*files_width);
 	*tabs_width = tabs_width.map(|px| px.clamp(MIN_TABS_WIDTH, MAX_TABS_WIDTH));
 	*inspector_width = (*inspector_width).clamp(INSPECTOR_WIDTH_RANGE.0, INSPECTOR_WIDTH_RANGE.1);
 	*park_pile = if park_pile.is_finite() {
@@ -2346,11 +2351,11 @@ pub struct HibernateSettings {
 	pub enabled:              bool = true,
 	/// Minutes a hidden pane idles before it hibernates (0: never).
 	#[side(host)]
-	pub idle_minutes:         u32 = 15,
+	pub idle_minutes:         u32 = 60,
 	/// Minutes a visible, unfocused pane idles before it hibernates (0:
 	/// never).
 	#[side(host)]
-	pub visible_idle_minutes: u32 = 45,
+	pub visible_idle_minutes: u32 = 60,
 	/// The process-tree resident memory (MiB) a pane must use before idling
 	/// hibernates it.
 	#[side(host)]

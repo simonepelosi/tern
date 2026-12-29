@@ -1,0 +1,26 @@
+[package]
+name = "stencil-raster"
+description = "Headless CPU rendering for Stencil SVG trees and PDF pages."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+stencil-color.workspace = true
+stencil-fonts-geist.workspace = true
+stencil-image.workspace = true
+stencil-math.workspace = true
+# Unlike the windowed apps, raster targets need no GPU or graphics drivers.
+stencil-media = { path = "../media", default-features = false }
+stencil-path.workspace = true
+stencil-pdf.workspace = true
+stencil-svg.workspace = true
+stencil-text.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true
+
+[lints]
+workspace = true

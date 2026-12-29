@@ -48,7 +48,7 @@ use tern_icons::Icon;
 use super::{Tern, services::Capability};
 use crate::{
 	github::{Act, Fail, Page, Query, Repo, Slot, State, Target, model},
-	session::{GitHubBlock, Pane, file::Where},
+	session::{GitHubBlock, Pane, file::Where, hosts::on_this_machine},
 };
 
 /// The toolbar, the state card and what every page shares.
@@ -71,6 +71,16 @@ pub(super) const FRESH_PAGE: f64 = 30_000.0;
 pub(super) const FRESH_LIVE: f64 = 8_000.0;
 /// How long a repository's facts stand (ms).
 const FRESH_REPO: f64 = 600_000.0;
+
+/// A list whose repository a remote pane's host was asked for ([`list`]).
+pub struct Finding {
+	/// The pane it was asked from.
+	pane: u64,
+	/// The list to open.
+	page: Page,
+	/// The host's answer.
+	rx:   flume::Receiver<Result<Option<Repo>, String>>,
+}
 
 /// A mounted GitHub block.
 pub struct GitHubView {
@@ -192,8 +202,10 @@ pub(in crate::view) fn install(app: &mut Tern) {
 }
 
 /// Takes what landed: answers show on the next presentation; each change
-/// that finished says how it went in a toast.
+/// that finished says how it went in a toast; a repository a host named
+/// opens its list.
 fn poll(app: &mut Tern) {
+	poll_finding(app);
 	let now = app.ui.now;
 	for crate::github::Acted { act, result } in app.github.poll(now) {
 		match result {
@@ -680,10 +692,82 @@ pub fn route(app: &mut Tern, id: u64, url: &str) -> bool {
 /// Opens the focused pane's repository's `page` list (the palette's List
 /// pull requests, List issues, List Actions runs).
 ///
-/// The repository of the
-/// focused GitHub block, else of the checkout the focused pane is in.
+/// The repository of the focused GitHub block, else of the checkout the
+/// focused pane is in. A remote pane's host names its own: the list opens
+/// once it answers ([`poll_finding`]).
 pub fn list(app: &mut Tern, page: Page) {
-	let Some(repo) = focused_repo(app) else {
+	app.github_finding = None;
+	let repo = match app.session.focused() {
+		Some(pane) if let Some(block) = pane.github() => Some(block.target.repo().clone()),
+		Some(pane) => match super::git::pane_host(app, pane) {
+			Ok(host) if on_this_machine(host) => crate::github::repo_at(&pane.dir.path),
+			Ok(host) => {
+				let pane = pane.id;
+				let (tx, rx) = flume::bounded(1);
+				let wake = app.service_wake(Capability::GitHub);
+				app.github_finding = Some(Finding { pane, page, rx });
+				app.session.find_github(
+					host,
+					pane,
+					Box::new(move |found| {
+						let _ = tx.send(found);
+						wake.wake();
+					}),
+				);
+				return;
+			},
+			Err(why) => {
+				stencil_kit::toast_level(
+					&mut app.ui,
+					ToastLevel::Error,
+					&tr!("github.cannot_find_repo"),
+					&why,
+				);
+				return;
+			},
+		},
+		None => None,
+	};
+	show_list(app, repo, page);
+}
+
+/// Opens the list a remote pane's host named the repository of, or says in
+/// a toast why it cannot. A user who went on to another pane meanwhile is
+/// left there: nothing opens.
+fn poll_finding(app: &mut Tern) {
+	let Some(finding) = &app.github_finding else {
+		return;
+	};
+	let (pane, page) = (finding.pane, finding.page);
+	let found = match finding.rx.try_recv() {
+		Ok(found) => found,
+		Err(flume::TryRecvError::Empty) => return,
+		// The connection went with the ask: nobody answers.
+		Err(flume::TryRecvError::Disconnected) => {
+			app.github_finding = None;
+			return;
+		},
+	};
+	app.github_finding = None;
+	if app.session.focus_id() != Some(pane) {
+		tracing::debug!(pane, "the user left the pane a GitHub list was asked from");
+		return;
+	}
+	match found {
+		Ok(repo) => show_list(app, repo, page),
+		Err(why) => stencil_kit::toast_level(
+			&mut app.ui,
+			ToastLevel::Error,
+			&tr!("github.cannot_find_repo"),
+			&why,
+		),
+	}
+}
+
+/// Opens `repo`'s `page` list; without one, says that the focused pane's
+/// folder has no github.com remote.
+fn show_list(app: &mut Tern, repo: Option<Repo>, page: Page) {
+	let Some(repo) = repo else {
 		stencil_kit::toast_level(
 			&mut app.ui,
 			ToastLevel::Error,
@@ -700,19 +784,6 @@ pub fn list(app: &mut Tern, page: Page) {
 		Page::Pulls | Page::Pull => Target::Pulls { repo, state: State::Open, query: String::new() },
 	};
 	open(app, target);
-}
-
-/// The repository the focused pane is about: a GitHub block's, else that
-/// of the checkout its folder is in (on this machine).
-fn focused_repo(app: &Tern) -> Option<Repo> {
-	let pane = app.session.focused()?;
-	if let Some(block) = pane.github() {
-		return Some(block.target.repo().clone());
-	}
-	if !crate::session::hosts::on_this_machine(crate::session::hosts::host_of(pane.id)) {
-		return None;
-	}
-	crate::github::repo_at(&pane.dir.path)
 }
 
 /// Whether the palette offers the GitHub lists: in windows that ask
@@ -851,6 +922,93 @@ mod tests {
 	fn texts(app: &Tern, selector: &str) -> Vec<String> {
 		let found = app.ui.query_all(selector).expect("selector");
 		found.into_iter().map(|n| app.ui.text_content(n)).collect()
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn github_lists_open_from_a_remote_pane_for_the_repository_its_host_names() {
+		use std::fs;
+
+		use stencil_harness::{Session as Harness, Viewport};
+		use stencil_i18n::tr;
+
+		let dir = tempfile::tempdir().expect("checkout");
+		let git = dir.path().join(".git");
+		fs::create_dir_all(git.join("objects")).expect("objects");
+		fs::create_dir_all(git.join("refs")).expect("refs");
+		fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+		fs::write(
+			git.join("config"),
+			"[remote \"origin\"]\n\turl = git@github.com:stencil-hq/tern.git\n",
+		)
+		.expect("a GitHub origin");
+		let mut window = Harness::<Tern>::new(Vec::new()).expect("a GPU and a boot");
+		let viewport = Viewport { width: 900.0, height: 700.0, scale: 1.0 };
+		window
+			.open("github-remote", dir.path().to_owned(), viewport, false, "")
+			.expect("a window");
+		let run = |window: &mut Harness<Tern>, line: &str| {
+			let (result, _) = window.control(line);
+			result.unwrap_or_else(|e| panic!("{line}: {e}"));
+		};
+		for line in [
+			"locale en",
+			"ready",
+			"github fixtures goldens/fixtures/github",
+			"remote loopback can@devbox",
+		] {
+			run(&mut window, line);
+		}
+		let remote_pane = |window: &mut Harness<Tern>, dir: &std::path::Path| {
+			let app = window.app();
+			app.session.new_tab_in(dir.to_owned());
+			let id = app.session.focus_id().expect("a pane");
+			assert!(!super::on_this_machine(crate::session::hosts::host_of(id)));
+			app.render();
+			id
+		};
+		for (command, page) in [
+			("List pull requests", "pulls"),
+			("List issues", "issues"),
+			("List Actions runs", "actions"),
+		] {
+			let pane = remote_pane(&mut window, dir.path());
+			run(&mut window, &format!("palette {command}"));
+			run(&mut window, "key Enter");
+			run(&mut window, "github wait");
+			let app = window.app();
+			let block = app.session.focused().and_then(|p| p.github());
+			let url = block.expect("a GitHub block").target.url();
+			assert!(url.starts_with("https://github.com/stencil-hq/tern/"), "{command}: {url}");
+			assert!(url.contains(page), "{command}: {url}");
+			assert_ne!(app.session.focus_id(), Some(pane));
+			assert!(texts(app, ".toast").is_empty(), "{command}");
+		}
+		let opened = blocks(window.app()).len();
+
+		// Whoever moved on before the host answered stays where they are.
+		let asked = remote_pane(&mut window, dir.path());
+		let app = window.app();
+		super::list(app, super::Page::Pulls);
+		app.session.new_tab_in(dir.path().to_owned());
+		// The keyboard moves along as the app draws: until then the pane left
+		// would claim the focus back.
+		app.render();
+		let elsewhere = app.session.focus_id();
+		assert_ne!(elsewhere, Some(asked));
+		run(&mut window, "github wait");
+		let app = window.app();
+		assert_eq!(app.session.focus_id(), elsewhere);
+		assert_eq!(blocks(app).len(), opened);
+
+		let bare = tempfile::tempdir().expect("no checkout");
+		remote_pane(&mut window, bare.path());
+		run(&mut window, "palette List pull requests");
+		run(&mut window, "key Enter");
+		run(&mut window, "github wait");
+		let app = window.app();
+		assert_eq!(texts(app, ".toast [part=text]"), [tr!("github.no_repo")]);
+		assert_eq!(blocks(app).len(), opened);
 	}
 
 	/// A pull request's diff: a thread shows under its line, one on the whole

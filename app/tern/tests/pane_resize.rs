@@ -1,6 +1,7 @@
 //! A chat holds its reading position through splits and divider drags.
 //! At the live end, the transcript stays pinned to the dock even in the
-//! frame that rewraps it and while another pane has the keys.
+//! frame that rewraps it and while another pane has the keys. The scrollbar
+//! stays under a resting pointer in both single and split panes.
 
 use std::fs;
 
@@ -132,6 +133,51 @@ fn older_turns_arriving_above_keep_the_reply_in_view_mounted() {
 		run(&mut session, &format!("{play} from {seq} until {}", seq + 1));
 		run(&mut session, "wait 100");
 		assert_eq!(last(&mut session), opened, "batch {seq} keeps the reply mounted");
+	}
+}
+
+#[test]
+fn a_resting_pointer_keeps_the_chat_scrollbar_hovered_at_its_outer_edge() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = Session::<Tern>::new(Vec::new()).expect("a GPU and a boot");
+	let viewport = Viewport { width: 1400.0, height: 900.0, scale: 2.0 };
+	session
+		.open("chat-scrollbar-hover", dir.path().to_path_buf(), viewport, false, "")
+		.expect("tern boots");
+	for line in [
+		"ready",
+		"layout tiles",
+		"reduce-motion off",
+		r#"surface-play "goldens/fixtures/omp-scrollback.jsonl" until s:1#141"#,
+		"wait 900",
+	] {
+		run(&mut session, line);
+	}
+	for layout in ["single", "split"] {
+		if layout == "split" {
+			run(&mut session, "split right");
+			run(&mut session, "wait 700");
+		}
+		let ui = &session.app().ui;
+		let bar = ui
+			.query_all(".tv-bar.has.marked")
+			.expect("marked scrollbar selector")[0];
+		let rect = ui.rect_now(bar).raw();
+		let y = rect.center().y;
+		for inset in [1.0, 3.0] {
+			run(&mut session, &format!("move {} {y}", rect.x - 8.0));
+			run(&mut session, "wait 400");
+			run(&mut session, &format!("move {} {y}", rect.right() - inset));
+			for frame in 1..=24 {
+				run(&mut session, "wait 16");
+				let stats = run(&mut session, "stats").expect("cursor stats");
+				assert!(
+					matches!(stats["cursor"].as_str(), Some("default" | "pointer")),
+					"{layout}, inset {inset}, frame {frame}: {}",
+					stats["cursor"],
+				);
+			}
+		}
 	}
 }
 

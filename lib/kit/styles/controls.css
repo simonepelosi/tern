@@ -196,7 +196,7 @@
 		}
 	}
 }
-/* a menu taller than the room beside its anchor caps its height */
+/* a menu capped by its anchor placement scrolls */
 @scope (.pop) {
 	.pop.scroll {
 		overflow-y: auto;

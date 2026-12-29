@@ -144,8 +144,11 @@ path = "examples/er_svg.rs"
 [dependencies.base64]
 version = "0.23.1"
 
-[dependencies.cssparser]
-version = "0.38.0"
+[dependencies.stencil-color]
+path = "../../lib/color"
+
+[dependencies.stencil-css]
+path = "../../lib/css"
 
 [dependencies.dugong]
 version = "0.9.2"

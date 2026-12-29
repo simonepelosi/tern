@@ -25,6 +25,7 @@ pub use stencil_svg::probe;
 /// The original XML bytes of an SVG or compressed SVGZ.
 pub use stencil_svg::source_bytes;
 use stencil_svg::{Codec, Pixels, Tree};
+#[cfg(feature = "gfx")]
 /// Retained GPU drawing and its appearance and reveal controls.
 pub use stencil_svg_gfx::{Look, Svg as Drawing, SvgReveal, Tint, TintPaints};
 
@@ -58,6 +59,7 @@ pub struct Svg(Arc<Document>);
 #[derive(Debug)]
 struct Document {
 	tree:     Arc<Tree>,
+	#[cfg(feature = "gfx")]
 	drawing:  OnceLock<Arc<Drawing>>,
 	/// What it reads on, once measured ([`Backdrop::of_svg`]).
 	backdrop: OnceLock<Backdrop>,
@@ -103,7 +105,12 @@ impl Svg {
 
 	/// Wraps an existing resolved tree for drawing without parsing it again.
 	pub fn from_tree(tree: Arc<Tree>) -> Self {
-		Self(Arc::new(Document { tree, drawing: OnceLock::new(), backdrop: OnceLock::new() }))
+		Self(Arc::new(Document {
+			tree,
+			#[cfg(feature = "gfx")]
+			drawing: OnceLock::new(),
+			backdrop: OnceLock::new(),
+		}))
 	}
 
 	/// Whether `self` and `other` are the same loaded document (clones of
@@ -140,6 +147,7 @@ impl Svg {
 		self.0.tree.size()
 	}
 
+	#[cfg(feature = "gfx")]
 	/// Returns the retained GPU drawing, preparing it on the first request.
 	pub fn drawing(&self) -> &Arc<Drawing> {
 		self

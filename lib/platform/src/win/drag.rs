@@ -22,6 +22,7 @@ use std::{
 	rc::{Rc, Weak},
 };
 
+use stencil_clipboard::windows as clipboard;
 use stencil_color::PremulRgba;
 use stencil_input::Held;
 use windows::Win32::{
@@ -65,7 +66,6 @@ use windows_sys::{
 };
 
 use super::{
-	clipboard,
 	menu::{dib, resample, rgb},
 	window::Shared,
 };
@@ -613,7 +613,9 @@ fn kinds(data: &IDataObject, formats: Formats) -> DragKinds {
 /// (`CFSTR_INETURLW`).
 fn read(data: &IDataObject, formats: Formats) -> DragData {
 	let text = |format_id| {
-		Medium::get(data, format_id).and_then(|medium| clipboard::global_text(medium.global().0))
+		let medium = Medium::get(data, format_id)?;
+		// SAFETY: the OLE medium owns this global block throughout the read.
+		unsafe { clipboard::global_text(medium.global().0) }.ok()
 	};
 	DragData {
 		files: Medium::get(data, CF_HDROP.0).map_or_default(|medium| files(HDROP(medium.global().0))),
@@ -693,8 +695,8 @@ fn data_object(data: &DragData, formats: Formats) -> Option<IDataObject> {
 }
 
 /// Stores a copy of `items` on `object` as `format_id` in global memory.
-fn set_global<T: Copy>(object: &IDataObject, format_id: u16, items: &[T]) {
-	let Some(memory) = clipboard::global(items) else {
+fn set_global(object: &IDataObject, format_id: u16, items: &[u16]) {
+	let Ok(memory) = clipboard::global_wide(items) else {
 		return;
 	};
 	let medium = STGMEDIUM {

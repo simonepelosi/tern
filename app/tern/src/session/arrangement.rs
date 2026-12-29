@@ -6,10 +6,7 @@ use std::{
 };
 
 use super::{Launch, Pane, Park, Session, Tab, TabColor, hosts};
-use crate::{
-	layout::{Axis, Corner, Dir, Floor, Node, Split},
-	limits::Limits,
-};
+use crate::layout::{Axis, Corner, Dir, Floor, Node, Split};
 
 /// A declarative tab tree, with launch descriptions at its leaves.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -717,7 +714,7 @@ impl Session {
 		}
 		for (id, group) in &groups {
 			if !tabs.iter().any(|t| t.id == *id) {
-				tabs.push(empty_tab(*id, space));
+				tabs.push(Tab::alone(*id, space, 0));
 			}
 			let tab = tabs.iter_mut().find(|t| t.id == *id).expect("group tab");
 			for &pane in &group.blocks {
@@ -747,7 +744,7 @@ impl Session {
 			}
 		}
 		if let Some(id) = other {
-			let mut tab = empty_tab(id, space);
+			let mut tab = Tab::alone(id, space, 0);
 			tab.name = Some(String::from("Other"));
 			let panes: Vec<_> = self
 				.tabs
@@ -962,22 +959,6 @@ fn append(root: &mut Node, pane: u64, split: u64) {
 	} else {
 		let target = root.leaves().last().copied().expect("nonempty tree");
 		root.insert(target, pane, split, Dir::Right);
-	}
-}
-
-const fn empty_tab(id: u64, space: u64) -> Tab {
-	Tab {
-		id,
-		space,
-		name: None,
-		color: None,
-		limits: Limits::NONE,
-		root: Node::Leaf(0),
-		focus: 0,
-		zoomed: false,
-		pips: Vec::new(),
-		sheets: Vec::new(),
-		glimpse: None,
 	}
 }
 

@@ -28,7 +28,8 @@ pub enum Script {
 	/// on its link would.
 	#[op("github go {url}")]
 	Go(String),
-	/// Waits until every GitHub answer asked for landed.
+	/// Waits until every GitHub answer asked for landed, a remote pane's
+	/// repository included.
 	#[op("github wait")]
 	Wait,
 }
@@ -73,5 +74,5 @@ fn parse(url: &str) -> Result<Target, CommandError> {
 
 /// Whether every GitHub answer asked for landed.
 fn settled(app: &Tern) -> bool {
-	!app.github.busy()
+	app.github_finding.is_none() && !app.github.busy()
 }

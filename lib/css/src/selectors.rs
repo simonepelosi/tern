@@ -15,7 +15,6 @@ use std::{
 	sync::Arc,
 };
 
-use cssparser::{CowRcStr, Parser, Token};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
@@ -23,6 +22,7 @@ use crate::{
 	CssList, CssText, ParseError,
 	diagnostic::{ResultAt, Text, reject, unexpected},
 	parse::parse_comma_small,
+	parser::{CowStr, Parser, Token, parse_nth},
 };
 
 /// How a compound relates to the one before it.
@@ -1297,7 +1297,7 @@ fn draft<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Draft> {
 		let mut next = None;
 		loop {
 			let state = input.state();
-			let token = input.next_including_whitespace().ok().cloned();
+			let token = input.next_including_whitespace_owned().ok();
 			match token {
 				Some(Token::WhiteSpace(_)) => saw_whitespace = true,
 				Some(Token::Delim('>')) => {
@@ -1332,7 +1332,7 @@ fn draft<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Draft> {
 			Some(c) => combinator = c,
 			None if input.is_exhausted() => break,
 			None => {
-				let token = input.next()?.clone();
+				let token = input.next_owned()?;
 				return unexpected(token);
 			},
 		}
@@ -1367,7 +1367,7 @@ fn compound<'i>(
 	let mut pseudo_element = None;
 	loop {
 		let state = input.state();
-		let Ok(token) = input.next_including_whitespace().cloned() else {
+		let Ok(token) = input.next_including_whitespace_owned() else {
 			break;
 		};
 		match token {
@@ -1392,18 +1392,18 @@ fn compound<'i>(
 				}
 			},
 			Token::Delim('.') => {
-				let class = input.next_including_whitespace()?.clone();
+				let class = input.next_including_whitespace_owned()?;
 				match class {
-					Token::Ident(c) => out.classes.push(c.to_string().into()),
+					Token::Ident(c) => out.classes.push(c.into_owned().into()),
 					t => return unexpected(t),
 				}
 			},
 			Token::SquareBracketBlock => out.attrs.push(input.parse_nested_block(attribute)?),
 			Token::Colon => {
-				let next = input.next_including_whitespace()?.clone();
+				let next = input.next_including_whitespace_owned()?;
 				match next {
 					Token::Colon => {
-						let pe = match input.next()?.clone() {
+						let pe = match input.next_owned()? {
 							Token::Ident(name) => {
 								let mut buf = [0u8; 64];
 								match crate::ascii_lower(&name, &mut buf).and_then(pseudo_element_named) {
@@ -1573,13 +1573,13 @@ fn compound_list<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Vec<C
 /// arguments are read, which another grammar (`:host(.a)`) would fail as an
 /// unexpected token.
 fn structural<'i>(
-	raw_name: &CowRcStr<'i>,
+	raw_name: &CowStr<'i>,
 	lower: Option<&str>,
 	input: &mut Parser<'i>,
 	place: Place,
 ) -> ResultAt<'i, PseudoClass> {
 	let nth = |i: &mut Parser<'i>| -> ResultAt<'i, Nth> {
-		let (a, b) = cssparser::parse_nth(i)?;
+		let (a, b) = parse_nth(i)?;
 		Ok(Nth { a, b })
 	};
 	let of = |i: &mut Parser<'i>| -> ResultAt<'i, Option<CssList<Compound>>> {

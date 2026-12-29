@@ -90,7 +90,7 @@ impl Gone {
 
 /// One live mount: its own restricted VM and the subtree it owns.
 pub(crate) struct Mount {
-	/// The slot's host, the block's for a lens.
+	/// The host it opened in: the slot's, the block's for a lens.
 	host:              NodeId,
 	/// The `.plugin-mount` the instance renders into.
 	parent:            NodeId,
@@ -312,6 +312,25 @@ impl Mount {
 		if owned && app.ui.focused().is_none() {
 			crate::view::stage::focus_grid(app);
 		}
+	}
+}
+
+/// Makes `to` the window's host for `slot` and moves the live mounts there in
+/// order, their VMs, leases and nodes kept: the phone shell trades `#sidebar`
+/// for its drawer ([`crate::view::phone::apply`]).
+pub(crate) fn rehost(doc: &mut Document, slot: Slot, to: NodeId) {
+	let body = doc.body();
+	let from = slots::resolve(doc, body, slot);
+	slots::register(doc, body, slot, to);
+	let Some(from) = from else { return };
+	let mounts: Vec<NodeId> = doc
+		.children(from)
+		.iter()
+		.copied()
+		.filter(|&node| doc.has_class(node, "plugin-mount"))
+		.collect();
+	for mount in mounts {
+		doc.append(to, mount);
 	}
 }
 

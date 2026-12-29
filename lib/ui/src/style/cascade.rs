@@ -791,7 +791,7 @@ impl<'a> Resolving<'a> {
 /// Fast ASCII check for a `var(` substring (case-insensitive).
 /// `css::substitute_vars` scans for literal `var(` (not CSS-escaped names) and
 /// skips strings/comments itself, so a value without `var(` never substitutes
-/// anything and skips full `cssparser` tokenization.
+/// anything and skips full CSS tokenization.
 #[inline]
 fn has_var_bytes(raw: &str) -> bool {
 	raw.as_bytes()

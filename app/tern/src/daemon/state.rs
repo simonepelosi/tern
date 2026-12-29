@@ -39,7 +39,8 @@
 //! session file, the OSC 1337 user variable [`OMP_SESSION_VAR`], still on
 //! disk; or a `tern acp` chat's `<agent>:<session>`, the user variable
 //! [`ACP_SESSION_VAR`]) runs again resuming that session ([`relaunch`]): an
-//! omp its command, an ACP chat `tern acp`. An agent pane whose chat reported
+//! omp its command without the task it was started on ([`task`]), an ACP chat
+//! `tern acp`. An agent pane whose chat reported
 //! no session runs its command again as it was when that is a `tern acp` chat
 //! or an interactive program safe to start again ([`rerun`], [`restartable`]:
 //! Claude Code's own interface, an editor).
@@ -65,6 +66,7 @@
 //! (`sandbox -k omp`) comes back with it ([`Opening`]).
 
 mod file;
+mod task;
 use std::{
 	borrow::Cow,
 	collections::BTreeMap,
@@ -115,8 +117,9 @@ const RELAUNCHED: &str = "tern";
 
 impl Handle {
 	/// The command a relaunch runs in place of the pane's own: none for an
-	/// omp (its command runs again); `tern acp` for an ACP chat, whatever
-	/// command started it, as the chat may have switched agents since.
+	/// omp (its command runs again, [`Flavor::without_task`]); `tern acp` for
+	/// an ACP chat, whatever command started it, as the chat may have switched
+	/// agents since.
 	pub(super) const fn launcher(&self) -> Option<&'static str> {
 		match self {
 			Self::Omp(_) => None,
@@ -641,7 +644,8 @@ pub(super) struct Opening<'a> {
 	/// How it opens.
 	pub(super) reopen:  Reopen,
 	/// What Tern runs before the flag and the session: `omp` typed at a
-	/// prompt, the agent pane's own command, `tern acp`.
+	/// prompt, the agent pane's own command without its first prompt,
+	/// `tern acp`.
 	pub(super) command: &'a str,
 }
 
@@ -663,7 +667,8 @@ pub(super) fn relaunch(
 /// The arguments that run a saved agent pane's chat again in a `shell`
 /// shell, opening the session it reported (`handle`) as `reopen` says: the
 /// command is what `filter` names in place of the handle's
-/// [`Handle::launcher`], else of the pane's own; `args`
+/// [`Handle::launcher`], else of the pane's own without the task it was
+/// started on, which the session holds ([`Flavor::without_task`]); `args`
 /// a login shell's `[FLAGS…, "-c", COMMAND]` become
 /// `[FLAGS…, "-c", COMMAND --resume "$1", "tern", SESSION]` in a POSIX shell
 /// (`"$argv[2]"` in fish; `--restore` or `--fork` as `reopen` says),
@@ -721,9 +726,11 @@ fn relaunch_in(
 	if command.trim().is_empty() || !handle.opens_in(shell, cwd) {
 		return None;
 	}
-	let own = handle.launcher().unwrap_or(command);
-	let filtered = filter(Opening { handle, reopen, command: own });
-	let command = filtered.as_deref().unwrap_or(own);
+	let own = handle
+		.launcher()
+		.map_or_else(|| shell.without_task(command), Cow::Borrowed);
+	let filtered = filter(Opening { handle, reopen, command: &own });
+	let command = filtered.as_deref().unwrap_or(&own);
 	let text = handle.text();
 	let quoted_line = || {
 		let mut line = format!("{command} {} ", reopen.flag());

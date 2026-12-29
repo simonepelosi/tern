@@ -56,7 +56,7 @@ pub enum Target {
 /// The immediate outcome of a guarded close request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Closing {
-	/// The target closed immediately.
+	/// Closing was accepted without another question.
 	Closed,
 	/// A confirmation or unsaved-data question is open.
 	Asking,
@@ -144,33 +144,6 @@ pub fn close_or_window(app: &mut Tern, target: Option<Target>) {
 	}
 }
 
-/// The window's close button was pressed: whether to keep it open, asking
-/// first as [`close`] does (the answer closes it on the next sync).
-pub fn window_requested(app: &mut Tern) -> bool {
-	if let Some(space) = locked(app, Target::Window) {
-		refuse_locked(app, space);
-		return true;
-	}
-	// Closing the window closes its database connections.
-	if super::sqlite::guard_close(app, Target::Window) {
-		return true;
-	}
-	// Closing the window ends its notebooks' kernels.
-	if super::notebook::guard_close(app, Target::Window) {
-		return true;
-	}
-	let running = running(app, Target::Window);
-	if !asks(app.session.settings.confirm_close, running.len()) {
-		if super::windows::quit::instead_of_closing(app) {
-			return true;
-		}
-		super::windows::close(app);
-		return false;
-	}
-	super::ask::close(app, vec![Target::Window], &running);
-	true
-}
-
 /// Closes tabs `ids` together (the tabs picked together): a locked session
 /// refuses them all; a tab with unsaved databases or notebooks asks about
 /// those on its own, and the rest ask once for all of them, as
@@ -209,7 +182,7 @@ pub fn close_tabs(app: &mut Tern, ids: &[u64]) -> Closing {
 ///
 /// Quitting (⌘Q, Quit Tern in the menus and the palette) was asked, its
 /// unsaved databases and notebooks settled; the box asks first, as closing
-/// the last window does ([`window_requested`]), per
+/// the last window does ([`close`]), per
 /// [`Settings::confirm_close`](crate::settings::Settings::confirm_close)
 /// and the window's busy programs. Its answer quits
 /// ([`super::ask::quit_tern`]).
@@ -297,7 +270,6 @@ pub fn perform(app: &mut Tern, target: Target) -> bool {
 				app.render();
 				return false;
 			}
-			super::windows::close(app);
 			app.close_window = true;
 		},
 	}
@@ -434,22 +406,15 @@ mod tests {
 		}
 	}
 
-	/// A closed note's Undo never runs out in a window that closed: ⌘W with
-	/// no tab open and the close button delete it as quitting does.
+	/// A closed note's Undo never runs out in a window that closed.
 	#[test]
 	fn closing_the_window_deletes_a_note_closed_within_its_undo() {
-		let shuts: [fn(&mut Tern); 2] = [
-			|app| assert!(perform(app, Target::Window), "the window closes at once"),
-			|app| assert!(!window_requested(app), "the close button closes it"),
-		];
-		for shut in shuts {
-			let mut app = app();
-			let note = super::super::file::seeded_note(&mut app, String::from("groceries"))
-				.expect("this machine is attached");
-			assert_eq!(close(&mut app, Target::Pane(note)), Closing::Closed);
-			assert!(super::super::file::note_undo_pending(&app), "the note waits out its Undo");
-			shut(&mut app);
-			assert!(!super::super::file::note_undo_pending(&app), "the note went with the window");
-		}
+		let mut app = app();
+		let note = super::super::file::seeded_note(&mut app, String::from("groceries"))
+			.expect("this machine is attached");
+		assert_eq!(close(&mut app, Target::Pane(note)), Closing::Closed);
+		assert!(super::super::file::note_undo_pending(&app), "the note waits out its Undo");
+		super::super::windows::close(&mut app);
+		assert!(!super::super::file::note_undo_pending(&app), "the note went with the window");
 	}
 }

@@ -1,13 +1,13 @@
 //! SVG presentation attributes shared by live and static cascades.
 
-use cssparser::{Parser, Token};
-use stencil_color::{Rgb8, Rgba, Rgba8};
+use stencil_color::{Rgba, Rgba8, css as color};
 use stencil_path::{PathData, Scanner};
 
 use crate::{
 	CssBox, CssList, CssWide, Image, Keyword as K, Length, PaintFallback, Position, Property,
 	Property as P, Value,
 	diagnostic::{ResultAt, unexpected},
+	parser::{Parser, Token},
 	properties::{POINTER_EVENTS, clip_path_with_dpi, dasharray_with_dpi, longhand_value},
 	values::{
 		angle_unit_degrees, filters_with_units, length_from_unit, length_with_dpi, matching_keyword,
@@ -506,8 +506,7 @@ fn presentation_color(text: &str) -> Option<Value> {
 	} else if text.eq_ignore_ascii_case("transparent") {
 		Rgba::TRANSPARENT
 	} else {
-		let (r, g, b) = cssparser::color::parse_named_color(text).ok()?;
-		Rgb8::new(r, g, b).into()
+		color::named(text)?.into()
 	};
 	Some(Value::Color(color))
 }

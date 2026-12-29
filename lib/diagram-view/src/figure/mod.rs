@@ -63,8 +63,8 @@ pub const STREAM_MS: f64 = 200.0;
 /// again, in ms: a job whose answer never came would leave it blank.
 const LOST_MS: f64 = 10_000.0;
 
-/// Finished drawings kept for figures mounted again (a view scrolled back
-/// into its window, a theme switched back).
+/// Finished sources and drawings kept in each cache for figures mounted
+/// again (a view scrolled back into its window, a theme switched back).
 const KEEP: usize = 48;
 
 /// The page fonts ([`crate::adopt_fonts`]) every figure parse draws text
@@ -97,10 +97,23 @@ pub fn set_web_fonts(
 	});
 }
 
-fn drawing_key(source: u64, palette: Palette) -> u64 {
-	#[cfg(wasm)]
-	let source = (source, WEB_FONTS.with_borrow(|fonts| fonts.0));
-	hash((source, palette))
+/// Hash the SVG once, not at every paint. Equality still checks its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Source {
+	digest: u64,
+	text:   Arc<str>,
+}
+
+impl Source {
+	fn new(text: Arc<str>) -> Self {
+		Self { digest: hash(&*text), text }
+	}
+}
+
+impl Hash for Source {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.digest.hash(state);
+	}
 }
 
 /// Parses a figure with inherited palette properties and the page's fonts.
@@ -170,16 +183,16 @@ pub enum Phase {
 pub struct State {
 	/// The fence text it was last built from.
 	text:   String,
-	/// What to draw (the repaired partial or the whole source) and its
-	/// hash; `None` until the root tag is complete.
-	source: Option<(u64, Arc<str>)>,
+	/// What to draw (the repaired partial or the whole source); `None`
+	/// until the root tag is complete.
+	source: Option<Source>,
 	phase:  Phase,
 	/// The `figure` element drawing it.
 	fig:    Option<NodeId>,
 	/// The palette its element holds.
 	vars:   PaletteVars,
 	/// The drawing shown and its key.
-	shown:  Option<(u64, Arc<Drawing>)>,
+	shown:  Option<(Job, Arc<Drawing>)>,
 	/// How far the shown drawing is drawn on, once a build was partial;
 	/// `None` draws it whole.
 	pen:    Option<Pen>,
@@ -190,12 +203,12 @@ pub struct State {
 	paints: [f64; 2],
 	/// The drawing in preparation: its key, and whether it is a partial's
 	/// (not kept once shown).
-	flying: Option<(u64, bool)>,
+	flying: Option<(Job, bool)>,
 	/// When the last drawing was requested (document ms).
 	sent:   f64,
 	/// The key this figure last asked for since its last build: a failure
 	/// cached for it is final only then.
-	tried:  Option<u64>,
+	tried:  Option<Job>,
 }
 
 impl State {
@@ -205,7 +218,7 @@ impl State {
 	/// its text's last change if later. A headless capture paints only when
 	/// it shoots, then waits for the drawing: its shapes have been drawing
 	/// on since their text came.
-	fn show(&mut self, key: u64, drawing: Arc<Drawing>, now: f64) {
+	fn show(&mut self, key: Job, drawing: Arc<Drawing>, now: f64) {
 		if let Some(pen) = &mut self.pen {
 			pen.arrive(drawing.shapes(), self.built.max(self.paints[1]).min(now));
 		}
@@ -213,34 +226,42 @@ impl State {
 	}
 }
 
-/// A request for the worker.
+/// A request for the worker is also the exact key of its drawing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Job {
-	/// The drawing's key.
-	key:     u64,
-	/// The source to draw.
-	source:  Arc<str>,
-	/// The palette to theme it with.
+	source:  Source,
 	palette: Palette,
+	#[cfg(wasm)]
+	fonts:   u64,
+}
+
+impl Job {
+	fn new(source: &Source, palette: Palette) -> Self {
+		Self {
+			source: source.clone(),
+			palette,
+			#[cfg(wasm)]
+			fonts: WEB_FONTS.with_borrow(|fonts| fonts.0),
+		}
+	}
 }
 
 /// A finished job.
 struct Done {
 	/// The job's key.
-	key:     u64,
+	key:     Job,
 	/// The drawing; `None` when the source did not parse.
 	drawing: Option<Arc<Drawing>>,
 }
 
 /// Runs a job.
-fn run(job: Job) -> Done {
-	let _span = tracing::trace_span!("figure_prepare", bytes = job.source.len()).entered();
-	let drawing = parse(&job.source, &job.palette)
-		.inspect_err(
-			|e| tracing::debug!(error = %e, bytes = job.source.len(), "a figure does not parse"),
-		)
+fn run(job: &Job) -> Option<Arc<Drawing>> {
+	let source = &job.source.text;
+	let _span = tracing::trace_span!("figure_prepare", bytes = source.len()).entered();
+	parse(source, &job.palette)
+		.inspect_err(|e| tracing::debug!(error = %e, bytes = source.len(), "a figure does not parse"))
 		.ok()
-		.map(|svg| Arc::clone(svg.drawing()));
-	Done { key: job.key, drawing }
+		.map(|svg| Arc::clone(svg.drawing()))
 }
 
 /// Runs jobs in the user pool (the figure on screen waits for its drawing).
@@ -266,12 +287,10 @@ impl Worker {
 	fn send(&mut self, job: Job) -> bool {
 		let finished = self.finished.clone();
 		stencil_thread::pool(Qos::User).spawn(move || {
-			let key = job.key;
 			// A job that panics still reports, as a source that did not
 			// parse, so nothing waits for it forever.
-			let done =
-				catch_unwind(AssertUnwindSafe(|| run(job))).unwrap_or(Done { key, drawing: None });
-			let _ = finished.send(done);
+			let drawing = catch_unwind(AssertUnwindSafe(|| run(&job))).unwrap_or(None);
+			let _ = finished.send(Done { key: job, drawing });
 		});
 		true
 	}
@@ -310,43 +329,75 @@ impl Worker {
 	/// Runs the next queued job.
 	fn recv(&mut self, _block: bool) -> Option<Done> {
 		let job = self.queued.pop_front()?;
-		Some(run(job))
+		Some(Done { drawing: run(&job), key: job })
 	}
 }
 
 /// The figures of this (UI) thread.
 struct Figures {
 	/// Prepares drawings.
-	worker:  Worker,
+	worker:        Worker,
 	/// Keys sent and not received yet.
-	pending: HashSet<u64>,
+	pending:       HashSet<Job>,
 	/// Finished drawings by key, `None` for a source that did not parse.
-	done:    HashMap<u64, Option<Arc<Drawing>>>,
+	done:          HashMap<Job, Option<Arc<Drawing>>>,
 	/// Keys of [`Self::done`], oldest first.
-	order:   VecDeque<u64>,
+	order:         VecDeque<Job>,
 	/// Figure states by (markdown root, fence position).
-	states:  HashMap<(NodeId, usize), Rc<RefCell<State>>>,
-	/// A finished source as drawn, by hash: the source to draw (its own
-	/// text, or its [`repair`]ed form) with its intrinsic size; `None` for
-	/// a source that parses neither way.
-	checked: HashMap<u64, Option<(Arc<str>, Size)>>,
+	states:        HashMap<(NodeId, usize), Rc<RefCell<State>>>,
+	/// The source to draw (original or repaired) and size, keyed by the
+	/// original fence text. `None` when neither form parses.
+	checked:       HashMap<Arc<str>, Option<(Source, Size)>>,
+	/// Keys of [`Self::checked`], oldest first.
+	checked_order: VecDeque<Arc<str>>,
 }
 
 thread_local! {
 	static FIGURES: RefCell<Figures> = RefCell::new(Figures::new());
 }
 
+/// Keep the last [`KEEP`] distinct entries. A late job can finish after
+/// its retry; replacing the result must not queue a second eviction.
+fn remember<K: Clone + Eq + Hash, V>(
+	cache: &mut HashMap<K, V>,
+	order: &mut VecDeque<K>,
+	key: K,
+	value: V,
+) {
+	if cache.insert(key.clone(), value).is_none() {
+		order.push_back(key);
+		if order.len() > KEEP
+			&& let Some(old) = order.pop_front()
+		{
+			cache.remove(&old);
+		}
+	}
+}
+
 impl Figures {
 	/// Nothing asked for yet.
 	fn new() -> Self {
 		Self {
-			worker:  Worker::new(),
-			pending: HashSet::default(),
-			done:    HashMap::default(),
-			order:   VecDeque::new(),
-			states:  HashMap::default(),
-			checked: HashMap::default(),
+			worker:        Worker::new(),
+			pending:       HashSet::default(),
+			done:          HashMap::default(),
+			order:         VecDeque::new(),
+			states:        HashMap::default(),
+			checked:       HashMap::default(),
+			checked_order: VecDeque::new(),
 		}
+	}
+
+	/// Reuse the original text for a valid SVG. Only a repair needs a
+	/// second allocation; failed checks share the same eviction budget.
+	fn check(&mut self, text: &str) -> Option<(Source, Size)> {
+		if let Some(hit) = self.checked.get(text) {
+			return hit.clone();
+		}
+		let original = Arc::from(text);
+		let checked = finished(&original);
+		remember(&mut self.checked, &mut self.checked_order, original, checked.clone());
+		checked
 	}
 
 	/// Takes finished drawings; with `block`, waits for every pending one.
@@ -363,13 +414,7 @@ impl Figures {
 				return any;
 			};
 			self.pending.remove(&done.key);
-			self.done.insert(done.key, done.drawing);
-			self.order.push_back(done.key);
-			while self.order.len() > KEEP {
-				if let Some(old) = self.order.pop_front() {
-					self.done.remove(&old);
-				}
-			}
+			remember(&mut self.done, &mut self.order, done.key, done.drawing);
 			any = true;
 		}
 	}
@@ -388,22 +433,22 @@ impl Figures {
 	}
 
 	/// Asks the worker for drawing `key`; `false` when it is gone.
-	fn send(&mut self, key: u64, source: Arc<str>, palette: Palette) -> bool {
-		if !self.pending.insert(key) {
+	fn send(&mut self, key: &Job) -> bool {
+		if !self.pending.insert(key.clone()) {
 			return true;
 		}
-		let sent = self.worker.send(Job { key, source, palette });
+		let sent = self.worker.send(key.clone());
 		if !sent {
-			self.pending.remove(&key);
+			self.pending.remove(key);
 		}
 		sent
 	}
 
 	/// Drops finished drawing `key`: a partial's once shown (never asked
 	/// again), or a failure to ask for again.
-	fn forget(&mut self, key: u64) {
-		self.done.remove(&key);
-		self.order.retain(|k| *k != key);
+	fn forget(&mut self, key: &Job) {
+		self.done.remove(key);
+		self.order.retain(|k| k != key);
 	}
 }
 
@@ -445,19 +490,19 @@ pub enum Fence {
 /// Finished fence `text` as drawn: its own text when it parses, else its
 /// [`repair`]ed form when that parses (an end tag left stray, content left
 /// open), `None` when neither does (it shows as its code).
-fn finished(text: &str) -> Option<(Arc<str>, Size)> {
+fn finished(text: &Arc<str>) -> Option<(Source, Size)> {
 	if let Some(size) = size(text) {
-		return Some((Arc::from(text), size));
+		return Some((Source::new(Arc::clone(text)), size));
 	}
 	let repaired = repair(text)?;
 	let size = size(&repaired)?;
-	Some((Arc::from(repaired), size))
+	Some((Source::new(Arc::from(repaired)), size))
 }
 
 /// The drawing for fence `text` at position `at` of the markdown view rooted at
 /// `root`.
 ///
-/// A finished source is checked (parsed) here, once per source: its own
+/// A finished source is checked (parsed) here on a cache miss: its own
 /// text when it parses, else its [`repair`]ed form when that parses
 /// ([`finished`]), and its code when neither does.
 pub fn fence(doc: &Document, root: NodeId, at: usize, text: &str, phase: Phase) -> Fence {
@@ -466,21 +511,14 @@ pub fn fence(doc: &Document, root: NodeId, at: usize, text: &str, phase: Phase) 
 	let (source, size) = if partial {
 		let repaired = repair(text);
 		let size = repaired.as_deref().and_then(root_size);
-		(repaired.map(Arc::from), size)
+		(repaired.map(|s| Source::new(Arc::from(s))), size)
 	} else {
-		let key = hash(text);
-		let Some((source, size)) = FIGURES.with_borrow_mut(|f| {
-			f.checked
-				.entry(key)
-				.or_insert_with(|| finished(text))
-				.clone()
-		}) else {
+		let Some((source, size)) = FIGURES.with_borrow_mut(|f| f.check(text)) else {
 			return Fence::Code;
 		};
 		(Some(source), Some(size))
 	};
 
-	let source = source.map(|s: Arc<str>| (hash(&*s), s));
 	let state = FIGURES.with_borrow_mut(|f| {
 		f.states.retain(|(r, _), _| doc.contains(*r));
 		let state = f
@@ -549,7 +587,7 @@ pub fn attach_source(doc: &mut Document, node: NodeId, source: &str) -> Result<(
 	crate::adopt_fonts(&doc.fonts);
 	let mut state = fresh();
 	state.text = source.to_owned();
-	state.source = Some((hash(source), Arc::from(source)));
+	state.source = Some(Source::new(Arc::from(source)));
 	state.fig = Some(node);
 	state.built = doc.now;
 	attach(doc, node, Rc::new(RefCell::new(state)), size);
@@ -608,28 +646,28 @@ impl Painted for FigurePaint {
 /// itself since its last build. Returns when to ask again, while
 /// throttled.
 fn request(st: &mut State, f: &mut Figures, palette: Palette, now: f64) -> Option<f64> {
-	if let Some((key, partial)) = st.flying {
+	if let Some((key, partial)) = st.flying.take() {
 		match f.done.get(&key).cloned() {
 			Some(drawing) => {
-				st.flying = None;
+				if partial {
+					f.forget(&key);
+				}
 				if let Some(drawing) = drawing {
 					st.show(key, drawing, now);
 				}
-				if partial {
-					f.forget(key);
-				}
 			},
-			None if !f.pending.contains(&key) => st.flying = None,
+			None if !f.pending.contains(&key) => {},
 			None if now - st.sent > LOST_MS => {
 				f.pending.remove(&key);
-				st.flying = None;
 			},
-			None => {},
+			None => {
+				st.flying = Some((key, partial));
+				return None;
+			},
 		}
 	}
-	let (hash_of, source) = st.source.clone()?;
-	let key = drawing_key(hash_of, palette);
-	if st.flying.is_some() || st.shown.as_ref().is_some_and(|(k, _)| *k == key) {
+	let key = Job::new(st.source.as_ref()?, palette);
+	if st.shown.as_ref().is_some_and(|(k, _)| *k == key) {
 		return None;
 	}
 	match f.done.get(&key).cloned() {
@@ -638,8 +676,8 @@ fn request(st: &mut State, f: &mut Figures, palette: Palette, now: f64) -> Optio
 			return None;
 		},
 		// It does not parse: the last drawing stays.
-		Some(None) if st.tried == Some(key) => return None,
-		Some(None) => f.forget(key),
+		Some(None) if st.tried.as_ref() == Some(&key) => return None,
+		Some(None) => f.forget(&key),
 		None => {},
 	}
 	let partial = st.phase == Phase::Open;
@@ -651,8 +689,8 @@ fn request(st: &mut State, f: &mut Figures, palette: Palette, now: f64) -> Optio
 	if now < due {
 		return Some(due);
 	}
-	if f.send(key, source, palette) {
-		st.flying = Some((key, partial));
+	if f.send(&key) {
+		st.flying = Some((key.clone(), partial));
 		st.sent = now;
 		st.tried = Some(key);
 	}
@@ -865,13 +903,13 @@ mod tests {
 
 	/// A finished figure state drawing `svg`, and the key of its drawing in
 	/// the default palette.
-	fn finished(svg: &str) -> (State, u64) {
+	fn finished(svg: &str) -> (State, Job) {
 		page_fonts();
-		let source: Arc<str> = Arc::from(svg);
-		let hash_of = hash(&*source);
+		let source = Source::new(Arc::from(svg));
 		let mut st = fresh();
-		st.source = Some((hash_of, source));
-		(st, drawing_key(hash_of, Palette::default()))
+		let key = Job::new(&source, Palette::default());
+		st.source = Some(source);
+		(st, key)
 	}
 
 	#[test]
@@ -948,21 +986,64 @@ mod tests {
 	const SQUARE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#;
 
 	#[test]
+	fn finished_fences_release_old_sources_including_repairs_and_failures() {
+		let mut f = Figures::new();
+		let partial = r#"<svg viewBox="0 0 20 12"><rect/>"#;
+		let (repaired, size) = f.check(partial).expect("repairable");
+		assert_eq!(size, Size::new(20.0, 12.0));
+		assert_eq!(&*repaired.text, format!("{partial}</svg>"));
+		let old = Arc::downgrade(&repaired.text);
+		drop(repaired);
+		assert!(f.check("not an svg").is_none());
+		for width in 1..KEEP {
+			let svg = format!(r#"<svg width="{width}" height="8"/>"#);
+			let (_, size) = f.check(&svg).expect("valid");
+			assert_eq!(size, Size::new(width as f32, 8.0));
+		}
+		assert!(old.upgrade().is_none(), "the repaired SVG was released");
+		assert!(!f.checked.contains_key(partial), "the original text was released");
+		assert!(f.checked.contains_key("not an svg"), "the failure is still cached");
+		let (again, size) = f.check(partial).expect("rechecked after eviction");
+		assert_eq!(size, Size::new(20.0, 12.0));
+		assert!(!f.checked.contains_key("not an svg"), "failures also expire");
+		let (hit, _) = f.check(partial).expect("same original fence");
+		assert!(Arc::ptr_eq(&hit.text, &again.text), "the repair was reused");
+	}
+
+	#[test]
+	fn distinct_sources_with_the_same_digest_draw_their_own_shapes() {
+		let mut f = Figures::new();
+		let (mut square, key) = finished(SQUARE);
+		let (mut pair, _) = finished(
+			r#"<svg viewBox="0 0 20 10"><rect width="5" height="5"/><rect x="10" width="5" height="5"/></svg>"#,
+		);
+		pair.source.as_mut().unwrap().digest = key.source.digest;
+		let palette = Palette::default();
+		request(&mut square, &mut f, palette, 0.0);
+		request(&mut pair, &mut f, palette, 0.0);
+		f.receive(true);
+		request(&mut square, &mut f, palette, 1.0);
+		request(&mut pair, &mut f, palette, 1.0);
+		assert_eq!(square.shown.as_ref().unwrap().1.shapes(), 1);
+		assert_eq!(pair.shown.as_ref().unwrap().1.shapes(), 2);
+	}
+
+	#[test]
 	fn a_failure_cached_for_another_figure_is_asked_for_again_once_per_build() {
 		let mut f = Figures::new();
 		let (mut st, key) = finished(SQUARE);
 		let palette = Palette::default();
-		f.done.insert(key, None);
+		f.done.insert(key.clone(), None);
 		assert_eq!(request(&mut st, &mut f, palette, 0.0), None);
-		assert_eq!(st.flying, Some((key, false)), "asks again");
+		assert_eq!(st.flying, Some((key.clone(), false)), "asks again");
 		f.receive(true);
 		request(&mut st, &mut f, palette, 1.0);
 		assert!(st.shown.as_ref().is_some_and(|(k, _)| *k == key), "and shows the drawing");
 
 		// Its own failure stays until its next build.
 		let (mut st, key) = finished(SQUARE);
-		st.tried = Some(key);
-		f.done.insert(key, None);
+		st.tried = Some(key.clone());
+		f.done.insert(key.clone(), None);
 		request(&mut st, &mut f, palette, 2.0);
 		assert!(st.flying.is_none() && f.pending.is_empty(), "no retry loop");
 		st.tried = None;
@@ -976,11 +1057,11 @@ mod tests {
 		let (mut st, key) = finished(SQUARE);
 		let palette = Palette::default();
 		// Marked in preparation with no job behind it.
-		f.pending.insert(key);
-		st.flying = Some((key, false));
+		f.pending.insert(key.clone());
+		st.flying = Some((key.clone(), false));
 		st.sent = 0.0;
 		request(&mut st, &mut f, palette, LOST_MS);
-		assert_eq!(st.flying, Some((key, false)), "waits up to the limit");
+		assert_eq!(st.flying, Some((key.clone(), false)), "waits up to the limit");
 		request(&mut st, &mut f, palette, LOST_MS + 1.0);
 		assert_eq!(st.sent, LOST_MS + 1.0, "then asks again");
 		f.receive(true);

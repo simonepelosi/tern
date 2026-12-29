@@ -107,7 +107,8 @@ mod xpm;
 
 #[cfg(target_vendor = "apple")]
 pub use apple::decode_system;
-pub use decode::{decode, decode_page};
+pub use bmp::decode_dib;
+pub use decode::{decode, decode_page, decode_unoriented};
 pub use encode::{
 	encode_bmp, encode_jpeg, encode_png, encode_png_at_scale, pixels_per_meter, write_png,
 };

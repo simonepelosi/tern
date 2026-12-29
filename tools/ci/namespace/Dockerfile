@@ -7,6 +7,7 @@
 # tern.yml: change them together, then push the file to both profiles:
 #
 #     nsc github profile update --profile_id <id> --dockerfile tools/ci/namespace/Dockerfile
+#     nsc github profile rebuild-base-image --profile_id <id>
 #
 # Wait for both profiles' custom images to be ready before releasing. A
 # successful registry push precedes optimization and runner availability.

@@ -2540,6 +2540,7 @@ impl SavedTab {
 			pips: Vec::new(),
 			sheets: Vec::new(),
 			files: None,
+			files_width: None,
 		}
 	}
 

@@ -1314,9 +1314,7 @@ fn menu_open(doc: &mut Document, root: NodeId) {
 /// clear of the anchor.
 fn place_below(doc: &mut Document, root: NodeId, anchor: NodeId, flat: bool) {
 	use stencil_ui::top_layer::{Anchor, AnchorPlacement, AnchorSizing};
-	doc.observe_layer_anchor(root, |doc, node, at| {
-		doc.toggle_class(node, "scroll", at.constrained);
-	});
+	doc.observe_layer_anchor(root, scroll_when_constrained);
 	doc.set_layer_anchor_sizing(
 		root,
 		Some(AnchorPlacement {
@@ -1340,11 +1338,20 @@ fn submenus(items: &[MenuItemSpec]) -> bool {
 /// Moves popover `root` (a `position: fixed` element under `<body>`) to
 /// viewport (`x`, `y`).
 ///
-/// As a context menu opens at the pointer: its top-left
-/// corner there, shifted left where it would cross the right edge, and above
-/// the point where it would cross the bottom.
+/// As a context menu opens at the pointer: its top-left corner there,
+/// shifted left at the right edge and flipped up at the bottom. A flat
+/// menu taller than the viewport scrolls; submenus must remain unclipped.
 pub fn place_at(doc: &mut Document, root: NodeId, x: f32, y: f32) {
-	use stencil_ui::top_layer::{Anchor, AnchorPlacement, AnchorSizing};
+	use stencil_ui::{
+		placement::Overflow,
+		top_layer::{Anchor, AnchorPlacement, AnchorSizing},
+	};
+	let sizing = if doc.has_class(root, "has-subs") {
+		AnchorSizing::Fixed(Overflow::Flip)
+	} else {
+		doc.observe_layer_anchor(root, scroll_when_constrained);
+		AnchorSizing::ViewportFit(Overflow::Flip)
+	};
 	doc.set_layer_anchor_sizing(
 		root,
 		Some(AnchorPlacement {
@@ -1353,8 +1360,16 @@ pub fn place_at(doc: &mut Document, root: NodeId, x: f32, y: f32) {
 			gap:    0.0,
 			margin: EDGE,
 		}),
-		AnchorSizing::Fixed(stencil_ui::placement::Overflow::Flip),
+		sizing,
 	);
+}
+
+fn scroll_when_constrained(
+	doc: &mut Document,
+	root: NodeId,
+	at: stencil_ui::top_layer::AnchorGeometry,
+) {
+	doc.toggle_class(root, "scroll", at.constrained);
 }
 
 /// Moves `pop` to (`left`, `top`) window px from its containing block: its
@@ -1371,7 +1386,8 @@ mod tests {
 	use stencil_icons::{Icon, IconHandle};
 	use stencil_math::Vec2;
 	use stencil_ui::{
-		Document, Event, EventKind, InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton, Tag,
+		Document, Event, EventKind, InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton,
+		ScrollPhase, Tag,
 	};
 
 	use super::{
@@ -1483,6 +1499,45 @@ mod tests {
 		assert!(doc.has_class(root, "scroll"));
 		assert!(m.y >= a.y + a.h, "clear of the anchor: {m:?}");
 		assert!(m.y + m.h <= 400.0 - 8.0 + 0.5, "inside the viewport: {m:?}");
+	}
+
+	#[test]
+	fn a_context_menu_scrolls_to_an_offscreen_choice_after_the_window_shrinks() {
+		let log = Rc::default();
+		let mut doc = Document::new();
+		crate::install(&mut doc, &[&crate::testing::GEIST]);
+		doc.set_viewport(800.0, 1300.0, 1.0);
+		let menu = rows(39, "Provider", &log)
+			.item(item("Last provider", &log))
+			.open_at(&mut doc, 40.0, 650.0);
+		doc.update(0.0);
+		doc.update(500.0);
+		let last = *doc.children(menu.root).last().unwrap();
+		let full = doc.rect(menu.root).raw();
+		assert!(full.h > 650.0 && full.bottom() <= 1292.5);
+		assert!(doc.rect(last).raw().bottom() <= full.bottom());
+		assert_eq!(doc.max_scroll(menu.root)[1], 0.0, "use the whole window when it fits");
+
+		doc.set_viewport(800.0, 480.0, 1.0);
+		doc.update(1000.0);
+		let clipped = doc.rect(menu.root).raw();
+		assert!(clipped.y >= 7.5 && clipped.bottom() <= 472.5, "{clipped:?}");
+		assert!(doc.rect(last).raw().y >= clipped.bottom(), "the last row starts offscreen");
+		let [x, y] = clipped.center().into();
+		doc.handle_input(InputEvent::Wheel {
+			x,
+			y,
+			dx: 0.0,
+			dy: full.h,
+			precise: true,
+			phase: ScrollPhase::None,
+			momentum: ScrollPhase::None,
+			mods: Modifiers::default(),
+		});
+		doc.update(1016.0);
+		assert!(doc.rect(last).raw().bottom() <= clipped.bottom(), "wheel reveals the last row");
+		click(&mut doc, menu, "Last provider");
+		assert_eq!(*log.borrow(), ["Last provider"]);
 	}
 
 	#[test]

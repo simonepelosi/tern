@@ -8,6 +8,9 @@ keyboard there. It follows the block you work in; **Files: Pin folder /
 Follow block** keeps it on one folder, and **Files: Open folder…** picks one.
 **Files: Filter…** narrows the tree by name.
 
+Drag the pane's edge to resize it, or double-click the edge to reset it.
+Each tab remembers its own width, even when two tabs show the same folder.
+
 Rows show git's state: modified, staged, untracked and conflicted files,
 and folders holding them. A folder that is a checkout of its own (a clone
 inside the folder you browse, a submodule) shows its own changes too, even

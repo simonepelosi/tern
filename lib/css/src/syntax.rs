@@ -2,10 +2,9 @@
 
 use std::fmt;
 
-use cssparser::{ParseError as CssError, Parser, Token as CssToken};
-
 use crate::{
 	diagnostic::{Cause, ResultAt},
+	parser::{ParseError as CssError, Parser, Token as CssToken},
 	properties::{Property, longhand_value},
 	values::{self, Length, Value},
 };

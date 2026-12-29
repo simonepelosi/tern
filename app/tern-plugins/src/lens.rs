@@ -44,14 +44,20 @@ impl Rules {
 /// [`Registry`].
 #[derive(Debug)]
 pub struct Lenses {
-	/// The host's claims.
-	rules:   Rules,
+	source:  Source,
 	/// The built-in lenses, asked when no plugin claims the command (the
 	/// replica's, with its switches).
 	builtin: Registry,
-	/// The pane's link to the plugins' workers, on the host.
+}
+
+#[derive(Debug)]
+enum Source {
+	Mirror(Rules),
 	#[cfg(desktop)]
-	host:    Option<HostLink>,
+	Host {
+		pane:   u64,
+		lenses: HostLenses,
+	},
 }
 
 impl Lenses {
@@ -59,57 +65,87 @@ impl Lenses {
 	/// commands open a [`MirrorLens`], the rest go to `builtin`.
 	#[must_use]
 	pub fn mirror(rules: Rules, builtin: Registry) -> Arc<Self> {
-		Arc::new(Self {
-			rules,
-			builtin,
-			#[cfg(desktop)]
-			host: None,
-		})
+		Arc::new(Self { source: Source::Mirror(rules), builtin })
 	}
 
 	/// Lenses for a pane of the host running the plugins: claimed commands
-	/// open a [`HostLens`] feeding the plugin's worker through `link`, the
-	/// rest go to `builtin`.
+	/// open a [`HostLens`] feeding the current runtime's worker, the rest
+	/// go to `builtin`.
 	#[cfg(desktop)]
 	#[must_use]
-	pub fn host(rules: Rules, link: HostLink, builtin: Registry) -> Arc<Self> {
-		Arc::new(Self { rules, builtin, host: Some(link) })
+	pub fn host(pane: u64, lenses: HostLenses, builtin: Registry) -> Arc<Self> {
+		Arc::new(Self { source: Source::Host { pane, lenses }, builtin })
+	}
+
+	fn open_plugin(&self, run: &Invocation<'_>) -> Option<Box<dyn Lens>> {
+		let cmd = Command::parse(run)?;
+		match &self.source {
+			Source::Mirror(rules) => {
+				let claim = rules.get().claim(&cmd)?;
+				tracing::debug!(lens = claim, "plugin lens claimed");
+				Some(Box::new(MirrorLens::new(&claim)))
+			},
+			#[cfg(desktop)]
+			Source::Host { pane, lenses } => {
+				let host = lenses
+					.0
+					.read()
+					.unwrap_or_else(PoisonError::into_inner)
+					.clone()?;
+				let claim = host.rules.get().claim(&cmd)?;
+				tracing::debug!(lens = claim, "plugin lens claimed");
+				let link = HostLink { pane: *pane, router: host.router.clone() };
+				Some(Box::new(HostLens::new(&claim, run, &cmd, link)))
+			},
+		}
 	}
 }
 
 impl stencil_term::Lenses for Lenses {
 	fn open(&self, run: &Invocation<'_>) -> Option<Box<dyn Lens>> {
-		if let Some(cmd) = Command::parse(run)
-			&& let Some(claim) = self.rules.get().claim(&cmd)
-		{
-			tracing::debug!(lens = claim, "plugin lens claimed");
-			#[cfg(desktop)]
-			if let Some(link) = &self.host {
-				return Some(Box::new(HostLens::new(&claim, run, &cmd, link.clone())));
-			}
-			return Some(Box::new(MirrorLens::new(&claim)));
-		}
-		stencil_term::Lenses::open(&self.builtin, run)
+		self
+			.open_plugin(run)
+			.or_else(|| stencil_term::Lenses::open(&self.builtin, run))
 	}
 }
 
-/// A host pane's link to the plugins' workers: lens captures go to the
-/// worker serving the claiming plugin when the capture opens.
+/// The current plugin runtime's lens routes, shared by a host's panes even
+/// when the runtime starts after its panes or is replaced.
 #[cfg(desktop)]
-#[derive(Clone, Debug)]
-pub struct HostLink {
-	/// The pane.
-	pane:   u64,
-	/// The workers.
+#[derive(Clone, Debug, Default)]
+pub struct HostLenses(Arc<RwLock<Option<Arc<HostRoute>>>>);
+
+#[cfg(desktop)]
+#[derive(Debug)]
+struct HostRoute {
+	rules:  Rules,
 	router: Router,
 }
 
 #[cfg(desktop)]
-impl HostLink {
-	/// The link of pane `pane`.
-	pub(crate) const fn new(pane: u64, router: Router) -> Self {
-		Self { pane, router }
+impl HostLenses {
+	/// Points future captures at `router` and its matching catalog.
+	pub(crate) fn set(&self, rules: Rules, router: Router) {
+		let route = Arc::new(HostRoute { rules, router });
+		*self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(route);
 	}
+
+	/// Stops claiming new commands when its runtime goes away.
+	pub fn clear(&self) {
+		self
+			.0
+			.write()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take();
+	}
+}
+
+/// A capture's link to the runtime that claimed it.
+#[cfg(desktop)]
+#[derive(Debug)]
+struct HostLink {
+	pane:   u64,
+	router: Router,
 }
 
 /// The host's lens for a plugin-claimed command.

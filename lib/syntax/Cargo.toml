@@ -1,0 +1,25 @@
+[package]
+name = "stencil-syntax"
+description = "Precompiled syntect grammars for native and WebAssembly parsers."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+syntect = { workspace = true, features = ["regex-onig", "yaml-load"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+syntect = { workspace = true, features = ["regex-fancy"] }
+two-face = { workspace = true, features = ["syntect-fancy"] }
+
+[build-dependencies]
+syntect = { workspace = true, features = ["regex-onig", "yaml-load"] }
+two-face = { workspace = true, features = ["syntect-onig"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+two-face = { workspace = true, features = ["syntect-onig"] }
+
+[lints]
+workspace = true

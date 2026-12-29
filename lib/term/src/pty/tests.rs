@@ -2807,12 +2807,18 @@ fn shell_integration_resume_gets_the_terminal_under_p10k_instant_prompt() {
 }
 
 #[test]
-fn shell_integration_resume_file_emits_command_lifecycle_in_bash_and_zsh() {
-	for (name, program, has_theme_hook) in [("bash", "/bin/bash", false), ("zsh", "/bin/zsh", true)]
-	{
-		if !Path::new(program).exists() {
+fn shell_integration_resume_file_emits_command_lifecycle() {
+	let fish = std::env::var_os("PATH")
+		.and_then(|path| stencil_os::path::which("fish", &path, None))
+		.map(|fish| fish.to_string_lossy().into_owned());
+	for (name, program, has_theme_hook) in [
+		("bash", Some("/bin/bash"), false),
+		("zsh", Some("/bin/zsh"), true),
+		("fish", fish.as_deref(), false),
+	] {
+		let Some(program) = program.filter(|program| Path::new(program).exists()) else {
 			continue;
-		}
+		};
 		let fixture =
 			std::env::temp_dir().join(format!("tern-resume-lifecycle-{name}-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&fixture);

@@ -1088,13 +1088,17 @@ fn stat_kinds(entries: &mut [Entry], dir: &Path) {
 fn ls_entries(rows: &[&OutputLine], ctx: &Ctx, dir: Option<&str>) -> Option<Vec<Entry>> {
 	let a = &ctx.args;
 	let classify = has(a, "Fp", &["classify", "indicator-style", "file-type"]);
-	if let Some(layout) = long::Layout::of(ctx) {
-		if let Some(rows) = long::rows(rows, &layout) {
-			return Some(rows.into_iter().map(|r| long_entry(r, classify)).collect());
-		}
-		if long_only(ctx) {
-			return None;
-		}
+	let read = long::Layout::of(ctx)
+		.and_then(|layout| long::rows(rows, &layout))
+		.or_else(|| long::aliased_rows(rows, classify));
+	if let Some(rows) = read {
+		return Some(rows.into_iter().map(|r| long_entry(r, classify)).collect());
+	}
+	// An alias the shell didn't expand may print a long listing without the
+	// typed command asking for one: its columns are no names.
+	let moded = |l: &&OutputLine| l.text.split_whitespace().any(|w| mode_kind(w).is_some());
+	if long_only(ctx) || rows.iter().any(moded) {
+		return None;
 	}
 	let rows: Vec<&OutputLine> = rows
 		.iter()
@@ -3345,6 +3349,71 @@ mod tests {
 			".rw-r--r-- 100000000000000 verylongusername unk foo\n"
 		);
 		assert_eq!(run("eza -l", output), None);
+	}
+
+	#[test]
+	fn eza_long_rows_under_another_command_read_as_a_table() {
+		let dirs = concat!(
+			"drwxr-xr-x - me 21 Dec 17:26 alpha\n",
+			"drwxr-xr-x - me 21 Dec 17:26 beta\n",
+			"drwxr-xr-x - me 21 Dec 17:26 delta\n",
+			"drwxr-xr-x - me 21 Dec 17:26 gamma\n",
+		);
+		let mixed = concat!(
+			"drwxr-xr-x   - me  3 Dec 17:26 docs\n",
+			".rw-r--r-- 940 me 21 Dec 17:26 'my notes.txt'\n",
+			"lrwxrwxrwx   - me 21 Dec 17:26 link -> my notes.txt\n",
+		);
+		// Sizes without a unit, which `ls`'s link count could be taken for.
+		let files = ".rw-r--r-- 940 me 21 Dec 17:26 a.txt\n.rw-r--r--  12 me 21 Dec 17:26 b.txt\n";
+		let icons = concat!(
+			"drwxr-xr-x - me 21 Dec 17:26 \u{e5ff} alpha\n",
+			".rw-r--r-- 2 me 21 Dec 17:26 \u{f15b} b.txt\n",
+		);
+		for line in ["ls", "ls -l", "ls -1", "ll", "la", "eza"] {
+			for (output, names, sizes) in [
+				(dirs, &["alpha", "beta", "delta", "gamma"][..], &["-", "-", "-", "-"][..]),
+				(mixed, &["docs", "my notes.txt", "link → my notes.txt"], &["-", "940", "-"]),
+				(files, &["a.txt", "b.txt"], &["940", "12"]),
+				(icons, &["alpha", "b.txt"], &["-", "2"]),
+			] {
+				let node = run(line, output).unwrap_or_else(|| panic!("{line}: printed raw\n{output}"));
+				let read = column(&node, "name");
+				assert_eq!(read.len(), names.len(), "{line}: {read:?}");
+				for (read, name) in read.iter().zip(names) {
+					assert!(read.ends_with(name), "{line}: {read:?} isn't {name:?}");
+				}
+				assert_eq!(column(&node, "size"), sizes, "{line}");
+				assert!(column(&node, "owner").iter().all(|o| o == "me"), "{line}");
+			}
+		}
+	}
+
+	#[test]
+	fn long_rows_with_columns_the_command_does_not_name_print_raw() {
+		for output in [
+			// eza --git, --group, --links, --header, --inode, --tree, --grid
+			"drwxr-xr-x - me 21 Dec 17:26 -- alpha\ndrwxr-xr-x - me 21 Dec 17:26 -- beta\n",
+			"drwxr-xr-x - me users 21 Dec 17:26 alpha\ndrwxr-xr-x - me users 21 Dec 17:26 beta\n",
+			"drwxr-xr-x 2 - me 21 Dec 17:26 alpha\ndrwxr-xr-x 2 - me 21 Dec 17:26 beta\n",
+			".rw-r--r-- 1 940 me 21 Dec 17:26 a.txt\n.rw-r--r-- 1  12 me 21 Dec 17:26 b.txt\n",
+			"Permissions Size User Date Modified Name\ndrwxr-xr-x     - me   21 Dec 17:26  alpha\n",
+			"1234 drwxr-xr-x - me 21 Dec 17:26 alpha\n1235 drwxr-xr-x - me 21 Dec 17:26 beta\n",
+			"drwxr-xr-x - me 21 Dec 17:26 .\ndrwxr-xr-x - me 21 Dec 17:26 └── alpha\n",
+			"drwxr-xr-x - me 21 Dec 17:26 alpha    drwxr-xr-x - me 21 Dec 17:26 beta\n",
+			// eza --group --no-filesize, -F, a name with an arrow, a warning
+			"drwxr-xr-x alice staff 21 Dec 17:26 docs\n",
+			".rwxr-xr-x 940 me 21 Dec 17:26 run.sh*\n",
+			".rw-r--r-- 940 me 21 Dec 17:26 'A -> B'\n",
+			".rw-r--r-- 940 me 21 Dec 17:26 'A ⇒ B'\n",
+			"drwxr-xr-x - me 21 Dec 17:26 docs\n  warning: incomplete results\n",
+			// lsd -l
+			"drwxr-xr-x me me 4.0 KB Mon Dec 21 17:26:00 2026 alpha\n",
+		] {
+			for line in ["ls", "ls -1", "ls -l", "eza"] {
+				assert_eq!(run(line, output), None, "{line}: {output}");
+			}
+		}
 	}
 
 	#[test]

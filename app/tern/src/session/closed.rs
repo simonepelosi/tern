@@ -53,6 +53,9 @@ pub struct ClosedTab {
 	sheets:    Vec<Sheet>,
 	/// Its blocks, under their closed ids.
 	panes:     Vec<SavedPane>,
+
+	/// Its Files pane width, if resized.
+	files_width: Option<u16>,
 }
 
 impl Session {
@@ -98,6 +101,7 @@ impl Session {
 			pips: tab.pips.clone(),
 			sheets: tab.sheets.clone(),
 			panes,
+			files_width: tab.files_width,
 		};
 		if self.nav.closed.len() == KEPT {
 			self.nav.closed.remove(0);
@@ -194,6 +198,7 @@ impl Session {
 			pips,
 			sheets,
 			glimpse: None,
+			files_width: closed.files_width,
 		});
 		self
 			.plugin
@@ -234,6 +239,7 @@ mod tests {
 		assert_eq!(s.focus_id(), Some(first));
 		s.name_tab(s.tab().expect("a tab").id, Some("work"));
 		s.color_tab(s.tab().expect("a tab").id, Some(TabColor::Teal));
+		s.set_files_width(384);
 		s.new_tab_in(PathBuf::from("/tmp"));
 		let before = s.tabs.len();
 		let closed_at = before - 2;
@@ -246,7 +252,7 @@ mod tests {
 				.map(|&id| s.pane(id).expect("a pane").dir.path.clone())
 				.collect();
 			let focus = tab.root.leaves().iter().position(|&id| id == tab.focus);
-			(cwds, focus, tab.name.clone(), tab.color, s.tab_title(tab))
+			(cwds, focus, tab.name.clone(), tab.color, tab.files_width, s.tab_title(tab))
 		};
 		let was = shape(&s, closed_at);
 		let panes = s.panes.len();

@@ -4,8 +4,8 @@
 //! preserve jsdiff v9's default tie-breaking and change coalescing, so the
 //! runs and hunks match what jsdiff produces for the same tokens. Line
 //! helpers work on UTF-8 text and on raw bytes (text in a legacy encoding,
-//! or not decoded yet); word diffs work on UTF-8 text, one token class per
-//! code point.
+//! or not decoded yet) and UTF-16 code units. Word diffs classify one code
+//! point at a time without requiring UTF-16 input to be well-formed.
 
 /// Shared visual layouts for aligned diff rows.
 pub mod layout;
@@ -41,6 +41,16 @@ struct Component {
 	removed: bool,
 	/// The run before it.
 	prev:    Option<Rc<Self>>,
+}
+
+// A long edit script must not recursively drop one stack frame per run.
+impl Drop for Component {
+	fn drop(&mut self) {
+		let mut prev = self.prev.take();
+		while let Some(mut component) = prev.and_then(Rc::into_inner) {
+			prev = component.prev.take();
+		}
+	}
 }
 
 /// Frontier state for one diagonal: furthest old-position reached plus the
@@ -203,17 +213,21 @@ pub fn myers_diff_bounded<T: PartialEq>(old: &[T], new: &[T], max_edit: usize) -
 }
 
 /// Interns tokens as dense ids under exact equality.
-pub fn intern<T: Eq + Hash + Copy>(old: &[T], new: &[T]) -> (Vec<u32>, Vec<u32>) {
-	/// The id of `token`, assigning the next one on first sight.
-	fn assign<T: Eq + Hash + Copy>(ids: &mut HashMap<T, u32>, token: T) -> u32 {
-		let next = ids.len() as u32;
-		*ids.entry(token).or_insert(next)
-	}
+pub fn intern<T: Eq + Hash>(old: &[T], new: &[T]) -> (Vec<u32>, Vec<u32>) {
+	intern_keys(old.iter(), new.iter())
+}
+
+fn intern_keys<T: Eq + Hash>(
+	old: impl ExactSizeIterator<Item = T>,
+	new: impl ExactSizeIterator<Item = T>,
+) -> (Vec<u32>, Vec<u32>) {
 	let mut ids = HashMap::default();
 	ids.reserve(old.len() + new.len());
-	let old_ids = old.iter().map(|&token| assign(&mut ids, token)).collect();
-	let new_ids = new.iter().map(|&token| assign(&mut ids, token)).collect();
-	(old_ids, new_ids)
+	let mut assign = |token| {
+		let next = ids.len() as u32;
+		*ids.entry(token).or_insert(next)
+	};
+	(old.map(&mut assign).collect(), new.map(assign).collect())
 }
 
 /// A joined change value and its edit classification.
@@ -273,10 +287,51 @@ pub fn line_tokens_bytes(text: &[u8]) -> Vec<&[u8]> {
 		.collect()
 }
 
-/// Myers runs over already split line tokens.
-fn diff_line_tokens<T: Eq + Hash + Copy>(old_tokens: &[T], new_tokens: &[T]) -> Vec<Run> {
-	let (old_ids, new_ids) = intern(old_tokens, new_tokens);
-	myers_diff(&old_ids, &new_ids)
+/// jsdiff line tokens over UTF-16 code units, including unpaired surrogates.
+pub fn line_tokens_utf16(text: &[u16]) -> Vec<&[u16]> {
+	xutf::lines::<xutf::Utf16>(text, xutf::LineEnds::Lf)
+		.map(|line| line.with_end())
+		.collect()
+}
+
+/// Myers runs over already split line tokens, including owned comparison keys.
+pub fn diff_line_tokens<T: Eq + Hash>(old: &[T], new: &[T]) -> Vec<Run> {
+	diff_line_tokens_bounded(old, new, usize::MAX).expect("an unbounded diff always finishes")
+}
+
+/// Like [`diff_line_tokens`], but stop past `max_edit` insertions plus
+/// deletions.
+pub fn diff_line_tokens_bounded<T: Eq + Hash>(
+	old: &[T],
+	new: &[T],
+	max_edit: usize,
+) -> Option<Vec<Run>> {
+	if old.len().abs_diff(new.len()) > max_edit {
+		return None;
+	}
+	// Myers consumes the common prefix before branching. Trimming a suffix
+	// could change which occurrence of a repeated line it keeps.
+	let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+	let (old, new) = (&old[prefix..], &new[prefix..]);
+	let mut runs = if old.is_empty() || new.is_empty() {
+		let mut runs =
+			Vec::with_capacity(usize::from(prefix != 0) + usize::from(old.len() != new.len()));
+		if old.len() != new.len() {
+			runs.push(Run {
+				count:   (old.len() + new.len()) as u32,
+				added:   old.is_empty(),
+				removed: new.is_empty(),
+			});
+		}
+		runs
+	} else {
+		let (old_ids, new_ids) = intern(old, new);
+		myers_diff_bounded(&old_ids, &new_ids, max_edit)?
+	};
+	if prefix != 0 {
+		runs.insert(0, Run { count: prefix as u32, added: false, removed: false });
+	}
+	Some(runs)
 }
 
 /// Myers runs of jsdiff line tokens.
@@ -287,8 +342,7 @@ pub fn line_runs(old: &str, new: &str) -> Vec<Run> {
 /// Myers runs of jsdiff line tokens over raw bytes, or `None` past
 /// `max_edit` inserted plus removed lines (see [`myers_diff_bounded`]).
 pub fn line_runs_bytes(old: &[u8], new: &[u8], max_edit: usize) -> Option<Vec<Run>> {
-	let (old_ids, new_ids) = intern(&line_tokens_bytes(old), &line_tokens_bytes(new));
-	myers_diff_bounded(&old_ids, &new_ids, max_edit)
+	diff_line_tokens_bounded(&line_tokens_bytes(old), &line_tokens_bytes(new), max_edit)
 }
 
 /// Concatenates string tokens.
@@ -304,7 +358,8 @@ pub fn line_changes(old: &str, new: &str) -> Vec<Change<String>> {
 	build_changes(&runs, &old_tokens, &new_tokens, concat)
 }
 
-/// One hunk of a unified diff; `L` is a body line (`String` or raw bytes).
+/// One hunk of a unified diff; `L` is a formatted line or a borrowed
+/// [`HunkLine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hunk<L = String> {
 	/// 1-based first line of the hunk in the old text.
@@ -315,8 +370,7 @@ pub struct Hunk<L = String> {
 	pub new_start: u32,
 	/// Number of new-text lines covered by the hunk.
 	pub new_lines: u32,
-	/// `+`/`-`/` `-prefixed lines without trailing newlines, plus
-	/// `\ No newline at end of file` markers where applicable.
+	/// Body lines without trailing newlines, including missing-newline markers.
 	pub lines:     Vec<L>,
 }
 
@@ -366,119 +420,125 @@ pub fn structured_patch_hunks_from_runs<T: AsRef<[u8]> + ?Sized>(
 	new_tokens: &[&T],
 	runs: &[Run],
 ) -> Vec<Hunk<Vec<u8>>> {
-	/// A change run's lines; a trailing sentinel mirrors jsdiff's pushed
-	/// empty change that flushes the final hunk.
-	struct ChangeLines<'a, T: ?Sized> {
-		/// New input only.
-		added:   bool,
-		/// Old input only.
-		removed: bool,
-		/// The run's tokens.
-		lines:   &'a [&'a T],
-	}
-	let context = context.map_or(DEFAULT_CONTEXT, |value| value as usize);
-	let mut list: Vec<ChangeLines<'_, T>> = Vec::with_capacity(runs.len() + 1);
-	let mut old_pos = 0usize;
-	let mut new_pos = 0usize;
-	for run in runs {
-		let count = run.count as usize;
-		let lines: &[&T] = if run.removed {
-			let slice = &old_tokens[old_pos..old_pos + count];
-			old_pos += count;
-			slice
+	render_hunks(context, old_tokens, new_tokens, runs, |lines, marker, token| {
+		let bytes = token.as_ref();
+		if let Some(body) = bytes.strip_suffix(b"\n") {
+			lines.push(prefixed(marker, body));
 		} else {
-			let slice = &new_tokens[new_pos..new_pos + count];
-			new_pos += count;
-			if !run.added {
-				old_pos += count;
-			}
-			slice
-		};
-		list.push(ChangeLines { added: run.added, removed: run.removed, lines });
-	}
-	list.push(ChangeLines { added: false, removed: false, lines: &[] });
-
-	let mut hunks: Vec<Hunk<Vec<u8>>> = Vec::new();
-	let mut old_range_start = 0usize;
-	let mut new_range_start = 0usize;
-	let mut cur_range: Vec<Vec<u8>> = Vec::new();
-	let mut old_line = 1usize;
-	let mut new_line = 1usize;
-	for (i, current) in list.iter().enumerate() {
-		if current.added || current.removed {
-			// Open a hunk seeded with trailing context from the previous
-			// common run.
-			if old_range_start == 0 {
-				old_range_start = old_line;
-				new_range_start = new_line;
-				if i > 0 && context > 0 {
-					let prev_lines = list[i - 1].lines;
-					let take = prev_lines.len().min(context);
-					cur_range = prev_lines[prev_lines.len() - take..]
-						.iter()
-						.map(|line| prefixed(b' ', line.as_ref()))
-						.collect();
-					old_range_start -= cur_range.len();
-					new_range_start -= cur_range.len();
-				}
-			}
-			let marker = if current.added { b'+' } else { b'-' };
-			cur_range.extend(
-				current
-					.lines
-					.iter()
-					.map(|line| prefixed(marker, line.as_ref())),
-			);
-			if current.added {
-				new_line += current.lines.len();
-			} else {
-				old_line += current.lines.len();
-			}
-		} else {
-			if old_range_start != 0 {
-				if current.lines.len() <= context * 2 && i + 2 < list.len() {
-					// A common run small enough to join adjacent hunks.
-					cur_range.extend(
-						current
-							.lines
-							.iter()
-							.map(|line| prefixed(b' ', line.as_ref())),
-					);
-				} else {
-					// Close the hunk with leading context.
-					let context_size = current.lines.len().min(context);
-					cur_range.extend(
-						current.lines[..context_size]
-							.iter()
-							.map(|line| prefixed(b' ', line.as_ref())),
-					);
-					hunks.push(Hunk {
-						old_start: old_range_start as u32,
-						old_lines: (old_line - old_range_start + context_size) as u32,
-						new_start: new_range_start as u32,
-						new_lines: (new_line - new_range_start + context_size) as u32,
-						lines:     std::mem::take(&mut cur_range),
-					});
-					old_range_start = 0;
-					new_range_start = 0;
-				}
-			}
-			old_line += current.lines.len();
-			new_line += current.lines.len();
+			lines.push(prefixed(marker, bytes));
+			lines.push(NO_NEWLINE.to_vec());
 		}
-	}
+	})
+}
 
-	// Strip trailing newlines and add "no newline at EOF" markers.
-	for hunk in &mut hunks {
-		let mut i = 0;
-		while i < hunk.lines.len() {
-			if hunk.lines[i].last() == Some(&b'\n') {
-				hunk.lines[i].pop();
-			} else {
-				hunk.lines.insert(i + 1, NO_NEWLINE.to_vec());
-				i += 1;
+/// A line token whose final line feed can be removed without transcoding.
+pub trait LineToken {
+	/// The line body, or `None` when the token has no final line feed.
+	fn strip_lf(&self) -> Option<&Self>;
+}
+
+impl LineToken for str {
+	fn strip_lf(&self) -> Option<&Self> {
+		self.strip_suffix('\n')
+	}
+}
+
+impl LineToken for [u16] {
+	fn strip_lf(&self) -> Option<&Self> {
+		self.strip_suffix(&[u16::from(b'\n')])
+	}
+}
+
+/// One borrowed row of a unified hunk, without its trailing line feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HunkLine<'a, T: ?Sized> {
+	/// A line present in both texts.
+	Context(&'a T),
+	/// A line only in the old text.
+	Removed(&'a T),
+	/// A line only in the new text.
+	Added(&'a T),
+	/// Missing-newline marker for the preceding line.
+	NoNewlineAtEof,
+}
+
+/// Unified hunks borrowing their rows from pre-split line tokens.
+pub fn structured_patch_hunk_rows<'a, T: LineToken + ?Sized>(
+	context: Option<u32>,
+	old_tokens: &[&'a T],
+	new_tokens: &[&'a T],
+	runs: &[Run],
+) -> Vec<Hunk<HunkLine<'a, T>>> {
+	render_hunks(context, old_tokens, new_tokens, runs, |lines, marker, token| {
+		let body = token.strip_lf();
+		let text = body.unwrap_or(token);
+		lines.push(match marker {
+			b'+' => HunkLine::Added(text),
+			b'-' => HunkLine::Removed(text),
+			_ => HunkLine::Context(text),
+		});
+		if body.is_none() {
+			lines.push(HunkLine::NoNewlineAtEof);
+		}
+	})
+}
+
+/// Group nearby edits and emit each row directly in the requested format.
+fn render_hunks<'a, T: ?Sized, L>(
+	context: Option<u32>,
+	old: &[&'a T],
+	new: &[&'a T],
+	runs: &[Run],
+	mut emit: impl FnMut(&mut Vec<L>, u8, &'a T),
+) -> Vec<Hunk<L>> {
+	let context = context.map_or(DEFAULT_CONTEXT, |value| value as usize);
+	let mut hunks = Vec::new();
+	let mut lines = Vec::new();
+	let (mut old_pos, mut new_pos) = (0, 0);
+	let mut start = None;
+	let mut preceding = 0;
+	// A zero-length common run flushes a final edit.
+	let end = Run { count: 0, added: false, removed: false };
+	for (i, run) in runs.iter().chain([&end]).enumerate() {
+		let count = run.count as usize;
+		if run.added || run.removed {
+			if start.is_none() {
+				let take = context.min(preceding);
+				start = Some((old_pos - take, new_pos - take));
+				for line in &new[new_pos - take..new_pos] {
+					emit(&mut lines, b' ', line);
+				}
 			}
-			i += 1;
+			let (marker, tokens, pos) = if run.added {
+				(b'+', new, &mut new_pos)
+			} else {
+				(b'-', old, &mut old_pos)
+			};
+			for line in &tokens[*pos..*pos + count] {
+				emit(&mut lines, marker, line);
+			}
+			*pos += count;
+		} else {
+			if let Some((old_start, new_start)) = start {
+				let join = count <= context.saturating_mul(2) && i + 1 < runs.len();
+				let take = if join { count } else { context.min(count) };
+				for line in &new[new_pos..new_pos + take] {
+					emit(&mut lines, b' ', line);
+				}
+				if !join {
+					hunks.push(Hunk {
+						old_start: (old_start + 1) as u32,
+						old_lines: (old_pos - old_start + take) as u32,
+						new_start: (new_start + 1) as u32,
+						new_lines: (new_pos - new_start + take) as u32,
+						lines:     std::mem::take(&mut lines),
+					});
+					start = None;
+				}
+			}
+			preceding = count;
+			old_pos += count;
+			new_pos += count;
 		}
 	}
 	hunks
@@ -487,7 +547,7 @@ pub fn structured_patch_hunks_from_runs<T: AsRef<[u8]> + ?Sized>(
 // ------------------------------------------------------------- word diff
 
 /// jsdiff's word characters (`extendedWordChars`).
-const fn is_word_char(ch: char) -> bool {
+pub const fn is_word_char(ch: char) -> bool {
 	matches!(ch as u32,
 		0x30..=0x39 // 0-9
 		| 0x41..=0x5a // A-Z
@@ -512,245 +572,215 @@ const fn is_js_whitespace(ch: char) -> bool {
 	)
 }
 
-/// `s` without leading whitespace.
-fn trim_leading_ws(s: &str) -> &str {
-	s.trim_start_matches(is_js_whitespace)
+/// Offsets are bytes for UTF-8 and code units for UTF-16. Only classification
+/// decodes characters: equality and returned slices use the original units.
+trait WordText: Eq + Hash + std::ops::Index<Range<usize>, Output = Self> {
+	type Unit: Eq;
+	fn units(&self) -> &[Self::Unit];
+	fn characters(&self) -> impl Iterator<Item = (char, usize)>;
+	fn whitespace_boundary(&self, index: usize) -> bool;
 }
 
-/// `s` without trailing whitespace.
-fn trim_trailing_ws(s: &str) -> &str {
-	s.trim_end_matches(is_js_whitespace)
+impl WordText for str {
+	type Unit = u8;
+
+	fn units(&self) -> &[u8] {
+		self.as_bytes()
+	}
+
+	fn characters(&self) -> impl Iterator<Item = (char, usize)> {
+		self.chars().map(|ch| (ch, ch.len_utf8()))
+	}
+
+	fn whitespace_boundary(&self, index: usize) -> bool {
+		self.is_char_boundary(index)
+	}
 }
 
-/// The leading whitespace of `s`.
-fn leading_ws(s: &str) -> &str {
-	&s[..s.len() - trim_leading_ws(s).len()]
+impl WordText for [u16] {
+	type Unit = u16;
+
+	fn units(&self) -> &[u16] {
+		self
+	}
+
+	fn characters(&self) -> impl Iterator<Item = (char, usize)> {
+		char::decode_utf16(self.iter().copied()).map(|result| {
+			let ch = result.unwrap_or(char::REPLACEMENT_CHARACTER);
+			(ch, ch.len_utf16())
+		})
+	}
+
+	fn whitespace_boundary(&self, _: usize) -> bool {
+		// All JS whitespace is in the BMP.
+		true
+	}
 }
 
-/// The trailing whitespace of `s`.
-fn trailing_ws(s: &str) -> &str {
-	&s[trim_trailing_ws(s).len()..]
-}
-
-/// `s` without surrounding whitespace.
-fn js_trim(s: &str) -> &str {
-	s.trim_matches(is_js_whitespace)
-}
-
-/// Whether `s` starts with whitespace.
-fn starts_ws(s: &str) -> bool {
-	s.chars().next().is_some_and(is_js_whitespace)
-}
-
-/// Word runs, whitespace runs, or single other code points (jsdiff
-/// `tokenizeIncludingWhitespace` with the `u` flag).
-fn word_parts(text: &str) -> Vec<&str> {
-	let mut parts = Vec::new();
-	let mut iter = text.char_indices().peekable();
-	while let Some((start, ch)) = iter.next() {
-		let mut end = start + ch.len_utf8();
-		let same: Option<fn(char) -> bool> = if is_word_char(ch) {
-			Some(is_word_char)
-		} else if is_js_whitespace(ch) {
-			Some(is_js_whitespace)
-		} else {
-			None
-		};
-		if let Some(same) = same {
-			while let Some(&(at, next)) = iter.peek() {
-				if !same(next) {
-					break;
-				}
-				end = at + next.len_utf8();
-				iter.next();
+/// One range per word, whitespace run, or other single code point.
+fn word_parts<T: WordText + ?Sized>(
+	text: &T,
+	is_word: fn(char) -> bool,
+) -> impl Iterator<Item = (Range<usize>, bool)> {
+	let mut chars = text.characters().peekable();
+	let mut offset = 0;
+	std::iter::from_fn(move || {
+		let (ch, width) = chars.next()?;
+		let start = offset;
+		offset += width;
+		let whitespace = is_js_whitespace(ch);
+		if whitespace || is_word(ch) {
+			let same = if whitespace {
+				is_js_whitespace
+			} else {
+				is_word
+			};
+			while let Some((_, width)) = chars.next_if(|&(next, _)| same(next)) {
+				offset += width;
 			}
 		}
-		parts.push(&text[start..end]);
-	}
-	parts
+		Some((start..offset, whitespace))
+	})
 }
 
-/// jsdiff `WordDiff.tokenize`: stitches whitespace runs onto adjacent word
-/// or punctuation parts, duplicating interior whitespace into both
-/// neighbors.
-fn word_tokens(text: &str) -> Vec<String> {
-	let parts = word_parts(text);
-	let mut tokens: Vec<String> = Vec::with_capacity(parts.len());
-	let mut prev_part: Option<&str> = None;
-	for part in parts {
-		if starts_ws(part) {
-			match (prev_part, tokens.last_mut()) {
-				(Some(_), Some(last)) => last.push_str(part),
-				_ => tokens.push(part.to_owned()),
-			}
-		} else if let Some(prev) = prev_part.filter(|p| starts_ws(p)) {
-			match tokens.last_mut() {
-				Some(last) if last == prev => last.push_str(part),
-				_ => tokens.push(format!("{prev}{part}")),
-			}
-		} else {
-			tokens.push(part.to_owned());
-		}
-		prev_part = Some(part);
+/// Token keys exclude whitespace. The spaces between adjacent ranges belong
+/// to both tokens until the patch boundaries are known.
+fn word_keys<T: WordText + ?Sized>(text: &T, is_word: fn(char) -> bool) -> Vec<Range<usize>> {
+	let mut keys: Vec<_> = word_parts(text, is_word)
+		.filter_map(|(range, whitespace)| (!whitespace).then_some(range))
+		.collect();
+	if keys.is_empty() && !text.units().is_empty() {
+		// A whitespace-only input is one token whose trimmed key is empty.
+		keys.push(0..0);
 	}
-	tokens
+	keys
 }
 
-/// jsdiff `WordDiff.join`: concatenates, stripping leading whitespace from
-/// every token after the first.
-fn word_join(tokens: &[&str]) -> String {
-	let mut out = String::new();
-	for (i, token) in tokens.iter().enumerate() {
-		out.push_str(if i == 0 {
-			token
-		} else {
-			trim_leading_ws(token)
-		});
-	}
-	out
+/// A run of adjoining word tokens, including overlapping boundary whitespace.
+/// Trimming adjusts the output range; no token text has to be copied or joined.
+struct WordSpan<'a, T: ?Sized> {
+	text:     &'a T,
+	range:    Range<usize>,
+	leading:  &'a T,
+	trailing: &'a T,
 }
 
-/// The longest common prefix of `a` and `b`, whole chars, as a slice of `a`.
-fn longest_common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
-	let len: usize = a
-		.chars()
-		.zip(b.chars())
+impl<'a, T: WordText + ?Sized> WordSpan<'a, T> {
+	fn take(text: &'a T, keys: &[Range<usize>], pos: &mut usize, count: usize) -> Self {
+		let start = pos.checked_sub(1).map_or(0, |prev| keys[prev].end);
+		let leading = &text[start..keys[*pos].start];
+		*pos += count;
+		let end = keys.get(*pos).map_or(text.units().len(), |next| next.start);
+		let trailing = &text[keys[*pos - 1].end..end];
+		Self { text, range: start..end, leading, trailing }
+	}
+}
+
+/// Matching UTF-8 prefixes or suffixes can end inside a multibyte space.
+fn common_prefix<T: WordText + ?Sized>(a: &T, b: &T) -> usize {
+	let mut n = a
+		.units()
+		.iter()
+		.zip(b.units())
 		.take_while(|(x, y)| x == y)
-		.map(|(ch, _)| ch.len_utf8())
-		.sum();
-	&a[..len]
+		.count();
+	while !a.whitespace_boundary(n) {
+		n -= 1;
+	}
+	n
 }
 
-/// The longest common suffix of `a` and `b`, whole chars, as a slice of `a`.
-fn longest_common_suffix<'a>(a: &'a str, b: &str) -> &'a str {
-	let len: usize = a
-		.chars()
+fn common_suffix<T: WordText + ?Sized>(a: &T, b: &T) -> usize {
+	let mut n = a
+		.units()
+		.iter()
 		.rev()
-		.zip(b.chars().rev())
+		.zip(b.units().iter().rev())
 		.take_while(|(x, y)| x == y)
-		.map(|(ch, _)| ch.len_utf8())
-		.sum();
-	&a[a.len() - len..]
-}
-
-/// `s` without `prefix` (which it starts with).
-fn remove_prefix(s: &str, prefix: &str) -> String {
-	s.strip_prefix(prefix).unwrap_or(s).to_owned()
-}
-
-/// `s` without `suffix` (which it ends with).
-fn remove_suffix(s: &str, suffix: &str) -> String {
-	s.strip_suffix(suffix).unwrap_or(s).to_owned()
-}
-
-/// `s` with its `old_prefix` replaced by `new_prefix`.
-fn replace_prefix(s: &str, old_prefix: &str, new_prefix: &str) -> String {
-	format!("{new_prefix}{}", s.strip_prefix(old_prefix).unwrap_or(s))
-}
-
-/// `s` with its `old_suffix` replaced by `new_suffix`.
-fn replace_suffix(s: &str, old_suffix: &str, new_suffix: &str) -> String {
-	format!("{}{new_suffix}", s.strip_suffix(old_suffix).unwrap_or(s))
-}
-
-/// jsdiff `maximumOverlap`: the longest prefix of `b` that is also a suffix
-/// of `a`, through the KMP failure function over code points.
-fn maximum_overlap<'a>(a: &str, b: &'a str) -> &'a str {
-	let a: Vec<char> = a.chars().collect();
-	let b_chars: Vec<char> = b.chars().collect();
-	let start_a = a.len().saturating_sub(b_chars.len());
-	let end_b = b_chars.len().min(a.len());
-	if end_b == 0 {
-		return "";
+		.count();
+	while !a.whitespace_boundary(a.units().len() - n) {
+		n -= 1;
 	}
-	let mut map = vec![0usize; end_b];
-	let mut k = 0usize;
-	for j in 1..end_b {
-		map[j] = if b_chars[j] == b_chars[k] { map[k] } else { k };
-		while k > 0 && b_chars[j] != b_chars[k] {
-			k = map[k];
+	n
+}
+
+/// Longest prefix of `b` that is also a suffix of `a`, via KMP. A matching
+/// suffix starts with `b`'s first character and ends at `a`'s final boundary.
+fn maximum_overlap<U: Eq>(a: &[U], b: &[U]) -> usize {
+	let n = a.len().min(b.len());
+	if n == 0 {
+		return 0;
+	}
+	let mut failure = vec![0; n];
+	let mut k = 0;
+	for j in 1..n {
+		while k > 0 && b[j] != b[k] {
+			k = failure[k - 1];
 		}
-		if b_chars[j] == b_chars[k] {
-			k += 1;
-		}
+		k += usize::from(b[j] == b[k]);
+		failure[j] = k;
 	}
 	k = 0;
-	for &ch in &a[start_a..] {
-		while k > 0 && ch != b_chars[k] {
-			k = map[k];
+	for unit in &a[a.len() - n..] {
+		while k > 0 && *unit != b[k] {
+			k = failure[k - 1];
 		}
-		if ch == b_chars[k] {
-			k += 1;
-		}
+		k += usize::from(*unit == b[k]);
 	}
-	let len: usize = b_chars[..k].iter().map(|ch| ch.len_utf8()).sum();
-	&b[..len]
+	k
 }
 
-/// jsdiff `dedupeWhitespaceInChangeObjects` (no segmenter): trims
-/// whitespace the tokenizer duplicated across a keep/delete/insert
-/// boundary.
-fn dedupe_whitespace(
-	changes: &mut [Change<String>],
-	start_keep: Option<usize>,
+/// jsdiff `dedupeWhitespaceInChangeObjects`: assign shared whitespace to
+/// exactly one side of each keep/delete/insert boundary.
+fn dedupe_whitespace<T: WordText + ?Sized>(
+	spans: &mut [WordSpan<'_, T>],
+	before: Option<usize>,
 	deletion: Option<usize>,
 	insertion: Option<usize>,
-	end_keep: Option<usize>,
+	after: Option<usize>,
 ) {
 	match (deletion, insertion) {
 		(Some(del), Some(ins)) => {
-			let old_ws_prefix = leading_ws(&changes[del].value).to_owned();
-			let old_ws_suffix = trailing_ws(&changes[del].value).to_owned();
-			let new_ws_prefix = leading_ws(&changes[ins].value).to_owned();
-			let new_ws_suffix = trailing_ws(&changes[ins].value).to_owned();
-			if let Some(start) = start_keep {
-				let common = longest_common_prefix(&old_ws_prefix, &new_ws_prefix).to_owned();
-				changes[start].value = replace_suffix(&changes[start].value, &new_ws_prefix, &common);
-				changes[del].value = remove_prefix(&changes[del].value, &common);
-				changes[ins].value = remove_prefix(&changes[ins].value, &common);
+			if let Some(start) = before {
+				let prefix = spans[ins].leading;
+				let common = common_prefix(spans[del].leading, prefix);
+				spans[start].range.end -= prefix.units().len() - common;
+				spans[del].range.start += common;
+				spans[ins].range.start += common;
 			}
-			if let Some(end) = end_keep {
-				let common = longest_common_suffix(&old_ws_suffix, &new_ws_suffix).to_owned();
-				changes[end].value = replace_prefix(&changes[end].value, &new_ws_suffix, &common);
-				changes[del].value = remove_suffix(&changes[del].value, &common);
-				changes[ins].value = remove_suffix(&changes[ins].value, &common);
+			if let Some(end) = after {
+				let suffix = spans[ins].trailing;
+				let common = common_suffix(spans[del].trailing, suffix);
+				spans[end].range.start += suffix.units().len() - common;
+				spans[del].range.end -= common;
+				spans[ins].range.end -= common;
 			}
 		},
 		(None, Some(ins)) => {
-			if start_keep.is_some() {
-				let ws = leading_ws(&changes[ins].value).len();
-				changes[ins].value.drain(..ws);
+			if before.is_some() {
+				spans[ins].range.start += spans[ins].leading.units().len();
 			}
-			if let Some(end) = end_keep {
-				let ws = leading_ws(&changes[end].value).len();
-				changes[end].value.drain(..ws);
+			if let Some(end) = after {
+				spans[end].range.start += spans[end].leading.units().len();
 			}
 		},
-		(Some(del), None) => match (start_keep, end_keep) {
+		(Some(del), None) => match (before, after) {
 			(Some(start), Some(end)) => {
-				let new_ws_full = leading_ws(&changes[end].value).to_owned();
-				let del_ws_start = leading_ws(&changes[del].value).to_owned();
-				let del_ws_end = trailing_ws(&changes[del].value).to_owned();
-				let new_ws_start = longest_common_prefix(&new_ws_full, &del_ws_start).to_owned();
-				changes[del].value = remove_prefix(&changes[del].value, &new_ws_start);
-				let new_ws_end =
-					longest_common_suffix(&new_ws_full[new_ws_start.len()..], &del_ws_end).to_owned();
-				changes[del].value = remove_suffix(&changes[del].value, &new_ws_end);
-				changes[end].value = replace_prefix(&changes[end].value, &new_ws_full, &new_ws_end);
-				let start_ws = &new_ws_full[..new_ws_full.len() - new_ws_end.len()];
-				changes[start].value = replace_suffix(&changes[start].value, &new_ws_full, start_ws);
+				let full = spans[end].leading;
+				let prefix = common_prefix(full, spans[del].leading);
+				let suffix = common_suffix(&full[prefix..full.units().len()], spans[del].trailing);
+				spans[del].range.start += prefix;
+				spans[del].range.end -= suffix;
+				spans[end].range.start += full.units().len() - suffix;
+				spans[start].range.end -= suffix;
 			},
 			(None, Some(end)) => {
-				let end_keep_ws_prefix = leading_ws(&changes[end].value).to_owned();
-				let deletion_ws_suffix = trailing_ws(&changes[del].value).to_owned();
-				let overlap = maximum_overlap(&deletion_ws_suffix, &end_keep_ws_prefix).to_owned();
-				changes[del].value = remove_suffix(&changes[del].value, &overlap);
+				spans[del].range.end -=
+					maximum_overlap(spans[del].trailing.units(), spans[end].leading.units());
 			},
 			(Some(start), None) => {
-				let start_keep_ws_suffix = trailing_ws(&changes[start].value).to_owned();
-				let deletion_ws_prefix = leading_ws(&changes[del].value).to_owned();
-				let overlap = maximum_overlap(&start_keep_ws_suffix, &deletion_ws_prefix).to_owned();
-				changes[del].value = remove_prefix(&changes[del].value, &overlap);
+				spans[del].range.start +=
+					maximum_overlap(spans[start].trailing.units(), spans[del].leading.units());
 			},
 			(None, None) => {},
 		},
@@ -758,46 +788,65 @@ fn dedupe_whitespace(
 	}
 }
 
-/// jsdiff `WordDiff.postProcess` under default options.
-fn word_post_process(changes: &mut [Change<String>]) {
-	let mut last_keep: Option<usize> = None;
-	let mut insertion: Option<usize> = None;
-	let mut deletion: Option<usize> = None;
-	for i in 0..changes.len() {
-		if changes[i].added {
-			insertion = Some(i);
-		} else if changes[i].removed {
+fn word_changes_by<'a, T: WordText + ?Sized, V>(
+	old: &'a T,
+	new: &'a T,
+	is_word: fn(char) -> bool,
+	value: impl Fn(&'a T) -> V,
+) -> Vec<Change<V>> {
+	let old_keys = word_keys(old, is_word);
+	let new_keys = word_keys(new, is_word);
+	let (old_ids, new_ids) = intern_keys(
+		old_keys.iter().map(|range| &old[range.clone()]),
+		new_keys.iter().map(|range| &new[range.clone()]),
+	);
+	let runs = myers_diff(&old_ids, &new_ids);
+	let mut spans = Vec::with_capacity(runs.len());
+	let (mut old_pos, mut new_pos) = (0, 0);
+	let (mut before, mut deletion, mut insertion) = (None, None, None);
+	for (i, run) in runs.iter().enumerate() {
+		let count = run.count as usize;
+		if run.removed {
+			spans.push(WordSpan::take(old, &old_keys, &mut old_pos, count));
 			deletion = Some(i);
 		} else {
-			if insertion.is_some() || deletion.is_some() {
-				dedupe_whitespace(changes, last_keep, deletion, insertion, Some(i));
+			spans.push(WordSpan::take(new, &new_keys, &mut new_pos, count));
+			if run.added {
+				insertion = Some(i);
+			} else {
+				old_pos += count;
+				dedupe_whitespace(&mut spans, before, deletion.take(), insertion.take(), Some(i));
+				before = Some(i);
 			}
-			last_keep = Some(i);
-			insertion = None;
-			deletion = None;
 		}
 	}
-	if insertion.is_some() || deletion.is_some() {
-		dedupe_whitespace(changes, last_keep, deletion, insertion, None);
-	}
+	dedupe_whitespace(&mut spans, before, deletion, insertion, None);
+	spans
+		.into_iter()
+		.zip(runs)
+		.map(|(span, run)| Change {
+			value:   value(&span.text[span.range]),
+			count:   run.count,
+			added:   run.added,
+			removed: run.removed,
+		})
+		.collect()
 }
 
 /// Word changes with jsdiff `diffWords` semantics: tokens carry surrounding
-/// whitespace, equality ignores it, and whitespace duplicated across change
-/// boundaries is deduplicated.
+/// whitespace, equality ignores it, and shared whitespace is deduplicated.
 pub fn word_changes(old: &str, new: &str) -> Vec<Change<String>> {
-	let old_tokens = word_tokens(old);
-	let new_tokens = word_tokens(new);
-	let old_refs: Vec<&str> = old_tokens.iter().map(String::as_str).collect();
-	let new_refs: Vec<&str> = new_tokens.iter().map(String::as_str).collect();
-	// Equality is whitespace-insensitive: intern by trimmed text.
-	let old_keys: Vec<&str> = old_refs.iter().map(|token| js_trim(token)).collect();
-	let new_keys: Vec<&str> = new_refs.iter().map(|token| js_trim(token)).collect();
-	let (old_ids, new_ids) = intern(&old_keys, &new_keys);
-	let runs = myers_diff(&old_ids, &new_ids);
-	let mut changes = build_changes(&runs, &old_refs, &new_refs, word_join);
-	word_post_process(&mut changes);
-	changes
+	word_changes_by(old, new, is_word_char, str::to_owned)
+}
+
+/// Word changes over UTF-16 with a caller-provided word character class.
+/// Unpaired surrogates classify as U+FFFD but compare and round-trip exactly.
+pub fn word_changes_utf16(
+	old: &[u16],
+	new: &[u16],
+	is_word: fn(char) -> bool,
+) -> Vec<Change<Vec<u16>>> {
+	word_changes_by(old, new, is_word, <[u16]>::to_vec)
 }
 
 /// Lines longer than this (bytes) get no [`emphasis`].
@@ -893,8 +942,12 @@ pub fn word_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>
 		}
 		out.push(range);
 	}
-	let old_parts = word_parts(old);
-	let new_parts = word_parts(new);
+	let old_parts: Vec<_> = word_parts(old, is_word_char)
+		.map(|(range, _)| &old[range])
+		.collect();
+	let new_parts: Vec<_> = word_parts(new, is_word_char)
+		.map(|(range, _)| &new[range])
+		.collect();
 	let (old_ids, new_ids) = intern(&old_parts, &new_parts);
 	let runs = myers_diff(&old_ids, &new_ids);
 	let (mut old_out, mut new_out) = (Vec::new(), Vec::new());
@@ -948,6 +1001,54 @@ mod tests {
 		assert!(line_tokens("").is_empty());
 		assert_eq!(line_tokens("a\r\n\nb\r"), ["a\r\n", "\n", "b\r"]);
 		assert_eq!(line_tokens_bytes(b"\xff\r\n\nb\r"), [&b"\xff\r\n"[..], &b"\n"[..], &b"b\r"[..]]);
+	}
+
+	#[test]
+	fn line_tokens_accept_owned_normalized_keys() {
+		use std::borrow::Cow;
+
+		let old = [Cow::Owned("é".to_string()), Cow::Borrowed("old")];
+		let new = [Cow::Borrowed("é"), Cow::Owned("new".to_string())];
+		assert_eq!(diff_line_tokens(&old, &new), vec![
+			Run { count: 1, added: false, removed: false },
+			Run { count: 1, added: false, removed: true },
+			Run { count: 1, added: true, removed: false },
+		]);
+	}
+
+	#[test]
+	fn line_runs_match_full_myers_across_prefix_boundaries() {
+		let inputs: &[&[u32]] = &[&[], &[1], &[1, 1], &[1, 1, 2], &[1, 2, 1], &[2, 1, 1]];
+		for &old in inputs {
+			for &new in inputs {
+				assert_eq!(diff_line_tokens(old, new), myers_diff(old, new), "{old:?} -> {new:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn line_diff_matches_the_first_of_two_repeated_trailing_lines() {
+		assert_eq!(lines("head\nx\nx\n", "head\ny\nx\n"), vec![
+			("head\n".into(), false, false),
+			("y\n".into(), true, false),
+			("x\n".into(), false, false),
+			("x\n".into(), false, true),
+		]);
+	}
+
+	#[test]
+	fn myers_diff_coalesces_interleaved_insertions_and_deletions_across_diagonals() {
+		let old = [1, 2, 3, 4, 5, 6, 7, 8];
+		let new = [1, 9, 10, 4, 5, 11, 8];
+		assert_eq!(myers_diff(&old, &new), vec![
+			Run { count: 1, added: false, removed: false },
+			Run { count: 2, added: false, removed: true },
+			Run { count: 2, added: true, removed: false },
+			Run { count: 2, added: false, removed: false },
+			Run { count: 2, added: false, removed: true },
+			Run { count: 1, added: true, removed: false },
+			Run { count: 1, added: false, removed: false },
+		]);
 	}
 
 	#[test]
@@ -1082,6 +1183,16 @@ mod tests {
 			("bar".into(), false, true),
 			("qux".into(), true, false),
 			(" baz".into(), false, false),
+		]);
+	}
+
+	#[test]
+	fn shared_whitespace_stops_at_character_boundaries() {
+		assert_eq!(words("a\u{2001}old\u{2001}b", "a\u{2002}new\u{2002}b"), vec![
+			("a".into(), false, false),
+			("\u{2001}old\u{2001}".into(), false, true),
+			("\u{2002}new\u{2002}".into(), true, false),
+			("b".into(), false, false),
 		]);
 	}
 

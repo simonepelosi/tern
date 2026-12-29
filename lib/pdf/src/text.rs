@@ -7,7 +7,7 @@ use stencil_math::{Affine2, Rect, Vec2};
 use unicode_bidi::Direction;
 
 use crate::{
-	content::{InterpretMode, RawTextRun, interpret_content_with_text},
+	content::{InterpretMode, RawText, interpret_content_with_text},
 	error::Result,
 	object::Dict,
 	xref::XRef,
@@ -74,7 +74,9 @@ pub struct TextMatch {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextContent {
 	/// Ordered text items in content-stream reading order.
-	pub items: Vec<TextItem>,
+	pub items:           Vec<TextItem>,
+	/// Number of glyphs for which the font decoder supplied no Unicode text.
+	pub unmapped_glyphs: usize,
 }
 
 impl TextContent {
@@ -211,7 +213,7 @@ impl TextContent {
 		matches
 	}
 
-	pub(crate) fn from_runs(runs: Vec<RawTextRun>) -> Self {
+	pub(crate) fn from_runs(RawText { runs, unmapped_glyphs }: RawText) -> Self {
 		let mut items: Vec<TextItem> = Vec::new();
 		let mut prev_meta: Option<PrevRunMeta> = None;
 
@@ -301,7 +303,7 @@ impl TextContent {
 			});
 		}
 
-		Self { items }
+		Self { items, unmapped_glyphs }
 	}
 }
 

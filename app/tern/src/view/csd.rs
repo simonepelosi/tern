@@ -125,15 +125,14 @@ pub fn request(app: &Tern, host: &mut stencil_platform::Host) {
 	WindowControls::request(host, system(app));
 }
 
-/// Applies the window decorations; returns whether the window closed.
+/// Applies the window decorations; returns whether their Close was clicked.
 ///
 /// Asks for the decorations the settings pick ([`request`]), shows the
 /// controls for the ones `host` reports, marks the root `tl-sys` while
 /// macOS's own traffic lights sit in the top bar (the host reports their
 /// inset) and `win-square` on Windows 10, which leaves the window's corners
 /// square (`style.css`), and carries out a clicked control
-/// ([`WindowControls::apply`]); Close closes the window unless its guard asks
-/// first.
+/// ([`WindowControls::apply`]); the window handles the Close request.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn apply(app: &mut Tern, host: &mut stencil_platform::Host) -> bool {
 	sync(app);
@@ -144,12 +143,8 @@ pub fn apply(app: &mut Tern, host: &mut stencil_platform::Host) -> bool {
 	app.ui
 		.toggle_class(html, "win-square", !host.rounds_corners());
 	let system = system(app);
-	let closed = app.csd.apply(&mut app.ui, host, system);
+	let close = app.csd.apply(&mut app.ui, host, system);
 	// The controls may have just mounted their stylesheet's host.
 	style_controls(app);
-	if !closed || super::guard::window_requested(app) {
-		return false;
-	}
-	host.close();
-	true
+	close
 }

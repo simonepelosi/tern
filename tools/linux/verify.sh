@@ -351,6 +351,32 @@ maximized() { wm_state_has _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_
 not_maximized() { ! maximized; }
 fills_screen() { ((x1 == 0 && y1 == 0 && w1 == 1920 && h1 == 1200)); }
 copied() { [[ -n "$clip" && "$clip" == *x11-ok* && "$clip" != x11-paste ]]; }
+window_closed() { ! xwininfo -id "$1" >/dev/null 2>&1; }
+geometry_is() { [[ $(geometry "$1") == "$2" ]]; }
+
+# Closing through Tern's title bar must save the new origin before detaching.
+reopens_at_closed_place() {
+	local win=$1 before after reopened
+	timeout 5 xdotool windowactivate --sync "$win" || return 1
+	if maximized; then
+		ctl_log click .csd-max && wait_display not_maximized || return 1
+	fi
+	timeout 5 xdotool windowmove --sync -- "$win" -120 76 || return 1
+	before=$(geometry "$win") || return 1
+	[[ "$before" == "-120 76 "* ]] || return 1
+	ctl_log click .csd-close || return 1
+	wait_display window_closed "$win" || return 1
+
+	local x11_sock="${x11_sock%.sock}-reopen.sock"
+	rm -f "$x11_sock"
+	"$tern" --control "$x11_sock" --out "$out/x11" >"$out/tern-x11-reopen.log" 2>&1 &
+	reopened=$(timeout 10 xdotool search --sync --onlyvisible --all --pid "$!" --class '^so\.stencil\.tern$') || return 1
+	# The window shows before the daemon's welcome places it.
+	wait_display geometry_is "$reopened" "$before"
+	after=$(geometry "$reopened") || return 1
+	printf 'closed at: %s\nreopened at: %s\n' "$before" "$after" >"$out/x11-reopen.txt"
+	[[ "$after" == "$before" ]]
+}
 
 x11_stage() {
 	local gx gy gh x bar_y grab_x seg sx sy ex ey px py pw ph a b c d sel clip
@@ -566,6 +592,10 @@ EOF
 	} >>"$out/x11-wm-state.txt"
 	check "minimize: _NET_WM_STATE gains HIDDEN" wm_state_has _NET_WM_STATE_HIDDEN
 	import -window root "$out/x11-desktop-minimized.png"
+
+	echo "== x11 close and reopen"
+	check "close: the window reopens at its last size and position (x11-reopen.txt)" \
+		reopens_at_closed_place "$win"
 }
 
 if [[ "$stages" != wayland ]]; then

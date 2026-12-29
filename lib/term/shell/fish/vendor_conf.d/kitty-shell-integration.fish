@@ -331,49 +331,48 @@ function __ksi_setup --on-event fish_prompt --description "Turns the integration
 			functions -q $cli; or eval "function $cli --wraps $cli; __ksi_acp $cli \$argv; end"
 		end
 	end
-	if set -q __ksi_resume_file; and test -n "$__ksi_resume_file"
-		set --local resume_file "$__ksi_resume_file"
-		set --erase __ksi_resume_file
-		if test -r "$resume_file"
-			set --local args
-			# Scope the empty IFS to the read loop: left in scope, it keeps
-			# command substitutions below from splitting on newlines.
-			begin
-				set --local IFS ""
-				while read --local --line line
-					set --append -- args "$line"
-				end < "$resume_file"
-			end
-			command rm -f -- "$resume_file" 2>/dev/null
-			if test (count $args) -gt 0
-				set --local prog $args[1]
-				set --local rest
-				if test (count $args) -gt 1
-					set rest $args[2..-1]
-				end
-				set --local resolved ''
-				if string match -q '/*' -- "$prog"; and test -x "$prog"
-					set resolved "$prog"
-				else if command -q -- "$prog"
-					set resolved (command -s -- "$prog")
-				end
-				if test -n "$resolved"
-					set --local cmdline (string join ' ' -- (string escape -- $args))
-					test "$__ksi_marks_on" = 1; and __ksi_printf '\e]133;C;cmdline_url=%s\a' (string escape --style=url -- "$cmdline")
-					__ksi_hint "$cmdline"
-					__ksi_title "$cmdline"
-					test "$__ksi_cursor_on" = 1; and __ksi_printf '\e[2 q'
-					command $resolved $rest
-					set --local code $status
-					__ksi_unhint
-					test "$__ksi_marks_on" = 1; and __ksi_printf '\e]133;D;%s\a' $code
-					test "$__ksi_cursor_on" = 1; and __ksi_printf '\e[5 q'
-				end
-			end
-		end
-	else
-		set --erase __ksi_resume_file
+end
+
+# Runs the OSC 7577 resume command stored one-argument-per-line in
+# `__ksi_resume_file`, removing the file before executing. The terminal has
+# fish call it with `-C`, after the user's configuration and before the first
+# prompt, and not from an event handler: fish keeps what a handler runs in its
+# own process group, where neither Tern nor job control can tell the program
+# from the shell.
+function __ksi_resume --description "Runs the command the terminal resumes in this shell"
+	functions -q __ksi_setup; and __ksi_setup
+	set --local resume_file "$__ksi_resume_file"
+	set --erase __ksi_resume_file
+	test -r "$resume_file"; or return 0
+	set --local args
+	# Scope the empty IFS to the read loop: left in scope, it keeps command
+	# substitutions below from splitting on newlines.
+	begin
+		set --local IFS ""
+		while read --local --line line
+			set --append -- args "$line"
+		end < "$resume_file"
 	end
+	command rm -f -- "$resume_file" 2>/dev/null
+	set -q args[1]; or return 0
+	set --local resolved (command -s -- $args[1]); or return 0
+	set --local cmdline (string join ' ' -- (string escape -- $args))
+	test "$__ksi_marks_on" = 1; and __ksi_printf '\e]133;C;cmdline_url=%s\a' (string escape --style=url -- "$cmdline")
+	__ksi_hint "$cmdline"
+	__ksi_title "$cmdline"
+	test "$__ksi_cursor_on" = 1; and __ksi_printf '\e[2 q'
+	# Before the first prompt only `full` gives a command its own group.
+	set --local mode interactive
+	status is-full-job-control; and set mode full
+	status is-no-job-control; and set mode none
+	status job-control full
+	command $resolved $args[2..-1]
+	set --local code $status
+	status job-control $mode
+	__ksi_unhint
+	test "$__ksi_marks_on" = 1; and __ksi_printf '\e]133;D;%s\a' $code
+	test "$__ksi_cursor_on" = 1; and __ksi_printf '\e[5 q'
+	return $code
 end
 
 # The native prompt, in any style (it can change while fish runs): see
