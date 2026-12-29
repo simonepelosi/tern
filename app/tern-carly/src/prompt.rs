@@ -16,9 +16,10 @@ use crate::{event::Attachment, heartbeat, schedule::TaskId};
 #[cfg(native)]
 const SYSTEM: &str = include_str!("../prompts/system.md");
 
-/// The realtime voice's instructions: a Handlebars template omp renders with
-/// `firstName` and `username`.
-pub const LIVE: &str = include_str!("../prompts/live.md");
+/// The realtime voice's instructions: `{{preferences}}` filled by [`live`],
+/// the rest a template omp renders with `firstName` and `username`.
+#[cfg(native)]
+const LIVE: &str = include_str!("../prompts/live.md");
 
 /// The silent turn before a conversation is archived: Carly saves what is
 /// worth keeping, then answers [`NO_REPLY`](crate::heartbeat::NO_REPLY).
@@ -134,6 +135,31 @@ pub fn system(host: &Host, workspace: &Workspace, memory: &str) -> String {
 		("workspace", &workspace.root().display().to_string()),
 		("memory", memory),
 	])
+}
+
+/// The realtime voice's instructions, with what the user prefers
+/// (`preferences`, from [`Workspace::preferences`]).
+#[cfg(native)]
+pub fn live(preferences: Option<&str>) -> String {
+	let preferences = preferences.map_or_else(|| String::from("(empty)"), untagged);
+	fill(LIVE, &[("preferences", &preferences)])
+}
+
+/// `text` with a space inside whatever opens a template tag (`{{`, `{%`,
+/// `{#`): omp renders the voice's instructions as a template, and a tag it
+/// does not know keeps the voice from starting.
+#[cfg(native)]
+fn untagged(text: &str) -> String {
+	let mut out = String::with_capacity(text.len());
+	let mut last = '\0';
+	for c in text.chars() {
+		if last == '{' && matches!(c, '{' | '%' | '#') {
+			out.push(' ');
+		}
+		out.push(c);
+		last = c;
+	}
+	out
 }
 
 /// The user's `text` behind the `context` the host gathered (none: the
@@ -357,6 +383,30 @@ mod tests {
 			prompt.contains("# Your workspace (/carly)\n<file path=\"USER.md\">\nLikes jj\n</file>")
 		);
 		assert!(system(&host, &ws, "").contains("(empty)"));
+	}
+
+	#[test]
+	fn the_voices_instructions_leave_omp_only_its_own_tags() {
+		let tags = |text: &str| -> Vec<String> {
+			text
+				.split("{{")
+				.skip(1)
+				.map(|tag| tag.split_once("}}").unwrap().0.to_owned())
+				.collect()
+		};
+		let plain = live(None);
+		assert!(
+			tags(&plain)
+				.iter()
+				.all(|t| t == "firstName" || t == "username"),
+			"{plain}"
+		);
+		let quoting = live(Some("Say {{name}}, {{{x}}}, {% if %} and {# this #}, not {ok}."));
+		assert_eq!(tags(&quoting), tags(&plain));
+		assert!(
+			quoting.contains("\nSay { {name}}, { { {x}}}, { % if %} and { # this #}, not {ok}.\n"),
+			"{quoting}"
+		);
 	}
 
 	#[test]

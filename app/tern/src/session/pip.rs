@@ -219,6 +219,7 @@ impl Session {
 		});
 		tab.focus = owner;
 		tab.zoomed = false;
+		self.relayout_left(at);
 		self.warn_many(at, owner);
 		self.touch();
 		true

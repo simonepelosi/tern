@@ -129,7 +129,7 @@ pub(crate) use caret::{caret_due, caret_fading, caret_opacity, caret_paint};
 pub use drag::{DragImage, DragOut};
 pub use edit::{AccessibleText, BeforeInput, EditContext, MAX_ACCESSIBLE_TEXT};
 pub(crate) use field::input_scroll;
-pub use field::{FieldBehavior, FieldHighlight, FieldIdentity, FieldMetrics, FieldSpan};
+pub use field::{FieldBehavior, FieldIdentity, FieldMetrics, FieldSpan};
 pub(crate) use handles::paint as paint_handles;
 pub use host_text::{FieldLine, FieldLinesKey, HostText};
 pub use pointer::PressFocus;

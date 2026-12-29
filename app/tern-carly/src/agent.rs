@@ -405,7 +405,8 @@ impl Agent {
 		}
 	}
 
-	/// Starts the realtime voice (`voice` names it; empty: omp's setting).
+	/// Starts the realtime voice (`voice` names it; empty: omp's setting),
+	/// told what `USER.md` says at this moment.
 	pub fn voice_start(&mut self, voice: &str) {
 		if self.voice {
 			return;
@@ -415,7 +416,8 @@ impl Agent {
 		voice.clone_into(&mut self.voice_name);
 		self.ensure_child();
 		let id = self.id();
-		let mut frame = json!({ "id": id, "type": "live_start", "instructions": prompt::LIVE });
+		let instructions = prompt::live(self.workspace.preferences().as_deref());
+		let mut frame = json!({ "id": id, "type": "live_start", "instructions": instructions });
 		if !voice.trim().is_empty() {
 			frame["voice"] = json!(voice.trim());
 		}
@@ -2084,6 +2086,30 @@ done
 			.filter(|e| matches!(e, Event::Voice(Voice::Ended(_))))
 			.collect();
 		assert_eq!(ended, [&Event::Voice(Voice::Ended(Some(String::from("No microphone"))))]);
+	}
+
+	#[test]
+	fn each_voice_start_carries_the_users_current_preferences() {
+		let mut fake = Fake::new();
+		fake.carly.workspace.ensure().unwrap();
+		let file = fake.carly.workspace.root().join(memory::USER);
+		for preference in ["Call me Captain", "Answer in Turkish"] {
+			fs::write(&file, preference).unwrap();
+			fake.carly.voice_start("");
+			fake.until(|agent, _| agent.child.as_ref().is_some_and(|c| c.live.is_none()));
+			fake.carly.voice_stop();
+			fake.until(|agent, _| !agent.voice());
+		}
+		let log = fake.log();
+		let starts: Vec<&str> = log
+			.lines()
+			.filter(|line| line.contains(r#""type":"live_start""#))
+			.collect();
+		let [first, second] = starts[..] else {
+			panic!("two starts: {starts:?}")
+		};
+		assert!(first.contains("Call me Captain"), "{first}");
+		assert!(second.contains("Answer in Turkish") && !second.contains("Captain"), "{second}");
 	}
 
 	#[test]

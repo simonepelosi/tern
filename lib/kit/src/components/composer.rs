@@ -33,8 +33,8 @@ use std::{marker::PhantomData, ops::Range, rc::Rc};
 
 use stencil_textbuf::trigger::{self, Start};
 use stencil_ui::{
-	Document, Event, EventKind, FieldHighlight, Handle, Key, NodeId, Props, RetainedComponent,
-	Sheet, css::HighlightName, gfx::Rect, input::FieldSpan, sheet,
+	Document, Event, EventKind, Handle, Key, NodeId, Props, RetainedComponent, Sheet, TextHighlight,
+	css::HighlightName, gfx::Rect, input::FieldSpan, sheet,
 };
 
 use super::{
@@ -160,7 +160,7 @@ impl<A: 'static> Composer<A> {
 			area = area.highlight(move |text| {
 				f(text)
 					.into_iter()
-					.map(|(range, highlight)| FieldHighlight { range, highlight })
+					.map(|(range, highlight)| TextHighlight { range, highlight })
 					.collect()
 			});
 		}

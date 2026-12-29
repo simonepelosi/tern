@@ -991,8 +991,9 @@ pub struct Settings {
 	/// below it (`Session::placement`).
 	pub new_splits:              SplitDir,
 	/// Re-arranges a tab's remaining blocks into an even layout
-	/// ([`crate::layout::Node::relayout`]) when closing a block leaves fewer
-	/// than this many (0: never; Settings › General › Relayout on close).
+	/// ([`crate::layout::Node::relayout`]) when closing, parking or moving a
+	/// block out leaves fewer than this many (0: never; Settings › General ›
+	/// Relayout on close).
 	pub relayout_on_close:       u8,
 	/// Where New agent block opens the agent.
 	pub agent_placement:         AgentPlacement,

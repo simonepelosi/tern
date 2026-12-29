@@ -2370,18 +2370,10 @@ impl Session {
 			return;
 		}
 		self.hand_over_pips(at, id, pip::OVER_CLOSED);
-		let limit = usize::from(self.settings.relayout_on_close);
-		let stage = self.stage_size;
-		let min = self.room();
+		let previous = self.tabs[at].root.cycle(id, -1);
+		self.tabs[at].root.remove(id);
+		self.relayout_left(at);
 		let tab = &mut self.tabs[at];
-		let previous = tab.root.cycle(id, -1);
-		tab.root.remove(id);
-		if limit > 0 && stage.w > 1.0 {
-			let left = tab.root.count();
-			if left > 1 && left < limit {
-				tab.root.relayout(stage, min);
-			}
-		}
 		if tab.focus == id {
 			tab.focus = previous.unwrap_or(id);
 			tab.zoomed = false;
@@ -2605,6 +2597,20 @@ impl Session {
 	fn room(&self) -> stencil_math::Size {
 		let zoom = f32::from(self.settings.ui_size()) / f32::from(DEFAULT_FONT);
 		ROOM * zoom
+	}
+
+	/// Evens out tab `at`'s blocks ([`Node::relayout`]) once one left its
+	/// split tree while others remain, as [`Settings::relayout_on_close`]
+	/// says: a block parked, moved out or floated goes as one closed does.
+	fn relayout_left(&mut self, at: usize) {
+		let limit = usize::from(self.settings.relayout_on_close);
+		let stage = self.stage_size;
+		let min = self.room();
+		let tab = &mut self.tabs[at];
+		let left = tab.root.count();
+		if limit > 0 && stage.w > 1.0 && left > 1 && left < limit {
+			tab.root.relayout(stage, min);
+		}
 	}
 
 	/// Where automatic placement puts a new pane in leaf `focus`'s tab,
@@ -3902,6 +3908,7 @@ impl Session {
 		if focus_leaves {
 			tab.focus = previous.unwrap_or(pane);
 		}
+		self.relayout_left(at);
 		carried
 	}
 

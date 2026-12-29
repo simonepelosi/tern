@@ -17,6 +17,17 @@ versions (`src/changelog.rs`).
 
 - **Shared sessions across windows**: desktop windows share all active sessions live, each new window starts a freshly named session, closing a window detaches it without ending sessions, and relaunching opens one window with every active session
 - Each tab remembers its own Files pane width
+- Relayout on close also evens out the blocks left behind when one is parked or moved to another tab, session or window
+
+#### Carly
+
+- Her voice follows your preferences in `USER.md`, talks about one task at a time, and passes on your yes or no instead of answering for you
+
+### Fixed
+
+#### omp & agent chats
+
+- Opening, expanding, scrolling and moving the pointer over a long Bash command, such as an inline script, no longer stutters
 
 ## 1.0.7
 

@@ -46,7 +46,8 @@
 //! before standing in at its remembered size, unless a box inside the item
 //! clips it at a block size its contents cannot change (a definite `height`,
 //! or a `max-height` it is held at): the item's extent never reads it, so
-//! what lies far past that clip skips from the start. A remount retains the
+//! what lies far past that clip skips from the start, or its host set another
+//! [`ItemMeasure`](crate::ItemMeasure). A remount retains the
 //! previous measurement, never replacing it with an estimate. Nested
 //! measurement state lives beyond its elements ([`crate::memo`]). Every
 //! in-flow child counts towards the item it precedes, so decorations between

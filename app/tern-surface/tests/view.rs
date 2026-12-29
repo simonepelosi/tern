@@ -2923,13 +2923,14 @@ fn shell_steps_select_execution_nodes_mark_hover_and_focus_without_details() {
 	assert_eq!(attr(&pane, name, "role").as_deref(), Some("button"));
 	assert_eq!(attr(&pane, name, "tabindex").as_deref(), Some("0"));
 	assert_eq!(attr(&pane, flags, "tabindex").as_deref(), Some("-1"), "one tab stop per step");
-	// Every segment of step `exec` has `class` (`Some(true)`), none has it
-	// (`Some(false)`), or some do.
+	// Every segment of step `exec` is in a run with `class` (`Some(true)`),
+	// none is (`Some(false)`), or some are.
 	let marked = |pane: &Pane, exec: &str, class: &str| {
 		let els = step(pane, exec);
 		let on = els
 			.iter()
-			.filter(|el| pane.app.ui.has_class(**el, class))
+			.filter_map(|el| pane.app.ui.parent(*el))
+			.filter(|run| pane.app.ui.has_class(*run, class))
 			.count();
 		(on == els.len() || on == 0).then_some(on > 0)
 	};
@@ -2973,6 +2974,287 @@ fn shell_steps_select_execution_nodes_mark_hover_and_focus_without_details() {
 	pane.sync();
 	assert_eq!(marked(&pane, "0:0:31", "sv-focus"), Some(true));
 	assert_eq!(marked(&pane, "0:0:32", "sv-focus"), Some(false));
+	assert_eq!(attr(&pane, name, "aria-current").as_deref(), Some("true"));
+}
+
+/// The presentation of a script of `lines` lines, each its own command, and
+/// the lines.
+fn long_shell(lines: usize) -> (Value, Vec<String>) {
+	let lines: Vec<String> = (0..lines).map(|i| format!("echo line {i}")).collect();
+	let rows: Vec<(u64, &str)> = lines.iter().map(|l| (0, l.as_str())).collect();
+	let mut presentation = shell_presentation(1);
+	presentation["preferences"]["split"] = json!(false);
+	presentation["original"] = json!([]);
+	presentation["rows"] = shell_rows(&rows);
+	for (i, row) in presentation["rows"]
+		.as_array_mut()
+		.expect("rows")
+		.iter_mut()
+		.enumerate()
+	{
+		row["node"] = json!(format!("n{i}"));
+	}
+	(presentation, lines)
+}
+
+/// A pane 600 px tall whose `main` is a shell command drawing `presentation`
+/// in step mode under a 6-line preview.
+fn long_shell_pane(presentation: &Value) -> Pane {
+	let mut pane = Pane::new();
+	pane.clip(600.0);
+	pane.main(&[json!({"id": "cmd", "k": "shell", "p": {
+		"presentation": presentation, "steps": true, "preview": {"lines": 6},
+	}})]);
+	pane.sync();
+	pane
+}
+
+/// Scrolls `pane`'s host to `y` and draws the frame.
+fn scroll_host(pane: &mut Pane, y: f32) {
+	let host = pane.host;
+	pane.app.ui.scroll_to(host, 0.0, y, ScrollBehavior::Instant);
+	pane.sync();
+}
+
+#[test]
+fn a_long_shell_command_expands_and_scrolls_at_the_cost_of_a_screen() {
+	// The boxes laid out by expanding, a small scroll and a jump to the end.
+	let costs = |lines: usize| {
+		let mut pane = long_shell_pane(&long_shell(lines).0);
+		let mut laid = Vec::new();
+		let _ = pane.app.ui.take_flush_times();
+		pane.click(with_class(&pane, "sf-shell-more")[0]);
+		pane.sync();
+		laid.push(pane.app.ui.take_flush_times().laid_out);
+		let root = pane.el("cmd").expect("shell");
+		assert!(!pane.app.ui.has_class(root, "clamped"), "expanded");
+		let line = pane
+			.app
+			.ui
+			.rect(with_class(&pane, "sf-shell-row")[0])
+			.raw()
+			.h;
+		let height = pane.app.ui.rect(root).raw().h;
+		#[expect(clippy::cast_precision_loss, reason = "a small line count")]
+		let whole = lines as f32 * line;
+		assert!(height >= whole, "the lines not laid out keep their place: {height} < {whole}");
+		for y in [40.0, pane.app.ui.max_scroll(pane.host)[1]] {
+			scroll_host(&mut pane, y);
+			laid.push(pane.app.ui.take_flush_times().laid_out);
+		}
+		laid
+	};
+	let (short, long) = (costs(400), costs(4000));
+	for (short, long) in short.iter().zip(&long) {
+		// A long list of groups costs a little; their lines nothing.
+		assert!(*long < short + 400, "grew with the script: {short} to {long}");
+	}
+}
+
+#[test]
+fn a_long_shell_command_copies_and_presses_lines_never_seen() {
+	let (presentation, lines) = long_shell(600);
+	let mut pane = long_shell_pane(&presentation);
+	pane.click(with_class(&pane, "sf-shell-more")[0]);
+	pane.sync();
+	let rows = with_class(&pane, "sf-shell-row");
+	let end = pane.app.ui.max_scroll(pane.host)[1];
+
+	// From the end of the last line up to the first.
+	scroll_host(&mut pane, end);
+	let rect = pane.app.ui.rect(rows[599]).raw();
+	pane.press(Vec2::new(rect.max().x - 1.0, rect.center().y), 1);
+	scroll_host(&mut pane, 0.0);
+	let first = pane.app.ui.rect(rows[0]).raw();
+	let start = Vec2::new(first.x, first.center().y);
+	pane.move_to(start);
+	pane.release(start);
+	let copied = stencil_ui::input::selection_text(&pane.app.ui);
+	assert_eq!(copied.trim_end(), lines.join("\n"));
+	pane.press(start, 1);
+	pane.release(start);
+
+	scroll_host(&mut pane, end);
+	pane.events();
+	pane.click(all(&pane, "[data-row='visual/r599'] .sv-step")[0]);
+	let events = pane.events();
+	assert!(
+		events
+			.iter()
+			.any(|e| e["act"] == "shell-viz" && e["value"] == "select:n599"),
+		"{events:?}"
+	);
+}
+
+/// What `el` looks like.
+fn pixels(pane: &mut Pane, el: NodeId) -> Vec<stencil_ui::color::Rgba8> {
+	let gpu = gfx::Gpu::new().expect("GPU");
+	let mut renderer = gfx::Renderer::new(&gpu);
+	let rect = pane.app.ui.rect(el).raw();
+	let size = pane.app.ui.viewport;
+	let (scene, fonts) = pane.app.ui.frame(&gpu, &mut renderer);
+	let (w, h) = (size.w as u32, size.h as u32);
+	let white = stencil_ui::color::Rgba::WHITE;
+	let image = renderer.render_to_image(&gpu, scene, fonts, w, h, 1.0, white);
+	let (left, right) = (rect.x.round() as u32, rect.max().x.round() as u32);
+	(rect.y.round() as u32..rect.max().y.round() as u32)
+		.flat_map(|y| (left..right).map(move |x| (x, y)))
+		.map(|(x, y)| image.pixel(x, y))
+		.collect()
+}
+
+/// A line in a long command, one text a step, reads and presses like the same
+/// line in a short one, whose tokens are elements.
+#[test]
+fn a_long_shell_commands_lines_look_and_press_as_a_short_ones() {
+	let pipe = json!([
+		{"text": "cat", "style": "cmd", "node": "c", "executionNode": "a"},
+		{"text": " ", "node": "a"},
+		{"text": "x.txt", "style": "path", "node": "p", "executionNode": "a"},
+		{"text": " "},
+		{"text": "|", "style": "op"},
+		{"text": " "},
+		{"text": "jq", "style": "cmd", "node": "j", "executionNode": "b"},
+		{"text": " ", "node": "b"},
+		{"text": "-r", "style": "flag", "node": "r", "executionNode": "b"},
+	]);
+	// The line's color runs and the steps pressing each of its words emits.
+	let line = |lines: usize| {
+		let (mut presentation, _) = long_shell(lines);
+		presentation["rows"][3]["segments"] = pipe.clone();
+		let mut pane = long_shell_pane(&presentation);
+		let row = all(&pane, "[data-row='visual/r3']")[0];
+		let elements = all(&pane, "[data-row='visual/r3'] *").len();
+		let shot = pixels(&mut pane, row);
+		pane.events();
+		let presses: Vec<_> = ["cat", "|", "jq"]
+			.map(|word| {
+				let at = pane
+					.app
+					.ui
+					.text_content(row)
+					.find(word)
+					.expect("a word of it");
+				let rect = pane.app.ui.rect(row).raw();
+				let cell = pane.cell.w;
+				#[expect(clippy::cast_precision_loss, reason = "a column")]
+				let x = rect.x + (at as f32 + 0.5) * cell;
+				pane.press(Vec2::new(x, rect.center().y), 1);
+				pane.release(Vec2::new(x, rect.center().y));
+				let event = pane.events().into_iter().find(|e| e["act"] == "shell-viz");
+				event.map(|e| e["value"].clone())
+			})
+			.to_vec();
+		(elements, shot, presses)
+	};
+	let (short, long) = (line(20), line(200));
+	assert!(long.0 < short.0, "{} elements in place of {}", long.0, short.0);
+	assert_eq!(long.2, short.2, "the same steps");
+	assert!(long.1 == short.1, "the same pixels");
+}
+
+#[test]
+fn a_long_shell_command_draws_a_lines_controls_when_it_comes_near() {
+	let (mut presentation, _) = long_shell(600);
+	presentation["rows"][500]["segments"] = json!([
+		{"text": "curl ", "style": "cmd", "node": "n500"},
+		{"text": "https://a.test", "style": "chip str", "node": "n500", "expanded": "https://a.test/x"},
+	]);
+	let mut pane = long_shell_pane(&presentation);
+	pane.click(with_class(&pane, "sf-shell-more")[0]);
+	pane.sync();
+	assert!(with_class(&pane, "sv-chip").is_empty(), "far from the view");
+	let row = all(&pane, "[data-row='visual/r500']")[0];
+	assert_eq!(pane.app.ui.text_content(row), "curl https://a.test");
+	let line = pane
+		.app
+		.ui
+		.rect(all(&pane, "[data-row='visual/r1']")[0])
+		.raw()
+		.h;
+	scroll_host(&mut pane, 500.0 * line - 200.0);
+	let chip = with_class(&pane, "sv-chip")[0];
+	pane.events();
+	pane.click(chip);
+	let events = pane.events();
+	assert!(events.iter().any(|e| e["value"] == "expand:n500"), "{events:?}");
+}
+
+#[test]
+fn a_long_running_shell_command_shows_its_playhead_among_drawn_rows() {
+	let (mut presentation, _) = long_shell(600);
+	presentation["running"] = json!(true);
+	// A script runs as one command: every line of it executes.
+	for row in &mut presentation["rows"].as_array_mut().expect("rows")[400..] {
+		row["active"] = json!(true);
+		row["state"] = json!("running");
+	}
+	let mut pane = long_shell_pane(&presentation);
+	let head = with_class(&pane, "sf-shell-playhead");
+	assert_eq!(head.len(), 1, "one playhead, on the first executing line");
+	let row = all(&pane, "[data-row='visual/r400']")[0];
+	assert!(pane.app.ui.inclusive_ancestors(head[0]).any(|el| el == row));
+	let clip = pane
+		.app
+		.ui
+		.rect(with_class(&pane, "sf-shell-panes")[0])
+		.raw();
+	let mut shown = Vec::new();
+	for row in with_class(&pane, "sf-shell-row") {
+		if clip.contains(pane.app.ui.rect(row).raw().center()) {
+			shown.push(pane.app.ui.text_content(row));
+		}
+	}
+	assert_eq!(shown.len(), 6, "the preview is full of lines: {shown:?}");
+	assert!(shown.iter().any(|l| l.contains("echo line 400")), "{shown:?}");
+}
+
+/// A script is one step of thousands of segments: crossing its tokens must
+/// not restyle them all.
+#[test]
+fn hovering_a_shell_step_restyles_lines_not_segments() {
+	// The elements restyled as the pointer goes onto a token, to the next one,
+	// to the next line, and off the code beside it.
+	let hover = |lines: usize, tokens: usize, focus: &[&str]| {
+		let mut presentation = shell_presentation(1);
+		presentation["original"] = json!([]);
+		presentation["rows"] = (0..lines)
+			.map(|line| {
+				let segments = vec![json!({"text": "ab ", "style": "arg", "node": "s"}); tokens];
+				json!({"id": format!("r{line}"), "depth": 0, "node": "s", "segments": segments})
+			})
+			.collect();
+		let mut pane = Pane::new();
+		pane.main(&[json!({"id": "cmd", "k": "shell", "p": {
+			"presentation": presentation, "steps": true, "focus": focus,
+		}})]);
+		pane.sync();
+		let rects: Vec<_> = with_class(&pane, "sf-shell-segment")
+			.into_iter()
+			.map(|el| pane.app.ui.rect(el).raw())
+			.collect();
+		assert_eq!(rects.len(), lines * tokens);
+		let end = rects[2 * tokens - 1];
+		let spots = [
+			(rects[0].center(), lines),
+			(rects[1].center(), lines),
+			(rects[tokens + 1].center(), lines),
+			(Vec2::new(end.max().x + 20.0, end.center().y), 0),
+		];
+		spots.map(|(at, washed)| {
+			let _ = pane.app.ui.take_flush_times();
+			pane.move_to(at);
+			pane.app.ui.update(pane.now);
+			assert_eq!(with_class(&pane, "sv-step-hover").len(), washed, "lines washed at {at:?}");
+			pane.app.ui.take_flush_times().restyled
+		})
+	};
+	for focus in [&[][..], &["s"]] {
+		let few = hover(3, 4, focus);
+		assert_eq!(few, hover(3, 20, focus), "grew with the tokens of a line, focus {focus:?}");
+		let [_, token, line, _] = hover(30, 4, focus);
+		assert_eq!((few[1], few[2]), (token, line), "a move inside the step grew with its lines");
+	}
 }
 
 #[test]

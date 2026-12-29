@@ -294,7 +294,7 @@ fn text_fields_get_spelling_error_and_custom_highlight_styles() {
 	assert!(chip_style.is(Property::Color, Keyword::CurrentColor), "unset: the text's own color");
 	assert_eq!(rgba(chip_style.color(Property::BackgroundColor))[1], 5);
 	assert!(doc.node(plain).style.pseudo.highlights.is_empty());
-	assert!(doc.node(div).style.pseudo.highlights.is_empty(), "only text fields paint highlights");
+	assert_eq!(doc.node(div).style.pseudo.highlights.len(), 1, "for the text within it");
 
 	doc.add_class(plain, "red");
 	restyle(&mut doc);

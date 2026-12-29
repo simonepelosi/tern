@@ -3,7 +3,7 @@
 use std::{marker::PhantomData, rc::Rc};
 
 use stencil_ui::{
-	Document, EventKind, FieldHighlight, Handle, NodeId, RetainedComponent, Sheet, Tag, gfx::Rect,
+	Document, EventKind, Handle, NodeId, RetainedComponent, Sheet, Tag, TextHighlight, gfx::Rect,
 };
 
 use super::field::{Atoms, DraftKey, FIELD_SHEET};
@@ -47,7 +47,7 @@ pub enum KeyHandled {
 }
 
 /// Callback invoked for token highlights.
-type HighlightCallback = Rc<dyn Fn(&str) -> Vec<FieldHighlight>>;
+type HighlightCallback = Rc<dyn Fn(&str) -> Vec<TextHighlight>>;
 
 struct AreaState {
 	highlight: Option<HighlightCallback>,
@@ -146,7 +146,7 @@ impl<A: 'static> TextArea<A> {
 
 	/// Supplies named highlight ranges without making them atomic.
 	#[must_use]
-	pub fn highlight(mut self, f: impl Fn(&str) -> Vec<FieldHighlight> + 'static) -> Self {
+	pub fn highlight(mut self, f: impl Fn(&str) -> Vec<TextHighlight> + 'static) -> Self {
 		self.highlight = Some(Rc::new(f));
 		self
 	}

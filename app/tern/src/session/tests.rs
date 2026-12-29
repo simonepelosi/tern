@@ -918,6 +918,45 @@ fn moving_a_tabs_only_pane_into_another_tab_closes_the_empty_tab() {
 	assert_eq!(s.panes.len(), 3);
 	assert!(!s.move_pane(first, first, Place::Swap));
 }
+#[test]
+fn a_block_parked_moved_out_or_floated_relayouts_the_blocks_left_as_one_closed() {
+	let rect = |x, y, w, h| layout::Rect { x, y, w, h };
+	// A tab of 1|(2/3): the pane that leaves is the left one, p1.
+	let fresh = || {
+		let mut s = session();
+		s.stage_size = stencil_math::Size::new(2560.0, 1440.0);
+		s.settings.relayout_on_close = 4;
+		let p1 = s.focus_id().expect("a pane");
+		let p2 = s.new_browser("", file::Where::Beside);
+		let p3 = s.new_browser("", file::Where::Beside);
+		(s, [p1, p2, p3])
+	};
+	let side_by_side = |s: &Session, p2: u64, p3: u64| {
+		s.tabs[0].root.layout(layout::FULL).0 == [(p2, rect(0.0, 0.0, 0.5, 1.0)), (p3, rect(0.5, 0.0, 0.5, 1.0))]
+	};
+
+	let (mut s, [p1, p2, p3]) = fresh();
+	assert!(s.park_pane(p1));
+	assert!(side_by_side(&s, p2, p3), "parked");
+
+	let (mut s, [p1, p2, p3]) = fresh();
+	assert!(s.move_pane_to_new_tab(p1));
+	assert_eq!(s.tabs.len(), 2);
+	assert!(side_by_side(&s, p2, p3), "moved to a new tab");
+
+	let (mut s, [p1, p2, p3]) = fresh();
+	assert!(s.float(p1, None, None));
+	assert!(side_by_side(&s, p2, p3), "floated");
+
+	// Off (0): the two left stay stacked.
+	let (mut s, [p1, p2, p3]) = fresh();
+	s.settings.relayout_on_close = 0;
+	assert!(s.park_pane(p1));
+	assert_eq!(
+		s.tabs[0].root.layout(layout::FULL).0,
+		[(p2, rect(0.0, 0.0, 1.0, 0.5)), (p3, rect(0.0, 0.5, 1.0, 0.5))]
+	);
+}
 
 #[test]
 fn closing_a_pane_relayouts_only_while_fewer_than_relayout_on_close_remain() {

@@ -267,3 +267,7 @@ the start of every conversation and writes as she learns), her voice and
 how often she goes through her heartbeat checklist.
 Leave the model blank on a phone or in the browser to use the host’s Carly
 model. If the host has no model selected, Carly uses `@smol`.
+
+Her voice also follows your preferences in `USER.md`, in her memory folder: how
+to address you, which language to speak, how much detail to give. It reads the
+first 4,000 characters each time you turn it on.

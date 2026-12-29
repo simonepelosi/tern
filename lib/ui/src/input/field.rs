@@ -29,21 +29,11 @@ use stencil_textbuf::segment;
 
 use super::{Drag, EditCommand, EventKind, FieldState, Preedit, Unit, dispatch::queue, spelling};
 use crate::{
-	Document, NodeId, Tag,
-	css::{HighlightName, Keyword, Property},
+	Document, NodeId, Tag, TextHighlight,
+	css::{Keyword, Property},
 	gfx, paint,
 	text::Paragraph,
 };
-
-/// A range of a text field's value painted in a custom highlight
-/// ([`FieldBehavior::highlights`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FieldHighlight {
-	/// Its bytes of the value.
-	pub range:     Range<usize>,
-	/// The custom highlight it paints in (the field's `::highlight(name)`).
-	pub highlight: HighlightName,
-}
 
 /// How one text field edits beyond plain text
 /// ([`Document::set_field_behavior`]).
@@ -76,7 +66,7 @@ pub trait FieldBehavior: Any + Send + Sync {
 	}
 
 	/// Ranges of the value painted in custom highlights, in value order.
-	fn highlights(&self) -> &[FieldHighlight] {
+	fn highlights(&self) -> &[TextHighlight] {
 		&[]
 	}
 
@@ -1420,7 +1410,7 @@ impl Document {
 
 	/// The custom-highlighted ranges of text field `node`'s value
 	/// ([`FieldBehavior::highlights`]), in value order.
-	pub(crate) fn field_highlights(&self, node: NodeId) -> &[FieldHighlight] {
+	pub(crate) fn field_highlights(&self, node: NodeId) -> &[TextHighlight] {
 		self
 			.node(node)
 			.input

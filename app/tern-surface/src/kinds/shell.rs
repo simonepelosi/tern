@@ -15,12 +15,15 @@
 //! `steps` turns the command into a stream selector: every segment with an
 //! execution node (`executionNode`, else its `node`, else its row's) is a
 //! button (`.sv-step[role=button][data-exec]`) emitting `select:<node>` of
-//! that node, and hovering one marks all of its step's segments
-//! (`.sv-step-hover`). A chip with an `expanded` form still only emits
-//! `expand:<node>`. There is no details panel and no gutter inspect button:
-//! tips, effects and notes are tooltips. `focus` lists the execution nodes of
-//! the step whose output the host shows; their segments draw `.sv-focus`
-//! (`aria-current`), re-marked on every props pass.
+//! that node, and hovering one marks its whole step. A chip with an `expanded`
+//! form still only emits `expand:<node>`. There is no details panel and no
+//! gutter inspect button: tips, effects and notes are tooltips. `focus` lists
+//! the execution nodes of the step whose output the host shows, re-marked on
+//! every props pass. A line's consecutive segments of one step sit in a run
+//! (`span.sf-shell-step`), which wears the marks: `.sv-step-hover`, and
+//! `.sv-focus` with `aria-current` on its segments. A step can be a script of
+//! thousands of segments, so a mark costs an element per line, not per
+//! segment.
 //!
 //! `preview: {lines}` clamps the command to that many drawn lines under an
 //! Expand button (which opens a folded parent disclosure, else expands in
@@ -30,6 +33,13 @@
 //! the first failure once it ends, else the top. Scrolled down, it pins the
 //! scope heads enclosing its first line above itself, a third of its lines
 //! at most, so deep nesting never crowds out the commands.
+//!
+//! In step mode, a line of a command longer than [`LONG`] rows that is code
+//! and nothing else is one text painted in its tokens' colors
+//! ([`draw_code`]), so scrolling a script of thousands of tokens builds,
+//! styles and lays out next to nothing. A row with parts of its own (a chip,
+//! a note, an effect) is its text alone until it comes near the view, when
+//! [`fit`] draws them in the same frame.
 //!
 //! DOM: `div.sf-shell[data-view] > [div.sf-shell-main > [div.sf-shell-toolbar >
 //! button.sf-shell-view-toggle, div.sf-shell-pins > div.sf-shell-row*,
@@ -44,15 +54,19 @@
 use std::{cell::RefCell, fmt::Write as _, rc::Rc};
 
 use serde_json::{Value, json};
-use stencil_hash::{HashMap, HashSet};
+use stencil_hash::HashMap;
 use stencil_i18n::tr;
 use stencil_term::Node;
 use stencil_textbuf::segment;
-use stencil_ui::{Document, EventKind, Key, NodeId, Tag, VarValue, css::Length};
+use stencil_ui::{
+	Document, EventKind, ItemMeasure, Key, NodeId, Tag, TextHighlight, VarValue,
+	css::{HighlightName, Length, Property},
+};
 use tern_icons::Icon;
 
 use super::{chips, layout};
 use crate::{
+	flow::remembered_height,
 	props::Props,
 	text,
 	view::{self, Cx, FitWhen, Mounted, Pass, State, place},
@@ -78,6 +92,26 @@ const PANES: [&str; 2] = ["original", "visual"];
 
 /// Lines a clamped window keeps in sight around its cursor's row.
 const CONTEXT: f32 = 2.0;
+
+/// The most rows a command draws whether or not they are near the view.
+const LONG: usize = 32;
+
+/// The rows of a long command one box holds (`div.sf-shell-group`), laid out
+/// together as they come near the view: few enough to cost a frame little,
+/// enough that scrolling touches a short list of boxes.
+const GROUP: usize = 16;
+
+/// The roles a row can have, each its class.
+const ROLES: [&str; 7] = ["stmt", "head", "mid", "tail", "raw", "context", "document"];
+
+/// The states a row can be in, with their classes.
+const STATES: [(&str, &str); 5] = [
+	("pending", "st-pending"),
+	("running", "st-running"),
+	("ok", "st-ok"),
+	("fail", "st-fail"),
+	("skipped", "st-skipped"),
+];
 
 /// What a clamped command keeps in sight ([`fit`]), from its props.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -161,6 +195,7 @@ impl Reference {
 	}
 }
 
+/// An element [`link`] tied to a reference.
 struct Link {
 	el:         NodeId,
 	reference:  Reference,
@@ -174,8 +209,9 @@ struct Link {
 	linked:     bool,
 }
 
-/// A drawn step segment and the step marks last applied to it.
-struct StepSpan {
+/// A line's run of segments of one step (`.sf-shell-step`) and the step marks
+/// last applied to it.
+struct StepRun {
 	el:    NodeId,
 	exec:  String,
 	focus: bool,
@@ -184,13 +220,14 @@ struct StepSpan {
 
 #[derive(Default)]
 struct Local {
-	/// Each linked element's link.
+	/// Each linked element's link, while the other pane or a press can use it
+	/// ([`link`]).
 	links:         HashMap<NodeId, Link>,
-	/// The elements whose [`link`] handlers are bound.
-	bound:         HashSet<NodeId>,
 	selected:      Option<Reference>,
-	hover:         Option<Reference>,
-	hovered:       Vec<(NodeId, Reference, bool)>,
+	/// The deepest link under the pointer, in split panes.
+	hover:         Option<NodeId>,
+	/// Both panes are drawn, so hovering one side marks the other.
+	split:         bool,
 	raw:           bool,
 	details:       Option<NodeId>,
 	length:        u64,
@@ -198,9 +235,8 @@ struct Local {
 	active_trails: Vec<NodeId>,
 	/// Step mode (`steps` prop): a segment selects the command running it.
 	steps:         bool,
-	/// Every drawn segment that has an execution node, with that node and
-	/// the step marks it carries: what step hover and `focus` mark.
-	step_spans:    Vec<StepSpan>,
+	/// Every drawn step run: what step hover and `focus` mark.
+	step_runs:     Vec<StepRun>,
 	/// The execution nodes of the step whose output the host shows (`focus`).
 	focus:         Vec<String>,
 	/// The execution node of the step under the pointer.
@@ -236,8 +272,8 @@ struct Inspector {
 
 /// The fixed parts of a row. A snapshot can change execution state, notes or
 /// metadata without changing its selectable source spans.
-struct DrawnRow {
-	el:      NodeId,
+#[derive(Clone, Copy)]
+struct Parts {
 	gutter:  NodeId,
 	marker:  Option<NodeId>,
 	effects: NodeId,
@@ -245,11 +281,83 @@ struct DrawnRow {
 	text:    NodeId,
 	notes:   NodeId,
 	meta:    NodeId,
-	value:   Value,
-	seen:    bool,
+}
+
+/// How a row is drawn.
+enum Body {
+	/// Not yet: its text stands in for it ([`stand_in`]).
+	Far,
+	/// As one painted line ([`draw_code`]).
+	Code(Code),
+	Parts(Parts),
+}
+
+/// A line that is code and nothing else ([`code_line`]).
+#[derive(PartialEq)]
+struct Code {
+	text:   String,
+	depth:  u64,
+	role:   Option<&'static str>,
+	state:  Option<&'static str>,
+	active: bool,
+	spans:  Vec<CodeSpan>,
+}
+
+/// Consecutive tokens of a [`Code`] line that one segment draws: the same
+/// step in the same state, blanks going with their neighbors.
+#[derive(PartialEq)]
+struct CodeSpan {
+	/// Where it ends, in bytes of the line.
+	end:    usize,
+	exec:   Option<String>,
+	/// The first presented segment not blank, whose state it has.
+	from:   usize,
+	blank:  bool,
+	run:    CodeRun,
+	/// Its tokens' colors, in bytes of its own text.
+	colors: Vec<TextHighlight>,
+}
+
+/// How the tokens of a [`CodeSpan`] stand in their command's run.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct CodeRun {
+	active:   bool,
+	skipped:  bool,
+	/// [`executed`].
+	executed: Option<(u64, f64)>,
+}
+
+/// What a pass may leave out of a row.
+#[derive(Clone, Copy)]
+struct Light {
+	/// The columns of a line, for its height until laid out.
+	cols: usize,
+	/// Whether a line of code draws as one ([`draw_code`]).
+	code: bool,
+}
+
+/// A row of a pane, or a pinned copy of one.
+struct DrawnRow {
+	el:     NodeId,
+	body:   Body,
+	/// What its parts were drawn from.
+	value:  Value,
+	depth:  u64,
+	/// The lines it takes, estimated until its group is laid out.
+	lines:  usize,
+	seen:   bool,
 	/// An explicit replay seek needs to sample trail anchors again.
-	rebase:  bool,
-	cell:    f32,
+	rebase: bool,
+	cell:   f32,
+}
+
+/// A row standing in for its parts until it comes near ([`draw_near`]).
+struct Far {
+	el:    NodeId,
+	/// Its pane, in [`PANES`] order.
+	pane:  usize,
+	/// Its place in the pane's presented rows.
+	index: usize,
 }
 
 #[derive(Default)]
@@ -262,11 +370,16 @@ struct Shell {
 	/// Inspector replay buttons and their action values.
 	buttons:     Vec<(NodeId, String)>,
 	rows:        HashMap<String, DrawnRow>,
+	/// The rows standing in (last props pass, less those drawn since).
+	far:         Vec<Far>,
 	row_key:     String,
 	panes:       [Option<NodeId>; 2],
 	titles:      [Option<NodeId>; 2],
-	/// Reused scratch for the DOM order, including the optional pane title.
+	/// Each pane's title, if any, and rows, in DOM order.
 	order:       [Vec<NodeId>; 2],
+	/// The boxes holding each pane's rows, [`GROUP`] to one, in a long
+	/// command; else the pane holds them itself.
+	groups:      [Vec<NodeId>; 2],
 	seen:        bool,
 	playhead:    Option<NodeId>,
 	trails:      Trails,
@@ -315,7 +428,7 @@ impl Shell {
 			.and_then(|key| self.rows.get(key))
 			.map(|row| row.el)
 			.or_else(|| {
-				ui.children(self.panes[1]?)
+				self.order[1]
 					.iter()
 					.copied()
 					.find(|&el| ui.has_class(el, "sf-shell-row"))
@@ -351,26 +464,39 @@ fn action(st: &mut State, id: &str, value: &str) {
 	st.dirty = true;
 }
 
-fn crosslink(ui: &mut Document, local: &mut Local) {
+/// The deepest element at or above the pointer that `of` accepts. The hover
+/// moves before its events fire, so [`follow`] sees where the pointer went.
+fn under_pointer(ui: &Document, of: impl Fn(NodeId) -> bool) -> Option<NodeId> {
+	let hovered = ui.hovered_within(ui.root())?;
+	ui.inclusive_ancestors(hovered).find(|&el| of(el))
+}
+
+/// Marks the inspect buttons of the selected reference (`selected`).
+fn mark_selected(ui: &mut Document, local: &mut Local) {
 	for link in local.links.values_mut() {
-		let selected = ui.has_class(link.el, "sf-shell-node-select")
-			&& local
-				.selected
-				.as_ref()
-				.is_some_and(|r| r.matches(&link.reference));
+		let selected = local
+			.selected
+			.as_ref()
+			.is_some_and(|r| r.matches(&link.reference))
+			&& ui.has_class(link.el, "sf-shell-node-select");
 		if selected != link.selected {
 			link.selected = selected;
 			ui.toggle_class(link.el, "selected", selected);
 		}
-		let opposite = local
-			.hovered
-			.last()
-			.is_some_and(|(_, _, original)| *original != link.original);
-		let linked = opposite
-			&& local
-				.hover
-				.as_ref()
-				.is_some_and(|r| r.matches(&link.reference));
+	}
+}
+
+/// Marks what shares the hovered link's reference in the other pane
+/// (`linked`).
+fn mark_linked(ui: &mut Document, local: &mut Local) {
+	let hovered = local
+		.hover
+		.and_then(|el| local.links.get(&el))
+		.map(|link| (link.reference.clone(), link.original));
+	for link in local.links.values_mut() {
+		let linked = hovered.as_ref().is_some_and(|(reference, original)| {
+			*original != link.original && reference.matches(&link.reference)
+		});
 		if linked != link.linked {
 			link.linked = linked;
 			ui.toggle_class(link.el, "linked", linked);
@@ -381,13 +507,28 @@ fn crosslink(ui: &mut Document, local: &mut Local) {
 /// Drop bindings to replaced parts before applying selection and split hover.
 fn refresh_links(ui: &mut Document, local: &mut Local) {
 	local.links.retain(|_, link| ui.contains(link.el));
-	local.bound.retain(|&el| ui.contains(el));
-	local.hovered.retain(|(el, ..)| ui.contains(*el));
-	local.hover = local
-		.hovered
-		.last()
-		.map(|(_, reference, _)| reference.clone());
-	crosslink(ui, local);
+	mark_selected(ui, local);
+	if local.split {
+		local.hover = under_pointer(ui, |el| local.links.contains_key(&el));
+		mark_linked(ui, local);
+	}
+}
+
+/// Follows the pointer: washes the step under it, and in split panes marks
+/// what shares its link's reference on the other side.
+fn follow(ui: &mut Document, local: &mut Local) {
+	let step = step_under(ui, local);
+	if local.step_hover != step {
+		local.step_hover = step;
+		apply_steps(ui, local);
+	}
+	if local.split {
+		let hover = under_pointer(ui, |el| local.links.contains_key(&el));
+		if local.hover != hover {
+			local.hover = hover;
+			mark_linked(ui, local);
+		}
+	}
 }
 
 fn select(
@@ -401,7 +542,7 @@ fn select(
 ) {
 	let mut l = local.borrow_mut();
 	l.selected = Some(reference.clone());
-	crosslink(ui, &mut l);
+	mark_selected(ui, &mut l);
 	if let Some(details) = l.details {
 		ui.set_text(details, detail);
 		ui.toggle_class(details, "open", !detail.is_empty());
@@ -417,17 +558,16 @@ fn select(
 }
 
 /// Links `element` to `reference`: hovering it crosslinks what shares the
-/// reference, and with an `activation` (whether it expands) a click or ⏎
-/// selects it and opens `detail`. An element keeps one link: linked again
-/// (kept across draws), it takes the new reference and detail, its
-/// handlers bound once and reading what its link holds when they run.
+/// reference in the other pane, and with an `activation` (whether it
+/// expands) a click or ⏎ selects it and opens `detail` ([`press`]). An
+/// element keeps one link: linked again (kept across draws), it takes the
+/// new reference and detail.
 fn link(
 	cx: &mut Cx<'_>,
 	element: NodeId,
 	original: bool,
 	reference: Reference,
 	local: &Rc<RefCell<Local>>,
-	id: &str,
 	detail: String,
 	activation: Option<bool>,
 ) {
@@ -436,17 +576,6 @@ fn link(
 	if reference.node.is_none() && reference.range.is_none() && detail.is_empty() {
 		return;
 	}
-	l.links.insert(element, Link {
-		el: element,
-		reference: reference.clone(),
-		original,
-		detail: detail.clone(),
-		activation,
-		selected: old.as_ref().is_some_and(|link| link.selected),
-		linked: old.as_ref().is_some_and(|link| link.linked),
-	});
-	let fresh = l.bound.insert(element);
-	drop(l);
 	if activation.is_some() {
 		cx.ui.set_attr(element, "tabindex", "0");
 		cx.ui.set_attr(element, "role", "button");
@@ -457,70 +586,62 @@ fn link(
 	if let Some(node) = &reference.node {
 		cx.ui.set_attr(element, "data-node", node.clone());
 	}
-	if let Some((lo, hi)) = reference.range {
-		cx.ui.set_attr(element, "data-range", format!("{lo}:{hi}"));
-	}
 	if activation.is_some() && !detail.is_empty() {
-		cx.ui.set_attr(element, "title", detail);
+		cx.ui.set_attr(element, "title", detail.clone());
 	} else {
 		cx.ui.remove_attr(element, "title");
 	}
-	if !fresh {
-		return;
+	// Alone in its pane and with nothing to press, no one looks it up.
+	if activation.is_some() || l.split {
+		l.links.insert(element, Link {
+			el: element,
+			reference,
+			original,
+			detail,
+			activation,
+			selected: old.as_ref().is_some_and(|link| link.selected),
+			linked: old.as_ref().is_some_and(|link| link.linked),
+		});
 	}
-	let l = Rc::clone(local);
-	cx.on(element, EventKind::PointerEnter, move |_: &mut State, ui, _| {
-		let mut l = l.borrow_mut();
-		let Some((reference, original)) = l
-			.links
-			.get(&element)
-			.map(|link| (link.reference.clone(), link.original))
-		else {
-			return;
-		};
-		l.hovered.retain(|(el, ..)| *el != element);
-		l.hovered.push((element, reference.clone(), original));
-		l.hover = Some(reference);
-		crosslink(ui, &mut l);
-	});
-	let l = Rc::clone(local);
-	cx.on(element, EventKind::PointerLeave, move |_: &mut State, ui, _| {
-		let mut l = l.borrow_mut();
-		l.hovered.retain(|(el, ..)| *el != element);
-		l.hover = l.hovered.last().map(|(_, reference, _)| reference.clone());
-		crosslink(ui, &mut l);
-	});
-	let (l, key) = (Rc::clone(local), id.to_owned());
-	cx.on(element, EventKind::Click, move |st: &mut State, ui, ev| {
-		let Some((reference, detail, expand)) = activated(&l, element) else {
-			return;
-		};
-		if crate::view::click_selected(ui) {
-			return;
-		}
-		ev.stop();
-		select(st, ui, &l, reference, &detail, &key, expand);
-	});
-	let (l, key) = (Rc::clone(local), id.to_owned());
-	cx.on(element, EventKind::KeyDown, move |st: &mut State, ui, ev| {
-		if !matches!(ev.key, Some(Key::Enter | Key::Space)) {
-			return;
-		}
-		let Some((reference, detail, expand)) = activated(&l, element) else {
-			return;
-		};
-		ev.prevent();
-		ev.stop();
-		select(st, ui, &l, reference, &detail, &key, expand);
-	});
 }
 
-/// What activating `element` selects (its link's reference and detail, and
-/// whether it expands), while its link activates.
-fn activated(local: &Rc<RefCell<Local>>, element: NodeId) -> Option<(Reference, String, bool)> {
-	let l = local.borrow();
-	let link = l.links.get(&element)?;
-	Some((link.reference.clone(), link.detail.clone(), link.activation?))
+/// What a click or ⏎ somewhere in the command presses ([`pressed`]).
+enum Press {
+	/// A step segment, by the `shell-viz` action value it emits.
+	Step(String),
+	/// A link that activates: its reference and detail, and whether it
+	/// expands.
+	Link(Reference, String, bool),
+}
+
+/// What `target` presses: the nearest step segment or activating link at or
+/// above it, inside the shell's `root`.
+fn pressed(ui: &Document, local: &Local, root: NodeId, target: NodeId) -> Option<Press> {
+	let attr = |el, name: &str| Some(ui.attr(el, name)?.text()?.to_string());
+	ui.inclusive_ancestors(target)
+		.take_while(|&el| el != root)
+		.find_map(|el| {
+			if ui.has_class(el, "sv-step") {
+				let exec = attr(el, "data-exec")?;
+				Some(Press::Step(StepHit::Select(&exec).value()))
+			} else if ui.has_class(el, "sv-expands") {
+				let node = attr(el, "data-node")?;
+				Some(Press::Step(StepHit::Expand(&node).value()))
+			} else {
+				let link = local.links.get(&el)?;
+				Some(Press::Link(link.reference.clone(), link.detail.clone(), link.activation?))
+			}
+		})
+}
+
+/// Runs a [`Press`] in shell node `id`.
+fn press(st: &mut State, ui: &mut Document, local: &Rc<RefCell<Local>>, id: &str, press: Press) {
+	match press {
+		Press::Step(value) => action(st, id, &value),
+		Press::Link(reference, detail, expand) => {
+			select(st, ui, local, reference, &detail, id, expand);
+		},
+	}
 }
 
 /// What activating a segment does in step mode ([`step_hit`]).
@@ -560,52 +681,47 @@ fn focused(exec: &str, focus: &[String]) -> bool {
 	focus.iter().any(|node| node == exec)
 }
 
-/// Marks every drawn step segment focused (`sv-focus`, `aria-current`) or
-/// hovered (`sv-step-hover`), dropping replaced spans first. Runs on each
-/// props pass, so a new `focus` lands even when no row changed, and touches
-/// only the spans whose mark changes.
+/// Marks every drawn step run focused (`sv-focus`, its segments
+/// `aria-current`) or hovered (`sv-step-hover`), dropping replaced runs
+/// first. Runs on each props pass, so a new `focus` lands even when no row
+/// changed, and touches only the runs whose mark changes.
 fn apply_steps(ui: &mut Document, local: &mut Local) {
-	local.step_spans.retain(|span| ui.contains(span.el));
-	let steps = local.steps;
-	for span in &mut local.step_spans {
-		let focus = steps && focused(&span.exec, &local.focus);
-		if span.focus != focus {
-			span.focus = focus;
-			ui.toggle_class(span.el, "sv-focus", focus);
-			if focus {
-				ui.set_attr(span.el, "aria-current", "true");
-			} else {
-				ui.remove_attr(span.el, "aria-current");
+	local.step_runs.retain(|run| ui.contains(run.el));
+	for run in &mut local.step_runs {
+		let focus = focused(&run.exec, &local.focus);
+		if run.focus != focus {
+			run.focus = focus;
+			ui.toggle_class(run.el, "sv-focus", focus);
+			for segment in ui.children(run.el).to_vec() {
+				if focus {
+					ui.set_attr(segment, "aria-current", "true");
+				} else {
+					ui.remove_attr(segment, "aria-current");
+				}
 			}
 		}
-		let hover = steps && local.step_hover.as_deref() == Some(span.exec.as_str());
-		if span.hover != hover {
-			span.hover = hover;
-			ui.toggle_class(span.el, "sv-step-hover", hover);
+		let hover = local.step_hover.as_deref() == Some(run.exec.as_str());
+		if run.hover != hover {
+			run.hover = hover;
+			ui.toggle_class(run.el, "sv-step-hover", hover);
 		}
 	}
 }
 
-/// Binds segment `span` in step mode: it joins its step's hover and focus
-/// marks (`exec`), and `hit` makes it a button emitting [`StepHit::value`].
-/// Only `lead`, the first segment of its step on the row, is a tab stop.
-fn step(
-	cx: &mut Cx<'_>,
-	span: NodeId,
-	exec: Option<&str>,
-	hit: Option<StepHit<'_>>,
-	lead: bool,
-	local: &Rc<RefCell<Local>>,
-	id: &str,
-) {
+/// The execution node of the step segment under the pointer.
+fn step_under(ui: &Document, local: &Local) -> Option<String> {
+	let segment = under_pointer(ui, |el| ui.has_class(el, "sv-step"))?;
+	let parent = ui.parent(segment)?;
+	let run = local.step_runs.iter().find(|run| run.el == parent)?;
+	Some(run.exec.clone())
+}
+
+/// Marks segment `span` in step mode: `exec` is its execution node, and `hit`
+/// makes it a button emitting [`StepHit::value`] ([`pressed`]). Only `lead`,
+/// the first segment of its step on the row, is a tab stop.
+fn step(cx: &mut Cx<'_>, span: NodeId, exec: Option<&str>, hit: Option<StepHit<'_>>, lead: bool) {
 	if let Some(exec) = exec {
 		cx.ui.set_attr(span, "data-exec", exec.to_owned());
-		local.borrow_mut().step_spans.push(StepSpan {
-			el:    span,
-			exec:  exec.to_owned(),
-			focus: false,
-			hover: false,
-		});
 	}
 	let Some(hit) = hit else {
 		return;
@@ -614,38 +730,9 @@ fn step(
 	cx.ui.set_attr(span, "role", "button");
 	cx.ui
 		.set_attr(span, "tabindex", if tab { "0" } else { "-1" });
-	if let StepHit::Select(exec) = hit {
-		cx.ui.add_class(span, "sv-step");
-		let (l, node) = (Rc::clone(local), exec.to_owned());
-		cx.on(span, EventKind::PointerEnter, move |_: &mut State, ui, _| {
-			let mut l = l.borrow_mut();
-			l.step_hover = Some(node.clone());
-			apply_steps(ui, &mut l);
-		});
-		let (l, node) = (Rc::clone(local), exec.to_owned());
-		cx.on(span, EventKind::PointerLeave, move |_: &mut State, ui, _| {
-			let mut l = l.borrow_mut();
-			if l.step_hover.as_deref() == Some(node.as_str()) {
-				l.step_hover = None;
-				apply_steps(ui, &mut l);
-			}
-		});
-	}
-	let (key, value) = (id.to_owned(), hit.value());
-	cx.on(span, EventKind::Click, move |st: &mut State, ui, ev| {
-		if crate::view::click_selected(ui) {
-			return;
-		}
-		ev.stop();
-		action(st, &key, &value);
-	});
-	let (key, value) = (id.to_owned(), hit.value());
-	cx.on(span, EventKind::KeyDown, move |st: &mut State, _, ev| {
-		if matches!(ev.key, Some(Key::Enter | Key::Space)) {
-			ev.prevent();
-			ev.stop();
-			action(st, &key, &value);
-		}
+	cx.ui.add_class(span, match hit {
+		StepHit::Select(_) => "sv-step",
+		StepHit::Expand(_) => "sv-expands",
 	});
 }
 
@@ -739,6 +826,34 @@ fn mount(cx: &mut Cx<'_>, root: NodeId, shell: &mut Shell, id: &str) {
 	let details = el(cx.ui, root, Tag::Div, "sf-shell-details");
 	cx.ui.set_attr(details, "aria-live", "polite");
 	shell.local.borrow_mut().details = Some(details);
+	// The segments' own events, taken here once for all: a script has
+	// thousands of them.
+	for kind in [EventKind::PointerEnter, EventKind::PointerLeave] {
+		let local = Rc::clone(&shell.local);
+		cx.on_capture(root, kind, move |_: &mut State, ui, _| follow(ui, &mut local.borrow_mut()));
+	}
+	let (local, key) = (Rc::clone(&shell.local), id.to_owned());
+	cx.on(root, EventKind::Click, move |st: &mut State, ui, ev| {
+		let hit = pressed(ui, &local.borrow(), root, ev.target);
+		if let Some(hit) = hit
+			&& !crate::view::click_selected(ui)
+		{
+			ev.stop();
+			press(st, ui, &local, &key, hit);
+		}
+	});
+	let (local, key) = (Rc::clone(&shell.local), id.to_owned());
+	cx.on(root, EventKind::KeyDown, move |st: &mut State, ui, ev| {
+		if !matches!(ev.key, Some(Key::Enter | Key::Space)) {
+			return;
+		}
+		let hit = pressed(ui, &local.borrow(), root, ev.target);
+		if let Some(hit) = hit {
+			ev.prevent();
+			ev.stop();
+			press(st, ui, &local, &key, hit);
+		}
+	});
 }
 
 /// Hooks the preview button of shell node `id`: inside a folded disclosure
@@ -860,7 +975,8 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	s.clamped = shut.is_some();
 	let split = cx.ui.has_class(body, "split");
 	let next = shut.map_or_default(|budget| {
-		let rows = panes.map(|pane| pane.map_or_default(|pane| placed(cx.ui, pane, &s.rows)));
+		let rows = [0, 1]
+			.map(|i| panes[i].map_or_default(|pane| placed(cx.ui, pane, line, &s.order[i], &s.rows)));
 		let cap = if split { 0 } else { s.preview.unwrap_or(0) / 3 };
 		window(&rows, &s.window, s.follow, budget, line, cap)
 	});
@@ -880,20 +996,81 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 		cx.ui
 			.toggle_class(el, "sv-pinned", !s.window.pins.is_empty());
 		if repin {
-			let presented = Props(node.props())
-				.obj("presentation")
-				.map_or(&[][..], |p| p.arr("rows"));
-			draw_pins(cx, s, node.id(), presented);
-			refresh_links(cx.ui, &mut s.local.borrow_mut());
+			draw_pins(cx, s, visual_rows(node));
 		}
-		let lead = s.lead(cx.ui, split);
-		reserve_tools(cx.ui, s, lead);
+		draw_lead(cx, s, visual_rows(node), split);
+		let mut local = s.local.borrow_mut();
+		refresh_links(cx.ui, &mut local);
+		apply_steps(cx.ui, &mut local);
 	}
 	let note = budget.map(|_| shut.is_none());
 	if note != s.note {
 		s.note = note;
 		more_note(cx.ui, more, note);
 	}
+	draw_near(cx, node, s, split);
+	// What this fit moved can bring more of them near once it is laid out.
+	if !s.far.is_empty() && cx.ui.needs_flush() {
+		cx.st.refit.push(node.id().to_owned());
+	}
+}
+
+/// Draws the parts of the rows that came near the view since the last fit.
+fn draw_near(cx: &mut Cx<'_>, node: &Node, s: &mut Shell, split: bool) {
+	let near: Vec<Far> = s
+		.far
+		.extract_if(.., |far| cx.ui.node(far.el).layout().has_box && !cx.ui.skips_contents(far.el))
+		.collect();
+	if near.is_empty() {
+		return;
+	}
+	// What ran before they were drawn is over: no trail plays for it now.
+	s.trails.now = cx.env.now;
+	s.trails.allow_new = false;
+	let props = Props(node.props());
+	let presented = props
+		.obj("presentation")
+		.map_or([&[][..]; 2], |p| [p.arr("original"), p.arr("rows")]);
+	for Far { pane, index, .. } in near {
+		if let (Some(parent), Some(value)) = (s.panes[pane], presented[pane].get(index)) {
+			draw_row(cx, parent, value, s, PANES[pane], None);
+		}
+	}
+	draw_lead(cx, s, presented[1], split);
+	let mut local = s.local.borrow_mut();
+	refresh_links(cx.ui, &mut local);
+	apply_steps(cx.ui, &mut local);
+}
+
+/// Shell `node`'s presented visual rows.
+fn visual_rows(node: &Node) -> &[Value] {
+	Props(node.props())
+		.obj("presentation")
+		.map_or(&[][..], |p| p.arr("rows"))
+}
+
+/// Keeps the switch's room in the command's first visible line
+/// ([`Shell::lead`]), which has its parts for it.
+fn draw_lead(cx: &mut Cx<'_>, s: &mut Shell, rows: &[Value], split: bool) {
+	let lead = s.lead(cx.ui, split);
+	if let Some(row) = lead
+		&& let Some(pane) = s.panes[1]
+		&& let Some(key) = cx
+			.ui
+			.attr(row, "data-row")
+			.and_then(|key| Some(key.text()?.into_owned()))
+		&& s
+			.rows
+			.get(&key)
+			.is_some_and(|row| !matches!(row.body, Body::Parts(_)))
+		&& let Some(value) = rows
+			.iter()
+			.find(|value| key.strip_prefix("visual/") == value["id"].as_str())
+	{
+		s.far.retain(|far| far.el != row);
+		draw_row(cx, pane, value, s, PANES[1], None);
+	}
+	reserve_tools(cx.ui, s, lead);
 }
 
 /// The window `budget` px tall over each pane's `rows`, moved as little as
@@ -1036,22 +1213,44 @@ fn pinned(rows: &[Placed], off: f32, cap: usize) -> Vec<usize> {
 	pins
 }
 
-/// Pane `pane`'s drawn rows, px down from its top.
-fn placed(ui: &Document, pane: NodeId, rows: &HashMap<String, DrawnRow>) -> Vec<Placed> {
+/// Pane `pane`'s rows, of those in `order`, px down from its top. One in a
+/// group too far to be laid out is where the lines before it leave it, `line`
+/// px each.
+fn placed(
+	ui: &Document,
+	pane: NodeId,
+	line: f32,
+	order: &[NodeId],
+	rows: &HashMap<String, DrawnRow>,
+) -> Vec<Placed> {
 	let origin = ui.rect_now(pane).raw().y;
-	ui.children(pane)
+	let mut group = None;
+	let mut end = 0.0;
+	order
 		.iter()
 		.filter_map(|&row| {
 			let key = ui.node(row).attr("data-row".into())?.text()?.into_owned();
-			let depth = rows.get(&key)?.value["depth"].as_u64().unwrap_or(0);
-			let rect = ui.rect_now(row).raw();
+			let drawn = rows.get(&key)?;
+			let holder = ui.parent(row)?;
+			if group.replace(holder) != Some(holder) {
+				end = ui.rect_now(holder).raw().y - origin;
+			}
+			let top = if ui.node(row).layout().has_box {
+				let rect = ui.rect_now(row).raw();
+				end = rect.y - origin + rect.h;
+				rect.y - origin
+			} else {
+				#[expect(clippy::cast_precision_loss, reason = "a small line count")]
+				let below = end + drawn.lines as f32 * line;
+				std::mem::replace(&mut end, below)
+			};
 			let scope = ["head", "mid", "tail"]
 				.iter()
 				.any(|role| ui.has_class(row, role));
 			Some(Placed {
-				top: rect.y - origin,
-				bottom: rect.y - origin + rect.h,
-				depth,
+				top,
+				bottom: end,
+				depth: drawn.depth,
 				active: ui.has_class(row, "active") || ui.has_class(row, "has-active-segment"),
 				failed: ui.has_class(row, "st-fail") && !scope,
 				key,
@@ -1073,7 +1272,7 @@ fn scroll_panes(cx: &mut Cx<'_>, s: &Shell) {
 
 /// Draws the pinned scope heads ([`Window::pins`]) from the presentation's
 /// `rows`: copies of the visual rows, outermost first.
-fn draw_pins(cx: &mut Cx<'_>, s: &mut Shell, id: &str, rows: &[Value]) {
+fn draw_pins(cx: &mut Cx<'_>, s: &mut Shell, rows: &[Value]) {
 	let Some(pins) = s.pins else {
 		return;
 	};
@@ -1081,7 +1280,7 @@ fn draw_pins(cx: &mut Cx<'_>, s: &mut Shell, id: &str, rows: &[Value]) {
 	let mut kept = Vec::with_capacity(ids.len());
 	for pin in &ids {
 		if let Some(row) = rows.iter().find(|row| row["id"].as_str() == Some(pin)) {
-			kept.push(draw_row(cx, pins, row, s, id, "pin").0);
+			kept.push(draw_row(cx, pins, row, s, "pin", None).0);
 		}
 	}
 	// A copy keeps its element while its row stays pinned (its links and
@@ -1171,6 +1370,29 @@ fn execution_node<'a>(segment: &'a Value, row: &'a Value) -> Option<&'a str> {
 		.or_else(|| row["node"].as_str())
 }
 
+/// Whether `segment` runs as its `row` does, whose execution fields it takes
+/// where it has none.
+fn inherits(segment: &Value, row: &Value) -> bool {
+	segment["node"].is_null() || execution_node(segment, row) == row["node"].as_str()
+}
+
+/// Whether the playhead is on `segment` of `row`.
+fn segment_active(segment: &Value, row: &Value) -> bool {
+	segment["active"]
+		.as_bool()
+		.unwrap_or_else(|| inherits(segment, row) && row["active"].as_bool().unwrap_or(false))
+}
+
+/// The journal place and time at which `segment` of `row` last completed.
+fn executed(segment: &Value, row: &Value) -> Option<(u64, f64)> {
+	let field = |key: &str| {
+		Some(&segment[key])
+			.filter(|value| !value.is_null())
+			.or_else(|| inherits(segment, row).then(|| &row[key]))
+	};
+	Some((field("executionSeq")?.as_u64()?, field("executedAtNs")?.as_f64()?))
+}
+
 /// Completion identity is independent of a rendered span: recreated spans
 /// resume the same exact 500ms decay rather than starting it again.
 fn execution_trail(
@@ -1181,21 +1403,12 @@ fn execution_trail(
 	trails: &mut Trails,
 	local: &Rc<RefCell<Local>>,
 ) {
-	let inherit = segment["node"].is_null() || execution_node(segment, row) == row["node"].as_str();
-	if segment["active"]
-		.as_bool()
-		.unwrap_or_else(|| inherit && row["active"].as_bool().unwrap_or(false))
-	{
+	if segment_active(segment, row) {
 		return;
 	}
-	let node = execution_node(segment, row);
-	let seq = segment["executionSeq"]
-		.as_u64()
-		.or_else(|| inherit.then(|| row["executionSeq"].as_u64()).flatten());
-	let end = segment["executedAtNs"]
-		.as_f64()
-		.or_else(|| inherit.then(|| row["executedAtNs"].as_f64()).flatten());
-	let (Some(node), Some(seq), Some(end), Some(root)) = (node, seq, end, trails.root) else {
+	let (Some(node), Some((seq, end)), Some(root)) =
+		(execution_node(segment, row), executed(segment, row), trails.root)
+	else {
 		return;
 	};
 	let journal_age = ((trails.clock_ns - end) / 1e6).max(0.0);
@@ -1244,7 +1457,6 @@ fn segments(
 	original: bool,
 	values: &[Value],
 	local: &Rc<RefCell<Local>>,
-	id: &str,
 	row: &Value,
 	trails: &mut Trails,
 ) {
@@ -1253,6 +1465,8 @@ fn segments(
 	// The previous segment's step: a step's first segment on the row is its
 	// tab stop.
 	let mut previous = None;
+	// The step run being drawn, by its execution node.
+	let mut run: Option<(&str, NodeId)> = None;
 	let row_reference = Reference::read(row);
 	let last_text = values.iter().rposition(|segment| {
 		segment["text"]
@@ -1267,6 +1481,8 @@ fn segments(
 			cx.ui
 				.set_attr(glyph, "title", tr!("shell.failed_executable_part_inspect_for_exit"));
 			cx.ui.append(parent, glyph);
+			// The glyph stands outside its step's wash.
+			run = None;
 			if let Some(node) = node {
 				failed.push(node);
 			}
@@ -1281,9 +1497,7 @@ fn segments(
 		} else {
 			let text = segment["text"].as_str().unwrap_or_default();
 			let text = if row.is_object() && Some(index) == last_text {
-				text
-					.strip_suffix('\n')
-					.map_or(text, |text| text.strip_suffix('\r').unwrap_or(text))
+				trim_newline(text)
 			} else {
 				text
 			};
@@ -1292,20 +1506,7 @@ fn segments(
 		execution_trail(cx, span, segment, row, trails, local);
 		let mut chip = false;
 		for style in styles.split_whitespace() {
-			let token = match style {
-				"cmd" | "fn" => "tk-function",
-				"flag" => "tk-operator",
-				"path" | "str" => "tk-string",
-				"var" => "tk-variable",
-				"subst" | "kw" => "tk-keyword",
-				"op" | "redir" => "tk-operator",
-				"num" => "tk-number",
-				"comment" => "tk-comment",
-				"chip" => "sv-chip",
-				"badge" => "sv-badge",
-				"secret" => "sv-secret",
-				_ => "",
-			};
+			let token = token_class(style);
 			chip |= matches!(style, "chip" | "badge");
 			if !token.is_empty() {
 				cx.ui.add_class(span, token);
@@ -1323,9 +1524,9 @@ fn segments(
 		let reference = Reference::within(segment, &row_reference);
 		if steps {
 			// No details panel: a tip is only the tooltip.
-			link(cx, span, original, reference, local, id, String::new(), None);
+			link(cx, span, original, reference, local, String::new(), None);
 			let lead = node.is_some() && node != previous;
-			step(cx, span, node, step_hit(segment, row, chip), lead, local, id);
+			step(cx, span, node, step_hit(segment, row, chip), lead);
 			previous = node;
 			if let Some(tip) = tip.filter(|tip| !tip.is_empty()) {
 				cx.ui.set_attr(span, "title", tip.to_owned());
@@ -1343,7 +1544,7 @@ fn segments(
 			} else {
 				String::new()
 			};
-			link(cx, span, original, reference, local, id, detail, activation);
+			link(cx, span, original, reference, local, detail, activation);
 		}
 		if let Some((_, what)) = devnull {
 			cx.ui.set_attr(span, "aria-label", what);
@@ -1351,7 +1552,52 @@ fn segments(
 				cx.ui.set_attr(span, "title", what);
 			}
 		}
-		cx.ui.append(parent, span);
+		run = node
+			.filter(|_| steps)
+			.map(|exec| step_run(cx.ui, parent, run, exec, local));
+		cx.ui.append(run.map_or(parent, |(_, el)| el), span);
+	}
+}
+
+/// The run a segment of step `exec` goes in: `run`, the last one of the line,
+/// while it is that step's, else a new one in `parent`.
+fn step_run<'a>(
+	ui: &mut Document,
+	parent: NodeId,
+	run: Option<(&'a str, NodeId)>,
+	exec: &'a str,
+	local: &Rc<RefCell<Local>>,
+) -> (&'a str, NodeId) {
+	if let Some(run) = run.filter(|&(last, _)| last == exec) {
+		return run;
+	}
+	let el = loose(ui, Tag::Span, "sf-shell-step");
+	ui.append(parent, el);
+	local.borrow_mut().step_runs.push(StepRun {
+		el,
+		exec: exec.to_owned(),
+		focus: false,
+		hover: false,
+	});
+	(exec, el)
+}
+
+/// The class drawing a segment's `style`, `""` for one that shows nothing. A
+/// `tk-*` one is a color alone, and as well the custom highlight painting it
+/// ([`code_line`]).
+fn token_class(style: &str) -> &'static str {
+	match style {
+		"cmd" | "fn" => "tk-function",
+		"flag" | "op" | "redir" => "tk-operator",
+		"path" | "str" => "tk-string",
+		"var" => "tk-variable",
+		"subst" | "kw" => "tk-keyword",
+		"num" => "tk-number",
+		"comment" => "tk-comment",
+		"chip" => "sv-chip",
+		"badge" => "sv-badge",
+		"secret" => "sv-secret",
+		_ => "",
 	}
 }
 
@@ -1379,13 +1625,16 @@ fn row_failure(value: &Value) -> bool {
 			.any(|segment| segment["state"] == "fail")
 }
 
+/// Draws `value`'s row in `parent`: its parts, or with `light` as little of
+/// them as it shows. Returns the row and whether this pass draws it for the
+/// first time.
 fn draw_row(
 	cx: &mut Cx<'_>,
 	parent: NodeId,
 	value: &Value,
 	shell: &mut Shell,
-	id: &str,
 	prefix: &str,
+	light: Option<Light>,
 ) -> (NodeId, bool) {
 	let key = &mut shell.row_key;
 	key.clear();
@@ -1397,51 +1646,293 @@ fn draw_row(
 	if let Some(drawn) = shell.rows.get_mut(key.as_str()) {
 		let first = drawn.seen != seen;
 		drawn.seen = seen;
-		patch_row(cx, drawn, value, &shell.local, &mut shell.trails, id, original);
+		fill_row(cx, drawn, value, &shell.local, &mut shell.trails, original, light);
 		return (drawn.el, first);
 	}
 	// Built detached, appended once drawn.
 	let row = loose(cx.ui, Tag::Div, "sf-shell-row");
 	cx.ui.set_attr(row, "data-row", key.clone());
-	let gutter = el(cx.ui, row, Tag::Span, "sf-shell-g");
-	let effects = el(cx.ui, row, Tag::Span, "sf-shell-effects");
-	// The line fills the space between effects and right-aligned meta;
-	// notes can wrap under the code rather than narrow it.
-	let line = el(cx.ui, row, Tag::Span, "sf-shell-line");
-	let text = el(cx.ui, line, Tag::Span, "sf-shell-t");
-	let notes = el(cx.ui, line, Tag::Span, "sf-shell-annotations");
-	let meta = el(cx.ui, row, Tag::Span, "sf-shell-m");
 	let mut drawn = DrawnRow {
 		el: row,
-		gutter,
-		marker: None,
-		effects,
-		line,
-		text,
-		notes,
-		meta,
+		body: Body::Far,
 		value: Value::Null,
+		depth: 0,
+		lines: 1,
 		seen,
 		rebase: false,
 		cell: 0.0,
 	};
-	patch_row(cx, &mut drawn, value, &shell.local, &mut shell.trails, id, original);
+	fill_row(cx, &mut drawn, value, &shell.local, &mut shell.trails, original, light);
 	cx.ui.append(parent, row);
 	shell.rows.insert(key.clone(), drawn);
 	(row, true)
 }
 
+/// Draws what row `value` shows ([`draw_row`]).
+fn fill_row(
+	cx: &mut Cx<'_>,
+	drawn: &mut DrawnRow,
+	value: &Value,
+	local: &Rc<RefCell<Local>>,
+	trails: &mut Trails,
+	original: bool,
+	light: Option<Light>,
+) {
+	if let Some(Light { cols, code }) = light {
+		if code && let Some(line) = code_line(value) {
+			draw_code(cx, drawn, value, line, cols, local, trails);
+			return;
+		}
+		if matches!(drawn.body, Body::Far) {
+			stand_in(cx, drawn, value, cols);
+			return;
+		}
+	}
+	patch_row(cx, drawn, value, local, trails, original);
+}
+
+/// The line row `value` is when nothing in it needs an element of its own (a
+/// chip, a tip, a note, an effect, a failure's ×).
+fn code_line(value: &Value) -> Option<Code> {
+	let bare = row_values(value, "effects").is_empty()
+		&& row_values(value, "annotations").is_empty()
+		&& value["meta"].as_str().is_none_or(str::is_empty)
+		&& !row_failure(value);
+	if !bare {
+		return None;
+	}
+	let segments = row_values(value, "segments");
+	let mut text = String::new();
+	let mut spans: Vec<CodeSpan> = Vec::new();
+	// Where the last span begins.
+	let mut begins = 0;
+	for (from, segment) in segments.iter().enumerate() {
+		if segment["expanded"].is_string()
+			|| segment["tip"].as_str().is_some_and(|tip| !tip.is_empty())
+			|| segment["state"] == "fail"
+		{
+			return None;
+		}
+		let mut color = None;
+		for style in segment["style"]
+			.as_str()
+			.unwrap_or_default()
+			.split_whitespace()
+		{
+			let class = token_class(style);
+			if discard(style).is_some()
+				|| !class.is_empty() && (!class.starts_with("tk-") || color.is_some_and(|c| c != class))
+			{
+				return None;
+			}
+			if !class.is_empty() {
+				color = Some(class);
+			}
+		}
+		let token = segment["text"].as_str().unwrap_or_default();
+		if token.is_empty() {
+			continue;
+		}
+		let start = text.len();
+		text.push_str(token);
+		let end = text.len();
+		let blank = token.trim().is_empty();
+		let exec = execution_node(segment, value);
+		let run = CodeRun {
+			active:   segment["active"].as_bool().unwrap_or(false),
+			skipped:  segment["state"] == "skipped",
+			executed: executed(segment, value),
+		};
+		let joins = spans.last().is_some_and(|last| {
+			last.exec.as_deref() == exec && (blank || last.blank || last.run == run)
+		});
+		if !joins {
+			let exec = exec.map(str::to_owned);
+			spans.push(CodeSpan { end, exec, from, blank, run, colors: Vec::new() });
+			begins = start;
+		}
+		if let Some(last) = spans.last_mut() {
+			last.end = end;
+			if last.blank && !blank {
+				(last.from, last.blank, last.run) = (from, false, run);
+			}
+			if let Some(class) = color {
+				let highlight = HighlightName::from_static(class);
+				let range = start - begins..end - begins;
+				match last.colors.last_mut() {
+					Some(color) if color.range.end == range.start && color.highlight == highlight => {
+						color.range.end = range.end;
+					},
+					_ => last.colors.push(TextHighlight { range, highlight }),
+				}
+			}
+		}
+	}
+	let len = trim_newline(&text).len();
+	text.truncate(len);
+	let mut start = 0;
+	spans.retain_mut(|span| {
+		span.end = span.end.min(len);
+		let own = span.end - start.min(span.end);
+		start = span.end;
+		span.colors.retain_mut(|color| {
+			color.range.end = color.range.end.min(own);
+			color.range.start < own
+		});
+		own > 0
+	});
+	let known = |key: &str, all: &[&'static str], default: &str| {
+		let own = value[key].as_str().unwrap_or(default);
+		all.iter().copied().find(|&name| name == own)
+	};
+	Some(Code {
+		text,
+		depth: value["depth"].as_u64().unwrap_or(0),
+		role: known("role", &ROLES, "stmt"),
+		state: known("state", &STATES.map(|(state, _)| state), "pending"),
+		active: value["active"] == true,
+		spans,
+	})
+}
+
+/// Draws `line`, row `value`'s code: a segment for each [`CodeSpan`], its
+/// tokens' colors painted over the text as custom highlights.
+fn draw_code(
+	cx: &mut Cx<'_>,
+	drawn: &mut DrawnRow,
+	value: &Value,
+	line: Code,
+	cols: usize,
+	local: &Rc<RefCell<Local>>,
+	trails: &mut Trails,
+) {
+	if !drawn.rebase && matches!(&drawn.body, Body::Code(old) if *old == line) {
+		return;
+	}
+	let row = drawn.el;
+	mark_row(cx.ui, row, value, |_| true);
+	cx.ui.set_text(row, "");
+	cx.ui.add_class(row, "sv-code");
+	if drawn.depth != line.depth {
+		cx.ui.style(row).var("--sf-shell-d", line.depth);
+	}
+	let segments = row_values(value, "segments");
+	let mut run = None;
+	let mut start = 0;
+	for span in &line.spans {
+		let segment = loose(cx.ui, Tag::Span, "sf-shell-segment");
+		cx.ui.set_text(segment, &line.text[start..span.end]);
+		cx.ui.set_text_highlights(segment, span.colors.clone());
+		start = span.end;
+		execution_trail(cx, segment, &segments[span.from], value, trails, local);
+		cx.ui.toggle_class(segment, "active", span.run.active);
+		cx.ui.toggle_class(segment, "st-skipped", span.run.skipped);
+		let previous = run;
+		run = span
+			.exec
+			.as_deref()
+			.map(|exec| step_run(cx.ui, row, run, exec, local));
+		let lead = run.is_some() && run != previous;
+		step(cx, segment, span.exec.as_deref(), span.exec.as_deref().map(StepHit::Select), lead);
+		cx.ui.append(run.map_or(row, |(_, el)| el), segment);
+	}
+	drawn.lines = lines_of(&line.text, line.depth, cols);
+	drawn.depth = line.depth;
+	drawn.rebase = false;
+	drawn.value = Value::Null;
+	drawn.body = Body::Code(line);
+}
+
+/// Whether the playhead is on row `value` or one of its segments.
+fn executing(value: &Value) -> bool {
+	value["active"] == true
+		|| row_values(value, "segments")
+			.iter()
+			.any(|s| s["active"] == true)
+}
+
+/// Puts the `changed` ones of row `value`'s role, state and execution on
+/// `row`: what the clamped window reads of every row ([`placed`]).
+fn mark_row(ui: &mut Document, row: NodeId, value: &Value, changed: impl Fn(&str) -> bool) {
+	if changed("role") {
+		let role = value["role"].as_str().unwrap_or("stmt");
+		for r in ROLES {
+			ui.toggle_class(row, r, r == role);
+		}
+	}
+	if changed("state") {
+		let state = value["state"].as_str().unwrap_or("pending");
+		for (st, class) in STATES {
+			ui.toggle_class(row, class, state == st);
+		}
+	}
+	if changed("active") {
+		ui.toggle_class(row, "active", value["active"].as_bool().unwrap_or(false));
+	}
+	if changed("segments") {
+		let active = row_values(value, "segments")
+			.iter()
+			.any(|s| s["active"] == true);
+		ui.toggle_class(row, "has-active-segment", active);
+	}
+}
+
+/// Stands a far row in by its text alone, which copying and find read. It
+/// takes the lines that needs at `cols` columns.
+fn stand_in(cx: &mut Cx<'_>, drawn: &mut DrawnRow, value: &Value, cols: usize) {
+	let row = drawn.el;
+	mark_row(cx.ui, row, value, |_| true);
+	drawn.depth = value["depth"].as_u64().unwrap_or(0);
+	let mut text = String::new();
+	for segment in row_values(value, "segments") {
+		text.push_str(segment_text(segment));
+	}
+	let text = trim_newline(&text);
+	cx.ui.set_text(row, text);
+	drawn.lines = lines_of(text, drawn.depth, cols);
+}
+
+/// The lines `text` takes at `cols` columns, `depth` deep.
+fn lines_of(text: &str, depth: u64, cols: usize) -> usize {
+	let indent = usize::try_from(2 * depth).unwrap_or(cols);
+	(indent + text::cells(text)).div_ceil(cols).max(1)
+}
+
+/// What `segment` draws: a space beside its icon for a `/dev/null` redirect.
+fn segment_text(segment: &Value) -> &str {
+	let styles = segment["style"].as_str().unwrap_or_default();
+	if styles
+		.split_whitespace()
+		.any(|style| discard(style).is_some())
+	{
+		" "
+	} else {
+		segment["text"].as_str().unwrap_or_default()
+	}
+}
+
+/// `text` without the newline ending its row.
+fn trim_newline(text: &str) -> &str {
+	text
+		.strip_suffix('\n')
+		.map_or(text, |text| text.strip_suffix('\r').unwrap_or(text))
+}
+
+/// Draws row `value`'s parts, or what changed of them.
 fn patch_row(
 	cx: &mut Cx<'_>,
 	drawn: &mut DrawnRow,
 	value: &Value,
 	local: &Rc<RefCell<Local>>,
 	trails: &mut Trails,
-	id: &str,
 	original: bool,
 ) {
 	let row = drawn.el;
-	let fresh = drawn.marker.is_none();
+	let built = match drawn.body {
+		Body::Parts(parts) => Some(parts),
+		Body::Far | Body::Code(_) => None,
+	};
+	let fresh = built.is_none();
 	let steps = local.borrow().steps;
 	let cell = cx.st.css(cx.env.cell.w);
 	let note_resize =
@@ -1450,62 +1941,54 @@ fn patch_row(
 	if !fresh && !drawn.rebase && !note_resize && equal {
 		return;
 	}
+	let mut parts = built.unwrap_or_else(|| {
+		// Over the text it stood in by or was painted as.
+		cx.ui.set_text(row, "");
+		cx.ui.remove_class(row, "sv-code");
+		let gutter = el(cx.ui, row, Tag::Span, "sf-shell-g");
+		let effects = el(cx.ui, row, Tag::Span, "sf-shell-effects");
+		// The line fills the space between effects and right-aligned meta;
+		// notes can wrap under the code rather than narrow it.
+		let line = el(cx.ui, row, Tag::Span, "sf-shell-line");
+		Parts {
+			gutter,
+			marker: None,
+			effects,
+			line,
+			text: el(cx.ui, line, Tag::Span, "sf-shell-t"),
+			notes: el(cx.ui, line, Tag::Span, "sf-shell-annotations"),
+			meta: el(cx.ui, row, Tag::Span, "sf-shell-m"),
+		}
+	});
 	let old = &drawn.value;
 	let changed = |key: &str| fresh || old[key] != value[key];
+	mark_row(cx.ui, row, value, changed);
 	let role = value["role"].as_str().unwrap_or("stmt");
-	if changed("role") {
-		for r in ["stmt", "head", "mid", "tail", "raw", "context", "document"] {
-			cx.ui.toggle_class(row, r, r == role);
-		}
-	}
-	if changed("state") {
-		let state = value["state"].as_str().unwrap_or("pending");
-		for (st, class) in [
-			("pending", "st-pending"),
-			("running", "st-running"),
-			("ok", "st-ok"),
-			("fail", "st-fail"),
-			("skipped", "st-skipped"),
-		] {
-			cx.ui.toggle_class(row, class, state == st);
-		}
-	}
-	if changed("active") {
-		cx.ui
-			.toggle_class(row, "active", value["active"].as_bool().unwrap_or(false));
-	}
 	let code_changed = changed("segments");
 	let code = row_values(value, "segments");
-	if code_changed {
-		cx.ui
-			.toggle_class(row, "has-active-segment", code.iter().any(|s| s["active"] == true));
-	}
 	let refs = changed("node") || changed("range");
 	if refs && !fresh {
 		// The row itself survives, but its source attributes describe a
 		// different token ([`link`] gives it the new one).
-		for attr in ["data-node", "data-range"] {
-			cx.ui.remove_attr(row, attr);
-		}
+		cx.ui.remove_attr(row, "data-node");
 		let mut local = local.borrow_mut();
-		local.hovered.retain(|(el, ..)| *el != row);
 		cx.ui.remove_class(row, "linked");
 		if let Some(link) = local.links.get_mut(&row) {
 			link.linked = false;
 		}
 	}
 	if refs {
-		link(cx, row, original, Reference::read(value), local, id, String::new(), None);
+		link(cx, row, original, Reference::read(value), local, String::new(), None);
 	}
 	let fail = row_failure(value);
 	if fresh || row_failure(old) != fail || (!original && (refs || changed("detail"))) {
-		cx.ui.set_text(drawn.gutter, if fail { "×" } else { "" });
+		cx.ui.set_text(parts.gutter, if fail { "×" } else { "" });
 		// Every row keeps a marker slot; only the executing one shows it.
-		let marker = el(cx.ui, drawn.gutter, Tag::Span, "sf-shell-mark");
+		let marker = el(cx.ui, parts.gutter, Tag::Span, "sf-shell-mark");
 		cx.ui.set_attr(marker, "aria-hidden", "true");
-		drawn.marker = Some(marker);
+		parts.marker = Some(marker);
 		if !original && !steps {
-			let inspect = el(cx.ui, drawn.gutter, Tag::Button, "sf-shell-node-select");
+			let inspect = el(cx.ui, parts.gutter, Tag::Button, "sf-shell-node-select");
 			cx.ui.set_attr(inspect, "type", "button");
 			cx.ui
 				.set_attr(inspect, "aria-label", tr!("shell.inspect_command"));
@@ -1515,7 +1998,6 @@ fn patch_row(
 				original,
 				Reference::read(value),
 				local,
-				id,
 				value["detail"].as_str().unwrap_or_default().to_owned(),
 				Some(false),
 			);
@@ -1524,7 +2006,7 @@ fn patch_row(
 	if refs || changed("effects") {
 		// By place: a chip keeps its element (its link and tooltip with it).
 		let effects = row_values(value, "effects").iter().enumerate();
-		let chips = view::keyed_rows(cx.ui, drawn.effects, effects, |doc, _| {
+		let chips = view::keyed_rows(cx.ui, parts.effects, effects, |doc, _| {
 			let chip = doc.create(Tag::Span);
 			doc.add_class(chip, "sf-shell-effect");
 			chip
@@ -1537,13 +2019,12 @@ fn patch_row(
 				effect["label"].as_str().unwrap_or_default(),
 				effect["why"].as_str().unwrap_or_default()
 			);
-			tip_or_link(cx, chip, original, Reference::read(value), local, id, detail, steps);
+			tip_or_link(cx, chip, original, Reference::read(value), local, detail, steps);
 		}
 	}
 	if changed("depth") {
-		cx.ui
-			.style(drawn.line)
-			.var("--sf-shell-d", value["depth"].as_u64().unwrap_or(0));
+		drawn.depth = value["depth"].as_u64().unwrap_or(0);
+		cx.ui.style(parts.line).var("--sf-shell-d", drawn.depth);
 	}
 	// Segment crosslinks, line endings and trails also read inherited row
 	// fields: equal segment arrays alone don't prove their DOM is current.
@@ -1555,21 +2036,21 @@ fn patch_row(
 			.into_iter()
 			.any(changed)
 	{
-		for c in cx.ui.children(drawn.text).to_vec() {
+		for c in cx.ui.children(parts.text).to_vec() {
 			if cx.ui.node(c).pseudo.is_none() {
 				cx.ui.remove(c);
 			}
 		}
-		segments(cx, drawn.text, original, code, local, id, value, trails);
+		segments(cx, parts.text, original, code, local, value, trails);
 	}
 	// Setter notes can move without retokenizing the source. The original
 	// split pane never shows them.
 	if !original && (refs || changed("annotations") || note_resize) {
-		draw_notes(cx, drawn.notes, value, local, id, cell);
+		draw_notes(cx, parts.notes, value, local, cell);
 	}
 	if changed("meta") || changed("role") {
 		cx.ui.set_text(
-			drawn.meta,
+			parts.meta,
 			if matches!(role, "mid" | "tail") {
 				""
 			} else {
@@ -1577,6 +2058,7 @@ fn patch_row(
 			},
 		);
 	}
+	drawn.body = Body::Parts(parts);
 	drawn.rebase = false;
 	drawn.cell = cell;
 	if !equal {
@@ -1589,7 +2071,6 @@ fn draw_notes(
 	notes: NodeId,
 	value: &Value,
 	local: &Rc<RefCell<Local>>,
-	id: &str,
 	cell: f32,
 ) {
 	let steps = local.borrow().steps;
@@ -1664,7 +2145,7 @@ fn draw_notes(
 			let _ = write!(detail, "\nSetter event: {seq}");
 		}
 		let reference = Reference::within(annotation, &row_reference);
-		tip_or_link(cx, note, false, reference, local, id, detail, steps);
+		tip_or_link(cx, note, false, reference, local, detail, steps);
 	}
 }
 
@@ -1676,15 +2157,14 @@ fn tip_or_link(
 	original: bool,
 	reference: Reference,
 	local: &Rc<RefCell<Local>>,
-	id: &str,
 	detail: String,
 	steps: bool,
 ) {
 	if steps {
-		link(cx, element, original, reference, local, id, String::new(), None);
+		link(cx, element, original, reference, local, String::new(), None);
 		cx.ui.set_attr(element, "title", detail);
 	} else {
-		link(cx, element, original, reference, local, id, detail, Some(false));
+		link(cx, element, original, reference, local, detail, Some(false));
 	}
 }
 
@@ -1746,17 +2226,61 @@ fn reserve_tools(ui: &mut Document, shell: &mut Shell, lead: Option<NodeId>) {
 
 /// Reconcile row membership separately from payloads. A streaming tail can
 /// grow, shrink or retokenize without replacing the preceding rows.
-fn sync_rows(cx: &mut Cx<'_>, shell: &mut Shell, id: &str, values: [&[Value]; 2]) {
+///
+/// In a long command only the rows something hangs on have their parts
+/// whatever they show: the first visible one (the switch), the first
+/// executing one (the playhead) and, in a `stream`, the last (the caret).
+fn sync_rows(cx: &mut Cx<'_>, shell: &mut Shell, values: [&[Value]; 2], stream: bool) {
 	shell.seen = !shell.seen;
+	shell.far.clear();
 	let mut order = std::mem::take(&mut shell.order);
+	// The estimated lines of each group.
+	let mut heights: [Vec<usize>; 2] = Default::default();
 	for (i, rows) in values.into_iter().enumerate() {
 		order[i].clear();
 		if let Some(pane) = shell.panes[i] {
 			order[i].extend(shell.titles[i]);
-			for value in rows {
-				let (row, first) = draw_row(cx, pane, value, shell, id, PANES[i]);
+			let light = (rows.len() > LONG).then(|| {
+				let width = [pane, cx.st.regions[0]].map(|el| cx.ui.node(el).layout().width);
+				let local = shell.local.borrow();
+				Light {
+					cols: cx.cols(width.into_iter().find(|&w| w > 0.0).unwrap_or(0.0)),
+					code: local.steps && !local.split && shell.inspector.is_none(),
+				}
+			});
+			let lead = shell
+				.window
+				.lead
+				.as_deref()
+				.and_then(|key| key.strip_prefix("visual/"))
+				.map(str::to_owned);
+			let mut executes = false;
+			for (index, value) in rows.iter().enumerate() {
+				let first_executing = !executes && executing(value);
+				executes |= first_executing;
+				let leads = lead
+					.as_deref()
+					.map_or(index == 0, |lead| value["id"].as_str() == Some(lead));
+				let writes = stream && index + 1 == rows.len();
+				let light = light.filter(|_| !(first_executing || leads || writes));
+				let at = order[i].len() - usize::from(shell.titles[i].is_some());
+				let holder = if rows.len() <= LONG {
+					pane
+				} else {
+					if at / GROUP == shell.groups[i].len() {
+						shell.groups[i].push(el(cx.ui, pane, Tag::Div, "sf-shell-group"));
+					}
+					shell.groups[i][at / GROUP]
+				};
+				let (row, first) = draw_row(cx, holder, value, shell, PANES[i], light);
+				let drawn = &shell.rows[&shell.row_key];
 				if first {
 					order[i].push(row);
+					heights[i].resize(at / GROUP + 1, 0);
+					heights[i][at / GROUP] += drawn.lines;
+				}
+				if light.is_some() && matches!(drawn.body, Body::Far) {
+					shell.far.push(Far { el: row, pane: i, index });
 				}
 			}
 		}
@@ -1769,9 +2293,36 @@ fn sync_rows(cx: &mut Cx<'_>, shell: &mut Shell, id: &str, values: [&[Value]; 2]
 			false
 		}
 	});
-	for (pane, order) in shell.panes.into_iter().zip(&order) {
-		if let Some(pane) = pane {
+	for (i, order) in order.iter().enumerate() {
+		let Some(pane) = shell.panes[i] else {
+			continue;
+		};
+		let groups = &mut shell.groups[i];
+		let (title, rows) = order.split_at(usize::from(shell.titles[i].is_some()));
+		let kept = if rows.len() > LONG {
+			rows.len().div_ceil(GROUP)
+		} else {
+			0
+		};
+		for ((&group, rows), &lines) in groups.iter().zip(rows.chunks(GROUP)).zip(&heights[i]) {
+			if kept == 0 {
+				break;
+			}
+			place(cx.ui, group, rows);
+			#[expect(clippy::cast_precision_loss, reason = "a small line count")]
+			let height = cx.st.css(lines as f32 * cx.st.line);
+			cx.ui
+				.style(group)
+				.set(Property::ContainIntrinsicHeight, remembered_height(height));
+		}
+		let left = groups.split_off(kept);
+		if kept == 0 {
 			place(cx.ui, pane, order);
+		} else {
+			place(cx.ui, pane, &[title, groups].concat());
+		}
+		for group in left {
+			cx.ui.remove(group);
 		}
 	}
 	shell.order = order;
@@ -1886,6 +2437,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 			local.steps = steps;
 			local.step_hover = None;
 		}
+		local.split = split;
 		local.focus.clear();
 		local.focus.extend(
 			props
@@ -2000,6 +2552,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 		}
 		unpin(cx.ui, shell);
 		shell.rows.clear();
+		shell.groups = Default::default();
 		shell.window.pins.clear();
 		shell.window.lead = None;
 		shell.shape = Some(shape);
@@ -2013,10 +2566,19 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 		];
 		scroll_panes(cx, shell);
 	}
-	sync_rows(cx, shell, id, [p.arr("original"), p.arr("rows")]);
+	let long = p.arr("rows").len() > LONG;
+	cx.ui.toggle_class(root, "sv-long", long);
+	cx.ui.set_item_measure(
+		root,
+		if long {
+			ItemMeasure::Near
+		} else {
+			ItemMeasure::Mount
+		},
+	);
+	sync_rows(cx, shell, [p.arr("original"), p.arr("rows")], stream);
 	// A command longer than its preview clamps before it first lays out, as
-	// its fit would: the rows past the clip then skip their contents from the
-	// start (`content.css`) rather than all laying out to find it long. A row
+	// its fit would, rather than laying out its height to find it long. A row
 	// takes a line at least, so more rows than lines always clamp.
 	if !shell.clamped
 		&& let Some(lines) = shell.preview
@@ -2031,9 +2593,8 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 			.style(body)
 			.var("--sf-clamp", Length::Px(cx.st.css(px)));
 	}
-	draw_pins(cx, shell, id, p.arr("rows"));
-	let lead = shell.lead(cx.ui, split);
-	reserve_tools(cx.ui, shell, lead);
+	draw_pins(cx, shell, p.arr("rows"));
+	draw_lead(cx, shell, p.arr("rows"), split);
 	// Only the first executing visual row carries a marker, never its
 	// copies in the original or pinned panes.
 	let marker = if p.flag("running") || playing {
@@ -2042,7 +2603,10 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 			.copied()
 			.find(|&row| cx.ui.has_class(row, "active") || cx.ui.has_class(row, "has-active-segment"))
 			.and_then(|row| cx.ui.node(row).attr("data-row".into())?.text())
-			.and_then(|key| shell.rows.get(key.as_ref())?.marker)
+			.and_then(|key| match shell.rows.get(key.as_ref())?.body {
+				Body::Parts(parts) => parts.marker,
+				Body::Far | Body::Code(_) => None,
+			})
 	} else {
 		None
 	};
@@ -2063,6 +2627,11 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 		.toggle_class(root, "sv-trailing", !local.active_trails.is_empty());
 	refresh_links(cx.ui, &mut local);
 	apply_steps(cx.ui, &mut local);
+	drop(local);
+	// A row coming near lays its text out: the fit that follows draws it.
+	if !shell.far.is_empty() {
+		m.fit = Some(FitWhen::default());
+	}
 }
 
 #[cfg(test)]

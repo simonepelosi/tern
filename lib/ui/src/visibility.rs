@@ -79,6 +79,23 @@ enum Holds {
 	Yes,
 }
 
+/// When offscreen `content-visibility: auto` boxes within a virtual item take
+/// their first real size ([`Document::set_item_measure`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ItemMeasure {
+	/// In the layout that mounts them, so the item's extent is exact at once;
+	/// or as the nearest ancestor that says otherwise has it.
+	#[default]
+	Mount,
+	/// Over the frames after it, a few at a time.
+	Paced,
+	/// Once they come near the view, as outside an item: for contents whose
+	/// intrinsic estimate is their height (lines of code), however many. What
+	/// shows lays out at once, what lies ahead of it a little per frame, so a
+	/// long scroll costs the frame it lands in no more than a screen.
+	Near,
+}
+
 /// `content-visibility: auto` state of an element.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Visibility {
@@ -92,11 +109,13 @@ pub struct Visibility {
 	pub remembered: Option<gfx::Size>,
 	/// Has `content-visibility: auto`.
 	pub auto:       bool,
-	/// Descendant auto boxes may take their first offscreen item measurements
-	/// over several frames rather than all in the transaction that mounts them.
-	pace_items:     bool,
-	/// Waiting for an offscreen first measurement.
+	/// When descendant auto boxes take their first offscreen measurements.
+	measure:        ItemMeasure,
+	/// Waiting for an offscreen first measurement, or for its turn ahead of
+	/// the view ([`Self::ahead`]).
 	waiting:        bool,
+	/// Waits to be laid out ahead of the view ([`ItemMeasure::Near`]).
+	ahead:          bool,
 	/// Kept laid out for this frame's offscreen measurement, including the
 	/// auto ancestors needed to give the measured box a place.
 	probing:        bool,
@@ -349,8 +368,16 @@ pub struct Place {
 	/// block axis at a size its contents cannot change ([`holds_height`]),
 	/// whose contents so never reach the item's extent.
 	pub inner_item: bool,
-	/// Inside a subtree opted into paced first measurements.
-	paced:          bool,
+	/// When auto content within takes its first measurement.
+	measure:        ItemMeasure,
+}
+
+/// `node`'s [`ItemMeasure`], else that of the box `above` it.
+const fn item_measure(node: &Node, above: Option<&Place>) -> ItemMeasure {
+	match (node.visibility.measure, above) {
+		(ItemMeasure::Mount, Some(above)) => above.measure,
+		(own, _) => own,
+	}
 }
 
 /// Whether `node`'s block size is set whatever its contents measure: a
@@ -381,10 +408,10 @@ fn holds_height(node: &Node) -> bool {
 /// cuts, fixed-height style lookups and leaf memo entries.
 #[derive(Clone, Copy)]
 struct OuterPlace {
-	origin: gfx::Vec2,
-	clip:   Clips,
-	item:   bool,
-	paced:  bool,
+	origin:  gfx::Vec2,
+	clip:    Clips,
+	item:    bool,
+	measure: ItemMeasure,
 }
 
 /// Boxes placed in the viewport during one pass over many of them, each
@@ -422,10 +449,10 @@ impl Geometry {
 		}
 		if let Some(&place) = self.memo.get(&node) {
 			return Some(OuterPlace {
-				origin: place.origin,
-				clip:   place.clip,
-				item:   place.item,
-				paced:  place.paced,
+				origin:  place.origin,
+				clip:    place.clip,
+				item:    place.item,
+				measure: place.measure,
 			});
 		}
 		let above = layout::layout_parent(doc, node).and_then(|parent| self.place_chain(doc, parent));
@@ -444,8 +471,8 @@ impl Geometry {
 					.parent
 					.and_then(|parent| doc.virtuals.get(&parent))
 					.is_some_and(|v| v.owns(node)));
-		let paced = n.visibility.pace_items || above.is_some_and(|p| p.paced);
-		Some(OuterPlace { origin, clip, item, paced })
+		let measure = item_measure(n, above.as_ref());
+		Some(OuterPlace { origin, clip, item, measure })
 	}
 
 	/// Memoizes the layout-parent chain ending at `node`.
@@ -489,8 +516,8 @@ impl Geometry {
 						.and_then(|parent| doc.virtuals.get(&parent))
 						.is_some_and(|v| v.owns(n)));
 			let inner_item = item && !(axes[1] && holds_height(node));
-			let paced = node.visibility.pace_items || above.is_some_and(|p| p.paced);
-			let place = Place { origin, clip, inner, content, item, inner_item, paced };
+			let measure = item_measure(node, above.as_ref());
+			let place = Place { origin, clip, inner, content, item, inner_item, measure };
 			self.memo.insert(n, place);
 			above = Some(place);
 		}
@@ -849,19 +876,21 @@ fn judge(doc: &mut Document, geometry: &mut Geometry, focus: &Focus, id: NodeId)
 	if v.activated && near {
 		doc.nodes[id].visibility.activated = false;
 	}
-	let first = place.item && v.remembered.is_none();
+	let first = place.item && place.measure != ItemMeasure::Near && v.remembered.is_none();
 	// In a paced item the actual viewport has first claim. Outside it even
 	// the ordinary one-viewport lookahead waits its turn on a cold mount.
 	// A fixed fallback cannot stand in at the measured height: leave such
 	// boxes on the ordinary item path rather than repeatedly probing them.
 	let paced = first
-		&& place.paced
+		&& place.measure == ItemMeasure::Paced
 		&& doc.visibility.lazy
 		&& matches!(
 			doc.nodes[id].style.computed.get(P::ContainIntrinsicHeight),
 			Value::Remembered(_)
 		);
-	let measure = first && (!paced || v.probing || touches(rect, place.clip.exact));
+	let shows = touches(rect, place.clip.exact);
+	let ahead = place.measure == ItemMeasure::Near && near && !shows && v.skipped;
+	let measure = first && (!paced || v.probing || shows);
 	if measure && !v.measuring && doc.layout_batch != 0 {
 		doc.nodes[id].visibility.measuring = true;
 		doc.visibility.measuring.push(id);
@@ -871,11 +900,12 @@ fn judge(doc: &mut Document, geometry: &mut Geometry, focus: &Focus, id: NodeId)
 		|| v.measuring
 		|| v.probing
 		|| v.activated
-		|| (!paced && near)
+		|| (!paced && !ahead && near)
 		|| (!v.skipped && touches(rect, place.clip.far))
 		|| focus.holds(doc, id);
-	if paced && !relevant && !v.waiting {
-		doc.nodes[id].visibility.waiting = true;
+	if (paced || ahead) && !relevant && !v.waiting {
+		let v = &mut doc.nodes[id].visibility;
+		(v.waiting, v.ahead) = (true, ahead);
 		if doc.visibility.waiting.is_empty() {
 			next_measurement(doc);
 		}
@@ -904,10 +934,21 @@ fn next_measurement(doc: &mut Document) {
 	doc.wake_at(next.unwrap_or(now));
 }
 
+/// Whether `auto` element `id` still lies near its clip viewport.
+fn in_reach(doc: &Document, id: NodeId) -> bool {
+	Geometry::default()
+		.place_outer(doc, id)
+		.is_some_and(|place| {
+			let rect = gfx::Rect::from_origin_size(place.origin, doc.box_size(id));
+			touches(rect, place.clip.near)
+		})
+}
+
 /// Admits at most a few offscreen auto boxes once per presented frame.
 /// A list or fence can itself have lazy rows: briefly reopen the path to
 /// each row so its real size also reaches its enclosing block and item.
-/// No probe survives into the next frame and removed nodes cost no layout.
+/// No probe survives into the next frame and removed nodes cost no layout;
+/// a box admitted ahead of the view stays laid out while it is in reach.
 pub fn advance_measurements(doc: &mut Document) {
 	// Estimate layout work by the size of the box when it joined the
 	// queue (a skipped ancestor may since have taken its box away).
@@ -930,7 +971,11 @@ pub fn advance_measurements(doc: &mut Document) {
 		// until the boxes return. A skipped auto ancestor, on the other
 		// hand, is exactly the path we need to reopen to finish a list.
 		if !n.visibility.auto
-			|| n.visibility.remembered.is_some()
+			|| if n.visibility.ahead {
+				!n.visibility.skipped || !in_reach(doc, id)
+			} else {
+				n.visibility.remembered.is_some()
+			}
 			|| (!n.layout.has_box
 				&& !doc
 					.ancestors(id)
@@ -1119,14 +1164,14 @@ impl Document {
 		skips(&self.nodes[node])
 	}
 
-	/// Lets offscreen `content-visibility: auto` boxes within `root` use
-	/// their intrinsic estimates for a virtual item's initial layout. Real
-	/// sizes replace the estimates on subsequent frames; visible, selected
-	/// or activated content never waits. Other items measure fully as usual.
-	pub fn pace_item_measurements(&mut self, root: NodeId, on: bool) {
+	/// Sets when offscreen `content-visibility: auto` boxes within `root` take
+	/// their first real size in a virtual item; until then they stand in at
+	/// their intrinsic estimates. Visible, selected or activated content never
+	/// waits, and other items measure fully as they mount.
+	pub fn set_item_measure(&mut self, root: NodeId, measure: ItemMeasure) {
 		let v = &mut self.nodes[root].visibility;
-		if v.pace_items != on {
-			v.pace_items = on;
+		if v.measure != measure {
+			v.measure = measure;
 			self.visibility.moved(root, v);
 		}
 	}
@@ -1388,7 +1433,7 @@ mod tests {
 		let list = el(&mut d, port, "");
 		d.sync_items(list, crate::ItemSelection::Mount, [(0, 0)], |_, _| 400.0);
 		let item = el(&mut d, list, "");
-		d.pace_item_measurements(item, true);
+		d.set_item_measure(item, ItemMeasure::Paced);
 		let first = el(&mut d, item, "row");
 		let mut rows = vec![first];
 		for _ in 0..24 {
@@ -1427,6 +1472,46 @@ mod tests {
 		assert!((y(&d, read) - at).abs() < 0.5, "older measurements preserve the reading line");
 		assert_eq!(d.item_extent(list, 0).px, full, "nested first measurements reach the item");
 		assert!(!d.node(last).layout.has_box, "a completed probe releases its offscreen path");
+	}
+
+	#[test]
+	fn an_item_measured_near_keeps_its_estimates_until_they_come_into_reach() {
+		let mut d = Document::new();
+		d.set_viewport(200.0, 100.0, 1.0);
+		let css = "html,body{margin:0}.port{height:100px;overflow:auto}.lazy{content-visibility:\
+		           auto;contain-intrinsic-height:auto 20px}.row{height:40px}";
+		assert!(d.add_sheet("t.css", css).is_empty());
+		let body = d.body();
+		let port = el(&mut d, body, "port");
+		let list = el(&mut d, port, "");
+		d.sync_items(list, crate::ItemSelection::Mount, [(0, 0)], |_, _| 400.0);
+		let item = el(&mut d, list, "");
+		d.set_item_measure(item, ItemMeasure::Near);
+		let rows: Vec<_> = (0..200)
+			.map(|_| {
+				let line = el(&mut d, item, "lazy");
+				el(&mut d, line, "row")
+			})
+			.collect();
+		d.set_mounted_items(list, 0, &[item]);
+		for _ in 0..64 {
+			d.update(0.0);
+		}
+		let measured = |d: &Document| {
+			rows
+				.iter()
+				.filter(|&&row| d.node(row).layout.has_box)
+				.count()
+		};
+		let near = measured(&d);
+		assert!((3..40).contains(&near), "{near} rows laid out near the view");
+		let extent = d.item_extent(list, 0).px;
+		assert!((200.0 * 20.0..200.0 * 30.0).contains(&extent), "the rest stand in: {extent}");
+		let last = *rows.last().unwrap();
+		d.set_scroll(port, 0.0, extent);
+		d.flush();
+		assert!(d.node(last).layout.has_box, "scrolling to one lays it out");
+		assert!(d.item_extent(list, 0).px > extent, "at its real height");
 	}
 
 	#[test]

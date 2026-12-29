@@ -17,8 +17,8 @@ use std::{any::Any, borrow::Cow, marker::PhantomData, ops::Range};
 
 use stencil_icons::{AnyIcon, IconSet};
 use stencil_ui::{
-	Document, EventKind, FieldBehavior, FieldHighlight, Handle, Key, NodeId, RetainedComponent,
-	Sheet, Tag, css::HighlightName, input::FieldIdentity, sheet, ui,
+	Document, EventKind, FieldBehavior, Handle, Key, NodeId, RetainedComponent, Sheet, Tag,
+	TextHighlight, css::HighlightName, input::FieldIdentity, sheet, ui,
 };
 
 use crate::{Glyphs, Kbd};
@@ -1194,16 +1194,16 @@ fn step_float(
 #[derive(Debug, Default)]
 pub struct Atoms {
 	/// The atoms, sorted and disjoint.
-	runs:        Vec<FieldHighlight>,
+	runs:        Vec<TextHighlight>,
 	/// Decorations supplied independently of atomic editing.
-	decorations: Vec<FieldHighlight>,
+	decorations: Vec<TextHighlight>,
 	/// Combined paint ranges.
-	highlights:  Vec<FieldHighlight>,
+	highlights:  Vec<TextHighlight>,
 }
 
 impl Atoms {
 	/// Sets non-atomic highlights without changing the field's attachment atoms.
-	pub fn decorate(ui: &mut Document, node: NodeId, ranges: Vec<FieldHighlight>) {
+	pub fn decorate(ui: &mut Document, node: NodeId, ranges: Vec<TextHighlight>) {
 		if ui.field_behavior::<Self>(node).is_none() {
 			ui.set_field_behavior(node, Some(Box::new(Self::default())));
 		}
@@ -1265,13 +1265,13 @@ impl Atoms {
 		let highlight = HighlightName::new(highlight);
 		atoms
 			.runs
-			.insert(at, FieldHighlight { range: start..end, highlight });
+			.insert(at, TextHighlight { range: start..end, highlight });
 		atoms.rebuild();
 	}
 
 	/// The atoms of text field `node`, in order of their place in its
 	/// value (none without [`Atoms`]).
-	pub fn of(ui: &Document, node: NodeId) -> &[FieldHighlight] {
+	pub fn of(ui: &Document, node: NodeId) -> &[TextHighlight] {
 		ui.field_behavior::<Self>(node)
 			.map_or(&[][..], |atoms| &atoms.runs)
 	}
@@ -1290,7 +1290,7 @@ impl FieldBehavior for Atoms {
 	fn widen(&self, _value: &str, range: Range<usize>) -> Range<usize> {
 		let Range { start: mut from, end: mut to } = range;
 		// Sorted and disjoint: one pass reaches every atom the range touches.
-		for FieldHighlight { range: atom, .. } in &self.runs {
+		for TextHighlight { range: atom, .. } in &self.runs {
 			if atom.start < to && atom.end > from {
 				from = from.min(atom.start);
 				to = to.max(atom.end);
@@ -1300,7 +1300,7 @@ impl FieldBehavior for Atoms {
 	}
 
 	fn edited(&mut self, from: usize, to: usize, inserted: usize) {
-		self.runs.retain_mut(|FieldHighlight { range: atom, .. }| {
+		self.runs.retain_mut(|TextHighlight { range: atom, .. }| {
 			if atom.end <= from {
 				true
 			} else if atom.start >= to {
@@ -1315,7 +1315,7 @@ impl FieldBehavior for Atoms {
 		self.rebuild();
 	}
 
-	fn highlights(&self) -> &[FieldHighlight] {
+	fn highlights(&self) -> &[TextHighlight] {
 		&self.highlights
 	}
 
@@ -1328,7 +1328,7 @@ impl FieldBehavior for Atoms {
 
 	fn restore(&mut self, saved: Option<Box<dyn Any + Send + Sync>>) {
 		self.runs = saved
-			.and_then(|saved| saved.downcast::<Vec<FieldHighlight>>().ok())
+			.and_then(|saved| saved.downcast::<Vec<TextHighlight>>().ok())
 			.map_or_default(|atoms| *atoms);
 		self.decorations.clear();
 		self.rebuild();

@@ -1213,9 +1213,9 @@ fn paragraph(
 		decorate_inline(e, info, para.writing_mode.is_vertical(), bx, by, view);
 	}
 	let doc = e.doc;
-	let atoms = FieldAtoms::of(doc, root);
+	let highlighted = highlighted(doc, root, inline);
 	if !e.outside_capture(root) {
-		if let Some(atoms) = &atoms {
+		for atoms in &highlighted {
 			atoms.backgrounds(e, para, dx, dy);
 		}
 		selections(e, root, inline, dx, dy);
@@ -1229,15 +1229,15 @@ fn paragraph(
 			Vec2::new(bx, by),
 			g,
 			view,
-			(atoms.as_ref(), info.has_shadows),
+			(&highlighted, info.has_shadows),
 		);
 		return;
 	}
 	// Every run paints as baked whatever the paint: no line or run is left
-	// to cull, and no capture, field highlight or reaching extension (whose
+	// to cull, and no capture, custom highlight or reaching extension (whose
 	// run effects come with `affects_subtree`) picks or reshapes runs.
 	let plain_base = !affected
-		&& atoms.is_none()
+		&& highlighted.is_empty()
 		&& e.capture.is_none()
 		&& !info.has_shadows
 		&& info.effect_outsets == gfx::Insets::ZERO;
@@ -1366,16 +1366,29 @@ fn paragraph(
 				e.scene.glyphs_effects(out, effects, paint);
 				joined = false;
 				whole = false;
-			} else if let Some(atoms) = &atoms {
-				// The run splits where atoms start and end, each part in its paint.
+			} else if let Some(atoms) = highlighted.iter().find(|h| h.span == run.span) {
+				// The run splits where ranges start and end, each part in its
+				// paint and that paint's mask, as a span of its own would be.
 				let mut at = 0;
 				while at < out.len() {
 					let atom = atoms.at(run.glyphs[at].cluster);
 					let end = (at + 1..out.len())
 						.find(|&i| atoms.at(run.glyphs[i].cluster) != atom)
 						.unwrap_or(out.len());
-					let part = atom.and_then(|i| atoms.looks[i].0.as_ref());
-					e.scene.glyphs(&out[at..end], part.unwrap_or(paint));
+					let part = &out[at..end];
+					match atom.map(|i| &atoms.looks[i]) {
+						Some(Tint { color: Some(color), mask, .. }) => {
+							let paint = gfx::Paint::Solid(color.fade(info.alpha));
+							match mask.filter(|&mask| mask != info.mask) {
+								Some(mask) => {
+									let part = pen.masked(e, para, run, at, part, mask, info.text_snap);
+									e.scene.glyphs(&part, &paint);
+								},
+								None => e.scene.glyphs(part, &paint),
+							}
+						},
+						_ => e.scene.glyphs(part, paint),
+					}
 					at = end;
 				}
 				joined = false;
@@ -1432,7 +1445,7 @@ fn vertical_paragraph(
 	holder: Vec2,
 	g: &BoxGeom,
 	view: Option<gfx::Rect>,
-	(atoms, has_shadows): (Option<&FieldAtoms<'_>>, bool),
+	(highlighted, has_shadows): (&[Highlighted<'_>], bool),
 ) {
 	let doc = e.doc;
 	let para = &inline.paragraph;
@@ -1584,19 +1597,18 @@ fn vertical_paragraph(
 						}
 					}
 					let duotone = e.open_duotone(run.font);
+					let atoms = highlighted.iter().find(|h| h.span == run.span);
 					let mut start = 0;
 					while start < positioned.len() {
+						let highlight;
 						let (end, paint) = if let Some(atoms) = atoms {
 							let atom = atoms.at(run.glyphs[start].cluster);
 							let end = (start + 1..positioned.len())
 								.find(|&i| atoms.at(run.glyphs[i].cluster) != atom)
 								.unwrap_or(positioned.len());
-							(
-								end,
-								atom
-									.and_then(|i| atoms.looks[i].0.as_ref())
-									.unwrap_or(paint),
-							)
+							let color = atom.and_then(|i| atoms.looks[i].color);
+							highlight = color.map(|c| gfx::Paint::Solid(c.fade(info.alpha)));
+							(end, highlight.as_ref().unwrap_or(paint))
 						} else {
 							(positioned.len(), paint)
 						};
@@ -1889,6 +1901,31 @@ impl RunPen {
 			bake.y = Some(y_key);
 		}
 		out
+	}
+
+	/// The glyphs `part` of `run`, from its glyph `at` on, as [`Self::bake`]
+	/// places them, rastered for `mask`.
+	#[expect(clippy::too_many_arguments, reason = "the inputs of a baked run")]
+	fn masked(
+		&self,
+		e: &mut Emitter<'_>,
+		para: &text::Paragraph,
+		run: &text::GlyphRun,
+		at: usize,
+		part: &[gfx::GlyphInstance],
+		mask: text::GlyphMask,
+		snap: text::TextSnap,
+	) -> SmallVec<[gfx::GlyphInstance; 32]> {
+		let (scale, ox) = (self.scale, self.off.x);
+		let keys = para.run_glyphs(e.fonts, run, mask, snap, scale);
+		part
+			.iter()
+			.zip(&run.glyphs[at..])
+			.map(|(out, glyph)| {
+				let (key, pen) = keys.key(glyph, (self.dx + glyph.x) * scale + ox);
+				gfx::GlyphInstance { key: gfx::GlyphKey(key.0), x: (pen - ox) / scale, y: out.y }
+			})
+			.collect()
 	}
 }
 
@@ -2211,62 +2248,108 @@ fn underline_gaps(
 	merged
 }
 
-/// The highlighted ranges of a text field
-/// ([`input::FieldBehavior::highlights`]) as its glyphs paint them: each in its
-/// custom highlight's `::highlight()` style.
-struct FieldAtoms<'a> {
-	/// The ranges, in value order.
-	atoms: &'a [input::FieldHighlight],
-	/// Where the preedit is spliced into the shown text, and its length.
+/// The ranges of one of a paragraph's spans painted in custom highlights
+/// ([`crate::TextHighlight`]), each in its `::highlight()` style.
+struct Highlighted<'a> {
+	/// The span, by its index in the paragraph.
+	span:  u32,
+	/// The ranges, in text order.
+	atoms: &'a [crate::TextHighlight],
+	/// Where a field's preedit is spliced into the shown text, and its length.
 	caret: usize,
 	shift: usize,
-	/// Per atom: its glyph paint (`None`: the text's own) and background.
-	looks: SmallVec<[(Option<gfx::Paint>, Rgba); 2]>,
+	/// How each range paints.
+	looks: SmallVec<[Tint; 8]>,
 }
 
-impl<'a> FieldAtoms<'a> {
-	/// Text field `root`'s atoms; `None` when it has none or no highlight
-	/// style of theirs changes how they paint.
-	fn of(doc: &'a Document, root: NodeId) -> Option<Self> {
-		let n = doc.node(root);
-		if !n.tag().is_some_and(Tag::is_text_field) || n.style.pseudo.highlights.is_empty() {
+/// How a highlighted range paints.
+struct Tint {
+	/// Its glyphs' color (`None`: the text's own).
+	color: Option<Rgba>,
+	back:  Rgba,
+	/// The coverage mask its color takes, as text of that color has
+	/// (`None`: the text's own; a field's ranges keep it).
+	mask:  Option<text::GlyphMask>,
+}
+
+/// The highlighted spans of paragraph `inline`, which `root` lays out.
+fn highlighted<'a>(
+	doc: &'a Document,
+	root: NodeId,
+	inline: &layout::InlineLayout,
+) -> SmallVec<[Highlighted<'a>; 1]> {
+	let n = doc.node(root);
+	if n.tag().is_some_and(Tag::is_text_field) {
+		return Highlighted::new(doc, root, 0, doc.field_highlights(root))
+			.into_iter()
+			.collect();
+	}
+	if doc.text_highlights.is_empty() {
+		return SmallVec::new();
+	}
+	inline
+		.spans
+		.iter()
+		.enumerate()
+		.filter_map(|(span, &text)| {
+			Highlighted::new(doc, text, span as u32, doc.text_highlights(text))
+		})
+		.collect()
+}
+
+impl<'a> Highlighted<'a> {
+	/// `atoms` of span `span`, the text of `node` (a field, or a text node);
+	/// `None` when there are none or no highlight style of theirs changes how
+	/// they paint.
+	fn new(
+		doc: &'a Document,
+		node: NodeId,
+		span: u32,
+		atoms: &'a [crate::TextHighlight],
+	) -> Option<Self> {
+		if atoms.is_empty() {
 			return None;
 		}
-		let atoms = doc.field_highlights(root);
-		let looks: SmallVec<[(Option<gfx::Paint>, Rgba); 2]> = atoms
+		let n = doc.node(node);
+		let field = !n.is_text();
+		let host = doc
+			.inclusive_ancestors(node)
+			.map(|id| doc.node(id))
+			.find(|n| field || !n.style.pseudo.highlights.is_empty())?;
+		let looks: SmallVec<[Tint; 8]> = atoms
 			.iter()
 			.map(|atom| {
-				let Some((_, style)) = n
+				let Some((_, style)) = host
 					.style
 					.pseudo
 					.highlights
 					.iter()
 					.find(|(h, _)| *h == atom.highlight)
 				else {
-					return (None, Rgba::TRANSPARENT);
+					return Tint { color: None, back: Rgba::TRANSPARENT, mask: None };
 				};
 				let color = match style.get(Property::Color) {
-					Value::Color(c) => Some(gfx::Paint::Solid(*c)),
+					Value::Color(c) => Some(*c),
 					_ => None,
 				};
-				(color, style.color(Property::BackgroundColor))
+				let mask = color
+					.filter(|_| !field)
+					.map(|c| convert::glyph_mask(&n.style.computed, &gfx::Paint::Solid(c)));
+				Tint { color, back: style.color(Property::BackgroundColor), mask }
 			})
 			.collect();
 		if looks
 			.iter()
-			.all(|(paint, back)| paint.is_none() && back.a() <= 0.0)
+			.all(|look| look.color.is_none() && look.back.a() <= 0.0)
 		{
 			return None;
 		}
+		let field = n.input.field();
 		Some(Self {
+			span,
 			atoms,
-			caret: n.input.field().caret,
-			shift: n
-				.input
-				.field()
-				.preedit
-				.as_ref()
-				.map_or_default(|p| p.text.len()),
+			caret: field.caret,
+			shift: field.preedit.as_ref().map_or_default(|p| p.text.len()),
 			looks,
 		})
 	}
@@ -2289,12 +2372,12 @@ impl<'a> FieldAtoms<'a> {
 	/// with the paragraph at `(dx, dy)`.
 	fn backgrounds(&self, e: &mut Emitter<'_>, para: &text::Paragraph, dx: f32, dy: f32) {
 		let display = |at: usize| if at > self.caret { at + self.shift } else { at };
-		for (atom, &(_, back)) in self.atoms.iter().zip(&self.looks) {
+		for (atom, &Tint { back, .. }) in self.atoms.iter().zip(&self.looks) {
 			if back.a() <= 0.0 {
 				continue;
 			}
 			let (from, to) = (display(atom.range.start), display(atom.range.end));
-			for r in para.selection_rects((0, from), (0, to)) {
+			for r in para.selection_rects((self.span, from), (self.span, to)) {
 				e.scene
 					.fill(r.translate(dx, dy), gfx::Radii::ZERO, &gfx::Paint::Solid(back));
 			}
@@ -2966,6 +3049,7 @@ fn field_overlays(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::{TextHighlight, css::HighlightName};
 
 	/// A field showing a transparent placeholder casts no text shadow; its
 	/// value, the same text, casts the field's: the bounds grow to hold it.
@@ -3124,6 +3208,84 @@ mod tests {
 				.count()
 		};
 		assert!(blues(80..160) > blues(0..80));
+	}
+
+	/// Ordinary text highlighted by range looks as it does with a span of the
+	/// color for each range: dimmed as its element is, and in the new colors
+	/// once the highlights' styles change.
+	#[test]
+	fn highlighted_ranges_paint_as_spans_of_their_colors() {
+		let Ok(gpu) = gfx::Gpu::new() else { return };
+		let mut renderer = gfx::Renderer::new(&gpu);
+		let mut doc = Document::new();
+		doc.set_viewport(200.0, 60.0, 2.0);
+		let errors = doc.add_sheet(
+			"t.css",
+			"body{margin:0;font:14px/20px monospace;color:#222;background:#fff}
+			 .line{white-space:pre-wrap} .dim{opacity:.5}
+			 .code{--kw:#b00;--num:#fd6} .code.night{--kw:#0a0;--num:#00f}
+			 .code::highlight(kw){color:var(--kw)} .code::highlight(num){color:var(--num)}
+			 .kw{color:var(--kw)} .num{color:var(--num)}",
+		);
+		assert!(errors.is_empty(), "{errors:?}");
+		let code = doc.create(Tag::Div);
+		doc.add_class(code, "code");
+		doc.append(doc.body(), code);
+		let line = doc.create(Tag::Div);
+		doc.add_class(line, "line");
+		doc.append(code, line);
+		let ranges = [(0..3, "kw"), (8..10, "num"), (12..14, "num")];
+		let draw = |doc: &mut Document, spans: bool| {
+			doc.set_text(line, "");
+			let mut at = 0;
+			// The second line's worth is dimmed.
+			for (text, dim) in [("for x = 42", false), ("; 17 end", true)] {
+				let part = doc.create(Tag::Span);
+				doc.toggle_class(part, "dim", dim);
+				doc.append(line, part);
+				let end = at + text.len();
+				if spans {
+					let mut from = at;
+					for (range, class) in ranges.iter().filter(|(r, _)| (at..end).contains(&r.start)) {
+						doc.append_text(part, &text[from - at..range.start - at]);
+						let span = doc.create(Tag::Span);
+						doc.add_class(span, class);
+						doc.set_text(span, &text[range.start - at..range.end - at]);
+						doc.append(part, span);
+						from = range.end;
+					}
+					doc.append_text(part, &text[from - at..]);
+				} else {
+					doc.set_text(part, text);
+					let within = ranges.iter().filter(|(r, _)| (at..end).contains(&r.start));
+					let ranges = within.map(|(range, name)| TextHighlight {
+						range:     range.start - at..range.end - at,
+						highlight: HighlightName::new(name),
+					});
+					doc.set_text_highlights(part, ranges.collect());
+				}
+				at = end;
+			}
+		};
+		let mut render = |doc: &mut Document| {
+			doc.update(0.0);
+			doc.scene(&gpu, &mut renderer);
+			let (scene, glyphs) = doc.last_frame();
+			renderer
+				.render_to_image(&gpu, scene, glyphs, 400, 120, 2.0, Rgba::WHITE)
+				.pixels
+		};
+		draw(&mut doc, true);
+		let day = render(&mut doc);
+		doc.add_class(code, "night");
+		let night = render(&mut doc);
+		assert!(day != night, "the colors show");
+
+		doc.remove_class(code, "night");
+		draw(&mut doc, false);
+		assert!(render(&mut doc) == day, "highlights look like spans");
+		doc.add_class(code, "night");
+		assert!(render(&mut doc) == night, "and follow a change of their colors");
 	}
 
 	/// A blinking caret's steps push its slot's opacity: no recording or

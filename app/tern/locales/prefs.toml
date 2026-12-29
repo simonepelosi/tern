@@ -66289,4 +66289,4 @@ zh-Hant = "omp 聊天旁的一欄，跟隨其智慧代理及其狀態。目前�
 en = "Relayout on close"
 
 [prefs.pages.relayout_on_close_hint]
-en = "Arrange remaining blocks into an even layout when closing one leaves fewer than this many."
+en = "Arrange remaining blocks into an even layout when closing, parking or moving one leaves fewer than this many."

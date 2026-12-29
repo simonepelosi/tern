@@ -96,9 +96,10 @@ A fifth starts a third column if every column keeps about 800px of width,
 and a sixth goes below it. Past that, or without the width, the block takes
 a row across the whole tab, or else halves the largest block. Set
 **Relayout on close** in Settings › General › Tabs and splits to
-re-arrange remaining blocks into those shapes whenever closing one leaves
-fewer than the chosen count. **Split right** and **Split down** always
-split the focused block.
+	re-arrange remaining blocks into those shapes whenever closing, parking
+	or moving one to another tab, session or window leaves fewer than the
+	chosen count. **Split right** and **Split down** always split the focused
+	block.
 
 **Move pane to tab…**, **Move pane to session…** and **Move pane to
 window…** move a block elsewhere. **Park pane** ⌃⇧↓ (Ctrl+Shift+↓) puts a

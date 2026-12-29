@@ -107,6 +107,7 @@ mod font_metrics;
 mod frame;
 pub mod glyphs;
 pub mod headless;
+mod highlight;
 mod host;
 /// The compiled translations for the UI engine.
 pub mod i18n;
@@ -149,6 +150,7 @@ pub use font_metrics::ResolvedFont;
 #[cfg(feature = "inspect")]
 pub use frame::WorkTrace;
 pub use frame::{FlushTimes, Preferences, StartedFrame, Zoom, finish_layout_with};
+pub use highlight::TextHighlight;
 pub use host::{
 	HostCaps, HostConfig, HostPrefs, HostRequest, InputTuning, ScrollbarPolicy, SelectionHandles,
 	SwipeTuning,
@@ -156,11 +158,11 @@ pub use host::{
 pub use input::{
 	AccessibleText, BeforeInput, Blob, CARET_BLINK_TIMEOUT_MS, CaretAnimation, Code, CopyMarks,
 	Cursor, DragData, DragEvent, DragKinds, DragOps, DropOp, EditCommand, EditContext, Event,
-	EventKind, FieldBehavior, FieldHighlight, FieldLine, FieldMetrics, Held, HostText, InputEvent,
-	Key, KeyEvent, KeyPress, Keymap, Modifiers, PaintedText, Pencil, PencilAction, PencilGesture,
-	Physical, Pointer, PointerButton, PointerEvent, PointerSample, PointerType, PressFocus,
-	ScrollBehavior, ScrollBlock, ScrollPhase, SelectionSerializer, Shortcut, ShortcutError,
-	SourceCopy, SwipeDirection, SwipeKind, TextPos, WheelEvent,
+	EventKind, FieldBehavior, FieldLine, FieldMetrics, Held, HostText, InputEvent, Key, KeyEvent,
+	KeyPress, Keymap, Modifiers, PaintedText, Pencil, PencilAction, PencilGesture, Physical,
+	Pointer, PointerButton, PointerEvent, PointerSample, PointerType, PressFocus, ScrollBehavior,
+	ScrollBlock, ScrollPhase, SelectionSerializer, Shortcut, ShortcutError, SourceCopy,
+	SwipeDirection, SwipeKind, TextPos, WheelEvent,
 	spelling::{Misspelling, SpellChecker, SpellRequest},
 };
 pub use items::{
@@ -209,6 +211,7 @@ pub use style::{Cascade, DeclStatus, InheritedTrace, TracedBlock, TracedDeclarat
 pub use tree::{
 	AttrValue, Dirty, Document, ElementState, ImageKey, Node, NodeId, NodeKind, Nodes, Tag,
 };
+pub use visibility::ItemMeasure;
 pub use wheel_scroll::WheelScroll;
 
 /// Helpers reached through `$crate` by `ui!`, `sheet!` and `css!`.

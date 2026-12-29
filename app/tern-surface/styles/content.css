@@ -1224,11 +1224,10 @@
 		margin-left: calc(-1 * var(--sf-cw, 7.2px) - 3px);
 		padding-left: calc(var(--sf-cw, 7.2px) + 3px);
 	}
-	/* a clamped command lays out only the rows near its clip: the panes hold their height, so the
-	   rows far past it stand in at a line (shell.rs render clamps a long one before it lays out) */
-	.sf-shell.clamped .sf-shell-panes > :is(.sf-shell-original, .sf-shell-visual) > .sf-shell-row {
+	/* a long command styles and lays out only the lines near its clip or the view, clamped or
+	   expanded, a group at a time (shell.rs GROUP): the rest stand in at their estimated height */
+	.sf-shell-group {
 		content-visibility: auto;
-		contain-intrinsic-height: auto var(--sf-lh);
 	}
 	.sf-shell.clamped.sv-below .sf-shell-panes {
 		mask-image: linear-gradient(180deg, #000 calc(100% - 2.2 * var(--sf-lh)), transparent);
@@ -1292,10 +1291,16 @@
 	}
 	/* a command still streaming in: its last line is provisional and the caret marks the write head,
 	   as in streaming Markdown */
-	.sf-shell.sv-stream .sf-shell-visual > .sf-shell-row:last-child .sf-shell-segment {
+	.sf-shell.sv-stream
+		:is(.sf-shell-visual, .sf-shell-group:last-child)
+		> .sf-shell-row:last-child
+		.sf-shell-segment {
 		opacity: 0.86;
 	}
-	.sf-shell.sv-stream .sf-shell-visual > .sf-shell-row:last-child .sf-shell-t::after {
+	.sf-shell.sv-stream
+		:is(.sf-shell-visual, .sf-shell-group:last-child)
+		> .sf-shell-row:last-child
+		.sf-shell-t::after {
 		content: '';
 		display: inline-block;
 		width: 2px;
@@ -1345,6 +1350,36 @@
 		min-height: var(--sf-lh);
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
+	}
+	/* a line of code and nothing else is one text (shell.rs draw_code), its tokens' colors painted
+	   over it, in the room the row's parts would leave it */
+	.sf-shell-row.sv-code {
+		display: block;
+		padding: 0 1.4em 0 calc(2 * var(--sf-shell-d, 0) * var(--sf-cw, 7.2px));
+	}
+	.sf-shell-row.sv-code:is(.mid, .tail) {
+		padding-right: 0;
+	}
+	.sf-shell.sv-long::highlight(tk-function) {
+		color: var(--omp-syntaxFunction, var(--tk-function));
+	}
+	.sf-shell.sv-long::highlight(tk-operator) {
+		color: var(--omp-syntaxOperator, var(--tk-operator));
+	}
+	.sf-shell.sv-long::highlight(tk-string) {
+		color: var(--omp-syntaxString, var(--tk-string));
+	}
+	.sf-shell.sv-long::highlight(tk-variable) {
+		color: var(--omp-syntaxVariable, var(--tk-variable));
+	}
+	.sf-shell.sv-long::highlight(tk-keyword) {
+		color: var(--omp-syntaxKeyword, var(--tk-keyword));
+	}
+	.sf-shell.sv-long::highlight(tk-number) {
+		color: var(--omp-syntaxNumber, var(--tk-number));
+	}
+	.sf-shell.sv-long::highlight(tk-comment) {
+		color: var(--omp-syntaxComment, var(--tk-comment));
 	}
 	/* failure × and the playhead hang in the segment's left padding: no gutter column */
 	.sf-shell-g {
@@ -1458,32 +1493,37 @@
 	   stage lights as one piece. The shown step (.sv-focus) keeps a calm accent tint and a thin
 	   underline, both in the ink's own alpha so they hold in light and dark; they layer under the
 	   running weight (.active), dimming and the failure × rather than replacing them, though a
-	   focused step stays readable while the rest of a running command dims. Notes and effects are
-	   only tooltips here. */
+	   focused step stays readable while the rest of a running command dims. Each line's run of a
+	   step (.sf-shell-step) wears both fills, never its segments: a script is one step of thousands
+	   of them, and a rule reaching them from .sv-step-hover would restyle each on every hover. Notes
+	   and effects are only tooltips here. */
 	.sf-shell.sv-steps .sv-step {
 		cursor: pointer;
 	}
-	.sf-shell.sv-steps .sf-shell-segment.sv-step-hover {
+	.sf-shell-step.sv-step-hover {
 		background: var(--fill-2);
 	}
-	.sf-shell.sv-steps .sf-shell-segment.sv-focus {
+	.sf-shell-step.sv-focus {
 		background: var(--accent-tint);
+	}
+	.sf-shell-step.sv-focus.sv-step-hover {
+		background: var(--accent-tint-strong);
+	}
+	.sf-shell.sv-steps .sv-focus > .sf-shell-segment {
 		text-decoration-line: underline;
 		text-decoration-color: var(--accent-ring);
 	}
-	.sf-shell.sv-steps .sf-shell-segment.sv-focus.sv-step-hover {
-		background: var(--accent-tint-strong);
-	}
 	.sf-shell.sv-steps:is(.sv-running, .sv-trailing)
 		.sf-shell-row
-		.sf-shell-segment.sv-focus:not(.active) {
+		.sv-focus
+		> .sf-shell-segment:not(.active) {
 		opacity: 0.8;
 	}
 	.sf-shell.sv-steps :is(.sf-shell-annotation, .sf-shell-effect) {
 		cursor: default;
 	}
 	@media (prefers-contrast: more) {
-		.sf-shell.sv-steps .sf-shell-segment.sv-focus {
+		.sf-shell.sv-steps .sv-focus > .sf-shell-segment {
 			text-decoration-color: var(--accent);
 		}
 	}
