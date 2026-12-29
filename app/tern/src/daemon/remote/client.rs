@@ -935,6 +935,12 @@ enum Ask {
 	/// The app came back to the front ([`Client::check_link`]): make sure
 	/// the connection still answers.
 	Check,
+	/// The mobile app entered the background: pause reconnect loops and relax
+	/// keep-alives to avoid waking the cellular/Wi-Fi radio.
+	Background,
+	/// The mobile app returned to the foreground: resume reconnects / liveness
+	/// checks.
+	Foreground,
 }
 
 /// The [`Transport`] of a remote client: requests queue for the link's
@@ -1006,6 +1012,14 @@ impl Transport for Remote {
 	fn check(&self) {
 		let _ = self.retry.send(Ask::Check);
 		self.tunnels.origins().relisten();
+	}
+
+	fn set_background(&self, background: bool) {
+		let _ = self.retry.send(if background {
+			Ask::Background
+		} else {
+			Ask::Foreground
+		});
 	}
 
 	fn page_proxy(&self, localhost: RemoteLocalhost) -> Option<PageProxy> {
@@ -1288,6 +1302,36 @@ const TICK: Duration = Duration::from_millis(250);
 /// as a live one answers the first keep-alive, a direct path's move to a
 /// fresh socket, or an initialised relay link's immediate check by then.
 const WAKE_STALL: Duration = Duration::from_millis(1500);
+/// How long a mobile client connection stays idle (no replies received and no
+/// requests sent) before relaxing its QUIC keep-alive from [`tls::KEEP_ALIVE`]
+/// (1 s) to [`tls::POWER_SAVE_KEEP_ALIVE`] (5 s), letting cellular and Wi-Fi
+/// radios sleep between packets.
+const MOBILE_IDLE_AFTER: Duration = Duration::from_secs(15);
+/// Keep-alive interval to use for a connection on a `mobile` client given
+/// whether the app is `backgrounded` and how long `idle` since the last
+/// application traffic.
+fn desired_keep_alive(
+	mobile: bool,
+	backgrounded: bool,
+	idle: Duration,
+	timeout: Duration,
+) -> Duration {
+	if !mobile {
+		return tls::KEEP_ALIVE;
+	}
+	if backgrounded || idle >= MOBILE_IDLE_AFTER {
+		// Keep comfortably below half the idle timeout so a single dropped
+		// keep-alive never expires the connection prematurely.
+		let cap = (timeout / 2).max(tls::KEEP_ALIVE);
+		tls::POWER_SAVE_KEEP_ALIVE.min(cap)
+	} else {
+		tls::KEEP_ALIVE
+	}
+}
+/// Stall silence threshold matching active `keep_alive` cadence and `rtt`.
+fn stall_window(rtt: Option<Duration>, keep_alive: Duration) -> Duration {
+	live::stall_after(rtt).max(keep_alive.saturating_mul(3))
+}
 /// How long [`Link::pump`] waits before it looks again at what the connection
 /// heard: a quarter of the silence that would count as a stall (`quiet`), at
 /// least [`TICK`], so a stall is noticed within a quarter of its window.
@@ -1519,9 +1563,10 @@ impl Link {
 				return;
 			},
 		};
+		let mut backgrounded = false;
 		loop {
 			let lost = match self
-				.pump(&dialer, &mut session, &shared, &mut requests, &mut retry)
+				.pump(&dialer, &mut session, &shared, &mut requests, &mut retry, &mut backgrounded)
 				.await
 			{
 				Pumped::Lost(why) => {
@@ -1547,7 +1592,7 @@ impl Link {
 				return;
 			}
 			match self
-				.reconnect(&mut dialer, &shared, &mut requests, &mut retry, lost)
+				.reconnect(&mut dialer, &shared, &mut requests, &mut retry, lost, &mut backgrounded)
 				.await
 			{
 				Some(next) => session = next,
@@ -1737,13 +1782,24 @@ impl Link {
 		shared: &Weak<Shared>,
 		requests: &mut mpsc::UnboundedReceiver<Outgoing>,
 		retry: &mut mpsc::UnboundedReceiver<Ask>,
+		backgrounded: &mut bool,
 	) -> Pumped {
 		// The first look is immediate; each look schedules the next
 		// ([`look_after`]).
 		let mut look = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+		let started = Instant::now();
 		// The datagrams received so far, when that count last moved, and
 		// whether the connection stalled since.
-		let mut watch = Watchdog::new(session.conn.received(), Instant::now());
+		let mut watch = Watchdog::new(session.conn.received(), started);
+		// Last application-level traffic (reply received or request sent).
+		let mut last_activity = started;
+		// Current keep-alive cadence configured on the connection.
+		let mobile = cfg!(not(hosts));
+		let mut keep_alive =
+			desired_keep_alive(mobile, *backgrounded, Duration::ZERO, self.options.timeout);
+		if keep_alive != tls::KEEP_ALIVE {
+			session.conn.set_keep_alive_interval(Some(keep_alive));
+		}
 		// The app came back to the front and nothing was heard since.
 		let mut woke = false;
 		// A frame is with the writer: the next request waits in the queue.
@@ -1759,6 +1815,11 @@ impl Link {
 					let Some(state) = shared.upgrade() else {
 						return Pumped::Done;
 					};
+					last_activity = Instant::now();
+					if mobile && !*backgrounded && keep_alive != tls::KEEP_ALIVE {
+						keep_alive = tls::KEEP_ALIVE;
+						session.conn.set_keep_alive_interval(Some(keep_alive));
+					}
 					session.histories.pass(reply, |r| state.apply(r));
 					while let Ok(more) = session.replies.try_recv() {
 						session.histories.pass(more, |r| state.apply(r));
@@ -1772,6 +1833,11 @@ impl Link {
 						if let Some(frame) = outgoing.current(shared) {
 							if session.frames.send(frame).is_err() {
 								return Pumped::Lost(gone());
+							}
+							last_activity = Instant::now();
+							if mobile && !*backgrounded && keep_alive != tls::KEEP_ALIVE {
+								keep_alive = tls::KEEP_ALIVE;
+								session.conn.set_keep_alive_interval(Some(keep_alive));
 							}
 							writing = true;
 						}
@@ -1788,17 +1854,51 @@ impl Link {
 						session.conn.close(0, b"bye");
 						return Pumped::Lost(String::from("send backlog exceeded"));
 					}
+					match ask {
+						Ask::Background => {
+							*backgrounded = true;
+							let target = desired_keep_alive(
+								mobile,
+								true,
+								last_activity.elapsed(),
+								self.options.timeout,
+							);
+							if target != keep_alive {
+								keep_alive = target;
+								session.conn.set_keep_alive_interval(Some(keep_alive));
+							}
+							continue;
+						},
+						Ask::Foreground => {
+							*backgrounded = false;
+							last_activity = Instant::now();
+							if keep_alive != tls::KEEP_ALIVE {
+								keep_alive = tls::KEEP_ALIVE;
+								session.conn.set_keep_alive_interval(Some(keep_alive));
+							}
+						},
+						Ask::Retry | Ask::Check => {},
+					}
 					if watch.is_stalled() {
 						tracing::info!(?ask, "remote link reconnecting as asked");
 						session.conn.close(0, b"bye");
 						return Pumped::Lost(String::from("reconnecting as asked"));
 					}
-					if ask == Ask::Check {
+					if matches!(ask, Ask::Check | Ask::Foreground) {
 						tracing::debug!("remote link checked after the app came back");
 						woke = true;
+						last_activity = Instant::now();
+						if keep_alive != tls::KEEP_ALIVE {
+							keep_alive = tls::KEEP_ALIVE;
+							session.conn.set_keep_alive_interval(Some(keep_alive));
+						}
 						watch.reset(session.conn.received(), Instant::now());
 						dialer.endpoints.rebind();
 						dialer.check_relay();
+						// Probe immediately so returning from a relaxed 5 s
+						// keep-alive answers within WAKE_STALL and rearms the
+						// tighter 1 s keep-alive timer right away.
+						session.conn.ping();
 						look.as_mut().reset(tokio::time::Instant::now() + look_after(WAKE_STALL));
 					}
 				},
@@ -1813,7 +1913,18 @@ impl Link {
 					}
 					let received = session.conn.received();
 					let now = Instant::now();
-					let quiet = if woke { WAKE_STALL } else { live::stall_after(rtt) };
+					let target_keep = desired_keep_alive(
+						mobile,
+						*backgrounded,
+						now.saturating_duration_since(last_activity),
+						self.options.timeout,
+					);
+					if target_keep != keep_alive && !woke {
+						keep_alive = target_keep;
+						session.conn.set_keep_alive_interval(Some(keep_alive));
+					}
+					let stall = stall_window(rtt, keep_alive);
+					let quiet = if woke { WAKE_STALL } else { stall };
 					look.as_mut().reset(tokio::time::Instant::now() + look_after(quiet));
 					if watch.moved(received) {
 						woke = false;
@@ -1870,6 +1981,7 @@ impl Link {
 		requests: &mut mpsc::UnboundedReceiver<Outgoing>,
 		retry: &mut mpsc::UnboundedReceiver<Ask>,
 		mut error: String,
+		backgrounded: &mut bool,
 	) -> Option<Session> {
 		let measured = match self.rtt.swap(0, Ordering::Relaxed) {
 			0 => None,
@@ -1877,9 +1989,26 @@ impl Link {
 		};
 		let mut retries = Retries::default();
 		loop {
-			// Asked while the last attempt ran: this one is the first again.
-			while retry.try_recv().is_ok() {
+			// Asked while the last attempt ran: track background/foreground
+			// state and restart retries when active.
+			while let Ok(ask) = retry.try_recv() {
+				match ask {
+					Ask::Background => *backgrounded = true,
+					Ask::Foreground => {
+						*backgrounded = false;
+						retries.restart();
+					},
+					Ask::Retry | Ask::Check => retries.restart(),
+				}
+			}
+			// Do not burn mobile battery redialing dead hosts while the app
+			// is backgrounded: sleep until foreground/retry or client drop.
+			if *backgrounded {
+				if wait_while_backgrounded(requests, retry, backgrounded).await {
+					return None;
+				}
 				retries.restart();
+				continue;
 			}
 			let attempt = retries.next_attempt();
 			tracing::debug!(attempt, "reconnecting remote client");
@@ -1889,7 +2018,7 @@ impl Link {
 				state.wake();
 			}
 			let backoff = live::backoff(attempt);
-			if wait_out(backoff, retry).await {
+			if wait_out(backoff, retry, backgrounded).await {
 				retries.restart();
 				continue;
 			}
@@ -1909,7 +2038,7 @@ impl Link {
 			let started = Instant::now();
 			let outcome = tokio::select! {
 				outcome = self.establish(dialer, shared, deadline, measured) => outcome,
-				() = came_back(retry, &mut retries) => continue,
+				() = came_back(retry, &mut retries, backgrounded) => continue,
 			};
 			match outcome {
 				Ok((session, welcome, timing)) => {
@@ -2562,25 +2691,78 @@ async fn beside(
 	Err(failed(failures))
 }
 
-/// Returns once the app came back to the front ([`Ask::Check`]). Any ask
-/// starts `retries` over.
-async fn came_back(retry: &mut mpsc::UnboundedReceiver<Ask>, retries: &mut Retries) {
+/// Returns once the app came back to the front ([`Ask::Check`] /
+/// [`Ask::Foreground`]) or entered the background ([`Ask::Background`], so an
+/// in-flight reconnect stops waking the radio).
+async fn came_back(
+	retry: &mut mpsc::UnboundedReceiver<Ask>,
+	retries: &mut Retries,
+	backgrounded: &mut bool,
+) {
 	while let Some(ask) = retry.recv().await {
-		retries.restart();
-		if ask == Ask::Check {
-			return;
+		match ask {
+			Ask::Background => {
+				*backgrounded = true;
+				return;
+			},
+			Ask::Foreground => {
+				*backgrounded = false;
+				retries.restart();
+				return;
+			},
+			Ask::Check => {
+				retries.restart();
+				return;
+			},
+			Ask::Retry => retries.restart(),
 		}
 	}
 	std::future::pending::<()>().await;
 }
 
 /// Waits out `backoff` before a reconnect attempt; true when the window
-/// asked meanwhile (on `retry`: the user's retry, or the app back in front),
-/// which ends it.
-async fn wait_out(backoff: Duration, retry: &mut mpsc::UnboundedReceiver<Ask>) -> bool {
+/// asked meanwhile (on `retry`: the user's retry, or the app leaving/returning
+/// to front), which ends the wait.
+async fn wait_out(
+	backoff: Duration,
+	retry: &mut mpsc::UnboundedReceiver<Ask>,
+	backgrounded: &mut bool,
+) -> bool {
 	tokio::select! {
 		() = tokio::time::sleep(backoff) => false,
-		Some(_) = retry.recv() => true,
+		Some(ask) = retry.recv() => {
+			match ask {
+				Ask::Background => *backgrounded = true,
+				Ask::Foreground => *backgrounded = false,
+				Ask::Retry | Ask::Check => {},
+			}
+			true
+		},
+	}
+}
+
+/// Waits without polling while the mobile app is backgrounded; returns `true`
+/// if the client closed in the meantime, `false` once resumed or retried.
+async fn wait_while_backgrounded(
+	requests: &mut mpsc::UnboundedReceiver<Outgoing>,
+	retry: &mut mpsc::UnboundedReceiver<Ask>,
+	backgrounded: &mut bool,
+) -> bool {
+	loop {
+		tokio::select! {
+			ask = retry.recv() => match ask {
+				Some(Ask::Background) => *backgrounded = true,
+				Some(Ask::Foreground | Ask::Check | Ask::Retry) => {
+					*backgrounded = false;
+					return false;
+				},
+				None => return true,
+			},
+			outgoing = requests.recv() => match outgoing {
+				Some(Outgoing::Close) | None => return true,
+				Some(_) => {},
+			},
+		}
 	}
 }
 
@@ -3106,9 +3288,11 @@ mod tests {
 			.build()
 			.expect("runtime");
 		runtime.block_on(async {
-			assert!(!wait_out(Duration::from_millis(10), &mut asked).await);
+			let mut backgrounded = false;
+			assert!(!wait_out(Duration::from_millis(10), &mut asked, &mut backgrounded).await);
+			assert!(!backgrounded);
 			client.reconnect();
-			let long = wait_out(Duration::from_secs(3600), &mut asked);
+			let long = wait_out(Duration::from_secs(3600), &mut asked, &mut backgrounded);
 			let ended = tokio::time::timeout(Duration::from_secs(30), long)
 				.await
 				.expect("the retry ends the wait");
@@ -3137,12 +3321,95 @@ mod tests {
 			.build()
 			.expect("runtime");
 		runtime.block_on(async {
+			let mut backgrounded = false;
 			client.check_link();
-			let long = wait_out(Duration::from_secs(3600), &mut asked);
+			let long = wait_out(Duration::from_secs(3600), &mut asked, &mut backgrounded);
 			let ended = tokio::time::timeout(Duration::from_secs(30), long)
 				.await
 				.expect("the check ends the wait");
 			assert!(ended, "the wait ended for the check");
+		});
+	}
+
+	/// Mobile clients relax QUIC keep-alives after idle or in the background
+	/// (capped to half the idle timeout) while desktop links keep 1 s
+	/// keep-alives, and the stall window scales proportionally so relaxed
+	/// links never false-stall.
+	#[test]
+	fn mobile_keep_alive_relaxes_when_idle_or_backgrounded_and_scales_stall_window() {
+		let timeout = Duration::from_secs(10);
+		// Desktop stays at 1 s regardless of idle or background flag.
+		assert_eq!(
+			desired_keep_alive(false, false, Duration::from_secs(60), timeout),
+			tls::KEEP_ALIVE
+		);
+		assert_eq!(desired_keep_alive(false, true, Duration::ZERO, timeout), tls::KEEP_ALIVE);
+
+		// Mobile starts at 1 s while active, relaxes to 5 s once idle or
+		// backgrounded.
+		assert_eq!(desired_keep_alive(true, false, Duration::from_secs(5), timeout), tls::KEEP_ALIVE);
+		assert_eq!(
+			desired_keep_alive(true, false, MOBILE_IDLE_AFTER, timeout),
+			tls::POWER_SAVE_KEEP_ALIVE
+		);
+		assert_eq!(
+			desired_keep_alive(true, true, Duration::ZERO, timeout),
+			tls::POWER_SAVE_KEEP_ALIVE
+		);
+		// Short custom timeout clamps relaxed keep-alive to timeout / 2.
+		assert_eq!(
+			desired_keep_alive(true, true, Duration::ZERO, Duration::from_secs(6)),
+			Duration::from_secs(3)
+		);
+		// Stall window is at least 3× the active keep-alive interval.
+		assert_eq!(stall_window(None, tls::KEEP_ALIVE), live::STALL);
+		assert_eq!(stall_window(None, tls::POWER_SAVE_KEEP_ALIVE), Duration::from_secs(15));
+	}
+
+	/// Entering the background pauses reconnect retries without waking the
+	/// radio until foreground returns (or the client closes).
+	#[test]
+	fn backgrounding_pauses_reconnect_wait_until_foreground_or_close() {
+		let (tx, mut requests) = mpsc::unbounded_channel();
+		let (retry, mut asked) = mpsc::unbounded_channel();
+		let rtt = Arc::new(AtomicU64::new(0));
+		let shared = Arc::new(Shared::new(Remote {
+			tx,
+			queued: Arc::new(BoundedQueue::new(SEND_BUDGET)),
+			rtt,
+			retry,
+			tunnels: Arc::default(),
+		}));
+		let client = Client::from_shared(shared);
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.expect("runtime");
+		runtime.block_on(async {
+			let mut backgrounded = false;
+			client.set_background(true);
+			assert!(wait_out(Duration::from_secs(3600), &mut asked, &mut backgrounded).await);
+			assert!(backgrounded);
+
+			// Backgrounded wait stays asleep until Foreground arrives.
+			let parked = wait_while_backgrounded(&mut requests, &mut asked, &mut backgrounded);
+			assert!(
+				tokio::time::timeout(Duration::from_millis(30), parked)
+					.await
+					.is_err(),
+				"must stay parked while backgrounded"
+			);
+
+			client.set_background(false);
+			let closed = wait_while_backgrounded(&mut requests, &mut asked, &mut backgrounded).await;
+			assert!(!closed, "foreground resumes reconnects");
+			assert!(!backgrounded);
+
+			// Closing the client wakes and terminates the background wait.
+			backgrounded = true;
+			client.detach();
+			let closed = wait_while_backgrounded(&mut requests, &mut asked, &mut backgrounded).await;
+			assert!(closed, "detach ends backgrounded wait");
 		});
 	}
 

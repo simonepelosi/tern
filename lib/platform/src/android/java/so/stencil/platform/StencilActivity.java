@@ -20,8 +20,10 @@ import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.media.ExifInterface;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
@@ -1149,6 +1151,29 @@ public final class StencilActivity extends NativeActivity {
             params.preferredDisplayModeId = mode;
             window.setAttributes(params);
         }
+    }
+
+    /**
+     * Called by native code on a background worker thread (power.rs): whether the device
+     * runs in Battery Saver mode or unplugged on battery.
+     */
+    public boolean isSavingPower() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && pm.isPowerSaveMode()) {
+                return true;
+            }
+            Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (battery != null) {
+                int plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
+                if (plugged == 0) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot read battery state", e);
+        }
+        return false;
     }
 
     /** Called by native code on the UI thread once the first native frame presented. */

@@ -155,6 +155,42 @@ impl Host {
 				.state
 				.frames
 				.configure(&self.state.activity, window, self.state.frame_gate.limit());
+			if let Some(rate) = self.effective_rate() {
+				self.state.frames.set_surface_rate(window, rate as f32);
+			}
+		}
+	}
+
+	/// Hints the display's seamless refresh rate while the app needs no more
+	/// (paced ambient animation or idle), letting an LTPO/120 Hz panel step
+	/// down to 30 or 60 Hz; `None` restores the user's frame limit (or the
+	/// display's full rate).
+	pub fn set_frame_rate(&mut self, hz: Option<f64>) {
+		if self.state.frame_rate.replace(hz) == hz {
+			return;
+		}
+		let Some(window) = self.state.window.borrow().as_ref() else {
+			return;
+		};
+		match self.effective_rate() {
+			Some(rate) => self.state.frames.set_surface_rate(window, rate as f32),
+			None => {
+				// Restore the display's full rate seamlessly (0.0 resets vote).
+				let period = self.state.frames.period();
+				let full = if period > 0 {
+					(1e9 / period as f64) as f32
+				} else {
+					0.0
+				};
+				self.state.frames.set_surface_rate(window, full);
+			},
+		}
+	}
+
+	fn effective_rate(&self) -> Option<f64> {
+		match (self.state.frame_rate.get(), self.state.frame_gate.limit()) {
+			(Some(a), Some(b)) => Some(a.min(b)),
+			(a, b) => a.or(b),
 		}
 	}
 

@@ -59,14 +59,17 @@ use crate::{
 	live,
 	relay::{self, RelayLink, proto},
 	tailscale,
-	tls::KEEP_ALIVE,
 };
 
 /// How many candidates an end advertises at most (and accepts from its
 /// peer: [`crate::tls`]'s transport says so to noq).
 pub const MAX_CANDIDATES: usize = 16;
-/// How often a connection with more than one path is looked at.
+/// How often a connection with more than one path is looked at while a new
+/// path is still settling.
 const TICK: Duration = Duration::from_millis(250);
+/// How often a connection with more than one path is looked at once all paths
+/// have settled, keeping CPU wakeups low while preserving stall detection.
+const SETTLED_TICK: Duration = Duration::from_secs(1);
 /// How long a dialer waits after its peer's first candidates before it
 /// probes them (more usually follow at once).
 const FIRST_ROUND: Duration = Duration::from_millis(100);
@@ -799,6 +802,7 @@ async fn run(weak: noq::WeakConnectionHandle, state: Arc<PathState>, side: Side,
 	let mut updates = Box::pin(quic.nat_traversal_updates());
 	let mut closed = Box::pin(quic.on_closed());
 	let mut advertise = book.state.advertise.subscribe();
+	let mut keep_alive_changed = book.state.keep_alive.subscribe();
 	let mut candidates_changed = book.direct.subscribe_candidates();
 	let mut observed_changed = book.direct.0.link.as_ref().map(RelayLink::observed_changes);
 	// The dialer advertises at once; the acceptor once authorised, which
@@ -832,6 +836,15 @@ async fn run(weak: noq::WeakConnectionHandle, state: Arc<PathState>, side: Side,
 			changed = advertise.changed(), if side == Side::Acceptor && !book.open => {
 				if changed.is_err() {
 					return;
+				}
+			},
+			changed = keep_alive_changed.changed() => {
+				if changed.is_ok() {
+					let _ = keep_alive_changed.borrow_and_update();
+					if let Some(quic) = weak.upgrade() {
+						book.apply(&quic);
+					}
+					continue;
 				}
 			},
 			changed = candidates_changed.changed(), if book.open => {
@@ -888,10 +901,26 @@ impl Book {
 			.is_some_and(|track| track.relayed)
 	}
 
-	/// When the task should look again by itself: every [`TICK`] while the
-	/// connection has more than one path, and when a round is due.
+	/// When the task should look again by itself: [`TICK`] while new paths
+	/// are pending or settling, [`SETTLED_TICK`] once multiple paths are
+	/// settled (scaled up when keep-alive is relaxed), and when a round is due.
 	fn wake(&self, now: Instant) -> Option<Instant> {
-		let tick = (self.paths.len() >= 2 || !self.pending.is_empty()).then_some(now + TICK);
+		let tick = if !self.pending.is_empty() {
+			Some(now + TICK)
+		} else if self.paths.len() >= 2 {
+			let settling = self
+				.paths
+				.values()
+				.any(|track| !track.relayed && track.samples < SETTLED);
+			let step = if settling {
+				TICK
+			} else {
+				SETTLED_TICK.max(*self.state.keep_alive.borrow() / 2)
+			};
+			Some(now + step)
+		} else {
+			None
+		};
 		match (tick, self.round_at) {
 			(Some(tick), Some(round)) => Some(tick.min(round)),
 			(tick, round) => tick.or(round),
@@ -975,7 +1004,8 @@ impl Book {
 				// kept alive by the dialer (the acceptor hears its pings).
 				let _ = path.set_max_idle_timeout(Some(DIRECT_IDLE));
 				if self.side == Side::Dialer {
-					let _ = path.set_keep_alive_interval(Some(KEEP_ALIVE));
+					let keep = *self.state.keep_alive.borrow();
+					let _ = path.set_keep_alive_interval(Some(keep));
 				}
 			}
 			let rx = path.stats().udp_rx.datagrams;
@@ -997,7 +1027,9 @@ impl Book {
 			if rtt.is_some() {
 				track.samples = track.samples.saturating_add(1);
 			}
-			let silent = !track.relayed && now.duration_since(track.heard) >= live::stall_after(rtt);
+			let keep = *self.state.keep_alive.borrow();
+			let stall = live::stall_after(rtt).max(keep.saturating_mul(3));
+			let silent = !track.relayed && now.duration_since(track.heard) >= stall;
 			// A silent direct path is closed, unless it is the last one: its
 			// packets in flight are sent again on the paths left.
 			if silent && path.close().is_ok() {
@@ -1077,6 +1109,7 @@ impl Book {
 	/// status, and publishes it.
 	fn apply(&self, quic: &noq::Connection) {
 		let relayed_selected = self.relayed_selected();
+		let active_keep = *self.state.keep_alive.borrow();
 		for (&id, track) in &self.paths {
 			let Some(path) = quic.path(id) else {
 				continue;
@@ -1087,11 +1120,17 @@ impl Book {
 				PathStatus::Backup
 			};
 			let _ = path.set_status(status);
-			if track.relayed && self.side == Side::Dialer {
-				let keep = if relayed_selected {
-					KEEP_ALIVE
+			if self.side == Side::Dialer {
+				let keep = if track.relayed {
+					if relayed_selected {
+						active_keep
+					} else {
+						STANDBY_KEEP_ALIVE.max(active_keep)
+					}
+				} else if Some(id) == self.selected {
+					active_keep
 				} else {
-					STANDBY_KEEP_ALIVE
+					STANDBY_KEEP_ALIVE.max(active_keep)
 				};
 				let _ = path.set_keep_alive_interval(Some(keep));
 			}
@@ -1456,6 +1495,28 @@ mod tests {
 		book.selected = Some(PathId::from(1_u32));
 		assert!(!book.round_due(false, false, later + LAZY_EVERY));
 		assert_eq!(book.round_at, None, "a direct path carries the connection");
+	}
+
+	/// Once all direct paths are settled, the multipath book ticks at
+	/// [`SETTLED_TICK`] (and scales up with relaxed keep-alive) rather than
+	/// waking the CPU every 250 ms.
+	#[test]
+	fn settled_multipath_book_slows_its_wake_cadence() {
+		let now = Instant::now();
+		let mut book = book(Side::Dialer, now);
+		// Unsettled direct path (0 samples < SETTLED) keeps fast 250 ms tick.
+		assert_eq!(book.wake(now), Some(now + TICK));
+		// Once settled, drops to SETTLED_TICK (1 s).
+		for track in book.paths.values_mut() {
+			track.samples = SETTLED;
+		}
+		assert_eq!(book.wake(now), Some(now + SETTLED_TICK));
+		// Under relaxed 5 s keep-alive, scales up to half keep-alive (2.5 s).
+		book
+			.state
+			.keep_alive
+			.send_replace(crate::tls::POWER_SAVE_KEEP_ALIVE);
+		assert_eq!(book.wake(now), Some(now + crate::tls::POWER_SAVE_KEEP_ALIVE / 2));
 	}
 }
 

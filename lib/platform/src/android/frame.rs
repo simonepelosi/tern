@@ -126,6 +126,19 @@ impl Frames {
 		}
 	}
 
+	/// Updates the surface's preferred frame rate vote without touching
+	/// window display modes: lightweight, seamless LTPO/VRR rate step-down
+	/// while the app is quiet or running paced ambient animation.
+	pub fn set_surface_rate(&self, window: &NativeWindow, hz: f32) {
+		if let Some(set_rate) = self.set_rate {
+			// SAFETY: the window is live; 0 is FRAME_RATE_COMPATIBILITY_DEFAULT.
+			let result = unsafe { set_rate(window.ptr().as_ptr(), hz, 0) };
+			if result != 0 {
+				tracing::debug!(result, hz, "cannot update the preferred display rate");
+			}
+		}
+	}
+
 	/// Votes for the highest refresh at the surface's resolution, lowered to
 	/// the user cap. The OS still chooses the rate (including battery and
 	/// thermal limits). Called again when the display's configuration changes:

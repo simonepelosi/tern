@@ -28,6 +28,10 @@ versions (`src/changelog.rs`).
 
 - Her voice follows your preferences in `USER.md`, talks about one task at a time, and passes on your yes or no instead of answering for you
 
+#### iOS & Android
+
+- Reduced mobile battery usage: ProMotion and 120 Hz Android displays step down when idle, Android detects battery and Battery Saver mode to pace animations, idle or backgrounded remote connections relax keep-alives and pause reconnect loops, and background transitions suspend frames and skip redundant wake grace when push notifications are already active
+
 ### Fixed
 
 - Reconnecting or waking panes whose programs bring many stylesheets could freeze the window when a lot was open

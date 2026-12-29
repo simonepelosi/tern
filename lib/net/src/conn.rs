@@ -123,12 +123,14 @@ impl ActivePath {
 pub struct PathState {
 	/// Whether a task selects the path (else it is the handshake's, read
 	/// each time).
-	live:          bool,
+	live:           bool,
 	/// The selected path.
-	pub active:    watch::Sender<ActivePath>,
+	pub active:     watch::Sender<ActivePath>,
 	/// Set once the application authorised the peer
 	/// ([`Conn::advertise_direct`]).
-	pub advertise: watch::Sender<bool>,
+	pub advertise:  watch::Sender<bool>,
+	/// Preferred keep-alive interval for the selected path.
+	pub keep_alive: watch::Sender<Duration>,
 }
 
 impl PathState {
@@ -136,9 +138,10 @@ impl PathState {
 	/// `active`.
 	pub fn live(active: ActivePath) -> Self {
 		Self {
-			live:      true,
-			active:    watch::channel(active).0,
-			advertise: watch::channel(false).0,
+			live:       true,
+			active:     watch::channel(active).0,
+			advertise:  watch::channel(false).0,
+			keep_alive: watch::channel(tls::KEEP_ALIVE).0,
 		}
 	}
 
@@ -146,9 +149,10 @@ impl PathState {
 	fn fixed(quic: &noq::Connection) -> Self {
 		let active = ActivePath::of(quic, PathId::ZERO);
 		Self {
-			live:      false,
-			active:    watch::channel(active).0,
-			advertise: watch::channel(false).0,
+			live:       false,
+			active:     watch::channel(active).0,
+			advertise:  watch::channel(false).0,
+			keep_alive: watch::channel(tls::KEEP_ALIVE).0,
 		}
 	}
 }
@@ -204,6 +208,27 @@ impl Conn {
 	/// for a connection without such a task.
 	pub fn advertise_direct(&self) {
 		self.paths.advertise.send_replace(true);
+	}
+
+	/// Sets the keep-alive interval on the active path (and notifies the
+	/// direct-path manager, if running, so newly selected paths honour the
+	/// same cadence). `None` restores [`tls::KEEP_ALIVE`].
+	pub fn set_keep_alive_interval(&self, interval: Option<Duration>) {
+		let target = interval.unwrap_or(tls::KEEP_ALIVE);
+		self.paths.keep_alive.send_replace(target);
+		let id = self.active().id;
+		if let Some(path) = self.quic.path(id) {
+			let _ = path.set_keep_alive_interval(Some(target));
+		}
+	}
+
+	/// Sends an immediate QUIC `PING` on the active path, prompting an ACK
+	/// and rearming the path's keep-alive timer with the current interval.
+	pub fn ping(&self) {
+		let id = self.active().id;
+		if let Some(path) = self.quic.path(id) {
+			let _ = path.ping();
+		}
 	}
 
 	/// The noq connection, for what this type does not wrap.

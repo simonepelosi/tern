@@ -3286,6 +3286,14 @@ impl Client {
 		self.shared.transport.check();
 	}
 
+	/// Tells a network link whether the app is in the background (`true`) or
+	/// foreground (`false`). In the background, reconnect loops pause instead
+	/// of waking mobile radios repeatedly; returning to foreground resumes and
+	/// checks the link. Nothing for a local daemon.
+	pub fn set_background(&self, background: bool) {
+		self.shared.transport.set_background(background);
+	}
+
 	/// Whether the daemon (as its last welcome said) samples its machine's
 	/// processes for a window ([`Client::procs_session`]).
 	pub fn runs_procs(&self) -> bool {
@@ -3576,6 +3584,25 @@ impl Transport for Recorder {
 	}
 }
 
+/// Keeps every [`Transport::set_background`] transition (tests).
+#[cfg(all(test, desktop))]
+struct BackgroundRecorder(Arc<Mutex<Vec<bool>>>);
+
+#[cfg(all(test, desktop))]
+impl Transport for BackgroundRecorder {
+	fn send(&self, _request: &Request) {}
+
+	fn close(&self) {}
+
+	fn rtt(&self) -> Option<Duration> {
+		None
+	}
+
+	fn set_background(&self, background: bool) {
+		self.0.lock().push(background);
+	}
+}
+
 /// The screen, or its `outline`, a daemon's snapshot `bytes` hold; `None`
 /// when they do not read.
 fn decode(bytes: &[u8], config: Config, outline: bool) -> Option<Screen> {
@@ -3594,6 +3621,15 @@ pub(crate) fn recording(level: u32, room: Option<Room>) -> (Client, Arc<Mutex<Ve
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, level, room);
 	(Client::from_shared(shared), sent)
+}
+
+/// A test client that logs every [`Client::set_background`] call.
+#[cfg(all(test, desktop))]
+pub(crate) fn recording_background(level: u32) -> (Client, Arc<Mutex<Vec<bool>>>) {
+	let background = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(BackgroundRecorder(Arc::clone(&background))));
+	shared.welcomed(0, level, None);
+	(Client::from_shared(shared), background)
 }
 
 /// [`recording`] for a phone, which shows every window's sessions

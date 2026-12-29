@@ -314,7 +314,7 @@ pub struct DocWindow<D: Doc> {
 	#[cfg(any(target_os = "macos", target_os = "linux"))]
 	unpaced_hold:           Option<f64>,
 	/// The display link's cap as last set ([`Host::set_frame_rate`]).
-	#[cfg(target_os = "macos")]
+	#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 	display_hz:             Option<f64>,
 	/// The latest host pointer move not yet dispatched, with its host event
 	/// time: moves arrive faster than frames and each one hit-tests, so only
@@ -895,7 +895,7 @@ impl<D: Doc> DocWindow<D> {
 	}
 
 	/// Caps the display at `hz` (`None`: its full rate) when that changed.
-	#[cfg(target_os = "macos")]
+	#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 	fn cap_display(&mut self, host: &mut Host, hz: Option<f64>) {
 		if self.display_hz != hz {
 			self.display_hz = hz;
@@ -1029,7 +1029,7 @@ impl<D: Doc> DocWindow<D> {
 			paced: true,
 			#[cfg(any(target_os = "macos", target_os = "linux"))]
 			unpaced_hold: None,
-			#[cfg(target_os = "macos")]
+			#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 			display_hz: None,
 			pending_move: None,
 			scrolls: Resampler::default(),
@@ -2057,7 +2057,7 @@ impl<D: Doc> DocWindow<D> {
 	/// An event or wake can retire another image long after the window
 	/// left the screen. No frame need follow to hand it back.
 	fn trim_after_turn(&mut self, host: &mut Host, pending: bool) {
-		#[cfg(target_os = "macos")]
+		#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 		let pending = pending || self.doc.ui().has_removed_images();
 		if pending {
 			self.trim_unseen(host);
@@ -2088,13 +2088,13 @@ impl<D: Doc> DocWindow<D> {
 				return;
 			}
 		}
-		#[cfg(target_os = "macos")]
+		#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 		self.doc.ui().release_removed_images(&mut self.renderer);
 		if std::mem::take(&mut self.left_screen) {
 			self.renderer.release_spares(&self.gpu);
 		}
 		trim(&mut self.renderer, &self.gpu, &mut self.short_of_memory, host);
-		#[cfg(target_os = "macos")]
+		#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 		{
 			let proxy = host.proxy();
 			self.trim_waits = self.renderer.when_images_idle(move || proxy.wake());
@@ -2132,6 +2132,7 @@ impl<D: Doc> DocWindow<D> {
 		match event {
 			Event::Power(PowerEvent::Resume | PowerEvent::DisplayWake) => self.woke = true,
 			Event::Power(PowerEvent::LowMemory) => self.short_of_memory = true,
+			Event::AppPhase(stencil_platform::AppPhase::Background) => self.left_screen = true,
 			_ => {},
 		}
 		// A forwarded launch: its arguments, then its open requests.
@@ -2859,8 +2860,9 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		let paced = self.paced(self.now);
 		let next = (more && visible) || self.scrolls.pending() || (ticking && paced.is_none());
 		// Only paced work (or nothing) pending and no input for a while: the
-		// display may refresh at the motion rate.
-		#[cfg(target_os = "macos")]
+		// display may refresh at the motion rate (ProMotion on macOS/iOS,
+		// LTPO/VRR surface vote on Android).
+		#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 		{
 			let quiet = self.now - self.input_at >= INPUT_HOLD_MS;
 			let policy = self.doc.ui().frame_policy();
@@ -2908,7 +2910,7 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		self.perf.event();
 		if interactive(&event) {
 			self.input_at = (host.now() - self.start) * 1000.0;
-			#[cfg(target_os = "macos")]
+			#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 			self.cap_display(host, None);
 		}
 		self.a11y_acted |= echoed(&event);
@@ -2938,7 +2940,11 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		let handled = self.timed(host, event, host.event_time());
 		self.sync(host);
 		self.deliver_queued(host);
-		host.request_frame();
+		if !cfg!(target_os = "ios") || on_screen(host) {
+			host.request_frame();
+		} else {
+			self.stale = true;
+		}
 		self.trim_after_turn(host, self.left_screen || self.short_of_memory);
 		handled
 	}
@@ -2977,7 +2983,11 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		let wait = self.paced(now).unwrap_or(0.0);
 		self.deliver_queued(host);
 		self.trim_after_turn(host, self.trim_waits);
-		host.request_frame_after(wait);
+		if !cfg!(target_os = "ios") || on_screen(host) {
+			host.request_frame_after(wait);
+		} else {
+			self.stale = true;
+		}
 	}
 }
 

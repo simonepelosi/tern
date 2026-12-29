@@ -120,6 +120,7 @@ pub(super) fn deliver_or_start(mtm: MainThreadMarker, event: Event) {
 		&& let Some((controller, app)) = prepare(mtm)
 	{
 		tracing::info!("app started without a window");
+		controller.stencil().set_backgrounded(true);
 		EARLY.with_borrow_mut(|early| early.insert(0, Event::AppPhase(AppPhase::Background)));
 		attach(controller, app);
 	}
@@ -317,6 +318,9 @@ define_class!(
 		#[unsafe(method(sceneDidBecomeActive:))]
 		fn did_become_active(&self, _scene: &UIScene) {
 			tracing::debug!("scene active");
+			if let Some(view) = view() {
+				view.set_backgrounded(false);
+			}
 			deliver(Event::WindowFocus(true));
 			if let Some(view) = view() {
 				view.activated();
@@ -339,13 +343,19 @@ define_class!(
 		fn will_enter_foreground(&self, _scene: &UIScene) {
 			tracing::debug!("app entering foreground");
 			grace::end();
+			if let Some(view) = view() {
+				view.set_backgrounded(false);
+			}
 		}
 
 		#[unsafe(method(sceneDidEnterBackground:))]
 		fn did_enter_background(&self, _scene: &UIScene) {
 			tracing::debug!("app entered background");
-			grace::entered_background();
+			if let Some(view) = view() {
+				view.set_backgrounded(true);
+			}
 			deliver(Event::AppPhase(AppPhase::Background));
+			grace::entered_background();
 		}
 
 		#[unsafe(method(scene:openURLContexts:))]

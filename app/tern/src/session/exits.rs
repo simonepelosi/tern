@@ -46,6 +46,17 @@ impl super::Session {
 		self.exits.active = active;
 		self.exits.save();
 	}
+
+	/// Tells remote links whether the phone app is in the background (`true`,
+	/// pausing reconnect loops and relaxing keep-alives so the radio sleeps)
+	/// or back on screen (`false`, resuming reconnects and liveness checks).
+	/// Kept distinct from [`Self::set_app_active`] so transient `Inactive`
+	/// states (Control Center, alerts, split-screen) do not pause links.
+	pub(crate) fn set_app_backgrounded(&self, backgrounded: bool) {
+		for client in self.clients() {
+			client.set_background(backgrounded);
+		}
+	}
 }
 
 impl Exits {

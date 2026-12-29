@@ -44,6 +44,11 @@ pub(in crate::daemon) trait Transport: Send + Sync {
 	/// and its pages' loopback servers listen again; nothing for a local
 	/// socket.
 	fn check(&self) {}
+	/// The mobile app entered the background (`true`) or came back to the
+	/// front (`false`): in the background, a reconnecting network link pauses
+	/// retries instead of waking the radio every 2 s, and active connections
+	/// relax keep-alives; nothing for a local socket.
+	fn set_background(&self, _background: bool) {}
 	/// The proxy that loads pages through a network link's host, started
 	/// the first time, connecting loopback names and addresses on the
 	/// machine `localhost` says ([`Client::page_proxy`]); `None` for a local

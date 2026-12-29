@@ -4,8 +4,10 @@
 //! `IOKit` which power source provides (`IOPSGetProvidingPowerSourceType`)
 //! and `NSProcessInfo` for Low Power Mode; iOS asks `NSProcessInfo` and,
 //! on the main thread, `UIDevice` whether it is unplugged; Windows
-//! `GetSystemPowerStatus`; Linux reads `/sys/class/power_supply`. Android
-//! and the web report never saving.
+//! `GetSystemPowerStatus`; Linux reads `/sys/class/power_supply`; Android
+//! asks `PowerManager.isPowerSaveMode()` and `BatteryManager`
+//! (`EXTRA_PLUGGED` via `StencilActivity.isSavingPower`) on the background
+//! refresh worker. The web reports never saving.
 //!
 //! The window runtime asks on every frame of an animating window (to pace
 //! endless repaint-only animations), so the answer is kept process-wide for
@@ -310,9 +312,26 @@ mod imp {
 
 #[cfg(target_os = "android")]
 mod imp {
-	/// No query on Android: never saving.
-	pub(super) const fn saving_power() -> bool {
-		false
+	use jni::{JavaVM, jni_sig, jni_str, objects::JObject};
+
+	/// Whether Android is in Battery Saver (`PowerManager.isPowerSaveMode`) or
+	/// running unplugged on battery (`BatteryManager.EXTRA_PLUGGED == 0`).
+	/// Runs on the background blocking pool (`Qos::Utility`), never blocking
+	/// the main render loop.
+	pub(super) fn saving_power() -> bool {
+		let Some(app) = crate::android::activity() else {
+			return false;
+		};
+		// SAFETY: the activity owns the VM for the process's lifetime.
+		let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+		vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+			// SAFETY: borrow the glue's global activity reference without deleting
+			// it.
+			let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
+			env.call_method(&activity, jni_str!("isSavingPower"), jni_sig!("()Z"), &[])?
+				.z()
+		})
+		.unwrap_or(false)
 	}
 }
 

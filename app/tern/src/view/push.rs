@@ -396,31 +396,49 @@ fn open_surface(app: &mut Tern, host: HostId) {
 	super::notices::bring_forward(app, live::waiting(&app.session, host));
 }
 
+/// Whether `pushed` already covers every notification `agents` wants for
+/// host `host`: when the host pushes via APNs/FCM directly, holding the phone
+/// awake in the background for 30 s burns battery without adding alerts.
+fn push_covers_all(agents: &AgentSettings, pushed: &[(HostId, Pushes)], host: HostId) -> bool {
+	let Some((_, its)) = pushed.iter().find(|(id, _)| *id == host) else {
+		return false;
+	};
+	(!agents.notify_needs_attention || its.needs) && (!agents.notify_turn_finished || its.turns)
+}
+
 /// Whether the app asks the system to keep it running a while after it
 /// leaves the screen (`System::set_background_grace`): exactly while that
 /// can matter. Something would notify (Needs attention or Turn finished is
-/// on) about a connected remote host ([`super::notices::asks_ahead`]), and
-/// a program in one of that host's `panes` is under way, so it may start
-/// waiting or finish just after the user looked away. An idle app asks for
-/// nothing and is suspended as usual.
-fn grace(agents: &AgentSettings, hosts: &[Host], panes: &[Pane]) -> bool {
+/// on) about a connected remote host ([`super::notices::asks_ahead`]), a
+/// program in one of that host's `panes` is under way, and that host is not
+/// already pushing those alerts itself via APNs/FCM (`pushed`). An idle app
+/// — or one whose hosts already push — lets the OS suspend it immediately.
+fn grace(
+	agents: &AgentSettings,
+	hosts: &[Host],
+	panes: &[Pane],
+	pushed: &[(HostId, Pushes)],
+) -> bool {
 	super::notices::asks_ahead(agents, hosts)
 		&& panes.iter().any(|pane| {
+			let host = host_of(pane.id);
 			pane.busy()
-				&& hosts.iter().any(|h| {
-					h.id == host_of(pane.id) && !h.is_local() && h.link.state == HostState::Connected
-				})
+				&& !push_covers_all(agents, pushed, host)
+				&& hosts
+					.iter()
+					.any(|h| h.id == host && !h.is_local() && h.link.state == HostState::Connected)
 		})
 }
 
 /// Asks the system to keep the app running a while after it leaves the
-/// screen, or lets it go: while a host's program is under way ([`grace`]),
-/// and until every answer from a live surface's button was posted, which
-/// the system may have launched the app for.
+/// screen, or lets it go: while a host's program is under way without push
+/// coverage ([`grace`]), and until every answer from a live surface's button
+/// was posted, which the system may have launched the app for.
 fn hold(app: &mut Tern) {
+	let pushed = pushing(app);
 	let session = &app.session;
-	let on =
-		app.push.posting > 0 || grace(&session.settings.agents, session.hosts(), &session.panes);
+	let on = app.push.posting > 0
+		|| grace(&session.settings.agents, session.hosts(), &session.panes, &pushed);
 	app.system.set_background_grace(on);
 }
 
@@ -1114,9 +1132,9 @@ mod tests {
 	fn grace_is_asked_only_while_a_connected_hosts_program_is_under_way() {
 		use crate::session::Running;
 
-		/// Whether session `s` asks for the grace.
+		/// Whether session `s` asks for the grace without push coverage.
 		fn asks(s: &Session) -> bool {
-			grace(&s.settings.agents, s.hosts(), &s.panes)
+			grace(&s.settings.agents, s.hosts(), &s.panes, &[])
 		}
 
 		/// Starts (`on`) or ends a command in pane `pane`.
@@ -1157,6 +1175,19 @@ mod tests {
 		assert!(!asks(&s), "a host that is not connected says nothing");
 		s.set_host_state(host, HostState::Connected);
 		assert!(asks(&s));
+
+		// When the host already pushes the configured alerts via APNs/FCM,
+		// skip the 30 s background grace so the phone suspends immediately.
+		let full_push = [(host, Pushes { needs: true, turns: true })];
+		assert!(
+			!grace(&s.settings.agents, s.hosts(), &s.panes, &full_push),
+			"push-covered host needs no background grace"
+		);
+		let needs_only = [(host, Pushes { needs: true, turns: false })];
+		assert!(
+			grace(&s.settings.agents, s.hosts(), &s.panes, &needs_only),
+			"turn_finished is enabled without push coverage, so grace still applies"
+		);
 
 		run(&mut s, remote, false);
 		assert!(!asks(&s), "the agent finished: an idle app is not kept running");

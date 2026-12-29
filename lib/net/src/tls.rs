@@ -75,6 +75,12 @@ use crate::{NodeKey, hybrid::HybridKey};
 /// gives the client something to hear every second, so silence means a
 /// stalled path: see [`live`](crate::live)).
 pub const KEEP_ALIVE: Duration = Duration::from_secs(1);
+/// Relaxed keep-alive interval on idle or backgrounded mobile links.
+///
+/// Lets cellular and Wi-Fi radios enter sleep states instead of transmitting
+/// every second, while staying well under the 10–30 s idle timeout and
+/// standard 30–60 s NAT bindings.
+pub const POWER_SAVE_KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// The QUIC datagrams a connection buffers for its application
 /// ([`crate::direct`]'s candidates datagrams).
 const DATAGRAM_BUFFER: usize = 4096;
@@ -494,14 +500,15 @@ pub(crate) fn transport(opts: &TlsOpts, bidi: u32, uni: u32) -> TransportConfig 
 	let mut mtu = MtuDiscoveryConfig::default();
 	mtu.upper_bound(opts.max_udp_payload);
 	config.mtu_discovery_config(Some(mtu));
-	config.keep_alive_interval(Some(KEEP_ALIVE));
+	// Use per-path default keep-alive rather than a fixed connection-wide
+	// interval so callers can relax/tighten keep-alive dynamically at runtime
+	// (`Conn::set_keep_alive_interval`, e.g. on mobile battery/idle) without
+	// rebuilding the connection.
+	config.default_path_keep_alive_interval(Some(KEEP_ALIVE));
 	config.max_concurrent_multipath_paths(crate::direct::MAX_PATHS);
 	config.max_remote_nat_traversal_addresses(
 		u8::try_from(crate::direct::MAX_CANDIDATES).unwrap_or(u8::MAX),
 	);
-	// No per-path keep-alive or idle timeout by default: a connection on
-	// one path lives and dies by the connection's own (as without
-	// multipath); `crate::direct` sets them on the paths it adds.
 	// Datagrams carry only a dialer's direct candidates (a few hundred
 	// bytes), which the acceptor reads now and then.
 	config.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
@@ -604,7 +611,12 @@ fn server_config_on(
 	tls.max_early_data_size = if opts.early_data { u32::MAX } else { 0 };
 	let quic = QuicServerConfig::try_from(tls).map_err(|e| io::Error::other(e.to_string()))?;
 	let mut config = noq::ServerConfig::with_crypto(Arc::new(quic));
-	config.transport_config(Arc::new(transport(opts, opts.bidi, opts.uni)));
+	let mut server_transport = transport(opts, opts.bidi, opts.uni);
+	// Only the dialing client sends keep-alives; the accepting server answers
+	// them with ACKs and lets mobile clients relax their radio cadence without
+	// server-side 1 s pings waking the phone every second.
+	server_transport.default_path_keep_alive_interval(None);
+	config.transport_config(Arc::new(server_transport));
 	Ok(config)
 }
 
@@ -1785,5 +1797,46 @@ mod tests {
 		}
 		let stats = dialed.link_stats();
 		assert!(stats.cwnd >= INITIAL_WINDOW, "the window after keystrokes: {stats}");
+	}
+
+	/// Relaxing the client's keep-alive interval reduces idle UDP datagrams
+	/// on the wire because the server sends no keep-alives of its own, while
+	/// the connection stays alive and `ping()` elicits an immediate reply.
+	#[tokio::test]
+	async fn relaxed_keep_alive_reduces_idle_packets_and_ping_wakes_immediately() {
+		let opts = node_opts();
+		let key = NodeKey::generate_ephemeral().expect("key");
+		let config = server_config(&key, &opts).expect("server config");
+		let server =
+			noq::Endpoint::server(config, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind");
+		let config = client_config(vec![key.fingerprint().to_owned()], Arc::default(), &opts)
+			.expect("client config");
+		let client = client();
+		let dialing = client
+			.connect_with(config, server.local_addr().expect("addr"), "node")
+			.expect("dial");
+		let (dialed, accepted) = tokio::join!(dialing, accept(&server));
+		let dialed = Conn::from(dialed.expect("dialed"));
+		let _host = accepted.expect("accepted");
+
+		// Switch to relaxed 5 s keep-alive and rearm the timer with a ping.
+		dialed.set_keep_alive_interval(Some(POWER_SAVE_KEEP_ALIVE));
+		dialed.ping();
+		tokio::time::sleep(Duration::from_millis(150)).await;
+		let before = dialed.received();
+		// Over 2.2 s of silence, a 1 s keep-alive (or a server sending its
+		// own 1 s keep-alive) would deliver >= 2 datagrams; with 5 s client
+		// keep-alive and no server keep-alive, zero datagrams arrive.
+		tokio::time::sleep(Duration::from_millis(2_200)).await;
+		let during_idle = dialed.received() - before;
+		assert_eq!(during_idle, 0, "expected zero keep-alive packets over 2.2 s at 5 s cadence");
+		assert!(dialed.close_reason().is_none(), "connection stays alive");
+
+		// Restoring 1 s keep-alive and sending an immediate ping elicits an
+		// ACK well within WAKE_STALL.
+		dialed.set_keep_alive_interval(None);
+		dialed.ping();
+		tokio::time::sleep(Duration::from_millis(150)).await;
+		assert!(dialed.received() > before, "immediate ping after foreground return elicits a reply");
 	}
 }

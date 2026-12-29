@@ -335,10 +335,20 @@ const fn active(phase: Option<AppPhase>, focused: bool) -> bool {
 /// sees are removed: the focused pane's, and those whose inbox entries are
 /// gone (seen, dismissed or closed meanwhile).
 pub fn phase(app: &mut Tern, phase: AppPhase) {
-	app.notices.phase = Some(phase);
+	let prev = app.notices.phase.replace(phase);
 	app.session.set_app_active(phase == AppPhase::Active);
+	if phase == AppPhase::Background {
+		app.session.set_app_backgrounded(true);
+	} else if prev == Some(AppPhase::Background) {
+		app.session.set_app_backgrounded(false);
+	}
 	#[cfg(native)]
 	super::push::presence(app, phase == AppPhase::Active);
+	if phase == AppPhase::Background && super::phone::client(app) {
+		// Release idle decoded images and offscreen views as the phone app
+		// leaves the screen without triggering a render/notification sweep.
+		super::stage::release_background_caches(app);
+	}
 	if phase != AppPhase::Active {
 		return;
 	}
@@ -991,5 +1001,45 @@ mod tests {
 		post_for_plugin(&mut app, "simul", notice(Some(block)));
 		remove_for_plugin(&mut app, "simul", "agent-3");
 		assert!(app.notices.plugins.is_empty());
+	}
+
+	/// `AppPhase::Inactive` (Control Center, alerts, app switcher) must not
+	/// pause remote links; only `AppPhase::Background` signals background
+	/// mode, and leaving `Background` signals foreground again.
+	#[cfg(desktop)]
+	#[test]
+	fn only_background_phase_signals_remote_links_backgrounded() {
+		use crate::daemon::{client::Welcome, identity::Identity, wire::VERSION};
+
+		let (client, transitions) = crate::daemon::client::recording_background(VERSION);
+		let mut s = session(AgentSettings::default());
+		let welcome = Welcome {
+			ids:      1 << 20,
+			layout:   None,
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		};
+		s.attach_client("me@devbox", client, welcome)
+			.expect("attaches host");
+		let mut app = Tern::new(s);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+
+		phase(&mut app, AppPhase::Active);
+		phase(&mut app, AppPhase::Inactive);
+		assert!(transitions.lock().is_empty(), "Inactive must not pause remote links");
+
+		phase(&mut app, AppPhase::Background);
+		assert_eq!(*transitions.lock(), vec![true], "Background pauses remote links");
+
+		phase(&mut app, AppPhase::Active);
+		assert_eq!(
+			*transitions.lock(),
+			vec![true, false],
+			"returning from Background resumes remote links"
+		);
 	}
 }
