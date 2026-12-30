@@ -30,14 +30,44 @@ fn connect(socket: &Path) -> transport::Stream {
 fn only_the_restored_panes_are_marked_and_other_structures_pass_through() {
 	let layout = r#"{"panes":[{"id":3,"command":"omp"},{"id":4,"command":null}],"space":1}"#;
 	let marked: serde_json::Value =
-		serde_json::from_str(&mark_restored(layout, &[4])).expect("JSON");
+		serde_json::from_str(&mark_restored(layout, &[4], &HashMap::new())).expect("JSON");
 	assert_eq!(marked["panes"][0].get("restored"), None, "a pane not restored");
 	assert_eq!(marked["panes"][1]["restored"], true);
 	assert_eq!(marked["panes"][0]["command"], "omp", "the rest stays");
 	assert_eq!(marked["space"], 1);
 	for opaque in ["{\"layout\":1}", "not json"] {
-		assert_eq!(mark_restored(opaque, &[4]), opaque);
+		assert_eq!(mark_restored(opaque, &[4], &HashMap::new()), opaque);
 	}
+}
+
+#[test]
+fn a_legacy_layout_writer_keeps_only_the_surviving_command_terminal() {
+	let (_wake, mut daemon) = profile_daemon();
+	fed_pane(&mut daemon, 7, "");
+	fed_pane(&mut daemon, 8, "");
+	fed_pane(&mut daemon, 9, "");
+	fed_pane(&mut daemon, 10, "");
+	let mut layout = serde_json::json!({"panes": [
+		{"id": 7, "cwd": "/tmp", "command": "vim", "no_agent": true},
+		{"id": 8, "cwd": "/tmp", "command": "vim", "no_agent": true},
+		{"id": 9, "cwd": "/tmp", "command": "vim", "no_agent": true},
+		{"id": 10, "cwd": "/tmp", "command": "vim", "no_agent": true}
+	]});
+	daemon.relay_layout(1, String::new(), layout.to_string());
+	layout["panes"][3]["command"] = "htop".into();
+	daemon.relay_layout(1, String::new(), layout.to_string());
+	daemon.drop_pane(8);
+	fed_pane(&mut daemon, 8, "");
+	for pane in layout["panes"].as_array_mut().unwrap() {
+		pane.as_object_mut().unwrap().remove("no_agent");
+	}
+	layout["panes"][2]["command"] = "omp".into();
+	daemon.relay_layout(2, String::new(), layout.to_string());
+	let saved: serde_json::Value = serde_json::from_str(&daemon.windows.layouts[""]).unwrap();
+	assert_eq!(saved["panes"][0]["no_agent"], true);
+	assert!(saved["panes"][1].get("no_agent").is_none());
+	assert!(saved["panes"][2].get("no_agent").is_none());
+	assert_eq!(saved["panes"][3]["no_agent"], true);
 }
 
 #[test]
@@ -1596,10 +1626,10 @@ fn a_chat_whose_folder_is_missing_waits_for_it_instead_of_resuming_elsewhere() {
 	};
 	let (_wakeup, notes) = channel().expect("channel");
 	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
-	daemon
-		.windows
-		.layouts
-		.insert(String::new(), String::from(r#"{"panes":[{"id":7}]}"#));
+	daemon.windows.layouts.insert(
+		String::new(),
+		String::from(r#"{"panes":[{"id":7,"command":"omp","no_agent":true}]}"#),
+	);
 	// Its folder is not there (an unmounted drive or checkout): a login
 	// shell at home stands in, and the chat is saved as it was kept.
 	assert!(daemon.restore_pane(saved.clone(), String::new()), "a login shell in its place");
@@ -1610,7 +1640,22 @@ fn a_chat_whose_folder_is_missing_waits_for_it_instead_of_resuming_elsewhere() {
 			.any(|arg| arg.contains("--resume"))
 	);
 	assert_ne!(daemon.panes[&7].cwd, folder);
-	assert_eq!(daemon.state().expect("a state").panes, [saved.clone()]);
+	let kept = daemon.state().expect("a state");
+	assert_eq!(kept.panes, std::slice::from_ref(&saved));
+	let (_wake, mut daemon) = profile_daemon();
+	daemon.restore(kept.clone());
+	let launch = |daemon: &Daemon| {
+		let layout: serde_json::Value = serde_json::from_str(&daemon.windows.layouts[""]).unwrap();
+		layout["panes"][0].clone()
+	};
+	assert_ne!(launch(&daemon)["restored"], true, "a stand-in is temporary");
+	assert_eq!(launch(&daemon)["no_agent"], true);
+	let (_wake, mut taken) = profile_daemon();
+	taken.restore(kept);
+	taken.panes.get_mut(&7).unwrap().exited = Some(0);
+	taken.resume_awaiting();
+	assert_eq!(launch(&taken)["restored"], true);
+	assert_ne!(launch(&taken)["no_agent"], true);
 	daemon.resume_awaiting();
 	assert!(daemon.saves.awaiting.contains_key(&7), "still waiting");
 	// The folder is back: the chat resumes there, in the same pane.
@@ -1619,6 +1664,7 @@ fn a_chat_whose_folder_is_missing_waits_for_it_instead_of_resuming_elsewhere() {
 	assert!(daemon.saves.awaiting.is_empty());
 	let pane = &daemon.panes[&7];
 	assert_eq!(pane.instance, 2);
+	assert_eq!(launch(&daemon)["no_agent"], true);
 	assert_eq!(pane.cwd, folder);
 	assert!(pane.args.iter().any(|arg| arg.contains("--resume")), "{:?}", pane.args);
 	assert_ne!(daemon.state().expect("a state").panes, [saved]);
@@ -3701,6 +3747,34 @@ fn a_git_session_names_the_github_repository_of_a_directorys_checkout() {
 	remotes("[remote \"origin\"]\n\turl = git@example.com:me/x.git\n");
 	assert_eq!(ask(2, &dir), Ok(None), "no github.com remote");
 	assert_eq!(ask(3, tmp.path()), Ok(None), "no checkout");
+}
+
+/// The daemon names remotes itself, so an address's token stays there.
+#[test]
+fn a_git_session_names_the_remotes_of_directories_without_their_credentials() {
+	use super::super::git::{GitReply, GitRequest};
+
+	let tmp = tempfile::tempdir().expect("tmp");
+	let git = tmp.path().join("repo/.git");
+	for path in [git.join("objects"), git.join("refs")] {
+		std::fs::create_dir_all(path).expect("dir");
+	}
+	std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+	std::fs::write(
+		git.join("config"),
+		"[remote \"origin\"]\n\turl = https://me:secret@github.com/Me/App.git\n",
+	)
+	.expect("config");
+	let (mut daemon, wakeup, rx) = git_daemon();
+	let dirs = [tmp.path().to_owned(), tmp.path().join("repo")]
+		.map(|dir| stencil_files::proto::path_string(&dir))
+		.to_vec();
+	send_git_request(&mut daemon, 1, &GitRequest::Remotes(dirs));
+	let remotes = git_reply(&mut daemon, &wakeup, &rx, |of, reply| match reply {
+		GitReply::Remotes(remotes) if of == 1 => Some(remotes),
+		_ => None,
+	});
+	assert_eq!(remotes, [None, Some(String::from("github.com/me/app"))]);
 }
 
 #[test]

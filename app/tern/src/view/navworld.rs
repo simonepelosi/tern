@@ -19,7 +19,7 @@ use super::{Tern, panedrag, picker, vtabs};
 use crate::{
 	layout::{Dir, Place},
 	session::Running,
-	settings::{CrossSessionClick, PaneHeaders, TabOrientation},
+	settings::{CrossSessionClick, PaneHeaders, TabGrouping, TabOrientation, TabSorting},
 };
 
 /// Settle after a command (ms).
@@ -37,6 +37,14 @@ pub enum Nav {
 	/// Sets the tab orientation.
 	#[op("tabs {orientation}")]
 	Tabs(TabOrientation),
+	/// Groups the vertical tab list by session, git remote, directory or
+	/// status.
+	#[op("tabs group {by}")]
+	TabsGroup(TabGrouping),
+	/// Sorts each group of the vertical tab list: in the tabs' own order, by
+	/// status or by name.
+	#[op("tabs sort {by}")]
+	TabsSort(TabSorting),
 	/// Hides the vertical tab column at the window's edge, or shows it.
 	#[op("tabs autohide {on}")]
 	TabsAutohide(OnOff),
@@ -184,6 +192,14 @@ impl Nav {
 				}
 				return Ok(Settle::After(TRAVEL_MS));
 			},
+			Self::TabsGroup(by) => {
+				vtabs::group_by(app, *by);
+				return Ok(Settle::Until {
+					done: |app| app.session.remotes_settled(),
+					then: SETTLED_MS,
+				});
+			},
+			Self::TabsSort(by) => vtabs::sort_by(app, *by),
 			Self::TabsAutohide(on) => super::sidebar::set_hidden(app, on.on()),
 			Self::TabsResizable(on) => {
 				app.session.settings.tabs_resizable = on.on();

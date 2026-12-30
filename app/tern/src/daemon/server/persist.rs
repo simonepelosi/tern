@@ -441,7 +441,8 @@ impl Daemon {
 			.layouts
 			.iter()
 			.map(|(window, layout)| {
-				(window.clone(), without_panes(&mark_restored(layout, &restored), &lost))
+				let marked = mark_restored(layout, &restored, &self.saves.awaiting);
+				(window.clone(), without_panes(&marked, &lost))
 			})
 			.collect();
 		self.consolidate_window_layouts();
@@ -514,7 +515,8 @@ impl Daemon {
 		};
 		if let Err(error) = self.start_restart(spawn, restart, pane.identity, window, None) {
 			tracing::warn!(id = pane.pane, error = %error, "cannot restore daemon pane");
-			return false;
+			// A failed replacement leaves the stand-in shell running.
+			return self.panes.contains_key(&pane.pane);
 		}
 		if !pane.resume.is_empty() {
 			// Persist consumption immediately so a failed resume or startup
@@ -575,6 +577,9 @@ impl Daemon {
 			};
 			if taken {
 				self.saves.awaiting.remove(&id);
+				if self.windows.terminals.remove(&id).is_some() {
+					self.abandon_terminal(id);
+				}
 				if let Some(p) = self.panes.get_mut(&id) {
 					p.state_dirty = true;
 					self.saves.dirty = true;
@@ -597,11 +602,28 @@ impl Daemon {
 				dir = %waiting.dir.display(),
 				"folder back: pane's program starts again"
 			);
-			self.restore_pane(waiting.saved, window);
+			let terminal = self.windows.terminals.remove(&id);
+			let shell = self.restore_pane(waiting.saved, window);
+			if let Some(command) = terminal {
+				if shell && !self.saves.awaiting.contains_key(&id) {
+					self.abandon_terminal(id);
+				} else {
+					self.windows.terminals.insert(id, command);
+				}
+			}
 			if let Some(p) = self.panes.get_mut(&id) {
 				p.state_dirty = true;
 			}
 			self.saves.dirty = true;
+		}
+	}
+
+	fn abandon_terminal(&mut self, id: u64) {
+		if let Some(pane) = self.panes.get(&id)
+			&& let Some(layout) = self.windows.layouts.get(&pane.window)
+		{
+			let marked = mark_restored(layout, &[id], &self.saves.awaiting);
+			self.relay_layout(0, pane.window.clone(), marked);
 		}
 	}
 

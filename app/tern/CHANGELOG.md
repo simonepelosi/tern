@@ -17,6 +17,20 @@ versions (`src/changelog.rs`).
 
 - **Post-quantum encryption**: once both devices are updated, recorded remote sessions stay unreadable to future quantum computers; `tern remote doctor` shows if a host has it
 - With Background profiling on, Settings › Advanced › Digest endpoint sends a summary of where Tern spends its time to a URL of yours every 12 hours
+- Plugins can set `min_tern_version` in `plugin.toml` so Tern tells you which release you need before installing or loading them
+- Keep commands out of Agents with `agent = false` in window plugins or `--no-agent` on `tern new tab` and `tern split`
+
+#### Tabs
+
+- **Group side tabs** by session, git remote, directory or status, from the button at the filter's end or Settings › Appearance › Group side tabs
+- **Sort side tabs** in each group by status or name (Settings › Appearance › Sort side tabs)
+
+#### Plugins
+
+- In git diffs, plugins can color notes and file badges and quote a line so the note follows it or shows Outdated if it disappears
+- Window plugins can hear when a preference changes with `tern.on("settings_changed", …)`
+- Window plugins can hear when a pane's program exits with `tern.on("pane_exited", …)`, even if the pane stays open
+- Window plugins can hear when a pane gains or loses its unread alert with `tern.on("pane_alert_changed", …)`
 
 ### Changed
 
@@ -48,6 +62,7 @@ versions (`src/changelog.rs`).
 - Opening, expanding, scrolling and moving the pointer over a long Bash command, such as an inline script, no longer stutters
 - Switching to or away from Tern's window, or starting a performance report, stuttered with a long chat open
 - Very long chats with thousands of thoughts no longer stutter with every new message
+- Long chats whose replies name many files that are not there could freeze the window
 
 ## 1.0.7
 

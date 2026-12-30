@@ -12,7 +12,7 @@ use super::{
 use crate::{
 	layout::{Axis, Dir, Place},
 	plugins::ops::layout::{begin, launch_dir},
-	session::{Launch, PluginBlock, Session, TabSpec, hosts},
+	session::{Launch, LaunchRole, PluginBlock, Session, TabSpec, hosts},
 	view::Tern,
 };
 
@@ -237,18 +237,34 @@ pub(super) fn launch(spec: Option<&Table>) -> mlua::Result<Launch> {
 	let Some(spec) = spec else {
 		return Ok(Launch::default());
 	};
-	let block = spec
+	let mut launch = terminal_launch(Some(spec))?;
+	launch.block = spec
 		.get::<Option<String>>("block")?
 		.map(|kind| -> mlua::Result<_> {
 			Ok(PluginBlock {
 				kind,
 				args: spec.get::<Option<Vec<String>>>("args")?.unwrap_or_default(),
 			})
-		});
+		})
+		.transpose()?;
+	Ok(launch)
+}
+
+/// The terminal options shared with `cx.hosts:terminal`, which opens no plugin
+/// blocks.
+pub(super) fn terminal_launch(spec: Option<&Table>) -> mlua::Result<Launch> {
+	let Some(spec) = spec else {
+		return Ok(Launch::default());
+	};
 	Ok(Launch {
 		cwd:     spec.get::<Option<String>>("cwd")?.map(PathBuf::from),
 		command: spec.get("command")?,
-		block:   block.transpose()?,
+		role:    if spec.get::<Option<bool>>("agent")? == Some(false) {
+			LaunchRole::Terminal
+		} else {
+			LaunchRole::Auto
+		},
+		block:   None,
 	})
 }
 

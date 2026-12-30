@@ -28,6 +28,7 @@ const STATE: &str = "state.json";
 /// Top-level settings that are state.
 const ROOT: &[&str] = &[
 	"tabs_width",
+	"tab_statuses_folded",
 	"widgets_hidden",
 	"prefs_width",
 	"inspector_width",

@@ -924,7 +924,8 @@ impl PrefsModel for TernPrefsModel {
 				|| old.lsp.enabled != next.lsp.enabled
 				|| old.files.math_input != next.files.math_input
 				|| old.hibernate.enabled != next.hibernate.enabled
-				|| old.renderer != next.renderer;
+				|| old.renderer != next.renderer
+				|| old.tabs != next.tabs;
 			let old_chrome = old.window_chrome();
 			let new_chrome = next.window_chrome();
 			app.session.settings = next;

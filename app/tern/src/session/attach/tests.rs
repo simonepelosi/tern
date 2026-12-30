@@ -20,6 +20,144 @@ fn reattach_keeps_the_program_behind_a_conversation_title() {
 }
 
 #[cfg(desktop)]
+mod pane_exits {
+	use super::*;
+	use crate::{
+		daemon::{
+			client,
+			identity::Identity,
+			wire::{Reply, VERSION},
+		},
+		plugins::Event,
+	};
+
+	fn snapshot(pane: u64, instance: u64, exited: Option<i32>, restart_id: u64) -> Reply {
+		Reply::Snapshot {
+			pane: native(pane),
+			cols: 80,
+			rows: 24,
+			exited,
+			keep_open: true,
+			screen: stencil_term::Screen::new(80, 24).save().into(),
+			instance,
+			restart_id,
+		}
+	}
+
+	fn connect(s: &Session, id: u64, exited: Option<i32>) -> (Client, Welcome) {
+		let (client, _) = client::recording(VERSION, None);
+		let layout = serde_json::to_string(&s.structure(LOCAL)).unwrap();
+		client.hear(snapshot(id, 1, exited, 0));
+		(client, Welcome {
+			ids:      native(id) + 1,
+			layout:   Some(layout),
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		})
+	}
+
+	fn window(exited: Option<i32>) -> (Session, Client, u64) {
+		let mut s = Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+		let id = s.focus_id().unwrap();
+		let (client, welcome) = connect(&s, id, exited);
+		s.attach(client.clone(), welcome);
+		s.set_wake(stencil_thread::Wake::Noop);
+		(s, client, id)
+	}
+
+	/// The pane's exit card and the exits sent to window plugins in this poll.
+	fn poll(s: &mut Session, id: u64) -> (Option<i32>, Vec<(u64, i32)>) {
+		s.poll();
+		let exits = s
+			.plugin
+			.events
+			.drain(..)
+			.filter_map(|event| match event {
+				Event::PaneExited { pane, status } => Some((pane, status)),
+				_ => None,
+			})
+			.collect();
+		(s.pane(id).unwrap().exited, exits)
+	}
+
+	#[test]
+	fn attaching_reports_an_already_exited_program_once() {
+		let (mut s, client, id) = window(Some(7));
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+		client.hear(snapshot(id, 1, Some(7), 0));
+		assert_eq!(poll(&mut s, id), (Some(7), vec![]));
+	}
+
+	#[test]
+	fn a_resync_does_not_repeat_a_live_exit() {
+		let (mut s, client, id) = window(None);
+		assert_eq!(poll(&mut s, id), (None, vec![]));
+		client.hear(Reply::Exited { pane: native(id), status: 7 });
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+		client.hear(snapshot(id, 1, Some(7), 0));
+		assert_eq!(poll(&mut s, id), (Some(7), vec![]));
+	}
+
+	#[test]
+	fn reconnecting_reports_only_an_exit_the_window_missed() {
+		for reported in [false, true] {
+			let (mut s, client, id) = window(None);
+			assert_eq!(poll(&mut s, id), (None, vec![]));
+			if reported {
+				client.hear(Reply::Exited { pane: native(id), status: 7 });
+				assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+			}
+			s.drop_terminals(LOCAL, "disconnected");
+			let (back, welcome) = connect(&s, id, Some(7));
+			s.join_host(LOCAL, back, welcome, true, None);
+			let expected = if reported { vec![] } else { vec![(id, 7)] };
+			assert_eq!(poll(&mut s, id), (Some(7), expected));
+		}
+	}
+
+	#[test]
+	fn a_slow_window_learns_of_an_exit_from_its_catch_up_screen() {
+		let (mut s, client, id) = window(None);
+		assert_eq!(poll(&mut s, id), (None, vec![]));
+		// A checkpoint replaces unprocessed output without a separate Exited.
+		client.hear(Reply::Output {
+			pane:   native(id),
+			bytes:  Bytes::from_static(b"working"),
+			seq:    1,
+			credit: 0,
+		});
+		client.hear(snapshot(id, 1, Some(7), 0));
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+	}
+
+	#[test]
+	fn a_resync_does_not_hide_a_live_exit_still_waiting_for_a_poll() {
+		let (mut s, client, id) = window(None);
+		assert_eq!(poll(&mut s, id), (None, vec![]));
+		client.hear(Reply::Exited { pane: native(id), status: 7 });
+		client.hear(snapshot(id, 1, Some(7), 0));
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+	}
+
+	#[test]
+	fn a_restart_can_report_the_same_exit_status_again() {
+		let (mut s, client, id) = window(None);
+		let exit = || Reply::Exited { pane: native(id), status: 7 };
+		client.hear(exit());
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+		s.restart(id);
+		let restart = s.pane(id).unwrap().restart_id.unwrap();
+		client.hear(snapshot(id, 2, None, restart));
+		client.hear(exit());
+		assert_eq!(poll(&mut s, id), (Some(7), vec![(id, 7)]));
+	}
+}
+
+#[cfg(desktop)]
 #[test]
 fn restart_is_one_replacement_even_if_the_mirror_missed_the_wake() {
 	use crate::daemon::{
@@ -90,6 +228,22 @@ fn a_lost_host_says_so_only_with_its_notices_on() {
 	assert!(!lost(&mut s, "me@two"), "this host's notices are quiet");
 	s.settings.host_notices = false;
 	assert!(!lost(&mut s, "me@three"), "every host's notices are off");
+}
+
+#[test]
+fn command_terminals_keep_their_role_and_older_commands_are_agents() {
+	let old = r#"{"id":1,"cwd":"/tmp","command":"htop"}"#;
+	let saved: SavedPane = serde_json::from_str(old).unwrap();
+	assert!(saved.pane(LOCAL, 1).is_agent());
+
+	let json = r#"{"id":1,"cwd":"/tmp","command":"htop","no_agent":true}"#;
+	let saved: SavedPane = serde_json::from_str(json).unwrap();
+	let pane = saved.pane(LOCAL, 1);
+	let json = serde_json::to_string(&SavedPane::of(&pane, 1)).unwrap();
+	let saved: SavedPane = serde_json::from_str(&json).unwrap();
+	let restored = saved.pane(LOCAL, 1);
+	assert_eq!(restored.agent.command.as_deref(), Some("htop"));
+	assert!(!restored.is_agent());
 }
 
 #[test]

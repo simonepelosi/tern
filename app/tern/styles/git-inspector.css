@@ -1418,6 +1418,18 @@
 			background: var(--fill-2);
 			color: var(--t2);
 			font: 500 11px/14px var(--sans);
+			&.warn {
+				color: var(--warn-ink);
+				background: var(--warn-tint);
+			}
+			&.bad {
+				color: var(--bad-ink);
+				background: var(--bad-tint);
+			}
+			&.ok {
+				color: var(--ok-ink);
+				background: var(--ok-tint);
+			}
 		}
 		.ki-row .ki-cb {
 			margin-right: -1px;

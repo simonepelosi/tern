@@ -55,8 +55,9 @@ The first rule broken is the only one reported. A package that breaks a rule
 is a **problem**, listed with the message in `tern plugin list`, Preferences ›
 Plugins and the "plugins have problems" toast; it loads nothing. Messages
 below are quoted as the loader reports them; `tern plugin install` and
-`link` prefix them with `<dir> is not a plugin: ` (see
-[Command Line](cli.md#errors)).
+`link` prefix invalid manifests with `<dir> is not a plugin: ` (see
+[Command Line](cli.md#errors)). A valid plugin that needs a newer Tern gets
+the version message below instead.
 
 Unknown keys are errors, at the top level and in every `[[blocks]]` and
 `[[lenses]]` table. A misspelled key fails the package instead of being
@@ -70,6 +71,7 @@ ignored.
 | `id` | string | yes | | `^[a-z][a-z0-9-]{0,31}$`; unique among installed packages |
 | `name` | string | yes | | 1–64 characters |
 | `version` | string | yes | | Free-form |
+| `min_tern_version` | string | no | absent | Minimum Tern release, `MAJOR.MINOR.PATCH` |
 | `description` | string | no | `""` | Free-form, one line |
 | `icon` | string | no | `"puzzle"` | One of the package's own `icons`, else a Tern icon name; unknown names become `puzzle` |
 | `icons` | table of strings | no | `{}` | At most 8; names `^[a-z][a-z0-9-]{0,31}$`; each value a relative `.svg` path inside the package, 32 KiB at most; see [`[icons]`](#icons) |
@@ -129,7 +131,25 @@ line of its toasts ("Plugin *name*: *hook* failed"), Preferences and
 ### `version`, `description`
 
 Free-form strings shown in `tern plugin list` (version only) and
-Preferences. Tern never compares versions.
+Preferences. Tern never compares the plugin's own `version`.
+
+### `min_tern_version`
+
+Set `min_tern_version = "1.0.10"` if the plugin needs Tern 1.0.10 or later.
+Omit it for no check. Use three decimal numbers, not a range or a tag.
+An invalid value reports `min_tern_version must be a string in MAJOR.MINOR.PATCH form`.
+
+With that example, Tern 1.0.9 refuses to install, link or load `k8s`:
+`k8s requires Tern 1.0.10 or later; running Tern 1.0.9`. A refused
+`install --force` leaves the installed copy in place. Development builds
+without a release still check the field's format but skip the comparison.
+
+Each window and session daemon checks packages it loads from disk against
+its own Tern release. A remote host checks its own copy. Receiving a host's
+catalog or UI bundle does not check the viewer's version.
+
+Tern releases from before this field was introduced reject it as
+``unknown field `min_tern_version` ``. Leave it out to keep supporting them.
 
 ### `icon`
 

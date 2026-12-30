@@ -791,6 +791,16 @@ pub fn tidy(pane: &Pane) -> String {
 	ellipsize(&label)
 }
 
+/// Title `title` without the status glyphs a program heads it with, trimmed:
+/// a spinner's frame (`⠋`, `◐`) or an agent's star (`✳ Claude Code`). Empty
+/// when it is nothing else.
+pub fn past_glyph(title: &str) -> &str {
+	title.trim_end().trim_start_matches(|c: char| {
+		c.is_whitespace()
+			|| matches!(c, '\u{2800}'..='\u{28ff}' | '\u{2722}'..='\u{274b}' | '◐'..='◓' | '\u{fe0f}')
+	})
+}
+
 /// [`tidy`] of a command line or title, in `cwd`.
 fn tidy_text(text: &str, cwd: &Path) -> String {
 	let text = strip_login(text);
@@ -942,6 +952,16 @@ mod tests {
 		assert_eq!(tidy_text(r"rg '\bfoo\b' src", cwd), r"rg \bfoo\b", "a pattern, not a path");
 		assert_eq!(tidy_text("me@host:~/src/cmd", cwd), "cmd", "a directory, not a shell");
 		assert_eq!(ellipsize(&"x".repeat(40)).chars().count(), TIDY_MAX);
+	}
+
+	#[test]
+	fn status_glyphs_head_no_name() {
+		for title in ["⠋ build", "✳ build", "✳\u{fe0f} build ", "◐ ⠙ build", "build"] {
+			assert_eq!(past_glyph(title), "build", "{title}");
+		}
+		assert_eq!(past_glyph("~/src · main"), "~/src · main");
+		assert_eq!(past_glyph("🧪 tests"), "🧪 tests");
+		assert_eq!(past_glyph("⠋"), "");
 	}
 
 	#[test]

@@ -219,7 +219,7 @@ pub(crate) use window::carly::install_tasks as install_carly_tasks;
 pub use window::{
 	Window, editor_hover, files_button, focused_block, git_entry, load, locale_changed,
 	notification_action, override_command, palette_commands, poll, reload, reload_one,
-	reviews_rendered, route_link, route_open, run_action, set_wake, window_start,
+	reviews_rendered, route_link, route_open, run_action, set_wake, settings_rendered, window_start,
 };
 #[cfg(all(test, native))]
 pub(crate) use window::{load_entry, plugin_strings, watches_reviews};
@@ -458,6 +458,20 @@ pub enum Event {
 		/// The pane.
 		pane: u64,
 	},
+	/// A pane's program exited (`pane_exited`), whether or not the pane closes.
+	PaneExited {
+		/// The pane.
+		pane:   u64,
+		/// The program's exit status.
+		status: i32,
+	},
+	/// A pane gained or lost its unread mark (`pane_alert_changed`).
+	PaneAlertChanged {
+		/// The pane.
+		pane:  u64,
+		/// Whether it has an unread alert.
+		alert: bool,
+	},
 	/// A tab was opened (`tab_created`).
 	TabCreated {
 		/// The tab.
@@ -530,6 +544,8 @@ pub enum Event {
 		/// Its worktree root.
 		repo: String,
 	},
+	/// What `cx.settings` reads changed in this window (`settings_changed`).
+	SettingsChanged,
 	/// A drag (or throw) let a floating block go (`float_moved`).
 	FloatMoved {
 		/// The block.
@@ -607,6 +623,8 @@ impl Event {
 			Self::Focus { .. } => "focus",
 			Self::PaneCreated { .. } => "pane_created",
 			Self::PaneClosed { .. } => "pane_closed",
+			Self::PaneExited { .. } => "pane_exited",
+			Self::PaneAlertChanged { .. } => "pane_alert_changed",
 			Self::TabCreated { .. } => "tab_created",
 			Self::TabClosed { .. } => "tab_closed",
 			Self::CommandStarted { .. } => "command_started",
@@ -617,6 +635,7 @@ impl Event {
 			Self::AgentState { .. } => "agent_state",
 			Self::ReviewChanged { .. } => "review_changed",
 			Self::GitChanged { .. } => "git_changed",
+			Self::SettingsChanged => "settings_changed",
 			Self::FloatMoved { .. } => "float_moved",
 			Self::SplitResized { .. } => "split_resized",
 			Self::ZoomChanged { .. } => "zoom_changed",

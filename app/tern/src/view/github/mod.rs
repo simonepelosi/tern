@@ -459,7 +459,7 @@ fn sign_in(app: &mut Tern, id: u64) {
 	app.session.new_tab_with(crate::session::Launch {
 		cwd,
 		command: Some(String::from("gh auth login --hostname github.com --web")),
-		block: None,
+		..Default::default()
 	});
 	app.render();
 }

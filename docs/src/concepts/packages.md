@@ -56,6 +56,7 @@ match = ["kubectl get *", "k get *"]
 | `id` | The plugin's identity on the machine; prefixes everything it names. |
 | `name` | Display name: palette group, toasts, Preferences. |
 | `version` | Free-form; shown by `tern plugin list` and Preferences. |
+| `min_tern_version` | Optional [minimum Tern release](../reference/manifest.md#min_tern_version), such as `"1.0.10"`. Omit it for no check. |
 | `description`, `icon` | Optional; an unknown or absent icon becomes `puzzle`. |
 | `service` (also `host`), `window` | The privileged entries. Each is a relative `.luau` or `.lua` path. A package needs at least one entry or `syntaxes`. |
 | `[ui.<name>]` | Optional named [restricted UI bundles](../guides/blocks.md#client-side-ui-bundles), each with its own `entry`, `slot`, `styles`, `modules`, `locales`, `images` and `capabilities` ([reference](../reference/manifest.md#uiname)). A block type mounts the one its `ui` names (`main` by default); the window entry mounts any with `tern.ui.mount`. |

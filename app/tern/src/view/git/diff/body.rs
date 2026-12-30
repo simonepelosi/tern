@@ -260,8 +260,16 @@ enum NoteKind {
 
 #[derive(Debug)]
 struct NoteHeading {
-	title: Option<String>,
-	lines: String,
+	title:    Option<String>,
+	lines:    String,
+	outdated: bool,
+}
+
+/// A borrowed contribution and the lines it now covers (`None` if outdated).
+struct PluginNote<'a> {
+	owner: &'a Arc<str>,
+	note:  &'a Note,
+	now:   Option<(u32, u32)>,
 }
 
 impl NoteKind {
@@ -1074,9 +1082,14 @@ fn rebuild(
 			.pane(id)
 			.map(|pane| pane.git_annotations.clone())
 	});
-	let plugins: Vec<_> = match (show, &snapshot) {
+	let mut plugins: Vec<_> = match (show, &snapshot) {
 		(Show::Diff(doc), Some(store)) => store
 			.notes(&doc.request.path, annotation_scope(app, id, doc))
+			.map(|(owner, note)| PluginNote {
+				owner,
+				note,
+				now: Some((note.from.unwrap_or(note.line), note.line)),
+			})
 			.collect(),
 		_ => Vec::new(),
 	};
@@ -1156,7 +1169,7 @@ fn rebuild(
 			.zip(session.reviews.get(&view.root))
 			.into_iter()
 			.flat_map(|(source, notes)| notes.on(source, &doc.request.path));
-		place_notes(b, doc, comments, &plugins, width);
+		place_notes(b, doc, comments, &mut plugins, width);
 	}
 	let cursor_note = cursor_note.and_then(|(key, line)| {
 		let at = b.notes.iter().position(|n| n.kind.key() == key)?;
@@ -1232,19 +1245,21 @@ const fn wrap_width(size: Size) -> u32 {
 /// ([`Target::locate`]; a folded gap holding it, when hidden), its text
 /// wrapped to the available width.
 ///
-/// `plugins`' notes (each with its plugin) go after them, under exactly the
-/// line they name; one whose line does not show is left out.
+/// Plugin notes go after them, under the named line or the nearest match
+/// for a quote. Folded lines stay hidden until revealed.
 fn place_notes<'a>(
 	b: &mut Body,
 	doc: &DiffDoc,
 	comments: impl Iterator<Item = &'a Comment>,
-	plugins: &[(&Arc<str>, &Note)],
+	plugins: &mut [PluginNote<'_>],
 	width: u32,
 ) {
 	let cols = note_cols(b, width, b.rows.split);
 	let mut inserts = Vec::new();
 	let mut comments = comments.filter(|c| c.lines.is_some()).peekable();
-	let known = if comments.peek().is_some() {
+	let known = if b.rows.sides.is_none()
+		&& (comments.peek().is_some() || plugins.iter().any(|p| p.note.quote.is_some()))
+	{
 		model::known_lines(doc)
 	} else {
 		<[BTreeMap<_, _>; 2]>::default()
@@ -1267,18 +1282,37 @@ fn place_notes<'a>(
 			text,
 		});
 	}
-	let anchors =
-		model::note_anchors(doc, &b.rows.layout, plugins.iter().map(|(_, n)| (n.side, n.line)));
-	for &(owner, n) in plugins {
+	let anchors = model::note_anchors(
+		doc,
+		&b.rows.layout,
+		plugins.iter_mut().map(|p| {
+			let n = p.note;
+			if let Some(quote) = &n.quote {
+				p.now = Target::locate_quote(n.from.unwrap_or(n.line), n.line, |no| {
+					let line = side_text(b.rows.sides.as_ref(), &known, n.side, no);
+					// With a whole side, a missing line is past EOF, not unknown.
+					line
+						.map(|s| s == quote)
+						.or_else(|| b.rows.sides.as_ref().map(|_| false))
+				});
+			}
+			(n.side, p.now.map_or(n.line, |(_, end)| end))
+		}),
+	);
+	for &mut PluginNote { owner, note: n, now } in plugins {
+		let (start, end) = now.unwrap_or_else(|| (n.from.unwrap_or(n.line), n.line));
 		let side = usize::from(n.side == reviews::Side::New);
-		let Some(&Some(after)) = anchors[side].get(&n.line) else {
-			continue;
+		let after = match anchors[side][&end] {
+			Some(after) => after,
+			None if now.is_none() => model::row_of(doc, &b.rows.layout, n.side, end),
+			None => continue,
 		};
 		// The leading glyph and its gap take three cells.
 		let text = model::wrap_note(&n.text, cols - 3);
-		let heading = (n.from.is_some() || n.title.is_some()).then(|| NoteHeading {
-			title: n.title.clone(),
-			lines: Target::lines_label(n.from.unwrap_or(n.line), n.line),
+		let heading = (n.from.is_some() || n.title.is_some() || now.is_none()).then(|| NoteHeading {
+			title:    n.title.clone(),
+			lines:    Target::lines_label(start, end),
+			outdated: now.is_none(),
 		});
 		let rows = u32::try_from(text.len() + usize::from(heading.is_some())).unwrap_or(u32::MAX);
 		inserts.push(layout::Insert { after, note: b.notes.len(), rows });
@@ -1807,6 +1841,10 @@ fn plugin_note_row(
 				label.push_str(", ");
 			}
 			label.push_str(&heading.lines);
+			if heading.outdated {
+				label.push_str(", ");
+				label.push_str(&tr!("git.diff_body.outdated"));
+			}
 		}
 		for row in &note.text {
 			if !label.is_empty() {
@@ -1820,6 +1858,7 @@ fn plugin_note_row(
 		Tone::Info => Icon::Message,
 		Tone::Warning => Icon::Warn,
 		Tone::Error => Icon::XCircle,
+		Tone::Success => Icon::Check,
 	};
 	ui!(patch ui, node =>
 		<div>
@@ -1827,6 +1866,7 @@ fn plugin_note_row(
 			if line == 0 {
 				<button class="kd-ap-text" type="button" aria-label={label}
 					class:warn={*tone == Tone::Warning} class:bad={*tone == Tone::Error}
+					class:ok={*tone == Tone::Success}
 					on:click={click}>
 					<i:{icon} aria-hidden="true"/>
 					if let Some(heading) = heading {
@@ -1834,6 +1874,9 @@ fn plugin_note_row(
 							<span class="kd-ap-title">{title}</span>
 						}
 						<span class="kd-ap-lines">{&heading.lines}</span>
+						if heading.outdated {
+							<span class="kd-no">{tr!("git.diff_body.outdated")}</span>
+						}
 					} else {
 						<span>{row}</span>
 					}
@@ -2273,6 +2316,7 @@ mod tests {
 			side: reviews::Side::New,
 			line,
 			from: None,
+			quote: None,
 			title: None,
 			text: String::from("Check this change."),
 			tone: Tone::Info,

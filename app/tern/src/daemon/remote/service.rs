@@ -11,6 +11,8 @@
 //! the link says nothing: the link records it as [`Service::default`], no
 //! version, older than every build that says.
 
+use tern_plugins::version::older;
+
 /// What a host's Tern service is, as it said when the link logged in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Service {
@@ -108,41 +110,6 @@ impl Service {
 			format!("Tern {}", self.version)
 		}
 	}
-}
-
-/// Whether version `theirs` comes before `ours`: `MAJOR.MINOR.PATCH`
-/// compared part by part (missing parts are 0), a pre-release (`-rc.1`)
-/// before its release; build metadata (`+…`) counts for nothing. Either
-/// one not such a version: `false`.
-pub fn older(theirs: &str, ours: &str) -> bool {
-	let (Some((a, a_pre)), Some((b, b_pre))) = (parse(theirs), parse(ours)) else {
-		return false;
-	};
-	let len = a.len().max(b.len());
-	let part = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
-	for i in 0..len {
-		match part(&a, i).cmp(&part(&b, i)) {
-			std::cmp::Ordering::Less => return true,
-			std::cmp::Ordering::Greater => return false,
-			std::cmp::Ordering::Equal => {},
-		}
-	}
-	a_pre && !b_pre
-}
-
-/// A version's numeric parts and whether it is a pre-release.
-fn parse(version: &str) -> Option<(Vec<u64>, bool)> {
-	let version = version.trim();
-	let version = version.split('+').next().unwrap_or(version);
-	let (core, pre) = match version.split_once('-') {
-		Some((core, _)) => (core, true),
-		None => (version, false),
-	};
-	let parts = core
-		.split('.')
-		.map(|p| p.parse().ok())
-		.collect::<Option<Vec<u64>>>()?;
-	Some((parts, pre))
 }
 
 #[cfg(test)]

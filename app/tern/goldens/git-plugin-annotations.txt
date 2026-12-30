@@ -15,4 +15,7 @@ shot git-plugin-annotations-clicked
 plugins run plugin.git-annotations.show-thread
 expect-node ".kd-ap-title"
 expect-node ".kd-ap-lines"
+expect-node ".kd-ap-text.ok"
+expect-node ".kd-ap-text .kd-no"
+expect-node ".ki-badge.ok"
 shot git-plugin-annotations-thread

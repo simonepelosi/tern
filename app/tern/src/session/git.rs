@@ -419,6 +419,7 @@ impl super::Session {
 		for link in self.hosts.iter_mut().filter_map(|host| host.git.as_mut()) {
 			changed |= link.poll_summaries();
 		}
+		changed |= self.poll_remotes();
 		// After the summaries this poll applied: the first one names the
 		// branch, and the git reader wakes again only when one changes.
 		self.watch_pulls();

@@ -380,6 +380,7 @@ impl Daemon {
 		}
 		self.windows.pane_sizing.remove(&pane);
 		self.windows.checkouts.remove(&pane);
+		self.windows.terminals.remove(&pane);
 		self.prompts.close(pane);
 		dropped
 	}

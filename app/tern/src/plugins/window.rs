@@ -50,6 +50,7 @@ use super::{
 use crate::{
 	reviews,
 	session::{Toast, hosts},
+	settings::Settings,
 	view::{
 		Tern,
 		git::review::{self, Watched},
@@ -69,7 +70,7 @@ const CALL: Duration = Context::Window.budget();
 /// Most inputs a formatter's cache keeps before it starts over.
 const CACHE_MAX: usize = 256;
 /// The `tern.on` names the window context knows.
-const EVENTS: [&str; 28] = [
+const EVENTS: [&str; 31] = [
 	"window_start",
 	"locale",
 	"canvas_action",
@@ -82,9 +83,12 @@ const EVENTS: [&str; 28] = [
 	"agent_state",
 	"review_changed",
 	"git_changed",
+	"settings_changed",
 	"focus",
 	"pane_created",
 	"pane_closed",
+	"pane_exited",
+	"pane_alert_changed",
 	"tab_created",
 	"tab_closed",
 	"command_started",
@@ -120,6 +124,9 @@ pub struct Window {
 	/// What the open repositories last held, while a plugin listens to
 	/// `git_changed`.
 	repos:    Option<HashMap<Place, RepoSeen>>,
+	/// The preferences at the last render, while a plugin listens to
+	/// `settings_changed`.
+	settings: Option<Box<Settings>>,
 	/// What reaches outside the VMs: the wake, the watcher, Carly's queued
 	/// questions and the processes that outlive a reload.
 	host:     Host,
@@ -1333,6 +1340,14 @@ fn event_table(lua: &Lua, event: &Event) -> mlua::Result<Table> {
 		Event::PaneCreated { pane } | Event::PaneClosed { pane } | Event::ReviewChanged { pane } => {
 			t.set("pane", lua_id(*pane))?;
 		},
+		Event::PaneExited { pane, status } => {
+			t.set("pane", lua_id(*pane))?;
+			t.set("status", *status)?;
+		},
+		Event::PaneAlertChanged { pane, alert } => {
+			t.set("pane", lua_id(*pane))?;
+			t.set("alert", *alert)?;
+		},
 		Event::TabCreated { tab } | Event::TabClosed { tab } => t.set("tab", lua_id(*tab))?,
 		Event::CommandStarted { pane, line, .. } => {
 			t.set("pane", lua_id(*pane))?;
@@ -1362,6 +1377,7 @@ fn event_table(lua: &Lua, event: &Event) -> mlua::Result<Table> {
 			t.set("new", *new)?;
 		},
 		Event::GitChanged { repo } => t.set("repo", repo.as_str())?,
+		Event::SettingsChanged => {},
 		Event::FloatMoved { pane, tab, over, corner, stashed, docked } => {
 			t.set("pane", lua_id(*pane))?;
 			t.set("tab", lua_id(*tab))?;
@@ -1614,6 +1630,32 @@ fn learn_repos(app: &mut Tern) {
 	}
 }
 
+/// Starts or stops comparing preferences, as plugins listen to
+/// `settings_changed`; what they are at the start is no change.
+fn learn_settings(app: &mut Tern) {
+	if !listens(&app.plugins, "settings_changed") {
+		app.plugins.settings = None;
+	} else if app.plugins.settings.is_none() {
+		app.plugins.settings = Some(Box::new(app.session.settings.clone()));
+	}
+}
+
+/// Queues a `settings_changed` event when the window's preferences differ
+/// from those at the last render, while a plugin listens.
+pub fn settings_rendered(app: &mut Tern) {
+	let now = &app.session.settings;
+	let Some(before) = app.plugins.settings.as_deref_mut().filter(|s| *s != now) else {
+		return;
+	};
+	before.clone_from(now);
+	let events = &mut app.session.plugin.events;
+	if !events.contains(&Event::SettingsChanged) {
+		events.push(Event::SettingsChanged);
+	}
+	// Saving a preference renders without waking the plugins.
+	app.service_wake(Capability::Plugins).wake();
+}
+
 /// Runs `f` with the runtime out of `app` (re-entered hook paths find no
 /// plugins), then puts it back: installs the sheets and reads the
 /// registrations the call made, runs a reload asked meanwhile, and (with
@@ -1737,6 +1779,7 @@ fn settle(app: &mut Tern) {
 	}
 	mounts::sync(app);
 	learn_reviews(app);
+	learn_settings(app);
 }
 
 /// Puts sheet `name` (`src`) in place, last in the cascade the first time,

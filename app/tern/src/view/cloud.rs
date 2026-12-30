@@ -736,6 +736,7 @@ fn end_panes(app: &mut Tern, ended: &[Ended]) {
 		};
 		// An agent block would start a new omp: a shell comes back instead.
 		pane.agent.command = None;
+		pane.agent.no_agent = false;
 		app.session.restart(end.pane);
 	}
 }

@@ -1526,6 +1526,60 @@ fn a_daemon_too_old_to_host_git_gets_no_create_staging_or_avatar_asks() {
 	assert!(git_sent(&sent).is_empty(), "nothing goes out");
 }
 
+/// A remote ask is answered in its order by the host's reply, told that
+/// nobody answered when the link drops (who asked asks again after the
+/// reconnect), and goes to no daemon below
+/// [`super::super::wire::GIT_REMOTES_LEVEL`].
+#[test]
+fn a_remote_ask_is_answered_by_the_host_or_left_open() {
+	use super::super::{
+		git::{GitReply, GitRequest},
+		wire::GIT_REMOTES_LEVEL,
+	};
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, GIT_REMOTES_LEVEL, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let answer = Arc::new(Mutex::new(None));
+	let ask = || {
+		let into = Arc::clone(&answer);
+		let dirs = ["/srv/x", "/srv/y"].map(std::path::PathBuf::from);
+		link.remotes(&dirs, Box::new(move |found| *into.lock() = Some(found)));
+	};
+
+	assert!(link.names_remotes());
+	ask();
+	let dirs = vec![String::from("/srv/x"), String::from("/srv/y")];
+	assert_eq!(git_sent(&sent), [GitRequest::Remotes(dirs)]);
+	let id = sent
+		.lock()
+		.iter()
+		.find_map(|r| match r {
+			Request::Git { id, .. } => Some(*id),
+			_ => None,
+		})
+		.expect("a git request");
+	let remotes = vec![None, Some(String::from("github.com/o/r"))];
+	let reply = serde_json::to_string(&GitReply::Remotes(remotes.clone())).expect("encode");
+	shared.git_line().reply(id, &reply);
+	assert_eq!(answer.lock().take(), Some(Some(remotes)));
+
+	ask();
+	assert_eq!(answer.lock().take(), None, "in flight");
+	shared.end_pending("gone");
+	assert_eq!(answer.lock().take(), Some(None), "the link dropped");
+	assert!(!link.names_remotes(), "while down");
+
+	sent.lock().clear();
+	shared.welcomed(0, GIT_REMOTES_LEVEL - 1, None);
+	shared.reconnected();
+	assert!(!link.names_remotes(), "too old");
+	ask();
+	assert_eq!(answer.lock().take(), Some(None));
+	assert!(git_sent(&sent).is_empty(), "nothing goes out");
+}
+
 /// A GitHub repository ask is answered by the host's reply, fails when the
 /// link drops and while it is down, and goes to no daemon below
 /// [`super::super::wire::GITHUB_REPO_LEVEL`].

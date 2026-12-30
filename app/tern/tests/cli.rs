@@ -648,6 +648,34 @@ fn listed(socket: &Path) -> Vec<u64> {
 }
 
 #[test]
+fn command_terminals_stay_out_of_agents_when_a_window_reattaches() {
+	let d = daemon("no-agent");
+	let (session, shell) = window(&d.socket);
+	let tab = json_of(&d.socket, &["new", "tab", "--json", "--no-agent", "--", "sleep", "60"]);
+	let split = json_of(&d.socket, &[
+		"split",
+		&shell.to_string(),
+		"right",
+		"--json",
+		"--no-agent",
+		"--",
+		"sleep",
+		"60",
+	]);
+	drop(session);
+
+	let (client, welcome) = connect(&d.socket);
+	let mut attached = Session::new(Settings::default(), std::env::temp_dir(), true);
+	attached.attach(client, welcome);
+	for created in [tab, split] {
+		let id = created["block"].as_u64().unwrap();
+		let pane = attached.pane(id).expect("the reattached command");
+		assert_eq!(pane.agent.command.as_deref(), Some("sleep 60"));
+		assert!(!pane.is_agent());
+	}
+}
+
+#[test]
 fn a_window_edit_and_a_command_made_at_once_both_land() {
 	let d = daemon("window-race");
 	let (mut session, shell) = window(&d.socket);

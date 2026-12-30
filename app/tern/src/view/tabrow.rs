@@ -204,6 +204,7 @@ struct Target {
 	deck:   Deck,
 	faces:  Vec<Card>,
 	sub:    String,
+	from:   String,
 	hits:   Vec<usize>,
 }
 
@@ -333,8 +334,9 @@ pub(super) enum Content<'a> {
 		peer:   u32,
 		headed: bool,
 	},
-	/// `line`: its second line, under the title.
-	Vertical { hits: &'a [usize], line: Option<&'a Line> },
+	/// `line`: its second line, under the title. `from`: its session, where
+	/// its group doesn't name it, for the tooltip and the screen reader.
+	Vertical { hits: &'a [usize], line: Option<&'a Line>, from: &'a str },
 }
 
 pub(super) struct Row<'a> {
@@ -354,18 +356,18 @@ pub(super) struct Row<'a> {
 /// Updates a mounted button, returning whether its projection changed.
 pub(super) fn patch(doc: &mut Document, root: NodeId, row: Row<'_>) -> bool {
 	let (tab, nth) = (row.tab, row.nth);
-	let (bar, faces, sub, speaks, post, peer, headed, hits) = match row.content {
+	let (bar, faces, sub, speaks, post, peer, headed, hits, from) = match row.content {
 		Content::Bar { faces, sub, said, post, peer, headed } => {
 			let speaks = if said { Speaks::After } else { Speaks::Never };
-			(true, faces, sub, speaks, post, peer, headed, &[][..])
+			(true, faces, sub, speaks, post, peer, headed, &[][..], "")
 		},
-		Content::Vertical { hits, line } => {
+		Content::Vertical { hits, line, from } => {
 			let speaks = match line {
 				None => Speaks::Never,
 				Some(line) if !line.own && row.deck.mark() == Some(line.mark) => Speaks::Instead,
 				Some(_) => Speaks::After,
 			};
-			(false, &[][..], line.map_or("", |l| &l.text), speaks, false, 0, false, hits)
+			(false, &[][..], line.map_or("", |l| &l.text), speaks, false, 0, false, hits, from)
 		},
 	};
 	let props = Props {
@@ -391,6 +393,7 @@ pub(super) fn patch(doc: &mut Document, root: NodeId, row: Row<'_>) -> bool {
 	changed |= remember(&mut last.labels, row.labels);
 	changed |= remember(&mut last.deck, row.deck);
 	changed |= remember(&mut last.sub, sub);
+	changed |= remember(&mut last.from, from);
 	changed |= remember(&mut last.hits, hits);
 	if !changed
 		&& last
@@ -405,7 +408,12 @@ pub(super) fn patch(doc: &mut Document, root: NodeId, row: Row<'_>) -> bool {
 
 	let keys = keys(doc, root);
 	let limited = tabbar::limits_text(row.limits);
-	let title = tabbar::tooltip(row.named.then_some(row.title), &keys, row.labels, row.deck.mark());
+	let mut title =
+		tabbar::tooltip(row.named.then_some(row.title), &keys, row.labels, row.deck.mark());
+	if !from.is_empty() {
+		title.push('\n');
+		title.push_str(from);
+	}
 	let cards = if faces.is_empty() {
 		&row.deck.cards[..]
 	} else {
@@ -422,6 +430,10 @@ pub(super) fn patch(doc: &mut Document, root: NodeId, row: Row<'_>) -> bool {
 	if speaks == Speaks::After {
 		spoken.push_str(", ");
 		spoken.push_str(sub);
+	}
+	if !from.is_empty() {
+		spoken.push_str(", ");
+		spoken.push_str(from);
 	}
 	let mut fc = None;
 	let mut cap = None;

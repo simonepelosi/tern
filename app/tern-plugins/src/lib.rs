@@ -71,6 +71,7 @@ pub mod glob;
 mod i18n;
 pub mod lens;
 pub mod replica;
+pub mod version;
 pub mod widget;
 
 #[cfg(native)]

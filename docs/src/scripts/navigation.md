@@ -9,6 +9,8 @@ states or move a pane without clicking through menus.
 | Command | Does |
 | --- | --- |
 | `tabs [horizontal\|vertical\|toggle]` | Sets the tab orientation, or toggles it when omitted. |
+| `tabs group session\|remote\|directory\|status` | Groups the vertical tab list by session, git remote, directory or status. |
+| `tabs sort manual\|status\|name` | Sorts each group of the vertical tab list: in the tabs' own order, by status or by name. |
 | `tabs autohide on\|off` | Hides or keeps the vertical tab column at the window's edge. |
 | `tabs global-numbers on\|off` | Numbers the vertical tab list through every session (so `goto_tab:N` reaches any session's tab), or the current session's tabs only. |
 | `tabs activity on\|off` | Shows what each tab's agent says it is doing under its name (side tabs and Rail), or keeps one line. |
@@ -28,7 +30,7 @@ settle for 450 ms. `style` choices are case-insensitive and change only the
 chosen category. With `cross-session-click stay`, a double click or an
 explicit selection still switches sessions.
 
-State exposes `tab_orientation`, `pane_headers`, `layout`,
+State exposes `tab_orientation`, `tab_grouping`, `tab_sorting`, `pane_headers`, `layout`,
 `material` and `density`. `pane_headers` uses the labels `Never`, `When
 split` and `Always`. `widgets` holds the bar's `ids` (as `widgets set`
 takes them), whether it is `shown`, and whether its editor is open

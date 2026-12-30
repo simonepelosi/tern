@@ -1215,6 +1215,8 @@ impl Tern {
 		if full {
 			self.session.publish();
 			reactive::provide(self);
+			#[cfg(native)]
+			crate::plugins::settings_rendered(self);
 		}
 		self.ui.render_components();
 	}

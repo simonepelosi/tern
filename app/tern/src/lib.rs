@@ -89,6 +89,7 @@ pub mod filetree;
 pub mod firstrun;
 pub mod github;
 pub mod gitinfo;
+pub mod gitremotes;
 #[cfg(native)]
 pub mod gitwatch;
 #[cfg(native)]

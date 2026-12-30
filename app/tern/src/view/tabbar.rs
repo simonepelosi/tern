@@ -746,10 +746,11 @@ pub(super) fn click(app: &mut Tern, index: usize, mods: Modifiers, clicks: u32) 
 }
 
 /// Picks tab `index` with other tabs of the current session for a click
-/// held with `mods`: Shift picks every tab from the active one to it, ⌘
-/// (Ctrl on PCs) adds it or takes it out; the active tab stays among them
-/// (taking it out activates the last one picked). False when `mods` hold
-/// neither or the tab is another session's: the click selects it as usual.
+/// held with `mods`: Shift picks every tab from the active one to it, on the
+/// side those listed ([`super::vtabs::listed_in`]), ⌘ (Ctrl on PCs) adds it
+/// or takes it out; the active tab stays among them (taking it out activates
+/// the last one picked). False when `mods` hold neither or the tab is another
+/// session's: the click selects it as usual.
 fn pick(app: &mut Tern, index: usize, mods: Modifiers) -> bool {
 	let toggle = if cfg!(target_os = "macos") {
 		mods.primary
@@ -760,11 +761,14 @@ fn pick(app: &mut Tern, index: usize, mods: Modifiers) -> bool {
 		return false;
 	}
 	let s = &app.session;
-	let order: Vec<u64> = s
-		.space_tabs(s.space)
-		.into_iter()
-		.map(|i| s.tabs[i].id)
-		.collect();
+	let order: Vec<u64> = if mods.shift && super::vtabs::vertical(app) {
+		super::vtabs::listed_in(app, s.space)
+	} else {
+		s.space_tabs(s.space)
+			.into_iter()
+			.map(|i| s.tabs[i].id)
+			.collect()
+	};
 	let (Some(id), Some(active)) = (s.tabs.get(index).map(|t| t.id), s.tab().map(|t| t.id)) else {
 		return false;
 	};

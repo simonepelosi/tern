@@ -25,6 +25,18 @@ tern plugin --help
 tern report issue|feature|performance [--message TEXT] [--screenshot PATH] [--no-log] [--json]
 ```
 
+## Run a command as a terminal
+
+By default, a tab or split opened with a command appears in Agents. Put
+`--no-agent` before `--` to keep it out of agent lists and prevent agent
+prompts from being typed into it. The command runs and restarts as usual.
+The flag has no effect without a command.
+
+```sh
+tern new tab --no-agent -- htop
+tern split @focused right --no-agent -- nvim
+```
+
 ## Common behavior
 
 | Flag | Meaning |

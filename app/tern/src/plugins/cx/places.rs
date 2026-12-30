@@ -9,10 +9,7 @@ use tern_plugins::api::json as lua_json;
 use super::{Shared, app_id, borrow, lua_id};
 use crate::{
 	plugins::ops::places::{change_session, host_info, resolve_session},
-	session::{
-		Launch,
-		hosts::{self, HostId, HostState},
-	},
+	session::hosts::{self, HostId, HostState},
 	view::Tern,
 };
 
@@ -288,29 +285,16 @@ impl UserData for HostsCx<'_> {
 			Ok(())
 		});
 		methods.add_method("terminal", |_, cx, (spec, opts): (LuaValue, Option<Table>)| {
-			let cwd = opts
-				.as_ref()
-				.map(|o| o.get::<Option<String>>("cwd"))
-				.transpose()?
-				.flatten()
-				.map(PathBuf::from);
-			let command = opts
-				.as_ref()
-				.map(|o| o.get::<Option<String>>("command"))
-				.transpose()?
-				.flatten();
+			let launch = super::layout::terminal_launch(opts.as_ref())?;
 			let mut app = borrow(&cx.app)?;
 			let id = resolve_host(&app, spec)?;
 			connected(&app, id).map_err(mlua::Error::runtime)?;
 			app.session.switch_host(id);
-			let pane = app
-				.session
-				.new_tab_with(Launch { cwd, command, block: None })
-				.ok_or_else(|| {
-					mlua::Error::runtime(
-						stencil_i18n::tr!("cli.plugins_cx_places.could_not_open_terminal").into_owned(),
-					)
-				})?;
+			let pane = app.session.new_tab_with(launch).ok_or_else(|| {
+				mlua::Error::runtime(
+					stencil_i18n::tr!("cli.plugins_cx_places.could_not_open_terminal").into_owned(),
+				)
+			})?;
 			Ok(lua_id(pane))
 		});
 	}
@@ -411,8 +395,9 @@ mod tests {
 			cx.hosts:switch('local')
 			cx.sessions:switch(session)
 			assert(cx.hosts:current().id == host.id)
-			local pane = cx.hosts:terminal(host.id, {cwd='/tmp', command='printf places'})
+			local pane = cx.hosts:terminal(host.id, {cwd='/tmp', command='printf places', agent=false})
 			assert(cx.session:pane(pane).cwd == '/tmp')
+			assert(cx.session:pane(pane).kind == 'terminal')
 			assert(cx.hosts:current().panes[2] == pane)
 			cx.hosts:disconnect(host.id)
 			assert(cx.hosts:current().id == 0 and #cx.hosts:list() == 1)

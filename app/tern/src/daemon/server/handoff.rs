@@ -449,7 +449,7 @@ impl Daemon {
 			let marked = if restored.is_empty() {
 				layout.clone()
 			} else {
-				super::mark_restored(layout, &restored)
+				super::mark_restored(layout, &restored, &self.saves.awaiting)
 			};
 			*layout = super::without_panes(&marked, &lost);
 		}

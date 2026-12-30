@@ -86,16 +86,27 @@ impl Lines {
 	/// line reading it is away; `None` when no known line does (it is
 	/// outdated).
 	pub fn locate<'a>(&self, text: impl Fn(u32) -> Option<&'a str>) -> Option<(u32, u32)> {
-		let at = |no: u32| text(no).map(|t| t == self.quote);
-		if at(self.end) != Some(false) {
-			return Some((self.start, self.end));
+		Self::locate_quote(self.start, self.end, |no| text(no).map(|t| t == self.quote))
+	}
+
+	/// Shared by comments and plugin notes. `at` reports a match, a mismatch
+	/// or a line outside the known part of the diff.
+	pub(crate) fn locate_quote(
+		start: u32,
+		end: u32,
+		at: impl Fn(u32) -> Option<bool>,
+	) -> Option<(u32, u32)> {
+		if at(end) != Some(false) {
+			return Some((start, end));
 		}
 		for d in 1..=REACH {
-			if at(self.end + d) == Some(true) {
-				return Some((self.start + d, self.end + d));
+			if let Some(next) = end.checked_add(d)
+				&& at(next) == Some(true)
+			{
+				return Some((start + d, next));
 			}
-			if self.start > d && at(self.end - d) == Some(true) {
-				return Some((self.start - d, self.end - d));
+			if start > d && at(end - d) == Some(true) {
+				return Some((start - d, end - d));
 			}
 		}
 		None

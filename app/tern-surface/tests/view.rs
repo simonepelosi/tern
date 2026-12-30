@@ -16750,6 +16750,39 @@ fn a_partial_path_leads_to_the_file_the_history_names() {
 }
 
 #[test]
+fn a_partial_path_leads_to_the_file_an_edited_node_names() {
+	let old = "file:///work/a/src/view/peek.rs";
+	let new = "file:///work/b/src/view/peek.rs";
+	let read = |href: &str| json!([{"t": "Read "}, {"t": "peek", "s": "path", "href": href}]);
+	let mut pane = Pane::new();
+	pane.main(&[
+		json!({"id": "t", "k": "text", "p": {"spans": read(old)}}),
+		json!({"id": "a", "k": "md", "p": {"text": "In `view/peek.rs`."}}),
+	]);
+	let answer = |pane: &mut Pane| {
+		for (id, path) in stats(pane) {
+			let kind = if path.starts_with("file:") {
+				tern_surface::FileKind::File
+			} else {
+				tern_surface::FileKind::Missing
+			};
+			pane.view.file_stat(id, kind);
+		}
+		pane.sync();
+	};
+	answer(&mut pane);
+	assert_eq!(attr(&pane, link_text(&pane, "view/peek.rs"), "data-href").as_deref(), Some(old));
+	// The same nodes, one naming another file.
+	pane.frame(json!([
+		["set", "t", {"spans": read(new)}],
+		["set", "a", {"text": "Now in `src/view/peek.rs`."}],
+	]));
+	pane.sync();
+	answer(&mut pane);
+	assert_eq!(attr(&pane, link_text(&pane, "src/view/peek.rs"), "data-href").as_deref(), Some(new));
+}
+
+#[test]
 fn a_link_to_a_file_previews_its_lines_around_the_linked_one() {
 	let mut pane = Pane::new();
 	pane.main(&[

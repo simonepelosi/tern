@@ -152,7 +152,15 @@ const END_ON_SUCCESS: Flag = flag("--end-on-success", "end its session once it e
 /// How long a command waits.
 const TIMEOUT: Flag = valued("--timeout", "give up after this many seconds", Arg::Text);
 /// The scripting commands' flags, with a block's launch.
-const LAUNCH: &[Flag] = &[JSON, WINDOW, CWD, KEEP_OPEN, END_ON_SUCCESS];
+const SESSION_LAUNCH: &[Flag] = &[JSON, WINDOW, CWD, KEEP_OPEN, END_ON_SUCCESS];
+const LAUNCH: &[Flag] = &[
+	JSON,
+	WINDOW,
+	CWD,
+	KEEP_OPEN,
+	END_ON_SUCCESS,
+	flag("--no-agent", "keep the command out of agent lists"),
+];
 /// The scripting commands' flags.
 const SCRIPT: &[Flag] = &[JSON, WINDOW];
 
@@ -222,7 +230,7 @@ const COMMANDS: &[Cmd] = &[
 		flags: SCRIPT,
 		verbs: &[
 			Cmd {
-				flags: LAUNCH,
+				flags: SESSION_LAUNCH,
 				args: &[Arg::Text],
 				dashes: Some(Arg::Line),
 				..cmd("session", "a session with one tab")

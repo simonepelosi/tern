@@ -22,6 +22,10 @@ pub(super) type GitFound = Box<dyn FnOnce(Result<std::path::PathBuf, String>) + 
 /// repository (`None`: it has none) or why the host did not say.
 pub type GitHubFound = Box<dyn FnOnce(Result<Option<Repo>, String>) + Send>;
 
+/// Hears each directory's remote ([`GitLink::remotes`]), or `None` when the
+/// link dropped first.
+pub type RemotesFound = Box<dyn FnOnce(Option<Vec<Option<String>>>) + Send>;
+
 /// The git id avatar asks go under (the daemon answers each there).
 pub(super) const GIT_AVATARS_ID: u64 = 0;
 
@@ -192,6 +196,8 @@ pub(super) struct LineState {
 	/// GitHub repository asks in flight by git id (never asked again: the
 	/// user who waits for one hears that the link dropped).
 	githubs:           HashMap<u64, GitHubFound>,
+	/// Remote asks in flight by git id (never asked again: who asked does).
+	remotes:           HashMap<u64, RemotesFound>,
 	/// Only the latest set of visible directories survives a reconnect or
 	/// accepts a reply. The slot holds the newest unread snapshot.
 	watch:             Option<(u64, GitRequest)>,
@@ -222,6 +228,7 @@ impl GitLine {
 				finds:     HashMap::default(),
 				creates:   HashMap::default(),
 				githubs:   HashMap::default(),
+				remotes:   HashMap::default(),
 				watch:     None,
 				summaries: None,
 				avatars:   AvatarAsks::default(),
@@ -297,6 +304,12 @@ impl GitLine {
 					done(found);
 				}
 			},
+			Ok(GitReply::Remotes(remotes)) => {
+				let done = self.state.lock().remotes.remove(&id);
+				if let Some(done) = done {
+					done(Some(remotes));
+				}
+			},
 			Ok(GitReply::Avatar { email, avatar }) => {
 				let whole = u64::from(avatar.width) * u64::from(avatar.height);
 				if whole != avatar.pixels.len() as u64 {
@@ -315,18 +328,25 @@ impl GitLine {
 	/// still queued on the link are dropped (a new epoch), and every
 	/// operation in flight gets a failed `Event::Done` (whether it ran is
 	/// unknown; it never runs on the next connection), as does every create
-	/// and GitHub repository ask. Finds and reads are asked again after the
-	/// reconnect.
+	/// and GitHub repository or remote ask. Finds and reads are asked again
+	/// after the reconnect.
 	pub(super) fn end(&self) {
-		let (creates, githubs) = {
+		let (creates, githubs, remotes) = {
 			let mut state = self.state.lock();
 			state.down = true;
 			self.epoch.fetch_add(1, Ordering::Relaxed);
 			for track in state.tracks.values() {
 				track.end_ops();
 			}
-			(std::mem::take(&mut state.creates), std::mem::take(&mut state.githubs))
+			(
+				std::mem::take(&mut state.creates),
+				std::mem::take(&mut state.githubs),
+				std::mem::take(&mut state.remotes),
+			)
 		};
+		for (_, done) in remotes {
+			done(None);
+		}
 		for (_, done) in creates {
 			done(Err(GIT_LOST.to_owned()));
 		}
@@ -534,6 +554,40 @@ impl GitLink {
 		let request = GitRequest::GitHub { dir: stencil_files::proto::path_string(dir) };
 		self.line.send(&state, id, &request);
 		state.githubs.insert(id, done);
+	}
+
+	/// Whether [`Self::remotes`] can ask now: the link is up, to a daemon of
+	/// level [`wire::GIT_REMOTES_LEVEL`] or later.
+	pub fn names_remotes(&self) -> bool {
+		let state = self.line.state.lock();
+		!state.down
+			&& state
+				.conn
+				.upgrade()
+				.is_some_and(|shared| shared.names_remotes())
+	}
+
+	/// Asks the host which repositories `dirs` there are checkouts of; `done`
+	/// hears it on any thread, at once when it cannot ask
+	/// ([`Self::names_remotes`]).
+	pub fn remotes(&self, dirs: &[PathBuf], done: RemotesFound) {
+		if !self.names_remotes() {
+			done(None);
+			return;
+		}
+		let id = self.line.id();
+		let dirs = dirs
+			.iter()
+			.map(|dir| stencil_files::proto::path_string(dir))
+			.collect();
+		let mut state = self.line.state.lock();
+		if state.down {
+			drop(state);
+			done(None);
+			return;
+		}
+		self.line.send(&state, id, &GitRequest::Remotes(dirs));
+		state.remotes.insert(id, done);
 	}
 
 	/// Host's omp as an AI gateway; `Err` when its daemon is too old to run

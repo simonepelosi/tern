@@ -129,7 +129,7 @@ impl Way {
 		}
 	}
 
-	/// Tabs along ([`crate::session::Session::cycled_tab`]).
+	/// Tabs along ([`super::vtabs::cycled`]).
 	const fn step(self) -> isize {
 		match self {
 			Self::Next => 1,
@@ -346,8 +346,7 @@ fn can(app: &Tern, way: Way) -> bool {
 
 /// The index of the tab a swipe `way` shows, unless it is the active one.
 fn destination(app: &Tern, way: Way) -> Option<usize> {
-	let s = &app.session;
-	s.cycled_tab(way.step()).filter(|&i| i != s.nav.active)
+	super::vtabs::cycled(app, way.step(), false).filter(|&i| i != app.session.nav.active)
 }
 
 /// Only the first frame supplies a new destination. The following frames

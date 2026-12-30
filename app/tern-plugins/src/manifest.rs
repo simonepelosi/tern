@@ -38,6 +38,9 @@ pub struct Manifest {
 	pub name:           String,
 	/// Free-form version.
 	pub version:        String,
+	/// Minimum Tern release, checked and read by [`parse`].
+	#[serde(skip)]
+	pub min_tern:       Option<String>,
 	/// One-line description.
 	#[serde(default)]
 	pub description:    String,
@@ -84,6 +87,29 @@ pub struct Manifest {
 	/// Localized display metadata by language tag.
 	#[serde(default)]
 	pub l10n:           BTreeMap<String, ManifestL10n>,
+}
+
+impl Manifest {
+	/// Checks this package against the release loading it. Development builds
+	/// have no release to compare, even when CI stamps the workspace version.
+	///
+	/// # Errors
+	/// The plugin needs a newer Tern.
+	pub fn check_version(&self, release: Option<&str>) -> Result<(), String> {
+		if let Some(minimum) = &self.min_tern
+			&& let Some(current) = release
+			&& current != env!("CARGO_PKG_VERSION")
+			&& crate::version::older(current, minimum)
+		{
+			return Err(tr!(
+				"manifest.newer_tern",
+				id = self.id.as_str(),
+				minimum = minimum.as_str(),
+				current = current,
+			));
+		}
+		Ok(())
+	}
 }
 
 /// A `[ui.<name>]` table: one restricted UI entry with its own modules,
@@ -418,7 +444,7 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
 	if text.len() as u64 > MANIFEST_MAX {
 		return Err(tr!("manifest.manifest_size").into_owned());
 	}
-	let table: toml::Table = toml::from_str(text).map_err(|e| e.message().to_owned())?;
+	let mut table: toml::Table = toml::from_str(text).map_err(|e| e.message().to_owned())?;
 	match table.get("schema") {
 		None => return Err(tr!("manifest.missing_schema").into_owned()),
 		Some(toml::Value::Integer(1)) => {},
@@ -427,7 +453,23 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
 		},
 		Some(_) => return Err(tr!("manifest.integer_schema").into_owned()),
 	}
-	let m: Manifest = toml::from_str(text).map_err(|e| e.message().to_owned())?;
+	// Keep the original parser (including its unknown-key diagnostics) for
+	// manifests that don't opt in. The version is a load rule, not metadata.
+	let m: Manifest = if let Some(value) = table.remove("min_tern_version") {
+		let toml::Value::String(minimum) = value else {
+			return Err(tr!("manifest.invalid_minimum").into_owned());
+		};
+		if !crate::version::is_release(&minimum) {
+			return Err(tr!("manifest.invalid_minimum").into_owned());
+		}
+		let mut manifest = table
+			.try_into::<Manifest>()
+			.map_err(|e| e.message().to_owned())?;
+		manifest.min_tern = Some(minimum);
+		manifest
+	} else {
+		toml::from_str(text).map_err(|e| e.message().to_owned())?
+	};
 	if !valid_id(&m.id) {
 		return Err(tr!("manifest.invalid_id", id = format!("{:?}", m.id)));
 	}
@@ -620,7 +662,14 @@ pub fn load(plugins_dir: &Path) -> Installed {
 		} else {
 			continue;
 		};
-		match package(&dir) {
+		let checked = package(&dir).and_then(|package| {
+			let release = option_env!("TERN_BUILD_COMMIT")
+				.filter(|commit| !commit.is_empty())
+				.and(option_env!("TERN_VERSION"));
+			package.manifest.check_version(release)?;
+			Ok(package)
+		});
+		match checked {
 			Ok(package) if packages.iter().any(|p| p.id() == package.id()) => {
 				installed
 					.problems
@@ -991,6 +1040,36 @@ match = ["kubectl get *", "k get *"]
 		assert_eq!(entry.blocks[0].icon, entry.icon);
 		assert!(entry.host && entry.window);
 		assert_eq!(entry.lenses[0].id, "get");
+	}
+
+	#[test]
+	fn minimum_tern_version_is_optional_and_must_be_a_release() {
+		let with = |value: &str| format!("min_tern_version = {value}\n{FULL}");
+		let plugin = parse(FULL).unwrap();
+		assert!(plugin.check_version(Some("0.0.1")).is_ok());
+		assert!(
+			parse(&with("'0.0.0'"))
+				.unwrap()
+				.check_version(Some("1.0.4"))
+				.is_ok()
+		);
+		for value in ["'1.2'", "'1.2.3.4'", "'1.2.x'", "'>=1.0.0'", "'1.2.3-rc.1'", "42"] {
+			rejects(&with(value), "min_tern_version must be");
+		}
+	}
+
+	#[test]
+	fn minimum_tern_version_compares_releases_numerically_but_not_development_builds() {
+		let plugin = parse(&format!("min_tern_version = '1.0.10'\n{FULL}")).unwrap();
+		let error = plugin.check_version(Some("1.0.9")).unwrap_err();
+		for detail in ["k8s", "1.0.10", "1.0.9"] {
+			assert!(error.contains(detail), "{error}");
+		}
+		for release in
+			[Some("1.0.10"), Some("1.0.11"), Some("nightly"), Some(env!("CARGO_PKG_VERSION")), None]
+		{
+			plugin.check_version(release).unwrap();
+		}
 	}
 
 	#[test]

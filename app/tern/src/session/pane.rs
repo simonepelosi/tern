@@ -1011,9 +1011,10 @@ pub struct PaneCommands {
 
 /// A pane's agent: what an agent block runs and the prompt handed to it.
 pub struct AgentTurn {
-	/// What an agent block runs through the login shell; `None` for a
-	/// shell block.
+	/// What the login shell runs; `None` for an interactive shell.
 	pub command:            Option<String>,
+	/// The opener excluded this command from agent detection.
+	pub no_agent:           bool,
 	/// An agent prompt queued or submitted before its program said it took
 	/// it up (working or blocked).
 	pub pending:            bool,
@@ -1187,6 +1188,7 @@ impl Pane {
 			id,
 			agent: AgentTurn {
 				command,
+				no_agent: false,
 				pending: false,
 				prompt: None,
 				error: None,
@@ -1351,8 +1353,12 @@ impl Pane {
 	/// speak omp's chat vocabulary and the TSP `send` feature), as is any
 	/// program whose live surface is a chat. A plugin block is one exactly
 	/// while its live surface is a chat. A sleeping pane that ran omp stays
-	/// one whether or not the window holds its terminal.
+	/// one whether or not the window holds its terminal. An explicit
+	/// opt-out takes precedence over all these signals.
 	pub fn is_agent(&self) -> bool {
+		if self.agent.no_agent {
+			return false;
+		}
 		if self.body.is_program() && self.plugin.is_none() && self.agent.command.is_some() {
 			return true;
 		}
@@ -1375,7 +1381,7 @@ impl Pane {
 		&self,
 		read: impl FnOnce(stencil_term::ScreenSummary<&str>) -> T,
 	) -> Option<T> {
-		if !self.body.is_program() {
+		if self.agent.no_agent || !self.body.is_program() {
 			return None;
 		}
 		let observe = |summary: stencil_term::ScreenSummary<&str>| {

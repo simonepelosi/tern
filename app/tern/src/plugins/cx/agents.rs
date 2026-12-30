@@ -536,6 +536,58 @@ mod tests {
 	};
 
 	#[test]
+	fn late_chat_identifies_a_shell_but_not_a_command_terminal() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let lua = mlua::Lua::new();
+		let plugin = Caller::Plugin("test".into());
+		agent_lua(
+			&lua,
+			&mut app,
+			&plugin,
+			"
+			shell = assert(cx.layout:new_tab())
+			tui = assert(cx.layout:new_tab({command='omp', agent=false}))
+			assert(#cx.agents:list() == 0)
+		",
+		);
+		for name in ["shell", "tui"] {
+			let id = lua.globals().get::<u64>(name).unwrap();
+			fixture(&mut app.session, id);
+		}
+		agent_lua(
+			&lua,
+			&mut app,
+			&plugin,
+			"
+			local agents = cx.agents:list()
+			assert(#agents == 1 and agents[1].pane == shell)
+			assert(cx.session:pane(shell).kind == 'agent')
+			assert(cx.session:pane(tui).kind == 'terminal')
+			assert(not pcall(function() cx.agents:ask(tui, 'hello') end))
+		",
+		);
+	}
+
+	#[test]
+	fn command_terminals_are_neither_listed_nor_prompted() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		agent_lua(
+			&mlua::Lua::new(),
+			&mut app,
+			&Caller::Plugin("test".into()),
+			"
+			local agent = assert(cx.layout:new_tab({command='custom-agent'}))
+			local tui = assert(cx.layout:split(agent, 'right', {command='htop', agent=false}))
+			local agents = cx.agents:list()
+			assert(#agents == 1 and agents[1].pane == agent)
+			assert(cx.session:pane(agent).kind == 'agent')
+			assert(cx.session:pane(tui).kind == 'terminal')
+			assert(not pcall(function() cx.agents:ask(tui, 'hello') end))
+			",
+		);
+	}
+
+	#[test]
 	fn agents_scope_never_includes_shells() {
 		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
 		let first = app

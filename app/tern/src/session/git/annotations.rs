@@ -98,7 +98,7 @@ impl<'a> Source<&'a str> {
 	}
 }
 
-/// The meaning carried by a plugin note's leading glyph.
+/// The meaning carried by a plugin note's glyph or a file badge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tone {
 	/// An ordinary note.
@@ -108,6 +108,8 @@ pub enum Tone {
 	Warning,
 	/// An error.
 	Error,
+	/// A successful check or resolved thread.
+	Success,
 }
 
 /// Plain text attached to a line or an inclusive range on one side of a diff.
@@ -121,6 +123,8 @@ pub struct Note {
 	pub line:  u32,
 	/// First line of the range, if specified.
 	pub from:  Option<u32>,
+	/// Original text of the last line, to follow it through edits.
+	pub quote: Option<String>,
 	/// Optional short, single-line heading.
 	pub title: Option<String>,
 	/// Text to wrap between diff rows.
@@ -137,7 +141,7 @@ pub struct Set {
 	/// Notes for each path, in the order the plugin supplied them.
 	pub notes:  BTreeMap<String, Vec<Note>>,
 	/// One badge per changed path.
-	pub files:  BTreeMap<String, String>,
+	pub files:  BTreeMap<String, (String, Tone)>,
 }
 
 type Owners = BTreeMap<Arc<str>, Arc<Set>>;
@@ -211,11 +215,11 @@ impl Annotations {
 		&'a self,
 		path: &'a str,
 		source: Option<Source<&'a str>>,
-	) -> impl Iterator<Item = (&'a str, &'a str)> {
+	) -> impl Iterator<Item = (&'a str, &'a str, Tone)> {
 		self.visible(source).filter_map(move |(owner, set)| {
 			set.files
 				.get(path)
-				.map(|badge| (owner.as_ref(), badge.as_str()))
+				.map(|(badge, tone)| (owner.as_ref(), badge.as_str(), *tone))
 		})
 	}
 

@@ -2037,6 +2037,12 @@ fn command_items(app: &Tern, query: &str) -> Vec<Item> {
 			Command::Tabs(tabs) if tabs == s.settings.tabs => {
 				stencil_i18n::tr!("core.palette.current").into_owned()
 			},
+			Command::GroupTabs(by) if by == s.settings.tab_grouping => {
+				stencil_i18n::tr!("core.palette.current").into_owned()
+			},
+			Command::SortTabs(by) if by == s.settings.tab_sorting => {
+				stencil_i18n::tr!("core.palette.current").into_owned()
+			},
 			Command::InterfaceStyle => format!(
 				"{} · {} · {}",
 				s.settings.layout.localized_label(),

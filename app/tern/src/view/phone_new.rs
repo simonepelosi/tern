@@ -324,7 +324,7 @@ fn create(app: &mut Tern, kind: Kind) {
 /// Starts `command` (`None`: a shell) in `dir` (`None`: where a new tab or
 /// pane would), in a tab of its own or beside the focused pane.
 fn launch(app: &mut Tern, dir: Option<PathBuf>, command: Option<String>, in_tab: bool) {
-	let launch = Launch { cwd: dir, command, block: None };
+	let launch = Launch { cwd: dir, command, ..Launch::default() };
 	let s = &mut app.session;
 	if let Some(focus) = s.focus_id().filter(|_| in_tab) {
 		s.split_at(focus, Dir::Right, launch);

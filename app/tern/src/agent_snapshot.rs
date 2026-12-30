@@ -919,10 +919,7 @@ fn latest_running_tool(doc: &Document, root: &Node) -> Option<String> {
 }
 
 fn clean_pane_title(title: &str, app: &str) -> String {
-	// Strip leading spinner glyphs (`⠋ `, `⠙ `, etc.) and whitespace.
-	let trimmed = title
-		.trim()
-		.trim_start_matches(|c: char| ('\u{2800}'..='\u{28ff}').contains(&c) || c.is_whitespace());
+	let trimmed = crate::program::past_glyph(title);
 	if trimmed.is_empty() {
 		return String::new();
 	}
