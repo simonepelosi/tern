@@ -23,7 +23,7 @@ use stencil_ui::{
 	css::{Keyword as K, Property as P},
 };
 
-use super::{CodeView, Layout, WrapMode};
+use super::{CodeView, Layout, WrapIndent, WrapMode};
 use crate::{CodeAction, CodeHandle, Document, FileMeta, Kind, limits};
 
 /// The host requests the view made since the last call.
@@ -439,6 +439,14 @@ fn rows_shown_follow_their_line_as_its_rows_are_measured() {
 		assert!(view.text.map.touch_rows(0), "the worker's row starts");
 		assert_eq!(view.text.map.line_rows(0), n, "the count held");
 		assert_rows_agree(view, doc, "measured");
+
+		view.set_wrap_indent(ui, doc, WrapIndent::None);
+		view.schedule_measure(doc);
+		pull_until(view, doc, |v| v.work.measuring.is_none() && v.work.long_rows.is_empty());
+		view.layout(ui, doc);
+		assert!(view.text.map.touch_rows(0), "continuation starts were remeasured");
+		assert_rows_agree(view, doc, "flat");
+		assert_eq!(view.text.map.row(&doc.text, 0, 1).0.indent, 0);
 	});
 }
 
@@ -560,7 +568,7 @@ fn an_inline_view_of_many_long_lines_goes_idle() {
 		let (mut app, wakes) = app(&text, Layout::Inline, w, h);
 		app.code.with(&mut app.ui, |ui, view, doc| {
 			view.set_range(ui, doc, 0..doc.text.len() - 1);
-			view.set_hang(ui, doc, true);
+			view.set_wrap_indent(ui, doc, WrapIndent::Hanging);
 			view.set_wrap(ui, doc, WrapMode::Whitespace);
 			view.show(ui, doc);
 		});
@@ -850,6 +858,67 @@ mod pointer {
 			(0, app.doc.borrow().text.line_to_byte(4)),
 			"through the hidden lines"
 		);
+	}
+
+	#[test]
+	fn vim_insert_ctrl_c_copies_mouse_selection_on_pc_and_cancels_without_one() {
+		use stencil_ui::{Key, Keymap};
+
+		use crate::VimMode;
+
+		let mut app = mounted("alpha beta gamma\n");
+		app.code.with(&mut app.ui, |ui, view, _| {
+			view.focus(ui);
+			view.set_vim_mode(ui, true);
+		});
+		let key = |app: &mut App, c, mods| {
+			app.ui.handle_input(InputEvent::KeyDown {
+				key: Key::Char(c),
+				mods,
+				repeat: false,
+				physical: Default::default(),
+			});
+		};
+		let mode = |app: &App| app.code.view(&app.ui).unwrap().vim_status().unwrap().mode;
+		let copied = |app: &mut App| {
+			requests(app).into_iter().find_map(|request| match request {
+				HostRequest::Clipboard { text, .. } => Some(text),
+				_ => None,
+			})
+		};
+		let none = Modifiers::default();
+		let pc = Keymap::HOST == Keymap::Pc;
+		let ctrl = Modifiers { primary: pc, secondary: !pc, ..none };
+
+		click(&mut app, (0, 6), 1, none);
+		key(&mut app, 'i', none);
+		assert_eq!(mode(&app), VimMode::Insert);
+		key(&mut app, 'c', ctrl);
+		assert_eq!(mode(&app), VimMode::Normal);
+		assert_eq!(primary(&app), (5, 5), "the caret moves back on leaving Insert");
+		assert_eq!(copied(&mut app), None, "no selection must not copy the line");
+
+		key(&mut app, 'i', none);
+		down(&mut app, (0, 6), PointerButton::Primary, 1, none);
+		drag(&mut app, (0, 16));
+		up(&mut app, (0, 16), PointerButton::Primary, none);
+		assert_eq!(primary(&app), (6, 16));
+		assert_eq!(mode(&app), VimMode::Insert);
+
+		// Use the context menu's command as the baseline.
+		app.code.command(&mut app.ui, EditCommand::Copy);
+		let menu_copy = copied(&mut app);
+		assert_eq!(menu_copy.as_deref(), Some("beta gamma"));
+
+		key(&mut app, 'c', ctrl);
+		if pc {
+			assert_eq!(copied(&mut app), menu_copy, "Ctrl+C should match menu Copy");
+			assert_eq!(mode(&app), VimMode::Insert);
+			assert_eq!(primary(&app), (6, 16), "copy keeps the selection");
+		} else {
+			assert_eq!(copied(&mut app), None, "Apple uses Command+C for copy");
+			assert_eq!(mode(&app), VimMode::Normal);
+		}
 	}
 
 	#[test]
@@ -1193,6 +1262,35 @@ fn replace_selects_the_next_match_once() {
 }
 
 #[test]
+fn the_find_bar_offers_replace_only_where_text_can_change() {
+	let (mut app, _) = app("foo foo", Layout::Block, 320.0, 200.0);
+	let (more, row) = app
+		.code
+		.with(&mut app.ui, |ui, view, doc| {
+			view.open_find(ui, doc, crate::find::Mode::Find, false);
+			let row = view.search.find.nodes().replace_row;
+			(ui.query_all(".find-more").expect("selector")[0], row)
+		})
+		.expect("mounted");
+	frame(&mut app, 16.0);
+	assert!(app.ui.rect(more).raw().w > 0.0, "the chevron shows");
+	for shown in [true, false] {
+		app.ui.click(more);
+		frame(&mut app, 16.0);
+		assert_eq!(app.ui.rect(row).raw().h > 0.0, shown);
+	}
+	app.code
+		.with(&mut app.ui, |ui, view, doc| {
+			doc.meta.read_only = Some("locked".to_owned());
+			view.open_find(ui, doc, crate::find::Mode::Find, true);
+		})
+		.expect("mounted");
+	frame(&mut app, 16.0);
+	assert_eq!(app.ui.rect(more).raw().w, 0.0, "nothing to replace in read-only text");
+	assert_eq!(app.ui.rect(row).raw().h, 0.0);
+}
+
+#[test]
 fn replace_stays_in_the_selection_as_it_shrinks() {
 	let (mut app, _) = app("foofoofoo", Layout::Block, 320.0, 200.0);
 	app.code
@@ -1209,6 +1307,132 @@ fn replace_stays_in_the_selection_as_it_shrinks() {
 			assert_eq!(view.selections().primary().range(), 0..3, "3..6 was never selected");
 		})
 		.expect("mounted");
+}
+
+/// The selection find was opened on, while its matches take its place.
+mod find_scope {
+	use super::*;
+	use crate::{
+		find::{FindOption, Mode},
+		keys::Chord,
+	};
+
+	/// Per row (first column, last column) of the tinted selection.
+	fn tinted(app: &App) -> Vec<(usize, u32, u32)> {
+		let frame = app.code.view(&app.ui).expect("mounted").rows.frame.borrow();
+		let rows = frame.rows.iter().filter(|r| r.line != usize::MAX);
+		rows
+			.flat_map(|r| r.scope.iter().map(|&(a, b)| (r.line, a, b)))
+			.collect()
+	}
+
+	/// `what` on six lines, the second to fourth selected, ⌘F pressed and
+	/// `what` typed.
+	fn finding() -> App {
+		let (mut app, _) = app(&"what\n".repeat(6), Layout::Block, 600.0, 300.0);
+		frame(&mut app, 0.0);
+		select_ranges(&mut app, &[(5, 19)]);
+		app.code.run_chord(&mut app.ui, Chord::Find(false));
+		frame(&mut app, 16.0);
+		assert!(tinted(&app).is_empty(), "the selection itself still shows");
+		app.ui.handle_input(InputEvent::Text("what".into()));
+		frame(&mut app, 32.0);
+		app
+	}
+
+	fn selected(app: &App) -> std::ops::Range<usize> {
+		let view = app.code.view(&app.ui).expect("mounted");
+		view.selections().primary().range()
+	}
+
+	#[test]
+	fn a_match_takes_the_selection_and_its_text_stays_tinted() {
+		let mut app = finding();
+		assert_eq!(selected(&app), 5..9);
+		assert_eq!(tinted(&app), [(1, 0, 4), (2, 0, 4), (3, 0, 4)]);
+		app.code
+			.with(&mut app.ui, |ui, view, doc| view.close_find(ui, doc));
+		frame(&mut app, 48.0);
+		assert!(tinted(&app).is_empty(), "gone with the bar");
+	}
+
+	#[test]
+	fn the_scope_tints_spaces_but_not_newline_markers() {
+		let (mut app, _) = app("what\n\nwhat \nwhat\n", Layout::Block, 600.0, 300.0);
+		frame(&mut app, 0.0);
+		select_ranges(&mut app, &[(0, 11)]);
+		app.code.run_chord(&mut app.ui, Chord::Find(false));
+		frame(&mut app, 16.0);
+		app.ui.handle_input(InputEvent::Text("what".into()));
+		frame(&mut app, 32.0);
+		assert_eq!(tinted(&app), [(0, 0, 4), (2, 0, 5)]);
+	}
+
+	#[test]
+	fn the_replace_row_opens_without_narrowing_it_to_the_match() {
+		let mut app = finding();
+		app.code
+			.with(&mut app.ui, |ui, view, doc| view.open_find(ui, doc, Mode::Find, true));
+		frame(&mut app, 48.0);
+		assert_eq!(tinted(&app), [(1, 0, 4), (2, 0, 4), (3, 0, 4)]);
+		app.code.with(&mut app.ui, |ui, view, doc| {
+			view.search.find.flip(ui, FindOption::Within);
+			view.find_changed(ui, doc);
+			view.find_step(ui, doc, true);
+		});
+		assert_eq!(selected(&app), 15..19, "back from its first match to its last");
+	}
+
+	#[test]
+	fn an_edit_above_moves_it_along() {
+		let mut app = finding();
+		{
+			let mut doc = app.doc.borrow_mut();
+			let len = doc.text.len();
+			doc.apply_remote(&ChangeSet::insert(len, 0, "new\n"));
+		}
+		frame(&mut app, 48.0);
+		assert_eq!(tinted(&app), [(2, 0, 4), (3, 0, 4), (4, 0, 4)]);
+	}
+
+	#[test]
+	fn a_selected_word_is_tinted_only_once_the_search_keeps_to_it() {
+		let (mut app, _) = app("what what what", Layout::Block, 600.0, 300.0);
+		frame(&mut app, 0.0);
+		select_ranges(&mut app, &[(5, 9)]);
+		app.code.run_chord(&mut app.ui, Chord::Find(false));
+		app.code.run_chord(&mut app.ui, Chord::FindStep(false));
+		frame(&mut app, 16.0);
+		assert_eq!(selected(&app), 10..14);
+		assert!(tinted(&app).is_empty(), "the word is the query, not a place to search");
+	}
+}
+
+/// The clear button takes its room from the query's text: the bar and its
+/// other controls stand where they stood while the field was empty.
+#[test]
+fn typing_a_query_moves_nothing_in_the_find_bar() {
+	let (mut app, _) = app("what\nwhat\n", Layout::Block, 700.0, 300.0);
+	frame(&mut app, 0.0);
+	app.code
+		.run_chord(&mut app.ui, crate::keys::Chord::Find(false));
+	let places = |app: &mut App, now: f64| {
+		frame(app, now);
+		app.ui
+			.query_all(".find-bar, .find-search, .find-toggle, .find-button")
+			.expect("selector")
+			.into_iter()
+			.map(|n| app.ui.rect(n).raw())
+			.collect::<Vec<_>>()
+	};
+	// Past its entrance.
+	frame(&mut app, 16.0);
+	frame(&mut app, 500.0);
+	let empty = places(&mut app, 1_000.0);
+	app.ui.handle_input(InputEvent::Text("what".into()));
+	let typed = places(&mut app, 1_500.0);
+	assert!(empty.len() > 8);
+	assert_eq!(typed, empty);
 }
 
 #[test]
@@ -1430,6 +1654,129 @@ fn a_hunk_bar_makes_blank_room_in_flow_under_its_hunks_first_line() {
 	assert!(!opened, "a second tap folds it");
 	frame(&mut app, 48.0);
 	assert_eq!(rows_of(&app), before, "the room is gone with the bar");
+}
+
+/// A view of `a B c` against `a b x y c`, "b" modified and "x y" deleted, its
+/// changes in the gutter lane alone; `numbers`: with line numbers.
+fn lane_only_app(numbers: crate::LineNumberMode) -> App {
+	let (mut app, _) = app("a\nB\nc\nd\n", Layout::Block, 320.0, 400.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		view.set_line_number_mode(ui, numbers);
+		view.set_git_inline(ui, doc, false);
+		view.set_git_bases(
+			ui,
+			doc,
+			Some(crate::git::Bases {
+				index: Some(Rope::from("a\nb\nc\nx\ny\nd\n")),
+				head:  None,
+				stage: true,
+			}),
+		);
+	});
+	let mut now = 0.0;
+	loop {
+		frame(&mut app, now);
+		let view = app.code.view(&app.ui).expect("mounted");
+		if view.changes().settled(&app.doc.borrow()) && view.hunks().len() == 2 {
+			break;
+		}
+		now += 16.0;
+		assert!(now < 60_000.0, "the diff never landed");
+		std::thread::yield_now();
+	}
+	frame(&mut app, now + 16.0);
+	app
+}
+
+/// Where row `row`'s git marker is, in window px.
+fn marker(app: &mut App, row: f32) -> stencil_math::Vec2 {
+	let view = app.code.view(&app.ui).expect("mounted");
+	let m = view.font.metrics.expect("measured");
+	let lane = crate::paint::git_lane_x(view.gutter_cols(&app.doc.borrow()), m.w);
+	let text = view.nodes.text;
+	let text = app.ui.rect(text).raw();
+	stencil_math::Vec2::new(text.x + lane + 1.0, (row + 0.5).mul_add(m.h, text.y))
+}
+
+#[test]
+fn changes_in_the_gutter_alone_mark_lines_without_touching_the_text() {
+	use crate::{LineNumberMode, paint};
+
+	for numbers in [LineNumberMode::Absolute, LineNumberMode::Off] {
+		let app = lane_only_app(numbers);
+		let view = app.code.view(&app.ui).expect("mounted");
+		let frame = view.rows.frame.borrow();
+		let rows: Vec<_> = frame
+			.rows
+			.iter()
+			.filter(|r| r.line != usize::MAX)
+			.map(|r| (r.text.as_str(), r.ghost, r.git))
+			.collect();
+		assert_eq!(
+			rows,
+			[
+				("a", None, 0),
+				("B", None, paint::GIT_MOD),
+				("c", None, 0),
+				("d", None, paint::GIT_DEL),
+				("", None, 0),
+			],
+			"{numbers:?}: the file's own rows, the deletion marked where it was"
+		);
+		assert!(frame.rows.iter().all(|r| r.tint == 0 && r.words.is_empty()));
+		assert!(frame.gutter > paint::GUTTER_PAD, "{numbers:?}: the lane has room to paint");
+	}
+}
+
+#[test]
+fn a_gutter_marker_opens_its_change_and_the_text_stays_quiet() {
+	let mut app = lane_only_app(crate::LineNumberMode::Off);
+	let at = marker(&mut app, 3.0);
+	let (pointer, mods) = (Pointer::MOUSE, stencil_ui::Modifiers::default());
+	app.ui
+		.handle_input(InputEvent::PointerMove { x: at.x + 60.0, y: at.y, pointer, mods });
+	frame(&mut app, 70_000.0);
+	assert!(app.ui.query_all(".ed-hunk").expect("a selector").is_empty());
+
+	app.ui.handle_input(InputEvent::PointerDown {
+		x: at.x,
+		y: at.y,
+		button: PointerButton::Primary,
+		clicks: 1,
+		pointer,
+		mods,
+	});
+	app.ui.handle_input(InputEvent::PointerUp {
+		x: at.x,
+		y: at.y,
+		button: PointerButton::Primary,
+		pointer,
+		mods,
+	});
+	frame(&mut app, 70_016.0);
+	let old: Vec<_> = app
+		.ui
+		.query_all(".ed-peek-l")
+		.expect("a selector")
+		.into_iter()
+		.map(|n| app.ui.text_content(n))
+		.collect();
+	assert_eq!(old, ["x", "y"], "the peek shows the deleted lines");
+
+	let staged = Rc::new(RefCell::new(Vec::new()));
+	let out = Rc::clone(&staged);
+	app.ui
+		.on_action::<CodeAction>(app.code.root(), move |_, action| {
+			if let CodeAction::Stage(patch) = action {
+				out.borrow_mut().push(patch.clone());
+			}
+			true
+		});
+	let stage = app.ui.query_all(".ed-peek .ed-hb").expect("a selector")[0];
+	app.ui.click(stage);
+	assert_eq!(staged.borrow().len(), 1, "the peek stages its change");
+	assert!(staged.borrow()[0].contains("-x\n-y\n"));
+	assert!(app.ui.query_all(".ed-peek").expect("a selector").is_empty());
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! aim the scenario's pointer and accessibility commands (and extensions'
 //! own, `stencil-webview`'s `webview`).
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use serde::Serialize;
 use serde_json::{Value as Json, json};
@@ -75,7 +75,7 @@ pub struct Header<'a> {
 	/// Scenario name.
 	pub scenario:   &'a str,
 	/// Shot name.
-	pub shot:       &'a str,
+	pub shot:       Cow<'a, str>,
 	/// What rendered it (the app's binary name).
 	pub page:       &'static str,
 	/// Viewport.
@@ -88,7 +88,12 @@ pub struct Header<'a> {
 
 impl<'a> Header<'a> {
 	/// The header for `doc` as `page` renders it now.
-	pub fn new(doc: &Document, page: &'static str, scenario: &'a str, shot: &'a str) -> Self {
+	pub fn new(
+		doc: &Document,
+		page: &'static str,
+		scenario: &'a str,
+		shot: impl Into<Cow<'a, str>>,
+	) -> Self {
 		let root = doc.root();
 		let theme = doc
 			.attr(root, "data-theme")
@@ -103,7 +108,7 @@ impl<'a> Header<'a> {
 			.join(" ");
 		Self {
 			scenario,
-			shot,
+			shot: shot.into(),
 			page,
 			viewport: ViewportInfo {
 				width:               doc.viewport.w,
@@ -395,17 +400,40 @@ pub fn elements_of(doc: &mut Document, nodes: &[NodeId]) -> Vec<Element> {
 		.collect()
 }
 
-/// The `layout.json` text: the header object with `elements` appended, one
-/// element per line (the harness's `dom.json` layout).
-pub fn layout_json(header: &Header<'_>, elements: &[Element]) -> String {
-	let head = serde_json::to_string(header).unwrap_or_else(|_| "{}".to_owned());
-	let head = head.strip_suffix('}').unwrap_or(&head);
-	let sep = if head.len() > 1 { "," } else { "" };
-	let lines: Vec<String> = elements
-		.iter()
-		.filter_map(|e| serde_json::to_string(e).ok())
-		.collect();
-	format!("{head}{sep}\"elements\":[\n{}\n]}}\n", lines.join(",\n"))
+/// What a shot's `layout.json` holds: the document as the shot renders it.
+#[derive(Clone, Debug)]
+pub struct Layout<'a> {
+	/// Which shot it is, and the document's viewport and theme.
+	pub header:   Header<'a>,
+	/// The document's elements ([`elements`]).
+	pub elements: Vec<Element>,
+}
+
+impl<'a> Layout<'a> {
+	/// The layout of `doc` now, for `shot` of `scenario` as `page` renders it.
+	pub fn new(
+		doc: &mut Document,
+		page: &'static str,
+		scenario: &'a str,
+		shot: impl Into<Cow<'a, str>>,
+	) -> Self {
+		let elements = elements(doc);
+		Self { header: Header::new(doc, page, scenario, shot), elements }
+	}
+
+	/// The `layout.json` text: the header object with the elements appended,
+	/// one per line (the harness's `dom.json` layout).
+	pub fn json(&self) -> String {
+		let head = serde_json::to_string(&self.header).unwrap_or_else(|_| "{}".to_owned());
+		let head = head.strip_suffix('}').unwrap_or(&head);
+		let sep = if head.len() > 1 { "," } else { "" };
+		let lines: Vec<String> = self
+			.elements
+			.iter()
+			.filter_map(|e| serde_json::to_string(e).ok())
+			.collect();
+		format!("{head}{sep}\"elements\":[\n{}\n]}}\n", lines.join(",\n"))
+	}
 }
 
 // ---------------------------------------------------------------------------

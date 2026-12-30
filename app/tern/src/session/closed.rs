@@ -199,6 +199,7 @@ impl Session {
 			sheets,
 			glimpse: None,
 			files_width: closed.files_width,
+			return_focus: None,
 		});
 		self
 			.plugin

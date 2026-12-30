@@ -12,7 +12,7 @@ use stencil_encoding::{
 use stencil_math::DVec2;
 
 use super::{
-	AssetId, Id, ZIndex,
+	AssetId, BoldSpans, Id, Styled, ZIndex,
 	style::{Color, FillStyle, Heads, Look, Paper, Route, Stroke, TextStyle, is_default},
 };
 
@@ -195,6 +195,29 @@ pub struct Label {
 	/// How it looks.
 	#[serde(default)]
 	pub style: TextStyle,
+	/// The words set in bold when the style is not.
+	#[serde(default, skip_serializing_if = "is_default")]
+	pub bold:  BoldSpans,
+}
+
+impl Label {
+	/// `text` in one `style`.
+	#[must_use]
+	pub const fn new(text: String, style: TextStyle) -> Self {
+		Self { text, style, bold: BoldSpans::NONE }
+	}
+
+	/// What to lay out.
+	#[must_use]
+	pub fn styled(&self) -> Styled<'_> {
+		Styled { text: &self.text, bold: self.bold.ranges(), style: &self.style }
+	}
+
+	/// Takes the text away, keeping its style.
+	pub fn clear(&mut self) {
+		self.text.clear();
+		self.bold = BoldSpans::NONE;
+	}
 }
 
 /// A box shape: its outline fills the local box `(0, 0)`–`(w, h)`.
@@ -464,9 +487,20 @@ pub struct Text {
 	pub h:        f64,
 	/// How it looks.
 	pub style:    TextStyle,
+	/// The words set in bold when the style is not.
+	#[serde(default, skip_serializing_if = "is_default")]
+	pub bold:     BoldSpans,
 	/// The width follows the text as it is typed; a manual resize clears it.
 	#[serde(default, skip_serializing_if = "is_default")]
 	pub autosize: bool,
+}
+
+impl Text {
+	/// What to lay out.
+	#[must_use]
+	pub fn styled(&self) -> Styled<'_> {
+		Styled { text: &self.text, bold: self.bold.ranges(), style: &self.style }
+	}
 }
 
 /// The part of an image's pixels a shape shows, in source pixels.

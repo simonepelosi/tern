@@ -1,0 +1,23 @@
+# The ask tool's form on an iPhone: a sheet over the composer with a grabber. A finger drags the sheet
+# down after it, the transcript behind it still; let go, it is one line over the composer with the reply
+# it asks about in sight. A drag up on that line opens it again.
+size 390 844 3
+phone
+home-indicator 34
+ready
+surface-play "goldens/fixtures/omp-ask.jsonl" until s:1#187
+wait 600
+shot phone-omp-ask
+touch down 1 195 255
+touch move 1 195 324 steps 6
+wait 60
+shot phone-omp-ask-dragging
+touch move 1 195 404 steps 6
+touch up 1 195 404
+wait 600
+shot phone-omp-ask-collapsed
+touch down 1 150 712
+touch move 1 150 670 steps 5
+touch up 1 150 670
+wait 600
+shot phone-omp-ask-expanded

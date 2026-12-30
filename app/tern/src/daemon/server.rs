@@ -1186,6 +1186,7 @@ impl Daemon {
 			waits: Vec::new(),
 			windows: Windows {
 				layouts:    BTreeMap::new(),
+				terminals:  HashMap::new(),
 				revisions:  HashMap::new(),
 				revision:   0,
 				dropped:    stencil_hash::HashSet::default(),

@@ -33,7 +33,7 @@ use stencil_kit::motion::plane::Cam;
 use stencil_math::{Size, Vec2};
 
 use super::{
-	Body, Pane, Session, Tab, Toast,
+	Body, LaunchRole, Pane, Session, Tab, Toast,
 	file::{FileBlock, FileRef},
 	hosts, pip,
 };
@@ -188,11 +188,23 @@ impl Session {
 		cwd: PathBuf,
 		command: Option<String>,
 	) -> Option<u64> {
+		self.dispatch_with(plane, at, cwd, command, LaunchRole::Auto)
+	}
+
+	/// A sheet opened by a split can opt out of agent detection.
+	pub(super) fn dispatch_with(
+		&mut self,
+		plane: u64,
+		at: Option<Vec2>,
+		cwd: PathBuf,
+		command: Option<String>,
+		role: LaunchRole,
+	) -> Option<u64> {
 		let to = self
 			.tab_of(plane)
 			.filter(|_| self.pane(plane).is_some_and(Pane::is_workplane))?;
 		let host = hosts::host_of(plane);
-		let pane = self.add_block_on(host, cwd, command, Some(to));
+		let pane = self.add_pane_on(host, cwd, command, role, None, Some(to));
 		let raised = self.id_on(host);
 		let near = at.unwrap_or_else(|| self.sheet_start(to, plane));
 		let tab = &mut self.tabs[to];

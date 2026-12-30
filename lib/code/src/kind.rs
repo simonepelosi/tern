@@ -192,6 +192,25 @@ impl Mode {
 		matches!(self, Self::Text | Self::Source)
 	}
 
+	/// Whether the view a file of `kind` shows in the mode has a find or a
+	/// filter.
+	pub const fn finds(self, kind: Kind) -> bool {
+		match self {
+			// Rendered markup is a page of its own, without one.
+			Self::Rendered => !matches!(kind, Kind::Markup),
+			Self::Text
+			| Self::Source
+			| Self::Hex
+			| Self::Table
+			| Self::Pdf
+			| Self::Outline
+			| Self::Form
+			| Self::Packages
+			| Self::Rules => true,
+			_ => false,
+		}
+	}
+
 	/// Whether the mode shows editable text (the code view or rendered
 	/// Markdown).
 	pub const fn is_text(self) -> bool {

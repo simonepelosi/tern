@@ -8,7 +8,7 @@ use mlua::Value;
 use stencil_thread::{Builder, Qos};
 
 use super::*;
-use crate::manifest::{Manifest, Package};
+use crate::manifest::{Manifest, Package, Paths};
 
 struct Fixture {
 	tmp:   tempfile::TempDir,
@@ -240,6 +240,78 @@ fn a_loaded_module_is_required_again_without_the_disk() {
 	// A disk that answers nothing useful any more: the modules are gone.
 	fs::remove_dir_all(&f.dir).unwrap();
 	assert_eq!(eval::<String>(&f.vm, "return again()").unwrap(), "root lib 2");
+}
+
+/// A window VM's package read ahead loads, and requires what it did not at
+/// first, with the package gone: nothing it does asks the disk.
+#[test]
+fn a_package_read_ahead_runs_without_the_disk() {
+	let tmp = tempfile::tempdir().unwrap();
+	let dir = tmp.path().join("plugin");
+	for (name, text) in [
+		(
+			"window.luau",
+			"local pods = require('./lib/pods')\nfunction later() return `{pods.name} \
+			 {require('./late').name} {tern.i18n.t('hi')}` end",
+		),
+		("lib/pods.luau", "return { name = require('./deep').name .. require('../util').name }"),
+		("lib/deep/init.lua", "return { name = 'deep' }"),
+		("util.luau", "return { name = 'util' }"),
+		("late.luau", "return { name = 'late' }"),
+		("locales/en.toml", "hi = 'Hello'\n"),
+	] {
+		let path = dir.join(name);
+		fs::create_dir_all(path.parent().unwrap()).unwrap();
+		fs::write(path, text).unwrap();
+	}
+	fs::write(tmp.path().join("secret.luau"), "return { name = 'secret' }").unwrap();
+	#[cfg(unix)]
+	std::os::unix::fs::symlink(tmp.path().join("secret.luau"), dir.join("out.luau")).unwrap();
+	let package = Package {
+		dir: dir.clone(),
+		manifest: Manifest { id: "test".into(), ..Manifest::default() },
+		..Package::default()
+	};
+	let paths = Paths { plugins: tmp.path().to_path_buf(), data: tmp.path().join("data") };
+	let start = || {
+		let sources = Sources::read(&package, "window.luau", &paths).unwrap();
+		let entry = sources.entry().to_owned();
+		let vm = Vm::new(Setup {
+			context: Context::Window,
+			owner:   Owner { sources: Some(sources), ..Owner::from(&package) },
+			profile: Profile::Plugin,
+			data:    package.data_dir(&paths),
+			wake:    Wake::Noop,
+			clock:   Clock::default(),
+		})
+		.unwrap();
+		vm.set_locale(Locale::EN);
+		(vm, entry)
+	};
+
+	// What was not read ahead is still found, and still confined.
+	let (vm, entry) = start();
+	assert!(package.data_dir(&paths).is_dir(), "the data directory is made ahead too");
+	fs::write(dir.join("newer.luau"), "return { name = 'newer' }").unwrap();
+	fs::write(
+		dir.join("probe.luau"),
+		"return { newer = require('./newer').name, out = pcall(require, './out') }",
+	)
+	.unwrap();
+	vm.run(&entry).unwrap();
+	vm.run(&dir.join("probe.luau")).unwrap();
+	fs::write(
+		dir.join("check.luau"),
+		"local p = require('./probe')\nassert(p.newer == 'newer' and p.out == false)",
+	)
+	.unwrap();
+	vm.run(&dir.join("check.luau")).unwrap();
+
+	let (vm, entry) = start();
+	fs::remove_dir_all(&dir).unwrap();
+	vm.run(&entry).unwrap();
+	assert_eq!(eval::<String>(&vm, "return later()").unwrap(), "deeputil late Hello");
+	assert!(Sources::read(&package, "window.luau", &paths).is_err(), "an entry that is gone");
 }
 
 #[test]
@@ -918,6 +990,38 @@ fn fetch_results_surface_through_ready() {
 	assert_eq!(summary, "404|gone|a, b|nil|false|0|true|true|0|false|true");
 }
 
+fn remove_result(vm: &Vm, path: &str) -> Result<Value, String> {
+	let fs: Table = vm.api().get("fs").unwrap();
+	let remove: Function = fs.get("remove").unwrap();
+	let value: AnyUserData = remove.call(path).unwrap();
+	let id = value.borrow::<Awaitable>().unwrap().id;
+	let deadline = Instant::now() + Duration::from_secs(5);
+	loop {
+		let _ = vm.ready();
+		if let Some(result) = vm.outcome(id) {
+			return result;
+		}
+		assert!(Instant::now() < deadline, "file removal never settled");
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
+fn write_result(vm: &Vm, path: &str, bytes: &str) -> Result<(), String> {
+	let fs: Table = vm.api().get("fs").unwrap();
+	let write: Function = fs.get("write").unwrap();
+	let value: AnyUserData = write.call((path, bytes)).unwrap();
+	let id = value.borrow::<Awaitable>().unwrap().id;
+	let deadline = Instant::now() + Duration::from_secs(5);
+	loop {
+		let _ = vm.ready();
+		if let Some(result) = vm.outcome(id) {
+			return result.map(|value| assert!(value.is_nil()));
+		}
+		assert!(Instant::now() < deadline, "file write never settled");
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
 #[test]
 fn kv_and_fs() {
 	let f = fixture(&[]);
@@ -931,17 +1035,25 @@ fn kv_and_fs() {
 		assert(tern.kv.get("count") == 3)
 		assert(tern.kv.get("missing") == nil)
 		tern.fs.mkdir("out/deep")
-		tern.fs.write("out/deep/a.txt", "hello")
+		"#,
+	)
+	.unwrap();
+	write_result(&f.vm, "out/deep/a.txt", "longer contents").unwrap();
+	write_result(&f.vm, "out/deep/a.txt", "hello").unwrap();
+	assert!(write_result(&f.vm, "out/missing/a.txt", "bad").is_err());
+	run(
+		&f,
+		r#"
 		assert(tern.fs.read("out/deep/a.txt") == "hello")
 		assert(tern.fs.exists("out/deep/a.txt"))
 		assert(tern.fs.list("out")[1] == "deep")
 		assert(tern.json.encode(tern.fs.list("out/deep")) == '["a.txt"]')
-		tern.fs.remove("out")
-		assert(not tern.fs.exists("out"))
 		assert(not pcall(tern.fs.read, "nope.txt"))
 		"#,
 	)
 	.unwrap();
+	remove_result(&f.vm, "out").unwrap();
+	assert!(!f.dir.join("out").exists());
 	let data = PathBuf::from(eval::<String>(&f.vm, "return tern.plugin.data").unwrap());
 	let kv: serde_json::Value =
 		serde_json::from_slice(&fs::read(data.join("kv.json")).unwrap()).unwrap();
@@ -1110,16 +1222,15 @@ fn write_root_blocks_traversal_and_allows_new_descendants() {
 	let f = fixture(&[]);
 	let root = f.dir.join("workspace");
 	fs::create_dir(&root).unwrap();
+	fs::write(f.dir.join("snippet"), "keep").unwrap();
 	f.vm.set_write_root(Some(root));
-	eval::<()>(&f.vm, "tern.fs.mkdir('workspace/a'); tern.fs.write('workspace/a/file', 'ok')")
-		.unwrap();
-	for code in [
-		"tern.fs.write('outside', 'bad')",
-		"tern.fs.mkdir('workspace/../outside')",
-		"tern.fs.remove('workspace/../snippet')",
-	] {
-		assert!(eval::<()>(&f.vm, code).is_err(), "{code}");
-	}
+	eval::<()>(&f.vm, "tern.fs.mkdir('workspace/a')").unwrap();
+	write_result(&f.vm, "workspace/a/file", "ok").unwrap();
+	assert!(write_result(&f.vm, "outside", "bad").is_err());
+	assert!(!f.dir.join("outside").exists());
+	assert!(eval::<()>(&f.vm, "tern.fs.mkdir('workspace/../outside')").is_err());
+	assert!(remove_result(&f.vm, "workspace/../snippet").is_err());
+	assert_eq!(fs::read_to_string(f.dir.join("snippet")).unwrap(), "keep");
 	assert_eq!(fs::read_to_string(f.dir.join("workspace/a/file")).unwrap(), "ok");
 }
 
@@ -1133,9 +1244,10 @@ fn carly_writes_refuse_symlink_escapes_while_modules_resolve_anywhere() {
 	fs::write(outside.join("module.luau"), "return 99").unwrap();
 	symlink(&outside, f.dir.join("escape")).unwrap();
 	f.vm.set_write_root(Some(f.dir.clone()));
-	assert!(eval::<()>(&f.vm, "tern.fs.write('escape/file', 'bad')").is_err());
+	assert!(write_result(&f.vm, "escape/file", "bad").is_err());
+	assert!(!outside.join("file").exists());
 	assert!(eval::<()>(&f.vm, "tern.fs.mkdir('escape/new')").is_err());
-	assert!(eval::<()>(&f.vm, "tern.fs.remove('escape/module.luau')").is_err());
+	assert!(remove_result(&f.vm, "escape/module.luau").is_err());
 	assert_eq!(eval::<i64>(&f.vm, "return require('./escape/module')").unwrap(), 99);
 }
 

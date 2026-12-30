@@ -1690,6 +1690,13 @@ impl Doc for Tern {
 		{
 			return true;
 		}
+		// On macOS, ⌘C with nothing to copy in the grid reaches the Edit menu.
+		if matches!(event, Event::Command(EditCommand::Copy))
+			&& let Some(id) = super::composer::focused_grid(self)
+			&& super::keys::copy_or_forward(self, id)
+		{
+			return true;
+		}
 		// Edit › Select All (⌘A) while a terminal grid holds the keys: the
 		// composer's text, else the scrollback and screen. Its hidden input
 		// field would otherwise take it, selecting nothing that shows.
@@ -1702,9 +1709,7 @@ impl Doc for Tern {
 		// The edit menu (iOS) or floating toolbar (Android) over the composer
 		// the host's text system reads: its selection. Paste comes through
 		// the window's paste ([`Self::paste`]), over the selection too.
-		if let Event::Command(
-			command @ (EditCommand::Copy | EditCommand::Cut | EditCommand::SelectAll),
-		) = event
+		if let Event::Command(command @ (EditCommand::Cut | EditCommand::SelectAll)) = event
 			&& self
 				.session
 				.focus_id()
@@ -1838,7 +1843,10 @@ impl Doc for Tern {
 		#[cfg(target_os = "macos")]
 		super::permissions::tick(self);
 		#[cfg(native)]
-		if !self.plugins.settled() && self.session.local_settled() {
+		if !self.plugins.settled()
+			&& self.session.local_settled()
+			&& !self.session.loading_local_plugins()
+		{
 			crate::plugins::window_start(self);
 		}
 		// Output past the last poll's parse budget: parse the next share now,

@@ -17,6 +17,10 @@
 //! fold, the tab strip scrolls to the active tab, which used to stay clipped
 //! past the strip's end, and Review's answers keep their room, which the
 //! labels used to take whole.
+//!
+//! omp's ask over the composer (`omp-ask.jsonl`) collapses to a line that
+//! gives its room to the transcript, and on a phone a finger on its grabber
+//! moves the sheet alone, not the transcript behind it.
 
 use stencil_harness::{Session, Viewport};
 use stencil_math::DRect;
@@ -233,4 +237,54 @@ fn a_form_ask_keeps_what_the_user_is_on_in_sight() {
 		let answer = r.w;
 		assert!(answer >= room / 2.0, "an answer is {answer} px wide in a review {room} px wide");
 	}
+}
+
+#[test]
+fn a_question_over_the_composer_collapses_out_of_the_transcripts_way() {
+	const DIALOG: &str = "[data-role='omp.dock.dialog']";
+	const REPLY: &str = ".sf-tool[data-role='omp.tool.ask']";
+	const PEEK: &str = ".sf-ask-peek";
+	let mut session = boot("dock-ask-collapse");
+	for line in ["ready", &play("omp-ask.jsonl", 187), "wait 500"] {
+		run(&mut session, line);
+	}
+	for style in ["Reader", "Spine", "Console"] {
+		run(&mut session, &format!("palette \"Chat style: {style}\""));
+		for line in ["key Enter", "wait 500"] {
+			run(&mut session, line);
+		}
+		let whole = rects(&mut session, DIALOG)[0];
+		for line in ["click .sf-ask-fold", "wait 600"] {
+			run(&mut session, line);
+		}
+		let line = rects(&mut session, DIALOG)[0];
+		assert!(line.h < 60.0 && line.h * 3.0 < whole.h, "{style}: {whole:?} collapses to {line:?}");
+		assert!(
+			(line.y + line.h - whole.y - whole.h).abs() < 1.0,
+			"{style}: {line:?} leaves the composer {whole:?} stood on"
+		);
+		for line in ["click .sf-ask-peek", "wait 600"] {
+			run(&mut session, line);
+		}
+		assert_eq!(rects(&mut session, DIALOG)[0], whole, "{style}: it opens as it was");
+	}
+
+	// On a phone.
+	drop(session);
+	let mut session = boot("dock-ask-collapse-phone");
+	for line in ["size 390 844 3", "phone", "ready", &play("omp-ask.jsonl", 187), "wait 600"] {
+		run(&mut session, line);
+	}
+	let grab = rects(&mut session, ".ph-ask-grab")[0];
+	let (x, y) = (grab.x + grab.w / 2.0, grab.y + grab.h / 2.0);
+	let (sheet, reply) = (rects(&mut session, DIALOG)[0], rects(&mut session, REPLY)[0]);
+	run(&mut session, &format!("touch down 1 {x} {y}"));
+	run(&mut session, &format!("touch move 1 {x} {} steps 6", y + 70.0));
+	assert!((rects(&mut session, DIALOG)[0].y - sheet.y - 70.0).abs() < 1.0, "it follows");
+	assert_eq!(rects(&mut session, REPLY)[0].y, reply.y, "the transcript stays put");
+	run(&mut session, &format!("touch move 1 {x} {} steps 6", y + 140.0));
+	run(&mut session, &format!("touch up 1 {x} {}", y + 140.0));
+	run(&mut session, "wait 600");
+	let bar = rects(&mut session, PEEK)[0];
+	assert!((44.0..60.0).contains(&bar.h), "a bar a thumb can press: {bar:?}");
 }

@@ -274,7 +274,7 @@ impl GitHub {
 pub fn repo_at(dir: &Path) -> Option<Repo> {
 	let info = stencil_vcs::git::discover_info(dir).ok()??;
 	let config = std::fs::read_to_string(info.common_dir.join("config")).ok()?;
-	let remotes = remotes(&config);
+	let remotes = stencil_git::forge::remotes(&config);
 	["upstream", "origin"]
 		.iter()
 		.filter_map(|name| remotes.iter().find(|(n, _)| n == name))
@@ -288,34 +288,6 @@ pub fn repo_at(dir: &Path) -> Option<Repo> {
 #[cfg(not(native))]
 pub fn repo_at(_dir: &Path) -> Option<Repo> {
 	None
-}
-
-/// Each remote's name and fetch URL in git config text `config`, in order.
-#[cfg(native)]
-fn remotes(config: &str) -> Vec<(String, String)> {
-	let mut out = Vec::new();
-	let mut remote: Option<String> = None;
-	for line in config.lines() {
-		let line = line.trim();
-		if let Some(section) = line.strip_prefix('[') {
-			remote = section
-				.strip_prefix("remote")
-				.map(str::trim_start)
-				.and_then(|s| s.strip_prefix('"'))
-				.and_then(|s| s.split_once('"'))
-				.map(|(name, _)| name.to_owned());
-			continue;
-		}
-		let Some(name) = &remote else {
-			continue;
-		};
-		if let Some((key, value)) = line.split_once('=')
-			&& key.trim().eq_ignore_ascii_case("url")
-		{
-			out.push((name.clone(), value.trim().to_owned()));
-		}
-	}
-	out
 }
 
 /// Runs `job` on the utility pool (on the spot where there is none).

@@ -55,14 +55,23 @@ impl Awaitable {
 		thread: &str,
 		work: impl FnOnce() -> Result<Option<Vec<u8>>, String> + Send + 'static,
 	) -> mlua::Result<AnyUserData> {
-		let state = state(lua)?;
-		let value = hold(lua, &state, kind)?;
-		let id = value.borrow::<Self>()?.id;
-		super::off_thread(&state, super::thread(thread), id, None, move |_| {
-			super::Outcome::Bytes(work())
-		})?;
-		Ok(value)
+		run(lua, &state(lua)?, kind, super::thread(thread), work)
 	}
+}
+
+/// Dispatches native work and delivers its bytes or error through the VM's
+/// awaitables.
+pub(super) fn run(
+	lua: &Lua,
+	state: &Rc<State>,
+	kind: &'static str,
+	start: impl FnOnce(super::Job) -> std::io::Result<()>,
+	work: impl FnOnce() -> Result<Option<Vec<u8>>, String> + Send + 'static,
+) -> mlua::Result<AnyUserData> {
+	let value = hold(lua, state, kind)?;
+	let id = value.borrow::<Awaitable>()?.id;
+	super::off_thread(state, start, id, None, move |_| super::Outcome::Bytes(work()))?;
+	Ok(value)
 }
 
 fn state(lua: &Lua) -> mlua::Result<Rc<State>> {

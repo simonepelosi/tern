@@ -102,8 +102,13 @@ are exactly the previous load's does not toast them again, and the catalog
 toast only appears when the catalog changed, so a broken plugin is reported
 once per change rather than once per reload.
 
+A window reads the packages in the background first: manifests, styles,
+translations, window entries and the modules beside them. The plugins it has
+keep running until everything is read, so a slow disk delays a reload and
+never the window. A reload asked for meanwhile follows once that one is done.
+
 A reload asked for while a window handler is running (from a timer, or a
-command that edits the plugin folder) runs after that handler returns.
+command that edits the plugin folder) starts after that handler returns.
 
 ## What survives a reload
 
@@ -122,7 +127,7 @@ settings.
 | Hooks paused by a tripped budget | Run again at once: the VM is new. |
 | `tern.kv`, files in the data folder | Unchanged. |
 
-**Window halves.** The window runs every plugin's `tern.on("unload")`
+**Window halves.** Once the packages are read, the window runs every plugin's `tern.on("unload")`
 handlers, then drops every plugin VM and builds them again.
 
 | Thing | After a window reload |

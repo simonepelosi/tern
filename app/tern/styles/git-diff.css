@@ -281,61 +281,12 @@
 		}
 	}
 
-	/* ---------- find (floating glass) */
+	/* ---------- find (floating below the column headers) */
 	.gb-surface .kd-find {
-		position: absolute;
 		top: 32px;
 		right: 10px;
 		z-index: 6;
-		align-items: center;
-		gap: 3px;
-		width: 340px;
-		height: 34px;
-		padding: 0 4px 0 10px;
-		border-radius: 10px;
-		color: var(--t3);
-	}
-	.gb-surface .kd-find {
-		.kd-find-row {
-			gap: 3px;
-			width: 100%;
-		}
-		.kd-find-toggle,
-		.kd-find-replace {
-			display: none;
-		}
-		.kd-q {
-			all: unset;
-			flex: 1;
-			min-width: 0;
-			margin-left: 4px;
-			font-size: 13px;
-			color: var(--t1);
-			cursor: text;
-			&::placeholder {
-				color: var(--t4);
-			}
-		}
-		.kd-n {
-			font: 500 11px/1 var(--sans);
-			font-variant-numeric: tabular-nums;
-			color: var(--t3);
-			white-space: nowrap;
-			margin-right: 4px;
-		}
-		&.miss .kd-n {
-			color: var(--bad-ink);
-			font-family: var(--sans);
-		}
-		.icon-btn {
-			width: 24px;
-			height: 24px;
-			border-radius: 6px;
-			.ico {
-				width: 13px;
-				height: 13px;
-			}
-		}
+		width: min(340px, calc(100% - 20px));
 	}
 
 	/* ---------- body */
@@ -1335,6 +1286,9 @@
 			}
 			&.bad > .ico {
 				color: var(--bad-ink);
+			}
+			&.ok > .ico {
+				color: var(--ok-ink);
 			}
 			&.cont {
 				padding-left: calc(32px * var(--tn-zoom, 1));

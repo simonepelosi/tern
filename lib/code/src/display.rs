@@ -54,7 +54,7 @@ use stencil_textbuf::Rope;
 
 use super::{
 	cells::{self, ColumnIndex},
-	wrap::{self, RowStart, WrapMap, WrapMode},
+	wrap::{self, RowStart, WrapIndent, WrapMap, WrapMode},
 };
 use crate::{document::Splice, limits};
 
@@ -551,8 +551,8 @@ pub struct DisplayMap {
 	mode:     WrapMode,
 	/// Tab stops every this many cells.
 	tab:      u32,
-	/// Continuation rows of `key: value` lines hang under the value.
-	hang:     bool,
+	/// Where continuation rows start on the grid.
+	indent:   WrapIndent,
 	/// The document lines shown.
 	lines:    Range<usize>,
 	/// Column indexes of long lines.
@@ -580,7 +580,7 @@ impl DisplayMap {
 			width: 0,
 			mode: WrapMode::Never,
 			tab: tab.max(1),
-			hang: false,
+			indent: WrapIndent::Indent,
 			lines,
 			columns: Keep::default(),
 			starts: Keep::default(),
@@ -612,24 +612,23 @@ impl DisplayMap {
 		self.mode
 	}
 
-	/// Whether `key: value` lines hang their continuation rows under the
-	/// value ([`wrap::rows`]).
-	pub const fn hang(&self) -> bool {
-		self.hang
+	/// Where continuation rows start on the grid.
+	pub const fn wrap_indent(&self) -> WrapIndent {
+		self.indent
 	}
 
-	/// Hangs `key: value` continuation rows under the value (or not); true
-	/// when rows may change.
-	pub fn set_hang(&mut self, hang: bool) -> bool {
-		if hang == self.hang {
+	/// Sets the continuation inset; true when wrapped rows need measuring again.
+	pub fn set_wrap_indent(&mut self, indent: WrapIndent) -> bool {
+		if indent == self.indent {
 			return false;
 		}
-		self.hang = hang;
+		self.indent = indent;
+		let Some(wrap) = &mut self.wrap else {
+			return false;
+		};
 		self.starts.clear();
 		self.cached = None;
-		if let Some(wrap) = &mut self.wrap {
-			wrap.invalidate();
-		}
+		wrap.invalidate();
 		true
 	}
 
@@ -1292,7 +1291,7 @@ impl DisplayMap {
 			return 0;
 		}
 		let s = text.line(line);
-		let n = wrap::rows(&s, self.width, self.tab, self.hang, self.mode, |_| {});
+		let n = wrap::rows(&s, self.width, self.tab, self.indent, self.mode, |_| {});
 		self.set_count(line, n)
 	}
 
@@ -1372,7 +1371,7 @@ impl DisplayMap {
 			self.line_buf.clear();
 			self.line_buf.extend(text.chunks_in(range));
 			let scratch = &mut self.scratch;
-			wrap::rows(&self.line_buf, self.width, self.tab, self.hang, self.mode, |r| {
+			wrap::rows(&self.line_buf, self.width, self.tab, self.indent, self.mode, |r| {
 				scratch.push(r);
 			});
 			self.cached = Some(line);
@@ -1870,7 +1869,7 @@ mod tests {
 		let text = rope(&format!("{line}\nx\n"));
 		let mut map = DisplayMap::new(0..text.len_lines(), 4);
 		map.set_wrap(Some(80), WrapMode::Whitespace);
-		let n = wrap::rows(&line, 80, 4, false, WrapMode::Whitespace, |_| {});
+		let n = wrap::rows(&line, 80, 4, WrapIndent::Indent, WrapMode::Whitespace, |_| {});
 		map.set_count(0, n);
 		assert!(!map.touch_rows(0));
 		for sub in [0, 1, n / 2, n - 1] {
@@ -1880,7 +1879,7 @@ mod tests {
 		// The worker's row starts replace the stand-ins (the count held, the
 		// rows moved); the same ones again change nothing.
 		let mut starts = Vec::new();
-		wrap::rows(&line, 80, 4, false, WrapMode::Whitespace, |r| starts.push(r));
+		wrap::rows(&line, 80, 4, WrapIndent::Indent, WrapMode::Whitespace, |r| starts.push(r));
 		assert!(map.set_rows(0, starts.clone()));
 		assert!(!map.set_rows(0, starts.clone()));
 		assert!(map.touch_rows(0));
@@ -1898,7 +1897,7 @@ mod tests {
 		let text = rope(&format!("{line}\nx\n"));
 		let mut map = DisplayMap::new(0..text.len_lines(), 4);
 		map.set_wrap(Some(80), WrapMode::Character);
-		let n = wrap::rows(&line, 80, 4, false, WrapMode::Character, |_| {});
+		let n = wrap::rows(&line, 80, 4, WrapIndent::Indent, WrapMode::Character, |_| {});
 		map.set_count(0, n);
 		assert!(!map.touch_rows(0));
 		// The counted rows cover the whole line: the first starts at its

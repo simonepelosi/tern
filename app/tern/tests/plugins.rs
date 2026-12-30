@@ -749,6 +749,12 @@ window = "window.luau"
 	plugins::use_dir(dir.path().to_path_buf());
 	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
 	plugins::reload(&mut app);
+	let started = std::time::Instant::now();
+	while app.plugins.reading() {
+		assert!(started.elapsed() < std::time::Duration::from_secs(10), "the reload never landed");
+		std::thread::sleep(std::time::Duration::from_millis(1));
+		plugins::poll(&mut app);
+	}
 
 	let decl = |plugin: &str, name: &str, id: &str, title: &str, styles: &[Style]| WidgetDecl {
 		plugin:      plugin.to_owned(),

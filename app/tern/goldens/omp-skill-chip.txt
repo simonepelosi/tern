@@ -8,5 +8,6 @@ hover "[data-role='omp.composer.line'] .sf-link"
 wait 700
 shot omp-skill-chip
 click "[data-role='omp.composer.line'] .sf-link"
+file wait loaded
 wait 400
 shot omp-skill-chip-open

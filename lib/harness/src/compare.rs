@@ -24,7 +24,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use stencil_ui::{Document, color::Rgba8, gfx};
+use stencil_ui::{color::Rgba8, gfx};
 
 use crate::{dump, session::write_shot};
 
@@ -478,7 +478,8 @@ fn read_reference(path: &Path) -> Result<stencil_image::Bitmap, String> {
 /// `compare NAME REFERENCE` for every driver.
 ///
 /// Writes the rendered frame as `shot` does ([`write_shot`]), diffs it
-/// against the PNG at `reference`, names the regions by `doc`'s elements
+/// against the PNG at `reference`, names the regions by the elements of
+/// `outline` ([`dump::outline`], taken with `layout` as the frame rendered)
 /// and writes the zoomed image to
 /// `<out_dir>/<name>.compare.png` when something differs. Returns the shot's
 /// JSON (with `verdict` and `report`) and the [`report`] text.
@@ -487,13 +488,11 @@ fn read_reference(path: &Path) -> Result<stencil_image::Bitmap, String> {
 /// The reference cannot be read or differs in size, or a file cannot be
 /// written.
 pub fn shoot(
-	doc: &mut Document,
+	layout: &dump::Layout<'_>,
+	outline: &[dump::Outlined],
 	image: &gfx::Image,
 	reference: &Path,
 	out_dir: &Path,
-	page: &'static str,
-	scenario: &str,
-	name: &str,
 ) -> Result<(Value, String), String> {
 	let bitmap = read_reference(reference)?;
 	if (bitmap.width, bitmap.height) != (image.width, image.height) {
@@ -506,18 +505,20 @@ pub fn shoot(
 			shot_height = image.height,
 		));
 	}
-	let mut shot = write_shot(doc, image, out_dir, page, scenario, name)?;
+	let mut shot = write_shot(layout, image, out_dir)?;
 	let reference_px =
 		Pixels { width: bitmap.width, height: bitmap.height, pixels: &bitmap.pixels };
 	let shot_px = Pixels { width: image.width, height: image.height, pixels: &image.pixels };
 	let mut diff = diff(&reference_px, &shot_px);
-	let scale = if doc.viewport.w > 0.0 {
-		image.width as f32 / doc.viewport.w
+	let width = layout.header.viewport.width;
+	let scale = if width > 0.0 {
+		image.width as f32 / width
 	} else {
 		1.0
 	};
-	name_regions(&mut diff, &dump::outline(doc), scale);
+	name_regions(&mut diff, outline, scale);
 	let zoomed = zoom(&reference_px, &shot_px, &diff);
+	let name = &layout.header.shot;
 	let path = out_dir.join(format!("{name}.compare.png"));
 	if let Some(zoom) = &zoomed {
 		stencil_image::write_png(&path, zoom.width, zoom.height, &zoom.pixels).map_err(|err| {

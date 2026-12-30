@@ -259,18 +259,24 @@ fn first_line(text: &str) -> &str {
 pub fn install(source: &str, force: bool) -> io::Result<Added> {
 	let plugins = plugins_dir()?;
 	let Some(git) = remote(source) else {
-		return put(&plugins, &local_dir(source)?, None, force);
+		return put(&plugins, &local_dir(source)?, None, force, crate::release());
 	};
 	let fetched = git.fetch()?;
-	let mut added = put(&plugins, &fetched.dir, Some(&fetched.origin), force)?;
+	let mut added = put(&plugins, &fetched.dir, Some(&fetched.origin), force, crate::release())?;
 	added.warning = git.warning();
 	Ok(added)
 }
 
 /// Installs the package in directory `from` as `<plugins>/<id>`, with
 /// `origin` recorded in the copy ([`install`]).
-fn put(plugins: &Path, from: &Path, origin: Option<&Origin>, force: bool) -> io::Result<Added> {
-	let manifest = validate(from)?;
+fn put(
+	plugins: &Path,
+	from: &Path,
+	origin: Option<&Origin>,
+	force: bool,
+	release: Option<&str>,
+) -> io::Result<Added> {
+	let manifest = validate(from, release)?;
 	let id = manifest.id.clone();
 	let dest = plugins.join(&id);
 	let found = manifest::load(plugins)
@@ -373,7 +379,7 @@ pub fn remove(id: &str) -> io::Result<PathBuf> {
 pub fn link(dir: &str) -> io::Result<Added> {
 	let plugins = plugins_dir()?;
 	let target = local_dir(dir)?;
-	let manifest = validate(&target)?;
+	let manifest = validate(&target, crate::release())?;
 	let id = manifest.id;
 	let file = plugins.join(format!("{id}.path"));
 	let other = manifest::load(&plugins)
@@ -479,7 +485,7 @@ pub fn test(
 	use std::{io::Write as _, process::ExitCode};
 
 	let package = local_dir(dir)?;
-	validate(&package)?;
+	validate(&package, crate::release())?;
 	let named: Vec<PathBuf> = if scenarios.is_empty() {
 		vec![package.join("tests")]
 	} else {
@@ -749,7 +755,7 @@ fn local_dir(path: &str) -> io::Result<PathBuf> {
 }
 
 /// The manifest of the package in `dir`, whose entries and styles exist.
-fn validate(dir: &Path) -> io::Result<Manifest> {
+fn validate(dir: &Path, release: Option<&str>) -> io::Result<Manifest> {
 	let invalid = |why: String| {
 		io::Error::new(
 			io::ErrorKind::InvalidData,
@@ -760,7 +766,9 @@ fn validate(dir: &Path) -> io::Result<Manifest> {
 			),
 		)
 	};
-	manifest::package(dir).map(|p| p.manifest).map_err(invalid)
+	let manifest = manifest::package(dir).map_err(invalid)?.manifest;
+	manifest.check_version(release).map_err(io::Error::other)?;
+	Ok(manifest)
 }
 
 /// Fails for an id that could name something outside the plugins
@@ -970,7 +978,7 @@ mod tests {
 		// Only the package's directory is checked out.
 		assert!(!fetched._clone.0.join("other").exists());
 		let plugins = tmp.path().join("plugins");
-		let added = put(&plugins, &fetched.dir, Some(&fetched.origin), false).unwrap();
+		let added = put(&plugins, &fetched.dir, Some(&fetched.origin), false, None).unwrap();
 
 		assert_eq!(added.commit.as_deref(), Some(head.as_str()));
 		let record = fs::read_to_string(added.dir.join(ORIGIN)).unwrap();
@@ -983,6 +991,24 @@ mod tests {
 	}
 
 	#[test]
+	fn a_rejected_minimum_tern_version_keeps_the_installed_copy() {
+		let tmp = tempfile::tempdir().unwrap();
+		let source = tmp.path().join("source");
+		let plugins = tmp.path().join("plugins");
+		write_package(&source, "x");
+		let old = put(&plugins, &source, None, false, Some("1.0.4")).unwrap();
+		let manifest = fs::read_to_string(source.join("plugin.toml")).unwrap();
+		fs::write(source.join("plugin.toml"), format!("{manifest}min_tern_version = '1.0.5'\n"))
+			.unwrap();
+		fs::write(source.join("host.luau"), "error('replaced')").unwrap();
+
+		let error = put(&plugins, &source, None, true, Some("1.0.4")).unwrap_err();
+		assert!(error.to_string().contains("1.0.5"), "{error}");
+		assert_eq!(fs::read_to_string(old.dir.join("plugin.toml")).unwrap(), manifest);
+		assert_eq!(fs::read_to_string(old.dir.join("host.luau")).unwrap(), "");
+	}
+
+	#[test]
 	fn a_directory_install_records_no_origin() {
 		let tmp = tempfile::tempdir().unwrap();
 		let source = tmp.path().join("source");
@@ -991,7 +1017,7 @@ mod tests {
 		fs::write(source.join(ORIGIN), r#"{"url": "u", "commit": "c"}"#).unwrap();
 		let plugins = tmp.path().join("plugins");
 
-		let added = put(&plugins, &source, None, false).unwrap();
+		let added = put(&plugins, &source, None, false, None).unwrap();
 
 		assert_eq!(added.commit, None);
 		assert!(!added.dir.join(ORIGIN).exists());

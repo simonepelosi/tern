@@ -27,6 +27,33 @@ pub(crate) fn worker_io<T: Send + 'static>(
 	job: impl FnOnce() -> T + Send + 'static,
 	reply: impl FnOnce(&mut Tern, T) + 'static,
 ) {
+	submit_io(app, Some(owner), job, reply);
+}
+
+/// [`worker_io`] for a followed link's lookup ([`super::paths::look_up`]),
+/// which no block's reload or close cancels.
+pub(super) fn link_io<T: Send + 'static>(
+	app: &mut Tern,
+	job: impl FnOnce() -> T + Send + 'static,
+	reply: impl FnOnce(&mut Tern, T) + 'static,
+) {
+	submit_io(app, None, job, reply);
+}
+
+/// Whether a followed link's file is still being looked up: what it opens is
+/// not in the session yet.
+pub(crate) fn looking_up(app: &Tern) -> bool {
+	app.files.io.iter().any(|(owner, _)| owner.is_none())
+}
+
+/// Runs `job` on the blocking pool, whose threads may wait for a disk or a
+/// mount that never answers without taking one a frame's work needs.
+fn submit_io<T: Send + 'static>(
+	app: &mut Tern,
+	owner: Option<ReadOwner>,
+	job: impl FnOnce() -> T + Send + 'static,
+	reply: impl FnOnce(&mut Tern, T) + 'static,
+) {
 	let (tx, rx) = flume::bounded(1);
 	let wake = app.files.waker.clone();
 	let run = move || {
@@ -35,7 +62,10 @@ pub(crate) fn worker_io<T: Send + 'static>(
 		}
 	};
 	#[cfg(native)]
-	stencil_thread::pool(stencil_thread::Qos::User).spawn(run);
+	if let Err(error) = stencil_thread::blocking::run(stencil_thread::Qos::User, run) {
+		tracing::error!(%error, "cannot start disk work");
+		return;
+	}
 	#[cfg(not(native))]
 	run();
 	let mut reply = Some(reply);
@@ -54,7 +84,8 @@ pub(super) fn poll_io(app: &mut Tern) -> bool {
 	let mut i = 0;
 	while i < app.files.io.len() {
 		if let Some(done) = (app.files.io[i].1)() {
-			drop(app.files.io.swap_remove(i));
+			// In the order asked: links followed together open in turn.
+			drop(app.files.io.remove(i));
 			done(app);
 			changed = true;
 		} else {
@@ -242,7 +273,7 @@ pub(super) fn cancel_reads(app: &mut Tern, owner: ReadOwner) {
 	app.files
 		.fetches
 		.retain(|f| !matches!(f.what, Fetching::Read(id, _) if id == owner));
-	app.files.io.retain(|(id, _)| *id != owner);
+	app.files.io.retain(|(id, _)| *id != Some(owner));
 }
 
 /// Fetches External document `id`'s bytes for the hex view (they are not

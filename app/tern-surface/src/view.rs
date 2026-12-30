@@ -147,6 +147,7 @@ mod acts;
 mod blocks;
 mod composer;
 mod cx;
+mod dialog;
 mod editing;
 mod fit;
 mod isolate;
@@ -1992,6 +1993,8 @@ pub(crate) struct Composer {
 	bar_chips:      (Option<EpochId>, BarChips),
 	/// Their copy in an open ask ([`sync_ask_bar`]), while drawn.
 	ask_bar:        Option<AskBar>,
+	/// The question docked over the composer ([`dialog::sync_ask`]).
+	ask:            dialog::DockedAsk,
 	/// What gave way in the composer bar at its last fit ([`crate::bar`]).
 	pub(crate) bar: crate::bar::Bar,
 	/// The composer folding and unfolding with focus ([`ComposerFold`]).
@@ -2083,6 +2086,8 @@ pub struct Transcript {
 	pub folds:                HashMap<String, fold::Head>,
 	/// `main`: the work fold's ordered run boundaries for a suffix rescan.
 	pub(crate) fold_scan:     fold::Scan,
+	/// The lines each tool the fold has read changed, nested tools' too.
+	pub(crate) fold_stats:    fold::Stats,
 	/// Run keys added, changed, redrawn or removed before placement.
 	pub(crate) fold_touched:  HashSet<String>,
 	/// `main`: which fold run owns each block and decoration anchor.

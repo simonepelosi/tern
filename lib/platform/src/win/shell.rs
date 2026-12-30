@@ -50,6 +50,7 @@ impl OpenTarget<'_> {
 		let result = match self {
 			Self::Url(url) => open_url(ptr::null_mut(), url),
 			Self::Path(path) => open_path(ptr::null_mut(), path),
+			Self::Reveal(path) => reveal(path),
 		};
 		// SAFETY: balances the successful call above on this same thread.
 		unsafe { CoUninitialize() };

@@ -4,6 +4,7 @@
 
 mod support;
 
+mod ask_collapse;
 mod attachment;
 mod avatar;
 mod breadcrumb;

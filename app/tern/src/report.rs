@@ -40,7 +40,7 @@ use stencil_encoding::hex;
 use stencil_thread::{Builder, Qos};
 use stencil_trace::crash::Snapshot;
 
-use crate::{account, crash, update};
+use crate::{account, crash, daemon::open::Topic, update};
 
 pub mod cli;
 
@@ -104,6 +104,15 @@ impl Kind {
 			Self::Performance => "performance",
 			Self::Issue => "issue",
 			Self::Feature => "feature",
+		}
+	}
+}
+
+impl From<Topic> for Kind {
+	fn from(topic: Topic) -> Self {
+		match topic {
+			Topic::Issue => Self::Issue,
+			Topic::Feature => Self::Feature,
 		}
 	}
 }

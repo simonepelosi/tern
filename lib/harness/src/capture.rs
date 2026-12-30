@@ -1,7 +1,9 @@
 //! The offscreen capture every driver's `shot` uses ([`capture`]).
 
 use stencil_ui::{
-	Document, gfx,
+	Document,
+	color::Rgba,
+	gfx,
 	headless::{Phase, settle},
 };
 use stencil_window::{Pane, clear_color};
@@ -30,40 +32,109 @@ pub fn capture(
 	now_ms: f64,
 	caret: Caret,
 ) -> gfx::Image {
-	let clear = clear_color(pane.background(), transparent);
-	prepare(pane, gpu, renderer, now_ms, caret);
-	let hide = caret == Caret::Hidden;
-	let doc = pane.doc();
-	let (scale, gfx::Size { w, h }) = (doc.scale, doc.viewport);
-	let px = |v: f32| (v * scale).round() as u32;
-	let (scene, glyphs) = doc.frame(gpu, renderer);
-	let mut first = renderer.render_to_image(gpu, scene, &mut *glyphs, px(w), px(h), scale, clear);
-	// What the GPU read back from that render (backdrop senses) restyles the
-	// document: update, paint and render again until a render brings nothing
-	// new.
-	for _ in 0..RENDER_ROUNDS {
-		if !settle(Phase::Render) {
-			break;
+	let mut capture = Capture::begin(pane, gpu, renderer, transparent, now_ms, caret);
+	loop {
+		let image = capture.render(pane, gpu, renderer, gfx::Renderer::render_to_image);
+		if !capture.again(pane, gpu, renderer) {
+			capture.end(pane);
+			return image;
 		}
-		let now = pane.doc().now;
-		pane.update(now);
-		let (scene, glyphs) = pane.doc().frame(gpu, renderer);
-		first = renderer.render_to_image(gpu, scene, &mut *glyphs, px(w), px(h), scale, clear);
 	}
-	let doc = pane.doc();
-	let (scene, glyphs) = doc.frame(gpu, renderer);
-	// Glyphs the atlas had no room for draw in the next frame, which makes
-	// room, and fragment canvases held at a coarse raster scale draw at the
-	// exact one; the window renders that frame at once.
-	let image = if renderer.missing_glyphs() || renderer.settling() {
-		renderer.render_to_image(gpu, scene, glyphs, px(w), px(h), scale, clear)
-	} else {
-		first
-	};
-	if hide {
-		doc.set_caret_hidden(false);
+}
+
+/// How [`Capture::render`] renders: [`gfx::Renderer::render_to_image`] or
+/// [`gfx::Renderer::begin_image`].
+type Render<T> = fn(
+	&mut gfx::Renderer,
+	&gfx::Gpu,
+	&gfx::Scene,
+	&mut dyn gfx::GlyphSource,
+	u32,
+	u32,
+	f32,
+	Rgba,
+) -> T;
+
+/// A [`capture`] under way, a render at a time, for a driver that does not
+/// wait for the GPU between them (a window's `shot`): [`Self::begin`], then
+/// [`Self::render`] while [`Self::again`] asks for another, the last one
+/// being the image, then [`Self::end`].
+#[derive(Debug)]
+pub struct Capture {
+	clear:  Rgba,
+	hide:   bool,
+	/// Renders [`Phase::Render`] settlers may still ask for.
+	rounds: usize,
+	/// The next render is the last.
+	last:   bool,
+}
+
+impl Capture {
+	/// Settles `pane` and paints it ([`capture`]).
+	pub fn begin(
+		pane: &mut dyn Pane,
+		gpu: &gfx::Gpu,
+		renderer: &mut gfx::Renderer,
+		transparent: bool,
+		now_ms: f64,
+		caret: Caret,
+	) -> Self {
+		let clear = clear_color(pane.background(), transparent);
+		prepare(pane, gpu, renderer, now_ms, caret);
+		pane.doc().frame(gpu, renderer);
+		Self { clear, hide: caret == Caret::Hidden, rounds: RENDER_ROUNDS, last: false }
 	}
-	image
+
+	/// Renders the frame painted last at the viewport's device size.
+	pub fn render<T>(
+		&self,
+		pane: &mut dyn Pane,
+		gpu: &gfx::Gpu,
+		renderer: &mut gfx::Renderer,
+		render: Render<T>,
+	) -> T {
+		let doc = pane.doc();
+		let (scale, gfx::Size { w, h }) = (doc.scale, doc.viewport);
+		let px = |v: f32| (v * scale).round() as u32;
+		let (scene, glyphs) = doc.last_frame();
+		render(renderer, gpu, scene, glyphs, px(w), px(h), scale, self.clear)
+	}
+
+	/// Once a render's pixels were read back: whether another has to follow,
+	/// which is painted then.
+	pub fn again(
+		&mut self,
+		pane: &mut dyn Pane,
+		gpu: &gfx::Gpu,
+		renderer: &mut gfx::Renderer,
+	) -> bool {
+		if self.last {
+			return false;
+		}
+		// What the GPU read back from that render (backdrop senses) restyles
+		// the document: update, paint and render again until a render brings
+		// nothing new.
+		if self.rounds > 0 && settle(Phase::Render) {
+			self.rounds -= 1;
+			let now = pane.doc().now;
+			pane.update(now);
+			pane.doc().frame(gpu, renderer);
+			return true;
+		}
+		pane.doc().frame(gpu, renderer);
+		// Glyphs the atlas had no room for draw in the next frame, which makes
+		// room, and fragment canvases held at a coarse raster scale draw at the
+		// exact one; the window renders that frame at once.
+		self.last = renderer.missing_glyphs() || renderer.settling();
+		self.last
+	}
+
+	/// Gives `pane` its caret back, also when the capture is given up.
+	pub fn end(self, pane: &mut dyn Pane) {
+		if self.hide {
+			pane.doc().set_caret_hidden(false);
+		}
+	}
 }
 
 /// Settle the same app update and paint phases before a still or a layered

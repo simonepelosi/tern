@@ -8,20 +8,26 @@
 //! losing focus end the edit keeping the text (as tldraw and Freeform do;
 //! the edit is closed before the blur its own focus change causes), and
 //! undo takes the edit back as one step.
+//!
+//! What of the text is bold ([`Bold`]) is the field's behavior: it follows
+//! each edit at the caret, the field's own undo restores it, and the style
+//! panel's Bold toggles the selected words ([`toggle_bold`]).
+
+use std::{any::Any, ops::Range, rc::Rc};
 
 use stencil_math::DVec2;
 use stencil_text::FontSystem;
 use stencil_ui::{
-	Document, EventKind, InlineStyle, Key, NodeId,
+	Document, EventKind, FieldBehavior, InlineStyle, Key, NodeId,
 	css::{
 		CssShared, CssText, FontFamily, GenericFamily, Keyword as K, Property as P, Transform, Value,
 	},
 };
 
-use super::{Inner, Measurer, inner_of, settle};
+use super::{Inner, Measurer, chrome, inner_of, settle};
 use crate::{
-	editor::{Editing, Measure, Side},
-	model::{Align, Look, TextStyle, VAlign},
+	editor::{Draft, Editing, Measure, Side, StyleEdit},
+	model::{Align, Bold, Look, Styled, VAlign},
 	text,
 	theme::InkColor,
 };
@@ -31,15 +37,83 @@ use crate::{
 struct EditMeasure<'a>(&'a mut FontSystem);
 
 impl Measure for EditMeasure<'_> {
-	fn measure(&mut self, text: &str, style: &TextStyle, look: Look, width: Option<f64>) -> DVec2 {
-		let layout = text::layout(self.0, text, style, look, width);
-		let extra = if text.ends_with('\n') {
+	fn measure(&mut self, text: Styled<'_>, look: Look, width: Option<f64>) -> DVec2 {
+		let layout = text::layout(self.0, text, look, width);
+		let extra = if text.text.ends_with('\n') {
 			layout.line_height
 		} else {
 			0.0
 		};
 		DVec2::new(layout.width, layout.height + extra)
 	}
+}
+
+impl FieldBehavior for Bold {
+	fn edited(&mut self, from: usize, to: usize, inserted: usize) {
+		Self::edited(self, from, to, inserted);
+	}
+
+	fn bold(&self) -> &[Range<usize>] {
+		self.ranges()
+	}
+
+	fn save(&self) -> Option<Box<dyn Any + Send + Sync>> {
+		Some(Box::new(self.clone()))
+	}
+
+	fn restore(&mut self, saved: Option<Box<dyn Any + Send + Sync>>) {
+		*self = saved
+			.and_then(|saved| saved.downcast().ok())
+			.map_or_default(|saved| *saved);
+	}
+}
+
+/// The textarea's text and what of it is bold.
+fn typed(doc: &Document, inner: &Inner) -> (String, Bold) {
+	let bold = doc.field_behavior(inner.text).cloned();
+	(doc.input_value(inner.text).to_owned(), bold.unwrap_or_default())
+}
+
+/// The bytes of an open edit's text the style panel's Bold is about, and
+/// the text's length: the selected words, or all of it without a selection.
+fn selected(doc: &Document, inner: &Inner) -> Option<(Range<usize>, usize)> {
+	inner.state.borrow().edit?;
+	let field = doc.node(inner.text).input();
+	let len = field.value().len();
+	let (caret, anchor) = (field.caret(), field.anchor());
+	let range = if caret == anchor {
+		0..len
+	} else {
+		caret.min(anchor)..caret.max(anchor)
+	};
+	Some((range, len))
+}
+
+/// Whether what [`toggle_bold`] would toggle is bold; `None` without an
+/// open edit.
+pub(super) fn is_bold(doc: &Document, inner: &Inner) -> Option<bool> {
+	let (range, _) = selected(doc, inner)?;
+	Some(doc.field_behavior::<Bold>(inner.text)?.covers(&range))
+}
+
+/// Toggles bold on the words selected in an open edit, or on its whole text
+/// without a selection, as a step of the field's undo and part of the
+/// edit's one step on the canvas. New shapes take the bold of a whole text,
+/// not of some words. Whether an edit was open.
+pub(super) fn toggle_bold(doc: &mut Document, inner: &Rc<Inner>) -> bool {
+	let Some((range, len)) = selected(doc, inner) else {
+		return false;
+	};
+	let whole = range == (0..len);
+	doc.edit_field_behavior(inner.text, |bold: &mut Bold| bold.toggle(range, len));
+	retype(doc, inner);
+	if whole && let Some(on) = is_bold(doc, inner) {
+		let mut st = inner.state.borrow_mut();
+		st.editor
+			.set_style(StyleEdit::Bold(on), &mut Measurer(&mut doc.fonts));
+	}
+	settle(doc, inner, true);
+	true
 }
 
 /// Wires the textarea's handlers.
@@ -51,6 +125,7 @@ pub(super) fn wire(doc: &mut Document, area: NodeId, cv_root: NodeId) {
 		retype(doc, &inner);
 		settle(doc, &inner, false);
 	});
+	doc.on_event(area, EventKind::PointerUp, move |doc, _| reselected(doc, cv_root));
 	doc.on_event(area, EventKind::KeyDown, move |doc, ev| {
 		let Some(inner) = inner_of(doc, cv_root) else {
 			return;
@@ -91,6 +166,9 @@ pub(super) fn wire(doc: &mut Document, area: NodeId, cv_root: NodeId) {
 			ev.prevent();
 			commit(doc, &inner);
 			settle(doc, &inner, true);
+		} else {
+			// The field takes the key after this event.
+			doc.after_for(area, 0.0, move |doc| reselected(doc, cv_root));
 		}
 	});
 	doc.on_event(area, EventKind::Blur, move |doc, _| {
@@ -104,15 +182,24 @@ pub(super) fn wire(doc: &mut Document, area: NodeId, cv_root: NodeId) {
 	});
 }
 
+/// The textarea's selection may have moved: the style panel's Bold says what
+/// it covers now.
+fn reselected(doc: &mut Document, cv_root: NodeId) {
+	if let Some(inner) = inner_of(doc, cv_root) {
+		chrome::sync(doc, &inner);
+	}
+}
+
 /// Ends an open edit with the textarea's text.
 pub(super) fn commit(doc: &mut Document, inner: &Inner) {
-	let text = doc.input_value(inner.text).to_owned();
+	let (text, bold) = typed(doc, inner);
 	{
 		let mut st = inner.state.borrow_mut();
 		if st.edit.take().is_none() {
 			return;
 		}
-		st.editor.commit_edit(&text, &mut Measurer(&mut doc.fonts));
+		let draft = Draft { text: &text, bold: Some(&bold) };
+		st.editor.commit_edit(draft, &mut Measurer(&mut doc.fonts));
 	}
 	close(doc, inner);
 }
@@ -121,20 +208,22 @@ pub(super) fn commit(doc: &mut Document, inner: &Inner) {
 /// `side` of it ([`crate::editor::Editor::edit_beside`]); [`sync`] then
 /// moves the textarea there.
 fn beside(doc: &mut Document, inner: &Inner, side: Side) {
-	let text = doc.input_value(inner.text).to_owned();
+	let (text, bold) = typed(doc, inner);
 	let mut st = inner.state.borrow_mut();
 	if st.edit.is_some() {
+		let draft = Draft { text: &text, bold: Some(&bold) };
 		st.editor
-			.edit_beside(&text, side, &mut Measurer(&mut doc.fonts));
+			.edit_beside(draft, side, &mut Measurer(&mut doc.fonts));
 	}
 }
 
 /// Shows the textarea's text in the edited shape as typed.
 pub(super) fn retype(doc: &mut Document, inner: &Inner) {
-	let text = doc.input_value(inner.text).to_owned();
+	let (text, bold) = typed(doc, inner);
 	let mut st = inner.state.borrow_mut();
 	if st.edit.is_some() {
-		st.editor.edit_text(&text, &mut EditMeasure(&mut doc.fonts));
+		let draft = Draft { text: &text, bold: Some(&bold) };
+		st.editor.edit_text(draft, &mut EditMeasure(&mut doc.fonts));
 	}
 }
 
@@ -152,12 +241,14 @@ fn close(doc: &mut Document, inner: &Inner) {
 pub(super) fn sync(doc: &mut Document, inner: &Inner) {
 	let (editing, open) = {
 		let st = inner.state.borrow();
-		(st.editor.editing().map(|e| (e.id, e.text.clone())), st.edit)
+		let editing = st.editor.editing();
+		(editing.map(|e| (e.id, e.text.clone(), e.bold.clone())), st.edit)
 	};
 	match (editing, open) {
-		(Some((id, text)), open) if open != Some(id) => {
+		(Some((id, text, bold)), open) if open != Some(id) => {
 			inner.state.borrow_mut().edit = Some(id);
 			doc.set_input_value(inner.text, &text);
+			doc.set_field_behavior(inner.text, Some(Box::new(bold)));
 			doc.set_attr(inner.text, "hidden", false);
 			place(doc, inner);
 			doc.focus(inner.text);
@@ -177,33 +268,34 @@ fn place(doc: &mut Document, inner: &Inner) {
 	// Layout can render the host and change the canvas's phone mode. Let
 	// that finish before borrowing the editor or reading the field.
 	let zoom = f64::from(doc.current_zoom(inner.root)).max(1e-6);
-	let value = doc.input_value(inner.text).to_owned();
+	let (value, bold) = typed(doc, inner);
 	let css = {
 		let st = inner.state.borrow();
 		let Some(editing) = st.editor.editing() else {
 			return;
 		};
 		let camera = st.editor.camera();
-		let laid = laid_out(&mut doc.fonts, editing, &value);
+		let text = Styled { text: &value, bold: bold.ranges(), style: &editing.style };
+		let laid = laid_out(&mut doc.fonts, editing, text);
 		let size = DVec2::new(laid.width, laid.height);
 		style(editing, camera.to_view(editing.corners[0]), camera.zoom, zoom, size, laid.size)
 	};
 	doc.set_style(inner.text, css);
 }
 
-/// `value` laid out as the canvas draws the edited text: a shape label
+/// `text` laid out as the canvas draws the edited text: a shape label
 /// fitted to its box (possibly at a smaller size), else at the style size.
-fn laid_out(fonts: &mut FontSystem, editing: &Editing, value: &str) -> text::TextLayout {
+fn laid_out(fonts: &mut FontSystem, editing: &Editing, text: Styled<'_>) -> text::TextLayout {
 	let mut laid = if editing.fit {
 		let [c0, c1, _, c3] = editing.corners;
 		let (w, h) = ((c1 - c0).length(), (c3 - c0).length());
-		text::fit(fonts, value, &editing.style, editing.look, w, h)
+		text::fit(fonts, text, editing.look, w, h)
 	} else {
-		text::layout(fonts, value, &editing.style, editing.look, editing.width)
+		text::layout(fonts, text, editing.look, editing.width)
 	};
 	// The textarea needs the empty line the caret is on after a trailing
 	// newline; the renderer's layout stops at the last ink.
-	if value.ends_with('\n') {
+	if text.text.ends_with('\n') {
 		laid.height += laid.line_height;
 	}
 	laid
@@ -315,6 +407,7 @@ mod tests {
 		Editing {
 			id: Id(1),
 			text: String::new(),
+			bold: Bold::default(),
 			style,
 			look: Look::Clean,
 			corners,
@@ -338,8 +431,9 @@ mod tests {
 			fit: true,
 			..editing(rect(0.0, 0.0, 120.0, 60.0), Some(120.0), big)
 		};
+		let words = Styled::plain(words, &big);
 		let laid = laid_out(&mut fonts, &e, words);
-		let drawn = text::fit(&mut fonts, words, &big, Look::Clean, 120.0, 60.0);
+		let drawn = text::fit(&mut fonts, words, Look::Clean, 120.0, 60.0);
 		assert!(laid.size < 40.0, "the label shrank");
 		assert_eq!((laid.size, laid.height), (drawn.size, drawn.height), "as the canvas draws it");
 		let css = style(&e, DVec2::ZERO, 1.0, 1.0, DVec2::new(laid.width, laid.height), laid.size);
@@ -355,16 +449,17 @@ mod tests {
 		let mut fonts = FontSystem::new();
 		let style = TextStyle { valign: VAlign::Top, ..TextStyle::default() };
 		let e = editing(rect(0.0, 0.0, 100.0, 22.0), None, style);
-		let one = laid_out(&mut fonts, &e, "asdsadda");
-		let two = laid_out(&mut fonts, &e, "asdsadda\n");
+		let broken = Styled::plain("asdsadda\n", &style);
+		let one = laid_out(&mut fonts, &e, Styled::plain("asdsadda", &style));
+		let two = laid_out(&mut fonts, &e, broken);
 		assert!((two.height - one.height - one.line_height).abs() < 1e-6);
 		let css = style_of(&e, DVec2::ZERO, 1.0, 1.0, DVec2::new(two.width, two.height));
 		assert_eq!(value(&css, P::Height), Length::Px(two.height.ceil() as f32).into());
 		// Idle layout stays one line: only the editor grows.
-		let idle = text::layout(&mut fonts, "asdsadda\n", &style, Look::Clean, None);
+		let idle = text::layout(&mut fonts, broken, Look::Clean, None);
 		assert_eq!(idle.lines.len(), 1);
 		assert!((idle.height - one.height).abs() < 1e-6);
-		let measured = EditMeasure(&mut fonts).measure("asdsadda\n", &style, Look::Clean, None);
+		let measured = EditMeasure(&mut fonts).measure(broken, Look::Clean, None);
 		assert!((measured.y - two.height).abs() < 1e-6);
 	}
 

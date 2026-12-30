@@ -1456,6 +1456,44 @@ fn a_finished_turns_footer_copies_and_tells_rate_cache_and_first_output() {
 }
 
 #[test]
+fn the_context_window_ends_where_claude_auto_compacts() {
+	let mut t = Transcript::new();
+	let mut window = |meta: Value| {
+		let mut u = json!({"sessionUpdate": "usage_update", "used": 120_000, "size": 1_000_000});
+		if !meta.is_null() {
+			u["_meta"] = meta;
+		}
+		let u = serde_json::from_value(u).expect("valid update");
+		t.apply(u, 1_000, &mut |_, _| None);
+		t.session.usage.as_ref().expect("the usage").size
+	};
+	let auto = |auto: Value| json!({"claudeCode": {"autoCompact": auto}});
+	assert_eq!(window(auto(json!({"enabled": true, "threshold": 400_000}))), 400_000);
+	assert_eq!(
+		window(auto(json!({"enabled": true, "threshold": 2_000_000}))),
+		1_000_000,
+		"never raised"
+	);
+	for full in [
+		Value::Null,
+		json!({"_claude/model": "claude-opus-5-6"}),
+		json!({"claudeCode": null}),
+		auto(json!({"enabled": false, "threshold": 400_000})),
+		auto(json!({"threshold": 400_000})),
+		auto(json!({"enabled": "true", "threshold": 400_000})),
+		auto(json!({"enabled": true})),
+		auto(json!({"enabled": true, "threshold": 0})),
+		auto(json!({"enabled": true, "threshold": -1})),
+		auto(json!({"enabled": true, "threshold": "400000"})),
+		auto(json!(400_000)),
+	] {
+		// A window an earlier update lowered doesn't stick either.
+		window(auto(json!({"enabled": true, "threshold": 400_000})));
+		assert_eq!(window(full.clone()), 1_000_000, "{full}");
+	}
+}
+
+#[test]
 fn a_rate_limit_stays_until_another_replaces_it() {
 	let mut t = Transcript::new();
 	let usage = |t: &mut Transcript, meta: Option<Value>| {

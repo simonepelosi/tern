@@ -35,7 +35,7 @@
 //! of the macOS allocator. A built 100 MB text therefore costs ~1.01× in
 //! leaves plus ~3 MB of branches.
 
-use std::{borrow::Cow, cmp::Ordering, fmt, mem::MaybeUninit, ops::Range, sync::Arc};
+use std::{borrow::Cow, cmp::Ordering, fmt, mem::MaybeUninit, ops::Range, ptr, sync::Arc};
 
 use smallvec::SmallVec;
 use xutf::Text as _;
@@ -406,6 +406,29 @@ enum NodeRef<'a> {
 	Leaf(&'a Leaf),
 	/// A branch.
 	Branch(&'a Branch),
+}
+
+impl NodeRef<'_> {
+	/// Compares aligned trees without visiting shared subtrees. Different
+	/// partitions need the rope's chunk-wise comparison.
+	fn aligned_eq(self, other: Self) -> Option<bool> {
+		match (self, other) {
+			(Self::Leaf(a), Self::Leaf(b)) => Some(ptr::eq(a, b) || a.as_str() == b.as_str()),
+			(Self::Branch(a), Self::Branch(b)) if ptr::eq(a, b) => Some(true),
+			(Self::Branch(a), Self::Branch(b)) if a.height == b.height && a.len() == b.len() => {
+				for (i, (x, y)) in a.sums.iter().zip(&b.sums).enumerate() {
+					if x.bytes != y.bytes {
+						return None;
+					}
+					if x != y || !a.kid(i).aligned_eq(b.kid(i))? {
+						return Some(false);
+					}
+				}
+				Some(true)
+			},
+			_ => None,
+		}
+	}
 }
 
 /// A node with its summary.
@@ -1401,6 +1424,9 @@ impl PartialEq for Rope {
 	fn eq(&self, other: &Self) -> bool {
 		if self.sum != other.sum {
 			return false;
+		}
+		if let Some(equal) = self.root.as_ref().aligned_eq(other.root.as_ref()) {
+			return equal;
 		}
 		let (mut a, mut b) = (self.chunks(), other.chunks());
 		let (mut x, mut y) = (&b""[..], &b""[..]);

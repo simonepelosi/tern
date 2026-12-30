@@ -146,13 +146,11 @@
 	white-space: pre;
 	pointer-events: none;
 }
-/* the find bar's host spans the view's height, so a bar moved low (off the
-   current match) sits at its bottom edge */
+/* the find bar's host spans the view, so a bar moved low (off the current
+   match) sits at its bottom edge and one wider than the view narrows to it */
 .ed-findhost {
 	position: absolute;
-	top: 0;
-	right: 0;
-	bottom: 0;
+	inset: 0;
 	z-index: 4;
 	pointer-events: none;
 }
@@ -194,7 +192,11 @@
    bottom-right when it would cover the current match (.low). Small glass
    (the host's `--pop-filter`, else plain `glass()`) with the glass inks; it
    flips with what lies under it both ways (its scheme picks the glass's
-   appearance and inks), as Apple's small glass does */
+   appearance and inks), as Apple's small glass does.
+   A capsule of one row; its corners stay that round, concentric with the
+   fields', once the replace row makes it two. Its width is set, not its
+   controls': the query's input gives way to the clear button and the count,
+   and nothing else moves. --find-r rounds what it holds */
 .find-bar {
 	position: absolute;
 	top: 8px;
@@ -203,8 +205,9 @@
 	flex-direction: column;
 	gap: 4px;
 	padding: 5px;
-	min-width: 340px;
-	border-radius: 12px;
+	width: min(440px, calc(100% - 28px));
+	--find-r: 999px;
+	border-radius: 19px;
 	pointer-events: auto;
 	cursor: default;
 	font: 400 13px/1.3 var(--sans);
@@ -254,6 +257,8 @@
 }
 .find-replace {
 	display: none;
+	/* its field starts under the query's, past the chevron */
+	padding-left: 26px;
 	.find-bar.rep & {
 		display: flex;
 	}
@@ -279,10 +284,11 @@
 	min-width: 0;
 	gap: 2px;
 	padding-right: 4px;
-	/* the kit pulls its clear glyph into the padding; here the glyph row
-	   keeps one even inset from the field's edge */
+	border-radius: var(--find-r);
+	/* the kit pulls its clear glyph into the padding; here it stands before
+	   the toggles */
 	> .fld-x {
-		margin: 0 0 0 2px;
+		margin: 0 2px;
 	}
 }
 .find-rfield.fld {
@@ -321,7 +327,7 @@
 	}
 }
 .find-count {
-	min-width: 72px;
+	min-width: 80px;
 	padding: 0 6px;
 	text-align: right;
 	color: var(--t3);
@@ -341,7 +347,7 @@
 	min-width: 24px;
 	padding: 0 5px;
 	border: 0;
-	border-radius: 6px;
+	border-radius: var(--find-r);
 	background: transparent;
 	color: var(--t3);
 	font: 500 12px/24px var(--sans);
@@ -367,7 +373,6 @@
 	height: 20px;
 	min-width: 22px;
 	padding: 0 3px;
-	border-radius: var(--ctl-r-sm);
 	line-height: 1;
 	.find-ico {
 		display: block;
@@ -375,6 +380,12 @@
 		height: 14px;
 	}
 	.find-word {
+		display: none;
+	}
+}
+.find-row,
+.find-toggle.find-toggle {
+	&[hidden] {
 		display: none;
 	}
 }
@@ -395,6 +406,17 @@
 	}
 	&.down .ico {
 		transform: rotate(180deg);
+	}
+}
+/* the chevron that opens the replace row turns down while it shows; a host's
+   button skin does not bring it back where nothing can be replaced */
+.find-bar .find-row > .find-more[hidden] {
+	display: none;
+}
+.find-more .ico {
+	transition: transform 0.18s var(--out);
+	.find-bar.rep & {
+		transform: rotate(90deg);
 	}
 }
 .find-replace-button {
@@ -459,7 +481,7 @@
 }
 
 /* ---------- git hunk hover bar: floats at the right of the change under
-   the pointer (Show old / Stage / Revert) */
+   the pointer (Show old / Stage / Revert); its buttons are the peek's too */
 .ed-hunk {
 	position: absolute;
 	right: 18px;

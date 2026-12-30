@@ -168,6 +168,7 @@ mod context_menu;
 mod data;
 mod disk;
 pub(in crate::view) mod editor_host;
+mod editorconfig;
 mod events;
 mod fetch;
 mod format;
@@ -201,8 +202,8 @@ mod wiki;
 
 use actions::*;
 pub use actions::{
-	action, command, has_changes, insert_snippet, open_snippet_picker, run_code_chord,
-	run_markdown_chord, toggle_vim_mode, toggle_wrap, wraps,
+	action, command, find, find_bar, has_changes, insert_snippet, open_snippet_picker,
+	run_code_chord, run_markdown_chord, toggle_vim_mode, toggle_wrap, wraps,
 };
 pub(crate) use bind::shown_kind;
 pub(super) use bind::{sync_preview, text_prefs};
@@ -228,7 +229,7 @@ pub use events::{hold_loads, poll};
 pub(crate) use fetch::fetch_download;
 use fetch::*;
 pub(crate) use fetch::{
-	cancel_fetches, fetch_asset, inspect, read_through, stream_copy, worker_io,
+	cancel_fetches, fetch_asset, inspect, looking_up, read_through, stream_copy, worker_io,
 };
 pub(super) use fetch::{
 	end_search, end_workspace_symbols, read_profile, replace, search, search_with_options,
@@ -250,17 +251,16 @@ pub(crate) use lsp::request_format;
 pub(in crate::view) use lsp::supports as supports_lsp;
 use notes::*;
 pub use notes::{new_note, note_undo_pending, reopen_last_note, seeded_note};
-pub(in crate::view) use opening::open_link;
-pub(super) use opening::open_source;
 use opening::*;
 #[cfg(native)]
 pub use opening::{Held, open_held};
 pub use opening::{associations, goto, moved, open, open_files, open_from, removed};
+pub(super) use opening::{open_found, open_linked, open_resolved, open_source};
 use paste::*;
 pub use paste::{paste_markdown_image, pasted_markdown, takes_markdown};
 #[cfg(desktop)]
 pub(crate) use paths::resolve_job;
-pub(super) use paths::{HubPath, linked_file};
+pub(super) use paths::{HubPath, linked_file, look_up};
 pub use paths::{file_url, link_path, pane_dir};
 pub(crate) use paths::{normalize, resolve, resolve_at};
 pub use phone::{Return, keep_as_tab, open_page, phone_crumbs, phone_pop};
@@ -352,8 +352,9 @@ pub struct Files {
 	choices:              HashMap<u64, (u64, bool)>,
 	/// Byte fetches for other things than a document's own bytes.
 	fetches:              Vec<Fetch>,
-	/// Disk work whose result is delivered on the next file service wake.
-	io:                   Vec<(ReadOwner, IoPoll)>,
+	/// Disk work whose result is delivered on the next file service wake, for
+	/// its owner or, without one, a followed link ([`paths::look_up`]).
+	io:                   Vec<(Option<ReadOwner>, IoPoll)>,
 	/// Downloads of the web images rendered Markdown shows.
 	web:                  web::Downloads,
 	/// On-demand Tree-sitter WebAssembly grammar downloads.
@@ -421,8 +422,9 @@ pub struct Files {
 	jumps:                nav::JumpHistory,
 	/// Off-thread git blame loader and per-document cache.
 	blame:                blame::BlameManager,
-	/// Per-document `.editorconfig` overrides (cached on first lookup).
-	editorconfigs:        HashMap<u64, Option<crate::settings::EditorConfigOverrides>>,
+	/// `.editorconfig` overrides per document of a file on this machine, read
+	/// once when a block first binds it.
+	editorconfigs:        HashMap<u64, editorconfig::EditorConfig>,
 }
 
 /// Where closing a tab or session stands with the unsaved text of its file
@@ -1298,7 +1300,7 @@ impl Files {
 		self
 			.fetches
 			.retain(|f| !matches!(f.what, Fetching::Read(owner, _) if !live(owner)));
-		self.io.retain(|(owner, _)| live(*owner));
+		self.io.retain(|(owner, _)| owner.is_none_or(live));
 	}
 
 	/// Handle `h`'s binding, unless it was closed.

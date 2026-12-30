@@ -213,6 +213,28 @@ impl<B: Backend> Adapter<B> {
 	}
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl Device {
+	/// [`vulkan::Device::stall_frees`]; `None` on OpenGL.
+	pub(crate) fn stall_frees(&self) -> Option<flume::Sender<()>> {
+		match self.0.raw.either() {
+			Either::A(device) => Some(device.stall_frees()),
+			Either::B(_) => None,
+		}
+	}
+
+	/// [`vulkan::Device::stall`]; whether the device is a Vulkan one.
+	pub(crate) fn stall(&self, stalled: bool) -> bool {
+		match self.0.raw.either() {
+			Either::A(device) => {
+				device.stall(stalled);
+				true
+			},
+			Either::B(_) => false,
+		}
+	}
+}
+
 #[cfg(target_os = "linux")]
 impl Adapter {
 	/// The Vulkan adapters [`Self::list`] lists first.
@@ -297,18 +319,6 @@ impl Device<Native> {
 		};
 		Texture { raw, format: Format::Bgra8, size, layers: None, samples: 1, uses: Uses::SAMPLED }
 	}
-
-	/// The serial of the last command buffer committed, counting from 1 in
-	/// the order they were (0: none yet).
-	pub(crate) fn committed(&self) -> u64 {
-		self.0.raw.committed()
-	}
-
-	/// The highest serial ([`Self::committed`]) up to which every command
-	/// buffer completed: the GPU runs nothing committed by then any more.
-	pub(crate) fn completed(&self) -> u64 {
-		self.0.raw.completed()
-	}
 }
 
 #[cfg(native)]
@@ -317,6 +327,20 @@ const fn readback_len<B: Backend>(texture: &Texture<B>, rect: [u32; 4]) -> usize
 }
 
 impl<B: Backend> Device<B> {
+	/// The serial of the last submission, counting from 1 in the order they
+	/// were made (0: none yet, or the backend counts none because no write
+	/// waits for the GPU).
+	pub(crate) fn committed(&self) -> u64 {
+		self.0.raw.committed()
+	}
+
+	/// The highest serial ([`Self::committed`]) up to which every submission
+	/// completed: the GPU runs nothing submitted by then any more. Never
+	/// blocks.
+	pub(crate) fn completed(&self) -> u64 {
+		self.0.raw.completed()
+	}
+
 	/// Whether these handles share resources, even on different queues.
 	pub(crate) fn same_device(&self, other: &Self) -> bool {
 		Arc::ptr_eq(self.faults(), other.faults())

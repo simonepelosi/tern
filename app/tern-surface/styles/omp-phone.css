@@ -377,25 +377,6 @@
 			padding: 24px 12px max(10px, calc(var(--tn-home) * 0.4 + 10px - var(--ph-sheet-inset)));
 			border-radius: var(--ph-sheet-r);
 			animation: ph-rise 0.8s var(--ph-spring);
-			.ph-ask-grab {
-				position: absolute;
-				top: 0;
-				left: 50%;
-				z-index: 2;
-				width: 96px;
-				height: 22px;
-				margin-left: -48px;
-				&::before {
-					content: '';
-					position: absolute;
-					top: 7px;
-					left: 30px;
-					width: 36px;
-					height: 5px;
-					border-radius: 999px;
-					background: var(--fill-4);
-				}
-			}
 			/* the question keeps the whole width (its md lays its lines out at its own width); Later
 			   sits in the head strip above it (ask_phone.rs: `.ph-ask-later`) */
 			&.ph-ask-later {
@@ -518,6 +499,59 @@
 				box-shadow: none;
 				font-weight: 600;
 				color: #fff;
+			}
+		}
+		/* the grabber of a question's sheet: dragged down, it parks (ask_phone.rs) or collapses
+		   (view/dialog.rs) the question */
+		.sf-region.sf-dock .ph-ask-grab {
+			position: absolute;
+			top: 0;
+			left: 0;
+			right: 0;
+			z-index: 2;
+			height: 22px;
+			&::before {
+				content: '';
+				position: absolute;
+				top: 7px;
+				left: 50%;
+				width: 36px;
+				height: 5px;
+				margin-left: -18px;
+				border-radius: 999px;
+				background: var(--fill-4);
+			}
+		}
+		/* a question over the composer follows the finger on its grabber, and collapses to a bar a
+		   thumb can press or drag up */
+		.sf-region.sf-dock .sf-col[data-role='omp.dock.dialog'] {
+			transition: transform 0.35s var(--out);
+			&.ph-held {
+				transform: translateY(var(--ph-dy, 0px));
+				transition: none;
+			}
+			> .ph-ask-grab + .sf-col {
+				padding-top: 22px;
+				> .sf-col {
+					padding-top: 4px;
+				}
+			}
+			&.sf-ask-collapsed > .ph-ask-grab {
+				display: none;
+			}
+			> .sf-ask-peek {
+				min-height: 48px;
+				font-size: 15px;
+				> .sf-ask-peek-count {
+					font-size: 13px;
+				}
+			}
+			.sf-ask-fold {
+				width: 32px;
+				height: 32px;
+				/* the glyph on the sheet's inset; the row's gap is the button's own room */
+				margin: 0 -8px 0 -9px;
+				border-radius: var(--ctl-r-touch);
 			}
 		}
 		/* An agent's question over the composer (omp-panels.css): an approval's command or diff

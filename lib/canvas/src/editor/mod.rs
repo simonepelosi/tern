@@ -57,8 +57,8 @@ use crate::{
 	geom::DRect,
 	ink::Brush,
 	model::{
-		Align, Asset, Change, Color, Dash, FillStyle, Form, Head, Heads, Id, Kind, Look, Op, Paper,
-		Route, Shape, Snapshot, Swatch, TextStyle, VAlign,
+		Align, Asset, Bold, Change, Color, Dash, FillStyle, Form, Head, Heads, Id, Kind, Look, Op,
+		Paper, Route, Shape, Snapshot, Styled, Swatch, TextStyle, VAlign,
 	},
 	overlay::{self, Overlay},
 };
@@ -186,7 +186,24 @@ pub enum Pencil {
 pub trait Measure {
 	/// The laid-out size of `text` in page units, wrapped at `width` when
 	/// given.
-	fn measure(&mut self, text: &str, style: &TextStyle, look: Look, width: Option<f64>) -> DVec2;
+	fn measure(&mut self, text: Styled<'_>, look: Look, width: Option<f64>) -> DVec2;
+}
+
+/// What an in-place edit has in its field: what [`Editor::edit_text`]
+/// shows in the shape.
+#[derive(Clone, Copy, Debug)]
+pub struct Draft<'a> {
+	/// The text.
+	pub text: &'a str,
+	/// What of it is bold; `None` keeps the shape's bold words, those the
+	/// text changed between them following it.
+	pub bold: Option<&'a Bold>,
+}
+
+impl<'a> From<&'a str> for Draft<'a> {
+	fn from(text: &'a str) -> Self {
+		Self { text, bold: None }
+	}
 }
 
 /// Text being edited in place: the host shows an editor over it, hands
@@ -198,6 +215,8 @@ pub struct Editing {
 	pub id:      Id,
 	/// The text when editing began.
 	pub text:    String,
+	/// What of it was bold then.
+	pub bold:    Bold,
 	/// Its style.
 	pub style:   TextStyle,
 	/// The document look (the face).
@@ -368,6 +387,12 @@ pub struct Inspect {
 	pub align:      Option<Align>,
 	/// Vertical alignment.
 	pub valign:     Option<VAlign>,
+	/// Bold, all of the text.
+	pub bold:       Option<bool>,
+	/// Italic.
+	pub italic:     Option<bool>,
+	/// Underline.
+	pub underline:  Option<bool>,
 	/// Ink diameter.
 	pub ink:        Option<f32>,
 	/// The pen strokes' brush.
@@ -688,8 +713,8 @@ pub struct Editor {
 fn unlabelled(core: &Core, id: Id) -> Option<overlay::Preview> {
 	let mut shape = core.doc.shape(id)?.clone();
 	match &mut shape.kind {
-		Kind::Geo(g) => g.label.text.clear(),
-		Kind::Polygon(p) => p.label.text.clear(),
+		Kind::Geo(g) => g.label.clear(),
+		Kind::Polygon(p) => p.label.clear(),
 		Kind::Arrow(a) => a.label.clear(),
 		_ => return None,
 	}
@@ -1368,19 +1393,19 @@ impl Editor {
 		ended
 	}
 
-	/// Shows `text` in the shape being edited as it is typed (text boxes
+	/// Shows `draft` in the shape being edited as it is typed (text boxes
 	/// refit through `measure`, labelled shapes grow to fit), in the edit's
 	/// one undo step: its selection box, bound arrows and other windows
 	/// follow live.
-	pub fn edit_text(&mut self, text: &str, measure: &mut dyn Measure) {
-		edit::retype(&mut self.core, text, measure);
+	pub fn edit_text<'a>(&mut self, draft: impl Into<Draft<'a>>, measure: &mut dyn Measure) {
+		edit::retype(&mut self.core, draft.into(), measure);
 		self.sync();
 	}
 
-	/// Ends the in-place edit with `text` (an emptied text box is deleted,
+	/// Ends the in-place edit with `draft` (an emptied text box is deleted,
 	/// a fresh one without a trace); the edit undoes as one step.
-	pub fn commit_edit(&mut self, text: &str, measure: &mut dyn Measure) {
-		edit::commit(&mut self.core, text, measure);
+	pub fn commit_edit<'a>(&mut self, draft: impl Into<Draft<'a>>, measure: &mut dyn Measure) {
+		edit::commit(&mut self.core, draft.into(), measure);
 		self.sync();
 	}
 
@@ -1396,18 +1421,23 @@ impl Editor {
 			.is_some_and(note::is_note)
 	}
 
-	/// Ends a note's label edit with `text` and edits the note on `side`
+	/// Ends a note's label edit with `draft` and edits the note on `side`
 	/// of it (tldraw's note keys: Tab right, ⇧Tab left, ⌘⏎ below, ⇧⌘⏎
 	/// above): the note already there, else a new one like it a gap away.
 	/// Whether the edit was a note's.
-	pub fn edit_beside(&mut self, text: &str, side: Side, measure: &mut dyn Measure) -> bool {
+	pub fn edit_beside<'a>(
+		&mut self,
+		draft: impl Into<Draft<'a>>,
+		side: Side,
+		measure: &mut dyn Measure,
+	) -> bool {
 		if !self.editing_note() {
 			return false;
 		}
 		let Some(id) = self.core.editing.as_ref().map(|e| e.id) else {
 			return false;
 		};
-		edit::commit(&mut self.core, text, measure);
+		edit::commit(&mut self.core, draft.into(), measure);
 		note::step(&mut self.core, id, side);
 		self.sync();
 		true

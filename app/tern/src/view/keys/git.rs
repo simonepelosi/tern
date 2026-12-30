@@ -120,7 +120,7 @@ pub fn run(app: &mut Tern, key: GitKey) {
 		return;
 	};
 	match key {
-		GitKey::Find => find(app, &origin),
+		GitKey::Find => in_block(app, &origin, git::find),
 		GitKey::NewBranch => toolbar::new_branch(app, &origin),
 		GitKey::Undo => toolbar::undo(app, &origin),
 		GitKey::Redo => toolbar::redo(app, &origin),
@@ -186,26 +186,6 @@ fn in_block(app: &mut Tern, origin: &Origin, f: impl FnOnce(&mut Tern, u64)) {
 fn open_path(app: &Tern, origin: &Origin) -> Option<String> {
 	let open = app.session.repos.get(&origin.root)?.open.as_ref()?;
 	Some(open.request.path.clone())
-}
-
-/// ⌘F: find in the open diff, else search the graph.
-fn find(app: &mut Tern, origin: &Origin) {
-	let diff_open = app
-		.session
-		.repos
-		.get(&origin.root)
-		.is_some_and(|r| r.open.is_some());
-	if diff_open {
-		in_block(app, origin, diff::open_search);
-	} else {
-		in_block(app, origin, |app, id| {
-			app.session
-				.repos
-				.with(&origin.root, |repo, _| repo.open_search());
-			app.render();
-			graph::focus_search(app, id);
-		});
-	}
 }
 
 /// Moves the commit selection (no diff open).

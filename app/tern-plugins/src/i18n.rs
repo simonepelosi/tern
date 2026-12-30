@@ -37,6 +37,22 @@ pub mod disk {
 		})
 	}
 
+	/// Plugin `id`'s catalogs in its package `root` ([`discover`], [`load`]);
+	/// none when they do not load, which is logged.
+	pub fn catalogs(
+		id: &str,
+		root: &Path,
+		configured: Option<&Path>,
+	) -> BTreeMap<Locale, CatalogEntries> {
+		let Some(rel) = discover(root, configured) else {
+			return BTreeMap::new();
+		};
+		load(root, rel).unwrap_or_else(|error| {
+			tracing::warn!(plugin = id, %error, "cannot load plugin locales");
+			BTreeMap::new()
+		})
+	}
+
 	/// Parses bounded catalogs from a relative directory inside `root`.
 	///
 	/// # Errors

@@ -1959,6 +1959,14 @@ pub fn find(app: &mut Tern) -> bool {
 	true
 }
 
+/// Block `id`'s find bar while it is open.
+pub fn find_bar(app: &Tern, id: u64) -> Option<NodeId> {
+	app.stage
+		.registered::<crate::view::notebook::NotebookView>(id)?
+		.find
+		.open_root()
+}
+
 /// The guard's notebook part: asks Save / Don't Save / Cancel before
 /// closing `target` drops unsaved changes. True while it asks (the answer
 /// goes on with the close).

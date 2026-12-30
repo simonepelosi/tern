@@ -4,11 +4,12 @@
 use std::{cell::RefCell, rc::Rc};
 
 use stencil_ui::{
-	Document, InputEvent, Key, Modifiers, Physical, Pointer as UiPointer, PointerButton, PointerType,
+	Document, EditCommand, InputEvent, Key, Modifiers, Physical, Pointer as UiPointer,
+	PointerButton, PointerType,
 };
 
 use super::*;
-use crate::model::{Color, Geo, Ids, Kind, Label, Shape, Swatch, ZIndex};
+use crate::model::{BoldSpans, Color, Geo, Ids, Kind, Label, Shape, Swatch, ZIndex};
 
 /// A host with one canvas, logging its events.
 struct App {
@@ -237,6 +238,165 @@ fn typing_shows_live_and_escape_keeps_it_as_one_step() {
 	let view = app.view().clone();
 	assert!(view.run(&mut app.ui, Command::Undo));
 	assert_eq!(app.label(), "Old", "one undo takes the whole edit back");
+}
+
+/// "Submit the report by Friday" in a text box.
+fn sentence() -> Snapshot {
+	let text = crate::model::Text {
+		text:     SENTENCE.to_owned(),
+		w:        240.0,
+		h:        24.0,
+		style:    crate::model::TextStyle::default(),
+		bold:     BoldSpans::NONE,
+		autosize: true,
+	};
+	let mut shape = Shape::new(Ids::new(9).mint(), ZIndex::first(), Kind::Text(text));
+	(shape.x, shape.y) = (100.0, 100.0);
+	let meta = crate::model::Meta { look: crate::model::Look::Clean, ..Default::default() };
+	Snapshot { meta, shapes: vec![shape], ..Snapshot::default() }
+}
+
+const SENTENCE: &str = "Submit the report by Friday";
+
+impl App {
+	/// The first shape's text box: whether all of it is bold, its text with
+	/// the bold words between stars.
+	fn written(&self) -> (bool, String) {
+		let editor = self.view().editor();
+		let id = editor.doc().paint_order()[0];
+		let Kind::Text(t) = &editor.doc().shape(id).expect("shape").kind else {
+			panic!("not a text box");
+		};
+		let mut out = t.text.clone();
+		for r in t.bold.ranges().iter().rev() {
+			out.insert(r.end, '*');
+			out.insert(r.start, '*');
+		}
+		(t.style.bold, out)
+	}
+
+	/// Selects chars `start..end` of the open edit and clicks Bold in the
+	/// style panel.
+	fn bold(&mut self, start: usize, end: usize) {
+		let text = self.text();
+		self.ui.select_input_range(text, start, end);
+		self.click_bold();
+	}
+
+	fn click_bold(&mut self) {
+		let button = self.one(".cv-style [aria-label=\"Bold\"]");
+		self.click(button);
+	}
+
+	/// Holds `key`, which the host makes `command` in a field.
+	fn move_caret(&mut self, key: Key, command: EditCommand) {
+		let (mods, physical) = (Modifiers::default(), Physical::default());
+		self
+			.ui
+			.handle_input(InputEvent::KeyDown { key, mods, repeat: false, physical });
+		self.ui.dispatch_pending();
+		self.input(InputEvent::Command(command));
+	}
+
+	/// Whether the style panel's Bold is lit.
+	fn bold_lit(&self) -> bool {
+		self
+			.ui
+			.has_class(self.one(".cv-style [aria-label=\"Bold\"]"), "on")
+	}
+}
+
+#[test]
+fn bold_toggles_the_selected_words_of_a_text_box() {
+	let mut app = App::new(sentence(), Options::default());
+	app.edit_label();
+	app.bold(21, 27);
+	assert_eq!(app.written(), (false, "Submit the report by *Friday*".into()));
+	assert!(app.bold_lit() && app.changed());
+	assert_eq!(app.ui.focused(), Some(app.text()), "the edit goes on");
+	assert!(!app.view().editor().style().text.bold, "new text is not bold for a bold word");
+	app.click_bold();
+	assert_eq!(app.written(), (false, SENTENCE.into()), "again takes it off that word");
+	assert!(!app.bold_lit());
+
+	// The button follows the selection.
+	app.click_bold();
+	app.move_caret(Key::Home, EditCommand::MoveLineStart { extend: false });
+	app.move_caret(Key::Right, EditCommand::MoveRight { extend: true });
+	assert!(!app.bold_lit(), "the S is plain");
+	app.move_caret(Key::End, EditCommand::MoveLineEnd { extend: false });
+	app.move_caret(Key::Left, EditCommand::MoveLeft { extend: true });
+	assert!(app.bold_lit(), "the y is bold");
+	// What is typed there joins the word.
+	app.move_caret(Key::End, EditCommand::MoveLineEnd { extend: false });
+	app.input(InputEvent::Text("!".into()));
+	assert_eq!(app.written().1, "Submit the report by *Friday!*");
+}
+
+#[test]
+fn mixed_bold_survives_undo_redo_and_reopening() {
+	let mut app = App::new(sentence(), Options::default());
+	let view = app.view().clone();
+	app.edit_label();
+	let text = app.text();
+	app.bold(21, 27);
+	app.input(InputEvent::Text("Monday".into()));
+	let mixed = (false, "Submit the report by *Monday*".to_owned());
+	assert_eq!(app.written(), mixed, "typed over, it stays bold");
+	// The field's own undo goes back through the typing and the bold.
+	app.input(InputEvent::Command(EditCommand::Undo));
+	assert_eq!(app.written().1, "Submit the report by *Friday*");
+	app.input(InputEvent::Command(EditCommand::Undo));
+	assert_eq!(app.written().1, SENTENCE);
+	app.input(InputEvent::Command(EditCommand::Redo));
+	app.input(InputEvent::Command(EditCommand::Redo));
+	assert_eq!(app.written(), mixed);
+	assert_eq!(app.ui.input_value(text), "Submit the report by Monday");
+	app.key(Key::Escape, Modifiers::default());
+	assert_eq!(app.written(), mixed);
+
+	// The canvas takes the whole edit back as one step.
+	assert!(view.run(&mut app.ui, Command::Undo));
+	assert_eq!(app.written(), (false, SENTENCE.into()));
+	assert!(view.run(&mut app.ui, Command::Redo));
+	assert_eq!(app.written(), mixed);
+
+	let saved = view.editor().doc().snapshot().to_json();
+	let mut app = App::new(Snapshot::from_json(&saved).expect("reads back"), Options::default());
+	assert_eq!(app.written(), mixed);
+	// Editing it again starts from the bold word.
+	app.edit_label();
+	app.move_caret(Key::End, EditCommand::MoveLineEnd { extend: false });
+	app.input(InputEvent::Text("s".into()));
+	app.key(Key::Escape, Modifiers::default());
+	assert_eq!(app.written().1, "Submit the report by *Mondays*");
+}
+
+#[test]
+fn bold_takes_the_whole_box_selected_as_an_object_or_without_a_selection() {
+	let mut app = App::new(sentence(), Options::default());
+	app.edit_label();
+	app.bold(21, 27);
+	app.key(Key::Escape, Modifiers::default());
+	assert!(!app.bold_lit(), "not all of it is bold");
+	app.click_bold();
+	assert_eq!(app.written(), (true, SENTENCE.into()), "one click makes all of it bold");
+	assert!(app.bold_lit());
+	app.click_bold();
+	assert_eq!(app.written(), (false, SENTENCE.into()));
+
+	// A caret selects no words.
+	app.edit_label();
+	app.bold(3, 3);
+	assert_eq!(app.written(), (true, SENTENCE.into()));
+	assert!(app.view().editor().style().text.bold, "new text takes it");
+	// A word of a bold box turns plain alone.
+	app.bold(0, 6);
+	assert_eq!(app.written(), (false, "Submit* the report by Friday*".into()));
+	app.key(Key::Escape, Modifiers::default());
+	app.click_bold();
+	app.click_bold();
+	assert_eq!(app.written(), (false, SENTENCE.into()));
 }
 
 #[test]

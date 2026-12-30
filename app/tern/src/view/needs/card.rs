@@ -385,8 +385,8 @@ pub fn place(app: &Tern, pane: u64) -> String {
 		parts.push(name);
 	}
 	let program = p
-		.status_app()
-		.map_or_else(|| Program::of(p).label().to_owned(), str::to_owned);
+		.with_screen_summary(|s| s.status_app.map(str::to_owned))
+		.unwrap_or_else(|| Program::of(p).label().to_owned());
 	if !program.is_empty() {
 		parts.push(program);
 	}

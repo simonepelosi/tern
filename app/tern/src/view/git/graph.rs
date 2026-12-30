@@ -2229,7 +2229,7 @@ fn step_search(app: &mut Tern, id: u64, delta: isize) {
 
 /// Closes git block `id`'s search; focus in its bar goes to the commit
 /// list.
-fn close_search(app: &mut Tern, id: u64) {
+pub fn close_search(app: &mut Tern, id: u64) {
 	super::with_repo(app, id, |repo, _| repo.close_search());
 	let in_bar = history(app, id)
 		.and_then(|h| app.ui.parent(h.input))

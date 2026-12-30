@@ -114,6 +114,7 @@ use crate::damage::mix;
 use crate::{
 	Gpu, Rect, RenderOptions,
 	atlas::{Atlas, GlyphPass, PageSet},
+	discard::discard,
 	gpu::{self, Bind, BufferUses, Load, PassDesc, TextureCopy, TextureDesc, Uses},
 	gpu_types::{Comp, FParams, Globals, Prim, fmode},
 	memory::{CanvasMemory, FragmentMemory},
@@ -131,10 +132,10 @@ mod targets;
 #[cfg(test)]
 mod tests;
 
-#[cfg(native)]
-pub use fragments::Showing;
 use fragments::*;
 pub use fragments::{Encoding, Fragments, Recorded, Rendered, bounds_reach, measured};
+#[cfg(native)]
+pub use fragments::{Readback, Showing};
 
 /// Most fragment levels below a scene that are planned (deeper references
 /// draw nothing).
@@ -1043,7 +1044,7 @@ impl Recycler {
 	}
 
 	/// Keeps `targets`, unused since `since`, for any canvas to take,
-	/// dropping the longest unused beyond [`RECYCLE_BYTES`]. Their age goes
+	/// discarding the longest unused beyond [`RECYCLE_BYTES`]. Their age goes
 	/// on from there: moving here does not make them new. Only between
 	/// frames: nothing planned may still name them.
 	fn put(&self, targets: impl IntoIterator<Item = Target>, since: Instant) {
@@ -1059,25 +1060,26 @@ impl Recycler {
 			r.free.insert(at, (t, since));
 			at += 1;
 		}
-		while r.bytes > RECYCLE_BYTES {
-			let Some((old, _)) = r.free.pop_front() else {
-				break;
-			};
+		let r = &mut *r;
+		discard(std::iter::from_fn(|| {
+			let (old, _) = r.free.pop_front_if(|_| r.bytes > RECYCLE_BYTES)?;
 			r.bytes -= old.bytes();
-		}
+			Some(old)
+		}));
 	}
 
-	/// Between frames, drops the targets unused for [`SPARE_AGE`] or more at
-	/// `now`. Returns how long until the next one goes (`None`: none is
+	/// Between frames, discards the targets unused for [`SPARE_AGE`] or more
+	/// at `now`. Returns how long until the next one goes (`None`: none is
 	/// left).
 	pub(crate) fn age(&self, now: Instant) -> Option<Duration> {
-		let mut r = self.0.lock();
-		while let Some((old, _)) = r
-			.free
-			.pop_front_if(|(_, since)| spare_for(*since, now).is_none())
-		{
+		let r = &mut *self.0.lock();
+		discard(std::iter::from_fn(|| {
+			let (old, _) = r
+				.free
+				.pop_front_if(|(_, since)| spare_for(*since, now).is_none())?;
 			r.bytes -= old.bytes();
-		}
+			Some(old)
+		}));
 		r.free.front().and_then(|(_, since)| spare_for(*since, now))
 	}
 
@@ -1086,11 +1088,11 @@ impl Recycler {
 		self.0.lock().bytes
 	}
 
-	/// Drops every free target kept (the system is short of memory). Only
+	/// Discards every free target kept (the system is short of memory). Only
 	/// between frames, as [`Self::age`].
 	pub(crate) fn clear(&self) {
 		let mut r = self.0.lock();
-		r.free.clear();
+		discard(r.free.drain(..));
 		r.bytes = 0;
 	}
 
@@ -1471,10 +1473,12 @@ impl Canvas {
 		}
 		self.age_pool(sh, frame, at);
 		let before = self.targets.shadows.len();
-		self
-			.targets
-			.shadows
-			.retain(|s| frame.saturating_sub(s.used) < POOL_FRAMES);
+		discard(
+			self
+				.targets
+				.shadows
+				.extract_if(.., |s| frame.saturating_sub(s.used) >= POOL_FRAMES),
+		);
 		if self.targets.shadows.len() != before {
 			self.rebuild_shadow_index();
 		}
@@ -1546,15 +1550,19 @@ impl Canvas {
 	pub(crate) fn release_targets(&mut self, sh: &Shared, since: Instant) {
 		self.age_targets(sh, u64::MAX, since);
 		sh.recycler.put(self.targets.frame_spare.take(), since);
-		self.targets.shadows.retain(|s| s.holds == Some(Tex::Frame));
+		discard(
+			self
+				.targets
+				.shadows
+				.extract_if(.., |s| s.holds != Some(Tex::Frame)),
+		);
 		self.rebuild_shadow_index();
 	}
 
 	/// Hands every target of this canvas (frame, pool, layer cache,
-	/// backdrop atlases) to `recycler`, as unused since `since`, leaving it
-	/// as new (the next plan redraws in full). For a canvas about to be
-	/// dropped, between frames.
-	pub(crate) fn recycle_into(&mut self, recycler: &Recycler, since: Instant) {
+	/// backdrop atlases) to `recycler`, as unused since `since`, and discards
+	/// the rest. Between frames.
+	pub(crate) fn recycle_into(mut self, recycler: &Recycler, since: Instant) {
 		let frame = self.frame.frame_target.take();
 		recycler.put(
 			frame
@@ -1566,12 +1574,7 @@ impl Canvas {
 				.chain(self.caches.backdrop_atlases.drain().map(|(_, a)| a.target)),
 			since,
 		);
-		self.caches.backdrops.clear();
-		self.targets.shadows.clear();
-		self.targets.shadow_index.clear();
-		self.damage.tiles.clear();
-		self.frame.shift = None;
-		self.damage.full_redraw = true;
+		discard([self]);
 	}
 
 	/// GPU bytes this canvas holds: its frame, pool, layer cache, backdrop

@@ -17,7 +17,9 @@ use super::{ExportError, Options};
 use crate::{
 	doc::Doc,
 	geom::{self, Blend, Cap, DRect, El, Paint},
-	model::{Color, Dash, Form, Geo, Id, Image, Kind, Look, Polygon, Shape, TextStyle, VAlign},
+	model::{
+		Color, Dash, Form, Geo, Id, Image, Kind, Look, Polygon, Shape, Styled, TextStyle, VAlign,
+	},
 	render::{ARROW_LABEL_PAD, ARROW_LABEL_RADIUS, ARROW_LABEL_SIZE},
 	text::{self, TextLayout},
 	theme::Theme,
@@ -408,7 +410,7 @@ impl Writer<'_> {
 				if !label.text.trim().is_empty() =>
 			{
 				let area = geom::text_box(shape)?;
-				let layout = text::fit(self.fonts, &label.text, &label.style, look, area.w, area.h);
+				let layout = text::fit(self.fonts, label.styled(), look, area.w, area.h);
 				let rect = placed(&layout, area, label.style.valign);
 				let clip = overflows(&layout, area).then_some(area);
 				let style = match &shape.kind {
@@ -422,7 +424,7 @@ impl Writer<'_> {
 			Kind::Text(t) if !t.text.is_empty() => {
 				let area = geom::text_box(shape).unwrap_or_else(|| DRect::new(0.0, 0.0, t.w, t.h));
 				let width = (!t.autosize).then_some(area.w);
-				let layout = text::layout(self.fonts, &t.text, &t.style, look, width);
+				let layout = text::layout(self.fonts, t.styled(), look, width);
 				let mut rect = placed(&layout, area, t.style.valign);
 				if t.autosize {
 					rect.w = layout.width.max(area.w);
@@ -437,7 +439,7 @@ impl Writer<'_> {
 					..TextStyle::default()
 				};
 				let label = a.label.trim();
-				let layout = text::layout(self.fonts, label, &style, look, None);
+				let layout = text::layout(self.fonts, Styled::plain(label, &style), look, None);
 				let center = geom::arrow_label_at(a);
 				let (w, h) = (layout.width, layout.height);
 				let rect = DRect::from_center_size(center, DSize::new(w, h));

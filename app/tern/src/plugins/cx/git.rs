@@ -306,6 +306,19 @@ fn single_line(text: &str) -> bool {
 		.any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
+fn tone(value: Value) -> mlua::Result<Tone> {
+	if value.is_nil() {
+		return Ok(Tone::Info);
+	}
+	match text(value, "tone", 7)?.to_str()?.as_ref() {
+		"info" => Ok(Tone::Info),
+		"warning" => Ok(Tone::Warning),
+		"error" => Ok(Tone::Error),
+		"success" => Ok(Tone::Success),
+		_ => Err(annotation_error("`tone` must be `info`, `warning`, `error` or `success`")),
+	}
+}
+
 /// Decode a whole replacement before touching the pane. Read raw table
 /// entries so metatables cannot add fields or disguise a sparse array.
 fn annotations(spec: &Table) -> mlua::Result<Set> {
@@ -335,7 +348,7 @@ fn annotations(spec: &Table) -> mlua::Result<Set> {
 			let Some(note) = table(notes.raw_get(index)?, "note")? else {
 				return Err(annotation_error("`notes` must be a dense array"));
 			};
-			fields(&note, &["path", "id", "side", "from", "to", "title", "text", "tone"])?;
+			fields(&note, &["path", "id", "side", "from", "to", "quote", "title", "text", "tone"])?;
 			let path = path(note.raw_get("path")?)?;
 			let id = text(note.raw_get("id")?, "id", 128)?;
 			let id = id.to_str()?.to_owned();
@@ -369,15 +382,18 @@ fn annotations(spec: &Table) -> mlua::Result<Set> {
 					Some(title.to_owned())
 				},
 			};
-			let tone = match note.raw_get::<Value>("tone")? {
-				Value::Nil => Tone::Info,
-				value => match text(value, "tone", 7)?.to_str()?.as_ref() {
-					"info" => Tone::Info,
-					"warning" => Tone::Warning,
-					"error" => Tone::Error,
-					_ => return Err(annotation_error("`tone` must be `info`, `warning` or `error`")),
+			let quote = match note.raw_get::<Value>("quote")? {
+				Value::Nil => None,
+				value => {
+					let quote = text(value, "quote", 4096)?;
+					let quote = quote.to_str()?;
+					if quote.contains(['\r', '\n']) {
+						return Err(annotation_error("`quote` must be one line"));
+					}
+					Some(quote.to_owned())
 				},
 			};
+			let tone = tone(note.raw_get("tone")?)?;
 			let text = text(note.raw_get("text")?, "text", 2048)?;
 			let text = text.to_str()?;
 			if text.trim().is_empty() {
@@ -388,6 +404,7 @@ fn annotations(spec: &Table) -> mlua::Result<Set> {
 				side,
 				line,
 				from,
+				quote,
 				title,
 				text: text.to_owned(),
 				tone,
@@ -413,7 +430,7 @@ fn annotations(spec: &Table) -> mlua::Result<Set> {
 			let Value::Table(file) = fields_value else {
 				return Err(annotation_error("each `files` value must be a table with a `badge`"));
 			};
-			fields(&file, &["badge"])?;
+			fields(&file, &["badge", "tone"])?;
 			let badge = text(file.raw_get("badge")?, "badge", 8 * 4)?;
 			let badge = badge.to_str()?;
 			if badge.is_empty() || badge.chars().count() > 8 || !single_line(&badge) {
@@ -421,7 +438,8 @@ fn annotations(spec: &Table) -> mlua::Result<Set> {
 					"badges must have 1–8 characters and no control characters",
 				));
 			}
-			set.files.insert(path, badge.to_owned());
+			set.files
+				.insert(path, (badge.to_owned(), tone(file.raw_get("tone")?)?));
 		}
 	}
 	Ok(set)
@@ -818,7 +836,11 @@ mod tests {
 			&mut app,
 			&beta,
 			r#"
-			assert(cx.git:annotate(tostring(git_pane), {notes = {note}, files = {[path] = {badge = "β"}}}))
+			local resolved = table.clone(note)
+			resolved.tone = "success"
+			assert(cx.git:annotate(tostring(git_pane), {
+				notes = {resolved}, files = {[path] = {badge = "β", tone = "success"}},
+			}))
 		"#,
 		);
 		let snapshot = app.session.pane(git).unwrap().git_annotations.clone();
@@ -866,6 +888,13 @@ mod tests {
 			reject({source = {kind = "branch", tip = "feature", base = true}})
 			reject({notes = {note}, files = {[path] = {badge = "changed"}, ["../bad"] = {badge = "x"}}})
 			reject({files = {[path] = {badge = "a\nb"}}})
+			reject({files = {[path] = {badge = "x", tone = "good"}}})
+			local bad = table.clone(note)
+			bad.tone = "good"
+			reject({notes = {bad}})
+			bad.tone = nil
+			bad.quote = "two\nlines"
+			reject({notes = {bad}})
 			reject({files = {[path] = "x"}})
 			reject({files = {[path] = {badge = "αβγδεζηθι"}}})
 			reject({notes = {[257] = note}})
@@ -886,7 +915,7 @@ mod tests {
 			snapshot
 				.badges("src/[odd]\nfile.rs", None)
 				.collect::<Vec<_>>(),
-			[("alpha", "α"), ("beta", "β"),]
+			[("alpha", "α", Tone::Info), ("beta", "β", Tone::Success)]
 		);
 		let path = "src/[odd]\nfile.rs";
 		let notes: Vec<_> = snapshot
@@ -895,7 +924,7 @@ mod tests {
 			.collect();
 		assert_eq!(notes, [
 			("alpha", "same", Side::New, 42, "check", Tone::Info),
-			("beta", "same", Side::New, 42, "check", Tone::Info),
+			("beta", "same", Side::New, 42, "check", Tone::Success),
 		]);
 
 		run(
@@ -910,9 +939,9 @@ mod tests {
 			badges
 				.badges("src/[odd]\nfile.rs", None)
 				.collect::<Vec<_>>(),
-			[("beta", "β")]
+			[("beta", "β", Tone::Success)]
 		);
-		assert_eq!(badges.badges("new.rs", None).collect::<Vec<_>>(), [("alpha", "new")]);
+		assert_eq!(badges.badges("new.rs", None).collect::<Vec<_>>(), [("alpha", "new", Tone::Info)]);
 		assert_eq!(
 			badges
 				.notes(path, None)
@@ -937,7 +966,7 @@ mod tests {
 				.git_annotations
 				.badges("src/[odd]\nfile.rs", None)
 				.collect::<Vec<_>>(),
-			[("alpha", "review")]
+			[("alpha", "review", Tone::Info)]
 		);
 		crate::plugins::notes::forget(&mut app, "alpha");
 		assert!(app.session.pane(review).unwrap().git_annotations.is_empty());
@@ -948,7 +977,7 @@ mod tests {
 				.git_annotations
 				.badges("src/[odd]\nfile.rs", None)
 				.collect::<Vec<_>>(),
-			[("beta", "β")]
+			[("beta", "β", Tone::Success)]
 		);
 	}
 

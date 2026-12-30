@@ -6,14 +6,15 @@
 //! this machine's are the window runtime's ([`crate::plugins`] installs
 //! `plugin:local:*` from the same packages and drops them on its reload), so
 //! only remote hosts' are installed here: one owner per sheet, never two
-//! copies of one plugin's. The web tab runs no window runtime, so its host's
+//! copies of one plugin's. Widget sheets match only renders from their host
+//! and sheet revision. The web tab runs no window runtime, so its host's
 //! (the daemon that served it, [`LOCAL`] there) are installed here too.
 //! Their files are not on this machine, so their `url()`s load only `data:`
 //! ([`crate::plugins::css::resolve_urls`]).
 
 use stencil_kit::ToastLevel;
-use stencil_ui::Modifiers;
-use tern_plugins::{catalog::Status, effect::Effect};
+use stencil_ui::{Document, Modifiers};
+use tern_plugins::effect::Effect;
 
 use super::Tern;
 use crate::session::hosts::LOCAL;
@@ -36,8 +37,8 @@ pub struct Sheets {
 ///
 /// Runs when one changed (this machine's only in the web tab,
 /// [`RUNTIME_OWNS_LOCAL`]):
-/// each Ready plugin with styles as `plugin:<host slot>:<id>:styles`, those
-/// gone removed.
+/// each Ready plugin's global and widget sheets are installed by host
+/// slot and plugin id, and sheets no longer offered are removed.
 pub fn sync_css(app: &mut Tern) {
 	let version = app.session.plugin.version;
 	if app.plugin_sheets.version == Some(version) {
@@ -51,11 +52,17 @@ pub fn sync_css(app: &mut Tern) {
 		.iter()
 		.filter(|h| h.id != LOCAL || !RUNTIME_OWNS_LOCAL)
 	{
-		let styled = host.plugins.catalog.plugins.iter().filter(|e| {
-			e.status == Status::Ready
-				&& (!e.css.is_empty() || e.ui.iter().any(|b| !b.styles.is_empty()))
-		});
-		for entry in styled {
+		for entry in host.plugins.catalog.ready() {
+			if let Some(sheet) =
+				crate::plugins::css::widget_styles(&entry.widget_css, &entry.id, host.id, None)
+			{
+				let name = format!("plugin:{}:{}:widget:styles", host.id, entry.id);
+				replace(&mut app.ui, &name, &sheet);
+				names.push(name);
+			}
+			if entry.css.is_empty() && entry.ui.iter().all(|b| b.styles.is_empty()) {
+				continue;
+			}
 			let name = format!("plugin:{}:{}:styles", host.id, entry.id);
 			// The package's sheets, then each UI entry's, confined to its
 			// mounts (`[data-ui=<name>]`) and covered by its identity.
@@ -65,10 +72,7 @@ pub fn sync_css(app: &mut Tern) {
 			}
 			// Their files are on their host: only `data:` URLs load.
 			let css = crate::plugins::css::resolve_urls(&sheet, &entry.id, None);
-			let errors = app.ui.replace_sheet(&name, &css);
-			if !errors.is_empty() {
-				tracing::warn!(sheet = name, errors = ?errors, "plugin style sheet has errors");
-			}
+			replace(&mut app.ui, &name, &css);
 			names.push(name);
 		}
 	}
@@ -81,6 +85,13 @@ pub fn sync_css(app: &mut Tern) {
 		app.ui.remove_sheet(gone);
 	}
 	app.plugin_sheets.names = names;
+}
+
+fn replace(ui: &mut Document, name: &str, css: &str) {
+	let errors = ui.replace_sheet(name, css);
+	if !errors.is_empty() {
+		tracing::warn!(sheet = name, errors = ?errors, "plugin style sheet has errors");
+	}
 }
 
 /// Does what host plugins asked of the window since the last poll.

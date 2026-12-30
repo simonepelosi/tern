@@ -102,7 +102,9 @@ pub struct Tab {
 	pub glimpse: Option<Glimpse>,
 
 	/// The Files pane width chosen for this tab, otherwise the window's default.
-	pub files_width: Option<u16>,
+	pub files_width:         Option<u16>,
+	/// Pane that opened this tab, to focus when this tab closes while active.
+	pub(crate) return_focus: Option<u64>,
 }
 
 impl Tab {
@@ -122,6 +124,7 @@ impl Tab {
 			sheets: Vec::new(),
 			glimpse: None,
 			files_width: None,
+			return_focus: None,
 		}
 	}
 

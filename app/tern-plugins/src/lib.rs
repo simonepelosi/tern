@@ -42,7 +42,7 @@
 //! | modules | targets |
 //! |---|---|
 //! | [`catalog`], [`glob`], [`effect`], [`lens`], [`widget`]'s types, [`TYPES`] | all, including `wasm32` (the web tab has no Lua) |
-//! | [`manifest`], [`vm`], [`api`], [`clock`], [`watch`] | not `wasm32`: desktop and iOS (window halves, interpreted) |
+//! | [`manifest`], [`sources`], [`vm`], [`api`], [`clock`], [`watch`] | not `wasm32`: desktop and iOS (window halves, interpreted) |
 //! | [`host`], [`block`], `lens::HostLens` | not `wasm32`, not iOS (Luau native code on desktop) |
 //!
 //! # Example
@@ -71,6 +71,7 @@ pub mod glob;
 mod i18n;
 pub mod lens;
 pub mod replica;
+pub mod version;
 pub mod widget;
 
 #[cfg(native)]
@@ -85,6 +86,8 @@ pub mod clock;
 pub mod host;
 #[cfg(native)]
 pub mod manifest;
+#[cfg(native)]
+pub mod sources;
 #[cfg(native)]
 pub mod vm;
 #[cfg(native)]

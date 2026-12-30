@@ -259,9 +259,10 @@ pub fn bar_name(app: &Tern, id: u64) -> &'static str {
 /// waits for.
 ///
 /// It finished loading (or failed), its image, hex or Compare view finished
-/// its background work, no disk version it asked for is on its way and, for
-/// text, its highlighter knows every line, its git changes are current, its
-/// wrapped rows are measured and its find bar counted.
+/// its background work, no disk version it asked for is on its way, its
+/// `.editorconfig` is read and, for text, its highlighter knows every line,
+/// its git changes are current, its wrapped rows are measured and its find
+/// bar counted.
 pub fn settled(app: &Tern, id: u64) -> bool {
 	let Some(doc) = app.files.doc_of_block(id) else {
 		return false;
@@ -274,6 +275,9 @@ pub fn settled(app: &Tern, id: u64) -> bool {
 		.iter()
 		.any(|f| matches!(f.what, Fetching::Disk(b) | Fetching::Note(b) if b == id))
 	{
+		return false;
+	}
+	if matches!(app.files.editorconfigs.get(&doc.id), Some(editorconfig::EditorConfig::Reading(_))) {
 		return false;
 	}
 	let view = file_handle(app, id).and_then(|h| h.view(&app.ui));

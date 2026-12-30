@@ -4,6 +4,7 @@
 use std::{borrow::Cow, sync::Arc};
 
 use parking_lot::RwLock;
+use stencil_term::ScreenSummary;
 
 use super::*;
 
@@ -1011,9 +1012,10 @@ pub struct PaneCommands {
 
 /// A pane's agent: what an agent block runs and the prompt handed to it.
 pub struct AgentTurn {
-	/// What an agent block runs through the login shell; `None` for a
-	/// shell block.
+	/// What the login shell runs; `None` for an interactive shell.
 	pub command:            Option<String>,
+	/// The opener excluded this command from agent detection.
+	pub no_agent:           bool,
 	/// An agent prompt queued or submitted before its program said it took
 	/// it up (working or blocked).
 	pub pending:            bool,
@@ -1187,6 +1189,7 @@ impl Pane {
 			id,
 			agent: AgentTurn {
 				command,
+				no_agent: false,
 				pending: false,
 				prompt: None,
 				error: None,
@@ -1282,20 +1285,18 @@ impl Pane {
 		self.statuses()?.current()
 	}
 
-	/// The current report's app for program icons, inherited from its
-	/// nearest ancestor; old completions no longer name the next command.
-	pub fn status_app(&self) -> Option<&str> {
-		let records = self.statuses().filter(|r| r.reported())?;
-		records.app(records.current()?)
+	/// Observes the live or last screen's published facts without taking its
+	/// parser's lease.
+	pub(crate) fn with_screen_summary<T>(&self, read: impl FnOnce(ScreenSummary<&str>) -> T) -> T {
+		match self.term.as_ref().or(self.ended.as_ref()) {
+			Some(term) => term.with_screen_summary(read),
+			None => read(ScreenSummary::default()),
+		}
 	}
 
 	/// What its program says it is doing ([`Pane::status`]).
 	pub fn state(&self) -> Option<State> {
-		self
-			.term
-			.as_ref()
-			.or(self.ended.as_ref())?
-			.with_screen_summary(|summary| summary.status.map(|(state, _)| state))
+		self.with_screen_summary(|summary| summary.status.map(|(state, _)| state))
 	}
 
 	/// Progress for pane chrome and inspection: OSC 7501 takes precedence
@@ -1351,8 +1352,12 @@ impl Pane {
 	/// speak omp's chat vocabulary and the TSP `send` feature), as is any
 	/// program whose live surface is a chat. A plugin block is one exactly
 	/// while its live surface is a chat. A sleeping pane that ran omp stays
-	/// one whether or not the window holds its terminal.
+	/// one whether or not the window holds its terminal. An explicit
+	/// opt-out takes precedence over all these signals.
 	pub fn is_agent(&self) -> bool {
+		if self.agent.no_agent {
+			return false;
+		}
 		if self.body.is_program() && self.plugin.is_none() && self.agent.command.is_some() {
 			return true;
 		}
@@ -1373,12 +1378,12 @@ impl Pane {
 	/// that exited can still have a chat transcript and a final status.
 	pub(crate) fn with_agent_summary<T>(
 		&self,
-		read: impl FnOnce(stencil_term::ScreenSummary<&str>) -> T,
+		read: impl FnOnce(ScreenSummary<&str>) -> T,
 	) -> Option<T> {
-		if !self.body.is_program() {
+		if self.agent.no_agent || !self.body.is_program() {
 			return None;
 		}
-		let observe = |summary: stencil_term::ScreenSummary<&str>| {
+		self.with_screen_summary(|summary| {
 			let live = self.term.is_some();
 			let chat = live && summary.live_chat;
 			let agent = if self.plugin.is_some() {
@@ -1394,11 +1399,7 @@ impl Pane {
 						.is_some_and(|r| program::Program::of_line(&r.line).is_chat_agent())
 			};
 			agent.then(|| read(summary))
-		};
-		match self.term.as_ref().or(self.ended.as_ref()) {
-			Some(term) => term.with_screen_summary(observe),
-			None => observe(stencil_term::ScreenSummary::default()),
-		}
+		})
 	}
 
 	/// Whether a chat agent is starting in it: an agent block, or a command

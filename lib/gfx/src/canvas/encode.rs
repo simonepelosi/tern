@@ -270,7 +270,7 @@ impl Canvas {
 	/// [`STREAM_IDLE_FRAMES`] or under memory pressure. The next upload
 	/// makes them again; the retained pixels stay valid.
 	pub(crate) fn shrink_frame_data(&mut self) {
-		self.stream.frame_data = None;
+		discard(self.stream.frame_data.take());
 		self.stream.held = false;
 	}
 

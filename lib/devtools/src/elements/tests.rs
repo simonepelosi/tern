@@ -298,6 +298,38 @@ fn row_menus_open_one_at_a_time_and_close_on_a_press_outside() {
 }
 
 #[test]
+fn element_shortcuts_share_the_context_menus_trailing_column() {
+	let mut p = Pair::default();
+	page(&mut p);
+	p.settle();
+	p.press(300.0, 60.0, stencil_ui::PointerButton::Secondary);
+	p.wait(300.0);
+
+	let ui = &mut p.front.ui;
+	let shortcuts = ui
+		.query_all("body > .pop > [role=menuitem] > [part=keys]")
+		.unwrap();
+	let mut shortcut_right = |label: &str| {
+		let (key, row) = shortcuts
+			.iter()
+			.filter_map(|&key| ui.parent(key).map(|row| (key, row)))
+			.find(|&(_, row)| ui.text_content(row).starts_with(label))
+			.unwrap_or_else(|| panic!("missing trailing shortcut: {label}"));
+		let rect = ui.rect(key).raw();
+		assert!((rect.center().y - ui.rect(row).raw().center().y).abs() < 1.0, "{label}");
+		rect.right()
+	};
+
+	let right = shortcut_right(&stencil_i18n::tr!("inspect.elements.edit_attribute"));
+	for label in [
+		stencil_i18n::tr!("inspect.elements.hide_element"),
+		stencil_i18n::tr!("inspect.elements.delete_element"),
+	] {
+		assert!((shortcut_right(&label) - right).abs() < 1.0, "{label}");
+	}
+}
+
+#[test]
 fn duplicate_copies_attributes_classes_and_text() {
 	let mut p = Pair::default();
 	let [_, _, ul, li, li2] = page(&mut p);

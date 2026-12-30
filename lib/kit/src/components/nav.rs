@@ -43,6 +43,8 @@ pub enum NavGroupAction {
 pub struct NavGroup {
 	/// Group key: the root gets class `g-<key>`.
 	key:    String,
+	/// Leading head icon.
+	icon:   Option<AnyIcon>,
 	/// Head label.
 	label:  String,
 	/// Optional head action.
@@ -51,7 +53,7 @@ pub struct NavGroup {
 
 impl Default for NavGroup {
 	fn default() -> Self {
-		Self { key: String::new(), label: String::new(), action: None }
+		Self { key: String::new(), icon: None, label: String::new(), action: None }
 	}
 }
 
@@ -60,6 +62,13 @@ impl NavGroup {
 	#[must_use]
 	pub fn key(mut self, key: &str) -> Self {
 		key.clone_into(&mut self.key);
+		self
+	}
+
+	/// Sets the head's leading icon.
+	#[must_use]
+	pub fn icon(mut self, icon: impl IconSet) -> Self {
+		self.icon = Some(icon.any());
 		self
 	}
 
@@ -99,10 +108,15 @@ pub struct NavGroupHandle {
 	pub items: NodeId,
 	/// The `span.n` count.
 	pub count: NodeId,
+	icon:      Option<NodeId>,
 	action:    Option<(NodeId, NodeId)>,
 }
 
 impl NavGroupHandle {
+	fn sync_icon(&mut self, doc: &mut Document, icon: Option<AnyIcon>) {
+		sync_icon(doc, &mut self.icon, icon, self.head, self.label);
+	}
+
 	fn sync_action(&mut self, doc: &mut Document, action: Option<Action>) {
 		let Some((icon, aria, title)) = action else {
 			if let Some((button, _)) = self.action.take() {
@@ -202,16 +216,48 @@ impl RetainedComponent for NavGroup {
 			set_collapsed(doc, root, head, collapsed);
 			doc.emit(root, NavGroupAction::Toggle(collapsed));
 		});
-		let mut handle = NavGroupHandle { root, head, label, items, count, action: None };
+		let mut handle = NavGroupHandle { root, head, label, items, count, icon: None, action: None };
+		handle.sync_icon(doc, props.icon);
 		handle.sync_action(doc, props.action);
 		(root, handle)
 	}
 
 	fn patch(doc: &mut Document, _root: NodeId, state: &mut NavGroupHandle, props: Self) {
+		state.sync_icon(doc, props.icon);
 		state.sync_action(doc, props.action);
 		if doc.text_content(state.label) != props.label {
 			doc.set_text(state.label, &props.label);
 		}
+	}
+}
+
+/// Shows `icon` as the decorative glyph `slot` of `parent`, before its
+/// `label`; `None` removes it.
+fn sync_icon(
+	doc: &mut Document,
+	slot: &mut Option<NodeId>,
+	icon: Option<AnyIcon>,
+	parent: NodeId,
+	label: NodeId,
+) {
+	match (icon, *slot) {
+		(Some(icon), Some(root)) => {
+			let handle = IconHandle { root };
+			if handle.current(doc) != Some(icon) {
+				handle.show(doc, icon);
+			}
+		},
+		(Some(icon), None) => {
+			let svg = super::decorative_icon(doc, icon, parent);
+			doc.set_attr(svg, "part", "icon");
+			doc.insert_before(parent, svg, Some(label));
+			*slot = Some(svg);
+		},
+		(None, Some(node)) => {
+			doc.remove(node);
+			*slot = None;
+		},
+		(None, None) => {},
 	}
 }
 
@@ -298,25 +344,7 @@ pub struct NavRowHandle {
 
 impl NavRowHandle {
 	fn sync_icon(&mut self, doc: &mut Document, icon: Option<AnyIcon>) {
-		match (icon, self.icon) {
-			(Some(icon), Some(root)) => {
-				let handle = IconHandle { root };
-				if handle.current(doc) != Some(icon) {
-					handle.show(doc, icon);
-				}
-			},
-			(Some(icon), None) => {
-				let svg = super::decorative_icon(doc, icon, self.root);
-				doc.set_attr(svg, "part", "icon");
-				doc.insert_before(self.root, svg, Some(self.label));
-				self.icon = Some(svg);
-			},
-			(None, Some(node)) => {
-				doc.remove(node);
-				self.icon = None;
-			},
-			(None, None) => {},
-		}
+		sync_icon(doc, &mut self.icon, icon, self.root, self.label);
 	}
 
 	/// Marks the row active (`.on`, `aria-current="page"`).

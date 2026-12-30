@@ -6,12 +6,13 @@
 //! real window session that must show what the commands add and keep it
 //! when it publishes again; `tern agents` against stand-in windows that
 //! answer the control lines relayed to them; `tern park` and `tern unpark`
-//! with a stand-in window answering the lines they relay; and `tern plugin`
-//! on a temporary plugins directory with no daemon.
+//! with a stand-in window answering the lines they relay; `tern mcp`
+//! drafting in one; and `tern plugin` on a temporary plugins directory with
+//! no daemon.
 #![cfg(unix)]
 
 use std::{
-	io::{BufRead as _, BufReader},
+	io::{BufRead as _, BufReader, Write as _},
 	path::{Path, PathBuf},
 	process::{Child, Command, Output, Stdio},
 	thread,
@@ -149,6 +150,53 @@ fn eventually<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
 		assert!(Instant::now() < deadline, "waited for {what}");
 		thread::sleep(Duration::from_millis(50));
 	}
+}
+
+#[test]
+fn an_agent_with_a_bare_environment_drafts_feedback_in_its_panes_window() {
+	let d = daemon("mcp");
+	let (window, _) = connect(&d.socket);
+	window.take_opens();
+	// Answered after the offer, on the same connection.
+	window.inspect().expect("the daemon answers");
+	let mut server = Command::new(checkout::tern())
+		.arg("mcp")
+		.env_clear()
+		.env("TERN_PANE", "7")
+		.env("TERN_PANE_SOCKET", &d.socket)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.spawn()
+		.expect("tern mcp runs");
+	let mut stdin = server.stdin.take().expect("its input");
+	let mut replies = BufReader::new(server.stdout.take().expect("its output")).lines();
+	// What the agent hears of a draft the window answers with `answer`.
+	let mut drafting = |answer: Value| {
+		let arguments = json!({"kind": "issue", "text": "Tabs vanish"});
+		let call = json!({
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": {"name": "draft_feedback", "arguments": arguments},
+		});
+		writeln!(stdin, "{call}").expect("asked");
+		let (call, request) = eventually("the draft", || {
+			window.updates().into_iter().find_map(|u| match u {
+				Update::OpenCall { call, request } => Some((call, request)),
+				_ => None,
+			})
+		});
+		let request: Value = serde_json::from_str(&request).expect("JSON");
+		assert_eq!((&request["pane"], &request["feedback"]), (&json!(7), &arguments));
+		window.answer_open(call, answer.to_string());
+		let reply = replies.next().expect("a reply").expect("UTF-8");
+		serde_json::from_str::<Value>(&reply).expect("JSON")["result"].clone()
+	};
+	assert_eq!(drafting(json!({"reply": "drafted"}))["isError"], false);
+	let refused = drafting(json!({"reply": "failed", "error": "a draft is open"}));
+	assert_eq!(refused["isError"], true);
+	assert_eq!(refused["content"][0]["text"], "a draft is open");
+	drop(drafting);
+	drop(stdin);
+	assert!(server.wait().expect("it ends").success(), "it ends with its input");
 }
 
 /// `tern events` running, its lines parsed as they come; killed when
@@ -645,6 +693,34 @@ fn listed(socket: &Path) -> Vec<u64> {
 	json_of(socket, &["ls", "--json"])["sessions"][0]["tabs"][0]["blocks"]
 		.as_array()
 		.map_or_default(|blocks| blocks.iter().filter_map(|b| b["id"].as_u64()).collect())
+}
+
+#[test]
+fn command_terminals_stay_out_of_agents_when_a_window_reattaches() {
+	let d = daemon("no-agent");
+	let (session, shell) = window(&d.socket);
+	let tab = json_of(&d.socket, &["new", "tab", "--json", "--no-agent", "--", "sleep", "60"]);
+	let split = json_of(&d.socket, &[
+		"split",
+		&shell.to_string(),
+		"right",
+		"--json",
+		"--no-agent",
+		"--",
+		"sleep",
+		"60",
+	]);
+	drop(session);
+
+	let (client, welcome) = connect(&d.socket);
+	let mut attached = Session::new(Settings::default(), std::env::temp_dir(), true);
+	attached.attach(client, welcome);
+	for created in [tab, split] {
+		let id = created["block"].as_u64().unwrap();
+		let pane = attached.pane(id).expect("the reattached command");
+		assert_eq!(pane.agent.command.as_deref(), Some("sleep 60"));
+		assert!(!pane.is_agent());
+	}
 }
 
 #[test]

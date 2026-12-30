@@ -1036,6 +1036,8 @@ a fresh `cx`, except `window_start`, which receives only `cx`.
 | `window_start` | `(cx)` |
 | `focus` | `({pane, tab}, cx)` |
 | `pane_created`, `pane_closed` | `({pane}, cx)` |
+| `pane_exited` | `({pane, status}, cx)`: a pane's program exited, even if the pane stays open |
+| `pane_alert_changed` | `({pane, alert}, cx)`: a pane's unread alert turned on or off |
 | `tab_created`, `tab_closed` | `({tab}, cx)` |
 | `command_started` | `({pane, line}, cx)` |
 | `command_finished` | `({pane, line, status, took_ms}, cx)` |
@@ -1044,6 +1046,7 @@ a fresh `cx`, except `window_start`, which receives only `cx`.
 | `agent_state` | `({pane, old, new}, cx)`: an agent's state, as `cx.agents:list()` gives it (`working`, `waiting_input`, `idle`, `exited`), changed; `old` is `nil` for an agent new since the last look |
 | `review_changed` | `({pane}, cx)`: a review of a local repository opened, or shows another source, side or file, or other files marked reviewed; read it with `cx.git:review(ev.pane)` |
 | `git_changed` | `({repo}, cx)`: the refs, working tree or running operation of a local repository Tern follows for a git view changed; read it with `cx.git:repo(ev.repo)` or `cx.git:status(ev.repo)` |
+| `settings_changed` | `({}, cx)`: a preference changed in this window, whatever changed it; read the current values with `cx.settings:get(key)` |
 | `agent_finished` | `({pane, result}, cx)`: an agent's turn ended (`result` is `done` or `failed` as it reported) or the agent did (`exited`, or `closed` with its block) |
 | `float_moved` | `({pane, tab, over, corner?, stashed?, docked?}, cx)`: the user let go of a float they dragged or threw; it snapped to `corner` of `over`, slid off the `stashed` edge, or docked on the `docked` side of `over` |
 | `split_resized` | `({tab, split, ratio}, cx)`: the user moved a split (dragged or double-clicked a divider, a resize chord, or Even out splits), one event per split that changed; `split` is the split's `id` in `cx.session:layout`, `ratio` its share now; `cx.layout` calls never fire it |
@@ -2246,7 +2249,7 @@ cx.git:annotate("@focused", {
 		{path = "src/main.rs", id = "check", side = "new", from = 40, to = 42,
 		 title = "Empty input", text = "Check that this handles empty input.", tone = "warning"},
 	},
-	files = {["src/main.rs"] = {badge = "1"}},
+	files = {["src/main.rs"] = {badge = "1", tone = "warning"}},
 })
 ```
 
@@ -2263,10 +2266,17 @@ plugin unloads. Whole-file and rendered Markdown views show no notes.
   does: 1-based and inclusive. The note shows under line `to`; `from` is
   optional and cannot be after it. Optional `title` is plain single-line text
   up to 200 bytes, with no control characters. `text` must not be blank and is
-  at most 2048 bytes; `tone` is `"info"` (the default), `"warning"` or
-  `"error"`. A note on a folded line appears when that line is revealed.
-- `files` maps up to 512 paths to `{badge = "…"}`. Badges are one to eight
-  characters with no control characters or line breaks.
+  at most 2048 bytes. A note on a folded line appears when that line is revealed.
+- To follow edits, pass `quote`, the original text of line `to` including
+  indentation, without a line ending (up to 4096 bytes). As for review
+  comments, if that line changes the whole range moves to the nearest exact
+  match on the same side within 2000 lines, preferring the later line on a
+  tie. If no match is found the note says **Outdated**. Without `quote` the
+  note stays at the given line number.
+- `files` maps up to 512 paths to `{badge = "…", tone = "…"}`. Badges are
+  one to eight characters with no control characters or line breaks.
+- Both notes and badges take an optional `tone`: `"info"` (the default),
+  `"warning"`, `"error"` or `"success"`.
 - Use the literal repository-relative path shown in the file list (the new path
   for a rename), at most 4096 bytes, with `/` between components.
 
@@ -2366,7 +2376,9 @@ independently verify it, then call `:trust(host, fingerprint)` or use the
 host dialog. A mismatching fingerprint errors rather than accepting a key.
 
 `:switch(host)` shows the connected host's last session. `:terminal(host,
-{cwd?, command?})` opens and focuses a shell tab there, returning its pane id.
+{cwd?, command?, agent?})` opens and focuses a shell tab there, returning its
+pane id. As in [`Launch`](#launch), `agent = false` keeps the command out of
+agent lists.
 `:disconnect(host)` disconnects and forgets a remote machine; its programs
 keep running there. The local host cannot be disconnected.
 
@@ -2687,6 +2699,7 @@ focus, tab switching, file/URL opening and terminal creation.
 type Launch = {
 	cwd: string?,
 	command: string?,
+	agent: boolean?,
 	block: string?,
 	args: { string }?,
 }
@@ -2696,10 +2709,18 @@ type Launch = {
 | --- | --- |
 | `cwd` | Working directory (default: where a new tab or split starts) |
 | `command` | A command line the pane's login shell runs instead of an interactive shell |
+| `agent` | Set to `false` to run `command` as a terminal instead of an agent |
 | `block` | A plugin block kind `"<plugin>.<id>"`; the pane runs that block instead (and `command` is unused) |
 | `args` | The block's launch arguments |
 
 No `launch` (or an empty one) runs a shell.
+
+For example, `cx.layout:new_tab({command = "htop", agent = false})` opens
+a terminal (`kind = "terminal"`). Even if the program later opens a chat,
+it stays out of the Agents widget and `cx.agents:list()`, and `cx.agents:ask`
+refuses it. The same option works in a split or workspace leaf. Omit `agent`
+or pass `true` for the usual behavior. Without a command or when opening a
+plugin block, the option has no effect.
 
 Carly's `new_tab`, `split` and workspace `tab` launches use the anchor block's
 machine and directory, ignoring the new-tab Home preference; `split` anchors to

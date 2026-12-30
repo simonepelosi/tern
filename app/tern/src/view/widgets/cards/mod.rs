@@ -642,7 +642,7 @@ impl Card for Plain {
 			Some(Kind::Plugin { plugin, widget }) => {
 				let pane = cx.pane.as_ref();
 				let rows = crate::plugins::widget(cx.app, plugin, widget, pane)
-					.map_or_default(|view| view.card);
+					.map_or_default(|render| render.view.card);
 				let buttons = rows.iter().any(|r| !r.actions.is_empty());
 				let acts = buttons && crate::plugins::widget_acts(cx.app, plugin, widget, pane);
 				let sliders = rows.iter().any(|r| r.slider.is_some());

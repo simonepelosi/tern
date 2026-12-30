@@ -51,7 +51,7 @@ pub(super) fn new_note(core: &mut Core, at: DVec2) -> Shape {
 		stroke:     Stroke { color: core.style.note, ..Stroke::default() },
 		fill:       None,
 		fill_style: Default::default(),
-		label:      Label { text: String::new(), style },
+		label:      Label::new(String::new(), style),
 		grown:      DVec2::ZERO,
 	};
 	core.new_shape(Kind::Geo(geo), at - DVec2::splat(NOTE_SIZE * 0.5))
@@ -77,7 +77,7 @@ fn neighbour(core: &mut Core, id: Id, side: Side) -> Option<Shape> {
 	let placed = DAffine2::from_angle_translation(source.rotation, DVec2::new(source.x, source.y));
 	let at = placed.transform_point2(corner);
 	let mut label = g.label.clone();
-	label.text.clear();
+	label.clear();
 	let geo = Geo { w, h, label, grown: DVec2::ZERO, ..g.clone() };
 	let mut shape = Shape::new(core.ids.mint(), core.top_index(source.parent), Kind::Geo(geo));
 	shape.parent = source.parent;

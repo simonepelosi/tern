@@ -1409,8 +1409,11 @@ fn supervisor(plugins: &Path, runs: &str) {
 		&format!(
 			r#"
 			if not tern.fs.exists("started") then
-				tern.fs.write("started", "")
-				{runs}
+				tern.fs.write("started", ""):next(function(_, err)
+					assert(not err, err)
+					{runs}
+					tern.pane.write(1, "started;")
+				end)
 			end
 			tern.on("unload", function(cx) tern.pane.write(1, "unload;") end)
 			tern.on("process_exit", function(ev, cx)
@@ -1435,6 +1438,8 @@ fn a_reload_runs_unload_and_hands_a_running_childs_end_to_the_new_vm() {
 	);
 	let mut rt = runtime(&plugins, &tmp.path().join("data"));
 	ready(&rt, "sup");
+	let outs = collect(&rt, Duration::from_secs(5), |o| writes(o).contains("started;"));
+	assert_eq!(writes(&outs), "started;");
 	rt.reload_one("sup", Switches::default());
 	// The old VM is gone before the child ends: its callback went with it.
 	let until = Instant::now() + Duration::from_secs(5);
@@ -1465,6 +1470,8 @@ fn a_handed_over_child_is_reaped_killed_at_its_timeout_and_heard_after_the_hando
 	let data = tmp.path().join("data");
 	let mut old = runtime(&plugins, &data);
 	ready(&old, "sup");
+	let outs = collect(&old, Duration::from_secs(5), |o| writes(o).contains("started;"));
+	assert_eq!(writes(&outs), "started;");
 	old.stop();
 	let handed = old.hand_over();
 	assert_eq!(handed.len(), 2, "{handed:?}");
@@ -1577,13 +1584,14 @@ end)
 	let widgets = rt.widgets();
 	assert_eq!(widgets.len(), 2, "{widgets:?}");
 	assert_eq!(widgets[0], HostWidget {
-		plugin:      "kata".into(),
-		id:          "held".into(),
-		name:        "Held runs".into(),
-		description: String::new(),
-		icon:        Some("pause".into()),
-		styles:      vec!["ring".into(), "text".into()],
-		view:        Some(crate::widget::WidgetView {
+		plugin:         "kata".into(),
+		id:             "held".into(),
+		name:           "Held runs".into(),
+		description:    String::new(),
+		icon:           Some("pause".into()),
+		styles:         vec!["ring".into(), "text".into()],
+		style_revision: None,
+		view:           Some(crate::widget::WidgetView {
 			text: "2 held".into(),
 			value: Some(0.5),
 			..crate::widget::WidgetView::default()

@@ -13,9 +13,9 @@ use crate::editor::svg_markup_draws_at_twice_its_size;
 use crate::{
 	geom,
 	model::{
-		Arrow, Asset, AssetId, Color, Crop, Curve, Easing, FillStyle, Form, Geo, Heads, Ids, Image,
-		Ink, InkPoint, Kind, Label, Line, Look, Meta, Pen, Polygon, Pressure, Route, Shape, Snapshot,
-		Stroke, Swatch, Terminal, Text, TextStyle, ZIndex, stx,
+		Arrow, Asset, AssetId, BoldSpans, Color, Crop, Curve, Easing, FillStyle, Form, Geo, Heads,
+		Ids, Image, Ink, InkPoint, Kind, Label, Line, Look, Meta, Pen, Polygon, Pressure, Route,
+		Shape, Snapshot, Stroke, Styled, Swatch, Terminal, Text, TextStyle, ZIndex, stx,
 	},
 	test_gpu, text,
 	theme::Theme,
@@ -97,7 +97,7 @@ fn rect(w: f64, h: f64, label: &str) -> Kind {
 		h,
 		stroke: Stroke::default(),
 		fill: None,
-		label: Label { text: label.into(), style: TextStyle::default() },
+		label: Label::new(label.into(), TextStyle::default()),
 		fill_style: Default::default(),
 		grown: DVec2::ZERO,
 	})
@@ -126,7 +126,14 @@ fn ink(pen: Pen) -> Kind {
 }
 
 fn text_box(text: &str, w: f64) -> Kind {
-	Kind::Text(Text { text: text.into(), w, h: 40.0, style: TextStyle::default(), autosize: false })
+	Kind::Text(Text {
+		text: text.into(),
+		w,
+		h: 40.0,
+		style: TextStyle::default(),
+		autosize: false,
+		bold: BoldSpans::NONE,
+	})
 }
 
 fn png_asset(width: u32, height: u32) -> Asset {
@@ -492,16 +499,35 @@ fn wrapped_text_writes_one_glyph_path_per_layout_line() {
 	let style = TextStyle::default();
 
 	let area = geom::text_box(doc.shape(boxed).unwrap()).unwrap();
-	let laid = text::layout(&mut fonts, words, &style, Look::Clean, Some(area.w));
+	let laid = text::layout(&mut fonts, Styled::plain(words, &style), Look::Clean, Some(area.w));
 	assert!(laid.lines.len() > 1, "the text wraps");
 	let svg = svg(&doc, Some(&[boxed]), false, &Options::default(), &mut fonts).unwrap();
 	assert_eq!(glyph_paths(&svg).len(), laid.lines.len());
 
 	let area = geom::text_box(doc.shape(labelled).unwrap()).unwrap();
-	let fit = text::fit(&mut fonts, words, &style, Look::Clean, area.w, area.h);
+	let fit = text::fit(&mut fonts, Styled::plain(words, &style), Look::Clean, area.w, area.h);
 	assert!(fit.lines.len() > 1);
 	let svg = super::svg(&doc, Some(&[labelled]), false, &Options::default(), &mut fonts).unwrap();
 	assert_eq!(glyph_paths(&svg).len(), fit.lines.len());
+}
+
+#[test]
+fn a_bold_word_is_drawn_heavier_and_the_words_before_it_as_they_were() {
+	let mut b = Builder::new();
+	let boxed = b.add(0.0, 0.0, text_box("by\nFriday", 200.0));
+	let svg = |b: &Builder| {
+		let doc = b.doc(Look::Clean);
+		super::svg(&doc, None, false, &Options::default(), &mut fonts()).unwrap()
+	};
+	let plain = svg(&b);
+	if let Kind::Text(t) = &mut b.shape(boxed).kind {
+		t.bold = BoldSpans::from(vec![[3, 9]]);
+	}
+	let mixed = svg(&b);
+	let (plain, mixed) = (glyph_paths(&plain), glyph_paths(&mixed));
+	assert_eq!((plain.len(), mixed.len()), (2, 2), "a path per line");
+	assert_eq!(plain[0], mixed[0]);
+	assert_ne!(plain[1], mixed[1]);
 }
 
 #[test]
@@ -515,9 +541,9 @@ fn text_after_a_tab_starts_at_the_layout_tab_stop() {
 	let doc = b.doc(Look::Clean);
 	let mut fonts = fonts();
 	let area = geom::text_box(doc.shape(boxed).unwrap()).unwrap();
-	let laid = text::layout(&mut fonts, "a\tb", &style, Look::Clean, Some(area.w));
+	let laid = text::layout(&mut fonts, Styled::plain("a\tb", &style), Look::Clean, Some(area.w));
 	let tab_stop = laid.pen_x(0, 2).expect("b is drawn");
-	let space = text::layout(&mut fonts, "a b", &style, Look::Clean, None)
+	let space = text::layout(&mut fonts, Styled::plain("a b", &style), Look::Clean, None)
 		.pen_x(0, 2)
 		.unwrap();
 	assert!(tab_stop > space * 2.0, "the tab advances to a stop: {tab_stop} vs {space}");

@@ -331,7 +331,7 @@ impl RetainedComponent for ExplorerPane {
 							on:click={PaneAct::GoBack}><i:back/></button>
 						<button class="icon-btn sm ex-tbtn" class:dis={!p.can_forward} type="button"
 							title={tr!("files_carly.explorer.forward_shortcut", shortcut = chord_label("cmd+]"))} aria-label={tr!("files_carly.explorer.forward")}
-							on:click={PaneAct::GoForward}><i:forward/></button>
+							on:click={PaneAct::GoForward}><i:chev-r/></button>
 						<button class="icon-btn sm ex-tbtn" class:dis={!p.can_up} type="button"
 							title={tr!("files_carly.explorer.enclosing_folder", shortcut = chord_label("cmd+up"))} aria-label={tr!("files_carly.explorer.parent_folder")}
 							on:click={PaneAct::GoUp}><i:arrow-up/></button>

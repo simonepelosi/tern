@@ -161,8 +161,9 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
-/// A default-app launch without a window owner. [`Self::open`] blocks, so a
-/// worker can report the actual launch result without borrowing a [`Host`].
+/// A default-app launch or file manager reveal without a window owner.
+/// [`Self::open`] blocks, so a worker can report the actual result without
+/// borrowing a [`Host`].
 #[cfg(any(target_os = "macos", windows))]
 #[derive(Clone, Copy, Debug)]
 pub enum OpenTarget<'a> {
@@ -170,6 +171,8 @@ pub enum OpenTarget<'a> {
 	Url(&'a str),
 	/// A file or directory.
 	Path(&'a std::path::Path),
+	/// A file or directory to show selected in the file manager.
+	Reveal(&'a std::path::Path),
 }
 
 /// The tactile feedback an app designs against, named for what happened

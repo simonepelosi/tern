@@ -976,6 +976,8 @@ fn auth_failed(error: &ConnectError) -> Check {
 mod host {
 	#[cfg(unix)]
 	use std::process::{Command, Stdio};
+	#[cfg(target_os = "linux")]
+	use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 	use std::{
 		path::{Path, PathBuf},
 		process::ExitCode,
@@ -1131,27 +1133,40 @@ mod host {
 		};
 		#[cfg(unix)]
 		let root = stencil_os::user::is_root();
-		// Root's own user service when it has one, else the system's; anyone
-		// else's unless only the system's is installed.
+		#[cfg(unix)]
+		let user_service = (args.user != Some(false)).then(|| service_state(true, &me));
+		// Prefer this account's service if installed; otherwise root checks
+		// the system service, and other users check it only if installed.
 		#[cfg(unix)]
 		let user = args.user.unwrap_or_else(|| {
 			args.authorized_keys.is_some()
-				|| if root {
-					unit_path(true, &me.home).exists()
-				} else {
-					!unit_path(false, &me.home).exists()
-				}
+				|| user_service.as_ref().is_some_and(|s| s.unit.is_some())
+				|| (!root && !unit_path(false, &me.home).exists())
 		});
 		// Windows has the user service alone (`parse` refused `--mode system`).
 		#[cfg(windows)]
 		let user = true;
-		let state = args
-			.state_dir
-			.clone()
-			.or_else(|| install::installed(user).and_then(|s| s.state_dir));
+		#[cfg(target_os = "linux")]
+		let active = user
+			&& user_service
+				.as_ref()
+				.is_some_and(|s| s.active || s.pid.is_some());
+		#[cfg(target_os = "linux")]
+		let running = active
+			.then(|| user_service.as_ref()?.pid.and_then(running_user_paths))
+			.flatten();
+		#[cfg(not(target_os = "linux"))]
+		let (active, running) = (false, None::<UserPaths>);
+		let inspect_login =
+			!active || running.is_some() || (args.authorized_keys.is_some() && args.access.is_some());
+		let paths = running.unwrap_or_else(|| UserPaths {
+			state: install::installed(user).and_then(|s| s.state_dir),
+			..UserPaths::default()
+		});
+		let state = args.state_dir.or(paths.state);
 		let authorized = args
 			.authorized_keys
-			.clone()
+			.or(paths.keys)
 			.unwrap_or_else(|| me.home.join(".ssh/authorized_keys"));
 		let layout = Layout {
 			#[cfg(unix)]
@@ -1166,9 +1181,9 @@ mod host {
 		#[cfg(windows)]
 		report.add(user_mode_check(&layout.me));
 		let access = if user {
-			args.access.clone()
+			args.access.or(paths.access)
 		} else {
-			Some(args.access.clone().unwrap_or_else(|| {
+			Some(args.access.unwrap_or_else(|| {
 				layout
 					.state
 					.clone()
@@ -1180,10 +1195,19 @@ mod host {
 		if let (false, Some(state), Some(access)) = (user, &layout.state, &access) {
 			report.add(state_check(state, access));
 		}
-		let (check, policy) = policy_check(access.as_deref(), &layout.me.name);
-		report.add(check);
-		if let Some(policy) = &policy {
-			report.add(key_check(policy, &layout, args.key.as_deref(), args.target.as_deref()));
+		if inspect_login {
+			let (check, policy) = policy_check(access.as_deref(), &layout.me.name);
+			report.add(check);
+			if let Some(policy) = &policy {
+				report.add(key_check(policy, &layout, args.key.as_deref(), args.target.as_deref()));
+			}
+		} else {
+			report.add(
+				Check::warn("key", "could not read the running Tern user service's arguments").fix(
+					"check systemctl --user status tern-remote for its authorized keys and access \
+					 policy",
+				),
+			);
 		}
 		report.add(match &layout.state {
 			Some(dir) => host_key_check(dir),
@@ -1192,7 +1216,11 @@ mod host {
 		let port = args.port.unwrap_or(DEFAULT_PORT);
 		#[cfg(unix)]
 		{
-			let service = service_state(user, &layout.me);
+			let service = if user {
+				user_service.unwrap_or_default()
+			} else {
+				service_state(false, &layout.me)
+			};
 			report.add(service_check(&service, user));
 			report.add(port_check(port, &service, user));
 			if !user {
@@ -1210,6 +1238,39 @@ mod host {
 		}
 		host_relay(&mut report);
 		report.exit()
+	}
+
+	/// File arguments of a running Linux user service.
+	#[derive(Default)]
+	struct UserPaths {
+		/// The `--authorized-keys` override.
+		keys:   Option<PathBuf>,
+		/// The `--access` override.
+		access: Option<PathBuf>,
+		/// The `--state-dir` override.
+		state:  Option<PathBuf>,
+	}
+
+	/// Reads the same resolved service arguments as SSH setup.
+	#[cfg(target_os = "linux")]
+	fn running_user_paths(pid: u32) -> Option<UserPaths> {
+		let script = concat!(include_str!("user_service_paths.sh"), "\nuser_service_paths \"$1\"");
+		let output = Command::new("sh")
+			.args(["-c", script, "sh", &pid.to_string()])
+			.stdin(Stdio::null())
+			.stderr(Stdio::null())
+			.output()
+			.ok()?;
+		if !output.status.success() {
+			return None;
+		}
+		let mut fields = output.stdout.strip_suffix(&[0])?.split(|&byte| byte == 0);
+		let mut path = || {
+			fields
+				.next()
+				.map(|bytes| (!bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(bytes))))
+		};
+		Some(UserPaths { keys: path()?, access: path()?, state: path()? })
 	}
 
 	/// Which service is checked.
@@ -1769,7 +1830,7 @@ mod host {
 	fn service_state(user: bool, me: &Account) -> Service {
 		let unit = unit_path(user, &me.home);
 		let mut service = Service { unit: unit.exists().then_some(unit), ..Service::default() };
-		if service.unit.is_none() {
+		if cfg!(target_os = "macos") && service.unit.is_none() {
 			return service;
 		}
 		let (output, state_key, pid_key, separator) = if cfg!(target_os = "macos") {
@@ -1778,9 +1839,23 @@ mod host {
 			let mut command = Command::new("systemctl");
 			if user {
 				command.arg("--user");
+				let runtime = Path::new("/run/user").join(me.uid.to_string());
+				if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) && runtime.is_dir()
+				{
+					command.env("XDG_RUNTIME_DIR", runtime);
+				}
 			}
 			let output = command
-				.args(["show", "-p", "ActiveState", "-p", "MainPID", SYSTEMD_UNIT])
+				.args([
+					"show",
+					"-p",
+					"ActiveState",
+					"-p",
+					"MainPID",
+					"-p",
+					"FragmentPath",
+					SYSTEMD_UNIT,
+				])
 				.stdin(Stdio::null())
 				.stderr(Stdio::null())
 				.output();
@@ -1798,6 +1873,8 @@ mod host {
 				service.state = Some(value.to_owned());
 			} else if key == pid_key && service.pid.is_none() {
 				service.pid = value.parse().ok().filter(|&pid| pid != 0);
+			} else if key == "FragmentPath" && !value.is_empty() {
+				service.unit = Some(PathBuf::from(value));
 			}
 		}
 		service
@@ -2173,6 +2250,64 @@ mod host {
 			assert!(other.fix.is_some_and(|f| f.contains("[[allow]]")));
 			let elsewhere = key_check(&policy, &layout, Some(FINGERPRINT), Some("bob"));
 			assert_eq!(elsewhere.status, super::super::Status::Fail, "the user service serves alice");
+		}
+
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn running_user_service_checks_its_own_keys_and_policy() {
+			const KEY: &str = "ssh-ed25519 \
+			                   AAAAC3NzaC1lZDI1NTE5AAAAICcZtpyVahl/EBPxdVwPFxaO/HWf/TT624WtcahU7mq3 \
+			                   doctor";
+			let dir = tempfile::tempdir().expect("tmp");
+			let home = dir.path();
+			std::fs::create_dir(home.join(".ssh")).expect("mkdir");
+			std::fs::write(home.join(".ssh/authorized_keys"), KEY).expect("default keys");
+			std::fs::write(home.join("service keys"), "").expect("service keys");
+			std::fs::write(home.join("remote"), "read hold\n").expect("process script");
+			std::fs::write(
+				home.join("local policy"),
+				"[[allow]]\nmethod = \"ssh-key\"\nidentity = \"*\"\nusers = [\"alice\"]\n",
+			)
+			.expect("policy");
+			let mut process = Command::new("sh")
+				.current_dir(home)
+				.args([
+					"remote",
+					"serve",
+					"--user",
+					"--authorized-keys",
+					"service keys",
+					"--access",
+					"local policy",
+				])
+				.stdin(Stdio::piped())
+				.spawn()
+				.expect("serve process");
+			let paths = running_user_paths(process.id()).expect("service arguments");
+			drop(process.stdin.take());
+			process.wait().expect("close serve process");
+
+			let me = Account {
+				name:  String::from("alice"),
+				uid:   501,
+				gid:   20,
+				home:  home.to_path_buf(),
+				shell: None,
+			};
+			let access = paths.access.expect("service policy");
+			let (_, policy) = policy_check(Some(&access), &me.name);
+			let policy = policy.expect("parsed policy");
+			let keys = paths.keys.expect("service keys");
+			let missing = user_key_check(&policy, &me, &keys, KEY, None);
+			assert_eq!(missing.status, super::super::Status::Fail, "{missing}");
+			assert!(missing.fix.is_some_and(|fix| fix.contains("service keys")));
+			std::fs::write(&keys, KEY).expect("list the device key");
+			let listed = user_key_check(&policy, &me, &keys, KEY, None);
+			assert_eq!(listed.status, super::super::Status::Ok, "{listed}");
+			std::fs::write(&access, "# no rules\n").expect("deny logins");
+			let (_, policy) = policy_check(Some(&access), &me.name);
+			let denied = user_key_check(&policy.expect("parsed policy"), &me, &keys, KEY, None);
+			assert_eq!(denied.status, super::super::Status::Fail, "{denied}");
 		}
 
 		#[test]

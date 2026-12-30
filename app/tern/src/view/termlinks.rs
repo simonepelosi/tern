@@ -640,7 +640,7 @@ pub(super) fn open_path(
 	beside: bool,
 ) {
 	match kind {
-		Kind::File => {
+		Kind::File => file::look_up(app, file, move |app, file, _| {
 			app.session.focus(pane);
 			// A plugin may handle the open without rendering the focus change.
 			app.edited();
@@ -649,9 +649,8 @@ pub(super) fn open_path(
 			} else {
 				Where::Default
 			};
-			let open = Open { file, line, col, how };
-			file::open_from(app, open, crate::plugins::Origin::Link);
-		},
+			file::open_found(app, Open { file, line, col, how }, |_, _| {});
+		}),
 		Kind::Dir => super::files::open_dir(app, &file),
 		Kind::Missing => {},
 	}

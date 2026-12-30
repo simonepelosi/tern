@@ -1,14 +1,22 @@
 //! Desktop integration (Electron's `shell`): `NSWorkspace` opens URLs and
-//! files and reveals them in Finder, `NSBeep` plays the alert sound (the
-//! Trash is [`stencil_os::trash`]).
+//! files, `open -R` reveals them in Finder, `NSBeep` plays the alert sound
+//! (the Trash is [`stencil_os::trash`]).
 
-use std::path::Path;
+use std::{
+	path::{self, Path},
+	process::Command,
+	time::{Duration, Instant},
+};
 
 use objc2::rc::Retained;
 use objc2_app_kit::{NSBeep, NSWorkspace};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSString, NSURL};
+use stencil_os::bounded::{self, Bounded};
 
 use crate::{HostError, OpenTarget};
+
+/// How long Finder may take to show a revealed item, its launch included.
+const REVEAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl OpenTarget<'_> {
 	/// Opens the target on this worker thread. Both the handler lookup and
@@ -17,6 +25,7 @@ impl OpenTarget<'_> {
 		objc2::rc::autoreleasepool(|_| match self {
 			Self::Url(url) => open_url(url),
 			Self::Path(path) => open_path(path),
+			Self::Reveal(path) => reveal_path(path),
 		})
 	}
 }
@@ -47,7 +56,8 @@ pub fn open_url(url: &str) -> Result<(), HostError> {
 /// Opens `path` with its default app.
 pub fn open_path(path: &Path) -> Result<(), HostError> {
 	let _span = tracing::debug_span!("open_path").entered();
-	let url = existing(path)?;
+	check_exists(path)?;
+	let url = file_url(path)?;
 	if NSWorkspace::sharedWorkspace().openURL(&url) {
 		Ok(())
 	} else {
@@ -59,13 +69,25 @@ pub fn open_path(path: &Path) -> Result<(), HostError> {
 	}
 }
 
-/// Opens Finder windows showing `path` selected.
+/// Shows `path` selected in a Finder window, waiting for Finder to answer.
+///
+/// Not `NSWorkspace activateFileViewerSelectingURLs:`, which has no thread to
+/// wait on: it stalls the main one, and on any other macOS 26.4 may put up an
+/// error window, which raises there. `open` keeps `AppKit` in a process of its
+/// own.
 pub fn reveal_path(path: &Path) -> Result<(), HostError> {
 	let _span = tracing::debug_span!("reveal_path").entered();
-	let url = existing(path)?;
-	NSWorkspace::sharedWorkspace()
-		.activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
-	Ok(())
+	check_exists(path)?;
+	// Absolute, so that no name reads as an option.
+	let path = path::absolute(path)
+		.map_err(|error| HostError::Failed(format!("{}: {error}", path.display())))?;
+	let mut open = Command::new("/usr/bin/open");
+	open.arg("-R").arg(&path);
+	match bounded::output(open, None, Instant::now() + REVEAL_TIMEOUT, 4 << 10) {
+		Ok(_) => Ok(()),
+		Err(Bounded::NotFound) => Err(HostError::Unsupported),
+		Err(Bounded::Failed(error)) => Err(HostError::Failed(format!("{}: {error}", path.display()))),
+	}
 }
 
 /// Plays the system alert sound.
@@ -73,12 +95,12 @@ pub fn beep() {
 	NSBeep();
 }
 
-/// The file URL of `path`, which must exist (`NSWorkspace` fails silently
-/// otherwise).
-fn existing(path: &Path) -> Result<Retained<NSURL>, HostError> {
+/// Fails with the system's reason when `path` is missing or unreachable, which
+/// `NSWorkspace` keeps to itself.
+fn check_exists(path: &Path) -> Result<(), HostError> {
 	std::fs::symlink_metadata(path)
-		.map_err(|error| HostError::Failed(format!("{}: {error}", path.display())))?;
-	file_url(path)
+		.map(drop)
+		.map_err(|error| HostError::Failed(format!("{}: {error}", path.display())))
 }
 
 /// The file URL of `path`.

@@ -468,14 +468,15 @@ impl Session {
 			return;
 		}
 		let tab = self.pane_tab(pane).map(|t| t.id);
-		let Some(p) = self.pane_mut(pane) else {
-			return;
-		};
 		// Not from the entries ([`Inbox::mark`]): a pane moved in from another
 		// window brings its mark without them.
-		if alert != Alert::Bell || p.signals.alert.is_none() {
-			p.signals.alert = Some(alert);
-		}
+		let kept = self
+			.pane(pane)
+			.and_then(|p| p.signals.alert)
+			.filter(|_| alert == Alert::Bell);
+		let Some(p) = self.set_alert(pane, kept.or(Some(alert))) else {
+			return;
+		};
 		let detail = detail.unwrap_or_else(|| p.label());
 		if let (Alert::Bell, Some(tab)) = (alert, tab) {
 			self.inbox.ring(tab);
@@ -552,15 +553,13 @@ impl Session {
 	/// alert) by the entries they have now ([`Inbox::mark`]).
 	fn remark(&mut self, changed: impl Iterator<Item = (u64, Alert)>) {
 		for (pane, alert) in changed {
-			let mark = self.inbox.mark(pane);
-			if let Some(p) = self.pane_mut(pane) {
-				// A bell never decides over another mark, which a pane moved in
-				// from another window has without an entry.
-				if alert == Alert::Bell && p.signals.alert.is_some_and(|a| a != Alert::Bell) {
-					continue;
-				}
-				p.signals.alert = mark;
+			// A bell never decides over another mark, which a pane moved in
+			// from another window has without an entry.
+			let marked = self.pane(pane).and_then(|p| p.signals.alert);
+			if alert == Alert::Bell && marked.is_some_and(|a| a != Alert::Bell) {
+				continue;
 			}
+			self.set_alert(pane, self.inbox.mark(pane));
 		}
 		self.version += 1;
 	}
@@ -568,8 +567,8 @@ impl Session {
 	/// Clears the inbox and every pane's unseen mark (Clear all).
 	pub fn clear_inbox(&mut self) {
 		self.inbox.clear();
-		for pane in &mut self.panes {
-			pane.signals.alert = None;
+		for at in 0..self.panes.len() {
+			self.set_alert_at(at, None);
 		}
 		self.version += 1;
 	}

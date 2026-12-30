@@ -430,35 +430,45 @@ struct Patch {
 
 /// The source after a set of [`Patch`]es, read by new offsets.
 struct Patched<'a> {
-	/// The old source.
-	src:     &'a str,
-	/// The patches, ascending.
-	patches: &'a [Patch],
+	/// The new source's pieces in order: old text between patches and the
+	/// patches' texts, each with its new offset.
+	pieces: Vec<(usize, &'a str)>,
 	/// The new length.
-	len:     usize,
+	len:    usize,
 }
 
 impl<'a> Patched<'a> {
-	/// The new source's pieces in order: old text between patches and the
-	/// patches' texts, each with its new offset.
-	fn pieces(&self) -> Vec<(usize, &'a str)> {
-		let mut out = Vec::with_capacity(self.patches.len() * 2 + 1);
-		let (mut old_at, mut new_at) = (0, 0);
-		for p in self.patches {
-			out.push((new_at, &self.src[old_at..p.old.start]));
-			new_at += p.old.start - old_at;
-			out.push((new_at, p.text.as_str()));
-			new_at += p.text.len();
+	/// `src` after `patches` (ascending).
+	fn new(src: &'a str, patches: &'a [Patch]) -> Self {
+		let mut pieces = Vec::with_capacity(patches.len() * 2 + 1);
+		let (mut old_at, mut len) = (0, 0);
+		for p in patches {
+			for text in [&src[old_at..p.old.start], p.text.as_str()] {
+				pieces.push((len, text));
+				len += text.len();
+			}
 			old_at = p.old.end;
 		}
-		out.push((new_at, &self.src[old_at..]));
-		out
+		let rest = &src[old_at..];
+		pieces.push((len, rest));
+		Self { pieces, len: len + rest.len() }
+	}
+
+	/// The pieces from the one holding new offset `from` on.
+	fn pieces_from(&self, from: usize) -> &[(usize, &'a str)] {
+		let first = self
+			.pieces
+			.partition_point(|(at, text)| at + text.len() <= from);
+		&self.pieces[first..]
 	}
 
 	/// `range` of the new source.
 	fn slice(&self, range: Range<usize>) -> Cow<'a, str> {
 		let mut parts: Vec<&'a str> = Vec::new();
-		for (at, text) in self.pieces() {
+		for &(at, text) in self.pieces_from(range.start) {
+			if at >= range.end {
+				break;
+			}
 			let r = clip(at..at + text.len(), &range);
 			if !r.is_empty() {
 				parts.push(&text[r.start - at..r.end - at]);
@@ -474,10 +484,7 @@ impl<'a> Patched<'a> {
 	/// Where the line holding new offset `from` ends, after its `\n`
 	/// (`None` when it has none).
 	fn line_after(&self, from: usize) -> Option<usize> {
-		for (at, text) in self.pieces() {
-			if at + text.len() <= from {
-				continue;
-			}
+		for &(at, text) in self.pieces_from(from) {
 			let skip = from.saturating_sub(at);
 			if let Some(k) = memchr::memchr(b'\n', &text.as_bytes()[skip..]) {
 				return Some(at + skip + k + 1);
@@ -516,7 +523,7 @@ fn rest_of(src: &str, front: Option<Range<usize>>) -> usize {
 fn diff(before: &Node, after: &Node, mapping: &Mapping) -> Vec<(Range<usize>, Range<usize>)> {
 	let (old, new) = (before.content(), after.content());
 	let (nb, na) = (old.child_count(), new.child_count());
-	let mut inverse: Option<Mapping> = None;
+	let mut inverse: Option<Inverse> = None;
 	let mut runs = Vec::new();
 	let (mut i, mut j, mut pos) = (0, 0, 0);
 	while i < nb && j < na {
@@ -527,11 +534,11 @@ fn diff(before: &Node, after: &Node, mapping: &Mapping) -> Vec<(Range<usize>, Ra
 			continue;
 		}
 		let (i0, j0) = (i, j);
-		let inv = inverse.get_or_insert_with(|| mapping.invert());
+		let inv = inverse.get_or_insert_with(|| Inverse::new(mapping));
 		let mut found = None;
 		let (mut jj, mut pa) = (j, pos);
 		while jj < na {
-			let pb = inv.map(pa, 1);
+			let pb = inv.map(pa);
 			if pb <= old.size() {
 				let (ii, at) = old.find_index(pb);
 				if at == pb && ii >= i0 && ii < nb && old.child(ii).ptr_eq(new.child(jj)) {
@@ -554,6 +561,41 @@ fn diff(before: &Node, after: &Node, mapping: &Mapping) -> Vec<(Range<usize>, Ra
 		runs.push((i..nb, j..na));
 	}
 	runs
+}
+
+/// A transaction's mapping backwards, looked up by binary search when one
+/// map holds it all: a replace-all's holds every match.
+struct Inverse {
+	/// The inverse mapping.
+	mapping: Mapping,
+	/// The new ranges of a lone map, ascending, each with how far the
+	/// positions after it move.
+	ranges:  Vec<(Range<usize>, isize)>,
+}
+
+impl Inverse {
+	/// The inverse of `mapping`.
+	fn new(mapping: &Mapping) -> Self {
+		let mapping = mapping.invert();
+		let mut ranges = Vec::new();
+		if let [map] = mapping.maps() {
+			map.for_each(|start, end, _, to| ranges.push((start..end, to as isize - end as isize)));
+		}
+		Self { mapping, ranges }
+	}
+
+	/// The old position of `pos` (after what was deleted there).
+	fn map(&self, pos: usize) -> usize {
+		if self.ranges.is_empty() {
+			return self.mapping.map(pos, 1);
+		}
+		let i = self.ranges.partition_point(|(r, _)| r.end < pos);
+		if self.ranges.get(i).is_some_and(|(r, _)| r.start <= pos) {
+			return self.mapping.map(pos, 1);
+		}
+		let moved = i.checked_sub(1).map_or(0, |i| self.ranges[i].1);
+		pos.strict_add_signed(moved)
+	}
 }
 
 /// A document's top-level spans, conventions and link reference
@@ -746,6 +788,7 @@ impl Source {
 					continue;
 				}
 				let (text, spans, list) = self.write_nodes(after, a.clone());
+				let (text, spans) = self.keep_between(before, after, src, &b, &a, text, spans);
 				// The untouched list after the run joins a list it ends with:
 				// re-write it with the other marker.
 				let mut k = a.end;
@@ -811,6 +854,70 @@ impl Source {
 		};
 		self.count(text.len());
 		(text, spans, list)
+	}
+
+	/// Puts the separators old blocks `b` of `before` had between them back
+	/// into `run`, the text (spans `spans`) of as many new blocks `a` of
+	/// `after`, where they still separate them.
+	#[expect(clippy::too_many_arguments, reason = "one run's whole description")]
+	fn keep_between(
+		&self,
+		before: &Node,
+		after: &Node,
+		src: &str,
+		b: &Range<usize>,
+		a: &Range<usize>,
+		run: String,
+		spans: Vec<Range<usize>>,
+	) -> (String, Vec<Range<usize>>) {
+		if a.len() != b.len() || a.len() < 2 {
+			return (run, spans);
+		}
+		let ends_line = |t: &str| t.ends_with(['\n', '\r']);
+		let (old, new) = (before.content(), after.content());
+		let mut text = String::with_capacity(run.len());
+		let mut kept = Vec::with_capacity(spans.len());
+		let mut at = 0;
+		for (k, span) in spans.iter().enumerate() {
+			let written = &run[at..span.start];
+			let sep = k.checked_sub(1).and_then(|p| {
+				let end = self.index.end(b.start + p);
+				if ends_line(&run[..at]) != ends_line(&src[..end]) {
+					return None;
+				}
+				// The spaces around it were the old blocks', as in `patch`.
+				let sep = src[end..self.index.start(b.start + k)].trim_matches([' ', '\t']);
+				let (l0, r0) = (old.child(b.start + p), old.child(b.start + k));
+				let (l, r) = (Some(new.child(a.start + p)), Some(new.child(a.start + k)));
+				let r_line = &run[span.start..line_end(&run, span.start)];
+				let sep = self.keep(sep, (side(Some(l0)), side(Some(r0))), l, r, r_line)?;
+				Some(self.pad(sep, l, r))
+			});
+			text.push_str(sep.as_deref().unwrap_or(written));
+			let start = text.len();
+			text.push_str(&run[span.clone()]);
+			kept.push(start..text.len());
+			at = span.end;
+		}
+		text.push_str(&run[at..]);
+		(text, kept)
+	}
+
+	/// Separator `sep` between `l` and `r`: one holding definitions keeps a
+	/// blank line next to an empty paragraph (the empty line between blank
+	/// lines it is).
+	fn pad(&self, sep: Cow<'_, str>, l: Option<&Node>, r: Option<&Node>) -> String {
+		let eol = self.style.eol;
+		let mut out = sep.into_owned();
+		if !blank(&out) {
+			if side(r) == Side::Empty && !(out.ends_with("\n\n") || out.ends_with("\n\r\n")) {
+				out.push_str(eol);
+			}
+			if side(l) == Side::Empty && !after_first_eol(&out).starts_with(['\n', '\r']) {
+				out.insert_str(0, eol);
+			}
+		}
+		out
 	}
 
 	/// The patch re-writing old blocks `b` of `before` as new blocks `a` of
@@ -916,24 +1023,12 @@ impl Source {
 			Cow::Borrowed(s) if last.is_some() => Cow::Borrowed(s.trim_start_matches([' ', '\t'])),
 			other => other,
 		};
-		// A kept separator holding definitions keeps a blank line next to an
-		// empty paragraph (the empty line between blank lines it is).
-		let eol = self.style.eol;
-		let pad = |sep: Cow<'_, str>, l: Option<&Node>, r: Option<&Node>| -> String {
-			let mut out = sep.into_owned();
-			if !blank(&out) {
-				if side(r) == Side::Empty && !(out.ends_with("\n\n") || out.ends_with("\n\r\n")) {
-					out.push_str(eol);
-				}
-				if side(l) == Side::Empty && !after_first_eol(&out).starts_with(['\n', '\r']) {
-					out.insert_str(0, eol);
-				}
-			}
-			out
-		};
 		let (left, right) = match (blank(&left), blank(&right)) {
 			(true, true) => (left, right),
-			_ => (Cow::Owned(pad(left, nl, first.or(nr))), Cow::Owned(pad(right, last.or(nl), nr))),
+			_ => (
+				Cow::Owned(self.pad(left, nl, first.or(nr))),
+				Cow::Owned(self.pad(right, last.or(nl), nr)),
+			),
 		};
 		// The untouched block after keeps the indentation it had outside its
 		// span (an ATX heading's), whichever separator comes before it now.
@@ -1056,16 +1151,13 @@ impl Source {
 			self.replace_entries(p.blocks.clone(), entries, &p.text[end..]);
 		}
 		// Sync points, front to back.
-		let len = patches
-			.iter()
-			.fold(src.len(), |n, p| n + p.text.len() - p.old.len());
+		let text = Patched::new(src, patches);
 		debug_assert_eq!(after.child_count(), self.index.len());
-		debug_assert_eq!(len, self.index.total());
-		let text = Patched { src, patches, len };
+		debug_assert_eq!(text.len, self.index.total());
 		// The conventions follow the text (an empty paragraph written last
 		// ends a text that had no final line ending with one).
 		self.style.final_eol = text
-			.pieces()
+			.pieces
 			.iter()
 			.rev()
 			.find_map(|(_, t)| t.as_bytes().last())

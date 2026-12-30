@@ -1444,11 +1444,12 @@ pub(crate) fn revert_key(ui: &mut stencil_ui::Document, root: NodeId, key: (usiz
 	}
 }
 
-/// The hunk hover bar's Stage: the host applies hunk `key`'s patch to the
-/// index ([`CodeAction::Stage`]).
+/// The hunk hover bar's and the peek's Stage: the host applies hunk `key`'s
+/// patch to the index ([`CodeAction::Stage`]).
 pub(crate) fn stage_key(ui: &mut stencil_ui::Document, root: NodeId, key: (usize, usize)) {
 	host::run(ui, root, |ui, view, doc, out| {
 		view.close_hover(ui);
+		view.close_peek(ui);
 		if let Some(hunk) = view
 			.hunk_by_key(key)
 			.and_then(|i| view.stage_change(doc, i))
@@ -1640,6 +1641,27 @@ fn handle_inline_ai_key(ui: &mut stencil_ui::Document, root: NodeId, press: &Key
 	}
 }
 
+/// On PC keyboards, the editor's Copy shortcut takes precedence over Vim's
+/// Insert-mode cancel only while there is text selected.
+fn copy_before_vim(ui: &mut stencil_ui::Document, root: NodeId, press: &KeyPress) -> bool {
+	if Keymap::HOST != Keymap::Pc
+		|| press.mods != (Modifiers { primary: true, ..Modifiers::default() })
+		|| !matches!(press.latin_key(), Key::Char('c' | 'C'))
+	{
+		return false;
+	}
+	let mut copied = false;
+	host::lend(ui, root, |ui, view, doc| {
+		if view.vim.enabled && view.vim.state.mode() == crate::VimMode::Insert {
+			view.catch_up(doc);
+			if view.sels.iter().any(|s| !s.is_empty()) {
+				copied = view.copy(ui, doc);
+			}
+		}
+	});
+	copied
+}
+
 /// Keys the text system has no command for: the editor chords of
 /// [`crate::keys`].
 fn keydown(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
@@ -1730,6 +1752,11 @@ fn keydown(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 			},
 			_ => {},
 		}
+	}
+	if copy_before_vim(ui, root, &press) {
+		ev.prevent();
+		ev.stop();
+		return;
 	}
 	// Vim modal editing intercepts keys before default editor chords.
 	if crate::vim::handle_keydown(ui, root, &press) {
@@ -2303,7 +2330,8 @@ fn pointermove(ui: &mut stencil_ui::Document, root: NodeId, ev: &Event) {
 				};
 				view.hover_blame(ui, doc, blame_line);
 			}
-			if view.layout == Layout::Block && !view.git.changes.hunks().is_empty() {
+			if view.layout == Layout::Block && view.git.inline && !view.git.changes.hunks().is_empty()
+			{
 				let hunk = view.row_at(ui, ev.y).and_then(|row| view.hunk_on_row(row));
 				view.hover_hunk(ui, doc, hunk);
 			}

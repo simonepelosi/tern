@@ -624,6 +624,11 @@ body > .pop.closing {
 			opacity 0.15s var(--ease);
 		opacity: 0.6;
 	}
+	> .ico {
+		width: 13px;
+		height: 13px;
+		flex: none;
+	}
 	/* a long name ends in an ellipsis so the count and action keep their place */
 	.lbl {
 		min-width: 0;

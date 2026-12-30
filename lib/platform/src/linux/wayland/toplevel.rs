@@ -1390,7 +1390,10 @@ impl Toplevel {
 
 	/// Shows `cursor` over the window under the pointer.
 	pub fn apply_cursor(&self, win: &Win, cursor: Cursor) {
-		self.wl.cursors.apply(&self.wl, win.scale(), cursor);
+		self
+			.wl
+			.cursors
+			.apply(&self.wl, &win.shared.waker, win.scale(), cursor);
 	}
 
 	/// Tells the input method whether a field that takes it is focused

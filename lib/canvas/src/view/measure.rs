@@ -7,7 +7,7 @@ use stencil_text::FontSystem;
 
 use crate::{
 	editor::Measure,
-	model::{Look, TextStyle},
+	model::{Look, Styled},
 	text,
 };
 
@@ -15,8 +15,8 @@ use crate::{
 pub struct Measurer<'a>(pub &'a mut FontSystem);
 
 impl Measure for Measurer<'_> {
-	fn measure(&mut self, text: &str, style: &TextStyle, look: Look, width: Option<f64>) -> DVec2 {
-		let layout = text::layout(self.0, text, style, look, width);
+	fn measure(&mut self, text: Styled<'_>, look: Look, width: Option<f64>) -> DVec2 {
+		let layout = text::layout(self.0, text, look, width);
 		DVec2::new(layout.width, layout.height)
 	}
 }
@@ -24,16 +24,17 @@ impl Measure for Measurer<'_> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::model::TextStyle;
 
 	#[test]
 	fn measures_what_the_renderer_lays_out() {
 		let mut fonts = FontSystem::new();
 		let style = TextStyle::default();
-		let text = "Two words and a few more that wrap";
-		let wrapped = Measurer(&mut fonts).measure(text, &style, Look::Clean, Some(80.0));
-		let layout = text::layout(&mut fonts, text, &style, Look::Clean, Some(80.0));
+		let text = Styled::plain("Two words and a few more that wrap", &style);
+		let wrapped = Measurer(&mut fonts).measure(text, Look::Clean, Some(80.0));
+		let layout = text::layout(&mut fonts, text, Look::Clean, Some(80.0));
 		assert_eq!(wrapped, DVec2::new(layout.width, layout.height));
-		let line = Measurer(&mut fonts).measure(text, &style, Look::Clean, None);
+		let line = Measurer(&mut fonts).measure(text, Look::Clean, None);
 		assert!(wrapped.y > line.y, "a narrow width wraps onto more lines");
 		assert!(wrapped.x <= 80.0 + 1e-6 || layout.lines.len() > 1);
 	}

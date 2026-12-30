@@ -20,12 +20,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+#[cfg(desktop)]
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stencil_kit::ToastLevel;
 #[cfg(desktop)]
 use stencil_term::{Inbox, Terminal};
 use stencil_term::{Screen, SurfaceId, SurfaceMode};
+#[cfg(desktop)]
+use stencil_thread::{Qos, blocking};
 use tern_plugins::{
 	catalog::{Catalog, Status},
 	effect::Effect,
@@ -39,12 +43,12 @@ use tern_plugins::{
 use web_time::Instant;
 
 use super::{
-	Axis, Session, Toast,
+	Axis, LaunchRole, Session, Toast,
 	file::Where,
 	hosts::{self, HostId},
 };
 #[cfg(desktop)]
-use super::{hosts::LOCAL, profile};
+use super::{TabLimits, hosts::LOCAL, profile};
 
 pub(super) struct Replica {
 	bundle:    String,
@@ -107,6 +111,27 @@ pub(super) struct Local {
 	inboxes: HashMap<u64, Inbox>,
 	/// What each plugin block last saved, by pane (a restart resumes it).
 	states:  HashMap<u64, String>,
+}
+
+/// A local host runtime being loaded without holding up the window.
+#[cfg(desktop)]
+pub(super) struct LocalLoad {
+	/// The new runtime, once its host workers have loaded.
+	ready:             flume::Receiver<Local>,
+	/// Starts waiting for the runtime, in request order and coalesced by pane.
+	pub(super) starts: IndexMap<u64, LocalStart>,
+	/// Released after `ready`: results abandoned by the window drop on the
+	/// loader.
+	_claim:            flume::Sender<()>,
+}
+
+/// A pane start deferred until its local plugin filters and lenses are ready.
+#[cfg(desktop)]
+pub(super) struct LocalStart {
+	/// The sandbox to start under.
+	pub(super) limits:  Option<TabLimits>,
+	/// Whether this starts over a previous program.
+	pub(super) replace: bool,
 }
 
 impl Session {
@@ -191,7 +216,7 @@ impl Session {
 		let focus = self.focus_id();
 		let how = if plugin.fullscreen { Where::Tab } else { how };
 		// A plugin block runs no program to confine.
-		let id = self.add_pane_on(host, cwd, None, Some(plugin), None);
+		let id = self.add_pane_on(host, cwd, None, LaunchRole::Auto, Some(plugin), None);
 		match how {
 			Where::Tab => self.open_beside(None, id),
 			Where::Pip => {
@@ -744,11 +769,15 @@ impl Session {
 		}
 		#[cfg(desktop)]
 		{
-			let paths = crate::plugins::paths();
-			let switches = crate::plugins::switches_for(self);
-			if let Some(local) = &mut self.plugin.local
-				&& paths == local.paths
+			let paths = self.local_plugin_paths();
+			if self
+				.plugin
+				.local
+				.as_ref()
+				.is_some_and(|local| local.paths == paths)
 			{
+				let switches = crate::plugins::switches_for(self);
+				let local = self.plugin.local.as_mut().expect("checked above");
 				if local.runtime.reload(switches) {
 					let catalog = local.runtime.catalog().clone();
 					self.hear_local_catalog(catalog);
@@ -765,8 +794,9 @@ impl Session {
 			self.plugin.local = None;
 			if !self.attached() {
 				self.set_host_widgets(LOCAL, Vec::new());
-				self.start_local_plugins();
-				if self.plugin.local.is_none() {
+				if let Some(paths) = paths {
+					self.load_local_plugins(paths);
+				} else {
 					self.hear_local_catalog(Catalog::default());
 				}
 			}
@@ -786,40 +816,135 @@ impl Session {
 		}
 	}
 
-	/// Starts this machine's plugins here: a window's own (a headless
-	/// session's only with fixtures in place, so goldens never see the
-	/// user's), once the wake exists.
+	/// A headless session only loads plugins from explicit fixtures.
 	#[cfg(desktop)]
-	fn start_local_plugins(&mut self) {
+	fn local_plugin_paths(&self) -> Option<Paths> {
 		if self.ephemeral && !crate::plugins::overridden() {
+			return None;
+		}
+		crate::plugins::paths()
+	}
+
+	/// Starts the local host halves on first use and queues panes behind them.
+	#[cfg(desktop)]
+	pub(super) fn starting_local_plugins(&mut self) -> Option<&mut LocalLoad> {
+		if self.plugin.loading.is_none()
+			&& let Some(paths) = self.local_plugin_paths()
+		{
+			self.load_local_plugins(paths);
+		}
+		self.plugin.loading.as_mut()
+	}
+
+	/// Reads settings and starts host workers away from the session's thread.
+	#[cfg(desktop)]
+	fn load_local_plugins(&mut self, paths: Paths) {
+		let wake = self.wakes.wake.clone();
+		let locale = self.plugin.locale.clone();
+		let clock = self.plugin.clock.clone();
+		let switches = self
+			.ephemeral
+			.then(|| crate::plugins::switches(&self.settings));
+		let (report, ready) = flume::bounded(1);
+		let (claim, claimed) = flume::bounded(0);
+		let abandoned = ready.clone();
+		let load = blocking::run_long("load local plugins", Qos::User, move || {
+			let switches = switches
+				.unwrap_or_else(|| crate::plugins::switches(&crate::settings::Settings::load()));
+			let runtime = stencil_i18n::with_locale(locale, || {
+				Runtime::load(paths.clone(), switches, wake.clone(), clock)
+			});
+			let _ = report.send(Local {
+				runtime,
+				paths: Some(paths),
+				inboxes: HashMap::new(),
+				states: HashMap::new(),
+			});
+			wake.wake();
+			// Until the session claims or abandons the result, keep its
+			// receiver alive here: dropping a runtime can join workers.
+			let _ = claimed.recv();
+			drop(abandoned);
+		});
+		if let Err(error) = load {
+			tracing::warn!(%error, "cannot start local plugin loader");
 			return;
 		}
-		let Some(paths) = crate::plugins::paths() else {
-			return;
+		let starts = self
+			.plugin
+			.loading
+			.take()
+			.map_or_else(IndexMap::new, |load| load.starts);
+		self.plugin.loading = Some(LocalLoad { ready, starts, _claim: claim });
+	}
+
+	/// Whether this machine's host halves are still loading here: until then
+	/// a window half's `cx.hosts:send` finds no one to answer it.
+	#[cfg(native)]
+	pub const fn loading_local_plugins(&self) -> bool {
+		cfg_select! {
+			desktop => self.plugin.loading.is_some(),
+			_ => false,
+		}
+	}
+
+	/// Leaves the local host halves loading until the returned guard drops.
+	#[cfg(all(test, desktop))]
+	pub(crate) fn hold_local_plugins(&mut self) -> impl Sized + use<> {
+		let (report, ready) = flume::bounded(1);
+		let (claim, _) = flume::bounded(0);
+		self.plugin.loading = Some(LocalLoad { ready, starts: IndexMap::new(), _claim: claim });
+		report
+	}
+
+	/// Installs a loaded runtime before starting the panes that need it.
+	#[cfg(desktop)]
+	fn poll_local_plugins(&mut self) -> bool {
+		let Some(load) = &self.plugin.loading else {
+			return false;
 		};
-		let wake = self.wakes.wake.clone();
-		let switches = crate::plugins::switches_for(self);
-		let runtime = stencil_i18n::with_locale(self.plugin.locale.clone(), || {
-			Runtime::load(paths.clone(), switches, wake, self.plugin.clock.clone())
-		});
-		let catalog = runtime.catalog().clone();
-		runtime.bind_lenses(&self.plugin.lenses);
-		self.plugin.local = Some(Local {
-			runtime,
-			paths: Some(paths),
-			inboxes: HashMap::new(),
-			states: HashMap::new(),
-		});
+		let local = match load.ready.try_recv() {
+			Ok(local) => local,
+			Err(flume::TryRecvError::Empty) => return false,
+			Err(flume::TryRecvError::Disconnected) => {
+				tracing::warn!("local plugin loader stopped before reporting");
+				self.native_plugin_runtime()
+			},
+		};
+		let mut load = self.plugin.loading.take().expect("polled above");
+		let starts = std::mem::take(&mut load.starts);
+		drop(load);
+		self.install_local_plugins(local);
+		for (id, start) in starts {
+			if self
+				.pane(id)
+				.is_some_and(|pane| pane.body.is_program() && pane.term.is_none())
+				&& !self.screen_due(id)
+				&& !self.redialling(id)
+			{
+				self.start_in(id, start.limits, start.replace);
+			}
+		}
+		true
+	}
+
+	/// Connects the runtime to this session's lens routes and catalog.
+	#[cfg(desktop)]
+	fn install_local_plugins(&mut self, local: Local) {
+		local.runtime.set_locale(self.plugin.locale.clone());
+		local.runtime.bind_lenses(&self.plugin.lenses);
+		let catalog = local.runtime.catalog().clone();
+		self.plugin.local = Some(local);
 		self.hear_local_catalog(catalog);
 	}
 
-	/// This machine's plugins here, started on first use.
+	/// Built-in blocks on a host without a plugin runtime.
 	#[cfg(desktop)]
-	fn local_plugins(&mut self) -> Option<&mut Local> {
-		if self.plugin.local.is_none() {
-			self.start_local_plugins();
-		}
-		self.plugin.local.as_mut()
+	fn native_plugin_runtime(&self) -> Local {
+		let runtime = stencil_i18n::with_locale(self.plugin.locale.clone(), || {
+			Runtime::native(self.wakes.wake.clone(), self.plugin.clock.clone())
+		});
+		Local { runtime, paths: None, inboxes: HashMap::new(), states: HashMap::new() }
 	}
 
 	/// The lenses of pane `id` running here: its plugins' claims run on
@@ -844,19 +969,18 @@ impl Session {
 		expect(
 			clippy::missing_const_for_fn,
 			clippy::unused_self,
-			clippy::needless_pass_by_ref_mut,
 			reason = "no plugins run in this process here"
 		)
 	)]
 	pub(super) fn filter_spawn_here(
-		&mut self,
+		&self,
 		program: &mut String,
 		args: &mut Vec<String>,
 		cwd: &mut PathBuf,
 		env: &mut Vec<(String, String)>,
 	) {
 		#[cfg(hosts)]
-		if let Some(local) = self.local_plugins() {
+		if let Some(local) = &self.plugin.local {
 			let mut spec = SpawnSpec {
 				program: std::mem::take(program),
 				args:    std::mem::take(args),
@@ -883,19 +1007,10 @@ impl Session {
 			(self.looks.theme, self.looks.scrollback, self.looks.surfaces);
 		let builtin = self.lenses.clone();
 		let panes = self.pane_infos_here(Some(id));
-		if plugin.kind == tern_plugins::catalog::CANVAS
-			&& self.local_plugins().is_none()
-			&& self.wakes.ready
-		{
-			let runtime = stencil_i18n::with_locale(self.plugin.locale.clone(), || {
-				Runtime::native(self.wakes.wake.clone(), self.plugin.clock.clone())
-			});
-			let catalog = runtime.catalog().clone();
-			self.plugin.local =
-				Some(Local { runtime, paths: None, inboxes: HashMap::new(), states: HashMap::new() });
-			self.hear_local_catalog(catalog);
+		if plugin.kind == tern_plugins::catalog::CANVAS && self.plugin.local.is_none() {
+			self.install_local_plugins(self.native_plugin_runtime());
 		}
-		let started = match self.local_plugins() {
+		let started = match &mut self.plugin.local {
 			None => Err(stencil_i18n::tr!(
 				"cli.session_plugin.no_block_type_on_this_host",
 				value_1 = stencil_i18n::Arg::display(&plugin.kind),
@@ -1047,11 +1162,12 @@ impl Session {
 	/// background.
 	#[cfg(desktop)]
 	fn plugin_output_pending(&self) -> bool {
-		self
-			.plugin
-			.local
-			.as_ref()
-			.is_some_and(|l| l.runtime.has_outs())
+		self.plugin.loading.is_some()
+			|| self
+				.plugin
+				.local
+				.as_ref()
+				.is_some_and(|l| l.runtime.has_outs())
 			|| self
 				.panes
 				.iter()
@@ -1073,6 +1189,7 @@ impl Session {
 	pub(super) fn poll_plugins(&mut self) -> bool {
 		#[cfg(hosts)]
 		{
+			let started = self.poll_local_plugins();
 			let stale = self
 				.plugin
 				.local
@@ -1080,7 +1197,7 @@ impl Session {
 				.is_some_and(|l| l.runtime.stale());
 			let switches = stale.then(|| crate::plugins::switches_for(self));
 			let Some(local) = &mut self.plugin.local else {
-				return false;
+				return started;
 			};
 			let reloaded = switches
 				.is_some_and(|switches| local.runtime.reload(switches))
@@ -1090,7 +1207,7 @@ impl Session {
 			local.inboxes.retain(|id, _| here(id));
 			local.states.retain(|id, _| here(id));
 			let outs = local.runtime.drain();
-			let mut changed = reloaded.is_some();
+			let mut changed = started || reloaded.is_some();
 			if let Some(catalog) = reloaded {
 				tracing::info!("plugins changed on disk; reloaded");
 				self.hear_local_catalog(catalog);
@@ -1239,6 +1356,123 @@ mod tests {
 
 	use super::{Session, VIEW_WAIT};
 	use crate::{profile, settings::Settings};
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn restarting_a_local_pane_does_not_wait_for_plugin_startup() {
+		use std::{
+			ffi::CString,
+			fs::{self, OpenOptions},
+			io::Write as _,
+			os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
+			time::Duration,
+		};
+
+		use stencil_thread::{Builder, Qos, Wake};
+
+		let root = tempfile::tempdir().unwrap();
+		let plugins = root.path().join("plugins");
+		let package = plugins.join("slow");
+		fs::create_dir_all(&package).unwrap();
+		fs::write(
+			package.join("plugin.toml"),
+			"schema = 1\nid = \"slow\"\nname = \"Slow\"\nversion = \"1\"\nhost = \
+			 \"host.luau\"\nstyles = [\"gate.css\"]\n",
+		)
+		.unwrap();
+		let entry = package.join("host.luau");
+		fs::write(&entry, "").unwrap();
+		let gate = package.join("gate.css");
+		let stalled_entry = package.join("host.fifo");
+		for path in [&gate, &stalled_entry] {
+			let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+			// SAFETY: `fifo` is a live NUL-terminated path in the temporary
+			// package.
+			assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+		}
+
+		let (returned, turn) = flume::bounded(1);
+		let release = Builder::new("plugin test gate", Qos::User)
+			.spawn(move || {
+				let open = |path: &std::path::Path| {
+					let until = Instant::now() + Duration::from_secs(8);
+					loop {
+						match OpenOptions::new()
+							.write(true)
+							.custom_flags(libc::O_NONBLOCK)
+							.open(path)
+						{
+							Ok(file) => break file,
+							Err(err)
+								if err.raw_os_error() == Some(libc::ENXIO) && Instant::now() < until =>
+							{
+								std::thread::sleep(Duration::from_millis(5));
+							},
+							Err(err) => panic!("opening plugin test gate: {err}"),
+						}
+					}
+				};
+				// The package has validated its regular host file by the time
+				// it opens the stylesheet. Use a separate pipe for the worker
+				// so its writer cannot connect to the stylesheet reader.
+				let style = open(&gate);
+				fs::rename(stalled_entry, &entry).unwrap();
+				drop(style);
+				let mut host = open(&entry);
+				let responsive = turn.recv_timeout(Duration::from_secs(2)).is_ok();
+				host
+					.write_all(
+						br#"
+					local started = false
+					tern.on("spawn", function()
+						started = true
+					end)
+					tern.on("message", function()
+						return started
+					end)
+				"#,
+					)
+					.unwrap();
+				responsive
+			})
+			.unwrap();
+		crate::plugins::use_paths_here(super::Paths { plugins, data: root.path().join("data") });
+		let settings = Settings { shell: "/bin/sh".into(), ..Settings::default() };
+		let mut session = Session::new(settings, root.path().to_owned(), true);
+		let id = session.focus_id().unwrap();
+		session.pane_mut(id).unwrap().agent.command = Some("exit 0".into());
+		let (wake, ready) = flume::bounded(1);
+		session.wakes.wake = Wake::Channel(wake);
+		session.wakes.ready = true;
+		session.restart(id);
+		session.poll();
+		let waiting = session.pane(id).unwrap().term.is_none();
+		let _ = returned.send(());
+		assert!(release.join().unwrap(), "the pane restart waited for the host plugin");
+		assert!(waiting, "the pane started before its host plugin");
+		let until = Instant::now() + Duration::from_secs(5);
+		let mut asked = false;
+		loop {
+			session.poll();
+			if let Some((_, _, answer)) = session.plugin.message_answers.pop() {
+				assert_eq!(answer.as_deref(), Ok("true"), "the host plugin missed the spawn");
+				break;
+			}
+			// The message follows the spawn on the same worker's queue,
+			// even if the worker took too long to return a filtered command.
+			if !asked {
+				asked = session
+					.plugin_message(super::LOCAL, "slow", 1, "null".into())
+					.is_ok();
+			}
+			let remaining = until.saturating_duration_since(Instant::now());
+			assert!(
+				ready.recv_timeout(remaining).is_ok(),
+				"timed out listening to the host plugin (asked: {asked}, pane error: {:?})",
+				session.pane(id).and_then(|pane| pane.error.as_deref())
+			);
+		}
+	}
 
 	/// A far end that takes nothing.
 	struct Quiet;

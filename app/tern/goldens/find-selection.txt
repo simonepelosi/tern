@@ -1,0 +1,11 @@
+# Find in selection, opened by the tab bar's Find button (pressed): the first
+# match is selected in place of the lines selected before, which stay tinted as
+# what it searches.
+size 1280 800
+ready
+file open sample.rs tab
+file select 0 420
+click "#tabbar .tb-find"
+type "the"
+click ".ed-find .within"
+shot find-selection

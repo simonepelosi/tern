@@ -15,8 +15,9 @@
 //! A field's [`FieldBehavior`] ([`Document::set_field_behavior`]) shapes its
 //! editing where an app needs more than plain text: where the caret lands,
 //! how far an edit reaches, what typing replaces, state an undo step
-//! restores, and ranges painted in a custom highlight (the field's
-//! `::highlight(name)` rules). Fields without one edit plain text.
+//! restores, ranges painted in a custom highlight (the field's
+//! `::highlight(name)` rules), and ranges set in bold. Fields without one
+//! edit plain text.
 //!
 //! The `dir` attribute (`rtl`, `ltr`, `auto`) sets the base direction. A
 //! bidirectional value (right-to-left base or right-to-left text) lays out
@@ -67,6 +68,12 @@ pub trait FieldBehavior: Any + Send + Sync {
 
 	/// Ranges of the value painted in custom highlights, in value order.
 	fn highlights(&self) -> &[TextHighlight] {
+		&[]
+	}
+
+	/// Bytes of the value set in bold, in value order, apart and on char
+	/// boundaries. Text being composed takes the weight before it.
+	fn bold(&self) -> &[Range<usize>] {
 		&[]
 	}
 
@@ -1390,7 +1397,30 @@ impl Document {
 	pub fn set_field_behavior(&mut self, node: NodeId, behavior: Option<Box<dyn FieldBehavior>>) {
 		let input = self.node_mut(node).input.field_mut();
 		input.behavior = behavior;
-		self.mark_paint(node);
+		self.mark_layout(node);
+	}
+
+	/// Changes text field `node`'s behavior when it is a `B`, as an edit of
+	/// the field that leaves its text as it is (making words bold): one undo
+	/// step ([`FieldBehavior::save`]), and an `Input` event fires. Like
+	/// typing, it leaves a `readonly` field alone. Whether it changed it.
+	pub fn edit_field_behavior<B: FieldBehavior>(
+		&mut self,
+		node: NodeId,
+		change: impl FnOnce(&mut B),
+	) -> bool {
+		if !writable(self, node) || self.field_behavior::<B>(node).is_none() {
+			return false;
+		}
+		let limit = self.host.tuning.undo_limit;
+		record(self.node_mut(node).input.field_mut(), Group::None, limit);
+		if let Some(behavior) = self.field_behavior_mut(node) {
+			change(behavior);
+		}
+		self.mark_layout(node);
+		queue(self, EventKind::Input, node);
+		request_reveal(self, node);
+		true
 	}
 
 	/// Text field `node`'s behavior when it is a `B`

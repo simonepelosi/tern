@@ -23,7 +23,9 @@
 //! ([`Session::move_tab_to_space`]). It leaves its own group only
 //! [`CROSSING`] px past the group's end, so a drag that overshoots still
 //! drops at the first or last place; from there each group it enters takes
-//! it, and between groups the last one keeps it ([`other_group`]).
+//! it, and between groups the last one keeps it ([`other_group`]). In a
+//! sorted list ([`vtabs::ordered`]) that and tearing off are all a drag does:
+//! its own session's tabs stay put.
 //!
 //! Released more than [`EDGE`] px outside the window across the edge away
 //! from its list (above or below a tab bar, left or right of a vertical
@@ -68,7 +70,10 @@ use super::{
 	reactive::{self, Change, Phase, Reaction},
 	tabbar, vtabs, windows,
 };
-use crate::{session::hosts::host_of, settings::Layout};
+use crate::{
+	session::hosts::host_of,
+	settings::{Layout, TabGrouping},
+};
 
 /// Pointer travel (px) before a press on a tab becomes a drag.
 const THRESHOLD: f32 = 4.0;
@@ -273,10 +278,15 @@ pub fn attach(ui: &mut Document, host: NodeId, list: List) {
 
 /// A press on tab `tab` in `list`: a primary one (not ⌃ on a Mac, not a
 /// finger or a pen that touches as one) arms a drag.
+/// None in a vertical list that isn't grouped by session: there is no place
+/// to drop it at.
 pub fn arm(app: &mut Tern, list: List, tab: u64, ev: &Event) {
 	let Some(space) = app.session.tab_by_id(tab).map(|t| t.space) else {
 		return;
 	};
+	if list == List::Vertical && app.session.settings.tab_grouping != TabGrouping::Session {
+		return;
+	}
 	start(app, list, What::Tab, tab, space, ev);
 }
 
@@ -647,7 +657,12 @@ fn place(app: &mut Tern) {
 		});
 	let offset =
 		travel.clamp(low - held.start - OVERDRAG, high - (held.start + held.size) + OVERDRAG);
-	p.to = drop_slot(&p.slots, from, offset);
+	// A sorted list places its tabs itself: the held one only leaves its group.
+	p.to = if p.list == List::Vertical && p.what == What::Tab && !vtabs::ordered(app) {
+		from
+	} else {
+		drop_slot(&p.slots, from, offset)
+	};
 	p.over = other_group(app, &p);
 	let target = p
 		.over
@@ -934,6 +949,7 @@ fn release(app: &mut Tern, p: &Press) {
 	app.ui.remove_class(host, "tearing");
 	unaim(&mut app.ui, p);
 	rest(&mut app.ui, &p.slots);
+	super::defer(&mut app.ui, vtabs::let_go);
 }
 
 /// [`release`]s `p`'s drag, the held tab springing back into its own place
@@ -1236,6 +1252,42 @@ mod tests {
 		assert_eq!(ids(&app), [first]);
 		let moved = s.space_tabs(other).last().map(|&i| s.tabs[i].id);
 		assert_eq!(moved, Some(second));
+	}
+
+	/// Sorted, a list keeps its tabs' places: a tab held over its own
+	/// session's others moves none of them, but another session still takes
+	/// it.
+	#[test]
+	fn a_sorted_side_tab_only_leaves_for_another_session() {
+		use crate::settings::TabSorting;
+
+		let (mut app, [first, second], [_, other, _]) = grouped();
+		vtabs::sort_by(&mut app, TabSorting::Name);
+		let center = |app: &mut Tern, tab: u64| {
+			let row = vtabs::row(app, tab).expect("listed");
+			app.ui.rect(row).raw().center()
+		};
+		let (from, to) = (center(&mut app, second), center(&mut app, first));
+		let (pointer, mods, button) = (Pointer::MOUSE, Modifiers::default(), PointerButton::Primary);
+		let down = InputEvent::PointerDown { x: from.x, y: from.y, button, clicks: 1, pointer, mods };
+		send(&mut app, down);
+		send(&mut app, InputEvent::PointerMove { x: to.x, y: to.y, pointer, mods });
+		assert!(lifted(&app));
+		let press = app.tab_drag.press.as_ref().expect("a drag");
+		let passed = press.slots.iter().filter(|s| s.id != second);
+		assert!(passed.map(|s| s.shift).all(|shift| shift == 0.0));
+		let_go(&mut app, (to.x, to.y));
+		assert_eq!(ids(&app), [first, second]);
+
+		let (head, at) = drag_onto(&mut app, second, other);
+		assert!(app.ui.has_class(head, "drop"));
+		let_go(&mut app, (at.x, at.y));
+		assert_eq!(ids(&app), [first]);
+		assert!(
+			app.session
+				.tab_by_id(second)
+				.is_some_and(|tab| tab.space == other)
+		);
 	}
 
 	#[cfg(native)]

@@ -60,6 +60,7 @@ mod effect;
 mod events;
 mod inspect;
 mod keyframes;
+mod pending;
 pub(crate) mod scroll_timeline;
 pub(crate) mod slots;
 #[cfg(test)]
@@ -74,10 +75,13 @@ use smallvec::SmallVec;
 use stencil_hash::{HashMap, HashSet};
 use stencil_math::DVec2;
 
-use self::effect::{Effect, Kind};
 pub(crate) use self::events::Motion;
 #[cfg(feature = "inspect")]
 pub use self::inspect::{AnimInfo, AnimKind};
+use self::{
+	effect::{Effect, Kind},
+	pending::Pending,
+};
 pub use self::{
 	inspect::AnimControl,
 	timing::{Direction, Fill, Timing},
@@ -577,13 +581,14 @@ pub struct AnimState {
 	move_nested:            usize,
 	/// Order to issue to the next root added to [`Self::moved`].
 	next_move:              u64,
-	/// Roots of subtrees [`Document::lift`] detached since the last tick.
-	lifted:                 Vec<NodeId>,
+	/// Roots of subtrees [`Document::lift`] detached since the last tick, with
+	/// the parent each left first.
+	lifted:                 Vec<(NodeId, NodeId)>,
 	/// Reused subtree walk stack.
 	stack:                  Vec<NodeId>,
 	/// Nodes with CSS animations configured while unrendered
 	/// ([`NodeAnim::pending_css`]), awaiting a reveal to start.
-	pending:                HashSet<NodeId>,
+	pending:                Pending,
 	/// Newly parkable or requeued nodes, and candidates whose ancestors moved.
 	/// Falls back to the full sparse lists when this queue would cost more.
 	park_check:             Vec<NodeId>,
@@ -602,6 +607,9 @@ pub struct AnimState {
 	/// Deferred parking scans that visited the sparse candidate lists.
 	#[cfg(test)]
 	hide_scans:             u64,
+	/// Pending elements looked at after a reveal ([`start_shown`]).
+	#[cfg(test)]
+	reveal_checks:          u64,
 	/// Finished CSS transitions kept for inspection, oldest first, while
 	/// [`Document::anim_retain_finished`] is on (`None` otherwise).
 	retired:                Option<std::collections::VecDeque<(NodeId, Effect)>>,
@@ -1301,24 +1309,27 @@ pub(crate) fn inserted(doc: &mut Document, child: NodeId) {
 	}
 }
 
-/// Called when [`Document::lift`] detached `root`: the next tick decides
-/// whether it moved ([`landed`]).
-pub(crate) fn lifted(doc: &mut Document, root: NodeId) {
+/// Called when [`Document::lift`] detached `root` from `parent`: the next
+/// tick decides whether it moved ([`landed`]).
+pub(crate) fn lifted(doc: &mut Document, root: NodeId, parent: NodeId) {
 	let state = &mut doc.anim;
 	state.park_all |=
 		state.below_hidden.contains_key(&root) || doc.nodes[root].anim.parking != Parking::None;
 	if !state.below_hidden.is_empty() {
 		forget_below(&doc.nodes, &mut state.below_hidden, root, &mut state.stack);
 	}
-	if !doc.anim.lifted.contains(&root) {
-		doc.anim.lifted.push(root);
+	if !doc.anim.lifted.iter().any(|&(lifted, _)| lifted == root) {
+		doc.anim.lifted.push((root, parent));
 	}
 }
 
 /// Tick-time processing of lifted subtrees: those back in the document
-/// moved and keep their effects; the rest are disconnected now.
+/// moved and keep their effects; the rest are disconnected now. One that
+/// landed under another parent may have left what hid it, with no `display`
+/// change to report it: every pending animation is checked then.
 fn landed(doc: &mut Document) {
-	for root in std::mem::take(&mut doc.anim.lifted) {
+	let mut reparented = false;
+	for (root, parent) in std::mem::take(&mut doc.anim.lifted) {
 		if !doc.contains(root) {
 			continue;
 		}
@@ -1327,9 +1338,15 @@ fn landed(doc: &mut Document) {
 			state.park_all |=
 				state.below_hidden.contains_key(&root) || doc.nodes[root].anim.parking != Parking::None;
 			forget_below(&doc.nodes, &mut state.below_hidden, root, &mut state.stack);
+			reparented |= doc.parent(root) != Some(parent);
 		} else {
 			disconnected(doc, root);
 		}
+	}
+	if reparented && !doc.anim.pending.is_empty() {
+		let mut nodes = std::mem::take(&mut doc.anim.stack);
+		nodes.extend(doc.anim.pending.nodes());
+		start_shown(doc, nodes);
 	}
 }
 
@@ -1439,12 +1456,12 @@ fn update<'k>(
 		return false;
 	}
 	let shown = !new.is(Property::Display, Keyword::None);
-	let (hidden, delay) = if shown {
+	let (hider, delay) = if shown {
 		ancestors(nodes, &state.delays, node)
 	} else {
-		(true, None)
+		(Some(node), None)
 	};
-	let rendered = !hidden;
+	let rendered = hider.is_none();
 	// Out of sight only behind a hidden opted-in boundary: the retained
 	// subtree keeps its effects for the reveal ([`hide_deferred`]).
 	let retained = shown && !rendered && crate::style::hidden_boundary(nodes, node);
@@ -1454,11 +1471,12 @@ fn update<'k>(
 	let anim = &mut n.anim;
 	anim.tracks_epoch = anim.tracks_epoch.wrapping_add(1);
 	let was_hidden = std::mem::replace(&mut anim.hidden, !rendered);
-	anim.pending_css = !rendered && (!keyframes::no_animations(new) || n.style.has_starting());
-	if anim.pending_css {
-		state.pending.insert(node);
+	let waits = hider.filter(|_| !keyframes::no_animations(new) || n.style.has_starting());
+	anim.pending_css = waits.is_some();
+	if let Some(hider) = waits {
+		state.pending.file(node, hider);
 	} else {
-		state.pending.remove(&node);
+		state.pending.remove(node);
 	}
 	if rendered {
 		let old = starting
@@ -1489,29 +1507,42 @@ fn update<'k>(
 }
 
 /// Starts the CSS animations of elements styled while an ancestor hid them
-/// (`display: none`) that render now: the style walk prunes a revealed
-/// element's clean subtree, so their unchanged styles never report the
-/// reveal. Marks the nodes whose overlay changed; returns whether any did.
+/// (`display: none`) that render now that `roots` stopped hiding them: the
+/// style walk prunes a revealed element's clean subtree, so their unchanged
+/// styles never report the reveal. Marks the nodes whose overlay changed;
+/// returns whether any did.
 ///
-/// Most pending elements usually stay hidden (an inactive pane's spinners):
-/// those are told apart by one walk over the ancestors they share, without
-/// a starting-style cascade or an effect update each on every reveal.
-pub(crate) fn start_revealed(doc: &mut Document) -> bool {
+/// Reads only the elements that waited on `roots` ([`Pending`]). Most pending
+/// ones usually stay hidden (an inactive pane's spinners), in memory nothing
+/// may have touched for hours.
+pub(crate) fn start_revealed(doc: &mut Document, roots: &[NodeId]) -> bool {
+	let mut nodes = std::mem::take(&mut doc.anim.stack);
+	for &root in roots {
+		nodes.extend(doc.anim.pending.behind(root));
+	}
+	start_shown(doc, nodes)
+}
+
+/// Starts the CSS animations of the pending `nodes` that render now and
+/// files the others under what still hides them. `nodes` is
+/// [`AnimState::stack`], which it gives back. Marks the nodes whose overlay
+/// changed; returns whether any did.
+fn start_shown(doc: &mut Document, mut nodes: Vec<NodeId>) -> bool {
+	#[cfg(test)]
+	{
+		doc.anim.reveal_checks += nodes.len() as u64;
+	}
 	let now = doc.now;
-	let mut stack = std::mem::take(&mut doc.anim.stack);
-	let mut hidden = HashMap::default();
-	stack.extend(
-		doc.anim
-			.pending
-			.iter()
-			.copied()
-			.filter(|&node| !unrendered(&doc.nodes, &mut hidden, node)),
-	);
+	let mut known = HashMap::default();
 	let mut changed = false;
-	while let Some(node) = stack.pop() {
+	while let Some(node) = nodes.pop() {
 		let Some(base) = doc.nodes.get(node).map(|n| Rc::clone(&n.style.base)) else {
 			continue;
 		};
+		if let Some(hider) = hider(&doc.nodes, &mut known, node) {
+			doc.anim.pending.file(node, hider);
+			continue;
+		}
 		let styles = &doc.styles;
 		let reduced = doc.reduced_motion;
 		let starting = crate::style::starting_style(doc, node);
@@ -1530,42 +1561,44 @@ pub(crate) fn start_revealed(doc: &mut Document) -> bool {
 			changed = true;
 		}
 	}
-	doc.anim.stack = stack;
+	doc.anim.stack = nodes;
 	changed
 }
 
-/// Whether `node` is gone or still renders nothing: its base style or an
-/// ancestor's computed style is `display: none`, the test [`update`] makes
-/// ([`ancestors`]). `hidden` keeps the answer for each ancestor visited (it
-/// or one above it is `display: none`), so nodes sharing ancestors walk them
-/// once.
-fn unrendered(nodes: &Nodes, hidden: &mut HashMap<NodeId, bool>, node: NodeId) -> bool {
-	let Some(n) = nodes.get(node) else {
-		return true;
-	};
+/// What keeps `node` from rendering: itself with a `display: none` base
+/// style or the nearest ancestor whose computed style is, the test
+/// [`update`] makes ([`ancestors`]); `None` when it renders. `known` keeps
+/// the answer for what lies below each ancestor visited, so nodes sharing
+/// ancestors walk them once.
+fn hider(
+	nodes: &Nodes,
+	known: &mut HashMap<NodeId, Option<NodeId>>,
+	node: NodeId,
+) -> Option<NodeId> {
+	let n = nodes.get(node)?;
 	if n.style.base.is(Property::Display, Keyword::None) {
-		return true;
+		return Some(node);
 	}
 	let mut path = SmallVec::<[NodeId; 16]>::new();
 	let mut at = n.parent;
 	let result = loop {
 		let Some(id) = at else {
-			break false;
+			break None;
 		};
-		if let Some(&known) = hidden.get(&id) {
-			break known;
+		if let Some(&hider) = known.get(&id) {
+			break hider;
 		}
 		let Some(ancestor) = nodes.get(id) else {
-			break false;
+			break None;
 		};
 		path.push(id);
 		if ancestor.style.computed.is(Property::Display, Keyword::None) {
-			break true;
+			break Some(id);
 		}
 		at = ancestor.parent;
 	};
 	for id in path {
-		hidden.insert(id, result);
+		known.insert(id, result);
 	}
 	result
 }
@@ -1579,17 +1612,26 @@ fn unrendered(nodes: &Nodes, hidden: &mut HashMap<NodeId, bool>, node: NodeId) -
 /// are kept instead ([`hide_deferred`]), and WAAPI animations survive. Marks
 /// the nodes whose overlay changed; returns whether any did.
 pub(crate) fn stop_hidden(doc: &mut Document, roots: &[NodeId]) -> bool {
-	let now = doc.now;
 	let mut stack = std::mem::take(&mut doc.anim.stack);
 	stack.clear();
+	let mut changed = false;
 	for &root in roots {
 		if doc.nodes.contains_key(root)
 			&& !crate::style::hides(&doc.nodes, root)
 			&& !crate::style::hidden_boundary(&doc.nodes, root)
 		{
 			stack.extend_from_slice(&doc.nodes[root].children);
+			changed |= stop_below(doc, root, &mut stack);
 		}
 	}
+	doc.anim.stack = stack;
+	changed
+}
+
+/// [`stop_hidden`] for the elements in `stack`, all below `root`, and their
+/// descendants.
+fn stop_below(doc: &mut Document, root: NodeId, stack: &mut Vec<NodeId>) -> bool {
+	let now = doc.now;
 	let mut changed = false;
 	while let Some(node) = stack.pop() {
 		let Some(n) = doc.nodes.get(node) else {
@@ -1617,14 +1659,13 @@ pub(crate) fn stop_hidden(doc: &mut Document, roots: &[NodeId]) -> bool {
 		if animations {
 			anim.hidden = true;
 			anim.pending_css = true;
-			doc.anim.pending.insert(node);
+			doc.anim.pending.file(node, root);
 		}
 		if refresh(&mut doc.nodes, &mut doc.anim, now, node, None).changed {
 			doc.mark_animated(node);
 			changed = true;
 		}
 	}
-	doc.anim.stack = stack;
 	changed
 }
 
@@ -1658,7 +1699,7 @@ pub(crate) fn freed(state: &mut AnimState, node: NodeId, anim: &NodeAnim) {
 		state.effect_nodes.remove(&node);
 	}
 	if anim.pending_css {
-		state.pending.remove(&node);
+		state.pending.remove(node);
 	}
 }
 
@@ -1713,7 +1754,7 @@ pub(crate) fn hide_deferred(doc: &mut Document) {
 	// or finishing a transition elsewhere need not scan all running effects.
 	if boundaries_changed || all {
 		stack.extend(doc.anim.running.iter().copied());
-		stack.extend(doc.anim.pending.iter().copied());
+		stack.extend(doc.anim.pending.nodes());
 		doc.anim.park_check.clear();
 	} else {
 		stack.append(&mut doc.anim.park_check);
@@ -1774,24 +1815,28 @@ fn forget_below(
 	}
 }
 
-/// Whether an ancestor's computed style is `display: none`, and, for an
+/// The nearest ancestor whose computed style is `display: none`, and, for an
 /// element (not a generated pseudo-element), the delay (ms) the nearest
 /// ancestor in `delays` gives its CSS animations
 /// ([`Document::retime_subtree`]; meaningful only when no ancestor hides it).
-fn ancestors(nodes: &Nodes, delays: &HashMap<NodeId, f64>, node: NodeId) -> (bool, Option<f64>) {
+fn ancestors(
+	nodes: &Nodes,
+	delays: &HashMap<NodeId, f64>,
+	node: NodeId,
+) -> (Option<NodeId>, Option<f64>) {
 	let Some(n) = nodes.get(node) else {
-		return (false, None);
+		return (None, None);
 	};
 	let mut delay = None;
 	let mut seek = n.pseudo.is_none() && !delays.is_empty();
 	let mut at = n.parent;
 	while let Some(id) = at {
 		let Some(n) = nodes.get(id) else {
-			return (false, delay);
+			return (None, delay);
 		};
 		let style = &n.style.computed;
 		if style.is(Property::Display, Keyword::None) {
-			return (true, delay);
+			return (Some(id), delay);
 		}
 		if seek && let Some(&ms) = delays.get(&id) {
 			delay = Some(ms);
@@ -1799,7 +1844,7 @@ fn ancestors(nodes: &Nodes, delays: &HashMap<NodeId, f64>, node: NodeId) -> (boo
 		}
 		at = n.parent;
 	}
-	(false, delay)
+	(None, delay)
 }
 
 /// Re-runs element `node`'s CSS animation update against its unchanged base
@@ -1881,8 +1926,8 @@ pub(crate) fn retimes_after_move(nodes: &Nodes, state: &AnimState, node: NodeId)
 	if !has_css_animations(&n.anim) {
 		return false;
 	}
-	let (hidden, delay) = ancestors(nodes, &state.delays, node);
-	!hidden && !keyframes::timed_with(&n.anim, &n.style.base, delay)
+	let (hider, delay) = ancestors(nodes, &state.delays, node);
+	hider.is_none() && !keyframes::timed_with(&n.anim, &n.style.base, delay)
 }
 
 /// Outcome of [`refresh`].

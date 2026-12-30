@@ -7,8 +7,8 @@ use super::{
 use crate::{
 	ink::{self, Brush},
 	model::{
-		Change, Color, Dash, FillStyle, Form, Head, Heads, Kind, Op, Pen, Route, Shape, Swatch,
-		TextStyle,
+		BoldSpans, Change, Color, Dash, FillStyle, Form, Head, Heads, Kind, Op, Pen, Route, Shape,
+		Swatch, TextStyle,
 	},
 };
 
@@ -46,6 +46,9 @@ impl Inspect {
 		let text = |out: &mut Self, t: &TextStyle| {
 			out.size = Some(t.size);
 			out.align = Some(t.align);
+			out.bold = Some(t.bold);
+			out.italic = Some(t.italic);
+			out.underline = Some(t.underline);
 			out.has.text = true;
 		};
 		// Only a label in a box has somewhere to sit vertically.
@@ -163,6 +166,9 @@ fn merge(all: &[Inspect]) -> Inspect {
 		size:       agree(all.iter().map(|i| i.size)),
 		align:      agree(all.iter().map(|i| i.align)),
 		valign:     agree(all.iter().map(|i| i.valign)),
+		bold:       agree(all.iter().map(|i| i.bold)),
+		italic:     agree(all.iter().map(|i| i.italic)),
+		underline:  agree(all.iter().map(|i| i.underline)),
 		ink:        agree(all.iter().map(|i| i.ink)),
 		brush:      agree(all.iter().map(|i| i.brush)),
 		heads:      agree(all.iter().map(|i| i.heads)),
@@ -242,6 +248,9 @@ pub fn inspect(core: &Core, tool: Tool) -> Inspect {
 		size: Some(if note { s.note_size } else { s.text.size }),
 		align: Some(s.text.align),
 		valign: Some(s.text.valign),
+		bold: Some(s.text.bold),
+		italic: Some(s.text.italic),
+		underline: Some(s.text.underline),
 		ink: Some(if tool == Tool::Highlight {
 			s.highlighter
 		} else {
@@ -315,12 +324,15 @@ pub const fn remember(style: &mut Style, edit: StyleEdit, pen: Pen) {
 #[must_use]
 pub fn apply(shape: &Shape, edit: StyleEdit) -> Option<Shape> {
 	let mut s = shape.clone();
-	let text = |t: &mut TextStyle| match edit {
+	let text = |t: &mut TextStyle, bold: &mut BoldSpans| match edit {
 		StyleEdit::Color(c) => t.color = c,
 		StyleEdit::FontSize(v) => t.size = v.max(1.0),
 		StyleEdit::Align(a) => t.align = a,
 		StyleEdit::VAlign(v) => t.valign = v,
-		StyleEdit::Bold(b) => t.bold = b,
+		StyleEdit::Bold(b) => {
+			t.bold = b;
+			*bold = BoldSpans::NONE;
+		},
 		StyleEdit::Italic(i) => t.italic = i,
 		StyleEdit::Underline(u) => t.underline = u,
 		_ => {},
@@ -353,7 +365,7 @@ pub fn apply(shape: &Shape, edit: StyleEdit) -> Option<Shape> {
 	match &mut s.kind {
 		Kind::Geo(g) => {
 			stroke(&mut g.stroke);
-			text(&mut g.label.style);
+			text(&mut g.label.style, &mut g.label.bold);
 			// A note is paper in its color: no fill of its own.
 			if !g.form.is_open() && g.form != Form::Note {
 				fill(&mut g.fill, &mut g.fill_style);
@@ -372,7 +384,7 @@ pub fn apply(shape: &Shape, edit: StyleEdit) -> Option<Shape> {
 		},
 		Kind::Polygon(p) => {
 			stroke(&mut p.stroke);
-			text(&mut p.label.style);
+			text(&mut p.label.style, &mut p.label.bold);
 			fill(&mut p.fill, &mut p.fill_style);
 		},
 		Kind::Curve(c) => {
@@ -404,7 +416,7 @@ pub fn apply(shape: &Shape, edit: StyleEdit) -> Option<Shape> {
 			},
 			_ => {},
 		},
-		Kind::Text(t) => text(&mut t.style),
+		Kind::Text(t) => text(&mut t.style, &mut t.bold),
 		Kind::Image(_) | Kind::Group => {},
 	}
 	(s != *shape).then_some(s)
@@ -497,19 +509,9 @@ pub fn edits(shape: &Shape) -> Vec<StyleEdit> {
 	}
 	out.extend(i.route.map(StyleEdit::Route));
 	out.extend(i.spline.map(StyleEdit::Spline));
-	let text = match &shape.kind {
-		Kind::Geo(g) => Some(g.label.style),
-		Kind::Polygon(p) => Some(p.label.style),
-		Kind::Text(t) => Some(t.style),
-		_ => None,
-	};
-	if let Some(t) = text {
-		out.extend([
-			StyleEdit::Bold(t.bold),
-			StyleEdit::Italic(t.italic),
-			StyleEdit::Underline(t.underline),
-		]);
-	}
+	out.extend(i.bold.map(StyleEdit::Bold));
+	out.extend(i.italic.map(StyleEdit::Italic));
+	out.extend(i.underline.map(StyleEdit::Underline));
 	out
 }
 
@@ -545,7 +547,7 @@ mod tests {
 
 	fn box_of(form: crate::model::Form) -> Shape {
 		use crate::model::{Geo, Id, Label, Stroke, ZIndex};
-		let label = Label { text: "Ship".into(), style: TextStyle::default() };
+		let label = Label::new("Ship".into(), TextStyle::default());
 		let geo = Geo {
 			form,
 			w: 100.0,
@@ -588,6 +590,7 @@ mod tests {
 			h:        10.0,
 			style:    TextStyle::default(),
 			autosize: true,
+			bold:     BoldSpans::NONE,
 		};
 		let text = Inspect::of(&Shape::new(Id(2), ZIndex::first(), Kind::Text(text)));
 		assert!(text.has.text && !text.has.label && text.valign.is_none());

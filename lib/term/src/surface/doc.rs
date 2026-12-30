@@ -226,6 +226,7 @@ struct SubtreeCounts {
 	images:    u32,
 	agents:    u32,
 	content:   u32,
+	replies:   u32,
 }
 
 impl SubtreeCounts {
@@ -235,6 +236,7 @@ impl SubtreeCounts {
 			&& self.images == 0
 			&& self.agents == 0
 			&& self.content == 0
+			&& self.replies == 0
 	}
 
 	const fn add_assign(&mut self, other: Self) {
@@ -243,6 +245,7 @@ impl SubtreeCounts {
 		self.images += other.images;
 		self.agents += other.agents;
 		self.content += other.content;
+		self.replies += other.replies;
 	}
 
 	const fn sub_assign(&mut self, other: Self) {
@@ -251,6 +254,7 @@ impl SubtreeCounts {
 		self.images -= other.images;
 		self.agents -= other.agents;
 		self.content -= other.content;
+		self.replies -= other.replies;
 	}
 }
 
@@ -449,6 +453,7 @@ impl Node {
 			images:    matches!(self.kind, Kind::Image) as u32,
 			agents:    matches!(self.kind, Kind::Agent) as u32,
 			content:   (self.flags & (FLAG_TEXT | FLAG_LINES | FLAG_HUNKS) != 0) as u32,
+			replies:   matches!(part::chat(self), Some(part::Chat::Reply)) as u32,
 		}
 	}
 
@@ -981,6 +986,27 @@ impl Document {
 				.find(|child| paths.contains(child.id()))?;
 		}
 		Some(node)
+	}
+
+	/// The last reply in `main` in document order, skipping branches with no
+	/// replies, including the bodies of rewound turns.
+	#[must_use]
+	pub fn chat_last_reply(&self) -> Option<&Node> {
+		let mut node = self
+			.nodes
+			.get("main")
+			.filter(|node| node.counts.replies != 0)?;
+		loop {
+			if node.counts.replies == 1 && part::chat(node) == Some(part::Chat::Reply) {
+				return Some(node);
+			}
+			node = node
+				.children
+				.iter()
+				.rev()
+				.filter_map(|id| self.nodes.get(id))
+				.find(|child| child.counts.replies != 0)?;
+		}
 	}
 
 	/// The outermost `agent` nodes at or under `node` of the program's tree,

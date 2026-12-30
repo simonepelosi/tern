@@ -133,6 +133,16 @@ pub enum Landing {
 	Over,
 }
 
+/// Whether a launched command participates in agent detection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LaunchRole {
+	/// Commands are agents; shells can become agents later.
+	#[default]
+	Auto,
+	/// Keep the command a terminal even if it reports a chat.
+	Terminal,
+}
+
 /// What a pane the window's plugins open runs (`cx.layout`'s `launch`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Launch {
@@ -140,6 +150,8 @@ pub struct Launch {
 	pub cwd:     Option<PathBuf>,
 	/// The command line its login shell runs (`None`: the shell).
 	pub command: Option<String>,
+	/// Ignored for shells and plugin blocks.
+	pub role:    LaunchRole,
 	/// The plugin block it runs instead (`command` then goes unused).
 	pub block:   Option<PluginBlock>,
 }
@@ -252,6 +264,8 @@ pub struct Session {
 	/// The branch and changes of the visible panes' directories
 	/// ([`crate::gitinfo`]).
 	pub git:               crate::gitinfo::GitInfo,
+	/// The side tabs' groups: their folds and the remotes they go by.
+	side_groups:           grouping::SideGroups,
 	/// File watches of the repositories git views show on this machine
 	/// ([`crate::gitwatch`]).
 	#[cfg(native)]
@@ -592,6 +606,9 @@ pub struct PluginState {
 	/// here).
 	#[cfg(desktop)]
 	local:               Option<plugin::Local>,
+	/// The first load of the local host runtime, if still in flight.
+	#[cfg(desktop)]
+	loading:             Option<plugin::LocalLoad>,
 	/// The plugin lens routes shared by panes running in this process.
 	#[cfg(desktop)]
 	lenses:              tern_plugins::lens::HostLenses,
@@ -820,6 +837,7 @@ impl Session {
 			power_off: false,
 			clock_origin: (!ephemeral).then(Instant::now),
 			git: crate::gitinfo::GitInfo::default(),
+			side_groups: grouping::SideGroups::default(),
 			#[cfg(native)]
 			gitwatch: crate::gitwatch::Watches::default(),
 			#[cfg(native)]
@@ -838,23 +856,25 @@ impl Session {
 			agents: crate::agents::Agents::default(),
 			checkout_epoch: 0,
 			plugin: PluginState {
-				ui_models:              Default::default(),
-				cap_answers:            Vec::new(),
-				message_answers:        Vec::new(),
-				events:                 Vec::new(),
-				focus:                  None,
-				zoomed:                 Vec::new(),
-				version:                0,
-				icons:                  Vec::new(),
-				pending_views:          Vec::new(),
-				pending_canvas:         Vec::new(),
-				locale:                 stencil_i18n::active_locale(),
+				ui_models:               Default::default(),
+				cap_answers:             Vec::new(),
+				message_answers:         Vec::new(),
+				events:                  Vec::new(),
+				focus:                   None,
+				zoomed:                  Vec::new(),
+				version:                 0,
+				icons:                   Vec::new(),
+				pending_views:           Vec::new(),
+				pending_canvas:          Vec::new(),
+				locale:                  stencil_i18n::active_locale(),
 				#[cfg(desktop)]
-				local:                  None,
+				local:                   None,
 				#[cfg(desktop)]
-				lenses:                 Default::default(),
+				loading:                 None,
 				#[cfg(desktop)]
-				clock:                  if ephemeral {
+				lenses:                  Default::default(),
+				#[cfg(desktop)]
+				clock:                   if ephemeral {
 					Clock::manual()
 				} else {
 					Clock::default()
@@ -1429,18 +1449,6 @@ impl Session {
 		}
 	}
 
-	/// Folds (or unfolds) every space's group in the vertical tab list.
-	pub fn set_all_folded(&mut self, folded: bool) {
-		let mut changed = false;
-		for space in &mut self.spaces {
-			changed |= space.folded != folded;
-			space.folded = folded;
-		}
-		if changed {
-			self.touch();
-		}
-	}
-
 	/// Take a snapshot rather than an ID cutoff: each connected window
 	/// allocates from a separate block of IDs.
 	fn lock_targets(tabs: &[Tab], space: &Space) -> Vec<u64> {
@@ -1629,7 +1637,7 @@ impl Session {
 		command: Option<String>,
 		into: Option<usize>,
 	) -> u64 {
-		self.add_pane_on(host, cwd, command, None, into)
+		self.add_pane_on(host, cwd, command, LaunchRole::Auto, None, into)
 	}
 
 	/// Adds a block on host `host` in `cwd` running `command` (`None`: the
@@ -1642,12 +1650,17 @@ impl Session {
 		host: hosts::HostId,
 		cwd: PathBuf,
 		command: Option<String>,
+		role: LaunchRole,
 		plugin: Option<PluginPane>,
 		into: Option<usize>,
 	) -> u64 {
 		let id = self.id_on(host);
 		tracing::debug!(id, host, path = %cwd.display(), "pane created");
-		self.push_pane(Pane { plugin, ..Pane::new(id, cwd, command) });
+		let mut pane = Pane::new(id, cwd, command);
+		pane.agent.no_agent =
+			role == LaunchRole::Terminal && pane.agent.command.is_some() && plugin.is_none();
+		pane.plugin = plugin;
+		self.push_pane(pane);
 		if self.wakes.ready {
 			let limits = into.and_then(|at| self.tab_limits(at));
 			self.start_in(id, limits, false);
@@ -1717,6 +1730,20 @@ impl Session {
 				.as_ref()
 				.is_some_and(|wait| wait.launch.contains(&id))
 		{
+			return;
+		}
+		// A local pane must see its spawn filters and lens routes from its
+		// first command, but startup must not hold up the window.
+		#[cfg(desktop)]
+		if here
+			&& self.plugin.local.is_none()
+			&& self.client_of(id).is_none()
+			&& self.pane(id).is_some()
+			&& let Some(loading) = self.starting_local_plugins()
+		{
+			loading
+				.starts
+				.insert(id, plugin::LocalStart { limits, replace });
 			return;
 		}
 		let daemon = self
@@ -2061,7 +2088,7 @@ impl Session {
 			None => None,
 		};
 		let cwd = launch.cwd.unwrap_or_else(|| self.tab_dir());
-		let pane = self.add_pane_on(host, cwd, launch.command, plugin, None);
+		let pane = self.add_pane_on(host, cwd, launch.command, launch.role, plugin, None);
 		self.open_split(None, pane, None);
 		Some(pane)
 	}
@@ -2088,7 +2115,7 @@ impl Session {
 		if let Some(plane) = plane.filter(|_| launch.block.is_none()) {
 			let beside = self.tabs.iter().find_map(|t| t.sheet_of(target));
 			let at = beside.map(layout::sheet::beside);
-			return self.dispatch(plane, at, cwd, launch.command);
+			return self.dispatch_with(plane, at, cwd, launch.command, launch.role);
 		}
 		// A plugin block is no sheet: beside one it splits its Workplane.
 		let target = plane.unwrap_or(target);
@@ -2099,7 +2126,7 @@ impl Session {
 			None => None,
 		};
 		if self.indivisible(target) || plugin.as_ref().is_some_and(|p| p.fullscreen) {
-			let pane = self.add_pane_on(host, cwd, launch.command, plugin, None);
+			let pane = self.add_pane_on(host, cwd, launch.command, launch.role, plugin, None);
 			let (id, space) = (self.id_on(host), self.tabs[at].space);
 			if self.nav.active == at && self.tab().is_some() {
 				self.add_tab(id, space, pane);
@@ -2109,7 +2136,7 @@ impl Session {
 			self.touch();
 			return Some(pane);
 		}
-		let pane = self.add_pane_on(host, cwd, launch.command, plugin, Some(at));
+		let pane = self.add_pane_on(host, cwd, launch.command, launch.role, plugin, Some(at));
 		let split = self.id_on(host);
 		let tab = &mut self.tabs[at];
 		tab.root.insert(target, pane, split, dir);
@@ -2758,13 +2785,21 @@ impl Session {
 		let covering = self.uncover_tab(index);
 		self.end(&covering);
 		self.keep_closed(index);
-		self.drop_tab(index);
+		let return_focus = self
+			.tab()
+			.filter(|_| index == self.nav.active)
+			.and_then(|tab| tab.return_focus);
+		self.drop_tab_returning_to(index, return_focus);
 	}
 
 	/// Closes tab `index` and ends its programs, for good: it went to
 	/// another machine, or its session closed. The panes blocks opened over
 	/// its panes had parked end with it ([`Self::uncover_tab`]).
 	pub fn drop_tab(&mut self, index: usize) {
+		self.drop_tab_returning_to(index, None);
+	}
+
+	fn drop_tab_returning_to(&mut self, index: usize, return_focus: Option<u64>) {
 		if index >= self.tabs.len() {
 			return;
 		}
@@ -2772,7 +2807,11 @@ impl Session {
 		let tab = self.remove_tab(index);
 		ended.extend(tab.blocks());
 		self.end(&ended);
-		self.touch();
+		if let Some(pane) = return_focus.filter(|&id| self.tab_of(id).is_some()) {
+			self.focus(pane);
+		} else {
+			self.touch();
+		}
 	}
 
 	/// Remember the terminal we are leaving, not a background tab that
@@ -2942,6 +2981,30 @@ impl Session {
 		self.touch();
 	}
 
+	/// Sets a pane's unread mark, returning the pane if it still exists.
+	pub(crate) fn set_alert(&mut self, id: u64, alert: Option<Alert>) -> Option<&mut Pane> {
+		let at = self.panes.iter().position(|p| p.id == id)?;
+		Some(self.set_alert_at(at, alert))
+	}
+
+	/// Also used by Clear all, which already knows each pane's position.
+	pub(crate) fn set_alert_at(&mut self, at: usize, alert: Option<Alert>) -> &mut Pane {
+		let pane = &mut self.panes[at];
+		let marked = pane.signals.alert.is_some();
+		pane.signals.alert = alert;
+		if marked != alert.is_some() {
+			self
+				.plugin
+				.events
+				.push(crate::plugins::Event::PaneAlertChanged {
+					pane:  pane.id,
+					alert: alert.is_some(),
+				});
+			self.wakes.wake.wake();
+		}
+		pane
+	}
+
 	/// Clears the focused pane's alert and inbox entries: it has been in
 	/// sight long enough to count as read (the view's dwell,
 	/// [`crate::view::inbox`]), so hopping through tabs on the way elsewhere
@@ -2955,9 +3018,8 @@ impl Session {
 	/// Acknowledges pane `id`'s failure and clears its alert and inbox entries:
 	/// it stayed in sight ([`Self::seen`]) or was answered where summoned.
 	pub fn mark_read(&mut self, id: u64) {
-		if let Some(pane) = self.pane_mut(id) {
+		if let Some(pane) = self.set_alert(id, None) {
 			pane.signals.failure_seen = true;
-			pane.signals.alert = None;
 			self.inbox.clear_pane(id);
 		}
 	}
@@ -3272,22 +3334,20 @@ impl Session {
 		(tabs, at)
 	}
 
-	/// The index of the current space's tab `step` places along from the
-	/// active one, wrapping: what [`Self::cycle_tab`] activates (the tab swipe
-	/// names it before it does).
-	pub fn cycled_tab(&self, step: isize) -> Option<usize> {
-		let (tabs, at) = self.space_position();
+	/// The one of `tabs` (indices) `step` places along from the active tab,
+	/// wrapping.
+	pub fn along(&self, tabs: &[usize], step: isize) -> Option<usize> {
 		let n = isize::try_from(tabs.len()).ok().filter(|&n| n > 0)?;
+		let at = tabs.iter().position(|&i| i == self.nav.active);
 		let from = at.and_then(|a| isize::try_from(a).ok()).unwrap_or(0);
 		let to = usize::try_from((from + step).rem_euclid(n)).unwrap_or(0);
 		tabs.get(to).copied()
 	}
 
-	/// Activates the current space's tab `step` places along, wrapping.
-	pub fn cycle_tab(&mut self, step: isize) {
-		if let Some(index) = self.cycled_tab(step) {
-			self.select_tab(index);
-		}
+	/// The index of the current space's tab `step` places along from the
+	/// active one, wrapping, in the space's own order.
+	pub fn cycled_tab(&self, step: isize) -> Option<usize> {
+		self.along(&self.space_tabs(self.space), step)
 	}
 
 	/// The index of the tab `step` places along from the active one across
@@ -3305,19 +3365,7 @@ impl Session {
 			.into_iter()
 			.flat_map(|space| self.space_tabs(space.id))
 			.collect();
-		let n = isize::try_from(tabs.len()).ok().filter(|&n| n > 0)?;
-		let at = tabs.iter().position(|&i| i == self.nav.active);
-		let from = at.and_then(|a| isize::try_from(a).ok()).unwrap_or(0);
-		let to = usize::try_from((from + step).rem_euclid(n)).unwrap_or(0);
-		tabs.get(to).copied()
-	}
-
-	/// Activates the tab `step` places along across sessions, wrapping
-	/// ([`Self::cycled_tab_across`]): switches session at either end of one.
-	pub fn cycle_tab_across(&mut self, step: isize) {
-		if let Some(index) = self.cycled_tab_across(step) {
-			self.select_tab(index);
-		}
+		self.along(&tabs, step)
 	}
 
 	/// Moves the active tab `step` places along its space's tabs, wrapping.
@@ -4780,6 +4828,7 @@ pub mod fullscreen;
 pub mod git;
 pub mod github;
 pub mod glimpse;
+pub mod grouping;
 mod handoff;
 pub mod host_prefs;
 pub mod hosts;

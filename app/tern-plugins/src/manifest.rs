@@ -38,6 +38,9 @@ pub struct Manifest {
 	pub name:           String,
 	/// Free-form version.
 	pub version:        String,
+	/// Minimum Tern release, checked and read by [`parse`].
+	#[serde(skip)]
+	pub min_tern:       Option<String>,
 	/// One-line description.
 	#[serde(default)]
 	pub description:    String,
@@ -65,6 +68,9 @@ pub struct Manifest {
 	/// Global style sheets, relative to the package.
 	#[serde(default)]
 	pub styles:         Vec<String>,
+	/// Style sheets confined to widgets rendered by this package.
+	#[serde(default)]
+	pub widget_styles:  Vec<String>,
 	/// Syntax highlighting grammars, relative to the package: Sublime
 	/// syntax files, or folders whose `*.sublime-syntax` files load.
 	#[serde(default)]
@@ -84,6 +90,29 @@ pub struct Manifest {
 	/// Localized display metadata by language tag.
 	#[serde(default)]
 	pub l10n:           BTreeMap<String, ManifestL10n>,
+}
+
+impl Manifest {
+	/// Checks this package against the release loading it. Development builds
+	/// have no release to compare, even when CI stamps the workspace version.
+	///
+	/// # Errors
+	/// The plugin needs a newer Tern.
+	pub fn check_version(&self, release: Option<&str>) -> Result<(), String> {
+		if let Some(minimum) = &self.min_tern
+			&& let Some(current) = release
+			&& current != env!("CARGO_PKG_VERSION")
+			&& crate::version::older(current, minimum)
+		{
+			return Err(tr!(
+				"manifest.newer_tern",
+				id = self.id.as_str(),
+				minimum = minimum.as_str(),
+				current = current,
+			));
+		}
+		Ok(())
+	}
 }
 
 /// A `[ui.<name>]` table: one restricted UI entry with its own modules,
@@ -226,6 +255,8 @@ pub struct Package {
 	pub manifest:       Manifest,
 	/// Its `styles`, concatenated (≤ 256 KiB).
 	pub css:            String,
+	/// Its `widget_styles`, concatenated.
+	pub widget_css:     String,
 	/// Content-addressed UI entries read once during discovery, by name.
 	pub ui:             Vec<crate::catalog::UiBundle>,
 	/// Its `syntaxes`, absolute paths inside [`Self::dir`] in manifest order.
@@ -277,6 +308,7 @@ impl Package {
 			version: m.version.clone(),
 			description: m.description.clone(),
 			css: self.css.clone(),
+			widget_css: self.widget_css.clone(),
 			ui: self.ui.clone(),
 			legacy_ui: Default::default(),
 			blocks: m
@@ -418,7 +450,7 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
 	if text.len() as u64 > MANIFEST_MAX {
 		return Err(tr!("manifest.manifest_size").into_owned());
 	}
-	let table: toml::Table = toml::from_str(text).map_err(|e| e.message().to_owned())?;
+	let mut table: toml::Table = toml::from_str(text).map_err(|e| e.message().to_owned())?;
 	match table.get("schema") {
 		None => return Err(tr!("manifest.missing_schema").into_owned()),
 		Some(toml::Value::Integer(1)) => {},
@@ -427,7 +459,23 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
 		},
 		Some(_) => return Err(tr!("manifest.integer_schema").into_owned()),
 	}
-	let m: Manifest = toml::from_str(text).map_err(|e| e.message().to_owned())?;
+	// Keep the original parser (including its unknown-key diagnostics) for
+	// manifests that don't opt in. The version is a load rule, not metadata.
+	let m: Manifest = if let Some(value) = table.remove("min_tern_version") {
+		let toml::Value::String(minimum) = value else {
+			return Err(tr!("manifest.invalid_minimum").into_owned());
+		};
+		if !crate::version::is_release(&minimum) {
+			return Err(tr!("manifest.invalid_minimum").into_owned());
+		}
+		let mut manifest = table
+			.try_into::<Manifest>()
+			.map_err(|e| e.message().to_owned())?;
+		manifest.min_tern = Some(minimum);
+		manifest
+	} else {
+		toml::from_str(text).map_err(|e| e.message().to_owned())?
+	};
 	if !valid_id(&m.id) {
 		return Err(tr!("manifest.invalid_id", id = format!("{:?}", m.id)));
 	}
@@ -487,7 +535,7 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
 	if let Some(window) = &m.window {
 		entry_path("window", window)?;
 	}
-	for style in &m.styles {
+	for style in m.styles.iter().chain(&m.widget_styles) {
 		relative("style", style)?;
 	}
 	for syntax in &m.syntaxes {
@@ -620,7 +668,14 @@ pub fn load(plugins_dir: &Path) -> Installed {
 		} else {
 			continue;
 		};
-		match package(&dir) {
+		let checked = package(&dir).and_then(|package| {
+			let release = option_env!("TERN_BUILD_COMMIT")
+				.filter(|commit| !commit.is_empty())
+				.and(option_env!("TERN_VERSION"));
+			package.manifest.check_version(release)?;
+			Ok(package)
+		});
+		match checked {
 			Ok(package) if packages.iter().any(|p| p.id() == package.id()) => {
 				installed
 					.problems
@@ -895,6 +950,18 @@ pub fn package(dir: &Path) -> Result<Package, String> {
 		css.push_str(&text);
 	}
 	let mut styled = css.len();
+	let mut widget_css = String::new();
+	let over = || tr!("manifest.styles_size").into_owned();
+	for style in &manifest.widget_styles {
+		if !widget_css.is_empty() && !widget_css.ends_with('\n') {
+			widget_css.push('\n');
+			styled += 1;
+		}
+		let text = ui_source(dir, style, STYLES_MAX.checked_sub(styled).ok_or_else(over)?, over)?;
+		styled += text.len();
+		widget_css.push_str(&text);
+	}
+	crate::widget::check_styles(&widget_css)?;
 	let ui = manifest
 		.ui
 		.iter()
@@ -935,6 +1002,7 @@ pub fn package(dir: &Path) -> Result<Package, String> {
 		dir: dir.to_path_buf(),
 		manifest,
 		css,
+		widget_css,
 		ui,
 		syntaxes,
 		icons,
@@ -991,6 +1059,36 @@ match = ["kubectl get *", "k get *"]
 		assert_eq!(entry.blocks[0].icon, entry.icon);
 		assert!(entry.host && entry.window);
 		assert_eq!(entry.lenses[0].id, "get");
+	}
+
+	#[test]
+	fn minimum_tern_version_is_optional_and_must_be_a_release() {
+		let with = |value: &str| format!("min_tern_version = {value}\n{FULL}");
+		let plugin = parse(FULL).unwrap();
+		assert!(plugin.check_version(Some("0.0.1")).is_ok());
+		assert!(
+			parse(&with("'0.0.0'"))
+				.unwrap()
+				.check_version(Some("1.0.4"))
+				.is_ok()
+		);
+		for value in ["'1.2'", "'1.2.3.4'", "'1.2.x'", "'>=1.0.0'", "'1.2.3-rc.1'", "42"] {
+			rejects(&with(value), "min_tern_version must be");
+		}
+	}
+
+	#[test]
+	fn minimum_tern_version_compares_releases_numerically_but_not_development_builds() {
+		let plugin = parse(&format!("min_tern_version = '1.0.10'\n{FULL}")).unwrap();
+		let error = plugin.check_version(Some("1.0.9")).unwrap_err();
+		for detail in ["k8s", "1.0.10", "1.0.9"] {
+			assert!(error.contains(detail), "{error}");
+		}
+		for release in
+			[Some("1.0.10"), Some("1.0.11"), Some("nightly"), Some(env!("CARGO_PKG_VERSION")), None]
+		{
+			plugin.check_version(release).unwrap();
+		}
 	}
 
 	#[test]
@@ -1229,6 +1327,22 @@ description = "Une grappe"
 		assert_eq!(main.hash, main.identity());
 		assert_eq!(side.hash, side.identity());
 		assert_eq!(loaded.manifest.blocks[1].ui.as_deref(), Some("side"));
+	}
+
+	#[test]
+	fn widget_styles_share_the_package_budget_and_reject_global_rules() {
+		let tmp = tempfile::tempdir().unwrap();
+		let dir = tmp.path();
+		write_package(dir, "widget", "styles = [\"global.css\"]\nwidget_styles = [\"widget.css\"]\n");
+		fs::write(dir.join("global.css"), " ".repeat(STYLES_MAX - 32)).unwrap();
+		fs::write(dir.join("widget.css"), format!("{:32}", ".wg-v { color: red }")).unwrap();
+		package(dir).expect("the exact shared budget fits");
+		fs::write(dir.join("widget.css"), format!("{:33}", ".wg-v { color: red }")).unwrap();
+		assert!(package(dir).unwrap_err().contains("larger than 256 KiB"));
+
+		fs::write(dir.join("global.css"), "").unwrap();
+		fs::write(dir.join("widget.css"), "@keyframes shared { from { opacity: 0 } }").unwrap();
+		assert!(package(dir).is_err(), "a widget sheet cannot change global animations");
 	}
 
 	/// The package check counts an entry as the catalog decoder does: an

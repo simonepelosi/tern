@@ -205,6 +205,9 @@ pub struct EditorPolicy {
 	/// Shortcut of the file's location field, empty when unbound or taken in
 	/// the mode.
 	pub location_keys:      fn(&stencil_ui::Document, Mode) -> String,
+	/// Shortcut of Back (`false`) or Forward (`true`) through shown files,
+	/// empty when unbound or taken in the mode.
+	pub history_keys:       fn(&stencil_ui::Document, Mode, bool) -> String,
 	/// Host shortcut claims for the data views, even before focus enters them.
 	pub data_keys:          crate::data::KeyClaims,
 	/// Window waker handed to background decode/parse workers.
@@ -271,6 +274,11 @@ pub(crate) fn default_location_keys(_: &stencil_ui::Document, _: Mode) -> String
 	stencil_kit::primary_chord("L")
 }
 
+/// No keys: without a host, Back and Forward go nowhere.
+pub(crate) const fn default_history_keys(_: &stencil_ui::Document, _: Mode, _: bool) -> String {
+	String::new()
+}
+
 /// The shortcut to show for rendered Markdown `chord` at `node`.
 pub(crate) fn policy_markdown_keys(
 	doc: &stencil_ui::Document,
@@ -303,6 +311,7 @@ impl Default for EditorPolicy {
 			mode_keys:          DEFAULT_MODE_KEYS.clone(),
 			save_keys:          default_save_keys,
 			location_keys:      default_location_keys,
+			history_keys:       default_history_keys,
 			data_keys:          crate::data::KeyClaims::default(),
 			waker:              None,
 			open_value_editor:  None,
@@ -336,6 +345,7 @@ impl PartialEq for EditorPolicy {
 			&& self.mode_keys == other.mode_keys
 			&& std::ptr::fn_addr_eq(self.save_keys, other.save_keys)
 			&& std::ptr::fn_addr_eq(self.location_keys, other.location_keys)
+			&& std::ptr::fn_addr_eq(self.history_keys, other.history_keys)
 			&& self.data_keys == other.data_keys
 			&& opt_rc_eq(&self.waker, &other.waker)
 			&& opt_rc_eq(&self.open_value_editor, &other.open_value_editor)

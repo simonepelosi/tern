@@ -43,6 +43,7 @@ stencil-cfg.workspace = true
 gix.workspace = true
 stencil-files.workspace = true
 stencil-os.workspace = true
+url.workspace = true
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 sha2.workspace = true
@@ -52,6 +53,9 @@ ureq.workspace = true
 stencil-thread = { workspace = true, features = ["ureq"] }
 tokio.workspace = true
 # The working tree's change stamps (`read`), kept by reviews across runs.
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

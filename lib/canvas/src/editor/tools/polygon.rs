@@ -143,7 +143,7 @@ impl PolygonTool {
 			points,
 			stroke: stroke(core),
 			fill: core.style.fill,
-			label: Label { text: String::new(), style: core.style.text },
+			label: Label::new(String::new(), core.style.text),
 			fill_style: core.style.fill_style,
 			grown: DVec2::ZERO,
 		})

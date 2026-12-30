@@ -623,42 +623,46 @@ struct Lost {
 /// One open document's sync state.
 struct Doc {
 	/// Its host.
-	host:     HostId,
+	host:          HostId,
 	/// Its path (canonical once the hub answered).
-	path:     String,
+	path:          String,
 	/// The hub's handle (`None` until the open is answered).
-	handle:   Option<u64>,
+	handle:        Option<u64>,
 	/// The window's replica id at the hub.
-	replica:  u64,
+	replica:       u64,
 	/// Pending, in flight, acknowledged.
-	sync:     ot::Client,
+	sync:          ot::Client,
 	/// The hub version that matched the disk.
-	clean:    Option<u64>,
+	clean:         Option<u64>,
+	/// Text observed at that clean version, for edits still on the way.
+	checkpoint:    Option<(u64, Rope)>,
+	/// The latest observed replica matches its checkpoint.
+	at_checkpoint: bool,
 	/// The disk state the replica grew from (`None`: not known, or the disk
 	/// changed under it).
-	base:     Option<Disk>,
+	base:          Option<Disk>,
 	/// The replica holds the whole text.
-	loaded:   bool,
+	loaded:        bool,
 	/// What the hub last said of the loaded buffer, its version and size: a
 	/// text sent whole once more after it starts from there.
-	latest:   Option<(Meta, u64, u64)>,
+	latest:        Option<(Meta, u64, u64)>,
 	/// Its file was renamed after the open under way was asked.
-	astray:   bool,
+	astray:        bool,
 	/// A note's texts to give back to its hub, oldest first.
-	lost:     Vec<Lost>,
+	lost:          Vec<Lost>,
 	/// Asked to create the file when missing.
-	create:   bool,
+	create:        bool,
 	/// The size loading, for progress.
-	total:    u64,
+	total:         u64,
 	/// Requests waiting for the window's changes to be acknowledged.
-	held:     Vec<Held>,
+	held:          Vec<Held>,
 	/// It was read again and the app has not put its text back yet
 	/// ([`Files::settled`]): what is held waits for that too.
-	settling: bool,
+	settling:      bool,
 	/// A resume is answered by this ticket.
-	resuming: Option<u64>,
+	resuming:      Option<u64>,
 	/// The hub refused its changes.
-	refused:  bool,
+	refused:       bool,
 }
 
 /// The window's file contents on every host (see the [module docs](self)).
@@ -835,6 +839,8 @@ impl Files {
 			replica: 0,
 			sync: ot::Client::new(0),
 			clean: None,
+			checkpoint: None,
+			at_checkpoint: false,
 			base: None,
 			loaded: false,
 			latest: None,
@@ -1254,6 +1260,7 @@ impl Files {
 			return;
 		};
 		d.sync.local(changes);
+		d.at_checkpoint = false;
 		self.pump(doc);
 	}
 
@@ -1558,6 +1565,35 @@ impl Files {
 		self.docs.get(&doc).is_some_and(Doc::dirty)
 	}
 
+	/// Observes the window's current text after a local edit or once all
+	/// drained hub edits have been applied. `None` clears an unusable
+	/// checkpoint.
+	pub(crate) fn observe_text(&mut self, doc: u64, text: Option<&Rope>) {
+		let Some(d) = self.docs.get_mut(&doc) else {
+			return;
+		};
+		let Some((version, text)) = d
+			.clean
+			.zip(text)
+			.filter(|_| d.base.is_some() && d.loaded && d.resuming.is_none() && !d.is_note())
+		else {
+			d.checkpoint = None;
+			d.at_checkpoint = false;
+			return;
+		};
+		if version == d.sync.version() && d.sync.is_synced() {
+			if d.checkpoint.as_ref().is_none_or(|(at, _)| *at != version) {
+				d.checkpoint = Some((version, text.snapshot()));
+			}
+			d.at_checkpoint = true;
+		} else {
+			d.at_checkpoint = d
+				.checkpoint
+				.as_ref()
+				.is_some_and(|(at, saved)| *at == version && saved == text);
+		}
+	}
+
 	/// Stages `hunk` (a unified-diff hunk of `doc`'s text against its
 	/// index) into its repository's index; the answer comes as a
 	/// [`FileEvent::Git`] with `staged`.
@@ -1597,6 +1633,10 @@ impl Files {
 		let Some(d) = self.docs.get_mut(&doc) else {
 			return;
 		};
+		if matches!(held, Held::Save { .. }) {
+			d.checkpoint = None;
+			d.at_checkpoint = false;
+		}
 		d.held.push(held);
 		self.pump(doc);
 	}
@@ -1795,6 +1835,10 @@ impl Files {
 					// What was saved did not reach the file after all.
 					d.clean = None;
 				}
+				if !meta.clean && d.base != meta.disk {
+					d.checkpoint = None;
+					d.at_checkpoint = false;
+				}
 				if d.loaded {
 					d.latest = Some((meta.clone(), version, size));
 				}
@@ -1982,6 +2026,7 @@ impl Files {
 					self.resync(doc);
 					return;
 				};
+				d.at_checkpoint = false;
 				let origin = if origin == DISK {
 					Origin::Disk
 				} else if origin == REPLACE {
@@ -2018,8 +2063,13 @@ impl Files {
 						d.clean = Some(version);
 						d.base = disk;
 					},
-					DiskChange::Modified => d.base = None,
-					DiskChange::Deleted | DiskChange::Binary => {},
+					DiskChange::Modified | DiskChange::Deleted | DiskChange::Binary => {
+						d.checkpoint = None;
+						d.at_checkpoint = false;
+						if kind == DiskChange::Modified {
+							d.base = None;
+						}
+					},
 				}
 				// A note is never dirty, yet its text can be in conflict with
 				// its file.
@@ -2233,7 +2283,12 @@ impl Doc {
 
 	/// Whether the replica differs from the disk.
 	fn differs(&self) -> bool {
-		self.clean != Some(self.sync.version()) || !self.sync.is_synced()
+		(self.clean != Some(self.sync.version()) || !self.sync.is_synced())
+			&& !(self.at_checkpoint
+				&& self
+					.checkpoint
+					.as_ref()
+					.is_some_and(|(version, _)| self.clean == Some(*version)))
 	}
 
 	/// Whether it has text to give back to its hub.
@@ -2263,6 +2318,8 @@ impl Doc {
 		self.sync = ot::Client::new(version);
 		self.clean = meta.clean.then_some(version);
 		self.base = meta.disk;
+		self.checkpoint = None;
+		self.at_checkpoint = false;
 		self.loaded = false;
 		self.latest = None;
 		unsaved && (pending || !self.is_note())

@@ -5,7 +5,7 @@ use super::*;
 impl Canvas {
 	/// Forgets the multisampled shadows (the sample count changed).
 	pub(crate) fn drop_shadows(&mut self) {
-		self.targets.shadows.clear();
+		discard(self.targets.shadows.drain(..));
 		self.targets.shadow_index.clear();
 	}
 

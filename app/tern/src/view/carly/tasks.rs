@@ -839,25 +839,31 @@ pub fn add(app: &mut Tern, spec: Json, by: By) -> Result<TaskId, String> {
 /// Refuses a watch for a shell prompt's events (`command_started`,
 /// `command_finished`) on a block that runs its program directly (an agent
 /// block, a launched command): no prompt there sends them, so it would never
-/// fire. Its program's end comes as `agent_finished`.
+/// fire. An agent's end comes as `agent_finished`.
 fn prompt_events(app: &Tern, when: &When, pane: Option<u64>) -> Result<(), String> {
 	let (When::On { event, .. }, Some(pane)) = (when, pane) else {
 		return Ok(());
 	};
+	let Some(block) = app.session.pane(pane) else {
+		return Ok(());
+	};
 	if !matches!(event.as_str(), "command_started" | "command_finished")
-		|| app
-			.session
-			.pane(pane)
-			.is_none_or(|p| p.agent.command.is_none())
+		|| block.agent.command.is_none()
 	{
 		return Ok(());
 	}
 	let id = lua_id(pane);
-	Err(format!(
-		"on: block {id} runs its program directly, not at a shell prompt, so it sends no {event}; \
-		 for its end use cx.agents:get({id}):tocarly('finished', message), whose result says exited \
-		 or closed"
-	))
+	let mut why = format!(
+		"on: block {id} runs its program directly, not at a shell prompt, so it sends no {event}"
+	);
+	if block.is_agent() {
+		let _ = write!(
+			why,
+			"; for its end use cx.agents:get({id}):tocarly('finished', message), whose result says \
+			 exited or closed"
+		);
+	}
+	Err(why)
 }
 
 /// Edits a task using the same validation and dry run as Lua creation.
@@ -1328,8 +1334,11 @@ fn deliver(app: &mut Tern, events: &[Event]) {
 				json!({"pane":lua_id(*pane),"old":old,"new":new})
 			},
 			// Not an event task watches can name (`tern_carly::schedule`).
-			Event::ReviewChanged { .. }
+			Event::PaneExited { .. }
+			| Event::PaneAlertChanged { .. }
+			| Event::ReviewChanged { .. }
 			| Event::GitChanged { .. }
+			| Event::SettingsChanged
 			| Event::FloatMoved { .. }
 			| Event::SplitResized { .. }
 			| Event::ZoomChanged { .. }

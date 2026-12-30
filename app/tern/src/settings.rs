@@ -18,12 +18,13 @@ use std::{
 };
 
 pub use files::{
-	EditorConfigOverrides, IndentSetting, LanguageSettings, LineNumberSetting, ResolvedFileSettings,
-	WhitespaceSetting, format_rulers, parse_rulers,
+	EditorConfigOverrides, GitChangesSetting, IndentSetting, LanguageSettings, LineNumberSetting,
+	ResolvedFileSettings, WhitespaceSetting, WrapIndentSetting, format_rulers, parse_rulers,
 };
 pub use keybinds::{Binding, DEFAULT_PREFIX, KeymapPreset, OptionKey, QuickStyle};
 pub use layout::{
-	Gaps, Layout, PaneHeaders, ProgramSettings, TabOrientation, WelcomeIntro, random_intro,
+	Gaps, Layout, PaneHeaders, ProgramSettings, TabGrouping, TabOrientation, TabSorting,
+	WelcomeIntro, random_intro,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -555,6 +556,11 @@ pub struct Settings {
 	/// Whether github.com pull requests, issues and Actions runs open in a
 	/// GitHub block rather than as web pages (Settings › General › Links).
 	pub github_links:            bool = true,
+	/// Whether a click on a link to a remote pane's `localhost` forwards its
+	/// port and opens it in the default browser, wherever other web links
+	/// open (Settings › Hosts › Port forwarding). The link's menu offers it either
+	/// way.
+	pub forward_localhost_links: bool,
 	/// Which website data store new browser blocks start in (macOS and
 	/// Linux; other builds keep every page in the shared one).
 	pub browser_data:            BrowserData,
@@ -712,6 +718,15 @@ pub struct Settings {
 	pub omp_dir:                 String,
 	/// Where the tab list sits.
 	pub tabs:                    TabOrientation,
+	/// What the side tabs are grouped by (Settings › Appearance › Group side
+	/// tabs by): `view::vtabs`.
+	pub tab_grouping:            TabGrouping,
+	/// What each group's tabs are sorted by (Settings › Appearance › Sort side
+	/// tabs): `view::vtabs`.
+	pub tab_sorting:             TabSorting,
+	/// The status groups folded in the side tabs
+	/// ([`TabStatus::key`](crate::session::grouping::TabStatus::key)).
+	pub tab_statuses_folded:     Vec<String>,
 	/// Whether new windows start with their side tabs hidden until needed.
 	/// Each window keeps its own visibility in [`WindowChrome`].
 	pub tabs_autohide:           bool,
@@ -1517,6 +1532,8 @@ pub struct FileSettings {
 	pub wrap_code:                bool = PHONE,
 	/// Prose (Markdown, plain text) wraps long lines.
 	pub wrap_prose:               bool = true,
+	/// Display inset for soft-wrapped rows (`none`, `same`, `indent`).
+	pub wrap_indent:              WrapIndentSetting = WrapIndentSetting::Indent,
 	/// The code view shows line numbers (legacy toggle; synced with
 	/// [`Self::line_number_mode`]).
 	pub line_numbers:             bool = true,
@@ -1538,6 +1555,13 @@ pub struct FileSettings {
 	/// Whitespace rendering mode (`none`, `selection`, `boundary`, `trailing`,
 	/// `all`).
 	pub render_whitespace:        WhitespaceSetting = WhitespaceSetting::Selection,
+	/// How file editors show git changes: `full` in the text with the old
+	/// lines, `gutter` as gutter markers alone, `off` not at all. Git views
+	/// always show the full diff.
+	pub git_changes:              GitChangesSetting = GitChangesSetting::Full,
+	/// Toggling Git changes in the editor turns them off rather than to
+	/// gutter only: the quieter of the two last used.
+	pub git_changes_toggle_off:   bool,
 	/// Show inline git blame at the end of the primary caret's line.
 	pub git_blame_inline:         bool,
 	/// Show the age-tinted git blame lane in the gutter.
@@ -1827,6 +1851,19 @@ impl Settings {
 			}
 		}
 		saved::<Saved>().tray_icon
+	}
+
+	/// Reads a pane's first-run answers without waiting for queued window
+	/// saves.
+	#[cfg(desktop)]
+	pub(crate) fn saved_acp_answers() -> AcpAnswers {
+		#[derive(Default, Deserialize)]
+		#[serde(default)]
+		struct Saved {
+			agents: AcpAnswers,
+		}
+
+		saved::<Saved>().agents
 	}
 
 	/// The saved [`Settings::share_sessions`] alone, or the default: what
@@ -2227,8 +2264,9 @@ const RETIRED: &[&str] = &[
 
 /// Preferences a process answers once and every other keeps: a save that has
 /// not answered the first-run agent-CLI question leaves the file's answer
-/// alone, whichever window or pane wrote it (`agents.auto_acp`).
-const ANSWERED_ELSEWHERE: &[&str] = &["agents.auto_acp"];
+/// alone, whichever window or pane wrote it (`agents.auto_acp`, and
+/// `agents.feedback_mcp`, which the same alert offers).
+const ANSWERED_ELSEWHERE: &[&str] = &["agents.auto_acp", "agents.feedback_mcp"];
 
 /// `changes` ([`Settings::changes`]) with what the file's previous `old`
 /// text holds that the settings did not read ([`keep_unread`]).
@@ -2417,6 +2455,18 @@ mod writer;
 #[cfg(wasm)]
 fn local_storage() -> Option<web_sys::Storage> {
 	web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// A pane's first-run answers as saved ([`Settings::saved_acp_answers`]):
+/// the settings sheet shows them while its window has not answered itself.
+#[cfg(desktop)]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct AcpAnswers {
+	/// [`AgentSettings::auto_acp`](agents::AgentSettings::auto_acp).
+	pub auto_acp:     Option<bool>,
+	/// [`AgentSettings::feedback_mcp`](agents::AgentSettings::feedback_mcp).
+	pub feedback_mcp: Option<bool>,
 }
 
 /// The fields `T` reads of the saved `settings.json`, or `T`'s defaults

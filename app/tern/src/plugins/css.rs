@@ -1,7 +1,26 @@
 //! Plugin style sheets' `url()`s, resolved against the plugin's directory
 //! before the sheet parses, and confined to it.
 
-use std::{borrow::Cow, collections::HashSet, path::Path};
+use std::{borrow::Cow, cell::LazyCell, collections::HashSet, path::Path};
+
+use crate::session::hosts::HostId;
+
+/// The selector key shared by a widget and the sheet from its renderer.
+pub(crate) fn widget_source(host: HostId, plugin: &str, revision: u64) -> String {
+	format!("{host}/{plugin}/{revision:x}")
+}
+
+/// The scoped sheet for one package instance, if it has widget styles.
+pub(crate) fn widget_styles(
+	css: &str,
+	plugin: &str,
+	host: HostId,
+	dir: Option<&Path>,
+) -> Option<String> {
+	let revision = tern_plugins::widget::style_revision(css)?;
+	let source = widget_source(host, plugin, revision);
+	Some(tern_plugins::widget::scoped_styles(&resolve_urls(css, plugin, dir), &source))
+}
 
 /// What an unresolvable `url()` becomes: CSS's invalid URL, which loads
 /// nothing (the reason was logged here).
@@ -14,7 +33,9 @@ const INVALID: &str = "about:invalid";
 /// Absolute paths, other schemes, `..` and links out of `dir` are refused, as
 /// are missing files: each becomes [`INVALID`], with one warning per URL.
 pub fn resolve_urls<'a>(css: &'a str, plugin: &str, dir: Option<&Path>) -> Cow<'a, str> {
-	let root = dir.and_then(|d| dunce::canonicalize(d).ok());
+	// Looked up for a sheet that names a file only: `tern.css` calls this on
+	// the UI thread.
+	let root = LazyCell::new(|| dir.and_then(|d| dunce::canonicalize(d).ok()));
 	let mut warned = HashSet::new();
 	let mut refuse = |url: &str, why: &str| {
 		if warned.insert(url.to_owned()) {
@@ -27,7 +48,7 @@ pub fn resolve_urls<'a>(css: &'a str, plugin: &str, dir: Option<&Path>) -> Cow<'
 		if url.starts_with('#') || stencil_encoding::data_url::strip_scheme(url).is_some() {
 			return None;
 		}
-		let Some(root) = &root else {
+		let Some(root) = &*root else {
 			return refuse(url, "names a file of a plugin on another host (only data: URLs load)");
 		};
 		let Some(rel) = relative(url) else {

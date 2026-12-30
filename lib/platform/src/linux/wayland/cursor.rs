@@ -1,22 +1,28 @@
 //! Pointer cursors: named shapes through `wp_cursor_shape_v1`, else the
-//! user's cursor theme (`$XCURSOR_THEME`, `$XCURSOR_SIZE`) drawn on a cursor
-//! surface at the window's scale. A custom cursor, which neither has, is
+//! user's cursor theme (`$XCURSOR_THEME`, `$XCURSOR_SIZE`), loaded on a
+//! worker (its arrow stands in meanwhile) and drawn on a cursor surface at
+//! the window's scale. A custom cursor, which neither has, is
 //! drawn on that surface from its registered image (its fallback stands in
 //! without `wl_shm`).
 
 use std::{
 	cell::RefCell,
 	collections::{HashMap, hash_map::Entry},
+	sync::Arc,
 };
 
+use parking_lot::Mutex;
 use wayland_client::{
 	Connection,
 	protocol::{wl_buffer::WlBuffer, wl_pointer::WlPointer, wl_shm::WlShm, wl_surface::WlSurface},
 };
-use wayland_cursor::CursorTheme;
+use wayland_cursor::{CursorImageBuffer, CursorTheme};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
-use super::Conn;
+use super::{
+	super::{shared::Waker, theme_cursors::ThemeCursors},
+	Conn,
+};
 use crate::{Cursor, CursorId, custom_cursor};
 
 /// Theme cursors' size in points when `$XCURSOR_SIZE` is unset.
@@ -24,12 +30,9 @@ const DEFAULT_SIZE: u32 = 24;
 
 /// The cursor theme fallback's state.
 pub struct Cursors {
-	/// The connection themes load buffers on.
-	conn:    Connection,
-	/// Shared memory for theme buffers (`None`: no fallback).
-	shm:     Option<WlShm>,
-	/// Loaded themes by pixel size.
-	themes:  RefCell<Vec<(u32, CursorTheme)>>,
+	/// Theme cursors by pixel size and shape (`None` inside: the theme has
+	/// none); no fallback without shared memory for their buffers.
+	theme:   Option<ThemeCursors<(u32, Cursor), Option<CursorImageBuffer>>>,
 	/// The surface theme cursors are drawn on.
 	surface: RefCell<Option<WlSurface>>,
 	/// Custom cursor buffers by id, angle and buffer scale, drawn once each.
@@ -40,17 +43,16 @@ impl Cursors {
 	/// Nothing loaded yet.
 	pub fn new(conn: &Connection, shm: Option<WlShm>) -> Self {
 		Self {
-			conn: conn.clone(),
-			shm,
-			themes: RefCell::new(Vec::new()),
+			theme:   shm.map(|shm| ThemeCursors::new(loader(conn.clone(), shm))),
 			surface: RefCell::new(None),
-			custom: RefCell::new(HashMap::new()),
+			custom:  RefCell::new(HashMap::new()),
 		}
 	}
 
 	/// Shows `cursor` over the window under the pointer, drawn for its
-	/// `scale` when it comes from the theme.
-	pub fn apply(&self, wl: &Conn, scale: f64, cursor: Cursor) {
+	/// `scale` when it comes from the theme (the theme's arrow, or what is
+	/// shown, while that loads; `waker` hears when it has).
+	pub fn apply(&self, wl: &Conn, waker: &Arc<Waker>, scale: f64, cursor: Cursor) {
 		let seat = &wl.seat;
 		let pointer = seat.pointer.borrow();
 		let Some(pointer) = pointer.as_ref() else {
@@ -80,28 +82,14 @@ impl Cursors {
 			.and_then(|size| size.parse().ok())
 			.unwrap_or(DEFAULT_SIZE)
 			* scale;
-		let Some(shm) = &self.shm else {
+		let Some(theme) = &self.theme else {
 			return;
 		};
-		let mut themes = self.themes.borrow_mut();
-		if !themes.iter().any(|(s, _)| *s == size) {
-			let Ok(theme) = CursorTheme::load(&self.conn, shm.clone(), size) else {
-				return;
-			};
-			themes.push((size, theme));
-		}
-		let Some((_, theme)) = themes.iter_mut().find(|(s, _)| *s == size) else {
-			return;
-		};
-		let name = cursor.name();
-		let found = if theme.get_cursor(name).is_some() {
-			name
-		} else if theme.get_cursor("default").is_some() {
-			"default"
-		} else {
-			"left_ptr"
-		};
-		let Some(image) = theme.get_cursor(found).map(|c| &c[0]) else {
+		let Some(image) = theme
+			.get((size, cursor), waker)
+			.or_else(|| theme.get((size, Cursor::Default), waker))
+			.flatten()
+		else {
 			return;
 		};
 		let (width, height) = image.dimensions();
@@ -109,7 +97,7 @@ impl Cursors {
 		let mut surface = self.surface.borrow_mut();
 		let surface = surface.get_or_insert_with(|| wl.globals.compositor.create_surface(&wl.qh, 0));
 		surface.set_buffer_scale(scale as i32);
-		surface.attach(Some(&**image), 0, 0);
+		surface.attach(Some(&*image), 0, 0);
 		surface.damage_buffer(0, 0, width as i32, height as i32);
 		surface.commit();
 		pointer.set_cursor(serial, Some(&*surface), (x / scale) as i32, (y / scale) as i32);
@@ -151,6 +139,29 @@ impl Cursors {
 		let (x, y) = (look.hotspot.x, look.hotspot.y);
 		pointer.set_cursor(serial, Some(&*surface), x.round() as i32, y.round() as i32);
 		true
+	}
+}
+
+/// Loads cursors from the user's theme at a pixel size, by CSS name, else
+/// the arrow; reads the disk.
+fn loader(
+	conn: Connection,
+	shm: WlShm,
+) -> impl Fn((u32, Cursor)) -> Option<CursorImageBuffer> + Send + Sync + 'static {
+	// Loaded themes by pixel size. Only workers lock them.
+	let themes = Mutex::new(Vec::<(u32, CursorTheme)>::new());
+	move |(size, cursor)| {
+		let mut themes = themes.lock();
+		let at = if let Some(at) = themes.iter().position(|&(s, _)| s == size) {
+			at
+		} else {
+			themes.push((size, CursorTheme::load(&conn, shm.clone(), size).ok()?));
+			themes.len() - 1
+		};
+		let theme = &mut themes[at].1;
+		[cursor.name(), "default", "left_ptr"]
+			.into_iter()
+			.find_map(|name| theme.get_cursor(name).map(|cursor| cursor[0].clone()))
 	}
 }
 

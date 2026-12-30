@@ -136,6 +136,28 @@ mod tests {
 	}
 
 	#[test]
+	fn shared_parse_workers() {
+		// In the app, highlighting warms this pool before a window opens.
+		stencil_thread::pool(stencil_thread::Qos::User);
+		let first_text = Rope::from("fn first() {}");
+		let mut first =
+			TreeTracker::start(Some(Lang::Rust), None, 0, first_text.snapshot(), Wake::Noop);
+		let timeout = Duration::from_secs(2);
+		assert!(first.wait_for(0, timeout), "first document did not parse");
+
+		let mut second_text = Rope::from("fn second() {}");
+		let before = second_text.snapshot();
+		let mut second = TreeTracker::start(Some(Lang::Rust), None, 0, before.snapshot(), Wake::Noop);
+		let changes = ChangeSet::replace(before.len(), 3..9, "updated");
+		changes.apply(&mut second_text);
+		second.edit(1, &before, &second_text, &changes);
+		assert!(second.wait_for(1, timeout), "editing a second document did not parse");
+
+		assert_eq!(first.outline(0, &first_text).unwrap()[0].name, "first");
+		assert_eq!(second.outline(1, &second_text).unwrap()[0].name, "updated");
+	}
+
+	#[test]
 	fn ast_folds_work_across_rust_ts_python_go_and_json() {
 		// Rust: imports, struct, impl, fn, block comment.
 		let rust_src = "\

@@ -332,7 +332,7 @@ fn build_jump_top_menu(app: &Tern, id: u64) -> Vec<MenuItem> {
 				});
 			}),
 		MenuItem::new(stencil_i18n::tr!("disasm.jump_forward"))
-			.lead(Icon::Forward)
+			.lead(Icon::ChevR)
 			.sub(chord_sub(DisasmChord::Forward))
 			.disabled(!has_forward)
 			.on_click(move |doc: &mut Document| {

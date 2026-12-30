@@ -71,6 +71,8 @@ A file block is an editor. Open one with:
 | --- | --- |
 | **Save** | ⌘S (Ctrl+S) |
 | **Save as…** | ⌥⇧⌘S (Ctrl+Alt+Shift+S) |
+| **Find** | ⌘F (Ctrl+F) |
+| **Find and replace**, or the find bar's chevron | ⌥⌘F (Ctrl+Alt+F) |
 | **Go to line…** | ⌃G (Ctrl+G) |
 | **Wrap lines** | ⌥Z (Alt+Z) |
 | **Toggle Markdown source** | ⌘E (Ctrl+E) |

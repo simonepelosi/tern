@@ -68,7 +68,7 @@ pub enum World {
 	#[op("git-read")]
 	GitRead,
 	/// Waits until the path under the pointer has been checked for
-	/// existence.
+	/// existence and a followed link's file looked up.
 	///
 	/// The link modifier held, or a plain click opening links
 	/// ([`super::termlinks`]).
@@ -760,8 +760,8 @@ impl scenario::World for World {
 				app.session.by_hand(|s| s.resize(*d, floor));
 			},
 			Self::Tab(TabOp::New) => s.new_tab(),
-			Self::Tab(TabOp::Next) => s.cycle_tab(1),
-			Self::Tab(TabOp::Prev) => s.cycle_tab(-1),
+			Self::Tab(TabOp::Next) => super::vtabs::cycle(app, 1, false),
+			Self::Tab(TabOp::Prev) => super::vtabs::cycle(app, -1, false),
 			Self::Tab(TabOp::Close) => {
 				let active = s.nav.active;
 				s.close_tab(active);
@@ -1274,9 +1274,10 @@ fn git_read(app: &Tern) -> bool {
 		.is_none_or(|p| app.session.git.settled(&p.dir.path))
 }
 
-/// Whether the path under the pointer has been checked for existence.
+/// Whether the path under the pointer has been checked for existence, and a
+/// followed link's file looked up.
 fn link_read(app: &Tern) -> bool {
-	!super::termlinks::pending(app)
+	!super::termlinks::pending(app) && !super::file::looking_up(app)
 }
 
 /// Whether the focused pane's grid shows the text `expect` waits for on
@@ -1402,7 +1403,7 @@ fn surface_expected(app: &Tern) -> bool {
 /// script's rather than on whichever frame real time let them.
 #[cfg(desktop)]
 fn plugins_loaded(app: &Tern) -> bool {
-	app.session.plugins_quiet()
+	!app.plugins.reading() && app.session.plugins_quiet()
 }
 
 /// Whether the plugins `plugins fixtures` loaded have nothing under way:
@@ -2544,6 +2545,8 @@ impl Tern {
 			"menu": menus::is_open(self),
 			"layout": s.settings.layout.label().to_lowercase(),
 			"tab_orientation": if s.settings.tabs == crate::settings::TabOrientation::Vertical { "vertical" } else { "horizontal" },
+			"tab_grouping": s.settings.tab_grouping.key(),
+			"tab_sorting": s.settings.tab_sorting.key(),
 			"tab_badges": super::tabbar::numbers(self),
 			"widgets": super::widgets::state(self),
 			"pane_headers": s.settings.pane_headers.label(),

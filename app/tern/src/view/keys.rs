@@ -2052,6 +2052,40 @@ fn restart_ended(app: &mut Tern) -> bool {
 	true
 }
 
+/// Runs explicit Copy: local selections first, then the foreground program
+/// if it owns mouse selection and accepts kitty keyboard input.
+pub(super) fn copy_or_forward(app: &mut Tern, id: u64) -> bool {
+	if copy(app, id) || super::composer::run(app, EditCommand::Copy) {
+		return true;
+	}
+	if super::composer::focused_grid(app) != Some(id) {
+		return false;
+	}
+	let Some(pane) = app
+		.session
+		.pane_mut(id)
+		.filter(|p| p.alive() && !p.hibernated)
+	else {
+		return false;
+	};
+	let Some(term) = pane.term.as_ref() else {
+		return false;
+	};
+	let screen = term.screen();
+	if screen.at_prompt()
+		|| !screen.mouse_reporting()
+		|| screen.key_flags() == 0
+		|| term.deferring_input()
+		|| crate::program::Program::blocks_copy_forwarding(pane)
+	{
+		return false;
+	}
+	pane
+		.term
+		.as_mut()
+		.is_some_and(|term| term.press(stencil_term::Key::Char('c'), stencil_term::Mods::SUPER))
+}
+
 /// Copies pane `id`'s selection; the grid flashes it and raises its
 /// "Copied" chip. False when nothing is selected.
 pub fn copy(app: &mut Tern, id: u64) -> bool {
@@ -3232,6 +3266,104 @@ mod tests {
 		app.drain_deferred();
 		app.render();
 		assert!(!find::is_open(&app));
+	}
+
+	#[test]
+	fn terminal_copy_shortcut_reaches_the_program_only_without_a_local_selection() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let settings = crate::settings::Settings {
+			shell: String::from("/bin/sh"),
+			swap_ctrl_cmd: true,
+			..Default::default()
+		};
+		let keyboard = settings.keyboard();
+		let mut session = crate::session::Session::new(settings, dir.path().to_path_buf(), true);
+		let id = session.focus_id().unwrap();
+		let (_inbox, written) = crate::session::tests::heard_pane(&mut session, id);
+		let mut app = Tern::new(session);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		apply(&mut app);
+		app.render();
+		let input = app.stage.grid(&app.ui, id).unwrap().input();
+		app.ui.focus(input);
+		let shortcut = letter(
+			'c',
+			Held { ctrl: true, shift: true, ..Held::default() }.modifiers(keyboard.keymap()),
+		);
+		let set_program = |app: &mut Tern, line: Option<&str>, output: &[u8]| {
+			let pane = app.session.pane_mut(id).unwrap();
+			pane.commands.running = line.map(|line| crate::session::Running {
+				line:    line.into(),
+				started: stencil_time::clock::instant(),
+			});
+			let screen = pane.term.as_mut().unwrap().screen_mut();
+			screen.clear_selection();
+			screen.feed(output);
+			written.lock().clear();
+		};
+
+		set_program(&mut app, Some("pi"), b"\x1b[?1049h\x1b[?1002h\x1b[=1uowned selection");
+		type_key(&mut app, &shortcut);
+		assert_eq!(written.lock().as_slice(), b"\x1b[99;9u", "program-owned selection");
+		written.lock().clear();
+
+		app.session
+			.pane_mut(id)
+			.unwrap()
+			.term
+			.as_mut()
+			.unwrap()
+			.screen_mut()
+			.select((0, 0), (0, 4));
+		type_key(&mut app, &shortcut);
+		let mut requests = Vec::new();
+		app.ui.drain_host_requests(&mut requests);
+		assert!(
+			requests.iter().any(
+				|r| matches!(r, stencil_ui::HostRequest::Clipboard { text, .. } if text == "owned")
+			)
+		);
+		assert!(written.lock().is_empty(), "local selection took priority");
+
+		for line in [
+			"claude --add-dir /src/code",
+			"claude --resume git",
+			"codex explain this more",
+			"wsl codex explain this more",
+		] {
+			set_program(&mut app, Some(line), b"");
+			type_key(&mut app, &shortcut);
+			assert_eq!(written.lock().as_slice(), b"\x1b[99;9u", "{line} must receive Super+C");
+		}
+
+		for line in [
+			"nvim",
+			"nvim CLAUDE.md",
+			"wsl nvim",
+			"wsl nvim claude",
+			"ssh box nvim",
+			r#"wsl "/usr/bin/nvim""#,
+			"ssh box",
+			"tmux",
+		] {
+			set_program(&mut app, Some(line), b"\x1b[?1049l\x1b[?1049h\x1b[?1002h\x1b[=1u");
+			type_key(&mut app, &shortcut);
+			assert!(written.lock().is_empty(), "{line} must not receive Super+C");
+		}
+		set_program(&mut app, Some("pi"), b"\x1b[?1002l");
+		type_key(&mut app, &shortcut);
+		assert!(written.lock().is_empty(), "no mouse reporting");
+		set_program(&mut app, Some("pi"), b"\x1b[?1002h\x1b[=0u");
+		type_key(&mut app, &shortcut);
+		assert!(written.lock().is_empty(), "no kitty keyboard protocol");
+
+		set_program(
+			&mut app,
+			Some("pi"),
+			b"\x1b[?1049l\x1b[?1002h\x1b[=1u\x1b]133;A\x07$ \x1b]133;B\x07",
+		);
+		type_key(&mut app, &shortcut);
+		assert!(written.lock().is_empty(), "nothing typed at the shell prompt");
 	}
 
 	#[test]

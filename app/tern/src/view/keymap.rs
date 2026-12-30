@@ -589,7 +589,8 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("shift+cmd+b", Action::Run(Command::NewBrowserBlock)),
 	("alt+shift+cmd+b", Action::Run(Command::NewBrowserPip)),
 	("alt+cmd+g", Action::Run(Command::NewGitBlock)),
-	// PCs' Ctrl+Alt+Shift+F searches the project (below): X for Explorer.
+	// ⌥⌘F falls back to Files outside Find and Replace views. PCs'
+	// Ctrl+Alt+Shift+F searches the project (below): X for Explorer.
 	("apple:alt+cmd+f", Action::Run(Command::NewFilesBlock)),
 	("pc:ctrl+alt+shift+x", Action::Run(Command::NewFilesBlock)),
 	#[cfg(native)]
@@ -1179,7 +1180,11 @@ impl Keymap {
 				.chain(disasm),
 		);
 		for (_, actions) in &mut rows {
-			actions.sort_by_key(|a| !matches!(a, Action::Board(_) | Action::Canvas(_)));
+			actions.sort_by_key(|a| match a {
+				Action::Board(_) | Action::Canvas(_) => 0,
+				Action::Run(Command::NewFilesBlock) => 2,
+				_ => 1,
+			});
 		}
 		map.over(rows, Under::Dropped);
 		for table in presets::tables(settings.keymap) {
@@ -2664,6 +2669,21 @@ mod tests {
 			Action::Run(Command::Sidebar),
 		]);
 		assert_eq!(map.get(&keys("ctrl+a")), []);
+	}
+
+	#[test]
+	fn option_command_f_reaches_find_and_replace_before_opening_a_files_block() {
+		let (map, _) = Keymap::on(Keyboard::Apple, &Settings::default(), &PluginKeys::default());
+		let chord = keys("alt+cmd+f");
+		let actions = map.get(&chord);
+		for action in [
+			Action::Code(CodeChord::Find(true)),
+			Action::Notebook(NotebookChord::FindReplace),
+			Action::Sqlite(SqliteChord::Browse(sqlite::browse::Key::Replace)),
+			Action::Run(Command::NewFilesBlock),
+		] {
+			assert!(runs(actions, &action), "⌥⌘F never reaches {action:?}; candidates: {actions:?}");
+		}
 	}
 
 	#[test]

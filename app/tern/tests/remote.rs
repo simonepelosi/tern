@@ -25,7 +25,7 @@
 #![cfg(unix)]
 
 use std::{
-	io::{BufRead as _, BufReader},
+	io::{BufRead as _, BufReader, Read as _, Write as _},
 	os::unix::fs::PermissionsExt as _,
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
@@ -704,7 +704,6 @@ fn tunnel(
 	client: std::net::TcpStream,
 	seen: &parking_lot::Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
-	use std::io::Write as _;
 	let mut reader = BufReader::new(client.try_clone()?);
 	let mut head = Vec::new();
 	loop {
@@ -1822,7 +1821,6 @@ mod system {
 				let _ = std::fs::write(&path, before);
 			});
 		} else {
-			use std::io::Write as _;
 			std::fs::OpenOptions::new()
 				.write(true)
 				.create_new(true)
@@ -2004,10 +2002,11 @@ fn a_host_halfs_widget_shows_in_a_remote_windows_bar_and_follows_the_host() {
 	authorize(&dir, &[&me]);
 	let plugin = dir.join("server/plugins/kata");
 	std::fs::create_dir_all(&plugin).expect("the plugin's directory");
-	let manifest =
-		"schema = 1\nid = \"kata\"\nname = \"Kata\"\nversion = \"1\"\nhost = \"host.luau\"\n";
+	let manifest = "schema = 1\nid = \"kata\"\nname = \"Kata\"\nversion = \"1\"\nhost = \
+	                \"host.luau\"\nwidget_styles = [\"widget.css\"]\n";
 	std::fs::write(plugin.join("plugin.toml"), manifest).expect("a manifest");
 	std::fs::write(plugin.join("host.luau"), KATA).expect("a host entry");
+	std::fs::write(plugin.join("widget.css"), ".wg-v { background-color: red }").unwrap();
 	let (server, _home) = serve_home(&dir);
 
 	let settings =
@@ -2037,8 +2036,22 @@ fn a_host_halfs_widget_shows_in_a_remote_windows_bar_and_follows_the_host() {
 	view_until(&mut app, "the widget after the host held a run", |app| {
 		bar(app).filter(|text| text.contains("1 held"))
 	});
-	let view = tern::plugins::widget(&app, "kata", "held", None).expect("a view");
-	assert_eq!(view.tone.as_deref(), Some("accent"));
+	let render = tern::plugins::widget(&app, "kata", "held", None).expect("a view");
+	assert_eq!(render.view.tone.as_deref(), Some("accent"));
+	app.ui.update(0.0);
+	let label = app
+		.ui
+		.query_all("#widgetbar [data-widget='kata/held'] .wg-v")
+		.unwrap()[0];
+	assert_eq!(
+		app.ui
+			.node(label)
+			.style()
+			.computed
+			.color(stencil_ui::css::Property::BackgroundColor),
+		stencil_ui::color::Rgba::from_u32(0xff0000),
+		"the live renderer gets its stylesheet from the daemon",
+	);
 }
 
 #[test]
@@ -2499,4 +2512,121 @@ fn phone_renames_connected_and_saved_hosts_sharing_an_ip_without_reconnecting() 
 
 fn app_row_name(app: &Tern, node: stencil_ui::NodeId) -> String {
 	app.ui.text_content(node)
+}
+
+/// The answer to a `GET` of `url` (an `http:` address on this machine) with
+/// cookie `cookie`, its head and body.
+fn fetch(url: &str, cookie: &str) -> String {
+	let (at, path) = url
+		.strip_prefix("http://")
+		.and_then(|rest| rest.split_once('/'))
+		.expect("an address with a path");
+	let mut stream = std::net::TcpStream::connect(at).expect("it listens");
+	stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+	write!(stream, "GET /{path} HTTP/1.1\r\nHost: {at}\r\nCookie: {cookie}\r\n\r\n")
+		.expect("a request");
+	let mut answer = String::new();
+	stream.read_to_string(&mut answer).expect("an answer");
+	answer
+}
+
+/// The default browser loads a page of the host's `localhost` through a port
+/// of this machine's loopback, its path and query kept and the forward's
+/// cookie kept from the page's server; the port closes with the host.
+#[test]
+fn a_page_of_the_hosts_localhost_reaches_the_default_browser() {
+	let (_scratch, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let (server, _home) = serve_home(&dir);
+	let mut app = window(&dir);
+	let host = attach(&mut app, &dir, &server);
+
+	// The dev server on the host, which is this machine: its port is taken
+	// here.
+	let dev = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+	let port = dev.local_addr().expect("addr").port();
+	let (seen, requests) = flume::unbounded();
+	stencil_thread::Builder::new("dev-server", stencil_thread::Qos::User)
+		.spawn(move || {
+			while let Ok((mut stream, _)) = dev.accept() {
+				let mut head = Vec::new();
+				while !head.ends_with(b"\r\n\r\n") {
+					let mut byte = [0];
+					if stream.read_exact(&mut byte).is_err() {
+						break;
+					}
+					head.push(byte[0]);
+				}
+				let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+				if seen
+					.send(String::from_utf8_lossy(&head).into_owned())
+					.is_err()
+				{
+					return;
+				}
+			}
+		})
+		.expect("spawn");
+
+	let url = format!("http://127.0.0.1:{port}/app/?tab=2&q=a%20b");
+	let page = app.session.forward_page(host, &url).expect("forwarded");
+	assert_eq!((page.port, page.fresh), (port, true));
+	assert_ne!(page.local, port, "the dev server holds it");
+
+	let opened = fetch(&page.url, "theme=dark");
+	let header = |name: &str| {
+		opened
+			.lines()
+			.find_map(|line| line.strip_prefix(name))
+			.unwrap_or_else(|| panic!("no {name}{opened}"))
+	};
+	let location = header("Location: ");
+	assert_eq!(location, format!("http://127.0.0.1:{}/app/?tab=2&q=a%20b", page.local));
+	let cookie = header("Set-Cookie: ").split(';').next().expect("a cookie");
+	let answer = fetch(location, &format!("theme=dark; {cookie}"));
+	assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("hello"), "{answer}");
+	let request = requests.recv_timeout(WAIT).expect("the dev server heard");
+	assert!(request.starts_with("GET /app/?tab=2&q=a%20b HTTP/1.1\r\n"), "{request}");
+	assert!(request.contains("Cookie: theme=dark\r\n"), "{request}");
+	assert!(fetch(location, "theme=dark").starts_with("HTTP/1.1 403 "));
+	assert!(requests.is_empty(), "a refused request goes nowhere");
+
+	let again = app.session.forward_page(host, &url).expect("forwarded");
+	assert_eq!((again.local, again.fresh), (page.local, false));
+
+	// Settings › Hosts lists the forward and its ✕ stops it, with a
+	// connection still open through it; the port can be forwarded again.
+	let closes = |port: u16| {
+		let deadline = Instant::now() + WAIT;
+		while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+			assert!(Instant::now() < deadline, "port {port} still listens");
+			thread::sleep(Duration::from_millis(20));
+		}
+	};
+	let mut open = std::net::TcpStream::connect(("127.0.0.1", page.local)).expect("it listens");
+	open.set_read_timeout(Some(WAIT)).expect("a timeout");
+	view::prefs::open(&mut app, Some(view::prefs::Page::Hosts));
+	let row = format!("127.0.0.1:{port} → localhost:{}", page.local);
+	let listed = |app: &Tern| {
+		app.ui
+			.query_all(".tn-pk-fp")
+			.expect("a selector")
+			.into_iter()
+			.any(|n| app.ui.text_content(n) == row)
+	};
+	view_until(&mut app, "the forward listed", |app| listed(app).then_some(()));
+	let stop = app
+		.ui
+		.query_all(&format!("[aria-label=\"Stop forwarding 127.0.0.1:{port}\"]"))
+		.expect("a selector")[0];
+	app.ui.click(stop);
+	view_until(&mut app, "the forward gone", |app| (!listed(app)).then_some(()));
+	closes(page.local);
+	assert_eq!(open.read(&mut [0]).ok(), Some(0), "its open connection ends");
+
+	let page = app.session.forward_page(host, &url).expect("forwarded");
+	assert!(page.fresh);
+	app.session.detach_host(host);
+	closes(page.local);
 }

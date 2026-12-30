@@ -219,7 +219,7 @@ impl Gesture for GeoTool {
 			h:          1.0,
 			stroke:     stroke(core),
 			fill:       core.style.fill.filter(|_| !self.form.is_open()),
-			label:      Label { text: String::new(), style: core.style.text },
+			label:      Label::new(String::new(), core.style.text),
 			fill_style: core.style.fill_style,
 			grown:      DVec2::ZERO,
 		};

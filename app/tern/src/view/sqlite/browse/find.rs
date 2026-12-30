@@ -12,8 +12,12 @@
 //! A browser tab has no regex engine of its own: there Replace too runs on
 //! the engine, over the current cell.
 
-use stencil_code::find::{
-	FindAction, FindBar as SharedFindBar, FindDirection, FindOption, FindSkin, Mode, ReplaceScope,
+use stencil_code::{
+	CodePolicy,
+	find::{
+		FindAction, FindBar as SharedFindBar, FindDirection, FindOption, FindSkin, Mode, ReplaceScope,
+	},
+	keys::Chord as CodeChord,
 };
 #[cfg(native)]
 use stencil_db::sqlite::{
@@ -30,31 +34,33 @@ use stencil_kit::FieldHandle;
 use stencil_ui::{Document, NodeId};
 
 use super::{SqliteView, tab, with_current};
-use crate::view::Tern;
+use crate::view::{
+	Tern,
+	keymap::{self, SqliteChord},
+	keys::code_keys,
+};
 
 /// The find & replace bar.
 pub struct FindBar {
 	/// Container of the find controls.
-	root:      NodeId,
+	root:    NodeId,
 	/// Shared find controls.
-	bar:       SharedFindBar,
+	bar:     SharedFindBar,
 	/// The find field.
-	field:     FieldHandle,
+	field:   FieldHandle,
 	/// The replace field.
-	with:      FieldHandle,
+	with:    FieldHandle,
 	/// The options.
-	options:   Options,
+	options: Options,
 	/// Shown.
-	open:      bool,
-	/// The replace row shows.
-	replacing: bool,
+	open:    bool,
 	/// The last search found nothing (or the pattern is bad): the field
 	/// turns red.
-	failed:    Option<String>,
+	failed:  Option<String>,
 	/// The search in flight.
-	pending:   Option<Ticket>,
+	pending: Option<Ticket>,
 	/// What was shown, to skip unchanged syncs.
-	shown:     Option<(bool, bool, Options, Option<String>)>,
+	shown:   Option<(bool, Options, Option<String>)>,
 }
 
 impl FindBar {
@@ -67,6 +73,11 @@ impl FindBar {
 		}
 	}
 
+	/// The bar's root while it is open.
+	pub fn open_root(&self) -> Option<NodeId> {
+		self.bar.open_root()
+	}
+
 	/// Whether a search runs.
 	pub const fn busy(&self) -> bool {
 		self.pending.is_some()
@@ -76,7 +87,7 @@ impl FindBar {
 	pub fn state(&self) -> serde_json::Value {
 		serde_json::json!({
 			"open": self.open,
-			"replacing": self.replacing,
+			"replacing": self.bar.replacing(),
 			"case": self.options.case,
 			"whole": self.options.whole,
 			"regex": self.options.regex,
@@ -90,6 +101,15 @@ impl FindBar {
 pub fn mount(ui: &mut Document, root: NodeId, id: u64) -> FindBar {
 	let bar = SharedFindBar::mount(ui, root, FindSkin::EDITOR, true);
 	let nodes = bar.nodes();
+	ui.provide(nodes.root, CodePolicy {
+		keys: |doc, chord| match chord {
+			CodeChord::Find(true) => {
+				keymap::shown_label(&keymap::Action::Sqlite(SqliteChord::Browse(super::Chord::Replace)))
+			},
+			chord => code_keys(doc, chord),
+		},
+		..CodePolicy::default()
+	});
 	ui.set_attr(nodes.within, "hidden", true);
 	ui.set_attr(nodes.word, "title", tr!("sqlite.browse_find.whole_cell"));
 	ui.set_text(nodes.word, &tr!("sqlite.browse_find.whole_cell"));
@@ -114,6 +134,7 @@ pub fn mount(ui: &mut Document, root: NodeId, id: u64) -> FindBar {
 				ReplaceScope::All => replace_all(app, id),
 			},
 			FindAction::OpenReplace => open(app, id, true),
+			FindAction::ToggleReplace => toggle_replace(app, id),
 			FindAction::SubmitGoto => {},
 		});
 		true
@@ -135,7 +156,6 @@ pub fn mount(ui: &mut Document, root: NodeId, id: u64) -> FindBar {
 		with,
 		options: Options::default(),
 		open: false,
-		replacing: false,
 		failed: None,
 		pending: None,
 		shown: None,
@@ -150,7 +170,7 @@ fn ui_set_find_label(ui: &mut Document, input: NodeId) {
 /// Brings the bar up to date.
 pub fn sync(ui: &mut Document, view: &mut SqliteView) {
 	let bar = &mut view.browse.find;
-	let key = (bar.open, bar.replacing, bar.options, bar.failed.clone());
+	let key = (bar.open, bar.options, bar.failed.clone());
 	if bar.shown.as_ref() == Some(&key) {
 		return;
 	}
@@ -177,10 +197,19 @@ pub fn open(app: &mut Tern, id: u64, replacing: bool) {
 	};
 	let bar = &mut view.browse.find;
 	bar.open = true;
-	bar.replacing = replacing || bar.replacing && bar.open;
-	bar.bar.show(&mut app.ui, Mode::Find, bar.replacing, None);
+	bar.bar.show(&mut app.ui, Mode::Find, replacing, None);
 	ui_set_find_label(&mut app.ui, bar.bar.nodes().query);
 	app.render();
+}
+
+/// Shows or hides the replace row.
+fn toggle_replace(app: &mut Tern, id: u64) {
+	if let Some(view) = app
+		.stage
+		.registered_mut::<crate::view::sqlite::SqliteView>(id)
+	{
+		view.browse.find.bar.toggle_replace(&mut app.ui);
+	}
 }
 
 /// Closes the bar; the grid takes focus back.
@@ -192,7 +221,6 @@ pub fn close(app: &mut Tern, id: u64) {
 		let bar = &mut view.browse.find;
 		bar.open = false;
 		bar.bar.hide(&mut app.ui);
-		bar.replacing = false;
 		bar.failed = None;
 		bar.pending = None;
 	}

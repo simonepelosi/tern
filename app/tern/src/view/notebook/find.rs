@@ -26,8 +26,10 @@
 
 use std::ops::Range;
 
-use stencil_code::find::{
-	FindAction, FindBar, FindDirection, FindOption, FindSkin, ReplaceScope, thousands,
+use stencil_code::{
+	CodePolicy,
+	find::{FindAction, FindBar, FindDirection, FindOption, FindSkin, ReplaceScope, thousands},
+	keys::Chord as CodeChord,
 };
 use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;
@@ -37,7 +39,6 @@ use stencil_textbuf::{
 	search::{Matcher, Query},
 };
 use stencil_ui::{Document, NodeId, ScrollBehavior, ScrollBlock, ui};
-use tern_icons::Icon;
 
 use super::{
 	Caret, Focus, NotebookView, contents,
@@ -46,6 +47,7 @@ use super::{
 use crate::view::{
 	Tern,
 	keymap::{self, NotebookChord},
+	keys::code_keys,
 };
 
 /// The most matches a search keeps.
@@ -189,8 +191,6 @@ pub struct Find {
 	bar:       Option<FindBar>,
 	/// Open.
 	open:      bool,
-	/// The replace row shows.
-	replacing: bool,
 	/// The options.
 	opts:      Options,
 	/// The query's matcher (`None`: empty or invalid).
@@ -224,6 +224,11 @@ pub struct Find {
 }
 
 impl Find {
+	/// The bar's root while it is open.
+	pub fn open_root(&self) -> Option<NodeId> {
+		self.bar.as_ref().filter(|_| self.open).map(FindBar::root)
+	}
+
 	/// `3 of 12`, `12`, `No results`, `10,000+`; empty without a query.
 	fn label(&self) -> String {
 		if self.matcher.is_none() {
@@ -338,13 +343,16 @@ pub fn open(app: &mut Tern, id: u64, replacing: bool) {
 		view.find.bar = Some(mount(ui, main, id));
 	}
 	let find = &mut view.find;
+	let was_open = find.open;
+	find.open = true;
+	if replacing && let Some(bar) = &mut find.bar {
+		bar.set_replacing(ui, true);
+	}
+	find.patch_bar(ui);
 	let Some(bar) = &find.bar else {
 		return;
 	};
-	let was_open = find.open;
-	find.open = true;
-	find.replacing |= replacing;
-	find.patch_bar(ui);
+	bar.refresh_keys(ui);
 	if let Some(seed) = &seed {
 		bar.set_query(ui, seed);
 	}
@@ -399,22 +407,11 @@ impl Find {
 		let nodes = bar.nodes();
 		let error = self.error.as_deref();
 		ui!(patch doc, nodes.root =>
-			<div class="nb-find" class:on={self.open} class:rep={self.replacing}
+			<div class="nb-find" class:on={self.open}
 				class:erred={error.is_some()} aria-label={tr!("blocks.notebook.find_in_notebook")}>
 				{nodes.row}
 				{nodes.replace_row}
 				<div class="nb-find-err" role="alert">{error.unwrap_or_default()}</div>
-			</div>
-		);
-		ui!(patch doc, nodes.row =>
-			<div>
-				<button class="ed-fb nb-find-more"
-					title={tr!(
-						"blocks.notebook.toggle_replace_f",
-						shortcut = keymap::shown_label(&keymap::Action::Notebook(NotebookChord::FindReplace))
-					)} aria-label={tr!("blocks.notebook.toggle_replace")}
-					aria-expanded={if self.replacing { "true" } else { "false" }}
-					on:click={FindAction::OpenReplace}><i:chev-r/></button>
 			</div>
 		);
 		ui!(patch doc, nodes.count =>
@@ -439,6 +436,15 @@ impl Find {
 fn mount(doc: &mut Document, parent: NodeId, id: u64) -> FindBar {
 	let find = FindBar::mount(doc, parent, FindSkin::EDITOR, true);
 	let nodes = find.nodes();
+	doc.provide(nodes.root, CodePolicy {
+		keys: |doc, chord| match chord {
+			CodeChord::Find(true) => {
+				keymap::shown_label(&keymap::Action::Notebook(NotebookChord::FindReplace))
+			},
+			chord => code_keys(doc, chord),
+		},
+		..CodePolicy::default()
+	});
 	doc.remove_attr(nodes.within, "disabled");
 	doc.set_attr(nodes.within, "title", tr!("blocks.notebook.search_outputs_too"));
 	doc.set_text(nodes.within, &tr!("blocks.notebook.out"));
@@ -459,7 +465,7 @@ fn mount(doc: &mut Document, parent: NodeId, id: u64) -> FindBar {
 			FindAction::Close => close(app, id),
 			FindAction::Replace(scope) => replace(app, id, scope == ReplaceScope::All),
 			FindAction::SubmitGoto => {},
-			FindAction::OpenReplace => toggle_replace(app, id),
+			FindAction::OpenReplace | FindAction::ToggleReplace => toggle_replace(app, id),
 		});
 		true
 	});
@@ -534,16 +540,8 @@ fn toggle_replace(app: &mut Tern, id: u64) {
 	let Some(view) = stage.registered_mut::<crate::view::notebook::NotebookView>(id) else {
 		return;
 	};
-	let find = &mut view.find;
-	find.replacing = !find.replacing;
-	find.patch_bar(ui);
-	if let Some(bar) = &find.bar {
-		let nodes = bar.nodes();
-		ui.focus(if find.replacing {
-			nodes.replace
-		} else {
-			nodes.query
-		});
+	if let Some(bar) = &mut view.find.bar {
+		bar.toggle_replace(ui);
 	}
 }
 

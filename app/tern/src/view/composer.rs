@@ -615,7 +615,7 @@ fn submits_prompt(pane: &Pane, key: TermKey, mods: Mods) -> bool {
 	let send = match (key, mods) {
 		(TermKey::Enter, Mods::EMPTY) => true,
 		(TermKey::Enter | TermKey::Char('q'), Mods::CTRL) => {
-			surfaces.app() == Some("omp") || pane.status_app() == Some("omp")
+			surfaces.app() == Some("omp") || pane.with_screen_summary(|s| s.status_app == Some("omp"))
 		},
 		_ => false,
 	};

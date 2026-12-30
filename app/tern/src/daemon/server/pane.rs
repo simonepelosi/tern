@@ -379,6 +379,7 @@ impl Daemon {
 			client.view.forget(pane);
 		}
 		self.windows.checkouts.remove(&pane);
+		self.windows.terminals.remove(&pane);
 		self.prompts.close(pane);
 		dropped
 	}

@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+use smallvec::SmallVec;
+
 use super::*;
 
 /// Drains the file service's events into the documents and hands landed
@@ -16,17 +18,12 @@ pub fn poll(app: &mut Tern) {
 	}
 	let events: Vec<FileEvent> = app.files.client.poll().collect();
 	let mut render = poll_io(app);
+	render |= editorconfig::land(&mut app.files);
 	render |= open_drafts(app);
 	if events.is_empty() && !render {
 		return;
 	}
-	for event in events {
-		if app.files.hold && held_back(&app.files, &event) {
-			app.files.held.push(event);
-			continue;
-		}
-		render |= apply(app, event, now);
-	}
+	render |= apply_batch(app, events, now);
 	render |= open_drafts(app);
 	// Loads that ended let the handles' waiting text and saves go.
 	render |= flush_handles(app);
@@ -46,14 +43,64 @@ pub fn hold_loads(app: &mut Tern, hold: bool) {
 		return;
 	}
 	let now = app.ui.now;
-	let mut render = false;
-	for event in std::mem::take(&mut app.files.held) {
-		render |= apply(app, event, now);
-	}
+	let events = std::mem::take(&mut app.files.held);
+	let mut render = apply_batch(app, events, now);
 	render |= flush_handles(app);
 	if render {
 		app.render();
 	}
+}
+
+/// Applies the batch before recording checkpoints: the client has already
+/// advanced to the last hub revision in it.
+fn apply_batch(app: &mut Tern, events: Vec<FileEvent>, now: f64) -> bool {
+	let mut observed = SmallVec::<[u64; 4]>::new();
+	let mut render = false;
+	for event in events {
+		if app.files.hold && held_back(&app.files, &event) {
+			app.files.held.push(event);
+			continue;
+		}
+		match &event {
+			FileEvent::Loaded { doc }
+			| FileEvent::Meta { doc, first: false, .. }
+			| FileEvent::Edited { doc, .. }
+			| FileEvent::Saved { doc, .. }
+			| FileEvent::Changed { doc, .. }
+			| FileEvent::SaveFailed { doc, .. } => observed.push(*doc),
+			_ => {},
+		}
+		render |= apply(app, event, now);
+	}
+	observed.sort_unstable();
+	observed.dedup();
+	for doc in observed {
+		let dirty = app.files.client.dirty(doc);
+		let observed_dirty = observe_text(&mut app.files, doc);
+		if dirty != observed_dirty {
+			mark_dirty(app, doc, observed_dirty);
+			render = true;
+		}
+		if !observed_dirty && let Some(d) = app.files.doc_mut(doc) {
+			d.edited = false;
+			d.auto_at = None;
+		}
+	}
+	render
+}
+
+/// Shares the window's text with the client, not a second editable copy.
+pub(super) fn observe_text(files: &mut Files, doc: u64) -> bool {
+	let Files { client, docs, doc_index, .. } = files;
+	let text = doc_index.get(&doc).and_then(|&i| {
+		let d = &docs[i];
+		(d.load == Load::Ready && d.bar == Bar::None && d.saving.is_none() && d.savers.is_empty())
+			.then_some(d.text.as_ref())
+			.flatten()
+			.map(|text| text.borrow())
+	});
+	client.observe_text(doc, text.as_ref().map(|text| &text.text));
+	client.dirty(doc)
 }
 
 /// Whether `event` waits while loads are held: what reaches a document

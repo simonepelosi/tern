@@ -3,7 +3,7 @@
 //! A toast names the scope (`Replaced 2 in sample.rs`) and its Undo runs
 //! the view's own undo.
 
-use stencil_code::{Undoable, keys::Chord};
+use stencil_code::Undoable;
 
 use crate::view::{
 	Tern, phone, phone_sheet,
@@ -25,8 +25,8 @@ pub(super) fn offer(app: &mut Tern, id: u64, slot: u32, what: Undoable) {
 		.map_or_else(|| "the file".to_owned(), |n| n.to_string_lossy().into_owned());
 	let text = scope(what, &name);
 	phone_sheet::undo_toast(app, &text, move |app| {
-		if let Some(code) = super::views::code_handle(app, id) {
-			stencil_code::run_chord(&mut app.ui, code, Chord::Undo);
+		if let Some(file) = super::views::file_handle(app, id) {
+			stencil_editor::file::undo(&mut app.ui, file.root(), false);
 		}
 		touch::haptic(app, Haptic::Light);
 	});

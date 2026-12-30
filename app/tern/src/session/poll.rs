@@ -228,6 +228,7 @@ impl Session {
 						let Some(run) = pane.commands.running.take() else {
 							continue;
 						};
+						Self::refresh_remotes(&mut self.side_groups, pane.id, &pane.dir.path);
 						// The command may have committed, staged or checked out.
 						#[cfg(native)]
 						if local {
@@ -510,13 +511,20 @@ impl Session {
 		screens |= self.retry_lens_views(Instant::now());
 		for (id, status, was_agent) in exits {
 			tracing::debug!(id, status, "pane program exited");
+			let pane = self.pane(id);
+			let unsent = pane.is_some_and(|p| p.unsent.is_some());
+			if pane.is_some_and(|p| p.exited.is_none()) {
+				self
+					.plugin
+					.events
+					.push(crate::plugins::Event::PaneExited { pane: id, status });
+			}
 			if was_agent {
 				self
 					.plugin
 					.events
 					.push(crate::plugins::Event::AgentFinished { pane: id, end: TurnEnd::Exited });
 			}
-			let unsent = self.pane(id).is_some_and(|p| p.unsent.is_some());
 			if !unsent && self.end_session_on_success(id, status) {
 				continue;
 			}

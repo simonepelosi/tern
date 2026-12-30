@@ -30,6 +30,8 @@ use stencil_hash::HashMap;
 #[cfg(portable)]
 use stencil_hash::HashSet;
 use stencil_math::Rect;
+#[cfg(portable)]
+use stencil_thread::Wake;
 
 use crate::{
 	backend::{self, FaceHandle, SizedHandle},
@@ -1146,8 +1148,8 @@ pub struct FontSystem {
 	registered_fallbacks:     HashMap<(char, FaceId, Presentation), Option<FaceId>>,
 	/// Cascade fallback: (codepoint, primary face, presentation) → face.
 	fallbacks:                HashMap<(u32, FaceId, Presentation), Option<FaceId>>,
-	/// Active locale revision when `fallbacks` was last populated.
-	fallback_locale_rev:      u64,
+	/// The [`Self::fallback_revision`] `fallbacks` was last populated at.
+	fallback_rev:             u64,
 	/// Registrations that changed what the cascade answers, and device
 	/// scale changes ([`FontSystem::cascade_generation`]).
 	cascade:                  u64,
@@ -1226,7 +1228,7 @@ impl FontSystem {
 			registered_faces: Vec::new(),
 			registered_fallbacks: HashMap::default(),
 			fallbacks: HashMap::default(),
-			fallback_locale_rev: stencil_i18n::revision(),
+			fallback_rev: stencil_i18n::revision(),
 			cascade: 0,
 			device_scale: 1.0,
 			symbols: Symbols::Unregistered,
@@ -1482,10 +1484,34 @@ impl FontSystem {
 	/// missing glyph, so both shaping and CSS font lengths depend on this.
 	/// A new [`Self::set_device_scale`] counts too: the metrics and line
 	/// struts of text laid out before differ. So does a new language, which
-	/// Han fallback may follow. Both counters only grow, so their sum moves
-	/// whenever either does.
+	/// Han fallback may follow, and a deferred fallback search settling
+	/// (`defer_fallback`). The counters only grow, so their sum moves
+	/// whenever one does.
 	pub fn cascade_generation(&self) -> u64 {
-		self.cascade + stencil_i18n::revision()
+		self.cascade + self.fallback_revision()
+	}
+
+	/// Counts what changes the cascade's answers from outside: languages and
+	/// settled deferred searches.
+	fn fallback_revision(&self) -> u64 {
+		let revision = stencil_i18n::revision();
+		#[cfg(portable)]
+		let revision = revision + self.installed.settled();
+		revision
+	}
+
+	/// Has a worker read the installed fonts when a character's fallback
+	/// needs ones nothing has read yet: that opens every installed font for
+	/// a character none maps, which can take seconds on a cold disk. The
+	/// character draws with the best face known meanwhile (`.notdef` with
+	/// none); once the worker is done, [`Self::cascade_generation`] moves and
+	/// `wake` wakes, for the owner to lay out again. A window's UI thread
+	/// wants this. Registries whose text is laid out once (a worker's, a
+	/// headless session's) leave it off and wait for the fonts. A later call
+	/// replaces the wake.
+	#[cfg(portable)]
+	pub fn defer_fallback(&mut self, wake: Wake) {
+		self.installed.defer(wake);
 	}
 
 	/// Lays text out for a display of `scale` device px per CSS px (1 by
@@ -2238,10 +2264,10 @@ impl FontSystem {
 	/// private-use fallback for a private-use character it maps, else the
 	/// backend's cascade.
 	fn fallback(&mut self, primary: FaceId, ch: char, presentation: Presentation) -> Option<FaceId> {
-		let rev = stencil_i18n::revision();
-		if self.fallback_locale_rev != rev {
+		let rev = self.fallback_revision();
+		if self.fallback_rev != rev {
 			self.fallbacks.clear();
-			self.fallback_locale_rev = rev;
+			self.fallback_rev = rev;
 		}
 		let key = (ch as u32, primary, presentation);
 		if let Some(found) = self.fallbacks.get(&key) {
@@ -2251,7 +2277,7 @@ impl FontSystem {
 			.symbols_for(ch)
 			.or_else(|| backend::fallback(self, primary, ch, presentation));
 		#[cfg(portable)]
-		if found.is_none() {
+		if found.is_none() && !self.installed.waits_for(ch, presentation) {
 			self.tell_missing(ch, presentation);
 		}
 		self.fallbacks.insert(key, found);

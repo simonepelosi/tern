@@ -874,34 +874,36 @@ struct LensState {
 /// One plugin's worker.
 struct Worker {
 	/// The plugin id.
-	plugin:  String,
+	plugin:         String,
 	/// The plugin's catalog, for claiming rehydrated captures.
-	claims:  Catalog,
+	claims:         Catalog,
 	/// What the owner shares.
-	shared:  Shared,
+	shared:         Shared,
 	/// The host API's state.
-	host:    Rc<HostState>,
+	host:           Rc<HostState>,
 	/// Running blocks.
-	blocks:  HashMap<u64, Block>,
+	blocks:         HashMap<u64, Block>,
 	/// Lens captures by (pane, block).
-	lenses:  HashMap<(u64, u32), LensState>,
+	lenses:         HashMap<(u64, u32), LensState>,
 	/// The last lens use stamp.
-	used:    u64,
+	used:           u64,
 	/// Outputs of the current step.
-	out:     Vec<Out>,
+	out:            Vec<Out>,
 	/// Whether a reload replaced this worker.
-	retired: bool,
+	retired:        bool,
 	/// Its place on the VM's clock, which wakes it at its next deadline.
-	member:  Member,
+	member:         Member,
 	/// Its generation: a later worker of the plugin wins over its widgets.
-	serial:  u64,
+	serial:         u64,
+	/// The revision of the package's widget stylesheet.
+	style_revision: Option<u64>,
 	/// Whether it told the runtime its widgets yet (once after loading,
 	/// even with none, so a reload's are what this version registered).
-	told:    bool,
+	told:           bool,
 	/// Wakes the worker from any thread (capability pokes).
-	wake:    Wake,
+	wake:           Wake,
 	/// The VM (dropped last).
-	vm:      Vm,
+	vm:             Vm,
 }
 
 impl Drop for Worker {
@@ -972,6 +974,7 @@ impl Worker {
 			retired: false,
 			member,
 			serial,
+			style_revision: widget::style_revision(&package.widget_css),
 			told: false,
 			wake,
 			vm,
@@ -2351,6 +2354,7 @@ impl Worker {
 					description: spec.description,
 					icon: spec.icon,
 					styles: spec.styles.into_iter().map(str::to_owned).collect(),
+					style_revision: self.style_revision,
 					view,
 				}
 			})

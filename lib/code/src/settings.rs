@@ -333,10 +333,15 @@ impl CodeView {
 			.map_or_default(|n| n as isize - 1 - self.text.map.lines().start as isize)
 	}
 
-	/// Wraps `key: value` lines with their continuation rows under the
-	/// value (front matter, properties) instead of the line's indent.
-	pub fn set_hang(&mut self, ui: &mut stencil_ui::Document, doc: &Document, hang: bool) {
-		if self.text.map.set_hang(hang) {
+	/// Sets the display inset for continuation rows, without changing wrap mode
+	/// or text.
+	pub fn set_wrap_indent(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &Document,
+		indent: crate::WrapIndent,
+	) {
+		if self.text.map.set_wrap_indent(indent) {
 			self.rewrap();
 			self.layout(ui, doc);
 		}
@@ -411,7 +416,7 @@ impl CodeView {
 		true
 	}
 
-	/// Row starts changed (wrap width, hanging): measurements restart and
+	/// Row starts changed (wrap width or indent): measurements restart and
 	/// every shown row is filled again (a kept row would keep its old text).
 	fn rewrap(&mut self) {
 		self.rail.marks_key = None;

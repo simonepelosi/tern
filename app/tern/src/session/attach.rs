@@ -719,8 +719,11 @@ pub struct SavedPane {
 	pub(crate) id:             u64,
 	/// Working directory.
 	pub(crate) cwd:            PathBuf,
-	/// An agent block's command.
+	/// The pane's launch command.
 	pub(crate) command:        Option<String>,
+	/// Older windows treat every command as an agent.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub(crate) no_agent:       bool,
 	/// A browser block's address (`None`: a terminal; older structures
 	/// have no browser blocks).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -882,6 +885,7 @@ impl SavedPane {
 			id,
 			cwd: p.dir.path.clone(),
 			command: p.agent.command.clone(),
+			no_agent: p.agent.no_agent,
 			browser: p.page().map(|w| w.url.clone()),
 			profile: p.page().and_then(|w| match &w.profile {
 				WebProfile::Named(name) => Some(name.clone()),
@@ -954,6 +958,7 @@ impl SavedPane {
 		} else {
 			Pane::new(id, cwd, self.command.clone())
 		};
+		pane.agent.no_agent = self.no_agent;
 		pane.note.clone_from(&self.note);
 		pane.end_on_success = self.end_on_success;
 		if self.plugin.is_some() {
@@ -2422,7 +2427,16 @@ impl Session {
 			})
 			.collect();
 		self.spaces.splice(at..at, spaces);
-		self.tabs.retain(|t| host_of(t.id) != host);
+		let mut return_focus = HashMap::new();
+		self.tabs.retain(|t| {
+			if host_of(t.id) != host {
+				return true;
+			}
+			if let Some(pane) = t.return_focus {
+				return_focus.insert(t.id, pane);
+			}
+			false
+		});
 		self.files.pins.retain(|&id, _| host_of(id) != host);
 		for t in &s.tabs {
 			if let Some(path) = &t.files {
@@ -2441,8 +2455,9 @@ impl Session {
 			for sheet in &mut sheets {
 				sheet.map_ids(tag);
 			}
+			let id = tag(t.id);
 			Tab {
-				id: tag(t.id),
+				id,
 				space: tag(t.space),
 				name: t.name,
 				color: t.color,
@@ -2454,6 +2469,7 @@ impl Session {
 				sheets,
 				glimpse: None,
 				files_width: t.files_width.map(crate::settings::clamp_files_width),
+				return_focus: return_focus.remove(&id),
 			}
 		}));
 		let closed = self.drop_missing_leaves(host);
@@ -4264,6 +4280,7 @@ fn restore_pane(
 		// Restored after the daemon crashed: a login shell runs
 		// there now, and ↵ after it exits restarts that.
 		pane.agent.command = None;
+		pane.agent.no_agent = false;
 	}
 	pane.note = saved.note;
 	pane.end_on_success = saved.end_on_success;
@@ -4326,6 +4343,8 @@ fn saved_label(saved: &SavedPane) -> String {
 		"Carly block"
 	} else if saved.chooser {
 		"Block chooser"
+	} else if saved.no_agent {
+		"Terminal block"
 	} else if saved.command.is_some() {
 		"Agent block"
 	} else {

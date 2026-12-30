@@ -469,6 +469,10 @@ pub(super) fn inside(ui: &UiDoc, node: NodeId, outer: NodeId) -> bool {
 
 /// Measure the popover and its anchor in the same layout. A narrow pane
 /// may wrap its contents; place it using the resulting height.
+///
+/// It sets the panel's `max-height` to the room on its side: a panel with a
+/// height cap of its own declares it on the part that scrolls, or it would
+/// be placed at the capped height and then grow past it.
 pub(super) fn put(
 	ed: &MarkdownEditor,
 	ui: &mut UiDoc,

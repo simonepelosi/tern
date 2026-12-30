@@ -8,16 +8,16 @@
 //! and system drag and drop: each view is an `NSDraggingDestination` for
 //! file URLs, URLs and plain text, and the `NSDraggingSource` of the app's
 //! own drags out. Dialogs are sheets on the window (`NSOpenPanel`,
-//! `NSSavePanel`, `NSAlert`); `NSWorkspace` opens and reveals files and URLs;
-//! bundled apps post `UNUserNotificationCenter` notifications; the clipboard
-//! is the general `NSPasteboard` (text, HTML, image, file URLs). The Dock
-//! tile carries a badge, attention bounces and a progress bar; global
-//! shortcuts are Carbon hot keys; power, lock, accent-color and display
-//! changes come from `NSWorkspace` and distributed notifications, and
-//! `IOKit` power assertions keep the system awake. Secure Keyboard Entry
-//! (Carbon `EnableSecureEventInput`) hides keystrokes from other processes
-//! while the app is active and a window asks. Sharing goes through
-//! `NSSharingServicePicker` (popover and standard Share menu row); URL
+//! `NSSavePanel`, `NSAlert`); `NSWorkspace` opens files and URLs and `open -R`
+//! reveals files in Finder; bundled apps post `UNUserNotificationCenter`
+//! notifications; the clipboard is the general `NSPasteboard` (text, HTML,
+//! image, file URLs). The Dock tile carries a badge, attention bounces and a
+//! progress bar; global shortcuts are Carbon hot keys; power, lock,
+//! accent-color and display changes come from `NSWorkspace` and distributed
+//! notifications, and `IOKit` power assertions keep the system awake. Secure
+//! Keyboard Entry (Carbon `EnableSecureEventInput`) hides keystrokes from
+//! other processes while the app is active and a window asks. Sharing goes
+//! through `NSSharingServicePicker` (popover and standard Share menu row); URL
 //! schemes and file types register with Launch Services, through a
 //! generated launcher bundle for unbundled binaries. A listen-only
 //! `CGEventTap` reports key downs and scrolls anywhere (the global input

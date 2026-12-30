@@ -1526,6 +1526,60 @@ fn a_daemon_too_old_to_host_git_gets_no_create_staging_or_avatar_asks() {
 	assert!(git_sent(&sent).is_empty(), "nothing goes out");
 }
 
+/// A remote ask is answered in its order by the host's reply, told that
+/// nobody answered when the link drops (who asked asks again after the
+/// reconnect), and goes to no daemon below
+/// [`super::super::wire::GIT_REMOTES_LEVEL`].
+#[test]
+fn a_remote_ask_is_answered_by_the_host_or_left_open() {
+	use super::super::{
+		git::{GitReply, GitRequest},
+		wire::GIT_REMOTES_LEVEL,
+	};
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, GIT_REMOTES_LEVEL, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let answer = Arc::new(Mutex::new(None));
+	let ask = || {
+		let into = Arc::clone(&answer);
+		let dirs = ["/srv/x", "/srv/y"].map(std::path::PathBuf::from);
+		link.remotes(&dirs, Box::new(move |found| *into.lock() = Some(found)));
+	};
+
+	assert!(link.names_remotes());
+	ask();
+	let dirs = vec![String::from("/srv/x"), String::from("/srv/y")];
+	assert_eq!(git_sent(&sent), [GitRequest::Remotes(dirs)]);
+	let id = sent
+		.lock()
+		.iter()
+		.find_map(|r| match r {
+			Request::Git { id, .. } => Some(*id),
+			_ => None,
+		})
+		.expect("a git request");
+	let remotes = vec![None, Some(String::from("github.com/o/r"))];
+	let reply = serde_json::to_string(&GitReply::Remotes(remotes.clone())).expect("encode");
+	shared.git_line().reply(id, &reply);
+	assert_eq!(answer.lock().take(), Some(Some(remotes)));
+
+	ask();
+	assert_eq!(answer.lock().take(), None, "in flight");
+	shared.end_pending("gone");
+	assert_eq!(answer.lock().take(), Some(None), "the link dropped");
+	assert!(!link.names_remotes(), "while down");
+
+	sent.lock().clear();
+	shared.welcomed(0, GIT_REMOTES_LEVEL - 1, None);
+	shared.reconnected();
+	assert!(!link.names_remotes(), "too old");
+	ask();
+	assert_eq!(answer.lock().take(), Some(None));
+	assert!(git_sent(&sent).is_empty(), "nothing goes out");
+}
+
 /// A GitHub repository ask is answered by the host's reply, fails when the
 /// link drops and while it is down, and goes to no daemon below
 /// [`super::super::wire::GITHUB_REPO_LEVEL`].
@@ -1726,6 +1780,67 @@ fn a_reconnect_asks_again_for_avatars_not_received_and_fails_creates() {
 			.iter()
 			.any(|r| matches!(r, GitRequest::Create { .. }))
 	);
+}
+
+#[test]
+fn arrived_git_avatars_can_be_taken_while_reconnect_replays_requests() {
+	use stencil_git::avatars::Avatar;
+	use stencil_thread::{Builder, Qos};
+
+	use super::super::git::GitReply;
+
+	struct PausedReplay {
+		started: Sender<()>,
+		release: flume::Receiver<()>,
+	}
+
+	impl Transport for PausedReplay {
+		fn send(&self, _: &Request) {}
+
+		fn send_git(&self, _: &Request, _: u64) {
+			self.started.send(()).expect("signal replay");
+			let _ = self.release.recv();
+		}
+
+		fn close(&self) {}
+
+		fn rtt(&self) -> Option<Duration> {
+			None
+		}
+	}
+
+	let (started, replaying) = flume::bounded(1);
+	let (release, paused) = flume::bounded(0);
+	let shared = Arc::new(Shared::new(PausedReplay { started, release: paused }));
+	shared.welcomed(0, wire::GIT_HOST_LEVEL, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let email = "a@example.com".to_owned();
+	let avatar =
+		Avatar { width: 1, height: 1, pixels: vec![stencil_color::PremulRgba8([0, 0, 0, 255])] };
+	let reply = GitReply::Avatar { email: email.clone(), avatar: avatar.clone() };
+	shared.apply(Reply::Git { id: GIT_AVATARS_ID, json: serde_json::to_string(&reply).unwrap() });
+	shared.end_pending("gone");
+	link.find(Path::new("/srv/x"), &GitConfig::default(), Box::new(|_| {}));
+
+	let reconnect = Builder::new("test-git-reconnect", Qos::User)
+		.spawn(move || shared.reconnected())
+		.unwrap();
+	replaying
+		.recv_timeout(Duration::from_secs(2))
+		.expect("replaying the find");
+
+	let (drained, pictures) = flume::bounded(1);
+	let poll = link.clone();
+	let window = Builder::new("test-git-avatar-poll", Qos::User)
+		.spawn(move || drained.send(poll.avatars()).unwrap())
+		.unwrap();
+	let arrived = pictures.recv_timeout(Duration::from_secs(2));
+	drop(release);
+	reconnect.join().unwrap();
+	window.join().unwrap();
+
+	assert_eq!(arrived.expect("avatar poll waited for Git replay"), [(email, avatar)]);
+	assert!(link.avatars().is_empty(), "the picture is delivered only once");
 }
 
 /// A git link reattached to a second connection (a browser tab's

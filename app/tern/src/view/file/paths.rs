@@ -2,6 +2,7 @@
 //! folder, home expanded, `.` and `..` folded.
 
 use super::*;
+use crate::pathlink::Kind;
 
 /// The file a path in block `id` names (a link ⌘-clicked or force-clicked),
 /// on the block's host: [`linked_path`] from the block's folder.
@@ -128,6 +129,34 @@ pub fn link_path(app: &Tern, id: u64, url: &str) -> Option<(PathBuf, Option<u32>
 /// when rooted: `/home/me` is not absolute to a Windows client.
 pub fn resolve(app: &Tern, file: &FileRef) -> PathBuf {
 	resolve_job(app, file)()
+}
+
+/// Looks up `file`, which a followed link names, and hands `then` its
+/// identity ([`resolve`]) and what it is.
+///
+/// This machine's disk is asked on a worker and `then` runs once it answered:
+/// a mount that is slow to, or never does, must not hold the window. Another
+/// host's file is [`Kind::File`] at once, its hub finding out when it opens.
+pub(in crate::view) fn look_up(
+	app: &mut Tern,
+	file: FileRef,
+	then: impl FnOnce(&mut Tern, FileRef, Kind) + 'static,
+) {
+	let host = file.host;
+	let resolve = resolve_job(app, &file);
+	if file.is_note() || !crate::session::hosts::on_this_machine(host) {
+		then(app, FileRef { host, path: resolve() }, Kind::File);
+		return;
+	}
+	link_io(
+		app,
+		move || {
+			let path = resolve();
+			let kind = Kind::of(&path);
+			(path, kind)
+		},
+		move |app, (path, kind)| then(app, FileRef { host, path }, kind),
+	);
 }
 
 /// Capture the focused directory and expand `~` now, leaving filesystem

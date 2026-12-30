@@ -108,6 +108,10 @@
 		.g-sp-cur::part(head) {
 			color: var(--t2);
 		}
+		/* a repository or directory gives up its middle, never its own name */
+		.g-path::part(label) {
+			-stencil-ellipsis-at: path;
+		}
 	}
 	/* what a tab's agent says, else its state (tabrow.rs .act; Settings › Appearance › Show agent
    activity in tabs): a second line under the title, in meta ink and cut at its tail. The row
@@ -247,6 +251,13 @@
 			width: 13px;
 			height: 13px;
 			flex: none;
+		}
+		.tn-vt-by {
+			flex: none;
+			width: 22px;
+			height: 22px;
+			margin-right: -6px;
+			border-radius: 6px;
 		}
 		.fld::part(input) {
 			all: unset;
@@ -472,22 +483,33 @@
 		}
 	}
 
-	/* tab numbers: once ⌥ or ⌘ alone has stayed down a moment (view/keys.rs) .tn-nums
-   sits on each tab list's host (#tabbar's tabs, #sidebar; tabbar.rs
-   hold_numbers) and the current session's first nine tabs show the digit
-   ⌥N picks them with, a kit keycap in place of their alert, dot or
-   shortcut */
-	.kbd.tn-num {
-		display: none;
-		.tn-nums & {
-			display: inline-flex;
-			flex: none;
+	.tn-tab-icon {
+		position: relative;
+		display: flex;
+		flex: none;
+		align-items: center;
+		.tn-num {
+			display: none;
+			position: absolute;
+			left: 50%;
+			top: 50%;
+			translate: -50% -50%;
 		}
 	}
-	.tn-nums .tn-num + .mk,
-	.tn-nums .tn-num + .meta,
-	.tn-nums .tn-num + .dot {
-		display: none;
+	/* A held modifier replaces the icon with a number. Keep both the icon's
+	   footprint and the shortcut's so titles and tabs stay in place. */
+	.tn-nums .numbered {
+		> .tn-tab-icon {
+			> :is(.tn-dk, .fc) {
+				visibility: hidden;
+			}
+			> .tn-num {
+				display: inline-flex;
+			}
+		}
+		> :is(.mk, .meta) {
+			visibility: hidden;
+		}
 	}
 
 	/* tab color labels (session.rs TabColor, picked in the tab menu,

@@ -1,5 +1,10 @@
+use tern_plugins::manifest;
+
 use super::*;
-use crate::{session::Session, settings::Settings};
+use crate::{
+	session::Session,
+	settings::{Settings, TabOrientation},
+};
 
 /// A Files pane button registered again under its id keeps its place
 /// with the new title and run; an unknown icon reads as `puzzle`; a
@@ -47,7 +52,7 @@ fn files_buttons_replace_by_id_and_run_with_the_panes_folder_and_selection() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -181,7 +186,7 @@ fn the_tab_title_formatter_titles_the_vertical_sidebar() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -230,7 +235,7 @@ fn start(dir: &std::path::Path, id: &str, entry: &str) -> WindowPlugin {
 	let paths = Paths { plugins: dir.to_path_buf(), data: root.join("data") };
 	WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -718,7 +723,7 @@ fn a_canvas_split_let_go_of_keeps_its_shares_and_tells_its_owner() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -1088,7 +1093,7 @@ fn editor_hover_reports_the_word_and_takes_one_reply_until_the_text_changes() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -1196,9 +1201,8 @@ fn ui_entry_styles_install_with_the_package_sheet() {
 		&mut app,
 		&mut window,
 		&package,
+		Some(Half::read(&package, &paths)),
 		&paths,
-		&manifest::Switches::default(),
-		&stencil_thread::Wake::Noop,
 		&mut toasts,
 	);
 	let sheets = app.ui.sheets();
@@ -1391,6 +1395,165 @@ fn a_queued_event_drains_and_returns_to_idle_without_listeners() {
 		frames.frame(&mut app);
 		assert!(app.wakes.plugin_wake.is_none(), "an idle window stays idle (live={live})");
 	}
+}
+
+/// `window_start` may message a host half (`cx.hosts:send`), so it waits for
+/// the ones this window is still loading.
+#[test]
+fn window_start_waits_for_the_host_halves_loading_here() {
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.on("window_start", function() table.insert(heard, "started") end)
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	app.plugins.registry.settled = false;
+	let loading = app.session.hold_local_plugins();
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	let frame = |app: &mut Tern, t| {
+		app.session.waker().wake();
+		let _ = stencil_window::Doc::tick(app, t);
+		stencil_window::update(app, t);
+	};
+	frame(&mut app, 16.0);
+	assert!(heard(&app.plugins.registry.plugins[0]).is_empty(), "started before the host halves");
+	drop(loading);
+	frame(&mut app, 32.0);
+	frame(&mut app, 48.0);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["started"]);
+}
+
+/// A program that exits without a final shell integration mark.
+struct Exited(i32);
+
+impl stencil_term::Link for Exited {
+	fn write(&mut self, _: &[u8]) {}
+
+	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		Some(self.0)
+	}
+
+	fn clear(&mut self) {}
+}
+
+#[test]
+fn pane_exited_reaches_an_idle_window_once_before_any_close() {
+	use stencil_term::{Inbox, Screen, Terminal};
+
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.on("pane_exited", function(ev)
+			table.insert(heard, string.format("%d exited %d", ev.pane, ev.status))
+		end)
+		tern.on("pane_closed", function(ev)
+			table.insert(heard, string.format("%d closed", ev.pane))
+		end)
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	let kept = app.session.focus_id().unwrap();
+	app.session.new_tab();
+	let closed = app.session.focus_id().unwrap();
+	let frame = |app: &mut Tern, t| {
+		let _ = stencil_window::Doc::tick(app, t);
+		stencil_window::update(app, t);
+	};
+	frame(&mut app, 16.0);
+	let exit = |app: &mut Tern, pane, status, t| {
+		app.session.pane_mut(pane).unwrap().term =
+			Some(Terminal::remote(Screen::new(80, 24), Exited(status), &Inbox::new()));
+		// A terminal wakes the session, not the plugin runtime.
+		app.session.waker().wake();
+		frame(app, t);
+	};
+	exit(&mut app, kept, 7, 32.0);
+	assert_eq!(app.session.pane(kept).unwrap().exited, Some(7));
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), [format!("{kept} exited 7")]);
+	exit(&mut app, closed, 0, 48.0);
+	app.session.waker().wake();
+	frame(&mut app, 64.0);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), [
+		format!("{kept} exited 7"),
+		format!("{closed} exited 0"),
+		format!("{closed} closed"),
+	]);
+}
+
+#[test]
+fn pane_alert_changed_tells_an_idle_window_only_when_the_mark_changes() {
+	use crate::session::Alert;
+
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.on("pane_alert_changed", function(ev, cx)
+			local pane = cx.session:pane(ev.pane)
+			table.insert(heard, string.format("%d %s %s", ev.pane, tostring(ev.alert), tostring(pane.alert)))
+		end)
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	let id = app.session.focus_id().unwrap();
+	app.session.new_tab();
+	let mut t = 0.0;
+	let mut frame = |app: &mut Tern| {
+		t += 16.0;
+		let _ = stencil_window::Doc::tick(app, t);
+		stencil_window::update(app, t);
+		let plugin = &app.plugins.registry.plugins[0];
+		let events = heard(plugin);
+		plugin
+			.vm
+			.lua()
+			.globals()
+			.get::<Table>("heard")
+			.unwrap()
+			.clear()
+			.unwrap();
+		events
+	};
+	let on = format!("{id} true true");
+	let off = format!("{id} false false");
+	assert!(frame(&mut app).is_empty());
+	app.session.record(id, Alert::Bell, String::new());
+	assert_eq!(frame(&mut app), [on.as_str()]);
+	app.session.record(id, Alert::Bell, String::new());
+	app.session.record(id, Alert::Done(0), String::new());
+	let done = app.session.inbox.entries()[0].seq;
+	app.session.dismiss_entry(done);
+	assert!(frame(&mut app).is_empty(), "the bell is still unread");
+
+	let bell = app.session.inbox.entries()[0].seq;
+	let taken = app.session.take_entries(&[bell]);
+	assert_eq!(frame(&mut app), [off.as_str()]);
+	app.session.restore_entries(taken);
+	assert_eq!(frame(&mut app), [on.as_str()]);
+	app.session.clear_inbox();
+	app.session.clear_inbox();
+	assert_eq!(frame(&mut app), [off.as_str()]);
+
+	app.session.record(id, Alert::Bell, String::new());
+	assert_eq!(frame(&mut app), [on]);
+	assert!(app.session.clear_alert(id));
+	assert_eq!(frame(&mut app), [off]);
 }
 
 /// Zoom on, then off, tells `zoom_changed` each time with the tab; a
@@ -1829,6 +1992,94 @@ fn refresh(app: &mut Tern, root: &Place) {
 	until(app, |app| reads(app) > before);
 	app.poll();
 	app.poll();
+}
+
+/// A plugin noting where the tabs are at every `settings_changed`.
+const SETTINGS_PROBE: &str = r#"
+	heard = {}
+	tern.on("settings_changed", function(ev, cx)
+		assert(next(ev) == nil)
+		table.insert(heard, cx.settings:get("tabs"))
+	end)
+"#;
+
+/// Renders, then hands out what that queued.
+fn show(app: &mut Tern) {
+	app.render();
+	poll(app);
+}
+
+#[test]
+fn settings_tell_plugins_once_per_batch_of_changes() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut app = event_app(vec![start(dir.path(), "probe", SETTINGS_PROBE)]);
+	app.session.settings.tabs = TabOrientation::Horizontal;
+	show(&mut app);
+	show(&mut app);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), [""; 0], "the start is no change");
+
+	app.session.set_tab_orientation(TabOrientation::Vertical);
+	app.session.toggle_copy_on_select();
+	show(&mut app);
+	show(&mut app);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["Vertical"]);
+
+	app.session.save_settings();
+	show(&mut app);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["Vertical"], "a save of the same");
+
+	app.session.set_tab_orientation(TabOrientation::Horizontal);
+	app.session.set_tab_orientation(TabOrientation::Vertical);
+	show(&mut app);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["Vertical"], "changed and put back");
+}
+
+/// A handler that saves a preference hears of it once more, then rests.
+#[test]
+fn a_plugin_hears_the_settings_it_saves() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let entry = r#"
+		heard = {}
+		tern.on("settings_changed", function(_, cx)
+			table.insert(heard, cx.settings:get("tabs"))
+			cx.settings:set("tabs", "Horizontal")
+		end)
+	"#;
+	let mut app = event_app(vec![start(dir.path(), "probe", entry)]);
+	app.session.settings.tabs = TabOrientation::Horizontal;
+	show(&mut app);
+	app.session.set_tab_orientation(TabOrientation::Vertical);
+	for _ in 0..4 {
+		show(&mut app);
+	}
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["Vertical", "Horizontal"]);
+}
+
+/// Saving a preference renders without a session wake: the render itself
+/// has to bring the next poll.
+#[test]
+fn a_render_wakes_the_plugins_for_changed_settings_only() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut app = event_app(vec![start(dir.path(), "probe", SETTINGS_PROBE)]);
+	poll(&mut app);
+	app.render();
+	app.ui.drain_work();
+	app.drain_deferred();
+	let before = heard(&app.plugins.registry.plugins[0]).len();
+	app.render();
+	app.ui.drain_work();
+	app.drain_deferred();
+	assert_eq!(heard(&app.plugins.registry.plugins[0]).len(), before, "nothing changed");
+
+	let next = match app.session.settings.tabs {
+		TabOrientation::Horizontal => TabOrientation::Vertical,
+		TabOrientation::Vertical => TabOrientation::Horizontal,
+	};
+	app.session.settings.tabs = next;
+	app.render();
+	app.ui.drain_work();
+	app.drain_deferred();
+	assert_eq!(heard(&app.plugins.registry.plugins[0]).len(), before + 1);
 }
 
 /// A plugin noting the root of every `git_changed`.

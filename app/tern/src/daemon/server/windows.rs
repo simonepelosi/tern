@@ -7,6 +7,9 @@ use super::*;
 pub(super) struct Windows {
 	/// The structure the last window of each key sent, by window key.
 	pub(super) layouts:    BTreeMap<String, String>,
+	/// Commands excluded from Agents for this pane's lifetime. Older
+	/// layout writers discard fields they don't know.
+	pub(super) terminals:  HashMap<u64, Option<String>>,
 	/// The revision of each window key's structure, by window key: what
 	/// `revision` was when it changed last ([`Windows::revise`]), also when
 	/// that left nothing to keep in `layouts`, until no client uses the key
@@ -88,6 +91,9 @@ impl Windows {
 	/// Gives every structure a revision of its own after they all came
 	/// back at once (restored, taken over).
 	pub(super) fn revise_all(&mut self) {
+		for layout in self.layouts.values().filter(|s| s.contains("\"no_agent\"")) {
+			let _ = edit_panes(layout, |id, pane| keep_terminal_role(&mut self.terminals, id, pane));
+		}
 		let mut revision = self.revision;
 		self.revisions = self
 			.layouts
@@ -277,6 +283,43 @@ pub(super) fn pane_ids(layout: &str) -> Vec<u64> {
 		})
 }
 
+/// A layout is opaque apart from the fields the daemon owns. Only
+/// re-encode it when one of those fields changed.
+fn edit_panes(
+	layout: &str,
+	mut edit: impl FnMut(u64, &mut serde_json::Value) -> bool,
+) -> Option<String> {
+	let mut value: serde_json::Value = serde_json::from_str(layout).ok()?;
+	let mut changed = false;
+	for pane in value.get_mut("panes")?.as_array_mut()? {
+		if let Some(id) = pane["id"].as_u64() {
+			changed |= edit(id, pane);
+		}
+	}
+	changed.then(|| value.to_string())
+}
+
+fn keep_terminal_role(
+	terminals: &mut HashMap<u64, Option<String>>,
+	id: u64,
+	pane: &mut serde_json::Value,
+) -> bool {
+	if pane["no_agent"] == true {
+		let command = pane["command"].as_str();
+		let saved = terminals.entry(id).or_default();
+		if saved.as_deref() != command {
+			*saved = command.map(str::to_owned);
+		}
+	} else if let Some(saved) = terminals.get(&id) {
+		if saved.as_deref() == pane["command"].as_str() && pane["restored"] != true {
+			pane["no_agent"] = true.into();
+			return true;
+		}
+		terminals.remove(&id);
+	}
+	false
+}
+
 /// Whether `key` is a window's own key (empty: the first window's; else
 /// numbered from 2), not another client's (a cloud job's work window).
 pub(super) fn window_key(key: &str) -> bool {
@@ -342,27 +385,26 @@ pub(super) fn with_windows(layout: &str, windows: &[&str]) -> String {
 /// `panes`: windows run those panes' login shells instead of the agent
 /// commands the entries name, and republish them unmarked. A structure
 /// that does not read is kept as it is.
-pub(super) fn mark_restored(layout: &str, panes: &[u64]) -> String {
-	let Ok(mut value) = serde_json::from_str::<serde_json::Value>(layout) else {
-		return layout.to_owned();
-	};
-	let Some(list) = value
-		.get_mut("panes")
-		.and_then(serde_json::Value::as_array_mut)
-	else {
-		return layout.to_owned();
-	};
-	for entry in list {
-		if entry
-			.get("id")
-			.and_then(serde_json::Value::as_u64)
-			.is_some_and(|id| panes.contains(&id))
-			&& let Some(entry) = entry.as_object_mut()
-		{
-			entry.insert(String::from("restored"), serde_json::Value::Bool(true));
+pub(super) fn mark_restored(
+	layout: &str,
+	panes: &[u64],
+	awaiting: &HashMap<u64, persist::Awaiting>,
+) -> String {
+	edit_panes(layout, |id, pane| {
+		if !panes.contains(&id) {
+			return false;
 		}
-	}
-	value.to_string()
+		let Some(entry) = pane.as_object_mut() else {
+			return false;
+		};
+		if awaiting.contains_key(&id) && entry.get("no_agent").is_some_and(|v| v == true) {
+			return entry.remove("restored").is_some();
+		}
+		entry.remove("no_agent");
+		entry.insert(String::from("restored"), true.into());
+		true
+	})
+	.unwrap_or_else(|| layout.to_owned())
 }
 
 /// The structure `layout` without the entries of its `panes` list whose
@@ -1080,8 +1122,14 @@ impl Daemon {
 	/// another key (a window of this process handed one to another,
 	/// `session::Handoff`) are listed again to both keys' windows
 	/// ([`Daemon::relist`]). Returns the key's revision now.
-	pub(super) fn relay_key(&mut self, by: u64, window: String, json: String) -> u64 {
-		let named = pane_ids(&json);
+	pub(super) fn relay_key(&mut self, by: u64, window: String, mut json: String) -> u64 {
+		let mut named = Vec::new();
+		if let Some(updated) = edit_panes(&json, |id, pane| {
+			named.push(id);
+			keep_terminal_role(&mut self.windows.terminals, id, pane)
+		}) {
+			json = updated;
+		}
 		// Another window whose blocks are all closed is forgotten
 		// (no launch reopens it); the first window's stays, as does one
 		// showing a remote host's session (its sessions are there, and it

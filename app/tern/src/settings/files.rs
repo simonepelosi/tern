@@ -4,7 +4,8 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use stencil_code::{LineNumberMode, WhitespaceMode};
+use stencil_code::{LineNumberMode, WhitespaceMode, WrapIndent};
+use stencil_editor::GitChanges;
 use stencil_textbuf::encoding::Indent;
 
 use super::FileSettings;
@@ -66,6 +67,29 @@ impl From<LineNumberSetting> for LineNumberMode {
 	}
 }
 
+/// How the file editor indents soft-wrapped rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WrapIndentSetting {
+	/// Align with the left edge of the text area.
+	None,
+	/// Match the line's leading whitespace.
+	Same,
+	/// Add two columns to the line's indent where there is room.
+	#[default]
+	Indent,
+}
+
+impl From<WrapIndentSetting> for WrapIndent {
+	fn from(value: WrapIndentSetting) -> Self {
+		match value {
+			WrapIndentSetting::None => Self::None,
+			WrapIndentSetting::Same => Self::Same,
+			WrapIndentSetting::Indent => Self::Indent,
+		}
+	}
+}
+
 /// Serializable whitespace rendering mode (mirrors
 /// [`stencil_code::WhitespaceMode`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +142,41 @@ impl From<WhitespaceSetting> for WhitespaceMode {
 			WhitespaceSetting::Boundary => Self::Boundary,
 			WhitespaceSetting::Trailing => Self::Trailing,
 			WhitespaceSetting::All => Self::All,
+		}
+	}
+}
+
+/// Serializable git change display in file editors (mirrors [`GitChanges`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitChangesSetting {
+	/// Line and word highlights, with the old lines between.
+	#[default]
+	Full,
+	/// Markers in the gutter alone.
+	Gutter,
+	/// No sign of git changes.
+	Off,
+}
+
+impl GitChangesSetting {
+	/// Human-readable label for Settings and toasts.
+	#[must_use]
+	pub fn label(self) -> std::borrow::Cow<'static, str> {
+		stencil_i18n::tr!(match self {
+			Self::Full => "prefs.files.git_changes_full",
+			Self::Gutter => "prefs.files.git_changes_gutter",
+			Self::Off => "prefs.files.git_changes_off",
+		})
+	}
+}
+
+impl From<GitChangesSetting> for GitChanges {
+	fn from(value: GitChangesSetting) -> Self {
+		match value {
+			GitChangesSetting::Full => Self::Full,
+			GitChangesSetting::Gutter => Self::Gutter,
+			GitChangesSetting::Off => Self::Off,
 		}
 	}
 }
@@ -176,7 +235,9 @@ pub struct EditorConfigOverrides {
 
 impl EditorConfigOverrides {
 	/// Walks parent directories of `path` (stopping at `root = true`) and
-	/// collects `.editorconfig` overrides matching `path`.
+	/// collects `.editorconfig` overrides matching `path`. Reads a file per
+	/// directory, which can block for as long as a disk takes to answer: never
+	/// call it on the window thread.
 	#[cfg(native)]
 	#[must_use]
 	pub fn for_path(path: &Path) -> Option<Self> {
@@ -211,13 +272,6 @@ impl EditorConfigOverrides {
 		}
 		(merged.tab_width.is_some() || merged.indent.is_some() || merged.max_line_length.is_some())
 			.then_some(merged)
-	}
-
-	/// On wasm32 there is no local filesystem to walk for `.editorconfig`.
-	#[cfg(not(native))]
-	#[must_use]
-	pub fn for_path(_path: &Path) -> Option<Self> {
-		None
 	}
 }
 
@@ -450,6 +504,28 @@ impl FileSettings {
 		} else {
 			self.line_number_mode
 		}
+	}
+
+	/// Shows git changes as `next`, remembering the quieter view last used
+	/// for [`Self::toggle_git_changes`].
+	pub fn set_git_changes(&mut self, next: GitChangesSetting) {
+		// The view left may have come from `settings.json` or a plugin.
+		for view in [self.git_changes, next] {
+			if view != GitChangesSetting::Full {
+				self.git_changes_toggle_off = view == GitChangesSetting::Off;
+			}
+		}
+		self.git_changes = next;
+	}
+
+	/// Switches git changes between full and the quieter view last used
+	/// (gutter only until one was).
+	pub fn toggle_git_changes(&mut self) {
+		self.set_git_changes(match self.git_changes {
+			GitChangesSetting::Full if self.git_changes_toggle_off => GitChangesSetting::Off,
+			GitChangesSetting::Full => GitChangesSetting::Gutter,
+			GitChangesSetting::Gutter | GitChangesSetting::Off => GitChangesSetting::Full,
+		});
 	}
 
 	/// Resolves effective editor settings for a file.

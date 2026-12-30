@@ -11,8 +11,8 @@ use crate::{
 	doc::{Doc, History},
 	geom::{self, DRect, Skeleton},
 	model::{
-		Align, Arrow, Bind, Change, Form, Head, Id, Ids, Kind, Op, Route, Shape, Snapshot, Terminal,
-		Text, TextStyle, VAlign, ZIndex,
+		Align, Arrow, Bind, BoldSpans, Change, Form, Head, Id, Ids, Kind, Op, Route, Shape, Snapshot,
+		Terminal, Text, TextStyle, VAlign, ZIndex,
 	},
 	overlay::{Overlay, Selection},
 };
@@ -699,7 +699,7 @@ impl Core {
 		let style = TextStyle { align: Align::Start, valign: VAlign::Top, ..self.style.text };
 		let size = f64::from(style.size);
 		let (w, h) = (size, size * 1.2);
-		let text = Text { text: String::new(), w, h, style, autosize: true };
+		let text = Text { text: String::new(), w, h, style, bold: BoldSpans::NONE, autosize: true };
 		self.new_shape(Kind::Text(text), at - DVec2::new(0.0, h * 0.5))
 	}
 

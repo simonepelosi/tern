@@ -150,31 +150,10 @@ impl fmt::Display for ProjectKey {
 }
 
 impl ProjectKey {
-	/// Normalizes a network git remote, discarding credentials, scheme, port and
-	/// `.git`. Local paths and `file://` remotes have no portable host/path identity.
+	/// A network git remote's [`stencil_git::forge::remote_key`]. Local paths
+	/// and `file://` remotes have no portable host/path identity.
 	pub fn from_remote(remote: &str) -> Option<Self> {
-		if remote.is_empty() || remote.chars().any(char::is_whitespace) {
-			return None;
-		}
-		if remote.contains("://") {
-			let url = url::Url::parse(remote).ok()?;
-			if url.scheme() == "file" {
-				return None;
-			}
-			return normalized_remote(url.host_str()?, url.path());
-		}
-		// Git's scp spelling: [user@]host:path. Slashes in the host are local
-		// paths.
-		let (authority, path) = remote.split_once(':')?;
-		let host = authority.rsplit('@').next()?;
-		if host.is_empty()
-			|| authority.contains(['/', '\\'])
-			|| (host.len() == 1 && host.bytes().all(|b| b.is_ascii_alphabetic()))
-			|| host.contains(['?', '#'])
-		{
-			return None;
-		}
-		normalized_remote(host, path)
+		stencil_git::forge::remote_key(remote).map(Self)
 	}
 
 	/// Identifies the checkout containing `root`, selecting its upstream exactly
@@ -201,26 +180,6 @@ impl ProjectKey {
 			.ok_or(ProjectKeyError::NoRootCommit)?;
 		Ok(Self(format!("root:{first}")))
 	}
-}
-
-fn normalized_remote(host: &str, path: &str) -> Option<ProjectKey> {
-	let path = path.trim_matches('/');
-	let path = path
-		.strip_suffix(".git")
-		.unwrap_or(path)
-		.trim_end_matches('/');
-	if path.is_empty() {
-		return None;
-	}
-	let mut key = String::with_capacity(host.len() + 1 + path.len());
-	key.extend(host.chars().flat_map(char::to_lowercase));
-	key.push('/');
-	if host.eq_ignore_ascii_case("github.com") {
-		key.extend(path.chars().flat_map(char::to_lowercase));
-	} else {
-		key.push_str(path);
-	}
-	Some(ProjectKey(key))
 }
 
 /// Why a checkout's project identity could not be determined.

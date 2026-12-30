@@ -65,7 +65,7 @@ pub fn on_key_doc(doc: &mut Document, root: NodeId, pane_id: u64, ev: &mut Event
 		&& !primary
 		&& matches!(
 			key,
-			Key::Escape | Key::Char(' ') | Key::Down | Key::Right | Key::Up | Key::Left | Key::Enter
+			Key::Escape | Key::Space | Key::Down | Key::Right | Key::Up | Key::Left | Key::Enter
 		) {
 		true
 	} else if primary {
@@ -111,7 +111,8 @@ pub fn on_key_doc(doc: &mut Document, root: NodeId, pane_id: u64, ev: &mut Event
 				| Key::Home
 				| Key::End
 				| Key::Enter
-				| Key::Char(' ' | '/')
+				| Key::Space
+				| Key::Char('/')
 				| Key::Backspace
 				| Key::Delete
 				| Key::F(2)
@@ -140,7 +141,7 @@ pub fn on_key(app: &mut Tern, pane_id: u64, key: Key, mods: Modifiers) {
 		.is_some_and(|v| v.quicklook_open);
 	if ql_open {
 		match key {
-			Key::Escape | Key::Char(' ') if !primary => {
+			Key::Escape | Key::Space if !primary => {
 				super::toggle_quicklook(app, pane_id);
 				return;
 			},
@@ -257,7 +258,7 @@ pub fn on_key(app: &mut Tern, pane_id: u64, key: Key, mods: Modifiers) {
 				ops::activate_entry(app, pane_id, &entry, alt);
 			}
 		},
-		Key::Char(' ') => super::toggle_quicklook(app, pane_id),
+		Key::Space => super::toggle_quicklook(app, pane_id),
 		Key::Backspace => ops::go_up(app, pane_id),
 		Key::Delete => ops::trash_selected(app, pane_id),
 		Key::F(2) => ops::start_rename(app, pane_id, None),

@@ -328,12 +328,17 @@ impl Workspace {
 		Ok(out.trim_end().to_owned())
 	}
 
-	/// The heartbeat's checklist: `HEARTBEAT.md` unless it holds no task
-	/// (only headings, HTML comments and blank lines), so a fresh workspace
-	/// never spends a model call on a beat.
-	pub fn checklist(&self) -> Option<String> {
-		let text = fs::read_to_string(self.root.join(HEARTBEAT)).ok()?;
-		has_content(&text).then(|| text.trim().to_owned())
+	/// The heartbeat's checklist, absent when `HEARTBEAT.md` is missing or
+	/// contains only headings, HTML comments and blank lines.
+	///
+	/// # Errors
+	/// The file exists but cannot be read as UTF-8.
+	pub fn checklist(&self) -> io::Result<Option<String>> {
+		match fs::read_to_string(self.root.join(HEARTBEAT)) {
+			Ok(text) => Ok(has_content(&text).then(|| text.trim().to_owned())),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+			Err(error) => Err(error),
+		}
 	}
 
 	/// What the realtime voice is told about the user: the first
@@ -475,7 +480,7 @@ mod tests {
 	#[test]
 	fn a_fresh_checklist_has_no_tasks_and_an_edited_one_does() {
 		let (_dir, ws) = workspace();
-		assert_eq!(ws.checklist(), None);
+		assert_eq!(ws.checklist().unwrap(), None);
 		assert!(!has_content("# Heartbeat\n\n<!-- one\n- [ ] in a comment\n-->\n## Later\n"));
 		assert!(has_content("# Heartbeat\n<!-- note --> - check the build pane\n"));
 		assert!(has_content("- Tell me when the build in the `cargo` pane finishes\n"));

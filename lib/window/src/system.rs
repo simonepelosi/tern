@@ -751,7 +751,8 @@ impl System {
 	}
 
 	/// Shows `path` selected in Finder / File Explorer / the Linux desktop's
-	/// file manager (`stencil_platform::REVEAL` names the action).
+	/// file manager (`stencil_platform::REVEAL` names the action), ordered like
+	/// [`Self::open_url`].
 	pub fn reveal_path(&mut self, path: impl Into<PathBuf>) {
 		self.shell(Call::RevealPath(path.into()));
 	}
@@ -1429,8 +1430,8 @@ impl System {
 		self.poll_permissions(host);
 	}
 
-	/// Run shell calls in request order. Reveal and trash still need the host;
-	/// an earlier open must finish before either can act on the same file.
+	/// Run shell calls in request order. Trash still needs the host; an earlier
+	/// open or reveal must finish before it can act on the same file.
 	fn push_shell(&mut self, host: &mut Host, call: Call) {
 		#[cfg(any(target_os = "macos", windows))]
 		if self.shell.busy() {
@@ -1438,15 +1439,16 @@ impl System {
 			return;
 		}
 		tracing::debug!(call = call_kind(&call), "system request: shell call");
+		#[cfg(any(target_os = "macos", windows))]
+		let Some(call) = ({
+			let proxy = host.proxy();
+			self
+				.shell
+				.submit(call, move || proxy.wake(), opening::open, &mut self.events)
+		}) else {
+			return;
+		};
 		let result = match &call {
-			#[cfg(any(target_os = "macos", windows))]
-			Call::OpenUrl(_) | Call::OpenPath(_) | Call::PermissionSettings(_) => {
-				let proxy = host.proxy();
-				self
-					.shell
-					.start(call, move || proxy.wake(), opening::open, &mut self.events);
-				return;
-			},
 			#[cfg(not(any(target_os = "macos", windows)))]
 			Call::OpenUrl(url) => host.open_url(url),
 			#[cfg(not(any(target_os = "macos", windows)))]
@@ -1456,8 +1458,14 @@ impl System {
 				.settings_url()
 				.ok_or(HostError::Unsupported)
 				.and_then(|url| host.open_url(url)),
+			#[cfg(not(any(target_os = "macos", windows)))]
 			Call::RevealPath(path) => host.reveal_path(path),
 			Call::TrashPath(path) => host.trash_path(path),
+			#[cfg(any(target_os = "macos", windows))]
+			Call::OpenUrl(_)
+			| Call::OpenPath(_)
+			| Call::RevealPath(_)
+			| Call::PermissionSettings(_) => unreachable!("the shell worker took it"),
 			// Queued as their own requests, never as shell calls.
 			Call::Notify(_)
 			| Call::RegisterShortcut(_)

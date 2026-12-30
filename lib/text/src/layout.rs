@@ -1139,6 +1139,43 @@ impl Shaped {
 	}
 }
 
+/// The `font-weight` of bold text.
+pub const BOLD: f32 = 700.0;
+
+/// `text` in `style` cut into items where bytes `bold` of it (in order,
+/// apart, on char boundaries) turn [`BOLD`], and the byte each item starts
+/// at: laid out, [`Paragraph::join_spans`] makes them one text again.
+pub fn bold_items(
+	text: String,
+	style: TextStyle,
+	bold: &[Range<usize>],
+) -> (Vec<InlineItem>, Vec<usize>) {
+	if bold.is_empty() {
+		return (vec![InlineItem::Text { text, style, span: 0 }], vec![0]);
+	}
+	let heavy = TextStyle { weight: style.weight.max(BOLD), ..style.clone() };
+	let (mut items, mut starts) = (Vec::new(), Vec::new());
+	let mut push = |range: Range<usize>, style: &TextStyle| {
+		if !range.is_empty() {
+			let span = items.len() as u32;
+			items.push(InlineItem::Text {
+				text: text[range.clone()].to_owned(),
+				style: style.clone(),
+				span,
+			});
+			starts.push(range.start);
+		}
+	};
+	let mut at = 0;
+	for range in bold {
+		push(at..range.start, &style);
+		push(range.clone(), &heavy);
+		at = range.end;
+	}
+	push(at..text.len(), &style);
+	(items, starts)
+}
+
 /// Shapes `items` for [`layout_shaped`], which must get the same `items`
 /// and `para`.
 pub fn shape(fonts: &mut FontSystem, items: &[InlineItem], para: &ParagraphStyle) -> Shaped {
@@ -4045,10 +4082,27 @@ impl Paragraph {
 	/// password field lays out a mask per character of its value and
 	/// measures the value).
 	pub fn map_offsets(&mut self, span: u32, map: impl Fn(usize) -> usize) {
-		let map32 = |at: u32| map(at as usize) as u32;
-		for stop in self.stops.iter_mut().filter(|stop| stop.span == span) {
-			stop.start = map32(stop.start);
-			stop.end = map32(stop.end);
+		self.remap(|of, at| if of == span { (of, map(at)) } else { (of, at) });
+	}
+
+	/// Makes the paragraph's spans one, span 0: they are the pieces
+	/// [`bold_items`] cut one text into, span `i` from its byte `starts[i]`
+	/// on, and the paragraph then answers in the offsets of that text.
+	pub fn join_spans(&mut self, starts: &[usize]) {
+		if starts.len() > 1 {
+			self.remap(|span, at| (0, starts[span as usize] + at));
+		}
+	}
+
+	/// Takes every source position (span, byte offset) of the text through
+	/// `map`, which must keep their order and each span's bytes in one span.
+	fn remap(&mut self, map: impl Fn(u32, usize) -> (u32, usize)) {
+		let map32 = |span: u32, at: u32| map(span, at as usize).1 as u32;
+		for stop in &mut self.stops {
+			let span = stop.span;
+			stop.start = map32(span, stop.start);
+			stop.end = map32(span, stop.end);
+			stop.span = map(span, 0).0;
 		}
 		// A layout's runs share one buffer: taken from all of them, it changes
 		// in place. Runs given glyphs of their own keep those.
@@ -4060,20 +4114,17 @@ impl Paragraph {
 			}
 		}
 		let flat: &mut [PlacedGlyph] = shared.as_mut().map_or(&mut [], Arc::make_mut);
-		for run in self
-			.lines
-			.iter_mut()
-			.flat_map(|line| &mut line.runs)
-			.filter(|run| run.span == span)
-		{
-			run.text_range = map(run.text_range.start)..map(run.text_range.end);
+		for run in self.lines.iter_mut().flat_map(|line| &mut line.runs) {
+			let span = run.span;
+			run.text_range = map(span, run.text_range.start).1..map(span, run.text_range.end).1;
+			run.span = map(span, 0).0;
 			let range = run.glyphs.range();
 			let glyphs = match &mut run.glyphs.buffer {
 				Some(own) => &mut Arc::make_mut(own)[range],
 				None => &mut flat[range],
 			};
 			for glyph in glyphs {
-				glyph.cluster = map32(glyph.cluster);
+				glyph.cluster = map32(span, glyph.cluster);
 			}
 		}
 		if let Some(shared) = &shared {

@@ -348,6 +348,8 @@ fn settle(app: &mut Tern) {
 			app.ui.remove_class(root, "copy-target");
 		}
 		super::widgets::menu_closed(app);
+		// Not at once: this may be making way for another menu.
+		super::defer(&mut app.ui, super::vtabs::let_go);
 	}
 	let Some(draft) = app.menus.draft.filter(|d| !d.menu.is_open(&app.ui)) else {
 		return;
@@ -1177,7 +1179,8 @@ fn correct(app: &mut Tern, id: u64, typo: &Misspelling, guess: &str) {
 
 /// The pane menu's items for `url`, the link under the press in pane `id`,
 /// then a separator: a web link opens in a Tern browser block or the
-/// default browser (`target` first), a `file://` link in a file block (as
+/// default browser (`target` first; one to a remote host's `localhost` also
+/// through a forwarded port, [`browser::open_forwarded`]), a `file://` link in a file block (as
 /// a click does; so is a link that is a path), anything else in its default
 /// app; the link (a file's path) copies. A file on this machine also opens
 /// in its default app and shows in Finder / Explorer. A `hyperlink` (OSC 8)
@@ -1253,6 +1256,24 @@ pub(super) fn link_items(
 		match target {
 			LinkTarget::Tern => items.extend([inside, outside]),
 			LinkTarget::Browser => items.extend([outside, inside]),
+		}
+		// The default browser cannot reach the host's `localhost` by itself.
+		#[cfg(desktop)]
+		if app.session.forwards_page(host, &url) {
+			let forwarded = open_item(
+				stencil_i18n::tr!("core.menus.forward_port_and_open"),
+				Icon::Forward,
+				&url,
+				hyperlink,
+				move |app, url| browser::open_forwarded(app, host, &url),
+			);
+			// First when a click does it, as `target`'s is.
+			let at = if app.session.settings.forward_localhost_links {
+				0
+			} else {
+				items.len()
+			};
+			items.insert(at, forwarded);
 		}
 		copy_item(&stencil_i18n::tr!("core.menus.copy_link"), url)
 	} else {
@@ -1387,13 +1408,14 @@ pub fn tab_menu(app: &mut Tern, invoker: Option<NodeId>, tab: Option<u64>, x: f3
 /// Tab `id`'s Move submenu: a step left and right (up and down in a
 /// column, [`super::vtabs::column`]) among its session's tabs, then every
 /// other session on its host, then another window; nothing with nowhere to
-/// go. The steps and the window act on the open tab: in another tab's menu
-/// (`inactive`) they open it first ([`opening`]).
+/// go. No steps in side tabs that aren't in the sessions' order
+/// ([`super::vtabs::ordered`]). The steps and the window act on the open tab:
+/// in another tab's menu (`inactive`) they open it first ([`opening`]).
 fn tab_moves(app: &Tern, id: u64, inactive: bool) -> Option<MenuItem> {
 	let space = app.session.tab_by_id(id)?.space;
 	let on_tab = |row: MenuItem| if inactive { opening(row, id) } else { row };
 	let mut moves = Vec::new();
-	if app.session.space_tabs(space).len() > 1 {
+	if app.session.space_tabs(space).len() > 1 && super::vtabs::ordered(app) {
 		let (back, ahead) = if super::vtabs::column(app) {
 			(stencil_i18n::tr!("core.menus.up"), stencil_i18n::tr!("core.menus.down"))
 		} else {

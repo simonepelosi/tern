@@ -17,6 +17,7 @@ mod step;
 mod structure;
 #[cfg(test)]
 mod tests;
+mod text;
 #[expect(clippy::module_inception, reason = "the module is named after its main type")]
 mod transform;
 
@@ -28,5 +29,6 @@ pub use self::{
 	structure::{
 		can_join, can_split, drop_point, find_wrapping, insert_point, join_point, lift_target,
 	},
+	text::TextChange,
 	transform::{Transform, TransformResult, TypeAttrs},
 };

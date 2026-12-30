@@ -1,0 +1,49 @@
+# The side tabs grouped by session, git remote, directory and status (vtabs.rs, session/grouping.rs).
+# Clones of one repository share a group whatever their address, GitHub and GitLab show their mark
+# and owner/repo, another host its whole address; a tab outside a checkout goes last.
+size 1000 700
+ready
+run "cd \"$TMPDIR\" && rm -rf tern-groups && for r in tern=git@github.com:ryanskidmore/tern.git tern-fix=https://github.com/ryanskidmore/tern site=git@gitlab.com:acme/web/site.git infra=ssh://git@git.example.com:2222/ops/infra.git; do git init -q -b main tern-groups/${r%%=*} && git -C tern-groups/${r%%=*} remote add origin ${r#*=}; done; mkdir -p tern-groups/scratch; cd tern-groups/tern && clear" done
+rename "review queue"
+feed "goldens/fixtures/status-working.txt"
+tab new
+ready
+run "cd ../tern-fix && clear" done
+rename "fix scroll"
+feed "goldens/fixtures/status-blocked.txt"
+tab new
+ready
+run "cd ../site && clear" done
+rename "landing page"
+feed "goldens/fixtures/status-done.txt"
+session new "ops"
+ready
+run "cd \"$TMPDIR/tern-groups/infra\" && clear" done
+rename "deploy"
+feed "goldens/fixtures/status-error.txt"
+tab new
+ready
+run "cd ../scratch && clear" done
+rename "notes"
+tabs vertical
+wait 900
+shot side-tab-groups-session
+tabs group remote
+wait 900
+shot side-tab-groups-remote
+tabs group directory
+wait 900
+shot side-tab-groups-directory
+tabs group status
+wait 900
+shot side-tab-groups-status
+tabs group session
+tabs sort status
+wait 900
+shot side-tab-groups-sort-status
+tabs sort name
+wait 900
+shot side-tab-groups-sort-name
+click .tn-vt-by
+wait 400
+shot side-tab-groups-menu

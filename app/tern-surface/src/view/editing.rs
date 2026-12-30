@@ -53,7 +53,8 @@ impl View {
 	/// in for the inline one ([`Surfaces::stand_in`]), and not suspended
 	/// (its `main` scrolls with the pane), the focus is the `dock`'s editor
 	/// (omp's composer) and no list is open at its caret (omp's
-	/// autocomplete, which pages with them).
+	/// autocomplete, which pages with them), or the question that has the
+	/// keys is collapsed ([`dialog`]).
 	pub fn pages_pane(
 		&self,
 		ui: &stencil_ui::Document,
@@ -75,6 +76,9 @@ impl View {
 			return false;
 		}
 		let st = self.st.borrow();
+		if st.composer.ask.hides_keys() {
+			return true;
+		}
 		let dock = st.regions[1];
 		let composing = st
 			.editing
@@ -91,7 +95,8 @@ impl View {
 	/// (typeahead, an empty [`Edited`]), or natively: its selection moves, or
 	/// the host gets the `edit` event (its `sf` set) to send the program and
 	/// text for the clipboard. `None` when it does not apply
-	/// ([`View::accepts`]).
+	/// ([`View::accepts`]). An edit in a collapsed question opens it
+	/// ([`dialog`]).
 	pub fn edit(&mut self, ui: &mut stencil_ui::Document, op: EditOp<'_>) -> Option<Edited> {
 		let mut st = self.st.borrow_mut();
 		let st = &mut *st;
@@ -107,6 +112,9 @@ impl View {
 			let edited = picker_edit(ui, m, &id, &sf, op);
 			st.dirty = true;
 			return Some(edited);
+		}
+		if st.composer.ask.hides_keys() && Accepting::new(ui, st).accepts(op) {
+			dialog::collapse(st, ui, false);
 		}
 		let id = st.editing.focus.clone()?;
 		let m = st.nodes.get_mut(&id)?;

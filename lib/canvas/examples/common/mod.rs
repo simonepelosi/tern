@@ -10,9 +10,9 @@ use stencil_canvas::{
 	camera::Camera,
 	doc::Doc,
 	model::{
-		Arrow, Asset, AssetId, Color, Easing, Form, Geo, Head, Heads, Ids, Ink, InkPoint, Kind,
-		Label, Pen, Pressure, Route, Shape, Snapshot, Stroke, Swatch, Terminal, Text, TextStyle,
-		ZIndex,
+		Arrow, Asset, AssetId, BoldSpans, Color, Easing, Form, Geo, Head, Heads, Ids, Ink, InkPoint,
+		Kind, Label, Pen, Pressure, Route, Shape, Snapshot, Stroke, Swatch, Terminal, Text,
+		TextStyle, ZIndex,
 	},
 	overlay::Overlay,
 	render::{Frame, Renderer},
@@ -264,7 +264,7 @@ pub fn geo(form: Form, w: f64, h: f64, fill: Option<Color>, text: &str) -> Kind 
 		h,
 		stroke: Stroke::default(),
 		fill,
-		label: Label { text: text.to_owned(), style: TextStyle::default() },
+		label: Label::new(text.to_owned(), TextStyle::default()),
 		fill_style: Default::default(),
 		grown: DVec2::ZERO,
 	})
@@ -293,6 +293,7 @@ pub fn text(text: &str, w: f64, size: f32) -> Kind {
 		h: f64::from(size) * 1.2,
 		style: TextStyle { size, align: stencil_canvas::model::Align::Start, ..TextStyle::default() },
 		autosize: true,
+		bold: BoldSpans::NONE,
 	})
 }
 

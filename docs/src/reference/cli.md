@@ -23,6 +23,19 @@ tern plugin types DIR [--json]
 tern plugin test DIR [SCENARIO...] [--out DIR]
 tern plugin --help
 tern report issue|feature|performance [--message TEXT] [--screenshot PATH] [--no-log] [--json]
+tern mcp
+```
+
+## Run a command as a terminal
+
+By default, a tab or split opened with a command appears in Agents. Put
+`--no-agent` before `--` to keep it out of agent lists and prevent agent
+prompts from being typed into it. The command runs and restarts as usual.
+The flag has no effect without a command.
+
+```sh
+tern new tab --no-agent -- htop
+tern split @focused right --no-agent -- nvim
 ```
 
 ## Common behavior
@@ -382,6 +395,20 @@ Success prints the report id, or `{"id":"…"}` with `--json`. A nonzero exit
 means no receipt id was returned. If Tern says the report was queued, it will
 retry on a later launch; don't resubmit. Development builds save locally by
 default.
+
+## `tern mcp`
+
+An MCP server on standard input and output with one tool, `draft_feedback`
+(`kind`: `issue` or `feature`; `text`: up to 16 KiB). It opens the text as a
+draft in the report dialog of the window showing the pane it runs in; only
+you can send it, and Tern's log is left out unless you tick it. The tool
+fails outside a Tern pane and while another draft is open.
+
+Tern starts it for the agents in its chat when Settings › Agents › MCP
+servers › Let agents draft feedback to Tern is on. To use it with an agent
+running its own interface in a Tern pane, add it as a stdio server with the
+command `tern mcp`; an agent that starts servers without its own environment
+must pass on the `TERN_` variables.
 
 ## `tern docs`
 

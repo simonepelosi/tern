@@ -39,6 +39,8 @@
 //! matches` on Linux, `No matches` everywhere); Esc or closing clears the
 //! page's marks.
 
+mod target;
+
 use std::collections::HashMap;
 #[cfg(native)]
 use std::sync::{
@@ -63,6 +65,7 @@ use stencil_webview::call::{WebAnswer, WebCall, WebReport};
 use tern_icons::Icon;
 use tern_surface::find::{self as surface_find, Query};
 
+pub use self::target::{in_scrollback, is_shown, offered, run, toggle};
 #[cfg(native)]
 use super::services::Capability;
 use super::{
@@ -363,7 +366,8 @@ pub fn mount(app: &mut Tern) {
 		FindAction::Toggle(_)
 		| FindAction::Replace(_)
 		| FindAction::SubmitGoto
-		| FindAction::OpenReplace => false,
+		| FindAction::OpenReplace
+		| FindAction::ToggleReplace => false,
 	});
 	#[cfg(native)]
 	ui.on_action::<AsyncSearchAction>(nodes.root, |doc, act| {

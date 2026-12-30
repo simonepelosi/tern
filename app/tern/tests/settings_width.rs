@@ -318,6 +318,60 @@ fn in_private_profile(test: &str) -> bool {
 	false
 }
 
+#[test]
+fn agents_settings_load_the_panes_answer_while_a_save_is_stalled() {
+	use stencil_thread::Wake;
+
+	if !in_private_profile(
+		"settings_width::agents_settings_load_the_panes_answer_while_a_save_is_stalled",
+	) {
+		return;
+	}
+	let dir = settings::config_dir().expect("private profile");
+	stencil_platform::set_app_identity(Tern::identity());
+	let defaults = Settings::default();
+	let mut app = Tern::new(session::Session::new(defaults.clone(), dir.clone(), false));
+	std::fs::write(dir.join("settings.json"), br#"{"agents":{"auto_acp":true}}"#)
+		.expect("a pane's first-run answer");
+	// Stop the writer inside its failure wake, before it marks the save done.
+	std::fs::create_dir(dir.join("state.json")).expect("an unwritable state file");
+	let (writing_tx, writing_rx) = flume::bounded(1);
+	let (release_tx, release_rx) = flume::bounded(1);
+	let (released_tx, released_rx) = flume::bounded(1);
+	let timeout = Duration::from_secs(3);
+	defaults
+		.save(Wake::new(move || {
+			writing_tx.send(()).unwrap();
+			released_tx
+				.send(release_rx.recv_timeout(timeout).is_ok())
+				.unwrap();
+		}))
+		.expect("queued settings save");
+	writing_rx
+		.recv_timeout(timeout)
+		.expect("writer reached the failure wake");
+
+	let (wake_tx, wake_rx) = flume::bounded(1);
+	app.ui.set_work_wake(Wake::Channel(wake_tx));
+	prefs::open(&mut app, Some(Page::Agents));
+	let label = tern::i18n::t("prefs.agents.open_agent_commands_as_acp_chats");
+	let selector = format!(r#"[role=switch][aria-label="{label}"][aria-checked=true]"#);
+	let deadline = Instant::now() + timeout;
+	while app.ui.query_all(&selector).unwrap().is_empty() {
+		wake_rx
+			.recv_deadline(deadline)
+			.expect("Agents did not show the pane's saved answer");
+		app.ui.drain_work();
+		app.render();
+	}
+	let _ = release_tx.try_send(());
+	assert!(
+		released_rx.recv_timeout(timeout).unwrap(),
+		"Agents waited for the settings writer before showing the pane's answer"
+	);
+	settings::flush();
+}
+
 /// The Git page's rows for the focused repository are there only beside one.
 #[test]
 fn a_repositorys_git_settings_stay_inside_their_cards() {

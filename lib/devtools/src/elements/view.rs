@@ -1253,14 +1253,14 @@ fn context_menu(ui: &mut Document, dt: &mut FrontState, i: usize, r: &Row, x: f3
 			MenuItemSpec::Row(MenuRow {
 				key: push(Rc::new(send(R::ToggleHidden))),
 				label: stencil_i18n::tr!("inspect.elements.hide_element").into_owned(),
-				detail: Some("H".to_owned()),
+				keys: Some("H".to_owned()),
 				disabled: !element,
 				..Default::default()
 			}),
 			MenuItemSpec::Row(MenuRow {
 				key: push(Rc::new(send(R::Remove))),
 				label: stencil_i18n::tr!("inspect.elements.delete_element").into_owned(),
-				detail: Some(stencil_kit::named_chord(&["backspace"])),
+				keys: Some(stencil_kit::named_chord(&["backspace"])),
 				danger: true,
 				..Default::default()
 			}),

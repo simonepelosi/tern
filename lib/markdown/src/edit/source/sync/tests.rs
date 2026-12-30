@@ -285,7 +285,7 @@ fn random_tr(rng: &mut Rng, tr: &mut Transform) -> bool {
 	let same_block = |a: usize, b: usize| {
 		doc.resolve(a).start(doc.resolve(a).depth()) == doc.resolve(b).start(doc.resolve(b).depth())
 	};
-	match rng.below(11) {
+	match rng.below(12) {
 		0 | 1 => {
 			let text = *rng.pick(&["x", "ab ", "é", "*", "# ", "[", "|", "\n", "- "]);
 			let marks = if rp.parent().kind() == NodeType::CodeBlock
@@ -354,6 +354,21 @@ fn random_tr(rng: &mut Rng, tr: &mut Transform) -> bool {
 				Some(t) => tr.lift(&range, t).is_ok(),
 				None => false,
 			}
+		},
+		10 => {
+			// Every one of a letter, across blocks.
+			let letter = *rng.pick(&["a", "e", "o", "1"]);
+			let with = *rng.pick(&["", "x", "*", "- ", "#"]);
+			let mut changes = Vec::new();
+			doc.descendants(&mut |node, pos, _, _| {
+				let found = node
+					.text()
+					.into_iter()
+					.flat_map(|t| t.match_indices(letter));
+				changes.extend(found.map(|(at, _)| (pos + at..pos + at + 1, with.into())));
+				true
+			});
+			tr.replace_text(&changes) > 0
 		},
 		_ => {
 			// An empty paragraph or a whole block, at the top level.
@@ -629,6 +644,22 @@ fn tr_edits(src: &str, f: impl FnOnce(&Node, &Source, &mut Transform)) -> (Vec<T
 
 fn edit(range: Range<usize>, text: &str) -> TextEdit {
 	TextEdit { range, text: text.to_owned() }
+}
+
+#[test]
+fn replacing_text_in_neighbours_keeps_what_is_between_them() {
+	let src = "# foo\nfoo *x*\n\n[ref]: https://foo.dev\n\n* foo\n\n\n\n\n1) foo\n";
+	let (_, new) = tr_edits(src, |doc, _, tr| {
+		let mut changes = Vec::new();
+		doc.descendants(&mut |node, pos, _, _| {
+			if let Some(at) = node.text().and_then(|t| t.find("foo")) {
+				changes.push((pos + at..pos + at + 3, "bar".into()));
+			}
+			true
+		});
+		assert_eq!(tr.replace_text(&changes), 4);
+	});
+	assert_eq!(new, "# bar\nbar *x*\n\n[ref]: https://foo.dev\n\n* bar\n\n\n\n\n1) bar\n");
 }
 
 #[test]

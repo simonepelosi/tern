@@ -1197,6 +1197,69 @@ fn a_frame_shown_ahead_ends_before_the_next_render() {
 	}
 }
 
+/// A GPU that finishes nothing for a while holds up no window: its renderer
+/// says the GPU is behind before a frame's streams would wait for it, on this
+/// thread or on the planning threads this one waits for, and lets the window
+/// draw again once the GPU goes on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stalled_gpu_holds_up_no_window() {
+	let gpu = Gpu::new().unwrap();
+	if !gpu.device.stall(false) {
+		return; // OpenGL's streams never wait on this side of its worker.
+	}
+	let mut renderer = Renderer::new(&gpu);
+	let ids = [FragmentId::next(), FragmentId::next()];
+	let mut version = 0;
+	// Every frame changes two panes heavy enough to hand one to a planner.
+	let mut turn = |renderer: &mut Renderer| {
+		if renderer.gpu_behind(&gpu) {
+			return false;
+		}
+		version += 1;
+		let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		for (id, x) in ids.into_iter().zip([0.0, 32.0]) {
+			let mut pane = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+			fill(&mut pane, Rect::new(0.0, 0.0, 8.0 + version as f32, 8.0), Rgba::WHITE);
+			let size = Size::new(32.0, 32.0);
+			let pane = Fragment { id, version, size, origin: Vec2::ZERO, scene: pane };
+			scene.fragment(Rect::new(x, 0.0, 32.0, 32.0), &Arc::new(pane));
+			if let Some(canvas) = renderer.fragments.map.get_mut(&id) {
+				canvas.cost = [Some(100.0); 2];
+			}
+		}
+		frame(renderer, &gpu, &scene);
+		true
+	};
+	for _ in 0..8 {
+		assert!(turn(&mut renderer), "a GPU that keeps up paces nothing");
+		gpu.device.wait();
+	}
+	assert!(renderer.fragments.planners.threads.is_some(), "a planner took a pane");
+
+	gpu.device.stall(true);
+	let (done, turns) = flume::unbounded();
+	// More frames than a stream has regions to grow through.
+	let drew = std::thread::scope(|scope| {
+		stencil_thread::Builder::new("window", Qos::Interactive)
+			.spawn_scoped(scope, || {
+				for _ in 0..64 {
+					let _ = done.send(turn(&mut renderer));
+				}
+			})
+			.unwrap();
+		let drew: Vec<bool> = (0..64)
+			.map_while(|_| turns.recv_timeout(Duration::from_secs(10)).ok())
+			.collect();
+		gpu.device.stall(false);
+		drew
+	});
+	assert_eq!(drew.len(), 64, "the window waited for the GPU");
+	assert!(drew[0] && !drew[63], "it draws ahead of the GPU, up to a limit");
+	gpu.device.wait();
+	assert!(turn(&mut renderer), "the GPU caught up");
+}
+
 /// A window's renderer past its setup (Linux Vulkan, Windows) leaves a
 /// capture's submission to the courier, where a submit that sits in the
 /// driver holds nobody up: while the courier is still on it, trimming
@@ -1251,6 +1314,65 @@ fn a_capture_goes_to_the_courier_and_holds_nobody_up() {
 	assert!(!renderer.submitting());
 	for (i, (p, q)) in shown.pixels.iter().zip(&expected.pixels).enumerate() {
 		assert_eq!(p.0, q.0, "pixel {} {}", i % 32, i / 32);
+	}
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_begun_image_is_read_back_without_holding_the_caller_up() {
+	begun_image_leaves_the_caller_free(&Gpu::new().unwrap());
+}
+
+/// OpenGL answers a read on its device's thread, after all it was given
+/// before: the UI thread must not wait for that either.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_opengl_image_is_read_back_without_holding_the_caller_up() {
+	let options = crate::GpuOptions { prefer: Some(crate::gpu::Api::OpenGl), ..Default::default() };
+	let gpu = Gpu::with_options(options).unwrap();
+	// Systems without an OpenGL driver draw with Vulkan, tested above.
+	if gpu.api().is_gl() {
+		begun_image_leaves_the_caller_free(&gpu);
+	}
+}
+
+/// An image asked for on a window's thread (Linux, Windows) is drawn and
+/// read back by the courier, even while the window sets up: asking for it
+/// waits for no GPU, its canvases keep their frame (and so free no texture a
+/// driver may hold the caller for) until it is read, the renderer tells when
+/// that is, and it holds the pixels an image rendered in place does.
+#[cfg(any(windows, target_os = "linux"))]
+fn begun_image_leaves_the_caller_free(gpu: &Gpu) {
+	use crate::renderer::Held;
+
+	const PATIENCE: Duration = Duration::from_secs(20);
+	let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	fill(&mut scene, Rect::new(4.0, 2.0, 12.0, 8.0), Rgba::WHITE);
+	scene.fragment(Rect::new(0.0, 0.0, 32.0, 16.0), &fragment(1, FragmentId::next()));
+	let expected =
+		Renderer::new(gpu).render_to_image(gpu, &scene, &mut NoGlyphs, 32, 16, 1.0, Rgba::BLACK);
+	assert_ne!(expected.pixels[5 * 32 + 8].0, expected.pixels[15 * 32 + 31].0, "it holds the fill");
+	let mut renderer = Renderer::new(gpu);
+	for past_setup in [false, true] {
+		// Declared after the renderer: dropped first, before it joins the
+		// courier.
+		let (gate, held_up) = flume::bounded::<()>(0);
+		assert!(renderer.fragments.courier.send(Flight::new(Hold(held_up))));
+		let image = renderer.begin_image(gpu, &scene, &mut NoGlyphs, 32, 16, 1.0, Rgba::BLACK);
+		assert!(!image.ready(), "past setup: {past_setup}");
+		assert_eq!(renderer.held, Some(Held::Side([32, 16])), "its canvases' frame goes on");
+		assert!(renderer.submitting(), "a window leaves its frames for later");
+		let (landed, woken) = flume::unbounded();
+		assert!(renderer.when_landed(move || landed.send(()).unwrap()));
+		drop(gate);
+		woken
+			.recv_timeout(PATIENCE)
+			.expect("the courier tells once the image is read");
+		assert!(image.ready());
+		assert_eq!(image.finish().pixels, expected.pixels, "past setup: {past_setup}");
+		// A frame submitted on this thread ends the setup.
+		renderer.render_offscreen(gpu, &scene, &mut NoGlyphs, 32, 16, 1.0, Rgba::BLACK);
+		assert_eq!(renderer.held, None, "the next render ended its frame");
 	}
 }
 
@@ -1685,6 +1807,47 @@ fn an_idle_window_lets_go_of_spare_targets_and_images() {
 	let held = renderer.memory(0);
 	assert_eq!((held.scratch.count, held.recycler, held.free_images), (0, 0, 0));
 	assert!(held.root.total() > 0, "what the window shows stays");
+}
+
+/// A driver that sits in the call freeing a spare (short of memory, it can
+/// for seconds) holds up neither the window letting go of it nor the frames
+/// drawn meanwhile, which make bindings of their own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_driver_slow_to_free_a_spare_holds_up_no_window() {
+	let gpu = Gpu::new().unwrap();
+	let mut renderer = Renderer::new(&gpu);
+	renderer.set_options(&gpu, &RenderOptions {
+		fragment_retain_age: Duration::ZERO,
+		..Default::default()
+	});
+	let mut shown = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	shown.fragment(Rect::new(8.0, 8.0, 40.0, 30.0), &fragment(1, FragmentId::next()));
+	frame(&mut renderer, &gpu, &shown);
+	let image = renderer.render_to_texture(&gpu, &shown, &mut NoGlyphs, 32, 16, 1.0, Rgba::BLACK);
+	frame(&mut renderer, &gpu, &Scene::new(stencil_color::Rgba8::TRANSPARENT));
+	renderer.remove_image(image);
+	renderer.trim_fragments();
+	gpu.device.wait();
+	let Some(open) = gpu.device.stall_frees() else {
+		return; // Only Vulkan has descriptor sets to free.
+	};
+	let (done, landed) = flume::bounded(2);
+	let steps = std::thread::scope(|scope| {
+		stencil_thread::Builder::new("window", Qos::Interactive)
+			.spawn_scoped(scope, || {
+				assert_eq!(renderer.trim_spares(Instant::now() + SPARE_AGE), None);
+				let _ = done.send("let go");
+				frame(&mut renderer, &gpu, &shown);
+				let _ = done.send("drew");
+			})
+			.unwrap();
+		let step = || landed.recv_timeout(Duration::from_secs(20)).ok();
+		let steps = [step(), step()];
+		drop(open);
+		steps
+	});
+	assert_eq!(steps, [Some("let go"), Some("drew")], "the window waited for the driver");
 }
 
 /// A half transparent layer, whose target returns to the root's pool.
@@ -2473,7 +2636,6 @@ fn free_targets_move_between_canvases_through_the_recycler() {
 	assert_eq!(c.timings.created, 1);
 	let dims = c.frame.frame_dims;
 	c.recycle_into(&sh.recycler, Instant::now());
-	assert!(c.frame.frame_target.is_none() && c.damage.full_redraw, "a recycled canvas starts over");
 	ensure_frame(&mut b, sh, device, [250, 90]);
 	assert_eq!(b.timings.created, 0, "a dropped canvas's frame serves another frame");
 	assert_eq!(b.frame.frame_target.as_ref().map(|t| [t.w, t.h]), Some(dims));

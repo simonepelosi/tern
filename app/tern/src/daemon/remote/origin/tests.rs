@@ -164,24 +164,25 @@ fn forwarded_ports_let_through_only_what_carries_the_secret() {
 	assert!(!carries(&head("GET /.tern-gate/s3cret/9/app HTTP/1.1", None)));
 }
 
-/// The page's server never sees the gate's cookie, persistent connections
-/// are rewritten to close after one request unless both `Connection: upgrade`
-/// and `Upgrade` are present, and ambiguous framing headers are rejected.
+/// The page's server never sees a gate's cookie, this port's or another's,
+/// persistent connections are rewritten to close after one request unless both
+/// `Connection: upgrade` and `Upgrade` are present, and ambiguous framing
+/// headers are rejected.
 #[test]
 fn forwarded_requests_drop_the_gate_cookie_and_force_close() {
 	let mixed = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: keep-alive\r\nKeep-Alive: \
-	              timeout=5\r\nProxy-Connection: keep-alive\r\nCookie: a=1; tern-7=s3cret; b=2\r\n\r\n";
-	let parsed = forward_head(mixed, "tern-7").expect("valid");
+	              timeout=5\r\nProxy-Connection: keep-alive\r\nCookie: a=1; tern-7=s3cret; tern-52011=other; tern-theme=dark; b=2\r\n\r\n";
+	let parsed = forward_head(mixed).expect("valid");
 	assert!(!parsed.head_request);
 	assert_eq!(parsed.body, ForwardBody::Empty);
 	assert!(parsed.upgrade.is_empty());
 	assert_eq!(
 		parsed.head,
-		b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\nCookie: a=1; b=2\r\nConnection: close\r\n\r\n"
+		b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\nCookie: a=1; tern-theme=dark; b=2\r\nConnection: close\r\n\r\n"
 	);
 
 	let alone = b"HEAD /app HTTP/1.1\r\ncookie: tern-7=s3cret\r\nAccept: */*\r\n\r\n";
-	let parsed = forward_head(alone, "tern-7").expect("valid");
+	let parsed = forward_head(alone).expect("valid");
 	assert!(parsed.head_request);
 	assert_eq!(parsed.body, ForwardBody::Empty);
 	assert!(parsed.upgrade.is_empty());
@@ -189,7 +190,7 @@ fn forwarded_requests_drop_the_gate_cookie_and_force_close() {
 
 	let upgrade = b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: keep-alive, \
 	                Upgrade\r\nUpgrade: websocket\r\nCookie: a=1; tern-7=s3cret\r\n\r\n";
-	let parsed = forward_head(upgrade, "tern-7").expect("valid");
+	let parsed = forward_head(upgrade).expect("valid");
 	assert!(!parsed.head_request);
 	assert_eq!(parsed.body, ForwardBody::Empty);
 	assert_eq!(parsed.upgrade, vec![b"websocket".to_vec()]);
@@ -203,14 +204,14 @@ fn forwarded_requests_drop_the_gate_cookie_and_force_close() {
 	// request with no upgrade eligibility.
 	let bare_upgrade =
 		b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:9\r\nUpgrade: websocket\r\nCookie: tern-7=s3cret\r\n\r\n";
-	let parsed = forward_head(bare_upgrade, "tern-7").expect("valid");
+	let parsed = forward_head(bare_upgrade).expect("valid");
 	assert!(parsed.upgrade.is_empty());
 	assert_eq!(parsed.head, b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: close\r\n\r\n");
 
 	// `Upgrade` paired with a fixed body still tracks HTTP body framing.
 	let upgrade_with_len = b"POST /ws HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: \
 	                         Upgrade\r\nUpgrade: websocket\r\nContent-Length: 4\r\n\r\n";
-	let parsed = forward_head(upgrade_with_len, "tern-7").expect("valid");
+	let parsed = forward_head(upgrade_with_len).expect("valid");
 	assert_eq!(parsed.body, ForwardBody::Fixed(4));
 	assert_eq!(parsed.upgrade, vec![b"websocket".to_vec()]);
 
@@ -219,7 +220,7 @@ fn forwarded_requests_drop_the_gate_cookie_and_force_close() {
 	let chunked = b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:9\r\nX-Opaque: \
 	                \xff\xfe\r\nTransfer-Encoding: gzip, chunked\r\nCookie: tern-7=s3cret\r\n\r\n";
 	assert!(carries(chunked, "tern-7", "s3cret"));
-	let parsed = forward_head(chunked, "tern-7").expect("valid");
+	let parsed = forward_head(chunked).expect("valid");
 	assert_eq!(parsed.body, ForwardBody::Chunked);
 	assert_eq!(
 		parsed.head,
@@ -238,7 +239,7 @@ fn forwarded_requests_drop_the_gate_cookie_and_force_close() {
 		b"POST /api HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
 		b"GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
 	] {
-		assert_eq!(forward_head(bad, "tern-7"), Err(Status::Bad), "{bad:?}");
+		assert_eq!(forward_head(bad), Err(Status::Bad), "{bad:?}");
 	}
 }
 
@@ -338,6 +339,8 @@ fn localhost_addresses_open_through_the_files_server() {
 	assert_eq!(origin.opened(&head(&format!("{GATE}{other}/{local}/app"))), None);
 	assert_eq!(origin.opened(&head(&format!("{GATE}{secret}/1/app"))), None);
 	assert_eq!(origin.opened(&head("/app")), None);
+	let split = format!("{GATE}{secret}/{local}/a\nSet-Cookie:x=1");
+	assert_eq!(origin.opened(&head(&split)), None, "no header of the target's own");
 }
 
 /// Reads `stream` to its end.
@@ -446,7 +449,6 @@ async fn answer_timed(stream: &mut TcpStream) -> String {
 /// in-memory `(host_recv, host_send)` tunnel pair.
 async fn spawn_forwarded(
 	raw_request: Vec<u8>,
-	cookie: &str,
 ) -> (TcpStream, tokio::io::DuplexStream, tokio::task::JoinHandle<io::Result<()>>) {
 	let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
 		.await
@@ -463,7 +465,7 @@ async fn spawn_forwarded(
 	let (head, rest) = timed("read_head", pages::read_head(&mut proxy_tcp))
 		.await
 		.expect("read head");
-	let req = forward_head(&head, cookie).expect("forward_head");
+	let req = forward_head(&head).expect("forward_head");
 	let (proxy_end, host_end) = tokio::io::duplex(64 << 10);
 	let (recv, send) = tokio::io::split(proxy_end);
 	let handle = tokio::spawn(forward_connection(proxy_tcp, send, recv, req, rest));
@@ -495,7 +497,7 @@ fn a_refused_upload_still_delivers_the_response_body() {
 	runtime().block_on(async {
 		let req = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nExpect: \
 		            100-continue\r\nCookie: tern-7=s3cret\r\n\r\n";
-		let (mut client, mut host, proxy) = spawn_forwarded(req.to_vec(), "tern-7").await;
+		let (mut client, mut host, proxy) = spawn_forwarded(req.to_vec()).await;
 		let _ = read_head_timed(&mut host).await;
 		host
 			.write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\n\r\n")
@@ -537,7 +539,7 @@ fn forwarded_connections_block_keep_alive_and_pipelined_cookie_leaks() {
 		)
 		.as_bytes()
 		.to_vec();
-		let (mut client, mut host, proxy_task) = spawn_forwarded(reqs, "tern-7").await;
+		let (mut client, mut host, proxy_task) = spawn_forwarded(reqs).await;
 		let buf = read_head_timed(&mut host).await;
 		let received = String::from_utf8_lossy(&buf);
 		assert!(received.contains("Connection: close\r\n"), "{received}");
@@ -573,7 +575,7 @@ fn forwarded_connections_block_keep_alive_and_pipelined_cookie_leaks() {
 		)
 		.as_bytes()
 		.to_vec();
-		let (mut client, mut host, proxy_task) = spawn_forwarded(post, "tern-7").await;
+		let (mut client, mut host, proxy_task) = spawn_forwarded(post).await;
 		let received = timed("read post body", async {
 			let mut received = Vec::new();
 			loop {
@@ -634,7 +636,7 @@ fn forwarded_connections_block_keep_alive_and_pipelined_cookie_leaks() {
 		)
 		.as_bytes()
 		.to_vec();
-		let (mut client, mut host, proxy_task) = spawn_forwarded(chunked_post, "tern-7").await;
+		let (mut client, mut host, proxy_task) = spawn_forwarded(chunked_post).await;
 		let received = timed("read chunked post", async {
 			let mut received = Vec::new();
 			loop {
@@ -679,7 +681,7 @@ fn forwarded_connections_block_keep_alive_and_pipelined_cookie_leaks() {
 		)
 		.as_bytes()
 		.to_vec();
-		let (mut client, mut host, proxy_task) = spawn_forwarded(rejected_ws, "tern-7").await;
+		let (mut client, mut host, proxy_task) = spawn_forwarded(rejected_ws).await;
 		let head_buf = read_head_timed(&mut host).await;
 		let head_str = String::from_utf8_lossy(&head_buf);
 		assert!(!head_str.contains("s3cret") && !head_str.contains("/leak"), "{head_str}");
@@ -712,7 +714,7 @@ fn forwarded_connections_block_keep_alive_and_pipelined_cookie_leaks() {
 		let ws = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: \
 		           websocket\r\nCookie: keep=1; tern-7=s3cret\r\n\r\n"
 			.to_vec();
-		let (mut client, mut host, proxy_task) = spawn_forwarded(ws, "tern-7").await;
+		let (mut client, mut host, proxy_task) = spawn_forwarded(ws).await;
 		let head_buf = read_head_timed(&mut host).await;
 		let head_str = String::from_utf8_lossy(&head_buf);
 		assert!(head_str.contains("Upgrade: websocket") && !head_str.contains("s3cret"));
@@ -745,7 +747,7 @@ fn forwarded_connections_block_keep_alive_and_pipelined_cookie_leaks() {
 		let mismatch_ws = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: \
 		                    websocket\r\nCookie: tern-7=s3cret\r\n\r\n"
 			.to_vec();
-		let (mut client, mut host, proxy_task) = spawn_forwarded(mismatch_ws, "tern-7").await;
+		let (mut client, mut host, proxy_task) = spawn_forwarded(mismatch_ws).await;
 		let _ = read_head_timed(&mut host).await;
 		host
 			.write_all(
@@ -770,7 +772,7 @@ fn forwarded_connections_block_keep_alive_and_pipelined_cookie_leaks() {
 		// 6. Non-UTF-8 response head with `Content-Length: 2` and `Connection:
 		//    keep-alive` on a host that keeps its stream open.
 		let req = b"GET /bytes HTTP/1.1\r\nHost: localhost\r\nCookie: tern-7=s3cret\r\n\r\n".to_vec();
-		let (mut client, mut host, proxy_task) = spawn_forwarded(req, "tern-7").await;
+		let (mut client, mut host, proxy_task) = spawn_forwarded(req).await;
 		let _ = read_head_timed(&mut host).await;
 		host
 			.write_all(
@@ -805,7 +807,7 @@ fn forwarded_connections_block_keep_alive_and_pipelined_cookie_leaks() {
 		] {
 			let req =
 				b"GET /bad-chunk HTTP/1.1\r\nHost: localhost\r\nCookie: tern-7=s3cret\r\n\r\n".to_vec();
-			let (_client, mut host, proxy_task) = spawn_forwarded(req, "tern-7").await;
+			let (_client, mut host, proxy_task) = spawn_forwarded(req).await;
 			let _ = read_head_timed(&mut host).await;
 			host
 				.write_all(malformed)

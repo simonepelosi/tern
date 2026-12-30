@@ -19,7 +19,8 @@
 //!
 //! It marks find's matches on screen under the selection, the current one
 //! apart, fading for [`stencil_code::find::FADE_MS`] after the bar closes
-//! ([`super::find::marks`]).
+//! ([`super::find::marks`]), over a tint of the selection the bar was opened
+//! on.
 //!
 //! Colors come from custom properties (`--mde-caret`, `--mde-sel`,
 //! `--mde-sel-blur`, `--ed-git-add`, `--ed-git-mod`, `--ed-git-del`, and the
@@ -83,6 +84,8 @@ pub struct Overlay {
 	/// Git change marks: a block's rect and what changed in it
 	/// ([`Kind::Deleted`]: lines deleted above it).
 	pub marks:  Vec<(gfx::Rect, Kind)>,
+	/// The selection find was opened on, tinted under its matches.
+	pub scope:  Vec<gfx::Rect>,
 	/// Find's matches on screen, each with whether it is the current one.
 	pub found:  Vec<(gfx::Rect, bool)>,
 	/// The matches fade out until this time (ms; 0: not fading).
@@ -156,6 +159,13 @@ impl Painted for OverlayPainted {
 				),
 			};
 			cx.scene.fill(rect, radii, &gfx::Paint::Solid(ink));
+		}
+		for r in &o.scope {
+			cx.scene.fill(
+				*r + gfx::Vec2::new(x0, y0),
+				gfx::Radii::all(SEL_RADIUS),
+				&gfx::Paint::Solid(o.colors[1].fade(stencil_code::find::SCOPE_FADE)),
+			);
 		}
 		let fade = if o.fade > 0.0 {
 			((o.fade - cx.now) / stencil_code::find::FADE_MS).clamp(0.0, 1.0) as f32
@@ -253,7 +263,8 @@ pub fn update(ed: &mut MarkdownEditor, ui: &mut Document) {
 		.filter(|_| editable)
 		.map(to_col);
 	let mut found = std::mem::take(&mut ed.overlay.borrow_mut().found);
-	super::find::marks(ed, ui, col, &mut found);
+	let mut scope = std::mem::take(&mut ed.overlay.borrow_mut().scope);
+	super::find::marks(ed, ui, col, &mut found, &mut scope);
 	if let Some(el) = sync_preedit(ed, ui, col) {
 		// The marked text's trailing edge is known only after its span
 		// has been shaped at the surrounding text's font size.
@@ -273,6 +284,7 @@ pub fn update(ed: &mut MarkdownEditor, ui: &mut Document) {
 	let mut o = ed.overlay.borrow_mut();
 	o.sel = sel;
 	o.found = found;
+	o.scope = scope;
 	o.fade = ed.find.fade();
 	o.gap = gap;
 	o.ring = ring;

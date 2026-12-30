@@ -1954,9 +1954,10 @@ impl Document {
 		} else {
 			None
 		};
-		// Insertion is an atomic move for inherited context: observers must
-		// never see the intermediate detached ancestry.
-		self.detach_inner(child, false);
+		// Release the prefix now, but notify its context observers only after
+		// the move. They can mutate this tree, including the destination.
+		let mut released = SmallVec::new();
+		self.detach_inner(child, false, &mut released);
 		let children = &self.nodes[parent].children;
 		let index = before
 			.and_then(|b| children.iter().position(|&c| c == b))
@@ -2001,10 +2002,11 @@ impl Document {
 			self.refresh_svg_styles();
 		}
 		crate::input::relinked(self, child);
-		self.refresh_context(child, None);
 		if let Some(prefix) = prefix {
 			self.set_projected_item_prefix(parent, child, &prefix);
 		}
+		self.refresh_released_context(released);
+		self.refresh_context(child, None);
 	}
 
 	/// Keeps a hover local to the subtree that owns an interaction.
@@ -2035,16 +2037,24 @@ impl Document {
 	/// Detaches `id` from its parent, keeping the subtree alive for
 	/// re-insertion.
 	pub fn detach(&mut self, id: NodeId) {
-		self.detach_inner(id, true);
+		let mut released = SmallVec::new();
+		self.detach_inner(id, true, &mut released);
 		crate::input::relinked(self, id);
+		self.refresh_released_context(released);
 		self.refresh_context(id, None);
 	}
 
-	fn detach_inner(&mut self, id: NodeId, repace: bool) {
+	fn detach_inner(&mut self, id: NodeId, repace: bool, released: &mut SmallVec<[NodeId; 4]>) {
 		style::moving(self, id);
-		if let Some(parent) = self.unlink(id, repace) {
+		if let Some(parent) = self.unlink(id, repace, released) {
 			crate::extension::unlinked(self, id, parent, true);
 			anim::disconnected(self, id);
+		}
+	}
+
+	fn refresh_released_context(&mut self, released: SmallVec<[NodeId; 4]>) {
+		for node in released {
+			self.refresh_context(node, None);
 		}
 	}
 
@@ -2054,23 +2064,31 @@ impl Document {
 	/// where a re-inserted one ([`Self::detach`]) restarts them; still
 	/// detached then, it is disconnected as by `detach`.
 	pub fn lift(&mut self, id: NodeId) {
+		let mut released = SmallVec::new();
 		style::moving(self, id);
-		if let Some(parent) = self.unlink(id, true) {
+		if let Some(parent) = self.unlink(id, true, &mut released) {
 			crate::extension::unlinked(self, id, parent, true);
-			anim::lifted(self, id);
+			anim::lifted(self, id, parent);
 		}
+		self.refresh_released_context(released);
 	}
 
-	/// Takes `id` out of its parent's child list: the parent it left, none
-	/// when it had none.
-	fn unlink(&mut self, id: NodeId, repace: bool) -> Option<NodeId> {
+	/// Takes `id` out of its parent's child list and detaches its prefix.
+	/// Callers notify the released decorations after completing their edit.
+	fn unlink(
+		&mut self,
+		id: NodeId,
+		repace: bool,
+		released: &mut SmallVec<[NodeId; 4]>,
+	) -> Option<NodeId> {
 		let parent = self.nodes[id].parent?;
-		self.unlink_child(parent, id, repace);
-		Some(parent)
-	}
-
-	fn unlink_child(&mut self, parent: NodeId, id: NodeId, repace: bool) {
-		self.release_item_prefix(id, parent);
+		for node in self.take_item_prefix(id) {
+			if self.parent(node) == Some(parent) {
+				self.detach_inner(node, true, released);
+				crate::input::relinked(self, node);
+				released.push(node);
+			}
+		}
 		let siblings = &self.nodes[parent].children;
 		// Children leave from the end most often (`set_text`, list tails).
 		let index = if siblings.last() == Some(&id) {
@@ -2104,6 +2122,7 @@ impl Document {
 		{
 			self.mark_style(parent);
 		}
+		Some(parent)
 	}
 
 	/// Removes `id` and its whole subtree from the document and frees them.
@@ -2124,10 +2143,12 @@ impl Document {
 			return;
 		}
 		crate::memo::leaving(self, id);
-		if let Some(parent) = self.unlink(id, false) {
+		let mut released = SmallVec::new();
+		if let Some(parent) = self.unlink(id, false, &mut released) {
 			crate::extension::unlinked(self, id, parent, false);
 		}
 		self.free_unlinked(id, disposal);
+		self.refresh_released_context(released);
 	}
 
 	/// The original item paths are captured and the root is detached.

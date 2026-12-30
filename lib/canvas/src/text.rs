@@ -15,13 +15,13 @@ use std::ops::Range;
 use stencil_gfx as gfx;
 use stencil_math::DVec2;
 use stencil_text::{
-	Family, FontSystem, GlyphMask, GlyphRun, InlineItem, LineHeight, OverflowWrap, Paragraph,
-	ParagraphStyle, TextSnap, WhiteSpace,
+	Family, FontSystem, GlyphMask, GlyphRun, LineHeight, OverflowWrap, Paragraph, ParagraphStyle,
+	TextSnap, WhiteSpace,
 };
 
 use crate::{
 	geom::DRect,
-	model::{Align, Look, TextStyle},
+	model::{Align, Look, Styled, TextStyle},
 };
 
 /// Line height as a multiple of the font size.
@@ -52,7 +52,11 @@ pub fn text_style(style: &TextStyle, look: Look, size: f32) -> stencil_text::Tex
 	stencil_text::TextStyle {
 		families: vec![Family::Named(family(look).to_owned()), fallback],
 		size,
-		weight: if style.bold { 700.0 } else { 400.0 },
+		weight: if style.bold {
+			stencil_text::BOLD
+		} else {
+			400.0
+		},
 		italic: style.italic,
 		line_height: LineHeight::Number(LINE_HEIGHT),
 		..stencil_text::TextStyle::default()
@@ -98,18 +102,17 @@ pub struct TextLayout {
 	paragraph:       Paragraph,
 }
 
-/// Lays `text` out in `style`'s size and `look`'s face, wrapping at word
+/// Lays `text` out in its style's size and `look`'s face, wrapping at word
 /// boundaries (inside words only when one word is wider than the line) to
 /// `max_width` page units, unbounded when `None`. `\n` always breaks.
 #[must_use]
 pub fn layout(
 	fonts: &mut FontSystem,
-	text: &str,
-	style: &TextStyle,
+	text: Styled<'_>,
 	look: Look,
 	max_width: Option<f64>,
 ) -> TextLayout {
-	layout_at(fonts, text, style, look, style.size, max_width)
+	layout_at(fonts, text, look, text.style.size, max_width)
 }
 
 /// A label fitted to a `w`×`h` box: wrapped to `w`, at the style's size (or
@@ -119,16 +122,9 @@ pub fn layout(
 /// The size is found by bisection (wrapped text grows with its size), so it
 /// takes a bounded number of layouts however large the starting size.
 #[must_use]
-pub fn fit(
-	fonts: &mut FontSystem,
-	text: &str,
-	style: &TextStyle,
-	look: Look,
-	w: f64,
-	h: f64,
-) -> TextLayout {
-	let start = style.size.min((h as f32).max(MIN_SIZE));
-	let laid = layout_at(fonts, text, style, look, start, Some(w));
+pub fn fit(fonts: &mut FontSystem, text: Styled<'_>, look: Look, w: f64, h: f64) -> TextLayout {
+	let start = text.style.size.min((h as f32).max(MIN_SIZE));
+	let laid = layout_at(fonts, text, look, start, Some(w));
 	if laid.height <= h || start <= MIN_SIZE || !start.is_finite() {
 		return laid;
 	}
@@ -140,7 +136,7 @@ pub fn fit(
 	let mut best = None;
 	while hi - lo > 1 {
 		let mid = lo.midpoint(hi);
-		let laid = layout_at(fonts, text, style, look, size_at(mid), Some(w));
+		let laid = layout_at(fonts, text, look, size_at(mid), Some(w));
 		if laid.height <= h {
 			hi = mid;
 			best = Some(laid);
@@ -149,26 +145,27 @@ pub fn fit(
 		}
 	}
 	// `best` is the layout at `hi` whenever some step fitted.
-	best.unwrap_or_else(|| layout_at(fonts, text, style, look, size_at(hi), Some(w)))
+	best.unwrap_or_else(|| layout_at(fonts, text, look, size_at(hi), Some(w)))
 }
 
 /// [`layout`] at `size` instead of the style's.
 fn layout_at(
 	fonts: &mut FontSystem,
-	text: &str,
-	style: &TextStyle,
+	text: Styled<'_>,
 	look: Look,
 	size: f32,
 	max_width: Option<f64>,
 ) -> TextLayout {
-	let item =
-		InlineItem::Text { text: text.to_owned(), style: text_style(style, look, size), span: 0 };
+	let Styled { text, bold, style } = text;
+	let (items, starts) =
+		stencil_text::bold_items(text.to_owned(), text_style(style, look, size), bold);
 	let para = ParagraphStyle {
 		white_space: WhiteSpace::PreWrap,
 		overflow_wrap: OverflowWrap::Anywhere,
 		..ParagraphStyle::default()
 	};
-	let paragraph = stencil_text::layout(fonts, &[item], max_width.map(|w| w as f32), &para);
+	let mut paragraph = stencil_text::layout(fonts, &items, max_width.map(|w| w as f32), &para);
+	paragraph.join_spans(&starts);
 	let line_height = f64::from(size * LINE_HEIGHT);
 	let mut end = 0;
 	let mut full = 0.0f64;
@@ -364,9 +361,10 @@ mod tests {
 	fn wraps_at_words_and_hard_breaks() {
 		let mut fonts = fonts();
 		let text = "alpha beta gamma delta\nepsilon";
-		let one = layout(&mut fonts, text, &style(18.0), Look::Clean, None);
+		let one = layout(&mut fonts, Styled::plain(text, &style(18.0)), Look::Clean, None);
 		assert_eq!(one.lines.len(), 2, "only the newline breaks");
-		let narrow = layout(&mut fonts, text, &style(18.0), Look::Clean, Some(one.width * 0.55));
+		let narrow =
+			layout(&mut fonts, Styled::plain(text, &style(18.0)), Look::Clean, Some(one.width * 0.55));
 		assert!(narrow.lines.len() > 2);
 		for line in &narrow.lines {
 			assert!(line.width <= one.width * 0.55 + 0.5, "{line:?} overflows");
@@ -379,11 +377,41 @@ mod tests {
 	}
 
 	#[test]
+	fn bold_words_lay_out_in_place() {
+		let mut fonts = fonts();
+		let style = TextStyle { align: Align::Start, ..style(18.0) };
+		let text = "Submit the report by Friday";
+		let plain = layout(&mut fonts, Styled::plain(text, &style), Look::Clean, None);
+		let mixed = Styled { bold: &[21..27], ..Styled::plain(text, &style) };
+		let laid = layout(&mut fonts, mixed, Look::Clean, None);
+		assert_eq!((laid.lines.len(), &laid.lines[0].range), (1, &(0..text.len())));
+		let start = |l: &TextLayout| l.pen_x(0, 21).expect("Friday is drawn");
+		assert!((start(&laid) - start(&plain)).abs() < 0.1, "the words before stay put");
+		assert!(laid.width > plain.width + 0.5, "Friday is wider: {} {}", laid.width, plain.width);
+		let faces: Vec<_> = laid
+			.shaped_lines()
+			.flat_map(|(_, runs)| runs)
+			.map(|r| (r.text_range.clone(), r.font))
+			.collect();
+		assert!(faces.iter().all(|(r, _)| r.end <= 21 || r.start >= 21), "{faces:?}");
+		assert_ne!(faces.first().map(|f| f.1), faces.last().map(|f| f.1), "in another weight");
+		// Wrapped, each line names its bytes of the whole text.
+		let narrow = layout(&mut fonts, mixed, Look::Clean, Some(plain.width * 0.5));
+		let words: Vec<&str> = narrow
+			.lines
+			.iter()
+			.flat_map(|l| text[l.range.clone()].split_whitespace())
+			.collect();
+		assert!(narrow.lines.len() > 1);
+		assert_eq!(words, text.split_whitespace().collect::<Vec<_>>());
+	}
+
+	#[test]
 	fn faces_follow_the_look() {
 		let mut fonts = fonts();
 		let text = "iiiiiiii";
-		let clean = layout(&mut fonts, text, &style(18.0), Look::Clean, None).width;
-		let mono = layout(&mut fonts, text, &style(18.0), Look::Mono, None).width;
+		let clean = layout(&mut fonts, Styled::plain(text, &style(18.0)), Look::Clean, None).width;
+		let mono = layout(&mut fonts, Styled::plain(text, &style(18.0)), Look::Mono, None).width;
 		assert!(mono > clean * 1.3, "monospace i is as wide as m: {mono} vs {clean}");
 	}
 
@@ -391,7 +419,7 @@ mod tests {
 	fn trailing_spaces_widen_the_box_up_to_the_wrap_width() {
 		let mut fonts = fonts();
 		let width = |fonts: &mut FontSystem, text: &str, max: Option<f64>| {
-			layout(fonts, text, &style(18.0), Look::Clean, max).width
+			layout(fonts, Styled::plain(text, &style(18.0)), Look::Clean, max).width
 		};
 		let a = width(&mut fonts, "a", None);
 		let one = width(&mut fonts, "a ", None);
@@ -402,7 +430,7 @@ mod tests {
 		assert!(wrapped <= two + 1e-6, "hanging spaces stop at the wrap width: {wrapped}");
 		let mut s = style(18.0);
 		s.align = Align::End;
-		let laid = layout(&mut fonts, "a ", &s, Look::Clean, None);
+		let laid = layout(&mut fonts, Styled::plain("a ", &s), Look::Clean, None);
 		let line = &laid.lines[0];
 		assert!(
 			(laid.line_x(line, laid.width) + line.width - laid.width).abs() < 1e-9,
@@ -414,15 +442,20 @@ mod tests {
 	fn fit_shrinks_to_the_box_and_stops_at_the_minimum() {
 		let mut fonts = fonts();
 		let text = "a label long enough to wrap across a few lines";
-		let roomy = fit(&mut fonts, text, &style(18.0), Look::Clean, 600.0, 200.0);
+		let roomy = fit(&mut fonts, Styled::plain(text, &style(18.0)), Look::Clean, 600.0, 200.0);
 		assert_eq!(roomy.size, 18.0);
-		let tight = fit(&mut fonts, text, &style(18.0), Look::Clean, 120.0, 60.0);
+		let tight = fit(&mut fonts, Styled::plain(text, &style(18.0)), Look::Clean, 120.0, 60.0);
 		assert!(tight.size < 18.0 && tight.size >= MIN_SIZE);
 		assert!(tight.height <= 60.0);
-		let bigger =
-			layout_at(&mut fonts, text, &style(18.0), Look::Clean, tight.size + 1.0, Some(120.0));
+		let bigger = layout_at(
+			&mut fonts,
+			Styled::plain(text, &style(18.0)),
+			Look::Clean,
+			tight.size + 1.0,
+			Some(120.0),
+		);
 		assert!(bigger.height > 60.0, "one size up would not fit");
-		let hopeless = fit(&mut fonts, text, &style(18.0), Look::Clean, 30.0, 6.0);
+		let hopeless = fit(&mut fonts, Styled::plain(text, &style(18.0)), Look::Clean, 30.0, 6.0);
 		assert_eq!(hopeless.size, MIN_SIZE);
 	}
 
@@ -432,8 +465,9 @@ mod tests {
 		// time never moves.
 		let fitted = crate::testing::within(20, || {
 			let mut fonts = fonts();
-			let huge = fit(&mut fonts, "label", &style(1e10), Look::Clean, 100.0, 1e10);
-			let hopeless = fit(&mut fonts, "label", &style(3e38), Look::Clean, 1.0, 1e30);
+			let huge = fit(&mut fonts, Styled::plain("label", &style(1e10)), Look::Clean, 100.0, 1e10);
+			let hopeless =
+				fit(&mut fonts, Styled::plain("label", &style(3e38)), Look::Clean, 1.0, 1e30);
 			(huge.size, huge.height, hopeless.size)
 		});
 		assert!(fitted.0 < 1e10 && fitted.1 <= 1e10, "{fitted:?}");
@@ -445,7 +479,7 @@ mod tests {
 		let mut fonts = fonts();
 		let mut s = style(20.0);
 		s.align = Align::End;
-		let laid = layout(&mut fonts, "hello\n\nworld", &s, Look::Clean, None);
+		let laid = layout(&mut fonts, Styled::plain("hello\n\nworld", &s), Look::Clean, None);
 		assert_eq!(laid.lines.len(), 3);
 		let line = &laid.lines[0];
 		assert!((laid.line_x(line, 300.0) + line.width - 300.0).abs() < 1e-9);

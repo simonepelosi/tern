@@ -194,10 +194,16 @@
 		&:active {
 			background: var(--fill-3);
 		}
-		/* Files while its tree shows, Find while its bar is open (tabbar.rs sync_find) */
+		/* Files while its tree shows, Find while the focused pane's find is open (tabbar.rs sync_find) */
 		&[aria-pressed='true'] {
 			color: var(--accent-ink);
 			background: var(--accent-tint);
+		}
+		/* Find over a pane with nothing to search */
+		&[disabled] {
+			opacity: 0.35;
+			color: var(--t3);
+			background: none;
 		}
 		.ico {
 			width: 15px;
@@ -244,7 +250,7 @@
 			left: calc(var(--hp-gap) / -2 - var(--hp-lead, 0px));
 			right: calc(var(--hp-gap) / -2);
 		}
-		&:hover:not(.on, [aria-pressed='true']) {
+		&:hover:not(.on, [aria-pressed='true'], [disabled]) {
 			background-color: transparent;
 			&::before {
 				opacity: 1;
@@ -591,9 +597,8 @@
 				/* its fill shows at once: the gliding fill hands it back on the frame it lands (tabbar.rs end_motion) */
 				transition: color 0.15s var(--ease);
 			}
-			> .tn-dk {
-				display: none;
-				--dk: 16px;
+			.tn-tab-icon.flat {
+				margin-right: -2px;
 			}
 			/* where tabs are text alone, one icon per block (tabbar.rs faces): the
 	   others quieter, then the focused one's, set beside the title it names.
@@ -602,12 +607,7 @@
 			.fc {
 				display: flex;
 				align-items: center;
-				flex: none;
 				gap: 5px;
-				margin-right: -2px;
-				&:empty {
-					display: none;
-				}
 			}
 			/* a program's symbol is sized so its strokes stand as tall as a Nerd
 	   Fonts glyph's ink: as tall as a session's icon */
@@ -870,8 +870,7 @@
 			gap: 10px;
 			margin-right: 10px;
 			border-radius: 10px;
-			> .tn-dk {
-				display: inline-block;
+			.tn-dk {
 				--dk: 20px;
 			}
 			/* the title and path give way last: see the side list's .keys (tabs.css) */

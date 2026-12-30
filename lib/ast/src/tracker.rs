@@ -3,17 +3,21 @@
 //! Each open code document owns a [`TreeTracker`] (when its size is within the
 //! full-tier limit). Local and remote edits translate their
 //! [`stencil_textbuf::ChangeSet`] into exact [`tree_sitter::InputEdit`]s and
-//! send them alongside a cheap [`Rope::snapshot`] to a background worker thread
-//! ([`stencil_thread::Qos::User`]). The worker coalesces bursts of edits while
-//! applying every `InputEdit` in order to its previous tree, so incremental
-//! re-parses reuse unchanged subtrees and complete in microseconds.
+//! queue them alongside a cheap [`Rope::snapshot`] on the shared user pool.
+//! A parse job coalesces bursts of edits while applying every `InputEdit` in
+//! order to the previous tree, so incremental re-parses reuse unchanged
+//! subtrees. An idle document holds its tree, not a thread.
 //!
-//! Finished trees arrive over a lock-free [`flume::Receiver`]; the UI thread
-//! pulls them via [`TreeTracker::pull`] and queries them with zero contention.
+//! The UI pulls finished trees via [`TreeTracker::pull`].
 
 #[cfg(native)]
-use std::path::Path;
+use std::{
+	path::Path,
+	sync::{Arc, Weak},
+};
 
+#[cfg(native)]
+use parking_lot::Mutex;
 use stencil_textbuf::{ChangeSet, Rope};
 use stencil_thread::Wake;
 #[cfg(native)]
@@ -56,7 +60,7 @@ pub struct TreeTracker {
 	#[cfg(native)]
 	current: Option<ParsedTree>,
 	#[cfg(native)]
-	missing: Option<Lang>,
+	idle:    Arc<Mutex<Option<Worker>>>,
 }
 
 impl TreeTracker {
@@ -71,22 +75,38 @@ impl TreeTracker {
 	) -> Self {
 		#[cfg(native)]
 		{
-			let (tx, rx_cmd) = flume::unbounded::<WorkerMsg>();
-			let (tx_res, rx) = flume::unbounded::<ParsedTree>();
-			let missing = lang.filter(|l| !l.is_available());
-			let initial_lang = lang;
-			let spawned = stencil_thread::Builder::new("ast-parse", stencil_thread::Qos::User)
-				.spawn(move || worker_loop(rx_cmd, tx_res, waker, path));
-			if let Err(err) = spawned {
-				tracing::warn!(%err, "failed to spawn ast parse worker");
+			let (tx, commands) = flume::unbounded();
+			let (results, rx) = flume::unbounded();
+			let idle = Arc::new(Mutex::new(Some(Worker {
+				commands,
+				results,
+				waker,
+				path,
+				lang: None,
+				language: None,
+				tree: None,
+			})));
+			let tracker = Self { lang, tx, rx, current: None, idle };
+			if lang.is_some() {
+				tracker.queue(WorkerMsg::Full { version, lang, text });
 			}
-			let _ = tx.send(WorkerMsg::Full { version, lang: initial_lang, text });
-			Self { lang, tx, rx, current: None, missing }
+			tracker
 		}
 		#[cfg(wasm)]
 		{
 			let _ = (path, version, text, waker);
 			Self { lang }
+		}
+	}
+
+	#[cfg(native)]
+	fn queue(&self, msg: WorkerMsg) {
+		if self.tx.send(msg).is_err() {
+			return;
+		}
+		let worker = self.idle.lock().take();
+		if let Some(worker) = worker {
+			worker.schedule(Arc::downgrade(&self.idle));
 		}
 	}
 
@@ -129,9 +149,7 @@ impl TreeTracker {
 				return;
 			}
 			let edits = changeset_to_input_edits(before, changes);
-			let _ = self
-				.tx
-				.send(WorkerMsg::Edit { version, text: after.snapshot(), edits });
+			self.queue(WorkerMsg::Edit { version, text: after.snapshot(), edits });
 		}
 		#[cfg(wasm)]
 		{
@@ -160,10 +178,7 @@ impl TreeTracker {
 				old_end_position: Point::new(start_row, start_col),
 				new_end_position: Point::new(new_end_row, new_end_col),
 			};
-			let _ =
-				self
-					.tx
-					.send(WorkerMsg::Edit { version, text: after.snapshot(), edits: vec![edit] });
+			self.queue(WorkerMsg::Edit { version, text: after.snapshot(), edits: vec![edit] });
 		}
 		#[cfg(wasm)]
 		{
@@ -176,9 +191,7 @@ impl TreeTracker {
 		#[cfg(native)]
 		{
 			self.current = None;
-			let _ = self
-				.tx
-				.send(WorkerMsg::Full { version, lang: self.lang, text: text.snapshot() });
+			self.queue(WorkerMsg::Full { version, lang: self.lang, text: text.snapshot() });
 		}
 		#[cfg(wasm)]
 		{
@@ -195,10 +208,7 @@ impl TreeTracker {
 		#[cfg(native)]
 		{
 			self.current = None;
-			self.missing = lang.filter(|l| !l.is_available());
-			let _ = self
-				.tx
-				.send(WorkerMsg::Full { version, lang, text: text.snapshot() });
+			self.queue(WorkerMsg::Full { version, lang, text: text.snapshot() });
 		}
 		#[cfg(wasm)]
 		{
@@ -211,10 +221,7 @@ impl TreeTracker {
 	pub fn reload_grammar(&mut self, version: u64, text: &Rope) {
 		#[cfg(native)]
 		{
-			self.missing = self.lang.filter(|l| !l.is_available());
-			let _ = self
-				.tx
-				.send(WorkerMsg::ReloadGrammar { version, text: text.snapshot() });
+			self.queue(WorkerMsg::ReloadGrammar { version, text: text.snapshot() });
 		}
 		#[cfg(wasm)]
 		{
@@ -235,7 +242,6 @@ impl TreeTracker {
 					.is_none_or(|c| parsed.version >= c.version)
 				{
 					self.current = Some(parsed);
-					self.missing = None;
 					updated = true;
 				}
 			}
@@ -271,7 +277,6 @@ impl TreeTracker {
 						.is_none_or(|c| parsed.version >= c.version)
 					{
 						self.current = Some(parsed);
-						self.missing = None;
 					}
 					if self.current.as_ref().is_some_and(|c| c.version >= version) {
 						return true;
@@ -496,93 +501,82 @@ fn advance_point(mut point: Point, bytes: &[u8]) -> Point {
 }
 
 #[cfg(native)]
-fn worker_loop(
-	rx: flume::Receiver<WorkerMsg>,
-	tx: flume::Sender<ParsedTree>,
-	waker: Wake,
-	file_path: Option<String>,
-) {
-	let path_ref = file_path.as_deref().map(Path::new);
-	let mut current_lang: Option<Lang> = None;
-	let mut loaded_language: Option<tree_sitter::Language> = None;
-	let mut current_tree: Option<Tree> = None;
+struct Worker {
+	commands: flume::Receiver<WorkerMsg>,
+	results:  flume::Sender<ParsedTree>,
+	waker:    Wake,
+	path:     Option<String>,
+	lang:     Option<Lang>,
+	language: Option<tree_sitter::Language>,
+	tree:     Option<Tree>,
+}
 
-	while let Ok(first) = rx.recv() {
-		let mut pending_version: Option<u64> = None;
-		let mut pending_text: Option<Rope> = None;
+#[cfg(native)]
+impl Worker {
+	fn schedule(mut self, idle: Weak<Mutex<Option<Self>>>) {
+		stencil_thread::pool(stencil_thread::Qos::User).spawn(move || {
+			if self.commands.is_disconnected() {
+				return;
+			}
+			self.parse_pending();
+			let Some(slot) = idle.upgrade() else { return };
+			{
+				// Producers send before taking this lock. Either this job sees
+				// their input or they find the parser parked here.
+				let mut parked = slot.lock();
+				if self.commands.is_empty() {
+					*parked = Some(self);
+					return;
+				}
+			}
+			self.schedule(idle);
+		});
+	}
 
-		let apply_msg = |msg: WorkerMsg,
-		                 current_lang: &mut Option<Lang>,
-		                 loaded_language: &mut Option<tree_sitter::Language>,
-		                 current_tree: &mut Option<Tree>,
-		                 pending_version: &mut Option<u64>,
-		                 pending_text: &mut Option<Rope>| {
-			match msg {
+	fn load_grammar(&mut self) {
+		self.language = self.lang.and_then(|lang| match lang.grammar().load() {
+			Ok(language) => Some(language),
+			Err(crate::GrammarError::NotInstalled { .. }) => None,
+			Err(err) => {
+				tracing::warn!(language = lang.canonical_name(), %err, "failed to load grammar");
+				None
+			},
+		});
+	}
+
+	fn parse_pending(&mut self) {
+		let mut pending = None;
+		// Coalesce snapshots without skipping edits to the retained tree.
+		while let Ok(msg) = self.commands.try_recv() {
+			pending = Some(match msg {
 				WorkerMsg::Full { version, lang, text } => {
-					if *current_lang != lang {
-						*current_lang = lang;
-						*loaded_language = lang.and_then(|l| match l.grammar().load() {
-							Ok(ts_lang) => Some(ts_lang),
-							Err(crate::GrammarError::NotInstalled { .. }) => None,
-							Err(err) => {
-								tracing::warn!(language = l.canonical_name(), %err, "failed to load grammar");
-								None
-							},
-						});
+					if self.lang != lang {
+						self.lang = lang;
+						self.load_grammar();
 					}
-					*current_tree = None;
-					*pending_version = Some(version);
-					*pending_text = Some(text);
+					self.tree = None;
+					(version, text)
 				},
 				WorkerMsg::ReloadGrammar { version, text } => {
-					*loaded_language = current_lang.and_then(|l| match l.grammar().load() {
-						Ok(ts_lang) => Some(ts_lang),
-						Err(crate::GrammarError::NotInstalled { .. }) => None,
-						Err(err) => {
-							tracing::warn!(language = l.canonical_name(), %err, "failed to load grammar");
-							None
-						},
-					});
-					*current_tree = None;
-					*pending_version = Some(version);
-					*pending_text = Some(text);
+					self.load_grammar();
+					self.tree = None;
+					(version, text)
 				},
 				WorkerMsg::Edit { version, text, edits } => {
-					if let Some(tree) = current_tree.as_mut() {
+					if let Some(tree) = self.tree.as_mut() {
 						for edit in &edits {
 							tree.edit(edit);
 						}
 					}
-					*pending_version = Some(version);
-					*pending_text = Some(text);
+					(version, text)
 				},
-			}
-		};
-
-		apply_msg(
-			first,
-			&mut current_lang,
-			&mut loaded_language,
-			&mut current_tree,
-			&mut pending_version,
-			&mut pending_text,
-		);
-		// Coalesce any queued edits while preserving exact `InputEdit` order.
-		while let Ok(next) = rx.try_recv() {
-			apply_msg(
-				next,
-				&mut current_lang,
-				&mut loaded_language,
-				&mut current_tree,
-				&mut pending_version,
-				&mut pending_text,
-			);
+			});
 		}
 
-		let (Some(lang), Some(ts_lang), Some(version), Some(text)) =
-			(current_lang, loaded_language.as_ref(), pending_version, pending_text)
+		let (Some(lang), Some(language), Some((version, text))) =
+			(self.lang, self.language.as_ref(), pending)
 		else {
-			continue;
+			return;
 		};
 
 		let _span = tracing::trace_span!(
@@ -590,25 +584,27 @@ fn worker_loop(
 			lang = lang.canonical_name(),
 			version,
 			bytes = text.len(),
-			incremental = current_tree.is_some()
+			incremental = self.tree.is_some()
 		)
 		.entered();
 
-		match crate::grammar::parse_rope(ts_lang, &text, current_tree.as_ref()) {
+		match crate::grammar::parse_rope(language, &text, self.tree.as_ref()) {
 			Ok(Some(tree)) => {
-				let runnables = crate::runnables(&tree, &text, lang, path_ref);
-				current_tree = Some(tree.clone());
-				if tx
+				let runnables =
+					crate::runnables(&tree, &text, lang, self.path.as_deref().map(Path::new));
+				self.tree = Some(tree.clone());
+				if self
+					.results
 					.send(ParsedTree { version, lang, tree, runnables })
 					.is_ok()
 				{
-					waker.wake();
+					self.waker.wake();
 				}
 			},
 			Ok(None) => {},
 			Err(err) => {
 				tracing::warn!(lang = lang.canonical_name(), %err, "tree-sitter parse failed");
-				current_tree = None;
+				self.tree = None;
 			},
 		}
 	}

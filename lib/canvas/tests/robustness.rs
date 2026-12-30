@@ -14,9 +14,9 @@ use stencil_canvas::{
 	export::{self, Options},
 	geom, ink,
 	model::{
-		Arrow, Change, Color, Easing, Form, Geo, Heads, Id, Ids, Image, Ink, InkPoint, Kind, Label,
-		Line, Look, Op, Pen, Polygon, Pressure, Route, Shape, Snapshot, Stroke, Terminal, Text,
-		TextStyle, ZIndex, sanitize,
+		Arrow, BoldSpans, Change, Color, Easing, Form, Geo, Heads, Id, Ids, Image, Ink, InkPoint,
+		Kind, Label, Line, Look, Op, Pen, Polygon, Pressure, Route, Shape, Snapshot, Stroke,
+		Terminal, Text, TextStyle, ZIndex, sanitize,
 	},
 	text,
 };
@@ -72,7 +72,7 @@ fn stroke() -> Stroke {
 }
 
 fn label(text: &str) -> Label {
-	Label { text: text.into(), style: TextStyle::default() }
+	Label::new(text.into(), TextStyle::default())
 }
 
 fn geo(w: f64, h: f64, text: &str) -> Kind {
@@ -123,6 +123,7 @@ fn adversarial(ink_points: usize, waypoints: i32, nesting: usize) -> Vec<u8> {
 				h:        1.0,
 				style:    TextStyle::default(),
 				autosize: false,
+				bold:     BoldSpans::NONE,
 			}),
 		),
 		|v| {
@@ -296,8 +297,7 @@ fn adversarial_documents_load_render_prepare_and_round_trip() {
 				let _ = ink::outline(i);
 			}
 			if let (Kind::Geo(Geo { label, .. }), Some(area)) = (&shape.kind, geom::text_box(shape)) {
-				let laid =
-					text::fit(&mut fonts, &label.text, &label.style, Look::Sketch, area.w, area.h);
+				let laid = text::fit(&mut fonts, label.styled(), Look::Sketch, area.w, area.h);
 				assert!(laid.size.is_finite());
 			}
 		}

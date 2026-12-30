@@ -1924,6 +1924,37 @@ mod retained_tests {
 	}
 
 	#[test]
+	fn moving_a_projected_owner_cannot_make_a_component_its_own_ancestor() {
+		let mut doc = Document::new();
+		let body = doc.body();
+		doc.provide(body, 1_u32);
+		let owner = doc.mount_component::<Counter>(body, 1);
+		let destination = doc.create(Tag::Div);
+		let decoration = doc.create(Tag::Div);
+		doc.append(body, destination);
+		doc.set_projected_item_prefix(body, owner, &[decoration]);
+		doc.watch_context::<u32>(decoration, move |doc, node| {
+			if doc.context::<u32>(node).is_none() {
+				doc.append(owner, destination);
+				doc.set_text(node, "detached");
+			}
+		});
+		doc.update_component::<Counter, _>(owner, |_, value| *value = 2);
+
+		doc.append(destination, owner);
+
+		assert_eq!(doc.parent(decoration), None);
+		assert_eq!(doc.text_content(decoration), "detached");
+		assert!(
+			doc.inclusive_ancestors(owner)
+				.take(5)
+				.eq([owner, destination, body, doc.root()])
+		);
+		doc.render_components();
+		assert_eq!(doc.text_content(owner), "2");
+	}
+
+	#[test]
 	fn memoized_component_does_not_evaluate_unchanged_props() {
 		fn render(doc: &mut Document, body: NodeId, rev: u32, count: &Cell<u32>) -> NodeId {
 			ui!(retain doc,body => <Counter memo={rev} props={{count.set(count.get()+1);rev}}/>)

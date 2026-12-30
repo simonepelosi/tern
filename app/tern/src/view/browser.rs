@@ -49,7 +49,11 @@ use std::time::Duration;
 use flume::{Receiver, Sender};
 #[cfg(native)]
 use stencil_harness::{CommandError, Settle};
+#[cfg(desktop)]
+use stencil_i18n::Arg;
 use stencil_i18n::tr;
+#[cfg(desktop)]
+use stencil_kit::ToastLevel;
 #[cfg(native)]
 use stencil_kit::browser::predictions;
 use stencil_kit::browser::{
@@ -76,6 +80,8 @@ use super::{
 	phone_sheet::{self, Detent, Dismiss, Row, Spec},
 	touch::{self, Haptic},
 };
+#[cfg(desktop)]
+use crate::session::{Toast, hosts::HostId};
 use crate::{
 	session::{Pane, file::Where},
 	settings::LinkTarget,
@@ -903,6 +909,39 @@ pub fn is_web(url: &str) -> bool {
 	url.split_once(':').is_some_and(|(scheme, _)| {
 		scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
 	})
+}
+
+/// Opens `url`, a page of remote host `host`'s `localhost`, in the default
+/// browser through a port of this machine's loopback
+/// ([`Session::forward_page`](crate::session::Session::forward_page)). A
+/// toast says when that is not the page's own port, and why it failed.
+#[cfg(desktop)]
+pub fn open_forwarded(app: &mut Tern, host: HostId, url: &str) {
+	let toast = match app.session.forward_page(host, url) {
+		Ok(page) => {
+			app.system.open_url(page.url);
+			if !page.fresh || page.local == page.port {
+				return;
+			}
+			Toast {
+				level: ToastLevel::Info,
+				text:  tr!("stage.browser.port_unavailable", port = Arg::display(&page.port)),
+				sub:   tr!("stage.browser.opened_on_port", port = Arg::display(&page.local)),
+				pane:  None,
+			}
+		},
+		Err(error) => {
+			tracing::warn!(error = %error, "cannot forward a page to the default browser");
+			Toast {
+				level: ToastLevel::Error,
+				text:  tr!("stage.browser.forward_failed").into_owned(),
+				sub:   error.to_string(),
+				pane:  None,
+			}
+		},
+	};
+	app.session.out.toast(toast);
+	app.render();
 }
 
 /// Whether the focused pane is a browser block.

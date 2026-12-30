@@ -25,6 +25,7 @@
 //! them on `PATH` (ABKit where omp and Tern look for it) once the user asks
 //! (`view::managed` shows them), and `omp` runs omp for Tern's programs;
 //! `acp` is `tern acp`, the native chat with an ACP agent in a pane;
+//! `mcp` is `tern mcp`, the tool those agents draft feedback to Tern with;
 //! `firstrun` moves a downloaded macOS bundle to Applications
 //! (`view::relocate` asks) and integrates a Linux tarball with the desktop;
 //! `crashlog` writes a Windows panic where the user can find it;
@@ -89,6 +90,7 @@ pub mod filetree;
 pub mod firstrun;
 pub mod github;
 pub mod gitinfo;
+pub mod gitremotes;
 #[cfg(native)]
 pub mod gitwatch;
 #[cfg(native)]
@@ -105,6 +107,8 @@ pub mod live_audio;
 pub mod managed;
 #[cfg(desktop)]
 pub mod manual;
+#[cfg(desktop)]
+pub mod mcp;
 pub mod needs;
 pub mod notebook;
 #[cfg(desktop)]

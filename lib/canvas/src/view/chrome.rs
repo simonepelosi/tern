@@ -40,14 +40,13 @@ use stencil_ui::{
 	ui,
 };
 
-use super::{CanvasEvent, CanvasView, Export, Feel, Inner, inner_of, minimap};
+use super::{CanvasEvent, CanvasView, Export, Feel, Inner, inner_of, minimap, textedit};
 use crate::{
 	editor::{Command, Editor, EraseMode, Has, Inspect, StyleEdit, Tool, WIDTHS},
 	geom::DRect,
 	ink::Brush,
 	model::{
-		Align, Color, Dash, FillStyle, Form, Head, Id, Kind, Look, Paper, Route, Swatch, TextStyle,
-		VAlign,
+		Align, Color, Dash, FillStyle, Form, Head, Id, Kind, Look, Paper, Route, Swatch, VAlign,
 	},
 	theme::InkColor,
 };
@@ -248,8 +247,6 @@ pub(super) struct Shown {
 	styling:  bool,
 	/// The selection's (or tool's) style.
 	inspect:  Inspect,
-	/// The current text style (bold, italic, underline).
-	text:     TextStyle,
 	/// The eraser diameter.
 	eraser:   f32,
 	/// What the eraser removes.
@@ -1320,13 +1317,19 @@ pub(super) fn fit(doc: &mut Document, inner: &Inner, width: f32) {
 	sync(doc, inner);
 }
 
-/// Toggles bold (0), italic (1) or underline (2).
+/// Toggles bold (0), italic (1) or underline (2): bold on the words
+/// selected in an open text edit, else each on the whole text of what is
+/// selected, on unless all of it has it.
 fn toggle_text(doc: &mut Document, view: &CanvasView, which: u8) {
-	let t = view.editor().style().text;
+	if which == 0 && textedit::toggle_bold(doc, &view.inner) {
+		doc.emit(view.root(), CanvasEvent::Feel(Feel::Selection));
+		return;
+	}
+	let i = view.editor().inspect();
 	let edit = match which {
-		0 => StyleEdit::Bold(!t.bold),
-		1 => StyleEdit::Italic(!t.italic),
-		_ => StyleEdit::Underline(!t.underline),
+		0 => StyleEdit::Bold(i.bold != Some(true)),
+		1 => StyleEdit::Italic(i.italic != Some(true)),
+		_ => StyleEdit::Underline(i.underline != Some(true)),
 	};
 	view.set_style(doc, edit);
 }
@@ -1795,7 +1798,6 @@ fn shown(editor: &Editor, local: &mut Local) -> Shown {
 		layout: local.layout,
 		styling: panel && local.styling,
 		inspect,
-		text: editor.style().text,
 		eraser: editor.style().eraser,
 		erase: editor.style().erase,
 		target: if inspect.has.fill {
@@ -1825,10 +1827,12 @@ pub(super) fn sync(doc: &mut Document, inner: &Inner) {
 	let Some(chrome) = &inner.chrome else {
 		return;
 	};
+	let bold = textedit::is_bold(doc, inner);
 	let shown = {
 		let mut st = inner.state.borrow_mut();
 		let st = &mut *st;
-		let shown = shown(&st.editor, &mut st.chrome);
+		let mut shown = shown(&st.editor, &mut st.chrome);
+		shown.inspect.bold = bold.or(shown.inspect.bold);
 		if st.chrome.shown.as_ref() == Some(&shown) {
 			return;
 		}
@@ -1960,9 +1964,9 @@ fn sync_style(doc: &mut Document, p: &StylePanel, shown: &Shown, open: bool) {
 		i.align == Some(Align::Start),
 		i.align == Some(Align::Center),
 		i.align == Some(Align::End),
-		shown.text.bold,
-		shown.text.italic,
-		shown.text.underline,
+		i.bold == Some(true),
+		i.italic == Some(true),
+		i.underline == Some(true),
 	];
 	for (on, &node) in flags.into_iter().zip(&p.format.1) {
 		mark(doc, node, on);

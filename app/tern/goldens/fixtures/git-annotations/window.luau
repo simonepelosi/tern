@@ -25,7 +25,14 @@ tern.command({
 			source = { kind = "worktree", side = "unstaged" },
 			notes = {
 				{ id = "layout", path = "src/graph.rs", side = "new", from = 1, to = 6,
-					title = "omp - open", text = "Does this still hold for a merge?", tone = "warning" },
+					quote = "/// whether it merges other lanes into its own.",
+					title = "omp - resolved", text = "Merge lanes are covered.", tone = "success" },
+				{ id = "old", path = "src/graph.rs", side = "new", to = 3,
+					quote = "use std::collections::BTreeMap;",
+					title = "Imports", text = "Is this import still needed?", tone = "warning" },
+			},
+			files = {
+				["src/graph.rs"] = { badge = "Done", tone = "success" },
 			},
 		}))
 	end,

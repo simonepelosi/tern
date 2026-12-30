@@ -79,7 +79,7 @@ use self::{
 	groups::Values,
 	matching::{
 		ActiveSubject, AncestorDeps, Bloom, Feature, Finder, HasChange, HasReach, Placement, STATES,
-		element_bounds, matches_any, push_subject, reach_below, subject_classes,
+		activate_subjects, element_bounds, matches_any, push_subject, reach_below, subject_classes,
 	},
 	sheet::{Matched, Rule, RuleIndex, SheetRecord},
 };
@@ -131,6 +131,10 @@ pub struct NodeStyle {
 	/// An element child was inserted, removed or marked since the last
 	/// sibling hash ([`sign_children`]).
 	children_marked:     bool,
+	/// Where the node stood in its parent's child list when the walk or a
+	/// selector last reached it there. It may have moved since: a reader
+	/// checks the list ([`matching`]'s `sibling_index`).
+	index_hint:          Cell<usize>,
 	/// Sibling-anchor index revision for `has_anchor_children`.
 	has_anchor_revision: Cell<u32>,
 	/// A child may have a matching key at that revision.
@@ -152,6 +156,7 @@ impl Default for NodeStyle {
 			svg_path_hint:       OnceCell::new(),
 			subtree_classes:     0,
 			children_marked:     false,
+			index_hint:          Cell::default(),
 			has_anchor_revision: Cell::default(),
 			has_anchor_children: Cell::default(),
 			styled:              false,
@@ -1254,6 +1259,9 @@ struct Walk {
 	/// ancestors whose tested features changed: a descendant matching one
 	/// re-matches.
 	subjects:             Vec<ActiveSubject>,
+	/// Reused buffer of the subjects the visited element's own changes
+	/// activate ([`activate_subjects`]).
+	own_subjects:         Vec<ActiveSubject>,
 	/// Union of necessary class bits of the active subjects, or all ones if
 	/// any cannot be filtered by class. Restored on leaving each frame.
 	subject_classes:      u64,
@@ -1261,8 +1269,8 @@ struct Walk {
 	resolve:              Option<NodeId>,
 	/// Publish only the current element; leave changes below it for the frame.
 	reading_path:         bool,
-	/// An element stopped being `display: none`.
-	revealed:             bool,
+	/// Elements that stopped being `display: none`.
+	revealed:             Vec<NodeId>,
 	/// Styled elements that became `display: none`.
 	hid:                  Vec<NodeId>,
 	/// The elements whose children the walk is in, outermost first: the
@@ -1624,10 +1632,13 @@ fn restyle_for(doc: &mut Document, resolve: Option<NodeId>) {
 	// configured while hidden start, now: a pass samples the changed ones.
 	let hid = !walk.hid.is_empty() && anim::stop_hidden(doc, &walk.hid);
 	walk.hid.clear();
-	let revealed = std::mem::take(&mut walk.revealed) && anim::start_revealed(doc);
+	let revealed = !walk.revealed.is_empty() && anim::start_revealed(doc, &walk.revealed);
+	walk.revealed.clear();
 	if hid || revealed {
+		// An extension hook may have changed the document since the first
+		// visit. What this one reveals stays in `walk.revealed` for the next
+		// pass: nothing else starts the animations waiting on it.
 		visit(doc, root, Pass::default(), &mut walk);
-		walk.revealed = false;
 		walk.hid.clear();
 	}
 	doc.styles.walking = walking;
@@ -1782,7 +1793,7 @@ impl Document {
 		walk.reading_path = false;
 		self.styles.walking = walking;
 		self.styles.dirty = true;
-		let visibility_changed = walk.revealed || !walk.hid.is_empty();
+		let visibility_changed = !walk.revealed.is_empty() || !walk.hid.is_empty();
 		self.styles.walk = walk;
 		// A display change has document-wide animation lifecycle work, even
 		// for clean descendants. Consume it via the ordinary pipeline.
@@ -2723,7 +2734,8 @@ fn invalidate_has(doc: &mut Document, node: NodeId, event: HasEvent, index: Opti
 	let seen = n.style.cache.has_seen;
 	let epoch = doc.styles.has_epoch;
 	let (generation, groups) = doc.styles.deps.has_groups(doc, node);
-	let came = event == HasEvent::Entered || seen.parent != parent;
+	// One never observed did not come: what it matched here is not known.
+	let came = event == HasEvent::Entered || seen.parent.is_some_and(|p| Some(p) != parent);
 	// A sheet may introduce the first `:has()` after the tree was built.
 	// Without a previous observation, only an actual insertion is known
 	// to have matched nothing at this position.
@@ -2953,6 +2965,7 @@ fn visit(doc: &mut Document, root: NodeId, pass: Pass, walk: &mut Walk) {
 		if let Some((child, pass)) = frame.next_child(doc) {
 			frame.entered = !untouched(doc, child, &pass, walk);
 			if frame.entered {
+				doc.nodes[child].style.index_hint.set(frame.next - 1);
 				frames.extend(enter(doc, child, pass, walk));
 			}
 		} else if let Some(frame) = frames.pop() {
@@ -3186,11 +3199,14 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		if !rematch_children
 			&& (!styled
 				|| moved
-				|| (!same && !sig.descendant_subjects(n, &attrs, deps, node, &mut walk.subjects))
-				|| (has_flipped && !MatchSig::has_subjects(n, &attrs, deps, node, &mut walk.subjects)))
+				|| (!same && !sig.descendant_subjects(n, &attrs, deps, node, &mut walk.own_subjects))
+				|| (has_flipped
+					&& !MatchSig::has_subjects(n, &attrs, deps, node, &mut walk.own_subjects)))
 		{
 			rematch_children = true;
+			walk.own_subjects.clear();
 		}
+		activate_subjects(&mut walk.subjects, &mut walk.own_subjects);
 		// A moved element inherits from a new parent.
 		need_cascade |= moved;
 		rules_changed = cache.matched != matched;
@@ -3444,7 +3460,9 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		.style
 		.computed
 		.is(Property::Display, Keyword::None);
-	walk.revealed |= display_before == Some(Keyword::None) && !none;
+	if display_before == Some(Keyword::None) && !none {
+		walk.revealed.push(node);
+	}
 	if styled && none && display_before != Some(Keyword::None) {
 		walk.hid.push(node);
 	}

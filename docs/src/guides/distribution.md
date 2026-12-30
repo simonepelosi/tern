@@ -211,9 +211,10 @@ Practical rules:
 - Keep the default branch installable: `install` clones its tip. Tag
   releases for users who want to pin one.
 - `schema = 1` is the manifest format, not your version; leave it.
-- The plugin API has no version number. Members that a Tern release adds are
-  absent in older ones, so test with `if tern.chrome then … end` style checks
-  when you rely on something new.
+- If the plugin cannot run without a new API, set
+  [`min_tern_version`](../reference/manifest.md#min_tern_version). Older
+  releases that don't know this key reject the manifest. For optional APIs,
+  leave it out and check for the feature, as in `if tern.chrome then … end`.
 - Keep saved state readable across versions. An install reloads the host, and
   running blocks restart under the new code with the state the old code's
   `save` returned. Data in `tern.kv` and the data folder carries over too;

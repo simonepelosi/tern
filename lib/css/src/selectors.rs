@@ -12,6 +12,7 @@ use std::{
 	borrow::Cow,
 	cmp::Ordering,
 	hash::{Hash, Hasher},
+	iter,
 	sync::Arc,
 };
 
@@ -250,7 +251,7 @@ pub trait SelectorTree {
 	/// Preceding element siblings, nearest first.
 	fn preceding(&self, element: Self::Element) -> impl Iterator<Item = Self::Element>;
 	/// Following element siblings, nearest first.
-	fn following(&self, element: Self::Element) -> impl Iterator<Item = Self::Element>;
+	fn following(&self, element: Self::Element) -> impl Iterator<Item = Self::Element> + Clone;
 	/// Counts eligible siblings before `element`, reading from the last
 	/// sibling when `last` is set.
 	fn count_prior_siblings(
@@ -406,12 +407,10 @@ pub enum SelectorScope<E> {
 	Document,
 	/// An invalidation subject, whose initial child link requires this root.
 	Subject(E),
-}
-
-#[derive(Clone, Copy)]
-enum MatchScope<E> {
-	Unanchored(SelectorScope<E>),
-	Relative { anchor: E, stop: E },
+	/// What follows the leading sibling steps of a `:has()` argument, tested
+	/// on an element below this one: every compound stands below it, and the
+	/// first link starts at it.
+	Below(E),
 }
 
 /// Matches selectors right-to-left without allocating or storing tree state.
@@ -442,7 +441,53 @@ impl<T: SelectorTree> SelectorMatcher<T> {
 		scope: SelectorScope<T::Element>,
 		subject_proven: bool,
 	) -> bool {
-		self.matches_parts(parts, element, MatchScope::Unanchored(scope), subject_proven)
+		let Some(((link, compound), before)) = parts.split_last() else {
+			return false;
+		};
+		if !subject_proven && !self.compound_matches(compound, element) {
+			return false;
+		}
+		let tree = &self.0;
+		if before.is_empty() {
+			return match (scope, link) {
+				(SelectorScope::Subject(root) | SelectorScope::Below(root), Combinator::Child) => {
+					tree.parent(element) == Some(root)
+				},
+				(SelectorScope::Below(top), Combinator::Part) => {
+					iter::successors(tree.parent(element), |&at| tree.parent(at))
+						.find(|&at| tree.is_component_host(at))
+						== Some(top)
+				},
+				_ => true,
+			};
+		}
+		let test = |e| self.matches(before, e, scope, false);
+		let inside = |e| !matches!(scope, SelectorScope::Below(top) if e == top);
+		match link {
+			Combinator::Child => tree.parent(element).is_some_and(|p| inside(p) && test(p)),
+			Combinator::NextSibling => tree.preceding(element).next().is_some_and(test),
+			Combinator::SubsequentSibling => tree.preceding(element).any(test),
+			Combinator::Part => {
+				let mut at = tree.parent(element);
+				while let Some(parent) = at.filter(|&p| inside(p)) {
+					if tree.is_component_host(parent) {
+						return test(parent);
+					}
+					at = tree.parent(parent);
+				}
+				false
+			},
+			Combinator::Descendant => {
+				let mut at = tree.parent(element);
+				while let Some(parent) = at.filter(|&p| inside(p)) {
+					if test(parent) {
+						return true;
+					}
+					at = tree.parent(parent);
+				}
+				false
+			},
+		}
 	}
 
 	/// Tests one compound without a surrounding combinator.
@@ -486,63 +531,50 @@ impl<T: SelectorTree> SelectorMatcher<T> {
 		i64::try_from(n).unwrap_or(i64::MAX - 1) + 1
 	}
 
-	fn matches_parts<C: SelectorCompound<T>>(
+	/// Whether `test` passes for a later sibling of `anchor` that `run`, the
+	/// sibling steps a `:has()` argument starts with, can end at.
+	///
+	/// The siblings are read forward. A `~` may skip any number of them, so
+	/// the first place the steps before it match leaves the most to those
+	/// after it, and no other is tried: the cost is the siblings times the
+	/// steps.
+	pub fn any_sibling_end<C: SelectorCompound<T>>(
 		&self,
-		parts: &[(Combinator, C)],
-		element: T::Element,
-		scope: MatchScope<T::Element>,
-		proven: bool,
+		mut run: &[(Combinator, C)],
+		anchor: T::Element,
+		mut test: impl FnMut(T::Element) -> bool,
 	) -> bool {
-		let Some(((link, compound), before)) = parts.split_last() else {
-			return false;
-		};
-		if !proven && !self.compound_matches(compound, element) {
-			return false;
-		}
-		let tree = &self.0;
-		if before.is_empty() {
-			return match (scope, link) {
-				(
-					MatchScope::Unanchored(SelectorScope::Subject(root))
-					| MatchScope::Relative { anchor: root, .. },
-					Combinator::Child,
-				) => tree.parent(element) == Some(root),
-				(MatchScope::Relative { anchor, .. }, Combinator::NextSibling) => {
-					tree.preceding(element).next() == Some(anchor)
-				},
-				(MatchScope::Relative { anchor, .. }, Combinator::SubsequentSibling) => {
-					tree.preceding(element).any(|s| s == anchor)
-				},
-				_ => true,
-			};
-		}
-		let test = |e| self.matches_parts(before, e, scope, false);
-		let inside = |e| !matches!(scope, MatchScope::Relative { stop, .. } if e == stop);
-		match link {
-			Combinator::Child => tree.parent(element).is_some_and(|p| inside(p) && test(p)),
-			Combinator::NextSibling => tree.preceding(element).next().is_some_and(test),
-			Combinator::SubsequentSibling => tree.preceding(element).any(test),
-			Combinator::Part => {
-				let mut at = tree.parent(element);
-				while let Some(parent) = at.filter(|&p| inside(p)) {
-					if tree.is_component_host(parent) {
-						return test(parent);
+		let mut rest = self.0.following(anchor);
+		while let Some(((link, _), adjacent)) = run.split_first() {
+			// A step and the `+` ones tied to it match consecutive siblings.
+			let tied = adjacent
+				.iter()
+				.take_while(|(link, _)| *link == Combinator::NextSibling)
+				.count();
+			let (chain, later) = run.split_at(1 + tied);
+			loop {
+				let mut at = rest.clone();
+				let end = chain.iter().try_fold(anchor, |_, (_, compound)| {
+					at.next().filter(|&e| self.compound_matches(compound, e))
+				});
+				if let Some(end) = end {
+					if !later.is_empty() {
+						rest = at;
+						break;
 					}
-					at = tree.parent(parent);
-				}
-				false
-			},
-			Combinator::Descendant => {
-				let mut at = tree.parent(element);
-				while let Some(parent) = at.filter(|&p| inside(p)) {
-					if test(parent) {
+					if test(end) {
 						return true;
 					}
-					at = tree.parent(parent);
 				}
-				false
-			},
+				// Only the first step can be a `+`: it starts right after the
+				// anchor or nowhere.
+				if *link == Combinator::NextSibling || rest.next().is_none() {
+					return false;
+				}
+			}
+			run = later;
 		}
+		false
 	}
 
 	fn has<C: SelectorCompound<T>>(
@@ -554,37 +586,17 @@ impl<T: SelectorTree> SelectorMatcher<T> {
 		if parts.is_empty() || arg.pseudo_element().is_some() {
 			return false;
 		}
-		let RelativeSearch { span, far, depth } = arg.relative_search();
-		if span == 0 {
-			return self.has_under(
-				parts,
-				MatchScope::Relative { anchor, stop: anchor },
-				anchor,
-				false,
-				depth,
-			);
-		}
-		let Some(stop) = self.0.parent(anchor) else {
-			return false;
+		let RelativeSearch { span, depth, .. } = arg.relative_search();
+		let (run, below) = parts.split_at(span);
+		let under = |top| {
+			let test = |e| self.matches(below, e, SelectorScope::Below(top), false);
+			below.is_empty() || self.search_subtree(top, false, depth, 16, &test)
 		};
-		self
-			.0
-			.following(anchor)
-			.skip(span - 1)
-			.take(if far { usize::MAX } else { 1 })
-			.any(|top| self.has_under(parts, MatchScope::Relative { anchor, stop }, top, true, depth))
-	}
-
-	fn has_under<C: SelectorCompound<T>>(
-		&self,
-		parts: &[(Combinator, C)],
-		scope: MatchScope<T::Element>,
-		top: T::Element,
-		include_top: bool,
-		depth: Option<usize>,
-	) -> bool {
-		let test = |e| self.matches_parts(parts, e, scope, false);
-		self.search_subtree(top, include_top, depth, 16, &test)
+		if run.is_empty() {
+			under(anchor)
+		} else {
+			self.any_sibling_end(run, anchor, under)
+		}
 	}
 
 	fn search_subtree(

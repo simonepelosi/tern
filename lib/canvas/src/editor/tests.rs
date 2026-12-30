@@ -11,8 +11,8 @@ use crate::{
 	doc::Write,
 	geom,
 	model::{
-		Arrow, Asset, AssetId, Bind, Crop, FORMAT, Geo, Image, InkPoint, Label, Shape, Stroke,
-		Swatch, Terminal, Text, ZIndex,
+		Arrow, Asset, AssetId, Bind, BoldSpans, Crop, FORMAT, Geo, Image, InkPoint, Label, Shape,
+		Stroke, Styled, Swatch, Terminal, Text, ZIndex,
 	},
 	overlay::{Guide, Instrument, TipKind},
 	render,
@@ -55,7 +55,8 @@ const ALT_CMD: Modifiers = Modifiers { alt: true, primary: true, ..NONE };
 struct Mono;
 
 impl Measure for Mono {
-	fn measure(&mut self, text: &str, style: &TextStyle, _: Look, width: Option<f64>) -> DVec2 {
+	fn measure(&mut self, text: Styled<'_>, _: Look, width: Option<f64>) -> DVec2 {
+		let Styled { text, style, .. } = text;
 		let size = f64::from(style.size);
 		let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f64;
 		let w = longest * size * 0.6;
@@ -454,6 +455,7 @@ fn several_shapes_scale_together_with_their_text() {
 				h:        100.0,
 				style:    TextStyle { size: 20.0, ..TextStyle::default() },
 				autosize: true,
+				bold:     BoldSpans::NONE,
 			}),
 		)
 	};
@@ -484,6 +486,7 @@ fn a_resized_text_box_refits_to_its_text_in_the_same_undo_step() {
 				h:        24.0,
 				style:    TextStyle { size: 20.0, ..TextStyle::default() },
 				autosize: true,
+				bold:     BoldSpans::NONE,
 			}),
 		)
 	};
@@ -1104,6 +1107,7 @@ fn fixed_width_text_wraps_and_grows() {
 			h:        20.0,
 			style:    TextStyle { size: 10.0, ..TextStyle::default() },
 			autosize: false,
+			bold:     BoldSpans::NONE,
 		}),
 	);
 	let mut m = Mouse::new(vec![text]);
@@ -1535,6 +1539,7 @@ fn note(id: u64, x: f64, y: f64) -> Shape {
 		h:        24.0,
 		style:    TextStyle::default(),
 		autosize: false,
+		bold:     BoldSpans::NONE,
 	};
 	let mut s = Shape::new(Id(id), ZIndex::first(), Kind::Text(text));
 	s.x = x;
@@ -1651,6 +1656,7 @@ fn autosized_text_refits_on_font_and_look_changes() {
 			h:        12.0,
 			style:    TextStyle { size: 10.0, align: Align::Center, ..TextStyle::default() },
 			autosize: true,
+			bold:     BoldSpans::NONE,
 		}),
 	);
 	let mut m = Mouse::new(vec![text]);
@@ -1666,14 +1672,8 @@ fn autosized_text_refits_on_font_and_look_changes() {
 	/// Mono, half again as wide in the Mono look.
 	struct ByLook;
 	impl Measure for ByLook {
-		fn measure(
-			&mut self,
-			text: &str,
-			style: &TextStyle,
-			look: Look,
-			width: Option<f64>,
-		) -> DVec2 {
-			let size = Mono.measure(text, style, look, width);
+		fn measure(&mut self, text: Styled<'_>, look: Look, width: Option<f64>) -> DVec2 {
+			let size = Mono.measure(text, look, width);
 			if look == Look::Mono {
 				DVec2::new(size.x * 1.5, size.y)
 			} else {

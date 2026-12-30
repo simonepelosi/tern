@@ -19,8 +19,8 @@ use stencil_canvas::{
 	editor::{CLIP_TYPE, Command, Editor, MenuFacts},
 	export,
 	model::{
-		Align, Color, Form, Image, Kind, Look, Meta, Paper, Pen, Route, Snapshot, Swatch, Text,
-		TextStyle, VAlign,
+		Align, BoldSpans, Color, Form, Image, Kind, Look, Meta, Paper, Pen, Route, Snapshot, Swatch,
+		Text, TextStyle, VAlign,
 	},
 	view::{self, CanvasEvent, CanvasView, Export, ImageFormat, Options},
 };
@@ -443,6 +443,7 @@ fn demo(look: Look) -> Snapshot {
 				..TextStyle::default()
 			},
 			autosize: true,
+			bold: BoldSpans::NONE,
 		})
 	};
 	let kinds = vec![

@@ -31,6 +31,7 @@ impl CodeView {
 			self.close_hover(ui);
 		}
 		self.sync_phantoms(true);
+		self.apply_wrap(doc);
 		self.layout(ui, doc);
 	}
 
@@ -76,15 +77,27 @@ impl CodeView {
 		self.git.inline
 	}
 
-	/// Shows git changes inline, or in the gutter lane alone.
+	/// Shows git changes inline, or in the gutter lane alone: there a
+	/// change's old lines and what can be done with it open from its marker
+	/// ([`Self::open_peek`]), and the pointer over its text brings up no
+	/// hover bar.
 	pub fn set_git_inline(&mut self, ui: &mut stencil_ui::Document, doc: &Document, on: bool) {
 		if on == self.git.inline {
 			return;
 		}
 		self.git.inline = on;
 		self.close_hover(ui);
+		self.close_peek(ui);
+		self.close_hunk_bar(ui);
 		self.sync_phantoms(true);
+		self.apply_wrap(doc);
 		self.layout(ui, doc);
+	}
+
+	/// Whether the gutter lane is all that shows the git changes, so the
+	/// gutter keeps room for it without line numbers.
+	pub(crate) const fn lane_only(&self) -> bool {
+		!self.git.inline && self.git.changes.active()
 	}
 
 	/// Whether the inline diff shows now: on and not capped.
@@ -393,7 +406,8 @@ impl CodeView {
 	}
 
 	/// Opens the peek of the hunk at document line `line`: the base's old
-	/// lines under it, with "Revert change". Input outside it closes it
+	/// lines under it, with "Stage" when the host stages and "Revert
+	/// change". Input outside it closes it
 	/// ([`stencil_ui::Document::set_layer_light_dismiss`]).
 	pub fn open_peek(&mut self, ui: &mut stencil_ui::Document, doc: &Document, line: usize) {
 		self.close_peek(ui);
@@ -403,6 +417,8 @@ impl CodeView {
 			return;
 		};
 		let root = self.nodes.root;
+		let key = (hunk.new.start, hunk.old.start);
+		let can_stage = self.git.changes.can_stage();
 		let kind = match hunk.kind {
 			git::Kind::Added => stencil_i18n::tr!("changes.added"),
 			git::Kind::Modified => stencil_i18n::tr!("changes.modified"),
@@ -418,7 +434,11 @@ impl CodeView {
 				<div class="ed-peek-bar">
 					<span ref={&mut kind_el} class="ed-peek-kind"/>
 					<span class="sp"/>
-					<button ref={&mut revert} class="ed-rb" title={stencil_i18n::tr!("changes.revert_change")}/>
+					if can_stage {
+						<button class="ed-hb" title={stencil_i18n::tr!("changes.stage_title")}
+							on:click={move |ui, _| input::stage_key(ui, root, key)}>{stencil_i18n::tr!("changes.stage")}</button>
+					}
+					<button ref={&mut revert} class="ed-hb" title={stencil_i18n::tr!("changes.revert_change")}/>
 					<button ref={&mut close} class="ed-fb" title={stencil_i18n::tr!("find.close_title")} aria-label={stencil_i18n::tr!("find.close")}/>
 				</div>
 			</div>

@@ -229,13 +229,21 @@ use super::*;
 /// middle of ([`SURFACE_CHUNKS_LEVEL`]).
 /// 104: git sessions name the github.com repository of a directory's
 /// checkout (`daemon::git::GitRequest::GitHub`, [`GITHUB_REPO_LEVEL`]).
+/// 105: git sessions name the remotes of directories' checkouts
+/// (`daemon::git::GitRequest::Remotes`, [`GIT_REMOTES_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 104;
+pub const VERSION: u32 = 105;
+
+/// The first level whose daemons name the remotes of directories' checkouts
+/// (`daemon::git::GitRequest::Remotes`).
+///
+/// An older one drops the ask unanswered, so windows send it none.
+pub const GIT_REMOTES_LEVEL: u32 = 105;
 
 /// The first level whose daemons name the github.com repository of a
 /// directory's checkout (`daemon::git::GitRequest::GitHub`).

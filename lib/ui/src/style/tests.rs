@@ -2368,6 +2368,21 @@ fn has_matches_relative_to_its_anchor() {
 	assert!(has(&doc, wrap, ":has(:is(.a img))"));
 	assert!(!has(&doc, body, ":has(.card + .x .a)") && has(&doc, body, ":has(.card + .x .b)"));
 	assert!(has(&doc, inner, ":not(:has(*))"));
+	// Below the sibling its leading steps end at, not below one they skip.
+	let last = el(&mut doc, body, Tag::Div, "y");
+	let deep = el(&mut doc, last, Tag::Div, "c");
+	el(&mut doc, deep, Tag::Span, "d");
+	assert!(has(&doc, card, ":has(~ .x ~ .y .d)") && has(&doc, card, ":has(~ .x + .y > .c > .d)"));
+	assert!(!has(&doc, card, ":has(~ .x ~ .y .b)") && !has(&doc, card, ":has(~ .x ~ .y > .d)"));
+	assert!(!has(&doc, card, ":has(~ .y ~ .x)") && !has(&doc, card, ":has(~ .y .y)"));
+	// A part belongs to the nearest host above it, here the sibling itself.
+	doc.set_attr(last, "data-component", "y");
+	doc.set_attr(deep, "part", "label");
+	assert!(has(&doc, card, ":has(~ .y:is(body *)::part(label))"));
+	doc.set_attr(deep, "data-component", "c");
+	let nested = el(&mut doc, deep, Tag::Span, "");
+	doc.set_attr(nested, "part", "inner");
+	assert!(!has(&doc, card, ":has(~ .y:is(body *)::part(inner))"));
 }
 
 #[test]
@@ -5609,6 +5624,52 @@ fn has_far_sibling_invalidation_skips_unrelated_and_matches_full_restyle() {
 	assert_matches_full(&mut shift_doc, &shift_rows, "mid and end removed");
 }
 
+/// Removing large checklist sections must not invalidate earlier rows for
+/// selectors that can only see the sections themselves, not their contents.
+#[test]
+fn sibling_has_ignores_removed_checklist_contents() {
+	let mut doc = doc_with(
+		".row:has(~ [data-role='slider']) { margin-left: 7px }
+		 .hover-row:has(~ :hover) { margin-top: 5px }",
+	);
+	let body = doc.body();
+	let list = el(&mut doc, body, Tag::Div, "");
+	let rows: Vec<_> = (0..96)
+		.map(|i| el(&mut doc, list, Tag::Div, if i % 2 == 0 { "row" } else { "hover-row" }))
+		.collect();
+	el(&mut doc, list, Tag::Div, "");
+	let checklist = el(&mut doc, list, Tag::Div, "checklist");
+	let item = el(&mut doc, checklist, Tag::Div, "item");
+	doc.set_attr(item, "data-role", "slider");
+	doc.node_mut(item)
+		.element_state
+		.set(ElementState::HOVER, true);
+	for _ in 0..72 {
+		el(&mut doc, checklist, Tag::Div, "item");
+	}
+	restyle(&mut doc);
+	assert_eq!(px(&style(&mut doc, rows[0]), Property::MarginLeft), 0.0);
+	assert_eq!(px(&style(&mut doc, rows[1]), Property::MarginTop), 0.0);
+
+	doc.detach(checklist);
+	let dirty = rows
+		.iter()
+		.filter(|&&row| doc.node(row).dirty.contains(Dirty::STYLE))
+		.count();
+	assert_eq!(dirty, 0, "removing the checklist invalidated unrelated earlier rows");
+
+	doc.set_attr(checklist, "data-role", "slider");
+	doc.node_mut(checklist)
+		.element_state
+		.set(ElementState::HOVER, true);
+	doc.append(list, checklist);
+	assert_eq!(px(&style(&mut doc, rows[0]), Property::MarginLeft), 7.0);
+	assert_eq!(px(&style(&mut doc, rows[1]), Property::MarginTop), 5.0);
+	doc.remove(checklist);
+	assert_eq!(px(&style(&mut doc, rows[0]), Property::MarginLeft), 0.0);
+	assert_eq!(px(&style(&mut doc, rows[1]), Property::MarginTop), 0.0);
+}
+
 /// Separate sheets carrying the same `@scope (roots) to (limits)` share their
 /// bounded scope cache key without colliding with other limits on the same
 /// root.
@@ -6213,4 +6274,277 @@ fn a_scoped_sheets_change_follows_its_roots() {
 	assert_eq!(red(&mut doc, inside), 5);
 	assert_eq!(doc.remove_sheet("p"), 1);
 	assert_eq!(red(&mut doc, inside), 0);
+}
+
+/// Every element whose `:has()` flips activates the selectors below it at a
+/// cost of its own: the subjects its ancestors activated are not searched
+/// again for each one.
+#[test]
+fn flipped_has_anchors_do_not_search_their_ancestors_subjects() {
+	use std::fmt::Write as _;
+	const ROWS: usize = 1100;
+	const RULES: usize = 40;
+	// More `.leaf`s than an index lookup takes: the walk keeps the subjects.
+	let mut css = String::new();
+	for i in 0..RULES {
+		write!(
+			css,
+			".on .leaf:not(.x{i}){{margin-left:{i}px}}
+			 .row:has(> .flag) .leaf:not(.y{i}){{margin-top:{i}px}}
+			 .row.lit .leaf:not(.y{i}){{margin-right:{i}px}}"
+		)
+		.unwrap();
+	}
+	let mut doc = doc_with(&css);
+	let body = doc.body();
+	let list = el(&mut doc, body, Tag::Div, "");
+	let rows: Vec<(NodeId, NodeId)> = (0..ROWS)
+		.map(|_| {
+			let row = el(&mut doc, list, Tag::Div, "row");
+			(row, el(&mut doc, row, Tag::Div, "leaf"))
+		})
+		.collect();
+	restyle(&mut doc);
+
+	// The rows after the first half keep their `:has()` as it is.
+	let (flipped, kept) = rows.split_at(ROWS / 2);
+	doc.add_class(list, "on");
+	for &(row, _) in flipped {
+		el(&mut doc, row, Tag::Div, "flag");
+		doc.add_class(row, "lit");
+	}
+	let searched = || super::matching::SUBJECTS_SEARCHED.take();
+	searched();
+	restyle(&mut doc);
+	let searched = searched();
+	assert!(
+		searched <= ROWS * RULES,
+		"{} flipped rows searched {searched} active subjects",
+		flipped.len()
+	);
+
+	let last = (RULES - 1) as f32;
+	let margins = |leaf: NodeId| {
+		let style = &doc.nodes[leaf].style.computed;
+		[Property::MarginLeft, Property::MarginTop, Property::MarginRight].map(|p| px(style, p))
+	};
+	for &(_, leaf) in flipped {
+		assert_eq!(margins(leaf), [last; 3]);
+	}
+	for &(_, leaf) in kept {
+		assert_eq!(margins(leaf), [last, 0.0, 0.0]);
+	}
+}
+
+/// A sheet may bring the first `:has()` after the tree was built: the first
+/// change of a sibling that was hovered already ends the match it made.
+#[test]
+fn a_state_older_than_the_first_has_rule_still_clears_it() {
+	let mut doc = doc_with(".row{color:rgb(1,0,0)}");
+	let body = doc.body();
+	let row = el(&mut doc, body, Tag::Div, "row");
+	let hot = el(&mut doc, body, Tag::Div, "");
+	el(&mut doc, hot, Tag::Div, "");
+	let hover = |doc: &mut Document, on| {
+		doc.node_mut(hot).element_state.set(ElementState::HOVER, on);
+		doc.mark_style(hot);
+	};
+	hover(&mut doc, true);
+	restyle(&mut doc);
+	doc.add_sheet("late.css", ".row:has(~ :hover){color:rgb(2,0,0)}");
+	restyle(&mut doc);
+	assert_eq!(red(&mut doc, row), 2);
+	hover(&mut doc, false);
+	restyle(&mut doc);
+	assert_eq!(red(&mut doc, row), 1);
+}
+
+/// `+ *` is tested on every element, so finding the sibling before one must
+/// not read the child list again for each: a paragraph of many inline runs
+/// restyles in time linear in them.
+#[test]
+fn finding_the_previous_sibling_does_not_scan_a_long_child_list() {
+	const COUNT: usize = 400;
+	let mut doc = doc_with(
+		".mark + * { margin-left: 3px }
+		.i:has(+ .mark) { margin-top: 4px }",
+	);
+	let body = doc.body();
+	let list = el(&mut doc, body, Tag::Div, "");
+	let mut items: Vec<NodeId> = (0..COUNT)
+		.map(|i| el(&mut doc, list, Tag::Span, if i % 7 == 0 { "i mark" } else { "i" }))
+		.collect();
+	let scanned = || super::matching::SIBLINGS_SCANNED.with(std::cell::Cell::take);
+	let check = |doc: &mut Document, items: &[NodeId]| {
+		let marked = |i: usize| items.get(i).is_some_and(|&n| doc.has_class(n, "mark"));
+		let want: Vec<_> = (0..items.len())
+			.map(|i| {
+				let after = i > 0 && marked(i - 1);
+				[if after { 3.0 } else { 0.0 }, if marked(i + 1) { 4.0 } else { 0.0 }]
+			})
+			.collect();
+		let got: Vec<_> = items
+			.iter()
+			.map(|&n| {
+				[Property::MarginLeft, Property::MarginTop].map(|p| px(&doc.nodes[n].style.computed, p))
+			})
+			.collect();
+		assert_eq!(got, want);
+	};
+
+	scanned();
+	restyle(&mut doc);
+	let first = scanned();
+	assert!(first <= 4 * COUNT, "{COUNT} siblings: compared {first} entries on the first style");
+	check(&mut doc, &items);
+
+	doc.styles.invalidate_all();
+	doc.mark_style(body);
+	restyle(&mut doc);
+	let again = scanned();
+	assert!(again <= 4 * COUNT, "{COUNT} siblings: compared {again} entries on a full restyle");
+	check(&mut doc, &items);
+
+	// Every index an earlier walk saw is off after changes at the front, in
+	// the middle and across lists.
+	let front = el(&mut doc, body, Tag::Span, "i mark");
+	doc.insert_before(list, front, Some(items[0]));
+	items.insert(0, front);
+	restyle(&mut doc);
+	check(&mut doc, &items);
+	let gone = items.remove(COUNT / 2);
+	doc.remove(gone);
+	restyle(&mut doc);
+	check(&mut doc, &items);
+	let moved = items.remove(8);
+	doc.insert_before(list, moved, Some(items[1]));
+	items.insert(1, moved);
+	restyle(&mut doc);
+	check(&mut doc, &items);
+	let other = el(&mut doc, body, Tag::Div, "");
+	let left = items.remove(3);
+	doc.append(other, left);
+	restyle(&mut doc);
+	check(&mut doc, &items);
+	check(&mut doc, &[left]);
+}
+
+/// `count` rows with a child each and one live component `row`: a page a
+/// component of another type then mounts in.
+fn lived_in(doc: &mut Document, count: usize) -> (NodeId, NodeId) {
+	const ROW: crate::Sheet = crate::css! { "row.css" => .x { margin-top: 3px } };
+	let body = doc.body();
+	fillers(doc, body, count);
+	let row = el(doc, body, Tag::Div, "");
+	let inside = el(doc, row, Tag::Span, "x");
+	doc.attach_component_sheets(row, "row", &[ROW]);
+	restyle(doc);
+	(row, inside)
+}
+
+/// A component type's first mount registers its sheets, which select nothing
+/// outside its hosts: the page around it keeps its styles without
+/// re-matching.
+#[test]
+fn a_component_types_first_mount_restyles_nothing_around_it() {
+	const CHIP: crate::Sheet = crate::css! { "chip.css" =>
+		:host { margin-top: 5px }
+		.x { margin-top: 7px }
+	};
+	const SKIN: crate::Sheet = crate::css! { "chip-skin.css" => .x { margin-top: 9px } };
+	let mut doc = doc_with(".x:first-child{margin-left:1px} .x:nth-child(9){margin-left:2px}");
+	let (row, inside) = lived_in(&mut doc, 50);
+	let body = doc.body();
+	let mut mounted = None;
+	let restyled = restyled_by(&mut doc, |doc| {
+		let host = el(doc, body, Tag::Div, "");
+		let x = el(doc, host, Tag::Span, "x");
+		doc.attach_component_sheets(host, "chip", &[CHIP]);
+		mounted = Some((host, x));
+	});
+	let (host, x) = mounted.expect("mounted");
+	let top = |doc: &Document, n: NodeId| px(&doc.nodes[n].style.computed, Property::MarginTop);
+	assert_eq!([host, x, inside].map(|n| top(&doc, n)), [5.0, 7.0, 3.0]);
+	assert!(
+		restyled.iter().all(|&n| n == host || n == x),
+		"{} elements outside the component restyled",
+		restyled.iter().filter(|&&n| n != host && n != x).count()
+	);
+
+	// A skin registered later reaches the hosts that stand, and them alone.
+	let detached = el(&mut doc, body, Tag::Div, "");
+	let away = el(&mut doc, detached, Tag::Span, "x");
+	doc.attach_component_sheets(detached, "chip", &[CHIP]);
+	restyle(&mut doc);
+	doc.detach(detached);
+	let restyled = restyled_by(&mut doc, |doc| {
+		crate::tree::NODE_WALKS.take();
+		assert!(doc.add_component_sheet("chip", &SKIN).is_empty());
+		assert_eq!(crate::tree::NODE_WALKS.take(), 0, "finding the hosts walked every node");
+	});
+	assert_eq!([host, x, inside].map(|n| top(&doc, n)), [5.0, 9.0, 3.0]);
+	assert!(!restyled.contains(&inside) && !restyled.contains(&row));
+	doc.append(body, detached);
+	restyle(&mut doc);
+	assert_eq!(top(&doc, away), 9.0, "a host out of the document takes the skin once back");
+}
+
+/// Where no sheet counted siblings before, a component's that does still
+/// follows changes beside its host: the page has recorded no places yet.
+#[test]
+fn a_component_sheet_first_to_test_places_follows_its_hosts_siblings() {
+	const LAST: crate::Sheet = crate::css! { "last.css" =>
+		:host { margin-top: 1px }
+		:host(:last-child) { margin-top: 5px }
+		:host(:nth-last-child(2)) { margin-top: 7px }
+	};
+	let mut doc = Document::new();
+	doc.remove_sheet("ua.css");
+	let body = doc.body();
+	let list = el(&mut doc, body, Tag::Div, "");
+	let host = el(&mut doc, list, Tag::Div, "");
+	restyle(&mut doc);
+	doc.attach_component_sheets(host, "last", &[LAST]);
+	restyle(&mut doc);
+	let top = |doc: &Document| px(&doc.nodes[host].style.computed, Property::MarginTop);
+	assert_eq!(top(&doc), 5.0);
+	el(&mut doc, list, Tag::Div, "");
+	restyle(&mut doc);
+	assert_eq!(top(&doc), 7.0);
+	el(&mut doc, list, Tag::Div, "");
+	restyle(&mut doc);
+	assert_eq!(top(&doc), 1.0);
+}
+
+/// Layers a component's sheet is the first to declare rank after the ones
+/// the document knows, also beside an SVG `<style>` that stays last.
+#[test]
+fn a_component_sheets_layers_keep_the_pages_order() {
+	const LAYERS: crate::Sheet = crate::css! { "layers.css" =>
+		@layer b, a, c;
+		@layer c { .x { margin-top: 5px } }
+		@layer a { .x { margin-top: 7px } }
+	};
+	let rules = "@layer a, b; @layer b{.x{margin-top:1px}} @layer a{.x{margin-top:2px}}";
+	let top = |doc: &Document, n: NodeId| px(&doc.nodes[n].style.computed, Property::MarginTop);
+	let page = |doc: &mut Document| {
+		let body = doc.body();
+		let outside = el(doc, body, Tag::Div, "x");
+		let host = el(doc, body, Tag::Div, "");
+		let inside = el(doc, host, Tag::Div, "x");
+		restyle(doc);
+		assert_eq!(top(doc, outside), 1.0);
+		doc.attach_component_sheets(host, "layers", &[LAYERS]);
+		restyle(doc);
+		(outside, inside)
+	};
+	let mut doc = doc_with(rules);
+	let (outside, inside) = page(&mut doc);
+	assert_eq!([outside, inside].map(|n| top(&doc, n)), [1.0, 5.0]);
+
+	let mut doc = Document::new();
+	let root = doc.root();
+	doc.set_svg_sheets([(root, rules.to_owned())]);
+	let (outside, _) = page(&mut doc);
+	assert_eq!(top(&doc, outside), 2.0, "the component's order of a and b comes first now");
 }

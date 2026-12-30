@@ -328,8 +328,12 @@ fn show_held(doc: &mut Document, root: NodeId) {
 /// through [`TermPolicy::sending`], keys encoded as the program reads
 /// them now; false when the program is gone.
 fn send_held(doc: &mut Document, root: NodeId, held: &Held) -> bool {
-	if let Some(f) = policy(doc, root).sending.as_ref() {
-		f(doc, root, held.sending());
+	if policy(doc, root)
+		.sending
+		.as_ref()
+		.is_some_and(|f| f(doc, root, held.sending()))
+	{
+		return true;
 	}
 	let mut ok = false;
 	lend(doc, root, |grid, ui, term| {
@@ -505,8 +509,12 @@ fn perform(doc: &mut Document, root: NodeId, pressed: &KeyPress, press: Press) -
 			show_held(doc, root);
 			return true;
 		}
-		if let Some(f) = policy(doc, root).sending.as_ref() {
-			f(doc, root, sending);
+		if policy(doc, root)
+			.sending
+			.as_ref()
+			.is_some_and(|f| f(doc, root, sending))
+		{
+			return true;
 		}
 	}
 	let typed = !matches!(press, Press::Copy);
@@ -596,8 +604,8 @@ pub fn input(doc: &mut Document, root: NodeId, ev: &Event) {
 	if p.take_text.as_ref().is_some_and(|f| f(doc, root, &text)) {
 		return;
 	}
-	if let Some(f) = p.sending.as_ref() {
-		f(doc, root, sending);
+	if p.sending.as_ref().is_some_and(|f| f(doc, root, sending)) {
+		return;
 	}
 	let custom_paste = p.custom_paste;
 	let mut pasted = false;

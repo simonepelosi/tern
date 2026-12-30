@@ -962,7 +962,8 @@ fn panel_tabs_props(selected: Option<Tab>) -> Tabs<()> {
 		)
 		.label(tr!("shell.panels"))
 		.class("dt-tabs")
-		.tab_class("dt-tab");
+		.tab_class("dt-tab")
+		.bare(true);
 	if let Some(tab) = selected {
 		tabs.selected(tab.key())
 	} else {
@@ -983,7 +984,8 @@ fn side_tabs_props(selected: Option<SideTab>) -> Tabs<()> {
 		)
 		.label(tr!("shell.element_details"))
 		.class("dt-subtabs")
-		.tab_class("dt-subtab");
+		.tab_class("dt-subtab")
+		.bare(true);
 	if let Some(pane) = selected {
 		tabs.selected(pane.key())
 	} else {
@@ -1004,7 +1006,8 @@ fn drawer_tabs_props(selected: Option<DrawerTab>) -> Tabs<()> {
 		)
 		.label(tr!("shell.drawer"))
 		.class("dt-subtabs")
-		.tab_class("dt-subtab");
+		.tab_class("dt-subtab")
+		.bare(true);
 	if let Some(tab) = selected {
 		tabs.selected(tab.key())
 	} else {

@@ -2162,6 +2162,7 @@
 	}
 	/* a dialog over the composer: the dock panels' box, no glass */
 	:scope .sf-col[data-role='omp.dock.dialog'] {
+		--ask-peek-x: calc(2 * var(--sf-cw));
 		margin: 0 0 8px;
 		border-radius: 6px;
 		background: var(--bg-4);

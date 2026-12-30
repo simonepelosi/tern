@@ -2072,9 +2072,23 @@ fn mapping_of(trs: &[Transaction]) -> Mapping {
 
 /// Applies ascending, non-overlapping `edits` (old coordinates) to `text`.
 fn apply_edits(text: &mut String, edits: &[TextEdit]) {
-	for e in edits.iter().rev() {
-		text.replace_range(e.range.clone(), &e.text);
+	if let [] | [_] = edits {
+		for e in edits {
+			text.replace_range(e.range.clone(), &e.text);
+		}
+		return;
 	}
+	// One pass: a replace-all's edits would each move the text after them.
+	let grown: usize = edits.iter().map(|e| e.text.len()).sum();
+	let mut out = String::with_capacity(text.len() + grown);
+	let mut at = 0;
+	for e in edits {
+		out.push_str(&text[at..e.range.start]);
+		out.push_str(&e.text);
+		at = e.range.end;
+	}
+	out.push_str(&text[at..]);
+	*text = out;
 }
 
 /// How a dispatched transaction was made, from its metadata.

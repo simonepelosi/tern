@@ -74,6 +74,7 @@ impl Window {
 	fn opened(&mut self) -> Vec<String> {
 		let double_click = stencil_platform::double_click_time().as_millis();
 		self.run(&format!("wait {}", double_click + 600));
+		self.run("link-read");
 		self.run("state").expect("a state")["file_blocks"]
 			.as_array()
 			.expect("the file blocks")

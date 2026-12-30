@@ -1,5 +1,6 @@
-//! Serial external opens. Only the target travels through the blocking call;
-//! the window, its wake and the rest of the queue belong to the document.
+//! Serial external opens and reveals. Only the target travels through the
+//! blocking call; the window, its wake and the rest of the queue belong to the
+//! document.
 
 use std::{collections::VecDeque, fmt, sync::Arc};
 
@@ -17,10 +18,11 @@ pub(super) fn open(call: &Call) -> Result<(), HostError> {
 	match call {
 		Call::OpenUrl(url) => OpenTarget::Url(url),
 		Call::OpenPath(path) => OpenTarget::Path(path),
+		Call::RevealPath(path) => OpenTarget::Reveal(path),
 		Call::PermissionSettings(permission) => {
 			OpenTarget::Url(permission.settings_url().ok_or(HostError::Unsupported)?)
 		},
-		_ => unreachable!("only external opens run on a worker"),
+		_ => unreachable!("only external opens and reveals run on a worker"),
 	}
 	.open()
 }
@@ -91,7 +93,28 @@ impl Shell {
 		self.waiting.pop_front()
 	}
 
-	pub(super) fn start(
+	/// Runs `call` on a worker when it waits on another app, which may never
+	/// answer. Gives back a call the window's host has to run itself.
+	pub(super) fn submit(
+		&mut self,
+		call: Call,
+		wake: impl Fn() + Send + Sync + 'static,
+		launch: impl FnOnce(&Call) -> Result<(), HostError> + Send + 'static,
+		events: &mut Vec<SystemEvent>,
+	) -> Option<Call> {
+		match call {
+			Call::OpenUrl(_)
+			| Call::OpenPath(_)
+			| Call::RevealPath(_)
+			| Call::PermissionSettings(_) => {
+				self.start(call, wake, launch, events);
+				None
+			},
+			call => Some(call),
+		}
+	}
+
+	fn start(
 		&mut self,
 		call: Call,
 		wake: impl Fn() + Send + Sync + 'static,
@@ -185,6 +208,35 @@ mod tests {
 			call:  first,
 			error: HostError::Failed("launch refused".into()),
 		}]);
+	}
+
+	#[test]
+	fn stuck_reveal_leaves_the_window_free_and_holds_back_a_later_trash() {
+		let mut shell = Shell::default();
+		let mut events = Vec::new();
+		let release = Arc::new(Signal::default());
+		let blocked = Arc::clone(&release);
+		let woken = Arc::new(Signal::default());
+		let wake = Arc::clone(&woken);
+		let left = shell.submit(
+			Call::RevealPath("shown".into()),
+			move || wake.send(),
+			move |_| {
+				blocked.wait();
+				Ok(())
+			},
+			&mut events,
+		);
+		assert_eq!(left, None, "the window's thread was left to wait for the file manager");
+		let trash = Call::TrashPath("shown".into());
+		shell.defer(trash.clone());
+		assert_eq!(shell.next(&mut events), None);
+		release.send();
+		woken.wait();
+		assert_eq!(shell.next(&mut events), Some(trash.clone()));
+		// The Recycle Bin's prompts need the window as their owner.
+		assert_eq!(shell.submit(trash.clone(), || {}, |_| Ok(()), &mut events), Some(trash));
+		assert!(events.is_empty());
 	}
 
 	#[test]

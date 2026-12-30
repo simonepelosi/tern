@@ -51,7 +51,8 @@ pub use data::{DataHandle, DataView};
 pub use diagram_file::DiagramFileView;
 pub use docx::DocxView;
 pub use file::{
-	Bar, Failure, FailureKind, FileView, Load, Position, Prefs, SaveFailed, Status, human_size,
+	Bar, Failure, FailureKind, FileView, GitChanges, Load, Position, Prefs, SaveFailed, Status,
+	human_size,
 };
 pub use font_file::FontView;
 pub use hex::{ByteSource, DiskBytes, HexHandle, HexView};

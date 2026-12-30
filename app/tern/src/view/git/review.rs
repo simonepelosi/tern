@@ -1632,7 +1632,7 @@ mod tests {
 			(
 				marks
 					.badges("a.txt", source)
-					.map(|(_, badge)| badge.to_owned())
+					.map(|(_, badge, _)| badge.to_owned())
 					.collect::<Vec<_>>(),
 				marks
 					.notes("a.txt", source)
@@ -1842,6 +1842,62 @@ mod tests {
 			.and_then(|r| r.open.as_ref()?.doc.as_ref())
 			.is_some_and(|d| d.request.path == path && d.request.scope == *scope)
 			&& !diff::landing(app, id)
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn quoted_plugin_notes_follow_the_nearest_line_until_it_is_gone() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut app = reviewing_app(dir.path());
+		let file = dir.path().join("a.txt");
+		std::fs::write(&file, "start\nlock\nbefore\nlock\nafter\n").unwrap();
+		let id = app
+			.session
+			.review_git(Place::local(dir.path().into()), None);
+		let root = git::root(&app, id).unwrap();
+		settle(&mut app, |app| reads(app, id, "a.txt", &Scope::Unstaged));
+		lua(
+			&mut app,
+			id,
+			r#"
+			assert(cx.git:annotate(pane, {notes = {
+				{id = "check", path = "a.txt", side = "new", from = 3, to = 4,
+				 quote = "lock", text = "Check this.", tone = "success"},
+			}, files = {["a.txt"] = {badge = "1", tone = "warning"}}}))
+		"#,
+		);
+		let check = |app: &mut Tern, start, end, stale| {
+			app.render();
+			// Let the window bind the virtual rows requested during layout.
+			stencil_window::update(app, 0.0);
+			let lines = app.ui.query_all(".kd-ap-lines").unwrap();
+			assert_eq!(lines.len(), 1);
+			assert_eq!(app.ui.text_content(lines[0]), reviews::Lines::lines_label(start, end));
+			assert_eq!(!app.ui.query_all(".kd-ap-text .kd-no").unwrap().is_empty(), stale);
+		};
+		check(&mut app, 3, 4, false);
+		assert!(!app.ui.query_all(".kd-ap-text.ok").unwrap().is_empty());
+		assert!(!app.ui.query_all(".ki-badge.warn").unwrap().is_empty());
+
+		let rewrite = |app: &mut Tern, text: &str| {
+			std::fs::write(&file, text).unwrap();
+			app.session.repos.refresh(&root);
+			settle(app, |app| {
+				git::repo(app, id)
+					.and_then(|r| r.open.as_ref()?.doc.as_ref())
+					.is_some_and(|doc| {
+						doc.rows
+							.iter()
+							.filter_map(|r| r.new.as_ref().map(|l| l.text.as_str()))
+							.eq(text.lines())
+					})
+			});
+		};
+		// The first "lock" is farther away than the second.
+		rewrite(&mut app, "start\nlock\ninserted\nbefore\nlock\nafter\n");
+		check(&mut app, 4, 5, false);
+		rewrite(&mut app, "start\nnext\nbefore\nreplacement\nafter\n");
+		check(&mut app, 3, 4, true);
 	}
 
 	#[test]

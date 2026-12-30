@@ -14,6 +14,8 @@
 //! Report issue or feature request… opens a dialog: Issue or Feature
 //! request in its header, a text box, and an optional screenshot from the
 //! window or a file. Drag on the preview to black out private regions.
+//! Carly, plugins and agents ([`draft`]) may fill it in; an agent's draft
+//! leaves the log out unless the user ticks it.
 //!
 //! Every report carries the window's size and scale, its glass and whether
 //! the machine saves power ([`facts`]); a performance report also the frames
@@ -54,6 +56,7 @@ use tern_icons::Icon;
 
 use super::{Tern, stage};
 use crate::{
+	daemon::open::Feedback as Drafted,
 	plugins::ops::agents,
 	report::{self, Draft, Filed, Kind, Log},
 	settings::AgentPlacement,
@@ -472,15 +475,23 @@ struct Action {
 	submit: bool,
 }
 
+/// What the dialog opens with.
+struct Opening {
+	/// Issue, Feature request or Performance.
+	kind: Kind,
+	/// The text box's words.
+	text: String,
+	/// Whether Tern's recent log goes along until the user says otherwise.
+	log:  bool,
+}
+
 /// Carly and plugins may draft feedback, or explicitly submit only the
 /// supplied words. Never inherit a window's draft, screenshot or log.
 pub(crate) fn action(app: &mut Tern, args: &serde_json::Value) -> Result<String, String> {
 	let Action { kind, text, submit } = Action::deserialize(args).map_err(|e| e.to_string())?;
 	let kind = kind.unwrap_or(Kind::Issue);
-	if text.len() > report::MAX_MESSAGE {
-		return Err("Report text exceeds 16 KiB".into());
-	}
 	if submit {
+		fits(&text)?;
 		if text.trim().is_empty() {
 			return Err("Submitting feedback requires nonempty text".into());
 		}
@@ -502,6 +513,24 @@ pub(crate) fn action(app: &mut Tern, args: &serde_json::Value) -> Result<String,
 			tr!("stage.report.saving_report").into_owned()
 		});
 	}
+	prefill(app, Opening { kind, text, log: true })?;
+	Ok(title(kind).into_owned())
+}
+
+/// Opens what an agent drafted (`tern mcp`): its words alone, for the user
+/// to edit and send.
+pub(super) fn draft(app: &mut Tern, draft: Drafted) -> Result<(), String> {
+	prefill(app, Opening { kind: draft.topic.into(), text: draft.text, log: false })
+}
+
+/// Whether a report takes all of `text`.
+fn fits(text: &str) -> Result<(), String> {
+	(text.len() <= report::MAX_MESSAGE).ok_or_else(|| "Report text exceeds 16 KiB".into())
+}
+
+/// Opens the dialog with words someone else wrote, never over a draft.
+fn prefill(app: &mut Tern, opening: Opening) -> Result<(), String> {
+	fits(&opening.text)?;
 	if app
 		.desktop
 		.report
@@ -512,8 +541,8 @@ pub(crate) fn action(app: &mut Tern, args: &serde_json::Value) -> Result<String,
 		return Err("A feedback draft is already open".into());
 	}
 	super::palette::close(app);
-	open(app, kind, text);
-	Ok(title(kind).into_owned())
+	open(app, opening);
+	Ok(())
 }
 
 /// Report issue or feature request…: opens the dialog, or focuses it.
@@ -524,10 +553,10 @@ pub fn feedback(app: &mut Tern) {
 		dialog.area.focus(&mut app.ui);
 		return;
 	}
-	open(app, Kind::Issue, String::new());
+	open(app, Opening { kind: Kind::Issue, text: String::new(), log: true });
 }
 
-fn open(app: &mut Tern, kind: Kind, text: String) {
+fn open(app: &mut Tern, Opening { kind, text, log }: Opening) {
 	let enabled = !text.trim().is_empty();
 	let (subtitle, send) = if report::sends() {
 		(tr!("stage.report.to_the_tern_team"), tr!("stage.report.send"))
@@ -592,7 +621,7 @@ fn open(app: &mut Tern, kind: Kind, text: String) {
 	);
 	let log = Checkbox::<()>::default()
 		.label(tr!("stage.report.include_tern_s_recent_log"))
-		.checked(true)
+		.checked(log)
 		.render(ui, handle.body);
 	ui.add_class(log.root, "tn-fb-log");
 	ui!(retain ui, handle.body =>
@@ -1201,6 +1230,24 @@ fn report_action_prefills_without_sending_or_replacing_a_draft() {
 	assert!(actions::run(&mut app, "report_issue", Some(&json!({"text":"replace"}))).is_err());
 	let dialog = app.desktop.report.dialog.as_ref().unwrap();
 	assert_eq!(dialog.area.value(&app.ui), "Allow this\non mobile");
+}
+
+#[cfg(test)]
+#[test]
+fn an_agents_draft_leaves_the_log_out_and_never_replaces_a_draft() {
+	use crate::{daemon::open::Topic, session::Session, settings::Settings};
+
+	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	let drafted = |topic, text: &str| Drafted { topic, text: text.into() };
+	assert!(draft(&mut app, drafted(Topic::Issue, &"x".repeat(report::MAX_MESSAGE + 1))).is_err());
+	assert!(app.desktop.report.dialog.is_none());
+
+	draft(&mut app, drafted(Topic::Feature, "Tabs in rows")).unwrap();
+	assert!(draft(&mut app, drafted(Topic::Issue, "replace")).is_err());
+	let dialog = app.desktop.report.dialog.as_ref().unwrap();
+	assert_eq!(dialog.kind, Kind::Feature);
+	assert_eq!(dialog.area.value(&app.ui), "Tabs in rows");
+	assert!(!dialog.log.checked(&app.ui));
 }
 
 #[cfg(test)]

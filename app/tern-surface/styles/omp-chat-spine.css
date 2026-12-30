@@ -1798,6 +1798,7 @@
 	}
 	/* a dialog over the composer shares the composer's paper, a hairline between them */
 	:scope .sf-col[data-role='omp.dock.dialog'] {
+		--ask-peek-x: 12px;
 		margin: 0 0 6px;
 		border-radius: 0;
 		overflow: visible;

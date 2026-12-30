@@ -964,7 +964,7 @@ enum Msg {
 		/// Save As: the new path.
 		to:      Option<PathBuf>,
 		/// What happened.
-		result:  Result<disk::Written, SaveFailure>,
+		result:  Result<(Rope, disk::Written), SaveFailure>,
 	},
 	/// Watched files changed.
 	#[cfg_attr(
@@ -1296,8 +1296,10 @@ struct Entry {
 	lossy:       bool,
 	/// The disk the buffer last matched (`None`: a new file).
 	disk:        Option<Disk>,
-	/// The version that matched it (`None`: dirty since opened).
+	/// The latest version known to match the disk.
 	clean:       Option<u64>,
+	/// Saved text, sharing unchanged rope nodes with the working copy.
+	saved_text:  Option<Rope>,
 	/// Its text came from a journal.
 	restored:    bool,
 	/// This user may not write the file.
@@ -1373,6 +1375,7 @@ impl Entry {
 			lossy: false,
 			disk: None,
 			clean: Some(0),
+			saved_text: None,
 			restored: false,
 			read_only: false,
 			seen: None,
@@ -1408,6 +1411,17 @@ impl Entry {
 	/// The buffer matches the disk.
 	fn is_clean(&self) -> bool {
 		self.clean == Some(self.version())
+	}
+
+	/// Reuses a saved checkpoint only while it still describes this file.
+	fn matches_saved_text(&self) -> bool {
+		self.disk.is_some()
+			&& self.clean.is_some()
+			&& self.seen.is_none()
+			&& self
+				.saved_text
+				.as_ref()
+				.is_some_and(|text| text == &self.rope)
 	}
 
 	/// When its changed file counts as rested and the buffer is compared
@@ -2402,8 +2416,7 @@ impl State {
 									};
 									let version = entry.server.commit(changes.clone());
 									entry.apply(&self.lsp, version, REPLACE, 0, changes.clone());
-									self.after_edit(handle);
-									self.broadcast(handle, &Reply::Edited {
+									self.broadcast_edit(handle, &Reply::Edited {
 										handle,
 										version,
 										origin: REPLACE,
@@ -2669,8 +2682,7 @@ impl State {
 				if !changes.is_empty() {
 					let version = entry.server.commit(changes.clone());
 					entry.apply(&self.lsp, version, DISK, 0, changes.clone());
-					self.after_edit(handle);
-					self.broadcast(handle, &Reply::Edited {
+					self.broadcast_edit(handle, &Reply::Edited {
 						handle,
 						version,
 						origin: DISK,
@@ -2864,6 +2876,7 @@ impl State {
 		entry.disk = Some(loaded.disk);
 		entry.read_only = loaded.read_only;
 		entry.clean = Some(0);
+		entry.saved_text = Some(entry.rope.snapshot());
 		let recheck = std::mem::take(&mut entry.recheck);
 		for waiter in waiters {
 			if waiter.opener {
@@ -3042,8 +3055,8 @@ impl State {
 		for logged in entry.log.iter().filter(|l| l.version > version) {
 			self.send(conn, edited(handle, logged));
 		}
-		// Renamed while the text went out.
-		if entry.public() != path
+		// Renamed or became clean while the text went out.
+		if (entry.public() != path || entry.is_clean() && entry.version() > version)
 			&& let Some(replica) = entry.replicas.iter().find(|r| r.id == replica)
 		{
 			self.tell_meta(handle, entry, replica);
@@ -3093,7 +3106,7 @@ impl State {
 		for logged in entry.log.iter().filter(|l| l.version > version) {
 			self.send(conn, edited(handle, logged));
 		}
-		if entry.public() != path
+		if (entry.public() != path || entry.note.is_none() && entry.is_clean())
 			&& let Some(replica) = entry.replicas.iter().find(|r| r.id == replica)
 		{
 			self.tell_meta(handle, entry, replica);
@@ -3159,8 +3172,7 @@ impl State {
 		};
 		let version = entry.server.commit(changes.clone());
 		entry.apply(&self.lsp, version, origin, seq, changes.clone());
-		self.after_edit(handle);
-		self.broadcast(handle, &Reply::Edited { handle, version, origin, seq, changes });
+		self.broadcast_edit(handle, &Reply::Edited { handle, version, origin, seq, changes });
 	}
 
 	/// Puts the text a window gave back into note `handle` where the buffer
@@ -3203,27 +3215,46 @@ impl State {
 			at:      (!given.pending && entry.rope == given.text).then_some(version),
 		});
 		if let Some(edited) = edited {
-			self.after_edit(handle);
-			self.broadcast(handle, &edited);
+			self.broadcast_edit(handle, &edited);
 		}
 		self.send(given.conn, Reply::Resumed { id: given.id, handle, version });
 	}
 
-	/// Schedules the save of a note that changed, or the journal of
-	/// another buffer (a note in conflict is one).
-	fn after_edit(&mut self, handle: u64) {
+	/// Publishes clean metadata only after replicas have the matching edit.
+	fn broadcast_edit(&mut self, handle: u64, reply: &Reply) {
+		let became_clean = self.after_edit(handle);
+		self.broadcast(handle, reply);
+		if became_clean {
+			self.broadcast_meta(handle);
+		}
+	}
+
+	/// Schedules autosave or journaling unless the edit restored the saved text.
+	fn after_edit(&mut self, handle: u64) -> bool {
 		let Some(entry) = self.files.get_mut(&handle) else {
-			return;
+			return false;
 		};
+		let became_clean = !entry.is_clean() && !entry.saving && entry.matches_saved_text();
+		if became_clean {
+			entry.clean = Some(entry.version());
+			entry.saved_text = Some(entry.rope.snapshot());
+			entry.restored = false;
+			if entry.journaled.take().is_some()
+				&& let Some(dir) = &self.journals
+			{
+				journal::remove(dir, &entry.journal_path());
+			}
+		}
 		if entry.note.is_some() && !entry.disputed() {
 			entry.save_at = (!entry.is_clean()).then(|| Instant::now() + AUTOSAVE);
-			return;
+			return became_clean;
 		}
 		entry.journal_at = if entry.is_clean() || self.journals.is_none() {
 			None
 		} else {
 			Some(Instant::now() + JOURNAL_AFTER)
 		};
+		became_clean
 	}
 
 	/// Writes `handle`'s journal on a worker.
@@ -3298,7 +3329,7 @@ impl State {
 		let (version, conn, tx) = (entry.version(), save.conn, self.tx.clone());
 		self.pool.run(move || {
 			let (to, result) = match job.run() {
-				Ok((target, written)) => ((!job.same).then_some(target), Ok(written)),
+				Ok((target, written)) => ((!job.same).then_some(target), Ok((job.rope, written))),
 				Err(error) => {
 					match &error {
 						SaveFailure::Changed(disk) => {
@@ -3326,14 +3357,14 @@ impl State {
 		conn: u64,
 		own: bool,
 		to: Option<PathBuf>,
-		result: Result<disk::Written, SaveFailure>,
+		result: Result<(Rope, disk::Written), SaveFailure>,
 	) {
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
 		entry.saving = false;
 		match result {
-			Ok(written) => {
+			Ok((text, written)) => {
 				tracing::debug!(id = handle, path = %to.as_ref().unwrap_or(&entry.path).display(),
 					bytes = written.disk.size, "file saved");
 				let disputed = entry.disputed();
@@ -3351,7 +3382,13 @@ impl State {
 					}
 				}
 				entry.disk = Some(written.disk);
-				entry.clean = Some(version);
+				let returned_to_saved = version != entry.version() && text == entry.rope;
+				entry.clean = Some(if returned_to_saved {
+					entry.version()
+				} else {
+					version
+				});
+				entry.saved_text = Some(text);
 				entry.restored = false;
 				entry.seen = None;
 				if entry.is_clean() {
@@ -3410,6 +3447,9 @@ impl State {
 					}
 				} else {
 					self.broadcast(handle, &Reply::Saved { handle, version, disk: written.disk });
+					if returned_to_saved {
+						self.broadcast_meta(handle);
+					}
 				}
 				if let Some(entry) = self.files.get(&handle)
 					&& entry.note.is_none()
@@ -3872,7 +3912,9 @@ impl State {
 		// it may be now.
 		let journaled = entry.note.is_some() && entry.restored && !entry.disputed();
 		match check {
-			Check::Unchanged if journaled => self.after_edit(handle),
+			Check::Unchanged if journaled => {
+				self.after_edit(handle);
+			},
 			Check::Modified(disk) if journaled => self.dispute(handle, disk),
 			Check::Unchanged => {},
 			Check::Touched(disk) => {
@@ -3884,10 +3926,14 @@ impl State {
 				// A restored journal already saved, or another program wrote
 				// what the buffer holds: its windows learn it is clean. Its
 				// text did not come from there, as with a save.
+				if entry.disk.is_none_or(|before| before.hash != disk.hash) {
+					entry.saved_text = None;
+				}
 				entry.follows(disk);
 				entry.saved_since = true;
 				if entry.version() == version {
 					entry.clean = Some(version);
+					entry.saved_text = Some(entry.rope.snapshot());
 					entry.restored = false;
 					entry.seen = None;
 					entry.journal_at = None;
@@ -3983,6 +4029,7 @@ impl State {
 		entry.apply(&self.lsp, version, DISK, 0, changes.clone());
 		entry.follows(disk);
 		entry.clean = Some(version);
+		entry.saved_text = Some(entry.rope.snapshot());
 		entry.restored = false;
 		entry.seen = None;
 		entry.journal_at = None;
@@ -4211,6 +4258,7 @@ impl State {
 					Ok((_, written)) => {
 						entry.disk = Some(written.disk);
 						entry.clean = Some(version);
+						entry.saved_text = Some(entry.rope.snapshot());
 						entry.restored = false;
 						entry.save_at = None;
 						entry.journal_at = None;

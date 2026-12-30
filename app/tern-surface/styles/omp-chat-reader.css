@@ -801,6 +801,7 @@
 		max-width: var(--rd-composer);
 		margin: 0 auto 8px;
 		border-radius: 22px;
+		--ask-peek-x: 20px;
 	}
 	:scope
 		:is(

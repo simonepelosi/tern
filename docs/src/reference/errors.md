@@ -74,6 +74,8 @@ directory and loads nothing. Fixes are in the
 | `missing schema`, `unsupported schema <n>`, `schema must be an integer` | `schema` is absent, not `1`, or not an integer |
 | `invalid id "<id>" (lowercase letters, digits and -, 1-32 long)` | |
 | `name must be 1-64 characters` | |
+| `min_tern_version must be a string in MAJOR.MINOR.PATCH form` | Use a quoted release such as `"1.0.10"`, not a range. |
+| `<id> requires Tern <minimum> or later; running Tern <current>` | Update Tern on the machine loading the plugin or use an earlier plugin release. |
 | `needs one of: host, window, ui, syntaxes` | No entry or `syntaxes` |
 | `<host\|window\|ui\|style\|syntax> "<path>" must be a relative path inside the plugin` | An absolute path, `..`, or an empty path |
 | `<host\|window\|ui> "<path>" must be a .luau or .lua file` | |
@@ -155,7 +157,7 @@ Raised by `tern` members; the member pages give each in context.
 | `tern.secrets.get: <store error>`, `tern.secrets.set: <store error>` | `tern.secrets.get`, `set` (the awaitable fails) | The system keychain is unavailable or locked and the user refused to unlock it |
 | `tern.kv.set: <io error>` | `tern.kv.set` in the host half | `kv.json` cannot be written |
 | `timed out` | `tern.kv.get`, `set` in the window half | The first read of `kv.json` took over a second |
-| `tern.fs.<verb> <path>: <io error>` | `tern.fs.read`, `write`, `list`, `mkdir`, `remove` | The operation failed |
+| `tern.fs.<verb> <path>: <io error>` | `tern.fs.read`, `list`, `mkdir`; `write` and `remove` fail their awaitable | The operation failed |
 | `tern.process.run: argv is empty` | `tern.process.run` | |
 | `tern.process.run <program>: <io error>` | `tern.process.run` | The program could not start (not found, not executable) |
 | `tern.process.run(argv, opts?, cb): bad arguments` | `tern.process.run` | The arguments after `argv` are not `cb` or `opts, cb` |

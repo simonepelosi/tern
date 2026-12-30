@@ -55,8 +55,9 @@ The first rule broken is the only one reported. A package that breaks a rule
 is a **problem**, listed with the message in `tern plugin list`, Preferences ›
 Plugins and the "plugins have problems" toast; it loads nothing. Messages
 below are quoted as the loader reports them; `tern plugin install` and
-`link` prefix them with `<dir> is not a plugin: ` (see
-[Command Line](cli.md#errors)).
+`link` prefix invalid manifests with `<dir> is not a plugin: ` (see
+[Command Line](cli.md#errors)). A valid plugin that needs a newer Tern gets
+the version message below instead.
 
 Unknown keys are errors, at the top level and in every `[[blocks]]` and
 `[[lenses]]` table. A misspelled key fails the package instead of being
@@ -70,6 +71,7 @@ ignored.
 | `id` | string | yes | | `^[a-z][a-z0-9-]{0,31}$`; unique among installed packages |
 | `name` | string | yes | | 1–64 characters |
 | `version` | string | yes | | Free-form |
+| `min_tern_version` | string | no | absent | Minimum Tern release, `MAJOR.MINOR.PATCH` |
 | `description` | string | no | `""` | Free-form, one line |
 | `icon` | string | no | `"puzzle"` | One of the package's own `icons`, else a Tern icon name; unknown names become `puzzle` |
 | `icons` | table of strings | no | `{}` | At most 8; names `^[a-z][a-z0-9-]{0,31}$`; each value a relative `.svg` path inside the package, 32 KiB at most; see [`[icons]`](#icons) |
@@ -77,7 +79,8 @@ ignored.
 | `window` | string | one of `host`, `window`, `ui`, `syntaxes` | absent | Relative path inside the package, ending `.luau` or `.lua` |
 | `ui` | table of tables (`[ui.<name>]`) | one of `host`, `window`, `ui`, `syntaxes` | `{}` | Named restricted UI entries; see [`[ui.<name>]`](#uiname) |
 | `capabilities` | array of strings | no | `[]` | What the window entry asks for (`cx.cap`, `tern.tools`): capability names (including window-only `tools` / `tools.write`), read-only `lsp` for [language server queries](api-window.md#lsp-cx), and `terminal.embed`/`web.embed`; granted only once the user approves them |
-| `styles` | array of strings | no | `[]` | Each a relative path inside the package; 256 KiB in total |
+| `styles` | array of strings | no | `[]` | Global CSS files, relative to the package; shares the 256 KiB budget with other manifest styles |
+| `widget_styles` | array of strings | no | `[]` | CSS files, relative to the package, scoped to widgets rendered by this package copy; see [Widget styles](../guides/chrome.md#widget-styles) |
 | `syntaxes` | array of strings | one of `host`, `window`, `ui`, `syntaxes` | `[]` | Each a relative path inside the package: a `.sublime-syntax` file or a folder of them |
 | `locales` | string | no | `"locales"` if that directory exists | Relative catalog directory inside the package |
 | `default_locale` | string | no | `"en"` | Valid language tag; fallback for plugin messages |
@@ -129,7 +132,25 @@ line of its toasts ("Plugin *name*: *hook* failed"), Preferences and
 ### `version`, `description`
 
 Free-form strings shown in `tern plugin list` (version only) and
-Preferences. Tern never compares versions.
+Preferences. Tern never compares the plugin's own `version`.
+
+### `min_tern_version`
+
+Set `min_tern_version = "1.0.10"` if the plugin needs Tern 1.0.10 or later.
+Omit it for no check. Use three decimal numbers, not a range or a tag.
+An invalid value reports `min_tern_version must be a string in MAJOR.MINOR.PATCH form`.
+
+With that example, Tern 1.0.9 refuses to install, link or load `k8s`:
+`k8s requires Tern 1.0.10 or later; running Tern 1.0.9`. A refused
+`install --force` leaves the installed copy in place. Development builds
+without a release still check the field's format but skip the comparison.
+
+Each window and session daemon checks packages it loads from disk against
+its own Tern release. A remote host checks its own copy. Receiving a host's
+catalog or UI bundle does not check the viewer's version.
+
+Tern releases from before this field was introduced reject it as
+``unknown field `min_tern_version` ``. Leave it out to keep supporting them.
 
 ### `icon`
 
@@ -292,6 +313,15 @@ whether or not it has one. See [Chrome and Styling](../guides/chrome.md).
 
 CSS parse errors are not manifest errors: the sheet installs and the window
 logs `plugin style sheet has errors`.
+
+### `widget_styles`
+
+CSS files relative to the package. The files must resolve to regular files
+inside it. Their rules apply to the widget element and its contents, only
+when the copy of the package that shipped them renders the widget.
+`@font-face`, `@keyframes` and `@layer` are not allowed. Malformed sheets
+fail package validation. See [Widget styles](../guides/chrome.md#widget-styles)
+for selectors and migration from global CSS.
 
 ### `syntaxes`
 

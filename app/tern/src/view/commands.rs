@@ -23,8 +23,8 @@ use crate::{
 	layout::{Axis, Corner, Dir, Share},
 	session::{Pane, Scroll},
 	settings::{
-		self, BlockKind, FocusEdge, Headings, Layout, MarkdownColors, PaneHeaders, TabOrientation,
-		ThemePref, prompt::Part as PromptPart,
+		self, BlockKind, FocusEdge, Headings, Layout, MarkdownColors, PaneHeaders, TabGrouping,
+		TabOrientation, TabSorting, ThemePref, prompt::Part as PromptPart,
 	},
 	widgets::Look,
 };
@@ -1085,6 +1085,52 @@ pub enum Command {
 		icon = Icon::TabsV,
 	)]
 	Tabs(TabOrientation),
+	/// Group the vertical tab list ([`vtabs::group_by`]).
+	#[key(
+		of = TabGrouping::Session,
+		id = "group_tabs:session",
+		label = "core.commands.group_tabs_session",
+		icon = Icon::ListTree,
+	)]
+	#[key(
+		of = TabGrouping::Remote,
+		id = "group_tabs:remote",
+		label = "core.commands.group_tabs_remote",
+		icon = Icon::ListTree,
+	)]
+	#[key(
+		of = TabGrouping::Directory,
+		id = "group_tabs:directory",
+		label = "core.commands.group_tabs_directory",
+		icon = Icon::ListTree,
+	)]
+	#[key(
+		of = TabGrouping::Status,
+		id = "group_tabs:status",
+		label = "core.commands.group_tabs_status",
+		icon = Icon::ListTree,
+	)]
+	GroupTabs(TabGrouping),
+	/// Sort each group of the vertical tab list ([`vtabs::sort_by`]).
+	#[key(
+		of = TabSorting::Manual,
+		id = "sort_tabs:manual",
+		label = "core.commands.sort_tabs_manual",
+		icon = Icon::ListOrdered,
+	)]
+	#[key(
+		of = TabSorting::Status,
+		id = "sort_tabs:status",
+		label = "core.commands.sort_tabs_status",
+		icon = Icon::ListOrdered,
+	)]
+	#[key(
+		of = TabSorting::Name,
+		id = "sort_tabs:name",
+		label = "core.commands.sort_tabs_name",
+		icon = Icon::ListOrdered,
+	)]
+	SortTabs(TabSorting),
 	/// Hide the vertical tab column to a strip at the window's edge, or show
 	/// it again ([`super::sidebar::toggle`]).
 	#[key(id = "toggle_sidebar", label = "core.commands.toggle_sidebar", icon = Icon::TabsV)]
@@ -1256,6 +1302,10 @@ pub enum Command {
 	/// Jump forward in the workspace navigation jump list.
 	#[key(label = "core.commands.navigate_forward", icon = Icon::ChevR)]
 	NavigateForward,
+	/// Switch file editors between full git changes and the quieter view last
+	/// used (gutter only or off).
+	#[key(label = "core.commands.toggle_git_changes", icon = Icon::Diff)]
+	ToggleGitChanges,
 	/// Toggle inline git blame annotations in code views.
 	#[key(label = "core.commands.toggle_git_blame", icon = Icon::Commit)]
 	ToggleGitBlame,
@@ -1559,12 +1609,19 @@ pub enum Command {
 impl Command {
 	/// Its label where it shows in `app` (palette, tab menu): Move tab
 	/// left and right read up and down where the tabs run down a column
-	/// (vertical tabs, rail's column).
+	/// (vertical tabs, rail's column), and Collapse and Expand all sessions
+	/// name groups where the vertical tabs are grouped another way.
 	pub fn label_in(self, app: &Tern) -> Cow<'static, str> {
 		match self {
 			Self::MoveTabLeft if vtabs::column(app) => stencil_i18n::tr!("core.commands.move_tab_up"),
 			Self::MoveTabRight if vtabs::column(app) => {
 				stencil_i18n::tr!("core.commands.move_tab_down")
+			},
+			Self::CollapseAllSessions if app.session.settings.tab_grouping != TabGrouping::Session => {
+				stencil_i18n::tr!("core.commands.collapse_all_groups")
+			},
+			Self::ExpandAllSessions if app.session.settings.tab_grouping != TabGrouping::Session => {
+				stencil_i18n::tr!("core.commands.expand_all_groups")
 			},
 			Self::RecordPane if super::record::focused_recording(app) => {
 				stencil_i18n::tr!("core.commands.stop_recording")
@@ -1682,6 +1739,7 @@ impl Command {
 				file.is_some_and(|b| super::file::editor_host::can_save(b.kind, b.mode))
 			},
 			Self::GoToLine
+			| Self::ToggleGitChanges
 			| Self::ReopenWithEncoding
 			| Self::FormatDocument
 			| Self::FormatSelection
@@ -1699,6 +1757,8 @@ impl Command {
 			| Self::FoldAll
 			| Self::UnfoldAll => file.is_some_and(|b| b.mode.is_code()),
 			Self::ToggleVimMode => true,
+			// A focused pane with something to search.
+			Self::Find => find::offered(app),
 			Self::NavigateBack | Self::NavigateForward => file.is_some(),
 			Self::DownloadGrammar => cfg!(desktop) && file.is_some_and(|b| b.mode.is_code()),
 			Self::ToggleSource => file.is_some_and(|b| {
@@ -1803,13 +1863,22 @@ impl Command {
 				let s = &app.session;
 				s.host_spaces(crate::session::hosts::host_of(s.space)).len() > 1
 			},
+			// The list is in an order of its own.
+			Self::MoveTabLeft | Self::MoveTabRight => vtabs::ordered(app),
 			// The vertical tab list, with a group to fold (or unfold).
 			Self::CollapseAllSessions => {
-				super::vtabs::vertical(app) && app.session.spaces.iter().any(|s| !s.folded)
+				vtabs::vertical(app)
+					&& vtabs::keys(app)
+						.iter()
+						.any(|key| !app.session.group_folded(key))
 			},
 			Self::ExpandAllSessions => {
-				super::vtabs::vertical(app) && app.session.spaces.iter().any(|s| s.folded)
+				vtabs::vertical(app)
+					&& vtabs::keys(app)
+						.iter()
+						.any(|key| app.session.group_folded(key))
 			},
+			Self::GroupTabs(_) | Self::SortTabs(_) => vtabs::vertical(app),
 			// A desktop window, signed out or in.
 			Self::SignIn => super::account::signed_out(app),
 			// A terminal whose daemon records panes (Stop recording on one
@@ -2020,6 +2089,8 @@ impl Command {
 		match self {
 			Self::PipStashAll => s.pips_hidden(),
 			Self::Tabs(tabs) => s.settings.tabs == tabs,
+			Self::GroupTabs(by) => s.settings.tab_grouping == by,
+			Self::SortTabs(by) => s.settings.tab_sorting == by,
 			Self::PaneHeaders(heads) => s.settings.pane_headers == heads,
 			Self::WidgetLook(look) => s.settings.widget_look == look,
 			Self::Clawdi => s.settings.clawdi,
@@ -2333,12 +2404,12 @@ impl Command {
 			Self::NextTab | Self::PrevTab => {
 				let step = if self == Self::NextTab { 1 } else { -1 };
 				super::stage::head(app, step);
-				app.session.cycle_tab(step);
+				vtabs::cycle(app, step, false);
 			},
 			Self::NextTabAcross | Self::PrevTabAcross => {
 				let step = if self == Self::NextTabAcross { 1 } else { -1 };
 				super::stage::head(app, step);
-				app.session.cycle_tab_across(step);
+				vtabs::cycle(app, step, true);
 			},
 			Self::MoveTabRight => s.move_tab(1),
 			Self::MoveTabLeft => s.move_tab(-1),
@@ -2350,8 +2421,11 @@ impl Command {
 				let space = s.space;
 				s.move_space(space, 1);
 			},
-			Self::CollapseAllSessions => s.set_all_folded(true),
-			Self::ExpandAllSessions => s.set_all_folded(false),
+			Self::CollapseAllSessions | Self::ExpandAllSessions => {
+				let groups = vtabs::keys(app);
+				app.session
+					.fold_groups(&groups, self == Self::CollapseAllSessions);
+			},
 			Self::Rename => {
 				palette::close(app);
 				menus::rename(app);
@@ -2363,20 +2437,12 @@ impl Command {
 				select_all(app);
 				return;
 			},
-			// A surface `doc` being edited copies its own selection, else
-			// the grid's or document's selection, else the composer's.
 			Self::Copy => {
 				if super::surface::doc_editing(app) {
 					app.ui
 						.handle_input(stencil_ui::InputEvent::Command(stencil_ui::EditCommand::Copy));
-					return;
-				}
-				let copied = app
-					.session
-					.focus_id()
-					.is_some_and(|id| super::keys::copy(app, id));
-				if !copied {
-					super::composer::run(app, stencil_ui::EditCommand::Copy);
+				} else if let Some(id) = app.session.focus_id() {
+					super::keys::copy_or_forward(app, id);
 				}
 				return;
 			},
@@ -2404,15 +2470,7 @@ impl Command {
 					find::widen(app);
 					return;
 				}
-				let block = super::sqlite::find(app);
-				let block = block || super::notebook::find(app);
-				let block = block
-					|| super::board::find(app)
-					|| super::profiler::focus_filter(app)
-					|| super::disasm::focus_filter(app);
-				if !block && !super::procs::focus_filter(app) {
-					find::open(app);
-				}
+				find::run(app);
 				return;
 			},
 			Self::LineUp => scroll(app, Scroll::Lines(1)),
@@ -2601,6 +2659,16 @@ impl Command {
 				if app.session.settings.tabs != tabs {
 					vtabs::toggle(app);
 				}
+				return;
+			},
+			Self::GroupTabs(by) => {
+				palette::close(app);
+				vtabs::group_by(app, by);
+				return;
+			},
+			Self::SortTabs(by) => {
+				palette::close(app);
+				vtabs::sort_by(app, by);
 				return;
 			},
 			Self::Sidebar => {
@@ -3033,6 +3101,7 @@ impl Command {
 			| Self::InsertSnippet
 			| Self::NavigateBack
 			| Self::NavigateForward
+			| Self::ToggleGitChanges
 			| Self::ToggleGitBlame
 			| Self::ToggleGitBlameGutter
 			| Self::ToggleMinimap

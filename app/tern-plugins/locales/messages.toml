@@ -268,6 +268,12 @@ vi = "schema phải là số nguyên"
 zh-Hans = "schema 必须是整数"
 zh-Hant = "schema 必須是整數"
 
+[manifest.invalid_minimum]
+en = "min_tern_version must be a string in MAJOR.MINOR.PATCH form"
+
+[manifest.newer_tern]
+en = "{id} requires Tern {minimum} or later; running Tern {current}"
+
 [manifest.invalid_id]
 en = "invalid id {id} (lowercase letters, digits and -, 1-32 long)"
 ar = "المعرّف {id} غير صالح (من 1 إلى 32 محرفًا من الأحرف اللاتينية الصغيرة والأرقام و-)"

@@ -762,8 +762,8 @@ impl Host {
 	/// Shows `path` selected in the file manager (Electron
 	/// `shell.showItemInFolder`).
 	///
-	/// macOS: `NSWorkspace activateFileViewerSelectingURLs:`; fails when the
-	/// path does not exist.
+	/// macOS: `open -R`; fails when the path does not exist. Waits for Finder:
+	/// a worker reveals through [`OpenTarget`](crate::OpenTarget) instead.
 	pub fn reveal_path(&mut self, path: &Path) -> Result<(), HostError> {
 		shell::reveal_path(path)
 	}

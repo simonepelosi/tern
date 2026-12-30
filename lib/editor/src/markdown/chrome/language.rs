@@ -1,7 +1,8 @@
 //! Code blocks' language chip: the language label in a code block's head
 //! is a chip; pressing it opens a menu of languages under it, and choosing
 //! one rewrites the block's info string (its first word; the rest of the
-//! info string stays).
+//! info string stays). The menu lists common languages and those of the
+//! user's own grammars ([`stencil_highlight::user_languages`]).
 //!
 //! A host that can give the menu more languages
 //! ([`EditorPolicy::adds_languages`]) gets an "Add a language…" last row,
@@ -30,9 +31,9 @@ use crate::{
 	},
 };
 
-/// The languages the menu offers (the info string written; empty: plain
-/// text).
-pub(in crate::markdown) const LANGS: &[&str] = &[
+/// The languages the menu always offers (the info string written; empty:
+/// plain text).
+const LANGS: &[&str] = &[
 	"",
 	"bash",
 	"c",
@@ -76,6 +77,16 @@ pub(in crate::markdown) struct Menu {
 	index: usize,
 	/// The position before the code block.
 	pos:   usize,
+}
+
+/// The languages the menu offers: [`LANGS`] and the user grammars', sorted
+/// (plain text first).
+fn offered() -> Vec<String> {
+	let mut langs: Vec<String> = LANGS.iter().map(|&lang| lang.to_owned()).collect();
+	langs.extend(stencil_highlight::user_languages());
+	langs.sort_unstable();
+	langs.dedup();
+	langs
 }
 
 /// A press in the document: on a code block's chip it opens the menu, or
@@ -149,7 +160,7 @@ pub(in crate::markdown) fn open(
 		return;
 	};
 	let current = node.attrs().language().unwrap_or("").to_owned();
-	let mut langs: Vec<String> = LANGS.iter().map(|&l| l.to_owned()).collect();
+	let mut langs = offered();
 	if !langs.iter().any(|l| l.eq_ignore_ascii_case(&current)) {
 		langs.insert(1, current.clone());
 	}

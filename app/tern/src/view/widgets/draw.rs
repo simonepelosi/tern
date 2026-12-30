@@ -33,6 +33,7 @@ use super::{super::place::GitPart, pane::Run, tree::El};
 use crate::{
 	gitinfo::Summary,
 	plugins::Segment,
+	session::hosts::HostId,
 	widgets::{Placed, Style},
 };
 
@@ -83,23 +84,25 @@ pub enum Act {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Meter {
 	/// Its icon.
-	pub icon:   Option<Glyph>,
+	pub icon:         Option<Glyph>,
 	/// How full (0–1), for a bar or a ring.
-	pub value:  Option<f32>,
+	pub value:        Option<f32>,
 	/// Its recent values (0–1, oldest first, at most [`SPAN`]), for a graph.
-	pub series: Vec<f32>,
+	pub series:       Vec<f32>,
 	/// Its text.
-	pub text:   String,
+	pub text:         String,
 	/// Its tooltip.
-	pub title:  String,
+	pub title:        String,
 	/// `data-tone` (`accent`, `muted`, `ok`, `warn`, `bad`/`error`).
-	pub tone:   Option<String>,
+	pub tone:         Option<String>,
 	/// `data-level`: `warn` or `bad` as the value fills (the gauge's color).
-	pub level:  Option<&'static str>,
+	pub level:        Option<&'static str>,
 	/// What a click on it does.
-	pub click:  Option<Act>,
+	pub click:        Option<Act>,
 	/// The plugin it comes from (`data-plugin`).
-	pub plugin: Option<String>,
+	pub plugin:       Option<String>,
+	/// The scoped sheet of the renderer that supplied this widget.
+	pub style_source: Option<(HostId, u64)>,
 }
 
 /// What a widget shows.
@@ -219,6 +222,19 @@ impl RetainedComponent for Face {
 }
 
 fn paint(doc: &mut Document, root: NodeId, previous: Option<&Face>, face: &Face) {
+	fn source(face: &Face) -> Option<(&str, (HostId, u64))> {
+		match face {
+			Face::Meter(m, _) => m.plugin.as_deref().zip(m.style_source),
+			_ => None,
+		}
+	}
+	let current = source(face);
+	if previous.and_then(source) != current {
+		let key = current.map(|(plugin, (host, revision))| {
+			crate::plugins::css::widget_source(host, plugin, revision)
+		});
+		doc.patch_attr(root, "data-widget-source", key.as_deref());
+	}
 	if matches!(face, Face::Blank(_) | Face::Git(_)) {
 		doc.set_state(root, FaceLocale(stencil_i18n::revision()));
 	}

@@ -10,10 +10,10 @@
 
 use stencil_math::{DSize, DVec2};
 
-use super::{Core, Editing, Measure};
+use super::{Core, Draft, Editing, Measure};
 use crate::{
 	geom::{self, DRect},
-	model::{Align, Change, Form, Id, Kind, Look, Meta, Op, Shape, TextStyle},
+	model::{Align, Bold, Change, Form, Id, Kind, Look, Meta, Op, Shape, Styled, TextStyle},
 	render::ARROW_LABEL_SIZE,
 };
 
@@ -21,18 +21,19 @@ use crate::{
 /// editable text (and missing ones).
 pub(super) fn open(core: &Core, id: Id, fresh: bool) -> Option<Editing> {
 	let shape = core.doc.shape(id)?;
-	let text = match &shape.kind {
-		Kind::Text(t) => t.text.clone(),
-		Kind::Geo(g) if !g.form.is_open() => g.label.text.clone(),
-		Kind::Polygon(p) => p.label.text.clone(),
-		Kind::Arrow(a) => a.label.clone(),
+	let (style, area, width, fit) = area(shape)?;
+	let written = match &shape.kind {
+		Kind::Text(t) => t.styled(),
+		Kind::Geo(g) if !g.form.is_open() => g.label.styled(),
+		Kind::Polygon(p) => p.label.styled(),
+		Kind::Arrow(a) => Styled::plain(&a.label, &style),
 		_ => return None,
 	};
-	let (style, area, width, fit) = area(shape)?;
 	let m = core.doc.transform(id);
 	Some(Editing {
 		id,
-		text,
+		text: written.text.to_owned(),
+		bold: Bold::of(written),
 		style,
 		look: core.doc.meta().look,
 		corners: area.corners().map(|c| m.transform_point2(c)),
@@ -86,18 +87,21 @@ pub(super) fn follow(core: &mut Core) {
 	let Some(editing) = core.editing.take() else {
 		return;
 	};
-	core.editing =
-		open(core, editing.id, editing.fresh).map(|next| Editing { text: editing.text, ..next });
+	core.editing = open(core, editing.id, editing.fresh).map(|next| Editing {
+		text: editing.text,
+		bold: editing.bold,
+		..next
+	});
 }
 
-/// Shows `text` in the edited shape as typed, in the edit's undo step: a
+/// Shows `draft` in the edited shape as typed, in the edit's undo step: a
 /// text box takes it and refits ([`retexted`]), a label changes in its box.
-pub fn retype(core: &mut Core, text: &str, measure: &mut dyn Measure) {
+pub fn retype(core: &mut Core, draft: Draft<'_>, measure: &mut dyn Measure) {
 	let Some(editing) = &core.editing else {
 		return;
 	};
 	if let Some(shape) = core.doc.shape(editing.id)
-		&& let Some(next) = retexted(shape, text, core.doc.meta().look, measure)
+		&& let Some(next) = retexted(shape, draft, core.doc.meta().look, measure)
 		&& next != *shape
 	{
 		core.commit(Change::from(Op::Put(next)));
@@ -105,9 +109,9 @@ pub fn retype(core: &mut Core, text: &str, measure: &mut dyn Measure) {
 	follow(core);
 }
 
-/// Ends the edit with `text` ([`retype`], then [`end`]).
-pub fn commit(core: &mut Core, text: &str, measure: &mut dyn Measure) {
-	retype(core, text, measure);
+/// Ends the edit with `draft` ([`retype`], then [`end`]).
+pub fn commit(core: &mut Core, draft: Draft<'_>, measure: &mut dyn Measure) {
+	retype(core, draft, measure);
 	end(core);
 }
 
@@ -134,23 +138,35 @@ pub fn end(core: &mut Core) -> bool {
 	false
 }
 
-/// `shape` showing `text`: a text box takes it and refits ([`fit`]), a
+/// `shape` showing `draft`: a text box takes it and refits ([`fit`]), a
 /// labelled shape grows or shrinks back to fit it ([`fit`]), an arrow's
-/// label is trimmed;
+/// label is trimmed and always bold;
 /// `None` for kinds without text (and the open forms).
-pub fn retexted(shape: &Shape, text: &str, look: Look, measure: &mut dyn Measure) -> Option<Shape> {
+pub fn retexted(
+	shape: &Shape,
+	draft: Draft<'_>,
+	look: Look,
+	measure: &mut dyn Measure,
+) -> Option<Shape> {
 	let mut next = shape.clone();
-	match &mut next.kind {
-		Kind::Text(t) => text.clone_into(&mut t.text),
+	let (text, style, spans) = match &mut next.kind {
+		Kind::Text(t) => (&mut t.text, &mut t.style, &mut t.bold),
 		Kind::Geo(g) if g.form.is_open() => return None,
-		Kind::Geo(g) => text.clone_into(&mut g.label.text),
-		Kind::Polygon(p) => text.clone_into(&mut p.label.text),
+		Kind::Geo(g) => (&mut g.label.text, &mut g.label.style, &mut g.label.bold),
+		Kind::Polygon(p) => (&mut p.label.text, &mut p.label.style, &mut p.label.bold),
 		Kind::Arrow(a) => {
-			text.trim().clone_into(&mut a.label);
+			draft.text.trim().clone_into(&mut a.label);
 			return Some(next);
 		},
 		Kind::Line(_) | Kind::Curve(_) | Kind::Ink(_) | Kind::Image(_) | Kind::Group => return None,
-	}
+	};
+	let bold = draft.bold.cloned().unwrap_or_else(|| {
+		let mut bold = Bold::of(Styled { text, bold: spans.ranges(), style });
+		bold.follow(text, draft.text);
+		bold
+	});
+	draft.text.clone_into(text);
+	(style.bold, *spans) = bold.settled(text);
 	fit(&mut next, look, measure);
 	Some(next)
 }
@@ -167,16 +183,15 @@ pub fn fit(shape: &mut Shape, look: Look, measure: &mut dyn Measure) {
 		Kind::Polygon(p) => Some(&p.label),
 		_ => None,
 	};
-	if let Some(label) = label {
-		let (text, style) = (label.text.clone(), label.style);
-		geom::fit_label(shape, &mut |w| measure.measure(&text, &style, look, Some(w)).y);
+	if let Some(label) = label.cloned() {
+		geom::fit_label(shape, &mut |w| measure.measure(label.styled(), look, Some(w)).y);
 		return;
 	}
 	let Kind::Text(t) = &mut shape.kind else {
 		return;
 	};
 	if t.autosize {
-		let size = measure.measure(&t.text, &t.style, look, None);
+		let size = measure.measure(t.styled(), look, None);
 		let (w, h) = (size.x.max(1.0), size.y.max(1.0));
 		let dx = match t.style.align {
 			Align::Start => 0.0,
@@ -189,7 +204,7 @@ pub fn fit(shape: &mut Shape, look: Look, measure: &mut dyn Measure) {
 		t.w = w;
 		t.h = h;
 	} else {
-		let size = measure.measure(&t.text, &t.style, look, Some(t.w));
+		let size = measure.measure(t.styled(), look, Some(t.w));
 		t.h = size.y.max(1.0);
 	}
 }
@@ -228,7 +243,8 @@ mod tests {
 	use crate::{
 		editor::{Button, Command, Editor, Pointer},
 		model::{
-			Arrow, Bind, Form, Geo, Heads, Label, Route, Snapshot, Stroke, Terminal, Text, ZIndex,
+			Arrow, Bind, BoldSpans, Form, Geo, Heads, Label, Route, Snapshot, Stroke, Terminal, Text,
+			ZIndex,
 		},
 	};
 
@@ -237,7 +253,8 @@ mod tests {
 	struct Mono;
 
 	impl Measure for Mono {
-		fn measure(&mut self, text: &str, style: &TextStyle, _: Look, width: Option<f64>) -> DVec2 {
+		fn measure(&mut self, text: Styled<'_>, _: Look, width: Option<f64>) -> DVec2 {
+			let Styled { text, style, .. } = text;
 			let em = f64::from(style.size);
 			let lines: Vec<f64> = text
 				.split('\n')
@@ -255,7 +272,14 @@ mod tests {
 	fn text_box(text: &str, x: f64, align: Align) -> Shape {
 		let style = TextStyle { align, ..TextStyle::default() };
 		let w = text.chars().count() as f64 * 18.0 * 0.6;
-		let kind = Kind::Text(Text { text: text.into(), w, h: 21.6, style, autosize: true });
+		let kind = Kind::Text(Text {
+			text: text.into(),
+			w,
+			h: 21.6,
+			style,
+			autosize: true,
+			bold: BoldSpans::NONE,
+		});
 		let mut s = Shape::new(Id(1), ZIndex::first(), kind);
 		s.x = x;
 		s
@@ -304,7 +328,7 @@ mod tests {
 			h:          40.0,
 			stroke:     Stroke::default(),
 			fill:       None,
-			label:      Label { text: String::new(), style },
+			label:      Label::new(String::new(), style),
 			fill_style: Default::default(),
 			grown:      DVec2::ZERO,
 		};

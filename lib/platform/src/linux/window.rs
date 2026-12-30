@@ -1360,7 +1360,7 @@ impl Win {
 
 	/// The cursor to show: none while typing hides it, a resize arrow over
 	/// a resize handle, else the app's.
-	fn shown_cursor(&self) -> Cursor {
+	pub fn shown_cursor(&self) -> Cursor {
 		if self.typing_hidden.get() || self.pointer_locked.get() {
 			return Cursor::None;
 		}

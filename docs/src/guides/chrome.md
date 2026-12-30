@@ -424,6 +424,33 @@ the manifest `styles` of the Ready plugins of the daemon that served it, as
 `plugin:0:<id>:styles`, and re-installs them when that daemon's plugins
 reload.
 
+### Widget styles
+
+Use `widget_styles = ["widget.css"]` in `plugin.toml` for rules that belong
+to a widget's renderer rather than the whole window. Each copy of a plugin
+styles only the widgets it currently renders. A same-ID widget can switch
+between attached hosts without picking up declarations from the other
+copy; a window-half widget keeps its own styles when the focus moves.
+Remote-only widgets get their styles too.
+
+Tern scopes these files to the widget element (`:scope`) and everything
+inside it. Use `:scope` for the widget itself or its pseudo-elements, and
+its normal selectors for descendants:
+
+```css
+:scope[data-style="text"] .wg-v {
+  color: var(--accent);
+}
+```
+
+The files are applied in manifest order and share the 256 KiB manifest
+stylesheet budget. They cannot declare global `@font-face`, `@keyframes`
+or `@layer` rules. Keep intentional window-wide rules in `styles` or
+`tern.css`. To isolate existing widget rules, move them out of `styles`
+in every installed copy; leaving a rule there still applies it globally.
+Hosts loading this manifest need a Tern version that recognizes
+`widget_styles`; older viewers ignore these sheets.
+
 ### The cascade
 
 Plugin sheets sit after Tern's own sheets, so a rule of equal specificity

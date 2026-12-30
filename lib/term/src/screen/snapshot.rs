@@ -1189,6 +1189,7 @@ mod tests {
 
 	/// Neither a large frame that reaches an outline nor one put off as the
 	/// screen became it is prepared for it.
+	#[cfg(native)]
 	#[test]
 	fn an_outline_puts_no_frame_off_for_a_worker() {
 		let config = Config { surfaces: true, ..Config::default() };
@@ -1201,13 +1202,13 @@ mod tests {
 			 k\":\"text\",\"p\":{{\"text\":\"{text}\"}}}}]]}}\x1b\\"
 		);
 		s.feed_yielding(frame.as_bytes());
-		assert!(s.has_deferred_frame());
+		assert!(s.has_deferred_surface());
 		let before = s.surface_generation();
 		s.outline();
-		assert!(!s.has_deferred_frame());
+		assert!(!s.has_deferred_surface());
 		assert_ne!(s.surface_generation(), before, "one on a worker is of the screen it was");
 		s.feed_yielding(frame.as_bytes());
-		assert!(!s.has_deferred_frame());
+		assert!(!s.has_deferred_surface());
 	}
 
 	#[test]

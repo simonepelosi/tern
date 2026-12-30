@@ -591,6 +591,13 @@ pub fn open_find(app: &mut Tern, id: u64) -> bool {
 		.unwrap_or(false)
 }
 
+/// Block `id`'s code view's find bar while it is open.
+pub fn find_bar(app: &Tern, id: u64) -> Option<stencil_ui::NodeId> {
+	let editor = &super::view(app, id)?.editor;
+	let view = editor.view.filter(|_| editor.shows)?;
+	view.view(&app.ui)?.find_bar(&app.ui)
+}
+
 /// Searches block `id`'s shown file for `query` (scenarios).
 pub fn search(app: &mut Tern, id: u64, query: &str) -> bool {
 	let Some((ui, editor)) = split(app, id) else {
