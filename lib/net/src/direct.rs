@@ -87,8 +87,9 @@ const LAZY_EVERY: Duration = Duration::from_secs(60);
 /// 4 s the shortest, so the standby is never abandoned as idle).
 const STANDBY_KEEP_ALIVE: Duration = Duration::from_secs(3);
 /// How long a direct path this module added may go unheard before noq
-/// abandons it (a backstop: the stall window closes a silent one first).
-const DIRECT_IDLE: Duration = Duration::from_secs(15);
+/// abandons it (a backstop: the stall window closes a silent one first, and
+/// must exceed a mobile peer's [`POWER_SAVE_KEEP_ALIVE`] stall budget).
+const DIRECT_IDLE: Duration = Duration::from_secs(20);
 /// How long an acceptor waits for a datagram before it looks again (it
 /// holds the connection while it waits, so this also bounds how long a
 /// connection everyone else dropped stays open).
@@ -107,6 +108,20 @@ const CANDIDATES: u8 = 1;
 /// How many paths a connection may hold (noq's multipath limit; the
 /// transport says so).
 pub(crate) const MAX_PATHS: u32 = 8;
+
+/// How long a direct path may go unheard before [`Book::step`] closes it as
+/// silent. The dialer knows its own configured keep-alive cadence; the
+/// acceptor sends no keep-alives of its own and cannot tell whether a remote
+/// dialer has relaxed to [`crate::tls::POWER_SAVE_KEEP_ALIVE`] (5 s), so it
+/// sizes its stall budget for at least that cadence while the dialer still
+/// fails over within 3× its active keep-alive.
+fn direct_stall_after(side: Side, keep_alive: Duration, rtt: Option<Duration>) -> Duration {
+	let peer_keep = match side {
+		Side::Dialer => keep_alive,
+		Side::Acceptor => keep_alive.max(crate::tls::POWER_SAVE_KEEP_ALIVE),
+	};
+	live::stall_after(rtt).max(peer_keep.saturating_mul(3))
+}
 
 /// The addresses an end advertises as its direct candidates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1027,8 +1042,7 @@ impl Book {
 			if rtt.is_some() {
 				track.samples = track.samples.saturating_add(1);
 			}
-			let keep = *self.state.keep_alive.borrow();
-			let stall = live::stall_after(rtt).max(keep.saturating_mul(3));
+			let stall = direct_stall_after(self.side, *self.state.keep_alive.borrow(), rtt);
 			let silent = !track.relayed && now.duration_since(track.heard) >= stall;
 			// A silent direct path is closed, unless it is the last one: its
 			// packets in flight are sent again on the paths left.
@@ -1517,6 +1531,22 @@ mod tests {
 			.keep_alive
 			.send_replace(crate::tls::POWER_SAVE_KEEP_ALIVE);
 		assert_eq!(book.wake(now), Some(now + crate::tls::POWER_SAVE_KEEP_ALIVE / 2));
+	}
+
+	/// The dialer's stall budget tracks its active keep-alive cadence while
+	/// the acceptor always allows for a mobile peer relaxed to
+	/// [`crate::tls::POWER_SAVE_KEEP_ALIVE`].
+	#[test]
+	fn acceptor_stall_budget_accommodates_power_save_keep_alive() {
+		assert_eq!(direct_stall_after(Side::Dialer, crate::tls::KEEP_ALIVE, None), live::STALL);
+		assert_eq!(
+			direct_stall_after(Side::Dialer, crate::tls::POWER_SAVE_KEEP_ALIVE, None),
+			crate::tls::POWER_SAVE_KEEP_ALIVE * 3
+		);
+		assert_eq!(
+			direct_stall_after(Side::Acceptor, crate::tls::KEEP_ALIVE, None),
+			crate::tls::POWER_SAVE_KEEP_ALIVE * 3
+		);
 	}
 }
 

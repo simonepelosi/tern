@@ -2861,13 +2861,18 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		let next = (more && visible) || self.scrolls.pending() || (ticking && paced.is_none());
 		// Only paced work (or nothing) pending and no input for a while: the
 		// display may refresh at the motion rate (ProMotion on macOS/iOS,
-		// LTPO/VRR surface vote on Android).
+		// LTPO/VRR surface vote on Android). When the first static frame lands
+		// before `INPUT_HOLD_MS` has elapsed, schedule a one-shot wake at the
+		// quiet deadline so a static screen steps down without another event.
 		#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 		{
-			let quiet = self.now - self.input_at >= INPUT_HOLD_MS;
 			let policy = self.doc.ui().frame_policy();
-			let hz = policy.hz(AnimClass::Motion).filter(|_| quiet && !next);
+			let (hz, wake_in) =
+				display_cap_plan(self.now, self.input_at, next, visible, policy.hz(AnimClass::Motion));
 			self.cap_display(host, hz);
+			if let Some(wait_s) = wake_in {
+				host.request_frame_after(wait_s);
+			}
 		}
 		if let Some(generation) = waiting {
 			self.held = Some(Held {
@@ -2991,6 +2996,37 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 	}
 }
 
+/// Decides the display refresh cap and optional one-shot wake delay (in
+/// seconds) at app time `now` (ms) after input at `input_at` (ms).
+///
+/// While `now - input_at < INPUT_HOLD_MS`, returns `(None, Some(remaining_s))`
+/// when a visible frame finishes with no further work (`!next`) and a target
+/// `motion_hz` exists, so the display steps down as soon as the hold elapses
+/// even without another event.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", test))]
+fn display_cap_plan(
+	now: f64,
+	input_at: f64,
+	next: bool,
+	visible: bool,
+	motion_hz: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+	let Some(target_hz) = motion_hz else {
+		return (None, None);
+	};
+	if next {
+		return (None, None);
+	}
+	let elapsed = now - input_at;
+	if elapsed >= INPUT_HOLD_MS {
+		(Some(target_hz), None)
+	} else if visible {
+		(None, Some(((INPUT_HOLD_MS - elapsed) / 1000.0).max(0.0)))
+	} else {
+		(None, None)
+	}
+}
+
 #[cfg(test)]
 mod pacing_tests {
 	use super::*;
@@ -3015,5 +3051,27 @@ mod pacing_tests {
 		assert!(!same_refresh(FrameTime { now: target, target }, target));
 		// A new target can arrive early, e.g. after changing displays.
 		assert!(!same_refresh(FrameTime { now: 19.999, target: 20.006 }, target));
+	}
+
+	#[test]
+	fn display_cap_schedules_one_shot_wake_at_quiet_deadline_on_static_frame() {
+		// Static visible frame before INPUT_HOLD_MS: keep full refresh now and
+		// arm a one-shot wake for the remaining hold duration.
+		let (hz, wake) = display_cap_plan(300.0, 100.0, false, true, Some(30.0));
+		assert_eq!(hz, None);
+		assert_eq!(wake, Some((INPUT_HOLD_MS - 200.0) / 1000.0));
+
+		// Once INPUT_HOLD_MS elapses on a static frame, step down immediately
+		// with no further wake scheduled.
+		let (hz, wake) = display_cap_plan(100.0 + INPUT_HOLD_MS, 100.0, false, true, Some(30.0));
+		assert_eq!(hz, Some(30.0));
+		assert_eq!(wake, None);
+
+		// When another frame is already requested (`next == true`), when
+		// hidden (`visible == false`), or when the policy imposes no cap, no
+		// extra quiet timer is scheduled.
+		assert_eq!(display_cap_plan(300.0, 100.0, true, true, Some(30.0)), (None, None));
+		assert_eq!(display_cap_plan(300.0, 100.0, false, false, Some(30.0)), (None, None));
+		assert_eq!(display_cap_plan(300.0, 100.0, false, true, None), (None, None));
 	}
 }

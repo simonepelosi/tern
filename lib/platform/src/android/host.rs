@@ -148,15 +148,17 @@ impl Host {
 	/// every refresh. Synchronous resize frames and frames for a returned
 	/// drawable are exempt.
 	pub fn set_frame_limit(&mut self, hz: Option<f64>) {
-		if self.state.frame_gate.set_limit(hz)
-			&& let Some(window) = self.state.window.borrow().as_ref()
-		{
-			self
-				.state
-				.frames
-				.configure(&self.state.activity, window, self.state.frame_gate.limit());
-			if let Some(rate) = self.effective_rate() {
-				self.state.frames.set_surface_rate(window, rate as f32);
+		if self.state.frame_gate.set_limit(hz) {
+			let window = self.state.window.borrow();
+			if let Some(window) = window.as_ref() {
+				self.state.frames.configure(
+					&self.state.activity,
+					window,
+					self.state.frame_gate.limit(),
+				);
+				if let Some(rate) = self.effective_rate() {
+					self.state.frames.set_surface_rate(window, rate as f32);
+				}
 			}
 		}
 	}
@@ -164,27 +166,19 @@ impl Host {
 	/// Hints the display's seamless refresh rate while the app needs no more
 	/// (paced ambient animation or idle), letting an LTPO/120 Hz panel step
 	/// down to 30 or 60 Hz; `None` restores the user's frame limit (or the
-	/// display's full rate).
+	/// display's configured baseline rate).
 	pub fn set_frame_rate(&mut self, hz: Option<f64>) {
 		if self.state.frame_rate.replace(hz) == hz {
 			return;
 		}
-		let Some(window) = self.state.window.borrow().as_ref() else {
+		let window = self.state.window.borrow();
+		let Some(window) = window.as_ref() else {
 			return;
 		};
-		match self.effective_rate() {
-			Some(rate) => self.state.frames.set_surface_rate(window, rate as f32),
-			None => {
-				// Restore the display's full rate seamlessly (0.0 resets vote).
-				let period = self.state.frames.period();
-				let full = if period > 0 {
-					(1e9 / period as f64) as f32
-				} else {
-					0.0
-				};
-				self.state.frames.set_surface_rate(window, full);
-			},
-		}
+		let rate = self
+			.effective_rate()
+			.map_or_else(|| self.state.frames.base_hz(), |rate| rate as f32);
+		self.state.frames.set_surface_rate(window, rate);
 	}
 
 	fn effective_rate(&self) -> Option<f64> {

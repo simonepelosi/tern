@@ -30,7 +30,7 @@ versions (`src/changelog.rs`).
 
 #### iOS & Android
 
-- Reduced mobile battery usage: ProMotion and 120 Hz Android displays step down when idle, Android detects battery and Battery Saver mode to pace animations, idle or backgrounded remote connections relax keep-alives and pause reconnect loops, and background transitions suspend frames and skip redundant wake grace when push notifications are already active
+- Uses less battery while idle and in the background by stepping down 120 Hz displays, pacing animations on battery, and reducing wakeups
 
 ### Fixed
 

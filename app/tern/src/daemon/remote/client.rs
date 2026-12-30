@@ -555,11 +555,13 @@ pub fn connect_with(spec: &HostSpec, options: &Options) -> Result<(Client, Welco
 	let (pinned, seen, trusted) = (link.pinned.clone(), Arc::clone(&link.seen), link.trusted());
 	let (tx, rx) = mpsc::unbounded_channel();
 	let (retry, retries) = mpsc::unbounded_channel();
+	let (closed, mut closed_rx) = tokio::sync::watch::channel(false);
 	let mut shared = Shared::new(Remote {
 		tx,
 		queued: Arc::clone(&link.queued),
 		rtt: Arc::clone(&link.rtt),
 		retry,
+		closed,
 		tunnels: Arc::clone(&link.tunnels),
 	});
 	shared.every = options.every;
@@ -578,7 +580,7 @@ pub fn connect_with(spec: &HostSpec, options: &Options) -> Result<(Client, Welco
 					return;
 				},
 			};
-			runtime.block_on(link.run(weak, rx, retries, first_tx));
+			runtime.block_on(link.run(weak, rx, retries, &mut closed_rx, first_tx));
 		})
 		.map_err(ConnectError::unreachable)?;
 	match first_rx.recv() {
@@ -955,6 +957,9 @@ struct Remote {
 	/// The window's asks ([`Ask`]): beside the requests, which wait out a
 	/// stalled write or an outage.
 	retry:   mpsc::UnboundedSender<Ask>,
+	/// Signals [`Transport::close`] out-of-band so a parked background wait
+	/// can wake without draining the `tx` request FIFO.
+	closed:  tokio::sync::watch::Sender<bool>,
 	/// What the link shares with its page proxy.
 	tunnels: Arc<Tunnels>,
 }
@@ -995,6 +1000,7 @@ impl Transport for Remote {
 	}
 
 	fn close(&self) {
+		self.closed.send_replace(true);
 		let _ = self.tx.send(Outgoing::Close);
 	}
 
@@ -1539,6 +1545,7 @@ impl Link {
 		shared: Weak<Shared>,
 		mut requests: mpsc::UnboundedReceiver<Outgoing>,
 		mut retry: mpsc::UnboundedReceiver<Ask>,
+		closed: &mut tokio::sync::watch::Receiver<bool>,
 		first: Sender<Result<Welcome, ConnectError>>,
 	) {
 		self.tunnels.runs_on(tokio::runtime::Handle::current());
@@ -1592,7 +1599,15 @@ impl Link {
 				return;
 			}
 			match self
-				.reconnect(&mut dialer, &shared, &mut requests, &mut retry, lost, &mut backgrounded)
+				.reconnect(
+					&mut dialer,
+					&shared,
+					&mut requests,
+					&mut retry,
+					closed,
+					lost,
+					&mut backgrounded,
+				)
 				.await
 			{
 				Some(next) => session = next,
@@ -1869,7 +1884,7 @@ impl Link {
 							}
 							continue;
 						},
-						Ask::Foreground => {
+						Ask::Foreground | Ask::Check => {
 							*backgrounded = false;
 							last_activity = Instant::now();
 							if keep_alive != tls::KEEP_ALIVE {
@@ -1877,7 +1892,11 @@ impl Link {
 								session.conn.set_keep_alive_interval(Some(keep_alive));
 							}
 						},
-						Ask::Retry | Ask::Check => {},
+						Ask::Retry => {
+							if *backgrounded {
+								continue;
+							}
+						},
 					}
 					if watch.is_stalled() {
 						tracing::info!(?ask, "remote link reconnecting as asked");
@@ -1974,12 +1993,17 @@ impl Link {
 	/// measured ([`tls::client_transport`]), so a lost handshake packet is
 	/// sent again within a few round trips rather than after a second.
 	#[tracing::instrument(level = "debug", skip_all, name = "remote_reconnect")]
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "link loop state passed explicitly for testability"
+	)]
 	async fn reconnect(
 		&self,
 		dialer: &mut Dialer,
 		shared: &Weak<Shared>,
 		requests: &mut mpsc::UnboundedReceiver<Outgoing>,
 		retry: &mut mpsc::UnboundedReceiver<Ask>,
+		closed: &mut tokio::sync::watch::Receiver<bool>,
 		mut error: String,
 		backgrounded: &mut bool,
 	) -> Option<Session> {
@@ -1994,17 +2018,18 @@ impl Link {
 			while let Ok(ask) = retry.try_recv() {
 				match ask {
 					Ask::Background => *backgrounded = true,
-					Ask::Foreground => {
+					Ask::Foreground | Ask::Check => {
 						*backgrounded = false;
 						retries.restart();
 					},
-					Ask::Retry | Ask::Check => retries.restart(),
+					Ask::Retry => retries.restart(),
 				}
 			}
 			// Do not burn mobile battery redialing dead hosts while the app
-			// is backgrounded: sleep until foreground/retry or client drop.
+			// is backgrounded: sleep until foreground/check or client close,
+			// preserving the request FIFO untouched.
 			if *backgrounded {
-				if wait_while_backgrounded(requests, retry, backgrounded).await {
+				if wait_while_backgrounded(closed, retry, backgrounded).await {
 					return None;
 				}
 				retries.restart();
@@ -2022,7 +2047,7 @@ impl Link {
 				retries.restart();
 				continue;
 			}
-			if requests.is_closed() || shared.strong_count() == 0 {
+			if *closed.borrow() || requests.is_closed() || shared.strong_count() == 0 {
 				return None;
 			}
 			if !self.drain_overflow(requests) {
@@ -2711,6 +2736,7 @@ async fn came_back(
 				return;
 			},
 			Ask::Check => {
+				*backgrounded = false;
 				retries.restart();
 				return;
 			},
@@ -2733,8 +2759,8 @@ async fn wait_out(
 		Some(ask) = retry.recv() => {
 			match ask {
 				Ask::Background => *backgrounded = true,
-				Ask::Foreground => *backgrounded = false,
-				Ask::Retry | Ask::Check => {},
+				Ask::Foreground | Ask::Check => *backgrounded = false,
+				Ask::Retry => {},
 			}
 			true
 		},
@@ -2742,25 +2768,35 @@ async fn wait_out(
 }
 
 /// Waits without polling while the mobile app is backgrounded; returns `true`
-/// if the client closed in the meantime, `false` once resumed or retried.
+/// if the client closed in the meantime, `false` once the app returns to the
+/// foreground ([`Ask::Foreground`] / [`Ask::Check`]).
+///
+/// Leaves the outgoing request channel untouched so queued [`Outgoing::Frame`]s
+/// stay in FIFO order with their [`BoundedQueue`] byte accounting intact, and
+/// ignores internal [`Ask::Retry`] signals (such as send-budget overflow from
+/// [`Remote::enqueue`]) so background mode is never cleared prematurely.
 async fn wait_while_backgrounded(
-	requests: &mut mpsc::UnboundedReceiver<Outgoing>,
+	closed: &mut tokio::sync::watch::Receiver<bool>,
 	retry: &mut mpsc::UnboundedReceiver<Ask>,
 	backgrounded: &mut bool,
 ) -> bool {
+	if *closed.borrow_and_update() {
+		return true;
+	}
 	loop {
 		tokio::select! {
 			ask = retry.recv() => match ask {
-				Some(Ask::Background) => *backgrounded = true,
-				Some(Ask::Foreground | Ask::Check | Ask::Retry) => {
+				Some(Ask::Background | Ask::Retry) => {},
+				Some(Ask::Foreground | Ask::Check) => {
 					*backgrounded = false;
 					return false;
 				},
 				None => return true,
 			},
-			outgoing = requests.recv() => match outgoing {
-				Some(Outgoing::Close) | None => return true,
-				Some(_) => {},
+			changed = closed.changed() => {
+				if changed.is_err() || *closed.borrow_and_update() {
+					return true;
+				}
 			},
 		}
 	}
@@ -3049,11 +3085,13 @@ mod tests {
 		let (tx, mut rx) = mpsc::unbounded_channel();
 		let rtt = Arc::new(AtomicU64::new(0));
 		let (retry, _) = mpsc::unbounded_channel();
+		let (closed, _closed_rx) = tokio::sync::watch::channel(false);
 		let shared = Arc::new(Shared::new(Remote {
 			tx,
 			queued: Arc::new(BoundedQueue::new(SEND_BUDGET)),
 			rtt,
 			retry,
+			closed,
 			tunnels: Arc::default(),
 		}));
 		shared.welcomed(0, wire::GIT_LEVEL, None);
@@ -3164,12 +3202,14 @@ mod tests {
 	fn remote_overflow_does_not_block_and_requests_retry() {
 		let (tx, _rx) = mpsc::unbounded_channel();
 		let (retry, mut asked) = mpsc::unbounded_channel();
+		let (closed, _closed_rx) = tokio::sync::watch::channel(false);
 		let queued = Arc::new(BoundedQueue::new(1024));
 		let remote = Remote {
 			tx,
 			queued: Arc::clone(&queued),
 			rtt: Arc::new(AtomicU64::new(0)),
 			retry,
+			closed,
 			tunnels: Arc::default(),
 		};
 		let req = |len| Request::Input { pane: 1, bytes: Bytes::from(vec![b'a'; len]) };
@@ -3274,12 +3314,14 @@ mod tests {
 	fn a_retry_ends_the_wait_before_the_next_attempt() {
 		let (tx, _) = mpsc::unbounded_channel();
 		let (retry, mut asked) = mpsc::unbounded_channel();
+		let (closed, _closed_rx) = tokio::sync::watch::channel(false);
 		let rtt = Arc::new(AtomicU64::new(0));
 		let shared = Arc::new(Shared::new(Remote {
 			tx,
 			queued: Arc::new(BoundedQueue::new(SEND_BUDGET)),
 			rtt,
 			retry,
+			closed,
 			tunnels: Arc::default(),
 		}));
 		let client = Client::from_shared(shared);
@@ -3307,12 +3349,14 @@ mod tests {
 	fn the_app_back_in_front_ends_the_wait_before_the_next_attempt() {
 		let (tx, _) = mpsc::unbounded_channel();
 		let (retry, mut asked) = mpsc::unbounded_channel();
+		let (closed, _closed_rx) = tokio::sync::watch::channel(false);
 		let rtt = Arc::new(AtomicU64::new(0));
 		let shared = Arc::new(Shared::new(Remote {
 			tx,
 			queued: Arc::new(BoundedQueue::new(SEND_BUDGET)),
 			rtt,
 			retry,
+			closed,
 			tunnels: Arc::default(),
 		}));
 		let client = Client::from_shared(shared);
@@ -3367,19 +3411,25 @@ mod tests {
 	}
 
 	/// Entering the background pauses reconnect retries without waking the
-	/// radio until foreground returns (or the client closes).
+	/// radio until foreground returns (or the client closes), ignoring
+	/// internal [`Ask::Retry`] signals while keeping queued requests in FIFO
+	/// order with their [`BoundedQueue`] accounting intact.
 	#[test]
 	fn backgrounding_pauses_reconnect_wait_until_foreground_or_close() {
 		let (tx, mut requests) = mpsc::unbounded_channel();
 		let (retry, mut asked) = mpsc::unbounded_channel();
+		let (closed_tx, mut closed_rx) = tokio::sync::watch::channel(false);
+		let queued = Arc::new(BoundedQueue::new(SEND_BUDGET));
 		let rtt = Arc::new(AtomicU64::new(0));
 		let shared = Arc::new(Shared::new(Remote {
 			tx,
-			queued: Arc::new(BoundedQueue::new(SEND_BUDGET)),
+			queued: Arc::clone(&queued),
 			rtt,
 			retry,
+			closed: closed_tx,
 			tunnels: Arc::default(),
 		}));
+		let weak = Arc::downgrade(&shared);
 		let client = Client::from_shared(shared);
 		let runtime = tokio::runtime::Builder::new_current_thread()
 			.enable_time()
@@ -3387,28 +3437,58 @@ mod tests {
 			.expect("runtime");
 		runtime.block_on(async {
 			let mut backgrounded = false;
+			// Enqueue a request just before entering background.
+			client.input(1, b"before");
 			client.set_background(true);
 			assert!(wait_out(Duration::from_secs(3600), &mut asked, &mut backgrounded).await);
 			assert!(backgrounded);
 
-			// Backgrounded wait stays asleep until Foreground arrives.
-			let parked = wait_while_backgrounded(&mut requests, &mut asked, &mut backgrounded);
+			// Enqueue another request and send Ask::Retry while parked:
+			// neither must wake the background wait or clear `backgrounded`.
+			client.input(1, b"during");
+			client.reconnect();
+			let parked = wait_while_backgrounded(&mut closed_rx, &mut asked, &mut backgrounded);
 			assert!(
 				tokio::time::timeout(Duration::from_millis(30), parked)
 					.await
 					.is_err(),
-				"must stay parked while backgrounded"
+				"Ask::Retry and queued frames must not wake parked background wait"
 			);
+			assert!(backgrounded, "Ask::Retry must not clear backgrounded phase");
+			let charged = queued.waiting().expect("queue still open");
+			assert!(charged > 0, "queued frames remain accounted in BoundedQueue");
 
+			// Returning to foreground resumes reconnects and preserves every
+			// queued frame in FIFO order so pump delivers them and clears the
+			// BoundedQueue byte count.
 			client.set_background(false);
-			let closed = wait_while_backgrounded(&mut requests, &mut asked, &mut backgrounded).await;
+			let closed = wait_while_backgrounded(&mut closed_rx, &mut asked, &mut backgrounded).await;
 			assert!(!closed, "foreground resumes reconnects");
 			assert!(!backgrounded);
 
-			// Closing the client wakes and terminates the background wait.
+			let mut delivered = Vec::new();
+			while let Ok(outgoing) = requests.try_recv() {
+				queued.took(outgoing.len());
+				if let Some(frame) = outgoing.current(&weak) {
+					delivered.push(frame);
+				}
+			}
+			assert_eq!(
+				delivered,
+				vec![
+					Request::Input { pane: 1, bytes: Bytes::from_static(b"before") }.encode(),
+					Request::Input { pane: 1, bytes: Bytes::from_static(b"during") }.encode(),
+				],
+				"queued frames before and during background stay intact in FIFO order"
+			);
+			assert_eq!(queued.waiting(), Some(0), "BoundedQueue byte budget fully released");
+
+			// Closing the client wakes and terminates the background wait via
+			// the out-of-band close signal even with unread frames queued.
 			backgrounded = true;
+			client.input(1, b"trailing");
 			client.detach();
-			let closed = wait_while_backgrounded(&mut requests, &mut asked, &mut backgrounded).await;
+			let closed = wait_while_backgrounded(&mut closed_rx, &mut asked, &mut backgrounded).await;
 			assert!(closed, "detach ends backgrounded wait");
 		});
 	}

@@ -2961,7 +2961,9 @@ impl StencilView {
 		self.ivars().resizing.set(on);
 	}
 
-	/// Size, scale or overscan changed: `resized` then a synchronous `frame`.
+	/// Size, scale or overscan changed: `resized` then a synchronous `frame`
+	/// (deferred while backgrounded so UIKit layout passes keep the display
+	/// link paused).
 	fn notify_resize(&self) {
 		let iv = self.ivars();
 		if !iv.attached.get() {
@@ -2972,17 +2974,24 @@ impl StencilView {
 		if previous == Some((size, scale, overscan)) || size.w <= 0.0 || size.h <= 0.0 {
 			return;
 		}
-		let requested = iv.frame_requested.replace(false);
+		let backgrounded = iv.backgrounded.get();
+		let requested = iv.frame_requested.replace(backgrounded);
 		let now = CACurrentMediaTime();
 		// Reported before the app runs: a size its callback sets
 		// ([`Self::place_frame`]) is reported after it against this one, and
 		// stays the last reported.
 		iv.reported.set(Some((size, scale, overscan)));
-		self.set_resizing(true);
+		if !backgrounded {
+			self.set_resizing(true);
+		}
 		let ran = self.with_client(|app, host| {
 			app.resized(host, size.as_size(), scale);
-			iv.frame_gate.ran(now);
-			app.frame(host, FrameTime { now, target: now });
+			if !iv.backgrounded.get() {
+				iv.frame_gate.ran(now);
+				app.frame(host, FrameTime { now, target: now });
+			} else {
+				iv.frame_requested.set(true);
+			}
 		});
 		self.set_resizing(false);
 		if ran.is_none() {
@@ -2999,7 +3008,7 @@ impl StencilView {
 			Some(_) => {},
 		}
 		if let Some(link) = iv.link.borrow().as_ref() {
-			link.setPaused(!iv.frame_requested.get());
+			link.setPaused(iv.backgrounded.get() || !iv.frame_requested.get());
 		}
 	}
 

@@ -102,6 +102,7 @@ use android_activity::{
 	ndk::native_window::NativeWindow,
 };
 pub use host::{Host, Proxy};
+pub(crate) use ime::saving_power;
 pub(crate) use input::MULTI_CLICK;
 use jni::{JavaVM, jni_sig, jni_str, objects::JObject};
 use parking_lot::Mutex;
@@ -718,15 +719,18 @@ impl Looper {
 				let screen = *SCREEN_DP.lock();
 				self.state.read_config();
 				// Folding or another resolution may keep the surface.
-				if let Some(window) = self.state.window.borrow().as_ref() {
-					self.state.frames.configure(
-						&self.state.activity,
-						window,
-						self.state.frame_gate.limit(),
-					);
-					if let Some(hz) = self.state.frame_rate.get() {
-						let rate = self.state.frame_gate.limit().map_or(hz, |cap| cap.min(hz));
-						self.state.frames.set_surface_rate(window, rate as f32);
+				{
+					let window = self.state.window.borrow();
+					if let Some(window) = window.as_ref() {
+						self.state.frames.configure(
+							&self.state.activity,
+							window,
+							self.state.frame_gate.limit(),
+						);
+						if let Some(hz) = self.state.frame_rate.get() {
+							let rate = self.state.frame_gate.limit().map_or(hz, |cap| cap.min(hz));
+							self.state.frames.set_surface_rate(window, rate as f32);
+						}
 					}
 				}
 				if self.attached && self.state.dark.get() != dark {
@@ -825,11 +829,12 @@ impl Looper {
 				self.dispatch(Event::AppPhase(phase));
 			}
 		}
-		if let Some(hz) = self.state.frame_rate.get()
-			&& let Some(window) = self.state.window.borrow().as_ref()
-		{
-			let rate = self.state.frame_gate.limit().map_or(hz, |cap| cap.min(hz));
-			self.state.frames.set_surface_rate(window, rate as f32);
+		if let Some(hz) = self.state.frame_rate.get() {
+			let window = self.state.window.borrow();
+			if let Some(window) = window.as_ref() {
+				let rate = self.state.frame_gate.limit().map_or(hz, |cap| cap.min(hz));
+				self.state.frames.set_surface_rate(window, rate as f32);
+			}
 		}
 		self.measure(false);
 	}

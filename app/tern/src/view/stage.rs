@@ -1937,10 +1937,9 @@ fn sheddable(panes: impl IntoIterator<Item = Held>) -> Vec<u64> {
 		.collect()
 }
 
-/// Drops idle offscreen views and decoded images as a phone enters the
-/// background without triggering a full render or notification sweep.
-pub(super) fn release_background_caches(app: &mut Tern) {
-	let phone = super::phone::client(app);
+/// Selects sheddable offscreen panes, drops their views, and releases idle
+/// decoded images across remaining views; returns the dropped pane ids.
+fn drop_offscreen_and_idle_images(app: &mut Tern, phone: bool, reason: &str) -> Vec<u64> {
 	let held: Vec<Held> = app
 		.stage
 		.panes
@@ -1957,13 +1956,21 @@ pub(super) fn release_background_caches(app: &mut Tern) {
 		.collect();
 	let dropped = sheddable(held);
 	if !dropped.is_empty() {
-		tracing::debug!(panes = dropped.len(), "background: releasing offscreen views");
+		tracing::info!(panes = dropped.len(), "{reason}");
 		drop_views(app, &dropped);
 	}
 	let Tern { ui, stage, .. } = app;
 	for view in &stage.panes {
 		view.surfaces.release_idle_images(ui);
 	}
+	dropped
+}
+
+/// Drops idle offscreen views and decoded images as a phone enters the
+/// background without triggering a full render or notification sweep.
+pub(super) fn release_background_caches(app: &mut Tern) {
+	let phone = super::phone::client(app);
+	drop_offscreen_and_idle_images(app, phone, "background: releasing offscreen views");
 }
 
 /// The system is short of memory: every pane out of sight lets go of its
@@ -1972,29 +1979,10 @@ pub(super) fn release_background_caches(app: &mut Tern) {
 /// show. The window then lets go of what it no longer draws.
 pub(super) fn shed(app: &mut Tern) {
 	let phone = super::phone::client(app);
-	let held: Vec<Held> = app
-		.stage
-		.panes
-		.iter()
-		.map(|view| Held {
-			id:      view.id,
-			placed:  view.placed,
-			mounted: !view.surfaces.is_empty()
-				|| app.session.can_outline(view.id)
-				|| phone && view.scrolled_back(&app.ui),
-			asleep:  app.session.pane(view.id).is_some_and(|p| p.hibernated),
-			unsent:  view.holds_input(&app.ui),
-		})
-		.collect();
-	let dropped = sheddable(held);
-	tracing::info!(panes = dropped.len(), "memory short: dropping the views out of sight");
-	drop_views(app, &dropped);
+	let dropped =
+		drop_offscreen_and_idle_images(app, phone, "memory short: dropping the views out of sight");
 	if phone {
 		let_places_go(app, &dropped);
-	}
-	let Tern { ui, stage, .. } = app;
-	for view in &stage.panes {
-		view.surfaces.release_idle_images(ui);
 	}
 	app.render();
 }

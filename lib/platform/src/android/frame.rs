@@ -58,6 +58,9 @@ pub(super) struct Frames {
 	clock:         Rc<Clock>,
 	unregister:    Option<Refresh>,
 	set_rate:      Option<SetRate>,
+	/// Preferred uncapped surface vote set by [`Self::configure`] (`0.0` until
+	/// configured, which resets the vote to the system default).
+	base_hz:       Cell<f32>,
 }
 
 impl Frames {
@@ -123,6 +126,7 @@ impl Frames {
 			clock,
 			unregister,
 			set_rate: symbol!(c"ANativeWindow_setFrameRate", SetRate),
+			base_hz: Cell::new(0.0),
 		}
 	}
 
@@ -139,6 +143,12 @@ impl Frames {
 		}
 	}
 
+	/// The uncapped baseline rate stored by [`Self::configure`] (`0.0` if no
+	/// mode has been configured yet).
+	pub fn base_hz(&self) -> f32 {
+		self.base_hz.get()
+	}
+
 	/// Votes for the highest refresh at the surface's resolution, lowered to
 	/// the user cap. The OS still chooses the rate (including battery and
 	/// thermal limits). Called again when the display's configuration changes:
@@ -147,6 +157,7 @@ impl Frames {
 		match display_modes(app) {
 			Ok(modes) => {
 				if let Some((hz, mode)) = refresh::pick(&modes, limit) {
+					self.base_hz.set(hz);
 					// Some Android window managers cap NativeActivity at 60 Hz
 					// without a window preference, even with a faster surface vote.
 					super::ime::on_ui_thread(

@@ -5,9 +5,9 @@
 //! and `NSProcessInfo` for Low Power Mode; iOS asks `NSProcessInfo` and,
 //! on the main thread, `UIDevice` whether it is unplugged; Windows
 //! `GetSystemPowerStatus`; Linux reads `/sys/class/power_supply`; Android
-//! asks `PowerManager.isPowerSaveMode()` and `BatteryManager`
-//! (`EXTRA_PLUGGED` via `StencilActivity.isSavingPower`) on the background
-//! refresh worker. The web reports never saving.
+//! observes `ACTION_BATTERY_CHANGED` and `ACTION_POWER_SAVE_MODE_CHANGED`
+//! in `StencilActivity` and pushes changes over JNI into an atomic flag, so
+//! reads take zero IPC or JNI calls. The web reports never saving.
 //!
 //! The window runtime asks on every frame of an animating window (to pace
 //! endless repaint-only animations), so the answer is kept process-wide for
@@ -16,17 +16,17 @@
 //! on macOS talks to `powerd` over Mach IPC and can block for seconds after
 //! wake or while `powerd` is busy, so the UI thread never waits for it.
 
-#[cfg(any(native, test))]
+#[cfg(any(all(native, not(target_os = "android")), test))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(native)]
+#[cfg(all(native, not(target_os = "android")))]
 use std::{sync::LazyLock, time::Instant};
 
 /// How long (ms) an answer stands before the system is asked again.
-#[cfg(any(native, test))]
+#[cfg(any(all(native, not(target_os = "android")), test))]
 const TTL: u64 = 2_000;
 
 /// Cached power-saving state with non-blocking refresh state transitions.
-#[cfg(any(native, test))]
+#[cfg(any(all(native, not(target_os = "android")), test))]
 struct Cache {
 	/// The app time (ms) the last answer expires at, shifted left one bit,
 	/// with whether the machine saved power in the low bit. Zero until the
@@ -36,7 +36,7 @@ struct Cache {
 	refreshing: AtomicBool,
 }
 
-#[cfg(any(native, test))]
+#[cfg(any(all(native, not(target_os = "android")), test))]
 impl Cache {
 	const fn new() -> Self {
 		Self { answer: AtomicU64::new(0), refreshing: AtomicBool::new(false) }
@@ -68,21 +68,21 @@ impl Cache {
 	}
 
 	/// Releases an in-flight refresh claim when a worker could not be started.
-	#[cfg(all(native, not(target_os = "ios")))]
+	#[cfg(all(native, not(any(target_os = "ios", target_os = "android"))))]
 	fn abort(&self) {
 		self.refreshing.store(false, Ordering::Release);
 	}
 }
 
 /// The process-wide cached power state.
-#[cfg(native)]
+#[cfg(all(native, not(target_os = "android")))]
 static CACHE: Cache = Cache::new();
 
 /// The first ask: [`CACHE`]'s clock starts there.
-#[cfg(native)]
+#[cfg(all(native, not(target_os = "android")))]
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-#[cfg(native)]
+#[cfg(all(native, not(target_os = "android")))]
 fn now_ms() -> u64 {
 	u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX >> 2)
 }
@@ -101,6 +101,10 @@ pub fn saving_power() -> bool {
 	{
 		false
 	}
+	#[cfg(target_os = "android")]
+	{
+		imp::saving_power()
+	}
 	#[cfg(target_os = "ios")]
 	{
 		let now = now_ms();
@@ -112,7 +116,7 @@ pub fn saving_power() -> bool {
 		CACHE.finish(now_ms(), saving);
 		saving
 	}
-	#[cfg(all(native, not(target_os = "ios")))]
+	#[cfg(all(native, not(any(target_os = "ios", target_os = "android"))))]
 	{
 		let (saving, claimed) = CACHE.read_or_claim(now_ms());
 		if claimed
@@ -312,26 +316,10 @@ mod imp {
 
 #[cfg(target_os = "android")]
 mod imp {
-	use jni::{JavaVM, jni_sig, jni_str, objects::JObject};
-
-	/// Whether Android is in Battery Saver (`PowerManager.isPowerSaveMode`) or
-	/// running unplugged on battery (`BatteryManager.EXTRA_PLUGGED == 0`).
-	/// Runs on the background blocking pool (`Qos::Utility`), never blocking
-	/// the main render loop.
+	/// Whether Android is in Battery Saver or running unplugged on battery,
+	/// updated by `StencilActivity`'s broadcast receiver with zero polling.
 	pub(super) fn saving_power() -> bool {
-		let Some(app) = crate::android::activity() else {
-			return false;
-		};
-		// SAFETY: the activity owns the VM for the process's lifetime.
-		let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
-		vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
-			// SAFETY: borrow the glue's global activity reference without deleting
-			// it.
-			let activity = unsafe { JObject::from_raw(env, app.activity_as_ptr().cast()) };
-			env.call_method(&activity, jni_str!("isSavingPower"), jni_sig!("()Z"), &[])?
-				.z()
-		})
-		.unwrap_or(false)
+		crate::android::saving_power()
 	}
 }
 

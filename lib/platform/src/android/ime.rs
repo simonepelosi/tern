@@ -96,6 +96,16 @@ static KEYBOARD_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// (`onTrimMemory`) since the native loop last looked ([`Ime::memory_short`]).
 static MEMORY_SHORT: AtomicBool = AtomicBool::new(false);
 
+/// Battery / Battery Saver state last pushed by `StencilActivity` from
+/// `ACTION_BATTERY_CHANGED` and `ACTION_POWER_SAVE_MODE_CHANGED`.
+static SAVING_POWER: AtomicBool = AtomicBool::new(false);
+
+/// Whether Android is in Battery Saver or running unplugged on battery,
+/// pushed on system broadcasts with zero JNI or IPC in the frame path.
+pub(crate) fn saving_power() -> bool {
+	SAVING_POWER.load(Ordering::Relaxed)
+}
+
 /// The system Back gesture's left and right insets in device pixels, as the
 /// activity last pushed them (zero with button navigation).
 static BACK_INSETS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
@@ -206,6 +216,11 @@ impl Ime {
 						jni_str!("nativeMemoryShort"),
 						jni_str!("()V"),
 						native_memory_short as *mut c_void,
+					),
+					NativeMethod::from_raw_parts(
+						jni_str!("nativeSavingPower"),
+						jni_str!("(Z)V"),
+						native_saving_power as *mut c_void,
 					),
 				])?;
 			}
@@ -506,6 +521,18 @@ extern "system" fn native_memory_short<'local>(_env: EnvUnowned<'local>, _class:
 	MEMORY_SHORT.store(true, Ordering::Relaxed);
 	if let Some(bridge) = BRIDGE.get() {
 		bridge.wake.wake();
+	}
+}
+
+/// Called only by `StencilActivity.nativeSavingPower` on its UI thread when
+/// Battery Saver or charger state changes.
+extern "system" fn native_saving_power<'local>(
+	_env: EnvUnowned<'local>,
+	_class: JClass<'local>,
+	saving: jboolean,
+) {
+	if SAVING_POWER.swap(saving, Ordering::Relaxed) != saving {
+		tracing::debug!(saving, "power saving");
 	}
 }
 

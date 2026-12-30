@@ -388,3 +388,82 @@ async fn the_ends_carry_a_connection_on_one_direct_path() {
 	a.shutdown().await;
 	b.shutdown().await;
 }
+
+/// An idle direct path with the relay standing by stays open on both ends
+/// when the dialer relaxes its keep-alive to [`tls::POWER_SAVE_KEEP_ALIVE`]
+/// (5 s): the acceptor must not close the healthy direct path after 3 s of
+/// silence before the dialer's 5 s ping arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_direct_path_survives_dialer_power_save_keep_alive() {
+	let Pair { relay: _relay, a, b, shim: _shim, _nowhere } = pair(Fault::Pass).await;
+	let conn = timeout(WAIT, a.connect(legacy(&b), BENCH))
+		.await
+		.expect("the connect ends")
+		.expect("connect");
+	on(&conn, PathKind::Direct, UPGRADE).await;
+	timeout(WAIT, async {
+		while !b
+			.connections()
+			.iter()
+			.any(|info| info.peer.node == a.id() && info.path == PathKind::Direct)
+		{
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("acceptor moved to direct path");
+
+	// Switch the dialer to the mobile power-save keep-alive (5 s) and send
+	// one ping so the path timer rearms cleanly on the relaxed interval.
+	conn.set_keep_alive_interval(Some(tls::POWER_SAVE_KEEP_ALIVE));
+	conn.ping();
+	tokio::time::sleep(Duration::from_millis(150)).await;
+
+	let mut dialer_changes = conn.path_changes();
+	let mut acceptor_events = b.events();
+	while acceptor_events.try_recv().is_ok() {}
+	let _ = dialer_changes.borrow_and_update();
+
+	// Wait past the old 3 s STALL threshold (4.2 s): neither end may drop
+	// the idle direct path back to the relay while the dialer sleeps until
+	// its 5 s keep-alive.
+	let observe = Duration::from_millis(4_200);
+	let changed = timeout(observe, async {
+		loop {
+			tokio::select! {
+				res = dialer_changes.changed() => {
+					if res.is_ok() {
+						let active = *dialer_changes.borrow_and_update();
+						if active.kind != PathKind::Direct {
+							return Some(format!("dialer left direct path: {active:?}"));
+						}
+					}
+				},
+				ev = acceptor_events.recv() => {
+					if let Ok(event) = ev
+						&& matches!(
+							event.kind,
+							PeerEventKind::PathChanged { path: PathKind::Relayed, .. }
+						)
+					{
+						return Some(format!("acceptor dropped direct path: {event:?}"));
+					}
+				},
+			}
+		}
+	})
+	.await;
+	assert!(changed.is_err(), "direct path must stay open while idle: {changed:?}");
+	assert_eq!(conn.path(), PathKind::Direct);
+	assert!(
+		b.connections()
+			.iter()
+			.any(|info| info.peer.node == a.id() && info.path == PathKind::Direct),
+		"acceptor must still carry the connection on the direct path"
+	);
+	// Confirm the direct path still carries traffic after the idle window.
+	support::echo(&conn).await;
+	assert_eq!(conn.path(), PathKind::Direct);
+	a.shutdown().await;
+	b.shutdown().await;
+}
