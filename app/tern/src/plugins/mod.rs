@@ -34,7 +34,11 @@ use parking_lot::Mutex;
 #[cfg(native)]
 use tern_plugins::manifest::{Paths, Switches};
 
-use crate::session::{Pane, Session, Tab, file::Where};
+use crate::session::{
+	Pane, Session, Tab,
+	file::Where,
+	hosts::{HostId, LOCAL},
+};
 #[cfg(native)]
 use crate::settings::Settings;
 #[cfg(wasm)]
@@ -75,9 +79,8 @@ pub fn use_paths(paths: Paths) {
 
 #[cfg(test)]
 thread_local! {
-	/// [`use_dir_here`]'s directory: this test's thread only, so tests that
-	/// load packages never see each other's or leave one behind.
-	static OVERRIDE_HERE: std::cell::RefCell<Option<PathBuf>> =
+	/// Test paths, isolated to the test's own thread.
+	static OVERRIDE_HERE: std::cell::RefCell<Option<Override>> =
 		const { std::cell::RefCell::new(None) };
 }
 
@@ -85,12 +88,20 @@ thread_local! {
 /// each in a shared process.
 #[cfg(test)]
 pub(crate) fn use_dir_here(dir: PathBuf) {
-	OVERRIDE_HERE.with_borrow_mut(|here| *here = Some(dir));
+	OVERRIDE_HERE.with_borrow_mut(|here| *here = Some(Override { plugins: dir, data: None }));
 }
 
-/// The directory [`use_dir_here`] put in place on this thread.
+/// [`use_paths`] for the calling test thread only.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn use_paths_here(paths: Paths) {
+	OVERRIDE_HERE.with_borrow_mut(|here| {
+		*here = Some(Override { plugins: paths.plugins, data: Some(paths.data) });
+	});
+}
+
+/// The plugin paths overridden on this thread.
 #[cfg(test)]
-fn dir_here() -> Option<PathBuf> {
+fn paths_here() -> Option<Override> {
 	OVERRIDE_HERE.with_borrow(Clone::clone)
 }
 
@@ -122,7 +133,7 @@ pub(crate) fn test_vm(id: &str) -> tern_plugins::vm::Vm {
 #[cfg(native)]
 pub(crate) fn overridden() -> bool {
 	#[cfg(test)]
-	if dir_here().is_some() {
+	if paths_here().is_some() {
 		return true;
 	}
 	OVERRIDE.lock().is_some()
@@ -136,8 +147,8 @@ pub(crate) fn overridden() -> bool {
 #[cfg(native)]
 pub fn dir() -> Option<PathBuf> {
 	#[cfg(test)]
-	if let Some(here) = dir_here() {
-		return Some(here);
+	if let Some(here) = paths_here() {
+		return Some(here.plugins);
 	}
 	let overridden = OVERRIDE.lock().clone();
 	if let Some(Override { plugins, .. }) = overridden {
@@ -154,6 +165,10 @@ pub fn dir() -> Option<PathBuf> {
 /// the ones [`use_paths`] put in their place.
 #[cfg(native)]
 pub fn paths() -> Option<Paths> {
+	#[cfg(test)]
+	if let Some(Override { plugins, data: Some(data) }) = paths_here() {
+		return Some(Paths { plugins, data });
+	}
 	let data = OVERRIDE.lock().as_ref().and_then(|over| over.data.clone());
 	let data = match data {
 		Some(data) => data,
@@ -866,7 +881,15 @@ pub fn widgets(app: &crate::view::Tern) -> Vec<WidgetDecl> {
 	decls
 }
 
-/// Plugin `plugin`'s widget `widget` as it shows with `pane` focused.
+/// A widget's view and the scoped stylesheet of the renderer that supplied it.
+pub struct WidgetRender {
+	/// The latest result of the widget's render hook.
+	pub view:         tern_plugins::widget::WidgetView,
+	/// Host slot and sheet revision, absent without widget styles.
+	pub style_source: Option<(HostId, u64)>,
+}
+
+/// Plugin `plugin`'s widget `widget` with `pane` focused.
 ///
 /// The window half's render for it when the window half offers the widget,
 /// else the host half's last render on the focused pane's host, else on the
@@ -876,17 +899,24 @@ pub fn widget(
 	plugin: &str,
 	widget: &str,
 	pane: Option<&PaneInput>,
-) -> Option<tern_plugins::widget::WidgetView> {
+) -> Option<WidgetRender> {
 	if app.plugins.offers(plugin, widget) {
-		return app.plugins.widget(plugin, widget, pane);
+		let view = app.plugins.widget(plugin, widget, pane)?;
+		let style_source = app
+			.plugins
+			.widget_style_revision(plugin)
+			.map(|revision| (LOCAL, revision));
+		return Some(WidgetRender { view, style_source });
 	}
-	widget_host(app, plugin, widget, pane)?
+	let host = widget_host(app, plugin, widget, pane)?;
+	let widget = host
 		.plugins
 		.widgets
 		.iter()
-		.find(|w| w.plugin == plugin && w.id == widget)?
-		.view
-		.clone()
+		.find(|w| w.plugin == plugin && w.id == widget)?;
+	let view = widget.view.clone()?;
+	let style_source = widget.style_revision.map(|revision| (host.id, revision));
+	Some(WidgetRender { view, style_source })
 }
 
 /// The host whose host half shows plugin `plugin`'s widget `widget` with
@@ -1512,6 +1542,11 @@ impl Window {
 		_: &str,
 		_: Option<&PaneInput>,
 	) -> Option<tern_plugins::widget::WidgetView> {
+		None
+	}
+
+	/// No window renderer loads widget styles here.
+	const fn widget_style_revision(&self, _: &str) -> Option<u64> {
 		None
 	}
 

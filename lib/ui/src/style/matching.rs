@@ -259,9 +259,12 @@ pub(super) struct Relative {
 	/// Positive class bits required on the subject (last) compound: any
 	/// subtree whose [`NodeStyle::subtree_classes`] lacks them is skipped.
 	subject_classes: u64,
-	/// Positive class bits required in the top searched subtree (`parts[..]`
-	/// for `span == 0`, `parts[span - 1..]` for `span > 0`).
-	all_classes:     u64,
+	/// Positive class bits the leading sibling steps (`parts[..span]`)
+	/// require.
+	run_classes:     u64,
+	/// Positive class bits required below the anchor, or below the sibling
+	/// those steps end at (`parts[span..]`).
+	below_classes:   u64,
 	/// Leading `>` child steps (when `span == 0`) followed by a non-sibling
 	/// step: we narrow through children matching each prefix compound locally
 	/// before searching below.
@@ -286,10 +289,13 @@ impl Relative {
 				.fold(0u64, |bits, class| bits | class.bit())
 		};
 		let subject_classes = parts.last().map_or(0, |(_, c)| compound_bits(c));
-		let from = span.saturating_sub(1);
-		let all_classes = parts[from..]
-			.iter()
-			.fold(0u64, |bits, (_, c)| bits | compound_bits(c));
+		let bits_of = |parts: &[(Combinator, CompiledCompound)]| {
+			parts
+				.iter()
+				.fold(0u64, |bits, (_, c)| bits | compound_bits(c))
+		};
+		let run_classes = bits_of(&parts[..span]);
+		let below_classes = bits_of(&parts[span..]);
 		let mut lead_children = 0;
 		if span == 0 {
 			while lead_children + 1 < parts.len()
@@ -299,7 +305,17 @@ impl Relative {
 				lead_children += 1;
 			}
 		}
-		Self { parts, span, far, depth, never, subject_classes, all_classes, lead_children }
+		Self {
+			parts,
+			span,
+			far,
+			depth,
+			never,
+			subject_classes,
+			run_classes,
+			below_classes,
+			lead_children,
+		}
 	}
 
 	/// Every compound.
@@ -319,31 +335,29 @@ impl Relative {
 		if self.never || self.parts.is_empty() {
 			return false;
 		}
-		let nodes = &cx.doc.nodes;
-		if self.span == 0 {
-			if self.all_classes != 0
-				&& (nodes[anchor].style.subtree_classes & self.all_classes) != self.all_classes
-			{
+		let holds =
+			|top: NodeId, classes: u64| cx.doc.nodes[top].style.subtree_classes & classes == classes;
+		let (run, below) = self.parts.split_at(self.span);
+		let under = |top| {
+			if below.is_empty() {
+				return true;
+			}
+			if !holds(top, self.below_classes) {
 				return false;
 			}
-			let test = |e| matches_relative(cx, &self.parts, e, anchor, anchor);
+			let test = |e| SelectorMatcher(cx).matches(below, e, SelectorScope::Below(top), false);
 			if self.lead_children > 0 {
-				return self.walk_lead(cx, anchor, 0, &test);
+				return self.walk_lead(cx, top, 0, &test);
 			}
-			return search_has_subtree(cx, anchor, false, self.depth, 16, self.subject_classes, &test);
-		}
-		let Some(stop) = cx.parent(anchor) else {
-			return false;
+			search_has_subtree(cx, top, false, self.depth, 16, self.subject_classes, &test)
 		};
-		let test = |e| matches_relative(cx, &self.parts, e, anchor, stop);
-		cx.following(anchor)
-			.skip(self.span - 1)
-			.take(if self.far { usize::MAX } else { 1 })
-			.any(|top| {
-				(self.all_classes == 0
-					|| (nodes[top].style.subtree_classes & self.all_classes) == self.all_classes)
-					&& search_has_subtree(cx, top, true, self.depth, 16, self.subject_classes, &test)
-			})
+		if run.is_empty() {
+			under(anchor)
+		} else {
+			cx.parent(anchor)
+				.is_some_and(|p| holds(p, self.run_classes | self.below_classes))
+				&& SelectorMatcher(cx).any_sibling_end(run, anchor, under)
+		}
 	}
 
 	fn walk_lead(
@@ -1477,9 +1491,13 @@ impl HasAnchors {
 		if self.far_any_leaf {
 			return true;
 		}
+		// At the depth limit only the changed element can match. Scanning
+		// below it can turn a large, unrelated subtree into every group and
+		// force a walk of all earlier siblings.
+		let reaches_below = self.far_open || level < self.far_depth;
 		if self.far_ungrouped
 			&& (!change.subtree
-				|| !leaf
+				|| (reaches_below && !leaf)
 				|| doc.nodes[node]
 					.element_state
 					.intersection(self.far_leaf_states)
@@ -1487,7 +1505,7 @@ impl HasAnchors {
 		{
 			return true;
 		}
-		if change.subtree && !leaf && self.far_groups != 0 {
+		if reaches_below && change.subtree && !leaf && self.far_groups != 0 {
 			let b = *below.get_or_insert_with(|| has_args.below(doc, node));
 			if (b & self.far_groups) != 0 {
 				return true;
@@ -1942,11 +1960,10 @@ impl AncestorDeps {
 		state_index(flag).map_or(0, |i| self.has_states.matching(i, node))
 	}
 
-	/// Adds to `out` (once each) the subjects of the descendant
-	/// invalidation entries of `feature` whose filter an element with `tag`
-	/// and `old` or `new` classes and attributes meets (both: a class added
-	/// and another removed at once). False when one has no subject: every
-	/// descendant may match differently.
+	/// Adds to `out` the subjects of the descendant invalidation entries of
+	/// `feature` whose filter an element with `tag` and `old` or `new` classes
+	/// and attributes meets (both: a class added and another removed at once).
+	/// False when one has no subject: every descendant may match differently.
 	pub(super) fn descendant_subjects(
 		&self,
 		feature: Feature,
@@ -1969,7 +1986,7 @@ impl AncestorDeps {
 			let Some(subject) = &entry.subject else {
 				return false;
 			};
-			push_subject(out, ActiveSubject::new(subject, root));
+			out.push(ActiveSubject::new(subject, root));
 		}
 		true
 	}
@@ -2429,7 +2446,7 @@ impl AncestorDeps {
 							{
 								None
 							} else {
-								siblings.iter().rposition(|&c| c == x)
+								sibling_index(nodes, siblings, x)
 							}
 						})
 				};
@@ -3720,36 +3737,30 @@ impl SelectorTree for MatchCx<'_> {
 
 	fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> {
 		let visible = self.host.is_none() || self.host == Some(id) || !self.is_component_host(id);
-		self.doc.nodes[id]
-			.children
-			.iter()
-			.copied()
-			.filter(move |&c| visible && is_element_sibling(&self.doc.nodes[c]))
+		let children = if visible {
+			self.doc.nodes[id].children.as_slice()
+		} else {
+			&[]
+		};
+		element_siblings(&self.doc.nodes, children, 0)
 	}
 
 	fn preceding(&self, id: NodeId) -> impl Iterator<Item = NodeId> {
 		let before = if self.host == Some(id) {
-			&[][..]
+			&[]
 		} else {
 			sibling_ranges(self.doc, id).0
 		};
-		before
-			.iter()
-			.rev()
-			.copied()
-			.filter(|&c| is_element_sibling(&self.doc.nodes[c]))
+		element_siblings(&self.doc.nodes, before, 0).rev()
 	}
 
-	fn following(&self, id: NodeId) -> impl Iterator<Item = NodeId> {
-		let after = if self.host == Some(id) {
-			&[][..]
+	fn following(&self, id: NodeId) -> impl Iterator<Item = NodeId> + Clone {
+		let (before, after) = if self.host == Some(id) {
+			(&[][..], &[][..])
 		} else {
-			sibling_ranges(self.doc, id).1
+			sibling_ranges(self.doc, id)
 		};
-		after
-			.iter()
-			.copied()
-			.filter(|&c| is_element_sibling(&self.doc.nodes[c]))
+		element_siblings(&self.doc.nodes, after, before.len() + 1)
 	}
 
 	fn count_prior_siblings(
@@ -3908,55 +3919,6 @@ fn matches_attribute(value: Option<&AttrValue>, selector: &AttrSelector) -> bool
 	with_attribute_text(value, |text| selector.matches(text))
 }
 
-fn matches_relative(
-	cx: MatchCx<'_>,
-	parts: &[(Combinator, CompiledCompound)],
-	element: NodeId,
-	anchor: NodeId,
-	stop: NodeId,
-) -> bool {
-	let Some(((link, compound), before)) = parts.split_last() else {
-		return false;
-	};
-	if !SelectorMatcher(cx).compound_matches(compound, element) {
-		return false;
-	}
-	if before.is_empty() {
-		return match link {
-			Combinator::Child => cx.parent(element) == Some(anchor),
-			Combinator::NextSibling => cx.preceding(element).next() == Some(anchor),
-			Combinator::SubsequentSibling => cx.preceding(element).any(|s| s == anchor),
-			_ => true,
-		};
-	}
-	let test = |e| matches_relative(cx, before, e, anchor, stop);
-	match link {
-		Combinator::Child => cx.parent(element).is_some_and(|p| p != stop && test(p)),
-		Combinator::NextSibling => cx.preceding(element).next().is_some_and(test),
-		Combinator::SubsequentSibling => cx.preceding(element).any(test),
-		Combinator::Part => {
-			let mut at = cx.parent(element);
-			while let Some(parent) = at.filter(|&p| p != stop) {
-				if cx.is_component_host(parent) {
-					return test(parent);
-				}
-				at = cx.parent(parent);
-			}
-			false
-		},
-		Combinator::Descendant => {
-			let mut at = cx.parent(element);
-			while let Some(parent) = at.filter(|&p| p != stop) {
-				if test(parent) {
-					return true;
-				}
-				at = cx.parent(parent);
-			}
-			false
-		},
-	}
-}
-
 fn search_has_subtree(
 	cx: MatchCx<'_>,
 	top: NodeId,
@@ -4074,14 +4036,57 @@ const fn is_element_sibling(node: &Node) -> bool {
 	node.pseudo.is_none() && !node.is_text()
 }
 
-/// Raw sibling slices, split at `id`, which is looked up from the end
-/// where streamed children are added.
+#[cfg(test)]
+thread_local! {
+	/// Child list entries [`sibling_index`] scanned on this thread.
+	pub(super) static SIBLINGS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The elements of `siblings`, the part of a child list from index `start`
+/// on. Each one read keeps its index for a sibling step from it
+/// ([`sibling_index`]).
+fn element_siblings<'a>(
+	nodes: &'a Nodes,
+	siblings: &'a [NodeId],
+	start: usize,
+) -> impl DoubleEndedIterator<Item = NodeId> + Clone + 'a {
+	siblings.iter().enumerate().filter_map(move |(i, &id)| {
+		let node = &nodes[id];
+		is_element_sibling(node).then(|| {
+			node.style.index_hint.set(start + i);
+			id
+		})
+	})
+}
+
+/// The index of `id` in `siblings`, its parent's child list. The style walk
+/// and [`element_siblings`] leave the index of each child they reach
+/// ([`NodeStyle::index_hint`]), so the sibling steps of a rule tested on
+/// every element (`.a + *`) do not read a long list again for each.
+/// Otherwise it is looked up from the end, where streamed children are added.
+///
+/// [`NodeStyle::index_hint`]: super::NodeStyle::index_hint
+fn sibling_index(nodes: &Nodes, siblings: &[NodeId], id: NodeId) -> Option<usize> {
+	let hint = &nodes[id].style.index_hint;
+	if siblings.get(hint.get()) == Some(&id) {
+		return Some(hint.get());
+	}
+	let at = siblings.iter().rposition(|&c| c == id);
+	#[cfg(test)]
+	SIBLINGS_SCANNED.with(|n| n.set(n.get() + siblings.len() - at.unwrap_or(0)));
+	if let Some(at) = at {
+		hint.set(at);
+	}
+	at
+}
+
+/// Raw sibling slices, split at `id`.
 fn sibling_ranges(doc: &Document, id: NodeId) -> (&[NodeId], &[NodeId]) {
 	let Some(parent) = doc.nodes[id].parent else {
 		return (&[], &[]);
 	};
 	let children = &doc.nodes[parent].children;
-	let Some(at) = children.iter().rposition(|&c| c == id) else {
+	let Some(at) = sibling_index(&doc.nodes, children, id) else {
 		return (&[], &[]);
 	};
 	(&children[..at], &children[at + 1..])
@@ -4095,8 +4100,27 @@ pub(super) fn element_bounds(doc: &Document, parent: NodeId) -> (Option<NodeId>,
 	(children.iter().find(pick).copied(), children.iter().rev().find(pick).copied())
 }
 
+#[cfg(test)]
+thread_local! {
+	/// Active subjects [`push_subject`] searched for a repeat on this thread.
+	pub(super) static SUBJECTS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Moves the subjects one element's changes collected in `own` to `active`,
+/// each once. They all have that element as root and none active before does,
+/// so those are not searched: where every item of a long list flips a
+/// `:has()`, each would search all its ancestors activated.
+pub(super) fn activate_subjects(active: &mut Vec<ActiveSubject>, own: &mut Vec<ActiveSubject>) {
+	debug_assert!(own.array_windows().all(|[a, b]| a.root == b.root));
+	own.sort_unstable_by_key(|s| Rc::as_ptr(&s.parts).addr());
+	own.dedup_by(|a, b| Rc::ptr_eq(&a.parts, &b.parts));
+	active.append(own);
+}
+
 /// Adds `subject` to `out`, once.
 pub(super) fn push_subject(out: &mut Vec<ActiveSubject>, subject: ActiveSubject) {
+	#[cfg(test)]
+	SUBJECTS_SEARCHED.update(|searched| searched + out.len());
 	if !out
 		.iter()
 		.any(|s| s.root == subject.root && Rc::ptr_eq(&s.parts, &subject.parts))

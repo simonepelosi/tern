@@ -145,6 +145,78 @@ fn double_left_reenters_the_tray_as_soon_as_an_agent_hands_back_focus() {
 	assert_eq!(&*written.lock(), b"a");
 }
 
+/// A key pressed while the question that has the keys is collapsed opens it
+/// and goes no further: Return would submit what the user cannot see.
+#[test]
+fn a_key_opens_a_collapsed_question_before_it_answers_it() {
+	use stencil_window::Doc;
+
+	use crate::{
+		session::{Session, tests::heard_pane},
+		settings::Settings,
+	};
+
+	let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+	let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let pane = app.session.focus_id().unwrap();
+	let (_inbox, written) = heard_pane(&mut app.session, pane);
+	let recording = include_str!("../../../goldens/fixtures/omp-ask.jsonl");
+	let feed = |app: &mut Tern, from: Option<&str>, until: &str| {
+		let from = from.map(|m| m.parse().unwrap());
+		let bytes = replay(recording, from.as_ref(), Some(&until.parse().unwrap())).unwrap();
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		term.screen_mut().feed(&bytes);
+		for _ in 0..3 {
+			draw_frame(app);
+		}
+	};
+	let collapsed = |app: &Tern| !app.ui.query_all(".sf-ask-collapsed").unwrap().is_empty();
+	let collapse = |app: &mut Tern| {
+		let fold = app.ui.query_all(".sf-ask-fold").unwrap()[0];
+		app.ui.click(fold);
+		for _ in 0..3 {
+			draw_frame(app);
+		}
+		assert!(collapsed(app));
+	};
+
+	// The question opens on a text field: what is typed opens it and lands
+	// there.
+	feed(&mut app, None, "s:1#110");
+	collapse(&mut app);
+	written.lock().clear();
+	app.ui()
+		.handle_input(stencil_ui::InputEvent::Text("a".into()));
+	app.stage.reclaim_terms(&mut app.session);
+	app.drain_deferred();
+	draw_frame(&mut app);
+	assert!(!collapsed(&app));
+	assert_eq!(&*written.lock(), b"a");
+
+	feed(&mut app, Some("s:1#110"), "s:1#187");
+	for key in [Key::Enter, Key::Escape] {
+		collapse(&mut app);
+		written.lock().clear();
+		press_key(&mut app, key);
+		draw_frame(&mut app);
+		assert!(!collapsed(&app), "{key:?} opens the question");
+		assert_eq!(&*written.lock(), b"", "{key:?} never reaches the program");
+	}
+	press_key(&mut app, Key::Enter);
+	assert_eq!(&*written.lock(), b"\r", "the question in sight takes its keys");
+
+	// The composer has the keys: the question stays out of the way.
+	feed(&mut app, Some("s:1#187"), "s:1#190");
+	collapse(&mut app);
+	written.lock().clear();
+	press_key(&mut app, Key::Enter);
+	draw_frame(&mut app);
+	assert!(collapsed(&app));
+	assert_eq!(&*written.lock(), b"\r");
+}
+
 /// A frame as Tern draws it: events, deferred work, then the keys it publishes.
 fn draw_frame(app: &mut Tern) {
 	app.render();

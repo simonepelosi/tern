@@ -33,7 +33,7 @@ use crate::{
 };
 
 /// Modifier `pick` alone as this keyboard labels it (`⌘`, `Ctrl`).
-fn modifier(pick: fn(&mut Modifiers) -> &mut bool) -> String {
+pub(super) fn modifier(pick: fn(&mut Modifiers) -> &mut bool) -> String {
 	let mut mods = Modifiers::default();
 	*pick(&mut mods) = true;
 	keymap::modifier_label(mods)

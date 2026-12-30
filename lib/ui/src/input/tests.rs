@@ -2634,6 +2634,70 @@ fn overwrite_mode_types_over_graphemes_up_to_the_line_break() {
 }
 
 #[test]
+fn a_behaviors_bold_text_lays_out_heavier_in_the_values_offsets() {
+	/// Bold bytes, undone with the edits.
+	struct Heavy(Vec<std::ops::Range<usize>>);
+	impl super::FieldBehavior for Heavy {
+		fn bold(&self) -> &[std::ops::Range<usize>] {
+			&self.0
+		}
+
+		fn save(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+			Some(Box::new(self.0.clone()))
+		}
+
+		fn restore(&mut self, saved: Option<Box<dyn std::any::Any + Send + Sync>>) {
+			self.0 = *saved.expect("saved").downcast().expect("ranges");
+		}
+	}
+	let (mut app, area) = textarea_app("font-family:Geist;width:600px");
+	app.ui
+		.fonts
+		.add_face(
+			"Geist",
+			std::path::Path::new("../text/tests/fixtures/GeistVariable.ttf"),
+			(100.0, 900.0),
+			false,
+		)
+		.expect("the fixture face");
+	let x = |app: &App, at: usize| {
+		let inline = app.ui.node(area).layout.inline.as_ref().expect("laid out");
+		inline.paragraph.caret(0, at).0
+	};
+	app.ui.set_input_value(area, "one mmm two");
+	app.ui
+		.set_field_behavior(area, Some(Box::new(Heavy(Vec::new()))));
+	app.ui.update(16.0);
+	let plain = [4, 7, 11].map(|at| x(&app, at));
+	assert!(
+		app.ui
+			.edit_field_behavior(area, |heavy: &mut Heavy| heavy.0.push(4..7))
+	);
+	app.ui.update(32.0);
+	let bold = [4, 7, 11].map(|at| x(&app, at));
+	assert!((bold[0] - plain[0]).abs() < 0.1, "what is before stays: {plain:?} {bold:?}");
+	assert!(bold[1] > plain[1] + 0.5 && bold[2] > plain[2] + 0.5, "{plain:?} {bold:?}");
+	let inline = app.ui.node(area).layout.inline.as_ref().expect("laid out");
+	let line = &inline.paragraph.lines[0];
+	let hit = inline.paragraph.hit(bold[2], line.y + line.height * 0.5);
+	assert_eq!(hit, (0, 11), "a hit after the bold text answers in the value");
+
+	// A composition at its end is bold with it, and moves what follows.
+	app.ui.select_input_range(area, 7, 7);
+	send(&mut app, InputEvent::Preedit { text: "mm".into(), cursor: None }, None);
+	app.ui.update(48.0);
+	let shown = [7, 9].map(|at| x(&app, at));
+	let em = (bold[1] - bold[0]) / 3.0;
+	assert!((shown[1] - shown[0] - 2.0 * em).abs() < 0.2, "{shown:?}, an m is {em}");
+	send(&mut app, InputEvent::Preedit { text: String::new(), cursor: None }, None);
+
+	command(&mut app, EditCommand::Undo);
+	app.ui.update(64.0);
+	assert_eq!([4, 7, 11].map(|at| x(&app, at)), plain, "undo takes the bold back");
+	assert_eq!(app.ui.input_value(area), "one mmm two");
+}
+
+#[test]
 fn controlled_field_echo_preserves_composition_undo_and_selection() {
 	let (mut app, area) = textarea_app("");
 	app.ui.sync_input_value(area, Some("draft"), "ab");

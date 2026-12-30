@@ -182,12 +182,17 @@ pub fn composer(cx: &Cx<'_>) -> Option<NodeId> {
 /// The dialog omp draws over its composer (`omp.dock.dialog`: the call
 /// panel, a question, a waiting approval) as drawn; the upper one of two.
 pub fn composer_dialog(cx: &Cx<'_>) -> Option<NodeId> {
-	let doc = cx.doc();
-	let column = doc.get(composer_node(cx.st, doc)?.parent()?)?;
-	let dialog = doc
-		.children(column)
-		.find(|n| Props(n.props()).str("role") == Some("omp.dock.dialog"))?;
+	let dialog = dialogs(cx.st, cx.doc())?.next()?;
 	Some(cx.st.nodes.get(dialog.id())?.el)
+}
+
+/// The dialogs over the dock's composer ([`composer_dialog`]), top first.
+pub(super) fn dialogs<'d>(st: &State, doc: &'d Document) -> Option<impl Iterator<Item = &'d Node>> {
+	let column = doc.get(composer_node(st, doc)?.parent()?)?;
+	Some(
+		doc.children(column)
+			.filter(|n| n.role() == Some("omp.dock.dialog")),
+	)
 }
 
 /// How long the composer's fold and unfold motion takes (ms). Hosts keep a

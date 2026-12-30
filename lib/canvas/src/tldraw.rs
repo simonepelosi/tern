@@ -38,9 +38,9 @@ use stencil_math::DVec2;
 use crate::{
 	editor::Import,
 	model::{
-		Align, Arrow, Asset, AssetId, Bind, Color, Crop, Dash, Easing, FillStyle, Form, Geo, Head,
-		Heads, Id, Ids, Image, Ink, InkPoint, Kind, Label, Line, Pen, Polygon, Pressure, Route,
-		Shape, Stroke, Swatch, Terminal, Text, TextStyle, VAlign, ZIndex, sanitize,
+		Align, Arrow, Asset, AssetId, Bind, BoldSpans, Color, Crop, Dash, Easing, FillStyle, Form,
+		Geo, Head, Heads, Id, Ids, Image, Ink, InkPoint, Kind, Label, Line, Pen, Polygon, Pressure,
+		Route, Shape, Stroke, Swatch, Terminal, Text, TextStyle, VAlign, ZIndex, sanitize,
 	},
 };
 
@@ -339,6 +339,7 @@ impl<'a, 'i> Cx<'a, 'i> {
 						..TextStyle::default()
 					},
 					autosize: p.0.get("autoSize").and_then(Value::as_bool).unwrap_or(true),
+					bold:     BoldSpans::NONE,
 				})
 			},
 			"draw" => ink(p, Pen::Ink)?,
@@ -609,6 +610,7 @@ impl<'a> Props<'a> {
 				valign: valign(self.str(valign_key)),
 				..TextStyle::default()
 			},
+			bold:  BoldSpans::NONE,
 		}
 	}
 }
@@ -968,6 +970,7 @@ fn frame(p: Props<'_>) -> Kind {
 				valign: VAlign::Top,
 				..TextStyle::default()
 			},
+			bold:  BoldSpans::NONE,
 		},
 		grown:      DVec2::ZERO,
 	})

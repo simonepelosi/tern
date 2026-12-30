@@ -34,6 +34,8 @@ use stencil_color::{PremulRgba8, Rgba8};
 use stencil_hash::HashMap;
 use stencil_math::{Rect, Vec2};
 
+#[cfg(native)]
+use crate::canvas::Readback;
 use crate::{
 	DeferredRaster, Gpu, Presented, RenderOptions, Surface,
 	atlas::{Atlas, AtlasGeometry, GlyphPass},
@@ -43,6 +45,7 @@ use crate::{
 	},
 	custom::{FilterDesc, FilterKind, PaintDesc, PaintKind},
 	damage::mix,
+	discard::discard,
 	gpu::{
 		self, Bind, Blend, Caps, Entry, EntryKind, Factor, Format, LayoutDesc, Load, PassDesc,
 		SamplerDesc, Stages, Store, TextureCopy, TextureDesc, TextureWrite, Topology, Uses,
@@ -95,6 +98,18 @@ const SHOW_AHEAD: bool = cfg!(any(
 	target_os = "windows",
 	target_os = "linux"
 ));
+/// Window frames before the last one drawn that the GPU may still run while
+/// another is drawn ([`Renderer::gpu_behind`]).
+///
+/// macOS and iOS: none, so the frame rate settles at what the GPU sustains.
+/// Elsewhere as many as a swapchain has images to draw ahead into, so the gate
+/// never paces a window whose GPU keeps up, yet well before a Vulkan stream
+/// runs out of regions and its write waits for the GPU.
+const FRAMES_BEHIND: usize = if cfg!(any(target_os = "macos", target_os = "ios")) {
+	0
+} else {
+	2
+};
 /// The primitive shader's source up to its `paint_main`, which follows: the
 /// built-in paints' (`prim_paint.wgsl`) or a registered paint kind's.
 const PRIM_SOURCE: &str = concat!(
@@ -450,6 +465,47 @@ pub struct ImageEntry {
 	pub version: u64,
 }
 
+/// An image a renderer is drawing and reading back
+/// ([`Renderer::begin_image`]).
+#[cfg(native)]
+#[derive(Debug)]
+pub struct PendingImage {
+	size:   [u32; 2],
+	texels: flume::Receiver<Option<Vec<u8>>>,
+}
+
+#[cfg(native)]
+impl PendingImage {
+	/// Whether [`Self::finish`] returns at once.
+	pub fn ready(&self) -> bool {
+		// Disconnected: the frame could not be drawn, or the courier panicked.
+		!self.texels.is_empty() || self.texels.is_disconnected()
+	}
+
+	/// The image (straight alpha), once the GPU drew it: waits for that
+	/// unless it is [`Self::ready`]. Transparent when it could not be drawn or
+	/// read.
+	pub fn finish(self) -> crate::Image {
+		straight_image(self.size, self.texels.recv().ok().flatten())
+	}
+}
+
+/// The image of premultiplied `texels`, transparent without them.
+#[cfg(native)]
+fn straight_image([width, height]: [u32; 2], texels: Option<Vec<u8>>) -> crate::Image {
+	let pixels = match texels {
+		Some(texels) => {
+			let mut pixels = Rgba8::vec_from_bytes(texels);
+			for pixel in &mut pixels {
+				*pixel = PremulRgba8(pixel.0).unpremultiply();
+			}
+			pixels
+		},
+		None => vec![Rgba8::TRANSPARENT; (width * height) as usize],
+	};
+	crate::Image { width, height, pixels }
+}
+
 /// Premultiplied GPU pixels and their sampling binding, not yet registered with
 /// a renderer.
 ///
@@ -499,40 +555,43 @@ struct FreeImages {
 }
 
 impl FreeImages {
-	/// Keeps `entry` for reuse, dropping the oldest beyond the byte budget.
+	/// Keeps `entry` for reuse, discarding the oldest beyond the byte budget.
 	fn put(&mut self, entry: ImageEntry) {
 		let bytes = entry.bytes();
 		if bytes > FREE_IMAGE_BYTES {
+			discard([entry]);
 			return;
 		}
 		self.bytes += bytes;
 		self.entries.push_back((entry, web_time::Instant::now()));
-		while self.bytes > FREE_IMAGE_BYTES {
-			let Some((old, _)) = self.entries.pop_front() else {
-				break;
-			};
+		discard(std::iter::from_fn(|| {
+			let (old, _) = self
+				.entries
+				.pop_front_if(|_| self.bytes > FREE_IMAGE_BYTES)?;
 			self.bytes -= old.bytes();
-		}
+			Some(old)
+		}));
 	}
 
-	/// Drops the images freed too long before `now`. Returns how long until
-	/// the next one goes (`None`: none is left).
+	/// Discards the images freed too long before `now`. Returns how long
+	/// until the next one goes (`None`: none is left).
 	fn age(&mut self, now: web_time::Instant) -> Option<std::time::Duration> {
-		while let Some((old, _)) = self
-			.entries
-			.pop_front_if(|(_, since)| spare_for(*since, now).is_none())
-		{
+		discard(std::iter::from_fn(|| {
+			let (old, _) = self
+				.entries
+				.pop_front_if(|(_, since)| spare_for(*since, now).is_none())?;
 			self.bytes -= old.bytes();
-		}
+			Some(old)
+		}));
 		self
 			.entries
 			.front()
 			.and_then(|(_, since)| spare_for(*since, now))
 	}
 
-	/// Drops every image kept for reuse.
+	/// Discards every image kept for reuse.
 	fn clear(&mut self) {
-		self.entries.clear();
+		discard(self.entries.drain(..));
 		self.bytes = 0;
 	}
 
@@ -946,8 +1005,8 @@ pub(crate) enum Held {
 	/// frame.
 	Window(web_time::Instant),
 	/// A side render into the scratch canvas of this size
-	/// ([`Renderer::render_to_texture`]): it and the fragment canvases it
-	/// planned end theirs.
+	/// ([`Renderer::render_to_texture`], [`Renderer::begin_image`]): it and
+	/// the fragment canvases it planned end theirs.
 	Side([u32; 2]),
 }
 
@@ -1123,11 +1182,10 @@ pub struct Renderer {
 	pub(crate) held:          Option<Held>,
 	/// Time (ms) this thread waited for such frames since the last present.
 	waited_ms:                f64,
-	/// The last command buffer committed as the latest window frame began
-	/// drawing: every earlier window frame's work is at or below it
-	/// ([`Self::gpu_behind`]).
-	#[cfg(any(target_os = "macos", target_os = "ios"))]
-	frames_before:            u64,
+	/// The last submission made as each of the latest window frames began
+	/// drawing, oldest first: every window frame before that one is at or
+	/// below it ([`Self::gpu_behind`]).
+	frames_before:            [u64; FRAMES_BEHIND + 1],
 	/// `Warm::ready_epoch` observed when the last window frame skipped an
 	/// effect still compiling in phase 2; `Some(_)` causes
 	/// [`Self::pipelines_landed`] to report once a background shader lands.
@@ -3580,8 +3638,7 @@ impl Renderer {
 			#[cfg(any(windows, target_os = "linux"))]
 			held: None,
 			waited_ms: 0.0,
-			#[cfg(any(target_os = "macos", target_os = "ios"))]
-			frames_before: 0,
+			frames_before: [0; FRAMES_BEHIND + 1],
 			#[cfg(native)]
 			pending_pipeline_epoch: None,
 			#[cfg(native)]
@@ -3676,7 +3733,7 @@ impl Renderer {
 			"render options changed"
 		);
 		if samples != self.samples() {
-			self.multisampled = None;
+			discard(self.multisampled.take());
 			let sh = shared_mut(&mut self.sh);
 			sh.pipes.drawables.retain(|r| r.samples == 1);
 			sh.pipes.blit_over.retain(|&(_, n), _| n == 1);
@@ -3992,7 +4049,7 @@ impl Renderer {
 			#[cfg(native)]
 			self.root.device.retire_completed();
 			self.ended = None;
-			self.multisampled = None;
+			discard(self.multisampled.take());
 			if self.drawn.is_none() {
 				self.root.rest(&self.sh, ended);
 			}
@@ -4044,7 +4101,7 @@ impl Renderer {
 		#[cfg(native)]
 		self.root.device.retire_completed();
 		self.ended = None;
-		self.multisampled = None;
+		discard(self.multisampled.take());
 		let now = web_time::Instant::now();
 		if self.drawn.is_some() {
 			self.root.release_targets(&self.sh, now);
@@ -4060,13 +4117,12 @@ impl Renderer {
 	/// one goes. Between frames.
 	pub(crate) fn trim_spares(&mut self, now: web_time::Instant) -> Option<std::time::Duration> {
 		let recycler = &self.sh.recycler;
-		self.scratch.retain_mut(|s| {
-			let keep = spare_for(s.used, now).is_some();
-			if !keep {
-				s.canvas.recycle_into(recycler, s.used);
-			}
-			keep
-		});
+		for s in self
+			.scratch
+			.extract_if(.., |s| spare_for(s.used, now).is_none())
+		{
+			s.canvas.recycle_into(recycler, s.used);
+		}
 		let scratch = self
 			.scratch
 			.iter()
@@ -4162,7 +4218,7 @@ impl Renderer {
 		if self.submitting() {
 			return false;
 		}
-		self.begin_window_frame(gpu);
+		self.drop_drawn(gpu);
 		let Some(placement) = Placement::of(surface) else {
 			return false;
 		};
@@ -4189,7 +4245,7 @@ impl Renderer {
 		scale: f32,
 		clear: Rgba,
 	) -> Presented {
-		self.begin_window_frame(gpu);
+		self.drop_drawn(gpu);
 		let Some(placement) = Placement::of(surface) else {
 			return Presented::Hidden;
 		};
@@ -4456,22 +4512,24 @@ impl Renderer {
 	}
 
 	/// Whether the GPU still runs a window frame older than the last one
-	/// drawn ([`Self::draw`], [`Self::render_surface`]). Another frame drawn
-	/// now would queue behind both: with frames heavier on the GPU than a
-	/// refresh, a window drawing every refresh grows a backlog that delays
-	/// every present and readback more and more, so it draws none while
-	/// this holds and the frame rate settles at what the GPU sustains.
-	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	/// drawn ([`Self::draw`], [`Self::render_surface`]) and the
+	/// [`FRAMES_BEHIND`] before it. Another frame drawn now would queue behind
+	/// them all: with frames heavier on the GPU than a refresh, a window
+	/// drawing every refresh grows a backlog that delays every present and
+	/// readback more and more, and one drawing while the GPU is stuck ends up
+	/// waiting for it on this thread (a Vulkan stream whose every region is
+	/// still read). So it draws none while this holds. Never blocks; always
+	/// false where the backend counts no submissions.
 	pub fn gpu_behind(&self, gpu: &Gpu) -> bool {
-		gpu.device.completed() < self.frames_before
+		gpu.device.completed() < self.frames_before[0]
 	}
 
 	/// Whether the next window frame is shown ahead ([`SHOW_AHEAD`]): not a
 	/// window's first frames, which are submitted and presented on the
 	/// caller's thread, inside its setup's error scopes
 	/// ([`Fragments::end_setup`]), nor one `surface` presents inside its Core
-	/// Animation transaction. On Linux only Vulkan needs the courier (OpenGL
-	/// submits and swaps on its own worker thread).
+	/// Animation transaction. On Linux only Vulkan needs the courier for them
+	/// (OpenGL submits and swaps on its own worker thread).
 	#[cfg(native)]
 	#[cfg_attr(
 		not(any(target_os = "macos", target_os = "ios", target_os = "linux")),
@@ -4539,16 +4597,6 @@ impl Renderer {
 			&& let Some(Work { rendered, commands }) = drawn.work.take()
 		{
 			rendered.submit(&gpu.device, commands, None);
-		}
-	}
-
-	/// Ends the window frame drawn before, if any ([`Self::drop_drawn`]),
-	/// and notes the work committed up to here for [`Self::gpu_behind`].
-	fn begin_window_frame(&mut self, gpu: &Gpu) {
-		self.drop_drawn(gpu);
-		#[cfg(any(target_os = "macos", target_os = "ios"))]
-		{
-			self.frames_before = gpu.device.committed();
 		}
 	}
 
@@ -4718,7 +4766,9 @@ impl Renderer {
 		out
 	}
 
-	/// Plans the window frame and records every pass not needing the drawable.
+	/// Plans the window frame and records every pass not needing the drawable,
+	/// once the frame before was submitted ([`Self::drop_drawn`]). Notes what
+	/// was submitted up to here for [`Self::gpu_behind`].
 	fn draw_frame(
 		&mut self,
 		gpu: &Gpu,
@@ -4731,6 +4781,8 @@ impl Renderer {
 		encoding: Encoding,
 	) {
 		let Placement { size: [w, h], origin, format, .. } = placement;
+		self.frames_before.rotate_left(1);
+		self.frames_before[FRAMES_BEHIND] = gpu.device.committed();
 		#[cfg(native)]
 		if placement.opaque.is_some()
 			&& let Some(window) = self.window_msaa.get_mut()
@@ -5145,7 +5197,7 @@ impl Renderer {
 					.min_by_key(|(_, s)| s.used)
 					.map(|(i, _)| i)
 			{
-				let mut old = self.scratch.swap_remove(oldest);
+				let old = self.scratch.swap_remove(oldest);
 				old.canvas.recycle_into(&self.sh.recycler, old.used);
 			}
 			tracing::debug!(width = px[0], height = px[1], "scratch canvas created");
@@ -5239,16 +5291,23 @@ impl Renderer {
 		#[cfg(any(windows, target_os = "linux"))]
 		if !cfg!(target_os = "linux") || gpu.api() == gpu::Api::Vulkan {
 			self.fragments.submit_ahead(&gpu.device, rendered, commands);
-			self.count_side_render(i);
-			if self.fragments.handed_off() {
-				self.held = Some(Held::Side(self.scratch[i].px));
-			} else {
-				// Submitted here: a window setting up, or no courier thread.
-				self.end_side_render(Some(i));
-			}
+			self.sent_side_render(i);
 			return;
 		}
 		self.submit_side_render(gpu, commands, i, rendered);
+	}
+
+	/// Counts the side render into the scratch canvas `i` given to the
+	/// courier, and leaves ending its frame to [`Self::finish_shown`].
+	#[cfg(any(windows, target_os = "linux"))]
+	fn sent_side_render(&mut self, i: usize) {
+		self.count_side_render(i);
+		if self.fragments.handed_off() {
+			self.held = Some(Held::Side(self.scratch[i].px));
+		} else {
+			// Submitted here: a window setting up, or no courier thread.
+			self.end_side_render(Some(i));
+		}
 	}
 
 	/// Counts a side render into the scratch canvas `i` in the timings.
@@ -5436,19 +5495,58 @@ impl Renderer {
 		scale: f32,
 		clear: Rgba,
 	) -> crate::Image {
-		let w = width_px.clamp(1, self.sh.max_dim);
-		let h = height_px.clamp(1, self.sh.max_dim);
-		let pixels = match self.read_scene_rgba(gpu, scene, glyphs, [w, h], scale, clear) {
-			Some(texels) => {
-				let mut pixels = Rgba8::vec_from_bytes(texels);
-				for pixel in &mut pixels {
-					*pixel = PremulRgba8(pixel.0).unpremultiply();
-				}
-				pixels
-			},
-			None => vec![Rgba8::TRANSPARENT; (w * h) as usize],
+		let size = [width_px, height_px].map(|side| side.clamp(1, self.sh.max_dim));
+		straight_image(size, self.read_scene_rgba(gpu, scene, glyphs, size, scale, clear))
+	}
+
+	/// [`Self::render_to_image`] for a window's own thread: on Linux and
+	/// Windows the courier thread submits this frame, waits for the GPU and
+	/// reads the pixels back, so the caller waits for neither. That goes for
+	/// OpenGL too, whose own worker thread takes window frames without the
+	/// courier but answers a read only after everything queued before it. A
+	/// software GPU can take seconds, and a Vulkan one also holds whoever
+	/// makes or frees a texture until then, so the canvases end their frame
+	/// only once the image is read. [`Self::submitting`] holds until then,
+	/// and [`Self::when_landed`] tells. Elsewhere the image is ready on
+	/// return.
+	#[cfg(native)]
+	#[expect(clippy::too_many_arguments, reason = "one frame's full inputs")]
+	pub fn begin_image(
+		&mut self,
+		gpu: &Gpu,
+		scene: &Scene,
+		glyphs: &mut dyn GlyphSource,
+		width_px: u32,
+		height_px: u32,
+		scale: f32,
+		clear: Rgba,
+	) -> PendingImage {
+		let size = [width_px, height_px].map(|side| side.clamp(1, self.sh.max_dim));
+		let _span = tracing::trace_span!("begin_image", width = size[0], height = size[1]).entered();
+		let (into, texels) = flume::bounded(1);
+		let pending = PendingImage { size, texels };
+		let Some((commands, i, rendered)) = self.side_render(gpu, scene, glyphs, size, scale, clear)
+		else {
+			return pending;
 		};
-		crate::Image { width: w, height: h, pixels }
+		let Some(texture) = self.scratch[i].canvas.frame_texture().cloned() else {
+			self.submit_side_render(gpu, commands, i, rendered);
+			return pending;
+		};
+		let read = Readback { texture, size, into };
+		#[cfg(any(windows, target_os = "linux"))]
+		{
+			self
+				.fragments
+				.read_ahead(&gpu.device, rendered, commands, read);
+			self.sent_side_render(i);
+		}
+		#[cfg(not(any(windows, target_os = "linux")))]
+		{
+			self.submit_side_render(gpu, commands, i, rendered);
+			read.run(&gpu.device);
+		}
+		pending
 	}
 
 	/// Hands the offscreen canvases side renders keep for reuse to the
@@ -5457,7 +5555,7 @@ impl Renderer {
 	/// targets do not stay allocated while the window idles.
 	pub fn release_side_canvases(&mut self) {
 		let recycler = &self.sh.recycler;
-		for mut scratch in self.scratch.drain(..) {
+		for scratch in self.scratch.drain(..) {
 			scratch.canvas.recycle_into(recycler, scratch.used);
 		}
 	}

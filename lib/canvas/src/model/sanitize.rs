@@ -21,6 +21,8 @@
 //! - Stroke widths, ink sizes and head sizes: 0 to [`MAX_WIDTH`]; not finite:
 //!   `2` for a stroke, `4` for ink, the stroke's for a head.
 //! - Font sizes: [`MIN_FONT`] to [`MAX_FONT`]; not finite: `18`.
+//! - Bold words: inside their text on char boundaries, in order and apart; none
+//!   where the whole text is bold.
 //! - Arrow label positions: `0..=1`; not finite: `0.5`.
 //! - A label's growth of its box or polygon (`grown`): `0` up to the shape's
 //!   extent on each axis; not finite: `0`.
@@ -33,7 +35,7 @@ use std::sync::Arc;
 
 use stencil_math::DVec2;
 
-use super::{Heads, InkPoint, Kind, Shape, Stroke, TextStyle};
+use super::{Heads, InkPoint, Kind, Label, Shape, Stroke, TextStyle};
 
 /// The largest coordinate or size magnitude, page or local units.
 pub const MAX_COORD: f64 = 1e9;
@@ -66,7 +68,7 @@ pub fn shape(shape: &mut Shape) {
 			g.h = coord(g.h);
 			g.grown = grown(g.grown, DVec2::new(g.w.abs(), g.h.abs()));
 			stroke(&mut g.stroke);
-			text_style(&mut g.label.style);
+			label(&mut g.label);
 		},
 		Kind::Line(l) => {
 			l.start = point(l.start);
@@ -96,7 +98,7 @@ pub fn shape(shape: &mut Shape) {
 				.fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), &q| (lo.min(q), hi.max(q)));
 			p.grown = grown(p.grown, (hi - lo).max(DVec2::ZERO));
 			stroke(&mut p.stroke);
-			text_style(&mut p.label.style);
+			label(&mut p.label);
 		},
 		Kind::Curve(c) => {
 			points(&mut c.points, MAX_POINTS);
@@ -116,6 +118,7 @@ pub fn shape(shape: &mut Shape) {
 			t.w = coord(t.w);
 			t.h = coord(t.h);
 			text_style(&mut t.style);
+			t.bold.sanitize(&t.text, &mut t.style);
 		},
 		Kind::Image(i) => {
 			i.w = coord(i.w);
@@ -170,6 +173,11 @@ fn heads(h: &mut Heads) {
 		.map(|s| s.clamp(0.0, MAX_WIDTH));
 }
 
+fn label(l: &mut Label) {
+	text_style(&mut l.style);
+	l.bold.sanitize(&l.text, &mut l.style);
+}
+
 fn text_style(s: &mut TextStyle) {
 	s.size = finite_or(s.size, TextStyle::default().size).clamp(MIN_FONT, MAX_FONT);
 }
@@ -215,7 +223,7 @@ fn decimate<T: Copy>(list: &[T], max: usize) -> Vec<T> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::model::{Color, Form, Geo, Id, Ink, Label, ZIndex};
+	use crate::model::{BoldSpans, Color, Form, Geo, Id, Ink, ZIndex};
 
 	fn ink(points: Vec<InkPoint>) -> Shape {
 		Shape::new(
@@ -253,6 +261,7 @@ mod tests {
 				label:      Label {
 					text:  "x".into(),
 					style: TextStyle { size: 1e10, ..TextStyle::default() },
+					bold:  BoldSpans::NONE,
 				},
 				fill_style: Default::default(),
 				grown:      DVec2::ZERO,

@@ -24,9 +24,10 @@ use stencil_hash::{HashMap, HashSet};
 use stencil_math::DVec2;
 
 use super::{
-	Align, Arrow, Asset, AssetId, Bind, Color, Crop, Curve, Dash, Easing, FORMAT, FillStyle, Form,
-	Geo, Head, Heads, Id, Ids, Image, Ink, InkPoint, Kind, Label, Line, Meta, Pen, Polygon,
-	Pressure, Route, Shape, Snapshot, Stroke, Swatch, Terminal, Text, TextStyle, VAlign, ZIndex,
+	Align, Arrow, Asset, AssetId, Bind, BoldSpans, Color, Crop, Curve, Dash, Easing, FORMAT,
+	FillStyle, Form, Geo, Head, Heads, Id, Ids, Image, Ink, InkPoint, Kind, Label, Line, Meta, Pen,
+	Polygon, Pressure, Route, Shape, Snapshot, Stroke, Swatch, Terminal, Text, TextStyle, VAlign,
+	ZIndex,
 };
 
 /// The newest native snapshot version the Rust engine wrote.
@@ -431,6 +432,7 @@ impl<'a> Import<'a> {
 							),
 							..TextStyle::default()
 						},
+						bold:  BoldSpans::NONE,
 					},
 					fill_style: FillStyle::Solid,
 					grown: DVec2::new(0.0, grow.min(h.abs())),
@@ -570,6 +572,7 @@ impl<'a> Import<'a> {
 				},
 				// The Rust engine's default; TS text had no such field.
 				autosize: p.get("autosize").and_then(Value::as_bool).unwrap_or(true),
+				bold:     BoldSpans::NONE,
 			}),
 			"image" => {
 				let Some(src) = p.get("src").and_then(Value::as_str) else {
@@ -632,6 +635,7 @@ impl<'a> Import<'a> {
 							bold: true,
 							..TextStyle::default()
 						},
+						bold:  BoldSpans::NONE,
 					},
 					fill_style: Default::default(),
 					grown:      DVec2::ZERO,
@@ -826,6 +830,7 @@ fn label(props: &Map<String, Value>) -> Label {
 			italic:    flag(props, &["textItalic"]),
 			underline: flag(props, &["textUnderline"]),
 		},
+		bold:  BoldSpans::NONE,
 	}
 }
 

@@ -29,8 +29,8 @@ use crate::{
 	doc::Doc,
 	geom::DRect,
 	model::{
-		Align, Asset, AssetId, Change, Id, Image, Kind, Op, Shape, Snapshot, Text, TextStyle, ZIndex,
-		sanitize,
+		Align, Asset, AssetId, BoldSpans, Change, Id, Image, Kind, Op, Shape, Snapshot, Styled, Text,
+		TextStyle, ZIndex, sanitize,
 	},
 };
 
@@ -627,18 +627,19 @@ fn paste_text(core: &mut Core, text: &str, at: DVec2, measure: &mut dyn Measure)
 	} else {
 		(f64::from(style.size) * TEXT_WRAP_EM).min(room)
 	};
-	let natural = measure.measure(&text, &style, look, None);
+	let natural = measure.measure(Styled::plain(&text, &style), look, None);
 	if lines || natural.x > wrap {
 		style.align = Align::Start;
 	}
 	let (w, h, autosize) = if natural.x > wrap {
-		(wrap, measure.measure(&text, &style, look, Some(wrap)).y.max(1.0), false)
+		let wrapped = measure.measure(Styled::plain(&text, &style), look, Some(wrap));
+		(wrap, wrapped.y.max(1.0), false)
 	} else {
 		(natural.x.max(1.0), natural.y.max(1.0), true)
 	};
 	let top = visible.y + TEXT_TOP / core.camera.zoom;
 	let center = at.with_y(at.y.max(top + h * 0.5));
-	let kind = Kind::Text(Text { text, w, h, style, autosize });
+	let kind = Kind::Text(Text { text, w, h, style, bold: BoldSpans::NONE, autosize });
 	let shape = core.new_shape(kind, DVec2::ZERO);
 	let placed = Shape { x: -w * 0.5, y: -h * 0.5, parent: None, rotation: 0.0, ..shape };
 	!insert(core, &[placed], &[], center).is_empty()
@@ -731,7 +732,8 @@ pub(super) mod tests {
 	struct Mono;
 
 	impl Measure for Mono {
-		fn measure(&mut self, text: &str, style: &TextStyle, _: Look, width: Option<f64>) -> DVec2 {
+		fn measure(&mut self, text: Styled<'_>, _: Look, width: Option<f64>) -> DVec2 {
+			let Styled { text, style, .. } = text;
 			let size = f64::from(style.size);
 			let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f64;
 			let lines = text.lines().count().max(1) as f64;
@@ -786,7 +788,14 @@ pub(super) mod tests {
 	fn imported_autosized_text_fits_its_text() {
 		let mut ed = editor(Vec::new());
 		let style = TextStyle::default();
-		let text = Text { text: "hello".into(), w: 0.0, h: 0.0, style, autosize: true };
+		let text = Text {
+			text: "hello".into(),
+			w: 0.0,
+			h: 0.0,
+			style,
+			autosize: true,
+			bold: BoldSpans::NONE,
+		};
 		let shapes = vec![Shape::new(Id(1), ZIndex::first(), Kind::Text(text))];
 		let import = Import { shapes, assets: Vec::new() };
 		assert!(ed.paste(Paste::Shapes(import), None, &mut Mono));
@@ -801,7 +810,14 @@ pub(super) mod tests {
 	fn imported_fixed_width_text_takes_the_height_it_wraps_to() {
 		let mut ed = editor(Vec::new());
 		let style = TextStyle::default();
-		let text = Text { text: "hello".into(), w: 18.0, h: 0.0, style, autosize: false };
+		let text = Text {
+			text: "hello".into(),
+			w: 18.0,
+			h: 0.0,
+			style,
+			autosize: false,
+			bold: BoldSpans::NONE,
+		};
 		let shapes = vec![Shape::new(Id(1), ZIndex::first(), Kind::Text(text))];
 		let import = Import { shapes, assets: Vec::new() };
 		assert!(ed.paste(Paste::Shapes(import), None, &mut Mono));

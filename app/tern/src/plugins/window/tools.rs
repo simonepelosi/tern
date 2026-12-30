@@ -39,6 +39,7 @@ pub(super) fn install(vm: &Vm) -> mlua::Result<()> {
 mod tests {
 	use tern_plugins::{
 		manifest::{self, Package, Paths},
+		sources::Sources,
 		vm::Children,
 	};
 
@@ -68,7 +69,7 @@ mod tests {
 		let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 		let plugin = WindowPlugin::start(
 			&package,
-			"window.luau",
+			Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 			&paths,
 			"test",
 			stencil_thread::Wake::Noop,

@@ -916,8 +916,9 @@ impl Host {
 
 	/// Whether [`create_webview`](Self::create_webview) can make a page
 	/// without waiting for the engine's sandbox to be tried, which takes a
-	/// child process. The first call starts the trial on a worker; every
-	/// window gets an [`App::wake`](crate::App::wake) once it is done.
+	/// child process, or for its libraries to be read from the disk. The first
+	/// call starts both on a worker; every window gets an
+	/// [`App::wake`](crate::App::wake) once they are done.
 	#[cfg(feature = "webview")]
 	pub fn webviews_ready(&self) -> bool {
 		let waker = Arc::clone(&self.win.shared.waker);

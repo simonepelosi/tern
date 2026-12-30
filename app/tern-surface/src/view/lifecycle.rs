@@ -52,6 +52,7 @@ impl View {
 				covered:       false,
 				folds:         HashMap::default(),
 				fold_scan:     fold::Scan::default(),
+				fold_stats:    fold::Stats::default(),
 				fold_touched:  HashSet::default(),
 				fold_index:    fold::Index::default(),
 				fold_closed:   fold::Closed::default(),
@@ -601,6 +602,7 @@ impl View {
 		decos |= sync_notes(&mut cx);
 		decos |= sync_provider(&mut cx);
 		decos |= sync_ask_bar(&mut cx);
+		changed |= dialog::sync_ask(&mut cx);
 		decos |= crate::rewind::sync(&mut cx);
 		// The bar holds other decos, or its items measure anew: fit it again.
 		if decos || reflow {
@@ -1167,8 +1169,8 @@ impl View {
 			kinds::web::discard(ui, &mut st.resources.webs, m);
 		}
 		kinds::web::clear(ui, &mut st.resources.webs, st.regions);
-		// A virtualized fold retains detached heads/lines for its next
-		// mount. They are not descendants of the regions we discard below.
+		// A head's pictures and held steps, and the line of a step that shows
+		// none, can be detached: no descendants of the regions discarded below.
 		for head in std::mem::take(&mut st.transcript.folds).into_values() {
 			head.remove(ui, st);
 		}

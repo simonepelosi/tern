@@ -25,8 +25,8 @@
 //! - **Chrome.** Menus and popovers around the document (slash menu, bubble
 //!   bar, block handle, link card, source popovers, language chip, drops) plug
 //!   in at the dispatch points of [`chrome`].
-//! - **Find.** The code view's find bar searches the text the view draws
-//!   ([`find`]).
+//! - **Find.** The code view's find bar searches and replaces the text the view
+//!   draws ([`find`]).
 //!
 //! **DOM.** `div.mde` (the scroller) holds `div.mde-col` (the reading
 //! column), which holds the editor's view root (`div.md`, the focus node
@@ -392,7 +392,7 @@ impl MarkdownEditor {
 		let find_host = ui.create(Tag::Div);
 		ui.append(parent, find_host);
 		ui!(patch ui, find_host => <div class="ed-findhost"/>);
-		let find = FindBar::mount(ui, find_host, stencil_code::find::FindSkin::EDITOR, false);
+		let find = FindBar::mount(ui, find_host, stencil_code::find::FindSkin::EDITOR, true);
 		ui.set_state(find_host, FindRoot(root));
 		ui.receive_action::<FindAction>(find_host, on_find_action);
 		let view = Self {

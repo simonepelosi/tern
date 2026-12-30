@@ -51,7 +51,7 @@ impl<'a, 'input> SelectorTree for SvgSelectorTree<'a, 'input> {
 		iter::successors(node.prev_sibling_element(), Node::prev_sibling_element)
 	}
 
-	fn following(&self, node: Self::Element) -> impl Iterator<Item = Self::Element> {
+	fn following(&self, node: Self::Element) -> impl Iterator<Item = Self::Element> + Clone {
 		iter::successors(node.next_sibling_element(), Node::next_sibling_element)
 	}
 

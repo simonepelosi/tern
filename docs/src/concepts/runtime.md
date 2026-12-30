@@ -59,6 +59,10 @@ plugin directory:
   cached result. A file that requires the same string again gets it without
   touching the disk, so `require` inside a handler is cheap after the first
   call.
+- A window half's modules are read before its entry runs (`.luau` and `.lua`
+  files up to 8 directories deep, 10,000 directory entries and 8 MiB in all),
+  so a later `require` gets the module as it was then. One left out is read
+  from the disk when it is required.
 
 Chunks are named after their absolute path, so error messages and
 tracebacks name the file and line.

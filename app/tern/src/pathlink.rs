@@ -541,6 +541,18 @@ pub enum Kind {
 	Missing,
 }
 
+impl Kind {
+	/// What `path` is on this machine. It answers when the disk does: never
+	/// ask on the window's thread.
+	pub fn of(path: &Path) -> Self {
+		match std::fs::metadata(path) {
+			Ok(meta) if meta.is_dir() => Self::Dir,
+			Ok(_) => Self::File,
+			Err(_) => Self::Missing,
+		}
+	}
+}
+
 /// Past this many remembered answers for a host, all of its are forgotten.
 const KEEP: usize = 256;
 
@@ -694,11 +706,7 @@ fn work(asks: &Receiver<PathBuf>, answers: &Sender<(PathBuf, Kind)>, wake: &Wake
 		}
 		let _span = tracing::trace_span!("path_link_batch", count = batch.len()).entered();
 		for path in batch {
-			let kind = match std::fs::metadata(&path) {
-				Ok(meta) if meta.is_dir() => Kind::Dir,
-				Ok(_) => Kind::File,
-				Err(_) => Kind::Missing,
-			};
+			let kind = Kind::of(&path);
 			if answers.send((path, kind)).is_err() {
 				return;
 			}

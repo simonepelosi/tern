@@ -50,6 +50,7 @@ pub mod secrets;
 mod shared;
 #[cfg(feature = "spelling")]
 pub mod spelling;
+mod theme_cursors;
 #[cfg(feature = "tray")]
 mod tray;
 mod wayland;

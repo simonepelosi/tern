@@ -565,8 +565,8 @@ fn drop_mounted(
 	}
 	if taken {
 		// The head and lines of a run ([`crate::fold`]) before a call of a
-		// packed column outlive that column: taken out, they seat again with
-		// the call when it scrolls back.
+		// packed column are the fold's to drop: taken out, they seat again if
+		// the call mounts in another element by the time it looks.
 		let run =
 			|&deco: &NodeId| ui.has_class(deco, "sf-work-head") || ui.has_class(deco, "sf-work-line");
 		if ui.projected_prefix(m.el).iter().any(run)

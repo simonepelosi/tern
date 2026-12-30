@@ -346,7 +346,7 @@ fn figure(
 	let line = crate::model::Stroke { width: width_of(drawing), ..stroke(core) };
 	let (kind, center) = match found.kind {
 		recognize::Kind::Geo { form, w, h } => {
-			let label = Label { text: String::new(), style: core.style.text };
+			let label = Label::new(String::new(), core.style.text);
 			let fill = core.style.fill.filter(|_| !form.is_open());
 			let fill_style = core.style.fill_style;
 			let geo = Geo { form, w, h, stroke: line, fill, label, fill_style, grown: DVec2::ZERO };

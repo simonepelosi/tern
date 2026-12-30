@@ -117,6 +117,7 @@ pub(crate) trait Handler {
 	fn sos(&mut self, data: &[u8]);
 	/// Whether [`Parser::advance_yielding`] should stop immediately after the
 	/// last step and return the consumed byte count.
+	#[cfg(native)]
 	fn should_yield(&self) -> bool {
 		false
 	}
@@ -1202,6 +1203,7 @@ impl Parser {
 
 	/// Like [`Self::advance`], stopping right after any step where
 	/// `handler.should_yield()` becomes true and returning the bytes consumed.
+	#[cfg(native)]
 	pub(crate) fn advance_yielding<H: Handler>(&mut self, handler: &mut H, bytes: &[u8]) -> usize {
 		self.apc_ends.clear();
 		let mut at = 0;

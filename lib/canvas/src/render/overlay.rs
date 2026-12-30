@@ -15,7 +15,7 @@ use super::entry::to_gfx;
 use crate::{
 	doc::Doc,
 	geom::{self, DRect},
-	model::{Id, Look, TextStyle},
+	model::{Id, Look, Styled, TextStyle},
 	overlay::{CropBox, Guide, Overlay, Pill, Selection, Shadow, Tip, TipKind, wrap_bar},
 	text::{self, TextLayout},
 	theme::Theme,
@@ -649,7 +649,7 @@ fn pill_draw(cx: &mut Chromes<'_>, pill: &Pill, cache: &mut PillCache) {
 	}
 	if cache.laid.as_ref().is_none_or(|(t, _)| *t != pill.text) {
 		let style = TextStyle { size: PILL_SIZE, ..TextStyle::default() };
-		let laid = text::layout(cx.fonts, &pill.text, &style, Look::Clean, None);
+		let laid = text::layout(cx.fonts, Styled::plain(&pill.text, &style), Look::Clean, None);
 		cache.laid = Some((pill.text.clone(), laid));
 	}
 	let Some((_, laid)) = &cache.laid else {

@@ -26,9 +26,9 @@
 //! window that takes opens as [`Reply::OpenCall`], and each of the window's
 //! [`Request::OpenAnswer`]s goes back as [`Reply::Open`] until the call
 //! ends: on `failed`, `closed`, `transferred` (`tern download`, `tern
-//! upload`), or `opened` when the request does not `wait`. A window
-//! leaving ends its calls as `failed`; with no window to take it, the CLI
-//! hears `{"unrouted":true}` at once and opens itself.
+//! upload`), `drafted` (`tern mcp`), or `opened` when the request does not
+//! `wait`. A window leaving ends its calls as `failed`; with no window to
+//! take it, the CLI hears `{"unrouted":true}` at once and opens itself.
 //!
 //! And the control relay: a CLI's [`Request::Control`] (`tern ctl` in a
 //! daemon pane) goes to the local window showing that pane as
@@ -259,8 +259,9 @@ impl Relay {
 	/// Client `from`'s answer `reply` (`open::Reply` JSON) to open call
 	/// `call`: the frame for the CLI that asked, only from the window the
 	/// call went to (anything else is dropped). The call ends on `failed`,
-	/// `closed`, `transferred`, or `opened` when the request does not wait;
-	/// an answer that is not JSON reaches the CLI as `failed` and ends it.
+	/// `closed`, `transferred`, `drafted`, or `opened` when the request does
+	/// not wait; an answer that is not JSON reaches the CLI as `failed` and
+	/// ends it.
 	pub(super) fn open_answer(&mut self, from: u64, call: u64, reply: String) -> Option<Frame> {
 		let _span = tracing::trace_span!("open_reply", id = call, bytes = reply.len()).entered();
 		let opening = self.opens.get(&call)?;
@@ -280,7 +281,7 @@ impl Relay {
 				tracing::warn!(id = call, "malformed open reply");
 				(open_failed("the Tern window's answer is not JSON"), true)
 			},
-			Some("failed" | "closed" | "transferred") => (reply, true),
+			Some("failed" | "closed" | "transferred" | "drafted") => (reply, true),
 			Some("opened") => (reply, !wait),
 			Some(_) => (reply, false),
 		};

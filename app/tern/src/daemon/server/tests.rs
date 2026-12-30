@@ -340,6 +340,12 @@ fn host_plugins_hear_the_directory_at_each_command_start() {
 
 	let mut session = Session::new(Settings::default(), dir.path().to_owned(), true);
 	session.reload_plugins();
+	let until = Instant::now() + Duration::from_secs(5);
+	while !session.plugins_quiet() {
+		assert!(Instant::now() < until, "standalone plugin did not start");
+		session.poll();
+		thread::sleep(Duration::from_millis(5));
+	}
 	let id = session.focus_id().unwrap();
 	let inbox = Inbox::new();
 	let screen = stencil_term::Screen::new(80, 24);

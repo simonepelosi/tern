@@ -39,8 +39,10 @@ use super::{
 
 /// A grammar set and the swap that made it current.
 pub struct Grammars {
-	/// The grammars.
+	/// The grammars, the user's ([`user_languages`]) after the built-in ones.
 	set:        SyntaxSet,
+	/// How many of them are built in.
+	builtin:    usize,
 	/// The [`generation`] it was swapped in at (0: the set at launch).
 	#[cfg(native)]
 	generation: u64,
@@ -191,14 +193,17 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static CURRENT: LazyLock<RwLock<Arc<Grammars>>> = LazyLock::new(|| {
 	let mut sources = SOURCES.lock();
 	let files = read_grammar_files(&std::mem::take(&mut sources.pending));
-	let set = build(&files);
+	let grammars = build(&files, 0);
 	sources.loaded = Some(fingerprint(&files));
-	RwLock::new(Arc::new(Grammars { set, generation: 0 }))
+	RwLock::new(Arc::new(grammars))
 });
 
 #[cfg(wasm)]
-static CURRENT: LazyLock<Arc<Grammars>> =
-	LazyLock::new(|| Arc::new(Grammars { set: stencil_syntax::load() }));
+static CURRENT: LazyLock<Arc<Grammars>> = LazyLock::new(|| {
+	let set = stencil_syntax::load();
+	let builtin = set.syntaxes().len();
+	Arc::new(Grammars { set, builtin })
+});
 
 /// The current grammars.
 pub fn current() -> Arc<Grammars> {
@@ -256,14 +261,13 @@ pub fn user_syntaxes(sources: Vec<PathBuf>) -> bool {
 	if *loaded == fingerprint {
 		return false;
 	}
-	let set = build(&files);
-	let (grammars, old) = {
+	// Only a swap moves the generation, and swaps serialize on `state`.
+	let grammars = Arc::new(build(&files, generation() + 1));
+	let old = {
 		let mut current = CURRENT.write();
-		let generation = current.generation + 1;
-		let grammars = Arc::new(Grammars { set, generation });
 		let old = std::mem::replace(&mut *current, Arc::clone(&grammars));
-		GENERATION.store(generation, Ordering::Release);
-		(grammars, old)
+		GENERATION.store(grammars.generation, Ordering::Release);
+		old
 	};
 	state.loaded = Some(fingerprint);
 	drop(state);
@@ -274,15 +278,16 @@ pub fn user_syntaxes(sources: Vec<PathBuf>) -> bool {
 	true
 }
 
-/// The built-in grammars plus those of `files`, in order: a later one wins a
-/// name or extension an earlier one or a built-in one has. A file that does
-/// not parse (a regex that does not compile included) is skipped with a
-/// warning.
+/// The built-in grammars plus those of `files`, in order, as the set of
+/// `generation`: a later one wins a name or extension an earlier one or a
+/// built-in one has. A file that does not parse (a regex that does not compile
+/// included) is skipped with a warning.
 #[cfg(native)]
-fn build(files: &[(PathBuf, Option<String>)]) -> SyntaxSet {
+fn build(files: &[(PathBuf, Option<String>)], generation: u64) -> Grammars {
 	let _span = tracing::debug_span!("load_syntaxes").entered();
 	let started = std::time::Instant::now();
 	let set = stencil_syntax::load();
+	let builtin = set.syntaxes().len();
 	let defs: Vec<SyntaxDefinition> = files
 		.iter()
 		.filter_map(|(path, src)| {
@@ -309,7 +314,7 @@ fn build(files: &[(PathBuf, Option<String>)]) -> SyntaxSet {
 		elapsed = ?started.elapsed(),
 		"grammar set loaded"
 	);
-	set
+	Grammars { set, builtin, generation }
 }
 
 /// The grammar files of `sources` in load order, with their contents
@@ -483,6 +488,32 @@ pub fn lookup(lang: &str) -> Option<Lang> {
 /// [`lookup`] in `set`.
 pub fn lookup_in(set: &Arc<Grammars>, lang: &str) -> Option<Lang> {
 	find_syntax(&set.set, lang).map(|syntax| Lang::of(set, syntax))
+}
+
+/// The languages of the user's grammars ([`user_syntaxes`]) in the current
+/// set, as a code block names them, in load order (none in the browser).
+///
+/// Each is a lowercase word [`lookup`] resolves to that grammar: its name,
+/// else the first of its extensions that does. A hidden grammar, or one no
+/// word reaches (a later grammar or an alias takes them all), is left out.
+pub fn user_languages() -> Vec<String> {
+	user_languages_in(&current())
+}
+
+/// [`user_languages`] of `grammars`.
+fn user_languages_in(grammars: &Grammars) -> Vec<String> {
+	let set = &grammars.set;
+	set.syntaxes()[grammars.builtin..]
+		.iter()
+		.filter(|syntax| !syntax.hidden)
+		.filter_map(|syntax| {
+			std::iter::once(&syntax.name)
+				.chain(&syntax.file_extensions)
+				.filter(|word| !word.contains(char::is_whitespace))
+				.find(|word| find_syntax(set, word).is_some_and(|found| std::ptr::eq(found, syntax)))
+				.map(|word| word.to_ascii_lowercase())
+		})
+		.collect()
 }
 
 /// The grammar for a file path.
@@ -1142,7 +1173,8 @@ mod tests {
 			 main:\n    - match: 'x'\n      push: nowhere\n",
 		);
 		write("notes.txt", "not a grammar");
-		let set = build(&read_grammar_files(&[dir.path().to_path_buf()]));
+		let grammars = Arc::new(build(&read_grammar_files(&[dir.path().to_path_buf()]), 0));
+		let set = &grammars.set;
 		let find = |token: &str| set.find_syntax_by_token(token).map(|s| s.name.as_str());
 		assert_eq!(find("zed"), Some("Zed"));
 		assert_eq!(find("ini"), Some("INI"));
@@ -1152,8 +1184,7 @@ mod tests {
 		assert_eq!(find("rs"), Some("Rust"));
 		let ini = set.find_syntax_by_token("ini").expect("INI");
 		assert_eq!(ini.file_extensions, ["ini"], "the user's INI replaced bat's");
-		let set = Arc::new(Grammars { set, generation: 0 });
-		let mut parser = lookup_in(&set, "zed").expect("Zed").fresh();
+		let mut parser = lookup_in(&grammars, "zed").expect("Zed").fresh();
 		let (tokens, parsed) = parser.highlight("widget # c\n");
 		assert!(parsed);
 		assert_eq!(tokens, [(Token::Keyword, 0..6), (Token::Comment, 7..10)]);
@@ -1199,7 +1230,7 @@ contexts:
 		pattern.regex = Regex::new("(".into());
 		let mut builder = SyntaxSetBuilder::new();
 		builder.add(grammar);
-		let set = Arc::new(Grammars { set: builder.build(), generation: 0 });
+		let set = Arc::new(Grammars { set: builder.build(), builtin: 0, generation: 0 });
 		let lang = lookup_in(&set, "Broken").expect("Broken");
 		let open = ">open\n";
 		let line = "text \"word\n";
@@ -1241,10 +1272,35 @@ contexts:
 		let file = dir.path().join("b.sublime-syntax");
 		std::fs::write(&file, widget_grammar("B", "wid", "keyword.b")).expect("a grammar");
 		let missing = dir.path().join("missing");
-		let set = build(&read_grammar_files(&[folder.clone(), file.clone(), missing.clone()]));
+		let set = build(&read_grammar_files(&[folder.clone(), file.clone(), missing.clone()]), 0).set;
 		assert_eq!(set.find_syntax_by_token("wid").map(|s| s.name.as_str()), Some("B"));
-		let set = build(&read_grammar_files(&[file, folder, missing]));
+		let set = build(&read_grammar_files(&[file, folder, missing]), 0).set;
 		assert_eq!(set.find_syntax_by_token("wid").map(|s| s.name.as_str()), Some("A"));
+	}
+
+	/// A user grammar is listed by a word a code block can name it with, and
+	/// only when that word highlights with it.
+	#[test]
+	fn user_languages_are_words_that_reach_their_grammar() {
+		let dir = tempfile::tempdir().expect("a temp dir");
+		let write = |file: &str, src: String| {
+			std::fs::write(dir.path().join(file), src).expect("a written grammar");
+		};
+		write("a.sublime-syntax", widget_grammar("Systemd", "service", "keyword.a"));
+		write("b.sublime-syntax", widget_grammar("Caddy Config", "Caddyfile", "keyword.b"));
+		// `sh` is an alias of the built-in Bash, and the name is two words.
+		write("c.sublime-syntax", widget_grammar("My Shell", "sh", "keyword.c"));
+		write(
+			"d.sublime-syntax",
+			widget_grammar("Partial", "partial", "keyword.d")
+				.replace("scope: source.partial", "hidden: true\nscope: source.partial"),
+		);
+		// The later of two grammars of one name takes it.
+		write("e.sublime-syntax", widget_grammar("Twice", "one", "keyword.e"));
+		write("f.sublime-syntax", widget_grammar("Twice", "two", "keyword.f"));
+		let grammars = build(&read_grammar_files(&[dir.path().to_path_buf()]), 0);
+		assert_eq!(user_languages_in(&grammars), ["systemd", "caddyfile", "one", "twice"]);
+		assert!(user_languages_in(&build(&[], 0)).is_empty(), "built-in grammars are not listed");
 	}
 
 	/// C++20 module extensions fall back to the built-in `C++` grammar when
@@ -1252,7 +1308,7 @@ contexts:
 	/// extensions still wins through [`language_in`].
 	#[test]
 	fn cpp_module_extensions_fall_back_to_cpp_and_respect_user_overrides() {
-		let builtin = Arc::new(Grammars { set: build(&[]), generation: 0 });
+		let builtin = Arc::new(build(&[], 0));
 		for path in [
 			"src/math.cppm",
 			"src/math.ixx",
@@ -1272,8 +1328,7 @@ contexts:
 		let file = dir.path().join("cpp-modules.sublime-syntax");
 		std::fs::write(&file, widget_grammar("C++ Modules", "ixx", "keyword.cppm"))
 			.expect("a grammar");
-		let custom =
-			Arc::new(Grammars { set: build(&read_grammar_files(&[file])), generation: 1 });
+		let custom = Arc::new(build(&read_grammar_files(&[file]), 1));
 		assert_eq!(
 			language_in(&custom, "src/math.ixx").map(|lang| lang.name().to_owned()),
 			Some(String::from("C++ Modules"))

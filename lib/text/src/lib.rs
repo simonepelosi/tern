@@ -87,10 +87,11 @@ pub use fonts::{
 	Kerning, LineHeight, TextStyle, TextTransform, family_key,
 };
 pub use layout::{
-	Align, BoxAlign, DominantBaseline, EllipsisAt, Exclusions, Fit, FitLines, FitMode, GlyphRun,
-	Glyphs, InlineItem, Line, OverEdge, OverflowWrap, Paragraph, ParagraphStyle, PlacedBox,
-	PlacedGlyph, RunGlyphs, Shaped, SpanStyle, TextBoxTrim, TextOrientation, UnderEdge, WhiteSpace,
-	Wrap, WritingMode, layout, layout_around, layout_shaped, relayout_shaped, shape,
+	Align, BOLD, BoxAlign, DominantBaseline, EllipsisAt, Exclusions, Fit, FitLines, FitMode,
+	GlyphRun, Glyphs, InlineItem, Line, OverEdge, OverflowWrap, Paragraph, ParagraphStyle,
+	PlacedBox, PlacedGlyph, RunGlyphs, Shaped, SpanStyle, TextBoxTrim, TextOrientation, UnderEdge,
+	WhiteSpace, Wrap, WritingMode, bold_items, layout, layout_around, layout_shaped,
+	relayout_shaped, shape,
 };
 #[cfg(dwrite)]
 pub use raster::Stripes;

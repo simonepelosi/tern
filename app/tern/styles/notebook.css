@@ -976,22 +976,10 @@
 		z-index: 9;
 		top: 8px;
 		right: 22px;
-		min-width: 380px;
-		max-width: calc(100% - 44px);
+		width: min(480px, calc(100% - 44px));
 		zoom: var(--tn-zoom, 1);
 		.tn-nb.sheeted & {
 			right: calc(var(--nb-sheet-w, 300px) / var(--tn-zoom, 1) + 22px);
-		}
-		.ed-rep {
-			padding-left: 26px;
-		}
-		.nb-find-more .ico {
-			width: 13px;
-			height: 13px;
-			transition: transform 0.18s var(--out);
-		}
-		&.rep .nb-find-more .ico {
-			transform: rotate(90deg);
 		}
 	}
 	.nb-find-err {

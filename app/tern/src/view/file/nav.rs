@@ -125,6 +125,22 @@ impl JumpHistory {
 		self.entries.get(self.cursor).cloned()
 	}
 
+	/// Moves to the nearest entry in `file` that way, as stepping there from
+	/// `current` would; stays put without one.
+	pub fn seek(&mut self, mut current: Option<JumpSpot>, forward: bool, file: &FileRef) {
+		let mut to = self.clone();
+		while let Some(spot) = if forward {
+			to.forward()
+		} else {
+			to.back(current.take())
+		} {
+			if spot.file == *file {
+				*self = to;
+				return;
+			}
+		}
+	}
+
 	/// Remaps every entry belonging to `file` through `changes` and refreshes
 	/// its `line`/`col`.
 	pub fn remap(&mut self, file: &FileRef, changes: &ChangeSet, text: &Rope) {
@@ -221,8 +237,8 @@ pub fn remap_doc(app: &mut Tern, doc_id: u64, changes: &ChangeSet) {
 }
 
 /// Steps backward (`forward == false`: `⌃-` / Vim `⌃O`) or forward (`⌃⇧-` / Vim
-/// `⌃I`) in the workspace-wide jump history. Returns `true` if navigation
-/// occurred.
+/// `⌃I`) in the workspace-wide jump history, and past its end in the focused
+/// block's own (its toolbar's ‹ ›). Returns `true` if navigation occurred.
 pub fn step(app: &mut Tern, forward: bool) -> bool {
 	let cur = current_spot(app);
 	let target = if forward {
@@ -230,10 +246,24 @@ pub fn step(app: &mut Tern, forward: bool) -> bool {
 	} else {
 		app.files.jumps.back(cur)
 	};
+	let block = focused(app);
 	let Some(spot) = target else {
-		return false;
+		return block.is_some_and(|id| super::editor_host::history(app, id, forward));
 	};
 	app.files.jumps.jumping = true;
+	// A jump to the file ‹ or › would show takes that step, so the buttons
+	// go on from there. Opening it would count as a new file: Back would
+	// return to the file just left and Forward would have nowhere to go.
+	if let Some(id) = block
+		&& app
+			.session
+			.pane(id)
+			.and_then(Pane::file)
+			.is_some_and(|b| b.neighbor(forward) == Some(&spot.file))
+		&& app.session.blocks_showing(&spot.file).is_empty()
+	{
+		app.session.file_history(id, forward);
+	}
 	let opened_id = open(app, Open {
 		file: spot.file.clone(),
 		line: Some(spot.line + 1),
@@ -297,6 +327,39 @@ mod tests {
 		h.record(spot("/d.rs", 10, 1, 0));
 		assert!(h.forward().is_none());
 		assert_eq!(h.entries().last().unwrap().file.path, PathBuf::from("/d.rs"));
+	}
+
+	#[test]
+	fn keys_and_toolbar_buttons_walk_the_same_files() {
+		use crate::{session::Session, settings::Settings, view::file::editor_host::history};
+
+		let dir = tempfile::tempdir().unwrap();
+		let files = ["1.rs", "2.rs", "3.rs"].map(|name| FileRef::local(dir.path().join(name)));
+		let mut app = Tern::new(Session::new(Settings::default(), dir.path().to_path_buf(), true));
+		let mut id = 0;
+		for file in &files {
+			id = open(&mut app, Open::new(file.clone(), Where::Default)).unwrap();
+		}
+		let at = |app: &Tern| {
+			let block = app.session.pane(id).and_then(Pane::file).unwrap();
+			let n = files.iter().position(|f| *f == block.file).unwrap() + 1;
+			(n, block.back.len(), block.forward.len())
+		};
+		assert_eq!(at(&app), (3, 2, 0));
+		// The keys light the buttons as the buttons do.
+		assert!(step(&mut app, false));
+		assert_eq!(at(&app), (2, 1, 1));
+		assert!(history(&mut app, id, true));
+		assert_eq!(at(&app), (3, 2, 0));
+		// The keys take over from the buttons.
+		assert!(history(&mut app, id, false) && history(&mut app, id, false));
+		assert_eq!(at(&app), (1, 0, 2));
+		for file in [2, 3] {
+			assert!(step(&mut app, true));
+			assert_eq!(at(&app).0, file);
+		}
+		assert_eq!(at(&app), (3, 2, 0));
+		assert_eq!(app.session.blocks_showing(&files[2]), [id], "all in one block");
 	}
 
 	#[test]

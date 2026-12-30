@@ -1,7 +1,8 @@
 //! Hosts: whether this machine's sessions may be shared
 //! ([`crate::settings::Settings::share_sessions`]), which machine remote
 //! panes' browser blocks reach at `localhost`
-//! ([`crate::settings::Settings::remote_localhost`]), this Mac and the remote
+//! ([`crate::settings::Settings::remote_localhost`]), the ports forwarded
+//! for the default browser ([`forwarding`]), this Mac and the remote
 //! hosts whose sessions join the window (connection, who acts there, rename /
 //! trust / retry / disconnect, and Update for one running an older Tern:
 //! [`crate::view::hosts::update`]), saved hosts not connected now (rename /
@@ -112,6 +113,8 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 			|s| s.remote_localhost,
 			|s, v| s.remote_localhost = v,
 		);
+		#[cfg(desktop)]
+		forwarding(doc, prefs, model);
 		let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.hosts.notices"));
 		switch(
 			doc,
@@ -697,6 +700,62 @@ fn self_hosted(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel
 		ui!(patch doc, warn =>
 			<div class="pf-status warn" role="note"><i:warn/><span>{stencil_i18n::tr!("prefs.hosts.plain_http_sends_your_api_key_and")}</span></div>
 		);
+	}
+}
+
+/// Port forwarding: whether a click on a remote pane's `localhost` link
+/// forwards its port and opens it in the default browser, and the ports
+/// forwarded now, each opened there again or stopped.
+#[cfg(desktop)]
+fn forwarding(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
+	use stencil_i18n::{Arg, tr};
+	use stencil_kit::prefs::EditableList;
+
+	let sec = section(doc, prefs, &tr!("prefs.hosts.port_forwarding"));
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&tr!("prefs.hosts.forward_remote_localhost_links"),
+		&tr!(
+			"prefs.hosts.forward_remote_localhost_links_hint",
+			modifier = Arg::display(&super::pages::modifier(|m| &mut m.alt))
+		),
+		|s| s.forward_localhost_links,
+		|s, v| s.forward_localhost_links = v,
+	);
+	let count = model.hosts.iter().map(|host| host.forwards.len()).sum();
+	let list = EditableList::mount(doc, sec, count, &tr!("prefs.hosts.no_ports_forwarded"));
+	for host in model.hosts.iter() {
+		for port in &host.forwards {
+			let (id, address) = (host.id, port.address());
+			let row = list.row(doc, "tn-pk");
+			ui!(patch doc, row =>
+				<div class="pf-item tn-pk">
+					<i:forward/>
+					<span class="tn-pk-host" title={host.name.clone()}>{host.name.clone()}</span>
+					<span class="tn-pk-fp">{format!("{address} → localhost:{}", port.local)}</span>
+				</div>
+			);
+			let label = tr!("prefs.hosts.open_forwarded_port", address = Arg::display(&address));
+			let url = format!("http://{address}/");
+			EditableList::action(doc, row, Icon::Open, &label, &label, move |doc: &mut Document| {
+				let url = url.clone();
+				crate::view::defer(doc, move |app| {
+					crate::view::browser::open_forwarded(app, id, &url);
+				});
+			});
+			let label = tr!("prefs.hosts.stop_forwarded_port", address = Arg::display(&address));
+			let port = port.clone();
+			EditableList::action(doc, row, Icon::X, &label, &label, move |doc: &mut Document| {
+				let port = port.clone();
+				crate::view::defer(doc, move |app| {
+					app.session.stop_forward(id, &port);
+					app.render();
+				});
+			});
+		}
 	}
 }
 

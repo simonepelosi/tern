@@ -1,7 +1,4 @@
-//! A session's icon on a tab (a card-form title's, as omp names its
-//! sessions) spans the share of its face every icon's ink takes, centered
-//! on it, at any interface size: fitted at the size it first shows at, and
-//! again when the size changes.
+//! Tab icon sizing and the modifier-held number hints that replace them.
 
 use stencil_harness::{Session, Viewport};
 use stencil_window::Json;
@@ -58,4 +55,57 @@ fn a_session_icon_fits_its_face_at_every_interface_size() {
 	run(&mut session, "tab new");
 	run(&mut session, "ui-font-size 18");
 	assert_fits(&mut session, 18);
+}
+
+#[test]
+fn holding_tab_numbers_keeps_tab_and_title_positions() {
+	let mut session = boot("tab-numbers");
+	for _ in 1..10 {
+		run(&mut session, "tab new");
+	}
+	run(&mut session, "tab 1");
+
+	let primary = if session.app().session.settings.keyboard().is_pc() {
+		"Meta+Shift"
+	} else {
+		"Meta"
+	};
+	for (layout, rows, title, modifier) in [
+		("layout tiles", ".tb-tabs > .tt", ".nm", "Alt"),
+		("layout studio", ".tb-tabs > .tt", ".nm", primary),
+		("layout rail", ".tb-tabs > .tt", ".nm", "Alt"),
+		("tabs vertical", ".tn-vt .nav-row", ".lbl", primary),
+	] {
+		run(&mut session, layout);
+		run(&mut session, "wait 800");
+		let ui = &mut session.app().ui;
+		let tabs = ui.query_all(rows).expect("tab selector");
+		assert_eq!(tabs.len(), 10);
+		let titles = ui
+			.query_all(&format!("{rows} {title}"))
+			.expect("title selector");
+		let caps = ui
+			.query_all(&format!("{rows} .tn-num"))
+			.expect("number selector");
+		assert_eq!(caps.len(), 9);
+		let bounds = |ui: &mut stencil_ui::Document| {
+			tabs
+				.iter()
+				.chain(&titles)
+				.map(|&node| ui.rect(node).raw())
+				.collect::<Vec<_>>()
+		};
+		let before = bounds(ui);
+
+		run(&mut session, &format!("keydown {modifier}"));
+		run(&mut session, "wait 600");
+		let ui = &mut session.app().ui;
+		assert!(ui.rect(caps[0]).raw().w > 0.0, "{layout}: the first number shows");
+		assert_eq!(bounds(ui), before, "{layout}: holding {modifier} moved the tabs or titles");
+
+		run(&mut session, &format!("keyup {modifier}"));
+		let ui = &mut session.app().ui;
+		assert_eq!(ui.rect(caps[0]).raw().w, 0.0, "{layout}: the number hides on release");
+		assert_eq!(bounds(ui), before, "{layout}: releasing {modifier} moved the tabs or titles");
+	}
 }

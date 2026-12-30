@@ -317,13 +317,15 @@ pub(in crate::canvas) trait Cargo: Send + 'static {
 
 /// A frame's passes to submit ([`Fragments::submit_ahead`]) and, for a frame
 /// whose last pass copied into a drawable, that drawable to present with
-/// them ([`Fragments::show_ahead`]).
+/// them ([`Fragments::show_ahead`]), or for a side render whose pixels are
+/// wanted, the read that follows them ([`Fragments::read_ahead`]).
 #[cfg(native)]
 pub(in crate::canvas) struct Outgoing {
 	pub(in crate::canvas) device:   gpu::Device,
 	pub(in crate::canvas) rendered: Rendered,
 	pub(in crate::canvas) commands: gpu::Commands,
 	pub(in crate::canvas) show:     Option<gpu::Drawable>,
+	pub(in crate::canvas) read:     Option<Readback>,
 }
 
 #[cfg(native)]
@@ -331,10 +333,36 @@ impl Cargo for Outgoing {
 	type Out = ();
 
 	fn run(self) {
-		let Self { device, rendered, commands, show } = self;
+		let Self { device, rendered, commands, show, read } = self;
 		// The system may hold this thread until the GPU finished the frame
 		// before (Android's buffer queue does).
 		rendered.submit(&device, commands, show);
+		if let Some(read) = read {
+			read.run(&device);
+		}
+	}
+}
+
+/// Pixels to read back from a rendered texture, and who waits for them.
+#[cfg(native)]
+pub struct Readback {
+	/// What to read.
+	pub(crate) texture: gpu::Texture,
+	/// Its texels wanted, from its top left corner.
+	pub(crate) size:    [u32; 2],
+	/// Takes the texels; `None` when the GPU could not render or read them.
+	pub(crate) into:    flume::Sender<Option<Vec<u8>>>,
+}
+
+#[cfg(native)]
+impl Readback {
+	/// Reads the texels once the GPU ran everything submitted, which it waits
+	/// for.
+	pub(crate) fn run(self, device: &gpu::Device) {
+		let Self { texture, size: [w, h], into } = self;
+		let _span = tracing::trace_span!("readback").entered();
+		// The asker may have given up on them.
+		let _ = into.send(device.try_read_texture(&texture, [0, 0, w, h]));
 	}
 }
 

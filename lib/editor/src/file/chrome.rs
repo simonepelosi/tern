@@ -206,6 +206,9 @@ impl FileView {
 			// Something in the bar changed width: measure it again.
 			self.head.fitting.widths = None;
 		}
+		if first {
+			self.sync_history_titles(ui);
+		}
 		ui.toggle_class(self.head.back, "on", status.back);
 		ui.toggle_class(self.head.forward, "on", status.forward);
 		ui.set_attr(self.head.back, "disabled", !status.back);
@@ -484,6 +487,17 @@ impl FileView {
 		ui.set_attr(self.head.loc, "title", title);
 	}
 
+	fn sync_history_titles(&self, ui: &mut UiDocument) {
+		let keys = ui
+			.context::<EditorPolicy>(self.root)
+			.map(|p| p.history_keys)
+			.unwrap_or(crate::host::default_history_keys);
+		let back = shortcut_title(&tr!("file_toolbar.back"), &keys(ui, self.mode, false));
+		let forward = shortcut_title(&tr!("file_toolbar.forward"), &keys(ui, self.mode, true));
+		ui.set_attr(self.head.back, "title", back);
+		ui.set_attr(self.head.forward, "title", forward);
+	}
+
 	fn sync_save_titles(&self, ui: &mut UiDocument, status: &Status) {
 		let unsaved = status.dirty && !status.saving;
 		if !unsaved && self.head.new_file.is_none() {
@@ -506,12 +520,13 @@ impl FileView {
 		}
 	}
 
-	/// A rebind or mode switch can change whether Save and the location field
-	/// have a shortcut.
+	/// A rebind or mode switch can change whether Back, Forward, Save and the
+	/// location field have a shortcut.
 	fn refresh_status_keys(&mut self, ui: &mut UiDocument) {
 		let Some(status) = &self.disk.shown else {
 			return;
 		};
+		self.sync_history_titles(ui);
 		self.sync_location_title(ui, status);
 		self.sync_save_titles(ui, status);
 		if !self.touch.on && matches!(status.bar, Bar::Deleted { .. }) {

@@ -525,6 +525,11 @@ pub fn editor_focused(app: &Tern, view: &SqliteView) -> bool {
 		.is_some_and(|cv| cv.focused(&app.ui))
 }
 
+/// The log's find bar while it is open.
+pub fn find_bar(app: &Tern, view: &SqliteView) -> Option<stencil_ui::NodeId> {
+	view.log.code.view(&app.ui)?.find_bar()
+}
+
 /// ⌘F in the log: its find bar (in the editor showing the log); whether
 /// the log took it.
 pub fn find(app: &mut Tern, id: u64) -> bool {

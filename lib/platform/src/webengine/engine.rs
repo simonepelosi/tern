@@ -11,8 +11,9 @@
 //! On Linux web processes run in WebKit's bubblewrap sandbox where `bwrap`
 //! runs, else without it ([`settle_sandbox`]); ABKit tries `bwrap` itself
 //! (its builds before the sandbox have none). Trying it waits for a child
-//! process, seconds on a busy machine or a cold disk, so a worker tries it
-//! before the first page loads an engine ([`ready`]).
+//! process, and an engine's libraries are over 100 MB to read: seconds on a
+//! busy machine or a cold disk. So a worker does both before the first page
+//! loads an engine ([`ready`]).
 //!
 //! On macOS a page may instead be a block of an `ABHost` process
 //! ([`super::agent`], `STENCIL_WEBKIT=agent`): the same [`Page`] to its
@@ -395,43 +396,68 @@ const NO_SANDBOX: &str = "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS";
 #[cfg(target_os = "linux")]
 static SANDBOX: LazyLock<bool> = LazyLock::new(sandbox_runs);
 
-/// Whether a page can be made without waiting for bubblewrap's trial run.
+/// What the first page would otherwise wait for on the main thread
+/// ([`prepare`]), done once per process.
+#[cfg(target_os = "linux")]
+static PREPARED: LazyLock<()> = LazyLock::new(prepare);
+
+/// Whether a page can be made without waiting for bubblewrap's trial run or
+/// for the disk the engine is on.
 ///
-/// The first call has a worker make it ([`sandbox_runs`]), which calls `wake`
-/// when done. [`settle_sandbox`] then has its answer, and ABKit, which makes
-/// the same run on the main thread with its first page whatever is known
-/// here, finds `bwrap` loaded from disk.
+/// The first call has a worker see to both ([`prepare`]), which calls `wake`
+/// when done.
 #[cfg(target_os = "linux")]
 pub fn ready(wake: impl FnOnce() + Send + 'static) -> bool {
 	static STARTED: Once = Once::new();
-	!sandboxed() || tried(&SANDBOX, &STARTED, wake)
+	done(&PREPARED, &STARTED, wake)
 }
 
-/// Whether `trial` has its answer. The first call (`started`) runs it on a
-/// thread of its own, which calls `wake` once it is done; only when the OS
-/// refuses that thread does the caller wait for it.
+/// Tries bubblewrap ([`sandbox_runs`]) and reads the engine
+/// [`Engine::load`] will pick from the disk. [`settle_sandbox`] then has its
+/// answer, and ABKit, which makes the same run on the main thread with its
+/// first page whatever is known here, finds `bwrap` loaded from disk.
 #[cfg(target_os = "linux")]
-fn tried(
-	trial: &'static LazyLock<bool>,
+fn prepare() {
+	if sandboxed() {
+		LazyLock::force(&SANDBOX);
+	}
+	let started = std::time::Instant::now();
+	let choice = std::env::var("STENCIL_WEBKIT").unwrap_or_default();
+	let found = match choice.as_str() {
+		// The host process loads the engine, not this one.
+		"agent" if wpe::host().is_some() => return,
+		"wpe" => wpe::preload(),
+		"gtk" => gtk::preload(),
+		_ => wpe::preload() || gtk::preload(),
+	};
+	tracing::debug!(found, elapsed = ?started.elapsed(), "web engine read from disk");
+}
+
+/// Whether `work` is done. The first call (`started`) runs it on a thread of
+/// its own, which calls `wake` once it is done; only when the OS refuses that
+/// thread does the caller wait for it.
+#[cfg(target_os = "linux")]
+fn done<T: Send + Sync>(
+	work: &'static LazyLock<T>,
 	started: &Once,
 	wake: impl FnOnce() + Send + 'static,
 ) -> bool {
 	started.call_once(|| {
 		let run = move || {
-			LazyLock::force(trial);
+			LazyLock::force(work);
 			wake();
 		};
-		if let Err(error) = blocking::run_long("web-sandbox", Qos::User, run) {
-			tracing::warn!(%error, "no thread to try the web sandbox on");
-			LazyLock::force(trial);
+		if let Err(error) = blocking::run_long("web-engine", Qos::User, run) {
+			tracing::warn!(%error, "no thread to prepare the web engine on");
+			LazyLock::force(work);
 		}
 	});
-	LazyLock::get(trial).is_some()
+	LazyLock::get(work).is_some()
 }
 
 /// Turns WebKit's bubblewrap sandbox off ([`NO_SANDBOX`]) where it cannot
 /// run ([`sandbox_runs`]), once, before the system's WPE WebKit or
-/// WebKitGTK opens (ABKit decides by its own trial). A value the user set
+/// WebKitGTK starts (ABKit decides by its own trial). A value the user set
 /// stays.
 #[cfg(target_os = "linux")]
 pub fn settle_sandbox() {
@@ -1132,25 +1158,24 @@ impl Page {
 mod tests {
 	use super::*;
 
-	/// A trial that takes long (a cold disk, a busy machine) never holds up
+	/// Preparing that takes long (a cold disk, a busy machine) never holds up
 	/// the thread asking, and wakes it when it ends.
 	#[cfg(target_os = "linux")]
 	#[test]
-	fn a_slow_sandbox_trial_never_blocks_its_caller() {
+	fn slow_preparing_never_blocks_its_caller() {
 		type Gate = (flume::Sender<()>, flume::Receiver<()>);
 		static GATE: LazyLock<Gate> = LazyLock::new(|| flume::bounded(1));
-		static TRIAL: LazyLock<bool> = LazyLock::new(|| {
+		static WORK: LazyLock<()> = LazyLock::new(|| {
 			let ended = GATE.1.recv_timeout(std::time::Duration::from_secs(10));
-			ended.expect("the thread asking waits for the trial");
-			true
+			ended.expect("the thread asking waits for the work");
 		});
 		let started = Once::new();
 		let (woke, woken) = flume::bounded(1);
-		assert!(!tried(&TRIAL, &started, move || woke.send(()).unwrap()));
-		assert!(!tried(&TRIAL, &started, || panic!("a second trial")), "still under way");
+		assert!(!done(&WORK, &started, move || woke.send(()).unwrap()));
+		assert!(!done(&WORK, &started, || panic!("a second run")), "still under way");
 		GATE.0.send(()).unwrap();
 		woken.recv().unwrap();
-		assert!(tried(&TRIAL, &started, || panic!("a second trial")));
+		assert!(done(&WORK, &started, || panic!("a second run")));
 	}
 
 	#[test]

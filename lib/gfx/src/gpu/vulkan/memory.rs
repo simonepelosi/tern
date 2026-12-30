@@ -403,29 +403,29 @@ impl Allocator {
 			self.allocated.fetch_sub(allocation.size, Ordering::Relaxed);
 			return;
 		};
-		let mut pools = self.pools.lock();
-		let Some(pool) = pools
-			.iter_mut()
-			.find(|pool| pool.memory_type == memory_type && pool.linear == linear)
-		else {
-			return;
-		};
-		let Some(index) = pool
-			.blocks
-			.iter()
-			.position(|block| block.memory == allocation.memory)
-		else {
-			return;
-		};
-		let block = &mut pool.blocks[index];
-		block.free.give(allocation.offset, allocation.size);
-		// An empty block goes back to the driver, unless it is the pool's last.
-		if block.free.is_whole(block.size) && pool.blocks.len() > 1 {
-			let block = pool.blocks.swap_remove(index);
+		// Freed once unlocked: allocations need not wait for the driver.
+		if let Some(block) = self.give_back(memory_type, linear, allocation) {
 			// SAFETY: no resource is bound to the block any more.
 			unsafe { device.free_memory(block.memory, None) };
 			self.allocated.fetch_sub(block.size, Ordering::Relaxed);
 		}
+	}
+
+	/// Returns `allocation`'s bytes to its block. Takes the block out when
+	/// that empties it, unless it is the pool's last.
+	fn give_back(&self, memory_type: u32, linear: bool, allocation: &Allocation) -> Option<Block> {
+		let mut pools = self.pools.lock();
+		let pool = pools
+			.iter_mut()
+			.find(|pool| pool.memory_type == memory_type && pool.linear == linear)?;
+		let index = pool
+			.blocks
+			.iter()
+			.position(|block| block.memory == allocation.memory)?;
+		let block = &mut pool.blocks[index];
+		block.free.give(allocation.offset, allocation.size);
+		(block.free.is_whole(block.size) && pool.blocks.len() > 1)
+			.then(|| pool.blocks.swap_remove(index))
 	}
 
 	/// Frees every block, as the device is destroyed.

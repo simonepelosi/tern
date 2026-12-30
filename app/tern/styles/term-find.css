@@ -38,7 +38,7 @@
 			right: 0;
 			bottom: 0;
 			zoom: 1;
-			min-width: 0;
+			width: auto;
 			height: calc(var(--ph-find) + var(--tn-home));
 			margin: 0;
 			padding: 0 6px var(--tn-home) 12px;

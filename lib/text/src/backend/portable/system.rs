@@ -3,10 +3,11 @@
 //! font bytes are read only for faces actually used), CSS matching within a
 //! family, and cascade fallback by per-script family preference, then by
 //! codepoint coverage, preferring faces of the cluster's presentation (color
-//! for emoji, outlines for text).
+//! for emoji, outlines for text). A window has a worker read the coverage
+//! ([`FontSystem::defer_fallback`]): every installed font may need opening.
 
 use std::{
-	env,
+	env, io,
 	path::{Path, PathBuf},
 	sync::{
 		Arc, LazyLock, Once, OnceLock,
@@ -23,7 +24,7 @@ use skrifa::{
 };
 use smallvec::SmallVec;
 use stencil_hash::{HashMap, HashSet};
-use stencil_thread::{Builder, Qos};
+use stencil_thread::{Builder, Later, Qos, Wake};
 
 use super::FaceHandle;
 use crate::{
@@ -45,7 +46,7 @@ const PLATFORM_FONTS: bool =
 
 /// Faces of the platform's font directories, scanned once per process (on a
 /// background thread started by the first [`Installed::new`]).
-static PLATFORM: LazyLock<Index> = LazyLock::new(|| Index::scan(&platform_dirs()));
+static PLATFORM: LazyLock<Arc<Index>> = LazyLock::new(|| Arc::new(Index::scan(&platform_dirs())));
 
 /// The folders [`register_font_folder`] added for the whole process (an
 /// app's own fonts folder) and their faces, indexed together.
@@ -96,6 +97,74 @@ fn registered() -> Option<Arc<Index>> {
 struct Coverage {
 	chars: U32Set,
 	color: bool,
+}
+
+/// What a coverage scan does at a face whose [`Coverage`] nothing has read.
+#[derive(Clone, Copy)]
+enum Unread {
+	/// Reads it, however long the disk takes.
+	Read,
+	/// Stops there with [`Deferred`].
+	Defer,
+}
+
+/// A coverage scan reached an unread face ([`Unread::Defer`]).
+struct Deferred;
+
+/// The fallback searches a [`FontSystem`] leaves to a worker.
+#[derive(Default)]
+struct Searches {
+	/// Characters to search for, each with whether color glyphs are asked
+	/// for; `None` while no worker runs.
+	queue:   Mutex<Option<Vec<(char, bool)>>>,
+	/// Times a worker ran out of searches: what they read may answer
+	/// characters looked up before.
+	settled: AtomicU64,
+	/// Woken each time `settled` moves.
+	wake:    Later,
+}
+
+impl Searches {
+	/// Queues a search for `ch`, starting a worker over `indexes` unless one
+	/// runs. An index added since waits for the next worker: the lookup
+	/// after this one settles asks again.
+	///
+	/// # Errors
+	/// The OS refused the thread.
+	fn ask(self: &Arc<Self>, ch: char, color: bool, indexes: Vec<Arc<Index>>) -> io::Result<()> {
+		let mut queue = self.queue.lock();
+		if let Some(queue) = &mut *queue {
+			queue.push((ch, color));
+			return Ok(());
+		}
+		let searches = Arc::clone(self);
+		Builder::new("font coverage", Qos::User).spawn(move || searches.run(&indexes))?;
+		*queue = Some(vec![(ch, color)]);
+		Ok(())
+	}
+
+	/// Searches for the queued characters until none is left, reading just the
+	/// coverage each needs, then has the owner look them up again.
+	fn run(&self, indexes: &[Arc<Index>]) {
+		let _span = tracing::debug_span!("font_coverage").entered();
+		while let Some(batch) = self.next() {
+			for (ch, color) in batch {
+				// The owner picks the face itself, from the coverage read here.
+				let _ = covering(indexes, ch, Some(color), Unread::Read);
+			}
+		}
+		self.settled.fetch_add(1, Ordering::Release);
+		Wake::Later(self.wake.clone()).wake();
+	}
+
+	/// The characters queued since the last call; with none, the worker is
+	/// done and the next [`Self::ask`] starts another.
+	fn next(&self) -> Option<Vec<(char, bool)>> {
+		let mut queue = self.queue.lock();
+		let batch = queue.take().filter(|batch| !batch.is_empty())?;
+		*queue = Some(Vec::new());
+		Some(batch)
+	}
 }
 
 /// Font faces of a set of directories, indexed by family.
@@ -290,12 +359,23 @@ impl Index {
 	/// The first face in scan order whose cmap maps `ch`, with color glyphs
 	/// or without when `color` asks. Verify only hits against the current
 	/// file: an installed face can disappear after discovery.
-	fn covering(&self, ch: char, color: Option<bool>) -> Option<Pick> {
-		self.scan.iter().find_map(|&(id, ref cached)| {
-			let coverage = cached.get_or_init(|| self.coverage(id));
+	///
+	/// # Errors
+	/// The scan reached a face it may not read (`unread`).
+	fn covering(
+		&self,
+		ch: char,
+		color: Option<bool>,
+		unread: Unread,
+	) -> Result<Option<Pick>, Deferred> {
+		for &(id, ref cached) in &self.scan {
+			let coverage = match unread {
+				Unread::Read => cached.get_or_init(|| self.coverage(id)),
+				Unread::Defer => cached.get().ok_or(Deferred)?,
+			};
 			if color.is_some_and(|want| want != coverage.color) || !coverage.chars.contains(ch as u32)
 			{
-				return None;
+				continue;
 			}
 			let maps = self.db.with_face_data(id, |data, index| {
 				FontRef::from_index(data, index).is_ok_and(|font| {
@@ -303,11 +383,13 @@ impl Index {
 						&& color.is_none_or(|color| has_color_tables(&font) == color)
 				})
 			});
-			if maps != Some(true) {
-				return None;
+			if maps == Some(true)
+				&& let Some(face) = self.db.face(id)
+			{
+				return Ok(Some(Pick::new(face)));
 			}
-			self.db.face(id).map(Pick::new)
-		})
+		}
+		Ok(None)
 	}
 
 	fn coverage(&self, id: ID) -> Coverage {
@@ -328,6 +410,21 @@ impl Index {
 			})
 			.unwrap_or_default()
 	}
+}
+
+/// [`Index::covering`] in the first of `indexes` that has such a face.
+fn covering<'a>(
+	indexes: impl IntoIterator<Item = &'a Arc<Index>>,
+	ch: char,
+	color: Option<bool>,
+	unread: Unread,
+) -> Result<Option<Pick>, Deferred> {
+	for index in indexes {
+		if let Some(pick) = index.covering(ch, color, unread)? {
+			return Ok(Some(pick));
+		}
+	}
+	Ok(None)
 }
 
 /// File of a face (fontdb indexes files only, never in-memory data here).
@@ -377,7 +474,7 @@ pub struct Installed {
 	/// The [`installed_generation`] `preferred` and `chars` were filled at.
 	epoch:     u64,
 	/// Faces of `dirs`, searched before the platform's.
-	extra:     Option<Index>,
+	extra:     Option<Arc<Index>>,
 	/// (file, collection index) → loaded face.
 	loaded:    HashMap<(PathBuf, u32), FaceId>,
 	/// Preferred fallback family → its regular face, when installed.
@@ -388,6 +485,11 @@ pub struct Installed {
 	/// whatever the primary face, so every codepoint is searched once per
 	/// presentation.
 	chars:     HashMap<(u32, Presentation), Option<FaceId>>,
+	/// Where searches that need unread coverage go; without it they read it
+	/// themselves ([`FontSystem::defer_fallback`]).
+	searches:  Option<Arc<Searches>>,
+	/// Characters `searches` has yet to settle.
+	waiting:   HashSet<(u32, Presentation)>,
 }
 
 impl Installed {
@@ -416,21 +518,66 @@ impl Installed {
 			preferred: HashMap::default(),
 			scanned:   Vec::new(),
 			chars:     HashMap::default(),
+			searches:  None,
+			waiting:   HashSet::default(),
 		}
+	}
+
+	/// Leaves reading coverage to a worker, which wakes `wake`
+	/// ([`FontSystem::defer_fallback`]).
+	pub fn defer(&mut self, wake: Wake) {
+		self
+			.searches
+			.get_or_insert_with(Arc::default)
+			.wake
+			.set(wake);
+	}
+
+	/// Counts the times deferred searches settled: what fallback answered
+	/// before may differ now.
+	pub fn settled(&self) -> u64 {
+		self
+			.searches
+			.as_ref()
+			.map_or(0, |searches| searches.settled.load(Ordering::Acquire))
+	}
+
+	/// Whether a worker still searches for a face for `ch` in `presentation`:
+	/// a miss is not final.
+	pub fn waits_for(&self, ch: char, presentation: Presentation) -> bool {
+		self.waiting.contains(&(ch as u32, presentation))
+	}
+
+	/// Hands the search for `ch` to a worker; whether one took it.
+	fn ask(&self, ch: char, color: bool) -> bool {
+		let Some(searches) = &self.searches else {
+			return false;
+		};
+		let registered = registered();
+		let indexes = self.indexes(registered.as_ref()).cloned().collect();
+		searches
+			.ask(ch, color, indexes)
+			.inspect_err(|error| {
+				tracing::warn!(error = %error, "cannot start font coverage worker");
+			})
+			.is_ok()
 	}
 
 	/// Indexes the font files under `dir` on top of the platform's; earlier
 	/// misses are searched again.
 	pub fn add_dir(&mut self, dir: &Path) {
 		self.dirs.push(dir.to_owned());
-		self.extra = Some(Index::scan(&dedupe(self.dirs.clone())));
+		self.extra = Some(Arc::new(Index::scan(&dedupe(self.dirs.clone()))));
 		self.preferred.clear();
 		self.chars.clear();
 	}
 
 	/// Added directories first, then the `registered` folders
 	/// ([`registered`]), then the platform's.
-	fn indexes<'a>(&'a self, registered: Option<&'a Index>) -> impl Iterator<Item = &'a Index> {
+	fn indexes<'a>(
+		&'a self,
+		registered: Option<&'a Arc<Index>>,
+	) -> impl Iterator<Item = &'a Arc<Index>> {
 		self.extra.iter().chain(registered).chain([&*PLATFORM])
 	}
 
@@ -439,7 +586,7 @@ impl Installed {
 		let key = family_key(name);
 		let registered = registered();
 		self
-			.indexes(registered.as_deref())
+			.indexes(registered.as_ref())
 			.find_map(|index| index.family(&key, weight, italic, width))
 	}
 
@@ -464,8 +611,8 @@ pub fn installed_families(fonts: &FontSystem) -> Arc<[FamilyInfo]> {
 	let registered = registered();
 	fonts
 		.installed
-		.indexes(registered.as_deref())
-		.flat_map(Index::families)
+		.indexes(registered.as_ref())
+		.flat_map(|index| index.families())
 		.filter(|family| seen.insert(family_key(&family.name)))
 		.map(|family| FamilyInfo {
 			name:         family.name.clone(),
@@ -549,10 +696,10 @@ pub fn system(
 /// An installed face drawing Latin text (the preferred families for `a`,
 /// else the first installed face mapping it): what text draws with when
 /// nothing registered or aliased resolves, as fontconfig's default font
-/// does for Chrome on Linux.
+/// does for Chrome on Linux. Never deferred: text needs a primary font.
 pub fn latin(fonts: &mut FontSystem) -> Option<FaceId> {
 	fonts.installed.sync();
-	search(fonts, 'a', Presentation::Text)
+	search(fonts, 'a', Presentation::Text, Unread::Read).face()
 }
 
 /// Cascade fallback for `ch` in `presentation` after `primary`: the first
@@ -565,7 +712,8 @@ pub fn latin(fonts: &mut FontSystem) -> Option<FaceId> {
 /// ([`FontSystem::add_private_use_fallback`]), which answers private-use
 /// characters ahead of this cascade. Faces of the presentation (color for
 /// emoji) win; a face of the other one is the last resort. The installed
-/// pick is cached per codepoint and presentation.
+/// pick is cached per codepoint and presentation, once a deferred search
+/// ([`FontSystem::defer_fallback`]) settles.
 pub fn fallback(
 	fonts: &mut FontSystem,
 	primary: FaceId,
@@ -587,9 +735,25 @@ pub fn fallback(
 	let found = if let Some(&found) = fonts.installed.chars.get(&key) {
 		found
 	} else {
-		let found = search(fonts, ch, presentation);
-		fonts.installed.chars.insert(key, found);
-		found
+		let unread = if fonts.installed.searches.is_some() {
+			Unread::Defer
+		} else {
+			Unread::Read
+		};
+		let mut found = search(fonts, ch, presentation, unread);
+		if matches!(found, Search::Waiting(_)) && !fonts.installed.ask(ch, color) {
+			found = search(fonts, ch, presentation, Unread::Read);
+		}
+		match found {
+			Search::Settled(face) => {
+				fonts.installed.waiting.remove(&key);
+				fonts.installed.chars.insert(key, face);
+			},
+			Search::Waiting(_) => {
+				fonts.installed.waiting.insert(key);
+			},
+		}
+		found.face()
 	};
 	match found.filter(|&id| id != primary) {
 		Some(id) if fonts.faces[id as usize].color == color => Some(id),
@@ -597,9 +761,27 @@ pub fn fallback(
 	}
 }
 
+/// What [`search`] found.
+#[derive(Clone, Copy)]
+enum Search {
+	/// The answer.
+	Settled(Option<FaceId>),
+	/// Unread coverage may hold a better one; this face, if any, draws
+	/// meanwhile.
+	Waiting(Option<FaceId>),
+}
+
+impl Search {
+	const fn face(self) -> Option<FaceId> {
+		match self {
+			Self::Settled(face) | Self::Waiting(face) => face,
+		}
+	}
+}
+
 /// Installed face for `ch` in `presentation` (see [`fallback`]): the first
 /// candidate of the presentation, else the first of the other.
-fn search(fonts: &mut FontSystem, ch: char, presentation: Presentation) -> Option<FaceId> {
+fn search(fonts: &mut FontSystem, ch: char, presentation: Presentation, unread: Unread) -> Search {
 	let color = presentation == Presentation::Emoji;
 	let mut other = None;
 	for &family in preferred(ch, presentation).iter().copied().flatten() {
@@ -617,7 +799,7 @@ fn search(fonts: &mut FontSystem, ch: char, presentation: Presentation) -> Optio
 			&& fonts.faces[face as usize].glyph(ch) != 0
 		{
 			if fonts.faces[face as usize].color == color {
-				return Some(face);
+				return Search::Settled(Some(face));
 			}
 			other.get_or_insert(face);
 		}
@@ -626,30 +808,46 @@ fn search(fonts: &mut FontSystem, ch: char, presentation: Presentation) -> Optio
 		let face = fonts.installed.scanned[i];
 		if fonts.faces[face as usize].glyph(ch) != 0 {
 			if fonts.faces[face as usize].color == color {
-				return Some(face);
+				return Search::Settled(Some(face));
 			}
 			other.get_or_insert(face);
 		}
 	}
-	scan(fonts, ch, Some(color))
+	let Ok(found) = scan(fonts, ch, Some(color), unread) else {
+		return Search::Waiting(other);
+	};
+	// The scan above read every face unless it picked one that does not load;
+	// asking for the rest then would pick that face again, for ever.
+	let found = found
 		.or(other)
-		.or_else(|| scan(fonts, ch, None))
+		.or_else(|| scan(fonts, ch, None, unread).ok().flatten());
+	Search::Settled(found)
 }
 
 /// Coverage scan of every installed face for `ch` (with color glyphs or
 /// without when `color` asks); the face found joins the faces later searches
 /// try first.
-fn scan(fonts: &mut FontSystem, ch: char, color: Option<bool>) -> Option<FaceId> {
+///
+/// # Errors
+/// The scan reached a face it may not read (`unread`).
+fn scan(
+	fonts: &mut FontSystem,
+	ch: char,
+	color: Option<bool>,
+	unread: Unread,
+) -> Result<Option<FaceId>, Deferred> {
 	let registered = registered();
-	let pick = fonts
-		.installed
-		.indexes(registered.as_deref())
-		.find_map(|index| index.covering(ch, color))?;
-	let face = load(fonts, pick)?;
-	if !fonts.installed.scanned.contains(&face) {
+	let indexes = fonts.installed.indexes(registered.as_ref());
+	let Some(pick) = covering(indexes, ch, color, unread)? else {
+		return Ok(None);
+	};
+	let face = load(fonts, pick);
+	if let Some(face) = face
+		&& !fonts.installed.scanned.contains(&face)
+	{
 		fonts.installed.scanned.push(face);
 	}
-	Some(face)
+	Ok(face)
 }
 
 /// Simplified Chinese families (Windows, Linux, macOS).
@@ -877,11 +1075,12 @@ fn dedupe(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-	use std::{env, fs, process};
+	use std::{env, fs, process, time::Duration};
 
 	use stencil_i18n::Locale;
 
 	use super::*;
+	use crate::TextStyle;
 
 	/// A font file with nothing but a `name` table: the PostScript name and
 	/// `families` by Windows language id, in ascending order.
@@ -982,6 +1181,85 @@ mod tests {
 		}
 	}
 
+	/// A font file whose cmap maps `chars` to glyph 1, one format 12 group
+	/// each, beside the `name` table fontdb lists it by.
+	fn mapped_font(name: &str, chars: impl IntoIterator<Item = char>) -> Vec<u8> {
+		let named = named_font(name, &[(0x0409, name)]);
+		let groups: Vec<u8> = chars
+			.into_iter()
+			.flat_map(|ch| [u32::from(ch), u32::from(ch), 1])
+			.flat_map(u32::to_be_bytes)
+			.collect();
+		let mut cmap: Vec<u8> = [0u16, 1, 3, 10, 0, 12, 12, 0]
+			.into_iter()
+			.flat_map(u16::to_be_bytes)
+			.collect();
+		for word in [16 + groups.len() as u32, 0, groups.len() as u32 / 12] {
+			cmap.extend(word.to_be_bytes());
+		}
+		cmap.extend(groups);
+		let mut font = vec![0, 1, 0, 0, 0, 2, 0, 32, 0, 1, 0, 0];
+		for (tag, offset, len) in
+			[(b"cmap", 44, cmap.len()), (b"name", 44 + cmap.len(), named.len() - 28)]
+		{
+			font.extend(tag);
+			for word in [0, offset as u32, len as u32] {
+				font.extend(word.to_be_bytes());
+			}
+		}
+		font.extend(cmap);
+		font.extend(&named[28..]);
+		font
+	}
+
+	/// A window's fallback never reads installed fonts on the calling thread:
+	/// a worker does and wakes it, then the character draws. One no font maps
+	/// settles as a miss, told once, and asks for no further layout.
+	#[test]
+	fn deferred_fallback_reads_installed_fonts_on_a_worker() {
+		// Unassigned characters: no font of the machine running this maps them.
+		const MAPPED: char = '\u{378}';
+		const UNMAPPED: char = '\u{379}';
+		let dir = env::temp_dir().join(format!("stencil-text-deferred-{}", process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		fs::write(dir.join("a.ttf"), mapped_font("Other", ['\u{4e00}'])).unwrap();
+		fs::write(dir.join("b.ttf"), mapped_font("Mapped", [MAPPED])).unwrap();
+		let style = TextStyle::default();
+		let system = || {
+			let mut fonts = FontSystem::new();
+			let geist = include_bytes!("../../../tests/fixtures/GeistVariable.ttf");
+			fonts
+				.add_face_data("Geist", geist.as_slice(), (100.0, 900.0), false)
+				.unwrap();
+			fonts.add_font_dir(&dir);
+			fonts
+		};
+		let drawn = |fonts: &mut FontSystem, ch| fonts.face_for_char(&style, ch).is_some();
+		assert!(drawn(&mut system(), MAPPED), "without a wake the lookup reads the fonts itself");
+
+		for (ch, mapped) in [(MAPPED, true), (UNMAPPED, false)] {
+			let mut fonts = system();
+			let (told, missing) = flume::unbounded();
+			fonts.on_missing(move |ch| told.send(ch).unwrap());
+			let (tx, woken) = flume::unbounded();
+			fonts.defer_fallback(Wake::Channel(tx));
+			let before = fonts.cascade_generation();
+			assert!(!drawn(&mut fonts, ch), "{ch:?}: no font is read yet");
+			assert!(missing.is_empty(), "{ch:?}: a search under way is no miss");
+			woken
+				.recv_timeout(Duration::from_secs(60))
+				.expect("the worker wakes the window");
+			let settled = fonts.cascade_generation();
+			assert_ne!(settled, before, "{ch:?}: laid-out text shapes again");
+			for _ in 0..2 {
+				assert_eq!(drawn(&mut fonts, ch), mapped, "{ch:?}");
+			}
+			assert_eq!(missing.drain().count(), usize::from(!mapped), "{ch:?}");
+			assert!(fonts.installed.waiting.is_empty(), "{ch:?}: the answer is final");
+			assert_eq!(fonts.cascade_generation(), settled, "{ch:?}: nothing lays out again");
+		}
+		fs::remove_dir_all(&dir).unwrap();
+	}
 	#[test]
 	fn a_family_wins_over_another_one_localized_to_its_name() {
 		let dir = env::temp_dir().join(format!("stencil-text-canonical-{}", process::id()));

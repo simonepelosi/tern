@@ -14,6 +14,8 @@
 //!   {status?, utilization?, resetsAt?}}}`. Agents that advertise
 //!   `agentCapabilities.quota` also answer `quota/status` and push
 //!   `quota/status_update` ([`QuotaStatus`], ACP unstable).
+//! - Auto-compaction: Claude's `usage_update._meta.claudeCode.autoCompact`
+//!   `{enabled, threshold}` ([`auto_compact_threshold`]).
 //! - Subagents: `session/update`s tagged `subagent_spawned`
 //!   `{subagentSessionId, name, task, prompt?}` and `subagent_state_update`
 //!   `{subagentSessionId, state}` on the owner session.
@@ -383,6 +385,17 @@ impl RateLimit {
 			resets_at: limit.get("resetsAt").and_then(Value::as_i64),
 		}
 	}
+}
+
+/// The token count at which Claude Code compacts the session by itself, from a
+/// `usage_update`'s `_meta.claudeCode.autoCompact`. `None` when auto-compaction
+/// is off or the agent reports no positive threshold.
+pub fn auto_compact_threshold(meta: Option<&acp::Meta>) -> Option<u64> {
+	let auto = meta?.get("claudeCode")?.get("autoCompact")?;
+	if !auto.get("enabled")?.as_bool()? {
+		return None;
+	}
+	auto.get("threshold")?.as_u64().filter(|&tokens| tokens > 0)
 }
 
 /// `quota/status` (request): the account's quota snapshot ([`QuotaStatus`]).

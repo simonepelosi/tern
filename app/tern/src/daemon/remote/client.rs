@@ -312,7 +312,9 @@ impl fmt::Display for Denial {
 			.map(ToString::to_string)
 			.collect::<Vec<_>>()
 			.join(", ");
-		let log = "its log (`journalctl -u tern-remote` there, or the output of `tern remote serve`)";
+		let log = "the host log: `journalctl --user -u tern-remote` for a systemd user service, \
+		           `sudo journalctl -u tern-remote` for a systemd system service, or the output of \
+		           `tern remote serve` when run directly";
 		match &self.stage {
 			DenialStage::Hello => {
 				write!(f, "{} as {who}", self.reason)?;
@@ -324,30 +326,29 @@ impl fmt::Display for Denial {
 				let Some(first) = self.keys.first() else {
 					return write!(
 						f,
-						". The host's access.toml needs `tailscale = true` and an [[allow]] rule for \
-						 your Tailscale login; {log} says why"
+						". Tailscale logins need an access policy with `tailscale = true` and an \
+						 [[allow]] rule for your identity; the user service needs `--access` to load \
+						 that policy. Check {log}"
 					);
 				};
-				let home = self
-					.user
-					.as_deref()
-					.map_or_else(|| String::from("the user's ~"), |user| format!("~{user}"));
 				let user = self
 					.user
 					.as_deref()
 					.map_or_default(|user| format!(" --user {user}"));
 				write!(
 					f,
-					". To log in, a key must be in {home}/.ssh/authorized_keys on the host and an \
-					 [[allow]] rule in its access.toml must let that key act as {who}. To see which is \
-					 missing, run on the host `sudo tern remote doctor --host --key {}{user}`, or read \
-					 {log}",
-					first.fingerprint
+					". The key must be in the service's authorized keys file (`~/.ssh/authorized_keys` \
+					 by default, or `--authorized-keys` for a user service). The system service, or a \
+					 user service started with `--access`, also needs a rule allowing the login. On \
+					 the host, run `tern remote doctor --host --mode user --key {key}{user}` as the \
+					 service user, or `sudo tern remote doctor --host --mode system --key {key}{user}` \
+					 for the system service. Check {log}",
+					key = first.fingerprint
 				)
 			},
 			DenialStage::Proof { key, user } => write!(
 				f,
-				"{} as {user}: it accepted the key {key} but not its signature; {log} says why",
+				"{} as {user}: it accepted the key {key} but not its signature. Check {log}",
 				self.reason
 			),
 			DenialStage::Session { user, why: Some(why) } => {
@@ -356,7 +357,7 @@ impl fmt::Display for Denial {
 			DenialStage::Session { user, why: None } => write!(
 				f,
 				"{} as {}: it authenticated you, but the login failed (PAM, the account or the \
-				 session daemon); {log} says why",
+				 session daemon). Check {log}",
 				self.reason,
 				user.as_deref().unwrap_or(who)
 			),
@@ -1022,6 +1023,33 @@ impl Transport for Remote {
 		wake: &dyn Fn() -> stencil_thread::Wake,
 	) -> Option<stencil_webview::WebAddresses> {
 		Some(super::origin::Origins::route(&self.tunnels, forward, wake))
+	}
+
+	#[cfg(desktop)]
+	fn forward_page(
+		&self,
+		url: &str,
+		wake: &dyn Fn() -> stencil_thread::Wake,
+	) -> io::Result<super::LocalPage> {
+		// The server started here is the one pages ask for files through.
+		let _ = self.tunnels.origins().wake.get_or_init(wake);
+		self.tunnels.origin()?.forward_page(url)
+	}
+
+	#[cfg(desktop)]
+	fn forwarded_ports(&self) -> Vec<super::ForwardedPort> {
+		self
+			.tunnels
+			.origins()
+			.started()
+			.map_or_default(|origin| origin.forwarded())
+	}
+
+	#[cfg(desktop)]
+	fn stop_forward(&self, port: &super::ForwardedPort) {
+		if let Some(origin) = self.tunnels.origins().started() {
+			origin.stop_forward(port);
+		}
 	}
 
 	fn page_asks(&self) -> Vec<super::FileAsk> {
@@ -2842,6 +2870,30 @@ mod tests {
 
 	use super::*;
 	use crate::daemon::git::GitRequest;
+
+	#[test]
+	fn denied_key_login_offers_commands_for_both_service_modes() {
+		let message = Denial {
+			user:      Some(String::from("alice")),
+			keys:      vec![OfferedKey {
+				algorithm:   String::from("ssh-ed25519"),
+				fingerprint: String::from("SHA256:device"),
+			}],
+			tailscale: true,
+			stage:     DenialStage::Hello,
+			reason:    String::from("permission denied"),
+		}
+		.to_string();
+		assert!(
+			message
+				.contains("`tern remote doctor --host --mode user --key SHA256:device --user alice`")
+		);
+		assert!(message.contains(
+			"`sudo tern remote doctor --host --mode system --key SHA256:device --user alice`"
+		));
+		assert!(message.contains("`journalctl --user -u tern-remote`"));
+		assert!(message.contains("`--authorized-keys`"));
+	}
 
 	/// The git requests the link writes from what its queue holds, in
 	/// order, as its pump would on the current connection.

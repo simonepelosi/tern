@@ -440,7 +440,7 @@ pub(super) fn deliver(app: &mut Tern) {
 
 #[cfg(test)]
 mod tests {
-	use tern_plugins::catalog::UiBundle;
+	use tern_plugins::{catalog::UiBundle, manifest};
 
 	use super::super::*;
 	use crate::{session::Session, settings::Settings};
@@ -507,7 +507,7 @@ mod tests {
 		let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 		let plugin = WindowPlugin::start(
 			&package,
-			"window.luau",
+			Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 			&paths,
 			"test",
 			stencil_thread::Wake::Noop,

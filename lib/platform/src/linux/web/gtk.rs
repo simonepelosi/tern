@@ -175,6 +175,15 @@ api! {
 	}
 }
 
+/// WebKitGTK's library, as the loader knows it.
+const LIBRARY: &CStr = c"libwebkit2gtk-4.1.so.0";
+
+/// Loads WebKitGTK's library and reads it from the disk, on any thread and
+/// ahead of [`Engine::load`]; returns whether there is one.
+pub fn preload() -> bool {
+	Library::preload(LIBRARY)
+}
+
 /// `g_object_new`.
 type ObjectNew = unsafe extern "C" fn(usize, *const c_char, ...) -> *mut c_void;
 /// `g_object_get`.
@@ -456,8 +465,8 @@ impl Engine {
 	/// `display`'s server; fails when the library is missing or the display
 	/// does not open.
 	pub fn load(display: Display) -> Result<Self, String> {
-		let lib =
-			Library::open(&[c"libwebkit2gtk-4.1.so.0"]).ok_or("libwebkit2gtk-4.1.so.0 not found")?;
+		let lib = Library::open(&[LIBRARY])
+			.ok_or_else(|| format!("{} not found", LIBRARY.to_string_lossy()))?;
 		let gtk = Gtk::load(lib)?;
 		let webkit = webkit::Api::load(lib)?;
 		let new = lib.symbol(c"g_object_new").ok_or("missing g_object_new")?;

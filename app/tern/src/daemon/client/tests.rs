@@ -1782,6 +1782,67 @@ fn a_reconnect_asks_again_for_avatars_not_received_and_fails_creates() {
 	);
 }
 
+#[test]
+fn arrived_git_avatars_can_be_taken_while_reconnect_replays_requests() {
+	use stencil_git::avatars::Avatar;
+	use stencil_thread::{Builder, Qos};
+
+	use super::super::git::GitReply;
+
+	struct PausedReplay {
+		started: Sender<()>,
+		release: flume::Receiver<()>,
+	}
+
+	impl Transport for PausedReplay {
+		fn send(&self, _: &Request) {}
+
+		fn send_git(&self, _: &Request, _: u64) {
+			self.started.send(()).expect("signal replay");
+			let _ = self.release.recv();
+		}
+
+		fn close(&self) {}
+
+		fn rtt(&self) -> Option<Duration> {
+			None
+		}
+	}
+
+	let (started, replaying) = flume::bounded(1);
+	let (release, paused) = flume::bounded(0);
+	let shared = Arc::new(Shared::new(PausedReplay { started, release: paused }));
+	shared.welcomed(0, wire::GIT_HOST_LEVEL, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let email = "a@example.com".to_owned();
+	let avatar =
+		Avatar { width: 1, height: 1, pixels: vec![stencil_color::PremulRgba8([0, 0, 0, 255])] };
+	let reply = GitReply::Avatar { email: email.clone(), avatar: avatar.clone() };
+	shared.apply(Reply::Git { id: GIT_AVATARS_ID, json: serde_json::to_string(&reply).unwrap() });
+	shared.end_pending("gone");
+	link.find(Path::new("/srv/x"), &GitConfig::default(), Box::new(|_| {}));
+
+	let reconnect = Builder::new("test-git-reconnect", Qos::User)
+		.spawn(move || shared.reconnected())
+		.unwrap();
+	replaying
+		.recv_timeout(Duration::from_secs(2))
+		.expect("replaying the find");
+
+	let (drained, pictures) = flume::bounded(1);
+	let poll = link.clone();
+	let window = Builder::new("test-git-avatar-poll", Qos::User)
+		.spawn(move || drained.send(poll.avatars()).unwrap())
+		.unwrap();
+	let arrived = pictures.recv_timeout(Duration::from_secs(2));
+	drop(release);
+	reconnect.join().unwrap();
+	window.join().unwrap();
+
+	assert_eq!(arrived.expect("avatar poll waited for Git replay"), [(email, avatar)]);
+	assert!(link.avatars().is_empty(), "the picture is delivered only once");
+}
+
 /// A git link reattached to a second connection (a browser tab's
 /// redial) re-sends the open and the unanswered reads there, fails the
 /// operations in flight, and the new connection's replies reach the same

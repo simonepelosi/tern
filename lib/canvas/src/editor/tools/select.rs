@@ -1638,7 +1638,7 @@ mod tests {
 				route::pointer,
 			},
 		},
-		model::{Form, Geo, Label, Stroke},
+		model::{BoldSpans, Form, Geo, Label, Stroke},
 	};
 
 	/// A pen event at view point (`x`, `y`) at `time`.
@@ -1870,8 +1870,14 @@ mod tests {
 	/// committed.
 	fn text(core: &mut Core, x: f64, y: f64, w: f64, h: f64, size: f32) -> Id {
 		let style = crate::model::TextStyle { size, ..crate::model::TextStyle::default() };
-		let kind =
-			Kind::Text(crate::model::Text { text: "hello world".into(), w, h, style, autosize: true });
+		let kind = Kind::Text(crate::model::Text {
+			text: "hello world".into(),
+			w,
+			h,
+			style,
+			autosize: true,
+			bold: BoldSpans::NONE,
+		});
 		let shape = core.new_shape(kind, DVec2::new(x, y));
 		let id = shape.id;
 		core.commit(Change::from(Op::Put(shape)));

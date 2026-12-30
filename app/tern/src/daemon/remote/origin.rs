@@ -28,6 +28,9 @@
 //!   user on this machine cannot reach the host's `localhost` through it.
 //!   Neither the gate address nor its cookie is sent to the page's server.
 //!
+//! The user's own browser gets the host's `localhost` the same way on ports
+//! of its own, one link at a time as the user picks them ([`outside`]).
+//!
 //! As the app comes back to the front, every one of these servers listens on
 //! its port again ([`Origin::relisten`]): iOS reclaims a suspended app's
 //! listening sockets, after which nothing reaches their ports.
@@ -58,6 +61,9 @@ use tokio::{
 
 use super::pages::{self, Tunnels};
 use crate::files::wire;
+
+#[cfg(desktop)]
+pub(super) mod outside;
 
 /// The path on the files server a forwarded port's first address starts
 /// with, then the link's secret and the port here: the page's own address
@@ -222,6 +228,9 @@ pub(super) struct Origin {
 	grants:   Mutex<Vec<Grant>>,
 	/// The ports forwarded.
 	forwards: Mutex<Vec<Forwarded>>,
+	/// The ports forwarded for the default browser.
+	#[cfg(desktop)]
+	outside:  Mutex<Vec<Arc<outside::Forward>>>,
 	/// Files asked for, for the window.
 	asks:     flume::Sender<FileAsk>,
 	/// The window's end.
@@ -245,14 +254,17 @@ impl Origin {
 	) -> io::Result<Arc<Self>> {
 		let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
 		listener.set_nonblocking(true)?;
+		let at = listener.local_addr()?;
 		let (asks, taken) = flume::unbounded();
 		let origin = Arc::new(Self {
-			port: listener.local_addr()?.port(),
+			port: at.port(),
 			secret: token()?,
 			runtime,
 			tunnels,
 			grants: Mutex::default(),
 			forwards: Mutex::default(),
+			#[cfg(desktop)]
+			outside: Mutex::default(),
 			asks,
 			taken,
 			wake,
@@ -260,7 +272,7 @@ impl Origin {
 		});
 		let serving = Arc::clone(&origin);
 		origin.runtime.spawn(tracing::Instrument::instrument(
-			accept(listener, origin.port, origin.relisten.subscribe(), move |client| {
+			accept(listener, at, origin.relisten.subscribe(), move |client| {
 				serve_file(client, Arc::clone(&serving))
 			}),
 			tracing::debug_span!("page_files"),
@@ -386,11 +398,12 @@ impl Origin {
 		}
 		let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
 		listener.set_nonblocking(true)?;
-		let local = listener.local_addr()?.port();
+		let at = listener.local_addr()?;
+		let local = at.port();
 		let origin = Arc::clone(self);
 		let target = name.clone();
 		self.runtime.spawn(tracing::Instrument::instrument(
-			accept(listener, local, self.relisten.subscribe(), move |client| {
+			accept(listener, at, self.relisten.subscribe(), move |client| {
 				serve_forward(client, Arc::clone(&origin), target.clone(), port)
 			}),
 			tracing::debug_span!("page_forward", port),
@@ -411,21 +424,34 @@ impl Origin {
 	/// that port lets through, and on to the page there (never to another
 	/// site). `None` for any other request.
 	fn opened(&self, head: &[u8]) -> Option<String> {
-		let head = std::str::from_utf8(head).ok()?;
-		let target = head.split("\r\n").next()?.split(' ').nth(1)?;
-		let (local, rest) = gated(target, &self.secret)?;
+		let (local, rest) = gated(request_target(head)?, &self.secret)?;
 		if !self.forwards.lock().iter().any(|f| f.local == local) {
 			return None;
 		}
-		Some(format!(
-			"HTTP/1.1 303 See Other\r\nLocation: http://127.0.0.1:{local}/{}\r\nSet-Cookie: {}={}; \
-			 Path=/; HttpOnly; SameSite=Strict\r\nCache-Control: no-store\r\nContent-Length: \
-			 0\r\nConnection: close\r\n\r\n",
-			rest.trim_start_matches('/'),
-			self.cookie(),
-			self.secret,
-		))
+		let page = format!("http://127.0.0.1:{local}/{}", rest.trim_start_matches('/'));
+		Some(admission(&page, &self.cookie(), &self.secret, "Strict"))
 	}
+}
+
+/// The target of request head `head`; `None` when it is no request, or one
+/// whose target holds what no header may.
+fn request_target(head: &[u8]) -> Option<&str> {
+	let line = std::str::from_utf8(split_crlf_lines(head).next()?).ok()?;
+	let target = line.split(' ').nth(1)?;
+	target
+		.bytes()
+		.all(|b| !b.is_ascii_control())
+		.then_some(target)
+}
+
+/// The answer letting a browser in: cookie `cookie` holding `secret`, sent
+/// back as `same_site` says, and on to `page`.
+fn admission(page: &str, cookie: &str, secret: &str, same_site: &str) -> String {
+	format!(
+		"HTTP/1.1 303 See Other\r\nLocation: {page}\r\nSet-Cookie: {cookie}={secret}; Path=/; \
+		 HttpOnly; SameSite={same_site}\r\nCache-Control: no-store\r\nContent-Length: \
+		 0\r\nConnection: close\r\n\r\n"
+	)
 }
 
 /// The port here and the page's address on it (its path, query and
@@ -537,10 +563,15 @@ fn encode_path(path: &str) -> String {
 		if plain {
 			out.push(char::from(byte));
 		} else {
-			let _ = write!(out, "%{byte:02X}");
+			escape(&mut out, byte);
 		}
 	}
 	out
+}
+
+/// Appends `byte` percent-encoded.
+fn escape(out: &mut String, byte: u8) {
+	let _ = write!(out, "%{byte:02X}");
 }
 
 /// Why the files server answers no file.
@@ -726,6 +757,14 @@ fn carries(head: &[u8], cookie: &str, secret: &str) -> bool {
 		.any(|(name, value)| name == cookie && token_matches(value, secret))
 }
 
+/// Whether cookie `name` is a gate's (`tern-<port>`): this one's, or that
+/// of another port or link, which a browser sends to every loopback port.
+fn is_gate_cookie(name: &[u8]) -> bool {
+	name
+		.strip_prefix(b"tern-")
+		.is_some_and(|port| !port.is_empty() && port.iter().all(u8::is_ascii_digit))
+}
+
 /// How a forwarded request's HTTP body travels after its head so a connection
 /// never forwards pipelined bytes past the end of that request's body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -907,17 +946,17 @@ fn push_joined_bytes(out: &mut Vec<u8>, parts: &[&[u8]], sep: &[u8]) {
 	}
 }
 
-/// Request head `head` without cookie `cookie` (the gate's own so the page's
-/// server never sees the secret), with persistent-connection headers replaced
-/// by `Connection: close` for non-upgrade requests, plus whether the request
-/// method is `HEAD`, how its body is framed, and any requested `Upgrade`
-/// tokens (`Connection: upgrade` + non-empty `Upgrade`).
+/// Request head `head` without the gates' cookies ([`is_gate_cookie`]: the
+/// page's server never sees a secret), with persistent-connection headers
+/// replaced by `Connection: close` for non-upgrade requests, plus whether the
+/// request method is `HEAD`, how its body is framed, and any requested
+/// `Upgrade` tokens (`Connection: upgrade` + non-empty `Upgrade`).
 ///
 /// # Errors
 /// [`Status::Bad`] if the request line or any header is malformed, or if it
 /// carries conflicting or unsupported `Content-Length` / `Transfer-Encoding`
 /// framing headers.
-fn forward_head(head: &[u8], cookie: &str) -> Result<ForwardedRequest, Status> {
+fn forward_head(head: &[u8]) -> Result<ForwardedRequest, Status> {
 	let mut lines = split_crlf_lines(head);
 	let first = lines.next().ok_or(Status::Bad)?;
 	if first.iter().any(|&b| matches!(b, b'\0' | b'\r' | b'\n')) {
@@ -978,7 +1017,7 @@ fn forward_head(head: &[u8], cookie: &str) -> Result<ForwardedRequest, Status> {
 					pair
 						.iter()
 						.position(|&b| b == b'=')
-						.is_none_or(|eq| trim_ows(&pair[..eq]) != cookie.as_bytes())
+						.is_none_or(|eq| !is_gate_cookie(trim_ows(&pair[..eq])))
 				})
 				.collect();
 			if !kept.is_empty() {
@@ -1196,19 +1235,20 @@ fn close_response_head(
 	Ok((out, ResponseHead::Final(body)))
 }
 
-/// Takes `listener`'s connections (on loopback `port`), each served on a
+/// Takes `listener`'s connections (at loopback address `at`), each served on a
 /// task of its own. Each ask to listen again (`relisten`, see
-/// [`Origin::relisten`]) closes the listener and listens on `port` anew; if
+/// [`Origin::relisten`]) closes the listener and listens at `at` anew; if
 /// that fails, the next ask tries again. Ends with the origin.
 async fn accept<F, S>(
 	listener: std::net::TcpListener,
-	port: u16,
+	at: SocketAddr,
 	mut relisten: watch::Receiver<u64>,
 	serve: S,
 ) where
 	S: Fn(TcpStream) -> F,
 	F: Future<Output = ()> + Send + 'static,
 {
+	let port = at.port();
 	let mut listener = TcpListener::from_std(listener)
 		.inspect_err(|error| tracing::warn!(port, error = %error, "page origin cannot listen"))
 		.ok();
@@ -1238,7 +1278,7 @@ async fn accept<F, S>(
 		}
 		// Closed first: the port is not shared.
 		drop(listener.take());
-		listener = listen(port)
+		listener = listen(at)
 			.inspect_err(|error| {
 				tracing::warn!(port, error = %error, "page origin cannot listen again");
 			})
@@ -1247,18 +1287,32 @@ async fn accept<F, S>(
 	}
 }
 
-/// A listener on loopback `port`, which its own connections closed on just
-/// now do not keep it from.
+/// A listener at loopback address `at`, which its own connections closed on
+/// just now do not keep it from.
 ///
 /// # Errors
 /// Another socket holds the port.
-fn listen(port: u16) -> io::Result<TcpListener> {
-	let socket = TcpSocket::new_v4()?;
+fn listen(at: SocketAddr) -> io::Result<TcpListener> {
+	let socket = socket(at)?;
+	socket.bind(at)?;
+	socket.listen(1024)
+}
+
+/// A socket to bind at `at`, which connections closed there do not keep it
+/// from.
+///
+/// # Errors
+/// This machine has no such addresses.
+fn socket(at: SocketAddr) -> io::Result<TcpSocket> {
+	let socket = if at.is_ipv4() {
+		TcpSocket::new_v4()?
+	} else {
+		TcpSocket::new_v6()?
+	};
 	// Not on Windows, where it lets a socket take a port another holds.
 	#[cfg(unix)]
 	socket.set_reuseaddr(true)?;
-	socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
-	socket.listen(1024)
+	Ok(socket)
 }
 
 /// Serves one request to the files server: asks the window for the file
@@ -1325,8 +1379,8 @@ async fn serve_file(mut client: TcpStream, origin: Arc<Origin>) {
 }
 
 /// Serves one connection to forwarded port `port` of the host's `name`:
-/// its first request carrying the secret ([`carries`]), it strips the gate
-/// cookie and forces non-upgrade connections to close after that request so a
+/// its first request carrying the secret ([`carries`]), it strips the gates'
+/// cookies and forces non-upgrade connections to close after that request so a
 /// subsequent Keep-Alive or pipelined request never leaks the cookie.
 async fn serve_forward(mut client: TcpStream, origin: Arc<Origin>, name: String, port: u16) {
 	let Ok(Ok((head, rest))) = tokio::time::timeout(HEAD_WAIT, pages::read_head(&mut client)).await
@@ -1340,17 +1394,31 @@ async fn serve_forward(mut client: TcpStream, origin: Arc<Origin>, name: String,
 			.await;
 		return;
 	}
-	let req = match forward_head(&head, &origin.cookie()) {
+	relay(client, &head, rest, &origin.tunnels, &name, port).await;
+}
+
+/// Carries one admitted request (its head `head`, then `rest`) from
+/// `client` to the host's `name:port` through `tunnels`, and the answer
+/// back.
+async fn relay(
+	mut client: TcpStream,
+	head: &[u8],
+	rest: Vec<u8>,
+	tunnels: &Weak<Tunnels>,
+	name: &str,
+	port: u16,
+) {
+	let req = match forward_head(head) {
 		Ok(parsed) => parsed,
 		Err(status) => {
 			let _ = client.write_all(status.response().as_bytes()).await;
 			return;
 		},
 	};
-	let Some(tunnels) = origin.tunnels.upgrade() else {
+	let Some(tunnels) = tunnels.upgrade() else {
 		return;
 	};
-	let (send, recv) = match tunnels.dial(&name, port).await {
+	let (send, recv) = match tunnels.dial(name, port).await {
 		Ok(stream) => stream,
 		Err(error) => {
 			tracing::debug!(kind = ?error.kind(), "forwarded port cannot open a tunnel");

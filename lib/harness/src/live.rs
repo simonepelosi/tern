@@ -24,7 +24,8 @@
 //! `touch move`) play their events one display frame apart, replying after
 //! the last. `size W H` resizes the window's content (then settles
 //! 300 ms like the harness), `shot <name>` renders the window's current
-//! frame at its pixel size to `<out>/<name>.png` plus its layout dump.
+//! frame at its pixel size to `<out>/<name>.png` plus its layout dump, replying
+//! once the GPU drew it, which the window does not wait for.
 //! `menu <id>` delivers the `Event::Menu` choosing the item would (closing
 //! the open context menu first when the item is in it; the platform's
 //! `MenuClosed` follows), `menu-close` closes the context menu. `a11y ACTION
@@ -72,6 +73,7 @@ use stencil_platform::{
 };
 use stencil_thread::{Builder, Later, Qos, Wake};
 use stencil_trace::profile::Stopping;
+use stencil_ui::gfx;
 use stencil_window::{
 	Channel, ChannelHooks, ChannelWindow, MAIN,
 	grammar::{Grammar as _, Token, tokenize},
@@ -80,7 +82,7 @@ use stencil_window::{
 
 use crate::{
 	Awaiting, Harness, Settle,
-	capture::{Caret, capture},
+	capture::{Capture, Caret},
 	commands::{Commands, Owner},
 	control::{self, Control, Endpoint, Listener, PerfCmd, Request, TraceCmd},
 	dump,
@@ -508,12 +510,17 @@ enum Wait {
 	Done(Cond, f64),
 	/// A condition on the app, then the request runs again.
 	Retry(Cond, String),
+	/// The renderer's courier thread being done with its frame ([`landing`]),
+	/// then the request runs.
+	Landed(String),
 	/// The reply the extension whose command set is named so leaves for
 	/// later ([`Extension::reply`](stencil_window::Extension::reply)).
 	Reply(&'static str),
 	/// A stopped profile's writer finishing its file (`trace stop`): the
 	/// reply is the finished file ([`control::stopped_json`]).
 	Trace(Stopping),
+	/// A shot the GPU still draws (`shot`, `compare`).
+	Shot(Box<Shooting>),
 	/// A gesture's remaining events, the first due at host time `at` (s).
 	Play {
 		/// The events and the frames each waits after the previous one.
@@ -600,6 +607,39 @@ fn holds(window: &mut dyn ChannelWindow, cond: &Cond) -> bool {
 	cond(window.pane().lent().any())
 }
 
+/// Whether running `line` changes what the renderer's frames use, which waits
+/// for the frame its courier thread still has. A shot waits by itself
+/// ([`Shooting::advance`]).
+fn settles_frames(line: &str) -> bool {
+	matches!(
+		Control::parse(line),
+		Some(Ok(Control::Perf(PerfCmd::On | PerfCmd::Off | PerfCmd::Reset)))
+	)
+}
+
+/// Whether `line` would wait on this thread for a frame the courier still
+/// submits or presents, which a slow driver can hold for seconds: `wake`
+/// then runs once it is done. Never blocks.
+fn landing(renderer: &gfx::Renderer, line: &str, wake: impl FnOnce() + Send + 'static) -> bool {
+	settles_frames(line) && renderer.when_landed(wake)
+}
+
+/// [`landing`] for `window`, which wakes to pump again.
+fn window_landing(window: &mut dyn ChannelWindow, host: &Host, line: &str) -> bool {
+	let proxy = host.proxy();
+	let (_, renderer, _) = window.gpu();
+	landing(renderer, line, move || proxy.wake())
+}
+
+/// Whether what `wait` runs its request again for has come.
+fn runs_again(window: &mut dyn ChannelWindow, host: &Host, wait: &Wait) -> bool {
+	match wait {
+		Wait::Retry(ready, _) => holds(window, ready),
+		Wait::Landed(line) => !window_landing(window, host, line),
+		_ => false,
+	}
+}
+
 /// [`ChannelHooks::attach`]: registers the window with the hub.
 fn attach(window: &mut dyn ChannelWindow, host: &mut Host) {
 	let registration = register(window.name(), host.proxy());
@@ -636,7 +676,8 @@ fn woke(window: &mut dyn ChannelWindow) {
 /// ([`Driver::run`](stencil_window::Driver::run)) as the control channel
 /// would, replying at once: what the command waits for (a gesture's later
 /// events, a settle) still runs, holding the channel's queue meanwhile as a
-/// client's command would.
+/// client's command would. A shot, whose reply says what it wrote, is taken
+/// before this returns.
 ///
 /// # Errors
 /// The line does not parse or fails, or it would retarget windows or is
@@ -651,7 +692,11 @@ fn run_for_extension(
 	if head == "target" {
 		return Err(stencil_i18n::tr!("control.not_extension", head = head));
 	}
-	let (result, wait) = run(window, host, line);
+	let (result, wait) = match run(window, host, line) {
+		// Its reply is the shot written, which cannot come later.
+		(_, Some(Wait::Shot(shot))) => (shot.finish(window), None),
+		done => done,
+	};
 	if let Some(wait) = wait
 		&& live(window).busy.is_none()
 	{
@@ -688,7 +733,11 @@ fn pump(window: &mut dyn ChannelWindow, host: &mut Host) {
 		let Some(request) = live(window).own.pop_front().or_else(|| next(name)) else {
 			return;
 		};
-		let (result, wait) = run(window, host, &request.line);
+		let (result, wait) = if window_landing(window, host, &request.line) {
+			(Ok(None), Some(Wait::Landed(request.line)))
+		} else {
+			run(window, host, &request.line)
+		};
 		if let Err(error) = &result {
 			tracing::debug!(%error, "control command failed");
 		}
@@ -857,6 +906,22 @@ fn settle(window: &mut dyn ChannelWindow, host: &mut Host, mut busy: Busy) -> Op
 					busy.result = control::stopped_json(stopping.wait());
 				}
 			},
+			Wait::Shot(mut shot) => {
+				if let Some(result) = shot.advance(window, &host.proxy()) {
+					let _ = busy.reply.send(control::reply(result));
+					return None;
+				}
+				if now >= busy.deadline {
+					shot.give_up(window);
+					let error = stencil_i18n::tr!("control.timeout", seconds = live(window).timeout);
+					let _ = busy.reply.send(control::reply(Err(error)));
+					return None;
+				}
+				// It wakes the window as the GPU is done.
+				host.request_frame_after(busy.deadline - now);
+				busy.wait = Wait::Shot(shot);
+				return Some(busy);
+			},
 			Wait::Reply(set) => {
 				if let Some(result) = window.reply(host, set) {
 					let _ = busy.reply.send(control::reply(result));
@@ -870,7 +935,9 @@ fn settle(window: &mut dyn ChannelWindow, host: &mut Host, mut busy: Busy) -> Op
 				host.request_frame_after(POLL_S);
 				return Some(busy);
 			},
-			Wait::Retry(ref ready, ref line) if holds(window, ready) => {
+			Wait::Retry(_, ref line) | Wait::Landed(ref line)
+				if runs_again(window, host, &busy.wait) =>
+			{
 				let line = line.clone();
 				let (result, wait) = run(window, host, &line);
 				match wait {
@@ -1330,8 +1397,8 @@ fn op(window: &mut dyn ChannelWindow, host: &mut Host, op: &Op) -> Done {
 			host.set_clipboard(&data);
 			None
 		})),
-		Op::Shot(name) => done(shot(window, name)),
-		Op::Compare { name, reference } => done(compare(window, name, reference)),
+		Op::Shot(name) => shoot(window, host, name, None),
+		Op::Compare { name, reference } => shoot(window, host, name, Some(reference)),
 		Op::Boxes(selector) => {
 			window.update();
 			done(
@@ -1473,38 +1540,140 @@ fn press(
 	});
 }
 
-/// `shot <name>`: brings the document up to date and renders it at the
-/// window's pixel size to `<out>/<name>.png` plus its layout dump.
-fn shot(window: &mut dyn ChannelWindow, name: &str) -> Result<Option<Value>, String> {
-	let (out, page, image) = render(window)?;
-	write_shot(window.pane().doc(), &image, &out, page, "live", name).map(Some)
+/// `shot <name>` and `compare <name> <reference>`: bring the document up to
+/// date and render it at the window's pixel size to `<out>/<name>.png` plus
+/// its layout dump ([`write_shot`]), diffed against the reference
+/// ([`crate::compare::shoot`]). The GPU draws each render of the
+/// [`Capture`] beside the UI thread ([`gfx::Renderer::begin_image`]); the
+/// window runs on meanwhile.
+struct Shooting {
+	/// The hub's shot directory and page name.
+	out:       PathBuf,
+	page:      &'static str,
+	name:      String,
+	/// What `compare` diffs it against.
+	reference: Option<PathBuf>,
+	/// The render under way (`None`: not started).
+	drawing:   Option<Drawing>,
 }
 
-/// `compare <name> <reference>`: [`shot`], diffed against the reference
-/// ([`crate::compare::shoot`]).
-fn compare(
+/// A render of a [`Shooting`] the GPU has.
+struct Drawing {
+	capture: Capture,
+	image:   gfx::PendingImage,
+	/// The document as it renders, which may move on before the pixels come.
+	layout:  dump::Layout<'static>,
+	/// Its elements, for `compare` (else empty).
+	outline: Vec<dump::Outlined>,
+}
+
+impl Shooting {
+	/// A shot to take, compared to `reference` if any.
+	///
+	/// # Errors
+	/// No hub runs.
+	fn new(name: &str, reference: Option<&Path>) -> Result<Self, String> {
+		let (out, page) =
+			shot_target().ok_or_else(|| stencil_i18n::tr!("control.no_hub").into_owned())?;
+		let reference = reference.map(Path::to_owned);
+		Ok(Self { out, page, name: name.to_owned(), reference, drawing: None })
+	}
+
+	/// Goes on until a step would wait for the GPU, a driver or a frame
+	/// before (`None`: `wake` runs once it would not), or the shot is written.
+	fn advance(
+		&mut self,
+		window: &mut dyn ChannelWindow,
+		wake: &Proxy,
+	) -> Option<Result<Option<Value>, String>> {
+		loop {
+			let ready = self
+				.drawing
+				.as_ref()
+				.is_some_and(|drawing| drawing.image.ready());
+			let proxy = wake.clone();
+			// Not ready yet but landed since: the step has nothing to wait for.
+			if !ready && window.gpu().1.when_landed(move || proxy.wake()) {
+				return None;
+			}
+			if let Some(result) = self.step(window) {
+				return Some(result);
+			}
+		}
+	}
+
+	/// Takes the shot at once, waiting where [`Self::advance`] would not.
+	fn finish(mut self, window: &mut dyn ChannelWindow) -> Result<Option<Value>, String> {
+		loop {
+			if let Some(result) = self.step(window) {
+				return result;
+			}
+		}
+	}
+
+	/// Collects the render under way and starts the next; the reply once
+	/// there is none.
+	fn step(&mut self, window: &mut dyn ChannelWindow) -> Option<Result<Option<Value>, String>> {
+		let Some(Drawing { mut capture, image, layout, outline }) = self.drawing.take() else {
+			window.update();
+			let (transparent, now) = (window.transparent(), window.now());
+			let (gpu, renderer, pane) = window.gpu();
+			let capture = Capture::begin(pane, gpu, renderer, transparent, now, Caret::Hidden);
+			self.draw(window, capture);
+			return None;
+		};
+		let image = image.finish();
+		let (gpu, renderer, pane) = window.gpu();
+		if capture.again(pane, gpu, renderer) {
+			self.draw(window, capture);
+			return None;
+		}
+		capture.end(pane);
+		window.redraw();
+		Some(match &self.reference {
+			None => write_shot(&layout, &image, &self.out).map(Some),
+			Some(reference) => crate::compare::shoot(&layout, &outline, &image, reference, &self.out)
+				.map(|(shot, _)| Some(shot)),
+		})
+	}
+
+	/// Has the GPU draw the frame `capture` painted.
+	fn draw(&mut self, window: &mut dyn ChannelWindow, capture: Capture) {
+		let (gpu, renderer, pane) = window.gpu();
+		let image = capture.render(pane, gpu, renderer, gfx::Renderer::begin_image);
+		let doc = pane.doc();
+		let layout = dump::Layout::new(doc, self.page, "live", self.name.clone());
+		let outline = self
+			.reference
+			.as_ref()
+			.map_or_default(|_| dump::outline(doc));
+		self.drawing = Some(Drawing { capture, image, layout, outline });
+	}
+
+	/// Leaves the shot untaken.
+	fn give_up(self, window: &mut dyn ChannelWindow) {
+		if let Some(Drawing { capture, .. }) = self.drawing {
+			capture.end(window.pane());
+			window.redraw();
+		}
+	}
+}
+
+/// The reply to a shot ([`Shooting`]), or what it waits for.
+fn shoot(
 	window: &mut dyn ChannelWindow,
+	host: &Host,
 	name: &str,
-	reference: &std::path::Path,
-) -> Result<Option<Value>, String> {
-	let (out, page, image) = render(window)?;
-	crate::compare::shoot(window.pane().doc(), &image, reference, &out, page, "live", name)
-		.map(|(shot, _)| Some(shot))
-}
-
-/// Brings the document up to date and renders it at the window's pixel
-/// size; returns it with the hub's shot directory and page name.
-fn render(
-	window: &mut dyn ChannelWindow,
-) -> Result<(PathBuf, &'static str, stencil_ui::gfx::Image), String> {
-	let (out, page) =
-		shot_target().ok_or_else(|| stencil_i18n::tr!("control.no_hub").into_owned())?;
-	window.update();
-	let (transparent, now) = (window.transparent(), window.now());
-	let (gpu, renderer, pane) = window.gpu();
-	let image = capture(pane, gpu, renderer, transparent, now, Caret::Hidden);
-	window.redraw();
-	Ok((out, page, image))
+	reference: Option<&Path>,
+) -> Done {
+	let mut shot = match Shooting::new(name, reference) {
+		Ok(shot) => shot,
+		Err(error) => return (Err(error), None),
+	};
+	match shot.advance(window, &host.proxy()) {
+		Some(result) => (result, None),
+		None => (Ok(None), Some(Wait::Shot(Box::new(shot)))),
+	}
 }
 
 /// `stats`: clocks, frames, document size, viewport, pointer, cursor,
@@ -1544,6 +1713,67 @@ fn stats(window: &mut dyn ChannelWindow) -> Value {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Frame timing switched while the courier still has a frame waits for a
+	/// wake instead of for the driver; other commands do not wait here.
+	#[cfg(any(windows, target_os = "linux"))]
+	#[test]
+	fn frame_timing_waits_for_a_wake_while_the_courier_has_a_frame() {
+		use std::time::Duration;
+
+		use stencil_color::{Rgba, Rgba8};
+		use stencil_ui::gfx::{GlyphImage, GlyphKey, GlyphSource, Gpu, Renderer, Scene, gpu::Api};
+
+		struct NoGlyphs;
+		impl GlyphSource for NoGlyphs {
+			fn rasterize(&mut self, _: GlyphKey) -> Option<GlyphImage> {
+				None
+			}
+		}
+
+		const PATIENCE: Duration = Duration::from_secs(20);
+		let gpu = Gpu::new().unwrap();
+		if cfg!(target_os = "linux") && gpu.api() != Api::Vulkan {
+			// OpenGL hands the courier no frames.
+			return;
+		}
+		let scene = Scene::new(Rgba8::TRANSPARENT);
+		let mut renderer = Renderer::new(&gpu);
+		// A frame submitted on this thread ends the renderer's setup.
+		renderer.render_offscreen(&gpu, &scene, &mut NoGlyphs, 32, 16, 1.0, Rgba::BLACK);
+		// Declared after the renderer: dropped first, before it joins the
+		// courier.
+		let (gate, held_up) = flume::bounded::<()>(0);
+		let (started, holding) = flume::unbounded();
+		// Holds the courier in the wake of a frame it finished; one that
+		// landed before it was asked has no wake to hold it in.
+		loop {
+			renderer.render_to_texture(&gpu, &scene, &mut NoGlyphs, 32, 16, 1.0, Rgba::BLACK);
+			let (started, held_up) = (started.clone(), held_up.clone());
+			if renderer.when_landed(move || {
+				let _ = started.send(());
+				let _ = held_up.recv();
+			}) {
+				break;
+			}
+		}
+		holding.recv_timeout(PATIENCE).unwrap();
+		renderer.render_to_texture(&gpu, &scene, &mut NoGlyphs, 32, 16, 1.0, Rgba::BLACK);
+
+		let unasked = || panic!("nothing to wait for");
+		for line in ["state", "click 1 2", "wait 10", "perf", "perf mark", "shot a"] {
+			assert!(!landing(&renderer, line, unasked), "{line} settles no frame");
+		}
+		let (landed, woken) = flume::unbounded();
+		for line in ["perf on", "perf off", "perf reset"] {
+			let landed = landed.clone();
+			assert!(landing(&renderer, line, move || landed.send(line).unwrap()), "{line} waits");
+		}
+		assert!(woken.is_empty());
+		drop(gate);
+		assert_eq!(woken.recv_timeout(PATIENCE), Ok("perf reset"), "the last to ask is woken");
+		assert!(!landing(&renderer, "perf reset", unasked), "the switch runs now");
+	}
 
 	/// Queue a client's next line without a socket or event loop.
 	fn enqueue(line: &str) -> flume::Receiver<String> {

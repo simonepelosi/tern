@@ -1239,6 +1239,17 @@ pub fn with_repo(app: &mut Tern, id: u64, f: impl FnOnce(&mut RepoSession, &mut 
 	}
 }
 
+/// Finds in block `id`'s open diff, else searches its graph.
+pub fn find(app: &mut Tern, id: u64) {
+	if repo(app, id).is_some_and(|r| r.open.is_some()) {
+		diff::open_search(app, id);
+	} else {
+		with_repo(app, id, |repo, _| repo.open_search());
+		app.render();
+		graph::focus_search(app, id);
+	}
+}
+
 /// The phone's levels above where git block `id` is ([`super::phone_nav`]).
 ///
 /// Root first: a selection (the inspector: the working tree's Changes or the

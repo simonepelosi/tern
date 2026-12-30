@@ -660,6 +660,23 @@ fn link(doc: &Document, node: NodeId) -> Option<String> {
 	(!inner_button).then_some(url)
 }
 
+/// Opens the find in the job's log GitHub block `id` shows.
+pub fn find_in_log(app: &mut Tern, id: u64) {
+	run::open_find(app, id);
+}
+
+/// Whether that find is open.
+pub fn finding_in_log(app: &Tern, id: u64) -> bool {
+	run::finding(app, id)
+}
+
+/// Closes that find.
+pub fn close_find(app: &mut Tern, id: u64) {
+	if run::finding(app, id) {
+		run::toggle_find(app, id);
+	}
+}
+
 /// Opens `target` in a GitHub block ([`crate::session::Session::open_github`]:
 /// the focused one, one in the tab, else a new one beside the focused
 /// pane).

@@ -1050,7 +1050,7 @@ impl Toplevel {
 			let _ = xcb.ungrab_pointer(x11rb::CURRENT_TIME);
 			return true;
 		}
-		let hidden = self.x.cursors.get(&self.x, Cursor::None);
+		let hidden = self.x.cursors.blank(&self.x);
 		let granted = xcb
 			.grab_pointer(
 				true,
@@ -1101,8 +1101,8 @@ impl Toplevel {
 	}
 
 	/// Shows `cursor` over the window.
-	pub fn apply_cursor(&self, _win: &Win, cursor: Cursor) {
-		let cursor = self.x.cursors.get(&self.x, cursor);
+	pub fn apply_cursor(&self, win: &Win, cursor: Cursor) {
+		let cursor = self.x.cursors.get(&self.x, &win.shared.waker, cursor);
 		let _ = self
 			.x
 			.xcb

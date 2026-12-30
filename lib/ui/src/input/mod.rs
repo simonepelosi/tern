@@ -882,6 +882,14 @@ impl FieldState {
 		behavior:             None,
 	};
 
+	/// The bytes of the value set in bold ([`FieldBehavior::bold`]).
+	pub(crate) fn bold(&self) -> &[std::ops::Range<usize>] {
+		self
+			.behavior
+			.as_deref()
+			.map_or(&[][..], FieldBehavior::bold)
+	}
+
 	fn set_selection(&mut self, caret: usize, anchor: usize) {
 		if (self.caret, self.anchor) != (caret, anchor) {
 			self.caret = caret;

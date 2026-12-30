@@ -302,7 +302,7 @@ impl Script {
 					e.pointer_up(&pointer(*at, now + 16.0));
 					let editing = e.editing().is_some();
 					if editing {
-						e.commit_edit(text, m);
+						e.commit_edit(text.as_str(), m);
 					}
 					editing
 				});

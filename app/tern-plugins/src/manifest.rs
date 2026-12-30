@@ -68,6 +68,9 @@ pub struct Manifest {
 	/// Global style sheets, relative to the package.
 	#[serde(default)]
 	pub styles:         Vec<String>,
+	/// Style sheets confined to widgets rendered by this package.
+	#[serde(default)]
+	pub widget_styles:  Vec<String>,
 	/// Syntax highlighting grammars, relative to the package: Sublime
 	/// syntax files, or folders whose `*.sublime-syntax` files load.
 	#[serde(default)]
@@ -252,6 +255,8 @@ pub struct Package {
 	pub manifest:       Manifest,
 	/// Its `styles`, concatenated (≤ 256 KiB).
 	pub css:            String,
+	/// Its `widget_styles`, concatenated.
+	pub widget_css:     String,
 	/// Content-addressed UI entries read once during discovery, by name.
 	pub ui:             Vec<crate::catalog::UiBundle>,
 	/// Its `syntaxes`, absolute paths inside [`Self::dir`] in manifest order.
@@ -303,6 +308,7 @@ impl Package {
 			version: m.version.clone(),
 			description: m.description.clone(),
 			css: self.css.clone(),
+			widget_css: self.widget_css.clone(),
 			ui: self.ui.clone(),
 			legacy_ui: Default::default(),
 			blocks: m
@@ -529,7 +535,7 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
 	if let Some(window) = &m.window {
 		entry_path("window", window)?;
 	}
-	for style in &m.styles {
+	for style in m.styles.iter().chain(&m.widget_styles) {
 		relative("style", style)?;
 	}
 	for syntax in &m.syntaxes {
@@ -944,6 +950,18 @@ pub fn package(dir: &Path) -> Result<Package, String> {
 		css.push_str(&text);
 	}
 	let mut styled = css.len();
+	let mut widget_css = String::new();
+	let over = || tr!("manifest.styles_size").into_owned();
+	for style in &manifest.widget_styles {
+		if !widget_css.is_empty() && !widget_css.ends_with('\n') {
+			widget_css.push('\n');
+			styled += 1;
+		}
+		let text = ui_source(dir, style, STYLES_MAX.checked_sub(styled).ok_or_else(over)?, over)?;
+		styled += text.len();
+		widget_css.push_str(&text);
+	}
+	crate::widget::check_styles(&widget_css)?;
 	let ui = manifest
 		.ui
 		.iter()
@@ -984,6 +1002,7 @@ pub fn package(dir: &Path) -> Result<Package, String> {
 		dir: dir.to_path_buf(),
 		manifest,
 		css,
+		widget_css,
 		ui,
 		syntaxes,
 		icons,
@@ -1308,6 +1327,22 @@ description = "Une grappe"
 		assert_eq!(main.hash, main.identity());
 		assert_eq!(side.hash, side.identity());
 		assert_eq!(loaded.manifest.blocks[1].ui.as_deref(), Some("side"));
+	}
+
+	#[test]
+	fn widget_styles_share_the_package_budget_and_reject_global_rules() {
+		let tmp = tempfile::tempdir().unwrap();
+		let dir = tmp.path();
+		write_package(dir, "widget", "styles = [\"global.css\"]\nwidget_styles = [\"widget.css\"]\n");
+		fs::write(dir.join("global.css"), " ".repeat(STYLES_MAX - 32)).unwrap();
+		fs::write(dir.join("widget.css"), format!("{:32}", ".wg-v { color: red }")).unwrap();
+		package(dir).expect("the exact shared budget fits");
+		fs::write(dir.join("widget.css"), format!("{:33}", ".wg-v { color: red }")).unwrap();
+		assert!(package(dir).unwrap_err().contains("larger than 256 KiB"));
+
+		fs::write(dir.join("global.css"), "").unwrap();
+		fs::write(dir.join("widget.css"), "@keyframes shared { from { opacity: 0 } }").unwrap();
+		assert!(package(dir).is_err(), "a widget sheet cannot change global animations");
 	}
 
 	/// The package check counts an entry as the catalog decoder does: an

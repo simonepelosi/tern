@@ -58,9 +58,9 @@ use stencil_math::{BVec2, DVec2};
 use crate::{
 	editor::Import,
 	model::{
-		Align, Arrow, Asset, AssetId, Color, Crop, Easing, Form, Geo, Head, Heads, Id, Ids, Image,
-		Ink, InkPoint, Kind, Label, Line, Pen, Polygon, Pressure, Route, Shape, Stroke, Terminal,
-		Text, TextStyle, VAlign, ZIndex,
+		Align, Arrow, Asset, AssetId, BoldSpans, Color, Crop, Easing, Form, Geo, Head, Heads, Id,
+		Ids, Image, Ink, InkPoint, Kind, Label, Line, Pen, Polygon, Pressure, Route, Shape, Stroke,
+		Terminal, Text, TextStyle, VAlign, ZIndex,
 	},
 };
 
@@ -595,6 +595,7 @@ impl Cx<'_> {
 					h: size.y,
 					style: text_style(text.as_ref(), Align::Start, VAlign::Top),
 					autosize,
+					bold: BoldSpans::NONE,
 				};
 				leaf(Kind::Text(text), &corners)
 			},
@@ -613,6 +614,7 @@ impl Cx<'_> {
 						..TextStyle::default()
 					},
 					autosize: false,
+					bold:     BoldSpans::NONE,
 				};
 				leaf(Kind::Text(text), &corners)
 			},
@@ -1150,6 +1152,7 @@ fn label(text: Option<&FreeformText>) -> Label {
 	Label {
 		text:  text.map_or_default(|t| t.plain.clone()),
 		style: text_style(text, Align::Center, VAlign::Middle),
+		bold:  BoldSpans::NONE,
 	}
 }
 

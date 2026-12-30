@@ -14,6 +14,9 @@
 //! another attached window opens and closes the tabs another did, and
 //! loads a tab's address only when it was sent somewhere since.
 
+#[cfg(desktop)]
+use std::io;
+
 use stencil_kit::browser::{Page, TabEdit, Tabs};
 use stencil_math::Size;
 #[cfg(native)]
@@ -25,6 +28,8 @@ use super::{
 	file::Where,
 	hosts::{HostId, LOCAL},
 };
+#[cfg(desktop)]
+use crate::daemon::remote::{ForwardedPort, LocalPage};
 use crate::{
 	daemon::client::Client,
 	layout::{Corner, Dir},
@@ -292,6 +297,43 @@ impl Session {
 		let realm = host.address().to_owned();
 		let proxy = WebProxy { realm, port: proxy.port, user: proxy.user, password: proxy.password };
 		Some((host.name.clone(), proxy))
+	}
+
+	/// Whether `url`, a link in a pane on host `host`, is a page of that
+	/// host's `localhost` this machine's default browser can open through it
+	/// ([`Session::forward_page`]): the host's service forwards connections
+	/// for this login.
+	#[cfg(desktop)]
+	pub fn forwards_page(&self, host: HostId, url: &str) -> bool {
+		crate::daemon::remote::forwardable(url)
+			&& !super::hosts::on_this_machine(host)
+			&& self
+				.host(host)
+				.and_then(super::hosts::Host::service)
+				.is_some_and(|service| service.forward)
+	}
+
+	/// Readies `url`, a page of host `host`'s `localhost`, for this machine's
+	/// default browser ([`Client::forward_page`]).
+	///
+	/// # Errors
+	/// The host is not attached, or the page cannot be forwarded.
+	#[cfg(desktop)]
+	pub fn forward_page(&self, host: HostId, url: &str) -> io::Result<LocalPage> {
+		self
+			.host(host)
+			.and_then(|host| host.link.client())
+			.ok_or(io::ErrorKind::NotConnected)?
+			.forward_page(url)
+	}
+
+	/// Stops forwarding `port` of host `host`'s `localhost`
+	/// ([`Client::stop_forward`]).
+	#[cfg(desktop)]
+	pub fn stop_forward(&self, host: HostId, port: &ForwardedPort) {
+		if let Some(client) = self.host(host).and_then(|host| host.link.client()) {
+			client.stop_forward(port);
+		}
 	}
 
 	/// Points browser block `id`'s shown tab at `url`: every window's web

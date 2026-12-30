@@ -824,6 +824,11 @@ impl HexView {
 		&mut self.find
 	}
 
+	/// The find bar's root while it is open ([`FindBar::open_root`]).
+	pub fn find_bar(&self) -> Option<NodeId> {
+		self.find.open_root()
+	}
+
 	/// The selected byte range.
 	pub const fn selection(&self) -> Range<usize> {
 		let (a, h) = self.sel;
@@ -1520,7 +1525,7 @@ fn on_find_action(ui: &mut Document, root: NodeId, action: &FindAction) -> bool 
 				}
 				true
 			},
-			FindAction::Replace(_) | FindAction::OpenReplace => false,
+			FindAction::Replace(_) | FindAction::OpenReplace | FindAction::ToggleReplace => false,
 		})
 		.unwrap_or(false)
 }

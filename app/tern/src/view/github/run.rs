@@ -1126,8 +1126,15 @@ fn toggle_stamps(app: &mut Tern, id: u64) {
 	app.render();
 }
 
+/// Whether the job view's find shows in GitHub block `id`.
+pub(super) fn finding(app: &Tern, id: u64) -> bool {
+	app.stage
+		.registered::<super::GitHubView>(id)
+		.is_some_and(|v| v.run.find.open)
+}
+
 /// Opens the job view's find in GitHub block `id` (focused), or closes it.
-fn toggle_find(app: &mut Tern, id: u64) {
+pub(super) fn toggle_find(app: &mut Tern, id: u64) {
 	if let Some(state) = state(app, id) {
 		let open = !state.find.open;
 		state.find.open = open;
@@ -1142,7 +1149,7 @@ fn toggle_find(app: &mut Tern, id: u64) {
 }
 
 /// Opens the find and focuses it (⌘F).
-fn open_find(app: &mut Tern, id: u64) {
+pub(super) fn open_find(app: &mut Tern, id: u64) {
 	if let Some(state) = state(app, id) {
 		state.find.open = true;
 		state.find.focus = true;

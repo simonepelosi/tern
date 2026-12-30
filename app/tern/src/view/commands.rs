@@ -1302,6 +1302,10 @@ pub enum Command {
 	/// Jump forward in the workspace navigation jump list.
 	#[key(label = "core.commands.navigate_forward", icon = Icon::ChevR)]
 	NavigateForward,
+	/// Switch file editors between full git changes and the quieter view last
+	/// used (gutter only or off).
+	#[key(label = "core.commands.toggle_git_changes", icon = Icon::Diff)]
+	ToggleGitChanges,
 	/// Toggle inline git blame annotations in code views.
 	#[key(label = "core.commands.toggle_git_blame", icon = Icon::Commit)]
 	ToggleGitBlame,
@@ -1735,6 +1739,7 @@ impl Command {
 				file.is_some_and(|b| super::file::editor_host::can_save(b.kind, b.mode))
 			},
 			Self::GoToLine
+			| Self::ToggleGitChanges
 			| Self::ReopenWithEncoding
 			| Self::FormatDocument
 			| Self::FormatSelection
@@ -1752,6 +1757,8 @@ impl Command {
 			| Self::FoldAll
 			| Self::UnfoldAll => file.is_some_and(|b| b.mode.is_code()),
 			Self::ToggleVimMode => true,
+			// A focused pane with something to search.
+			Self::Find => find::offered(app),
 			Self::NavigateBack | Self::NavigateForward => file.is_some(),
 			Self::DownloadGrammar => cfg!(desktop) && file.is_some_and(|b| b.mode.is_code()),
 			Self::ToggleSource => file.is_some_and(|b| {
@@ -2430,20 +2437,12 @@ impl Command {
 				select_all(app);
 				return;
 			},
-			// A surface `doc` being edited copies its own selection, else
-			// the grid's or document's selection, else the composer's.
 			Self::Copy => {
 				if super::surface::doc_editing(app) {
 					app.ui
 						.handle_input(stencil_ui::InputEvent::Command(stencil_ui::EditCommand::Copy));
-					return;
-				}
-				let copied = app
-					.session
-					.focus_id()
-					.is_some_and(|id| super::keys::copy(app, id));
-				if !copied {
-					super::composer::run(app, stencil_ui::EditCommand::Copy);
+				} else if let Some(id) = app.session.focus_id() {
+					super::keys::copy_or_forward(app, id);
 				}
 				return;
 			},
@@ -2471,15 +2470,7 @@ impl Command {
 					find::widen(app);
 					return;
 				}
-				let block = super::sqlite::find(app);
-				let block = block || super::notebook::find(app);
-				let block = block
-					|| super::board::find(app)
-					|| super::profiler::focus_filter(app)
-					|| super::disasm::focus_filter(app);
-				if !block && !super::procs::focus_filter(app) {
-					find::open(app);
-				}
+				find::run(app);
 				return;
 			},
 			Self::LineUp => scroll(app, Scroll::Lines(1)),
@@ -3110,6 +3101,7 @@ impl Command {
 			| Self::InsertSnippet
 			| Self::NavigateBack
 			| Self::NavigateForward
+			| Self::ToggleGitChanges
 			| Self::ToggleGitBlame
 			| Self::ToggleGitBlameGutter
 			| Self::ToggleMinimap

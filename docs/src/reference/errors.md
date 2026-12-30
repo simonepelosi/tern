@@ -157,7 +157,7 @@ Raised by `tern` members; the member pages give each in context.
 | `tern.secrets.get: <store error>`, `tern.secrets.set: <store error>` | `tern.secrets.get`, `set` (the awaitable fails) | The system keychain is unavailable or locked and the user refused to unlock it |
 | `tern.kv.set: <io error>` | `tern.kv.set` in the host half | `kv.json` cannot be written |
 | `timed out` | `tern.kv.get`, `set` in the window half | The first read of `kv.json` took over a second |
-| `tern.fs.<verb> <path>: <io error>` | `tern.fs.read`, `write`, `list`, `mkdir`, `remove` | The operation failed |
+| `tern.fs.<verb> <path>: <io error>` | `tern.fs.read`, `list`, `mkdir`; `write` and `remove` fail their awaitable | The operation failed |
 | `tern.process.run: argv is empty` | `tern.process.run` | |
 | `tern.process.run <program>: <io error>` | `tern.process.run` | The program could not start (not found, not executable) |
 | `tern.process.run(argv, opts?, cb): bad arguments` | `tern.process.run` | The arguments after `argv` are not `cb` or `opts, cb` |

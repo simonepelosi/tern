@@ -1,5 +1,5 @@
 # Holding ⌥ alone for half a second numbers the current session's first nine tabs (⌥1…⌥9 jump there) in every tab
-# list, a keycap in place of the alert, dot or shortcut: the tab bar, the vertical list (the
+# list, replacing the icons without moving the titles: the tab bar, the vertical list (the
 # other session's rows stay plain) and the rail layout's column. ⌥1 picks the first tab and the
 # numbers stay while ⌥ is held; releasing it hides them.
 ready

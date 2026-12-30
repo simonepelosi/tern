@@ -13,7 +13,7 @@ use stencil_hash::HashMap;
 use super::{
 	Longhands, Styles,
 	cascade::WORDS,
-	conditions::{ActiveScopes, Conditions, Context, Contexts, Groups, ScopeMask},
+	conditions::{ActiveScopes, Conditions, Context, Contexts, Groups, ScopeMask, host_attribute},
 	has_longhand,
 	matching::{
 		AncestorFilter, Bloom, BloomValues, BucketKey, CompiledSelector, Filing, with_attribute_text,
@@ -1638,39 +1638,37 @@ impl Document {
 		let &Sheet { name, css, .. } = sheet;
 		let (origin, file) = (SheetOrigin::Author, sheet.file());
 		let binding = component.map_or(Binding::Document, |host| Binding::Component(host, name));
-		let errors = if let (Some(read), Some(path)) = (&self.styles.sheet_reader, &file)
+		let (source, parsed, errors) = if let (Some(read), Some(path)) =
+			(&self.styles.sheet_reader, &file)
 			&& let Some(source) = read(path)
 			&& source != css
 		{
 			let (parsed, errors) = binding.parse(name, &source);
-			let clean = errors.is_empty();
-			add_parsed(
-				&mut self.styles,
-				name,
-				source.into(),
-				parsed,
-				origin,
-				None,
-				file,
-				binding,
-				clean,
-			);
-			errors
+			(Cow::Owned(source), parsed, errors)
 		} else {
-			add_parsed(
-				&mut self.styles,
-				name,
-				css.into(),
-				sheet.compiled.clone(),
-				origin,
-				None,
-				file,
-				binding,
-				true,
-			);
-			Vec::new()
+			(Cow::Borrowed(css), sheet.compiled.clone(), Vec::new())
 		};
-		self.style_dirty();
+		let layered = !parsed.layers.is_empty();
+		let clean = errors.is_empty();
+		let places = (self.styles.uses_position, self.styles.uses_siblings);
+		add_parsed(&mut self.styles, name, source, parsed, origin, None, file, binding, clean);
+		// Layers first declared by the last sheet leave the order of the others'
+		// as it was; an SVG `<style>` stays behind a new sheet. The first
+		// selector to test an element's place needs every element's recorded.
+		let last = self
+			.styles
+			.sheets
+			.last()
+			.is_some_and(|s| s.component_key() == component.map(|host| (host, name)));
+		match component {
+			Some(host)
+				if (last || !layered)
+					&& places == (self.styles.uses_position, self.styles.uses_siblings) =>
+			{
+				self.style_dirty_hosts(host);
+			},
+			_ => self.style_dirty(),
+		}
 		errors
 	}
 
@@ -2044,6 +2042,30 @@ impl Document {
 		self.styles.invalidate_all();
 		let root = self.root();
 		self.mark_style(root);
+	}
+
+	/// Schedules a full re-match and recompute of `component`'s hosts and
+	/// what is below them, after a sheet of its own was added: its rules
+	/// select nothing outside. A host new since the last restyle re-matches
+	/// by itself. Without an index of hosts yet, the whole document does.
+	fn style_dirty_hosts(&mut self, component: &str) {
+		if self.styles.full {
+			return;
+		}
+		let attr = host_attribute();
+		let Some(filed) = self.styles.elements.value(attr, component) else {
+			return self.style_dirty();
+		};
+		let hosts: SmallVec<[NodeId; 4]> = filed
+			.iter()
+			.copied()
+			.filter(|&id| with_attribute_text(self.nodes[id].attr(attr), |v| v == Some(component)))
+			.collect();
+		self.styles.selection_cache.clear();
+		for host in hosts {
+			self.nodes[host].style.cache.full_below = true;
+			self.mark_own_style(host);
+		}
 	}
 
 	/// Schedules a full re-match and recompute strictly below every

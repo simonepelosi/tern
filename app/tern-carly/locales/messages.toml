@@ -313,6 +313,9 @@ vi = "Lượt của Carly thất bại"
 zh-Hans = "Carly 本轮处理失败"
 zh-Hant = "Carly 這一輪處理失敗"
 
+[error.heartbeat]
+en = "cannot read HEARTBEAT.md: {error}"
+
 [error.prepare]
 en = "cannot prepare Carly's state: {error}"
 ar = "تعذّر تهيئة حالة Carly: {error}"

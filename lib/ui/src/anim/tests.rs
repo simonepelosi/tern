@@ -1682,7 +1682,7 @@ fn a_reveal_updates_only_the_pending_animations_it_shows() {
 	let hidden: Vec<NodeId> = (0..32).map(|_| spin(&mut doc, kept)).collect();
 	let revealed = spin(&mut doc, shown);
 	doc.update(0.0);
-	assert!(doc.anim.pending.contains(&revealed));
+	assert!(doc.anim.pending.contains(revealed));
 	let epochs = |doc: &Document| -> Vec<u64> {
 		hidden
 			.iter()
@@ -1691,14 +1691,73 @@ fn a_reveal_updates_only_the_pending_animations_it_shows() {
 	};
 	let before = epochs(&doc);
 
+	let checks = doc.anim.reveal_checks;
 	doc.remove_class(shown, "off");
 	doc.update(100.0);
-	assert!(!doc.anim.pending.contains(&revealed), "the reveal starts its animation");
+	assert!(!doc.anim.pending.contains(revealed), "the reveal starts its animation");
 	assert!(!doc.node(revealed).anim.is_empty());
 	assert_eq!(epochs(&doc), before, "the elements still hidden are not updated");
-	assert!(hidden.iter().all(|node| doc.anim.pending.contains(node)));
+	assert_eq!(doc.anim.reveal_checks - checks, 1, "nor looked at");
+	assert!(hidden.iter().all(|&node| doc.anim.pending.contains(node)));
 
 	doc.remove_class(kept, "off");
 	doc.update(200.0);
 	assert!(hidden.iter().all(|&node| !doc.node(node).anim.is_empty()));
+}
+
+/// An element waiting on a `display: none` pane inside another starts with
+/// whichever of the two shows last.
+#[test]
+fn a_pending_animation_starts_once_every_pane_hiding_it_shows() {
+	for inner_first in [true, false] {
+		let (mut doc, panes) = doc_with(
+			"@keyframes fade{from{opacity:0}to{opacity:1}}
+			 .off{display:none}
+			 .spin{animation:fade 1s linear infinite}",
+			&["off"],
+		);
+		let outer = panes[0];
+		let inner = doc.create(Tag::Div);
+		doc.add_class(inner, "off");
+		doc.append(outer, inner);
+		let spin = doc.create(Tag::Div);
+		doc.add_class(spin, "spin");
+		doc.append(inner, spin);
+		doc.update(0.0);
+		let (first, last) = if inner_first {
+			(inner, outer)
+		} else {
+			(outer, inner)
+		};
+		doc.remove_class(first, "off");
+		doc.update(100.0);
+		assert!(doc.node(spin).anim.is_empty(), "still hidden, inner first: {inner_first}");
+		doc.remove_class(last, "off");
+		doc.update(200.0);
+		assert!(!doc.node(spin).anim.is_empty(), "shown, inner first: {inner_first}");
+	}
+}
+
+/// Moving an element out of a hidden pane without disconnecting it reveals
+/// it, though no element's `display` changed.
+#[test]
+fn a_pending_animation_starts_when_lifted_out_of_a_hidden_pane() {
+	let (mut doc, panes) = doc_with(
+		"@keyframes fade{from{opacity:0}to{opacity:1}}
+		 .off{display:none}
+		 .spin{animation:fade 1s linear infinite}",
+		&["off", "on"],
+	);
+	let row = doc.create(Tag::Div);
+	let spin = doc.create(Tag::Div);
+	doc.add_class(spin, "spin");
+	doc.append(row, spin);
+	doc.append(panes[0], row);
+	doc.update(0.0);
+	assert!(doc.node(spin).anim.is_empty());
+	doc.lift(row);
+	doc.append(panes[1], row);
+	doc.update(16.0);
+	doc.update(32.0);
+	assert!(!doc.node(spin).anim.is_empty());
 }

@@ -49,6 +49,63 @@ fn choosing_a_language_rewrites_only_the_fence_info() {
 	assert_eq!(app.text(), DOC.replace("```rust", "```python"));
 }
 
+/// The menu was placed at its capped height, then grew to the whole room
+/// above the chip: over the block and past the pane's foot.
+#[test]
+fn the_menu_of_a_block_near_the_foot_opens_above_it_inside_the_pane() {
+	let filler = "Text.\n\n".repeat(16);
+	let mut app = app(&format!("{filler}```rust\nfn main() {{}}\n```\n"));
+	let pos = app.with(|md, _, _| {
+		let doc = &md.editor.state().doc;
+		(0..16).map(|i| doc.child(i).node_size()).sum()
+	});
+	click_chip(&mut app, pos);
+	frame(&mut app, 66.0);
+	app.with(|md, ui, _| {
+		let menu = md
+			.chrome
+			.language
+			.as_ref()
+			.expect("opening it does not scroll the document, which closes it");
+		let pop = ui.rect_now(menu.pop).raw();
+		let pane = crate::markdown::chrome::place::pane(ui, md.root);
+		let block = md.editor.view().node_dom(pos).expect("drawn");
+		let block = ui.rect_now(block).raw();
+		assert!(pane.bottom() - block.y < pop.h, "{block:?} has no room below in {pane:?}");
+		assert!(pop.y >= pane.y && pop.bottom() <= block.y + 8.0, "{pop:?} over {block:?}");
+	});
+}
+
+/// A grammar the user installed was highlighted but never offered.
+#[test]
+fn the_users_own_grammars_are_offered() {
+	let file =
+		std::env::temp_dir().join(format!("stencil-lang-{}.sublime-syntax", std::process::id()));
+	std::fs::write(
+		&file,
+		"%YAML 1.2\n---\nname: Systemd\nfile_extensions: [service]\nscope: \
+		 source.systemd\ncontexts:\n  main:\n    - match: '^\\['\n      scope: keyword.section\n",
+	)
+	.expect("a grammar");
+	stencil_highlight::user_syntaxes(vec![file.clone()]);
+	let mut app = app(DOC);
+	let pos = code_pos(&mut app);
+	click_chip(&mut app, pos);
+	std::fs::remove_file(&file).expect("removed");
+	let k = app
+		.md()
+		.chrome
+		.language
+		.as_ref()
+		.expect("open")
+		.langs
+		.iter()
+		.position(|lang| lang == "systemd")
+		.expect("listed");
+	choose(&mut app.ui, app.md.root(), k);
+	assert_eq!(app.text(), DOC.replace("```rust", "```systemd"));
+}
+
 #[test]
 fn keys_move_without_wrapping_and_enter_chooses() {
 	let mut app = app(DOC);

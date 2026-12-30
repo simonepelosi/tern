@@ -515,6 +515,17 @@ fn open() -> Result<Opened, String> {
 	))
 }
 
+/// Loads the library [`open`] would and reads it from the disk, on any
+/// thread and ahead of [`Engine::load`]; returns whether there is one.
+#[cfg(target_os = "linux")]
+pub fn preload() -> bool {
+	let own = installed(LIBRARY).map(|dir| dir.join(LIBRARY).to_string_lossy().into_owned());
+	own.as_deref()
+		.into_iter()
+		.chain([LIBRARY])
+		.any(|name| Library::preload(&glib::c_string(name)))
+}
+
 /// What WPE WebKit's pages draw into and take input through.
 #[cfg_attr(target_os = "linux", expect(clippy::large_enum_variant, reason = "one per process"))]
 enum Backend {

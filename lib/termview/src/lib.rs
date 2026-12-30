@@ -426,8 +426,9 @@ pub struct TermPolicy {
 	/// Text typed, committed by an IME, or pasted into the grid before it
 	/// goes to the program: true when the host took it instead.
 	pub take_text:     Option<Rc<dyn Fn(&mut Document, NodeId, &str) -> bool>>,
-	/// A key or text is about to go to the program.
-	pub sending:       Option<Rc<dyn Fn(&mut Document, NodeId, Sending<'_>)>>,
+	/// A key or text is about to go to the program: true when the host took
+	/// it instead.
+	pub sending:       Option<Rc<dyn Fn(&mut Document, NodeId, Sending<'_>) -> bool>>,
 	/// The host's text system moved the selection in the reported input text
 	/// (`anchor..focus` bytes); true when the app took it.
 	pub select_text:   Option<Rc<dyn Fn(&mut Document, NodeId, usize, usize) -> bool>>,

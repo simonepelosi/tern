@@ -1,3 +1,5 @@
+use tern_plugins::manifest;
+
 use super::*;
 use crate::{
 	session::Session,
@@ -50,7 +52,7 @@ fn files_buttons_replace_by_id_and_run_with_the_panes_folder_and_selection() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -184,7 +186,7 @@ fn the_tab_title_formatter_titles_the_vertical_sidebar() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -233,7 +235,7 @@ fn start(dir: &std::path::Path, id: &str, entry: &str) -> WindowPlugin {
 	let paths = Paths { plugins: dir.to_path_buf(), data: root.join("data") };
 	WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -721,7 +723,7 @@ fn a_canvas_split_let_go_of_keeps_its_shares_and_tells_its_owner() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -1091,7 +1093,7 @@ fn editor_hover_reports_the_word_and_takes_one_reply_until_the_text_changes() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -1199,9 +1201,8 @@ fn ui_entry_styles_install_with_the_package_sheet() {
 		&mut app,
 		&mut window,
 		&package,
+		Some(Half::read(&package, &paths)),
 		&paths,
-		&manifest::Switches::default(),
-		&stencil_thread::Wake::Noop,
 		&mut toasts,
 	);
 	let sheets = app.ui.sheets();
@@ -1394,6 +1395,37 @@ fn a_queued_event_drains_and_returns_to_idle_without_listeners() {
 		frames.frame(&mut app);
 		assert!(app.wakes.plugin_wake.is_none(), "an idle window stays idle (live={live})");
 	}
+}
+
+/// `window_start` may message a host half (`cx.hosts:send`), so it waits for
+/// the ones this window is still loading.
+#[test]
+fn window_start_waits_for_the_host_halves_loading_here() {
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.on("window_start", function() table.insert(heard, "started") end)
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	app.plugins.registry.settled = false;
+	let loading = app.session.hold_local_plugins();
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	let frame = |app: &mut Tern, t| {
+		app.session.waker().wake();
+		let _ = stencil_window::Doc::tick(app, t);
+		stencil_window::update(app, t);
+	};
+	frame(&mut app, 16.0);
+	assert!(heard(&app.plugins.registry.plugins[0]).is_empty(), "started before the host halves");
+	drop(loading);
+	frame(&mut app, 32.0);
+	frame(&mut app, 48.0);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["started"]);
 }
 
 /// A program that exits without a final shell integration mark.

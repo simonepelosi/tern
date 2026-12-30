@@ -312,18 +312,6 @@ impl Device {
 		autoreleasepool(|_| resources::iosurface_texture(&self.shared, label, surface, size))
 	}
 
-	/// The serial of the last command buffer committed: the order they were
-	/// committed in, from 1 (0: none yet).
-	pub(in crate::gpu) fn committed(&self) -> u64 {
-		self.shared.flight.committed()
-	}
-
-	/// The highest serial ([`Self::committed`]) up to which every command
-	/// buffer completed.
-	pub(in crate::gpu) fn completed(&self) -> u64 {
-		self.shared.flight.completed()
-	}
-
 	fn queue(
 		raw: &ProtocolObject<dyn MTLDevice>,
 	) -> Option<Retained<ProtocolObject<dyn MTLCommandQueue>>> {
@@ -857,6 +845,14 @@ impl backend::Device<Metal> for Device {
 		autoreleasepool(|_| Stopwatch::new(&self.shared, set, laps))
 			.map_err(|error| self.shared.faults.raise(error))
 			.ok()
+	}
+
+	fn committed(&self) -> u64 {
+		self.shared.flight.committed()
+	}
+
+	fn completed(&self) -> u64 {
+		self.shared.flight.completed()
 	}
 
 	fn wait(&self) {

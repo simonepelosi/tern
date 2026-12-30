@@ -1870,7 +1870,7 @@ impl<D: Doc> DocWindow<D> {
 			}
 			let drawn = stale || web;
 			let scene = drawn.then_some(Prepared { scale, clear, web, now });
-			if drawn && self.renderer.submitting() {
+			if drawn && (self.renderer.submitting() || self.renderer.gpu_behind(&self.gpu)) {
 				self.prepared = scene;
 				self.perf.deferred();
 				host.request_frame_after(LATE_RETRY_SECS);
@@ -2438,6 +2438,9 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 			let ready = proxy.clone();
 			self.renderer.on_pipeline_ready(move || ready.wake());
 			let wake = Wake::new(move || proxy.wake());
+			// Headless sessions leave this off: their shots wait for the fonts.
+			#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
+			self.doc.ui().fonts.defer_fallback(wake.clone());
 			crate::Pane::waker(&mut *self.doc, wake);
 			self.channel_attach(host);
 		}
@@ -2567,13 +2570,11 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		self.perf.set_refresh_ms((time.target - time.now) * 1000.0);
 		self.sync_locale();
 		let visible = on_screen(host);
-		// Do not queue more work behind two GPU frames. A full drawable
-		// pool alone does not imply the GPU is behind: the display can be
-		// a refresh deeper even after all the GPU work has finished.
-		#[cfg(any(target_os = "macos", target_os = "ios"))]
+		// Do not queue more work behind the GPU's backlog, which drawing would
+		// end up waiting for. A full drawable pool alone does not imply the GPU
+		// is behind: the display can be a refresh deeper even after all the GPU
+		// work has finished.
 		let behind = self.renderer.gpu_behind(&self.gpu);
-		#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-		let behind = false;
 		if let Some(held) = self.held.take()
 			&& visible
 			&& !behind
@@ -2743,9 +2744,13 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 			#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 			host.request_frame_after(LATE_RETRY_SECS);
 			None
-		} else if behind && (self.stale || self.doc.ui().needs_paint()) {
+		} else if behind && (self.prepared.is_some() || self.stale || self.doc.ui().needs_paint()) {
 			self.perf.deferred();
+			#[cfg(any(target_os = "macos", target_os = "ios"))]
 			host.request_frame();
+			// A GPU catching up wakes nothing.
+			#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+			host.request_frame_after(LATE_RETRY_SECS);
 			None
 		} else {
 			self.draw_updated(host, now, options, clear, &mut sample)

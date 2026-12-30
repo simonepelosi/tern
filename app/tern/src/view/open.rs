@@ -11,6 +11,9 @@
 //! `tern download` and `tern upload` in a remote host's pane come the same
 //! way and go to [`super::transfer`], which answers once the files are in
 //! place; the files of this machine's own panes are here already.
+//!
+//! So does the feedback an agent drafts with `tern mcp`, which opens in the
+//! report dialog ([`super::report`]) for the user to send or discard.
 
 use stencil_i18n::tr;
 use stencil_ui::NodeId;
@@ -21,7 +24,7 @@ use super::{
 	services::Capability,
 };
 use crate::{
-	daemon::open::{Incoming, Place, Replier, Reply, Request, Transfer, Watch},
+	daemon::open::{Feedback, Incoming, Place, Replier, Reply, Request, Transfer, Watch},
 	plugins::Origin,
 	session::{
 		Pane,
@@ -94,6 +97,13 @@ fn answer(app: &mut Tern, host: HostId, Incoming { request, mut reply }: Incomin
 		start_transfer(app, host, transfer, reply);
 		return;
 	}
+	if let Some(feedback) = request.feedback {
+		reply.send(&match draft(app, feedback) {
+			Ok(()) => Reply::Drafted,
+			Err(error) => Reply::Failed { error },
+		});
+		return;
+	}
 	let watches = match open(app, &request, host) {
 		Ok(watches) => watches,
 		Err(error) => {
@@ -151,6 +161,20 @@ fn start_transfer(app: &mut Tern, host: HostId, transfer: Transfer, mut reply: R
 		let _ = (app, transfer);
 		let error = tr!("stage.open.tern_on_a_phone_or_tablet_can").into_owned();
 		reply.send(&Reply::Failed { error });
+	}
+}
+
+/// Opens the feedback an agent drafted in the report dialog, which only a
+/// desktop has.
+fn draft(app: &mut Tern, feedback: Feedback) -> Result<(), String> {
+	#[cfg(desktop)]
+	{
+		super::report::draft(app, feedback)
+	}
+	#[cfg(not(desktop))]
+	{
+		let _ = (app, feedback);
+		Err("Tern on a phone or tablet can't draft feedback".into())
 	}
 }
 
@@ -349,6 +373,7 @@ mod tests {
 			database: None,
 			crash: None,
 			transfer: None,
+			feedback: None,
 			activation_token: None,
 		}
 	}

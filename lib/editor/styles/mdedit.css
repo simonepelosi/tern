@@ -584,17 +584,18 @@
 		}
 	}
 	/* Language menu: a list scrolling inside clipped glass, padding outside
-   the scrolled rows. */
+   the scrolled rows. The height cap is the list's: the glass's own
+   max-height is the room `put` finds. */
 	.mde-col > .pop.mde-langs {
 		display: flex;
 		flex-direction: column;
 		width: 200px;
-		max-height: 360px;
 		padding: 5px;
 	}
 	.mde-langs-list {
 		flex: 1 1 auto;
 		min-height: 0;
+		max-height: 350px;
 		overflow-y: auto;
 		overscroll-behavior-y: contain;
 		scrollbar-width: thin;
@@ -613,10 +614,6 @@
 			/* "Add a language…": an action, not a language. */
 			&.mde-langs-add {
 				color: var(--accent-ink);
-			}
-			&.sel {
-				color: #fff;
-				background: var(--accent-fill);
 			}
 		}
 		.ck-check {

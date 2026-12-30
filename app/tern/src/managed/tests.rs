@@ -1413,8 +1413,12 @@ fn ovnfs_installs_and_updates_from_its_own_product() {
 	check_once(&root, &stub).expect("install");
 	assert_eq!(
 		fs::read_link(root.dir().join("bin/ovnfs")).expect("link"),
-		Path::new("../versions/0.2.3")
+		Path::new("../versions/0.2.3/ovnfs")
 	);
+	// macOS names a process after its executable's real path.
+	let real = fs::canonicalize(root.current()).expect("real");
+	assert_eq!(real.file_name().expect("name"), "ovnfs");
+	assert_eq!(fs::metadata(&real).expect("meta").permissions().mode() & 0o777, 0o755);
 	assert_eq!(fs::read(root.current()).expect("bin/ovnfs"), first);
 	assert!(!root.dir().join("manager.json").exists(), "ovnfs reads no manager.json");
 	assert_eq!(stub.count(&latest_path()), 0, "omp's product is never asked");
@@ -1434,6 +1438,52 @@ fn ovnfs_installs_and_updates_from_its_own_product() {
 
 	stop(&root, NOWHERE).expect("stop");
 	assert!(!root.current().exists() && !root.load().managed);
+	let left = fs::read_dir(root.dir().join("versions"))
+		.expect("versions")
+		.count();
+	assert_eq!(left, 0, "every version's folder is gone");
+}
+
+#[test]
+fn an_ovnfs_installed_as_a_bare_file_stays_until_an_update() {
+	let stub = Stub::start();
+	let (_tmp, root, latest) = managed_ovnfs();
+	// What Tern 1.0.7 and older left: the executable named by its version.
+	let old = build(3, 2048);
+	let flat = root.dir().join("versions/0.2.3");
+	fs::create_dir_all(root.dir().join("versions")).expect("versions");
+	fs::create_dir_all(root.bin()).expect("bin");
+	fs::write(&flat, &old).expect("ovnfs");
+	symlink("../versions/0.2.3", root.current()).expect("bin/ovnfs");
+	root
+		.update(|state| {
+			state.installed =
+				Some(Installed { version: String::from("0.2.3"), sha256: sha(&old), via: None });
+		})
+		.expect("state");
+	publish_ovnfs(&stub, &latest, "0.2.3", &old);
+	check_once(&root, &stub).expect("check");
+	assert_eq!(stub.count("/files/0.2.3"), 0, "that build isn't downloaded again");
+	assert_eq!(fs::read(&flat).expect("ovnfs"), old, "a daemon may run it: not moved");
+	// Its link gone, it is put back.
+	fs::remove_file(root.current()).expect("unlink");
+	check_once(&root, &stub).expect("check");
+	assert_eq!(fs::read(root.current()).expect("bin/ovnfs"), old);
+
+	let newer = build(4, 2048);
+	publish_ovnfs(&stub, &latest, "0.10.0", &newer);
+	check_once(&root, &stub).expect("update");
+	assert_eq!(
+		fs::canonicalize(root.current()).expect("real"),
+		fs::canonicalize(root.dir().join("versions/0.10.0/ovnfs")).expect("new")
+	);
+	assert_eq!(fs::read(root.current()).expect("bin/ovnfs"), newer);
+	// Pruned alike, unless something runs from them.
+	let ran = root.dir().join("versions/0.10.0");
+	prune(&root, 0, None, &|path| path == ran);
+	assert!(!flat.exists() && ran.join("ovnfs").is_file());
+	prune(&root, 0, None, &|_| false);
+	assert!(!ran.exists());
 }
 
 #[test]

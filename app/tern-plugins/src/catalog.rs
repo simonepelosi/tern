@@ -264,6 +264,9 @@ pub struct Entry {
 	pub icons:               BTreeMap<String, String>,
 	/// The manifest's `styles`, concatenated.
 	pub css:                 String,
+	/// The manifest's `widget_styles`, installed only for matching renderers.
+	#[serde(default, skip_serializing_if = "String::is_empty")]
+	pub widget_css:          String,
 	/// Its named UI entries, by name. No file or machine access is provided
 	/// to them beyond the capabilities the user approved.
 	#[serde(default, rename = "ui_entries", skip_serializing_if = "Vec::is_empty")]
@@ -507,6 +510,16 @@ impl Catalog {
 					.any(|(name, svg)| !valid_id(name) || svg.len() > ICON_MAX)
 			{
 				entry.icons.clear();
+			}
+		}
+		for entry in &mut catalog.plugins {
+			if !entry.widget_css.is_empty()
+				&& (!valid_id(&entry.id)
+					|| entry.widget_css.len() > STYLES_MAX
+					|| crate::widget::check_styles(&entry.widget_css).is_err())
+			{
+				tracing::warn!(plugin = entry.id, "invalid widget stylesheet in plugin catalog");
+				entry.widget_css.clear();
 			}
 		}
 		Ok(catalog)

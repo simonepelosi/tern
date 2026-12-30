@@ -2,6 +2,7 @@
 //! and shots.
 
 use super::*;
+use crate::dump::Layout;
 
 impl<A: Harness> Session<A> {
 	/// Feeds one platform event to the target through the window driver's
@@ -184,7 +185,8 @@ impl<A: Harness> Session<A> {
 		let image = self.render_target();
 		let name = format!("{name}{}", self.scene.suffix);
 		let (scenario, out_dir) = (self.scene.name.clone(), self.scene.out_dir.clone());
-		let shot = write_shot(self.target().doc(), &image, &out_dir, A::NAME, &scenario, &name)?;
+		let layout = Layout::new(self.target().doc(), A::NAME, &scenario, name.as_str());
+		let shot = write_shot(&layout, &image, &out_dir)?;
 		outln!(
 			"{}",
 			stencil_i18n::tr!("session.shot_saved", name = name, count = shot["elements"].to_string()),
@@ -198,15 +200,10 @@ impl<A: Harness> Session<A> {
 		let image = self.render_target();
 		let name = format!("{name}{}", self.scene.suffix);
 		let (scenario, out_dir) = (self.scene.name.clone(), self.scene.out_dir.clone());
-		let (shot, report) = crate::compare::shoot(
-			self.target().doc(),
-			&image,
-			reference,
-			&out_dir,
-			A::NAME,
-			&scenario,
-			&name,
-		)?;
+		let doc = self.target().doc();
+		let layout = Layout::new(doc, A::NAME, &scenario, name.as_str());
+		let outline = dump::outline(doc);
+		let (shot, report) = crate::compare::shoot(&layout, &outline, &image, reference, &out_dir)?;
 		outln!("{report}");
 		Ok(shot)
 	}

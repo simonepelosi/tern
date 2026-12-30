@@ -331,27 +331,65 @@ pub fn href_ok(href: &str) -> bool {
 	}
 }
 
+/// Identity of a nonempty widget sheet, shared by its catalog and renderers.
+#[must_use]
+pub fn style_revision(css: &str) -> Option<u64> {
+	(!css.is_empty()).then(|| stencil_hash::stable_hash(css.as_bytes()))
+}
+
+/// Confines a validated widget sheet to widgets wearing the given source key.
+#[must_use]
+pub fn scoped_styles(css: &str, source: &str) -> String {
+	format!("@scope (.wg[data-widget-source=\"{source}\"]) {{\n{css}\n}}\n")
+}
+
+/// Checks that a widget sheet contains only rules that can follow its renderer.
+pub(crate) fn check_styles(css: &str) -> Result<(), String> {
+	if css.is_empty() {
+		return Ok(());
+	}
+	use stencil_ui::css::{RuleCondition, parse_selectors, parse_stylesheet_deferred};
+	let roots = parse_selectors(".wg[data-widget-source=\"\"]").map_err(|e| e.to_string())?;
+	let (sheet, errors) = parse_stylesheet_deferred(&scoped_styles(css, ""), "widget_styles");
+	if let Some(error) = errors.first() {
+		return Err(error.to_string());
+	}
+	if !sheet.keyframes.is_empty()
+		|| !sheet.font_faces.is_empty()
+		|| !sheet.layers.is_empty()
+		|| sheet.rules.iter().any(|rule| {
+			!matches!(rule.conditions.first(), Some(RuleCondition::Scope { roots: r, limits })
+				if r.as_slice() == roots.as_slice() && limits.is_empty())
+		}) {
+		return Err("widget_styles may only contain rules scoped to the widget".to_owned());
+	}
+	Ok(())
+}
+
 /// A widget a plugin's host half offers, with what it shows now.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostWidget {
 	/// The plugin's id.
-	pub plugin:      String,
+	pub plugin:         String,
 	/// The widget's id within the plugin.
-	pub id:          String,
+	pub id:             String,
 	/// Its name in the bar's editor.
-	pub name:        String,
+	pub name:           String,
 	/// What it shows, for the editor; empty when none.
 	#[serde(default, skip_serializing_if = "String::is_empty")]
-	pub description: String,
+	pub description:    String,
 	/// Its icon's name.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub icon:        Option<String>,
+	pub icon:           Option<String>,
 	/// The style words it offers ([`STYLES`]): never empty, the first its
 	/// default.
-	pub styles:      Vec<String>,
+	pub styles:         Vec<String>,
+	/// Revision of the widget sheet the worker loaded, absent without one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub style_revision: Option<u64>,
 	/// What its `render` returned last (`None`: nil, or it failed).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub view:        Option<WidgetView>,
+	pub view:           Option<WidgetView>,
 }
 
 #[cfg(native)]
@@ -813,19 +851,20 @@ mod tests {
 				..HostWidget::default()
 			},
 			HostWidget {
-				plugin:      "kata".into(),
-				id:          "load".into(),
-				name:        "Load".into(),
-				description: "Worker load".into(),
-				icon:        Some("gauge".into()),
-				styles:      vec!["bar".into(), "text".into()],
-				view:        None,
+				plugin:         "kata".into(),
+				id:             "load".into(),
+				name:           "Load".into(),
+				description:    "Worker load".into(),
+				icon:           Some("gauge".into()),
+				styles:         vec!["bar".into(), "text".into()],
+				style_revision: Some(81),
+				view:           None,
 			},
 		];
 		let json = serde_json::to_string(&widgets).unwrap();
 		assert_eq!(
 			json,
-			r#"[{"plugin":"kata","id":"held","name":"Held runs","styles":["text"],"view":{"text":"2 held"}},{"plugin":"kata","id":"load","name":"Load","description":"Worker load","icon":"gauge","styles":["bar","text"]}]"#
+			r#"[{"plugin":"kata","id":"held","name":"Held runs","styles":["text"],"view":{"text":"2 held"}},{"plugin":"kata","id":"load","name":"Load","description":"Worker load","icon":"gauge","styles":["bar","text"],"style_revision":81}]"#
 		);
 		assert_eq!(serde_json::from_str::<Vec<HostWidget>>(&json).unwrap(), widgets);
 	}

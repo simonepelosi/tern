@@ -4,6 +4,17 @@
 #[cfg(unix)]
 use std::ffi::CStr;
 use std::ffi::c_void;
+#[cfg(all(target_os = "linux", feature = "webview"))]
+use std::{
+	ffi::{OsStr, c_int},
+	fs::File,
+	io,
+	os::unix::ffi::OsStrExt,
+	path::PathBuf,
+};
+
+#[cfg(all(target_os = "linux", feature = "webview"))]
+use stencil_hash::HashSet;
 
 /// A library loaded for the rest of the process (never closed: the engines
 /// keep threads and callbacks into it).
@@ -148,6 +159,63 @@ impl Library {
 	}
 }
 
+#[cfg(all(target_os = "linux", feature = "webview"))]
+impl Library {
+	/// Loads `name` and reads it, and every library that loaded with it, from
+	/// the disk to the end; returns whether it loaded.
+	///
+	/// `dlopen` only maps a library: each page of it is read when first
+	/// touched, by whichever thread touches it. A web engine's libraries are
+	/// over 100 MB, so a slow disk would hold up the UI thread throughout the
+	/// engine's start; a worker calls this first. The pages stay in the
+	/// system's file cache, and a later [`open`](Self::open) finds the library
+	/// loaded.
+	pub fn preload(name: &CStr) -> bool {
+		let before = loaded_files();
+		if Self::open(&[name]).is_none() {
+			return false;
+		}
+		for path in loaded_files().difference(&before) {
+			let read = File::open(path).and_then(|mut file| io::copy(&mut file, &mut io::sink()));
+			if let Err(error) = read {
+				tracing::debug!(path = %path.display(), %error, "cannot read a library ahead");
+			}
+		}
+		true
+	}
+}
+
+/// The files of the libraries this process has loaded.
+#[cfg(all(target_os = "linux", feature = "webview"))]
+fn loaded_files() -> HashSet<PathBuf> {
+	/// Adds the library `info` describes to the set `files` points to.
+	unsafe extern "C" fn add(
+		info: *mut libc::dl_phdr_info,
+		_size: libc::size_t,
+		files: *mut c_void,
+	) -> c_int {
+		// SAFETY: the loader passes a live entry, whose name is null or
+		// NUL-terminated, and the set given to `dl_iterate_phdr` below, which
+		// nothing else uses meanwhile.
+		let (name, files) = unsafe { ((*info).dlpi_name, &mut *files.cast::<HashSet<PathBuf>>()) };
+		if !name.is_null() {
+			// SAFETY: as above.
+			let name = unsafe { CStr::from_ptr(name) };
+			// The executable itself has an empty name.
+			if !name.is_empty() {
+				files.insert(PathBuf::from(OsStr::from_bytes(name.to_bytes())));
+			}
+		}
+		0
+	}
+
+	let mut files = HashSet::default();
+	// SAFETY: `add` matches the callback's signature and takes the set it is
+	// given here, which outlives the call.
+	unsafe { libc::dl_iterate_phdr(Some(add), (&raw mut files).cast()) };
+	files
+}
+
 /// What the last failed `dlopen`/`dlsym` of this thread reported.
 #[cfg(unix)]
 fn last_error() -> String {
@@ -223,3 +291,61 @@ macro_rules! api {
 }
 
 pub(crate) use api;
+
+#[cfg(all(test, target_os = "linux", feature = "webview"))]
+mod tests {
+	use std::{ffi::CString, fs, os::fd::AsRawFd, path::Path};
+
+	use super::*;
+
+	/// How many of `file`'s pages the system's file cache lacks.
+	fn uncached(file: &File) -> usize {
+		let len = file.metadata().unwrap().len() as usize;
+		// SAFETY: a plain query.
+		let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+		let mut pages = vec![0u8; len.div_ceil(page)];
+		// SAFETY: a new read-only mapping of the whole file, never read
+		// through and unmapped before returning; `pages` holds a byte for each
+		// of its pages.
+		unsafe {
+			let map = libc::mmap(
+				std::ptr::null_mut(),
+				len,
+				libc::PROT_READ,
+				libc::MAP_SHARED,
+				file.as_raw_fd(),
+				0,
+			);
+			assert_ne!(map, libc::MAP_FAILED);
+			assert_eq!(libc::mincore(map, len, pages.as_mut_ptr()), 0);
+			libc::munmap(map, len);
+		}
+		pages.iter().filter(|&&state| state & 1 == 0).count()
+	}
+
+	/// The first use of a preloaded library never waits for the disk: all of
+	/// its file is in memory, which loading alone leaves to the thread that
+	/// touches each page.
+	#[test]
+	fn a_preloaded_library_is_read_from_disk_to_its_end() {
+		Library::open(&[c"libm.so.6"]).expect("the C library's math");
+		let math = loaded_files()
+			.into_iter()
+			.find(|path| path.file_name() == Some(OsStr::new("libm.so.6")))
+			.expect("its file");
+		// A copy is a library of its own to the loader, and only its pages
+		// leave the cache.
+		let dir = tempfile::tempdir().unwrap();
+		let copy = dir.path().join("engine.so");
+		fs::write(&copy, fs::read(math).unwrap()).unwrap();
+		let file = File::open(&copy).unwrap();
+		file.sync_all().unwrap();
+		// SAFETY: a plain call on an open file.
+		unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+
+		let name = |path: &Path| CString::new(path.as_os_str().as_bytes()).unwrap();
+		assert!(Library::preload(&name(&copy)));
+		assert_eq!(uncached(&file), 0);
+		assert!(!Library::preload(&name(&dir.path().join("missing.so"))));
+	}
+}

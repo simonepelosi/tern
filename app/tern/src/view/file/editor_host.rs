@@ -78,11 +78,15 @@ pub(in crate::view) fn policy(app: &Tern, id: u64) -> EditorPolicy {
 				.map_or_default(keymap::caps)
 		},
 		location_keys: |doc, mode| {
-			let location = keymap::Action::Run(crate::view::commands::Command::FocusAddress);
-			keymap::current()
-				.keys(&location)
-				.find(|chords| keys::binding_wins(doc, mode, chords, &location))
-				.map_or_default(|chords| keymap::label(&keymap::caps(chords)))
+			command_keys(doc, mode, crate::view::commands::Command::FocusAddress)
+		},
+		history_keys: |doc, mode, forward| {
+			let command = if forward {
+				crate::view::commands::Command::NavigateForward
+			} else {
+				crate::view::commands::Command::NavigateBack
+			};
+			command_keys(doc, mode, command)
 		},
 		markdown_chord: keys::markdown_chord,
 		markdown_keys: |doc, chord| markdown_keys(doc, chord, false),
@@ -130,6 +134,16 @@ pub(in crate::view) fn policy(app: &Tern, id: u64) -> EditorPolicy {
 	};
 	refresh_keys(app, &mut policy);
 	policy
+}
+
+/// The first shortcut that runs `command` in a file view showing `mode`,
+/// spelled for a tooltip; empty when unbound or taken there.
+fn command_keys(doc: &UiDocument, mode: Mode, command: crate::view::commands::Command) -> String {
+	let action = keymap::Action::Run(command);
+	keymap::current()
+		.keys(&action)
+		.find(|chords| keys::binding_wins(doc, mode, chords, &action))
+		.map_or_default(|chords| keymap::label(&keymap::caps(chords)))
 }
 
 /// Resolve the data views' shortcuts in their row context, not the
@@ -409,8 +423,13 @@ pub(in crate::view) fn crumb(app: &mut Tern, id: u64, at: Crumb, crumb: NodeId) 
 
 /// Steps backward or forward through file block `id`'s shown file history.
 pub(in crate::view) fn history(app: &mut Tern, id: u64, forward: bool) -> bool {
+	let from = super::nav::spot_of(app, id, None);
 	let went = app.session.file_history(id, forward);
 	if went {
+		// The keys go on from the file the button shows.
+		if let Some(block) = app.session.pane(id).and_then(Pane::file) {
+			app.files.jumps.seek(from, forward, &block.file);
+		}
 		app.render();
 	}
 	went
@@ -489,7 +508,20 @@ fn open_attachment(app: &mut Tern, id: u64, name: &str, bytes: Arc<[u8]>) {
 			Ok(copy) => {
 				let path = copy.path().to_path_buf();
 				app.files.attachments.push(copy);
-				open_from(app, Open::new(FileRef::local(path), Where::Tab), plugins::Origin::Link);
+				let from_archive = app
+					.session
+					.pane(id)
+					.and_then(Pane::file)
+					.is_some_and(|file| file.mode == Mode::Archive);
+				let tabs = app.session.tabs.len();
+				let opened =
+					open_from(app, Open::new(FileRef::local(path), Where::Tab), plugins::Origin::Link);
+				if from_archive
+					&& app.session.tabs.len() > tabs
+					&& let Some(at) = opened.block().and_then(|block| app.session.tab_of(block))
+				{
+					app.session.tabs[at].return_focus = Some(id);
+				}
 			},
 			Err(error) => {
 				tracing::warn!(id, name, %error, "cannot write document attachment");
@@ -513,6 +545,49 @@ mod tests {
 		app.ui.set_viewport(1280.0, 800.0, 1.0);
 		keys::apply(&mut app);
 		app
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn closing_an_archive_entry_returns_to_its_opener_only_when_active() {
+		use crate::view::guard::{Closing, Target, close};
+
+		let dir = tempfile::tempdir().unwrap();
+		let mut app = window(dir.path(), Settings::default());
+		let archive = super::super::open(
+			&mut app,
+			Open::new(FileRef::local(dir.path().join("review.zip")), Where::Tab),
+		)
+		.unwrap();
+		let archive_tab = app.session.tab().unwrap().id;
+		app.session.new_tab();
+		let neighbor = app.session.focus_id().unwrap();
+		app.session.focus(archive);
+		let open_entry = |app: &mut Tern| {
+			open_attachment(app, archive, "entry.txt", Arc::from(&b"entry contents"[..]));
+			let pane = app.session.focus_id().unwrap();
+			let tab = app.session.tab().unwrap().id;
+			assert_ne!(tab, archive_tab);
+			assert_eq!(app.session.pane(pane).unwrap().file().unwrap().file.name(), "entry.txt");
+			tab
+		};
+
+		open_entry(&mut app);
+		let entry = app.session.focus_id().unwrap();
+		assert_eq!(close(&mut app, Target::Pane(entry)), Closing::Closed);
+		assert_eq!(app.session.focus_id(), Some(archive));
+
+		let tab = open_entry(&mut app);
+		app.session.focus(neighbor);
+		assert_eq!(close(&mut app, Target::Tab(tab)), Closing::Closed);
+		assert_eq!(app.session.focus_id(), Some(neighbor));
+
+		app.session.focus(archive);
+		let tab = open_entry(&mut app);
+		assert_eq!(close(&mut app, Target::Tab(archive_tab)), Closing::Closed);
+		assert_eq!(app.session.tab().unwrap().id, tab);
+		assert_eq!(close(&mut app, Target::Tab(tab)), Closing::Closed);
+		assert_eq!(app.session.focus_id(), Some(neighbor));
 	}
 
 	#[test]
@@ -626,6 +701,49 @@ mod tests {
 			view.status(ui, &status, ui.now);
 		});
 		assert_eq!(titles(&app.ui), bare);
+	}
+
+	#[test]
+	fn history_buttons_name_the_keys_that_go_back_and_forward() {
+		let settings = Settings {
+			keybinds: [
+				("ctrl+minus".into(), Binding::One("unbind".into())),
+				("alt+left".into(), Binding::One("unbind".into())),
+				("ctrl+shift+minus".into(), Binding::One("unbind".into())),
+				("alt+right".into(), Binding::One("unbind".into())),
+				("f6".into(), Binding::Many(vec!["palette".into(), "navigate_back".into()])),
+				("f7".into(), Binding::One("navigate_back".into())),
+				("f8".into(), Binding::One("navigate_forward".into())),
+			]
+			.into(),
+			..Settings::default()
+		};
+		let dir = tempfile::tempdir().unwrap();
+		let mut app = window(dir.path(), settings);
+		let parent = app.ui.body();
+		let policy = policy(&app, 0);
+		app.ui.provide(parent, policy);
+		let handle = FileHandle::mount(
+			&mut app.ui,
+			parent,
+			Kind::Code,
+			Mode::Text,
+			false,
+			Rc::new(RefCell::new(None::<Document>)),
+		);
+		let titles = |ui: &UiDocument| {
+			let buttons = ui.query_all_in(handle.root(), ".ed-nav").unwrap();
+			[buttons[0], buttons[1]]
+				.map(|node| ui.attr(node, "title").unwrap().text().unwrap().into_owned())
+		};
+		handle.with_view(&mut app.ui, |ui, view| view.status(ui, &Status::default(), ui.now));
+		let [back, forward] = titles(&app.ui);
+		let back = back.strip_suffix("  F7").unwrap().to_owned();
+		assert!(forward.ends_with("  F8"), "{forward}");
+		app.session.settings.keybinds.remove("f7");
+		keys::apply(&mut app);
+		handle.with_view(&mut app.ui, |ui, view| view.refresh_keys(ui));
+		assert_eq!(titles(&app.ui), [back, forward], "unbound: the name alone");
 	}
 
 	#[test]

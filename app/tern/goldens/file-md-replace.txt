@@ -1,0 +1,14 @@
+# Find and replace in rendered Markdown (⌥⌘F): the find bar's chevron turned down over the replace
+# row, every match marked. Then Replace All: each match changed where it stood, bold and links kept.
+ready
+file open notes.md split
+file wait
+key Alt+Meta+f
+type "nested"
+click .find-bar .find-replace .find-in
+type "inner"
+wait 300
+shot file-md-replace
+key Alt+Meta+Enter
+wait 300
+shot file-md-replaced

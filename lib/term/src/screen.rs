@@ -47,6 +47,11 @@ use std::{
 
 use stencil_color::Rgb8;
 
+#[cfg(native)]
+use self::surface::DeferredSurface;
+#[cfg(native)]
+pub(crate) use self::surface::PreparedSurface;
+#[cfg(test)]
 pub(crate) use self::surface::PreparedSurfaceFrame;
 pub use self::{
 	commands::CommandBlock,
@@ -768,15 +773,16 @@ struct SurfaceState {
 	/// The program's live audio queries, for the host to route, until
 	/// [`Screen::take_live_queries`].
 	live:               Vec<crate::surface::LiveQuery>,
-	/// Set during [`Screen::feed_yielding`] so a completed large TSP `f`
-	/// message is stashed in `deferred_frame` instead of parsed under the
-	/// screen lock.
-	defer_large_frame:  bool,
-	/// A completed large TSP `f` message waiting for off-lock JSON decode and
-	/// pre-building.
-	deferred_frame:     Option<crate::surface::wire::Message>,
-	/// Bumped on RIS (`surfaces_reset`) so a stale off-lock prepared frame is
-	/// discarded if a reset intervened.
+	/// Set while the background parser holds the screen, so work that can
+	/// block a lease is deferred until after it unlocks.
+	#[cfg(native)]
+	defer_surface_work: bool,
+	/// Work to finish before parsing any more output.
+	#[cfg(native)]
+	deferred_surface:   Option<DeferredSurface>,
+	/// Bumped on RIS (`surfaces_reset`) so stale off-lock work is discarded
+	/// if a reset intervened.
+	#[cfg(native)]
 	generation:         u64,
 }
 
@@ -927,8 +933,11 @@ impl Screen {
 				missing_blobs: Vec::new(),
 				live_audio: false,
 				live: Vec::new(),
-				defer_large_frame: false,
-				deferred_frame: None,
+				#[cfg(native)]
+				defer_surface_work: false,
+				#[cfg(native)]
+				deferred_surface: None,
+				#[cfg(native)]
 				generation: 0,
 			},
 			version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed),
@@ -1050,18 +1059,16 @@ impl Screen {
 		self.feed_tee(bytes, None, None);
 	}
 
-	/// Parses program output without a mirror tee, yielding right after any
-	/// completed large TSP `f` (frame) APC so the caller can parse its JSON
-	/// and pre-build its nodes off the screen lock. Returns the bytes consumed.
+	/// Parses program output without a mirror tee, yielding at a message
+	/// that needs work off the screen lock. Returns the bytes consumed.
+	#[cfg(native)]
 	pub(crate) fn feed_yielding(&mut self, bytes: &[u8]) -> usize {
 		self.touch();
 		let _span = tracing::trace_span!("vt", bytes = bytes.len()).entered();
 		self.gfx.image_relay.relaying(false);
-		self.tsp.defer_large_frame = true;
 		let mut parser = std::mem::take(&mut self.parser);
-		let consumed = parser.advance_yielding(self, bytes);
+		let consumed = self.defer_surface_work(|screen| parser.advance_yielding(screen, bytes));
 		self.parser = parser;
-		self.tsp.defer_large_frame = false;
 		self.lens_fed();
 		self.sweep_surface_anchors();
 		consumed

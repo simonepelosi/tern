@@ -21,7 +21,7 @@ use std::{
 	borrow::Cow,
 	collections::VecDeque,
 	fmt::Write as _,
-	fs,
+	fs, io,
 	path::{Path, PathBuf},
 	time::{Duration, Instant},
 };
@@ -29,7 +29,7 @@ use std::{
 use jiff::{Zoned, civil::Date};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use stencil_thread::{Later, Wake};
+use stencil_thread::{Later, Qos, Wake, blocking};
 
 use crate::{
 	event::{Answer, Attachment, Call, Dictation, Event, Image, Origin, Tool, ToolState, Voice},
@@ -186,6 +186,8 @@ pub struct Agent {
 	child:        Option<Child>,
 	/// Jobs waiting for the child.
 	queue:        VecDeque<Job>,
+	/// An accepted heartbeat waiting for its prompt to be readied off-thread.
+	heartbeat:    Option<flume::Receiver<io::Result<Option<String>>>>,
 	/// What the window hears next.
 	events:       Vec<Event>,
 	/// The last request id.
@@ -223,6 +225,7 @@ impl Agent {
 			wake: Later::default(),
 			child: None,
 			queue: VecDeque::new(),
+			heartbeat: None,
 			events: Vec::new(),
 			next: 0,
 			conversation: 0,
@@ -328,28 +331,79 @@ impl Agent {
 	}
 
 	/// Runs task `id` unless Carly is busy or the voice is on. The heartbeat
-	/// (id zero) runs the workspace's checklist with `text` after it; an
-	/// empty checklist sends no prompt and reports [`Event::Skipped`].
+	/// (id zero) reads the workspace's checklist off-thread, then runs it
+	/// with `text` after it. An empty checklist reports [`Event::Skipped`].
 	pub fn run_task(&mut self, id: TaskId, title: &str, text: &str, context: &str) -> bool {
-		let heartbeat = if id == TaskId(0) {
-			let Some(checklist) = self.workspace.checklist() else {
-				self.events.push(Event::Skipped(id));
-				return true;
-			};
-			Some(heartbeat::prompt(&checklist) + text)
-		} else {
-			None
-		};
 		if self.busy() || self.voice {
 			return false;
 		}
-		let text = heartbeat.as_deref().unwrap_or(text);
+		if id == TaskId(0) {
+			if self.heartbeat.is_some() {
+				return false;
+			}
+			let workspace = self.workspace.clone();
+			let (title, text, context) = (title.to_owned(), text.to_owned(), context.to_owned());
+			let wake = Wake::Later(self.wake.clone());
+			let (tx, rx) = flume::bounded(1);
+			match blocking::run(Qos::Utility, move || {
+				let ready = workspace.checklist().map(|checklist| {
+					checklist.map(|checklist| {
+						prompt::task(id, &title, &(heartbeat::prompt(&checklist) + &text), &context)
+					})
+				});
+				if tx.send(ready).is_ok() {
+					wake.wake();
+				}
+			}) {
+				Ok(()) => self.heartbeat = Some(rx),
+				Err(error) => {
+					self.heartbeat_failed(error);
+					Wake::Later(self.wake.clone()).wake();
+				},
+			}
+		} else {
+			self.queue_task(id, prompt::task(id, title, text, context));
+		}
+		true
+	}
+
+	/// Dispatches a ready heartbeat without cutting into work or voice that
+	/// began while the checklist was being read.
+	fn finish_heartbeat(&mut self) {
+		let Some(ready) = &self.heartbeat else {
+			return;
+		};
+		if self.busy() || self.voice {
+			return;
+		}
+		let result = match ready.try_recv() {
+			Ok(result) => result,
+			Err(flume::TryRecvError::Empty) => return,
+			Err(error) => Err(io::Error::other(error)),
+		};
+		self.heartbeat = None;
+		match result {
+			Ok(Some(prompt)) => self.queue_task(TaskId(0), prompt),
+			Ok(None) => self.events.push(Event::Skipped(TaskId(0))),
+			Err(error) => self.heartbeat_failed(error),
+		}
+	}
+
+	/// Reports a checklist read that failed instead of recording an empty beat.
+	fn heartbeat_failed(&mut self, error: io::Error) {
+		let why = stencil_i18n::tr!("error.heartbeat", error = error.to_string());
+		self
+			.events
+			.push(Event::Dropped(Origin::Task(TaskId(0)), why));
+	}
+
+	/// Runs a prepared task prompt in the current day's conversation.
+	fn queue_task(&mut self, id: TaskId, prompt: String) {
 		self.rollover();
 		self
 			.queue
-			.push_back(Job::Prompt(prompt::task(id, title, text, context).into(), Origin::Task(id)));
+			.push_back(Job::Prompt(prompt.into(), Origin::Task(id)));
 		self.pump();
-		true
 	}
 
 	/// Asks omp for the conversation so far ([`Event::History`]); with no
@@ -534,6 +588,7 @@ impl Agent {
 			}
 		}
 		self.pump();
+		self.finish_heartbeat();
 		if self.idle() && now.duration_since(self.active) >= self.config.idle {
 			tracing::debug!("stopping carly's idle omp");
 			self.child = None;
@@ -571,6 +626,7 @@ impl Agent {
 	pub fn stop(&mut self) {
 		self.child = None;
 		self.queue.clear();
+		self.heartbeat = None;
 		self.calls.clear();
 		self.voice = false;
 		self.voice_resume = None;
@@ -1833,6 +1889,49 @@ done
 	}
 
 	#[test]
+	fn a_stalled_heartbeat_read_does_not_block_the_caller() {
+		use std::{
+			io::Write as _,
+			os::{fd::AsRawFd, unix::fs::symlink},
+		};
+
+		use stencil_thread::Builder;
+
+		let mut fake = Fake::new();
+		let workspace = fake.carly.workspace().root();
+		fs::create_dir_all(workspace).unwrap();
+		// Hold EOF back until the caller has had a chance to dispatch and poll.
+		let (reader, mut writer) = std::io::pipe().unwrap();
+		symlink(format!("/dev/fd/{}", reader.as_raw_fd()), workspace.join(memory::HEARTBEAT))
+			.unwrap();
+		let (wake, news) = flume::bounded(1);
+		fake.carly.set_wake(Wake::Channel(wake));
+		let (returned, result) = flume::bounded(1);
+		let caller = Builder::new("test-heartbeat", Qos::User)
+			.spawn(move || {
+				let accepted = fake.carly.run_task(TaskId(0), "Heartbeat", "", "");
+				let events = fake.carly.poll(Instant::now());
+				let _ = returned.send((accepted, events));
+				fake
+			})
+			.unwrap();
+
+		let before_eof = result.recv_timeout(Duration::from_secs(2));
+		writer.write_all(b"- check the builds\n").unwrap();
+		drop(writer);
+		let mut fake = caller.join().unwrap();
+
+		assert_eq!(before_eof, Ok((true, Vec::new())), "waiting for HEARTBEAT.md blocked the caller");
+		news
+			.recv_timeout(Duration::from_secs(2))
+			.expect("the checklist read should wake the caller");
+		assert_eq!(
+			fake.settled().last(),
+			Some(&Event::Done(Origin::Task(TaskId(0)), String::from("HEARTBEAT_OK"), None))
+		);
+	}
+
+	#[test]
 	fn host_calls_keep_unattended_and_voice_origins() {
 		let mut fake = Fake::new();
 		fake.checklist("- use-tool");
@@ -1992,14 +2091,29 @@ done
 	}
 
 	#[test]
-	fn an_empty_checklist_skips_the_heartbeat_without_a_prompt() {
+	fn empty_and_missing_checklists_skip_the_heartbeat_without_a_prompt() {
 		let mut fake = Fake::new();
+		let skipped = Event::Skipped(TaskId(0));
+		assert!(fake.carly.run_task(TaskId(0), "Heartbeat", "", ""));
+		assert_eq!(fake.until(|_, events| events.contains(&skipped)), vec![skipped.clone()]);
+
 		fake.checklist("# Heartbeat\n\n<!-- nothing to check -->\n");
 		assert!(fake.carly.run_task(TaskId(0), "Heartbeat", "", ""));
-		assert_eq!(fake.carly.poll(Instant::now()), vec![Event::Skipped(TaskId(0))]);
+		assert_eq!(fake.until(|_, events| events.contains(&skipped)), vec![skipped]);
 		assert!(!fake.carly.busy());
 		assert!(!fake.carly.running());
 		assert!(!fake.log().contains(r#""type":"prompt""#), "{}", fake.log());
+	}
+
+	#[test]
+	fn an_unreadable_checklist_fails_the_heartbeat_without_a_prompt() {
+		let mut fake = Fake::new();
+		fake.checklist("");
+		fs::write(fake.carly.workspace().root().join(memory::HEARTBEAT), [0xff]).unwrap();
+		assert!(fake.carly.run_task(TaskId(0), "Heartbeat", "", ""));
+		let events = fake.until(|_, events| !events.is_empty());
+		assert!(matches!(&events[..], [Event::Dropped(Origin::Task(TaskId(0)), _)]));
+		assert!(!fake.carly.running());
 	}
 
 	#[test]

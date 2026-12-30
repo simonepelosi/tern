@@ -50,8 +50,6 @@
 			right: auto;
 			bottom: auto;
 			width: 100%;
-			min-width: 0;
-			max-width: none;
 			gap: 8px;
 			padding: 10px 12px 8px;
 			border-radius: var(--ph-sheet-top-r);
@@ -95,9 +93,8 @@
 					box-shadow: none;
 				}
 			}
-			/* the well draws the focus: no ring of the input's own (term-find.css rings the floating bar's) */
-			.find-replace .find-rfield .find-in:focus {
-				box-shadow: none;
+			.find-replace {
+				padding-left: 0;
 			}
 			.find-toggle {
 				flex: none;
@@ -170,7 +167,9 @@
 					width: 20px;
 					height: 20px;
 				}
-				&.close {
+				/* Done closes; the replace row always shows */
+				&.close,
+				&.find-more {
 					display: none;
 				}
 			}

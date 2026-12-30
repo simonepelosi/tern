@@ -55,6 +55,10 @@
 //! The window answers where they went ([`Reply::Transferred`]); a window
 //! from before transfers answers as to an open of no files, which the
 //! command reports as a window too old for them.
+//!
+//! `tern mcp` ([`draft`]) rides them too: an agent's report to the Tern team
+//! opens as a draft in the window showing its pane, remote or not
+//! ([`Reply::Drafted`]), and only that window's user can send it.
 
 use std::{
 	io::{self, BufRead as _, BufReader, Write as _},
@@ -70,7 +74,7 @@ use stencil_thread::Wake;
 
 use super::{
 	client::Client,
-	identity::PANE_SOCKET_ENV,
+	identity::{PANE_ENV, PANE_SOCKET_ENV, WINDOW_KEY_ENV},
 	script::{self, Script},
 	transport::{self, Claim},
 };
@@ -81,6 +85,16 @@ use crate::session::sqlite::Startup;
 pub const WINDOW_SOCKET_ENV: &str = "TERN_WINDOW_SOCKET";
 /// Pane environment variable holding the pane's id in that window.
 pub const WINDOW_PANE_ENV: &str = "TERN_WINDOW_PANE";
+/// What leads a process in a pane to the window showing it: a program
+/// started without the pane's environment needs these to [`draft`].
+pub const ROUTE_ENV: [&str; 6] = [
+	super::SOCKET_ENV,
+	PANE_SOCKET_ENV,
+	PANE_ENV,
+	WINDOW_KEY_ENV,
+	WINDOW_SOCKET_ENV,
+	WINDOW_PANE_ENV,
+];
 
 /// How long a daemon `tern open` started gets to open its socket.
 const DAEMON_STARTUP: Duration = Duration::from_secs(5);
@@ -192,6 +206,9 @@ pub struct Request {
 	/// is empty then).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub transfer:         Option<Transfer>,
+	/// Feedback to draft in the window (`files` is empty then).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub feedback:         Option<Feedback>,
 	/// The launcher's `xdg_activation` token (`XDG_ACTIVATION_TOKEN`), with
 	/// which the window may raise itself.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +231,27 @@ pub enum Transfer {
 		/// The folder, absolute.
 		dir: String,
 	},
+}
+
+/// A report to the Tern team an agent drafts (`tern mcp`): words alone, for
+/// the window's user to edit and send.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Feedback {
+	/// What it is about.
+	#[serde(rename = "kind")]
+	pub topic: Topic,
+	/// The report.
+	pub text:  String,
+}
+
+/// What an agent's [`Feedback`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Topic {
+	/// Something went wrong.
+	Issue,
+	/// Something Tern should do.
+	Feature,
 }
 
 /// A file or folder on a remote host.
@@ -270,6 +308,8 @@ pub enum Reply {
 		/// Their absolute paths.
 		paths: Vec<String>,
 	},
+	/// The feedback is open as a draft.
+	Drafted,
 }
 
 /// What `tern open` did.
@@ -484,6 +524,9 @@ impl Listener {
 					let Ok(Ok(line)) = tokio::time::timeout(Duration::from_secs(10), read).await else {
 						return;
 					};
+					if line.is_empty() {
+						return;
+					}
 					let (answers, queue) = flume::bounded(MAX_REPLIES);
 					let closed = Arc::new(tokio::sync::Notify::new());
 					let mut reply =
@@ -592,6 +635,7 @@ pub fn open(
 			database: None,
 			crash: None,
 			transfer: None,
+			feedback: None,
 			activation_token: activation_token(),
 		};
 		return in_window(Path::new(&socket), &request);
@@ -605,6 +649,7 @@ pub fn open(
 		database: None,
 		crash: None,
 		transfer: None,
+		feedback: None,
 		activation_token: activation_token(),
 	};
 	if let Some(opened) = relayed(&script, &request)? {
@@ -657,6 +702,7 @@ pub fn crash_pane() -> io::Result<()> {
 			stencil_i18n::tr!("daemon.open.developer_triggered_pane_crash").into_owned(),
 		),
 		transfer:         None,
+		feedback:         None,
 		activation_token: None,
 	};
 	let opened = if let Some(socket) = window {
@@ -726,29 +772,78 @@ fn relay(
 /// old for transfers, or when the transfer fails (why, as the window says).
 pub fn transfer(transfer: Transfer) -> io::Result<Vec<String>> {
 	let _span = tracing::debug_span!("transfer").entered();
-	let set = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
-	let request = |pane| Request {
+	transferred(ask_window(|pane| Request {
 		files: Vec::new(),
 		place: Place::Default,
 		pane,
 		wait: false,
 		database: None,
 		crash: None,
-		transfer: Some(transfer.clone()),
+		transfer: Some(transfer),
+		feedback: None,
 		activation_token: None,
-	};
+	})?)
+}
+
+/// Opens `feedback` as a draft in the window showing the pane this process
+/// runs in (`tern mcp`; see the [module docs](self)).
+///
+/// # Errors
+/// Outside a Tern pane, with no window showing it, when the window is too
+/// old for drafts, or when it opens none (another draft is open, a phone).
+pub fn draft(feedback: Feedback) -> io::Result<()> {
+	let _span = tracing::debug_span!("draft_feedback").entered();
+	drafted(ask_window(|pane| Request {
+		files: Vec::new(),
+		place: Place::Default,
+		pane,
+		wait: false,
+		database: None,
+		crash: None,
+		transfer: None,
+		feedback: Some(feedback),
+		activation_token: None,
+	})?)
+}
+
+/// A window's answers to a request, one per call; `None` once it went away.
+type Replies = Box<dyn FnMut() -> io::Result<Option<Reply>>>;
+
+/// Sends the window showing the pane this process runs in what `request`
+/// makes for that pane, through its own socket or the pane's daemon.
+fn ask_window(request: impl FnOnce(Option<u64>) -> Request) -> io::Result<Replies> {
+	let set = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
 	if let Some(socket) = set(WINDOW_SOCKET_ENV) {
 		let pane = set(WINDOW_PANE_ENV).and_then(|p| p.to_str()?.parse().ok());
-		return transferred(window_replies(Path::new(&socket), &request(pane))?);
+		return Ok(Box::new(window_replies(Path::new(&socket), &request(pane))?));
 	}
 	let outside = || io::Error::other(stencil_i18n::tr!("daemon.open.runs_pane_only").into_owned());
 	let socket = script::socket().ok_or_else(outside)?;
 	let pane = script::pane_here(&socket).ok_or_else(outside)?;
 	let script = Script::connect_here_in(&socket)?;
-	let next = relay(&script, &request(Some(pane)))?.ok_or_else(|| {
+	let mut next = relay(&script, &request(Some(pane)))?.ok_or_else(|| {
 		io::Error::other(stencil_i18n::tr!("daemon.open.no_window_shows_pane",).into_owned())
 	})?;
-	transferred(next)
+	// The answers come over the script's connection.
+	Ok(Box::new(move || {
+		let _connected = &script;
+		next()
+	}))
+}
+
+/// Reads a window's answer to a draft from `next`: whether it opened.
+fn drafted(mut next: impl FnMut() -> io::Result<Option<Reply>>) -> io::Result<()> {
+	match next()? {
+		Some(Reply::Drafted) => Ok(()),
+		Some(Reply::Failed { error }) => Err(io::Error::other(error)),
+		// A window from before drafts opened the request's no files.
+		Some(_) => Err(io::Error::new(
+			io::ErrorKind::Unsupported,
+			"the Tern window showing this pane is too old to draft feedback; update Tern on its \
+			 machine",
+		)),
+		None => Err(io::Error::other("the Tern window left before the draft opened")),
+	}
 }
 
 /// Reads a window's answers to a transfer from `next` (`None`: the window
@@ -765,7 +860,7 @@ fn transferred(mut next: impl FnMut() -> io::Result<Option<Reply>>) -> io::Resul
 					stencil_i18n::tr!("daemon.open.window_showing_pane_too_old_transfer",).into_owned(),
 				));
 			},
-			Some(Reply::Dirty { .. } | Reply::Closed { .. }) => {},
+			Some(Reply::Dirty { .. } | Reply::Closed { .. } | Reply::Drafted) => {},
 			None => {
 				return Err(io::Error::other(
 					stencil_i18n::tr!("daemon.open.window_left_before_transfer_finished",).into_owned(),
@@ -795,6 +890,7 @@ pub fn open_database(db: &Database, place: Place, window: Option<&str>) -> io::R
 			database: Some(db.clone()),
 			crash: None,
 			transfer: None,
+			feedback: None,
 			activation_token: activation_token(),
 		};
 		return in_window(Path::new(&socket), &request);
@@ -893,7 +989,7 @@ fn follow(wait: bool, mut next: impl FnMut() -> io::Result<Option<Reply>>) -> io
 		match next()? {
 			Some(Reply::Dirty { dirty: now }) => dirty = now,
 			Some(Reply::Closed { discarded }) => return Ok(Opened { blocks, discarded }),
-			Some(Reply::Opened { .. } | Reply::Transferred { .. }) => {},
+			Some(Reply::Opened { .. } | Reply::Transferred { .. } | Reply::Drafted) => {},
 			// The window closed (the relay says it left): changes still
 			// unsaved went unwritten.
 			Some(Reply::Failed { .. }) | None => return Ok(Opened { blocks, discarded: dirty }),
@@ -1004,6 +1100,17 @@ mod tests {
 	}
 
 	#[test]
+	fn a_draft_hears_whether_it_opened_and_an_old_window_is_told_apart() {
+		assert!(drafted(answers(&[r#"{"reply":"drafted"}"#])).is_ok());
+		let failed = drafted(answers(&[r#"{"reply":"failed","error":"a draft is open"}"#]));
+		assert_eq!(failed.expect_err("failed").to_string(), "a draft is open");
+		// A window from before drafts opens no files and says so.
+		let old = drafted(answers(&[r#"{"reply":"opened","blocks":[]}"#]));
+		assert_eq!(old.expect_err("too old").kind(), io::ErrorKind::Unsupported);
+		assert!(drafted(answers(&[])).is_err(), "the window left");
+	}
+
+	#[test]
 	fn a_transfer_request_round_trips_as_json() {
 		let request = Request {
 			files:            Vec::new(),
@@ -1015,6 +1122,7 @@ mod tests {
 			transfer:         Some(Transfer::Download {
 				files: vec![Remote { path: String::from("/srv/logs"), dir: true }],
 			}),
+			feedback:         None,
 			activation_token: None,
 		};
 		let json = serde_json::to_value(&request).expect("encoded");
@@ -1032,6 +1140,34 @@ mod tests {
 		let request = Request { activation_token: Some(String::from("kwin-1")), ..request };
 		let json = serde_json::to_string(&request).expect("encoded");
 		assert_eq!(serde_json::from_str::<Request>(&json).expect("decoded"), request);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn an_open_connection_at_eof_is_not_a_malformed_request() {
+		let listener = Listener::start(Wake::Noop).expect("listener");
+		for input in ["", "\n", "{"] {
+			let mut stream = transport::connect(listener.socket()).expect("connect");
+			stream
+				.set_read_timeout(Some(Duration::from_secs(2)))
+				.expect("set read timeout");
+			stream.write_all(input.as_bytes()).expect("write input");
+			stream
+				.shutdown(std::net::Shutdown::Write)
+				.expect("send EOF");
+
+			let reply = BufReader::new(stream)
+				.lines()
+				.next()
+				.transpose()
+				.expect("read reply")
+				.map(|line| serde_json::from_str::<Reply>(&line).expect("decode reply"));
+			if input.is_empty() {
+				assert_eq!(reply, None, "zero-byte connection must close without a reply");
+			} else {
+				assert!(matches!(reply, Some(Reply::Failed { .. })), "{input:?}: {reply:?}");
+			}
+		}
 	}
 
 	#[tokio::test]

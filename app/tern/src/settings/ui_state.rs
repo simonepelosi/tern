@@ -39,6 +39,7 @@ const ROOT: &[&str] = &[
 /// Fields of settings sections that are state.
 const SECTIONS: &[(&str, &[&str])] = &[
 	("file_tree", &["open", "width", "sort", "descending"]),
+	("files", &["git_changes_toggle_off"]),
 	("git", &[
 		"sidebar_folded",
 		"ref_column_width",

@@ -19,7 +19,7 @@ use super::{
 	pane::Facts,
 };
 use crate::{
-	plugins::{PaneInput, WidgetDecl},
+	plugins::{PaneInput, WidgetDecl, WidgetRender},
 	usage::Provider,
 	view::procs::units,
 	widgets::{Builtin, Placed, Style},
@@ -496,7 +496,9 @@ fn plugin_widget(cx: &Cx<'_>, placed: &Placed, plugin: &str, widget: &str) -> Fa
 	else {
 		return Face::Blank(placed.id.clone());
 	};
-	let Some(view) = crate::plugins::widget(cx.app, plugin, widget, cx.pane.as_ref()) else {
+	let Some(WidgetRender { view, style_source }) =
+		crate::plugins::widget(cx.app, plugin, widget, cx.pane.as_ref())
+	else {
 		return Face::Blank(decl.name.clone());
 	};
 	let meter = Meter {
@@ -513,6 +515,7 @@ fn plugin_widget(cx: &Cx<'_>, placed: &Placed, plugin: &str, widget: &str) -> Fa
 		tone: view.tone,
 		click: view.command.map(Act::Command),
 		plugin: Some(plugin.to_owned()),
+		style_source,
 		..Meter::default()
 	};
 	let offered: Vec<_> = decl.styles.iter().map(|s| s.def()).collect();

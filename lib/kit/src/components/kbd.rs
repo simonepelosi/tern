@@ -2,8 +2,8 @@
 //!
 //! A chord is one cap. macOS's modifier glyphs run into its key (`⇧⌘C`); a
 //! chord PCs name in words draws each key apart (`.kbd-cap`: `Ctrl`, `⇧`,
-//! `V`), Shift and Enter as the symbols on their keys and the Windows key as
-//! its logo ([`chord`]).
+//! `V`), with symbols for Shift, Enter and Backspace and a logo for the
+//! Windows key ([`chord`]).
 
 use stencil_icons::{Icon, IconHandle};
 use stencil_ui::{Document, Keymap, NodeId, RetainedComponent, Sheet, Tag, sheet};
@@ -70,12 +70,13 @@ const WIN: &str = "Win";
 /// macOS's modifier glyphs, which run into the next cap (`⇧⌘C`).
 const MODIFIER_GLYPHS: [&str; 4] = ["⌃", "⌥", "⇧", "⌘"];
 
-/// What cap `cap` shows: the symbols PC keyboards print on Shift and Enter
-/// (`⇧`, `↵`), else the cap as written.
+/// Draws named keys with conventional symbols where available, without
+/// changing their spelling in shortcut labels.
 fn face(cap: &str) -> &str {
 	match cap {
 		"Shift" => "⇧",
 		"Enter" => "↵",
+		"Backspace" => "⌫",
 		cap => cap,
 	}
 }
@@ -466,6 +467,8 @@ mod tests {
 		assert_eq!(caps("⇧⌘C"), [["⇧⌘C"]]);
 		assert_eq!(caps("esc"), [["esc"]]);
 		assert_eq!(caps("Ctrl+Shift+Enter"), [["Ctrl", "⇧", "↵"]]);
+		assert_eq!(caps("Backspace"), [["⌫"]]);
+		assert_eq!(caps("Ctrl+Backspace"), [["Ctrl", "⌫"]]);
 		assert_eq!(caps("Ctrl++"), [["Ctrl", "+"]]);
 		assert_eq!(caps("Win+D"), [["[Win]", "D"]]);
 		assert_eq!(caps("Shift"), [["⇧"]]);

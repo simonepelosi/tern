@@ -4,8 +4,9 @@ use stencil_math::{DAffine2, DVec2};
 
 use super::*;
 use crate::model::{
-	Arrow, AssetId, Curve, Easing, FillStyle, Form, Geo, Head, Heads, Id, Image, Ink, InkPoint,
-	Kind, Label, Line, Pen, Polygon, Pressure, Route, Stroke, Terminal, Text, TextStyle, ZIndex,
+	Arrow, AssetId, BoldSpans, Curve, Easing, FillStyle, Form, Geo, Head, Heads, Id, Image, Ink,
+	InkPoint, Kind, Label, Line, Pen, Polygon, Pressure, Route, Stroke, Terminal, Text, TextStyle,
+	ZIndex,
 };
 
 fn shape(kind: Kind) -> Shape {
@@ -84,6 +85,7 @@ fn text() -> Text {
 		h:        40.0,
 		style:    TextStyle::default(),
 		autosize: false,
+		bold:     BoldSpans::NONE,
 	}
 }
 
@@ -619,7 +621,7 @@ fn bind_point_on_a_rotated_target() {
 
 /// `form` labelled `text`, `w`×`h`.
 fn labelled(form: Form, w: f64, h: f64, text: &str) -> Shape {
-	let label = Label { text: text.into(), style: TextStyle::default() };
+	let label = Label::new(text.into(), TextStyle::default());
 	shape(Kind::Geo(Geo { label, ..geo(form, w, h) }))
 }
 
@@ -657,7 +659,7 @@ fn a_shorter_label_shrinks_its_shape_back_exactly_to_the_size_it_was_given() {
 	let polygon = || {
 		let points =
 			vec![DVec2::ZERO, DVec2::new(120.0, 0.0), DVec2::new(120.0, 90.0), DVec2::new(0.0, 90.0)];
-		let label = Label { text: "x".into(), style: TextStyle::default() };
+		let label = Label::new("x".into(), TextStyle::default());
 		shape(Kind::Polygon(Polygon {
 			points,
 			stroke: Stroke::default(),
@@ -733,7 +735,7 @@ fn every_closed_form_and_polygons_grow_until_their_label_fits() {
 		DVec2::new(50.0, 100.0),
 		DVec2::new(0.0, 80.0),
 	];
-	let label = Label { text: "x".into(), style: TextStyle::default() };
+	let label = Label::new("x".into(), TextStyle::default());
 	let mut s = shape(Kind::Polygon(Polygon {
 		points,
 		stroke: Stroke::default(),
@@ -795,6 +797,7 @@ fn unlabelled_shapes_and_open_forms_never_grow() {
 			h:        10.0,
 			style:    TextStyle::default(),
 			autosize: false,
+			bold:     BoldSpans::NONE,
 		})),
 	] {
 		let before = s.clone();

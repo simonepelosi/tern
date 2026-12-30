@@ -45,6 +45,13 @@ pub struct AgentSettings {
 	/// "Bearer ${LINEAR_TOKEN}"}}`.
 	#[side(host)]
 	pub mcp:                    Vec<McpServer>,
+	/// Tern's chat also hands agents' sessions Tern's own MCP server
+	/// (`tern mcp`), with which an agent asked to can draft a bug report or
+	/// feature request to the Tern team; the user edits the draft and sends
+	/// it. `None`, off, until the user says: the alert that asks about
+	/// [`Self::auto_acp`] offers it.
+	#[side(host)]
+	pub feedback_mcp:           Option<bool>,
 	/// Claude's chat shows its (summarized) thinking.
 	#[side(host)]
 	pub show_claude_thinking:   bool = true,
@@ -439,6 +446,11 @@ impl AgentSettings {
 	/// first one typed asks once).
 	pub fn opens_chats(&self) -> bool {
 		self.auto_acp.unwrap_or(false)
+	}
+
+	/// Whether agents get Tern's feedback tool ([`Self::feedback_mcp`]).
+	pub fn drafts_feedback(&self) -> bool {
+		self.feedback_mcp.unwrap_or(false)
 	}
 
 	/// Drops custom agents with an invalid or built-in id, a blank command,

@@ -3,14 +3,15 @@
 //! interface, drawn like Tern's own alerts (role [`ROLE`]: the agent's icon
 //! on an accent tile, the title and copy centered, the chat a full-width
 //! button over the plain one). Enter picks the chat, Esc the agent's own
-//! interface. The alert leaves nothing behind in the pane; saving the answer
-//! is the caller's.
+//! interface; Space flips the box under the copy, which lets agents draft
+//! feedback to Tern. The alert leaves nothing behind in the pane; saving the
+//! answer is the caller's.
 
 use stencil_acp::catalog::{Agent, AgentIcon};
 use stencil_i18n::tr;
 use tern_sdk::{
 	Error, Font, Input, Options, Session, SurfaceOptions, View,
-	ui::{self, Icon},
+	ui::{self, Icon, html},
 };
 
 /// The overlay's role, which Tern draws as one of its alerts
@@ -21,18 +22,36 @@ const ROLE: &str = "omp.overlay.alert";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offer {
 	/// Open the agent in Tern's chat.
-	Chat,
+	Chat {
+		/// Agents may draft feedback to Tern.
+		feedback: bool,
+	},
 	/// Run the agent's own interface.
-	Own,
+	Own {
+		/// Agents may draft feedback to Tern.
+		feedback: bool,
+	},
 	/// Ctrl+C, Ctrl+D or the pane closing: run nothing.
 	Dismissed,
 	/// The terminal can't show the alert (no TSP here).
 	Unsupported,
 }
 
+/// What the alert's controls say.
+#[derive(Clone, Copy)]
+enum Msg {
+	/// Open the chat.
+	Chat,
+	/// Run the agent's own interface.
+	Own,
+	/// The feedback box flipped to this.
+	Feedback(bool),
+}
+
 /// Asks in this pane whether `agent` opens in Tern's chat or in its own
-/// interface, and takes the alert away once answered.
-pub fn offer(agent: &Agent) -> Offer {
+/// interface, its feedback box ticked when `feedback` says so already, and
+/// takes the alert away once answered.
+pub fn offer(agent: &Agent, feedback: bool) -> Offer {
 	let mut session = match Session::connect(Options::new()) {
 		Ok(Some(session)) => session,
 		Ok(None) => return Offer::Unsupported,
@@ -41,7 +60,7 @@ pub fn offer(agent: &Agent) -> Offer {
 			return Offer::Unsupported;
 		},
 	};
-	let answer = ask(&mut session, agent).unwrap_or_else(|err| {
+	let answer = ask(&mut session, agent, feedback).unwrap_or_else(|err| {
 		if !matches!(err, Error::InputClosed) {
 			tracing::warn!(%err, "asking about Tern's chat failed");
 		}
@@ -54,23 +73,32 @@ pub fn offer(agent: &Agent) -> Offer {
 }
 
 /// Shows the alert on a surface of `session` and waits for the answer.
-fn ask(session: &mut Session<Offer>, agent: &Agent) -> Result<Offer, Error> {
+fn ask(session: &mut Session<Msg>, agent: &Agent, mut feedback: bool) -> Result<Offer, Error> {
 	let surface = SurfaceOptions::flow()
 		.keep(false)
 		.closable(true)
 		.font(Font::Sans);
 	let sf = session.open(surface)?;
-	session.render(sf, view(agent))?;
+	session.render(sf, view(agent, feedback))?;
 	loop {
-		let answer = match session.next(None)? {
-			Some(Input::Msg(answer, _)) => Some(answer),
-			Some(Input::Key(key)) if key.is("enter") => Some(Offer::Chat),
-			Some(Input::Key(key)) if key.is("escape") => Some(Offer::Own),
-			Some(Input::Key(key)) if key.is("ctrl+c") || key.is("ctrl+d") => Some(Offer::Dismissed),
+		let msg = match session.next(None)? {
+			Some(Input::Msg(msg, _)) => Some(msg),
+			Some(Input::Key(key)) if key.is("enter") => Some(Msg::Chat),
+			Some(Input::Key(key)) if key.is("escape") => Some(Msg::Own),
+			Some(Input::Key(key)) if key.is("space") => Some(Msg::Feedback(!feedback)),
+			Some(Input::Key(key)) if key.is("ctrl+c") || key.is("ctrl+d") => {
+				return Ok(Offer::Dismissed);
+			},
 			_ => None,
 		};
-		if let Some(answer) = answer {
-			return Ok(answer);
+		match msg {
+			Some(Msg::Chat) => return Ok(Offer::Chat { feedback }),
+			Some(Msg::Own) => return Ok(Offer::Own { feedback }),
+			Some(Msg::Feedback(now)) => {
+				feedback = now;
+				session.render(sf, view(agent, feedback))?;
+			},
+			None => {},
 		}
 		if !session.is_open(sf) {
 			return Ok(Offer::Dismissed);
@@ -78,8 +106,8 @@ fn ask(session: &mut Session<Offer>, agent: &Agent) -> Result<Offer, Error> {
 	}
 }
 
-/// The alert for `agent`.
-fn view(agent: &Agent) -> View<Offer> {
+/// The alert for `agent`, its box ticked when `feedback`.
+fn view(agent: &Agent, feedback: bool) -> View<Msg> {
 	let name = agent.name.as_str();
 	let icon = match agent.icon {
 		AgentIcon::Named(icon) => Icon::from(icon),
@@ -93,6 +121,17 @@ fn view(agent: &Agent) -> View<Offer> {
 		.head(tr!("offer.title", name = name))
 		.child(ui::text(tr!("offer.body", name = name)).key("body"))
 		.child(ui::text(ui::span(tr!("offer.help")).style("muted")).key("help"))
+		.child(
+			html::label()
+				.key("feedback")
+				.child(
+					html::checkbox("feedback", "on")
+						.key("box")
+						.checked(feedback)
+						.on_change(move |change| Msg::Feedback(change.checked.unwrap_or(!feedback))),
+				)
+				.child(html::span(tr!("offer.feedback")).key("label")),
+		)
 		.foot(
 			ui::col()
 				.key("foot")
@@ -101,14 +140,14 @@ fn view(agent: &Agent) -> View<Offer> {
 						.key("chat")
 						.variant("primary")
 						.keys(["enter"])
-						.on_click(Offer::Chat),
+						.on_click(Msg::Chat),
 				)
 				.child(
 					ui::button(tr!("model.passthrough", name = name))
 						.key("own")
 						.variant("quiet")
 						.keys(["escape"])
-						.on_click(Offer::Own),
+						.on_click(Msg::Own),
 				),
 		);
 	View::new().layer([alert])

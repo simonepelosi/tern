@@ -262,6 +262,7 @@ impl MessageRef<'_> {
 	}
 
 	/// Clones into an owned [`Message`].
+	#[cfg(any(native, test))]
 	pub(crate) fn to_owned(&self) -> Message {
 		Message {
 			verb:   self.verb.as_ref().to_owned(),

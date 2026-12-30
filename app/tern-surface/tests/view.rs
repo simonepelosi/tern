@@ -18930,6 +18930,34 @@ fn a_runs_page_long_screenshots_fill_their_tiles_and_a_broken_one_reads_its_name
 	assert_eq!(held, [[768, 1536], [1200, 300]]);
 }
 
+/// The tiles go with the head as its run leaves the window; the decoded
+/// picture stays, so scrolling back shows it at once.
+#[test]
+fn a_runs_pictures_show_at_once_when_it_scrolls_back() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let (blob, wire) = image_png(160, 100);
+	pane.screen.feed(&wire);
+	let mut shoot = bash("t0", "Shoot it", "done");
+	shoot["c"] = json!([{"id": "i0", "k": "image", "p": {"blob": blob, "alt": "shot.png"}}]);
+	let mut nodes = vec![shoot, bash("t1", "Look at it", "done")];
+	nodes.extend((0..200).map(|i| answer(&format!("a{i}"))));
+	pane.clip(240.0);
+	pane.main(&nodes);
+	pane.scroll_to(0.0);
+	pane.fit();
+	let tile = with_class(&pane, "sf-work-shot")[0];
+	image_callbacks_until(&mut pane, |pane| pane.app.ui.has_class(tile, "sf-thumb-ready"));
+	pane.scroll_end();
+	pane.fit();
+	assert!(!pane.app.ui.contains(tile), "scrolled away");
+	pane.scroll_to(0.0);
+	pane.fit();
+	let tiles = with_class(&pane, "sf-work-shot");
+	assert_eq!(tiles.len(), 1);
+	assert!(pane.app.ui.has_class(tiles[0], "sf-thumb-ready"), "no placeholder on the way back");
+}
+
 /// The lightbox steps through tool results and read galleries in transcript
 /// order.
 #[test]
@@ -19049,20 +19077,63 @@ fn a_packed_runs_head_and_lines_come_back_with_its_column() {
 	pane.fit();
 	assert_eq!(shown(&pane), first, "scrolled back");
 }
+/// A window scrolled through a long chat holds the heads and lines of the
+/// runs in it, not of every run it went past: letting go of the view, as a
+/// reconnect does, then costs a window of them.
+#[test]
+fn runs_scrolled_away_leave_no_heads_or_lines_behind() {
+	let nodes: Vec<Value> = (0..40)
+		.flat_map(|run| {
+			let steps = (0..4)
+				.map(move |step| ran(&format!("t{run}.{step}"), &format!("Step {run}.{step}"), "done"));
+			steps.chain([answer(&format!("a{run}"))])
+		})
+		.collect();
+	let drawn = |pane: &Pane| {
+		["sf-work-head", "sf-work-shots", "sf-work-more", "sf-work-line"]
+			.map(|class| with_class(pane, class))
+			.concat()
+	};
+	let mut pane = Pane::new();
+	pane.work = true;
+	pane.clip(240.0);
+	pane.main(&nodes);
+	pane.scroll_to(0.0);
+	pane.fit();
+	let opened = work_line(&pane, "Step 0.1");
+	pane.click(opened);
+	pane.sync();
+	assert!(!folds(&pane, "t0.1"), "the line opens its step");
+	let mut seen = Vec::new();
+	let mut top = 0.0;
+	while top < pane.app.ui.max_scroll(pane.host)[1] {
+		pane.scroll_to(top);
+		pane.fit();
+		seen.extend(drawn(&pane));
+		top += 200.0;
+	}
+	pane.scroll_end();
+	pane.fit();
+	let shown = drawn(&pane);
+	let left = seen
+		.iter()
+		.filter(|&&el| pane.app.ui.contains(el) && !shown.contains(&el))
+		.count();
+	assert_eq!(left, 0, "heads and lines kept out of the window");
+	// What the user opened is the run's, not its elements': it comes back.
+	pane.scroll_to(0.0);
+	pane.fit();
+	assert!(!folds(&pane, "t0.1"), "the step opened stays open");
+	let line = work_line(&pane, "Step 0.1");
+	assert_ne!(line, opened, "drawn anew");
+	pane.click(line);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert!(folds(&pane, "t0.1"), "a line drawn again folds its step back");
+}
+
 #[test]
 fn calls_in_a_compact_column_are_steps_of_the_run_around_it() {
-	// The lines sit in the column, before the call each stands for.
-	let lines = |pane: &Pane| {
-		let text = |line| pane.child_text(pane.child(line, "sf-work-row"), "sf-work-text");
-		let lines = with_class(pane, "sf-work-line").into_iter();
-		lines.map(|line| (text(line), line)).collect::<Vec<_>>()
-	};
-	let texts = |pane: &Pane| {
-		lines(pane)
-			.into_iter()
-			.map(|(text, _)| text)
-			.collect::<Vec<_>>()
-	};
 	let mut lint = bash("t2", "Lint it", "running");
 	lint["c"] = json!([{"id": "t2.out", "k": "text", "p": {"text": "No warnings."}}]);
 	let mut pane = Pane::new();
@@ -19078,7 +19149,7 @@ fn calls_in_a_compact_column_are_steps_of_the_run_around_it() {
 		]),
 	]);
 	assert_eq!(with_class(&pane, "sf-work-head").len(), 1, "the column splits no run");
-	assert_eq!(texts(&pane), ["Build it", "Test it"]);
+	assert_eq!(packed_lines(&pane), ["Build it", "Test it"]);
 	// A call that joins the column is a step too, and so is what follows it.
 	pane.frame(json!([
 		["set", "t2", {"status": "done"}],
@@ -19092,12 +19163,12 @@ fn calls_in_a_compact_column_are_steps_of_the_run_around_it() {
 	pane.sync();
 	pane.pass(FOLDED_MS);
 	assert_eq!(with_class(&pane, "sf-work-head").len(), 1);
-	assert_eq!(texts(&pane), ["Build it", "Test it", "Lint it", "Ship it", "Watch it"]);
+	assert_eq!(packed_lines(&pane), ["Build it", "Test it", "Lint it", "Ship it", "Watch it"]);
 	for id in ["t0", "t1", "n1", "t2", "t3", "t4"] {
 		assert!(folds(&pane, id), "{id} folds with its run");
 	}
 	// A line opens its own call and no other of the column.
-	let (_, line) = lines(&pane).swap_remove(2);
+	let line = with_class(&pane, "sf-work-line")[2];
 	pane.click(line);
 	assert!(!folds(&pane, "t2") && folds(&pane, "t1") && folds(&pane, "t3"));
 	// Folded to its head, the run leaves nothing of the column.
@@ -19105,7 +19176,108 @@ fn calls_in_a_compact_column_are_steps_of_the_run_around_it() {
 	pane.click(line);
 	pane.sync();
 	pane.pass(FOLDED_MS);
-	assert!(texts(&pane).is_empty());
+	assert!(packed_lines(&pane).is_empty());
+}
+
+/// Reads as omp sends those of one group with `display.toolActivity: concise`:
+/// a row each in one column, their bodies held back.
+fn read_group(id: &str, reads: &[&str]) -> Value {
+	let read = |id: &&str| {
+		let mut call = read_call(
+			&json!({"intent": format!("Read {id}"), "collapsible": true, "collapsed": true}),
+			false,
+		);
+		call["id"] = json!(id);
+		call
+	};
+	json!({"id": id, "k": "col", "p": {"role": "omp.tool.read"},
+		"c": reads.iter().map(read).collect::<Vec<_>>()})
+}
+
+/// The texts of the work fold's lines, in or out of a column.
+fn packed_lines(pane: &Pane) -> Vec<String> {
+	with_class(pane, "sf-work-line")
+		.into_iter()
+		.map(|line| pane.child_text(pane.child(line, "sf-work-row"), "sf-work-text"))
+		.collect()
+}
+
+#[test]
+fn reads_in_a_group_column_are_steps_of_the_run_around_it() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	pane.main(&[
+		json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+		bash("t0", "Build it", "done"),
+		compact("c", &[bash("t1", "Test it", "done"), read_group("g", &["r1", "r2"])]),
+		read_group("h", &["r3"]),
+		bash("t2", "Ship it", "running"),
+	]);
+	assert_eq!(with_class(&pane, "sf-work-head").len(), 1, "no column splits the run");
+	// A read joins the packed group while the run goes on.
+	let joined = read_group("x", &["r5"])["c"][0].clone();
+	pane.frame(json!([
+		["add", "r5", "g", null, joined],
+		["set", "t2", {"status": "done"}],
+		["add", "a", "main", null, answer("a")],
+	]));
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	let head = with_class(&pane, "sf-work-head");
+	assert_eq!(head.len(), 1);
+	pane.click(head[0]);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(packed_lines(&pane), [
+		"Build it", "Test it", "Read r1", "Read r2", "Read r5", "Read r3", "Ship it"
+	]);
+	for id in ["t0", "t1", "r1", "r2", "r5", "r3", "t2"] {
+		assert!(folds(&pane, id), "{id} folds with its run");
+		if let Some(el) = pane.el(id) {
+			assert!(!pane.app.ui.node(el).layout().has_box, "{id} takes no room");
+		}
+	}
+	// A packed read's line asks for its own body and shows it without the
+	// read's head.
+	pane.events();
+	pane.click(with_class(&pane, "sf-work-line")[3]);
+	pane.sync();
+	assert_eq!(pane.events(), [json!({"ev": "toggle", "id": "r2", "collapsed": false, "sf": "s1"})]);
+	assert!(!folds(&pane, "r2") && folds(&pane, "r1") && folds(&pane, "r5"));
+	let tool = pane.el("r2").expect("drawn");
+	let title = pane.child(tool, "sf-tool-head");
+	pane.pass(FOLDED_MS);
+	assert!(!pane.app.ui.node(title).layout().has_box, "the line is its head");
+}
+
+/// A run starting in a read group seats its head there, and a group omp hides
+/// adds no step.
+#[test]
+fn a_run_starts_in_a_read_group_and_passes_over_a_hidden_one() {
+	let mut hidden = read_group("h", &["r3"]);
+	hidden["p"]["hidden"] = json!(true);
+	for first in [
+		read_group("g", &["r1", "r2"]),
+		compact("c", &[read_group("g", &["r1", "r2"]), bash("t1", "Test it", "done")]),
+	] {
+		let packed = first["id"] == "c";
+		let mut pane = Pane::new();
+		pane.work = true;
+		pane.main(&[
+			json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+			first,
+			hidden.clone(),
+			bash("t2", "Ship it", "done"),
+			answer("a"),
+		]);
+		assert_eq!(with_class(&pane, "sf-work-head").len(), 1);
+		let mut lines = vec!["Read r1", "Read r2"];
+		lines.extend(packed.then_some("Test it"));
+		lines.push("Ship it");
+		assert_eq!(packed_lines(&pane), lines);
+	}
 }
 
 #[test]

@@ -175,8 +175,9 @@
 	}
 	.sq-br-find > .ed-find {
 		position: static;
-		min-width: 0;
+		width: auto;
 		padding: 0;
+		--find-r: var(--ctl-r);
 		border-radius: 0;
 		background: transparent;
 		backdrop-filter: none;

@@ -27,8 +27,8 @@
 //!    `Contents/MacOS/tern`. On Windows it goes where the installer puts Tern
 //!    and the updater keeps it, `%LOCALAPPDATA%\Programs\Tern`, an entry in use
 //!    set aside as `.<name>.old-<stamp>` as the updater does.
-//! 4. **Service**: this device's key ([`crate::device`]) goes into
-//!    `~/.ssh/authorized_keys` once. Unless a Tern service already runs there,
+//! 4. **Service**: this device's key ([`crate::device`]) goes into the
+//!    service's authorized keys file once. Unless Tern already serves there,
 //!    `tern remote install --user` and systemd (lingering, so the service
 //!    outlives the login; a login over `ssh` without a logind session reaches
 //!    the lingering manager at `/run/user/<uid>`) or launchd start one. On
@@ -354,16 +354,34 @@ main() {
 main </dev/null
 "#;
 
-/// Lets `$key` in, starts the service as `$start` says (with `$tern`) and
-/// reports its host key.
-const SERVICE: &str = r#"set -u
+/// Starts the service as `$start` says (with `$tern`), lets `$key` in and
+/// reports the host key.
+const SERVICE: &str = concat!(
+	include_str!("user_service_paths.sh"),
+	r#"
+set -u
 fail() {
 	echo "@error=$1"
 	exit 1
 }
-main() {
-	dir="$HOME/.ssh"
-	keys="$dir/authorized_keys"
+authorize() {
+	keys=
+	if [ "$start" = systemd ] || [ "$user_systemd" = yes ]; then
+		if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
+			export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+		fi
+		pid=$(systemctl --user show -p MainPID --value tern-remote.service) \
+			&& keys=$(user_service_paths "$pid" keys && printf .) \
+			|| fail "Couldn't read the running Tern user service's arguments; check systemctl --user status tern-remote"
+		keys=${keys%.}
+		case $keys in *'
+'*) fail "The Tern user service's --authorized-keys path contains a newline" ;; esac
+	fi
+	if [ -z "$keys" ]; then
+		dir="$HOME/.ssh"
+		keys="$dir/authorized_keys"
+		[ -d "$dir" ] || mkdir -m 700 "$dir" 2>/dev/null
+	fi
 	# The same key may be in already with other options or another comment:
 	# match its type and blob only.
 	set -f
@@ -372,13 +390,14 @@ main() {
 	if ! awk -v t="$1" -v b="$2" \
 		'{ for (i = 1; i < NF; i++) if ($i == t && $(i + 1) == b) found = 1 }
 		END { exit !found }' "$keys" 2>/dev/null; then
-		if { [ -d "$dir" ] || mkdir -m 700 "$dir"; } 2>/dev/null &&
-			(umask 077 && printf '%s\n' "$key" >>"$keys") 2>/dev/null; then
+		if (umask 077 && printf '%s\n' "$key" >>"$keys") 2>/dev/null; then
 			echo "@authorized=1"
 		else
-			echo "@unauthorized=$keys"
+			printf '@unauthorized=%s\n' "$keys"
 		fi
 	fi
+}
+main() {
 	if [ "$start" = systemd ]; then
 		# Without a logind session the user manager runs only lingering, and
 		# answers only at its runtime directory.
@@ -437,6 +456,7 @@ main() {
 			|| fail "tern remote serve --user stopped: $(tail -n 1 "$logs/remote.log")"
 		;;
 	esac
+	authorize
 	# Root's own service keeps its key apart from the system service's.
 	if [ "$start" != system ] && [ "$(id -u)" = 0 ]; then
 		set -- --user
@@ -450,7 +470,8 @@ main() {
 	fi
 }
 main </dev/null
-"#;
+"#
+);
 
 /// What the command `ssh` runs on a Windows host has Windows PowerShell run
 /// ([`encoded`]): reads the script's `len` bytes from standard input as
@@ -2120,8 +2141,18 @@ impl<'a> Ssh<'a> {
 		let line = crate::device::public_line(&key);
 		let start = Start::plan(report);
 		let linger = if report.linger { "yes" } else { "no" };
-		let vars =
-			[("key", line.as_str()), ("tern", tern), ("start", start.name()), ("linger", linger)];
+		let user_systemd = if report.os == "Linux" && report.service == Running::User {
+			"yes"
+		} else {
+			"no"
+		};
+		let vars = [
+			("key", line.as_str()),
+			("tern", tern),
+			("start", start.name()),
+			("linger", linger),
+			("user_systemd", user_systemd),
+		];
 		let mut on_pair = |key: &str, value: &str| match key {
 			"authorized" => {
 				emit(SetupEvent::Note(stencil_i18n::tr!(
@@ -2724,6 +2755,76 @@ mod tests {
 			.map(|(k, v)| (k.to_owned(), v.to_owned()))
 			.collect();
 		Report::parse(&pairs)
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn setup_authorizes_in_the_running_user_services_key_file() {
+		const KEY: &str = "ssh-ed25519 a-device-key my-device";
+		let dir = tempfile::tempdir().expect("tmp");
+		let work = dir.path().canonicalize().expect("work dir");
+		let home = work.join("home");
+		fs::create_dir(&home).expect("home");
+		fs::write(work.join("remote"), "read hold\n").expect("process script");
+		let mut process = Command::new("sh")
+			.current_dir(&work)
+			.args([
+				"remote",
+				"serve",
+				"--user",
+				"--authorized-keys",
+				"declared keys",
+				"--relay",
+				"none",
+			])
+			.stdin(Stdio::piped())
+			.spawn()
+			.expect("serve process");
+		let script = format!("systemctl() {{ printf '%s\\n' {}; }}\n{SERVICE}", process.id());
+		let run = || {
+			Command::new("sh")
+				.args(["-c", &script])
+				.env("HOME", &home)
+				.env("start", "running")
+				.env("user_systemd", "yes")
+				.env("key", KEY)
+				.env("tern", "true")
+				.output()
+				.expect("run setup")
+		};
+		let keys = work.join("declared keys");
+		let default = home.join(".ssh/authorized_keys");
+		let first = run();
+		assert!(first.status.success(), "{first:?}");
+		assert_eq!(
+			fs::read_to_string(&keys)
+				.expect("authorized keys")
+				.trim_end(),
+			KEY
+		);
+		assert!(!default.exists());
+
+		// An existing entry with options or another comment is not duplicated.
+		let existing = "restrict ssh-ed25519 a-device-key existing-comment\n";
+		fs::write(&keys, existing).expect("listed key");
+		let repeat = run();
+		assert!(repeat.status.success(), "{repeat:?}");
+		assert_eq!(fs::read_to_string(&keys).expect("authorized keys"), existing);
+
+		fs::remove_file(&keys).expect("remove file");
+		fs::create_dir(&keys).expect("make the destination unappendable");
+		let unwritable = run();
+		assert!(unwritable.status.success(), "{unwritable:?}");
+		let output = String::from_utf8(unwritable.stdout).expect("setup report");
+		assert!(
+			output
+				.lines()
+				.any(|line| line == format!("@unauthorized={}", keys.display()))
+		);
+		assert!(!default.exists());
+
+		drop(process.stdin.take());
+		process.wait().expect("close serve process");
 	}
 
 	#[test]

@@ -57,6 +57,11 @@ clipboard or pick where downloads go.
 ink, arrows, text and images that saves with the session. **Open canvas
 file…** opens one from a file. Carly can read and draw on canvases.
 
+**Bold** in the style panel applies to the words you select while editing a
+text box or a label, and to all of the text when the box itself is selected.
+The Sketch look's handwriting font has no bold; use the Clean or Mono look to
+see it.
+
 ## Board blocks
 
 **New board block** ⌥⌘K (Ctrl+Alt+Shift+K) opens the project's task file

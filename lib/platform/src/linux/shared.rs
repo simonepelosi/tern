@@ -169,6 +169,9 @@ pub enum Message {
 	ActivationToken(String),
 	/// A second launch forwarded its command line.
 	SecondInstance,
+	/// A cursor the pointer may be waiting for came from the theme
+	/// ([`ThemeCursors`](super::theme_cursors::ThemeCursors)).
+	CursorLoaded,
 	/// The user chose a row of window `id`'s tray menu.
 	#[cfg(feature = "tray")]
 	Menu(u64, Command),
@@ -192,7 +195,7 @@ pub struct Waker {
 
 impl Waker {
 	/// A fresh `eventfd`.
-	fn new() -> io::Result<Self> {
+	pub fn new() -> io::Result<Self> {
 		// SAFETY: plain syscall; the result is checked.
 		let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
 		if fd < 0 {
@@ -228,7 +231,7 @@ impl Waker {
 	}
 
 	/// Resets the eventfd and takes the queued messages.
-	fn take(&self) -> Vec<Message> {
+	pub fn take(&self) -> Vec<Message> {
 		let mut count = 0u64;
 		// SAFETY: reads 8 bytes into `count`; non-blocking.
 		unsafe { libc::read(self.fd.as_raw_fd(), (&raw mut count).cast(), 8) };
@@ -584,6 +587,12 @@ impl Shared {
 						{
 							win.dispatch(Event::SecondInstance { args: launch.args, cwd: launch.cwd });
 						}
+					}
+				},
+				// Other windows take theirs as the pointer enters them.
+				Message::CursorLoaded => {
+					if let Some(win) = self.seat.pointer_focus.get().and_then(|id| self.window(id)) {
+						win.apply_cursor(win.shown_cursor());
 					}
 				},
 				#[cfg(feature = "webview")]

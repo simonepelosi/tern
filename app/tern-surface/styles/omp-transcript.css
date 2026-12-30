@@ -161,7 +161,8 @@
 /* a run the thoughts closing an answer open starts in that reply, after its words: there its head,
    lines and steps take back the reply's gap */
 @scope (.sf-main) {
-	:scope > * > :is(.sf-deco, .sf-work) {
+	:scope > * > :is(.sf-deco, .sf-work),
+	:scope > [data-role='omp.compact'] > [data-role='omp.tool.read'] > :is(.sf-deco, .sf-work) {
 		--sf-work-gap: var(--sf-reply-gap, 0px);
 	}
 	/* Commentary leads straight into its work, whether the head follows the reply or starts
@@ -169,7 +170,10 @@
 	   above a reply that shows nothing: without a box, it adds no gap to take back. */
 	:scope
 		> .sf-col[data-role^='omp.assistant']:not(.sf-void, :has(> [data-role='omp.turn.usage']))
-		+ :is(.sf-work-head, [data-role='omp.compact']:has(> .sf-work-head)),
+		+ :is(
+			.sf-work-head,
+			:is([data-role='omp.compact'], .sf-col[data-role='omp.tool.read']):has(.sf-work-head)
+		),
 	:scope > [data-role^='omp.assistant'] > .sf-md + .sf-work-head,
 	:scope > * > .sf-deco + .sf-work:not(.sf-folded) {
 		margin-top: calc(0px - var(--sf-work-gap));
@@ -412,6 +416,8 @@
 		transform: none;
 	}
 	.sf-main .sf-work-line {
+		/* the chat sheets hang its glyph in their gutter from the line, in a column of calls too */
+		position: relative;
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
@@ -660,7 +666,7 @@
 	/* an opened step's line is its head: the tool's, card's or thought's own head hides */
 	:scope > .sf-work-open:is(.sf-tool, .sf-card) > :is(.sf-tool-head, .sf-card-head),
 	:scope
-		> [data-role='omp.compact']
+		:is([data-role='omp.compact'], .sf-col[data-role='omp.tool.read'])
 		> .sf-work-open:is(.sf-tool, .sf-card)
 		> :is(.sf-tool-head, .sf-card-head),
 	:scope > .sf-work-open .sf-section[data-role^='omp.thinking'] > .sf-section-head,
@@ -670,16 +676,20 @@
 	/* the thoughts opening the reply that ends a run are its last step: folded inside the reply
 	   (`.sf-region` outranks the chat sheets' section display); shown (opened, inline, or whole while
 	   the run grows), the reply takes back the gap to the run above it */
-	:scope.sf-region > * > .sf-work.sf-folded {
+	:scope.sf-region > * > .sf-work.sf-folded,
+	:scope.sf-region > * > [data-role='omp.tool.read'] > .sf-work.sf-folded {
 		display: none;
 	}
 }
 
 @scope (.sf-region) {
 	.sf-main > .sf-work-lead,
-	/* the column omp packs one-row calls in takes back the gap to its run above it too, also with
-	   every call folded, unless the run starts in it */
-	.sf-main > [data-role='omp.compact']:has(> .sf-work):not(:has(> .sf-work-head)) {
+	/* a column omp packs one-row calls or reads in takes back the gap to its run above it too, also
+	   with every call folded, unless the run starts in it */
+	.sf-main
+		> :is([data-role='omp.compact'], .sf-col[data-role='omp.tool.read']):has(.sf-work):not(
+			:has(.sf-work-head)
+		) {
 		margin-top: calc(0px - var(--sf-work-gap));
 	}
 }
@@ -729,7 +739,13 @@
 	/* work right under that footer keeps the gap it hangs in: no pulling up to the reply */
 	.sf-main
 		> [data-role='omp.assistant']:has(> [data-role='omp.turn.usage'])
-		+ :is(.sf-work, .sf-work-lead, .sf-work-head, [data-role='omp.compact']) {
+		+ :is(
+			.sf-work,
+			.sf-work-lead,
+			.sf-work-head,
+			[data-role='omp.compact'],
+			.sf-col[data-role='omp.tool.read']
+		) {
 		margin-top: 0;
 	}
 	:is([data-role='omp.turn.usage'], [data-role='omp.user.tools']) {

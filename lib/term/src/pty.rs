@@ -643,39 +643,44 @@ impl SurfaceClock {
 }
 
 /// The surface and status facts a window can inspect without taking a
-/// background parser's screen. `S` holds shared string fields (`app`,
-/// `live_title`).
+/// background parser's screen. `S` holds its shared string fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScreenSummary<S> {
 	/// The program named by a listening surface.
-	pub app:          Option<S>,
+	pub app:             Option<S>,
 	/// Some open surface's program listens for host events.
-	pub listening:    bool,
+	pub listening:       bool,
 	/// The active buffer has a live surface.
-	pub live:         bool,
+	pub live:            bool,
 	/// That live surface is a chat (not just one kept in history).
-	pub live_chat:    bool,
+	pub live_chat:       bool,
 	/// The handle of the live surface, if any.
-	pub live_id:      Option<crate::SurfaceId>,
+	pub live_id:         Option<crate::SurfaceId>,
 	/// The title `o` gave the live surface, if any.
-	pub live_title:   Option<S>,
+	pub live_title:      Option<S>,
 	/// Whether the live surface flows inline (inline mode, or a stand-in
 	/// screen surface) and is not suspended.
-	pub live_flows:   bool,
+	pub live_flows:      bool,
 	/// The surface currently taking edits: the live surface, or the active
 	/// inline surface when hibernated with no live surface.
-	pub editing_id:   Option<crate::SurfaceId>,
+	pub editing_id:      Option<crate::SurfaceId>,
 	/// Whether the program requested paste events (`Screen::paste_events`).
-	pub paste_events: bool,
+	pub paste_events:    bool,
 	/// Only an outline of its program's screen ([`Screen::outline`]).
-	pub outline:      bool,
+	pub outline:         bool,
 	/// The running command draws its frames in the cells
 	/// ([`Screen::command_drew`]).
-	pub drew:         bool,
+	pub drew:            bool,
 	/// The newest chat, including a closed transcript, and its document epoch.
-	pub chat_doc:     Option<(crate::SurfaceId, crate::surface::EpochId)>,
+	pub chat_doc:        Option<(crate::SurfaceId, crate::surface::EpochId)>,
 	/// The state and blocker of the current status record.
-	pub status:       Option<(crate::status::State, Option<crate::status::Blocker>)>,
+	pub status:          Option<(crate::status::State, Option<crate::status::Blocker>)>,
+	/// The program reported status since the last prompt, rather than borrowing
+	/// it from progress.
+	pub status_reported: bool,
+	/// The current program report's app, inherited from an ancestor when
+	/// omitted.
+	pub status_app:      Option<S>,
 }
 
 impl<'a> ScreenSummary<&'a str> {
@@ -692,6 +697,9 @@ impl<'a> ScreenSummary<&'a str> {
 		} else {
 			live_id
 		};
+		let records = screen.status();
+		let current = records.current();
+		let status_reported = records.reported();
 		Self {
 			app: surfaces.app(),
 			listening: surfaces.listening(),
@@ -708,14 +716,23 @@ impl<'a> ScreenSummary<&'a str> {
 				.iter()
 				.rfind(|s| s.chat())
 				.map(|s| (s.key(), s.doc().epoch())),
-			status: screen.status().current().map(|r| (r.state, r.blocker)),
+			status: current.map(|r| (r.state, r.blocker)),
+			status_reported,
+			status_app: current
+				.filter(|_| status_reported)
+				.and_then(|r| records.app(r)),
 		}
 	}
 }
 
 #[cfg(native)]
 impl<S> ScreenSummary<S> {
-	const fn with_strings<T>(&self, app: Option<T>, live_title: Option<T>) -> ScreenSummary<T> {
+	const fn with_strings<T>(
+		&self,
+		app: Option<T>,
+		live_title: Option<T>,
+		status_app: Option<T>,
+	) -> ScreenSummary<T> {
 		ScreenSummary {
 			app,
 			listening: self.listening,
@@ -730,7 +747,16 @@ impl<S> ScreenSummary<S> {
 			drew: self.drew,
 			chat_doc: self.chat_doc,
 			status: self.status,
+			status_reported: self.status_reported,
+			status_app,
 		}
+	}
+}
+
+#[cfg(native)]
+impl ScreenSummary<Arc<str>> {
+	fn borrowed(&self) -> ScreenSummary<&str> {
+		self.with_strings(self.app.as_deref(), self.live_title.as_deref(), self.status_app.as_deref())
 	}
 }
 

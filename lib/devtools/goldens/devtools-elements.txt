@@ -1,4 +1,4 @@
-# devtools-elements: DevTools Elements tree (html, body open; keys expand two levels, ↓ selects a nested element with its == $0 band and breadcrumbs, the pointer rests on another row); then the Layout and Properties panes for the selection.
+# devtools-elements: DevTools Elements tree (html, body open; keys expand two levels, ↓ selects a nested element with its == $0 band and breadcrumbs, the pointer rests on another row); then the Layout and Properties panes and the element context menu.
 size 1440 900
 ready
 wait 300
@@ -26,3 +26,6 @@ shot devtools-elements-layout
 click .dt-subtabs > .dt-subtab:nth-child(5)
 wait 300
 shot devtools-elements-properties
+click ".dt-el-tree .dt-rows > .dt-el-row:nth-child(4)" right
+wait 300
+shot devtools-elements-menu

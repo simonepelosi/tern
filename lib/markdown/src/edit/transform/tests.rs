@@ -3,8 +3,8 @@
 //! adapted to the Markdown schema.
 
 use super::{
-	Mappable, Mapping, MarkRemoval, ReplaceStep, Step, StepMap, Transform, TypeAttrs, can_split,
-	find_wrapping, lift_target,
+	Mappable, Mapping, MarkRemoval, ReplaceStep, Step, StepMap, TextChange, Transform, TypeAttrs,
+	can_split, find_wrapping, lift_target,
 };
 use crate::edit::{
 	builder::{
@@ -1173,6 +1173,50 @@ fn changed_range() {
 	t.insert(6, text("f")).unwrap();
 	t.delete(1, 4).unwrap();
 	assert_eq!(t.changed_range(), Some((1, 4)));
+}
+
+/// Replaces the text between each pair of tags of `d` with `with`.
+fn replace_tagged(d: &Built, tags: &[(&str, &str)], with: &str) -> (Transform, usize) {
+	let changes: Vec<TextChange> = tags
+		.iter()
+		.map(|(from, to)| (d.tag(from)..d.tag(to), with.into()))
+		.collect();
+	let mut t = tr(d);
+	let n = t.replace_text(&changes);
+	(t, n)
+}
+
+#[test]
+fn replace_text_changes_every_range_in_one_step() {
+	let d =
+		doc_![p!["<a>one<b> and <c>one<d>"], p!["kept"], ul![li![p!["x ", strong!["<e>one<f>"]]]]];
+	let (t, n) = replace_tagged(&d, &[("a", "b"), ("c", "d"), ("e", "f")], "three");
+	assert_eq!(n, 3);
+	assert_eq!(t.steps().len(), 1);
+	assert_eq!(t.steps()[0].apply(d.node()).as_ref(), Ok(t.doc()));
+	assert!(t.doc().child(1).ptr_eq(d.node().child(1)), "the paragraph between is untouched");
+	check(&t, &d, &doc_![p!["<a>three<b> and <c>three<d>"], p!["kept"], ul![li![p![
+		"x ",
+		strong!["<e>three<f>"]
+	]]]]);
+}
+
+#[test]
+fn replace_text_keeps_the_marks_it_replaces_first() {
+	// The whole of a link's text, and a range running out of bold text.
+	let d = doc_![p![a!["x.md"; "<a>foo<b>"], " ", strong!["b<c>o"], "ld<d>!"]];
+	let (t, _) = replace_tagged(&d, &[("a", "b"), ("c", "d")], "bar");
+	assert_eq!(t.doc(), doc_![p![a!["x.md"; "bar"], " ", strong!["bbar"], "!"]].node());
+	let (t, _) = replace_tagged(&d, &[("a", "b"), ("c", "d")], "");
+	assert_eq!(t.doc(), doc_![p![" ", strong!["b"], "!"]].node());
+}
+
+#[test]
+fn replace_text_leaves_what_is_not_text() {
+	let d = doc_![p!["<a>x", img(), "y<b>"], p!["<c>x", br(), "y<d>"], p!["<e>z"], p!["z<f>"]];
+	let (t, n) = replace_tagged(&d, &[("a", "b"), ("c", "d"), ("e", "f")], "w");
+	assert_eq!(n, 0);
+	assert!(!t.doc_changed());
 }
 
 #[test]

@@ -177,8 +177,9 @@ impl Handler for Screen {
 	/// kitty ignores start-of-string payloads.
 	fn sos(&mut self, _data: &[u8]) {}
 
+	#[cfg(native)]
 	fn should_yield(&self) -> bool {
-		self.tsp.deferred_frame.is_some()
+		self.has_deferred_surface()
 	}
 }
 

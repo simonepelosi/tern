@@ -395,6 +395,9 @@ pub(super) struct HostSnapshot {
 	pub(super) update_status:  Option<crate::view::hosts::update::Status>,
 	#[cfg(desktop)]
 	pub(super) update_offered: Option<crate::daemon::remote::Upgrade>,
+	/// Its ports forwarded for the default browser.
+	#[cfg(desktop)]
+	pub(super) forwards:       Vec<crate::daemon::remote::ForwardedPort>,
 }
 
 /// Snapshot of a theme catalog look stored in [`TernPrefsModel`].
@@ -1116,6 +1119,11 @@ fn sync_from_app(app: &mut Tern, force_git: bool) {
 			update_status: super::hosts::update::status(app, h.id),
 			#[cfg(desktop)]
 			update_offered: super::hosts::update::offered(app, h.id),
+			#[cfg(desktop)]
+			forwards: h
+				.link
+				.client()
+				.map_or_default(crate::daemon::client::Client::forwarded_ports),
 		})
 		.collect();
 	let ssh_suggestions = if stacked {

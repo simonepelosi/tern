@@ -174,6 +174,12 @@
 			> :last-child {
 				margin-bottom: 0;
 			}
+			/* a checkbox that goes along with the answer: 16 below the copy, as in kit's alerts */
+			> label.sf-el {
+				align-self: center;
+				margin-top: 10px;
+				text-align: start;
+			}
 		}
 		.sf-ov-foot {
 			padding: 20px 0 0;
@@ -308,6 +314,12 @@
 @keyframes omp-dock-dialog-sink {
 	to {
 		transform: translateY(10px) scale(0.97);
+	}
+}
+
+@keyframes omp-ask-peek-in {
+	from {
+		opacity: 0;
 	}
 }
 
@@ -4911,6 +4923,88 @@
 		> .sf-meter[data-role='omp.composer.context'] {
 		opacity: 0;
 		pointer-events: none;
+	}
+	/* a question collapsed to read what it asks about (view/dialog.rs): the sheet hides and the dialog
+	   is one line of the composer's material, the open question, how many are answered and a
+	   chevron; a press anywhere on it opens the sheet, rising as it did when asked */
+	.sf-col[data-role='omp.dock.dialog'] {
+		> .sf-ask-peek {
+			display: none;
+			align-items: center;
+			gap: 10px;
+			width: 100%;
+			min-height: 40px;
+			padding: 0 var(--ask-peek-x, 18px);
+			border: 0;
+			background: none;
+			font: 13px/1.4 var(--sans);
+			letter-spacing: -0.003em;
+			text-align: left;
+			color: var(--t3);
+			animation: omp-ask-peek-in 0.2s var(--ease) backwards;
+			&:hover {
+				background: var(--fill-1);
+			}
+			&:active {
+				background: var(--fill-2);
+			}
+			> .sf-ask-peek-title {
+				flex: 1 1 0;
+				min-width: 0;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				white-space: nowrap;
+				font-weight: 550;
+				color: var(--t1);
+			}
+			> .sf-ask-peek-count {
+				flex: none;
+				font-variant-numeric: tabular-nums;
+				white-space: nowrap;
+			}
+			> .ico {
+				flex: none;
+				width: 14px;
+				height: 14px;
+			}
+		}
+		&.sf-ask-expanded > .sf {
+			animation: omp-dock-dialog-rise 0.32s var(--out);
+		}
+		&.sf-ask-collapsed {
+			> .sf {
+				display: none;
+			}
+			> .sf-ask-peek {
+				display: flex;
+			}
+		}
+		/* the button that collapses it, leading the footer: its glyph on the sheet's inset */
+		.sf-ask-fold {
+			display: inline-flex;
+			flex: none;
+			align-items: center;
+			justify-content: center;
+			width: 28px;
+			height: 28px;
+			margin-left: -7px;
+			padding: 0;
+			border: 0;
+			border-radius: var(--ctl-r);
+			background: none;
+			color: var(--t3);
+			&:hover {
+				background: var(--fill-2);
+				color: var(--t1);
+			}
+			&:active {
+				background: var(--fill-3);
+			}
+			> .ico {
+				width: 14px;
+				height: 14px;
+			}
+		}
 	}
 	/* answered, it leaves the column at once (the composer opens in its place): it fades riding on
 	   the column's top edge, which rises with the opening composer, and sinks into it */

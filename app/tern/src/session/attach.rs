@@ -2585,20 +2585,22 @@ impl Session {
 			})
 			.collect();
 		self.spaces.splice(at..at, spaces);
-		// Preserve each existing tab's local focused pane when adopting an
-		// update so another window clicking a split pane never changes this
-		// window's input target.
-		let prev_focus: HashMap<u64, u64> = if mode == Adopt::Update {
-			self
-				.tabs
-				.iter()
-				.filter(|t| host_of(t.id) == host)
-				.map(|t| (t.id, t.focus))
-				.collect()
-		} else {
-			HashMap::new()
-		};
-		self.tabs.retain(|t| host_of(t.id) != host);
+		// Preserve each existing tab's local focused pane (when adopting an
+		// update) and its `return_focus` across structure replacement.
+		let mut prev_focus: HashMap<u64, u64> = HashMap::new();
+		let mut return_focus = HashMap::new();
+		self.tabs.retain(|t| {
+			if host_of(t.id) != host {
+				return true;
+			}
+			if mode == Adopt::Update {
+				prev_focus.insert(t.id, t.focus);
+			}
+			if let Some(pane) = t.return_focus {
+				return_focus.insert(t.id, pane);
+			}
+			false
+		});
 		self.files.pins.retain(|&id, _| host_of(id) != host);
 		for t in &s.tabs {
 			if let Some(path) = &t.files {
@@ -2643,6 +2645,7 @@ impl Session {
 				sheets,
 				glimpse: None,
 				files_width: t.files_width.map(crate::settings::clamp_files_width),
+				return_focus: return_focus.remove(&id),
 			}
 		}));
 		let closed = self.drop_missing_leaves(host);

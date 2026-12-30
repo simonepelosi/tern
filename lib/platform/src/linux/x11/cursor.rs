@@ -1,11 +1,16 @@
 //! Pointer cursors from the user's cursor theme (`Xcursor.theme` and
 //! `Xcursor.size`, else `$XCURSOR_THEME` and `$XCURSOR_SIZE`), loaded once
-//! per shape: the CSS name themes file it under, else its legacy X name,
-//! else the arrow. [`Cursor::None`] is a blank cursor. A custom cursor is
-//! drawn at the display's scale through RENDER, once per id, angle and size
-//! (its fallback's theme cursor without it).
+//! per shape on a worker, the theme's arrow standing in meanwhile: the CSS
+//! name themes file it under, else its legacy X name, else the arrow.
+//! [`Cursor::None`] is a blank cursor. A custom cursor is drawn at the
+//! display's scale through RENDER, once per id, angle and size (its
+//! fallback's theme cursor without it).
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+	cell::{OnceCell, RefCell},
+	collections::HashMap,
+	sync::Arc,
+};
 
 use x11rb::{
 	connection::Connection as _,
@@ -18,72 +23,86 @@ use x11rb::{
 	xcb_ffi::XCBConnection,
 };
 
-use super::Conn;
+use super::{
+	super::{shared::Waker, theme_cursors::ThemeCursors},
+	Conn,
+};
 use crate::{Cursor, CursorId, CursorImage, custom_cursor};
 
 /// The theme and the cursors loaded from it.
 pub struct Cursors {
-	/// The theme (`None`: it could not be read; cursors stay the default).
-	handle: Option<Handle>,
-	/// X cursors by shape.
-	loaded: RefCell<HashMap<Cursor, u32>>,
-	/// Custom cursors by id, angle and display scale (its bits).
-	custom: RefCell<HashMap<(CursorId, u16, u64), u32>>,
+	/// The theme's X cursors by shape.
+	theme:  ThemeCursors<Cursor, u32>,
+	/// The invisible cursor.
+	blank:  OnceCell<u32>,
+	/// Custom cursors by id, angle and display scale (its bits); `None`
+	/// where the server cannot draw them.
+	custom: RefCell<HashMap<(CursorId, u16, u64), Option<u32>>>,
 }
 
 impl Cursors {
 	/// The theme of screen `screen`.
-	pub fn new(xcb: &XCBConnection, screen: usize) -> Self {
+	pub fn new(xcb: &'static XCBConnection, screen: usize) -> Self {
 		let handle = resource_manager::new_from_default(xcb)
 			.ok()
 			.and_then(|database| Handle::new(xcb, screen, &database).ok()?.reply().ok());
 		if handle.is_none() {
 			tracing::debug!("cannot read the cursor theme");
 		}
-		Self { handle, loaded: RefCell::new(HashMap::new()), custom: RefCell::new(HashMap::new()) }
-	}
-
-	/// The X cursor of `cursor` (`0`: the parent's, the default arrow).
-	pub fn get(&self, x: &Conn, cursor: Cursor) -> u32 {
-		if let Cursor::Custom { id, angle } = cursor {
-			let scale = x.scale.get();
-			let key = (id, angle, scale.to_bits());
-			if let Some(&drawn) = self.custom.borrow().get(&key) {
-				return drawn;
-			}
-			let drawn = custom(x.xcb, x.root, &id.image(), angle, scale)
-				.unwrap_or_else(|| self.get(x, cursor.keyword()));
-			self.custom.borrow_mut().insert(key, drawn);
-			return drawn;
-		}
-		if let Some(&loaded) = self.loaded.borrow().get(&cursor) {
-			return loaded;
-		}
-		let loaded = if cursor == Cursor::None {
-			blank(x.xcb, x.root).unwrap_or(x11rb::NONE)
-		} else {
-			self.load(x.xcb, cursor)
-		};
-		self.loaded.borrow_mut().insert(cursor, loaded);
-		loaded
-	}
-
-	/// Loads `cursor` from the theme by its CSS name, its legacy X name, or
-	/// the arrow's.
-	fn load(&self, xcb: &XCBConnection, cursor: Cursor) -> u32 {
-		let Some(handle) = &self.handle else {
-			return x11rb::NONE;
-		};
-		[cursor.name(), legacy(cursor), "default", "left_ptr"]
-			.into_iter()
-			.find_map(|name| {
+		Self {
+			theme:  ThemeCursors::new(move |cursor| {
 				handle
-					.load_cursor(xcb, name)
-					.ok()
-					.filter(|&c| c != x11rb::NONE)
-			})
-			.unwrap_or(x11rb::NONE)
+					.as_ref()
+					.map_or(x11rb::NONE, |handle| load(handle, xcb, cursor))
+			}),
+			blank:  OnceCell::new(),
+			custom: RefCell::new(HashMap::new()),
+		}
 	}
+
+	/// The X cursor of `cursor`; the theme's arrow while it loads (`waker`
+	/// hears when it has). `0` is the parent's cursor, the default arrow.
+	pub fn get(&self, x: &Conn, waker: &Arc<Waker>, cursor: Cursor) -> u32 {
+		match cursor {
+			Cursor::None => self.blank(x),
+			Cursor::Custom { id, angle } => {
+				let scale = x.scale.get();
+				let drawn = *self
+					.custom
+					.borrow_mut()
+					.entry((id, angle, scale.to_bits()))
+					.or_insert_with(|| custom(x.xcb, x.root, &id.image(), angle, scale));
+				drawn.unwrap_or_else(|| self.get(x, waker, cursor.keyword()))
+			},
+			cursor => self
+				.theme
+				.get(cursor, waker)
+				.or_else(|| self.theme.get(Cursor::Default, waker))
+				.unwrap_or(x11rb::NONE),
+		}
+	}
+
+	/// The invisible cursor (`0` when the server refuses it).
+	pub fn blank(&self, x: &Conn) -> u32 {
+		*self
+			.blank
+			.get_or_init(|| blank(x.xcb, x.root).unwrap_or(x11rb::NONE))
+	}
+}
+
+/// Loads `cursor` from the theme by its CSS name, its legacy X name, or the
+/// arrow's (`0`: it has none). Reads the disk, then only sends requests: a
+/// worker waiting for a reply could read events the loop is polling for.
+fn load(handle: &Handle, xcb: &XCBConnection, cursor: Cursor) -> u32 {
+	[cursor.name(), legacy(cursor), "default", "left_ptr"]
+		.into_iter()
+		.find_map(|name| {
+			handle
+				.load_cursor(xcb, name)
+				.ok()
+				.filter(|&c| c != x11rb::NONE)
+		})
+		.unwrap_or(x11rb::NONE)
 }
 
 /// An invisible cursor: a 1×1 pixmap, cleared (a new pixmap's contents are

@@ -126,7 +126,8 @@ impl CodeView {
 		(cols * f64::from(m.w) - text_w.max(0.0)).max(0.0)
 	}
 
-	/// Gutter width in cells (blame lane + numbers + padding; 0 when both off).
+	/// Gutter width in cells: blame lane, numbers and padding; without
+	/// numbers, 0 unless a blame or git lane needs it.
 	pub(crate) fn gutter_cols(&self, doc: &Document) -> u32 {
 		if self.text.glance {
 			return 0;
@@ -135,6 +136,8 @@ impl CodeView {
 		if !self.text.line_numbers.shows_gutter() {
 			return if blame > 0 {
 				blame + paint::GUTTER_PAD
+			} else if self.lane_only() {
+				paint::GUTTER_LEAD + paint::GUTTER_PAD
 			} else {
 				0
 			};

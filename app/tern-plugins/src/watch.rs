@@ -24,15 +24,15 @@ use crate::manifest::Installed;
 /// How often the fallback poll looks.
 const POLL: Duration = Duration::from_secs(2);
 /// Deepest directory the fingerprint (and Linux's shallow watches) cover.
-const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_DEPTH: usize = 8;
 /// Most entries the fingerprint reads.
-const MAX_ENTRIES: usize = 10_000;
+pub(crate) const MAX_ENTRIES: usize = 10_000;
 /// Version-control directories: changes inside them (`git status` taking
 /// `.git/index.lock`) are not edits to a plugin.
 const VCS_DIRS: [&str; 4] = [".git", ".hg", ".svn", ".jj"];
 
 /// Whether `path` lies in a version-control directory ([`VCS_DIRS`]).
-fn in_vcs(path: &Path) -> bool {
+pub(crate) fn in_vcs(path: &Path) -> bool {
 	path
 		.components()
 		.any(|c| VCS_DIRS.iter().any(|d| c.as_os_str() == *d))

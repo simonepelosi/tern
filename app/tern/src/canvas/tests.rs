@@ -12,7 +12,9 @@ use std::{
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use stencil_canvas::model::{Asset, AssetId, Change, Ids, Image, Kind, Op, Records, Shape, ZIndex};
+use stencil_canvas::model::{
+	Asset, AssetId, BoldSpans, Change, Ids, Image, Kind, Op, Records, Shape, Text, TextStyle, ZIndex,
+};
 
 use super::{
 	canvas_name,
@@ -410,6 +412,31 @@ fn canvases_persist_with_their_assets_and_drop_unshown_ones_on_load() {
 	assert!(w.heard(|e| matches!(e, CanvasEvent::Snapshot { seq: 1, .. })));
 	assert!(!unshown_file.exists() && !stray.exists());
 	assert!(shown_file.exists());
+}
+
+#[test]
+fn a_bold_word_of_a_text_box_is_there_when_its_canvas_opens_again() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let name = canvas(6);
+	let text = Text {
+		text:     String::from("Submit the report by Friday"),
+		w:        240.0,
+		h:        24.0,
+		style:    TextStyle::default(),
+		bold:     BoldSpans::from(vec![[21, 27]]),
+		autosize: true,
+	};
+	let boxed = Shape::new(Ids::new(4).mint(), ZIndex::first(), Kind::Text(text));
+	{
+		let hub = hub_in(dir.path(), SLOW);
+		let mut w = Window::open(&hub, &name);
+		let n = w.edit(put(&boxed));
+		w.until(|w| w.acked(n));
+		// The hub stops here and saves.
+	}
+	let hub = hub_in(dir.path(), SLOW);
+	let w = Window::open(&hub, &name);
+	assert_eq!(w.records.shape(boxed.id), Some(&boxed));
 }
 
 #[test]

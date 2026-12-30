@@ -3,7 +3,10 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use stencil_git::worker::{Event, Job};
+use stencil_git::{
+	avatars::Avatar,
+	worker::{Event, Job},
+};
 use stencil_hash::{HashMap, HashSet};
 
 use super::*;
@@ -37,8 +40,6 @@ struct AvatarAsks {
 	asked:    HashSet<(String, Option<(String, String)>)>,
 	/// Emails whose picture arrived.
 	answered: HashSet<String>,
-	/// Pictures not taken yet, by email as asked.
-	arrived:  Vec<(String, stencil_git::avatars::Avatar)>,
 	/// A daemon too old to fetch them was noted in the log.
 	noted:    bool,
 }
@@ -173,6 +174,8 @@ pub(super) struct GitLine {
 	/// Its connection, sessions and asks in flight (held while sending, so
 	/// none overtakes a reopen).
 	pub(super) state: Mutex<LineState>,
+	/// Pictures not taken yet. Window polls must not wait for request replay.
+	arrived:          Mutex<Vec<(String, Avatar)>>,
 	/// How many times the link dropped: git requests carry it, so a link
 	/// that queues across an outage drops the ones from before
 	/// ([`Shared::send_git`]).
@@ -222,7 +225,7 @@ impl GitLine {
 	/// A line with no session, on no connection yet.
 	pub(super) fn new() -> Self {
 		Self {
-			state: Mutex::new(LineState {
+			state:   Mutex::new(LineState {
 				conn:      Weak::new(),
 				tracks:    HashMap::default(),
 				finds:     HashMap::default(),
@@ -234,8 +237,9 @@ impl GitLine {
 				avatars:   AvatarAsks::default(),
 				down:      false,
 			}),
-			epoch: AtomicU64::new(0),
-			next:  AtomicU64::new(1),
+			arrived: Mutex::default(),
+			epoch:   AtomicU64::new(0),
+			next:    AtomicU64::new(1),
 		}
 	}
 
@@ -316,9 +320,8 @@ impl GitLine {
 					tracing::warn!(id, "an avatar of the wrong size");
 					return;
 				}
-				let mut state = self.state.lock();
-				state.avatars.answered.insert(email.clone());
-				state.avatars.arrived.push((email, avatar));
+				self.state.lock().avatars.answered.insert(email.clone());
+				self.arrived.lock().push((email, avatar));
 			},
 			Err(error) => tracing::warn!(id, %error, "malformed git reply"),
 		}
@@ -698,8 +701,8 @@ impl stencil_git::repos::Link for GitLink {
 		}
 	}
 
-	fn avatars(&self) -> Vec<(String, stencil_git::avatars::Avatar)> {
-		std::mem::take(&mut self.line.state.lock().avatars.arrived)
+	fn avatars(&self) -> Vec<(String, Avatar)> {
+		std::mem::take(&mut *self.line.arrived.lock())
 	}
 }
 

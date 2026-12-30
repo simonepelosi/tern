@@ -4,6 +4,8 @@
 
 use std::ops::Range;
 
+use smallvec::SmallVec;
+
 use crate::{
 	CodeView, Document, DragMode, Layout,
 	cells::{Clusters, advance},
@@ -24,6 +26,12 @@ impl CodeView {
 		let first = frame.first;
 		let visible = self.search.find.visible();
 		let current_hit = self.search.find.current();
+		// Under the selection itself it would only darken it.
+		let scope = self
+			.search
+			.find
+			.scope()
+			.filter(|scope| *scope != self.sels.primary().range());
 		let occur = self.search.occur.visible();
 		let own = self.sels.primary().range();
 		let any_selected = self.sels.iter().any(|s| !s.is_empty());
@@ -88,6 +96,7 @@ impl CodeView {
 		};
 		for (i, row) in rows.iter_mut().enumerate() {
 			row.sel.clear();
+			row.scope.clear();
 			row.marks.clear();
 			row.occur.clear();
 			row.diags.clear();
@@ -212,19 +221,33 @@ impl CodeView {
 			let hints = &row.inlays;
 			let prefix = row.inlay_prefix;
 			let spans = |a, b| source_cells(hints, prefix, a, b);
-			for (k, sel) in self.sels.iter().enumerate() {
-				let r = sel.range();
-				if !sel.is_empty() && r.start <= row_end && r.end > row_start {
-					let (a, b) = cols(row, &r);
+			// A selected range's runs on this row.
+			let runs = |row: &Row, r: &Range<usize>| {
+				let mut out = SmallVec::<[(u32, u32, bool); 2]>::new();
+				if !r.is_empty() && r.start <= row_end && r.end > row_start {
+					let (a, b) = cols(row, r);
 					let eol = at_end && r.end > line_end;
 					// The selected newline's half-cell follows even an end-of-line
 					// hint.
 					let end = eol.then(|| row.visual_col_glyph(b));
 					for (start, stop) in spans(a, b + u32::from(eol)) {
 						let newline = end.is_some_and(|col| stop > col);
-						row.sel.push((start, stop - u32::from(newline), newline));
+						out.push((start, stop - u32::from(newline), newline));
 					}
 				}
+				out
+			};
+			// A search scope tints text cells, not the selection's half-cell
+			// markers for newlines.
+			if let Some(scope) = &scope
+				&& scope.start < row_end
+				&& scope.end > row_start
+			{
+				let (a, b) = cols(row, scope);
+				row.scope.extend(spans(a, b));
+			}
+			for (k, sel) in self.sels.iter().enumerate() {
+				row.sel.extend(runs(row, &sel.range()));
 				// A caret at a wrapped row's break belongs to the next row.
 				// An inline view (a Markdown code block) shows none
 				// unless it has focus: the document's caret is elsewhere.

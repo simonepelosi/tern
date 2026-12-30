@@ -9173,6 +9173,7 @@ name = "stencil-text"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "flume",
  "fontconfig-parser",
  "fontdb",
  "harfrust",

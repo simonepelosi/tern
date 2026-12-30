@@ -383,23 +383,14 @@
 		position: absolute;
 		z-index: 40;
 		zoom: var(--tn-zoom, 1);
+		/* no toggles of its own to make room for */
+		width: min(340px, calc(100% - 28px));
 		transition: transform 0.5s spring(500ms, 0);
 		&[hidden] {
 			display: none;
 		}
 		&.below-head {
 			margin-top: 30px;
-		}
-	}
-
-	/* Keep the field's focus ring and button highlights concentric with the floating bar. */
-	html:not(.tn-phone) :scope {
-		&,
-		.find-search,
-		.find-toggle,
-		.find-button {
-			/* controls-lint: allow glyph toggles (Aa ab .*) concentric with the capsule floating find bar */
-			border-radius: 999px;
 		}
 	}
 }
@@ -1582,7 +1573,8 @@
 		background: var(--pop-fill);
 		backdrop-filter: var(--pop-filter);
 		animation-name: tnGlassIn;
-		> * {
+		/* Only a menu that animates in fades in its rows. On exit it fades as one card. */
+		&:not(.ctx, .mi-subpop, .closing) > * {
 			animation: tnFaceIn 0.16s var(--out) 0.04s backwards;
 		}
 		&,
@@ -1603,9 +1595,7 @@
 	   submenu the pointer or an arrow key opens; a button's menu keeps the kit's growth from its
 	   control */
 		&.ctx,
-		&.mi-subpop,
-		&.ctx > *,
-		&.mi-subpop > * {
+		&.mi-subpop {
 			animation: none;
 		}
 		/* a menu opened over its control (menus.rs `toggle_above`: the phone composer's +) grows up

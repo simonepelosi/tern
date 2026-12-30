@@ -211,6 +211,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `toggle_source` | Toggle Markdown source | ⌘E | Ctrl+E | |
 | `go_to_line` | Go to line… | ⌃G | Ctrl+G | |
 | `toggle_wrap` | Wrap lines | ⌥Z | Alt+Z | |
+| `toggle_git_changes` | Toggle Git changes in the editor | | | Between Full and Gutter only or Off, whichever was used last |
 | `next_change` | Next change | ⌥F5 | Alt+F5 | |
 | `previous_change` | Previous change | ⌥⇧F5 | Alt+Shift+F5 | |
 | `fold_all` | Fold all | | | Code views (the editor's ⇧⌥⌘[) |

@@ -6,6 +6,7 @@
 
 use std::{cmp::Reverse, collections::BTreeMap};
 
+use stencil_code::{WrapIndent, WrapMode, wrap};
 use stencil_diff::layout::{self, Kind, Layout, Region, Reveal, Row, Side, Vis};
 use stencil_git::model::{DiffDoc, DiffRow, Line, RowKind};
 
@@ -160,11 +161,10 @@ pub fn unfold(doc: &DiffDoc, layout: &Layout, regions: &[Region], reveal: &Revea
 const TAB: u32 = 4;
 
 /// Rows `text` wraps into at `cols` cells: the code view's word wrap
-/// ([`stencil_code::wrap::rows`]), so both views of a line break alike.
+/// ([`wrap::rows`]) with the default continuation indent.
 pub fn wrap_rows(text: &str, cols: usize) -> usize {
 	let cols = u32::try_from(cols.max(8)).unwrap_or(u32::MAX);
-	stencil_code::wrap::rows(text, cols, TAB, false, stencil_code::WrapMode::Whitespace, |_| {})
-		as usize
+	wrap::rows(text, cols, TAB, WrapIndent::Indent, WrapMode::Whitespace, |_| {}) as usize
 }
 
 /// The byte range of `text` its wrapped row `seg` shows at `cols` cells
@@ -175,7 +175,7 @@ pub fn segment(text: &str, cols: usize, seg: usize) -> (std::ops::Range<usize>, 
 	let mut start = None;
 	let mut end = text.len();
 	let mut i = 0;
-	stencil_code::wrap::rows(text, cols, TAB, false, stencil_code::WrapMode::Whitespace, |r| {
+	wrap::rows(text, cols, TAB, WrapIndent::Indent, WrapMode::Whitespace, |r| {
 		if i == seg {
 			start = Some((r.byte as usize, r.indent));
 		} else if i == seg + 1 {

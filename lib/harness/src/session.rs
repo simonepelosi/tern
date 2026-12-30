@@ -963,18 +963,16 @@ fn work_json(doc: &Document, trace: &stencil_ui::WorkTrace) -> Value {
 	})
 }
 
-/// Writes a rendered frame to `<out_dir>/<name>.png` plus its layout dump
-/// `<name>.layout.json`; returns the paths and sizes.
+/// Writes a rendered frame to `<out_dir>/<shot>.png` plus its layout dump
+/// `<shot>.layout.json`, named after `layout`'s shot; returns the paths and
+/// sizes.
 ///
 /// # Errors
 /// Creating the directory or writing a file failed.
 pub fn write_shot(
-	doc: &mut stencil_ui::Document,
+	layout: &dump::Layout<'_>,
 	image: &gfx::Image,
 	out_dir: &Path,
-	page: &'static str,
-	scenario: &str,
-	name: &str,
 ) -> Result<Value, String> {
 	let write_err = |path: &Path| {
 		let path = path.to_owned();
@@ -987,17 +985,16 @@ pub fn write_shot(
 		}
 	};
 	fs::create_dir_all(out_dir).map_err(write_err(out_dir))?;
+	let name = &layout.header.shot;
 	let png = out_dir.join(format!("{name}.png"));
 	stencil_image::write_png(&png, image.width, image.height, &image.pixels)
 		.map_err(write_err(&png))?;
-	let elements = dump::elements(doc);
-	let header = dump::Header::new(doc, page, scenario, name);
-	let layout = out_dir.join(format!("{name}.layout.json"));
-	fs::write(&layout, dump::layout_json(&header, &elements)).map_err(write_err(&layout))?;
+	let path = out_dir.join(format!("{name}.layout.json"));
+	fs::write(&path, layout.json()).map_err(write_err(&path))?;
 	Ok(json!({
 		"png": png,
-		"layout": layout,
-		"elements": elements.len(),
+		"layout": path,
+		"elements": layout.elements.len(),
 		"size": [image.width, image.height],
 	}))
 }

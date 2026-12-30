@@ -179,7 +179,7 @@ impl CodeView {
 			next,
 			width: self.text.map.width(),
 			tab: self.text.map.tab(),
-			hang: self.text.map.hang(),
+			indent: self.text.map.wrap_indent(),
 			mode: self.text.map.mode(),
 		};
 		self.work.measuring = Some(work::spawn(task, waker));

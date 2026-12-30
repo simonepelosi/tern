@@ -136,16 +136,7 @@ fn transcript(pane: &Pane, last: usize) -> Vec<Json> {
 }
 
 fn last_reply(pane: &Pane) -> Option<&Node> {
-	let doc = chat(pane)?.doc();
-	fn last<'a>(doc: &'a Document, node: &'a Node) -> Option<&'a Node> {
-		for child in node.children().iter().rev().filter_map(|id| doc.get(id)) {
-			if let Some(reply) = last(doc, child) {
-				return Some(reply);
-			}
-		}
-		(part::chat(node) == Some(Chat::Reply)).then_some(node)
-	}
-	last(doc, doc.get("main")?)
+	chat(pane)?.doc().chat_last_reply()
 }
 
 fn last_message(pane: &Pane) -> Option<String> {
@@ -713,6 +704,57 @@ mod tests {
 		assert_eq!(transcript(pane, 1).len(), 1);
 		assert!(transcript(pane, 0).is_empty());
 		assert!(!messages[0]["text"].as_str().expect("user").contains("Copy"));
+	}
+
+	#[test]
+	fn agent_list_reads_the_latest_reply_after_rewind_and_reorder() {
+		use stencil_term::{Config, Screen};
+
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let id = app
+			.session
+			.new_agent(PathBuf::from("/tmp"), "omp".into(), None);
+		let mut screen = Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+		let open = json!({"id": "s:1", "mode": "screen", "chat": true});
+		screen.feed(format!("\x1b_tsp;o;{open}\x1b\\").as_bytes());
+		attach(&mut app.session, id, screen);
+
+		let frame = |app: &mut Tern, seq, ops| {
+			let frame = json!({"sf": "s:1", "s": seq, "ops": ops});
+			feed(&mut app.session, id, format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		};
+		let work: Vec<_> = (0..4096)
+			.map(|i| json!({"id": format!("work-{i}"), "k": "text", "p": {"text": "old work"}}))
+			.collect();
+		frame(
+			&mut app,
+			1,
+			json!([
+				["add", "main", "s:1", null, {"id": "main", "k": "col", "c": [
+					{"id": "first", "k": "text", "p": {"role": "omp.assistant", "text": "First"}},
+					{"id": "group", "k": "col", "c": [
+						{"id": "second", "k": "text", "p": {"chatPart": "reply", "text": "Second"}}
+					]},
+					{"id": "rewound", "k": "col", "p": {"role": "omp.assistant.rewound"}, "c": work}
+				]}],
+				["add", "outside", "s:1", null,
+					{"id": "outside", "k": "text", "p": {"chatPart": "reply", "text": "Not a turn"}}]
+			]),
+		);
+		assert_eq!(rows(&app)[0]["last_message"], "Second");
+
+		frame(&mut app, 2, json!([["move", "first", "main", null]]));
+		assert_eq!(rows(&app)[0]["last_message"], "First");
+		frame(&mut app, 3, json!([["set", "first", {"role": "omp.assistant.rewound"}]]));
+		assert_eq!(rows(&app)[0]["last_message"], "Second");
+		frame(&mut app, 4, json!([["move", "group", "outside", null]]));
+		assert!(rows(&app)[0]["last_message"].is_null());
+		frame(&mut app, 5, json!([["move", "group", "main", null]]));
+		assert_eq!(rows(&app)[0]["last_message"], "Second");
+		frame(&mut app, 6, json!([["del", "group"]]));
+		assert!(rows(&app)[0]["last_message"].is_null());
+		frame(&mut app, 7, json!([["set", "first", {"role": "omp.assistant"}]]));
+		assert_eq!(rows(&app)[0]["last_message"], "First");
 	}
 
 	/// `props` with omp's roles said by the public props, every role gone.

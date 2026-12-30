@@ -1333,7 +1333,7 @@ fn go(app: &mut Tern, n: u64, beside: bool) {
 				Some(owner) => Where::Replace(owner),
 				None => Where::Default,
 			};
-			file::open_from(app, Open { file, line, col, how }, crate::plugins::Origin::Link);
+			file::open_linked(app, Open { file, line, col, how }, |_, _| {});
 		},
 		Target::Url(url) if beside => {
 			if let Some(owner) = owner {

@@ -13,7 +13,9 @@ use stencil_text::{FontSystem, GlyphMask};
 use super::lod::{self, Levels, Thin};
 use crate::{
 	geom::{self, Blend, Cap, DRect},
-	model::{AssetId, Color, Crop, Dash, Form, Geo, Kind, Look, Polygon, Shape, TextStyle, VAlign},
+	model::{
+		AssetId, Color, Crop, Dash, Form, Geo, Kind, Look, Polygon, Shape, Styled, TextStyle, VAlign,
+	},
 	text::{self, TextLayout},
 	theme::Theme,
 };
@@ -305,7 +307,7 @@ fn text_block(
 			if !label.text.trim().is_empty() =>
 		{
 			let area = geom::text_box(shape)?;
-			let layout = text::fit(fonts, &label.text, &label.style, look, area.w, area.h);
+			let layout = text::fit(fonts, label.styled(), look, area.w, area.h);
 			let rect = placed(&layout, area, label.style.valign);
 			let clip = overflows(&layout, area).then_some(area);
 			let color = match &shape.kind {
@@ -318,7 +320,7 @@ fn text_block(
 			let area = geom::text_box(shape)
 				.unwrap_or_else(|| DRect::from_origin_size(DVec2::ZERO, DSize::new(t.w, t.h)));
 			let width = (!t.autosize).then_some(area.w);
-			let layout = text::layout(fonts, &t.text, &t.style, look, width);
+			let layout = text::layout(fonts, t.styled(), look, width);
 			let rect = placed(&layout, area, t.style.valign);
 			let rect = if t.autosize {
 				DRect { w: layout.width.max(area.w), ..rect }
@@ -334,7 +336,7 @@ fn text_block(
 				bold: true,
 				..TextStyle::default()
 			};
-			let layout = text::layout(fonts, a.label.trim(), &style, look, None);
+			let layout = text::layout(fonts, Styled::plain(a.label.trim(), &style), look, None);
 			let center = geom::arrow_label_at(a);
 			let size = DVec2::new(layout.width, layout.height);
 			let rect = DRect::from_center_size(center, DSize::from(size));

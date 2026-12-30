@@ -278,6 +278,19 @@ pub trait Device<B: Backend>: Threaded + Debug + 'static {
 	#[cfg(native)]
 	fn retire_completed(&self) {}
 
+	/// The serial of the last submission, counting from 1 in the order they
+	/// were made (0: none yet, or the backend counts none because no write
+	/// waits for the GPU).
+	fn committed(&self) -> u64 {
+		0
+	}
+
+	/// The highest serial ([`Self::committed`]) up to which the GPU ran every
+	/// submission. Never blocks.
+	fn completed(&self) -> u64 {
+		0
+	}
+
 	/// Blocks until the GPU ran everything submitted; every stopwatch lap
 	/// that work stamped answers [`Lap::Done`] or [`Lap::Lost`] from then
 	/// on.

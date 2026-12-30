@@ -1497,14 +1497,6 @@
 	.tn-pane.file .mde :is(.ed-findhost, .ed-hunk, .ed-diag, .ed-peek-bar) {
 		zoom: 1;
 	}
-	/* a zoomed find bar is wider: the host spans the view so the bar never runs past its left edge (the field gives) */
-	.tn-pane.file .ed-findhost {
-		left: 0;
-	}
-	.tn-pane.file .ed-find {
-		min-width: min(340px, calc(100% - 28px));
-		max-width: calc(100% - 28px);
-	}
 
 	/* ---------- dividers */
 	.tn-div {
@@ -1801,13 +1793,6 @@
 	}
 	:scope .mde :is(.ed-findhost, .ed-hunk, .ed-diag, .ed-peek-bar) {
 		zoom: 1;
-	}
-	:scope .ed-findhost {
-		left: 0;
-	}
-	:scope .ed-find {
-		min-width: min(340px, calc(100% - 28px));
-		max-width: calc(100% - 28px);
 	}
 }
 

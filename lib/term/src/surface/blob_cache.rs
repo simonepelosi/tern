@@ -16,7 +16,7 @@ use std::{fs, path::Path, sync::Arc, time::SystemTime};
 
 use stencil_image::picture_type;
 #[cfg(native)]
-use stencil_thread::{Builder, Qos};
+use stencil_thread::{Qos, blocking};
 
 use super::{MAX_BLOB, sha256_hex};
 
@@ -36,25 +36,20 @@ pub(crate) fn save(dir: &Path, id: &str, bytes: Arc<[u8]>) {
 		return;
 	}
 	let path = dir.join(id);
-	if path.exists() {
-		return;
-	}
 	let dir = dir.to_owned();
-	#[cfg(native)]
-	{
-		let writer = Builder::new("stencil-term-blob", Qos::Background).spawn(move || {
-			if let Err(e) = write(&dir, &path, &bytes) {
-				tracing::warn!(path = %path.display(), error = %e, "cannot cache surface blob");
-			}
-		});
-		if let Err(e) = writer {
-			tracing::warn!(error = %e, "cannot start the surface blob writer");
+	let save = move || {
+		if !path.exists()
+			&& let Err(e) = write(&dir, &path, &bytes)
+		{
+			tracing::warn!(path = %path.display(), error = %e, "cannot cache surface blob");
 		}
+	};
+	#[cfg(native)]
+	if let Err(error) = blocking::run(Qos::Background, save) {
+		tracing::warn!(%error, "cannot queue the surface blob write");
 	}
 	#[cfg(wasm)]
-	if let Err(e) = write(&dir, &path, &bytes) {
-		tracing::warn!(path = %path.display(), error = %e, "cannot cache surface blob");
-	}
+	save();
 }
 
 /// Writes `bytes` to `path` through a temporary file in `dir`, so a reader
@@ -72,7 +67,7 @@ fn write(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Blob `id` from `dir` with the MIME type its bytes show
 /// ([`picture_type`]), when the file is there, at most [`MAX_BLOB`] bytes
 /// and still hashes to `id`. Reading marks it used for [`prune`].
-pub(crate) fn load(dir: &Path, id: &str) -> Option<(String, Vec<u8>)> {
+pub(crate) fn load(dir: &Path, id: &str) -> Option<(String, Arc<[u8]>)> {
 	let _span = tracing::debug_span!("blob_load").entered();
 	if !is_id(id) {
 		return None;
@@ -110,7 +105,7 @@ pub(crate) fn load(dir: &Path, id: &str) -> Option<(String, Vec<u8>)> {
 		picture_type(&bytes)
 			.map_or("", stencil_filetype::FileType::mime)
 			.to_owned(),
-		bytes,
+		bytes.into(),
 	))
 }
 

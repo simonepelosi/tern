@@ -1,0 +1,28 @@
+# The ask tool's form over the composer collapsed with the button that leads its footer: one line in the
+# composer's material, the open question, how many are answered and a chevron, the reply it asks about in
+# sight over it. Then opened again by a press on that line, its answers as they were. In every chat style.
+size 1315 912
+ready
+surface-play "goldens/fixtures/omp-ask.jsonl" until s:1#187
+wait 500
+click .sf-ask-fold
+wait 600
+shot omp-ask-collapsed
+click .sf-ask-peek
+wait 600
+shot omp-ask-expanded
+
+palette "Chat style: Spine"
+key Enter
+wait 300
+click .sf-ask-fold
+wait 600
+shot omp-ask-spine-collapsed
+
+palette "Chat style: Console"
+key Enter
+wait 600
+shot omp-ask-console-collapsed
+click .sf-ask-peek
+wait 600
+shot omp-ask-console-expanded

@@ -32,7 +32,9 @@
 //!   update` to Tern.
 //! - `versions/<version>` (`<version>.exe` on Windows): each build as
 //!   downloaded and checked, never changed after; the newest [`KEEP`] and any
-//!   still running stay ([`prune`]).
+//!   still running stay ([`prune`]). ovnfs, which reads no `manager.json`, is
+//!   `versions/<version>/ovnfs` on macOS and Linux, so its processes go by its
+//!   name ([`Command::own_folder`]).
 //! - `bin/omp`: a link to `../versions/<version>`, a new one renamed over the
 //!   old; on Windows `bin\omp.exe`, a copy, the old one renamed aside first (a
 //!   running executable can't be replaced) and deleted once nothing runs it.
@@ -172,6 +174,12 @@ pub struct Command {
 	installer:    bool,
 	/// A window offers it once per machine ([`claim_offer`]).
 	offered:      bool,
+	/// Each version is a folder holding the executable under its own name
+	/// ([`Tool::exe`]) rather than an executable named by the version: macOS
+	/// names a process after its executable's real path. Not for a tool that
+	/// looks for `manager.json` two folders up ([`Tool::manager_json`]), nor
+	/// on Windows, which runs the copy in `bin`.
+	own_folder:   bool,
 }
 
 /// A [`Kind::Engine`]'s particulars.
@@ -220,6 +228,7 @@ pub static OMP: Tool = Tool {
 		version_in:   crate::omp::version_in,
 		installer:    true,
 		offered:      true,
+		own_folder:   false,
 	}),
 };
 
@@ -238,6 +247,7 @@ pub static OVNFS: Tool = Tool {
 		version_in:   ovnfs_version_in,
 		installer:    false,
 		offered:      false,
+		own_folder:   cfg!(unix),
 	}),
 };
 
@@ -382,7 +392,8 @@ impl Root {
 		self.dir.join("versions")
 	}
 
-	/// `version` in `versions`: a command's executable, an engine's folder.
+	/// `version` in `versions`: a command's executable or the folder it is in
+	/// ([`Command::own_folder`]), an engine's folder.
 	fn entry(&self, version: &str) -> PathBuf {
 		let name = if cfg!(windows) && matches!(self.tool.kind, Kind::Command(_)) {
 			format!("{version}.exe")
@@ -392,12 +403,25 @@ impl Root {
 		self.versions().join(name)
 	}
 
+	/// What the current link leads to for `version`: a command's executable,
+	/// an engine's folder. A version Tern 1.0.7 or older installed as a bare
+	/// file is run as it is: a daemon may be running from it.
+	fn target(&self, version: &str) -> PathBuf {
+		let entry = self.entry(version);
+		match &self.tool.kind {
+			Kind::Command(command) if command.own_folder && !entry.is_file() => {
+				entry.join(self.tool.exe)
+			},
+			_ => entry,
+		}
+	}
+
 	/// Whether `version` is complete in `versions`: a command's executable
 	/// is there, an engine's folder holds its host (a folder appears by one
 	/// rename, complete).
 	fn has(&self, version: &str) -> bool {
 		match self.tool.kind {
-			Kind::Command(_) => self.entry(version).is_file(),
+			Kind::Command(_) => self.target(version).is_file(),
 			Kind::Engine(_) => self.entry(version).join(self.tool.exe).is_file(),
 		}
 	}
@@ -1282,7 +1306,7 @@ fn fetch_file(
 ) -> Result<Option<Via>, String> {
 	let fail = |what: &Path, e: io::Error| format!("{}: {e}", what.display());
 	let versions = root.versions();
-	let file = root.entry(&offer.version);
+	let file = root.target(&offer.version);
 	let there = fs::metadata(&file).is_ok_and(|meta| meta.len() == offer.size)
 		&& sha256_file(&file).is_ok_and(|sha| sha == offer.sha256);
 	let mut via = None;
@@ -1325,6 +1349,7 @@ fn fetch_file(
 		#[cfg(not(unix))]
 		let ready: io::Result<()> = Ok(());
 		ready
+			.and_then(|()| file.parent().map_or(Ok(()), fs::create_dir_all))
 			.and_then(|()| fs::rename(&staged, &file))
 			.map_err(|e| {
 				let _ = fs::remove_file(&staged);
@@ -1393,7 +1418,7 @@ fn pin(
 			.map_err(lock_error)?;
 	}
 	tracing::info!(tool, version, managed = current.is_none(), "pinned version installed");
-	Ok(root.entry(&offer.version))
+	Ok(root.target(&offer.version))
 }
 
 /// Makes `offer`'s executable at `staged` from `old` (an executable, only
@@ -1446,8 +1471,8 @@ fn switch(root: &Root, version: &str, running: &dyn Fn(&Path) -> bool) -> io::Re
 	}
 }
 
-/// Points `bin/omp` at `versions/<version>`: a new relative link renamed
-/// over the old one, so it never misses.
+/// Points `bin/omp` at `version`'s executable ([`Root::target`]): a new
+/// relative link renamed over the old one, so it never misses.
 ///
 /// # Errors
 /// The link can't be made or renamed into place.
@@ -1457,11 +1482,9 @@ fn switch_command(root: &Root, version: &str) -> io::Result<()> {
 	fs::create_dir_all(&bin)?;
 	let staged = bin.join(format!(".{}.link-{}", root.tool.exe, std::process::id()));
 	let _ = fs::remove_file(&staged);
-	stencil_os::fs::symlink(
-		Path::new("..").join("versions").join(version),
-		&staged,
-		stencil_os::fs::LinkTo::File,
-	)?;
+	let target = root.target(version);
+	let within = target.strip_prefix(root.dir()).map_err(io::Error::other)?;
+	stencil_os::fs::symlink(Path::new("..").join(within), &staged, stencil_os::fs::LinkTo::File)?;
 	fs::rename(&staged, root.current()).inspect_err(|_| {
 		let _ = fs::remove_file(&staged);
 	})
@@ -1482,7 +1505,7 @@ fn switch_command(root: &Root, version: &str) -> io::Result<()> {
 	let exe_name = root.tool.exe;
 	let staged = bin.join(format!(".{exe_name}.new-{}", std::process::id()));
 	let _ = fs::remove_file(&staged);
-	fs::copy(root.entry(version), &staged)?;
+	fs::copy(root.target(version), &staged)?;
 	let stamp = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.map_or_default(|d| d.as_nanos());
@@ -1569,20 +1592,18 @@ fn remove_entry(path: &Path) -> io::Result<()> {
 	}
 }
 
-/// Removes `version` at `path` from `versions`: a command's file, or an
-/// engine's folder renamed aside first, so it goes whole or not at all (on
-/// Windows the rename fails while a process runs from it).
+/// Removes `version` at `path` from `versions`: a file, or a folder renamed
+/// aside first, so it goes whole or not at all (on Windows the rename fails
+/// while a process runs from it).
 fn remove_version(root: &Root, version: &str, path: &Path) -> io::Result<()> {
-	match root.tool.kind {
-		Kind::Command(_) => fs::remove_file(path),
-		Kind::Engine(_) => {
-			let gone = root
-				.versions()
-				.join(format!(".{version}.gone-{}", std::process::id()));
-			fs::rename(path, &gone)?;
-			fs::remove_dir_all(&gone)
-		},
+	if !fs::symlink_metadata(path)?.is_dir() {
+		return fs::remove_file(path);
 	}
+	let gone = root
+		.versions()
+		.join(format!(".{version}.gone-{}", std::process::id()));
+	fs::rename(path, &gone)?;
+	fs::remove_dir_all(&gone)
 }
 
 /// Whether a process runs from a path: the file, or a file in the folder
@@ -2162,7 +2183,7 @@ fn check(
 	}
 	let start = match (&installed, &donor) {
 		(Some(current), _) => {
-			Some(Base { file: root.entry(&current.version), sha256: &current.sha256, theirs: None })
+			Some(Base { file: root.target(&current.version), sha256: &current.sha256, theirs: None })
 		},
 		(None, Some(donor)) => Some(Base {
 			file:   donor.file.clone(),

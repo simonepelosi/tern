@@ -3981,7 +3981,7 @@ fn off_lock_prepared_frame_matches_synchronous_surface_message() {
 					{"id": "med1", "k": "media", "p": {"path": "foo.png", "rev": "HEAD"}},
 					{"id": "t1", "k": "card", "p": {"role": "omp.tool.read", "age": 500}}
 				]}],
-				["add", "child_later", "main", "ed1", {"id": "child_later", "k": "text", "p": {"text": "mid"}}],
+				["add", "child_later", "main", "ed1", {"id": "child_later", "k": "text", "p": {"chatPart": "reply", "text": "mid"}}],
 				// Error precedence: live duplicate ("img1") beats later unknown kind.
 				["add", "bad1", "main", null, {"id": "bad1", "k": "col", "c": [
 					{"id": "img1", "k": "text"},
@@ -4027,6 +4027,8 @@ fn off_lock_prepared_frame_matches_synchronous_surface_message() {
 	assert_eq!(sync_doc.root().subtree_omp_tools(), prep_doc.root().subtree_omp_tools());
 	assert_eq!(sync_doc.root().subtree_images(), prep_doc.root().subtree_images());
 	assert_eq!(sync_doc.root().subtree_content(), prep_doc.root().subtree_content());
+	assert_eq!(sync_doc.chat_last_reply().map(Node::id), Some("child_later"));
+	assert_eq!(prep_doc.chat_last_reply().map(Node::id), Some("child_later"));
 	assert_eq!(sync_s.take_missing_blobs(), prep_s.take_missing_blobs());
 	assert_eq!(sync_s.take_replies(), prep_s.take_replies());
 	let media_events = |s: &mut Screen| {

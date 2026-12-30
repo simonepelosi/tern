@@ -557,6 +557,15 @@ impl FileBlock {
 		!self.dirty && !self.is_note()
 	}
 
+	/// The file Back (`forward`: Forward) in its history shows.
+	pub fn neighbor(&self, forward: bool) -> Option<&FileRef> {
+		if forward {
+			self.forward.last()
+		} else {
+			self.back.last()
+		}
+	}
+
 	/// What its file is to the eye: a note, or the file's type from its
 	/// settled kind and its name (tabs, rows and headers show its icon).
 	pub fn glyph(&self) -> FileGlyph {

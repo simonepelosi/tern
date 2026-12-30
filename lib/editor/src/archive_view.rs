@@ -16,7 +16,7 @@ use stencil_hash::HashSet;
 use stencil_i18n::tr;
 use stencil_icons::{Entry as IconEntry, Icon};
 use stencil_thread::Wake;
-use stencil_ui::{Document, EventKind, Key, NodeId, ui};
+use stencil_ui::{Document, Event, EventKind, Key, Modifiers, NodeId, ScrollBlock, ui};
 
 use crate::{EditorAction, host::with_state, human_size};
 
@@ -555,6 +555,9 @@ pub struct ArchiveView {
 	expanded:     HashSet<String>,
 	/// Active filter substring.
 	filter:       String,
+	/// Last focused or opened row; keyed reconciliation keeps it across
+	/// repaints.
+	cursor:       Option<NodeId>,
 	/// Open/list worker in flight.
 	reading:      Option<work::Handle<Result<ArchiveTree, ArchiveFailure>>>,
 	/// Entry extraction worker in flight (`(entry_path, handle)`).
@@ -586,7 +589,7 @@ impl ArchiveView {
 			NodeId::default(),
 		);
 		let root = ui!(retain ui, parent =>
-			<div class="ed-arch" tabindex="0" role="region" aria-label={tr!("data_archive.region")}>
+			<div class="ed-arch" tabindex="-1" role="region" aria-label={tr!("data_archive.region")}>
 				<div ref={&mut head} class="ed-arch-head ed-off">
 					<span ref={&mut fmt_el} class="ed-arch-fmt"/>
 					<div ref={&mut stats_el} class="ed-arch-stats"/>
@@ -610,6 +613,16 @@ impl ArchiveView {
 			let query = ui.input_value(filter_in).to_owned();
 			with_state::<ArchiveView, _>(ui, root, |ui, archive| archive.set_filter(ui, query));
 		});
+		ui.on(root, EventKind::KeyDown, move |ui, ev| {
+			with_state::<ArchiveView, _>(ui, root, |ui, archive| archive.navigate(ui, ev));
+		});
+		ui.on(tree_el, EventKind::FocusIn, move |ui, ev| {
+			with_state::<ArchiveView, _>(ui, root, |ui, archive| {
+				if archive.is_row(ui, ev.target) {
+					archive.remember_row(ui, ev.target);
+				}
+			});
+		});
 		let view = Self {
 			root,
 			head,
@@ -629,6 +642,7 @@ impl ArchiveView {
 			tree: None,
 			expanded: HashSet::default(),
 			filter: String::new(),
+			cursor: None,
 			reading: None,
 			extracting: None,
 			banner_error: None,
@@ -641,6 +655,71 @@ impl ArchiveView {
 	#[must_use]
 	pub const fn root(&self) -> NodeId {
 		self.root
+	}
+
+	/// Returns keyboard focus to the last row, or to the archive itself.
+	pub fn focus(&self, ui: &mut Document) {
+		let row = self.cursor.filter(|&row| self.is_row(ui, row));
+		ui.focus(row.unwrap_or(self.root));
+		if let Some(row) = row {
+			ui.scroll_into_view_within(row, self.tree_el, ScrollBlock::Nearest);
+		}
+	}
+
+	fn is_row(&self, ui: &Document, row: NodeId) -> bool {
+		ui.contains(row) && ui.parent(row) == Some(self.tree_el) && ui.has_class(row, "ed-arch-row")
+	}
+
+	fn tab_stop(&self, ui: &Document) -> Option<NodeId> {
+		self.cursor.filter(|&row| self.is_row(ui, row)).or_else(|| {
+			ui.children(self.tree_el)
+				.first()
+				.copied()
+				.filter(|&row| self.is_row(ui, row))
+		})
+	}
+
+	fn remember_row(&mut self, ui: &mut Document, row: NodeId) {
+		if self.cursor == Some(row) {
+			return;
+		}
+		if let Some(old) = self.tab_stop(ui) {
+			ui.set_attr(old, "tabindex", "-1");
+		}
+		self.cursor = Some(row);
+		ui.set_attr(row, "tabindex", "0");
+	}
+
+	fn navigate(&mut self, ui: &mut Document, ev: &mut Event) {
+		if ev.mods != Modifiers::default() {
+			return;
+		}
+		let on_root = ev.target == self.root;
+		if !on_root && !self.is_row(ui, ev.target) {
+			return;
+		}
+		let rows = ui.children(self.tree_el);
+		let at = || rows.iter().position(|&row| row == ev.target);
+		let next = match ev.key {
+			Some(Key::Home) => rows.first(),
+			Some(Key::End) => rows.last(),
+			Some(Key::Down) if on_root => rows.first(),
+			Some(Key::Up) if on_root => rows.last(),
+			Some(Key::Down) => at().and_then(|i| rows.get(i + 1)),
+			Some(Key::Up) => at()
+				.and_then(|i| i.checked_sub(1))
+				.and_then(|i| rows.get(i)),
+			_ => return,
+		};
+		ev.prevent();
+		ev.stop();
+		if let Some(&next) = next
+			&& self.is_row(ui, next)
+		{
+			self.remember_row(ui, next);
+			ui.focus(next);
+			ui.scroll_into_view_within(next, self.tree_el, ScrollBlock::Nearest);
+		}
 	}
 
 	/// Whether no listing or extraction worker is currently running.
@@ -876,6 +955,7 @@ impl ArchiveView {
 		self.banner_error = None;
 		self.expanded.clear();
 		self.filter.clear();
+		self.cursor = None;
 		ui.set_input_value(self.filter_in, "");
 		self.render_all(ui);
 		ui.remove_class(self.root, "loading");
@@ -1036,11 +1116,12 @@ impl ArchiveView {
 				for (row, node, is_dir, icon, path, display_name) in entries, key = (node.path.clone(), is_dir) {
 					<button class="ed-arch-row" class:dir={is_dir} class:file={!is_dir}
 						class:encrypted={node.encrypted} class:busy={busy_path == Some(node.path.as_str())}
-						type="button" role="treeitem"
+						type="button" role="treeitem" tabindex="-1"
 						aria-expanded={is_dir.then_some(if row.expanded { "true" } else { "false" })}
 						style:padding-left={BASE_PAD_PX + row.depth * INDENT_PX}
-						on:click={move |ui, _| {
+						on:click={move |ui, ev| {
 							with_state::<ArchiveView, _>(ui, root, |ui, archive| {
+								archive.remember_row(ui, ev.current);
 								if is_dir {
 									archive.toggle_dir(ui, &path);
 								} else {
@@ -1078,6 +1159,9 @@ impl ArchiveView {
 				}
 			</div>
 		);
+		if let Some(row) = self.tab_stop(ui) {
+			ui.set_attr(row, "tabindex", "0");
+		}
 	}
 
 	/// Shows why the archive could not be opened.
@@ -1250,7 +1334,10 @@ mod tests {
 
 	use stencil_archive::{Method, zip::Builder};
 	use stencil_code::{Kind, Mode};
-	use stencil_ui::css::{Keyword as K, Property as P};
+	use stencil_ui::{
+		InputEvent,
+		css::{Keyword as K, Property as P},
+	};
 
 	use super::*;
 	use crate::{EditorAction, FileHandle, FileView, Status};
@@ -1274,6 +1361,7 @@ mod tests {
 
 	fn mount_archive(name: &str, bytes: Vec<u8>) -> TestApp {
 		let mut doc = Document::new();
+		stencil_kit::add_sheets(&mut doc, crate::SHEETS);
 		doc.set_viewport(800.0, 600.0, 1.0);
 		let body = doc.body();
 		doc.style(body)
@@ -1401,8 +1489,17 @@ mod tests {
 		assert_eq!(format_entry_method(0, Some(0), Some("Stored")), "Stored");
 	}
 
+	fn press(doc: &mut Document, key: Key) {
+		doc.handle_input(InputEvent::KeyDown {
+			key,
+			mods: Modifiers::default(),
+			repeat: false,
+			physical: Default::default(),
+		});
+	}
+
 	#[test]
-	fn opening_entry_extracts_bytes_and_calls_open_attachment() {
+	fn keyboard_opens_the_focused_entry_and_remembers_it() {
 		let mut app = mount_archive("bundle.zip", sample_zip());
 		let archive_handle = {
 			let file = app.file.view(&app.doc).expect("file");
@@ -1412,16 +1509,63 @@ mod tests {
 			assert!(summary.contains("5 files"));
 			file.archive().expect("archive handle")
 		};
-		archive_handle.with(&mut app.doc, |ui, archive| {
-			archive.open_entry(ui, "src/nested/util.rs", "util.rs");
-		});
+		archive_handle.with(&mut app.doc, |ui, archive| archive.focus(ui));
+		for key in [Key::Home, Key::Down, Key::Enter, Key::Down, Key::Enter, Key::Down] {
+			press(&mut app.doc, key);
+		}
+		let selected = app.doc.focused().unwrap();
+		press(&mut app.doc, Key::Enter);
 		settle(&mut app);
 
+		app.doc.blur();
+		archive_handle.with(&mut app.doc, |ui, archive| archive.focus(ui));
+		assert_eq!(app.doc.focused(), Some(selected));
 		let attachments = app.attachments.borrow();
 		assert_eq!(attachments.len(), 1);
 		let (name, payload) = &attachments[0];
 		assert_eq!(name, "util.rs");
 		assert_eq!(payload.as_ref(), b"pub fn answer() -> u32 { 42 }\n");
+	}
+
+	#[test]
+	fn archive_navigation_reveals_rows_and_leaves_the_filter_in_control() {
+		let mut zip = Builder::new();
+		for i in 0..48 {
+			zip = zip.stored(&format!("file-{i:02}.txt"), b"content");
+		}
+		let mut app = mount_archive("many.zip", zip.finish(b""));
+		let ui = &mut app.doc;
+		let root = ui.query_all_in(ui.body(), ".ed-arch").unwrap()[0];
+		let tree = ui.query_all_in(root, ".ed-arch-tree").unwrap()[0];
+		let filter = ui.query_all_in(root, ".ed-arch-filter").unwrap()[0];
+		let first = ui.children(tree)[0];
+		let last = *ui.children(tree).last().unwrap();
+		ui.focus(root);
+		press(ui, Key::Down);
+		press(ui, Key::Up);
+		assert_eq!(ui.focused(), Some(first), "Up does not wrap at the start");
+		assert!(ui.rect(last).raw().bottom() > ui.rect(tree).raw().bottom());
+		press(ui, Key::End);
+		press(ui, Key::Down);
+		assert_eq!(ui.focused(), Some(last), "Down does not wrap at the end");
+		assert!(ui.rect(last).raw().bottom() <= ui.rect(tree).raw().bottom());
+
+		ui.focus(filter);
+		ui.handle_input(InputEvent::Text("file-21".into()));
+		press(ui, Key::Down);
+		assert_eq!(ui.focused(), Some(filter));
+		press(ui, Key::Tab);
+		let row = ui.focused().unwrap();
+		assert_eq!(ui.children(tree), &[row]);
+		assert!(ui.text_content(row).contains("file-21.txt"));
+
+		ui.focus(filter);
+		ui.select_input(filter);
+		ui.handle_input(InputEvent::Text("no match".into()));
+		ui.focus(root);
+		press(ui, Key::Down);
+		assert_eq!(ui.focused(), Some(root));
+		assert!(app.attachments.borrow().is_empty());
 	}
 
 	#[test]

@@ -540,6 +540,7 @@ const COMMANDS: &[Cmd] = &[
 		args: &[Arg::Agent],
 		..cmd("acp", "an agent's chat in this pane")
 	},
+	cmd("mcp", "the MCP server agents draft feedback to Tern with"),
 	Cmd {
 		flags: &[
 			valued("--model", "with this model", Arg::Text),

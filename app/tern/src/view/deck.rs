@@ -41,7 +41,7 @@
 //! icon eases in; newly mounted icons show theirs at rest.
 
 use stencil_i18n::tr;
-use stencil_term::status::{Records, State};
+use stencil_term::status::State;
 use stencil_ui::{
 	AttrValue, Document, ExitTransition, NodeId, PatchChild, Sheet, Tag,
 	css::{Keyword, Length, Property},
@@ -120,12 +120,13 @@ impl Mark {
 	}
 
 	fn reported(p: &Pane) -> Option<Self> {
-		match p.state() {
+		p.with_screen_summary(|s| match s.status.map(|(state, _)| state) {
 			Some(State::Blocked) => Some(Self::Waiting),
-			Some(State::Error) if p.statuses().is_some_and(Records::reported) => Some(Self::Failed),
-			Some(State::Done) if p.statuses().is_some_and(Records::reported) => Some(Self::Done),
-			_ => p.busy().then_some(Self::Working),
-		}
+			Some(State::Error) if s.status_reported => Some(Self::Failed),
+			Some(State::Done) if s.status_reported => Some(Self::Done),
+			_ => None,
+		})
+		.or_else(|| p.busy().then_some(Self::Working))
 	}
 
 	fn alert(p: &Pane) -> Option<Self> {
@@ -674,6 +675,51 @@ mod tests {
 
 	use super::*;
 	use crate::{session::tests::Played, settings::Settings};
+
+	#[test]
+	fn deck_reads_remote_status_without_stalling_the_parser() {
+		use std::time::Duration;
+
+		use bytes::Bytes;
+		use stencil_term::{Inbox, Screen, Terminal};
+		use stencil_thread::Wake;
+
+		let (sent, received) = flume::bounded(1);
+		let inbox = Inbox::with_on_consumed(move |bytes, _| {
+			if bytes != 0 {
+				let _ = sent.try_send(bytes);
+			}
+		});
+		let mut s = Session::new(Settings::default(), PathBuf::from("/tmp"), true);
+		let id = s.focus_id().unwrap();
+		let mut screen = Screen::new(80, 24);
+		screen.feed(b"\x1b]7501;state=working:app=omp\x07\x1b]7501;id=child:state=error\x07");
+		let mut term = Terminal::remote(screen, Played, &inbox);
+		term.parse_in_background(Wake::Noop);
+		s.pane_mut(id).unwrap().term = Some(term);
+
+		let tab = s.tab().unwrap();
+		let deck = Deck::of(&s, tab);
+		assert_eq!(deck.cards[0].program, Program::Omp);
+		assert_eq!(deck.mark(), Some(Mark::Failed));
+
+		// The parser must be able to publish new status before the window
+		// releases its screens. A tab redraw doesn't need to borrow one.
+		for (output, program, mark) in [
+			(&b"\x1b]7501;state=working:app=codex\x07"[..], Program::Codex, Some(Mark::Failed)),
+			(&b"\x1b]133;A\x07\x1b]9;4;2\x07"[..], Program::Shell, None),
+		] {
+			inbox.push_output(Bytes::from_static(output), 1);
+			assert_eq!(
+				received.recv_timeout(Duration::from_secs(2)),
+				Ok(1),
+				"building the deck prevented the background parser from consuming output",
+			);
+			let deck = Deck::of(&s, tab);
+			assert_eq!(deck.cards[0].program, program);
+			assert_eq!(deck.mark(), mark);
+		}
+	}
 
 	/// A finish or a failure its program reports marks the focused pane,
 	/// which no alert does, while the program says so; one left from before

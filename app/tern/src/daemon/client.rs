@@ -3198,15 +3198,52 @@ impl Client {
 		localhost: RemoteLocalhost,
 	) -> Option<stencil_webview::WebAddresses> {
 		let forward = localhost == RemoteLocalhost::Host && self.forwards();
+		self
+			.shared
+			.transport
+			.page_addresses(forward, &|| self.page_wake())
+	}
+
+	/// Readies `url`, a page of the remote host's `localhost`
+	/// ([`forwardable`](crate::daemon::remote::forwardable)), for this
+	/// machine's default browser: its port is forwarded to this machine's
+	/// loopback the first time, for as long as the link lives.
+	///
+	/// # Errors
+	/// The daemon is on this machine, `url` is no such page, or the link is
+	/// not running or no loopback port is to be had.
+	#[cfg(desktop)]
+	pub fn forward_page(&self, url: &str) -> io::Result<crate::daemon::remote::LocalPage> {
+		self
+			.shared
+			.transport
+			.forward_page(url, &|| self.page_wake())
+	}
+
+	/// The ports of the remote host's `localhost` forwarded for the default
+	/// browser ([`Client::forward_page`]), in the order they started.
+	#[cfg(desktop)]
+	pub fn forwarded_ports(&self) -> Vec<crate::daemon::remote::ForwardedPort> {
+		self.shared.transport.forwarded_ports()
+	}
+
+	/// Stops forwarding `port`, one of [`Client::forwarded_ports`]: it and
+	/// the connections open through it close.
+	#[cfg(desktop)]
+	pub fn stop_forward(&self, port: &crate::daemon::remote::ForwardedPort) {
+		self.shared.transport.stop_forward(port);
+	}
+
+	/// What wakes the window when one of the remote host's pages asks for a
+	/// file.
+	#[cfg(native)]
+	fn page_wake(&self) -> stencil_thread::Wake {
 		let shared = Arc::downgrade(&self.shared);
-		self.shared.transport.page_addresses(forward, &move || {
-			let shared = shared.clone();
-			stencil_thread::Wake::new(move || {
-				if let Some(shared) = shared.upgrade() {
-					shared.notify(Capability::Files);
-					shared.wake();
-				}
-			})
+		stencil_thread::Wake::new(move || {
+			if let Some(shared) = shared.upgrade() {
+				shared.notify(Capability::Files);
+				shared.wake();
+			}
 		})
 	}
 

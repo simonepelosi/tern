@@ -79,7 +79,8 @@ ignored.
 | `window` | string | one of `host`, `window`, `ui`, `syntaxes` | absent | Relative path inside the package, ending `.luau` or `.lua` |
 | `ui` | table of tables (`[ui.<name>]`) | one of `host`, `window`, `ui`, `syntaxes` | `{}` | Named restricted UI entries; see [`[ui.<name>]`](#uiname) |
 | `capabilities` | array of strings | no | `[]` | What the window entry asks for (`cx.cap`, `tern.tools`): capability names (including window-only `tools` / `tools.write`), read-only `lsp` for [language server queries](api-window.md#lsp-cx), and `terminal.embed`/`web.embed`; granted only once the user approves them |
-| `styles` | array of strings | no | `[]` | Each a relative path inside the package; 256 KiB in total |
+| `styles` | array of strings | no | `[]` | Global CSS files, relative to the package; shares the 256 KiB budget with other manifest styles |
+| `widget_styles` | array of strings | no | `[]` | CSS files, relative to the package, scoped to widgets rendered by this package copy; see [Widget styles](../guides/chrome.md#widget-styles) |
 | `syntaxes` | array of strings | one of `host`, `window`, `ui`, `syntaxes` | `[]` | Each a relative path inside the package: a `.sublime-syntax` file or a folder of them |
 | `locales` | string | no | `"locales"` if that directory exists | Relative catalog directory inside the package |
 | `default_locale` | string | no | `"en"` | Valid language tag; fallback for plugin messages |
@@ -312,6 +313,15 @@ whether or not it has one. See [Chrome and Styling](../guides/chrome.md).
 
 CSS parse errors are not manifest errors: the sheet installs and the window
 logs `plugin style sheet has errors`.
+
+### `widget_styles`
+
+CSS files relative to the package. The files must resolve to regular files
+inside it. Their rules apply to the widget element and its contents, only
+when the copy of the package that shipped them renders the widget.
+`@font-face`, `@keyframes` and `@layer` are not allowed. Malformed sheets
+fail package validation. See [Widget styles](../guides/chrome.md#widget-styles)
+for selectors and migration from global CSS.
 
 ### `syntaxes`
 

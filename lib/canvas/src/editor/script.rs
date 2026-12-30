@@ -29,8 +29,8 @@ use crate::{
 	geom::{self, DRect},
 	ink,
 	model::{
-		Align, Arrow, Asset, Bind, Change, Curve, Form, Geo, Heads, Id, Image, InkPoint, Kind, Label,
-		Line, Meta, Op, Pen, Polygon, Shape, Stroke, Terminal, Text, TextStyle, VAlign,
+		Align, Arrow, Asset, Bind, BoldSpans, Change, Curve, Form, Geo, Heads, Id, Image, InkPoint,
+		Kind, Label, Line, Meta, Op, Pen, Polygon, Shape, Stroke, Terminal, Text, TextStyle, VAlign,
 	},
 };
 
@@ -180,7 +180,7 @@ impl Batch<'_> {
 		let core = &mut editor.core;
 		let s = core.style;
 		let stroke = Stroke { color: s.color, width: s.width, dash: s.dash };
-		let label = |text: String| Label { text, style: s.text };
+		let label = |text: String| Label::new(text, s.text);
 		let mut asset = None;
 		let (kind, origin) = match make {
 			Make::Geo { form, rect, label: text } => {
@@ -195,7 +195,7 @@ impl Batch<'_> {
 						h,
 						stroke: Stroke { color: s.note, ..stroke },
 						fill: None,
-						label: Label { text, style },
+						label: Label::new(text, style),
 						fill_style: Default::default(),
 						grown: DVec2::ZERO,
 					}
@@ -219,7 +219,15 @@ impl Batch<'_> {
 				}
 				let style = TextStyle { align: Align::Start, valign: VAlign::Top, ..s.text };
 				let w = width.unwrap_or(MIN_EXTENT).max(MIN_EXTENT);
-				(Kind::Text(Text { text, w, h: MIN_EXTENT, style, autosize: width.is_none() }), at)
+				let text = Text {
+					text,
+					w,
+					h: MIN_EXTENT,
+					style,
+					bold: BoldSpans::NONE,
+					autosize: width.is_none(),
+				};
+				(Kind::Text(text), at)
 			},
 			Make::Arrow { from, to, label } => {
 				let (tail, start) = end(core, from)?;
@@ -442,7 +450,7 @@ impl Batch<'_> {
 		if matches!(shape.kind, Kind::Text(_)) && text.trim().is_empty() {
 			return Err(ScriptError::Malformed(stencil_i18n::tr!("error.empty_text")));
 		}
-		let next = edit::retexted(shape, text, core.doc.meta().look, *measure)
+		let next = edit::retexted(shape, text.into(), core.doc.meta().look, *measure)
 			.ok_or(ScriptError::NoText(id))?;
 		if next != *shape {
 			core.commit(Change::from(Op::Put(next)));

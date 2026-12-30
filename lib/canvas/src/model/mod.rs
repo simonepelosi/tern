@@ -30,6 +30,7 @@
 
 mod change;
 mod id;
+mod rich;
 pub mod sanitize;
 mod shape;
 pub mod stx;
@@ -38,6 +39,7 @@ mod zindex;
 
 pub use change::{Change, CodecError, FORMAT, Op, Records, Snapshot};
 pub use id::{AssetId, Id, Ids};
+pub use rich::{Bold, BoldSpans, Styled};
 pub use shape::{
 	Arrow, Asset, Bind, Crop, Curve, Easing, Form, Geo, Image, Ink, InkPoint, Kind, Label, Line,
 	Meta, Pen, Polygon, Pressure, Shape, Terminal, Text,

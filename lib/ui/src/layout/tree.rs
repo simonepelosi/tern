@@ -1428,6 +1428,7 @@ impl<'a> Tree<'a> {
 		let node = &self.doc.nodes[n];
 		let field = node.input.field();
 		let mut masked = None;
+		let mut bold = Vec::new();
 		let (content, style) = if field.value.is_empty() && field.preedit.is_none() {
 			let placeholder = node
 				.attr(Atom::new("placeholder"))
@@ -1442,14 +1443,21 @@ impl<'a> Tree<'a> {
 			(placeholder, style)
 		} else {
 			let mut content = field.value.clone();
+			bold.extend_from_slice(field.bold());
 			if let Some(preedit) = &field.preedit {
 				let at = content.floor_char_boundary(field.caret);
 				content.insert_str(at, &preedit.text);
+				for end in bold.iter_mut().flat_map(|r| [&mut r.start, &mut r.end]) {
+					if *end >= at {
+						*end += preedit.text.len();
+					}
+				}
 			}
 			if self.doc.is_secret(n) {
 				let (mask, offsets) = crate::a11y::text::mask(&content);
 				content = mask;
 				masked = Some(offsets);
+				bold.clear();
 			}
 			// A trailing line break opens an empty last line for the caret; a
 			// space gives it a caret stop (offsets past the value are clamped).
@@ -1473,8 +1481,7 @@ impl<'a> Tree<'a> {
 		let direction = style::direction(self.doc, n);
 		style::set_direction(&mut para, &node.style.computed, direction, &content);
 		para.span_style.raise = style::text_baseline_shift(&node.style.computed, &mut self.doc.fonts);
-		let items =
-			[text::InlineItem::Text { text: content, style: style::text_style(&style), span: 0 }];
+		let (items, starts) = text::bold_items(content, style::text_style(&style), &bold);
 		let shaped = text::shape(&mut self.doc.fonts, &items, &para);
 		let mut paragraph = text::layout_shaped(&mut self.doc.fonts, &shaped, &items, wrap, &para);
 		let natural = paragraph.width;
@@ -1486,6 +1493,7 @@ impl<'a> Tree<'a> {
 			para.ellipsis = true;
 			paragraph = text::layout_shaped(&mut self.doc.fonts, &shaped, &items, Some(limit), &para);
 		}
+		paragraph.join_spans(&starts);
 		if let Some(offsets) = masked {
 			let (unit, last) = (crate::a11y::text::MASK.len_utf8(), offsets.len() - 1);
 			paragraph.map_offsets(0, |at| offsets[(at / unit).min(last)]);

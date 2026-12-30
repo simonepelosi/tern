@@ -79,5 +79,8 @@ objc2-core-graphics.workspace = true
 objc2-core-text.workspace = true
 objc2-foundation = { workspace = true, features = ["NSData", "block2", "objc2-core-foundation"] }
 
+[dev-dependencies]
+flume.workspace = true
+
 [lints]
 workspace = true

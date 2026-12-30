@@ -951,8 +951,8 @@ pub fn mount(app: &mut Tern) {
 					<button class="icon-btn" title={Command::SplitDown.title()} aria-label={stencil_i18n::tr!("core.tabbar.split_down")}
 						on:click={|doc, _| super::defer(doc, |app| Command::SplitDown.run(app))}><i:split-down/></button>
 					<button class="icon-btn tb-find" title={Command::Find.title()} aria-label={stencil_i18n::tr!("core.tabbar.find")}
-						aria-pressed="false"
-						on:click={|doc, _| super::defer(doc, |app| Command::Find.run(app))}><i:search/></button>
+						aria-pressed="false" data-preserve-focus=""
+						on:click={|doc, _| super::defer(doc, super::find::toggle)}><i:search/></button>
 					<button class="icon-btn tb-cmdk"
 						title={stencil_i18n::tr!("core.tabbar.run_a_command_value1", value1 = stencil_i18n::Arg::display(&(keymap::shown_label(&keymap::Action::Palette))))}
 						aria-label={stencil_i18n::tr!("core.tabbar.run_a_command")}
@@ -999,16 +999,11 @@ pub fn mount(app: &mut Tern) {
 			});
 		}
 	});
-	// Tracked: `moved` and `sync_find` patch the classes and attributes
-	// they change themselves, so an idle sweep presents nothing.
+	// Tracked: `moved` patches the classes it changes itself, so an idle
+	// sweep presents nothing.
 	ui.on_event(body, EventKind::PointerMove, |doc, ev| {
 		let at = Vec2::new(ev.x, ev.y);
 		super::defer_tracked(doc, move |app| moved(app, at));
-	});
-	// The find bar opens without a render (⌘F): its field taking the
-	// keyboard is when the Find button learns of it.
-	ui.on_capture_event(body, EventKind::FocusIn, |doc, _| {
-		super::defer_tracked(doc, sync_find);
 	});
 	app.tabbar = Tabbar { bar, tabs, add, ..Tabbar::default() };
 	super::inbox::badge(app, inner, None);
@@ -1104,18 +1099,29 @@ fn strip_key(doc: &mut Document, ev: &mut Event) {
 	});
 }
 
-/// Keeps the tools' Find button pressed while the find bar is open
-/// ([`super::find::is_open`]), as the Files button and the bell are while
-/// their surfaces show. Checked on every sync (closing the bar renders; a
-/// bar whose pane went is closed by the stage's sync, which runs before the
-/// tab bar's last one in every render) and as focus moves (opening it does
-/// not render, but focuses its field: [`mount`]).
+/// Keeps the tools' Find button on what it does in the focused pane: named
+/// for it, pressed while the pane's find is open
+/// ([`super::find::is_shown`]), as the Files button and the bell are while
+/// their surfaces show, and off where there is nothing to find. Checked every
+/// frame ([`follow`]): a block's own find opens and closes without a render.
 fn sync_find(app: &mut Tern) {
-	let open = super::find::is_open(app);
+	use super::find;
+
+	let (offered, open) = (find::offered(app), find::is_shown(app));
+	let scrollback = find::in_scrollback(app);
 	let tools = child(&app.ui, strip(app), "tb-tools");
-	let tool = child(&app.ui, tools, "tb-find");
-	app.ui
-		.patch_attr(tool, "aria-pressed", if open { "true" } else { "false" });
+	let key = (offered, open, scrollback, keymap::revision(), stencil_i18n::revision());
+	app.ui.memo::<Tabbar, _>(tools, key, |ui, tools| {
+		let title = if scrollback {
+			Command::Find.title()
+		} else {
+			format!("{}  {}", stencil_i18n::tr!("core.tabbar.find"), Command::Find.shortcut())
+		};
+		let tool = child(ui, tools, "tb-find");
+		ui!(patch ui, tool =>
+			<button aria-pressed={if open { "true" } else { "false" }} disabled={!offered} title={title.as_str()}/>
+		);
+	});
 }
 
 /// A press on a Settings button (the tools' gear, rail's row): opens the
@@ -1148,7 +1154,6 @@ pub fn sync(app: &mut Tern) {
 
 fn sync_for(app: &mut Tern, change: Change) {
 	let _span = tracing::trace_span!("tabbar_sync").entered();
-	sync_find(app);
 	sync_prefs(app);
 	// Picked tabs that no longer hold (closed, another tab or session
 	// active) are dropped for good.
@@ -1215,6 +1220,7 @@ fn active_root(app: &Tern) -> Option<NodeId> {
 /// tabs overflow past its end: the horizontal layouts fade that edge.
 pub fn follow(app: &mut Tern) {
 	let _span = tracing::trace_span!("tabbar_follow").entered();
+	sync_find(app);
 	let reveal = match app.tabbar.reveal.take() {
 		Some(Reveal::Selection) => true,
 		Some(Reveal::Reflow(before)) => app.ui.layout_revision(app.tabbar.tabs) != before,
@@ -2635,7 +2641,8 @@ mod tests {
 		assert!(app.ui.has_class(first, "post"));
 		for (i, root) in [last, first, middle].into_iter().enumerate() {
 			assert_eq!(tabrow::number(&app.ui, root), Some(i));
-			assert_eq!(app.ui.text_content(child(&app.ui, root, "tn-num")), (i + 1).to_string());
+			let icon = child(&app.ui, root, "tn-tab-icon");
+			assert_eq!(app.ui.text_content(child(&app.ui, icon, "tn-num")), (i + 1).to_string());
 		}
 	}
 

@@ -15,10 +15,8 @@
 //! [`rows`] breaks a line greedily on the cell grid at the opportunities its
 //! [`WrapMode`] allows (Scintilla's `SC_WRAP_*`: after whitespace, also
 //! between word and punctuation characters, or at any character); a run
-//! wider than the row breaks at the cell. Continuation rows are indented to
-//! the line's indentation plus two cells (at most a quarter of the row, and
-//! never leaving a continuation fewer than [`MIN_TEXT`] cells, so a narrow
-//! view keeps its columns for whole words).
+//! wider than the row breaks at the cell. [`WrapIndent`] sets where a
+//! continuation starts, without changing the line's text or logical columns.
 //!
 //! The one monospace wrap of the app: the code view and the git diff
 //! (the diff viewer's body) both break lines here.
@@ -45,6 +43,56 @@ impl WrapMode {
 	/// Whether lines wrap at all.
 	pub const fn wraps(self) -> bool {
 		!matches!(self, Self::Never)
+	}
+}
+
+/// How continuation rows are indented on the display grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WrapIndent {
+	/// Start at the text area's left edge.
+	None,
+	/// Match the line's leading whitespace, leaving room for text.
+	Same,
+	/// Add two cells to the line's indent, capped for narrow rows.
+	#[default]
+	Indent,
+	/// Hang `key: value` continuations under the value when it fits.
+	Hanging,
+}
+
+impl WrapIndent {
+	fn columns(self, line: &str, width: u32, tab: u32) -> u32 {
+		let mut limit = width.saturating_sub(MIN_TEXT);
+		let extra = match self {
+			Self::None => return 0,
+			Self::Same => 0,
+			Self::Indent | Self::Hanging => {
+				if self == Self::Hanging
+					&& let Some(col) = value_col(line, tab)
+					&& col <= width / 2
+				{
+					return col;
+				}
+				limit = limit.min(width / 4);
+				2
+			},
+		};
+
+		let cap = limit.saturating_sub(extra);
+		if cap == 0 {
+			return limit;
+		}
+		let mut cols = 0;
+		for (_, cluster) in Clusters::from(line, 0) {
+			if !is_blank(cluster) {
+				break;
+			}
+			cols += advance(cluster, cols, tab);
+			if cols >= cap {
+				return limit;
+			}
+		}
+		cols + extra
 	}
 }
 
@@ -467,13 +515,12 @@ pub struct RowStart {
 ///
 /// Calls `row` for each row's start (the first at byte 0) and returns the
 /// row count. `width` 0 or [`WrapMode::Never`] means no wrap (one row).
-/// `hang`: a `key: value` line's continuation rows hang under its value
-/// (YAML properties). `mode` picks the break opportunities.
+/// `mode` picks the break opportunities; `indent` sets the continuation inset.
 pub fn rows(
 	line: &str,
 	width: u32,
 	tab: u32,
-	hang: bool,
+	indent: WrapIndent,
 	mode: WrapMode,
 	mut row: impl FnMut(RowStart),
 ) -> u32 {
@@ -484,24 +531,7 @@ pub fn rows(
 	{
 		return 1;
 	}
-	// Continuation indent: the line's indentation plus two cells, at most a
-	// quarter of the row and never below MIN_TEXT cells of text.
-	let mut indent_cols = 0;
-	for (_, cluster) in Clusters::from(line, 0) {
-		if !is_blank(cluster) {
-			break;
-		}
-		indent_cols += advance(cluster, indent_cols, tab);
-	}
-	let cont = hang
-		.then(|| value_col(line, tab))
-		.flatten()
-		.filter(|&c| c <= width / 2)
-		.unwrap_or_else(|| {
-			(indent_cols + 2)
-				.min(width / 4)
-				.min(width.saturating_sub(MIN_TEXT))
-		});
+	let cont = indent.columns(line, width, tab);
 	let mut count = 1;
 	// The current row: its start column, its indent and its available width.
 	let mut row_col = 0u32;
@@ -659,7 +689,9 @@ mod tests {
 
 	fn starts_in(line: &str, width: u32, mode: WrapMode) -> Vec<(u32, u32, u32)> {
 		let mut out = Vec::new();
-		let n = rows(line, width, 4, false, mode, |r| out.push((r.byte, r.col, r.indent)));
+		let n = rows(line, width, 4, WrapIndent::Indent, mode, |r| {
+			out.push((r.byte, r.col, r.indent));
+		});
 		assert_eq!(n as usize, out.len());
 		out
 	}
@@ -668,7 +700,9 @@ mod tests {
 	fn property_values_hang_under_their_column() {
 		let hung = |line: &str, width: u32| {
 			let mut out = Vec::new();
-			rows(line, width, 4, true, WrapMode::Whitespace, |r| out.push(r.indent));
+			rows(line, width, 4, WrapIndent::Hanging, WrapMode::Whitespace, |r| {
+				out.push(r.indent);
+			});
 			out
 		};
 		// "title: " is 7 cells: continuations start under the value.
@@ -696,6 +730,26 @@ mod tests {
 		assert_eq!(starts("abcdefghij", 4), [(0, 0, 0), (4, 4, 0), (8, 8, 0)]);
 		// A wide character never straddles the edge.
 		assert_eq!(starts("ab中", 3), [(0, 0, 0), (2, 2, 0)]);
+	}
+
+	#[test]
+	fn continuation_indent_uses_tab_stops_and_leaves_room_in_narrow_rows() {
+		let line = "\t aaaa bbbb cccc dddd eeee ffff gggg hhhh";
+		let first_break = |width, indent| {
+			let mut first = None;
+			rows(line, width, 4, indent, WrapMode::Whitespace, |r| {
+				if r.byte != 0 && first.is_none() {
+					first = Some(r);
+				}
+			});
+			first.expect("line wraps")
+		};
+		let flat = first_break(32, WrapIndent::None);
+		assert_eq!(flat.indent, 0);
+		assert_eq!(first_break(32, WrapIndent::Same), RowStart { indent: 5, ..flat });
+		assert_eq!(first_break(32, WrapIndent::Indent), RowStart { indent: 7, ..flat });
+		assert_eq!(first_break(16, WrapIndent::Same).indent, 4);
+		assert_eq!(first_break(12, WrapIndent::Same).indent, 0);
 	}
 
 	#[test]

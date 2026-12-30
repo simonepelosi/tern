@@ -3232,7 +3232,7 @@ declare tern: {
 		call: (name: string, args: { [string]: any }?) -> Awaitable<ToolResult>,
 	},
 
-	--- Synchronous file access on this context's machine; relative paths resolve against the plugin dir, failures raise.
+	--- File access on this context's machine; relative paths resolve against the plugin dir.
 	fs: {
 		--- Reads raw bytes (no UTF-8 check). With max_bytes, requires a regular
 		--- non-symlink file and rejects oversize input before allocating/reading it.
@@ -3240,16 +3240,16 @@ declare tern: {
 		--- Without max_bytes a FIFO or a stalled mount blocks until data comes, the window
 		--- half's UI thread included; no budget interrupts it.
 		read: (path: string, max_bytes: number?) -> string,
-		--- Writes `text` to a file, replacing it.
-		write: (path: string, text: string) -> (),
+		--- Writes `text` off-thread, truncating any existing file. Wait for settlement before dependent I/O.
+		write: (path: string, text: string) -> Awaitable<nil>,
 		--- Entry names of a directory, sorted.
 		list: (path: string) -> { string },
 		--- Whether the path exists.
 		exists: (path: string) -> boolean,
 		--- Creates a directory and its parents.
 		mkdir: (path: string) -> (),
-		--- Removes a file, or a directory recursively.
-		remove: (path: string) -> (),
+		--- Removes a file, symlink, or directory recursively off-thread. Wait for settlement before dependent I/O.
+		remove: (path: string) -> Awaitable<nil>,
 	},
 
 	--- Child processes on this context's machine.

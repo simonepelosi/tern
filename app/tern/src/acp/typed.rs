@@ -11,6 +11,8 @@
 //! first agent CLI typed in a pane asks once, in an alert over the pane
 //! ([`tern_acpchat::offer`]), and saves the answer, so it is asked once
 //! per machine, not once per shell.
+//! The alert also offers Tern's feedback tool ([`crate::mcp`]), off unless
+//! ticked.
 
 mod grammar;
 
@@ -30,7 +32,7 @@ pub(super) fn run(cli: &str, args: &[String]) -> ExitCode {
 	if !BUILTINS.iter().any(|builtin| builtin.id == cli) || no_tsp(|key| std::env::var_os(key)) {
 		return passthrough();
 	}
-	let settings = Settings::load();
+	let mut settings = Settings::load();
 	// A shell started before the question was answered still wraps the CLIs
 	// after it is answered: `Some(false)` is the answer, `None` asks below.
 	if settings.agents.auto_acp == Some(false) || settings.agents.keep_tui.iter().any(|id| id == cli)
@@ -65,10 +67,10 @@ pub(super) fn run(cli: &str, args: &[String]) -> ExitCode {
 	// saves the answer. Dismissed, it runs nothing; a terminal that can't
 	// show the alert runs the CLI without saving, so one that can asks later.
 	if settings.agents.auto_acp.is_none() {
-		match tern_acpchat::offer(&agent) {
-			Offer::Chat => answer(true),
-			Offer::Own => {
-				answer(false);
+		match tern_acpchat::offer(&agent, settings.agents.drafts_feedback()) {
+			Offer::Chat { feedback } => settings = answer(true, feedback),
+			Offer::Own { feedback } => {
+				answer(false, feedback);
 				return passthrough();
 			},
 			Offer::Dismissed => return ExitCode::from(130),
@@ -83,13 +85,19 @@ pub(super) fn run(cli: &str, args: &[String]) -> ExitCode {
 }
 
 /// Saves the user's answer to whether typed agent CLIs open in Tern's chat
-/// (`agents.auto_acp`), re-read so the file's other settings stand.
-fn answer(opens_chats: bool) {
+/// (`agents.auto_acp`) and whether agents may draft feedback
+/// (`agents.feedback_mcp`), re-read so the file's other settings stand; the
+/// settings with it.
+fn answer(opens_chats: bool, feedback: bool) -> Settings {
 	let mut settings = Settings::load();
 	settings.agents.auto_acp = Some(opens_chats);
+	if feedback != settings.agents.drafts_feedback() {
+		settings.agents.feedback_mcp = Some(feedback);
+	}
 	if let Err(error) = settings.save_now() {
 		tracing::warn!(error = %error, "cannot save the ACP chat answer");
 	}
+	settings
 }
 
 /// Whether the terminal can't carry TSP, by the environment `var` reads:

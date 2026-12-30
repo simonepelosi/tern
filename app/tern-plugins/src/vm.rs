@@ -27,7 +27,7 @@ use std::{
 	borrow::Cow,
 	cell::{Cell, RefCell},
 	collections::{BTreeMap, HashMap},
-	fmt,
+	fmt, io,
 	path::{self, Component, Path, PathBuf},
 	rc::{Rc, Weak},
 	sync::Arc,
@@ -48,6 +48,7 @@ use crate::{
 	clock::Clock,
 	i18n::disk,
 	manifest::Package,
+	sources::{self, Sources, normalize},
 };
 
 pub(crate) mod children;
@@ -168,6 +169,9 @@ pub struct Owner {
 	pub default_locale: Locale,
 	/// Its package's own icons, SVG source by name.
 	pub icons:          BTreeMap<String, String>,
+	/// Its files, read ahead for a VM on a thread that must not wait for the
+	/// disk; `None`: the VM reads them itself.
+	pub sources:        Option<Sources>,
 }
 
 impl From<&Package> for Owner {
@@ -179,6 +183,7 @@ impl From<&Package> for Owner {
 			locales_dir:    package.locales_dir.clone(),
 			default_locale: package.default_locale.clone(),
 			icons:          package.icons.clone(),
+			sources:        None,
 		}
 	}
 }
@@ -407,6 +412,50 @@ struct Slicing {
 	ms:      u128,
 }
 
+/// An authorized write whose path still needs its filesystem confinement check.
+pub(crate) struct WritePath {
+	path: PathBuf,
+	root: Option<PathBuf>,
+}
+
+impl WritePath {
+	/// Rejects paths that resolve outside the configured root, including through
+	/// symlinks.
+	pub(crate) fn checked(self) -> mlua::Result<PathBuf> {
+		if let Some(root) = self.root {
+			let canonical_root = root.canonicalize().map_err(mlua::Error::external)?;
+			// Canonicalize the existing ancestor; missing descendants cannot
+			// contain symlinks.
+			let mut ancestor = self.path.as_path();
+			let mut missing = Vec::new();
+			loop {
+				match std::fs::symlink_metadata(ancestor) {
+					Ok(_) => break,
+					Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+						missing.push(
+							ancestor
+								.file_name()
+								.ok_or_else(|| mlua::Error::runtime(tr!("fs.invalid_write_path")))?,
+						);
+						ancestor = ancestor
+							.parent()
+							.ok_or_else(|| mlua::Error::runtime(tr!("fs.invalid_write_path")))?;
+					},
+					Err(error) => return Err(mlua::Error::external(error)),
+				}
+			}
+			let mut resolved = ancestor.canonicalize().map_err(mlua::Error::external)?;
+			for part in missing.into_iter().rev() {
+				resolved.push(part);
+			}
+			if !normalize(&resolved).starts_with(&canonical_root) {
+				return Err(mlua::Error::runtime(tr!("fs.write_outside_workspace")));
+			}
+		}
+		Ok(self.path)
+	}
+}
+
 /// What the VM and the `tern` API's callbacks share.
 pub(crate) struct State {
 	/// The context the VM runs.
@@ -447,6 +496,8 @@ pub(crate) struct State {
 	pub(crate) bundle: RefCell<Bundle>,
 	/// Host runtime override; window VMs normally follow the app locale.
 	locale: RefCell<Option<Locale>>,
+	/// Its files, when they were read ahead ([`Owner::sources`]).
+	sources: Option<Rc<Sources>>,
 	/// The data directory.
 	pub(crate) data: PathBuf,
 	/// Environment variables the owner sets for every child `tern.process`
@@ -539,42 +590,11 @@ impl State {
 		Ok(())
 	}
 
-	/// Resolves a write and rejects escaping a configured root, including
-	/// symlinks.
-	pub(crate) fn write_path(&self, path: &str) -> mlua::Result<PathBuf> {
+	/// Authorizes a write and captures its path and confinement without touching
+	/// the disk.
+	pub(crate) fn write_path(&self, path: &str) -> mlua::Result<WritePath> {
 		self.check(Cap::FsWrite)?;
-		let path = self.resolve(path);
-		if let Some(root) = self.write_root.borrow().as_ref() {
-			let canonical_root = root.canonicalize().map_err(mlua::Error::external)?;
-			// Canonicalize the existing ancestor; missing descendants cannot
-			// contain symlinks.
-			let mut ancestor = path.as_path();
-			let mut missing = Vec::new();
-			loop {
-				match std::fs::symlink_metadata(ancestor) {
-					Ok(_) => break,
-					Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-						missing.push(
-							ancestor
-								.file_name()
-								.ok_or_else(|| mlua::Error::runtime(tr!("fs.invalid_write_path")))?,
-						);
-						ancestor = ancestor
-							.parent()
-							.ok_or_else(|| mlua::Error::runtime(tr!("fs.invalid_write_path")))?;
-					},
-					Err(error) => return Err(mlua::Error::external(error)),
-				}
-			}
-			let mut resolved = ancestor.canonicalize().map_err(mlua::Error::external)?;
-			for part in missing.into_iter().rev() {
-				resolved.push(part);
-			}
-			if !normalize(&resolved).starts_with(&canonical_root) {
-				return Err(mlua::Error::runtime(tr!("fs.write_outside_workspace")));
-			}
-		}
-		Ok(path)
+		Ok(WritePath { path: self.resolve(path), root: self.write_root.borrow().clone() })
 	}
 
 	/// The interrupt: errors once the innermost call's Lua time or wall
@@ -642,21 +662,17 @@ impl Vm {
 		let lua_error = |e: mlua::Error| e.to_string();
 		let dir = path::absolute(&setup.owner.dir).map_err(|e| e.to_string())?;
 		let mut bundle = Bundle::new(setup.owner.default_locale);
-		if let Some(locales_dir) = disk::discover(&dir, setup.owner.locales_dir.as_deref()) {
-			match disk::load(&dir, locales_dir) {
-				Ok(locales) => {
-					for (locale, entries) in locales {
-						disk::merge(&mut bundle, &locale, entries);
-					}
-				},
-				Err(error) => {
-					tracing::warn!(plugin = setup.owner.id, %error, "cannot load plugin locales");
-				},
-			}
+		let mut sources = setup.owner.sources;
+		let locales = if let Some(sources) = &mut sources {
+			sources.take_locales()
+		} else {
+			sources::create_data(&setup.owner.id, &setup.data);
+			disk::catalogs(&setup.owner.id, &dir, setup.owner.locales_dir.as_deref())
+		};
+		for (locale, entries) in locales {
+			disk::merge(&mut bundle, &locale, entries);
 		}
-		if let Err(error) = std::fs::create_dir_all(&setup.data) {
-			tracing::warn!(plugin = setup.owner.id, %error, "cannot create the VM data directory");
-		}
+		let sources = sources.map(Rc::new);
 		let jit = codegen();
 		// Its own until the owner shares the plugin's (`Vm::join`).
 		let children = Children::default();
@@ -682,6 +698,7 @@ impl Vm {
 			dir: dir.clone(),
 			bundle: RefCell::new(bundle),
 			locale: RefCell::default(),
+			sources: sources.clone(),
 			data: setup.data,
 			process_env: RefCell::default(),
 			wake: setup.wake,
@@ -721,7 +738,7 @@ impl Vm {
 				.map_or(Ok(VmState::Continue), |s| s.interrupt(lua))
 		});
 		let api = api::install(&lua, &state).map_err(lua_error)?;
-		let require = require_fn(&lua, &dir, &api, setup.profile).map_err(lua_error)?;
+		let require = require_fn(&lua, &dir, &api, setup.profile, sources).map_err(lua_error)?;
 		let globals = lua.globals();
 		globals.set("tern", &api).map_err(lua_error)?;
 		globals.set("require", require).map_err(lua_error)?;
@@ -986,11 +1003,11 @@ impl Vm {
 	/// When the file cannot be read or the chunk fails.
 	pub fn run(&self, entry: &Path) -> Result<(), String> {
 		let path = path::absolute(entry).map_err(|e| e.to_string())?;
-		let source = std::fs::read(&path)
+		let source = read(self.state.sources.as_deref(), &path)
 			.map_err(|e| tr!("vm.read_entry", path = path.to_string_lossy(), error = e.to_string()))?;
 		let name = format!("@{}", path.display());
 		self
-			.call("load", self.state.context.budget(), |lua| lua.load(source).set_name(name).exec())
+			.call("load", self.state.context.budget(), |lua| lua.load(&*source).set_name(name).exec())
 			.map_err(|f| f.message)
 	}
 
@@ -1275,9 +1292,16 @@ const fn codegen() -> bool {
 /// Finding a module's file asks the disk several times, on the UI thread in a
 /// window VM, and any of those calls can block for seconds. So a string that
 /// loaded a module is looked up once per requiring chunk: requiring it again,
-/// as a handler does on each call, never touches the disk.
-fn require_fn(lua: &Lua, dir: &Path, api: &Table, profile: Profile) -> mlua::Result<Function> {
-	let inner = lua.create_require_function(PluginRequire::new(dir.to_path_buf(), profile))?;
+/// as a handler does on each call, never touches the disk. A module among
+/// `sources` never does.
+fn require_fn(
+	lua: &Lua,
+	dir: &Path,
+	api: &Table,
+	profile: Profile,
+	sources: Option<Rc<Sources>>,
+) -> mlua::Result<Function> {
+	let inner = lua.create_require_function(PluginRequire::new(dir, profile, sources))?;
 	let api = api.clone();
 	// By requiring chunk: the modules it loaded, by the string that named them.
 	let loaded = lua.create_table()?;
@@ -1335,6 +1359,14 @@ fn requiring_chunk(lua: &Lua) -> Option<String> {
 		.find_map(|chunk| chunk)
 }
 
+/// The source of `file`: from `sources` when it is there, else the disk.
+fn read<'a>(sources: Option<&'a Sources>, file: &Path) -> io::Result<Cow<'a, [u8]>> {
+	match sources.and_then(|sources| sources.file(file)) {
+		Some(source) => Ok(Cow::Borrowed(source)),
+		None => std::fs::read(file).map(Cow::Owned),
+	}
+}
+
 /// Luau require-by-string navigation; plugin paths stay in their package,
 /// Carly paths may resolve any file, and `.luaurc` aliases are disabled.
 #[derive(Debug)]
@@ -1347,22 +1379,26 @@ struct PluginRequire {
 	module:   PathBuf,
 	/// The file the module path resolves to, if any.
 	resolved: Option<PathBuf>,
+	/// The package's files, when they were read ahead ([`Owner::sources`]).
+	sources:  Option<Rc<Sources>>,
 }
 
 impl PluginRequire {
-	/// Luau source extensions, in lookup order.
-	const EXTENSIONS: [&str; 2] = ["luau", "lua"];
-
-	fn new(root: PathBuf, profile: Profile) -> Self {
-		let root = normalize(&root);
-		Self { module: root.clone(), root, profile, resolved: None }
+	fn new(root: &Path, profile: Profile, sources: Option<Rc<Sources>>) -> Self {
+		let root = normalize(root);
+		Self { module: root.clone(), root, profile, resolved: None, sources }
 	}
 
 	/// The file module path `path` names: `path.luau`, `path.lua` or
-	/// `path/init.luau|lua`; `Ok(None)` for a plain directory.
-	fn resolve(path: &Path) -> Result<Option<PathBuf>, NavigateError> {
+	/// `path/init.luau|lua`; `Ok(None)` for a plain directory. `is_file` and
+	/// `is_dir` say what exists.
+	fn resolve(
+		path: &Path,
+		is_file: impl Fn(&Path) -> bool,
+		is_dir: impl Fn(&Path) -> bool,
+	) -> Result<Option<PathBuf>, NavigateError> {
 		let mut found = None;
-		let mut candidates: Vec<PathBuf> = Self::EXTENSIONS
+		let mut candidates: Vec<PathBuf> = Sources::EXTENSIONS
 			.iter()
 			.map(|ext| {
 				let mut file = path.as_os_str().to_owned();
@@ -1371,31 +1407,55 @@ impl PluginRequire {
 				PathBuf::from(file)
 			})
 			.collect();
-		if path.is_dir() {
+		let dir = is_dir(path);
+		if dir {
 			candidates.extend(
-				Self::EXTENSIONS
+				Sources::EXTENSIONS
 					.iter()
 					.map(|ext| path.join(format!("init.{ext}"))),
 			);
 		}
 		for candidate in candidates {
-			if candidate.is_file() && found.replace(candidate).is_some() {
+			if is_file(&candidate) && found.replace(candidate).is_some() {
 				return Err(NavigateError::Ambiguous);
 			}
 		}
 		match found {
 			Some(file) => Ok(Some(file)),
-			None if path.is_dir() => Ok(None),
+			None if dir => Ok(None),
 			None => Err(NavigateError::NotFound),
 		}
 	}
 
+	/// Whether `file` is a file: among the sources read ahead, else on the
+	/// disk.
+	fn is_file(&self, file: &Path) -> bool {
+		self
+			.sources
+			.as_ref()
+			.is_some_and(|sources| sources.file(file).is_some())
+			|| file.is_file()
+	}
+
 	/// Points at a module when it lies inside the owner's module directory.
+	///
+	/// The disk answers for one that was not read ahead: past the bounds of
+	/// [`Sources::read`], written since, or named in another case where the
+	/// file system ignores it.
 	fn go(&mut self, module: PathBuf) -> Result<(), NavigateError> {
 		if self.profile != Profile::Carly && !module.starts_with(&self.root) {
 			return Err(NavigateError::NotFound);
 		}
-		self.resolved = Self::resolve(&module)?;
+		if let Some(sources) = &self.sources {
+			let found =
+				Self::resolve(&module, |file| sources.file(file).is_some(), |dir| sources.dir(dir));
+			if !matches!(found, Err(NavigateError::NotFound)) {
+				self.resolved = found?;
+				self.module = module;
+				return Ok(());
+			}
+		}
+		self.resolved = Self::resolve(&module, Path::is_file, Path::is_dir)?;
 		if self.profile != Profile::Carly {
 			let file = self.resolved.as_deref().unwrap_or(&module);
 			let root = self
@@ -1435,7 +1495,7 @@ impl Require for PluginRequire {
 			_ => name,
 		};
 		let file = normalize(Path::new(name));
-		if (self.profile != Profile::Carly && !file.starts_with(&self.root)) || !file.is_file() {
+		if (self.profile != Profile::Carly && !file.starts_with(&self.root)) || !self.is_file(&file) {
 			return Err(NavigateError::NotFound);
 		}
 		let module = if file.file_stem().is_some_and(|s| s == "init") {
@@ -1467,11 +1527,11 @@ impl Require for PluginRequire {
 			&& path
 				.extension()
 				.and_then(|ext| ext.to_str())
-				.is_some_and(|ext| Self::EXTENSIONS.contains(&ext))
+				.is_some_and(|ext| Sources::EXTENSIONS.contains(&ext))
 		{
 			Some(path)
 		} else {
-			Self::resolve(&path)?
+			Self::resolve(&path, Path::is_file, Path::is_dir)?
 		}
 		.ok_or(NavigateError::NotFound)?;
 		self.module = if file.file_stem().is_some_and(|stem| stem == "init") {
@@ -1506,7 +1566,10 @@ impl Require for PluginRequire {
 	}
 
 	fn has_module(&self) -> bool {
-		self.resolved.as_deref().is_some_and(Path::is_file)
+		self
+			.resolved
+			.as_deref()
+			.is_some_and(|file| self.is_file(file))
 	}
 
 	fn cache_key(&self) -> String {
@@ -1522,8 +1585,8 @@ impl Require for PluginRequire {
 		false
 	}
 
-	fn config(&self) -> std::io::Result<Vec<u8>> {
-		Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+	fn config(&self) -> io::Result<Vec<u8>> {
+		Err(io::Error::from(io::ErrorKind::NotFound))
 	}
 
 	fn loader(&self, lua: &Lua) -> mlua::Result<Function> {
@@ -1531,26 +1594,11 @@ impl Require for PluginRequire {
 			.resolved
 			.as_deref()
 			.ok_or_else(|| mlua::Error::runtime(tr!("vm_static.no_module")))?;
-		let source = std::fs::read(file).map_err(mlua::Error::external)?;
-		lua.load(source)
+		let source = read(self.sources.as_deref(), file).map_err(mlua::Error::external)?;
+		lua.load(&*source)
 			.set_name(format!("@{}", file.display()))
 			.into_function()
 	}
-}
-
-/// `path` with `.` and `..` resolved lexically.
-fn normalize(path: &Path) -> PathBuf {
-	let mut out = PathBuf::new();
-	for component in path.components() {
-		match component {
-			Component::CurDir => {},
-			Component::ParentDir => {
-				out.pop();
-			},
-			other => out.push(other),
-		}
-	}
-	out
 }
 
 #[cfg(test)]

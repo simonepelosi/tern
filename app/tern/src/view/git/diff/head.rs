@@ -583,7 +583,7 @@ fn sync_find(app: &mut Tern, id: u64) {
 			_ => format!("{}/{total}", search.cur + 1),
 		};
 		ui.set_text(find.count, &label);
-		ui.toggle_class(find.root, "miss", total == 0 && !search.query.is_empty());
+		ui.toggle_class(find.count, "none", total == 0 && !search.query.is_empty());
 	} else {
 		if ui.focused() == Some(find.query) {
 			ui.blur();

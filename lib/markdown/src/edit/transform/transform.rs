@@ -2,9 +2,10 @@
 //! `transform.ts`).
 
 use super::{
-	map::{Mappable, Mapping},
+	map::{Mappable, Mapping, StepMap},
 	mark::MarkRemoval,
 	step::{Step, StepError},
+	text::TextChange,
 };
 use crate::edit::model::{
 	Attrs, ContentMatch, Fragment, Mark, MarkSet, Node, NodeRange, NodeType, Slice,
@@ -103,9 +104,28 @@ impl Transform {
 		self.step(step).is_ok()
 	}
 
+	/// Replaces each range of `changes` (ascending, disjoint) with its text,
+	/// all in one step. The text takes the marks of the text it replaces
+	/// first, so replacing the whole of a link's text keeps the link. A range
+	/// that is not text in one textblock (it holds an image, math or a line
+	/// break) stays. Returns how many ranges were replaced.
+	pub fn replace_text(&mut self, changes: &[TextChange]) -> usize {
+		let Some((step, doc, map)) = super::text::replace_text(&self.doc, changes) else {
+			return 0;
+		};
+		let n = map.ranges().len() / 3;
+		self.add_mapped(step, map, doc);
+		n
+	}
+
 	/// Records an applied step and its result.
 	fn add_step(&mut self, step: Step, doc: Node) {
 		let map = step.get_map();
+		self.add_mapped(step, map, doc);
+	}
+
+	/// Records an applied step, the map of what it changed and its result.
+	fn add_mapped(&mut self, step: Step, map: StepMap, doc: Node) {
 		self.docs.push(std::mem::replace(&mut self.doc, doc));
 		self.steps.push(step);
 		self.mapping.append_map(map, None);

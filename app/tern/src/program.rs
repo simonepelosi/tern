@@ -208,35 +208,17 @@ impl Program {
 		if let Some(block) = pane.github() {
 			return Self::GitHub(block.target.page());
 		}
-		let (surface_app, live_chat, has_status) = pane.term.as_ref().map_or_else(
-			|| {
-				(
-					None,
-					false,
-					pane
-						.ended
-						.as_ref()
-						.is_some_and(|t| t.with_screen_summary(|s| s.status.is_some())),
-				)
-			},
-			|t| {
-				t.with_screen_summary(|s| {
-					let program = s.app.map(|app| {
-						if app.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
-							Self::named(&app.to_lowercase())
-						} else {
-							Self::named(app)
-						}
-					});
-					(program, s.live_chat, s.status.is_some())
-				})
-			},
-		);
-		let app = surface_app.or_else(|| {
-			has_status
-				.then(|| pane.status_app())
-				.flatten()
-				.map(|app| Self::named(&app.to_lowercase()))
+		let live = pane.term.is_some();
+		let (app, live_chat) = pane.with_screen_summary(|s| {
+			let name = s.app.filter(|_| live).or(s.status_app);
+			let program = name.map(|app| {
+				if app.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
+					Self::named(&app.to_lowercase())
+				} else {
+					Self::named(app)
+				}
+			});
+			(program, live && s.live_chat)
 		});
 		if let Some(program) = app.filter(|&p| p != Self::Other) {
 			return program;
@@ -290,6 +272,61 @@ impl Program {
 			}
 		}
 		named
+	}
+
+	/// Whether Copy must stay local: these programs can bind Super+C to
+	/// something else (Neovim deletes its selection), or hide the real
+	/// foreground program behind a remote login or multiplexer.
+	pub(crate) fn blocks_copy_forwarding(pane: &Pane) -> bool {
+		let blocked = |program| {
+			matches!(
+				program,
+				Self::Vim
+					| Self::Helix
+					| Self::Emacs
+					| Self::Editor
+					| Self::Btop
+					| Self::Htop
+					| Self::Top
+					| Self::Monitor
+					| Self::Git
+					| Self::Lazygit
+					| Self::Pager
+					| Self::Ssh
+					| Self::Tmux
+			)
+		};
+		let program = Self::of(pane);
+		program == Self::Shell
+			|| blocked(program)
+			|| pane.commands.running.as_ref().is_some_and(|run| {
+				// Look through launchers, but not at arguments to a known agent.
+				words(&run.line)
+					.into_iter()
+					.map(|mut word| {
+						word.make_ascii_lowercase();
+						Self::named(base(&word))
+					})
+					.take_while(|program| !program.is_agent_cli())
+					.any(blocked)
+			})
+	}
+
+	/// Whether this catalog entry names an agent executable.
+	const fn is_agent_cli(self) -> bool {
+		matches!(
+			self,
+			Self::Claude
+				| Self::Codex
+				| Self::Omp
+				| Self::Hermes
+				| Self::Gemini
+				| Self::Copilot
+				| Self::CursorAgent
+				| Self::Opencode
+				| Self::Antigravity
+				| Self::Agent
+		)
 	}
 
 	/// An agent whose surface speaks omp's chat vocabulary, so Tern can read

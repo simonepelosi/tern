@@ -99,7 +99,302 @@ fn probe_window(entry: &str) -> (super::Tern, tempfile::TempDir) {
 	plugins::use_dir_here(dir.path().to_owned());
 	app.session.reload_plugins();
 	plugins::reload(&mut app);
+	land_reload(&mut app);
 	(app, dir)
+}
+
+/// Waits until the reload under way has replaced the plugins.
+#[cfg(desktop)]
+fn land_reload(app: &mut super::Tern) {
+	let started = std::time::Instant::now();
+	while app.plugins.reading() {
+		assert!(started.elapsed() < std::time::Duration::from_secs(10), "the reload never landed");
+		std::thread::sleep(std::time::Duration::from_millis(1));
+		app.deliver_services();
+	}
+}
+
+/// A package's `plugin.toml` whose reads block, as on a disk that stopped
+/// answering: a FIFO nobody writes to.
+#[cfg(all(desktop, unix))]
+struct Stall {
+	answer:   flume::Sender<()>,
+	answered: std::thread::JoinHandle<()>,
+}
+
+#[cfg(all(desktop, unix))]
+impl Stall {
+	/// The longest a stall lasts, so a window that waits for it fails its
+	/// test instead of hanging it.
+	const LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+	/// Stalls reads of the manifest `path` until [`Stall::end`], which
+	/// answers them with what it held.
+	fn start(path: &std::path::Path) -> Self {
+		use std::{ffi::CString, io::Write as _, os::unix::ffi::OsStrExt};
+
+		let held = std::fs::read(path).unwrap();
+		let fifo = path.with_extension("fifo");
+		let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `name` is a live, NUL-terminated path; mkfifo retains no
+		// pointer.
+		assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+		std::fs::rename(&fifo, path).unwrap();
+		let path = path.to_owned();
+		let (answer, asked) = flume::bounded(1);
+		let answered = stencil_thread::Builder::new("plugin-stall", stencil_thread::Qos::User)
+			.spawn(move || {
+				let _ = asked.recv_timeout(Self::LIMIT);
+				std::fs::rename(&path, &fifo).unwrap();
+				std::fs::write(&path, &held).unwrap();
+				// Read and write: opening a FIFO that way never blocks.
+				let mut pipe = std::fs::OpenOptions::new()
+					.read(true)
+					.write(true)
+					.open(&fifo)
+					.unwrap();
+				pipe.write_all(&held).unwrap();
+				std::fs::remove_file(&fifo).unwrap();
+			})
+			.unwrap();
+		Self { answer, answered }
+	}
+
+	fn end(self) {
+		let _ = self.answer.send(());
+		self.answered.join().unwrap();
+	}
+}
+
+/// Regression: a reload read every package on the UI thread, so a disk slow to
+/// answer froze the window. The plugins it has run on until the new ones are
+/// read.
+#[cfg(all(desktop, unix))]
+#[test]
+fn a_reload_on_a_stalled_disk_leaves_the_window_and_its_plugins_running() {
+	let entry = |id: &str| {
+		format!(
+			r#"
+			local tern = require("tern")
+			tern.command({{id = "{id}", title = "{id}", run = function()
+				tern.command({{id = "{id}_ran", title = "Ran", run = function() end}})
+			end}})
+			"#
+		)
+	};
+	let (mut app, dir) = probe_window(&entry("old"));
+	let has = |app: &super::Tern, id: &str| app.plugins.commands().iter().any(|c| c.action == id);
+	assert!(has(&app, "plugin.probe.old"));
+	let package = dir.path().join("probe");
+	std::fs::write(package.join("window.luau"), entry("new")).unwrap();
+
+	for one in [false, true] {
+		let stall = Stall::start(&package.join("plugin.toml"));
+		let started = std::time::Instant::now();
+		if one {
+			crate::plugins::reload_one(&mut app, "probe");
+		} else {
+			crate::plugins::reload(&mut app);
+		}
+		// Asked again meanwhile, as an edit's watch and the daemon both do.
+		crate::plugins::reload_one(&mut app, "probe");
+		let took = started.elapsed();
+		assert!(took < Stall::LIMIT / 2, "the window waited {took:?} for the disk");
+		let running = if one {
+			"plugin.probe.new"
+		} else {
+			"plugin.probe.old"
+		};
+		assert!(crate::plugins::run_action(&mut app, running), "the loaded plugin still runs");
+		assert!(has(&app, &format!("{running}_ran")));
+
+		stall.end();
+		land_reload(&mut app);
+		assert!(!has(&app, &format!("{running}_ran")), "the plugin started afresh");
+		assert!(has(&app, "plugin.probe.new") && !has(&app, "plugin.probe.old"));
+	}
+}
+
+#[cfg(desktop)]
+#[test]
+fn widget_styles_follow_the_renderer_through_focus_and_reload() {
+	use std::fs;
+
+	use stencil_ui::{color::Rgba, css::Property};
+	use tern_plugins::{
+		catalog::{Catalog, Entry},
+		widget::{HostWidget, WidgetView, style_revision},
+	};
+
+	use crate::{
+		daemon::{
+			client::{Client, Welcome},
+			identity::Identity,
+			wire::{self, Reply},
+		},
+		plugins,
+		session::{
+			Session,
+			hosts::{LOCAL, host_of},
+		},
+		settings::{Settings, ThemePref},
+		widgets::Placed,
+	};
+
+	const LOCAL_CSS: &str = ":scope .wg-v { color: #3399ff !important }";
+	const OLD_CSS: &str = ".wg-v { background-color: red }";
+	const NEW_CSS: &str = ".wg-v { background-color: green }";
+
+	let dir = tempfile::tempdir().unwrap();
+	let package = dir.path().join("css-probe");
+	fs::create_dir(&package).unwrap();
+	fs::write(
+		package.join("plugin.toml"),
+		"schema = 1\nid = \"css-probe\"\nname = \"CSS Probe\"\nversion = \"2\"\nhost = \
+		 \"host.luau\"\nwidget_styles = [\"widget.css\"]\n",
+	)
+	.unwrap();
+	fs::write(package.join("host.luau"), "").unwrap();
+	fs::write(package.join("widget.css"), LOCAL_CSS).unwrap();
+	plugins::use_dir_here(dir.path().to_path_buf());
+	let settings = Settings {
+		widgets: vec![Placed::new("css-probe/sample"), Placed::new("css-probe/remote-only")],
+		..Settings::default()
+	};
+	let mut app = super::Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let welcome = |plugins| Welcome {
+		ids: 1 << 20,
+		layout: None,
+		identity: Identity::local(),
+		conn: 1,
+		build: None,
+		version: wire::VERSION,
+		plugins,
+		window: Some(String::from("1")),
+	};
+	let catalog = |css: &str| {
+		Catalog {
+			plugins: vec![Entry {
+				id: "css-probe".into(),
+				name: "CSS Probe".into(),
+				css: "html { --probe-global: red }".into(),
+				widget_css: css.into(),
+				..Entry::default()
+			}],
+			..Catalog::default()
+		}
+		.to_json()
+	};
+	let widgets = |client: &Client, text: &str, css: &str, ids: &[&str]| {
+		let widgets: Vec<_> = ids
+			.iter()
+			.map(|id| HostWidget {
+				plugin: "css-probe".into(),
+				id: (*id).into(),
+				name: (*id).into(),
+				styles: vec!["text".into()],
+				style_revision: style_revision(css),
+				view: Some(WidgetView { text: text.into(), ..WidgetView::default() }),
+				..HostWidget::default()
+			})
+			.collect();
+		client.replay(Reply::Widgets { widgets: serde_json::to_string(&widgets).unwrap() });
+	};
+	let local = Client::replaying(wire::VERSION);
+	app.session.attach(local.clone(), welcome(None));
+	widgets(&local, "v2", LOCAL_CSS, &["sample"]);
+	plugins::reload(&mut app);
+	land_reload(&mut app);
+	let remote = Client::replaying(wire::VERSION);
+	let host = app
+		.session
+		.attach_client("box", remote.clone(), welcome(Some(catalog(OLD_CSS))))
+		.unwrap();
+	widgets(&remote, "v1", OLD_CSS, &["sample", "remote-only"]);
+
+	let frame = |app: &mut super::Tern| {
+		app.poll();
+		super::plugins::sync_css(app);
+		super::widgets::sync(app);
+		app.ui.update(0.0);
+	};
+	#[track_caller]
+	fn check(app: &super::Tern, id: &str, text: &str, bg: stencil_ui::color::Rgba8) {
+		let node = app
+			.ui
+			.query_all(&format!("#widgetbar [data-widget='css-probe/{id}'] .wg-v"))
+			.unwrap()[0];
+		assert_eq!(
+			app.ui.text_content(node),
+			text,
+			"{id}, focused pane: {:?}",
+			app.session.focused().map(|pane| pane.id),
+		);
+		let style = &app.ui.node(node).style().computed;
+		assert_eq!(style.color(Property::BackgroundColor).to_rgba8(), bg, "{id} {text}");
+		if text == "v2" {
+			assert_eq!(style.color(Property::Color).to_rgba8(), Rgba::from_u32(0x3399ff).to_rgba8());
+		}
+	}
+	let focus = |app: &mut super::Tern, host| {
+		app.session.switch_host(host);
+		frame(app);
+		assert_eq!(app.session.focused().map(|pane| host_of(pane.id)), Some(host));
+	};
+	let clear = Rgba::TRANSPARENT.to_rgba8();
+	let red = Rgba::from_u32(0xff0000).to_rgba8();
+	let green = Rgba::from_u32(0x008000).to_rgba8();
+	for appearance in [ThemePref::Light, ThemePref::Dark] {
+		app.session.set_appearance(appearance);
+		focus(&mut app, LOCAL);
+		check(&app, "sample", "v2", clear);
+		check(&app, "remote-only", "v1", red);
+		assert_eq!(
+			app.ui
+				.node(app.ui.root())
+				.style()
+				.computed
+				.var_color("--probe-global"),
+			Some(Rgba::from_u32(0xff0000)),
+			"remote global CSS still applies"
+		);
+		focus(&mut app, host);
+		check(&app, "sample", "v1", red);
+	}
+
+	// Catalog and render replies can reach the window in either order. The
+	// intervening frame must not paint v1 with v3's CSS, or vice versa.
+	let update_catalog = |css| {
+		remote.replay(Reply::Plugins {
+			id:      0,
+			catalog: catalog(css),
+			plugin:  "css-probe".into(),
+		})
+	};
+	update_catalog(NEW_CSS);
+	frame(&mut app);
+	check(&app, "sample", "v1", clear);
+	widgets(&remote, "v3", NEW_CSS, &["sample", "remote-only"]);
+	frame(&mut app);
+	check(&app, "sample", "v3", green);
+	widgets(&remote, "v1", OLD_CSS, &["sample", "remote-only"]);
+	frame(&mut app);
+	check(&app, "sample", "v1", clear);
+	update_catalog(OLD_CSS);
+	frame(&mut app);
+	check(&app, "sample", "v1", red);
+	focus(&mut app, LOCAL);
+	check(&app, "sample", "v2", clear);
+	check(&app, "remote-only", "v1", red);
+
+	// Reinstall local after remote, reversing their registration order.
+	plugins::reload_one(&mut app, "css-probe");
+	land_reload(&mut app);
+	frame(&mut app);
+	check(&app, "sample", "v2", clear);
+	focus(&mut app, host);
+	check(&app, "sample", "v1", red);
 }
 
 /// What a headless frame does to the plugins at app time `ms`: moves their
@@ -186,6 +481,7 @@ fn a_window_timer_armed_by_one_plugin_reload_fires_as_time_passes() {
 	let entry = format!("{TICKING_WINDOW}\ntern.timer(100, tick)\n");
 	std::fs::write(dir.path().join("probe").join("window.luau"), entry).unwrap();
 	crate::plugins::reload_one(&mut app, "probe");
+	land_reload(&mut app);
 	assert_eq!(app.plugins.commands().len(), 0, "nothing is due at load");
 	for tick in 1..=3 {
 		plugin_frame(&mut app, 150.0 + f64::from(tick) * 150.0);
@@ -804,4 +1100,113 @@ fn lens_bar_selected_option_stays_legible_when_backdrop_flips() {
 		".mdl-ic must keep light theme dark-ink --fill-2 wash instead of flipping white: \
 		 {mdl_ic_bg:?}"
 	);
+}
+
+/// A window attached to a remote host whose service forwards connections
+/// for this login when `forward`; no link carries them.
+#[cfg(desktop)]
+fn remote_window(forward: bool) -> (super::Tern, crate::session::hosts::HostId) {
+	use crate::{
+		daemon::{
+			client::{self, Welcome},
+			identity::Identity,
+			remote::Service,
+			wire,
+		},
+		session::Session,
+		settings::Settings,
+	};
+
+	let mut app = super::Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	let (client, _) = client::recording(wire::VERSION, None);
+	let welcome = Welcome {
+		ids:      1 << 20,
+		layout:   None,
+		identity: Identity::local(),
+		conn:     1,
+		build:    None,
+		version:  wire::VERSION,
+		plugins:  None,
+		window:   None,
+	};
+	let host = app
+		.session
+		.attach_client("box", client, welcome)
+		.expect("a host");
+	app.session
+		.set_host_service(host, Service { forward, ..Service::default() });
+	(app, host)
+}
+
+/// Only a link to the `localhost` of a remote host that forwards
+/// connections offers its page to the default browser through a port here,
+/// first when a click does that too.
+#[cfg(desktop)]
+#[test]
+fn a_remote_localhost_link_offers_to_forward_its_port() {
+	use crate::{
+		session::hosts::{LOCAL, tagged},
+		settings::LinkTarget,
+	};
+
+	let offered = |app: &super::Tern, host, url: &str| {
+		super::menus::link_items(app, tagged(host, 1), url.to_owned(), false, LinkTarget::Tern)
+			.iter()
+			.position(|item| item.label == "Forward port and open in default browser")
+	};
+	let page = "http://localhost:5173/app?x=1";
+	let (app, host) = remote_window(false);
+	assert_eq!(offered(&app, host, page), None, "the host forwards nothing for this login");
+	let (mut app, host) = remote_window(true);
+	for url in [page, "http://127.0.0.1:5173", "http://[::1]:5173/"] {
+		assert!(offered(&app, host, url).is_some_and(|at| at > 0), "{url}");
+		assert_eq!(offered(&app, LOCAL, url), None, "{url} is this machine's");
+	}
+	assert_eq!(offered(&app, host, "http://example.com:5173/"), None);
+	assert_eq!(offered(&app, host, "https://localhost:5173/"), None);
+	app.session.settings.forward_localhost_links = true;
+	assert_eq!(offered(&app, host, page), Some(0));
+}
+
+/// With the setting on, a click on a remote host's `localhost` link goes to
+/// the forward (which here has no link to run over, and says so) and an ⌥
+/// one to a browser block; every other click opens a browser block as before.
+#[cfg(desktop)]
+#[test]
+fn clicks_forward_remote_localhost_links_only_with_the_setting_on() {
+	use stencil_ui::Modifiers;
+
+	use crate::session::hosts::{HostId, LOCAL, tagged};
+
+	#[derive(Debug, PartialEq, Eq)]
+	enum Went {
+		Block,
+		Forward,
+	}
+	fn click(app: &mut super::Tern, host: HostId, url: &str, alt: bool) -> Went {
+		let toasts = |app: &super::Tern| app.ui.query_all(".toast").expect("a selector").len();
+		let before = toasts(app);
+		let mods = Modifiers { alt, ..Modifiers::default() };
+		super::follow_link(app, tagged(host, 1), url, mods, true);
+		let forwarded = toasts(app) > before;
+		assert_ne!(app.session.browser_showing(url).is_some(), forwarded, "{url}: one place");
+		if forwarded {
+			Went::Forward
+		} else {
+			Went::Block
+		}
+	}
+
+	let (mut app, host) = remote_window(true);
+	assert!(!app.session.settings.forward_localhost_links, "off until asked for");
+	assert_eq!(click(&mut app, host, "http://localhost:1/", false), Went::Block);
+	app.session.settings.forward_localhost_links = true;
+	assert_eq!(click(&mut app, host, "http://localhost:2/", false), Went::Forward);
+	assert_eq!(click(&mut app, host, "http://localhost:3/", true), Went::Block);
+	assert_eq!(click(&mut app, LOCAL, "http://localhost:4/", false), Went::Block);
+	assert_eq!(click(&mut app, host, "https://example.com/", false), Went::Block);
+
+	let (mut app, host) = remote_window(false);
+	app.session.settings.forward_localhost_links = true;
+	assert_eq!(click(&mut app, host, "http://localhost:5/", false), Went::Block);
 }

@@ -68,7 +68,7 @@ pub use self::{
 	comments::{Comments, comments},
 	fill::{Excerpt, Fill, Part, fill, settle, settle_trackers},
 	job::{Checkpoint, Checkpoints, Job},
-	syntax::{HighlightStream, Lang, language, lookup},
+	syntax::{HighlightStream, Lang, language, lookup, user_languages},
 	tags::{Tags, tags},
 	token::{Exact, Lines, Run, Spans, Token, overlay},
 };
