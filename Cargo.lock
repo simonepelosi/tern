@@ -4057,6 +4057,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common 0.2.2",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 dependencies = [
@@ -4543,6 +4553,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-kem"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16c845dc1e952bf98a67f27a046bdeff42b5d99bd6594ea21dbe5b6d927bc305"
+dependencies = [
+ "hybrid-array",
+ "kem",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha3",
+ "shake",
+ "zeroize",
+]
+
+[[package]]
 name = "mlua"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4582,6 +4608,7 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -7225,6 +7252,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "shader-bench"
 version = "0.1.0"
 dependencies = [
@@ -7622,7 +7660,6 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
- "ureq",
  "wasmtime",
  "web-time",
 ]
@@ -7818,7 +7855,6 @@ dependencies = [
  "stencil-thread",
  "thiserror 2.0.21",
  "tracing",
- "ureq",
 ]
 
 [[package]]
@@ -8652,6 +8688,7 @@ dependencies = [
  "stencil-os",
  "stencil-sshkey",
  "stencil-thread",
+ "stencil-tls",
  "stencil-xml",
  "strum 0.28.0",
  "tempfile",
@@ -9200,7 +9237,10 @@ dependencies = [
  "libc",
  "parking_lot",
  "rayon",
+ "rcgen",
+ "rustls",
  "stencil-cfg",
+ "stencil-tls",
  "tracing",
  "ureq",
  "windows-sys 0.61.2",
@@ -9226,6 +9266,17 @@ dependencies = [
  "objc2-foundation",
  "stencil-i18n",
  "web-time",
+]
+
+[[package]]
+name = "stencil-tls"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "ml-kem",
+ "rcgen",
+ "rustls",
+ "zeroize",
 ]
 
 [[package]]

@@ -228,7 +228,7 @@ fn space<'scope>(
 		"browser" => expiring(lua, scope, browser::BrowserCx { app }),
 		#[cfg(desktop)]
 		"db" => expiring(lua, scope, db::DbCx { app }),
-		"settings" => expiring(lua, scope, settings::SettingsCx { app }),
+		"settings" => expiring(lua, scope, settings::SettingsCx { app, caller }),
 		#[cfg(desktop)]
 		"git" => expiring(lua, scope, git::GitCx { app, caller }),
 		"notebook" => expiring(lua, scope, notebook::NotebookCx { app }),

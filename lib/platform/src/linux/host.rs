@@ -914,6 +914,16 @@ impl Host {
 		Window { win: shared.server.open(shared, &options, Box::new(app)) }
 	}
 
+	/// Whether [`create_webview`](Self::create_webview) can make a page
+	/// without waiting for the engine's sandbox to be tried, which takes a
+	/// child process. The first call starts the trial on a worker; every
+	/// window gets an [`App::wake`](crate::App::wake) once it is done.
+	#[cfg(feature = "webview")]
+	pub fn webviews_ready(&self) -> bool {
+		let waker = Arc::clone(&self.win.shared.waker);
+		crate::webengine::engine::ready(move || waker.send(Message::WebReady))
+	}
+
 	/// Embeds a web view loading `url` (nothing while empty) at `rect`
 	/// (points), above the app's content and the views made before, its
 	/// cookies, storage and caches kept in `store`: a persistent store's

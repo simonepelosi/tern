@@ -10,7 +10,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use stencil_settings::settings;
 
 /// Secret-store account (`stencil_secrets::secrets()`) holding the
-/// self-hosted E2B API key.
+/// self-hosted E2B API key, tied to [`SelfHosted::api`]
+/// ([`super::secret`]).
 pub const API_KEY_ACCOUNT: &str = "e2b-api-key";
 
 /// The fewest idle minutes before a machine pauses.
@@ -170,10 +171,10 @@ pub struct SelfHosted {
 }
 
 impl SelfHosted {
-	/// `api_url` when set, else `https://api.<domain>`; `None` when neither
-	/// is set.
+	/// `api_url` when set, else `https://api.<domain>`, without a trailing
+	/// slash; `None` when neither is set.
 	pub fn api(&self) -> Option<String> {
-		let url = self.api_url.trim();
+		let url = self.api_url.trim().trim_end_matches('/');
 		if !url.is_empty() {
 			return Some(url.to_owned());
 		}

@@ -25,7 +25,7 @@ flume.workspace = true
 getrandom.workspace = true
 sha2.workspace = true
 stencil-os.workspace = true
-stencil-thread.workspace = true
+stencil-thread = { workspace = true, features = ["ureq"] }
 tar.workspace = true
 tempfile.workspace = true
 ureq.workspace = true

@@ -1,39 +1,39 @@
-# The ask tool's form inline at the end of the chat (Reader): an accent-washed card under the turn, `ask` and how many are answered at its head, the question being answered open on the raised face (the replay buffer's context and its textarea, then typed into), every other question folded to its answer or up to four option pills (`+2` past them), Cancel, Note and Submit under a hairline at its foot; the composer folded to its row below, its placeholder saying typing there skips the questions. Then the policy radios open with the textarea folded to its answer, a pill picked on the folded tests, the tests open; a click on the folded composer and a draft (the warning under the questions, the `skips ask` chip and Skip & send); Shift+Tab back to the card (the composer folds again, its draft kept); the draft sent, the ask gone and the interruption in its tool card. Then Spine and Console, the policy open and the draft typed.
+# The ask tool's form docked over the composer (Reader): one sheet in the composer's material, the question being answered open on it (the replay buffer's context and its textarea, then typed into), every other question folded to its answer or up to four option pills (`+2` past them), scrolling over a footer that counts the answers beside Cancel and Submit; the composer folded to its row below. Then the policy radios open with the textarea folded to its answer, a pill picked on the folded tests, the tests open; a click on the folded composer and a draft (the warning under the questions, the `skips ask` chip and Skip & send); Shift+Tab back to the card (the composer folds again, its draft kept); the draft sent, the ask gone and the interruption in its tool card. Then Spine and Console, the policy open and the draft typed.
 size 1315 912
 ready
-surface-play "goldens/fixtures/omp-ask.jsonl" until s:1#107
+surface-play "goldens/fixtures/omp-ask.jsonl" until s:1#110
 wait 300
 shot omp-ask
-surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#107 until s:1#184
+surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#110 until s:1#187
 wait 300
 shot omp-ask-policy
-surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#184 until s:1#186
+surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#187 until s:1#189
 wait 300
 shot omp-ask-tests
-surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#186 until s:1#237
+surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#189 until s:1#240
 wait 300
 shot omp-ask-skip
-surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#237 until s:1#238
+surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#240 until s:1#241
 wait 300
 shot omp-ask-back
-surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#238
+surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#241
 wait 300
 shot omp-ask-sent
 
 palette "Chat style: Spine"
 key Enter
-surface-play "goldens/fixtures/omp-ask.jsonl" until s:1#184
+surface-play "goldens/fixtures/omp-ask.jsonl" until s:1#187
 wait 300
 shot omp-ask-spine-policy
-surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#184 until s:1#237
+surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#187 until s:1#240
 wait 300
 shot omp-ask-spine-skip
 
 palette "Chat style: Console"
 key Enter
-surface-play "goldens/fixtures/omp-ask.jsonl" until s:1#184
+surface-play "goldens/fixtures/omp-ask.jsonl" until s:1#187
 wait 300
 shot omp-ask-console-policy
-surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#184 until s:1#237
+surface-play "goldens/fixtures/omp-ask.jsonl" from s:1#187 until s:1#240
 wait 300
 shot omp-ask-console-skip

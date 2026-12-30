@@ -19,9 +19,16 @@
 //! the hybrid one, which a pin of the legacy key accepts before the
 //! cutoff ([`Presented::alias`]).
 //!
-//! A full hybrid handshake's server flight (about 4.6 KB) exceeds QUIC's
-//! anti-amplification budget, so it takes a round trip more than an
-//! Ed25519 one; resumed sessions do not.
+//! The key exchange is X25519MLKEM768 ([`stencil_tls::provider`]), so what
+//! is recorded today stays unreadable to a later quantum computer, and
+//! X25519 with a peer from before it ([`Conn::key_exchange`]). The client's
+//! hello carries a share of each and takes two datagrams, which may arrive
+//! apart, out of order or one without the other.
+//!
+//! QUIC lets a server answer an unproven address with three times what it
+//! heard. Two datagrams allow a hybrid node's whole flight (about 6 KB), so
+//! a full handshake takes one round trip; a client from before the key
+//! exchange sends one datagram, and its full handshake takes two.
 
 use std::{fmt, io, sync::Arc, time::Duration};
 
@@ -58,6 +65,7 @@ use rustls::{
 use sha2::{Digest as _, Sha256};
 use stencil_encoding::base64::{Engine as _, STANDARD_NO_PAD};
 use stencil_i18n::tr;
+use stencil_tls::provider;
 
 use crate::{Conn, NodeId, ProofDomain, hybrid, id::ED25519_SPKI};
 #[cfg(feature = "server")]
@@ -408,12 +416,14 @@ fn client_sessions(cutoff: Cutoff) -> Arc<Sessions<dyn ClientSessionStore>> {
 }
 
 impl ClientSessionStore for Sessions<dyn ClientSessionStore> {
-	fn set_kx_hint(&self, server_name: ServerName<'static>, group: NamedGroup) {
-		self.current().set_kx_hint(server_name, group);
-	}
+	/// Not kept: every hello offers the hybrid key exchange with X25519
+	/// beside it, which costs an older server no round trip. The hint would
+	/// offer X25519 alone to a server that took it once, and cost the server
+	/// a round trip once it is updated.
+	fn set_kx_hint(&self, _server_name: ServerName<'static>, _group: NamedGroup) {}
 
-	fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<NamedGroup> {
-		self.current().kx_hint(server_name)
+	fn kx_hint(&self, _server_name: &ServerName<'_>) -> Option<NamedGroup> {
+		None
 	}
 
 	fn set_tls12_session(&self, server_name: ServerName<'static>, value: Tls12ClientSessionValue) {
@@ -470,11 +480,6 @@ impl StoresServerSessions for Sessions<dyn StoresServerSessions> {
 /// `opts`'s ALPNs as rustls takes them.
 fn alpns(opts: &TlsOpts) -> Vec<Vec<u8>> {
 	opts.alpns.iter().map(|alpn| alpn.to_vec()).collect()
-}
-
-/// The crypto provider both sides use.
-fn provider() -> Arc<CryptoProvider> {
-	Arc::new(rustls::crypto::ring::default_provider())
 }
 
 /// Transport settings: keep-alives, the idle timeout that declares a path
@@ -567,18 +572,18 @@ fn congestion() -> Arc<noq::congestion::CubicConfig> {
 /// When rustls rejects the key.
 #[cfg(feature = "server")]
 pub fn server_config(host: &NodeKey, opts: &TlsOpts) -> io::Result<noq::ServerConfig> {
-	server_config_on(host, opts, &Cutoff::system(opts.legacy_until))
+	server_config_on(host, opts, &Cutoff::system(opts.legacy_until), provider())
 }
 
-/// [`server_config`] under `cutoff`.
+/// [`server_config`] under `cutoff`, with `provider`'s key exchanges.
 #[cfg(feature = "server")]
 fn server_config_on(
 	host: &NodeKey,
 	opts: &TlsOpts,
 	cutoff: &Cutoff,
+	provider: Arc<CryptoProvider>,
 ) -> io::Result<noq::ServerConfig> {
 	let tls_error = |e: rustls::Error| io::Error::other(e.to_string());
-	let provider = provider();
 	let certs = NodeCerts::of(host, cutoff.clone(), &provider).map_err(tls_error)?;
 	let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
 		.with_protocol_versions(&[&rustls::version::TLS13])
@@ -901,7 +906,8 @@ pub fn client_config(
 	seen: Arc<Mutex<Option<Presented>>>,
 	opts: &TlsOpts,
 ) -> io::Result<noq::ClientConfig> {
-	quic_client(Trust::Fingerprints(trusted), seen, opts, &Cutoff::system(opts.legacy_until))
+	let cutoff = Cutoff::system(opts.legacy_until);
+	quic_client(Trust::Fingerprints(trusted), seen, opts, &cutoff, provider())
 }
 
 /// A discovery probe's QUIC settings.
@@ -918,17 +924,18 @@ pub fn probe_config(
 	seen: Arc<Mutex<Option<Presented>>>,
 	opts: &TlsOpts,
 ) -> io::Result<noq::ClientConfig> {
-	quic_client(Trust::Any, seen, opts, &Cutoff::system(opts.legacy_until))
+	quic_client(Trust::Any, seen, opts, &Cutoff::system(opts.legacy_until), provider())
 }
 
-/// [`client_config`] or [`probe_config`], trusting `trust` under `cutoff`.
+/// [`client_config`] or [`probe_config`], trusting `trust` under `cutoff`,
+/// with `provider`'s key exchanges.
 fn quic_client(
 	trust: Trust,
 	seen: Arc<Mutex<Option<Presented>>>,
 	opts: &TlsOpts,
 	cutoff: &Cutoff,
+	provider: Arc<CryptoProvider>,
 ) -> io::Result<noq::ClientConfig> {
-	let provider = provider();
 	let verifier = Pinned {
 		trust,
 		seen,
@@ -1049,7 +1056,10 @@ mod tests {
 	use std::net::{Ipv4Addr, SocketAddr};
 
 	use super::*;
-	use crate::{KeyFiles, testing::shim::Shim};
+	use crate::{
+		KeyFiles,
+		testing::shim::{Fault, Shim},
+	};
 
 	#[test]
 	fn seeded_keys_mix_both_inputs_and_keep_existing_keys() {
@@ -1222,6 +1232,105 @@ mod tests {
 			.expect("incoming")
 			.await
 			.map(Conn::from)
+	}
+
+	/// The provider of a node from before the post-quantum key exchange.
+	fn classical_only() -> Arc<CryptoProvider> {
+		let mut provider = CryptoProvider::clone(&provider());
+		provider
+			.kx_groups
+			.retain(|group| group.name() != NamedGroup::X25519MLKEM768);
+		Arc::new(provider)
+	}
+
+	/// An endpoint with `key` on loopback whose node has `provider`.
+	fn serve_with(key: &NodeKey, provider: Arc<CryptoProvider>) -> noq::Endpoint {
+		let cutoff = Cutoff::system(u64::MAX);
+		let config = server_config_on(key, &node_opts(), &cutoff, provider).expect("server config");
+		noq::Endpoint::server(config, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind")
+	}
+
+	/// The settings of a client with `provider` that trusts `key`.
+	fn trusting(key: &NodeKey, provider: Arc<CryptoProvider>) -> noq::ClientConfig {
+		let trust = Trust::Fingerprints(vec![key.fingerprint().to_owned()]);
+		let cutoff = Cutoff::system(u64::MAX);
+		quic_client(trust, Arc::default(), &node_opts(), &cutoff, provider).expect("client config")
+	}
+
+	#[tokio::test]
+	async fn nodes_agree_on_the_post_quantum_key_exchange_and_x25519_with_one_from_before_it() {
+		let key = NodeKey::generate_ephemeral().expect("key");
+		let (hybrid, classical) = (NamedGroup::X25519MLKEM768, NamedGroup::X25519);
+		for (dialer, host, group) in [
+			(provider(), provider(), hybrid),
+			(provider(), classical_only(), classical),
+			(classical_only(), provider(), classical),
+		] {
+			let server = serve_with(&key, host);
+			let client = client();
+			let dialing = client
+				.connect_with(trusting(&key, dialer), server.local_addr().expect("addr"), "node")
+				.expect("dial");
+			let (dialed, accepted) = tokio::join!(dialing, accept(&server));
+			let dialed = Conn::from(dialed.expect("dialed"));
+			assert_eq!(dialed.key_exchange(), Some(group), "the dialer's");
+			assert_eq!(accepted.expect("accepted").key_exchange(), Some(group), "the server's");
+		}
+	}
+
+	/// The hello's two datagrams allow the server its whole flight, and one
+	/// from before the post-quantum key exchange answers the X25519 share
+	/// rather than ask for another hello.
+	#[tokio::test]
+	async fn a_full_handshake_takes_one_round_trip() {
+		const ONE_WAY: Duration = Duration::from_millis(150);
+		let key = NodeKey::generate_ephemeral().expect("key");
+		for host in [provider(), classical_only()] {
+			let server = serve_with(&key, host);
+			let shim = Shim::start(server.local_addr().expect("addr"))
+				.await
+				.expect("shim");
+			shim.set_latency(ONE_WAY);
+			let client = client();
+			let config = trusting(&key, provider());
+			let start = tokio::time::Instant::now();
+			let dialing = client
+				.connect_with(config, shim.addr(), "node")
+				.expect("dial");
+			let dialed = async { (dialing.await, start.elapsed()) };
+			let ((dialed, took), accepted) = tokio::join!(dialed, accept(&server));
+			let group = Conn::from(dialed.expect("dialed")).key_exchange();
+			accepted.expect("accepted");
+			assert!(took < ONE_WAY * 4, "{group:?}: under two round trips, not {took:?}");
+		}
+	}
+
+	/// Either datagram of the hello may be lost: the server acknowledges the
+	/// other, so the lost one goes again within a few round trips instead of
+	/// after the second an unanswered dial waits.
+	#[tokio::test]
+	async fn a_dial_survives_the_loss_of_either_half_of_its_hello() {
+		let key = NodeKey::generate_ephemeral().expect("key");
+		for half in [1, 2] {
+			let server = serve(&key);
+			let shim = Shim::start(server.local_addr().expect("addr"))
+				.await
+				.expect("shim");
+			shim.set(Fault::Lose(half));
+			let client = client();
+			let config = trusting(&key, provider());
+			let start = tokio::time::Instant::now();
+			let dialing = client
+				.connect_with(config, shim.addr(), "node")
+				.expect("dial");
+			let (dialed, accepted) = tokio::join!(dialing, accept(&server));
+			let took = start.elapsed();
+			let dialed = Conn::from(dialed.expect("dialed"));
+			accepted.expect("accepted");
+			assert_eq!(dialed.key_exchange(), Some(NamedGroup::X25519MLKEM768));
+			assert_eq!(shim.dropped(), (1, 0), "datagram {half} was lost");
+			assert!(took < Duration::from_millis(900), "datagram {half} lost: {took:?}");
+		}
 	}
 
 	#[tokio::test]
@@ -1475,7 +1584,8 @@ mod tests {
 		let (server_now, client_now) = (Arc::new(AtomicU64::new(50)), Arc::new(AtomicU64::new(50)));
 		let key = NodeKey::generate_ephemeral().expect("key");
 		let opts = node_opts();
-		let config = server_config_on(&key, &opts, &clock(&server_now)).expect("server config");
+		let config =
+			server_config_on(&key, &opts, &clock(&server_now), provider()).expect("server config");
 		let server =
 			noq::Endpoint::server(config, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind");
 		let accepting = server.clone();
@@ -1492,8 +1602,8 @@ mod tests {
 			conns.len()
 		});
 		let trusted = Trust::Fingerprints(vec![key.fingerprint().to_owned()]);
-		let config =
-			quic_client(trusted, Arc::default(), &opts, &clock(&client_now)).expect("client config");
+		let config = quic_client(trusted, Arc::default(), &opts, &clock(&client_now), provider())
+			.expect("client config");
 		let client = client();
 		let addr = server.local_addr().expect("addr");
 		// A dial that hears the server's ready byte (its tickets came

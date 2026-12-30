@@ -2813,7 +2813,7 @@ fn cloud_recovery(
 			settings
 				.self_hosted
 				.api()
-				.is_some_and(|current| current.trim_end_matches('/') == api)
+				.is_some_and(|current| current == *api)
 		},
 		_ => false,
 	};

@@ -142,7 +142,7 @@ impl Canvas {
 			*cursor += 1;
 			let (scene, cmd) = read(at);
 			parent.pending = None;
-			let hash = self.damage.hashes.cmd[at];
+			let hash = self.damage.hashes.command(at);
 			match cmd {
 				Cmd::PopLayer => break,
 				Cmd::PushClip(rect, radii) => self.affine_clip(parent, map, *rect, *radii, how),

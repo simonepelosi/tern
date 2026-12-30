@@ -2055,16 +2055,7 @@ impl Document {
 		self.styles.container_sizes.get_mut().clear();
 		self.styles.selection_cache.clear();
 		self.styles.walk.forget_shared();
-		let scope_attr = Atom::new(SCOPE_ATTR);
-		let mut roots: SmallVec<[NodeId; 4]> = SmallVec::new();
-		for (id, n) in self.nodes.iter() {
-			if n.is_text() || n.pseudo.is_some() || n.attrs.is_empty() {
-				continue;
-			}
-			if with_attribute_text(n.attr(scope_attr), |v| v == Some(scope)) {
-				roots.push(id);
-			}
-		}
+		let roots: SmallVec<[NodeId; 4]> = self.scope_roots(scope).into();
 		for root in roots {
 			self.nodes[root].style.cache.full_below = true;
 			self.mark_own_style(root);

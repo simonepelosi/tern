@@ -43,7 +43,7 @@ use smallvec::SmallVec;
 use stencil_hash::HashMap;
 
 use crate::{
-	Document, Node, NodeId,
+	ComputedStyle, Document, Node, NodeId, Tag,
 	css::{Keyword as K, Length, Property as P, Value},
 	gfx, layout, style,
 };
@@ -266,10 +266,30 @@ impl VisibilityState {
 	}
 }
 
+/// The used `content-visibility` of an element of `tag` styled `style`.
+///
+/// It is `visible` where size containment does not apply: inline elements,
+/// `display: contents`, table rows and row groups lay their contents out in
+/// another box, and replaced elements and fields hold none. Layout,
+/// invalidation and style all read it here: a change below an element that
+/// only one of them takes for skipped would never reach layout.
+pub fn used(tag: Option<Tag>, style: &ComputedStyle) -> K {
+	let value = style.keyword(P::ContentVisibility).unwrap_or(K::Visible);
+	if value == K::Visible
+		|| matches!(tag, Some(Tag::Input | Tag::Textarea | Tag::Img | Tag::Svg))
+		|| matches!(
+			style.keyword(P::Display).unwrap_or(K::Inline),
+			K::Inline | K::Contents | K::TableRowGroup | K::TableHeaderGroup | K::TableRow
+		) {
+		return K::Visible;
+	}
+	value
+}
+
 /// Whether `node`'s contents are skipped (`content-visibility: hidden`, or
 /// `auto` while not relevant): nothing below it lays out.
 pub fn skips(node: &Node) -> bool {
-	node.visibility.skipped || node.style.computed.is(P::ContentVisibility, K::Hidden)
+	node.visibility.skipped || used(node.tag(), &node.style.computed) == K::Hidden
 }
 
 /// Least reach (px) a clip extends each way however small it is.
@@ -1050,13 +1070,13 @@ fn set_skipped(doc: &mut Document, id: NodeId, skipped: bool) {
 	}
 }
 
-/// Records `node`'s new computed `content-visibility` (`was` → `is`): an
+/// Records `node`'s new [`used`] `content-visibility` (`was` → `is`): an
 /// element turning `auto` starts skipped (its first layout as a placeholder
 /// costs nothing; the check that follows lays out the relevant ones), one
 /// leaving it lays out its contents.
-pub fn styled(doc: &mut Document, node: NodeId, was: Option<K>, is: Option<K>) {
-	let auto = is == Some(K::Auto);
-	if auto != (was == Some(K::Auto)) {
+pub fn styled(doc: &mut Document, node: NodeId, was: K, is: K) {
+	let auto = is == K::Auto;
+	if auto != (was == K::Auto) {
 		let v = &mut doc.nodes[node].visibility;
 		v.skipped = auto;
 		v.activated = false;
@@ -1072,7 +1092,7 @@ pub fn styled(doc: &mut Document, node: NodeId, was: Option<K>, is: Option<K>) {
 		}
 		restructured(doc, node);
 	}
-	style::content_visibility_changed(doc, node, matches!(is, Some(K::Auto | K::Hidden)));
+	style::content_visibility_changed(doc, node, is != K::Visible);
 	doc.visibility.moved(node, &mut doc.nodes[node].visibility);
 }
 

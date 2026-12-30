@@ -13,9 +13,15 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+- **Post-quantum encryption**: once both devices are updated, recorded remote sessions stay unreadable to future quantum computers; `tern remote doctor` shows if a host has it
+- With Background profiling on, Settings › Advanced › Digest endpoint sends a summary of where Tern spends its time to a URL of yours every 12 hours
+
 ### Changed
 
 - **Shared sessions across windows**: desktop windows share all active sessions live, each new window starts a freshly named session, closing a window detaches it without ending sessions, and relaunching opens one window with every active session
+- The API key of a self-hosted cloud needs entering once more in Settings › Hosts: Tern now keeps it for that server alone, so a plugin or an edited settings file cannot send it elsewhere
 - Each tab remembers its own Files pane width
 - Relayout on close also evens out the blocks left behind when one is parked or moved to another tab, session or window
 
@@ -25,9 +31,23 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- Reconnecting or waking panes whose programs bring many stylesheets could freeze the window when a lot was open
+- A window could freeze for seconds when very many animated labels or indicators showed in one place
+- Chats and surfaces that give an element `display: contents` or `inline` could freeze the window or miss updates inside it
+- With MSAA on in Settings › Advanced › Rendering, windows could freeze for several seconds as they opened, above all after an update
+- Turning on MSAA or changing its level in Settings › Advanced › Rendering could freeze Tern for several seconds when it draws with OpenGL
+- On Linux and Windows, Tern could freeze when its window changed size while a slow graphics driver was still showing a frame
+- Opening the first browser block could freeze Tern on Linux for several seconds on a busy machine
+- Closing or switching away from a video or audio file could freeze the window
+- A plugin reading its saved values while the disk was slow to answer could freeze the window
+- A plugin that loads its modules inside a handler could freeze the window while the disk was slow to answer
+
 #### omp & agent chats
 
+- omp's questions rise out of the composer like approvals and secret prompts, instead of a tinted card at the end of the chat (needs the latest omp)
 - Opening, expanding, scrolling and moving the pointer over a long Bash command, such as an inline script, no longer stutters
+- Switching to or away from Tern's window, or starting a performance report, stuttered with a long chat open
+- Very long chats with thousands of thoughts no longer stutter with every new message
 
 ## 1.0.7
 

@@ -11,8 +11,11 @@ use std::{
 	time::Duration,
 };
 
-use noq::{ConnectionError, PathId, PathStats, RecvStream, SendStream, VarInt};
-use rustls::pki_types::CertificateDer;
+use noq::{
+	ConnectionError, PathId, PathStats, RecvStream, SendStream, VarInt,
+	crypto::rustls::HandshakeData,
+};
+use rustls::{NamedGroup, pki_types::CertificateDer};
 use tokio::{
 	io::{AsyncRead, AsyncWrite, ReadBuf},
 	sync::watch,
@@ -314,12 +317,18 @@ impl Conn {
 	/// The ALPN protocol the handshake agreed on (`None` before it did, or
 	/// without one).
 	pub fn alpn(&self) -> Option<Vec<u8>> {
-		self
-			.quic
-			.handshake_data()?
-			.downcast::<noq::crypto::rustls::HandshakeData>()
-			.ok()?
-			.protocol
+		self.handshake_data()?.protocol
+	}
+
+	/// The key exchange the handshake agreed on (`None` before it did):
+	/// X25519MLKEM768, or X25519 with a peer from before it.
+	pub fn key_exchange(&self) -> Option<NamedGroup> {
+		self.handshake_data()?.negotiated_key_exchange_group
+	}
+
+	/// What the TLS handshake agreed on.
+	fn handshake_data(&self) -> Option<Box<HandshakeData>> {
+		self.quic.handshake_data()?.downcast().ok()
 	}
 
 	/// The peer's UDP address on the path carrying the connection; `None`

@@ -175,6 +175,10 @@ pub enum Message {
 	/// An `ABHost` background thread heard something (`agent::drain`).
 	#[cfg(feature = "webview")]
 	WebHost,
+	/// Web views can be made now
+	/// ([`Host::webviews_ready`](crate::Host::webviews_ready)).
+	#[cfg(feature = "webview")]
+	WebReady,
 }
 
 /// Wakes the event loop from any thread with [`Message`]s.
@@ -584,6 +588,12 @@ impl Shared {
 				},
 				#[cfg(feature = "webview")]
 				Message::WebHost => crate::webengine::agent::drain(),
+				#[cfg(feature = "webview")]
+				Message::WebReady => {
+					for win in self.all_windows() {
+						win.wake();
+					}
+				},
 			}
 		}
 	}

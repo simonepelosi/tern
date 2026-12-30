@@ -8,7 +8,9 @@
 //!   address, which stands for one node);
 //! - at most [`GateOpts::max_pending`] connections are between their first
 //!   packet and the end of their pre-authentication at once, the others are
-//!   refused;
+//!   refused, and so is what a refused dial sent besides: its hello takes two
+//!   datagrams, and one that arrives after the refusal would pass for a dial of
+//!   its own and hold a slot for a handshake that never completes;
 //! - one absolute deadline, [`GateOpts::pre_auth`], covers the handshake and
 //!   the application's authentication, its denial included; a connection past
 //!   it is closed `1 too slow` and counted as a failure ([`Gate::preauth`]).
@@ -17,7 +19,7 @@
 //! a stopping server can tell each that it will be back ([`Gate::stop`]).
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, VecDeque},
 	fmt, io,
 	net::{IpAddr, SocketAddr},
 	sync::{
@@ -40,6 +42,10 @@ use crate::{
 /// embedding application passes to [`Gate::stop`] (and may give its
 /// runtime's shutdown).
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
+/// How many refused dials the gate remembers ([`Gate::refuse`]): the rest of
+/// a dial's hello arrives right behind its first datagram, so only a flood
+/// pushes one out sooner.
+const REFUSED: usize = 256;
 
 /// The gate's bounds, chosen by the embedding application when it makes
 /// its [`Gate`]; [`Default`] is what a server facing the internet wants.
@@ -199,6 +205,9 @@ pub struct Gate {
 	pre_auth:   Duration,
 	/// [`GateOpts::deny_delay`].
 	deny_delay: Duration,
+	/// The dials refused last, oldest first, by the connection id each one's
+	/// first packets carry: at most [`REFUSED`].
+	refused:    Mutex<VecDeque<noq::ConnectionId>>,
 	/// Authenticated connections, to close when the server stops.
 	live:       Mutex<HashMap<u64, Conn>>,
 	/// The next key in `live`.
@@ -213,6 +222,7 @@ impl Gate {
 			pending:    Semaphore::new(opts.max_pending),
 			pre_auth:   opts.pre_auth,
 			deny_delay: opts.deny_delay,
+			refused:    Mutex::default(),
 			live:       Mutex::new(HashMap::new()),
 			next:       AtomicU64::new(0),
 		})
@@ -225,22 +235,38 @@ impl Gate {
 	}
 
 	/// Hands each connection `endpoint` accepts to `on`, refusing
-	/// rate-limited sources, until the endpoint closes. `on` runs on the
-	/// loop: it spawns the connection's task (under the application's own
-	/// tracing span), which calls [`Gate::preauth`].
+	/// rate-limited sources and the rest of dials already refused, until the
+	/// endpoint closes. `on` runs on the loop: it spawns the connection's task
+	/// (under the application's own tracing span), which calls
+	/// [`Gate::preauth`].
 	pub async fn accept(&self, endpoint: &noq::Endpoint, on: impl Fn(Arriving)) {
 		while let Some(incoming) = endpoint.accept().await {
 			let peer = incoming.remote_address();
-			if self
+			let blocked = self
 				.limiter
 				.lock()
-				.blocked(peer.ip().into(), Instant::now())
-			{
-				incoming.refuse();
+				.blocked(peer.ip().into(), Instant::now());
+			if blocked || self.refused.lock().contains(&incoming.orig_dst_cid()) {
+				self.refuse(incoming);
 				continue;
 			}
 			on(Arriving::from(incoming));
 		}
+	}
+
+	/// Refuses `incoming`, and whatever else arrives of the same dial.
+	fn refuse(&self, incoming: noq::Incoming) {
+		let dial = incoming.orig_dst_cid();
+		{
+			let mut refused = self.refused.lock();
+			if !refused.contains(&dial) {
+				if refused.len() == REFUSED {
+					refused.pop_front();
+				}
+				refused.push_back(dial);
+			}
+		}
+		incoming.refuse();
 	}
 
 	/// Takes `arriving` through pre-authentication: a pending slot (none
@@ -260,7 +286,7 @@ impl Gate {
 		Fut: Future<Output = Result<T, E>>,
 	{
 		let Ok(permit) = self.pending.try_acquire() else {
-			arriving.refuse();
+			self.refuse(arriving.incoming);
 			return Err(PreAuthError::Refused);
 		};
 		let mut held = None;
@@ -408,7 +434,7 @@ pub fn bind_dual_stack(
 
 #[cfg(test)]
 mod tests {
-	use tokio::sync::mpsc;
+	use tokio::{net::UdpSocket, sync::mpsc};
 
 	use super::*;
 	use crate::{
@@ -542,6 +568,48 @@ mod tests {
 			Ok(conn) => held.push(conn),
 			Err(error) => panic!("the freed slot went unused: {error}"),
 		}
+	}
+
+	/// The second datagram of a refused dial's hello, arriving once a slot is
+	/// free again, is refused too: a server that took it for a new dial would
+	/// hold the slot until its deadline.
+	#[tokio::test]
+	async fn the_rest_of_a_refused_dial_takes_no_slot() {
+		let (server, client, config) = endpoints();
+		let addr = server.local_addr().expect("addr");
+		let gate = Gate::new(GateOpts {
+			max_pending: 1,
+			pre_auth: Duration::from_secs(300),
+			..GateOpts::default()
+		});
+		let mut outcomes = serve(&gate, server);
+		let held = dial(&client, &config, addr).await.expect("the only slot");
+
+		// A dial to this test's own socket, which passes its hello on.
+		let between = UdpSocket::bind("127.0.0.1:0").await.expect("a socket");
+		let _dialing = client
+			.connect_with(config.clone(), between.local_addr().expect("addr"), NAME)
+			.expect("connect");
+		let mut buf = [0; 2048];
+		let mut hello = Vec::new();
+		while hello.len() < 2 {
+			let (len, _) = between.recv_from(&mut buf).await.expect("the hello");
+			hello.push(buf[..len].to_vec());
+		}
+		between.send_to(&hello[0], addr).await.expect("send");
+		assert_eq!(outcomes.recv().await.expect("an outcome").how, "refused");
+
+		held.close(0u32.into(), b"bye");
+		assert_eq!(outcomes.recv().await.expect("an outcome").how, "auth");
+		between.send_to(&hello[1], addr).await.expect("send");
+		// Two answers from the server: one refusal for each datagram.
+		for _ in 0..2 {
+			while between.recv_from(&mut buf).await.expect("an answer").1 != addr {}
+		}
+		assert!(outcomes.try_recv().is_err(), "the rest of the hello passed for a dial");
+		dial(&client, &config, addr)
+			.await
+			.expect("the slot is free");
 	}
 
 	#[tokio::test]

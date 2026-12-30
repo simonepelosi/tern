@@ -542,6 +542,66 @@ fn ancestor_change_before_scope_pseudo_invalidates_scoped_subjects() {
 }
 
 #[test]
+fn an_ancestor_change_re_matches_scope_roots_not_what_is_below() {
+	let mut doc = doc_with(
+		"@scope (.edge) {
+			html.inactive :scope { margin-left: 4px }
+		}
+		@scope (.side .card, #pinned) to (.stop) {
+			html.inactive :scope { margin-left: 6px }
+			html.inactive :scope > .item { margin-top: 7px }
+		}",
+	);
+	let html = doc.root();
+	let body = doc.body();
+	let edge = el(&mut doc, body, Tag::Div, "edge");
+	let nested = el(&mut doc, edge, Tag::Div, "edge");
+	let side = el(&mut doc, body, Tag::Div, "side");
+	let card = el(&mut doc, side, Tag::Div, "card");
+	let item = el(&mut doc, card, Tag::Div, "item");
+	let pinned = el(&mut doc, body, Tag::Div, "");
+	doc.set_attr(pinned, "id", "pinned");
+	let plain = el(&mut doc, body, Tag::Div, "log");
+	for _ in 0..20 {
+		el(&mut doc, plain, Tag::Span, "line");
+	}
+	let margins = |doc: &mut Document| {
+		[
+			px(&style(doc, edge), Property::MarginLeft),
+			px(&style(doc, nested), Property::MarginLeft),
+			px(&style(doc, card), Property::MarginLeft),
+			px(&style(doc, item), Property::MarginTop),
+			px(&style(doc, pinned), Property::MarginLeft),
+		]
+	};
+	assert_eq!(margins(&mut doc), [0.0; 5]);
+
+	let mut want = vec![html, edge, nested, card, item, pinned];
+	want.sort();
+	for on in [true, false] {
+		let mut restyled = restyled_by(&mut doc, |doc| {
+			doc.toggle_class(html, "inactive", on);
+		});
+		restyled.sort();
+		assert_eq!(restyled, want, "only the roots and the items below them re-match");
+		let values = if on {
+			[4.0, 4.0, 6.0, 7.0, 6.0]
+		} else {
+			[0.0; 5]
+		};
+		assert_eq!(margins(&mut doc), values);
+	}
+
+	// An element that becomes a root while the class is on takes the rule,
+	// and loses it with its class.
+	doc.add_class(html, "inactive");
+	doc.add_class(plain, "edge");
+	assert_eq!(px(&style(&mut doc, plain), Property::MarginLeft), 4.0);
+	doc.remove_class(plain, "edge");
+	assert_eq!(px(&style(&mut doc, plain), Property::MarginLeft), 0.0);
+}
+
+#[test]
 fn saturated_descendant_keys_keep_scope_matching_and_other_keys_precise() {
 	let mut doc = doc_with(
 		".gate *, [data-mode] *, #panel * { padding-right:1px }
@@ -6083,4 +6143,74 @@ fn scoped_bucket_partition_matches_and_removes_cleanly() {
 	assert_eq!(px(&doc.nodes[sa_item].style.computed, Property::MarginLeft), 1.0);
 	assert_eq!(px(&doc.nodes[sa_item].style.computed, Property::MarginTop), 0.0);
 	assert_eq!(px(&doc.nodes[sb_item].style.computed, Property::MarginTop), 0.0);
+}
+
+/// Installing and dropping a program's sheets finds the scope's roots without
+/// walking the document: a surface may bring many sheets, and all of them
+/// come and go at once when its view remounts.
+#[test]
+fn scoped_sheets_come_and_go_without_walking_the_document() {
+	let mut doc = Document::new();
+	let (_, inside, outside, other) = scoped_tree(&mut doc);
+	restyle(&mut doc);
+	let walks = || crate::tree::NODE_WALKS.with(std::cell::Cell::take);
+	let names: Vec<String> = (0..20).map(|i| format!("p{i}")).collect();
+
+	walks();
+	for (i, name) in names.iter().enumerate() {
+		let css = format!(".x{{color:rgb({},0,0)}}", i + 1);
+		assert!(doc.replace_scoped_sheet(name, &css, "s1").is_empty());
+	}
+	assert_eq!(walks(), 0, "installing scoped sheets walked every node");
+	assert_eq!([inside, outside, other].map(|n| red(&mut doc, n)), [20, 0, 0]);
+
+	walks();
+	for name in &names {
+		assert_eq!(doc.remove_sheet(name), 1);
+	}
+	assert_eq!(walks(), 0, "removing scoped sheets walked every node");
+	assert_eq!([inside, outside, other].map(|n| red(&mut doc, n)), [0, 0, 0]);
+}
+
+/// A scoped sheet's change reaches the roots carrying its scope at that
+/// moment, attached or not, and none that left it.
+#[test]
+fn a_scoped_sheets_change_follows_its_roots() {
+	let mut doc = Document::new();
+	let (root, inside, _, other) = scoped_tree(&mut doc);
+	let other_root = doc.parent(other).expect("a scope root");
+	let sheet = |doc: &mut Document, red: u8, scope: &str| {
+		let css = format!(".x{{color:rgb({red},0,0)}}");
+		assert!(doc.replace_scoped_sheet("p", &css, scope).is_empty());
+	};
+	sheet(&mut doc, 1, "s1");
+	assert_eq!([inside, other].map(|n| red(&mut doc, n)), [1, 0]);
+
+	// A second root joins the scope, then the first leaves it.
+	doc.set_attr(other_root, crate::SCOPE_ATTR, "s1");
+	restyle(&mut doc);
+	sheet(&mut doc, 2, "s1");
+	assert_eq!([inside, other].map(|n| red(&mut doc, n)), [2, 2]);
+	doc.remove_attr(root, crate::SCOPE_ATTR);
+	restyle(&mut doc);
+	let restyled = restyled_by(&mut doc, |doc| sheet(doc, 3, "s1"));
+	assert!(!restyled.contains(&inside), "a former root's content restyled");
+	assert_eq!([inside, other].map(|n| red(&mut doc, n)), [0, 3]);
+
+	// A root out of the document takes the change once it is back.
+	let body = doc.body();
+	doc.detach(other_root);
+	sheet(&mut doc, 4, "s1");
+	restyle(&mut doc);
+	doc.append(body, other_root);
+	assert_eq!(red(&mut doc, other), 4);
+
+	// Freed roots are forgotten; an empty scope is one like any other.
+	doc.remove(other_root);
+	doc.set_attr(root, crate::SCOPE_ATTR, "");
+	restyle(&mut doc);
+	sheet(&mut doc, 5, "");
+	assert_eq!(red(&mut doc, inside), 5);
+	assert_eq!(doc.remove_sheet("p"), 1);
+	assert_eq!(red(&mut doc, inside), 0);
 }

@@ -722,8 +722,8 @@ impl ChunkHashes {
 /// that anchor.
 #[derive(Debug, Default)]
 pub struct SceneHashes {
-	/// Per command: the command's own content (drawing commands and clips).
-	pub cmd:            Vec<u64>,
+	/// The command hashes are also the cache for the next pass.
+	cmd:                Vec<u64>,
 	/// Per `PushLayer` command: its subtree's raster content (raster
 	/// parameters plus every command inside, nested layers included),
 	/// independent of where the layer lies.
@@ -737,20 +737,15 @@ pub struct SceneHashes {
 	pub vibrant_below:  Vec<bool>,
 	/// Some layer of the scene has a backdrop.
 	pub backdrops:      bool,
-	/// [`Scene::stamp`] of the scene `kept` was computed from (0: none yet).
+	/// [`Scene::stamp`] of the scene hashed (0: none yet).
 	source:             u64,
-	/// `cmd` as the last full pass over that scene left it (a copy: `cmd` is
-	/// public), read for the commands the scene alone decides
-	/// ([`cmd_hash`]).
-	kept:               Vec<u64>,
 	/// Indices of that scene's fragment references ([`Cmd::Fragment`]),
 	/// ascending.
 	refs:               Vec<u32>,
 	/// Whether a pass over this recording reads live state.
 	live:               bool,
-	/// Fingerprint of the scene's own live image versions and slot hashes when
-	/// `kept` was populated (`None` when custom GPU nodes are present or not
-	/// yet recorded).
+	/// Fingerprint of the live image versions and slot values last hashed
+	/// (`None` when custom GPU nodes are present or not yet recorded).
 	live_key:           Option<u64>,
 	/// Last rebased affine transform and the hash of its exact bits.
 	affine:             Option<([u32; 16], u64)>,
@@ -781,6 +776,11 @@ impl std::fmt::Debug for OpenLayers {
 }
 
 impl SceneHashes {
+	/// Content hash of the command at `at`, relative to its enclosing layer.
+	pub(crate) fn command(&self, at: usize) -> u64 {
+		self.cmd[at]
+	}
+
 	/// Recomputes the hashes of `scene`, whose images are `images`.
 	///
 	/// An unchanged scene ([`Scene::stamp`]) rehashes only what reads
@@ -793,20 +793,15 @@ impl SceneHashes {
 		images: &HashMap<u64, ImageEntry>,
 		slots: &crate::slots::Slots,
 	) {
-		let n = scene.command_count();
 		let stamp = scene.stamp();
-		let same = self.source == stamp && self.kept.len() == n;
+		let same = self.source == stamp;
 		if same && !self.live {
-			// No command or layer depends on live state. Restore the public
-			// command stream without rewalking the stack or its segments.
-			self.cmd.clone_from(&self.kept);
 			return;
 		}
 		let current_live_key = if same {
 			if let Some(prev_key) = self.live_key {
 				let key = live_state_key(scene, images, slots);
 				if key == prev_key {
-					self.cmd.clone_from(&self.kept);
 					return;
 				}
 				Some(key)
@@ -816,13 +811,14 @@ impl SceneHashes {
 		} else {
 			None
 		};
-		self.source = stamp;
-		self.cmd.resize(n, 0);
-		self.layer.resize(n, 0);
-		self.end.resize(n, n);
-		self.backdrop_below.resize(n, false);
-		self.vibrant_below.resize(n, false);
+		let n = scene.command_count();
 		if !same {
+			self.source = stamp;
+			self.cmd.resize(n, 0);
+			self.layer.resize(n, 0);
+			self.end.resize(n, n);
+			self.backdrop_below.resize(n, false);
+			self.vibrant_below.resize(n, false);
 			for &at in &self.layers {
 				if at < n {
 					self.layer[at] = 0;
@@ -852,20 +848,22 @@ impl SceneHashes {
 			end += range.len();
 			let out = &mut self.cmd[start..end];
 			let cache = owner.cached_hashes.0.get();
-			let placed = cache.and_then(|cache| {
-				if same && cache.placed.is_some() {
-					Some(&self.kept[start..end])
-				} else {
-					cache.placed(owner, range.clone(), origin)
-				}
-			});
-			if let Some(hashes) = placed {
-				out.copy_from_slice(hashes);
+			let mut fold = |hashes: &[u64]| {
 				if let Some(parent) = open.last_mut() {
 					for &own in hashes {
 						parent.content.write_u64(own);
 					}
 				}
+			};
+			if same {
+				if cache.is_some_and(|cache| cache.placed.is_some()) {
+					// These commands and their raster origin don't read live state.
+					fold(out);
+					continue;
+				}
+			} else if let Some(hashes) = cache.and_then(|c| c.placed(owner, range.clone(), origin)) {
+				out.copy_from_slice(hashes);
+				fold(hashes);
 				continue;
 			}
 			let base = range.start;
@@ -925,7 +923,7 @@ impl SceneHashes {
 						has_nodes = true;
 						live_hash(owner, cmd, images, origin).expect("a live command hashes live state")
 					},
-					_ if same => self.kept[i],
+					_ if same => *cmd_out,
 					_ => cmd_hash(owner, cmd, base + j, origin, cache, &mut glyph_cursor),
 				};
 				*cmd_out = own;
@@ -947,9 +945,6 @@ impl SceneHashes {
 				Some(current_live_key.unwrap_or_else(|| live_state_key(scene, images, slots)));
 		} else {
 			self.live_key = None;
-		}
-		if !same || self.live_key.is_some() {
-			self.kept.clone_from(&self.cmd);
 		}
 	}
 
@@ -2025,12 +2020,11 @@ mod tests {
 		scene.append_cached(&std::sync::Arc::new(chunk));
 		scene.pop_layer();
 		let mut hashes = hashes_of(&scene);
-		for moved in [false, true] {
-			if moved {
+		for changed in [false, true] {
+			if changed {
 				scene.clear(stencil_color::Rgba8::TRANSPARENT);
 				scene.fill(rect, Radii::ZERO, &Paint::Solid(Rgba::BLACK));
 			}
-			hashes.cmd.fill(0);
 			hashes.compute(&scene, &HashMap::default(), &crate::slots::Slots::default());
 			let fresh = hashes_of(&scene);
 			assert_eq!(hashes.cmd, fresh.cmd);
@@ -2068,6 +2062,8 @@ mod tests {
 		let paint = Paint::Solid(Rgba::BLACK);
 		let at = Rect::new(4.0, 6.0, 10.0, 10.0);
 		let run = [GlyphInstance { key: GlyphKey(1), x: 5.0, y: 9.0 }];
+		let mut chunk = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		chunk.glyphs(&run, &paint);
 		let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
 		scene.fill(at, Radii::ZERO, &paint);
 		let mut layer = Layer::new(at);
@@ -2075,6 +2071,7 @@ mod tests {
 		scene.push_layer(layer);
 		scene.image(at, Radii::ZERO, ImageId(1), 1.0, Sampling::Linear);
 		scene.fill(at, Radii::all(2.0), &paint);
+		scene.append_cached(&std::sync::Arc::new(chunk));
 		scene.pop_layer();
 		scene.glyphs(&run, &paint);
 		let mut slots = Slots::default();
@@ -2083,11 +2080,14 @@ mod tests {
 		slots.set(id, SlotValue { opacity: Some(0.5), transform: None });
 		hashes.compute(&scene, &HashMap::default(), &slots);
 		assert_eq!(all(&hashes), first(&scene, &slots), "unchanged, under a new slot value");
+		slots.remove(id);
+		hashes.compute(&scene, &HashMap::default(), &slots);
+		assert_eq!(all(&hashes), first(&scene, &slots), "unchanged, after removing the slot value");
 		scene.extend_glyphs(&run, &paint);
 		hashes.compute(&scene, &HashMap::default(), &slots);
 		assert_eq!(all(&hashes), first(&scene, &slots), "a run joined in place: as many commands");
 		scene.clear(stencil_color::Rgba8::TRANSPARENT);
-		for x in (0..6_u8).map(f32::from) {
+		for x in (0..7_u8).map(f32::from) {
 			scene.fill(Rect::new(x, 0.0, 3.0, 3.0), Radii::ZERO, &paint);
 		}
 		hashes.compute(&scene, &HashMap::default(), &slots);

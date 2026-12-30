@@ -27,7 +27,7 @@ const RECENT_SLOTS: usize = 256;
 
 /// Names interned at fixed indices, so hot paths compare against a constant
 /// instead of interning the name each time (index `i` is `Atom(i)`).
-const PRESET: [&str; 1] = ["id"];
+const PRESET: [&str; 2] = ["id", crate::SCOPE_ATTR];
 
 impl Default for Interner {
 	fn default() -> Self {
@@ -43,6 +43,8 @@ impl Default for Interner {
 impl Atom {
 	/// The `id` attribute name.
 	pub const ID: Self = Self(0);
+	/// The [`crate::SCOPE_ATTR`] attribute name.
+	pub(crate) const SCOPE: Self = Self(1);
 
 	/// Interns `s`, returning the same atom for equal strings.
 	pub fn new(s: &str) -> Self {

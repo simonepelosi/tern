@@ -28,7 +28,6 @@ use std::{
 	mem::ManuallyDrop,
 	panic::{AssertUnwindSafe, catch_unwind},
 	sync::Arc,
-	thread::JoinHandle,
 	time::{Duration, Instant},
 };
 
@@ -108,14 +107,14 @@ enum Cmd {
 	SetMuted(bool),
 	SetRate(f32),
 	SetLooping(bool),
-	Stop,
 }
 
 /// Portable video backend.
 pub struct PortableVideoBackend {
 	shared: Arc<Mutex<SharedState>>,
+	/// Closing it stops the worker, which must never be joined: it may be
+	/// decoding or closing an audio device.
 	cmd_tx: flume::Sender<Cmd>,
-	worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PortableVideoBackend {
@@ -131,7 +130,7 @@ impl PortableVideoBackend {
 		let (init_tx, init_rx) = flume::bounded::<Result<Arc<Mutex<SharedState>>>>(1);
 		let (cmd_tx, cmd_rx) = flume::unbounded::<Cmd>();
 
-		let worker = Builder::new("av-portable-video", Qos::User)
+		Builder::new("av-portable-video", Qos::User)
 			.spawn(move || {
 				#[cfg(target_os = "android")]
 				let stream = match open_portable_stream(&source, headless) {
@@ -147,27 +146,10 @@ impl PortableVideoBackend {
 				AvError::Backend(format!("failed to spawn portable video thread: {err}"))
 			})?;
 
-		match init_rx.recv() {
-			Ok(Ok(shared)) => Ok(Self { shared, cmd_tx, worker: Mutex::new(Some(worker)) }),
-			Ok(Err(err)) => {
-				let _ = worker.join();
-				Err(err)
-			},
-			Err(_) => {
-				let _ = worker.join();
-				Err(AvError::Backend("portable video worker terminated during open".to_string()))
-			},
-		}
-	}
-}
-
-impl Drop for PortableVideoBackend {
-	fn drop(&mut self) {
-		let _ = self.cmd_tx.send(Cmd::Stop);
-		let worker = self.worker.lock().take();
-		if let Some(handle) = worker {
-			let _ = handle.join();
-		}
+		let shared = init_rx.recv().map_err(|_| {
+			AvError::Backend("portable video worker terminated during open".to_string())
+		})??;
+		Ok(Self { shared, cmd_tx })
 	}
 }
 
@@ -369,7 +351,7 @@ fn is_riff_avi(source: &MediaSource) -> bool {
 }
 
 /// Worker loop running decoding, PTS pacing, audio sync, seeking, and frame
-/// stepping.
+/// stepping, until the backend closes `cmd_rx`.
 fn run_worker(
 	mut stream: PortableStream,
 	headless: bool,
@@ -428,16 +410,14 @@ fn run_worker(
 	let mut wall_origin = Instant::now();
 	let mut pending_cmd: Option<Cmd> = None;
 
-	loop {
+	while !cmd_rx.is_disconnected() {
 		let cmd = if let Some(c) = pending_cmd.take() {
 			Some(c)
 		} else if playing {
 			cmd_rx.try_recv().ok()
 		} else {
-			match cmd_rx.recv() {
-				Ok(c) => Some(c),
-				Err(_) => Some(Cmd::Stop),
-			}
+			let Ok(c) = cmd_rx.recv() else { break };
+			Some(c)
 		};
 
 		if let Some(cmd) = cmd {
@@ -539,10 +519,6 @@ fn run_worker(
 					looping = enabled;
 					shared.lock().looping = enabled;
 				},
-				Cmd::Stop => {
-					stream.flush_audio();
-					break;
-				},
 			}
 			continue;
 		}
@@ -561,12 +537,9 @@ fn run_worker(
 					let wait = Duration::from_secs_f64((target_wall - elapsed).min(0.5));
 					if let Ok(early) = cmd_rx.recv_timeout(wait) {
 						pending_cmd = Some(early);
-						// Still publish or wait? If Stop/Pause/Seek arrived, handle
+						// Still publish or wait? If Pause/Seek arrived, handle
 						// command next.
-						if matches!(
-							pending_cmd,
-							Some(Cmd::Stop | Cmd::Pause | Cmd::Seek(_) | Cmd::StepFrame(_))
-						) {
+						if matches!(pending_cmd, Some(Cmd::Pause | Cmd::Seek(_) | Cmd::StepFrame(_))) {
 							continue;
 						}
 					}
@@ -607,6 +580,7 @@ fn run_worker(
 			},
 		}
 	}
+	stream.flush_audio();
 }
 
 fn publish_frame(shared: &Arc<Mutex<SharedState>>, frame: RgbaFrame, wake: Option<&Wake>) {
@@ -1852,7 +1826,7 @@ mod tests {
 	use stencil_thread::Wake;
 
 	use super::*;
-	use crate::{MediaSource, VideoFrame, VideoPlayer};
+	use crate::{MediaSource, VideoFrame, VideoPlayer, test_support::assert_closes_without_worker};
 
 	/// Synthesizes a minimal valid MJPEG RIFF AVI container in memory from
 	/// JPEG-encoded frames.
@@ -2076,6 +2050,21 @@ mod tests {
 		)
 		.unwrap();
 		assert_eq!(&white10[0..4], &[255, 255, 255, 255]);
+	}
+
+	#[test]
+	fn closing_does_not_wait_for_the_worker() {
+		let frames = vec![solid_jpeg(16, 16, Rgba8::new(240, 20, 20, 255)); 3];
+		let source =
+			MediaSource::bytes(synth_mjpeg_avi(16, 16, 30, &frames), Some("avi".to_string()));
+		assert_closes_without_worker(
+			|wake| VideoPlayer::open(source, true, Some(wake)).unwrap(),
+			|player| {
+				player.play();
+				player.seek(0.05);
+				player.seek(0.0);
+			},
+		);
 	}
 
 	#[test]

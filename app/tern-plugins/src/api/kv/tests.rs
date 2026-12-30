@@ -1,4 +1,9 @@
-use std::{error::Error, fs, path::PathBuf};
+use std::{
+	error::Error,
+	fs,
+	path::{Path, PathBuf},
+	time::{Duration, Instant},
+};
 
 use mlua::{Function, Table};
 
@@ -13,33 +18,52 @@ struct Store {
 	set:  Function,
 }
 
+/// A plugin's `context` half, its package and data under `tmp`.
+fn vm(tmp: &Path, context: Context) -> Vm {
+	Vm::new(Setup {
+		context,
+		owner: Owner {
+			id: "kv-test".into(),
+			name: "KV Test".into(),
+			dir: tmp.to_owned(),
+			..Owner::default()
+		},
+		profile: Profile::Plugin,
+		data: tmp.join("data"),
+		wake: stencil_thread::Wake::Noop,
+		clock: crate::clock::Clock::default(),
+	})
+	.unwrap()
+}
+
 impl Store {
 	fn new() -> Self {
+		Self::of(Context::Host)
+	}
+
+	fn of(context: Context) -> Self {
 		let tmp = tempfile::tempdir().unwrap();
-		let data = tmp.path().join("data");
-		let vm = Vm::new(Setup {
-			context: Context::Host,
-			owner:   Owner {
-				id: "kv-test".into(),
-				name: "KV Test".into(),
-				dir: tmp.path().to_owned(),
-				..Owner::default()
-			},
-			profile: Profile::Plugin,
-			data:    data.clone(),
-			wake:    stencil_thread::Wake::Noop,
-			clock:   crate::clock::Clock::default(),
-		})
-		.unwrap();
+		let path = tmp.path().join("data/kv.json");
+		let vm = vm(tmp.path(), context);
 		let kv: Table = vm.api().get("kv").unwrap();
 		let get = kv.get("get").unwrap();
 		let set = kv.get("set").unwrap();
-		Self { _tmp: tmp, _vm: vm, path: data.join("kv.json"), get, set }
+		Self { _tmp: tmp, _vm: vm, path, get, set }
 	}
 
 	fn seed(&self) {
 		self.set.call::<()>(("previous", "kept")).unwrap();
 		assert_eq!(self.get.call::<String>("previous").unwrap(), "kept");
+	}
+}
+
+/// The string under `key` once a get finds `wanted`: a window VM answers from
+/// its last read when a loaded machine is slow to look at the file.
+fn eventually(store: &Store, key: &str, wanted: &str) {
+	let deadline = Instant::now() + Duration::from_secs(10);
+	while store.get.call::<Option<String>>(key).unwrap().as_deref() != Some(wanted) {
+		assert!(Instant::now() < deadline, "`{key}` never became {wanted:?}");
+		super::flush(store.path.parent().unwrap());
 	}
 }
 
@@ -187,24 +211,8 @@ fn rename_failures_remove_each_temporary_file() {
 fn window_vm_writes_are_visible_immediately_and_coalesce_to_disk() {
 	let tmp = tempfile::tempdir().unwrap();
 	let data = tmp.path().join("data");
-	let make_vm = |context| {
-		Vm::new(Setup {
-			context,
-			owner: Owner {
-				id: "kv-window-test".into(),
-				name: "KV Window Test".into(),
-				dir: tmp.path().to_owned(),
-				..Owner::default()
-			},
-			profile: Profile::Plugin,
-			data: data.clone(),
-			wake: stencil_thread::Wake::Noop,
-			clock: crate::clock::Clock::default(),
-		})
-		.unwrap()
-	};
-	let window = make_vm(Context::Window);
-	let host = make_vm(Context::Host);
+	let window = vm(tmp.path(), Context::Window);
+	let host = vm(tmp.path(), Context::Host);
 	let w_kv: Table = window.api().get("kv").unwrap();
 	let w_get: Function = w_kv.get("get").unwrap();
 	let w_set: Function = w_kv.get("set").unwrap();
@@ -220,4 +228,131 @@ fn window_vm_writes_are_visible_immediately_and_coalesce_to_disk() {
 	let saved: serde_json::Value =
 		serde_json::from_slice(&fs::read(data.join("kv.json")).unwrap()).unwrap();
 	assert_eq!(saved, serde_json::json!({"n": 20}));
+}
+
+#[test]
+fn window_vm_sees_and_keeps_another_process_writes() {
+	let store = Store::of(Context::Window);
+	assert_eq!(store.get.call::<Option<String>>("theirs").unwrap(), None);
+	for theirs in ["first", "second one"] {
+		fs::write(&store.path, serde_json::json!({ "theirs": theirs }).to_string()).unwrap();
+		eventually(&store, "theirs", theirs);
+	}
+	store.set.call::<()>(("mine", 1)).unwrap();
+	super::flush(store.path.parent().unwrap());
+	let saved: serde_json::Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+	assert_eq!(saved, serde_json::json!({"theirs": "second one", "mine": 1}));
+}
+
+#[test]
+fn window_vm_raises_on_a_corrupt_store_and_recovers() {
+	let store = Store::of(Context::Window);
+	let corrupt = b"{not JSON";
+	fs::write(&store.path, corrupt).unwrap();
+	for _ in 0..2 {
+		let error = store.get.call::<Option<String>>("key").unwrap_err();
+		assert!(external(&error).is::<serde_json::Error>());
+		let error = store.set.call::<()>(("key", true)).unwrap_err();
+		assert!(external(&error).is::<serde_json::Error>());
+	}
+	super::flush(store.path.parent().unwrap());
+	assert_eq!(fs::read(&store.path).unwrap(), corrupt);
+	fs::write(&store.path, br#"{"key":"repaired"}"#).unwrap();
+	// The look at the repaired file may outlast one call's wait.
+	let _ = store.get.call::<Option<String>>("key");
+	super::flush(store.path.parent().unwrap());
+	eventually(&store, "key", "repaired");
+}
+
+/// A `kv.json` whose reads block, as on a disk that stopped answering: a FIFO
+/// nobody writes to.
+#[cfg(unix)]
+struct Stall {
+	answer:   flume::Sender<()>,
+	answered: std::thread::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Stall {
+	/// The longest a stall lasts, so a read that waits for it fails its test
+	/// instead of hanging it.
+	const LIMIT: Duration = Duration::from_secs(4);
+
+	/// Stalls reads of `path` until [`Stall::end`], after which it holds `then`
+	/// and the read that was blocked gets an empty store.
+	fn start(path: &Path, then: &'static [u8]) -> Self {
+		use std::{ffi::CString, io::Write as _, os::unix::ffi::OsStrExt};
+
+		let fifo = path.with_extension("fifo");
+		let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `name` is a live, NUL-terminated path; mkfifo retains no
+		// pointer.
+		assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+		fs::rename(&fifo, path).unwrap();
+		let path = path.to_owned();
+		let (answer, asked) = flume::bounded(1);
+		let answered = stencil_thread::Builder::new("kv-stall", stencil_thread::Qos::User)
+			.spawn(move || {
+				let _ = asked.recv_timeout(Self::LIMIT);
+				fs::rename(&path, &fifo).unwrap();
+				fs::write(&path, then).unwrap();
+				// Read and write: opening a FIFO that way never blocks.
+				let mut pipe = fs::OpenOptions::new()
+					.read(true)
+					.write(true)
+					.open(&fifo)
+					.unwrap();
+				pipe.write_all(b"{}").unwrap();
+			})
+			.unwrap();
+		Self { answer, answered }
+	}
+
+	fn end(self) {
+		self.answer.send(()).unwrap();
+		self.answered.join().unwrap();
+	}
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stalled_disk_never_blocks_a_window_vm() {
+	let store = Store::of(Context::Window);
+	fs::write(&store.path, br#"{"theirs":"before"}"#).unwrap();
+	assert_eq!(store.get.call::<String>("theirs").unwrap(), "before");
+
+	let stall = Stall::start(&store.path, br#"{"theirs":"after the stall"}"#);
+	let started = Instant::now();
+	let during = store.get.call::<Option<String>>("theirs").unwrap();
+	store.set.call::<()>(("mine", 1)).unwrap();
+	let mine = store.get.call::<Option<i64>>("mine").unwrap();
+	let took = started.elapsed();
+	assert!(took < Stall::LIMIT / 2, "the window waited {took:?} for the disk");
+	assert_eq!((during.as_deref(), mine), (Some("before"), Some(1)));
+
+	stall.end();
+	super::flush(store.path.parent().unwrap());
+	let saved: serde_json::Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+	assert_eq!(saved, serde_json::json!({"theirs": "after the stall", "mine": 1}));
+	assert_eq!(store.get.call::<String>("theirs").unwrap(), "after the stall");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_store_that_never_loaded_raises_while_the_disk_stalls() {
+	let store = Store::of(Context::Window);
+	let stall = Stall::start(&store.path, br#"{"key":"kept"}"#);
+	let started = Instant::now();
+	let get = store.get.call::<Option<String>>("key");
+	let set = store.set.call::<()>(("key", "lost"));
+	let took = started.elapsed();
+	assert!(took < Stall::LIMIT / 2, "the window waited {took:?} for the disk");
+	for error in [get.unwrap_err(), set.unwrap_err()] {
+		let error = external(&error).downcast_ref::<std::io::Error>().unwrap();
+		assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+	}
+
+	stall.end();
+	super::flush(store.path.parent().unwrap());
+	eventually(&store, "key", "kept");
 }

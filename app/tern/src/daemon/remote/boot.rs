@@ -399,7 +399,12 @@ mod runtime {
 					if let Some(parent) = bundle.parent() {
 						fs::create_dir_all(parent)?;
 					}
-					let mut response = ureq::get(url)
+					// A fresh machine may have no certificates of its own.
+					let config = stencil_thread::ureq::config()
+						.tls_config(stencil_thread::ureq::tls(ureq::tls::RootCerts::WebPki))
+						.build();
+					let mut response = stencil_thread::ureq::agent(config)
+						.get(url)
 						.call()
 						.map_err(|e| BootError::Download(e.to_string()))?;
 					let mut file = stencil_os::fs::private_files()

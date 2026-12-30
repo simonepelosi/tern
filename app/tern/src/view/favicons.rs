@@ -131,18 +131,12 @@ fn start() -> Option<(Sender<Ask>, Receiver<Answer>)> {
 /// An agent loading icons: rustls with the platform's trust store, each
 /// load done within [`ICON_TIMEOUT`], through `proxy` when given.
 fn agent(proxy: Option<&WebProxy>) -> ureq::Agent {
-	use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-	let tls = TlsConfig::builder()
-		.provider(TlsProvider::Rustls)
-		.root_certs(RootCerts::PlatformVerifier)
-		.build();
 	let proxy = proxy.and_then(|p| {
 		let address =
 			format!("http://{}:{}@127.0.0.1:{}", escape(&p.user), escape(&p.password), p.port);
 		ureq::Proxy::new(&address).ok()
 	});
-	let config = ureq::Agent::config_builder()
-		.tls_config(tls)
+	let config = stencil_thread::ureq::config()
 		.timeout_global(Some(ICON_TIMEOUT))
 		.proxy(proxy)
 		.user_agent(format!("Tern/{}", crate::VERSION))

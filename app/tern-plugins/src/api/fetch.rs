@@ -34,7 +34,6 @@ use stencil_thread::{Builder, Qos};
 use ureq::{
 	Agent, AsSendBody, Body,
 	http::{HeaderMap, Request, Response, Uri},
-	tls::{RootCerts, TlsConfig, TlsProvider},
 };
 
 use super::{
@@ -474,12 +473,7 @@ fn run<B: AsSendBody>(
 /// proxies from the environment, every status a response, any method,
 /// [`TIMEOUT`] for each whole request and [`USER_AGENT`].
 fn http_agent() -> Agent {
-	let tls = TlsConfig::builder()
-		.provider(TlsProvider::Rustls)
-		.root_certs(RootCerts::PlatformVerifier)
-		.build();
-	let config = Agent::config_builder()
-		.tls_config(tls)
+	let config = stencil_thread::ureq::config()
 		.timeout_global(Some(TIMEOUT))
 		.http_status_as_error(false)
 		.allow_non_standard_methods(true)

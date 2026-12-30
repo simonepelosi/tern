@@ -915,6 +915,12 @@ impl Host {
 		true
 	}
 
+	/// Always `true`: a web view is made at once.
+	#[cfg(feature = "webview")]
+	pub const fn webviews_ready(&self) -> bool {
+		true
+	}
+
 	/// Whether a web view can show transformed: yes (a layer transform).
 	#[cfg(feature = "webview")]
 	pub const fn webview_transforms(&self) -> bool {

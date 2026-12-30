@@ -16,6 +16,8 @@
 pub mod audio;
 pub mod error;
 pub mod source;
+#[cfg(test)]
+mod test_support;
 pub mod thumbnail;
 pub mod video;
 

@@ -129,13 +129,10 @@ fn rescan_chains(cx: &mut Cx<'_>, main: &Node) -> Vec<(String, Chain)> {
 		.collect();
 	// Marks no chain wants any more go (toggled off, not removed and added
 	// again, so a mark that stays never restarts a transition).
-	let mut sums = Vec::new();
-	for (lead, chain) in old {
+	for (lead, chain) in &old {
 		let el = |id: &str| cx.st.nodes.get(id).map(|m| m.el);
-		if leads.contains(lead.as_str()) {
-			sums.push((lead, chain.sum));
-		} else {
-			if let Some(e) = el(&lead) {
+		if !leads.contains(lead.as_str()) {
+			if let Some(e) = el(lead) {
 				cx.ui.toggle_class(e, "sf-thought-lead", false);
 			}
 			if let Some(sum) = chain.sum.filter(|&s| cx.ui.contains(s)) {
@@ -154,7 +151,7 @@ fn rescan_chains(cx: &mut Cx<'_>, main: &Node) -> Vec<(String, Chain)> {
 		unmark(&chain.gone, &gone, "sf-thought-gone", cx.ui);
 	}
 	for (lead, chain) in &mut found {
-		chain.sum = sums.iter().find(|(l, _)| l == lead).and_then(|(_, s)| *s);
+		chain.sum = old.get(lead).and_then(|c| c.sum);
 	}
 	found
 }
@@ -307,7 +304,7 @@ const fn message(block: &Node) -> bool {
 /// Ends the chain in `cur`, keeping it when it has two sections or more.
 fn close(doc: &Document, out: &mut Vec<(String, Chain)>, cur: &mut Vec<(&str, &str, Option<f64>)>) {
 	let links = std::mem::take(cur);
-	let [(lead, lead_block, _), rest @ ..] = links.as_slice() else {
+	let [(lead, ..), rest @ ..] = links.as_slice() else {
 		return;
 	};
 	if rest.is_empty() {
@@ -315,16 +312,15 @@ fn close(doc: &Document, out: &mut Vec<(String, Chain)>, cur: &mut Vec<(&str, &s
 	}
 	let mut tails = Vec::new();
 	let mut gone = Vec::new();
-	let mut prev = *lead_block;
-	for &(_, block, _) in rest {
-		if block == prev {
-			continue;
-		}
-		prev = block;
-		// A section opening another message is its first child.
+	// Sections of one message are adjacent. The lead's message is no tail;
+	// a section opening any other is its first child.
+	for sections in links.chunk_by(|a, b| a.1 == b.1).skip(1) {
+		let block = sections[0].1;
 		tails.push(block.to_owned());
-		let all = rest.iter().filter(|(_, b, _)| *b == block).count();
-		if doc.get(block).is_some_and(|b| b.children().len() == all) {
+		if doc
+			.get(block)
+			.is_some_and(|b| b.children().len() == sections.len())
+		{
 			gone.push(block.to_owned());
 		}
 	}

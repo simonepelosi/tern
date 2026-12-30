@@ -15,7 +15,6 @@ use sha2::{Digest, Sha256};
 use stencil_color::PremulRgba8;
 use stencil_encoding::hex;
 use stencil_thread::{Builder, Qos, Wake};
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use super::{Avatar, SIZE, decode, noreply_urls};
 use crate::forge::github_token;
@@ -348,12 +347,7 @@ fn lookup_github(
 /// store, `timeout` for the whole request (connecting within at most
 /// 10 s), non-2xx statuses returned as responses.
 fn http_agent(timeout: Duration) -> ureq::Agent {
-	let tls = TlsConfig::builder()
-		.provider(TlsProvider::Rustls)
-		.root_certs(RootCerts::PlatformVerifier)
-		.build();
-	let config = ureq::Agent::config_builder()
-		.tls_config(tls)
+	let config = stencil_thread::ureq::config()
 		.timeout_global(Some(timeout))
 		.timeout_connect(Some(timeout.min(Duration::from_secs(10))))
 		.http_status_as_error(false)

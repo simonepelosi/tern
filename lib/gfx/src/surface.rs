@@ -8,6 +8,8 @@
 use std::num::NonZeroIsize;
 #[cfg(target_os = "linux")]
 use std::num::NonZeroU32;
+#[cfg(any(windows, target_os = "linux"))]
+use std::time::Duration;
 #[cfg(any(
 	target_os = "macos",
 	target_os = "ios",
@@ -98,6 +100,72 @@ pub enum Acquired {
 	Skip(Presented),
 }
 
+/// How long a new configuration waits for the courier to finish presenting
+/// before it is left to a later frame: about a refresh, so a resize still
+/// draws its matching frame at once behind an ordinary present.
+#[cfg(any(windows, target_os = "linux"))]
+const PRESENT_GRACE: Duration = Duration::from_millis(16);
+
+/// The renderer's courier thread presenting into a surface
+/// ([`Renderer::present`](crate::Renderer::present), where it shows frames
+/// ahead), and the configuration that waits for it.
+#[cfg(native)]
+#[derive(Debug, Default)]
+struct Handoff {
+	/// The frame last handed to the courier: the drawable it holds is out
+	/// until it was presented, so nothing reconfigures or drops the surface
+	/// before.
+	frame: parking_lot::Mutex<Option<Showing>>,
+	/// The surface's configuration changed while the courier was presenting:
+	/// the next acquire applies it first.
+	owed:  bool,
+}
+
+#[cfg(native)]
+impl Handoff {
+	/// Whether the courier is not done presenting (never blocks).
+	#[cfg(any(windows, target_os = "linux"))]
+	fn busy(&self) -> bool {
+		self.frame.lock().as_ref().is_some_and(Showing::busy)
+	}
+
+	/// Waits until the courier has handed the frame to the graphics API.
+	fn settle(&self) {
+		let frame = self.frame.lock().take();
+		if let Some(frame) = frame {
+			frame.wait();
+		}
+	}
+
+	/// Whether the surface may be reconfigured now; when not, the
+	/// configuration is owed ([`Self::take_owed`]). One slow present is given
+	/// [`PRESENT_GRACE`] once, however many configurations come meanwhile.
+	/// Hosts whose frames don't wait for [`Self::busy`] wait here instead.
+	fn free(&mut self) -> bool {
+		#[cfg(any(windows, target_os = "linux"))]
+		{
+			let patience = if self.owed {
+				Duration::ZERO
+			} else {
+				PRESENT_GRACE
+			};
+			let frame = self.frame.get_mut().as_ref();
+			if frame.is_some_and(|frame| !frame.presented_within(patience)) {
+				self.owed = true;
+				return false;
+			}
+		}
+		self.settle();
+		self.owed = false;
+		true
+	}
+
+	/// Whether a configuration was owed, which the caller now applies.
+	const fn take_owed(&mut self) -> bool {
+		std::mem::replace(&mut self.owed, false)
+	}
+}
+
 /// A presentable swapchain on a `CAMetalLayer`, a Win32 window, a Wayland
 /// surface, an X window, an `ANativeWindow` or an HTML canvas.
 #[derive(Debug)]
@@ -113,13 +181,9 @@ pub struct Surface {
 	translucent:           bool,
 	/// The pacings it offers.
 	pacings:               Vec<Pacing>,
-	/// The frame the renderer's courier thread is presenting into the
-	/// surface ([`Renderer::present`](crate::Renderer::present), where it
-	/// shows frames ahead): the drawable it holds is out until then, so
-	/// whatever reconfigures or drops the surface waits for it first
-	/// ([`Self::settle`]).
+	/// What the renderer's courier thread presents into the surface.
 	#[cfg(native)]
-	showing:               parking_lot::Mutex<Option<Showing>>,
+	handoff:               Handoff,
 }
 
 impl Surface {
@@ -289,7 +353,7 @@ impl Surface {
 			translucent: caps.translucent,
 			pacings: caps.pacings,
 			#[cfg(native)]
-			showing: parking_lot::Mutex::new(None),
+			handoff: Handoff::default(),
 		})
 	}
 
@@ -368,7 +432,9 @@ impl Surface {
 	/// [`Self::configure`], answering its failure instead of raising it as
 	/// a fault of the device: for a caller that asks whether the device
 	/// presents to the surface while other threads use the device (an
-	/// [`crate::ErrorScope`] would collect their faults too).
+	/// [`crate::ErrorScope`] would collect their faults too). Behind a frame
+	/// the courier is slow to present, the next frame configures the surface
+	/// and raises its failure instead.
 	///
 	/// # Errors
 	/// The backend's, when it cannot make the swapchain.
@@ -393,12 +459,17 @@ impl Surface {
 		}
 	}
 
-	/// Applies the configuration, answering the backend's failure.
+	/// Applies the configuration, answering the backend's failure, or leaves
+	/// it to the next acquire while the courier is slow to present (a present
+	/// can sit in the driver for seconds, and this is the UI thread).
 	fn apply(&mut self) -> Result<(), Error> {
-		#[cfg(native)]
-		self.settle_courier();
-		tracing::debug!(config = ?self.config, "configuring the surface");
 		self.configured = true;
+		#[cfg(native)]
+		if !self.handoff.free() {
+			tracing::debug!(config = ?self.config, "configuring the surface once it presented");
+			return Ok(());
+		}
+		tracing::debug!(config = ?self.config, "configuring the surface");
 		self.inner.configure(&self.config)
 	}
 
@@ -409,10 +480,8 @@ impl Surface {
 	/// the flag when their scheduled handlers call `present`, not at submit.
 	#[cfg(any(target_os = "macos", target_os = "ios"))]
 	pub fn set_presentation_mode(&mut self, mode: PresentationMode) {
-		let showing = &self.showing;
-		self
-			.inner
-			.set_presentation_mode(mode, || Self::settle_showing(showing));
+		let handoff = &self.handoff;
+		self.inner.set_presentation_mode(mode, || handoff.settle());
 	}
 
 	/// Retire the previous display's buffers before reconfiguring the window.
@@ -431,10 +500,16 @@ impl Surface {
 		// block for seconds (D3D11 Signal/Present under DWM or driver
 		// contention, Vulkan vkQueuePresentKHR on llvmpipe or with a
 		// compositor holding buffers): defer the next frame until that one
-		// lands instead of blocking the UI thread in `settle_courier()`.
+		// lands instead of blocking the UI thread in `Handoff::settle`.
 		#[cfg(any(windows, target_os = "linux"))]
-		if self.showing.lock().as_ref().is_some_and(Showing::busy) {
+		if self.handoff.busy() {
 			return false;
+		}
+		// The queue is replaced before the next frame: how full the old one
+		// is says nothing.
+		#[cfg(any(windows, target_os = "linux"))]
+		if self.handoff.owed {
+			return true;
 		}
 		self.inner.buffer_free()
 	}
@@ -473,15 +548,20 @@ impl Surface {
 		false
 	}
 
-	/// Acquires the next drawable, reconfiguring once when outdated. Skips
-	/// the frame while unconfigured or occluded ([`Presented::Hidden`]) and
-	/// when no drawable came in time or the surface stayed outdated
-	/// ([`Presented::Late`]).
+	/// Acquires the next drawable, applying a configuration a present held up
+	/// and reconfiguring once when outdated. Skips the frame while
+	/// unconfigured or occluded ([`Presented::Hidden`]) and when no drawable
+	/// came in time or the surface stayed outdated ([`Presented::Late`]).
 	pub(crate) fn acquire(&mut self, gpu: &Gpu) -> Acquired {
 		// One drawable is out to the courier at a time. Once submitted,
 		// its scheduled Metal present can overlap acquiring the next one.
 		#[cfg(native)]
-		self.settle_courier();
+		{
+			self.handoff.settle();
+			if self.handoff.take_owed() && self.configured {
+				self.reconfigure(gpu);
+			}
+		}
 		for attempt in 0..2 {
 			if !self.configured {
 				return Acquired::Skip(Presented::Hidden);
@@ -514,7 +594,7 @@ impl Surface {
 	/// ([`Self::settle`] waits for it).
 	#[cfg(native)]
 	pub(crate) fn showing(&self, frame: Showing) {
-		*self.showing.lock() = Some(frame);
+		*self.handoff.frame.lock() = Some(frame);
 	}
 
 	/// Returns once no frame is on its way to the surface from another
@@ -523,23 +603,9 @@ impl Surface {
 	/// its scheduling thread, but does not wait for display scanout.
 	#[cfg(native)]
 	pub fn settle(&self) {
-		self.settle_courier();
+		self.handoff.settle();
 		#[cfg(any(target_os = "macos", target_os = "ios"))]
 		self.inner.wait_for_presents();
-	}
-
-	/// Waits only until the courier has handed the frame to the graphics API.
-	#[cfg(native)]
-	fn settle_courier(&self) {
-		Self::settle_showing(&self.showing);
-	}
-
-	#[cfg(native)]
-	fn settle_showing(showing: &parking_lot::Mutex<Option<Showing>>) {
-		let frame = showing.lock().take();
-		if let Some(frame) = frame {
-			frame.wait();
-		}
 	}
 }
 
@@ -547,7 +613,7 @@ impl Surface {
 impl Drop for Surface {
 	fn drop(&mut self) {
 		// Metal drains scheduled presents when the inner surface drops.
-		self.settle_courier();
+		self.handoff.settle();
 	}
 }
 
@@ -592,6 +658,55 @@ fn pacing(offered: &[Pacing], vsync: bool) -> Pacing {
 #[cfg(test)]
 mod tests {
 	use super::content_rect;
+
+	/// A present can sit in the driver for seconds: resizes meanwhile return,
+	/// and the next frame applies the size they left.
+	#[cfg(any(windows, target_os = "linux"))]
+	#[test]
+	fn a_resize_behind_a_slow_present_is_owed_not_awaited() {
+		use std::time::Duration;
+
+		use stencil_thread::{Builder, Qos};
+
+		use super::{Handoff, Showing};
+
+		let mut handoff = Handoff::default();
+		let (frame, land) = Showing::flying();
+		*handoff.frame.lock() = Some(frame);
+		// Ends by itself, so that awaiting it fails the test, not hangs it.
+		let (present, presented) = flume::bounded::<()>(1);
+		let courier = Builder::new("slow-present", Qos::Interactive)
+			.spawn(move || {
+				let _ = presented.recv_timeout(Duration::from_secs(5));
+				land();
+			})
+			.unwrap();
+		assert!(!handoff.free(), "the resize waited for the present");
+		assert!(!handoff.free(), "so did the one after it");
+		assert!(handoff.busy(), "the frame stays the courier's");
+		present.send(()).unwrap();
+		courier.join().unwrap();
+		handoff.settle();
+		assert!(handoff.take_owed(), "the next acquire applies the last size");
+		assert!(handoff.free());
+		assert!(!handoff.take_owed(), "once");
+	}
+
+	/// A resize after the present landed applies at once, also when an
+	/// earlier one was owed: the next acquire must not configure again.
+	#[cfg(any(windows, target_os = "linux"))]
+	#[test]
+	fn a_resize_after_the_present_settles_what_was_owed() {
+		use super::{Handoff, Showing};
+
+		let mut handoff = Handoff::default();
+		let (frame, land) = Showing::flying();
+		*handoff.frame.lock() = Some(frame);
+		handoff.owed = true;
+		land();
+		assert!(handoff.free());
+		assert!(!handoff.take_owed());
+	}
 
 	#[test]
 	fn stale_or_empty_content_cannot_escape_the_surface() {

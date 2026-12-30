@@ -79,6 +79,7 @@ Guide: [`docs/src/guide/remote.md`](docs/src/guide/remote.md). Transport: [`lib/
 - **Set up over your own ssh.** Add remote host… (⌃⌘N) or `tern remote setup [user@]HOST` logs in with your `~/.ssh/config`, installs Tern in your home folder (never with `sudo`), starts a per-user service and pins the host key.
 - **QUIC between devices.** Connections run over UDP port 8376, or through Stencil's relay when that port can't be reached, and move from the relay to a direct path once one answers. Hosts are also reached on Tailscale and Cloudflare Mesh addresses.
 - **Post-quantum host keys.** A host proves itself with Ed448 and ML-DSA-44 signatures together; its endpoint id names that key.
+- **Post-quantum encryption.** Connections between devices, through the relay and to web services that support it agree on their keys with X25519 and ML-KEM-768 together, so traffic recorded today stays unreadable to a later quantum computer.
 - **Attach to what is running.** `tern remote windows HOST` and `tern remote attach HOST` show another machine's running windows in yours.
 - **Remote blocks.** Notebooks, SQLite, git, boards and profiling work on remote hosts and in browser tabs ([changelog 0.8.0](app/tern/CHANGELOG.md)). The Files pane works on the host; `tern upload` and `tern download` move files between machines.
 - **Diagnostics.** `tern remote doctor [user@]HOST` tests the address, keys, UDP, the relay, the pinned key and login one by one, and prints the fix for whatever fails.
@@ -480,7 +481,7 @@ The accessibility tree is built the way a browser maps HTML and WAI-ARIA, update
 
 - Every process writes a log file; `STENCIL_TRACE` at launch or `trace start` / `trace stop` over the control protocol writes a Chrome trace for [ui.perfetto.dev](https://ui.perfetto.dev).
 - Spans cover style, layout, paint, hit testing, animation, accessibility, the PTY read and parse path and shaping.
-- `STENCIL_PERF` prints frame timing; Tern's background profiling (Settings › Advanced, off by default) feeds `tern perf`.
+- `STENCIL_PERF` prints frame timing; Tern's background profiling (Settings › Advanced, off by default) feeds `tern perf`, and can send a digest to your own endpoint every 12 hours.
 - Panics leave a bounded crash report; Tern also reports freezes on desktop.
 
 ### Web and mobile

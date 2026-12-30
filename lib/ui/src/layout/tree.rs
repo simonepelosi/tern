@@ -2605,11 +2605,7 @@ fn classify(doc: &Document, n: NodeId) -> (Kind, bool, bool, bool) {
 			_ => Kind::Block,
 		},
 	};
-	// Containment applies to boxes that lay out content of their own, not
-	// to inline elements, `display: contents` or table parts.
-	let kind = if matches!(kind, Kind::Block | Kind::Flex | Kind::Grid | Kind::Table)
-		&& crate::visibility::skips(node)
-	{
+	let kind = if crate::visibility::skips(node) {
 		Kind::Skipped
 	} else {
 		kind

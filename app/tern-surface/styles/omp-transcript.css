@@ -2352,21 +2352,21 @@
 		transition-duration: 0s;
 	}
 
-	/* ---------- the inline ask: omp's questions at the transcript's end, above the composer (omp's
-	   `omp.ask.card`), a /btw note's accent-washed card. `ask` and how many are answered head it;
-	   the question being answered is open on the card's raised face, its controls the ask form's
-	   (omp-panels.css); every other question folds to one quiet line over its answer or a few option
-	   pills a click picks; Cancel and Submit sit under a hairline at its foot. While a composer draft
-	   would skip it, a warning line says so under its questions, which stay as they are (omp marks
-	   them `drop`). omp glides questions
-	   between folded and open (`transition: layout`). */
+	/* ---------- the ask: omp's questions as one column (`omp.ask.card`). omp docks it over the
+	   composer, where the agent questions' sheet insets and scrolls it (omp-panels.css); older omp
+	   builds leave it at the transcript's end, a neutral card headed by `ask`. The question being
+	   answered is open, its controls the ask form's (omp-panels.css); every other question folds to
+	   one quiet line over its answer or a few option pills a click picks; how many are answered,
+	   Cancel and Submit sit under a hairline at its foot. While a composer draft would skip it, a
+	   warning line says so under its questions, which stay as they are (omp marks them `drop`). omp
+	   glides questions between folded and open (`transition: layout`). */
 	.sf-col[data-role='omp.ask.card'] {
 		--ask-x: 16px;
 		gap: 14px;
 		padding: 12px var(--ask-x) 0;
 		border-radius: 12px;
-		background: var(--accent-tint);
-		box-shadow: inset 0 0 0 1px var(--accent-border);
+		background: var(--bg-4);
+		box-shadow: inset 0 0 0 1px var(--l2);
 		animation: omp-arrive 0.28s var(--out) backwards;
 		> :is([data-role='omp.ask.card.body'], [data-role='omp.ask.skip']):last-child {
 			margin-bottom: 12px;
@@ -2395,25 +2395,13 @@
 		gap: 10px;
 		padding: 0 0 6px;
 	}
-	/* the open question: lifted on the raised face; its option rows sit 12px in, so the highlight's
-	   fill and gradient edge stay inside it, a preselected answer's too */
+	/* the open question: on the card's own face, set apart by its title and its controls */
 	.sf-col[data-role='omp.ask.open'] {
 		gap: 12px;
-		margin: 4px -8px;
-		padding: 14px 18px;
-		border-radius: 10px;
-		background: var(--bg-5);
-		box-shadow:
-			0 0 0 1px var(--l1),
-			0 1px 2px rgb(0 0 0 / 6%);
+		margin-block: 4px 8px;
 		> [data-role='omp.ask.text'] + [data-role='omp.ask.field'] {
 			margin-top: -4px;
 		}
-	}
-	.sf-col[data-role='omp.ask.card']
-		.sf-col[data-role='omp.ask.open']
-		.sf-list[data-role='omp.ask.options'] {
-		margin: 0 -6px;
 	}
 	.sf-text[data-role='omp.ask.legend'] {
 		font: 550 15px/20px var(--sans);
@@ -2436,7 +2424,7 @@
 		}
 	}
 	.sf-col[data-role='omp.ask.fold']:hover {
-		background-color: var(--accent-tint);
+		background-color: var(--fill-2);
 		transition-duration: 0s;
 	}
 	/* a fieldset of several fields, folded field by field */
@@ -2528,7 +2516,7 @@
 		gap: 8px;
 		margin: 0 calc(0px - var(--ask-x));
 		padding: 10px var(--ask-x) 12px;
-		box-shadow: inset 0 1px 0 var(--accent-border);
+		box-shadow: inset 0 1px 0 var(--l1);
 		[data-role='omp.ask.summary'] {
 			flex: 1 1 0;
 			min-width: 0;

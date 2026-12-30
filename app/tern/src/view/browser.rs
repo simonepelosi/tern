@@ -389,13 +389,7 @@ fn start_predicting() -> Option<(Sender<Ask>, Receiver<Answer>)> {
 /// each request done within [`PREDICT_TIMEOUT`].
 #[cfg(native)]
 fn predict_agent() -> ureq::Agent {
-	use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-	let tls = TlsConfig::builder()
-		.provider(TlsProvider::Rustls)
-		.root_certs(RootCerts::PlatformVerifier)
-		.build();
-	let config = ureq::Agent::config_builder()
-		.tls_config(tls)
+	let config = stencil_thread::ureq::config()
 		.timeout_global(Some(PREDICT_TIMEOUT))
 		.user_agent(format!("Tern/{}", crate::VERSION))
 		.build();

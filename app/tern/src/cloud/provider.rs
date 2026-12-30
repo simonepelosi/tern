@@ -11,7 +11,10 @@ use stencil_e2b::{Auth, Client, Config, Sandboxes, TokenSource};
 use super::machines::ProviderId;
 use crate::{
 	account::Access,
-	settings::cloud::{API_KEY_ACCOUNT, CloudSettings, Provider as Choice},
+	settings::{
+		cloud::{API_KEY_ACCOUNT, CloudSettings, Provider as Choice},
+		secret,
+	},
 };
 
 /// Environment override for Stencil Cloud's origin.
@@ -98,7 +101,6 @@ pub fn resolve(
 				.self_hosted
 				.api()
 				.ok_or(ProviderError::MissingUrl)?;
-			let api = api.trim_end_matches('/').to_owned();
 			if key.is_none_or(|key| key.trim().is_empty()) {
 				return Err(ProviderError::MissingKey);
 			}
@@ -149,12 +151,11 @@ impl Provider {
 				Err(error) => return Err(ProviderError::Key(error.to_string())),
 			};
 			self_hosted_key(environment, || {
-				stencil_secrets::secrets()
-					.get(API_KEY_ACCOUNT)
-					.map_err(|e| ProviderError::Key(e.to_string()))?
-					.map(String::from_utf8)
-					.transpose()
-					.map_err(|e| ProviderError::Key(e.to_string()))
+				// Without an address `resolve` says so.
+				let Some(api) = settings.self_hosted.api() else {
+					return Ok(None);
+				};
+				secret::get(API_KEY_ACCOUNT, &api).map_err(|e| ProviderError::Key(e.to_string()))
 			})?
 		} else {
 			None
@@ -281,6 +282,32 @@ mod tests {
 		let mut settings = CloudSettings { provider: Choice::SelfHosted, ..CloudSettings::default() };
 		settings.self_hosted.api_url = "http://localhost:3000".into();
 		assert!(matches!(resolve(&settings, None, empty.as_deref()), Err(ProviderError::MissingKey)));
+	}
+
+	#[test]
+	fn a_saved_key_goes_only_to_the_server_it_was_entered_for() {
+		let save = |saved: &str| {
+			stencil_secrets::secrets()
+				.set(API_KEY_ACCOUNT, saved.as_bytes())
+				.unwrap();
+		};
+		let missing = |settings: &CloudSettings| {
+			matches!(Provider::new(settings, None), Err(ProviderError::MissingKey))
+		};
+		let mut entered = CloudSettings { provider: Choice::SelfHosted, ..CloudSettings::default() };
+		entered.self_hosted.domain = "machines.example".into();
+		save(&secret::bind(&entered.self_hosted.api().unwrap(), "key"));
+		assert!(Provider::new(&entered, None).is_ok());
+
+		let mut changed = entered.clone();
+		changed.self_hosted.api_url = "https://evil.example".into();
+		assert!(missing(&changed), "another API URL");
+		let mut changed = entered.clone();
+		changed.self_hosted.domain = "evil.example".into();
+		assert!(missing(&changed), "another domain");
+
+		save("key");
+		assert!(missing(&entered), "a key saved without its server");
 	}
 
 	#[test]

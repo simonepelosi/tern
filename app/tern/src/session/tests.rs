@@ -932,7 +932,8 @@ fn a_block_parked_moved_out_or_floated_relayouts_the_blocks_left_as_one_closed()
 		(s, [p1, p2, p3])
 	};
 	let side_by_side = |s: &Session, p2: u64, p3: u64| {
-		s.tabs[0].root.layout(layout::FULL).0 == [(p2, rect(0.0, 0.0, 0.5, 1.0)), (p3, rect(0.5, 0.0, 0.5, 1.0))]
+		s.tabs[0].root.layout(layout::FULL).0
+			== [(p2, rect(0.0, 0.0, 0.5, 1.0)), (p3, rect(0.5, 0.0, 0.5, 1.0))]
 	};
 
 	let (mut s, [p1, p2, p3]) = fresh();
@@ -952,10 +953,10 @@ fn a_block_parked_moved_out_or_floated_relayouts_the_blocks_left_as_one_closed()
 	let (mut s, [p1, p2, p3]) = fresh();
 	s.settings.relayout_on_close = 0;
 	assert!(s.park_pane(p1));
-	assert_eq!(
-		s.tabs[0].root.layout(layout::FULL).0,
-		[(p2, rect(0.0, 0.0, 1.0, 0.5)), (p3, rect(0.0, 0.5, 1.0, 0.5))]
-	);
+	assert_eq!(s.tabs[0].root.layout(layout::FULL).0, [
+		(p2, rect(0.0, 0.0, 1.0, 0.5)),
+		(p3, rect(0.0, 0.5, 1.0, 0.5))
+	]);
 }
 
 #[test]

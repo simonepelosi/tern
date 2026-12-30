@@ -424,12 +424,7 @@ fn download_grammar_inner(
 	let url = grammar.asset_url(effective_base);
 	tracing::debug!(language = grammar.language, %url, "downloading tree-sitter wasm grammar");
 
-	let tls = ureq::tls::TlsConfig::builder()
-		.provider(ureq::tls::TlsProvider::Rustls)
-		.root_certs(ureq::tls::RootCerts::PlatformVerifier)
-		.build();
-	let config = ureq::Agent::config_builder()
-		.tls_config(tls)
+	let config = stencil_thread::ureq::config()
 		.timeout_global(Some(DOWNLOAD_TIMEOUT))
 		.timeout_connect(Some(std::time::Duration::from_secs(15)))
 		.http_status_as_error(false)

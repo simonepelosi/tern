@@ -32,10 +32,9 @@ pub const STALL: Duration = Duration::from_secs(3);
 /// rather than after a whole connection timeout.
 pub const RECONNECT_DEADLINE: Duration = Duration::from_secs(4);
 /// The round trips a reconnect's login may take: a full hybrid-key
-/// handshake, whose server flight exceeds QUIC's anti-amplification budget
-/// and so takes a round trip more than an Ed25519 one
-/// ([`tls`](crate::tls)), a lost packet resent, the proof and the hello's
-/// answer, with room for a relay's leg.
+/// handshake, which takes a second one when the server hears too little to
+/// be allowed its whole flight ([`tls`](crate::tls)), a lost packet resent,
+/// the proof and the hello's answer, with room for a relay's leg.
 const LOGIN_ROUND_TRIPS: u32 = 8;
 /// How many times later attempts double [`RECONNECT_DEADLINE`] at most
 /// (to 16 s), before the embedding application's own timeout caps them.

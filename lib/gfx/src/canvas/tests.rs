@@ -2134,41 +2134,6 @@ fn flight_is_done_tracks_queued_and_landed_without_blocking() {
 	assert!(flight.is_done());
 }
 
-/// A prepass of the recording the last prepass had keeps its content
-/// hashes while what they read besides it (`key`) holds; new image
-/// contents, another recording or a scene without identity hash again.
-#[test]
-fn unchanged_recordings_keep_their_hashes() {
-	let gpu = Gpu::new().unwrap();
-	let mut renderer = Renderer::new(&gpu);
-	let sh = shared_mut(&mut renderer.sh);
-	let mut canvas = Canvas::new(&gpu.device);
-	let id = FragmentId::next();
-	let recording = fragment(1, id);
-	let mut prepare = |canvas: &mut Canvas, recording: &Arc<Fragment>, key| {
-		canvas.prepare_recording(sh, &gpu, recording, &mut GlyphPass::serial(&mut NoGlyphs));
-		canvas.prepare_hashes(sh, &recording.scene, Some(key));
-	};
-	prepare(&mut canvas, &recording, 7);
-	let hashes = canvas.damage.hashes.cmd.clone();
-	assert_eq!(hashes.len(), recording.scene.command_count());
-	// A prepass that hashes again overwrites the mark.
-	let mark = |canvas: &mut Canvas| canvas.damage.hashes.cmd[0] = !hashes[0];
-	mark(&mut canvas);
-	prepare(&mut canvas, &recording, 7);
-	assert_eq!(canvas.damage.hashes.cmd[0], !hashes[0], "the same recording is not hashed again");
-	prepare(&mut canvas, &recording, 8);
-	assert_eq!(canvas.damage.hashes.cmd, hashes, "new image contents hash it again");
-	mark(&mut canvas);
-	let copy = fragment(1, id);
-	prepare(&mut canvas, &copy, 8);
-	assert_eq!(canvas.damage.hashes.cmd, hashes, "another recording of the same content is hashed");
-	mark(&mut canvas);
-	canvas.prepare(sh, &gpu, &copy.scene, &mut GlyphPass::serial(&mut NoGlyphs));
-	canvas.prepare_hashes(sh, &copy.scene, None);
-	assert_eq!(canvas.damage.hashes.cmd, hashes, "a scene without identity is always hashed");
-}
-
 /// An image rewritten in place replans the unchanged recording drawing
 /// it, which redraws the image and shows parents new pixels.
 #[test]

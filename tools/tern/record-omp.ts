@@ -1041,7 +1041,7 @@ const recipes: Record<string, Recipe> = {
       },
    },
 
-   // The ask tool's form inline at the transcript's end: the first question (a textarea) open and
+   // The ask tool's form docked over the composer: the first question (a textarea) open and
    // typed into, Tab onto the radios (the textarea folds to its answer), a pill on the folded
    // checkboxes clicked, Tab onto them; then a click on the folded composer and a draft there (the
    // card warns it would skip the questions), Shift+Tab back to the card, and the draft sent.
@@ -1097,7 +1097,7 @@ const recipes: Record<string, Recipe> = {
 
    // The ask tool's swipe deck (`<booldeck>`): four review findings as cards (a Mermaid diagram, an
    // inline SVG, bullets, words alone). → keeps the first, ← drops the second, the third is
-   // thrown right by the pointer, ↑ skips the last; then the done panel, and Enter sends.
+   // thrown right by the pointer, S skips the last; then the done panel, and Enter sends.
    'omp-ask-swipe': {
       cwd: '/tmp/omp-ask-swipe-demo',
       workspace: '/tmp/omp-ask-swipe-demo',
@@ -1131,7 +1131,7 @@ const recipes: Record<string, Recipe> = {
          await rig.ctl('up', String(x + 280), String(y + 28));
          await rig.settle(800);
          mark('thrown');
-         await rig.key('Up', 300);
+         await rig.key('s', 300);
          await rig.settle(800);
          mark('done');
          await rig.key('Enter', 300);

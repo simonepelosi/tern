@@ -31,7 +31,6 @@ use stencil_hash::HashSet;
 use stencil_os::path as os_path;
 use tar::Archive as TarArchive;
 use tracing::{info, warn};
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::{
 	error::{DisasmError, Result},
@@ -478,18 +477,13 @@ fn make_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
 // ---------------------------------------------------------------------------
 
 fn http_agent(timeout: Duration) -> ureq::Agent {
-	let tls = TlsConfig::builder()
-		.provider(TlsProvider::Rustls)
-		.root_certs(RootCerts::PlatformVerifier)
-		.build();
-	let config = ureq::Agent::config_builder()
-		.tls_config(tls)
+	let config = stencil_thread::ureq::config()
 		.timeout_global(Some(timeout))
 		.timeout_connect(Some(Duration::from_secs(30)))
 		.max_redirects(10)
 		.user_agent(USER_AGENT)
 		.build();
-	ureq::Agent::new_with_config(config)
+	stencil_thread::ureq::agent(config)
 }
 
 fn download_and_verify(

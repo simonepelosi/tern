@@ -816,6 +816,52 @@ fn consecutive_thoughts_read_as_one_disclosure() {
 }
 
 #[test]
+fn a_thought_chain_hides_only_the_messages_it_fills_and_keeps_its_label_as_it_grows() {
+	let thought = |id: &str| {
+		json!({"id": id, "k": "section", "p": {"role": "omp.thinking", "head": format!("{id}/head"),
+			"collapsible": true, "collapsed": true, "took": 1000}, "c": [
+			{"id": format!("{id}/head"), "k": "text", "p": {"text": "Thought for 1s"}},
+			{"id": format!("{id}/body"), "k": "md", "p": {"text": "Reasoning."}},
+		]})
+	};
+	let words = |id: &str| json!({"id": id, "k": "md", "p": {"text": "Words."}});
+	let reply = |id: &str, kids: Value| json!({"id": id, "k": "col", "p": {"role": "omp.assistant"}, "c": kids});
+	let mut pane = Pane::new();
+	pane.main(&[
+		reply("a", json!([words("a.t"), thought("a.k0"), thought("a.k1")])),
+		reply("b", json!([thought("b.k0"), thought("b.k1")])),
+		reply("c", json!([thought("c.k0"), words("c.t")])),
+	]);
+	let marked = |pane: &Pane, class: &str| {
+		["a", "b", "c", "d"]
+			.into_iter()
+			.filter(|id| {
+				pane
+					.el(id)
+					.is_some_and(|el| pane.app.ui.has_class(el, class))
+			})
+			.collect::<Vec<_>>()
+	};
+	let lead = pane.el("a.k0").expect("lead drawn");
+	assert_eq!(pane.shown_head(lead), "Thought for 5s");
+	assert_eq!(marked(&pane, "sf-thought-gone"), ["b"], "only a message of followers alone hides");
+	let head = pane.child(lead, "sf-section-head");
+	pane.click(head);
+	pane.sync();
+	assert_eq!(marked(&pane, "sf-thought-tail"), ["b", "c"], "the lead's own message is no tail");
+	assert_eq!(marked(&pane, "sf-thought-gone"), [""; 0], "an open chain hides nothing");
+
+	// The chain grows into another message: its label's element stays.
+	let sum = all(&pane, ".sf-thought-sum");
+	let grown = reply("d", json!([thought("d.k0")]));
+	pane.frame(json!([["del", "c.t"], ["add", "d", "main", null, grown]]));
+	pane.sync();
+	assert_eq!(pane.shown_head(lead), "Thought for 6s");
+	assert_eq!(all(&pane, ".sf-thought-sum"), sum, "a lead kept keeps its label");
+	assert_eq!(marked(&pane, "sf-thought-tail"), ["b", "c", "d"]);
+}
+
+#[test]
 fn a_hovered_thought_copies_its_text_without_its_head() {
 	for expand in [false, true] {
 		let mut pane = Pane::new();

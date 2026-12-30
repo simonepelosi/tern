@@ -5,7 +5,9 @@
 //! `TERN_BACKGROUND_PROFILING=0|1`), Tern profiles itself in short random
 //! windows while the user is active and keeps compact aggregates in
 //! `perf.db` in the logs folder ([`store`]); `tern perf [DAYS]` prints a
-//! Markdown report of where the time went ([`report`]).
+//! Markdown report of where the time went ([`report`]). With an endpoint and
+//! its token set, a digest of that report goes there every 12 hours
+//! ([`digest`]).
 //!
 //! Windows open after exponentially distributed gaps of *active* time (mean
 //! [`MEAN_GAP`]), a Poisson process, so every active moment is equally likely
@@ -21,6 +23,7 @@
 //! The scheduler is a thread of its own started by the first real window
 //! ([`start`]); while the setting is off it parks and does nothing else.
 
+pub mod digest;
 pub mod report;
 pub mod store;
 
@@ -33,7 +36,9 @@ use std::{
 	time::{Duration, Instant, SystemTime},
 };
 
+use parking_lot::Mutex;
 use stencil_trace::profile;
+use url::Url;
 
 /// The environment variable that overrides the setting (`0` or `1`).
 pub const ENV: &str = "TERN_BACKGROUND_PROFILING";
@@ -49,20 +54,26 @@ const IDLE_AFTER: Duration = Duration::from_secs(60);
 const KEPT: Duration = Duration::from_secs(1);
 /// How often a waiting scheduler looks at the user's activity.
 const TICK: Duration = Duration::from_secs(1);
+/// How often at most the scheduler looks whether a digest is due.
+const DIGEST_CHECK: Duration = Duration::from_mins(15);
 
 /// Whether profiling is on (setting and override applied).
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Where digests go, while the setting names a usable URL.
+static ENDPOINT: Mutex<Option<Url>> = Mutex::new(None);
 /// The scheduler thread, once [`start`]ed.
 static SCHEDULER: OnceLock<Thread> = OnceLock::new();
 
 /// The setting's value with [`ENV`] applied.
-fn effective(setting: bool) -> bool {
+pub fn effective(setting: bool) -> bool {
 	crate::crash::forced(std::env::var(ENV).ok().as_deref()).unwrap_or(setting)
 }
 
-/// Follows the setting: turning it on lets a started scheduler sample,
-/// turning it off ends a window early and parks the scheduler.
-pub fn apply(setting: bool) {
+/// Follows the settings: turning profiling on lets a started scheduler
+/// sample, turning it off ends a window early and parks the scheduler;
+/// digests go to `digest_url`.
+pub fn apply(setting: bool, digest_url: &str) {
+	*ENDPOINT.lock() = digest::endpoint(digest_url);
 	let on = effective(setting);
 	if ENABLED.swap(on, Ordering::Relaxed) != on
 		&& let Some(thread) = SCHEDULER.get()
@@ -71,9 +82,10 @@ pub fn apply(setting: bool) {
 	}
 }
 
-/// Starts the scheduler (once per process) following `setting`.
-pub fn start(setting: bool) {
-	apply(setting);
+/// Starts the scheduler (once per process) following the settings
+/// ([`apply`]).
+pub fn start(setting: bool, digest_url: &str) {
+	apply(setting, digest_url);
 	if SCHEDULER.get().is_some() {
 		return;
 	}
@@ -109,6 +121,7 @@ fn uniform() -> f64 {
 /// The scheduler's loop.
 fn run() {
 	let mut store: Option<store::Store> = None;
+	let mut digest_at = Instant::now();
 	loop {
 		if !enabled() {
 			std::thread::park();
@@ -128,7 +141,31 @@ fn run() {
 			continue;
 		}
 		window(&mut store);
+		if let Some(store) = store.as_mut()
+			&& enabled()
+		{
+			send_digest(store, &mut digest_at);
+		}
 	}
+}
+
+/// Sends the digest if one is due, looking no sooner than `next`.
+fn send_digest(store: &mut store::Store, next: &mut Instant) {
+	if Instant::now() < *next {
+		return;
+	}
+	let Some(endpoint) = ENDPOINT.lock().clone() else {
+		return;
+	};
+	if let Err(error) = digest::send(
+		store,
+		&endpoint,
+		|| digest::token(&endpoint),
+		store::epoch_ms(SystemTime::now()),
+	) {
+		tracing::warn!(%error, "cannot prepare the profile digest");
+	}
+	*next = Instant::now() + DIGEST_CHECK;
 }
 
 /// Records one window and stores it.

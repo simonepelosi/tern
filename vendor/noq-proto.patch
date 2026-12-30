@@ -16,6 +16,12 @@ the abandoned path then took the probe from them unchecked: an `unwrap` on
 `None` in `handle_lost_packets`, crashing `tern-remote`. The restored data now
 counts such a probe lost. Drop it once upstream does.
 
+A connection paces its first packets by the guessed initial RTT, which holds
+the second datagram of a ClientHello with a post-quantum key share back 5 ms,
+and every datagram of the server's flight after its first as long again.
+Handshake packets now leave unpaced, within the anti-amplification limit and
+the congestion window. Drop it once upstream sends its initial window unpaced.
+
 Reapply on a fresh copy of a newer noq-proto:
 `patch -p1 -d vendor/noq-proto < vendor/noq-proto.patch`.
 
@@ -38,7 +44,24 @@ Reapply on a fresh copy of a newer noq-proto:
              let round_count = self.round_count;
 --- a/src/connection/mod.rs
 +++ b/src/connection/mod.rs
-@@ -2586,7 +2586,24 @@
+@@ -1994,6 +1994,16 @@
+             }
+         }
+ 
++        // stencil patch: the handshake is not paced. Without an RTT sample the pacer goes by
++        // the initial guess (333 ms), at which a window of 64 KB allows a burst of one and a
++        // half datagrams: the second half of a ClientHello with a post-quantum key share left
++        // 5 ms after the first, and each datagram of the server's flight 5 ms after the one
++        // before. What an unproven address gets is bounded by anti-amplification above, and
++        // the rest by the congestion window.
++        if space_id != SpaceId::Data {
++            return PathBlocked::No;
++        }
++
+         // Pacing check.
+         if let Some(delay) = self.path_data_mut(path_id).pacing_delay(bytes_to_send, now) {
+             let resume_time = now + delay;
+@@ -2586,7 +2596,24 @@
                              );
                              debug!("path migration validation failed");
                              path.data.reset_on_path_challenges();

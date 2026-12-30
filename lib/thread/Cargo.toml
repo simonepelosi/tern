@@ -8,8 +8,9 @@ authors.workspace = true
 license.workspace = true
 
 [features]
-# `stencil_thread::ureq`: ureq agents whose name lookups start their threads here.
-ureq = ["dep:ureq"]
+# `stencil_thread::ureq`: ureq agents whose name lookups start their threads
+# here and whose TLS takes the workspace's provider.
+ureq = ["dep:stencil-tls", "dep:ureq"]
 
 [dependencies]
 flume.workspace = true
@@ -21,7 +22,13 @@ stencil-cfg.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon.workspace = true
+stencil-tls = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
+
+# The HTTPS server `ureq`'s tests ask.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
 
 # `wait_exit`; on macOS also the task's role.
 [target.'cfg(unix)'.dependencies]

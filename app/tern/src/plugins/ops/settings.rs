@@ -468,6 +468,12 @@ fn validate_special(value: &Value, app: &Tern) -> Result<(), String> {
 /// Validates a whole patch before applying it through normal preference
 /// mutators.
 pub fn set_many(app: &mut Tern, changes: &Map<String, Value>) -> Result<(), String> {
+	let next = patched(app, changes)?;
+	apply(app, next)
+}
+
+/// The window's settings with `changes`, validated but not applied.
+pub fn patched(app: &Tern, changes: &Map<String, Value>) -> Result<Settings, String> {
 	let mut value = tree(&app.session.settings)?;
 	let mut keys = Vec::new();
 	for (key, change) in changes {
@@ -490,7 +496,12 @@ pub fn set_many(app: &mut Tern, changes: &Map<String, Value>) -> Result<(), Stri
 		replace(&mut value, key, change.clone())?;
 	}
 	validate_special(&value, app)?;
-	let next: Settings = serde_json::from_value(value).map_err(|error| error.to_string())?;
+	serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+/// Puts `next` ([`patched`]) in effect and saves it, unless its keymap has
+/// errors the current one has not.
+pub fn apply(app: &mut Tern, next: Settings) -> Result<(), String> {
 	let old = &app.session.settings;
 	let keys = old.keybinds != next.keybinds
 		|| old.keymap != next.keymap

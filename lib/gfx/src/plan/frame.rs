@@ -708,7 +708,7 @@ impl Canvas {
 						path,
 						(*rule, *edges),
 						placed(transform),
-						self.damage.hashes.cmd[at],
+						self.damage.hashes.command(at),
 					);
 				},
 				// Their uploads stay only while plans ask for them: no replay.
@@ -732,7 +732,7 @@ impl Canvas {
 				_ => self.plan_leaf((scene, cmd), sh, surf, at),
 			}
 			if !matches!(cmd, Cmd::PushLayer(_) | Cmd::Fragment { .. }) {
-				let hash = super::prims::lcd_hash(self.damage.hashes.cmd[at], surf, cmd);
+				let hash = super::prims::lcd_hash(self.damage.hashes.command(at), surf, cmd);
 				self.finish_item(sh, surf, hash);
 			}
 		}

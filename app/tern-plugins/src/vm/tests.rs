@@ -215,6 +215,34 @@ fn sandbox_and_require() {
 }
 
 #[test]
+fn a_loaded_module_is_required_again_without_the_disk() {
+	let f = fixture(&[
+		("util.luau", "loads = (loads or 0) + 1\nreturn { name = 'root' }"),
+		("lib/util.luau", "loads = (loads or 0) + 1\nreturn { name = 'lib' }"),
+		("lib/mod.luau", "return function() return require('./util') end"),
+	]);
+	run(
+		&f,
+		r#"
+		function modules()
+			return require("./util"), require("./lib/mod")(), select(2, pcall(require, "./util"))
+		end
+		local root, lib = modules()
+		function again()
+			local same, nested, protected = modules()
+			assert(same == root and nested == lib and protected == root, "another module")
+			-- One string names a different file from each directory.
+			return `{same.name} {nested.name} {loads}`
+		end
+		"#,
+	)
+	.unwrap();
+	// A disk that answers nothing useful any more: the modules are gone.
+	fs::remove_dir_all(&f.dir).unwrap();
+	assert_eq!(eval::<String>(&f.vm, "return again()").unwrap(), "root lib 2");
+}
+
+#[test]
 fn budget_trips_and_disables() {
 	let f = fixture(&[]);
 	let failure = f

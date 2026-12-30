@@ -4536,12 +4536,16 @@ impl Session {
 	}
 
 	/// Lets the background profiler follow
-	/// [`crate::settings::Settings::background_profiling`] (a headless
+	/// [`crate::settings::Settings::background_profiling`] and
+	/// [`crate::settings::Settings::profile_digest_url`] (a headless
 	/// session's settings never reach it).
 	fn apply_background_profiling(&self) {
 		#[cfg(desktop)]
 		if !self.ephemeral {
-			crate::background_profile::apply(self.settings.background_profiling);
+			crate::background_profile::apply(
+				self.settings.background_profiling,
+				&self.settings.profile_digest_url,
+			);
 		}
 	}
 

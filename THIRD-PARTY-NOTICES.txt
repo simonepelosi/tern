@@ -18152,6 +18152,7 @@ DEALINGS IN THE SOFTWARE.
 - inout 0.1.4 (MIT OR Apache-2.0, https://github.com/RustCrypto/utils): LICENSE-APACHE
 - inout 0.2.5 (MIT OR Apache-2.0, https://github.com/RustCrypto/utils): LICENSE-APACHE
 - keccak 0.2.2 (Apache-2.0 OR MIT, https://github.com/RustCrypto/sponges): LICENSE-APACHE
+- ml-kem 0.3.5 (Apache-2.0 OR MIT, https://github.com/RustCrypto/KEMs): LICENSE-APACHE
 - module-lattice 0.2.4 (Apache-2.0 OR MIT, https://github.com/RustCrypto/KEMs): LICENSE-APACHE
 - opaque-debug 0.3.1 (MIT OR Apache-2.0, https://github.com/RustCrypto/utils): LICENSE-APACHE
 - p256 0.14.0 (Apache-2.0 OR MIT, https://github.com/RustCrypto/elliptic-curves): LICENSE-APACHE
@@ -18169,6 +18170,7 @@ DEALINGS IN THE SOFTWARE.
 - sha1dc 0.1.5 (MIT OR Apache-2.0, https://github.com/srijs/sha1dc): LICENSE-APACHE
 - sha2 0.10.9 (MIT OR Apache-2.0, https://github.com/RustCrypto/hashes): LICENSE-APACHE
 - sha2 0.11.1 (MIT OR Apache-2.0, https://github.com/RustCrypto/hashes): LICENSE-APACHE
+- sha3 0.12.0 (MIT OR Apache-2.0, https://github.com/RustCrypto/hashes): LICENSE-APACHE
 - shake 0.1.0 (MIT OR Apache-2.0, https://github.com/RustCrypto/XOFs): LICENSE-APACHE
 - signature 2.2.0 (Apache-2.0 OR MIT, https://github.com/RustCrypto/traits/tree/master/signature): LICENSE-APACHE
 - signature 3.0.0 (Apache-2.0 OR MIT, https://github.com/RustCrypto/traits): LICENSE-APACHE
@@ -23494,6 +23496,7 @@ DEALINGS IN THE SOFTWARE.
 
 -------------------------------------------------------------------------------
 - crypto-common 0.2.2 (MIT OR Apache-2.0, https://github.com/RustCrypto/traits): LICENSE-MIT
+- kem 0.3.0 (Apache-2.0 OR MIT, https://github.com/RustCrypto/traits): LICENSE-MIT
 
 Copyright (c) 2021-2026 RustCrypto Developers
 
@@ -28482,6 +28485,23 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 -------------------------------------------------------------------------------
+- kem 0.3.0 (Apache-2.0 OR MIT, https://github.com/RustCrypto/traits): LICENSE-APACHE
+
+Copyright 2021 RustCrypto Developers
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+   http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+-------------------------------------------------------------------------------
 - kurbo 0.13.1 (Apache-2.0 OR MIT, https://github.com/linebender/kurbo): LICENSE-MIT
 - polycool 0.4.0 (MIT OR Apache-2.0, https://github.com/linebender/kurbo): LICENSE-MIT
 
@@ -30617,6 +30637,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 -------------------------------------------------------------------------------
+- ml-kem 0.3.5 (Apache-2.0 OR MIT, https://github.com/RustCrypto/KEMs): LICENSE-MIT
 - module-lattice 0.2.4 (Apache-2.0 OR MIT, https://github.com/RustCrypto/KEMs): LICENSE-MIT
 
 Copyright (c) 2024-2026 RustCrypto Developers
@@ -35309,6 +35330,39 @@ DEALINGS IN THE SOFTWARE.
 Copyright (c) 2006-2009 Graydon Hoare
 Copyright (c) 2009-2013 Mozilla Foundation
 Copyright (c) 2016 Artyom Pavlov
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+-------------------------------------------------------------------------------
+- sha3 0.12.0 (MIT OR Apache-2.0, https://github.com/RustCrypto/hashes): LICENSE-MIT
+
+Copyright (c) 2020-2026 The RustCrypto Project Developers
+Copyright (c) 2016-2023 Artyom Pavlov, Marek Kotewicz
+Copyright (c) 2014 Sébastien Martini
+Copyright (c) 2009-2013 Mozilla Foundation
+Copyright (c) 2006-2009 Graydon Hoare
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

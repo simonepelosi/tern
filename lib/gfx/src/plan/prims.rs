@@ -52,7 +52,7 @@ impl Canvas {
 		surf: &mut Surf,
 		at: usize,
 	) {
-		let hash = self.damage.hashes.cmd[at];
+		let hash = self.damage.hashes.command(at);
 		// The same ink can switch to or from LCD when its background changes.
 		let hash = lcd_hash(hash, surf, leaf.1);
 		let key = mix(hash, surf.clip_hash());
@@ -212,7 +212,7 @@ impl Canvas {
 						range.range(),
 						Some(effects.range()),
 						p,
-						self.damage.hashes.cmd[at],
+						self.damage.hashes.command(at),
 					);
 				});
 			},
@@ -245,7 +245,15 @@ impl Canvas {
 			},
 			Cmd::Glyphs { range, paint } => {
 				paint.with(scene, |p| {
-					self.glyph_run(scene, sh, surf, range.range(), None, p, self.damage.hashes.cmd[at]);
+					self.glyph_run(
+						scene,
+						sh,
+						surf,
+						range.range(),
+						None,
+						p,
+						self.damage.hashes.command(at),
+					);
 				});
 			},
 			Cmd::Image { rect, radii, image, opacity, sampling, mapping } => {

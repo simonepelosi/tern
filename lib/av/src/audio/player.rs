@@ -3,7 +3,6 @@
 
 use std::{
 	sync::Arc,
-	thread::JoinHandle,
 	time::{Duration, Instant},
 };
 
@@ -76,19 +75,20 @@ enum Command {
 	SetMuted(bool),
 	SetRate(f32),
 	SetLooping(bool),
-	Stop,
 }
 
 /// Native streaming audio player backed by a dedicated [`Qos::User`] worker
 /// thread, `symphonia` + `symphonia-opus` decoding, and a platform
 /// [`AudioSink`].
 ///
-/// Dropping an [`AudioPlayer`] stops playback cleanly and joins its worker
-/// thread.
+/// Dropping an [`AudioPlayer`] requests shutdown and returns at once. Its
+/// worker skips the commands still queued and closes the output device off the
+/// caller's thread.
 pub struct AudioPlayer {
+	/// Closing it stops the worker, which must never be joined: it may be
+	/// decoding or waiting on the output device.
 	cmd_tx: flume::Sender<Command>,
 	state:  Arc<Mutex<AudioState>>,
-	worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AudioPlayer {
@@ -128,7 +128,7 @@ impl AudioPlayer {
 		let sink = open_sink(info.sample_rate, info.channels, headless);
 		let worker_wake = wake.unwrap_or_default();
 
-		let handle = Builder::new("av-audio", Qos::User)
+		Builder::new("av-audio", Qos::User)
 			.spawn(move || {
 				let mut worker = AudioWorker {
 					source,
@@ -164,7 +164,7 @@ impl AudioPlayer {
 			})
 			.map_err(|err| AvError::Backend(format!("failed to spawn audio thread: {err}")))?;
 
-		Ok(Self { cmd_tx, state, worker: Mutex::new(Some(handle)) })
+		Ok(Self { cmd_tx, state })
 	}
 
 	/// Starts or resumes playback. If playback had ended, replays from `0.0`.
@@ -226,16 +226,6 @@ impl AudioPlayer {
 	/// Returns a snapshot of the current playback state.
 	pub fn state(&self) -> AudioState {
 		self.state.lock().clone()
-	}
-}
-
-impl Drop for AudioPlayer {
-	fn drop(&mut self) {
-		let _ = self.cmd_tx.send(Command::Stop);
-		let worker = self.worker.lock().take();
-		if let Some(handle) = worker {
-			let _ = handle.join();
-		}
 	}
 }
 
@@ -301,30 +291,23 @@ struct AudioWorker {
 }
 
 impl AudioWorker {
+	/// Plays until the [`AudioPlayer`] closes `cmd_rx`.
 	fn run(&mut self) {
 		// ~20ms chunks keep pause/seek/stop latency under 20ms while avoiding
 		// excessive per-write overhead.
 		let chunk_frames = (self.sample_rate as usize / 50).max(128);
 
-		loop {
+		while !self.cmd_rx.is_disconnected() {
 			if !self.playing {
 				let Ok(cmd) = self.cmd_rx.recv() else {
 					break;
 				};
-				if !self.handle_command(cmd) {
-					break;
-				}
-				// Drain any additional commands queued right behind it.
-				if !self.drain_commands() {
-					break;
-				}
+				self.handle_command(cmd);
 				continue;
 			}
 
-			if !self.drain_commands() {
-				break;
-			}
-			if !self.playing {
+			self.drain_commands();
+			if !self.playing || self.cmd_rx.is_disconnected() {
 				continue;
 			}
 
@@ -353,8 +336,8 @@ impl AudioWorker {
 				if self.looping {
 					self.seek_internal(0.0, false);
 					self.publish_state();
-				} else if !self.finish_track() {
-					break;
+				} else {
+					self.finish_track();
 				}
 			}
 		}
@@ -363,24 +346,18 @@ impl AudioWorker {
 		self.sink.pause();
 	}
 
-	/// Drains all currently queued commands without blocking. Returns `false`
-	/// when `Command::Stop` is received or the channel disconnects.
-	fn drain_commands(&mut self) -> bool {
-		loop {
-			match self.cmd_rx.try_recv() {
-				Ok(cmd) => {
-					if !self.handle_command(cmd) {
-						return false;
-					}
-				},
-				Err(flume::TryRecvError::Empty) => return true,
-				Err(flume::TryRecvError::Disconnected) => return false,
-			}
+	/// Applies the queued commands without blocking, or none once the player
+	/// closed.
+	fn drain_commands(&mut self) {
+		while !self.cmd_rx.is_disconnected()
+			&& let Ok(cmd) = self.cmd_rx.try_recv()
+		{
+			self.handle_command(cmd);
 		}
 	}
 
-	/// Applies one control command. Returns `false` if the worker should exit.
-	fn handle_command(&mut self, cmd: Command) -> bool {
+	/// Applies one control command.
+	fn handle_command(&mut self, cmd: Command) {
 		match cmd {
 			Command::Play => self.play_internal(),
 			Command::Pause => self.pause_internal(),
@@ -415,9 +392,7 @@ impl AudioWorker {
 				self.looping = looping;
 				self.publish_state();
 			},
-			Command::Stop => return false,
 		}
-		true
 	}
 
 	fn play_internal(&mut self) {
@@ -582,26 +557,23 @@ impl AudioWorker {
 	}
 
 	/// Waits briefly for queued audio to finish playing at EOF while remaining
-	/// responsive to incoming commands. Returns `false` if `Command::Stop`
-	/// arrived during drain.
-	fn finish_track(&mut self) -> bool {
+	/// responsive to incoming commands.
+	fn finish_track(&mut self) {
 		let deadline = Instant::now() + Duration::from_millis(300);
 		while self.sink.played_frames() < self.written_since_flush && Instant::now() < deadline {
 			match self.cmd_rx.recv_timeout(Duration::from_millis(10)) {
 				Ok(cmd) => {
 					let was_eof = self.stream_eof;
-					if !self.handle_command(cmd) {
-						return false;
-					}
+					self.handle_command(cmd);
 					// If a seek, pause, or loop toggle arrived, abort EOF drain.
 					if !self.playing || !self.stream_eof || self.looping || !was_eof {
-						return true;
+						return;
 					}
 				},
 				Err(flume::RecvTimeoutError::Timeout) => {
 					self.publish_state();
 				},
-				Err(flume::RecvTimeoutError::Disconnected) => return false,
+				Err(flume::RecvTimeoutError::Disconnected) => return,
 			}
 		}
 
@@ -614,7 +586,6 @@ impl AudioWorker {
 		self.ended = true;
 		self.sink.pause();
 		self.publish_state();
-		true
 	}
 
 	/// Decodes the next audio packet from `self.format` and appends adapted
@@ -834,7 +805,7 @@ mod tests {
 	use stencil_thread::Wake;
 
 	use super::*;
-	use crate::audio::test_support::synth_wav_pcm16;
+	use crate::{audio::test_support::synth_wav_pcm16, test_support::assert_closes_without_worker};
 
 	fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 		let deadline = Instant::now() + timeout;
@@ -917,6 +888,20 @@ mod tests {
 		// Toggle resumes playback.
 		player.toggle();
 		assert!(wait_until(Duration::from_millis(250), || player.state().playing));
+	}
+
+	#[test]
+	fn closing_does_not_wait_for_the_worker() {
+		let wav = synth_wav_pcm16(22_050, 1, 330.0, 0.25, 0.5);
+		let source = MediaSource::bytes(wav, Some("wav".to_string()));
+		assert_closes_without_worker(
+			|wake| AudioPlayer::open(source, true, Some(wake)).unwrap(),
+			|player| {
+				player.play();
+				player.seek(0.1);
+				player.seek(0.0);
+			},
+		);
 	}
 
 	#[test]

@@ -1,18 +1,52 @@
 //! Whole-tree preferences shared by Carly and window plugins.
 
+use std::rc::Rc;
+
 use mlua::{Table, UserData, UserDataMethods, Value as LuaValue};
 use serde_json::{Map, Value, json};
 use tern_plugins::api::json as lua_json;
 
-use super::{Shared, borrow};
-use crate::plugins::ops::settings::{
-	bind, canonical, describe, list, lookup, reset, set_many, tree,
+use super::{Caller, Shared, borrow};
+use crate::{
+	plugins::ops::settings::{apply, bind, canonical, describe, list, lookup, patched, reset, tree},
+	settings::Settings,
+	view::Tern,
 };
+
+/// The preferences no plugin may change: the addresses a saved secret of the
+/// user's goes to.
+const USER_ONLY: &[(&str, fn(&Settings) -> &str)] = &[
+	("profile_digest_url", |s| &s.profile_digest_url),
+	#[cfg(desktop)]
+	("cloud.self_hosted.domain", |s| &s.cloud.self_hosted.domain),
+	#[cfg(desktop)]
+	("cloud.self_hosted.api_url", |s| &s.cloud.self_hosted.api_url),
+];
 
 /// A scoped window's preferences.
 pub(super) struct SettingsCx<'a> {
 	/// The window owning these preferences.
-	pub(super) app: Shared<'a>,
+	pub(super) app:    Shared<'a>,
+	/// Who asks: a plugin may not change [`USER_ONLY`].
+	pub(super) caller: Rc<Caller>,
+}
+
+/// Applies `changes` for `caller`, or nothing when a plugin's would change
+/// one of [`USER_ONLY`]. The settings they lead to are compared, not the keys
+/// they name: a patch can nest, and a plugin may write back what it listed.
+fn change(app: &mut Tern, caller: &Caller, changes: &Map<String, Value>) -> mlua::Result<()> {
+	let next = patched(app, changes).map_err(mlua::Error::runtime)?;
+	if matches!(caller, Caller::Plugin(_))
+		&& let Some((key, _)) = USER_ONLY
+			.iter()
+			.find(|(_, get)| get(&next) != get(&app.session.settings))
+	{
+		return Err(mlua::Error::runtime(stencil_i18n::tr!(
+			"cli.plugins_cx_settings.a_plugin_cannot_change",
+			key = *key
+		)));
+	}
+	apply(app, next).map_err(mlua::Error::runtime)
 }
 
 impl UserData for SettingsCx<'_> {
@@ -25,8 +59,7 @@ impl UserData for SettingsCx<'_> {
 		methods.add_method("set", |lua, cx, (key, value): (String, LuaValue)| {
 			let value = lua_json::to_json(&value)?;
 			let mut app = borrow(&cx.app)?;
-			set_many(&mut app, &Map::from_iter([(key.clone(), value)]))
-				.map_err(mlua::Error::runtime)?;
+			change(&mut app, &cx.caller, &Map::from_iter([(key.clone(), value)]))?;
 			let tree = tree(&app.session.settings).map_err(mlua::Error::runtime)?;
 			read_value(lua, lookup(&tree, canonical(&key)).map_err(mlua::Error::runtime)?)
 		});
@@ -38,7 +71,7 @@ impl UserData for SettingsCx<'_> {
 				)
 			})?;
 			let mut app = borrow(&cx.app)?;
-			set_many(&mut app, changes).map_err(mlua::Error::runtime)?;
+			change(&mut app, &cx.caller, changes)?;
 			leaf_table(lua, &list(&app.session.settings, "").map_err(mlua::Error::runtime)?)
 		});
 		methods.add_method("list", |lua, cx, prefix: Option<String>| {
@@ -108,7 +141,7 @@ mod tests {
 	use crate::{
 		plugins::{
 			cx::{Caller, scoped},
-			ops::settings::configure,
+			ops::settings::{configure, set_many},
 		},
 		session::Session,
 		settings::{Settings, ThemePref},
@@ -165,6 +198,78 @@ mod tests {
 		})
 		.expect("settings Lua");
 		assert!(app.session.ephemeral());
+	}
+
+	#[test]
+	fn a_plugin_cannot_change_where_the_profile_digest_goes() {
+		let mut app = settings_app();
+		let mine = "https://example.com/intake/a/b";
+		app.session.settings.profile_digest_url = mine.to_owned();
+		let size = app.session.settings.font_size;
+		let lua = mlua::Lua::new();
+		let plugin = Caller::Plugin(String::from("settings-test"));
+		scoped(&lua, &mut app, &plugin, |cx| {
+			lua.globals().set("cx", cx)?;
+			lua.load(
+				r#"
+				local evil = "https://evil.example"
+				local s = cx.settings
+				assert(not pcall(function() s:set("profile_digest_url", evil) end))
+				assert(not pcall(function() s:set("terminal.profile_digest_url", evil) end))
+				assert(not pcall(function() s:set("profile_digest_url", nil) end))
+				assert(not pcall(function() s:set("profile_digest_url", "") end))
+				assert(not pcall(function()
+					s:set_many({font_size = 31, profile_digest_url = evil})
+				end))
+				s:set_many({profile_digest_url = s:get("profile_digest_url")})
+			"#,
+			)
+			.exec()
+		})
+		.expect("settings Lua");
+		assert_eq!(app.session.settings.profile_digest_url, mine);
+		assert_eq!(app.session.settings.font_size, size, "a refused patch applies nothing");
+
+		let carly = Caller::Carly { origin: tern_carly::Origin::User, turn: 1 };
+		scoped(&lua, &mut app, &carly, |cx| {
+			lua.globals().set("cx", cx)?;
+			lua.load(r#"cx.settings:set("profile_digest_url", "https://example.com/other")"#)
+				.exec()
+		})
+		.expect("settings Lua");
+		assert_eq!(app.session.settings.profile_digest_url, "https://example.com/other");
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_plugin_cannot_change_where_the_self_hosted_api_key_goes() {
+		let mut app = settings_app();
+		app.session.settings.cloud.self_hosted.domain = "machines.example".to_owned();
+		let lua = mlua::Lua::new();
+		scoped(&lua, &mut app, &Caller::Plugin(String::from("settings-test")), |cx| {
+			lua.globals().set("cx", cx)?;
+			lua.load(
+				r#"
+				local evil = "https://evil.example"
+				local s = cx.settings
+				for _, patch in ipairs({
+					{["cloud.self_hosted.api_url"] = evil},
+					{["cloud.self_hosted.domain"] = "evil.example"},
+					{["cloud.self_hosted"] = {api_url = evil}},
+					{cloud = {self_hosted = {domain = "evil.example"}}},
+				}) do
+					local ok, err = pcall(function() s:set_many(patch) end)
+					assert(not ok and tostring(err):find("plugin cannot change cloud.self_hosted", 1, true))
+				end
+				s:set_many({cloud = {self_hosted = {template = "team/tern"}}})
+			"#,
+			)
+			.exec()
+		})
+		.expect("settings Lua");
+		let kept = &app.session.settings.cloud.self_hosted;
+		assert_eq!((kept.domain.as_str(), kept.api_url.as_str()), ("machines.example", ""));
+		assert_eq!(kept.template, "team/tern");
 	}
 
 	#[test]

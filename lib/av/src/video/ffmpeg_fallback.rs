@@ -854,6 +854,7 @@ fn format_ffmpeg_codec(name: &str) -> String {
 #[cfg(all(test, unix))]
 mod tests {
 	use super::*;
+	use crate::test_support::assert_closes_without_worker;
 
 	const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -871,27 +872,14 @@ mod tests {
 			}
 		}
 
-		// Hold the controller inside its wake callback until after drop returns.
-		let (entered, busy) = flume::bounded(1);
-		let (release, gate) = flume::bounded::<()>(0);
-		let wake = Wake::new(move || {
-			let _ = entered.try_send(());
-			let _ = gate.recv_timeout(Duration::from_secs(10));
-		});
 		let source = MediaSource::bytes(&b"P6\n2 2\n255\nabcdefghijkl"[..], Some("ppm".into()));
-		let player = FfmpegVideoBackend::open(&source, true, Some(wake)).unwrap();
-		busy.recv_timeout(TIMEOUT).unwrap();
-		let (closed, done) = flume::bounded(1);
-		let closer = Builder::new("av-test-close", Qos::User)
-			.spawn(move || {
-				drop(player);
-				let _ = closed.send(());
-			})
-			.unwrap();
-		let result = done.recv_timeout(TIMEOUT);
-		drop(release);
-		closer.join().unwrap();
-		result.expect("closing waited for the video controller");
+		assert_closes_without_worker(
+			|wake| FfmpegVideoBackend::open(&source, true, Some(wake)).unwrap(),
+			|player| {
+				player.set_volume(0.5);
+				player.seek(0.0);
+			},
+		);
 	}
 
 	#[test]

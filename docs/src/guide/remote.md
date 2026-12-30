@@ -159,6 +159,12 @@ the host still has its old key, `tern remote host-key` also prints it as
 keys are refused: a device that has not connected since must connect by the
 new endpoint id, or pin the new fingerprint with `tern remote trust`.
 
+Connections also agree on their keys with a post-quantum exchange
+(X25519MLKEM768), so traffic recorded today stays unreadable to a later
+quantum computer. This needs a Tern that has it on both ends; with an older
+one they use X25519. `tern remote doctor` names the exchange a host agreed
+on.
+
 ## Phones and tablets
 
 Tern for iPhone, iPad and Android drives your computer's sessions. On the

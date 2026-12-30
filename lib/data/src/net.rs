@@ -164,13 +164,7 @@ fn store(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// `GET url` over the network.
 #[cfg(desktop)]
 fn download(url: &str) -> Result<Vec<u8>, NetError> {
-	use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-	let tls = TlsConfig::builder()
-		.provider(TlsProvider::Rustls)
-		.root_certs(RootCerts::PlatformVerifier)
-		.build();
-	let config = ureq::Agent::config_builder()
-		.tls_config(tls)
+	let config = stencil_thread::ureq::config()
 		.timeout_global(Some(TIMEOUT))
 		.http_status_as_error(false)
 		.user_agent(USER_AGENT)

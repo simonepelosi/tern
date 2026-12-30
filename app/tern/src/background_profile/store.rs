@@ -4,7 +4,9 @@
 //! Windows and their threads are kept one row each; spans and stack samples
 //! add up per UTC day, build and thread, and stacks are interned as function
 //! ids so the database stays small. Data older than [`RETENTION_DAYS`] is
-//! pruned at most once a day.
+//! pruned at most once a day. `digest` holds one row: when the last digest
+//! went out, the newest window it covered, and the id of one still to be
+//! delivered ([`Store::claim_digest`]).
 //!
 //! Some queries to dig in directly (`sqlite3 perf.db`):
 //!
@@ -32,16 +34,24 @@ use std::{
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use stencil_hash::{HashMap, HashSet};
 use stencil_trace::summary::Summary;
 
-/// The schema version (`PRAGMA user_version`).
+/// The schema version (`PRAGMA user_version`). A version a build does not
+/// know empties the store, older builds' included: a table they can ignore
+/// joins [`SCHEMA`] without a new one.
 const VERSION: i64 = 1;
 /// Days of data kept.
 pub const RETENTION_DAYS: i64 = 30;
 /// Milliseconds in a day.
 pub const DAY_MS: i64 = 86_400_000;
+/// Days of data a digest reports.
+pub const DIGEST_DAYS: i64 = 2;
+/// Milliseconds between two digests.
+const DIGEST_EVERY: u64 = 12 * 60 * 60 * 1000;
+/// Milliseconds between two tries of one digest.
+const DIGEST_RETRY: u64 = 15 * 60 * 1000;
 
 /// The schema.
 const SCHEMA: &str = "
@@ -60,6 +70,8 @@ CREATE TABLE IF NOT EXISTS spans(day TEXT NOT NULL, build TEXT NOT NULL, thread 
                       target TEXT NOT NULL, name TEXT NOT NULL, count INTEGER NOT NULL, total_us \
                       INTEGER NOT NULL, self_us INTEGER NOT NULL, PRIMARY KEY(day, build, thread, \
                       target, name)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS digest(one INTEGER PRIMARY KEY CHECK(one = 1), at INTEGER NOT NULL, \
+                      window INTEGER NOT NULL, pending TEXT, tried INTEGER NOT NULL);
 ";
 
 /// Where `perf.db` lives: the logs folder.
@@ -117,6 +129,40 @@ pub fn connect(path: &Path) -> rusqlite::Result<Connection> {
 	Ok(conn)
 }
 
+/// The digest to send now.
+enum Due {
+	/// The pending one again.
+	Retry(String),
+	/// A new one, up to this window.
+	New(i64),
+}
+
+/// What [`Store::claim_digest`] would claim at `now` (epoch ms). Times count
+/// by their distance: a clock set back leaves one in the future, which must
+/// not hold digests up until then.
+fn due(conn: &Connection, now: i64) -> rusqlite::Result<Option<Due>> {
+	let last: Option<(i64, i64, Option<String>, i64)> = conn
+		.query_row("SELECT at, window, pending, tried FROM digest", [], |r| {
+			Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+		})
+		.optional()?;
+	let covered = match last {
+		Some((at, _, pending, tried)) if now.abs_diff(at) < DIGEST_EVERY => {
+			return Ok(pending
+				.filter(|_| now.abs_diff(tried) >= DIGEST_RETRY)
+				.map(Due::Retry));
+		},
+		Some((_, window, ..)) => window,
+		None => 0,
+	};
+	let newest: Option<i64> = conn.query_row(
+		"SELECT max(id) FROM windows WHERE id > ?1 AND at >= ?2",
+		params![covered, now - DIGEST_DAYS * DAY_MS],
+		|r| r.get(0),
+	)?;
+	Ok(newest.map(Due::New))
+}
+
 /// The open store the scheduler writes windows to.
 pub struct Store {
 	/// The connection.
@@ -134,19 +180,63 @@ impl Store {
 			if version != 0 {
 				// An unknown layout: start over rather than misread it.
 				conn.execute_batch(
-					"DROP TABLE IF EXISTS windows; DROP TABLE IF EXISTS threads; DROP TABLE IF EXISTS functions;
-					 DROP TABLE IF EXISTS stacks; DROP TABLE IF EXISTS samples; DROP TABLE IF EXISTS spans;",
+					"DROP TABLE IF EXISTS windows; DROP TABLE IF EXISTS threads; DROP TABLE IF EXISTS \
+					 functions;
+					 DROP TABLE IF EXISTS stacks; DROP TABLE IF EXISTS samples; DROP TABLE IF EXISTS spans;
+					 DROP TABLE IF EXISTS digest;",
 				)?;
 			}
-			conn.execute_batch(SCHEMA)?;
 			conn.pragma_update(None, "user_version", VERSION)?;
 		}
+		conn.execute_batch(SCHEMA)?;
 		Ok(Self { conn, pruned: None })
 	}
 
 	/// The connection (reports and tests read through it).
 	pub const fn conn(&self) -> &Connection {
 		&self.conn
+	}
+
+	/// Whether a digest is due at `now` (epoch ms): 12 hours after the last
+	/// with a new window since, or a quarter hour after a try that failed.
+	pub fn digest_due(&self, now: i64) -> rusqlite::Result<bool> {
+		due(&self.conn, now).map(|due| due.is_some())
+	}
+
+	/// Claims the digest due at `now` for this caller alone, among every
+	/// store open on the file: the id to send it under, `fresh` unless a
+	/// pending one is tried again. It stays pending until
+	/// [`Self::end_digest`], at most until the next is due.
+	pub fn claim_digest(&mut self, fresh: &str, now: i64) -> rusqlite::Result<Option<String>> {
+		let tx = self
+			.conn
+			.transaction_with_behavior(TransactionBehavior::Immediate)?;
+		let id = match due(&tx, now)? {
+			None => return Ok(None),
+			Some(Due::Retry(id)) => {
+				tx.execute("UPDATE digest SET tried = ?1", params![now])?;
+				id
+			},
+			Some(Due::New(window)) => {
+				tx.execute(
+					"INSERT OR REPLACE INTO digest(one, at, window, pending, tried) VALUES (1, ?1, ?2, \
+					 ?3, ?1)",
+					params![now, window, fresh],
+				)?;
+				fresh.to_owned()
+			},
+		};
+		tx.commit()?;
+		Ok(Some(id))
+	}
+
+	/// Ends digest `id` at `now`, delivered or given up: the next is due 12
+	/// hours later.
+	pub fn end_digest(&self, id: &str, now: i64) -> rusqlite::Result<()> {
+		self
+			.conn
+			.execute("UPDATE digest SET at = ?1, pending = NULL WHERE pending = ?2", params![now, id])
+			.map(drop)
 	}
 
 	/// Stores one window recorded at `at` (epoch ms) by `build`, in one
@@ -344,6 +434,22 @@ mod tests {
 		assert_eq!(count(conn, "SELECT count(*) FROM stacks"), 1);
 		assert_eq!(count(conn, "SELECT count(*) FROM functions WHERE name LIKE 'old_%'"), 0);
 		assert_eq!(count(conn, "SELECT count(*) FROM threads"), 2);
+	}
+
+	#[test]
+	fn a_store_from_before_digests_keeps_its_windows() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("perf.db");
+		let now = 1_765_800_000_000;
+		let mut store = Store::open(&path).unwrap();
+		store
+			.record(now, "b", &summary(&["main", "leaf"], vec![0, 1], 5), None)
+			.unwrap();
+		store.conn().execute_batch("DROP TABLE digest").unwrap();
+		drop(store);
+		let mut store = Store::open(&path).unwrap();
+		assert_eq!(count(store.conn(), "SELECT count(*) FROM windows"), 1);
+		assert_eq!(store.claim_digest("id", now).unwrap().as_deref(), Some("id"));
 	}
 
 	#[test]

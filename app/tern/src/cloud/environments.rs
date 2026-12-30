@@ -416,13 +416,7 @@ impl WireEnv {
 
 impl Cloud {
 	fn new(base: String, auth: Arc<dyn TokenSource>) -> Self {
-		use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-		let tls = TlsConfig::builder()
-			.provider(TlsProvider::Rustls)
-			.root_certs(RootCerts::PlatformVerifier)
-			.build();
-		let config = ureq::Agent::config_builder()
-			.tls_config(tls)
+		let config = stencil_thread::ureq::config()
 			.timeout_global(Some(Duration::from_secs(30)))
 			.timeout_connect(Some(Duration::from_secs(10)))
 			.http_status_as_error(false)

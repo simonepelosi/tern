@@ -621,8 +621,7 @@ fn tls_front() -> io::Result<(TlsAcceptor, CertificateDer<'static>)> {
 		.map_err(io::Error::other)?;
 	let cert = minted.cert.der().clone();
 	let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(minted.signing_key.serialize_der()));
-	let provider = Arc::new(rustls::crypto::ring::default_provider());
-	let config = rustls::ServerConfig::builder_with_provider(provider)
+	let config = rustls::ServerConfig::builder_with_provider(stencil_tls::provider())
 		.with_safe_default_protocol_versions()
 		.map_err(io::Error::other)?
 		.with_no_client_auth()

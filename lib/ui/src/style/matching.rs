@@ -193,7 +193,7 @@ impl Alternative {
 				compound.record_sibling(deps);
 			} else {
 				let below = if subject {
-					deps.intern(&parts[j + 1..])
+					deps.intern(&parts[j + 1..], &ScopeTests::default())
 				} else {
 					None
 				};
@@ -493,6 +493,40 @@ struct Relaxed {
 	/// their value: `[data-role=…]:hover` only concerns elements with a
 	/// `data-role`.
 	attrs:   SmallVec<[Atom; 1]>,
+}
+
+/// What an element `:scope` matches passes, by the roots of the rule's
+/// `@scope`. The default, for a rule outside one, knows nothing of it.
+#[derive(Debug, Default)]
+struct ScopeTests {
+	/// What it requires when there is one root selector.
+	filter: Relaxed,
+	/// The `:is()` of the root selectors' own compounds, relaxed.
+	root:   Option<CompiledPseudo>,
+}
+
+impl ScopeTests {
+	/// The tests of a `:scope` that is one of `roots`.
+	fn new(roots: &[CompiledSelector]) -> Self {
+		if roots.is_empty() {
+			return Self::default();
+		}
+		let own: SmallVec<[&CompiledCompound; 2]> = roots
+			.iter()
+			.filter(|root| !root.never_matches())
+			.filter_map(|root| root.parts.last().map(|(_, own)| own))
+			.collect();
+		let filter = if let [root] = own[..] {
+			Relaxed::default().with(root)
+		} else {
+			Relaxed::default()
+		};
+		let root = own
+			.into_iter()
+			.map(|own| Alternative(Box::new([(Combinator::Descendant, own.clone().relaxed())])))
+			.collect();
+		Self { filter, root: Some(CompiledPseudo::Is(root)) }
+	}
 }
 
 /// A relaxed selector prefix ([`relaxed_prefix`]) with the ancestor features
@@ -1950,7 +1984,27 @@ impl AncestorDeps {
 	/// of its parents. `None` otherwise: testing a universal subject below a
 	/// descendant step (`.on .list *`) would search each element's
 	/// ancestors, so the whole subtree re-matches instead.
-	fn intern(&mut self, parts: &[(Combinator, CompiledCompound)]) -> Option<Subject> {
+	///
+	/// A `:scope` is keyed by the roots it stands for in `scope`
+	/// (`@scope (.card) { .on :scope {} }`: toggling `.on` re-matches the
+	/// cards).
+	fn intern(
+		&mut self,
+		parts: &[(Combinator, CompiledCompound)],
+		scope: &ScopeTests,
+	) -> Option<Subject> {
+		// Invalidation subjects match without a rule's `@scope` root or
+		// component `:host` (`MatchCx::new`): replace those context-bound
+		// pseudo-classes so the subject over-approximates rather than
+		// missing elements whose scope root is not the document root.
+		let freed: Option<Box<[(Combinator, CompiledCompound)]>> =
+			parts.iter().any(|(_, c)| c.has_context_pseudo()).then(|| {
+				parts
+					.iter()
+					.map(|(link, c)| (*link, c.without_context_pseudos(scope)))
+					.collect()
+			});
+		let parts = freed.as_deref().unwrap_or(parts);
 		// Every link after the last keyed compound must be `>`. When there
 		// is no key, this includes the first link to the ancestor compound.
 		for (link, compound) in parts.iter().rev() {
@@ -1961,18 +2015,6 @@ impl AncestorDeps {
 				return None;
 			}
 		}
-		// Invalidation subjects match without a rule's `@scope` root or
-		// component `:host` (`MatchCx::new`): drop those context-bound
-		// pseudo-classes so the subject over-approximates rather than
-		// missing elements whose scope root is not the document root.
-		let stripped: Option<Box<[(Combinator, CompiledCompound)]>> =
-			parts.iter().any(|(_, c)| c.has_context_pseudo()).then(|| {
-				parts
-					.iter()
-					.map(|(link, c)| (*link, c.without_context_pseudos()))
-					.collect()
-			});
-		let parts = stripped.as_deref().unwrap_or(parts);
 		// Only `>` links to the ancestor compound are checked (against the
 		// subject's root); any other link is matched as a descendant one.
 		let ((link, head), tail) = parts.split_first().unwrap();
@@ -2593,12 +2635,10 @@ impl CompiledSelector {
 				(*combinator, compiled)
 			})
 			.collect();
-		let mut roots = roots.iter().filter(|root| !root.never_matches());
-		let scope = match (roots.next(), roots.next()) {
-			(Some(Self { parts, .. }), None) => parts
-				.last()
-				.map_or_default(|(_, root)| Relaxed::default().with(root)),
-			_ => Relaxed::default(),
+		let scope = if parts.iter().any(|(_, c)| c.has_context_pseudo()) {
+			ScopeTests::new(roots)
+		} else {
+			ScopeTests::default()
 		};
 		Self::record_path(&parts, parts.len(), &scope, deps);
 		Self { parts, pseudo_element: selector.pseudo_element, specificity: selector.specificity }
@@ -2619,7 +2659,7 @@ impl CompiledSelector {
 				.any(|(link, c)| link.is_sibling() || c.placement().any())
 		{
 			if !root.never && !deps.covers_boundary(root) && !subject.never_matches() {
-				let below = deps.intern(&subject.parts);
+				let below = deps.intern(&subject.parts, &ScopeTests::default());
 				root.record_descendants(&Relaxed::default(), below.as_ref(), deps, true);
 			}
 			return;
@@ -2628,16 +2668,16 @@ impl CompiledSelector {
 		// Descendant entries entirely within the subject use the same
 		// compound and suffix as before the join. The other dependency
 		// passes still see the full path, including the boundary prefix.
-		Self::record_path(&path, self.parts.len(), &Relaxed::default(), deps);
+		Self::record_path(&path, self.parts.len(), &ScopeTests::default(), deps);
 	}
 
 	/// Records what a change to the elements of path `parts` invalidates,
 	/// its first `new_ancestors` compounds as ancestors. An element `:scope`
-	/// matches meets `scope`.
+	/// matches passes `scope`.
 	fn record_path(
 		parts: &[(Combinator, CompiledCompound)],
 		new_ancestors: usize,
-		scope: &Relaxed,
+		scope: &ScopeTests,
 		deps: &mut AncestorDeps,
 	) {
 		let last = parts.len().saturating_sub(1);
@@ -2650,11 +2690,11 @@ impl CompiledSelector {
 		if ancestors > 0 && !parts.iter().any(|(_, c)| c.never) {
 			for i in 0..ancestors {
 				if !parts[i + 1].0.is_sibling() {
-					let subject = deps.intern(&parts[i + 1..]);
+					let subject = deps.intern(&parts[i + 1..], scope);
 					let compound = &parts[i].1;
 					let anywhere = Relaxed::default();
 					let outer = if compound.pseudo.contains(&CompiledPseudo::Scope) {
-						scope
+						&scope.filter
 					} else {
 						&anywhere
 					};
@@ -2879,15 +2919,17 @@ impl CompiledCompound {
 	}
 
 	/// Over-approximates this compound for context-free invalidation
-	/// matching by dropping `:scope` and `:host`. Negated, `:has()` and
-	/// `of S` predicates that mention them are dropped wholesale so
-	/// stripping cannot invert a negation into under-invalidation.
-	fn without_context_pseudos(&self) -> Self {
+	/// matching: `:scope` becomes what `scope` knows of its roots, `:host`
+	/// is dropped. Negated, `:has()` and `of S` predicates that mention them
+	/// are dropped wholesale so stripping cannot invert a negation into
+	/// under-invalidation.
+	fn without_context_pseudos(&self, scope: &ScopeTests) -> Self {
 		let pseudo = self
 			.pseudo
 			.iter()
 			.filter_map(|p| match p {
-				CompiledPseudo::Scope | CompiledPseudo::Host => None,
+				CompiledPseudo::Scope => scope.root.clone(),
+				CompiledPseudo::Host => None,
 				CompiledPseudo::Is(list) => Some(CompiledPseudo::Is(
 					list
 						.iter()
@@ -2895,7 +2937,7 @@ impl CompiledCompound {
 							Alternative(
 								alt.0
 									.iter()
-									.map(|(link, c)| (*link, c.without_context_pseudos()))
+									.map(|(link, c)| (*link, c.without_context_pseudos(scope)))
 									.collect(),
 							)
 						})

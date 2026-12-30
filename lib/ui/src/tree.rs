@@ -722,6 +722,12 @@ impl Node {
 	}
 }
 
+#[cfg(test)]
+thread_local! {
+	/// Walks of every node ([`Nodes::iter`]) begun on this thread.
+	pub(crate) static NODE_WALKS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// A document's nodes by [`NodeId`], attached or not. Indexing never panics:
 /// a removed id reads as a vacant node, and writes through one land in a
 /// scratch node reset on every use, so they are dropped.
@@ -770,6 +776,8 @@ impl Nodes {
 
 	/// The live nodes with their ids.
 	pub fn iter(&self) -> impl Iterator<Item = (NodeId, &Node)> + '_ {
+		#[cfg(test)]
+		NODE_WALKS.with(|walks| walks.set(walks.get() + 1));
 		self.map.iter().map(|(id, node)| (id, node.as_ref()))
 	}
 
@@ -821,9 +829,9 @@ impl Nodes {
 	}
 }
 
-/// Elements with the same `id` or `<label for>` value, including detached
-/// subtrees. Membership changes invalidate just this bucket; moving an
-/// ancestor invalidates the winner through the document's topology counter.
+/// Elements with the same `id`, `<label for>` or `data-scope` value, including
+/// detached subtrees. Membership changes invalidate just this bucket; moving
+/// an ancestor invalidates the winner through the document's topology counter.
 #[derive(Default)]
 struct IdBucket {
 	nodes: SmallVec<[NodeId; 1]>,
@@ -839,7 +847,7 @@ impl IdIndex {
 	}
 
 	fn insert(&mut self, node: NodeId, value: &AttrValue) {
-		let Some(id) = value.text().filter(|id| !id.is_empty()) else {
+		let Some(id) = value.text() else {
 			return;
 		};
 		let bucket = if let Some(bucket) = self.0.get_mut(id.as_ref()) {
@@ -869,7 +877,19 @@ impl IdIndex {
 		}
 	}
 
+	/// Every element with the value, in no particular order.
+	fn all(&self, id: &str) -> &[NodeId] {
+		self
+			.0
+			.get(id)
+			.map_or_default(|bucket| bucket.nodes.as_slice())
+	}
+
+	/// The first attached element with the value; an empty one names none.
 	fn first(&self, doc: &Document, id: &str) -> Option<NodeId> {
+		if id.is_empty() {
+			return None;
+		}
 		let bucket = self.0.get(id)?;
 		if let Some((generation, first)) = bucket.first.get()
 			&& generation == doc.topology_gen
@@ -897,6 +917,8 @@ pub struct Document {
 	body: NodeId,
 	ids: IdIndex,
 	label_fors: IdIndex,
+	/// The roots of program stylesheets by [`crate::SCOPE_ATTR`] value.
+	scopes: IdIndex,
 	/// Changes only when elements join or leave a child list.
 	topology_gen: u64,
 	fragments: RefCell<FragmentUsers>,
@@ -1156,6 +1178,7 @@ impl Document {
 			body,
 			ids: IdIndex::default(),
 			label_fors: IdIndex::default(),
+			scopes: IdIndex::default(),
 			topology_gen: 0,
 			fragments: RefCell::default(),
 			resource_urls: RefCell::default(),
@@ -1393,6 +1416,11 @@ impl Document {
 	/// First connected `<label for="id">` in document tree order.
 	pub(crate) fn label_for(&self, id: &str) -> Option<NodeId> {
 		self.label_fors.first(self, id)
+	}
+
+	/// The elements whose [`crate::SCOPE_ATTR`] is `scope`, attached or not.
+	pub(crate) fn scope_roots(&self, scope: &str) -> &[NodeId] {
+		self.scopes.all(scope)
 	}
 
 	/// Compares two nodes in document preorder without building a global index.
@@ -1666,6 +1694,14 @@ impl Document {
 			&& let Some(value @ AttrValue::Str(_)) = self.nodes[node].attr(Atom::new("for"))
 		{
 			self.label_fors.remove(node, value);
+		}
+	}
+
+	fn unindex_scope(&mut self, node: NodeId) {
+		if !self.scopes.is_empty()
+			&& let Some(value) = self.nodes[node].attr(Atom::SCOPE)
+		{
+			self.scopes.remove(node, value);
 		}
 	}
 
@@ -2101,6 +2137,7 @@ impl Document {
 		stack.push(id);
 		while let Some(node) = stack.pop() {
 			self.unindex_id(node);
+			self.unindex_scope(node);
 			if self.nodes[node].tag() == Some(Tag::Label) {
 				self.unindex_label(node);
 			}
@@ -2408,6 +2445,11 @@ impl Document {
 			if self.nodes[id].tag().is_some() {
 				self.ids.insert(id, &value);
 			}
+		} else if name == Atom::SCOPE {
+			self.unindex_scope(id);
+			if self.nodes[id].tag().is_some() {
+				self.scopes.insert(id, &value);
+			}
 		} else if self.nodes[id].tag() == Some(Tag::Label) && name.is("for") {
 			self.unindex_label(id);
 			if matches!(value, AttrValue::Str(_)) {
@@ -2442,6 +2484,8 @@ impl Document {
 		if name == Atom::ID {
 			self.fragment_id_changed(id);
 			self.unindex_id(id);
+		} else if name == Atom::SCOPE {
+			self.unindex_scope(id);
 		} else if self.nodes[id].tag() == Some(Tag::Label) && name.is("for") {
 			self.unindex_label(id);
 		}

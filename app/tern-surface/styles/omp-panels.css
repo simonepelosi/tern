@@ -2374,7 +2374,8 @@
 
 	/* ---------- agent questions: what an ACP agent waits on in Tern's own chat (acpchat) — a
 	   permission (`omp.overlay.permission`), a form, Cursor's questions or plan, a sign-in or
-	   sign-out (`omp.overlay.ask`), a page to open (`omp.overlay.login`) — docked over the composer
+	   sign-out (`omp.overlay.ask`), a page to open (`omp.overlay.login`) — and what omp's ask tool
+	   asks (`omp.ask.card`, omp-transcript.css), docked over the composer
 	   in `omp.dock.dialog`, which the composer folds under while the question holds the keys. The
 	   question and what it is about (the command or diff, the form, the plan, the steps) scroll as
 	   one body inside the dialog's height; the answers stay under them, full-bleed under a
@@ -2384,7 +2385,8 @@
 		> .sf-col:is(
 			[data-role='omp.overlay.permission'],
 			[data-role='omp.overlay.ask'],
-			[data-role='omp.overlay.login']
+			[data-role='omp.overlay.login'],
+			[data-role='omp.ask.card']
 		) {
 		--aq-x: 18px;
 		gap: 0;
@@ -2459,6 +2461,31 @@
 					text-overflow: ellipsis;
 				}
 			}
+		}
+	}
+	/* omp's ask: the open question and the folded ones scroll as the body; the warning that a draft
+	   would skip them stays over the footer, whose leading edge counts the answers */
+	.sf-col[data-role='omp.dock.dialog'] > .sf-col[data-role='omp.ask.card'] {
+		--ask-x: 0px;
+		animation: none;
+		> .sf-col[data-role='omp.ask.card.body'] {
+			gap: 6px;
+			margin: 0;
+			overflow-x: hidden;
+		}
+		> .sf-text[data-role='omp.ask.skip'] {
+			padding: 10px var(--aq-x) 12px;
+		}
+		/* a swipe deck shows whole, its round buttons too, where the window has the height: the sheet
+		   rises further for it, and a card of words shortens with the window */
+		&:has(> .sf-col > .sf-col[data-role='omp.swipe.deck']) {
+			max-height: 80vh;
+		}
+		.sf-col[data-role='omp.swipe.deck'] {
+			grid-template-rows: minmax(min(400px, 44vh), auto);
+		}
+		> .sf-row[data-role='omp.actions']:last-child {
+			padding-left: var(--aq-x);
 		}
 	}
 	/* the form: a field per question, the optional Other its question's last row */

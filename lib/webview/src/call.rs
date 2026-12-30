@@ -102,9 +102,13 @@ impl WebCalls {
 		self.last
 	}
 
-	/// Takes the queued calls, oldest first.
-	pub(crate) fn take(&mut self) -> Vec<(NodeId, u64, WebCall)> {
-		std::mem::take(&mut self.queued)
+	/// Takes the queued calls, oldest first, leaving those to `waiting`
+	/// elements queued.
+	pub(crate) fn take(&mut self, waiting: &[NodeId]) -> Vec<(NodeId, u64, WebCall)> {
+		self
+			.queued
+			.extract_if(.., |(node, ..)| !waiting.contains(node))
+			.collect()
 	}
 }
 
@@ -568,7 +572,27 @@ fn opt_f64(value: &Json, key: &str) -> Result<Option<f64>, String> {
 
 #[cfg(test)]
 mod tests {
+	use stencil_ui::{Document, Tag};
+
 	use super::*;
+
+	/// Calls to a page still to be made outlast the rounds before it is, in
+	/// order, without holding up other pages' calls.
+	#[test]
+	fn calls_to_a_waiting_page_stay_queued() {
+		let mut doc = Document::new();
+		let (waiting, open) = (doc.create(Tag::Div), doc.create(Tag::Div));
+		let mut calls = WebCalls::default();
+		let first = calls.call(waiting, WebCall::Dialogs(true));
+		let other = calls.call(open, WebCall::Dialogs(true));
+		let second = calls.call(waiting, WebCall::Dialogs(false));
+		let ids = |taken: Vec<(NodeId, u64, WebCall)>| -> Vec<u64> {
+			taken.into_iter().map(|(_, id, _)| id).collect()
+		};
+		assert_eq!(ids(calls.take(&[waiting])), [other]);
+		assert_eq!(ids(calls.take(&[waiting])), [0; 0]);
+		assert_eq!(ids(calls.take(&[])), [first, second]);
+	}
 
 	/// `find` without `backwards` is a new search, with it a step; its
 	/// answer carries the engine's count.

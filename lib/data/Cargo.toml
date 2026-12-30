@@ -20,8 +20,7 @@ tracing.workspace = true
 stencil-cfg.workspace = true
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
-ureq.workspace = true
-# ureq agents whose name lookups start their threads there (`stencil_thread::ureq`).
+# Downloads' ureq agent (`stencil_thread::ureq`).
 stencil-thread = { workspace = true, features = ["ureq"] }
 
 [lints]

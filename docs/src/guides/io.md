@@ -23,8 +23,9 @@ end)
 | Budget per call | 2 s of Lua time. | 50 ms of Lua time (4 ms in chrome formatters and `available`). |
 | Callback `cx` | None. | A fresh window `cx`. |
 
-`tern.fs` and `tern.kv` are synchronous: the call returns when the disk does.
-That time is native, so it doesn't count against the calling handler's Lua
+`tern.fs`, and `tern.kv` in the host half, are synchronous: the call returns
+when the disk does. (The window half's `tern.kv` [doesn't wait for a slow
+disk](#storage-ternkv).) That time is native, so it doesn't count against the calling handler's Lua
 budget, only against its wall limit of ten budgets; in the window half it is
 still the UI thread's, and the window draws nothing meanwhile. Reading a
 small config file is fine; walking a tree, reading a large file or touching
@@ -79,12 +80,20 @@ in memory and reads the file again whenever it changed on disk (its
 modification time or length differs), so a `get` sees what any half last
 set, and a `set` updates the current file rather than writing back a stale
 copy. Two VMs setting at the same moment still race: the later rename wins.
+
+In the window half, workers read and write the file so a slow disk never
+freezes the window. A `get` normally sees the file as it is; when looking at it
+takes over 50 ms, it answers from the last read instead, and later calls catch
+up. A `set` returns at once, and that window's process sees the new value from
+then on; a write that fails afterwards is logged, not raised.
+
 The store is meant for small state: every `set` serializes all of it.
 
 An absent file is an empty store. Read failures and invalid JSON raise an
 error instead of returning missing keys or overwriting the file. A failed
 reload preserves the last successful cache and retries on the next call.
-Failed writes remove their temporary files.
+If the window half's first read takes over a second, the call raises `timed
+out`. Failed writes remove their temporary files.
 
 ## Secrets: `tern.secrets`
 

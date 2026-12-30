@@ -1874,10 +1874,7 @@ pub(crate) fn hides(nodes: &Nodes, node: NodeId) -> bool {
 /// Whether `node`'s `content-visibility` may skip its contents (`auto` or
 /// `hidden`): a hidden boundary of its own.
 fn may_skip(node: &Node) -> bool {
-	matches!(
-		node.style.computed.keyword(Property::ContentVisibility),
-		Some(Keyword::Auto | Keyword::Hidden)
-	)
+	crate::visibility::used(node.tag(), &node.style.computed) != Keyword::Visible
 }
 
 /// Registers `node` as a hidden boundary while its `content-visibility` may
@@ -2022,14 +2019,15 @@ pub(crate) fn hiding_touched(doc: &mut Document, node: NodeId) {
 }
 
 /// [`hiding_touched`] when `node`'s computed style goes from `old` to `new`
-/// and that changes what [`hides`] reads (`display: none`,
+/// and that changes what [`hides`] reads (`display: none`, a used
 /// `content-visibility: hidden`).
 fn restyled_boundary(doc: &mut Document, node: NodeId, old: &ComputedStyle, new: &ComputedStyle) {
 	if doc.styles.hidden_roots.is_empty() {
 		return;
 	}
+	let tag = doc.nodes[node].tag();
 	let reads = |s: &ComputedStyle| {
-		(s.is(Property::Display, Keyword::None), s.is(Property::ContentVisibility, Keyword::Hidden))
+		(s.is(Property::Display, Keyword::None), crate::visibility::used(tag, s) == Keyword::Hidden)
 	};
 	if reads(old) != reads(new) {
 		hiding_touched(doc, node);
@@ -4344,11 +4342,13 @@ fn finalize(
 		}
 	}
 	crate::extension::style_changed(doc, node, &computed);
-	let skippable = |s: &ComputedStyle| {
-		s.keyword(Property::ContentVisibility)
-			.filter(|&k| k != Keyword::Visible)
+	let tag = doc.nodes[node].tag();
+	let was = if first {
+		Keyword::Visible
+	} else {
+		crate::visibility::used(tag, &old)
 	};
-	let (was, is) = (if first { None } else { skippable(&old) }, skippable(&computed));
+	let is = crate::visibility::used(tag, &computed);
 	if was != is && doc.nodes[node].pseudo.is_none() {
 		crate::visibility::styled(doc, node, was, is);
 	}

@@ -43,6 +43,9 @@ pub enum Fault {
 	Blackhole,
 	/// Drops it with this chance, in percent (100 or more: every one).
 	Drop(u8),
+	/// Drops the one that is this many-th toward the target (from 1, counted
+	/// from the shim's start), and forwards every other.
+	Lose(u32),
 	/// Forwards it this much later.
 	Delay(Duration),
 	/// Forwards every `every`-th datagram `late` after the rest, so those
@@ -57,13 +60,14 @@ pub enum Fault {
 }
 
 impl Fault {
-	/// How long the `nth` datagram of its direction waits, beyond the
+	/// How long the `nth` datagram of its direction `way` waits, beyond the
 	/// link's latency, before it goes on; `None` when it is dropped.
-	fn delay(self, nth: u32) -> Option<Duration> {
+	fn delay(self, way: usize, nth: u32) -> Option<Duration> {
 		match self {
 			Self::Pass => Some(Duration::ZERO),
 			Self::Blackhole => None,
 			Self::Drop(percent) => (roll() >= u32::from(percent)).then_some(Duration::ZERO),
+			Self::Lose(lost) => (way != TOWARD || nth != lost).then_some(Duration::ZERO),
 			Self::Delay(delay) => Some(delay),
 			Self::Reorder { every, late } => {
 				let held = every > 0 && nth.is_multiple_of(u32::from(every));
@@ -224,7 +228,8 @@ impl Ord for Due {
 /// they fall due.
 #[derive(Default)]
 struct Line {
-	/// How many datagrams came this way (what [`Fault::Reorder`] counts).
+	/// How many datagrams came this way (what [`Fault::Lose`] and
+	/// [`Fault::Reorder`] count).
 	seen:  u32,
 	/// How many datagrams were queued (their [`Due::seq`]).
 	seq:   u64,
@@ -245,7 +250,7 @@ impl Line {
 	) {
 		self.seen = self.seen.wrapping_add(1);
 		let fault = *wire.fault.lock();
-		let Some(delay) = fault.delay(self.seen) else {
+		let Some(delay) = fault.delay(way, self.seen) else {
 			wire.dropped[way].fetch_add(1, Ordering::Relaxed);
 			return;
 		};

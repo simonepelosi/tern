@@ -1029,6 +1029,12 @@ impl Host {
 		false
 	}
 
+	/// Always `true`: a web view is made at once.
+	#[cfg(feature = "webview")]
+	pub const fn webviews_ready(&self) -> bool {
+		true
+	}
+
 	/// Always `false`: no web view shows.
 	#[cfg(feature = "webview")]
 	pub const fn webview_transforms(&self) -> bool {

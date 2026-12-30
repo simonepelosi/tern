@@ -375,13 +375,18 @@ cannot be read or contains invalid JSON; these failures do not silently
 return `nil` or overwrite it. The last successfully loaded cache is retained,
 but is not served as a successful fallback: the next call retries loading.
 `set` also raises the JSON conversion errors listed under [JSON](#json), and
-`tern.kv.set: <io error>` when the file cannot be written.
+`tern.kv.set: <io error>` when the file cannot be written (in the host half;
+the window half writes in the background and logs the failure).
 
 Both halves and every window's window half share the one file. Each VM
 keeps the map in memory and reads `kv.json` again when its modification
 time or length changed, so `get` sees other VMs' writes and `set` changes
 the current map instead of writing back a stale copy. Simultaneous sets
 from two VMs race; the last rename wins.
+
+The window half never waits long for the disk: `get` answers from the last read
+when looking at the file takes over 50 ms, and raises `timed out` when the
+first read takes over a second.
 
 ```lua
 local runs = (tern.kv.get("runs") or 0) + 1

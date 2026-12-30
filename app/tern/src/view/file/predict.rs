@@ -769,7 +769,6 @@ mod native_providers {
 	};
 
 	use serde_json::{Value, json};
-	use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 	use super::{Omp, PredictError, PredictProvider, PredictRequest, build_fim_prompt};
 	use crate::settings::Settings;
@@ -779,12 +778,7 @@ mod native_providers {
 
 	/// Builds a shared `ureq` HTTP agent on Tern's thread-managed resolver.
 	pub(crate) fn http_agent(timeout: Duration) -> ureq::Agent {
-		let tls = TlsConfig::builder()
-			.provider(TlsProvider::Rustls)
-			.root_certs(RootCerts::PlatformVerifier)
-			.build();
-		let config = ureq::Agent::config_builder()
-			.tls_config(tls)
+		let config = stencil_thread::ureq::config()
 			.timeout_global(Some(timeout))
 			.timeout_connect(Some(Duration::from_secs(5)))
 			.http_status_as_error(false)

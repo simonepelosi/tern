@@ -171,14 +171,12 @@ pub(crate) trait VideoBackend: Send + Sync {
 
 /// Thread-safe native video player.
 ///
-/// Dropping a `VideoPlayer` requests shutdown. The `FFmpeg` worker finishes
-/// stopping its subprocesses and removes any temporary file off the caller's
-/// thread.
+/// Dropping a `VideoPlayer` requests shutdown and returns at once. Its worker
+/// skips the commands still queued, closes the decoder and audio output, and
+/// removes any temporary file off the caller's thread: each may wait on a
+/// codec, a device or a slow disk, and players are dropped on the UI thread.
 pub struct VideoPlayer {
-	// Declared before `_temp_file` so the backend closes any file handle before
-	// cleanup runs.
-	backend:    Box<dyn VideoBackend>,
-	_temp_file: Option<TempMediaFile>,
+	backend: Box<dyn VideoBackend>,
 }
 
 impl std::fmt::Debug for VideoPlayer {
@@ -203,9 +201,7 @@ impl VideoPlayer {
 		#[cfg(any(target_os = "macos", target_os = "ios"))]
 		if apple::should_try(&source) {
 			match apple::AppleVideoBackend::open(&source, headless, wake.clone()) {
-				Ok((backend, temp_file)) => {
-					return Ok(Self { backend: Box::new(backend), _temp_file: temp_file });
-				},
+				Ok(backend) => return Ok(Self { backend: Box::new(backend) }),
 				Err(err) => {
 					tracing::debug!(%err, "AVFoundation backend declined video; falling back");
 					errors.push(format!("AVFoundation: {err}"));
@@ -216,9 +212,7 @@ impl VideoPlayer {
 		#[cfg(target_os = "windows")]
 		if windows::should_try(&source) {
 			match windows::WindowsVideoBackend::open(&source, headless, wake.clone()) {
-				Ok((backend, temp_file)) => {
-					return Ok(Self { backend: Box::new(backend), _temp_file: temp_file });
-				},
+				Ok(backend) => return Ok(Self { backend: Box::new(backend) }),
 				Err(err) => {
 					tracing::debug!(%err, "Media Foundation backend declined video; falling back");
 					errors.push(format!("Media Foundation: {err}"));
@@ -227,9 +221,7 @@ impl VideoPlayer {
 		}
 
 		match portable::PortableVideoBackend::open(&source, headless, wake.clone()) {
-			Ok(backend) => {
-				return Ok(Self { backend: Box::new(backend), _temp_file: None });
-			},
+			Ok(backend) => return Ok(Self { backend: Box::new(backend) }),
 			Err(err) => {
 				tracing::debug!(%err, "portable video backend declined video; falling back");
 				errors.push(format!("Portable: {err}"));
@@ -238,9 +230,7 @@ impl VideoPlayer {
 
 		#[cfg(not(target_arch = "wasm32"))]
 		match ffmpeg_fallback::FfmpegVideoBackend::open(&source, headless, wake) {
-			Ok(backend) => {
-				return Ok(Self { backend: Box::new(backend), _temp_file: None });
-			},
+			Ok(backend) => return Ok(Self { backend: Box::new(backend) }),
 			Err(err) => {
 				tracing::debug!(%err, "FFmpeg fallback backend declined video");
 				errors.push(format!("FFmpeg: {err}"));
@@ -341,15 +331,12 @@ impl VideoPlayer {
 }
 
 /// Temporary file materialized on disk for path-only OS/external backends when
-/// opened from [`MediaSource::Bytes`]. Removed automatically on [`Drop`].
+/// opened from [`MediaSource::Bytes`]. Removed automatically on [`Drop`], so
+/// the worker reading the file holds it until its reader is closed.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct TempMediaFile {
 	path: PathBuf,
 }
-
-/// The web plays from memory and writes no temporary file.
-#[cfg(target_arch = "wasm32")]
-pub(crate) enum TempMediaFile {}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for TempMediaFile {

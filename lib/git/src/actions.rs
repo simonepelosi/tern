@@ -560,18 +560,11 @@ fn store(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
 fn download(url: &str, token: Option<&str>) -> Result<Vec<u8>, NetError> {
 	use std::sync::LazyLock;
 
-	use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-
 	/// The most an answer (a whole job log) may weigh.
 	const MAX_BODY: u64 = 32 << 20;
 	/// The shared agent: connections are reused between calls.
 	static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
-		let tls = TlsConfig::builder()
-			.provider(TlsProvider::Rustls)
-			.root_certs(RootCerts::PlatformVerifier)
-			.build();
-		let config = ureq::Agent::config_builder()
-			.tls_config(tls)
+		let config = stencil_thread::ureq::config()
 			.timeout_global(Some(Duration::from_secs(20)))
 			.timeout_connect(Some(Duration::from_secs(10)))
 			.http_status_as_error(false)

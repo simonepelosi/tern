@@ -359,6 +359,28 @@ impl Showing {
 	pub(crate) fn busy(&self) -> bool {
 		!self.0.is_done()
 	}
+
+	/// Whether the courier finished presenting this frame, giving it up to
+	/// `patience`. Unlike [`Self::wait`], never presents it here.
+	#[cfg(any(windows, target_os = "linux"))]
+	pub(crate) fn presented_within(&self, patience: Duration) -> bool {
+		self.0.done_within(patience)
+	}
+
+	/// A frame the courier is presenting, and what ends that present.
+	#[cfg(all(test, any(windows, target_os = "linux")))]
+	pub(crate) fn flying() -> (Self, impl FnOnce() + Send) {
+		let flight = Arc::new(Flight {
+			state:  Mutex::new(FlightState::Flying),
+			landed: Condvar::new(),
+			done:   Mutex::new(None),
+		});
+		let shown = Self(Arc::clone(&flight));
+		(shown, move || {
+			*flight.state.lock() = FlightState::Landed(Some(()));
+			flight.landed.notify_all();
+		})
+	}
 }
 
 /// A [`Flight`] as the courier thread sees it.
@@ -463,6 +485,21 @@ impl<C: Cargo> Flight<C> {
 	#[cfg(any(windows, target_os = "linux", test))]
 	pub(in crate::canvas) fn is_done(&self) -> bool {
 		matches!(*self.state.lock(), FlightState::Landed(_) | FlightState::Taken)
+	}
+
+	/// Whether the cargo ran by the end of `patience`, parked until then.
+	/// Never runs it here.
+	#[cfg(any(windows, target_os = "linux"))]
+	fn done_within(&self, patience: Duration) -> bool {
+		let mut state = self.state.lock();
+		!self
+			.landed
+			.wait_while_for(
+				&mut state,
+				|state| matches!(state, FlightState::Queued(_) | FlightState::Flying),
+				patience,
+			)
+			.timed_out()
 	}
 }
 

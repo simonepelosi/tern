@@ -1063,6 +1063,12 @@ pub struct Settings {
 	/// `TERN_BACKGROUND_PROFILING=0|1` overrides it.
 	#[side(host | viewer)]
 	pub background_profiling:    bool,
+	/// While background profiling is on, a digest of its report goes to this
+	/// `http(s)` URL every 12 hours (`crate::background_profile::digest`;
+	/// Settings › Advanced › Digest endpoint), with the token saved in the
+	/// secret store. Empty, or without a token: nothing is sent.
+	#[side(host | viewer)]
+	pub profile_digest_url:      String,
 	/// macOS: a Tern started from a disk image, App Translocation or
 	/// Downloads offers to move itself to Applications (`view::relocate`);
 	/// its "Don't ask again" turns this off.
@@ -2396,6 +2402,8 @@ pub mod lsp;
 pub mod notebook;
 pub mod prompt;
 pub(crate) mod schema;
+#[cfg(desktop)]
+pub mod secret;
 mod shell;
 pub mod side;
 pub mod sqlite;

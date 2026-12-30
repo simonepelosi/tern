@@ -827,13 +827,7 @@ pub async fn browser_get(url: &str) -> Result<Vec<u8>, String> {
 /// Downloads `url` within [`FETCH_TIMEOUT`], at most [`MAX_BYTES`].
 #[cfg(native)]
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
-	use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-	let tls = TlsConfig::builder()
-		.provider(TlsProvider::Rustls)
-		.root_certs(RootCerts::PlatformVerifier)
-		.build();
-	let config = ureq::Agent::config_builder()
-		.tls_config(tls)
+	let config = stencil_thread::ureq::config()
 		.timeout_global(Some(FETCH_TIMEOUT))
 		.max_redirects(5)
 		.user_agent(format!("Tern/{}", crate::VERSION))

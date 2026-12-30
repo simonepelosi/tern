@@ -72,7 +72,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use stencil_encoding::base64::{Engine as _, URL_SAFE_NO_PAD};
 use stencil_secrets::Secrets;
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 mod tcp;
 
@@ -385,12 +384,7 @@ pub(crate) fn build_http_agent(url: &str, total: Option<Duration>) -> ureq::Agen
 /// Shares the Stencil transport, keeping ureq's environment proxy unless
 /// a system proxy has been selected for this request.
 fn http_agent_with(total: Option<Duration>, system_proxy: Option<ureq::Proxy>) -> ureq::Agent {
-	let tls = TlsConfig::builder()
-		.provider(TlsProvider::Rustls)
-		.root_certs(RootCerts::PlatformVerifier)
-		.build();
-	let config = ureq::Agent::config_builder()
-		.tls_config(tls)
+	let config = stencil_thread::ureq::config()
 		.timeout_global(total)
 		.timeout_connect(Some(Duration::from_secs(10)))
 		.timeout_recv_response(Some(HTTP_TIMEOUT))

@@ -338,13 +338,7 @@ impl std::fmt::Debug for Http {
 
 impl Default for Http {
 	fn default() -> Self {
-		use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-		let tls = TlsConfig::builder()
-			.provider(TlsProvider::Rustls)
-			.root_certs(RootCerts::PlatformVerifier)
-			.build();
-		let config = ureq::Agent::config_builder()
-			.tls_config(tls)
+		let config = stencil_thread::ureq::config()
 			.timeout_global(Some(TIMEOUT))
 			.http_status_as_error(false)
 			.max_redirects(0)

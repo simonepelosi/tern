@@ -110,6 +110,7 @@ stencil-theme-geist = { path = "lib/theme-geist" }
 stencil-thread = { path = "lib/thread" }
 stencil-tikz = { path = "lib/tikz" }
 stencil-time = { path = "lib/time" }
+stencil-tls = { path = "lib/tls" }
 stencil-trace = { path = "lib/trace" }
 stencil-ui = { path = "lib/ui" }
 stencil-ui-loaders = { path = "lib/ui-loaders" }
@@ -355,6 +356,11 @@ merman = { version = "0.9.2", default-features = false, features = ["svg", "all-
 mimalloc = "0.1.52"
 # stencil-net: the ML-DSA-44 half of hybrid node keys.
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
+# stencil-tls: the ML-KEM-768 half of the X25519MLKEM768 key exchange (pure
+# Rust). 0.3.3 took a table lookup by secret bits out. `hazmat`: the
+# encapsulated message is the caller's randomness, so a failing generator is an
+# error rather than a panic; `zeroize`: decapsulation keys are wiped.
+ml-kem = { version = "0.3.5", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
 # tern-plugins: the Luau VM Tern plugins run in. Its `luau-jit` feature
 # adds the native code generator in release builds of desktop Tern (iOS
 # forbids JIT; no VM on wasm32); dev builds interpret.
@@ -610,7 +616,8 @@ rusqlite = { version = "0.41.1", default-features = false, features = [
 ] }
 # Film score convolution and spectrum analysis.
 rustfft = "6.4.1"
-# Tern remoting: TLS 1.3 for QUIC on ring.
+# Tern remoting: TLS 1.3 for QUIC on ring. Every TLS end takes its provider
+# from stencil-tls, which adds a post-quantum key exchange to ring's.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 # stencil-platform (Android): hands the platform certificate verifier the
 # activity before the relay link or any other HTTPS client uses Android's
@@ -750,9 +757,10 @@ yaml-rust = "0.4.5"
 zstd = { version = "0.14.3", default-features = false }
 # Blocking HTTP/1.1 client: agent and sandbox APIs, plugins and stencil-git's
 # avatars. TLS through rustls on ring (no OpenSSL, so Linux builds link no
-# libssl/libcrypto) with the system trust store (agents select
-# `RootCerts::PlatformVerifier`); no compression. The `rustls` feature is what
-# selects the ring provider in 3.4 (its bundled webpki roots stay unused).
+# libssl/libcrypto) with the system trust store; no compression. Agents start
+# from `stencil_thread::ureq::config`, which selects both and takes
+# stencil-tls's provider. The `rustls` feature's bundled webpki roots serve only
+# a cloud machine's boot, which may have no certificates of its own.
 ureq = { version = "3.5.0", default-features = false, features = ["rustls", "platform-verifier"] }
 # Tern remoting and stencil-net: the relay's URL and the HTTP(S) proxy it is
 # reached through.
@@ -986,6 +994,8 @@ yasna = "0.6.0"
 # `service` or `object-manager`: the calls are made by hand. `tracing`: zbus's
 # logs, as before it became optional.
 zbus = { version = "6.1.0", default-features = false, features = ["tokio", "tracing"] }
+# stencil-tls: wipes the key exchange's secrets.
+zeroize = "1.9.1"
 # stencil-image: JPEG decoding.
 zune-jpeg = "0.5.15"
 
@@ -1340,7 +1350,7 @@ rustflags = ["-Zlocation-detail=none", "--cfg=stencil_shipping", "-Zthreads=8"]
 # or discarded elsewhere on the connection the GPU shares) failed an
 # `assert_ne!` and crashed Tern on X11; it is `ConnectionError::UnknownError`.
 # The change is also kept as vendor/x11rb.patch, to reapply on an upgrade.
-# noq-proto 1.4.0 with a `// stencil patch:` fix to BBRv3 (Tern's remote
+# noq-proto 1.4.0 with `// stencil patch:` fixes. BBRv3 (Tern's remote
 # sessions' controller): a connection that trickled (keep-alives, keystrokes)
 # took its own app-limited samples for the path's bandwidth, left Startup and
 # sank to a four-packet window, so the next paste or screen crawled at a
@@ -1348,9 +1358,12 @@ rustflags = ["-Zlocation-detail=none", "--cfg=stencil_shipping", "-Zthreads=8"]
 # after a migration failed validation kept an MTU probe in flight that had
 # been acknowledged or lost meanwhile, and draining the path then unwrapped
 # it from the sent packets, crashing `tern-remote`: the restored data counts
-# it lost. The changes are also kept as vendor/noq-proto.patch, to reapply on
-# an upgrade; drop it once upstream marks an idle sender app-limited on every
-# ACK and reconciles restored path data.
+# it lost. The pacer held the second datagram of a ClientHello with a
+# post-quantum key share, and each later one of the server's flight, 5 ms back
+# for want of an RTT sample: the handshake is not paced. The changes are also
+# kept as vendor/noq-proto.patch, to reapply on an upgrade; drop it once
+# upstream marks an idle sender app-limited on every ACK, reconciles restored
+# path data and sends its initial window unpaced.
 # mio 1.2.4 with `// stencil patch:` fixes on Windows: a socket whose
 # `IOCTL_AFD_POLL` the kernel had no resources to start
 # (ERROR_NO_SYSTEM_RESOURCES under nonpaged pool pressure) failed the whole

@@ -17,6 +17,17 @@
 //! Both derive their AES-256-GCM key with SHA-256 over a domain label, the
 //! public keys, the ids and the shared secrets, and refuse an all-zero
 //! shared secret (a low-order public key).
+//!
+//! Neither is post-quantum, unlike the connections themselves
+//! ([`crate::tls`]): the key an offer is sealed to is part of the host's
+//! identity, whose id is its hash, so one for ML-KEM would be another
+//! identity. Whoever records sealed offers and later has a quantum computer
+//! reads what an [`Offer`](super::types::Offer) says: each end's addresses and
+//! ports of that day (LAN, IPv6, public, mapped by the router), its NAT's
+//! behaviour, and with the ids beside them who tried to reach whom. They hold
+//! no key and nothing a connection carried, and an old offer opens no path.
+//! On the wire the link's TLS hides them, itself post-quantum where the
+//! relay's front end is; the relay sees them sealed.
 
 use std::fmt;
 

@@ -527,7 +527,8 @@
 			> .sf-col:is(
 				[data-role='omp.overlay.permission'],
 				[data-role='omp.overlay.ask'],
-				[data-role='omp.overlay.login']
+				[data-role='omp.overlay.login'],
+				[data-role='omp.ask.card']
 			) {
 			--aq-x: 16px;
 			> .sf-col > :is(.sf-code > .sf-code-body, .sf-diff) {

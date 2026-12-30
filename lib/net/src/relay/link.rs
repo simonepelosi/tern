@@ -139,7 +139,8 @@ const INBOUND: usize = 4096;
 const INBOUND_SIGNALS: usize = 256;
 /// Undeliverable-signal answers a lagging reader may fall behind by.
 const SIGNAL_REJECTS: usize = 128;
-/// Datagrams a peer without a route yet holds until it has one.
+/// Datagrams a peer without a route yet holds until it has one: the first
+/// ones sent, so both of a dial's hello are among them.
 const WAITING: usize = 4;
 /// How soon a peer without a route is asked for again.
 const ASK_AGAIN: Duration = Duration::from_millis(250);
@@ -377,8 +378,8 @@ pub struct Stages {
 	pub asked:  Option<Instant>,
 	/// The relay's route to the peer arrived.
 	pub routed: Option<Instant>,
-	/// The first datagram to the peer went to the relay (a dial's QUIC
-	/// `Initial`): before `routed` on a v2 link, at it on v1.
+	/// The first datagram to the peer went to the relay (the first of a
+	/// dial's QUIC `Initial`s): before `routed` on a v2 link, at it on v1.
 	pub sent:   Option<Instant>,
 }
 
@@ -1671,7 +1672,7 @@ pub(super) fn client_tls(
 		return Ok(None);
 	}
 	let setup = |error: rustls::Error| RelayError::Tls(Arc::new(io::Error::other(error)));
-	let provider = Arc::new(rustls::crypto::ring::default_provider());
+	let provider = stencil_tls::provider();
 	let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
 		.with_safe_default_protocol_versions()
 		.map_err(setup)?;

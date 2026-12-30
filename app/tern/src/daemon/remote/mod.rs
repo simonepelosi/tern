@@ -54,10 +54,11 @@
 //!
 //! # Transport
 //!
-//! One QUIC connection per window ([`noq`], TLS 1.3 on *ring*): it
-//! survives address changes (roaming), keeps alive through NAT, and
-//! multiplexes every pane. It reaches the host one of two ways, behind one
-//! connection type ([`stencil_net::Conn`]):
+//! One QUIC connection per window ([`noq`], TLS 1.3 on *ring* with a
+//! post-quantum key exchange, [`stencil_net::tls`]): it survives address
+//! changes (roaming), keeps alive through NAT, and multiplexes every pane. It
+//! reaches the host one of two ways, behind one connection type
+//! ([`stencil_net::Conn`]):
 //! - **Directly**: `host[:port]` ([`HostSpec`]) over UDP — the LAN, a public
 //!   address, a private network ([`stencil_net::Network`]: a tailnet,
 //!   Cloudflare Mesh).
@@ -204,6 +205,10 @@
 //!   (and, in the challenged login, a fresh server nonce), which only that
 //!   connection's two ends know, so a captured signature is worthless on any
 //!   other connection.
+//! - **Whoever records traffic for a later quantum computer**: the key exchange
+//!   is X25519MLKEM768, so what a connection carried stays unreadable. A Tern
+//!   from before it agrees on X25519 instead, and `tern remote doctor` names
+//!   which it was.
 //! - **Unauthenticated clients**: nothing but the handshake runs before
 //!   authentication completes — no daemon is contacted, no user looked up
 //!   beyond the policy and `authorized_keys`, no process started but a bounded
@@ -292,6 +297,9 @@
 //!   good as where it was copied from (it is the key).
 //! - The relay's availability: without it a host is reached only where a direct
 //!   path exists; its operator sees connection metadata.
+//! - Addresses in recorded punch offers: they are sealed to a key inside the
+//!   host's identity, a classical one ([`stencil_net::punch`]), so whoever
+//!   recorded them at the relay can read them with a quantum computer.
 //! - Direct paths after a relayed login: the host's addresses (LAN, tailnet,
 //!   the public one the relay sees) go only to a client that logged in, inside
 //!   the encrypted connection; a client that has not logged in can make the

@@ -26,7 +26,6 @@ use std::{sync::Arc, time::Duration};
 
 use serde::de::DeserializeOwned;
 use stencil_i18n::{Arg, tr};
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 pub use crate::{
 	api::{Connected, Created, Keepalive, Listed, NewSandbox, Sandbox, SnapshotInfo, State},
@@ -120,12 +119,7 @@ impl Client {
 
 /// Uses the platform trust store and disables credential-bearing redirects.
 pub(crate) fn http_agent(timeout: Duration) -> ureq::Agent {
-	let tls = TlsConfig::builder()
-		.provider(TlsProvider::Rustls)
-		.root_certs(RootCerts::PlatformVerifier)
-		.build();
-	let config = ureq::Agent::config_builder()
-		.tls_config(tls)
+	let config = stencil_thread::ureq::config()
 		.timeout_global(Some(timeout))
 		.timeout_connect(Some(timeout.min(Duration::from_secs(10))))
 		.http_status_as_error(false)

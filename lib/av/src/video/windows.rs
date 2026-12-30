@@ -14,7 +14,6 @@ use std::{
 	path::{Path, PathBuf},
 	ptr,
 	sync::Arc,
-	thread::JoinHandle,
 	time::{Duration, Instant},
 };
 
@@ -25,7 +24,7 @@ use stencil_platform::audio::{AudioSink, open_sink};
 use stencil_thread::{Builder, Qos, Wake};
 
 use super::{
-	TempMediaFile, VideoBackend, VideoFrame, VideoInfo, VideoState, materialize_path, notify_wake,
+	VideoBackend, VideoFrame, VideoInfo, VideoState, materialize_path, notify_wake,
 	premul_rgba_bytes_to_bitmap,
 };
 use crate::{AvError, MediaSource, Result};
@@ -522,59 +521,38 @@ enum Cmd {
 	SetMuted(bool),
 	SetRate(f32),
 	SetLooping(bool),
-	Stop,
 }
 
 /// Windows Media Foundation video backend.
 pub struct WindowsVideoBackend {
 	shared: Arc<Mutex<SharedState>>,
+	/// Closing it stops the worker, which must never be joined: releasing
+	/// Media Foundation can block for as long as a codec or driver does.
 	cmd_tx: flume::Sender<Cmd>,
-	worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WindowsVideoBackend {
 	/// Opens `source` with Media Foundation, configures RGB32 output, and
 	/// decodes frame 0.
-	pub fn open(
-		source: &MediaSource,
-		headless: bool,
-		wake: Option<Wake>,
-	) -> Result<(Self, Option<TempMediaFile>)> {
+	pub fn open(source: &MediaSource, headless: bool, wake: Option<Wake>) -> Result<Self> {
 		let (path, temp_file) = materialize_path(source)?;
 		let (init_tx, init_rx) = flume::bounded::<Result<Arc<Mutex<SharedState>>>>(1);
 		let (cmd_tx, cmd_rx) = flume::unbounded::<Cmd>();
 
-		let worker = Builder::new("av-win-video", Qos::User)
+		Builder::new("av-win-video", Qos::User)
 			.spawn(move || {
 				run_worker(path, headless, wake, init_tx, cmd_rx);
+				// Windows cannot delete the file while the reader has it open.
+				drop(temp_file);
 			})
 			.map_err(|err| {
 				AvError::Backend(format!("failed to spawn Media Foundation thread: {err}"))
 			})?;
 
-		match init_rx.recv() {
-			Ok(Ok(shared)) => {
-				Ok((Self { shared, cmd_tx, worker: Mutex::new(Some(worker)) }, temp_file))
-			},
-			Ok(Err(err)) => {
-				let _ = worker.join();
-				Err(err)
-			},
-			Err(_) => {
-				let _ = worker.join();
-				Err(AvError::Backend("Media Foundation worker terminated during open".to_string()))
-			},
-		}
-	}
-}
-
-impl Drop for WindowsVideoBackend {
-	fn drop(&mut self) {
-		let _ = self.cmd_tx.send(Cmd::Stop);
-		let worker = self.worker.lock().take();
-		if let Some(handle) = worker {
-			let _ = handle.join();
-		}
+		let shared = init_rx.recv().map_err(|_| {
+			AvError::Backend("Media Foundation worker terminated during open".to_string())
+		})??;
+		Ok(Self { shared, cmd_tx })
 	}
 }
 
@@ -963,7 +941,7 @@ impl MfContext {
 }
 
 /// Worker loop driving Media Foundation sample reads, pacing, seeking, and
-/// audio output.
+/// audio output, until the backend closes `cmd_rx`.
 fn run_worker(
 	path: PathBuf,
 	headless: bool,
@@ -1009,14 +987,12 @@ fn run_worker(
 	let mut pts_origin = first_pts;
 	let mut last_pts = first_pts;
 
-	loop {
+	while !cmd_rx.is_disconnected() {
 		let cmd = if playing {
 			cmd_rx.try_recv().ok()
 		} else {
-			match cmd_rx.recv() {
-				Ok(cmd) => Some(cmd),
-				Err(_) => Some(Cmd::Stop),
-			}
+			let Ok(cmd) = cmd_rx.recv() else { break };
+			Some(cmd)
 		};
 
 		if let Some(cmd) = cmd {
@@ -1112,7 +1088,6 @@ fn run_worker(
 					looping = enabled;
 					shared.lock().looping = enabled;
 				},
-				Cmd::Stop => break,
 			}
 			continue;
 		}
@@ -1165,17 +1140,11 @@ fn run_worker(
 						let elapsed = wall_origin.elapsed().as_secs_f64();
 						if target_wall > elapsed {
 							let wait = Duration::from_secs_f64((target_wall - elapsed).min(0.25));
-							if let Ok(early) = cmd_rx.recv_timeout(wait) {
-								// Re-enqueue is unnecessary; handle Stop/Pause quickly.
-								if matches!(early, Cmd::Stop) {
-									break;
-								}
-								if matches!(early, Cmd::Pause) {
-									playing = false;
-									shared.lock().playing = false;
-									notify_wake(wake.as_ref());
-									continue;
-								}
+							if let Ok(Cmd::Pause) = cmd_rx.recv_timeout(wait) {
+								playing = false;
+								shared.lock().playing = false;
+								notify_wake(wake.as_ref());
+								continue;
 							}
 						}
 						last_pts = frame.pts_secs;

@@ -376,6 +376,73 @@ fn a_contents_box_shown_again_blockifies_its_children_by_a_changed_box_parent() 
 	assert!(rect(&d, meta).x > 200.0, "after the text: {:?}", rect(&d, meta));
 }
 
+/// `content-visibility` has no effect on an element without a box of its
+/// own, so what moves below one is laid out where it now is. A stale layout
+/// parent can close a cycle, which every walk to the viewport follows forever.
+#[test]
+fn moves_below_a_boxless_element_with_content_visibility_are_laid_out() {
+	for slot in ["contents", "inline"] {
+		for value in ["auto", "hidden"] {
+			let mut d = doc(&format!(
+				".slot{{display:{slot}}} .slot.lazy{{content-visibility:{value}}}
+				 .pane{{position:absolute;width:100px;height:50px}}
+				 .inner{{position:relative}} .field{{height:10px}}",
+			));
+			let body = d.body();
+			let page = el(&mut d, body, Tag::Div, "");
+			let slot = el(&mut d, page, Tag::Div, "slot");
+			let holder = el(&mut d, slot, Tag::Div, "holder");
+			let pane = el(&mut d, holder, Tag::Div, "pane");
+			let inner = el(&mut d, pane, Tag::Div, "inner");
+			let field = el(&mut d, pane, Tag::Div, "field");
+			d.flush();
+			d.add_class(slot, "lazy");
+			d.flush();
+
+			// The pane goes into a part taken out of it; its field stays. A
+			// box beside the page has it emitted again.
+			d.detach(inner);
+			d.append(inner, pane);
+			d.append(holder, field);
+			el(&mut d, body, Tag::Div, "field");
+			d.flush();
+			let chain: Vec<NodeId> =
+				std::iter::successors(Some(field), |&n| super::layout_parent(&d, n))
+					.take(8)
+					.collect();
+			assert_eq!(chain.last(), Some(&d.root()), "{value}: {chain:?} ends at the root");
+			assert!(!chain.contains(&pane), "{value}: {chain:?} is where the field is now");
+			assert_eq!(d.rect(field).raw().h, 10.0, "{value}");
+		}
+	}
+}
+
+#[test]
+fn content_visibility_follows_whether_the_element_has_a_box() {
+	let mut d = doc(
+		".slot{display:contents;content-visibility:hidden}.slot.box{display:block}
+		 .c{height:10px}.c.tall{height:30px}",
+	);
+	let body = d.body();
+	let slot = el(&mut d, body, Tag::Div, "slot");
+	let c = el(&mut d, slot, Tag::Div, "c");
+	d.flush();
+	assert_eq!(rect(&d, c).h, 10.0);
+	d.add_class(c, "tall");
+	d.flush();
+	assert_eq!(rect(&d, c).h, 30.0, "restyled below a boxless element");
+
+	d.add_class(slot, "box");
+	d.flush();
+	assert!(d.skips_contents(slot) && !d.node(c).layout.has_box, "a block skips its contents");
+	d.remove_class(c, "tall");
+	d.flush();
+	d.remove_class(slot, "box");
+	d.flush();
+	assert!(!d.skips_contents(slot));
+	assert_eq!(rect(&d, c).h, 10.0, "shown with the style it took while skipped");
+}
+
 #[test]
 fn inline_layout_follows_runs_renumbered_by_a_removal() {
 	let mut d = doc(".item{height:10px}");

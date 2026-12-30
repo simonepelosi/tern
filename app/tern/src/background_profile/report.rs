@@ -7,6 +7,8 @@
 //! time spent in the standard library or a dependency lands on the Tern
 //! function that called it. A sample whose innermost frame is a blocking
 //! wait ([`stencil_trace::summary::waits`]) is a thread waiting, not busy.
+//!
+//! [`digest`] is the same report for [`super::digest`] to send.
 
 use std::{fmt::Write as _, process::ExitCode, time::SystemTime};
 
@@ -27,6 +29,15 @@ const PATHS: usize = 8;
 const OTHER_SPANS: usize = 15;
 /// The UI thread's name in a summary.
 const MAIN: &str = "main";
+/// SQL for a thread's name as recorded.
+const THREAD: &str = "thread";
+/// SQL for a thread's name without what the user named: plugins, remote
+/// hosts and language servers.
+const THREAD_KIND: &str = "CASE WHEN thread LIKE 'plugin %' THEN 'plugin *' WHEN thread LIKE \
+                           'tern-remote-%' THEN 'tern-remote-*' WHEN thread LIKE 'lsp-%' THEN \
+                           'lsp-*' ELSE thread END";
+/// The longest report a digest carries, in bytes.
+const DIGEST_MAX: usize = 128 * 1024;
 
 /// Runs `tern perf …` (the process's arguments).
 pub fn main() -> ExitCode {
@@ -61,7 +72,7 @@ pub fn main() -> ExitCode {
 	};
 	let report = match conn {
 		Some(conn) if store::has_windows(&conn).unwrap_or(false) => {
-			render(&conn, days, store::epoch_ms(SystemTime::now()))
+			render(&conn, days, store::epoch_ms(SystemTime::now()), THREAD)
 		},
 		_ => Ok(String::new()),
 	};
@@ -208,8 +219,48 @@ fn main_functions(conn: &Connection, since_day: &str) -> rusqlite::Result<Functi
 	Ok(out)
 }
 
-/// The report over the `days` days up to `now` (epoch ms).
-fn render(conn: &Connection, days: i64, now: i64) -> rusqlite::Result<String> {
+/// What a digest says of the last days.
+pub struct Digest {
+	/// The oldest window covered, in Unix seconds.
+	pub since:  i64,
+	/// The newest window covered, in Unix seconds.
+	pub until:  i64,
+	/// The report.
+	pub report: String,
+}
+
+/// The digest of the [`store::DIGEST_DAYS`] days up to `now` (epoch ms), in
+/// English and without names the user chose; `None` without a window.
+pub fn digest(conn: &Connection, now: i64) -> rusqlite::Result<Option<Digest>> {
+	let span: (Option<i64>, Option<i64>) = conn.query_row(
+		"SELECT min(at), max(at) FROM windows WHERE at >= ?1",
+		params![now - store::DIGEST_DAYS * DAY_MS],
+		|r| Ok((r.get(0)?, r.get(1)?)),
+	)?;
+	let (Some(since), Some(until)) = span else {
+		return Ok(None);
+	};
+	let mut report = stencil_i18n::with_locale(stencil_i18n::Locale::EN, || {
+		render(conn, store::DIGEST_DAYS, now, THREAD_KIND)
+	})?;
+	report.truncate(fitting(&report, DIGEST_MAX));
+	Ok(Some(Digest { since: since / 1000, until: until / 1000, report }))
+}
+
+/// The length of `text`'s whole lines within `max` bytes.
+fn fitting(text: &str, max: usize) -> usize {
+	if text.len() <= max {
+		return text.len();
+	}
+	text.as_bytes()[..max]
+		.iter()
+		.rposition(|&b| b == b'\n')
+		.map_or(0, |end| end + 1)
+}
+
+/// The report over the `days` days up to `now` (epoch ms), threads named by
+/// the SQL expression `thread` ([`THREAD`] or [`THREAD_KIND`]).
+fn render(conn: &Connection, days: i64, now: i64, thread: &str) -> rusqlite::Result<String> {
 	let since_ms = now - days * DAY_MS;
 	let since_day = store::day(now - (days - 1) * DAY_MS);
 	let mut out = String::new();
@@ -284,11 +335,11 @@ fn render(conn: &Connection, days: i64, now: i64) -> rusqlite::Result<String> {
 	let _ = writeln!(out, "| Thread | Windows | Ran ms | Busy ms | Busy |");
 	let _ = writeln!(out, "| --- | ---: | ---: | ---: | ---: |");
 	{
-		let mut stmt = conn.prepare(
-			"SELECT t.thread, count(*), sum(t.samples), sum(t.busy) FROM threads t JOIN windows w ON \
-			 w.id = t.window
-			 WHERE w.at >= ?1 GROUP BY t.thread ORDER BY sum(t.busy) DESC",
-		)?;
+		let mut stmt = conn.prepare(&format!(
+			"SELECT {thread} AS role, count(DISTINCT t.window), sum(t.samples), sum(t.busy) FROM \
+			 threads t JOIN windows w ON w.id = t.window
+			 WHERE w.at >= ?1 GROUP BY role ORDER BY sum(t.busy) DESC"
+		))?;
 		let mut rows = stmt.query(params![since_ms])?;
 		while let Some(row) = rows.next()? {
 			let thread: String = row.get(0)?;
@@ -384,11 +435,11 @@ fn render(conn: &Connection, days: i64, now: i64) -> rusqlite::Result<String> {
 	let _ = writeln!(out, "| Thread | Span | Calls | Self ms | Total ms |");
 	let _ = writeln!(out, "| --- | --- | ---: | ---: | ---: |");
 	{
-		let mut stmt = conn.prepare(
-			"SELECT thread, target, name, sum(count), sum(self_us), sum(total_us) FROM spans WHERE \
-			 thread != ?1 AND day >= ?2
-			 GROUP BY thread, target, name ORDER BY sum(self_us) DESC LIMIT ?3",
-		)?;
+		let mut stmt = conn.prepare(&format!(
+			"SELECT {thread} AS role, target, name, sum(count), sum(self_us), sum(total_us) FROM \
+			 spans WHERE thread != ?1 AND day >= ?2
+			 GROUP BY role, target, name ORDER BY sum(self_us) DESC LIMIT ?3"
+		))?;
 		let mut rows = stmt.query(params![MAIN, since_day, OTHER_SPANS as i64])?;
 		while let Some(row) = rows.next()? {
 			let (thread, target, name): (String, String, String) =
@@ -413,6 +464,15 @@ mod tests {
 	use stencil_trace::summary::{Frame, Stack, Summary, Thread};
 
 	use super::*;
+
+	#[test]
+	fn a_long_digest_ends_at_a_whole_line() {
+		let text = "| ü |\n| b |\n| c |\n";
+		assert_eq!(&text[..fitting(text, text.len())], text);
+		assert_eq!(&text[..fitting(text, text.len() - 1)], "| ü |\n| b |\n");
+		// Inside `ü`: no line fits.
+		assert_eq!(fitting(text, 3), 0);
+	}
 
 	#[test]
 	fn busy_samples_blame_the_innermost_own_frame_and_waits_are_not_busy() {

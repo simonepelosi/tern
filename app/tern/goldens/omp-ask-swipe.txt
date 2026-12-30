@@ -3,19 +3,19 @@
 # a dot per card and the round buttons under the stack. Then → fixes it: it flies off right stamped FIX while
 # the next (an inline SVG) grows into its place; ← ignores that one (IGNORE, flying left). Then the pointer
 # drags the third card right past the threshold (tilted, FIX in its corner, a green ring) and lets it spring
-# home; the recording's own pointer throw removes it; ↑ skips the last; the done panel tallies the answers.
+# home; the recording's own pointer throw removes it; S skips the last; the done panel tallies the answers.
 size 1315 912
 ready
-surface-play "goldens/fixtures/omp-ask-swipe.jsonl" until s:1#48
+surface-play "goldens/fixtures/omp-ask-swipe.jsonl" until s:1#49
 wait 400
 shot omp-ask-swipe
 freeze-anims
-surface-play "goldens/fixtures/omp-ask-swipe.jsonl" from s:1#48 until s:1#49
+surface-play "goldens/fixtures/omp-ask-swipe.jsonl" from s:1#49 until s:1#50
 motion-at 150
 shot omp-ask-swipe-fixed
 thaw
 freeze-anims
-surface-play "goldens/fixtures/omp-ask-swipe.jsonl" from s:1#49 until s:1#50
+surface-play "goldens/fixtures/omp-ask-swipe.jsonl" from s:1#50 until s:1#51
 motion-at 150
 shot omp-ask-swipe-ignored
 thaw
@@ -28,9 +28,9 @@ shot omp-ask-swipe-dragging
 move 658 420
 up 658 420
 wait 600
-surface-play "goldens/fixtures/omp-ask-swipe.jsonl" from s:1#50 until s:1#51
+surface-play "goldens/fixtures/omp-ask-swipe.jsonl" from s:1#51 until s:1#52
 wait 600
 shot omp-ask-swipe-thrown
-surface-play "goldens/fixtures/omp-ask-swipe.jsonl" from s:1#51 until s:1#52
+surface-play "goldens/fixtures/omp-ask-swipe.jsonl" from s:1#52 until s:1#53
 wait 600
 shot omp-ask-swipe-done

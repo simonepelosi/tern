@@ -8,6 +8,7 @@ mod support;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use rustls::NamedGroup;
 use stencil_net::{
 	Conn, Net, NetError, NodeId, NodeKey, PathKind, ProtocolOpts, Way, WayError,
 	direct::Candidates,
@@ -120,6 +121,7 @@ async fn v3_punch_connects_directly_without_relay_data() {
 		.expect("punch");
 	assert_eq!(conn.path(), PathKind::Direct);
 	assert_eq!(conn.remote_addr(), Some(shim.addr()));
+	assert_eq!(conn.key_exchange(), Some(NamedGroup::X25519MLKEM768));
 	timeout(WAIT, support::echo(&conn))
 		.await
 		.expect("a direct echo");

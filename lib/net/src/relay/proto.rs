@@ -24,9 +24,10 @@
 //! [`Frame::Connect`] for a peer may send datagrams to it before that
 //! answer arrives, as [`Frame::SendTo`]: the relay forwards them over the
 //! route the connect made, and drops them when there is none
-//! ([`Frame::NoPeer`] answered the connect). A dial's QUIC `Initial` then
-//! leaves with its connect, a relay round trip sooner than over v1, where
-//! the node holds a peer's first datagrams until the route's answer.
+//! ([`Frame::NoPeer`] answered the connect). A dial's QUIC `Initial`s (its
+//! hello takes two) then leave with its connect, a relay round trip sooner
+//! than over v1, where the node holds a peer's first datagrams until the
+//! route's answer.
 //!
 //! On a v3 link a node may send a peer an opaque payload of at most
 //! [`MAX_SIGNAL`] bytes ([`Frame::Signal`]) without a route: the relay

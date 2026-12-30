@@ -31,6 +31,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use rustls::NamedGroup;
 use stencil_net::{
 	Interfaces, Network, NodeId, PathKind,
 	infra::Infra,
@@ -248,9 +249,10 @@ fn client_main(target: &str, punch: bool) -> ExitCode {
 				)
 				.collect();
 			let answer = runtime.block_on(udp(addr, trusted));
-			let id = known_id(&known, &spec, answer.as_ref().ok().map(String::as_str));
+			let presented = answer.as_ref().ok();
+			let id = known_id(&known, &spec, presented.map(|answer| answer.fingerprint.as_str()));
 			report.add(udp_check(&spec, addr, network, &answer, id.as_deref()));
-			answer.ok()
+			answer.ok().map(|answer| answer.fingerprint)
 		},
 		(None, None) => {
 			report.add(Check::skip("udp", stencil_i18n::tr!("daemon.remote_doctor.no_address_try")));
@@ -459,32 +461,57 @@ fn no_keys(network: Option<Network>) -> Check {
 	}
 }
 
-/// Asks `addr` for a QUIC handshake: the key it presents (its fingerprint)
-/// proves UDP gets there and back. Nothing past the TLS handshake is sent;
-/// a key in `trusted` (pinned, or vouched for) completes it, so the
-/// connection closes as any other does, and any other key aborts it.
-async fn udp(addr: SocketAddr, trusted: Vec<String>) -> Result<String, String> {
+/// What a host answered [`udp`].
+struct Answer {
+	/// The fingerprint of the key it presented.
+	fingerprint:  String,
+	/// The key exchange the handshake agreed on.
+	key_exchange: Option<NamedGroup>,
+}
+
+/// The protocol of a connection as a check names it: QUIC, with the key
+/// exchange its handshake agreed on.
+fn protocol(key_exchange: Option<NamedGroup>) -> String {
+	match key_exchange.and_then(|group| group.as_str()) {
+		Some(name) => format!("QUIC, {name}"),
+		None => String::from("QUIC"),
+	}
+}
+
+/// Asks `addr` for a QUIC handshake: the key it presents proves UDP gets
+/// there and back. Nothing past the TLS handshake is sent; a key in
+/// `trusted` (pinned, or vouched for) completes it, so the connection closes
+/// as any other does, and any other key aborts it.
+async fn udp(addr: SocketAddr, trusted: Vec<String>) -> Result<Answer, String> {
 	let endpoint = stencil_net::probe::endpoint(addr).map_err(|e| e.to_string())?;
 	let seen = Arc::new(Mutex::new(None));
 	let config =
 		tls::client_config(trusted.clone(), Arc::clone(&seen), &profile::tls(UDP_TIMEOUT, true))
 			.map_err(|e| e.to_string())?;
-	let connecting = endpoint
+	let mut connecting = endpoint
 		.connect_with(config, addr, "tern")
 		.map_err(|e| e.to_string())?;
-	let outcome = tokio::time::timeout(UDP_TIMEOUT, connecting).await;
+	let handshake = async {
+		let agreed = stencil_net::probe::key_exchange(&mut connecting).await;
+		(agreed, connecting.await)
+	};
+	let (key_exchange, outcome) = match tokio::time::timeout(UDP_TIMEOUT, handshake).await {
+		Ok((agreed, outcome)) => (agreed, Ok(outcome)),
+		Err(late) => (None, Err(late)),
+	};
 	if let Ok(Ok(conn)) = &outcome {
 		conn.close(0u32.into(), b"doctor");
 	}
 	let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
 	let presented = seen.lock().take();
+	let answer = |fingerprint| Ok(Answer { fingerprint, key_exchange });
 	match (presented, outcome) {
 		// A new key its pinned old one vouched for answers as the pinned
 		// one: the next connection moves the pin to it.
 		(Some(Presented { alias: Some(alias), .. }), _) if trusted.contains(&alias.fingerprint()) => {
-			Ok(alias.fingerprint())
+			answer(alias.fingerprint())
 		},
-		(Some(presented), _) => Ok(presented.fingerprint),
+		(Some(presented), _) => answer(presented.fingerprint),
 		(None, Err(_)) => Err(String::from("timeout")),
 		(None, Ok(Err(error))) => Err(error.to_string()),
 		(None, Ok(Ok(_))) => {
@@ -499,7 +526,7 @@ fn udp_check(
 	spec: &HostSpec,
 	addr: SocketAddr,
 	network: Option<Network>,
-	answer: &Result<String, String>,
+	answer: &Result<Answer, String>,
 	id: Option<&str>,
 ) -> Check {
 	let port = addr.port();
@@ -514,12 +541,13 @@ fn udp_check(
 			.into_owned(),
 	};
 	match answer {
-		Ok(_) => Check::ok(
+		Ok(answer) => Check::ok(
 			"udp",
 			stencil_i18n::tr!(
 				"daemon.remote_doctor.answers_udp_quic",
 				addr = stencil_i18n::Arg::display(&addr),
 				port = stencil_i18n::Arg::display(&port),
+				protocol = stencil_i18n::Arg::display(&protocol(answer.key_exchange)),
 			),
 		),
 		Err(why) if why == "timeout" && network == Some(Network::Mesh) => Check::fail(
@@ -854,25 +882,27 @@ fn host_key_check(spec: &HostSpec, known: &KnownHosts, seen: Option<&str>) -> Ch
 
 /// The direct check's line: what the authentication probe of a host
 /// reached through the relay saw of its connection's path after the login
-/// (`seen`), having waited up to `within`.
+/// (`seen`), having waited up to `within`, and the connection's protocol
+/// (the UDP check, which names it otherwise, is skipped for such a host).
 fn direct_check(seen: &client::PathSeen, within: Duration) -> Check {
+	let line = |path: &str| format!("{path} ({})", protocol(seen.key_exchange));
 	match (seen.at_login, seen.direct_after) {
 		(PathKind::Direct, _) => {
-			Check::ok("direct", stencil_i18n::tr!("daemon.remote_doctor.direct_path_start",))
+			Check::ok("direct", line(&stencil_i18n::tr!("daemon.remote_doctor.direct_path_start",)))
 		},
 		(PathKind::Relayed, Some(after)) => Check::ok(
 			"direct",
-			stencil_i18n::tr!(
+			line(&stencil_i18n::tr!(
 				"daemon.remote_doctor.moved_relay_direct_path_ms_after",
 				as_millis = stencil_i18n::Arg::display(&after.as_millis()),
-			),
+			)),
 		),
 		(PathKind::Relayed, None) => Check::warn(
 			"direct",
-			stencil_i18n::tr!(
+			line(&stencil_i18n::tr!(
 				"daemon.remote_doctor.still_relay_s_after_login",
 				as_secs = stencil_i18n::Arg::display(&within.as_secs()),
-			),
+			)),
 		)
 		.fix(DIRECT_HINT),
 	}
@@ -2176,17 +2206,23 @@ mod tests {
 	#[test]
 	fn the_direct_check_passes_a_move_and_warns_of_a_connection_left_on_the_relay() {
 		let wait = Duration::from_secs(7);
-		let direct =
-			client::PathSeen { at_login: PathKind::Direct, direct_after: Some(Duration::ZERO) };
-		assert_eq!(direct_check(&direct, wait).status, Status::Ok);
+		let direct = client::PathSeen {
+			at_login:     PathKind::Direct,
+			direct_after: Some(Duration::ZERO),
+			key_exchange: Some(NamedGroup::X25519MLKEM768),
+		};
+		let check = direct_check(&direct, wait);
+		assert_eq!(check.status, Status::Ok);
+		assert!(check.detail.contains("X25519MLKEM768"), "{check}");
 		let moved = client::PathSeen {
-			at_login:     PathKind::Relayed,
+			at_login: PathKind::Relayed,
 			direct_after: Some(Duration::from_millis(1240)),
+			..direct
 		};
 		let check = direct_check(&moved, wait);
 		assert_eq!(check.status, Status::Ok);
 		assert!(check.detail.contains("1240 ms"), "{check}");
-		let stayed = client::PathSeen { at_login: PathKind::Relayed, direct_after: None };
+		let stayed = client::PathSeen { direct_after: None, ..moved };
 		let check = direct_check(&stayed, wait);
 		assert_eq!(check.status, Status::Warn, "the relay carries the session: a warning");
 		assert!(check.detail.contains("still on the relay 7 s"), "{check}");

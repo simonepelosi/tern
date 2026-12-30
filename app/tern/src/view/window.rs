@@ -1553,7 +1553,10 @@ impl Doc for Tern {
 		self.session.enable_relaunch();
 		#[cfg(target_os = "macos")]
 		crate::limits::refresh_helper();
-		crate::background_profile::start(self.session.settings.background_profiling);
+		crate::background_profile::start(
+			self.session.settings.background_profiling,
+			&self.session.settings.profile_digest_url,
+		);
 	}
 
 	fn waker(&mut self, wake: Wake) {

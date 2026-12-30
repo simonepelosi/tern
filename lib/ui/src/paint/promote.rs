@@ -16,7 +16,7 @@
 //! update cadence do not count toward this load.
 
 use smallvec::SmallVec;
-use stencil_hash::HashMap;
+use stencil_hash::{HashMap, HashSet};
 
 use super::{WalkStamp, convert, emit, look::Look};
 use crate::{Document, NodeId, css::Property, layout, retention::Recording, visibility};
@@ -73,9 +73,22 @@ pub(super) struct Promotion {
 	groups:      Vec<Group>,
 	/// Repaint walk boundaries from the same assessment as `groups`.
 	stops:       HashMap<NodeId, Stop>,
+	/// Scratch for the next assessment.
+	verdicts:    Verdicts,
 	/// Number of assessments, for tests pinning reuse across effect ticks.
 	#[cfg(test)]
 	assessments: usize,
+}
+
+/// What one assessment worked out about the boxes its sources ask to
+/// promote. Many sources can share a box (animated spans of a paragraph,
+/// dots of a row), whose subtree is then checked once, not once for each.
+#[derive(Default)]
+struct Verdicts {
+	/// Whether a box [`qualifies`], for motion that `moves` ink or not.
+	qualified: HashMap<(NodeId, bool), bool>,
+	/// The boxes picked as targets, of all groups.
+	targets:   HashSet<NodeId>,
 }
 
 /// How long a painter has asked for the next build ([`TIMED_BUILDS`]).
@@ -374,7 +387,9 @@ pub(super) fn sync(doc: &mut Document, frame: u64) {
 	let mut changed = p.assessed != Some(key) || p.sources != next;
 	if changed {
 		let mut groups = std::mem::take(&mut p.groups);
-		assess_groups(doc, &p, &next, &mut groups);
+		let mut verdicts = std::mem::take(&mut p.verdicts);
+		assess_groups(doc, &p, &next, &mut verdicts, &mut groups);
+		p.verdicts = verdicts;
 		p.loads
 			.retain(|root, _| groups.iter().any(|g| g.root == *root));
 		p.groups = groups;
@@ -486,10 +501,18 @@ fn reconcile(doc: &mut Document, p: &mut Promotion, now: f64) {
 /// Assesses the motion sources and removes targets already isolated by a
 /// larger target in the same group. Both operations need the tree, not
 /// the current frame's repaint list.
-fn assess_groups(doc: &Document, p: &Promotion, sources: &[Source], groups: &mut Vec<Group>) {
+fn assess_groups(
+	doc: &Document,
+	p: &Promotion,
+	sources: &[Source],
+	verdicts: &mut Verdicts,
+	groups: &mut Vec<Group>,
+) {
 	groups.clear();
+	verdicts.qualified.clear();
+	verdicts.targets.clear();
 	for &source in sources {
-		let Some((root, target)) = assess(doc, p, source) else {
+		let Some((root, target)) = assess(doc, p, source, &mut verdicts.qualified) else {
 			continue;
 		};
 		let at = groups
@@ -499,17 +522,21 @@ fn assess_groups(doc: &Document, p: &Promotion, sources: &[Source], groups: &mut
 				groups.push(Group { root, targets: SmallVec::new(), busy: false });
 				groups.len() - 1
 			});
-		let g = &mut groups[at];
 		if let Some(t) = target
-			&& !g.targets.contains(&t)
+			&& verdicts.targets.insert(t)
 		{
-			g.targets.push(t);
+			groups[at].targets.push(t);
 		}
 	}
+	// Every target between another and its enclosing root has that root too.
 	for g in groups {
-		let targets = g.targets.clone();
-		g.targets
-			.retain(|t| !doc.ancestors(*t).any(|a| targets.contains(&a)));
+		let root = g.root;
+		g.targets.retain(|t| {
+			!doc
+				.ancestors(*t)
+				.take_while(|&a| a != root)
+				.any(|a| verdicts.targets.contains(&a))
+		});
 	}
 }
 
@@ -580,7 +607,13 @@ fn hidden(doc: &Document, e: NodeId) -> bool {
 /// What a motion source asks of promotion: its enclosing root and a target
 /// that isolates it, or no target when it needs the enclosing root to paint.
 /// `None` altogether when it asks nothing of a large enclosing root.
-fn assess(doc: &Document, p: &Promotion, source: Source) -> Option<(NodeId, Option<NodeId>)> {
+/// `qualified` keeps what [`qualifies`] found for each target.
+fn assess(
+	doc: &Document,
+	p: &Promotion,
+	source: Source,
+	qualified: &mut HashMap<(NodeId, bool), bool>,
+) -> Option<(NodeId, Option<NodeId>)> {
 	let Source { node: e, kind } = source;
 	if !doc.contains(e) || hidden(doc, e) {
 		return None;
@@ -618,10 +651,11 @@ fn assess(doc: &Document, p: &Promotion, source: Source) -> Option<(NodeId, Opti
 	if r.width * r.height <= MIN_ROOT_AREA {
 		return None;
 	}
-	if p.refused.contains_key(&target) || !qualifies(doc, target, moves) {
-		return Some((root, None));
-	}
-	Some((root, Some(target)))
+	let promotes = !p.refused.contains_key(&target)
+		&& *qualified
+			.entry((target, moves))
+			.or_insert_with(|| qualifies(doc, target, moves));
+	Some((root, promotes.then_some(target)))
 }
 
 /// Text and painters can move ink on each tick without a style or layout
@@ -654,21 +688,30 @@ fn qualifies(doc: &Document, t: NodeId, moves: bool) -> bool {
 		return false;
 	}
 	let clips = look.clips_both();
-	if moves {
-		if !clips {
-			return false;
-		}
-	} else if !clips {
-		let ink = emit::inner_ink(doc, t);
-		if ink.x < -INK_SLACK
-			|| ink.y < -INK_SLACK
-			|| ink.x + ink.w > w + INK_SLACK
-			|| ink.y + ink.h > h + INK_SLACK
-		{
-			return false;
-		}
+	if moves && !clips {
+		return false;
 	}
-	quiet_subtree(doc, t) && !overlaps_sibling(doc, t)
+	// The subtree's size bounds what measuring its ink costs: nothing under
+	// a change this build has yet to take in has its ink cached.
+	quiet_subtree(doc, t) && (clips || contains_ink(doc, t, w, h)) && !overlaps_sibling(doc, t)
+}
+
+#[cfg(test)]
+thread_local! {
+	/// Ink measurements of candidates, for tests pinning how often one is.
+	static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether all `t` paints through its content stays inside its border box of
+/// `w` × `h`, give or take [`INK_SLACK`].
+fn contains_ink(doc: &Document, t: NodeId, w: f32, h: f32) -> bool {
+	#[cfg(test)]
+	MEASURED.update(|n| n + 1);
+	let ink = emit::inner_ink(doc, t);
+	!(ink.x < -INK_SLACK
+		|| ink.y < -INK_SLACK
+		|| ink.x + ink.w > w + INK_SLACK
+		|| ink.y + ink.h > h + INK_SLACK)
 }
 
 /// A fragment starts with a transparent backdrop, not the content already
@@ -954,6 +997,32 @@ mod tests {
 
 			paint(&mut doc, &gpu, &mut renderer, 0.0);
 			assert_eq!(roots(&doc).contains(&holder), blend == "normal");
+		}
+	}
+
+	/// Effects sharing a box check it once, and a box with too much under it
+	/// is refused before its ink is measured. Checking it again for each
+	/// effect froze the window once a box held thousands.
+	#[test]
+	fn effects_sharing_a_box_measure_it_once() {
+		// Lit words (inline, so their box is the holder's) beside plain cells.
+		for (cells, measured) in [(4, 1), (super::SUBTREE_LIMIT, 0)] {
+			let mut doc = Document::new();
+			let [pane, holder] =
+				page(&mut doc, ".holder{width:380px;height:90px}.cell{display:inline-block}");
+			doc.set_retention(pane, Retention::FRAGMENT);
+			doc.add_class(holder, "holder");
+			for i in 0..cells + 24 {
+				let word = doc.create(Tag::Span);
+				doc.add_class(word, if i < cells { "cell" } else { "on" });
+				doc.append_text(word, "a ");
+				doc.append(holder, word);
+			}
+			doc.update(0.0);
+			super::MEASURED.set(0);
+			super::sync(&mut doc, 1);
+			assert_eq!(super::MEASURED.get(), measured, "{cells} cells");
+			assert_eq!(doc.paint.is_fragment(holder), measured == 1, "{cells} cells");
 		}
 	}
 

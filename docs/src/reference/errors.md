@@ -153,7 +153,8 @@ Raised by `tern` members; the member pages give each in context.
 | ``tern.secrets.get: bad name `<name>` …``, ``tern.secrets.set: bad name `<name>` …`` | `tern.secrets.get`, `set` (the awaitable fails) | The name doesn't match `[a-z0-9][a-z0-9._-]{0,63}` |
 | `tern.secrets.set: the value is <n> bytes, more than 65536` | `tern.secrets.set` (the awaitable fails) | The value is over 64 KiB |
 | `tern.secrets.get: <store error>`, `tern.secrets.set: <store error>` | `tern.secrets.get`, `set` (the awaitable fails) | The system keychain is unavailable or locked and the user refused to unlock it |
-| `tern.kv.set: <io error>` | `tern.kv.set` | `kv.json` cannot be written |
+| `tern.kv.set: <io error>` | `tern.kv.set` in the host half | `kv.json` cannot be written |
+| `timed out` | `tern.kv.get`, `set` in the window half | The first read of `kv.json` took over a second |
 | `tern.fs.<verb> <path>: <io error>` | `tern.fs.read`, `write`, `list`, `mkdir`, `remove` | The operation failed |
 | `tern.process.run: argv is empty` | `tern.process.run` | |
 | `tern.process.run <program>: <io error>` | `tern.process.run` | The program could not start (not found, not executable) |

@@ -1793,8 +1793,7 @@ fn minted(host: &str) -> Result<Arc<rustls::ServerConfig>, ProxyError> {
 		rcgen::generate_simple_self_signed(vec![host.to_owned()]).map_err(ProxyError::Mint)?;
 	let cert = minted.cert.der().clone();
 	let key = PrivateKeyDer::from(minted.signing_key);
-	let provider = Arc::new(rustls::crypto::ring::default_provider());
-	let config = rustls::ServerConfig::builder_with_provider(provider)
+	let config = rustls::ServerConfig::builder_with_provider(stencil_tls::provider())
 		.with_safe_default_protocol_versions()
 		.map_err(ProxyError::Tls)?
 		.with_no_client_auth()

@@ -12,7 +12,6 @@ use std::{
 	path::{Path, PathBuf},
 	ptr::{self, NonNull},
 	sync::Arc,
-	thread::JoinHandle,
 	time::{Duration, Instant},
 };
 
@@ -48,9 +47,7 @@ use stencil_color::{PremulRgba8, Rgba8};
 use stencil_image::Bitmap;
 use stencil_thread::{Builder, Qos, Wake};
 
-use super::{
-	TempMediaFile, VideoBackend, VideoFrame, VideoInfo, VideoState, materialize_path, notify_wake,
-};
+use super::{VideoBackend, VideoFrame, VideoInfo, VideoState, materialize_path, notify_wake};
 use crate::{AvError, MediaSource, Result};
 
 #[link(name = "AVFoundation", kind = "framework")]
@@ -151,57 +148,36 @@ enum Cmd {
 	SetMuted(bool),
 	SetRate(f32),
 	SetLooping(bool),
-	Stop,
 }
 
 /// `AVFoundation` video backend.
 pub struct AppleVideoBackend {
 	shared: Arc<Mutex<SharedState>>,
+	/// Closing it stops the worker, which must never be joined: it may be
+	/// seeking or tearing down `AVFoundation`.
 	cmd_tx: flume::Sender<Cmd>,
-	worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AppleVideoBackend {
 	/// Opens `source` with `AVFoundation`, waiting for track readiness and
 	/// decoding frame 0.
-	pub fn open(
-		source: &MediaSource,
-		headless: bool,
-		wake: Option<Wake>,
-	) -> Result<(Self, Option<TempMediaFile>)> {
+	pub fn open(source: &MediaSource, headless: bool, wake: Option<Wake>) -> Result<Self> {
 		let (path, temp_file) = materialize_path(source)?;
 		let (init_tx, init_rx) = flume::bounded::<Result<Arc<Mutex<SharedState>>>>(1);
 		let (cmd_tx, cmd_rx) = flume::unbounded::<Cmd>();
 
-		let worker = Builder::new("av-apple-video", Qos::User)
+		Builder::new("av-apple-video", Qos::User)
 			.spawn(move || {
 				run_worker(path, headless, wake, init_tx, cmd_rx);
+				// Keep the materialized source until the player is torn down.
+				drop(temp_file);
 			})
 			.map_err(|err| AvError::Backend(format!("failed to spawn AVFoundation thread: {err}")))?;
 
-		match init_rx.recv() {
-			Ok(Ok(shared)) => {
-				Ok((Self { shared, cmd_tx, worker: Mutex::new(Some(worker)) }, temp_file))
-			},
-			Ok(Err(err)) => {
-				let _ = worker.join();
-				Err(err)
-			},
-			Err(_) => {
-				let _ = worker.join();
-				Err(AvError::Backend("AVFoundation worker terminated during open".to_string()))
-			},
-		}
-	}
-}
-
-impl Drop for AppleVideoBackend {
-	fn drop(&mut self) {
-		let _ = self.cmd_tx.send(Cmd::Stop);
-		let worker = self.worker.lock().take();
-		if let Some(handle) = worker {
-			let _ = handle.join();
-		}
+		let shared = init_rx.recv().map_err(|_| {
+			AvError::Backend("AVFoundation worker terminated during open".to_string())
+		})??;
+		Ok(Self { shared, cmd_tx })
 	}
 }
 
@@ -288,7 +264,7 @@ impl VideoBackend for AppleVideoBackend {
 }
 
 /// Dedicated thread owning the `AVPlayer`, `AVPlayerItem`, and
-/// `AVPlayerItemVideoOutput`.
+/// `AVPlayerItemVideoOutput`, until the backend closes `cmd_rx`.
 fn run_worker(
 	path: PathBuf,
 	headless: bool,
@@ -342,37 +318,27 @@ fn run_worker(
 	// async frame.
 	let mut pending_settle_until: Option<Instant> = None;
 
-	loop {
-		let cmd = if playing {
-			match cmd_rx.recv_timeout(frame_poll) {
+	while !cmd_rx.is_disconnected() {
+		let poll = if playing {
+			Some(frame_poll)
+		} else {
+			pending_settle_until
+				.map(|deadline| deadline.saturating_duration_since(Instant::now()))
+				.filter(|left| !left.is_zero())
+				.map(|left| left.min(Duration::from_millis(16)))
+		};
+		let cmd = if let Some(wait) = poll {
+			match cmd_rx.recv_timeout(wait) {
 				Ok(cmd) => Some(cmd),
 				Err(flume::RecvTimeoutError::Timeout) => None,
-				Err(flume::RecvTimeoutError::Disconnected) => Some(Cmd::Stop),
-			}
-		} else if let Some(deadline) = pending_settle_until {
-			let now = Instant::now();
-			if now >= deadline {
-				pending_settle_until = None;
-				match cmd_rx.recv() {
-					Ok(cmd) => Some(cmd),
-					Err(_) => Some(Cmd::Stop),
-				}
-			} else {
-				let wait = (deadline - now).min(Duration::from_millis(16));
-				match cmd_rx.recv_timeout(wait) {
-					Ok(cmd) => Some(cmd),
-					Err(flume::RecvTimeoutError::Timeout) => None,
-					Err(flume::RecvTimeoutError::Disconnected) => Some(Cmd::Stop),
-				}
+				Err(flume::RecvTimeoutError::Disconnected) => break,
 			}
 		} else {
-			match cmd_rx.recv() {
-				Ok(cmd) => Some(cmd),
-				Err(_) => Some(Cmd::Stop),
-			}
+			pending_settle_until = None;
+			let Ok(cmd) = cmd_rx.recv() else { break };
+			Some(cmd)
 		};
 
-		let mut stop = false;
 		autoreleasepool(|_| {
 			if let Some(cmd) = cmd {
 				match cmd {
@@ -453,14 +419,7 @@ fn run_worker(
 						looping = enabled;
 						shared.lock().looping = enabled;
 					},
-					Cmd::Stop => {
-						stop = true;
-					},
 				}
-			}
-
-			if stop {
-				return;
 			}
 
 			// Poll current position & new video frame.
@@ -496,10 +455,6 @@ fn run_worker(
 				}
 			}
 		});
-
-		if stop {
-			break;
-		}
 	}
 
 	autoreleasepool(|_| ctx.teardown());
@@ -1064,7 +1019,8 @@ impl AvReaderContext {
 }
 
 /// Worker loop driven by `AVAssetReader` (used in headless mode and whenever
-/// `AVPlayer` cannot run without an active main `CFRunLoop`).
+/// `AVPlayer` cannot run without an active main `CFRunLoop`), until the backend
+/// closes `cmd_rx`.
 fn run_reader_worker(
 	path: &Path,
 	headless: bool,
@@ -1111,19 +1067,16 @@ fn run_reader_worker(
 	let mut wall_origin = Instant::now();
 	let mut pending_cmd: Option<Cmd> = None;
 
-	loop {
+	while !cmd_rx.is_disconnected() {
 		let cmd = if let Some(c) = pending_cmd.take() {
 			Some(c)
 		} else if playing {
 			cmd_rx.try_recv().ok()
 		} else {
-			match cmd_rx.recv() {
-				Ok(c) => Some(c),
-				Err(_) => Some(Cmd::Stop),
-			}
+			let Ok(c) = cmd_rx.recv() else { break };
+			Some(c)
 		};
 
-		let mut stop = false;
 		autoreleasepool(|_| {
 			if let Some(cmd) = cmd {
 				match cmd {
@@ -1217,9 +1170,6 @@ fn run_reader_worker(
 						looping = enabled;
 						shared.lock().looping = enabled;
 					},
-					Cmd::Stop => {
-						stop = true;
-					},
 				}
 				return;
 			}
@@ -1235,10 +1185,7 @@ fn run_reader_worker(
 					let wait = Duration::from_secs_f64((target_wall - elapsed).min(0.25));
 					if let Ok(early) = cmd_rx.recv_timeout(wait) {
 						pending_cmd = Some(early);
-						if matches!(
-							pending_cmd,
-							Some(Cmd::Stop | Cmd::Pause | Cmd::Seek(_) | Cmd::StepFrame(_))
-						) {
+						if matches!(pending_cmd, Some(Cmd::Pause | Cmd::Seek(_) | Cmd::StepFrame(_))) {
 							return;
 						}
 					}
@@ -1268,10 +1215,6 @@ fn run_reader_worker(
 				notify_wake(wake.as_ref());
 			}
 		});
-
-		if stop {
-			break;
-		}
 	}
 
 	autoreleasepool(|_| ctx.teardown());

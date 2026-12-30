@@ -38,6 +38,7 @@ stencil-i18n.workspace = true
 stencil-os.workspace = true
 stencil-sshkey.workspace = true
 stencil-thread.workspace = true
+stencil-tls.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -1994,6 +1994,16 @@ impl Connection {
             }
         }
 
+        // stencil patch: the handshake is not paced. Without an RTT sample the pacer goes by
+        // the initial guess (333 ms), at which a window of 64 KB allows a burst of one and a
+        // half datagrams: the second half of a ClientHello with a post-quantum key share left
+        // 5 ms after the first, and each datagram of the server's flight 5 ms after the one
+        // before. What an unproven address gets is bounded by anti-amplification above, and
+        // the rest by the congestion window.
+        if space_id != SpaceId::Data {
+            return PathBlocked::No;
+        }
+
         // Pacing check.
         if let Some(delay) = self.path_data_mut(path_id).pacing_delay(bytes_to_send, now) {
             let resume_time = now + delay;
