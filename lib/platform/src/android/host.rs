@@ -14,7 +14,7 @@ use std::{
 use android_activity::{AndroidAppWaker, WindowManagerFlags};
 use jni::{jni_sig, jni_str, objects::JValue};
 
-use super::{State, haptics, ime::on_ui_thread, now};
+use super::{State, haptics, ime::on_ui_thread, now, refresh};
 #[cfg(feature = "share")]
 use crate::ShareData;
 #[cfg(feature = "tray")]
@@ -156,8 +156,13 @@ impl Host {
 					window,
 					self.state.frame_gate.limit(),
 				);
-				if let Some(rate) = self.effective_rate() {
-					self.state.frames.set_surface_rate(window, rate as f32);
+				if let Some(frame_rate) = self.state.frame_rate.get() {
+					let rate = refresh::surface_vote(
+						self.state.frames.base_hz(),
+						Some(frame_rate),
+						self.state.frame_gate.limit(),
+					);
+					self.state.frames.set_surface_rate(window, rate);
 				}
 			}
 		}
@@ -175,17 +180,9 @@ impl Host {
 		let Some(window) = window.as_ref() else {
 			return;
 		};
-		let rate = self
-			.effective_rate()
-			.map_or_else(|| self.state.frames.base_hz(), |rate| rate as f32);
+		let rate =
+			refresh::surface_vote(self.state.frames.base_hz(), hz, self.state.frame_gate.limit());
 		self.state.frames.set_surface_rate(window, rate);
-	}
-
-	fn effective_rate(&self) -> Option<f64> {
-		match (self.state.frame_rate.get(), self.state.frame_gate.limit()) {
-			(Some(a), Some(b)) => Some(a.min(b)),
-			(a, b) => a.or(b),
-		}
 	}
 
 	/// Requests a frame after `seconds` (an earlier pending request wins).

@@ -1864,6 +1864,11 @@ impl Link {
 					None => return Pumped::Lost(gone()),
 				},
 				Some(ask) = retry.recv() => {
+					match ask {
+						Ask::Background => *backgrounded = true,
+						Ask::Foreground | Ask::Check => *backgrounded = false,
+						Ask::Retry => {},
+					}
 					if self.queued.is_closed() {
 						tracing::warn!("remote send backlog exceeded; closing link to reconnect");
 						session.conn.close(0, b"bye");
@@ -1871,7 +1876,6 @@ impl Link {
 					}
 					match ask {
 						Ask::Background => {
-							*backgrounded = true;
 							let target = desired_keep_alive(
 								mobile,
 								true,
@@ -1884,19 +1888,8 @@ impl Link {
 							}
 							continue;
 						},
-						Ask::Foreground | Ask::Check => {
-							*backgrounded = false;
-							last_activity = Instant::now();
-							if keep_alive != tls::KEEP_ALIVE {
-								keep_alive = tls::KEEP_ALIVE;
-								session.conn.set_keep_alive_interval(Some(keep_alive));
-							}
-						},
-						Ask::Retry => {
-							if *backgrounded {
-								continue;
-							}
-						},
+						Ask::Retry if *backgrounded => continue,
+						Ask::Foreground | Ask::Check | Ask::Retry => {},
 					}
 					if watch.is_stalled() {
 						tracing::info!(?ask, "remote link reconnecting as asked");
@@ -3483,9 +3476,37 @@ mod tests {
 			);
 			assert_eq!(queued.waiting(), Some(0), "BoundedQueue byte budget fully released");
 
+			// Overflow-triggered Ask::Retry from Remote::enqueue while parked
+			// must not clear `backgrounded` or wake the background wait either.
+			backgrounded = true;
+			let (ov_tx, _ov_requests) = mpsc::unbounded_channel();
+			let (ov_retry, mut ov_asked) = mpsc::unbounded_channel();
+			let (ov_closed_tx, mut ov_closed_rx) = tokio::sync::watch::channel(false);
+			let ov_remote = Remote {
+				tx:      ov_tx,
+				queued:  Arc::new(BoundedQueue::new(64)),
+				rtt:     Arc::new(AtomicU64::new(0)),
+				retry:   ov_retry,
+				closed:  ov_closed_tx,
+				tunnels: Arc::default(),
+			};
+			let chunk = Request::Input { pane: 1, bytes: Bytes::from(vec![b'x'; 40]) };
+			ov_remote.send(&chunk);
+			ov_remote.send(&chunk);
+			assert!(ov_remote.queued.is_closed(), "overflow closed queue and sent Ask::Retry");
+			assert!(
+				tokio::time::timeout(
+					Duration::from_millis(30),
+					wait_while_backgrounded(&mut ov_closed_rx, &mut ov_asked, &mut backgrounded),
+				)
+				.await
+				.is_err(),
+				"send-budget overflow Ask::Retry must not wake parked background wait"
+			);
+			assert!(backgrounded, "overflow Ask::Retry must not clear backgrounded phase");
+
 			// Closing the client wakes and terminates the background wait via
 			// the out-of-band close signal even with unread frames queued.
-			backgrounded = true;
 			client.input(1, b"trailing");
 			client.detach();
 			let closed = wait_while_backgrounded(&mut closed_rx, &mut asked, &mut backgrounded).await;

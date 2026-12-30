@@ -29,6 +29,34 @@ pub fn pick(modes: &[Mode], limit: Option<f64>) -> Option<(f32, i32)> {
 	Some((hz, mode.map_or(0, |mode| mode.id)))
 }
 
+/// The `ANativeWindow_setFrameRate` vote to apply for an optional ambient
+/// `frame_rate` cap and user `limit`, restoring `base_hz` (from
+/// `Frames::configure`, or `0.0` before any mode was configured) when no
+/// ambient cap is active.
+#[cfg_attr(
+	not(any(target_os = "android", test)),
+	expect(dead_code, reason = "compiled on host for unit tests via android_refresh")
+)]
+pub fn surface_vote(base_hz: f32, frame_rate: Option<f64>, limit: Option<f64>) -> f32 {
+	match frame_rate {
+		Some(hz) => {
+			let rate = limit.map_or(hz, |cap| cap.min(hz)) as f32;
+			if base_hz > 0.0 {
+				rate.min(base_hz)
+			} else {
+				rate
+			}
+		},
+		None => {
+			if base_hz > 0.0 {
+				base_hz
+			} else {
+				limit.map_or(0.0, |cap| cap as f32)
+			}
+		},
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -53,5 +81,28 @@ mod tests {
 	fn a_cap_above_the_panel_asks_for_its_highest_mode() {
 		assert_eq!(pick(&PANEL[2..], Some(120.0)), Some((60.000_004, 7)));
 		assert_eq!(pick(&[], None), None);
+	}
+
+	#[test]
+	fn surface_vote_restores_configured_baseline_and_respects_caps() {
+		// 120 Hz panel with no user limit: ambient 30 Hz steps down, clearing
+		// restores the configured 120 Hz baseline rather than a 30/60 Hz period.
+		assert_eq!(surface_vote(120.0, Some(30.0), None), 30.0);
+		assert_eq!(surface_vote(120.0, None, None), 120.0);
+
+		// User cap below panel max: base_hz is already capped at 60 Hz.
+		assert_eq!(surface_vote(60.0, Some(30.0), Some(60.0)), 30.0);
+		assert_eq!(surface_vote(60.0, Some(90.0), Some(60.0)), 60.0);
+		assert_eq!(surface_vote(60.0, None, Some(60.0)), 60.0);
+
+		// User cap above a 60 Hz panel: clearing restores 60 Hz, not 120 Hz.
+		assert_eq!(surface_vote(60.0, Some(30.0), Some(120.0)), 30.0);
+		assert_eq!(surface_vote(60.0, None, Some(120.0)), 60.0);
+
+		// Unconfigured panel (`base_hz == 0.0`): clearing resets vote to 0.0
+		// (system default) or the user limit if set.
+		assert_eq!(surface_vote(0.0, Some(30.0), None), 30.0);
+		assert_eq!(surface_vote(0.0, None, None), 0.0);
+		assert_eq!(surface_vote(0.0, None, Some(60.0)), 60.0);
 	}
 }

@@ -1197,7 +1197,7 @@ public final class StencilActivity extends NativeActivity {
             Intent battery = Build.VERSION.SDK_INT >= 33
                     ? registerReceiver(powerReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
                     : registerReceiver(powerReceiver, filter);
-            if (battery != null) {
+            if (battery != null && Intent.ACTION_BATTERY_CHANGED.equals(battery.getAction())) {
                 int plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
                 unplugged = plugged == 0;
             }

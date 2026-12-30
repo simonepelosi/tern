@@ -186,10 +186,11 @@ impl Ime {
 			let object = unsafe { JObject::from_raw(env, activity.activity_as_ptr().cast()) };
 			let class = env.get_object_class(&object)?;
 			// SAFETY: nativeEdit, nativeInsets, nativeOpenUrl,
-			// nativeReceived and nativeMemoryShort are static and their Java
-			// signatures exactly match native_edit's, native_insets',
-			// native_open_url's, native_received's and native_memory_short's
-			// JNI arguments and void returns.
+			// nativeReceived, nativeMemoryShort and nativeSavingPower are
+			// static and their Java signatures exactly match native_edit's,
+			// native_insets', native_open_url's, native_received's,
+			// native_memory_short's and native_saving_power's JNI arguments
+			// and void returns.
 			unsafe {
 				env.register_native_methods(class, &[
 					NativeMethod::from_raw_parts(

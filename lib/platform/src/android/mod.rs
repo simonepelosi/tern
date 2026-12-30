@@ -728,8 +728,12 @@ impl Looper {
 							self.state.frame_gate.limit(),
 						);
 						if let Some(hz) = self.state.frame_rate.get() {
-							let rate = self.state.frame_gate.limit().map_or(hz, |cap| cap.min(hz));
-							self.state.frames.set_surface_rate(window, rate as f32);
+							let rate = refresh::surface_vote(
+								self.state.frames.base_hz(),
+								Some(hz),
+								self.state.frame_gate.limit(),
+							);
+							self.state.frames.set_surface_rate(window, rate);
 						}
 					}
 				}
@@ -832,8 +836,12 @@ impl Looper {
 		if let Some(hz) = self.state.frame_rate.get() {
 			let window = self.state.window.borrow();
 			if let Some(window) = window.as_ref() {
-				let rate = self.state.frame_gate.limit().map_or(hz, |cap| cap.min(hz));
-				self.state.frames.set_surface_rate(window, rate as f32);
+				let rate = refresh::surface_vote(
+					self.state.frames.base_hz(),
+					Some(hz),
+					self.state.frame_gate.limit(),
+				);
+				self.state.frames.set_surface_rate(window, rate);
 			}
 		}
 		self.measure(false);
