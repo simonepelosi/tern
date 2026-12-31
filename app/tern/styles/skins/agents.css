@@ -53,6 +53,9 @@
 		}
 		&[data-group='working'] {
 			animation: wgAgentsLive 2.4s ease-in-out infinite;
+			html.inactive & {
+				animation-play-state: paused;
+			}
 		}
 		&[data-group='idle'] {
 			background: transparent;
@@ -99,6 +102,9 @@
 		}
 		&[data-group='working']::after {
 			animation: wgAgentsLive 2.4s ease-in-out infinite;
+		}
+		html.inactive &[data-group='working']::after {
+			animation-play-state: paused;
 		}
 	}
 	.wg-agents-art {

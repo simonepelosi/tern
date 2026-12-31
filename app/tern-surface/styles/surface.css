@@ -1630,7 +1630,24 @@
 	.sf-blurred .sf-fg[data-g='running'],
 	.sf-blurred .sf-tray-g,
 	.sf-blurred .sf-tray-pip,
-	.sf-blurred [data-state='run']::before {
+	.sf-blurred [data-state='run']::before,
+	.sf-blurred .ask-glow,
+	.sf-blurred .att-bar.indeterminate > i,
+	.sf-blurred .sf-md .md .code-out-state[data-tone='live']::before,
+	.sf-blurred .sf-card[data-role='omp.app.live'] .sf-text[data-role='omp.app.live.dot'],
+	.sf-blurred [data-tone='pending']::before,
+	.sf-blurred .pk-search .caret,
+	.sf-blurred .pk-dot[data-tone='pending'],
+	.sf-blurred .pk-sk .b,
+	.sf-blurred .pk-row.pend .b,
+	.sf-blurred .pk-level .pk-lv-fill,
+	.sf-blurred .pk-level .pk-lv-glow,
+	.sf-blurred .sf-prefs .pf-caret,
+	.sf-blurred .sf-tool-askchip.kit-chip .dot,
+	.sf-blurred .sf-sk[data-variant='shimmer'] .sk-b::after,
+	.sf-blurred .sf-sk[data-variant='pulse'] > .sk-in,
+	.sf-blurred .sf-trace-spin,
+	.sf-blurred .sf-doc-caret.on {
 		animation: none !important;
 	}
 	/* The context line's comet goes: stopped, it would stand at the line's start
@@ -1662,6 +1679,15 @@
 	.sf-blurred .sf-mt-wave,
 	.sf-lost .sf-mt-wave {
 		--sf-wave: still;
+	}
+	/* animated pictures (kinds/media.rs) hold their first frame under reduced motion or while unfocused/hidden */
+	.sf-still .sf-img-frame,
+	.sf-hibernated .sf-img-frame,
+	.sf-paused .sf-img-frame,
+	.sf-covered .sf-img-frame,
+	.sf-blurred .sf-img-frame,
+	.sf-lost .sf-img-frame {
+		--sf-anim-img: still;
 	}
 	/* a block scrolled back into a virtualized main (view.rs `sync_window`): arrivals start
 	   already over, loops keep running */

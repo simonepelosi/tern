@@ -504,7 +504,9 @@ fn paint_spindle(spindle: &Spindle, cx: &mut PaintCx<'_>) {
 		.is_none_or(|v| v.trim() != "still");
 	let frame = if running {
 		let (frame, end) = spindle.frame(cx.now);
-		cx.request_frame_at(end);
+		if cx.in_view(cx.content) {
+			cx.request_frame_at(end);
+		}
 		frame
 	} else {
 		spindle.first_end.set(None);

@@ -1514,6 +1514,47 @@ fn inactive_window_pauses_working_tab_and_surface_animations() {
 		"blurred surface holds spindle still"
 	);
 
+	// Animated images, approval-chip dots, and trace spinners pause when
+	// blurred, and recording dots pause when the window is inactive.
+	let img_frame = app.ui.create(Tag::Div);
+	app.ui.add_class(img_frame, "sf-img-frame");
+	app.ui.append(region, img_frame);
+	let trace_spin = app.ui.create(Tag::Span);
+	app.ui.add_class(trace_spin, "sf-trace-spin");
+	app.ui.append(region, trace_spin);
+	let rec_host = app.ui.create(Tag::Div);
+	app.ui.add_class(rec_host, "tn-rec");
+	let rec_dot = app.ui.create(Tag::Span);
+	app.ui.add_class(rec_dot, "tn-rec-dot");
+	app.ui.append(rec_host, rec_dot);
+	app.ui.append(pane_body, rec_host);
+	stencil_window::update(&mut app, 250.0);
+	assert_eq!(
+		app.ui.node(img_frame).style().computed.var("--sf-anim-img"),
+		Some("still"),
+		"blurred surface holds animated pictures still"
+	);
+	assert_eq!(
+		app.ui
+			.node(trace_spin)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"blurred surface stops trace spinner"
+	);
+	assert_eq!(
+		app.ui
+			.node(rec_dot)
+			.style()
+			.computed
+			.get(Property::AnimationPlayState)
+			.to_string(),
+		"paused",
+		"inactive window pauses recording indicator dot"
+	);
+
 	let track_rect = app.ui.rect(track).raw();
 	let fill_rect = app.ui.rect(fill).raw();
 	assert!(

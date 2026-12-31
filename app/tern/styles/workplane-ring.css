@@ -151,6 +151,9 @@
 	:scope.live .wp-head .dot {
 		background: var(--accent);
 		animation: wp-ring-beat 1.5s ease-out infinite;
+		html.inactive & {
+			animation-play-state: paused;
+		}
 	}
 	:scope.failed .wp-head .dot {
 		background: var(--bad);
@@ -286,6 +289,9 @@
 		border-color: var(--accent-border);
 		border-top-color: var(--accent);
 		animation: wp-ring-spin 0.9s linear infinite;
+		html.inactive & {
+			animation-play-state: paused;
+		}
 	}
 }
 @keyframes wp-ring-spin {
@@ -352,6 +358,9 @@
 			&.on {
 				opacity: 1;
 				animation: wp-ring-flow 1.6s linear infinite;
+				html.inactive & {
+					animation-play-state: paused;
+				}
 			}
 		}
 		.end {

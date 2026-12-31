@@ -112,6 +112,9 @@
 		.wp-xp-shell.live & .dot {
 			background: var(--accent);
 			animation: wp-xp-beat 1.5s ease-out infinite;
+			html.inactive & {
+				animation-play-state: paused;
+			}
 		}
 	}
 	@keyframes wp-xp-beat {

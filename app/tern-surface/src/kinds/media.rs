@@ -1100,7 +1100,11 @@ struct Picture {
 impl Painted for Picture {
 	fn paint(&mut self, cx: &mut PaintCx<'_>) {
 		let Self { frames, natural, radius, start } = self;
-		let (index, next) = if frames.animated() {
+		let still = cx
+			.style
+			.var("--sf-anim-img")
+			.is_some_and(|v| v.trim() == "still");
+		let (index, next) = if frames.animated() && !still {
 			if start.get().is_nan() {
 				start.set(cx.now);
 			}

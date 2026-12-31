@@ -81,6 +81,9 @@
 			stroke: var(--accent-ring);
 			stroke-width: 1.2;
 			animation: tn-wp-flow 0.9s linear infinite;
+			html.inactive & {
+				animation-play-state: paused;
+			}
 		}
 	}
 	@keyframes tn-wp-flow {
@@ -334,6 +337,9 @@
 	.wp-sheet.live .wp-head .dot {
 		background: var(--accent);
 		animation: tn-wp-beat 1.5s ease-out infinite;
+		html.inactive & {
+			animation-play-state: paused;
+		}
 	}
 	@keyframes tn-wp-beat {
 		0% {
@@ -381,6 +387,9 @@
 		border-color: var(--accent-border);
 		border-top-color: var(--accent);
 		animation: tn-wp-spin 0.9s linear infinite;
+		html.inactive & {
+			animation-play-state: paused;
+		}
 	}
 	@keyframes tn-wp-spin {
 		to {

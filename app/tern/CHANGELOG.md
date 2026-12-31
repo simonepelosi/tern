@@ -131,7 +131,7 @@ versions (`src/changelog.rs`).
 - ⌘-click (Ctrl-click on Windows and Linux) on a canvas object, even inside a group, adds it to or removes it from the selection instead of replacing the selection
 - A Tern installed with mise, or with Homebrew on Linux, no longer updates itself: update it there
 - On macOS, Windows and Linux, connecting to a host by its endpoint id asks your router (UPnP, NAT-PMP or PCP) for a temporary port, so more connections are direct
-- Tern uses less CPU and GPU while its window is in the background: working tabs and chats hold their animations still
+- Tern uses less CPU and GPU while its window is in the background: working tabs, chats, agents widgets, Workplane badges, animated pictures, and recording indicators hold their animations still, and off-screen spinners stop waking the renderer
 - Newly opened windows use less video memory at many sizes until enlarged, and idle windows on macOS use less memory, most noticeably after scrolling or animations
 - Terminal notifications sent in many pieces use less memory, especially when they include a large icon
 

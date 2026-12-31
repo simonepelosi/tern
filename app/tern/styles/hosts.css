@@ -26,6 +26,9 @@
 			background: transparent;
 			box-shadow: inset 0 0 0 1.5px var(--accent);
 			animation: tnHdot 1.6s var(--ease) infinite;
+			html.inactive & {
+				animation-play-state: paused;
+			}
 		}
 		&.wait {
 			background: var(--warn-mark, var(--warn));
@@ -1044,6 +1047,11 @@
 		-webkit-background-clip: text;
 		background-clip: text;
 		animation: tnHostShimmer 2.4s linear infinite;
+		html.inactive & {
+			animation: none;
+			color: var(--t2);
+			background: none;
+		}
 	}
 	@keyframes tnHostShimmer {
 		from {

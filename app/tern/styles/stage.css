@@ -595,6 +595,9 @@
 			opacity: 0.5;
 			.tn-pane.waking & {
 				animation: tnResumeDot 1.2s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+				html.inactive & {
+					animation-play-state: paused;
+				}
 
 				&:nth-child(2) {
 					animation-delay: 0.15s;
@@ -924,6 +927,9 @@
 			background: var(--bad);
 			box-shadow: 0 0 0 3px var(--bad-border);
 			animation: tnRecDot 1.6s var(--ease) infinite;
+			html.inactive & {
+				animation-play-state: paused;
+			}
 		}
 		.tn-rec-time {
 			min-width: 4ch;
@@ -1267,6 +1273,9 @@
 			background: linear-gradient(90deg, var(--l1) 0, var(--l2) 40%, var(--l1) 80%);
 			background-size: 300% 100%;
 			animation: tnWaitSk 1.6s var(--ease) infinite;
+			html.inactive & {
+				animation-play-state: paused;
+			}
 			&:nth-child(1) {
 				width: 42%;
 			}

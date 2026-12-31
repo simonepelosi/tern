@@ -233,7 +233,19 @@ impl Timers {
 	/// Writes each timer's text at `now` where it changed (and its
 	/// `sf-fast` class with it); returns when a text next changes, `None`
 	/// when none ever does.
+	#[cfg(test)]
 	pub(crate) fn tick(&mut self, ui: &mut Document, now: f64) -> Option<f64> {
+		self.tick_with(ui, now, 0.0)
+	}
+
+	/// [`Self::tick`] with a minimum wake interval `min_step_ms` (for blurred
+	/// windows where 10 Hz tenths updates can step at 1 Hz instead).
+	pub(crate) fn tick_with(
+		&mut self,
+		ui: &mut Document,
+		now: f64,
+		min_step_ms: f64,
+	) -> Option<f64> {
 		if let Some(next) = self.next
 			&& now < next
 		{
@@ -264,11 +276,22 @@ impl Timers {
 				self.shown.insert(*el, Shown { step, text });
 			}
 			if let Some(t) = timer.due(now) {
+				let t = if min_step_ms > 0.0 {
+					t.max(now + min_step_ms)
+				} else {
+					t
+				};
 				next = next.min(t);
 			}
 		}
 		self.next = Some(next);
 		next.is_finite().then_some(next)
+	}
+
+	/// Clears the cached next wake time (e.g. when focus returns and tenths
+	/// resolution should resume immediately).
+	pub(crate) const fn reset_wake(&mut self) {
+		self.next = None;
 	}
 }
 
@@ -432,6 +455,26 @@ mod tests {
 		assert_eq!(timers.formatted, 12);
 		timers.tick(&mut ui, 1000.0);
 		assert_eq!(timers.formatted, 13, "the stopped timer is not formatted again");
+	}
+
+	#[test]
+	fn blurred_timers_throttle_tenths_to_min_step_and_reset_on_refocus() {
+		let mut ui = Document::new();
+		let el = ui.create(stencil_ui::Tag::Span);
+		let body = ui.body();
+		ui.append(body, el);
+		let timer = Timer::new(0.0, 0.0, None, Format::Short);
+		let mut timers = Timers::default();
+		timers.insert("t".into(), (el, timer));
+		// While blurred (1000 ms floor), a 100 ms tenths timer wakes at 1000 ms,
+		// not 100 ms.
+		assert_eq!(timers.tick_with(&mut ui, 0.0, 1000.0), Some(1000.0));
+		assert_eq!(timers.tick_with(&mut ui, 300.0, 1000.0), Some(1000.0));
+		assert_eq!(timers.formatted, 1, "intermediate ticks before 1000 ms skip reformatting");
+		// On refocus, reset_wake resumes 100 ms tenths cadence immediately.
+		timers.reset_wake();
+		assert_eq!(timers.tick_with(&mut ui, 350.0, 0.0), Some(400.0));
+		assert_eq!(ui.text_content(el), "0.3s");
 	}
 
 	#[test]
