@@ -79,6 +79,13 @@ impl Results {
 		}
 	}
 
+	/// Releases any thumbnail GPU images uploaded by this result onto `owner`.
+	pub(super) fn release_thumbs(&mut self, ui: &mut Document, owner: NodeId) {
+		if let Self::Query { model, .. } = self {
+			model.release_thumbs(ui, owner);
+		}
+	}
+
 	/// The query's SQL.
 	pub fn sql(&self) -> Option<&str> {
 		match self {

@@ -1393,6 +1393,9 @@ impl Files {
 			}
 			blame.retain(docs);
 			editorconfigs.retain(|id, _| doc_index.contains_key(id));
+			self
+				.attachments
+				.retain(|copy| self.docs.iter().any(|d| d.file.path == copy.path()));
 			self.drop_closed_reads();
 		}
 	}

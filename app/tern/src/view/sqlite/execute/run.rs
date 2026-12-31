@@ -153,8 +153,9 @@ pub fn execute(app: &mut Tern, id: u64, scope: Scope) {
 	tab.code
 		.with(ui, |ui, cv, doc| cv.set_diagnostics(ui, doc, Vec::new()));
 	let _ = error_indicators;
+	let owner = x.res.grid.root();
 	tab.message = results::Message::default();
-	tab.replace_results(results::Results::None);
+	tab.replace_results(ui, owner, results::Results::None);
 	tab.doc.borrow_mut().meta.read_only =
 		Some(tr!("sqlite.execute_run.statements_are_executing_in_this_tab").into_owned());
 	let header = scope.header(&tab.title);
@@ -378,20 +379,23 @@ fn show(app: &mut Tern, id: u64, mut statement: Statement) -> bool {
 		}
 		return false;
 	};
+	let owner = x.res.grid.root();
 	let tab = &mut x.tabs[i];
 	match &statement.outcome {
 		Outcome::Rows { sql } => {
-			tab.replace_results(results::Results::start_query(
-				db,
-				Source::new(sql.clone(), &settings),
-				sql.clone(),
-			));
+			tab.replace_results(
+				ui,
+				owner,
+				results::Results::start_query(db, Source::new(sql.clone(), &settings), sql.clone()),
+			);
 			if let Some(r) = x.running.as_mut() {
 				r.waiting = Some(statement);
 			}
 			return true;
 		},
-		Outcome::Returned { rows } => tab.replace_results(results::Results::Rows(rows.clone())),
+		Outcome::Returned { rows } => {
+			tab.replace_results(ui, owner, results::Results::Rows(rows.clone()));
+		},
 		Outcome::Error { message, offset } => {
 			tab.code.with(ui, |ui, cv, doc| {
 				let at = offset.unwrap_or(statement.range.start).min(doc.text.len());

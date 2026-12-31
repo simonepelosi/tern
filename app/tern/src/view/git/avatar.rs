@@ -11,7 +11,7 @@
 //! uploaded via [`Document::add_image_for`] (owned by `body`) and every live
 //! disc repaints with it.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use stencil_git::{forge, repos::Repos};
 use stencil_hash::HashMap;
@@ -21,6 +21,9 @@ use stencil_ui::{
 };
 
 use crate::view::Tern;
+
+/// Most author avatar textures kept uploaded on `body` at once per window.
+const MAX_AVATARS: usize = 256;
 
 /// Uploaded pictures by lowercase email, shared with the painters.
 pub type Images = Rc<RefCell<HashMap<String, ImageKey>>>;
@@ -35,6 +38,8 @@ struct AvatarRevision(u64);
 pub struct Avatars {
 	/// Uploaded pictures.
 	images: Images,
+	/// Recency queue of email keys for bounded eviction.
+	order:  VecDeque<String>,
 	/// Bumped whenever a picture finishes uploading.
 	rev:    u64,
 	/// The followed repository's host, which fetches the pictures.
@@ -55,6 +60,47 @@ impl Avatars {
 		repos.avatar(self.host, email, self.github.clone());
 	}
 
+	/// Uploads `data` under lowercase `email` on `body`, evicting the oldest
+	/// entries past [`MAX_AVATARS`].
+	fn insert_image(&mut self, ui: &mut Document, body: NodeId, key: String, data: ImageData) {
+		let old = self.images.borrow().get(&key).copied();
+		let image = match old {
+			Some(old) => ui.replace_image_for(body, old, data),
+			None => ui.add_image_for(body, data),
+		};
+		if old.is_some() {
+			if let Some(pos) = self.order.iter().position(|k| k == &key) {
+				self.order.remove(pos);
+			}
+		}
+		self.order.push_back(key.clone());
+		self.images.borrow_mut().insert(key, image);
+		while self.images.borrow().len() > MAX_AVATARS {
+			let Some(oldest) = self.order.pop_front() else {
+				break;
+			};
+			let evicted = self.images.borrow_mut().remove(&oldest);
+			if let Some(evicted) = evicted {
+				ui.release_image_for(body, evicted);
+			}
+		}
+	}
+
+	/// Releases every uploaded author avatar (memory pressure).
+	pub fn clear(&mut self, ui: &mut Document) {
+		if self.images.borrow().is_empty() {
+			return;
+		}
+		let body = ui.body();
+		let keys: Vec<ImageKey> = self.images.borrow_mut().drain().map(|(_, k)| k).collect();
+		self.order.clear();
+		for key in keys {
+			ui.release_image_for(body, key);
+		}
+		self.rev += 1;
+		ui.provide(body, AvatarRevision(self.rev));
+	}
+
 	/// Uploads pictures that arrived from `repos`' hosts and notifies live
 	/// discs; returns whether any arrived.
 	pub fn poll(&mut self, ui: &mut Document, repos: &Repos) -> bool {
@@ -71,12 +117,7 @@ impl Avatars {
 				format: ImageFormat::Rgba8Premul,
 				bytes:  avatar.pixels.iter().flat_map(|px| px.0).collect(),
 			};
-			let old = self.images.borrow().get(&key).copied();
-			let image = match old {
-				Some(old) => ui.replace_image_for(body, old, data),
-				None => ui.add_image_for(body, data),
-			};
-			self.images.borrow_mut().insert(key, image);
+			self.insert_image(ui, body, key, data);
 		}
 		self.rev += 1;
 		ui.provide(body, AvatarRevision(self.rev));
@@ -215,4 +256,47 @@ pub fn sync(app: &mut Tern) {
 				.and_then(|remote| forge::github_repo(&remote.url))
 		});
 	app.git.avatars.github = github;
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn sample_image() -> ImageData {
+		ImageData {
+			width:  1,
+			height: 1,
+			format: ImageFormat::Rgba8Premul,
+			bytes:  vec![255, 255, 255, 255],
+		}
+	}
+
+	#[test]
+	fn avatars_evict_oldest_past_cap_and_clear_releases_images() {
+		let mut ui = Document::new();
+		let body = ui.body();
+		let mut avatars = Avatars::default();
+		avatars.insert_image(&mut ui, body, "a0@example.com".into(), sample_image());
+		let first = *avatars.images.borrow().get("a0@example.com").unwrap();
+
+		for i in 1..=(MAX_AVATARS + 5) {
+			avatars.insert_image(&mut ui, body, format!("a{i}@example.com"), sample_image());
+		}
+		assert_eq!(avatars.images.borrow().len(), MAX_AVATARS);
+		assert!(!avatars.images.borrow().contains_key("a0@example.com"));
+		assert!(
+			!ui.release_image_for(body, first),
+			"evicted avatar texture was already released from UI"
+		);
+
+		let latest_key = format!("a{}@example.com", MAX_AVATARS + 5);
+		let latest = *avatars.images.borrow().get(&latest_key).unwrap();
+
+		avatars.clear(&mut ui);
+		assert!(avatars.images.borrow().is_empty());
+		assert!(
+			!ui.release_image_for(body, latest),
+			"clear released remaining avatar textures from UI"
+		);
+	}
 }

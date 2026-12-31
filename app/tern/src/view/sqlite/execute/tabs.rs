@@ -119,9 +119,15 @@ pub struct Tab {
 
 impl Tab {
 	/// The grid is shared by all tabs: identify each result independently of its
-	/// shape.
-	pub(super) fn replace_results(&mut self, results: results::Results) {
-		*self.results.borrow_mut() = results;
+	/// shape, releasing any GPU thumbnail images owned by the shared grid.
+	pub(super) fn replace_results(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		owner: NodeId,
+		results: results::Results,
+	) {
+		let mut old = std::mem::replace(&mut *self.results.borrow_mut(), results);
+		old.release_thumbs(ui, owner);
 		self.result_version += 1;
 	}
 }
@@ -823,7 +829,9 @@ pub fn close(app: &mut Tern, id: u64, key: u32) {
 		let Some(i) = x.index(key) else {
 			return;
 		};
+		let owner = x.res.grid.root();
 		let tab = x.tabs.remove(i);
+		tab.results.borrow_mut().release_thumbs(ui, owner);
 		ui.remove(tab.host);
 		if x.current > i || x.current >= x.tabs.len() {
 			x.current = x.current.saturating_sub(1);
@@ -2138,12 +2146,17 @@ mod tests {
 		let a = view.execute.index(a).unwrap();
 		let b = view.execute.index(b).unwrap();
 		view.execute.current = a;
+		let owner = view.execute.res.grid.root();
 		for name in ["first_returning", "second_returning"] {
-			view.execute.tabs[a].replace_results(Results::Rows(Rows {
-				columns: vec![name.to_owned()],
-				rows: vec![vec![Value::Integer(1)]],
-				..Rows::default()
-			}));
+			view.execute.tabs[a].replace_results(
+				ui,
+				owner,
+				Results::Rows(Rows {
+					columns: vec![name.to_owned()],
+					rows: vec![vec![Value::Integer(1)]],
+					..Rows::default()
+				}),
+			);
 			results::sync(ui, view, settings);
 			assert!(ui.text_content(view.execute.res.grid.root()).contains(name));
 		}
@@ -2159,7 +2172,7 @@ mod tests {
 			let mut inbox = Inbox::default();
 			inbox.fill(&db);
 			model.poll(&mut inbox);
-			view.execute.tabs[i].replace_results(result);
+			view.execute.tabs[i].replace_results(ui, owner, result);
 		}
 		// Returning to a query with no pending row damage must still
 		// replace the other tab's headers on the shared results grid.

@@ -21,7 +21,7 @@
 
 use std::{
 	borrow::Cow,
-	collections::HashMap,
+	collections::{HashMap, VecDeque},
 	ops::Range,
 	sync::atomic::{AtomicU32, Ordering},
 	time::Duration,
@@ -49,6 +49,9 @@ static NEXT_MODEL: AtomicU32 = AtomicU32::new(1);
 /// Rows of a fresh start's first page the engine sends ahead of the rest
 /// (a screenful and more), so they show before the whole page is read.
 const AHEAD: u64 = 256;
+
+/// Most decoded thumbnail GPU images retained per [`QueryModel`] at once.
+const MAX_THUMBS: usize = 256;
 
 /// How sure the model is of its row count (DB4S `RowCount`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,76 +180,82 @@ struct Fetch {
 /// One query's rows for a grid; see the module docs.
 pub struct QueryModel {
 	/// Its id with the engine.
-	model:       u32,
+	model:          u32,
 	/// What it shows.
-	source:      Option<Source>,
+	source:         Option<Source>,
 	/// The current generation (older paged reads are stale).
-	generation:  u64,
+	generation:     u64,
 	/// Column names (from the first page).
-	columns:     Vec<String>,
+	columns:        Vec<String>,
 	/// Declared types.
-	decltypes:   Vec<Option<String>>,
+	decltypes:      Vec<Option<String>>,
 	/// Loaded rows (each with `source.offset` leading values).
-	cache:       RowCache<Vec<Value>>,
+	cache:          RowCache<Vec<Value>>,
 	/// The thumbnails of each loaded row's cells: (value in row, key).
-	thumb_of:    RowCache<Vec<(usize, u64)>>,
+	thumb_of:       RowCache<Vec<(usize, u64)>>,
 	/// While a restart keeps the old rows on screen, their count. A count
 	/// arriving for the new query belongs to `count`, even before its page.
-	kept_count:  Option<RowCount>,
+	kept_count:     Option<RowCount>,
 	/// The row count.
-	count:       Option<RowCount>,
+	count:          Option<RowCount>,
 	/// Pages in flight.
-	fetches:     Vec<Fetch>,
+	fetches:        Vec<Fetch>,
 	/// A small ready page was consumed during grid binding; the ordinary
 	/// poll must still publish it to the other consumers.
-	grid_landed: bool,
+	grid_landed:    bool,
 	/// First mounted row at the last page request, for directional read-ahead.
-	last_view:   Option<usize>,
+	last_view:      Option<usize>,
 	/// The count in flight.
-	counting:    Option<Ticket>,
+	counting:       Option<Ticket>,
 	/// Every row is wanted once the count is known.
-	want_all:    bool,
+	want_all:       bool,
 	/// The last failure.
-	error:       Option<String>,
+	error:          Option<String>,
 	/// Thumbnails decoded, waiting for the UI.
-	new_thumbs:  Vec<(u64, Thumb)>,
+	new_thumbs:     Vec<(u64, Thumb)>,
 	/// Registered thumbnails by key.
-	thumbs:      HashMap<u64, ImageKey>,
+	thumbs:         HashMap<u64, ImageKey>,
+	/// Insertion order of [`Self::thumbs`] for bounded eviction.
+	thumb_order:    VecDeque<u64>,
+	/// Uploaded thumbnail images awaiting UI release after a clear/reset.
+	retired_thumbs: Vec<ImageKey>,
 	/// When the query started.
-	started:     Option<Instant>,
+	started:        Option<Instant>,
 	/// Time to the first page.
-	first_page:  Option<Duration>,
+	first_page:     Option<Duration>,
 	/// Bumped whenever rows, columns or the count change.
-	seq:         u64,
+	seq:            u64,
 	/// Sorted disjoint row runs since the grid's last refresh. `None`
 	/// requires a full refresh (and tracks no ranges while inactive).
-	grid_rows:   Option<SmallVec<[Range<usize>; 2]>>,
+	grid_rows:      Option<SmallVec<[Range<usize>; 2]>>,
 }
 
 impl Default for QueryModel {
 	fn default() -> Self {
 		Self {
-			model:       NEXT_MODEL.fetch_add(1, Ordering::Relaxed),
-			source:      None,
-			generation:  0,
-			columns:     Vec::new(),
-			decltypes:   Vec::new(),
-			cache:       RowCache::default(),
-			thumb_of:    RowCache::default(),
-			kept_count:  None,
-			count:       None,
-			fetches:     Vec::new(),
-			grid_landed: false,
-			last_view:   None,
-			counting:    None,
-			want_all:    false,
-			error:       None,
-			new_thumbs:  Vec::new(),
-			thumbs:      HashMap::new(),
-			started:     None,
-			first_page:  None,
-			seq:         0,
-			grid_rows:   None,
+			model:          NEXT_MODEL.fetch_add(1, Ordering::Relaxed),
+			source:         None,
+			generation:     0,
+			columns:        Vec::new(),
+			decltypes:      Vec::new(),
+			cache:          RowCache::default(),
+			thumb_of:       RowCache::default(),
+			kept_count:     None,
+			count:          None,
+			fetches:        Vec::new(),
+			grid_landed:    false,
+			last_view:      None,
+			counting:       None,
+			want_all:       false,
+			error:          None,
+			new_thumbs:     Vec::new(),
+			thumbs:         HashMap::new(),
+			thumb_order:    VecDeque::new(),
+			retired_thumbs: Vec::new(),
+			started:        None,
+			first_page:     None,
+			seq:            0,
+			grid_rows:      None,
 		}
 	}
 }
@@ -283,6 +292,11 @@ impl QueryModel {
 		} else {
 			self.cache.clear();
 			self.thumb_of.clear();
+			self.new_thumbs.clear();
+			self
+				.retired_thumbs
+				.extend(self.thumbs.drain().map(|(_, key)| key));
+			self.thumb_order.clear();
 			self.kept_count = None;
 			self.columns.clear();
 			self.decltypes.clear();
@@ -301,13 +315,34 @@ impl QueryModel {
 	}
 
 	/// Forgets the query (nothing shows); `db`, when given, skips its
-	/// queued reads.
+	/// queued reads. Uploaded thumbnail keys are queued for release on the
+	/// next [`Self::take_thumbs`] or [`Self::release_thumbs`].
 	pub fn clear(&mut self, db: Option<&dyn Engine>) {
 		let generation = self.generation + 1;
 		if let Some(db) = db {
 			db.stale(self.model, generation);
 		}
-		*self = Self { model: self.model, generation, seq: self.seq + 1, ..Self::default() };
+		let mut retired_thumbs = std::mem::take(&mut self.retired_thumbs);
+		retired_thumbs.extend(self.thumbs.drain().map(|(_, key)| key));
+		*self = Self {
+			model: self.model,
+			generation,
+			retired_thumbs,
+			seq: self.seq + 1,
+			..Self::default()
+		};
+	}
+
+	/// Releases every thumbnail GPU image uploaded for this model on `owner`.
+	pub fn release_thumbs(&mut self, ui: &mut Document, owner: NodeId) {
+		for key in self
+			.retired_thumbs
+			.drain(..)
+			.chain(self.thumbs.drain().map(|(_, key)| key))
+		{
+			ui.release_image_for(owner, key);
+		}
+		self.thumb_order.clear();
 	}
 
 	/// Applies paging/thumbnail preferences to an already-running query.
@@ -486,6 +521,11 @@ impl QueryModel {
 		if self.kept_count.take().is_some() {
 			self.cache.clear();
 			self.thumb_of.clear();
+			self.new_thumbs.clear();
+			self
+				.retired_thumbs
+				.extend(self.thumbs.drain().map(|(_, key)| key));
+			self.thumb_order.clear();
 			self.invalidate_grid();
 		}
 		if self.first_page.is_none() {
@@ -524,20 +564,34 @@ impl QueryModel {
 	}
 
 	/// Registers decoded thumbnails with the UI owned by `owner` (call from a
-	/// sync).
+	/// sync) and releases any thumbnails retired by a clear/reset or past
+	/// [`MAX_THUMBS`].
 	pub fn take_thumbs(&mut self, ui: &mut Document, owner: NodeId) -> bool {
+		for key in self.retired_thumbs.drain(..) {
+			ui.release_image_for(owner, key);
+		}
 		if self.new_thumbs.is_empty() {
 			return false;
 		}
 		for (hash, thumb) in self.new_thumbs.drain(..) {
-			self.thumbs.entry(hash).or_insert_with(|| {
-				ui.add_image_for(owner, ImageData {
+			if let std::collections::hash_map::Entry::Vacant(slot) = self.thumbs.entry(hash) {
+				let key = ui.add_image_for(owner, ImageData {
 					width:  thumb.width,
 					height: thumb.height,
 					format: ImageFormat::Rgba8Premul,
 					bytes:  thumb.bytes,
-				})
-			});
+				});
+				slot.insert(key);
+				self.thumb_order.push_back(hash);
+			}
+		}
+		while self.thumbs.len() > MAX_THUMBS {
+			let Some(oldest) = self.thumb_order.pop_front() else {
+				break;
+			};
+			if let Some(key) = self.thumbs.remove(&oldest) {
+				ui.release_image_for(owner, key);
+			}
 		}
 		self.seq += 1;
 		true
@@ -1135,5 +1189,38 @@ mod tests {
 		assert_eq!(truncated("abcdef".into(), 3), "abc ...");
 		assert_eq!(truncated("abc".into(), 3), "abc");
 		assert_eq!(truncated("ééé".into(), 2), "éé ...");
+	}
+
+	#[test]
+	fn thumbnails_are_bounded_and_released_on_clear_and_restart() {
+		let mut ui = super::Document::new();
+		let owner = ui.create(stencil_ui::Tag::Div);
+		let body = ui.body();
+		ui.append(body, owner);
+		let mut m = QueryModel::new();
+		let make_thumb = || super::Thumb { width: 1, height: 1, bytes: vec![255, 0, 0, 255] };
+		for hash in 0..(super::MAX_THUMBS as u64 + 10) {
+			m.new_thumbs.push((hash, make_thumb()));
+		}
+		assert!(m.take_thumbs(&mut ui, owner));
+		assert_eq!(m.thumbs.len(), super::MAX_THUMBS);
+		assert!(m.thumbs.get(&0).is_none(), "oldest thumbnails evicted past MAX_THUMBS");
+		let kept = *m.thumbs.get(&(super::MAX_THUMBS as u64 + 9)).unwrap();
+
+		// Clearing queues all uploaded keys for release on the next sync.
+		m.clear(None);
+		assert!(!m.take_thumbs(&mut ui, owner));
+		assert!(
+			!ui.release_image_for(owner, kept),
+			"cleared thumbnails were already released from UI"
+		);
+
+		// Explicit release_thumbs frees uploaded keys immediately.
+		m.new_thumbs.push((999, make_thumb()));
+		assert!(m.take_thumbs(&mut ui, owner));
+		let k = *m.thumbs.get(&999).unwrap();
+		m.release_thumbs(&mut ui, owner);
+		assert!(!ui.release_image_for(owner, k), "explicit release_thumbs freed the key from UI");
+		assert!(m.thumbs.is_empty());
 	}
 }

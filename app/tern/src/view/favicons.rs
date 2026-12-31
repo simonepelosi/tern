@@ -12,11 +12,11 @@
 //! load none: their pages' icons come as `data:` images
 //! (`webview SELECTOR icon "data:…"`).
 
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 use flume::{Receiver, Sender};
 use stencil_encoding::base64::{Engine as _, STANDARD};
-use stencil_hash::HashMap;
+use stencil_hash::{HashMap, HashSet};
 use stencil_thread::{Qos, Wake};
 use stencil_webview::WebProxy;
 
@@ -27,6 +27,12 @@ const ICON_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// The largest icon loaded, in bytes: larger answers are no icon.
 const ICON_BYTES: u64 = 512 * 1024;
+
+/// Most cached favicon entries retained per window.
+const MAX_ICONS: usize = 256;
+
+/// Most total encoded bytes retained across cached favicons per window.
+const MAX_ICON_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// What a view asks the worker: the icon's address, the proxy its page
 /// loads through and the window's wake.
@@ -40,9 +46,52 @@ type Answer = (String, Option<String>);
 #[derive(Default)]
 pub struct Icons {
 	/// The worker's asks and answers, once it started.
-	worker: Option<(Sender<Ask>, Receiver<Answer>)>,
+	worker:     Option<(Sender<Ask>, Receiver<Answer>)>,
 	/// What each address loaded as (`None`: no image).
-	done:   HashMap<String, Option<String>>,
+	done:       HashMap<String, Option<String>>,
+	/// Insertion order of [`Self::done`] for bounded LRU eviction.
+	order:      VecDeque<String>,
+	/// Total encoded bytes currently stored in [`Self::done`].
+	done_bytes: usize,
+	/// Addresses with a fetch already queued on [`Self::worker`].
+	in_flight:  HashSet<String>,
+}
+
+impl Icons {
+	/// Inserts `image` for `url` and evicts oldest entries beyond
+	/// [`MAX_ICONS`] or [`MAX_ICON_CACHE_BYTES`].
+	fn record(&mut self, url: String, image: Option<String>) {
+		let added = image.as_ref().map_or(0, String::len);
+		if let Some(prev) = self.done.insert(url.clone(), image) {
+			self.done_bytes = self
+				.done_bytes
+				.saturating_sub(prev.as_ref().map_or(0, String::len));
+			if let Some(pos) = self.order.iter().position(|u| u == &url) {
+				self.order.remove(pos);
+			}
+		}
+		self.done_bytes = self.done_bytes.saturating_add(added);
+		self.order.push_back(url);
+		while self.done.len() > MAX_ICONS
+			|| (self.done_bytes > MAX_ICON_CACHE_BYTES && self.done.len() > 1)
+		{
+			let Some(oldest) = self.order.pop_front() else {
+				break;
+			};
+			if let Some(evicted) = self.done.remove(&oldest) {
+				self.done_bytes = self
+					.done_bytes
+					.saturating_sub(evicted.as_ref().map_or(0, String::len));
+			}
+		}
+	}
+
+	/// Drops cached favicon data URLs on memory pressure.
+	pub fn clear(&mut self) {
+		self.done.clear();
+		self.order.clear();
+		self.done_bytes = 0;
+	}
 }
 
 /// One load and one cache entry serve every pane and Quick Look.
@@ -58,7 +107,7 @@ pub fn fetch(app: &mut Tern, id: u64, url: &str) {
 		show(app, url, image.as_deref());
 		return;
 	}
-	if app.session.ephemeral() {
+	if app.session.ephemeral() || !app.icons.in_flight.insert(url.to_owned()) {
 		return;
 	}
 	if app.icons.worker.is_none() {
@@ -67,7 +116,11 @@ pub fn fetch(app: &mut Tern, id: u64, url: &str) {
 	let proxy = super::browser::proxy(&app.session, id);
 	let wake = app.service_wake(Capability::Icons);
 	if let Some((asks, _)) = &app.icons.worker {
-		let _ = asks.send((url.to_owned(), proxy, wake));
+		if asks.send((url.to_owned(), proxy, wake)).is_err() {
+			app.icons.in_flight.remove(url);
+		}
+	} else {
+		app.icons.in_flight.remove(url);
 	}
 }
 
@@ -79,8 +132,9 @@ fn poll(app: &mut Tern) {
 		.as_ref()
 		.and_then(|(_, answers)| answers.try_recv().ok())
 	{
+		app.icons.in_flight.remove(&url);
 		show(app, &url, image.as_deref());
-		app.icons.done.insert(url, image);
+		app.icons.record(url, image);
 	}
 }
 
@@ -177,5 +231,30 @@ mod tests {
 		assert_eq!(data_image(b"<svgjunk/>"), None, "not the SVG root tag");
 		assert_eq!(data_image(b"<?xml version=\"1.0\"?><html><svg/></html>"), None, "nested SVG");
 		assert_eq!(data_image(b""), None);
+	}
+
+	#[test]
+	fn icon_cache_enforces_entry_and_byte_caps() {
+		let mut icons = Icons::default();
+		for i in 0..(MAX_ICONS + 12) {
+			icons.record(format!("https://s{i}.example/favicon.ico"), Some("x".repeat(64)));
+		}
+		assert_eq!(icons.done.len(), MAX_ICONS);
+		assert!(!icons.done.contains_key("https://s0.example/favicon.ico"));
+		assert_eq!(icons.done_bytes, MAX_ICONS * 64);
+
+		// Byte cap evicts older large entries once total exceeds
+		// MAX_ICON_CACHE_BYTES.
+		let big = "a".repeat(MAX_ICON_CACHE_BYTES / 2);
+		icons.record("https://big1.example/icon".into(), Some(big.clone()));
+		icons.record("https://big2.example/icon".into(), Some(big.clone()));
+		icons.record("https://big3.example/icon".into(), Some(big));
+		assert!(icons.done_bytes <= MAX_ICON_CACHE_BYTES);
+		assert!(!icons.done.contains_key("https://big1.example/icon"));
+		assert!(icons.done.contains_key("https://big3.example/icon"));
+
+		icons.clear();
+		assert!(icons.done.is_empty());
+		assert_eq!(icons.done_bytes, 0);
 	}
 }
