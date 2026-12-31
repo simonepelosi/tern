@@ -10,12 +10,16 @@ use crate::{
 
 /// Maximum nesting depth when parsing recursive (Type 3 stitching) functions.
 const MAX_PARSE_DEPTH: usize = 32;
+/// Count every materialized child, including repeated indirect references.
+const MAX_FUNCTION_NODES: usize = 4096;
 
 /// Maximum total samples allowed in a Type 0 sampled function table.
 const MAX_SAMPLED_VALUES: usize = 16 * 1024 * 1024;
 
 /// Maximum execution steps for a Type 4 PostScript calculator invocation.
 const MAX_PS_STEPS: usize = 100_000;
+/// Procedure calls can nest more deeply than the literal blocks in the source.
+const MAX_PS_DEPTH: usize = 64;
 
 /// Maximum operand stack depth for a Type 4 PostScript calculator invocation.
 const MAX_PS_STACK: usize = 1024;
@@ -60,7 +64,7 @@ enum FunctionKind {
 impl PdfFunction {
 	/// Parses a PDF function object (Type 0, 2, 3, or 4, or `/Identity`).
 	pub fn parse(obj: &Object, xref: &XRef) -> Result<Self> {
-		Self::parse_inner(obj, xref, 0)
+		Self::parse_inner(obj, xref, 0, &mut { MAX_FUNCTION_NODES })
 	}
 
 	/// Creates an identity pass-through function (used in unit tests).
@@ -101,7 +105,24 @@ impl PdfFunction {
 		Ok(Self { domain, range: None, out_dims, kind: FunctionKind::Composite(functions) })
 	}
 
-	fn parse_inner(obj: &Object, xref: &XRef, depth: usize) -> Result<Self> {
+	/// Parses a shading `/Function` array. Its elements share one node budget,
+	/// so a long array cannot multiply the limit.
+	pub(crate) fn parse_array(objs: &[Object], xref: &XRef) -> Result<Self> {
+		let mut remaining = MAX_FUNCTION_NODES;
+		if objs.len() > remaining {
+			return Err(PdfError::InvalidPdf("too many PDF functions".into()));
+		}
+		let mut functions = Vec::with_capacity(objs.len());
+		for obj in objs {
+			functions.push(Self::parse_inner(obj, xref, 0, &mut remaining)?);
+		}
+		Self::from_array(functions)
+	}
+
+	fn parse_inner(obj: &Object, xref: &XRef, depth: usize, remaining: &mut usize) -> Result<Self> {
+		*remaining = remaining
+			.checked_sub(1)
+			.ok_or_else(|| PdfError::InvalidPdf("too many PDF functions".into()))?;
 		if depth > MAX_PARSE_DEPTH {
 			return Err(PdfError::InvalidPdf("PDF function nesting too deep".into()));
 		}
@@ -145,7 +166,7 @@ impl PdfFunction {
 				Self::parse_type0(dict, domain, range, &bytes, xref)
 			},
 			2 => Self::parse_type2(dict, domain, range, xref),
-			3 => Self::parse_type3(dict, domain, range, xref, depth),
+			3 => Self::parse_type3(dict, domain, range, xref, depth, remaining),
 			4 => {
 				let stream = stream.ok_or_else(|| {
 					PdfError::InvalidPdf("Type 4 PostScript function must be a stream".into())
@@ -269,15 +290,23 @@ impl PdfFunction {
 		range: Option<Vec<(f32, f32)>>,
 		xref: &XRef,
 		depth: usize,
+		remaining: &mut usize,
 	) -> Result<Self> {
-		let fn_objs = dict
+		let array = dict
 			.get("Functions")
-			.and_then(|o| xref.resolve_array(o).ok().flatten())
+			.map(|obj| xref.resolve(obj))
+			.transpose()?;
+		let fn_objs = array
+			.as_deref()
+			.and_then(Object::as_array)
 			.filter(|a| !a.is_empty())
 			.ok_or_else(|| PdfError::InvalidPdf("Type 3 function missing /Functions".into()))?;
+		if fn_objs.len() > *remaining {
+			return Err(PdfError::InvalidPdf("too many PDF functions".into()));
+		}
 		let mut functions = Vec::with_capacity(fn_objs.len());
-		for obj in &fn_objs {
-			functions.push(Self::parse_inner(obj, xref, depth + 1)?);
+		for obj in fn_objs {
+			functions.push(Self::parse_inner(obj, xref, depth + 1, remaining)?);
 		}
 		let k = functions.len();
 		let mut bounds = resolve_f32_array(dict, "Bounds", xref)?.unwrap_or_default();
@@ -672,7 +701,7 @@ fn parse_ps_block(
 	blocks: &mut Vec<Vec<PsInstr>>,
 	depth: usize,
 ) -> Result<usize> {
-	if depth > 64 {
+	if depth > MAX_PS_DEPTH {
 		return Err(PdfError::InvalidPdf("Type 4 PostScript block nesting too deep".into()));
 	}
 	let block_id = blocks.len();
@@ -798,7 +827,7 @@ fn eval_ps(blocks: &[Vec<PsInstr>], inputs: &[f32], out_dims: usize) -> Vec<f32>
 	}
 	let mut steps = 0usize;
 	if !blocks.is_empty() {
-		exec_ps_block(blocks, 0, &mut stack, &mut steps);
+		exec_ps_block(blocks, 0, &mut stack, &mut steps, 0);
 	}
 	let mut out = vec![0.0f32; out_dims];
 	let avail = stack.len();
@@ -816,7 +845,12 @@ fn exec_ps_block(
 	block_id: usize,
 	stack: &mut Vec<PsVal>,
 	steps: &mut usize,
+	depth: usize,
 ) {
+	if depth > MAX_PS_DEPTH {
+		*steps = MAX_PS_STEPS;
+		return;
+	}
 	let Some(instrs) = blocks.get(block_id) else {
 		return;
 	};
@@ -831,7 +865,7 @@ fn exec_ps_block(
 			PsInstr::PushReal(v) => push_checked(stack, PsVal::Real(v)),
 			PsInstr::PushBool(v) => push_checked(stack, PsVal::Bool(v)),
 			PsInstr::PushBlock(id) => push_checked(stack, PsVal::Block(id)),
-			PsInstr::Op(op) => exec_ps_op(blocks, op, stack, steps),
+			PsInstr::Op(op) => exec_ps_op(blocks, op, stack, steps, depth),
 		}
 	}
 }
@@ -842,7 +876,13 @@ fn push_checked(stack: &mut Vec<PsVal>, val: PsVal) {
 	}
 }
 
-fn exec_ps_op(blocks: &[Vec<PsInstr>], op: PsOp, stack: &mut Vec<PsVal>, steps: &mut usize) {
+fn exec_ps_op(
+	blocks: &[Vec<PsInstr>],
+	op: PsOp,
+	stack: &mut Vec<PsVal>,
+	steps: &mut usize,
+	depth: usize,
+) {
 	match op {
 		PsOp::Abs => {
 			let Some(a) = stack.pop() else { return };
@@ -1121,7 +1161,7 @@ fn exec_ps_op(blocks: &[Vec<PsInstr>], op: PsOp, stack: &mut Vec<PsVal>, steps: 
 				_ => cond.as_f64() != 0.0,
 			};
 			if take && let PsVal::Block(id) = proc_val {
-				exec_ps_block(blocks, id, stack, steps);
+				exec_ps_block(blocks, id, stack, steps, depth + 1);
 			}
 		},
 		PsOp::IfElse => {
@@ -1135,7 +1175,7 @@ fn exec_ps_op(blocks: &[Vec<PsInstr>], op: PsOp, stack: &mut Vec<PsVal>, steps: 
 			};
 			let target = if take { then_val } else { else_val };
 			if let PsVal::Block(id) = target {
-				exec_ps_block(blocks, id, stack, steps);
+				exec_ps_block(blocks, id, stack, steps, depth + 1);
 			}
 		},
 		PsOp::Pop => {
@@ -1319,6 +1359,30 @@ mod tests {
 	}
 
 	#[test]
+	fn stitching_functions_share_one_node_limit_across_siblings() {
+		let data = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+		let xref = XRef::parse(std::sync::Arc::from(data.as_slice()), "").unwrap();
+		let pair = |child: Object| {
+			let mut dict = Dict::new();
+			dict.insert("FunctionType", Object::Int(3));
+			dict.insert("Domain", Object::Array(vec![Object::Int(0), Object::Int(1)]));
+			dict.insert("Functions", Object::Array(vec![child.clone(), child]));
+			Object::Dict(dict)
+		};
+		let tree = pair(pair(Object::Name("Identity".into())));
+		assert!(matches!(
+			PdfFunction::parse_inner(&tree, &xref, 0, &mut 6),
+			Err(PdfError::InvalidPdf(_))
+		));
+		assert_eq!(
+			PdfFunction::parse_inner(&tree, &xref, 0, &mut 7)
+				.unwrap()
+				.output_count(),
+			1
+		);
+	}
+
+	#[test]
 	fn type3_stitching_piecewise() {
 		let left = PdfFunction {
 			domain:   vec![(0.0, 1.0)],
@@ -1345,6 +1409,19 @@ mod tests {
 		assert!(approx(stitched.eval(&[0.125])[0], 0.25, 1e-6));
 		assert!(approx(stitched.eval(&[0.25])[0], 0.5, 1e-6));
 		assert!(approx(stitched.eval(&[0.625])[0], 0.75, 1e-6));
+	}
+
+	#[test]
+	fn type4_calls_obey_the_depth_limit_at_runtime() {
+		for source in [b"{true {7} if 9}".as_slice(), b"{false {1} {7} ifelse 9}"] {
+			let blocks = parse_ps_program(source).unwrap();
+			let mut stack = Vec::new();
+			exec_ps_block(&blocks, 0, &mut stack, &mut 0, MAX_PS_DEPTH - 1);
+			assert!(matches!(stack.as_slice(), [PsVal::Int(7), PsVal::Int(9)]));
+			stack.clear();
+			exec_ps_block(&blocks, 0, &mut stack, &mut 0, MAX_PS_DEPTH);
+			assert!(stack.is_empty());
+		}
 	}
 
 	#[test]

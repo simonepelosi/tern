@@ -36,7 +36,7 @@ per-user service after a reboot. For unattended startup, opt in below.
 | **Switch host…** ⌃⌘H (Ctrl+Shift+J) | Show another host's sessions, or connect to a saved host |
 | **Switch host window…** | Show another of the current host's windows here: the sessions its window there runs, or those a window left running |
 | **New session on host…** | Start a session there |
-| **Disconnect from host…** | Close the connection; the host's programs keep running |
+| **Disconnect from host…** | Close the connection; the host stays saved and its programs keep running |
 | **Forget saved host…** | Remove a host from the list |
 | **Update remote host…** | Update a host running an older Tern (also **Update** on its row in Settings › Hosts, or `tern remote update HOST`): it installs the newest build there, no sign-in needed, and your sessions there carry on |
 
@@ -68,8 +68,13 @@ Settings › Hosts lists the hosts you use, the ones in your SSH config, and
 the host keys Tern has pinned. **Connection notices** says when a host
 can't be reached or drops. **Remote panes reach localhost on** picks whose
 `localhost` a remote pane's browser blocks open: the remote host's (the
-default) or this machine's. Settings › Sessions › At launch › Reconnect to
-remote hosts attaches the hosts the last window used when Tern starts.
+default) or this machine's.
+
+While Settings › Sessions › At launch › **Reconnect to remote hosts** is on
+(the default), Tern reconnects to your saved hosts when it starts, including
+hosts you disconnected from: to stop one from coming back, forget it. With
+the setting off, saved hosts wait in Settings › Hosts until you connect to
+them.
 
 ### Opening a remote dev server in your own browser
 

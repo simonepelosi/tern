@@ -956,8 +956,7 @@ fn helm_status(lines: &[OutputLine], _status: Option<i32>, _ctx: &Ctx) -> Option
 		.iter()
 		.filter_map(|t| field(t))
 		.map(|(k, v)| {
-			let mut key = k.to_ascii_lowercase();
-			key[..1].make_ascii_uppercase();
+			let key = build::sentence_case(k);
 			let value = if k == "STATUS" {
 				status_spans(v)
 			} else {
@@ -2486,6 +2485,14 @@ mod tests {
 		assert_eq!(state["v"][0]["s"], "success strong");
 		let md = find(&status, "md")[0]["p"]["text"].as_str().unwrap();
 		assert!(md.starts_with("1. Get the application URL"));
+	}
+
+	#[test]
+	fn helm_status_keeps_fields_starting_with_non_ascii_text() {
+		let status = run("helm status web", "ÉTAT: déployé\n", 0);
+		let item = &find(&status, "kv")[0]["p"]["items"][0];
+		assert_eq!(item["k"][0]["t"], "État");
+		assert_eq!(item["v"][0]["t"], "déployé");
 	}
 
 	#[test]

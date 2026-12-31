@@ -816,7 +816,8 @@ pub enum Command {
 	#[key(label = "core.commands.reload_plugins", icon = Icon::Puzzle)]
 	ReloadPlugins,
 	/// Write a snapshot of Tern's live state into the log folder, then open
-	/// the folder in Files and the snapshot in a block.
+	/// the folder in Files and the snapshot in a block; on a device that runs
+	/// no shells, share the log ([`super::share_logs`]).
 	#[key(label = "core.commands.open_logs", icon = Icon::Bug)]
 	OpenLogs,
 	/// Open Tern's state folder (session daemon state, hot-exit journals,
@@ -1625,6 +1626,10 @@ impl Command {
 			},
 			Self::RecordPane if super::record::focused_recording(app) => {
 				stencil_i18n::tr!("core.commands.stop_recording")
+			},
+			#[cfg(native)]
+			Self::OpenLogs if super::phone::hostless(app) => {
+				stencil_i18n::tr!("core.commands.share_logs")
 			},
 			#[cfg(desktop)]
 			Self::ReportPerformance if super::report::profiling(app) => {
@@ -3437,7 +3442,8 @@ const STATE_SNAPSHOT: &str = "tern-state.json";
 /// `state`) with the folders Tern keeps its files in to `tern-state.json`
 /// in the log folder, then opens the folder in Files and the snapshot in a
 /// preview block. The snapshot holds the running command line and the
-/// selection: it is written only when asked for.
+/// selection: it is written only when asked for. A device that runs no
+/// shells shares the log instead ([`super::share_logs`]).
 #[cfg(native)]
 fn open_logs(app: &mut Tern) {
 	use stencil_os::user::Env;
@@ -3453,6 +3459,10 @@ fn open_logs(app: &mut Tern) {
 		);
 		return;
 	};
+	if super::phone::hostless(app) {
+		super::share_logs::start(app, dir);
+		return;
+	}
 	stencil_trace::flush_soon();
 	let shown = |dir: Option<std::path::PathBuf>| dir.map(|d| d.display().to_string());
 	let snapshot = serde_json::json!({

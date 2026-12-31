@@ -150,10 +150,6 @@ pub enum FontAction {
 /// or not, and operators a coding font may join into ligatures.
 const CODE_SPECIMEN: &str = "0O 1lI {} -> <= != =>";
 
-/// The most families [`FontPicker::suggest`] lists: a list showing each in
-/// its own face loads every one.
-pub const SUGGESTIONS: usize = 40;
-
 /// A picker's state, on its input.
 struct PickerState {
 	/// What it is.
@@ -267,16 +263,16 @@ impl FontPicker {
 	}
 
 	/// The families `fonts` has for the family at byte `caret` of `text`
-	/// (all of them, in order, when it names none or one of them), at most
-	/// [`SUGGESTIONS`], each with the text a pick of it leaves: a stacked
-	/// editor's suggestions, where no dropdown fits.
+	/// (all of them, in order, when it names none or one of them), each with
+	/// the text a pick of it leaves: a stacked editor's suggestions, where no
+	/// dropdown fits. Laying a family's name out in its own face loads that
+	/// font, so a list of them lays out only the rows near view.
 	pub fn suggest(self, fonts: &FontSystem, text: &str, caret: usize) -> Vec<(FamilyInfo, String)> {
 		let families = ordered(fonts.families(), self.kind);
 		let (range, name) = entry(text, caret, self.list);
 		let rows = rows(&families, self.kind, name);
 		rank(name, &rows)
 			.into_iter()
-			.take(SUGGESTIONS)
 			.map(|(i, _)| {
 				let family = families[i].clone();
 				let mut picked = text.to_owned();

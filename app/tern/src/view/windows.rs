@@ -612,9 +612,8 @@ pub(super) fn carry(app: &mut Tern) {
 
 /// Brings window `app` in step with the settings another window of the
 /// process saved, and wakes the others after a save of its own so each
-/// does. Every window keeps its own copy of the settings and saves it
-/// whole: one that missed another's change would undo it with its next
-/// save (the widget bar a window set up gone after a restart).
+/// does. Each window saves only its edits, but the other windows still
+/// need the new values for rendering and for the next edit.
 fn follow_saves(app: &mut Tern) {
 	let saves = crate::settings::saves();
 	if app.windows.saves == saves {

@@ -2745,9 +2745,14 @@ zh-Hant = "不是 UTF-8 編碼"
 
 [data_docx.table_too_large]
 en = "The Word document contains a table with too many rows or columns"
+vi = "Tài liệu Word chứa một bảng có quá nhiều hàng hoặc cột"
 
 [data_docx.output_too_large]
 en = "The Word document is too large to display as Markdown"
+vi = "Tài liệu Word quá lớn để hiển thị dưới dạng Markdown"
+
+[data_docx.truncated]
+en = "… (document truncated: size limit reached)"
 
 [data_docx.part_too_large]
 en = "the part is too large"

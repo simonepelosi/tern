@@ -1384,9 +1384,6 @@ fn move_session_key(app: &mut Tern, step: isize, focused: NodeId) {
 fn patch_head(ui: &mut Document, root: NodeId, head: &Head) {
 	let host = head.host;
 	let (class, state) = match &head.state {
-		HostState::Connected if head.local => {
-			("tn-vt-host", hosts::this_machine_label().into_owned())
-		},
 		HostState::Connected => ("tn-vt-host", String::new()),
 		HostState::Connecting | HostState::Resuming | HostState::Reconnecting { .. } => {
 			("tn-vt-host busy", head.state.describe())
@@ -1417,7 +1414,13 @@ fn patch_head(ui: &mut Document, root: NodeId, head: &Head) {
 				<span ref={&mut dot} aria-hidden="true"/>
 				<span class="nm">{&head.name}</span>
 			</button>
-			<span class="tn-vt-host-st">{state}</span>
+			if head.local && matches!(head.state, HostState::Connected) {
+				<span class="tn-vt-local">
+					<span class="tn-vt-host-st">{hosts::this_machine_label()}</span>
+				</span>
+			} else if !state.is_empty() {
+				<span class="tn-vt-host-st">{state}</span>
+			}
 			if matches!(head.state, HostState::Failed(_)) {
 				<button class="tn-vt-host-retry" title={stencil_i18n::tr!("core.vtabs.reconnect_to_value1", value1 = head.name.as_str())} aria-label={stencil_i18n::tr!("core.vtabs.retry")}
 					on:click={move |doc, _| {
@@ -1559,6 +1562,46 @@ pub(in crate::view) mod tests {
 		let remote = app.session.host(host).expect("the host").name.clone();
 		assert_eq!(shown_heads(&app), [format!("Host {remote}")], "only the remote host's head");
 		assert_eq!(retries(&app), 1, "its head offers Retry");
+	}
+
+	#[test]
+	fn the_local_label_fits_in_full_or_disappears_without_shortening_the_name() {
+		let settings = Settings { tabs: TabOrientation::Vertical, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(1024.0, 600.0, 1.0);
+		app.render();
+		let head = Head {
+			host:  hosts::LOCAL,
+			name:  String::from("Workstation-MacBook-Pro"),
+			state: HostState::Connected,
+			local: true,
+		};
+		let ui = &mut app.ui;
+		render(ui, app.vtabs.list, &[head], &[], None);
+		let name = ui.query_all(".tn-vt-host-name .nm").expect("parses")[0];
+		let label = ui.query_all(".tn-vt-host-st").expect("parses")[0];
+		let slot = ui.parent(label).expect("local label slot");
+		let sidebar = app.regions.sidebar;
+		ui.style(sidebar).set(Property::Width, 400.0);
+		ui.update(1000.0);
+
+		// Measure the platform's label and font instead of assuming a particular
+		// pixel width.
+		let name_width = ui.rect(name).raw().w;
+		let label_width = ui.rect(label).raw().w;
+		let fit = (ui.rect(sidebar).raw().w - ui.rect(slot).raw().w + label_width).ceil();
+		for (width, visible) in [(fit - 1.0, false), (fit, true)] {
+			ui.style(sidebar).set(Property::Width, width);
+			ui.update(ui.now + 16.0);
+			assert_eq!(ui.rect(name).raw().w, name_width);
+			let r = ui.rect(label).raw();
+			assert_eq!(r.w, label_width);
+			// Hit testing respects the clip, unlike the label's layout box.
+			for x in [r.x + 0.5, r.x + r.w - 0.5] {
+				let hit = ui.hit_test(x, r.y + r.h / 2.0);
+				assert_eq!(hit == Some(label), visible, "label edge at {x} in {width}px sidebar");
+			}
+		}
 	}
 
 	#[test]

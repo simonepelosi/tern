@@ -36,7 +36,9 @@
 //! ends it `Canceled`. Discrete swipes (three-finger `swipeWithEvent:`) are
 //! a lone `Ended` with progress 1, except the one AppKit may send after a
 //! claimed three-finger swipe, which is swallowed, and any while two fingers
-//! scroll. With [`HostPrefs::finger_swipes`](crate::HostPrefs::finger_swipes)
+//! scroll; a handler acting on one may claim it by preventing it
+//! ([`InputState::swipe_claimed`](super::InputState::swipe_claimed)). With
+//! [`HostPrefs::finger_swipes`](crate::HostPrefs::finger_swipes)
 //! off neither kind is offered. The distances are the document's
 //! [`SwipeTuning`] (its host config's).
 //! Scroll-made swipes are [`SwipeKind::Scroll`], the others
@@ -443,7 +445,9 @@ pub(super) fn discrete(
 	}
 	let target = hit.unwrap_or_else(|| doc.root());
 	let mut end = event(SwipeKind::Fingers, target, pos, direction, ScrollPhase::Ended, 1.0);
-	dispatch(doc, &mut end)
+	let ran = dispatch(doc, &mut end);
+	doc.input.swipe_claimed = end.is_prevented();
+	ran
 }
 
 /// The way three fingers that traveled `[x, y]` (finger convention) swipe:
@@ -531,6 +535,7 @@ pub(super) fn fingers(
 			doc.input.fingers = Fingers::Ended;
 			let progress = (travel / s.distance).clamp(0.0, 1.0);
 			let end = if phase == ScrollPhase::Ended && commits(s, progress, last) {
+				doc.input.swipe_claimed = true;
 				ScrollPhase::Ended
 			} else {
 				ScrollPhase::Canceled

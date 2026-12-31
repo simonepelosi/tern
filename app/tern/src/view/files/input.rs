@@ -33,31 +33,35 @@ pub fn attach(app: &mut Tern) {
 	});
 	doc.on(body, EventKind::PointerDown, move |doc, ev| {
 		let row = items.and_then(|it| doc.item_index(it, ev.target));
-		let button = ev.button;
 		let mods = ev.mods;
 		let touch = ev.pointer.kind == PointerType::Touch;
 		let (x, y) = (ev.x, ev.y);
+		let button = if cfg!(target_os = "macos") && mods.secondary {
+			PointerButton::Secondary
+		} else {
+			ev.button
+		};
+		if button == PointerButton::Secondary {
+			ev.stop();
+			ev.prevent();
+		}
+		let Some(i) = row else {
+			if matches!(button, PointerButton::Primary | PointerButton::Secondary) {
+				crate::view::defer(doc, move |app| press_area(app, button, x, y));
+			}
+			return;
+		};
 		let on_chevron = doc.closest(ev.target, ".tw").is_some();
 		let segment = doc.closest(ev.target, ".seg").and_then(|n| {
 			doc.attr(n, "data-seg")
 				.and_then(|v| v.text())
 				.and_then(|t| t.parse::<u16>().ok())
 		});
-		if row.is_none() {
-			if button == PointerButton::Secondary {
-				ev.stop();
-			}
-		} else if button == PointerButton::Secondary || (cfg!(target_os = "macos") && mods.secondary)
-		{
-			ev.stop();
-			ev.prevent();
-		} else if button == PointerButton::Auxiliary
-			|| (button == PointerButton::Primary && on_chevron)
-		{
+		if button == PointerButton::Auxiliary || (button == PointerButton::Primary && on_chevron) {
 			ev.prevent();
 		}
 		crate::view::defer(doc, move |app| {
-			press(app, row, button, mods, touch, x, y, on_chevron, segment);
+			press(app, i, button, mods, touch, x, y, on_chevron, segment);
 		});
 	});
 	doc.on(body, EventKind::DblClick, move |doc, ev| {
@@ -239,6 +243,20 @@ pub(super) fn after_move(app: &mut Tern, i: usize) {
 	super::scroll_to_focus(app, i, false, focus);
 }
 
+/// Blank space targets the root. Focus the body directly: `focus_rows`
+/// would select a row again, redirecting New File and New Folder.
+fn press_area(app: &mut Tern, button: PointerButton, x: f32, y: f32) {
+	if let Some(root) = app.session.files.root_mut() {
+		root.shown_mut().2.clear();
+	}
+	app.tree.segment = None;
+	app.ui.focus(super::body(app));
+	super::sync_rows(app);
+	if button == PointerButton::Secondary {
+		super::menu::area(app, x, y);
+	}
+}
+
 /// A press on a row: select (⌘ toggles, ⇧ extends), folders toggle, the
 /// chevron toggles without selecting; secondary opens the menu; middle
 /// opens in the background. A finger's press arms no drag: a swipe over
@@ -246,7 +264,7 @@ pub(super) fn after_move(app: &mut Tern, i: usize) {
 #[expect(clippy::too_many_arguments, reason = "deferred pointerdown event snapshot")]
 fn press(
 	app: &mut Tern,
-	row: Option<usize>,
+	i: usize,
 	button: PointerButton,
 	mods: Modifiers,
 	touch: bool,
@@ -255,18 +273,7 @@ fn press(
 	on_chevron: bool,
 	segment: Option<u16>,
 ) {
-	let Some(i) = row else {
-		// Empty area: focus the tree; a secondary press opens its menu.
-		if button == PointerButton::Secondary {
-			super::menu::area(app, x, y);
-		} else {
-			focus_rows(app);
-		}
-		return;
-	};
-	let secondary =
-		button == PointerButton::Secondary || (cfg!(target_os = "macos") && mods.secondary);
-	if secondary {
+	if button == PointerButton::Secondary {
 		let selected = app.session.files.root().is_some_and(|r| {
 			let (_, flat, sel) = r.shown();
 			flat.get(i).is_some_and(|row| sel.contains(&row.tail))
@@ -285,7 +292,7 @@ fn press(
 		return;
 	}
 	if !touch {
-		super::drag::arm(app, i, button, mods, x, y);
+		super::drag::arm(app, i, segment, button, mods, x, y);
 	}
 	if on_chevron {
 		toggle_row(app, i, mods.alt);
@@ -867,7 +874,7 @@ fn cmd_char(app: &mut Tern, c: char, shift: bool, alt: bool, ctrl: bool) -> bool
 			true
 		},
 		'v' => {
-			super::ops::paste(app);
+			super::ops::paste(app, super::ops::Destination::Cursor);
 			true
 		},
 		'z' => {
@@ -875,7 +882,7 @@ fn cmd_char(app: &mut Tern, c: char, shift: bool, alt: bool, ctrl: bool) -> bool
 			true
 		},
 		'n' if !alt => {
-			super::ops::new_entry(app, shift);
+			super::ops::new_entry(app, shift, super::ops::Destination::Cursor);
 			true
 		},
 		't' if !shift => {

@@ -2563,6 +2563,10 @@ vi = "Đã ghi tệp"
 zh-Hans = "写入了文件"
 zh-Hant = "寫入了檔案"
 
+[fold.spotlight]
+en = " · Spotlight {value}"
+vi = " · Spotlight {value}"
+
 [hold.actions]
 en = "Actions"
 ar = "الإجراءات"
@@ -9626,6 +9630,9 @@ ur = "سمیٹیں"
 vi = "Thu gọn"
 zh-Hans = "折叠"
 zh-Hant = "收合"
+[view_composer.attachments]
+en = "{count, plural, one {{count} attachment} other {{count} attachments}}"
+vi = "{count, plural, other {{count} tệp đính kèm}}"
 
 [view_lifecycle.aw_snap]
 en = "Aw, Snap!"

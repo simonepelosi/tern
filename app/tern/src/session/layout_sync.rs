@@ -110,9 +110,10 @@ impl LayoutSync {
 /// window's tab of its own; a block the window closed (its program ended)
 /// stays closed, and one theirs closed does not come back. A session or
 /// tab only the window changed is the window's; one both changed is
-/// theirs, with the window's blocks opened and closed in it. Each block
-/// ends up in one tab at most. What the window shows (its session, tab and
-/// size) stays its own as it adopts the result.
+/// theirs, with the window's blocks opened and closed in it. The Files
+/// width merges separately: theirs wins only if they resized it. Each
+/// block ends up in one tab at most. What the window shows (its session,
+/// tab and size) stays its own as it adopts the result.
 pub(super) fn rebase(base: &Structure, mine: &Structure, mut theirs: Structure) -> Structure {
 	let ids = |s: &Structure| -> HashSet<u64> { s.panes.iter().map(|p| p.id).collect() };
 	let (before, now, there) = (ids(base), ids(mine), ids(&theirs));
@@ -139,24 +140,32 @@ pub(super) fn rebase(base: &Structure, mine: &Structure, mut theirs: Structure) 
 	}
 	for tab in &mine.tabs {
 		let was = base.tabs.iter().find(|t| t.id == tab.id);
-		match (theirs.tabs.iter().position(|t| t.id == tab.id), was) {
-			// Only the window changed it.
-			(Some(at), Some(was)) if same(was, &theirs.tabs[at]) => theirs.tabs[at] = tab.clone(),
-			// Both did: theirs, with the blocks the window opened in it.
-			(Some(at), _) => {
-				for id in blocks(tab) {
-					if opened.contains(&id) {
-						place(&mut theirs.tabs[at], tab, id);
-					}
-				}
-			},
-			// The window opened it.
-			(None, None) => theirs.tabs.push(tab.clone()),
-			// Theirs closed it: what the window opened in it stays there.
-			(None, Some(_)) if blocks(tab).iter().any(|id| opened.contains(id)) => {
+		let Some(incoming) = theirs.tabs.iter_mut().find(|t| t.id == tab.id) else {
+			// The window opened it, or opened blocks in a tab theirs closed.
+			if was.is_none() || blocks(tab).iter().any(|id| opened.contains(id)) {
 				theirs.tabs.push(tab.clone());
-			},
-			(None, Some(_)) => {},
+			}
+			continue;
+		};
+		if let Some(was) = was {
+			let files_width = if incoming.files_width == was.files_width {
+				tab.files_width
+			} else {
+				incoming.files_width
+			};
+			// A resize alone is no change to the rest of the tab.
+			incoming.files_width = was.files_width;
+			if same(was, incoming) {
+				*incoming = SavedTab { files_width, ..tab.clone() };
+				continue;
+			}
+			incoming.files_width = files_width;
+		}
+		// Keep their layout, with the blocks the window opened in it.
+		for id in blocks(tab) {
+			if opened.contains(&id) {
+				place(incoming, tab, id);
+			}
 		}
 	}
 	// Each block in one tab at most (the first), and only blocks still
@@ -431,6 +440,31 @@ mod tests {
 		let s = rebase(&base, &mine, theirs);
 		assert_eq!(tabs(&s), [(10, vec![2, 3]), (11, vec![5])]);
 		assert_eq!(panes(&s), [2, 3, 5]);
+	}
+
+	#[test]
+	fn a_files_resize_and_an_incoming_split_in_the_same_tab_both_stay() {
+		let base = structure(vec![(10, leaf(2))]);
+		let mut mine = base.clone();
+		mine.tabs[0].files_width = Some(320);
+		let theirs = structure(vec![(10, split(20, leaf(2), leaf(3)))]);
+		let s = rebase(&base, &mine, theirs);
+		assert_eq!(tabs(&s), [(10, vec![2, 3])]);
+		assert_eq!(s.tabs[0].files_width, Some(320));
+	}
+
+	#[test]
+	fn an_incoming_files_resize_wins_the_width_but_not_the_tab_name() {
+		let mut base = structure(vec![(10, leaf(2))]);
+		base.tabs[0].files_width = Some(320);
+		let mut mine = base.clone();
+		mine.tabs[0].name = Some("work".into());
+		mine.tabs[0].files_width = Some(400);
+		let mut theirs = base.clone();
+		theirs.tabs[0].files_width = Some(440);
+		let s = rebase(&base, &mine, theirs);
+		assert_eq!(s.tabs[0].files_width, Some(440));
+		assert_eq!(s.tabs[0].name.as_deref(), Some("work"));
 	}
 
 	#[test]

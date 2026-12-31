@@ -26,8 +26,8 @@ fn login_env() -> Option<Vec<(String, String)>> {
 ///
 /// The login environment, the interpreter `python` or the automatic one
 /// for `dir` (`python::default_for`), probed, running in `dir` (home when
-/// it is gone), its package installed under [`runtime_dir`]. Returns the
-/// process and the interpreter it runs.
+/// it is gone or may not be entered), its package installed under
+/// [`runtime_dir`]. Returns the process and the interpreter it runs.
 ///
 /// # Errors
 ///
@@ -40,7 +40,7 @@ pub fn start(
 	wake: stencil_thread::Wake,
 ) -> Result<(Process, PathBuf), String> {
 	let env = login_env();
-	let cwd = if dir.is_dir() {
+	let cwd = if stencil_os::path::enterable_dir(dir) {
 		dir.to_path_buf()
 	} else {
 		crate::session::home_dir()

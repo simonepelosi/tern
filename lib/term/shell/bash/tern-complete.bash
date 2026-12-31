@@ -18,7 +18,8 @@
 # (`"more":true` when there are others) and `"find":true`: for one cut short,
 # `cmp;find;<id>;{"f":…}` asks for those of all the candidates that the filter
 # `f` finds, answered with `ESC _ cmp;found;<json> ESC \` while the wait goes
-# on.
+# on. When the widget stops reading, `cmp;end;<id>` closes any remaining
+# lists and tells the host to drop late replies.
 #
 # Tab becomes a macro of two key sequences: the first runs the widget, the
 # second is bound by the widget to readline's completion when readline should
@@ -241,26 +242,28 @@ __tern_cmp_candidates() {
 # wait for input, empty for as long as it takes. Other input is kept in
 # `__tern_cmp_typed`; with `$2` set it also ends the wait (status 2). Status 1
 # is a timeout.
+# Read from readline's input throughout. Reopening /dev/tty for each byte
+# on Git Bash can leave the rest of a reply for readline to insert as keys.
 __tern_cmp_recv() {
 	local c body
 	local -a wait=()
 	[[ -n $1 ]] && wait=(-t "$1")
 	while :; do
-		IFS= builtin read -rsn1 -d '' "${wait[@]}" c </dev/tty || return 1
+		IFS= builtin read -rsn1 -d '' "${wait[@]}" c || return 1
 		if [[ $c != $'\e' ]]; then
 			__tern_cmp_typed+=$c
 			[[ -n $2 ]] && return 2
 			continue
 		fi
-		if ! IFS= builtin read -rsn1 -d '' -t 1 c </dev/tty || [[ $c != _ ]]; then
+		if ! IFS= builtin read -rsn1 -d '' -t 1 c || [[ $c != _ ]]; then
 			__tern_cmp_typed+=$'\e'$c
 			[[ -n $2 ]] && return 2
 			continue
 		fi
 		body=''
-		while IFS= builtin read -rsn1 -d '' -t 1 c </dev/tty; do
+		while IFS= builtin read -rsn1 -d '' -t 1 c; do
 			if [[ $c == $'\e' ]]; then
-				IFS= builtin read -rsn1 -d '' -t 1 c </dev/tty
+				IFS= builtin read -rsn1 -d '' -t 1 c
 				break
 			fi
 			body+=$c
@@ -377,15 +380,22 @@ __tern_complete() {
 	builtin printf '\e_cmp;q;%s\e\\' "$request" >/dev/tty 2>/dev/null || return 0
 
 	__tern_cmp_typed=''
-	local status=2
+	local answered=0
 	if __tern_cmp_recv 0.3 && [[ $REPLY == ok\;* ]]; then
 		builtin bind "$noop"
-		while __tern_cmp_recv '' stop; status=$?; (( status == 0 )) && [[ $REPLY == find\;* ]]; do
+		while __tern_cmp_recv '' stop; do
+			# Older hosts can relay an ack from more than one viewer.
+			[[ $REPLY == ok\;* ]] && continue
+			if [[ $REPLY != find\;* ]]; then
+				answered=1
+				break
+			fi
 			__tern_cmp_found "${REPLY#*;*;}"
 		done
 	fi
+	builtin printf '\e_cmp;end;%s\e\\' "$__tern_cmp_id" >/dev/tty 2>/dev/null
 	(( ${#shown} )) && builtin printf '\e[%dD\e[K' "${#shown}" >/dev/tty
-	if (( status == 0 )); then
+	if (( answered )); then
 		local json=${REPLY#*;*;}
 		case $REPLY in
 			pick\;*)

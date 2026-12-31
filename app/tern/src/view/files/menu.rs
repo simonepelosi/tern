@@ -261,7 +261,7 @@ pub fn rows(app: &mut Tern, x: f32, y: f32) {
 				));
 			}
 			head.extend([
-				new_row(),
+				new_row(ops::Destination::Cursor),
 				menus::icon_row(
 					stencil_i18n::tr!("files_carly.file_context_menu.terminal_here"),
 					Icon::Terminal,
@@ -359,7 +359,7 @@ pub fn rows(app: &mut Tern, x: f32, y: f32) {
 			&stencil_i18n::tr!("files_carly.files_menu.paste"),
 			Command::Paste.icon(),
 			"cmd+v",
-			ops::paste,
+			|app| ops::paste(app, ops::Destination::Cursor),
 		));
 	}
 	let trash = vec![
@@ -376,40 +376,40 @@ pub fn rows(app: &mut Tern, x: f32, y: f32) {
 }
 
 /// New: a file and a folder, one row.
-fn new_row() -> MenuItem {
+fn new_row(dest: ops::Destination) -> MenuItem {
 	menus::icon_row(stencil_i18n::tr!("files_carly.file_context_menu.new"), Icon::Plus, vec![
 		button(
 			&stencil_i18n::tr!("files_carly.files_menu.new_file"),
 			Icon::FilePlus,
 			"cmd+n",
-			|app| ops::new_entry(app, false),
+			move |app| ops::new_entry(app, false, dest),
 		),
 		button(
 			&stencil_i18n::tr!("files_carly.files_menu.new_folder"),
 			Icon::FolderPlus,
 			"shift+cmd+n",
-			|app| ops::new_entry(app, true),
+			move |app| ops::new_entry(app, true, dest),
 		),
 	])
 }
 
 /// The empty area's menu.
 pub fn area(app: &mut Tern, x: f32, y: f32) {
-	let items = general(app);
+	let items = general(app, ops::Destination::Root);
 	menus::open_at(app, x, y, items);
 }
 
 /// The header ⋯ button's menu (the empty area's) under the button
 /// `button`, which toggles it.
 pub fn more(app: &mut Tern, button: NodeId) {
-	let items = general(app);
+	let items = general(app, ops::Destination::Cursor);
 	menus::toggle_below(app, button, items);
 }
 
 /// New (file, folder) · Paste · Collapse all · Pin/Follow · Open folder… ·
 /// Sort By › and the view toggles · Reveal root in Finder (Upload Files…
 /// on another host). Without a root only Open folder… and the view.
-fn general(app: &Tern) -> Vec<MenuItem> {
+fn general(app: &Tern, dest: ops::Destination) -> Vec<MenuItem> {
 	let s = &app.session.settings.file_tree;
 	let pinned = app
 		.session
@@ -424,13 +424,13 @@ fn general(app: &Tern) -> Vec<MenuItem> {
 	let mut make = Vec::new();
 	let mut tree = Vec::new();
 	if has_root {
-		make.push(new_row());
+		make.push(new_row(dest));
 		if can_paste(app) {
 			make.push(row(
 				&stencil_i18n::tr!("files_carly.files_menu.paste"),
 				Command::Paste.icon(),
 				"cmd+v",
-				ops::paste,
+				move |app| ops::paste(app, dest),
 			));
 		}
 		tree.extend([

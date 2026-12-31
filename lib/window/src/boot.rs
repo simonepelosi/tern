@@ -5,6 +5,8 @@
 //! present to that window: where it cannot, the device of the other graphics
 //! API (Vulkan or OpenGL) opens on the worker instead.
 
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
 	panic::{self, AssertUnwindSafe},
 	rc::Rc,
@@ -48,6 +50,9 @@ pub struct GpuOpening {
 	/// The app's GPU settings if the first API cannot present to the window.
 	#[cfg(target_os = "linux")]
 	options:    fn() -> GpuOptions,
+	/// No adapter runs the renderer, so the CPU renderer may be tried.
+	#[cfg(target_os = "linux")]
+	no_adapter: Arc<AtomicBool>,
 }
 
 type OpeningResult<T> = thread::Result<Result<T, String>>;
@@ -240,6 +245,10 @@ fn open_selected_gpu(
 	select: impl FnOnce(GpuOptions) -> GpuOptions + Send + 'static,
 ) -> std::io::Result<GpuOpening> {
 	let warming = Arc::new(Warming::default());
+	#[cfg(target_os = "linux")]
+	let no_adapter = Arc::new(AtomicBool::new(false));
+	#[cfg(target_os = "linux")]
+	let missing = Arc::clone(&no_adapter);
 	let (finished, gone) = (Arc::clone(&warming), Arc::clone(&warming));
 	let completion = Completion::spawn_then(
 		Proxy::wake,
@@ -250,7 +259,16 @@ fn open_selected_gpu(
 				.map_err(|err| err.to_string());
 			#[cfg(target_os = "linux")]
 			let _ = finished.display.set(());
-			let gpu = options.and_then(|options| open(options).map_err(|err| err.to_string()));
+			let gpu = options.and_then(|options| match open(options) {
+				Ok(gpu) => Ok(gpu),
+				Err(err) => {
+					#[cfg(target_os = "linux")]
+					if matches!(err, stencil_ui::gfx::Error::Adapter(_)) {
+						missing.store(true, Ordering::Release);
+					}
+					Err(err.to_string())
+				},
+			});
 			crate::perf::launch_mark("gpu");
 			drop(span);
 			// The renderer's pipelines compile here, beside the boot, instead
@@ -259,36 +277,39 @@ fn open_selected_gpu(
 			// swapchain overlaps the compiles, and the window waits for them
 			// ([`Warming`]) before its renderer takes them.
 			let Some(warmed) = gpu.as_ref().ok().cloned() else {
-				finished.finish(true);
+				finished.finish(Ok(()));
 				return (gpu, None);
 			};
 			#[cfg(target_os = "linux")]
 			warmed.defer_drawables();
 			#[cfg(not(target_os = "linux"))]
-			{
-				warm(&warmed);
-				finished.finish(true);
+			if !finished.warm(&warmed) {
+				return (gpu, None);
 			}
 			let then = move || {
 				#[cfg(target_os = "linux")]
 				{
-					// Finished as it returns or unwinds: either way the
-					// pipelines' lock is free.
-					let _finished = Finished(finished);
-					warm(&warmed);
+					// Finished even as it unwinds: either way the pipelines'
+					// lock is free.
+					let finished = Finished(finished);
+					if !finished.0.warm(&warmed) {
+						return;
+					}
 				}
 				warmed.warm_background();
 				warmed.device.keep_pipelines();
 			};
 			(gpu, Some(then))
 		},
-		move || gone.finish(false),
+		move || gone.finish(Err("the GPU worker ended while it built the pipelines".into())),
 	)?;
 	Ok(GpuOpening {
 		completion,
 		warming,
 		#[cfg(target_os = "linux")]
 		options: app,
+		#[cfg(target_os = "linux")]
+		no_adapter,
 	})
 }
 
@@ -296,7 +317,8 @@ fn open_selected_gpu(
 /// that opened it), which the window waits for (its event loop running)
 /// before its renderer takes them: a worker a driver ended in place (no
 /// unwinding) during the warm left them locked for good, and the window
-/// must not wait on that lock.
+/// must not wait on that lock. Nor does it open on a device whose driver
+/// refused the pipelines every window draws with.
 #[derive(Default)]
 struct Warming {
 	/// The worker chose a display (or exited before it could). Both the
@@ -309,19 +331,29 @@ struct Warming {
 /// A [`Warming`]'s answer, and the wake a window waiting for it left.
 #[derive(Default)]
 struct WarmingState {
-	/// Whether the warm finished, once known.
-	warm: Option<bool>,
+	/// How the warm ended, once known: the error is why no window can draw.
+	warm: Option<Result<(), String>>,
 	/// Called once it is known.
 	wake: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Warming {
-	/// The warm finished (`true`), or its worker is gone without finishing
-	/// it (`false`); the first answer stands. Wakes a waiting window outside
-	/// the lock.
-	fn finish(&self, warm: bool) {
+	/// Builds the renderer's pipelines on `gpu` ([`Gpu::warm`]) and finishes
+	/// with the outcome; whether windows can draw with them.
+	fn warm(&self, gpu: &Gpu) -> bool {
+		let warm = gpu.warm().map_err(|err| format!("{}: {err}", gpu.info));
+		crate::perf::launch_mark("gpu_warm");
+		let usable = warm.is_ok();
+		self.finish(warm);
+		usable
+	}
+
+	/// The warm finished, or no window can draw: the driver refused the
+	/// pipelines, or the worker is gone without finishing them. The first
+	/// answer stands. Wakes a waiting window outside the lock.
+	fn finish(&self, warm: Result<(), String>) {
 		#[cfg(target_os = "linux")]
-		if !warm {
+		if warm.is_err() {
 			// Even a raw worker exit (no unwinding) releases the host.
 			let _ = self.display.set(());
 		}
@@ -338,14 +370,14 @@ impl Warming {
 		}
 	}
 
-	/// Whether the warm finished, once known; else `None`, and `wake` runs
-	/// once it is (replacing an earlier wake).
-	fn answer_or_wake(&self, wake: impl FnOnce() + Send + 'static) -> Option<bool> {
+	/// How the warm ended, once known; else `None`, and `wake` runs once it
+	/// is (replacing an earlier wake).
+	fn answer_or_wake(&self, wake: impl FnOnce() + Send + 'static) -> Option<Result<(), String>> {
 		let mut state = self.state.lock();
 		if state.warm.is_none() {
 			state.wake = Some(Box::new(wake));
 		}
-		state.warm
+		state.warm.clone()
 	}
 
 	/// Drops a wake [`Self::answer_or_wake`] left.
@@ -355,21 +387,15 @@ impl Warming {
 	}
 }
 
-/// Finishes a [`Warming`] as it drops.
+/// Finishes a [`Warming`] as it drops, unless it has an answer.
 #[cfg(target_os = "linux")]
 struct Finished(Arc<Warming>);
 
 #[cfg(target_os = "linux")]
 impl Drop for Finished {
 	fn drop(&mut self) {
-		self.0.finish(true);
+		self.0.finish(Ok(()));
 	}
-}
-
-/// Builds the renderer's pipelines on `gpu` ([`Gpu::warm`]).
-fn warm(gpu: &Gpu) {
-	gpu.warm();
-	crate::perf::launch_mark("gpu_warm");
 }
 
 /// Keeps the shaders the device compiles in `app`'s cache folder (`app` is
@@ -493,13 +519,18 @@ struct Warm<F> {
 }
 
 /// Takes the published device result without waiting for the worker to
-/// exit, with whether its pipelines are warm.
-fn opened(opening: GpuOpening) -> (Result<Gpu, String>, Arc<Warming>) {
+/// exit, with whether its pipelines are warm and, on Linux, whether no
+/// adapter runs the renderer.
+fn opened(opening: GpuOpening) -> (Result<Gpu, String>, Arc<Warming>, bool) {
 	let receiving = tracing::debug_span!("gpu_receive").entered();
 	let gpu = opening.completion.take();
 	drop(receiving);
 	crate::perf::launch_mark("gpu_joined");
-	(gpu, opening.warming)
+	#[cfg(target_os = "linux")]
+	let no_adapter = opening.no_adapter.load(Ordering::Acquire);
+	#[cfg(not(target_os = "linux"))]
+	let no_adapter = false;
+	(gpu, opening.warming, no_adapter)
 }
 
 /// The main window before and after it opens: until then the booted app,
@@ -514,8 +545,8 @@ struct Launch<D: Doc, F> {
 	display:         Option<&'static str>,
 	/// What the window is built from once it opens.
 	pending:         Option<(F, GpuOpening, WindowOptions)>,
-	/// The window's first showing is held back while the device opens:
-	/// until the window opens on macOS, until its first frame on Windows.
+	/// The window's first showing is held back while the device opens,
+	/// until its first frame.
 	#[cfg(any(target_os = "macos", windows))]
 	show_when_ready: bool,
 	/// A device that opened but could not present; retained until its
@@ -550,7 +581,7 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D>> Launch<D, F> {
 		};
 		#[cfg(target_os = "linux")]
 		let gpu_options = gpu.options;
-		let (gpu, warming) = opened(gpu);
+		let (gpu, warming, no_adapter) = opened(gpu);
 		#[cfg(target_os = "linux")]
 		let ((gpu, warming), surface) = match (self.first_device.take(), gpu) {
 			(Some(first), Ok(other)) => {
@@ -567,7 +598,7 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D>> Launch<D, F> {
 				(first, None)
 			},
 			(None, result) => {
-				let first = self.device_or_exit(result);
+				let first = self.device_or_exit(result, no_adapter);
 				match crate::window::checked_surface(&first, host, options.translucent()) {
 					Ok(surface) => ((first, warming), Some(surface)),
 					Err(err) => {
@@ -601,7 +632,7 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D>> Launch<D, F> {
 			crate::gpu_recovery::opening(gpu.device.info());
 		}
 		#[cfg(not(target_os = "linux"))]
-		let gpu = self.device_or_exit(gpu);
+		let gpu = self.device_or_exit(gpu, no_adapter);
 		self.open_when_warm(host, Warm {
 			build,
 			gpu,
@@ -614,7 +645,8 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D>> Launch<D, F> {
 
 	/// Builds the window once the device's pipelines are warm, which its
 	/// renderer's setup takes; until then it leaves `warm` and a wake for
-	/// when they are, so the event loop runs meanwhile.
+	/// when they are, so the event loop runs meanwhile. Ends the process
+	/// where no window can draw with them.
 	fn open_when_warm(&mut self, host: &mut Host, warm: Warm<F>) {
 		let proxy = host.proxy();
 		match warm.warming.answer_or_wake(move || proxy.wake()) {
@@ -623,12 +655,12 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D>> Launch<D, F> {
 				self.warming = Some(warm);
 				return;
 			},
-			Some(false) => {
+			Some(Err(err)) => {
 				#[cfg(target_os = "linux")]
 				crate::gpu_recovery::failed();
-				self.exit_without_gpu("the GPU worker ended while it built the pipelines".into());
+				self.exit_without_gpu(err);
 			},
-			Some(true) => {},
+			Some(Ok(())) => {},
 		}
 		let Warm { build, gpu, options, .. } = warm;
 		tracing::info!(app = self.name, "window opening");
@@ -639,15 +671,59 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D>> Launch<D, F> {
 			Some(surface) => window.presenting(surface),
 			None => window,
 		};
-		let window = self.window.insert(window);
-		window.attached(host);
+		self.window.insert(window).attached(host);
+	}
+
+	/// The window opened: draws its first frame and shows it with that, or
+	/// asks for the frame where the window shows already.
+	#[cfg_attr(
+		not(target_os = "macos"),
+		expect(
+			clippy::unused_self,
+			clippy::needless_pass_by_ref_mut,
+			reason = "only macOS draws the frame ahead of showing the window"
+		)
+	)]
+	fn first_frame(&mut self, host: &mut Host) {
 		#[cfg(target_os = "macos")]
-		if self.show_when_ready {
+		if let Some(window) = &mut self.window
+			&& std::mem::take(&mut self.show_when_ready)
+		{
+			host.frame_before_showing(|host, time| window.frame(host, time));
 			host.window().show(true);
+			return;
+		}
+		host.request_frame();
+	}
+
+	/// Tells the open window the view's size, which the platform reported
+	/// while there was no window.
+	fn sized(&mut self, host: &mut Host) {
+		let size = host.size();
+		if let Some(window) = &mut self.window
+			&& !size.is_empty()
+		{
+			window.resized(host, size, host.scale());
 		}
 	}
 
-	fn device_or_exit(&self, result: Result<Gpu, String>) -> Gpu {
+	#[cfg(target_os = "linux")]
+	fn device_or_exit(&self, result: Result<Gpu, String>, no_adapter: bool) -> Gpu {
+		match result {
+			Ok(gpu) => gpu,
+			Err(err) => {
+				if should_retry_cpu(no_adapter, !matches!(crate::gpu_preference(), Ok(None)))
+					&& retry_with_cpu()
+				{
+					unreachable!("exec replaces the process");
+				}
+				self.exit_without_gpu(err)
+			},
+		}
+	}
+
+	#[cfg(not(target_os = "linux"))]
+	fn device_or_exit(&self, result: Result<Gpu, String>, _no_adapter: bool) -> Gpu {
 		result.unwrap_or_else(|err| self.exit_without_gpu(err))
 	}
 
@@ -664,6 +740,48 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D>> Launch<D, F> {
 	}
 }
 
+/// Whether a launch that found no adapter running the renderer should retry
+/// with the CPU renderer: only when no `STENCIL_GPU` choice was given.
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(dead_code, reason = "the CPU fallback exists on Linux only")
+)]
+const fn should_retry_cpu(no_adapter: bool, gpu_env_set: bool) -> bool {
+	no_adapter && !gpu_env_set
+}
+
+/// Set on the process an automatic CPU fallback starts, which tells it from a
+/// `STENCIL_GPU` the user gave.
+#[cfg(target_os = "linux")]
+pub const GPU_RETRY_ENV: &str = "STENCIL_GPU_RETRY";
+
+/// Replaces this process with one started for the CPU renderer, so Mesa's
+/// software rasterizer is prepared before any graphics library loads. Returns
+/// only when the process could not be replaced.
+#[cfg(target_os = "linux")]
+fn retry_with_cpu() -> bool {
+	use std::os::unix::process::CommandExt as _;
+
+	let Ok(exe) = std::env::current_exe() else {
+		return false;
+	};
+	tracing::warn!(
+		"no GPU adapter runs the renderer; retrying with the CPU renderer (STENCIL_GPU=cpu)"
+	);
+	stencil_trace::flush();
+	let mut command = std::process::Command::new(exe);
+	command
+		.args(std::env::args_os().skip(1))
+		.env("STENCIL_GPU", "cpu")
+		.env(GPU_RETRY_ENV, "1");
+	// SAFETY: `restore` is async-signal-safe. The new image finds the user's
+	// open-file limit, not the one this process raised to.
+	unsafe { command.pre_exec(stencil_os::open_files::restore) };
+	let error = command.exec();
+	tracing::warn!(%error, "cannot restart with the CPU renderer");
+	false
+}
+
 impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D> + 'static> stencil_platform::App
 	for Launch<D, F>
 {
@@ -677,6 +795,12 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D> + 'static> stenc
 			return;
 		}
 		self.open(host);
+		// The device was ready only after the window was made hidden.
+		#[cfg(target_os = "macos")]
+		if self.show_when_ready && self.window.is_some() {
+			self.sized(host);
+			self.first_frame(host);
+		}
 	}
 
 	fn resized(&mut self, host: &mut Host, size: stencil_platform::Size, scale: f64) {
@@ -730,14 +854,10 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D> + 'static> stenc
 		} else {
 			return;
 		}
+		self.sized(host);
 		let Some(window) = self.window.as_mut() else {
 			return;
 		};
-		// The platform reported the view's size while there was no window.
-		let size = host.size();
-		if !size.is_empty() {
-			window.resized(host, size, host.scale());
-		}
 		for event in std::mem::take(&mut self.waited) {
 			let close = matches!(event, Event::CloseRequested);
 			if !window.event(host, event) && close {
@@ -745,7 +865,7 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D> + 'static> stenc
 				return;
 			}
 		}
-		host.request_frame();
+		self.first_frame(host);
 	}
 
 	#[cfg(target_os = "android")]
@@ -885,7 +1005,7 @@ mod tests {
 				};
 				(Ok(()), Some(then))
 			},
-			move || gone.finish(false),
+			move || gone.finish(Err("gone".into())),
 		)
 		.unwrap();
 		let (wake, woken) = flume::bounded(1);
@@ -893,15 +1013,31 @@ mod tests {
 		if answer.is_none() {
 			woken.recv_timeout(WAIT).unwrap();
 		}
-		assert_eq!(warming.answer_or_wake(|| {}), Some(false));
+		assert_eq!(warming.answer_or_wake(|| {}), Some(Err("gone".into())));
 		assert!(warming.display.get().is_some(), "the event loop is not waiting for a dead worker");
 		assert_eq!(completion.take(), Ok(()));
 	}
 
-	/// A warm that returns, or unwinds, answers warm.
+	/// A driver that refused the pipelines wakes the waiting window with why,
+	/// and the worker's end does not turn that into a warm.
 	#[cfg(target_os = "linux")]
 	#[test]
-	fn a_finished_or_unwound_warm_answers_warm() {
+	fn a_refused_warm_wakes_the_window_with_the_drivers_error() {
+		let warming = Arc::new(Warming::default());
+		let (wake, woken) = flume::bounded(1);
+		assert_eq!(warming.answer_or_wake(move || wake.send(()).unwrap()), None);
+		let finished = Finished(Arc::clone(&warming));
+		finished.0.finish(Err("compiler error".into()));
+		woken.try_recv().unwrap();
+		drop(finished);
+		warming.finish(Err("gone".into()));
+		assert_eq!(warming.answer_or_wake(|| {}), Some(Err("compiler error".into())));
+	}
+
+	/// A warm that unwinds answers warm.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_unwound_warm_answers_warm() {
 		let warming = Arc::new(Warming::default());
 		let finished = Arc::clone(&warming);
 		let unwound = Builder::new("warm", Qos::Utility)
@@ -912,10 +1048,10 @@ mod tests {
 			.unwrap()
 			.join();
 		assert!(unwound.is_err());
-		assert_eq!(warming.answer_or_wake(|| {}), Some(true));
+		assert_eq!(warming.answer_or_wake(|| {}), Some(Ok(())));
 		// Later answers do not change it.
-		warming.finish(false);
-		assert_eq!(warming.answer_or_wake(|| {}), Some(true));
+		warming.finish(Err("gone".into()));
+		assert_eq!(warming.answer_or_wake(|| {}), Some(Ok(())));
 	}
 
 	/// Ends the calling thread without unwinding it: its frames' values leak.
@@ -933,6 +1069,14 @@ mod tests {
 		// SAFETY: Darwin's `pthread_exit` ends only this thread without
 		// unwinding it; nothing touches its frames again.
 		unsafe { libc::pthread_exit(std::ptr::null_mut()) }
+	}
+
+	#[test]
+	fn cpu_fallback_runs_only_when_no_adapter_was_found_and_no_gpu_was_asked_for() {
+		assert!(should_retry_cpu(true, false));
+		assert!(!should_retry_cpu(true, true));
+		assert!(!should_retry_cpu(false, false));
+		assert!(!should_retry_cpu(false, true));
 	}
 
 	#[test]

@@ -1313,6 +1313,51 @@ impl InlineLayout {
 	}
 }
 
+impl InlineLayout {
+	/// The box inline element `node` gives its absolutely positioned
+	/// descendants, borders included, relative to the owner's border box: from
+	/// its first fragment's start corner to its last one's end corner along
+	/// the element's own direction (`rtl`), as Chrome does (no narrower than
+	/// zero when the last ends before the first starts). An element without
+	/// content is an empty box where its content would start. `None` when
+	/// `node` is no inline element of this context.
+	pub(super) fn containing_box(&self, node: NodeId, rtl: bool) -> Option<gfx::Rect> {
+		let mut fragments = span_rects(self, node);
+		let element = self.elements.get(fragments.place?.element as usize)?;
+		let rect = if let Some(first) = fragments.next_logical() {
+			let last = std::iter::from_fn(|| fragments.next_logical())
+				.last()
+				.unwrap_or(first);
+			let (start, end) = if rtl {
+				(last.x, first.x + first.w)
+			} else {
+				(first.x, last.x + last.w)
+			};
+			let w = (end - start).max(0.0);
+			let x = if rtl { end - w } else { start };
+			gfx::Rect::new(x, first.y, w, (last.y + last.h - first.y).max(0.0))
+		} else {
+			// The span after the element's place: the caret before it is on
+			// the line that content is on, past a forced break or a wrap.
+			let at = element.spans.start;
+			let (x, y, h) = self.paragraph.caret(at, 0);
+			// As tall as the content beside it on that line.
+			let (y, h) = self
+				.paragraph
+				.locate(at, 0)
+				.and_then(|(line, _)| {
+					let [start, end] = [self.lines[line], self.lines[line + 1]];
+					self.segments[start as usize..end as usize]
+						.iter()
+						.min_by_key(|s| s.span.abs_diff(at))
+				})
+				.map_or((y, h), |s| (s.rect.y, s.rect.h));
+			gfx::Rect::new(x, y - element.top, 0.0, h + element.top + element.bottom)
+		};
+		Some(self.paragraph.physical_rect(rect) + self.origin)
+	}
+}
+
 /// The geometry of each run of one span on `line`, ignoring its individual
 /// glyph and caret positions.
 fn line_segments(paragraph: &text::Paragraph, line: usize) -> impl Iterator<Item = Segment> + '_ {
@@ -1395,6 +1440,15 @@ impl Iterator for Fragments<'_> {
 	type Item = gfx::Rect;
 
 	fn next(&mut self) -> Option<Self::Item> {
+		let rect = self.next_logical()?;
+		Some(self.ifc.paragraph.physical_rect(rect) + self.ifc.origin)
+	}
+}
+
+impl Fragments<'_> {
+	/// The next fragment relative to the content origin, in inline/block
+	/// coordinates.
+	fn next_logical(&mut self) -> Option<gfx::Rect> {
 		let place = self.place?;
 		let ifc = self.ifc;
 		let element = ifc.elements.get(place.element as usize);
@@ -1417,7 +1471,7 @@ impl Iterator for Fragments<'_> {
 				continue;
 			};
 			let Some(e) = element else {
-				return Some(ifc.paragraph.physical_rect(r) + ifc.origin);
+				return Some(r);
 			};
 			// The first and last lines hold the edges (`lines` spans exactly
 			// the lines with stops).
@@ -1428,8 +1482,7 @@ impl Iterator for Fragments<'_> {
 			if line + 1 == place.lines.end && e.end_spacer {
 				r.w -= e.margin.y;
 			}
-			let rect = gfx::Rect::new(r.x, r.y - e.top, r.w.max(0.0), r.h + e.top + e.bottom);
-			return Some(ifc.paragraph.physical_rect(rect) + ifc.origin);
+			return Some(gfx::Rect::new(r.x, r.y - e.top, r.w.max(0.0), r.h + e.top + e.bottom));
 		}
 		None
 	}

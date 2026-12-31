@@ -33,12 +33,13 @@ use super::{
 	*,
 };
 use crate::{
-	model::{Block, Tone},
+	model::{Block, CardAction, Tone},
 	transcript::End,
 	view::dock::{self, Delivery, Dock},
 };
 
 mod news;
+mod selection;
 
 /// `name` with modifiers (`"ctrl+r"`, `"shift+tab"`, a typed `"?"`).
 fn chord(chord: &str) -> tern_sdk::Key {
@@ -792,6 +793,25 @@ fn a_custom_agent_without_a_name_takes_the_advertised_one() {
 }
 
 #[test]
+fn restart_installs_a_missing_adapter_once() {
+	let mut chat = Chat::opened(json!({"protocolVersion": 1}));
+	chat.app.launch.agent.launch = Via::Npm {
+		package: "@scope/fake-acp".to_owned(),
+		version: "1.0.0".to_owned(),
+		cli_env: "FAKE_CLI",
+	};
+	chat.app.stop_agent();
+	chat.app.card(CardAction::Restart);
+	assert!(chat.app.agent.install.is_some());
+	let setup = chat.app.agent.setup;
+	// The card keeps its button while the install runs.
+	chat.app.card(CardAction::Restart);
+	assert_eq!(chat.app.agent.setup, setup);
+	// The session the chat had reopens once the adapter is there.
+	assert!(matches!(&chat.app.launch.start, crate::Start::Resume(id) if id == "s1"));
+}
+
+#[test]
 fn a_refused_steer_keeps_its_own_images() {
 	let image = crate::composer::Attachment::new(vec![1, 2], "image/png".to_owned());
 	let prompt = Queued { attachments: vec![image.clone()], ..queued("look") };
@@ -994,8 +1014,13 @@ impl Chat {
 	/// opened as `s1`. A `quota/status` request stays pending.
 	fn opened(init: Value) -> Self {
 		let mut chat = Self::opening();
-		chat.app.answer(
-			&mut chat.ui,
+		chat.open_first(init);
+		chat
+	}
+
+	fn open_first(&mut self, init: Value) {
+		self.app.answer(
+			&mut self.ui,
 			Request {
 				what:   Pending::Initialize,
 				method: acp::AGENT_METHOD_NAMES.initialize,
@@ -1003,9 +1028,8 @@ impl Chat {
 			},
 			Ok(init),
 		);
-		assert_eq!(chat.sent(1), ["session/new"]);
-		chat.reply(|p| matches!(p, Pending::New(..)), Ok(json!({"sessionId": "s1"})));
-		chat
+		assert_eq!(self.sent(1), ["session/new"]);
+		self.reply(|p| matches!(p, Pending::New(..)), Ok(json!({"sessionId": "s1"})));
 	}
 
 	/// A chat connected to its scripted agent, before `initialize` answered
@@ -1063,6 +1087,8 @@ impl Chat {
 			.expect("the surface");
 		let mut ui = Ui { tern, sf, focus: None };
 		let mut app = App::new(launch, Options::new().record(None), &mut ui);
+		// Not whatever Antigravity settings this machine has.
+		app.home = None;
 		let mut command = Command::new(std::env::current_exe().expect("this test binary"));
 		command
 			.args(["--exact", "app::tests::silent_agent_main", "--nocapture"])
@@ -2143,7 +2169,7 @@ fn rewinding_an_antigravity_chat_forks_it_after_the_answer_before_the_prompt() {
 fn only_antigravity_takes_a_model_name_for_the_id_it_spells() {
 	let mut agy = Chat::agy();
 	agy.app.session.legacy = legacy::Models::from_response(&agy_session());
-	agy.app.apply_model("Gemini 4 Neon (XHigh)");
+	agy.app.apply_model("Gemini 4 Neon (XHigh)", None);
 	assert_eq!(agy.wire(1)[0]["params"]["modelId"], "gemini-4-neon-xhigh");
 	// Grok lists `grok-4` as `Grok 4`: `grok/4` names neither.
 	let mut grok = Chat::agy();
@@ -2151,12 +2177,38 @@ fn only_antigravity_takes_a_model_name_for_the_id_it_spells() {
 	grok.app.session.legacy = legacy::Models::from_response(&json!({"sessionId": "s1", "models": {
 		"currentModelId": "grok-3", "availableModels": [
 			{"modelId": "grok-3", "name": "Grok 3"}, {"modelId": "grok-4", "name": "Grok 4"}]}}));
-	grok.app.apply_model("grok/4");
+	grok.app.apply_model("grok/4", None);
 	assert!(grok.app.requests.ids(|_| true).is_empty(), "no model change");
 	let warned = grok.app.transcript.items().iter().any(|item| {
 		matches!(&item.entry, Entry::Notice { tone: Tone::Warning, text, .. } if text.contains("grok/4"))
 	});
 	assert!(warned);
+}
+
+#[test]
+fn the_model_a_chat_opened_on_can_be_named_again_after_a_change() {
+	let neon =
+		|level| vec![agy_models("gemini-4-neon"), agy_levels(level, &["low", "high", "xhigh"])];
+	let pick = |chat: &mut Chat, model| assert!(chat.app.local(&mut chat.ui, "model", model));
+	// agy opened the chat on Neon (High), and its `models` list still says so
+	// once its options tell another level or model.
+	for options in [neon("xhigh"), vec![agy_models("orchestrator-neon")]] {
+		let mut chat = agy_choosing(&options);
+		pick(&mut chat, "Gemini Neon (High)");
+		assert_eq!(chat.app.requests.ids(|_| true).len(), 1, "a model change");
+		let sent = &chat.wire(1)[0];
+		assert_eq!(sent["method"], "session/set_model");
+		assert_eq!(sent["params"]["modelId"], "gemini-4-neon-high");
+	}
+	// Nothing changes where the chat is still on it.
+	let mut chat = agy_choosing(&neon("high"));
+	pick(&mut chat, "Gemini Neon (High)");
+	assert!(!chat.app.settling());
+	// agy answers a change before its options tell it.
+	pick(&mut chat, "Gemini Neon (XHigh)");
+	chat.reply(|p| matches!(p, Pending::SetLegacyModel { .. }), Ok(json!({})));
+	pick(&mut chat, "Gemini Neon (High)");
+	assert!(chat.app.settling());
 }
 
 #[test]
@@ -2258,6 +2310,90 @@ fn turns_settle_the_program_status() {
 	);
 }
 
+fn claude_with_sessions() -> Chat {
+	let mut chat = Chat::with(json!({
+		"protocolVersion": 1,
+		"agentCapabilities": {"loadSession": true, "sessionCapabilities": {"list": {}, "resume": {}}}
+	}));
+	chat.app.launch.agent.id = CLAUDE.into();
+	chat
+}
+
+#[test]
+fn claude_resume_opens_the_current_folders_sessions() {
+	use crate::overlays::picker::SESSIONS;
+
+	let mut chat = claude_with_sessions();
+	chat.app.draft.composer.set("/resume", None);
+	chat.app.render(&mut chat.ui);
+	assert!(chat.app.draft.completion.is_open());
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("enter")));
+	let sent = chat.wire(1);
+	assert_eq!(sent[0]["method"], "session/list");
+	assert_eq!(sent[0]["params"]["cwd"], json!(chat.app.launch.cwd));
+	assert!(chat.app.overlays.contains(SESSIONS));
+}
+
+#[test]
+fn claude_resume_loads_a_locally_indexed_session() {
+	let mut chat = Chat::opening();
+	chat.app.launch.agent.id = CLAUDE.into();
+	chat.open_first(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
+	chat.submit("/new", Delivery::Interrupt);
+	chat.reply(|p| matches!(p, Pending::New(..)), Ok(json!({"sessionId": "s2"})));
+
+	let commands = chat.app.all_commands();
+	assert!(commands.iter().any(|(name, _)| name == "resume"));
+	chat.submit("/resume", Delivery::Interrupt);
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("enter")));
+	chat.reply(|p| matches!(p, Pending::Load(_)), Ok(json!({})));
+	assert_eq!(chat.sent(3), ["session/new", "session/new", "session/load"]);
+	assert_eq!(chat.app.session.id, Some(acp::SessionId::new("s1")));
+}
+
+#[test]
+fn an_agent_keeps_its_own_resume() {
+	let mut chat = claude_with_sessions();
+	chat.update_in(
+		"s1",
+		json!({
+			"sessionUpdate": "available_commands_update",
+			"availableCommands": [{"name": "resume", "description": "Agent resume"}]
+		}),
+	);
+	let commands = chat.app.all_commands();
+	let own: Vec<_> = commands.iter().filter(|(n, _)| n == "resume").collect();
+	assert!(matches!(own[..], [(_, about)] if about == "Agent resume"));
+	chat.submit("/resume", Delivery::Interrupt);
+	assert_eq!(chat.wire(1)[0]["params"]["prompt"][0]["text"], "/resume");
+}
+
+#[test]
+fn resume_requires_claude_and_a_session_list() {
+	let mut other = claude_with_sessions();
+	other.app.launch.agent.id = "codex".into();
+	let mut no_list = Chat::with(json!({"protocolVersion": 1}));
+	no_list.app.launch.agent.id = CLAUDE.into();
+
+	for mut chat in [other, no_list] {
+		let commands = chat.app.all_commands();
+		assert!(!commands.iter().any(|(name, _)| name == "resume"));
+		chat.submit("/resume", Delivery::Interrupt);
+		assert_eq!(chat.sent(1), ["session/prompt"]);
+	}
+}
+
+#[test]
+fn resume_with_arguments_still_reaches_the_agent() {
+	let mut chat = claude_with_sessions();
+	chat.submit("/resume my session", Delivery::Interrupt);
+	assert_eq!(chat.wire(1)[0]["params"]["prompt"][0]["text"], "/resume my session");
+}
+
 #[test]
 fn sessions_from_elsewhere_open_in_their_own_folder() {
 	let here = Path::new("/work/app");
@@ -2284,6 +2420,7 @@ fn the_folder_chip_reopens_the_session_there_and_the_chat_follows_once_it_opens(
 		Chat::with(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
 	let here = chat.app.launch.cwd.clone();
 	let (there, elsewhere) = (here.join("there"), here.join("elsewhere"));
+	std::fs::create_dir(&there).expect("the folder");
 	chat.submit("hello", Delivery::Interrupt);
 	chat.answer(Some("hello"), Ok(json!({"stopReason": "end_turn"})));
 	chat.pick_folder(&there);
@@ -2302,6 +2439,30 @@ fn the_folder_chip_reopens_the_session_there_and_the_chat_follows_once_it_opens(
 	chat.reply(load, Ok(json!({})));
 	assert_eq!(chat.app.launch.cwd, there);
 	assert_eq!(chat.wire(3)[2]["params"]["cwd"], json!(there));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_move_to_a_folder_that_cannot_be_entered_warns_and_stays() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	if stencil_os::user::is_elevated() {
+		return; // Root enters any folder.
+	}
+	let mut chat =
+		Chat::with(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}));
+	let here = chat.app.launch.cwd.clone();
+	let locked = here.join("locked");
+	std::fs::create_dir(&locked).expect("the folder");
+	std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+	chat.pick_folder(&locked);
+	assert_eq!(chat.app.launch.cwd, here);
+	assert!(!chat.app.opening_session(), "nothing is asked of the agent");
+	let warned = chat.app.transcript.items().iter().any(|item| {
+		matches!(&item.entry, Entry::Notice { tone: Tone::Warning, text, .. }
+			if text.contains(&*locked.to_string_lossy()))
+	});
+	assert!(warned);
 }
 
 #[test]
@@ -2447,6 +2608,7 @@ fn a_new_session_stands_in_for_one_the_agent_cant_reopen_once_it_opens() {
 	let mut chat = Chat::with(json!({"protocolVersion": 1}));
 	let here = chat.app.launch.cwd.clone();
 	let there = here.join("there");
+	std::fs::create_dir(&there).expect("the folder");
 	chat.pick_folder(&there);
 	let sent = chat.wire(1);
 	assert_eq!(sent[0]["method"], "session/new");
@@ -2467,6 +2629,37 @@ fn a_new_session_stands_in_for_one_the_agent_cant_reopen_once_it_opens() {
 		.iter()
 		.any(|item| matches!(item.entry, Entry::Notice { tone: Tone::Warning, .. }));
 	assert!(warned);
+}
+
+#[test]
+fn clear_starts_a_new_chat_when_the_agent_has_no_own() {
+	let mut chat = Chat::with(json!({"protocolVersion": 1}));
+	chat.submit("/clear", Delivery::Interrupt);
+	assert_eq!(chat.sent(1), ["session/new"]);
+	chat.reply(|p| matches!(p, Pending::New(..)), Ok(json!({"sessionId": "s2"})));
+	assert_eq!(chat.app.session.id, Some(acp::SessionId::new("s2")));
+}
+
+#[test]
+fn clear_with_more_text_goes_to_the_agent() {
+	for draft in ["/clear the build folder", "/clear\n\nA pasted explanation\nof two lines"] {
+		let mut chat = Chat::with(json!({"protocolVersion": 1}));
+		chat.submit(draft, Delivery::Interrupt);
+		assert_eq!(chat.sent(1), ["session/prompt"]);
+		assert_eq!(chat.prompted(1), [draft]);
+	}
+}
+
+#[test]
+fn an_agent_keeps_its_own_clear() {
+	let mut chat = Chat::with(json!({"protocolVersion": 1}));
+	chat.app.transcript.session.commands =
+		vec![acp::AvailableCommand::new("clear", "The agent's own")];
+	let commands = chat.app.all_commands();
+	let own: Vec<_> = commands.iter().filter(|(n, _)| n == "clear").collect();
+	assert!(matches!(own[..], [(_, about)] if about == "The agent's own"));
+	chat.submit("/clear", Delivery::Interrupt);
+	assert_eq!(chat.prompted(1), ["/clear"]);
 }
 
 /// A plan quota snapshot with the 5-hour and weekly windows used at
@@ -2565,6 +2758,18 @@ fn a_session_open_without_quota_capability_keeps_rate_limits() {
 }
 
 #[test]
+fn a_prompt_after_the_agent_exited_waits_for_a_restart() {
+	let mut chat = Chat::with(json!({"protocolVersion": 1}));
+	chat
+		.app
+		.event(&mut chat.ui, Event::Closed { status: None, stderr: Vec::new() });
+	chat.submit("one more", Delivery::Interrupt);
+	assert_eq!(chat.cards(), 0, "the prompt isn't shown as sent");
+	assert_eq!(chat.running(), None, "no turn is started");
+	assert_eq!(chat.app.prompts.queue.len(), 1, "the prompt waits for the agent");
+}
+
+#[test]
 fn a_refused_session_load_keeps_the_quota_snapshot_until_the_connection_ends() {
 	let mut chat = Chat::opened(json!({
 		"protocolVersion": 1,
@@ -2573,6 +2778,7 @@ fn a_refused_session_load_keeps_the_quota_snapshot_until_the_connection_ends() {
 	assert_eq!(chat.sent(2), ["session/new", "quota/status"]);
 	chat.reply(|p| matches!(p, Pending::QuotaStatus), Ok(quota_snapshot(41, 12)));
 	let there = chat.app.launch.cwd.join("there");
+	std::fs::create_dir(&there).expect("the folder");
 	chat.pick_folder(&there);
 	assert_eq!(chat.wire(3)[2]["method"], "session/load");
 
@@ -2847,4 +3053,124 @@ fn agy_quota_never_runs_the_command_for_old_clients_or_when_acp_can_answer() {
 		assert!(!chat.app.agent.quota.agy.running());
 	}
 	assert!(crate::agy::quota::supports("1.6.1"));
+}
+
+#[test]
+fn open_config_picker_refreshes_on_select_change_response_update_and_adopt() {
+	let options = |mode: &str, effort: &str, fast: bool| -> Value {
+		json!([
+			{"id": "model", "name": "Model", "category": "model", "type": "select",
+				"currentValue": "astra", "options": [
+					{"value": "astra", "name": "6.3 Astra"},
+					{"value": "nova", "name": "6.3 Nova"}]},
+			{"id": "effort", "name": "Reasoning effort", "category": "thought_level", "type": "select",
+				"currentValue": effort, "options": [
+					{"value": "low", "name": "Low"},
+					{"value": "max", "name": "Max"}]},
+			{"id": "fast", "name": "Fast mode", "type": "boolean", "currentValue": fast},
+			{"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+				"currentValue": mode, "options": [
+					{"value": "read_only", "name": "Read-only"},
+					{"value": "workspace", "name": "Workspace access"},
+					{"value": "auto", "name": "Auto review"},
+					{"value": "full", "name": "Full access"}]},
+		])
+	};
+	let config_value = |chat: &Chat, id: &str| -> Option<String> {
+		let nodes = chat.app.overlays.nodes();
+		let config = nodes.first().expect("config overlay");
+		config
+			.props()
+			.get("items")?
+			.as_array()?
+			.iter()
+			.find(|item| item["id"] == id)
+			.and_then(|item| item["facts"]["value"].as_str())
+			.map(str::to_owned)
+	};
+	let activate = |chat: &mut Chat, id: &str, item: &str| {
+		chat.app.render(&mut chat.ui);
+		let event = json!({"ev": "activate", "sf": SURFACE, "id": id, "item": item});
+		let bytes = format!("\x1b_tsp;e;{event}\x1b\\").into_bytes();
+		chat.input.send(bytes).expect("the terminal");
+		let input = chat
+			.ui
+			.tern
+			.next(Some(Duration::ZERO))
+			.expect("reading the terminal")
+			.expect("the activate event");
+		assert!(matches!(input, tern_sdk::Input::Msg(..)), "nothing on {id} activates {item}");
+		chat.app.input(&mut chat.ui, input);
+	};
+
+	let mut chat = Chat::agy();
+	chat.app.transcript.session.config =
+		serde_json::from_value(options("auto", "max", false)).expect("options");
+
+	// Open Settings and switch Mode from Auto review to Full access.
+	assert!(chat.app.local(&mut chat.ui, "config", ""));
+	assert_eq!(config_value(&chat, "mode").as_deref(), Some("Auto review"));
+
+	activate(&mut chat, "layer.config", "mode");
+	assert_eq!(chat.app.overlays.nodes().len(), 2);
+	assert_eq!(chat.app.overlays.nodes()[1].props().get("current"), Some(&json!(["auto"])));
+
+	activate(&mut chat, "layer.modes", "full");
+	assert_eq!(chat.app.overlays.nodes().len(), 1);
+	assert_eq!(chat.wire(1)[0]["method"], "session/set_config_option");
+	assert_eq!(chat.wire(1)[0]["params"]["value"], "full");
+	assert_eq!(
+		config_value(&chat, "mode").as_deref(),
+		Some("Full access"),
+		"optimistic change refreshes the still-open Settings menu"
+	);
+
+	// Reopening Mode from the same Settings menu checks Full access.
+	activate(&mut chat, "layer.config", "mode");
+	assert_eq!(chat.app.overlays.nodes()[1].props().get("current"), Some(&json!(["full"])));
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("escape")));
+
+	// An authoritative SetConfig answer updates every affected row.
+	chat.reply(
+		|p| matches!(p, Pending::SetConfig { .. }),
+		Ok(json!({"configOptions": options("workspace", "max", true)})),
+	);
+	assert_eq!(config_value(&chat, "mode").as_deref(), Some("Workspace access"));
+	assert_eq!(config_value(&chat, "fast").as_deref(), Some("on"));
+
+	// A pushed config_option_update refreshes values and the model's thinking
+	// slider.
+	let update: acp::SessionUpdate = serde_json::from_value(json!({
+		"sessionUpdate": "config_option_update",
+		"configOptions": options("read_only", "low", false),
+	}))
+	.expect("valid update");
+	let note = acp::SessionNotification::new(acp::SessionId::new("s1"), update);
+	chat.app.event(&mut chat.ui, Event::Update(note));
+	assert_eq!(config_value(&chat, "mode").as_deref(), Some("Read-only"));
+	assert_eq!(config_value(&chat, "effort").as_deref(), Some("Low"));
+	assert_eq!(config_value(&chat, "fast").as_deref(), Some("off"));
+	activate(&mut chat, "layer.config", "model");
+	assert_eq!(
+		chat.app.overlays.nodes()[1]
+			.props()
+			.get("level")
+			.and_then(|l| l.get("value")),
+		Some(&json!("low"))
+	);
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("escape")));
+
+	// Adopting a session's config options also refreshes an open Settings menu.
+	let adopted: Vec<acp::SessionConfigOption> =
+		serde_json::from_value(options("full", "max", true)).expect("options");
+	chat
+		.app
+		.adopt(&mut chat.ui, acp::SessionId::new("s2"), None, Some(adopted), None);
+	assert_eq!(config_value(&chat, "mode").as_deref(), Some("Full access"));
+	assert_eq!(config_value(&chat, "effort").as_deref(), Some("Max"));
+	assert_eq!(config_value(&chat, "fast").as_deref(), Some("on"));
 }

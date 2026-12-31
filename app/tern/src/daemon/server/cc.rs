@@ -454,6 +454,8 @@ impl Daemon {
 			prompt: None,
 			wrote_at: Instant::now(),
 			last_input_at: Instant::now(),
+			typist: None,
+			completion: None,
 			window,
 			handles: HandleTracker::new(),
 			resume: Vec::new(),

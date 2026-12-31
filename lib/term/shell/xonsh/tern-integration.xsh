@@ -136,22 +136,39 @@ def _ksi_setup(rc_file, ctx):
 
 	# With `TERN_LENSES=1`, the variables that keep command line `line` from
 	# paging or redrawing its progress, as name/value pairs, so Tern can show
-	# its output natively. Lines with pipes, lists or redirections get none.
+	# its output natively. Lines with pipes, lists or redirections get none,
+	# nor do commands whose lens is off (`TERN_LENSES_OFF`).
 	assignment = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 	wrappers = ("sudo", "env", "time", "command", "nice", "nohup")
-	paged = ("log", "show", "diff", "branch", "tag", "stash", "reflog", "blame", "shortlog", "grep", "ls-files", "ls-tree")
+	# The lens that reads each git, jj and gh command that gets a hint.
+	git_lenses = {
+		**{verb: "git." + verb for verb in ("log", "show", "diff", "branch", "tag", "stash", "reflog", "blame", "shortlog")},
+		"grep": "search.grep",
+		"ls-files": "git.files",
+		"ls-tree": "git.files",
+	}
+	jj_lenses = {"st": "jj.status", "status": "jj.status", "log": "jj.log", "diff": "jj.diff"}
+	gh_lenses = {
+		**{(group, "list"): "gh.list" for group in ("pr", "issue", "run", "repo", "release")},
+		**{(group, "view"): "gh.view" for group in ("pr", "issue", "run")},
+		("pr", "checks"): "gh.view",
+	}
 	simple = {
-		"gh": ("GH_PAGER", "cat"),
-		"man": ("MANPAGER", "cat"),
-		"systemctl": ("SYSTEMD_PAGER", "cat"),
-		"journalctl": ("SYSTEMD_PAGER", "cat"),
-		"aws": ("AWS_PAGER", ""),
-		"bat": ("BAT_PAGING", "never"),
-		"psql": ("PSQL_PAGER", "cat"),
-		"ls": ("CLICOLOR", "1"),
+		"man": ("docs.man", "MANPAGER", "cat"),
+		"systemctl": ("docs.systemd", "SYSTEMD_PAGER", "cat"),
+		"journalctl": ("docs.systemd", "SYSTEMD_PAGER", "cat"),
+		"aws": ("cloud.json", "AWS_PAGER", ""),
+		"bat": ("view.file", "BAT_PAGING", "never"),
+		"psql": ("view.sql", "PSQL_PAGER", "cat"),
+		"ls": ("files.ls", "CLICOLOR", "1"),
 	}
 
 	def hints(line):
+		off = str(env.get("TERN_LENSES_OFF", "")).split()
+		return [(name, value) for lens, name, value in lens_hints(line) if lens not in off]
+
+	# The same with the lens that reads the output, whether it is on or off.
+	def lens_hints(line):
 		if str(env.get("TERN_LENSES", "")) != "1" or any(c in line for c in "|;&<>"):
 			return []
 		w = line.split()
@@ -171,7 +188,7 @@ def _ksi_setup(rc_file, ctx):
 					w.pop(0)
 			if w and w[0] == "diff" and ext_diff(w[1:]):
 				return []
-			return [("GIT_PAGER", "cat")] if w and w[0] in paged else []
+			return [(git_lenses[w[0]], "GIT_PAGER", "cat")] if w and w[0] in git_lenses else []
 		if prog == "jj":
 			jj_valued = ("-R", "--repository", "--at-op", "--at-operation", "--config", "--config-file", "--color")
 			while w and w[0].startswith("-"):
@@ -180,10 +197,12 @@ def _ksi_setup(rc_file, ctx):
 					break
 				if w.pop(0) in jj_valued and w:
 					w.pop(0)
-			return [("JJ_PAGER", "cat")] if w and w[0] in ("st", "status", "log", "diff") else []
+			return [(jj_lenses[w[0]], "JJ_PAGER", "cat")] if w and w[0] in jj_lenses else []
+		if prog == "gh":
+			return [(gh_lenses.get(tuple(w[:2])), "GH_PAGER", "cat")]
 		if prog == "docker":
 			building = w[:1] == ["build"] or (w[:1] in (["compose"], ["buildx"]) and w[1:2] == ["build"])
-			return [("BUILDKIT_PROGRESS", "plain")] if building else []
+			return [("docker.build", "BUILDKIT_PROGRESS", "plain")] if building else []
 		return [simple[prog]] if prog in simple else []
 
 	# Whether `git diff` with arguments `args` runs an external diff tool

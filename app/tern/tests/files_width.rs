@@ -91,6 +91,34 @@ fn scrolling_past_files_does_not_open_a_preview_for_each_row() {
 }
 
 #[test]
+fn switching_tabs_mid_drag_cancels_the_files_resize_for_both_tabs() {
+	let mut session = files("files-switch-mid-drag", 1280.0);
+	for line in ["files width 320", "tab new", "ready", "files width 440", "tab 1", "wait 600"] {
+		run(&mut session, line);
+	}
+	let width = |session: &mut Session<Tern>| {
+		let ui = &session.app().ui;
+		ui.rect_now(ui.query_all(".ft.on").unwrap()[0]).raw().w
+	};
+	let ui = &session.app().ui;
+	let handle = ui.query_all(".ft-grip").unwrap()[0];
+	let grip = ui.rect_now(handle).raw().center();
+	let (x, y) = (grip.x + 60.0, grip.y);
+	run(&mut session, &format!("down {} {y}", grip.x));
+	run(&mut session, &format!("move {x} {y}"));
+	assert_eq!(width(&mut session), 380.0, "the grip moved before switching tabs");
+
+	run(&mut session, "tab 2");
+	assert_eq!(session.app().session.nav.active, 1, "switched tabs before releasing the grip");
+	run(&mut session, &format!("up {x} {y}"));
+	run(&mut session, "wait 600");
+	assert_eq!(width(&mut session), 440.0, "release did not resize the destination tab");
+	run(&mut session, "tab 1");
+	run(&mut session, "wait 600");
+	assert_eq!(width(&mut session), 320.0, "the original tab kept its saved width");
+}
+
+#[test]
 fn widening_a_narrow_window_docks_the_pane() {
 	let mut session = files("files-widen", 700.0);
 	assert!(floats(&mut session), "a 700px window is narrow");

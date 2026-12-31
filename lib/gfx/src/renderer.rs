@@ -19,6 +19,8 @@
 
 #[cfg(wasm)]
 use std::rc::Rc;
+#[cfg(native)]
+use std::sync::LazyLock;
 use std::{
 	borrow::Cow,
 	collections::VecDeque,
@@ -631,20 +633,20 @@ pub struct Raster {
 	shadow_sharp:       gpu::Pipeline,
 	shadow_simple:      gpu::Pipeline,
 	comp_normal:        gpu::Pipeline,
-	comp_blend:         gpu::Pipeline,
-	comp_source_out:    gpu::Pipeline,
-	comp_screen:        gpu::Pipeline,
-	comp_exclusion:     gpu::Pipeline,
-	comp_xor:           gpu::Pipeline,
-	comp_knockout:      gpu::Pipeline,
 	comp_mask:          gpu::Pipeline,
-	comp_plus:          gpu::Pipeline,
+	/// The other blend modes' composites, by [`seldom`].
+	seldom:             [Later; SELDOM],
 	pub(crate) filter:  gpu::Pipeline,
 	/// The primitive pipelines of the registered paint kinds, by
 	/// [`PaintKind::slot`]. Each slot is `None` only while Direct3D 11
 	/// phase-2 background warming is still compiling it (the pipeline lives
 	/// in [`Warm::paints`]).
-	paints:             Vec<Option<gpu::Pipeline>>,
+	paints:             Vec<Option<Later>>,
+	/// Whether it leaves pipelines to phase 2 of the warm-up ([`Later`]). Only
+	/// the set windows open with does: one made for MSAA or a drawable's own
+	/// format is complete, so no frame after the warm-up waits for a part.
+	#[cfg_attr(not(native), expect(dead_code, reason = "wasm has no phase 2"))]
+	defers:             bool,
 }
 
 /// Pipelines, layouts and fixed resources. Cloning shares the handles: every
@@ -673,6 +675,11 @@ pub struct Pipelines {
 	pub(crate) extract_2x:    gpu::Pipeline,
 	/// Multisampled pipelines for [`Op::Pass`]es while MSAA is on.
 	msaa:                     Option<Raster>,
+	/// Pixels to keep are drawn ([`Renderer::kept`]): nothing draws them again
+	/// once an effect lands, so what they need is built instead of left out
+	/// ([`Self::warming`]).
+	#[cfg(native)]
+	capturing:                bool,
 	/// Pipelines drawing a window frame's root canvas straight into a
 	/// drawable of a format besides [`TARGET_FORMAT`] ([`Self::drawable`]).
 	drawables:                Vec<Raster>,
@@ -696,6 +703,58 @@ pub struct Pipelines {
 /// that finds the warm-up building it waits for that build rather than
 /// compiling it again.
 type Built<V> = Arc<OnceLock<V>>;
+
+/// How many blend modes' composites a window can open without.
+const SELDOM: usize = 7;
+
+/// The slot in [`Raster::seldom`] of the pipeline compositing with `mode`.
+/// None for the modes most windows draw with.
+pub const fn seldom(mode: BlendMode) -> Option<usize> {
+	Some(match mode {
+		BlendMode::Normal | BlendMode::DestinationIn => return None,
+		BlendMode::DestinationOut => 0,
+		BlendMode::Plus => 1,
+		BlendMode::Xor => 2,
+		BlendMode::Screen => 3,
+		BlendMode::SourceOut => 5,
+		BlendMode::Exclusion => 6,
+		// The shader mixes the rest with a copy of what lies below.
+		_ => 4,
+	})
+}
+
+/// A pipeline few frames draw with.
+#[derive(Clone, Debug)]
+enum Later {
+	Built(gpu::Pipeline),
+	/// Built by phase 2 of the warm-up ([`Pipelines::warm_rest`]). What draws
+	/// with it before builds it on the spot, or waits for that build.
+	#[cfg(native)]
+	Deferred(Arc<LazyLock<gpu::Pipeline, Box<dyn FnOnce() -> gpu::Pipeline + Send>>>),
+}
+
+impl Later {
+	#[cfg(native)]
+	fn new(build: impl FnOnce() -> gpu::Pipeline + Send + 'static) -> Self {
+		Self::Deferred(Arc::new(LazyLock::new(Box::new(build))))
+	}
+
+	fn ready(&self) -> Option<&gpu::Pipeline> {
+		match self {
+			Self::Built(pipeline) => Some(pipeline),
+			#[cfg(native)]
+			Self::Deferred(later) => LazyLock::get(later),
+		}
+	}
+
+	fn get(&self) -> &gpu::Pipeline {
+		match self {
+			Self::Built(pipeline) => pipeline,
+			#[cfg(native)]
+			Self::Deferred(later) => LazyLock::force(later),
+		}
+	}
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EffectState {
@@ -740,10 +799,12 @@ struct Warm {
 	#[cfg(windows)]
 	paints:      Mutex<Vec<Arc<CustomPaint>>>,
 	/// True while the phase-2 background warm-up ([`Pipelines::warm_rest`])
-	/// is compiling non-essential pipelines (glass, filter graph, turbulence,
-	/// custom filters; on Direct3D 11 also custom paints, models and MSAA
-	/// rasters) after the first frame: Direct3D 11 compiles them with FXC
-	/// and Metal cold (after an update) for seconds on Intel Macs. Frames
+	/// is compiling non-essential pipelines beside the first frames: glass,
+	/// filter graph, turbulence and custom filters; on Direct3D 11 also
+	/// custom paints, models and MSAA rasters; with
+	/// [`GpuOptions::defer_pipelines`](crate::GpuOptions::defer_pipelines) also
+	/// custom paints and rarely drawn blend modes. Cold (after an update) they
+	/// take seconds with FXC, on Intel Macs and on phones. Frames
 	/// drawing a not-yet-compiled effect while this is true skip that effect
 	/// instead of stalling the UI thread on its compile and redraw as each
 	/// pipeline lands.
@@ -1139,7 +1200,12 @@ pub struct Renderer {
 	pub(crate) fragments:     Fragments,
 	/// When the last window frame was handed over, until its canvases were
 	/// put to rest ([`Self::trim_pools`]).
-	ended:                    Option<web_time::Instant>,
+	pub(crate) ended:         Option<web_time::Instant>,
+	/// When the system may take the retained frame's memory
+	/// ([`Self::doze`]); `None` once it may. Apart from [`Self::ended`],
+	/// which a trim clears whether the GPU ran the frame or not.
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	pub(crate) doze_due:      Option<web_time::Instant>,
 	/// GPU frame timer ([`Renderer::set_gpu_timing`]).
 	gpu_timer:                Option<crate::timing::GpuTimer>,
 	/// Target of [`Renderer::render_offscreen`].
@@ -1186,6 +1252,10 @@ pub struct Renderer {
 	/// drawing, oldest first: every window frame before that one is at or
 	/// below it ([`Self::gpu_behind`]).
 	frames_before:            [u64; FRAMES_BEHIND + 1],
+	/// Work committed by the end of the last window frame: once it ran, the
+	/// GPU reads none of its targets ([`Self::doze`]).
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	pub(crate) frame_work:    u64,
 	/// `Warm::ready_epoch` observed when the last window frame skipped an
 	/// effect still compiling in phase 2; `Some(_)` causes
 	/// [`Self::pipelines_landed`] to report once a background shader lands.
@@ -1444,11 +1514,11 @@ fn sampled_shader(
 /// A pipeline of the 2D renderer: vertices from their index alone, no
 /// culling, no depth.
 struct Spec<'a> {
-	label:    &'a str,
+	label:    &'static str,
 	layout:   &'a gpu::Layout,
 	module:   &'a gpu::Shader,
-	vs:       &'a str,
-	fs:       &'a str,
+	vs:       &'static str,
+	fs:       &'static str,
 	format:   Format,
 	blend:    Option<Blend>,
 	topology: Topology,
@@ -1464,7 +1534,7 @@ struct Spec<'a> {
 
 impl<'a> Spec<'a> {
 	const fn paint(
-		label: &'a str,
+		label: &'static str,
 		layout: &'a gpu::Layout,
 		module: &'a gpu::Shader,
 		format: Format,
@@ -1482,6 +1552,21 @@ impl<'a> Spec<'a> {
 			samples,
 			pathless: false,
 		}
+	}
+
+	/// Leaves the pipeline for [`Later`]. One the driver rejects then is no
+	/// fault of the window that happens to open meanwhile, only of one that
+	/// draws with it.
+	#[cfg(native)]
+	fn later(&self, device: &gpu::Device) -> Later {
+		let Self { label, vs, fs, format, blend, topology, samples, pathless, .. } = *self;
+		let (device, layout, module) = (device.clone(), self.layout.clone(), self.module.clone());
+		Later::new(move || {
+			let (layout, module) = (&layout, &module);
+			let spec =
+				Spec { label, layout, module, vs, fs, format, blend, topology, samples, pathless };
+			device.effect_pipeline(&spec.desc())
+		})
 	}
 
 	/// The pipeline to create.
@@ -1512,7 +1597,7 @@ impl<'a> Spec<'a> {
 impl Pipelines {
 	/// The built-in pipelines; the registered filters and paints come with
 	/// [`Self::sync_custom`].
-	pub(crate) fn new(device: &gpu::Device) -> Self {
+	pub(crate) fn new(device: &gpu::Device, defers: bool) -> Self {
 		let _span = tracing::debug_span!("pipelines").entered();
 		if !crate::path::PathStore::supported(device) {
 			tracing::info!(
@@ -1561,6 +1646,7 @@ impl Pipelines {
 			TARGET_FORMAT,
 			1,
 			build_paints,
+			defers,
 		);
 		let extract_1x = device.pipeline(
 			&Spec {
@@ -1602,6 +1688,8 @@ impl Pipelines {
 			extract_1x,
 			extract_2x,
 			msaa: None,
+			#[cfg(native)]
+			capturing: false,
 			drawables: Vec::new(),
 			blit: HashMap::default(),
 			blit_over: HashMap::default(),
@@ -1615,6 +1703,23 @@ impl Pipelines {
 		#[cfg(target_os = "ios")]
 		pipes.prepare_drawable(device, Format::Bgra8, 1);
 		pipes
+	}
+
+	/// Whether the driver built the pipelines every window draws its boxes
+	/// and text with. Without them no frame can present.
+	///
+	/// # Errors
+	/// The driver refused one: `device`'s first fault nobody took.
+	pub(crate) fn usable(&self, device: &gpu::Device) -> Result<(), gpu::Error> {
+		let Raster { rect, fill, text, .. } = &self.base;
+		if ![rect, fill, text].into_iter().any(gpu::Pipeline::is_void) {
+			return Ok(());
+		}
+		Err(device.faults().take_since(0).unwrap_or_else(|| {
+			gpu::Error::Gpu(
+				stencil_i18n::tr!("error.a_pass_draws_with_a_pipeline_the_gpu").into_owned(),
+			)
+		}))
 	}
 
 	/// The bindings that sample `texture`, for a draw of the primitive and
@@ -1642,8 +1747,8 @@ impl Pipelines {
 	/// With `eager`, new filter pipelines start building on the user pool
 	/// immediately and custom paints build synchronously (or adopt ready
 	/// Direct3D 11 phase-2 paints without blocking while phase 2 runs); with
-	/// `!eager` (Direct3D 11 phase 1), only slots are recorded so phase 2
-	/// compiles custom filters and paints after frame 1.
+	/// `!eager` (phase 1 on Direct3D 11 and on a device that defers), only
+	/// slots are recorded, and phase 2 compiles custom filters and paints.
 	pub(crate) fn sync_custom_inner(&mut self, device: &gpu::Device, eager: bool) {
 		#[cfg(not(native))]
 		let _ = eager;
@@ -1684,10 +1789,10 @@ impl Pipelines {
 					raster.sync_d3d11_paints_ready(&shared);
 				}
 				if let Some(msaa) = &mut self.msaa {
-					msaa.sync_paints(device, &self.main_layout);
+					msaa.sync_paints(device, &self.main_layout, false);
 				}
 				for raster in self.drawables.iter_mut().filter(|r| r.samples > 1) {
-					raster.sync_paints(device, &self.main_layout);
+					raster.sync_paints(device, &self.main_layout, false);
 				}
 				return;
 			}
@@ -1711,16 +1816,17 @@ impl Pipelines {
 				raster.sync_d3d11_paints_ready(&shared);
 			}
 			if let Some(msaa) = &mut self.msaa {
-				msaa.sync_paints(device, &self.main_layout);
+				msaa.sync_paints(device, &self.main_layout, false);
 			}
 			for raster in self.drawables.iter_mut().filter(|r| r.samples > 1) {
-				raster.sync_paints(device, &self.main_layout);
+				raster.sync_paints(device, &self.main_layout, false);
 			}
 			return;
 		}
-		self.base.sync_paints(device, &self.main_layout);
+		// Phase 2 has its list by now: a later paint is built here.
+		self.base.sync_paints(device, &self.main_layout, false);
 		for raster in self.msaa.iter_mut().chain(&mut self.drawables) {
-			raster.sync_paints(device, &self.main_layout);
+			raster.sync_paints(device, &self.main_layout, false);
 		}
 	}
 
@@ -1846,13 +1952,13 @@ impl Pipelines {
 
 	/// Whether a frame drawing a non-essential effect should skip it rather
 	/// than stall the UI thread on a cold compile while phase-2 background
-	/// warming ([`Self::warm_rest`]) is still compiling it. Offscreen / test
-	/// paths (which never enter background warming) return `false` and
-	/// compile synchronously on first use.
+	/// warming ([`Self::warm_rest`]) is still compiling it. Kept pixels
+	/// ([`Renderer::kept`]) and devices nobody warms (offscreen, tests) never
+	/// skip: they compile it on first use.
 	#[cfg_attr(not(native), expect(clippy::unused_self, clippy::missing_const_for_fn))]
 	pub(crate) fn warming(&self) -> bool {
 		#[cfg(native)]
-		return self.warm.warming();
+		return !self.capturing && self.warm.warming();
 		#[cfg(not(native))]
 		false
 	}
@@ -1907,10 +2013,15 @@ impl Pipelines {
 			.chain(&self.msaa)
 			.chain(&self.drawables)
 		{
-			let state = |paints: &[Option<gpu::Pipeline>]| {
+			let state = |paints: &[Option<Later>]| {
 				paints
 					.get(kind.slot())
 					.and_then(Option::as_ref)
+					.and_then(|paint| {
+						paint
+							.ready()
+							.or_else(|| (!self.warming()).then(|| paint.get()))
+					})
 					.map_or(EffectState::Pending, EffectState::pipeline)
 			};
 			let full = state(&raster.paints);
@@ -2160,14 +2271,15 @@ impl Pipelines {
 		self.begin_warming();
 	}
 
-	/// Phase 2 of the warm-up (runs in the background after the device is
-	/// published and the window shows its first frame, once phase 1 left it
+	/// Phase 2 of the warm-up (runs in the background once the device is
+	/// published, beside the window's first frames, where phase 1 left it
 	/// effects: [`Self::begin_warming`]): compiles glass, registered custom
-	/// filters, SVG filter graph and turbulence, and on Direct3D 11 (the
-	/// only Windows backend that defers) also custom paints, render-node
-	/// (3D model) pipelines and MSAA (`sample`-interpolated) raster
-	/// variants, without delaying startup. Notifies windows as each effect
-	/// lands so any frame that skipped an effect redraws at once.
+	/// filters, SVG filter graph and turbulence, on Vulkan also custom paints
+	/// and the blend modes frames seldom draw ([`Later`]), and on Direct3D 11
+	/// custom paints, render-node (3D model) pipelines and MSAA
+	/// (`sample`-interpolated) raster variants, without delaying startup.
+	/// Notifies windows as each effect lands so any frame that skipped an
+	/// effect redraws at once.
 	#[cfg(native)]
 	pub(crate) fn warm_rest(&self, device: &gpu::Device) {
 		let _span = tracing::debug_span!("warm_rest").entered();
@@ -2206,6 +2318,8 @@ impl Pipelines {
 			#[cfg(windows)]
 			Paint(Arc<CustomPaint>),
 			Filter(Arc<CustomFilter>),
+			/// And whether frames leave out what draws with it until then.
+			Later(Later, bool),
 			Graph,
 			Turbulence,
 			#[cfg(all(windows, feature = "custom-gpu"))]
@@ -2219,13 +2333,17 @@ impl Pipelines {
 		#[cfg(windows)]
 		tasks.extend(pipes.warm.paints.lock().iter().cloned().map(Task::Paint));
 		tasks.extend(filters.into_iter().map(Task::Filter));
+		let deferred = pipes.base.deferred();
+		tasks.extend(deferred.map(|(later, left_out)| Task::Later(later.clone(), left_out)));
 		tasks.push(Task::Graph);
 		tasks.push(Task::Turbulence);
-		#[cfg(all(windows, feature = "custom-gpu"))]
-		tasks.push(Task::Nodes);
 		#[cfg(windows)]
-		tasks.push(Task::Msaa);
-		stencil_thread::fan_out(stencil_thread::Qos::User, tasks, |task| match task {
+		if device.info().api == gpu::Api::Direct3D11 {
+			#[cfg(feature = "custom-gpu")]
+			tasks.push(Task::Nodes);
+			tasks.push(Task::Msaa);
+		}
+		let run = |task: Task| match task {
 			Task::Glass => {
 				pipes.glass(device);
 				pipes.warm.notify_ready();
@@ -2238,6 +2356,12 @@ impl Pipelines {
 			Task::Filter(filter) => {
 				filter.pipeline(device, &pipes.filter_layout);
 				pipes.warm.notify_ready();
+			},
+			Task::Later(later, left_out) => {
+				later.get();
+				if left_out {
+					pipes.warm.notify_ready();
+				}
 			},
 			Task::Graph => {
 				pipes.graph_filter(device);
@@ -2256,7 +2380,22 @@ impl Pipelines {
 			Task::Msaa => {
 				build_msaa();
 			},
-		});
+		};
+		if pipes.base.defers {
+			// On a phone, one thread per core takes frames from a chat scrolled
+			// in these seconds. Two don't, but take longer.
+			let tasks = Mutex::new(tasks.into_iter());
+			stencil_thread::fan_out(stencil_thread::Qos::User, 0..2, |_| {
+				loop {
+					let Some(task) = tasks.lock().next() else {
+						break;
+					};
+					run(task);
+				}
+			});
+		} else {
+			stencil_thread::fan_out(stencil_thread::Qos::User, tasks, run);
+		}
 		// Clear the warming flag before the final notify so a waking window
 		// sees every deferred pipeline as ready.
 		pipes
@@ -2285,7 +2424,7 @@ impl Pipelines {
 			let mut raster = slot(&self.warm.rasters, (TARGET_FORMAT, samples))
 				.get_or_init(build)
 				.clone();
-			raster.sync_paints(device, &self.main_layout);
+			raster.sync_paints(device, &self.main_layout, false);
 			return raster;
 		}
 		build()
@@ -2348,7 +2487,7 @@ impl Pipelines {
 				self.drawables.push(raster);
 				return;
 			}
-			raster.sync_paints(device, &self.main_layout);
+			raster.sync_paints(device, &self.main_layout, false);
 			self.drawables.push(raster);
 		}
 	}
@@ -2462,7 +2601,7 @@ struct CompactRaster {
 	path:         gpu::Pipeline,
 	painted_path: gpu::Pipeline,
 	path_atlas:   gpu::Pipeline,
-	paints:       Vec<Option<gpu::Pipeline>>,
+	paints:       Vec<Option<Later>>,
 	composites:   [(BlendMode, gpu::Pipeline); 7],
 }
 
@@ -2533,6 +2672,7 @@ impl Raster {
 	#[cfg(windows)]
 	fn d3d11_target(&self, format: Format, samples: u32) -> Self {
 		let target = |p: &gpu::Pipeline| p.d3d11_target(format, samples);
+		let later = |p: &Later| Later::Built(target(p.get()));
 		Self {
 			format,
 			samples,
@@ -2560,16 +2700,11 @@ impl Raster {
 			shadow_sharp: target(&self.shadow_sharp),
 			shadow_simple: target(&self.shadow_simple),
 			comp_normal: target(&self.comp_normal),
-			comp_blend: target(&self.comp_blend),
-			comp_source_out: target(&self.comp_source_out),
-			comp_screen: target(&self.comp_screen),
-			comp_exclusion: target(&self.comp_exclusion),
-			comp_xor: target(&self.comp_xor),
-			comp_knockout: target(&self.comp_knockout),
 			comp_mask: target(&self.comp_mask),
-			comp_plus: target(&self.comp_plus),
+			seldom: self.seldom.each_ref().map(later),
 			filter: target(&self.filter),
-			paints: self.paints.iter().map(|p| p.as_ref().map(target)).collect(),
+			paints: self.paints.iter().map(|p| p.as_ref().map(later)).collect(),
+			defers: false,
 		}
 	}
 
@@ -2592,6 +2727,7 @@ impl Raster {
 			format,
 			samples,
 			true,
+			false,
 		)
 	}
 
@@ -2604,6 +2740,7 @@ impl Raster {
 		format: Format,
 		samples: u32,
 		build_paints: bool,
+		defers: bool,
 	) -> Self {
 		let _span = tracing::debug_span!("raster_pipelines", ?format, samples).entered();
 		let prim_module = sampled_shader(
@@ -2852,9 +2989,9 @@ impl Raster {
 		// Built at once where the API compiles them on the CPU: Direct3D
 		// takes seconds for these large shaders, and one after another on the
 		// main thread they held back a window's first frame by their sum.
-		const SHARED: usize = 21;
+		const CORE: usize = 14;
 		const NARROW: usize = 6;
-		let shared: [Spec<'_>; SHARED] = [
+		let core: [Spec<'_>; CORE] = [
 			prim,
 			prim_pathless,
 			comp_pathless,
@@ -2867,43 +3004,45 @@ impl Raster {
 			shadow_sharp,
 			shadow_simple,
 			comp_normal,
-			comp_blend,
-			comp_source_out,
-			comp_screen,
-			comp_exclusion,
-			comp_xor,
-			comp_knockout,
 			comp_mask,
-			comp_plus,
 			filter,
 		];
-		let (built, narrow) = if samples == 1 {
-			let narrow: [Spec<'_>; NARROW] = [
-				comp_blit,
-				comp_edge_blit,
-				comp_linear_mask,
-				comp_rrect,
-				comp_backdrop,
-				comp_backdrop_punch,
-			];
-			let specs: [&Spec<'_>; SHARED + NARROW] = std::array::from_fn(|i| {
-				if i < SHARED {
-					&shared[i]
-				} else {
-					&narrow[i - SHARED]
-				}
-			});
-			let mut built = device.pipelines(specs.map(Spec::desc)).into_iter();
-			let mut next = |_| built.next().expect("one pipeline per spec");
-			let shared: [_; SHARED] = std::array::from_fn(&mut next);
-			let [blit, edge_blit, linear_mask, rrect, backdrop, backdrop_punch] =
-				std::array::from_fn(&mut next);
-			let narrow =
-				NarrowRaster { blit, edge_blit, linear_mask, rrect, backdrop, backdrop_punch };
-			(shared, Some(Box::new(narrow)))
-		} else {
-			(device.pipelines(shared.each_ref().map(Spec::desc)), None)
-		};
+		// The other blend modes, in the order of [`seldom`].
+		let seldom: [Spec<'_>; SELDOM] = [
+			comp_knockout,
+			comp_plus,
+			comp_xor,
+			comp_screen,
+			comp_blend,
+			comp_source_out,
+			comp_exclusion,
+		];
+		let narrow = (samples == 1).then_some([
+			comp_blit,
+			comp_edge_blit,
+			comp_linear_mask,
+			comp_rrect,
+			comp_backdrop,
+			comp_backdrop_punch,
+		]);
+		#[cfg(native)]
+		let deferred = defers.then(|| seldom.each_ref().map(|spec| spec.later(device)));
+		#[cfg(not(native))]
+		let deferred: Option<[Later; SELDOM]> = None;
+		let mut specs = core
+			.iter()
+			.chain(narrow.iter().flatten())
+			.chain(deferred.is_none().then_some(&seldom).into_iter().flatten());
+		let mut count = 0;
+		let descs: [_; CORE + NARROW + SELDOM] = std::array::from_fn(|_| {
+			let spec = specs.next();
+			count += usize::from(spec.is_some());
+			spec.unwrap_or(&core[0]).desc()
+		});
+		let mut built = [const { None }; CORE + NARROW + SELDOM];
+		device.pipelines_into(&descs[..count], &mut built[..count]);
+		let mut built = built.into_iter().flatten();
+		let mut next = |_| built.next().expect("one pipeline per spec");
 		let [
 			prim,
 			prim_pathless,
@@ -2917,16 +3056,15 @@ impl Raster {
 			shadow_sharp,
 			shadow_simple,
 			comp_normal,
-			comp_blend,
-			comp_source_out,
-			comp_screen,
-			comp_exclusion,
-			comp_xor,
-			comp_knockout,
 			comp_mask,
-			comp_plus,
 			filter,
-		] = built;
+		]: [_; CORE] = std::array::from_fn(&mut next);
+		let narrow = narrow.map(|_| {
+			let [blit, edge_blit, linear_mask, rrect, backdrop, backdrop_punch]: [_; NARROW] =
+				std::array::from_fn(&mut next);
+			Box::new(NarrowRaster { blit, edge_blit, linear_mask, rrect, backdrop, backdrop_punch })
+		});
+		let seldom = deferred.unwrap_or_else(|| std::array::from_fn(|i| Later::Built(next(i))));
 		let mut raster = Self {
 			format,
 			samples,
@@ -2946,19 +3084,14 @@ impl Raster {
 			shadow_sharp,
 			shadow_simple,
 			comp_normal,
-			comp_blend,
-			comp_source_out,
-			comp_screen,
-			comp_exclusion,
-			comp_xor,
-			comp_knockout,
 			comp_mask,
-			comp_plus,
+			seldom,
 			filter,
 			paints: Vec::new(),
+			defers,
 		};
 		if build_paints {
-			raster.sync_paints(device, main_layout);
+			raster.sync_paints(device, main_layout, defers);
 		}
 		raster
 	}
@@ -2976,14 +3109,17 @@ impl Raster {
 			if slot.is_none()
 				&& let Some(ready) = paint.ready()
 			{
-				*slot = Some(ready.d3d11_target(self.format, 1));
+				*slot = Some(Later::Built(ready.d3d11_target(self.format, 1)));
 			}
 		}
 	}
 
 	/// Builds each newly registered `paint_main` for general primitives
-	/// and, on llvmpipe, for rounded fills without paths or shape clips.
-	fn sync_paints(&mut self, device: &gpu::Device, main_layout: &gpu::Layout) {
+	/// and, on llvmpipe, for rounded fills without paths or shape clips; with
+	/// `defer`, phase 2 of the warm-up does.
+	fn sync_paints(&mut self, device: &gpu::Device, main_layout: &gpu::Layout, defer: bool) {
+		#[cfg(not(native))]
+		let _ = defer;
 		let built_from = self
 			.paints
 			.iter()
@@ -3001,6 +3137,25 @@ impl Raster {
 			compact.paints.resize(end, None);
 			compact.paints[built_from..].iter_mut()
 		});
+		#[cfg(native)]
+		if defer {
+			for (slot, (label, wgsl)) in self.paints[built_from..].iter_mut().zip(paints) {
+				let later = |fs, pathless| {
+					let (device, layout, wgsl) = (device.clone(), main_layout.clone(), wgsl.clone());
+					Later::new(move || {
+						let source = format!("{PRIM_SOURCE}{wgsl}");
+						let module = sampled_shader(&device, label, &source, samples, true);
+						let paint = Spec::paint(label, &layout, &module, format, samples);
+						device.effect_pipeline(&Spec { fs, pathless, ..paint }.desc())
+					})
+				};
+				if let Some(fill) = fills.next() {
+					*fill = Some(later("fs_painted_fill", true));
+				}
+				*slot = Some(later("fs_prim", false));
+			}
+			return;
+		}
 		// Pair each registration with both of its slots before dispatching.
 		// On Vulkan building even a few paints serially can dominate startup.
 		let jobs = self.paints[built_from..]
@@ -3012,15 +3167,15 @@ impl Raster {
 					let module =
 						sampled_shader(device, label, &format!("{PRIM_SOURCE}{wgsl}"), samples, true);
 					let spec = Spec::paint(label, main_layout, &module, format, samples);
-					*slot = Some(if let Some(fill) = fill {
+					*slot = Some(Later::Built(if let Some(fill) = fill {
 						let compact = Spec { fs: "fs_painted_fill", pathless: true, ..spec };
 						let full = device.effect_pipeline(&spec.desc());
 						let small = device.effect_pipeline(&compact.desc());
-						*fill = Some(small);
+						*fill = Some(Later::Built(small));
 						full
 					} else {
 						device.effect_pipeline(&spec.desc())
-					});
+					}));
 				}
 			});
 		#[cfg(native)]
@@ -3057,6 +3212,21 @@ impl Raster {
 			.expect("only single-sample surfaces plan narrow composites")
 	}
 
+	/// Its pipelines still to be built, those likelier to be drawn first, and
+	/// whether frames leave out what draws with one until then: a paint, but
+	/// no blend mode.
+	#[cfg(native)]
+	fn deferred(&self) -> impl Iterator<Item = (&Later, bool)> {
+		let compact = self.compact.iter().flat_map(|compact| &compact.paints);
+		let paints = self.paints.iter().chain(compact).flatten();
+		self
+			.seldom
+			.iter()
+			.map(|later| (later, false))
+			.chain(paints.map(|later| (later, true)))
+			.filter(|(later, _)| later.ready().is_none())
+	}
+
 	/// First (usually only) pipeline of a draw with `p`.
 	pub(crate) fn pipeline(&self, p: Pipe) -> &gpu::Pipeline {
 		match p {
@@ -3069,7 +3239,8 @@ impl Raster {
 			Pipe::PaintedFill(None) => &self.compact.as_ref().unwrap().fill,
 			Pipe::PaintedFill(Some(kind)) => self.compact.as_ref().unwrap().paints[kind.slot()]
 				.as_ref()
-				.expect("registered compact paint"),
+				.expect("registered compact paint")
+				.get(),
 			Pipe::CompactComp(mode) => self.compact.as_ref().unwrap().composite(mode),
 			Pipe::CompPathless => &self.comp_pathless,
 			Pipe::CompBlit => &self.narrow().blit,
@@ -3089,19 +3260,16 @@ impl Raster {
 			Pipe::ShadowSharp => &self.shadow_sharp,
 			Pipe::ShadowSimple => &self.shadow_simple,
 			Pipe::Comp(BlendMode::Normal) => &self.comp_normal,
-			Pipe::Comp(BlendMode::SourceOut) => &self.comp_source_out,
-			Pipe::Comp(BlendMode::Screen) => &self.comp_screen,
-			Pipe::Comp(BlendMode::Exclusion) => &self.comp_exclusion,
-			Pipe::Comp(BlendMode::Xor) => &self.comp_xor,
-			Pipe::Comp(BlendMode::DestinationOut) => &self.comp_knockout,
 			Pipe::Comp(BlendMode::DestinationIn) => &self.comp_mask,
-			Pipe::Comp(BlendMode::Plus) => &self.comp_plus,
-			Pipe::Comp(_) => &self.comp_blend,
+			Pipe::Comp(mode) => {
+				let slot = seldom(mode).expect("the modes above have no slot");
+				self.seldom[slot].get()
+			},
 			Pipe::Paint(kind) => self
 				.paints
 				.get(kind.slot())
 				.and_then(Option::as_ref)
-				.unwrap_or(&self.prim),
+				.map_or(&self.prim, Later::get),
 		}
 	}
 }
@@ -3554,6 +3722,15 @@ impl Shared {
 }
 
 impl Renderer {
+	/// How long after a window frame to first run [`Self::trim_fragments`]
+	/// when no other frame does: its retained pixels may then go if the
+	/// system runs short ([`Self::doze`]). Longer than a caret's blink.
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	pub const FIRST_TRIM: std::time::Duration = std::time::Duration::from_secs(1);
+	/// How long after a window frame to first run [`Self::trim_fragments`]
+	/// when no other frame does.
+	#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+	pub const FIRST_TRIM: std::time::Duration = Self::REST;
 	/// How long after a window frame to run [`Self::trim_fragments`] when no
 	/// other frame does.
 	pub const REST: std::time::Duration = crate::canvas::SPARE_AGE;
@@ -3623,6 +3800,8 @@ impl Renderer {
 			scratch: Vec::new(),
 			fragments: Fragments::default(),
 			ended: None,
+			#[cfg(any(target_os = "macos", target_os = "ios"))]
+			doze_due: None,
 			gpu_timer: None,
 			offscreen: None,
 			drawn: None,
@@ -3639,6 +3818,8 @@ impl Renderer {
 			held: None,
 			waited_ms: 0.0,
 			frames_before: [0; FRAMES_BEHIND + 1],
+			#[cfg(any(target_os = "macos", target_os = "ios"))]
+			frame_work: 0,
 			#[cfg(native)]
 			pending_pipeline_epoch: None,
 			#[cfg(native)]
@@ -4020,6 +4201,14 @@ impl Renderer {
 	/// would go, to run this again then (`None`: none is left). What a window
 	/// frame leaves behind is due [`Self::REST`] after it. Between frames.
 	pub fn trim_fragments(&mut self) -> Option<std::time::Duration> {
+		self.trim_fragments_at(web_time::Instant::now())
+	}
+
+	/// [`Self::trim_fragments`] at `now`.
+	pub(crate) fn trim_fragments_at(
+		&mut self,
+		now: web_time::Instant,
+	) -> Option<std::time::Duration> {
 		// Trimming waits for the courier: a window waiting for it draws
 		// nothing this turn, and trims on the turn that draws.
 		if self.submitting() {
@@ -4028,12 +4217,45 @@ impl Renderer {
 		self.finish_shown();
 		#[cfg(target_os = "macos")]
 		self.hand_back();
-		let now = web_time::Instant::now();
 		let hidden = self.fragments.trim(&self.sh, now);
+		#[cfg(any(target_os = "macos", target_os = "ios"))]
+		let doze = self.doze(now);
+		#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+		let doze = None;
 		let rest = self.trim_pools(now);
 		// After the canvases: the targets they held are spare now.
 		let spare = self.trim_spares(now);
-		[hidden, rest, spare].into_iter().flatten().min()
+		[hidden, doze, rest, spare].into_iter().flatten().min()
+	}
+
+	/// Whether no window frame was handed over for [`Self::REST`] and
+	/// [`Self::trim_fragments`] let go of what the last one left.
+	#[cfg(target_os = "macos")]
+	pub const fn at_rest(&self) -> bool {
+		self.ended.is_none() && self.drawn.is_none()
+	}
+
+	/// Once no window frame was handed over for [`Self::FIRST_TRIM`] at `now`
+	/// and the GPU ran the last one, lets the system take the retained frame's
+	/// memory if it runs short: the window shows its own copy, so an idle
+	/// one needs it only to redraw less next time. Returns how long until
+	/// then, or until to look again while the GPU runs it (`None`: done).
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	pub(crate) fn doze(&mut self, now: web_time::Instant) -> Option<std::time::Duration> {
+		let due = self.doze_due?;
+		if self.drawn.is_some() {
+			return None;
+		}
+		let left = due.saturating_duration_since(now);
+		if !left.is_zero() {
+			return Some(left);
+		}
+		if self.root.device.completed() < self.frame_work {
+			return Some(Self::FIRST_TRIM);
+		}
+		self.doze_due = None;
+		self.root.doze();
+		None
 	}
 
 	/// Once no window frame was handed over for [`Self::REST`] at `now`, puts
@@ -4069,11 +4291,17 @@ impl Renderer {
 	}
 
 	/// After trimming a hidden window with no more submissions, wake it
-	/// once the GPU has finished with its retired imported images. The
-	/// owner can then trim again to finish handing those images back.
+	/// once the GPU has finished with its retired imported images and its
+	/// last frame. The owner can then trim again to finish handing those
+	/// images back and let the system take the retained frame
+	/// ([`Self::doze`]).
 	#[cfg(target_os = "macos")]
-	pub fn when_images_idle(&mut self, wake: impl FnOnce() + Send + 'static) -> bool {
-		shared_mut(&mut self.sh).externals.when_idle(wake)
+	pub fn when_gpu_idle(&mut self, wake: impl FnOnce() + Send + 'static) -> bool {
+		let waits = self.doze_due.is_some()
+			&& self.drawn.is_none()
+			&& self.root.device.completed() < self.frame_work;
+		let frame = waits.then_some(self.frame_work);
+		shared_mut(&mut self.sh).externals.when_idle(frame, wake)
 	}
 
 	/// Releases at once what [`Self::trim_fragments`] lets go of with time,
@@ -4103,6 +4331,10 @@ impl Renderer {
 		self.ended = None;
 		discard(self.multisampled.take());
 		let now = web_time::Instant::now();
+		#[cfg(any(target_os = "macos", target_os = "ios"))]
+		if let Some(due) = &mut self.doze_due {
+			*due = now;
+		}
 		if self.drawn.is_some() {
 			self.root.release_targets(&self.sh, now);
 		} else {
@@ -4659,7 +4891,24 @@ impl Renderer {
 			}
 		}
 		let out = Offscreen { target: copy.src, size: copy.size, then: Some(copy) };
-		self.draw_into(gpu, scene, &mut Inkless, out, 1.0, Rgba::TRANSPARENT);
+		self.kept(|r| r.draw_into(gpu, scene, &mut Inkless, out, 1.0, Rgba::TRANSPARENT));
+	}
+
+	/// Runs `draw`, whose pixels are kept (a side render's, a glyph's in the
+	/// atlas). Where windows open without some pipelines ([`Raster::defers`]),
+	/// it builds those it draws with.
+	fn kept<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
+		#[cfg(native)]
+		{
+			let pipes = &mut shared_mut(&mut self.sh).pipes;
+			pipes.capturing = pipes.base.defers;
+		}
+		let drawn = draw(self);
+		#[cfg(native)]
+		{
+			shared_mut(&mut self.sh).pipes.capturing = false;
+		}
+		drawn
 	}
 
 	/// Draws and submits a window frame of `scene` into `out.target`, the
@@ -5177,6 +5426,11 @@ impl Renderer {
 	fn end_canvases(&mut self, at: web_time::Instant) {
 		let frame = self.sh.frame;
 		self.ended = Some(at);
+		#[cfg(any(target_os = "macos", target_os = "ios"))]
+		{
+			self.frame_work = self.root.device.committed();
+			self.doze_due = Some(at + Self::FIRST_TRIM);
+		}
 		self.trim_spares(web_time::Instant::now());
 		self.root.end_frame(&self.sh, frame, at);
 		self.fragments.end_frame(&self.sh, frame, at, true);
@@ -5228,8 +5482,8 @@ impl Renderer {
 		// once submitted.
 		self.settle(gpu);
 		let i = self.scratch_for(&gpu.device, px);
-		let (mut rendered, views) =
-			plan_into(&mut self.sh, &mut self.fragments, &mut self.scratch[i].canvas, gpu, Frame {
+		let (mut rendered, views) = self.kept(|r| {
+			plan_into(&mut r.sh, &mut r.fragments, &mut r.scratch[i].canvas, gpu, Frame {
 				scene,
 				glyphs,
 				px,
@@ -5238,7 +5492,8 @@ impl Renderer {
 				window: false,
 				compose: Compose::Canvas,
 				encoding: Encoding::Here,
-			});
+			})
+		});
 		let mut commands = rendered.take_commands(&gpu.device);
 		let canvas = &mut self.scratch[i].canvas;
 		if rendered.upload_failed || !canvas.upload(&self.sh) {
@@ -5623,6 +5878,42 @@ mod tests {
 		}
 	}
 
+	/// Pipelines of `gpu` whose text pipeline its driver refused.
+	#[cfg(native)]
+	fn without_text(gpu: &Gpu) -> Pipelines {
+		let device = &gpu.device;
+		let mut pipes = Pipelines::new(device, false);
+		let broken = device.shader("broken text", "not a shader");
+		pipes.base.text = device.pipeline(
+			&Spec {
+				label:    "stencil text",
+				layout:   &pipes.main_layout,
+				module:   &broken,
+				vs:       "vs_prim",
+				fs:       "fs_text",
+				format:   TARGET_FORMAT,
+				blend:    Some(Blend::OVER),
+				topology: Topology::TriangleStrip,
+				samples:  1,
+				pathless: true,
+			}
+			.desc(),
+		);
+		pipes
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn a_warm_reports_that_the_driver_refused_what_every_window_draws_with() {
+		let gpu = Gpu::new().unwrap();
+		let pipes = without_text(&gpu);
+		*gpu.pipelines.lock() = Some(pipes);
+		let error = gpu.warm().unwrap_err().to_string();
+		assert!(error.contains("broken text"), "not the compiler's own error: {error}");
+		// Still refused once something else took that error.
+		assert!(gpu.warm().is_err());
+	}
+
 	#[cfg(native)]
 	#[test]
 	fn every_renderer_pipeline_builds_on_the_active_backend() {
@@ -5654,7 +5945,7 @@ mod tests {
 			spatial: Some(crate::Spatial::default()),
 		});
 		let scope = gpu.error_scope();
-		gpu.warm();
+		gpu.warm().unwrap();
 		gpu.warm_background();
 		let device = &gpu.device;
 		let mut pipes = gpu.pipelines();
@@ -5679,14 +5970,14 @@ mod tests {
 				assert!(
 					raster.paints[paint.slot()]
 						.as_ref()
-						.is_some_and(|p| !p.is_void()),
+						.is_some_and(|p| !p.get().is_void()),
 					"{format:?} {samples}× custom paint"
 				);
 				if let Some(compact) = &raster.compact {
 					assert!(
 						compact.paints[paint.slot()]
 							.as_ref()
-							.is_some_and(|p| !p.is_void()),
+							.is_some_and(|p| !p.get().is_void()),
 						"{format:?} {samples}× compact custom paint"
 					);
 				}
@@ -5951,7 +6242,7 @@ mod tests {
 			passes:  1,
 			spatial: None,
 		});
-		gpu.warm();
+		gpu.warm().unwrap();
 		gpu.warm_background();
 		let first_frame = gpu::PIPELINE_SERIAL.load(std::sync::atomic::Ordering::Relaxed);
 		let warmed = |p: &gpu::Pipeline| {
@@ -5976,7 +6267,12 @@ mod tests {
 				pipes.prepare_drawable(device, format, samples);
 				let raster = pipes.drawable(format, samples);
 				warmed(&raster.prim);
-				warmed(raster.paints[kind.slot()].as_ref().expect("paint warmed"));
+				warmed(
+					raster.paints[kind.slot()]
+						.as_ref()
+						.expect("paint warmed")
+						.get(),
+				);
 				warmed(&pipes.copy(device, format, false, 1));
 				warmed(&pipes.copy(device, format, true, samples));
 			}
@@ -6016,7 +6312,7 @@ mod tests {
 		std::thread::scope(|scope| {
 			let _caller = stencil_thread::Builder::new("warm-caller", stencil_thread::Qos::User)
 				.spawn_scoped(scope, || {
-					gpu.warm();
+					gpu.warm().unwrap();
 					gpu.warm_background();
 					let _ = done.send(());
 				})
@@ -6050,7 +6346,7 @@ mod tests {
 				})
 			})
 			.collect();
-		gpu.warm();
+		gpu.warm().unwrap();
 		gpu.warm_background();
 		let first_frame = gpu::PIPELINE_SERIAL.load(std::sync::atomic::Ordering::Relaxed);
 		let renderer = Renderer::new(&gpu);
@@ -6086,7 +6382,7 @@ mod tests {
 		});
 		// Phase 1 warms core raster + swapchain copies, leaving custom paints,
 		// custom filters, glass, graph, and turbulence for phase 2.
-		gpu.warm();
+		gpu.warm().unwrap();
 		let mut renderer = Renderer::new(&gpu);
 		assert!(renderer.sh.pipes.warming());
 		assert_eq!(renderer.sh.pipes.glass_state(&gpu.device), EffectState::Pending);
@@ -6181,6 +6477,208 @@ mod tests {
 		);
 	}
 
+	/// A warmed device that opens windows before every pipeline is built;
+	/// `None` where the backend never does.
+	#[cfg(native)]
+	fn deferring() -> Option<Gpu> {
+		let gpu = Gpu::with_options(crate::GpuOptions {
+			defer_pipelines: Some(true),
+			..crate::GpuOptions::default()
+		})
+		.expect("GPU device");
+		if !matches!(gpu.api(), gpu::Api::Vulkan | gpu::Api::Metal) {
+			return None;
+		}
+		gpu.warm().unwrap();
+		Some(gpu)
+	}
+
+	/// A paint kind of its own per test: its pipeline is built by nothing else.
+	#[cfg(native)]
+	fn green_paint(label: &'static str) -> Paint {
+		let kind = crate::register_paint(PaintDesc {
+			label,
+			wgsl: "fn paint_main(pr: Prim, p: vec2f, fp: vec2f) -> vec4f { return vec4f(0.0, 1.0, \
+			       0.0, 1.0); }"
+				.into(),
+			encode: None,
+		});
+		Paint::Custom { kind, data: [1.0; 4].into(), tile: None, offset: Vec2::ZERO }
+	}
+
+	/// Phase 2 can take seconds. A window frame before that leaves out a
+	/// custom paint, but other colors would show without a blend mode: it
+	/// builds the one it draws with, alone.
+	#[cfg(native)]
+	#[test]
+	fn a_window_frame_before_phase_2_builds_the_blend_mode_it_draws_with() {
+		// Red, with a green paint over its left half and blue multiplied into
+		// its right half.
+		let mut content = Scene::new(Rgba8::TRANSPARENT);
+		let solid = |r, g, b| Paint::Solid(Rgba::new(r, g, b, 1.0));
+		let all = Rect::new(0.0, 0.0, 8.0, 8.0);
+		content.fill(all, Radii::ZERO, &solid(1.0, 0.0, 0.0));
+		let green = green_paint("held frame paint");
+		content.fill(Rect::new(0.0, 0.0, 4.0, 8.0), Radii::ZERO, &green);
+		let right = Rect::new(4.0, 0.0, 4.0, 8.0);
+		let mut layer = crate::Layer::new(right);
+		layer.blend = BlendMode::Multiply;
+		content.push_layer(layer);
+		content.fill(right, Radii::ZERO, &solid(0.0, 0.0, 1.0));
+		content.pop_layer();
+		// The same drawn into a canvas of its own first.
+		let mut kept = Scene::new(Rgba8::TRANSPARENT);
+		kept.fragment(
+			all,
+			&Arc::new(crate::Fragment {
+				id:      crate::FragmentId::next(),
+				version: 1,
+				size:    all.size(),
+				origin:  Vec2::ZERO,
+				scene:   content.clone(),
+			}),
+		);
+		for scene in [content, kept] {
+			let Some(gpu) = deferring() else {
+				return;
+			};
+			drawn_early(&gpu, &scene);
+		}
+	}
+
+	#[cfg(native)]
+	fn drawn_early(gpu: &Gpu, scene: &Scene) {
+		let mut renderer = Renderer::new(gpu);
+		let left = |renderer: &Renderer| renderer.sh.pipes.base.deferred().count();
+		let deferred = left(&renderer);
+
+		let draw = |renderer: &mut Renderer| {
+			let target = renderer.offscreen_target(&gpu.device, [8, 8], TARGET_FORMAT);
+			renderer.draw_frame(
+				gpu,
+				Placement { size: [8, 8], origin: None, format: TARGET_FORMAT, opaque: None },
+				scene,
+				&mut NoGlyphs,
+				1.0,
+				Rgba::TRANSPARENT,
+				Compose::Present,
+				Encoding::Here,
+			);
+			let drawn = renderer.drawn.take().expect("a window frame");
+			renderer.submit_frame(gpu, &target, drawn, None, None);
+			renderer.end_window_frame();
+			[1, 6].map(|x| {
+				let texel = gpu.device.read_texture(&target, [x, 4, 1, 1]);
+				<[u8; 4]>::try_from(&texel[..]).expect("one texel")
+			})
+		};
+
+		assert_eq!(draw(&mut renderer), [[255, 0, 0, 255], [0, 0, 0, 255]]);
+		assert_eq!(left(&renderer), deferred - 1, "more than the blend mode it draws with was built");
+
+		gpu.warm_background();
+		assert_eq!(left(&renderer), 0);
+		assert!(renderer.pipelines_landed());
+		assert_eq!(draw(&mut renderer), [[0, 255, 0, 255], [0, 0, 0, 255]]);
+
+		// Phase 2 completes the set windows open with alone.
+		let msaa = supported_samples(gpu, 4);
+		if msaa > 1 {
+			let msaa = renderer.sh.pipes.multisampled(&gpu.device, msaa);
+			assert_eq!(msaa.deferred().count(), 0, "an MSAA frame builds what phase 2 did not");
+		}
+	}
+
+	/// 12 × 4 px, green, blue and black once every effect is drawn: a paint, a
+	/// filter graph that turns red into blue, and red multiplied by blue.
+	#[cfg(native)]
+	fn effects(green: &Paint) -> Scene {
+		use stencil_math::Affine2;
+
+		use crate::{Filter, FilterColorSpace, FilterGraph, FilterInput, FilterNode, FilterOp};
+		let part = |x| Rect::new(x, 0.0, 4.0, 4.0);
+		let mut scene = Scene::new(Rgba8::TRANSPARENT);
+		let red = Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0));
+		scene.fill(part(0.0), Radii::ZERO, green);
+		let mut layer = crate::Layer::new(part(4.0));
+		layer.filters.push(Filter::Graph(Arc::new(FilterGraph::new(
+			part(4.0),
+			vec![FilterNode {
+				op:        FilterOp::Flood { color: Rgba::new(0.0, 0.0, 1.0, 1.0) },
+				region:    part(4.0),
+				space:     FilterColorSpace::Srgb,
+				transform: Affine2::IDENTITY,
+			}],
+			FilterInput::Node(0),
+		))));
+		scene.push_layer(layer);
+		scene.fill(part(4.0), Radii::ZERO, &red);
+		scene.pop_layer();
+		scene.fill(part(8.0), Radii::ZERO, &red);
+		let mut layer = crate::Layer::new(part(8.0));
+		layer.blend = BlendMode::Multiply;
+		scene.push_layer(layer);
+		scene.fill(part(8.0), Radii::ZERO, &Paint::Solid(Rgba::new(0.0, 0.0, 1.0, 1.0)));
+		scene.pop_layer();
+		scene
+	}
+
+	/// Nothing draws kept pixels again once an effect lands, so they never
+	/// miss one: a capture's (an SVG background's tile, a transition's
+	/// snapshot), and a glyph's that the atlas holds on to.
+	#[cfg(native)]
+	#[test]
+	fn kept_pixels_drawn_before_phase_2_miss_no_effect() {
+		use crate::{GlyphInstance, GlyphScene};
+
+		struct Svg(Scene);
+		impl GlyphSource for Svg {
+			fn rasterize(&mut self, _: GlyphKey) -> Option<GlyphImage> {
+				None
+			}
+
+			fn scene(&mut self, _: GlyphKey) -> Option<GlyphScene> {
+				let scene = self.0.clone();
+				Some(GlyphScene { width: 12, height: 4, left: 0, top: 4, scene, color: true })
+			}
+		}
+
+		let content = effects(&green_paint("kept paint"));
+		let mut text = Scene::new(Rgba8::TRANSPARENT);
+		let glyph = GlyphInstance { key: GlyphKey(0), x: 0.0, y: 4.0 };
+		text.glyphs(&[glyph], &Paint::Solid(Rgba::WHITE));
+		for scene in [&content, &text] {
+			let Some(gpu) = deferring() else {
+				return;
+			};
+			let mut renderer = Renderer::new(&gpu);
+			assert_eq!(renderer.sh.pipes.graph_state(&gpu.device), EffectState::Pending);
+			let mut glyphs = Svg(content.clone());
+			let image =
+				renderer.render_to_image(&gpu, scene, &mut glyphs, 12, 4, 1.0, Rgba::TRANSPARENT);
+			let at = |x: usize| image.pixels[2 * 12 + x].0;
+			assert_eq!([at(1), at(5), at(9)], [[0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 0, 255]]);
+			assert!(renderer.sh.pipes.warming(), "a window frame would build effects too now");
+		}
+	}
+
+	/// Phase 2 builds what was registered as it began. A paint registered
+	/// later is built by the next frame, which draws it.
+	#[cfg(native)]
+	#[test]
+	fn a_paint_registered_after_the_start_shows_in_the_next_frame() {
+		let Some(gpu) = deferring() else {
+			return;
+		};
+		let mut renderer = Renderer::new(&gpu);
+		let mut scene = Scene::new(Rgba8::TRANSPARENT);
+		let all = Rect::new(0.0, 0.0, 8.0, 8.0);
+		scene.fill(all, Radii::ZERO, &green_paint("late paint"));
+		renderer.render_offscreen(&gpu, &scene, &mut NoGlyphs, 8, 8, 1.0, Rgba::BLACK);
+		assert!(renderer.sh.pipes.warming());
+		assert_eq!(&renderer.offscreen_texels(&gpu)[..4], &[0, 255, 0, 255]);
+	}
+
 	/// Metal's warm-up leaves liquid glass, the filter graph and noise to
 	/// phase 2 ([`Gpu::warm_background`]): compiled cold (after an update)
 	/// they take seconds on Intel Macs, which the window frame first drawing
@@ -6190,7 +6688,7 @@ mod tests {
 	#[test]
 	fn metal_frames_skip_glass_until_phase_2_builds_it_and_then_redraw() {
 		let gpu = Gpu::new().unwrap();
-		gpu.warm();
+		gpu.warm().unwrap();
 		let mut renderer = Renderer::new(&gpu);
 		assert!(renderer.sh.pipes.warming());
 		assert_eq!(renderer.sh.pipes.glass_state(&gpu.device), EffectState::Pending);
@@ -6230,6 +6728,8 @@ mod tests {
 		draw(&mut renderer);
 		assert!(renderer.sh.pipes.warm.glass.get().is_none(), "the frame compiled glass");
 		assert!(renderer.pending_pipeline_epoch.is_some(), "the frame did not skip glass");
+		renderer.render_to_image(&gpu, &scene, &mut NoGlyphs, 16, 16, 1.0, Rgba::TRANSPARENT);
+		assert!(renderer.sh.pipes.warm.glass.get().is_none(), "a capture compiled glass");
 
 		gpu.warm_background();
 		assert!(!renderer.sh.pipes.warming());

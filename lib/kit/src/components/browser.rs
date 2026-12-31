@@ -107,11 +107,10 @@
 //! Policy stays with the app: it hides the page where it must not show at all
 //! ([`Document::set_web_hidden`](stencil_webview::WebDocument::set_web_hidden)
 //! on [`BrowserView::page`]) and says when the page should have keyboard focus
-//! ([`Document::web_focus`](stencil_webview::WebDocument::web_focus)). The page
-//! taking focus itself (a click into it, which the native view keeps from
-//! the document) bubbles from the page area as a `Native` event
-//! ([`WebEvent::Focus`]), where an app with several views makes that one the
-//! active one.
+//! ([`Document::web_focus`](stencil_webview::WebDocument::web_focus)). A press
+//! that focuses the shown page ends its address edit without navigating and
+//! bubbles from the page area as a `Native` event ([`WebEvent::PointerFocus`]).
+//! A page taking focus without a press hands it back to the address field.
 //!
 //! ```ignore
 //! let web = BrowserView::mount(&mut app.ui, panel, Tabs::new(Page::new(url)));
@@ -356,6 +355,7 @@ impl Page {
 			WebEvent::SecurityKey => self.security_key = true,
 			WebEvent::MediaBlocked(hint) => self.media_hint = Some(hint.clone()),
 			WebEvent::Focus(_)
+			| WebEvent::PointerFocus
 			| WebEvent::NewWindow(_)
 			| WebEvent::Snapshot { .. }
 			| WebEvent::SnapshotFailed
@@ -2209,8 +2209,9 @@ fn side_button(doc: &mut Document, root: NodeId, ev: &mut Event) {
 /// the shown page through its history instead of reaching the window (which
 /// switches tabs with it), the way `WebKit` reads it: a positive `deltaX`,
 /// which the platform reports as [`SwipeDirection::Left`], goes back
-/// (`WebViewImpl::swipeWithEvent`). A claimed three-finger swipe passes by:
-/// its `Changed` steps come before its end.
+/// (`WebViewImpl::swipeWithEvent`). It claims the swipe only when the history
+/// goes that way. A claimed three-finger swipe passes by: its `Changed` steps
+/// come before its end.
 fn swipe(doc: &mut Document, root: NodeId, ev: &mut Event) {
 	if ev.swipe_kind != SwipeKind::Fingers {
 		return;
@@ -2229,12 +2230,17 @@ fn swipe(doc: &mut Document, root: NodeId, ev: &mut Event) {
 	if phased || phase != ScrollPhase::Ended {
 		return;
 	}
-	let nav = match ev.swipe {
-		Some(SwipeDirection::Left) => WebNav::Back,
-		Some(SwipeDirection::Right) => WebNav::Forward,
+	let Some(page) = view_ref(doc, root).map(|view| view.tabs.shown()) else {
+		return;
+	};
+	let (nav, goes) = match ev.swipe {
+		Some(SwipeDirection::Left) => (WebNav::Back, page.back),
+		Some(SwipeDirection::Right) => (WebNav::Forward, page.forward),
 		_ => return,
 	};
-	ev.prevent();
+	if goes {
+		ev.prevent();
+	}
 	ev.stop();
 	go(doc, root, Some(nav));
 }
@@ -2748,8 +2754,20 @@ fn reported(doc: &mut Document, root: NodeId, key: u64, ev: &Event) {
 		return;
 	};
 	match event {
-		// The host sees it bubble (see the module docs).
-		WebEvent::Focus(_) => {},
+		WebEvent::PointerFocus | WebEvent::Focus(true) => {
+			if let Some(view) = view_ref(doc, root)
+				&& doc.focused() == Some(view.field)
+			{
+				// A native press never blurs the document's field. Autofocus
+				// or a late reply to a focus request must not discard its edit.
+				if matches!(event, WebEvent::PointerFocus) && view.page() == ev.current {
+					leave(doc, root, false);
+				} else {
+					doc.web_focus(ev.current, false);
+				}
+			}
+		},
+		WebEvent::Focus(false) => {},
 		WebEvent::NewWindow(url) => new_window(doc, root, key, url),
 		WebEvent::Inspector(inspector) => {
 			doc.emit(root, BrowserAction::Inspector(inspector.clone()));
@@ -3190,6 +3208,37 @@ mod tests {
 		key(&mut app, Key::Escape);
 		assert_eq!(app.ui.input_value(field), "https://a.dev/");
 		assert_ne!(app.ui.focused(), Some(field));
+	}
+
+	#[test]
+	fn clicking_the_shown_page_leaves_the_address_without_navigating() {
+		let mut app = app("https://a.dev/");
+		let background = the_view(&app).page();
+		edit(&mut app, |ui, view| view.edit(ui, TabEdit::New));
+		edit(&mut app, |ui, view| view.navigate(ui, "https://b.dev/"));
+		let page = the_view(&app).page();
+		let field = field(&app);
+		edit(&mut app, |ui, view| view.focus_address(ui));
+		input(&mut app, stencil_ui::InputEvent::Text(String::from("rust")));
+		answer(&mut app, "rust", &["rust language"]);
+
+		stencil_webview::deliver(&mut app.ui, page, WebEvent::Focus(false));
+		stencil_webview::deliver(&mut app.ui, background, WebEvent::PointerFocus);
+		// A page still loading can focus its own input without a press.
+		stencil_webview::deliver(&mut app.ui, page, WebEvent::Progress(0.5));
+		stencil_webview::deliver(&mut app.ui, page, WebEvent::Focus(true));
+		assert_eq!(app.ui.take_web_requests(page).focus, Some(false));
+		assert_eq!(app.ui.focused(), Some(field));
+		assert_eq!(app.ui.input_value(field), "rust");
+		assert_eq!(listed(&app), ["rust language"]);
+
+		stencil_webview::deliver(&mut app.ui, page, WebEvent::PointerFocus);
+		assert!(app.ui.web_slot(page).expect("its web view").focused);
+		assert_ne!(app.ui.focused(), Some(field));
+		assert_eq!(app.ui.input_value(field), "https://b.dev/");
+		assert_eq!(the_view(&app).tabs().shown().url, "https://b.dev/");
+		answer(&mut app, "rust", &["rust book"]);
+		assert!(listed(&app).is_empty());
 	}
 
 	#[test]

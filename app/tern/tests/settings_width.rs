@@ -339,13 +339,19 @@ fn agents_settings_load_the_panes_answer_while_a_save_is_stalled() {
 	let (release_tx, release_rx) = flume::bounded(1);
 	let (released_tx, released_rx) = flume::bounded(1);
 	let timeout = Duration::from_secs(3);
-	defaults
-		.save(Wake::new(move || {
-			writing_tx.send(()).unwrap();
-			released_tx
-				.send(release_rx.recv_timeout(timeout).is_ok())
-				.unwrap();
-		}))
+	// Only edits are written: one to a field the state file keeps.
+	let mut saved = settings::Preferences::from(&defaults);
+	let edited = Settings { prefs_width: defaults.prefs_width + 40, ..defaults };
+	edited
+		.save(
+			&mut saved,
+			Wake::new(move || {
+				writing_tx.send(()).unwrap();
+				released_tx
+					.send(release_rx.recv_timeout(timeout).is_ok())
+					.unwrap();
+			}),
+		)
 		.expect("queued settings save");
 	writing_rx
 		.recv_timeout(timeout)

@@ -115,7 +115,6 @@ fn decode_image_from_payload(
 		let alpha = match encoding {
 			ImageStreamEncoding::Jpeg { color_transform } => {
 				let (jw, jh, n_ch, samples) = decode_jpeg_samples(bytes, color_transform)?;
-				validate_dimensions(jw, jh)?;
 				let alpha = decode_mask_8bit(&samples, jw, jh, n_ch, decode_pair);
 				return Ok(PdfImage {
 					width: jw,
@@ -195,7 +194,6 @@ fn decode_image_from_payload(
 		},
 		ImageStreamEncoding::Jpeg { color_transform } => {
 			let (jw, jh, n_ch, samples) = decode_jpeg_samples(bytes, color_transform)?;
-			validate_dimensions(jw, jh)?;
 			let color_space = if let Some(obj) = cs_obj {
 				ColorSpace::parse(obj, resources, xref)?
 			} else if let Some(def) = default_cs {
@@ -419,6 +417,8 @@ fn decode_jpeg_samples(
 		filter:  "DCTDecode".into(),
 		message: "JPEG missing dimensions".into(),
 	})?;
+	// The JPEG frame can disagree with the enclosing PDF image dictionary.
+	validate_dimensions(w as u32, h as u32)?;
 	let input_cs = decoder
 		.input_colorspace()
 		.ok_or_else(|| PdfError::StreamDecode {
@@ -750,7 +750,6 @@ fn decode_soft_mask(smask_obj: &Object, xref: &XRef) -> Result<Option<SoftMaskDa
 	let (sw, sh, alpha) = match encoding {
 		ImageStreamEncoding::Jpeg { color_transform } => {
 			let (jw, jh, ch, samples) = decode_jpeg_samples(&bytes, color_transform)?;
-			validate_dimensions(jw, jh)?;
 			let count = (jw as usize) * (jh as usize);
 			let ch = ch.max(1);
 			let mut a = Vec::with_capacity(count);
@@ -1107,6 +1106,15 @@ mod tests {
 		let resized = resize_mask_bilinear(&[0, 255], 2, 1, 4, 1);
 		assert_eq!(resized.len(), 4);
 		assert!(resized[0] < resized[1] && resized[1] < resized[2] && resized[2] < resized[3]);
+	}
+
+	#[test]
+	fn jpeg_frame_is_checked_before_decoding_pixels() {
+		let mut jpeg = Vec::new();
+		stencil_image::encode_jpeg(8, 8, &[Rgba8::new(20, 40, 60, 255); 64], 95, &mut jpeg).unwrap();
+		let frame = jpeg.windows(2).position(|b| b == [0xff, 0xc0]).unwrap();
+		jpeg[frame + 5..frame + 9].copy_from_slice(&[0x20, 0, 0x20, 0]);
+		assert!(matches!(decode_jpeg_samples(&jpeg, None), Err(PdfError::InvalidPdf(_))));
 	}
 
 	#[test]

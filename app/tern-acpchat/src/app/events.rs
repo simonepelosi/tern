@@ -137,10 +137,16 @@ impl App {
 				if effect == transcript::Effect::Commands {
 					self.draft.completion.commands_changed();
 				}
+				if effect == transcript::Effect::Config {
+					self.refresh_config_overlay();
+				}
 				if let Some(id) = agy_call
 					&& let Some(call) = self.transcript.agy_launch(&id.0)
 				{
 					self.observe_launch(&note.session_id, call, now);
+				}
+				if effect == transcript::Effect::Config {
+					self.save_told_selection(&note.session_id);
 				}
 				if effect == transcript::Effect::Title
 					&& let Some(title) = self.transcript.session.title.clone()

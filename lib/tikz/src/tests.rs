@@ -100,6 +100,32 @@ fn arcs_end_where_their_angles_say() {
 }
 
 #[test]
+fn arc_limits_apply_to_the_sweep_not_the_start_angle() {
+	for src in [
+		r"\draw (1,0) arc (7200:10800:1);",
+		r"\draw (1,0) arc [end angle=0, delta angle=-3600, radius=1];",
+	] {
+		let s = shapes(src);
+		let ends = points(&s[0].segs);
+		assert_eq!(ends.len(), 41);
+		near(ends[40], cm(1.0, 0.0));
+	}
+}
+
+#[test]
+fn excessive_arc_sweeps_are_syntax_errors() {
+	for src in [
+		r"\draw (0,0) arc (0:3601:1);",
+		r"\draw (0,0) arc (0:-1e20:1);",
+		r"\draw (0,0) arc [start angle=0, delta angle=3601, radius=1];",
+		r"\draw (0,0) arc [end angle=0, delta angle=-3601, radius=1];",
+		r"\draw (0,0) arc [start angle=1e308, delta angle=1e308, radius=1];",
+	] {
+		assert!(matches!(render(src), Err(Error::Syntax { .. })), "{src}");
+	}
+}
+
+#[test]
 fn transformations_move_paths_but_not_node_text_size() {
 	let s = shapes(r"\begin{scope}[shift={(1,1)}, scale=2] \draw (0,0) -- (1,0); \end{scope}");
 	let line = points(&s[0].segs);
@@ -141,6 +167,24 @@ fn macros_and_styles_expand() {
 	let stroke = |s: &Shape| s.stroke.as_ref().map(|st| (st.ink, st.width));
 	assert_eq!(stroke(&s[0]), Some((Ink::parse("red", &[]).unwrap(), 0.8)));
 	assert_eq!(stroke(&s[1]), Some((Ink::parse("blue", &[]).unwrap(), 0.8)));
+}
+
+#[test]
+fn labels_and_pins_share_the_nesting_limit() {
+	let labels = shapes(
+		r"\tikzset{every label/.style={draw}}
+		\node[label={[pin=above:B]above:A},label=below:C] {};",
+	);
+	assert_eq!(labels.len(), 3);
+
+	// A finite chain exercises the same node-to-label recursion as a
+	// self-referencing `every label`, even without the depth guard.
+	let mut opts = "pin=above:B".to_owned();
+	for _ in 0..32 {
+		opts = format!("label={{[{opts}]above:A}}");
+	}
+	let src = format!(r"\tikzset{{every label/.style={{draw}}}}\node[{opts}] {{}};");
+	assert!(matches!(render(&src), Err(Error::Syntax { .. })));
 }
 
 #[test]
@@ -223,6 +267,18 @@ fn render_reads_documents_and_reports_what_it_cannot_draw() {
 	);
 	assert!(matches!(render(r"\draw (0,0) -- (1,"), Err(Error::Syntax { .. })));
 	assert!(render(r"\foreach \x in {1,...,30000} \draw (0,0) -- (\x,0);").is_err());
+}
+
+#[test]
+fn huge_grid_span_is_rejected_without_wrapping() {
+	for src in [
+		r"\draw (0,0) grid (1,1e20);",
+		r"\draw (0,0) grid (1e20,1);",
+		r"\draw (0,0) grid (999,1000);",
+	] {
+		assert!(matches!(render(src), Err(Error::Syntax { what: "grid too fine", .. })), "{src}");
+	}
+	assert!(render(r"\draw (0,0) grid (998,1000);").is_ok());
 }
 
 #[test]

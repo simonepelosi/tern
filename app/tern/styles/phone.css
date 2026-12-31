@@ -389,7 +389,10 @@
 			transform: translateX(calc(var(--ph-dw) * -0.3));
 			padding-top: var(--tn-top, 0px);
 			touch-action: pan-y;
+			/* it holds the keyboard for its rows, and rings none of its own: Android's Back
+		   reaches Hosts as Escape, a key, so the drawer it opens is `:focus-visible` */
 			outline: none;
+			box-shadow: none;
 			will-change: transform;
 			transition: transform 0.42s var(--out);
 			/* out of sight and out of reach once the window covered it again
@@ -630,8 +633,10 @@
 			/* Keep the session heading in view when revealing its first tab. */
 			--dw-heading: 44px;
 			scroll-padding-top: var(--dw-heading);
-			/* the list runs under the home indicator, its end scrolling clear */
+			/* the list runs under the home indicator, its end and a revealed tab
+			   scrolling clear */
 			padding: 8px 0 calc(var(--tn-home) + 12px);
+			scroll-padding-bottom: calc(var(--tn-home) + 12px);
 			overflow-y: auto;
 			scrollbar-width: none;
 			&[hidden] {
@@ -639,8 +644,7 @@
 			}
 		}
 
-		/* every session on the host, the current one first: its head, then its
-	   tabs */
+		/* every session on the host, in switcher order: its head, then its tabs */
 		.dw-spaces {
 			display: flex;
 			flex-direction: column;

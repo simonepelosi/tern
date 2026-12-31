@@ -280,6 +280,13 @@ message Request {
   // The window no longer shows a file.
   message Close {
     uint64 handle = 1;
+    // The window's replica (`Reply.Meta.replica`): that copy alone closes.
+    // 0 (an older window): not named, every copy it shows closes.
+    uint64 replica = 2;
+    // The hub may hold unsaved changes the window never showed (the text had
+    // not all come, or the window was catching up with the hub): its user was
+    // not asked about them, so they stay.
+    bool unseen = 3;
   }
   // What a path is: `Reply.Stat`.
   message Stat {
@@ -459,6 +466,10 @@ message Reply {
     uint64 done = 4;
     // The last piece: the text is complete.
     bool last = 5;
+    // The window's replica it is for (`Meta.replica`): a window that closed
+    // the file and opened it again may be sent both texts at once. 0 (an
+    // older hub): not named.
+    uint64 replica = 6;
   }
   // A piece of the file (`Request.Bytes`) or the preview PNG (`Request.Thumbnail`).
   message Bytes {

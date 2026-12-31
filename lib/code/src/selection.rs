@@ -71,13 +71,7 @@ impl CodeView {
 		let prev = std::mem::replace(&mut self.sels, sels);
 		self.sels.clamp(&doc.text);
 		self.snap_selections(Some(&prev));
-		if self.ghost.active.as_ref().is_some_and(|g| {
-			self.sels.len() != 1
-				|| !self.sels.primary().is_empty()
-				|| self.sels.primary().head != g.anchor
-		}) {
-			self.drop_ghost_quiet();
-		}
+		self.drop_ghost_if_detached();
 		if let Some(session) = &self.snippet
 			&& !session.contains_selections(&self.sels)
 		{
@@ -137,6 +131,7 @@ impl CodeView {
 	fn land_at(&mut self, ui: &mut stencil_ui::Document, doc: &Document, line: usize, at: usize) {
 		self.sels = Selections::caret(at);
 		self.snap_selections(None);
+		self.drop_ghost_if_detached();
 		self.carets.epoch = ui.now;
 		self.rows.frame.borrow_mut().flash = Some((line, ui.now));
 		self.reveal(ui, doc, at, true);
@@ -216,11 +211,20 @@ impl CodeView {
 	/// transaction's `after`), the caret stays visible. The caller tells
 	/// the host ([`CodeAction::Edited`](crate::CodeAction::Edited)).
 	pub fn apply(&mut self, ui: &mut stencil_ui::Document, doc: &mut Document, tx: &Transaction) {
-		let _span = tracing::trace_span!("code_edit").entered();
-		doc.apply(tx);
 		if let Some(session) = &mut self.snippet {
 			session.map_changes(&tx.changes);
 		}
+		self.apply_with_snippet_mapped(ui, doc, tx);
+	}
+
+	fn apply_with_snippet_mapped(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &mut Document,
+		tx: &Transaction,
+	) {
+		let _span = tracing::trace_span!("code_edit").entered();
+		doc.apply(tx);
 		self.follow(doc);
 		self.sels = tx.after.clone();
 		self.sels.clamp(&doc.text);
@@ -387,8 +391,7 @@ impl CodeView {
 		ui: &mut stencil_ui::Document,
 		doc: &mut Document,
 	) -> Option<Transaction> {
-		let session = self.snippet.as_ref()?;
-		let (changes, after) = session.cycle_choice(&doc.text)?;
+		let (changes, after) = self.snippet.as_mut()?.cycle_choice(&doc.text)?;
 		let tx = Transaction {
 			changes,
 			before: self.sels.clone(),
@@ -396,7 +399,7 @@ impl CodeView {
 			kind: EditKind::Other,
 			at_ms: ui.now,
 		};
-		self.apply(ui, doc, &tx);
+		self.apply_with_snippet_mapped(ui, doc, &tx);
 		Some(tx)
 	}
 

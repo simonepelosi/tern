@@ -655,11 +655,13 @@ In a card's field: Enter saves, ⇧Enter is a new line, Esc cancels.
 ```html
 <div class="sf sf-doc editing margin" data-id="…" data-role="…">
 	<div class="sf-doc-scroll">
-		<div class="sf-doc-text sf-md" role="document" aria-label="Document">
-			<div class="md">…the editor's Markdown DOM…</div>
+		<div class="sf-doc-flow">
+			<div class="sf-doc-text sf-md" role="document" aria-label="Document">
+				<div class="md">…the editor's Markdown DOM…</div>
+			</div>
+			<div class="sf-doc-hls"><div class="sf-doc-hl active"></div><div class="sf-doc-hl"></div></div>
+			<div class="sf-doc-over"><div class="sf-doc-sel"></div><div class="sf-doc-caret on"></div></div>
 		</div>
-		<div class="sf-doc-hls"><div class="sf-doc-hl active"></div><div class="sf-doc-hl"></div></div>
-		<div class="sf-doc-over"><div class="sf-doc-sel"></div><div class="sf-doc-caret on"></div></div>
 		<div class="sf-doc-margin" role="complementary" aria-label="Comments">
 			<div class="sf-doc-card active" data-id="c1">
 				<div class="sf-doc-note">Why not reuse the cache?</div>
@@ -675,7 +677,7 @@ In a card's field: Enter saves, ⇧Enter is a new line, Esc cancels.
 | Target | Selector |
 | --- | --- |
 | The node, editing, with a margin | `.sf-doc`, `.sf-doc.editing`, `.sf-doc.margin` |
-| The scroller | `.sf-doc-scroll` |
+| The scroller | `.sf-doc-scroll` (wide), `.sf-doc-flow` (narrow) |
 | The text (prose rules of `.sf-md` apply) | `.sf-doc-text`, `.sf-doc-text .md` |
 | Tints | `.sf-doc-hl`, `.sf-doc-hl.active` |
 | Caret, selection, IME composition | `.sf-doc-caret`, `.sf-doc-sel`, `.sf-doc-preedit` |

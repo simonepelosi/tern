@@ -561,6 +561,52 @@ fn a_comment_carries_its_quote_and_utf16_offset() {
 }
 
 #[test]
+fn a_narrow_comment_field_stays_visible_when_the_keyboard_takes_space() {
+	for max in [json!({"h": "8lines"}), Value::Null] {
+		let mut pane = Pane::new();
+		pane.phone = true;
+		pane.app.ui.set_viewport(390.0, 844.0, 1.0);
+		pane.clip(844.0);
+		let text = "Select this phrase for a comment.\n\n".repeat(36);
+		show(&mut pane, json!({"text": text, "edit": true, "comment": true, "max": max}));
+
+		start_editing(&mut pane);
+		command(&mut pane, EditCommand::MoveDocStart { extend: false });
+		for _ in "Select".bytes() {
+			command(&mut pane, EditCommand::MoveRight { extend: true });
+		}
+		advance(&mut pane, 400.0);
+		pane.sync();
+		assert!(pane.app.ui.has_class(part(&pane, "sf-doc-bubble"), "on"));
+		let button = part(&pane, "sf-doc-bubble-comment");
+		pane.click(button);
+		pane.sync();
+
+		pane.app.ui.set_viewport(390.0, 470.0, 1.0);
+		pane.clip(470.0);
+		pane.sync();
+		let field = part(&pane, "sf-doc-field");
+		assert_eq!(pane.app.ui.focused(), Some(field));
+		let rect = pane.app.ui.rect(field).raw();
+		let host = pane.app.ui.rect(pane.host).raw();
+		assert!(
+			rect.y >= host.y && rect.bottom() <= host.bottom() && rect.h > 0.0,
+			"field {rect:?} must fit in {host:?}, max: {max}",
+		);
+		let point = rect.center();
+		assert_eq!(pane.app.ui.hit_test(point.x, point.y), Some(field));
+
+		type_text(&mut pane, "Verify this assumption");
+		key(&mut pane, Key::Enter);
+		let evs = events(&mut pane);
+		let comments = named(&evs, "comment");
+		assert_eq!(comments.len(), 1, "{evs:?}");
+		assert_eq!(comments[0]["quote"], "Select");
+		assert_eq!(comments[0]["note"], "Verify this assumption");
+	}
+}
+
+#[test]
 fn a_comment_whose_quote_is_gone_is_orphaned() {
 	let mut pane = Pane::new();
 	let comments = json!([
@@ -609,7 +655,6 @@ fn a_doc_mounted_with_a_jump_does_not_replay_it() {
 
 #[test]
 fn jump_scrolls_the_heading_to_the_top() {
-	let mut pane = Pane::new();
 	let mut text = String::new();
 	for h in 0..4 {
 		writeln!(text, "## Part {h}\n").unwrap();
@@ -617,19 +662,23 @@ fn jump_scrolls_the_heading_to_the_top() {
 			writeln!(text, "Paragraph {p} of part {h} says enough to take a line.\n").unwrap();
 		}
 	}
-	show(&mut pane, json!({"text": text, "max": {"h": "8lines"}}));
-	let scroll = part(&pane, "sf-doc-scroll");
-	assert_eq!(pane.app.ui.node(scroll).scroll[1], 0.0);
-	assert!(pane.app.ui.max_scroll(scroll)[1] > 0.0, "the doc has scrollable content");
-	pane.frame(
-		json!([["set", "d", {"text": text, "max": {"h": "8lines"}, "jump": {"heading": 2, "n": 1}}]]),
-	);
-	pane.sync();
-	let text_el = part(&pane, "sf-doc-text");
-	let heads = find(&pane, text_el, |n| pane.app.ui.node(n).tag() == Some(Tag::H2));
-	assert_eq!(heads.len(), 4);
-	let head = pane.app.ui.rect(heads[2]).raw();
-	let view = pane.app.ui.rect(scroll).raw();
-	assert!(pane.app.ui.node(scroll).scroll[1] > 0.0, "the doc scrolled");
-	assert!((head.y - view.y).abs() < 1.0, "heading at {} vs top {}", head.y, view.y);
+	for width in [390.0, 800.0] {
+		let mut pane = Pane::new();
+		pane.app.ui.set_viewport(width, 600.0, 1.0);
+		show(&mut pane, json!({"text": text, "max": {"h": "8lines"}}));
+		let doc = pane.el("d").expect("doc");
+		let text_el = part(&pane, "sf-doc-text");
+		let heads = find(&pane, text_el, |n| pane.app.ui.node(n).tag() == Some(Tag::H2));
+		let before = pane.app.ui.rect(heads[2]).raw();
+		let view = pane.app.ui.rect(doc).raw();
+		assert!(before.y >= view.bottom(), "the target starts below the visible text");
+
+		pane.frame(json!([
+			["set", "d", {"text": text, "max": {"h": "8lines"}, "jump": {"heading": 2, "n": 1}}]
+		]));
+		pane.sync();
+		let head = pane.app.ui.rect(heads[2]).raw();
+		let view = pane.app.ui.rect(doc).raw();
+		assert!((head.y - view.y).abs() < 1.0, "{width}px: heading at {} vs top {}", head.y, view.y);
+	}
 }

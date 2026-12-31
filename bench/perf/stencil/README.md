@@ -70,8 +70,8 @@ On macOS the same binary runs on Metal; build with `CARGO_PROFILE_RELEASE_LTO=th
 ## macOS
 
 - Rendering: Metal (`stencil-window: rendering on Apple M4 Max (Metal)` on stderr), frames on the view's display link at the display's refresh: `STENCIL_PERF=60` reports `"refreshHz":165.0` on a 165 Hz display.
-- Window: `position (0, 0)` is the top-left of the primary screen (AppKit keeps the frame below the menu bar), so the window opens on the main display and takes its scale; nothing forces scale 1. The runtime shows the window with `makeKeyAndOrderFront` + `activateIgnoringOtherApps` once its first frame is ready, so the app is frontmost without app code.
-- `first_frame`: `interactive` is the same milestone as on Linux (frame submitted, back in the run loop).
+- Window: `position (0, 0)` is the top-left of the primary screen (AppKit keeps the frame below the menu bar), so the window opens on the main display and takes its scale; nothing forces scale 1. The runtime shows the window with `makeKeyAndOrderFront` + `activateIgnoringOtherApps` once its first frame is submitted, so the app is frontmost without app code.
+- `first_frame`: `interactive` is the same milestone as on Linux (frame submitted, back in the run loop), and the window is ordered front by then.
 - `--unthrottled`: frames run unpaced from the main queue (see `--unthrottled` above).
 - `--shot` works unchanged (headless, offscreen Metal).
 - SIGTERM: default action, exit status 143.

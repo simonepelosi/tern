@@ -721,22 +721,37 @@ fn pack_fax_row(changes: &[usize], columns: usize, black_is_1: bool, out: &mut V
 	}
 }
 
+/// Hard cap on decoded CCITT output bytes (64 MiB) to prevent capacity
+/// overflow panics and OOMs from crafted `rows`/`columns` parameters.
+const MAX_CCITT_OUTPUT_BYTES: usize = 64 << 20;
+
 /// Decodes a CCITT Group 3 (1D/2D, Modified Huffman) or Group 4 (2D) bilevel
 /// bitstream into packed 1-bit-per-pixel rows (MSB-first, byte-aligned rows).
 ///
-/// When `params.rows > 0`, the returned buffer has exactly
-/// `params.rows * params.columns.div_ceil(8)` bytes, padding any missing
-/// trailing rows with white.
+/// Decoded output is capped at [`MAX_CCITT_OUTPUT_BYTES`] (64 MiB). If a single
+/// row exceeds that limit, an empty buffer is returned. When `params.rows > 0`,
+/// `rows` is clamped to the number of full rows that fit within the cap and the
+/// returned buffer has exactly `clamped_rows * params.columns.div_ceil(8)`
+/// bytes, padding any missing trailing rows with white. When `params.rows ==
+/// 0`, decoding stops once the row budget (or 100,000 rows) is reached.
 pub fn decode_ccitt(data: &[u8], params: CcittParams) -> Vec<u8> {
 	if params.columns == 0 {
 		return Vec::new();
 	}
 	let columns = params.columns;
-	let rows = params.rows;
 	let row_bytes = columns.div_ceil(8);
-	let max_rows = if rows > 0 { rows } else { 100_000 };
+	let row_budget = MAX_CCITT_OUTPUT_BYTES / row_bytes;
+	if row_budget == 0 {
+		return Vec::new();
+	}
+	let rows = params.rows.min(row_budget);
+	let max_rows = if rows > 0 {
+		rows
+	} else {
+		row_budget.min(100_000)
+	};
 	let initial_cap = if rows > 0 {
-		rows.saturating_mul(row_bytes).min(16 << 20)
+		(rows * row_bytes).min(16 << 20)
 	} else {
 		data.len().saturating_mul(4).min(16 << 20)
 	};
@@ -868,12 +883,9 @@ pub fn decode_ccitt(data: &[u8], params: CcittParams) -> Vec<u8> {
 	}
 
 	// If `rows` was explicitly specified, pad any remaining rows with white.
-	if rows > 0
-		&& decoded_rows < rows
-		&& let Some(target_len) = rows.checked_mul(row_bytes)
-	{
+	if decoded_rows < rows {
 		let white_fill = if params.black_is_1 { 0x00u8 } else { 0xffu8 };
-		out.resize(target_len, white_fill);
+		out.resize(rows * row_bytes, white_fill);
 	}
 
 	out
@@ -1017,5 +1029,38 @@ mod tests {
 			assert_eq!(out.len(), 2);
 		}
 		assert!(decode_ccitt(&stream, CcittParams::tiff_group4(0, 2, false)).is_empty());
+	}
+
+	#[test]
+	fn decode_ccitt_caps_excessive_output_dimensions() {
+		let row_bytes = 1728usize.div_ceil(8);
+		let max_fax_len = (MAX_CCITT_OUTPUT_BYTES / row_bytes) * row_bytes;
+		assert_eq!(
+			decode_ccitt(b"", CcittParams {
+				columns: 1728,
+				rows: 50_000_000_000_000_000,
+				..Default::default()
+			})
+			.len(),
+			max_fax_len
+		);
+		assert_eq!(
+			decode_ccitt(b"", CcittParams { columns: 1728, rows: 50_000_000, ..Default::default() })
+				.len(),
+			max_fax_len
+		);
+		assert!(
+			decode_ccitt(b"", CcittParams { columns: 1_000_000_000, rows: 0, ..Default::default() })
+				.is_empty()
+		);
+		// Group 4 V(0) (`1` bit) repeats full white rows: 16 MiB/row clamps to 4
+		// rows (64 MiB).
+		let out =
+			decode_ccitt(&[0xff], CcittParams { k: -1, columns: 128 << 20, ..Default::default() });
+		assert_eq!(out.len(), MAX_CCITT_OUTPUT_BYTES);
+		assert_eq!(
+			decode_ccitt(b"", CcittParams { columns: 8, rows: 3, ..Default::default() }),
+			vec![0xff, 0xff, 0xff]
+		);
 	}
 }

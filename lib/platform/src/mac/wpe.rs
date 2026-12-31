@@ -1344,7 +1344,7 @@ impl PageView {
 		if let Some(web) = self.web() {
 			web.set_focused(focused);
 		}
-		self.ivars().target.report(WebViewEvent::Focus(focused));
+		self.ivars().target.focused(self, focused);
 	}
 
 	/// The pointer moved (a drag included).

@@ -431,11 +431,19 @@ pub enum Request {
 		/// The encoding's label.
 		encoding: String,
 	},
-	/// The window no longer shows `handle`; the last window closing it drops
-	/// the buffer, saved or not (a dirty block asks before it closes).
+	/// The window no longer shows its copy `replica` of `handle`; the last
+	/// window closing it drops the buffer, saved or not (a dirty block asks
+	/// before it closes), unless its text was `unseen`.
 	Close {
 		/// The file.
-		handle: u64,
+		handle:  u64,
+		/// The replica id [`Reply::Meta`] gave it (0: an older window names
+		/// none).
+		replica: u64,
+		/// The hub may hold unsaved changes the window never showed (the text
+		/// had not all come, or the window was catching up with the hub):
+		/// nobody was asked about them, so they stay.
+		unseen:  bool,
 	},
 	/// What `path` is: [`Reply::Stat`].
 	Stat {
@@ -611,15 +619,19 @@ pub enum Reply {
 	/// again).
 	Chunk {
 		/// The file.
-		handle: u64,
+		handle:  u64,
 		/// Where it goes in the text.
-		offset: u64,
+		offset:  u64,
 		/// The text: a piece of the hub's rope (cloning shares its leaves).
-		text:   Rope,
+		text:    Rope,
 		/// How much of `size` ([`Reply::Meta`]) is loaded.
-		done:   u64,
+		done:    u64,
 		/// The last piece: the text is complete.
-		last:   bool,
+		last:    bool,
+		/// The replica it is for, as [`Reply::Meta`] named it: a window that
+		/// closed the file and opened it again may be sent both texts at once
+		/// (0: an older hub does not say).
+		replica: u64,
 	},
 	/// A piece of what [`Request::Bytes`] or [`Request::Thumbnail`] asked for.
 	Bytes {
@@ -864,7 +876,9 @@ impl From<&Request> for pb::Request {
 			Request::Reopen { handle, encoding } => {
 				Kind::Reopen(w::Reopen { handle: *handle, encoding: encoding.clone() })
 			},
-			Request::Close { handle } => Kind::Close(w::Close { handle: *handle }),
+			Request::Close { handle, replica, unseen } => {
+				Kind::Close(w::Close { handle: *handle, replica: *replica, unseen: *unseen })
+			},
 			Request::Stat { id, path } => Kind::Stat(w::Stat { id: *id, path: path.clone() }),
 			Request::DeleteNote { path } => Kind::DeleteNote(w::DeleteNote { path: path.clone() }),
 			Request::Moved { id, key, fresh, from, to } => Kind::Moved(w::Moved {
@@ -977,7 +991,7 @@ impl TryFrom<pb::Request> for Request {
 			},
 			Kind::Revert(m) => Self::Revert { handle: m.handle },
 			Kind::Reopen(m) => Self::Reopen { handle: m.handle, encoding: m.encoding },
-			Kind::Close(m) => Self::Close { handle: m.handle },
+			Kind::Close(m) => Self::Close { handle: m.handle, replica: m.replica, unseen: m.unseen },
 			Kind::Stat(m) => Self::Stat { id: m.id, path: m.path },
 			Kind::DeleteNote(m) => Self::DeleteNote { path: m.path },
 			Kind::Moved(m) => {
@@ -1044,17 +1058,18 @@ impl From<&Reply> for pb::Reply {
 				version: *version,
 				size:    *size,
 			}),
-			Reply::Chunk { handle, offset, text, done, last } => {
+			Reply::Chunk { handle, offset, text, done, last, replica } => {
 				let mut bytes = Vec::with_capacity(text.len());
 				for piece in text.chunks() {
 					bytes.extend_from_slice(piece.as_bytes());
 				}
 				Kind::Chunk(w::Chunk {
-					handle: *handle,
-					offset: *offset,
-					text:   Bytes::from(bytes),
-					done:   *done,
-					last:   *last,
+					handle:  *handle,
+					offset:  *offset,
+					text:    Bytes::from(bytes),
+					done:    *done,
+					last:    *last,
+					replica: *replica,
 				})
 			},
 			Reply::Bytes { id, offset, bytes, size, last } => Kind::Bytes(w::Bytes {
@@ -1196,11 +1211,12 @@ impl TryFrom<pb::Reply> for Reply {
 				size:    m.size,
 			},
 			Kind::Chunk(m) => Self::Chunk {
-				handle: m.handle,
-				offset: m.offset,
-				text:   Rope::from(std::str::from_utf8(&m.text).map_err(|_| DecodeError::Malformed)?),
-				done:   m.done,
-				last:   m.last,
+				handle:  m.handle,
+				offset:  m.offset,
+				text:    Rope::from(std::str::from_utf8(&m.text).map_err(|_| DecodeError::Malformed)?),
+				done:    m.done,
+				last:    m.last,
+				replica: m.replica,
 			},
 			Kind::Bytes(m) => Self::Bytes {
 				id:     m.id,
@@ -1827,7 +1843,7 @@ mod tests {
 			},
 			Request::Revert { handle: 15 },
 			Request::Reopen { handle: 16, encoding: String::from("windows-1252") },
-			Request::Close { handle: 17 },
+			Request::Close { handle: 17, replica: 35, unseen: true },
 			Request::Stat { id: 18, path: String::from("/d") },
 			Request::DeleteNote { path: String::from("note:0123abcd") },
 			Request::Moved {
@@ -1928,11 +1944,12 @@ mod tests {
 				size:    5,
 			},
 			Reply::Chunk {
-				handle: 6,
-				offset: 7,
-				text:   Rope::from("héllo"),
-				done:   8,
-				last:   true,
+				handle:  6,
+				offset:  7,
+				text:    Rope::from("héllo"),
+				done:    8,
+				last:    true,
+				replica: 36,
 			},
 			Reply::Bytes {
 				id:     9,

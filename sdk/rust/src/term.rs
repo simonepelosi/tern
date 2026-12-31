@@ -257,9 +257,55 @@ fn utf16_to_utf8(high: &mut Option<u16>, units: &[u16], buf: &mut [u8]) -> usize
 	n
 }
 
+/// Console text decoded across reads: a high surrogate awaiting its low half
+/// and UTF-8 bytes that did not fit the caller's buffer.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct ConsoleText {
+	/// A high surrogate the last read ended on, awaiting its low half.
+	high:        Option<u16>,
+	/// Decoded UTF-8 bytes waiting for a buffer with room.
+	pending:     [u8; 6],
+	/// How many bytes of `pending` are valid.
+	pending_len: usize,
+}
+
+#[cfg(any(windows, test))]
+impl ConsoleText {
+	/// Decodes `units` and writes as much as fits `buf`, keeping the rest for
+	/// the next read. When decoded bytes are still waiting from an earlier
+	/// read, `units` must be empty and only they are written. Returns the
+	/// bytes written.
+	fn read(&mut self, units: &[u16], buf: &mut [u8]) -> usize {
+		if buf.is_empty() {
+			return 0;
+		}
+		if self.pending_len == 0 {
+			// A unit takes at most 3 UTF-8 bytes, plus a held high surrogate.
+			if units.len() * 3 + 3 <= buf.len() {
+				return utf16_to_utf8(&mut self.high, units, buf);
+			}
+			// Small buffers decode one UTF-16 unit per read; with a held high
+			// surrogate that encodes to at most 6 bytes.
+			let n = utf16_to_utf8(&mut self.high, units, &mut self.pending);
+			self.pending_len = n;
+		}
+		let n = buf.len().min(self.pending_len);
+		buf[..n].copy_from_slice(&self.pending[..n]);
+		self.pending.copy_within(n..self.pending_len, 0);
+		self.pending_len -= n;
+		n
+	}
+
+	/// Whether decoded bytes are waiting for a buffer.
+	const fn has_pending(&self) -> bool {
+		self.pending_len > 0
+	}
+}
+
 #[cfg(test)]
 mod utf16_tests {
-	use super::utf16_to_utf8;
+	use super::{ConsoleText, utf16_to_utf8};
 
 	/// UTF-8 of `units` read in the given pieces, one buffer per read.
 	fn read(pieces: &[&[u16]]) -> String {
@@ -283,6 +329,50 @@ mod utf16_tests {
 		let emoji = units("😀");
 		assert_eq!(read(&[&emoji[..1], &emoji[1..]]), "😀");
 		assert_eq!(read(&[&[0xdc00], &[0xd800, 0x61]]), "\u{fffd}\u{fffd}a");
+	}
+
+	/// Console text `units` read one UTF-16 unit at a time with buffers of
+	/// `size` bytes, drained as the Windows terminal read does.
+	fn read_tiny(units: &[u16], size: usize) -> String {
+		let mut text = ConsoleText::default();
+		let mut buf = [0u8; 5];
+		let mut out = Vec::new();
+		let mut next = 0;
+		while next < units.len() || text.has_pending() {
+			let n = if text.has_pending() {
+				text.read(&[], &mut buf[..size])
+			} else {
+				let unit = &units[next..=next];
+				next += 1;
+				text.read(unit, &mut buf[..size])
+			};
+			out.extend_from_slice(&buf[..n]);
+		}
+		String::from_utf8(out).expect("UTF-8")
+	}
+
+	#[test]
+	fn small_buffers_keep_console_text() {
+		let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+		let emoji = units("😀");
+		let mut unpaired = vec![emoji[0]];
+		unpaired.extend(units("中"));
+		for size in 1..=5 {
+			let text = "\x1b[Aa中文😀z";
+			assert_eq!(read_tiny(&units(text), size), text, "buffer {size}");
+			assert_eq!(read_tiny(&unpaired, size), "\u{fffd}中", "buffer {size}");
+		}
+		let mut large = ConsoleText::default();
+		let mut buf = [0u8; 64];
+		let n = large.read(&units("a中😀"), &mut buf);
+		assert_eq!(&buf[..n], "a中😀".as_bytes());
+		assert!(!large.has_pending());
+		let mut empty = ConsoleText::default();
+		assert_eq!(empty.read(&units("中"), &mut []), 0);
+		assert!(!empty.has_pending());
+		let mut buf = [0u8; 3];
+		assert_eq!(empty.read(&units("中"), &mut buf), 3);
+		assert_eq!(&buf[..], "中".as_bytes());
 	}
 }
 
@@ -562,6 +652,8 @@ mod sys {
 		},
 	};
 
+	use super::ConsoleText;
+
 	/// An auto-reset event that interrupts a console wait.
 	#[derive(Debug)]
 	pub(super) struct Wake {
@@ -612,8 +704,8 @@ mod sys {
 		in_mode:  u32,
 		/// The output mode before.
 		out_mode: u32,
-		/// A high surrogate the last read ended on, awaiting its low half.
-		high:     Option<u16>,
+		/// Console text decoded across reads.
+		text:     ConsoleText,
 	}
 
 	/// The console mode of `handle`, when it is a console.
@@ -669,7 +761,7 @@ mod sys {
 					return Err(err);
 				}
 			}
-			Ok(Self { input, output, in_mode, out_mode, high: None })
+			Ok(Self { input, output, in_mode, out_mode, text: ConsoleText::default() })
 		}
 
 		/// Whether a key press is queued; other console events are discarded,
@@ -710,6 +802,13 @@ mod sys {
 			timeout: Option<Duration>,
 			wake: &Wake,
 		) -> io::Result<Option<usize>> {
+			if buf.is_empty() {
+				return Ok(None);
+			}
+			if self.text.has_pending() {
+				let n = self.text.read(&[], buf);
+				return Ok(Some(n));
+			}
 			let ms =
 				timeout.map_or(INFINITE, |t| u32::try_from(t.as_millis()).unwrap_or(INFINITE - 1));
 			let handles = [self.input, wake.event];
@@ -726,7 +825,8 @@ mod sys {
 			// as GBK into no UTF-8 at all (a Chinese input method's single
 			// committed character never arrived).
 			// A unit takes at most 3 UTF-8 bytes, a held high surrogate with
-			// its low half 4.
+			// its low half 4. Bytes that don't fit a small buffer wait in
+			// `text`.
 			let room = (buf.len() / 3).saturating_sub(1).clamp(1, WIDE);
 			let mut wide = [0u16; WIDE];
 			let mut got = 0;
@@ -743,7 +843,7 @@ mod sys {
 			{
 				return Err(io::Error::last_os_error());
 			}
-			let n = super::utf16_to_utf8(&mut self.high, &wide[..(got as usize).min(room)], buf);
+			let n = self.text.read(&wide[..(got as usize).min(room)], buf);
 			// Half a pair alone hands on nothing yet (0 would mean the input
 			// closed).
 			Ok((n > 0).then_some(n))

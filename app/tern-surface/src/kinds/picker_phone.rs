@@ -757,8 +757,7 @@ pub(super) fn row(ui: &mut Document, e: NodeId, id: Option<&str>, rows: bool, ph
 		let n = role.fallbacks.len();
 		let line = match n {
 			0 => role.detail.clone(),
-			1 => "+1 fallback".to_owned(),
-			_ => format!("+{n} fallbacks"),
+			_ => tr!("picker_phone.fallbacks", count = n),
 		};
 		text_el(ui, l2, "pk-l2t", &line);
 		if let Some(d) = child(ui, l1, "pk-detail") {

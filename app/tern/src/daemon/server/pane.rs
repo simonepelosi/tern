@@ -53,6 +53,10 @@ pub(super) struct Pane {
 	/// When the pane last accepted user, script, or plugin input (separate from
 	/// [`Self::wrote_at`] so script idle waits are unaffected).
 	pub(super) last_input_at: Instant,
+	/// Connection that last typed, for shell completion and live audio.
+	pub(super) typist:        Option<u64>,
+	/// The widget waiting for a viewer to finish a Tab completion.
+	pub(super) completion:    Option<completion::Pending>,
 	/// The window key whose windows show it.
 	pub(super) window:        String,
 	/// Chat session handle tracked from OSC 1337 user variables across OSC 133
@@ -292,8 +296,8 @@ impl Pane {
 			quiet_ms: u64::try_from(self.wrote_at.elapsed().as_millis()).unwrap_or(u64::MAX),
 			working: screen
 				.status()
-				.current()
-				.is_some_and(|record| record.state.under_way()),
+				.iter()
+				.any(|record| record.state.under_way()),
 			hibernated,
 			can_sleep,
 			keep_awake: self.keep_awake,

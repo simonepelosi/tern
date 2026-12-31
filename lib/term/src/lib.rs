@@ -64,7 +64,10 @@ pub use self::{
 		ClipboardPolicy, ClipboardStatus, ClipboardTarget, PermissionAnswer, PermissionRequest,
 		Protocol, ReadRequest,
 	},
-	colors::{Palette, PaletteGenerate, ResolvedColors, Role, Theme, TransparentColor},
+	colors::{
+		CursorColors, Palette, PaletteGenerate, ProgramColor, ResolvedColors, Role, Theme,
+		TransparentColor,
+	},
 	config::{Config, SURFACE_BUDGET, StripTrailingSpaces, URL_PREFIXES},
 	dnd::{
 		DndAction, DragData, DragImage, DragNotify, DragRequest, DropOffer, DropOps, Errno, FsObject,

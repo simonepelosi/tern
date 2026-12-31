@@ -16,7 +16,7 @@ mod msgpack;
 #[cfg(test)]
 mod tests;
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use crate::{Format, Node, NodeId, SyntaxError, Tree, Value};
 
@@ -50,6 +50,23 @@ impl Fail {
 	/// The input ends at `at` where more was expected.
 	fn eof(at: usize) -> Self {
 		Self::new(at, "the data ends too early")
+	}
+}
+
+/// A container key can itself contain maps with container keys. Bound the
+/// text while formatting, before another round of quoting doubles it again.
+struct KeyText {
+	text:  String,
+	limit: usize,
+}
+
+impl fmt::Write for KeyText {
+	fn write_str(&mut self, s: &str) -> fmt::Result {
+		if s.len() > self.limit - self.text.len() {
+			return Err(fmt::Error);
+		}
+		self.text.push_str(s);
+		Ok(())
 	}
 }
 
@@ -97,47 +114,57 @@ impl Out {
 			.push(SyntaxError { span: at..(at + 1).min(len), message: fail.message });
 	}
 
-	/// Node `idx` as key text: a string as is, anything else as written in
-	/// JSON-like notation.
-	fn key_text(&self, idx: usize) -> String {
-		if let Value::Str(s) = &self.nodes[idx].value {
-			return s.clone();
+	/// A scalar key as text, a container key in JSON-like notation.
+	fn key_text(&self, idx: usize, encoded: &[u8]) -> String {
+		let value = &self.nodes[idx].value;
+		if !value.is_container() {
+			let mut key = scalar_text(value);
+			// Keep the encoded-key namespace disjoint from ordinary map keys.
+			if key.starts_with("~key:") {
+				key.insert_str(0, "~key:");
+			}
+			return key;
 		}
-		let mut out = String::new();
-		self.render(idx, &mut out);
-		out
+		// Leave room for ordinary expansions (even a one-byte `undefined`)
+		// and for wide keys. If quoting outgrows that budget, use the full
+		// encoding in hex rather than merging distinct keys by truncation.
+		let mut out =
+			KeyText { text: String::new(), limit: encoded.len().saturating_mul(16).max(1024) };
+		if self.render(idx, &mut out).is_err() {
+			return format!("~key:{}", hex(encoded));
+		}
+		out.text
 	}
 
-	fn render(&self, idx: usize, out: &mut String) {
-		let kids = || (idx + 1..self.nodes.len()).filter(move |&j| self.parents[j] == Some(idx));
-		match &self.nodes[idx].value {
-			Value::Map => {
-				out.push('{');
-				for (n, j) in kids().enumerate() {
-					if n > 0 {
-						out.push_str(", ");
-					}
-					let name = self.nodes[j].name().unwrap_or_default();
-					let _ = write!(out, "{name:?}: ");
-					self.render(j, out);
-				}
-				out.push('}');
-			},
-			Value::List => {
-				out.push('[');
-				for (n, j) in kids().enumerate() {
-					if n > 0 {
-						out.push_str(", ");
-					}
-					self.render(j, out);
-				}
-				out.push(']');
-			},
+	/// Renders one subtree, returning the index immediately after it. Both
+	/// decoders append nodes in preorder, so the next sibling follows the
+	/// last descendant without a search.
+	fn render(&self, idx: usize, out: &mut KeyText) -> Result<usize, fmt::Error> {
+		let (open, close) = match &self.nodes[idx].value {
+			Value::Map => ('{', '}'),
+			Value::List => ('[', ']'),
 			Value::Str(s) => {
-				let _ = write!(out, "{s:?}");
+				write!(out, "{s:?}")?;
+				return Ok(idx + 1);
 			},
-			other => out.push_str(&scalar_text(other)),
+			other => {
+				out.write_str(&scalar_text(other))?;
+				return Ok(idx + 1);
+			},
+		};
+		out.write_char(open)?;
+		let mut next = idx + 1;
+		while self.parents.get(next) == Some(&Some(idx)) {
+			if next != idx + 1 {
+				out.write_str(", ")?;
+			}
+			if let Some(name) = self.nodes[next].name() {
+				write!(out, "{name:?}: ")?;
+			}
+			next = self.render(next, out)?;
 		}
+		out.write_char(close)?;
+		Ok(next)
 	}
 
 	fn finish(self, format: Format, len: usize) -> Tree {

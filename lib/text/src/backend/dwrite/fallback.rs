@@ -164,19 +164,21 @@ impl IDWriteTextAnalysisSource_Impl for Cluster_Impl {
 }
 
 /// DirectWrite's system fallback for `ch` in `presentation` after `primary`,
-/// when it maps `ch`. It is asked from the primary face's family, weight and
-/// slope (so bold or italic text falls back to the fallback family's bold or
-/// italic face), with the variation selector of a presentation other than
-/// `ch`'s default after it and in the [`locale`] Blink would use. Like
-/// Blink's own table, which it consults first, emoji presentation takes
-/// [`EMOJI_FAMILY`] whenever that maps `ch` (keycaps start with a digit
-/// every font has), and text that DirectWrite gives a color face (Segoe UI
-/// Emoji for `❤`) takes [`TEXT_EMOJI_FAMILY`] when that maps `ch`.
+/// when it maps `ch`. It is asked from the primary face's family and slope at
+/// the text's CSS `weight` (so bold or italic text falls back to the fallback
+/// family's bold or italic face), with the variation selector of a
+/// presentation other than `ch`'s default after it and in the
+/// [`fallback_locale`] Blink would use. Like Blink's own table, which it
+/// consults first, emoji presentation takes [`EMOJI_FAMILY`] whenever that
+/// maps `ch` (keycaps start with a digit every font has), and text that
+/// DirectWrite gives a color face (Segoe UI Emoji for `❤`) takes
+/// [`TEXT_EMOJI_FAMILY`] when that maps `ch`.
 pub fn fallback(
 	fonts: &mut FontSystem,
 	primary: FaceId,
 	ch: char,
 	presentation: Presentation,
+	weight: u16,
 ) -> Option<FaceId> {
 	if presentation == Presentation::Emoji
 		&& let Some(emoji) = family_face(fonts, EMOJI_FAMILY, ch, true)
@@ -184,7 +186,7 @@ pub fn fallback(
 	{
 		return Some(emoji);
 	}
-	let found = map(fonts, primary, ch, presentation)?;
+	let found = map(fonts, primary, ch, presentation, weight)?;
 	if presentation == Presentation::Text
 		&& fonts.faces[found as usize].color
 		&& let Some(text) = family_face(fonts, TEXT_EMOJI_FAMILY, ch, false)
@@ -222,20 +224,20 @@ fn map(
 	primary: FaceId,
 	ch: char,
 	presentation: Presentation,
+	weight: u16,
 ) -> Option<FaceId> {
-	let (family, weight, style) = {
+	let (family, style) = {
 		let face = &fonts.faces[primary as usize];
 		let font = skrifa::FontRef::from_index(&face.data, face.index).ok()?;
-		let attributes = font.attributes();
 		let family = font_name(&font, [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME]);
-		let style = match attributes.style {
+		let style = match font.attributes().style {
 			Style::Normal => DWRITE_FONT_STYLE_NORMAL,
 			Style::Italic => DWRITE_FONT_STYLE_ITALIC,
 			Style::Oblique(_) => DWRITE_FONT_STYLE_OBLIQUE,
 		};
-		let weight = DWRITE_FONT_WEIGHT(attributes.weight.value().round().clamp(1.0, 999.0) as i32);
-		(HSTRING::from(family.unwrap_or_default()), weight, style)
+		(HSTRING::from(family.unwrap_or_default()), style)
 	};
+	let weight = DWRITE_FONT_WEIGHT(i32::from(weight.clamp(1, 999)));
 	map_characters(fonts, &family, weight, style, ch, presentation).filter(|&found| found != primary)
 }
 

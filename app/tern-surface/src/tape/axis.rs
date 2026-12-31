@@ -32,8 +32,9 @@ const BRIDGE_MAX: f64 = 120_000.0;
 const MIN_VIEW: f64 = 5_000.0;
 /// How much of a window a focused span leaves either side of it.
 const FOCUS_PAD: f64 = 0.1;
+const DAY_MS: f64 = 86_400e3;
 /// Round steps (ms) for the ruler's labels, each with how many minor marks
-/// split it; the first leaving [`TICK_PX`] between labels wins.
+/// split it. [`ruler_step`] extends the table beyond one day.
 const STEPS: [(f64, u32); 19] = [
 	(1e3, 5),
 	(2e3, 4),
@@ -53,10 +54,14 @@ const STEPS: [(f64, u32); 19] = [
 	(10_800e3, 3),
 	(21_600e3, 6),
 	(43_200e3, 4),
-	(86_400e3, 4),
+	(DAY_MS, 4),
 ];
 /// The least px between two round labels' steps.
-const TICK_PX: f32 = 120.0;
+const TICK_PX: f64 = 120.0;
+/// Keep even very wide rulers below the mark budget (up to six marks per step).
+const MAX_ROUND_STEPS: f64 = 64.0;
+/// Budget for examining round and minor marks across all unfolded pieces.
+const MARK_BUDGET: usize = 400;
 /// The least px between two minor marks.
 const MINOR_PX: f32 = 8.0;
 /// An axis label's character (px, its 11px tabular figures) and the least
@@ -214,15 +219,15 @@ impl Axis {
 	/// The ruler for window `(a, b)` of the virtual axis drawn `w` px wide:
 	/// its labels, each kept only clear of those placed before it (the live
 	/// edge's, each fold's skipped time, the start's, then round steps over
-	/// the unfolded time, the first of [`STEPS`] leaving [`TICK_PX`] between
-	/// them) and wholly or partly in the window, clear of the playhead at
+	/// the unfolded time, spaced by [`ruler_step`]) and wholly or partly
+	/// in the window, clear of the playhead at
 	/// `cursor` (its place on the virtual axis while it is off the live
 	/// edge), and the minor marks splitting those steps. Places are on the
 	/// virtual axis, so a label keeps its place as the window moves.
 	pub fn ruler(&self, w: f32, (a, b): (f64, f64), cursor: Option<f64>) -> Ruler {
 		let mut out = Ruler::default();
 		let (len, span) = (self.len(), b - a);
-		if span <= 0.0 || w <= 0.0 {
+		if !span.is_finite() || span <= 0.0 || !w.is_finite() || w <= 0.0 {
 			return out;
 		}
 		#[expect(clippy::cast_possible_truncation, reason = "px along the window")]
@@ -268,15 +273,16 @@ impl Axis {
 		if a <= eps {
 			put(0.0, clock(0.0, len), TickKind::Start);
 		}
-		let least = f64::from(TICK_PX) * span / f64::from(w);
-		let (step, minors) = STEPS
-			.into_iter()
-			.find(|&(s, _)| s >= least)
-			.unwrap_or(STEPS[STEPS.len() - 1]);
+		let least = span / (f64::from(w) / TICK_PX).min(MAX_ROUND_STEPS);
+		let (step, minors) = ruler_step(least);
 		let minor = step / f64::from(minors);
-		let minor_ok = minor * f64::from(w) / span >= f64::from(MINOR_PX);
+		let minor_ok = minor / span * f64::from(w) >= f64::from(MINOR_PX);
 		let (lo, hi) = (self.t_of(a), self.t_of(b));
+		let mut remaining = MARK_BUDGET;
 		for p in self.pieces.iter().filter(|p| !p.fold) {
+			if remaining == 0 {
+				break;
+			}
 			let (t0, t1) = (p.t0.max(lo), p.t1.min(hi));
 			if t0 >= t1 {
 				continue;
@@ -292,16 +298,19 @@ impl Axis {
 				((t0 - self.start) / minor).ceil().max(0.0) as u64,
 				((t1 - self.start) / minor).floor() as u64,
 			);
-			for k in first..=last {
+			for k in (first.max(1)..=last).take(remaining) {
+				remaining -= 1;
+				let round = k.is_multiple_of(u64::from(minors));
+				if !round && !minor_ok {
+					continue;
+				}
 				#[expect(clippy::cast_precision_loss, reason = "a step count")]
 				let o = k as f64 * minor;
 				let at = self.u(self.start + o);
-				if k.is_multiple_of(u64::from(minors)) {
-					if k > 0 {
-						put(at, clock(o, len), TickKind::Round);
-						out.grid.push(at);
-					}
-				} else if minor_ok && out.minor.len() < 400 {
+				if round {
+					put(at, clock(o, len), TickKind::Round);
+					out.grid.push(at);
+				} else {
 					out.minor.push(at);
 				}
 			}
@@ -309,6 +318,21 @@ impl Axis {
 		out.ticks.sort_by(|a, b| a.u.total_cmp(&b.u));
 		out
 	}
+}
+
+/// The first round step at least `least` ms long, and how many minor marks
+/// split it. Above one day, steps advance by 1, 2 or 5 times a power of ten
+/// days.
+fn ruler_step(least: f64) -> (f64, u32) {
+	if let Some(step) = STEPS.into_iter().find(|&(s, _)| s >= least) {
+		return step;
+	}
+	let decade = DAY_MS * 10f64.powf((least / DAY_MS).log10().floor());
+	[(1.0, 5), (2.0, 4), (5.0, 5)]
+		.into_iter()
+		.map(|(multiple, minors)| (multiple * decade, minors))
+		.find(|&(s, _)| s >= least)
+		.unwrap_or((10.0 * decade, 5))
 }
 
 /// What the ruler shows over a window ([`Axis::ruler`]), placed on the
@@ -691,6 +715,32 @@ mod tests {
 		);
 		// Each step splits into minor marks between the labels.
 		assert_eq!(r.minor.len(), 4 * 2);
+	}
+
+	#[test]
+	fn a_long_axis_steps_in_round_days() {
+		for (days, step) in [(5.0, 1.0), (6.0, 2.0), (12.0, 5.0), (40.0, 10.0), (60.0, 20.0)] {
+			let axis = Axis::new(0.0, days * DAY_MS, &[]);
+			let r = axis.ruler(600.0, View::All.window(&axis), None);
+			assert_eq!(r.grid.first(), Some(&(step * DAY_MS)), "{days} days");
+		}
+	}
+
+	#[test]
+	fn an_extremely_long_axis_still_places_a_sparse_grid() {
+		for now in [1e18, 1e30, f64::MAX] {
+			let axis = Axis::new(0.0, now, &[]);
+			let window = View::All.window(&axis);
+			let r = axis.ruler(800.0, window, None);
+			assert!((1..=6).contains(&r.grid.len()), "{now:e}: {:?}", r.grid);
+			assert!(r.minor.len() <= 28, "{now:e}: {} minor marks", r.minor.len());
+
+			// A huge width stays within the budget without cutting off the grid
+			// early.
+			let r = axis.ruler(f32::MAX, window, None);
+			assert!(r.grid.len() + r.minor.len() <= MARK_BUDGET, "{now:e}");
+			assert!(*r.grid.last().expect("gridline") >= now * 0.9, "{now:e}");
+		}
 	}
 
 	#[test]

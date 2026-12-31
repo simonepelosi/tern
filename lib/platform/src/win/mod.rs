@@ -82,8 +82,10 @@
 //! window: the document recognizes long presses, touch pinches and touch
 //! rotations from the contacts itself. Pens and touches don't start OLE
 //! drags (its loop follows the mouse). Precision-touchpad pinches reach
-//! windows as Ctrl+wheel and become phaseless
-//! [`Event::Magnify`](crate::Event::Magnify) steps. There is no rotate,
+//! windows as Ctrl+wheel. Where the system tells their wheel from a mouse's
+//! (Windows 11 24H2 and later) they become phased
+//! [`Event::Magnify`](crate::Event::Magnify) gestures (see `pinch`);
+//! Ctrl+wheel is phaseless steps otherwise. There is no rotate,
 //! smart-magnify, discrete swipe or pressure-stage event: Win32 exposes no
 //! touchpad gestures beyond `DirectManipulation` (which drives its own
 //! content and viewport transforms rather than reporting gestures), and
@@ -111,6 +113,7 @@ mod input;
 mod menu;
 #[cfg(feature = "notifications")]
 mod notify;
+mod pinch;
 #[cfg(feature = "secrets")]
 pub mod secrets;
 #[cfg(feature = "share")]

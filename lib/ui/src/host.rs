@@ -369,6 +369,14 @@ impl Document {
 		self.input.drain_host_requests(out);
 	}
 
+	/// Flushes a pending text-field caret reveal so a field focused outside
+	/// [`Document::handle_input`] (e.g. from deferred callbacks drained during
+	/// host sync) is laid out and publishes its caret before the driver syncs
+	/// text input and tap requests.
+	pub fn flush_field_reveal(&mut self) {
+		crate::input::field::flush_reveal(self);
+	}
+
 	/// Brings a host's software keyboard up for the focused field, as a
 	/// finger's tap on it would ([`HostRequest::Tapped`]).
 	///

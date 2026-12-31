@@ -1045,9 +1045,6 @@ fn write_index_overlay_at(
 	let mut state = gix::index::State::new(repo.object_hash());
 	if let Some(previous) = overlay.base {
 		for entry in previous.entries() {
-			if entry.stage() != Stage::Unconflicted {
-				continue;
-			}
 			let rela_path = entry.path(previous);
 			let overridden = std::str::from_utf8(rela_path)
 				.is_ok_and(|path_str| overlay.changes.contains_key(path_str));
@@ -1374,6 +1371,23 @@ mod tests {
 		assert_eq!(index_stat(temp.path(), "untouched.txt"), before);
 		assert_eq!(git(temp.path(), &["ls-files", "-v", "sparse.txt"]), "S sparse.txt\n");
 		assert_eq!(git(temp.path(), &["status", "--porcelain"]), "M  edited.txt\n");
+	}
+
+	#[test]
+	fn cached_apply_preserves_unrelated_conflict_stages() {
+		let temp = init(&[("edited.txt", b"one\n"), ("conflict.txt", b"base\n")]);
+		let dir = temp.path();
+		for side in ["theirs", "ours"] {
+			fs::write(dir.join("conflict.txt"), side).unwrap();
+			git(dir, &["commit", "-qam", side]);
+		}
+		git(dir, &["read-tree", "-m", "HEAD~2", "HEAD", "HEAD^"]);
+		let before = git(dir, &["ls-files", "-u"]);
+		assert_eq!(before.lines().count(), 3);
+
+		stage_edit(dir);
+		assert_eq!(git(dir, &["ls-files", "-u"]), before);
+		assert_eq!(git(dir, &["show", ":edited.txt"]), "two\n");
 	}
 
 	/// Another git process (an agent's `git status`) holding `index.lock` for

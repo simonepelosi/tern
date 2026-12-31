@@ -310,22 +310,18 @@ pub enum In {
 	/// The broker or the user's approvals changed: every browser VM leases
 	/// its capabilities anew (revoking the old lease) and redraws.
 	UiRegrant,
-	/// Start block `kind` in `pane`.
+	/// Start a new instance of the block in `pane`.
 	BlockStart {
 		/// The pane.
-		pane:  u64,
-		/// The block kind, `plugin.block`.
-		kind:  String,
-		/// Launch arguments.
-		args:  Vec<String>,
-		/// The last saved state, JSON.
-		state: Option<String>,
-		/// The pane's working directory.
-		cwd:   Option<String>,
+		pane:   u64,
+		/// The instance the router will accept frames and input for.
+		epoch:  u64,
+		/// Block kind, arguments, saved state and working directory.
+		launch: BlockLaunch,
 		/// Width in cells.
-		cols:  u16,
+		cols:   u16,
 		/// Height in cells.
-		rows:  u16,
+		rows:   u16,
 	},
 	/// Keys and events for a block (decoded by [`LuaLink`]).
 	BlockInput {
@@ -648,8 +644,13 @@ struct BlockRecord {
 	rows:       u16,
 	/// Whether a UI entry draws it (`Entry::block_ui`), not a surface.
 	direct:     bool,
+	/// The current launch, withdrawn before retiring its worker. A checkpoint
+	/// may still be displayed while the replacement has yet to draw.
+	epoch:      Option<u64>,
 	/// Complete UI image for subscribers attaching after the last update.
 	checkpoint: Option<crate::replica::Frame>,
+	/// Highest input admitted from each remote link, across its reconnects.
+	receipts:   std::collections::HashMap<u64, u64>,
 	/// Its exit status, shared with its [`LuaLink`].
 	exit:       ExitCell,
 }
@@ -685,19 +686,66 @@ impl Router {
 	/// Route to the live epoch, never to a block reopened under the same pane
 	/// id.
 	pub fn ui_event(&self, pane: u64, input: crate::replica::UiInput, origin: Option<Origin>) {
-		let plugin = self
-			.0
-			.blocks
-			.lock()
-			.get(&pane)
-			.filter(|b| {
-				b.checkpoint
-					.as_ref()
-					.is_some_and(|s| s.epoch == input.epoch)
-			})
-			.map(|b| b.plugin.clone());
-		if let Some(plugin) = plugin {
-			self.send(&plugin, In::UiInput { pane, input, origin });
+		self.deliver_ui_event(pane, input, origin, 0, 0);
+	}
+
+	/// Admits an event once to the live worker. A link resends its unanswered
+	/// suffix in order, so a high-water mark covers even a late original.
+	/// `writer` is the owner's link handle, not a peer's nonce. The owner
+	/// retires it with [`Self::forget_ui_writer`] after its reconnect window.
+	/// Sequence zero is local or untracked and is never deduplicated.
+	pub fn deliver_ui_event(
+		&self,
+		pane: u64,
+		input: crate::replica::UiInput,
+		origin: Option<Origin>,
+		writer: u64,
+		sequence: u64,
+	) -> bool {
+		let mut blocks = self.0.blocks.lock();
+		let Some(block) = blocks.get_mut(&pane) else {
+			return false;
+		};
+		if block.epoch != Some(input.epoch)
+			|| block
+				.checkpoint
+				.as_ref()
+				.is_none_or(|s| s.epoch != input.epoch)
+		{
+			return false;
+		}
+		if sequence != 0
+			&& block
+				.receipts
+				.get(&writer)
+				.is_some_and(|&last| sequence <= last)
+		{
+			return true;
+		}
+		if !self.send(&block.plugin, In::UiInput { pane, input, origin }) {
+			return false;
+		}
+		if sequence != 0 {
+			block.receipts.insert(writer, sequence);
+		}
+		true
+	}
+
+	/// Release receipts for a detached link no longer kept for reconnect.
+	pub fn forget_ui_writer(&self, writer: u64) {
+		for block in self.0.blocks.lock().values_mut() {
+			block.receipts.remove(&writer);
+		}
+	}
+
+	/// Stop admitting input before the retire message enters the queue, even
+	/// if the worker is slow to finish and publishes one last model.
+	fn retire_ui(&self, only: Option<&str>) {
+		for block in self.0.blocks.lock().values_mut() {
+			if only.is_none_or(|id| block.plugin == id) {
+				block.epoch = None;
+				block.receipts.clear();
+			}
 		}
 	}
 
@@ -1094,6 +1142,7 @@ impl Runtime {
 	pub fn reload(&mut self, switches: Switches) -> bool {
 		let before = std::mem::take(&mut self.json);
 		self.switches = switches;
+		self.shared.router.retire_ui(None);
 		let retiring: Vec<(Worker, flume::Receiver<()>)> = self
 			.workers
 			.drain(..)
@@ -1128,6 +1177,7 @@ impl Runtime {
 	pub fn reload_one(&mut self, id: &str, switches: Switches) -> bool {
 		let before = self.json.clone();
 		self.switches = switches;
+		self.shared.router.retire_ui(Some(id));
 		if let Some(at) = self.workers.iter().position(|w| w.id == id) {
 			let worker = self.workers.remove(at);
 			let (ack, done) = flume::bounded(1);
@@ -1247,12 +1297,12 @@ impl Runtime {
 				if only.is_some_and(|id| record.plugin != id) {
 					continue;
 				}
+				let epoch = self.shared.generation();
+				record.epoch = Some(epoch);
 				let start = In::BlockStart {
 					pane,
-					kind: record.launch.kind.clone(),
-					args: record.launch.args.clone(),
-					state: record.launch.state.clone(),
-					cwd: record.launch.cwd.clone(),
+					epoch,
+					launch: record.launch.clone(),
 					cols: record.cols,
 					rows: record.rows,
 				};
@@ -1354,24 +1404,19 @@ impl Runtime {
 		let plugin = entry.id.clone();
 		let router = &self.shared.router;
 		let exit = ExitCell::default();
+		let epoch = self.shared.generation();
 		router.0.blocks.lock().insert(pane, BlockRecord {
+			epoch: Some(epoch),
 			plugin: plugin.clone(),
 			launch: launch.clone(),
 			direct: entry.block_ui(ty).is_some(),
 			checkpoint: None,
+			receipts: Default::default(),
 			cols,
 			rows,
 			exit: Arc::clone(&exit),
 		});
-		let start = In::BlockStart {
-			pane,
-			kind: launch.kind.clone(),
-			args: launch.args.clone(),
-			state: launch.state.clone(),
-			cwd: launch.cwd.clone(),
-			cols,
-			rows,
-		};
+		let start = In::BlockStart { pane, epoch, launch: launch.clone(), cols, rows };
 		if !router.send(&plugin, start) {
 			router.forget_block(pane);
 			return Err(missing());
@@ -1620,6 +1665,7 @@ impl Runtime {
 
 	/// Stops every worker (blocks end without output).
 	pub fn stop(&mut self) {
+		self.shared.router.retire_ui(None);
 		self.shared.router.0.workers.write().clear();
 		for worker in self.workers.iter_mut().chain(self.retired.iter_mut()) {
 			let _ = worker.tx.send(Msg::Stop);

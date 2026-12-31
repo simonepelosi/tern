@@ -270,6 +270,8 @@ pub mod web;
 mod window;
 
 pub use app::{App, Mode};
+#[cfg(target_os = "linux")]
+pub use boot::GPU_RETRY_ENV;
 #[cfg(desktop)]
 pub use boot::run_child;
 #[cfg(native)]
@@ -559,8 +561,9 @@ pub trait GpuPolicy {
 	/// reset it), so the window draws nothing more until the process opens
 	/// another device. `reason` is the system's, where it gives one
 	/// ([`Gpu::lost_reason`](stencil_ui::gfx::Gpu::lost_reason)). Called
-	/// once per window, before the frame that would have drawn; never
-	/// headless.
+	/// once per window, never headless. On Windows it can also come on a wake
+	/// after the final frame. A window closed by an error in its setup may
+	/// not receive it.
 	fn lost(&mut self, _info: &stencil_ui::gfx::GpuInfo, _reason: Option<&str>) {}
 
 	/// The GPU refused another of the process's windows: setting it up
@@ -936,6 +939,107 @@ pub struct HostSync {
 	click_through: Option<bool>,
 }
 
+/// Host operations driven by [`HostSync::push`]; tests substitute a recorder.
+trait PushHost {
+	fn reads_text_fields(&self) -> bool;
+	fn set_cursor(&mut self, cursor: platform::Cursor);
+	#[cfg(target_os = "ios")]
+	fn set_touch_slop(&mut self, slop: f64);
+	#[cfg(target_os = "macos")]
+	fn set_pc_keys(&mut self, pc_keys: bool);
+	#[cfg(target_os = "macos")]
+	fn set_key_repeat(&mut self, on: bool);
+	fn set_ime(&mut self, enabled: bool);
+	fn set_text_input(&mut self, input: Option<&platform::TextInput>);
+	fn handle_request(&mut self, request: HostRequest);
+}
+
+impl PushHost for Host {
+	fn reads_text_fields(&self) -> bool {
+		Self::reads_text_fields(self)
+	}
+
+	fn set_cursor(&mut self, cursor: platform::Cursor) {
+		Self::set_cursor(self, cursor);
+	}
+
+	#[cfg(target_os = "ios")]
+	fn set_touch_slop(&mut self, slop: f64) {
+		Self::set_touch_slop(self, slop);
+	}
+
+	#[cfg(target_os = "macos")]
+	fn set_pc_keys(&mut self, pc_keys: bool) {
+		Self::set_pc_keys(self, pc_keys);
+	}
+
+	#[cfg(target_os = "macos")]
+	fn set_key_repeat(&mut self, on: bool) {
+		Self::set_key_repeat(self, on);
+	}
+
+	fn set_ime(&mut self, enabled: bool) {
+		Self::set_ime(self, enabled);
+	}
+
+	fn set_text_input(&mut self, input: Option<&platform::TextInput>) {
+		Self::set_text_input(self, input);
+	}
+
+	fn handle_request(&mut self, request: HostRequest) {
+		match request {
+			HostRequest::PastePrimary => {},
+			HostRequest::Tapped(kind) => {
+				// A tap that focused a field brings its keyboard up (phone
+				// browsers' too); elsewhere no software keyboard waits for
+				// one.
+				#[cfg(not(desktop))]
+				self.tapped(kind);
+				#[cfg(desktop)]
+				let _ = kind;
+			},
+			HostRequest::EditMenu(menu) => {
+				// iOS and Android show one.
+				#[cfg(not(hosts))]
+				self.show_edit_menu(&convert::host_edit_menu(menu));
+				#[cfg(hosts)]
+				let _ = menu;
+			},
+			HostRequest::Loupe(at) => {
+				// iOS and Android magnify a dragged selection handle.
+				#[cfg(not(hosts))]
+				self.show_loupe(at);
+				#[cfg(hosts)]
+				let _ = at;
+			},
+			HostRequest::Clipboard { text, html: None, markdown: None } => {
+				self.set_clipboard_text(&text);
+			},
+			HostRequest::Clipboard { text, html, markdown } => {
+				self.set_clipboard(&clipboard_data(text, html, markdown));
+			},
+			HostRequest::PrimarySelection(text) => {
+				#[cfg(target_os = "linux")]
+				self.set_primary(text);
+				#[cfg(not(target_os = "linux"))]
+				drop(text);
+			},
+			HostRequest::HidePointer => self.hide_pointer(),
+			HostRequest::EndComposition => self.end_composition(),
+			HostRequest::StartDrag(out) => {
+				#[cfg(hosts)]
+				{
+					let image = out.image.as_ref().map(convert::host_drag_image);
+					let image = image.as_ref().map(|(bitmap, grab)| (bitmap, *grab));
+					self.start_drag(&out.data, image, out.allowed);
+				}
+				#[cfg(not(hosts))]
+				drop(out);
+			},
+		}
+	}
+}
+
 impl HostSync {
 	/// Takes the document's middle-click paste request, if it made one
 	/// ([`HostRequest::PastePrimary`]); its other requests wait for
@@ -1007,6 +1111,7 @@ impl HostSync {
 	/// on macOS whether text editing keys mean what they do on a PC
 	/// ([`HostPrefs::pc_keys`](stencil_ui::HostPrefs::pc_keys)), whether the
 	/// focused text input takes the input method ([`Document::set_ime`]),
+	/// on macOS whether held keys repeat in it ([`Document::set_key_repeat`]),
 	/// its caret (with the focused field's text and glyphs for a host that
 	/// reads fields), then carries out its [`HostRequest`]s. On iOS the text
 	/// input goes again as the window comes back into focus (the app may have
@@ -1023,6 +1128,11 @@ impl HostSync {
 	/// dropped here. Tooltips are not native: the app's extensions draw them
 	/// into the document ([`Extension::updated`]).
 	pub fn push(&mut self, host: &mut Host, doc: &mut Document, cursor: bool) {
+		self.push_to(host, doc, cursor);
+	}
+
+	fn push_to<H: PushHost>(&mut self, host: &mut H, doc: &mut Document, cursor: bool) {
+		doc.flush_field_reveal();
 		let ime = doc.focused().is_none_or(|n| doc.ime(n));
 		let input_changed = convert::sync_text_input(
 			doc,
@@ -1046,6 +1156,8 @@ impl HostSync {
 		}
 		#[cfg(target_os = "macos")]
 		host.set_pc_keys(doc.host_config().prefs.pc_keys);
+		#[cfg(target_os = "macos")]
+		host.set_key_repeat(doc.focused().is_some_and(|n| doc.key_repeat(n)));
 		// Before the caret: text input coming on takes the input's choice
 		// from its first key.
 		if self.ime != Some(ime) {
@@ -1062,56 +1174,7 @@ impl HostSync {
 		// focused.
 		doc.drain_host_requests(&mut self.requests);
 		for request in self.requests.drain(..) {
-			match request {
-				HostRequest::PastePrimary => {},
-				HostRequest::Tapped(kind) => {
-					// A tap that focused a field brings its keyboard up (phone
-					// browsers' too); elsewhere no software keyboard waits for
-					// one.
-					#[cfg(not(desktop))]
-					host.tapped(kind);
-					#[cfg(desktop)]
-					let _ = kind;
-				},
-				HostRequest::EditMenu(menu) => {
-					// iOS and Android show one.
-					#[cfg(not(hosts))]
-					host.show_edit_menu(&convert::host_edit_menu(menu));
-					#[cfg(hosts)]
-					let _ = menu;
-				},
-				HostRequest::Loupe(at) => {
-					// iOS and Android magnify a dragged selection handle.
-					#[cfg(not(hosts))]
-					host.show_loupe(at);
-					#[cfg(hosts)]
-					let _ = at;
-				},
-				HostRequest::Clipboard { text, html: None, markdown: None } => {
-					host.set_clipboard_text(&text);
-				},
-				HostRequest::Clipboard { text, html, markdown } => {
-					host.set_clipboard(&clipboard_data(text, html, markdown));
-				},
-				HostRequest::PrimarySelection(text) => {
-					#[cfg(target_os = "linux")]
-					host.set_primary(text);
-					#[cfg(not(target_os = "linux"))]
-					drop(text);
-				},
-				HostRequest::HidePointer => host.hide_pointer(),
-				HostRequest::EndComposition => host.end_composition(),
-				HostRequest::StartDrag(out) => {
-					#[cfg(hosts)]
-					{
-						let image = out.image.as_ref().map(convert::host_drag_image);
-						let image = image.as_ref().map(|(bitmap, grab)| (bitmap, *grab));
-						host.start_drag(&out.data, image, out.allowed);
-					}
-					#[cfg(not(hosts))]
-					drop(out);
-				},
-			}
+			host.handle_request(request);
 		}
 	}
 }
@@ -1414,5 +1477,110 @@ mod frame_tests {
 		step(&mut state, &mut doc, 0.0);
 		doc.write = true;
 		step(&mut state, &mut doc, 10.0);
+	}
+
+	#[test]
+	fn deferred_focus_publishes_text_input_before_touch_tap_drains() {
+		use stencil_ui::{HostRequest, PointerButton, PointerType};
+
+		#[derive(Debug, PartialEq, Eq)]
+		enum PushEvent {
+			Ime(bool),
+			TextInput(Option<(String, (usize, usize))>),
+			Tapped(PointerType),
+		}
+
+		#[derive(Default)]
+		struct RecordingHost {
+			events: Vec<PushEvent>,
+		}
+
+		impl super::PushHost for RecordingHost {
+			fn reads_text_fields(&self) -> bool {
+				true
+			}
+
+			fn set_cursor(&mut self, _: stencil_platform::Cursor) {}
+
+			#[cfg(target_os = "ios")]
+			fn set_touch_slop(&mut self, _: f64) {}
+
+			#[cfg(target_os = "macos")]
+			fn set_pc_keys(&mut self, _: bool) {}
+
+			#[cfg(target_os = "macos")]
+			fn set_key_repeat(&mut self, _: bool) {}
+
+			fn set_ime(&mut self, enabled: bool) {
+				self.events.push(PushEvent::Ime(enabled));
+			}
+
+			fn set_text_input(&mut self, input: Option<&stencil_platform::TextInput>) {
+				let field = input
+					.and_then(|ti| ti.field.as_ref())
+					.map(|f| (f.text.clone(), f.selection));
+				self.events.push(PushEvent::TextInput(field));
+			}
+
+			fn handle_request(&mut self, request: HostRequest) {
+				if let HostRequest::Tapped(kind) = request {
+					self.events.push(PushEvent::Tapped(kind));
+				}
+			}
+		}
+
+		let mut doc = Document::new();
+		doc.set_viewport(390.0, 844.0, 1.0);
+		let errors = doc.add_sheet(
+			"deferred-ime.css",
+			"html, body { margin: 0; } button { display: block; width: 120px; height: 44px; } input \
+			 { display: block; width: 200px; height: 36px; }",
+		);
+		assert!(errors.is_empty(), "{errors:?}");
+		let body = doc.body();
+		let button = doc.create(Tag::Button);
+		doc.append(body, button);
+		let input = doc.create(Tag::Input);
+		doc.append(body, input);
+		doc.set_input_value(input, "218");
+		doc.update(0.0);
+
+		let touch = Pointer {
+			kind: PointerType::Touch,
+			id: 1,
+			pressure: 0.5,
+			primary: true,
+			..Pointer::MOUSE
+		};
+		let mods = Modifiers::default();
+		doc.handle_input(InputEvent::PointerDown {
+			x: 20.0,
+			y: 20.0,
+			button: PointerButton::Primary,
+			clicks: 1,
+			pointer: touch,
+			mods,
+		});
+		doc.handle_input(InputEvent::PointerUp {
+			x: 20.0,
+			y: 20.0,
+			button: PointerButton::Primary,
+			pointer: touch,
+			mods,
+		});
+
+		// Deferred click callback focuses and selects the input outside
+		// handle_input.
+		doc.focus(input);
+		doc.select_input_range(input, 0, 3);
+		assert_eq!(doc.input().caret(), None, "caret awaits reveal before HostSync::push");
+
+		let mut host = RecordingHost::default();
+		super::HostSync::default().push_to(&mut host, &mut doc, false);
+		assert_eq!(host.events, vec![
+			PushEvent::Ime(true),
+			PushEvent::TextInput(Some((String::from("218"), (0, 3)))),
+			PushEvent::Tapped(PointerType::Touch),
+		]);
 	}
 }

@@ -326,7 +326,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `open_config` | Open settings.json | | Ctrl+Shift+F2 | |
 | `reload_config` | Reload settings | | Ctrl+Shift+F5 | |
 | `reload_plugins` | Reload plugins | | | |
-| `open_logs` | Open logs and app state | | | |
+| `open_logs` | Open logs and app state | | | In the iOS and Android apps, Share logs…: sends copies of the current and previous log, without the addresses of links, to the share sheet; no app state snapshot |
 | `open_app_data` | Open app data folder | | | |
 | `open_syntaxes_folder` | Open syntaxes folder | | | Not in a browser tab; makes the folder when missing ([Custom Syntax Highlighting](../guides/syntaxes.md)) |
 | `quit` | Quit Tern | ⌘Q | Alt+F4 | Destructive |

@@ -1,12 +1,13 @@
 //! "Check a path": the rule that ignores it, or the attributes it gets.
 
-use std::path::Path;
+use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
 
 use gix::{bstr::BStr, index::entry::Mode};
 use stencil_data::rules::{Assigned, Decider, Flavor, State, Verdict};
+use stencil_hash::HashMap;
 
 use super::{
-	Place, case, label,
+	Clock, Place, case, label,
 	matcher::{self, Attributes, Ignores},
 	same_path,
 };
@@ -15,6 +16,9 @@ use crate::{
 	git::{GitRepo, open::load_index_unverified},
 };
 
+/// Longest search for the lines the matching ones override; those not found by
+/// then are left out.
+const OVERRIDES_BUDGET: Duration = Duration::from_millis(500);
 /// What a Git LFS pointer file starts with.
 const LFS_POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1";
 
@@ -113,7 +117,29 @@ impl GitRepo {
 		platform.matching_attributes(&mut outcome);
 		let root = self.root();
 		let case = case(repo);
+		// Each source's assignments: attribute to line.
+		let mut assigned: HashMap<&Path, HashMap<String, usize>> = HashMap::default();
+		for found in outcome.iter() {
+			if let Some(source) = found.location.source
+				&& matcher::state(found.assignment.state) != State::Unspecified
+			{
+				assigned
+					.entry(source)
+					.or_default()
+					.insert(found.assignment.name.as_str().to_owned(), found.location.sequence_number);
+			}
+		}
 		let macros = MacroSources::read(self);
+		let cancel = AtomicBool::new(false);
+		let clock = Clock::start(OVERRIDES_BUDGET, &cancel);
+		let mut overrides: HashMap<String, usize> = HashMap::default();
+		for (source, lines) in assigned {
+			overrides.extend(
+				macros
+					.overridden(self, source, lines, rel, case, &clock)
+					.unwrap_or_default(),
+			);
+		}
 		let mut out: Vec<Assigned> = outcome
 			.iter()
 			.filter_map(|found| {
@@ -124,16 +150,14 @@ impl GitRepo {
 				let name = found.assignment.name.as_str().to_owned();
 				let line = found.location.sequence_number;
 				let source = found.location.source;
-				let overrides =
-					source.and_then(|source| macros.overridden(self, source, line, &name, rel, case));
 				Some(Assigned {
 					source: source
 						.filter(|&source| !same_path(source, file))
 						.map(|source| label(root, source)),
+					overrides: overrides.remove(&name),
 					name,
 					state,
 					line,
-					overrides,
 					no_effect: false,
 				})
 			})
@@ -168,17 +192,17 @@ impl MacroSources {
 		Self { files }
 	}
 
-	/// The last line before `line` in `source` that assigns `name` to
-	/// repo-relative `rel`: the one `line` overrides.
+	/// For each attribute `source` assigns to repo-relative `rel` (`lines`: its
+	/// line), the last line before that also assigns it: the one overridden.
 	fn overridden(
 		&self,
 		repo: &GitRepo,
 		source: &Path,
-		line: usize,
-		name: &str,
+		mut lines: HashMap<String, usize>,
 		rel: &str,
 		case: gix::glob::pattern::Case,
-	) -> Option<usize> {
+		clock: &Clock<'_>,
+	) -> Option<HashMap<String, usize>> {
 		let text = std::fs::read(source).ok()?;
 		let info = repo.info();
 		let in_info = source
@@ -196,22 +220,30 @@ impl MacroSources {
 			}
 		};
 		let own = Attributes::parse(&text, base);
-		let macros: Vec<_> = self
+		let macros: matcher::Macros<'_> = self
 			.files
 			.iter()
 			.chain([&own])
 			.flat_map(|file| &file.macros)
+			.map(|(name, attrs)| (name.as_str(), attrs.as_slice()))
 			.collect();
-		own.rules
-			.iter()
-			.enumerate()
-			.rev()
-			.find(|(idx, rule)| {
-				rule.line < line
-					&& matcher::assigns(&rule.attrs, name, &macros, 0).is_some()
-					&& own.matches(*idx, rel, case)
-			})
-			.map(|(_, rule)| rule.line)
+		let mut out = HashMap::default();
+		for (idx, rule) in own.rules.iter().enumerate().rev() {
+			if lines.is_empty() || clock.up() {
+				break;
+			}
+			if !own.matches(idx, rel, case) {
+				continue;
+			}
+			for (attr, _) in matcher::assignments(&rule.attrs, &macros) {
+				if lines.get(attr).is_some_and(|&line| rule.line < line)
+					&& let Some((name, _)) = lines.remove_entry(attr)
+				{
+					out.insert(name, rule.line);
+				}
+			}
+		}
+		Some(out)
 	}
 }
 

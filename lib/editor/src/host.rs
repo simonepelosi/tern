@@ -594,6 +594,9 @@ pub enum EditorAction {
 	Edited(Transaction),
 	/// The carets or selections changed.
 	SelectionChanged,
+	/// The carets changed without a user move (an edit's own echo or a
+	/// deferred reveal): sync host facts without cancelling predictions.
+	SelectionSynced,
 	/// Opens a link or path clicked in a view.
 	Open {
 		/// What to open.
@@ -1129,7 +1132,7 @@ impl FileAction {
 /// The changes are made by the host or the file view (line-ending
 /// conversion, trimming at save, "Take disk"): the block's code view's
 /// selections map through it, the views follow, and [`EditorAction::Edited`] /
-/// [`EditorAction::SelectionChanged`] emit from `root`.
+/// [`EditorAction::SelectionSynced`] emit from `root`.
 pub fn apply_edit(
 	doc: &mut stencil_ui::Document,
 	root: NodeId,
@@ -1162,6 +1165,6 @@ pub fn apply_edit(
 		.flatten();
 	if let Some(tx) = tx {
 		doc.emit(root, EditorAction::Edited(tx));
-		doc.emit(root, EditorAction::SelectionChanged);
+		doc.emit(root, EditorAction::SelectionSynced);
 	}
 }

@@ -1326,6 +1326,35 @@ fn click(doc: &mut Document, el: NodeId) {
 	doc.update(0.0);
 }
 
+/// A clicked code span's "Copied" chip stands 6px above the span's start,
+/// wherever in its block the span is, positioned list items included.
+#[test]
+fn the_copied_chip_stands_above_the_clicked_code_span() {
+	for i in 0..3 {
+		let mut doc = Document::new();
+		setup(&mut doc);
+		let body = doc.body();
+		let handle = MarkdownView::default()
+			.source("Some words before `response` here.\n\n- A list item with `page/` and `x` in it")
+			.copy_code(true)
+			.mount(&mut doc, body);
+		doc.update(0.0);
+		let code = with_class(&doc, handle.root, "copyable")[i];
+		click(&mut doc, code);
+		// Past the chip's rise into place.
+		doc.update(500.0);
+		let chip = doc
+			.children(code)
+			.iter()
+			.copied()
+			.find(|&c| doc.node(c).pseudo.is_some())
+			.expect("a chip");
+		let (code, chip) = (doc.rect(code).raw(), doc.rect(chip).raw());
+		assert!((chip.x - code.x).abs() <= 1.0, "{chip:?} over {code:?}");
+		assert!((chip.y + chip.h + 6.0 - code.y).abs() <= 1.0, "{chip:?} over {code:?}");
+	}
+}
+
 /// GitHub's `<details><summary>…</summary>`, Markdown, `</details>` starts
 /// closed, the Markdown between folded with it; its summary opens it and
 /// shows that Markdown, and closes it again.

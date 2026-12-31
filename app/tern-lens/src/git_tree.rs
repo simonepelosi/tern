@@ -334,6 +334,29 @@ fn conflict(word: &str) -> Option<(&'static str, &'static str)> {
 	Some((label, "error"))
 }
 
+/// The localized word for a change code ([`change`] / [`conflict`]); a code
+/// with no word of its own (`untracked`, `ignored`, `mode`, `merged`,
+/// `unmerged`) shows as it is.
+fn change_word(code: &'static str) -> std::borrow::Cow<'static, str> {
+	match code {
+		"modified" => stencil_i18n::tr!("git_tree.modified"),
+		"added" => stencil_i18n::tr!("git_tree.added"),
+		"deleted" => stencil_i18n::tr!("git_tree.deleted"),
+		"renamed" => stencil_i18n::tr!("git_tree.renamed"),
+		"copied" => stencil_i18n::tr!("git_tree.copied"),
+		"typechange" => stencil_i18n::tr!("git_tree.typechange"),
+		"updated" => stencil_i18n::tr!("git_tree.updated"),
+		"both modified" => stencil_i18n::tr!("git_tree.both_modified"),
+		"both added" => stencil_i18n::tr!("git_tree.both_added"),
+		"both deleted" => stencil_i18n::tr!("git_tree.both_deleted"),
+		"added by us" => stencil_i18n::tr!("git_tree.added_by_us"),
+		"added by them" => stencil_i18n::tr!("git_tree.added_by_them"),
+		"deleted by us" => stencil_i18n::tr!("git_tree.deleted_by_us"),
+		"deleted by them" => stencil_i18n::tr!("git_tree.deleted_by_them"),
+		_ => std::borrow::Cow::Borrowed(code),
+	}
+}
+
 /// A path as git prints it, surrounding quotes removed.
 pub(crate) fn unquote(p: &str) -> String {
 	match quoted_path(p) {
@@ -741,7 +764,9 @@ fn status_view(s: &Status, cwd: Option<&Path>) -> Node {
 					.note
 					.iter()
 					.map(|n| build::span(n.as_str(), "muted"))
-					.chain((e.change.1 == "error").then(|| build::span(e.change.0, "error")))
+					.chain(
+						(e.change.1 == "error").then(|| build::span(change_word(e.change.0), "error")),
+					)
 					.collect(),
 				..Item::default()
 			})
@@ -791,7 +816,7 @@ impl FileDiff {
 		} else {
 			self.change
 		};
-		let mut head = vec![build::span(change.0, change.1), build::span(" ", "")];
+		let mut head = vec![build::span(change_word(change.0), change.1), build::span(" ", "")];
 		head.extend(path_label(&self.path, self.from.as_deref(), cwd));
 		if self.ins + self.del > 0 {
 			head.push(build::span("  ", ""));
@@ -1107,7 +1132,7 @@ fn diff_name_status(lines: &[OutputLine], _status: Option<i32>, ctx: &Ctx) -> Op
 		items.push(Item {
 			label,
 			detail: similarity.map_or_default(|s| vec![build::span(format!("{s}%"), "muted")]),
-			value: vec![build::span(word, tone)],
+			value: vec![build::span(change_word(word), tone)],
 			..Item::default()
 		});
 	}

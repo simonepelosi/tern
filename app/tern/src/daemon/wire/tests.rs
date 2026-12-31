@@ -335,6 +335,16 @@ fn every_message_round_trips_through_a_frame() {
 		Request::PluginReload { id: 5, plugin: String::new() },
 		Request::PluginReload { id: 6, plugin: String::from("hello") },
 		Request::PluginLocale(stencil_i18n::Locale::AR_XB),
+		Request::PluginUiInput {
+			pane:     7,
+			input:    tern_plugins::replica::UiInput::new(
+				3,
+				false,
+				tern_plugins::replica::UiEvent::named("field", "input", "abc"),
+			),
+			writer:   u64::MAX,
+			sequence: 2,
+		},
 		Request::BlockEvent { pane: 7, block: u32::MAX, event: String::from("{\"click\":\"ü\"}") },
 		Request::Open { id: 6, request: String::from("{\"target\":\"https://x\"}") },
 		Request::OpenAnswer { call: 2, reply: String::from("{\"opened\":true}") },
@@ -468,6 +478,7 @@ fn every_message_round_trips_through_a_frame() {
 		assert_eq!(Request::decode(Bytes::from(payload)), Ok(message));
 	}
 	let replies = vec![
+		Reply::PluginUiAck { sequence: 2, accepted: true },
 		Reply::Welcome {
 			ids:      1 << 32,
 			layout:   Some(String::from("{}")),
@@ -1265,6 +1276,21 @@ fn screen_messages_round_trip_with_sound_on_a_separate_stream() {
 }
 
 #[test]
+fn plugin_input_rejects_oversized_values_without_sending_a_malformed_event() {
+	use tern_plugins::replica::{MAX_PACKET, UiEvent, UiInput};
+	let mut event = UiEvent::named("field", "input", "");
+	event.value = "x".repeat(MAX_PACKET / 2 + 1);
+	let request = Request::PluginUiInput {
+		pane:     1,
+		input:    UiInput::new(2, true, event),
+		writer:   0,
+		sequence: 0,
+	};
+	assert_eq!(request.frame().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+	assert_eq!(Request::decode(request.encode().into()), Err(DecodeError::Unknown));
+}
+
+#[test]
 fn unknown_kinds_and_values_are_a_newer_peers_and_garbage_is_malformed() {
 	let none = pb::Request { kind: None };
 	assert_eq!(Request::decode(none.encode_to_vec().into()), Err(DecodeError::Unknown));
@@ -1598,6 +1624,16 @@ fn state() -> State {
 			pane(2, false, Some(PromptStyle::Imported)),
 			pane(3, false, Some(PromptStyle::Starship)),
 		],
+		showing:    [(
+			Actor {
+				principal: String::from("SHA256:k phone"),
+				method:    Method::SshKey,
+				user:      String::from("me"),
+			},
+			Showing { space: 2, active: Some(22), recent: vec![(1, 11), (2, 22)] },
+		)]
+		.into_iter()
+		.collect(),
 	}
 }
 
@@ -1778,6 +1814,7 @@ fn a_state_file_a_build_before_the_log_wrote_reads() {
 		theme:      Theme::default(),
 		surfaces:   None,
 		panes:      Vec::new(),
+		showing:    HashMap::default(),
 	};
 	assert_eq!(State::decode(&tds8(&bare)), Ok(bare));
 	assert_eq!(State::decode(b"TDS6\0\0\0\0"), Err(DecodeError::Malformed));
@@ -1977,8 +2014,10 @@ impl V7 {
 #[test]
 fn a_state_file_of_the_previous_encoding_still_reads() {
 	// That encoding predates plugin panes, ACP chats, tab limits,
-	// `--restore` and the commands shells ran or that were cut off.
+	// `--restore`, the commands shells ran or that were cut off, and what
+	// phones showed.
 	let mut state = state();
+	state.showing.clear();
 	for pane in &mut state.panes {
 		pane.plugin = None;
 		pane.acp_session = None;

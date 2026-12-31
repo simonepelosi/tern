@@ -15,14 +15,17 @@ use std::{
 };
 
 use flume::RecvTimeoutError;
-use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSCursor;
+use objc2::{
+	AnyThread,
+	rc::{Retained, autoreleasepool},
+};
+use objc2_app_kit::{NSBitmapImageRep, NSCursor, NSImage};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
 	CGBitmapContextCreate, CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayBounds,
 	CGDisplayChangeSummaryFlags, CGDisplayCopyDisplayMode, CGDisplayMode,
 	CGDisplayRegisterReconfigurationCallback, CGDisplayRemoveReconfigurationCallback, CGError,
-	CGEvent, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+	CGEvent, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use parking_lot::Mutex;
 use stencil_color::PremulRgba8;
@@ -211,10 +214,7 @@ fn cursor_shape(scale: f64) -> Option<Cursor> {
 	if width == 0 || height == 0 {
 		return None;
 	}
-	let mut rect =
-		CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(f64::from(width), f64::from(height)));
-	// SAFETY: `rect` is a valid place to read and write; no context or hints.
-	let picture = unsafe { image.CGImageForProposedRect_context_hints(&raw mut rect, None, None) }?;
+	let picture = cursor_bitmap(&image, width, height)?;
 	let (columns, rows) = (width as usize, height as usize);
 	let mut premul = vec![PremulRgba8::default(); columns * rows];
 	// SAFETY: an immutable CoreGraphics color-space name constant.
@@ -249,6 +249,38 @@ fn cursor_shape(scale: f64) -> Option<Cursor> {
 	})
 }
 
+/// `image`'s bitmap nearest `width`×`height` pixels.
+///
+/// Takes a bitmap representation's `CGImage` instead of asking `NSImage` for
+/// a proposed rect: `CGImageForProposedRect_context_hints:` checks the process
+/// in with Launch Services as the app, and the session daemon hosts screen
+/// sharing too (so it must stay out of Launch Services, as `display_name` in
+/// `mac/mod.rs` explains). Cursor images carry 1× and 2× bitmap
+/// representations; the one whose pixels match the display's scale is used,
+/// else the nearest. A TIFF representation covers other image storage.
+fn cursor_bitmap(image: &NSImage, width: u32, height: u32) -> Option<Retained<CGImage>> {
+	let (want_w, want_h) = (isize::try_from(width).ok()?, isize::try_from(height).ok()?);
+	let mut best: Option<(isize, Retained<CGImage>)> = None;
+	for rep in image.representations().iter() {
+		let Ok(bitmap) = rep.downcast::<NSBitmapImageRep>() else {
+			continue;
+		};
+		let Some(picture) = bitmap.CGImage() else {
+			continue;
+		};
+		let distance = (bitmap.pixelsWide() - want_w).abs() + (bitmap.pixelsHigh() - want_h).abs();
+		if best.as_ref().is_none_or(|(nearest, _)| distance < *nearest) {
+			best = Some((distance, picture));
+		}
+	}
+	if let Some((_, picture)) = best {
+		return Some(picture);
+	}
+	let data = image.TIFFRepresentation()?;
+	let bitmap = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data)?;
+	bitmap.CGImage()
+}
+
 /// The active displays, where they are and their modes' sizes: a change
 /// is a layout change.
 #[derive(Debug, PartialEq)]
@@ -279,5 +311,171 @@ impl Layout {
 				})
 				.collect(),
 		)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{
+		fs,
+		path::{Path, PathBuf},
+		process::{Child, Command, Stdio},
+		time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+	};
+
+	use super::*;
+
+	/// The child writes this file once it read the cursor, so the parent knows
+	/// it is running the code under test.
+	const READY_ENV: &str = "STENCIL_SCREEN_LS_READY";
+
+	/// A temporary folder removed on drop.
+	struct TempDir(PathBuf);
+
+	impl TempDir {
+		fn new() -> Self {
+			let unique = SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.map_or_default(|time| time.as_nanos());
+			let path = std::env::temp_dir()
+				.join(format!("stencil-screen-watch-{}-{unique}", std::process::id()));
+			fs::create_dir_all(&path).expect("a temporary folder");
+			Self(path)
+		}
+
+		fn path(&self) -> &Path {
+			&self.0
+		}
+	}
+
+	impl Drop for TempDir {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.0);
+		}
+	}
+
+	/// A screen-sharing host in Tern's session daemon must not check in with
+	/// Launch Services: a daemon registered as Tern makes Finder and `open`
+	/// fail with -600 until it exits. Reading the cursor's shape used to go
+	/// through `NSImage.CGImageForProposedRect_context_hints:`, which checks
+	/// the process in; only a process running from an app bundle does, so the
+	/// test runs the cursor read in a copy of the test binary inside one.
+	#[test]
+	fn screen_cursor_shapes_stay_out_of_launch_services() {
+		if let Some(ready) = std::env::var_os(READY_ENV) {
+			let status = if cursor_supported() {
+				if cursor_shape(2.0).is_some() {
+					"read"
+				} else {
+					"no-shape"
+				}
+			} else {
+				"no-cursor"
+			};
+			fs::write(ready, status).expect("ready file");
+			std::thread::sleep(Duration::from_secs(3));
+			return;
+		}
+		// Without a window server there is no cursor to read and no
+		// registration to observe; the check runs where a display exists.
+		if !cursor_supported() || lsappinfo().is_none() {
+			return;
+		}
+		let exe = std::env::current_exe().expect("the test executable");
+		let dir = TempDir::new();
+		let app = dir.path().join("ScreenWatchTest.app");
+		let macos = app.join("Contents/MacOS");
+		fs::create_dir_all(&macos).expect("the bundle's folder");
+		let bundle_id = format!("so.stencil.screen-watch-test.{}", std::process::id());
+		fs::write(
+			app.join("Contents/Info.plist"),
+			format!(
+				r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{bundle_id}</string>
+<key>CFBundleName</key><string>ScreenWatchTest</string>
+<key>CFBundleExecutable</key><string>screen-watch-test</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>
+"#
+			),
+		)
+		.expect("Info.plist");
+		let bundled = macos.join("screen-watch-test");
+		if fs::hard_link(&exe, &bundled).is_err() {
+			fs::copy(&exe, &bundled).expect("a copy of the test executable");
+		}
+		let ready = dir.path().join("ready");
+		let mut child = Command::new(&bundled)
+			.arg("screen_cursor_shapes_stay_out_of_launch_services")
+			.arg("--nocapture")
+			.env(READY_ENV, &ready)
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.spawn()
+			.expect("the bundled test child");
+		let pid = child.id();
+		let Some(reading) = wait_ready(&mut child, &ready) else {
+			let _ = child.kill();
+			let _ = child.wait();
+			panic!("the bundled test child did not read a cursor");
+		};
+		if reading != "read" {
+			let _ = child.kill();
+			let _ = child.wait();
+			assert_ne!(reading, "no-shape", "the cursor shape could not be read");
+			return;
+		}
+		let deadline = Instant::now() + Duration::from_secs(2);
+		let mut registered = None;
+		while Instant::now() < deadline {
+			let needle = format!("pid = {pid} ");
+			if let Some(listing) = lsappinfo()
+				&& let Some(line) = listing.lines().find(|line| line.contains(&needle))
+			{
+				registered = Some(line.to_owned());
+				break;
+			}
+			std::thread::sleep(Duration::from_millis(50));
+		}
+		let _ = child.kill();
+		let _ = child.wait();
+		if let Some(line) = registered {
+			panic!("the screen-sharing child checked in with Launch Services: {line}");
+		}
+	}
+
+	/// Waits for the child's ready file; `None` when it exits without one.
+	fn wait_ready(child: &mut Child, ready: &Path) -> Option<String> {
+		let deadline = Instant::now() + Duration::from_secs(60);
+		loop {
+			if let Ok(text) = fs::read_to_string(ready)
+				&& !text.is_empty()
+			{
+				return Some(text);
+			}
+			if child.try_wait().ok().flatten().is_some() {
+				return None;
+			}
+			if Instant::now() >= deadline {
+				return None;
+			}
+			std::thread::sleep(Duration::from_millis(20));
+		}
+	}
+
+	/// The system's Launch Services process list.
+	fn lsappinfo() -> Option<String> {
+		let output = Command::new("/usr/bin/lsappinfo")
+			.arg("list")
+			.output()
+			.ok()?;
+		output
+			.status
+			.success()
+			.then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 	}
 }

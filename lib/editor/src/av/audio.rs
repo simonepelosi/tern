@@ -378,40 +378,40 @@ impl AudioView {
 		let (mut error_box, mut err_ic, mut error_detail) =
 			(NodeId::default(), NodeId::default(), NodeId::default());
 		let root = ui!(retain doc, parent =>
-			<div class="ed-audio" tabindex="0" role="region" aria-label="Audio player">
+			<div class="ed-audio" tabindex="0" role="region" aria-label={stencil_i18n::tr!("av.audio_player")}>
 				<div ref={&mut card} class="ed-audio-card">
 					<div class="ed-audio-head">
 						<div ref={&mut art} class="ed-audio-art">
 							<span ref={&mut emblem} class="ed-audio-emblem"/>
 						</div>
 						<div class="ed-audio-meta">
-							<div ref={&mut title_el} class="ed-audio-title">"Audio"</div>
+							<div ref={&mut title_el} class="ed-audio-title">{stencil_i18n::tr!("av.audio")}</div>
 							<div ref={&mut sub_el} class="ed-audio-sub"/>
 							<div ref={&mut badge_el} class="ed-audio-badge"/>
 						</div>
 					</div>
-					<div ref={&mut wave} class="ed-audio-wave" role="slider" aria-label="Seek timeline"/>
+					<div ref={&mut wave} class="ed-audio-wave" role="slider" aria-label={stencil_i18n::tr!("av.seek_timeline")}/>
 					<div class="ed-audio-controls">
-						<button ref={&mut play_btn} class="ed-av-play" title="Play" aria-label="Play"/>
+						<button ref={&mut play_btn} class="ed-av-play" title={stencil_i18n::tr!("av.play")} aria-label={stencil_i18n::tr!("av.play")}/>
 						<div class="ed-av-group ed-av-steps">
-							<button ref={&mut rewind_btn} class="ed-av-btn" title="Back 10s" aria-label="Back 10 seconds"/>
-							<button ref={&mut fwd_btn} class="ed-av-btn" title="Forward 10s" aria-label="Forward 10 seconds"/>
+							<button ref={&mut rewind_btn} class="ed-av-btn" title={stencil_i18n::tr!("av.back_10s")} aria-label={stencil_i18n::tr!("av.back_10_seconds")}/>
+							<button ref={&mut fwd_btn} class="ed-av-btn" title={stencil_i18n::tr!("av.forward_10s")} aria-label={stencil_i18n::tr!("av.forward_10_seconds")}/>
 						</div>
 						<div class="ed-av-group ed-av-volume">
-							<button ref={&mut mute_btn} class="ed-av-btn" title="Mute" aria-label="Toggle mute"/>
-							<div ref={&mut vol_bar} class="ed-av-vol" role="slider" aria-label="Volume"/>
+							<button ref={&mut mute_btn} class="ed-av-btn" title={stencil_i18n::tr!("av.mute")} aria-label={stencil_i18n::tr!("av.toggle_mute")}/>
+							<div ref={&mut vol_bar} class="ed-av-vol" role="slider" aria-label={stencil_i18n::tr!("av.volume")}/>
 						</div>
 						<span ref={&mut time_el} class="ed-av-time">"00:00 / 00:00"</span>
 						<span class="ed-av-sp"/>
 						<div class="ed-av-group ed-av-opts">
-							<button ref={&mut rate_btn} class="ed-av-rate" title="Playback speed" aria-label="Playback speed">"1×"</button>
-							<button ref={&mut loop_btn} class="ed-av-btn" title="Loop" aria-label="Toggle loop"/>
+							<button ref={&mut rate_btn} class="ed-av-rate" title={stencil_i18n::tr!("av.playback_speed")} aria-label={stencil_i18n::tr!("av.playback_speed")}>"1×"</button>
+							<button ref={&mut loop_btn} class="ed-av-btn" title={stencil_i18n::tr!("media_image.loop")} aria-label={stencil_i18n::tr!("av.toggle_loop")}/>
 						</div>
 					</div>
 				</div>
 				<div ref={&mut error_box} class="ed-av-error ed-off" role="alert">
 					<span ref={&mut err_ic} class="ed-av-error-ic"/>
-					<div class="ed-av-error-t">"Cannot play audio"</div>
+					<div class="ed-av-error-t">{stencil_i18n::tr!("av.cannot_play_audio")}</div>
 					<div ref={&mut error_detail} class="ed-av-error-s"/>
 				</div>
 			</div>
@@ -583,7 +583,7 @@ impl AudioView {
 		self.duration_secs = None;
 		self.last_pos_secs = 0.0;
 
-		let title = file_display_name(&self.name, "Audio");
+		let title = file_display_name(&self.name, &stencil_i18n::tr!("av.audio"));
 		doc.set_text(self.title_el, &title);
 		doc.set_text(self.sub_el, "");
 		doc.set_text(self.badge_el, "");
@@ -720,7 +720,10 @@ impl AudioView {
 					.title
 					.as_deref()
 					.filter(|s| !s.trim().is_empty())
-					.map_or_else(|| file_display_name(&self.name, "Audio"), str::to_owned);
+					.map_or_else(
+						|| file_display_name(&self.name, &stencil_i18n::tr!("av.audio")),
+						str::to_owned,
+					);
 				doc.set_text(self.title_el, &title);
 
 				let sub = match (
@@ -825,8 +828,12 @@ impl AudioView {
 		if playing != self.shown_playing {
 			self.shown_playing = playing;
 			set_button_icon(doc, self.play_btn, if playing { Icon::Pause } else { Icon::Play });
-			let label = if playing { "Pause" } else { "Play" };
-			doc.set_attr(self.play_btn, "title", label);
+			let label = if playing {
+				stencil_i18n::tr!("av.pause")
+			} else {
+				stencil_i18n::tr!("av.play")
+			};
+			doc.set_attr(self.play_btn, "title", label.clone());
 			doc.set_attr(self.play_btn, "aria-label", label);
 			doc.toggle_class(self.play_btn, "playing", playing);
 		}
@@ -834,8 +841,12 @@ impl AudioView {
 			self.shown_muted = muted;
 			set_button_icon(doc, self.mute_btn, if muted { Icon::VolumeX } else { Icon::Volume });
 			doc.toggle_class(self.mute_btn, "on", muted);
-			let label = if muted { "Unmute" } else { "Mute" };
-			doc.set_attr(self.mute_btn, "title", label);
+			let label = if muted {
+				stencil_i18n::tr!("av.unmute")
+			} else {
+				stencil_i18n::tr!("av.mute")
+			};
+			doc.set_attr(self.mute_btn, "title", label.clone());
 			doc.set_attr(self.mute_btn, "aria-label", label);
 		}
 		if looping != self.shown_looping {

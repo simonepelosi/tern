@@ -104,9 +104,9 @@ pub struct Launch {
 	/// Whether Tern serves the agent's file reads, writes and terminals
 	/// (`clientCapabilities.fs` and `terminal`); off, the agent uses its own.
 	pub host_tools:    bool,
-	/// Where the chat keeps its own state (session index, exported logs, the
-	/// agents' last seen versions);
-	/// created when first written.
+	/// Where the chat keeps its own state (prompt history, session index,
+	/// exported logs, the agents' last seen versions); created when first
+	/// written.
 	pub state_dir:     PathBuf,
 	/// What the agent gets beyond what ACP sets, as typed with its CLI.
 	pub forward:       Forward,
@@ -118,12 +118,15 @@ pub struct Launch {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Forward {
 	/// Arguments after the agent's own (`agy acp --sandbox`).
-	pub args: Vec<String>,
+	pub args:   Vec<String>,
+	/// Those of `args` the chat's resume report (OSC 7577) keeps for when
+	/// Tern reopens it. The daemon saves them, so none holds a credential.
+	pub resume: Vec<String>,
 	/// Environment on top of the process's (Codex's `CODEX_CONFIG`).
-	pub env:  Vec<(String, String)>,
+	pub env:    Vec<(String, String)>,
 	/// `_meta` every session request carries, merged with the chat's own
 	/// (Claude Code's `claudeCode.options.extraArgs` and `systemPrompt`).
-	pub meta: acp::Meta,
+	pub meta:   acp::Meta,
 }
 
 /// Which session a chat opens.

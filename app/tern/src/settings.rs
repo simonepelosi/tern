@@ -1035,9 +1035,9 @@ pub struct Settings {
 	/// as this changes (`Settings::saved_tray_icon`).
 	#[side(host)]
 	pub tray_icon:               bool = true,
-	/// Reconnect to the remote hosts the last window used when Tern starts.
-	/// Hosts stay saved either way (`daemon::remote::hosts`): off, Settings ›
-	/// Hosts lists them to connect by hand.
+	/// Reconnect to the saved remote hosts, disconnected ones too, when Tern
+	/// starts. They stay saved either way (`daemon::remote::hosts`): off,
+	/// Settings › Hosts lists them to connect by hand.
 	pub reconnect_hosts:         bool = true,
 	/// A remote host that cannot be reached, or whose connection drops,
 	/// says so in a notice; off, only its status in the host lists does. A
@@ -2123,26 +2123,29 @@ impl Settings {
 		f32::from(self.scroll_speed) / 100.0
 	}
 
-	/// Queues the settings to be written to [`config_dir`] off this thread
-	/// (a newer save replaces one still waiting).
+	/// Queues only edits since `previous` for the background writer and
+	/// advances the window's baseline. A failed save is reported, not
+	/// replayed over a later reload or another writer's correction.
 	///
 	/// # Errors
 	/// No configuration directory, or the settings do not serialize. A failed
 	/// write comes later from [`save_failure`], waking `wake`.
 	#[cfg(native)]
-	pub fn save(&self, wake: stencil_thread::Wake) -> io::Result<()> {
+	pub fn save(&self, previous: &mut Preferences, wake: stencil_thread::Wake) -> io::Result<()> {
 		let dir = config_dir().ok_or_else(|| {
 			io::Error::new(
 				io::ErrorKind::NotFound,
 				stencil_i18n::tr!("core.settings_io.no_config_directory").into_owned(),
 			)
 		})?;
-		let changes = self.changes().map_err(io::Error::other)?;
-		writer::queue(writer::Save { dir, changes, wake });
+		let edits = previous.update(self.changes().map_err(io::Error::other)?);
+		if !edits.is_empty() {
+			writer::queue(writer::Save { dir, edits, wake });
+		}
 		Ok(())
 	}
 
-	/// Writes the settings to [`config_dir`] now, on this thread, after any
+	/// Writes edits since `previous` to [`config_dir`] now, after any
 	/// queued save: a session daemon saving the host preferences a window
 	/// edited for its machine ([`side::apply_host`]).
 	///
@@ -2150,7 +2153,7 @@ impl Settings {
 	/// No configuration directory, or the settings do not serialize or
 	/// write.
 	#[cfg(native)]
-	pub fn save_now(&self) -> io::Result<()> {
+	pub fn save_now(&self, mut previous: Preferences) -> io::Result<()> {
 		let dir = config_dir().ok_or_else(|| {
 			io::Error::new(
 				io::ErrorKind::NotFound,
@@ -2158,7 +2161,7 @@ impl Settings {
 			)
 		})?;
 		flush();
-		write(&dir, self.changes().map_err(io::Error::other)?)
+		ui_state::save(&dir, previous.update(self.changes().map_err(io::Error::other)?))
 	}
 
 	/// Writes the settings to the page's local storage (`wake` is unused: the
@@ -2315,16 +2318,6 @@ fn prune(values: &mut Map<String, Value>, defaults: &Map<String, Value>, path: &
 	});
 }
 
-/// Write both parts of the snapshot, leaving unchanged files alone.
-#[cfg(native)]
-fn write(dir: &Path, changes: Value) -> io::Result<()> {
-	let _span = tracing::debug_span!("settings_save", path = %dir.display()).entered();
-	let Value::Object(changes) = changes else {
-		unreachable!("settings serialize as an object")
-	};
-	ui_state::save(dir, changes)
-}
-
 /// The window's own settings a plugin UI's `settings` capability reads
 /// ([`tern_plugins::replica::cap::SETTINGS`]), as their JSON values.
 pub fn viewer_projection(settings: &Settings) -> serde_json::Value {
@@ -2455,6 +2448,8 @@ pub mod sqlite;
 mod theme;
 #[cfg(native)]
 mod ui_state;
+#[cfg(native)]
+pub use ui_state::Preferences;
 #[cfg(native)]
 mod writer;
 

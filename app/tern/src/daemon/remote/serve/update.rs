@@ -186,7 +186,13 @@ pub(super) async fn serve_update(
 			conn.close(0, b"bye");
 			server.updates.restart.request(exe);
 		},
-		Ok(None) => conn.close(0, b"bye"),
+		Ok(None) => {
+			// Closing the connection drops unsent replies. Give the client time
+			// to receive the refusal (or the result of an unsuccessful update).
+			let _ = send.finish();
+			let _ = tokio::time::timeout(UPDATE_GOODBYE, send.stopped()).await;
+			conn.close(0, b"bye");
+		},
 		Err(error) => {
 			log(peer, &format!("left the update: {error}"));
 			conn.close(0, b"bye");

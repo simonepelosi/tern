@@ -2206,7 +2206,8 @@ pub fn ask_carly(app: &mut Tern, text: String) {
 
 /// The focused block a command can be scoped to, a plugin's or a built-in
 /// one ([`native_scope`](crate::view::keymap::native_scope)), unless a text
-/// field in it owns the keys.
+/// field in it owns the keys. A touch client's plugin block has them without
+/// keyboard focus ([`unfocused_block`](crate::view::softkeys::unfocused_block)).
 pub fn focused_block(app: &Tern) -> Option<&str> {
 	let pane = app.session.focused()?;
 	let kind = match &pane.plugin {
@@ -2215,9 +2216,13 @@ pub fn focused_block(app: &Tern) -> Option<&str> {
 			.filter(|kind| crate::view::keymap::native_scope(kind))?,
 	};
 	let root = app.stage.pane_root(pane.id)?;
-	let focus = app.ui.focused()?;
-	if app.ui.closest(focus, ".tn-pane") != Some(root)
-		|| crate::view::keys::is_field(app, focus)
+	let keyed = match app.ui.focused() {
+		Some(focus) => {
+			app.ui.closest(focus, ".tn-pane") == Some(root) && !crate::view::keys::is_field(app, focus)
+		},
+		None => crate::view::softkeys::unfocused_block(app) == Some(pane.id),
+	};
+	if !keyed
 		|| crate::view::files::has_focus(app)
 		|| app
 			.stage

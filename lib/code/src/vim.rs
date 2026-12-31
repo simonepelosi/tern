@@ -418,7 +418,7 @@ pub(crate) fn handle_keydown(
 		},
 		Post::Edited(tx) => {
 			ui.emit(root, CodeAction::Edited(tx));
-			ui.emit(root, CodeAction::SelectionChanged);
+			ui.emit(root, CodeAction::SelectionSynced);
 		},
 		Post::Refused => {
 			ui.emit(root, CodeAction::Refused);

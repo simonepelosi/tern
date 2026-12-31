@@ -893,11 +893,7 @@ fn clamp(cx: &mut Cx<'_>, m: &mut Mounted, estimate: Option<f32>) {
 				return;
 			}
 			s.more_at = Some(hidden);
-			let label = if hidden == 1 {
-				"1 more line".to_owned()
-			} else {
-				format!("{hidden} more lines")
-			};
+			let label = tr!("layout.more_lines", count = hidden);
 			if let Some(&lbl) = cx.ui.children(more).first() {
 				cx.ui.set_text(lbl, &label);
 			}

@@ -231,13 +231,18 @@ use super::*;
 /// checkout (`daemon::git::GitRequest::GitHub`, [`GITHUB_REPO_LEVEL`]).
 /// 105: git sessions name the remotes of directories' checkouts
 /// (`daemon::git::GitRequest::Remotes`, [`GIT_REMOTES_LEVEL`]).
+/// 106: a remote window can retry keyed plugin input until the daemon
+/// confirms delivery ([`Reply::PluginUiAck`], [`PLUGIN_UI_ACK_LEVEL`]).
+/// 107: a window closing a file names its copy, and says whether it may lack
+/// unsaved changes (`crate::files::wire::Request::Close`); a piece of a text
+/// names the copy it is for (`crate::files::wire::Reply::Chunk`).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 105;
+pub const VERSION: u32 = 107;
 
 /// The first level whose daemons name the remotes of directories' checkouts
 /// (`daemon::git::GitRequest::Remotes`).
@@ -257,6 +262,9 @@ pub const GITHUB_REPO_LEVEL: u32 = 104;
 /// A phone asks for whole screens over and over, as its chats show, only of
 /// these: an older one's, taken between two chunks, would lose that frame.
 pub const SURFACE_CHUNKS_LEVEL: u32 = 103;
+
+/// The first level that deduplicates and acknowledges keyed plugin input.
+pub const PLUGIN_UI_ACK_LEVEL: u32 = 106;
 
 /// The first level whose daemons have open files follow a rename
 /// (`crate::files::wire::Request::Moved`). An older one is told nothing.

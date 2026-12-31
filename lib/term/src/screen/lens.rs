@@ -750,6 +750,9 @@ impl Screen {
 		}
 		ops.push(json!(["set", "b", {"state": "done", "exit": status, "took": took, "age": null}]));
 		self.lens_apply(cap.key, &ops);
+		if !cap.shadow() {
+			self.shell.finished_lens = Some(cap.key);
+		}
 		self.enforce_surface_budget();
 	}
 

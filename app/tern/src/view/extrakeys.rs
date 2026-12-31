@@ -922,12 +922,7 @@ fn typed(key: Key, mods: Modifiers) -> Option<char> {
 	if mods.primary || mods.secondary {
 		return None;
 	}
-	match key {
-		Key::Char(c) if mods.shift => Some(c.to_uppercase().next().unwrap_or(c)),
-		Key::Char(c) => Some(c),
-		Key::Space => Some(' '),
-		_ => None,
-	}
+	stencil_termview::typed_char(key, mods.shift)
 }
 
 /// The key that types `c` (Space for a space).

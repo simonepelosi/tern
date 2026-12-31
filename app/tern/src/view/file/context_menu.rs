@@ -5,7 +5,7 @@ use tern_icons::Icon;
 use tern_plugins::catalog::{BlockType, Entry};
 
 use super::*;
-use crate::view::{commands::Command, explorer, menus};
+use crate::view::{commands::Command, explorer, keymap::Action, keys, menus};
 
 /// The file view a content menu of block `id` opened in: the block's own, or
 /// the preview an Explorer block shows.
@@ -174,12 +174,22 @@ pub fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 				code.push(item(Command::InlineAiEdit));
 			}
 			if *selection {
-				code.push(edit(
+				let row = edit(
 					&stencil_i18n::tr!("files_carly.file_context_menu.use_selection_for_find"),
 					Icon::Search,
-					"cmd+e",
+					"",
 					C::FindSelection,
-				));
+				);
+				let caps = if is_block && mode.is_some_and(|m| m.is_code() || m == Mode::Rendered) {
+					keys::available_caps(app, &Action::Code(stencil_code::keys::Chord::UseSelection))
+				} else {
+					Vec::new()
+				};
+				code.push(if caps.is_empty() {
+					row
+				} else {
+					row.sub(menus::chord_fragment(caps))
+				});
 				if send::snippet(app, id).is_some() {
 					code.push(item(Command::SendSelectionToAgent));
 				}

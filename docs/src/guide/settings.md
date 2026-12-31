@@ -38,7 +38,9 @@ syncing that state.
 - macOS: `~/Library/Application Support/Tern/state.json`
 - Windows: `%LOCALAPPDATA%\Tern\state.json`
 
-If you set `TERN_CONFIG_DIR`, both files live in that directory.
+If you set `TERN_CONFIG_DIR`, both files live in that directory, with Tern's
+other state such as installed agent adapters and chat prompt history. Caches
+and logs [stay where they are](../concepts/packages.md#directories).
 
 The palette also changes the look directly: **Change theme…** ⌃⌘T
 (Ctrl+Shift+M), **Next layout**, **Increase font size** ⌘= (Ctrl+Shift+=),

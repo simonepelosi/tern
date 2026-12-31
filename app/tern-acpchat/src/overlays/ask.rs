@@ -13,6 +13,9 @@
 //! their text. Enter moves to the next field, or submits on the last; it
 //! passes by omp's Other answer to a question it just picked an answer to
 //! (`<key>__other`), so one Enter answers a one-question omp ask.
+//!
+//! A heading that already asks the first question (Codex's async questions)
+//! stands in for that field's title, so the question reads once.
 
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -828,6 +831,27 @@ impl Ask {
 			.find_map(|seg| seg.strip_prefix('f').and_then(|n| n.parse().ok()))
 	}
 
+	/// Whether the heading already asks the first field's question: it is that
+	/// field's title, or the title and the count of the other questions, as
+	/// codex-acp words a batch (`Which environment? (+1 more)`).
+	fn heading_asks_first(&self) -> bool {
+		let Some(rest) = self
+			.fields
+			.first()
+			.and_then(|first| self.message.trim().strip_prefix(first.label.trim()))
+		else {
+			return false;
+		};
+		rest.is_empty()
+			|| rest
+				.strip_circumfix(" (+", " more)")
+				.and_then(|count| count.parse::<usize>().ok())
+				.is_some_and(|more| {
+					let questions = self.fields.iter().filter(|f| f.companion.is_none()).count();
+					more + 1 == questions
+				})
+	}
+
 	/// The node of field `i`; a companion answer stays with its question.
 	fn field_node(&self, id: &str, i: usize, field: &Field) -> Node<Msg> {
 		let key = format!("f{i}");
@@ -836,15 +860,14 @@ impl Ask {
 		} else {
 			("omp.ask.field", "omp.ask.heading")
 		};
-		let mut head = vec![ui::span(field.label.as_str())];
-		if field.required {
-			head.push(ui::span(" *").style("dim"));
+		let mut col = ui::col().role(role).gap("sm").key(key.as_str());
+		if i > 0 || !self.heading_asks_first() {
+			let mut head = vec![ui::span(field.label.as_str())];
+			if field.required {
+				head.push(ui::span(" *").style("dim"));
+			}
+			col = col.child(ui::text(head).key("label").role(label).wrap("word"));
 		}
-		let mut col = ui::col()
-			.role(role)
-			.gap("sm")
-			.key(key.as_str())
-			.child(ui::text(head).key("label").role(label).wrap("word"));
 		if let Some(note) = &field.note {
 			col = col.child(
 				ui::text(ui::span(note.as_str()).style("muted"))
@@ -1084,7 +1107,10 @@ impl Overlay for Ask {
 				Step::Stay
 			},
 			Action::Focus(key) => {
-				if let Some(i) = Self::field_of(&key) {
+				// A focus event can still name a field from the previous Ask.
+				if let Some(i) = Self::field_of(&key)
+					&& i < self.fields.len()
+				{
 					self.at = i;
 				}
 				Step::Stay
@@ -1121,6 +1147,77 @@ mod tests {
 		}))
 		.expect("a valid form");
 		Ask::new(json!(7), "Questions".into(), &form)
+	}
+
+	/// The heading and the field titles on the sheet, in order.
+	fn titles(ask: &Ask) -> Vec<String> {
+		let sheet = ask.node("dock.composer.dialog.ask");
+		let heading = all(&sheet, "md")
+			.into_iter()
+			.filter_map(|node| node.props().get("text")?.as_str().map(str::to_owned));
+		let labels = all(&sheet, "text")
+			.into_iter()
+			.filter(|node| {
+				node
+					.props()
+					.get("role")
+					.is_some_and(|role| role == "omp.ask.heading" || role == "omp.ask.label")
+			})
+			.filter_map(|node| node.props()["spans"][0]["t"].as_str().map(str::to_owned));
+		heading.chain(labels).collect()
+	}
+
+	/// The sheet codex-acp's async questions open: `message` over a choice
+	/// with its note, and `more`.
+	fn codex_async(message: &str, more: Option<Value>) -> Ask {
+		let mut properties = json!({
+			"question_0": {"type": "string", "title": "Which environment?", "oneOf": [
+				{"const": "Staging", "title": "Staging"},
+				{"const": "None of the above", "title": "None of the above"},
+			], "_meta": {"codex": {"isOther": true}}},
+			"question_0_note": {"type": "string", "title": "Additional answer or note", "_meta": {"codex": {"questionId": "question_0", "role": "user_note"}}},
+		});
+		if let Some(more) = more {
+			properties["question_1"] = more;
+		}
+		let form: acp::ElicitationFormMode = serde_json::from_value(json!({
+			"sessionId": "s1",
+			"requestedSchema": {"type": "object", "properties": properties},
+		}))
+		.expect("a valid form");
+		Ask::new(json!(7), message.into(), &form)
+	}
+
+	#[test]
+	fn a_heading_that_asks_the_first_question_is_its_title() {
+		const NOTE: &str = "Additional answer or note";
+		assert_eq!(titles(&codex_async("Which environment?", None)), ["Which environment?", NOTE]);
+		assert_eq!(titles(&codex_async(" Which environment?\n", None))[1..], [NOTE]);
+
+		let second = || Some(json!({"type": "string", "title": "Anything else?"}));
+		assert_eq!(titles(&codex_async("Which environment? (+1 more)", second())), [
+			"Which environment? (+1 more)",
+			NOTE,
+			"Anything else?"
+		]);
+	}
+
+	#[test]
+	fn a_heading_that_asks_something_else_leaves_every_title() {
+		const NOTE: &str = "Additional answer or note";
+		for message in
+			["Codex has a question", "Which environment? Pick one", "Which environment? (+4 more)"]
+		{
+			assert_eq!(titles(&codex_async(message, None)), [message, "Which environment?", NOTE]);
+		}
+		// The heading is not next to a later field, which needs its own title.
+		let second = Some(json!({"type": "string", "title": "Anything else?"}));
+		assert_eq!(titles(&codex_async("Anything else?", second)), [
+			"Anything else?",
+			"Which environment?",
+			NOTE,
+			"Anything else?"
+		]);
 	}
 
 	/// A key that types `c`.
@@ -1313,6 +1410,19 @@ mod tests {
 			},
 			_ => panic!("the sheet submits"),
 		}
+	}
+
+	#[test]
+	fn stale_focus_keeps_typing_in_the_current_ask_field() {
+		let mut ask = form(json!({
+			"type": "object",
+			"properties": {"city": {"type": "string"}, "country": {"type": "string"}},
+		}));
+		ask.action(Action::Focus("f1".into()));
+		type_text(&mut ask, "Ja");
+		ask.action(Action::Focus("f2".into()));
+		type_text(&mut ask, "pan");
+		assert_eq!(accepted(ask.key_press(&Key::named("enter"))), json!({"country": "Japan"}));
 	}
 
 	#[test]

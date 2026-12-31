@@ -169,7 +169,7 @@ impl<'a> Dec<'a, '_> {
 			let start = self.pos;
 			let mark = self.out.nodes.len();
 			let read = self.item(Some(idx), None, depth + 1);
-			let name = read.map(|k| self.out.key_text(k));
+			let name = read.map(|k| self.out.key_text(k, &self.b[start..self.pos]));
 			self.out.truncate(mark);
 			Some(Key { name: name?, span: start..self.pos })
 		} else {

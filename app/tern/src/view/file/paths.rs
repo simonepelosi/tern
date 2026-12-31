@@ -47,6 +47,25 @@ pub fn file_url(
 	Some((path, line, col))
 }
 
+/// The `file:` address a browser block on `file`'s host shows it at, spelled
+/// by the rules of the host's paths rather than this machine's.
+///
+/// `None` where a page there could not load it: a `~` path, which only the
+/// host's hub expands, and a file on a remote Windows host's server share
+/// (its pages load the host's own files, `crate::daemon::remote`'s `origin`).
+pub(super) fn page_url(file: &FileRef) -> Option<String> {
+	use stencil_os::path::{PathStyle, file_url_of};
+	if crate::session::hosts::on_this_machine(file.host) {
+		return stencil_os::path::file_url(&file.path);
+	}
+	let path = file.path.to_str()?;
+	match crate::pathlink::windows_absolute(path) {
+		Some(windows) => file_url_of(windows.replace('\\', "/").as_bytes(), PathStyle::Windows)
+			.filter(|url| url.starts_with("file:///")),
+		None => file_url_of(path.as_bytes(), PathStyle::Unix),
+	}
+}
+
 /// Pane `id`'s directory, which its links resolve from (empty without the
 /// pane).
 pub fn pane_dir(app: &Tern, id: u64) -> &Path {

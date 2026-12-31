@@ -126,7 +126,11 @@ pub fn stopped(app: &mut Tern, info: &GpuInfo, hangs: u64) {
 /// a hang, nothing is recorded: a driver update or reset loses a device
 /// that works again after a restart.
 pub fn lost(app: &mut Tern, info: &GpuInfo, reason: Option<&str>) {
-	if LOST.swap(true, Ordering::Relaxed) {
+	report_loss(app, info, reason, &LOST);
+}
+
+fn report_loss(app: &mut Tern, info: &GpuInfo, reason: Option<&str>, reported: &AtomicBool) {
+	if reported.swap(true, Ordering::Relaxed) {
 		return;
 	}
 	let why = reason.map_or_default(|reason| format!(" ({reason})"));
@@ -172,6 +176,31 @@ mod tests {
 			software: cpu,
 			cpu,
 			cpu_missing: false,
+		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_lost_device_offers_one_native_restart_across_windows() {
+		let info = gpu("NVIDIA", false);
+		let window = || Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		for (button, restart) in [(1, false), (0, true)] {
+			let reported = AtomicBool::new(false);
+			let mut first = window();
+			let mut other = window();
+			report_loss(&mut first, &info, Some("0x887A0005"), &reported);
+			report_loss(&mut other, &info, Some("0x887A0005"), &reported);
+			let [id] = first.system.dialogs().collect::<Vec<_>>()[..] else {
+				panic!("expected one system dialog without drawing another frame");
+			};
+			assert!(other.system.dialogs().next().is_none());
+			assert!(!first.quit && !other.quit);
+			let result = DialogResult::Message { button, checked: false };
+			stencil_window::system::answer_dialog(&mut first, id, result);
+			assert_eq!(first.quit, restart);
+			assert_eq!(crate::view::update::relaunches(&first), restart);
+			report_loss(&mut first, &info, None, &reported);
+			assert!(first.system.dialogs().next().is_none());
 		}
 	}
 

@@ -11,6 +11,7 @@ use gix::{
 	},
 };
 use stencil_data::rules::State;
+use stencil_hash::{HashMap, HashSet};
 
 /// An ignore file's patterns.
 pub(super) struct Ignores {
@@ -137,48 +138,37 @@ impl Attributes {
 	}
 }
 
-/// What a set macro assigns, by name, among `macros` (later definitions
-/// win) and git's built-in `binary`.
-pub(super) fn expand<'a>(
-	name: &str,
-	macros: &'a [&'a (String, Vec<(String, State)>)],
-) -> Option<Vec<(String, State)>> {
-	if let Some((_, attrs)) = macros
-		.iter()
-		.rev()
-		.find(|(macro_name, _)| macro_name == name)
-	{
-		return Some(attrs.clone());
-	}
-	(name == "binary").then(|| {
-		["diff", "merge", "text"]
-			.into_iter()
-			.map(|attr| (attr.to_owned(), State::Unset))
-			.collect()
-	})
-}
+/// Macro definitions by name; collected in file order, later ones win.
+pub(super) type Macros<'a> = HashMap<&'a str, &'a [(String, State)]>;
 
-/// Whether the assignments `attrs` touch `name`, directly or through a set
-/// macro (one level per definition, as deep as definitions nest).
-pub(super) fn assigns(
-	attrs: &[(String, State)],
-	name: &str,
-	macros: &[&(String, Vec<(String, State)>)],
-	depth: usize,
-) -> Option<State> {
-	let mut found = None;
-	for (attr, state) in attrs {
-		if attr == name {
-			found = Some(state.clone());
-		} else if depth < 8
-			&& *state == State::Set
-			&& let Some(expanded) = expand(attr, macros)
-			&& let Some(state) = assigns(&expanded, name, macros, depth + 1)
-		{
-			found = Some(state);
+/// Every attribute the assignments `attrs` give a state, once each, set macros
+/// (`macros` and git's built-in `binary`) expanded.
+pub(super) fn assignments<'a>(
+	attrs: &'a [(String, State)],
+	macros: &Macros<'a>,
+) -> impl Iterator<Item = (&'a str, &'a State)> {
+	let pairs =
+		|attrs: &'a [(String, State)]| attrs.iter().map(|(attr, state)| (attr.as_str(), state));
+	let mut stack: Vec<_> = pairs(attrs).collect();
+	// As in git, the last assignment of each attribute wins and later visits
+	// are skipped, so a macro expands at most once, even on a cycle.
+	let mut seen = HashSet::default();
+	std::iter::from_fn(move || {
+		loop {
+			let (attr, state) = stack.pop()?;
+			if !seen.insert(attr) {
+				continue;
+			}
+			if *state == State::Set {
+				if let Some(definition) = macros.get(attr) {
+					stack.extend(pairs(definition));
+				} else if attr == "binary" {
+					stack.extend(["diff", "merge", "text"].map(|attr| (attr, &State::Unset)));
+				}
+			}
+			return Some((attr, state));
 		}
-	}
-	found
+	})
 }
 
 /// A gitoxide attribute state as the rules model spells it.

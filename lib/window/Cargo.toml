@@ -82,6 +82,12 @@ tempfile.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
+# Drive the real wake and host sync without removing a physical device or
+# showing a modal dialog on the desktop.
+[target.'cfg(windows)'.dev-dependencies]
+stencil-gfx = { workspace = true, features = ["testing"] }
+stencil-platform = { workspace = true, features = ["testing"] }
+
 # The GPU opening tests end a worker thread in place.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 libc.workspace = true

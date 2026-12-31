@@ -1,8 +1,6 @@
 //! Color escape codes on the screen: OSC palette/dynamic colors, the color
 //! stack, the color-scheme reports and the renderer's color resolution.
 
-use stencil_color::Rgb8;
-
 use super::Screen;
 use crate::{
 	cell::{Attrs, Pen},
@@ -187,36 +185,6 @@ impl Screen {
 		}
 		ResolvedColors { fg, bg, underline }
 	}
-
-	/// The colors of the block cursor drawn over `pen`, as
-	/// `(cursor, cursor_text)`.
-	///
-	/// With a configured cursor color the text under the cursor is
-	/// `cursor_text_color` or, when that is dynamic, the cell background. With
-	/// a dynamic cursor color (the default is not: kitty's default cursor is
-	/// `#cccccc`) the cursor is the cell's foreground and its text the cell's
-	/// background, falling back to the default background/foreground pair when
-	/// the cell draws foreground and background in the same color.
-	///
-	/// The cell colors go through the same inverse/DECSCNM swap as
-	/// [`Screen::resolve`] (kitty's cursor path reads the cell colors without
-	/// DECSCNM, which would leave the cursor unswapped on a reversed screen).
-	#[must_use]
-	pub fn cursor_colors(&self, pen: &Pen) -> (Rgb8, Rgb8) {
-		let (cell_fg, cell_bg) = {
-			let mut fg = self.palette.rgb(pen.fg, Role::Foreground);
-			let mut bg = self.palette.rgb(pen.bg, Role::Background);
-			if pen.attrs.contains(Attrs::INVERSE) != self.reverse_video() {
-				std::mem::swap(&mut fg, &mut bg);
-			}
-			(fg, bg)
-		};
-		match self.palette.cursor() {
-			Some(cursor) => (cursor, self.palette.cursor_text().unwrap_or(cell_bg)),
-			None if cell_fg == cell_bg => (self.palette.default_bg(), self.palette.default_fg()),
-			None => (cell_bg, cell_fg),
-		}
-	}
 }
 
 /// The payload of an OSC sequence, after the first `;` (the code separator);
@@ -236,6 +204,7 @@ mod tests {
 	use super::Screen;
 	use crate::{
 		cell::{Attrs, Color, Pen},
+		colors::ProgramColor,
 		events::Event,
 	};
 
@@ -469,28 +438,19 @@ mod tests {
 	}
 
 	#[test]
-	fn cursor_colors_follow_the_cursor_settings() {
+	fn cursor_colors_are_the_programs_until_it_resets_them() {
 		let mut screen = Screen::new(4, 2);
-		let (cursor, text) = screen.cursor_colors(&Pen::default());
-		assert_eq!(cursor, Rgb8::new(0xcc, 0xcc, 0xcc));
-		assert_eq!(text, Rgb8::new(0x11, 0x11, 0x11));
-		// A dynamic cursor swaps the cell's colors.
-		feed(&mut screen, "\x1b]21;cursor=\x07");
-		let (cursor, text) = screen.cursor_colors(&Pen::default());
-		assert_eq!(cursor, DEFAULT_BG);
-		assert_eq!(text, DEFAULT_FG);
-		// A dynamic cursor text color takes the cell background.
-		feed(&mut screen, "\x1b]21;cursor=#ff0000;cursor_text=\x07");
-		let (cursor, text) = screen.cursor_colors(&Pen::default());
-		assert_eq!(cursor, Rgb8::new(0xff, 0x00, 0x00));
-		assert_eq!(text, DEFAULT_BG);
-		// A cell that paints both colors the same falls back to the defaults.
-		feed(&mut screen, "\x1b]21;cursor=\x07");
-		let same = Pen {
-			fg: Color::Rgb(Rgb8::new(1, 2, 3)),
-			bg: Color::Rgb(Rgb8::new(1, 2, 3)),
-			..Pen::default()
+		let colors = |screen: &Screen| {
+			let colors = screen.palette().cursor_colors();
+			(colors.fill, colors.text)
 		};
-		assert_eq!(screen.cursor_colors(&same), (DEFAULT_BG, DEFAULT_FG));
+		let red = ProgramColor::Rgb(Rgb8::new(0xff, 0x00, 0x00));
+		assert_eq!(colors(&screen), (ProgramColor::NotSet, ProgramColor::NotSet));
+		feed(&mut screen, "\x1b]12;#ff0000\x07");
+		assert_eq!(colors(&screen), (red, ProgramColor::NotSet));
+		feed(&mut screen, "\x1b]21;cursor=;cursor_text=#ff0000\x07");
+		assert_eq!(colors(&screen), (ProgramColor::Special, red));
+		feed(&mut screen, "\x1b]112\x07\x1b]21;cursor_text\x07");
+		assert_eq!(colors(&screen), (ProgramColor::NotSet, ProgramColor::NotSet));
 	}
 }

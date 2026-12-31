@@ -19,6 +19,7 @@
 
 use std::{
 	collections::VecDeque,
+	fmt::Write as _,
 	io,
 	net::{Ipv4Addr, Ipv6Addr, SocketAddr},
 	sync::Arc,
@@ -347,10 +348,15 @@ fn plain(rest: &str) -> String {
 		if byte.is_ascii_graphic() {
 			out.push(char::from(byte));
 		} else {
-			super::escape(&mut out, byte);
+			escape(&mut out, byte);
 		}
 	}
 	out
+}
+
+/// Appends `byte` percent-encoded.
+fn escape(out: &mut String, byte: u8) {
+	let _ = write!(out, "%{byte:02X}");
 }
 
 #[cfg(test)]

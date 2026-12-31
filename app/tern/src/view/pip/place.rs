@@ -56,15 +56,19 @@ pub(super) fn compute(app: &mut Tern, size: stencil_math::Size) -> (Vec<Placed>,
 			if mode == Mode::Expanded {
 				return f.px.size();
 			}
-			let live = app.pip.sizing.filter(|s| s.pane == pip.pane).map(|s| s.now);
-			let want = live.unwrap_or_else(|| {
-				if mode == Mode::Glance {
-					pip.size
-				} else {
-					pip.focused_size()
-				}
-			});
-			clamp_size(want, &f, mode, aspect(app, pip.pane, mode))
+			let aspect = aspect(app, pip.pane, mode);
+			let want = match app.pip.sizing.filter(|s| s.pane == pip.pane) {
+				Some(s)
+					if let Some(a) = aspect
+						&& s.axes == (false, true) =>
+				{
+					a.by_height(s.now.h)
+				},
+				Some(s) => s.now,
+				None if mode == Mode::Glance => pip.size,
+				None => pip.focused_size(),
+			};
+			clamp_size(want, &f, mode, aspect)
 		};
 		let corner_idx = |c: Corner| usize::from(c.bottom()) * 2 + usize::from(c.right());
 		let mut recencies = [0u64; 4];

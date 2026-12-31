@@ -47,6 +47,7 @@ use std::{sync::Arc, time::Duration};
 use libc::c_char;
 #[cfg(target_os = "macos")]
 use parking_lot::Mutex;
+use stencil_os::path::enterable_dir;
 
 use super::{Spawn, TermError};
 
@@ -66,7 +67,7 @@ pub(crate) struct Started {
 /// when the program is not found in `PATH`, an argument or variable holds
 /// a NUL byte, no process can be created, or the child fails a step before
 /// `exec` (the directory vanished, the program cannot be executed), with
-/// the step and the system's reason.
+/// the step (and the directory it could not enter) and the system's reason.
 pub(crate) fn start(command: &Spawn<'_>) -> Result<Started, TermError> {
 	let failed = |reason: String| TermError::Spawn { program: command.program.to_owned(), reason };
 	let (master, slave) =
@@ -306,14 +307,14 @@ fn redrive(error: &io::Error) -> bool {
 }
 
 /// The directory the program starts in: `cwd`, else the environment's
-/// `HOME`, else `/`.
+/// `HOME`, else `/`; one that is gone or may not be entered is passed over.
 fn directory(cwd: &Path, env: &[(OsString, OsString)]) -> PathBuf {
-	if cwd.is_dir() {
+	if enterable_dir(cwd) {
 		return cwd.to_path_buf();
 	}
 	variable(env, "HOME")
 		.map(PathBuf::from)
-		.filter(|home| home.is_dir())
+		.filter(|home| enterable_dir(home))
 		.unwrap_or_else(|| PathBuf::from("/"))
 }
 
@@ -416,9 +417,15 @@ impl Failure {
 		}
 	}
 
-	/// The error for the terminal.
-	fn reason(self) -> String {
-		format!("{}: {}", self.step.what(), io::Error::from_raw_os_error(self.errno))
+	/// The error for the terminal, naming `plan`'s directory when that is
+	/// what could not be entered.
+	fn reason(self, plan: &Plan) -> String {
+		let what = self.step.what();
+		let error = io::Error::from_raw_os_error(self.errno);
+		match self.step {
+			Step::Directory => format!("{what} {}: {error}", plan.cwd.to_string_lossy()),
+			_ => format!("{what}: {error}"),
+		}
 	}
 }
 
@@ -798,7 +805,7 @@ fn launch(plan: &mut Plan) -> Result<libc::pid_t, String> {
 		0 => Ok(pid),
 		packed => {
 			reap(pid);
-			Err(Failure::decode(packed.to_le_bytes()).reason())
+			Err(Failure::decode(packed.to_le_bytes()).reason(plan))
 		},
 	}
 }
@@ -929,7 +936,7 @@ fn launch(plan: &mut Plan) -> Result<libc::pid_t, String> {
 		return Ok(pid);
 	}
 	reap(pid);
-	Err(Failure::decode(bytes).reason())
+	Err(Failure::decode(bytes).reason(plan))
 }
 
 /// Waits for the child `pid`, which failed before `exec`.
@@ -939,4 +946,28 @@ fn reap(pid: libc::pid_t) {
 	while unsafe { libc::waitpid(pid, &raw mut status, 0) } == -1
 		&& io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
 	{}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The directory can go or be locked between [`directory`]'s check and
+	/// the child's `chdir`: the error then says which one it was.
+	#[test]
+	fn a_directory_that_cannot_be_entered_is_named_in_the_error() {
+		let gone = Path::new("/nonexistent-directory");
+		let (_master, slave) = open(80, 24).expect("a pseudoterminal");
+		let command = Spawn {
+			program: "/bin/sh",
+			args:    &[],
+			cwd:     gone,
+			env:     &[],
+			cols:    80,
+			rows:    24,
+		};
+		let mut plan = Plan::new(&command, Path::new("/bin/sh"), gone, &slave).expect("a plan");
+		let error = launch(&mut plan).expect_err("no such directory");
+		assert!(error.contains("/nonexistent-directory: "), "{error}");
+	}
 }

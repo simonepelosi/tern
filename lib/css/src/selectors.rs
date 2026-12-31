@@ -851,6 +851,41 @@ pub struct Compound {
 }
 
 impl Compound {
+	/// Bytes in the buffers cloned when nesting copies this compound.
+	fn payload(&self) -> usize {
+		let mut bytes = self
+			.tag
+			.iter()
+			.chain(self.id.iter())
+			.map(|s| s.len())
+			.sum::<usize>();
+		bytes += size_of_val(&*self.classes) + size_of_val(&*self.attrs) + size_of_val(&*self.pseudo);
+		bytes += self.classes.iter().map(|s| s.len()).sum::<usize>();
+		bytes += self
+			.attrs
+			.iter()
+			.map(|a| a.name.len() + a.value.len())
+			.sum::<usize>();
+		for pseudo in &self.pseudo {
+			match pseudo {
+				PseudoClass::Is(args)
+				| PseudoClass::Not(args)
+				| PseudoClass::Where(args)
+				| PseudoClass::Has(args) => {
+					bytes += size_of_val(&**args);
+					for arg in args {
+						bytes += size_of_val(&*arg.parts) + part_payload(&arg.parts);
+					}
+				},
+				PseudoClass::NthChild(_, Some(of)) | PseudoClass::NthLastChild(_, Some(of)) => {
+					bytes += size_of_val(&**of) + of.iter().map(Self::payload).sum::<usize>();
+				},
+				_ => {},
+			}
+		}
+		bytes
+	}
+
 	/// Selectors 4 specificity as `(ids, classes, types)`.
 	#[must_use]
 	pub fn specificity(&self) -> (u32, u32, u32) {
@@ -971,7 +1006,8 @@ pub fn selector_list<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Vec<Selector>> 
 ///
 /// # Errors
 /// Syntax errors; a parent with a pseudo-element (`&` cannot stand for one);
-/// a selector that starts with a combinator and also holds `&`.
+/// a selector that starts with a combinator and also holds `&`; a list
+/// whose expanded selectors would exceed the nesting budget.
 pub fn nested_selector_list<'i>(
 	input: &mut Parser<'i>,
 	parents: &[Selector],
@@ -982,8 +1018,40 @@ pub fn nested_selector_list<'i>(
 	// Even one parent can be expensive to copy. Validate the whole list before
 	// expanding any draft, keeping the common single draft on the stack.
 	let drafts = parse_comma_small::<Draft, 1>(input, |i| draft(i, Place::Nested))?;
+	// Each explicit (or implied) `&` independently chooses a parent. Count
+	// compounds too: a few very long selectors can cost more than a wide list.
+	let parent_parts: usize = parents.iter().map(|p| p.parts.len()).sum();
+	let parent_bytes = parents
+		.iter()
+		.map(|p| part_payload(&p.parts))
+		.sum::<usize>();
+	let mut bytes_left = 64usize << 20;
+	let mut selectors_left = 1usize << 17;
+	let mut parts_left = 1usize << 19;
 	for draft in &drafts {
 		draft.validate_nested()?;
+		let amps = draft.amps.len().max(1);
+		let mut copies = 1usize;
+		for _ in 0..amps {
+			copies = copies.saturating_mul(parents.len());
+			if copies > selectors_left {
+				return reject!("error.nested_selector_expansion_too_large");
+			}
+		}
+		let own = draft.parts.len() - draft.amps.len();
+		let per_parent = copies.checked_div(parents.len()).unwrap_or_default();
+		let parts = copies
+			.saturating_mul(own)
+			.saturating_add(per_parent.saturating_mul(amps).saturating_mul(parent_parts));
+		let bytes = copies
+			.saturating_mul(part_payload(&draft.parts))
+			.saturating_add(per_parent.saturating_mul(amps).saturating_mul(parent_bytes));
+		if parts > parts_left || bytes > bytes_left {
+			return reject!("error.nested_selector_expansion_too_large");
+		}
+		selectors_left -= copies;
+		parts_left -= parts;
+		bytes_left -= bytes;
 	}
 	let amp = unpack(parents.iter().map(|p| p.specificity).max().unwrap_or(0));
 	// Conflicting types and IDs can discard every parent/draft combination.
@@ -992,6 +1060,10 @@ pub fn nested_selector_list<'i>(
 		draft.nest(parents, amp, &mut out);
 	}
 	Ok(out)
+}
+
+fn part_payload(parts: &[(Combinator, Compound)]) -> usize {
+	parts.iter().map(|(_, c)| c.payload()).sum()
 }
 
 /// Where a selector stands, which decides what it may hold.
@@ -1101,24 +1173,23 @@ impl Draft {
 				});
 				return;
 			}
-			if amps == 1 {
-				let amp_index = self.amps[0];
-				let mut parts =
-					Vec::with_capacity(parent.parts.len() + self.parts.len().saturating_sub(1));
-				for (i, (combinator, compound)) in self.parts.into_iter().enumerate() {
-					if i != amp_index {
-						parts.push((combinator, compound));
-					} else if !splice_into(&mut parts, combinator, &parent.parts, Cow::Owned(compound)) {
-						return;
-					}
+			let mut parts = Vec::with_capacity(
+				self.parts.len() - self.amps.len() + parent.parts.len() * self.amps.len(),
+			);
+			let mut indices = self.amps.iter().copied().peekable();
+			for (i, (combinator, compound)) in self.parts.into_iter().enumerate() {
+				if indices.next_if_eq(&i).is_none() {
+					parts.push((combinator, compound));
+				} else if !splice_into(&mut parts, combinator, &parent.parts, Cow::Owned(compound)) {
+					return;
 				}
-				out.push(Selector {
-					parts: parts.into(),
-					pseudo_element: self.pseudo_element,
-					specificity,
-				});
-				return;
 			}
+			out.push(Selector {
+				parts: parts.into(),
+				pseudo_element: self.pseudo_element,
+				specificity,
+			});
+			return;
 		}
 		let mut partial: Vec<Vec<(Combinator, Compound)>> = if amps == 0 {
 			// No `&`: the selector is relative to the parent.

@@ -26,8 +26,6 @@ pub mod svg_ink;
 
 #[cfg(not(coretext))]
 pub use advances::Advances;
-#[cfg(all(coretext, target_os = "macos"))]
-pub use coretext::prefetch_rasterization;
 #[cfg(coretext)]
 pub use coretext::{
 	Advances, FaceHandle, SizedHandle, drawable_fallback, fallback, glyph_mask, installed_families,

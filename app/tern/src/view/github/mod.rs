@@ -1133,7 +1133,7 @@ mod tests {
 		let term = app.session.focus_id().expect("a terminal");
 		let click = |app: &mut Tern, url: &str, alt: bool| {
 			let mods = Modifiers { alt, ..Modifiers::default() };
-			crate::view::follow_link(app, term, url, mods, true);
+			crate::view::follow_link(app, term, url, mods, true, crate::view::LinkOrigin::InApp);
 		};
 		click(&mut app, "https://github.com/stencil-hq/tern/pull/91/files", false);
 		let repo = Repo::new("stencil-hq", "tern");

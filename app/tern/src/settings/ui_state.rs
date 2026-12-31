@@ -12,6 +12,7 @@
 
 use std::{
 	borrow::Cow,
+	collections::BTreeMap,
 	fs, io,
 	path::{Path, PathBuf},
 };
@@ -114,14 +115,34 @@ fn overlay(values: &mut Object, state: Object) {
 	}
 }
 
-/// The JSON object in `path`: empty when there is none or it doesn't parse
-/// (the next save writes a good one, as `settings.json` always did).
+/// Lock a stable sibling, not the inode replaced by the atomic save. The
+/// window writer, tray and daemon all hold it from read through rename.
+fn lock(dir: &Path) -> io::Result<fs::File> {
+	let file = path(dir).with_file_name("settings.lock");
+	if let Some(parent) = file.parent() {
+		fs::create_dir_all(parent)?;
+	}
+	let guard = fs::File::options()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(file)?;
+	guard.lock()?;
+	Ok(guard)
+}
+
+/// A new file may still be empty. Never replace a nonempty preference
+/// file we cannot merge, for example while an editor is writing it.
 fn read(path: &Path) -> io::Result<Object> {
 	match fs::read(path) {
-		Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-			tracing::warn!(path = %path.display(), %error, "cannot parse; rewriting it");
-			Object::new()
-		})),
+		Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Ok(Object::new()),
+		Ok(bytes) => match serde_json::from_slice(&bytes) {
+			Err(error) if path.ends_with(STATE) => {
+				tracing::warn!(path = %path.display(), %error, "cannot parse; rewriting it");
+				Ok(Object::new())
+			},
+			result => result.map_err(io::Error::other),
+		},
 		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Object::new()),
 		Err(e) => Err(e),
 	}
@@ -139,42 +160,162 @@ fn replace(path: &Path, values: &Object) -> io::Result<()> {
 }
 
 /// Adds the saved state to `values` (the settings in `dir`), first moving
-/// the state an older Tern kept in `settings.json` to `state.json`.
+/// the state an older Tern kept in `settings.json` to `state.json`. When the
+/// move fails, `values` still gets that state, so this run keeps it.
 pub(super) fn restore(dir: &Path, values: &mut Object) -> io::Result<()> {
 	let state_path = path(dir);
-	let mut state = read(&state_path)?;
 	let legacy = take(values);
-	let moved = if legacy.is_empty() {
+	if legacy.is_empty() {
+		overlay(values, take(&mut read(&state_path)?));
+		return Ok(());
+	}
+	let moved = (|| -> io::Result<()> {
+		// Another process may already have migrated the file. Re-read both
+		// under the same lock as an ordinary save before replacing either.
+		let _guard = lock(dir)?;
+		let mut prefs = read(&dir.join(FILE))?;
+		let mut state = read(&state_path)?;
+		let newer = take(&mut prefs);
+		if !newer.is_empty() {
+			overlay(&mut state, newer);
+			replace(&state_path, &state)?;
+			replace(&dir.join(FILE), &prefs)?;
+		}
+		*values = prefs;
+		overlay(values, take(&mut state));
 		Ok(())
-	} else {
-		// What settings.json holds was written last (an older Tern since).
-		overlay(&mut state, legacy);
-		replace(&state_path, &state).and_then(|()| replace(&dir.join(FILE), values))
-	};
-	overlay(values, take(&mut state));
+	})();
+	if moved.is_err() {
+		if let Ok(mut state) = read(&state_path) {
+			overlay(values, take(&mut state));
+		}
+		overlay(values, legacy);
+	}
 	moved
 }
 
-/// Saves `changes` ([`Settings::changes`]) for `dir`: the state to
-/// `state.json`, the rest to `settings.json` with what that file held that
-/// the settings did not read ([`super::keep_unread`]). A file whose content
-/// would not change is not written, so moving a pane neither rewrites nor
-/// reformats a hand-edited `settings.json`.
-pub(super) fn save(dir: &Path, mut changes: Object) -> io::Result<()> {
-	let local = take(&mut changes);
-	let state_path = path(dir);
-	let mut state = read(&state_path)?;
-	if take(&mut state) != local {
-		overlay(&mut state, local);
-		replace(&state_path, &state)?;
+/// A writer's last view, not necessarily what another process has since
+/// put on disk. Only differences from this baseline are local edits.
+pub struct Preferences(Value);
+
+impl From<&Settings> for Preferences {
+	fn from(settings: &Settings) -> Self {
+		Self(settings.changes().expect("settings serialize"))
 	}
-	let config = dir.join(FILE);
-	let mut old = read(&config)?;
-	let previous = old.clone();
-	take(&mut old);
-	super::keep_unread(&mut changes, old, &[], &Settings::default());
-	if previous != changes {
-		replace(&config, &changes)?;
+}
+
+/// A missing value resets one preference, not the section containing it.
+pub(super) type Edits = BTreeMap<String, Option<Value>>;
+
+impl Preferences {
+	pub(super) fn update(&mut self, next: Value) -> Edits {
+		let mut edits = Edits::new();
+		changes(self.0.as_object().unwrap(), next.as_object().unwrap(), "", &mut edits);
+		self.0 = next;
+		edits
+	}
+}
+
+fn changes(before: &Object, after: &Object, prefix: &str, edits: &mut Edits) {
+	let removed = before.keys().filter(|key| !after.contains_key(*key));
+	for key in after.keys().chain(removed) {
+		let (old, new) = (before.get(key), after.get(key));
+		if old == new {
+			continue;
+		}
+		let name = if prefix.is_empty() {
+			key.clone()
+		} else {
+			format!("{prefix}.{key}")
+		};
+		// Maps, lists and enum values are single preferences. Only the
+		// sections pruned by Settings::changes have independently set fields.
+		if matches!(old.or(new), Some(Value::Object(_))) && super::schema::is_section(&name) {
+			let empty = Object::new();
+			changes(
+				old.and_then(Value::as_object).unwrap_or(&empty),
+				new.and_then(Value::as_object).unwrap_or(&empty),
+				&name,
+				edits,
+			);
+		} else if new.is_some() || !super::ANSWERED_ELSEWHERE.contains(&name.as_str()) {
+			edits.insert(name, new.cloned());
+		}
+	}
+}
+
+fn apply(values: &mut Object, name: &str, value: Option<Value>) -> bool {
+	if let Some((key, rest)) = name.split_once('.') {
+		if value.is_some() && !values.get(key).is_some_and(Value::is_object) {
+			values.insert(key.to_owned(), Value::Object(Object::new()));
+		}
+		let Some(Value::Object(section)) = values.get_mut(key) else {
+			return false;
+		};
+		let changed = apply(section, rest, value);
+		if changed && section.is_empty() {
+			values.shift_remove(key);
+		}
+		changed
+	} else if let Some(value) = value {
+		if values.get(name) == Some(&value) {
+			return false;
+		}
+		values.insert(name.to_owned(), value);
+		true
+	} else {
+		values.shift_remove(name).is_some()
+	}
+}
+
+/// Whether the preference `name` is state. A state field that is a section
+/// itself (`sqlite.dialogs`) holds state alone.
+fn local(name: &str) -> bool {
+	match name.split_once('.') {
+		None => ROOT.contains(&name),
+		Some((section, field)) => {
+			let field = field.split_once('.').map_or(field, |(head, _)| head);
+			SECTIONS
+				.iter()
+				.any(|&(s, keys)| s == section && keys.contains(&field))
+		},
+	}
+}
+
+/// Merge into the latest files on the writer thread. In particular, a
+/// layout-only change never reads or reformats a hand-edited settings.json.
+pub(super) fn save(dir: &Path, edits: Edits) -> io::Result<()> {
+	let _span = tracing::debug_span!("settings_save", path = %dir.display()).entered();
+	let _guard = lock(dir)?;
+	let (state, prefs): (Edits, Edits) = edits.into_iter().partition(|(name, _)| local(name));
+	if !state.is_empty() {
+		merge(&path(dir), state)?;
+		if prefs.is_empty() {
+			return Ok(());
+		}
+	}
+	merge(&dir.join(FILE), prefs)
+}
+
+fn merge(file: &Path, edits: Edits) -> io::Result<()> {
+	let mut values = read(file)?;
+	let mut changed = false;
+	if file.ends_with(FILE) && super::RETIRED.iter().any(|key| values.contains_key(*key)) {
+		// Migrate before applying resets, so a retired key cannot
+		// resurrect the preference that was just reset.
+		let settings = Settings::from_values(values.clone());
+		let Value::Object(mut migrated) = settings.changes().map_err(io::Error::other)? else {
+			unreachable!("settings serialize as an object")
+		};
+		super::keep_unread(&mut migrated, values, &[], &Settings::default());
+		values = migrated;
+		changed = true;
+	}
+	for (name, value) in edits {
+		changed |= apply(&mut values, &name, value);
+	}
+	if changed {
+		replace(file, &values)?;
 	}
 	Ok(())
 }

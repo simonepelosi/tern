@@ -429,13 +429,8 @@ fn icon_group(doc: &mut Document, acts: NodeId) -> NodeId {
 /// A remote host's Rename and Disconnect buttons, in `icons`.
 #[cfg(native)]
 fn remote_actions(doc: &mut Document, icons: NodeId, id: HostId, name: &str) {
-	let (label, icon_title) = (
-		stencil_i18n::tr!("prefs.hosts.disconnect_name", name = stencil_i18n::Arg::display(&(name))),
-		stencil_i18n::tr!(
-			"prefs.hosts.disconnect_name_and_forget_it",
-			name = stencil_i18n::Arg::display(&(name))
-		),
-	);
+	let label =
+		stencil_i18n::tr!("prefs.hosts.disconnect_name", name = stencil_i18n::Arg::display(&(name)));
 	let current = name.to_owned();
 	let rename_btn = doc.create(Tag::Button);
 	doc.append(icons, rename_btn);
@@ -450,7 +445,7 @@ fn remote_actions(doc: &mut Document, icons: NodeId, id: HostId, name: &str) {
 	let disc_btn = doc.create(Tag::Button);
 	doc.append(icons, disc_btn);
 	ui!(patch doc, disc_btn =>
-		<button class="icon-btn" aria-label={label} title={icon_title}
+		<button class="icon-btn" aria-label={label.clone()} title={label}
 			on:click={move |doc: &mut Document, _| crate::view::defer(doc, move |app| crate::view::hosts::disconnect(app, id))}><i:x/></button>
 	);
 }
@@ -459,8 +454,8 @@ fn remote_actions(doc: &mut Document, icons: NodeId, id: HostId, name: &str) {
 #[cfg(native)]
 const RENAME_TITLE: &str = "Rename: only what Tern shows; no reconnect, the key stays trusted";
 
-/// Hosts saved for relaunch but not in the window now (reconnecting at
-/// launch is off, or they were never reached), each with Rename, Connect and
+/// Hosts saved for relaunch but not in the window now (disconnected, never
+/// reached, or reconnecting at launch is off), each with Rename, Connect and
 /// Forget (which asks first: `crate::view::hosts::forget_saved`).
 #[cfg(native)]
 fn saved(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, list: NodeId) {

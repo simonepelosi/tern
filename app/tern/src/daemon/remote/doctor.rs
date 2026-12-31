@@ -1977,9 +1977,10 @@ mod host {
 			.unwrap_or("unknown to the service manager");
 		let fix = match (cfg!(target_os = "macos"), user) {
 			(true, false) => format!(
-				"sudo launchctl bootstrap system {}; its log: /var/log/tern-remote.log or `log show \
+				"sudo launchctl bootstrap system {}; its log: {}/tern-remote.log or `log show \
 				 --predicate 'process == \"tern\"' --last 10m`",
-				unit.display()
+				unit.display(),
+				super::super::MACOS_SYSTEM_LOG_DIR,
 			),
 			(true, true) => String::from("tern remote install --user --start"),
 			(false, false) => format!(
@@ -2392,6 +2393,22 @@ mod host {
 			let check = relay_check(&infra, &Err(unreachable), true);
 			assert_eq!(check.status, super::super::Status::Fail, "{check}");
 			assert_eq!(check.fix.as_deref(), Some(diag::PROXY_HINT));
+		}
+
+		#[cfg(target_os = "macos")]
+		#[test]
+		fn stopped_macos_system_service_points_at_rotating_log() {
+			let service = Service {
+				unit:   Some(PathBuf::from("/Library/LaunchDaemons/so.stencil.tern.remote.plist")),
+				state:  Some(String::from("not loaded")),
+				active: false,
+				pid:    None,
+			};
+			let check = service_check(&service, false);
+			assert_eq!(check.status, super::super::Status::Fail, "{check}");
+			let fix = check.fix.as_deref().expect("fix");
+			assert!(fix.contains("/Library/Logs/Tern/tern-remote.log"), "{fix}");
+			assert!(!fix.contains("/var/log/tern-remote.log"), "{fix}");
 		}
 	}
 }

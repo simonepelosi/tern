@@ -54,7 +54,7 @@ fn query(text: &Rope, sels: &Selections) -> Option<Query> {
 
 /// Whether `r` of `text` is a whole word: word characters at both of its
 /// ends and none just outside.
-fn whole_word(text: &Rope, r: &Range<usize>) -> bool {
+pub(super) fn whole_word(text: &Rope, r: &Range<usize>) -> bool {
 	let word = |c: Option<char>| c.is_some_and(is_word_char);
 	word(text.chars_at(r.start).next())
 		&& word(text.chars_before(r.end).next())

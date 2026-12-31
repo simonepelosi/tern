@@ -2293,6 +2293,51 @@ vi = "Hãy đợi phiên mở xong trước khi chuyển sang thư mục khác"
 zh-Hans = "请等待会话打开后再切换到其他文件夹"
 zh-Hant = "請等待工作階段開啟後再移動到其他資料夾"
 
+[app_session.can_t_open_the_folder]
+en = "Can't open the folder {path}"
+ar = "تعذّر فتح المجلد {path}"
+bg = "Папката {path} не може да се отвори"
+bn = "{path} ফোল্ডারটি খোলা যাচ্ছে না"
+cs = "Složku {path} nelze otevřít"
+da = "Kan ikke åbne mappen {path}"
+de = "Der Ordner {path} kann nicht geöffnet werden"
+el = "Δεν είναι δυνατό το άνοιγμα του φακέλου {path}"
+es = "No se puede abrir la carpeta {path}"
+et = "Kausta {path} ei saa avada"
+fa = "پوشهٔ {path} باز نمی‌شود"
+fi = "Kansiota {path} ei voi avata"
+fil = "Hindi mabuksan ang folder na {path}"
+fr = "Impossible d’ouvrir le dossier {path}"
+he = "לא ניתן לפתוח את התיקייה {path}"
+hi = "फ़ोल्डर {path} नहीं खोला जा सकता"
+hr = "Nije moguće otvoriti mapu {path}"
+hu = "A(z) {path} mappa nem nyitható meg"
+id = "Tidak dapat membuka folder {path}"
+it = "Impossibile aprire la cartella {path}"
+ja = "フォルダー {path} を開けません"
+kk = "{path} қалтасын ашу мүмкін емес"
+ko = "{path} 폴더를 열 수 없습니다"
+lt = "Nepavyksta atidaryti aplanko {path}"
+ms = "Tidak dapat membuka folder {path}"
+nb = "Kan ikke åpne mappen {path}"
+nl = "Kan de map {path} niet openen"
+pl = "Nie można otworzyć folderu {path}"
+pt-BR = "Não é possível abrir a pasta {path}"
+pt-PT = "Não é possível abrir a pasta {path}"
+ro = "Folderul {path} nu poate fi deschis"
+ru = "Не удаётся открыть папку {path}"
+si = "{path} ෆෝල්ඩරය විවෘත කළ නොහැක"
+sk = "Priečinok {path} sa nedá otvoriť"
+sr = "Није могуће отворити директоријум {path}"
+sv = "Det går inte att öppna mappen {path}"
+th = "เปิดโฟลเดอร์ {path} ไม่ได้"
+tr = "{path} klasörü açılamıyor"
+uk = "Не вдається відкрити папку {path}"
+ur = "فولڈر {path} نہیں کھولا جا سکتا"
+vi = "Không thể mở thư mục {path}"
+zh-Hans = "无法打开文件夹 {path}"
+zh-Hant = "無法開啟資料夾 {path}"
+
 [app_session.can_t_reopen_sessions_this_is_a_new_one]
 en = "{agent} can't reopen sessions; this is a new one"
 ar = "لا يدعم {agent} إعادة فتح الجلسات؛ هذه جلسة جديدة"
@@ -10618,6 +10663,18 @@ vi = "Đặt lại lúc {time}"
 zh-Hans = "将于 {time} 重置"
 zh-Hant = "將於 {time} 重置"
 
+[view_dock.context_used]
+en = "Context {percent}% used\n{used} of {total} tokens"
+vi = "Đã dùng {percent}% ngữ cảnh\n{used} trên {total} token"
+
+[view_dock.limit_percent]
+en = "{percent}% of {limit}"
+vi = "{percent}% của {limit}"
+
+[view_dock.near_limit]
+en = "Near {limit}"
+vi = "Gần chạm {limit}"
+
 [view_tools_agents.background]
 en = "background"
 ar = "في الخلفية"
@@ -17908,6 +17965,18 @@ vi = "mất kết nối"
 zh-Hans = "已断开连接"
 zh-Hant = "已斷開連線"
 
+[transcript.update_todos]
+en = "Update todos"
+vi = "Cập nhật việc cần làm"
+
+[transcript.phase]
+en = "Phase {number}"
+vi = "Giai đoạn {number}"
+
+[transcript.plan]
+en = "Plan"
+vi = "Kế hoạch"
+
 [view_tools_mod.cancelled]
 en = "cancelled"
 ar = "أُلغي"
@@ -17997,6 +18066,14 @@ ur = "{tool} ناکام رہا"
 vi = "{tool} thất bại"
 zh-Hans = "{tool} 失败"
 zh-Hant = "{tool} 失敗"
+
+[view_tools_mod.items]
+en = "[{count, plural, one {{count} item} other {{count} items}}]"
+vi = "[{count, plural, other {{count} mục}}]"
+
+[view_tools_mod.keys]
+en = "{{{count, plural, one {{count} key} other {{count} keys}}}}"
+vi = "{{{count, plural, other {{count} khóa}}}}"
 
 [sessions.writing]
 en = "writing {path}: {error}"
@@ -18582,3 +18659,7 @@ ur = "دیگر"
 vi = "Khác"
 zh-Hans = "其他"
 zh-Hant = "其他"
+
+[overlay.recommended]
+en = "Recommended"
+vi = "Được đề xuất"

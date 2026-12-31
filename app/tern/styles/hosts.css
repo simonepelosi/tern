@@ -117,8 +117,7 @@
 		display: flex;
 		align-items: center;
 		flex: none;
-		height: 26px;
-		padding: 0 5px;
+		padding: 5px;
 		margin-right: 6px;
 		border-radius: 8px;
 		transition:
@@ -215,7 +214,7 @@
 	html.lay-rail.tabs-h :scope.tn-peers {
 		width: 100%;
 		margin: 0 0 4px;
-		padding: 0 8px 0 5px;
+		padding-right: 8px;
 		color: var(--t2);
 		&:hover {
 			color: var(--t1);
@@ -956,8 +955,28 @@
 			margin-top: 0;
 		}
 	}
-	/* the name never gives way to the state, which shortens instead; a failure
-   is its red dot (the reason in the name's title) */
+	/* Only the label clips, never the host button's keyboard focus ring.
+	   A zero-width first item keeps the first line open when the whole
+	   label has to wrap onto the second. */
+	.tn-vt-local {
+		flex: 1;
+		min-width: 0;
+		height: 100%;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		overflow: clip;
+		&::before {
+			content: '';
+			height: 100%;
+		}
+		.tn-vt-host-st {
+			flex: none;
+		}
+	}
+	/* the name never gives way to the state: a remote host's shortens, this
+	   machine's label hides whole (.tn-vt-local); a failure is its red dot
+	   (the reason in the name's title) */
 	.tn-vt-host-name {
 		flex: none;
 		max-width: 100%;

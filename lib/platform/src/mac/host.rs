@@ -42,8 +42,8 @@ use crate::ShareData;
 use crate::Tray;
 use crate::{
 	Accelerator, App, Backdrop, ClipboardData, Contents, Cursor, DSize, Decorations, DialogId,
-	Display, DragData, DragOps, DropOp, HostError, Image, KeepAwake, Menu, MessageBox, OpenDialog,
-	Progress, Rect, SaveDialog, Size, TextFieldFrame, TextInput, Vec2, WindowOptions,
+	Display, DragData, DragOps, DropOp, FrameTime, HostError, Image, KeepAwake, Menu, MessageBox,
+	OpenDialog, Progress, Rect, SaveDialog, Size, TextFieldFrame, TextInput, Vec2, WindowOptions,
 };
 #[cfg(feature = "webview")]
 use crate::{EditCommand, WebNav, WebViewId, WebViewLook};
@@ -147,8 +147,9 @@ impl Host {
 	/// cover it, it is minimized, on another Space, or the app is hidden.
 	/// Frames may still run then, but the surface takes no frame for them
 	/// (the renderer reads the same state), so nothing they paint shows.
-	/// True too while a window that shows once attached attaches: its first
-	/// frame presents ahead of the window, so the window comes up with it.
+	/// True too while a window that shows once attached attaches, and in
+	/// [`Self::frame_before_showing`]: its first frame presents ahead of the
+	/// window, so the window comes up with it.
 	pub fn visible(&self) -> bool {
 		self.view.opening()
 			|| self
@@ -181,6 +182,26 @@ impl Host {
 	/// Current time in seconds on the `CACurrentMediaTime` clock.
 	pub fn now(&self) -> f64 {
 		CACurrentMediaTime()
+	}
+
+	/// Whether the running frame is one for a window that shows right after
+	/// it, which [`Self::visible`] counts as on screen.
+	pub fn opening(&self) -> bool {
+		self.view.opening()
+	}
+
+	/// Whether the running callback came from inside [`Window::show`]: the
+	/// window is not up yet, and the run loop not back to taking input.
+	pub fn showing(&self) -> bool {
+		self.view.showing()
+	}
+
+	/// Runs `frame` at once, not on the next display refresh, for a hidden
+	/// window the app shows right after ([`Window::show`]): the window comes
+	/// up with what the frame draws.
+	pub fn frame_before_showing(&mut self, frame: impl FnOnce(&mut Self, FrameTime)) {
+		let view = self.view.clone();
+		view.frame_before_showing(|time| frame(self, time));
 	}
 
 	/// Requests a [`frame`](crate::App::frame) on the next display refresh.
@@ -422,9 +443,10 @@ impl Host {
 		self.view.take_backing_change()
 	}
 
-	/// Whether the window is entering or in full screen.
+	/// Whether the window is entering or in full screen, or will be once a
+	/// [`toggle_fullscreen`](Self::toggle_fullscreen) that waits ran.
 	pub fn is_fullscreen(&self) -> bool {
-		self.view.is_fullscreen()
+		self.view.wants_fullscreen()
 	}
 
 	/// Width the topbar must reserve at its leading edge for the native
@@ -476,25 +498,28 @@ impl Host {
 		self.view.defer(Deferred::Maximize);
 	}
 
-	/// While the window is zoomed (not in full screen), where it restores
-	/// to: its content size in points and its frame's top-left corner in
-	/// screen points (the space of [`Window::frame`]); `None` otherwise. A
-	/// window zoomed other than by `zoom:` (tiled to fill the screen) gives
-	/// its own.
+	/// While the window is zoomed or in full screen, where it restores to:
+	/// its content size in points and its frame's top-left corner in screen
+	/// points (the space of [`Window::frame`]); `None` otherwise. A window
+	/// zoomed other than by `zoom:` (tiled to fill the screen) gives its own.
 	pub fn restored_place(&self) -> Option<(Size, Vec2)> {
-		if self.view.is_fullscreen() || !self.window.isZoomed() {
+		let frame = if self.view.is_fullscreen() {
+			self.view.windowed()
+		} else if self.window.isZoomed() {
+			self.view.unzoomed().unwrap_or_else(|| self.window.frame())
+		} else {
 			return None;
-		}
-		let frame = self.view.unzoomed().unwrap_or_else(|| self.window.frame());
+		};
 		let content = self.window.contentRectForFrameRect(frame).size;
 		let at: Rect = window::rect_from_screen(self.window.mtm(), frame).as_rect();
 		Some((DSize { w: content.width, h: content.height }.as_size(), at.origin()))
 	}
 
 	/// Enters or leaves full screen (the green traffic light clicked) after
-	/// the current callback returns.
+	/// the current callback returns and any window's transition ended; a
+	/// second call before that takes it back.
 	pub fn toggle_fullscreen(&mut self) {
-		self.view.defer(Deferred::ToggleFullScreen);
+		self.view.toggle_fullscreen();
 	}
 
 	/// Re-centers the traffic lights in a topbar `height` points tall (apps
@@ -583,6 +608,13 @@ impl Host {
 	/// AppKit's bindings, as typing and input methods do. Off by default.
 	pub fn set_pc_keys(&mut self, on: bool) {
 		self.view.set_pc_keys(on);
+	}
+
+	/// Makes held keys type again and again (`on`) instead of going to the
+	/// input system, whose press-and-hold accent menu swallows the repeats.
+	/// Off by default.
+	pub fn set_key_repeat(&mut self, on: bool) {
+		self.view.set_key_repeat(on);
 	}
 
 	/// Whether the key press being delivered goes to the menu bar next
@@ -1337,6 +1369,11 @@ impl Host {
 		}
 	}
 
+	/// Does nothing: this engine opens no popups of its own, every new window
+	/// is the app's ([`WebViewEvent::NewWindow`](crate::WebViewEvent::NewWindow)).
+	#[cfg(feature = "webview")]
+	pub const fn set_webview_popups(&mut self, _id: WebViewId, _on: bool) {}
+
 	/// Loads `url` in web view `id`.
 	#[cfg(feature = "webview")]
 	pub fn webview_navigate(&mut self, id: WebViewId, url: &str) {
@@ -1635,13 +1672,15 @@ impl Window {
 	}
 
 	fn show_now(&self, activate: bool) {
-		if activate {
-			self.window.makeKeyAndOrderFront(None);
-			#[allow(deprecated, reason = "`activate` does not focus unbundled (cargo run) apps")]
-			NSApplication::sharedApplication(self.window.mtm()).activateIgnoringOtherApps(true);
-		} else {
-			self.window.orderFrontRegardless();
-		}
+		self.view.while_showing(|| {
+			if activate {
+				self.window.makeKeyAndOrderFront(None);
+				#[allow(deprecated, reason = "`activate` does not focus unbundled (cargo run) apps")]
+				NSApplication::sharedApplication(self.window.mtm()).activateIgnoringOtherApps(true);
+			} else {
+				self.window.orderFrontRegardless();
+			}
+		});
 	}
 
 	/// Shows the window as a child of `parent` without making it key

@@ -53,6 +53,8 @@ const OFFICE_DOCUMENT: &str = "/officeDocument";
 const THEME_REL: &str = "/theme";
 /// Relationship type suffix for a slide master part.
 const SLIDE_MASTER_REL: &str = "/slideMaster";
+/// Relationship type suffix of a slide's layout.
+const SLIDE_LAYOUT_REL: &str = "/slideLayout";
 /// Relationship type suffix for a speaker notes slide part.
 const NOTES_SLIDE_REL: &str = "/notesSlide";
 
@@ -107,6 +109,17 @@ pub struct BoxPct {
 	pub w: f32,
 	/// Height as percentage of slide height.
 	pub h: f32,
+}
+
+impl BoxPct {
+	/// Whether `other` lies within these bounds, give or take rounding.
+	fn contains(self, other: Self) -> bool {
+		const SLACK: f32 = 0.1;
+		other.x >= self.x - SLACK
+			&& other.y >= self.y - SLACK
+			&& other.x + other.w <= self.x + self.w + SLACK
+			&& other.y + other.h <= self.y + self.h + SLACK
+	}
 }
 
 /// One drawable element on a [`Slide`].
@@ -207,6 +220,8 @@ pub struct Paragraph {
 	pub level:  u8,
 	/// Optional bullet or number marker.
 	pub bullet: Option<Bullet>,
+	/// Font size in points of a paragraph without runs, when explicitly set.
+	pub end_pt: Option<f32>,
 }
 
 impl Paragraph {
@@ -287,8 +302,10 @@ pub struct TableElement {
 /// One row of a [`TableElement`] (`a:tr`).
 #[derive(Clone, Debug, Default)]
 pub struct TableRow {
+	/// Least height in slide points (`h`, else an even share of the frame).
+	pub height_pt: f32,
 	/// Cells in column order.
-	pub cells: Vec<TableCell>,
+	pub cells:     Vec<TableCell>,
 }
 
 /// One cell of a [`TableRow`] (`a:tc`).
@@ -298,6 +315,8 @@ pub struct TableCell {
 	pub paragraphs: Vec<Paragraph>,
 	/// Solid cell background fill, if any.
 	pub fill:       Option<Rgba8>,
+	/// Space around the text in slide points: top, right, bottom, left.
+	pub margins_pt: [f32; 4],
 	/// Horizontal span across columns (minimum 1).
 	pub grid_span:  usize,
 	/// Whether this cell is merged horizontally into a preceding cell.
@@ -343,6 +362,7 @@ pub fn parse(bytes: &[u8]) -> Result<Presentation, SlidesError> {
 
 	let mut slides = Vec::with_capacity(slide_paths.len());
 	let mut media_paths: Vec<String> = Vec::new();
+	let mut layout_backgrounds = HashMap::default();
 	let canvas = Canvas { width_emu, height_emu };
 
 	for (index, slide_path) in slide_paths.into_iter().take(MAX_SLIDES).enumerate() {
@@ -360,6 +380,7 @@ pub fn parse(bytes: &[u8]) -> Result<Presentation, SlidesError> {
 			&theme,
 			canvas,
 			&mut media_paths,
+			&mut layout_backgrounds,
 		);
 		slides.push(slide);
 	}
@@ -719,12 +740,22 @@ fn parse_slide(
 	theme: &Theme,
 	canvas: Canvas,
 	media_paths: &mut Vec<String>,
+	layout_backgrounds: &mut HashMap<String, Option<Rgba8>>,
 ) -> Slide {
 	let mut slide = Slide { index, ..Slide::default() };
 	let Some(csld) = tree.child(0, "cSld") else {
 		return slide;
 	};
-	slide.background = parse_background(tree, csld, theme);
+	slide.background = match tree.child(csld, "bg") {
+		Some(bg) => parse_background(tree, bg, theme),
+		None => rels
+			.first_of(SLIDE_LAYOUT_REL, slide_dir)
+			.and_then(|layout| {
+				*layout_backgrounds
+					.entry(layout)
+					.or_insert_with_key(|layout| inherited_background(archive, layout, theme))
+			}),
+	};
 	if let Some(sp_tree) = tree.child(csld, "spTree") {
 		let mut cx = SlideCx {
 			tree,
@@ -757,9 +788,25 @@ struct SlideCx<'a> {
 	media_paths: &'a mut Vec<String>,
 }
 
-/// Extracts a solid slide background from `p:cSld/p:bg`.
-fn parse_background(tree: &Tree, csld: usize, theme: &Theme) -> Option<Rgba8> {
-	let bg = tree.child(csld, "bg")?;
+/// Background a slide without a `p:bg` of its own takes from its `layout`
+/// part, else from that layout's master. The first `p:bg` found decides, even
+/// when its fill is one [`parse_background`] cannot read.
+fn inherited_background(archive: &Archive<'_>, layout: &str, theme: &Theme) -> Option<Rgba8> {
+	let dir = layout.rsplit_once('/').map_or("", |(dir, _)| dir);
+	let master = Rels::read(archive, layout).first_of(SLIDE_MASTER_REL, dir);
+	[Some(layout.to_owned()), master]
+		.into_iter()
+		.flatten()
+		.find_map(|path| {
+			let tree = part(archive, &path)?;
+			let bg = tree.child(tree.child(0, "cSld")?, "bg")?;
+			Some(parse_background(&tree, bg, theme))
+		})
+		.flatten()
+}
+
+/// Extracts a solid background from a `p:bg` element.
+fn parse_background(tree: &Tree, bg: usize, theme: &Theme) -> Option<Rgba8> {
 	if let Some(bg_pr) = tree.child(bg, "bgPr")
 		&& let Some(color) = solid_fill(tree, bg_pr, theme)
 	{
@@ -808,11 +855,16 @@ fn parse_shape_tree(cx: &mut SlideCx<'_>, container: usize, xfrm: GroupXfrm, dep
 				parse_shape_tree(cx, kid, child_xfrm, depth + 1);
 			},
 			"AlternateContent" => {
-				let branch = tree
-					.child(kid, "Choice")
-					.or_else(|| tree.child(kid, "Fallback"));
-				if let Some(branch) = branch {
-					parse_shape_tree(cx, branch, xfrm, depth + 1);
+				// Branches come in order of preference. One holding only content
+				// this parser skips (a chart) adds nothing, so the next is tried.
+				let drawn = cx.elements.len();
+				for branch in tree.children(kid) {
+					if matches!(tree.tag(branch), "Choice" | "Fallback") {
+						parse_shape_tree(cx, branch, xfrm, depth + 1);
+					}
+					if cx.elements.len() > drawn {
+						break;
+					}
 				}
 			},
 			_ => {},
@@ -1090,12 +1142,17 @@ fn parse_text_body(tree: &Tree, body: usize, theme: &Theme) -> (Vec<Paragraph>, 
 					runs.push(run);
 				},
 				"br" => {
-					runs.push(TextRun { text: String::from("\n"), ..TextRun::default() });
+					let rpr = tree.child(child, "rPr");
+					runs.push(build_run(tree, rpr, def_style.as_ref(), theme, String::from("\n")));
 				},
 				_ => {},
 			}
 		}
-		paragraphs.push(Paragraph { runs, align, level, bullet });
+		let end_pt = tree
+			.child(kid, "endParaRPr")
+			.and_then(|r| parse_run_props(tree, r, theme).font_size_pt)
+			.or_else(|| def_style?.font_size_pt);
+		paragraphs.push(Paragraph { runs, align, level, bullet, end_pt });
 	}
 	(paragraphs, v_align)
 }
@@ -1195,7 +1252,7 @@ fn parse_graphic_frame(
 ) -> Option<TableElement> {
 	let tbl = tree.find(frame, "tbl")?;
 	let xfrm = tree.child(frame, "xfrm")?;
-	let (bounds, ..) = read_bounds(tree, xfrm, canvas, group)?;
+	let (mut bounds, ..) = read_bounds(tree, xfrm, canvas, group)?;
 
 	let mut col_widths = Vec::new();
 	if let Some(grid) = tree.child(tbl, "tblGrid") {
@@ -1223,6 +1280,11 @@ fn parse_graphic_frame(
 		if rows.len() >= MAX_TABLE_ROWS {
 			break;
 		}
+		let height_pt = tree
+			.attr(tr, "h")
+			.and_then(|v| v.parse::<f64>().ok())
+			.filter(|&v| v.is_finite() && v > 0.0)
+			.map_or(0.0, |v| ((v * group.scale_y / EMU_PER_PT) as f32).clamp(0.0, MAX_DIM_PT));
 		let mut cells = Vec::new();
 		for tc in tree.children(tr) {
 			if tree.tag(tc) != "tc" {
@@ -1238,18 +1300,36 @@ fn parse_graphic_frame(
 				.clamp(1, MAX_TABLE_COLS);
 			let h_merge = matches!(tree.attr(tc, "hMerge"), Some("1" | "true"));
 			let v_merge = matches!(tree.attr(tc, "vMerge"), Some("1" | "true"));
-			let fill = tree
-				.child(tc, "tcPr")
-				.and_then(|pr| solid_fill(tree, pr, theme));
+			let tc_pr = tree.child(tc, "tcPr");
+			let fill = tc_pr.and_then(|pr| solid_fill(tree, pr, theme));
+			let margins_pt =
+				[("marT", 3.6), ("marR", 7.2), ("marB", 3.6), ("marL", 7.2)].map(|(name, default)| {
+					tc_pr
+						.and_then(|pr| tree.attr(pr, name)?.parse::<f64>().ok())
+						.filter(|v| v.is_finite())
+						.map_or(default, |v| ((v / EMU_PER_PT) as f32).clamp(0.0, MAX_DIM_PT))
+				});
 			let (paragraphs, _) = tree
 				.child(tc, "txBody")
 				.map_or_else(|| (Vec::new(), VerticalAlign::Top), |b| parse_text_body(tree, b, theme));
-			cells.push(TableCell { paragraphs, fill, grid_span, h_merge, v_merge });
+			cells.push(TableCell { paragraphs, fill, margins_pt, grid_span, h_merge, v_merge });
 		}
-		rows.push(TableRow { cells });
+		rows.push(TableRow { height_pt, cells });
 	}
 	if rows.is_empty() {
 		return None;
+	}
+	// A table is as tall as its rows: writers leave a stale or placeholder
+	// height on the frame.
+	let rows_pt: f32 = rows.iter().map(|row| row.height_pt).sum();
+	if rows_pt > 0.0 {
+		bounds.h = (f64::from(rows_pt) * EMU_PER_PT / canvas.height_emu * 100.0) as f32;
+	} else {
+		let frame_pt = f64::from(bounds.h) / 100.0 * canvas.height_emu / EMU_PER_PT;
+		let share = frame_pt as f32 / rows.len() as f32;
+		for row in &mut rows {
+			row.height_pt = share;
+		}
 	}
 	if col_widths.is_empty() {
 		let max_cols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(1).max(1);
@@ -1569,6 +1649,8 @@ fn push_text(els: &mut [El], open: &[usize], text: &str) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+	use std::fmt::Write;
+
 	use stencil_archive::zip::Builder;
 
 	use super::*;
@@ -1901,6 +1983,117 @@ pub(crate) mod tests {
 		assert_eq!(tbl.rows[0].cells[1].fill, Some(Rgb8::from_u32(0xe2_e8_f0).opaque()));
 		assert!(tbl.rows[0].cells[2].h_merge);
 		assert_eq!(tbl.rows[1].cells[1].paragraphs[0].plain_text(), "$4.2M");
+	}
+
+	/// One-slide deck: `sp_tree` on a slide with no `p:bg`, whose layout and
+	/// master hold `layout_bg` and `master_bg` (`p:bg` elements or nothing).
+	pub fn one_slide_pptx(sp_tree: &str, layout_bg: &str, master_bg: &str) -> Vec<u8> {
+		const NS: &str = r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+		let rels = |kind: &str, target: &str| {
+			format!(
+				r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>"#
+			)
+		};
+		let part = |root: &str, bg: &str, tree: &str| {
+			format!("<p:{root} {NS}><p:cSld>{bg}<p:spTree>{tree}</p:spTree></p:cSld></p:{root}>")
+		};
+		let presentation = format!(
+			r#"<p:presentation {NS}><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#
+		);
+		Builder::new()
+			.deflated("ppt/presentation.xml", presentation.as_bytes())
+			.deflated("ppt/_rels/presentation.xml.rels", rels("slide", "slides/slide1.xml").as_bytes())
+			.deflated("ppt/slides/slide1.xml", part("sld", "", sp_tree).as_bytes())
+			.deflated(
+				"ppt/slides/_rels/slide1.xml.rels",
+				rels("slideLayout", "../slideLayouts/slideLayout1.xml").as_bytes(),
+			)
+			.deflated("ppt/slideLayouts/slideLayout1.xml", part("sldLayout", layout_bg, "").as_bytes())
+			.deflated(
+				"ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+				rels("slideMaster", "../slideMasters/slideMaster1.xml").as_bytes(),
+			)
+			.deflated("ppt/slideMasters/slideMaster1.xml", part("sldMaster", master_bg, "").as_bytes())
+			.stored("ppt/media/image1.png", TINY_PNG)
+			.finish(b"")
+	}
+
+	/// A `p:bg` filled with solid `rgb`.
+	pub fn solid_bg(rgb: &str) -> String {
+		format!(
+			r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="{rgb}"/></a:solidFill></p:bgPr></p:bg>"#
+		)
+	}
+
+	/// A one-column table at the slide's top left whose frame is one inch
+	/// (72 pt) tall, with a `(height in EMU, text)` per row and a 1 pt top
+	/// margin stated on each cell.
+	pub fn table_frame(rows: &[(u32, &str)]) -> String {
+		let mut xml = String::new();
+		for (h, text) in rows {
+			write!(
+				xml,
+				r#"<a:tr h="{h}"><a:tc><a:txBody><a:p><a:r><a:rPr sz="1200"/><a:t>{text}</a:t></a:r></a:p></a:txBody><a:tcPr marT="12700"/></a:tc></a:tr>"#
+			)
+			.expect("writing to a string");
+		}
+		format!(
+			r#"<p:graphicFrame><p:xfrm><a:off x="0" y="0"/><a:ext cx="6096000" cy="914400"/></p:xfrm><a:graphic><a:graphicData><a:tbl><a:tblGrid><a:gridCol w="6096000"/></a:tblGrid>{xml}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+		)
+	}
+
+	#[test]
+	fn table_is_as_tall_as_its_rows() {
+		let table = |rows: &[(u32, &str)]| {
+			let mut pres = parse(&one_slide_pptx(&table_frame(rows), "", "")).expect("deck parses");
+			match pres.slides.remove(0).elements.remove(0) {
+				SlideElement::Table(table) => table,
+				other => panic!("expected table, got {other:?}"),
+			}
+		};
+		// 36 + 72 + 162 pt of rows on a 540 pt slide, in a 72 pt frame.
+		let tall = table(&[(457_200, "a"), (914_400, "b"), (2_057_400, "c")]);
+		let heights: Vec<f32> = tall.rows.iter().map(|row| row.height_pt).collect();
+		assert_eq!(heights, [36.0, 72.0, 162.0]);
+		// Only the top margin is stated; the others are the format's defaults.
+		assert_eq!(tall.rows[0].cells[0].margins_pt, [1.0, 7.2, 3.6, 7.2]);
+		assert!((tall.bounds.h - 50.0).abs() < 0.01, "{}", tall.bounds.h);
+		// Rows without a height share the frame's.
+		let bare = table(&[(0, "a"), (0, "b")]);
+		assert!((bare.rows[1].height_pt - 36.0).abs() < 0.01, "{}", bare.rows[1].height_pt);
+		assert!((bare.bounds.h - 72.0 / 540.0 * 100.0).abs() < 0.01, "{}", bare.bounds.h);
+	}
+
+	#[test]
+	fn alternate_content_falls_back_when_the_choice_draws_nothing() {
+		const PICTURE: &str = r#"<p:pic><p:blipFill><a:blip r:embed="rId2"/></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm></p:spPr></p:pic>"#;
+		const CHART: &str = r#"<p:graphicFrame><p:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"/></a:graphic></p:graphicFrame>"#;
+		let elements = |choice: &str| {
+			let tree = format!(
+				r#"<mc:AlternateContent><mc:Choice Requires="cx1">{choice}</mc:Choice><mc:Fallback>{PICTURE}</mc:Fallback></mc:AlternateContent>"#
+			);
+			let mut pres = parse(&one_slide_pptx(&tree, "", "")).expect("deck parses");
+			pres.slides.remove(0).elements
+		};
+		assert!(matches!(&elements(CHART)[..], [SlideElement::Picture(_)]));
+		// A choice that draws is the only branch used.
+		let table = table_frame(&[(457_200, "a")]);
+		assert!(matches!(&elements(&table)[..], [SlideElement::Table(_)]));
+	}
+
+	#[test]
+	fn background_comes_from_the_nearest_part_that_has_one() {
+		let background = |layout: &str, master: &str| {
+			let pres = parse(&one_slide_pptx("", layout, master)).expect("deck parses");
+			pres.slides[0].background
+		};
+		let navy = Some(Rgb8::from_u32(0x1b_2a_49).opaque());
+		assert_eq!(background(&solid_bg("1B2A49"), &solid_bg("FDF3DC")), navy);
+		assert_eq!(background("", &solid_bg("1B2A49")), navy);
+		assert_eq!(background("", ""), None);
+		// A layout with a fill that is not read still hides the master's.
+		let gradient = "<p:bg><p:bgPr><a:gradFill/></p:bgPr></p:bg>";
+		assert_eq!(background(gradient, &solid_bg("1B2A49")), None);
 	}
 
 	#[test]

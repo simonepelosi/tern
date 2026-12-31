@@ -966,25 +966,41 @@ pub fn layer_mask(style: &ComputedStyle, g: &BoxGeom) -> Option<gfx::Mask> {
 /// Applies the mask stack to content already drawn into its own group.
 /// The bottom image starts the stack; each image above is the Porter–Duff
 /// source and the already combined images below it are the destination.
+///
+/// An image that subtracts is painted before them, and a group of them is
+/// then knocked out of it. Blending it as the source would take a shader
+/// blend, whose pipeline a phone's driver compiles for seconds.
 pub(super) fn apply_mask(e: &mut Emitter<'_>, node: NodeId, g: &BoxGeom, bounds: gfx::Rect) {
 	use gfx::BlendMode;
 
 	let reads = FragmentReads::default();
 	let style = &*e.doc.node(node).style.computed;
 	let layers = images(style, Property::MaskImage);
+	let composite = |i| {
+		if i + 1 == layers.len() {
+			Keyword::Add
+		} else {
+			keyword_at(style, Property::MaskComposite, i, Keyword::Add)
+		}
+	};
+	let subtracts = |&i: &usize| composite(i) == Keyword::Subtract;
 	let mut footprint = None;
 	e.scene.push_mask(bounds, BlendMode::DestinationIn, false);
-	for (i, image) in layers.iter().enumerate().rev() {
+	// Down the stack each image that subtracts, a group opened under it; back
+	// up the others, each group closed where its image lies.
+	let down = (0..layers.len()).filter(subtracts).map(|i| (i, true));
+	let up = (0..layers.len()).rev().map(|i| (i, false));
+	for (i, opens) in down.chain(up) {
+		if !opens && subtracts(&i) {
+			e.scene.pop_layer();
+			continue;
+		}
+		let image = &layers[i];
 		let mode = keyword_at(style, Property::MaskMode, i, Keyword::MatchSource);
-		let blend = if i + 1 == layers.len() {
-			BlendMode::Normal
-		} else {
-			match keyword_at(style, Property::MaskComposite, i, Keyword::Add) {
-				Keyword::Subtract => BlendMode::SourceOut,
-				Keyword::Intersect => BlendMode::DestinationIn,
-				Keyword::Exclude => BlendMode::Xor,
-				_ => BlendMode::Normal,
-			}
+		let blend = match composite(i) {
+			Keyword::Intersect => BlendMode::DestinationIn,
+			Keyword::Exclude => BlendMode::Xor,
+			_ => BlendMode::Normal,
 		};
 		let fragment = match image {
 			Image::Url(url) => stencil_svg::units::parse_href_id(url),
@@ -1028,6 +1044,9 @@ pub(super) fn apply_mask(e: &mut Emitter<'_>, node: NodeId, g: &BoxGeom, bounds:
 		}
 		if group {
 			e.scene.pop_layer();
+		}
+		if opens {
+			e.scene.push_mask(bounds, BlendMode::DestinationOut, false);
 		}
 	}
 	e.scene.pop_layer();

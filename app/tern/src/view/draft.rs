@@ -524,7 +524,7 @@ fn dispatch_editor(app: &mut Tern, action: EditorAction) {
 		EditorAction::Mode(m) => mode(app, m),
 		EditorAction::File(what) => self::action(app, what),
 		EditorAction::Edited(_) => edited(app),
-		EditorAction::SelectionChanged => facts(app),
+		EditorAction::SelectionChanged | EditorAction::SelectionSynced => facts(app),
 		EditorAction::Menu { x, y, at } => menu(app, x, y, &at),
 		EditorAction::Feel(f) => file::code_host::feel(app, f),
 		EditorAction::Open { target, mods } => {
@@ -553,7 +553,7 @@ fn dispatch_code(app: &mut Tern, action: CodeAction) {
 			}
 		},
 		CodeAction::Menu { x, y, at } => menu(app, x, y, &at),
-		CodeAction::SelectionChanged => facts(app),
+		CodeAction::SelectionChanged | CodeAction::SelectionSynced => facts(app),
 		CodeAction::Feel(f) => file::code_host::feel(app, f),
 		_ => {},
 	}

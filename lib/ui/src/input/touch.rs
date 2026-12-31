@@ -44,7 +44,8 @@
 //! - Where the host's text interaction edits the focused field or host text
 //!   ([`crate::Document::host_interacts`]), a press there (on the field, or
 //!   inside the host text's frame) neither moves its caret nor long-presses:
-//!   the host handles those touches. It still pans and taps.
+//!   the host handles those touches. It still pans and taps. The press that
+//!   focuses a field places its caret: the host has not seen that touch.
 //! - Contacts on distinct controls arbitrate separately. A declared
 //!   `data-gesture-drag` wins after slop on its axis (`x`, `y`, `both`) or
 //!   direction (`left`, `right`, `up`, `down`), canceling its losing
@@ -767,13 +768,24 @@ fn touch_selects(doc: &Document) -> bool {
 	!doc.host.caps.text_interaction && doc.host.caps.selection_handles != SelectionHandles::None
 }
 
-/// The focused input whose host text's frame holds viewport point `pos`
-/// (its taps and long presses select there, not in what lies under it).
-pub(super) fn host_frame(doc: &Document, pos: Vec2) -> Option<NodeId> {
+/// The focused input whose host text a press on `target` at viewport point
+/// `pos` lands in: inside the text's frame, and on the element drawing it (or
+/// one holding that) rather than on what lies over it, as a menu does.
+pub(super) fn host_frame(doc: &Document, target: NodeId, pos: Vec2) -> Option<NodeId> {
 	let node = doc.input.focused?;
-	doc.host_text(node)
-		.is_some_and(|text| handles::inside(text.frame, pos))
-		.then_some(node)
+	let text = doc.host_text(node)?;
+	let within = |inner, outer| doc.inclusive_ancestors(inner).any(|n| n == outer);
+	(handles::inside(text.frame, pos)
+		&& (within(target, text.element) || within(text.element, target)))
+	.then_some(node)
+}
+
+/// Whether the host's text interaction takes a touch at viewport point `pos`
+/// ([`Document::host_takes_touch`]), judged by what a finger there presses.
+pub(super) fn host_takes(doc: &Document, pos: Vec2) -> bool {
+	let hit = doc.hit_test(pos.x, pos.y);
+	let hit = Edge::at(doc, hit, pos).map_or(hit, |edge| edge.below(doc, hit, pos));
+	host_owned(doc, hit.unwrap_or_else(|| doc.root()), pos)
 }
 
 /// Whether a finger pressing `target` at viewport point `pos` presses where
@@ -784,7 +796,8 @@ pub(super) fn host_owned(doc: &Document, target: NodeId, pos: Vec2) -> bool {
 		.focused
 		.filter(|&node| doc.host_interacts(node))
 		.is_some_and(|node| {
-			host_frame(doc, pos) == Some(node) || doc.inclusive_ancestors(target).any(|n| n == node)
+			host_frame(doc, target, pos) == Some(node)
+				|| doc.inclusive_ancestors(target).any(|n| n == node)
 		})
 }
 
@@ -794,15 +807,15 @@ pub(super) fn host_owned(doc: &Document, target: NodeId, pos: Vec2) -> bool {
 /// (a word in a field or selectable text, [`pointer`]'s default action).
 /// Returns whether text was selected.
 fn double_tap(doc: &mut Document, p: PointerInput) -> bool {
-	if doc
+	let Some(press) = doc
 		.input
 		.press
-		.is_none_or(|press| press.pointer.id != p.pointer.id || press.claimed)
-	{
+		.filter(|press| press.pointer.id == p.pointer.id && !press.claimed)
+	else {
 		return false;
-	}
+	};
 	if touch_selects(doc)
-		&& let Some(node) = host_frame(doc, p.pos)
+		&& let Some(node) = host_frame(doc, press.target, p.pos)
 		&& host_text::select_word(doc, node, p.pos).is_some()
 	{
 		doc.input.touch.select = Some(Owner::Host(node));
@@ -945,7 +958,7 @@ pub(super) fn long_press(doc: &mut Document) -> bool {
 	if touch_selects(doc) {
 		// Host text and fields select the word under the finger, which
 		// goes on extending it by words; the lift offers their edit menu.
-		if let Some(node) = host_frame(doc, press.pos)
+		if let Some(node) = host_frame(doc, press.target, press.pos)
 			&& let Some(origin) = host_text::select_word(doc, node, press.pos)
 		{
 			doc.input.drag = Some(Drag::Host { node, origin });
@@ -961,6 +974,7 @@ pub(super) fn long_press(doc: &mut Document) -> bool {
 				focus::set_focus(doc, Some(node), focus::FocusType::Mouse);
 			}
 			if let Some(drag) = field::select_word(doc, node, press.pos) {
+				handles::arm_field(doc, node);
 				doc.input.drag = Some(drag);
 				doc.input.touch.select = Some(Owner::Field(node));
 				return true;

@@ -167,9 +167,15 @@ impl Externals {
 
 	/// After a window left the screen there may be no next frame to poll
 	/// the final fence. Wait on a worker, then wake the renderer's owner
-	/// to run the releases there as usual.
-	pub(crate) fn when_idle(&mut self, wake: impl FnOnce() + Send + 'static) -> bool {
-		let Some(&(serial, _)) = self.stamped.back() else {
+	/// to run the releases there as usual. `frame`: the serial of a frame
+	/// the owner waits for as well.
+	pub(crate) fn when_idle(
+		&mut self,
+		frame: Option<u64>,
+		wake: impl FnOnce() + Send + 'static,
+	) -> bool {
+		let images = self.stamped.back().map(|&(serial, _)| serial);
+		let Some(serial) = images.max(frame) else {
 			return false;
 		};
 		if self.waiting.replace(serial) == Some(serial) {
@@ -265,7 +271,7 @@ fn a_late_retirement_at_the_completed_serial_needs_no_second_wake() {
 	sh.externals.stamp();
 	let signal = Arc::new((Mutex::new(false), Condvar::new()));
 	let notify = Arc::clone(&signal);
-	assert!(sh.externals.when_idle(move || {
+	assert!(sh.externals.when_idle(None, move || {
 		*notify.0.lock() = true;
 		notify.1.notify_one();
 	}));
@@ -287,5 +293,5 @@ fn a_late_retirement_at_the_completed_serial_needs_no_second_wake() {
 	renderer.remove_image(late);
 	assert_eq!(gpu.device.committed(), serial);
 	assert_eq!(&*returned.lock(), &[1, 2]);
-	assert!(!renderer.when_images_idle(|| unreachable!()));
+	assert!(!renderer.when_gpu_idle(|| unreachable!()));
 }

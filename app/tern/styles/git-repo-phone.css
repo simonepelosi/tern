@@ -1168,6 +1168,7 @@
 			display: flex;
 			flex-direction: column;
 			gap: 10px;
+			max-height: calc(100% - var(--ph-top, 52px) - var(--tn-home, 0px) - 8px);
 			animation: gpSheet 0.45s spring(450ms, 0);
 		}
 		.gp-cgroup,
@@ -1178,9 +1179,21 @@
 			box-shadow: var(--pop-shadow);
 			overflow: hidden;
 		}
+		/* a long question scrolls over its actions */
+		.gp-cgroup {
+			display: flex;
+			flex-direction: column;
+			min-height: 0;
+			> :not(.gp-cq) {
+				flex: none;
+			}
+		}
 		.gp-cq {
+			min-height: 0;
+			overflow-y: auto;
 			padding: 18px 20px 16px;
 			text-align: center;
+			overflow-wrap: anywhere;
 		}
 		.gp-ct {
 			margin: 0;
@@ -1210,6 +1223,9 @@
 			font-size: 14px;
 			line-height: 20px;
 			color: var(--t1);
+			> :not(.p) {
+				flex: none;
+			}
 			.gp-st {
 				width: 22px;
 				height: 22px;
@@ -1242,16 +1258,22 @@
 			display: block;
 			width: 100%;
 			text-align: center;
-			height: 56px;
+			min-height: 56px;
+			padding: 6px 16px;
 			font: 500 17px/22px var(--sans);
 			color: var(--t1);
+			overflow-wrap: anywhere;
 			box-shadow: inset 0 1px 0 var(--l2);
+			/* the question has its name whole */
 			&.bad {
+				overflow: hidden;
 				color: var(--bad-ink);
 				font-weight: 550;
+				line-clamp: 3;
 			}
 		}
 		.gp-cancelb {
+			flex: none;
 			font-weight: 600;
 		}
 	}

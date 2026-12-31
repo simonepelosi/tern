@@ -199,6 +199,52 @@ fn restart_is_one_replacement_even_if_the_mirror_missed_the_wake() {
 
 #[cfg(desktop)]
 #[test]
+fn restart_leaves_a_pane_as_kept_after_exit_as_it_was() {
+	use crate::daemon::{
+		client,
+		identity::Identity,
+		wire::{Reply, Request, VERSION},
+	};
+
+	let (client, sent) = client::recording(VERSION, None);
+	let mut session = Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+	session.attach(client.clone(), Welcome {
+		ids:      1,
+		layout:   None,
+		identity: Identity::local(),
+		conn:     1,
+		build:    None,
+		version:  VERSION,
+		plugins:  None,
+		window:   Some(String::new()),
+	});
+	session.set_wake(stencil_thread::Wake::Noop);
+	let id = session.focus_id().unwrap();
+	// `tern keep-open` turns it on, then off: each restart asks for what the
+	// pane had.
+	for kept in [true, false] {
+		client.hear(Reply::KeepOpen { pane: native(id), on: kept });
+		sent.lock().clear();
+		session.restart(id);
+		let asked = sent.lock().iter().find_map(|r| match r {
+			Request::RestartPane { spawn, .. } => Some(spawn.keep_open),
+			_ => None,
+		});
+		assert_eq!(asked, Some(kept));
+	}
+	// Only a restart does: the same pane started as a new one is not kept.
+	client.hear(Reply::KeepOpen { pane: native(id), on: true });
+	sent.lock().clear();
+	session.start(id);
+	let asked = sent.lock().iter().find_map(|r| match r {
+		Request::Spawn(spawn) => Some(spawn.keep_open),
+		_ => None,
+	});
+	assert_eq!(asked, Some(false));
+}
+
+#[cfg(desktop)]
+#[test]
 fn sleeping_paste_keeps_image_only_clipboard_data() {
 	use stencil_term::Link;
 	let (client, sent) = crate::daemon::client::recording(crate::daemon::wire::VERSION, None);
@@ -208,6 +254,86 @@ fn sleeping_paste_keeps_image_only_clipboard_data() {
 		[crate::daemon::wire::Request::Paste { pane: 17, text, flavors }]
 		if text.is_empty() && flavors.len() == 1 && flavors[0].0 == "image/png"
 			&& flavors[0].1.as_ref() == [7, 8, 9]));
+}
+
+/// A sleeping pane's screen, rebuilt as the pane comes into sight, stays as
+/// the pane's daemon answers. When that is over another connection, the
+/// images it asked the last one for are asked for again.
+#[cfg(desktop)]
+#[test]
+fn a_sleeping_screen_kept_over_a_reconnect_asks_for_its_images_again() {
+	use stencil_term::{Config, Screen, SurfaceEnv};
+
+	use crate::daemon::{
+		client,
+		identity::Identity,
+		wire::{Reply, Request, VERSION},
+	};
+
+	let (client, sent) = client::recording(VERSION, None);
+	let mut session = Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+	session.attach(client.clone(), Welcome {
+		ids:      1,
+		layout:   None,
+		identity: Identity::local(),
+		conn:     1,
+		build:    None,
+		version:  VERSION,
+		plugins:  None,
+		window:   Some(String::new()),
+	});
+	session.set_wake(stencil_thread::Wake::Noop);
+	let id = session.focus_id().unwrap();
+
+	let mut screen = Screen::with_config(20, 4, Config { surfaces: true, ..Config::default() });
+	screen.set_surface_env(SurfaceEnv { enabled: true, ..SurfaceEnv::default() });
+	let blob = "0".repeat(64);
+	let node = serde_json::json!({"id": "main", "k": "image", "p": {"blob": blob}});
+	let frame = serde_json::json!({"sf": "s1", "s": 0, "ops": [["add", "main", "s1", null, node]]});
+	screen.feed(format!("\x1b_tsp;o;{{\"id\":\"s1\"}}\x1b\\\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+	let answer = || {
+		client.hear(Reply::Hibernated {
+			pane:             native(id),
+			snapshot:         1,
+			title:            String::new(),
+			cwd:              String::new(),
+			cols:             20,
+			rows:             4,
+			omp_session_file: None,
+			keep_awake:       false,
+			header:           Bytes::new(),
+			tail_screen:      Bytes::from(screen.save()),
+			tail_chunks:      0,
+			loaded_chunks:    Vec::new(),
+			wake_error:       None,
+			instance:         0,
+			history_lines:    0,
+		});
+	};
+	let asked = |session: &mut Session| {
+		session.poll();
+		let sent = std::mem::take(&mut *sent.lock());
+		sent
+			.iter()
+			.filter(|r| matches!(r, Request::Blobs { ids, .. } if *ids == [blob.as_str()]))
+			.count()
+	};
+	let screen = |session: &Session| session.pane(id).unwrap().term.as_ref().unwrap().screen_id();
+	answer();
+	asked(&mut session);
+	for (dropped, again) in [(false, 0), (true, 1)] {
+		session.evict_hibernated_pane(id);
+		session.hydrate_hibernated_pane(id);
+		assert_eq!(asked(&mut session), 1);
+		let shown = screen(&session);
+		if dropped {
+			client.relink(false);
+			client.relink(true);
+		}
+		answer();
+		assert_eq!(asked(&mut session), again, "dropped: {dropped}");
+		assert_eq!(screen(&session), shown, "dropped: {dropped}");
+	}
 }
 
 /// A remote host whose connection drops says so unless its notices are
@@ -882,9 +1008,9 @@ fn a_minimized_window_keeps_its_last_place_and_a_saved_one_opens_once() {
 	));
 	assert_eq!(kept(&s), (Some((900, 600)), Some((2000, 40))));
 	let saved = Place {
-		size:   Some(DSize::new(900.0, 600.0)),
-		at:     Some(WindowAnchor::ScreenPoints((2000, 40))),
-		zoomed: false,
+		size: Some(DSize::new(900.0, 600.0)),
+		at: Some(WindowAnchor::ScreenPoints((2000, 40))),
+		..Place::default()
 	};
 	assert_eq!(s.take_open_place(), saved);
 	assert_eq!(s.take_open_place(), Place::default(), "once");
@@ -899,10 +1025,13 @@ fn a_compositor_placed_window_keeps_its_restore_size_without_a_screen_origin() {
 	assert!(s.set_window_place(size, None, Some(true)));
 	let saved = s.structure(LOCAL);
 	assert_eq!(saved.window_at, None);
-	s.attached
-		.geometry
-		.opens_at(saved.window, saved.window_anchor(), saved.window_zoomed);
-	assert_eq!(s.take_open_place(), Place { size: Some(size), at: None, zoomed: true });
+	s.attached.geometry.opens_at(
+		saved.window,
+		saved.window_anchor(),
+		saved.window_zoomed,
+		saved.window_full,
+	);
+	assert_eq!(s.take_open_place(), Place { size: Some(size), zoomed: true, ..Place::default() });
 }
 
 #[test]
@@ -944,7 +1073,8 @@ fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 		Some(WindowAnchor::ScreenPoints((0, 0))),
 		Some(false)
 	));
-	let place = Place { size: Some(DSize::new(1100.0, 700.0)), at: anchor, zoomed: true };
+	let place =
+		Place { size: Some(DSize::new(1100.0, 700.0)), at: anchor, zoomed: true, ..Place::default() };
 	assert_eq!(s.take_open_place(), place);
 	assert_eq!(s.take_open_place(), Place::default(), "once");
 	assert!(saved(&s).1.window_zoomed);
@@ -983,19 +1113,61 @@ fn a_windows_frame_survives_the_daemon_welcome_without_losing_its_pixel_space() 
 	};
 	let mut json = serde_json::to_value(previous.structure(LOCAL)).expect("structure serializes");
 	assert_eq!(restore(json.to_string()), Place {
-		size:   Some(size),
-		at:     Some(frame),
+		size: Some(size),
+		at: Some(frame),
 		zoomed: true,
+		..Place::default()
 	});
 	let legacy = json.as_object_mut().expect("structure is an object");
 	legacy.remove("window_frame_px");
 	legacy.remove("window_zoomed");
 	legacy.insert("window_at".to_owned(), serde_json::json!([1301, 12]));
 	assert_eq!(restore(json.to_string()), Place {
-		size:   Some(size),
-		at:     Some(WindowAnchor::ScreenPoints((1301, 12))),
-		zoomed: false,
+		size: Some(size),
+		at: Some(WindowAnchor::ScreenPoints((1301, 12))),
+		..Place::default()
 	});
+}
+
+#[test]
+fn a_full_screen_window_reopens_in_full_screen_where_it_leaves_it_to() {
+	let new = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+	let saved = |s: &Session| {
+		let json = serde_json::to_string(&s.structure(LOCAL)).expect("structure serializes");
+		let back: Structure = serde_json::from_str(&json).expect("structure parses");
+		(json, back)
+	};
+	let (size, at) = (DSize::new(1100.0, 700.0), WindowAnchor::ScreenPoints((2000, 80)));
+	let mut s = new();
+	assert!(s.set_window_place(size, Some(at), Some(false)));
+	// An older build's structure has no flag and opens as before.
+	assert!(!saved(&s).0.contains("window_full"));
+	assert!(s.set_window_fullscreen(true));
+	assert!(!s.set_window_fullscreen(true), "unchanged");
+	let (_, back) = saved(&s);
+
+	let mut s = new();
+	s.attached.geometry.opens_at(
+		back.window,
+		back.window_anchor(),
+		back.window_zoomed,
+		back.window_full,
+	);
+	// Until the view applies it, the new window's own state does not
+	// replace it.
+	assert!(!s.set_window_fullscreen(false));
+	assert!(saved(&s).1.window_full, "kept until the view applies it");
+	assert_eq!(s.take_open_place(), Place {
+		size:   Some(size),
+		at:     Some(at),
+		zoomed: false,
+		full:   true,
+	});
+	assert_eq!(s.take_open_place(), Place::default(), "once");
+	assert!(saved(&s).1.window_full);
+	// Out of full screen before it quits: the flag goes.
+	assert!(s.set_window_fullscreen(false));
+	assert!(!saved(&s).1.window_full);
 }
 
 /// A window keeps its chrome across launches; older saves use settings
@@ -1479,8 +1651,9 @@ fn a_restart_launch_restores_window_geometry_before_starting_programs() {
 	let dir = tempfile::tempdir().expect("tmp");
 	let mut previous = attached(dir.path());
 	let first = previous.focus_id().expect("pane to restore");
-	let size = DSize::new(2560.0, 1411.0);
-	assert!(previous.set_window_place(size, None, Some(false)));
+	let size = DSize::new(1100.0, 680.0);
+	let at = Some(WindowAnchor::ScreenPoints((100, 60)));
+	assert!(previous.set_window_place(size, at, Some(false)));
 	previous.publish();
 	previous
 		.host(LOCAL)
@@ -1511,7 +1684,7 @@ fn a_restart_launch_restores_window_geometry_before_starting_programs() {
 		.recv_timeout(Duration::from_secs(5))
 		.expect("welcome before first frame");
 	assert!(s.poll_attach());
-	assert_eq!(s.take_open_place(), Place { size: Some(size), ..Place::default() });
+	assert_eq!(s.take_open_place(), Place { size: Some(size), at, zoomed: false, full: false });
 	assert!(!s.local_settled());
 	assert!(s.panes.iter().all(|p| p.term.is_none()), "no shell before the first frame");
 	let (tx, rx) = flume::bounded(1);

@@ -2,7 +2,7 @@
 //! would reach a page goes to the app, and every question about the views
 //! has the answer of a window without one.
 
-use engine::TouchPhase;
+use engine::{TouchPhase, WheelStep};
 use stencil_input::Held;
 
 use super::{shared::Shared, window::Win};
@@ -22,6 +22,15 @@ pub mod engine {
 		Motion,
 		/// The finger lifted, or the touch was canceled.
 		Up,
+	}
+
+	/// The kind of a scroll step.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub enum WheelStep {
+		/// A precise step of a gesture.
+		Gesture,
+		/// A mouse wheel notch.
+		Notch,
 	}
 }
 
@@ -104,7 +113,7 @@ impl WebViews {
 
 	/// No page takes the scroll.
 	#[inline]
-	pub const fn scroll(&self, _win: &Win, _dx: f64, _dy: f64) -> bool {
+	pub const fn scroll(&self, _win: &Win, _dx: f64, _dy: f64, _step: WheelStep) -> bool {
 		false
 	}
 

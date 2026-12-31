@@ -1059,7 +1059,10 @@ fn sequential(
 			return Ok(None);
 		}
 		let (sx, sy) = (n * frame.hmax / comp.h, n * frame.vmax / comp.v);
-		let (nx, ny) = (sx.min(MAX_IDCT), sy.min(MAX_IDCT));
+		// The supported IDCT sizes (1, 2, 4) are the divisors of MAX_IDCT.
+		// Use the largest that tiles each span exactly: 6 px need 2 samples
+		// repeated 3 times, not 4 samples.
+		let (nx, ny) = (gcd(sx, MAX_IDCT), gcd(sy, MAX_IDCT));
 		let (bw, bh) = frame.blocks(c);
 		planes.push(Plane {
 			pixels: vec![0; bw * nx * bh * ny],
@@ -1908,6 +1911,45 @@ pub mod tests {
 					"{name} 1/{}: mean {mean:.2}, max {max}",
 					1 << shift
 				);
+			}
+		}
+	}
+
+	#[test]
+	fn three_to_one_subsampling_keeps_chroma_on_the_reduced_grid() {
+		// The first chroma block has two equal-luma stripes that average
+		// to gray. The partial block after it is green.
+		let color = |pos| match pos {
+			0..12 => [224, 92, 64],
+			12..24 => [32, 164, 192],
+			_ => [0, 255, 0],
+		};
+		for (w, h, enc) in [(41, 9, Enc::ycc(3, 1)), (9, 41, Enc::ycc(1, 3))] {
+			let pos = |i: usize, stride: usize| if w > h { i % stride } else { i / stride };
+			let rgb: Vec<_> = (0..w * h).map(|i| color(pos(i, w))).collect();
+			let jpeg = encode(w, h, &rgb, enc, &[]);
+			for shift in 1..=3 {
+				let r = software(&jpeg, shift);
+				let (rw, rh) = (w.div_ceil(1 << shift), h.div_ceil(1 << shift));
+				assert_eq!((r.shift, r.bitmap.width, r.bitmap.height), (shift, rw as u32, rh as u32));
+				for (i, px) in r.bitmap.pixels.iter().enumerate() {
+					let at = pos(i, rw) << shift;
+					let want = if shift == 3 && at < 24 {
+						[128; 3]
+					} else {
+						color(at)
+					};
+					let [red, green, blue, alpha] = px.0;
+					assert_eq!(alpha, 255);
+					for (got, expected) in [red, green, blue].into_iter().zip(want) {
+						assert!(got.abs_diff(expected) <= 20, "{enc:?} shift {shift} at {at}: {px:?}");
+					}
+				}
+				if shift == 3 {
+					// At ⅛ both scans give one sample per chroma block.
+					let prog = encode(w, h, &rgb, Enc { progressive: Some(1), ..enc }, &[]);
+					assert_eq!(software(&prog, 2), r);
+				}
 			}
 		}
 	}

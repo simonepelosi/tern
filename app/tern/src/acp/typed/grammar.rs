@@ -13,7 +13,7 @@
 use std::{iter::Peekable, path::PathBuf, slice::Iter};
 
 use serde_json::{Map, Value, json};
-use tern_acpchat::Start;
+use tern_acpchat::{Forward, Start};
 
 use self::{Does::*, Takes::*};
 use crate::acp::Chat;
@@ -75,6 +75,9 @@ enum Does {
 	Cwd,
 	/// Goes to the agent ([`Grammar::agent`]).
 	Agent,
+	/// Goes to the agent as [`Does::Agent`] does, and lets it act without
+	/// asking, outside its sandbox or with the user's credentials.
+	Grant,
 	/// Means something particular to the CLI ([`Grammar::own`]).
 	Own,
 	/// Nothing: only the CLI's own screen shows it, or the chat does it
@@ -115,7 +118,8 @@ trait Grammar: Default {
 	/// Its flags that don't need its own interface.
 	const FLAGS: &'static [Flag];
 
-	/// A [`Does::Agent`] flag with its values, put in `chat.forward`.
+	/// A [`Does::Agent`] or [`Does::Grant`] flag with its values, put in
+	/// `chat.forward`.
 	fn agent(&mut self, _chat: &mut Chat, _flag: &'static Flag, _values: Vec<String>) -> Option<()> {
 		None
 	}
@@ -153,7 +157,7 @@ fn read<G: Grammar>(args: &[String]) -> Option<Chat> {
 			Read::Off => {},
 			Read::Flag(flag, values) => match flag.does {
 				Ignore => {},
-				Agent => grammar.agent(&mut chat, flag, values)?,
+				Agent | Grant => grammar.agent(&mut chat, flag, values)?,
 				Own => grammar.own(&mut chat, flag, values)?,
 				does => honor(&mut chat, does, values)?,
 			},
@@ -246,7 +250,7 @@ fn honor(chat: &mut Chat, does: Does, values: Vec<String>) -> Option<()> {
 		Mode => chat.mode = first,
 		AddDir => chat.add_dirs.extend(values.into_iter().map(PathBuf::from)),
 		Cwd => chat.cwd = first.map(PathBuf::from),
-		Agent | Own | Ignore => return None,
+		Agent | Grant | Own | Ignore => return None,
 	}
 	Some(())
 }
@@ -676,14 +680,24 @@ fn toml_value(text: &str) -> Value {
 /// `--model`, `--effort`, `--mode`, `--plan` or `--autopilot`, `-C`,
 /// `--add-dir`, and the flags its ACP server takes itself (permissions,
 /// tools, URLs, MCP servers, agents, instructions, sandbox).
+///
+/// A reopened chat gets its server's flags again, but for an MCP config
+/// given inline, which may hold credentials. The grants typed beside one
+/// stay behind with it: they were given for the servers it set up, whose
+/// names may mean others without it, and Copilot doesn't start on a
+/// `--mcp-github-auth` for a missing one. What restricts it always goes.
 #[derive(Default)]
 struct Copilot {
 	/// `--mode`.
-	mode:      Option<String>,
+	mode:       Option<String>,
 	/// `--plan`.
-	plan:      bool,
+	plan:       bool,
 	/// `--autopilot`.
-	autopilot: bool,
+	autopilot:  bool,
+	/// Whether an `--additional-mcp-config` came as JSON, not as `@FILE`.
+	inline_mcp: bool,
+	/// The server's flags without the grants and inline MCP configs.
+	ungranted:  Vec<String>,
 }
 
 impl Grammar for Copilot {
@@ -706,15 +720,15 @@ impl Grammar for Copilot {
 		flag(&["--plain-diff"], Nothing, Ignore),
 		flag(&["--screen-reader"], Nothing, Ignore),
 		flag(&["--stream"], One, Ignore),
-		flag(&["--yolo"], Nothing, Agent),
-		flag(&["--allow-all"], Nothing, Agent),
-		flag(&["--allow-all-tools"], Nothing, Agent),
-		flag(&["--allow-all-paths"], Nothing, Agent),
-		flag(&["--allow-all-urls"], Nothing, Agent),
-		flag(&["--allow-all-mcp-server-instructions"], Nothing, Agent),
-		flag(&["--allow-tool"], Many, Agent),
+		flag(&["--yolo"], Nothing, Grant),
+		flag(&["--allow-all"], Nothing, Grant),
+		flag(&["--allow-all-tools"], Nothing, Grant),
+		flag(&["--allow-all-paths"], Nothing, Grant),
+		flag(&["--allow-all-urls"], Nothing, Grant),
+		flag(&["--allow-all-mcp-server-instructions"], Nothing, Grant),
+		flag(&["--allow-tool"], Many, Grant),
 		flag(&["--deny-tool"], Many, Agent),
-		flag(&["--allow-url"], Many, Agent),
+		flag(&["--allow-url"], Many, Grant),
 		flag(&["--deny-url"], Many, Agent),
 		flag(&["--available-tools"], Many, Agent),
 		flag(&["--excluded-tools"], Many, Agent),
@@ -727,13 +741,13 @@ impl Grammar for Copilot {
 		flag(&["--disable-builtin-mcps"], Nothing, Agent),
 		flag(&["--disable-mcp-server"], One, Agent),
 		flag(&["--enable-mcp-server"], One, Agent),
-		flag(&["--mcp-github-auth"], One, Agent),
+		flag(&["--mcp-github-auth"], One, Grant),
 		flag(&["--no-custom-instructions"], Nothing, Agent),
 		flag(&["--no-ask-user"], Nothing, Agent),
 		flag(&["--enable-memory"], Nothing, Agent),
 		flag(&["--plugin-dir"], One, Agent),
 		flag(&["--sandbox"], Nothing, Agent),
-		flag(&["--no-sandbox"], Nothing, Agent),
+		flag(&["--no-sandbox"], Nothing, Grant),
 		flag(&["--bash-env"], Maybe, Agent),
 		flag(&["--no-bash-env"], Nothing, Agent),
 		flag(&["--disallow-temp-dir"], Nothing, Agent),
@@ -751,7 +765,19 @@ impl Grammar for Copilot {
 	const STYLE: Style = Style::Gnu;
 
 	fn agent(&mut self, chat: &mut Chat, flag: &'static Flag, values: Vec<String>) -> Option<()> {
-		server_args(Self::STYLE, flag, values, &mut chat.forward.args);
+		let inline_mcp = flag.name() == "--additional-mcp-config"
+			&& values.iter().any(|value| !value.starts_with('@'));
+		let Forward { args, resume, .. } = &mut chat.forward;
+		let at = args.len();
+		server_args(Self::STYLE, flag, values, args);
+		if inline_mcp {
+			self.inline_mcp = true;
+			return Some(());
+		}
+		resume.extend_from_slice(&args[at..]);
+		if flag.does != Grant {
+			self.ungranted.extend_from_slice(&args[at..]);
+		}
 		Some(())
 	}
 
@@ -778,6 +804,9 @@ impl Grammar for Copilot {
 			// modes.
 			_ => return None,
 		};
+		if self.inline_mcp {
+			chat.forward.resume = self.ungranted;
+		}
 		if let Some(mode) = mode {
 			chat.mode = Some(mode.to_owned());
 		}
@@ -808,7 +837,10 @@ impl Grammar for Agy {
 	const STYLE: Style = Style::Go;
 
 	fn agent(&mut self, chat: &mut Chat, flag: &'static Flag, values: Vec<String>) -> Option<()> {
-		server_args(Self::STYLE, flag, values, &mut chat.forward.args);
+		let Forward { args, resume, .. } = &mut chat.forward;
+		let at = args.len();
+		server_args(Self::STYLE, flag, values, args);
+		resume.extend_from_slice(&args[at..]);
 		Some(())
 	}
 }
@@ -871,9 +903,8 @@ impl Grammar for Vibe {
 
 #[cfg(test)]
 mod tests {
-	use tern_acpchat::Forward;
-
 	use super::*;
+	use crate::acp::args::{Invocation, parse};
 
 	/// The chat for `cli` typed with `args`.
 	fn typed(cli: &str, args: &[&str]) -> Option<Chat> {
@@ -898,9 +929,11 @@ mod tests {
 		dirs.iter().map(PathBuf::from).collect()
 	}
 
-	/// A chat whose agent gets `args` on its ACP server's command line.
-	fn serving(args: &[&str]) -> Chat {
-		Chat { forward: Forward { args: words(args), ..Forward::default() }, ..Chat::default() }
+	/// A chat whose agent gets `args` on its ACP server's command line, and
+	/// `resume` of them when Tern reopens it.
+	fn serving(args: &[&str], resume: &[&str]) -> Chat {
+		let forward = Forward { args: words(args), resume: words(resume), ..Forward::default() };
+		Chat { forward, ..Chat::default() }
 	}
 
 	const ID: &str = "0193d7a2-5c1e-7f00-8a6b-3c2d1e0f9a8b";
@@ -1075,29 +1108,130 @@ mod tests {
 	}
 
 	#[test]
+	fn a_reopened_copilot_keeps_its_restrictions_but_no_credentials() {
+		const INLINE: &str = r#"{"mcpServers":{"x":{"headers":{"Authorization":"Bearer s3cret"}}}}"#;
+		// What is typed, and the flags its server gets again.
+		let cases: &[(&[&str], &[&str])] = &[
+			(&["--continue", "-i", "only once", "--plan", "--sandbox"], &["--sandbox"]),
+			(&["--allow-tool", "shell(git:*)", "write", "--deny-tool=shell(git push)", "--yolo"], &[
+				"--allow-tool",
+				"shell(git:*)",
+				"write",
+				"--deny-tool",
+				"shell(git push)",
+				"--yolo",
+			]),
+			(&["--additional-mcp-config", "@mcp.json", "--allow-all-tools"], &[
+				"--additional-mcp-config",
+				"@mcp.json",
+				"--allow-all-tools",
+			]),
+			// Grants typed beside inline servers stay behind with them, on
+			// either side of them.
+			(
+				&[
+					"--allow-all",
+					"--deny-tool",
+					"shell(rm)",
+					"x(drop)",
+					"--additional-mcp-config",
+					INLINE,
+					"--no-sandbox",
+					"--mcp-github-auth",
+					"x=https://example.com",
+					"--allow-url",
+					"example.com",
+					"--available-tools",
+					"shell",
+				],
+				&["--deny-tool", "shell(rm)", "x(drop)", "--available-tools", "shell"],
+			),
+			(&["--yolo", &["--additional-mcp-config=", INLINE].concat()], &[]),
+		];
+		for (args, kept) in cases {
+			let mut chat = typed("copilot", args).expect("a chat");
+			assert_eq!(chat.forward.resume, words(kept), "{args:?}");
+			// Reopening one, and again, asks for the same and sends nothing.
+			for id in ["s:1", "s:2"] {
+				let mut argv = chat.forward.resume.clone();
+				argv.extend(["--resume".to_owned(), format!("copilot:{id}")]);
+				let reopened = Chat { start: Start::Resume(id.into()), ..serving(kept, kept) };
+				chat = reopened.clone();
+				assert_eq!(
+					parse(argv),
+					Ok(Invocation::Direct { agent: "copilot".into(), chat: reopened }),
+					"{args:?}"
+				);
+			}
+		}
+		// Nothing a chat doesn't report comes in this way.
+		for args in [
+			&["--sandbox", "--resume", "claude:s"][..],
+			&["--sandbox", "--resume", "copilot:"],
+			&["--sandbox", "--fork", "copilot:s"],
+			&["--sandbox", "-i", "again", "--resume", "copilot:s"],
+			&["--additional-mcp-config", INLINE, "--resume", "copilot:s"],
+			&["--unknown", "--resume", "copilot:s"],
+		] {
+			assert!(parse(words(args)).is_err(), "{args:?}");
+		}
+	}
+
+	#[test]
+	fn a_reopened_antigravity_keeps_normalized_server_flags_without_the_prompt() {
+		let mut chat = typed("agy", &[
+			"-c",
+			"-i",
+			"only once",
+			"-dangerously-skip-permissions=true",
+			"-sandbox=false",
+			"-agent",
+			"code reviewer",
+			"-log-file",
+			"-weird.log",
+		])
+		.expect("a chat");
+		let flags =
+			["--dangerously-skip-permissions", "--agent=code reviewer", "--log-file=-weird.log"];
+		assert_eq!(chat.forward.args, flags);
+		for id in ["s:1", "s:2"] {
+			let mut argv = chat.forward.resume;
+			argv.extend(["--resume".to_owned(), format!("agy:{id}")]);
+			let Invocation::Direct { agent, chat: reopened } = parse(argv).expect("reopens") else {
+				panic!("not a direct resume");
+			};
+			assert_eq!(agent, "agy");
+			assert_eq!(reopened, Chat { start: Start::Resume(id.into()), ..serving(&flags, &flags) });
+			chat = reopened;
+		}
+	}
+
+	#[test]
 	fn agents_get_the_flags_only_they_apply() {
 		let cases: Vec<(&str, &[&str], Option<Chat>)> = vec![
-			(
-				"agy",
-				&["--dangerously-skip-permissions", "-sandbox=false", "-agent", "reviewer"],
-				Some(serving(&["--dangerously-skip-permissions", "--agent=reviewer"])),
-			),
-			("agy", &["-log-file", "-weird.log"], Some(serving(&["--log-file=-weird.log"]))),
+			("agy", &["-sandbox=true"], Some(serving(&["--sandbox"], &["--sandbox"]))),
 			(
 				"copilot",
 				&["--yolo", "--allow-tool", "shell(git)", "write", "--deny-tool=shell(rm)", "-n", "x"],
-				Some(serving(&[
-					"--yolo",
-					"--allow-tool",
-					"shell(git)",
-					"write",
-					"--deny-tool",
-					"shell(rm)",
-					"--name",
-					"x",
-				])),
+				Some({
+					let args = [
+						"--yolo",
+						"--allow-tool",
+						"shell(git)",
+						"write",
+						"--deny-tool",
+						"shell(rm)",
+						"--name",
+						"x",
+					];
+					serving(&args, &args)
+				}),
 			),
-			("copilot", &["--bash-env", "--mouse", "off"], Some(serving(&["--bash-env"]))),
+			(
+				"copilot",
+				&["--bash-env", "--mouse", "off"],
+				Some(serving(&["--bash-env"], &["--bash-env"])),
+			),
 		];
 		for (cli, args, want) in cases {
 			assert_eq!(typed(cli, args), want, "{cli} {args:?}");

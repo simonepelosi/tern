@@ -7,6 +7,8 @@
 use std::ops::Range;
 
 use serde::Serialize;
+#[cfg(native)]
+use tree_sitter::{Node, TreeCursor};
 
 #[cfg(native)]
 use crate::{Lang, text::SourceText};
@@ -86,7 +88,7 @@ impl SymbolKind {
 }
 
 /// One symbol in a file's hierarchical outline.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct OutlineSymbol {
 	/// Semantic kind.
 	pub kind:            SymbolKind,
@@ -106,6 +108,57 @@ pub struct OutlineSymbol {
 	pub children:        Vec<Self>,
 }
 
+impl OutlineSymbol {
+	fn clone_shallow(&self) -> Self {
+		Self {
+			kind:            self.kind,
+			name:            self.name.clone(),
+			detail:          self.detail.clone(),
+			selection_range: self.selection_range.clone(),
+			full_range:      self.full_range.clone(),
+			start_line:      self.start_line,
+			end_line:        self.end_line,
+			children:        Vec::with_capacity(self.children.len()),
+		}
+	}
+}
+
+impl Clone for OutlineSymbol {
+	fn clone(&self) -> Self {
+		let mut copy = self.clone_shallow();
+		let mut children = self.children.iter();
+		let mut parents = Vec::new();
+		loop {
+			if let Some(child) = children.next() {
+				let child_copy = child.clone_shallow();
+				if child.children.is_empty() {
+					copy.children.push(child_copy);
+				} else {
+					parents.push((copy, children));
+					copy = child_copy;
+					children = child.children.iter();
+				}
+			} else if let Some((mut parent, siblings)) = parents.pop() {
+				parent.children.push(copy);
+				copy = parent;
+				children = siblings;
+			} else {
+				return copy;
+			}
+		}
+	}
+}
+
+impl Drop for OutlineSymbol {
+	fn drop(&mut self) {
+		// Reuse the child buffer as a worklist; each popped symbol drops as a
+		// leaf.
+		while let Some(mut child) = self.children.pop() {
+			self.children.append(&mut child.children);
+		}
+	}
+}
+
 /// Extracts the hierarchical [`OutlineSymbol`] tree for `tree` over `text`.
 #[cfg(native)]
 pub fn outline(tree: &tree_sitter::Tree, text: &impl SourceText, lang: Lang) -> Vec<OutlineSymbol> {
@@ -113,176 +166,228 @@ pub fn outline(tree: &tree_sitter::Tree, text: &impl SourceText, lang: Lang) -> 
 	if lang == Lang::Markdown {
 		return markdown_outline(root, text);
 	}
-	let mut items = Vec::new();
-	let mut cursor = root.walk();
-	for child in root.named_children(&mut cursor) {
-		collect_symbols(child, text, false, &mut items);
-	}
-	items
+	Collector::collect(root, text)
 }
 
 /// Flattens a hierarchical outline into depth-first order with `(depth,
 /// &symbol)`.
 pub fn flatten(symbols: &[OutlineSymbol]) -> Vec<(usize, &OutlineSymbol)> {
-	fn walk<'a>(
-		items: &'a [OutlineSymbol],
-		depth: usize,
-		out: &mut Vec<(usize, &'a OutlineSymbol)>,
-	) {
-		for item in items {
-			out.push((depth, item));
-			walk(&item.children, depth + 1, out);
+	let mut out = Vec::new();
+	let mut stack = Vec::new();
+	let mut siblings = symbols.iter();
+	loop {
+		if let Some(symbol) = siblings.next() {
+			out.push((stack.len(), symbol));
+			if !symbol.children.is_empty() {
+				stack.push(siblings);
+				siblings = symbol.children.iter();
+			}
+		} else if let Some(parent_siblings) = stack.pop() {
+			siblings = parent_siblings;
+		} else {
+			return out;
 		}
 	}
-	let mut out = Vec::new();
-	walk(symbols, 0, &mut out);
-	out
 }
 
 #[cfg(native)]
-fn collect_symbols(
-	node: tree_sitter::Node<'_>,
-	text: &impl SourceText,
+enum ChildFilter {
+	All,
+	SkipExportClauses,
+}
+
+#[cfg(native)]
+enum Work<'tree> {
+	Visit(Node<'tree>),
+	Siblings(TreeCursor<'tree>, ChildFilter),
+	Widen { wrapper: Node<'tree>, start: usize },
+	Close { symbol: OutlineSymbol, siblings: Vec<OutlineSymbol>, in_container: bool },
+}
+
+#[cfg(native)]
+struct Collector<'tree> {
+	pending:      Vec<Work<'tree>>,
+	siblings:     Vec<OutlineSymbol>,
 	in_container: bool,
-	out: &mut Vec<OutlineSymbol>,
-) {
-	let kind = node.kind();
-	if kind.contains("comment") || is_import_kind(kind) {
-		return;
+}
+
+#[cfg(native)]
+impl<'tree> Collector<'tree> {
+	fn collect(root: Node<'tree>, text: &impl SourceText) -> Vec<OutlineSymbol> {
+		let mut collector =
+			Self { pending: Vec::new(), siblings: Vec::new(), in_container: false };
+		collector.visit_children(root, ChildFilter::All);
+		while let Some(work) = collector.pending.pop() {
+			let node = match work {
+				Work::Visit(node) => node,
+				Work::Siblings(mut cursor, filter) => {
+					let node = cursor.node();
+					let visit = node.is_named()
+						&& !(matches!(filter, ChildFilter::SkipExportClauses)
+							&& node.kind().contains("clause"));
+					if cursor.goto_next_sibling() {
+						collector.pending.push(Work::Siblings(cursor, filter));
+					}
+					if !visit {
+						continue;
+					}
+					node
+				},
+				Work::Widen { wrapper, start } => {
+					let range = wrapper.byte_range();
+					let row = wrapper.start_position().row;
+					for symbol in &mut collector.siblings[start..] {
+						symbol.full_range = range.clone();
+						symbol.start_line = row;
+					}
+					continue;
+				},
+				Work::Close { mut symbol, siblings, in_container } => {
+					symbol.children = std::mem::replace(&mut collector.siblings, siblings);
+					collector.siblings.push(symbol);
+					collector.in_container = in_container;
+					continue;
+				},
+			};
+			collector.visit(node, text);
+		}
+		collector.siblings
 	}
 
-	// Unwrap export / decorator / template / attribute wrappers.
-	if kind.starts_with("export") {
-		if let Some(decl) = node.child_by_field_name("declaration") {
-			let start = out.len();
-			collect_symbols(decl, text, in_container, out);
-			for sym in &mut out[start..] {
-				sym.full_range = node.start_byte()..node.end_byte();
-				sym.start_line = node.start_position().row;
+	fn visit_children(&mut self, node: Node<'tree>, filter: ChildFilter) {
+		let mut cursor = node.walk();
+		if cursor.goto_first_child() {
+			self.pending.push(Work::Siblings(cursor, filter));
+		}
+	}
+
+	fn visit(&mut self, node: Node<'tree>, text: &impl SourceText) {
+		let kind = node.kind();
+		if kind.contains("comment") || is_import_kind(kind) {
+			return;
+		}
+
+		// Unwrap export / decorator / template / attribute wrappers.
+		let export = kind.starts_with("export");
+		let declaration = if export {
+			node.child_by_field_name("declaration")
+		} else if matches!(
+			kind,
+			"decorated_definition" | "template_declaration" | "attributed_declaration"
+		) {
+			node
+				.child_by_field_name("definition")
+				.or_else(|| last_named_child(node))
+		} else {
+			None
+		};
+		if let Some(declaration) = declaration {
+			self
+				.pending
+				.push(Work::Widen { wrapper: node, start: self.siblings.len() });
+			self.pending.push(Work::Visit(declaration));
+			return;
+		}
+		if export {
+			self.visit_children(node, ChildFilter::SkipExportClauses);
+			return;
+		}
+
+		if kind == "expression_statement"
+			&& let Some(inner) = node.named_child(0)
+		{
+			if inner.kind() == "assignment" && !self.in_container {
+				self.pending.push(Work::Visit(inner));
 			}
 			return;
 		}
-		let mut cursor = node.walk();
-		for child in node.named_children(&mut cursor) {
-			if !child.kind().contains("clause") {
-				collect_symbols(child, text, in_container, out);
+
+		let sym_kind = if self.in_container {
+			member_symbol_kind(kind).or_else(|| top_symbol_kind(kind, node, text))
+		} else {
+			top_symbol_kind(kind, node, text)
+		};
+		let Some(mut sym_kind) = sym_kind else {
+			if matches!(kind, "linkage_specification" | "preproc_ifdef" | "preproc_if" | "declaration")
+			{
+				self.visit_children(node, ChildFilter::All);
 			}
-		}
-		return;
-	}
+			return;
+		};
 
-	if matches!(kind, "decorated_definition" | "template_declaration" | "attributed_declaration")
-		&& let Some(def) = node
-			.child_by_field_name("definition")
-			.or_else(|| last_named_child(node))
-	{
-		let start = out.len();
-		collect_symbols(def, text, in_container, out);
-		for sym in &mut out[start..] {
-			sym.full_range = node.start_byte()..node.end_byte();
-			sym.start_line = node.start_position().row;
+		let (name, selection_range) = if kind == "impl_item" {
+			impl_name_and_range(node, text)
+		} else {
+			entry_name_and_range(node, text).unwrap_or_else(|| {
+				let first = first_line(node, text);
+				let end = (node.start_byte() + first.len()).min(node.end_byte());
+				(first, node.start_byte()..end)
+			})
+		};
+		if name.is_empty() {
+			return;
 		}
-		return;
-	}
 
-	if kind == "expression_statement"
-		&& let Some(inner) = node.named_child(0)
-	{
-		if inner.kind() == "assignment" && !in_container {
-			collect_symbols(inner, text, in_container, out);
+		if matches!(sym_kind, SymbolKind::Function | SymbolKind::Method) && self.in_container {
+			sym_kind = if matches!(name.as_str(), "constructor" | "__init__" | "new" | "init") {
+				SymbolKind::Constructor
+			} else {
+				SymbolKind::Method
+			};
 		}
-		return;
-	}
 
-	// Rust / JS / Go / Python / C / Java declarations.
-	let sym_kind = if in_container {
-		member_symbol_kind(kind).or_else(|| top_symbol_kind(kind, node, text))
-	} else {
-		top_symbol_kind(kind, node, text)
-	};
-	let Some(mut sym_kind) = sym_kind else {
-		// Recurse into anonymous wrapper containers (e.g. Go `type_declaration`
-		// holding `type_spec`, C `linkage_specification`).
-		if matches!(kind, "linkage_specification" | "preproc_ifdef" | "preproc_if" | "declaration") {
+		// Go `type Foo struct { ... }` / `type Bar interface { ... }`
+		// refinements.
+		if kind == "type_declaration" || kind == "type_spec" {
 			let mut cursor = node.walk();
 			for child in node.named_children(&mut cursor) {
-				collect_symbols(child, text, in_container, out);
+				match child.kind() {
+					"struct_type" => sym_kind = SymbolKind::Struct,
+					"interface_type" => sym_kind = SymbolKind::Interface,
+					"type_spec" => {
+						self.pending.push(Work::Visit(child));
+						return;
+					},
+					_ => {},
+				}
 			}
 		}
-		return;
-	};
 
-	let (name, selection_range) = if kind == "impl_item" {
-		impl_name_and_range(node, text)
-	} else {
-		entry_name_and_range(node, text).unwrap_or_else(|| {
-			let first = first_line(node, text);
-			let end = (node.start_byte() + first.len()).min(node.end_byte());
-			(first, node.start_byte()..end)
-		})
-	};
-	if name.is_empty() {
-		return;
-	}
-
-	if matches!(sym_kind, SymbolKind::Function | SymbolKind::Method) && in_container {
-		sym_kind = if matches!(name.as_str(), "constructor" | "__init__" | "new" | "init") {
-			SymbolKind::Constructor
-		} else {
-			SymbolKind::Method
+		let start_line = node.start_position().row;
+		let end = node.end_position();
+		let end_line = end.row - usize::from(end.column == 0 && end.row > start_line);
+		let symbol = OutlineSymbol {
+			kind: sym_kind,
+			name,
+			detail: signature_detail(node, text),
+			selection_range,
+			full_range: node.byte_range(),
+			start_line,
+			end_line,
+			children: Vec::new(),
 		};
-	}
-
-	// Go `type Foo struct { ... }` / `type Bar interface { ... }` refinements.
-	if kind == "type_declaration" || kind == "type_spec" {
-		let mut cursor = node.walk();
-		for child in node.named_children(&mut cursor) {
-			match child.kind() {
-				"struct_type" => sym_kind = SymbolKind::Struct,
-				"interface_type" => sym_kind = SymbolKind::Interface,
-				"type_spec" => {
-					collect_symbols(child, text, in_container, out);
-					return;
-				},
-				_ => {},
-			}
+		if let Some(body) = find_body(node)
+			&& body.named_child_count() != 0
+		{
+			self.pending.push(Work::Close {
+				symbol,
+				siblings: std::mem::take(&mut self.siblings),
+				in_container: self.in_container,
+			});
+			self.in_container = matches!(
+				sym_kind,
+				SymbolKind::Class
+					| SymbolKind::Struct
+					| SymbolKind::Enum
+					| SymbolKind::Interface
+					| SymbolKind::Trait
+					| SymbolKind::Impl
+			);
+			self.visit_children(body, ChildFilter::All);
+		} else {
+			self.siblings.push(symbol);
 		}
 	}
-
-	let detail = signature_detail(node, text);
-	let mut children = Vec::new();
-	if let Some(body) = find_body(node) {
-		let child_in_container = matches!(
-			sym_kind,
-			SymbolKind::Class
-				| SymbolKind::Struct
-				| SymbolKind::Enum
-				| SymbolKind::Interface
-				| SymbolKind::Trait
-				| SymbolKind::Impl
-		);
-		let mut cursor = body.walk();
-		for child in body.named_children(&mut cursor) {
-			collect_symbols(child, text, child_in_container, &mut children);
-		}
-	}
-
-	let start_line = node.start_position().row;
-	let mut end_line = node.end_position().row;
-	if node.end_position().column == 0 && end_line > start_line {
-		end_line -= 1;
-	}
-
-	out.push(OutlineSymbol {
-		kind: sym_kind,
-		name,
-		detail,
-		selection_range,
-		full_range: node.start_byte()..node.end_byte(),
-		start_line,
-		end_line,
-		children,
-	});
 }
 
 #[cfg(native)]

@@ -44,7 +44,7 @@ use self::{
 /// Maximum nested macro replay depth to guard against recursive macros.
 const MAX_MACRO_DEPTH: usize = 16;
 
-/// Maximum events replayed per macro invocation.
+/// Maximum events in one replay, including nested macros and dot-repeats.
 const MAX_MACRO_STEPS: usize = 10_000;
 
 /// Read-only context supplied by the host view on each key event.
@@ -262,6 +262,8 @@ pub struct VimState {
 	/// Current replay recursion depth (disables dot/macro recording while
 	/// replaying).
 	replaying:        usize,
+	/// Events consumed across all frames of the current replay.
+	replay_steps:     usize,
 	/// Whether the view is currently showing relative line numbers.
 	relative_numbers: bool,
 }
@@ -300,6 +302,7 @@ impl VimState {
 			macros:           HashMap::default(),
 			last_macro:       None,
 			replaying:        0,
+			replay_steps:     0,
 			relative_numbers: false,
 		}
 	}
@@ -2480,6 +2483,9 @@ impl VimState {
 		if self.replaying >= MAX_MACRO_DEPTH || events.is_empty() {
 			return VimOutcome { handled: true, ..VimOutcome::default() };
 		}
+		if self.replaying == 0 {
+			self.replay_steps = 0;
+		}
 		self.replaying += 1;
 		let mut work_rope = rope.clone();
 		let mut work_sels = sels.clone();
@@ -2487,14 +2493,19 @@ impl VimState {
 		let mut last_clipboard = None;
 		let mut last_scroll = None;
 		let mut last_ex = None;
-		let mut steps = 0usize;
 
 		'outer: for _ in 0..count.max(1) {
 			for ev in events {
-				steps += 1;
-				if steps > MAX_MACRO_STEPS {
+				if self.replay_steps >= MAX_MACRO_STEPS {
+					// Cancel pending keys and leave Visual or Insert with the same
+					// caret as an explicit Escape on the edited buffer.
+					let cancel = self.handle_key(KeyStroke::esc(), &work_rope, &work_sels, ctx);
+					if let Some(sels) = cancel.sels {
+						work_sels = sels;
+					}
 					break 'outer;
 				}
+				self.replay_steps += 1;
 				match ev {
 					RecordedEvent::Key(stroke) => {
 						let out = self.handle_key(*stroke, &work_rope, &work_sels, ctx);

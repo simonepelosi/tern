@@ -166,6 +166,12 @@ Each layer is usable without the ones above it.
   root itself (Tern ignores a region root's own kind and props, so make it a
   container such as `<col>`); a list given for a region is wrapped in a `col`.
 
+Keep a node from TSX, `ui`, `html` or `node()` and pass it again to skip its
+unchanged subtree; for a change, build a new node. A node keeps only its last
+placement, so moving it or using it at two ids rebuilds it with the right
+ids. A node made with `new Node`, and any node that contains one, is read
+again on every render.
+
 A child's id is `<parent id>.<key>`, its `key` prop or else its index; two
 siblings with one id reject the whole view with a `ViewError` before
 anything is sent.

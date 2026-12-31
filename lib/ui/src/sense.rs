@@ -36,7 +36,9 @@
 //! backdrop it reads to a few bytes, read back off the frame's thread. They
 //! arrive a frame or two after the frame that sensed, wake the document
 //! ([`crate::Document::set_work_wake`]) and apply at its next update, before
-//! style. During interaction changed backdrops are sampled together at 25 Hz.
+//! style. Changed backdrops are sampled together at 25 Hz (40 ms) during
+//! active interaction, 4 Hz (250 ms) during steady-state streaming/ambient
+//! updates, and 2 Hz (500 ms) while saving power (`Pace::Saving`).
 //! The first idle frame catches up to the final backdrop; a stable one
 //! needs no more samples. Headless captures sample eagerly and await the
 //! readback like other background work (a [`Phase::Render`] and
@@ -148,7 +150,7 @@ struct Hub {
 	/// Missing samples, coalesced by node across changing and held frames.
 	retry:       Arc<Mutex<HashSet<u64>>>,
 	revisions:   RefCell<HashMap<u64, u64>>,
-	next_sample: Cell<f64>,
+	last_sample: Cell<Option<f64>>,
 	/// Per request id ([`id_of`]): the reading and its color as CSS.
 	readings:    RefCell<HashMap<u64, (Reading, String)>>,
 	/// Per request id, the statistics last delivered: an unchanged backdrop
@@ -199,7 +201,7 @@ impl Hub {
 			receiver,
 			retry,
 			revisions: RefCell::default(),
-			next_sample: Cell::new(0.0),
+			last_sample: Cell::new(None),
 			readings: RefCell::default(),
 			last,
 		});
@@ -210,18 +212,26 @@ impl Hub {
 		hub
 	}
 
-	/// During input, sample changed backdrops together at 25 Hz. The first
-	/// suppressed request wakes the driver: even if scrolling stops at that
-	/// exact frame we revisit its *final* pixels, not the last sampled ones.
+	/// Sample changed backdrops at a paced interval computed from the current
+	/// policy against [`Self::last_sample`]: 25 Hz (40 ms) during active
+	/// input/scroll, 4 Hz (250 ms) during steady-state streaming or ambient
+	/// animations, and 2 Hz (500 ms) while saving power (`Pace::Saving`).
+	/// Computing `next` from `last_sample + gap` ensures switching into
+	/// `interacting: true` immediately honours the 40 ms cap instead of waiting
+	/// out an older 250/500 ms deadline. The first suppressed request wakes the
+	/// driver so when moving frames settle we sample the *final* pixels once.
 	fn pace(&self, doc: &mut Document, scrolling: bool) {
 		let now = doc.now;
-		let interacting = doc.frame_policy().interacting;
-		let next = self.next_sample.get();
+		let policy = doc.frame_policy();
+		let gap = if policy.interacting {
+			40.0
+		} else if policy.pace == crate::anim::Pace::Saving {
+			500.0
+		} else {
+			250.0
+		};
+		let next = self.last_sample.get().map_or(now, |last| last + gap);
 		let mut retry = self.retry.lock();
-		// Pace backdrop sensing both during interaction (25 Hz) and during
-		// steady-state streaming/animations (15 Hz) so non-interactive output
-		// cannot flood `gfx-sense` with 70+ Hz readbacks. Once moving frames
-		// settle, sample immediately on the final frame.
 		let defer = now < next && (retry.is_empty() || scrolling || doc.needs_paint());
 		self.sink.defer(defer);
 		if defer {
@@ -230,9 +240,7 @@ impl Hub {
 			}
 			return;
 		}
-		self
-			.next_sample
-			.set(if interacting { now + 40.0 } else { now + 66.0 });
+		self.last_sample.set(Some(now));
 		if retry.is_empty() {
 			return;
 		}
@@ -488,5 +496,77 @@ mod tests {
 			r = r.next(&stats(0.9, spread));
 			assert_eq!(r.busy, busy, "at {spread}");
 		}
+	}
+
+	/// Steady-state streaming samples backdrops at 4 Hz (250 ms), active
+	/// interaction at 25 Hz (40 ms), and saving power at 2 Hz (500 ms),
+	/// catching up immediately when frames settle and switching immediately
+	/// to the 40 ms interactive gap without waiting out an older 500 ms window.
+	#[test]
+	fn pacing_throttles_readbacks_by_policy_and_recovers_on_settle() {
+		let mut doc = Document::new();
+		let hub = Rc::clone(doc.senses.hub.get_or_init(|| Hub::new(Wake::Noop)));
+		let id = id_of(doc.body());
+
+		// Ambient steady-state: first sample records last_sample = 1000 ms.
+		doc.now = 1000.0;
+		doc.set_frame_policy(crate::anim::FramePolicy {
+			pace: crate::anim::Pace::Ambient,
+			interacting: false,
+			..Default::default()
+		});
+		hub.pace(&mut doc, false);
+		assert_eq!(hub.last_sample.get(), Some(1000.0));
+
+		// Before +250 ms while still scrolling, retry stays deferred.
+		hub.retry.lock().insert(id);
+		doc.now = 1100.0;
+		hub.pace(&mut doc, true);
+		assert!(hub.retry.lock().contains(&id), "scrolling defers retry before 250 ms");
+
+		// Once settled (no scroll, no paint pending), retry flushes immediately.
+		doc.now = 1200.0;
+		doc.flush();
+		doc.paint.dirty = false;
+		hub.pace(&mut doc, false);
+		assert!(hub.retry.lock().is_empty(), "settled frame drains deferred retries");
+		assert_eq!(hub.last_sample.get(), Some(1200.0));
+
+		// Saving pace defers at +400 ms (within 500 ms) while scrolling...
+		doc.set_frame_policy(crate::anim::FramePolicy {
+			pace: crate::anim::Pace::Saving,
+			interacting: false,
+			..Default::default()
+		});
+		hub.retry.lock().insert(id);
+		doc.now = 1600.0;
+		hub.pace(&mut doc, true);
+		assert!(hub.retry.lock().contains(&id), "saving pace defers within 500 ms");
+
+		// ...but switching to interacting immediately honours the 40 ms cap
+		// (1600 - 1200 >= 40) instead of waiting until 1700 ms!
+		doc.set_frame_policy(crate::anim::FramePolicy {
+			pace: crate::anim::Pace::Saving,
+			interacting: true,
+			..Default::default()
+		});
+		doc.now = 1600.0;
+		hub.pace(&mut doc, true);
+		assert!(
+			hub.retry.lock().is_empty(),
+			"switching to interacting must not wait out an older 500 ms saving deadline"
+		);
+		assert_eq!(hub.last_sample.get(), Some(1600.0));
+
+		// And while interacting, within 40 ms it still defers and at +40 ms it
+		// drains.
+		hub.retry.lock().insert(id);
+		doc.now = 1630.0;
+		hub.pace(&mut doc, true);
+		assert!(hub.retry.lock().contains(&id), "interacting defers within 40 ms");
+		doc.now = 1640.0;
+		hub.pace(&mut doc, true);
+		assert!(hub.retry.lock().is_empty(), "interacting drains at +40 ms");
+		assert_eq!(hub.last_sample.get(), Some(1640.0));
 	}
 }

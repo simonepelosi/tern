@@ -115,6 +115,11 @@ pub use subagents::{ChildPart, Log, Observed};
 mod tests;
 mod tools;
 
+/// How many cards draw around a call at most. Agents nest calls as deep as
+/// they like; calls past this list side by side in the innermost card, so
+/// drawing them stays within the stack and the surface's depth limit.
+pub const MAX_NESTING: usize = 16;
+
 /// Where a tool call lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Loc {

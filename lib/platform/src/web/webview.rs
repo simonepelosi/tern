@@ -5,8 +5,9 @@
 //! The page sees what any embedding page sees: a frame's `load`, `focus` and
 //! `blur`, and — for a same-origin frame only — its address, title and
 //! history. So a cross-origin page reports [`WebViewEvent::Progress`] (a
-//! navigation starts at 0.1 and loads at 1), [`WebViewEvent::Focus`], and the
-//! address the app asked for; back, forward and stop reach only same-origin
+//! navigation starts at 0.1 and loads at 1), [`WebViewEvent::Focus`] or
+//! [`WebViewEvent::PointerFocus`], and the address the app asked for;
+//! back, forward and stop reach only same-origin
 //! frames, reload sets the address again. Only a same-origin frame reports
 //! scrolling ([`WebViewEvent::Scrolled`], a `scroll` listener on its
 //! document); a cross-origin page runs no script of the app's to tell it.
@@ -380,7 +381,7 @@ pub fn focus(shared: &Shared, id: WebViewId, on: bool) {
 	if on {
 		super::shared::focus(&element);
 	} else if shared.is_active(&element) {
-		super::shared::focus(&shared.canvas);
+		shared.focus_input();
 	}
 }
 
@@ -521,10 +522,27 @@ fn scrolled(shared: &Shared, event: &web_sys::Event) {
 	}
 }
 
-/// A frame took keyboard focus.
-fn focused(shared: &Shared, event: &web_sys::Event) {
-	if let Some((id, ..)) = frame_of(shared, event) {
-		report(shared, id, WebViewEvent::Focus(true));
+/// Focusing a frame's contents can blur the outer window without firing
+/// `focus` on the iframe. A press marks the iframe `:active` even across
+/// origins; `focus()` and autofocus alone do not.
+pub(super) fn focused(shared: &Shared, _: &web_sys::Event) {
+	let Some(active) = shared.document.active_element() else {
+		return;
+	};
+	let id = shared
+		.webviews
+		.0
+		.borrow()
+		.iter()
+		.find(|f| f.element.is_same_node(Some(active.as_ref())))
+		.map(|f| f.id);
+	if let Some(id) = id {
+		let event = if active.matches(":active").unwrap_or(false) {
+			WebViewEvent::PointerFocus
+		} else {
+			WebViewEvent::Focus(true)
+		};
+		report(shared, id, event);
 	}
 }
 

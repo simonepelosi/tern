@@ -61,6 +61,10 @@ Settings › Terminal › Scrolling › Scrollback sets how many lines each
 terminal keeps. The same section sets smooth scrolling, the scrollbar and
 scroll speed. **Restart shell** starts the block's shell again.
 
+**Open scrollback in editor** saves the scrollback to a temporary text file
+and opens it with the configured [external editor](files.md#external-editor)
+or, if none is set, the system's default app for text files.
+
 ## Links
 
 Links in terminal output open with a click, or with ⌘-click (Ctrl-click)

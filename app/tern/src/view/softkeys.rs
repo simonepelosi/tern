@@ -9,10 +9,12 @@
 //! keyboard goes down after the tap landed (going down at once, it would
 //! give its room back to the window and move what the finger is on before
 //! it lifts), and a press that turns into a scroll takes back the focus it
-//! gave. Between presses Tern focuses no pane's input by itself
-//! ([`may_focus`]: a pane shown, an overlay closed, the drawer gone). The
-//! platform raises the keyboard when a touch ends with a field focused, so
-//! where focus rests after a press is the whole rule.
+//! gave. A chat's transcript scrolls under the keyboard: only a tap on it
+//! puts the keyboard away ([`Leaving::Tapped`]). So does a plugin block's
+//! page under the field typed into. Between presses Tern focuses no pane's
+//! input by itself ([`may_focus`]: a pane shown, an overlay closed, the
+//! drawer gone). The platform raises the keyboard when a touch ends with a
+//! field focused, so where focus rests after a press is the whole rule.
 //!
 //! The key row (`esc tab ctrl alt ↑ ↓ | ~`, the arrows in a full-screen
 //! program and in a chat) rides the keyboard only while a pane's input has
@@ -27,12 +29,19 @@
 //! the home indicator and spreads it to the window's edges over the keyboard
 //! (`phone.css`).
 //!
+//! A plugin block reads keys without typing: a tap on it focuses nothing, yet
+//! a hardware keyboard's keys are the focused block's ([`unfocused_block`]),
+//! and reach its program with the software keyboard down ([`hardware_key`]).
+//!
 //! A mouse or trackpad pointer (an iPad's) and every desktop keep the
 //! desktop's rules: a press focuses what it lands on, panes take focus back.
 
 use serde_json::{Value, json};
 use stencil_math::Vec2;
-use stencil_ui::{Document, Event, EventKind, NodeId, PointerButton, PointerType, PressFocus};
+use stencil_ui::{
+	Document, Event, EventKind, KeyPress, NodeId, PointerButton, PointerType, PressFocus,
+	top_layer::InputTrap,
+};
 
 use super::{
 	Tern,
@@ -68,9 +77,23 @@ struct Press {
 	/// where it touched down. None for one on a scrollbar, whose drag is no
 	/// scroll that ends it ([`moved`]).
 	was:     Option<(bool, Vec2)>,
-	/// The touch press under way doesn't type, though typing was engaged:
-	/// the field lets go when it ends ([`released`], [`scrolled`]).
-	leaving: bool,
+	/// Whether the touch press under way puts the keyboard away.
+	leaving: Leaving,
+}
+
+/// When a touch press that doesn't type, though typing was engaged, lets go
+/// of the field.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Leaving {
+	/// Never: the press types, or typing wasn't engaged.
+	#[default]
+	Never,
+	/// As it lifts from a tap ([`released`]). One that scrolls keeps the
+	/// field, so a chat is read back while a reply is written, and a plugin
+	/// block's page while its field is typed into.
+	Tapped,
+	/// As it ends, a tap ([`released`]) or a drag ([`scrolled`]).
+	Ended,
 }
 
 fn press_state(doc: &Document) -> Press {
@@ -224,6 +247,40 @@ pub fn resume(app: &mut Tern, engaged: bool) {
 	follow_focus(app);
 }
 
+/// The plugin block a hardware keyboard's keys go to while nothing holds
+/// keyboard focus.
+///
+/// That is a touch client's focused pane, which takes no focus by itself
+/// ([`may_focus`]), unless something over the panes has the keys. The keymap
+/// scopes commands to it ([`crate::plugins::focused_block`]).
+pub fn unfocused_block(app: &Tern) -> Option<u64> {
+	if !touch_client(app) || app.ui.focused().is_some() {
+		return None;
+	}
+	let block = app.session.focused().filter(|p| p.plugin.is_some())?.id;
+	let covered = super::phone::greets(app)
+		|| super::phone::drawer_open(app)
+		|| super::phone_hosts::is_open(app)
+		|| super::files::phone::covers(app, block)
+		|| super::prefs::is_open(app)
+		|| app.ui.layer_owns_keys()
+		|| app.ui.input_trap() >= InputTrap::OverStage
+		|| super::stage::overlay_holds_keys(app)
+		|| super::surface::web_focused(app);
+	(!covered).then_some(block)
+}
+
+/// Sends `press`, a hardware key the window left, to the program of the
+/// [`unfocused_block`], if there is one.
+pub(super) fn hardware_key(app: &mut Tern, press: &KeyPress) {
+	let Some(handle) = unfocused_block(app).and_then(|id| app.stage.grid_handle(id)) else {
+		return;
+	};
+	app.stage.lend_terms(&mut app.session);
+	stencil_termview::press_unfocused(&mut app.ui, handle.root(), press);
+	app.stage.reclaim_terms(&mut app.session);
+}
+
 /// Pane `pane`'s program ended the user's typing: its surface's focus went
 /// to no field (a `focus` op naming `null`, or a node that isn't an
 /// `editor`, `input` or `otp`). While the user types into that pane on a touch
@@ -247,7 +304,7 @@ pub fn end_typing(app: &mut Tern, pane: u64) {
 	}
 	let mut st = press_state(&app.ui);
 	st.engaged = false;
-	st.leaving = false;
+	st.leaving = Leaving::Never;
 	set_press(&mut app.ui, st);
 	blur_field_doc(&mut app.ui);
 	follow_focus(app);
@@ -315,14 +372,34 @@ pub fn chat(ui: &Document, tv: NodeId) -> bool {
 		.any(|&region| !ui.children(region).is_empty())
 }
 
+/// The grid of the chat whose transcript `target` is in: its messages, not
+/// its dock, overlays or scrollbar.
+fn transcript(doc: &Document, target: NodeId) -> Option<NodeId> {
+	let tv = doc.closest(target, ".tv")?;
+	(doc.closest(target, SURFACE).is_none()
+		&& doc.closest(target, SCROLLBAR).is_none()
+		&& chat(doc, tv))
+	.then_some(tv)
+}
+
+/// Whether `target` is in a plugin block whose field the user types into.
+fn plugin_typed_in(doc: &Document, target: NodeId) -> bool {
+	let grid = |node| doc.closest(node, ".tv");
+	grid(target).is_some_and(|tv| {
+		doc.state::<PluginGrid>(tv).is_some() && doc.focused().and_then(grid) == Some(tv)
+	})
+}
+
 /// A press on a touch client (capture): a finger or a pen engages typing
 /// on what takes it, else disengages: at once when typing wasn't engaged,
 /// else as the press ends ([`released`], [`scrolled`]), the field keeping
 /// focus until then; a mouse or trackpad press (an iPad's pointer) goes back
-/// to the desktop's rules. A scrollbar engages nothing: a chat's lets go as
-/// the finger lifts, however far it dragged (the keyboard going down resizes
-/// the track, which would move the drag's place in the chat), a terminal's or
-/// an editor's leaves typing as it is, as scrolling their text does.
+/// to the desktop's rules. A chat's transcript lets go for a tap alone, and
+/// a finger that catches its flick doesn't tap. A scrollbar engages nothing:
+/// a chat's lets go as the finger lifts, however far it dragged (the keyboard
+/// going down resizes the track, which would move the drag's place in the
+/// chat), a terminal's or an editor's leaves typing as it is, as scrolling
+/// their text does.
 fn press(doc: &mut Document, ev: &mut Event) {
 	let mut st = press_state(doc);
 	if !doc.has_class(doc.root(), "tn-touch") || ev.button != PointerButton::Primary {
@@ -357,7 +434,16 @@ fn press(doc: &mut Document, ev: &mut Event) {
 	st.was = scrollbar
 		.is_none()
 		.then(|| (st.engaged, Vec2::new(ev.x, ev.y)));
-	st.leaving = !typing && (st.engaged || leaving_field);
+	st.leaving = if typing || !(st.engaged || leaving_field) {
+		Leaving::Never
+	} else {
+		match transcript(doc, ev.target) {
+			Some(tv) if stencil_termview::coasting(doc, tv) => Leaving::Never,
+			Some(_) => Leaving::Tapped,
+			None if st.engaged && plugin_typed_in(doc, ev.target) => Leaving::Tapped,
+			None => Leaving::Ended,
+		}
+	};
 	st.engaged |= typing;
 	set_press(doc, st);
 	if leaving_field {
@@ -391,7 +477,7 @@ fn pressed(doc: &mut Document, ev: &mut Event) {
 	if st.was.is_none() {
 		return;
 	}
-	if !st.engaged && !st.leaving {
+	if !st.engaged && st.leaving == Leaving::Never {
 		blur_field_doc(doc);
 	} else if doc.input().press_focus() == PressFocus::Normal
 		&& doc
@@ -423,12 +509,13 @@ pub fn held(app: &mut Tern) {
 }
 
 /// The press became a scroll or a pinch: a field it focused lets go, and so
-/// does one a press that doesn't type leaves.
+/// does one a press that doesn't type leaves, unless it scrolls a chat or the
+/// page of the plugin block typed into ([`Leaving::Tapped`]).
 fn scrolled(doc: &mut Document) {
 	let mut st = press_state(doc);
 	let leaving = std::mem::take(&mut st.leaving);
 	let gave = st.was.take().is_some_and(|(was, _)| !was);
-	if leaving || gave {
+	if leaving == Leaving::Ended || gave {
 		st.engaged = false;
 		set_press(doc, st);
 		blur_field_doc(doc);
@@ -451,8 +538,7 @@ fn released(doc: &mut Document, ev: &mut Event) {
 	let mut st = press_state(doc);
 	let engaged = st.engaged && matches!(st.was, Some((false, _)));
 	st.was = None;
-	let leaving = std::mem::take(&mut st.leaving);
-	if leaving {
+	if std::mem::take(&mut st.leaving) != Leaving::Never {
 		st.engaged = false;
 		set_press(doc, st);
 		blur_field_doc(doc);
@@ -546,7 +632,7 @@ mod tests {
 
 	use super::super::{Tern, phone};
 	use crate::{
-		session::{PluginPane, Session},
+		session::{PluginPane, Session, tests::Heard},
 		settings::Settings,
 	};
 
@@ -728,6 +814,170 @@ mod tests {
 		let field = ui.create(Tag::Input);
 		ui.append(tv, field);
 		assert!(super::types(&app.ui, field), "a block's field types");
+	}
+
+	/// A hardware keyboard's keys reach the plugin block a finger tapped,
+	/// which takes no focus (the software keyboard would come up), until the
+	/// drawer covers it. A terminal's program gets none that way: a tap on it
+	/// focuses it.
+	#[test]
+	fn hardware_keys_reach_a_tapped_plugin_block_without_focus() {
+		use std::sync::Arc;
+
+		use stencil_ui::{Key, Physical};
+
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone client");
+		let id = app.session.focus_id().expect("a pane");
+		let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+		let pane = app.session.pane_mut(id).expect("the pane");
+		pane.term = Some(stencil_term::Terminal::remote(
+			stencil_term::Screen::new(80, 24),
+			Heard(Arc::clone(&sent)),
+			&stencil_term::Inbox::new(),
+		));
+		pane.plugin = Some(PluginPane {
+			kind:       String::from("hello.rail"),
+			args:       Vec::new(),
+			title:      String::from("Rail"),
+			icon:       String::from("puzzle"),
+			fullscreen: false,
+		});
+		app.render();
+		app.ui.update(1000.0);
+
+		let input = |app: &mut Tern, ev| {
+			super::super::keys::publish(app);
+			stencil_window::Doc::ui(app).handle_input(ev);
+			app.stage.reclaim_terms(&mut app.session);
+			app.drain_deferred();
+		};
+		let press = |app: &mut Tern, key, mods| {
+			sent.lock().clear();
+			let physical = Physical::default();
+			input(app, InputEvent::KeyDown { key, mods, repeat: false, physical });
+			input(app, InputEvent::KeyUp { key, mods, physical });
+			String::from_utf8(sent.lock().clone()).expect("UTF-8")
+		};
+		let none = Modifiers::default();
+		let shift = Modifiers { shift: true, ..none };
+
+		let tv = app.stage.grid(&app.ui, id).expect("its grid").root();
+		let Vec2 { x, y } = app.ui.rect(tv).raw().center();
+		let pointer = Pointer {
+			kind: PointerType::Touch,
+			id: 1,
+			pressure: 0.5,
+			primary: true,
+			..Pointer::MOUSE
+		};
+		let button = PointerButton::Primary;
+		input(&mut app, InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods: none });
+		input(&mut app, InputEvent::PointerUp { x, y, button, pointer, mods: none });
+
+		for (key, mods, bytes) in [
+			(Key::Char('j'), none, "j"),
+			(Key::Char('g'), shift, "G"),
+			(Key::Space, none, " "),
+			(Key::Down, none, "\x1b[B"),
+			(Key::Enter, none, "\r"),
+			(Key::Escape, none, "\x1b"),
+			(Key::Tab, none, "\t"),
+		] {
+			assert_eq!(press(&mut app, key, mods), bytes, "{key:?}");
+			assert_eq!(app.ui.focused(), None, "{key:?} raises no software keyboard");
+		}
+		#[cfg(native)]
+		assert_eq!(crate::plugins::focused_block(&app), Some("hello.rail"), "its commands apply");
+
+		phone::open(&mut app);
+		assert!(phone::drawer_open(&app));
+		app.ui.blur();
+		assert_eq!(press(&mut app, Key::Char('j'), none), "", "the drawer covers it");
+		phone::close(&mut app);
+		app.ui.blur();
+		assert_eq!(press(&mut app, Key::Char('j'), none), "j", "the drawer is gone");
+		app.session.pane_mut(id).expect("the pane").plugin = None;
+		app.render();
+		app.ui.blur();
+		assert_eq!(press(&mut app, Key::Char('j'), none), "", "a terminal needs focus");
+	}
+
+	/// While the user types into a plugin block's field, a finger dragging the
+	/// block's page scrolls it with the keyboard up, and a tap there puts the
+	/// keyboard away; a drag off the block lets go of the field.
+	#[test]
+	fn a_drag_over_a_plugin_block_keeps_typing_into_its_field() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone client");
+		let id = app.session.focus_id().expect("a pane");
+		app.session.pane_mut(id).expect("the pane").plugin = Some(PluginPane {
+			kind:       String::from("hello.rail"),
+			args:       Vec::new(),
+			title:      String::from("Rail"),
+			icon:       String::from("puzzle"),
+			fullscreen: false,
+		});
+		app.render();
+		let tv = app.stage.grid(&app.ui, id).expect("its grid").root();
+		let body = app.ui.body();
+		let mut field = NodeId::default();
+		let mut page = NodeId::default();
+		let mut outside = NodeId::default();
+		let ui = &mut app.ui;
+		ui!(retain ui, tv =>
+			<div>
+				<input ref={&mut field} style="position:fixed;left:20px;top:200px;width:200px;height:30px;z-index:999"/>
+				<button ref={&mut page} style="position:fixed;left:20px;top:300px;width:200px;height:200px;z-index:999">"A card"</button>
+			</div>
+		);
+		ui!(retain ui, body =>
+			<div ref={&mut outside} style="position:fixed;left:20px;top:550px;width:200px;height:200px;z-index:999"/>
+		);
+		app.render();
+		app.ui.update(1000.0);
+
+		let pointer = Pointer {
+			kind: PointerType::Touch,
+			id: 1,
+			pressure: 0.5,
+			primary: true,
+			..Pointer::MOUSE
+		};
+		let (button, mods) = (PointerButton::Primary, Modifiers::default());
+		let press = |app: &mut Tern, node: NodeId, by: f32| {
+			let Vec2 { x, y } = app.ui.rect(node).raw().center();
+			for ev in [
+				InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods },
+				InputEvent::PointerMove { x, y: y + by, pointer, mods },
+				InputEvent::PointerUp { x, y: y + by, button, pointer, mods },
+			] {
+				app.ui.handle_input(ev);
+				app.drain_deferred();
+			}
+		};
+
+		press(&mut app, field, 0.0);
+		assert!(super::engaged(&app), "a tap on the field types");
+		press(&mut app, page, -60.0);
+		assert!(super::engaged(&app), "the keyboard stays up under a drag");
+		let typed_in = app
+			.ui
+			.focused()
+			.and_then(|focused| app.ui.closest(focused, ".tv"));
+		assert_eq!(typed_in, Some(tv), "and the block keeps the keys");
+		press(&mut app, page, 0.0);
+		assert!(!super::engaged(&app), "a tap puts the keyboard away");
+
+		press(&mut app, field, 0.0);
+		press(&mut app, outside, -60.0);
+		assert!(!super::engaged(&app), "a drag off the block lets go of the field");
 	}
 
 	/// A program putting its focus on no field ends the typing in its pane

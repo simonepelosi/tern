@@ -223,7 +223,7 @@ impl FileView {
 							code.set_selections(ui, doc, stencil_textbuf::Selections::single(sel));
 							// The toolbar's facts follow the caret carried over.
 							ui.after_for(root, 0.0, move |ui| {
-								ui.emit(root, EditorAction::SelectionChanged);
+								ui.emit(root, EditorAction::SelectionSynced);
 							});
 						}
 						// A view not laid out yet scrolls there at its first

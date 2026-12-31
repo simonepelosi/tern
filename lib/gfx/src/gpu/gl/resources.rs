@@ -16,7 +16,6 @@ use stencil_hash::HashMap;
 
 use super::{
 	conv::Kind,
-	program::SourceId,
 	translate::{CLASSES, Class, Stage},
 	watch::Watch,
 	worker::{Gone, Job, Linked, Msg, Worker},
@@ -24,6 +23,7 @@ use super::{
 use crate::gpu::{
 	backend::Stream,
 	cache::Key,
+	kept::SourceId,
 	shader::Wgsl,
 	types::{Blend, DepthState, Entry, Error, Format, Lap, MAX_GROUPS, Step},
 };

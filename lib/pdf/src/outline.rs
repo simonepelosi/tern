@@ -13,6 +13,9 @@ use crate::{
 const MAX_OUTLINE_DEPTH: usize = 64;
 const MAX_OUTLINE_NODES: usize = 65_536;
 const MAX_TREE_DEPTH: usize = 64;
+/// Above the Roman numeral range, use decimal for alphabetic labels too:
+/// PDF repeats a single letter once per group of 26, even for a large `/St`.
+const MAX_STYLED_PAGE_NUMBER: u32 = 3999;
 
 /// How a PDF destination positions and scales the target page view (ISO 32000-1
 /// §12.3.2.2).
@@ -513,7 +516,7 @@ fn walk_number_tree(
 }
 
 fn to_roman(mut n: u32, upper: bool) -> String {
-	if n == 0 || n >= 4000 {
+	if n == 0 || n > MAX_STYLED_PAGE_NUMBER {
 		return n.to_string();
 	}
 	const TABLE: &[(u32, &str)] = &[
@@ -544,6 +547,9 @@ fn to_roman(mut n: u32, upper: bool) -> String {
 fn to_alpha(n: u32, upper: bool) -> String {
 	if n == 0 {
 		return String::new();
+	}
+	if n > MAX_STYLED_PAGE_NUMBER {
+		return n.to_string();
 	}
 	let zero_based = n - 1;
 	let count = (zero_based / 26) as usize + 1;

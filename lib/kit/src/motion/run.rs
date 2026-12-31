@@ -75,36 +75,13 @@ impl SpringAnimation {
 		Spring { x: self.target + x, v }
 	}
 
-	/// Settling time in seconds. Mechanical energy bounds both all future
-	/// displacement (< .0015 units) and speed (< .02 units/s), so a crossing
-	/// of the target is never mistaken for rest. No arbitrary timeout snap.
+	/// Settling time in seconds: < .0015 units off the target and < .02
+	/// units/s from then on ([`SpringParams::rest_time`]). No arbitrary
+	/// timeout snap.
 	pub fn settling_duration(self) -> f64 {
-		assert!(self.params.k.is_finite() && self.params.k > 0.0);
-		assert!(self.params.c.is_finite() && self.params.c > 0.0);
-		assert!(self.duration.is_finite() && self.duration > 0.0);
-		assert!(self.state.x.is_finite() && self.state.v.is_finite() && self.target.is_finite());
-		let rest = |t| {
-			let s = self.sample(t);
-			let energy = s.v * s.v + self.params.k * (s.x - self.target).powi(2);
-			energy <= (self.params.k * 0.0015_f64.powi(2)).min(0.02_f64.powi(2))
-		};
-		if rest(0.0) {
-			return 0.0;
-		}
-		let mut hi = self.duration;
-		while !rest(hi) {
-			hi *= 2.0;
-		}
-		let mut lo = 0.0;
-		for _ in 0..32 {
-			let mid = f64::midpoint(lo, hi);
-			if rest(mid) {
-				hi = mid;
-			} else {
-				lo = mid;
-			}
-		}
-		(hi * 120.0).ceil() / 120.0
+		self
+			.params
+			.rest_time(self.state.x - self.target, self.state.v, 0.0015, 0.02)
 	}
 
 	pub(super) fn frames(

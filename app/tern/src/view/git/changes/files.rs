@@ -1822,12 +1822,16 @@ fn under(entries: &[Entry], path: &str) -> Vec<String> {
 /// repository's block: the tab's git block on that repository, else the
 /// one glimpsed over the tab ([`glimpsed`]), else a new one glimpsed there,
 /// which shows the diff alone; the working tree selected, so no commit's
-/// inspector stays beside it.
+/// inspector stays beside it. A review of that working tree glimpsed over
+/// the tab shows the file instead ([`git::review::show`]).
 fn open(app: &mut Tern, sheet: Sheet, request: DiffRequest, mode: OpenMode) {
 	let Some(root) = sheet.root(app) else {
 		return;
 	};
 	let own = matches!(sheet, Sheet::Block(id) if git::root(app, id).as_ref() == Some(&root));
+	if !own && git::review::show(app, &root, &request, mode) {
+		return;
+	}
 	if !own {
 		if git::block_for(app, &root)
 			.or_else(|| glimpsed(app, &root))

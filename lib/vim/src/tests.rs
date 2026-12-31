@@ -485,6 +485,53 @@ fn macros_record_replay_and_count() {
 }
 
 #[test]
+fn nested_macros_share_one_event_budget_per_replay() {
+	let mut h = Harness::new(&"x".repeat(128));
+	h.keys("qblq");
+	h.keys("qa100@b0q");
+	h.keys("100@a");
+	// Each iteration costs 106 events: `100@b`, 100 moves, then `0`.
+	// After 94 iterations only the prefix and 31 moves fit, not the `0`.
+	assert_eq!(h.head(), 31);
+	h.keys("@b");
+	assert_eq!(h.head(), 32);
+}
+
+#[test]
+fn macro_dot_repeats_keep_only_edits_within_the_shared_budget() {
+	// Each replay costs two events: `.` and the `x` it repeats. The initial
+	// `x` and recording the macro also delete one character each.
+	let edits = crate::MAX_MACRO_STEPS / 2;
+	let mut h = Harness::new(&format!("{}end", "x".repeat(edits + 2)));
+	h.keys("xqa.q");
+	h.keys(&format!("{}@a", edits + 1));
+	assert_eq!(h.text(), "end");
+}
+
+#[test]
+fn truncated_visual_macro_returns_a_normal_mode_caret() {
+	let mut h = Harness::new("abcdef");
+	h.keys("qa0vll<Esc>0q");
+	// Six events per iteration. The final `0vll` selects `abc` but the
+	// recorded Escape does not fit, so replay must cancel at the `c`.
+	h.keys("2000@a");
+	assert_eq!(h.vim.mode(), VimMode::Normal);
+	assert_eq!(h.sels.primary().range(), 2..2);
+}
+
+#[test]
+fn truncated_macro_does_not_consume_the_next_key() {
+	let mut h = Harness::new("abc");
+	h.keys("qblq");
+	h.keys("qa@bq");
+	// Three events per iteration (`@`, `b`, `l`), cut off after a lone `@`.
+	h.keys("4000@a");
+	assert_eq!(h.head(), 2);
+	h.keys("0");
+	assert_eq!(h.head(), 0);
+}
+
+#[test]
 fn swallows_exactly_the_chords_without_a_command() {
 	for start in ["20j", "20jv"] {
 		for c in 'a'..='z' {

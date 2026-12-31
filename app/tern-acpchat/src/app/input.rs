@@ -353,13 +353,15 @@ impl App {
 		}
 	}
 
-	/// A transcript card's button.
-	fn card(&mut self, action: CardAction) {
+	/// A transcript card's button. Cards keep theirs, so one that starts the
+	/// agent does nothing while it runs or installs.
+	pub(super) fn card(&mut self, action: CardAction) {
 		match action {
+			CardAction::RetryInstall | CardAction::Restart
+				if self.agent.client.is_some() || self.agent.install.is_some() => {},
 			CardAction::RetryInstall => self.install_or_spawn(),
+			CardAction::Restart => self.restart(),
 			CardAction::Passthrough => self.leave.exit = Some(Exit::Passthrough),
-			CardAction::Restart if self.agent.client.is_none() => self.restart(),
-			CardAction::Restart => {},
 			CardAction::SignIn => self.open_auth(),
 		}
 	}

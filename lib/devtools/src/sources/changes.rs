@@ -199,7 +199,7 @@ fn section(ui: &mut Document, name: &str, original: &str, source: &str) -> NodeI
 		</section>
 	);
 	if hunks.is_empty() {
-		ui!(retain ui, diff => <div class="dt-chg-same">"Same text as the original"</div>);
+		ui!(retain ui, diff => <div class="dt-chg-same">{tr!("changes.same_text")}</div>);
 	}
 	for hunk in &hunks {
 		diff_rows(ui, diff, hunk);

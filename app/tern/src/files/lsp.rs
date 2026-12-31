@@ -52,8 +52,13 @@ pub(crate) struct HubLsp {
 /// Use the same host environment as programs in a terminal pane. Unix login
 /// capture runs in the user's home, not the project. Evaluated off the hub.
 fn host_env(program: &str) -> HostEnvironment {
-	stencil_login::env::pane(program, &[])
-		.map_or_else(HostEnvironment::default, HostEnvironment::Login)
+	let Some(vars) = stencil_login::env::pane(program, &[]) else {
+		return HostEnvironment::default();
+	};
+	#[cfg(unix)]
+	return HostEnvironment::LoginPath(vars, stencil_login::env::wait_for_path);
+	#[cfg(not(unix))]
+	HostEnvironment::Login(vars)
 }
 
 pub(super) fn status_reply(handle: u64, info: DocumentStatus) -> Reply {

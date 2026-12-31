@@ -388,10 +388,18 @@ pub fn rename_host(spec: &HostSpec, name: Option<&str>) -> io::Result<()> {
 /// # Errors
 /// When there is no config directory or the file cannot be written.
 pub fn remove_host(spec: &HostSpec) -> io::Result<()> {
+	remove_replaced(spec, None)
+}
+
+/// Remove the old address only if the replacement is in the very list we
+/// write back. Setup and the first login can both fail to save it.
+pub fn remove_replaced(spec: &HostSpec, successor: Option<&HostSpec>) -> io::Result<()> {
 	let path = hosts_path().ok_or_else(|| {
 		io::Error::other(stencil_i18n::tr!("daemon.remote_spec.no_config_directory",).into_owned())
 	})?;
-	remove_in(&path, spec)?;
+	if !remove_in(&path, spec, successor)? && successor.is_some() {
+		return Ok(());
+	}
 	forget_picked(spec)
 }
 
@@ -422,8 +430,13 @@ pub fn move_host(spec: &HostSpec, to: usize) -> io::Result<()> {
 
 /// Takes `spec` out of the hosts file at `path`; whether it was there (the
 /// file is left alone when it was not).
-fn remove_in(path: &Path, spec: &HostSpec) -> io::Result<bool> {
+fn remove_in(path: &Path, spec: &HostSpec, successor: Option<&HostSpec>) -> io::Result<bool> {
 	let mut hosts = read_hosts(path);
+	if let Some(new) = successor
+		&& !hosts.iter().any(|h| &h.spec == new)
+	{
+		return Ok(false);
+	}
 	let saved = hosts.len();
 	hosts.retain(|h| &h.spec != spec);
 	if hosts.len() == saved {
@@ -435,7 +448,7 @@ fn remove_in(path: &Path, spec: &HostSpec) -> io::Result<bool> {
 
 /// [`forget_host`] on the hosts file at `path`.
 fn forget_in(path: &Path, spec: &HostSpec) -> io::Result<()> {
-	if remove_in(path, spec)? {
+	if remove_in(path, spec, None)? {
 		Ok(())
 	} else {
 		Err(io::Error::new(io::ErrorKind::NotFound, format!("{spec} is not a saved host")))

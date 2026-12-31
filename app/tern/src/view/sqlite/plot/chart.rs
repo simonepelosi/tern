@@ -393,7 +393,13 @@ fn general(v: f64, digits: usize) -> String {
 	}
 	let exp = v.abs().log10().floor() as i32;
 	if exp < -4 || exp >= digits as i32 {
-		let mant = v / 10f64.powi(exp);
+		// For a subnormal tick the divisor can underflow, even to zero
+		// for the smallest decade. Scale both sides before dividing.
+		let mant = if exp < f64::MIN_10_EXP {
+			(v * 1e308) / 10f64.powi(exp + 308)
+		} else {
+			v / 10f64.powi(exp)
+		};
 		let mut m = format!("{mant:.prec$}", prec = digits.saturating_sub(1));
 		trim_zeros(&mut m);
 		return if m == "1" {
@@ -1629,6 +1635,34 @@ mod tests {
 		);
 		let s = scene(&g, Options::default(), Zoom::default(), Size::new(400.0, 300.0));
 		assert_eq!(s.layers[0].line.matches('M').count(), 2);
+	}
+
+	#[test]
+	fn logarithmic_plots_show_both_ends_of_extreme_series() {
+		let d = data(vec![0.01, 1e305], vec![vec![1e-310, 1e-309]], ColumnType::Numeric);
+		let opts = Options { log_x: true, log_y: true, ..Options::default() };
+		let s = scene(&d, opts, Zoom::default(), Size::new(640.0, 400.0));
+		assert!(s.x.px(0.01) < s.x.px(1e305));
+		assert!(s.y1.px(1e-310) > s.y1.px(1e-309));
+		assert!(!s.x_ticks.is_empty() && s.x_ticks.iter().all(|t| t.at.is_finite()));
+		let labels: Vec<_> = s.y1_ticks.iter().map(|t| t.text.as_str()).collect();
+		assert_eq!(labels, ["10⁻³¹⁰", "10⁻³⁰⁹"]);
+		assert!(s.layers[0].line.contains('L'));
+	}
+
+	#[test]
+	fn zooming_into_the_smallest_log_interval_keeps_the_series_visible() {
+		let y = vec![f64::from_bits(1), f64::from_bits(2)];
+		let d = data(vec![0.0, 1.0], vec![y], ColumnType::Numeric);
+		let opts = Options { log_y: true, ..Options::default() };
+		let size = Size::new(640.0, 400.0);
+		let fitted = scene(&d, opts, Zoom::default(), size);
+		let zoom = Zoom { y1: Some(fitted.y1.zoomed(fitted.y1.from, 0.5)), ..Zoom::default() };
+		let s = scene(&d, opts, zoom, size);
+		assert!(s.layers[0].line.contains('L'));
+		assert_eq!(s.y1_ticks.len(), 2);
+		assert_ne!(s.y1_ticks[0].text, s.y1_ticks[1].text);
+		assert!(s.y1_ticks.iter().all(|t| t.at.is_finite()));
 	}
 
 	#[test]

@@ -18,8 +18,15 @@
 //! also reads as its US key ([`KeyPress::us_char`]): ⌘C and Ctrl+Shift+C
 //! copy, and Ctrl+С sends `^C` (the encoder's base layout key).
 
-use stencil_term::{Key as TermKey, KeyAction, KeyEvent, Mods, Terminal};
-use stencil_ui::{Held, Key, KeyPress, Keymap, Modifiers};
+use stencil_term::{Key as TermKey, KeyAction, KeyEvent, Keypad, ModifierKey, Mods, Terminal};
+use stencil_ui::{Code, Held, Key, KeyPress, Keymap, Modifiers};
+
+/// The kitty keyboard flag asking for every key as an escape code, bare
+/// modifiers and typed text included.
+pub const REPORT_ALL: u8 = 0b1000;
+
+/// The kitty keyboard flag asking for the text a key typed beside it.
+pub const REPORT_TEXT: u8 = 0b1_0000;
 
 /// What a key press in a grid does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,14 +175,16 @@ impl OptionAsAlt {
 /// an IME composition is in progress (its keys belong to the input method).
 /// `option` picks which Option key sends Alt+character instead of typing;
 /// Option still modifies control chords and editing keys either way.
-/// `kitty`: the program enabled the kitty keyboard protocol, so ⌘ and
-/// Windows/Super chords reach it with Super, as in kitty.
+/// `flags`: the kitty keyboard protocol's, as the program set them. With any,
+/// ⌘ and Windows/Super chords reach it with Super, as in kitty; with
+/// [`REPORT_ALL`] the keys that stand for others (⌥← for `ESC b`) stay
+/// themselves.
 pub fn press(
 	keyboard: Keyboard,
 	pressed: &KeyPress,
 	composing: bool,
 	option: OptionAsAlt,
-	kitty: bool,
+	flags: u8,
 ) -> Press {
 	let key = &pressed.key;
 	let latin = pressed.latin_key();
@@ -191,7 +200,9 @@ pub fn press(
 				_ => {},
 			}
 		}
-		if kitty && let Some(code) = term_key(*key, mods.shift) {
+		if flags != 0
+			&& let Some(code) = term_key(*key, mods.shift)
+		{
 			return Press::Send(code, m | Mods::SUPER);
 		}
 		// Without the protocol ⌘ and Windows/Super chords are the app's.
@@ -232,10 +243,10 @@ pub fn press(
 		Key::Backspace => send(TermKey::Backspace),
 		Key::Delete => send(TermKey::Delete),
 		// Option+←/→ move by word, like Terminal.app.
-		Key::Left if mods.alt && !mods.ctrl && !mods.shift => {
+		Key::Left if mods.alt && !mods.ctrl && !mods.shift && flags & REPORT_ALL == 0 => {
 			Press::Send(TermKey::Char('b'), Mods::ALT)
 		},
-		Key::Right if mods.alt && !mods.ctrl && !mods.shift => {
+		Key::Right if mods.alt && !mods.ctrl && !mods.shift && flags & REPORT_ALL == 0 => {
 			Press::Send(TermKey::Char('f'), Mods::ALT)
 		},
 		Key::Left => send(TermKey::Left),
@@ -280,6 +291,17 @@ const fn is_system_chord(key: Key, held: Held) -> bool {
 	}
 }
 
+/// The character `key` types by itself, a letter in capitals under `shift`;
+/// `None` for a key that types none.
+pub fn typed_char(key: Key, shift: bool) -> Option<char> {
+	match key {
+		Key::Char(c) if shift => Some(c.to_uppercase().next().unwrap_or(c)),
+		Key::Char(c) => Some(c),
+		Key::Space => Some(' '),
+		_ => None,
+	}
+}
+
 /// The terminal key a ⌘ or Windows/Super chord on `key` sends: a letter
 /// unshifted (the encoder adds `shift` back), `None` for keys without one.
 const fn term_key(key: Key, shift: bool) -> Option<TermKey> {
@@ -314,6 +336,86 @@ pub fn send_key(term: &mut Terminal, key: TermKey, mods: Mods, base: Option<char
 	let _ = term.key(&key_event(key, mods, base));
 }
 
+/// The key a program that hears every key as an escape code
+/// ([`REPORT_ALL`]) is told `pressed` is, where that differs from what the
+/// key does: the keypad's own keys, whatever Num Lock makes of them.
+pub const fn keypad_key(pressed: &KeyPress) -> Option<TermKey> {
+	let typed = matches!(pressed.key, Key::Char(_));
+	Some(TermKey::Keypad(match (pressed.physical.code, pressed.key) {
+		(Code::NumpadEnter, _) => Keypad::Enter,
+		(Code::NumpadDivide, _) => Keypad::Divide,
+		(Code::NumpadMultiply, _) => Keypad::Multiply,
+		(Code::NumpadSubtract, _) => Keypad::Subtract,
+		(Code::NumpadAdd, _) => Keypad::Add,
+		(Code::NumpadEqual, _) => Keypad::Equal,
+		(Code::NumpadComma, _) => Keypad::Separator,
+		(Code::NumpadDecimal, _) if typed => Keypad::Decimal,
+		(Code::NumpadDecimal, _) => Keypad::Delete,
+		(Code::Numpad0, _) if typed => Keypad::Kp0,
+		(Code::Numpad0, _) => Keypad::Insert,
+		(Code::Numpad1, _) if typed => Keypad::Kp1,
+		(Code::Numpad1, _) => Keypad::End,
+		(Code::Numpad2, _) if typed => Keypad::Kp2,
+		(Code::Numpad2, _) => Keypad::Down,
+		(Code::Numpad3, _) if typed => Keypad::Kp3,
+		(Code::Numpad3, _) => Keypad::PageDown,
+		(Code::Numpad4, _) if typed => Keypad::Kp4,
+		(Code::Numpad4, _) => Keypad::Left,
+		(Code::Numpad5, _) if typed => Keypad::Kp5,
+		(Code::Numpad5, _) => Keypad::Begin,
+		(Code::Numpad6, _) if typed => Keypad::Kp6,
+		(Code::Numpad6, _) => Keypad::Right,
+		(Code::Numpad7, _) if typed => Keypad::Kp7,
+		(Code::Numpad7, _) => Keypad::Home,
+		(Code::Numpad8, _) if typed => Keypad::Kp8,
+		(Code::Numpad8, _) => Keypad::Up,
+		(Code::Numpad9, _) if typed => Keypad::Kp9,
+		(Code::Numpad9, _) => Keypad::PageUp,
+		_ => return None,
+	}))
+}
+
+/// The key a program that hears every key ([`REPORT_ALL`]) is told the one
+/// at `code` is, for a key that does nothing by itself in a grid
+/// ([`Press::App`]): the bare modifiers, the locks, Insert and Menu.
+/// Hosts report Ctrl and the Windows/Super key by their roles, which a PC
+/// `keyboard` swaps back.
+pub const fn silent_key(keyboard: Keyboard, code: Code) -> Option<TermKey> {
+	use ModifierKey as M;
+	let pc = keyboard.is_pc();
+	Some(TermKey::Modifier(match code {
+		Code::ShiftLeft => M::LeftShift,
+		Code::ShiftRight => M::RightShift,
+		Code::AltLeft => M::LeftAlt,
+		Code::AltRight => M::RightAlt,
+		Code::ControlLeft if pc => M::LeftSuper,
+		Code::ControlLeft => M::LeftCtrl,
+		Code::ControlRight if pc => M::RightSuper,
+		Code::ControlRight => M::RightCtrl,
+		Code::MetaLeft if pc => M::LeftCtrl,
+		Code::MetaLeft => M::LeftSuper,
+		Code::MetaRight if pc => M::RightCtrl,
+		Code::MetaRight => M::RightSuper,
+		Code::CapsLock => return Some(TermKey::CapsLock),
+		Code::NumLock => return Some(TermKey::NumLock),
+		Code::Insert => return Some(TermKey::Insert),
+		Code::ContextMenu => return Some(TermKey::Menu),
+		_ => return None,
+	}))
+}
+
+/// The modifier `key` sets while it is down.
+pub const fn own_mod(key: TermKey) -> Mods {
+	use ModifierKey as M;
+	match key {
+		TermKey::Modifier(M::LeftShift | M::RightShift) => Mods::SHIFT,
+		TermKey::Modifier(M::LeftCtrl | M::RightCtrl) => Mods::CTRL,
+		TermKey::Modifier(M::LeftAlt | M::RightAlt) => Mods::ALT,
+		TermKey::Modifier(M::LeftSuper | M::RightSuper) => Mods::SUPER,
+		_ => Mods::EMPTY,
+	}
+}
+
 /// A click moves across the command in one write rather than one PTY
 /// round trip per character. Only plain shell prompts use this path.
 pub(super) fn move_input(term: &mut Terminal, delta: i32) {
@@ -333,7 +435,7 @@ pub(super) fn move_input(term: &mut Terminal, delta: i32) {
 	term.write(&bytes);
 }
 
-fn key_event(key: TermKey, mods: Mods, base: Option<char>) -> KeyEvent<'static> {
+pub const fn key_event(key: TermKey, mods: Mods, base: Option<char>) -> KeyEvent<'static> {
 	let shifted_key = match key {
 		TermKey::Char(c) if mods.contains(Mods::SHIFT) && c.is_ascii_lowercase() => {
 			Some(c.to_ascii_uppercase())
@@ -348,6 +450,17 @@ fn key_event(key: TermKey, mods: Mods, base: Option<char>) -> KeyEvent<'static> 
 /// are never encoded).
 pub const fn term_mods(keyboard: Keyboard, mods: Modifiers) -> Mods {
 	encoded(mods.physical(keyboard.keymap()))
+}
+
+/// [`term_mods`] with the ⌘ or Windows/Super key as Super, for a program
+/// that hears the keys themselves.
+pub const fn all_mods(keyboard: Keyboard, mods: Modifiers) -> Mods {
+	let held = mods.physical(keyboard.keymap());
+	let mut out = encoded(held);
+	if held.meta {
+		out.insert(Mods::SUPER);
+	}
+	out
 }
 
 /// The terminal modifiers of physical keys `held`.
@@ -384,7 +497,7 @@ mod tests {
 		option: OptionAsAlt,
 		kitty: bool,
 	) -> Press {
-		super::press(keyboard, &KeyPress::new(key, mods), composing, option, kitty)
+		super::press(keyboard, &KeyPress::new(key, mods), composing, option, u8::from(kitty))
 	}
 
 	/// A press of the key at US `code` typing `c` alone on a Russian layout
@@ -702,7 +815,7 @@ mod tests {
 	#[test]
 	fn russian_layouts_copy_and_send_control_codes_by_the_us_key() {
 		let on =
-			|keyboard, press: &KeyPress| super::press(keyboard, press, false, OptionAsAlt::Off, false);
+			|keyboard, press: &KeyPress| super::press(keyboard, press, false, OptionAsAlt::Off, 0);
 		// ⌘С copies, ⌘М stays macOS's paste.
 		assert_eq!(on(Keyboard::Apple, &russian('с', KEY_C, META)), Press::Copy);
 		assert_eq!(on(Keyboard::Apple, &russian('м', KEY_V, META)), Press::App);
@@ -748,7 +861,7 @@ mod tests {
 			let screen = stencil_term::Screen::new(80, 24);
 			let mut term = Terminal::remote(screen, link, &stencil_term::Inbox::new());
 			let Press::Send(key, mods) =
-				super::press(Keyboard::Apple, press, false, OptionAsAlt::Off, false)
+				super::press(Keyboard::Apple, press, false, OptionAsAlt::Off, 0)
 			else {
 				panic!("{press:?} sends nothing");
 			};

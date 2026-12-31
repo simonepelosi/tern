@@ -362,7 +362,9 @@ impl XRef {
 
 		let header_end = first.min(decoded_arc.len());
 		let mut header_lexer = Lexer::new(&decoded_arc[..header_end], 0);
-		let mut pairs = Vec::with_capacity(n);
+		// /N can overstate the number of pairs. Each needs two numbers
+		// and separators; let the lexer decide how many are actually there.
+		let mut pairs = Vec::with_capacity(n.min(header_end / 4));
 		for _ in 0..n {
 			let Some(Token::Int(num)) = header_lexer.next_token() else {
 				break;
@@ -730,9 +732,12 @@ fn parse_xref_stream(
 	if w_arr.len() < 3 {
 		return Err(PdfError::CorruptXref("/W array in XRef stream has fewer than 3 entries".into()));
 	}
-	let w0 = w_arr[0].as_i64().unwrap_or(0).max(0) as usize;
-	let w1 = w_arr[1].as_i64().unwrap_or(0).max(0) as usize;
-	let w2 = w_arr[2].as_i64().unwrap_or(0).max(0) as usize;
+	// Each field is decoded into a u64. Validate before narrowing to usize.
+	let width = |field: &Object| match field.as_i64() {
+		Some(n @ 0..=8) => Ok(n as usize),
+		_ => Err(PdfError::CorruptXref("invalid /W field width".into())),
+	};
+	let (w0, w1, w2) = (width(&w_arr[0])?, width(&w_arr[1])?, width(&w_arr[2])?);
 	let entry_width = w0 + w1 + w2;
 	if entry_width == 0 {
 		return Err(PdfError::CorruptXref("zero-width /W entry in XRef stream".to_string()));
@@ -759,21 +764,13 @@ fn parse_xref_stream(
 	};
 
 	let decoded = filter::decode_stream(stream.raw_bytes(), &stream.dict, &Clone::clone)?;
-	let mut cursor = 0usize;
+	let mut rows = decoded.chunks_exact(entry_width);
 
 	for (start_num, count) in index_pairs {
-		for i in 0..count {
-			if cursor + entry_width > decoded.len() {
-				break;
-			}
-			let entry_type = if w0 == 0 {
-				1
-			} else {
-				read_be_u64(&decoded[cursor..cursor + w0])
-			};
-			let f1 = read_be_u64(&decoded[cursor + w0..cursor + w0 + w1]);
-			let f2 = read_be_u64(&decoded[cursor + w0 + w1..cursor + entry_width]);
-			cursor += entry_width;
+		for (i, row) in rows.by_ref().take(count).enumerate() {
+			let entry_type = if w0 == 0 { 1 } else { read_be_u64(&row[..w0]) };
+			let f1 = read_be_u64(&row[w0..w0 + w1]);
+			let f2 = read_be_u64(&row[w0 + w1..]);
 
 			let obj_num = start_num.saturating_add(i as u32);
 			let entry = match entry_type {
@@ -995,7 +992,26 @@ mod tests {
 	}
 
 	#[test]
+	fn xref_field_widths_must_fit_the_decoder() {
+		for widths in ["9 1 0", "1 -1 0", "1 2 9223372036854775807"] {
+			let raw = format!(
+				"1 0 obj\n<< /Type /XRef /Size 1 /W [{widths}] /Length 1 \
+				 >>\nstream\nx\nendstream\nendobj"
+			);
+			let result =
+				parse_xref_stream(&Arc::from(raw.into_bytes()), 0, 0, &mut HashMap::default());
+			assert!(matches!(result, Err(PdfError::CorruptXref(_))), "{widths}");
+		}
+	}
+
+	#[test]
 	fn parse_xref_stream_and_objstm() {
+		for count in [2, i64::MAX] {
+			check_object_stream(count);
+		}
+	}
+
+	fn check_object_stream(count: i64) {
 		let mut out = Vec::new();
 		out.extend_from_slice(b"%PDF-1.5\n");
 
@@ -1004,7 +1020,8 @@ mod tests {
 		let objstm_compressed = miniz_oxide::deflate::compress_to_vec_zlib(objstm_payload, 6);
 		let off1 = out.len();
 		let h1 = format!(
-			"1 0 obj\n<< /Type /ObjStm /N 2 /First 9 /Filter /FlateDecode /Length {} >>\nstream\n",
+			"1 0 obj\n<< /Type /ObjStm /N {count} /First 9 /Filter /FlateDecode /Length {} \
+			 >>\nstream\n",
 			objstm_compressed.len()
 		);
 		out.extend_from_slice(h1.as_bytes());

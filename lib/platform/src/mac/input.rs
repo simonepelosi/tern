@@ -212,7 +212,24 @@ fn key_for(event: &NSEvent, code: Code) -> Key {
 fn printable(chars: Option<Retained<NSString>>) -> Option<char> {
 	chars
 		.and_then(|chars| chars.to_string().chars().next())
-		.filter(|ch| !ch.is_control() && !('\u{f700}'..='\u{f8ff}').contains(ch))
+		.filter(|&ch| is_printable(ch))
+}
+
+/// Whether `ch` is text: neither a control character nor one of AppKit's
+/// function-key code points.
+fn is_printable(ch: char) -> bool {
+	!ch.is_control() && !('\u{f700}'..='\u{f8ff}').contains(&ch)
+}
+
+/// The text a repeating key-down with `flags` and `characters` types: `None`
+/// for chords and keys that type nothing (arrows, Return, dead keys), which
+/// stay with the input system.
+pub fn repeated_text(flags: NSEventModifierFlags, characters: String) -> Option<String> {
+	let chord = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
+	if flags.intersects(chord) || !characters.chars().next().is_some_and(is_printable) {
+		return None;
+	}
+	Some(characters)
 }
 
 /// Whether the modifier key behind a `flagsChanged:` event is now down.
@@ -349,26 +366,34 @@ pub fn utf16_len(text: &str) -> usize {
 	text.chars().map(char::len_utf16).sum()
 }
 
-/// How many characters at the end of `typed`, the text `insertText:` last
-/// committed with the caret after it, an `insertText:` replacing
-/// `replacement` (UTF-16, `NOT_FOUND` for none) takes back: the
-/// press-and-hold accent menu replaces the letter typed as the key went
-/// down. None for a range that does not end at the caret.
-pub fn typed_replaced(typed: &str, replacement: NSRange) -> usize {
+/// The suffix of the last commit covered by the UTF-16 replacement range.
+/// Only a range ending at the caret refers to that commit.
+pub fn typed_replaced(typed: &str, replacement: NSRange) -> &str {
 	if replacement.location == super::view::NOT_FOUND
 		|| replacement.length == 0
 		|| replacement.location.checked_add(replacement.length) != Some(utf16_len(typed))
 	{
-		return 0;
+		return "";
 	}
-	typed[utf16_to_byte(typed, replacement.location)..]
-		.chars()
-		.count()
+	&typed[utf16_to_byte(typed, replacement.location)..]
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn only_plain_typed_text_repeats() {
+		let none = NSEventModifierFlags::empty();
+		let text = |flags, chars: &str| repeated_text(flags, chars.to_owned());
+		assert_eq!(text(none, "j").as_deref(), Some("j"));
+		assert_eq!(text(NSEventModifierFlags::Shift, "J").as_deref(), Some("J"));
+		assert_eq!(text(NSEventModifierFlags::Command, "j"), None);
+		assert_eq!(text(NSEventModifierFlags::Control, "j"), None);
+		assert_eq!(text(none, "\u{f700}"), None, "an arrow");
+		assert_eq!(text(none, "\r"), None, "Return");
+		assert_eq!(text(none, ""), None, "a dead key");
+	}
 
 	#[test]
 	fn selector_mapping_covers_extend_variants() {
@@ -442,17 +467,24 @@ mod tests {
 	}
 
 	#[test]
+	fn replacement_preserves_the_exact_suffix() {
+		assert_eq!(typed_replaced("👍🏽", NSRange::new(2, 2)), "🏽");
+		assert_eq!(typed_replaced("🇧🇨", NSRange::new(2, 2)), "🇨");
+		assert_eq!(typed_replaced("🇧🇨", NSRange::new(0, 4)).chars().count(), 2);
+	}
+
+	#[test]
 	fn accent_menu_replaces_the_letter_before_the_caret() {
 		use super::super::view::NOT_FOUND;
 		// Holding `e` types it, then picking `é` replaces it.
-		assert_eq!(typed_replaced("e", NSRange::new(0, 1)), 1);
-		assert_eq!(typed_replaced("😀", NSRange::new(0, 2)), 1);
-		assert_eq!(typed_replaced("ab", NSRange::new(1, 1)), 1);
+		assert_eq!(typed_replaced("e", NSRange::new(0, 1)), "e");
+		assert_eq!(typed_replaced("😀", NSRange::new(0, 2)), "😀");
+		assert_eq!(typed_replaced("ab", NSRange::new(1, 1)), "b");
 		// Plain typing, an empty range, or one not ending at the caret
 		// replace nothing.
-		assert_eq!(typed_replaced("e", NSRange::new(NOT_FOUND, 0)), 0);
-		assert_eq!(typed_replaced("e", NSRange::new(0, 0)), 0);
-		assert_eq!(typed_replaced("ab", NSRange::new(0, 1)), 0);
-		assert_eq!(typed_replaced("", NSRange::new(0, 1)), 0);
+		assert_eq!(typed_replaced("e", NSRange::new(NOT_FOUND, 0)), "");
+		assert_eq!(typed_replaced("e", NSRange::new(0, 0)), "");
+		assert_eq!(typed_replaced("ab", NSRange::new(0, 1)), "");
+		assert_eq!(typed_replaced("", NSRange::new(0, 1)), "");
 	}
 }

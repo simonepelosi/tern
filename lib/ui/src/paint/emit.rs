@@ -4795,6 +4795,43 @@ mod tests {
 		}
 	}
 
+	/// An image that subtracts loses what lies below it, also between others
+	/// and over one that subtracts itself. It takes no source-out blend, the
+	/// pipeline a phone's driver compiles longest.
+	#[test]
+	fn masks_subtract_without_a_source_out_blend() {
+		let Ok(gpu) = gfx::Gpu::new() else {
+			return;
+		};
+		let mut renderer = gfx::Renderer::new(&gpu);
+		let mut doc = Document::new();
+		// Of eight columns, bottom up: 0 and 1, out of 0 to 3, out of 0 to 5,
+		// and 7.
+		let errors = doc.add_sheet(
+			"t.css",
+			"body{margin:0;background:#fff}.row{height:16px;background:#000;
+				mask-image:linear-gradient(90deg,transparent 87.5%,#000 87.5%),
+					linear-gradient(90deg,#000 75%,transparent 75%),
+					linear-gradient(90deg,#000 50%,transparent 50%),
+					linear-gradient(90deg,#000 25%,transparent 25%);
+				mask-composite:add,subtract,subtract,add}",
+		);
+		assert!(errors.is_empty(), "{errors:?}");
+		let body = doc.body();
+		div(&mut doc, body, "row");
+		doc.set_viewport(64.0, 16.0, 1.0);
+		doc.update(0.0);
+		let scene = doc.scene(&gpu, &mut renderer);
+		assert!(
+			scene
+				.layers()
+				.all(|(_, layer)| layer.blend != gfx::BlendMode::SourceOut)
+		);
+		let output = render(&mut doc, &gpu, &mut renderer);
+		let kept = [4, 12, 20, 28, 36, 44, 52, 60].map(|x| output.pixel(x, 8).0 == [0, 0, 0, 255]);
+		assert_eq!(kept, [true, true, false, false, true, true, false, true]);
+	}
+
 	#[test]
 	fn unclipped_masks_keep_the_whole_snapped_edge_at_fractional_bounds() {
 		let Ok(gpu) = gfx::Gpu::new() else {

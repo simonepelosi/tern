@@ -171,13 +171,13 @@ impl CodeHandle {
 	}
 
 	/// Applies `changes` as one undo group and emits [`CodeAction::Edited`] /
-	/// [`CodeAction::SelectionChanged`].
+	/// [`CodeAction::SelectionSynced`].
 	pub fn apply_changes(self, doc: &mut stencil_ui::Document, changes: ChangeSet, kind: EditKind) {
 		crate::apply_changes(doc, self.root, changes, kind);
 	}
 
 	/// Types `s` at every selection, emitting [`CodeAction::Edited`] /
-	/// [`CodeAction::SelectionChanged`] / [`CodeAction::LspTyped`].
+	/// [`CodeAction::SelectionSynced`] / [`CodeAction::LspTyped`].
 	pub fn type_text(self, doc: &mut stencil_ui::Document, s: &str) {
 		crate::input::type_text(doc, self.root, s);
 	}
@@ -369,6 +369,11 @@ pub enum CodeAction {
 	Stage(String),
 	/// The carets or selections changed.
 	SelectionChanged,
+	/// The carets changed without a user move (an edit's own echo or a
+	/// deferred reveal): sync host facts without cancelling predictions.
+	SelectionSynced,
+	/// An IME composition (preedit) started or changed.
+	Preedit,
 	/// The user tried to edit a read-only document.
 	Refused,
 	/// Plays a haptic feel for a meaningful moment.

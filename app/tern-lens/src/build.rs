@@ -41,6 +41,15 @@ fn props<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
 		.collect()
 }
 
+/// A command's uppercase heading in sentence case, changing only ASCII.
+pub(crate) fn sentence_case(heading: &str) -> String {
+	let mut label = heading.to_ascii_lowercase();
+	if let Some(first) = label.get_mut(..1) {
+		first.make_ascii_uppercase();
+	}
+	label
+}
+
 /// A span of `t` styled with the tokens `s` (`""` for plain).
 pub fn span(t: impl Into<String>, s: &str) -> Span {
 	let mut out = Map::new();

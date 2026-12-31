@@ -9,8 +9,6 @@
 //! `#rrggbb` field beside a swatch ([`color`]). Folders and extension
 //! libraries come from the native open dialog (`picked` takes its answer).
 
-use std::rc::Rc;
-
 use stencil_db::sqlite::ident::Quotes;
 use stencil_i18n::tr;
 use stencil_kit::{
@@ -1061,10 +1059,26 @@ pub(super) fn select<T: Clone + PartialEq + 'static>(
 		.find(|(v, _)| *v == current)
 		.map_or_default(|&(_, name)| name)
 		.to_owned();
-	let options: Rc<[(T, String)]> = options
+	let options: Vec<_> = options
 		.iter()
 		.map(|(v, name)| (v.clone(), (*name).to_owned()))
 		.collect();
+	select_with(doc, prefs, sec, label, hint, shown, move |_| options.clone(), get, set);
+}
+
+/// Resolve choices when the menu opens. The returned label can be updated
+/// without replacing the button or dismissing an open menu.
+pub(super) fn select_with<T: Clone + PartialEq + 'static>(
+	doc: &mut Document,
+	prefs: kit::Prefs,
+	sec: NodeId,
+	label: &str,
+	hint: &str,
+	shown: String,
+	options: impl Fn(&TernPrefsModel) -> Vec<(T, String)> + 'static,
+	get: Get<Settings, T>,
+	set: Set<Settings, T>,
+) -> NodeId {
 	let ctl = row(doc, prefs, sec, label, hint);
 	let mut value = NodeId::default();
 	let btn = doc.create(Tag::Button);
@@ -1076,11 +1090,10 @@ pub(super) fn select<T: Clone + PartialEq + 'static>(
 	);
 	doc.on(btn, EventKind::Click, move |doc: &mut Document, ev: &mut Event| {
 		let anchor = ev.current;
-		let current = super::with_model(doc, prefs, |m| get(&m.settings));
-		let items = options
-			.iter()
+		let (current, choices) = super::with_model(doc, prefs, |m| (get(&m.settings), options(m)));
+		let items = choices
+			.into_iter()
 			.map(|(v, name)| {
-				let (v, name) = (v.clone(), name.clone());
 				let item = MenuItem::new(name.clone());
 				let item = if v == current {
 					item.lead(Icon::Check)
@@ -1098,6 +1111,7 @@ pub(super) fn select<T: Clone + PartialEq + 'static>(
 			menus::toggle_below(app, anchor, items);
 		});
 	});
+	value
 }
 
 /// A color setting's getter and setter.

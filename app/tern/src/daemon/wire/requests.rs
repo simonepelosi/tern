@@ -24,6 +24,46 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// A keyed event, packed once. The link assigns its number in dequeue
+/// order, when it knows whether the current host understands receipts.
+pub(in crate::daemon) struct PluginInput(request::PluginUiInput);
+
+impl PluginInput {
+	pub(in crate::daemon) fn new(
+		pane: u64,
+		input: &tern_plugins::replica::UiInput,
+	) -> io::Result<Self> {
+		let event = input
+			.event
+			.encode()
+			.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+		Ok(Self(request::PluginUiInput {
+			pane,
+			epoch: input.epoch,
+			headless: input.headless,
+			event: event.into(),
+			..Default::default()
+		}))
+	}
+
+	pub(super) fn kind(mut self, writer: u64, sequence: u64) -> request::Kind {
+		self.0.writer = writer;
+		self.0.sequence = sequence;
+		request::Kind::PluginUiInput(self.0)
+	}
+
+	/// Reserve the packet and room for its protobuf envelope and ids.
+	#[cfg(native)]
+	pub(in crate::daemon) fn reservation(&self) -> usize {
+		self.0.event.len() + 64
+	}
+
+	#[cfg(native)]
+	pub(in crate::daemon) fn encode(self, writer: u64, sequence: u64) -> Vec<u8> {
+		pb::Request { kind: Some(self.kind(writer, sequence)) }.encode_to_vec()
+	}
+}
+
 /// What a window asks the daemon (not `Eq`: [`Request::Screen`] input
 /// carries coordinates as floats).
 #[derive(Clone, Debug, PartialEq)]
@@ -479,9 +519,13 @@ pub enum Request {
 	/// An epoch-pinned input from a direct pane replica.
 	PluginUiInput {
 		/// Target service pane.
-		pane:  u64,
+		pane:     u64,
 		/// Key, event and the instance epoch it came from.
-		input: tern_plugins::replica::UiInput,
+		input:    tern_plugins::replica::UiInput,
+		/// A remote link, stable across reconnects.
+		writer:   u64,
+		/// Increasing in send order on that link; zero for untracked input.
+		sequence: u64,
 	},
 	/// One step of a connection-private view of a built-in bundle
 	/// (`tern_plugins::replica::ViewOp`, postcard) for a window without a
@@ -635,7 +679,7 @@ pub enum Request {
 	/// This window starts Tern again when a restart asks (right after its
 	/// hello): only windows that said so get [`Reply::Relaunch`]es.
 	Relaunches,
-	/// Pane `pane`'s mirror names blobs `ids` in its `image` nodes but
+	/// Pane `pane`'s mirror names blobs `ids` in its nodes but
 	/// neither holds them nor finds them in the window machine's blob cache
 	/// (sent while the window was away, to another pane, or before a
 	/// restart): the daemon answers each it holds or finds in its own blob

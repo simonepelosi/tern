@@ -338,6 +338,12 @@ pub fn series_path(
 /// A chart axis range, in increasing value order.
 pub type Range = [f64; 2];
 
+/// Padding and zooming can extend a logarithmic axis beyond either end
+/// of the positive, finite values the scale can map.
+fn log_bound(exponent: f64) -> f64 {
+	10f64.powf(exponent).clamp(f64::from_bits(1), f64::MAX)
+}
+
 /// An axis mapping a linear or logarithmic domain to pixel coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scale {
@@ -370,9 +376,19 @@ impl Scale {
 		let t = f64::from((px - self.from) / (self.to - self.from));
 		if self.log {
 			let (a, b) = (self.range[0].log10(), self.range[1].log10());
-			10f64.powf(a + t * (b - a))
+			log_bound(a + t * (b - a))
 		} else {
 			self.range[0] + t * (self.range[1] - self.range[0])
+		}
+	}
+
+	/// Rounding near the ends of the log domain can map both bounds to
+	/// one value. Keep the last usable span so the next gesture can undo it.
+	fn with_span(&self, range: Range) -> Range {
+		if !self.log || range[0].log10() < range[1].log10() {
+			range
+		} else {
+			self.range
 		}
 	}
 
@@ -381,7 +397,7 @@ impl Scale {
 		let at = self.value(px);
 		if self.log {
 			let (a, b, c) = (self.range[0].log10(), self.range[1].log10(), at.log10());
-			[10f64.powf(c - (c - a) * factor), 10f64.powf(c + (b - c) * factor)]
+			self.with_span([log_bound(c - (c - a) * factor), log_bound(c + (b - c) * factor)])
 		} else {
 			[at - (at - self.range[0]) * factor, at + (self.range[1] - at) * factor]
 		}
@@ -389,7 +405,7 @@ impl Scale {
 
 	/// Return the range after dragging content by the given pixels.
 	pub fn panned(&self, dpx: f32) -> Range {
-		[self.value(self.from - dpx), self.value(self.to - dpx)]
+		self.with_span([self.value(self.from - dpx), self.value(self.to - dpx)])
 	}
 }
 
@@ -409,7 +425,8 @@ pub fn extent(values: impl IntoIterator<Item = f64>, log: bool) -> Option<Range>
 pub fn padded(range: Option<Range>, log: bool) -> Range {
 	let [lo, hi] = range.unwrap_or(if log { [1.0, 10.0] } else { [0.0, 1.0] });
 	if log {
-		let (lo, hi) = (lo.max(1e-3), hi.max(1e-3));
+		let hi = if hi > 0.0 { hi } else { 1e-3 };
+		let lo = if lo > 0.0 { lo } else { hi.min(1e-3) };
 		let (a, b) = (lo.log10(), hi.log10());
 		let (a, b) = if (b - a).abs() < 1e-12 {
 			(a - 1.0, b + 1.0)
@@ -417,7 +434,7 @@ pub fn padded(range: Option<Range>, log: bool) -> Range {
 			(a, b)
 		};
 		let m = (b - a) * 0.04;
-		return [10f64.powf(a - m), 10f64.powf(b + m)];
+		return [log_bound(a - m), log_bound(b + m)];
 	}
 	if (hi - lo).abs() < f64::EPSILON * hi.abs().max(1.0) {
 		let d = if lo == 0.0 { 1.0 } else { lo.abs() * 0.1 };
@@ -443,27 +460,37 @@ pub fn nice_step(raw: f64) -> f64 {
 	n * p
 }
 
+/// Maximum intervals worth drawing along one axis.
+const MAX_INTERVALS: usize = 1000;
+
 /// Evenly spaced, rounded axis ticks with a convenient 1, 2 or 5 step.
 pub fn nice_ticks(lo: f64, hi: f64, max: usize) -> Vec<f64> {
 	if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
 		return Vec::new();
 	}
 	let step = nice_step((hi - lo) / max.max(2) as f64);
+	if !step.is_finite() || step <= 0.0 {
+		return Vec::new();
+	}
 	let first = (lo / step).ceil();
 	let last = (hi / step).floor();
-	if last - first > 1000.0 || last < first {
+	if last - first > MAX_INTERVALS as f64 || last < first {
 		return Vec::new();
 	}
 	let scale = 10f64.powi((-step.log10().floor()).max(0.0) as i32 + 1);
 	let mut ticks = Vec::new();
 	for k in 0..=(last - first) as usize {
 		let v = (first + k as f64) * step;
-		let v = if scale > 1.0 {
-			(v * scale).round() / scale
+		let scaled = v * scale;
+		let v = if scaled.is_finite() {
+			scaled.round() / scale
 		} else {
 			v
 		};
-		ticks.push(if v.abs() < step * 1e-9 { 0.0 } else { v });
+		let v = if v.abs() < step * 1e-9 { 0.0 } else { v };
+		if (lo..=hi).contains(&v) && ticks.last() != Some(&v) {
+			ticks.push(v);
+		}
 	}
 	ticks
 }
@@ -493,17 +520,20 @@ pub const fn civil_from_days(days: i64) -> (i64, u32, u32) {
 	(year, month, day)
 }
 
-/// Calendar-aligned ticks in seconds since the Unix epoch.
+/// Calendar-aligned ticks in seconds since the Unix epoch. Returns no
+/// ticks outside the range where `f64` can distinguish whole seconds.
 pub fn time_ticks(lo: f64, hi: f64, max: usize) -> Vec<f64> {
 	const TIME_STEPS: [f64; 19] = [
 		1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0,
 		10_800.0, 21_600.0, 43_200.0, 86_400.0, 604_800.0,
 	];
 	const MONTH_STEPS: [u32; 5] = [1, 2, 3, 6, 12];
-	if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
+	const EXACT_SECONDS: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64;
+	if !(lo >= -EXACT_SECONDS && lo < hi && hi <= EXACT_SECONDS) {
 		return Vec::new();
 	}
-	let raw = (hi - lo) / max.max(2) as f64;
+	let max = max.clamp(2, MAX_INTERVALS);
+	let raw = (hi - lo) / max as f64;
 	if raw < 1.0 {
 		return nice_ticks(lo, hi, max);
 	}
@@ -513,60 +543,69 @@ pub fn time_ticks(lo: f64, hi: f64, max: usize) -> Vec<f64> {
 		} else {
 			0.0
 		};
-		let mut i = ((lo - origin) / step).ceil();
-		let mut ticks = Vec::new();
-		while origin + i * step <= hi && ticks.len() <= max * 2 {
-			ticks.push(origin + i * step);
-			i += 1.0;
-		}
-		return ticks;
+		let first = ((lo - origin) / step).ceil();
+		return (0..=max)
+			.map(|i| origin + (first + i as f64) * step)
+			.take_while(|&t| t <= hi)
+			.filter(|&t| t >= lo)
+			.collect();
 	}
 	let months = raw / (30.44 * 86_400.0);
 	let step = match MONTH_STEPS.iter().find(|m| f64::from(**m) >= months) {
-		Some(m) => *m,
-		None => 12 * nice_step(months / 12.0).max(1.0) as u32,
+		Some(m) => i64::from(*m),
+		None => 12 * nice_step(months / 12.0).max(1.0) as i64,
 	};
 	let (y, m, _) = civil_from_days((lo / 86_400.0).floor() as i64);
-	let mut index = y * 12 + i64::from(m - 1);
-	index = index.div_euclid(i64::from(step)) * i64::from(step);
+	let first = (y * 12 + i64::from(m - 1)).div_euclid(step) * step;
 	let mut ticks = Vec::new();
-	loop {
+	// Allow for the partial first month and unequal month lengths. Bound
+	// the candidates, not just the ticks that fall inside the range.
+	for i in 0..=2 * max {
+		let index = first + i as i64 * step;
 		let (year, month) = (index.div_euclid(12), (index.rem_euclid(12) + 1) as u32);
 		let t = days_from_civil(year, month, 1) as f64 * 86_400.0;
-		if t > hi || ticks.len() > max * 2 {
+		if t > hi {
 			break;
 		}
 		if t >= lo {
 			ticks.push(t);
 		}
-		index += i64::from(step);
 	}
 	ticks
 }
 
 /// Logarithmic axis ticks, including intermediate 2 and 5 for short spans.
 pub fn log_ticks(lo: f64, hi: f64, max: usize) -> Vec<f64> {
-	if !(lo > 0.0 && hi > lo) {
+	if !(lo > 0.0 && hi > lo && hi.is_finite()) {
 		return Vec::new();
 	}
+	// Finite positive endpoints bound these exponents to -324..=309.
 	let (a, b) = (lo.log10().floor() as i32, hi.log10().ceil() as i32);
 	let decades = (b - a).max(1) as usize;
 	let every = decades.div_ceil(max.max(1)).max(1);
 	let mut ticks = Vec::new();
 	for e in (a..=b).step_by(every) {
-		let base = 10f64.powi(e);
+		// Multiply in the normal range first. At e = -324 the decade
+		// alone rounds to zero, but five times that decade is visible.
+		let subnormal = e < f64::MIN_10_EXP;
+		let base = 10f64.powf(f64::from(if subnormal { e + 308 } else { e }));
 		let mults: &[f64] = if decades < 3 {
 			&[1.0, 2.0, 5.0]
 		} else {
 			&[1.0]
 		};
 		for m in mults {
-			let v = base * m;
-			if v >= lo * (1.0 - 1e-9) && v <= hi * (1.0 + 1e-9) {
-				ticks.push(v);
+			let v = if subnormal {
+				base * m / 1e308
+			} else {
+				base * m
+			};
+			if v.is_finite() && v >= lo * (1.0 - 1e-9) && v <= hi * (1.0 + 1e-9) {
+				ticks.push(v.clamp(lo, hi));
 			}
 		}
 	}
+	ticks.dedup();
 	ticks
 }
 
@@ -785,6 +824,67 @@ impl RetainedComponent for Meter {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn padded_log_axes_keep_extreme_values_and_ticks_on_screen() {
+		for data in [[0.01, 1e305], [f64::from_bits(1), f64::MAX], [1e-312, 1e-310], [f64::MAX; 2]] {
+			let range @ [lo, hi] = padded(extent(data, true), true);
+			assert!(0.0 < lo && lo <= data[0] && data[1] <= hi && hi.is_finite());
+			let axis = Scale { range, log: true, from: 0.0, to: 400.0 };
+			let ticks = log_ticks(lo, hi, 6);
+			assert!(!ticks.is_empty() && ticks.len() <= 7, "{range:?}: {ticks:?}");
+			assert!(ticks.is_sorted_by(|a, b| a < b));
+			for v in ticks.into_iter().chain(data) {
+				assert!((axis.from..=axis.to).contains(&axis.px(v)), "{range:?}: {v}");
+			}
+			let [a, b] = axis.zoomed(200.0, 2.0);
+			assert!(a > 0.0 && a <= lo && hi <= b && b.is_finite());
+		}
+	}
+
+	#[test]
+	fn the_smallest_log_span_keeps_both_ticks_and_can_zoom_back_out() {
+		let data = [f64::from_bits(1), f64::from_bits(2)];
+		let range = padded(extent(data, true), true);
+		assert_eq!(range, data);
+		assert_eq!(log_ticks(range[0], range[1], 6), data);
+		let axis = Scale { range, log: true, from: 0.0, to: 400.0 };
+		let zoomed = Scale { range: axis.zoomed(axis.from, 0.5), ..axis };
+		assert_eq!(zoomed.range, data);
+		assert_eq!(data.map(|v| zoomed.px(v)), [axis.from, axis.to]);
+		assert!(zoomed.zoomed(axis.from, 2.0)[1] > data[1]);
+		assert_eq!(axis.panned(400.0), data);
+	}
+
+	#[test]
+	fn log_ticks_keep_short_decades_and_exclude_overflowing_multiples() {
+		assert_eq!(log_ticks(1.0, 20.0, 6), [1.0, 2.0, 5.0, 10.0, 20.0]);
+		assert_eq!(log_ticks(1e308, f64::MAX, 6), [1e308]);
+		assert!(log_ticks(0.01, f64::INFINITY, 6).is_empty());
+		assert!(log_ticks(f64::NAN, 10.0, 6).is_empty());
+	}
+
+	#[test]
+	fn time_ticks_align_to_weeks_and_leap_year_months() {
+		const DAY: f64 = 86_400.0;
+		assert_eq!(time_ticks(0.0, 14.0 * DAY, 2), [4.0 * DAY, 11.0 * DAY]);
+		let date = |month, day| days_from_civil(2024, month, day) as f64 * DAY;
+		assert_eq!(time_ticks(date(1, 20), date(4, 2), 4), [date(2, 1), date(3, 1), date(4, 1)]);
+		assert_eq!(time_ticks(-0.5, 0.5, 2), [-0.5, 0.0, 0.5]);
+	}
+
+	#[test]
+	fn time_ticks_bound_calendar_arithmetic_and_sampling() {
+		for (lo, hi) in [(8e23, 9e23), (-9e23, -8e23), (0.0, f64::INFINITY)] {
+			assert!(time_ticks(lo, hi, 6).is_empty());
+		}
+		// Even an interval wider than u32::MAX months aligns to year zero.
+		assert_eq!(time_ticks(-9e15, 9e15, 2), [days_from_civil(0, 1, 1) as f64 * 86_400.0]);
+		let ticks = time_ticks(0.0, 3600.0, usize::MAX);
+		assert_eq!((ticks.first(), ticks.last()), (Some(&0.0), Some(&3600.0)));
+		assert!(ticks.len() <= MAX_INTERVALS + 1 && ticks.is_sorted_by(|a, b| a < b));
+		assert!(time_ticks(0.0, f64::from_bits(1), 2).is_empty());
+	}
 
 	#[test]
 	fn part_gaps_follow_the_inherited_width_without_scaling_it_to_the_part() {

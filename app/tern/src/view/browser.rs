@@ -14,14 +14,15 @@
 //! page back and forward and ⌘R (PCs Ctrl+R, F5) reloads it ([`run`]); a
 //! page asking for a new window gets
 //! a browser block beside, keeping its data in the opener's website data
-//! store. The profile chip in the address bar names the block's store and
-//! switches it ([`super::webdata`]; macOS and Linux). ⌥⌘I and F12 open the
-//! focused block's Web Inspector ([`inspect`]): in a window of its own, or (WPE
-//! WebKit) as a page in a browser block beside, or a toast says where to
-//! inspect it instead (iOS, the web). The page zooms with the font size (⌘+ ⌘−)
-//! as everything in panes does ([`super::zoom`]), a browser's page zoom, times
-//! its own: a pinch over the page zooms it alone, kept with the block's page
-//! ([`super::zoom::magnify_page`]).
+//! store (a popup the user asked for opens in a window of `WebView2`'s own on
+//! Windows, [`sync`]). The profile chip in the address bar names the block's
+//! store and switches it ([`super::webdata`]; macOS and Linux). ⌥⌘I and F12
+//! open the focused block's Web Inspector ([`inspect`]): in a window of its
+//! own, or (WPE WebKit) as a page in a browser block beside, or a toast says
+//! where to inspect it instead (iOS, the web). The page zooms with the font
+//! size (⌘+ ⌘−) as everything in panes does ([`super::zoom`]), a browser's page
+//! zoom, times its own: a pinch over the page zooms it alone, kept with the
+//! block's page ([`super::zoom::magnify_page`]).
 //!
 //! Text typed into an address field that is no address is searched on Google
 //! ([`POLICY`]), and goes to Google for the searches it predicts
@@ -1206,7 +1207,10 @@ const fn sheet_covers(_: &Tern) -> bool {
 /// to the focused browser block's page unless its address field, the find
 /// bar, an overlay or a key sequence under way holds it, else back to the
 /// document. Browser pages zoom by the
-/// font size's `--tn-zoom` times the block's own page zoom.
+/// font size's `--tn-zoom` times the block's own page zoom. A block's pages,
+/// shown or not, may open popups of their own (sign-in ones need their
+/// `window.opener`) unless scripts drive it: those only report them
+/// ([`new_window`]).
 pub fn sync(app: &mut Tern) {
 	let _span = tracing::trace_span!("browser_sync").entered();
 	// The find bar floating over the focused block keeps the keys it holds,
@@ -1240,11 +1244,13 @@ pub fn sync(app: &mut Tern) {
 	for (id, &web) in stage.registered_entries::<Browser>() {
 		let want = !overlay && !away && focus == Some(id) && ui.focused() != Some(web.field());
 		let tabs = session.pane(id).and_then(Pane::tabs);
+		let driven = automation.drives(id);
 		web.with(ui, |ui, view| {
-			view.allow_transfers(peers && !automation.drives(id));
+			view.allow_transfers(peers && !driven);
 			let shown = view.page();
 			for (tab, page) in view.pages() {
 				ui.web_focus(page, want && page == shown);
+				ui.set_web_popups(page, !driven);
 				let own = tabs
 					.and_then(|tabs| tabs.get(tab))
 					.map_or(1.0, |page| page.zoom);
@@ -1513,5 +1519,38 @@ mod tests {
 		Command::FontUp.run(&mut app);
 		assert!(app.session.settings.font_size > font);
 		assert_eq!(zoom(&mut app), factor(&app) * 1.5, "⌘+ still zooms it with the window");
+	}
+
+	/// Sign-in popups need windows of the engine's own, but none may open
+	/// from a block a script works in: driving it takes them from every tab,
+	/// not only the one the script sees.
+	#[cfg(native)]
+	#[test]
+	fn a_blocks_tabs_open_popups_of_their_own_only_while_no_script_drives_it() {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Default::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let id = app.session.new_browser("https://a.example/", Where::Tab);
+		assert!(app.session.open_web_tab(id, "https://b.example/", 0));
+		app.render();
+		let popups = |app: &mut Tern| -> Vec<bool> {
+			sync(app);
+			web(app, id)
+				.and_then(|web| web.view(&app.ui))
+				.expect("the block's view")
+				.pages()
+				.map(|(_, page)| app.ui.web_slot(page).expect("its web view").popups)
+				.collect()
+		};
+		let lua = mlua::Lua::new();
+		let script = |app: &mut Tern, op: &serde_json::Value| {
+			super::super::automation::call(app, &lua, 1, op);
+			app.automation.drives(id)
+		};
+		assert_eq!(popups(&mut app), [true, true]);
+		let drive = serde_json::json!({ "op": "dialogs", "block": id, "policy": "default" });
+		assert!(script(&mut app, &drive));
+		assert_eq!(popups(&mut app), [false, false], "nor does the tab out of sight");
+		assert!(!script(&mut app, &serde_json::json!({ "op": "release", "block": id })));
+		assert_eq!(popups(&mut app), [true, true], "the pages are the user's again");
 	}
 }

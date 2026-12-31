@@ -900,18 +900,28 @@ fn elevation_grid<'a>(node: impl Fields<'a>, textured: bool) -> Result<Polys, No
 
 /// Fractions of the cumulative length along `points` (by index when it has
 /// no length).
-fn arc_fractions<T: Copy>(points: &[T], distance: impl Fn(T, T) -> f32) -> Vec<f32> {
+fn arc_fractions<T: Copy>(
+	points: &[T],
+	distance: impl Fn(T, T) -> f32,
+) -> Result<Vec<f32>, Nothing> {
 	let mut acc = vec![0.0f32];
 	for &[a, b] in points.array_windows() {
 		let last = acc[acc.len() - 1];
 		acc.push(last + distance(a, b));
 	}
 	let total = acc[acc.len() - 1];
+	if !total.is_finite() {
+		return Err(Nothing::Invalid);
+	}
 	let n = (points.len().max(2) - 1) as f32;
-	acc.iter()
-		.enumerate()
-		.map(|(i, &d)| if total > 0.0 { d / total } else { i as f32 / n })
-		.collect()
+	for (i, d) in acc.iter_mut().enumerate() {
+		*d = if total > 0.0 {
+			*d / total
+		} else {
+			i as f32 / n
+		};
+	}
+	Ok(acc)
 }
 
 /// Whether spine points `a` and `b` are the same point.
@@ -932,7 +942,7 @@ fn coincident(a: Vec3, b: Vec3) -> bool {
 ///   it, or an open end) takes the previous point's Z; the points before the
 ///   first defined Z take that one. Each Z is flipped when it points against
 ///   the previous one.
-fn spine_frames(spine: &[Vec3], closed: bool) -> Vec<Mat3> {
+fn spine_frames(spine: &[Vec3], closed: bool) -> Result<Vec<Mat3>, Nothing> {
 	let n = spine.len();
 	let mut points: Vec<Vec3> = Vec::with_capacity(n);
 	let mut at = Vec::with_capacity(n);
@@ -948,18 +958,23 @@ fn spine_frames(spine: &[Vec3], closed: bool) -> Vec<Mat3> {
 		.iter()
 		.map(|p| p.distance(origin))
 		.fold(0.0f32, f32::max);
+	// Even points with finite lengths can be too far apart to normalize.
+	if !reach.is_finite() {
+		return Err(Nothing::Invalid);
+	}
 	let first_dir = points.get(1).map_or(Vec3::Y, |&p| (p - origin).normalize());
-	let collinear = points
-		.iter()
-		.all(|&p| (p - origin).cross(first_dir).length() <= 1e-6 * reach);
+	let collinear = m < 3
+		|| points
+			.iter()
+			.all(|&p| (p - origin).cross(first_dir).length() <= 1e-6 * reach);
 	if collinear {
 		let span = spine[n - 1] - spine[0];
 		let dir = if span.length() > 1e-6 * reach {
-			span.normalize()
+			span.try_normalize().ok_or(Nothing::Invalid)?
 		} else {
 			first_dir
 		};
-		return vec![Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, dir)); n];
+		return Ok(vec![Mat3::from_quat(Quat::from_rotation_arc(Vec3::Y, dir)); n]);
 	}
 	let end = |i: usize| i == 0 || i == m - 1;
 	let y_axis = |i: usize| {
@@ -989,8 +1004,8 @@ fn spine_frames(spine: &[Vec3], closed: bool) -> Vec<Mat3> {
 		} else {
 			(points[i + 1] - points[i], points[i - 1] - points[i])
 		};
-		let z = a.cross(b);
-		(z.length() > 1e-6 * a.length() * b.length()).then(|| z.normalize())
+		let z = a.try_normalize()?.cross(b.try_normalize()?);
+		(z.length() > 1e-6).then(|| z.normalize())
 	};
 	let first_z = (0..m).find_map(z_axis).unwrap_or(Vec3::Z);
 	let mut previous: Option<Vec3> = None;
@@ -1010,7 +1025,7 @@ fn spine_frames(spine: &[Vec3], closed: bool) -> Vec<Mat3> {
 		// "The SCP for the first and last points is the same."
 		frames[m - 1] = frames[0];
 	}
-	at.into_iter().map(|k| frames[k]).collect()
+	Ok(at.into_iter().map(|k| frames[k]).collect())
 }
 
 /// `Extrusion`: the cross-section swept along the spine, scaled and
@@ -1045,6 +1060,13 @@ fn extrusion<'a>(node: impl Fields<'a>, textured: bool) -> Result<Polys, Nothing
 	if nc < 2 || ns < 2 || nc.checked_mul(ns).is_none_or(|n| n > MAX_POINTS) {
 		return Err(Nothing::Invalid);
 	}
+	// Check after narrowing to f32. The coincidence tests need finite
+	// squared lengths too, or distinct points can compare as ∞ ≤ ∞.
+	if spine.iter().any(|p| !p.length_squared().is_finite())
+		|| cross.iter().any(|p| !p.length_squared().is_finite())
+	{
+		return Err(Nothing::Invalid);
+	}
 	let scales = vec2s(node.nums(b"scale").0);
 	if scales[..scales.len().min(ns)]
 		.iter()
@@ -1076,7 +1098,9 @@ fn extrusion<'a>(node: impl Fields<'a>, textured: bool) -> Result<Polys, Nothing
 	};
 	let closed_spine = coincident(spine[0], spine[ns - 1]);
 	let closed_cross = cross[0].distance(cross[nc - 1]) <= 1e-6 * (1.0 + cross[0].length());
-	let frames = spine_frames(&spine, closed_spine);
+	let u = arc_fractions(&cross, Vec2::distance)?;
+	let v = arc_fractions(&spine, Vec3::distance)?;
+	let frames = spine_frames(&spine, closed_spine)?;
 	let mut polys = Polys {
 		points: Vec::with_capacity(nc * ns),
 		uvs: textured.then(Vec::new),
@@ -1117,8 +1141,6 @@ fn extrusion<'a>(node: impl Fields<'a>, textured: bool) -> Result<Polys, Nothing
 		}
 		polys.weld = Some(weld);
 	}
-	let u = arc_fractions(&cross, |a, b| a.distance(b));
-	let v = arc_fractions(&spine, |a, b| a.distance(b));
 	let face = |polys: &mut Polys, corners: &[(usize, Vec2)]| {
 		for &(p, uv) in corners {
 			polys.corners.push(p as u32);
@@ -1167,6 +1189,17 @@ fn extrusion<'a>(node: impl Fields<'a>, textured: bool) -> Result<Polys, Nothing
 mod tests {
 	use super::{super::syntax, *};
 	use crate::Input;
+
+	#[test]
+	fn large_bend_keeps_the_normal_of_the_spine_plane() {
+		let spine = [Vec3::ZERO, Vec3::Y * 1e12, Vec3::new(0.0, 1e12, 1e12)];
+		let Ok(frames) = spine_frames(&spine, false) else {
+			panic!("finite spine")
+		};
+		for frame in frames {
+			assert!(frame.z_axis.abs_diff_eq(Vec3::X, 1e-5));
+		}
+	}
 
 	/// Builds (textured) the geometry node written in `text`.
 	fn built(text: &str) -> Built {

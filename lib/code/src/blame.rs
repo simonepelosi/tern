@@ -488,7 +488,7 @@ impl CodeView {
 		let card_root = ui.create(Tag::Div);
 		ui.append(root, card_root);
 		ui!(patch ui, card_root =>
-			<div class="ed-blame-card" role="dialog" aria-label="Git blame commit">
+			<div class="ed-blame-card" role="dialog" aria-label={stencil_i18n::tr!("blame.commit")}>
 				<div ref={&mut head} class="ed-blame-head">
 					<span ref={&mut author} class="ed-blame-author"/>
 				</div>
@@ -526,7 +526,7 @@ impl CodeView {
 			ui.add_class(actions, "ed-blame-actions");
 			let open_btn = ui.create(Tag::Button);
 			ui.add_class(open_btn, "ed-hb");
-			ui.append_text(open_btn, "Open Commit");
+			ui.append_text(open_btn, &stencil_i18n::tr!("blame.open_commit"));
 			ui.append(actions, open_btn);
 			let sha_open = full_sha.clone();
 			ui.on_event(open_btn, EventKind::Click, move |ui, _| {
@@ -541,7 +541,7 @@ impl CodeView {
 			let copy_btn = ui.create(Tag::Button);
 			ui.add_class(copy_btn, "ed-hb");
 			ui.add_class(copy_btn, "quiet");
-			ui.append_text(copy_btn, "Copy SHA");
+			ui.append_text(copy_btn, &stencil_i18n::tr!("blame.copy_sha"));
 			ui.append(actions, copy_btn);
 			let sha_copy = full_sha;
 			ui.on_event(copy_btn, EventKind::Click, move |ui, _| {

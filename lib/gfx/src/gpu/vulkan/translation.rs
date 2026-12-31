@@ -1,16 +1,16 @@
-//! What naga made of a shader's WGSL, kept between launches in the shared
-//! store ([`crate::gpu::cache`]): that a source parsed and validated
-//! ([`source_key`]) and each stage's SPIR-V ([`stage_key`]). A launch whose
-//! shaders were translated before neither parses nor translates them; the
-//! parse waits for the first stage the store lacks. Only what naga accepted
-//! is kept, so a bad source, entry point or override still fails as it did.
+//! Each stage's SPIR-V ([`stage_key`]), kept between launches in the shared
+//! store ([`crate::gpu::cache`]).
 
 use std::{hash::Hasher as _, path::Path};
 
 use naga::{ShaderStage, back::spv};
 use stencil_hash::StableHasher;
 
-use crate::gpu::{cache::Key, shader::NAGA};
+use crate::gpu::{
+	cache::Key,
+	kept::{SourceId, effective, stage_number},
+	shader::NAGA,
+};
 
 /// Bumped whenever the entries' layout, or what the Vulkan backend does to
 /// naga's output (`compile_module`), changes: the writer's options and
@@ -23,42 +23,6 @@ const MAGIC: u32 = 0x0723_0203;
 /// Words of a SPIR-V module's header, the least a module holds.
 const HEADER_WORDS: usize = 5;
 
-/// A 128-bit digest of a WGSL source, computed once per shader for its keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SourceId([u64; 2]);
-
-impl SourceId {
-	/// The digest of `source`.
-	pub fn of(source: &str) -> Self {
-		let digest = |seed: u64| {
-			let mut hasher = StableHasher::with_seed(seed);
-			hasher.write(&(source.len() as u64).to_le_bytes());
-			hasher.write(source.as_bytes());
-			hasher.finish()
-		};
-		Self([digest(0), digest(1)])
-	}
-}
-
-/// The key of the mark that `source` parsed and validated.
-pub fn source_key(source: SourceId) -> Key {
-	Key::new("wgsl", &(FORMAT, NAGA, source))
-}
-
-/// Whether `dir` holds the mark that `source` parsed and validated.
-pub fn validated(source: SourceId, dir: &Path) -> bool {
-	source_key(source).load(dir).is_some()
-}
-
-/// Marks in `dir` that `source` parsed and validated, off the caller's
-/// thread.
-pub fn store_validated(source: SourceId, dir: &Path) {
-	let dir = dir.to_path_buf();
-	stencil_thread::pool(stencil_thread::Qos::Background).spawn(move || {
-		source_key(source).store(&dir, &[]);
-	});
-}
-
 /// The key of the SPIR-V of `source`'s `entry` for `stage`, its overrides
 /// at `constants` (a later value of a name wins), written with `options`
 /// (all of them, as their `Debug` form tells them: deterministic while
@@ -70,26 +34,9 @@ pub fn stage_key(
 	constants: &[(&str, f64)],
 	options: &spv::Options<'_>,
 ) -> Key {
-	let mut effective: Vec<(&str, u64)> = constants
-		.iter()
-		.enumerate()
-		.filter(|&(at, &(name, _))| !constants[at + 1..].iter().any(|&(later, _)| later == name))
-		.map(|(_, &(name, value))| (name, value.to_bits()))
-		.collect();
-	effective.sort_unstable_by_key(|&(name, _)| name);
-	let stage = match stage {
-		ShaderStage::Vertex => 0_u8,
-		ShaderStage::Fragment => 1,
-		ShaderStage::Compute => 2,
-		ShaderStage::Task => 3,
-		ShaderStage::Mesh => 4,
-		ShaderStage::RayGeneration => 5,
-		ShaderStage::AnyHit => 6,
-		ShaderStage::ClosestHit => 7,
-		ShaderStage::Miss => 8,
-	};
+	let (stage, constants) = (stage_number(stage), effective(constants));
 	let options = format!("{options:?}");
-	Key::new("spv", &(FORMAT, NAGA, source, stage, entry, effective, options))
+	Key::new("spv", &(FORMAT, NAGA, source, stage, entry, constants, options))
 }
 
 /// The SPIR-V words kept in `dir` for `key`; `None` without an entry or

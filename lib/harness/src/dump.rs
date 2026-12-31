@@ -11,6 +11,7 @@ use std::{borrow::Cow, fmt::Write as _};
 
 use serde::Serialize;
 use serde_json::{Value as Json, json};
+use stencil_hash::HashMap;
 use stencil_math::{DRect, Vec2};
 #[cfg(native)]
 use stencil_ui::a11y::{self, accesskit};
@@ -20,8 +21,13 @@ use stencil_ui::{
 	css::{self, FontFamily, GenericFamily, Keyword, Property, Value},
 };
 
-/// Most elements a `tree` returns.
+/// Most elements inspected in a tree, or returned by a selector.
 const TREE_LIMIT: usize = 4000;
+/// Each visible level adds both an array and an object. Leave room for
+/// the response envelope and fields under `serde_json`'s 128-level limit.
+const TREE_DEPTH: usize = 60;
+/// Full paths take quadratic space down a single branch.
+const OUTLINE_DEPTH: usize = 1024;
 /// Longest text a `tree` element carries (chars).
 const TEXT_LIMIT: usize = 200;
 
@@ -573,60 +579,63 @@ pub struct Outlined {
 	pub none:    bool,
 }
 
-/// Every element under `<body>` in document order, classless ones included,
-/// with a path that tells siblings apart; a `display: none` element stands
-/// for its subtree. `doc` must be flushed.
+/// Elements under `<body>` in document order, classless ones included,
+/// with a path that tells siblings apart. A `display: none` element or one
+/// at the 1024th level stands for its subtree. `doc` must be flushed.
 pub fn outline(doc: &Document) -> Vec<Outlined> {
 	let mut out = Vec::new();
-	outline_into(doc, doc.body(), "", 0, &mut out);
+	let mut stack = Vec::new();
+	outline_children(doc, doc.body(), "", 0, &mut stack);
+	while let Some(item) = stack.pop() {
+		if !item.none && item.depth + 1 < OUTLINE_DEPTH {
+			outline_children(doc, item.node, &item.path, item.depth + 1, &mut stack);
+		}
+		out.push(item);
+	}
 	out
 }
 
-/// Appends `parent`'s element children (and theirs) to `out`.
-fn outline_into(
+/// Push one sibling group in reverse, numbering like tags in document order.
+fn outline_children(
 	doc: &Document,
 	parent: NodeId,
 	prefix: &str,
 	depth: usize,
-	out: &mut Vec<Outlined>,
+	stack: &mut Vec<Outlined>,
 ) {
-	let children: Vec<NodeId> = element_children(doc, parent).collect();
-	let segments: Vec<String> = children.iter().map(|&c| segment(doc, c)).collect();
-	let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-	for s in &segments {
-		*counts.entry(s.as_str()).or_default() += 1;
+	let children: Vec<_> = element_children(doc, parent)
+		.map(|c| (c, segment(doc, c)))
+		.collect();
+	let mut counts = HashMap::<_, usize>::default();
+	if children.len() > 1 {
+		for (_, name) in &children {
+			*counts.entry(name.as_str()).or_default() += 1;
+		}
 	}
-	for (i, &child) in children.iter().enumerate() {
-		let mut path = String::from(prefix);
-		if !path.is_empty() {
+	let duplicates = children.len() > 1 && counts.len() < children.len();
+	let start = stack.len();
+	let mut ordinals = HashMap::<_, usize>::default();
+	for (child, name) in &children {
+		let n = doc.node(*child);
+		let mut path = String::with_capacity(prefix.len() + 1 + name.len());
+		if !prefix.is_empty() {
+			path.push_str(prefix);
 			path.push('>');
 		}
 		let name_at = path.len();
-		path.push_str(&segments[i]);
-		if counts[segments[i].as_str()] > 1 {
-			let tag = doc.node(child).tag();
-			let n = children[..i]
-				.iter()
-				.filter(|&&c| doc.node(c).tag() == tag)
-				.count()
-				+ 1;
-			let _ = write!(path, ":nth-of-type({n})");
+		path.push_str(name);
+		if duplicates {
+			let ordinal = ordinals.entry(n.tag()).or_default();
+			*ordinal += 1;
+			if counts[name.as_str()] > 1 {
+				let _ = write!(path, ":nth-of-type({ordinal})");
+			}
 		}
-		let n = doc.node(child);
 		let none = !n.layout().has_box && n.style().computed.is(Property::Display, Keyword::None);
-		let r = doc.rect_now(child).raw();
-		out.push(Outlined {
-			node: child,
-			path: path.clone(),
-			name_at,
-			depth,
-			rect: [r.x, r.y, r.w, r.h],
-			none,
-		});
-		if !none {
-			outline_into(doc, child, &path, depth + 1, out);
-		}
+		let r = doc.rect_now(*child).raw();
+		stack.push(Outlined { node: *child, path, name_at, depth, rect: [r.x, r.y, r.w, r.h], none });
 	}
+	stack[start..].reverse();
 }
 
 /// Longest own text a [`layout_text`] line quotes (chars).
@@ -748,33 +757,29 @@ fn layout_line(doc: &Document, node: NodeId, label: &str, out: &mut String) {
 /// `tree [selector]`: the visible element tree under `<body>` (boxless
 /// wrappers skipped, their visible descendants lifted), or the visible
 /// elements matching `selector` with their full text.
+/// The tree reports `truncated` when it skips elements beyond the first
+/// 4000 inspected or descendants beyond 60 visible levels.
 ///
 /// # Errors
 /// The selector does not parse.
 pub fn tree_json(doc: &mut Document, selector: Option<&str>) -> Result<Json, String> {
 	// Both forms read one committed layout from the driver.
-	let doc_ref: &Document;
 	if let Some(selector) = selector {
 		let nodes = query(doc, selector)?;
-		doc_ref = doc;
 		let mut total = 0;
 		let mut list = Vec::new();
 		for n in nodes {
-			let r = doc_ref.rect_now(n).raw();
+			let r = doc.rect_now(n).raw();
 			if has_area(r) {
 				total += 1;
 				if list.len() < TREE_LIMIT {
-					list.push(tree_element(doc_ref, n, true, r));
+					list.push(tree_element(doc, n, true, r));
 				}
 			}
 		}
 		return Ok(json!({ "count": total, "nodes": list }));
 	}
-	let mut budget = TREE_LIMIT;
-	doc_ref = doc;
-	let mut tree = Vec::new();
-	tree_into(doc_ref, doc_ref.body(), &mut budget, &mut tree);
-	Ok(json!({ "tree": tree, "truncated": budget == 0 }))
+	Ok(visible_tree(doc))
 }
 
 /// Whether a border box has area.
@@ -782,38 +787,54 @@ const fn has_area(r: stencil_ui::gfx::Rect) -> bool {
 	r.w > 0.0 && r.h > 0.0
 }
 
-/// Appends the visible children of `node` as tree elements to `out`.
-/// `doc` must be flushed. A boxless `display: none` subtree is skipped
-/// whole: nothing under it renders (unlike `display: contents` or
-/// `visibility: hidden`, whose descendants may show).
-fn tree_into(doc: &Document, node: NodeId, budget: &mut usize, out: &mut Vec<Json>) {
-	for &child in &doc.node(node).children {
-		if *budget == 0 {
-			break;
-		}
-		let n = doc.node(child);
-		if n.tag().is_none() || n.pseudo.is_some() {
-			continue;
-		}
-		if !n.layout().has_box && n.style().computed.is(Property::Display, Keyword::None) {
-			continue;
-		}
-		let r = doc.rect_now(child).raw();
-		if has_area(r) {
-			*budget -= 1;
-			let mut value = tree_element(doc, child, false, r);
-			let mut kids = Vec::new();
-			tree_into(doc, child, budget, &mut kids);
-			if !kids.is_empty()
-				&& let Some(map) = value.as_object_mut()
-			{
-				map.insert(String::from("children"), Json::Array(kids));
+/// Each frame resumes one DOM sibling list. Only visible elements start a
+/// new JSON list; a boxless wrapper shares the current one.
+fn visible_tree(doc: &Document) -> Json {
+	let mut stack = vec![(element_children(doc, doc.body()), None)];
+	let mut tree = Vec::new();
+	let mut visited = 0;
+	let mut depth = 0;
+	let mut truncated = false;
+	while let Some((children, _)) = stack.last_mut() {
+		let next = children.next();
+		if let Some(child) = next
+			&& visited < TREE_LIMIT
+		{
+			visited += 1;
+			let n = doc.node(child);
+			if !n.layout().has_box && n.style().computed.is(Property::Display, Keyword::None) {
+				continue;
 			}
-			out.push(value);
+			let r = doc.rect_now(child).raw();
+			let parent = if has_area(r) {
+				if depth == TREE_DEPTH {
+					truncated = true;
+					continue;
+				}
+				depth += 1;
+				Some((tree_element(doc, child, false, r), std::mem::take(&mut tree)))
+			} else {
+				None
+			};
+			stack.push((element_children(doc, child), parent));
 		} else {
-			tree_into(doc, child, budget, out);
+			// Finish open parents even when the visit limit cut the walk short.
+			truncated |= next.is_some();
+			if let Some((mut parent, mut siblings)) = stack.pop().unwrap().1 {
+				depth -= 1;
+				if !tree.is_empty() {
+					parent["children"] = Json::Array(tree);
+				}
+				siblings.push(parent);
+				tree = siblings;
+			}
 		}
 	}
+	// Move the tree into the response without serializing it again.
+	let mut result = serde_json::Map::new();
+	result.insert("tree".into(), Json::Array(tree));
+	result.insert("truncated".into(), Json::Bool(truncated));
+	Json::Object(result)
 }
 
 /// Whether `node` is a text field.
@@ -941,6 +962,106 @@ mod tests {
 		ui.set_style(n, style);
 		ui.append(parent, n);
 		n
+	}
+
+	#[test]
+	fn outline_numbers_like_tags_and_prunes_hidden_descendants() {
+		let mut ui = Document::new();
+		ui.set_viewport(400.0, 300.0, 1.0);
+		let body = ui.body();
+		let first = ui.create(Tag::Div);
+		ui.append(body, first);
+		let span = ui.create(Tag::Span);
+		ui.append(first, span);
+		let hidden = boxed(&mut ui, body, "hidden", "display:none");
+		boxed(&mut ui, hidden, "absent", "width:10px");
+		let last = ui.create(Tag::Div);
+		ui.append(body, last);
+		ui.update(ui.now);
+
+		let rows = outline(&ui);
+		assert_eq!(
+			rows
+				.iter()
+				.map(|e| (e.path.as_str(), e.depth, e.none))
+				.collect::<Vec<_>>(),
+			[
+				("div:nth-of-type(1)", 0, false),
+				("div:nth-of-type(1)>span", 1, false),
+				("div#hidden", 0, true),
+				("div:nth-of-type(3)", 0, false),
+			]
+		);
+		assert_eq!(&rows[1].path[rows[1].name_at..], "span");
+	}
+
+	#[test]
+	fn outline_bounds_deep_paths_and_resumes_at_siblings() {
+		let mut ui = Document::new();
+		let body = ui.body();
+		let mut parent = body;
+		for _ in 0..=OUTLINE_DEPTH {
+			let next = ui.create(Tag::Div);
+			ui.append(parent, next);
+			parent = next;
+		}
+		let tail = ui.create(Tag::Span);
+		ui.append(body, tail);
+		let rows = outline(&ui);
+		assert_eq!(rows.len(), OUTLINE_DEPTH + 1);
+		assert_eq!(rows[OUTLINE_DEPTH - 1].depth, OUTLINE_DEPTH - 1);
+		assert_eq!(rows[OUTLINE_DEPTH].path, "span");
+	}
+
+	#[test]
+	fn tree_counts_boxless_elements_and_finishes_open_parents_at_the_limit() {
+		let mut ui = Document::new();
+		ui.set_viewport(400.0, 300.0, 1.0);
+		let body = ui.body();
+		let parent = boxed(&mut ui, body, "parent", "width:20px;height:20px");
+		boxed(&mut ui, parent, "child", "width:10px;height:10px");
+		ui.update(ui.now);
+		// The dump reads committed boxes. New wrappers have no layout yet.
+		let mut deepest = parent;
+		for _ in 2..TREE_LIMIT {
+			let wrapper = ui.create(Tag::Div);
+			ui.append(deepest, wrapper);
+			deepest = wrapper;
+		}
+		let full = tree_json(&mut ui, None).unwrap();
+		assert_eq!(full["truncated"], json!(false));
+		assert_eq!(full["tree"][0]["children"][0]["id"], "child");
+		let extra = ui.create(Tag::Div);
+		ui.append(deepest, extra);
+		let cut = tree_json(&mut ui, None).unwrap();
+		assert_eq!(cut["truncated"], json!(true));
+		assert_eq!(cut["tree"], full["tree"]);
+	}
+
+	#[test]
+	fn tree_depth_limit_keeps_the_response_readable_and_preserves_siblings() {
+		let mut ui = Document::new();
+		ui.set_viewport(400.0, 300.0, 1.0);
+		let body = ui.body();
+		let mut parent = body;
+		for _ in 0..=TREE_DEPTH {
+			let next = ui.create(Tag::Div);
+			ui.set_style(next, "width:10px;height:10px");
+			ui.append(parent, next);
+			parent = next;
+		}
+		boxed(&mut ui, body, "tail", "width:10px;height:10px");
+		ui.update(ui.now);
+		let tree = tree_json(&mut ui, None).unwrap();
+		let response: Json = serde_json::from_str(&tree.to_string()).unwrap();
+		assert_eq!(response["truncated"], json!(true));
+		assert_eq!(response["tree"][1]["id"], "tail");
+		let mut node = &response["tree"][0];
+		for _ in 1..TREE_DEPTH {
+			node = &node["children"][0];
+		}
+		assert_eq!(node["tag"], "div");
+		assert!(node.get("children").is_none());
 	}
 
 	#[test]

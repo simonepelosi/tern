@@ -1706,6 +1706,39 @@ fn archive_cpio_and_rpm() {
 }
 
 #[test]
+fn deb_counts_retained_tar_padding_and_rejects_duplicate_members() {
+	let tar = pack_tar(&[("a", b"x")]);
+	let compressed = gzip::tests::pack(&tar, None);
+	let package = |extra: Option<(&str, &[u8])>| {
+		let mut entries = vec![
+			("debian-binary", b"2.0\n".as_slice()),
+			("control.tar.gz", &compressed),
+			("data.tar.gz", &compressed),
+		];
+		entries.extend(extra);
+		pack_unix_ar(&entries)
+	};
+	let bytes = package(None);
+	let mut limits = Limits { max_total_size: 2 * tar.len() as u64, ..Limits::DEFAULT };
+	let deb = Archive::open(&bytes, Format::Deb, limits).unwrap();
+	assert_eq!(deb.read("control/a", limits).unwrap().as_ref(), b"x");
+	assert_eq!(deb.read("a", limits).unwrap().as_ref(), b"x");
+	limits.max_total_size -= 1;
+	assert!(matches!(Archive::open(&bytes, Format::Deb, limits), Err(Error::TooLarge(_))));
+	let xz = pack_xz(&tar);
+	for name in ["control.tar.xz", "data.tar.xz"] {
+		let duplicate = package(Some((name, &xz)));
+		assert!(
+			matches!(
+				Archive::open(&duplicate, Format::Deb, Limits::DEFAULT),
+				Err(Error::Malformed(_))
+			),
+			"{name}"
+		);
+	}
+}
+
+#[test]
 fn archive_unix_ar_and_deb() {
 	let ar_bytes = pack_unix_ar(&[("foo.o/", b"\x7fELF"), ("bar.txt/", b"hello ar")]);
 	let ar = Archive::open(&ar_bytes, Format::UnixAr, Limits::DEFAULT).unwrap();

@@ -6,8 +6,8 @@ use std::borrow::Cow;
 
 use stencil_color::Rgba;
 use stencil_css::{
-	Combinator, DeclValue, Property, PseudoClass, Scheme, Value, pack_specificity, parse_selectors,
-	parse_stylesheet, pick_light_dark, resolve_unresolved,
+	Combinator, DeclValue, Image, Property, PseudoClass, Scheme, Value, pack_specificity,
+	parse_selectors, parse_stylesheet, pick_light_dark, resolve_unresolved,
 };
 
 /// Resolves `raw` for `property` under `scheme` with no custom properties.
@@ -70,6 +70,64 @@ fn picks_the_branch_for_the_scheme() {
 	));
 	assert!(
 		resolve_unresolved(Property::Color, "light-dark(#fff)", &|_| None, Scheme::Dark).is_err()
+	);
+}
+
+#[test]
+fn deep_light_dark_chains_borrow_the_selected_color() {
+	let light = format!("{}red{}", "light-dark(".repeat(256), ", blue)".repeat(256));
+	let dark = format!("{}blue{}", "light-dark(red, ".repeat(256), ")".repeat(256));
+	let value = format!("  light-dark( {light}, {dark} )  ");
+	assert!(matches!(pick_light_dark(&value, Scheme::Light), Cow::Borrowed("red")));
+	assert!(matches!(pick_light_dark(&value, Scheme::Dark), Cow::Borrowed("blue")));
+}
+
+#[test]
+fn deeply_nested_selected_branch_resolves_as_a_color() {
+	let value = format!("{}red{}", "light-dark(".repeat(20_000), ",blue)".repeat(20_000));
+	assert_eq!(color(Property::Color, &value, Scheme::Light), Rgba::new(1.0, 0.0, 0.0, 1.0));
+}
+
+#[test]
+fn unquoted_url_delimiters_do_not_change_the_selected_image() {
+	let value = "light-dark(none, url(/icon[.svg))";
+	for (scheme, image) in
+		[(Scheme::Light, Image::None), (Scheme::Dark, Image::Url("/icon[.svg".into()))]
+	{
+		assert_eq!(resolve(Property::BackgroundImage, value, scheme), [(
+			Property::BackgroundImage,
+			Value::Images([image].into())
+		)]);
+	}
+}
+
+#[test]
+fn wide_discarded_branches_need_no_allocation() {
+	let gradient = format!("linear-gradient({}red)", "light-dark(red, blue), ".repeat(128));
+	for (scheme, value) in [
+		(Scheme::Light, format!("light-dark(none, {gradient})")),
+		(Scheme::Dark, format!("light-dark({gradient}, none)")),
+	] {
+		let allocations = crate::counted(|| {
+			assert!(matches!(pick_light_dark(&value, scheme), Cow::Borrowed("none")));
+		});
+		assert_eq!(allocations, 0);
+	}
+}
+
+#[test]
+fn nested_picks_respect_branch_boundaries_and_malformed_calls() {
+	let value = concat!(
+		"light-dark(light-dark(a, b), rgb(1, light-dark(2, 3), 4)) ",
+		r#"light-dark("x,)", [y,z] /*,)*/)"#
+	);
+	assert_eq!(pick_light_dark(value, Scheme::Light), r#"a "x,)""#);
+	assert_eq!(pick_light_dark(value, Scheme::Dark), "rgb(1, 3, 4) [y,z] /*,)*/");
+
+	let malformed = "light-dark(light-dark(a,b), c, d) light-dark(e, light-dark(f,g)";
+	assert_eq!(
+		pick_light_dark(malformed, Scheme::Dark),
+		"light-dark(b, c, d) light-dark(e, light-dark(f,g)"
 	);
 }
 

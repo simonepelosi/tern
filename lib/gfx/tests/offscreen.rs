@@ -482,6 +482,7 @@ test_gpu::batch!(shared_device_pixel_regressions:
 	repeated_paths_look_like_fresh_ones_in_partial_redraws,
 	path_atlas_respects_antialias_off,
 	path_atlas_promotion_preserves_coverage,
+	solid_draw_before_nonzero_storage_record_keeps_its_record,
 );
 
 const RED: Rgba = Rgba::new(1.0, 0.0, 0.0, 1.0);
@@ -3801,4 +3802,58 @@ fn path_atlas_promotion_preserves_coverage() {
 		diffs.len(),
 		&diffs[..diffs.len().min(20)]
 	);
+}
+
+/// A draw whose fragment stage reads no storage buffer (`Pipe::Solid`) must
+/// not corrupt a subsequent draw in the same pass reading a nonzero storage
+/// record (Qualcomm proprietary Adreno Vulkan `OpArrayLength` bug).
+#[cfg_attr(not(target_os = "macos"), test)]
+fn solid_draw_before_nonzero_storage_record_keeps_its_record() {
+	let gpu = test_gpu::device().expect("GPU device");
+	let red_grad = Paint::Gradient(Gradient::new(
+		GradientGeometry::Linear { start: Vec2::new(0.0, 0.0), end: Vec2::new(16.0, 0.0) },
+		[Stop { offset: 0.0, color: RED }, Stop { offset: 1.0, color: RED }],
+	));
+	let green = Rgba::new(0.0, 1.0, 0.0, 1.0);
+	let green_grad = Paint::Gradient(Gradient::new(
+		GradientGeometry::Linear { start: Vec2::new(32.0, 0.0), end: Vec2::new(48.0, 0.0) },
+		[Stop { offset: 0.0, color: green }, Stop { offset: 1.0, color: green }],
+	));
+	let mut scene = Scene::new(Rgba8::TRANSPARENT);
+	// Record 0 in the storage data buffer: solid red linear gradient.
+	scene.fill(Rect::new(0.0, 0.0, 16.0, 16.0), Radii::ZERO, &red_grad);
+	// Fragment stage reads no storage buffer (`Pipe::Solid`, pixel-aligned).
+	scene.fill(Rect::new(16.0, 0.0, 16.0, 16.0), Radii::ZERO, &Paint::Solid(Rgba::WHITE));
+	// Nonzero storage record: green gradient under a rounded clip.
+	scene.push_clip(Rect::new(32.0, 0.0, 16.0, 16.0), Radii::all(4.0));
+	scene.fill(Rect::new(32.0, 0.0, 32.0, 16.0), Radii::ZERO, &green_grad);
+	scene.pop_clip();
+	for antialias in [true, false] {
+		let img = renderer_with(&gpu, antialias, 1).render_to_image(
+			&gpu,
+			&scene,
+			&mut Blocks,
+			64,
+			16,
+			1.0,
+			Rgba::BLACK,
+		);
+		let rec0 = img.pixel(8, 8).0;
+		let solid = img.pixel(24, 8).0;
+		let rec_nz = img.pixel(40, 8).0;
+		let clipped = img.pixel(56, 8).0;
+		assert!(rec0[0] > 240 && rec0[1] < 15, "aa={antialias} record 0: {rec0:?}");
+		assert!(
+			solid[0] > 240 && solid[1] > 240 && solid[2] > 240,
+			"aa={antialias} solid: {solid:?}"
+		);
+		assert!(
+			rec_nz[1] > 240 && rec_nz[0] < 15,
+			"aa={antialias} nonzero storage record collapsed to record 0: {rec_nz:?}"
+		);
+		assert!(
+			clipped[0] < 15 && clipped[1] < 15 && clipped[2] < 15,
+			"aa={antialias} clip record lost after Pipe::Solid: {clipped:?}"
+		);
+	}
 }

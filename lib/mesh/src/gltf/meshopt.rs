@@ -347,7 +347,8 @@ pub fn triangles(data: &[u8], count: usize) -> Option<Vec<u32>> {
 
 /// Decodes an index sequence (mode 2) of `count` indices.
 pub fn indices(data: &[u8], count: usize) -> Option<Vec<u32>> {
-	if data.len() < 1 + count + 4 {
+	// One header byte, at least one byte per index, and four padding bytes.
+	if count > data.len().checked_sub(5)? {
 		return None;
 	}
 	if data[0] & 0xf0 != 0xd0 || data[0] & 0x0f > 1 {
@@ -618,6 +619,9 @@ mod tests {
 		let data = [0xd1, 0x00, 0x04, 0xcd, 0x01, 0x04, 0x07, 0x98, 0x1f, 0x00, 0x00, 0x00, 0x00];
 		assert_eq!(indices(&data, 6), Some(vec![0, 1, 51, 2, 49, 1000]));
 		assert_eq!(indices(&data, 7), None);
+		assert_eq!(indices(&data, usize::MAX), None);
+		assert_eq!(indices(&[0xd0; 4], 0), None);
+		assert_eq!(indices(&[0xd0, 0, 0, 0, 0, 0], 1), Some(vec![0]));
 	}
 
 	#[test]

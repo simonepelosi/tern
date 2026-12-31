@@ -859,7 +859,7 @@ mod tests {
 	use windows_core::{HSTRING, Interface};
 
 	use super::{Catalog, Collection, dwrite, family_faces, named_faces, pick};
-	use crate::fonts::{FontSystem, TextStyle, family_key};
+	use crate::fonts::{Family, FontSystem, TextStyle, family_key};
 
 	/// A private DirectWrite collection, without changing the machine's fonts.
 	fn snapshot(files: &[&str]) -> Collection {
@@ -927,6 +927,27 @@ mod tests {
 		let style = TextStyle::default();
 		assert!(fonts.face_for_char(&style, 'a').is_some());
 		assert!(fonts.drawable_face_for_char(&style, '가').is_some());
+	}
+
+	/// Text falls back to the face of its own weight, though the primary
+	/// face has a single one: Hebrew from Segoe UI, then its bold face.
+	#[test]
+	fn fallback_faces_follow_the_weight_of_the_text() {
+		use skrifa::MetadataProvider as _;
+		let excalifont =
+			Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/Excalifont-Regular.ttf");
+		let mut fonts = FontSystem::new();
+		fonts
+			.add_face("Excalifont", &excalifont, (400.0, 400.0), false)
+			.unwrap();
+		let mut drawn = |weight: f32| {
+			let families = vec![Family::Named("Excalifont".to_owned())];
+			let style = TextStyle { weight, ..TextStyle::with_families(families) };
+			let (_, face) = fonts.face_for_char(&style, 'א').unwrap();
+			let font = skrifa::FontRef::from_index(&face.data, face.index).unwrap();
+			font.attributes().weight.value()
+		};
+		assert_eq!([drawn(400.0), drawn(700.0)], [400.0, 700.0]);
 	}
 
 	#[test]

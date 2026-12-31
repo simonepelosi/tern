@@ -66,7 +66,7 @@ use stencil_i18n::tr;
 use stencil_kit::{MenuItem, ToastLevel};
 use stencil_os::process::Signal;
 use stencil_procs::{Proc, Snapshot};
-use stencil_ui::{Document, NodeId};
+use stencil_ui::{Document, NodeId, css::Length};
 use stencil_window::grammar::{Grammar, OnOff};
 use tern_icons::Icon;
 
@@ -566,6 +566,9 @@ pub struct ProcsView {
 	page:      Option<(u32, String)>,
 	/// The view's and the snapshot's revisions the renderer last heard of.
 	published: (u64, u64),
+	/// The first of the renderer's label probes whose sizes are watched
+	/// ([`watch_labels`]).
+	probe:     Option<NodeId>,
 }
 
 /// What [`FACTORY`]'s `prepare` hands a mount: the block's model, which
@@ -621,6 +624,9 @@ impl Reaction for ProcsView {
 			.is_some_and(|renderer| renderer.root() == owner)
 		{
 			sync_view(app, id);
+			if let Some(view) = app.stage.registered_mut::<Self>(id) {
+				watch_labels(&mut app.ui, view);
+			}
 		}
 	}
 }
@@ -699,6 +705,35 @@ fn mount(
 		filter: (0, String::new()),
 		page: None,
 		published: (0, 0),
+		probe: None,
+	}
+}
+
+/// Keeps each column as wide as its header's label is drawn: a probe's width
+/// (`.pr-w`, `ui.luau`) becomes the renderer's `--pr-w-<column>`, which the
+/// sheet sizes the header and its cells by, in the frame it changed (a font,
+/// the zoom). A browser's renderer draws after its mount and anew on a reload,
+/// so this looks for probes until it watches ones still there.
+fn watch_labels(ui: &mut Document, view: &mut ProcsView) {
+	if view.probe.is_some_and(|probe| ui.contains(probe)) {
+		return;
+	}
+	let Some(host) = view.renderer.as_ref().map(|r| r.root()) else {
+		return;
+	};
+	view.probe = None;
+	for column in Column::ALL {
+		let code = column.code();
+		let Some(probe) = view.part(ui, &format!(".pr-w.{code}")) else {
+			continue;
+		};
+		view.probe.get_or_insert(probe);
+		let var = format!("--pr-w-{code}");
+		ui.observe_size(probe, move |doc, probe, size| {
+			// Whole pixels, rounded up: a hair under its text would cut it.
+			let width = doc.zoom_of(probe).local(size.w).ceil();
+			doc.style(host).var(&var, Length::Px(width));
+		});
 	}
 }
 
@@ -1038,6 +1073,7 @@ fn land(app: &mut Tern, id: u64) {
 	let Some(view) = app.stage.registered_mut::<ProcsView>(id) else {
 		return;
 	};
+	watch_labels(&mut app.ui, view);
 	let effects = std::mem::take(&mut *view.effects.borrow_mut());
 	for (op, value) in effects {
 		effect(app, id, &op, &value);
@@ -2121,7 +2157,7 @@ fn copy_line(app: &mut Tern, line: &str) {
 /// and its `helpers` (nearest first), in the phone's sheet that says how many
 /// go: Quit, and Force Quit in red.
 fn confirm_quit(app: &mut Tern, id: u64, first: &Target, helpers: &[Target], force: bool) {
-	use super::phone_sheet::{self, Detent, Dismiss, Row, Spec};
+	use super::phone_sheet::{self, Row, Spec};
 
 	let own = own(id);
 	let pid = first.pid;
@@ -2165,14 +2201,11 @@ fn confirm_quit(app: &mut Tern, id: u64, first: &Target, helpers: &[Target], for
 	} else {
 		tr!("widgets.procs_phone.quit_2", name = stencil_i18n::Arg::display(&name))
 	};
-	let spec = Spec::new(title)
-		.dismiss(Dismiss::Cancel)
-		.at(Detent::Medium)
-		.class("pr-quit");
+	let spec = Spec::new(title).confirm().class("pr-quit");
 	phone_sheet::open(app, spec, move |app, parts| {
 		let ui = &mut app.ui;
 		stencil_ui::ui!(retain ui, parts.page => <p class="pr-qmsg">{message}</p>);
-		let group = phone_sheet::group(ui, parts.page, &tr!("widgets.procs_phone.quit"));
+		let group = phone_sheet::group(ui, parts.foot, &tr!("widgets.procs_phone.quit"));
 		let go = move |sig: Signal| {
 			let targets = targets.clone();
 			move |doc: &mut Document| {

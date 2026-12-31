@@ -298,7 +298,7 @@ fn fold_menu(
 	ui.add_class(more, "bc-more");
 	ui.set_attr(more, "aria-haspopup", "menu");
 	let n = hidden.len();
-	let name = format!("{n} more {}", if n == 1 { "crumb" } else { "crumbs" });
+	let name = tr!("breadcrumb.more_crumbs", count = n);
 	ui.set_attr(more, "aria-label", name.clone());
 	ui.set_attr(more, "title", name);
 	chips::append_icon(ui, more, Icon::More);

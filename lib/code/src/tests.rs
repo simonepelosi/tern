@@ -2203,6 +2203,30 @@ fn inlay_reveal_reaches_the_last_glyph_even_on_wrapped_and_windowed_rows() {
 }
 
 #[test]
+fn preedit_caret_follows_complete_characters_before_commit() {
+	let (mut app, _) = app("ab", Layout::Block, 480.0, 200.0);
+	frame(&mut app, 0.0);
+	app.code.focus(&mut app.ui);
+	app.code
+		.with(&mut app.ui, |ui, view, doc| view.set_caret(ui, doc, 1));
+	for (now, byte, col) in [(16.0, 1, 1), (32.0, 3, 3), (48.0, 5, 3), (64.0, 8, 5)] {
+		app.ui
+			.handle_input(InputEvent::Preedit { text: "にほ".into(), cursor: Some((byte, byte)) });
+		frame(&mut app, now);
+		let view = app.code.view(&app.ui).unwrap();
+		let painted = view.rows.frame.borrow();
+		assert_eq!(painted.rows[0].text, "aにほb");
+		assert_eq!(painted.carets[0].col, col);
+	}
+	assert_eq!(app.doc.borrow().text.to_string(), "ab");
+	app.ui.handle_input(InputEvent::Text("日本".into()));
+	frame(&mut app, 80.0);
+	assert_eq!(app.doc.borrow().text.to_string(), "a日本b");
+	let view = app.code.view(&app.ui).unwrap();
+	assert_eq!(view.rows.frame.borrow().rows[0].text, "a日本b");
+}
+
+#[test]
 fn ghost_text_single_line_pushes_trailing_chars_without_mutating_doc() {
 	let (mut app, _) = app("fn foo() {}\n", Layout::Block, 480.0, 200.0);
 	frame(&mut app, 0.0);
@@ -2660,6 +2684,25 @@ fn completion_applies_import_and_snippet_as_one_undo_step() {
 		let undo = doc.undo().expect("undo");
 		assert_eq!(doc.text.text(0..doc.text.len()), "fn é() {\n  pr\n}\n");
 		assert_eq!(undo.after.primary().head, start + 2);
+	});
+}
+
+#[test]
+fn adjacent_choice_mirrors_stay_separate_across_cycles() {
+	let (mut app, _) = app("", Layout::Block, 320.0, 200.0);
+	frame(&mut app, 0.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		view
+			.insert_snippet(ui, doc, "${1|a,bee,|}$1", &crate::SnippetEnv::default())
+			.expect("snippet");
+		for (expected, selections) in [("beebee", 2), ("", 1), ("aa", 2)] {
+			view.snippet_cycle_choice(ui, doc).expect("choice");
+			assert_eq!(doc.text.text(0..doc.text.len()), expected);
+			assert_eq!(view.selections().len(), selections);
+		}
+		assert!(view.snippet_step(ui, doc, false));
+		assert_eq!(view.primary_head(), 2);
+		assert!(!view.snippet_active());
 	});
 }
 

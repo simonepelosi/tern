@@ -387,6 +387,13 @@ pub enum Reply {
 		/// The one plugin reloaded (empty: all of them).
 		plugin:  String,
 	},
+	/// Receipt for one tracked [`Request::PluginUiInput`] on this link.
+	PluginUiAck {
+		/// The input's sequence number.
+		sequence: u64,
+		/// The live service accepted it, now or on an earlier connection.
+		accepted: bool,
+	},
 	/// A pane UI model and its keyed operations (binary).
 	UiFrame {
 		/// Pane described by the update.

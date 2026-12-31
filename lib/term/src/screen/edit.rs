@@ -48,6 +48,7 @@ impl Screen {
 
 	/// CUP/HVP/VPA: 1-based and relative to the scroll region in origin mode.
 	pub(super) fn cursor_position(&mut self, line: usize, column: usize) {
+		self.shell.finished_lens = None;
 		let in_margins = self.in_margins();
 		let mut line = line.max(1) - 1;
 		let column = column.max(1) - 1;
@@ -616,6 +617,7 @@ impl Screen {
 	/// homes the cursor and clears origin mode, reverse video and the
 	/// charsets, keeping the pen and shape.
 	pub(super) fn restore_cursor(&mut self) {
+		self.shell.finished_lens = None;
 		let Some(saved) = self.vt.saved[self.alt_screen() as usize] else {
 			self.cursor_position(1, 1);
 			self.modes.origin = false;
@@ -665,6 +667,26 @@ impl Screen {
 		self.look.extra_cursors.clear();
 		self.graphics_switch_buffer();
 		self.surface_buffer_switched();
+	}
+
+	/// Leaves the alternate screen a killed program left on, and undoes what
+	/// else it set that would keep the shell's prompt from working: the scroll
+	/// region, a hidden cursor, mouse reporting and the alternate screen's
+	/// keyboard flags. The cursor's shape stays: the shell may have set its
+	/// prompt's already.
+	pub(super) fn leave_killed_program(&mut self) {
+		let (shape, shape_set, blink) =
+			(self.look.cursor_shape, self.look.cursor_shape_set, self.modes.cursor_blink);
+		self.vt.top = 0;
+		self.vt.bottom = self.rows - 1;
+		self.toggle_alt(true);
+		self.look.cursor_shape = shape;
+		self.look.cursor_shape_set = shape_set;
+		self.modes.cursor_blink = blink;
+		self.modes.show_cursor = true;
+		self.modes.mouse_tracking = MouseTracking::Off;
+		self.modes.mouse_encoding = MouseEncoding::Legacy;
+		self.vt.key_flags[1] = KeyFlagStack::new();
 	}
 
 	/// No pen, the default shape, blinking, at the origin.

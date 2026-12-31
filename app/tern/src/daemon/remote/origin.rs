@@ -42,7 +42,6 @@
 //! loads here as before: its certificate names the host, not a loopback port.
 
 use std::{
-	fmt::Write as _,
 	io,
 	net::{Ipv4Addr, SocketAddr},
 	ops::Range,
@@ -51,6 +50,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use stencil_os::path::{PathStyle, file_url_of};
 use stencil_webview::{WebAddresses, WebRoute};
 use tokio::{
 	io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt},
@@ -333,12 +333,14 @@ impl Origin {
 			let (token, tail) = rest.split_once('/').unwrap_or((rest, ""));
 			let grants = self.grants.lock();
 			let grant = grants.iter().find(|g| g.token == token)?;
-			let lead = if grant.root.starts_with('/') {
-				"file://"
+			let style = if grant.root.starts_with('/') {
+				PathStyle::Unix
 			} else {
-				"file:///"
+				PathStyle::Windows
 			};
-			return Some(format!("{lead}{}{tail}", encode_path(&grant.root)));
+			// Spelled as the app spells a file it opens as a page, so opening
+			// it again finds the block already showing it.
+			return Some(file_url_of(grant.root.as_bytes(), style)? + tail);
 		};
 		let forwards = self.forwards.lock();
 		let f = forwards.iter().find(|f| f.local == port)?;
@@ -552,26 +554,6 @@ fn loopback_target(url: &str) -> Option<(String, u16, String)> {
 		format!("/{path}")
 	};
 	Some((name, port, path))
-}
-
-/// `path` with what an address's path cannot hold as it is
-/// percent-encoded.
-fn encode_path(path: &str) -> String {
-	let mut out = String::with_capacity(path.len());
-	for byte in path.bytes() {
-		let plain = byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte);
-		if plain {
-			out.push(char::from(byte));
-		} else {
-			escape(&mut out, byte);
-		}
-	}
-	out
-}
-
-/// Appends `byte` percent-encoded.
-fn escape(out: &mut String, byte: u8) {
-	let _ = write!(out, "%{byte:02X}");
 }
 
 /// Why the files server answers no file.

@@ -76,6 +76,7 @@ use bytes::Bytes;
 use flume::RecvTimeoutError;
 use flume::{Receiver, Sender};
 use stencil_files::{proto as fs, worker::Worker};
+use stencil_os::path::enterable_dir;
 use stencil_screen::{Failure, FailureKind, proto as screen};
 use stencil_term::{
 	CellSize, Inbox, MouseEvent, PromptStyle, RelayedBlob, RelayedImage, ShellIntegration,
@@ -138,6 +139,7 @@ mod carly;
 mod cast;
 mod cc;
 mod client;
+mod completion;
 #[cfg(unix)]
 mod demo;
 mod every;
@@ -424,9 +426,19 @@ impl Notes {
 struct Wakeup {
 	/// The note channel.
 	rx:   Receiver<Note>,
+	/// Notes a restore took from the channel but left for the loop
+	/// ([`Daemon::answer_restored`]): older than any in it.
+	held: VecDeque<Note>,
 	/// The wake socket's read end (non-blocking).
 	#[cfg(unix)]
 	poke: UnixStream,
+}
+
+impl Wakeup {
+	/// The oldest note waiting.
+	fn take(&mut self) -> Option<Note> {
+		self.held.pop_front().or_else(|| self.rx.try_recv().ok())
+	}
 }
 
 /// The loop's side of the note channel and the other threads'.
@@ -439,11 +451,11 @@ fn channel() -> io::Result<(Wakeup, Notes)> {
 		poke.set_nonblocking(true)?;
 		// A full wake socket already has a pending wake for the queued notes.
 		wake.set_nonblocking(true)?;
-		Ok((Wakeup { rx, poke }, Notes { tx, poke: wake }))
+		Ok((Wakeup { rx, held: VecDeque::new(), poke }, Notes { tx, poke: wake }))
 	}
 	#[cfg(windows)]
 	{
-		Ok((Wakeup { rx }, Notes { tx }))
+		Ok((Wakeup { rx, held: VecDeque::new() }, Notes { tx }))
 	}
 }
 
@@ -528,7 +540,7 @@ struct Daemon {
 	/// What the clients following the panes' attention were told
 	/// ([`Daemon::attention_due`]).
 	feed:         Feed,
-	/// The panes' remote live audio: their typists, endpoints and calls
+	/// The panes' remote live audio: their endpoints and calls
 	/// ([`live`]).
 	live:         live::Lives,
 	/// The grants phones gave this host and what they were pushed
@@ -541,17 +553,20 @@ struct Daemon {
 /// otherwise.
 struct ScreenDefaults {
 	/// How every pane's screen looks and behaves ([`Looks`]).
-	looks:     Looks,
+	looks:           Looks,
 	/// A window said [`Self::surfaces`] (or the state file kept what one
 	/// said): saved with the state, overriding the settings next start.
-	told:      bool,
+	told:            bool,
 	/// The built-in lenses every pane's screen runs, with the ones turned off:
 	/// the user's `lenses_disabled` setting, then what a window says
 	/// ([`Request::Lenses`]).
-	lenses:    Registry,
+	lenses:          Registry,
 	/// When idle panes go to sleep ([`hibernate`]): the user's settings,
-	/// read again at each idle scan.
-	hibernate: HibernateSettings,
+	/// re-read only when `settings.json` changed on disk or a host-settings
+	/// patch arrived.
+	hibernate:       HibernateSettings,
+	/// `(modified, len)` of `settings.json` as of the last hibernate reload.
+	hibernate_stamp: Option<(Option<std::time::SystemTime>, u64)>,
 }
 
 /// When the daemon idles out, stops, restarts or becomes another build.
@@ -616,6 +631,9 @@ struct Hubs {
 	/// The host halves of this machine's plugins (`None`: none load here).
 	#[cfg(hosts)]
 	plugins:       Option<tern_plugins::host::Runtime>,
+	/// Remote plugin input links across transport reconnects.
+	#[cfg(hosts)]
+	ui_writers:    plugins::UiWriters,
 	/// The last locale accepted from a window, also used if plugins load later.
 	#[cfg(hosts)]
 	plugin_locale: Option<stencil_i18n::Locale>,
@@ -824,7 +842,7 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 		Incoming::Socket(listener) if process => transport::descriptors(&claim, listener),
 		_ => None,
 	};
-	let (wakeup, notes) = channel()?;
+	let (mut wakeup, notes) = channel()?;
 	if process {
 		#[cfg(unix)]
 		stencil_os::signal::catch(&STOP_SIGNALS)?;
@@ -872,7 +890,9 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 		daemon.sqlites.stage_in_cache();
 	}
 	// Panes started before any window says (restored ones, scripts') follow
-	// the settings.
+	// the settings. Take the settings file stamp before reading so a save
+	// racing startup is still picked up on the next `scan_idle`.
+	daemon.defaults.hibernate_stamp = daemon.settings_file_stamp();
 	let settings = Settings::load();
 	daemon.defaults.looks.surfaces = surfaces_of(&settings);
 	daemon.defaults.looks.scrollback = settings.scrollback_lines;
@@ -901,7 +921,7 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 				let _ = std::fs::remove_file(path);
 			}
 			match daemon.saves.store.load() {
-				Ok(Some(saved)) => daemon.restore(saved),
+				Ok(Some(saved)) => daemon.restore_with(saved, &settings, &mut wakeup),
 				Ok(None) => {},
 				Err(_) => gc_ok = false,
 			}
@@ -1200,10 +1220,14 @@ impl Daemon {
 				showing:    stencil_hash::HashMap::default(),
 			},
 			defaults: ScreenDefaults {
-				looks:     Looks { surfaces: surfaces_of(&Settings::default()), ..Looks::default() },
-				told:      false,
-				lenses:    Registry::default(),
-				hibernate: HibernateSettings::default(),
+				looks:           Looks {
+					surfaces: surfaces_of(&Settings::default()),
+					..Looks::default()
+				},
+				told:            false,
+				lenses:          Registry::default(),
+				hibernate:       HibernateSettings::default(),
+				hibernate_stamp: None,
 			},
 			socket: socket.to_path_buf(),
 			local: Identity::local(),
@@ -1241,6 +1265,8 @@ impl Daemon {
 				relay: Relay::default(),
 				#[cfg(hosts)]
 				plugins: None,
+				#[cfg(hosts)]
+				ui_writers: Default::default(),
 				#[cfg(hosts)]
 				plugin_locale: None,
 				#[cfg(hosts)]
@@ -1566,10 +1592,22 @@ impl Daemon {
 			.any(|c| c.conn.ready && c.conn.kind.is_window())
 	}
 
+	/// Recheck closed terminals, sleep transitions and paused clients shortly.
+	/// A layout blocked on the writer can wait for the next ordinary wakeup.
+	fn poll_soon(&self) -> bool {
+		self
+			.panes
+			.values()
+			.any(|p| p.sleep.is_awake() && !p.open && p.exited.is_none())
+			|| self.sleep_changing()
+			|| self.clients.values().any(|c| c.view.any_paused())
+			|| (self.saves.relaid && !self.saves.store.pending())
+	}
+
 	/// The loop: waits for the notes, applies requests, parses and tees
 	/// output, notices exits, saves the state, until it idles out, polling
 	/// fails, a stop signal arrives or `claim` is lost.
-	fn run(&mut self, wakeup: Wakeup, claim: &Claim) -> End {
+	fn run(&mut self, mut wakeup: Wakeup, claim: &Claim) -> End {
 		stencil_thread::set(stencil_thread::Qos::User);
 		let mut checked = Instant::now();
 		let mut followed = Instant::now();
@@ -1578,18 +1616,7 @@ impl Daemon {
 		#[cfg(unix)]
 		let mut asked = Instant::now();
 		loop {
-			// Closed pseudoterminals whose program has not been reaped yet
-			// are checked again shortly, as is a structure waiting to be
-			// saved.
-			// So are panes going to sleep or waking.
-			let reaping = self
-				.panes
-				.values()
-				.any(|p| p.sleep.is_awake() && !p.open && p.exited.is_none())
-				|| self.sleep_changing();
-			// Idle waits wake it when they may hold.
-			let paused = self.clients.values().any(|c| c.view.any_paused());
-			let timeout = if reaping || self.saves.relaid || paused {
+			let timeout = if self.poll_soon() {
 				50
 			} else {
 				self.idle_wait().map_or(1000, |ms| ms.min(1000))
@@ -1616,7 +1643,7 @@ impl Daemon {
 			} else {
 				timeout
 			};
-			if !self.wait(&wakeup, timeout) {
+			if !self.wait(&mut wakeup, timeout) {
 				return End::Failed;
 			}
 			#[cfg(unix)]
@@ -1746,7 +1773,7 @@ impl Daemon {
 	/// milliseconds), then applies every note waiting; false when polling
 	/// fails.
 	#[cfg(unix)]
-	fn wait(&mut self, wakeup: &Wakeup, timeout: i32) -> bool {
+	fn wait(&mut self, wakeup: &mut Wakeup, timeout: i32) -> bool {
 		// The stop signals' socket too ([`STOP_SIGNALS`]; -1, skipped, in a
 		// daemon that does not catch them): the loop takes them after.
 		let signals = stencil_os::signal::fd().map_or(-1, |fd| fd.as_raw_fd());
@@ -1762,7 +1789,7 @@ impl Daemon {
 		}
 		if fds[0].revents != 0 {
 			drain(&wakeup.poke);
-			while let Ok(note) = wakeup.rx.try_recv() {
+			while let Some(note) = wakeup.take() {
 				self.note(note);
 			}
 		}
@@ -1773,14 +1800,17 @@ impl Daemon {
 	/// applies it and every other waiting. False when no thread can send
 	/// any more.
 	#[cfg(windows)]
-	fn wait(&mut self, wakeup: &Wakeup, timeout: i32) -> bool {
+	fn wait(&mut self, wakeup: &mut Wakeup, timeout: i32) -> bool {
 		let timeout = Duration::from_millis(u64::try_from(timeout).unwrap_or(0));
-		match wakeup.rx.recv_timeout(timeout) {
+		let first = wakeup
+			.take()
+			.map_or_else(|| wakeup.rx.recv_timeout(timeout), Ok);
+		match first {
 			Ok(note) => self.note(note),
 			Err(RecvTimeoutError::Timeout) => return true,
 			Err(_) => return false,
 		}
-		while let Ok(note) = wakeup.rx.try_recv() {
+		while let Some(note) = wakeup.take() {
 			self.note(note);
 		}
 		true
@@ -2418,6 +2448,9 @@ impl Daemon {
 					#[cfg(hosts)]
 					if let Some(rt) = &self.hubs.plugins {
 						rt.ui_disconnect(id);
+						if let Some(writer) = self.hubs.ui_writers.leave(id) {
+							rt.ui_router().forget_ui_writer(writer);
+						}
 					}
 					#[cfg(hosts)]
 					self.refresh_board_targets();
@@ -2481,6 +2514,11 @@ impl Daemon {
 				});
 				if self.windows.focused == Some(id) {
 					self.windows.focused = None;
+				}
+				if window_left {
+					for pane in self.panes.values_mut() {
+						pane.viewer_left(id);
+					}
 				}
 				self.live_left(id);
 				self.sizes_left(id);
@@ -2582,6 +2620,27 @@ impl Daemon {
 		}
 	}
 
+	/// Remember the viewer for the next shell completion and as the
+	/// default endpoint for live audio. Scripts have no viewer.
+	fn note_typing(&mut self, from: u64, pane: u64) {
+		let Some(p) = self.panes.get_mut(&pane) else {
+			return;
+		};
+		// A key typed past the open list dismisses it first: fish's widget
+		// does not end its wait on a key, and a later pick must not follow
+		// the key.
+		p.end_completion();
+		let viewer = self
+			.clients
+			.get(&from)
+			.filter(|c| c.conn.kind.is_window())
+			.map(|_| from);
+		if p.typist != viewer {
+			p.typist = viewer;
+			self.live_endpoints(pane);
+		}
+	}
+
 	/// Applies client `from`'s request.
 	fn request(&mut self, from: u64, request: Request) {
 		let _span = tracing::trace_span!(
@@ -2614,6 +2673,17 @@ impl Daemon {
 			self.note(Note::Gone(from));
 			return;
 		}
+		// Native completion replies are separate writes. Drop a late or
+		// competing reply before it can wake a pane or count as user input.
+		if let Request::Input { pane, bytes } = &request
+			&& let Some(reply) = stencil_term::completion::Reply::parse(bytes)
+			&& !self
+				.panes
+				.get_mut(pane)
+				.is_some_and(|p| p.accepts_completion(from, reply))
+		{
+			return;
+		}
 		// A window acknowledges each frame it draws. This is the live chat's
 		// flow control, not a reply to a notice, activity or a request to wake.
 		if let Request::Input { pane, bytes } = &request
@@ -2631,25 +2701,17 @@ impl Daemon {
 			}
 			return;
 		}
-		// What the user types into a pane answers the notice it waited
-		// with.
-		let typed = match &request {
-			Request::Input { pane, .. } | Request::Key { pane, .. } | Request::Paste { pane, .. } => {
-				Some(*pane)
-			},
-			_ => None,
-		};
-		if let Some(p) = typed.and_then(|pane| self.panes.get_mut(&pane)) {
-			p.attention.answered();
-		}
+		// What the user does in a pane (keys, pastes, clicks, actions in its
+		// surface) answers the notice it waited with; focus reports, acks and
+		// the pointer's motion do not.
 		if let Some(p) = attention::acted_in(&request).and_then(|pane| self.panes.get_mut(&pane)) {
+			p.attention.answered();
 			p.attention.acted(Instant::now());
 		}
-		// Its user, not its view (TSP events, reports), is the pane's last
-		// typist, whose viewer hosts the program's live audio by default.
+		// Only user input changes the pane's last typist.
 		match &request {
-			Request::Input { pane, bytes } if live::typed(bytes) => self.live_typed(from, *pane),
-			Request::Key { pane, .. } | Request::Paste { pane, .. } => self.live_typed(from, *pane),
+			Request::Input { pane, bytes } if live::typed(bytes) => self.note_typing(from, *pane),
+			Request::Key { pane, .. } | Request::Paste { pane, .. } => self.note_typing(from, *pane),
 			_ => {},
 		}
 		// A phone that speaks may have handed the gateway the token its
@@ -2683,8 +2745,12 @@ impl Daemon {
 				self.spend(from);
 				self.spawn(from, &spawn, false, 0);
 			},
-			Request::RestartPane { id, spawn } => {
+			Request::RestartPane { id, mut spawn } => {
 				self.spend(from);
+				// The window may not have heard the pane's last `SetKeepOpen`.
+				if let Some(p) = self.panes.get(&spawn.pane) {
+					spawn.keep_open = p.keep_open;
+				}
 				self.spawn(from, &spawn, true, id);
 			},
 			Request::Input { pane, .. }
@@ -2914,7 +2980,9 @@ impl Daemon {
 			},
 			Request::PluginReload { id, plugin } => self.reload_plugins(from, id, &plugin),
 			Request::PluginLocale(locale) => self.set_plugin_locale(from, locale),
-			Request::PluginUiInput { pane, input } => self.ui_input(from, pane, input),
+			Request::PluginUiInput { pane, input, writer, sequence } => {
+				self.ui_input(from, pane, input, writer, sequence);
+			},
 			Request::PluginUiSync { pane, headless } => self.ui_sync(from, pane, headless),
 			Request::BundledView { view, packet } => self.bundled_view(from, view, &packet),
 			Request::CapCall { ticket, plugin, entry, pane, query } => {
@@ -4336,20 +4404,16 @@ impl Daemon {
 	/// When the block type is unknown here, or the pseudoterminal or the
 	/// program cannot start.
 	fn start(&mut self, spawn: &Spawn, identity: Identity, window: String) -> Result<(), String> {
-		self.start_with(spawn, identity, window, None, None)
+		self.start_with(spawn, identity, window, SpawnContext::default())
 	}
 
-	/// Like [`Self::start`], optionally passing a private one-time
-	/// `TERN_RESUME_FILE` for a restored shell pane to execute at its first
-	/// prompt and an authoritative local graphical-session snapshot
-	/// (`session_env`).
+	/// Like [`Self::start`], with optional per-spawn overrides from `ctx`.
 	fn start_with(
 		&mut self,
 		spawn: &Spawn,
 		identity: Identity,
 		window: String,
-		resume_file: Option<&Path>,
-		session_env: Option<&[(String, String)]>,
+		ctx: SpawnContext<'_>,
 	) -> Result<(), String> {
 		let _span = tracing::debug_span!("pane_spawn", id = spawn.pane).entered();
 		if let Some(launch) = &spawn.plugin {
@@ -4359,10 +4423,14 @@ impl Daemon {
 			}
 			return self.start_block(spawn, launch, identity, window);
 		}
-		let local_session_env =
-			session_env.filter(|_| identity.acting().method == super::identity::Method::Local);
+		let local_session_env = ctx
+			.session_env
+			.filter(|_| identity.acting().method == super::identity::Method::Local);
 		let Spawned { term, program, args, cwd } =
-			self.spawn_term(spawn, &identity, &window, resume_file, &[], local_session_env)?;
+			self.spawn_term(spawn, &identity, &window, SpawnContext {
+				session_env: local_session_env,
+				..ctx
+			})?;
 		tracing::debug!(
 			id = spawn.pane,
 			program = %program,
@@ -4389,6 +4457,8 @@ impl Daemon {
 			prompt: spawn.prompt,
 			wrote_at: now,
 			last_input_at: now,
+			typist: None,
+			completion: None,
 			window,
 			handles: HandleTracker::new(),
 			resume: Vec::new(),
@@ -4422,9 +4492,10 @@ impl Daemon {
 
 	/// Starts `spawn`'s program (not a plugin block) for `identity` in
 	/// window key `window` on a terminal of its own, its output waking the
-	/// loop for its pane: with the one-time `resume_file`, `extra_env`, and
-	/// optional authoritative local graphical-session snapshot (`session_env`,
-	/// ignored for non-local identities). When `session_env` is `Some`, all
+	/// loop for its pane: with the optional one-time `resume_file`,
+	/// `extra_env`, authoritative local graphical-session snapshot
+	/// (`session_env`, ignored for non-local identities), and preloaded
+	/// `settings` in `ctx`. When `session_env` is `Some`, all
 	/// desktop-session-owned keys from the daemon's base environment are
 	/// replaced by the snapshot.
 	fn spawn_term(
@@ -4432,28 +4503,33 @@ impl Daemon {
 		spawn: &Spawn,
 		identity: &Identity,
 		window: &str,
-		resume_file: Option<&Path>,
-		extra_env: &[(String, String)],
-		session_env: Option<&[(String, String)]>,
+		ctx: SpawnContext<'_>,
 	) -> Result<Spawned, String> {
-		let settings = Settings::load();
+		let loaded;
+		let settings = if let Some(settings) = ctx.settings {
+			settings
+		} else {
+			loaded = Settings::load();
+			&loaded
+		};
+		let SpawnContext { resume_file, extra_env, session_env, .. } = ctx;
 		let (mut program, mut args) = if spawn.program.is_empty() {
-			login_shell(&settings, &spawn.args)
+			login_shell(settings, &spawn.args)
 		} else {
 			(spawn.program.clone(), spawn.args.clone())
 		};
 		let sandbox = crate::limits::confine(spawn.limits.as_ref(), &self.socket.to_string_lossy())?;
 		// A window cannot know a remote home: a bare `~` (a window's
 		// "nothing to inherit" on another machine) is this machine's start
-		// folder, `~/…` expands here, and a directory that is gone starts
-		// the program at home.
+		// folder, `~/…` expands here, and a directory that is gone or may
+		// not be entered starts the program at home.
 		let asked = if spawn.cwd == "~" {
 			settings.start_folder_dir()
 		} else {
 			expand_home(&spawn.cwd)
 		};
 		let mut cwd = Some(asked)
-			.filter(|dir| dir.is_dir())
+			.filter(|dir| enterable_dir(dir))
 			.unwrap_or_else(crate::session::home_dir);
 		let mut env = vec![
 			(String::from(IDENTITY_ENV), identity.to_env()),
@@ -4593,6 +4669,22 @@ impl Daemon {
 		term.screen_mut().set_tmux_control(true);
 		Ok(Spawned { term, program, args, cwd })
 	}
+}
+
+/// Optional per-spawn inputs passed through [`Daemon::start_with`] and
+/// [`Daemon::spawn_term`].
+#[derive(Default)]
+pub(super) struct SpawnContext<'a> {
+	/// One-time `TERN_RESUME_FILE` for a restored shell pane to run at its
+	/// first prompt.
+	pub(super) resume_file: Option<&'a Path>,
+	/// Extra environment variables overlaid onto the child.
+	pub(super) extra_env:   &'a [(String, String)],
+	/// Authoritative local graphical-session snapshot.
+	pub(super) session_env: Option<&'a [(String, String)]>,
+	/// Preloaded host settings, avoiding repeated `settings.json` reloads
+	/// when restoring many panes at once.
+	pub(super) settings:    Option<&'a Settings>,
 }
 
 /// A program [`Daemon::spawn_term`] started: its terminal, and the program,
@@ -4812,6 +4904,7 @@ fn answer(id: u64, pane: &mut Pane) -> (Vec<Event>, Vec<Hook>, Observed, bool, b
 				}
 			},
 			ShellEvent::CommandStarted { cmdline, cwd } => {
+				pane.completion = None;
 				if pane.handles.handle.is_some() {
 					sleep_changed = true;
 				}
@@ -4892,6 +4985,10 @@ fn answer(id: u64, pane: &mut Pane) -> (Vec<Event>, Vec<Hook>, Observed, bool, b
 				asked = true;
 			},
 			ShellEvent::SurfaceChanged(_) => asked = true,
+			ShellEvent::Other(stencil_term::Event::Completion(request)) => pane.completing(request),
+			ShellEvent::Other(stencil_term::Event::CompletionEnded(id)) => {
+				pane.completion.take_if(|pending| pending.id == id);
+			},
 			ShellEvent::Other(_) => {},
 		}
 	}

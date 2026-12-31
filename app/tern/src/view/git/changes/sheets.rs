@@ -28,7 +28,7 @@ use super::files::{ListKind, Sheet};
 use crate::view::{
 	Tern,
 	git::{self, Origin, editor, fmt, menus},
-	phone_sheet::{self, Detent, Dismiss, Row, Spec},
+	phone_sheet::{self, Dismiss, Row, Spec},
 	touch::{self, Haptic},
 };
 
@@ -65,13 +65,12 @@ pub fn confirm(
 		app,
 		Spec::new(title)
 			.skins(super::super::PHONE_SKINS)
-			.dismiss(Dismiss::Cancel)
-			.at(Detent::Medium)
+			.confirm()
 			.class("kp-confirm"),
 		move |app, parts| {
 			let ui = &mut app.ui;
 			ui!(retain ui, parts.page => <p class="kp-confirm-s">{body}</p>);
-			let group = phone_sheet::group(ui, parts.page, &action);
+			let group = phone_sheet::group(ui, parts.foot, &action);
 			let run = Rc::clone(&run);
 			Row::new(action)
 				.icon(tern_icons::Icon::Trash)

@@ -11,15 +11,37 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 /// # Errors
 /// When the stream fails or ends, or with [`io::ErrorKind::InvalidData`]
 /// when the frame is larger than `max` (its payload is not read).
-#[tracing::instrument(level = "trace", skip_all, name = "quic_read")]
 pub async fn read_frame(r: &mut (impl AsyncRead + Unpin), max: usize) -> io::Result<Vec<u8>> {
-	let len = usize::try_from(r.read_u32_le().await?).unwrap_or(usize::MAX);
+	read_frame_or_eof(r, max)
+		.await?
+		.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "early eof"))
+}
+
+/// Reads one frame, or `None` if the stream ends between frames.
+///
+/// # Errors
+/// When the prefix or payload is truncated, the stream fails, or the frame
+/// exceeds `max`.
+#[tracing::instrument(level = "trace", skip_all, name = "quic_read")]
+pub async fn read_frame_or_eof(
+	r: &mut (impl AsyncRead + Unpin),
+	max: usize,
+) -> io::Result<Option<Vec<u8>>> {
+	let mut prefix = [0; 4];
+	let read = r.read(&mut prefix).await?;
+	if read == 0 {
+		return Ok(None);
+	}
+	if read < prefix.len() {
+		r.read_exact(&mut prefix[read..]).await?;
+	}
+	let len = usize::try_from(u32::from_le_bytes(prefix)).unwrap_or(usize::MAX);
 	if len > max {
 		return Err(io::Error::new(io::ErrorKind::InvalidData, tr!("frame.too_large").into_owned()));
 	}
 	let mut payload = vec![0; len];
 	r.read_exact(&mut payload).await?;
-	Ok(payload)
+	Ok(Some(payload))
 }
 
 /// Writes one frame.

@@ -1323,8 +1323,8 @@ impl Worker {
 					self.browser_frame(pane, conn, Trigger::Regrant);
 				}
 			},
-			In::BlockStart { pane, kind, args, state, cwd, cols, rows } => {
-				self.start_block(pane, &kind, &args, state.as_deref(), cwd, (cols, rows));
+			In::BlockStart { pane, epoch, launch, cols, rows } => {
+				self.start_block(pane, epoch, launch, (cols, rows));
 			},
 			In::BlockInput { pane, input, origin } => {
 				self.host.origin.replace(origin);
@@ -1394,17 +1394,11 @@ impl Worker {
 		}
 	}
 
-	/// Starts block `kind` in `pane`.
-	fn start_block(
-		&mut self,
-		pane: u64,
-		kind: &str,
-		args: &[String],
-		saved: Option<&str>,
-		cwd: Option<String>,
-		dims: (u16, u16),
-	) {
+	/// Starts a new block instance in `pane`.
+	fn start_block(&mut self, pane: u64, epoch: u64, launch: super::BlockLaunch, dims: (u16, u16)) {
 		self.take_block(pane);
+		let super::BlockLaunch { kind, args, state, cwd } = launch;
+		let kind = kind.as_str();
 		let id = kind.split_once('.').map_or(kind, |(_, id)| id).to_owned();
 		let ty = self.claims.plugins[0].blocks.iter().find(|ty| ty.id == id);
 		let title = ty.map_or(id.as_str(), crate::catalog::BlockType::localized_title);
@@ -1441,8 +1435,10 @@ impl Worker {
 				dims: Rc::clone(&dims),
 				host: Rc::clone(&self.host),
 			})?;
-			let args = from_json(lua, &Json::from(args.to_vec()))?;
-			let saved_json = saved.and_then(|s| serde_json::from_str::<Json>(s).ok());
+			let args = from_json(lua, &Json::from(args))?;
+			let saved_json = state
+				.as_deref()
+				.and_then(|s| serde_json::from_str::<Json>(s).ok());
 			let saved = match &saved_json {
 				Some(json) => from_json(lua, json)?,
 				None => Value::Nil,
@@ -1482,11 +1478,7 @@ impl Worker {
 			state,
 			cx,
 			dims,
-			direct: direct.then(|| Direct {
-				epoch:   self.shared.generation(),
-				clients: Default::default(),
-				data:    None,
-			}),
+			direct: direct.then(|| Direct { epoch, clients: Default::default(), data: None }),
 			view: Doc::default(),
 			seq: 0,
 			title: None,
@@ -1718,7 +1710,14 @@ impl Worker {
 			ops: Vec::new(),
 		};
 		b.seq = frame.revision;
-		if let Some(record) = self.shared.router.0.blocks.lock().get_mut(&pane) {
+		{
+			let mut blocks = self.shared.router.0.blocks.lock();
+			let Some(record) = blocks.get_mut(&pane) else {
+				return;
+			};
+			if record.epoch != Some(d.epoch) {
+				return;
+			}
 			record.checkpoint = Some(crate::replica::Frame { base: 0, ..frame.clone() });
 		}
 		self.out.push(Out::UiFrame { pane, frame });

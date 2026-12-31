@@ -52,14 +52,12 @@ pub(super) struct Lives {
 /// One pane's live audio.
 #[derive(Default)]
 struct PaneLive {
-	/// The client whose user typed into it last.
-	typist: Option<u64>,
 	/// What its program was last told in `audio-endpoints`; `None` before
 	/// it was (or since its `hello`).
-	told:   Option<Told>,
+	told:  Option<Told>,
 	/// Its calls by the program's token (std's map: the program names
 	/// them).
-	calls:  HashMap<String, Call>,
+	calls: HashMap<String, Call>,
 }
 
 /// An `audio-endpoints` event's content.
@@ -114,19 +112,6 @@ impl Daemon {
 		{
 			client.offers.live_audio = true;
 			self.live_endpoints_all();
-		}
-	}
-
-	/// Client `from`'s user typed into pane `pane`: it is the pane's
-	/// `active` endpoint, if it is one.
-	pub(super) fn live_typed(&mut self, from: u64, pane: u64) {
-		if !self.panes.contains_key(&pane) {
-			return;
-		}
-		let live = self.live.panes.entry(pane).or_default();
-		if live.typist != Some(from) {
-			live.typist = Some(from);
-			self.live_endpoints(pane);
 		}
 	}
 
@@ -264,14 +249,10 @@ impl Daemon {
 		}
 	}
 
-	/// Client `client` is gone: its calls end, and it is no pane's typist
-	/// or endpoint any more.
+	/// Client `client` is gone: its calls end and it is no longer an endpoint.
 	pub(super) fn live_left(&mut self, client: u64) {
 		let mut ended = Vec::new();
 		for (&pane, live) in &mut self.live.panes {
-			if live.typist == Some(client) {
-				live.typist = None;
-			}
 			ended.extend(
 				live
 					.calls
@@ -388,14 +369,14 @@ impl Daemon {
 	/// Tells pane `pane`'s program, if it speaks live audio, the viewers
 	/// that can host its audio (`audio-endpoints`), unless it was told just
 	/// that last.
-	fn live_endpoints(&mut self, pane: u64) {
-		if !self
+	pub(super) fn live_endpoints(&mut self, pane: u64) {
+		let Some(p) = self
 			.panes
 			.get(&pane)
-			.is_some_and(|p| p.term.screen().live_audio())
-		{
+			.filter(|p| p.term.screen().live_audio())
+		else {
 			return;
-		}
+		};
 		let mut endpoints: Vec<(u64, String)> = self
 			.clients
 			.iter()
@@ -404,7 +385,7 @@ impl Daemon {
 			.collect();
 		endpoints.sort_unstable();
 		let live = self.live.panes.entry(pane).or_default();
-		let active = live
+		let active = p
 			.typist
 			.filter(|typist| endpoints.iter().any(|(id, _)| id == typist));
 		let told = Told { endpoints, active };

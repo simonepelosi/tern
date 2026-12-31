@@ -5,6 +5,7 @@
 //! `paste::Paste`'s.)
 
 use std::{
+	iter,
 	path::Path,
 	time::{SystemTime, UNIX_EPOCH},
 };
@@ -201,21 +202,45 @@ pub fn user_var(name: &str, value: &str) -> Vec<u8> {
 	format!("\x1b]1337;SetUserVar={name}={}\x07", STANDARD.encode(value)).into_bytes()
 }
 
-/// The session variable for `agent`'s session `session`.
-pub fn session(agent: &str, session: &str) -> Vec<u8> {
-	user_var(SESSION_VAR, &format!("{agent}:{session}"))
-}
-
-/// OSC 7577: reports how to resume `tern acp` on `agent`'s `session` in `cwd`
-/// with Tern's console program `exe` ([`crate::Launch::exe`]; `tern` when it
-/// is `None`, relative or holds control characters), authenticated with
-/// `token`. Returns `None` if the sequence cannot fit within the protocol
-/// limit or contains control characters.
-pub fn resume(
+/// How the daemon reopens `agent`'s session `session`: the session variable
+/// and, given a `token`, the [`resume`] report (or [`resume_clear`], so that
+/// none of an earlier session stays when it can't be made).
+///
+/// The variable can't carry `flags`, so a chat that has some and can't report
+/// them clears it: it must not reopen without its sandbox or denied tools.
+pub fn reopen(
 	exe: Option<&str>,
 	agent: &str,
 	session: &str,
 	cwd: &Path,
+	flags: &[String],
+	token: Option<&str>,
+) -> Vec<u8> {
+	let report = token.and_then(|token| resume(exe, agent, session, cwd, flags, token));
+	let mut out = if report.is_some() || flags.is_empty() {
+		user_var(SESSION_VAR, &format!("{agent}:{session}"))
+	} else {
+		tracing::warn!("the agent's flags can't be saved; the chat won't reopen by itself");
+		user_var(SESSION_VAR, "")
+	};
+	if let Some(seq) = report.or_else(|| token.and_then(resume_clear)) {
+		out.extend_from_slice(&seq);
+	}
+	out
+}
+
+/// OSC 7577: reports how to resume `tern acp` on `agent`'s `session` in `cwd`
+/// with Tern's console program `exe` ([`crate::Launch::exe`]; `tern` when it
+/// is `None`, relative or holds control characters) and the agent's own
+/// `flags` ([`crate::Forward::resume`]), authenticated with `token`. Returns
+/// `None` if the sequence cannot fit within the protocol limit or contains
+/// control characters; it never leaves out a flag.
+fn resume(
+	exe: Option<&str>,
+	agent: &str,
+	session: &str,
+	cwd: &Path,
+	flags: &[String],
 	token: &str,
 ) -> Option<Vec<u8>> {
 	let pid = std::process::id();
@@ -227,16 +252,17 @@ pub fn resume(
 		.filter(|p| Path::new(p).is_absolute() && !p.chars().any(char::is_control))
 		.unwrap_or("tern");
 	let target = format!("{agent}:{session}");
-	if target.chars().any(char::is_control) {
-		return None;
+	let mut body = format!("pid={pid}:time={now}:argv={}", STANDARD.encode(exe));
+	for arg in iter::once("acp")
+		.chain(flags.iter().map(String::as_str))
+		.chain(["--resume", &target])
+	{
+		if arg.len() > RESUME_MAX_BYTES || arg.chars().any(char::is_control) {
+			return None;
+		}
+		body.push(',');
+		STANDARD.encode_string(arg, &mut body);
 	}
-	let mut body = format!(
-		"pid={pid}:time={now}:argv={},{},{},{}",
-		STANDARD.encode(exe),
-		STANDARD.encode("acp"),
-		STANDARD.encode("--resume"),
-		STANDARD.encode(&target),
-	);
 	if let Some(dir) = cwd.to_str()
 		&& cwd.is_absolute()
 		&& !dir.chars().any(char::is_control)
@@ -351,6 +377,45 @@ mod tests {
 		assert_eq!(status_line("one\r\ntwo"), Some("one two".to_owned()));
 		let app = status(State::Idle, None, "my:app;x", None, StatusMeta::default());
 		assert_eq!(app, b"\x1b]7501;state=idle:app=myappx\x1b\\");
+	}
+
+	#[test]
+	fn a_chat_reopens_with_its_flags_or_not_by_itself() {
+		let cwd = std::env::current_dir().expect("cwd");
+		let named = String::from_utf8(user_var(SESSION_VAR, "copilot:s:1")).expect("utf-8");
+		let unnamed = String::from_utf8(user_var(SESSION_VAR, "")).expect("utf-8");
+		let report = |flags: &[String], token| {
+			String::from_utf8(reopen(None, "copilot", "s:1", &cwd, flags, token)).expect("utf-8")
+		};
+		let argv = |report: &str| -> Vec<String> {
+			let (_, rest) = report.split_once(":argv=").expect("a command");
+			let decode = |arg| STANDARD.decode(arg).expect("base64");
+			let args = rest.split(':').next().expect("its words").split(',');
+			args
+				.map(|arg| String::from_utf8(decode(arg)).expect("utf-8"))
+				.collect()
+		};
+		let flags = ["--sandbox", "--deny-tool", "shell(git push)", "it's \u{e9}"].map(String::from);
+		let kept = report(&flags, Some("token"));
+		assert!(kept.starts_with(&named), "{kept:?}");
+		assert_eq!(
+			argv(&kept),
+			[&["tern", "acp"], flags.each_ref().map(String::as_str).as_slice(), &[
+				"--resume",
+				"copilot:s:1"
+			],]
+			.concat()
+		);
+		// Without flags the session alone is enough.
+		assert_eq!(argv(&report(&[], Some("token"))), ["tern", "acp", "--resume", "copilot:s:1"]);
+		assert_eq!(report(&[], None), named);
+		// With flags no report can carry, nothing names the chat.
+		assert_eq!(report(&flags, None), unnamed);
+		for lost in ["a\nb".to_owned(), "a".repeat(RESUME_MAX_BYTES)] {
+			let report = report(&["--deny-tool".to_owned(), lost], Some("token"));
+			assert!(report.starts_with(&unnamed), "{report:?}");
+			assert!(report.contains(":clear=1") && !report.contains("argv="), "{report:?}");
+		}
 	}
 
 	#[test]

@@ -169,7 +169,7 @@ impl ImageSlot {
 			Picture::Ready { size, .. } => Some(*size).filter(|s| s.w > 0.0 && s.h > 0.0),
 			Picture::Vector { svg } => Some(svg.size()),
 			Picture::Loading { size } => *size,
-			Picture::Missing => None,
+			Picture::Queued | Picture::Missing => None,
 		};
 		let size = match (self.want, natural) {
 			([Some(w), Some(h)], _) => Some(gfx::Size::new(w, h)),

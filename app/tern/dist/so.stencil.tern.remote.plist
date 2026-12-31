@@ -26,7 +26,5 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
-	<key>StandardErrorPath</key>
-	<string>@LOG@</string>
 </dict>
 </plist>

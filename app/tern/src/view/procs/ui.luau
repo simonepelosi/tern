@@ -1701,6 +1701,14 @@ local function headers(top, f)
 			},
 		}, "chev", c.label)
 	end
+	-- Each label at its natural width, never seen: the window sizes the
+	-- columns by them (`watch_labels` in mod.rs).
+	local probe = kit.el(head, "probe", "div", { class = "pr-probe", ["aria-hidden"] = "true" })
+	for _, c in columns do
+		if c.code ~= "name" then
+			kit.el(probe, c.code, "span", { class = "pr-w " .. c.code, text = c.label })
+		end
+	end
 end
 
 local function tableOf(root, top, f, filtering: boolean)

@@ -38,7 +38,7 @@ use crate::{
 		Tern,
 		hosts::{self as hostview, Pick},
 		menus,
-		phone_sheet::{self, Detent, Dismiss, Row, Spec},
+		phone_sheet::{self, Row, Spec},
 		touch::{self, Haptic},
 	},
 };
@@ -897,13 +897,12 @@ fn confirm(
 	let f = Rc::new(f);
 	let spec = Spec::new(title)
 		.sub(sentence)
-		.dismiss(Dismiss::Cancel)
-		.at(Detent::Medium)
+		.confirm()
 		.class("tn-hc")
 		.skins(&[super::PHONE_SETTINGS_HOSTS]);
 	phone_sheet::open(app, spec, move |app, parts| {
 		let ui = &mut app.ui;
-		let group = phone_sheet::group(ui, parts.page, &action);
+		let group = phone_sheet::group(ui, parts.foot, &action);
 		let f = Rc::clone(&f);
 		Row::new(action)
 			.destructive()

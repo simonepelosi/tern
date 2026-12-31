@@ -8,7 +8,7 @@
 use serde_json::json;
 use stencil_harness::{Session, Viewport};
 use stencil_math::{Rect, Vec2};
-use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton, PointerType};
+use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton, PointerType, css::Property};
 use stencil_window::{Doc, Json};
 use tern::{session, settings::Settings, view::Tern};
 
@@ -670,6 +670,121 @@ fn a_chats_scrollbar_never_raises_the_keyboard_and_its_composer_does() {
 	}
 }
 
+/// Where a finger reaches a message of the chat, clear of its scrollbar.
+fn transcript(session: &mut Session<Tern>) -> (f32, f32) {
+	let ui = &session.app().ui;
+	let pane = ui.rect_now(ui.query_all(".tv").unwrap()[0]).raw();
+	let x = pane.center().x;
+	let y = (0..40)
+		.map(|step| (step as f32).mul_add(4.0, pane.y + 60.0))
+		.find(|&y| {
+			ui.hit_test(x, y)
+				.is_some_and(|hit| ui.closest(hit, ".tv-block").is_some())
+		})
+		.expect("a message on screen");
+	(x, y)
+}
+
+/// The message of the chat at (`x`, `y`).
+fn message_at(session: &mut Session<Tern>, x: f32, y: f32) -> stencil_ui::NodeId {
+	let ui = &session.app().ui;
+	let hit = ui.hit_test(x, y).expect("the chat");
+	ui.closest(hit, ".tv-block").expect("a message")
+}
+
+/// Where `node`'s top edge is on screen.
+fn top(session: &mut Session<Tern>, node: stencil_ui::NodeId) -> f32 {
+	session.app().ui.rect_now(node).raw().y
+}
+
+#[test]
+fn a_chat_scrolls_under_the_keyboard_and_a_tap_on_it_puts_it_away() {
+	for (layout, size, shell) in LAYOUTS {
+		let dir = tempfile::tempdir().expect("shots");
+		let mut session = touch_layout(&dir, size, shell);
+		overflow(&mut session, &dir, true);
+		tap(&mut session, "[data-role='omp.editor']");
+		if shell {
+			keyboard_up(&mut session);
+		}
+		assert!(typing(&mut session) && engaged(&mut session), "{layout}: the composer types");
+
+		let (x, y) = transcript(&mut session);
+		let message = message_at(&mut session, x, y);
+		let before = top(&mut session, message);
+		run(&mut session, &format!("touch down 1 {x} {y}"));
+		run(&mut session, &format!("touch move 1 {x} {} steps 8", y + 130.0));
+		assert!(
+			typing(&mut session) && engaged(&mut session),
+			"{layout}: the keyboard stays while the finger scrolls"
+		);
+		run(&mut session, "wait 200");
+		run(&mut session, &format!("touch up 1 {x} {}", y + 130.0));
+		run(&mut session, "wait 300");
+		assert!(
+			typing(&mut session) && engaged(&mut session),
+			"{layout}: the keyboard stays once the finger lifts"
+		);
+		assert!(
+			top(&mut session, message) > before + 60.0,
+			"{layout}: the message follows the finger"
+		);
+
+		let (x, y) = transcript(&mut session);
+		tap_at(&mut session, x, y);
+		assert!(
+			!typing(&mut session) && !engaged(&mut session),
+			"{layout}: a tap on the chat puts the keyboard away"
+		);
+		let (x, y) = transcript(&mut session);
+		run(&mut session, &format!("touch down 1 {x} {y}"));
+		run(&mut session, &format!("touch move 1 {x} {} steps 8", y + 60.0));
+		run(&mut session, &format!("touch up 1 {x} {}", y + 60.0));
+		run(&mut session, "wait 300");
+		assert!(
+			!typing(&mut session) && !engaged(&mut session),
+			"{layout}: scrolling with the keyboard down leaves it down"
+		);
+	}
+}
+
+#[test]
+fn a_finger_catching_a_flicked_chat_keeps_the_keyboard() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	overflow(&mut session, &dir, true);
+	tap(&mut session, "[data-role='omp.editor']");
+	keyboard_up(&mut session);
+	let (x, y) = transcript(&mut session);
+	run(&mut session, &format!("touch down 1 {x} {y}"));
+	run(&mut session, &format!("touch move 1 {x} {} steps 5", y + 150.0));
+	run(&mut session, &format!("touch up 1 {x} {}", y + 150.0));
+	let message = message_at(&mut session, x, y);
+	let lifted = top(&mut session, message);
+	run(&mut session, "wait 50");
+	assert!(top(&mut session, message) > lifted, "the flick coasts on");
+	run(&mut session, &format!("touch tap 1 {x} {y}"));
+	assert!(typing(&mut session) && engaged(&mut session), "catching the flick is no tap");
+	run(&mut session, "wait 300");
+	tap_at(&mut session, x, y);
+	assert!(!typing(&mut session) && !engaged(&mut session), "a tap at rest puts it away");
+}
+
+#[test]
+fn pulling_the_drawer_in_puts_the_keyboard_away() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	overflow(&mut session, &dir, true);
+	tap(&mut session, "[data-role='omp.editor']");
+	keyboard_up(&mut session);
+	assert!(typing(&mut session) && engaged(&mut session));
+	run(&mut session, "touch down 1 4 200");
+	run(&mut session, "touch move 1 260 200 steps 8");
+	run(&mut session, "touch up 1 260 200");
+	run(&mut session, "wait 600");
+	assert!(!typing(&mut session) && !engaged(&mut session), "the drawer takes no typing");
+}
+
 #[test]
 fn a_terminals_scrollbar_neither_raises_the_keyboard_nor_puts_it_away() {
 	for (layout, size, shell) in LAYOUTS {
@@ -825,8 +940,15 @@ fn a_phone_filter_owns_its_whole_row_and_stays_above_the_sheet_footer() {
 	assert_eq!(value(&mut session, ".sqp-vin"), "12");
 }
 
+/// The names of the drawer's sessions, top to bottom.
+fn drawer_sessions(session: &mut Session<Tern>) -> Vec<String> {
+	let ui = &session.app().ui;
+	let names = ui.query_all(".dw-space .dw-sn .lbl").unwrap();
+	names.iter().map(|&n| ui.text_content(n)).collect()
+}
+
 #[test]
-fn the_drawer_reveals_a_session_that_moved_to_the_top() {
+fn the_drawer_keeps_its_order_and_reveals_the_session_picked_in_it() {
 	let dir = tempfile::tempdir().expect("shots");
 	let mut session = Session::<Tern>::new(Vec::new()).expect("a GPU and a boot");
 	let viewport = Viewport { width: 390.0, height: 550.0, scale: 2.0 };
@@ -834,6 +956,10 @@ fn the_drawer_reveals_a_session_that_moved_to_the_top() {
 		.open("drawer", dir.path().to_path_buf(), viewport, false, "")
 		.expect("tern boots");
 	run(&mut session, "phone");
+	run(&mut session, "home-indicator 34");
+	run(&mut session, "ready");
+	// The first session shows its second tab, which its head stands well over.
+	run(&mut session, "tab new");
 	run(&mut session, "ready");
 	for i in 1..=6 {
 		run(&mut session, &format!("session new project{i}"));
@@ -841,21 +967,39 @@ fn the_drawer_reveals_a_session_that_moved_to_the_top() {
 	}
 	run(&mut session, "click .ph-menu");
 	run(&mut session, "wait 600");
+	// The newest session shows, last in the list, which opens scrolled to it.
+	let before = drawer_sessions(&mut session);
+	assert_eq!(before.len(), 7);
+	assert_eq!(before[6], "project6");
+	assert_drawer_shows_the_session(&mut session);
 	let ui = &mut session.app().ui;
-	let last = *ui.query_all(".dw-space .dw-tab").unwrap().last().unwrap();
+	let second = ui.query_all(".dw-space .dw-tab").unwrap()[1];
 	let nav = ui.get_element_by_id("tn-dw-nav").unwrap();
-	assert!(ui.rect_now(last).raw().bottom() > ui.rect_now(nav).raw().bottom());
-	ui.scroll_into_view(last, stencil_ui::ScrollBlock::Nearest);
-	let at = ui.rect(last).raw().center();
+	assert!(
+		ui.rect_now(second).raw().y < ui.rect_now(nav).raw().y,
+		"the first session is off screen"
+	);
+	ui.scroll_into_view(second, stencil_ui::ScrollBlock::Nearest);
+	let at = ui.rect(second).raw().center();
 	run(&mut session, &format!("click {} {}", at.x, at.y));
 	run(&mut session, "wait 600");
+	assert_eq!(session.app().session.current_space().name, before[0]);
 	run(&mut session, "click .ph-menu");
 	run(&mut session, "wait 600");
+	assert_eq!(drawer_sessions(&mut session), before, "the picked session moved");
+	assert_drawer_shows_the_session(&mut session);
+}
+
+/// The current session's head and tab lie whole within the drawer's list,
+/// clear of the home indicator.
+fn assert_drawer_shows_the_session(session: &mut Session<Tern>) {
 	let ui = &session.app().ui;
+	let nav = ui.get_element_by_id("tn-dw-nav").unwrap();
 	let visible = ui.rect_now(nav).raw();
 	for selector in [".dw-space.on .dw-sh", ".dw-tab.on"] {
 		let row = ui.rect_now(ui.query_all(selector).unwrap()[0]).raw();
-		assert!(row.y >= visible.y && row.bottom() <= visible.bottom(), "{selector} off screen");
+		let clear = row.y >= visible.y && row.bottom() <= visible.bottom() - 34.0;
+		assert!(clear, "{selector} off screen: {row:?} in {visible:?}");
 	}
 }
 
@@ -1776,6 +1920,33 @@ fn pages_with_an_end_button_keep_it_at_the_file_bars_end() {
 	}
 }
 
+/// Android's Back reaches Hosts as Escape, a key that lets focus show: the
+/// drawer it brings back looks as one a finger opened, with no focus ring
+/// down its edge.
+#[test]
+fn back_from_hosts_shows_the_phone_drawer_without_a_focus_ring() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	let ring = |session: &mut Session<Tern>| {
+		let ui = &session.app().ui;
+		let drawer = ui.query_all("#tn-drawer.tn-dw").unwrap()[0];
+		assert_eq!(ui.focused(), Some(drawer), "the open drawer holds the keyboard");
+		ui.node(drawer)
+			.style()
+			.computed
+			.get(Property::BoxShadow)
+			.clone()
+	};
+	for line in ["click .ph-menu", "wait 600"] {
+		run(&mut session, line);
+	}
+	let tapped = ring(&mut session);
+	for line in ["click .dw-card", "wait 600", "key Escape", "wait 600"] {
+		run(&mut session, line);
+	}
+	assert_eq!(ring(&mut session), tapped);
+}
+
 /// The open drawer slides the panel off screen: a question about closing one
 /// of its rows must stay where a finger reaches it.
 #[test]
@@ -1815,5 +1986,82 @@ fn closing_a_tab_from_the_phone_drawer_asks_on_screen() {
 		assert_tappable(&mut session, answer);
 		tap(&mut session, answer);
 		assert_eq!(tabs(&mut session), left, "{answer}");
+	}
+}
+
+/// The + menu rises over the message field once a draft has grown it. Where
+/// the system's own text interaction edits that field (iOS), a tap on a row
+/// is still the row's, however tall the field under it; beside the menu the
+/// field keeps its touches. Each row asks for its picker, and putting that
+/// away keeps the draft and the keys.
+#[test]
+fn the_attach_menu_takes_taps_over_a_field_of_any_height() {
+	let chat =
+		std::fs::read_to_string(checkout::crate_dir().join("goldens/fixtures/omp-chat.jsonl"))
+			.expect("the chat");
+	for (lines, open) in [(0, true), (2, true), (18, true), (18, false)] {
+		let dir = tempfile::tempdir().expect("shots");
+		let mut session = phone(&dir);
+		let draft = vec!["a line of the draft"; lines].join("\n");
+		let held = json!({ "text": draft, "cursor": draft.len() }).to_string();
+		let empty = r#""text":"","cursor":0,"placeholder""#;
+		let features = r#""features":["send"]"#;
+		assert!(chat.contains(empty) && chat.contains(features), "the recording changed");
+		let held = held.trim_start_matches('{').trim_end_matches('}');
+		// An omp of today takes edits, so its field is the host's to edit.
+		let grown = chat
+			.replace(empty, &format!("{held},\"placeholder\""))
+			.replace(features, r#""features":["edit","undo","send"]"#);
+		let path = dir.path().join("chat.jsonl");
+		std::fs::write(&path, grown).expect("write the chat");
+		run(&mut session, &format!("surface-play {:?} until 3", path.to_str().expect("test path")));
+		run(&mut session, r#"feed "goldens/fixtures/paste-events.txt""#);
+		run(&mut session, "wait 300");
+		tap(&mut session, "[data-role='omp.editor']");
+		if open {
+			keyboard_up(&mut session);
+		}
+		let ui = &mut session.app().ui;
+		let mut config = *ui.host_config();
+		config.caps.text_interaction = true;
+		ui.set_host_config(config);
+		run(&mut session, "wait 100");
+		assert!(typing(&mut session), "{lines} lines: the field has the keys");
+
+		for source in ["photos", "camera", "files"] {
+			tap(&mut session, ".sf-attach");
+			let ui = &mut session.app().ui;
+			let input = ui.focused().expect("the field keeps the keys");
+			let host = ui
+				.host_text(input)
+				.expect("the draft is the host's to edit")
+				.clone();
+			assert_eq!(host.text, draft);
+			let rows = ui.query_all(".tn-attach-menu .mi").expect("selector");
+			let at = ["photos", "camera", "files"]
+				.iter()
+				.position(|&s| s == source);
+			let row = ui.rect_now(rows[at.expect("a row")]).raw();
+			let tap = row.center();
+			if lines == 18 {
+				assert!(
+					host.frame.y < tap.y && tap.y < host.frame.bottom(),
+					"{source}: {row:?} lies over the field {:?}",
+					host.frame
+				);
+			}
+			assert!(!ui.host_takes_touch(tap), "{lines} lines, {source}: the tap is the row's");
+			tap_at(&mut session, tap.x, tap.y);
+			let dialogs = session.app().system.dialogs().count();
+			assert_eq!(dialogs, 1, "{lines} lines: {source} asks for its picker");
+			run(&mut session, "dialog cancel");
+			run(&mut session, "wait 100");
+			assert!(typing(&mut session), "{lines} lines, {source}: the keys are back");
+		}
+		let ui = &mut session.app().ui;
+		let input = ui.focused().expect("the field");
+		let host = ui.host_text(input).expect("still hosted").clone();
+		assert_eq!(host.text, draft, "the draft stays");
+		assert!(ui.host_takes_touch(host.frame.center()), "{lines} lines: the bare field's touch");
 	}
 }

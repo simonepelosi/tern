@@ -108,6 +108,10 @@ pub fn decompress(
 	let mut offset = 0usize;
 	for ch in channels {
 		let count = ch.nx * ch.ny * ch.words_per_sample;
+		// A subsampled channel may have no word planes in this block.
+		if count == 0 {
+			continue;
+		}
 		let slice = &mut words[offset..offset + count];
 		for j in 0..ch.words_per_sample {
 			wav2_decode(

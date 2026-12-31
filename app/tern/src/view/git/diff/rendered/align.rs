@@ -105,7 +105,13 @@ impl<'a> Side<'a> {
 	/// The first byte of text drawn from source bytes `range` (a line of a
 	/// code block or table): what finds its row in a rendered view.
 	pub fn text_in(&self, range: &Range<usize>) -> Option<usize> {
-		let runs = &self.map.runs;
+		// Only a leaf's own runs are sure to be in source order.
+		let leaf = self.map.blocks.iter().find(|b| {
+			b.kind.is_leaf()
+				&& (b.span.start as usize) < range.end
+				&& range.start < b.span.end as usize
+		})?;
+		let runs = &self.map.runs[leaf.runs.start as usize..leaf.runs.end as usize];
 		let from = runs.partition_point(|run| (run.src.end as usize) <= range.start);
 		runs[from..]
 			.iter()

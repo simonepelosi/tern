@@ -28,6 +28,8 @@ const LOOP: f64 = 14.226;
 const SMOOTH: f64 = 0.55 / 3.0;
 /// Most grid lines one `grid` draws.
 const GRID: usize = 2000;
+/// Ten turns in either direction, at most forty quarter-arc cubics.
+const ARC_SWEEP: f64 = 3600.0;
 
 /// A path under construction.
 struct Builder {
@@ -423,6 +425,7 @@ impl Interp {
 			return Ok(());
 		}
 		if cur.eat_word("arc") {
+			let near = cur.rest();
 			let mut ctx = b.ctx.clone();
 			if let Some(opts) = cur.options()? {
 				self.apply(&mut ctx, opts, false)?;
@@ -445,6 +448,9 @@ impl Interp {
 				(None, Some(e), Some(d)) => (e - d, e),
 				_ => return Err(syntax("missing arc angles", cur.rest())),
 			};
+			if !(-ARC_SWEEP..=ARC_SWEEP).contains(&(e - s)) {
+				return Err(syntax("arc sweep too large", near));
+			}
 			let (ax, ay) = radii(&ctx, r)?;
 			let p0 = b.pen.unwrap_or_else(|| b.here().p);
 			let (sr, er) = (s.to_radians(), e.to_radians());
@@ -487,12 +493,14 @@ impl Interp {
 					(lo.y, hi.y)
 				};
 				let (first, last) = ((from / s - 1e-9).ceil(), (to / s + 1e-9).floor());
-				lines += (last - first + 1.0).max(0.0) as usize;
-				if lines > GRID {
+				let count = (last - first + 1.0).max(0.0);
+				if !first.is_finite() || !last.is_finite() || count > (GRID - lines) as f64 {
 					return Err(syntax("grid too fine", cur.rest()));
 				}
-				for k in first as i64..=last as i64 {
-					let v = k as f64 * s;
+				let count = count as usize;
+				lines += count;
+				for i in 0..count {
+					let v = (first + i as f64) * s;
 					let (a, z) = if axis == 0 {
 						(P::new(v, lo.y), P::new(v, hi.y))
 					} else {
@@ -776,8 +784,10 @@ impl Interp {
 					.map(Item::Text),
 			);
 		}
+		// `every label` can give the generated node labels of its own.
 		for label in &st.labels {
-			self.label(out, &ctx, &g, label)?;
+			self.work()?;
+			self.nested("labels nested too deep", label, |this| this.label(out, &ctx, &g, label))?;
 		}
 		Ok(g)
 	}

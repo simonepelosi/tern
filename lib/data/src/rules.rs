@@ -414,7 +414,8 @@ pub struct Assigned {
 	pub source:    Option<String>,
 	/// Its 1-based line.
 	pub line:      usize,
-	/// The line it overrides in the same file, if any.
+	/// The line it overrides in the same file; `None` when there is none or the
+	/// search for it ran out of time.
 	pub overrides: Option<usize>,
 	/// It has no effect here (`eol` with `-text`).
 	pub no_effect: bool,

@@ -1,6 +1,8 @@
 //! Validating an instance against compiled nodes, collecting problems with
 //! human messages, or answering only whether it is valid.
 
+use std::collections::HashMap;
+
 use serde_json::Value as Json;
 
 use super::{
@@ -123,26 +125,77 @@ impl Eval<'_> {
 #[derive(Default)]
 pub(super) struct Cx {
 	/// The dynamic scope: resources entered, outermost first.
-	scope: Vec<u32>,
-	depth: u32,
+	scope:     Vec<u32>,
+	depth:     u32,
+	steps:     usize,
+	/// The steps this instance may take.
+	max_steps: usize,
+	issues:    usize,
 }
 
 const MAX_DEPTH: u32 = 400;
+/// The steps any instance may take, however small.
+const MAX_STEPS: usize = 200_000;
+/// The further steps each value of the instance allows: honest validation
+/// grows with the document, so a large valid one must not run out.
+const STEPS_PER_VALUE: usize = 256;
+const MAX_ISSUES: usize = 4096;
+
+impl Cx {
+	fn new(value: &Json) -> Self {
+		Self { max_steps: MAX_STEPS + STEPS_PER_VALUE * values(value), ..Self::default() }
+	}
+
+	const fn exhausted(&self) -> bool {
+		self.steps > self.max_steps || self.issues > MAX_ISSUES
+	}
+
+	const fn record_issue(&mut self) -> bool {
+		self.issues += 1;
+		!self.exhausted()
+	}
+}
+
+/// How many values `value` holds, itself included.
+fn values(value: &Json) -> usize {
+	1 + match value {
+		Json::Array(items) => items.iter().map(values).sum::<usize>(),
+		Json::Object(map) => map.values().map(values).sum::<usize>(),
+		_ => 0,
+	}
+}
 /// Enum values a message lists before `…`.
 const LISTED: usize = 6;
 
 impl Store {
 	/// Whether `value` is valid against `id`.
 	pub fn is_valid(&self, id: Id, value: &Json) -> bool {
+		let mut cx = Cx::new(value);
 		self
-			.eval(id, value, &Path::ROOT, &mut Cx::default(), None, false)
+			.eval(id, value, &Path::ROOT, &mut cx, None, false)
 			.valid
+			&& !cx.exhausted()
 	}
 
 	/// Every issue of `value` against `id`, its paths from `path`.
 	pub fn issues(&self, id: Id, value: &Json) -> Vec<Issue> {
 		let mut out = Vec::new();
-		self.eval(id, value, &Path::ROOT, &mut Cx::default(), Some(&mut out), false);
+		let mut cx = Cx::new(value);
+		self.eval(id, value, &Path::ROOT, &mut cx, Some(&mut out), false);
+		// Branches can discard local diagnostics or invert validity (`not`).
+		// Only the root can reliably report an incomplete validation.
+		if cx.exhausted() {
+			out.push(Issue {
+				problem: Problem {
+					path:     Vec::new(),
+					key:      false,
+					message:  "Schema validation stopped: too many checks or problems".to_owned(),
+					severity: Severity::Error,
+					fix:      None,
+				},
+				kind:    Kind::Other,
+			});
+		}
 		out
 	}
 
@@ -158,6 +211,10 @@ impl Store {
 		out: Option<&mut Vec<Issue>>,
 		track: bool,
 	) -> Eval<'a> {
+		cx.steps += 1;
+		if cx.exhausted() {
+			return Eval::invalid();
+		}
 		if cx.depth >= MAX_DEPTH {
 			return Eval { valid: true, seen: Seen::default() };
 		}
@@ -189,6 +246,16 @@ impl Store {
 	) -> Eval<'a> {
 		let mut valid = true;
 		let mut seen = Seen::default();
+		// Exhaustion is terminal, even inside contains, not, or a conditional.
+		macro_rules! checked {
+			($expr:expr) => {{
+				let result = $expr;
+				if cx.exhausted() {
+					return Eval::invalid();
+				}
+				result
+			}};
+		}
 		// Records an error: collected, or the end of a check.
 		macro_rules! fail {
 			($path:expr, $kind:expr, $key:expr, $message:expr, $fix:expr) => {{
@@ -196,6 +263,9 @@ impl Store {
 				let Some(o) = out.as_deref_mut() else {
 					return Eval::invalid();
 				};
+				if !cx.record_issue() {
+					return Eval::invalid();
+				}
 				o.push(Issue {
 					problem: Problem {
 						path:     $path.to_vec(),
@@ -222,7 +292,7 @@ impl Store {
 		if let Some(slot) = node.reference
 			&& let Some(target) = self.refs[slot as usize].target
 		{
-			let e = self.eval(target, value, path, cx, out.as_deref_mut(), need);
+			let e = checked!(self.eval(target, value, path, cx, out.as_deref_mut(), need));
 			if !e.valid {
 				valid = false;
 				if out.is_none() {
@@ -234,7 +304,7 @@ impl Store {
 		if let Some(dynamic) = &node.dynamic
 			&& let Some(target) = self.dynamic_target(dynamic, cx)
 		{
-			let e = self.eval(target, value, path, cx, out.as_deref_mut(), need);
+			let e = checked!(self.eval(target, value, path, cx, out.as_deref_mut(), need));
 			if !e.valid {
 				valid = false;
 				if out.is_none() {
@@ -360,8 +430,14 @@ impl Store {
 					fail!(path.index(again), Kind::Other, false, format!("Repeats item {first}"), None);
 				}
 				for (i, item) in items.iter().enumerate().take(node.prefix.len()) {
-					let e =
-						self.eval(node.prefix[i], item, &path.index(i), cx, out.as_deref_mut(), false);
+					let e = checked!(self.eval(
+						node.prefix[i],
+						item,
+						&path.index(i),
+						cx,
+						out.as_deref_mut(),
+						false
+					));
 					if !e.valid {
 						valid = false;
 						if out.is_none() {
@@ -384,7 +460,14 @@ impl Store {
 						}
 					} else {
 						for (i, item) in items.iter().enumerate().skip(node.prefix.len()) {
-							let e = self.eval(rest, item, &path.index(i), cx, out.as_deref_mut(), false);
+							let e = checked!(self.eval(
+								rest,
+								item,
+								&path.index(i),
+								cx,
+								out.as_deref_mut(),
+								false
+							));
 							if !e.valid {
 								valid = false;
 								if out.is_none() {
@@ -398,10 +481,7 @@ impl Store {
 				if let Some(contains) = node.contains {
 					let mut count = 0u64;
 					for (i, item) in items.iter().enumerate() {
-						if self
-							.eval(contains, item, &path.index(i), cx, None, false)
-							.valid
-						{
+						if checked!(self.eval(contains, item, &path.index(i), cx, None, false)).valid {
 							count += 1;
 							if need {
 								seen.contained.push(i);
@@ -479,16 +559,27 @@ impl Store {
 					for key in map.keys() {
 						let name = Json::String(key.clone());
 						if out.is_none() {
-							if !self.eval(names, &name, path, cx, None, false).valid {
+							if !checked!(self.eval(names, &name, path, cx, None, false)).valid {
 								return Eval::invalid();
 							}
 							continue;
 						}
 						let mut inner = Vec::new();
-						if !self
-							.eval(names, &name, path, cx, Some(&mut inner), false)
-							.valid
-						{
+						// Only the wrapped error survives. Keep the first reason, not
+						// a second charge.
+						let before = cx.issues;
+						let result = self.eval(names, &name, path, cx, Some(&mut inner), false);
+						let truncated = cx.issues > MAX_ISSUES;
+						cx.issues = before;
+						if cx.exhausted() {
+							return Eval::invalid();
+						}
+						let accepted = if truncated {
+							checked!(self.eval(names, &name, path, cx, None, false)).valid
+						} else {
+							result.valid
+						};
+						if !accepted {
 							let why = inner
 								.iter()
 								.find(|i| i.problem.severity == Severity::Error)
@@ -510,7 +601,7 @@ impl Store {
 					let mut matched = false;
 					if let Some(prop) = node.property(key) {
 						matched = true;
-						let e = self.eval(prop, child, &at, cx, out.as_deref_mut(), false);
+						let e = checked!(self.eval(prop, child, &at, cx, out.as_deref_mut(), false));
 						if !e.valid {
 							valid = false;
 							if out.is_none() {
@@ -521,7 +612,7 @@ impl Store {
 					for (re, prop) in &node.pattern_properties {
 						if re.is_match(key) {
 							matched = true;
-							let e = self.eval(*prop, child, &at, cx, out.as_deref_mut(), false);
+							let e = checked!(self.eval(*prop, child, &at, cx, out.as_deref_mut(), false));
 							if !e.valid {
 								valid = false;
 								if out.is_none() {
@@ -544,7 +635,8 @@ impl Store {
 								self.rename(id, key, map)
 							);
 						} else {
-							let e = self.eval(additional, child, &at, cx, out.as_deref_mut(), false);
+							let e =
+								checked!(self.eval(additional, child, &at, cx, out.as_deref_mut(), false));
 							if !e.valid {
 								valid = false;
 								if out.is_none() {
@@ -559,7 +651,7 @@ impl Store {
 				}
 				for (name, schema) in &node.dependent_schemas {
 					if map.contains_key(name) {
-						let e = self.eval(*schema, value, path, cx, out.as_deref_mut(), need);
+						let e = checked!(self.eval(*schema, value, path, cx, out.as_deref_mut(), need));
 						if !e.valid {
 							valid = false;
 							if out.is_none() {
@@ -574,7 +666,7 @@ impl Store {
 		}
 
 		for &sub in &node.all_of {
-			let e = self.eval(sub, value, path, cx, out.as_deref_mut(), need);
+			let e = checked!(self.eval(sub, value, path, cx, out.as_deref_mut(), need));
 			if !e.valid {
 				valid = false;
 				if out.is_none() {
@@ -584,15 +676,23 @@ impl Store {
 			seen.merge(e.seen);
 		}
 		if !node.any_of.is_empty()
-			&& !self.branches(&node.any_of, false, value, path, cx, &mut out, need, &mut seen)
-		{
+			&& !checked!(self.branches(
+				&node.any_of,
+				false,
+				value,
+				path,
+				cx,
+				&mut out,
+				need,
+				&mut seen
+			)) {
 			valid = false;
 			if out.is_none() {
 				return Eval::invalid();
 			}
 		}
 		if !node.one_of.is_empty()
-			&& !self.branches(&node.one_of, true, value, path, cx, &mut out, need, &mut seen)
+			&& !checked!(self.branches(&node.one_of, true, value, path, cx, &mut out, need, &mut seen))
 		{
 			valid = false;
 			if out.is_none() {
@@ -600,12 +700,12 @@ impl Store {
 			}
 		}
 		if let Some(not) = node.not
-			&& self.eval(not, value, path, cx, None, false).valid
+			&& checked!(self.eval(not, value, path, cx, None, false)).valid
 		{
 			fail!(path, Kind::Other, false, "Not allowed here".to_owned(), None);
 		}
 		if let Some(when) = node.when {
-			let cond = self.eval(when, value, path, cx, None, need);
+			let cond = checked!(self.eval(when, value, path, cx, None, need));
 			let next = if cond.valid {
 				seen.merge(cond.seen);
 				node.then
@@ -613,7 +713,7 @@ impl Store {
 				node.otherwise
 			};
 			if let Some(next) = next {
-				let e = self.eval(next, value, path, cx, out.as_deref_mut(), need);
+				let e = checked!(self.eval(next, value, path, cx, out.as_deref_mut(), need));
 				if !e.valid {
 					valid = false;
 					if out.is_none() {
@@ -636,7 +736,8 @@ impl Store {
 				if closed {
 					fail!(path.index(i), Kind::Other, false, "Unexpected item".to_owned(), None);
 				} else {
-					let e = self.eval(rest, item, &path.index(i), cx, out.as_deref_mut(), false);
+					let e =
+						checked!(self.eval(rest, item, &path.index(i), cx, out.as_deref_mut(), false));
 					if !e.valid {
 						valid = false;
 						if out.is_none() {
@@ -666,7 +767,7 @@ impl Store {
 						self.rename(id, key, map)
 					);
 				} else {
-					let e = self.eval(rest, child, &at, cx, out.as_deref_mut(), false);
+					let e = checked!(self.eval(rest, child, &at, cx, out.as_deref_mut(), false));
 					if !e.valid {
 						valid = false;
 						if out.is_none() {
@@ -680,6 +781,7 @@ impl Store {
 
 		if node.deprecated
 			&& let Some(o) = out
+			&& cx.record_issue()
 		{
 			let message = node.deprecation.clone().unwrap_or_else(|| {
 				path
@@ -718,6 +820,9 @@ impl Store {
 			let mut passed = 0;
 			for &branch in branches {
 				let e = self.eval(branch, value, path, cx, None, need);
+				if cx.exhausted() {
+					return false;
+				}
 				if e.valid {
 					passed += 1;
 					seen.merge(e.seen);
@@ -728,12 +833,29 @@ impl Store {
 			}
 			return if one { passed == 1 } else { passed > 0 };
 		};
+		// Only retained diagnostics count after a choice. A valid workflow
+		// may discard a failed `oneOf` branch for every step in the file.
+		let before = cx.issues;
 		let mut passed = 0;
 		let mut failed: Vec<Vec<Issue>> = Vec::new();
 		let mut warnings = Vec::new();
+		let mut truncated = false;
 		for &branch in branches {
 			let mut issues = Vec::new();
-			let e = self.eval(branch, value, path, cx, Some(&mut issues), need);
+			let mut e = self.eval(branch, value, path, cx, (!truncated).then_some(&mut issues), need);
+			if cx.issues > MAX_ISSUES {
+				// A discarded alternative must not spend the diagnostic budget.
+				// Stop ranking failures and finish checking validity and
+				// annotations instead.
+				truncated = true;
+				failed.clear();
+				issues.clear();
+				cx.issues = before;
+				e = self.eval(branch, value, path, cx, None, need);
+			}
+			if cx.exhausted() {
+				return false;
+			}
 			if e.valid {
 				passed += 1;
 				seen.merge(e.seen);
@@ -743,11 +865,19 @@ impl Store {
 				if !one && !need {
 					break;
 				}
-			} else {
+			} else if !truncated {
 				failed.push(issues);
 			}
 		}
+		if truncated && passed == 0 {
+			cx.issues = MAX_ISSUES + 1;
+			return false;
+		}
+		cx.issues = before;
 		if passed > 1 && one {
+			if !cx.record_issue() {
+				return false;
+			}
 			o.push(Issue {
 				problem: Problem {
 					path:     path.to_vec(),
@@ -760,12 +890,14 @@ impl Store {
 			});
 			return false;
 		}
-		if passed > 0 {
-			o.extend(warnings);
-			return true;
-		}
-		o.extend(self.best(failed, path.depth, value, path));
-		false
+		let retained = if passed > 0 {
+			warnings
+		} else {
+			self.best(failed, path.depth, value, path)
+		};
+		cx.issues += retained.len();
+		o.extend(retained);
+		passed > 0
 	}
 
 	/// The issues to report for failed branches: one combined issue when
@@ -903,15 +1035,22 @@ impl Store {
 	/// not have yet.
 	fn rename(&self, id: Id, key: &str, map: &serde_json::Map<String, Json>) -> Option<Fix> {
 		let mut names = Vec::new();
-		self.known_names(id, &mut names, 0);
+		self.known_names(id, &mut names, &mut HashMap::new(), 0);
 		closest(key, names.into_iter().filter(|n| !map.contains_key(*n))).map(Fix::Rename)
 	}
 
 	/// The property names `id` and its in-place subschemas name.
-	pub(super) fn known_names<'s>(&'s self, id: Id, out: &mut Vec<&'s str>, depth: usize) {
-		if depth > 32 {
+	fn known_names<'s>(
+		&'s self,
+		id: Id,
+		out: &mut Vec<&'s str>,
+		visited: &mut HashMap<Id, usize>,
+		depth: usize,
+	) {
+		if depth > 32 || visited.get(&id).is_some_and(|&d| d <= depth) {
 			return;
 		}
+		visited.insert(id, depth);
 		let node = &self.nodes[id as usize];
 		for (name, _) in &node.properties {
 			if !out.contains(&name.as_str()) {
@@ -926,10 +1065,10 @@ impl Store {
 		let subs = node.all_of.iter().chain(&node.any_of).chain(&node.one_of);
 		let conditional = [node.then, node.otherwise, reference, dynamic];
 		for sub in subs.copied().chain(conditional.into_iter().flatten()) {
-			self.known_names(sub, out, depth + 1);
+			self.known_names(sub, out, visited, depth + 1);
 		}
 		for (_, sub) in &node.dependent_schemas {
-			self.known_names(*sub, out, depth + 1);
+			self.known_names(*sub, out, visited, depth + 1);
 		}
 	}
 }

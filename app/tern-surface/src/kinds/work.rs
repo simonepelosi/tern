@@ -373,14 +373,7 @@ fn draw_checklist(
 			chips::append_icon(ui, ic, Icon::Warn);
 			let t = el(ui, head, Tag::Span, "t");
 			let n = open_items.len();
-			ui.append_text(
-				t,
-				&if n == 1 {
-					"1 todo still open".to_owned()
-				} else {
-					format!("{n} todos still open")
-				},
-			);
+			ui.append_text(t, &tr!("work.todos_open", count = n));
 			let note = p.text("note");
 			if !note.is_empty() {
 				let nn = el(ui, head, Tag::Span, "n");
@@ -1074,7 +1067,7 @@ fn agent_props(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 			let t = el(ui, stats_el, Tag::Span, "tools");
 			chips::append_icon(ui, t, Icon::Wrench);
 			ui.append_text(t, tools.format_into(&mut std::fmt::NumBuffer::new()));
-			ui.set_attr(t, "title", format!("{tools} tool calls"));
+			ui.set_attr(t, "title", tr!("work.tool_calls", count = tools));
 		}
 		if let Some(req) = st.count("requests").filter(|&n| n > 0) {
 			let r = el(ui, stats_el, Tag::Span, "req");
@@ -1085,7 +1078,7 @@ fn agent_props(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 			let d = el(ui, stats_el, Tag::Span, "done");
 			meter::inline_ring(ui, d, pct / 100.0);
 			ui.append_text(d, &format!("{pct}%"));
-			ui.set_attr(d, "title", format!("~{pct}% done (agent's own estimate)"));
+			ui.set_attr(d, "title", tr!("work.done_estimate", percent = pct));
 			ui.set_attr(d, "role", "meter");
 			ui.set_attr(d, "aria-valuenow", format!("{pct}"));
 		}
@@ -1098,9 +1091,10 @@ fn agent_props(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 			#[expect(clippy::cast_possible_truncation, reason = "a CSS percentage")]
 			let width = Length::Percent((frac * 100.0) as f32);
 			ui.style(fill).set(P::Width, width);
-			let label = st
-				.str("contextLabel")
-				.map_or_else(|| format!("{:.0}% context", frac * 100.0), str::to_owned);
+			let label = st.str("contextLabel").map_or_else(
+				|| tr!("work.context_percent", percent = format!("{:.0}", frac * 100.0)),
+				str::to_owned,
+			);
 			ui.set_attr(meter, "title", label.clone());
 			ui.set_attr(meter, "role", "meter");
 			ui.set_attr(meter, "aria-label", label);

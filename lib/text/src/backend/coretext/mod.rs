@@ -40,21 +40,19 @@ use objc2_core_text::{
 };
 use objc2_foundation::NSData;
 use skrifa::{
-	FontRef,
+	FontRef, MetadataProvider,
 	raw::{FontData, FontRead, tables::fvar::Fvar},
 };
 use smallvec::SmallVec;
 use stencil_hash::{HashMap, HashSet};
 
-#[cfg(target_os = "macos")]
-pub use self::raster::prefetch_rasterization;
 pub use self::raster::{glyph_mask, rasterize};
 #[cfg(feature = "gfx")]
 pub use self::raster::{prepare_raster, rasterize_prepared};
 use super::shared::SharedFaces;
 use crate::fonts::{
 	Face, FaceData, FaceId, FaceStyle, FamilyInfo, FontInstance, FontSystem, Presentation,
-	SYSTEM_MONO, SYSTEM_UI, emoji_presentation, family_key, interpolate, match_face,
+	SYSTEM_MONO, SYSTEM_UI, WGHT, emoji_presentation, family_key, interpolate, match_face,
 	width_axis_range, width_percent,
 };
 
@@ -286,8 +284,8 @@ fn matching_member(
 fn list_members(key: &str, family: &str) -> Vec<Member> {
 	let _span = tracing::debug_span!("font_family_members", family).entered();
 	let name = CFString::from_str(family);
-	// SAFETY: reading immutable CoreText constants.
-	let (family_attr, weight_key) = unsafe { (kCTFontFamilyNameAttribute, kCTFontWeightTrait) };
+	// SAFETY: reading an immutable CoreText constant.
+	let family_attr = unsafe { kCTFontFamilyNameAttribute };
 	let name_value: &CFType = &name;
 	let attributes = CFDictionary::<CFString, CFType>::from_slices(&[family_attr], &[name_value]);
 	// SAFETY: the dictionary maps CFString attribute names to CF values.
@@ -322,21 +320,10 @@ fn list_members(key: &str, family: &str) -> Vec<Member> {
 				.and_then(|bytes| bytes.get(at..)?.first_chunk())
 				.map(|&bytes| u16::from_be_bytes(bytes))
 		};
-		let trait_weight = || {
-			// SAFETY: plain getter on a live font; the traits dictionary maps
-			// CFString keys to CFNumbers.
-			let traits = unsafe { font.traits() };
-			// SAFETY: as above, every value is a CFNumber.
-			let traits = unsafe { traits.cast_unchecked::<CFString, CFNumber>() };
-			traits
-				.get(weight_key)
-				.and_then(|ns| ns.as_f64())
-				.map_or(400.0, css_weight)
-		};
 		let weight = match class(4) {
 			// Below 100: the old 1–9 scale, which the trait reads better.
 			Some(class) if variation.is_none() && class >= 100 => f32::from(class.min(1000)),
-			_ => trait_weight(),
+			_ => trait_weight(&font),
 		};
 		let nominal = width_percent(class(6).unwrap_or(5));
 		let width = variation
@@ -354,6 +341,21 @@ fn list_members(key: &str, family: &str) -> Vec<Member> {
 		faces.push(Member { descriptor, style: FaceStyle { weight, width, italic } });
 	}
 	faces
+}
+
+/// CSS weight of `font`'s `kCTFontWeightTrait` (400 without one).
+fn trait_weight(font: &CTFont) -> f32 {
+	// SAFETY: reading an immutable CoreText constant.
+	let weight_key = unsafe { kCTFontWeightTrait };
+	// SAFETY: plain getter on a live font; the traits dictionary maps
+	// CFString keys to CFNumbers.
+	let traits = unsafe { font.traits() };
+	// SAFETY: as above, every value is a CFNumber.
+	let traits = unsafe { traits.cast_unchecked::<CFString, CFNumber>() };
+	traits
+		.get(weight_key)
+		.and_then(|ns| ns.as_f64())
+		.map_or(400.0, css_weight)
 }
 
 /// Changes to the installed and registered fonts seen so far
@@ -998,15 +1000,16 @@ fn system_face(fonts: &mut FontSystem, font: CFRetained<CTFont>) -> Option<FaceI
 /// `presentation` after `primary`, when it maps `ch`. A presentation other
 /// than `ch`'s default goes to CoreText as the variation selector that asks
 /// for it, which its cascade honors (VS16 hearts and keycap digits from
-/// Apple Color Emoji, VS15 emoji from a text font that has them).
+/// Apple Color Emoji, VS15 emoji from a text font that has them). The pick
+/// draws at CSS `weight` ([`cascade_base`], [`at_weight`]).
 pub fn fallback(
 	fonts: &mut FontSystem,
 	primary: FaceId,
 	ch: char,
 	presentation: Presentation,
+	weight: u16,
 ) -> Option<FaceId> {
-	let face = &mut fonts.faces[primary as usize];
-	let base = face.platform.base(&face.data, face.index)?;
+	let (base, reweigh) = cascade_base(&mut fonts.faces[primary as usize], weight)?;
 	let selector = match presentation {
 		Presentation::Emoji if !emoji_presentation(ch) => Some('\u{FE0F}'),
 		Presentation::Text if emoji_presentation(ch) => Some('\u{FE0E}'),
@@ -1017,8 +1020,57 @@ pub fn fallback(
 	if let Some(selector) = selector {
 		len += selector.encode_utf8(&mut utf8[len..]).len();
 	}
-	let font = for_string(base, str::from_utf8(&utf8[..len]).ok()?);
+	let mut font = for_string(&base, str::from_utf8(&utf8[..len]).ok()?);
+	if reweigh && let Some(weighted) = at_weight(&font, weight, |font| maps(font, ch)) {
+		font = weighted;
+	}
 	face_mapping(fonts, font, primary, ch)
+}
+
+/// The font CoreText's cascade for text of CSS `weight` in `face` starts
+/// from, and whether its picks need matching to that weight ([`at_weight`]):
+/// not when it is the weight `face` draws by itself, where the cascade's
+/// choice stands (`Hiragino Sans` W3 for regular Japanese). A variable face
+/// is moved to `weight` first, which the system UI font's cascade follows
+/// into the families it hides from lookups by name.
+fn cascade_base(face: &mut Face, weight: u16) -> Option<(CFRetained<CTFont>, bool)> {
+	let own = FontRef::from_index(&face.data, face.index)
+		.ok()?
+		.attributes()
+		.weight
+		.value();
+	let weight = f32::from(weight);
+	let position = face.wght_at(weight);
+	let base = face.platform.base(&face.data, face.index)?;
+	if own == weight {
+		return Some((CFRetained::from(base), false));
+	}
+	let base = position.map_or_else(
+		|| CFRetained::from(base),
+		|position| derive(base, BASE_SIZE, None, &[(WGHT, position)]),
+	);
+	Some((base, true))
+}
+
+/// The face CSS font matching picks at `weight` from the family of `font`, a
+/// cascade's pick, when CoreText lists that family and the face `suits`, as
+/// Blink matches its fallback font to the text's weight on macOS. Color
+/// fonts have no weights.
+fn at_weight(
+	font: &CTFont,
+	weight: u16,
+	suits: impl FnOnce(&CTFont) -> bool,
+) -> Option<CFRetained<CTFont>> {
+	if is_color(font) {
+		return None;
+	}
+	// SAFETY: plain getter on a live font.
+	let family = unsafe { font.family_name() }.to_string();
+	let member =
+		matching_member(&family_key(&family), &family, f32::from(weight), is_italic(font), 100.0)?;
+	// SAFETY: a null matrix selects the identity transform.
+	let font = unsafe { CTFont::with_font_descriptor(&member, BASE_SIZE, ptr::null()) };
+	suits(&font).then_some(font)
 }
 
 /// The first face of CoreText's cascade list from `primary` (the user's
@@ -1028,10 +1080,15 @@ pub fn fallback(
 /// 积 reaches just `PingFang`'s `hvgl` build; the Japanese face lacks it), the
 /// installed faces that map `ch` in the language of the first such face
 /// serve instead ([`matching_drawable`]). Faces that fail either test are
-/// never loaded.
-pub fn drawable_fallback(fonts: &mut FontSystem, primary: FaceId, ch: char) -> Option<FaceId> {
-	let face = &mut fonts.faces[primary as usize];
-	let base = face.platform.base(&face.data, face.index)?;
+/// never loaded. The face found draws at CSS `weight`, as [`fallback`]'s.
+pub fn drawable_fallback(
+	fonts: &mut FontSystem,
+	primary: FaceId,
+	ch: char,
+	weight: u16,
+) -> Option<FaceId> {
+	let (base, reweigh) = cascade_base(&mut fonts.faces[primary as usize], weight)?;
+	let weight = reweigh.then_some(weight);
 	// SAFETY: plain CoreText query; `None` selects the user's languages.
 	let list = unsafe { base.default_cascade_list_for_languages(None) }?;
 	// SAFETY: the array holds only font descriptors.
@@ -1051,20 +1108,36 @@ pub fn drawable_fallback(fonts: &mut FontSystem, primary: FaceId, ch: char) -> O
 			}
 			continue;
 		}
-		if let Some(found) = face_mapping(fonts, font, primary, ch) {
+		if let Some(found) = drawable_mapping(fonts, font, primary, ch, weight) {
 			return Some(found);
 		}
 	}
-	matching_drawable(fonts, primary, ch, languages.as_deref())
+	matching_drawable(fonts, primary, ch, weight, languages.as_deref())
+}
+
+/// [`face_mapping`] of `font`, which carries [`GLYPH_TABLES`], or of its
+/// family's face at `weight` when that does too.
+fn drawable_mapping(
+	fonts: &mut FontSystem,
+	font: CFRetained<CTFont>,
+	primary: FaceId,
+	ch: char,
+	weight: Option<u16>,
+) -> Option<FaceId> {
+	let weighted = weight
+		.and_then(|weight| at_weight(&font, weight, |font| maps(font, ch) && has_glyph_tables(font)));
+	face_mapping(fonts, weighted.unwrap_or(font), primary, ch)
 }
 
 /// CoreText's best installed face for `ch` (in `languages`, a `CFArray` of
 /// BCP 47 tags, when given), then every other installed face it matches,
-/// in its order: the first that carries [`GLYPH_TABLES`] and maps `ch`.
+/// in its order: the first that carries [`GLYPH_TABLES`] and maps `ch`, at
+/// `weight` when given.
 fn matching_drawable(
 	fonts: &mut FontSystem,
 	primary: FaceId,
 	ch: char,
+	weight: Option<u16>,
 	languages: Option<&CFType>,
 ) -> Option<FaceId> {
 	// SAFETY: reading immutable CoreText and CoreFoundation constants.
@@ -1102,7 +1175,7 @@ fn matching_drawable(
 		let font = unsafe { CTFont::with_font_descriptor(&descriptor, BASE_SIZE, ptr::null()) };
 		if maps(&font, ch)
 			&& has_glyph_tables(&font)
-			&& let Some(found) = face_mapping(fonts, font, primary, ch)
+			&& let Some(found) = drawable_mapping(fonts, font, primary, ch, weight)
 		{
 			return Some(found);
 		}
@@ -1180,6 +1253,7 @@ mod tests {
 	use std::sync::Arc;
 
 	use super::*;
+	use crate::fonts::{Family, TextStyle};
 
 	#[test]
 	fn native_data_borrows_face_bytes_until_its_last_owner_drops() {
@@ -1242,6 +1316,32 @@ mod tests {
 		let face = skrifa::FontRef::new(&data).expect("the copy parses");
 		assert!(face.table_data(Tag::new(b"hvgl")).is_none());
 		assert!(face.table_data(Tag::new(b"cmap")).is_some());
+	}
+
+	/// Han text falls back to a face of its own weight, though a variable
+	/// primary face draws every weight. The system UI font's cascade may pick
+	/// a family it hides from lookups by name, whose bold face stays out of
+	/// reach: then its regular one serves.
+	#[test]
+	fn fallback_faces_follow_the_weight_of_the_text() {
+		let mut fonts = FontSystem::new();
+		let geist = include_bytes!("../../../tests/fixtures/GeistVariable.ttf");
+		fonts
+			.add_face_data("Geist", geist.to_vec(), (100.0, 900.0), false)
+			.expect("the fixture registers");
+		for families in [vec![Family::SystemUi], vec![Family::Named("Geist".to_owned())]] {
+			let mut drawn = |weight: f32| {
+				let style = TextStyle { weight, ..TextStyle::with_families(families.clone()) };
+				let (_, face) = fonts.face_for_char(&style, '粗').expect("a Han face");
+				trait_weight(face.platform.ct.as_deref().expect("a system face"))
+			};
+			let (light, regular, bold) = (drawn(300.0), drawn(400.0), drawn(700.0));
+			assert!(light <= regular, "{families:?}: {light} under {regular}");
+			assert!(regular < 600.0 && regular <= bold, "{families:?}: {bold} over {regular}");
+			if families != [Family::SystemUi] {
+				assert!(bold >= 600.0, "{families:?}: {bold}");
+			}
+		}
 	}
 
 	/// The system UI font's shaping copy leaves out its outline variations

@@ -19,7 +19,7 @@ pub const LENSES_ENV: &str = "TERN_LENSES";
 /// Set in a pane's environment to the ids of the command lenses turned off one
 /// by one, space-separated.
 ///
-/// The shell integration leaves a git alias its pager when the lens that would
+/// The shell integration leaves a command its pager when the lens that would
 /// show its output is among them.
 pub const LENSES_OFF_ENV: &str = "TERN_LENSES_OFF";
 

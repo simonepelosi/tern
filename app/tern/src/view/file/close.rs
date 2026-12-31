@@ -94,6 +94,7 @@ pub fn close_now(app: &mut Tern, id: u64) {
 		return;
 	}
 	app.session.close_pane(id);
+	predict::prune_recent_edits(app);
 	app.render();
 }
 

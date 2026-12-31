@@ -69,6 +69,38 @@ impl SpringParams {
 		(a * e1 + b * e2, a * r1 * e1 + b * r2 * e2)
 	}
 
+	/// Seconds until a spring let go at `(x0,v0)` rests: from then on it stays
+	/// within `within` of zero and slower than `speed` per second. Mechanical
+	/// energy bounds both, so a crossing of the target is never mistaken for
+	/// rest. Rounded up to a 120 Hz frame; the spring must be damped.
+	pub fn rest_time(self, x0: f64, v0: f64, within: f64, speed: f64) -> f64 {
+		assert!(self.k.is_finite() && self.k > 0.0);
+		assert!(self.c.is_finite() && self.c > 0.0);
+		assert!(x0.is_finite() && v0.is_finite());
+		let most = (self.k * within.powi(2)).min(speed.powi(2));
+		let rest = |t| {
+			let (x, v) = self.eval(x0, v0, t);
+			v * v + self.k * x.powi(2) <= most
+		};
+		if rest(0.0) {
+			return 0.0;
+		}
+		let mut hi = std::f64::consts::TAU / self.k.sqrt();
+		while !rest(hi) {
+			hi *= 2.0;
+		}
+		let mut lo = 0.0;
+		for _ in 0..32 {
+			let mid = f64::midpoint(lo, hi);
+			if rest(mid) {
+				hi = mid;
+			} else {
+				lo = mid;
+			}
+		}
+		(hi * 120.0).ceil() / 120.0
+	}
+
 	/// Gesture keyframe settling: half a pixel and 10 px/s, capped at 2s.
 	/// The normalized choreography API uses a stricter energy bound instead.
 	pub fn settle_time(self, x0: f64, v0: f64, hz: f64) -> f64 {

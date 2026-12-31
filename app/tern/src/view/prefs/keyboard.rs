@@ -33,7 +33,7 @@ use stencil_kit::{
 	prefs::{self as kit, KeyEdit, actions, keys, section, segmented, switch, text},
 	toast_action,
 };
-use stencil_ui::{Document, Key, KeyPress, Modifiers, Shortcut, Tag, ui};
+use stencil_ui::{AttrValue, Document, Key, KeyPress, Modifiers, Shortcut, Tag, ui};
 use tern_icons::Icon;
 
 use super::{At, TernPrefsModel};
@@ -44,6 +44,7 @@ use crate::{
 	view::{
 		commands::Command,
 		keymap::{self, Action, Keymap},
+		keys::switches_markdown_view,
 	},
 };
 
@@ -142,7 +143,7 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 	let presets = std::array::from_fn::<_, { KeymapPreset::ALL.len() }, _>(|i| {
 		(KeymapPreset::ALL[i], labels[i].as_ref())
 	});
-	segmented(
+	let ctl = segmented(
 		doc,
 		prefs,
 		model,
@@ -153,6 +154,13 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 		|s| s.keymap,
 		|s, v| s.keymap = v,
 	);
+	if let Some(row) = doc.parent(ctl)
+		&& let Some(q) = doc.attr(row, "data-q").and_then(AttrValue::text)
+	{
+		// Search finds the presets by name too.
+		let q = format!("{q} {}", stencil_i18n::search_key(&labels.join(" ")));
+		doc.set_attr(row, "data-q", q);
+	}
 	if model.settings.keymap == KeymapPreset::Tmux {
 		let prefix = keymap::caps(&[keymap::prefix(&model.settings)]);
 		let prefix = cap_refs(&prefix);
@@ -742,12 +750,12 @@ fn rows(settings: &Settings, plugins: &PluginCommands, plugin_keys: &PluginKeys)
 					None => scope,
 				}
 			} else {
-				description.map_or_else(|| hint(action), str::to_owned)
+				description.map_or_else(|| hint(action, now), str::to_owned)
 			};
 			(Topic::Plugin(cmd.group.clone()), 0, hint)
 		} else {
 			let (topic, order) = place(action);
-			(Topic::Builtin(topic), order, hint(action))
+			(Topic::Builtin(topic), order, hint(action, now))
 		};
 		rows.push(Row {
 			topic,
@@ -1148,19 +1156,29 @@ fn label(action: &Action, plugin: Option<&crate::plugins::Command>) -> String {
 	}
 }
 
-/// When the row's keys apply, if not always: its hint (the keymap name is on
-/// its tooltip and in its search words, not in the sentence).
-fn hint(action: &Action) -> String {
+/// When the row's `bound` keys apply, if not always: its hint (the keymap name
+/// is on its tooltip and in its search words, not in the sentence).
+fn hint(action: &Action, bound: &[&[Shortcut]]) -> String {
 	let when = match action {
 		Action::FindStep(_) => tr!("prefs.keyboard.context_find"),
 		Action::Edge(_) => tr!("prefs.keyboard.context_block"),
 		Action::Send(_) => tr!("prefs.keyboard.context_shell"),
 		Action::Edit(_) => tr!("prefs.keyboard.context_text"),
-		Action::Code(
-			stencil_code::keys::Chord::Find(_)
-			| stencil_code::keys::Chord::FindStep(_)
-			| stencil_code::keys::Chord::UseSelection,
-		) => tr!("prefs.keyboard.context_code_and_markdown"),
+		Action::Code(stencil_code::keys::Chord::Find(_) | stencil_code::keys::Chord::FindStep(_)) => {
+			tr!("prefs.keyboard.context_code_and_markdown")
+		},
+		Action::Code(stencil_code::keys::Chord::UseSelection) => {
+			let taken: Vec<String> = bound
+				.iter()
+				.filter(|keys| switches_markdown_view(keys))
+				.map(|keys| keymap::label(&keymap::caps(keys)))
+				.collect();
+			if taken.is_empty() {
+				tr!("prefs.keyboard.context_code_and_rendered_markdown")
+			} else {
+				tr!("prefs.keyboard.context_code_markdown_switches", keys = taken.join(", ")).into()
+			}
+		},
 		Action::Code(_) => tr!("prefs.keyboard.context_code"),
 		Action::Markdown(_) => tr!("prefs.keyboard.context_markdown"),
 		Action::Git(_) => tr!("prefs.keyboard.context_git"),
@@ -1353,7 +1371,29 @@ const fn topic(command: Command) -> usize {
 mod tests {
 	use stencil_ui::{Key, KeyPress, Modifiers, Physical};
 
-	use super::{Command, PluginKeys, Settings, TOPICS, digit_row, rows};
+	use super::{AttrValue, Command, KeymapPreset, PluginKeys, Settings, TOPICS, digit_row, rows};
+
+	#[test]
+	fn settings_search_finds_the_shortcut_presets_by_name() {
+		let session = crate::session::Session::new(Settings::default(), std::env::temp_dir(), true);
+		let mut app = crate::view::Tern::new(session);
+		crate::view::prefs::open(&mut app, Some(crate::view::prefs::Page::General));
+		let label = stencil_i18n::search_key(&stencil_i18n::tr!("prefs.keyboard.shortcuts"));
+		for preset in KeymapPreset::ALL {
+			let name = preset.localized_label();
+			stencil_kit::prefs::set_query(&mut app.ui, app.prefs.kit, &name);
+			stencil_kit::prefs::sync(&mut app.ui, app.prefs.kit);
+			let doc = &app.ui;
+			let shown = doc.query_all(".pf-row").unwrap().into_iter().any(|row| {
+				doc.attr(row, "hidden").is_none()
+					&& doc
+						.attr(row, "data-q")
+						.and_then(AttrValue::text)
+						.is_some_and(|q| q.starts_with(label.as_str()))
+			});
+			assert!(shown, "{name} finds the Shortcuts row");
+		}
+	}
 
 	#[test]
 	fn numbered_tabs_share_a_row_and_every_command_has_one() {
@@ -1528,6 +1568,47 @@ mod tests {
 		let _ = keymap::apply(&settings, &bindings);
 		assert_eq!(keymap::current().get(keys), [action]);
 		let _ = keymap::apply(&settings, &PluginKeys::default());
+	}
+
+	#[test]
+	fn use_selection_hint_names_only_the_shortcuts_that_switch_markdown_views() {
+		use stencil_code::keys::Chord;
+		use stencil_i18n::tr;
+
+		use super::{Action, Target, keymap};
+
+		let plugins = PluginKeys::default();
+		let action = Action::Code(Chord::UseSelection);
+		let mut settings = Settings::default();
+		let hint = |settings: &Settings| {
+			let _ = keymap::apply(settings, &plugins);
+			rows(settings, &super::PluginCommands::new(), &plugins)
+				.into_iter()
+				.find(|row| matches!(&row.target, Target::One(a) if *a == action))
+				.expect("Use selection for find row")
+				.hint
+				.clone()
+		};
+		let _ = keymap::apply(&settings, &plugins);
+		let default = keymap::current()
+			.keys(&action)
+			.next()
+			.expect("a default shortcut")
+			.to_vec();
+		let shared = tr!(
+			"prefs.keyboard.context_code_markdown_switches",
+			keys = keymap::label(&keymap::caps(&default))
+		);
+		let everywhere = tr!("prefs.keyboard.context_code_and_rendered_markdown");
+		assert_eq!(hint(&settings), shared);
+
+		let f6: stencil_ui::Shortcut = "f6".parse().expect("parses");
+		let _ = keymap::bind(&mut settings, &[f6], &action);
+		assert_eq!(hint(&settings), shared, "the default still switches views beside F6");
+
+		keymap::unbind(&mut settings, &default, &action);
+		assert_eq!(hint(&settings), everywhere, "F6 alone runs in rendered Markdown");
+		let _ = keymap::apply(&Settings::default(), &plugins);
 	}
 
 	#[test]

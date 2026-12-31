@@ -173,12 +173,13 @@
 		/* folded, the pill carries omp's turn (the Spindle leads its caption, surface composer.rs
 	   `sync_status`), so the job lines (omp-composer.css) stand over the pill as a list instead
 	   of a tree hanging from a working row that is no longer there: no hooks, as wide as the
-	   pill, each dot in the Spindle's column (the pill's 18px padding plus half the Spindle) */
+	   pill, each dot in the Spindle's column (the pill's 18px padding plus half the Spindle), and
+	   clear of the context line's share and window, which take the 14px over the pill */
 		.sf-chat-reader.sf-folded .sf-col[data-role='omp.hud.jobs'] {
 			--job-trunk: 25px;
 			align-self: stretch;
 			width: auto;
-			margin: 0 var(--ph-island) 6px;
+			margin: 0 var(--ph-island) 14px;
 			[data-role='omp.hud.job.hook'] {
 				display: none;
 			}
@@ -399,11 +400,27 @@
 			zoom: 1;
 		}
 		body > .pop.tn-rename {
-			width: calc(100vw - 16px);
+			top: auto;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			width: auto;
+			transform: none;
+			margin: 0 var(--ph-sheet-inset) max(var(--ph-sheet-inset), var(--tn-home));
+			border-radius: var(--ph-sheet-r);
+			--pop-filter: glass(frosted, var(--glass-tint));
+			box-shadow: var(--ph-sheet-shadow);
+			@media (prefers-contrast: more) {
+				--pop-filter: none;
+			}
+			&:not(.closing) {
+				animation: phSheetUp 0.5s var(--ph-spring);
+			}
 			.tn-rename-row,
 			.tn-rename-offer {
 				height: var(--tp-row);
 				padding: 0 12px;
+				border-radius: calc(var(--ph-sheet-r) - var(--menu-pad));
 				font-size: var(--tp-text);
 				line-height: var(--tp-text-lh);
 			}

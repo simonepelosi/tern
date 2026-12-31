@@ -363,6 +363,10 @@ pub struct PdfView {
 	next_btn:        NodeId,
 	/// Zoom readout label (`"Fit"`, `"125%"`).
 	zoom_readout:    NodeId,
+	/// Zoom cycle button wrapping [`Self::zoom_readout`].
+	zoom_btn:        NodeId,
+	/// Outline sidebar heading label.
+	outline_title:   NodeId,
 	/// Shared scene read by [`PdfStagePainted`].
 	scene:           Shared,
 	/// Shared font handle for `PdfDrawing::new`.
@@ -455,6 +459,8 @@ pub struct PdfView {
 	last_cursor:     Option<Cursor>,
 	/// Monotonic key for `.ed-pdf-overlay` reconciliation.
 	overlay_gen:     u64,
+	/// Localization revision the mount-time labels were rendered with.
+	i18n_revision:   u64,
 }
 
 impl PdfView {
@@ -463,6 +469,7 @@ impl PdfView {
 		let (
 			mut shell,
 			mut sidebar,
+			mut outline_title,
 			mut outline_list,
 			mut scroll,
 			mut canvas,
@@ -476,13 +483,14 @@ impl PdfView {
 			NodeId::default(),
 			NodeId::default(),
 			NodeId::default(),
+			NodeId::default(),
 		);
 		let root = ui!(retain ui, parent =>
-			<div class="ed-pdf" tabindex="0" role="document" aria-label="PDF document">
+			<div class="ed-pdf" tabindex="0" role="document" aria-label={stencil_i18n::tr!("pdf.document")}>
 				<div ref={&mut shell} class="ed-pdf-shell">
-					<aside ref={&mut sidebar} class="ed-pdf-outline ed-off" aria-label="Document outline">
+					<aside ref={&mut sidebar} class="ed-pdf-outline ed-off" aria-label={stencil_i18n::tr!("pdf.document_outline")}>
 						<div class="ed-pdf-outline-head">
-							<span class="ed-pdf-outline-title">"Outline"</span>
+							<span ref={&mut outline_title} class="ed-pdf-outline-title">{stencil_i18n::tr!("pdf.outline")}</span>
 						</div>
 						<div ref={&mut outline_list} class="ed-pdf-outline-list" role="tree"/>
 					</aside>
@@ -503,10 +511,12 @@ impl PdfView {
 			mut page_readout,
 			mut next_slot,
 			mut zoom_out_slot,
+			mut zoom_btn,
 			mut zoom_readout,
 			mut zoom_in_slot,
 			mut rotate_slot,
 		) = (
+			NodeId::default(),
 			NodeId::default(),
 			NodeId::default(),
 			NodeId::default(),
@@ -526,14 +536,14 @@ impl PdfView {
 				<span ref={&mut next_slot}/>
 				<span class="ed-pdf-sep" aria-hidden="true"/>
 				<span ref={&mut zoom_out_slot}/>
-				<button class="ed-pdf-zoom-btn" title="Cycle Fit Width / Fit Page / 100%" aria-label="Zoom"
+				<button ref={&mut zoom_btn} class="ed-pdf-zoom-btn" title={stencil_i18n::tr!("pdf.cycle_zoom")} aria-label={stencil_i18n::tr!("media_image.zoom")}
 					on:pointerdown={|_, ev| ev.stop()}
 					on:click={move |ui, _| {
 						PdfHandle::from_root(root).with(ui, |ui, view| {
 							view.cycle_zoom(ui);
 						});
 					}}>
-					<span ref={&mut zoom_readout} class="ed-pdf-zoom-t">"Fit"</span>
+					<span ref={&mut zoom_readout} class="ed-pdf-zoom-t">{stencil_i18n::tr!("media_image.fit")}</span>
 				</button>
 				<span ref={&mut zoom_in_slot}/>
 				<span class="ed-pdf-sep" aria-hidden="true"/>
@@ -667,6 +677,8 @@ impl PdfView {
 			page_readout,
 			next_btn,
 			zoom_readout,
+			zoom_btn,
+			outline_title,
 			scene,
 			fonts,
 			cache: PageCache::new(CACHE_BUDGET_BYTES),
@@ -707,11 +719,12 @@ impl PdfView {
 			current_hit: None,
 			seek_hit: false,
 			shown_page_text: String::from("—"),
-			shown_zoom_text: String::from("Fit"),
+			shown_zoom_text: stencil_i18n::tr!("media_image.fit").into_owned(),
 			prev_disabled: true,
 			next_disabled: true,
 			last_cursor: None,
 			overlay_gen: 0,
+			i18n_revision: stencil_i18n::revision(),
 		};
 		ui.set_state(root, view);
 		PdfHandle::from_root(root)
@@ -874,6 +887,28 @@ impl PdfView {
 	pub fn tick(&mut self, ui: &mut Document, now: f64) -> bool {
 		let mut busy = false;
 
+		// 0a. A language switch re-renders mount-time labels in place; the
+		// open document, scroll position and zoom stay untouched.
+		let revision = stencil_i18n::revision();
+		if revision != self.i18n_revision {
+			self.i18n_revision = revision;
+			ui.set_attr(self.root, "aria-label", stencil_i18n::tr!("pdf.document").into_owned());
+			ui.set_attr(
+				self.sidebar,
+				"aria-label",
+				stencil_i18n::tr!("pdf.document_outline").into_owned(),
+			);
+			ui.set_text(self.outline_title, &stencil_i18n::tr!("pdf.outline"));
+			ui.set_attr(self.zoom_btn, "title", stencil_i18n::tr!("pdf.cycle_zoom").into_owned());
+			ui.set_attr(
+				self.zoom_btn,
+				"aria-label",
+				stencil_i18n::tr!("media_image.zoom").into_owned(),
+			);
+			self.shown_zoom_text.clear();
+			self.sync_toolbar_readouts(ui);
+		}
+
 		// 0. Settle live GPU preview zoom once its debounce window elapses.
 		if let Some(live) = self.live_zoom
 			&& now >= live.settle_at
@@ -904,7 +939,7 @@ impl PdfView {
 				},
 				None if done => {
 					self.opening = None;
-					self.show_error(ui, "PDF open was cancelled.");
+					self.show_error(ui, &stencil_i18n::tr!("pdf.open_cancelled"));
 				},
 				None => busy = true,
 			}
@@ -1491,7 +1526,9 @@ impl PdfView {
 
 		let Some(doc) = self.doc.clone() else {
 			self.find.hits.done = true;
-			self.find.set_count(ui, "No results");
+			self
+				.find
+				.set_count(ui, &stencil_i18n::tr!("pdf.no_results"));
 			return;
 		};
 
@@ -1795,13 +1832,13 @@ impl PdfView {
 				let lock = ui.create(Tag::Div);
 				ui.append(parent, lock);
 				ui!(patch ui, lock =>
-					<div class="ed-pdf-lock" role="dialog" aria-label="Unlock encrypted PDF">
+					<div class="ed-pdf-lock" role="dialog" aria-label={stencil_i18n::tr!("pdf.unlock_encrypted")}>
 						<span class="ed-pdf-lock-ic"><i:lock/></span>
-						<div class="ed-pdf-lock-t">"This PDF is password protected"</div>
-						<div class="ed-pdf-lock-s">"Enter the password to view this document."</div>
+						<div class="ed-pdf-lock-t">{stencil_i18n::tr!("pdf.password_protected")}</div>
+						<div class="ed-pdf-lock-s">{stencil_i18n::tr!("pdf.password_instruction")}</div>
 						<div class="ed-pdf-lock-row">
-							<input ref={&mut pw} class="ed-pdf-pw" type="password" placeholder="Password" autocomplete="off"
-								aria-label="PDF password"
+							<input ref={&mut pw} class="ed-pdf-pw" type="password" placeholder={stencil_i18n::tr!("pdf.password_placeholder")} autocomplete="off"
+								aria-label={stencil_i18n::tr!("pdf.password_label")}
 								on:keydown={move |ui, ev| {
 									if ev.key == Some(Key::Enter) {
 										ev.prevent();
@@ -1809,7 +1846,7 @@ impl PdfView {
 										submit_password(ui, root);
 									}
 								}}/>
-							<button class="btn sm" on:click={move |ui, _| submit_password(ui, root)}>"Unlock"</button>
+							<button class="btn sm" on:click={move |ui, _| submit_password(ui, root)}>{stencil_i18n::tr!("pdf.unlock")}</button>
 						</div>
 						<div ref={&mut err} class="ed-pdf-lock-err" role="alert"/>
 					</div>
@@ -1821,7 +1858,7 @@ impl PdfView {
 			|_, _, _, _| {},
 		);
 		if invalid && let Some(err) = err_node {
-			ui.set_text(err, "Incorrect password. Please try again.");
+			ui.set_text(err, &stencil_i18n::tr!("pdf.incorrect_password"));
 		}
 		self.pw_input = pw_node;
 		if let Some(pw) = pw_node {
@@ -1849,7 +1886,7 @@ impl PdfView {
 				ui!(patch ui, err =>
 					<div class="ed-err" role="alert">
 						<span class="ed-err-ic"><i:file-pdf/></span>
-						<div class="ed-err-t">"Unable to open PDF"</div>
+						<div class="ed-err-t">{stencil_i18n::tr!("pdf.unable_to_open")}</div>
 						<div class="ed-err-s">{msg.clone()}</div>
 					</div>
 				);
@@ -2245,8 +2282,8 @@ impl PdfView {
 		}
 
 		let zoom_text = match self.zoom {
-			PdfZoom::FitWidth => String::from("Fit"),
-			PdfZoom::FitPage => String::from("Page"),
+			PdfZoom::FitWidth => stencil_i18n::tr!("media_image.fit").into_owned(),
+			PdfZoom::FitPage => stencil_i18n::tr!("pdf.page").into_owned(),
 			PdfZoom::Percent(_) => format!("{}%", (self.effective_scale() * 100.0).round() as i32),
 		};
 		if zoom_text != self.shown_zoom_text {
@@ -2522,6 +2559,16 @@ fn submit_password(ui: &mut Document, root: NodeId) {
 	});
 }
 
+/// Prefer an in-range physical number. Otherwise a decimal PDF label
+/// can name a different page; clamp the number only when no label matches.
+fn goto_index(query: &str, pages: usize, labels: Option<&[String]>) -> Option<usize> {
+	let number = query.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+	number
+		.filter(|&i| i < pages)
+		.or_else(|| labels?.iter().position(|s| s.eq_ignore_ascii_case(query)))
+		.or(number)
+}
+
 /// Handles [`FindAction`] emitted by the PDF viewer's [`FindBar`].
 fn on_find_action(ui: &mut Document, root: NodeId, action: &FindAction) -> bool {
 	PdfHandle::from_root(root)
@@ -2544,14 +2591,8 @@ fn on_find_action(ui: &mut Document, root: NodeId, action: &FindAction) -> bool 
 				true
 			},
 			FindAction::SubmitGoto => {
-				let raw = view.find.query(ui).trim().to_owned();
-				if let Ok(page_num) = raw.parse::<usize>()
-					&& page_num >= 1
-				{
-					view.close_find(ui);
-					view.go_to_page(ui, page_num - 1);
-				} else if let Some(labels) = &view.page_labels
-					&& let Some(idx) = labels.iter().position(|l| l.eq_ignore_ascii_case(&raw))
+				if let Some(idx) =
+					goto_index(view.find.query(ui).trim(), view.num_pages(), view.page_labels.as_deref())
 				{
 					view.close_find(ui);
 					view.go_to_page(ui, idx);
@@ -2981,6 +3022,17 @@ mod tests {
 
 	use super::*;
 	use crate::{ContextCommand, EditorSource, FileHandle, FileView, context_command};
+
+	#[test]
+	fn goto_uses_large_numeric_labels_before_clamping() {
+		let labels = ["4000".to_owned(), "1".to_owned(), "Part-A".to_owned()];
+		let goto = |q| goto_index(q, 3, Some(&labels));
+		assert_eq!(goto("4000"), Some(0));
+		assert_eq!(goto("1"), Some(0));
+		assert_eq!(goto("part-a"), Some(2));
+		assert_eq!(goto("4001"), Some(4000));
+		assert_eq!(goto("0"), None);
+	}
 
 	type Menus = Vec<(f32, f32, MenuContext)>;
 

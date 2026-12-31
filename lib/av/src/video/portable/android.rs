@@ -4,12 +4,12 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-use ndk::media::{
-	image_reader::{AcquireResult, Image, ImageFormat, ImageReader},
-	media_codec::{
-		DequeuedInputBufferResult as Input, DequeuedOutputBufferInfoResult as Output, MediaCodec,
-		MediaCodecDirection, MediaFormat,
+use ndk::{
+	media::{
+		media_codec::{AsyncNotifyCallback, BufferInfo, MediaCodec, MediaCodecDirection},
+		media_format::MediaFormat,
 	},
+	media_error::MediaError,
 };
 use symphonia::core::codecs::video::{
 	VideoCodecParameters, well_known::extra_data::VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG,
@@ -17,24 +17,68 @@ use symphonia::core::codecs::video::{
 
 use super::{AvError, Result, RgbaFrame, admit_dimensions, avc, yuv420_8bit_to_rgba8};
 
+mod image;
+use image::Reader;
+
 const EOS: u32 = 4; // AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM
 const WAIT: Duration = Duration::from_secs(2);
+const MAX_STARTUP_RETRIES: usize = 1;
 
 fn error(e: impl std::fmt::Display) -> AvError {
 	AvError::Decode(format!("Android AVC: {e}"))
 }
 
+struct OpenError {
+	error:     AvError,
+	reclaimed: bool,
+}
+
+impl OpenError {
+	fn codec(e: MediaError) -> Self {
+		Self { error: error(e), reclaimed: matches!(e, MediaError::CodecErrorReclaimed) }
+	}
+}
+
+impl From<AvError> for OpenError {
+	fn from(error: AvError) -> Self {
+		Self { error, reclaimed: false }
+	}
+}
+
+fn open_software(width: u32, height: u32, config: &avc::Config) -> Result<Session> {
+	let mut retried = false;
+	loop {
+		match Session::open(width, height, config, true) {
+			Ok(session) => return Ok(session),
+			Err(err) if err.reclaimed && !retried => {
+				retried = true;
+				tracing::warn!(error = %err.error, "Android AVC software decoder reclaimed, retrying");
+			},
+			Err(err) => return Err(err.error),
+		}
+	}
+}
+
+fn open_with_fallback(width: u32, height: u32, config: &avc::Config) -> Result<(Session, bool)> {
+	match Session::open(width, height, config, false) {
+		Ok(session) => return Ok((session, false)),
+		Err(err) => {
+			tracing::warn!(
+				error = %err.error,
+				"Android AVC hardware decoder unavailable, switching to software"
+			);
+		},
+	}
+	Ok((open_software(width, height, config)?, true))
+}
+
 pub(super) struct Decoder {
-	// Release the codec before its output surface.
-	codec:       MediaCodec,
-	reader:      ImageReader,
-	ready:       flume::Receiver<()>,
-	length_size: usize,
-	bt709:       bool,
-	full_range:  bool,
-	finishing:   bool,
-	ended:       bool,
-	frames:      VecDeque<RgbaFrame>,
+	width:    u32,
+	height:   u32,
+	config:   avc::Config,
+	software: bool,
+	initial:  avc::Initial,
+	session:  Option<Session>,
 }
 
 impl Decoder {
@@ -48,6 +92,185 @@ impl Decoder {
 			.find(|entry| entry.id == VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG)
 			.and_then(|entry| avc::Config::parse(&entry.data))
 			.ok_or_else(|| error("missing or malformed AVC configuration"))?;
+		let mut decoder = Self {
+			width,
+			height,
+			config,
+			software: false,
+			initial: avc::Initial::new(),
+			session: None,
+		};
+		decoder.open_session()?;
+		Ok(decoder)
+	}
+
+	pub fn reset(&mut self) -> Result<()> {
+		self.initial = avc::Initial::new();
+		self.open_session()
+	}
+
+	pub(super) fn length_size(&self) -> usize {
+		self.config.length_size
+	}
+
+	fn open_session(&mut self) -> Result<()> {
+		self.session = None;
+		let (session, software) = if self.software {
+			(open_software(self.width, self.height, &self.config)?, true)
+		} else {
+			open_with_fallback(self.width, self.height, &self.config)?
+		};
+		self.software = software;
+		self.session = Some(session);
+		Ok(())
+	}
+
+	pub fn decode_packet(&mut self, data: &[u8], pts_secs: f64) -> Result<Option<RgbaFrame>> {
+		let pts = (pts_secs * 1e6).round() as u64;
+		self.initial.push(data, pts);
+		let result = self
+			.session_mut()
+			.and_then(|session| session.decode_packet(data, pts));
+		match result {
+			Ok(frame) => {
+				self.remember_frame(&frame);
+				Ok(frame)
+			},
+			Err(err) if self.can_recover() || self.can_retry_software() => {
+				let frame = self.recover_software(&err)?;
+				self.remember_frame(&frame);
+				Ok(frame)
+			},
+			Err(err) => Err(err),
+		}
+	}
+
+	pub fn drain(&mut self) -> Result<Option<RgbaFrame>> {
+		let result = self.session_mut().and_then(|session| session.drain());
+		match result {
+			Ok(frame) => {
+				self.remember_frame(&frame);
+				Ok(frame)
+			},
+			Err(err) if self.can_recover() || self.can_retry_software() => {
+				let frame = self.recover_software(&err)?;
+				if frame.is_some() {
+					self.remember_frame(&frame);
+					return Ok(frame);
+				}
+				let result = self.session_mut().and_then(|session| session.drain());
+				match result {
+					Ok(frame) => {
+						self.remember_frame(&frame);
+						Ok(frame)
+					},
+					Err(err) => Err(err),
+				}
+			},
+			Err(err) => Err(err),
+		}
+	}
+
+	fn session_mut(&mut self) -> Result<&mut Session> {
+		self
+			.session
+			.as_mut()
+			.ok_or_else(|| error("decoder session unavailable"))
+	}
+
+	fn can_recover(&self) -> bool {
+		!self.software && self.initial.can_replay()
+	}
+
+	fn can_retry_software(&self) -> bool {
+		self.software
+			&& self.initial.is_active()
+			&& self
+				.session
+				.as_ref()
+				.is_some_and(|session| session.no_input)
+	}
+
+	fn remember_frame(&mut self, frame: &Option<RgbaFrame>) {
+		if frame.is_some() {
+			self.initial.disable();
+		}
+	}
+
+	fn recover_software(&mut self, err: &AvError) -> Result<Option<RgbaFrame>> {
+		if self.software {
+			tracing::warn!(%err, "Android AVC software decoder received no input, retrying");
+		} else {
+			tracing::warn!(%err, "Android AVC hardware decode failed, switching to software decoding");
+		}
+		let samples = self
+			.initial
+			.take()
+			.ok_or_else(|| error("missing startup samples"))?;
+		self.session = None;
+		self.software = true;
+		let mut retries = 0;
+		let mut next = loop {
+			let mut session = open_software(self.width, self.height, &self.config)?;
+			match replay_initial(&mut session, &samples) {
+				Ok(()) => break session,
+				Err(err) if session.no_input && retries < MAX_STARTUP_RETRIES => {
+					drop(session);
+					retries += 1;
+					tracing::warn!(
+						%err,
+						retry = retries,
+						"Android AVC software decoder received no input, retrying"
+					);
+				},
+				Err(err) => return Err(err),
+			}
+		};
+		let frame = next.frames.pop_front();
+		self.session = Some(next);
+		Ok(frame)
+	}
+}
+
+fn replay_initial(session: &mut Session, samples: &[(Vec<u8>, u64)]) -> Result<()> {
+	for (data, pts) in samples {
+		session.queue(data, *pts, 0)?;
+		if session.frames.is_empty() {
+			session.receive(Duration::ZERO)?;
+		}
+	}
+	Ok(())
+}
+
+enum Output {
+	Format(Option<i32>, Option<i32>),
+	Buffer(usize, BufferInfo),
+}
+
+struct Session {
+	// Release the codec before its output surface.
+	codec:       MediaCodec,
+	reader:      Reader,
+	inputs:      flume::Receiver<usize>,
+	outputs:     flume::Receiver<Output>,
+	errors:      flume::Receiver<MediaError>,
+	length_size: usize,
+	bt709:       bool,
+	full_range:  bool,
+	finishing:   bool,
+	ended:       bool,
+	input_seen:  bool,
+	no_input:    bool,
+	frames:      VecDeque<RgbaFrame>,
+}
+
+impl Session {
+	fn open(
+		width: u32,
+		height: u32,
+		config: &avc::Config,
+		software: bool,
+	) -> std::result::Result<Self, OpenError> {
 		let mut format = MediaFormat::new();
 		format.set_str("mime", "video/avc");
 		format.set_i32("width", width as i32);
@@ -58,51 +281,67 @@ impl Decoder {
 		if !config.pps.is_empty() {
 			format.set_buffer("csd-1", &config.pps);
 		}
-		let mut reader = ImageReader::new(width as i32, height as i32, ImageFormat::YUV_420_888, 2)
-			.map_err(error)?;
-		let (tx, ready) = flume::bounded(1);
-		reader
-			.set_image_listener(Box::new(move |_: &ImageReader| {
-				let _ = tx.try_send(());
+		let reader = Reader::new(width, height)?;
+		let window = reader.window()?;
+		let mut codec = if software {
+			MediaCodec::from_codec_name("c2.android.avc.decoder")
+				.or_else(|| MediaCodec::from_codec_name("OMX.google.h264.decoder"))
+		} else {
+			MediaCodec::from_decoder_type("video/avc")
+		}
+		.ok_or_else(|| OpenError::from(error("no matching AVC decoder installed")))?;
+		tracing::info!(codec = ?codec.name(), width, height, software, "Android AVC decoder");
+		let (input, inputs) = flume::unbounded();
+		let (output, outputs) = flume::unbounded();
+		let changed = output.clone();
+		let (failed, errors) = flume::bounded(1);
+		codec
+			.set_async_notify_callback(Some(AsyncNotifyCallback {
+				on_input_available:  Some(Box::new(move |index| {
+					let _ = input.send(index);
+				})),
+				on_output_available: Some(Box::new(move |index, info| {
+					let _ = output.send(Output::Buffer(index, *info));
+				})),
+				on_format_changed:   Some(Box::new(move |format| {
+					let _ = changed
+						.send(Output::Format(format.i32("color-range"), format.i32("color-standard")));
+				})),
+				on_error:            Some(Box::new(move |err, _, _| {
+					let _ = failed.try_send(err);
+				})),
 			}))
-			.map_err(error)?;
-		let window = reader.window().map_err(error)?;
-		let codec = MediaCodec::from_decoder_type("video/avc")
-			.ok_or_else(|| error("no AVC decoder installed"))?;
+			.map_err(OpenError::codec)?;
 		codec
 			.configure(&format, Some(&window), MediaCodecDirection::Decoder)
-			.map_err(error)?;
-		codec.start().map_err(error)?;
+			.map_err(OpenError::codec)?;
+		codec.start().map_err(OpenError::codec)?;
 		Ok(Self {
 			codec,
 			reader,
-			ready,
+			inputs,
+			outputs,
+			errors,
 			length_size: config.length_size,
 			bt709: height >= 720,
 			full_range: false,
 			finishing: false,
 			ended: false,
+			input_seen: false,
+			no_input: false,
 			frames: VecDeque::new(),
 		})
 	}
 
-	pub fn reset(&mut self) -> Result<()> {
-		self.codec.flush().map_err(error)?;
-		self.frames.clear();
-		self.finishing = false;
-		self.ended = false;
-		Ok(())
-	}
-
-	pub fn decode_packet(&mut self, data: &[u8], pts_secs: f64) -> Result<Option<RgbaFrame>> {
-		self.queue(data, (pts_secs * 1e6).round() as u64, 0)?;
+	fn decode_packet(&mut self, data: &[u8], pts: u64) -> Result<Option<RgbaFrame>> {
+		self.queue(data, pts, 0)?;
 		if self.frames.is_empty() {
 			self.receive(Duration::ZERO)?;
 		}
 		Ok(self.frames.pop_front())
 	}
 
-	pub fn drain(&mut self) -> Result<Option<RgbaFrame>> {
+	fn drain(&mut self) -> Result<Option<RgbaFrame>> {
 		if !self.finishing {
 			self.queue(&[], 0, EOS)?;
 			self.finishing = true;
@@ -113,26 +352,51 @@ impl Decoder {
 		Ok(self.frames.pop_front())
 	}
 
+	fn wait<T>(&self, rx: &flume::Receiver<T>, timeout: Duration) -> Result<Option<T>> {
+		let start = std::time::Instant::now();
+		loop {
+			if let Ok(err) = self.errors.try_recv() {
+				return Err(error(err));
+			}
+			if let Ok(value) = rx.try_recv() {
+				return Ok(Some(value));
+			}
+			let remaining = timeout.saturating_sub(start.elapsed());
+			if remaining.is_zero() {
+				return Ok(None);
+			}
+			match rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
+				Ok(value) => return Ok(Some(value)),
+				Err(flume::RecvTimeoutError::Timeout) => {},
+				Err(err) => return Err(error(err)),
+			}
+		}
+	}
+
 	fn queue(&mut self, data: &[u8], pts: u64, flags: u32) -> Result<()> {
 		// An output buffer may need releasing before another input is available.
 		let start = std::time::Instant::now();
 		loop {
-			match self
-				.codec
-				.dequeue_input_buffer(Duration::from_millis(1))
-				.map_err(error)?
-			{
-				Input::Buffer(mut buffer) => {
-					let len = avc::write_sample(data, self.length_size, buffer.buffer_mut())
-						.ok_or_else(|| error("invalid or oversized AVC sample"))?;
-					return self
-						.codec
-						.queue_input_buffer(buffer, 0, len, pts, flags)
-						.map_err(error);
-				},
-				Input::TryAgainLater => {},
+			if let Some(index) = self.wait(&self.inputs, Duration::from_millis(1))? {
+				self.input_seen = true;
+				let Some(buffer) = self.codec.input_buffer(index) else {
+					let err = self
+						.errors
+						.recv_timeout(Duration::from_millis(50))
+						.map_or_else(|_| error("input buffer unavailable"), |e| error(e));
+					return Err(err);
+				};
+				let len = avc::write_sample(data, self.length_size, buffer)
+					.ok_or_else(|| error("invalid or oversized AVC sample"))?;
+				return self
+					.codec
+					.queue_input_buffer_by_index(index, 0, len, pts, flags)
+					.map_err(error);
 			}
 			if start.elapsed() >= WAIT {
+				if !self.input_seen {
+					self.no_input = true;
+				}
 				return Err(error("decoder stalled waiting for input space"));
 			}
 			self.receive(Duration::ZERO)?;
@@ -141,85 +405,43 @@ impl Decoder {
 
 	fn receive(&mut self, timeout: Duration) -> Result<()> {
 		loop {
-			match self.codec.dequeue_output_buffer(timeout).map_err(error)? {
-				Output::TryAgainLater if timeout.is_zero() => return Ok(()),
-				Output::TryAgainLater => return Err(error("decoder stalled draining output")),
-				Output::OutputBuffersChanged => {},
-				Output::OutputFormatChanged => {
-					let format = self.codec.output_format();
-					self.full_range = format.i32("color-range") == Some(1);
-					if let Some(standard) = format.i32("color-standard") {
+			match self.wait(&self.outputs, timeout)? {
+				None if timeout.is_zero() => return Ok(()),
+				None => return Err(error("decoder stalled draining output")),
+				Some(Output::Format(range, standard)) => {
+					self.full_range = range == Some(1);
+					if let Some(standard) = standard {
 						self.bt709 = standard == 1;
 					}
 				},
-				Output::Buffer(buffer) => {
-					let info = *buffer.info();
+				Some(Output::Buffer(index, info)) => {
 					self.ended = info.flags() & EOS != 0;
 					let render = info.size() > 0;
 					self
 						.codec
-						.release_output_buffer(buffer, render)
+						.release_output_buffer_by_index(index, render)
 						.map_err(error)?;
 					if render {
-						self.ready.recv_timeout(WAIT).map_err(error)?;
-						let AcquireResult::Image(image) =
-							self.reader.acquire_next_image().map_err(error)?
-						else {
-							return Err(error("decoder output image unavailable"));
-						};
-						let pts = info.presentation_time_us() as f64 / 1e6;
-						self
-							.frames
-							.push_back(frame(&image, pts, self.bt709, self.full_range)?);
+						let pts_secs = info.presentation_time_us() as f64 / 1e6;
+						let start = std::time::Instant::now();
+						loop {
+							let remaining = WAIT.saturating_sub(start.elapsed());
+							if remaining.is_zero() || self.wait(&self.reader.ready, remaining)?.is_none() {
+								return Err(error("decoder stalled waiting for image"));
+							}
+							match self.reader.frame(pts_secs, self.bt709, self.full_range) {
+								Ok(Some(frame)) => {
+									self.frames.push_back(frame);
+									break;
+								},
+								Ok(None) => {},
+								Err(err) => return Err(err),
+							}
+						}
 					}
 					return Ok(());
 				},
 			}
 		}
 	}
-}
-
-fn frame(image: &Image, pts_secs: f64, bt709: bool, full: bool) -> Result<RgbaFrame> {
-	let crop = image.crop_rect().map_err(error)?;
-	let width = (crop.right - crop.left) as u32;
-	let height = (crop.bottom - crop.top) as u32;
-	admit_dimensions(width, height)?;
-	let uv_pixel = image.plane_pixel_stride(1).map_err(error)? as usize;
-	let origin = (crop.left as usize, crop.top as usize);
-	let (y, ys) = plane(image, 0, origin, 1, 1)?;
-	let (u, us) = plane(image, 1, origin, 2, uv_pixel)?;
-	let (v, vs) = plane(image, 2, origin, 2, uv_pixel)?;
-	let pixels = yuv420_8bit_to_rgba8(
-		width as usize,
-		height as usize,
-		uv_pixel,
-		bt709,
-		full,
-		y,
-		ys,
-		u,
-		us,
-		v,
-		vs,
-	)?;
-	Ok(RgbaFrame { width, height, pixels: pixels.into(), pts_secs })
-}
-
-/// Plane `index` of `image` from the crop's `origin` (`sub`: its chroma
-/// subsampling, `pixel`: bytes between its samples), and its row stride.
-fn plane(
-	image: &Image,
-	index: i32,
-	(left, top): (usize, usize),
-	sub: usize,
-	pixel: usize,
-) -> Result<(&[u8], usize)> {
-	let stride = image.plane_row_stride(index).map_err(error)? as usize;
-	let start = (top / sub) * stride + (left / sub) * pixel;
-	let bytes = image
-		.plane_data(index)
-		.map_err(error)?
-		.get(start..)
-		.ok_or_else(|| error("invalid crop"))?;
-	Ok((bytes, stride))
 }

@@ -256,13 +256,225 @@
 		box-shadow: inset 1px 0 0 var(--l2);
 	}
 	.sf-col[data-role='omp.app.git-narrow'] > [data-role='omp.app.git.side'] {
-		flex: 0 1 auto;
-		max-height: 48%;
+		flex: 0 0 48%;
 		padding: 12px 6px 6px;
 		box-shadow: inset 0 1px 0 var(--l2);
 	}
 	.sf-col[data-role='omp.app.git-narrow'] > [data-role='omp.app.git.main'] {
 		padding: 4px 6px 10px;
+	}
+	/* under a finger the diff and the files each keep 120px to scroll in; the page scrolls where they don't fit */
+	html:is(.tn-phone, .tn-touch) .sf-main > [data-role^='omp.app.git'] {
+		--sf-git-ctl: 26px;
+		--sf-git-icon: 26px;
+		/* the toolbar's narrowest single line: today's view choice, buttons and gaps, and room for a long file name with
+		   its badge. Longer labels or more buttons take their width from the file's folders and counts first */
+		--sf-git-line: 744px;
+		/* below this the file has less than some 100px beside today's buttons (two columns have two more). Only a matter
+		   of looks: with more buttons the last of them take a line of their own */
+		--sf-git-beside: 276px;
+		&.sf-row {
+			--sf-git-beside: 364px;
+		}
+		/* the file's line, higher where the terminal's text line is */
+		--sf-git-name: max(22px, var(--sf-lh));
+		flex: 1 0 auto;
+		&.sf-col > .sf-col {
+			flex: 1 0 auto;
+		}
+		/* stacked, the diff gets about two thirds of the height it shares with the files. Four to one, because this splits
+		   only what is left over their 120px each */
+		&.sf-col > [data-role='omp.app.git.main'] {
+			flex-grow: 4;
+		}
+		> [data-role='omp.app.git.main'] > :last-child,
+		> [data-role='omp.app.git.side']
+			> :is([data-role='omp.app.git.changes'], [data-role='omp.app.git.files']) {
+			flex: 1 0 120px;
+			height: 120px;
+			overflow-y: auto;
+		}
+		/* a passing status line takes its text line and the gap from the diff, so the files stay put
+		   under the finger */
+		> [data-role='omp.app.git.main'] > [data-role='omp.app.status'] {
+			height: var(--sf-lh);
+			+ :last-child {
+				flex-basis: calc(110px - var(--sf-lh));
+				height: calc(110px - var(--sf-lh));
+			}
+		}
+		/* what doesn't fit beside the whole file name wraps out of sight whole, the counts before the badge. The path is as
+		   high as the row, so the next line starts below */
+		.sf-row[data-role='omp.app.git.where'] {
+			flex-wrap: wrap;
+			height: var(--sf-git-name);
+			overflow: hidden;
+			> [data-role='omp.app.git.stat'] {
+				order: 1;
+			}
+			> [data-role='omp.app.git.path'] {
+				white-space: pre;
+				overflow: hidden;
+				text-overflow: ellipsis;
+			}
+			/* omp's two spans, the folders and the name. The folders ask for no width of their own but their "…", so the name
+			   is what the badge has to fit beside; they give way first, and only a name wider than the line is cut. Clip, not
+			   hidden, which would let the path go under its name */
+			> [data-role='omp.app.git.path'].nowrap {
+				display: flex;
+				align-items: center;
+				flex: 1 1 0;
+				min-width: auto;
+				max-width: 100%;
+				height: var(--sf-git-name);
+				overflow: clip;
+				> span {
+					flex: 0 1 auto;
+					min-width: 0;
+					overflow: clip;
+					text-overflow: ellipsis;
+					-stencil-ellipsis-at: middle;
+				}
+				> .sf-t-dim {
+					flex-shrink: 1000000;
+					flex-basis: max-content;
+					width: 0;
+					&:not(:empty) {
+						min-width: 0.65em;
+					}
+				}
+			}
+		}
+		> [data-role='omp.app.git.main'] {
+			container: sf-git-main / inline-size;
+		}
+		/* the way out has the first line's corner to itself: however many buttons omp sends, the others wrap and it stays */
+		.sf-row[data-role='omp.app.git.bar'] {
+			position: relative;
+			flex-wrap: nowrap;
+			padding-right: calc(var(--sf-git-icon) + 6px);
+		}
+		.sf-row[data-role='omp.app.git.where'] {
+			flex: 1 0 100px;
+		}
+		.sf-row[data-role='omp.app.git.tools'] {
+			flex: 0 1 auto;
+			flex-wrap: wrap;
+			justify-content: flex-end;
+			> :last-child {
+				position: absolute;
+				top: calc((max(var(--sf-git-ctl), var(--sf-git-name)) - var(--sf-git-ctl)) / 2);
+				right: 0;
+			}
+		}
+		/* too narrow for one line: the file, the steppers and the way out, then the view and Stage */
+		@container sf-git-main (width < var(--sf-git-line)) {
+			.sf-row[data-role='omp.app.git.bar'] {
+				flex-wrap: wrap;
+				justify-content: flex-start;
+				gap: 0;
+				padding-right: var(--sf-git-ctl);
+				/* the line break before the view choice */
+				&::after {
+					content: '';
+					order: 2;
+					flex: 0 0 100%;
+					height: 0;
+				}
+			}
+			.sf-row[data-role='omp.app.git.tools'] {
+				display: contents;
+				> * {
+					order: 1;
+				}
+				/* the lines below the first run on under the way out */
+				> .sf-tabs {
+					order: 3;
+					flex-shrink: 0;
+					max-width: calc(100% + var(--sf-git-ctl));
+					margin: 4px auto 0 0;
+				}
+				> [data-role='omp.btn'] {
+					order: 4;
+					margin: 4px calc(-1 * var(--sf-git-ctl)) 0 0;
+				}
+			}
+		}
+		/* little room beside the buttons: the file has a line of its own under them */
+		@container sf-git-main (width < var(--sf-git-beside)) {
+			.sf-row[data-role='omp.app.git.where'] {
+				order: 2;
+				flex: 0 0 calc(100% + var(--sf-git-ctl));
+				margin: 4px calc(-1 * var(--sf-git-ctl)) 0 0;
+			}
+			.sf-row[data-role='omp.app.git.tools'] {
+				> :first-child {
+					margin-right: auto;
+				}
+				> :last-child {
+					top: 0;
+				}
+			}
+		}
+	}
+	/* a commit field has the keys (omp's focus, and the pane's input beside the cover): what is above the box shrinks to
+	   fit over the keyboard */
+	html:is(.tn-phone, .tn-touch) .tv-grid:focus-within ~ .tv-cover > .sf-main {
+		> .sf-row[data-role^='omp.app.git']:has([data-role='omp.app.git.commit'] .focused),
+		> .sf-col[data-role^='omp.app.git']:has([data-role='omp.app.git.commit'] .focused) {
+			flex: 1 1 0;
+			overflow: hidden;
+			> .sf-col,
+			[data-role='omp.app.git.head'] {
+				flex-shrink: 1;
+				min-height: 0;
+				overflow-y: auto;
+			}
+			/* the toolbar's first line, which has the way out */
+			&.sf-col > [data-role='omp.app.git.main'] {
+				flex: 1 0 calc(4px + max(44px, var(--sf-git-name)));
+			}
+			[data-role='omp.app.git.changes'] {
+				flex: 1 1 0;
+				height: 0;
+			}
+		}
+	}
+	/* finger-sized controls; a large Android screen (html.tn-desk) keeps the desktop's */
+	html:is(.tn-phone, .tn-touch):not(.tn-desk) .sf-main > [data-role^='omp.app.git'] {
+		--sf-git-ctl: var(--tp-ctl);
+		--sf-git-icon: 32px;
+		/* the same line with the controls' touch sizes and 32px icons */
+		--sf-git-line: 764px;
+		[data-role='omp.app.git.bar'] :is(.sf-icon, .sf-button)[data-role^='omp.app.ibtn'],
+		.sf-tabs[data-role='omp.app.seg'] .sf-tab {
+			min-width: var(--tp-ctl);
+			height: var(--tp-ctl);
+			padding: 0 6px;
+			justify-content: center;
+		}
+		.sf-tabs[data-role='omp.app.seg'] {
+			height: auto;
+		}
+		[data-role='omp.app.git.bar'] [data-role='omp.btn'] {
+			min-height: var(--tp-ctl);
+		}
+		/* on one line the icons give the file name and the badge some of their width */
+		@container sf-git-main (width >= var(--sf-git-line)) {
+			[data-role='omp.app.git.bar'] :is(.sf-icon, .sf-button)[data-role^='omp.app.ibtn'] {
+				width: var(--sf-git-icon);
+				min-width: var(--sf-git-icon);
+			}
+		}
+	}
+	/* Console's mono letters make the same line longer: one width for both sizes, and narrower icons under a finger */
+	html:is(.tn-phone, .tn-touch) .sf-main.sf-chat-console > [data-role^='omp.app.git'] {
+		--sf-git-line: 764px;
+	}
+	html:is(.tn-phone, .tn-touch):not(.tn-desk)
+		.sf-main.sf-chat-console
+		> [data-role^='omp.app.git'] {
+		--sf-git-icon: 30px;
 	}
 	.sf-row[data-role='omp.app.git.head'] {
 		flex: none;

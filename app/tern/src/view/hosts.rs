@@ -60,7 +60,7 @@ use super::{
 	reactive::{self, Change, Phase, Reaction},
 	sessions, tabbar,
 };
-use crate::session::hosts::{self, Host, HostId, HostState};
+use crate::session::hosts::{self, Host, HostId, HostRef, HostState};
 
 pub(in crate::view) const HOSTS: stencil_ui::Sheet = sheet!("../../styles/hosts.css");
 
@@ -175,7 +175,18 @@ struct Dialog {
 	open:     bool,
 	card:     NodeId,
 	host:     NodeId,
-	pending:  Option<HostId>,
+	pending:  Option<HostRef>,
+	/// Whether `pending` is this dialog's to give up when it connects to
+	/// another address: the dialog put it in the window, or its setup saved it.
+	#[cfg(native)]
+	ours:     bool,
+	/// The host a finished setup saved that was not saved before.
+	#[cfg(desktop)]
+	added:    Option<HostRef>,
+	/// The host the dialog failed to connect to and sets up instead: setup
+	/// may save the machine under another spec, which then replaces it.
+	#[cfg(desktop)]
+	replaces: Option<crate::daemon::remote::HostSpec>,
 	error:    Option<String>,
 	found:    Vec<Peer>,
 	ssh:      Vec<String>,
@@ -222,8 +233,13 @@ pub struct Hosts {
 	dialog:    Dialog,
 	/// What the palette's Hosts scope does.
 	pub pick:  Pick,
-	/// The disconnected saved hosts offered when switching or forgetting.
+	/// The disconnected saved hosts offered when switching or forgetting, as
+	/// the palette lists them: its rows index them, so only listing replaces
+	/// them ([`sync_saved`]).
 	pub saved: Vec<crate::daemon::remote::SavedHost>,
+	/// The addresses of the window's hosts [`Self::saved`] was read beside;
+	/// `None` reads it anew.
+	beside:    Option<Vec<String>>,
 	/// Updates of remote hosts under way.
 	#[cfg(desktop)]
 	updates:   update::Updates,
@@ -973,14 +989,15 @@ fn host_rtt(app: &Tern, id: HostId) -> Option<u128> {
 	app.session.pane_rtt(pane.id).map(|d| d.as_millis())
 }
 
-/// Disconnects from host `id` and says so; a cloud machine's host asks
-/// first, since disconnecting releases the machine ([`super::cloud`]).
+/// Disconnects from host `id` and says so; it stays saved, to connect to
+/// again or to forget ([`forget_saved`]). A cloud machine's host asks first,
+/// since disconnecting releases the machine ([`super::cloud`]).
 pub fn disconnect(app: &mut Tern, id: HostId) {
-	let Some(name) = app
+	let Some((name, address)) = app
 		.session
 		.host(id)
 		.filter(|h| !h.is_local())
-		.map(|h| h.name.clone())
+		.map(|h| (h.name.clone(), h.address().to_owned()))
 	else {
 		return;
 	};
@@ -990,11 +1007,20 @@ pub fn disconnect(app: &mut Tern, id: HostId) {
 		return;
 	}
 	#[cfg(native)]
-	app.session.disconnect_host(id);
+	app.session.detach_host(id);
+	// A host is saved once it first connected: one that never did is gone.
+	let saved = !app.session.is_ephemeral()
+		&& crate::daemon::remote::hosts()
+			.iter()
+			.any(|h| h.spec.to_string() == address);
 	stencil_kit::toast(
 		&mut app.ui,
 		&tr!("stage.hosts.disconnected_from", name = AsRef::<str>::as_ref(&name)),
-		&tr!("stage.hosts.its_sessions_keep_running_there"),
+		&if saved {
+			tr!("phone.hosts.its_sessions_keep_running_there_settings_hosts_can")
+		} else {
+			tr!("stage.hosts.its_sessions_keep_running_there")
+		},
 	);
 	app.render();
 }
@@ -1005,9 +1031,7 @@ pub fn disconnect(app: &mut Tern, id: HostId) {
 pub fn open_pick(app: &mut Tern, pick: Pick) {
 	palette::open(app);
 	app.hosts.pick = pick;
-	if matches!(pick, Pick::Switch | Pick::Forget) && !app.session.is_ephemeral() {
-		app.hosts.saved = unconnected(app);
-	}
+	app.hosts.beside = None;
 	palette::set_scope(app, palette::Scope::Hosts);
 }
 
@@ -1083,18 +1107,24 @@ pub(super) fn connect_saved(app: &mut Tern, address: &str) {
 	app.render();
 }
 
-/// The saved hosts not in the window now.
-fn unconnected(app: &Tern) -> Vec<crate::daemon::remote::SavedHost> {
+/// Reads the saved hosts not in the window for the palette's rows about to
+/// be listed: as the pick opens, then only once a host joined or left the
+/// window, not on every keystroke.
+pub(super) fn sync_saved(app: &mut Tern) {
+	if !matches!(app.hosts.pick, Pick::Switch | Pick::Forget) || app.session.is_ephemeral() {
+		return;
+	}
+	let shown = app.session.hosts().iter().map(|h| h.address());
+	if let Some(beside) = &app.hosts.beside
+		&& shown.clone().eq(beside.iter().map(String::as_str))
+	{
+		return;
+	}
+	let beside: Vec<String> = shown.map(str::to_owned).collect();
 	let mut saved = crate::daemon::remote::hosts();
-	saved.retain(|h| {
-		let address = h.spec.to_string();
-		!app
-			.session
-			.hosts()
-			.iter()
-			.any(|shown| shown.address() == address)
-	});
-	saved
+	saved.retain(|h| !beside.contains(&h.spec.to_string()));
+	app.hosts.saved = saved;
+	app.hosts.beside = Some(beside);
 }
 
 /// Forget…: asks first, saying exactly what goes, then takes host `spec`
@@ -1509,7 +1539,7 @@ fn copy_print(app: &mut Tern) {
 	let d = &app.hosts.dialog;
 	let print = match d
 		.pending
-		.and_then(|id| app.session.host(id))
+		.and_then(|host| app.session.resolve_host(host))
 		.map(|h| &h.link.state)
 	{
 		Some(HostState::Verify(print)) => print,
@@ -1607,6 +1637,15 @@ fn open_titled(app: &mut Tern, address: &str, title: &str) {
 	}
 	let d = &mut app.hosts.dialog;
 	d.pending = None;
+	#[cfg(native)]
+	{
+		d.ours = false;
+	}
+	#[cfg(desktop)]
+	{
+		d.added = None;
+		d.replaces = None;
+	}
 	d.error = None;
 	if let Some(sheet) = &mut d.sheet {
 		sheet.trusting = None;
@@ -1933,7 +1972,8 @@ fn commit_fields(app: &mut Tern) {
 	}
 }
 
-/// Connect: adds the host (or retries the one waiting).
+/// Connect: adds the host (or retries the one waiting). Another one the dialog
+/// waited on is given up, unless the window had it before.
 fn submit(app: &mut Tern) {
 	app.hosts.dialog.error = None;
 	let address = address(app);
@@ -1942,9 +1982,25 @@ fn submit(app: &mut Tern) {
 		return;
 	}
 	#[cfg(native)]
-	match app.session.add_host(&address) {
-		Ok(id) => app.hosts.dialog.pending = Some(id),
-		Err(error) => show_error(app, &error),
+	{
+		let shown = app.session.hosts().len();
+		match app.session.add_host(&address) {
+			Ok(id) => {
+				let host = app.session.host(id).expect("just added").instance();
+				if app.hosts.dialog.pending == Some(host) {
+					app.render();
+					return;
+				}
+				let ours = app.session.hosts().len() > shown;
+				if app.hosts.dialog.ours {
+					drop_pending(app);
+				}
+				let d = &mut app.hosts.dialog;
+				d.pending = Some(host);
+				d.ours = ours;
+			},
+			Err(error) => show_error(app, &error),
+		}
 	}
 	#[cfg(wasm)]
 	show_error(app, &tr!("stage.hosts.a_browser_tab_reaches_only_the_machine"));
@@ -1961,7 +2017,7 @@ fn primary(app: &Tern) -> Primary {
 	let d = &app.hosts.dialog;
 	let failed = d
 		.pending
-		.and_then(|id| app.session.host(id))
+		.and_then(|host| app.session.resolve_host(host))
 		.is_some_and(|h| h.settable && matches!(h.link.state, HostState::Failed(_)));
 	let picked = ssh_named(app).is_some();
 	if failed {
@@ -2031,9 +2087,15 @@ fn render_primary(
 /// Trust and connect: pins the waiting host's key.
 fn trust(app: &mut Tern) {
 	#[cfg(native)]
-	if let Some(id) = app.hosts.dialog.pending {
+	if let Some(host) = app
+		.hosts
+		.dialog
+		.pending
+		.and_then(|h| app.session.resolve_host(h))
+	{
+		let id = host.id;
 		if let Some(sheet) = &mut app.hosts.dialog.sheet
-			&& let Some(HostState::Verify(print)) = app.session.host(id).map(|h| &h.link.state)
+			&& let HostState::Verify(print) = &host.link.state
 		{
 			sheet.trusting = Some(print.clone());
 		}
@@ -2042,8 +2104,31 @@ fn trust(app: &mut Tern) {
 	app.render();
 }
 
-/// Cancel: a host still waiting on its key is dropped, a setup running
-/// stops.
+/// Drops the host the dialog waits on, unless it connected. One saved before
+/// stays saved; one only this dialog's setup saved is forgotten.
+#[cfg(native)]
+fn drop_pending(app: &mut Tern) {
+	let d = &mut app.hosts.dialog;
+	#[cfg(desktop)]
+	let added = d.added.take();
+	let Some(host) = d.pending.take().and_then(|h| app.session.resolve_host(h)) else {
+		return;
+	};
+	if host.link.state == HostState::Connected {
+		return;
+	}
+	let id = host.id;
+	#[cfg(desktop)]
+	if added == Some(host.instance()) {
+		app.session.disconnect_host(id);
+		return;
+	}
+	// Connecting saves a host only once it attached: a new one leaves nothing.
+	app.session.detach_host(id);
+}
+
+/// Cancel: a host not connected yet is dropped ([`drop_pending`]), a setup
+/// running stops.
 fn cancel_dialog(app: &mut Tern) {
 	#[cfg(desktop)]
 	setup::cancel(app);
@@ -2052,14 +2137,7 @@ fn cancel_dialog(app: &mut Tern) {
 	#[cfg(native)]
 	{
 		d.discover.take();
-		if let Some(id) = d.pending.take()
-			&& app
-				.session
-				.host(id)
-				.is_some_and(|h| h.link.state != HostState::Connected)
-		{
-			app.session.disconnect_host(id);
-		}
+		drop_pending(app);
 	}
 	close_shown(app);
 	app.render();
@@ -2086,13 +2164,17 @@ fn dialog_key(doc: &mut Document, ev: &mut Event) {
 	}
 }
 
-fn dialog_enter(app: &mut Tern) {
-	let verifying = app
-		.hosts
+/// Whether the host the dialog waits on has a key to verify.
+fn verifying(app: &Tern) -> bool {
+	app.hosts
 		.dialog
 		.pending
-		.and_then(|id| app.session.host(id))
-		.is_some_and(|h| matches!(h.link.state, HostState::Verify(_)));
+		.and_then(|host| app.session.resolve_host(host))
+		.is_some_and(|h| matches!(h.link.state, HostState::Verify(_)))
+}
+
+fn dialog_enter(app: &mut Tern) {
+	let verifying = verifying(app);
 	#[cfg(desktop)]
 	if !verifying && setup::showing(app) {
 		setup::enter(app);
@@ -2173,7 +2255,7 @@ pub fn open_url(app: &mut Tern, url: &str) -> bool {
 /// Waits on host `id` (automation: the dialog follows a staged host).
 pub fn follow(app: &mut Tern, id: HostId) {
 	app.hosts.dialog.error = None;
-	app.hosts.dialog.pending = Some(id);
+	app.hosts.dialog.pending = app.session.host(id).map(Host::instance);
 	sync_dialog(app);
 }
 
@@ -2220,12 +2302,26 @@ fn sync_dialog(app: &mut Tern) {
 	if !dialog_open(app) {
 		return;
 	}
-	let pending = app.hosts.dialog.pending;
-	let host = pending.and_then(|id| app.session.host(id));
+	let host = app
+		.hosts
+		.dialog
+		.pending
+		.and_then(|h| app.session.resolve_host(h));
+	if host.is_none() {
+		// It left the window: the next host in its slot is not the one the
+		// dialog waited on.
+		app.hosts.dialog.pending = None;
+		#[cfg(desktop)]
+		{
+			app.hosts.dialog.added = None;
+		}
+	}
 	if let Some(host) = host
 		&& host.link.state == HostState::Connected
 	{
 		let message = tr!("stage.hosts.connected_to", name = host.name.as_str());
+		#[cfg(native)]
+		let id = host.id;
 		#[cfg(desktop)]
 		setup::cancel(app);
 		app.hosts.dialog.pending = None;
@@ -2245,9 +2341,7 @@ fn sync_dialog(app: &mut Tern) {
 		// Connecting opened a new session there: its running ones may be
 		// what the user came for.
 		#[cfg(native)]
-		if let Some(id) = pending {
-			super::picker::offer_host_windows(app, id);
-		}
+		super::picker::offer_host_windows(app, id);
 		return;
 	}
 
@@ -2413,7 +2507,11 @@ fn grouped_print(print: &str) -> String {
 /// step.
 pub fn state(app: &Tern) -> serde_json::Value {
 	let dialog = dialog_open(app).then(|| {
-		let host = app.hosts.dialog.pending.and_then(|id| app.session.host(id));
+		let host = app
+			.hosts
+			.dialog
+			.pending
+			.and_then(|h| app.session.resolve_host(h));
 		#[cfg(desktop)]
 		let setup = setup::state(app);
 		#[cfg(not(desktop))]

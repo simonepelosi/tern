@@ -47,6 +47,7 @@ pub(super) enum Expr {
 	},
 	Not(Box<Self>),
 	Bin(Bin, Box<Self>, Box<Self>),
+	Logic(Bin, Vec<Self>),
 }
 
 impl Expr {
@@ -54,7 +55,7 @@ impl Expr {
 	pub(super) fn walk(&self, f: &mut impl FnMut(&Self)) {
 		f(self);
 		match self {
-			Self::Call { args, .. } => args.iter().for_each(|a| a.walk(f)),
+			Self::Call { args, .. } | Self::Logic(_, args) => args.iter().for_each(|a| a.walk(f)),
 			Self::Prop { base, .. } => base.walk(f),
 			Self::Index { base, index } => {
 				base.walk(f);
@@ -203,7 +204,7 @@ fn lex(s: &str) -> Result<Vec<(Tok, Range<usize>)>, Error> {
 /// Parses expression `s` (without `${{ }}`); errors say what and where.
 pub(super) fn parse(s: &str) -> Result<Expr, Error> {
 	let toks = lex(s)?;
-	let mut p = Parser { toks, at: 0, end: s.len() };
+	let mut p = Parser { toks, at: 0, end: s.len(), depth: 0 };
 	let e = p.or()?;
 	match p.toks.get(p.at) {
 		None => Ok(e),
@@ -212,12 +213,38 @@ pub(super) fn parse(s: &str) -> Result<Expr, Error> {
 }
 
 struct Parser {
-	toks: Vec<(Tok, Range<usize>)>,
-	at:   usize,
-	end:  usize,
+	toks:  Vec<(Tok, Range<usize>)>,
+	at:    usize,
+	end:   usize,
+	/// Nesting on entry, deepest branch on return. Count left-associated
+	/// chains too: they parse in a loop but are walked and dropped recursively.
+	depth: usize,
 }
 
 impl Parser {
+	fn nest(&mut self) -> Result<(), Error> {
+		const MAX_DEPTH: usize = 64;
+		if self.depth >= MAX_DEPTH {
+			return Err(("expression nested too deeply".into(), self.toks[self.at - 1].1.clone()));
+		}
+		self.depth += 1;
+		Ok(())
+	}
+
+	/// Wrap the left operand and give its sibling the same nesting budget.
+	fn rhs(
+		&mut self,
+		start: usize,
+		parse: fn(&mut Self) -> Result<Expr, Error>,
+	) -> Result<Expr, Error> {
+		self.nest()?;
+		let left = self.depth;
+		self.depth = start + 1;
+		let right = parse(self)?;
+		self.depth = self.depth.max(left);
+		Ok(right)
+	}
+
 	fn peek(&self) -> Option<&Tok> {
 		self.toks.get(self.at).map(|(t, _)| t)
 	}
@@ -246,22 +273,41 @@ impl Parser {
 	}
 
 	fn or(&mut self) -> Result<Expr, Error> {
-		let mut l = self.and()?;
-		while self.eat("||") {
-			l = Expr::Bin(Bin::Or, Box::new(l), Box::new(self.and()?));
-		}
-		Ok(l)
+		self.logic("||", Bin::Or, Self::and)
 	}
 
 	fn and(&mut self) -> Result<Expr, Error> {
-		let mut l = self.cmp()?;
-		while self.eat("&&") {
-			l = Expr::Bin(Bin::And, Box::new(l), Box::new(self.cmp()?));
+		self.logic("&&", Bin::And, Self::cmp)
+	}
+
+	// Adjacent && or || operands are siblings, not a left-deep binary tree.
+	fn logic(
+		&mut self,
+		token: &'static str,
+		op: Bin,
+		parse: fn(&mut Self) -> Result<Expr, Error>,
+	) -> Result<Expr, Error> {
+		let start = self.depth;
+		let first = parse(self)?;
+		if !self.eat(token) {
+			return Ok(first);
 		}
-		Ok(l)
+		self.nest()?;
+		let mut deepest = self.depth;
+		let mut terms = vec![first];
+		loop {
+			self.depth = start + 1;
+			terms.push(parse(self)?);
+			deepest = deepest.max(self.depth);
+			if !self.eat(token) {
+				self.depth = deepest;
+				return Ok(Expr::Logic(op, terms));
+			}
+		}
 	}
 
 	fn cmp(&mut self) -> Result<Expr, Error> {
+		let start = self.depth;
 		let mut l = self.unary()?;
 		loop {
 			let op = match self.peek() {
@@ -274,17 +320,20 @@ impl Parser {
 				_ => return Ok(l),
 			};
 			self.at += 1;
-			l = Expr::Bin(op, Box::new(l), Box::new(self.unary()?));
+			l = Expr::Bin(op, Box::new(l), Box::new(self.rhs(start, Self::unary)?));
 		}
 	}
 
 	fn unary(&mut self) -> Result<Expr, Error> {
 		if self.eat("!") {
+			self.nest()?;
 			return Ok(Expr::Not(Box::new(self.unary()?)));
 		}
+		let start = self.depth;
 		let mut e = self.primary()?;
 		loop {
 			if self.eat(".") {
+				self.nest()?;
 				let span = self.here();
 				let name = match self.peek() {
 					Some(Tok::Ident(n)) => n.clone(),
@@ -295,9 +344,10 @@ impl Parser {
 				e = Expr::Prop { base: Box::new(e), name, span };
 			} else if self.eat("[") {
 				let index = if self.eat("*") {
+					self.nest()?;
 					Expr::Str("*".into())
 				} else {
-					self.or()?
+					self.rhs(start, Self::or)?
 				};
 				self.expect("]")?;
 				e = Expr::Index { base: Box::new(e), index: Box::new(index) };
@@ -317,6 +367,7 @@ impl Parser {
 			Tok::Num(n) => Expr::Num(n),
 			Tok::Str(s) => Expr::Str(s),
 			Tok::Punct("(") => {
+				self.nest()?;
 				let e = self.or()?;
 				self.expect(")")?;
 				e
@@ -327,11 +378,17 @@ impl Parser {
 				"true" => Expr::Bool(true),
 				"false" => Expr::Bool(false),
 				_ if self.eat("(") => {
+					self.nest()?;
+					let start = self.depth;
+					let mut deepest = start;
 					let mut args = Vec::new();
 					if !self.eat(")") {
 						loop {
+							self.depth = start;
 							args.push(self.or()?);
+							deepest = deepest.max(self.depth);
 							if self.eat(")") {
+								self.depth = deepest;
 								break;
 							}
 							self.expect(",")?;
@@ -398,11 +455,16 @@ fn compare(e: &Expr) -> Option<(Bin, String, &str)> {
 
 fn words(e: &Expr) -> Option<String> {
 	match e {
-		Expr::Bin(op @ (Bin::And | Bin::Or), l, r) => {
-			let (l, r) = (words(l)?, words(r)?);
-			let r = r.strip_prefix("only ").map_or(r.as_str(), |r| r);
-			let joint = if *op == Bin::And { "and" } else { "or" };
-			return Some(format!("{l} {joint} {r}"));
+		Expr::Logic(op, terms) => {
+			let (first, rest) = terms.split_first()?;
+			let mut text = words(first)?;
+			let joint = if *op == Bin::And { " and " } else { " or " };
+			for term in rest {
+				let tail = words(term)?;
+				text.push_str(joint);
+				text.push_str(tail.strip_prefix("only ").unwrap_or(&tail));
+			}
+			return Some(text);
 		},
 		Expr::Bool(false) => return Some("never".into()),
 		Expr::Bool(true) => return Some("always".into()),

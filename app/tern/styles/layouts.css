@@ -1104,6 +1104,10 @@
 		#tabbar :is(.tn-session-tab, .tn-host-tab) {
 			height: 24px;
 		}
+		/* concentric with the picture's ring, 1px inside the pill's end */
+		&.tabs-h #tabbar .tn-peers {
+			border-radius: calc(var(--tb-in-h) / 2 - 1px);
+		}
 		.tb-sp {
 			display: none;
 		}

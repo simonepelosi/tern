@@ -220,6 +220,7 @@ final class LiveUpdate {
         switch (key) {
             case "channel": return context.getString(R.string.live_channel);
             case "allow": return context.getString(R.string.live_allow);
+            case "allow_session": return context.getString(R.string.live_allow_session);
             case "deny": return context.getString(R.string.live_deny);
             case "ask": return context.getString(R.string.live_ask);
             case "working_title": return context.getString(R.string.live_working_title);
@@ -313,7 +314,7 @@ final class LiveUpdate {
                         labels.get("allow", 0)));
                 if (state.askInfo != null && state.askInfo.scopes) {
                     builder.addAction(answer(context, grant, state.ask, "allow-session",
-                            "Allow session"));
+                            labels.get("allow_session", 0)));
                 }
                 builder.addAction(answer(context, grant, state.ask, "deny",
                         labels.get("deny", 0)));

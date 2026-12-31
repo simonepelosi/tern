@@ -27,9 +27,13 @@ use super::engine::{Clock, Tick};
 #[cfg(target_os = "linux")]
 use super::wpe::gpu_disabled;
 use super::{
-	engine::{Buttons, Caps, Dmabuf, Format, Frame, Input, Plane, Shm, Sink, TouchPhase, WheelStep},
+	engine::{
+		Buttons, Caps, Dmabuf, Format, Frame, Input, Plane, Shm, Sink, TouchPhase, WheelStep,
+		second_end,
+	},
 	glib::{self, GError, Glib, ObjectClass},
 	now,
+	webkit::line_step,
 	wpe::ObjectNew,
 };
 #[cfg(target_os = "linux")]
@@ -75,6 +79,8 @@ api! {
 		fn wpe_clipboard_content_unref(*mut c_void);
 		fn wpe_drm_device_new(*const c_char, *const c_char) -> *mut c_void;
 		fn wpe_view_get_toplevel(*mut c_void) -> *mut c_void;
+		fn wpe_view_get_width(*mut c_void) -> c_int;
+		fn wpe_view_get_height(*mut c_void) -> c_int;
 		fn wpe_view_resized(*mut c_void, c_int, c_int);
 		fn wpe_view_set_visible(*mut c_void, c_int);
 		fn wpe_view_map(*mut c_void);
@@ -305,8 +311,6 @@ const MOUSE_AND_KEYBOARD: c_uint = 1 | 2;
 /// What WebKit multiplies a mouse's precise scroll deltas by (libwpe took
 /// them as they were).
 const SCROLL_MULTIPLIER: f64 = 2.5;
-/// CSS px a wheel tick scrolls (WebKit's `Scrollbar::pixelsPerLineStep`).
-const TICK_PIXELS: f64 = 40.0;
 /// The view's data key for its page's [`State`].
 const STATE_KEY: &CStr = c"stencil-wpe-page";
 
@@ -1302,10 +1306,19 @@ impl Surface {
 
 	/// Feeds `input` (device px) to the page (CSS px).
 	pub fn input(&self, input: &Input) {
+		let time = (now() * 1000.0) as u64 as u32;
+		self.dispatch(input, time);
+		if let Input::Scroll { x, y, held, step: step @ WheelStep::End, .. } = *input {
+			let held = second_end(held);
+			self.dispatch(&Input::Scroll { x, y, dx: 0.0, dy: 0.0, held, step }, time);
+		}
+	}
+
+	/// Hands the view the event `input` makes at `time` (ms).
+	fn dispatch(&self, input: &Input, time: u32) {
 		let api = &self.state.shared.api;
 		let view = self.state.view;
 		let scale = self.scale.get();
-		let time = (now() * 1000.0) as u64 as u32;
 		// SAFETY: every constructor takes the live view and plain values,
 		// and returns a new event, handed to the view and released below.
 		let event = unsafe {
@@ -1374,18 +1387,9 @@ impl Surface {
 					)
 				},
 				Input::Scroll { x, y, dx, dy, held, step } => {
-					// WebKit's wheel deltas point the other way (content
-					// moving): in a gesture CSS px over its multiplier,
-					// outside one wheel ticks; a gesture ends with a
-					// zero-delta stop.
-					let delta = |d: f64, unit: f64| -d / scale / unit;
-					let ((dx, dy), precise, stop) = match step {
-						WheelStep::Gesture => {
-							((delta(dx, SCROLL_MULTIPLIER), delta(dy, SCROLL_MULTIPLIER)), 1, 0)
-						},
-						WheelStep::End => ((0.0, 0.0), 1, 1),
-						WheelStep::Notch => ((delta(dx, TICK_PIXELS), delta(dy, TICK_PIXELS)), 0, 0),
-					};
+					let axis = |d: f64, view: c_int| wheel_delta(step, d / scale, f64::from(view));
+					let dx = axis(dx, (api.wpe_view_get_width)(view));
+					let dy = axis(dy, (api.wpe_view_get_height)(view));
 					(api.wpe_event_scroll_new)(
 						view,
 						SOURCE_MOUSE,
@@ -1393,8 +1397,8 @@ impl Surface {
 						modifiers(held, self.buttons.get()),
 						dx,
 						dy,
-						precise,
-						stop,
+						c_int::from(step != WheelStep::Notch),
+						c_int::from(step == WheelStep::End),
 						x / scale,
 						y / scale,
 					)
@@ -1484,9 +1488,30 @@ const fn modifiers(held: Held, buttons: Buttons) -> c_uint {
 	bits
 }
 
+/// The delta of a `WPEEvent` that scrolls a page by `px` CSS px along an axis
+/// its view is `view` CSS px long on. WebKit's deltas point the other way
+/// (content moving): in a gesture CSS px over its multiplier, outside one
+/// wheel ticks; a gesture ends without travel.
+fn wheel_delta(step: WheelStep, px: f64, view: f64) -> f64 {
+	match step {
+		WheelStep::Gesture => -px / SCROLL_MULTIPLIER,
+		WheelStep::End => 0.0,
+		WheelStep::Notch => -px / line_step(view),
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_scroll_travels_its_own_distance_whatever_its_step() {
+		// WebKit scales a gesture's deltas by 2.5 and, on an 800 px tall
+		// view, a notch's by 86 (800^(2/3) = 86.2).
+		assert!((wheel_delta(WheelStep::Gesture, 53.0, 800.0) * 2.5 + 53.0).abs() < 1e-9);
+		assert!((wheel_delta(WheelStep::Notch, 53.0, 800.0) * 86.0 + 53.0).abs() < 1e-9);
+		assert!((wheel_delta(WheelStep::Notch, -53.0, 1080.0) * 105.0 - 53.0).abs() < 1e-9);
+	}
 
 	#[test]
 	fn write_text_and_html_and_custom_flavors_extract_into_clipboard_data() {

@@ -12,6 +12,7 @@ use std::{collections::BTreeMap, num::NonZeroU32};
 
 use bytes::Bytes;
 use stencil_color::Rgb8;
+use stencil_hash::HashMap;
 use stencil_term::{PromptStyle, SurfaceEnv, Theme};
 #[cfg(native)]
 use stencil_textbuf::encoding::{Encoding, Eol, Meta as TextMeta};
@@ -108,7 +109,7 @@ pub fn state_v7(bytes: &[u8]) -> Result<State, DecodeError> {
 		})
 		.collect::<Result<_, _>>()?;
 	d.end()?;
-	Ok(State { next_block, layouts, theme, surfaces, panes })
+	Ok(State { next_block, layouts, theme, surfaces, panes, showing: HashMap::default() })
 }
 
 /// The header of a `TFJ1` hot-exit journal: the file's path, the text

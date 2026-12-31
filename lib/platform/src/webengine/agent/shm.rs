@@ -33,7 +33,7 @@ use stencil_thread::{Builder, Qos, Wake};
 use super::Incoming;
 use crate::{
 	PointerButton, WebPatch, WebRect,
-	webengine::engine::{Input, TouchPhase, WheelStep},
+	webengine::engine::{Input, TouchPhase, WheelStep, second_end},
 };
 
 /// Binary arena magic (`"ABSHM001"`).
@@ -706,20 +706,50 @@ impl ShmArena {
 		}
 	}
 
-	/// Pushes one raw [`ShmInputEvent`] (and optional UTF-8 text payload) into
-	/// the lock-free input ring. Returns `false` if the ring is full or closed.
-	pub fn push_raw_input(&self, mut event: ShmInputEvent, text: &[u8]) -> bool {
+	/// The write index of an open input ring with room for `count` entries.
+	/// A full one counts them as dropped and wakes the host to drain it.
+	fn input_room(&self, count: u32) -> Option<u64> {
 		if !self.alive() || (self.flags & FLAG_INPUT) == 0 {
-			return false;
+			return None;
 		}
 		let hdr = self.header();
 		let write_idx = hdr.input_write_idx.load(Ordering::Relaxed);
 		let read_idx = hdr.input_read_idx.load(Ordering::Acquire);
-		if write_idx.wrapping_sub(read_idx) >= INPUT_RING_CAPACITY as u64 {
-			hdr.dropped_inputs.fetch_add(1, Ordering::Relaxed);
+		let room = (INPUT_RING_CAPACITY as u64).saturating_sub(write_idx.wrapping_sub(read_idx));
+		if room < u64::from(count) {
+			hdr.dropped_inputs.fetch_add(count, Ordering::Relaxed);
 			self.signal_host(true);
-			return false;
+			return None;
 		}
+		Some(write_idx)
+	}
+
+	/// Writes `events` from `write_idx` on, where [`input_room`](Self::input_room)
+	/// found room for them, and hands them to the host all at once.
+	fn publish_inputs(&self, write_idx: u64, events: &[ShmInputEvent]) {
+		let mut next = write_idx;
+		for event in events {
+			let slot = (next as usize) & (INPUT_RING_CAPACITY - 1);
+			// SAFETY: SPSC writer owns `slot` until `input_write_idx` advances
+			// with Release ordering.
+			unsafe {
+				ptr::write(self.input_ring_ptr().add(slot), *event);
+			}
+			next = next.wrapping_add(1);
+		}
+		let hdr = self.header();
+		hdr.input_write_idx.store(next, Ordering::Release);
+		hdr.activity_seq.fetch_add(1, Ordering::Release);
+		self.signal_host(false);
+	}
+
+	/// Pushes one raw [`ShmInputEvent`] (and optional UTF-8 text payload) into
+	/// the lock-free input ring. Returns `false` if the ring is full or closed.
+	pub fn push_raw_input(&self, mut event: ShmInputEvent, text: &[u8]) -> bool {
+		let Some(write_idx) = self.input_room(1) else {
+			return false;
+		};
+		let hdr = self.header();
 
 		if !text.is_empty() {
 			let len = text.len().min(TEXT_RING_BYTES).min(usize::from(u16::MAX));
@@ -751,16 +781,7 @@ impl ShmArena {
 			event.text_len = len as u16;
 		}
 
-		let slot = (write_idx as usize) & (INPUT_RING_CAPACITY - 1);
-		// SAFETY: SPSC writer owns `slot` until `input_write_idx` advances with
-		// Release ordering.
-		unsafe {
-			ptr::write(self.input_ring_ptr().add(slot), event);
-		}
-		hdr.input_write_idx
-			.store(write_idx.wrapping_add(1), Ordering::Release);
-		hdr.activity_seq.fetch_add(1, Ordering::Release);
-		self.signal_host(false);
+		self.publish_inputs(write_idx, &[event]);
 		true
 	}
 
@@ -826,21 +847,27 @@ impl ShmArena {
 					WheelStep::End => (1, INPUT_FLAG_PRECISE | INPUT_FLAG_STOP),
 					WheelStep::Notch => (2, 0),
 				};
-				self.push_raw_input(
-					ShmInputEvent {
-						kind: KIND_WHEEL,
-						action,
-						modifiers: mods(*held),
-						timestamp_us: ts,
-						x: x / scale,
-						y: y / scale,
-						dx: dx / scale,
-						dy: dy / scale,
-						flags,
-						..ShmInputEvent::default()
-					},
-					&[],
-				)
+				let event = ShmInputEvent {
+					kind: KIND_WHEEL,
+					action,
+					modifiers: mods(*held),
+					timestamp_us: ts,
+					x: x / scale,
+					y: y / scale,
+					flags,
+					..ShmInputEvent::default()
+				};
+				if *step != WheelStep::End {
+					let (dx, dy) = (dx / scale, dy / scale);
+					return self.push_raw_input(ShmInputEvent { dx, dy, ..event }, &[]);
+				}
+				// Published together: the host never drains one end alone.
+				let Some(write_idx) = self.input_room(2) else {
+					return false;
+				};
+				let second = ShmInputEvent { modifiers: mods(second_end(*held)), ..event };
+				self.publish_inputs(write_idx, &[event, second]);
+				true
 			},
 			Input::Key { code, sym, pressed, text, held } => {
 				if let Some(text) = text.as_deref().filter(|t| t.chars().nth(1).is_some()) {
@@ -1731,6 +1758,39 @@ mod tests {
 		}
 		assert_eq!(std::str::from_utf8(&text).unwrap(), "hello 世界");
 
+		arena.close();
+	}
+
+	#[test]
+	fn a_scroll_gesture_ends_twice_without_travel() {
+		let (tx, _rx) = flume::unbounded();
+		let arena =
+			ShmArena::create(1, FLAG_INPUT, 60, tx, Wake::Noop).expect("shm arena should allocate");
+		let held = Held::default();
+		let step = WheelStep::End;
+		let end = Input::Scroll { x: 8.0, y: 4.0, dx: 7.0, dy: 9.0, held, step };
+		let hdr = arena.header();
+		assert!(arena.push_input(&end, 2.0));
+		assert_eq!(hdr.input_write_idx.load(Ordering::Acquire), 2);
+		// SAFETY: reading the two entries just written.
+		let ends = unsafe { [0, 1].map(|n| ptr::read(arena.input_ring_ptr().add(n))) };
+		for end in ends {
+			assert_eq!((end.kind, end.x, end.y), (KIND_WHEEL, 4.0, 2.0));
+			assert_eq!((end.dx, end.dy), (0.0, 0.0));
+			assert_ne!(end.flags & INPUT_FLAG_STOP, 0);
+		}
+		assert_eq!(ends[0].timestamp_us, ends[1].timestamp_us);
+		assert_ne!(ends[0].modifiers, ends[1].modifiers);
+		// With room for one, neither goes in.
+		let full = INPUT_RING_CAPACITY as u64 - 1;
+		hdr.input_write_idx.store(full, Ordering::Release);
+		assert!(!arena.push_input(&end, 2.0));
+		assert_eq!(hdr.input_write_idx.load(Ordering::Acquire), full);
+		assert_eq!(hdr.dropped_inputs.load(Ordering::Relaxed), 2);
+		// Nor past a read index the host put ahead of the written one.
+		hdr.input_read_idx.store(full + 1, Ordering::Release);
+		assert!(!arena.push_input(&end, 2.0));
+		assert_eq!(hdr.input_write_idx.load(Ordering::Acquire), full);
 		arena.close();
 	}
 

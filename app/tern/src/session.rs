@@ -214,6 +214,9 @@ pub struct Session {
 	/// settings include: those up to its own last save or the last it took
 	/// on ([`Self::follow_saved`]).
 	saves_seen:            u64,
+	/// The settings this window loaded, adopted or last queued.
+	#[cfg(native)]
+	preferences:           crate::settings::Preferences,
 	/// The private home an ephemeral session's programs run in, removed
 	/// with the session ([`stencil_login::home`], [`home_dir`],
 	/// [`scratch_dir`]).
@@ -735,6 +738,8 @@ impl Session {
 			stage_size: stencil_math::Size::new(1.0, 1.0),
 			window_chrome: settings.window_chrome(),
 			files_landing: false,
+			#[cfg(native)]
+			preferences: crate::settings::Preferences::from(&settings),
 			settings,
 			themes,
 			out: Outbox {
@@ -760,6 +765,7 @@ impl Session {
 				window_reload: None,
 				named_media: Vec::new(),
 				reattached: Vec::new(),
+				removed_hosts: Vec::new(),
 			},
 			filters: NotificationFilters::default(),
 			#[cfg(native)]
@@ -1800,7 +1806,7 @@ impl Session {
 		}
 		// The daemon (local or remote) already validates the directory and
 		// falls back to its home, for plugin blocks as well as programs.
-		let cwd = if daemon.is_some() || !here || pane.dir.path.is_dir() {
+		let cwd = if daemon.is_some() || !here || stencil_os::path::enterable_dir(&pane.dir.path) {
 			pane.dir.path.clone()
 		} else {
 			home_dir()
@@ -1816,6 +1822,8 @@ impl Session {
 		let shell = pane.agent.command.is_none() && pane.plugin.is_none();
 		let reopens = pane.reopens.take();
 		if let Some(daemon) = daemon {
+			// A restart leaves the pane as kept as it was; a new pane is not kept.
+			let keep_open = replace && daemon.keeps_open(hosts::native(id));
 			let spawn = crate::daemon::wire::Spawn {
 				pane: hosts::native(id),
 				cwd: stencil_files::proto::path_string(&cwd),
@@ -1824,7 +1832,7 @@ impl Session {
 				cols,
 				rows,
 				theme: Some(Box::new(colors)),
-				keep_open: false,
+				keep_open,
 				prompt,
 				plugin: pane
 					.plugin
@@ -4559,6 +4567,10 @@ impl Session {
 	pub fn reload_settings(&mut self) {
 		if !self.ephemeral {
 			self.settings = Settings::load();
+			#[cfg(native)]
+			{
+				self.preferences = crate::settings::Preferences::from(&self.settings);
+			}
 		}
 		self.apply_reloaded();
 	}
@@ -4569,6 +4581,10 @@ impl Session {
 	pub fn follow_saved(&mut self) -> Option<Settings> {
 		let (saves, settings) = crate::settings::saved_since(self.saves_seen)?;
 		self.saves_seen = saves;
+		#[cfg(native)]
+		{
+			self.preferences = crate::settings::Preferences::from(&settings);
+		}
 		let old = std::mem::replace(&mut self.settings, settings);
 		self.apply_reloaded();
 		Some(old)
@@ -4663,7 +4679,11 @@ impl Session {
 		if self.ephemeral {
 			return;
 		}
-		if let Err(error) = self.settings.save(self.wakes.wake.clone()) {
+		if let Err(error) = self.settings.save(
+			#[cfg(native)]
+			&mut self.preferences,
+			self.wakes.wake.clone(),
+		) {
 			tracing::error!(error = %error, "cannot save session settings");
 			self.out.toasts.push(unsaved_toast(error.to_string()));
 		}
@@ -4884,7 +4904,7 @@ pub use procs::ProcsBlock;
 pub use profiler::ProfileBlock;
 pub use screen::{ScreenBlock, ScreenCodec, ScreenKeys, ScreenQuality};
 pub use sqlite::SqliteBlock;
-pub use web::{BrowserCall, Caller, DRIVES_PAGES, Dock};
+pub use web::{BrowserCall, Caller, DRIVES_PAGES, Dock, SHOWS_PAGES};
 pub use workplane::WorkplaneBlock;
 
 /// What the first space is called.

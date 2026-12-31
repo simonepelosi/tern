@@ -13949,6 +13949,9 @@ vi = "Nhập tên máy chủ hoặc chọn một cái bên dưới"
 zh-Hans = "输入主机名，或从下方选择"
 zh-Hant = "輸入主機名，或從下方選擇"
 
+[blocks.hosts.update_already_under_way]
+en = "Another update of this host is under way."
+
 [blocks.hosts.update_failed_why]
 en = "Update failed: {why}"
 ar = "فشل التحديث: {why}"

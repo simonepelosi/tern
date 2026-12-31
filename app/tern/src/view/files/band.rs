@@ -237,23 +237,24 @@ pub fn fit(app: &mut Tern) {
 		}
 	}
 	// Measured once the pane's room is the stage's (`sync_width`), not in
-	// a frame between the pane turning on and its sync.
+	// a frame between the pane turning on and its sync. Read from the round's
+	// committed layout (`rect_now`) so pending writes from `stage::fit` do
+	// not trigger extra synchronous style+layout flushes mid-`view_fit`.
 	if now_here && app.tree.open && super::shows(app) && views(app) {
 		let lead = tabbar::lead(app);
-		let children = app.ui.children(lead).to_vec();
-		let mut start = app.ui.rect(lead).raw().x;
+		let mut start = app.ui.rect_now(lead).raw().x;
 		// Its buttons, not the session hairline (`::after`), which stands
 		// past the room.
-		for n in children {
+		for &n in app.ui.children(lead) {
 			if n != root && n != at && app.ui.node(n).pseudo.is_none() && app.ui.rendered(n) {
-				let r = app.ui.rect(n).raw();
+				let r = app.ui.rect_now(n).raw();
 				if r.w > 0.0 {
 					start = start.max(r.x + r.w);
 				}
 			}
 		}
-		let end = app.ui.rect(at).raw().x;
-		let need = app.ui.rect(root).raw().w - 0.5;
+		let end = app.ui.rect_now(at).raw().x;
+		let need = app.ui.rect_now(root).raw().w - 0.5;
 		// The name's frame shows `shown` of its `full` width now.
 		let (shown, full) = name.unwrap_or_default();
 		let whole = end - start - TO * zoom - (full - shown);
@@ -309,7 +310,7 @@ fn fits_header(app: &mut Tern, zoom: f32) -> bool {
 		0.0
 	};
 	let need = HEAD_NAME + host + HEAD_GAP + tools as f32 * HEAD_TOOL;
-	ui.rect(segments).raw().x - ui.rect(name).raw().x >= need * zoom
+	ui.rect_now(segments).raw().x - ui.rect_now(name).raw().x >= need * zoom
 }
 
 /// Gives the band's room (files-layout.css) the lead's width from the last
@@ -348,10 +349,10 @@ fn name_frame(app: &Tern) -> Option<NodeId> {
 
 /// The session button's name frame ([`name_frame`]): the width it shows now
 /// and the name's own with its room, viewport px.
-fn session_name(app: &mut Tern) -> Option<(f32, f32)> {
+fn session_name(app: &Tern) -> Option<(f32, f32)> {
 	let frame = name_frame(app)?;
 	let name = app.ui.children(frame).first().copied()?;
-	let shown = app.ui.rect(frame).raw().w;
-	let full = app.ui.rect(name).raw().w + NAME_ROOM * zoom::factor(app);
+	let shown = app.ui.rect_now(frame).raw().w;
+	let full = app.ui.rect_now(name).raw().w + NAME_ROOM * zoom::factor(app);
 	Some((shown, full))
 }

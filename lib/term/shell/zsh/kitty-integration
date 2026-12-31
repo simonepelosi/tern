@@ -191,7 +191,8 @@ _ksi_mark_prompt() {
 
 # With `TERN_LENSES=1`, the variables that keep command line `$1` from paging
 # or redrawing its progress, as name/value pairs in `reply`, so Tern can show
-# its output natively. Lines with pipes, lists or redirections get none.
+# its output natively. Lines with pipes, lists or redirections get none, nor do
+# commands whose lens is off (`TERN_LENSES_OFF`).
 _ksi_hints() {
 	'builtin' 'setopt' local_options extended_glob
 	reply=()
@@ -207,7 +208,7 @@ _ksi_hints() {
 			shift w
 		fi
 	done
-	'builtin' 'local' prog=${w[1]:t}
+	'builtin' 'local' prog=${w[1]:t} lens=
 	# `sudo -v` or a bare `env` leaves no words: `shift` would complain.
 	(( $#w )) && shift w
 	case $prog in
@@ -222,11 +223,15 @@ _ksi_hints() {
 				[[ $w[1] == -[Cc] ]] && shift w
 				(( $#w )) && shift w
 			done
-			if [[ $w[1] == diff ]]; then
-				_ksi_ext_diff $w[2,-1] || reply=(GIT_PAGER cat)
-			elif [[ $w[1] == (log|show|branch|tag|stash|reflog|blame|shortlog|grep|ls-files|ls-tree) ]]; then
-				reply=(GIT_PAGER cat)
-			fi
+			case ${w[1]-} in
+				diff)
+					lens=git.diff
+					_ksi_ext_diff $w[2,-1] || reply=(GIT_PAGER cat) ;;
+				log|show|branch|tag|stash|reflog|blame|shortlog)
+					lens=git.$w[1] reply=(GIT_PAGER cat) ;;
+				grep) lens=search.grep reply=(GIT_PAGER cat) ;;
+				ls-files|ls-tree) lens=git.files reply=(GIT_PAGER cat) ;;
+			esac
 			;;
 		jj)
 			while (( $#w )) && [[ $w[1] == -* ]]; do
@@ -235,20 +240,30 @@ _ksi_hints() {
 					(( $#w > 1 )) && shift w
 				shift w
 			done
-			[[ ${w[1]-} == (st|status|log|diff) ]] && reply=(JJ_PAGER cat)
+			case ${w[1]-} in
+				st|status) lens=jj.status reply=(JJ_PAGER cat) ;;
+				log|diff) lens=jj.$w[1] reply=(JJ_PAGER cat) ;;
+			esac
 			;;
-		gh) reply=(GH_PAGER cat) ;;
-		man) reply=(MANPAGER cat) ;;
-		systemctl|journalctl) reply=(SYSTEMD_PAGER cat) ;;
-		aws) reply=(AWS_PAGER '') ;;
-		bat) reply=(BAT_PAGING never) ;;
-		psql) reply=(PSQL_PAGER cat) ;;
-		ls) reply=(CLICOLOR 1) ;;
+		gh)
+			reply=(GH_PAGER cat)
+			case "${w[1]-} ${w[2]-}" in
+				'pr list'|'issue list'|'run list'|'repo list'|'release list') lens=gh.list ;;
+				'pr view'|'issue view'|'run view'|'pr checks') lens=gh.view ;;
+			esac
+			;;
+		man) lens=docs.man reply=(MANPAGER cat) ;;
+		systemctl|journalctl) lens=docs.systemd reply=(SYSTEMD_PAGER cat) ;;
+		aws) lens=cloud.json reply=(AWS_PAGER '') ;;
+		bat) lens=view.file reply=(BAT_PAGING never) ;;
+		psql) lens=view.sql reply=(PSQL_PAGER cat) ;;
+		ls) lens=files.ls reply=(CLICOLOR 1) ;;
 		docker)
 			[[ $w[1] == build || ( $w[1] == (compose|buildx) && $w[2] == build ) ]] &&
-				reply=(BUILDKIT_PROGRESS plain)
+				lens=docker.build reply=(BUILDKIT_PROGRESS plain)
 			;;
 	esac
+	[[ -z $lens || " ${TERN_LENSES_OFF-} " != *" $lens "* ]] || reply=()
 }
 
 # Whether `git diff` with arguments `$@` runs an external diff tool
@@ -345,7 +360,7 @@ _ksi_resume() {
 		cmdline=${(j: :)${(@q)args}}
 		(( _ksi_marks )) && _ksi_command_start "$cmdline"
 		_ksi_hint "$cmdline"
-		_ksi_set_title "$cmdline"
+		# Keep the restored title until the resumed program sets its own.
 		_ksi_set_cursor $'\e[2 q'
 		( 'builtin' 'exec' -a "${args[1]}" -- "$resolved" "${args[@]:1}" )
 		rcode=$?
@@ -442,7 +457,7 @@ _ksi_precmd() {
 	fi
 	(( _ksi_running = 0 ))
 	_ksi_report_cwd
-	_ksi_set_title "$PWD"
+	[[ -n ${_ksi_resume_file-} ]] || _ksi_set_title "$PWD"
 	_ksi_set_cursor $'\e[5 q'
 	_ksi_mark_prompt $percent
 	if [[ -n ${_ksi_resume_file-} ]] && ! 'builtin' 'zle'; then

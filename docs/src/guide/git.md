@@ -84,9 +84,10 @@ In a git block or the Files pane's git tabs:
 | ⌘B (Ctrl+B) | New branch |
 
 Settings › Git sets fetching, how history and diffs show, your commit
-identity, SSH and signing, git notifications, an external editor and the
-git executable. Large file storage and Sparse checkout apply to the
-repository in focus.
+identity, SSH and signing, git notifications and the git executable.
+Large file storage and Sparse checkout apply to the repository in focus.
+**Open in external editor** uses the [external editor](files.md#external-editor)
+set in Settings › Files & Editor.
 
 **Fast-forward the default branch** (Settings › Git, off by default) keeps
 the checkouts your panes and git blocks work in current: after each

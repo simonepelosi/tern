@@ -578,6 +578,9 @@ fn event_json(event: &Event) -> Value {
 			"chars": chars, "mods": mods(m), "repeat": repeat, "down": down,
 		}),
 		Event::Text(text) => json!({ "kind": "text", "text": text }),
+		Event::ReplaceText { suffix, text } => {
+			json!({ "kind": "replace-text", "suffix": suffix, "text": text })
+		},
 		Event::Preedit { text, cursor } => {
 			json!({ "kind": "preedit", "text": text, "cursor": cursor })
 		},

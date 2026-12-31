@@ -39,6 +39,16 @@ impl std::error::Error for GpuEnvError {}
 ///
 /// [`GpuEnvError::Preference`] when `STENCIL_GPU` names no preference.
 pub fn gpu_options(app: GpuOptions) -> Result<GpuOptions, GpuEnvError> {
+	// The emulator's Vulkan driver can deadlock while one thread creates an
+	// image and another destroys a shader module: a window's first frames and
+	// the pipelines left for after it opens.
+	#[cfg(target_os = "android")]
+	let app = GpuOptions {
+		defer_pipelines: app
+			.defer_pipelines
+			.or_else(|| stencil_platform::android::emulator().then_some(false)),
+		..app
+	};
 	Ok(GpuOptions {
 		choice: gpu_preference()?.unwrap_or(app.choice),
 		split_frame_data: forced("STENCIL_GPU_SPLIT"),

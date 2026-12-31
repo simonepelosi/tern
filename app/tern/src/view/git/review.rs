@@ -468,6 +468,36 @@ pub fn open(app: &mut Tern, root: &Place, source: Option<ReviewSource>) {
 	}
 }
 
+/// Shows working-tree file `request` in the review of `root`'s working tree
+/// glimpsed over the tab, on the side the file is from: where a click on a
+/// Changes tab row goes while that review is up, instead of a diff glimpsed
+/// in its place. False, nothing changed, without such a review.
+pub(in crate::view::git) fn show(
+	app: &mut Tern,
+	root: &Place,
+	request: &DiffRequest,
+	mode: OpenMode,
+) -> bool {
+	let Some(side) = [Side::Unstaged, Side::Staged]
+		.into_iter()
+		.find(|side| side.scope() == request.scope)
+	else {
+		return false;
+	};
+	let Some(id) = app.session.glimpse().map(|g| g.pane).filter(|&id| {
+		is(app, id) && source_of(app, id).is_none() && git::root(app, id).as_ref() == Some(root)
+	}) else {
+		return false;
+	};
+	if let Some(view) = git::view_mut(app, id) {
+		view.review.side = Some(side);
+	}
+	git::with_repo(app, id, |repo, _| repo.open_file(request.clone(), mode));
+	diff::focus(app, id);
+	app.render();
+	true
+}
+
 /// Syncs review `id` with its repository once it was read: picks the side,
 /// asks for its source's files, keeps a file open while the review has
 /// focus ([`follow`]), and rebuilds the sheet when its files changed.

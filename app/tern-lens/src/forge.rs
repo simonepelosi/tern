@@ -315,9 +315,9 @@ fn gh_checks(lines: &[OutputLine], status: Option<i32>, _ctx: &Ctx) -> Option<No
 		return None;
 	}
 	let (text, t) = match counts {
-		[_, f, _] if f > 0 => (format!("{f} failing"), "error"),
-		[_, 0, p] if p > 0 => (format!("{p} pending"), "pending"),
-		[s, ..] => (format!("{s} passed"), "success"),
+		[_, f, _] if f > 0 => (stencil_i18n::tr!("forge.failing", count = f), "error"),
+		[_, 0, p] if p > 0 => (stencil_i18n::tr!("forge.pending", count = p), "pending"),
+		[s, ..] => (stencil_i18n::tr!("forge.passed", count = s), "success"),
 	};
 	let head = vec![span(
 		summary.unwrap_or_else(|| stencil_i18n::tr!("forge.checks").into_owned()),
@@ -598,16 +598,16 @@ fn jj_status(lines: &[OutputLine], status: Option<i32>, ctx: &Ctx) -> Option<Nod
 	let mut out = Vec::new();
 	if !changes.is_empty() {
 		let mut badges = Vec::new();
-		for (k, name, t) in [
-			("M", "modified", "warning"),
-			("A", "added", "success"),
-			("D", "deleted", "error"),
-			("R", "renamed", "info"),
-			("C", "copied", "info"),
+		for (k, key, t) in [
+			("M", "forge.modified", "warning"),
+			("A", "forge.added", "success"),
+			("D", "forge.deleted", "error"),
+			("R", "forge.renamed", "info"),
+			("C", "forge.copied", "info"),
 		] {
 			let n = changes.iter().filter(|(c, _)| *c == k).count();
 			if n > 0 {
-				badges.push(build::badge(format!("{n} {name}"), t));
+				badges.push(build::badge(stencil_i18n::tr!(key, count = n), t));
 			}
 		}
 		let mut tail = Vec::new();

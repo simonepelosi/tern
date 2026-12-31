@@ -30,6 +30,11 @@
 //! it last showed, with the keyboard. A focused page never idles. A page that
 //! fails to load ([`WebEvent::Failed`]) shows the card with the message.
 //!
+//! **A screen anew.** When the document is read again from a snapshot (a
+//! window whose link fell behind or came back) the view starts over, but the
+//! pages do not: each keeps its element, and with it its web view or its
+//! still, for the node drawn again to take in ([`carry`]).
+//!
 //! **Size.** The frame is as wide as the node's column and takes its height
 //! from a 16:10 box, at most 60% of the window's. `w` and `h` are CSS
 //! lengths as an `<img>` tag writes them ([`Length::parse`]; a number is
@@ -64,7 +69,7 @@ use stencil_i18n::tr;
 use stencil_kit::browser::Page;
 use stencil_markdown::{Length, LengthUnit};
 use stencil_math::Size;
-use stencil_term::Node;
+use stencil_term::{Kind, Node};
 use stencil_ui::{
 	Document, EventKind, ImageKey, InlineStyle, Modifiers, NodeId, PaintCx, Painted, PointerButton,
 	Tag, TimerId, css::Property as P, gfx,
@@ -117,11 +122,25 @@ enum Due {
 #[derive(Clone, Copy)]
 struct Els {
 	/// `div.sf-web`: the node's element.
-	root:       NodeId,
+	root:      NodeId,
 	/// `div.sf-web-box`: the frame, sized by the sizer.
-	frame:      NodeId,
+	frame:     NodeId,
 	/// `img.sf-web-sizer`.
-	sizer:      NodeId,
+	sizer:     NodeId,
+	/// The page's own.
+	page:      PageEls,
+	/// The caption's title.
+	cap_title: NodeId,
+	/// The caption's host.
+	cap_host:  NodeId,
+	/// The caption's failure message.
+	cap_err:   NodeId,
+}
+
+/// A page's elements, which go with the page when its view starts over
+/// ([`carry`]).
+#[derive(Clone, Copy)]
+struct PageEls {
 	/// `div.sf-web-page`: the web view's element.
 	page:       NodeId,
 	/// The card's title.
@@ -132,12 +151,6 @@ struct Els {
 	card_note:  NodeId,
 	/// `div.sf-web-still`: where the kept still draws.
 	still:      NodeId,
-	/// The caption's title.
-	cap_title:  NodeId,
-	/// The caption's host.
-	cap_host:   NodeId,
-	/// The caption's failure message.
-	cap_err:    NodeId,
 }
 
 /// A drawn `web` node.
@@ -210,6 +223,9 @@ pub struct Webs {
 	focused: Option<String>,
 	/// Pages whose element went, by node id ([`Parked`]).
 	parked:  HashMap<String, Parked>,
+	/// Pages of the view this one started over from, their page elements
+	/// detached, by node id ([`carry`]).
+	carried: HashMap<String, Web>,
 	/// Nodes in view while the pane is not shown: they start once it is.
 	waiting: Vec<String>,
 	/// The elements marked as native holes over the live pages.
@@ -351,12 +367,20 @@ impl Painted for Still {
 pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	let id = node.id();
 	if pass.first {
-		let els = build(cx, id, m.el);
+		let carried = cx.st.resources.webs.carried.remove(id);
+		let els = build(cx, id, m.el, carried.as_ref().and_then(|w| w.els).map(|els| els.page));
 		m.fit = Some(FitWhen { scroll: true, ..FitWhen::default() });
 		let w = m.state::<Web>();
+		if let Some(carried) = carried {
+			*w = carried;
+		}
 		id.clone_into(&mut w.id);
 		w.els = Some(els);
-		cx.st.resources.webs.mounted.insert(id.to_owned());
+		let State { resources: Resources { webs, .. }, regions, .. } = &mut *cx.st;
+		webs.mounted.insert(id.to_owned());
+		if w.phase != Phase::Off {
+			go_on(w, &mut Ctl { ui: &mut *cx.ui, webs, regions: *regions, rc: cx.rc });
+		}
 	}
 	let p = Props(node.props());
 	let url = p.str("url").unwrap_or_default().trim();
@@ -404,24 +428,18 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	show(w, c.ui);
 }
 
-/// Builds node `id`'s insides in `root` (see the module docs) and attaches
-/// its handlers.
-fn build(cx: &mut Cx<'_>, id: &str, root: NodeId) -> Els {
+/// Builds node `id`'s insides in `root` (see the module docs) around the page
+/// element of `carried`, if any, and attaches its handlers: none on the page
+/// element itself, which outlives the view they belong to ([`carry`]).
+fn build(cx: &mut Cx<'_>, id: &str, root: NodeId, carried: Option<PageEls>) -> Els {
 	let ui = &mut *cx.ui;
 	let frame = part(ui, root, Tag::Div, "sf-web-box");
 	ui.set_attr(frame, "role", "button");
 	let sizer = part(ui, frame, Tag::Img, "sf-web-sizer");
 	ui.set_attr(sizer, "aria-hidden", "true");
 	ui.set_intrinsic(sizer, Some(RATIO));
-	let page = part(ui, frame, Tag::Div, "sf-web-page");
-	let card = part(ui, page, Tag::Div, "sf-web-card");
-	let icon = part(ui, card, Tag::Span, "sf-web-card-ic");
-	chips::append_icon(ui, icon, Icon::Globe);
-	let card_title = part(ui, card, Tag::Div, "sf-web-card-t");
-	let card_host = part(ui, card, Tag::Div, "sf-web-card-h");
-	let card_note = part(ui, card, Tag::Div, "sf-web-card-n");
-	let still = part(ui, page, Tag::Div, "sf-web-still");
-	ui.set_attr(still, "aria-hidden", "true");
+	let page = carried.unwrap_or_else(|| build_page(ui));
+	ui.append(frame, page.page);
 	let cap = part(ui, root, Tag::Div, "sf-web-cap");
 	let cap_title = part(ui, cap, Tag::Span, "sf-web-title");
 	let cap_host = part(ui, cap, Tag::Span, "sf-web-host");
@@ -440,7 +458,7 @@ fn build(cx: &mut Cx<'_>, id: &str, root: NodeId) -> Els {
 		press(st, ui, &rc, &node);
 	});
 	let (rc, node) = (Rc::clone(cx.rc), id.to_owned());
-	cx.on(page, EventKind::Native, move |st, ui, ev| {
+	cx.on(frame, EventKind::Native, move |st, ui, ev| {
 		if let Some(event) = WebEvent::of(ev) {
 			reported(st, ui, &rc, &node, event);
 		}
@@ -453,19 +471,22 @@ fn build(cx: &mut Cx<'_>, id: &str, root: NodeId) -> Els {
 			st.out.push(Output::Open { target, mods: ev.mods });
 		}
 	});
-	Els {
-		root,
-		frame,
-		sizer,
-		page,
-		card_title,
-		card_host,
-		card_note,
-		still,
-		cap_title,
-		cap_host,
-		cap_err,
-	}
+	Els { root, frame, sizer, page, cap_title, cap_host, cap_err }
+}
+
+/// A page's elements, detached, without handlers.
+fn build_page(ui: &mut Document) -> PageEls {
+	let page = ui.create(Tag::Div);
+	ui.add_class(page, "sf-web-page");
+	let card = part(ui, page, Tag::Div, "sf-web-card");
+	let icon = part(ui, card, Tag::Span, "sf-web-card-ic");
+	chips::append_icon(ui, icon, Icon::Globe);
+	let card_title = part(ui, card, Tag::Div, "sf-web-card-t");
+	let card_host = part(ui, card, Tag::Div, "sf-web-card-h");
+	let card_note = part(ui, card, Tag::Div, "sf-web-card-n");
+	let still = part(ui, page, Tag::Div, "sf-web-still");
+	ui.set_attr(still, "aria-hidden", "true");
+	PageEls { page, card_title, card_host, card_note, still }
 }
 
 /// A new `tag` element of class `class`, appended to `parent`.
@@ -494,7 +515,7 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	}
 	let seen = cx
 		.ui
-		.visible_part(els.page)
+		.visible_part(els.page.page)
 		.is_some_and(|[top, bottom]| bottom > top);
 	if !seen {
 		return;
@@ -525,7 +546,8 @@ pub(crate) fn sync(cx: &mut Cx<'_>) {
 		cx.st.resources.webs.route = cx.env.web.cloned();
 		reroute(cx.st, cx.ui);
 	}
-	if cx.st.resources.webs.mounted.is_empty() && cx.st.resources.webs.parked.is_empty() {
+	let webs = &cx.st.resources.webs;
+	if webs.mounted.is_empty() && webs.parked.is_empty() && webs.carried.is_empty() {
 		return;
 	}
 	if lost {
@@ -536,7 +558,100 @@ pub(crate) fn sync(cx: &mut Cx<'_>) {
 		refit.append(&mut webs.waiting);
 	}
 	webs.parked.retain(|id, _| doc.get(id).is_some());
+	for (_, w) in webs.carried.extract_if(|id, _| doc.get(id).is_none()) {
+		drop_carried(cx.ui, w);
+	}
 	mark_holes(cx.ui, webs, *regions);
+}
+
+/// Takes the view's pages out of it as it starts over on `doc`, read anew
+/// from a snapshot: those of the `web` nodes the program goes on with
+/// ([`stencil_term::Document::born_in_snapshot`]) keep their elements, so
+/// a live page never notices. The view mounted next takes them in as it
+/// draws the nodes ([`render`]); what it leaves goes ([`settle`]).
+pub(crate) fn carry(ui: &mut Document, st: &mut State, doc: &stencil_term::Document) -> Webs {
+	let goes_on = |id: &str| {
+		doc.get(id)
+			.is_some_and(|node| node.kind() == Kind::Web && doc.born_in_snapshot(node))
+	};
+	let State { nodes, resources: Resources { webs, .. }, .. } = st;
+	let mut carried: HashMap<String, Web> = webs.carried.extract_if(|id, _| goes_on(id)).collect();
+	for m in nodes.values_mut() {
+		if !m.get::<Web>().is_some_and(|w| goes_on(&w.id)) {
+			continue;
+		}
+		let Some(Ok(w)) = m.state.take().map(|state| state.downcast::<Web>()) else {
+			continue;
+		};
+		let mut w = *w;
+		disarm(&mut w, ui);
+		if let Some(els) = w.els {
+			ui.lift(els.page.page);
+		}
+		carried.insert(w.id.clone(), w);
+	}
+	Webs {
+		carried,
+		parked: webs.parked.extract_if(|id, _| goes_on(id)).collect(),
+		pane: webs.pane,
+		route: webs.route.clone(),
+		..Webs::default()
+	}
+}
+
+/// The node of `w`, a live page carried over ([`carry`]), was drawn again:
+/// the page is one of the view's, where it got to meanwhile, with its time
+/// to go idle starting over. A pane that lost focus meanwhile takes the
+/// keyboard back.
+fn go_on(w: &mut Web, c: &mut Ctl<'_>) {
+	let Some(els) = w.els else {
+		return;
+	};
+	c.ui.set_web_addresses(els.page.page, c.webs.route.as_ref());
+	if let Some(slot) = c.ui.web_slot(els.page.page) {
+		w.page.url.clone_from(&slot.url);
+		// Until the page reports its own, the title is the one it had.
+		if !slot.title.is_empty() {
+			w.page.title.clone_from(&slot.title);
+		}
+	}
+	c.webs.live.push(w.id.clone());
+	if w.focused {
+		if c.webs.pane {
+			c.webs.focused = Some(w.id.clone());
+		} else {
+			unfocus(w, c, true);
+		}
+	}
+	match w.phase {
+		Phase::Live if !w.focused => arm(w, c, IDLE_MS, Due::Idle),
+		Phase::Capturing => arm(w, c, STILL_WAIT_MS, Due::Rest),
+		Phase::Live | Phase::Off => {},
+	}
+	mark_holes(c.ui, c.webs, c.regions);
+}
+
+/// The view's fit settled, `main` filled: once it holds its window, the
+/// pages carried over ([`carry`]) that no node took in are out of it, and
+/// park as those scrolled away do.
+pub(crate) fn settle(cx: &mut Cx<'_>) {
+	if cx.st.resources.webs.carried.is_empty() || cx.ui.items_pending(cx.st.regions[0]) {
+		return;
+	}
+	let webs = &mut cx.st.resources.webs;
+	for (_, w) in std::mem::take(&mut webs.carried) {
+		park(webs, &w);
+		drop_carried(cx.ui, w);
+	}
+}
+
+/// Removes a carried page no node takes in, with its elements.
+fn drop_carried(ui: &mut Document, mut w: Web) {
+	if let Some(els) = w.els {
+		ui.unembed_web(els.page.page);
+		keep(&mut w, ui, None);
+		ui.discard(els.page.page);
+	}
 }
 
 /// Whether one of the view's pages has the keyboard and shows: the keys are
@@ -549,7 +664,10 @@ pub(crate) fn focused(st: &State, ui: &Document) -> bool {
 		.and_then(|id| st.nodes.get(id))
 		.and_then(|m| m.get::<Web>())
 		.and_then(|w| w.els)
-		.is_some_and(|els| ui.native_slot(els.page).is_some_and(|slot| slot.keyboard))
+		.is_some_and(|els| {
+			ui.native_slot(els.page.page)
+				.is_some_and(|slot| slot.keyboard)
+		})
 }
 
 /// Points the view's live pages at the route it now has ([`Webs::route`]):
@@ -563,7 +681,7 @@ fn reroute(st: &State, ui: &mut Document) {
 			.and_then(|m| m.get::<Web>())
 			.and_then(|w| w.els)
 		{
-			ui.set_web_addresses(els.page, webs.route.as_ref());
+			ui.set_web_addresses(els.page.page, webs.route.as_ref());
 		}
 	}
 }
@@ -614,18 +732,23 @@ pub fn unmount(ui: &mut Document, st: &mut State, id: Option<&str>, m: &mut Moun
 		return;
 	};
 	if id.is_some() {
-		st.resources.webs.parked.insert(w.id.clone(), Parked {
-			prop:    w.url.clone(),
-			url:     w.page.url.clone(),
-			title:   w.page.title.clone(),
-			error:   w.page.error.clone(),
-			resting: w.resting,
-		});
+		park(&mut st.resources.webs, w);
 	} else {
 		st.resources.webs.parked.remove(&w.id);
 	}
 	release(ui, &mut st.resources.webs, w);
 	mark_holes(ui, &mut st.resources.webs, st.regions);
+}
+
+/// Parks `w`'s page for the element its node is drawn with again.
+fn park(webs: &mut Webs, w: &Web) {
+	webs.parked.insert(w.id.clone(), Parked {
+		prop:    w.url.clone(),
+		url:     w.page.url.clone(),
+		title:   w.page.title.clone(),
+		error:   w.page.error.clone(),
+		resting: w.resting,
+	});
 }
 
 /// Removes `m`'s web view, deadline and still as its whole view goes;
@@ -637,8 +760,11 @@ pub(crate) fn discard(ui: &mut Document, webs: &mut Webs, m: &mut Mounted) {
 }
 
 /// The view's `web` nodes are gone ([`discard`]): forgets their parked
-/// pages and unmarks the holes marked for them.
+/// pages, removes those still carried and unmarks the holes marked for them.
 pub(crate) fn clear(ui: &mut Document, webs: &mut Webs, regions: [NodeId; 3]) {
+	for (_, w) in webs.carried.drain() {
+		drop_carried(ui, w);
+	}
 	webs.parked.clear();
 	webs.waiting.clear();
 	webs.live.clear();
@@ -650,9 +776,9 @@ pub(crate) fn clear(ui: &mut Document, webs: &mut Webs, regions: [NodeId; 3]) {
 fn release(ui: &mut Document, webs: &mut Webs, w: &mut Web) {
 	disarm(w, ui);
 	if let Some(els) = w.els {
-		ui.unembed_web(els.page);
+		ui.unembed_web(els.page.page);
 		if let Some((key, _)) = w.still.take() {
-			ui.release_image_for(els.page, key);
+			ui.release_image_for(els.page.page, key);
 		}
 	}
 	w.phase = Phase::Off;
@@ -757,13 +883,14 @@ fn reported(
 	match event {
 		// Only a click on the frame gives a page the keyboard: one that
 		// took it by itself hands it back.
-		WebEvent::Focus(true) if !w.focused => {
-			if let Some(els) = w.els {
-				c.ui.web_focus(els.page, false);
+		WebEvent::Focus(true) | WebEvent::PointerFocus => {
+			if !w.focused
+				&& let Some(els) = w.els
+			{
+				c.ui.web_focus(els.page.page, false);
 			}
 			return;
 		},
-		WebEvent::Focus(true) => return,
 		WebEvent::Focus(false) => {
 			if !w.focused {
 				return;
@@ -834,7 +961,7 @@ fn arm(w: &mut Web, c: &mut Ctl<'_>, ms: f64, due: Due) {
 	let Some(els) = w.els else { return };
 	disarm(w, c.ui);
 	let (rc, id) = (Rc::clone(c.rc), w.id.clone());
-	w.timer = Some(view::after(c.ui, els.page, c.rc, ms, move |st, ui| {
+	w.timer = Some(view::after(c.ui, els.page.page, c.rc, ms, move |st, ui| {
 		timed(st, ui, &rc, &id, due);
 	}));
 }
@@ -842,7 +969,7 @@ fn arm(w: &mut Web, c: &mut Ctl<'_>, ms: f64, due: Due) {
 /// Cancels `w`'s deadline.
 fn disarm(w: &mut Web, ui: &mut Document) {
 	if let (Some(els), Some(timer)) = (w.els, w.timer.take()) {
-		ui.cancel_timer_for(els.page, timer);
+		ui.cancel_timer_for(els.page.page, timer);
 	}
 }
 
@@ -855,11 +982,11 @@ fn start(w: &mut Web, c: &mut Ctl<'_>) {
 	};
 	let title = std::mem::take(&mut w.page.title);
 	w.page = Page { title, ..Page::new(std::mem::take(&mut w.page.url)) };
-	c.ui.set_web_profile(els.page, &WebProfile::Private);
-	c.ui.set_web_isolated(els.page, true);
-	c.ui.set_web_escapes(els.page, true);
-	c.ui.set_web_addresses(els.page, c.webs.route.as_ref());
-	c.ui.embed_web(els.page, &w.page.url);
+	c.ui.set_web_profile(els.page.page, &WebProfile::Private);
+	c.ui.set_web_isolated(els.page.page, true);
+	c.ui.set_web_escapes(els.page.page, true);
+	c.ui.set_web_addresses(els.page.page, c.webs.route.as_ref());
+	c.ui.embed_web(els.page.page, &w.page.url);
 	w.shown = false;
 	tracing::debug!(id = %w.id, "web node's page started");
 	w.phase = Phase::Live;
@@ -881,7 +1008,7 @@ fn repoint(w: &mut Web, c: &mut Ctl<'_>) {
 	if live && loadable(&w.url) {
 		w.page = Page::new(w.url.clone());
 		if let Some(els) = w.els {
-			c.ui.embed_web(els.page, &w.url);
+			c.ui.embed_web(els.page.page, &w.url);
 		}
 		w.phase = Phase::Live;
 		if !w.focused {
@@ -901,7 +1028,7 @@ fn focus(w: &mut Web, c: &mut Ctl<'_>) {
 		return;
 	};
 	disarm(w, c.ui);
-	c.ui.web_focus(els.page, true);
+	c.ui.web_focus(els.page.page, true);
 	w.focused = true;
 	c.webs.focused = Some(w.id.clone());
 }
@@ -910,7 +1037,7 @@ fn focus(w: &mut Web, c: &mut Ctl<'_>) {
 /// page said it lost it): a live one idles in [`IDLE_MS`].
 fn unfocus(w: &mut Web, c: &mut Ctl<'_>, ask: bool) {
 	if ask && let Some(els) = w.els {
-		c.ui.web_focus(els.page, false);
+		c.ui.web_focus(els.page.page, false);
 	}
 	w.focused = false;
 	if c.webs.focused.as_deref() == Some(w.id.as_str()) {
@@ -931,8 +1058,8 @@ fn idle(w: &mut Web, c: &mut Ctl<'_>) {
 	if w.focused || w.phase != Phase::Live {
 		return;
 	}
-	if c.ui.web_slot(els.page).is_some_and(|slot| slot.stills) {
-		c.ui.web_snapshot(els.page);
+	if c.ui.web_slot(els.page.page).is_some_and(|slot| slot.stills) {
+		c.ui.web_snapshot(els.page.page);
 		w.phase = Phase::Capturing;
 		arm(w, c, STILL_WAIT_MS, Due::Rest);
 		// The driver takes the request on its next turn.
@@ -946,7 +1073,7 @@ fn idle(w: &mut Web, c: &mut Ctl<'_>) {
 /// `w`'s idle page rests: its web view goes, and the still its slot holds
 /// (if one came) stays as the node's.
 fn rest(w: &mut Web, c: &mut Ctl<'_>) {
-	let still = w.els.and_then(|els| c.ui.take_web_still(els.page));
+	let still = w.els.and_then(|els| c.ui.take_web_still(els.page.page));
 	close(w, c);
 	keep(w, c.ui, still);
 	w.resting = true;
@@ -956,7 +1083,7 @@ fn rest(w: &mut Web, c: &mut Ctl<'_>) {
 fn close(w: &mut Web, c: &mut Ctl<'_>) {
 	disarm(w, c.ui);
 	if let Some(els) = w.els {
-		c.ui.unembed_web(els.page);
+		c.ui.unembed_web(els.page.page);
 	}
 	tracing::debug!(id = %w.id, "web node's page closed");
 	w.phase = Phase::Off;
@@ -975,11 +1102,11 @@ fn keep(w: &mut Web, ui: &mut Document, still: Option<(ImageKey, [u32; 2])>) {
 		return;
 	};
 	if let Some((old, _)) = std::mem::replace(&mut w.still, still) {
-		ui.release_image_for(els.page, old);
+		ui.release_image_for(els.page.page, old);
 	}
 	match still {
-		Some((key, size)) => ui.set_painted(els.still, Still { key, size }),
-		None => ui.clear_painted(els.still),
+		Some((key, size)) => ui.set_painted(els.page.still, Still { key, size }),
+		None => ui.clear_painted(els.page.still),
 	}
 }
 
@@ -1007,9 +1134,9 @@ fn show(w: &Web, ui: &mut Document) {
 	} else {
 		std::borrow::Cow::Borrowed("")
 	};
-	ui.set_text(els.card_title, name);
-	ui.set_text(els.card_host, if name == host { "" } else { host });
-	ui.set_text(els.card_note, &note);
+	ui.set_text(els.page.card_title, name);
+	ui.set_text(els.page.card_host, if name == host { "" } else { host });
+	ui.set_text(els.page.card_note, &note);
 	ui.set_text(els.cap_title, name);
 	ui.set_text(els.cap_host, if name == host { "" } else { host });
 	ui.set_text(els.cap_err, error);

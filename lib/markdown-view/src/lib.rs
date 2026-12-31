@@ -170,7 +170,7 @@ use stencil_kit::{Button, ButtonHandle, IconButton, Tabs, decorative_icon, lazy_
 use stencil_markdown::{
 	Align, Block, CalloutKind, Cell, Definitions, DiffFile, DiffLine, DiffLineKind,
 	Document as MarkdownDocument, ImageSize, Inline, LengthUnit, ListItem, Options, Pane, Pill,
-	RunKind, SourceMap, StepsPart, Tile, TreeNode,
+	RunKind, SourceMap, StepsPart, Tile, TreeNode, extra_digits,
 	markup::{self, Element},
 	plain,
 };
@@ -456,6 +456,8 @@ pub enum Picture {
 		/// Shared, parsed vector image; no host-owned upload to release.
 		svg: Svg,
 	},
+	/// Waiting for a read to start or resume: keep a still chip and refresh it.
+	Queued,
 	/// Still loading: a placeholder holds `size` when known (no layout jump
 	/// when it arrives), else a chip shows.
 	Loading {
@@ -506,7 +508,7 @@ impl PartialEq for Picture {
 			(Self::Ready { key: a, size: sa }, Self::Ready { key: b, size: sb }) => a == b && sa == sb,
 			(Self::Vector { svg: a }, Self::Vector { svg: b }) => a.ptr_eq(b),
 			(Self::Loading { size: a }, Self::Loading { size: b }) => a == b,
-			(Self::Missing, Self::Missing) => true,
+			(Self::Queued, Self::Queued) | (Self::Missing, Self::Missing) => true,
 			_ => false,
 		}
 	}
@@ -924,9 +926,7 @@ impl Images {
 				return false;
 			}
 			let answer = on_image(doc, &slot.src);
-			let loading = matches!(answer.picture, Picture::Loading { .. });
-			show(doc, slot, answer);
-			loading
+			show(doc, slot, answer)
 		});
 	}
 }
@@ -946,9 +946,7 @@ fn fill(doc: &mut Document, hooks: &Hooks, mut slot: Slot) -> Option<Slot> {
 		Some(f) => f(doc, &slot.src),
 		None => Picture::Missing.into(),
 	};
-	let loading = matches!(answer.picture, Picture::Loading { .. });
-	show(doc, &mut slot, answer);
-	loading.then_some(slot)
+	show(doc, &mut slot, answer).then_some(slot)
 }
 
 /// A lone image as Markdown draws `![name](src)`: `span.md-img[role=img]`
@@ -975,16 +973,18 @@ enum ImageChild {
 }
 
 /// Shows `answer`'s picture in an image slot, keeping its hold: in the slot
-/// while it loads, in the frame's paint once drawn.
-fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
+/// while it waits, in the frame's paint once drawn. Returns whether to refresh
+/// it.
+fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) -> bool {
 	let Answer { picture, hold } = answer;
 	let size = match &picture {
 		Picture::Ready { size, .. } | Picture::Loading { size: Some(size) } => Some(*size),
 		Picture::Vector { svg } => Some(svg.size()),
-		Picture::Loading { size: None } | Picture::Missing => None,
+		Picture::Loading { size: None } | Picture::Queued | Picture::Missing => None,
 	};
 	let loading = matches!(picture, Picture::Loading { .. });
-	let (waiting, drawn) = if loading { (hold, None) } else { (None, hold) };
+	let pending = loading || picture == Picture::Queued;
+	let (waiting, drawn) = if pending { (hold, None) } else { (None, hold) };
 	slot.hold = waiting;
 	doc.toggle_class(slot.el, "loading", loading);
 	doc.toggle_class(slot.el, "missing", picture == Picture::Missing);
@@ -1018,7 +1018,7 @@ fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
 				},
 			);
 		}
-		return;
+		return pending;
 	};
 	if slot.frame.is_none() {
 		let frame = std::cell::Cell::new(None);
@@ -1048,7 +1048,7 @@ fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
 		slot.frame = frame.into_inner();
 	}
 	let Some(frame) = slot.frame else {
-		return;
+		return pending;
 	};
 	doc.set_intrinsic(frame, Some(size));
 	// A requested size may give the frame another ratio: the picture fits
@@ -1065,8 +1065,9 @@ fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
 		Picture::Vector { svg } => {
 			doc.set_painted(frame, FramePaint { art: Art::Vector(svg), fit, hold: drawn });
 		},
-		Picture::Loading { .. } | Picture::Missing => doc.clear_painted(frame),
+		Picture::Loading { .. } | Picture::Queued | Picture::Missing => doc.clear_painted(frame),
 	}
+	pending
 }
 
 /// The vector image a frame shows while it is measured ([`plate`]).
@@ -4679,13 +4680,6 @@ struct ListShape {
 	tight: bool,
 	/// Some item is a task: `ul.tasks`.
 	tasks: bool,
-}
-
-/// Digits past the first in the last number of an ordered list of `items`
-/// counting from `start`; `None` when every number has one digit.
-fn extra_digits(start: u64, items: usize) -> Option<u32> {
-	let last = start.saturating_add((items as u64).saturating_sub(1));
-	last.checked_ilog10().filter(|&extra| extra > 0)
 }
 
 /// The inline children of a container node.

@@ -503,26 +503,9 @@
 			.ps-cancel {
 				font-weight: 600;
 			}
-			.ps-head {
-				padding-bottom: 16px;
-			}
-			/* the question on its own row under Cancel, across the whole head */
-			.ps-titles {
-				grid-row: 2;
-				grid-column: 1 / -1;
-				align-items: center;
-				gap: 6px;
-				padding: 0 12px;
-				text-align: center;
-			}
-			.ps-title {
-				white-space: normal;
-			}
 			.ps-sub {
-				overflow: visible;
 				font: 15px/21px var(--sans);
 				color: var(--t2);
-				white-space: normal;
 			}
 			.ps-row .ps-lbl {
 				font-size: 17px;

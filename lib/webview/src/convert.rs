@@ -37,6 +37,7 @@ pub fn web_event(event: platform::WebViewEvent) -> WebIn {
 		E::Gone(why) => WebEvent::Gone(why),
 		E::History { back, forward } => WebEvent::History { back, forward },
 		E::Focus(focused) => WebEvent::Focus(focused),
+		E::PointerFocus => WebEvent::PointerFocus,
 		E::NewWindow(url) => WebEvent::NewWindow(url),
 		E::SecurityKey => WebEvent::SecurityKey,
 		E::MediaBlocked(hint) => WebEvent::MediaBlocked(hint),

@@ -41,15 +41,15 @@ impl Grid {
 	}
 
 	/// The range (row, column) under viewport point (`x`, `y`), clamped to
-	/// kept columns and never truncated to `0..screen.rows()`, plus the point's
-	/// pixel offset from the grid's origin.
+	/// kept columns and never truncated to `0..screen.rows()`, plus how far
+	/// into that cell the point is, as a share of its size (`0.0..=1.0`).
 	pub(super) fn range_at(
 		&self,
 		ui: &Document,
 		term: &Terminal,
 		x: f32,
 		y: f32,
-	) -> Option<((i64, u16), (u32, u32))> {
+	) -> Option<((i64, u16), Vec2)> {
 		let m = self.sizing.metrics?;
 		let origin = ui.rect_now(self.drawn.rows_el).raw();
 		let zoom = self.zoom(ui);
@@ -59,21 +59,17 @@ impl Grid {
 			clippy::cast_sign_loss,
 			reason = "clamped to the grid before the cast"
 		)]
-		let clamp = |v: f32, cell: f32, n: u16| {
-			(v / cell)
-				.floor()
-				.clamp(0.0, f32::from(n.saturating_sub(1))) as u16
+		let split = |v: f32, cell: f32, n: u16| {
+			let at = v / cell;
+			let whole = at.floor().clamp(0.0, f32::from(n.saturating_sub(1)));
+			(whole as u16, (at - whole).clamp(0.0, 1.0))
 		};
 		let (dx, dy) = ((x - origin.x) / zoom, (y - origin.y) / zoom);
-		// In device pixels, as the cell size programs are told ([`Grid::fit`]).
-		let scale = ui.scale;
-		#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped at 0")]
-		let px = ((dx.max(0.0) * scale) as u32, (dy.max(0.0) * scale) as u32);
-		let col = clamp(dx, m.w, screen.cols());
+		let (col, into_x) = split(dx, m.w, screen.cols());
 		if !self.view.layout.segmented() && !self.view.pixels {
-			let vis = i64::from(clamp(dy, m.h, screen.rows()));
-			let range = vis - i64::try_from(screen.display_offset()).unwrap_or(0);
-			return Some(((range, col), px));
+			let (vis, into_y) = split(dy, m.h, screen.rows());
+			let range = i64::from(vis) - i64::try_from(screen.display_offset()).unwrap_or(0);
+			return Some(((range, col), Vec2::new(into_x, into_y)));
 		}
 		// Through the layout: a point on a block selects up to its anchor
 		// row's start or end, one in the gap above a row (a prompt bar) from
@@ -86,11 +82,16 @@ impl Grid {
 			Some(_) => screen.cols().saturating_sub(1),
 			None => col,
 		};
-		Some(((row, col), px))
+		let into_y = (super::px(into) / m.h).clamp(0.0, 1.0);
+		Some(((row, col), Vec2::new(into_x, into_y)))
 	}
 
 	/// The visible (row, column) under viewport point (`x`, `y`), clamped
-	/// to the grid, and the point's pixel offset from the grid's origin.
+	/// to the grid, and the point's pixel offset from the grid's origin,
+	/// counted in the cells programs are told
+	/// ([`stencil_term::Screen::cell_size`]): the drawn cell need not be whole
+	/// device pixels, and dividing the offset by the told size must give the
+	/// same cell.
 	pub(super) fn cell_at(
 		&self,
 		ui: &Document,
@@ -98,12 +99,23 @@ impl Grid {
 		x: f32,
 		y: f32,
 	) -> Option<((u16, u16), (u32, u32))> {
-		let ((row, col), px) = self.range_at(ui, term, x, y)?;
+		let ((row, col), into) = self.range_at(ui, term, x, y)?;
 		let screen = term.screen();
 		let visible = row + i64::try_from(screen.display_offset()).unwrap_or(0);
 		let last = i64::from(screen.rows().saturating_sub(1))
 			+ i64::from(self.view.pixels && screen.display_offset() > 0);
 		let visible = u16::try_from(visible.clamp(0, last)).unwrap_or(0);
+		#[expect(
+			clippy::cast_possible_truncation,
+			clippy::cast_precision_loss,
+			clippy::cast_sign_loss,
+			reason = "a share of a cell's small pixel count"
+		)]
+		let offset = |cell: u16, into: f32, size: u32| {
+			u32::from(cell) * size + ((into * size as f32) as u32).min(size - 1)
+		};
+		let cell = screen.cell_size();
+		let px = (offset(col, into.x, cell.width), offset(visible, into.y, cell.height));
 		Some(((visible, col), px))
 	}
 
@@ -455,7 +467,7 @@ fn grid_press(
 ) -> Pressed {
 	grid.mouse.link = None;
 	grid.mouse.marker = None;
-	let Some((at, px)) = grid.range_at(ui, term, ev.x, ev.y) else {
+	let Some((at, _)) = grid.range_at(ui, term, ev.x, ev.y) else {
 		return Pressed::Done;
 	};
 	let primary = ev.button == PointerButton::Primary;
@@ -499,7 +511,7 @@ fn grid_press(
 	}
 	if reporting
 		&& !ev.mods.shift
-		&& let Some((cell, _)) = grid.cell_at(ui, term, ev.x, ev.y)
+		&& let Some((cell, px)) = grid.cell_at(ui, term, ev.x, ev.y)
 	{
 		let button = mouse_button(ev.button);
 		let event = MouseEvent {
@@ -512,7 +524,9 @@ fn grid_press(
 			y:      px.1,
 		};
 		if term.mouse(&event) {
-			grid.mouse.held = Some(button);
+			if !grid.mouse.held.contains(&button) {
+				grid.mouse.held.push(button);
+			}
 			return Pressed::Done;
 		}
 	}
@@ -686,7 +700,7 @@ pub fn pointermove(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		if let Some((cell, px)) = grid.cell_at(ui, term, ev.x, ev.y) {
 			let _ = term.mouse(&MouseEvent {
 				action: MouseAction::Motion,
-				button: grid.mouse.held,
+				button: grid.mouse.held.first().copied(),
 				mods:   term_mods(grid.options.keyboard, ev.mods),
 				col:    cell.1,
 				row:    cell.0,
@@ -889,9 +903,12 @@ pub fn pointerup(doc: &mut Document, root: NodeId, ev: &Event) {
 				None => {},
 			}
 		}
-		if let (Some(button), Some(term)) = (grid.mouse.held.take(), term)
+		let button = mouse_button(ev.button);
+		if let Some(held) = grid.mouse.held.iter().position(|&b| b == button)
+			&& let Some(term) = term
 			&& let Some((at, px)) = grid.cell_at(ui, term, ev.x, ev.y)
 		{
+			grid.mouse.held.remove(held);
 			let _ = term.mouse(&MouseEvent {
 				action: MouseAction::Release,
 				button: Some(button),

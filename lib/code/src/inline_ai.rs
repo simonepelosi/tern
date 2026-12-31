@@ -702,9 +702,9 @@ impl CodeView {
 		let original_text = doc.text.text(anchor_range.clone()).into_owned();
 		// Blank lines take new code; anything else is rewritten.
 		let verb = if original_text.trim().is_empty() {
-			"Generate"
+			stencil_i18n::tr!("inline_ai.generate")
 		} else {
-			"Transform"
+			stencil_i18n::tr!("inline_ai.transform")
 		};
 		let mut session = InlineAiSession::new(
 			anchor_range,
@@ -713,7 +713,7 @@ impl CodeView {
 			doc.version,
 			provider_label,
 		);
-		let nodes = mount_bar(ui, self.nodes.root, provider_label, verb);
+		let nodes = mount_bar(ui, self.nodes.root, provider_label, &verb);
 		let input = nodes.input;
 		session.nodes = Some(nodes);
 		self.inline_ai = Some(session);
@@ -1054,9 +1054,9 @@ impl CodeView {
 			let hunk_root = ui.create(Tag::Div);
 			ui.append(root, hunk_root);
 			ui!(patch ui, hunk_root =>
-				<div class="ed-hunk ed-ai-hunk" role="toolbar" aria-label="AI change">
-					<button ref={&mut reject} class="ed-hb quiet" title="Reject this change">"Reject"</button>
-					<button ref={&mut accept} class="ed-hb" title="Accept this change">"Accept"</button>
+				<div class="ed-hunk ed-ai-hunk" role="toolbar" aria-label={stencil_i18n::tr!("inline_ai.change")}>
+					<button ref={&mut reject} class="ed-hb quiet" title={stencil_i18n::tr!("inline_ai.reject_change")}>{stencil_i18n::tr!("inline_ai.reject")}</button>
+					<button ref={&mut accept} class="ed-hb" title={stencil_i18n::tr!("inline_ai.accept_change")}>{stencil_i18n::tr!("inline_ai.accept")}</button>
 				</div>
 			);
 			ui.on_event(hunk_root, EventKind::PointerDown, |_, ev| ev.stop());
@@ -1145,12 +1145,17 @@ fn mount_bar(
 	provider_label: &str,
 	verb: &str,
 ) -> BarNodes {
-	let placeholder = format!("{verb}…");
+	let placeholder = stencil_i18n::tr!("inline_ai.placeholder", verb = verb);
 	let enter = stencil_kit::named_chord(&["enter"]);
-	let start = format!("{verb} ({enter})");
-	let stop = format!("Interrupt {verb}: the changes so far stay");
-	let restart = format!("Restart {verb} ({enter})");
-	let accept = format!("Accept {verb} ({})", stencil_kit::primary_chord("Enter"));
+	let start = stencil_i18n::tr!("inline_ai.start_title", verb = verb, shortcut = enter.as_str());
+	let stop = stencil_i18n::tr!("inline_ai.stop_title", verb = verb);
+	let restart =
+		stencil_i18n::tr!("inline_ai.restart_title", verb = verb, shortcut = enter.as_str());
+	let accept = stencil_i18n::tr!(
+		"inline_ai.accept_title",
+		verb = verb,
+		shortcut = stencil_kit::primary_chord("Enter").as_str()
+	);
 	let (mut gutter, mut close, mut input, mut provider, mut go, mut go_label) = (
 		NodeId::default(),
 		NodeId::default(),
@@ -1164,24 +1169,24 @@ fn mount_bar(
 	let bar_root = ui.create(Tag::Div);
 	ui.append(parent, bar_root);
 	ui!(patch ui, bar_root =>
-		<div class="ed-ai-bar idle" role="dialog" aria-label="Inline AI Edit">
+		<div class="ed-ai-bar idle" role="dialog" aria-label={stencil_i18n::tr!("inline_ai.edit")}>
 			<div class="ed-ai-row">
 				<div ref={&mut gutter} class="ed-ai-gutter">
-					<button ref={&mut close} class="ed-ai-btn" title="Close (Esc)" aria-label="Close"/>
+					<button ref={&mut close} class="ed-ai-btn" title={stencil_i18n::tr!("inline_ai.close_title")} aria-label={stencil_i18n::tr!("find.close")}/>
 				</div>
 				<input ref={&mut input} class="ed-ai-in"
 					placeholder={placeholder}
-					aria-label="Inline AI prompt"
+					aria-label={stencil_i18n::tr!("inline_ai.prompt")}
 					spellcheck="false"
 					autocomplete="off"/>
-				<span class="ed-ai-status">"No changes"</span>
+				<span class="ed-ai-status">{stencil_i18n::tr!("inline_ai.no_changes")}</span>
 				<span ref={&mut provider} class="ed-ai-model"/>
 				<button ref={&mut go} class="ed-ai-go" title={start}>
 					<span ref={&mut go_label}/>
 				</button>
-				<button ref={&mut stop_btn} class="ed-ai-btn stop" title={stop} aria-label="Stop"/>
-				<button ref={&mut restart_btn} class="ed-ai-btn restart" title={restart} aria-label="Restart"/>
-				<button ref={&mut accept_btn} class="ed-ai-btn accept" title={accept} aria-label="Accept"/>
+				<button ref={&mut stop_btn} class="ed-ai-btn stop" title={stop} aria-label={stencil_i18n::tr!("inline_ai.stop")}/>
+				<button ref={&mut restart_btn} class="ed-ai-btn restart" title={restart} aria-label={stencil_i18n::tr!("inline_ai.restart")}/>
+				<button ref={&mut accept_btn} class="ed-ai-btn accept" title={accept} aria-label={stencil_i18n::tr!("inline_ai.accept")}/>
 			</div>
 			<div ref={&mut note} class="ed-ai-note"/>
 		</div>
@@ -1340,7 +1345,7 @@ fn bar_accept_all(ui: &mut stencil_ui::Document, root: NodeId) {
 	host::run(ui, root, |ui, view, doc, out| {
 		if let Some(tx) = view.accept_all_inline_ai(ui, doc) {
 			out.push(CodeAction::Edited(tx));
-			out.push(CodeAction::SelectionChanged);
+			out.push(CodeAction::SelectionSynced);
 		}
 	});
 }
@@ -1350,7 +1355,7 @@ fn hunk_accept(ui: &mut stencil_ui::Document, root: NodeId, hunk_id: usize) {
 	host::run(ui, root, |ui, view, doc, out| {
 		if let Some(tx) = view.accept_inline_ai_hunk(ui, doc, hunk_id) {
 			out.push(CodeAction::Edited(tx));
-			out.push(CodeAction::SelectionChanged);
+			out.push(CodeAction::SelectionSynced);
 		}
 	});
 }
@@ -1360,7 +1365,7 @@ fn hunk_reject(ui: &mut stencil_ui::Document, root: NodeId, hunk_id: usize) {
 	host::run(ui, root, |ui, view, doc, out| {
 		if let Some(tx) = view.reject_inline_ai_hunk(ui, doc, hunk_id) {
 			out.push(CodeAction::Edited(tx));
-			out.push(CodeAction::SelectionChanged);
+			out.push(CodeAction::SelectionSynced);
 		}
 	});
 }

@@ -271,6 +271,7 @@ pub(super) fn apply(doc: &mut Document, root: NodeId, op: &Op, select: Option<us
 				at_ms: doc.now,
 			}),
 		);
+		doc.emit(root, EditorAction::SelectionSynced);
 	}
 	true
 }
@@ -435,10 +436,10 @@ fn act(doc: &mut Document, root: NodeId, a: Act) {
 		}
 		return;
 	}
-	if let Some((op, select)) = op {
-		apply(doc, root, &op, select);
+	let edited = op.is_some_and(|(op, select)| apply(doc, root, &op, select));
+	if !edited {
+		doc.emit(root, EditorAction::SelectionChanged);
 	}
-	doc.emit(root, EditorAction::SelectionChanged);
 }
 
 /// Starts the inline edit `edit`: an input on the rule's row (a new row

@@ -14,7 +14,10 @@
 //! Windows) wakes the loop the same way and quits it as the user would
 //! ([`stencil_os::hangup`]): `session/close`, then the agent stopped.
 
-use std::time::{Duration, Instant};
+use std::{
+	path::PathBuf,
+	time::{Duration, Instant},
+};
 
 use flume::Receiver;
 use serde::Serialize;
@@ -241,6 +244,8 @@ impl Ui {
 struct App {
 	/// How the chat was launched.
 	launch:       Launch,
+	/// The user's home folder, where Antigravity keeps its settings.
+	home:         Option<PathBuf>,
 	/// The TSP connection's settings and waker.
 	tsp:          Tsp,
 	/// The agent: its install, its process and what it said about itself.
@@ -510,7 +515,7 @@ fn params(value: &impl Serialize) -> Value {
 impl App {
 	/// The chat for `launch`, its welcome card on screen.
 	fn new(launch: Launch, options: Options, ui: &mut Ui) -> Self {
-		let history = History::path().map_or_default(History::load);
+		let history = History::open(&launch.state_dir);
 		let logo = view::welcome::logo_svg(&launch.agent.icon).and_then(|bytes| {
 			let id = ui
 				.tern
@@ -547,9 +552,10 @@ impl App {
 			requests: Requests::default(),
 			prompts: Prompts::default(),
 			status: Status::default(),
+			// An elevated daemon takes no reports.
 			resume_token: std::env::var(osc::RESUME_TOKEN_ENV)
 				.ok()
-				.filter(|t| (22..=64).contains(&t.len())),
+				.filter(|t| (22..=64).contains(&t.len()) && !stencil_os::user::is_elevated()),
 			transcript,
 			overlays: Stack::default(),
 			draft: Draft {
@@ -562,6 +568,7 @@ impl App {
 			screen: Screen { main: Main::new(), child: None, logo, dirty: true },
 			news: News::new(&launch.tern_version),
 			leave: Leave::default(),
+			home: std::env::home_dir().filter(|home| home.is_absolute()),
 			launch,
 		}
 	}

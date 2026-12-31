@@ -227,8 +227,10 @@ fn query(needle: &str, word: bool) -> Option<Matcher> {
 /// ⌘D: selects the word under the primary caret, or adds the next occurrence.
 ///
 /// The occurrence of the primary selection after the last one (wrapping)
-/// becomes primary. `word`: the first ⌘D expanded a caret (matches whole
-/// words, case-sensitively); returns it for the next press.
+/// becomes primary. `word`: the first ⌘D expanded a caret to a word with no
+/// word character beside it (matches whole words, case-sensitively; a word
+/// inside a longer Chinese or Japanese run matches as plain text); returns it
+/// for the next press.
 pub fn add_next(text: &Rope, sels: &Selections, word: bool) -> (Selections, bool) {
 	let primary = sels.primary();
 	if primary.is_empty() {
@@ -236,9 +238,10 @@ pub fn add_next(text: &Rope, sels: &Selections, word: bool) -> (Selections, bool
 		if w.is_empty() {
 			return (sels.clone(), word);
 		}
+		let whole = crate::occur::whole_word(text, &w.range());
 		let mut out: SmallVec<[Selection; 1]> = sels.iter().copied().collect();
 		out[sels.primary_index()] = w;
-		return (Selections::new(out, sels.primary_index()), true);
+		return (Selections::new(out, sels.primary_index()), whole);
 	}
 	let needle = text.text(primary.range());
 	let Some(matcher) = query(&needle, word) else {
@@ -317,11 +320,11 @@ fn next_free(
 /// [`limits::FIND_CAP`].
 pub fn select_all(text: &Rope, sels: &Selections) -> Selections {
 	let primary = sels.primary();
-	let word = primary.is_empty();
 	let target = word_of(text, primary);
 	if target.is_empty() {
 		return sels.clone();
 	}
+	let word = primary.is_empty() && crate::occur::whole_word(text, &target.range());
 	let needle = text.text(target.range());
 	let Some(matcher) = query(&needle, word) else {
 		return sels.clone();

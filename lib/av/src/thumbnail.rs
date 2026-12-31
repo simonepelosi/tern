@@ -86,7 +86,7 @@ fn movie(path: &Path, kind: FileType) -> Option<PremulBitmap> {
 		FileType::MpegVideo => "mpeg",
 		_ => return None,
 	};
-	let mut command = Command::new("ffmpeg");
+	let mut command = Command::new(crate::ffmpeg::program("ffmpeg"));
 	command.args([
 		"-nostdin",
 		"-v",

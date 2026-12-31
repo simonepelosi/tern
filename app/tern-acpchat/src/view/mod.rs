@@ -130,7 +130,7 @@ impl Main {
 		{
 			return root.clone();
 		}
-		let tools = tools::Cx { view: cx, transcript: agent.parent, folds: &stream.folds };
+		let tools = tools::Cx::new(cx, agent.parent, &stream.folds);
 		let mut nodes = Vec::new();
 		if !agent.prompt.is_empty() {
 			nodes.push(assignment("assignment", agent.prompt));

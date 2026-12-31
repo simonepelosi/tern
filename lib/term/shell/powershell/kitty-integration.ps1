@@ -184,7 +184,10 @@ function global:__ksi_unhint {
 	$global:__ksi.hinted.Clear()
 }
 
-function global:__ksi_set_hint([string] $name, [string] $value) {
+# Sets `name` to `value` until the command is done, unless the lens that reads
+# the command's output is off (`TERN_LENSES_OFF`); an empty `lens` never is.
+function global:__ksi_set_hint([string] $lens, [string] $name, [string] $value) {
+	if ($lens -and $lens -cin ("$env:TERN_LENSES_OFF" -split ' ')) { return }
 	$prev = [System.Environment]::GetEnvironmentVariable($name, 'Process')
 	[void]$global:__ksi.hinted.Add(@{ Name = $name; Value = $prev })
 	[System.Environment]::SetEnvironmentVariable($name, $value, 'Process')
@@ -264,9 +267,13 @@ function global:__ksi_hint([string] $line) {
 					$global:LASTEXITCODE = $savedCode
 					if ($external.Trim()) { return }
 				}
-				__ksi_set_hint 'GIT_PAGER' 'cat'
-			} elseif ($verb -in @('log', 'show', 'branch', 'tag', 'stash', 'reflog', 'blame', 'shortlog', 'grep', 'ls-files', 'ls-tree')) {
-				__ksi_set_hint 'GIT_PAGER' 'cat'
+				__ksi_set_hint 'git.diff' 'GIT_PAGER' 'cat'
+			} elseif ($verb -in @('log', 'show', 'branch', 'tag', 'stash', 'reflog', 'blame', 'shortlog')) {
+				__ksi_set_hint "git.$verb" 'GIT_PAGER' 'cat'
+			} elseif ($verb -eq 'grep') {
+				__ksi_set_hint 'search.grep' 'GIT_PAGER' 'cat'
+			} elseif ($verb -in @('ls-files', 'ls-tree')) {
+				__ksi_set_hint 'git.files' 'GIT_PAGER' 'cat'
 			}
 		}
 		'jj' {
@@ -280,28 +287,33 @@ function global:__ksi_hint([string] $line) {
 			if ($idx -ge $tokens.Count) { return }
 			$verb = ([string]$tokens[$idx]).ToLowerInvariant()
 			if ($verb -in @('st', 'status', 'log', 'diff') -and ($isUnix -or (Get-Command cat -CommandType Application -ErrorAction Ignore))) {
-				__ksi_set_hint 'JJ_PAGER' 'cat'
+				$lens = if ($verb -eq 'st') { 'jj.status' } else { "jj.$verb" }
+				__ksi_set_hint $lens 'JJ_PAGER' 'cat'
 			}
 		}
 		'gh' {
 			if ($isUnix -or (Get-Command cat -CommandType Application -ErrorAction Ignore)) {
-				__ksi_set_hint 'GH_PAGER' 'cat'
+				$lens = switch (($tokens | Select-Object -Skip $idx -First 2) -join ' ') {
+					{ $_ -in @('pr list', 'issue list', 'run list', 'repo list', 'release list') } { 'gh.list' }
+					{ $_ -in @('pr view', 'issue view', 'run view', 'pr checks') } { 'gh.view' }
+				}
+				__ksi_set_hint $lens 'GH_PAGER' 'cat'
 			}
 		}
-		'bat' { __ksi_set_hint 'BAT_PAGING' 'never' }
+		'bat' { __ksi_set_hint 'view.file' 'BAT_PAGING' 'never' }
 		'docker' {
 			$first = if ($idx -lt $tokens.Count) { ([string]$tokens[$idx]).ToLowerInvariant() } else { '' }
 			$second = if ($idx + 1 -lt $tokens.Count) { ([string]$tokens[$idx + 1]).ToLowerInvariant() } else { '' }
 			if ($first -eq 'build' -or (($first -in @('compose', 'buildx')) -and $second -eq 'build')) {
-				__ksi_set_hint 'BUILDKIT_PROGRESS' 'plain'
+				__ksi_set_hint 'docker.build' 'BUILDKIT_PROGRESS' 'plain'
 			}
 		}
-		'man' { if ($isUnix) { __ksi_set_hint 'MANPAGER' 'cat' } }
-		'systemctl' { if ($isUnix) { __ksi_set_hint 'SYSTEMD_PAGER' 'cat' } }
-		'journalctl' { if ($isUnix) { __ksi_set_hint 'SYSTEMD_PAGER' 'cat' } }
-		'aws' { if ($isUnix) { __ksi_set_hint 'AWS_PAGER' '' } }
-		'psql' { if ($isUnix) { __ksi_set_hint 'PSQL_PAGER' 'cat' } }
-		'ls' { if ($isUnix) { __ksi_set_hint 'CLICOLOR' '1' } }
+		'man' { if ($isUnix) { __ksi_set_hint 'docs.man' 'MANPAGER' 'cat' } }
+		'systemctl' { if ($isUnix) { __ksi_set_hint 'docs.systemd' 'SYSTEMD_PAGER' 'cat' } }
+		'journalctl' { if ($isUnix) { __ksi_set_hint 'docs.systemd' 'SYSTEMD_PAGER' 'cat' } }
+		'aws' { if ($isUnix) { __ksi_set_hint 'cloud.json' 'AWS_PAGER' '' } }
+		'psql' { if ($isUnix) { __ksi_set_hint 'view.sql' 'PSQL_PAGER' 'cat' } }
+		'ls' { if ($isUnix) { __ksi_set_hint 'files.ls' 'CLICOLOR' '1' } }
 	}
 }
 
@@ -645,7 +657,7 @@ if ($global:__ksi.resumeFile) {
 				$esc = [char]27
 				$head = ''
 				if ($global:__ksi.marks) { $head += __ksi_osc ('133;C;cmdline_url=' + [Uri]::EscapeDataString($line)) }
-				$head += __ksi_title $line
+				# Keep the restored title until the resumed program sets its own.
 				if ($global:__ksi.cursor) { $head += "$esc[2 q" }
 				if ($head) { [Console]::Write($head) }
 				& $resumeCmd.Source @resumeRest

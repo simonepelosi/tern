@@ -1,11 +1,14 @@
 [file_contents.title]
 en = "Contents"
+vi = "Mục lục"
 
 [file_contents.empty]
 en = "No headings yet"
+vi = "Chưa có tiêu đề nào"
 
 [file_contents.untitled]
 en = "Untitled heading"
+vi = "Tiêu đề chưa đặt tên"
 
 [file_toolbar.file]
 en = "File"

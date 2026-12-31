@@ -13,6 +13,23 @@ use super::{
 	*,
 };
 
+#[test]
+fn held_completion_replies_are_not_merged_with_typing() {
+	use stencil_term::completion::{ack, pick};
+
+	let mut held = shared::Held::default();
+	held.keep(7, b"cd ");
+	held.keep(7, &ack(1));
+	held.keep(7, &pick(1, "other", ""));
+	held.keep(7, b"alpha");
+	assert_eq!(held.panes, [
+		(7, b"cd ".to_vec(), 1),
+		(7, ack(1), 0),
+		(7, pick(1, "other", ""), 0),
+		(7, b"alpha".to_vec(), 1),
+	]);
+}
+
 /// Requests within the byte budget arrive in the order sent, and `close`
 /// finishes the connection cleanly after them.
 #[cfg(unix)]
@@ -229,7 +246,10 @@ fn launches_racing_the_daemons_start_open_windows_of_their_own() {
 	let launches = [(); 2].map(|()| {
 		let socket = socket.clone();
 		stencil_thread::Builder::new("test-launch", stencil_thread::Qos::User)
-			.spawn(move || Client::await_daemon(&socket, "", Duration::from_secs(10), Attach::Fresh))
+			.spawn(move || {
+				let start = DaemonStart::Restart(Restart::Restored);
+				Client::await_daemon(&socket, "", start, Attach::Fresh)
+			})
 			.expect("spawn")
 	});
 	stencil_thread::Builder::new("test-daemon", stencil_thread::Qos::User)
@@ -242,6 +262,102 @@ fn launches_racing_the_daemons_start_open_windows_of_their_own() {
 	let mut keys: Vec<Option<&str>> = attached.iter().map(|(_, w)| w.window.as_deref()).collect();
 	keys.sort_unstable();
 	assert_eq!(keys, [Some(""), Some("2")]);
+}
+
+/// Runs the startup loop with a shared clock for attempts and retry sleeps.
+/// Each scripted attempt reports how long it took, including hello timeouts.
+#[cfg(native)]
+fn scripted_daemon_start<T>(
+	start: DaemonStart,
+	mut connect: impl FnMut(Duration) -> (Duration, io::Result<T>),
+) -> (Duration, Result<T, ConnectError>) {
+	let elapsed = std::cell::Cell::new(Duration::ZERO);
+	let result = retry_daemon_start(
+		start,
+		|| {
+			let (spent, result) = connect(elapsed.get());
+			elapsed.set(elapsed.get() + spent);
+			result
+		},
+		|| elapsed.get(),
+		|sleep| {
+			assert!(elapsed.get() < Duration::from_secs(17), "the retry budget did not expire");
+			elapsed.set(elapsed.get() + sleep);
+		},
+	);
+	(elapsed.get(), result)
+}
+
+#[cfg(native)]
+#[test]
+fn a_cold_restart_waits_for_the_socket_then_for_the_welcome() {
+	for timeout in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+		let mut saw_hello_timeout = false;
+		let (elapsed, result) =
+			scripted_daemon_start(DaemonStart::Restart(Restart::Restored), |now| {
+				if now < Duration::from_secs(5) {
+					return (Duration::ZERO, Err(io::ErrorKind::NotFound.into()));
+				}
+				if !saw_hello_timeout {
+					saw_hello_timeout = true;
+					return (HANDSHAKE, Err(timeout.into()));
+				}
+				(
+					Duration::ZERO,
+					Ok(Welcome {
+						ids:      1 << 20,
+						layout:   None,
+						identity: Identity::local(),
+						conn:     7,
+						build:    None,
+						version:  wire::VERSION,
+						plugins:  None,
+						window:   Some("restored".into()),
+					}),
+				)
+			});
+		assert!((Duration::from_secs(5)..Duration::from_secs(15)).contains(&elapsed));
+		assert_eq!(
+			result
+				.expect("the successor welcomes the window")
+				.window
+				.as_deref(),
+			Some("restored")
+		);
+	}
+}
+
+#[cfg(native)]
+#[test]
+fn a_missing_socket_reports_startup_failure_at_each_start_modes_deadline() {
+	for (start, seconds) in [
+		(DaemonStart::Launch, 5),
+		(DaemonStart::Restart(Restart::HandedOver), 10),
+		(DaemonStart::Restart(Restart::Restored), 15),
+	] {
+		let (elapsed, result) = scripted_daemon_start(start, |_| {
+			(Duration::ZERO, Err::<(), _>(io::ErrorKind::NotFound.into()))
+		});
+		assert_eq!(elapsed, Duration::from_secs(seconds));
+		assert!(
+			matches!(result, Err(ConnectError::Failed(message)) if message == "the session daemon did not start")
+		);
+	}
+}
+
+#[cfg(native)]
+#[test]
+fn unanswered_hellos_report_silent_after_the_cold_restart_budget_expires() {
+	for timeout in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+		let deadline = Duration::from_secs(15);
+		let (elapsed, result) =
+			scripted_daemon_start(DaemonStart::Restart(Restart::Restored), |now| {
+				assert!(now < deadline, "the final hello was already in progress at the deadline");
+				(HANDSHAKE, Err::<(), _>(timeout.into()))
+			});
+		assert!((deadline..deadline + HANDSHAKE).contains(&elapsed));
+		assert!(matches!(result, Err(ConnectError::Silent)));
+	}
 }
 
 /// The wait for a welcome the hand-over tests give a hello, briefer than
@@ -2170,6 +2286,142 @@ fn restoring_a_window_snapshot_keeps_its_own_output_prompt_and_exit() {
 	assert!(!client.screen_waits(1));
 }
 
+/// Bytes that report, as they are freed, whether the pane lock was free.
+struct FreedProbe {
+	shared: Weak<Shared>,
+	freed:  Sender<bool>,
+}
+
+impl AsRef<[u8]> for FreedProbe {
+	fn as_ref(&self) -> &[u8] {
+		b"x"
+	}
+}
+
+impl Drop for FreedProbe {
+	fn drop(&mut self) {
+		if let Some(shared) = self.shared.upgrade() {
+			let _ = self.freed.send(shared.panes.try_lock().is_some());
+		}
+	}
+}
+
+/// A retired mirror can own a decoded document, a flood of output and a
+/// split checkpoint. The window takes the pane lock every frame, so none
+/// of them may be freed while another thread holds it.
+#[test]
+fn a_retired_mirror_is_freed_after_the_pane_lock() {
+	let hibernated = Reply::Hibernated {
+		pane:             1,
+		snapshot:         17,
+		title:            String::new(),
+		cwd:              String::new(),
+		cols:             20,
+		rows:             4,
+		omp_session_file: None,
+		keep_awake:       false,
+		header:           Bytes::new(),
+		tail_screen:      Bytes::new(),
+		tail_chunks:      0,
+		loaded_chunks:    Vec::new(),
+		wake_error:       None,
+		instance:         0,
+		history_lines:    0,
+	};
+	let failed =
+		Reply::Failed { pane: 1, error: "gone".into(), terminal: true, restart_id: 0 };
+	let spawn = Spawn {
+		pane:      1,
+		cwd:       "/tmp".into(),
+		program:   "/bin/sh".into(),
+		args:      Vec::new(),
+		cols:      20,
+		rows:      4,
+		theme:     None,
+		keep_open: false,
+		prompt:    None,
+		plugin:    None,
+		limits:    None,
+		reopens:   None,
+	};
+	type Retire<'a> = &'a dyn Fn(&Client);
+	let retire: [(&str, usize, Retire<'_>); 5] = [
+		("hibernated", 3, &|client| client.shared.apply(hibernated.clone())),
+		("failed", 3, &|client| client.shared.apply(failed.clone())),
+		("forgotten", 3, &|client| client.forget(1)),
+		("restarted", 3, &|client| {
+			client.restart_pane(spawn.clone(), Config::default());
+		}),
+		// The mirror outlives the connection, its partial checkpoint doesn't.
+		("disconnected", 1, &|client| client.shared.end_pending("lost")),
+	];
+	for (how, count, retire) in retire {
+		let (client, _) = recording(wire::HIBERNATE_LEVEL, None);
+		let (freed, frees) = flume::unbounded();
+		let probe = || {
+			Bytes::from_owner(FreedProbe {
+				shared: Arc::downgrade(&client.shared),
+				freed:  freed.clone(),
+			})
+		};
+		client.shared.apply(Reply::Snapshot {
+			pane:       1,
+			cols:       20,
+			rows:       4,
+			exited:     None,
+			keep_open:  false,
+			screen:     probe(),
+			instance:   0,
+			restart_id: 0,
+		});
+		client
+			.shared
+			.apply(Reply::Output { pane: 1, seq: 1, bytes: probe(), credit: 0 });
+		client
+			.shared
+			.apply(Reply::CheckpointPart { pane: 1, bytes: probe() });
+		assert!(frees.is_empty(), "{how}: the mirror still waits");
+		retire(&client);
+		assert_eq!(frees.drain().collect::<Vec<_>>(), vec![true; count], "{how}");
+	}
+}
+
+/// Queuing a blob copies it, may start its pane's parser and wakes the
+/// window's consumers: the window must not wait for any of that.
+#[test]
+fn a_blob_is_queued_without_the_pane_lock() {
+	let (client, _) = recording(wire::VERSION, None);
+	let inbox = Inbox::new();
+	client.register_cold_inbox(1, &inbox);
+	let link = PaneLink { pane: 1, shared: Arc::clone(&client.shared) };
+	let mut term = Terminal::remote(Screen::new(20, 4), link, &inbox);
+	let (tx, parsed) = flume::unbounded();
+	term.parse_in_background(stencil_thread::Wake::new(move || {
+		let _ = tx.send(());
+	}));
+
+	// Stop the reader where it tells the window, past queuing the blob.
+	let delivery = client.shared.delivery.lock();
+	let shared = Arc::clone(&client.shared);
+	let reader = stencil_thread::Builder::new("test-blob-reader", stencil_thread::Qos::User)
+		.spawn(move || {
+			shared.apply(Reply::Blob {
+				pane:  1,
+				id:    "a".into(),
+				mime:  "image/png".into(),
+				bytes: Bytes::from_static(b"x"),
+			});
+		})
+		.unwrap();
+	let queued = parsed.recv_timeout(Duration::from_secs(2));
+	let free = client.shared.panes.try_lock().is_some();
+	drop(delivery);
+	reader.join().unwrap();
+
+	queued.expect("the parser takes the blob");
+	assert!(free, "the reader held the pane lock while it queued a blob");
+}
+
 #[test]
 fn discarding_a_mirror_returns_its_credit_and_fences_the_old_parser() {
 	let (client, sent) = recording(wire::OUTPUT_CREDIT_LEVEL, None);
@@ -2530,6 +2782,68 @@ fn a_metered_reconnect_resumes_mirrors_and_returns_the_replays_credit() {
 			.any(|u| matches!(u, Update::Resync { pane: 1 })),
 		"the replay fed the mirror the window shows"
 	);
+}
+
+/// A screen that outlives its connection asked that one for its images: those
+/// that did not come are asked for again, once.
+#[test]
+fn images_lost_with_their_connection_are_asked_for_again() {
+	let level = wire::BLOBS_LEVEL.max(wire::PULL_LEVEL);
+	let (client, sent) = recording(level, None);
+	let mut link = PaneLink { pane: 1, shared: Arc::clone(&client.shared) };
+	let resumed = || Reply::Synced {
+		pane:       1,
+		seq:        4,
+		lines:      0,
+		replayed:   true,
+		gone:       false,
+		generation: 0,
+		child_pid:  None,
+	};
+	client.prioritize(&[1], 1);
+	client
+		.shared
+		.apply(Reply::Panes { epoch: 7, panes: vec![1] });
+	client.shared.apply(synced(1, 4, 0));
+	let [came, lost, away] = ["came", "lost", "away"].map(String::from);
+	link.want_blobs(vec![came.clone(), lost.clone()]);
+	client.shared.apply(Reply::Blob {
+		pane:  1,
+		id:    came,
+		mime:  String::new(),
+		bytes: Bytes::new(),
+	});
+	drain(&sent);
+	client.shared.apply(resumed());
+	assert_eq!(drain(&sent), none(), "this connection still owes it");
+
+	client.shared.end_pending("the connection dropped");
+	link.want_blobs(vec![away.clone()]);
+	client.shared.welcomed(2, level, None);
+	client
+		.shared
+		.apply(Reply::Panes { epoch: 7, panes: vec![1] });
+	drain(&sent);
+	client.shared.apply(resumed());
+	assert_eq!(drain(&sent), [Request::Blobs { pane: 1, ids: vec![lost, away] }]);
+}
+
+#[test]
+fn only_the_current_sleeping_screens_unanswered_images_are_retried() {
+	let (client, sent) = recording(wire::HIBERNATE_LEVEL, None);
+	let shared = &client.shared;
+	let answer = || shared.schedule(|panes, out| panes.pull.hibernated(1, out));
+	for image in ["old", "current", "current"] {
+		answer();
+		client.register_cold_inbox(1, &Inbox::new());
+		client.want_blobs(1, vec![image.to_owned()]);
+		client.relink(false);
+		client.relink(true);
+	}
+	answer();
+	drain(&sent);
+	client.keep_hibernated_mirror(1);
+	assert_eq!(drain(&sent), [Request::Blobs { pane: 1, ids: vec!["current".to_owned()] }]);
 }
 
 /// Scrollback comes a page at a time: a shown pane's first page right

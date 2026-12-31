@@ -3,7 +3,7 @@
 //! over the local position, and inert surfaces never move.
 
 use serde_json::{Value, json};
-use stencil_ui::NodeId;
+use stencil_ui::{InputEvent, NodeId, SwipeDirection};
 use tern_surface::Output;
 
 use crate::support::{Pane, apc};
@@ -139,6 +139,21 @@ fn a_changed_index_wins_over_the_local_position() {
 	p.frame(json!([["set", "c", {"index": 0}]]));
 	p.sync();
 	assert_eq!(shown(&p), 0);
+}
+
+#[test]
+fn a_discrete_swipe_is_claimed_only_when_it_moves_a_slide() {
+	let mut p = pane(json!({"index": 1}));
+	let stage = part(&p, ".sf-carousel-stage", 0);
+	let (x, y) = p.middle(stage).into();
+	for (claimed, sent) in [(true, vec![change(2)]), (false, vec![])] {
+		let direction = SwipeDirection::Left;
+		p.app.ui.handle_input(InputEvent::Swipe { x, y, direction });
+		p.sync();
+		assert_eq!(p.app.ui.input().swipe_claimed(), claimed);
+		assert_eq!(events(&mut p), sent);
+		assert_eq!(shown(&p), 2);
+	}
 }
 
 #[test]

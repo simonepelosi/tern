@@ -26,7 +26,7 @@ use stencil_hash::HashMap;
 use crate::{
 	Document, NodeId,
 	anim::{AnimId, AnimPlayState, Keyframe, Timing},
-	css::{Length, Property, TimingFunction, TransformOp, Value},
+	css::{Length, Property, TimingFunction, TransformOp, Value, physics::SpringParams},
 	gfx::Rect,
 	paint::geometry,
 };
@@ -42,8 +42,12 @@ pub struct Flip {
 
 impl Flip {
 	/// A spring with perceptual duration in milliseconds and signed bounce (-1,
-	/// 1).
+	/// 1). It runs on past that duration until it rests: ending there would
+	/// snap a travel the last of its way.
 	pub fn spring(duration_ms: f64, bounce: f32) -> Self {
+		/// How far off its box a travel may end, as a fraction of its length:
+		/// a quarter px in 1000.
+		const REST: f64 = 0.00025;
 		assert!(
 			duration_ms.is_finite()
 				&& duration_ms >= 0.0
@@ -51,14 +55,14 @@ impl Flip {
 				&& bounce.is_finite()
 				&& bounce.abs() < 1.0
 		);
-		Self {
-			ms:        duration_ms,
-			easing:    TimingFunction::Spring {
-				duration: (duration_ms / 1000.0).max(0.001) as f32,
-				bounce,
-			},
-			translate: false,
-		}
+		let duration = (duration_ms / 1000.0).max(0.001) as f32;
+		let ms = if duration_ms > 0.0 {
+			let spring = SpringParams::from_duration(f64::from(duration), f64::from(bounce));
+			spring.rest_time(-1.0, 0.0, REST, f64::INFINITY) * 1000.0
+		} else {
+			0.0
+		};
+		Self { ms, easing: TimingFunction::Spring { duration, bounce }, translate: false }
 	}
 
 	/// An eased curve (`cubic-bezier`, `steps`, `linear`) over
@@ -75,6 +79,11 @@ impl Flip {
 	#[must_use]
 	pub const fn translate_only(self) -> Self {
 		Self { translate: true, ..self }
+	}
+
+	/// The travel's animation timing, for an animation that keeps pace with it.
+	pub fn timing(self) -> Timing {
+		Timing { duration: self.ms, easing: self.easing, ..Timing::default() }
 	}
 
 	/// How far along a travel `elapsed_ms` into its run is drawn: 0 at its
@@ -616,11 +625,7 @@ fn travel(doc: &mut Document, n: NodeId, from: Rect, to: Rect, timing: Flip) -> 
 			.chain(matrix.map(TransformOp::Matrix));
 		Keyframe::new().set(Property::Transform, Value::Transforms(ops.collect()))
 	};
-	doc.animate(n, vec![frame(shift, scale), frame([0.0; 2], [1.0; 2])], Timing {
-		duration: timing.ms,
-		easing: timing.easing,
-		..Timing::default()
-	})
+	doc.animate(n, vec![frame(shift, scale), frame([0.0; 2], [1.0; 2])], timing.timing())
 }
 
 /// The border box of `target` in `parent`'s layout coordinates (its content
@@ -895,6 +900,22 @@ mod tests {
 	}
 
 	#[test]
+	fn a_spring_travel_rests_before_it_ends() {
+		for (duration, bounce) in
+			[(250.0, 0.0), (273.0, 0.0), (500.0, 0.15), (400.0, 0.7), (300.0, -0.5)]
+		{
+			let (mut d, n) = scene();
+			let flip = Flip::spring(duration, bounce);
+			d.set_flip(n, Some(flip));
+			d.style(n).set(Property::Left, 1000.0);
+			d.update(0.0);
+			d.update(flip.ms - 1.0);
+			let x = d.rect_now(n).raw().x;
+			assert!((x - 1000.0).abs() < 0.3, "{duration} ms, bounce {bounce}: ends from {x}");
+		}
+	}
+
+	#[test]
 	fn canceled_exit_does_not_remove_a_reopened_node() {
 		let (mut d, n) = scene();
 		d.exit_node(n, ExitTransition::fade(80.0));
@@ -1081,10 +1102,10 @@ mod tests {
 		);
 		d.glide_to(plate, Some(a), flip);
 		d.update(1000.0);
-		d.update(1400.0);
+		d.update(1600.0);
 		assert_eq!(d.rect_now(plate).raw(), Rect::new(0.0, 0.0, 60.0, 30.0), "a new target takes it");
 		d.glide_to(plate, None, flip);
-		d.update(1500.0);
+		d.update(1700.0);
 		assert_eq!(
 			d.rect_now(plate).raw(),
 			Rect::new(0.0, 0.0, 10.0, 10.0),

@@ -684,7 +684,7 @@ impl MarkdownEditor {
 				},
 				EditorEvent::SelectionChanged => {
 					self.epoch = ui.now;
-					if !out.iter().any(|d| matches!(d, Did::Moved)) {
+					if !out.iter().any(|d| matches!(d, Did::Edited(_) | Did::Moved)) {
 						out.push(Did::Moved);
 					}
 				},
@@ -956,9 +956,11 @@ impl MarkdownEditor {
 			return;
 		};
 		for _ in 0..4 {
-			// Measured on the layout the last scroll produced.
+			// Measured on the layout the last scroll produced, from the offset
+			// it draws at (whole device pixels): corrections to the unrounded
+			// one would step around a place between two pixels forever.
 			self.editor.view().flush(ui);
-			let scroll = ui.node(self.root).scroll;
+			let scroll = ui.node(self.root).painted_scroll(ui.scale);
 			if let Some(rect) = self.editor.coords_at_pos(ui, pos, 1) {
 				let view = self.viewport(ui);
 				let dy = rect.y - view.y - y.unwrap_or((view.h - rect.h) / 2.0);
@@ -970,7 +972,7 @@ impl MarkdownEditor {
 				let doc = &self.editor.state().doc;
 				view_input::reveal(self.editor.view(), ui, doc, pos);
 			}
-			if ui.node(self.root).scroll == scroll {
+			if ui.node(self.root).painted_scroll(ui.scale) == scroll {
 				return;
 			}
 		}
@@ -1081,10 +1083,11 @@ impl MarkdownEditor {
 			.collect()
 	}
 
-	/// Frees the uploaded images (the host calls it before dropping the
-	/// view).
+	/// Releases uploaded images and controls mounted beside the editor before
+	/// the host drops the view.
 	pub fn release(&mut self, ui: &mut stencil_ui::Document) {
 		self.kit.release(ui);
+		ui.remove(self.find_host);
 		if let Some(keys) = self.keys.take() {
 			ui.remove(keys);
 		}

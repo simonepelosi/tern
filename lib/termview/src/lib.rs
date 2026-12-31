@@ -231,16 +231,17 @@ pub use self::{
 	commands::CommandPart,
 	copy::{CopyOutcome, PagedCopy},
 	inline::Control,
-	keys::{Keyboard, OptionAsAlt},
+	keys::{Keyboard, OptionAsAlt, send_key, typed_char},
 	prompt::{PromptGlyphs, PromptSample},
 	rail::Scrub,
 	surfaces::Cover,
 	track::bar_down,
-	typing::{keydown, release_held, release_ready},
+	typing::{keydown, keyup, press_unfocused, release_held, release_ready},
+	wheel::coasting,
 };
 use self::{
 	compose::Composition,
-	keys::{Press, page_scrollback, press, send_key, term_mods},
+	keys::{Press, page_scrollback, press, term_mods},
 	look::{cell_text, in_word},
 	paint::{Face, Frame, Row, Source},
 	pointer::{pointerdown, pointermove, pointerup},
@@ -426,6 +427,9 @@ pub struct TermPolicy {
 	/// Text typed, committed by an IME, or pasted into the grid before it
 	/// goes to the program: true when the host took it instead.
 	pub take_text:     Option<Rc<dyn Fn(&mut Document, NodeId, &str) -> bool>>,
+	/// Takes terminal-bound input that must wait behind an earlier operation.
+	/// Platform key handling and editor-owned text don't go through this hook.
+	pub queue_input:   Option<Rc<dyn Fn(&mut Document, NodeId, Sending<'_>) -> bool>>,
 	/// A key or text is about to go to the program: true when the host took
 	/// it instead.
 	pub sending:       Option<Rc<dyn Fn(&mut Document, NodeId, Sending<'_>) -> bool>>,
@@ -455,6 +459,7 @@ impl PartialEq for TermPolicy {
 			&& rc_eq(&self.pages, &other.pages)
 			&& rc_eq(&self.holds, &other.holds)
 			&& rc_eq(&self.take_text, &other.take_text)
+			&& rc_eq(&self.queue_input, &other.queue_input)
 			&& rc_eq(&self.sending, &other.sending)
 			&& rc_eq(&self.select_text, &other.select_text)
 			&& rc_eq(&self.hold_gesture, &other.hold_gesture)
@@ -472,6 +477,7 @@ impl fmt::Debug for TermPolicy {
 			.field("pages", &self.pages.as_ref().map(|_| ".."))
 			.field("holds", &self.holds.as_ref().map(|_| ".."))
 			.field("take_text", &self.take_text.as_ref().map(|_| ".."))
+			.field("queue_input", &self.queue_input.as_ref().map(|_| ".."))
 			.field("sending", &self.sending.as_ref().map(|_| ".."))
 			.field("select_text", &self.select_text.as_ref().map(|_| ".."))
 			.field("hold_gesture", &self.hold_gesture.as_ref().map(|_| ".."))
@@ -1066,6 +1072,9 @@ struct Cursor {
 	/// draws wider than its cell, shrunk as the cells shrink it
 	/// ([`paint::cell_fit`]); `None` keeps the grid's.
 	font:          Option<f32>,
+	/// The fill and ink the program gave it ([`look::cursor_tones`]), set on
+	/// its element and its effects over the theme's.
+	tones:         [Option<look::Tone>; 2],
 	/// `.tv-fx`: the cursor's trails and pulses, under the cursor
 	/// ([`Effects`]).
 	fx:            NodeId,
@@ -1171,6 +1180,10 @@ struct Typing {
 	selection: Option<typing::InputSelection>,
 	/// Predictive local echo for a far-away program ([`predict`]).
 	predict:   predict::Predictor,
+	/// The keys the program was told are down, whose releases it hears.
+	down:      Vec<typing::Down>,
+	/// The key press whose text the text input is about to commit.
+	struck:    Option<typing::Struck>,
 }
 
 /// What fits the cells to the element: font, cell and box.
@@ -1270,10 +1283,32 @@ struct Viewport {
 	/// the end ([`Grid::hold_place`]), and maintained by the UI engine across
 	/// layouts.
 	spot:      Option<Hold>,
+	/// Whether the owning chat was asleep at the last draw.
+	asleep:    Option<bool>,
+	resume:    Option<Resume>,
 	/// The last layout cut the position it wanted short at the content's
 	/// ends (the held content below what is laid out): the hold stays for
 	/// when the content is tall enough again.
 	clamped:   bool,
+}
+
+/// A line relative to one of an item's descendants, once mounted.
+#[derive(Clone, Copy)]
+pub struct ItemAnchor {
+	/// Which descendants form the sequence.
+	pub selector: &'static str,
+	/// The descendant's position in that sequence.
+	pub index:    usize,
+	/// Pixels from its top.
+	pub offset:   f32,
+}
+
+/// A new owner has no height until layout. Keep the target independent
+/// of the provisional scroll position until the grid can take a hold.
+#[derive(Clone, Copy)]
+enum Resume {
+	FromEnd(f64),
+	Item { main: NodeId, index: usize, offset: f32, within: Option<ItemAnchor> },
 }
 
 /// Scrolling under way: wheel travel, glides and the rubber band.
@@ -1421,8 +1456,9 @@ struct Mouse {
 	pointer:       Option<Vec2>,
 	/// An auto-scroll tick is scheduled.
 	auto:          bool,
-	/// The button reported to the program as held (mouse tracking).
-	held:          Option<MouseButton>,
+	/// The buttons reported to the program as held (mouse tracking), in the
+	/// order they went down.
+	held:          Vec<MouseButton>,
 }
 
 /// Fingers on the grid: pans, flicks, touch selection and controls.
@@ -1795,6 +1831,7 @@ impl Grid {
 		doc.on_event(root, EventKind::PointerUp, move |doc, ev| pointerup(doc, root, ev));
 		doc.on_event(root, EventKind::Wheel, move |doc, ev| wheel(doc, root, ev));
 		doc.on_event(input, EventKind::KeyDown, move |doc, ev| keydown(doc, root, ev));
+		doc.on_event(input, EventKind::KeyUp, move |doc, ev| keyup(doc, root, ev));
 		doc.on_event(input, EventKind::Input, move |doc, ev| typing::input(doc, root, ev));
 		// A finger on the pill catches a coasting flick, as one on the cells
 		// does ([`pointerdown`]), which this press never reaches.
@@ -1889,6 +1926,7 @@ impl Grid {
 			flash: Flash { flashes, chip, pulse, ..Flash::default() },
 		};
 		grid.set_options(doc, Options::default());
+		grid.sync_text_traits(doc);
 		grid
 	}
 
@@ -1936,7 +1974,7 @@ impl Grid {
 		let respell = options.autocorrect != self.options.autocorrect;
 		self.options = options;
 		if respell {
-			self.spellcheck(ui);
+			self.sync_text_traits(ui);
 		}
 		self.style_composer(ui);
 		self.font_style(ui);

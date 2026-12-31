@@ -258,40 +258,40 @@ pub(super) const fn above_hints(rank: u32) -> bool {
 #[derive(Debug)]
 pub(super) struct Rule {
 	/// Compiled selector list.
-	pub selectors: Box<[CompiledSelector]>,
+	pub selectors:  Box<[CompiledSelector]>,
 	/// The selector list as parsed (nested rules' `&` resolved), parallel to
 	/// `selectors`: what [`Document::cascade`] shows.
-	pub source:    css::CssList<css::Selector>,
+	pub source:     css::CssList<css::Selector>,
 	/// Materialized at registration for runtime CSS, on demand for compiled
 	/// sheets.
-	parsed:        OnceCell<Parsed>,
+	parsed:         OnceCell<Parsed>,
 	/// Immutable declarations, shared until this rule first matches.
-	compiled:      Option<&'static [Declaration]>,
+	compiled:       Option<&'static [Declaration]>,
 	/// What its declarations declare is in [`Styles`] ([`note`]): from
 	/// registration, or a compiled sheet's rule's first match.
-	noted:         Cell<bool>,
+	noted:          Cell<bool>,
 	/// Enclosing `@media` condition.
-	pub media:     Option<MediaQuery>,
-	pub starting:  bool,
+	pub media:      Option<MediaQuery>,
+	pub starting:   bool,
 	/// From a scoped sheet ([`Document::replace_scoped_sheet`]): what its
 	/// `var()` declarations resolve to, and what its custom properties give
 	/// other rules', is checked again ([`confinement_allows`]).
-	pub confined:  bool,
-	conditions:    Option<Rc<Conditions>>,
+	pub confined:   bool,
+	pub conditions: Option<Rc<Conditions>>,
 	/// Origin.
-	pub origin:    SheetOrigin,
+	pub origin:     SheetOrigin,
 	/// Its cascade layer: an index into its sheet's
 	/// [`SheetRecord::layers`] (`None`: unlayered).
-	pub layer:     Option<u32>,
+	pub layer:      Option<u32>,
 	/// Cascade rank: origin, then layer position ([`SheetOrigin::rank`]);
 	/// [`order_layers`] updates it when layers come or go.
-	pub rank:      Cell<u32>,
+	pub rank:       Cell<u32>,
 	/// The sheet's cascade slot ([`SheetRecord::slot`]).
-	pub sheet:     u32,
+	pub sheet:      u32,
 	/// Source line within the sheet.
-	pub line:      u32,
+	pub line:       u32,
 	/// Column tie-break.
-	pub column:    u32,
+	pub column:     u32,
 }
 
 /// A rule's parsed declarations.
@@ -524,14 +524,19 @@ struct Entry {
 	filter:   AncestorFilter,
 	/// The rule.
 	rule:     Rc<Rule>,
-	/// Selector index within the rule.
-	selector: u16,
+	/// Index into both selector lists. Nested rules can expand past 64K;
+	/// `u32` still fits alongside `state` and `test` in one 64-bit word.
+	selector: u32,
 	/// Required state of the subject.
 	state:    ElementState,
 	test:     SubjectTest,
 }
 
 impl Entry {
+	fn selector(&self) -> &CompiledSelector {
+		&self.rule.selectors[self.selector as usize]
+	}
+
 	/// The resize walk passes no media environment: entering and leaving rules
 	/// both invalidate their subjects.
 	///
@@ -557,7 +562,7 @@ impl Entry {
 		{
 			return None;
 		}
-		let selector = &self.rule.selectors[usize::from(self.selector)];
+		let selector = self.selector();
 		self
 			.rule
 			.match_selector(doc, node, selector, self.test, |group| {
@@ -773,9 +778,7 @@ impl Bucket {
 			return found;
 		}
 		let declares = |entry: &Entry| {
-			entry.rule.selectors[usize::from(entry.selector)]
-				.pseudo_element
-				.is_none()
+			entry.selector().pseudo_element.is_none()
 				&& has_longhand(&entry.rule.parsed().properties, property)
 		};
 		let found = self.unscoped.iter().any(declares)
@@ -920,9 +923,8 @@ struct SelectorIndex {
 
 impl SelectorIndex {
 	fn add(&mut self, rule: &Rc<Rule>, values: &mut BloomValues) {
-		for (i, selector) in rule.selectors.iter().enumerate() {
+		for (i, selector) in (0..=u32::MAX).zip(rule.selectors.iter()) {
 			if !selector.never_matches() {
-				let i = u16::try_from(i).expect("fewer than 65536 selectors in a rule");
 				self.insert(rule, i, values);
 			}
 		}
@@ -937,8 +939,8 @@ impl SelectorIndex {
 	}
 
 	/// Files one selector of `rule` where [`CompiledSelector::filing`] says.
-	fn insert(&mut self, rule: &Rc<Rule>, selector: u16, values: &mut BloomValues) {
-		let compiled = &rule.selectors[usize::from(selector)];
+	fn insert(&mut self, rule: &Rc<Rule>, selector: u32, values: &mut BloomValues) {
+		let compiled = &rule.selectors[selector as usize];
 		let filter = compiled.ancestor_filter(values);
 		let roots = rule
 			.conditions
@@ -949,7 +951,7 @@ impl SelectorIndex {
 			.conditions
 			.as_ref()
 			.map_or((ScopeMask::EMPTY, false), |group| {
-				(group.mask, group.contextual(&rule.source[usize::from(selector)]))
+				(group.mask, group.contextual(&rule.source[selector as usize]))
 			});
 		let test = SubjectTest::new(proven, proven && compiled.is_single(), contextual);
 		let entry = || Entry { filter: filter.clone(), rule: Rc::clone(rule), selector, state, test };
@@ -2110,7 +2112,7 @@ pub(super) fn match_rules(doc: &Document, node: NodeId, bloom: &Bloom, out: &mut
 				return;
 			};
 			let rule = &entry.rule;
-			let selector = &rule.selectors[usize::from(entry.selector)];
+			let selector = entry.selector();
 			note(&doc.styles, rule);
 			out.push(Matched {
 				rule: Rc::clone(rule),

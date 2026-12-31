@@ -1,5 +1,6 @@
 //! The prompt history ↑/↓ browses: what the user sent, shared by every
-//! agent's chat in `state_dir("Tern")/acp/history`, one JSON string per line.
+//! agent's chat in `history` under [`Launch::state_dir`](crate::Launch), one
+//! JSON string per line.
 
 use std::{
 	fs, io,
@@ -18,14 +19,9 @@ pub struct History {
 }
 
 impl History {
-	/// `state_dir("Tern")/acp/history`; `None` without a home directory.
-	pub fn path() -> Option<PathBuf> {
-		let state = stencil_os::user::Env::current().state_dir("Tern")?;
-		Some(state.join("acp").join("history"))
-	}
-
-	/// The history in `path`; a missing or unreadable file is empty.
-	pub fn load(path: PathBuf) -> Self {
+	/// The history kept in `state_dir`; a missing or unreadable file is empty.
+	pub fn open(state_dir: &Path) -> Self {
+		let path = state_dir.join("history");
 		let items = read(&path);
 		Self { path: Some(path), items }
 	}

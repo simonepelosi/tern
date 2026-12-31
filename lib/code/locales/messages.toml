@@ -3732,3 +3732,87 @@ ur = "قواعد کی فائل"
 vi = "Tệp quy tắc"
 zh-Hans = "规则文件"
 zh-Hant = "規則檔案"
+
+[inline_ai.generate]
+en = "Generate"
+vi = "Tạo"
+
+[inline_ai.transform]
+en = "Transform"
+vi = "Biến đổi"
+
+[inline_ai.placeholder]
+en = "{verb}…"
+vi = "{verb}…"
+
+[inline_ai.start_title]
+en = "{verb} ({shortcut})"
+vi = "{verb} ({shortcut})"
+
+[inline_ai.stop_title]
+en = "Interrupt {verb}: the changes so far stay"
+vi = "Ngắt {verb}: các thay đổi đến lúc này vẫn giữ nguyên"
+
+[inline_ai.restart_title]
+en = "Restart {verb} ({shortcut})"
+vi = "Khởi động lại {verb} ({shortcut})"
+
+[inline_ai.accept_title]
+en = "Accept {verb} ({shortcut})"
+vi = "Chấp nhận {verb} ({shortcut})"
+
+[inline_ai.change]
+en = "AI change"
+vi = "Thay đổi của AI"
+
+[inline_ai.reject_change]
+en = "Reject this change"
+vi = "Từ chối thay đổi này"
+
+[inline_ai.reject]
+en = "Reject"
+vi = "Từ chối"
+
+[inline_ai.accept_change]
+en = "Accept this change"
+vi = "Chấp nhận thay đổi này"
+
+[inline_ai.accept]
+en = "Accept"
+vi = "Chấp nhận"
+
+[inline_ai.edit]
+en = "Inline AI Edit"
+vi = "Chỉnh sửa AI nội tuyến"
+
+[inline_ai.close_title]
+en = "Close (Esc)"
+vi = "Đóng (Esc)"
+
+[inline_ai.prompt]
+en = "Inline AI prompt"
+vi = "Lời nhắc AI nội tuyến"
+
+[inline_ai.no_changes]
+en = "No changes"
+vi = "Không có thay đổi"
+
+[inline_ai.stop]
+en = "Stop"
+vi = "Dừng"
+
+[inline_ai.restart]
+en = "Restart"
+vi = "Khởi động lại"
+
+[blame.commit]
+en = "Git blame commit"
+vi = "Commit blame Git"
+
+[blame.open_commit]
+en = "Open Commit"
+vi = "Mở commit"
+
+[blame.copy_sha]
+en = "Copy SHA"
+vi = "Sao chép SHA"

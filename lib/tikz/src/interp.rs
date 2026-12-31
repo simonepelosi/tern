@@ -23,9 +23,9 @@ use crate::{
 	syntax,
 };
 
-/// Most statements, loop rounds included, a picture may run.
+/// Operations per picture, including loop rounds and generated labels.
 const WORK: usize = 20_000;
-/// Deepest nesting of styles in styles and of `\foreach` bodies.
+/// Deepest nesting of styles, labels and `\foreach` bodies.
 const DEPTH: usize = 32;
 
 /// The options in force: the style, the transformation and the units.
@@ -98,10 +98,25 @@ pub(crate) struct Interp {
 	frames:    Vec<Frame>,
 	/// The bounding box a path set (`\useasboundingbox`).
 	pub bbox:  Option<Bounds>,
-	/// Statements run so far.
+	/// Operations run so far.
 	work:      usize,
-	/// Nesting of styles and loop bodies.
+	/// Nesting of styles, labels and loop bodies.
 	depth:     usize,
+}
+
+#[test]
+fn generated_labels_and_pins_spend_the_remaining_picture_work() {
+	let mut picture = Interp::new(None).unwrap();
+	// One statement, one node and room for just one generated label.
+	picture.work = WORK - 3;
+	assert!(picture.run(r"\node[label=above:A] {};").is_ok());
+
+	let mut picture = Interp::new(None).unwrap();
+	picture.work = WORK - 3;
+	assert!(matches!(
+		picture.run(r"\node[label=above:A,pin=below:B] {};"),
+		Err(Error::Syntax { what: "too much to draw", .. })
+	));
 }
 
 /// `text` with its runs of whitespace as single spaces.
@@ -266,16 +281,25 @@ impl Interp {
 		self.macros.push((name, value));
 	}
 
-	/// Runs the statements of `body`.
-	pub fn run(&mut self, body: &str) -> Result<(), Error> {
-		self.depth += 1;
-		if self.depth > DEPTH {
-			return Err(syntax("nested too deep", body));
+	/// Runs one level of nested input, sharing the depth limit across kinds.
+	pub(crate) fn nested(
+		&mut self,
+		what: &'static str,
+		input: &str,
+		run: impl FnOnce(&mut Self) -> Result<(), Error>,
+	) -> Result<(), Error> {
+		if self.depth >= DEPTH {
+			return Err(syntax(what, input));
 		}
-		let mut cur = Cursor::new(body);
-		let result = self.statements(&mut cur);
+		self.depth += 1;
+		let result = run(self);
 		self.depth -= 1;
 		result
+	}
+
+	/// Runs the statements of `body`.
+	pub fn run(&mut self, body: &str) -> Result<(), Error> {
+		self.nested("nested too deep", body, |this| this.statements(&mut Cursor::new(body)))
 	}
 
 	fn statements(&mut self, cur: &mut Cursor<'_>) -> Result<(), Error> {
@@ -547,16 +571,11 @@ impl Interp {
 	/// Applies option list `opts` to `ctx`; `node`: to a node (its own
 	/// transformations turn and scale it rather than the picture).
 	pub fn apply(&mut self, ctx: &mut Ctx, opts: &str, node: bool) -> Result<(), Error> {
-		self.depth += 1;
-		if self.depth > DEPTH {
-			self.depth -= 1;
-			return Err(syntax("styles nested too deep", opts));
-		}
-		let result = scan::split_top(opts, b',')
-			.into_iter()
-			.try_for_each(|item| self.key(ctx, item, node));
-		self.depth -= 1;
-		result
+		self.nested("styles nested too deep", opts, |this| {
+			scan::split_top(opts, b',')
+				.into_iter()
+				.try_for_each(|item| this.key(ctx, item, node))
+		})
 	}
 
 	/// Applies one option.

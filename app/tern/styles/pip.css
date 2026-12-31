@@ -256,8 +256,7 @@
 		.tn-stage .tn-pane.pip & {
 			display: block;
 		}
-		.tn-stage .tn-pane.pip-expanded &,
-		.tn-stage .tn-pane.pip-peek & {
+		.tn-stage .tn-pane:is(.pip-expanded, .pip-peek, .pip-see, .pip-dodge) & {
 			display: none;
 		}
 		&.c {
@@ -290,6 +289,16 @@
 		.tn-pane.pip-b &.y {
 			bottom: auto;
 			top: 0;
+		}
+		/* the edges run to the card's outer end, or the page would jut out there */
+		.tn-pane.pip-b &.x {
+			bottom: 0;
+		}
+		.tn-pane.pip:not(.pip-b, .pip-r) &.y {
+			left: 0;
+		}
+		.tn-pane.pip-r:not(.pip-b) &.y {
+			right: 0;
 		}
 		.tn-pane.pip-r &.c,
 		.tn-pane.pip-b &.c {

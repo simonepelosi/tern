@@ -225,6 +225,21 @@ impl Drop for FeatureSet {
 /// `WEBKIT_NETWORK_PROXY_MODE_CUSTOM`.
 pub const PROXY_CUSTOM: c_uint = 2;
 
+/// View px WebKit scrolls per wheel tick when it does not step by the
+/// view's size (`Scrollbar::pixelsPerLineStep()`).
+pub const LINE_STEP: f64 = 40.0;
+
+/// View px the GTK and WPE ports scroll per tick of a mouse's wheel along an
+/// axis `view` px long (`Scrollbar::pixelsPerLineStep(int)`): `view^(2/3)` in
+/// whole px, [`LINE_STEP`] before the view has a size.
+pub fn line_step(view: f64) -> f64 {
+	if view >= 1.0 {
+		view.trunc().powf(2.0 / 3.0).trunc()
+	} else {
+		LINE_STEP
+	}
+}
+
 /// Hands `set` network proxy settings sending every connection of a store
 /// through `proxy` (no host excepted; its credentials in the proxy's URI,
 /// which libsoup answers the proxy's `407` with), freed once set.

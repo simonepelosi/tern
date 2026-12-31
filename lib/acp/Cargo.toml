@@ -19,11 +19,12 @@ sha2.workspace = true
 # `semver::Version`: ordering agents' releases.
 stencil-deps.workspace = true
 # `console::windowless` (agents start without a console window on Windows) and
-# `user::Env` (the agents and cache directories); `path::which` (agents and
-# runners on `PATH`).
+# `path::which` (agents and runners on `PATH`).
 stencil-i18n.workspace = true
 stencil-os.workspace = true
 stencil-thread = { workspace = true, features = ["ureq"] }
+# The staging directories adapters install in.
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -34,9 +35,6 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

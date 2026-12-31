@@ -432,6 +432,10 @@
 			animation: cp-orbit 1.1s linear infinite;
 		}
 	}
+	/* Settings › Context line off: the draft takes the hidden ring's column too */
+	html.tn-no-context :scope.sf-dock.sf-compact:not(.sf-fresh) [data-role='omp.composer.line'] {
+		grid-column: 1 / 3;
+	}
 }
 @keyframes cp-pop {
 	from {

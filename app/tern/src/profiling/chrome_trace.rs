@@ -113,12 +113,19 @@ struct TraceEvent {
 	args:   Option<serde_json::Value>,
 }
 
+/// At the same timestamp, unwind complete events before processing explicit
+/// ends in file order. Both kinds of close precede any new opens.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+	CompleteClose,
+	End,
+	Open,
+}
+
 /// One boundary transition on a thread's timeline (`X` open/close or `B`/`E`).
 struct Boundary {
 	ts:       f64,
-	/// `0` for close, `1` for open (closes run before opens at equal
-	/// timestamps).
-	priority: u8,
+	priority: Priority,
 	/// For `X` open: `end_ts`; for `X` close: `start_ts`; for `B`/`E`: `+inf`.
 	tie:      f64,
 	seq:      usize,
@@ -305,7 +312,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 				next_token += 1;
 				list.push(Boundary {
 					ts,
-					priority: 1,
+					priority: Priority::Open,
 					tie: end_ts,
 					seq,
 					frame: Some(frame),
@@ -313,7 +320,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 				});
 				list.push(Boundary {
 					ts: end_ts,
-					priority: 0,
+					priority: Priority::CompleteClose,
 					tie: ts,
 					seq,
 					frame: Some(frame),
@@ -336,7 +343,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 				});
 				list.push(Boundary {
 					ts,
-					priority: 1,
+					priority: Priority::Open,
 					tie: f64::INFINITY,
 					seq,
 					frame: Some(frame),
@@ -359,7 +366,14 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 					thread_order.push(key);
 					Vec::new()
 				});
-				list.push(Boundary { ts, priority: 0, tie: f64::INFINITY, seq, frame, token: None });
+				list.push(Boundary {
+					ts,
+					priority: Priority::End,
+					tie: f64::INFINITY,
+					seq,
+					frame,
+					token: None,
+				});
 			},
 			"P" => {
 				if let Some(ts) = ev.ts {
@@ -463,19 +477,14 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 			a.ts
 				.total_cmp(&b.ts)
 				.then_with(|| a.priority.cmp(&b.priority))
+				// Open outermost first (latest end), close innermost first
+				// (latest start). Identical spans close in reverse file order.
+				.then_with(|| b.tie.total_cmp(&a.tie))
 				.then_with(|| {
-					if a.priority == 0 {
-						// Close events: X-closes unwind innermost-first; E-closes
-						// keep file order.
-						if a.token.is_some() && b.token.is_some() {
-							b.tie.total_cmp(&a.tie).then_with(|| b.seq.cmp(&a.seq))
-						} else {
-							a.seq.cmp(&b.seq)
-						}
+					if a.priority == Priority::CompleteClose {
+						b.seq.cmp(&a.seq)
 					} else {
-						// Open events: outermost (largest end_ts) first, then file
-						// order.
-						b.tie.total_cmp(&a.tie).then_with(|| a.seq.cmp(&b.seq))
+						a.seq.cmp(&b.seq)
 					}
 				})
 		});
@@ -503,7 +512,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, Error> {
 				}
 			}
 			last_ts = Some(ev.ts);
-			if ev.priority == 1 {
+			if ev.priority == Priority::Open {
 				if let Some(frame) = ev.frame
 					&& active.len() < MAX_STACK_DEPTH
 				{
@@ -831,6 +840,31 @@ mod tests {
 
 		let tree = p.tree(Shape::default());
 		assert_eq!(tree.nodes[0].total, 160);
+	}
+
+	#[test]
+	fn mixed_closes_at_one_timestamp_preserve_exclusive_stack_weights() {
+		// Interleave complete events and explicit ends in a fixed, unsorted
+		// order, as in a capture that starts partway through a call stack.
+		let mut seed = 1_u64;
+		let mut events = Vec::new();
+		for _ in 0..200 {
+			seed = seed
+				.wrapping_mul(6_364_136_223_846_793_005)
+				.wrapping_add(1_442_695_040_888_963_407);
+			if seed >> 62 == 0 {
+				events.push(serde_json::json!({"ph":"E", "ts":100}));
+			} else {
+				let start = (seed >> 32) % 99;
+				events.push(serde_json::json!({"ph":"X", "name":"f", "ts":start, "dur":100-start}));
+			}
+		}
+		let p = parse(&serde_json::to_string(&events).unwrap()).unwrap();
+		// The spans cover [0, 100), all 153 active for the last two µs.
+		assert_eq!(p.samples(), 100);
+		let deepest = p.stacks.iter().max_by_key(|s| p.calls(s).len()).unwrap();
+		assert_eq!(p.calls(deepest).len(), 153);
+		assert_eq!(deepest.weight, 2);
 	}
 
 	#[test]

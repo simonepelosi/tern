@@ -287,6 +287,9 @@ pub struct Shared {
 	pub depth_format:    vk::Format,
 	/// The PCI vendor.
 	pub vendor:          u32,
+	/// Hardware `robustBufferAccess` enabled on the device (currently only on
+	/// Qualcomm's proprietary Adreno driver).
+	pub robust:          bool,
 	/// A layout has a texture the vertex stage reads: passes then make
 	/// earlier attachment writes visible to vertex shaders too.
 	pub vertex_textures: AtomicBool,
@@ -2036,9 +2039,12 @@ impl Device {
 		}
 		let sample_shading = supported.sample_rate_shading == vk::TRUE;
 		let anisotropy = supported.sampler_anisotropy == vk::TRUE;
+		let robust = resources::is_qualcomm_proprietary(properties.vendor_id, adapter.driver_id)
+			&& supported.robust_buffer_access == vk::TRUE;
 		let enabled = vk::PhysicalDeviceFeatures::default()
 			.sample_rate_shading(sample_shading)
-			.sampler_anisotropy(anisotropy);
+			.sampler_anisotropy(anisotropy)
+			.robust_buffer_access(robust);
 		// Without parallel recording the background lane takes turns with the
 		// foreground on one queue (`Core::submit_local`).
 		let second_queue =
@@ -2167,6 +2173,7 @@ impl Device {
 			caps,
 			depth_format,
 			vendor: properties.vendor_id,
+			robust,
 			vertex_textures: AtomicBool::new(false),
 			pipeline_cache,
 			cache: saver,
@@ -2189,6 +2196,7 @@ impl Device {
 		tracing::info!(
 			dynamic_rendering = core.rendering.is_some(),
 			lazy_memory = core.memory.has_lazy(),
+			robust_buffer_access = core.robust,
 			depth = ?core.depth_format,
 			"vulkan device open"
 		);

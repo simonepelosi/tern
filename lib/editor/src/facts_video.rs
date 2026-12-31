@@ -998,7 +998,7 @@ fn parse_stsd(payload: &[u8], out: &mut ParsedTrak) {
 					_ => entry.len(),
 				};
 				if children_off < entry.len() {
-					out.esds_oti = find_esds_oti(&entry[children_off..]);
+					out.esds_oti = find_esds_oti(&entry[children_off..], 0);
 				}
 			}
 		},
@@ -1007,8 +1007,11 @@ fn parse_stsd(payload: &[u8], out: &mut ParsedTrak) {
 }
 
 /// Scans an audio sample entry's child boxes for an `esds` box and returns its
-/// `objectTypeIndication` byte if present.
-fn find_esds_oti(children: &[u8]) -> Option<u8> {
+/// `objectTypeIndication` byte if present within the nesting limit.
+fn find_esds_oti(children: &[u8], depth: usize) -> Option<u8> {
+	if depth >= MAX_DEPTH {
+		return None;
+	}
 	let mut offset = 0usize;
 	for _ in 0..32 {
 		let bx = next_isobmff_box(children, offset)?;
@@ -1016,7 +1019,7 @@ fn find_esds_oti(children: &[u8]) -> Option<u8> {
 			return parse_esds_oti(bx.payload);
 		}
 		if &bx.kind == b"wave"
-			&& let Some(oti) = find_esds_oti(bx.payload)
+			&& let Some(oti) = find_esds_oti(bx.payload, depth + 1)
 		{
 			return Some(oti);
 		}
@@ -2404,6 +2407,23 @@ mod tests {
 			("Audio", "AAC (mp4a), 48 kHz, Stereo"),
 			("Subtitles", "Timed Text (tx3g)"),
 		]);
+	}
+
+	#[test]
+	fn limits_wave_nesting_without_skipping_sibling_audio_metadata() {
+		let mp3 = mp4_box(*b"esds", &[0, 0, 0, 0, 0x04, 1, 0x69]);
+		let mut nested = mp3;
+		for _ in 1..MAX_DEPTH {
+			nested = mp4_box(*b"wave", &nested);
+		}
+		assert_eq!(find_esds_oti(&nested, 0), Some(0x69));
+
+		let mut children = mp4_box(*b"wave", &nested);
+		assert_eq!(find_esds_oti(&children, 0), None);
+
+		let aac = mp4_box(*b"esds", &[0, 0, 0, 0, 0x04, 1, 0x40]);
+		children.extend_from_slice(&aac);
+		assert_eq!(find_esds_oti(&children, 0), Some(0x40));
 	}
 
 	#[test]

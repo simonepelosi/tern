@@ -264,6 +264,29 @@ impl Document {
 		state(self, node).map(|s| s.context)
 	}
 
+	/// Ends an IME composition open on the focused edit context after the app
+	/// committed its marked text, and asks the host's input method to drop its
+	/// own copy ([`HostRequest::EndComposition`](crate::HostRequest::EndComposition)).
+	/// False when no composition was open.
+	pub fn end_edit_composition(&mut self) -> bool {
+		let Some(node) = focus::edit_context(self) else {
+			return false;
+		};
+		let composing = self
+			.nodes
+			.get_mut(node)
+			.and_then(|n| n.input.held_mut()?.edit.as_deref_mut())
+			.is_some_and(|state| {
+				let was = state.composing;
+				state.composing = false;
+				was
+			});
+		if composing {
+			self.input.end_composition = true;
+		}
+		composing
+	}
+
 	/// Reports edit context `node`'s caret as a viewport rect (CSS px): the
 	/// IME's candidate window opens beside it while `node` is focused. Call
 	/// after each layout or scroll that moves the primary caret.

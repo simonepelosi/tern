@@ -1,44 +1,39 @@
 use super::*;
 
 #[test]
-#[cfg(native)]
-fn restoring_a_host_is_silent_but_an_explicit_connection_always_reports_failure() {
-	let mut s =
-		Session::new(crate::settings::Settings::default(), std::path::PathBuf::from("/tmp"), true);
-	let unreachable = || {
-		ConnectError::Unreachable(remote::Unreachable {
-			ways:    Vec::new(),
-			timeout: Some(Duration::from_secs(10)),
-			why:     String::from("timed out"),
-		})
-	};
-	// Returns whether a failed attempt on `host` left a notice.
-	let fail = |s: &mut Session, host: HostId, reason| {
-		s.out.toasts.clear();
-		s.daemon
-			.attempts
-			.tx
-			.send(Attempt::Finished { host, reason, result: Err(unreachable()) })
-			.expect("sent");
-		assert!(s.poll_attempts(), "the attempt landed");
-		assert_eq!(
-			s.host(host).expect("the host").link.state,
-			HostState::Failed(unreachable().to_string())
-		);
-		!s.out.toasts.is_empty()
-	};
-	let host = s.stage_host("me@desk").expect("a host");
-	assert!(!fail(&mut s, host, ConnectReason::Restore), "silent even with notices on");
-	assert!(fail(&mut s, host, ConnectReason::SwitchWindow));
-
-	s.set_host_quiet("me@desk", true);
-	assert!(!fail(&mut s, host, ConnectReason::SwitchWindow));
-	assert!(fail(&mut s, host, ConnectReason::Explicit));
-
-	s.set_host_quiet("me@desk", false);
-	s.settings.host_notices = false;
-	assert!(!fail(&mut s, host, ConnectReason::SwitchWindow));
-	assert!(fail(&mut s, host, ConnectReason::Explicit));
+#[cfg(desktop)]
+fn ssh_setup_terminal_quotes_for_the_local_shell() {
+	for (shell, exe, destination, expected) in [
+		(
+			r"C:\Tools\PowerShell\pwsh.exe",
+			r"C:\Program Files\O’Brien's Tern\tern.com",
+			"me@node.tailnet.ts.net",
+			r"& 'C:\Program Files\O’’Brien''s Tern\tern.com' remote setup 'me@node.tailnet.ts.net'",
+		),
+		(
+			r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+			r"C:\Program Files\Tern\tern.com",
+			"node.tailnet.ts.net",
+			r"& 'C:\Program Files\Tern\tern.com' remote setup node.tailnet.ts.net",
+		),
+		(
+			"/bin/bash",
+			"/opt/Tern's Tools/tern",
+			"me@node.tailnet.ts.net",
+			r"'/opt/Tern'\''s Tools/tern' remote setup me@node.tailnet.ts.net",
+		),
+	] {
+		let mut session =
+			Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+		session.settings.shell = shell.to_owned();
+		let remote = session.stage_host("remote.example").expect("remote host");
+		session.switch_host(remote);
+		session.open_here(&[exe, "remote", "setup", destination].map(str::to_owned));
+		let pane = session.focused().expect("the setup tab");
+		assert_eq!(host_of(pane.id), LOCAL);
+		let args = pane.args(shell);
+		assert_eq!(&args[args.len() - 2..], ["-c", expected]);
+	}
 }
 
 /// The hosts a host's machine shares are offered once each, by the
@@ -219,194 +214,12 @@ fn reconnect_resume_requires_cloud_idle_worker_and_cooldown() {
 
 #[test]
 #[cfg(desktop)]
-fn reconnecting_displays_resuming_until_link_returns() {
-	let started = Instant::now();
-	let mut resume = CloudResume {
-		in_flight: Some(started),
-		last_attempt: Some(started),
-		..CloudResume::default()
-	};
-	let mut state =
-		resume.link_changed(LinkState::Reconnecting { attempt: 1, error: String::from("paused") });
-	assert!(matches!(state, HostState::Reconnecting { attempt: 1, .. }));
-	resume.resuming(started, &mut state);
-	assert_eq!(state, HostState::Resuming);
-	for attempt in 2..=12 {
-		state = resume
-			.link_changed(LinkState::Reconnecting { attempt, error: String::from("still waking") });
-		assert_eq!(state, HostState::Resuming);
-	}
-
-	state = resume.link_changed(LinkState::Connected);
-	assert_eq!(state, HostState::Connected);
-	assert!(!resume.resuming);
-	assert!(resume.in_flight.is_some(), "a live worker still owns the single-flight slot");
-	// A delayed lifecycle notification must not hide the connected link.
-	resume.resuming(started, &mut state);
-	assert_eq!(state, HostState::Connected);
-	assert!(resume.finish(started, &mut state));
-	assert_eq!(state, HostState::Connected);
-	assert!(resume.in_flight.is_none());
-
-	state = resume.link_changed(LinkState::Reconnecting {
-		attempt: 1,
-		error:   String::from("another outage"),
-	});
-	assert!(matches!(state, HostState::Reconnecting { attempt: 1, .. }));
-	resume.resuming(started, &mut state);
-	assert!(matches!(state, HostState::Reconnecting { attempt: 1, .. }));
-}
-
-#[test]
-#[cfg(desktop)]
-fn finished_resume_restores_latest_attempt_and_ignores_stale_workers() {
-	let started = Instant::now();
-	let mut resume = CloudResume {
-		in_flight: Some(started),
-		last_attempt: Some(started),
-		..CloudResume::default()
-	};
-	let mut state =
-		resume.link_changed(LinkState::Reconnecting { attempt: 1, error: String::from("paused") });
-	let stale = started + Duration::from_secs(1);
-	resume.resuming(stale, &mut state);
-	assert!(matches!(state, HostState::Reconnecting { .. }));
-	assert!(!resume.finish(stale, &mut state));
-	assert_eq!(resume.in_flight, Some(started));
-
-	resume.resuming(started, &mut state);
-	state =
-		resume.link_changed(LinkState::Reconnecting { attempt: 3, error: String::from("latest") });
-	assert_eq!(state, HostState::Resuming);
-	assert!(resume.finish(started, &mut state));
-	assert_eq!(state, HostState::Reconnecting { attempt: 3, error: String::from("latest") });
-	assert!(!cloud_resume_due(
-		Some(true),
-		resume.in_flight.is_some(),
-		resume.last_attempt,
-		&LinkState::Reconnecting { attempt: 4, error: String::new() },
-		started + Duration::from_secs(29),
-	));
-}
-
-#[test]
-#[cfg(desktop)]
-fn running_cloud_needs_no_lifecycle_change() {
-	assert_eq!(
-		recover_cloud(
-			Ok(stencil_e2b::State::Running),
-			|| panic!("running machines do not show Resuming"),
-			|| panic!("running machines do not need waking"),
-			|| panic!("running machines are not forgotten"),
-		)
-		.unwrap(),
-		ResumeAction::Retry,
-	);
-}
-
-#[test]
-#[cfg(desktop)]
 fn resume_state_table() {
 	use stencil_e2b::{Error, State};
 	assert_eq!(resume_decision(Ok(State::Paused)).unwrap(), ResumeAction::Resume);
 	assert_eq!(resume_decision(Ok(State::Running)).unwrap(), ResumeAction::Retry);
 	assert_eq!(resume_decision(Err(Error::NotFound)).unwrap(), ResumeAction::Gone);
 	assert!(matches!(resume_decision(Err(Error::Unauthorized)), Err(Error::Unauthorized)));
-}
-
-#[test]
-#[cfg(desktop)]
-fn resume_failure_does_not_forget() {
-	assert!(
-		recover_cloud(
-			Ok(stencil_e2b::State::Paused),
-			|| {},
-			|| Err(stencil_e2b::Error::Unauthorized),
-			|| panic!("authorization failures do not forget machines"),
-		)
-		.is_err()
-	);
-}
-
-#[test]
-#[cfg(desktop)]
-fn paused_cloud_wakes_once_and_gone_cloud_forgets_record() {
-	use std::{
-		cell::Cell,
-		sync::atomic::{AtomicU64, Ordering},
-	};
-
-	use stencil_e2b::{Error, State};
-
-	use crate::cloud::{
-		machines::{Machine, ProviderId, Sent, SentCheckout, SentTab, Store},
-		tab::Layout,
-	};
-	static NEXT: AtomicU64 = AtomicU64::new(0);
-	let path = std::env::temp_dir().join(format!(
-		"tern-resume-{}-{}.json",
-		std::process::id(),
-		NEXT.fetch_add(1, Ordering::Relaxed),
-	));
-	let mut store = Store::at(path.clone()).unwrap();
-	let machine = Machine {
-		provider:  ProviderId::Stencil,
-		sandbox:   "sandbox".into(),
-		host:      "host".into(),
-		name:      "checkout".into(),
-		checkouts: vec![SentCheckout {
-			root: "/checkout".into(),
-			dir:  "~/checkout".into(),
-			sent: Sent {
-				branch:   None,
-				head:     "a".into(),
-				index:    "b".into(),
-				worktree: "c".into(),
-			},
-		}],
-		tab:       SentTab {
-			name:   None,
-			color:  None,
-			layout: Layout::Pane(0),
-			focus:  0,
-			panes:  Vec::new(),
-		},
-	};
-	store.upsert(machine.clone()).unwrap();
-	let connects = Cell::new(0);
-	let resuming = Cell::new(false);
-	let action = recover_cloud(
-		Ok(State::Paused),
-		|| resuming.set(true),
-		|| {
-			connects.update(|n| n + 1);
-			Ok(())
-		},
-		|| {
-			store
-				.remove(&machine.provider, &machine.sandbox)
-				.map_err(|e| e.to_string())
-		},
-	)
-	.unwrap();
-	assert_eq!(action, ResumeAction::Resume);
-	assert!(resuming.get());
-	assert_eq!(connects.get(), 1);
-	assert_eq!(store.records().len(), 1);
-	let action = recover_cloud(
-		Err(Error::NotFound),
-		|| panic!("gone machines do not resume"),
-		|| panic!("gone machines do not connect"),
-		|| {
-			store
-				.remove(&machine.provider, &machine.sandbox)
-				.map_err(|e| e.to_string())
-		},
-	)
-	.unwrap();
-	assert_eq!(action, ResumeAction::Gone);
-	assert!(Store::at(path.clone()).unwrap().records().is_empty());
-	std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -428,59 +241,6 @@ fn a_shells_directory_is_on_the_machine_its_daemon_connection_reached() {
 	assert!(!names_machine_of(&hosts, 3, "other"));
 	assert!(!names_machine_of(&hosts, 3, "laptop"), "not the chain's origin");
 	assert!(!names_machine_of(&hosts, 4, "devbox"), "only that host's machine");
-}
-
-/// A pairing refused before any key was challenged blames the code;
-/// one refused after it (the code was taken, the login failed) or a
-/// computer that never answered says what happened instead.
-#[test]
-#[cfg(native)]
-fn a_pairing_failure_blames_the_code_only_when_the_host_took_no_key() {
-	let mut s =
-		Session::new(crate::settings::Settings::default(), std::path::PathBuf::from("/tmp"), true);
-	let denied = |stage| {
-		ConnectError::Denied(Box::new(remote::Denial {
-			user: Some(String::from("you")),
-			keys: Vec::new(),
-			tailscale: false,
-			stage,
-			reason: String::from("permission denied"),
-		}))
-	};
-	let cases = [
-		("you@one.example", denied(remote::DenialStage::Hello), "Your computer refused this code"),
-		(
-			"you@two.example",
-			denied(remote::DenialStage::Session { user: Some(String::from("you")), why: None }),
-			"Could not connect to ",
-		),
-		(
-			"you@three.example",
-			ConnectError::Unreachable(remote::Unreachable {
-				ways:    Vec::new(),
-				timeout: Some(Duration::from_secs(10)),
-				why:     String::from("timed out"),
-			}),
-			"Could not connect to ",
-		),
-	];
-	for (address, error, says) in cases {
-		let host = s.stage_host(address).expect("a host");
-		let name = String::from("studio");
-		s.daemon
-			.attempts
-			.tx
-			.send(Attempt::Paired { host, result: Err(error), name })
-			.expect("sent");
-		s.out.toasts.clear();
-		assert!(s.poll_attempts(), "{address}: the attempt landed");
-		let toast = s.out.toasts.last().expect("a toast");
-		assert!(toast.text.starts_with(says), "{address}: {:?}", toast.text);
-		assert!(
-			matches!(s.host(host).expect("the host").link.state, HostState::Failed(_)),
-			"{address}"
-		);
-	}
 }
 
 #[test]

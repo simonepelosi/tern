@@ -272,7 +272,7 @@ pub trait Link: Send {
 	fn password_input(&self) -> bool {
 		false
 	}
-	/// Asks the far end for blobs `ids` this mirror's `image` nodes name
+	/// Asks the far end for blobs `ids` this mirror's nodes name
 	/// but neither its store nor its blob cache holds
 	/// ([`Screen::take_missing_blobs`]); the far end sends those it has
 	/// ([`Inbox::push_blob`]). A link with no far end to ask ignores it.
@@ -650,6 +650,8 @@ pub struct ScreenSummary<S> {
 	pub app:             Option<S>,
 	/// Some open surface's program listens for host events.
 	pub listening:       bool,
+	/// A listening surface or a visible cursor past column 0 on a drawn row.
+	pub at_prompt:       bool,
 	/// The active buffer has a live surface.
 	pub live:            bool,
 	/// That live surface is a chat (not just one kept in history).
@@ -700,9 +702,11 @@ impl<'a> ScreenSummary<&'a str> {
 		let records = screen.status();
 		let current = records.current();
 		let status_reported = records.reported();
+		let listening = surfaces.listening();
 		Self {
 			app: surfaces.app(),
-			listening: surfaces.listening(),
+			listening,
+			at_prompt: listening || screen.cursor_on_content(),
 			live: live.is_some(),
 			live_chat: live.is_some_and(crate::Surface::chat),
 			live_id,
@@ -736,6 +740,7 @@ impl<S> ScreenSummary<S> {
 		ScreenSummary {
 			app,
 			listening: self.listening,
+			at_prompt: self.at_prompt,
 			live: self.live,
 			live_chat: self.live_chat,
 			live_id: self.live_id,
@@ -1537,14 +1542,29 @@ impl Terminal {
 		{
 			return true;
 		}
+		// A key coming up, a bare modifier or a lock types nothing: the view
+		// stays where it was scrolled to, and a question on the screen, or
+		// input held for a program to start, never hears of them.
+		if event.action == crate::KeyAction::Release || event.key.is_silent() {
+			if let Some(input) = &mut self.deferred {
+				input.write(&bytes);
+				return true;
+			}
+			if asking || self.held.is_some() {
+				return false;
+			}
+			self.send(&bytes);
+			return true;
+		}
 		self.write(&bytes);
 		true
 	}
 
 	/// Types `key` with `mods` as a press (`tern send BLOCK keys`, Carly's
 	/// keys), encoded like [`Self::key`]; a character key carries its text
-	/// unless a modifier other than Shift turns it into a shortcut. False
-	/// when it sends nothing.
+	/// unless a modifier other than Shift turns it into a shortcut. No key is
+	/// down, so a program that hears releases is told it came up at once.
+	/// False when it sends nothing.
 	pub fn press(&mut self, key: Key, mods: Mods) -> bool {
 		let shift = mods.contains(Mods::SHIFT);
 		let plain = mods
@@ -1565,14 +1585,19 @@ impl Terminal {
 			Key::Char(ch) if plain => (ch.to_string(), None),
 			_ => (String::new(), None),
 		};
-		self.key(&KeyEvent {
+		let event = KeyEvent {
 			key,
 			mods,
 			action: KeyAction::Press,
 			shifted_key,
 			base_layout_key: None,
 			text: &text,
-		})
+		};
+		if !self.key(&event) {
+			return false;
+		}
+		let _ = self.key(&KeyEvent { action: KeyAction::Release, text: "", ..event });
+		true
 	}
 
 	/// Reports `event` to the program if its mouse modes ask for it, and says
@@ -1645,6 +1670,13 @@ impl Terminal {
 		}
 		self.send(crate::mouse::encode_focus(focused));
 		true
+	}
+
+	/// Whether the program last heard, or would have, that it has the focus
+	/// ([`Self::focus`]).
+	#[must_use]
+	pub const fn focused(&self) -> bool {
+		matches!(self.focus, Some(true))
 	}
 
 	/// Reports the window's visibility to the program when it asked for
@@ -2276,7 +2308,7 @@ fn child_env(
 		env.set("TERM_PROGRAM", &program.name);
 		env.set("TERM_PROGRAM_VERSION", &program.version);
 	}
-	if cwd.is_dir() {
+	if stencil_os::path::enterable_dir(cwd) {
 		env.set("PWD", cwd);
 	}
 	#[cfg(unix)]

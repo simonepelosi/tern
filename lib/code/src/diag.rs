@@ -205,6 +205,7 @@ impl CodeView {
 		let at = at.min(doc.text.len());
 		let from = self.offset();
 		self.sels = stencil_textbuf::Selections::caret(at);
+		self.drop_ghost_if_detached();
 		self.diags.hover = None;
 		self.reveal(ui, doc, at, true);
 		self.glide_from(ui, doc, from, at);

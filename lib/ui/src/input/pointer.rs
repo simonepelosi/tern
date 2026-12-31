@@ -10,7 +10,7 @@ use super::{
 	Press, aim,
 	autoscroll::ARM,
 	dispatch::{dispatch, element_of},
-	field, focus, host_text, resizer, scrollbar, select, set_chain, touch,
+	field, focus, handles, host_text, resizer, scrollbar, select, set_chain, touch,
 };
 use crate::{
 	Document, NodeId, SelectionHandles, Tag,
@@ -149,6 +149,7 @@ pub(super) fn down(doc: &mut Document, hit: Option<NodeId>, mut p: PointerInput)
 		} else {
 			PressFocus::Normal
 		},
+		hosted: touch::host_owned(doc, target, p.pos),
 		capture: target,
 		explicit: false,
 		lost: false,
@@ -294,7 +295,7 @@ fn press_focus(doc: &Document, target: NodeId) -> PressFocus {
 /// ancestor (or blur) unless a handler kept focus ([`Event::keep_focus`]),
 /// then place the caret in a focused field or start a document selection (or
 /// clear it). A finger's caret stays where it is in a field the host's text
-/// interaction edits ([`Document::host_interacts`]); its double tap on
+/// interaction edited before the press ([`Press::hosted`]); its double tap on
 /// selectable text selects the word there where selections show handles.
 fn default_down(doc: &mut Document, down: &Event, p: &PointerInput) -> bool {
 	let target = down.target;
@@ -328,17 +329,21 @@ fn default_down(doc: &mut Document, down: &Event, p: &PointerInput) -> bool {
 		None
 	} else if field::is_field(doc, target) && doc.focused() == Some(target) {
 		select::set_selection(doc, None);
-		if finger && touch::host_owned(doc, target, p.pos) {
+		if finger && doc.input.press.is_some_and(|press| press.hosted) {
 			None
 		} else {
-			field::pointer_down(doc, target, p.pos, p.clicks, p.mods.shift)
+			let drag = field::pointer_down(doc, target, p.pos, p.clicks, p.mods.shift);
+			if finger {
+				handles::arm_field(doc, target);
+			}
+			drag
 		}
 	} else if !finger && select::can_start(doc, target) {
 		select::pointer_down(doc, target, p.pos, p.clicks, p.mods.shift)
 	} else if finger
 		&& p.clicks == 2
 		&& doc.host.caps.selection_handles != SelectionHandles::None
-		&& touch::host_frame(doc, p.pos).is_none()
+		&& touch::host_frame(doc, target, p.pos).is_none()
 		&& select::over_text(doc, target, p.pos)
 	{
 		select::pointer_down(doc, target, p.pos, 2, false)
@@ -423,7 +428,11 @@ pub(super) fn moved(doc: &mut Document, mut hit: Option<NodeId>, mut p: PointerI
 	if !moved.is_prevented() {
 		match doc.input.drag {
 			Some(Drag::Field { unit, origin }) => {
-				field::drag(doc, unit, origin, p.pos);
+				if let Some(node) = field::drag(doc, unit, origin, p.pos)
+					&& doc.direct(p.pointer)
+				{
+					handles::arm_field(doc, node);
+				}
 			},
 			Some(Drag::Text { unit, origin }) => {
 				if let Some(hit) = hit {

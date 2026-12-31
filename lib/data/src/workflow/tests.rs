@@ -469,6 +469,52 @@ fn quoted_if_expression_spans() {
 }
 
 #[test]
+fn deeply_nested_conditions_point_at_the_excess_operator() {
+	let condition = "(".repeat(25_000);
+	let text = format!("if: {condition}");
+	let tree = crate::parse(crate::Format::Yaml, &text);
+	let workflow = Workflow::read(&tree);
+	let problems = lint(&workflow, &tree, &text);
+	assert_eq!(problems.len(), 1);
+	assert_eq!(&text[problems[0].span.clone()], "(");
+	assert!(problems[0].message.contains("nested too deeply"));
+	assert_eq!(if_words(&condition), None);
+}
+
+#[test]
+fn expression_depth_counts_chains_but_not_sibling_arguments() {
+	for (prefix, suffix) in [
+		("!", ""),
+		("(", ")"),
+		("f(", ")"),
+		("a[", "]"),
+		("", ".x"),
+		("", "[0]"),
+		("", "[*]"),
+		("", "== a"),
+	] {
+		let s = format!("{}a{}", prefix.repeat(512), suffix.repeat(512));
+		let (message, span) = expr::parse(&s).unwrap_err();
+		assert!(message.contains("nested too deeply"), "{prefix} {suffix}");
+		assert!(!span.is_empty());
+	}
+	for op in [" || ", " && "] {
+		let flat = std::iter::repeat_n("github.actor == 'someone'", 512)
+			.collect::<Vec<_>>()
+			.join(op);
+		let e = expr::parse(&flat).unwrap();
+		let mut members = 0;
+		e.walk(&mut |node| members += usize::from(node.member().is_some()));
+		assert_eq!(members, 512);
+	}
+	let s = format!("format({}true)", "github.event.name, ".repeat(512));
+	let e = expr::parse(&s).unwrap();
+	let mut members = 0;
+	e.walk(&mut |node| members += usize::from(node.member().is_some()));
+	assert_eq!(members, 512);
+}
+
+#[test]
 fn expression_parser() {
 	let e = expr::parse("!(a.b[0].c || contains(x.*.y, 'it''s')) && 0x10 >= -1.5e2").unwrap();
 	let mut members = Vec::new();

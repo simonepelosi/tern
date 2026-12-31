@@ -421,11 +421,9 @@
 	/* the context line keeps its place under a bud and runs round it: the straight track leaves
 	   the bud's base (its clip's slot) and ::after carries the line along the bud's contour, a 1px
 	   band inside it, in the track's inks, the fill as far along x as the share reaches. A share
-	   whose end lies under the bud reads past it. A phone's line runs along the bottom edge, and a
-	   line riding the agent tray (omp-tray.css) along the tray's, both clear of the bud; a folded
-	   composer shows no bud */
-	html:not(.tn-phone)
-		:scope:not(.sf-compact, .sf-tray-ctx, .sf-folded)
+	   whose end lies under the bud reads past it. A line riding the agent tray (omp-tray.css) runs
+	   along the tray's edge, clear of the bud; a folded composer shows no bud */
+	:scope:not(.sf-compact, .sf-tray-ctx, .sf-folded)
 		.sf-col[data-role^='omp.editor']:has(
 			> [data-role='omp.composer.line'] > [data-role='omp.composer.mode']
 		)
@@ -497,8 +495,7 @@
 			content: none;
 		}
 	}
-	html:not(.tn-phone)
-		:scope:not(.sf-compact, .sf-tray-ctx, .sf-folded)
+	:scope:not(.sf-compact, .sf-tray-ctx, .sf-folded)
 		.sf-col[data-role^='omp.editor']:has(
 			> [data-role='omp.composer.line'] > [data-role='omp.composer.mode'].sf-ghost
 		)
@@ -2862,19 +2859,8 @@
 	}
 }
 
-/* On phones only Reader has a pill. Spine and Console keep the context line on top. */
+/* phone: the composer's text buttons stay legible */
 @scope (.sf-region) {
-	html.tn-phone :scope.sf-chat-reader .sf-meter[data-role='omp.composer.context'] {
-		top: auto;
-		bottom: 3px;
-		left: 16px;
-		right: 16px;
-		height: 2px;
-	}
-	html.tn-phone :scope.sf-chat-reader [data-role='omp.composer.context'] .sf-mt-track {
-		top: 0;
-		height: 2px;
-	}
 	html.tn-phone .sf-col[data-role^='omp.editor'] .sf-text.sf-act {
 		font-size: max(11px, 1em);
 	}

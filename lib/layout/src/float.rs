@@ -181,9 +181,16 @@ impl Floats<'_> {
 	/// `[top, top + height)`: where the band next widens. `None` when no
 	/// float is beside it.
 	pub fn next_edge(&mut self, top: f32, height: f32) -> Option<f32> {
-		self
-			.next_edge_at(top + self.origin.y, height)
-			.map(|y| y - self.origin.y)
+		let edge = self.next_edge_at(top + self.origin.y, height)?;
+		let local = edge - self.origin.y;
+		// Subtracting a distant origin can round the edge back into the
+		// float, even to `top` itself. Round up only when the next band
+		// would still see this float in the context's coordinates.
+		Some(if local + self.origin.y < edge {
+			local.next_up()
+		} else {
+			local
+		})
 	}
 
 	/// [`Self::next_edge`] in the context's coordinates.
@@ -343,6 +350,21 @@ mod tests {
 		assert_eq!(floats.clearance(Clear::Right), Some(30.0));
 		assert_eq!(floats.clearance(Clear::Both), Some(50.0));
 		assert_eq!(floats.bottom(), Some(50.0));
+	}
+
+	#[test]
+	fn a_translated_edge_opens_the_band_even_when_rounded_down() {
+		let mut context = FloatContext::new();
+		let mut root = context.view();
+		root.place(Float::Left, size(80.0, 0.5), 0.0, 0.0, 100.0, Clear::None);
+		root.place(Float::Right, size(20.0, 1.25), 0.0, 0.0, 100.0, Clear::None);
+		let origin = 16_777_216.0;
+		let mut child = root.at(Point { x: 0.0, y: origin });
+		let first = child.next_edge(-origin, 10.0).unwrap();
+		assert_eq!(child.band(first, 10.0, 0.0, 100.0), (0.0, 80.0));
+		let second = child.next_edge(first, 10.0).unwrap();
+		assert_eq!(child.band(second, 10.0, 0.0, 100.0), (0.0, 100.0));
+		assert_eq!(child.next_edge(second, 10.0), None);
 	}
 
 	#[test]

@@ -20,8 +20,6 @@
 		flex-direction: column;
 		gap: 16px;
 		padding: 14px 12px;
-		overflow-y: auto;
-		scrollbar-width: none;
 		background: var(--bg-2);
 		box-shadow: inset -1px 0 0 var(--l2);
 		html.glass & {
@@ -30,6 +28,7 @@
 	}
 	.pf-brand {
 		display: flex;
+		flex: none;
 		align-items: center;
 		gap: 10px;
 		height: 36px;
@@ -65,13 +64,24 @@
 	}
 	/* a vertical nav's selection is one card under the rows (prefs.rs `place_plate`) that glides to each page chosen on the
    snappy spring, its look unchanged as it travels; the open row clears its own card, and its hover and press tints, while
-   the plate is under it */
-	.pf-plate {
+   the plate is under it. The wake is the clicked row's tint until the plate is there: its leading edge wipes it away
+   (`wipe`), and at rest nothing of it shows */
+	.pf-plate,
+	.pf-wake {
 		display: none;
 	}
 	.pf-groups.plated {
 		position: relative;
 		isolation: isolate;
+		> .pf-wake {
+			display: block;
+			position: absolute;
+			z-index: -1;
+			border-radius: 8px;
+			background: var(--fill-2);
+			clip-path: inset(0 0 100% 0);
+			pointer-events: none;
+		}
 		> .pf-plate {
 			display: block;
 			position: absolute;
@@ -123,6 +133,7 @@
 	/* search */
 	.pf-search {
 		display: flex;
+		flex: none;
 		align-items: center;
 		gap: 8px;
 		height: var(--ctl-h);
@@ -1279,7 +1290,6 @@
 			flex: none;
 			gap: 8px;
 			padding: 8px 12px 0;
-			overflow: visible;
 			background: none;
 			box-shadow: inset 0 -1px 0 var(--l1);
 		}
@@ -1505,16 +1515,10 @@
 			width: 212px;
 			gap: 10px;
 			padding: 10px 10px 12px;
-			overflow-y: auto;
 			box-shadow: inset -1px 0 0 var(--l1);
 		}
-		/* the header keeps its height over pages that scroll */
 		.pf-brand {
-			flex: none;
 			padding: 0 6px;
-		}
-		.pf-search {
-			flex: none;
 		}
 		.pf-close {
 			position: absolute;
@@ -1523,15 +1527,13 @@
 			z-index: 5;
 			margin: 0;
 		}
-		/* one column however short the sheet: the nav scrolls */
+		/* one column however short the sheet: it scrolls (below) */
 		.pf-groups {
-			flex: none;
 			flex-direction: column;
 			flex-wrap: nowrap;
 			align-items: stretch;
 			gap: 16px;
 			height: auto;
-			margin-top: 6px;
 		}
 		.pf-group {
 			display: block;
@@ -1631,6 +1633,24 @@
 		}
 	}
 
+	/* a column of pages (the full page's, its rail, a wide sheet's) scrolls alone: the header and search stay over it and
+   whatever a host appends to the nav under it. The inset holds the open row's card shadow, which the scroller would clip,
+   and the fade at both ends */
+	.pf:not(.sheet) .pf-groups,
+	.pf.sheet.wide .pf-groups {
+		min-height: 0;
+		margin: 0 -6px;
+		padding: 6px;
+		overflow-y: auto;
+		scrollbar-width: none;
+		scroll-padding: 6px 0;
+		mask-image: linear-gradient(transparent, #000 6px, #000 calc(100% - 6px), transparent);
+	}
+	/* the full page's gap already sets the pages off from the search */
+	.pf:not(.sheet) .pf-groups {
+		margin-block: -6px;
+	}
+
 	/* stacked (prefs::set_stacked, a phone): a full-screen column; the header is a back button and the page's name, the list a
    column of touch rows under the search field, a page pushed in from the right over it; .listing / .searching say which shows */
 	.pf.sheet.stack {
@@ -1641,7 +1661,6 @@
 			box-shadow: none;
 		}
 		.pf-brand {
-			flex: none;
 			height: 52px;
 			gap: 6px;
 			padding: 0 8px;
@@ -1674,7 +1693,6 @@
 		}
 		.pf-search {
 			display: none;
-			flex: none;
 			height: 40px;
 			margin: 0 16px 8px;
 			padding: 0 14px;
@@ -2204,6 +2222,10 @@
 				height: 44px;
 				font-size: 16px;
 				color: var(--t1);
+			}
+			/* the suggestions are a group of their own, as far from the field as a section */
+			.pf-sec-t {
+				margin-top: 20px;
 			}
 			.pf-pick-s {
 				display: flex;

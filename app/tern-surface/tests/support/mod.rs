@@ -50,6 +50,8 @@ pub struct Pane {
 	pub chat:            Chat,
 	/// The interface font size synced with (px; drives region CSS `zoom`).
 	pub ui_font:         f32,
+	/// The terminal's font size synced with (px).
+	pub font:            f32,
 	/// The grid cell synced with (px).
 	pub cell:            Size,
 	/// Columns per tab stop in native output.
@@ -157,6 +159,7 @@ impl Pane {
 			chat: Chat::Reader,
 			// The sheets' own size: no zoom by default, so their px are window px.
 			ui_font: DESIGN_FONT,
+			font: DESIGN_FONT,
 			cell: Size::new(7.2, 17.0),
 			tab_width: TAB_WIDTH,
 			split_diffs: false,
@@ -312,7 +315,7 @@ impl Pane {
 			surfaces:          self.screen.surfaces(),
 			dark:              false,
 			reduce_motion:     self.app.ui.reduced_motion,
-			font:              DESIGN_FONT,
+			font:              self.font,
 			ui_font:           self.ui_font,
 			cell:              self.cell,
 			advance:           self.cell.w,
@@ -652,4 +655,19 @@ impl Pane {
 
 pub fn apc(verb: &str, body: &Value) -> Vec<u8> {
 	format!("\x1b_tsp;{verb};{body}\x1b\\").into_bytes()
+}
+
+/// Real bytes sent through the protocol's blob verb, and the id (their
+/// sha256) Tern names them by.
+pub fn image_blob(bytes: &[u8], mime: &str) -> (String, Vec<u8>) {
+	use sha2::{Digest as _, Sha256};
+	use stencil_encoding::{
+		base64::{Engine as _, STANDARD},
+		hex,
+	};
+
+	let id = hex::encode(&Sha256::digest(bytes));
+	let data = STANDARD.encode(bytes);
+	let wire = format!("\x1b_tsp;b;mime={mime};{data}\x1b\\").into_bytes();
+	(id, wire)
 }

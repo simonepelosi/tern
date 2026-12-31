@@ -559,11 +559,7 @@ fn draw_frames(ui: &mut Document, list: NodeId, data: &Data, s: &mut Trace) {
 		let (chev, _) = heading.next().expect("fold chevron");
 		ui.set_attr(chev, "aria-hidden", "true");
 		chips::set_icon(ui, chev, icons::named("chev-r"));
-		let label = if count == 1 {
-			"1 library frame".to_owned()
-		} else {
-			format!("{count} library frames")
-		};
+		let label = tr!("stacktrace.library_frames", count = count);
 		ui.set_text(heading.next().expect("fold label").0, &label);
 		let (fold_body, _) = parts.next().expect("fold body");
 		let frames = range.map(|k| (data.frames[k].at_line(), k));

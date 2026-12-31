@@ -221,7 +221,7 @@ back.
 | `agent` | `"omp" \| "acp"` | omp, or a `tern acp` chat |
 | `session` | `string` | omp's session file, or the `tern acp` chat's `<agent>:<session>` |
 | `how` | `"resume" \| "restore" \| "fork"` | The flag that follows the command: `--restore` for an omp that understands it, `--resume` otherwise, `--fork` in a fork |
-| `command` | `string` | What Tern runs before the flag: `omp` in a shell where it was typed, an agent pane's own command (an omp's without its first prompt), or `tern acp` |
+| `command` | `string` | What Tern runs before the flag: `omp` in a shell where it was typed, an agent pane's own command (an omp's without its first prompt), or the `tern acp` launcher with any saved server flags |
 | `line` | `string?` | The command line the pane's shell was running (`sandbox -k omp --model x`); `nil` when unknown, as in an agent pane |
 
 Return the command to run in place of `command`, or `nil` to keep it. Tern
@@ -231,8 +231,9 @@ it.
 
 - An agent pane keeps the command it ran: after a restart that ran your
   result, the next one hands you that result as `command`. Check whether
-  your wrapper is already there before adding it. A `tern acp` chat always
-  comes as `tern acp`.
+  your wrapper is already there before adding it. To wrap a `tern acp`
+  launcher, keep `ev.command` whole so its saved server flags survive.
+  Tern doesn't add those flags to a replacement command.
 - Only plugins that registered a `reopen` handler are asked, in id order,
   each seeing the command the previous one returned; one plugin's handlers
   run in registration order.

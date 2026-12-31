@@ -393,7 +393,8 @@
 			flex: none;
 			-webkit-mask-image: none;
 			mask-image: none;
-			> .sf-doc-scroll {
+			> .sf-doc-scroll,
+			> .sf-doc-scroll > .sf-doc-flow {
 				overflow: visible;
 			}
 			.sf-doc-card {

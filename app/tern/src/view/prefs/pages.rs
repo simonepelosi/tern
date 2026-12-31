@@ -1212,19 +1212,31 @@ pub fn advanced(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 	}
 
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.pages.diagnostics"));
-	let ctl = actions(
-		doc,
-		prefs,
-		sec,
-		&stencil_i18n::tr!("prefs.pages.logs_and_app_state"),
-		&stencil_i18n::tr!("prefs.pages.each_tern_process_s_log_a_snapshot"),
-	);
+	// A device that runs no shells shares its log and writes no snapshot.
+	let (logs, about) = if super::MOBILE {
+		(
+			stencil_i18n::tr!("core.commands.share_logs"),
+			stencil_i18n::tr!("prefs.pages.tern_s_log_on_this_device_without"),
+		)
+	} else {
+		(
+			stencil_i18n::tr!("prefs.pages.open_logs"),
+			stencil_i18n::tr!("prefs.pages.each_tern_process_s_log_a_snapshot"),
+		)
+	};
+	// The command's own title names the app state, which mobile does not share.
+	let title = if super::MOBILE {
+		logs.to_string()
+	} else {
+		Command::OpenLogs.title()
+	};
+	let ctl = actions(doc, prefs, sec, &stencil_i18n::tr!("prefs.pages.logs_and_app_state"), &about);
 	let btns = doc.create(Tag::Div);
 	doc.append(ctl, btns);
 	ui!(patch doc, btns =>
 		<div class="pf-btns">
-			<button class="btn sm" title={Command::OpenLogs.title()}
-				on:click={|doc: &mut Document, _| crate::view::defer(doc, |app| Command::OpenLogs.run(app))}><i:bug/>{stencil_i18n::tr!("prefs.pages.open_logs")}</button>
+			<button class="btn sm" title={title}
+				on:click={|doc: &mut Document, _| crate::view::defer(doc, |app| Command::OpenLogs.run(app))}><i:bug/>{logs}</button>
 			<button class="btn sm" title={Command::OpenAppData.title()}
 				on:click={|doc: &mut Document, _| crate::view::defer(doc, |app| Command::OpenAppData.run(app))}><i:database/>{stencil_i18n::tr!("prefs.pages.open_app_data")}</button>
 		</div>

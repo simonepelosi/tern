@@ -306,6 +306,21 @@ pub enum Key {
 }
 
 impl Key {
+	/// Whether the key by itself types and moves nothing: a bare modifier, a
+	/// lock, Insert or Menu. A program can still hear of it.
+	#[must_use]
+	pub const fn is_silent(self) -> bool {
+		matches!(
+			self,
+			Self::Modifier(_)
+				| Self::CapsLock
+				| Self::NumLock
+				| Self::ScrollLock
+				| Self::Insert
+				| Self::Menu
+		)
+	}
+
 	/// The key's protocol code: the unshifted codepoint for [`Key::Char`],
 	/// otherwise the private-use-area code of the functional key table.
 	#[must_use]

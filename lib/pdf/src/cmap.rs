@@ -5,9 +5,35 @@ use stencil_hash::HashMap;
 
 use crate::agl::glyph_name_to_unicode;
 
-/// Maximum number of entries expanded from a single `beginbfrange` entry to
-/// guard against malformed or hostile PDFs.
-const MAX_BFRANGE_EXPANSION: u32 = 65_536;
+/// One allowance across `bfchar` and both forms of `bfrange`.
+const MAX_UNICODE_MAPPINGS: u32 = 65_536;
+const MAX_TARGET_BYTES: usize = 512;
+const MAX_UNICODE_BYTES: usize = 4 << 20;
+
+/// Count attempts, not distinct keys: overlapping ranges still cost work.
+struct MappingBudget {
+	entries: u32,
+	bytes:   usize,
+}
+
+impl MappingBudget {
+	fn insert(&mut self, cmap: &mut CMap, code: u32, value: String) {
+		if self.entries == 0 || value.is_empty() {
+			return;
+		}
+		self.entries -= 1;
+		if let Some(left) = self.bytes.checked_sub(value.len()) {
+			self.bytes = left;
+			cmap.bf_map.insert(code, value);
+		}
+	}
+
+	fn hex(&mut self, cmap: &mut CMap, code: u32, target: &[u8]) {
+		if self.entries != 0 && target.len() <= MAX_TARGET_BYTES {
+			self.insert(cmap, code, decode_utf16be_target(target));
+		}
+	}
+}
 
 /// A single codespace range defining valid multi-byte character codes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +90,7 @@ impl CMap {
 	/// `beginbfrange`, `begincidchar`, `begincidrange`, `/WMode`).
 	pub fn parse(bytes: &[u8]) -> Self {
 		let mut cmap = Self::default();
+		let mut budget = MappingBudget { entries: MAX_UNICODE_MAPPINGS, bytes: MAX_UNICODE_BYTES };
 		let tokens = tokenize_cmap(bytes);
 		let mut i = 0;
 
@@ -113,15 +140,12 @@ impl CMap {
 							let code = bytes_to_u32(src);
 							match tokens.get(i + 1) {
 								Some(CMapToken::Hex(dst)) => {
-									let s = decode_utf16be_target(dst);
-									if !s.is_empty() {
-										cmap.bf_map.insert(code, s);
-									}
+									budget.hex(&mut cmap, code, dst);
 									i += 2;
 								},
 								Some(CMapToken::Name(name)) => {
 									if let Some(s) = glyph_name_to_unicode(name) {
-										cmap.bf_map.insert(code, s);
+										budget.insert(&mut cmap, code, s);
 									}
 									i += 2;
 								},
@@ -150,14 +174,14 @@ impl CMap {
 							let hi = bytes_to_u32(hi_b);
 							match tokens.get(i + 2) {
 								Some(CMapToken::Hex(dst_start)) => {
-									if lo <= hi {
-										let count = (hi - lo).min(MAX_BFRANGE_EXPANSION - 1);
+									if lo <= hi
+										&& (1..=MAX_TARGET_BYTES).contains(&dst_start.len())
+										&& budget.entries != 0
+									{
+										let count = (hi - lo).min(budget.entries - 1);
 										let mut cur_bytes = dst_start.clone();
 										for offset in 0..=count {
-											let s = decode_utf16be_target(&cur_bytes);
-											if !s.is_empty() {
-												cmap.bf_map.insert(lo + offset, s);
-											}
+											budget.hex(&mut cmap, lo + offset, &cur_bytes);
 											increment_utf16be_bytes(&mut cur_bytes);
 										}
 									}
@@ -174,10 +198,7 @@ impl CMap {
 											},
 											CMapToken::Hex(dst) => {
 												if code <= hi {
-													let s = decode_utf16be_target(dst);
-													if !s.is_empty() {
-														cmap.bf_map.insert(code, s);
-													}
+													budget.hex(&mut cmap, code, dst);
 													code = code.saturating_add(1);
 												}
 												i += 1;
@@ -185,7 +206,7 @@ impl CMap {
 											CMapToken::Name(name) => {
 												if code <= hi {
 													if let Some(s) = glyph_name_to_unicode(name) {
-														cmap.bf_map.insert(code, s);
+														budget.insert(&mut cmap, code, s);
 													}
 													code = code.saturating_add(1);
 												}
@@ -705,6 +726,33 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn oversized_unicode_targets_do_not_shift_following_mappings() {
+		let long = "0041".repeat(MAX_TARGET_BYTES / 2 + 1);
+		let src = format!(
+			"1 beginbfchar <01> <{long}> endbfchar
+			2 beginbfrange <02> <03> <{long}> <04> <05> [<{long}> <0042>] endbfrange"
+		);
+		let cmap = CMap::parse(src.as_bytes());
+		assert_eq!(cmap.bf_map.len(), 1);
+		assert_eq!(cmap.lookup_unicode(5), Some("B"));
+	}
+
+	#[test]
+	fn unicode_mapping_limits_apply_across_overwrites_and_ligatures() {
+		let mut cmap = CMap::default();
+		let mut budget = MappingBudget { entries: 4, bytes: 4 };
+		budget.hex(&mut cmap, 1, b"\0A");
+		budget.hex(&mut cmap, 1, b"\0B");
+		budget.hex(&mut cmap, 2, b"\0f\0f\0i");
+		budget.hex(&mut cmap, 3, b"\0C");
+		budget.hex(&mut cmap, 4, b"\0D");
+		assert_eq!(cmap.lookup_unicode(1), Some("B"));
+		assert_eq!(cmap.lookup_unicode(2), None);
+		assert_eq!(cmap.lookup_unicode(3), Some("C"));
+		assert_eq!(cmap.lookup_unicode(4), None);
+	}
 
 	#[test]
 	fn parse_tounicode_bfchar_bfrange_and_surrogates() {

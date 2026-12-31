@@ -219,6 +219,34 @@ impl Target {
 		}
 	}
 
+	/// AppKit can make the page first responder before delivering mouseDown.
+	/// Only a press over this view distinguishes a click from a focus request.
+	pub(super) fn focused(&self, page: &NSView, focused: bool) {
+		let pressed = focused
+			&& NSEvent::pressedMouseButtons() != 0
+			&& NSApplication::sharedApplication(page.mtm())
+				.currentEvent()
+				.is_some_and(|e| {
+					matches!(
+						e.r#type(),
+						NSEventType::LeftMouseDown
+							| NSEventType::RightMouseDown
+							| NSEventType::OtherMouseDown
+					) && page
+						.window()
+						.is_some_and(|w| w.windowNumber() == e.windowNumber())
+						&& page.mouse_inRect(
+							page.convertPoint_fromView(e.locationInWindow(), None),
+							page.bounds(),
+						)
+				});
+		self.report(if pressed {
+			WebViewEvent::PointerFocus
+		} else {
+			WebViewEvent::Focus(focused)
+		});
+	}
+
 	/// Reports a failed navigation (not one another replaced).
 	fn failed(&self, error: &NSError) {
 		let dropped =
@@ -291,7 +319,7 @@ define_class!(
 			let became: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
 			if became {
 				super::webext::activated(self.ivars().id);
-				self.ivars().report(WebViewEvent::Focus(true));
+				self.ivars().focused(self, true);
 			}
 			became
 		}
@@ -301,7 +329,7 @@ define_class!(
 			// SAFETY: forwarding the same selector to WKWebView.
 			let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
 			if resigned {
-				self.ivars().report(WebViewEvent::Focus(false));
+				self.ivars().focused(self, false);
 			}
 			resigned
 		}

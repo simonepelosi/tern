@@ -188,7 +188,7 @@ fn build(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 	let s = m.state::<Trace>();
 	for kid in std::mem::take(&mut s.kids) {
 		if let Some(k) = cx.st.nodes.get(&kid) {
-			cx.ui.detach(k.el);
+			cx.ui.lift(k.el);
 		}
 	}
 	for key in std::mem::take(&mut s.timers) {

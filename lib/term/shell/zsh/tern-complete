@@ -17,8 +17,8 @@
 # others) and `"find":true`: for one cut short, `cmp;find;<id>;{"f":…}` asks
 # for those of all the matches that the filter `f` finds, answered with
 # `ESC _ cmp;found;<json> ESC \` while the wait goes on. Other input ends the
-# wait, the line kept as it is, and `ESC _ cmp;end;<id> ESC \` tells the
-# terminal no answer is read any more.
+# wait, the line kept as it is. Whenever the widget stops reading,
+# `ESC _ cmp;end;<id> ESC \` tells the terminal so.
 #
 # Tab is taken over at the first prompt, once the user's startup files have
 # run, and only when it is still bound to one of zsh's own completion widgets
@@ -441,6 +441,12 @@ _tern_cmp_field() {
 	'builtin' 'return' 1
 }
 
+# Tells the terminal that no answer to the request is read any more. Leaves
+# `REPLY` alone.
+_tern_cmp_end() {
+	{ 'builtin' 'print' -rn -- $'\e_cmp;end;'"$_tern_cmp_id"$'\e\\' >/dev/tty } 2>/dev/null
+}
+
 # Sends the recorded matches to the terminal and waits for it to show them.
 # Status 1: the terminal did not answer.
 _tern_cmp_ask() {
@@ -453,19 +459,20 @@ _tern_cmp_ask() {
 	(( ++_tern_cmp_id ))
 	_tern_cmp_request "$_tern_cmp_prefix"
 	{ 'builtin' 'print' -rn -- $'\e_cmp;q;'"$REPLY"$'\e\\' >/dev/tty } 2>/dev/null || 'builtin' 'return' 1
-	_tern_cmp_recv 0.3 && [[ $REPLY == ok\;* ]] || 'builtin' 'return' 1
+	_tern_cmp_recv 0.3 && [[ $REPLY == ok\;* ]] && 'builtin' 'return' 0
+	_tern_cmp_end
+	'builtin' 'return' 1
 }
 
 # Waits for the terminal's answer, answering its `find`s on the way. Status 0:
 # insert match `_tern_cmp_pick`, picked; 1: done. Keys typed meanwhile end the
-# wait and keep the line as it is; the terminal hears that no answer is read
-# any more (`cmp;end`).
+# wait and keep the line as it is.
 _tern_cmp_answer() {
 	'builtin' 'emulate' -L zsh -o extended_glob -o no_aliases
 	'builtin' 'local' kind json prefix=$_tern_cmp_prefix
 	while :; do
 		if ! _tern_cmp_recv '' stop; then
-			{ 'builtin' 'print' -rn -- $'\e_cmp;end;'"$_tern_cmp_id"$'\e\\' >/dev/tty } 2>/dev/null
+			_tern_cmp_end
 			'builtin' 'return' 1
 		fi
 		kind=${REPLY%%\;*} json=${REPLY#*\;*\;}
@@ -474,6 +481,7 @@ _tern_cmp_answer() {
 			_tern_cmp_found "$json"
 			'builtin' 'continue'
 		fi
+		_tern_cmp_end
 		case $kind in
 			(pick)
 				if _tern_cmp_field "$json" w; then

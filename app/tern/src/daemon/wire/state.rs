@@ -244,6 +244,22 @@ pub struct State {
 	pub surfaces:   Option<SurfaceEnv>,
 	/// Every pane.
 	pub panes:      Vec<PaneState>,
+	/// What each device's window showing every window showed last: its next
+	/// one opens there. Empty in files from before it was kept.
+	pub showing:    HashMap<Actor, Showing>,
+}
+
+/// What a window showing every window (a phone's) showed when it last
+/// published. No window key's structure keeps it, and a phone keeps none of
+/// its own: a relaunched one is welcomed with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Showing {
+	/// The session.
+	pub space:  u64,
+	/// Its tab.
+	pub active: Option<u64>,
+	/// The tab each session showed last: `(session, tab)`.
+	pub recent: Vec<(u64, u64)>,
 }
 
 /// One pane in a [`State`].
@@ -399,7 +415,12 @@ impl State {
 			})
 			.sum();
 		let layouts: usize = self.layouts.iter().map(|(k, v)| k.len() + v.len()).sum();
-		PANE_FRAMING + layouts + theme_size(&self.theme) + panes
+		let showing: usize = self
+			.showing
+			.iter()
+			.map(|(who, s)| 48 + who.principal.len() + who.user.len() + s.recent.len() * 24)
+			.sum();
+		PANE_FRAMING + layouts + theme_size(&self.theme) + panes + showing
 	}
 }
 

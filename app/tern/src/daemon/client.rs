@@ -125,6 +125,10 @@ const RESTORE_JOBS: usize = 2;
 /// what it takes, as a computer under full load holds it back for seconds.
 #[cfg(native)]
 const STARTUP: Duration = Duration::from_secs(5);
+/// A cold replacement must start a new process and restore the saved
+/// session before answering. On macOS launchd can also delay the launch.
+#[cfg(native)]
+const RESTORE_STARTUP: Duration = Duration::from_secs(15);
 /// How long a daemon being replaced gets to stop: after SIGTERM, and again
 /// after SIGKILL, or after `TerminateProcess` ([`Client::replace`]), or
 /// after [`Request::Stop`] ([`Client::restart_local`]). A daemon stopping
@@ -244,6 +248,24 @@ pub enum Restart {
 	/// programs started again (agent panes resuming their omp sessions,
 	/// agents and editors running again, the rest as shells).
 	Restored,
+}
+
+/// How the daemon the window is waiting for was started.
+#[cfg(native)]
+enum DaemonStart {
+	Launch,
+	Restart(Restart),
+}
+
+#[cfg(native)]
+impl DaemonStart {
+	fn budget(self) -> Duration {
+		match self {
+			Self::Launch => STARTUP,
+			Self::Restart(Restart::HandedOver) => UPGRADE,
+			Self::Restart(Restart::Restored) => RESTORE_STARTUP,
+		}
+	}
 }
 
 /// What [`Client::restart_local`] may do to the programs the daemon runs:
@@ -408,6 +430,36 @@ impl From<io::Error> for ConnectError {
 #[cfg(native)]
 fn unanswered(error: &io::Error) -> bool {
 	matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+}
+
+/// Tries to attach until the daemon welcomes the window or its startup
+/// budget expires. A hello can already be in progress at the deadline.
+#[cfg(native)]
+fn retry_daemon_start<T>(
+	start: DaemonStart,
+	mut connect: impl FnMut() -> io::Result<T>,
+	mut elapsed: impl FnMut() -> Duration,
+	mut sleep: impl FnMut(Duration),
+) -> Result<T, ConnectError> {
+	let budget = start.budget();
+	loop {
+		match connect() {
+			Ok(attached) => return Ok(attached),
+			Err(error) if elapsed() >= budget => {
+				return Err(match error.kind() {
+					io::ErrorKind::NotFound => {
+						ConnectError::Failed("the session daemon did not start".into())
+					},
+					_ if unanswered(&error) => ConnectError::Silent,
+					_ => ConnectError::Failed(stencil_i18n::tr!(
+						"daemon.client.session_did_answer",
+						error = stencil_i18n::Arg::display(&error),
+					)),
+				});
+			},
+			Err(_) => sleep(Duration::from_millis(5)),
+		}
+	}
 }
 
 /// A timeout on the socket or pipe alone applies separately to every
@@ -634,6 +686,8 @@ pub enum Update {
 		/// Encoded `tern_plugins::replica::ViewFrame`.
 		packet: bytes::Bytes,
 	},
+	/// A remote connection could not confirm all the input it was given.
+	InputLost,
 	/// Restricted pane UI update for both the native and browser replica.
 	UiFrame {
 		/// Pane receiving the new model or operations.
@@ -931,7 +985,7 @@ impl Client {
 	pub fn connect_launched(window: &str, attach: Attach) -> Result<(Self, Welcome), ConnectError> {
 		let path = super::socket_path()
 			.ok_or_else(|| ConnectError::Failed("no directory for the daemon's socket".into()))?;
-		Self::await_daemon(&path, window, STARTUP, attach)
+		Self::await_daemon(&path, window, DaemonStart::Launch, attach)
 	}
 
 	/// Stops the stale daemon `stale` names and starts `exe`'s daemon on
@@ -994,12 +1048,9 @@ impl Client {
 			return Err(RestartError::Failed(String::from("no directory for the daemon's socket")));
 		};
 		let how = self.restart_unattached(version, programs)?;
-		let within = match how {
-			Restart::HandedOver => UPGRADE,
-			Restart::Restored => STARTUP,
-		};
-		let (client, welcome) = Self::await_daemon(&path, window, within, Attach::Restore)
-			.map_err(|e| RestartError::Failed(e.to_string()))?;
+		let (client, welcome) =
+			Self::await_daemon(&path, window, DaemonStart::Restart(how), Attach::Restore)
+				.map_err(|e| RestartError::Failed(e.to_string()))?;
 		Ok((client, welcome, how))
 	}
 
@@ -1193,7 +1244,8 @@ impl Client {
 		start_daemon(exe, socket).map_err(|e| {
 			stencil_i18n::tr!("daemon.client.start", e = stencil_i18n::Arg::display(&e),)
 		})?;
-		Self::await_daemon(socket, window, STARTUP, attach).map_err(|e| e.to_string())
+		Self::await_daemon(socket, window, DaemonStart::Restart(Restart::Restored), attach)
+			.map_err(|e| e.to_string())
 	}
 
 	/// [`Client::replace`] with this executable and this machine's socket
@@ -1214,7 +1266,7 @@ impl Client {
 	}
 
 	/// Connects window key `window` to a daemon just started on `socket`,
-	/// giving it `within` to answer, taking the key as `attach` says.
+	/// using the budget for `start` and taking the key as `attach` says.
 	///
 	/// # Errors
 	/// When it never answers: no socket (the daemon never started), a
@@ -1224,28 +1276,16 @@ impl Client {
 	fn await_daemon(
 		socket: &Path,
 		window: &str,
-		within: Duration,
+		start: DaemonStart,
 		attach: Attach,
 	) -> Result<(Self, Welcome), ConnectError> {
-		let deadline = Instant::now() + within;
-		loop {
-			match Self::connect_window(socket, window, attach) {
-				Ok(attached) => return Ok(attached),
-				Err(error) if Instant::now() >= deadline => {
-					return Err(match error.kind() {
-						io::ErrorKind::NotFound => {
-							ConnectError::Failed("the session daemon did not start".into())
-						},
-						_ if unanswered(&error) => ConnectError::Silent,
-						_ => ConnectError::Failed(stencil_i18n::tr!(
-							"daemon.client.session_did_answer",
-							error = stencil_i18n::Arg::display(&error),
-						)),
-					});
-				},
-				Err(_) => thread::sleep(Duration::from_millis(5)),
-			}
-		}
+		let began = Instant::now();
+		retry_daemon_start(
+			start,
+			|| Self::connect_window(socket, window, attach),
+			|| began.elapsed(),
+			thread::sleep,
+		)
 	}
 
 	/// Connects the first window (window key empty) to the daemon on
@@ -1599,7 +1639,7 @@ impl Client {
 			return RestartOutcome::Legacy(self.spawn_terminal(spawn, config, true));
 		}
 		let restart_id = self.shared.subsystems().answers.next_id();
-		let generation = {
+		let (generation, retired) = {
 			let mut panes = self.shared.panes.lock();
 			let generation = panes.pull.generation();
 			panes.pull.invalidate(pane);
@@ -1609,13 +1649,14 @@ impl Client {
 			let state = panes.map.entry(pane).or_default();
 			state.exit = None;
 			state.pending_restart = Some(restart_id);
+			let mut discarded = None;
 			if state.pending.is_some() {
 				state.resync = true;
-				self.shared.discard_inbox(&mut panes, pane);
+				discarded = Some(self.shared.discard_inbox(&mut panes, pane));
 			}
-			panes.checkpoint.take_if(|(of, ..)| *of == pane);
-			generation
+			(generation, (discarded, panes.take_checkpoint(pane)))
 		};
+		drop(retired);
 		self
 			.shared
 			.send_gen(&Request::RestartPane { id: restart_id, spawn }, generation);
@@ -1625,24 +1666,23 @@ impl Client {
 	/// Opens the mirror before sending the start or restart request.
 	fn spawn_terminal(&self, spawn: Spawn, config: Config, restart: bool) -> Terminal {
 		let pane = spawn.pane;
-		let inbox = {
+		let (inbox, retired) = {
 			let mut panes = self.shared.panes.lock();
-			self.shared.discard_inbox(&mut panes, pane);
-			if restart {
-				panes.map.remove(&pane);
-				panes.checkpoint.take_if(|(of, ..)| *of == pane);
-			}
+			let discarded = self.shared.discard_inbox(&mut panes, pane);
+			let replaced = restart.then(|| (panes.map.remove(&pane), panes.take_checkpoint(pane)));
 			let inbox = self.shared.pane_inbox(&mut panes, pane);
 			let state = panes.map.entry(pane).or_default();
-			state.pending = None;
 			state.child_pid = None;
 			state.inbox = Some(inbox.clone());
-			state.cold_inbox = None;
+			let cold = state.cold_inbox.take();
 			state.told = Some((spawn.cols, spawn.rows));
 			state.strayed = false;
+			// The daemon may not send this window the new pane's snapshot.
+			state.kept = spawn.keep_open;
 			panes.pull.spawned(pane);
-			inbox
+			(inbox, (discarded, replaced, cold))
 		};
+		drop(retired);
 		// The daemon's screen takes the config shown now; its values follow.
 		let (surfaces, prompt) = {
 			let looks = &self.shared.session.lock().looks;
@@ -1892,6 +1932,18 @@ impl Client {
 		self.shared.apply(reply);
 	}
 
+	/// Drops the connection, or (`up`) has the next one, as the transport
+	/// would: of the same number, as from a restarted daemon (window tests).
+	#[cfg(all(test, desktop))]
+	pub(crate) fn relink(&self, up: bool) {
+		if up {
+			self.shared.welcomed(self.conn_id(), self.level(), None);
+			self.shared.push(Update::Link(LinkState::Connected));
+		} else {
+			self.shared.end_pending("the connection dropped");
+		}
+	}
+
 	/// Closes this window for good, not as the app quits: unless another
 	/// window holds its key ([`Client::viewers`]), the daemon ends that
 	/// key's programs and forgets its structure, so no launch reopens it.
@@ -1930,9 +1982,11 @@ impl Client {
 
 	/// Forgets pane `pane` without ending it (another window closed it).
 	pub fn forget(&self, pane: u64) {
-		let mut panes = self.shared.panes.lock();
-		self.shared.discard_inbox(&mut panes, pane);
-		panes.forget(pane);
+		let retired = {
+			let mut panes = self.shared.panes.lock();
+			(self.shared.discard_inbox(&mut panes, pane), panes.forget(pane))
+		};
+		drop(retired);
 	}
 
 	/// What the daemon's prompt engine sent for pane `pane` since the last
@@ -2125,28 +2179,38 @@ impl Client {
 	/// mirror), if the daemon supports [`wire::BLOBS_LEVEL`].
 	pub fn want_blobs(&self, pane: u64, ids: Vec<String>) {
 		if self.shared.level() >= wire::BLOBS_LEVEL {
-			self.shared.send(&Request::Blobs { pane, ids });
+			self
+				.shared
+				.schedule(|panes, out| panes.pull.want_blobs(pane, ids, out));
 		}
 	}
 
 	/// Registers `inbox` to receive [`wire::Reply::Blob`]s for sleeping pane
 	/// `pane` without reinstating a live output inbox.
 	pub fn register_cold_inbox(&self, pane: u64, inbox: &Inbox) {
-		self
-			.shared
-			.panes
-			.lock()
-			.map
-			.entry(pane)
-			.or_default()
-			.cold_inbox = Some(inbox.clone());
+		let previous = {
+			let mut panes = self.shared.panes.lock();
+			panes.pull.replace_cold_screen(pane);
+			panes
+				.map
+				.entry(pane)
+				.or_default()
+				.cold_inbox
+				.replace(inbox.clone())
+		};
+		drop(previous);
 	}
 
 	/// Unregisters sleeping pane `pane`'s cold blob inbox.
 	pub fn unregister_cold_inbox(&self, pane: u64) {
-		if let Some(state) = self.shared.panes.lock().map.get_mut(&pane) {
-			state.cold_inbox = None;
-		}
+		let retired = self
+			.shared
+			.panes
+			.lock()
+			.map
+			.get_mut(&pane)
+			.and_then(|state| state.cold_inbox.take());
+		drop(retired);
 	}
 
 	/// Requests cold chunk `chunk` of `snapshot` as an [`Update::SurfaceChunk`].
@@ -2159,6 +2223,14 @@ impl Client {
 	/// again ([`Client::prioritize`]). A newer live screen stays intact.
 	pub fn drop_hibernated_mirror(&self, pane: u64) {
 		self.shared.panes.lock().pull.evict_hibernated(pane);
+	}
+
+	/// Keeps sleeping pane `pane`'s mirror as its daemon answers: images it
+	/// asked an earlier connection for are asked for again.
+	pub fn keep_hibernated_mirror(&self, pane: u64) {
+		self
+			.shared
+			.schedule(|panes, out| panes.pull.kept(pane, out));
 	}
 
 	/// Shows window `@window` of the tmux session the tmux client in pane
@@ -2650,7 +2722,9 @@ impl Client {
 
 	/// Send a keyed event to the pane's host service.
 	pub fn plugin_ui_input(&self, pane: u64, input: tern_plugins::replica::UiInput) {
-		self.shared.send(&Request::PluginUiInput { pane, input });
+		self
+			.shared
+			.send(&Request::PluginUiInput { pane, input, writer: 0, sequence: 0 });
 	}
 
 	/// Tells the daemon this window's own settings a plugin UI may read
@@ -3297,8 +3371,9 @@ impl Client {
 			.held
 			.panes
 			.iter()
-			.find(|(p, ..)| *p == pane)
-			.map_or(0, |(.., keys)| *keys)
+			.filter(|(p, ..)| *p == pane)
+			.map(|(.., keys)| *keys)
+			.sum()
 	}
 
 	/// Forgets what was held for pane `pane`'s program: it never goes out.

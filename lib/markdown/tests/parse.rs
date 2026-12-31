@@ -215,6 +215,29 @@ fn bare_autolinks_trim_and_respect_left_boundaries() {
 }
 
 #[test]
+fn bare_urls_end_before_full_width_punctuation() {
+	assert_eq!(
+		render("阅读 https://a.b/docs/extensions，了解你要怎么帮助开发 Chrome 插件"),
+		"阅读 <a https://a.b/docs/extensions>https://a.b/docs/extensions</a>，了解你要怎么帮助开发 \
+		 Chrome 插件"
+	);
+	for mark in "，。、；：！？（）「」『』【】《》．｡､".chars() {
+		for url in ["https://a.b", "https://a.b/c?d=e#f", "https://a.b/(c)", "file:///tmp/x.html"] {
+			assert_eq!(render(&format!("{url}{mark}好")), format!("<a {url}>{url}</a>{mark}好"));
+		}
+	}
+	// What the mark leaves at the end is trimmed as before any other end.
+	assert_eq!(render("https://a.b/c.）好"), "<a https://a.b/c>https://a.b/c</a>.）好");
+	assert_eq!(render("www.a.b，好"), "<a http://www.a.b>www.a.b</a>，好");
+	assert_eq!(render("https://，好"), "https://，好");
+	// Other non-ASCII text stays in the URL.
+	assert_eq!(render("https://a.b/你好/é–x"), "<a https://a.b/你好/é–x>https://a.b/你好/é–x</a>");
+	// A link written out keeps its whole target.
+	assert_eq!(render("<https://a.b/你，好>"), "<a https://a.b/你，好>https://a.b/你，好</a>");
+	assert_eq!(render("[x](https://a.b/你，好)"), "<a https://a.b/你，好>x</a>");
+}
+
+#[test]
 fn only_web_mail_file_and_relative_links_survive() {
 	assert_eq!(render("[x](javascript:alert(1)) [y](data:text/html,z)"), "x y");
 	// omp hands a finished reply's links over resolved to `file:` URLs.

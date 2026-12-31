@@ -34,9 +34,10 @@ Every integrated shell reports, besides the marks:
 - a bar cursor at the prompt and a block cursor while a command runs;
 - with **Command lenses** on, pager variables (`GIT_PAGER=cat`,
   `JJ_PAGER=cat` for `jj` 0.41+, `MANPAGER=cat`, …) for the commands a lens
-  reads, put back once the command is done; in zsh and bash a git alias
-  counts as the command it runs, and keeps its pager unless a lens shows
-  all of its output;
+  reads, put back once the command is done; a command whose lens is off in
+  Settings › **Lenses** keeps its pager, from the next pane you open; in zsh
+  and bash a git alias counts as the command it runs, and keeps its pager
+  unless a lens shows all of its output;
 - with **Native prompt** on (Settings › Terminal › Prompt), the shell's
   state (exit status, duration, jobs, the variables the prompt's parts
   read) at every prompt, and blank columns where Tern draws the prompt.

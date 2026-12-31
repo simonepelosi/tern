@@ -209,6 +209,51 @@ impl View {
 		view
 	}
 
+	/// Show an edit still held by the host without treating it as sent or
+	/// as a draft to resend if the connection drops. A prompt can be drawn
+	/// before it has focus or accepts editing.
+	pub fn queued(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		surface: &Surface,
+		draft: Option<(&str, usize)>,
+	) {
+		if draft.is_none() && self.st.borrow().editing.queued.is_none() {
+			return;
+		}
+		let doc = surface.doc();
+		self.follow_doc(ui, doc);
+		let mut st = self.st.borrow_mut();
+		let next = draft.and_then(|(text, cursor)| {
+			fn prompt<'a>(doc: &'a Document, node: &'a Node) -> Option<&'a str> {
+				if node.kind() == Kind::Editor && part::in_prompt_composer(doc, node) {
+					return Some(node.id());
+				}
+				doc.children(node).find_map(|child| prompt(doc, child))
+			}
+			let id = prompt(doc, doc.get("dock")?)?;
+			Some((id, text, kinds::editing::byte_to_utf16(text, cursor)))
+		});
+		if st
+			.editing
+			.queued
+			.as_deref()
+			.map(|(id, e)| (id.as_str(), e.text.as_str(), e.cursor))
+			== next
+		{
+			return;
+		}
+		if let Some(old) = st.editing.queued.take() {
+			st.editing.redraw.push(old.0);
+		}
+		if let Some((id, text, cursor)) = next {
+			let echo = kinds::editing::Echo { text: text.to_owned(), cursor };
+			st.editing.queued = Some(Box::new((id.to_owned(), echo)));
+			st.editing.redraw.push(id.to_owned());
+		}
+		st.dirty = true;
+	}
+
 	/// Diffs `surface` into the DOM (see the module docs): the frame's
 	/// writes, read from the layout as last flushed and never forcing
 	/// another; [`View::fit`] follows once the host laid the frame out.
@@ -544,6 +589,7 @@ impl View {
 				changed |= sync_region(&mut cx, region, el, reflow);
 				if i == 1 {
 					kinds::forms_phone::sync(&mut cx);
+					kinds::forms_phone::sync_prompt(&mut cx);
 				}
 				if i == 2 {
 					let layer = cx.st.regions[2];
@@ -610,7 +656,10 @@ impl View {
 		}
 		changed |= decos;
 		sync_fold(&mut cx);
-		changed |= refocus(&mut cx);
+		if refocus(&mut cx) {
+			kinds::forms_phone::sync_typed(&mut cx);
+			changed = true;
+		}
 		send_unsent(&mut cx);
 		changed |= redraw_edited(&mut cx);
 		let blobs = env.surfaces.blob_version();
@@ -875,6 +924,9 @@ impl View {
 		changed |= find::fit(&mut cx);
 		changed |= crate::notes::fit(&mut cx);
 		end_fill(&mut cx);
+		if !cx.st.transcript.fill.hidden {
+			kinds::web::settle(&mut cx);
+		}
 		let settled = (cx.ui.generation() == at && !cx.ui.needs_flush())
 			.then(|| Settled::of(&*cx.ui, cx.st.regions, surface.doc().epoch()));
 		cx.st.fit.settled = settled;
@@ -1051,7 +1103,7 @@ impl View {
 		f: impl FnOnce(&mut Self, &mut stencil_ui::Document) -> T,
 	) -> Result<T, bool> {
 		if self.reload.replace(false) {
-			self.remount(ui);
+			self.remount(ui, None);
 		}
 		let pending = {
 			let mut st = self.st.borrow_mut();
@@ -1075,7 +1127,8 @@ impl View {
 	/// Starts over on a document read anew (a snapshot restored it: the
 	/// window reattached or reconnected to the daemon): its stamps restart,
 	/// so the nodes' stamps the view drew by, and every kind's state kept
-	/// by them, say nothing about it, even at the exact same sequence.
+	/// by them, say nothing about it, even at the exact same sequence. The
+	/// pages of its `web` nodes go on ([`kinds::web::carry`]).
 	fn follow_doc(&mut self, ui: &mut stencil_ui::Document, doc: &Document) {
 		let now = doc.epoch().instance();
 		if self.read.is_some_and(|instance| instance != now) && self.crash.is_none() {
@@ -1086,7 +1139,7 @@ impl View {
 				let st = self.st.borrow();
 				!st.transcript.fill.hidden && !ui.mounted_items(st.regions[0]).is_empty()
 			};
-			if self.remount(ui) && shown {
+			if self.remount(ui, Some(doc)) && shown {
 				self.st.borrow_mut().replay(ui, doc.epoch());
 			}
 		}
@@ -1094,8 +1147,10 @@ impl View {
 	}
 
 	/// Remounts without keeping half-written drawing state. Only the host's
-	/// wire id, copy flag and outstanding media releases survive.
-	fn remount(&mut self, ui: &mut stencil_ui::Document) -> bool {
+	/// wire id, copy flag and outstanding media releases survive, and with a
+	/// document that goes on from the last one (`next`) the pages of the
+	/// `web` nodes it still holds.
+	fn remount(&mut self, ui: &mut stencil_ui::Document, next: Option<&Document>) -> bool {
 		let (regions, sf, copy, paced) = {
 			let st = self.st.borrow();
 			(st.regions, st.sf.clone(), st.host.copy, st.transcript.pacing)
@@ -1103,6 +1158,7 @@ impl View {
 		let [Some(main), Some(dock), Some(layer)] = regions.map(|el| ui.parent(el)) else {
 			return false;
 		};
+		let webs = next.map(|doc| kinds::web::carry(ui, &mut self.st.borrow_mut(), doc));
 		let old = std::mem::replace(self, Self::mount(ui, Hosts { main, dock, layer }));
 		let out = catch(|| old.unmount(ui)).unwrap_or_else(|_| {
 			for el in regions {
@@ -1116,6 +1172,7 @@ impl View {
 		st.sf = sf;
 		st.host.copy = copy;
 		st.transcript.pacing = paced;
+		st.resources.webs = webs.unwrap_or_default();
 		st.out = out;
 		true
 	}
@@ -1128,7 +1185,7 @@ impl View {
 			panic = why,
 			"a surface view panicked; it shows a crashed page instead"
 		);
-		if !self.remount(ui) {
+		if !self.remount(ui, None) {
 			self.st.borrow_mut().fault = Fault::Shown { told: true };
 			return;
 		}

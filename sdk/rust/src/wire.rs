@@ -771,6 +771,7 @@ const fn value_byte(b: u8) -> bool {
 
 /// Whether `rest`, placed after a message's parameters, would be read as one
 /// more parameter: a `key=value` segment with a `;` after it.
+#[cfg(test)]
 fn leads_with_parameter(rest: &[u8]) -> bool {
 	let key = rest.iter().take_while(|&&b| key_byte(b)).count();
 	if key == 0 || rest.get(key) != Some(&b'=') {
@@ -779,18 +780,138 @@ fn leads_with_parameter(rest: &[u8]) -> bool {
 	rest[key + 1..].iter().find(|&&b| !value_byte(b)) == Some(&b';')
 }
 
+/// Where the run of bytes matching `member` that starts at or before `at`
+/// ends, remembering the last run so nearby positions do not scan it again.
+struct RunEnds<'a, F> {
+	bytes:  &'a [u8],
+	member: F,
+	from:   usize,
+	end:    usize,
+}
+
+impl<'a, F: FnMut(u8) -> bool> RunEnds<'a, F> {
+	const fn new(bytes: &'a [u8], member: F) -> Self {
+		Self { bytes, member, from: usize::MAX, end: 0 }
+	}
+
+	fn end(&mut self, at: usize) -> usize {
+		if at >= self.from && at <= self.end {
+			return self.end;
+		}
+		let mut i = at;
+		while i != self.from && i < self.bytes.len() {
+			let byte = self.bytes[i];
+			if !(self.member)(byte) {
+				break;
+			}
+			i += 1;
+		}
+		if i != self.from {
+			self.end = i;
+		}
+		self.from = at;
+		self.end
+	}
+}
+
+/// The last key and value runs in a body, so a cut does not rescan runs that
+/// earlier cuts already looked at.
+struct Lookahead<'a, K, V> {
+	bytes: &'a [u8],
+	key:   RunEnds<'a, K>,
+	value: RunEnds<'a, V>,
+}
+
+impl<'a, K: FnMut(u8) -> bool, V: FnMut(u8) -> bool> Lookahead<'a, K, V> {
+	const fn new(bytes: &'a [u8], key: K, value: V) -> Self {
+		Self { bytes, key: RunEnds::new(bytes, key), value: RunEnds::new(bytes, value) }
+	}
+
+	fn leads_with_parameter(&mut self, at: usize) -> bool {
+		let eq = self.key.end(at);
+		if eq == at || self.bytes.get(eq) != Some(&b'=') {
+			return false;
+		}
+		let end = self.value.end(eq + 1);
+		self.bytes.get(end) == Some(&b';')
+	}
+
+	fn key_byte(&mut self, byte: u8) -> bool {
+		(self.key.member)(byte)
+	}
+}
+
 /// Where the chunk of `body` starting at `start` ends.
-fn chunk_end(body: &[u8], start: usize, limit: usize) -> usize {
+fn chunk_end<K: FnMut(u8) -> bool, V: FnMut(u8) -> bool>(
+	body: &[u8],
+	lookahead: &mut Lookahead<'_, K, V>,
+	start: usize,
+	limit: usize,
+) -> usize {
 	let target = start.saturating_add(limit.max(1));
 	if target >= body.len() {
 		return body.len();
 	}
-	let safe = |at: usize| body[at] & 0xc0 != 0x80 && !leads_with_parameter(&body[at..]);
-	(start + 1..=target)
-		.rev()
-		.find(|&at| safe(at))
-		.or_else(|| (target + 1..body.len()).find(|&at| safe(at)))
-		.unwrap_or(body.len())
+	// Every byte of a parameter's key leads with that parameter, and the byte
+	// on either side of the key does not, so one look decides a whole key.
+	let mut at = target;
+	if lookahead.leads_with_parameter(at) {
+		while at > start && lookahead.key_byte(body[at]) {
+			at -= 1;
+		}
+	}
+	while at > start && body[at] & 0xc0 == 0x80 {
+		at -= 1;
+	}
+	if at > start {
+		return at;
+	}
+	at = target + 1;
+	while at < body.len() && body[at] & 0xc0 == 0x80 {
+		at += 1;
+	}
+	if at < body.len() && lookahead.leads_with_parameter(at) {
+		while at < body.len() && lookahead.key_byte(body[at]) {
+			at += 1;
+		}
+	}
+	at
+}
+
+struct Chunks<'a, K, V> {
+	body:      &'a [u8],
+	limit:     usize,
+	start:     usize,
+	lookahead: Lookahead<'a, K, V>,
+}
+
+impl<'a, K: FnMut(u8) -> bool, V: FnMut(u8) -> bool> Chunks<'a, K, V> {
+	const fn new(body: &'a [u8], limit: usize, key: K, value: V) -> Self {
+		Self { body, limit, start: 0, lookahead: Lookahead::new(body, key, value) }
+	}
+}
+
+impl<'a, K: FnMut(u8) -> bool, V: FnMut(u8) -> bool> Iterator for Chunks<'a, K, V> {
+	type Item = &'a [u8];
+
+	fn next(&mut self) -> Option<Self::Item> {
+		if self.start >= self.body.len() {
+			return None;
+		}
+		let end = chunk_end(self.body, &mut self.lookahead, self.start, self.limit);
+		let piece = &self.body[self.start..end];
+		self.start = end;
+		Some(piece)
+	}
+}
+
+fn chunks_with(
+	body: &[u8],
+	limit: usize,
+	key: impl FnMut(u8) -> bool,
+	value: impl FnMut(u8) -> bool,
+) -> impl Iterator<Item = &[u8]> {
+	Chunks::new(body, limit, key, value)
 }
 
 /// Splits a body into chunk bodies exactly as Tern's `tsp_chunks` does.
@@ -800,15 +921,7 @@ fn chunk_end(body: &[u8], start: usize, limit: usize) -> usize {
 /// parameter-shaped segment. A body within `limit` is one chunk; an empty
 /// body has none.
 pub fn chunks(body: &[u8], limit: usize) -> impl Iterator<Item = &[u8]> {
-	let mut start = 0;
-	std::iter::from_fn(move || {
-		(start < body.len()).then(|| {
-			let end = chunk_end(body, start, limit);
-			let piece = &body[start..end];
-			start = end;
-			piece
-		})
-	})
+	chunks_with(body, limit, key_byte, value_byte)
 }
 
 /// Appends one APC string `ESC _ tsp;<verb>;<params…>;<body> ESC \`.
@@ -1651,5 +1764,92 @@ mod tests {
 			decode(json!({"ev": "range", "sf": "s1", "id": "main.p", "from": 1200, "to": 1236})),
 			Event::Range(r) if (r.id.as_str(), r.from, r.to) == ("main.p", 1200, 1236)
 		));
+	}
+
+	fn chunk_end_reference(body: &[u8], start: usize, limit: usize) -> usize {
+		let target = start.saturating_add(limit.max(1));
+		if target >= body.len() {
+			return body.len();
+		}
+		let safe = |at: usize| body[at] & 0xc0 != 0x80 && !leads_with_parameter(&body[at..]);
+		(start + 1..=target)
+			.rev()
+			.find(|&at| safe(at))
+			.or_else(|| (target + 1..body.len()).find(|&at| safe(at)))
+			.unwrap_or(body.len())
+	}
+
+	#[test]
+	fn chunks_cut_around_long_parameters() {
+		const LIMIT: usize = 1 << 12;
+		let mut body = vec![b'a'; LIMIT + 10];
+		body.push(b'=');
+		body.extend(std::iter::repeat_n(b'b', LIMIT));
+		body.push(b';');
+		let pieces: Vec<&[u8]> = chunks(&body, LIMIT).collect();
+		let lengths: Vec<usize> = pieces.iter().map(|piece| piece.len()).collect();
+		assert_eq!(lengths, [LIMIT + 10, LIMIT, 2]);
+		assert_eq!(
+			pieces
+				.iter()
+				.flat_map(|piece| piece.iter().copied())
+				.collect::<Vec<_>>(),
+			body
+		);
+
+		let mut prefixed = b"{\"\xc3\xa9".to_vec();
+		prefixed.extend_from_slice(&body);
+		let lengths: Vec<usize> = chunks(&prefixed, LIMIT).map(<[u8]>::len).collect();
+		assert_eq!(lengths, [2, LIMIT + 12, LIMIT, 2]);
+	}
+
+	#[test]
+	fn chunks_scan_long_runs_once_across_cuts() {
+		let cases =
+			[format!("{}=b;", "a".repeat(4000)), "a".repeat(4000), format!("{};", "a=".repeat(2000))];
+		for body in cases {
+			let body = body.into_bytes();
+			let reads = std::cell::Cell::new(0usize);
+			let mut pieces = chunks_with(
+				&body,
+				16,
+				|byte| {
+					reads.set(reads.get() + 1);
+					key_byte(byte)
+				},
+				|byte| {
+					reads.set(reads.get() + 1);
+					value_byte(byte)
+				},
+			);
+			let total: usize = pieces.by_ref().map(<[u8]>::len).sum();
+			assert_eq!(total, body.len());
+			assert!(reads.get() < body.len() * 10, "{} reads for {} bytes", reads.get(), body.len());
+		}
+	}
+
+	#[test]
+	fn chunks_match_reference_boundaries() {
+		let mut seed = 0x1234_5678u32;
+		let alphabet = b"ab=_-;{}\xc3\xa9\x80x";
+		for _ in 0..200 {
+			seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			let len = (seed as usize % 48) + 1;
+			let mut body = Vec::with_capacity(len);
+			for _ in 0..len {
+				seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+				body.push(alphabet[(seed as usize >> 16) % alphabet.len()]);
+			}
+			let limit = seed as usize % 13;
+			let got: Vec<usize> = chunks(&body, limit).map(<[u8]>::len).collect();
+			let mut want = Vec::new();
+			let mut start = 0;
+			while start < body.len() {
+				let end = chunk_end_reference(&body, start, limit);
+				want.push(end - start);
+				start = end;
+			}
+			assert_eq!(got, want, "body={body:?} limit={limit}");
+		}
 	}
 }

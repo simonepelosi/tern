@@ -10,7 +10,10 @@
 //! text selection. Fields and host text show handles only on hosts
 //! without text interaction ([`crate::HostCaps::text_interaction`],
 //! whose host draws its own); an end in text an element paints itself
-//! ([`super::PaintedText`]) shows none.
+//! ([`super::PaintedText`]) shows none. A field's selection shows them
+//! only when a touch or the host's text system made it
+//! ([`HandleState::field`]); one the app makes (focus, then
+//! `select_input_range`) shows none.
 //!
 //! Dragging a handle moves that end of the selection to the text under
 //! the finger, offset by where the finger grabbed the handle so it never
@@ -131,8 +134,13 @@ struct Grab {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct HandleState {
 	/// The last press was a finger's (or a pen's touching as one): a
-	/// selection shows handles.
+	/// selection may show handles (a field's only while [`Self::field`]
+	/// matches it).
 	touch: bool,
+	/// Native text field whose current selection revision was made by touch
+	/// (`(node, FieldState::selection_generation)`). Programmatic selections
+	/// leave this unmatched so handles stay hidden.
+	field: Option<(NodeId, u64)>,
 	/// The handle being dragged.
 	grab:  Option<Grab>,
 }
@@ -166,13 +174,24 @@ pub(super) fn selected(doc: &Document) -> Option<Owner> {
 }
 
 /// The selection showing handles now: the dragged one's, else one made
-/// after a touch, on hosts that draw handles.
+/// after a touch, on hosts that draw handles. Native text fields show handles
+/// only when their current selection revision was made by touch
+/// ([`arm_field`]), not on programmatic focus/select.
 fn shown(doc: &Document) -> Option<Owner> {
 	let state = doc.input.handles;
 	if doc.host.caps.selection_handles == SelectionHandles::None || !state.touch {
 		return None;
 	}
-	state.grab.map(|grab| grab.owner).or_else(|| selected(doc))
+	if let Some(grab) = state.grab {
+		return Some(grab.owner);
+	}
+	match selected(doc)? {
+		Owner::Field(node) => {
+			let generation = doc.node(node).input.field().selection_generation;
+			(state.field == Some((node, generation))).then_some(Owner::Field(node))
+		},
+		other => Some(other),
+	}
 }
 
 /// The selection `owner`'s start and end: each `None` while it does not
@@ -354,8 +373,30 @@ fn at(doc: &Document, pos: gfx::Vec2) -> Option<(Owner, usize, End)> {
 /// another pointer's (not) that grabbed no handle: a selection made from
 /// here on shows handles after a touch only.
 pub(super) fn pressed(doc: &mut Document, touch: bool) {
-	if doc.input.handles.touch != touch {
-		doc.input.handles.touch = touch;
+	let mut changed = doc.input.handles.touch != touch;
+	doc.input.handles.touch = touch;
+	if !touch && doc.input.handles.field.take().is_some() {
+		changed = true;
+	}
+	if changed && doc.host.caps.selection_handles != SelectionHandles::None {
+		doc.request_scene();
+	}
+}
+
+/// Authorizes selection handles for native field `node`'s current non-empty
+/// selection revision after a touch selection action (long press, double tap,
+/// edit-menu Select All, or dragging a handle).
+pub(super) fn arm_field(doc: &mut Document, node: NodeId) {
+	if !doc.input.handles.touch || !doc.contains(node) || !field::is_field(doc, node) {
+		return;
+	}
+	let input = doc.node(node).input.field();
+	if input.anchor == input.caret {
+		return;
+	}
+	let armed = Some((node, input.selection_generation));
+	if doc.input.handles.field != armed {
+		doc.input.handles.field = armed;
 		if doc.host.caps.selection_handles != SelectionHandles::None {
 			doc.request_scene();
 		}
@@ -470,6 +511,7 @@ fn drag_end(doc: &mut Document, grab: Grab, aim: gfx::Vec2) -> Option<End> {
 			let at = field::offset_at(doc, node, aim)?;
 			if at != fixed {
 				field::select(doc, node, at, fixed);
+				arm_field(doc, node);
 			}
 			line_caret(&doc.field_lines(node), at, at > fixed)
 		},

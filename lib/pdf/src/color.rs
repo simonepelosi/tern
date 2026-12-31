@@ -245,8 +245,18 @@ impl ColorSpace {
 					resolve_f64_fixed::<3>(&dict, "WhitePoint", xref)?.unwrap_or(D50_WHITE);
 				let black_point =
 					resolve_f64_fixed::<3>(&dict, "BlackPoint", xref)?.unwrap_or([0.0; 3]);
-				let range = resolve_f64_fixed::<4>(&dict, "Range", xref)?
-					.unwrap_or([-100.0, 100.0, -100.0, 100.0]);
+				let mut range = [-100.0, 100.0, -100.0, 100.0];
+				if let Some(bounds) = resolve_f64_fixed::<4>(&dict, "Range", xref)? {
+					// Defaults and image decoding need ordered, finite f32 bounds
+					// per axis.
+					for i in [0, 2] {
+						let (lo, hi) = (bounds[i], bounds[i + 1]);
+						if (lo as f32).is_finite() && (hi as f32).is_finite() {
+							range[i] = lo.min(hi);
+							range[i + 1] = lo.max(hi);
+						}
+					}
+				}
 				Ok(Self::Lab { white_point, black_point, range })
 			},
 			"Indexed" | "I" => {
@@ -660,6 +670,43 @@ mod tests {
 		// Rich black CMYK -> near zero
 		let black = cmyk_to_srgb(1.0, 1.0, 1.0, 1.0);
 		assert!(black[0] < 0.05 && black[1] < 0.05 && black[2] < 0.05, "black={black:?}");
+	}
+
+	fn parse_lab(range: [f64; 4]) -> ColorSpace {
+		let pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+		let xref = XRef::parse(Arc::from(pdf.as_slice()), "").unwrap();
+		let mut dict = Dict::new();
+		dict.insert("WhitePoint", Object::Array(D50_WHITE.map(Object::Real).into()));
+		dict.insert("Range", Object::Array(range.map(Object::Real).into()));
+		let obj = Object::Array(vec![Object::Name("Lab".into()), Object::Dict(dict)]);
+		ColorSpace::parse(&obj, None, &xref).unwrap()
+	}
+
+	#[test]
+	fn lab_ranges_clamp_each_axis_regardless_of_endpoint_order() {
+		let reference = parse_lab([-100.0, 100.0, -100.0, 100.0]);
+		let in_range = [50.0, 25.0, -15.0];
+		for range in
+			[[10.0, 40.0, -30.0, -5.0], [40.0, 10.0, -30.0, -5.0], [10.0, 40.0, -5.0, -30.0], [
+				40.0, 10.0, -5.0, -30.0,
+			]] {
+			let lab = parse_lab(range);
+			assert_eq!(lab.default_color(), [0.0, 10.0, -5.0]);
+			assert_eq!(lab.to_rgba(&in_range), reference.to_rgba(&in_range));
+			assert_eq!(lab.to_rgba(&[50.0, 80.0, -80.0]), reference.to_rgba(&[50.0, 40.0, -30.0]));
+		}
+	}
+
+	#[test]
+	fn lab_non_finite_bounds_reset_only_the_affected_axis() {
+		let reference = parse_lab([-100.0, 100.0, -100.0, 100.0]);
+		let a = parse_lab([f64::NAN, 20.0, -30.0, -5.0]);
+		assert_eq!(a.default_color(), [0.0, 0.0, -5.0]);
+		assert_eq!(a.to_rgba(&[50.0, 120.0, -80.0]), reference.to_rgba(&[50.0, 100.0, -30.0]));
+
+		let b = parse_lab([10.0, 40.0, -20.0, f64::MAX]);
+		assert_eq!(b.default_color(), [0.0, 10.0, 0.0]);
+		assert_eq!(b.to_rgba(&[50.0, 80.0, -120.0]), reference.to_rgba(&[50.0, 40.0, -100.0]));
 	}
 
 	#[test]

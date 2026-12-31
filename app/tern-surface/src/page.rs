@@ -336,10 +336,17 @@ fn expand(ui: &mut Document, p: &mut Parts, i: usize) -> bool {
 		return false;
 	};
 	let lines = match &p.lines {
-		Some(Ok(lines)) if from + n - 1 <= lines.len() => lines[from - 1..from - 1 + n].to_vec(),
-		Some(Ok(_)) => {
-			gap_note(ui, bar, &tr!("page.file_changed"));
-			return false;
+		Some(Ok(lines)) => {
+			let Some(run) = from
+				.checked_sub(1)
+				.and_then(|start| lines.get(start..))
+				.and_then(|tail| tail.get(..n))
+				.filter(|run| !run.is_empty())
+			else {
+				gap_note(ui, bar, &tr!("page.file_changed"));
+				return false;
+			};
+			run.to_vec()
 		},
 		Some(Err(why)) => {
 			let why = why.clone();
@@ -658,7 +665,8 @@ fn diff_rows(ui: &mut Document, p: &mut Parts, hunks: &[Hunk]) -> (usize, usize)
 	let (mut add, mut del) = (0, 0);
 	let (mut next_old, mut next_new) = (1, 1);
 	for hunk in hunks {
-		let gap = hunk.old_start.saturating_sub(next_old);
+		let (mut old, mut new) = (hunk.old_start, hunk.new_start);
+		let gap = old.saturating_sub(next_old);
 		if gap > 0 {
 			let bar = ui.create(Tag::Button);
 			ui.add_class(bar, "sf-pl");
@@ -678,31 +686,30 @@ fn diff_rows(ui: &mut Document, p: &mut Parts, hunks: &[Hunk]) -> (usize, usize)
 				p.gaps.push(Gap {
 					el:      Some(bar),
 					from:    next_new,
-					n:       gap.min(hunk.new_start.saturating_sub(next_new)),
+					n:       gap.min(new.saturating_sub(next_new)),
 					waiting: false,
 				});
 			} else {
 				ui.set_attr(bar, "disabled", "true");
 			}
 		}
-		let (mut old, mut new) = (hunk.old_start, hunk.new_start);
 		for (op, text) in &hunk.lines {
 			match op {
 				Op::Ctx => {
 					line_row(ui, p, None, None, &new.to_string(), " ", text);
 					p.known.push((new, text.clone()));
-					old += 1;
-					new += 1;
+					old = old.saturating_add(1);
+					new = new.saturating_add(1);
 				},
 				Op::Add => {
 					line_row(ui, p, None, Some("add"), &new.to_string(), "+", text);
 					p.known.push((new, text.clone()));
-					new += 1;
+					new = new.saturating_add(1);
 					add += 1;
 				},
 				Op::Del => {
 					line_row(ui, p, None, Some("del"), &old.to_string(), "−", text);
-					old += 1;
+					old = old.saturating_add(1);
 					del += 1;
 				},
 			}
@@ -722,7 +729,9 @@ fn unified(hunks: &[Hunk]) -> String {
 			Op::Add => (o, n + 1),
 			Op::Del => (o + 1, n),
 		});
-		let _ = writeln!(out, "@@ -{},{olds} +{},{news} @@", hunk.old_start, hunk.new_start);
+		let old = hunk.old_start.saturating_sub(usize::from(olds == 0));
+		let new = hunk.new_start.saturating_sub(usize::from(news == 0));
+		let _ = writeln!(out, "@@ -{old},{olds} +{new},{news} @@");
 		for (op, text) in &hunk.lines {
 			out.push(match op {
 				Op::Ctx => ' ',
@@ -753,6 +762,37 @@ mod tests {
 			],
 		}];
 		assert_eq!(unified(&hunks), "@@ -2,2 +2,2 @@\n a\n-b\n+c\n");
+	}
+
+	#[test]
+	fn expanding_after_a_deletion_starts_at_the_first_surviving_line() {
+		let mut ui = Document::new();
+		let body = ui.create(Tag::Div);
+		let mut p = Parts {
+			root: body,
+			body,
+			bar: body,
+			texts: HashMap::default(),
+			file: Some("file.txt".to_owned()),
+			known: Vec::new(),
+			gaps: Vec::new(),
+			lines: None,
+			asked: false,
+			find: None,
+		};
+		let patch = crate::kinds::diff::parse(
+			"@@ -1 +0,0 @@\n-old\n@@ -4,0 +4 @@\n+insert\n@@ -7 +7 @@\n-before\n+after\n",
+		);
+		diff_rows(&mut ui, &mut p, &patch.hunks);
+		p.lines = Some(still_holds(&p.known, "one\ntwo\nthree\ninsert\nfive\nsix\nafter\n"));
+		assert!(expand(&mut ui, &mut p, 0));
+		assert!(expand(&mut ui, &mut p, 1));
+		let rows: Vec<_> = ui
+			.children(body)
+			.iter()
+			.filter_map(|id| p.texts.get(id).map(String::as_str))
+			.collect();
+		assert_eq!(rows, ["old", "one", "two", "three", "insert", "five", "six", "before", "after"]);
 	}
 
 	#[test]

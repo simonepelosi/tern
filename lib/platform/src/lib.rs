@@ -87,8 +87,8 @@
 //!   (`WindowOptions::position`, `Window::frame`, `Window::set_frame`), a
 //!   global input monitor of low-level keyboard and mouse hooks
 //!   (`Host::set_input_monitor`; no permission, blind to elevated windows).
-//!   Input is the mouse and touchpad (wheel steps; pinches as phaseless
-//!   Ctrl+wheel magnify steps) plus pen and touch contacts from `WM_POINTER*`
+//!   Input is the mouse and touchpad (wheel steps, magnify steps with Ctrl;
+//!   pinches as phased ones) plus pen and touch contacts from `WM_POINTER*`
 //!   messages (pressure, pen tilt); touch pinch and rotate are the document's
 //!   to recognize from the touches. The close button, Alt+F4 and the taskbar's
 //!   Close window arrive as `Event::CloseRequested` first. Its accessibility
@@ -346,6 +346,10 @@ mod i18n;
 #[allow(dead_code, reason = "only its tests run off iOS")]
 #[path = "ios/reasons.rs"]
 mod ios_reasons;
+// Which answers of the iOS share sheet end the share, tested everywhere.
+#[cfg(all(test, feature = "share", not(target_os = "ios")))]
+#[path = "ios/share_end.rs"]
+mod ios_share_end;
 #[cfg(target_os = "linux")]
 mod linux;
 // The Linux host's tray item (its dbusmenu layout and icon pixmaps), tested
@@ -400,6 +404,11 @@ mod win;
 #[allow(dead_code, reason = "only its tests run off Windows")]
 #[path = "win/alt_code.rs"]
 mod win_alt_code;
+// The Windows host's touchpad pinch phases, tested everywhere.
+#[cfg(all(test, not(windows)))]
+#[allow(dead_code, reason = "only its tests run off Windows")]
+#[path = "win/pinch.rs"]
+mod win_pinch;
 // The Windows host's accessory-window rules (styles, click-through, screen
 // pixels, hook messages, wave formats), tested everywhere.
 #[cfg(all(test, not(windows)))]

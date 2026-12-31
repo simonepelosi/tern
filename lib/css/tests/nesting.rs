@@ -290,6 +290,37 @@ fn rules_without_declarations_file_nothing() {
 }
 
 #[test]
+fn excessive_expansion_drops_the_whole_nested_list_but_not_its_siblings() {
+	let src =
+		format!(".a,.b {{ &.first, {} {{ color:red }} &.ok {{ color:blue }} }}", "& ".repeat(18));
+	let (sheet, errors) = parse_stylesheet(&src, "t.css");
+	assert_eq!(errors.len(), 1);
+	assert_eq!(sheet.rules.len(), 1);
+	assert_selectors(&sheet.rules[0], ".a.ok,.b.ok");
+	let sheet = parse(".a .b { & + & > & { color:red } }");
+	assert_selectors(&sheet.rules[0], ".a .b + .a .b > .a .b");
+}
+
+#[test]
+fn nesting_limits_cover_the_whole_list_and_its_owned_payload() {
+	let parents = (0..16)
+		.map(|i| format!(".p{i}"))
+		.collect::<Vec<_>>()
+		.join(",");
+	let large = "x".repeat(1100);
+	for child in
+		["& & & &, & & & &, & & & &", "& & & & a b c d e", &format!("& & & &:is([title='{large}'])")]
+	{
+		let src = format!("{parents} {{ {child} {{color:red}} .ok {{opacity:1}} }}");
+		let (sheet, errors) = parse_stylesheet(&src, "t.css");
+		assert_eq!(errors.len(), 1);
+		assert!(errors[0].message.contains("too many selectors or parts"));
+		assert_eq!(sheet.rules.len(), 1);
+		assert_eq!(properties(&sheet.rules[0]), [Property::Opacity]);
+	}
+}
+
+#[test]
 fn invalid_nesting_is_reported_and_the_rest_applies() {
 	for (src, needle) in [
 		("&{color:red}", "`&`"),

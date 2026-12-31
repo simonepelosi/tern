@@ -1,0 +1,15 @@
+# An extension's prompt refused on the smallest phone (320pt wide) with the keyboard up: the field,
+# the whole reason and Submit over the key row, Cancel beside Submit.
+size 320 568 3
+phone
+home-indicator 0
+ready
+surface-play "goldens/fixtures/omp-panel-hook-input.jsonl" until 1
+wait 300
+click [data-role='omp.overlay.hook-input'] .sf-input
+size 320 312 3
+wait 500
+surface-play "goldens/fixtures/omp-panel-hook-input.jsonl" from 1 until 3
+wait 500
+freeze-anims
+shot phone-omp-hook-input-refused

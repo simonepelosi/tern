@@ -57,8 +57,10 @@ use crate::daemon::{
 	wire::{self, ClientKind, Handover},
 };
 
-/// Variables the service's own environment passes on (locale, time zone).
-const KEPT: [&str; 3] = ["LANG", "LC_ALL", "TZ"];
+/// Variables the service's own environment passes on (locale, time zone, WSL
+/// interop).
+const KEPT: [&str; 7] =
+	["LANG", "LC_ALL", "TZ", "WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV", "WSL2_GUI_APPS_ENABLED"];
 /// How long a freshly started daemon gets to answer.
 const STARTUP: Duration = Duration::from_secs(5);
 /// How long a user's socket gets to take a connection: a listener that
@@ -295,9 +297,10 @@ fn spawn_as(
 		.stdin(Stdio::null())
 		.stdout(Stdio::null())
 		.stderr(Stdio::null());
-	// SAFETY: the closure runs in the forked child of this single-threaded
-	// helper before exec, and only makes system calls on data prepared
-	// before the fork.
+	// SAFETY: the closure runs in the forked child before exec. This helper
+	// may have a log writer and a crash-facts thread, which do not exist in
+	// the child: the closure only makes system and libc calls on data
+	// prepared before the fork.
 	unsafe {
 		command.pre_exec(move || {
 			stencil_os::process::new_session()?;

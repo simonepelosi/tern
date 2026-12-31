@@ -718,6 +718,10 @@ vi = "Đường dẫn"
 zh-Hans = "面包屑导航"
 zh-Hant = "麵包屑導航"
 
+[breadcrumb.more_crumbs]
+en = "{count, plural, one {{count} more crumb} other {{count} more crumbs}}"
+vi = "{count, plural, other {thêm {count} mục đường dẫn}}"
+
 [calendar.between_dates]
 en = "{start} – {end}"
 ar = "{start} – {end}"
@@ -1798,6 +1802,10 @@ vi = "Trang"
 zh-Hans = "幻灯片"
 zh-Hant = "幻燈片"
 
+[carousel.position]
+en = "{number} of {total}"
+vi = "{number} trong {total}"
+
 [chrome.status]
 en = "Status"
 ar = "الحالة"
@@ -2292,6 +2300,14 @@ ur = "کم دکھائیں"
 vi = "Hiển thị ít hơn"
 zh-Hans = "收起"
 zh-Hant = "收起"
+
+[code.hide_span]
+en = "Hide {span}"
+vi = "Ẩn {span}"
+
+[code.show_span]
+en = "Show {span}"
+vi = "Hiện {span}"
 
 [data.clear]
 en = "Clear"
@@ -4002,6 +4018,10 @@ ur = "تمام {label} دکھائیں"
 vi = "Hiển thị tất cả  {label}"
 zh-Hans = "显示全部  {label}"
 zh-Hant = "顯示全部  {label}"
+
+[layout.more_lines]
+en = "{count, plural, one {{count} more line} other {{count} more lines}}"
+vi = "{count, plural, other {{count} dòng nữa}}"
 
 [list.add_note]
 en = "Add note"
@@ -6748,6 +6768,10 @@ vi = "Không có gì để xem trước"
 zh-Hans = "没有可预览的内容"
 zh-Hant = "沒有可預覽的內容"
 
+[picker.unavailable]
+en = "{label} is unavailable"
+vi = "{label} không khả dụng"
+
 [picker_bar.scopes]
 en = "Scopes"
 ar = "النطاقات"
@@ -8233,6 +8257,10 @@ vi = "Hoàn tác"
 zh-Hans = "撤销"
 zh-Hant = "復原"
 
+[picker_phone.fallbacks]
+en = "+{count, plural, one {{count} fallback} other {{count} fallbacks}}"
+vi = "+{count, plural, other {{count} dự phòng}}"
+
 [picker_render.clear_search]
 en = "Clear search"
 ar = "مسح البحث"
@@ -9223,6 +9251,10 @@ vi = "Nhập để tìm kiếm"
 zh-Hans = "输入内容以搜索"
 zh-Hant = "輸入內容以搜尋"
 
+[prefs.settings_count]
+en = "{count, plural, one {{count} setting} other {{count} settings}}"
+vi = "{count, plural, other {{count} cài đặt}}"
+
 [questions.answered]
 en = "Answered"
 ar = "تمت الإجابة"
@@ -9447,6 +9479,30 @@ ur = "جمع کریں"
 vi = "Gửi"
 zh-Hans = "提交"
 zh-Hant = "提交"
+
+[questions.hint_pick_one]
+en = "1 picks"
+vi = "1 để chọn"
+
+[questions.hint_toggle]
+en = "1–{count} toggle"
+vi = "1–{count} để bật/tắt"
+
+[questions.hint_picks]
+en = "1–{count} picks"
+vi = "1–{count} để chọn"
+
+[questions.hint_type_answer]
+en = "or type an answer"
+vi = "hoặc nhập câu trả lời"
+
+[questions.hint_skip]
+en = "skip to leave it"
+vi = "bỏ qua để để trống"
+
+[questions.answered_count]
+en = "{done} of {total} answered"
+vi = "Đã trả lời {done} trên {total}"
 
 [run.clear_output]
 en = "Clear output"
@@ -11608,6 +11664,22 @@ vi = "Trực quan hóa"
 zh-Hans = "可视化"
 zh-Hant = "視覺化"
 
+[shell.annotation_scope]
+en = "\nScope: {scope}"
+vi = "\nPhạm vi: {scope}"
+
+[shell.annotation_scope_identity]
+en = "\nScope identity: {scope}"
+vi = "\nĐịnh danh phạm vi: {scope}"
+
+[shell.annotation_original_length]
+en = "\nOriginal length: {length}; recorded value may be truncated"
+vi = "\nĐộ dài gốc: {length}; giá trị đã ghi có thể bị cắt ngắn"
+
+[shell.annotation_setter_event]
+en = "\nSetter event: {seq}"
+vi = "\nSự kiện của setter: {seq}"
+
 [skeleton.loading]
 en = "Loading"
 ar = "جارٍ التحميل"
@@ -11832,6 +11904,10 @@ ur = "اس فریم کا ماخذ دستیاب نہیں"
 vi = "Không có nguồn cho khung này"
 zh-Hans = "此堆栈帧没有源代码"
 zh-Hant = "此堆疊幀沒有原始碼"
+
+[stacktrace.library_frames]
+en = "{count, plural, one {{count} library frame} other {{count} library frames}}"
+vi = "{count, plural, other {{count} khung thư viện}}"
 
 [switch.off]
 en = "Off"
@@ -13003,6 +13079,30 @@ vi = "Hiện tất cả  {label}"
 zh-Hans = "显示全部  {label}"
 zh-Hant = "顯示全部  {label}"
 
+[tool.status_running]
+en = "running"
+vi = "đang chạy"
+
+[tool.status_failed]
+en = "failed"
+vi = "thất bại"
+
+[tool.status_canceled]
+en = "canceled"
+vi = "đã hủy"
+
+[tool.status_pending]
+en = "pending"
+vi = "đang chờ"
+
+[tool.status_waiting_approval]
+en = "waiting for approval"
+vi = "đang chờ phê duyệt"
+
+[tool.status_done]
+en = "done"
+vi = "đã xong"
+
 [trace.done]
 en = "Done"
 ar = "اكتمل"
@@ -14082,3 +14182,26 @@ ur = "کرنے کے کام"
 vi = "Việc cần làm"
 zh-Hans = "待办事项"
 zh-Hant = "待辦事項"
+
+[work.todos_open]
+en = "{count, plural, one {{count} todo still open} other {{count} todos still open}}"
+vi = "{count, plural, other {Còn {count} việc cần làm chưa xong}}"
+
+[work.tool_calls]
+en = "{count, plural, one {{count} tool call} other {{count} tool calls}}"
+vi = "{count, plural, other {{count} lần gọi công cụ}}"
+
+[work.done_estimate]
+en = "~{percent}% done (agent's own estimate)"
+vi = "~{percent}% đã xong (ước tính của chính tác nhân)"
+
+[work.context_percent]
+en = "{percent}% context"
+vi = "{percent}% ngữ cảnh"
+
+[json.lines]
+en = " {count, plural, one {{count} line} other {{count} lines}}"
+vi = " {count, plural, other {{count} dòng}}"
+[json.more_lines]
+en = "… {count, plural, one {{count} more line} other {{count} more lines}}"
+vi = "… {count, plural, other {{count} dòng nữa}}"

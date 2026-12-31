@@ -920,19 +920,24 @@ mod native {
 		} else if bytes[start - 1].is_ascii() {
 			!is_ascii_word_byte(bytes[start - 1])
 		} else {
-			std::str::from_utf8(&bytes[start.saturating_sub(4)..start])
+			let mut i = start - 1;
+			while i > start.saturating_sub(4) && !starts_char(bytes[i]) {
+				i -= 1;
+			}
+			std::str::from_utf8(&bytes[i..start])
 				.ok()
 				.and_then(|s| s.chars().next_back())
 				.is_none_or(|c| !super::is_word_char(c))
 		};
-		let after_ok = if end >= bytes.len() {
+		let after_ok = if end == bytes.len() {
 			true
 		} else if bytes[end].is_ascii() {
 			!is_ascii_word_byte(bytes[end])
 		} else {
-			std::str::from_utf8(&bytes[end..(end + 4).min(bytes.len())])
-				.ok()
-				.and_then(|s| s.chars().next())
+			bytes[end..(end + 4).min(bytes.len())]
+				.utf8_chunks()
+				.next()
+				.and_then(|chunk| chunk.valid().chars().next())
 				.is_none_or(|c| !super::is_word_char(c))
 		};
 		before_ok && after_ok
@@ -997,7 +1002,7 @@ mod native {
 		for m in matches {
 			let at = m.start;
 			if let Some((start, end, newline, _, ranges)) = &mut open
-				&& at < *newline
+				&& at <= *newline
 			{
 				let r_start = at.min(*end) - *start;
 				let r_end = m.end.min(*end) - *start;
@@ -1324,6 +1329,66 @@ mod native {
 			assert_eq!(paths(&files), [".hidden/h.rs", "src/kept.rs", "target/out.rs", "x.log"]);
 			let (files, _) = search(&root.join("src"), "needle");
 			assert_eq!(paths(&files), ["kept.rs"]);
+		}
+
+		#[test]
+		fn whole_word_checks_adjacent_unicode_characters() {
+			use super::bytes_on_word_boundaries as boundaries;
+
+			for word in ["中文", "🙂é", "𐐀"] {
+				let start = word.len();
+				assert!(!boundaries(format!("{word}foo").as_bytes(), start, start + 3));
+			}
+			assert!(!boundaries("foo中文".as_bytes(), 0, 3));
+			assert!(!boundaries("fooé🙂".as_bytes(), 0, 3));
+			assert!(!boundaries("foo𐐀".as_bytes(), 0, 3));
+			assert!(boundaries("中。foo，文".as_bytes(), 6, 9));
+			assert!(boundaries(b"foo", 0, 3));
+			assert!(boundaries(b" foo!", 1, 4));
+			assert!(!boundaries(b"_foo", 1, 4));
+			assert!(!boundaries(b"foo9", 0, 3));
+		}
+
+		#[test]
+		fn whole_word_handles_malformed_bytes() {
+			use super::bytes_on_word_boundaries as boundaries;
+
+			assert!(boundaries(b"\xfffoo\xff", 1, 4));
+			assert!(boundaries(b"\x80foo\x80", 1, 4));
+			assert!(boundaries(b"\xe4\xb8foo\xe4\xb8", 2, 5));
+			assert!(boundaries(b"\xc0\xaffoo\xc0\xaf", 2, 5));
+			assert!(!boundaries(b"\xff\xc3\xa9foo", 3, 6));
+			assert!(!boundaries(b"foo\xc3\xa9\xff", 0, 3));
+		}
+
+		#[test]
+		fn regex_end_and_newline_matches_share_their_line() {
+			for (pattern, text) in
+				[(r"(?m)foo|$", &b"xfoo!\nxfoo!\r\nxfoo!"[..]), (r"foo|\n", b"xfoo!\nxfoo!\r\nxfoo!\n")]
+			{
+				let re = BytesRegex::new(pattern).expect("regex");
+				let lines = lines_regex(text, &re, 10, 0, 0);
+				assert_eq!(lines.len(), 3);
+				for (i, line) in lines.iter().enumerate() {
+					assert_eq!(line.number, i as u32 + 1);
+					assert_eq!(line.column, 2);
+					assert_eq!(line.text, "xfoo!");
+					assert_eq!(line.ranges, [Range { start: 1, end: 4 }]);
+				}
+				assert_eq!(lines_regex(text, &re, 2, 0, 0), lines[..2]);
+			}
+		}
+
+		#[test]
+		fn regex_end_matches_trailing_empty_line() {
+			let re = BytesRegex::new(r"(?m)foo|$").expect("regex");
+			let lines = lines_regex(b"foo!\n", &re, 10, 0, 0);
+			assert_eq!(lines.len(), 2);
+			assert_eq!(lines[0].ranges, [Range { start: 0, end: 3 }]);
+			assert_eq!(lines[1].number, 2);
+			assert_eq!(lines[1].column, 1);
+			assert_eq!(lines[1].text, "");
+			assert!(lines[1].ranges.is_empty());
 		}
 
 		#[test]

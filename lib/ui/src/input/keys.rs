@@ -4,9 +4,11 @@
 //! composition and editing commands to the focused edit context (as
 //! [`super::EventKind::BeforeInput`]) or text field.
 
+use stencil_textbuf::segment;
+
 use super::{
 	BeforeInput, EditCommand, Event, EventKind, FieldBehavior, Key, KeyPress, Modifiers, Physical,
-	Preedit, assist, dispatch::dispatch, edit, field, focus, select,
+	Preedit, assist, dispatch::dispatch, edit, field, focus, handles, select,
 };
 use crate::{Document, NodeId, Tag};
 
@@ -165,6 +167,52 @@ pub(super) fn text(doc: &mut Document, text: String, paste: bool) -> bool {
 	true
 }
 
+/// The last commit can start inside a grapheme in the field. Match its
+/// suffix at the actual caret, independent of grapheme boundaries.
+pub(super) fn replace_text(doc: &mut Document, suffix: &str, replacement: String) -> bool {
+	if focus::edit_context(doc).is_some() {
+		let (mut at, mut graphemes) = (suffix.len(), 0);
+		while at > 0 {
+			at = segment::prev_grapheme(suffix, at);
+			graphemes += 1;
+		}
+		// One scalar each: the host's Backspace keys do the same.
+		if graphemes == suffix.chars().count() {
+			return false;
+		}
+		// An editor's Backspace takes a grapheme. The key goes first, as the
+		// host sends it (Vim's repeat records it).
+		doc.input.ime_key = None;
+		let erase = KeyPress::new(Key::Backspace, Modifiers::default());
+		for _ in 0..graphemes {
+			if !pressed(doc, &erase, false) {
+				command(doc, EditCommand::DeleteBackward);
+			}
+			doc.flush_layout();
+		}
+		if !replacement.is_empty() {
+			text(doc, replacement, false);
+		}
+		return true;
+	}
+	let Some(node) = focus::focused_field(doc) else {
+		return false;
+	};
+	let input = doc.node(node).input.field();
+	// A terminal forwards each commit to the PTY and clears its field.
+	// Only the program on the other end can erase that text.
+	if input.value.is_empty() {
+		return false;
+	}
+	let end = input.caret;
+	if input.anchor == end && input.value[..end].ends_with(suffix) {
+		field::replace(doc, node, end - suffix.len(), end, &replacement);
+	} else if !replacement.is_empty() {
+		return text(doc, replacement, false);
+	}
+	true
+}
+
 /// IME marked text for the focused edit context or field.
 pub(super) fn preedit(doc: &mut Document, preedit: Preedit) -> bool {
 	if let Some(node) = focus::edit_context(doc) {
@@ -211,6 +259,7 @@ pub(super) fn command(doc: &mut Document, command: EditCommand) -> bool {
 		// selected value, offering Copy and Cut.
 		Some(node) if command == EditCommand::SelectAll && menu_field == Some(node) => {
 			let ran = field::command(doc, node, command);
+			handles::arm_field(doc, node);
 			let r = doc.rect_now(node).raw();
 			assist::field_menu(doc, node, r);
 			ran
@@ -219,7 +268,11 @@ pub(super) fn command(doc: &mut Document, command: EditCommand) -> bool {
 		// terminal's hidden input under its selected transcript) copies
 		// that text when nothing in it is selected.
 		Some(node) => {
-			field::command(doc, node, command) || (command == EditCommand::Copy && select::copy(doc))
+			let ran = field::command(doc, node, command);
+			if command == EditCommand::SelectAll {
+				handles::arm_field(doc, node);
+			}
+			ran || (command == EditCommand::Copy && select::copy(doc))
 		},
 		None => command == EditCommand::Copy && select::copy(doc),
 	}

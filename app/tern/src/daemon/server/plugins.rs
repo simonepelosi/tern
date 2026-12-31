@@ -14,7 +14,10 @@
 //! panes run the built-in lenses and no block starts there.
 
 #[cfg(hosts)]
-use std::time::Instant;
+use std::{
+	collections::{HashMap, VecDeque},
+	time::Instant,
+};
 use std::{path::PathBuf, sync::Arc};
 
 #[cfg(hosts)]
@@ -32,10 +35,87 @@ use tern_plugins::host::{
 use super::Note;
 use super::{Daemon, Identity, PluginLaunch, Reply, Spawn, state::Opening};
 #[cfg(hosts)]
-use super::{Pane, attention::Attention, expand_home};
+use super::{Pane, attention::Attention, enterable_dir, expand_home};
 use crate::settings::Settings;
 #[cfg(hosts)]
 use crate::{plugins, profile, session::shell_events::HandleTracker};
+
+/// One remote link can have overlapping transports during reconnect. Use
+/// its first daemon connection number as the block's opaque receipt key.
+#[cfg(hosts)]
+struct UiWriter {
+	id:     u64,
+	actor:  crate::daemon::identity::Actor,
+	window: String,
+	nonce:  u64,
+}
+
+#[cfg(hosts)]
+impl UiWriter {
+	fn matches(&self, client: &super::Client, nonce: u64) -> bool {
+		let hop = client.conn.identity.acting();
+		self.nonce == nonce
+			&& self.window == client.key.window
+			&& self.actor.principal == hop.principal
+			&& self.actor.method == hop.method
+			&& self.actor.user == hop.user
+	}
+}
+
+#[cfg(hosts)]
+#[derive(Default)]
+pub(super) struct UiWriters {
+	live:     HashMap<u64, Arc<UiWriter>>,
+	detached: VecDeque<Arc<UiWriter>>,
+}
+
+#[cfg(hosts)]
+impl UiWriters {
+	/// Bind once per transport. Only the first tracked event needs to look
+	/// for an earlier transport with the same verified actor, key and nonce.
+	fn bind(&mut self, conn: u64, client: &super::Client, nonce: u64) -> Option<u64> {
+		if let Some(link) = self.live.get(&conn) {
+			return link.matches(client, nonce).then_some(link.id);
+		}
+		let link = self
+			.live
+			.values()
+			.find(|w| w.matches(client, nonce))
+			.cloned()
+			.or_else(|| {
+				let at = self
+					.detached
+					.iter()
+					.rposition(|w| w.matches(client, nonce))?;
+				self.detached.remove(at)
+			})
+			.unwrap_or_else(|| {
+				Arc::new(UiWriter {
+					id: conn,
+					actor: client.conn.identity.actor(),
+					window: client.key.window.clone(),
+					nonce,
+				})
+			});
+		let id = link.id;
+		self.live.insert(conn, link);
+		Some(id)
+	}
+
+	/// Only a link's last departing transport parks it. Evict the oldest
+	/// detached link, never one with a live connection.
+	pub(super) fn leave(&mut self, conn: u64) -> Option<u64> {
+		const MAX_DETACHED: usize = 1024;
+		let link = self.live.remove(&conn)?;
+		if Arc::strong_count(&link) == 1 {
+			self.detached.push_back(link);
+			if self.detached.len() > MAX_DETACHED {
+				return self.detached.pop_front().map(|old| old.id);
+			}
+		}
+		None
+	}
+}
 
 /// A pane event for the plugins' host hooks (`tern.on`).
 #[cfg_attr(not(hosts), expect(dead_code, reason = "no plugins run in this process here"))]
@@ -278,7 +358,7 @@ impl Daemon {
 				return Err(no_block(&launch.kind));
 			};
 			let cwd = Some(expand_home(&spawn.cwd))
-				.filter(|dir| dir.is_dir())
+				.filter(|dir| enterable_dir(dir))
 				.unwrap_or_else(crate::session::home_dir);
 			let block = BlockLaunch {
 				kind:  launch.kind.clone(),
@@ -327,6 +407,8 @@ impl Daemon {
 				prompt: None,
 				wrote_at: Instant::now(),
 				last_input_at: Instant::now(),
+				typist: None,
+				completion: None,
 				window,
 				handles: HandleTracker::new(),
 				resume: Vec::new(),
@@ -394,7 +476,7 @@ impl Daemon {
 			*args = spec.args;
 			*env = spec.env;
 			if let Some(dir) = spec.cwd.map(|dir| expand_home(&dir))
-				&& dir.is_dir()
+				&& enterable_dir(&dir)
 			{
 				*cwd = dir;
 			}
@@ -756,15 +838,42 @@ impl Daemon {
 			})
 	}
 
-	pub(super) fn ui_input(&self, from: u64, pane: u64, input: tern_plugins::replica::UiInput) {
+	#[cfg_attr(
+		not(hosts),
+		expect(clippy::needless_pass_by_ref_mut, reason = "no local plugin host")
+	)]
+	pub(super) fn ui_input(
+		&mut self,
+		from: u64,
+		pane: u64,
+		input: tern_plugins::replica::UiInput,
+		writer: u64,
+		sequence: u64,
+	) {
 		#[cfg(hosts)]
-		if self.may_use_ui(from, pane)
-			&& let Some(rt) = &self.hubs.plugins
-		{
-			rt.ui_event(pane, input, self.origin(from));
-		}
+		let accepted = self.may_use_ui(from, pane)
+			&& (sequence == 0 || !input.headless)
+			&& self.hubs.plugins.as_ref().is_some_and(|rt| {
+				let client = &self.clients[&from];
+				let handle = if sequence == 0 {
+					0
+				} else if let Some(id) = self.hubs.ui_writers.bind(from, client, writer) {
+					id
+				} else {
+					return false;
+				};
+				let origin = Origin { conn: from, window: client.key.window.clone() };
+				rt.ui_router()
+					.deliver_ui_event(pane, input, Some(origin), handle, sequence)
+			});
 		#[cfg(not(hosts))]
-		let _ = (from, pane, input);
+		let accepted = {
+			let _ = (pane, input, writer);
+			false
+		};
+		if sequence != 0 {
+			self.send(from, &Reply::PluginUiAck { sequence, accepted });
+		}
 	}
 
 	pub(super) fn ui_sync(&mut self, from: u64, pane: u64, headless: bool) {

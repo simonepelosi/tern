@@ -44,6 +44,9 @@ const FREESECT: u32 = 0xffff_ffff;
 /// MiB).
 const MAX_STREAM_BYTES: usize = 128 << 20;
 
+/// Decoded cell slots and owned text across all requested worksheets.
+const MAX_WORKBOOK_BYTES: usize = 256 << 20;
+
 /// Maximum FAT sectors accepted in one OLE2 container.
 const MAX_FAT_SECTORS: usize = 65_536;
 
@@ -154,8 +157,9 @@ fn parse_xls_all(bytes: &[u8], path: &Path) -> Result<Vec<(String, SheetTable)>,
 		return Err(XlsError::NoSheets);
 	}
 	let mut out = Vec::with_capacity(globals.sheets.len());
+	let mut budget = SheetBudget::FULL;
 	for sheet in &globals.sheets {
-		let rows = parse_worksheet(&stream, sheet.bof_offset, &globals)?;
+		let rows = parse_worksheet(&stream, sheet, &globals, &mut budget)?;
 		let table = SheetTable::from_rows_checked(path, rows, true).map_err(XlsError::TooLarge)?;
 		out.push((sheet.name.clone(), table));
 	}
@@ -166,7 +170,8 @@ fn parse_xls_selected(bytes: &[u8], path: &Path, args: &OpenArgs) -> Result<Shee
 	let stream = extract_workbook_stream(bytes)?;
 	let globals = parse_globals(&stream)?;
 	let sheet = select_sheet(&globals.sheets, args)?;
-	let rows = parse_worksheet(&stream, sheet.bof_offset, &globals)?;
+	let mut budget = SheetBudget::FULL;
+	let rows = parse_worksheet(&stream, sheet, &globals, &mut budget)?;
 	SheetTable::from_rows_checked(path, rows, args.header).map_err(XlsError::TooLarge)
 }
 
@@ -554,6 +559,23 @@ fn decode_dir_name(raw: &[u8]) -> String {
 struct BoundSheet {
 	name:       String,
 	bof_offset: usize,
+	end:        usize,
+}
+
+struct SheetBudget {
+	bytes: usize,
+}
+
+impl SheetBudget {
+	const FULL: Self = Self { bytes: MAX_WORKBOOK_BYTES };
+
+	fn charge(&mut self, bytes: usize) -> Result<(), XlsError> {
+		self.bytes = self
+			.bytes
+			.checked_sub(bytes)
+			.ok_or(XlsError::TooLarge("decoded workbook exceeds size limit"))?;
+		Ok(())
+	}
 }
 
 struct WorkbookGlobals {
@@ -698,7 +720,7 @@ fn parse_globals(stream: &[u8]) -> Result<WorkbookGlobals, XlsError> {
 					if sheets.len() >= MAX_SHEETS {
 						return Err(XlsError::TooLarge("workbook exceeds sheet count limit"));
 					}
-					sheets.push(BoundSheet { name, bof_offset });
+					sheets.push(BoundSheet { name, bof_offset, end: stream.len() });
 				}
 			},
 			REC_SST => {
@@ -708,6 +730,18 @@ fn parse_globals(stream: &[u8]) -> Result<WorkbookGlobals, XlsError> {
 			},
 			_ => {},
 		}
+	}
+
+	// Directory order is the tab order, not necessarily the order on disk.
+	let mut physical: Vec<_> = sheets.iter_mut().collect();
+	physical.sort_unstable_by_key(|s| s.bof_offset);
+	let mut end = stream.len();
+	for sheet in physical.into_iter().rev() {
+		if sheet.bof_offset < pos || sheet.bof_offset >= end {
+			return Err(XlsError::InvalidBiff("invalid or duplicate worksheet offset"));
+		}
+		sheet.end = end;
+		end = sheet.bof_offset;
 	}
 
 	let xf_dates = xf_num_fmts
@@ -725,10 +759,13 @@ fn parse_globals(stream: &[u8]) -> Result<WorkbookGlobals, XlsError> {
 
 fn parse_worksheet(
 	stream: &[u8],
-	bof_offset: usize,
+	sheet: &BoundSheet,
 	globals: &WorkbookGlobals,
+	budget: &mut SheetBudget,
 ) -> Result<Vec<Vec<CellValue>>, XlsError> {
-	let Some((first_id, first_payload, mut pos)) = next_record(stream, bof_offset)? else {
+	let last = sheet.end == stream.len();
+	let stream = &stream[..sheet.end];
+	let Some((first_id, first_payload, mut pos)) = next_record(stream, sheet.bof_offset)? else {
 		return Err(XlsError::InvalidBiff("worksheet BOF offset out of bounds"));
 	};
 	if first_id != REC_BOF || first_payload.len() < 4 {
@@ -777,6 +814,7 @@ fn parse_worksheet(
 				let sst_idx =
 					u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]) as usize;
 				if let Some(text) = globals.sst.get(sst_idx) {
+					budget.charge(text.len())?;
 					set_cell(&mut rows_map, &mut max_width, row, col, CellValue::Text(text.clone()))?;
 				}
 			},
@@ -791,6 +829,7 @@ fn parse_worksheet(
 					parse_biff5_long_string(&payload[6..], globals.encoding())
 				};
 				if let Some(s) = text {
+					budget.charge(s.len())?;
 					set_cell(&mut rows_map, &mut max_width, row, col, CellValue::Text(s))?;
 				}
 			},
@@ -916,6 +955,7 @@ fn parse_worksheet(
 						parse_biff5_long_string(payload, globals.encoding())
 					};
 					if let Some(s) = text {
+						budget.charge(s.len())?;
 						set_cell(&mut rows_map, &mut max_width, row, col, CellValue::Text(s))?;
 					}
 				}
@@ -924,6 +964,15 @@ fn parse_worksheet(
 		}
 	}
 
+	if depth != 0 && !last {
+		return Err(XlsError::InvalidBiff("worksheet ends before EOF"));
+	}
+	budget.charge(
+		rows_map
+			.len()
+			.saturating_mul(max_width)
+			.saturating_mul(size_of::<CellValue>()),
+	)?;
 	let mut rows = Vec::with_capacity(rows_map.len());
 	for mut row in rows_map.into_values() {
 		while row.last().is_some_and(CellValue::is_null) {
@@ -1717,6 +1766,86 @@ mod tests {
 		stream.extend_from_slice(&ws1);
 		stream.extend_from_slice(&ws2);
 		build_ole2_single_stream("Workbook", &stream)
+	}
+
+	#[test]
+	fn worksheets_cannot_share_or_overlap_a_substream() {
+		let mut stream = extract_workbook_stream(&sample_biff8_workbook())
+			.unwrap()
+			.to_vec();
+		let mut offsets = Vec::new();
+		let mut pos = 0;
+		while let Some((id, payload, next)) = next_record(&stream, pos).unwrap() {
+			if id == REC_BOUNDSHEET && payload[5] == 0 {
+				offsets.push(pos + 4);
+			}
+			if id == REC_EOF {
+				break;
+			}
+			pos = next;
+		}
+		let first = read_u32(&stream, offsets[0]).unwrap();
+		let second = read_u32(&stream, offsets[1]).unwrap();
+		stream[offsets[0]..offsets[0] + 4].copy_from_slice(&second.to_le_bytes());
+		stream[offsets[1]..offsets[1] + 4].copy_from_slice(&first.to_le_bytes());
+		let reordered = parse_globals(&stream).unwrap();
+		let mut budget = SheetBudget::FULL;
+		for (sheet, name, heading) in
+			[(&reordered.sheets[0], "Sales", "metric"), (&reordered.sheets[1], "Summary", "item")]
+		{
+			assert_eq!(sheet.name, name);
+			let rows = parse_worksheet(&stream, sheet, &reordered, &mut budget).unwrap();
+			assert!(matches!(&rows[0][0],CellValue::Text(s) if s==heading));
+		}
+		stream[offsets[0]..offsets[0] + 4].copy_from_slice(&first.to_le_bytes());
+		// A nested chart is a real BOF, but the first sheet hasn't ended yet.
+		let mut chart = Vec::new();
+		push_rec(&mut chart, REC_BOF, &[0, 6, 0x20, 0, 0, 0, 0, 0]);
+		push_rec(&mut chart, REC_EOF, &[]);
+		let nested = first + 12;
+		let index = nested as usize;
+		stream.splice(index..index, chart);
+		for start in [first, nested] {
+			stream[offsets[1]..offsets[1] + 4].copy_from_slice(&start.to_le_bytes());
+			let file = build_ole2_single_stream("Workbook", &stream);
+			assert!(matches!(
+				parse_xls_all(&file, Path::new("data.xls")),
+				Err(XlsError::InvalidBiff(_))
+			));
+		}
+	}
+
+	#[test]
+	fn final_worksheet_can_end_at_the_stream_boundary() {
+		let file = sample_biff8_workbook();
+		let stream = extract_workbook_stream(&file).unwrap();
+		let file = build_ole2_single_stream("Workbook", &stream[..stream.len() - 4]);
+		let sheets = parse_xls_all(&file, Path::new("data.xls")).unwrap();
+		assert_eq!(sheets[1].0, "Summary");
+	}
+
+	#[test]
+	fn shared_strings_consume_the_workbook_budget_before_copying() {
+		let file = sample_biff8_workbook();
+		let stream = extract_workbook_stream(&file).unwrap();
+		let globals = parse_globals(&stream).unwrap();
+		let first = &globals.sheets[0];
+		let mut budget = SheetBudget::FULL;
+		parse_worksheet(&stream, first, &globals, &mut budget).unwrap();
+		let size = MAX_WORKBOOK_BYTES - budget.bytes;
+		let mut second_only = SheetBudget::FULL;
+		parse_worksheet(&stream, &globals.sheets[1], &globals, &mut second_only).unwrap();
+		let mut combined = SheetBudget { bytes: size + (MAX_WORKBOOK_BYTES - second_only.bytes) - 1 };
+		parse_worksheet(&stream, first, &globals, &mut combined).unwrap();
+		assert!(matches!(
+			parse_worksheet(&stream, &globals.sheets[1], &globals, &mut combined),
+			Err(XlsError::TooLarge(_))
+		));
+		budget.bytes = "item".len() - 1;
+		assert!(matches!(
+			parse_worksheet(&stream, first, &globals, &mut budget),
+			Err(XlsError::TooLarge(_))
+		));
 	}
 
 	#[test]

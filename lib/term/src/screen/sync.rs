@@ -8,7 +8,10 @@
 use std::sync::atomic::Ordering;
 
 use super::{CursorShape, Marker, NEXT_VERSION, Run, Screen, Selection};
-use crate::cell::{Color, Line};
+use crate::{
+	cell::{Color, Line},
+	colors::CursorColors,
+};
 
 /// The live screen as a synchronized update began: its [`Frame`] and what
 /// draws over it.
@@ -37,20 +40,22 @@ pub(super) struct Frozen {
 #[derive(Debug)]
 pub(super) struct Frame {
 	/// The grid's rows.
-	pub(super) lines:       Vec<Line>,
+	pub(super) lines:         Vec<Line>,
 	/// Whether they are the alternate screen's: the program may switch
 	/// buffers while the update holds.
-	pub(super) alt_screen:  bool,
+	pub(super) alt_screen:    bool,
 	/// The cursor's (row, column), shown or hidden ([`Screen::cursor_cell`]).
-	pub(super) cursor:      Option<(u16, u16)>,
+	pub(super) cursor:        Option<(u16, u16)>,
 	/// Whether the cursor was shown (DECTCEM).
-	pub(super) show_cursor: bool,
+	pub(super) show_cursor:   bool,
 	/// [`Screen::cursor_shape`].
-	pub(super) shape:       CursorShape,
+	pub(super) shape:         CursorShape,
 	/// [`Screen::cursor_shape_set`].
-	pub(super) shape_set:   bool,
+	pub(super) shape_set:     bool,
 	/// [`Screen::cursor_blink`].
-	pub(super) blink:       bool,
+	pub(super) blink:         bool,
+	/// [`crate::Palette::cursor_colors`].
+	pub(super) cursor_colors: CursorColors,
 }
 
 impl Screen {
@@ -159,13 +164,14 @@ impl Screen {
 	/// Freezes what renderers draw as the live screen is now.
 	pub(super) fn freeze(&mut self) {
 		self.hold(Frame {
-			lines:       self.grid.iter().cloned().collect(),
-			alt_screen:  self.alt_screen(),
-			cursor:      self.cursor_cell_at(0),
-			show_cursor: self.modes.show_cursor,
-			shape:       self.look.cursor_shape,
-			shape_set:   self.look.cursor_shape_set,
-			blink:       self.modes.cursor_blink,
+			lines:         self.grid.iter().cloned().collect(),
+			alt_screen:    self.alt_screen(),
+			cursor:        self.cursor_cell_at(0),
+			show_cursor:   self.modes.show_cursor,
+			shape:         self.look.cursor_shape,
+			shape_set:     self.look.cursor_shape_set,
+			blink:         self.modes.cursor_blink,
+			cursor_colors: self.palette.cursor_colors(),
 		});
 	}
 
@@ -397,6 +403,15 @@ impl Shown<'_> {
 		match self.frozen {
 			Some(frozen) => frozen.frame.blink,
 			None => self.screen.cursor_blink(),
+		}
+	}
+
+	/// [`crate::Palette::cursor_colors`] of what shows.
+	#[must_use]
+	pub const fn cursor_colors(&self) -> CursorColors {
+		match self.frozen {
+			Some(frozen) => frozen.frame.cursor_colors,
+			None => self.screen.palette().cursor_colors(),
 		}
 	}
 }

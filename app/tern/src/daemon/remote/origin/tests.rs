@@ -33,6 +33,10 @@ fn file_addresses_load_from_the_files_server_and_map_back() {
 	let token = token_of(&origin, &loaded).to_owned();
 	assert_eq!(loaded, format!("http://127.0.0.1:{}/{token}/index.html?tab=2#top", origin.port));
 	assert_eq!(origin.shown(&loaded).as_deref(), Some(page));
+	// As the app names a file it opens, escapes and all.
+	let written = file_url_of(b"/srv/(app)/r&d/index.html", PathStyle::Unix).expect("absolute");
+	let served = origin.load(&written, false).expect("mapped");
+	assert_eq!(origin.shown(&served), Some(written));
 	let beside = format!("http://127.0.0.1:{}/{token}/css/app.css", origin.port);
 	assert_eq!(origin.shown(&beside).as_deref(), Some("file:///Users/me/My%20Report/css/app.css"));
 	let again = origin

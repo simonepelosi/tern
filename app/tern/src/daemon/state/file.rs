@@ -1241,6 +1241,7 @@ mod tests {
 			theme: Theme::default(),
 			surfaces: None,
 			panes,
+			showing: HashMap::default(),
 		}
 	}
 

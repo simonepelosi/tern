@@ -365,7 +365,7 @@ impl RetainedComponent for FilesPane {
 					<span class="ft-count">{props.filter_count.as_str()}</span>
 				</div>
 				<div class="ft-main" retain={retention}>
-					<div class="ft-body" role="tree"
+					<div class="ft-body" role="tree" tabindex="-1"
 						aria-multiselectable="true" aria-label={body_aria}>
 						<div class="rows" style="position:relative;flex:none;width:100%"/>
 					</div>
@@ -691,7 +691,7 @@ fn on_tree_action(app: &mut Tern, action: &TreeAction) -> bool {
 			let files = plugin_input(app);
 			crate::plugins::files_button(app, plugin, id, &files);
 		},
-		TreeAction::NewFile => ops::new_entry(app, false),
+		TreeAction::NewFile => ops::new_entry(app, false, ops::Destination::Cursor),
 		TreeAction::OpenFolder => open_folder(app),
 		TreeAction::GripDown { current, x } => grip_down(app, *current, *x),
 		TreeAction::GripMove(x) => grip_move(app, *x),
@@ -1725,9 +1725,7 @@ pub fn row_path(app: &Tern, i: usize) -> Option<(hosts::HostId, PathBuf, bool)> 
 	let (tree, flat, _) = root.shown();
 	let row = flat.get(i)?;
 	let node = match app.tree.segment {
-		Some((tail, k)) if tail == row.tail && k < row.span && !root.filtering() => {
-			(k..row.span).fold(row.tail, |at, _| tree.parent(at))
-		},
+		Some((tail, k)) if tail == row.tail && !root.filtering() => row.segment(tree, k),
 		_ => row.tail,
 	};
 	Some((root.key.host, root.abs(&tree.rel(node)), tree.kind(node).is_dir()))

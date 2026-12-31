@@ -2,6 +2,7 @@
 //! shell finds them, a name's raw bytes and back, and `file://` URLs.
 //!
 //! - [`which`] and [`executable`] look programs up (the web has none).
+//! - [`enterable_dir`] tells a directory a program can start in.
 //! - [`to_bytes`], [`from_bytes`] and [`from_vec`] convert between paths and
 //!   bytes: losslessly on Unix, through (lossy) UTF-8 elsewhere.
 //! - [`file_url`] and [`file_url_of`] spell RFC 8089 `file://` URLs.
@@ -61,19 +62,32 @@ fn candidate(dir: &Path, program: &str) -> Option<PathBuf> {
 /// `access(X_OK)` decides; elsewhere any regular file (Windows decides by
 /// extension).
 pub fn executable(file: &Path) -> bool {
-	#[cfg(unix)]
-	{
-		use std::os::unix::ffi::OsStrExt as _;
-		let Ok(name) = std::ffi::CString::new(file.as_os_str().as_bytes()) else {
-			return false;
-		};
+	file.is_file() && may_execute(file)
+}
+
+/// Whether `dir` is a directory this process may enter (make its working
+/// directory): on Unix as `access(X_OK)` decides, since another user's
+/// private directory still looks like one from outside; elsewhere any
+/// directory.
+pub fn enterable_dir(dir: &Path) -> bool {
+	dir.is_dir() && may_execute(dir)
+}
+
+/// Whether this process has execute (for a directory, search) permission on
+/// `path`, as `access(X_OK)` decides.
+#[cfg(unix)]
+fn may_execute(path: &Path) -> bool {
+	use std::os::unix::ffi::OsStrExt as _;
+	std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|name| {
 		// SAFETY: `name` is a NUL-terminated string that outlives the call.
-		file.is_file() && unsafe { libc::access(name.as_ptr(), libc::X_OK) } == 0
-	}
-	#[cfg(not(unix))]
-	{
-		file.is_file()
-	}
+		unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 }
+	})
+}
+
+/// No permission to ask about off Unix.
+#[cfg(not(unix))]
+const fn may_execute(_path: &Path) -> bool {
+	true
 }
 
 /// The raw bytes of `name`: its own on Unix, its UTF-8 elsewhere (what is

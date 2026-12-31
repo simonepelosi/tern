@@ -608,6 +608,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	let args = match parse(args) {
 		Ok(args) => args,
 		Err(error) => {
+			tracing::error!(error = %error, "remote server startup failed");
 			errln!(
 				"{}",
 				stencil_i18n::tr!(
@@ -971,6 +972,7 @@ async fn watch_relay(link: RelayLink, url: url::Url) {
 				continue;
 			},
 		};
+		tracing::info!(relay = %url, "relay link up");
 		errln!(
 			"{}",
 			stencil_i18n::tr!(

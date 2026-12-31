@@ -155,6 +155,34 @@ pub struct TabstopGroup {
 	pub choices: Vec<String>,
 }
 
+impl TabstopGroup {
+	/// Merge spans brought together by an edit just as selections merge.
+	/// Two mirrors already sharing a caret (an empty choice) stay distinct
+	/// if the edit only moves that caret.
+	fn map_ranges(&mut self, mut map: impl FnMut(&Range<usize>) -> Range<usize>) {
+		let mut kept = 0;
+		let mut previous_caret = None;
+		for i in 0..self.ranges.len() {
+			let old = &self.ranges[i];
+			let same_caret = old.is_empty() && previous_caret == Some(old.start);
+			previous_caret = old.is_empty().then_some(old.start);
+			let new = map(old);
+			if let Some(prev) = self.ranges[..kept].last_mut()
+				&& (new.start < prev.end
+					|| (new.start == prev.end
+						&& (prev.start == prev.end || new.is_empty())
+						&& !same_caret))
+			{
+				prev.end = prev.end.max(new.end);
+			} else {
+				self.ranges[kept] = new;
+				kept += 1;
+			}
+		}
+		self.ranges.truncate(kept);
+	}
+}
+
 /// Result of expanding a snippet template at byte offset `base`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpandedSnippet {
@@ -179,9 +207,16 @@ impl SnippetSession {
 	/// when there is only `$0` (or no tabstops) so snippet mode exits
 	/// immediately.
 	#[must_use]
-	pub fn start(groups: Vec<TabstopGroup>) -> (Option<Self>, Selections) {
+	pub fn start(mut groups: Vec<TabstopGroup>) -> (Option<Self>, Selections) {
 		if groups.is_empty() {
 			return (None, Selections::caret(0));
+		}
+		// Callers can supply groups directly rather than through `expand`.
+		for group in &mut groups {
+			if !group.ranges.is_sorted_by(|a, b| a.end <= b.start) {
+				group.ranges.sort_unstable_by_key(|r| (r.start, r.end));
+				group.map_ranges(Clone::clone);
+			}
 		}
 		let first_sels = group_selections(&groups[0]);
 		if groups.len() == 1 && groups[0].index == 0 {
@@ -219,11 +254,12 @@ impl SnippetSession {
 		}
 	}
 
-	/// Cycles to the next choice option if the active tabstop is a choice
-	/// (`${n|a,b|}`).
+	/// Advances the active choice (`${n|a,b|}`) and all session ranges.
+	/// Apply the returned edit to the document without calling
+	/// [`Self::map_changes`] again; the selections are in the edited text.
 	#[must_use]
-	pub fn cycle_choice(&self, rope: &Rope) -> Option<(ChangeSet, Selections)> {
-		let group = &self.groups[self.active];
+	pub fn cycle_choice(&mut self, rope: &Rope) -> Option<(ChangeSet, Selections)> {
+		let group = &mut self.groups[self.active];
 		if group.choices.len() < 2 || group.ranges.is_empty() {
 			return None;
 		}
@@ -235,19 +271,23 @@ impl SnippetSession {
 			.unwrap_or(0);
 		let next_choice = &group.choices[(pos + 1) % group.choices.len()];
 		let mut b = ChangeSet::builder(rope.len());
-		let mut sels = Vec::with_capacity(group.ranges.len());
 		let mut delta: isize = 0;
-		for r in &group.ranges {
-			let start = (r.start as isize + delta) as usize;
-			let end = start + next_choice.len();
-			delta += next_choice.len() as isize - (r.end - r.start) as isize;
-			b.replace(r.clone(), next_choice.as_str());
-			sels.push(Selection::new(start, end));
+		// Keep one logical span per mirror. Touching replacements merge in
+		// the change set and coincident carets merge in the UI selections.
+		for range in &mut group.ranges {
+			let start = range.start.wrapping_add_signed(delta);
+			delta += next_choice.len() as isize - range.len() as isize;
+			let old = std::mem::replace(range, start..start + next_choice.len());
+			b.replace(old, next_choice.as_str());
 		}
-		Some((b.finish(), Selections::new(sels, 0)))
+		let changes = b.finish();
+		let after = group_selections(group);
+		self.map_inactive(&changes);
+		Some((changes, after))
 	}
 
-	/// Maps every tabstop range through `changes` after a document edit.
+	/// Maps the tabstops through an ordinary document edit. Edits from
+	/// [`Self::cycle_choice`] have already advanced the session.
 	///
 	/// Ranges belonging to the active tabstop expand when text is inserted at
 	/// their edges so typing inside a tabstop keeps its pill tight around the
@@ -256,31 +296,30 @@ impl SnippetSession {
 		if changes.is_empty() {
 			return;
 		}
-		let active_idx = self.active;
-		for (gi, group) in self.groups.iter_mut().enumerate() {
-			let is_active = gi == active_idx;
-			for r in &mut group.ranges {
-				let mut m_start = changes.mapper();
-				let mut m_end = changes.mapper();
-				if is_active {
-					// Active tabstop: stay anchored before inserts at `start`, grow
-					// past inserts at `end`.
-					let start = m_start.map(r.start, Bias::Before);
-					let end = m_end.map(r.end, Bias::After).max(start);
-					*r = start..end;
-				} else {
-					// Inactive tabstop: move past inserts at start and stay before
-					// inserts at end.
-					let empty = r.start >= r.end;
-					let start = m_start.map(r.start, Bias::After);
-					let end = if empty {
-						start
-					} else {
-						m_end.map(r.end, Bias::Before).max(start)
-					};
-					*r = start..end;
-				}
+		let (mut starts, mut ends) = (changes.mapper(), changes.mapper());
+		self.groups[self.active].map_ranges(|r| {
+			let start = starts.map(r.start, Bias::Before);
+			start..ends.map(r.end, Bias::After).max(start)
+		});
+		self.map_inactive(changes);
+	}
+
+	fn map_inactive(&mut self, changes: &ChangeSet) {
+		for (i, group) in self.groups.iter_mut().enumerate() {
+			if i == self.active {
+				continue;
 			}
+			// Move past inserts at the start and stay before inserts at the end.
+			let (mut starts, mut ends) = (changes.mapper(), changes.mapper());
+			group.map_ranges(|r| {
+				let start = starts.map(r.start, Bias::After);
+				let end = if r.is_empty() {
+					start
+				} else {
+					ends.map(r.end, Bias::Before).max(start)
+				};
+				start..end
+			});
 		}
 	}
 
@@ -324,19 +363,14 @@ fn group_selections(group: &TabstopGroup) -> Selections {
 	if group.ranges.is_empty() {
 		return Selections::caret(0);
 	}
-	let sels: Vec<Selection> = group
-		.ranges
-		.iter()
-		.map(|r| Selection::new(r.start, r.end))
-		.collect();
-	Selections::new(sels, 0)
+	Selections::new(group.ranges.iter().map(|r| Selection::new(r.start, r.end)), 0)
 }
 
 /// Parses and expands a TextMate/LSP snippet `template` for insertion at
 /// `base_offset`, preserving `line_indent` on subsequent lines and expanding
 /// `\t` to `indent_unit`.
-/// Returns `None` for malformed or unsupported braced directives (e.g.
-/// regex transforms), rather than inserting snippet syntax into the buffer.
+/// Returns `None` for malformed, unsupported or excessively nested directives
+/// rather than inserting snippet syntax into the buffer.
 #[must_use]
 pub fn expand(
 	template: &str,
@@ -346,11 +380,7 @@ pub fn expand(
 	eol: &str,
 	env: &SnippetEnv,
 ) -> Option<ExpandedSnippet> {
-	let mut parser = Parser::new(template);
-	let nodes = parser.parse_until(None);
-	if !parser.valid {
-		return None;
-	}
+	let nodes = Parser::new(template).parse_until(0)?;
 
 	// First pass: find the default placeholder text for each tabstop index so
 	// mirrored tabstops (`$1` paired with `${1:name}`) expand identically.
@@ -474,6 +504,9 @@ fn emit_nodes(
 						push_formatted(def, line_indent, indent_unit, eol, out);
 					}
 				} else {
+					// Only discard same-index references emitted by this
+					// placeholder, not an earlier empty mirror at the same offset.
+					let earlier = stops.get(index).map_or(0, Vec::len);
 					emit_nodes(
 						children,
 						base,
@@ -486,6 +519,9 @@ fn emit_nodes(
 						out,
 						stops,
 					);
+					if let Some(ranges) = stops.get_mut(index) {
+						ranges.truncate(earlier);
+					}
 				}
 				let end = base + out.len();
 				stops.entry(*index).or_default().push(start..end);
@@ -538,16 +574,18 @@ fn push_formatted(s: &str, line_indent: &str, indent_unit: &str, eol: &str, out:
 	}
 }
 
+/// Bound the parser and every subsequent recursive pass, including `Node` drop.
+const MAX_SNIPPET_DEPTH: usize = 64;
+
 /// Recursive-descent parser for `TextMate` / LSP snippet grammar.
 struct Parser<'a> {
-	src:   &'a str,
-	pos:   usize,
-	valid: bool,
+	src: &'a str,
+	pos: usize,
 }
 
 impl<'a> Parser<'a> {
 	const fn new(src: &'a str) -> Self {
-		Self { src, pos: 0, valid: true }
+		Self { src, pos: 0 }
 	}
 
 	fn rest(&self) -> &'a str {
@@ -573,7 +611,10 @@ impl<'a> Parser<'a> {
 		}
 	}
 
-	fn parse_until(&mut self, stop: Option<char>) -> Vec<Node> {
+	fn parse_until(&mut self, depth: usize) -> Option<Vec<Node>> {
+		if depth > MAX_SNIPPET_DEPTH {
+			return None;
+		}
 		let mut nodes = Vec::new();
 		let mut text = String::new();
 		let flush = |text: &mut String, nodes: &mut Vec<Node>| {
@@ -583,7 +624,7 @@ impl<'a> Parser<'a> {
 		};
 
 		while let Some(c) = self.peek() {
-			if stop == Some(c) {
+			if depth > 0 && c == '}' {
 				break;
 			}
 			if c == '\\' {
@@ -600,25 +641,24 @@ impl<'a> Parser<'a> {
 			}
 			if c == '$' {
 				let saved = self.pos;
-				if let Some(node) = self.parse_dollar() {
+				if let Some(node) = self.parse_dollar(depth) {
 					flush(&mut text, &mut nodes);
 					nodes.push(node);
 					continue;
 				}
 				self.pos = saved;
 				if self.rest().starts_with("${") {
-					self.valid = false;
-					break;
+					return None;
 				}
 			}
 			self.bump();
 			text.push(c);
 		}
 		flush(&mut text, &mut nodes);
-		nodes
+		Some(nodes)
 	}
 
-	fn parse_dollar(&mut self) -> Option<Node> {
+	fn parse_dollar(&mut self, depth: usize) -> Option<Node> {
 		if !self.eat('$') {
 			return None;
 		}
@@ -628,7 +668,7 @@ impl<'a> Parser<'a> {
 					return Some(Node::Tabstop { index, children: Vec::new() });
 				}
 				if self.eat(':') {
-					let children = self.parse_until(Some('}'));
+					let children = self.parse_until(depth + 1)?;
 					return self.eat('}').then_some(Node::Tabstop { index, children });
 				}
 				if self.eat('|') {
@@ -642,7 +682,7 @@ impl<'a> Parser<'a> {
 				return Some(Node::Variable { name, default: Vec::new() });
 			}
 			if self.eat(':') {
-				let default = self.parse_until(Some('}'));
+				let default = self.parse_until(depth + 1)?;
 				return self.eat('}').then_some(Node::Variable { name, default });
 			}
 			return None;
@@ -1140,6 +1180,105 @@ mod tests {
 	}
 
 	#[test]
+	fn nested_choices_edit_each_mirror_once_and_keep_the_final_stop() {
+		for (body, initial, ranges) in [
+			("${1:${1|a,bee|}} $1", "a a", [0..1, 2..3]),
+			("${1:x${1|a,bee|}} $1", "xa xa", [0..2, 3..5]),
+		] {
+			let exp = expand(body, 0, "", "  ", "\n", &fixed_env()).expect("snippet");
+			assert_eq!(exp.text, initial);
+			assert_eq!(exp.groups[0].ranges, ranges);
+			let mut rope = Rope::from(exp.text.as_str());
+			let (session, _) = SnippetSession::start(exp.groups);
+			let mut session = session.expect("session");
+			for expected in ["bee bee", "a a"] {
+				let (changes, after) = session.cycle_choice(&rope).expect("choice");
+				rope.apply(&changes);
+				assert_eq!(rope.text(0..rope.len()), expected);
+				assert_eq!(after.len(), 2);
+				assert!(session.contains_selections(&after));
+			}
+			let (end, done) = session.advance();
+			assert!(done);
+			assert_eq!(end.primary().head, rope.len());
+		}
+	}
+
+	#[test]
+	fn session_cycles_adjacent_mirrors_through_empty_choices() {
+		for (body, outputs) in [
+			("${1|a,bee|}$1", ["beebee", "aa"]),
+			("${1|a,|}$1", ["", "aa"]),
+			("${1|,a|}$1", ["aa", ""]),
+		] {
+			let exp = expand(body, 0, "", "  ", "\n", &fixed_env()).expect("snippet");
+			let mut rope = Rope::from(exp.text.as_str());
+			let (session, _) = SnippetSession::start(exp.groups);
+			let mut session = session.expect("session");
+			for expected in outputs {
+				let (changes, after) = session.cycle_choice(&rope).expect("choice");
+				rope.apply(&changes);
+				assert_eq!(rope.text(0..rope.len()), expected);
+				assert_eq!(after.len(), if expected.is_empty() { 1 } else { 2 });
+				let middle = expected.len() / 2;
+				assert_eq!(session.active_group().ranges, [0..middle, middle..expected.len()]);
+			}
+			let (end, done) = session.advance();
+			assert!(done);
+			assert_eq!(end.primary().head, rope.len());
+		}
+	}
+
+	#[test]
+	fn editing_another_stop_moves_both_empty_choice_mirrors() {
+		let exp = expand("${2:prefix} ${1|a,|}$1", 0, "", "  ", "\n", &fixed_env()).expect("snippet");
+		let mut rope = Rope::from(exp.text.as_str());
+		let (session, _) = SnippetSession::start(exp.groups);
+		let mut session = session.expect("session");
+		let (changes, _) = session.cycle_choice(&rope).expect("empty choice");
+		rope.apply(&changes);
+		let (prefix, _) = session.advance();
+		let edit = ChangeSet::replace(rope.len(), prefix.primary().range(), "p");
+		rope.apply(&edit);
+		session.map_changes(&edit);
+		assert_eq!(session.prev().expect("choice"), Selections::caret(2));
+		let (changes, _) = session.cycle_choice(&rope).expect("restore choice");
+		rope.apply(&changes);
+		assert_eq!(rope.text(0..rope.len()), "p aa");
+	}
+
+	#[test]
+	fn choice_mirrors_mapped_to_one_selection_are_replaced_once() {
+		for (body, replacement, expected) in
+			[("${1|a,bee|} $1", "a", "bee"), ("${1|a,|} $1", "", "a")]
+		{
+			let exp = expand(body, 0, "", "  ", "\n", &fixed_env()).expect("snippet");
+			let mut rope = Rope::from(exp.text.as_str());
+			let (session, _) = SnippetSession::start(exp.groups);
+			let mut session = session.expect("session");
+			let edit = ChangeSet::replace(rope.len(), 0..rope.len(), replacement);
+			rope.apply(&edit);
+			session.map_changes(&edit);
+			let (changes, after) = session.cycle_choice(&rope).expect("choice");
+			rope.apply(&changes);
+			assert_eq!(rope.text(0..rope.len()), expected);
+			assert_eq!(after, Selections::single(Selection::new(0, expected.len())));
+		}
+	}
+
+	#[test]
+	fn snippet_nesting_limit_applies_to_placeholders_and_variable_defaults() {
+		for open in ["${1:", "${UNKNOWN:"] {
+			let body =
+				format!("{}value{}", open.repeat(MAX_SNIPPET_DEPTH), "}".repeat(MAX_SNIPPET_DEPTH));
+			let exp = expand(&body, 0, "", "  ", "\n", &fixed_env()).expect("within limit");
+			assert_eq!(exp.text, "value");
+			let deeper = format!("{open}{body}}}");
+			assert!(expand(&deeper, 0, "", "  ", "\n", &fixed_env()).is_none());
+		}
+	}
+
+	#[test]
 	fn choice_cycling_and_vscode_jsonc_loading() {
 		let env = fixed_env();
 		let exp =
@@ -1149,7 +1288,6 @@ mod tests {
 		let mut session = session.expect("session");
 		let (cs, sels) = session.cycle_choice(&rope).expect("cycle 1");
 		rope.apply(&cs);
-		session.map_changes(&cs);
 		assert_eq!(rope.text(0..rope.len()), "let x = beta;");
 		assert_eq!(sels.primary().range(), 8..12);
 

@@ -50,7 +50,7 @@ Object.assign(env, {
 });
 const stateDir = windows ? join(local, 'Tern') : mac ? join(home, 'Library', 'Application Support', 'Tern') : join(state, 'tern');
 const logDir = windows ? join(stateDir, 'Logs') : mac ? join(home, 'Library', 'Logs', 'Tern') : join(stateDir, 'logs');
-const crashLog = join(stateDir, 'crash.log');
+const crashLog = join(config, 'crash.log');
 const appLog = join(logDir, 'tern.log');
 const daemonLog = join(logDir, 'tern-daemon.log');
 const displayLogs = ['weston.log', 'sway.log', 'xvfb.log', 'openbox.log'].map(file => join(logs, file));

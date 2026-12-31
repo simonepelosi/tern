@@ -8,7 +8,8 @@ use std::fmt::Write as _;
 
 use stencil_math::Vec2;
 use stencil_ui::{
-	Document, EditCommand, InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton, gfx::Rect,
+	Document, EditCommand, InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton,
+	css::Property as P, gfx::Rect,
 };
 
 use super::{Op, TURNS, Turn, op_command, picked};
@@ -72,13 +73,59 @@ fn glide(app: &mut App, clock: &mut Clock, x: f32, from: f32, to: f32) -> f32 {
 fn grip_of(app: &mut App, clock: &mut Clock, pos: usize) -> Vec2 {
 	let el = dom_at(app, pos);
 	let r = rect(app, el);
-	pointer(app, "move", r.x + 8.0, r.y + 4.0);
+	pointer(app, "move", r.x + 8.0, r.y + 4.0_f32.min(r.h / 2.0));
 	clock.run(app, 16.0);
 	let h = &app.md().chrome.handle;
 	assert_eq!(h.block.map(|b| b.0), Some(pos), "the handle is beside the hovered block");
 	let grip = h.els.expect("mounted").grip;
 	let g = rect(app, grip);
 	g.center()
+}
+
+#[test]
+fn the_grip_aligns_at_each_zoom_with_or_without_a_text_line() {
+	let source = concat!(
+		"# Heading\n\nFirst line\\\nSecond line\n\n---\n\n",
+		"$$\n\\frac{\\frac{x}{y}}{\\frac{a}{b}}\n$$\n",
+	);
+	for font in [9.0, 13.0, 16.0, 20.0, 28.0] {
+		let mut app = app(source);
+		let zoom = font / 13.0;
+		app.ui.style(app.host).set(P::Zoom, zoom);
+		let mut clock = Clock(8.0);
+		clock.run(&mut app, 16.0);
+
+		for i in 0..3 {
+			let pos = pos_of(&mut app, i);
+			let expected_y = if i == 2 {
+				let divider = dom_at(&mut app, pos);
+				rect(&mut app, divider).center().y
+			} else {
+				app.with(|ed, ui, _| {
+					ed.editor
+						.coords_at_pos(ui, pos + 1, 1)
+						.expect("first line")
+						.center()
+						.y
+				})
+			};
+			let y = grip_of(&mut app, &mut clock, pos).y;
+			assert!(
+				(y - expected_y).abs() <= zoom / 2.0 + 0.02,
+				"font {font}, block {i}: grip center {y}, expected {expected_y}"
+			);
+		}
+
+		// With no text line and a tall block, the grip starts at the top.
+		let pos = pos_of(&mut app, 3);
+		let math = dom_at(&mut app, pos);
+		grip_of(&mut app, &mut clock, pos);
+		let grip = app.md().chrome.handle.els.expect("mounted").grip;
+		let m = rect(&mut app, math);
+		let g = rect(&mut app, grip);
+		assert!(m.h > g.h, "the display math is taller than the grip");
+		assert!((g.y - m.y).abs() <= zoom / 2.0 + 0.02, "font {font}: grip at {g:?}, math at {m:?}");
+	}
 }
 
 /// The texts of `els` in the order they show, top to bottom.

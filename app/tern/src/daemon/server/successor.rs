@@ -937,6 +937,7 @@ mod tests {
 				theme:      stencil_term::Theme::default(),
 				surfaces:   None,
 				panes:      Vec::new(),
+				showing:    Default::default(),
 			},
 			panes: vec![HandoffPane {
 				pane: 7,

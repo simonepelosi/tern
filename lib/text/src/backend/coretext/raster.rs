@@ -16,8 +16,6 @@
 //! fill's gray the strength (brighter dilates more), its coverage kept as
 //! drawn.
 
-#[cfg(target_os = "macos")]
-use std::sync::OnceLock;
 use std::{
 	ptr::{self, NonNull},
 	sync::LazyLock,
@@ -32,8 +30,6 @@ use objc2_core_text::{CTFont, CTFontOrientation, CTFontUIFontType};
 use stencil_color::Rgb8;
 
 use super::{Cf, derive};
-#[cfg(target_os = "macos")]
-use super::{FaceData, FaceHandle};
 use crate::{
 	backend::{MAX_EDGE, PAD, color},
 	fonts::{Face, FontInstance, SizedFont},
@@ -83,8 +79,6 @@ fn probe_id(font: &CTFont) -> Option<u16> {
 /// Probes CoreGraphics like `SkCTFontGetSmoothBehavior`: the same glyph drawn
 /// white on black with and without smoothing, compared pixel by pixel.
 static SMOOTH_BEHAVIOR: LazyLock<SmoothBehavior> = LazyLock::new(|| {
-	#[cfg(target_os = "macos")]
-	await_prefetch();
 	let Some((font, glyph)) = probe_glyph() else {
 		return SmoothBehavior::None;
 	};
@@ -108,53 +102,6 @@ static SMOOTH_BEHAVIOR: LazyLock<SmoothBehavior> = LazyLock::new(|| {
 	}
 	behavior
 });
-
-/// Set once a startup prefetch of CoreText glyph drawing has been requested,
-/// holding the app's font bytes the warmup face is built from.
-#[cfg(target_os = "macos")]
-static PREFETCH_FACE: OnceLock<&'static [u8]> = OnceLock::new();
-
-/// Warms CoreText once through the normal bitmap rasterizer and a
-/// data-backed face, since installed fonts bypass that provider path.
-#[cfg(target_os = "macos")]
-static DRAW_WARMUP: LazyLock<()> = LazyLock::new(|| {
-	let mut face = FaceHandle::default();
-	if let Some(base) = PREFETCH_FACE
-		.get()
-		.and_then(|data| face.base(&FaceData::from(*data), 0))
-	{
-		let font = derive(base, 16.0, None, &[]);
-		if let Some(glyph) = probe_id(&font) {
-			let _ = raster_glyph(&font, glyph, 0, 0.0, Mask::Antialiased);
-		}
-	}
-});
-
-/// Waits for a requested startup warmup to finish before the first glyph draw.
-#[cfg(target_os = "macos")]
-fn await_prefetch() {
-	if PREFETCH_FACE.get().is_some() && LazyLock::get(&DRAW_WARMUP).is_none() {
-		let _span = tracing::trace_span!("await_coretext_draw").entered();
-		LazyLock::force(&DRAW_WARMUP);
-	}
-}
-
-/// Prefetches CoreText's glyph drawing machinery on a background thread.
-///
-/// It draws a glyph into a bitmap through the same entry point rasterization
-/// uses. The caller supplies an embedded face, `data`, that the app uses.
-#[cfg(target_os = "macos")]
-pub fn prefetch_rasterization(data: &'static [u8]) {
-	if PREFETCH_FACE.set(data).is_err() {
-		return;
-	}
-	if let Err(err) = stencil_thread::Builder::new("font-raster", stencil_thread::Qos::Interactive)
-		.spawn(|| {
-			LazyLock::force(&DRAW_WARMUP);
-		}) {
-		tracing::debug!(%err, "cannot prefetch CoreText glyph drawing");
-	}
-}
 
 /// Side of the smoothing probe bitmap.
 const PROBE: usize = 16;
@@ -182,9 +129,7 @@ fn probe(font: &CTFont, glyph: u16, smooth: bool) -> Option<Vec<u8>> {
 	CGContext::set_should_antialias(c, true);
 	CGContext::set_text_drawing_mode(c, CGTextDrawingMode::Fill);
 	CGContext::set_gray_fill_color(c, 1.0, 1.0);
-	let origin = CGPoint::new(0.0, 3.0);
-	// SAFETY: one glyph and one position, both live for the call.
-	unsafe { font.draw_glyphs(NonNull::from(&glyph), NonNull::from(&origin), 1, &context) };
+	draw_glyph(font, glyph, CGPoint::new(0.0, 3.0), &context);
 	drop(context);
 	Some(pixels)
 }
@@ -234,9 +179,6 @@ pub fn rasterize(
 /// Performs the lazy setup `sized` needs before it can be drawn: building its
 /// CoreText font from `face` and `font` when the cache is empty.
 pub fn prepare_raster(face: &mut Face, font: &FontInstance, sized: &mut SizedFont) -> Option<()> {
-	// A requested startup warmup must finish before any glyph draw.
-	#[cfg(target_os = "macos")]
-	await_prefetch();
 	let skew = font.skew;
 	if sized.platform.0.is_none() {
 		let base = face.platform.base(&face.data, face.index)?;
@@ -439,19 +381,43 @@ fn raster_glyph(font: &CTFont, glyph: u16, bin: u8, skew: f32, mask: Mask) -> Op
 			},
 			_ => CGContext::set_rgb_fill_color(c, 0.0, 0.0, 0.0, 1.0),
 		}
-		CGContext::set_text_matrix(c, CGAffineTransform {
-			a:  1.0,
-			b:  0.0,
-			c:  0.0,
-			d:  1.0,
-			tx: 0.0,
-			ty: 0.0,
-		});
 		let origin = CGPoint::new(-left + f64::from(bin) * 0.25, -bottom);
-		// SAFETY: one glyph and one position, both live for the call.
-		unsafe { font.draw_glyphs(NonNull::from(&glyph), NonNull::from(&origin), 1, &context) };
+		if color {
+			CGContext::set_text_matrix(c, CGAffineTransform {
+				a:  1.0,
+				b:  0.0,
+				c:  0.0,
+				d:  1.0,
+				tx: 0.0,
+				ty: 0.0,
+			});
+			// SAFETY: one glyph and one position, both live for the call.
+			unsafe { font.draw_glyphs(NonNull::from(&glyph), NonNull::from(&origin), 1, &context) };
+		} else {
+			draw_glyph(font, glyph, origin, &context);
+		}
 	}
 	Some(crop(&pixels, width, height, left as i32, top as i32, mask))
+}
+
+/// Draws `glyph` of `font` with its origin at `origin` through CoreGraphics.
+///
+/// `CTFontDrawGlyphs` puts the same pixels down, but first asks whether the
+/// font writes a connected script, to find neighbours that overlap: about
+/// 9 ms on each thread that draws first, for a glyph drawn alone. It stays
+/// for color glyphs, which CoreGraphics does not draw.
+fn draw_glyph(font: &CTFont, glyph: u16, origin: CGPoint, context: &CGContext) {
+	let c = Some(context);
+	// SAFETY: plain getters on a live font; a null descriptor slot is allowed.
+	let (graphics, size, matrix) =
+		unsafe { (font.graphics_font(ptr::null_mut()), font.size(), font.matrix()) };
+	CGContext::set_font(c, Some(&graphics));
+	CGContext::set_font_size(c, size);
+	CGContext::set_text_matrix(c, matrix);
+	// Positions are in text space, which the font's matrix slants.
+	let at = CGPoint::new(origin.x - matrix.c * origin.y, origin.y);
+	// SAFETY: one glyph and one position, both live for the call.
+	unsafe { CGContext::show_glyphs_at_positions(c, &raw const glyph, &raw const at, 1) };
 }
 
 /// Converts the pixels `mask` drew to A8 coverage or (color glyphs) RGBA
@@ -500,5 +466,71 @@ fn crop(
 		top: top - y0 as i32,
 		data,
 		color,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use skrifa::Tag;
+
+	use super::{
+		super::{FaceData, FaceHandle, family_font},
+		*,
+	};
+
+	/// Glyphs drawn through CoreGraphics match `CTFontDrawGlyphs` byte for
+	/// byte: varied weights, synthetic slant, smoothing, subpixel positions,
+	/// and system faces with other outline formats (`PingFang`'s `hvgl`).
+	#[test]
+	fn glyphs_match_what_coretext_draws() {
+		const SIDE: usize = 96;
+		let slant = CGAffineTransform { a: 1.0, b: 0.0, c: 0.25, d: 1.0, tx: 0.0, ty: 0.0 };
+		let mut face = FaceHandle::default();
+		let data: &'static [u8] = include_bytes!("../../../tests/fixtures/GeistVariable.ttf");
+		let geist = face.base(&FaceData::from(data), 0).expect("Geist loads");
+		let mut fonts = Vec::new();
+		for matrix in [None, Some(&slant)] {
+			for weight in [400.0, 600.0, 900.0] {
+				fonts.push(derive(geist, 26.0, matrix, &[(Tag::new(b"wght"), weight)]));
+			}
+			for family in ["PingFang SC", "Times", "Geeza Pro", "Zapfino"] {
+				if let Some(font) = family_font(family, 400.0, false, 100.0) {
+					fonts.push(derive(&font, 26.0, matrix, &[]));
+				}
+			}
+		}
+		let draw = |font: &CTFont, glyph: u16, mask: Mask, x: f64, coretext: bool| {
+			let mut pixels = vec![0u8; SIDE * SIDE * mask.bpp()];
+			// SAFETY: `pixels` holds the bytes and outlives the context.
+			let context = unsafe { bitmap_context(&mut pixels, SIDE, SIDE, mask) }.expect("a context");
+			let c = Some(&*context);
+			let smooth = matches!(mask, Mask::Thickened(_));
+			CGContext::set_allows_font_smoothing(c, smooth);
+			CGContext::set_should_smooth_fonts(c, smooth);
+			CGContext::set_should_subpixel_position_fonts(c, true);
+			CGContext::set_should_subpixel_quantize_fonts(c, false);
+			CGContext::set_gray_fill_color(c, 0.8, 1.0);
+			let origin = CGPoint::new(x, 32.0);
+			if coretext {
+				// SAFETY: one glyph and one position, both live for the call.
+				unsafe { font.draw_glyphs(NonNull::from(&glyph), NonNull::from(&origin), 1, &context) };
+			} else {
+				draw_glyph(font, glyph, origin, &context);
+			}
+			drop(context);
+			pixels
+		};
+		for font in &fonts {
+			let mut inked = 0;
+			for glyph in 1..60 {
+				let x = 24.0 + f64::from(glyph % 4) * 0.25;
+				for mask in [Mask::Antialiased, Mask::Thickened(200)] {
+					let pixels = draw(font, glyph, mask, x, false);
+					assert!(pixels == draw(font, glyph, mask, x, true), "{font:?} glyph {glyph}");
+					inked += usize::from(pixels.iter().any(|&p| p != 0));
+				}
+			}
+			assert!(inked > 20, "{font:?} drew {inked} glyphs");
+		}
 	}
 }

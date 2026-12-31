@@ -14,7 +14,7 @@
 //! chat that asked stays on its own session.
 
 use super::{
-	Daemon, Note, Spawn,
+	Daemon, Note, Spawn, SpawnContext,
 	json::{self, ForkError, Forked},
 	state::{self, Handle, Opening, Reopen},
 };
@@ -201,7 +201,10 @@ impl Daemon {
 		let identity = source.identity.clone();
 		let session_env = source.session_env.clone();
 		self
-			.start_with(&spawn, identity, window.clone(), None, session_env.as_deref())
+			.start_with(&spawn, identity, window.clone(), SpawnContext {
+				session_env: session_env.as_deref(),
+				..SpawnContext::default()
+			})
 			.map_err(ForkError::Failed)?;
 		if let Some(p) = self.panes.get_mut(&pane)
 			&& let Some(line) = typed

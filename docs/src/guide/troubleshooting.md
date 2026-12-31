@@ -57,7 +57,7 @@ keeps a log, with crashes and their backtraces:
 
 | System | Folder |
 | --- | --- |
-| macOS | `~/Library/Logs/Tern` |
+| macOS | `~/Library/Logs/Tern` (`/Library/Logs/Tern` for the system remote service: `tern-remote.log`, `tern-login.log`) |
 | Windows | `%LOCALAPPDATA%\Tern\Logs` |
 | Linux | `~/.local/state/tern/logs` |
 
@@ -65,6 +65,11 @@ keeps a log, with crashes and their backtraces:
 the logs folder in the Files pane, with a snapshot of what Tern shows now
 beside it. The `STENCIL_LOG` environment variable sets how much the logs
 record. **Open app data folder** opens Tern's state folder.
+
+In the iOS and Android apps the command is **Share logs…** (also
+Settings › Advanced › Diagnostics). It opens the system's share sheet with
+copies of the app's current and previous log. The copies leave out the
+addresses of links, and no snapshot of what Tern shows is included.
 
 Settings › Advanced › Diagnostics › Send crash reports sends a stack
 trace, recent log lines and system and GPU details to Stencil when Tern

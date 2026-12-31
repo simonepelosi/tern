@@ -109,8 +109,10 @@ fn route(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Routed {
 		},
 		Some(Decision::Url(url)) => {
 			let focus = app.session.focus_id().unwrap_or_default();
-			if !crate::view::routed_link(app, focus, &url, Modifiers::default()) {
-				crate::view::follow_link(app, focus, &url, Modifiers::default(), false);
+			let mods = Modifiers::default();
+			let source = crate::view::LinkOrigin::InApp;
+			if !crate::view::routed_link(app, focus, &url, mods, source) {
+				crate::view::follow_link(app, focus, &url, mods, false, source);
 			}
 			Routed::Taken(Opened::Routed)
 		},
@@ -172,7 +174,8 @@ pub fn open_held(app: &mut Tern) {
 }
 
 /// [`open`] of a file already identified ([`resolve`], [`look_up`]), the
-/// plugins not asked; with `pages` a local HTML file opens as a page.
+/// plugins not asked; with `pages` an HTML file opens as a page where this
+/// build shows them ([`SHOWS_PAGES`](crate::session::SHOWS_PAGES)).
 pub(in crate::view) fn open_resolved(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
 	// Every way of opening ends here: the system's (`--open-file`, Finder)
 	// come before the first frame.
@@ -185,7 +188,7 @@ pub(in crate::view) fn open_resolved(app: &mut Tern, mut open: Open, pages: bool
 	// On the phone a file opens as a page over where it was asked for.
 	open.how = phone::how(app, open.how);
 	let page = pages
-		&& open.file.host == crate::session::hosts::LOCAL
+		&& crate::session::SHOWS_PAGES
 		&& open.line.is_none()
 		&& matches!(T::from_path(&open.file.path), Some(T::Html | T::Xhtml));
 	if matches!(open.how, Where::Default | Where::Preview | Where::Replace(_)) && open.line.is_none()
@@ -193,7 +196,7 @@ pub(in crate::view) fn open_resolved(app: &mut Tern, mut open: Open, pages: bool
 		// A block already showing this file should keep its notebook kernel,
 		// database connection, disassembler state, or website store.
 		let path = &open.file.path;
-		let url = page.then(|| stencil_os::path::file_url(path)).flatten();
+		let url = page.then(|| paths::page_url(&open.file)).flatten();
 		let existing = app
 			.session
 			.tabs
@@ -331,15 +334,31 @@ pub(super) fn inspect_routes(app: &mut Tern) {
 		.iter()
 		.filter_map(|(&id, r)| {
 			let b = app.session.pane(id)?.file()?;
-			(!r.reading && files.is_linked(b.file.host)).then(|| (id, r.epoch, b.file.clone()))
+			(!r.reading && files.is_linked(b.file.host)).then(|| (id, *r, b.file.clone()))
 		})
 		.collect();
-	for (id, epoch, file) in requests {
+	for (id, Route { epoch, page, .. }, file) in requests {
 		app.files
 			.routes
 			.get_mut(&id)
 			.expect("pending route")
 			.reading = true;
+		// A page's address takes the path the host's hub makes of its `~`.
+		if page && !crate::session::hosts::on_this_machine(file.host) && file.path.starts_with("~") {
+			let host = file.host;
+			fetch::locate(app, &file, move |app, path| {
+				let Some(route) = app.files.routes.get_mut(&id).filter(|r| r.epoch == epoch) else {
+					return;
+				};
+				route.reading = false;
+				route.page = path.is_some();
+				if let Some(path) = path {
+					app.session.move_file(id, &FileRef { host, path });
+				}
+				app.render();
+			});
+			continue;
+		}
 		read_through(
 			app,
 			ReadOwner::Viewer(id),
@@ -386,17 +405,15 @@ fn bind_target(app: &mut Tern, id: u64, file: FileRef, route: Route, head: Optio
 		profiler::ProfileBlock,
 		sqlite::{SqliteBlock, Start, Startup, Target},
 	};
+	let ty = T::detect(&file.path, None, head.unwrap_or_default());
+	let kind = target_for_head(&file.path, ty, head, route.at_line, &app.session.settings.sqlite);
+	let page = route.page && head.is_some() && matches!(ty, Some(T::Html | T::Xhtml));
+	let url = page.then(|| paths::page_url(&file)).flatten();
+	let dir = file.dir();
 	let path = file.path;
-	let ty = T::detect(&path, None, head.unwrap_or_default());
-	let kind = target_for_head(&path, ty, head, route.at_line, &app.session.settings.sqlite);
-	let body = if route.page && head.is_some() && matches!(ty, Some(T::Html | T::Xhtml)) {
-		let Some(url) = stencil_os::path::file_url(&path) else {
-			return;
-		};
+	let body = if let Some(url) = url {
 		use stencil_kit::browser::{Page, Tabs};
-		let profile = app
-			.session
-			.new_page_profile(path.parent().unwrap_or(&path), file.host);
+		let profile = app.session.new_page_profile(&dir, file.host);
 		Body::Browser(Tabs::new(Page { profile, ..Page::new(url) }))
 	} else if !route.at_line
 		&& route.how != Where::Glimpse
@@ -829,26 +846,33 @@ pub fn removed(app: &mut Tern, file: &FileRef) {
 /// Moves file block `id`'s caret to `line`, `col` (0-based) and shows it.
 pub fn goto(app: &mut Tern, id: u64, line: u32, col: u32) {
 	nav::record_current(app);
-	let Tern { ui, stage, files, session, .. } = app;
-	let Some(handle) = stage.registered::<stencil_editor::FileHandle>(id).copied() else {
-		return;
+	let moved = {
+		let Tern { ui, stage, files, session, .. } = app;
+		let Some(handle) = stage.registered::<stencil_editor::FileHandle>(id).copied() else {
+			return;
+		};
+		// A text still loading may not hold the line yet: the target waits
+		// for the whole text (sync applies it).
+		let doc = session
+			.pane(id)
+			.and_then(Pane::file)
+			.and_then(|b| files.doc_of(&b.file))
+			.filter(|d| d.load == Load::Ready)
+			.and_then(|d| d.text.clone());
+		match doc {
+			Some(doc) => {
+				handle.with_view(ui, |ui, view| view.goto(ui, &doc.borrow(), line, col));
+				true
+			},
+			None => {
+				if let Some(block) = session.pane_mut(id).and_then(Pane::file_mut) {
+					block.goto = Some((line, col));
+				}
+				false
+			},
+		}
 	};
-	// A text still loading may not hold the line yet: the target waits
-	// for the whole text (sync applies it).
-	let doc = session
-		.pane(id)
-		.and_then(Pane::file)
-		.and_then(|b| files.doc_of(&b.file))
-		.filter(|d| d.load == Load::Ready)
-		.and_then(|d| d.text.clone());
-	match doc {
-		Some(doc) => {
-			handle.with_view(ui, |ui, view| view.goto(ui, &doc.borrow(), line, col));
-		},
-		None => {
-			if let Some(block) = session.pane_mut(id).and_then(Pane::file_mut) {
-				block.goto = Some((line, col));
-			}
-		},
+	if moved {
+		super::code_host::selection_changed(app, id);
 	}
 }

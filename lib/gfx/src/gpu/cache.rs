@@ -2,7 +2,8 @@
 //!
 //! That is FXC's bytecode on Direct3D 11, the driver's pipeline cache on
 //! Vulkan, its linked programs on OpenGL and a binary archive of the
-//! compiled pipelines on Metal. Each takes long enough to build that every
+//! compiled pipelines on Metal, and what naga translated the WGSL to on
+//! the last three. Each takes long enough to build that every
 //! launch paid for it before its first frame.
 //!
 //! An entry is a file named by a hash of everything its content depends on,

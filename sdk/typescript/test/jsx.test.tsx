@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { html, node, Node, plain, span, ui, View, type Renderable } from '../src/index.js';
 import { bar, sparkline } from '../src/plain.js';
+import { ViewError } from '../src/reconcile.js';
 import { Surface } from '../src/surface.js';
 
 /** A node (or span) as JSON without ids. */
@@ -401,6 +402,72 @@ describe('TSX', () => {
          { id: 'dock', k: 'col', c: [{ id: 'dock.0', k: 'editor', p: { placeholder: 'Ask' } }] },
          undefined,
       ]);
+   });
+
+   test('unchanged roots and children keep their trees across renders', () => {
+      const History = () => (
+         <col>
+            <text>Done</text>
+         </col>
+      );
+      const history = <History key="history" />;
+      const main = <col>{history}</col>;
+      const first = View.from({ main });
+      expect(View.from({ main }).find('main')).toBe(first.find('main'));
+
+      const next = View.from([history, <spinner />]);
+      expect(next.find('main.history')).toBe(first.find('main.history'));
+   });
+
+   test('moving a card rebuilds its slot ids at the new parent', () => {
+      const card = <card key="jobs" head={<text>Jobs</text>} />;
+      const first = View.from([card]);
+      const nested = () => View.from(<col key="other">{card}</col>);
+      const moved = nested().find('main.other.jobs');
+      expect(moved?.props['head']).toBe('main.other.jobs.head');
+      expect(first.find('main.jobs')?.props['head']).toBe('main.jobs.head');
+      expect(nested().find('main.other.jobs')).toBe(moved);
+      expect(() => View.from([card, card])).toThrow(ViewError);
+   });
+
+   test('diff skips unchanged props while a sibling appends text', () => {
+      const reads = { count: 0 };
+      const settled = ui.text('Done');
+      Object.defineProperty(settled.props, 'text', {
+         enumerable: true,
+         get() {
+            reads.count++;
+            return 'Done';
+         },
+      });
+      const frame = (live: string) => View.from([settled, <text key="live">{live}</text>]);
+      const first = frame('a');
+      const next = frame('ab');
+      const before = reads.count;
+      expect(first.ops(next, 's1')).toEqual([['text', 'main.live', 'append', 'b']]);
+      expect(reads.count).toBe(before);
+   });
+
+   test('an array edited after new Node is diffed, alone and inside TSX', () => {
+      const rows = [ui.text({ key: 'a' }, 'A')];
+      const raw = new Node('col', {}, rows);
+      const Rows = () => raw;
+      const parents = [
+         <col key="list">{raw}</col>,
+         <card key="jobs" head={raw} />,
+         <Rows key="keyed" />,
+      ];
+      const views = [raw, ...parents].map(kept => () => View.from([kept]));
+      const before = views.map(render => render());
+      rows.push(ui.text({ key: 'b' }, 'B'));
+      expect(views.map((render, i) => before[i]?.ops(render(), 's1').map(op => op[1]))).toEqual([
+         ['main.0.b'],
+         ['main.list.0.b'],
+         ['main.jobs.head.b'],
+         ['main.keyed.b'],
+      ]);
+      rows.push(ui.text({ key: 'b' }, 'again'));
+      for (const render of views) expect(render).toThrow(ViewError);
    });
 
    test('text kinds refuse node children', () => {

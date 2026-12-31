@@ -47,9 +47,9 @@ pub struct OpsState {
 	/// A remote trash in flight: its host and items (a "no trash" failure
 	/// offers a permanent delete).
 	trashing:          Option<(hosts::HostId, Vec<PathBuf>)>,
-	/// ⌘V waits for the pasteboard: the window's next sync reads it and
-	/// calls [`paste_clipboard`].
-	pub paste_pending: bool,
+	/// Destination held while the window reads the pasteboard for
+	/// [`paste_clipboard`].
+	pub paste_pending: Option<FileRef>,
 }
 
 impl OpsState {
@@ -197,11 +197,23 @@ pub fn undo(app: &mut Tern, redo: bool) {
 	}
 }
 
-/// The selected folder, else the selected file's folder, else the root:
-/// the folder's row (none for the root) and path.
-fn target_dir(app: &Tern) -> Option<(Option<usize>, PathBuf)> {
+/// Auto-reveal or a pending rename may select a row while a menu is open.
+#[derive(Clone, Copy)]
+pub(super) enum Destination {
+	/// The displayed root, regardless of the selection.
+	Root,
+	/// The selected folder or file's parent, falling back to the root.
+	Cursor,
+}
+
+/// The destination folder's row (none for the root) and path.
+fn target_dir(app: &Tern, dest: Destination) -> Option<(Option<usize>, PathBuf)> {
 	let root = app.session.files.root()?;
-	let Some(i) = input::cursor(app) else {
+	let cursor = match dest {
+		Destination::Root => None,
+		Destination::Cursor => input::cursor(app),
+	};
+	let Some(i) = cursor else {
 		return Some((None, root.key.path.clone()));
 	};
 	let (_, path, dir) = super::row_path(app, i)?;
@@ -221,9 +233,9 @@ fn target_dir(app: &Tern) -> Option<(Option<usize>, PathBuf)> {
 
 /// ⌘N / ⇧⌘N: a phantom entry named `untitled` / `untitled folder` in
 /// rename mode where it will sort.
-pub fn new_entry(app: &mut Tern, dir: bool) {
+pub(super) fn new_entry(app: &mut Tern, dir: bool, dest: Destination) {
 	commit_open(app);
-	let Some((folder, parent)) = target_dir(app) else {
+	let Some((folder, parent)) = target_dir(app, dest) else {
 		return;
 	};
 	if let Some(f) = folder {
@@ -767,9 +779,9 @@ fn confirm_delete(app: &mut Tern, host: hosts::HostId, items: Vec<PathBuf>, why:
 			"files_carly.files_ops.delete_what_permanently",
 			what = stencil_i18n::Arg::display(&what)
 		))
-		.dismiss(phone_sheet::Dismiss::Cancel)
-		.at(phone_sheet::Detent::Medium)
-		.class("fb-confirm");
+		.confirm()
+		.class("fb-confirm")
+		.skins(&[super::FILES]);
 		phone_sheet::open(app, spec, move |app: &mut Tern, parts| {
 			let ui = &mut app.ui;
 			let body = if why == Why::NoTrash {
@@ -789,7 +801,7 @@ fn confirm_delete(app: &mut Tern, host: hosts::HostId, items: Vec<PathBuf>, why:
 				}
 			}
 			let group =
-				phone_sheet::group(ui, parts.page, &stencil_i18n::tr!("files_carly.files_ops.delete"));
+				phone_sheet::group(ui, parts.foot, &stencil_i18n::tr!("files_carly.files_ops.delete"));
 			phone_sheet::Row::new(stencil_i18n::tr!(
 				"files_carly.files_ops.delete_what",
 				what = stencil_i18n::Arg::display(&what)
@@ -905,21 +917,29 @@ fn join_paths(paths: &[PathBuf]) -> String {
 }
 
 /// ⌘V: asks for the pasteboard; [`paste_clipboard`] pastes it.
-pub const fn paste(app: &mut Tern) {
-	app.tree.ops.paste_pending = true;
+pub(super) fn paste(app: &mut Tern, dest: Destination) {
+	let Some((_, path)) = target_dir(app, dest) else {
+		return;
+	};
+	if let Some(root) = app.session.files.root() {
+		app.tree.ops.paste_pending = Some(FileRef { host: root.key.host, path });
+	}
 }
 
-/// Pastes into the selected folder (or the selected file's folder).
+/// Pastes into the folder chosen before the clipboard read.
 ///
 /// The tree's cut rows move, its copied rows copy (when the pasteboard still
 /// holds them), else the pasteboard's files (Finder) copy in on a local root.
-pub fn paste_clipboard(app: &mut Tern, data: ClipboardData) {
-	let Some((_, into)) = target_dir(app) else {
+pub fn paste_clipboard(app: &mut Tern, dest: FileRef, data: ClipboardData) {
+	let FileRef { host, path: into } = dest;
+	if app
+		.session
+		.files
+		.root()
+		.is_none_or(|root| root.key.host != host)
+	{
 		return;
-	};
-	let Some(host) = app.session.files.root().map(|r| r.key.host) else {
-		return;
-	};
+	}
 	let ours = |paths: &[PathBuf]| data.files.is_empty() || data.files == paths;
 	if let Some((h, items)) = app.session.files.cut.clone()
 		&& h == host
@@ -1071,7 +1091,7 @@ pub fn insert_paths(app: &mut Tern) {
 /// ⇧⏎: `cd` into the folder (or the file's folder) in the focused terminal
 /// block when it waits at its prompt.
 pub fn cd_here(app: &mut Tern) {
-	let Some((_, dir)) = target_dir(app) else {
+	let Some((_, dir)) = target_dir(app, Destination::Cursor) else {
 		return;
 	};
 	let Some(id) = terminal(app) else {
@@ -1102,7 +1122,7 @@ pub fn cd_here(app: &mut Tern) {
 
 /// ⌘T: a new tab in the folder (or the file's folder).
 pub fn new_tab_here(app: &mut Tern) {
-	let Some((_, dir)) = target_dir(app) else {
+	let Some((_, dir)) = target_dir(app, Destination::Cursor) else {
 		return;
 	};
 	app.session.new_tab_in(dir);
@@ -1111,7 +1131,7 @@ pub fn new_tab_here(app: &mut Tern) {
 
 /// Split here: a shell block beside the focused one in the folder.
 pub fn split_here(app: &mut Tern) {
-	let Some((_, dir)) = target_dir(app) else {
+	let Some((_, dir)) = target_dir(app, Destination::Cursor) else {
 		return;
 	};
 	app.session.split_in(crate::layout::Axis::Row, dir);

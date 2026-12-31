@@ -43,6 +43,7 @@ mod resources;
 mod stopwatch;
 mod stream;
 mod surface;
+mod translation;
 mod upload;
 
 use std::{fmt, ops::Deref};

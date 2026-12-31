@@ -462,7 +462,12 @@ fn composer(cx: &Dock<'_>) -> Node<Msg> {
 				.prop("thresholds", serde_json::json!({"warn": 0.6, "bad": 0.85}))
 				.prop(
 					"title",
-					format!("Context {percent}% used\n{} of {} tokens", compact(used), compact(size)),
+					stencil_i18n::tr!(
+						"view_dock.context_used",
+						percent = percent,
+						used = compact(used),
+						total = compact(size)
+					),
 				),
 		);
 	}
@@ -764,9 +769,16 @@ fn limit_fact(limit: &RateLimit) -> Option<(String, &'static str)> {
 	}
 	let text = match limit.utilization {
 		Some(u) => {
-			format!("{}% of {}", (u * 100.0).round(), named(&stencil_i18n::tr!("view_dock.limit")))
+			stencil_i18n::tr!(
+				"view_dock.limit_percent",
+				percent = (u * 100.0).round(),
+				limit = named(&stencil_i18n::tr!("view_dock.limit"))
+			)
 		},
-		None => format!("Near {}", named(&stencil_i18n::tr!("view_dock.limit"))),
+		None => stencil_i18n::tr!(
+			"view_dock.near_limit",
+			limit = named(&stencil_i18n::tr!("view_dock.limit"))
+		),
 	};
 	Some((text, "warning"))
 }

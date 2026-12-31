@@ -4281,7 +4281,7 @@ impl Paragraph {
 	/// (in spaces a line dropped at its soft wrap, or collapsed ones, even a
 	/// whole span of them) sits after the content before it in source order,
 	/// else at the first line's start; `None` only without stops.
-	fn locate(&self, span: u32, offset: usize) -> Option<(usize, f32)> {
+	pub fn locate(&self, span: u32, offset: usize) -> Option<(usize, f32)> {
 		if self.bidi {
 			return self.locate_bidi(span, offset);
 		}

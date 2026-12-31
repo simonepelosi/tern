@@ -39,6 +39,13 @@ const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum upfront buffer capacity allocated from file metadata (64 MiB).
 const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
 
+/// SQLite's default limit for a virtual table.
+const MAX_COLUMNS: usize = 2000;
+
+/// Maximum cells added for keys a row doesn't have (up to 16 bytes each, so
+/// about 512 MiB).
+const MAX_MISSING_CELLS: usize = 32_000_000;
+
 /// Rows per decoded Arrow chunk (matches [`crate::table::scan`]'s batch size).
 const CHUNK_ROWS: usize = 8192;
 
@@ -495,7 +502,7 @@ fn parse_jsonl(path: &Path, bytes: &[u8]) -> Result<JsonTable, Error> {
 	if rows.is_empty() {
 		return Err(format_err(path, "JSONL", "JSONL file has no rows"));
 	}
-	Ok(build_from_values(path, &rows))
+	build_from_values(path, "JSONL", &rows)
 }
 
 /// Parses a JSON array of objects (`[{...}, ...]`).
@@ -512,12 +519,19 @@ fn parse_json_array(path: &Path, bytes: &[u8]) -> Result<JsonTable, Error> {
 	if !rows.first().is_some_and(Value::is_object) {
 		return Err(format_err(path, "JSON", "JSON array does not contain objects"));
 	}
-	Ok(build_from_values(path, &rows))
+	build_from_values(path, "JSON", &rows)
 }
 
 /// Infers union schema in first-seen key order and builds a chunked
 /// [`JsonTable`].
-fn build_from_values(path: &Path, rows: &[Value]) -> JsonTable {
+fn build_from_values(
+	path: &Path,
+	format: &'static str,
+	rows: &[Value],
+) -> Result<JsonTable, Error> {
+	// The input cap already bounds explicit values. Only missing keys
+	// cost extra cells when the table becomes dense.
+	let mut present = 0usize;
 	let mut col_names: Vec<String> = Vec::new();
 	let mut col_index: HashMap<String, usize> = HashMap::default();
 	let mut col_types: Vec<ColType> = Vec::new();
@@ -532,21 +546,27 @@ fn build_from_values(path: &Path, rows: &[Value]) -> JsonTable {
 			col_types[idx] = col_types[idx].merge(kind);
 		} else {
 			let idx = col_names.len();
+			if idx >= MAX_COLUMNS {
+				return Err(format_err(path, format, format!("table exceeds {MAX_COLUMNS} columns")));
+			}
 			col_names.push(key.to_owned());
 			col_index.insert(key.to_owned(), idx);
 			col_types.push(kind);
 		}
+		Ok(())
 	};
 
 	for row in rows {
 		match row {
 			Value::Object(map) => {
+				present += map.len();
 				for (key, val) in map {
-					register(key, val, &mut col_names, &mut col_index, &mut col_types);
+					register(key, val, &mut col_names, &mut col_index, &mut col_types)?;
 				}
 			},
 			other => {
-				register("value", other, &mut col_names, &mut col_index, &mut col_types);
+				present += 1;
+				register("value", other, &mut col_names, &mut col_index, &mut col_types)?;
 			},
 		}
 	}
@@ -560,6 +580,9 @@ fn build_from_values(path: &Path, rows: &[Value]) -> JsonTable {
 
 	let value_col = col_index.get("value").copied();
 	let width = col_names.len();
+	if rows.len().saturating_mul(width) - present > MAX_MISSING_CELLS {
+		return Err(format_err(path, format, "too many missing cells in sparse table"));
+	}
 	let fields: Fields = col_names
 		.iter()
 		.zip(&col_types)
@@ -623,7 +646,7 @@ fn build_from_values(path: &Path, rows: &[Value]) -> JsonTable {
 		.collect();
 
 	tracing::debug!(rows = row_start, columns = width, chunks = chunks.len(), "json table opened");
-	JsonTable { path: path.to_owned(), fields, chunks, columns, stats, sizes }
+	Ok(JsonTable { path: path.to_owned(), fields, chunks, columns, stats, sizes })
 }
 
 /// Fixed HAR 1.2 flattened schema.
@@ -826,6 +849,30 @@ mod tests {
 			.iter()
 			.map(|(n, t)| ((*n).to_owned(), (*t).to_owned()))
 			.collect()
+	}
+
+	#[test]
+	fn sparse_rows_count_toward_the_dense_table_limits() {
+		let path = Path::new("rows");
+		let mut lines = String::new();
+		for i in 0..MAX_COLUMNS {
+			writeln!(lines, r#"{{"k{i}":1}}"#).unwrap();
+		}
+		// Each empty row adds 2000 missing cells, not just one.
+		lines.push_str(&"{}\n".repeat(MAX_MISSING_CELLS / MAX_COLUMNS));
+		assert!(matches!(
+			parse_jsonl(path, lines.as_bytes()),
+			Err(Error::Format { format: "JSONL", .. })
+		));
+		let mut object = serde_json::Map::new();
+		for i in 0..MAX_COLUMNS {
+			object.insert(i.to_string(), Value::Null);
+		}
+		let json = serde_json::to_vec(&[&object]).unwrap();
+		assert_eq!(parse_json_array(path, &json).unwrap().fields.len(), MAX_COLUMNS);
+		object.insert("extra".into(), Value::Null);
+		let json = serde_json::to_vec(&[object]).unwrap();
+		assert!(matches!(parse_json_array(path, &json), Err(Error::Format { format: "JSON", .. })));
 	}
 
 	#[test]

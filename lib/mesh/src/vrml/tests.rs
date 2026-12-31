@@ -398,6 +398,49 @@ fn extrusion_of_a_square_is_a_box() {
 }
 
 #[test]
+fn out_of_range_extrusion_coordinates_skip_only_the_invalid_shape() {
+	assert!(matches!(
+		parse_any(
+			Format::Vrml,
+			b"#VRML V2.0 utf8\nShape { geometry Extrusion { spine [1e39 0 0, 0 0 0] } }",
+			Input::Complete,
+			&Files::default(),
+		),
+		Err(Error::Empty)
+	));
+
+	for field in [
+		"spine [0 0 0, 0 -1e39 0, 0 2 0]",
+		"crossSection [1 1, 1 -1, -1 -1, -1 1e39, 1 1]",
+		"spine [0 0 0, 0 1e20 0]",
+		"spine [-1e19 0 0, 1e19 0 0]",
+		"spine [0 0 0, -1e19 0 0, 1e19 0 0]",
+		"crossSection [-1e19 0, 1e19 0, 0 1, -1e19 0]",
+	] {
+		let mesh = wrl(&format!(
+			"Shape {{ geometry Extrusion {{ {field} }} }}
+			 Shape {{ geometry Extrusion {{ spine [0 0 0, 0 2 0] }} }}"
+		));
+		assert_eq!(
+			(mesh.stats.skipped, mesh.stats.faces, mesh.stats.triangles),
+			(1, 6, 12),
+			"{field}"
+		);
+		assert_bounds(&mesh, Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0), 1e-6);
+	}
+}
+
+#[test]
+fn coincident_spine_points_can_sweep_a_flat_ring() {
+	let mesh = wrl(
+		"Shape { geometry Extrusion { spine [1 2 3, 1 2 3] scale [1 1, 2 2]
+		 beginCap FALSE endCap FALSE } }",
+	);
+	assert_eq!((mesh.stats.skipped, mesh.stats.faces, mesh.stats.triangles), (0, 4, 8));
+	assert_bounds(&mesh, Vec3::new(-1.0, 2.0, 1.0), Vec3::new(3.0, 2.0, 5.0), 1e-6);
+}
+
+#[test]
 fn elevation_grid() {
 	let mesh = wrl(
 		"Shape { geometry ElevationGrid { xDimension 3 zDimension 2 xSpacing 2 zSpacing 1 height [0 \

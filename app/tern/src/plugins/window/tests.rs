@@ -1281,6 +1281,71 @@ fn idle_layout_events(action: &str, timer: bool) -> Vec<String> {
 }
 
 #[test]
+fn listing_panes_does_not_stall_remote_prompt_updates() {
+	use std::time::Duration;
+
+	use bytes::Bytes;
+	use stencil_term::{Config, Inbox, Screen, Terminal};
+	use stencil_thread::Wake;
+
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		tern.command({id = "inspect", title = "Inspect", run = function(cx)
+			at_prompt = cx.session:panes()[1].at_prompt
+		end})
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+
+	let (sent, received) = flume::bounded(1);
+	let inbox = Inbox::with_on_consumed(move |bytes, _| {
+		if bytes != 0 {
+			let _ = sent.try_send(bytes);
+		}
+	});
+	let screen = Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+	let mut term = Terminal::remote(screen, crate::session::tests::Played, &inbox);
+	term.parse_in_background(Wake::Noop);
+	let id = app.session.focus_id().unwrap();
+	app.session.pane_mut(id).unwrap().term = Some(term);
+
+	let inspect = |app: &mut Tern| {
+		assert!(run_action(app, "plugin.probe.inspect"));
+		app.plugins.registry.plugins[0]
+			.vm
+			.lua()
+			.globals()
+			.get::<bool>("at_prompt")
+			.unwrap()
+	};
+	assert!(!inspect(&mut app));
+	for (output, ready) in [
+		(&b"$ "[..], true),
+		(&b"\r"[..], false),
+		(&b"\x1b[3G"[..], true),
+		(&b"\x1b[?25l"[..], false),
+		(&b"\x1b[?25h"[..], true),
+		(&b"\x1b[2;5H"[..], false),
+		(&b"\x1b_tsp;o;{\"id\":\"app\",\"mode\":\"screen\"}\x1b\\"[..], true),
+		(&b"\x1b_tsp;x;{\"id\":\"app\"}\x1b\\"[..], false),
+	] {
+		// Don't release screens between queries: a plugin listing panes must
+		// leave the parser free to consume and publish the very next update.
+		inbox.push_output(Bytes::from_static(output), 1);
+		assert_eq!(
+			received.recv_timeout(Duration::from_secs(2)),
+			Ok(1),
+			"listing panes prevented the remote parser from consuming output",
+		);
+		assert_eq!(inspect(&mut app), ready, "after {output:?}");
+	}
+}
+
+#[test]
 fn a_timer_focusing_another_pane_wakes_its_listener() {
 	assert_eq!(idle_layout_events("cx.layout:focus(b)", true), ["B"]);
 }

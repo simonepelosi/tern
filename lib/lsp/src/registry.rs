@@ -330,6 +330,14 @@ pub(crate) fn server_group(
 	Some((name, find_workspace_root(file, markers)))
 }
 
+/// Only a failed search by name can benefit from a later login PATH.
+#[cfg(native)]
+#[derive(Debug)]
+pub(crate) enum ResolveError {
+	PathMiss(String),
+	Other(String),
+}
+
 /// Chooses the first installed candidate on the host, then one Zed downloaded
 /// for itself into `zed` ([`zed_languages`]). A configured command is
 /// authoritative; a typo must not silently launch another server. Never
@@ -341,17 +349,23 @@ pub(crate) fn resolve_server(
 	config: &LspConfig,
 	path: &std::ffi::OsStr,
 	zed: &[PathBuf],
-) -> Result<ResolvedServer, String> {
+) -> Result<ResolvedServer, ResolveError> {
+	let invalid_path = |err| ResolveError::Other(format!("Invalid host PATH: {err}"));
 	let path = std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute()))
-		.map_err(|err| format!("Invalid host PATH: {err}"))?;
+		.map_err(invalid_path)?;
 	let locate = |program: &str| {
-		if (program.contains('/') || (cfg!(windows) && program.contains('\\')))
-			&& !Path::new(program).is_absolute()
-		{
-			return Err(format!("Use an absolute host path for `{program}`."));
+		let explicit = program.contains('/') || (cfg!(windows) && program.contains('\\'));
+		if explicit && !Path::new(program).is_absolute() {
+			return Err(ResolveError::Other(format!("Use an absolute host path for `{program}`.")));
 		}
-		stencil_os::path::which(program, &path, None)
-			.ok_or_else(|| format!("Executable `{program}` not found on the host."))
+		stencil_os::path::which(program, &path, None).ok_or_else(|| {
+			let cause = format!("Executable `{program}` not found on the host.");
+			if explicit {
+				ResolveError::Other(cause)
+			} else {
+				ResolveError::PathMiss(cause)
+			}
+		})
 	};
 	let ov = config.servers.get(lang);
 	if let Some(program) = command(ov) {
@@ -396,7 +410,7 @@ pub(crate) fn resolve_server(
 					.filter(|dir| dir.is_absolute())
 					.chain([dir]),
 			)
-			.map_err(|err| format!("Invalid host PATH: {err}"))?,
+			.map_err(invalid_path)?,
 			None => path,
 		};
 		return Ok(ResolvedServer {
@@ -414,10 +428,10 @@ pub(crate) fn resolve_server(
 		});
 	}
 	let programs: Vec<_> = specs().map(|s| s.binary).collect();
-	Err(format!(
+	Err(ResolveError::PathMiss(format!(
 		"No language server on the host PATH. Install {} or configure an absolute command.",
 		programs.join(" or ")
-	))
+	)))
 }
 
 /// The folders where Zed stores downloaded language servers (`languages/` and
@@ -665,7 +679,7 @@ mod tests {
 		);
 
 		let missing = resolve_server("typst", &pkg, &cfg, "".as_ref(), &[]).unwrap_err();
-		assert!(missing.contains("tinymist"), "unexpected error: {missing}");
+		assert!(matches!(missing, ResolveError::PathMiss(msg) if msg.contains("tinymist")));
 
 		let exe = std::env::current_exe().unwrap();
 		let mut custom = cfg.clone();

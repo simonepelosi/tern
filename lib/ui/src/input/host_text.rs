@@ -92,8 +92,11 @@ impl FieldLine {
 /// selection, then the input's text and keys replace it as a text field's
 /// would, and the next report shows the result (predicted, while a program
 /// that owns the text has yet to echo it).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HostText {
+	/// The element drawing the text: touches inside `frame` are the text's
+	/// only where they land on it, not on what lies over it (a menu).
+	pub element:   NodeId,
 	/// The text.
 	pub text:      String,
 	/// Publish composing revisions as edits for the current completion token.
@@ -170,6 +173,15 @@ impl Document {
 		self.host.caps.text_interaction
 			&& self.input.focused == Some(node)
 			&& (self.host_text(node).is_some() || self.takes_handwriting(node))
+	}
+
+	/// Whether a touch at viewport point `pos` is the host's text
+	/// interaction's to take ([`crate::HostCaps::text_interaction`]): it lands
+	/// on the focused input that edits, or in its host text, with nothing (a
+	/// menu open over it) on top. Elsewhere the touch is the document's.
+	pub fn host_takes_touch(&mut self, pos: gfx::Vec2) -> bool {
+		self.flush();
+		super::touch::host_takes(self, pos)
 	}
 
 	/// The text the app keeps for input `node` ([`Document::set_host_text`]).
@@ -315,7 +327,11 @@ pub(super) fn select(doc: &mut Document, anchor: usize, focus_at: usize) -> bool
 	let value = doc.node(node).input.field().value.as_str();
 	let floor = |at: usize| segment::floor_char(value, at.min(value.len()));
 	let (anchor, caret) = (floor(anchor), floor(focus_at));
+	let before = doc.node(node).input.field().selection_generation;
 	field::select(doc, node, caret, anchor);
+	if doc.node(node).input.field().selection_generation != before {
+		super::handles::arm_field(doc, node);
+	}
 	true
 }
 

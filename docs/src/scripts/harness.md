@@ -310,6 +310,7 @@ App effects appear in the appropriate fields, such as `file_blocks` and
 | `webview <selector> failed <message>` | Reports a loading failure. |
 | `webview <selector> history <true\|false> <true\|false>` | Reports whether back and forward history exist. |
 | `webview <selector> focus on\|off` | Reports page keyboard focus. |
+| `webview <selector> pointer-focus` | Reports a press that gave the page keyboard focus. |
 | `webview <selector> new-window <URL>` | Reports a page's request for a new window. |
 | `webview <selector> inspector-page <URL>` | Reports a page's Web Inspector served as a page at this address. |
 | `webview <selector> inspector-unavailable <message>` | Reports where a page's Web Inspector is instead of opening, for the user. |

@@ -31,7 +31,7 @@ use std::{
 	process::{Child, Command, Stdio},
 	sync::{
 		Arc, LazyLock,
-		atomic::{AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 	thread,
 	time::{Duration, Instant},
@@ -48,7 +48,7 @@ use tern::{
 		client::{Client, LinkState, Update},
 		identity::Method,
 		remote::{Auth, ConnectError, HostSpec, Options, Unreachable, Way, connect_with, use_relay},
-		wire::Spawn,
+		wire::{PluginLaunch, Spawn},
 	},
 	layout::Axis,
 	profile,
@@ -1711,6 +1711,442 @@ fn the_devices_own_key_logs_in_without_an_agent_or_key_files() {
 	client.detach();
 }
 
+/// A UDP path to a service that can lose every packet, either way.
+struct Outage {
+	/// Where clients dial it.
+	port: u16,
+	/// What it drops.
+	gate: Arc<Gate>,
+}
+
+/// What an [`Outage`] drops.
+#[derive(Default)]
+struct Gate {
+	/// Packets to the service.
+	up:   AtomicBool,
+	/// Packets to the client.
+	down: AtomicBool,
+	/// The path is gone: its threads end.
+	gone: AtomicBool,
+}
+
+impl Outage {
+	/// A working path to the service on localhost's `port`.
+	fn to(port: u16) -> Self {
+		let front = Arc::new(Self::socket());
+		let gate = Arc::new(Gate::default());
+		let path =
+			Self { port: front.local_addr().expect("address").port(), gate: Arc::clone(&gate) };
+		stencil_thread::Builder::new("outage-up", stencil_thread::Qos::User)
+			.spawn(move || {
+				// A client that moves to a fresh socket reaches the service
+				// from another address too.
+				let mut backs: Vec<(std::net::SocketAddr, Arc<std::net::UdpSocket>)> = Vec::new();
+				let mut packet = [0; 1 << 16];
+				while !gate.gone.load(Ordering::SeqCst) {
+					let Ok((len, client)) = front.recv_from(&mut packet) else {
+						continue;
+					};
+					if gate.up.load(Ordering::SeqCst) {
+						continue;
+					}
+					let known = backs.iter().position(|(from, _)| *from == client);
+					let at = known.unwrap_or_else(|| {
+						let back = Arc::new(Self::socket());
+						back.connect(("127.0.0.1", port)).expect("connect");
+						Self::answer(client, Arc::clone(&back), Arc::clone(&front), Arc::clone(&gate));
+						backs.push((client, back));
+						backs.len() - 1
+					});
+					let _ = backs[at].1.send(&packet[..len]);
+				}
+			})
+			.expect("spawn");
+		path
+	}
+
+	/// Carries what the service answers on `back` to `client`.
+	fn answer(
+		client: std::net::SocketAddr,
+		back: Arc<std::net::UdpSocket>,
+		front: Arc<std::net::UdpSocket>,
+		gate: Arc<Gate>,
+	) {
+		stencil_thread::Builder::new("outage-down", stencil_thread::Qos::User)
+			.spawn(move || {
+				let mut packet = [0; 1 << 16];
+				while !gate.gone.load(Ordering::SeqCst) {
+					if let Ok(len) = back.recv(&mut packet)
+						&& !gate.down.load(Ordering::SeqCst)
+					{
+						let _ = front.send_to(&packet[..len], client);
+					}
+				}
+			})
+			.expect("spawn");
+	}
+
+	/// A loopback socket whose reads give up often enough to notice the
+	/// path is gone.
+	fn socket() -> std::net::UdpSocket {
+		let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+		socket
+			.set_read_timeout(Some(Duration::from_millis(50)))
+			.expect("a timeout");
+		socket
+	}
+
+	/// Drops every packet to the service (`up`) and to the client (`down`)
+	/// from now on.
+	fn lose(&self, up: bool, down: bool) {
+		self.gate.up.store(up, Ordering::SeqCst);
+		self.gate.down.store(down, Ordering::SeqCst);
+	}
+}
+
+impl Drop for Outage {
+	fn drop(&mut self) {
+		self.gate.gone.store(true, Ordering::SeqCst);
+	}
+}
+
+/// Types `a` into a plugin's block on a host, `b` as an outage begins (one
+/// that spares the packets to the host when `heard`), `c` once the link
+/// stalled, `d` while it reconnects and `e` once it is back; returns all
+/// the plugin's service heard.
+fn typed_through_an_outage(heard: bool) -> String {
+	use tern_plugins::replica::{Frame, UiEvent, UiInput};
+
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let plugin = dir.join("server/plugins/field");
+	std::fs::create_dir_all(&plugin).expect("the plugin's directory");
+	for (file, text) in [
+		(
+			"plugin.toml",
+			"schema = 1\nid = 'field'\nname = 'Field'\nversion = '1'\nservice = \
+			 'host.luau'\n[ui.main]\nentry = 'ui.luau'\n[[blocks]]\nid = 'field'\ntitle = 'Field'\n",
+		),
+		(
+			"host.luau",
+			"tern.block.define('field', { init = function() return { log = '' } end, model = \
+			 function(s) return s.log end, event = function(s, ev) s.log ..= ev.value end })",
+		),
+		("ui.luau", "return { mount = function(ui) ui.el('field', '', 'textarea') end }"),
+	] {
+		std::fs::write(plugin.join(file), text).expect("a plugin file");
+	}
+	let server = serve(&dir, 0);
+	let path = Outage::to(server.port);
+	let spec = HostSpec { host: String::from("127.0.0.1"), port: path.port, user: None };
+	KnownHosts::at(dir.join("known_hosts"))
+		.trust(&spec.authority(), &server.fingerprint)
+		.expect("pin");
+	let (client, welcome) =
+		connect_with(&spec, &options(&dir, &dir.join("id_me"))).expect("logs in");
+	let pane = welcome.ids + 1;
+	let launch = PluginLaunch { kind: String::from("field.field"), args: Vec::new(), state: None };
+	let _term =
+		client.spawn(Spawn { plugin: Some(launch), ..spawn(pane, &dir, "", &[]) }, Config::default());
+
+	// The block's first frame whose text ends in `last`, and that text.
+	let shown = |last: &str| {
+		let deadline = Instant::now() + WAIT;
+		loop {
+			let frame = client.updates().into_iter().find_map(|update| {
+				let Update::UiFrame { packet, .. } = update else {
+					return None;
+				};
+				let frame = Frame::decode(&packet).expect("a frame");
+				let text = frame.data.as_str()?.to_owned();
+				text.ends_with(last).then_some((frame.epoch, text))
+			});
+			if let Some(frame) = frame {
+				return frame;
+			}
+			assert!(Instant::now() < deadline, "the block never showed {last:?}");
+			thread::sleep(Duration::from_millis(20));
+		}
+	};
+	let (epoch, _) = shown("");
+	let type_in = |text: &str| {
+		client
+			.plugin_ui_input(pane, UiInput::new(epoch, false, UiEvent::named("field", "input", text)));
+	};
+	type_in("a");
+	shown("a");
+	path.lose(!heard, true);
+	type_in("b");
+	wait_update(&client, "the link stalling", |u| *u == Update::Link(LinkState::Stalled));
+	type_in("c");
+	wait_update(&client, "the link reconnecting", |u| {
+		matches!(u, Update::Link(LinkState::Reconnecting { .. }))
+	});
+	type_in("d");
+	path.lose(false, false);
+	wait_update(&client, "the link coming back", |u| *u == Update::Link(LinkState::Connected));
+	type_in("e");
+	let (_, text) = shown("e");
+	client.detach();
+	text
+}
+
+#[test]
+fn what_is_typed_into_a_plugin_block_during_an_outage_reaches_the_host_after_the_reconnect() {
+	assert_eq!(typed_through_an_outage(false), "abcde");
+}
+
+#[test]
+fn what_the_host_heard_of_a_plugin_block_before_an_outage_is_not_heard_twice() {
+	assert_eq!(typed_through_an_outage(true), "abcde");
+}
+
+/// Setup saves a machine under the spec it found, often not the one typed:
+/// once that connects, the saved host that failed is not a second entry for
+/// the machine, whether the dialog still shows or Esc closed it.
+#[test]
+fn a_host_set_up_over_ssh_replaces_the_saved_one_that_failed_once_it_connects() {
+	use tern::{
+		daemon::remote::{SetupDone, SetupEvent},
+		session::hosts::HostState,
+		view::hosts as dialog,
+	};
+
+	use crate::cancel_add_host::{fail_and_set_up, press_escape, saved};
+
+	let Some(config) = crate::cancel_add_host::profile(true) else {
+		return;
+	};
+	let (_tmp, dir) = scratch();
+	let device = key(&dir.join("id_device"));
+	tern::device::import(&stencil_secrets::secrets(), &dir.join("id_device"))
+		.expect("the device key");
+	authorize(&dir, &[&device]);
+	let server = serve(&dir, 0);
+	let spec = pinned(&config, &server, None);
+	// The setup the button starts gets nowhere: the test plays its news.
+	let ssh = config.join("ssh");
+	std::fs::write(&ssh, "#!/bin/sh\nexit 255\n").expect("an ssh");
+	std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+	for escape in [false, true] {
+		std::fs::write(config.join("hosts"), "devbox\n").expect("a hosts file");
+		let mut app = Tern::new(Session::new(Settings::default(), dir.clone(), false));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		fail_and_set_up(&mut app, "devbox");
+		let done = SetupDone { spec: spec.clone(), name: String::from("devbox") };
+		dialog::setup_events(&mut app, vec![SetupEvent::Done(done)]);
+		assert_eq!(saved(), [String::from("devbox"), spec.to_string()], "not connected yet");
+		if escape {
+			press_escape(&mut app);
+			assert!(!dialog::dialog_open(&app), "Esc closed the dialog");
+		}
+		view_until(&mut app, "the host set up to connect", |app| {
+			app.session
+				.hosts()
+				.iter()
+				.any(|h| h.address() == spec.to_string() && h.link.state == HostState::Connected)
+				.then_some(())
+		});
+		assert_eq!(saved(), [spec.to_string()], "one entry for the machine (Esc: {escape})");
+	}
+}
+
+/// The threads connecting to a host right now. One ends after it left its
+/// result for the window.
+#[cfg(target_os = "linux")]
+fn attempts() -> Vec<std::ffi::OsString> {
+	std::fs::read_dir("/proc/self/task")
+		.expect("the threads")
+		.flatten()
+		.filter(|task| {
+			std::fs::read_to_string(task.path().join("comm")).is_ok_and(|n| n.trim() == "tern-connect")
+		})
+		.map(|task| task.file_name())
+		.collect()
+}
+
+/// Asks `probe` until it finds something.
+#[cfg(target_os = "linux")]
+fn until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+	let deadline = Instant::now() + WAIT;
+	loop {
+		if let Some(found) = probe() {
+			return found;
+		}
+		assert!(Instant::now() < deadline, "waited for {what}");
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
+/// Holds back what a client sends `server` until released, so that a
+/// connection attempt ends when the test wants it to.
+#[cfg(target_os = "linux")]
+struct Holdback {
+	/// Where the client connects to.
+	port:      u16,
+	/// Lets everything through from now on.
+	release:   flume::Sender<()>,
+	/// The server's first reply reached the client's socket.
+	forwarded: flume::Receiver<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl Holdback {
+	fn before(server: &Server) -> Self {
+		let front = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").expect("a port"));
+		let back = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").expect("a port"));
+		back
+			.connect(("127.0.0.1", server.port))
+			.expect("the server");
+		let port = front.local_addr().expect("its address").port();
+		let (release, released) = flume::bounded(1);
+		let (reply, forwarded) = flume::bounded(1);
+		stencil_thread::Builder::new("gate", stencil_thread::Qos::User)
+			.spawn(move || {
+				// The system keeps what arrives meanwhile.
+				if released.recv().is_err() {
+					return;
+				}
+				let mut packet = vec![0; 65536];
+				let (len, client) = front.recv_from(&mut packet).expect("a packet");
+				let _ = back.send(&packet[..len]);
+				let (answers, to) = (Arc::clone(&back), Arc::clone(&front));
+				stencil_thread::Builder::new("gate-back", stencil_thread::Qos::User)
+					.spawn(move || {
+						let mut packet = vec![0; 65536];
+						let mut first = Some(reply);
+						while let Ok(len) = answers.recv(&mut packet) {
+							if to.send_to(&packet[..len], client).is_ok()
+								&& let Some(reply) = first.take()
+							{
+								let _ = reply.send(());
+							}
+						}
+					})
+					.expect("spawn");
+				while let Ok((len, _)) = front.recv_from(&mut packet) {
+					let _ = back.send(&packet[..len]);
+				}
+			})
+			.expect("spawn");
+		Self { port, release, forwarded }
+	}
+}
+
+/// Gives up on a first address, by Cancel or (`replace`) by connecting to
+/// others in the same dialog, and connects to one that never answers, which
+/// takes the first one's place in the window. Only then does the first
+/// machine answer: its key is not known yet, or (`pinned`) it logs in.
+/// Nothing of that may show at the address connected to now.
+#[cfg(target_os = "linux")]
+fn answer_after_giving_up(replace: bool, pinned: bool) {
+	use stencil_ui::Key;
+	use tern::{session::hosts::HostState, view::hosts as dialog};
+
+	use crate::cancel_add_host::{press, press_escape, saved};
+
+	let Some(config) = crate::cancel_add_host::profile(true) else {
+		return;
+	};
+	if !pinned {
+		stencil_trace::init(stencil_trace::Config::new("tern", "test").without_file());
+	}
+	let (_tmp, dir) = scratch();
+	let device = key(&dir.join("id_device"));
+	tern::device::import(&stencil_secrets::secrets(), &dir.join("id_device"))
+		.expect("the device key");
+	authorize(&dir, &[&device]);
+	let server = serve(&dir, 0);
+	let gate = Holdback::before(&server);
+	if pinned {
+		KnownHosts::at(config.join("known_hosts"))
+			.trust(&format!("127.0.0.1:{}", gate.port), &server.fingerprint)
+			.expect("pin");
+	}
+	let mut app = Tern::new(Session::new(Settings::default(), dir, false));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let silent: Vec<_> = (0..2)
+		.map(|_| std::net::UdpSocket::bind("127.0.0.1:0").expect("a port"))
+		.collect();
+	let quiet = |i: usize| silent[i].local_addr().expect("its address").to_string();
+	let connect = |app: &mut Tern, address: &str| {
+		if dialog::dialog_open(app) {
+			let field = app.ui.query_all(".tn-hd input").expect("a selector")[0];
+			app.ui.set_input_value(field, address);
+		} else {
+			dialog::open_dialog(app, address);
+		}
+		press(app, Key::Enter);
+		app.session
+			.hosts()
+			.iter()
+			.find(|h| h.address() == address)
+			.expect("the address is being connected to")
+			.id
+	};
+	let first = connect(&mut app, &format!("127.0.0.1:{}", gate.port));
+	let attempt = until("the first attempt to start", || attempts().pop());
+	if replace {
+		connect(&mut app, &quiet(1));
+	} else {
+		press_escape(&mut app);
+	}
+	assert!(app.session.host(first).is_none(), "the first address is given up");
+	let now = connect(&mut app, &quiet(0));
+	assert_eq!(now, first, "the last address takes the first one's place");
+
+	gate.release.send(()).expect("the gate");
+	gate
+		.forwarded
+		.recv_timeout(WAIT)
+		.expect("a reply went through the gate");
+	until("the first attempt to end", || (!attempts().contains(&attempt)).then_some(()));
+	app.poll();
+	app.render();
+	if pinned {
+		assert_eq!(server.logged_in(1), 1, "the late attempt logged in");
+	} else {
+		assert!(
+			stencil_trace::ring::recent(0).iter().any(|event| {
+				event
+					.fields
+					.iter()
+					.any(|(key, value)| *key == "fingerprint" && value == &server.fingerprint)
+			}),
+			"the late attempt returned the server's untrusted key"
+		);
+	}
+	assert_eq!(
+		app.session.host(now).expect("the host").link.state,
+		HostState::Connecting,
+		"only {} may answer for itself",
+		quiet(0)
+	);
+	assert!(dialog::dialog_open(&app), "the dialog still waits");
+	assert!(saved().is_empty(), "nothing connected, so nothing is saved");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_canceled_host_that_logs_in_late_is_not_taken_for_the_next_address() {
+	answer_after_giving_up(false, true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_canceled_hosts_key_is_not_asked_about_for_the_next_address() {
+	answer_after_giving_up(false, false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_replaced_address_that_logs_in_late_is_not_taken_for_a_later_one() {
+	answer_after_giving_up(true, true);
+}
+
 /// The system service as root, for real (ignored by default: it needs
 /// root), where Tern keeps `utmpx` records.
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -2120,7 +2556,7 @@ fn switch_host_uses_the_keyboard_for_saved_and_attached_hosts() {
 
 #[test]
 fn phone_renames_connected_and_saved_hosts_sharing_an_ip_without_reconnecting() {
-	use stencil_ui::{InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton};
+	use stencil_ui::{InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton, PointerType};
 	use stencil_window::App as _;
 	use tern::{daemon::remote, session::hosts::HostState, settings};
 
@@ -2216,27 +2652,32 @@ fn phone_renames_connected_and_saved_hosts_sharing_an_ip_without_reconnecting() 
 	let click = |app: &mut Tern, node: NodeId, button: PointerButton, now: &mut f64| {
 		let at = app.ui.rect(node).raw().center();
 		let mods = Modifiers::default();
+		let pointer = if button == PointerButton::Primary {
+			Pointer { kind: PointerType::Touch, id: 1, pressure: 0.5, primary: true, ..Pointer::MOUSE }
+		} else {
+			Pointer::MOUSE
+		};
 		app.ui.handle_input(InputEvent::PointerDown {
 			x: at.x,
 			y: at.y,
 			button,
 			clicks: 1,
-			pointer: Pointer::MOUSE,
+			pointer,
 			mods,
 		});
 		if button == PointerButton::Primary {
-			app.ui.handle_input(InputEvent::PointerUp {
-				x: at.x,
-				y: at.y,
-				button,
-				pointer: Pointer::MOUSE,
-				mods,
-			});
+			app.ui
+				.handle_input(InputEvent::PointerUp { x: at.x, y: at.y, button, pointer, mods });
 		}
 		pump(app, now);
 	};
 	let commit_rename = |app: &mut Tern, expected_current: &str, next_name: &str, now: &mut f64| {
 		assert!(view::menus::editing(app), "rename popover opened");
+		// Start and settle the phSheetUp entrance (500ms) so rect_now reflects
+		// the resting box even when opened directly (without a preceding click).
+		pump(app, now);
+		*now += 600.0;
+		pump(app, now);
 		let pops = app.ui.query_all(".pop.tn-rename").expect("selector");
 		assert_eq!(pops.len(), 1, "one rename popover");
 		let pop = pops[0];
@@ -2247,10 +2688,12 @@ fn phone_renames_connected_and_saved_hosts_sharing_an_ip_without_reconnecting() 
 				r.w > 0.0
 					&& r.h > 0.0
 					&& r.x >= 0.0
-					&& r.y >= 0.0
+					&& r.y >= 62.0
 					&& r.x + r.w <= vp.w + 0.5
-					&& r.y + r.h <= vp.h + 0.5,
-				"{label}: rename popover {r:?} out of viewport {vp:?}"
+					&& r.y + r.h <= vp.h + 0.5
+					&& (vp.h - (r.y + r.h)) <= 46.0
+					&& (r.w - (vp.w - 16.0)).abs() <= 1.0,
+				"{label}: rename popover {r:?} not docked at bottom of viewport {vp:?}"
 			);
 		};
 		check_in_bounds(app, "full phone viewport");
@@ -2508,6 +2951,25 @@ fn phone_renames_connected_and_saved_hosts_sharing_an_ip_without_reconnecting() 
 		app_row_name(&reloaded, reloaded_saved).contains("Production"),
 		"reloaded Production name persisted"
 	);
+
+	// 5. Tab rename on phone with hidden desktop tabbar and 62pt Dynamic Island
+	//    status-bar inset (#656) docks at the bottom, never at y=56.
+	view::phone_hosts::close(&mut reloaded);
+	view::window::set_status_bar(&mut reloaded, 62.0);
+	pump(&mut reloaded, &mut now);
+	let initial_tab = reloaded
+		.session
+		.tab()
+		.map(|t| reloaded.session.tab_title(t))
+		.expect("phone window has an active tab");
+	view::menus::rename(&mut reloaded);
+	commit_rename(&mut reloaded, &initial_tab, "Ops", &mut now);
+	let renamed_tab = reloaded
+		.session
+		.tab()
+		.map(|t| reloaded.session.tab_title(t))
+		.expect("active tab");
+	assert_eq!(renamed_tab, "Ops");
 }
 
 fn app_row_name(app: &Tern, node: stencil_ui::NodeId) -> String {

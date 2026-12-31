@@ -347,7 +347,107 @@ fn selected_cold<'a>(ui: &stencil_ui::Document, main: NodeId, cold: &'a [Cold]) 
 	&cold[first..end]
 }
 
+impl Reading {
+	fn neighbors(doc: &Document, ids: &[Arc<str>], index: usize) -> [Option<u64>; 2] {
+		[index.wrapping_sub(1), index + 1].map(|i| {
+			let node = doc.get(ids.get(i)?)?;
+			Some(stencil_hash::hash((node.kind(), copy_text(doc, node))))
+		})
+	}
+
+	/// Markdown estimates offscreen paragraphs. Their heights need not
+	/// agree across mounts, even at the same width. Remember the paragraph
+	/// and line inside it just before the old view goes.
+	pub fn paragraph(&self, ui: &stencil_ui::Document) -> Option<stencil_termview::ItemAnchor> {
+		const SELECTOR: &str = ".sf-md > .md";
+		if !ui.contains(self.element) {
+			return None;
+		}
+		let chunks = ui.query_all_in(self.element, SELECTOR).ok()?;
+		let at = chunks.partition_point(|&el| ui.offset_in(el, self.element)[1] <= self.offset);
+		let i = at.checked_sub(1)?;
+		let offset = self.offset - ui.offset_in(chunks[i], self.element)[1];
+		(offset < ui.box_size(chunks[i]).h).then_some(stencil_termview::ItemAnchor {
+			selector: SELECTOR,
+			index: i,
+			offset,
+		})
+	}
+}
+
 impl View {
+	/// Remember the mounted item at the viewport's top before the document
+	/// goes away. Read its text only on a change of item or content.
+	pub fn reading_at(
+		&self,
+		ui: &stencil_ui::Document,
+		surface: &Surface,
+		top: f32,
+		previous: Option<Box<Reading>>,
+	) -> Option<Box<Reading>> {
+		let main = self.main_region();
+		let origin = ui.offset_in(main, ui.parent(main)?)[1] + ui.node(main).layout().border.top;
+		let item = ui.item_at(main, top - origin)?;
+		let element = ui.item_element(main, item)?;
+		let id = ui.attr(element, "data-id")?.text()?;
+		let offset = top - origin - ui.item_top(main, item);
+		let doc = surface.doc();
+		let node = doc.get(&id)?;
+		let epoch = doc.subtree_epoch(node);
+		if let Some(mut reading) = previous.filter(|r| r.id == id && r.epoch == epoch) {
+			reading.offset = offset;
+			reading.element = element;
+			return Some(reading);
+		}
+		let index = self.st.borrow().transcript.blocks.sigs.get(id.as_ref())?.0;
+		Some(Box::new(Reading {
+			id: id.into_owned(),
+			epoch,
+			element,
+			index,
+			kind: node.kind(),
+			text: copy_text(doc, node),
+			neighbors: Reading::neighbors(doc, doc.get("main")?.children(), index),
+			offset,
+		}))
+	}
+
+	/// An id can be a position. Of nearby matches, take only the one its
+	/// neighbors identify most clearly. An unresolved tie falls back to
+	/// the distance from the end.
+	pub fn block_item(&self, surface: &Surface, reading: &Reading) -> Option<(usize, f32)> {
+		let st = self.st.borrow();
+		let blocks = &st.transcript.blocks;
+		let doc = surface.doc();
+		let ids = doc.get("main")?.children();
+		let at = blocks
+			.sigs
+			.get(reading.id.as_str())
+			.map_or(reading.index, |&(i, _)| i);
+		let mut best = None;
+		let mut score = None;
+		for i in at.saturating_sub(32)..ids.len().min(at + 33) {
+			let Some(node) = doc.get(&ids[i]) else {
+				continue;
+			};
+			if node.kind() != reading.kind || copy_text(doc, node) != reading.text {
+				continue;
+			}
+			let matches = Reading::neighbors(doc, ids, i)
+				.into_iter()
+				.zip(reading.neighbors)
+				.filter(|(a, b)| a == b)
+				.count();
+			if Some(matches) > score {
+				score = Some(matches);
+				best = Some(i);
+			} else if Some(matches) == score {
+				best = None;
+			}
+		}
+		Some((blocks.unit(best?)?, reading.offset))
+	}
+
 	/// Keeps a navigation target loaded until the host clears it with `None`.
 	pub fn pin_chunk(&mut self, chunk: Option<u32>) {
 		self.st.borrow_mut().transcript.blocks.pin = chunk;
