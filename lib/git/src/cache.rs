@@ -189,15 +189,17 @@ pub(crate) fn trimmed(snapshot: &Snapshot) -> Snapshot {
 	let commits: Vec<Commit> = snapshot.commits[..kept]
 		.iter()
 		.map(|commit| Commit {
-			id:      commit.id.clone(),
-			subject: commit.subject.clone(),
-			summary: commit.summary.clone(),
-			author:  commit.author.clone(),
-			email:   commit.email.clone(),
-			time:    commit.time,
-			parents: commit.parents.clone(),
-			refs:    labels(&commit.refs),
-			local:   commit.local,
+			id:         commit.id.clone(),
+			subject:    commit.subject.clone(),
+			summary:    commit.summary.clone(),
+			author:     commit.author.clone(),
+			email:      commit.email.clone(),
+			time:       commit.time,
+			parents:    commit.parents.clone(),
+			refs:       labels(&commit.refs),
+			local:      commit.local,
+			signature:  commit.signature.clone(),
+			co_authors: commit.co_authors.clone(),
 		})
 		.collect();
 	let layout = if cut {
@@ -223,6 +225,10 @@ pub(crate) fn trimmed(snapshot: &Snapshot) -> Snapshot {
 		refs_sig: snapshot.refs_sig,
 		operation: snapshot.operation.clone(),
 		provisional: snapshot.provisional,
+		commit_gpgsign: snapshot.commit_gpgsign,
+		commit_template: snapshot.commit_template.clone(),
+		shallow: snapshot.shallow,
+		default_branches: snapshot.default_branches.clone(),
 	}
 }
 
@@ -309,19 +315,21 @@ mod tests {
 	fn history(n: usize) -> Vec<Commit> {
 		(0..n)
 			.map(|i| Commit {
-				id:      format!("{:040x}", n - i),
-				subject: format!("commit {i}"),
-				summary: String::new(),
-				author:  "A".into(),
-				email:   "a@example.com".into(),
-				time:    (n - i) as i64,
-				parents: if i + 1 < n {
+				id:         format!("{:040x}", n - i),
+				subject:    format!("commit {i}"),
+				summary:    String::new(),
+				author:     "A".into(),
+				email:      "a@example.com".into(),
+				time:       (n - i) as i64,
+				parents:    if i + 1 < n {
 					vec![format!("{:040x}", n - i - 1)]
 				} else {
 					Vec::new()
 				},
-				refs:    Vec::new(),
-				local:   false,
+				refs:       Vec::new(),
+				local:      false,
+				signature:  None,
+				co_authors: Vec::new(),
 			})
 			.collect()
 	}

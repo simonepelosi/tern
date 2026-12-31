@@ -1638,6 +1638,12 @@ impl Shared {
 		self.level() >= wire::GIT_REMOTES_LEVEL
 	}
 
+	/// Whether the daemon runs the git jobs and operations of
+	/// [`wire::GIT_DESKTOP_LEVEL`].
+	pub(in crate::daemon) fn runs_git_desktop(&self) -> bool {
+		self.level() >= wire::GIT_DESKTOP_LEVEL
+	}
+
 	/// Ends the event feed (the connection is gone): git finds fail, but a
 	/// browser tab's wait for the redial's [`GitLink::reattach`], which
 	/// always follows.

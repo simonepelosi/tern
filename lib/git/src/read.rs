@@ -41,23 +41,25 @@
 use std::{
 	fmt::Write as _,
 	fs,
-	io::Read as _,
+	io::{Read as _, Seek as _, SeekFrom},
 	path::{Component, Path, PathBuf},
 };
 
 use stencil_hash::{Fnv64, HashMap, HashSet, StableHasher, stable_hash};
 use stencil_i18n::tr;
 
+pub use crate::model::{UntrustedRepo, detect_untrusted_repo, parse_dubious_ownership_path};
 use crate::{
 	GitError, Repo,
 	asset::MAX_FILE_BYTES,
 	diff::is_binary,
-	graph,
+	graph::{self, CommitStat},
 	model::{
-		Branch, Change, Commit, CommitDetail, Conflict, FileChange, Head, Operation, OperationKind,
-		RangeDetail, RefKind, RefLabel, Remote, RepoPrefs, ReviewDetail, ReviewSource, Scope,
-		Snapshot, Stash, Submodule, SubmoduleState, Tag, Working, WorkingFile, Worktree,
-		WorktreeKind,
+		Branch, Change, Commit, CommitDetail, Conflict, DiffCounts, FileChange, Head, Oid, Operation,
+		OperationKind, RangeDetail, RefKind, RefLabel, RefVisibility, Remote, RepoPrefs,
+		ReviewDetail, ReviewSource, Scope, Signature, Snapshot, Stash, Submodule, SubmoduleState,
+		Tag, Working, WorkingFile, Worktree, WorktreeKind,
+		parse_co_authors as parse_detail_co_authors,
 	},
 	ovnfs,
 };
@@ -69,17 +71,30 @@ const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
 /// `git log` format of a graph [`Commit`]: [`LOG_FIELDS`] NUL-separated
-/// fields (records are NUL-terminated by `-z`).
+/// fields (records are NUL-terminated by `-z`). Intentionally excludes
+/// `%G?`/`%GS`/`%GK`/`%GF` so bulk graph and history walks never spawn a
+/// `gpg`/`ssh-keygen` subprocess per commit; signatures are verified off the
+/// critical path by [`verify_commit_signature`].
 const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%b";
 
 /// Fields per [`LOG_FORMAT`] record.
 const LOG_FIELDS: usize = 7;
 
 /// `git log` format of a [`CommitDetail`] header: [`DETAIL_FIELDS`] fields.
+/// Intentionally excludes `%G?`/`%GS`/`%GK`/`%GF` so commit detail stays fast
+/// and in-process compatible; signatures are verified off the critical path
+/// via [`verify_commit_signature`].
 const DETAIL_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%B";
 
 /// Fields per [`DETAIL_FORMAT`] record.
 const DETAIL_FIELDS: usize = 9;
+
+/// `git log` format of an interactive rebase step: [`REBASE_LOG_FIELDS`]
+/// fields.
+const REBASE_LOG_FORMAT: &str = "--format=%H%x00%an%x00%ae%x00%B";
+
+/// Fields per [`REBASE_LOG_FORMAT`] record.
+const REBASE_LOG_FIELDS: usize = 4;
 
 /// `for-each-ref` format of a snapshot: NUL-separated fields, records ended
 /// by `0x1e`. The tag subject is only read for tag objects.
@@ -103,18 +118,31 @@ const STASH_FIELDS: usize = 4;
 /// A commit an ovnfs checkout has and the repository lacks is fetched first
 /// from the checkout's remote: the one thing a snapshot writes.
 pub fn snapshot(repo: &Repo, limit: usize) -> Result<Snapshot, GitError> {
-	graph_in(repo, limit, &mut ovnfs::Checkouts::default())?.finish()
+	snapshot_with(repo, limit, &RefVisibility::default())
+}
+
+/// Reads a snapshot using `visibility` to filter the commit-graph rev-walk
+/// and pin the chosen branch to column 0. All refs are still listed in the
+/// snapshot so the Refs view can unhide or unsolo them.
+pub fn snapshot_with(
+	repo: &Repo,
+	limit: usize,
+	visibility: &RefVisibility,
+) -> Result<Snapshot, GitError> {
+	graph_in(repo, limit, visibility, &mut ovnfs::Checkouts::default())?.finish()
 }
 
 /// History and refs, ready to paint while the worker reads the working trees.
 pub(crate) struct GraphRead<'a> {
 	/// The graph alone, not yet authoritative for changes or operations.
-	pub snapshot: Snapshot,
-	repo:         &'a Repo,
-	git_dir:      PathBuf,
-	has_stash:    bool,
+	pub snapshot:        Snapshot,
+	repo:                &'a Repo,
+	git_dir:             PathBuf,
+	has_stash:           bool,
+	/// Configured `commit.template` path, kept for status-only refreshes.
+	pub template_config: Option<String>,
 	/// Indices of linked worktrees eligible for a status read.
-	pub count:    Vec<usize>,
+	pub count:           Vec<usize>,
 }
 
 impl GraphRead<'_> {
@@ -125,15 +153,24 @@ impl GraphRead<'_> {
 		if self.has_stash {
 			snap.stashes = stashes(self.repo)?;
 		}
-		if self.repo.root.join(".gitmodules").is_file() {
-			snap.submodules = submodules(self.repo)?;
-		}
 		for index in self.count {
 			let tree = &mut snap.worktrees[index];
-			tree.changes = changes_in(self.repo, &tree.path);
+			let (changes, diff_counts) = worktree_counts(self.repo, &tree.path);
+			tree.changes = changes;
+			tree.diff_counts = diff_counts;
 		}
-		snap.working = working(self.repo)?;
+		let (working, porcelain_v2) = working_with_porcelain(self.repo)?;
+		snap.working = working;
+		if self.repo.root.join(".gitmodules").is_file() {
+			snap.submodules = submodules(self.repo, &porcelain_v2)?;
+		}
 		snap.operation = operation(&self.git_dir, &snap.working);
+		snap.commit_template = commit_template(
+			self.repo,
+			&self.git_dir,
+			self.template_config.as_deref(),
+			snap.operation.is_some(),
+		);
 		snap.provisional = false;
 		Ok(self.snapshot)
 	}
@@ -143,6 +180,7 @@ impl GraphRead<'_> {
 pub(crate) fn graph_in<'a>(
 	repo: &'a Repo,
 	limit: usize,
+	visibility: &RefVisibility,
 	checkouts: &mut ovnfs::Checkouts,
 ) -> Result<GraphRead<'a>, GitError> {
 	let _span = tracing::debug_span!("snapshot", limit).entered();
@@ -161,20 +199,40 @@ pub(crate) fn graph_in<'a>(
 	);
 	// A checkout's tracking ref is its `HEAD` as last fetched, not a branch.
 	refs.retain(|r| !checkout_remotes.track(r.name));
-	let remotes = remotes(repo, &checkout_remotes)?;
+	let default_remote_head = refs
+		.iter()
+		.find(|r| r.name == "refs/remotes/origin/HEAD" && !r.symref.is_empty())
+		.map(|r| r.symref);
+	let RepoConfig { remotes, commit_gpgsign, commit_template: template_config } =
+		repo_config(repo, &checkout_remotes)?;
 	let head = resolve_head(head_ref, &refs);
-	let (branches, tags) = classify(&refs, &remotes, &head);
+	let (branches, tags, default_branches) = classify(&refs, &remotes, &head);
 	let has_stash = refs.iter().any(|r| r.name == "refs/stash");
 	let (mut worktrees, count) = worktrees(repo, &listing);
 	worktrees.extend(checkouts);
-	let tips = tips(&head, &branches, &tags, &worktrees);
+	let smart_set = visibility.smart_branches.then(|| {
+		let recent = read_recent_checkouts(&dirs.git);
+		smart_branches_set(&head, &branches, &worktrees, default_remote_head, &recent)
+	});
+	let (include_head, vis_branches, vis_tags, vis_worktrees) =
+		visible_refs(visibility, &head, &branches, &tags, &worktrees, smart_set.as_ref());
+	let tips = tips(include_head, &head, &vis_branches, &vis_tags, &vis_worktrees);
 	let (mut commits, has_more) = history(repo, &tips, limit)?;
 	let has_remotes = branches.iter().any(|b| b.remote.is_some());
 	let walk = has_remotes && !commits.is_empty();
 	let unpushed = unpushed(repo, &tips, &checkout_remotes, walk)?;
 	mark_local(&mut commits, unpushed.as_ref());
-	label(&mut commits, &head, &branches, &tags, &worktrees);
-	let layout = graph::layout(&commits, head.oid());
+	label(
+		&mut commits,
+		include_head,
+		&head,
+		&vis_branches,
+		&vis_tags,
+		&vis_worktrees,
+		visibility.pinned_branch.as_deref(),
+	);
+	let pinned_oid = visibility.pinned_oid(&head, &branches, &tags);
+	let layout = graph::layout_with_pin(&commits, pinned_oid, head.oid());
 	let snapshot = Snapshot {
 		name: repo
 			.root
@@ -192,19 +250,37 @@ pub(crate) fn graph_in<'a>(
 		limit,
 		refs_sig,
 		provisional: true,
+		commit_gpgsign,
+		shallow: dirs.common.join("shallow").is_file(),
+		default_branches,
 		..Snapshot::default()
 	};
-	Ok(GraphRead { snapshot, repo, git_dir: dirs.git, has_stash, count })
+	Ok(GraphRead { snapshot, repo, git_dir: dirs.git, has_stash, template_config, count })
 }
 
 /// Reads the index and worktree status and the operation git is in the
 /// middle of (its unmerged paths as conflicts).
 pub fn status(repo: &Repo) -> Result<(Working, Option<Operation>), GitError> {
+	let (working, operation, _) = status_with_template(repo, None)?;
+	Ok((working, operation))
+}
+
+/// Working-tree status, in-progress operation, and optional commit template
+/// `(source, body)`.
+pub(crate) type StatusWithTemplate = (Working, Option<Operation>, Option<(String, String)>);
+
+/// [`status`] plus any pending merge/squash message or configured
+/// `commit.template`.
+pub(crate) fn status_with_template(
+	repo: &Repo,
+	template_config: Option<&str>,
+) -> Result<StatusWithTemplate, GitError> {
 	let _span = tracing::debug_span!("status").entered();
 	let git_dir = repo.git_dir()?;
 	let working = working(repo)?;
 	let operation = operation(&git_dir, &working);
-	Ok((working, operation))
+	let template = commit_template(repo, &git_dir, template_config, operation.is_some());
+	Ok((working, operation, template))
 }
 
 /// A digest of every ref and its upstream, `HEAD`, the stash reflog and
@@ -258,6 +334,7 @@ pub fn commit_detail(repo: &Repo, id: &str, tree: bool) -> Result<CommitDetail, 
 		Vec::new()
 	};
 	let (subject, body) = split_message(message);
+	let co_authors = parse_detail_co_authors(&body);
 	Ok(CommitDetail {
 		subject,
 		body,
@@ -272,7 +349,233 @@ pub fn commit_detail(repo: &Repo, id: &str, tree: bool) -> Result<CommitDetail, 
 		files,
 		tree,
 		conflicts,
+		signature: None,
+		co_authors,
 	})
+}
+
+/// Resolves the `.git` metadata directory for `root` (handling standard
+/// repositories, linked worktrees/submodules with `.git` files, and bare
+/// repositories) without spawning a subprocess.
+pub(crate) fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+	let dot_git = root.join(".git");
+	if dot_git.is_dir() {
+		return Some(dot_git);
+	}
+	if dot_git.is_file() {
+		let text = fs::read_to_string(&dot_git).ok()?;
+		let target = text.trim_end().strip_prefix("gitdir: ")?;
+		let dir = root.join(target);
+		return Some(dir.canonicalize().unwrap_or(dir));
+	}
+	if root.join("HEAD").is_file() && root.join("objects").is_dir() {
+		return Some(root.to_path_buf());
+	}
+	None
+}
+
+/// Whether raw commit object bytes contain a `gpgsig` or `gpgsig-sha256`
+/// header before the blank line separating headers from the commit message.
+fn raw_commit_has_signature_header(data: &[u8]) -> bool {
+	let headers = match data.windows(2).position(|w| w == b"\n\n") {
+		Some(pos) => &data[..pos],
+		None => data,
+	};
+	headers
+		.split(|&b| b == b'\n')
+		.any(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 "))
+}
+
+/// Checks in-process via gitoxide whether commit `id` carries a signature
+/// header (`Some(true)` / `Some(false)`), or `None` if the object cannot be
+/// inspected directly.
+///
+/// Opens the repository each time: a handle kept open maps its packs, which
+/// Windows then lets no `git gc` replace.
+fn commit_has_signature_header(repo: &Repo, id: &str) -> Option<bool> {
+	let git_dir = resolve_git_dir(&repo.root)?;
+	let gix_repo = gix::open::Options::isolated()
+		.with(gix::sec::Trust::Full)
+		.open_path_as_is(true)
+		.open(git_dir)
+		.ok()?
+		.to_thread_local();
+	let oid = match gix::ObjectId::from_hex(id.as_bytes()) {
+		Ok(oid) => oid,
+		Err(_) => gix_repo.rev_parse_single(id).ok()?.detach(),
+	};
+	let object = gix_repo.find_object(oid).ok()?;
+	(object.kind == gix::objs::Kind::Commit).then(|| raw_commit_has_signature_header(&object.data))
+}
+
+/// Verifies a commit's cryptographic signature (GPG / SSH) off the critical
+/// [`commit_detail`] path.
+///
+/// Inspects raw commit object headers in-process first so unsigned commits
+/// return `Ok(None)` with zero subprocess forks; only commits carrying a
+/// `gpgsig` / `gpgsig-sha256` header invoke `git log -1` with `%G?`..`%GF`.
+pub fn verify_commit_signature(repo: &Repo, id: &str) -> Result<Option<Signature>, GitError> {
+	if !is_valid_commit_id(id) {
+		return Err(GitError::Invalid(tr!("error.no-commit", id = id)));
+	}
+	if let Some(has_sig) = commit_has_signature_header(repo, id)
+		&& !has_sig
+	{
+		return Ok(None);
+	}
+	if crate::builtin::selected(&repo.config.program) {
+		return Ok(None);
+	}
+	let rev = format!("{id}^{{commit}}");
+	let out = repo.git(&[
+		"log",
+		"-n1",
+		"--no-show-signature",
+		"--format=%G?%x1f%GS%x1f%GK%x1f%GF",
+		"--end-of-options",
+		&rev,
+		"--",
+	])?;
+	let line = out.trim_end_matches(['\r', '\n']);
+	let fields: Vec<&str> = line.split('\x1f').collect();
+	if fields.len() < 4 {
+		return Ok(None);
+	}
+	Ok(Signature::parse(fields[0], fields[1], fields[2], fields[3]))
+}
+
+/// Validates a commit id before passing it to `git diff-tree` or `git log
+/// --stdin` so option-like or multiline entries cannot inject arguments.
+fn is_valid_commit_id(id: &str) -> bool {
+	!id.is_empty() && !id.starts_with('-') && !id.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\0'))
+}
+
+/// Per-commit diffstats (`files`, `additions`, `deletions`) for a batch of
+/// commit ids, measured against each commit's first parent (the empty tree for
+/// a root commit).
+pub fn commit_stats(repo: &Repo, ids: &[String]) -> Result<Vec<(Oid, CommitStat)>, GitError> {
+	if ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	for id in ids {
+		if !is_valid_commit_id(id) {
+			return Err(GitError::Invalid(tr!("error.no-commit", id = id)));
+		}
+	}
+	if crate::builtin::selected(&repo.config.program) {
+		let mut out = Vec::with_capacity(ids.len());
+		for id in ids {
+			let raw = repo.git(&[
+				"diff-tree",
+				"-r",
+				"-z",
+				"--root",
+				"--no-commit-id",
+				"--numstat",
+				"--end-of-options",
+				id,
+			])?;
+			out.push((id.clone(), parse_numstat_z(&raw)));
+		}
+		return Ok(out);
+	}
+	let mut stdin = String::with_capacity(ids.len() * 41);
+	for id in ids {
+		stdin.push_str(id);
+		stdin.push('\n');
+	}
+	let bytes = repo.git_bytes(
+		&[
+			"log",
+			"--no-walk=unsorted",
+			"--stdin",
+			"-m",
+			"--first-parent",
+			"--numstat",
+			"-z",
+			"--no-show-signature",
+			"--format=%x00%x1e%H%x00",
+		],
+		Some(stdin.as_bytes()),
+	)?;
+	let text = String::from_utf8_lossy_owned(bytes);
+	Ok(parse_commit_stats_z(&text))
+}
+
+/// Parses `git log --no-walk --numstat -z --format=%x00%x1e%H%x00` output into
+/// `(oid, CommitStat)` pairs by framing commit headers strictly at NUL token
+/// boundaries and consuming both rename operands before inspecting the next
+/// token.
+fn parse_commit_stats_z(out: &str) -> Vec<(Oid, CommitStat)> {
+	let mut result = Vec::new();
+	let mut current: Option<(Oid, CommitStat)> = None;
+	let mut tokens = out.split('\0');
+	while let Some(tok) = tokens.next() {
+		let line = tok.trim_start_matches('\n');
+		if line.is_empty() {
+			continue;
+		}
+		if let Some(oid) = line.strip_prefix('\x1e')
+			&& !oid.contains('\t')
+		{
+			let oid = oid.trim();
+			if !oid.is_empty() {
+				if let Some(done) = current.take() {
+					result.push(done);
+				}
+				current = Some((oid.to_owned(), CommitStat::default()));
+			}
+			continue;
+		}
+		let Some((_, stat)) = current.as_mut() else {
+			continue;
+		};
+		parse_numstat_record(line, &mut tokens, stat);
+	}
+	if let Some(done) = current {
+		result.push(done);
+	}
+	result
+}
+
+/// Parses a single commit's `-z --numstat` stream into one [`CommitStat`].
+fn parse_numstat_z(out: &str) -> CommitStat {
+	let mut tokens = out.split('\0');
+	let mut stat = CommitStat::default();
+	while let Some(tok) = tokens.next() {
+		let line = tok.trim_start_matches('\n');
+		if line.is_empty() {
+			continue;
+		}
+		parse_numstat_record(line, &mut tokens, &mut stat);
+	}
+	stat
+}
+
+/// Consumes one `-z --numstat` record (`adds\tdels\tpath`, or empty path
+/// followed by old and new path tokens for renames) into `stat`.
+fn parse_numstat_record<'a>(
+	line: &str,
+	tokens: &mut impl Iterator<Item = &'a str>,
+	stat: &mut CommitStat,
+) {
+	let mut parts = line.splitn(3, '\t');
+	let (Some(adds), Some(dels), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+		return;
+	};
+	if path.is_empty() {
+		// Rename in `-z --numstat`: old path then new path follow as two NUL
+		// tokens; consume both before testing any subsequent token for a header.
+		let _ = tokens.next();
+		let _ = tokens.next();
+	}
+	stat.files = stat.files.saturating_add(1);
+	stat.additions = stat
+		.additions
+		.saturating_add(adds.parse::<u32>().unwrap_or(0));
+	stat.deletions = stat
+		.deletions
+		.saturating_add(dels.parse::<u32>().unwrap_or(0));
 }
 
 /// The combined change of the inclusive selection `oldest..=newest`:
@@ -280,7 +583,132 @@ pub fn commit_detail(repo: &Repo, id: &str, tree: bool) -> Result<CommitDetail, 
 pub fn range_detail(repo: &Repo, oldest: &str, newest: &str) -> Result<RangeDetail, GitError> {
 	let base = base_of(repo, oldest)?;
 	let files = changes(repo, &base, newest)?;
-	Ok(RangeDetail { oldest: oldest.to_owned(), newest: newest.to_owned(), files })
+	Ok(RangeDetail {
+		oldest: oldest.to_owned(),
+		newest: newest.to_owned(),
+		files,
+		ids: Vec::new(),
+		file_commits: Vec::new(),
+	})
+}
+
+/// The aggregate changed files and combined diffstat of an arbitrary
+/// (possibly non-contiguous) selection of commits (`ids`, newest first).
+pub fn batch_detail(repo: &Repo, ids: &[String]) -> Result<RangeDetail, GitError> {
+	let (Some(newest), Some(oldest)) = (ids.first(), ids.last()) else {
+		return Ok(RangeDetail {
+			oldest:       String::new(),
+			newest:       String::new(),
+			files:        Vec::new(),
+			ids:          Vec::new(),
+			file_commits: Vec::new(),
+		});
+	};
+	for id in ids {
+		if !is_valid_commit_id(id) {
+			return Err(GitError::Invalid(tr!("error.no-commit", id = id)));
+		}
+	}
+	let per_commit = if ids.len() > 1 && !crate::builtin::selected(&repo.config.program) {
+		let mut stdin = String::with_capacity(ids.len() * 41);
+		for id in ids.iter().rev() {
+			stdin.push_str(id);
+			stdin.push('\n');
+		}
+		let bytes = repo.git_bytes(
+			&[
+				"log",
+				"--no-walk=unsorted",
+				"--stdin",
+				"-m",
+				"--first-parent",
+				"-M",
+				"--no-abbrev",
+				"--raw",
+				"--numstat",
+				"-z",
+				"--no-show-signature",
+				"--format=%x1e%H%x00",
+			],
+			Some(stdin.as_bytes()),
+		)?;
+		let text = String::from_utf8_lossy_owned(bytes);
+		parse_batch_changes_z(&text)
+	} else {
+		let mut out = Vec::with_capacity(ids.len());
+		for id in ids.iter().rev() {
+			let base = base_of(repo, id)?;
+			out.push((id.clone(), changes(repo, &base, id)?));
+		}
+		out
+	};
+	let (files, file_commits) = aggregate_changes(per_commit);
+	Ok(RangeDetail {
+		oldest: oldest.clone(),
+		newest: newest.clone(),
+		files,
+		ids: ids.to_vec(),
+		file_commits,
+	})
+}
+
+/// Parses `git log --no-walk=unsorted --stdin -m --first-parent -M --no-abbrev
+/// --raw --numstat -z --format=%x1e%H%x00` into `(oid, Vec<FileChange>)` pairs
+/// in input order.
+fn parse_batch_changes_z(out: &str) -> Vec<(Oid, Vec<FileChange>)> {
+	let mut result = Vec::new();
+	for record in out.split('\x1e') {
+		if record.is_empty() {
+			continue;
+		}
+		let Some((id, rest)) = record.split_once('\0') else {
+			continue;
+		};
+		let id = id.trim();
+		if id.is_empty() {
+			continue;
+		}
+		result.push((id.to_owned(), parse_changes(rest)));
+	}
+	result
+}
+
+/// Merges per-commit `(commit_id, files)` lists (oldest commit first) into one
+/// aggregate file list with summed line stats, sorted by path, alongside the
+/// newest selected commit id that modified each path.
+fn aggregate_changes(
+	commits: impl IntoIterator<Item = (Oid, Vec<FileChange>)>,
+) -> (Vec<FileChange>, Vec<Oid>) {
+	let mut by_path: HashMap<String, (FileChange, Oid)> = HashMap::default();
+	for (commit_id, files) in commits {
+		for file in files {
+			match by_path.get_mut(&file.path) {
+				Some((existing, newest_commit)) => {
+					existing.adds = existing.adds.saturating_add(file.adds);
+					existing.dels = existing.dels.saturating_add(file.dels);
+					existing.binary |= file.binary;
+					existing.change = match (existing.change, file.change) {
+						(Change::Added, Change::Modified) => Change::Added,
+						(_, next) => next,
+					};
+					if existing.old_path.is_none() {
+						existing.old_path = file.old_path;
+					}
+					existing.stamp = stable_hash(
+						&[existing.stamp.to_le_bytes().as_slice(), file.stamp.to_le_bytes().as_slice()]
+							.concat(),
+					);
+					newest_commit.clone_from(&commit_id);
+				},
+				None => {
+					by_path.insert(file.path.clone(), (file, commit_id.clone()));
+				},
+			}
+		}
+	}
+	let mut paired: Vec<(FileChange, Oid)> = by_path.into_values().collect();
+	paired.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
+	paired.into_iter().unzip()
 }
 
 /// What review `source` holds.
@@ -370,40 +798,136 @@ fn count(repo: &Repo, base: &str, tip: &str) -> Result<u32, GitError> {
 	Ok(out.trim().parse().unwrap_or(0))
 }
 
-/// The newest `limit` commits of `HEAD` touching `path`, following renames;
-/// labels are left empty.
-pub fn file_history(repo: &Repo, path: &str, limit: usize) -> Result<Vec<Commit>, GitError> {
+/// One file's commit history, newest first, with how the file changed in each
+/// commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileHistory {
+	/// Commits touching the file, newest first; labels are empty.
+	pub commits:  Vec<Commit>,
+	/// Per-commit file change kind (parallel to `commits`).
+	pub changes:  Vec<Option<Change>>,
+	/// Per-commit `(path, old_path)` (parallel to `commits`), where `old_path`
+	/// is `Some` for renames and copies.
+	pub paths:    Vec<(String, Option<String>)>,
+	/// Older commits remain beyond `limit`.
+	pub has_more: bool,
+}
+
+/// Record-separated [`LOG_FORMAT`] for `git log --name-status -z`.
+const FILE_HISTORY_FORMAT: &str = "--format=%x1e%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%b";
+
+/// The newest `limit` commits of `HEAD` touching `path`, following renames,
+/// with per-commit change kinds and whether older commits remain.
+pub fn file_history_detail(repo: &Repo, path: &str, limit: usize) -> Result<FileHistory, GitError> {
 	if limit == 0 || resolve(repo, "HEAD")?.is_none() {
-		return Ok(Vec::new());
+		return Ok(FileHistory::default());
 	}
-	let n = limit.to_string();
+	let n = limit.saturating_add(1).to_string();
 	let out = repo.git(&[
 		"--literal-pathspecs",
 		"log",
 		"--follow",
+		"--name-status",
 		"-z",
 		"--no-show-signature",
-		LOG_FORMAT,
+		FILE_HISTORY_FORMAT,
 		"-n",
 		&n,
 		"HEAD",
 		"--",
 		path,
 	])?;
-	let mut commits = parse_log(&out);
+	let mut history = parse_file_history(&out);
+	history.has_more = history.commits.len() > limit;
+	history.commits.truncate(limit);
+	history.changes.truncate(limit);
+	history.paths.truncate(limit);
 	let has_remotes = !repo
 		.git(&["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"])?
 		.trim()
 		.is_empty();
-	let walk = has_remotes && !commits.is_empty();
+	let walk = has_remotes && !history.commits.is_empty();
 	let checkouts = if walk {
 		ovnfs::Remotes::read(repo, &Dirs::read(repo)?.common)
 	} else {
 		ovnfs::Remotes::default()
 	};
 	let unpushed = unpushed(repo, &["HEAD"], &checkouts, walk)?;
-	mark_local(&mut commits, unpushed.as_ref());
-	Ok(commits)
+	mark_local(&mut history.commits, unpushed.as_ref());
+	Ok(history)
+}
+
+/// Parses [`FILE_HISTORY_FORMAT`] with `--name-status -z`.
+fn parse_file_history(out: &str) -> FileHistory {
+	let mut commits = Vec::new();
+	let mut changes = Vec::new();
+	let mut paths = Vec::new();
+	for record in out.split('\x1e') {
+		if record.is_empty() {
+			continue;
+		}
+		let fields: Vec<&str> = record.split('\0').collect();
+		if fields.len() < LOG_FIELDS {
+			continue;
+		}
+		let id = fields[0].trim_start_matches('\n');
+		if id.is_empty() {
+			continue;
+		}
+		let status = fields
+			.get(LOG_FIELDS)
+			.and_then(|s| s.trim_start_matches(['\n', '\r']).bytes().next());
+		let change = status.and_then(status_change);
+		let path_entry = match status {
+			Some(b'R' | b'C') => match fields.get(LOG_FIELDS + 2).copied() {
+				Some(new_path) if !new_path.is_empty() => {
+					let old_path = fields
+						.get(LOG_FIELDS + 1)
+						.copied()
+						.filter(|s| !s.is_empty())
+						.map(str::to_owned);
+					(new_path.to_owned(), old_path)
+				},
+				_ => (String::new(), None),
+			},
+			Some(_) => (
+				fields
+					.get(LOG_FIELDS + 1)
+					.copied()
+					.unwrap_or_default()
+					.to_owned(),
+				None,
+			),
+			None => (String::new(), None),
+		};
+		commits.push(Commit {
+			id:         id.to_owned(),
+			parents:    fields[1].split_whitespace().map(str::to_owned).collect(),
+			author:     fields[2].to_owned(),
+			email:      fields[3].to_owned(),
+			time:       fields[4].trim().parse().unwrap_or(0),
+			subject:    fields[5].to_owned(),
+			summary:    fields[6]
+				.lines()
+				.map(str::trim)
+				.find(|l| !l.is_empty())
+				.unwrap_or_default()
+				.to_owned(),
+			refs:       Vec::new(),
+			local:      false,
+			signature:  None,
+			co_authors: Vec::new(),
+		});
+		changes.push(change);
+		paths.push(path_entry);
+	}
+	FileHistory { commits, changes, paths, has_more: false }
+}
+
+/// The newest `limit` commits of `HEAD` touching `path`, following renames;
+/// labels are left empty.
+pub fn file_history(repo: &Repo, path: &str, limit: usize) -> Result<Vec<Commit>, GitError> {
+	file_history_detail(repo, path, limit).map(|h| h.commits)
 }
 
 /// Unified patch text of `scope` (renames detected), cut to at most
@@ -485,6 +1009,103 @@ pub fn patch_path(
 		Scope::Unstaged => repo.git_bytes(&["diff", "-M", "--no-color", "--no-ext-diff"], None)?,
 	};
 	Ok(truncate(repo.config.encoding.decode(&bytes), max_bytes))
+}
+
+/// Maximum commits loaded for a single interactive rebase session.
+pub const MAX_REBASE_STEPS: usize = 500;
+
+/// Enumerates commits in `<base>..HEAD` (or all commits reachable from `HEAD`
+/// when `base` is `None`) in chronological (oldest-first) order for interactive
+/// rebase. A range holding a merge is refused: replaying it as a flat list
+/// would leave the merge out.
+pub fn rebase_steps(
+	repo: &Repo,
+	base: Option<&str>,
+) -> Result<Vec<crate::rebase::RebaseStep>, GitError> {
+	rebase_steps_bounded(repo, base, MAX_REBASE_STEPS)
+}
+
+fn rebase_steps_bounded(
+	repo: &Repo,
+	base: Option<&str>,
+	max_steps: usize,
+) -> Result<Vec<crate::rebase::RebaseStep>, GitError> {
+	let range = match base.map(str::trim).filter(|b| !b.is_empty()) {
+		Some(base) => {
+			if base.starts_with('-') {
+				return Err(GitError::Invalid(tr!("error.option-like-operand").into_owned()));
+			}
+			format!("{base}..HEAD")
+		},
+		None => String::from("HEAD"),
+	};
+	let merge = repo.git(&["rev-list", "--merges", "-n1", "--end-of-options", &range, "--"])?;
+	if !merge.trim().is_empty() {
+		return Err(GitError::Invalid(tr!("error.rebase-merge-history").into_owned()));
+	}
+	let limit_arg = format!("-n{}", max_steps.saturating_add(1));
+	let out = repo.git(&[
+		"log",
+		&limit_arg,
+		"--reverse",
+		"--no-show-signature",
+		"-z",
+		REBASE_LOG_FORMAT,
+		"--end-of-options",
+		&range,
+		"--",
+	])?;
+	let steps = parse_rebase_steps(&out);
+	if steps.len() > max_steps {
+		return Err(GitError::Invalid(tr!("error.rebase-too-many-commits", max = max_steps)));
+	}
+	Ok(steps)
+}
+
+/// Loads full commit metadata for `shas` in the exact order given for
+/// interactive cherry-pick.
+pub fn cherry_pick_steps(
+	repo: &Repo,
+	shas: &[String],
+) -> Result<Vec<crate::rebase::RebaseStep>, GitError> {
+	if shas.is_empty() {
+		return Ok(Vec::new());
+	}
+	for sha in shas {
+		if sha.trim().is_empty() || sha.starts_with('-') {
+			return Err(GitError::Invalid(tr!("error.option-like-operand").into_owned()));
+		}
+	}
+	let mut args = vec![
+		"log",
+		"--no-walk=unsorted",
+		"--no-show-signature",
+		"-z",
+		REBASE_LOG_FORMAT,
+		"--end-of-options",
+	];
+	args.extend(shas.iter().map(String::as_str));
+	args.push("--");
+	let out = repo.git(&args)?;
+	Ok(parse_rebase_steps(&out))
+}
+
+/// Parses [`REBASE_LOG_FORMAT`] NUL-separated output into chronological
+/// [`crate::rebase::RebaseStep`]s.
+fn parse_rebase_steps(out: &str) -> Vec<crate::rebase::RebaseStep> {
+	let fields: Vec<&str> = out.split('\0').collect();
+	fields
+		.as_chunks::<REBASE_LOG_FIELDS>()
+		.0
+		.iter()
+		.filter_map(|f| {
+			let sha = f[0].trim_start_matches('\n').trim();
+			(!sha.is_empty()).then(|| {
+				let message = f[3].trim_end_matches(['\r', '\n']);
+				crate::rebase::RebaseStep::with_meta(sha, message, f[1], f[2], 0)
+			})
+		})
+		.collect()
 }
 
 /// LFS patterns, the LFS filter and sparse-checkout paths.
@@ -615,8 +1236,9 @@ struct RawRef<'a> {
 	peeled:      &'a str,
 	/// A tag's peeled object type.
 	peeled_kind: &'a str,
-	/// A symbolic ref (`origin/HEAD`).
-	symbolic:    bool,
+	/// A symbolic ref's target (`refs/remotes/origin/main` for `origin/HEAD`),
+	/// empty for non-symbolic refs.
+	symref:      &'a str,
 	/// `%(upstream:short)`.
 	upstream:    &'a str,
 	/// `%(upstream:track)` (`[ahead 1, behind 2]`, `[gone]`).
@@ -636,7 +1258,7 @@ fn parse_refs(out: &str) -> Vec<RawRef<'_>> {
 				kind:        f[2],
 				peeled:      f[3],
 				peeled_kind: f[4],
-				symbolic:    !f[5].is_empty(),
+				symref:      f[5],
 				upstream:    f[6],
 				track:       f[7],
 				subject:     f[8],
@@ -646,8 +1268,8 @@ fn parse_refs(out: &str) -> Vec<RawRef<'_>> {
 }
 
 /// The ref digest: every `(name, target, upstream)` in order, the `HEAD`
-/// file and the stash reflog's length (dropping an older stash entry leaves
-/// the ref).
+/// file, the stash reflog's length (dropping an older stash entry leaves
+/// the ref), and `.git/shallow` contents.
 fn signature<'a>(
 	refs: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
 	head: &HeadRef,
@@ -673,6 +1295,9 @@ fn signature<'a>(
 	}
 	let stash_log = fs::metadata(common.join("logs/refs/stash")).map_or_default(|m| m.len());
 	hash.write(&stash_log.to_le_bytes());
+	let shallow = fs::read(common.join("shallow")).unwrap_or_default();
+	hash.write(&[0xff]);
+	hash.write(&shallow);
 	hash.finish()
 }
 
@@ -691,11 +1316,32 @@ fn resolve_head(head: HeadRef, refs: &[RawRef<'_>]) -> Head {
 	}
 }
 
-/// Configured remotes, sorted by name, without the ovnfs `checkouts`' own.
-fn remotes(repo: &Repo, checkouts: &ovnfs::Remotes) -> Result<Vec<Remote>, GitError> {
+/// Values read in one `git config --get-regexp` call during snapshot open.
+struct RepoConfig {
+	remotes:         Vec<Remote>,
+	commit_gpgsign:  bool,
+	commit_template: Option<String>,
+}
+
+/// Configured remotes (sorted by name, without ovnfs `checkouts`' own) plus
+/// `commit.gpgsign` and `commit.template`.
+fn repo_config(repo: &Repo, checkouts: &ovnfs::Remotes) -> Result<RepoConfig, GitError> {
 	let mut remotes: Vec<Remote> = Vec::new();
 	let mut push_urls: Vec<(String, String)> = Vec::new();
-	for (key, value) in config_regexp(repo, &[], r"^remote\..*\.(url|pushurl)$")? {
+	let mut commit_gpgsign = false;
+	let mut commit_template = None;
+	for (key, value) in
+		config_regexp(repo, &[], r"^(remote\..*\.(url|pushurl)|commit\.(gpgsign|template))$")?
+	{
+		if key == "commit.gpgsign" {
+			commit_gpgsign = config_bool(&value);
+			continue;
+		}
+		if key == "commit.template" {
+			let path = value.trim();
+			commit_template = (!path.is_empty()).then(|| path.to_owned());
+			continue;
+		}
 		let Some(rest) = key.strip_prefix("remote.") else {
 			continue;
 		};
@@ -717,7 +1363,108 @@ fn remotes(repo: &Repo, checkouts: &ovnfs::Remotes) -> Result<Vec<Remote>, GitEr
 		}
 	}
 	remotes.sort_by(|a, b| a.name.cmp(&b.name));
-	Ok(remotes)
+	Ok(RepoConfig { remotes, commit_gpgsign, commit_template })
+}
+
+/// Strips git `#` comment lines and scissors markers from a commit template or
+/// pending operation message, returning `(subject, body)` when non-empty.
+pub fn parse_commit_template(raw: &str) -> Option<(String, String)> {
+	const SCISSORS: &str = "# ------------------------ >8 ------------------------";
+	let mut lines = Vec::new();
+	for line in raw.lines() {
+		let line = line.strip_suffix('\r').unwrap_or(line);
+		if line == SCISSORS {
+			break;
+		}
+		if line.starts_with('#') {
+			continue;
+		}
+		lines.push(line);
+	}
+	let cleaned = lines.join("\n");
+	let (subject, body) = split_message(&cleaned);
+	if subject.is_empty() {
+		None
+	} else {
+		Some((subject, body))
+	}
+}
+
+/// Resolves a `commit.template` path: expands leading `~` / `~/` against the
+/// user's home directory, and joins relative paths against `root`.
+pub fn resolve_template_path(root: &Path, raw: &str) -> PathBuf {
+	let trimmed = raw.trim();
+	if let Some(rest) = trimmed
+		.strip_prefix("~/")
+		.or_else(|| trimmed.strip_prefix("~\\"))
+		.or_else(|| (trimmed == "~").then_some(""))
+		&& let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+	{
+		let home = PathBuf::from(home);
+		return if rest.is_empty() {
+			home
+		} else {
+			home.join(rest)
+		};
+	}
+	let path = PathBuf::from(trimmed);
+	if path.is_absolute() {
+		path
+	} else {
+		root.join(path)
+	}
+}
+
+/// Maximum bytes read from `commit.template` or pending commit message files.
+const MAX_COMMIT_TEMPLATE_BYTES: u64 = 64 * 1024;
+
+/// Reads at most `max_bytes` from regular file `path` as UTF-8, dropping any
+/// trailing incomplete UTF-8 sequence when truncated mid-codepoint.
+fn read_capped_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+	use std::io::Read as _;
+
+	let file = fs::File::open(path).ok()?;
+	if !file.metadata().ok()?.is_file() {
+		return None;
+	}
+	let mut buf = Vec::new();
+	file.take(max_bytes).read_to_end(&mut buf).ok()?;
+	match String::from_utf8(buf) {
+		Ok(text) => Some(text),
+		Err(err) => {
+			let valid = err.utf8_error().valid_up_to();
+			let mut bytes = err.into_bytes();
+			if valid == 0 && !bytes.is_empty() {
+				return None;
+			}
+			bytes.truncate(valid);
+			String::from_utf8(bytes).ok()
+		},
+	}
+}
+
+/// Reads any pending operation message (`.git/MERGE_MSG`, `.git/SQUASH_MSG`,
+/// or `.git/rebase-merge/message`) when `has_operation` is true, or configured
+/// `commit.template`, stripping `#` comments.
+fn commit_template(
+	repo: &Repo,
+	git_dir: &Path,
+	template_config: Option<&str>,
+	has_operation: bool,
+) -> Option<(String, String)> {
+	if has_operation {
+		for name in ["MERGE_MSG", "SQUASH_MSG", "rebase-merge/message"] {
+			if let Some(raw) = read_capped_utf8(&git_dir.join(name), MAX_COMMIT_TEMPLATE_BYTES)
+				&& let Some(parsed) = parse_commit_template(&raw)
+			{
+				return Some(parsed);
+			}
+		}
+	}
+	let path = template_config.map(str::trim).filter(|p| !p.is_empty())?;
+	let resolved = resolve_template_path(&repo.root, path);
+	let raw = read_capped_utf8(&resolved, MAX_COMMIT_TEMPLATE_BYTES)?;
+	parse_commit_template(&raw)
 }
 
 /// `git config <options> -z --get-regexp <pattern>` as `(key, value)` pairs
@@ -751,12 +1498,18 @@ fn config_bool(value: &str) -> bool {
 	matches!(value.trim().to_ascii_lowercase().as_str(), "" | "true" | "yes" | "on" | "1")
 }
 
-/// Branches (locals then remote-tracking, each by name) and tags (by name)
-/// from the refs.
-fn classify(refs: &[RawRef<'_>], remotes: &[Remote], head: &Head) -> (Vec<Branch>, Vec<Tag>) {
+/// Branches (locals then remote-tracking, each by name), tags (by name),
+/// and remote default branch short names resolved from symbolic
+/// `refs/remotes/*/HEAD` refs.
+fn classify(
+	refs: &[RawRef<'_>],
+	remotes: &[Remote],
+	head: &Head,
+) -> (Vec<Branch>, Vec<Tag>, Vec<String>) {
 	let mut locals = Vec::new();
 	let mut remote_branches = Vec::new();
 	let mut tags = Vec::new();
+	let mut default_branches = Vec::new();
 	for r in refs {
 		if let Some(name) = r.name.strip_prefix("refs/heads/") {
 			let (ahead, behind, gone) = parse_track(r.track);
@@ -771,7 +1524,19 @@ fn classify(refs: &[RawRef<'_>], remotes: &[Remote], head: &Head) -> (Vec<Branch
 				current: head.branch() == Some(name),
 			});
 		} else if let Some(name) = r.name.strip_prefix("refs/remotes/") {
-			if r.symbolic {
+			if !r.symref.is_empty() {
+				let remote = remote_of(name, remotes);
+				if name
+					.strip_prefix(remote)
+					.is_some_and(|rest| rest == "/HEAD")
+					&& let Some(target_ref) = r.symref.strip_prefix("refs/remotes/")
+					&& let Some(short) = target_ref
+						.strip_prefix(remote)
+						.and_then(|rest| rest.strip_prefix('/'))
+					&& !short.is_empty()
+				{
+					default_branches.push(short.to_owned());
+				}
 				continue;
 			}
 			remote_branches.push(Branch {
@@ -802,8 +1567,10 @@ fn classify(refs: &[RawRef<'_>], remotes: &[Remote], head: &Head) -> (Vec<Branch
 	locals.sort_by(|a, b| a.name.cmp(&b.name));
 	remote_branches.sort_by(|a, b| a.name.cmp(&b.name));
 	tags.sort_by(|a, b| a.name.cmp(&b.name));
+	default_branches.sort();
+	default_branches.dedup();
 	locals.append(&mut remote_branches);
-	(locals, tags)
+	(locals, tags, default_branches)
 }
 
 /// The remote a remote-tracking branch (`origin/feature/x`) belongs to: the
@@ -905,18 +1672,41 @@ fn canonical(path: &Path) -> PathBuf {
 	fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Changed paths in the worktree at `path` (0 when git cannot read it).
-pub(crate) fn changes_in(repo: &Repo, path: &Path) -> usize {
+/// Parses `git status --porcelain` bytes into `(total_changes, diff_counts)`.
+pub fn parse_porcelain_counts(out: &[u8]) -> (usize, DiffCounts) {
+	let mut total = 0;
+	let mut counts = DiffCounts::default();
+	for line in out.split(|&b| b == b'\n') {
+		if line.len() < 2 {
+			continue;
+		}
+		total += 1;
+		let (x, y) = (line[0], line[1]);
+		let conflict = matches!((x, y), (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D'));
+		if conflict {
+			counts.modified += 1;
+		} else if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+			counts.renamed += 1;
+		} else if x == b'D' || y == b'D' {
+			counts.deleted += 1;
+		} else if (x == b'?' && y == b'?') || x == b'A' || y == b'A' {
+			counts.added += 1;
+		} else {
+			counts.modified += 1;
+		}
+	}
+	(total, counts)
+}
+
+/// Changed paths and per-change-type counts in the worktree at `path`.
+pub(crate) fn worktree_counts(repo: &Repo, path: &Path) -> (usize, DiffCounts) {
 	let args = ["status", "--porcelain"];
 	let Ok(mut command) = crate::base_command(&repo.config) else {
-		return 0;
+		return (0, DiffCounts::default());
 	};
 	command.arg("-C").arg(path).args(args);
-	crate::run(command, &repo.config.program, &args, None).map_or_default(|out| {
-		out.split(|&b| b == b'\n')
-			.filter(|line| !line.is_empty())
-			.count()
-	})
+	crate::run(command, &repo.config.program, &args, None)
+		.map_or_default(|out| parse_porcelain_counts(&out))
 }
 
 /// One `worktree list --porcelain` entry.
@@ -935,13 +1725,16 @@ fn parse_worktrees(out: &str) -> Vec<WorktreeEntry> {
 	for block in out.split("\n\n") {
 		let mut entry = WorktreeEntry {
 			worktree: Worktree {
-				name:    String::new(),
-				path:    PathBuf::new(),
-				branch:  None,
-				head:    None,
-				changes: 0,
-				locked:  false,
-				kind:    WorktreeKind::Linked,
+				name:          String::new(),
+				path:          PathBuf::new(),
+				branch:        None,
+				head:          None,
+				changes:       0,
+				diff_counts:   DiffCounts::default(),
+				locked:        false,
+				locked_reason: None,
+				prunable:      false,
+				kind:          WorktreeKind::Linked,
 			},
 			bare:     false,
 			prunable: false,
@@ -958,8 +1751,17 @@ fn parse_worktrees(out: &str) -> Vec<WorktreeEntry> {
 					entry.worktree.branch = Some(short.to_owned());
 				},
 				"bare" => entry.bare = true,
-				"locked" => entry.worktree.locked = true,
-				"prunable" => entry.prunable = true,
+				"locked" => {
+					entry.worktree.locked = true;
+					let reason = unquote(value);
+					if !reason.is_empty() {
+						entry.worktree.locked_reason = Some(reason);
+					}
+				},
+				"prunable" => {
+					entry.prunable = true;
+					entry.worktree.prunable = true;
+				},
 				_ => {},
 			}
 		}
@@ -1058,9 +1860,104 @@ fn unquote(text: &str) -> String {
 	String::from_utf8_lossy_owned(bytes)
 }
 
-/// Submodules from `git submodule status`.
-fn submodules(repo: &Repo) -> Result<Vec<Submodule>, GitError> {
-	Ok(parse_submodules(&repo.git(&["submodule", "status"])?))
+/// Submodules from `git submodule status`, enriched with `.gitmodules` URLs,
+/// missing-directory detection, and porcelain v2 `dirty`/`added` flags from
+/// the snapshot's single `git status --porcelain=v2 -z` output.
+fn submodules(repo: &Repo, porcelain_v2: &str) -> Result<Vec<Submodule>, GitError> {
+	let mut subs = parse_submodules(&repo.git(&["submodule", "status"])?);
+	if subs.is_empty() {
+		return Ok(subs);
+	}
+	let urls = parse_gitmodules_urls(&repo.root.join(".gitmodules"));
+	for sub in &mut subs {
+		if let Some(url) = urls.get(&sub.path) {
+			sub.url = Some(url.clone());
+		}
+		if sub.state != SubmoduleState::Uninitialized {
+			sub.deleted = !repo.root.join(&sub.path).exists();
+		}
+	}
+	apply_submodule_status(&mut subs, porcelain_v2);
+	Ok(subs)
+}
+
+/// Applies `git status --porcelain=v2 -z` submodule flags onto `subs`:
+/// index `A` marks `added`, and submodule state `S<c><m><u>` with tracked
+/// changes (`M`) or untracked files (`U`) marks `dirty`.
+fn apply_submodule_status(subs: &mut [Submodule], porcelain_v2: &str) {
+	let by_path: HashMap<String, usize> = subs
+		.iter()
+		.enumerate()
+		.map(|(i, s)| (s.path.clone(), i))
+		.collect();
+	let mut tokens = porcelain_v2.split('\0');
+	while let Some(entry) = tokens.next() {
+		let parsed = match entry.as_bytes().first() {
+			// 1 XY sub mH mI mW hH hI path
+			Some(b'1') => ordinary(entry, 9),
+			// 2 XY sub mH mI mW hH hI Xscore path, then origPath
+			Some(b'2') => {
+				let res = ordinary(entry, 10);
+				let _ = tokens.next();
+				res
+			},
+			// u XY sub m1 m2 m3 mW h1 h2 h3 path
+			Some(b'u') => ordinary(entry, 11),
+			_ => None,
+		};
+		let Some((xy, path, fields)) = parsed else {
+			continue;
+		};
+		let Some(&idx) = by_path.get(path) else {
+			continue;
+		};
+		if xy.first() == Some(&b'A') {
+			subs[idx].added = true;
+		}
+		let sub_state = fields[2].as_bytes();
+		if sub_state.first() == Some(&b'S')
+			&& (sub_state.get(2) == Some(&b'M') || sub_state.get(3) == Some(&b'U'))
+		{
+			subs[idx].dirty = true;
+		}
+	}
+}
+
+/// Extracts `path -> url` mappings from a `.gitmodules` file without spawning
+/// a subprocess.
+fn parse_gitmodules_urls(file: &Path) -> HashMap<String, String> {
+	let Ok(text) = fs::read_to_string(file) else {
+		return HashMap::default();
+	};
+	let mut map = HashMap::default();
+	let mut cur_path: Option<String> = None;
+	let mut cur_url: Option<String> = None;
+	let flush = |map: &mut HashMap<String, String>,
+	             cur_path: &mut Option<String>,
+	             cur_url: &mut Option<String>| {
+		if let (Some(p), Some(u)) = (cur_path.take(), cur_url.take()) {
+			map.insert(p, u);
+		} else {
+			*cur_path = None;
+			*cur_url = None;
+		}
+	};
+	for raw in text.lines() {
+		let line = raw.trim();
+		if line.starts_with('[') && line.ends_with(']') {
+			flush(&mut map, &mut cur_path, &mut cur_url);
+			continue;
+		}
+		if let Some((k, v)) = line.split_once('=') {
+			match k.trim() {
+				"path" => cur_path = Some(v.trim().to_owned()),
+				"url" => cur_url = Some(v.trim().to_owned()),
+				_ => {},
+			}
+		}
+	}
+	flush(&mut map, &mut cur_path, &mut cur_url);
+	map
 }
 
 /// Parses `git submodule status` lines (`+<oid> <path> (<describe>)`).
@@ -1080,22 +1977,222 @@ fn parse_submodules(out: &str) -> Vec<Submodule> {
 				Some((path, describe)) => (path, Some(describe.to_owned())),
 				None => (rest, None),
 			};
-			Some(Submodule { path: path.to_owned(), oid: oid.to_owned(), state, describe })
+			Some(Submodule {
+				path: path.to_owned(),
+				oid: oid.to_owned(),
+				state,
+				describe,
+				url: None,
+				dirty: false,
+				added: false,
+				deleted: false,
+			})
 		})
 		.collect()
 }
 
-/// Every commit id history is walked from: `HEAD`, branches, tag targets
-/// and linked worktree heads, deduplicated.
-fn tips<'a>(
+/// Maximum number of recently checked-out branches added by Smart Branches
+/// beyond `HEAD`, the default branch and active worktree branches.
+const SMART_RECENT_LIMIT: usize = 5;
+
+/// Tail bytes read from `logs/HEAD` when discovering recent checkouts.
+const HEAD_REFLOG_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Reads recently checked-out branch names (newest first) from `logs/HEAD`.
+fn read_recent_checkouts(git_dir: &Path) -> Vec<String> {
+	let path = git_dir.join("logs/HEAD");
+	let Ok(mut file) = fs::File::open(path) else {
+		return Vec::new();
+	};
+	if let Ok(meta) = file.metadata()
+		&& meta.len() > HEAD_REFLOG_TAIL_BYTES
+	{
+		let _ = file.seek(SeekFrom::Start(meta.len() - HEAD_REFLOG_TAIL_BYTES));
+	}
+	let mut bytes = Vec::new();
+	if file.read_to_end(&mut bytes).is_err() {
+		return Vec::new();
+	}
+	parse_recent_checkouts(&String::from_utf8_lossy(&bytes))
+}
+
+/// Parses `checkout: moving from <from> to <to>` reflog lines into distinct
+/// branch names, newest first.
+fn parse_recent_checkouts(reflog: &str) -> Vec<String> {
+	let mut seen: HashSet<String> = HashSet::default();
+	let mut out = Vec::new();
+	for line in reflog.lines().rev() {
+		let Some((_, message)) = line.split_once('\t') else {
+			continue;
+		};
+		let Some(rest) = message.strip_prefix("checkout: moving from ") else {
+			continue;
+		};
+		let Some((from, to)) = rest.split_once(" to ") else {
+			continue;
+		};
+		for name in [to.trim(), from.trim()] {
+			if !name.is_empty() && !is_oid(name) && seen.insert(name.to_owned()) {
+				out.push(name.to_owned());
+			}
+		}
+	}
+	out
+}
+
+/// Computes the set of full ref names auto-soloed by Smart Branches.
+///
+/// Includes `HEAD`'s branch (and its upstream), the default branch
+/// (`origin/HEAD` target, else `main`/`master`), linked worktree branches, and
+/// up to [`SMART_RECENT_LIMIT`] recently checked-out branches.
+pub fn smart_branches_set(
+	head: &Head,
+	branches: &[Branch],
+	worktrees: &[Worktree],
+	default_remote_head: Option<&str>,
+	recent_checkouts: &[String],
+) -> HashSet<String> {
+	let locals: HashMap<&str, &Branch> = branches
+		.iter()
+		.filter(|b| b.remote.is_none())
+		.map(|b| (b.name.as_str(), b))
+		.collect();
+	let remotes: HashSet<&str> = branches
+		.iter()
+		.filter(|b| b.remote.is_some())
+		.map(|b| b.name.as_str())
+		.collect();
+	let mut out: HashSet<String> = HashSet::default();
+	let add_local = |name: &str, out: &mut HashSet<String>| {
+		if let Some(b) = locals.get(name) {
+			out.insert(b.full_name());
+			if let Some(up) = &b.upstream
+				&& remotes.contains(up.as_str())
+			{
+				out.insert(format!("refs/remotes/{up}"));
+			}
+		}
+	};
+
+	if let Some(cur) = head.branch() {
+		add_local(cur, &mut out);
+	}
+	if let Some(sym) = default_remote_head
+		&& let Some(rem_name) = sym.strip_prefix("refs/remotes/")
+	{
+		if remotes.contains(rem_name) {
+			out.insert(sym.to_owned());
+		}
+		if let Some(b) = branches
+			.iter()
+			.find(|b| b.remote.is_some() && b.name == rem_name)
+		{
+			add_local(b.short(), &mut out);
+		}
+	}
+	if locals.contains_key("main") {
+		add_local("main", &mut out);
+		if remotes.contains("origin/main") {
+			out.insert(String::from("refs/remotes/origin/main"));
+		}
+	} else if locals.contains_key("master") {
+		add_local("master", &mut out);
+		if remotes.contains("origin/master") {
+			out.insert(String::from("refs/remotes/origin/master"));
+		}
+	} else if remotes.contains("origin/main") {
+		out.insert(String::from("refs/remotes/origin/main"));
+	} else if remotes.contains("origin/master") {
+		out.insert(String::from("refs/remotes/origin/master"));
+	}
+	for wt in worktrees {
+		if let Some(branch) = wt.branch.as_deref() {
+			add_local(branch, &mut out);
+		}
+	}
+	let mut recent_added = 0usize;
+	for name in recent_checkouts {
+		if recent_added >= SMART_RECENT_LIMIT {
+			break;
+		}
+		if locals.contains_key(name.as_str()) {
+			let full = format!("refs/heads/{name}");
+			if !out.contains(&full) {
+				add_local(name, &mut out);
+				recent_added += 1;
+			}
+		}
+	}
+	out
+}
+
+/// Filters `head`, `branches`, `tags` and `worktrees` for the commit-graph
+/// rev-walk and row labels according to `visibility`.
+fn visible_refs<'a>(
+	visibility: &RefVisibility,
 	head: &'a Head,
 	branches: &'a [Branch],
 	tags: &'a [Tag],
 	worktrees: &'a [Worktree],
+	smart_set: Option<&HashSet<String>>,
+) -> (bool, Vec<&'a Branch>, Vec<&'a Tag>, Vec<&'a Worktree>) {
+	if !visibility.is_filtered() {
+		return (true, branches.iter().collect(), tags.iter().collect(), worktrees.iter().collect());
+	}
+	let is_soloing = visibility.is_soloing();
+	let vis_branches: Vec<&'a Branch> = branches
+		.iter()
+		.filter(|b| visibility.is_branch_visible(b, smart_set))
+		.collect();
+	let vis_tags: Vec<&'a Tag> = tags
+		.iter()
+		.filter(|t| visibility.is_tag_visible(t))
+		.collect();
+	let include_head = match head {
+		Head::Branch { name, .. } => {
+			if is_soloing {
+				let full = format!("refs/heads/{name}");
+				visibility.is_ref_soloed(&full, None)
+					|| (visibility.smart_branches && smart_set.is_some_and(|set| set.contains(&full)))
+			} else {
+				true
+			}
+		},
+		Head::Detached { .. } => {
+			!is_soloing
+				|| visibility.smart_branches
+				|| visibility.solo_refs.iter().any(|r| r == "HEAD")
+		},
+	};
+	let vis_worktrees: Vec<&'a Worktree> = worktrees
+		.iter()
+		.filter(|w| match w.branch.as_deref() {
+			Some(name) => {
+				let full = format!("refs/heads/{name}");
+				let soloed = visibility.is_ref_soloed(&full, None)
+					|| (visibility.smart_branches && smart_set.is_some_and(|set| set.contains(&full)));
+				let hidden = visibility.is_ref_hidden(&full, None, false);
+				RefVisibility::ref_visible(is_soloing, soloed, hidden)
+			},
+			None => !is_soloing || visibility.smart_branches,
+		})
+		.collect();
+	(include_head, vis_branches, vis_tags, vis_worktrees)
+}
+
+/// Every commit id history is walked from: `HEAD` (when `include_head`),
+/// visible branches, tag targets and linked worktree heads, deduplicated.
+fn tips<'a>(
+	include_head: bool,
+	head: &'a Head,
+	branches: &[&'a Branch],
+	tags: &[&'a Tag],
+	worktrees: &[&'a Worktree],
 ) -> Vec<&'a str> {
 	let mut seen = HashSet::default();
-	head
-		.oid()
+	include_head
+		.then(|| head.oid())
+		.flatten()
 		.into_iter()
 		.chain(branches.iter().map(|b| b.target.as_str()))
 		.chain(tags.iter().map(|t| t.target.as_str()))
@@ -1123,6 +2220,39 @@ fn history(repo: &Repo, tips: &[&str], limit: usize) -> Result<(Vec<Commit>, boo
 	Ok((commits, has_more))
 }
 
+/// Extracts co-author display names from `Co-authored-by: Name <email>`
+/// trailers in a commit message body (case-insensitive, deduplicated).
+pub fn parse_co_authors(body: &str) -> Vec<String> {
+	let mut out = Vec::new();
+	for line in body.lines() {
+		let trimmed = line.trim();
+		let Some(prefix) = trimmed.get(..15) else {
+			continue;
+		};
+		if !prefix.eq_ignore_ascii_case("co-authored-by:") {
+			continue;
+		}
+		let rest = trimmed[15..].trim();
+		let Some((name, email_rest)) = rest.split_once('<') else {
+			continue;
+		};
+		let Some((email, _)) = email_rest.split_once('>') else {
+			continue;
+		};
+		let name = name.trim();
+		if name.is_empty() || email.trim().is_empty() {
+			continue;
+		}
+		if !out
+			.iter()
+			.any(|existing: &String| existing.eq_ignore_ascii_case(name))
+		{
+			out.push(name.to_owned());
+		}
+	}
+	out
+}
+
 /// Parses [`LOG_FORMAT`] output (labels empty, `local` false).
 fn parse_log(out: &str) -> Vec<Commit> {
 	let fields: Vec<&str> = out.split('\0').collect();
@@ -1133,20 +2263,22 @@ fn parse_log(out: &str) -> Vec<Commit> {
 		.filter_map(|f| {
 			let id = f[0].trim_start_matches('\n');
 			(!id.is_empty()).then(|| Commit {
-				id:      id.to_owned(),
-				parents: f[1].split_whitespace().map(str::to_owned).collect(),
-				author:  f[2].to_owned(),
-				email:   f[3].to_owned(),
-				time:    f[4].trim().parse().unwrap_or(0),
-				subject: f[5].to_owned(),
-				summary: f[6]
+				id:         id.to_owned(),
+				parents:    f[1].split_whitespace().map(str::to_owned).collect(),
+				author:     f[2].to_owned(),
+				email:      f[3].to_owned(),
+				time:       f[4].trim().parse().unwrap_or(0),
+				subject:    f[5].to_owned(),
+				summary:    f[6]
 					.lines()
 					.map(str::trim)
 					.find(|l| !l.is_empty())
 					.unwrap_or_default()
 					.to_owned(),
-				refs:    Vec::new(),
-				local:   false,
+				refs:       Vec::new(),
+				local:      false,
+				signature:  None,
+				co_authors: parse_co_authors(f[6]),
 			})
 		})
 		.collect()
@@ -1186,6 +2318,33 @@ fn mark_local(commits: &mut [Commit], unpushed: Option<&HashSet<String>>) {
 	}
 }
 
+/// Whether `label` matches `pinned` (a full ref name like `refs/heads/main`).
+fn is_label_pinned(label: &RefLabel, pinned: Option<&str>) -> bool {
+	let Some(pinned) = pinned else {
+		return false;
+	};
+	match label.kind {
+		RefKind::Branch => {
+			(label.local
+				&& pinned
+					.strip_prefix("refs/heads/")
+					.is_some_and(|n| n == label.name))
+				|| label.remotes.iter().any(|r| {
+					pinned
+						.strip_prefix("refs/remotes/")
+						.and_then(|rest| rest.strip_prefix(r.as_str()))
+						.and_then(|rest| rest.strip_prefix('/'))
+						.is_some_and(|n| n == label.name)
+				})
+		},
+		RefKind::Tag => pinned
+			.strip_prefix("refs/tags/")
+			.is_some_and(|n| n == label.name),
+		RefKind::Head => pinned == "HEAD",
+		RefKind::Worktree => false,
+	}
+}
+
 /// Attaches ref labels: detached `HEAD`, branches (a local and the
 /// same-named remote-tracking branches at one commit share a label), tags,
 /// linked worktrees.
@@ -1195,10 +2354,12 @@ fn mark_local(commits: &mut [Commit], unpushed: Option<&HashSet<String>>) {
 /// on one commit took 2.6 s scanning that commit's labels one by one.
 fn label(
 	commits: &mut [Commit],
+	include_head: bool,
 	head: &Head,
-	branches: &[Branch],
-	tags: &[Tag],
-	worktrees: &[Worktree],
+	branches: &[&Branch],
+	tags: &[&Tag],
+	worktrees: &[&Worktree],
+	pinned_branch: Option<&str>,
 ) {
 	let index: HashMap<&str, usize> = commits
 		.iter()
@@ -1216,7 +2377,8 @@ fn label(
 		head,
 		checkout: false,
 	};
-	if let Head::Detached { oid } = head
+	if include_head
+		&& let Head::Detached { oid } = head
 		&& let Some(&i) = index.get(oid.as_str())
 	{
 		at[i].push(new(RefKind::Head, "HEAD", false, true));
@@ -1257,9 +2419,10 @@ fn label(
 		labels.sort_by_key(|l| match l.kind {
 			RefKind::Head => 0,
 			RefKind::Branch if l.head => 1,
-			RefKind::Branch => 2,
-			RefKind::Tag => 3,
-			RefKind::Worktree => 4,
+			RefKind::Branch | RefKind::Tag if is_label_pinned(l, pinned_branch) => 2,
+			RefKind::Branch => 3,
+			RefKind::Tag => 4,
+			RefKind::Worktree => 5,
 		});
 		commit.refs = labels;
 	}
@@ -1301,11 +2464,18 @@ impl UntrackedBudget {
 /// files. The in-process index-vs-HEAD diff missed most staged paths on a live
 /// index-v4 worktree.
 fn working(repo: &Repo) -> Result<Working, GitError> {
+	working_with_porcelain(repo).map(|(working, _)| working)
+}
+
+/// Like [`working`], also returning the raw `status --porcelain=v2 -z` output
+/// so [`submodules`] can extract submodule `dirty`/`added` flags without
+/// spawning a second `git status`.
+fn working_with_porcelain(repo: &Repo) -> Result<(Working, String), GitError> {
 	let out = repo.git_bytes(&["status", "--porcelain=v2", "-z", "--untracked-files=all"], None)?;
+	let porcelain = String::from_utf8_lossy_owned(out);
 	// Paths git itself just listed join the root unchecked ([`Repo::abs`]
 	// stats every folder on the way, on each refresh).
-	let mut working =
-		parse_status(&String::from_utf8_lossy(&out), |path| worktree_stat(&repo.root.join(path)));
+	let mut working = parse_status(&porcelain, |path| worktree_stat(&repo.root.join(path)));
 	if !working.files.is_empty() {
 		let stats = |cached: bool| -> HashMap<String, (u32, u32)> {
 			let files: Vec<String> = working
@@ -1353,7 +2523,7 @@ fn working(repo: &Repo) -> Result<Working, GitError> {
 			};
 		}
 	}
-	Ok(working)
+	Ok((working, porcelain))
 }
 
 /// Counts a new file against an empty base without spawning git per path,
@@ -1541,30 +2711,60 @@ const fn status_change(letter: u8) -> Option<Change> {
 	})
 }
 
-/// The operation git stopped in, from marker files in `git_dir`, with the
-/// unmerged paths of `working` as its conflicts. A `git am` session
-/// (`rebase-apply/applying`) is not one of these.
-fn operation(git_dir: &Path, working: &Working) -> Option<Operation> {
+/// Reads the first hex object id line from `git_dir/name`, if present.
+fn read_oid(git_dir: &Path, name: &str) -> Option<String> {
+	let text = fs::read_to_string(git_dir.join(name)).ok()?;
+	let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+	((line.len() == 40 || line.len() == 64) && line.bytes().all(|b| b.is_ascii_hexdigit()))
+		.then(|| line.to_owned())
+}
+
+/// The operation git is stopped in, from marker files in `git_dir`. A `git
+/// am` session (`rebase-apply/applying`) is not one of these.
+pub(crate) fn operation_kind(git_dir: &Path) -> Option<OperationKind> {
 	let marker = |name: &str| git_dir.join(name).exists();
-	let kind =
-		if marker("rebase-merge") || (marker("rebase-apply") && !marker("rebase-apply/applying")) {
-			OperationKind::Rebase
-		} else if marker("MERGE_HEAD") {
-			OperationKind::Merge
-		} else if marker("CHERRY_PICK_HEAD") {
-			OperationKind::CherryPick
-		} else if marker("REVERT_HEAD") {
-			OperationKind::Revert
-		} else {
-			return None;
-		};
+	if marker("rebase-merge") || (marker("rebase-apply") && !marker("rebase-apply/applying")) {
+		return Some(OperationKind::Rebase);
+	}
+	if marker("MERGE_HEAD") {
+		return Some(OperationKind::Merge);
+	}
+	if marker("CHERRY_PICK_HEAD") {
+		return Some(OperationKind::CherryPick);
+	}
+	if marker("REVERT_HEAD") {
+		return Some(OperationKind::Revert);
+	}
+	// Between two commits of a series, after a conflict was finished with a
+	// plain commit, only the sequencer's list says that more are to come.
+	let todo = fs::read_to_string(git_dir.join("sequencer/todo")).ok()?;
+	match todo.split_whitespace().next()? {
+		"pick" => Some(OperationKind::CherryPick),
+		"revert" => Some(OperationKind::Revert),
+		_ => None,
+	}
+}
+
+/// The operation git stopped in, with the unmerged paths of `working` as its
+/// conflicts.
+fn operation(git_dir: &Path, working: &Working) -> Option<Operation> {
+	let kind = operation_kind(git_dir)?;
+	let incoming = match kind {
+		OperationKind::Rebase => read_oid(git_dir, "REBASE_HEAD")
+			.or_else(|| read_oid(git_dir, "rebase-merge/stopped-sha"))
+			.or_else(|| read_oid(git_dir, "rebase-merge/orig-head"))
+			.or_else(|| read_oid(git_dir, "rebase-apply/orig-head")),
+		OperationKind::Merge => read_oid(git_dir, "MERGE_HEAD"),
+		OperationKind::CherryPick => read_oid(git_dir, "CHERRY_PICK_HEAD"),
+		OperationKind::Revert => read_oid(git_dir, "REVERT_HEAD"),
+	};
 	let conflicts = working
 		.files
 		.iter()
 		.filter(|f| f.staged == Some(Change::Conflicted) || f.unstaged == Some(Change::Conflicted))
 		.map(|f| f.path.clone())
 		.collect();
-	Some(Operation { kind, conflicts })
+	Some(Operation { kind, conflicts, incoming })
 }
 
 /// What `id` is compared against: its first parent, or the empty tree for a
@@ -1603,6 +2803,7 @@ fn parse_changes(out: &str) -> Vec<FileChange> {
 	let mut index: HashMap<String, usize> = HashMap::default();
 	let mut tokens = out.split('\0');
 	while let Some(token) = tokens.next() {
+		let token = token.trim_start_matches('\n');
 		if let Some(raw) = token.strip_prefix(':') {
 			let stamp = stable_hash(raw.as_bytes());
 			let status = raw.rsplit(' ').next().unwrap_or_default();
@@ -1763,6 +2964,13 @@ mod tests {
 			}
 			let repo = Repo::open(&dir, GitConfig::default()).unwrap();
 			Self { base, repo, clock: AtomicU32::new(0) }
+		}
+
+		/// A fresh repository with one initial commit on `main`.
+		fn with_commit() -> Self {
+			let t = Self::new();
+			t.commit("init.txt", "init\n", "initial");
+			t
 		}
 
 		/// Runs git in the worktree with a fresh fixed timestamp.
@@ -2108,7 +3316,7 @@ mod tests {
 		fs::write(path.join("b.txt"), "edited\n").unwrap();
 		f.set_changed("agent", &["b.txt"]);
 
-		let s = graph_in(&f.repo, 100, &mut f.checkouts())
+		let s = graph_in(&f.repo, 100, &RefVisibility::default(), &mut f.checkouts())
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -2143,7 +3351,7 @@ mod tests {
 		commit(&path, "b.txt", "two\n");
 		// The snapshot fetches the commit, moving a tracking ref: its digest
 		// is of the refs after, or every refresh would read it all again.
-		let s = graph_in(&f.repo, 10, &mut f.checkouts())
+		let s = graph_in(&f.repo, 10, &RefVisibility::default(), &mut f.checkouts())
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -2207,9 +3415,9 @@ mod tests {
 		let t = TempRepo::new();
 		t.commit("c.txt", "base\n", "base");
 		t.git(&["checkout", "-q", "-b", "feature"]);
-		t.commit("c.txt", "theirs\n", "theirs");
+		let theirs = t.commit("c.txt", "theirs\n", "theirs");
 		t.git(&["checkout", "-q", "main"]);
-		t.commit("c.txt", "ours\n", "ours");
+		let ours = t.commit("c.txt", "ours\n", "ours");
 		let out = Command::new("git")
 			.arg("-C")
 			.arg(&t.repo.root)
@@ -2227,7 +3435,12 @@ mod tests {
 		let operation = operation.unwrap();
 		assert_eq!(operation.kind, OperationKind::Merge);
 		assert_eq!(operation.conflicts, ["c.txt"]);
-		assert_eq!(snapshot(&t.repo, 10).unwrap().operation, Some(operation));
+		assert_eq!(operation.incoming.as_deref(), Some(theirs.as_str()));
+
+		let snap = snapshot(&t.repo, 10).unwrap();
+		assert_eq!(snap.operation, Some(operation));
+		assert_eq!(snap.wip_node_type(), Some(graph::WipNodeType::MergeConflict));
+		assert_eq!(snap.wip_parents(), vec![ours.as_str(), theirs.as_str()]);
 
 		t.git(&["merge", "--abort"]);
 		assert!(status(&t.repo).unwrap().1.is_none());
@@ -2251,11 +3464,64 @@ mod tests {
 			assert!(!out.status.success());
 		};
 		failed(&["cherry-pick", &pick]);
-		assert_eq!(status(&t.repo).unwrap().1.unwrap().kind, OperationKind::CherryPick);
+		let cp = status(&t.repo).unwrap().1.unwrap();
+		assert_eq!(cp.kind, OperationKind::CherryPick);
+		assert_eq!(cp.incoming.as_deref(), Some(pick.as_str()));
 		t.git(&["cherry-pick", "--abort"]);
 		t.commit("c.txt", "later\n", "later");
 		failed(&["revert", "--no-edit", &ours]);
-		assert_eq!(status(&t.repo).unwrap().1.unwrap().kind, OperationKind::Revert);
+		let rev = status(&t.repo).unwrap().1.unwrap();
+		assert_eq!(rev.kind, OperationKind::Revert);
+		assert_eq!(rev.incoming.as_deref(), Some(ours.as_str()));
+	}
+
+	#[test]
+	fn a_stopped_rebase_is_an_operation_whatever_its_steps() {
+		let t = TempRepo::new();
+		t.commit("c.txt", "base\n", "base");
+		t.git(&["checkout", "-q", "-b", "feature"]);
+		let feature_tip = t.commit("c.txt", "feature\n", "feature");
+		t.git(&["checkout", "-q", "main"]);
+		let main_tip = t.commit("c.txt", "main\n", "main");
+		t.git(&["checkout", "-q", "feature"]);
+		let out = Command::new("git")
+			.arg("-C")
+			.arg(&t.repo.root)
+			.args(["rebase", "main"])
+			.output()
+			.unwrap();
+		assert!(!out.status.success());
+
+		let snap = snapshot(&t.repo, 10).unwrap();
+		let op = snap.operation.as_ref().unwrap();
+		assert_eq!(op.kind, OperationKind::Rebase);
+		assert_eq!(op.incoming.as_deref(), Some(feature_tip.as_str()));
+		assert_eq!(snap.wip_node_type(), Some(graph::WipNodeType::MergeConflict));
+		assert_eq!(snap.wip_parents(), vec![main_tip.as_str(), feature_tip.as_str()]);
+
+		let git_dir = t.repo.git_dir().unwrap();
+		fs::write(git_dir.join("rebase-merge/git-rebase-todo"), "fixup deadbeef msg\n").unwrap();
+		let snap = snapshot(&t.repo, 10).unwrap();
+		assert_eq!(snap.operation.as_ref().unwrap().kind, OperationKind::Rebase);
+		assert_eq!(snap.wip_node_type(), Some(graph::WipNodeType::MergeConflict));
+
+		t.git(&["rebase", "--abort"]);
+		assert!(status(&t.repo).unwrap().1.is_none());
+
+		// The apply backend's `rebase-apply/` (without `applying`) is one too.
+		let apply_dir = git_dir.join("rebase-apply");
+		fs::create_dir_all(&apply_dir).unwrap();
+		fs::write(apply_dir.join("orig-head"), format!("{feature_tip}\n")).unwrap();
+		let snap = snapshot(&t.repo, 10).unwrap();
+		let op = snap.operation.as_ref().unwrap();
+		assert_eq!(op.kind, OperationKind::Rebase);
+		assert_eq!(op.incoming.as_deref(), Some(feature_tip.as_str()));
+		assert_eq!(snap.wip_node_type(), Some(graph::WipNodeType::WorkDirChanges));
+
+		// `rebase-apply/applying` is a `git am` session, not a rebase operation.
+		fs::write(apply_dir.join("applying"), "").unwrap();
+		assert!(status(&t.repo).unwrap().1.is_none());
+		fs::remove_dir_all(&apply_dir).unwrap();
 	}
 
 	#[test]
@@ -2367,10 +3633,27 @@ mod tests {
 		let renamed = t.head();
 		let edited = t.commit("new.txt", &format!("{content}line five\n"), "edit");
 
-		let history = file_history(&t.repo, "new.txt", 10).unwrap();
-		let ids: Vec<_> = history.iter().map(|c| c.id.as_str()).collect();
+		let history = file_history_detail(&t.repo, "new.txt", 10).unwrap();
+		let ids: Vec<_> = history.commits.iter().map(|c| c.id.as_str()).collect();
 		assert_eq!(ids, [edited.as_str(), &renamed, &created]);
-		assert!(history.iter().all(|c| c.refs.is_empty() && c.local));
+		assert_eq!(history.changes, [
+			Some(Change::Modified),
+			Some(Change::Renamed),
+			Some(Change::Added),
+		]);
+		assert_eq!(history.paths, [
+			(String::from("new.txt"), None),
+			(String::from("new.txt"), Some(String::from("old.txt"))),
+			(String::from("old.txt"), None),
+		]);
+		assert!(!history.has_more);
+		assert!(history.commits.iter().all(|c| c.refs.is_empty() && c.local));
+
+		let paged = file_history_detail(&t.repo, "new.txt", 1).unwrap();
+		assert_eq!(paged.commits.len(), 1);
+		assert_eq!(paged.changes, [Some(Change::Modified)]);
+		assert_eq!(paged.paths, [(String::from("new.txt"), None)]);
+		assert!(paged.has_more);
 		assert_eq!(file_history(&t.repo, "new.txt", 1).unwrap().len(), 1);
 		assert!(
 			file_history(&TempRepo::new().repo, "x", 10)
@@ -2574,6 +3857,39 @@ mod tests {
 	}
 
 	#[test]
+	fn submodule_porcelain_sets_dirty_and_added_flags() {
+		use crate::refs::SubmoduleStatus;
+
+		let oid = "1".repeat(40);
+		let status_out = format!(
+			" {oid} lib/clean\n {oid} lib/dirty-tracked\n {oid} lib/dirty-untracked\n+{oid} \
+			 lib/out-of-sync\n {oid} lib/added-init\n-{oid} lib/added-uninit\n"
+		);
+		let mut subs = parse_submodules(&status_out);
+		let porcelain = [
+			format!("1 .M S.M. 160000 160000 160000 {oid} {oid} lib/dirty-tracked"),
+			format!("1 .M S..U 160000 160000 160000 {oid} {oid} lib/dirty-untracked"),
+			format!("1 .M SC.. 160000 160000 160000 {oid} {oid} lib/out-of-sync"),
+			format!("1 A. S... 000000 160000 160000 {} {oid} lib/added-init", "0".repeat(40)),
+			format!("1 A. S... 000000 160000 160000 {} {oid} lib/added-uninit", "0".repeat(40)),
+		]
+		.join("\0");
+		apply_submodule_status(&mut subs, &porcelain);
+		let got: Vec<_> = subs
+			.iter()
+			.map(|s| (s.path.as_str(), s.dirty, s.added, s.detailed_status()))
+			.collect();
+		assert_eq!(got, [
+			("lib/clean", false, false, SubmoduleStatus::InSync),
+			("lib/dirty-tracked", true, false, SubmoduleStatus::Dirty),
+			("lib/dirty-untracked", true, false, SubmoduleStatus::Dirty),
+			("lib/out-of-sync", false, false, SubmoduleStatus::OutOfSync),
+			("lib/added-init", false, true, SubmoduleStatus::AddedInitialized),
+			("lib/added-uninit", false, true, SubmoduleStatus::AddedUninitialized),
+		]);
+	}
+
+	#[test]
 	fn quoted_paths_unquote() {
 		assert_eq!(unquote("/plain path"), "/plain path");
 		assert_eq!(unquote(r#""/a\tb\"c\303\274""#), "/a\tb\"cü");
@@ -2583,15 +3899,17 @@ mod tests {
 	fn label_merges_many_branches_on_one_commit_and_skips_unloaded_commits() {
 		const N: usize = 2_000;
 		let commit = |id: &str| Commit {
-			id:      id.to_owned(),
-			subject: String::new(),
-			summary: String::new(),
-			author:  String::new(),
-			email:   String::new(),
-			time:    0,
-			parents: Vec::new(),
-			refs:    Vec::new(),
-			local:   false,
+			id:         id.to_owned(),
+			subject:    String::new(),
+			summary:    String::new(),
+			author:     String::new(),
+			email:      String::new(),
+			time:       0,
+			parents:    Vec::new(),
+			refs:       Vec::new(),
+			local:      false,
+			signature:  None,
+			co_authors: Vec::new(),
 		};
 		let (a, b, off) = ("a".repeat(40), "b".repeat(40), "f".repeat(40));
 		let mut commits = vec![commit(&a), commit(&b)];
@@ -2623,15 +3941,29 @@ mod tests {
 		};
 		let tags = [tag("v2", &a), tag("v1", &a), tag("old", &off)];
 		let worktree = Worktree {
-			name:    "wt".into(),
-			path:    "/wt".into(),
-			branch:  None,
-			head:    Some(a.clone()),
-			changes: 0,
-			locked:  false,
-			kind:    WorktreeKind::Checkout,
+			name:          "wt".into(),
+			path:          "/wt".into(),
+			branch:        None,
+			head:          Some(a.clone()),
+			changes:       0,
+			diff_counts:   DiffCounts::default(),
+			locked:        false,
+			locked_reason: None,
+			prunable:      false,
+			kind:          WorktreeKind::Checkout,
 		};
-		label(&mut commits, &Head::Detached { oid: a.clone() }, &branches, &tags, &[worktree]);
+		let branch_refs: Vec<&Branch> = branches.iter().collect();
+		let tag_refs: Vec<&Tag> = tags.iter().collect();
+		let worktree_refs = [&worktree];
+		label(
+			&mut commits,
+			true,
+			&Head::Detached { oid: a.clone() },
+			&branch_refs,
+			&tag_refs,
+			&worktree_refs,
+			None,
+		);
 
 		let new = |kind, name: &str, local, remotes: &[&str], head| RefLabel {
 			kind,
@@ -2664,6 +3996,12 @@ mod tests {
 		expected.push(wt);
 		assert_eq!(commits[0].refs, expected);
 		assert_eq!(commits[1].refs, [new(RefKind::Branch, "n1", false, &both, false)]);
+
+		// Detached HEAD label is omitted when include_head is false (e.g.
+		// soloing another branch whose ancestry contains the detached commit).
+		commits[0].refs.clear();
+		label(&mut commits[..1], false, &Head::Detached { oid: a }, &[], &[], &[], None);
+		assert!(commits[0].refs.is_empty(), "detached HEAD chip must respect include_head");
 	}
 
 	#[test]
@@ -2685,5 +4023,528 @@ mod tests {
 		// Out of files.
 		assert_eq!(stat("a.txt"), None);
 		assert_eq!((budget.files, budget.bytes), (0, 0));
+	}
+
+	#[test]
+	fn commit_template_parsing_strips_comments_and_scissors() {
+		assert_eq!(parse_commit_template("# only comments\n# second\n\n"), None);
+		let raw = "# Header comment\nfeat(ui): add template\n\n# Body hint\nDetails here.\n# \
+		           ------------------------ >8 ------------------------\nIgnored diff\n";
+		assert_eq!(
+			parse_commit_template(raw),
+			Some((String::from("feat(ui): add template"), String::from("Details here.")))
+		);
+	}
+
+	#[test]
+	fn commit_template_resolves_relative_and_home_paths() {
+		let root = Path::new("/repo/work");
+		assert_eq!(
+			resolve_template_path(root, ".gitmessage"),
+			PathBuf::from("/repo/work/.gitmessage")
+		);
+		assert_eq!(resolve_template_path(root, "/etc/gitmessage"), PathBuf::from("/etc/gitmessage"));
+		if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+			assert_eq!(
+				resolve_template_path(root, "~/.gitmessage"),
+				PathBuf::from(home).join(".gitmessage")
+			);
+		}
+	}
+
+	#[test]
+	fn snapshot_reads_commit_template_gpgsign_and_pending_merge_msg() {
+		let t = TempRepo::new();
+		t.commit("a.txt", "a\n", "init");
+		t.write(".gitmessage", "# Comment\nchore: from template\n\nTemplate body\n");
+		t.git(&["config", "commit.template", ".gitmessage"]);
+		t.git(&["config", "commit.gpgsign", "true"]);
+
+		let snap = snapshot(&t.repo, 10).unwrap();
+		assert!(snap.commit_gpgsign);
+		assert_eq!(
+			snap.commit_template,
+			Some((String::from("chore: from template"), String::from("Template body")))
+		);
+
+		// Pending MERGE_MSG takes precedence over commit.template during a merge.
+		let git_dir = t.repo.git_dir().unwrap();
+		let head = t.git(&["rev-parse", "HEAD"]);
+		std::fs::write(git_dir.join("MERGE_HEAD"), format!("{}\n", head.trim())).unwrap();
+		std::fs::write(git_dir.join("MERGE_MSG"), "Merge branch 'feat'\n\n# Conflicts:\n#\ta.txt\n")
+			.unwrap();
+		let (_, _, pending) = status_with_template(&t.repo, Some(".gitmessage")).unwrap();
+		assert_eq!(pending, Some((String::from("Merge branch 'feat'"), String::new())));
+
+		// Oversized `commit.template` is capped to 64 KiB.
+		let _ = std::fs::remove_file(git_dir.join("MERGE_HEAD"));
+		let _ = std::fs::remove_file(git_dir.join("MERGE_MSG"));
+		let oversized = format!("oversized subject\n\n{}", "x".repeat(128 * 1024));
+		t.write(".gitmessage", &oversized);
+		let (_, _, capped) = status_with_template(&t.repo, Some(".gitmessage")).unwrap();
+		let (subject, body) = capped.expect("capped template");
+		assert_eq!(subject, "oversized subject");
+		assert!(body.len() <= 64 * 1024, "body must be capped to 64 KiB: {}", body.len());
+	}
+
+	#[test]
+	fn stale_commit_editmsg_is_not_loaded_during_rebase() {
+		let t = TempRepo::new();
+		t.commit("a.txt", "a\n", "init");
+		let git_dir = t.repo.git_dir().unwrap();
+		std::fs::write(git_dir.join("COMMIT_EDITMSG"), "stale previous commit\n").unwrap();
+		std::fs::create_dir_all(git_dir.join("rebase-merge")).unwrap();
+
+		let (_, op, template) = status_with_template(&t.repo, None).unwrap();
+		assert_eq!(op.as_ref().map(|o| o.kind), Some(OperationKind::Rebase));
+		assert_eq!(template, None, "stale COMMIT_EDITMSG must not prefill during rebase");
+
+		// A real rebase-merge/message takes precedence when present.
+		std::fs::write(git_dir.join("rebase-merge/message"), "feat: rebased commit\n\nRebase body\n")
+			.unwrap();
+		let (_, _, rebase_msg) = status_with_template(&t.repo, None).unwrap();
+		assert_eq!(
+			rebase_msg,
+			Some((String::from("feat: rebased commit"), String::from("Rebase body")))
+		);
+	}
+
+	#[test]
+	fn parse_log_and_detail_format_omit_signatures_for_in_process_speed() {
+		assert!(
+			!LOG_FORMAT.contains("%G"),
+			"LOG_FORMAT must not invoke gpg/ssh verification per commit"
+		);
+		assert!(
+			!DETAIL_FORMAT.contains("%G"),
+			"DETAIL_FORMAT must stay 9-field so commit_detail runs in-process without gpg forks"
+		);
+
+		let a = "a".repeat(40);
+		let b = "b".repeat(40);
+		let c = "c".repeat(40);
+		let d = "d".repeat(40);
+		let fields = [
+			a.as_str(),
+			b.as_str(),
+			"Ada",
+			"ada@example.com",
+			"1700000000",
+			"signed gpg",
+			"body line",
+			b.as_str(),
+			c.as_str(),
+			"Linus",
+			"linus@example.com",
+			"1700000001",
+			"signed ssh",
+			"",
+			d.as_str(),
+			"",
+			"Grace",
+			"grace@example.com",
+			"1700000002",
+			"unsigned",
+			"",
+		];
+		let raw = format!("{}\0", fields.join("\0"));
+		let commits = parse_log(&raw);
+		assert_eq!(commits.len(), 3);
+		assert_eq!(commits[0].subject, "signed gpg");
+		assert_eq!(commits[0].summary, "body line");
+		assert!(commits[0].signature.is_none());
+		assert_eq!(commits[1].subject, "signed ssh");
+		assert!(commits[1].signature.is_none());
+		assert_eq!(commits[2].subject, "unsigned");
+		assert!(commits[2].signature.is_none());
+
+		let gpg = Signature::parse("G", "Ada <ada@example.com>", "KEY123", "FP123456")
+			.expect("gpg signature");
+		assert_eq!(gpg.status, crate::model::SignatureStatus::Good);
+		assert!(!gpg.is_ssh());
+		assert_eq!(gpg.signer, "Ada <ada@example.com>");
+		assert_eq!(gpg.key_id, "KEY123");
+		assert_eq!(gpg.fingerprint, "FP123456");
+
+		let ssh = Signature::parse("G", "linus@example.com", "", "SHA256:abcdef0123456789")
+			.expect("ssh signature");
+		assert_eq!(ssh.status, crate::model::SignatureStatus::Good);
+		assert!(ssh.is_ssh());
+		assert_eq!(ssh.signer, "linus@example.com");
+		assert_eq!(ssh.key_id, "");
+		assert_eq!(ssh.fingerprint, "SHA256:abcdef0123456789");
+
+		assert!(Signature::parse("N", "", "", "").is_none());
+	}
+
+	#[test]
+	fn aggregate_changes_combines_non_contiguous_commits() {
+		let c1 = (String::from("1111111111111111111111111111111111111111"), vec![FileChange {
+			path:     "src/lib.rs".into(),
+			old_path: None,
+			change:   Change::Added,
+			adds:     10,
+			dels:     0,
+			binary:   false,
+			stamp:    1,
+		}]);
+		let c2 = (String::from("2222222222222222222222222222222222222222"), vec![
+			FileChange {
+				path:     "src/lib.rs".into(),
+				old_path: None,
+				change:   Change::Modified,
+				adds:     3,
+				dels:     2,
+				binary:   false,
+				stamp:    2,
+			},
+			FileChange {
+				path:     "README.md".into(),
+				old_path: None,
+				change:   Change::Modified,
+				adds:     4,
+				dels:     1,
+				binary:   false,
+				stamp:    3,
+			},
+		]);
+		let (merged, file_commits) = aggregate_changes([c1, c2]);
+		assert_eq!(merged.len(), 2);
+		assert_eq!(merged[0].path, "README.md");
+		assert_eq!((merged[0].adds, merged[0].dels), (4, 1));
+		assert_eq!(file_commits[0], "2222222222222222222222222222222222222222");
+		assert_eq!(merged[1].path, "src/lib.rs");
+		assert_eq!(merged[1].change, Change::Added);
+		assert_eq!((merged[1].adds, merged[1].dels), (13, 2));
+		assert_eq!(file_commits[1], "2222222222222222222222222222222222222222");
+	}
+
+	#[test]
+	fn snapshot_detects_unborn_head_cleanly() {
+		let t = TempRepo::new();
+		let snap = snapshot(&t.repo, 100).expect("unborn snapshot succeeds");
+		assert!(snap.head.is_unborn(), "freshly initialized repo has unborn HEAD");
+		assert!(snap.is_unborn());
+		assert_eq!(snap.head.branch(), Some("main"));
+		assert!(snap.commits.is_empty());
+		assert!(!snap.working.is_dirty());
+
+		t.commit("readme.md", "hello\n", "initial");
+		let after = snapshot(&t.repo, 100).expect("snapshot after first commit");
+		assert!(!after.head.is_unborn());
+		assert!(!after.is_unborn());
+		assert_eq!(after.commits.len(), 1);
+	}
+
+	#[test]
+	fn visibility_hide_and_solo_precedence_filters_rev_walk() {
+		let t = TempRepo::with_commit();
+		let base = t.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+		// Create `feature` with its own commit.
+		t.git(&["checkout", "-qb", "feature"]);
+		let feat_oid = t.commit("feat.txt", "f\n", "feature commit");
+
+		// Create `other` with its own commit and a lightweight tag.
+		t.git(&["checkout", "-q", "main"]);
+		t.git(&["checkout", "-qb", "other"]);
+		let other_oid = t.commit("other.txt", "o\n", "other commit");
+		t.git(&["tag", "v1", &other_oid]);
+
+		// Create a detached tag-only commit and return to `main`.
+		t.git(&["checkout", "-q", "--detach", &base]);
+		let tag_only_oid = t.commit("tagonly.txt", "t\n", "tag only commit");
+		t.git(&["tag", "v-only", &tag_only_oid]);
+
+		// Add a simulated remote-tracking branch under `origin`.
+		t.git(&["checkout", "-q", "main"]);
+		t.git(&["config", "remote.origin.url", "https://example.com/repo.git"]);
+		t.git(&["update-ref", "refs/remotes/origin/remote-only", &feat_oid]);
+
+		let ids =
+			|snap: &Snapshot| -> Vec<String> { snap.commits.iter().map(|c| c.id.clone()).collect() };
+
+		// Unfiltered walks every tip.
+		let all = snapshot_with(&t.repo, 50, &RefVisibility::default()).unwrap();
+		let all_ids = ids(&all);
+		assert!(all_ids.contains(&base));
+		assert!(all_ids.contains(&feat_oid));
+		assert!(all_ids.contains(&other_oid));
+		assert!(all_ids.contains(&tag_only_oid));
+
+		// Hiding a specific local branch drops its commit once its remote twin is
+		// also hidden.
+		let hide_feat = RefVisibility {
+			exclude_refs: vec![
+				String::from("refs/heads/feature"),
+				String::from("refs/remotes/origin/remote-only"),
+			],
+			..RefVisibility::default()
+		};
+		let snap = snapshot_with(&t.repo, 50, &hide_feat).unwrap();
+		assert!(!ids(&snap).contains(&feat_oid));
+		assert!(ids(&snap).contains(&base));
+		assert!(ids(&snap).contains(&other_oid));
+		// All branches remain listed in snapshot for the Refs sidebar.
+		assert!(
+			snap
+				.branches
+				.iter()
+				.any(|b| b.remote.is_none() && b.name == "feature")
+		);
+
+		// Hiding all heads + tags + remotes NEVER hides the checked-out branch
+		// (`main`).
+		let hide_types = RefVisibility {
+			exclude_heads: true,
+			exclude_remotes: true,
+			exclude_tags: true,
+			..RefVisibility::default()
+		};
+		let snap = snapshot_with(&t.repo, 50, &hide_types).unwrap();
+		assert_eq!(ids(&snap), vec![base.clone()]);
+
+		// Solo overrides hide: even with `exclude_heads` and explicit
+		// `exclude_refs`, soloing `refs/heads/feature` walks ONLY `feature`'s
+		// history.
+		let solo_over_hide = RefVisibility {
+			exclude_heads: true,
+			exclude_remotes: true,
+			exclude_tags: true,
+			exclude_refs: vec![String::from("refs/heads/feature")],
+			solo_refs: vec![String::from("refs/heads/feature")],
+			..RefVisibility::default()
+		};
+		let snap = snapshot_with(&t.repo, 50, &solo_over_hide).unwrap();
+		let solo_ids = ids(&snap);
+		assert!(solo_ids.contains(&feat_oid));
+		assert!(solo_ids.contains(&base));
+		assert!(!solo_ids.contains(&other_oid));
+		assert!(!solo_ids.contains(&tag_only_oid));
+
+		// Soloing a remote overrides `exclude_remotes_by_name`.
+		let solo_remote = RefVisibility {
+			exclude_remotes_by_name: vec![String::from("origin")],
+			solo_remotes: vec![String::from("origin")],
+			..RefVisibility::default()
+		};
+		let snap = snapshot_with(&t.repo, 50, &solo_remote).unwrap();
+		let remote_ids = ids(&snap);
+		assert!(remote_ids.contains(&feat_oid));
+		assert!(!remote_ids.contains(&other_oid));
+		assert!(!remote_ids.contains(&tag_only_oid));
+	}
+
+	#[test]
+	fn smart_branches_auto_solos_head_default_and_recent_checkouts() {
+		let t = TempRepo::with_commit();
+		let base = t.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+		// Create an untouched branch via `git branch` (never checked out).
+		t.git(&["checkout", "-qb", "stale"]);
+		let stale_oid = t.commit("stale.txt", "s\n", "stale work");
+
+		// Reset reflog by creating another branch without checking out `stale`
+		// recently, and create 6 more checked-out branches so `stale` falls
+		// outside the recent cap.
+		t.git(&["checkout", "-q", "main"]);
+		let mut recent_oids = Vec::new();
+		for i in 1..=6 {
+			let name = format!("recent-{i}");
+			t.git(&["checkout", "-qb", &name, &base]);
+			recent_oids.push(t.commit(&format!("r{i}.txt"), "r\n", &format!("recent {i}")));
+		}
+		// Now on `recent-6` (HEAD). `main` is default, `recent-5..recent-1` are
+		// the 5 most recently checked out branches; `stale` was oldest and falls
+		// out.
+		let vis = RefVisibility { smart_branches: true, ..RefVisibility::default() };
+		let snap = snapshot_with(&t.repo, 50, &vis).unwrap();
+		let ids: HashSet<&str> = snap.commits.iter().map(|c| c.id.as_str()).collect();
+		assert!(ids.contains(base.as_str()), "default branch main included");
+		assert!(ids.contains(recent_oids[5].as_str()), "HEAD branch recent-6 included");
+		assert!(ids.contains(recent_oids[4].as_str()), "recent-5 included");
+		assert!(!ids.contains(stale_oid.as_str()), "older stale branch excluded");
+	}
+
+	#[test]
+	fn pinned_branch_runs_on_lane_zero_in_snapshot() {
+		let t = TempRepo::with_commit();
+		let main_oid = t.commit("m1.txt", "1\n", "main commit");
+
+		t.git(&["checkout", "-qb", "feature", "HEAD~1"]);
+		let feat_oid = t.commit("f1.txt", "1\n", "feature commit");
+
+		let vis = RefVisibility {
+			pinned_branch: Some(String::from("refs/heads/main")),
+			..RefVisibility::default()
+		};
+		let snap = snapshot_with(&t.repo, 50, &vis).unwrap();
+		let main_row = snap.commits.iter().position(|c| c.id == main_oid).unwrap();
+		let feat_row = snap.commits.iter().position(|c| c.id == feat_oid).unwrap();
+		assert_eq!(snap.layout.rows[main_row].lane, 0, "pinned main sits on lane 0");
+		assert_eq!(snap.layout.rows[feat_row].lane, 1, "checked-out feature moves to lane 1");
+	}
+
+	#[test]
+	fn commit_stats_parses_text_binary_renames_and_empty_commits() {
+		let raw = concat!(
+			"\x1eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0\0\n",
+			"4\t2\tsrc/main.rs\0-\t-\timg.png\0",
+			"3\t1\t\0old/a.rs\0new/a.rs\0",
+			"\x1ebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\0\0",
+		);
+		let parsed = parse_commit_stats_z(raw);
+		assert_eq!(parsed, vec![
+			("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(), CommitStat {
+				files:     3,
+				additions: 7,
+				deletions: 3,
+			},),
+			("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(), CommitStat::default(),),
+		]);
+
+		let t = TempRepo::new();
+		let first = t.commit("a.txt", "1\n2\n3\n", "first");
+		let second = t.commit("a.txt", "1\n4\n", "second");
+		let stats = commit_stats(&t.repo, &[second.clone(), first.clone()]).unwrap();
+		assert_eq!(stats.len(), 2);
+		let by_id: HashMap<_, _> = stats.into_iter().collect();
+		assert_eq!(by_id[&first], CommitStat { files: 1, additions: 3, deletions: 0 });
+		assert_eq!(by_id[&second], CommitStat { files: 1, additions: 1, deletions: 2 });
+
+		// Paths containing literal 0x1e record-separator bytes (including a
+		// following file and a rename operand starting with 0x1e) must not
+		// split the commit record or drop subsequent files.
+		let sep_raw = concat!(
+			"\x00\x1eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x00\n",
+			"1\t0\taa\x1ezz\x00",
+			"2\t1\t\x00\x1ecccccccccccccccccccccccccccccccccccccccc\x00new\x1epath\x00",
+			"5\t3\tafter.txt\x00",
+			"\x00\x1ebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x00",
+		);
+		assert_eq!(parse_commit_stats_z(sep_raw), vec![
+			("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(), CommitStat {
+				files:     3,
+				additions: 8,
+				deletions: 4,
+			},),
+			("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(), CommitStat::default(),),
+		]);
+
+		// External-git integration test with a literal 0x1e filename followed
+		// by another changed file in the same commit (and a second commit in
+		// the same batch).
+		t.write("aa\x1ezz", "sep1\nsep2\n");
+		t.write("z_after.txt", "after1\nafter2\nafter3\n");
+		t.git(&["add", "-A"]);
+		t.git(&["commit", "-q", "-m", "record separator path"]);
+		let third = t.git(&["rev-parse", "HEAD"]).trim().to_owned();
+		let ext_stats = commit_stats(&t.repo, &[third.clone(), second.clone()]).unwrap();
+		assert_eq!(ext_stats.len(), 2);
+		let ext_by_id: HashMap<_, _> = ext_stats.into_iter().collect();
+		assert_eq!(ext_by_id[&third], CommitStat { files: 2, additions: 5, deletions: 0 });
+		assert_eq!(ext_by_id[&second], CommitStat { files: 1, additions: 1, deletions: 2 });
+
+		// Option-like, empty, or multiline commit ids are rejected before
+		// invoking git.
+		for bad in ["", "--all", "-n1", "abc\n--all", "abc\rdef", "abc\0def"] {
+			assert!(
+				matches!(commit_stats(&t.repo, &[bad.to_owned()]), Err(GitError::Invalid(_))),
+				"expected invalid error for {bad:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn parse_porcelain_counts_buckets_every_status_code() {
+		let out = b" M a.rs\nMM b.rs\nA  c.rs\n?? d.rs\n D e.rs\nAD f.rs\nR  old.rs -> new.rs\nC  x.rs -> y.rs\nUU g.rs\nAA h.rs\nDD i.rs\nAU j.rs\n";
+		let (total, counts) = parse_porcelain_counts(out);
+		assert_eq!(total, 12);
+		assert_eq!(counts, DiffCounts { modified: 6, added: 2, deleted: 2, renamed: 2 });
+	}
+
+	#[test]
+	fn parse_co_authors_extracts_and_deduplicates_trailers() {
+		let body = "Body line.\n\nCo-authored-by: Ada Lovelace <ada@example.com>\nco-authored-by: \
+		            Grace Hopper <grace@example.com>\nCo-Authored-By: ada lovelace \
+		            <other@example.com>\nCo-authored-by: Malformed Line\n";
+		assert_eq!(parse_co_authors(body), vec!["Ada Lovelace", "Grace Hopper"]);
+	}
+
+	#[test]
+	fn raw_commit_has_signature_header_detects_gpgsig_and_ignores_body() {
+		let unsigned = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+			author Ada <ada@example.com> 1700000000 +0000\n\
+			committer Ada <ada@example.com> 1700000000 +0000\n\n\
+			Plain commit\n\ngpgsig -----BEGIN PGP SIGNATURE-----\n";
+		assert!(!raw_commit_has_signature_header(unsigned));
+
+		let gpg = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+			author Ada <ada@example.com> 1700000000 +0000\n\
+			committer Ada <ada@example.com> 1700000000 +0000\n\
+			gpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\n\
+			Signed commit\n";
+		assert!(raw_commit_has_signature_header(gpg));
+
+		let sha256 = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+			author Ada <ada@example.com> 1700000000 +0000\n\
+			committer Ada <ada@example.com> 1700000000 +0000\n\
+			gpgsig-sha256 -----BEGIN SSH SIGNATURE-----\n\n\
+			Signed SHA-256 commit\n";
+		assert!(raw_commit_has_signature_header(sha256));
+	}
+
+	#[test]
+	fn verify_commit_signature_skips_subprocess_for_unsigned_commits() {
+		let t = TempRepo::with_commit();
+		let head = t.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+		// `commit_detail` leaves signature as `None` (verified off the critical
+		// path).
+		let detail = commit_detail(&t.repo, &head, false).unwrap();
+		assert_eq!(detail.signature, None);
+
+		// Point `program` at a non-existent binary: unsigned commits must still
+		// resolve via the in-process gix header check with zero subprocess forks.
+		let mut no_git = t.repo.clone();
+		no_git.config.program = String::from("/nonexistent-git-binary-for-signature-test");
+		assert_eq!(verify_commit_signature(&no_git, &head).unwrap(), None);
+		assert_eq!(verify_commit_signature(&no_git, &head[..7]).unwrap(), None);
+
+		// Option-like and malformed ids are rejected before touching git or gix.
+		for bad in ["", "--all", "-n1", "abc\n--all", "abc\0def"] {
+			assert!(
+				matches!(verify_commit_signature(&t.repo, bad), Err(GitError::Invalid(_))),
+				"expected invalid error for {bad:?}"
+			);
+		}
+	}
+
+	/// A merge in the range would be missing from the plan, and its commits
+	/// flattened out of the history.
+	#[test]
+	fn rebase_steps_refuse_a_range_holding_a_merge() {
+		let t = TempRepo::new();
+		let base = t.commit("a.txt", "a\n", "base");
+		t.git(&["checkout", "-q", "-b", "side"]);
+		t.commit("b.txt", "b\n", "side");
+		t.git(&["checkout", "-q", "main"]);
+		t.commit("c.txt", "c\n", "main");
+		t.git(&["merge", "-q", "--no-edit", "side"]);
+		let merge = t.git(&["rev-parse", "HEAD"]).trim().to_owned();
+		t.commit("d.txt", "d\n", "after");
+		assert!(matches!(rebase_steps(&t.repo, Some(&base)), Err(GitError::Invalid(_))));
+		assert_eq!(rebase_steps(&t.repo, Some(&merge)).unwrap().len(), 1);
+	}
+
+	#[test]
+	fn rebase_steps_rejects_ranges_over_cap() {
+		let t = TempRepo::new();
+		let base = t.commit("base.txt", "base\n", "base");
+		for i in 1..=4 {
+			t.commit(&format!("f{i}.txt"), &format!("{i}\n"), &format!("commit {i}"));
+		}
+		assert_eq!(rebase_steps_bounded(&t.repo, Some(&base), 4).unwrap().len(), 4);
+		assert!(matches!(rebase_steps_bounded(&t.repo, Some(&base), 3), Err(GitError::Invalid(_))));
 	}
 }

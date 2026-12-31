@@ -9,20 +9,14 @@ impl GitRepo {
 	/// Resolve the repository HEAD, preserving an unborn symbolic branch.
 	pub fn head(&self) -> Result<HeadState> {
 		if self.is_reftable() {
-			let symbolic = cli_try(self.root(), &["symbolic-ref", "HEAD"])?;
-			let commit = cli_try(self.root(), &["rev-parse", "--verify", "HEAD"])?;
-			return Ok(match symbolic {
-				Some(ref_name) => HeadState::Ref {
-					branch: ref_name.strip_prefix("refs/heads/").map(str::to_owned),
-					ref_name,
-					commit,
-				},
-				None => HeadState::Detached { commit },
-			});
+			return self.head_via_cli();
 		}
 		let content = std::fs::read_to_string(&self.info().head_path)?;
 		let value = content.trim();
 		if let Some(ref_name) = value.strip_prefix("ref:").map(str::trim) {
+			if ref_name == "refs/heads/.invalid" {
+				return self.head_via_cli();
+			}
 			return Ok(HeadState::Ref {
 				ref_name: ref_name.to_owned(),
 				branch:   ref_name.strip_prefix("refs/heads/").map(str::to_owned),
@@ -30,6 +24,19 @@ impl GitRepo {
 			});
 		}
 		Ok(HeadState::Detached { commit: nonempty(value) })
+	}
+
+	fn head_via_cli(&self) -> Result<HeadState> {
+		let symbolic = cli_try(self.root(), &["symbolic-ref", "HEAD"])?;
+		let commit = cli_try(self.root(), &["rev-parse", "--verify", "HEAD"])?;
+		Ok(match symbolic {
+			Some(ref_name) => HeadState::Ref {
+				branch: ref_name.strip_prefix("refs/heads/").map(str::to_owned),
+				ref_name,
+				commit,
+			},
+			None => HeadState::Detached { commit },
+		})
 	}
 
 	/// Return the commit currently named by HEAD, if HEAD is born.
@@ -67,24 +74,49 @@ impl GitRepo {
 			}
 			return cli_try(self.root(), &["rev-parse", "--verify", name]);
 		}
-		for dir in [&self.info().git_dir, &self.info().common_dir] {
-			if let Ok(value) = std::fs::read_to_string(dir.join(name))
-				&& let Some(value) = nonempty(value.trim())
-			{
-				return Ok(Some(value));
+		let dirs: &[&Path] = if self.info().git_dir == self.info().common_dir {
+			&[self.info().git_dir.as_path()]
+		} else {
+			&[self.info().git_dir.as_path(), self.info().common_dir.as_path()]
+		};
+		for dir in dirs {
+			let path = dir.join(name);
+			match std::fs::read_to_string(&path) {
+				Ok(value) => {
+					if let Some(value) = nonempty(value.trim()) {
+						return Ok(Some(value));
+					}
+				},
+				Err(err)
+					if matches!(
+						err.kind(),
+						std::io::ErrorKind::NotFound
+							| std::io::ErrorKind::IsADirectory
+							| std::io::ErrorKind::NotADirectory
+					) || (err.kind() == std::io::ErrorKind::PermissionDenied && path.is_dir()) => {},
+				Err(err) => return Err(err.into()),
 			}
 		}
-		for dir in [&self.info().git_dir, &self.info().common_dir] {
-			let Ok(content) = std::fs::read_to_string(dir.join("packed-refs")) else {
-				continue;
+		let target = name.as_bytes();
+		for dir in dirs {
+			let packed = match std::fs::read(dir.join("packed-refs")) {
+				Ok(bytes) => bytes,
+				Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+				Err(err) => return Err(err.into()),
 			};
-			for line in content
-				.lines()
-				.map(str::trim)
-				.filter(|line| !line.is_empty() && !line.starts_with(['#', '^']))
-			{
-				if let Some((sha, ref_name)) = line.split_once(' ')
-					&& ref_name == name
+			for line in packed.split(|&b| b == b'\n') {
+				let line = line.trim_ascii();
+				if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"^") {
+					continue;
+				}
+				let Some(space) = line.iter().position(|&b| b == b' ') else {
+					continue;
+				};
+				let sha = &line[..space];
+				let ref_name = &line[space + 1..];
+				if ref_name == target
+					&& let Ok(sha) = std::str::from_utf8(sha)
+					&& !sha.is_empty()
 				{
 					return Ok(Some(sha.to_owned()));
 				}
@@ -115,6 +147,7 @@ fn nonempty(value: &str) -> Option<String> {
 
 fn valid_ref_path(name: &str) -> bool {
 	!name.is_empty()
+		&& name != "refs/heads/.invalid"
 		&& !name.starts_with('/')
 		&& !name.contains('\\')
 		&& name
@@ -253,6 +286,49 @@ mod tests {
 		assert_eq!(repo.resolve_ref("missing")?, None);
 		// Path traversal never reaches the filesystem.
 		assert_eq!(repo.resolve_ref("refs/../HEAD")?, None);
+		assert_eq!(repo.resolve_ref("refs/heads/.invalid")?, None);
+		Ok(())
+	}
+
+	#[test]
+	fn read_ref_handles_non_utf8_packed_refs_io_errors_and_worktrees() -> TestResult {
+		let (dir, git_repo) = repo()?;
+		commit(dir.path(), "one", "one\n", "one")?;
+		let sha = git(dir.path(), &["rev-parse", "HEAD"])?.trim().to_owned();
+
+		// Linked worktree resolves HEAD via its gitdir + common_dir (both
+		// loose and packed refs) and supports an unborn orphan branch.
+		let wt_parent = tempfile::tempdir()?;
+		let wt_dir = wt_parent.path().join("linked");
+		git(dir.path(), &["worktree", "add", "-b", "wt-branch", wt_dir.to_str().unwrap()])?;
+		let wt_repo = GitRepo::require(&wt_dir)?;
+		assert_eq!(wt_repo.head_sha()?, Some(sha.clone()));
+		git(dir.path(), &["pack-refs", "--all", "--prune"])?;
+		assert_eq!(wt_repo.head_sha()?, Some(sha.clone()));
+
+		git(&wt_dir, &["checkout", "--orphan", "unborn-wt"])?;
+		assert_eq!(wt_repo.head()?, HeadState::Ref {
+			ref_name: "refs/heads/unborn-wt".to_owned(),
+			branch:   Some("unborn-wt".to_owned()),
+			commit:   None,
+		});
+		assert_eq!(wt_repo.head_sha()?, None);
+
+		// A non-UTF-8 branch name elsewhere in packed-refs must not prevent
+		// resolving a valid UTF-8 ref.
+		let packed_path = git_repo.info().common_dir.join("packed-refs");
+		let mut packed = fs::read(&packed_path)?;
+		packed
+			.extend_from_slice(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/bad-\xff-ref\n");
+		fs::write(&packed_path, &packed)?;
+		assert_eq!(git_repo.head_sha()?, Some(sha));
+
+		// Non-NotFound I/O error on packed-refs (e.g. a directory) propagates
+		// as Err instead of falsely reporting unborn.
+		let (bad_dir, bad_repo) = repo()?;
+		fs::create_dir(bad_repo.info().common_dir.join("packed-refs"))?;
+		assert!(bad_repo.head_sha().is_err());
+		drop(bad_dir);
 		Ok(())
 	}
 }

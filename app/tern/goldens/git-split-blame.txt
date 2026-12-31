@@ -1,0 +1,8 @@
+# Split diff with inline git blame enabled.
+ready
+git open fixture
+zoom
+git set split on
+git set blame on
+git diff
+shot git-split-blame

@@ -134,6 +134,12 @@ pub fn go(app: &mut Tern, id: u64, way: Travel) -> bool {
 	if !can(app, id, way) {
 		return false;
 	}
+	if let Some(origin) = super::Origin::block(app, id)
+		&& dialog::guard_unsaved(app, &origin, dialog::AfterUnsaved::Travel { block: id, way })
+	{
+		app.render();
+		return false;
+	}
 	let mut moved = false;
 	super::with_repo(app, id, |repo, _| moved = repo.travel(way));
 	crate::view::menus::close(app);

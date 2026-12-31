@@ -22,15 +22,18 @@ use std::{
 };
 
 use stencil_git::{
-	model::{Head, Oid, Scope, short},
-	ops::Op,
-	repo::{RepoSession, RowAction},
+	diagnostics::ssh_url_hint,
+	merge::ConflictSide,
+	model::{DiffRequest, Head, Oid, PullMode, Scope, Snapshot, WorktreeKind, short},
+	ops::{AuthInput, AuthPromptKind, Op},
+	repo::{OpenMode, RepoSession, RowAction, Travel},
 	repos::Place,
 };
+use stencil_hash::HashSet;
 use stencil_i18n::tr;
 use stencil_kit::{
-	Dialog as KitDialog, DialogHandle, DialogSize, FieldAction, SubmitPolicy, TextArea,
-	TextAreaAction, TextField,
+	Dialog as KitDialog, DialogHandle, DialogSize, FieldAction, Side as DialogSide, SubmitPolicy,
+	TextArea, TextAreaAction, TextField,
 };
 use stencil_ui::{Document, Event, EventKind, Key, NodeId, Tag, ui};
 use tern_icons::Icon;
@@ -70,6 +73,20 @@ pub enum Form {
 		/// Current body.
 		body:    String,
 	},
+	/// Squash a linear commit chain ending at HEAD (`oldest..=newest`) into
+	/// one commit.
+	Squash {
+		/// Oldest commit in the chain.
+		oldest:  Oid,
+		/// Newest commit in the chain (`HEAD`).
+		newest:  Oid,
+		/// Number of commits being squashed.
+		count:   usize,
+		/// Prefilled combined subject.
+		summary: String,
+		/// Prefilled combined body.
+		body:    String,
+	},
 	/// Add a remote (URL, GitHub or Gitea).
 	AddRemote,
 	/// Create a repository in a directory.
@@ -103,11 +120,468 @@ pub enum Form {
 		/// What confirming runs.
 		op:     Op,
 	},
+	/// Confirm resolving conflicted files by taking one side, which replaces
+	/// what was edited in them.
+	TakeSide {
+		/// The conflicted files.
+		paths: Vec<String>,
+		/// The side to take.
+		side:  ConflictSide,
+	},
 	/// Confirm discarding the picked diff rows.
 	DiscardRows,
 	/// Stage the unstaged changes an instruction describes, judged by the
 	/// AI ([`stencil_git::ai_stage`]).
 	AiStage,
+	/// Confirm saving or discarding dirty inline file edits before navigating
+	/// away (`Save` / `Don't Save` / `Cancel`).
+	UnsavedChanges {
+		/// Git block holding the dirty inline editor.
+		block: u64,
+		/// Repository-relative path of the dirty file.
+		path:  String,
+		/// Action to run after saving or discarding.
+		after: AfterUnsaved,
+	},
+	/// Warn that the inline-edited file changed on disk outside Tern
+	/// (`Reload from Disk` / `Overwrite`).
+	ExternalModified {
+		/// Git block holding the inline editor.
+		block: u64,
+		/// Repository-relative path of the modified file.
+		path:  String,
+	},
+	/// Warn that closing the window or quitting drops the picks and edits of
+	/// conflicts not saved yet.
+	UnsavedConflicts {
+		/// The files in conflict.
+		paths: Vec<String>,
+		/// What goes on once they are given up.
+		after: AfterUnsaved,
+	},
+	/// Confirm adding an untrusted repository to git's global `safe.directory`.
+	TrustRepo {
+		/// The repository place to open or reload once trusted.
+		dir:        Place,
+		/// The directory path git refused for dubious ownership.
+		path:       PathBuf,
+		/// Open a git block on the repository once trusted.
+		open_block: bool,
+	},
+	/// Prompt for ephemeral credentials, personal access token, or SSH/GPG
+	/// passphrase to retry one failed operation.
+	AuthPrompt {
+		/// The failed operation to retry.
+		op:     Op,
+		/// What git asked for.
+		kind:   AuthPromptKind,
+		/// Git's stderr summary explaining why authentication is needed or
+		/// failed.
+		detail: String,
+	},
+	/// Bulk-select and delete merged or gone-upstream local branches.
+	BranchCleanup,
+	/// Add a Git submodule (`git submodule add`).
+	AddSubmodule,
+	/// Edit an existing submodule's configured remote URL (`git submodule
+	/// set-url`).
+	EditSubmoduleUrl {
+		/// Submodule repository-relative path.
+		path: String,
+		/// Current configured remote URL (empty when unknown).
+		url:  String,
+	},
+	/// Stage and commit a submodule's updated pointer in the superproject.
+	CommitSubmodule {
+		/// Submodule repository-relative path.
+		path: String,
+	},
+	/// Add a linked Git worktree (`git worktree add`).
+	AddWorktree {
+		/// Optional initial branch or commit target.
+		target: Option<String>,
+	},
+	/// Set or unset a local branch's upstream tracking branch.
+	SetUpstream {
+		/// Local branch short name.
+		branch:  String,
+		/// Current upstream (`origin/main`), if any.
+		current: Option<String>,
+	},
+	/// Edit an existing remote's fetch and optional push URLs.
+	EditRemote {
+		/// Remote name.
+		name:     String,
+		/// Current fetch URL.
+		url:      String,
+		/// Current distinct push URL, if any.
+		push_url: Option<String>,
+	},
+	/// Convert or re-annotate a local tag with a message.
+	AnnotateTag {
+		/// Tag name.
+		name:    String,
+		/// Existing annotation subject/message, if any.
+		message: String,
+	},
+	/// Edit the message of a stash.
+	EditStashMessage {
+		/// Its index when the form opened.
+		index:   usize,
+		/// Its commit.
+		target:  Oid,
+		/// Current stash message.
+		message: String,
+	},
+	/// Create a local branch from a stash (`git stash branch`).
+	CreateBranchFromStash {
+		/// Its index when the form opened.
+		index:  usize,
+		/// Its commit.
+		target: Oid,
+	},
+	/// Apply a patch file to the working tree (`git apply`).
+	ApplyPatch,
+}
+
+/// Action deferred behind the Unsaved File Changes confirmation alert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AfterUnsaved {
+	/// Close the open diff/file surface.
+	CloseFile,
+	/// Open another file in the diff surface.
+	OpenFile {
+		/// Requested diff/file.
+		request: DiffRequest,
+		/// Surface mode.
+		mode:    OpenMode,
+	},
+	/// Switch surface mode (`Diff` / `File` / `History`).
+	SetMode(OpenMode),
+	/// Step to the previous or next file.
+	StepFile {
+		/// Direction (`-1` or `+1`).
+		delta: isize,
+		/// Whether to land on the last hunk when stepping backward.
+		last:  bool,
+	},
+	/// Toggle between staged and unstaged scope.
+	ToggleScope,
+	/// Run a git operation (e.g. branch checkout, reset, discard, stash, merge).
+	RunOp(Op),
+	/// Run a pull with an optional pull mode override.
+	Pull(Option<PullMode>),
+	/// Run a pull with `mode` and then retry `op` on git block `block` once
+	/// the pull succeeds.
+	PullAndRetryPush {
+		/// Git block id hosting the toolbar prompt.
+		block: u64,
+		/// Pull mode to execute first.
+		mode:  PullMode,
+		/// Push op to retry after the pull succeeds.
+		op:    Op,
+	},
+	/// Close a pane, tab, session, or window via `view::guard::close`.
+	CloseTarget(crate::view::guard::Target),
+	/// Step back or forward in git block navigation history.
+	Travel {
+		/// Git block id.
+		block: u64,
+		/// Direction.
+		way:   Travel,
+	},
+	/// Close the open file and jump to a commit in the graph.
+	Jump {
+		/// Target commit OID or prefix.
+		target: String,
+	},
+	/// Close the open file and select the working tree.
+	ShowWip,
+	/// Take a git block to another repository (a submodule, a linked worktree)
+	/// and optionally inspect a commit.
+	OpenSubmodule {
+		/// Git block id.
+		block:  u64,
+		/// The repository's place.
+		place:  Place,
+		/// Optional commit OID to inspect once the repository is open.
+		commit: Option<Oid>,
+	},
+	/// Take a git block back to the repository it showed before.
+	GitBack {
+		/// Git block id.
+		block: u64,
+	},
+	/// Open a conflicted file in the resolver.
+	OpenConflict {
+		/// Repository-relative path.
+		path: String,
+	},
+	/// Jump to the pinned branch in the graph.
+	JumpPinned,
+	/// Go on with quitting.
+	Quit,
+	/// Open Interactive Rebase of `HEAD` onto `base`.
+	InteractiveRebase {
+		/// Base ref or OID (`None` for root).
+		base:  Option<String>,
+		/// Display label for `base`.
+		label: String,
+	},
+	/// Open Interactive Cherry-Pick of these commits.
+	InteractiveCherryPick(Vec<Oid>),
+	/// Check out `source` and open Interactive Rebase onto `target`.
+	InteractiveRebaseBranch {
+		/// Local branch name to check out and rebase.
+		source:       String,
+		/// Base ref or OID to rebase onto.
+		target:       String,
+		/// Display label for `target`.
+		target_label: String,
+	},
+}
+
+/// If `origin`'s repository has a dirty inline-edited file, opens the
+/// **Unsaved File Changes** alert (`Save` / `Don't Save` / `Cancel`) and
+/// returns `true` so the caller pauses `after`. Returns `false` when clean.
+pub fn guard_unsaved(app: &mut Tern, origin: &Origin, after: AfterUnsaved) -> bool {
+	let Some((block, path)) = super::editor::dirty_block_for(app, &origin.root) else {
+		return false;
+	};
+	open(app, origin, Form::UnsavedChanges { block, path, after });
+	true
+}
+
+/// Asks about the conflicts of window `app` with picks or edits not saved
+/// yet, once per close or quit: `after` goes on when they are given up.
+pub fn guard_conflicts(app: &mut Tern, after: AfterUnsaved) -> bool {
+	if std::mem::take(&mut app.git.dialog.conflicts_dropped) {
+		return false;
+	}
+	let Some((root, paths)) = unsaved_conflicts(app) else {
+		return false;
+	};
+	open(app, &Origin::repo(root), Form::UnsavedConflicts { paths, after });
+	true
+}
+
+/// A repository of window `app` with unsaved conflict picks or edits, and the
+/// files they are in.
+fn unsaved_conflicts(app: &Tern) -> Option<(Place, Vec<String>)> {
+	let repos = &app.session.repos;
+	let mut first = None;
+	let mut paths = Vec::new();
+	for root in repos.roots() {
+		let Some(repo) = repos.get(root) else {
+			continue;
+		};
+		let before = paths.len();
+		paths.extend(repo.unsaved_conflicts().map(str::to_owned));
+		if first.is_none() && paths.len() > before {
+			first = Some(root.clone());
+		}
+	}
+	first.map(|root| (root, paths))
+}
+
+/// The git block of window `app` with unsaved inline edits (shown, or put
+/// aside when their file left the surface), and their file.
+fn dirty_block(app: &Tern) -> Option<(Origin, u64, String)> {
+	use crate::view::guard::{self, Target};
+
+	guard::blocks(app, Target::Window)
+		.into_iter()
+		.find_map(|id| {
+			let (root, path) = super::editor::unsaved(app, id)?;
+			Some((Origin { root, block: Some(id) }, id, path))
+		})
+}
+
+/// A quit begins: conflicts an earlier one gave up are asked about again.
+pub fn start_quit(app: &mut Tern) {
+	app.git.dialog.conflicts_dropped = false;
+}
+
+/// Asks about what quitting would lose in window `app`: unsaved inline edits,
+/// then unsaved conflicts. True while it asks or saves; the answer goes on
+/// with the quit.
+pub fn guard_quit(app: &mut Tern) -> bool {
+	if quit_waits(app) {
+		return true;
+	}
+	if let Some((origin, block, path)) = dirty_block(app) {
+		open(app, &origin, Form::UnsavedChanges { block, path, after: AfterUnsaved::Quit });
+		return true;
+	}
+	let dropped = app.git.dialog.conflicts_dropped;
+	let asks = guard_conflicts(app, AfterUnsaved::Quit);
+	app.git.dialog.conflicts_dropped = dropped;
+	asks
+}
+
+/// Whether a quit waits for an answer here, or for the save it asked for.
+pub fn quit_waits(app: &Tern) -> bool {
+	super::editor::saving_for_quit(app)
+		|| matches!(
+			app.git.dialog.form,
+			Some(
+				Form::UnsavedChanges { .. }
+					| Form::UnsavedConflicts { .. }
+					| Form::ExternalModified { .. }
+			)
+		)
+}
+
+/// Whether [`guard_quit`] would ask.
+pub fn quit_loses(app: &Tern) -> bool {
+	dirty_block(app).is_some()
+		|| (!app.git.dialog.conflicts_dropped && unsaved_conflicts(app).is_some())
+}
+
+/// Opens the form that edits `HEAD`'s message on `origin`'s repository. Its
+/// fields wait for the commit's detail when that is not loaded: the
+/// description must not be lost.
+pub fn edit_message(app: &mut Tern, origin: &Origin) {
+	let Some((head, detail)) = app.session.repos.get(&origin.root).and_then(|r| {
+		let head = r.snap.head.oid()?.to_owned();
+		let detail = r.detail.clone().filter(|d| d.id == head);
+		Some((head, detail))
+	}) else {
+		return;
+	};
+	if let Some(detail) = detail {
+		open(app, origin, Form::EditMessage {
+			summary: detail.subject.clone(),
+			body:    detail.body.clone(),
+		});
+		return;
+	}
+	app.session
+		.repos
+		.with(&origin.root, |repo, _| repo.select_commit(&head, false, false));
+	open(app, origin, Form::EditMessage { summary: String::new(), body: String::new() });
+	app.git.dialog.loading = true;
+	revalidate(app);
+}
+
+/// Fills the message form [`edit_message`] opened once the commit's detail is
+/// there.
+fn fill_message(app: &mut Tern) {
+	if !app.git.dialog.loading {
+		return;
+	}
+	let Some(detail) = repo(app)
+		.and_then(|r| r.detail.clone())
+		.filter(|d| app.git.dialog.head.as_deref() == Some(d.id.as_str()))
+	else {
+		return;
+	};
+	app.git.dialog.loading = false;
+	for (f, text) in [(F::Summary, &detail.subject), (F::Body, &detail.body)] {
+		if let Some(node) = field(app, f) {
+			app.ui.set_input_value(node, text);
+		}
+	}
+	revalidate(app);
+}
+
+/// Reason a local branch qualifies for the Branch Cleanup wizard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupReason {
+	/// Upstream tracking branch was deleted (`[gone]`).
+	Gone,
+	/// Branch tip is reachable from `HEAD` (already merged).
+	Merged,
+}
+
+/// One candidate row in the Branch Cleanup wizard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanupBranch {
+	/// Local branch name.
+	pub name:   String,
+	/// Why it is safe to clean up.
+	pub reason: CleanupReason,
+}
+
+/// Branch names never offered for deletion in the Branch Cleanup wizard.
+const PROTECTED_BRANCHES: &[&str] = &["main", "master", "develop"];
+
+/// Collects local branches eligible for bulk cleanup.
+///
+/// Excludes the current branch, protected/default branches (`main`, `master`,
+/// `develop`, and any remote `HEAD` target branch), and any branch checked out
+/// in a linked worktree, keeping branches whose upstream is gone or whose tip
+/// commit is an ancestor of `HEAD`.
+#[must_use]
+pub fn cleanup_candidates(snap: &Snapshot) -> Vec<CleanupBranch> {
+	let head_oid = snap.head.oid();
+	let mut ancestors: HashSet<&str> = HashSet::default();
+	if let Some(oid) = head_oid {
+		let by_id: stencil_hash::HashMap<&str, &[String]> = snap
+			.commits
+			.iter()
+			.map(|c| (c.id.as_str(), c.parents.as_slice()))
+			.collect();
+		let mut stack = vec![oid];
+		while let Some(cur) = stack.pop() {
+			if ancestors.insert(cur)
+				&& let Some(parents) = by_id.get(cur)
+			{
+				for p in *parents {
+					if !ancestors.contains(p.as_str()) {
+						stack.push(p.as_str());
+					}
+				}
+			}
+		}
+	}
+	let checked_out: HashSet<&str> = snap
+		.worktrees
+		.iter()
+		.filter(|w| w.kind == WorktreeKind::Linked)
+		.filter_map(|w| w.branch.as_deref())
+		.collect();
+	let mut protected: HashSet<&str> = PROTECTED_BRANCHES.iter().copied().collect();
+	for name in &snap.default_branches {
+		protected.insert(name.as_str());
+	}
+	for b in &snap.branches {
+		if b.remote.is_some() && b.short() == "HEAD" && !b.target.is_empty() {
+			for other in &snap.branches {
+				if other.remote == b.remote && other.short() != "HEAD" && other.target == b.target {
+					protected.insert(other.short());
+				}
+			}
+		}
+	}
+	let mut out = Vec::new();
+	for b in &snap.branches {
+		if b.remote.is_some()
+			|| b.current
+			|| checked_out.contains(b.name.as_str())
+			|| protected.contains(b.name.as_str())
+		{
+			continue;
+		}
+		if b.gone {
+			out.push(CleanupBranch { name: b.name.clone(), reason: CleanupReason::Gone });
+		} else if !b.target.is_empty() && ancestors.contains(b.target.as_str()) {
+			out.push(CleanupBranch { name: b.name.clone(), reason: CleanupReason::Merged });
+		}
+	}
+	out
+}
+
+/// Parses the optional shallow-clone depth field.
+pub fn parse_clone_depth(raw: &str) -> Result<Option<u32>, std::borrow::Cow<'static, str>> {
+	let raw = raw.trim();
+	if raw.is_empty() {
+		return Ok(None);
+	}
+	match raw.parse::<u32>() {
+		Ok(n) if n > 0 => Ok(Some(n)),
+		_ => Err(tr!("git.dialog.depth_must_be_positive")),
+	}
 }
 
 /// Where Add Remote's URL comes from.
@@ -155,10 +629,18 @@ enum F {
 	Host,
 	/// `owner/repo`.
 	Slug,
-	/// A path (create, patch file).
+	/// A path (create, patch file, submodule, worktree).
 	Path,
 	/// Clone destination.
 	Dest,
+	/// Auth username (optional when using a token).
+	Username,
+	/// Masked password, token, or SSH/GPG passphrase.
+	Secret,
+	/// Optional shallow clone depth (`--depth`).
+	Depth,
+	/// Worktree target branch or commit.
+	Target,
 }
 
 /// The open dialog.
@@ -177,6 +659,11 @@ pub struct Dialog {
 	/// Values without a mounted editor: inactive providers and, on the
 	/// phone, the destination chosen in the folder sheet.
 	draft:              Vec<(F, String)>,
+	/// Selected branch names in [`Form::BranchCleanup`].
+	cleanup_selected:   HashSet<String>,
+	/// Cached [`cleanup_candidates`] for [`Form::BranchCleanup`], keyed by
+	/// `(Rc::as_ptr(&r.snap) as usize, r.history())`.
+	cleanup_cache:      Option<(usize, u64, Rc<Vec<CleanupBranch>>)>,
 	/// The user edited the clone destination (stop deriving it).
 	dest_touched:       bool,
 	/// A submit was attempted (missing values now show).
@@ -187,9 +674,35 @@ pub struct Dialog {
 	pub(super) pickers: Vec<Picker>,
 	/// What held focus when the dialog opened (it returns there on close).
 	prior:              Option<NodeId>,
+	/// `HEAD` when the form opened: the commit whose message
+	/// [`Form::EditMessage`] rewrites, whatever is committed meanwhile.
+	head:               Option<Oid>,
+	/// [`Form::EditMessage`] waits for the commit's message.
+	loading:            bool,
+	/// The user gave up the unsaved conflicts for the close or quit under way.
+	conflicts_dropped:  bool,
 	/// The phone's “Check out after creating” switch is off (remembered
 	/// while Tern runs; on by default).
 	no_checkout:        bool,
+}
+
+/// Returns [`cleanup_candidates`] for the open dialog's repository, reusing
+/// the cached list when the repository snapshot has not changed.
+fn cached_cleanup_candidates(app: &mut Tern) -> Rc<Vec<CleanupBranch>> {
+	let Some((snap_ptr, history)) = repo(app).map(|r| (Rc::as_ptr(&r.snap) as usize, r.history()))
+	else {
+		app.git.dialog.cleanup_cache = None;
+		return Rc::new(Vec::new());
+	};
+	if let Some((cached_snap, cached_history, cached)) = &app.git.dialog.cleanup_cache
+		&& *cached_snap == snap_ptr
+		&& *cached_history == history
+	{
+		return Rc::clone(cached);
+	}
+	let computed = Rc::new(repo(app).map_or_default(|r| cleanup_candidates(&r.snap)));
+	app.git.dialog.cleanup_cache = Some((snap_ptr, history, Rc::clone(&computed)));
+	computed
 }
 
 /// Opens `form` on `origin`'s repository (replacing any open dialog and
@@ -197,13 +710,32 @@ pub struct Dialog {
 pub fn open(app: &mut Tern, origin: &Origin, form: Form) {
 	crate::view::menus::close(app);
 	close(app);
+	let (cleanup_selected, cleanup_cache) = if matches!(form, Form::BranchCleanup) {
+		app.session.repos.get(&origin.root).map_or_default(|r| {
+			let candidates = Rc::new(cleanup_candidates(&r.snap));
+			let selected = candidates.iter().map(|c| c.name.clone()).collect();
+			let cache = Some((Rc::as_ptr(&r.snap) as usize, r.history(), candidates));
+			(selected, cache)
+		})
+	} else {
+		(HashSet::default(), None)
+	};
 	let prior = app.ui.focused();
+	let head = app
+		.session
+		.repos
+		.get(&origin.root)
+		.and_then(|r| r.snap.head.oid().map(str::to_owned));
 	let d = &mut app.git.dialog;
+	d.head = head;
+	d.loading = false;
 	d.prior = prior;
 	d.form = Some(form);
 	d.origin = Some(origin.clone());
 	d.provider = Provider::Url;
 	d.draft.clear();
+	d.cleanup_selected = cleanup_selected;
+	d.cleanup_cache = cleanup_cache;
 	d.dest_touched = false;
 	d.tried = false;
 	d.edited = None;
@@ -219,12 +751,26 @@ pub const fn is_open(app: &Tern) -> bool {
 /// Closes the dialog without acting; focus returns where it was when the
 /// dialog opened.
 pub fn close(app: &mut Tern) {
+	let secrets: Vec<NodeId> = app
+		.git
+		.dialog
+		.fields
+		.iter()
+		.filter_map(|&(role, node)| (role == F::Secret).then_some(node))
+		.collect();
+	for node in secrets {
+		if app.ui.contains(node) {
+			app.ui.set_input_value(node, "");
+		}
+	}
 	let d = &mut app.git.dialog;
 	d.form = None;
 	d.origin = None;
 	d.pickers.clear();
 	d.fields.clear();
 	d.draft.clear();
+	d.cleanup_selected.clear();
+	d.cleanup_cache = None;
 	d.edited = None;
 	let prior = d.prior.take();
 	if let Some(handle) = d.handle.take() {
@@ -311,6 +857,7 @@ pub fn sync(app: &mut Tern) {
 		(Some(_), None) => build(app),
 		_ => {},
 	}
+	fill_message(app);
 }
 
 // ------------------------------------------------------------------ build
@@ -327,6 +874,8 @@ struct Spec {
 	action: String,
 	/// Red primary button.
 	danger: bool,
+	/// Render as a centered alert ([`KitDialog::alert`]).
+	alert:  bool,
 	/// Card width class (`wide` for path pickers).
 	wide:   bool,
 	/// Explanation paragraph (confirmations).
@@ -424,6 +973,7 @@ fn spec(app: &Tern, form: &Form) -> Spec {
 		sub,
 		action: action.to_owned(),
 		danger: false,
+		alert: false,
 		wide: false,
 		body: None,
 		note: None,
@@ -462,9 +1012,12 @@ fn spec(app: &Tern, form: &Form) -> Spec {
 			}
 		},
 		Form::EditMessage { .. } => {
-			let head = repo(app)
-				.and_then(|r| r.snap.commits.first())
-				.map(|c| short(&c.id).to_owned());
+			let head = app
+				.git
+				.dialog
+				.head
+				.as_deref()
+				.map(|id| short(id).to_owned());
 			Spec {
 				note: Some((
 					Icon::Info,
@@ -480,6 +1033,15 @@ fn spec(app: &Tern, form: &Form) -> Spec {
 					verb(phone, &tr!("git.dialog.save_message"), &tr!("git.dialog.save")),
 				)
 			}
+		},
+		Form::Squash { oldest, newest, count, .. } => Spec {
+			note: Some((Icon::Info, tr!("git.dialog.squash_note").into_owned())),
+			..base(
+				Icon::Layers,
+				&tr!("git.dialog.squash_commits", count = *count),
+				format!("{}..{}", short(oldest), short(newest)),
+				&tr!("git.dialog.squash"),
+			)
 		},
 		Form::AddRemote => {
 			let name = repo(app).map_or_default(|r| r.snap.name.clone());
@@ -521,14 +1083,26 @@ fn spec(app: &Tern, form: &Form) -> Spec {
 				&tr!("git.dialog.save"),
 			)
 		},
-		Form::SaveChanges { path, .. } => Spec {
-			wide: true,
-			..base(
-				Icon::File,
-				&tr!("git.dialog.save_patch"),
-				format!("{path}/"),
-				&tr!("git.dialog.save"),
-			)
+		Form::SaveChanges { path, .. } => {
+			let is_dir = app
+				.git
+				.dialog
+				.origin
+				.as_ref()
+				.is_some_and(|o| on_this_machine(o.root.host) && o.root.root.join(path).is_dir());
+			Spec {
+				wide: true,
+				..base(
+					Icon::File,
+					&tr!("git.dialog.save_patch"),
+					if is_dir {
+						format!("{path}/")
+					} else {
+						path.clone()
+					},
+					&tr!("git.dialog.save"),
+				)
+			}
 		},
 		Form::Stash => {
 			let n = repo(app).map_or_default(|r| r.snap.working.files.len());
@@ -542,10 +1116,26 @@ fn spec(app: &Tern, form: &Form) -> Spec {
 				)
 			}
 		},
-		Form::Confirm { title, body, action, danger, .. } => Spec {
+		Form::Confirm { title, body, action, danger, op } => Spec {
 			danger: *danger,
 			body: Some(body.clone()),
+			note: no_undo(app, op).then(no_undo_note),
 			..base(if *danger { Icon::Warn } else { Icon::Info }, title, String::new(), action)
+		},
+		Form::TakeSide { paths, side } => Spec {
+			danger: true,
+			body: Some(tr!("git.dialog.take_side_body").into_owned()),
+			..base(
+				Icon::Warn,
+				&tr!("git.dialog.take_side_title", value = super::menus::names_line(paths)),
+				String::new(),
+				&match side {
+					ConflictSide::Ours => tr!("git.merge.take_current"),
+					ConflictSide::Theirs => tr!("git.merge.take_incoming"),
+					ConflictSide::Base => tr!("git.merge.keep_base_version"),
+					ConflictSide::Delete => tr!("git.merge.delete_file"),
+				},
+			)
 		},
 		Form::AiStage => {
 			let n = repo(app).map_or_default(|r| r.snap.working.unstaged().count());
@@ -566,6 +1156,7 @@ fn spec(app: &Tern, form: &Form) -> Spec {
 			Spec {
 				danger: true,
 				body: Some(tr!("git.dialog.the_picked_lines_are_reverted_in").into_owned()),
+				note: Some(no_undo_note()),
 				..base(
 					Icon::Trash,
 					&tr!("git.dialog.discard_count", count = n),
@@ -574,7 +1165,209 @@ fn spec(app: &Tern, form: &Form) -> Spec {
 				)
 			}
 		},
+		Form::UnsavedChanges { path, .. } => Spec {
+			body: Some(tr!("git.dialog.unsaved_changes_body").into_owned()),
+			..base(
+				Icon::Warn,
+				&tr!("git.dialog.unsaved_changes_title"),
+				path.clone(),
+				&tr!("git.dialog.save"),
+			)
+		},
+		Form::UnsavedConflicts { paths, .. } => Spec {
+			alert: true,
+			danger: true,
+			body: Some(tr!("git.dialog.unsaved_conflicts_body", value = paths.join(", "))),
+			..base(
+				Icon::Warn,
+				&tr!("git.dialog.unsaved_conflicts_title"),
+				String::new(),
+				&tr!("git.dialog.discard"),
+			)
+		},
+		Form::ExternalModified { path, .. } => Spec {
+			body: Some(tr!("git.dialog.external_modified_body").into_owned()),
+			..base(
+				Icon::Warn,
+				&tr!("git.dialog.external_modified_title"),
+				path.clone(),
+				&tr!("git.dialog.reload_from_disk"),
+			)
+		},
+		Form::TrustRepo { path, .. } => Spec {
+			alert: true,
+			body: Some(tr!(
+				"git.dialog.trust_repository_body",
+				path = stencil_i18n::Arg::display(&path.display())
+			)),
+			..base(
+				Icon::ShieldAlert,
+				&tr!("git.dialog.trust_repository_title"),
+				String::new(),
+				&tr!("git.dialog.trust_repository"),
+			)
+		},
+		Form::AuthPrompt { kind, .. } => {
+			let repo_name = repo(app).map_or_default(|r| r.snap.name.clone());
+			let note = Some((Icon::Lock, tr!("git.dialog.auth_ephemeral_note").into_owned()));
+			match kind {
+				AuthPromptKind::Credentials { host, .. } => Spec {
+					note,
+					..base(
+						Icon::KeyRound,
+						&tr!("git.dialog.auth_required"),
+						host.clone().unwrap_or(repo_name),
+						&tr!("git.dialog.authenticate"),
+					)
+				},
+				AuthPromptKind::SshPassphrase { key } => Spec {
+					note,
+					..base(
+						Icon::Key,
+						&tr!("git.dialog.ssh_passphrase_title"),
+						key.clone().unwrap_or(repo_name),
+						&tr!("git.dialog.continue"),
+					)
+				},
+				AuthPromptKind::GpgPassphrase => Spec {
+					note,
+					..base(
+						Icon::Lock,
+						&tr!("git.dialog.gpg_passphrase_title"),
+						repo_name,
+						&tr!("git.dialog.continue"),
+					)
+				},
+			}
+		},
+		Form::BranchCleanup => {
+			let count = app.git.dialog.cleanup_selected.len();
+			let action = if count > 0 {
+				tr!("git.dialog.delete_selected_count", count = count)
+			} else {
+				tr!("git.dialog.delete_branches").into_owned()
+			};
+			Spec {
+				danger: true,
+				note: Some((Icon::Info, tr!("git.dialog.branch_cleanup_note").into_owned())),
+				..base(
+					Icon::Trash,
+					&tr!("git.dialog.branch_cleanup"),
+					tr!("git.dialog.branch_cleanup_sub").into_owned(),
+					&action,
+				)
+			}
+		},
+		Form::AddSubmodule => {
+			let name = repo(app).map_or_default(|r| r.snap.name.clone());
+			base(
+				Icon::Layers,
+				&tr!("git.dialog.add_submodule"),
+				name,
+				&tr!("git.dialog.add_submodule_action"),
+			)
+		},
+		Form::EditSubmoduleUrl { path, .. } => base(
+			Icon::Link,
+			&tr!("git.dialog.edit_submodule_url"),
+			path.clone(),
+			&tr!("git.dialog.save"),
+		),
+		Form::CommitSubmodule { path } => Spec {
+			note: Some((Icon::Info, tr!("git.dialog.commit_submodule_note").into_owned())),
+			..base(
+				Icon::Commit,
+				&tr!("git.dialog.commit_submodule"),
+				path.clone(),
+				&tr!("git.dialog.commit"),
+			)
+		},
+		Form::AddWorktree { target } => {
+			let sub = target.clone().unwrap_or_else(|| head_label(app));
+			Spec {
+				wide: true,
+				..base(
+					Icon::Folder,
+					&tr!("git.dialog.add_worktree"),
+					sub,
+					&tr!("git.dialog.add_worktree_action"),
+				)
+			}
+		},
+		Form::SetUpstream { branch, .. } => Spec {
+			note: Some((Icon::Info, tr!("git.dialog.set_upstream_note").into_owned())),
+			..base(
+				Icon::Branch,
+				&tr!("git.dialog.set_upstream"),
+				branch.clone(),
+				verb(phone, &tr!("git.dialog.set_upstream"), &tr!("git.dialog.save")),
+			)
+		},
+		Form::EditRemote { name, .. } => {
+			base(Icon::Globe, &tr!("git.dialog.edit_remote"), name.clone(), &tr!("git.dialog.save"))
+		},
+		Form::AnnotateTag { name, .. } => Spec {
+			note: Some((Icon::Info, tr!("git.dialog.annotate_tag_note").into_owned())),
+			..base(Icon::Tag, &tr!("git.dialog.annotate_tag"), name.clone(), &tr!("git.dialog.save"))
+		},
+		Form::EditStashMessage { index, .. } => base(
+			Icon::Stash,
+			&tr!("git.dialog.edit_stash_message"),
+			format!("stash@{{{index}}}"),
+			&tr!("git.dialog.save"),
+		),
+		Form::CreateBranchFromStash { index, .. } => Spec {
+			note: Some((Icon::Info, tr!("git.dialog.create_branch_from_stash_note").into_owned())),
+			..base(
+				Icon::Branch,
+				&tr!("git.dialog.create_branch_from_stash"),
+				format!("stash@{{{index}}}"),
+				verb(phone, &tr!("git.dialog.create_branch"), &tr!("git.dialog.create")),
+			)
+		},
+		Form::ApplyPatch => Spec {
+			wide: true,
+			note: Some((Icon::Info, tr!("git.dialog.apply_patch_note").into_owned())),
+			..base(
+				Icon::File,
+				&tr!("git.dialog.apply_patch"),
+				head_label(app),
+				&tr!("git.dialog.apply"),
+			)
+		},
 	}
+}
+
+/// Whether discarding files in `origin`'s repository keeps no backup for Undo:
+/// it does with auto-stash on, once there is a commit and outside a merge or
+/// another operation.
+pub(super) fn discard_is_final(app: &Tern, origin: &Origin) -> bool {
+	!app.session.settings.git.auto_stash
+		|| app
+			.session
+			.repos
+			.get(&origin.root)
+			.is_none_or(|r| r.snap.operation.is_some() || r.snap.is_unborn())
+}
+
+/// Whether confirming `op` loses uncommitted work without an Undo. Discarded
+/// lines and deleted files never have a backup.
+fn no_undo(app: &Tern, op: &Op) -> bool {
+	match op {
+		Op::Discard(_) | Op::UnstageAndDiscard(_) => app
+			.git
+			.dialog
+			.origin
+			.as_ref()
+			.is_none_or(|origin| discard_is_final(app, origin)),
+		Op::DiscardLines { .. } | Op::DeleteFile(_) | Op::DeleteFiles(_) => true,
+		_ => false,
+	}
+}
+
+/// The note under a confirmation nothing undoes.
+fn no_undo_note() -> (Icon, String) {
+	(Icon::Info, tr!("git.dialog.no_undo").into_owned())
 }
 
 /// Hand the value back to its editor as the provider becomes active.
@@ -592,6 +1385,8 @@ enum DialogAction {
 	SwitchProvider(Provider),
 	ApplyPrefix(Option<String>),
 	ToggleNoCheckout(NodeId),
+	ToggleCleanup(String),
+	SelectAllCleanup(bool),
 	FieldChanged(F),
 	OpenFolders,
 }
@@ -625,6 +1420,49 @@ fn handle_action(app: &mut Tern, act: &DialogAction) {
 				<button aria-checked={if off { "false" } else { "true" }}/>
 			);
 			crate::view::touch::haptic(app, crate::view::touch::Haptic::Selection);
+		},
+		DialogAction::ToggleCleanup(name) => {
+			let sel = &mut app.git.dialog.cleanup_selected;
+			if !sel.remove(name.as_str()) {
+				sel.insert(name.clone());
+			}
+			if let Some(handle) = app.git.dialog.handle {
+				cleanup_fields(app, handle.body);
+				let count = app.git.dialog.cleanup_selected.len();
+				if let Some(primary) = handle.primary {
+					let label = if count > 0 {
+						tr!("git.dialog.delete_selected_count", count = count)
+					} else {
+						tr!("git.dialog.delete_branches").into_owned()
+					};
+					app.ui.set_text(primary, &label);
+				}
+			}
+			revalidate(app);
+		},
+		DialogAction::SelectAllCleanup(select_all) => {
+			let next = if *select_all {
+				cached_cleanup_candidates(app)
+					.iter()
+					.map(|c| c.name.clone())
+					.collect()
+			} else {
+				HashSet::default()
+			};
+			app.git.dialog.cleanup_selected = next;
+			if let Some(handle) = app.git.dialog.handle {
+				cleanup_fields(app, handle.body);
+				let count = app.git.dialog.cleanup_selected.len();
+				if let Some(primary) = handle.primary {
+					let label = if count > 0 {
+						tr!("git.dialog.delete_selected_count", count = count)
+					} else {
+						tr!("git.dialog.delete_branches").into_owned()
+					};
+					app.ui.set_text(primary, &label);
+				}
+			}
+			revalidate(app);
 		},
 		DialogAction::FieldChanged(f) => changed(app, *f),
 		DialogAction::OpenFolders => {
@@ -661,14 +1499,8 @@ fn build(app: &mut Tern) {
 	let s = spec(app, &form);
 	let ui = &mut app.ui;
 	let body = ui.body();
-	let handle = KitDialog::new(s.title.clone())
-		.subtitle(s.sub.clone())
+	let mut dialog = KitDialog::new(s.title.clone())
 		.icon(s.icon)
-		.size(if s.wide {
-			DialogSize::Md
-		} else {
-			DialogSize::Sm
-		})
 		.danger(s.danger)
 		.dismiss_on_backdrop()
 		.primary(s.action.clone(), |doc| crate::view::defer(doc, submit))
@@ -677,24 +1509,63 @@ fn build(app: &mut Tern) {
 				close(app);
 				app.render();
 			});
-		})
-		.open(ui, body);
+		});
+	match &form {
+		Form::UnsavedChanges { .. } => {
+			dialog = dialog.subtitle(s.sub.clone()).alert().button(
+				tr!("git.dialog.dont_save"),
+				DialogSide::Trail,
+				|doc| crate::view::defer(doc, dont_save),
+			);
+		},
+		Form::ExternalModified { .. } => {
+			dialog = dialog.subtitle(s.sub.clone()).alert().button(
+				tr!("git.dialog.overwrite"),
+				DialogSide::Trail,
+				|doc| crate::view::defer(doc, overwrite_disk),
+			);
+		},
+		_ if s.alert => {
+			dialog = dialog.alert();
+		},
+		_ => {
+			dialog = dialog.subtitle(s.sub.clone()).size(if s.wide {
+				DialogSize::Md
+			} else {
+				DialogSize::Sm
+			});
+		},
+	}
+	let handle = dialog.open(ui, body);
 	ui.set_attr(handle.layer, "id", "dlg");
 	ui.attach_component_sheets(handle.layer, stencil_kit::DIALOG_HOST, &[
 		super::DIALOG,
 		super::REPO_PHONE,
 	]);
-	ui.add_class(handle.card, "dlg-card");
-	ui.toggle_class(handle.card, "wide", s.wide);
-	ui.add_class(handle.body, "dlg-body");
-	ui.add_class(handle.foot, "dlg-foot");
-	ui.on(handle.card, EventKind::KeyDown, keydown);
+	if !s.alert {
+		ui.add_class(handle.card, "dlg-card");
+		ui.toggle_class(handle.card, "wide", s.wide);
+		ui.toggle_class(handle.card, "dlg-wrap-sub", matches!(form, Form::BranchCleanup));
+		ui.add_class(handle.body, "dlg-body");
+		ui.add_class(handle.foot, "dlg-foot");
+		ui.on(handle.card, EventKind::KeyDown, keydown);
+	}
 	ui.on_action::<DialogAction>(handle.card, |doc, act| {
 		let act = act.clone();
 		crate::view::defer(doc, move |app| handle_action(app, &act));
 		true
 	});
-	if crate::view::phone::on(app) && !matches!(form, Form::Confirm { .. } | Form::DiscardRows) {
+	if !s.alert
+		&& crate::view::phone::on(app)
+		&& !matches!(
+			form,
+			Form::Confirm { .. }
+				| Form::TakeSide { .. }
+				| Form::DiscardRows
+				| Form::UnsavedChanges { .. }
+				| Form::UnsavedConflicts { .. }
+				| Form::ExternalModified { .. }
+		) {
 		header_actions(&mut app.ui, &handle);
 	}
 	let ui = &mut app.ui;
@@ -710,7 +1581,8 @@ fn build(app: &mut Tern) {
 	let first = app.git.dialog.fields.first().map(|(_, n)| *n);
 	match first {
 		Some(node) => stencil_kit::focus::focus(&mut app.ui, node),
-		None => app.ui.focus(handle.card),
+		None if !s.alert => app.ui.focus(handle.card),
+		None => {},
 	}
 	revalidate(app);
 }
@@ -772,7 +1644,7 @@ fn fill(app: &mut Tern, parent: NodeId, form: &Form) -> bool {
 			);
 			true
 		},
-		Form::EditMessage { summary, body } => {
+		Form::EditMessage { summary, body } | Form::Squash { summary, body, .. } => {
 			input(
 				app,
 				parent,
@@ -813,6 +1685,15 @@ fn fill(app: &mut Tern, parent: NodeId, form: &Form) -> bool {
 				"https://github.com/owner/repo.git",
 				"",
 			);
+			preview(app, parent);
+			input(
+				app,
+				parent,
+				F::Depth,
+				&tr!("git.dialog.shallow_depth"),
+				&tr!("git.dialog.shallow_depth_placeholder"),
+				"",
+			);
 			let start = start_dir(app);
 			let source = host_source(app);
 			picker(app, parent, F::Dest, &tr!("git.dialog.clone_into"), &start, Kind::Dir, source);
@@ -851,8 +1732,229 @@ fn fill(app: &mut Tern, parent: NodeId, form: &Form) -> bool {
 			);
 			true
 		},
-		Form::Confirm { .. } | Form::DiscardRows => false,
+		Form::Confirm { .. }
+		| Form::TakeSide { .. }
+		| Form::DiscardRows
+		| Form::UnsavedChanges { .. }
+		| Form::UnsavedConflicts { .. }
+		| Form::ExternalModified { .. }
+		| Form::TrustRepo { .. } => false,
+		Form::AuthPrompt { kind, detail, .. } => {
+			if let Some(summary) = auth_detail_line(detail) {
+				ui!(retain &mut app.ui, parent => <div class="dlg-err">{summary}</div>);
+			}
+			match kind {
+				AuthPromptKind::Credentials { password_only, .. } => {
+					if !password_only {
+						input(
+							app,
+							parent,
+							F::Username,
+							&tr!("git.dialog.username"),
+							&tr!("git.dialog.username_placeholder"),
+							"",
+						);
+					}
+					secret_input(
+						app,
+						parent,
+						F::Secret,
+						&tr!("git.dialog.password_or_token"),
+						&tr!("git.dialog.password_or_token_placeholder"),
+					);
+				},
+				AuthPromptKind::SshPassphrase { .. } => {
+					secret_input(
+						app,
+						parent,
+						F::Secret,
+						&tr!("git.dialog.passphrase"),
+						&tr!("git.dialog.ssh_passphrase_placeholder"),
+					);
+				},
+				AuthPromptKind::GpgPassphrase => {
+					secret_input(
+						app,
+						parent,
+						F::Secret,
+						&tr!("git.dialog.passphrase"),
+						&tr!("git.dialog.gpg_passphrase_placeholder"),
+					);
+				},
+			}
+			false
+		},
+		Form::BranchCleanup => {
+			cleanup_fields(app, parent);
+			false
+		},
+		Form::AddSubmodule => {
+			input(
+				app,
+				parent,
+				F::Url,
+				&tr!("git.dialog.submodule_url"),
+				"https://github.com/owner/repo.git",
+				"",
+			);
+			input(app, parent, F::Path, &tr!("git.dialog.submodule_path"), "vendor/lib", "");
+			false
+		},
+		Form::EditSubmoduleUrl { url, .. } => {
+			input(
+				app,
+				parent,
+				F::Url,
+				&tr!("git.dialog.submodule_url"),
+				"https://github.com/owner/repo.git",
+				url,
+			);
+			preview(app, parent);
+			false
+		},
+		Form::CommitSubmodule { path } => {
+			input(
+				app,
+				parent,
+				F::Message,
+				&tr!("git.dialog.commit_message"),
+				&tr!("git.dialog.commit_submodule_placeholder", path = path),
+				"",
+			);
+			false
+		},
+		Form::AddWorktree { target } => {
+			let start = start_dir(app);
+			let source = host_source(app);
+			picker(
+				app,
+				parent,
+				F::Path,
+				&tr!("git.dialog.worktree_folder"),
+				&start,
+				Kind::Dir,
+				source,
+			);
+			let initial_target = target.clone().unwrap_or_else(|| head_label(app));
+			input(app, parent, F::Target, &tr!("git.dialog.worktree_target"), "main", &initial_target);
+			input(
+				app,
+				parent,
+				F::Name,
+				&tr!("git.dialog.worktree_new_branch"),
+				&tr!("git.dialog.optional_new_branch"),
+				"",
+			);
+			false
+		},
+		Form::SetUpstream { current, .. } => {
+			input(
+				app,
+				parent,
+				F::Target,
+				&tr!("git.dialog.upstream_branch"),
+				"origin/main",
+				current.as_deref().unwrap_or_default(),
+			);
+			false
+		},
+		Form::EditRemote { url, push_url, .. } => {
+			input(
+				app,
+				parent,
+				F::Url,
+				&tr!("git.dialog.fetch_url"),
+				"https://host/owner/repo.git",
+				url,
+			);
+			input(
+				app,
+				parent,
+				F::PushUrl,
+				&tr!("git.dialog.push_url"),
+				&tr!("git.dialog.optional_same_as_fetch"),
+				push_url.as_deref().unwrap_or_default(),
+			);
+			preview(app, parent);
+			false
+		},
+		Form::AnnotateTag { message, .. } => {
+			textarea(
+				app,
+				parent,
+				F::Message,
+				&tr!("git.dialog.message"),
+				&tr!("git.dialog.tag_annotation_placeholder"),
+				message,
+			);
+			true
+		},
+		Form::EditStashMessage { message, .. } => {
+			input(
+				app,
+				parent,
+				F::Message,
+				&tr!("git.dialog.message"),
+				&tr!("git.dialog.stash_message_placeholder"),
+				message,
+			);
+			false
+		},
+		Form::CreateBranchFromStash { .. } => {
+			input(
+				app,
+				parent,
+				F::Name,
+				&tr!("git.dialog.branch_name"),
+				&tr!("git.dialog.feature_my_change"),
+				"",
+			);
+			false
+		},
+		Form::ApplyPatch => {
+			let source = host_source(app);
+			picker(app, parent, F::Path, &tr!("git.dialog.patch_file"), "~/", Kind::File, source);
+			false
+		},
 	}
+}
+
+/// Renders the Branch Cleanup candidate checklist with Select All / Clear
+/// toggles.
+fn cleanup_fields(app: &mut Tern, parent: NodeId) {
+	let candidates = cached_cleanup_candidates(app);
+	let selected = &app.git.dialog.cleanup_selected;
+	let all_selected =
+		!candidates.is_empty() && candidates.iter().all(|c| selected.contains(&c.name));
+	ui!(retain &mut app.ui, parent =>
+		<div class="dlg-cleanup">
+			if candidates.is_empty() {
+				<div class="dlg-empty">{tr!("git.dialog.no_branches_to_clean")}</div>
+			} else {
+				<div class="dlg-cl-bar">
+					<span class="dlg-cl-cnt">{tr!("git.dialog.cleanup_count", selected = selected.len(), total = candidates.len())}</span>
+					<button class="btn sm" type="button"
+						on:click={DialogAction::SelectAllCleanup(!all_selected)}>
+						{if all_selected { tr!("git.dialog.clear") } else { tr!("git.dialog.select_all") }}
+					</button>
+				</div>
+				<div class="dlg-cl-list" role="group">
+					for c in candidates.iter(), key = c.name.clone() {
+						<button class="dlg-cl-row" type="button"
+							class:on={selected.contains(&c.name)}
+							on:click={DialogAction::ToggleCleanup(c.name.clone())}>
+							<span class="ki-cb" class:on={selected.contains(&c.name)}><i:check/></span>
+							<span class="nm">{c.name.as_str()}</span>
+							<span class="rsn">{match c.reason {
+								CleanupReason::Gone => tr!("git.dialog.cleanup_gone"),
+								CleanupReason::Merged => tr!("git.dialog.cleanup_merged"),
+							}}</span>
+						</button>
+					}
+				</div>
+			}
+		</div>
+	);
 }
 
 /// The phone's New branch extras under the name: prefix chips from the
@@ -1018,15 +2120,31 @@ fn provider_fields(app: &mut Tern, parent: NodeId, clone: bool) {
 }
 
 fn preview(app: &mut Tern, parent: NodeId) {
-	let Some(resolved) = provider_url(app) else {
+	if let Some(resolved) = provider_url(app) {
+		let empty = resolved.is_err();
+		let url =
+			resolved.unwrap_or_else(|_| tr!("git.dialog.the_resolved_url_shows_here").into_owned());
+		ui!(retain &mut app.ui, parent =>
+			<div class="dlg-preview" class:empty={empty}><i:link/><span>{url}</span></div>
+		);
 		return;
-	};
-	let empty = resolved.is_err();
-	let url =
-		resolved.unwrap_or_else(|_| tr!("git.dialog.the_resolved_url_shows_here").into_owned());
-	ui!(retain &mut app.ui, parent =>
-		<div class="dlg-preview" class:empty={empty}><i:link/><span>{url}</span></div>
-	);
+	}
+	if matches!(
+		app.git.dialog.form,
+		Some(Form::AddRemote | Form::EditRemote { .. } | Form::EditSubmoduleUrl { .. } | Form::Clone)
+	) {
+		let hint = ssh_url_hint(&value(app, F::Url));
+		let has_hint = hint.is_some();
+		let text = hint.map_or_default(|h| match h.user {
+			Some(user) => format!("{user}@{} · {}", h.host, h.message),
+			None => format!("{} · {}", h.host, h.message),
+		});
+		ui!(retain &mut app.ui, parent =>
+			<div class="dlg-ssh-hint" hidden={!has_hint}>
+				<i:key/><span>{text}</span>
+			</div>
+		);
+	}
 }
 
 /// The URL GitHub's or Gitea's fields name (`None` for URL, which has its
@@ -1127,7 +2245,28 @@ fn input(
 	placeholder: &str,
 	value: &str,
 ) -> NodeId {
-	let optional = matches!(f, F::PushUrl | F::Message);
+	input_field(app, parent, f, label, placeholder, value, false)
+}
+
+/// A labeled single-line field (`secret` masks input and suppresses Cut/Copy
+/// and spelling suggestions in its context menu).
+fn input_field(
+	app: &mut Tern,
+	parent: NodeId,
+	f: F,
+	label: &str,
+	placeholder: &str,
+	value: &str,
+	secret: bool,
+) -> NodeId {
+	let optional = match f {
+		F::PushUrl | F::Username => true,
+		F::Message => matches!(app.git.dialog.form, Some(Form::CreateTag { .. } | Form::Stash)),
+		F::Name => matches!(app.git.dialog.form, Some(Form::AddWorktree { .. })),
+		F::Target => matches!(app.git.dialog.form, Some(Form::SetUpstream { .. })),
+		F::Depth => matches!(app.git.dialog.form, Some(Form::Clone)),
+		_ => false,
+	};
 	let doc = &mut app.ui;
 	let field_div = doc.create(Tag::Div);
 	doc.append(parent, field_div);
@@ -1157,8 +2296,16 @@ fn input(
 		.expect("mounted dialog TextField")
 		.field()
 		.input;
+	super::menus::attach_text_field_menu(doc, input_node, secret);
 	app.git.dialog.fields.push((f, input_node));
 	input_node
+}
+
+/// A labeled masked single-line input for passwords, tokens and passphrases.
+fn secret_input(app: &mut Tern, parent: NodeId, f: F, label: &str, placeholder: &str) -> NodeId {
+	let node = input_field(app, parent, f, label, placeholder, "", true);
+	app.ui.set_secret(node, true);
+	node
 }
 
 /// A labeled multi-line field.
@@ -1197,6 +2344,7 @@ fn textarea(
 		.area()
 		.input;
 	doc.add_class(input_node, "dlg-area");
+	super::menus::attach_text_field_menu(doc, input_node, false);
 	app.git.dialog.fields.push((f, input_node));
 	input_node
 }
@@ -1249,6 +2397,7 @@ fn picker(
 	let opts =
 		pathpick::Opts { value, placeholder, kind, inline: true, source, on_change: Rc::new(picked) };
 	let picker = pathpick::mount(app, field, &opts);
+	super::menus::attach_text_field_menu(&mut app.ui, picker.input, false);
 	app.git.dialog.fields.push((f, picker.input));
 	app.git.dialog.pickers.push(picker);
 }
@@ -1265,7 +2414,12 @@ fn changed(app: &mut Tern, f: F) {
 	// dash.
 	let naming = matches!(
 		app.git.dialog.form,
-		Some(Form::CreateBranch { .. } | Form::RenameBranch { .. } | Form::CreateTag { .. })
+		Some(
+			Form::CreateBranch { .. }
+				| Form::RenameBranch { .. }
+				| Form::CreateTag { .. }
+				| Form::CreateBranchFromStash { .. }
+		)
 	);
 	if f == F::Name
 		&& naming
@@ -1343,12 +2497,25 @@ enum Submit {
 	Op(Op),
 	/// `git init` this directory (on its host).
 	Init(Place),
-	/// Clone the URL into the directory (on its host).
-	Clone(String, Place),
+	/// Clone the URL into the directory (on its host), with optional shallow
+	/// depth.
+	Clone(String, Place, Option<u32>),
+	/// Resolve these conflicted files by taking one side.
+	TakeSide { paths: Vec<String>, side: ConflictSide },
 	/// Discard the picked diff rows.
 	DiscardRows,
 	/// Start AI staging with this instruction.
 	AiStage(String),
+	/// Save inline edits then continue with `after`.
+	SaveAndContinue { block: u64, after: AfterUnsaved },
+	/// Give up the unsaved conflicts then continue with `after`.
+	DropConflicts { after: AfterUnsaved },
+	/// Reload inline-edited file from disk.
+	ReloadFromDisk { block: u64 },
+	/// Trust a repository in global `safe.directory` and reload/open it.
+	TrustRepo { dir: Place, path: PathBuf, open_block: bool },
+	/// Retry an operation once with ephemeral credentials or passphrase.
+	AuthOp { op: Op, auth: AuthInput },
 }
 
 /// Why a form cannot submit.
@@ -1417,13 +2584,36 @@ fn check(app: &Tern) -> Result<Submit, Problem> {
 			Ok(Submit::Op(Op::CreateTag { name, at: at.clone(), message }))
 		},
 		Form::EditMessage { .. } => {
+			if app.git.dialog.loading {
+				return Err(blank(tr!("git.mod.still_loading_the_repository")));
+			}
 			let summary = value(app, F::Summary);
 			if summary.is_empty() {
 				return Err(blank(tr!("git.dialog.write_a_summary")));
 			}
 			let body =
 				field(app, F::Body).map_or_default(|n| app.ui.input_value(n).trim_end().to_owned());
-			Ok(Submit::Op(Op::Reword { summary, body }))
+			// An older Tern on another host knows only `Reword`, which rewrites
+			// whatever `HEAD` is: enough while it has not moved.
+			let moved = repo.and_then(|r| r.snap.head.oid()) != app.git.dialog.head.as_deref();
+			Ok(Submit::Op(match &app.git.dialog.head {
+				Some(sha) if here || moved => Op::RewordCommit { sha: sha.clone(), summary, body },
+				_ => Op::Reword { summary, body },
+			}))
+		},
+		Form::Squash { oldest, newest, .. } => {
+			let summary = value(app, F::Summary);
+			if summary.is_empty() {
+				return Err(blank(tr!("git.dialog.write_a_summary")));
+			}
+			let body =
+				field(app, F::Body).map_or_default(|n| app.ui.input_value(n).trim_end().to_owned());
+			Ok(Submit::Op(Op::Squash {
+				oldest: oldest.clone(),
+				newest: newest.clone(),
+				summary,
+				body,
+			}))
 		},
 		Form::AddRemote => {
 			let name = value(app, F::Name);
@@ -1491,7 +2681,8 @@ fn check(app: &Tern) -> Result<Submit, Problem> {
 					value = pathpick::tilde(&dest, home.as_deref())
 				)));
 			}
-			Ok(Submit::Clone(url, Place::new(host(app), dest)))
+			let depth = parse_clone_depth(&value(app, F::Depth)).map_err(bad)?;
+			Ok(Submit::Clone(url, Place::new(host(app), dest), depth))
 		},
 		Form::SavePatch { id } => {
 			Ok(Submit::Op(Op::SavePatch { id: id.clone(), dest: patch_dest(app)? }))
@@ -1506,13 +2697,190 @@ fn check(app: &Tern) -> Result<Submit, Problem> {
 			Ok(Submit::Op(Op::Stash((!message.is_empty()).then_some(message))))
 		},
 		Form::Confirm { op, .. } => Ok(Submit::Op(op.clone())),
+		Form::TakeSide { paths, side } => Ok(Submit::TakeSide { paths: paths.clone(), side: *side }),
 		Form::DiscardRows => Ok(Submit::DiscardRows),
+		Form::UnsavedChanges { block, after, .. } => {
+			Ok(Submit::SaveAndContinue { block: *block, after: after.clone() })
+		},
+		Form::UnsavedConflicts { after, .. } => Ok(Submit::DropConflicts { after: after.clone() }),
+		Form::ExternalModified { block, .. } => Ok(Submit::ReloadFromDisk { block: *block }),
 		Form::AiStage => {
 			let instruction = value(app, F::Message);
 			if instruction.is_empty() {
 				return Err(blank(tr!("git.dialog.describe_the_changes_to_stage")));
 			}
 			Ok(Submit::AiStage(instruction))
+		},
+		Form::TrustRepo { dir, path, open_block } => Ok(Submit::TrustRepo {
+			dir:        dir.clone(),
+			path:       path.clone(),
+			open_block: *open_block,
+		}),
+		Form::AuthPrompt { op, kind, .. } => {
+			// Passwords and passphrases must not be trimmed.
+			let secret =
+				field(app, F::Secret).map_or_default(|node| app.ui.input_value(node).to_owned());
+			if secret.is_empty() {
+				let msg = match kind {
+					AuthPromptKind::Credentials { .. } => tr!("git.dialog.enter_password_or_token"),
+					AuthPromptKind::SshPassphrase { .. } | AuthPromptKind::GpgPassphrase => {
+						tr!("git.dialog.enter_passphrase")
+					},
+				};
+				return Err(blank(msg));
+			}
+			let username = match kind {
+				AuthPromptKind::Credentials { password_only: false, .. } => value(app, F::Username),
+				_ => String::new(),
+			};
+			if secret.contains(['\r', '\n', '\0']) || username.contains(['\r', '\n', '\0']) {
+				return Err(bad(tr!("git.dialog.auth_no_newlines")));
+			}
+			Ok(Submit::AuthOp {
+				op:   op.clone(),
+				auth: AuthInput { kind: kind.clone(), username, secret },
+			})
+		},
+		Form::BranchCleanup => {
+			// Only what the list still offers: a branch picked before may have
+			// been checked out or committed to since.
+			let branches: Vec<String> = repo
+				.map_or_default(|r| cleanup_candidates(&r.snap))
+				.into_iter()
+				.map(|c| c.name)
+				.filter(|name| app.git.dialog.cleanup_selected.contains(name))
+				.collect();
+			if branches.is_empty() {
+				return Err(blank(tr!("git.dialog.select_at_least_one_branch")));
+			}
+			Ok(Submit::Op(Op::DeleteBranches(branches)))
+		},
+		Form::AddSubmodule => {
+			let url = value(app, F::Url);
+			if url.is_empty() {
+				return Err(blank(tr!("git.dialog.enter_the_repository_url")));
+			}
+			if url.contains(char::is_whitespace) {
+				return Err(bad(tr!("git.dialog.urls_can_t_contain_spaces")));
+			}
+			let path = value(app, F::Path);
+			if path.is_empty() {
+				return Err(blank(tr!("git.dialog.enter_submodule_path")));
+			}
+			if path.starts_with('-') {
+				return Err(bad(tr!("git.dialog.names_can_t_start_with")));
+			}
+			Ok(Submit::Op(Op::SubmoduleAdd { url, path }))
+		},
+		Form::EditSubmoduleUrl { path, .. } => {
+			let url = value(app, F::Url);
+			if url.is_empty() {
+				return Err(blank(tr!("git.dialog.enter_the_repository_url")));
+			}
+			if url.contains(char::is_whitespace) {
+				return Err(bad(tr!("git.dialog.urls_can_t_contain_spaces")));
+			}
+			Ok(Submit::Op(Op::SubmoduleEditUrl { path: path.clone(), url }))
+		},
+		Form::CommitSubmodule { path } => {
+			let message = value(app, F::Message);
+			if message.is_empty() {
+				return Err(blank(tr!("git.dialog.enter_commit_message")));
+			}
+			Ok(Submit::Op(Op::SubmoduleCommit { path: path.clone(), message }))
+		},
+		Form::AddWorktree { .. } => {
+			if value(app, F::Path).is_empty() {
+				return Err(blank(tr!("git.dialog.choose_a_folder")));
+			}
+			let path = host_path(F::Path);
+			let target = value(app, F::Target);
+			if target.is_empty() {
+				return Err(blank(tr!("git.dialog.enter_worktree_target")));
+			}
+			let new_branch = value(app, F::Name);
+			let new_branch = if new_branch.is_empty() {
+				None
+			} else {
+				if let Some(problem) = ref_name_error(&new_branch) {
+					return Err(bad(problem));
+				}
+				Some(new_branch)
+			};
+			Ok(Submit::Op(Op::WorktreeAdd { path, target, new_branch }))
+		},
+		Form::SetUpstream { branch, current } => {
+			let upstream = value(app, F::Target);
+			if upstream.is_empty() {
+				if current.is_none() {
+					return Err(blank(tr!("git.dialog.enter_upstream_branch")));
+				}
+				return Ok(Submit::Op(Op::SetUpstream { branch: branch.clone(), upstream: None }));
+			}
+			if let Some(problem) = ref_name_error(&upstream) {
+				return Err(bad(problem));
+			}
+			Ok(Submit::Op(Op::SetUpstream { branch: branch.clone(), upstream: Some(upstream) }))
+		},
+		Form::EditRemote { name, .. } => {
+			let url = value(app, F::Url);
+			if url.is_empty() {
+				return Err(blank(tr!("git.dialog.enter_the_fetch_url")));
+			}
+			let push = value(app, F::PushUrl);
+			if url.contains(char::is_whitespace) || push.contains(char::is_whitespace) {
+				return Err(bad(tr!("git.dialog.urls_can_t_contain_spaces")));
+			}
+			Ok(Submit::Op(Op::EditRemote {
+				name: name.clone(),
+				url,
+				push_url: (!push.is_empty()).then_some(push),
+			}))
+		},
+		Form::AnnotateTag { name, .. } => {
+			let message =
+				field(app, F::Message).map_or_default(|n| app.ui.input_value(n).trim().to_owned());
+			if message.is_empty() {
+				return Err(blank(tr!("git.dialog.enter_tag_message")));
+			}
+			Ok(Submit::Op(Op::AnnotateTag { name: name.clone(), message }))
+		},
+		Form::EditStashMessage { target, .. } => {
+			let message = value(app, F::Message);
+			if message.is_empty() {
+				return Err(blank(tr!("git.dialog.enter_stash_message")));
+			}
+			Ok(Submit::Op(Op::EditStashMessage { target: target.clone(), message }))
+		},
+		Form::CreateBranchFromStash { target, .. } => {
+			let name = value(app, F::Name);
+			ref_name(&name, &tr!("git.dialog.name_the_branch"))?;
+			if local_exists(&name) {
+				return Err(bad(tr!("git.dialog.a_branch_named_name_already_exists", name = &name)));
+			}
+			Ok(Submit::Op(Op::CreateBranchFromStash { target: target.clone(), name }))
+		},
+		Form::ApplyPatch => {
+			let text = value(app, F::Path);
+			if text.is_empty() || text.ends_with('/') {
+				return Err(blank(tr!("git.dialog.choose_patch_file")));
+			}
+			let path = host_path(F::Path);
+			let resolved = if here
+				&& path.is_relative()
+				&& let Some(origin) = &app.git.dialog.origin
+			{
+				origin.root.root.join(&path)
+			} else {
+				path
+			};
+			if here && resolved.is_dir() {
+				return Err(bad(tr!("git.dialog.that_is_a_folder_name_a")));
+			}
+			if here && !resolved.is_file() {
+				return Err(bad(tr!("git.dialog.patch_file_not_found")));
+			}
+			Ok(Submit::Op(Op::ApplyPatch(resolved)))
 		},
 	}
 }
@@ -1692,7 +3060,9 @@ fn revalidate(app: &mut Tern) {
 		doc.emit(input, Feedback { error, count });
 	}
 	handle.set_error(doc, shown.as_deref());
-	if let Some(primary) = handle.primary {
+	if !matches!(d.form, Some(Form::TrustRepo { .. } | Form::UnsavedConflicts { .. }))
+		&& let Some(primary) = handle.primary
+	{
 		ui!(patch doc, primary => <button class="dlg-go" class:dim={invalid}/>);
 	}
 }
@@ -1720,15 +3090,151 @@ fn submit(app: &mut Tern) {
 			crate::view::touch::haptic(app, crate::view::touch::Haptic::Success);
 		},
 		Submit::Op(op) => super::run(app, &origin, op),
+		Submit::TakeSide { paths, side } => {
+			for path in paths {
+				super::run(app, &origin, Op::TakeConflictSide { path, side });
+			}
+		},
 		Submit::Init(dir) => app.session.repos.init(dir),
-		Submit::Clone(url, dest) => app.session.repos.clone_repo(url, dest),
+		Submit::Clone(url, dest, depth) => {
+			app.session.repos.clone_repo_with_depth(url, dest, depth);
+		},
 		Submit::DiscardRows => app
 			.session
 			.repos
 			.with(&origin.root, |repo, notes| repo.apply_rows(RowAction::Discard, notes)),
 		Submit::AiStage(instruction) => app.session.repos.ai_stage(&origin.root, &instruction),
+		Submit::SaveAndContinue { block, after } => {
+			super::editor::save_then(app, block, &origin, after);
+		},
+		Submit::DropConflicts { after } => {
+			app.git.dialog.conflicts_dropped = true;
+			run_after_unsaved(app, &origin, after);
+		},
+		Submit::ReloadFromDisk { block } => super::editor::reload_from_disk(app, block),
+		Submit::TrustRepo { dir, path, open_block } => {
+			app.session.repos.trust_repository(&dir, path, open_block);
+		},
+		Submit::AuthOp { op, auth } => {
+			app.session.repos.run_with_auth(&origin.root, op, auth);
+		},
 	}
 	app.render();
+}
+
+/// Discards dirty inline edits and runs the pending navigation/checkout.
+fn dont_save(app: &mut Tern) {
+	let Some(origin) = app.git.dialog.origin.clone() else {
+		return;
+	};
+	let Some(Form::UnsavedChanges { block, after, .. }) = app.git.dialog.form.clone() else {
+		return;
+	};
+	close(app);
+	super::editor::discard_edits(app, block);
+	run_after_unsaved(app, &origin, after);
+	app.render();
+}
+
+/// Forces overwriting the externally modified file on disk with the inline
+/// buffer.
+fn overwrite_disk(app: &mut Tern) {
+	let Some(Form::ExternalModified { block, .. }) = app.git.dialog.form.clone() else {
+		return;
+	};
+	close(app);
+	super::editor::save(app, block, true);
+	app.render();
+}
+
+/// Executes `after` once dirty inline edits were saved or discarded.
+pub(super) fn run_after_unsaved(app: &mut Tern, origin: &Origin, after: AfterUnsaved) {
+	match after {
+		AfterUnsaved::CloseFile => {
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.close_file());
+		},
+		AfterUnsaved::OpenFile { request, mode } => {
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.open_file(request, mode));
+		},
+		AfterUnsaved::SetMode(mode) => {
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.set_mode(mode));
+			if mode != OpenMode::History {
+				let file = mode == OpenMode::File;
+				if app.session.settings.git.diff_file_view != file {
+					app.session.settings.git.diff_file_view = file;
+					app.session.save_settings();
+				}
+			}
+		},
+		AfterUnsaved::StepFile { delta, last } => {
+			app.session.repos.with(&origin.root, |repo, _| {
+				repo.step_file(delta, last);
+			});
+		},
+		AfterUnsaved::ToggleScope => {
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.toggle_scope());
+		},
+		AfterUnsaved::RunOp(op) => super::run(app, origin, op),
+		AfterUnsaved::Pull(mode) => {
+			app.session.repos.pull(&origin.root, mode);
+		},
+		AfterUnsaved::PullAndRetryPush { block, mode, op } => {
+			super::prompt::start_pull_and_retry(app, block, origin, mode, op);
+		},
+		AfterUnsaved::CloseTarget(target) => {
+			crate::view::guard::close(app, target);
+		},
+		AfterUnsaved::Travel { block, way } => {
+			super::travel::go(app, block, way);
+		},
+		AfterUnsaved::Jump { target } => {
+			if origin.block.is_none() {
+				super::reveal(app, &origin.root);
+			}
+			app.session.repos.with(&origin.root, |repo, _| {
+				repo.close_file();
+				repo.jump(&target);
+			});
+		},
+		AfterUnsaved::ShowWip => {
+			app.session.repos.with(&origin.root, |repo, _| {
+				repo.close_file();
+				repo.select_wip();
+			});
+			super::changes::show(app, origin);
+		},
+		AfterUnsaved::OpenSubmodule { block, place, commit } => {
+			super::navigate_and_inspect(app, block, &place, commit);
+		},
+		AfterUnsaved::GitBack { block } => super::back(app, block),
+		AfterUnsaved::OpenConflict { path } => {
+			if origin.block.is_none() {
+				super::reveal(app, &origin.root);
+			}
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.open_conflict(&path));
+		},
+		AfterUnsaved::JumpPinned => super::jump_pinned(app, origin),
+		AfterUnsaved::Quit => crate::view::windows::quit::go_on(app),
+		AfterUnsaved::InteractiveRebase { base, label } => {
+			super::rebase::start_interactive(app, origin, base, label);
+		},
+		AfterUnsaved::InteractiveCherryPick(shas) => {
+			super::rebase::start_cherry_pick(app, origin, shas);
+		},
+		AfterUnsaved::InteractiveRebaseBranch { source, target, target_label } => {
+			super::rebase::start_interactive_branch(app, origin, &source, target, target_label);
+		},
+	}
 }
 
 /// Nudges the card sideways (a submit that cannot go through).
@@ -1738,12 +3244,42 @@ fn shake(app: &mut Tern) {
 	}
 }
 
+/// Concise single-line summary of git's auth error for the prompt card,
+/// stripping any embedded `user[:pass]@` URL credentials.
+fn auth_detail_line(detail: &str) -> Option<String> {
+	let line = detail
+		.lines()
+		.map(str::trim)
+		.find(|line| !line.is_empty())?;
+	let mut out = String::with_capacity(line.len());
+	let mut rest = line;
+	while let Some(scheme_end) = rest.find("://") {
+		let prefix_end = scheme_end + 3;
+		out.push_str(&rest[..prefix_end]);
+		let tail = &rest[prefix_end..];
+		let authority_end = tail
+			.find(|c: char| c.is_whitespace() || matches!(c, '/' | '\'' | '"'))
+			.unwrap_or(tail.len());
+		let authority = &tail[..authority_end];
+		out.push_str(
+			authority
+				.rfind('@')
+				.map_or(authority, |at| &authority[at + 1..]),
+		);
+		rest = &tail[authority_end..];
+	}
+	out.push_str(rest);
+	Some(out)
+}
+
 /// Enter submits (⌘Enter in a multi-line field), Esc cancels.
 fn keydown(doc: &mut Document, ev: &mut Event) {
 	let cmd = ev.mods.primary || ev.mods.secondary;
 	match ev.key {
 		Some(Key::Enter) if !cmd => {
-			if doc.closest(ev.target, "textarea").is_some() {
+			if doc.closest(ev.target, "textarea").is_some()
+				|| doc.closest(ev.target, "button").is_some()
+			{
 				return;
 			}
 			ev.prevent();
@@ -1848,5 +3384,186 @@ mod tests {
 		assert!(long.len() <= 52 && !long.ends_with('-'), "{long}");
 		assert_eq!(patch_file("2c109ef", "Add remote form"), "2c109ef-add-remote-form.patch");
 		assert_eq!(patch_file("2c109ef", "!!!"), "2c109ef.patch");
+	}
+
+	#[test]
+	fn cleanup_candidates_find_merged_and_gone_and_skip_active_or_worktree_branches() {
+		use stencil_git::model::{Branch, Commit, Head, Snapshot, Worktree, WorktreeKind};
+
+		let head_oid = "a".repeat(40);
+		let parent_oid = "b".repeat(40);
+		let unmerged_oid = "c".repeat(40);
+		let mk_branch =
+			|name: &str, target: &str, current: bool, gone: bool, remote: Option<&str>| Branch {
+				name: name.to_owned(),
+				remote: remote.map(str::to_owned),
+				target: target.to_owned(),
+				upstream: None,
+				ahead: 0,
+				behind: 0,
+				gone,
+				current,
+			};
+		let mk_commit = |id: &str, parents: Vec<String>| Commit {
+			id: id.to_owned(),
+			subject: String::new(),
+			summary: String::new(),
+			author: String::new(),
+			email: String::new(),
+			time: 0,
+			parents,
+			refs: Vec::new(),
+			local: false,
+			signature: None,
+			co_authors: Vec::new(),
+		};
+		let snap = Snapshot {
+			head: Head::Branch { name: String::from("main"), oid: Some(head_oid.clone()) },
+			commits: vec![
+				mk_commit(&head_oid, vec![parent_oid.clone()]),
+				mk_commit(&parent_oid, Vec::new()),
+			],
+			branches: vec![
+				mk_branch("main", &head_oid, true, false, None),
+				mk_branch("feat/merged", &parent_oid, false, false, None),
+				mk_branch("feat/gone", &unmerged_oid, false, true, None),
+				mk_branch("feat/active", &unmerged_oid, false, false, None),
+				mk_branch("feat/in-wt", &parent_oid, false, false, None),
+				mk_branch("origin/old", &parent_oid, false, true, Some("origin")),
+			],
+			worktrees: vec![Worktree {
+				name:          String::from("wt"),
+				path:          std::path::PathBuf::from("/tmp/wt"),
+				branch:        Some(String::from("feat/in-wt")),
+				head:          Some(parent_oid),
+				changes:       0,
+				diff_counts:   Default::default(),
+				locked:        false,
+				locked_reason: None,
+				prunable:      false,
+				kind:          WorktreeKind::Linked,
+			}],
+			..Snapshot::default()
+		};
+		let list = super::cleanup_candidates(&snap);
+		assert_eq!(list, vec![
+			super::CleanupBranch {
+				name:   String::from("feat/merged"),
+				reason: super::CleanupReason::Merged,
+			},
+			super::CleanupBranch {
+				name:   String::from("feat/gone"),
+				reason: super::CleanupReason::Gone,
+			},
+		]);
+	}
+
+	#[test]
+	fn cleanup_candidates_never_include_protected_or_remote_head_branches_from_feature_branch() {
+		use stencil_git::model::{Branch, Commit, Head, Snapshot};
+
+		let feature_oid = "a".repeat(40);
+		let base_oid = "b".repeat(40);
+		let older_oid = "c".repeat(40);
+		let mk_branch =
+			|name: &str, target: &str, current: bool, gone: bool, remote: Option<&str>| Branch {
+				name: name.to_owned(),
+				remote: remote.map(str::to_owned),
+				target: target.to_owned(),
+				upstream: None,
+				ahead: 0,
+				behind: 0,
+				gone,
+				current,
+			};
+		let mk_commit = |id: &str, parents: Vec<String>| Commit {
+			id: id.to_owned(),
+			subject: String::new(),
+			summary: String::new(),
+			author: String::new(),
+			email: String::new(),
+			time: 0,
+			parents,
+			refs: Vec::new(),
+			local: false,
+			signature: None,
+			co_authors: Vec::new(),
+		};
+		let snap = Snapshot {
+			head: Head::Branch { name: String::from("feat/work"), oid: Some(feature_oid.clone()) },
+			commits: vec![
+				mk_commit(&feature_oid, vec![base_oid.clone()]),
+				mk_commit(&base_oid, vec![older_oid.clone()]),
+				mk_commit(&older_oid, Vec::new()),
+			],
+			branches: vec![
+				mk_branch("feat/work", &feature_oid, true, false, None),
+				mk_branch("main", &base_oid, false, false, None),
+				mk_branch("master", &base_oid, false, false, None),
+				mk_branch("develop", &base_oid, false, true, None),
+				mk_branch("trunk", &base_oid, false, false, None),
+				mk_branch("feat/merged", &older_oid, false, false, None),
+				mk_branch("origin/HEAD", &base_oid, false, false, Some("origin")),
+				mk_branch("origin/trunk", &base_oid, false, false, Some("origin")),
+			],
+			..Snapshot::default()
+		};
+		let list = super::cleanup_candidates(&snap);
+		assert_eq!(list, vec![super::CleanupBranch {
+			name:   String::from("feat/merged"),
+			reason: super::CleanupReason::Merged,
+		}]);
+	}
+
+	#[test]
+	fn parse_clone_depth_handles_empty_positive_and_invalid_values() {
+		assert_eq!(super::parse_clone_depth("").unwrap(), None);
+		assert_eq!(super::parse_clone_depth("   ").unwrap(), None);
+		assert_eq!(super::parse_clone_depth("1").unwrap(), Some(1));
+		assert_eq!(super::parse_clone_depth(" 50 ").unwrap(), Some(50));
+		assert!(super::parse_clone_depth("0").is_err());
+		assert!(super::parse_clone_depth("-3").is_err());
+		assert!(super::parse_clone_depth("abc").is_err());
+	}
+
+	#[test]
+	fn submodule_edit_url_and_commit_dialogs_validate_and_emit_ops() {
+		use stencil_git::{ops::Op, repos::Place};
+
+		use crate::{session::Session, settings::Settings, view::Tern};
+
+		let dir = tempfile::tempdir().expect("tempdir");
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let origin = super::Origin::repo(Place::local(dir.path().to_path_buf()));
+
+		super::open(&mut app, &origin, super::Form::EditSubmoduleUrl {
+			path: String::from("vendor/lib"),
+			url:  String::from("https://github.com/team/lib.git"),
+		});
+		assert!(matches!(
+			super::check(&app),
+			Ok(super::Submit::Op(Op::SubmoduleEditUrl { path, url }))
+				if path == "vendor/lib" && url == "https://github.com/team/lib.git"
+		));
+		let url_node = super::field(&app, super::F::Url).expect("url field");
+		app.ui.set_input_value(url_node, "https://bad url");
+		assert!(super::check(&app).is_err());
+		app.ui.set_input_value(url_node, "   ");
+		assert!(super::check(&app).is_err());
+
+		super::open(&mut app, &origin, super::Form::CommitSubmodule {
+			path: String::from("vendor/lib"),
+		});
+		assert!(super::check(&app).is_err(), "empty commit message rejected");
+		let msg_node = super::field(&app, super::F::Message).expect("message field");
+		app.ui.set_input_value(msg_node, "Bump vendor/lib");
+		assert!(matches!(
+			super::check(&app),
+			Ok(super::Submit::Op(Op::SubmoduleCommit { path, message }))
+				if path == "vendor/lib" && message == "Bump vendor/lib"
+		));
 	}
 }

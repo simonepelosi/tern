@@ -138,6 +138,7 @@ pub fn base_command(config: &GitConfig) -> Result<Command, GitError> {
 	if !config.gpg_key.trim().is_empty() {
 		command.args(["-c", &format!("user.signingkey={}", config.gpg_key.trim())]);
 	}
+	crate::ops::apply_active_auth(&mut command, config);
 	Ok(command)
 }
 
