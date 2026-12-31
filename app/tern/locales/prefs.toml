@@ -19125,96 +19125,6 @@ vi = "Kiểu giao diện"
 zh-Hans = "界面样式"
 zh-Hant = "介面樣式"
 
-[prefs.appearance.desktop_when_unfolded]
-en = "Desktop layout when unfolded"
-ar = "تخطيط سطح المكتب عند الفتح"
-bg = "Настолно оформление при разгънато устройство"
-bn = "ভাঁজ খোলা অবস্থায় ডেস্কটপ লেআউট"
-cs = "Rozvržení pro počítač po rozložení"
-da = "Skrivebordslayout, når enheden er foldet ud"
-de = "Desktop-Layout im aufgeklappten Zustand"
-el = "Διάταξη υπολογιστή όταν ανοίγει"
-es = "Diseño de escritorio al desplegar"
-et = "Töölaua paigutus lahtivolditult"
-fa = "چیدمان دسکتاپ در حالت بازشده"
-fi = "Työpöytäasettelu avattuna"
-fil = "Desktop layout kapag nakabuka"
-fr = "Disposition bureau en mode déplié"
-he = "פריסת שולחן עבודה במצב פתוח"
-hi = "खोलने पर डेस्कटॉप लेआउट"
-hr = "Stolni raspored pri rasklopljenom uređaju"
-hu = "Asztali elrendezés kihajtva"
-id = "Tata letak desktop saat dibuka"
-it = "Layout desktop quando aperto"
-ja = "展開時のデスクトップレイアウト"
-kk = "Ашылғанда жұмыс үстелі макеті"
-ko = "펼쳤을 때 데스크톱 레이아웃"
-lt = "Darbastalio išdėstymas išlankstytam įrenginiui"
-ms = "Reka letak desktop apabila dibuka"
-nb = "Skrivebordsoppsett når utbrettet"
-nl = "Desktopindeling bij uitgevouwen toestel"
-pl = "Układ pulpitu po rozłożeniu"
-pt-BR = "Layout de desktop ao desdobrar"
-pt-PT = "Disposição de ambiente de trabalho ao desdobrar"
-ro = "Aspect desktop când este desfăcut"
-ru = "Настольная раскладка в раскрытом виде"
-si = "දිග හැරූ විට ඩෙස්ක්ටොප් පිරිසැලසුම"
-sk = "Rozloženie ako na počítači po rozložení"
-sr = "Распоред радне површине када је отворен"
-sv = "Skrivbordslayout när enheten är uppvikt"
-th = "เลย์เอาต์เดสก์ท็อปเมื่อกางออก"
-tr = "Açıldığında masaüstü düzeni"
-uk = "Стільничний макет у розкладеному стані"
-ur = "کھولنے پر ڈیسک ٹاپ لے آؤٹ"
-vi = "Bố cục máy tính khi mở gập"
-zh-Hans = "展开时使用桌面布局"
-zh-Hant = "展開時使用桌面版面"
-
-[prefs.appearance.show_split_panes_on_the_inner_screen]
-en = "Show split panes together on the inner screen."
-ar = "إظهار الأجزاء المقسّمة معًا على الشاشة الداخلية."
-bg = "Показва разделените панели заедно на вътрешния екран."
-bn = "বিভক্ত প্যানগুলো ভেতরের স্ক্রিনে একসঙ্গে দেখান।"
-cs = "Rozdělené panely se zobrazí společně na vnitřní obrazovce."
-da = "Vis delte ruder sammen på den indre skærm."
-de = "Geteilte Teilfenster gemeinsam auf dem inneren Bildschirm anzeigen."
-el = "Εμφάνιση των διαιρεμένων τμημάτων μαζί στην εσωτερική οθόνη."
-es = "Muestra los paneles divididos juntos en la pantalla interior."
-et = "Kuva jagatud paanid sisemisel ekraanil koos."
-fa = "بخش‌های تقسیم‌شده را کنار هم روی صفحهٔ داخلی نمایش بده."
-fi = "Näytä jaetut ruudut yhdessä sisänäytöllä."
-fil = "Ipakita nang magkakasama ang mga split pane sa panloob na screen."
-fr = "Affiche les volets scindés ensemble sur l’écran intérieur."
-he = "הצגת חלוניות מפוצלות יחד על המסך הפנימי."
-hi = "स्प्लिट पेन को भीतरी स्क्रीन पर एक साथ दिखाएँ।"
-hr = "Prikazuje podijeljena okna zajedno na unutarnjem zaslonu."
-hu = "A felosztott paneleket együtt jeleníti meg a belső képernyőn."
-id = "Tampilkan panel terbagi bersama-sama di layar dalam."
-it = "Mostra i riquadri divisi insieme sullo schermo interno."
-ja = "分割したペインを内側の画面にまとめて表示します。"
-kk = "Бөлінген тақталарды ішкі экранда бірге көрсету."
-ko = "분할된 페인을 안쪽 화면에 함께 표시합니다."
-lt = "Rodyti padalytas sritis kartu vidiniame ekrane."
-ms = "Paparkan anak tetingkap terpisah bersama-sama pada skrin dalam."
-nb = "Vis delte paneler sammen på den indre skjermen."
-nl = "Toon gesplitste deelvensters samen op het binnenscherm."
-pl = "Pokazuj podzielone panele razem na wewnętrznym ekranie."
-pt-BR = "Mostra os painéis divididos juntos na tela interna."
-pt-PT = "Mostrar os painéis divididos em conjunto no ecrã interior."
-ro = "Afișează panourile împărțite împreună pe ecranul interior."
-ru = "Показывать разделённые панели вместе на внутреннем экране."
-si = "බෙදූ පැනල අභ්‍යන්තර තිරයේ එකට පෙන්වන්න."
-sk = "Zobrazí rozdelené panely spolu na vnútornej obrazovke."
-sr = "Приказује подељена окна заједно на унутрашњем екрану."
-sv = "Visa delade paneler tillsammans på den inre skärmen."
-th = "แสดงพาเนลที่แยกไว้ร่วมกันบนหน้าจอด้านใน"
-tr = "Bölünmüş bölmeleri iç ekranda birlikte göster."
-uk = "Показувати розділені панелі разом на внутрішньому екрані."
-ur = "اندرونی اسکرین پر تقسیم شدہ پینز کو ایک ساتھ دکھائیں۔"
-vi = "Hiện các khung đã chia cùng nhau trên màn hình trong."
-zh-Hans = "在内屏上同时显示拆分窗格。"
-zh-Hant = "在內側螢幕上一併顯示分割窗格。"
-
 [prefs.appearance.density]
 en = "Density"
 ar = "الكثافة"
@@ -53370,6 +53280,30 @@ vi = "Ảnh đại diện và tên của tác giả mỗi commit."
 zh-Hans = "每次提交的作者头像和姓名。"
 zh-Hant = "每次提交的作者頭像和姓名。"
 
+[prefs.git.custom_date_format]
+en = "Custom format"
+
+[prefs.git.custom_date_format_hint]
+en = "Tokens: YYYY, MM, MMM, DD, HH, mm, ss, A, [literal]."
+
+[prefs.git.date_format]
+en = "Date format"
+
+[prefs.git.date_format_custom]
+en = "Custom"
+
+[prefs.git.date_format_iso]
+en = "ISO"
+
+[prefs.git.date_format_relative]
+en = "Relative"
+
+[prefs.git.date_format_short]
+en = "Short"
+
+[prefs.git.how_commit_dates_display_in_the_graph]
+en = "How the graph shows when a commit was made."
+
 [prefs.git.date]
 en = "Date"
 ar = "التاريخ"
@@ -53819,51 +53753,6 @@ ur = "فائلوں کی شجری فہرست"
 vi = "Cây tệp"
 zh-Hans = "文件树"
 zh-Hant = "檔案樹"
-
-[prefs.git.list_changed_files_as_a_folder_tree]
-en = "List changed files as a folder tree (else flat paths)."
-ar = "عرض الملفات التي تغيّرت في شجرة مجلدات (وإلا فتُعرض المسارات في قائمة مسطّحة)."
-bg = "Показва променените файлове в дърво от папки (иначе като списък с пътища)."
-bn = "পরিবর্তিত ফাইলগুলো ফোল্ডার ট্রি হিসেবে তালিকাভুক্ত করুন (নাহলে সমতল পাথ)।"
-cs = "Zobrazit změněné soubory ve stromu složek (jinak jako prostý seznam cest)."
-da = "Vis ændrede filer i et mappetræ (ellers som en flad liste over stier)."
-de = "Geänderte Dateien als Ordnerbaum statt als flache Liste von Pfaden anzeigen."
-el = "Λίστα αλλαγμένων αρχείων ως δέντρο φακέλων (αλλιώς επίπεδες διαδρομές)."
-es = "Listar los archivos modificados como árbol de carpetas (si no, rutas planas)."
-et = "Kuva muudetud failid kaustapuuna (muidu failiteede loendina)."
-fa = "فایل‌های تغییریافته را به‌شکل درخت پوشه‌ها فهرست می‌کند (در غیر این صورت، مسیرها را در فهرستی ساده نشان می‌دهد)."
-fi = "Näytä muuttuneet tiedostot kansiopuuna (muuten litteinä polkuina)."
-fil = "Ilista ang mga binagong file bilang folder tree (mga path lang kung naka-off)."
-fr = "Présenter les fichiers modifiés dans une arborescence de dossiers (sinon, lister les chemins)."
-he = "הצג את הקבצים ששונו כעץ תיקיות (אחרת: נתיבים שטוחים)."
-hi = "बदली हुई फ़ाइलें फ़ोल्डर ट्री में दिखाएँ (बंद होने पर पाथ की साधारण सूची दिखाएँ)।"
-hr = "Prikaži izmijenjene datoteke u stablu mapa (inače kao popis putanja)."
-hu = "A módosított fájlok megjelenítése mappafában (kikapcsolva az útvonalak egyszerű listájaként)."
-id = "Tampilkan berkas yang berubah sebagai pohon folder. Jika dinonaktifkan, tampilkan daftar jalur tanpa pengelompokan."
-it = "Elencare i file modificati in un albero di cartelle anziché in un elenco di percorsi."
-ja = "変更されたファイルをフォルダツリーで表示します（オフの場合はパスの一覧）。"
-kk = "Өзгерген файлдарды қалталар ағашы түрінде көрсету (әйтпесе файл жолдарының тізімін көрсету)."
-ko = "변경된 파일을 폴더 트리로 표시합니다(끄면 경로 목록으로 표시)."
-lt = "Pakeistus failus rodyti aplankų medyje (kitu atveju – kelių sąraše)."
-ms = "Senaraikan fail yang berubah dalam pepohon folder (jika tidak, sebagai senarai laluan tanpa hierarki)."
-nb = "Vis endrede filer i et mappetre (ellers som en liste med filstier)."
-nl = "Toon gewijzigde bestanden in een mappenstructuur (anders als lijst met paden)."
-pl = "Wyświetlaj zmienione pliki jako drzewo folderów (w przeciwnym razie płaskie ścieżki)."
-pt-BR = "Listar arquivos alterados como uma árvore de pastas (senão caminhos simples)."
-pt-PT = "Listar os ficheiros alterados como uma árvore de pastas (caso contrário, caminhos planos)."
-ro = "Afișează fișierele modificate într-un arbore de directoare (altfel, într-o listă de căi)."
-ru = "Показывать изменённые файлы деревом папок, а не списком путей."
-si = "වෙනස් වූ ගොනු ෆෝල්ඩර වෘක්ෂයක් ලෙස ලැයිස්තුගත කරන්න (නැත්නම් ගොනු මාර්ග සෘජුව ලැයිස්තුගත කරන්න)."
-sk = "Zmenené súbory zobraziť v strome priečinkov (inak ako jednoduchý zoznam ciest)."
-sr = "Прикажи измењене датотеке у стаблу фасцикли (иначе као обичан списак путања)."
-sv = "Visa ändrade filer i ett mappträd (annars som en lista med sökvägar)."
-th = "แสดงไฟล์ที่เปลี่ยนแปลงตามโครงสร้างโฟลเดอร์ (ถ้าปิดจะแสดงเป็นรายการพาธ)"
-tr = "Değişen dosyaları klasör ağacı olarak listele (aksi halde düz yollar)."
-uk = "Показувати змінені файли як дерево папок (інакше — як список шляхів)."
-ur = "تبدیل شدہ فائلیں فولڈروں کی شجری ترتیب میں دکھائیں (ورنہ راستوں کی سادہ فہرست دکھائیں)۔"
-vi = "Liệt kê các tệp đã thay đổi dưới dạng cây thư mục (nếu không thì đường dẫn phẳng)."
-zh-Hans = "按目录树列出有改动的文件（关闭时平铺文件路径）。"
-zh-Hant = "按目錄樹列出有變更的檔案（關閉時平鋪檔案路徑）。"
 
 [prefs.git.text_encoding]
 en = "Text encoding"
@@ -69524,6 +69413,12 @@ vi = "Ghi phím bổ trợ cùng một chữ số; {tenth} hiển thị thẻ th
 zh-Hans = "请按下修饰键加数字键；{tenth} 用于切换到第 10 个标签页 · goto_tab:N"
 zh-Hant = "以數字記錄修飾鍵；{tenth} 表示第十個。 · goto_tab:N"
 
+[prefs.keyboard.bind_any_digit_hint]
+en = "Record modifiers with a digit. · goto_tab:N"
+
+[prefs.keyboard.tenth_tab]
+en = "{tenth} shows the tenth"
+
 [prefs.keyboard.add_modifier]
 en = "Add {ctrl}, {alt} or {primary}: programs need {key}"
 ar = "أضف {ctrl} أو {alt} أو {primary}: تحتاج البرامج إلى {key}"
@@ -70243,3 +70138,120 @@ ur = "ٹرمینلز دائیں سے بائیں متن کو کب دوبارہ ت
 vi = "Cách terminal sắp xếp lại văn bản từ phải sang trái. Tự động sắp xếp lại màn hình chính và giữ các chương trình toàn màn hình theo thứ tự chúng vẽ; Luôn luôn sắp xếp lại mọi hàng; Tắt giữ mọi hàng theo thứ tự chương trình đã gửi."
 zh-Hans = "终端何时对从右到左的文本重新排序。“自动”会对主屏幕重新排序，而全屏程序保持其绘制顺序；“始终”会对每一行重新排序；“关闭”则让每一行保持程序发送的顺序。"
 zh-Hant = "終端機重新排列由右至左文字的時機。「自動」會重新排列主畫面，全螢幕程式則維持其繪製的順序；「一律」會重新排列每一列；「關閉」則讓每一列維持程式送出的順序。"
+
+[prefs.git.diff_tool]
+en = "Diff tool"
+
+[prefs.git.diff_tool_hint]
+en = "A tool's name (meld, opendiff) or a command; empty runs git difftool."
+
+[prefs.git.external_tools]
+en = "External tools"
+
+[prefs.git.utf_16_be]
+en = "UTF-16 BE"
+
+[prefs.git.utf_16_le]
+en = "UTF-16 LE"
+
+[prefs.git.windows_1252]
+en = "Windows-1252"
+
+[prefs.git.graph_density]
+en = "Graph density"
+
+[prefs.git.graph_density_desc]
+en = "Rich shows avatars on wide lanes; Compact draws them closer."
+
+[prefs.git.graph_density_rich]
+en = "Rich"
+
+[prefs.git.graph_density_compact]
+en = "Compact"
+
+[prefs.git.author_avatar_only]
+en = "Author avatars only"
+
+[prefs.git.author_avatar_only_desc]
+en = "The Author column shows avatars, their names on hover."
+
+[prefs.git.merge_tool_command]
+en = "Merge tool"
+
+[prefs.git.merge_tool_command_hint]
+en = "Command with optional $BASE, $LOCAL, $REMOTE and $MERGED placeholders; empty runs git mergetool."
+
+[prefs.git.delete_orig_after_merge]
+en = "Delete .orig files after merge"
+
+[prefs.git.delete_orig_after_merge_hint]
+en = "Removes the backup an external merge tool leaves of a file with conflicts."
+
+[prefs.git.ai_prompt_commit]
+en = "Commit message instructions"
+
+[prefs.git.ai_prompt_commit_hint]
+en = "Added to what the AI is told when it writes a commit message."
+
+[prefs.git.ai_prompt_default]
+en = "None"
+
+[prefs.git.ai_prompt_explain]
+en = "Explain instructions"
+
+[prefs.git.ai_prompt_explain_hint]
+en = "Added to what the AI is told when it explains a commit."
+
+[prefs.git.ai_prompt_stash]
+en = "Stash message instructions"
+
+[prefs.git.ai_prompt_stash_hint]
+en = "Added to what the AI is told when it names a stash."
+
+[prefs.git.detail_panel_dock]
+en = "Detail panel position"
+
+[prefs.git.detail_panel_dock_hint]
+en = "Where a commit's details show beside the graph."
+
+[prefs.git.dock_bottom]
+en = "Bottom"
+
+[prefs.git.dock_right]
+en = "Right"
+
+[prefs.git.file_list_mode]
+en = "File list layout"
+
+[prefs.git.file_list_mode_hint]
+en = "How lists of changed files show."
+
+[prefs.git.merge]
+en = "Merge"
+
+[prefs.git.sort_by_name]
+en = "Sort files by name"
+
+[prefs.git.sort_by_name_hint]
+en = "Orders lists by file name instead of folder."
+
+[prefs.git.toolbar_labels]
+en = "Show toolbar button labels"
+
+[prefs.git.toolbar_labels_hint]
+en = "Names the buttons of the Git toolbar beside their icons."
+
+[prefs.git.working_tree]
+en = "Working tree"
+
+[prefs.git.auto_stash]
+en = "Stash changes around Git operations"
+
+[prefs.git.auto_stash_hint]
+en = "Checkout, pull, merge, rebase, cherry-pick and revert set uncommitted changes aside when needed and put them back after. Undo brings back discarded files."
+
+[prefs.git.auto_stash_on_rebase]
+en = "Stash changes for interactive rebase"
+
+[prefs.git.auto_stash_on_rebase_hint]
+en = "Turns the option on in each new interactive rebase plan."

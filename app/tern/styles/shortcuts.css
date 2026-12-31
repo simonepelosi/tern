@@ -1,0 +1,117 @@
+/* Global keyboard shortcuts cheatsheet modal (view/shortcuts.rs):
+   a kit .mdl.tn-sc-card dialog with a flat bottom-hairline search row and a
+   two-column grouped listing using Kbds keycaps. */
+
+@layer defaults;
+
+@scope (.mdl.tn-sc-card) {
+	:scope {
+		.tn-sc-root {
+			display: flex;
+			flex-direction: column;
+			gap: 12px;
+			min-height: 0;
+		}
+
+		.tn-sc-find {
+			display: flex;
+			align-items: center;
+			gap: 8px;
+			padding: 0 2px 8px;
+			color: var(--t3);
+			box-shadow: inset 0 -1px 0 var(--l1);
+		}
+		.tn-sc-find svg {
+			width: 14px;
+			height: 14px;
+			flex: 0 0 auto;
+		}
+		.tn-sc-search {
+			flex: 1 1 auto;
+			min-width: 0;
+			border: 0;
+			outline: 0;
+			background: transparent;
+			font-family: var(--sans);
+			font-size: 13px;
+			color: var(--t1);
+			&::placeholder {
+				color: var(--t3);
+			}
+		}
+
+		.tn-sc-groups {
+			display: grid;
+			grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+			align-items: start;
+			gap: 18px 24px;
+		}
+
+		.tn-sc-group {
+			display: flex;
+			flex-direction: column;
+			gap: 4px;
+			min-width: 0;
+		}
+		.tn-sc-head {
+			margin: 0;
+			padding-bottom: 6px;
+			font-family: var(--sans);
+			font-size: 12px;
+			font-weight: 550;
+			letter-spacing: -0.004em;
+			color: var(--t2);
+			box-shadow: inset 0 -1px 0 var(--l1);
+		}
+
+		.tn-sc-rows {
+			display: flex;
+			flex-direction: column;
+		}
+		.tn-sc-row {
+			display: flex;
+			align-items: baseline;
+			justify-content: space-between;
+			gap: 12px;
+			padding: 5px 0;
+			box-shadow: inset 0 1px 0 var(--l1);
+			&:first-child {
+				box-shadow: none;
+			}
+		}
+		.tn-sc-meta {
+			display: flex;
+			flex-direction: column;
+			gap: 1px;
+			min-width: 0;
+			flex: 1 1 auto;
+		}
+		.tn-sc-lbl {
+			font-family: var(--sans);
+			font-size: 12.5px;
+			color: var(--t1);
+		}
+		.tn-sc-hint {
+			font-family: var(--sans);
+			font-size: 11px;
+			color: var(--t3);
+		}
+		.tn-sc-keys {
+			display: flex;
+			flex-wrap: wrap;
+			justify-content: flex-end;
+			gap: 4px;
+			flex: 0 0 auto;
+			font-variant-numeric: tabular-nums;
+		}
+
+		.tn-sc-empty {
+			grid-column: 1 / -1;
+			margin: 24px 0;
+			text-align: center;
+			font-family: var(--sans);
+			font-size: 13px;
+			color: var(--t3);
+		}
+	}
+}

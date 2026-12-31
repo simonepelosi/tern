@@ -4,8 +4,8 @@
 //!
 //! No window quits before every window agreed. The one asked goes first,
 //! with the questions about what quitting would lose in it (databases,
-//! notebooks) and the one about its busy programs
-//! ([`guard::quit`](crate::view::guard::quit)); then each other window
+//! notebooks, files edited in a git block, conflicts) and the one about its
+//! busy programs ([`guard::quit`](crate::view::guard::quit)); then each other window
 //! comes forward with its own questions about what it would lose, the quick
 //! terminal too ([`turn`]). Once all agreed they tear down
 //! ([`quitting`](super::quitting)). Until then a window that agreed is
@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use super::{REGISTRY, Registry, slot_of};
-use crate::view::{Tern, ask, guard, notebook, sqlite};
+use crate::view::{Tern, ask, git::dialog as git, guard, notebook, sqlite};
 
 /// A quit whose windows are being asked.
 pub(super) struct Review {
@@ -135,7 +135,10 @@ fn forward() {
 /// Whether window `app`'s quit waits for an answer, or for work an answer
 /// started.
 fn waits(app: &Tern) -> bool {
-	ask::any_open(app) || sqlite::quit_waits(app) || notebook::quit_waits(app)
+	ask::any_open(app)
+		|| sqlite::quit_waits(app)
+		|| notebook::quit_waits(app)
+		|| git::quit_waits(app)
 }
 
 /// Whether window `app` may go on with a quit, and if so whether it is the
@@ -188,6 +191,7 @@ pub fn opt_out(app: &mut Tern) {
 fn start(app: &mut Tern) {
 	sqlite::start_quit(app);
 	notebook::start_quit(app);
+	git::start_quit(app);
 	go_on(app);
 }
 
@@ -198,7 +202,7 @@ pub fn go_on(app: &mut Tern) {
 	let Some(asker) = asker(app) else {
 		return;
 	};
-	if sqlite::guard_quit(app) || notebook::guard_quit(app) {
+	if sqlite::guard_quit(app) || notebook::guard_quit(app) || git::guard_quit(app) {
 		return;
 	}
 	if asker && !app.windows.certain && guard::quit(app) {
@@ -274,7 +278,7 @@ pub fn turn(app: &mut Tern) -> Turn {
 	} else if !mine
 		&& let Some(id) = id
 		&& agreed(id) == Some(true)
-		&& (sqlite::quit_loses(app) || notebook::quit_loses(app))
+		&& (sqlite::quit_loses(app) || notebook::quit_loses(app) || git::quit_loses(app))
 	{
 		REGISTRY.with_borrow_mut(|r| {
 			if let Some(review) = &mut r.review {

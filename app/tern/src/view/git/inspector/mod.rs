@@ -12,11 +12,13 @@
 //! and body) rebuilds only when its model changes and list rows only when
 //! their window, marks or items change.
 
+pub(in crate::view::git) use detail::squash_prefill;
 mod detail;
 
 use std::{fmt, rc::Rc};
 
-use stencil_git::{model::WorktreeKind, repo::Selection, repos::Place};
+pub use detail::{cancel_inline_reword, start_inline_reword};
+use stencil_git::{model::WorktreeKind, repo::Selection, repos::Place, settings::InspectorDock};
 use stencil_i18n::tr;
 use stencil_kit::Chip;
 use stencil_ui::{Document, NodeId, ui};
@@ -31,10 +33,19 @@ use super::{
 };
 use crate::view::{Tern, git};
 
+/// Panel display mode for a commit inspector (`Details` vs `Explain`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DetailMode {
+	#[default]
+	Details,
+	Explain,
+}
+
 /// Emitted by the inspector header controls onto `.ki-head`.
 #[derive(Clone, Copy)]
 enum HeadAction {
 	Close(u64),
+	ToggleDock,
 	Step(u64, isize),
 }
 
@@ -53,6 +64,8 @@ enum HeadContent<'a> {
 		label:    &'a str,
 		tag:      &'a str,
 		close_id: Option<u64>,
+		dock:     bool,
+		bottom:   bool,
 		actions:  HeadActions,
 	},
 	PhoneCommit {
@@ -62,6 +75,16 @@ enum HeadContent<'a> {
 	},
 }
 
+/// Cached [`detail::descendants`] lookup for the currently inspected commit.
+struct DescendantsCache {
+	snap:      usize,
+	history:   u64,
+	head:      Option<String>,
+	commit:    String,
+	no_rebase: bool,
+	value:     Option<usize>,
+}
+
 /// A git block's mounted inspector.
 #[derive(Default)]
 pub struct Inspector {
@@ -69,11 +92,19 @@ pub struct Inspector {
 	shown: Option<Frame>,
 	/// The phone and desktop expose different controls for the same selection.
 	phone: bool,
+	/// Whether the inspector is currently docked at the bottom (updates the
+	/// `.ki-dock` toggle icon and tooltip when flipped).
+	bottom: bool,
+	/// Active panel mode for commits (`Details` vs `Explain`).
+	pub(super) mode: DetailMode,
 	/// Its header, lists and (for a working tree) composer; the repository
 	/// is the one the frame shows.
 	pub(in crate::view::git) panel: Panel,
 	/// The commit message box.
 	msg: detail::MessageBox,
+	/// Cached `reword_descendants` result keyed by snapshot, `HEAD`, commit,
+	/// and active-rebase state.
+	descendants_cache: Option<DescendantsCache>,
 }
 
 /// An `Rc` compared by identity: a new background result is a new frame.
@@ -135,10 +166,12 @@ pub fn mount(app: &mut Tern, id: u64) {
 		return;
 	};
 	let phone = crate::view::phone::on(app);
+	let bottom = !phone && app.session.settings.git.inspector_dock == InspectorDock::Bottom;
 	let (head, scroll, foot, _) = sheet(&mut app.ui, host, phone, None);
 	detail::on_detail_action(&mut app.ui, host);
 	if let Some(view) = git::view_mut(app, id) {
 		view.inspector.phone = phone;
+		view.inspector.bottom = bottom;
 		let panel = &mut view.inspector.panel;
 		panel.head = head;
 		panel.lists.scroll = scroll;
@@ -177,6 +210,7 @@ pub fn sync(app: &mut Tern, id: u64) {
 	let _span = tracing::trace_span!("git_inspector_sync", id).entered();
 	let next = frame(app, id);
 	let phone = crate::view::phone::on(app);
+	let bottom = !phone && app.session.settings.git.inspector_dock == InspectorDock::Bottom;
 	let root = match &next {
 		Some(Frame::Tree(t)) => Some(t.root.clone()),
 		_ => git::root(app, id),
@@ -185,13 +219,17 @@ pub fn sync(app: &mut Tern, id: u64) {
 		return;
 	};
 	view.inspector.panel.root = root;
-	if next != view.inspector.shown || phone != view.inspector.phone {
+	if next != view.inspector.shown
+		|| phone != view.inspector.phone
+		|| bottom != view.inspector.bottom
+	{
 		let subject = |f: &Option<Frame>| f.as_ref().map(Frame::subject);
 		let moved = subject(&next) != subject(&view.inspector.shown);
 		rebuild(app, id, next.as_ref(), moved, phone);
 		if let Some(view) = git::view_mut(app, id) {
 			view.inspector.shown = next;
 			view.inspector.phone = phone;
+			view.inspector.bottom = bottom;
 		}
 	}
 	let sheet = Sheet::Block(id);
@@ -203,29 +241,75 @@ pub fn sync(app: &mut Tern, id: u64) {
 /// worktree's repository to show its working tree).
 fn frame(app: &mut Tern, id: u64) -> Option<Frame> {
 	let own = git::root(app, id)?;
-	let repo = app.session.repos.get(&own)?;
-	let tree = app.session.settings.git.path_tree;
-	let linked = match &repo.sel {
-		Selection::None => return None,
-		Selection::Commits { ids, .. } if ids.len() == 1 => {
-			return Some(Frame::Commit(Box::new(detail::frame(repo, &ids[0], tree))));
-		},
-		Selection::Commits { ids, .. } => {
-			return Some(Frame::Range(detail::range_frame(repo, ids, tree)));
-		},
-		Selection::Wip => None,
-		Selection::Worktree(path) => {
-			let named = repo
-				.snap
-				.worktrees
-				.iter()
-				.find(|w| w.path == *path)
-				.map_or_else(
-					|| (path.display().to_string(), WorktreeKind::Linked),
-					|w| (w.name.clone(), w.kind),
-				);
-			Some((path.clone(), named))
-		},
+	let (detail_mode, filter) = git::view(app, id).map_or_else(
+		|| (DetailMode::Details, String::new()),
+		|v| (v.inspector.mode, v.inspector.panel.lists.filter.clone()),
+	);
+	let (frame_or_linked, new_cache) = {
+		let repo = app.session.repos.get(&own)?;
+		let settings = &app.session.settings.git;
+		match &repo.sel {
+			Selection::None => return None,
+			Selection::Commits { ids, .. } if ids.len() == 1 => {
+				let commit_id = &ids[0];
+				let snap_ptr = Rc::as_ptr(&repo.snap) as usize;
+				let history = repo.history();
+				let head_oid = repo.snap.head.oid();
+				let no_rebase = repo.rebase.is_none();
+				let cached = git::view(app, id).and_then(|v| {
+					let c = v.inspector.descendants_cache.as_ref()?;
+					(c.snap == snap_ptr
+						&& c.history == history
+						&& c.no_rebase == no_rebase
+						&& c.head.as_deref() == head_oid
+						&& c.commit == *commit_id)
+						.then_some(c.value)
+				});
+				let (descendants, new_cache) = if let Some(value) = cached {
+					(value, None)
+				} else {
+					let value = detail::descendants(repo, commit_id);
+					(
+						value,
+						Some(DescendantsCache {
+							snap: snap_ptr,
+							history,
+							head: head_oid.map(str::to_owned),
+							commit: commit_id.clone(),
+							no_rebase,
+							value,
+						}),
+					)
+				};
+				let cf = detail::frame(repo, commit_id, settings, &filter, detail_mode, descendants);
+				(Ok(Frame::Commit(Box::new(cf))), new_cache)
+			},
+			Selection::Commits { ids, .. } => {
+				(Ok(Frame::Range(detail::range_frame(repo, ids, settings, &filter))), None)
+			},
+			Selection::Wip => (Err(None), None),
+			Selection::Worktree(path) => {
+				let named = repo
+					.snap
+					.worktrees
+					.iter()
+					.find(|w| w.path == *path)
+					.map_or_else(
+						|| (path.display().to_string(), WorktreeKind::Linked),
+						|w| (w.name.clone(), w.kind),
+					);
+				(Err(Some((path.clone(), named))), None)
+			},
+		}
+	};
+	if let Some(cache) = new_cache
+		&& let Some(view) = git::view_mut(app, id)
+	{
+		view.inspector.descendants_cache = Some(cache);
+	}
+	let linked = match frame_or_linked {
+		Ok(frame) => return Some(frame),
+		Err(linked) => linked,
 	};
 	let (dir, linked) = match linked {
 		Some((path, named)) => (Place::new(own.host, path), Some(named)),
@@ -304,6 +388,7 @@ fn rebuild(app: &mut Tern, id: u64, frame: Option<&Frame>, moved: bool, phone: b
 		},
 	}
 	offset.restore(&mut app.ui);
+	super::peek::close_if_detached_or_under(app, moved.then_some(region));
 	// Focus was on a part that is gone: the same control of the same
 	// subject's new frame takes it, else the new frame's files, else
 	// (nothing selected) the graph.
@@ -353,12 +438,14 @@ pub fn eyebrow(ui: &mut Document, head: NodeId, icon: Icon, label: &str, tag: &s
 		label,
 		tag,
 		close_id: None,
+		dock: false,
+		bottom: false,
 		actions: HeadActions::Tree,
 	})
 }
 
 /// Mounts block `id`'s header: the eyebrow, an actions group (returned,
-/// for the caller's buttons) and the close button.
+/// for the caller's buttons) and the dock + close buttons.
 fn mount_head(
 	app: &mut Tern,
 	id: u64,
@@ -370,11 +457,15 @@ fn mount_head(
 	let Some(head) = git::view(app, id).map(|v| v.inspector.panel.head) else {
 		return NodeId::default();
 	};
+	let dock = !crate::view::phone::on(app);
+	let bottom = dock && app.session.settings.git.inspector_dock == InspectorDock::Bottom;
 	patch_head(&mut app.ui, head, HeadContent::Subject {
 		icon,
 		label,
 		tag,
 		close_id: Some(id),
+		dock,
+		bottom,
 		actions,
 	})
 }
@@ -395,8 +486,17 @@ fn patch_head(ui: &mut Document, head: NodeId, content: HeadContent<'_>) -> Node
 				git::with_repo(app, id, |repo, _| repo.clear_selection());
 				app.render();
 			},
+			HeadAction::ToggleDock => {
+				let dock = &mut app.session.settings.git.inspector_dock;
+				*dock = match *dock {
+					InspectorDock::Right => InspectorDock::Bottom,
+					InspectorDock::Bottom => InspectorDock::Right,
+				};
+				app.session.save_settings();
+				app.render();
+			},
 			HeadAction::Step(id, delta) => {
-				git::with_repo(app, id, |repo, _| repo.step(delta));
+				git::graph::step_selection(app, id, delta);
 				crate::view::touch::haptic(app, crate::view::touch::Haptic::Selection);
 				app.render();
 			},
@@ -406,7 +506,7 @@ fn patch_head(ui: &mut Document, head: NodeId, content: HeadContent<'_>) -> Node
 	let mut acts = NodeId::default();
 	ui!(patch ui, head =>
 		<div class="ki-head">
-			if let HeadContent::Subject { icon, label, tag, close_id, actions } = content {
+			if let HeadContent::Subject { icon, label, tag, close_id, dock, bottom, actions } = content {
 				<div class="ki-eyebrow">
 					<i:{icon}/>
 					<span class="lbl">{label.to_owned()}</span>
@@ -420,6 +520,22 @@ fn patch_head(ui: &mut Document, head: NodeId, content: HeadContent<'_>) -> Node
 					HeadActions::Range => { <div class="ki-hacts"/> },
 				}
 				if let Some(id) = close_id {
+					if dock {
+						<button class="icon-btn ki-dock"
+							title={if bottom {
+								tr!("git.toolbar.dock_details_right")
+							} else {
+								tr!("git.toolbar.dock_details_bottom")
+							}}
+							aria-label={if bottom {
+								tr!("git.toolbar.dock_details_right")
+							} else {
+								tr!("git.toolbar.dock_details_bottom")
+							}}
+							on:click={HeadAction::ToggleDock}>
+							if bottom { <i:dock-right/> } else { <i:dock-down/> }
+						</button>
+					}
 					<button class="icon-btn ki-close" title={tr!("git.inspector.close_esc")}
 						aria-label={tr!("git.inspector.close_inspector")}
 						on:click={HeadAction::Close(id)}>

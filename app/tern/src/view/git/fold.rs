@@ -15,6 +15,18 @@ impl Keys {
 		}
 	}
 
+	/// Explicitly collapses `key`.
+	pub fn insert(&mut self, key: String) {
+		self.0.insert(key);
+	}
+
+	/// Sorted keys for persistence.
+	pub fn to_sorted_vec(&self) -> Vec<String> {
+		let mut out: Vec<String> = self.0.iter().cloned().collect();
+		out.sort();
+		out
+	}
+
 	/// A prober for one tree build.
 	pub const fn probe(&self) -> Probe<'_> {
 		Probe { keys: &self.0, buf: String::new() }

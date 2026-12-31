@@ -674,9 +674,6 @@ pub struct Settings {
 	pub close_empty_sessions:    bool = true,
 	/// Window chrome.
 	pub layout:                  Layout,
-	/// Android: show the desktop layout on unfolded screens that would
-	/// otherwise show one pane at a time (Settings › Appearance).
-	pub desktop_when_unfolded:   bool,
 	/// Tiles' tab switches slide on a carousel (`view/stage.rs` `Slide`);
 	/// off, tabs swap at once.
 	pub tab_slide:               bool = true,

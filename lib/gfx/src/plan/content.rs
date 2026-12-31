@@ -3,9 +3,120 @@
 
 use super::*;
 use crate::{
-	DeferredImage, DeferredRaster, GlyphFormat, GlyphInstance, ImageFormat, ImageId,
-	atlas::GlyphSlot, deferred_grid, image::Mipmaps, scene::ImageMapping, stretch,
+	DeferredImage, DeferredRaster, GlyphFormat, GlyphInstance, GlyphKey, ImageFormat, ImageId,
+	atlas::{Atlas, GlyphSlot},
+	deferred_grid,
+	image::Mipmaps,
+	scene::ImageMapping,
+	stretch,
 };
+
+/// Direct-mapped L1 glyph slot cache size (power of two).
+const GLYPH_L1_SIZE: usize = 256;
+const GLYPH_L1_MASK: usize = GLYPH_L1_SIZE - 1;
+
+/// Cached outcome of [`Atlas::lookup`]. `Lookup::Absent` is never cached
+/// because a later frame can place the key without bumping `atlas.epoch()`.
+#[derive(Copy, Clone)]
+enum CachedGlyph {
+	Placed(GlyphSlot),
+	Inkless,
+}
+
+#[derive(Copy, Clone)]
+struct GlyphL1Entry {
+	/// Active cache generation (`0` = empty).
+	tag:   u64,
+	/// [`GlyphKey`] raw id.
+	key:   u64,
+	value: CachedGlyph,
+}
+
+impl GlyphL1Entry {
+	const EMPTY: Self = Self { tag: 0, key: 0, value: CachedGlyph::Inkless };
+}
+
+/// Thread-local 256-entry direct-mapped L1 cache of [`Atlas::lookup`] results.
+/// Validated in O(1) by `(atlas_id, atlas_epoch, atlas_textures)` with zero
+/// per-call stack zeroing and instant tag-bump invalidation.
+struct GlyphL1Cache {
+	atlas_id:    u64,
+	atlas_epoch: u64,
+	atlas_tex:   u64,
+	tag:         u64,
+	entries:     [GlyphL1Entry; GLYPH_L1_SIZE],
+}
+
+impl GlyphL1Cache {
+	const fn new() -> Self {
+		Self {
+			atlas_id:    0,
+			atlas_epoch: 0,
+			atlas_tex:   0,
+			tag:         0,
+			entries:     [GlyphL1Entry::EMPTY; GLYPH_L1_SIZE],
+		}
+	}
+
+	/// Invalidates every entry in O(1) by advancing the active generation tag.
+	#[inline]
+	fn invalidate(&mut self) {
+		self.tag = self.tag.wrapping_add(1);
+		if self.tag == 0 {
+			self.entries.fill(GlyphL1Entry::EMPTY);
+			self.tag = 1;
+		}
+	}
+
+	/// Validates this cache against `(atlas_id, atlas_epoch, atlas_tex)` and
+	/// returns the active generation tag.
+	#[inline]
+	fn prepare(&mut self, atlas_id: u64, atlas_epoch: u64, atlas_tex: u64) -> u64 {
+		if self.tag == 0
+			|| self.atlas_id != atlas_id
+			|| self.atlas_epoch != atlas_epoch
+			|| self.atlas_tex != atlas_tex
+		{
+			self.atlas_id = atlas_id;
+			self.atlas_epoch = atlas_epoch;
+			self.atlas_tex = atlas_tex;
+			self.invalidate();
+		}
+		self.tag
+	}
+
+	#[inline]
+	const fn index(key: GlyphKey) -> usize {
+		let k = key.0;
+		((k ^ (k >> 16) ^ (k >> 32) ^ (k >> 48)) as usize) & GLYPH_L1_MASK
+	}
+
+	#[inline]
+	fn lookup(&mut self, atlas: &Atlas, tag: u64, key: GlyphKey) -> Lookup {
+		let entry = &mut self.entries[Self::index(key)];
+		if entry.tag == tag && entry.key == key.0 {
+			return match entry.value {
+				CachedGlyph::Placed(slot) => Lookup::Placed(slot),
+				CachedGlyph::Inkless => Lookup::Inkless,
+			};
+		}
+		let result = atlas.lookup(key);
+		match result {
+			Lookup::Placed(slot) => {
+				*entry = GlyphL1Entry { tag, key: key.0, value: CachedGlyph::Placed(slot) };
+			},
+			Lookup::Inkless => {
+				*entry = GlyphL1Entry { tag, key: key.0, value: CachedGlyph::Inkless };
+			},
+			Lookup::Absent => {},
+		}
+		result
+	}
+}
+
+thread_local! {
+	static GLYPH_L1: RefCell<GlyphL1Cache> = const { RefCell::new(GlyphL1Cache::new()) };
+}
 
 /// Where glyph `g`'s bitmap in `slot` lands, `offset` along, at
 /// `glyph_scale` bitmap px a px.
@@ -136,104 +247,113 @@ impl Canvas {
 			.as_ref()
 			.filter(|_| !range.is_empty())
 			.map(|r| &scene.glyph_effects[r.clone()]);
-		for (i, g) in scene.glyphs[range].iter().enumerate() {
-			// The prepass placed every glyph that found room.
-			let slot = match sh.atlas.lookup(g.key) {
-				Lookup::Placed(slot) => slot,
-				Lookup::Inkless => continue,
-				Lookup::Absent => {
-					self.bufs.missing += 1;
-					continue;
-				},
-			};
-			// Its subpixel variant where that lies wholly on the opaque backing.
-			#[cfg(windows)]
-			let slot = match subpixel {
-				Some((opaque, ink)) if !slot.format.rgba() => {
-					match sh.atlas.lookup_subpixel(g.key, ink) {
-						Some(Lookup::Placed(variant))
-							if opaque.contains_rect(&glyph_rect(
-								g,
-								&variant,
-								surf.offset,
-								glyph_scale,
-							)) =>
-						{
-							variant
-						},
-						// Drawn gray until the next frame places it.
-						Some(Lookup::Absent) => {
+		if !range.is_empty() {
+			let atlas_id = sh.atlas.id();
+			let atlas_tex = sh.atlas.textures();
+			GLYPH_L1.with_borrow_mut(|l1| {
+				let tag = l1.prepare(atlas_id, epoch, atlas_tex);
+				for (i, g) in scene.glyphs[range].iter().enumerate() {
+					// The prepass placed every glyph that found room.
+					let slot = match l1.lookup(&sh.atlas, tag, g.key) {
+						Lookup::Placed(slot) => slot,
+						Lookup::Inkless => continue,
+						Lookup::Absent => {
 							self.bufs.missing += 1;
-							slot
+							continue;
+						},
+					};
+					// Its subpixel variant where that lies wholly on the opaque
+					// backing. Looked up directly so the base L1 entry never
+					// caches an ink-specific ClearType variant.
+					#[cfg(windows)]
+					let slot = match subpixel {
+						Some((opaque, ink)) if !slot.format.rgba() => {
+							match sh.atlas.lookup_subpixel(g.key, ink) {
+								Some(Lookup::Placed(variant))
+									if opaque.contains_rect(&glyph_rect(
+										g,
+										&variant,
+										surf.offset,
+										glyph_scale,
+									)) =>
+								{
+									variant
+								},
+								// Drawn gray until the next frame places it.
+								Some(Lookup::Absent) => {
+									self.bufs.missing += 1;
+									slot
+								},
+								_ => slot,
+							}
 						},
 						_ => slot,
+					};
+					let mut ink = glyph_rect(g, &slot, surf.offset, glyph_scale);
+					let effect = run_effects.and_then(|effects| effects.get(i));
+					let blur = if let Some(e) = effect {
+						if !(e.offset.x.is_finite()
+							&& e.offset.y.is_finite()
+							&& e.scale.x.is_finite()
+							&& e.scale.y.is_finite()
+							&& e.opacity.is_finite()
+							&& e.blur.is_finite())
+							|| e.opacity <= 0.0
+							|| e.scale.x == 0.0
+							|| e.scale.y == 0.0
+						{
+							continue;
+						}
+						let size = [ink.w * e.scale[0].abs(), ink.h * e.scale[1].abs()];
+						ink = Rect::new(
+							ink.x + (ink.w - size[0]) * 0.5 + e.offset[0],
+							ink.y + (ink.h - size[1]) * 0.5 + e.offset[1],
+							size[0],
+							size[1],
+						);
+						e.blur.max(0.0)
+					} else {
+						0.0
+					};
+					let quad = ink.outset(3.0 * blur);
+					if !quad.intersects(&vis) {
+						clipped = true;
+						continue;
 					}
-				},
-				_ => slot,
-			};
-			let mut ink = glyph_rect(g, &slot, surf.offset, glyph_scale);
-			let effect = run_effects.and_then(|effects| effects.get(i));
-			let blur = if let Some(e) = effect {
-				if !(e.offset.x.is_finite()
-					&& e.offset.y.is_finite()
-					&& e.scale.x.is_finite()
-					&& e.scale.y.is_finite()
-					&& e.opacity.is_finite()
-					&& e.blur.is_finite())
-					|| e.opacity <= 0.0
-					|| e.scale.x == 0.0
-					|| e.scale.y == 0.0
-				{
-					continue;
+					if !(quad.x + quad.w > quad.x && quad.y + quad.h > quad.y) {
+						clipped = true;
+					}
+					lcd |= slot.format.subpixel();
+					let mut p = prim(match (slot.format, effect.is_some() || scaled) {
+						(GlyphFormat::Mask, false) => kind::GLYPH,
+						(GlyphFormat::Color, false) => kind::GLYPH_COLOR,
+						(GlyphFormat::Mask, true) => kind::GLYPH_EFFECT,
+						(GlyphFormat::Color, true) => kind::GLYPH_COLOR_EFFECT,
+						// Only solid text without effects takes subpixel variants.
+						#[cfg(windows)]
+						(GlyphFormat::Lcd, _) => kind::GLYPH_LCD,
+					});
+					p.quad = quad;
+					p.rect = ink;
+					p.p0 = [slot.page as f32, 0.0, blur, 0.0];
+					if let Some(e) = effect {
+						p.p0[1] = e.opacity.clamp(0.0, 1.0);
+						p.r0 = [e.scale[0].signum(), e.scale[1].signum(), 0.0, 0.0];
+					} else if scaled {
+						p.p0[1] = 1.0;
+						p.r0 = [1.0, 1.0, 0.0, 0.0];
+					}
+					p.p1 = [slot.x as f32, slot.y as f32, slot.w as f32, slot.h as f32];
+					p.color = color;
+					p.paint = paint_idx;
+					span = Some(match span {
+						Some(span) => span.with(&p.quad),
+						None => Span::of(&p.quad),
+					});
+					bounds = Some(bounds.map_or(quad, |r| r.union(&quad)));
+					self.bufs.push_instance(p);
 				}
-				let size = [ink.w * e.scale[0].abs(), ink.h * e.scale[1].abs()];
-				ink = Rect::new(
-					ink.x + (ink.w - size[0]) * 0.5 + e.offset[0],
-					ink.y + (ink.h - size[1]) * 0.5 + e.offset[1],
-					size[0],
-					size[1],
-				);
-				e.blur.max(0.0)
-			} else {
-				0.0
-			};
-			let quad = ink.outset(3.0 * blur);
-			if !quad.intersects(&vis) {
-				clipped = true;
-				continue;
-			}
-			if !(quad.x + quad.w > quad.x && quad.y + quad.h > quad.y) {
-				clipped = true;
-			}
-			lcd |= slot.format.subpixel();
-			let mut p = prim(match (slot.format, effect.is_some() || scaled) {
-				(GlyphFormat::Mask, false) => kind::GLYPH,
-				(GlyphFormat::Color, false) => kind::GLYPH_COLOR,
-				(GlyphFormat::Mask, true) => kind::GLYPH_EFFECT,
-				(GlyphFormat::Color, true) => kind::GLYPH_COLOR_EFFECT,
-				// Only solid text without effects takes subpixel variants.
-				#[cfg(windows)]
-				(GlyphFormat::Lcd, _) => kind::GLYPH_LCD,
 			});
-			p.quad = quad;
-			p.rect = ink;
-			p.p0 = [slot.page as f32, 0.0, blur, 0.0];
-			if let Some(e) = effect {
-				p.p0[1] = e.opacity.clamp(0.0, 1.0);
-				p.r0 = [e.scale[0].signum(), e.scale[1].signum(), 0.0, 0.0];
-			} else if scaled {
-				p.p0[1] = 1.0;
-				p.r0 = [1.0, 1.0, 0.0, 0.0];
-			}
-			p.p1 = [slot.x as f32, slot.y as f32, slot.w as f32, slot.h as f32];
-			p.color = color;
-			p.paint = paint_idx;
-			span = Some(match span {
-				Some(span) => span.with(&p.quad),
-				None => Span::of(&p.quad),
-			});
-			bounds = Some(bounds.map_or(quad, |r| r.union(&quad)));
-			self.bufs.push_instance(p);
 		}
 		// So far the instances hold no clip, and this paint.
 		let mut wrote = GlyphWrites::Uniform { clip: NONE, paint: paint_idx };
@@ -1045,4 +1165,94 @@ fn tile_texels<'a>(
 		texels.extend_from_slice(&image.pixels[start..start + w]);
 	}
 	Cow::Owned(texels)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{
+		GlyphImage, GlyphSource, Gpu,
+		atlas::{AtlasGeometry, GlyphPass},
+	};
+
+	struct TestGlyphs {
+		side: u32,
+	}
+
+	impl GlyphSource for TestGlyphs {
+		fn rasterize(&mut self, key: GlyphKey) -> Option<GlyphImage> {
+			if key.0 == 999 {
+				return None;
+			}
+			Some(GlyphImage {
+				width: self.side,
+				height: self.side,
+				data: vec![255; (self.side * self.side) as usize],
+				..Default::default()
+			})
+		}
+	}
+
+	#[test]
+	fn glyph_l1_cache_hits_and_invalidates_on_epoch_absent_and_atlas_switch() {
+		let gpu = Gpu::new().unwrap();
+		let mut atlas_a = Atlas::new(&gpu.device, AtlasGeometry::default());
+		let mut atlas_b = Atlas::new(&gpu.device, AtlasGeometry::default());
+		let mut src_a = TestGlyphs { side: 6 };
+		let mut pass_a = GlyphPass::serial(&mut src_a);
+		let placed_a = atlas_a.get(&gpu, &mut pass_a, GlyphKey(42), 1).unwrap();
+		assert!(atlas_a.get(&gpu, &mut pass_a, GlyphKey(999), 1).is_none());
+
+		let mut cache = GlyphL1Cache::new();
+		let tag = cache.prepare(atlas_a.id(), atlas_a.epoch(), atlas_a.textures());
+		// Miss -> populates L1; second lookup hits L1 with identical slot.
+		assert!(matches!(
+			cache.lookup(&atlas_a, tag, GlyphKey(42)),
+			Lookup::Placed(s) if (s.page, s.x, s.y, s.w, s.h) == (placed_a.page, placed_a.x, placed_a.y, placed_a.w, placed_a.h)
+		));
+		assert!(matches!(
+			cache.lookup(&atlas_a, tag, GlyphKey(42)),
+			Lookup::Placed(s) if (s.page, s.x, s.y, s.w, s.h) == (placed_a.page, placed_a.x, placed_a.y, placed_a.w, placed_a.h)
+		));
+		// Inkless glyphs cache cleanly too.
+		assert!(matches!(cache.lookup(&atlas_a, tag, GlyphKey(999)), Lookup::Inkless));
+		assert!(matches!(cache.lookup(&atlas_a, tag, GlyphKey(999)), Lookup::Inkless));
+
+		// Absent glyphs are never cached: placing one without bumping epoch is
+		// observed immediately.
+		assert!(matches!(cache.lookup(&atlas_a, tag, GlyphKey(77)), Lookup::Absent));
+		let placed_77 = atlas_a.get(&gpu, &mut pass_a, GlyphKey(77), 1).unwrap();
+		let tag_same = cache.prepare(atlas_a.id(), atlas_a.epoch(), atlas_a.textures());
+		assert_eq!(tag_same, tag);
+		assert!(matches!(
+			cache.lookup(&atlas_a, tag_same, GlyphKey(77)),
+			Lookup::Placed(s) if (s.x, s.y, s.w, s.h) == (placed_77.x, placed_77.y, placed_77.w, placed_77.h)
+		));
+
+		// Epoch bump via clear invalidates stale slots in O(1).
+		atlas_a.clear();
+		let tag_cleared = cache.prepare(atlas_a.id(), atlas_a.epoch(), atlas_a.textures());
+		assert_ne!(tag_cleared, tag);
+		assert!(matches!(cache.lookup(&atlas_a, tag_cleared, GlyphKey(42)), Lookup::Absent));
+
+		// Switching Atlas instance invalidates even if epoch/textures match.
+		let mut src_b = TestGlyphs { side: 10 };
+		let mut pass_b = GlyphPass::serial(&mut src_b);
+		let placed_b = atlas_b.get(&gpu, &mut pass_b, GlyphKey(42), 2).unwrap();
+		let tag_b = cache.prepare(atlas_b.id(), atlas_b.epoch(), atlas_b.textures());
+		assert_ne!(tag_b, tag_cleared);
+		assert!(matches!(
+			cache.lookup(&atlas_b, tag_b, GlyphKey(42)),
+			Lookup::Placed(s) if (s.w, s.h) == (placed_b.w, placed_b.h)
+		));
+
+		// Recreating an Atlas in place (ABA safety across threads/renderers)
+		// produces a fresh id and invalidates even with identical epoch/textures.
+		let old_id = atlas_b.id();
+		atlas_b = Atlas::new(&gpu.device, AtlasGeometry::default());
+		assert!(atlas_b.id() > old_id);
+		let tag_recreated = cache.prepare(atlas_b.id(), atlas_b.epoch(), atlas_b.textures());
+		assert_ne!(tag_recreated, tag_b);
+		assert!(matches!(cache.lookup(&atlas_b, tag_recreated, GlyphKey(42)), Lookup::Absent));
+	}
 }

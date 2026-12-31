@@ -416,7 +416,7 @@ fn compute_preliminary_with_items(
 	// 9.1. Initial Setup
 
 	// 1. Generate anonymous flex items as described in §4 Flex Items.
-	generate_anonymous_flex_items(tree, node, &constants, flex_items);
+	let child_flags = generate_anonymous_flex_items(tree, node, &constants, flex_items);
 
 	// 9.2. Line Length Determination
 
@@ -544,10 +544,12 @@ fn compute_preliminary_with_items(
 	let inflow_overflow_rect = final_layout_pass(tree, &mut flex_lines, &constants);
 
 	// `display: none` children lay out as nothing.
-	for index in 0..tree.children(node).len() {
-		let child = tree.children(node)[index];
-		if tree.style(child).display == Display::None {
-			tree.layout_child(child, LayoutInput::HIDDEN, Bfc::Own);
+	if child_flags.has_none() {
+		for index in 0..tree.children(node).len() {
+			let child = tree.children(node)[index];
+			if tree.style(child).display == Display::None {
+				tree.layout_child(child, LayoutInput::HIDDEN, Bfc::Own);
+			}
 		}
 	}
 
@@ -589,10 +591,12 @@ fn compute_preliminary_with_items(
 		Baselines::from_first(first_vertical_baseline),
 	);
 
-	let mut candidates = crate::scratch::take(tree, |s| &mut s.abs_candidates);
-	collect_absolute_candidates(tree, node, &constants, &mut candidates);
-	absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
-	crate::scratch::give(tree, |s| &mut s.abs_candidates, candidates);
+	if child_flags.has_absolute() {
+		let mut candidates = crate::scratch::take(tree, |s| &mut s.abs_candidates);
+		collect_absolute_candidates(tree, node, &constants, &mut candidates);
+		absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
+		crate::scratch::give(tree, |s| &mut s.abs_candidates, candidates);
+	}
 	output
 }
 
@@ -751,6 +755,44 @@ fn resolve_relative_inset(inset: Rect<Option<f32>>, constants: &AlgoConstants) -
 	out
 }
 
+/// Presence of non-in-flow children observed during
+/// [`generate_anonymous_flex_items`], letting later passes skip re-scanning
+/// `tree.children(node)` when none are present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChildFlags(u8);
+
+impl ChildFlags {
+	/// At least one displayed child has `position: absolute`.
+	const HAS_ABSOLUTE: u8 = 1 << 1;
+	/// At least one child has `display: none`.
+	const HAS_NONE: u8 = 1 << 0;
+
+	/// Records a child's display and position; returns `true` when the child is
+	/// non-in-flow (excluded from anonymous flex items).
+	#[inline]
+	const fn record_non_flow(&mut self, display: Display, position: Position) -> bool {
+		if matches!(display, Display::None) {
+			self.0 |= Self::HAS_NONE;
+			return true;
+		}
+		if matches!(position, Position::Absolute) {
+			self.0 |= Self::HAS_ABSOLUTE;
+			return true;
+		}
+		false
+	}
+
+	#[inline]
+	const fn has_none(self) -> bool {
+		self.0 & Self::HAS_NONE != 0
+	}
+
+	#[inline]
+	const fn has_absolute(self) -> bool {
+		self.0 & Self::HAS_ABSOLUTE != 0
+	}
+}
+
 /// Generate anonymous flex items: one per in-flow, displayed child.
 ///
 /// # [9.1. Initial Setup](https://www.w3.org/TR/css-flexbox-1/#box-manip)
@@ -762,7 +804,7 @@ fn generate_anonymous_flex_items(
 	node: NodeId,
 	constants: &AlgoConstants,
 	flex_items: &mut Vec<FlexItem>,
-) {
+) -> ChildFlags {
 	// Percentage sizes of items resolve against the container's inner size, but
 	// only if that size is definite. A known main size which is derived from
 	// the container's own content is treated as indefinite here.
@@ -776,9 +818,10 @@ fn generate_anonymous_flex_items(
 	let children = tree.children(node);
 	flex_items.clear();
 	let mut reserved = false;
+	let mut flags = ChildFlags::default();
 	for &child in children {
 		let child_style = tree.flow_style(child);
-		if child_style.position == Position::Absolute || child_style.display == Display::None {
+		if flags.record_non_flow(child_style.display, child_style.position) {
 			continue;
 		}
 		let padding = child_style
@@ -848,6 +891,7 @@ fn generate_anonymous_flex_items(
 			offset_cross: 0.0,
 		});
 	}
+	flags
 }
 
 /// Determine the available main and cross space for the flex items.

@@ -1,0 +1,447 @@
+/* Interactive rebase and interactive cherry-pick panel (view/git/rebase.rs),
+   plus the inline historical commit reword box in the commit inspector
+   (view/git/inspector/detail.rs). */
+
+@layer defaults;
+
+@scope (.gb) {
+	.gb-rebase {
+		position: absolute;
+		inset: 0;
+		z-index: 15;
+		display: none;
+		flex-direction: column;
+		min-height: 0;
+		background: var(--bg-3);
+		zoom: var(--tn-zoom, 1);
+	}
+	.gb.rebase-open .gb-graph {
+		visibility: hidden;
+	}
+	.gb.rebase-open .gb-rebase {
+		display: flex;
+	}
+
+	/* ---------- panel header */
+	.kr-head {
+		position: relative;
+		z-index: 2;
+		flex: none;
+		height: 36px;
+		padding: 0 12px;
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		background: var(--bg-4);
+		box-shadow: inset 0 -1px 0 var(--l2);
+	}
+	.kr-head-ico {
+		flex: none;
+		display: grid;
+		place-items: center;
+		color: var(--t2);
+		.ico {
+			width: 14px;
+			height: 14px;
+		}
+	}
+	.kr-title {
+		flex: none;
+		font: 600 13px var(--sans);
+		color: var(--t1);
+		white-space: nowrap;
+	}
+	.kr-sub {
+		flex: 1;
+		min-width: 0;
+		display: flex;
+		align-items: center;
+		gap: 5px;
+		font: 12px var(--sans);
+		color: var(--t3);
+		overflow: hidden;
+		white-space: nowrap;
+	}
+	.kr-sub-txt {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.kr-chip {
+		flex: none;
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		height: 20px;
+		padding: 0 7px;
+		border-radius: 4px;
+		font: 600 11px var(--sans);
+		color: var(--t1);
+		background: rgb(from var(--lc) r g b / 16%);
+		.ico {
+			width: 11px;
+			height: 11px;
+			color: var(--lc);
+		}
+	}
+	.kr-head-acts {
+		flex: none;
+		display: flex;
+		align-items: center;
+		gap: 6px;
+	}
+	.kr-autostash {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		height: 24px;
+		padding: 0 8px;
+		border-radius: var(--ctl-r-sm);
+		font: 500 12px var(--sans);
+		color: var(--t3);
+		background: transparent;
+		cursor: pointer;
+		&:hover {
+			color: var(--t1);
+			background: var(--fill-2);
+		}
+		&.on {
+			color: var(--t1);
+			background: var(--fill-2);
+		}
+		.ico {
+			width: 12px;
+			height: 12px;
+		}
+	}
+
+	/* ---------- body & rows */
+	.kr-body {
+		position: relative;
+		flex: 1;
+		min-height: 0;
+		overflow-y: auto;
+		padding: 8px 0 48px;
+		outline: none;
+		&.rewording {
+			padding-bottom: 220px;
+		}
+	}
+	.kr-list {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+	}
+	/* placeholder rows, laid out as .kr-row */
+	.kr-sk {
+		display: flex;
+		align-items: center;
+		height: 32px;
+		padding: 0 12px 0 10px;
+		animation: krPulse 1.6s ease-in-out infinite;
+	}
+	@keyframes krPulse {
+		50% {
+			opacity: 0.4;
+		}
+	}
+	.kr-sk-op {
+		flex: none;
+		width: 90px;
+		height: 24px;
+		border-radius: var(--ctl-r-sm);
+		background: var(--fill-2);
+	}
+	.kr-sk-av {
+		flex: none;
+		width: 24px;
+		height: 24px;
+		margin-left: 20px;
+		border-radius: 50%;
+		background: var(--fill-3);
+	}
+	.kr-sk-msg {
+		flex: none;
+		height: 9px;
+		margin-left: 46px;
+		border-radius: 3px;
+		background: var(--fill-3);
+	}
+
+	.kr-row {
+		position: relative;
+		display: flex;
+		align-items: center;
+		height: 32px;
+		padding: 0 12px 0 10px;
+		cursor: grab;
+		user-select: none;
+		&.dragging {
+			opacity: 0.35;
+			cursor: grabbing;
+		}
+		&.drop-above {
+			box-shadow: inset 0 2px 0 0 var(--accent);
+		}
+		&.drop-below {
+			box-shadow: inset 0 -2px 0 0 var(--accent);
+		}
+	}
+
+	/* operation selector: 90×24 outlined flat chip */
+	.kr-op {
+		flex: none;
+		width: 90px;
+		height: 24px;
+		padding: 0 6px 0 8px;
+		border-radius: var(--ctl-r-sm);
+		display: inline-flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 4px;
+		font: 500 12px var(--sans);
+		background: transparent;
+		cursor: pointer;
+		.ico {
+			width: 11px;
+			height: 11px;
+			opacity: 0.75;
+		}
+		&:hover {
+			background: var(--fill-2);
+		}
+		&:focus-visible {
+			box-shadow:
+				inset 0 0 0 1px var(--accent),
+				0 0 0 2px var(--accent-border);
+		}
+		.kr-row.op-pick & {
+			color: var(--ok-ink);
+			box-shadow: inset 0 0 0 1px var(--ok-border);
+		}
+		.kr-row.op-reword & {
+			color: var(--accent-ink);
+			background: var(--accent-tint);
+			box-shadow: inset 0 0 0 1px var(--accent-border);
+			&:hover {
+				background: var(--accent-tint-strong);
+			}
+		}
+		.kr-row.op-squash & {
+			color: var(--warn-ink);
+			background: var(--warn-tint);
+			box-shadow: inset 0 0 0 1px var(--warn-border);
+			&:hover {
+				background: var(--warn-tint-strong);
+			}
+		}
+		.kr-row.op-drop & {
+			color: var(--bad-ink);
+			box-shadow: inset 0 0 0 1px var(--bad-border);
+		}
+	}
+
+	/* avatar / squash indicator / alignment spacer (all four ops align message edge at 80px) */
+	.kr-node {
+		flex: none;
+		display: flex;
+		align-items: center;
+		margin-left: 20px;
+		.kr-row.op-drop & {
+			margin-left: 44px;
+		}
+	}
+	.kr-sq-ico {
+		display: none;
+		width: 24px;
+		height: 24px;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		color: var(--warn-ink);
+		.ico {
+			width: 13px;
+			height: 13px;
+		}
+		.kr-row.op-squash & {
+			display: flex;
+		}
+	}
+	.kr-av {
+		position: relative;
+		z-index: 1;
+		flex: none;
+		width: 24px;
+		height: 24px;
+		border-radius: 50%;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		background: var(--lc);
+		.kr-row.op-drop & {
+			opacity: 0.5;
+		}
+		.av-img {
+			width: 20px;
+			height: 20px;
+			font-size: 10px;
+		}
+	}
+	.kr-streak {
+		flex: none;
+		height: 24px;
+		width: 36px;
+		.kr-row.op-squash &,
+		.kr-row.op-drop & {
+			width: 12px;
+		}
+	}
+
+	/* message cell */
+	.kr-msg-wrap {
+		position: relative;
+		flex: 1;
+		min-width: 0;
+		height: 24px;
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 0 10px;
+		border-radius: 4px;
+		.kr-row:hover & {
+			background: var(--fill-2);
+		}
+		.kr-row.sel & {
+			background: var(--row-cur);
+			color: var(--t1);
+		}
+	}
+	.kr-msg {
+		flex: 1;
+		min-width: 0;
+		font: 13px var(--sans);
+		color: var(--t1);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		.kr-row.op-squash & {
+			color: var(--t3);
+		}
+		.kr-row.op-drop & {
+			color: var(--t4);
+			text-decoration: line-through;
+		}
+	}
+	.kr-sha {
+		flex: none;
+		font: 11px var(--sans);
+		font-variant-numeric: tabular-nums;
+		color: var(--t4);
+	}
+
+	/* ---------- anchored inline reword popover (frosted glass) */
+	.kr-reword-pop {
+		position: absolute;
+		top: 28px;
+		left: 0;
+		z-index: 30;
+		width: min(400px, 100%);
+		max-width: 100%;
+		min-height: 200px;
+		max-height: 400px;
+		padding: 10px 12px 12px;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		border-radius: 10px;
+		background: var(--pop-fill);
+		backdrop-filter: var(--pop-filter);
+		box-shadow: var(--pop-shadow);
+		cursor: default;
+		&.flip-up {
+			top: auto;
+			bottom: 28px;
+			&.clamp {
+				bottom: auto;
+			}
+		}
+	}
+	.kr-reword-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+	.kr-reword-title {
+		font: 600 12px var(--sans);
+		color: var(--t1);
+	}
+	.kr-chars {
+		font: 500 11px var(--sans);
+		font-variant-numeric: tabular-nums;
+		color: var(--t3);
+		&.over {
+			color: var(--warn-ink);
+		}
+	}
+	.kr-reword-sum {
+		flex: none;
+	}
+	.kr-reword-body {
+		flex: 1;
+		min-height: 100px;
+	}
+	.kr-reword-pop .fld-area-input,
+	.ki-reword .fld-area-input {
+		font-family: var(--sans);
+	}
+	.kr-reword-acts {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 6px;
+	}
+
+	/* ---------- inline historical commit reword inside inspector detail */
+	.ki-reword {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		margin-top: 6px;
+		padding: 10px;
+		border-radius: 8px;
+		background: var(--bg-2);
+		box-shadow: inset 0 0 0 1px var(--l2);
+	}
+	.ki-reword-top {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+	.ki-reword-lbl {
+		font: 600 12px var(--sans);
+		color: var(--t1);
+	}
+	.ki-reword-warn {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding: 6px 8px;
+		border-radius: 6px;
+		font: 12px var(--sans);
+		color: var(--warn-ink);
+		background: var(--warn-tint);
+		.ico {
+			width: 13px;
+			height: 13px;
+			flex: none;
+		}
+	}
+	.ki-reword-acts {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 6px;
+	}
+}

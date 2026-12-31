@@ -786,7 +786,10 @@ mod tests {
 	use crate::model::HunkLines;
 
 	fn hunk(change: &str, new: u32) -> HunkLines {
-		HunkLines { lines: vec![LineSel { old: None, new: Some(new) }], change: change.to_owned() }
+		HunkLines {
+			lines:  vec![LineSel { old: None, new: Some(new), text: None }],
+			change: change.to_owned(),
+		}
 	}
 
 	fn tree() -> (Vec<Unit>, Vec<String>) {
@@ -808,7 +811,7 @@ mod tests {
 				binary:  false,
 				deleted: true,
 				hunks:   vec![HunkLines {
-					lines:  vec![LineSel { old: Some(1), new: None }],
+					lines:  vec![LineSel { old: Some(1), new: None, text: None }],
 					change: String::from("-fn old() {}"),
 				}],
 			},
@@ -873,7 +876,11 @@ mod tests {
 		assert_eq!(
 			plan.op,
 			Some(Op::StageSelection {
-				lines: vec![(String::from("src/login.rs"), vec![LineSel { old: None, new: Some(3) }])],
+				lines: vec![(String::from("src/login.rs"), vec![LineSel {
+					old:  None,
+					new:  Some(3),
+					text: None,
+				}])],
 				files: vec![String::from("logo.png"), String::from("notes.md")],
 			})
 		);
@@ -968,8 +975,8 @@ mod tests {
 			plan.op,
 			Some(Op::StageSelection {
 				lines: vec![(String::from("src/login.rs"), vec![
-					LineSel { old: None, new: Some(3) },
-					LineSel { old: None, new: Some(40) },
+					LineSel { old: None, new: Some(3), text: None },
+					LineSel { old: None, new: Some(40), text: None },
 				])],
 				files: vec![String::from("notes.md")],
 			})

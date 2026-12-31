@@ -212,6 +212,7 @@ pub mod sessworld;
 #[cfg(native)]
 pub mod share_logs;
 pub mod shell;
+pub mod shortcuts;
 pub mod sidebar;
 mod sidebar_feedback;
 pub mod softkeys;
@@ -410,6 +411,8 @@ pub struct Tern {
 	/// The system's Reduce Motion setting is on (for
 	/// [`ReduceMotion::System`](crate::settings::ReduceMotion::System)).
 	pub system_motion:        bool,
+	/// The first render is still due ([`Self::unrendered`]).
+	unrendered:               bool,
 	/// Mount points.
 	pub regions:              Regions,
 	#[cfg(native)]
@@ -532,6 +535,8 @@ pub struct Tern {
 	pub hosts:                hosts::Hosts,
 	/// The preferences page.
 	pub prefs:                prefs::Prefs,
+	/// The keyboard shortcuts cheatsheet modal (`Cmd+/`).
+	pub shortcuts:            shortcuts::Shortcuts,
 	/// The Files pane (the file tree).
 	pub tree:                 files::TreeView,
 	/// The Agent Inspector's column beside the stage.
@@ -767,6 +772,8 @@ pub struct Input {
 	/// The pane whose grid's input field shows its composer to the host's
 	/// text system ([`composer::publish`]).
 	pub host_text:  Option<u64>,
+	/// Whether the keydown currently being dispatched is a host auto-repeat.
+	pub key_repeat: bool,
 }
 
 /// Window services and frame deadlines shared by the mounted views.
@@ -852,7 +859,24 @@ impl Tern {
 
 	/// Boots the document over `session`: design system, stylesheets, the
 	/// shell and every view, then the first render.
-	pub fn new(mut session: Session) -> Self {
+	pub fn new(session: Session) -> Self {
+		let mut app = Self::unrendered(
+			session,
+			#[cfg(native)]
+			None,
+		);
+		app.render();
+		app
+	}
+
+	/// [`Self::new`] up to the first render, which the window of a launch
+	/// leaves to [`Doc::preferences`](stencil_window::Doc::preferences): it
+	/// learns the system's appearance there, so a dark window renders once and
+	/// not light first. `installed`: as [`crate::plugins::load`] takes it.
+	pub(super) fn unrendered(
+		mut session: Session,
+		#[cfg(native)] installed: Option<tern_plugins::manifest::Installed>,
+	) -> Self {
 		if session.ephemeral() {
 			crate::i18n::init();
 		} else {
@@ -891,6 +915,7 @@ impl Tern {
 			theme: Theme::Light,
 			dark: false,
 			system_motion: false,
+			unrendered: false,
 			regions: Regions::default(),
 			#[cfg(native)]
 			subscriptions: Default::default(),
@@ -946,9 +971,10 @@ impl Tern {
 			history: term_history::History::default(),
 			launch: window::Launch::default(),
 			wakes: ViewWakes::default(),
-			sessions: sessions::Sessions::default(),
+			sessions: sessions::Sessions,
 			hosts: hosts::Hosts::default(),
 			prefs: prefs::Prefs::default(),
+			shortcuts: shortcuts::Shortcuts::default(),
 			tree: files::TreeView::default(),
 			insp_dock: inspector_dock::Dock::default(),
 			bar: stencil_window::Menus::default(),
@@ -1037,7 +1063,11 @@ impl Tern {
 		reactive::init(&mut app);
 		services::install(&mut app);
 		// Load plugin binds before the keymap is first applied.
-		crate::plugins::load(&mut app);
+		crate::plugins::load(
+			&mut app,
+			#[cfg(native)]
+			installed,
+		);
 		shell::mount(&mut app);
 		services::mount(&mut app);
 		picker::mount(&mut app);
@@ -1154,8 +1184,9 @@ impl Tern {
 		carly::install(&mut app);
 		draft::install(&mut app);
 		services::session(&mut app);
-		app.render();
-		services::ready(&app);
+		// Whatever rendered so far (a plugin that adds buttons as it loads)
+		// drew before the views were mounted.
+		app.unrendered = true;
 		app
 	}
 
@@ -1182,6 +1213,9 @@ impl Tern {
 	/// effects before returning to the caller.
 	pub fn render(&mut self) {
 		reactive::render(self, Change::Full);
+		if std::mem::take(&mut self.unrendered) {
+			services::ready(self);
+		}
 	}
 
 	fn present(&mut self, change: Change) {
@@ -1277,7 +1311,8 @@ impl Tern {
 		#[cfg(native)]
 		browser::apply_proxy(self);
 		self.apply_text_snap();
-		self.apply_theme(true);
+		// Nothing to fade from before the first render.
+		self.apply_theme(!self.unrendered);
 		#[cfg(native)]
 		app_icon::sync(self);
 		plugins::sync_css(self);

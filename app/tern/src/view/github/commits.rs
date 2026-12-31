@@ -14,7 +14,11 @@ use crate::{
 		Repo,
 		model::{self, CommitAuthor, epoch},
 	},
-	view::git::{avatar::AuthorAvatar, fmt},
+	view::git::{
+		avatar::AuthorAvatar,
+		fmt,
+		peek::{self, HoverCommit},
+	},
 };
 
 /// How long a copied hash shows its check (ms of app time).
@@ -49,6 +53,8 @@ struct Row {
 	url:      String,
 	/// Its first two authors' avatars.
 	avatars:  Vec<AuthorAvatar>,
+	/// Payload for the passive commit hover card.
+	hover:    HoverCommit,
 }
 
 /// A day's commits.
@@ -119,7 +125,28 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 									<pre class="ghc-body" class:gone={!row.open}>{row.body}</pre>
 								</div>
 								<span class="ghc-end">
-									<span class="gh-sha">{row.short}</span>
+									<span class="gh-sha"
+										on:click={|doc: &mut Document, _: &mut Event| {
+											crate::view::defer(doc, |app| {
+												peek::close_hover(app);
+											});
+										}}
+										on:pointerenter={{
+											let hover = row.hover.clone();
+											move |doc: &mut Document, ev: &mut Event| {
+												let anchor = ev.current;
+												let hover = hover.clone();
+												crate::view::defer(doc, move |app| {
+													peek::hover_commit(app, anchor, hover);
+												});
+											}
+										}}
+										on:pointerleave={|doc: &mut Document, ev: &mut Event| {
+											let anchor = ev.current;
+											crate::view::defer(doc, move |app| {
+												peek::leave_hover(app, anchor);
+											});
+										}}>{row.short}</span>
 									<button class="icon-btn ghc-copy" type="button"
 										aria-label={tr!("github_tabs.commits.copy")}
 										title={tr!("github_tabs.commits.copy")}
@@ -136,6 +163,7 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 			}
 		</div>
 	);
+	peek::close_if_detached_or_under(app, None);
 }
 
 /// Shows or hides commit `oid`'s message body in GitHub block `id`.
@@ -185,6 +213,16 @@ fn row(app: &Tern, repo: &Repo, number: u64, c: &model::Commit, open: &HashSet<S
 		.take(2)
 		.map(|a| avatar(app, a, size))
 		.collect();
+	let first_author = c.authors.first();
+	let hover = HoverCommit {
+		sha:       c.oid.clone(),
+		subject:   c.message_headline.clone(),
+		author:    first_author.map_or_else(|| who.clone(), |a| author_name(a).to_owned()),
+		email:     first_author.map_or_default(|a| a.email.clone()),
+		time:      epoch(&c.committed_date).unwrap_or(0),
+		ago:       Some(parts::ago(&c.committed_date)),
+		signature: None,
+	};
 	Row {
 		oid: c.oid.clone(),
 		short: c.oid.chars().take(7).collect(),
@@ -196,6 +234,7 @@ fn row(app: &Tern, repo: &Repo, number: u64, c: &model::Commit, open: &HashSet<S
 		date: parts::date(&c.committed_date),
 		url: format!("https://github.com/{repo}/pull/{number}/commits/{}", c.oid),
 		avatars,
+		hover,
 	}
 }
 
