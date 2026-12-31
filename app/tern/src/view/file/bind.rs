@@ -75,6 +75,8 @@ impl Reaction for Documents {
 		opening::inspect_routes(app);
 		lsp::sync_config(app);
 		bind_blocks(app);
+		#[cfg(native)]
+		Files::prune_attachments(app);
 		grammars::maybe_auto_download(app);
 		follow_kinds(app);
 		name_notes(app);

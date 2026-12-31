@@ -576,9 +576,13 @@ impl GitAvatars {
 	/// Asks for `email`'s avatar for git session `id`, unless the client
 	/// asked for too many already.
 	pub(super) fn ask(&mut self, id: u64, email: String, github: Option<(String, String)>) {
-		if !self.asked.contains_key(&email) && self.asked.len() >= MAX_GIT_AVATARS {
+		let repeat = self.asked.contains_key(&email);
+		if !repeat && self.asked.len() >= MAX_GIT_AVATARS {
 			tracing::debug!(id, "too many avatars asked for: one dropped");
 			return;
+		}
+		if repeat {
+			self.fetcher.forget(&email);
 		}
 		self.fetcher.request(&email, github);
 		self.asked.insert(email, id);

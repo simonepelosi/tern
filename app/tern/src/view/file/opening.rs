@@ -153,9 +153,9 @@ pub fn open(app: &mut Tern, mut open: Open) -> Option<u64> {
 /// replace the launch's tabs ([`open_held`]).
 #[cfg(native)]
 pub struct Held {
-	open:  Open,
+	pub(super) open: Open,
 	/// An HTML file opens as a page ([`open_resolved`]).
-	pages: bool,
+	pages:           bool,
 }
 
 /// Opens what [`open_resolved`] held back, once this machine's daemon

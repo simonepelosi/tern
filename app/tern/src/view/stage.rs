@@ -2017,13 +2017,13 @@ pub(super) fn shed(app: &mut Tern) {
 	if phone {
 		let_places_go(app, &dropped);
 	}
-	let Tern { ui, stage, git, .. } = app;
+	let Tern { ui, stage, git, session, .. } = app;
 	for view in &stage.panes {
 		view.surfaces.release_idle_images(ui);
 	}
-	git.avatars.clear(ui);
+	git.avatars.clear(ui, &session.repos);
 	#[cfg(native)]
-	app.icons.clear();
+	super::favicons::shed(app);
 	app.render();
 }
 

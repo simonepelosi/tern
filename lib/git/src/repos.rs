@@ -172,6 +172,14 @@ pub trait Link {
 	/// [`Self::avatars`] and wakes the window, misses never do.
 	fn avatar(&self, email: &str, github: Option<(String, String)>);
 
+	/// Forgets prior request deduplication for `email` so a later
+	/// [`Self::avatar`] reloads an evicted texture.
+	fn forget_avatar(&self, _email: &str) {}
+
+	/// Forgets all prior avatar deduplication (e.g. after memory pressure
+	/// clears UI textures).
+	fn forget_avatars(&self) {}
+
 	/// Takes the avatars that arrived since the last call, by email as
 	/// asked.
 	fn avatars(&self) -> Vec<(String, Avatar)>;
@@ -843,6 +851,38 @@ impl Repos {
 					.get_or_insert_with(|| Avatars::new(cache, wake))
 					.request(email, github);
 			}
+		}
+	}
+
+	/// Allows `email` to be requested again on `host` after its UI texture was
+	/// evicted.
+	pub fn forget_avatar(&self, host: u8, email: &str) {
+		if let Some(Linked { link: Some(link), .. }) = self.links.get(&host) {
+			link.forget_avatar(email);
+		} else {
+			#[cfg(desktop)]
+			if self.runs_here(host)
+				&& let Some(here) = &self.here
+				&& let Some(avatars) = here.avatars.lock().as_mut()
+			{
+				avatars.forget(email);
+			}
+		}
+	}
+
+	/// Allows all avatars to be requested again across every host (after
+	/// memory pressure clears UI textures).
+	pub fn forget_avatars(&self) {
+		for linked in self.links.values() {
+			if let Some(link) = &linked.link {
+				link.forget_avatars();
+			}
+		}
+		#[cfg(desktop)]
+		if let Some(here) = &self.here
+			&& let Some(avatars) = here.avatars.lock().as_mut()
+		{
+			avatars.forget_all();
 		}
 	}
 

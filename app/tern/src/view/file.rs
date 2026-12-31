@@ -414,10 +414,11 @@ pub struct Files {
 	hold:                 bool,
 	/// The events held back meanwhile, in order.
 	held:                 Vec<FileEvent>,
-	/// Temporary copies written for document attachments opened in file blocks
-	/// An attachment file opened from another view (`open_attachment`), removed
-	/// on drop.
-	attachments:          Vec<LocalCopy>,
+	/// Temporary copies written for document/archive attachments opened in
+	/// blocks (`open_attachment`), kept alive while any opened consumer (file,
+	/// pending route, held open, notebook, SQLite, browser page, profile, or
+	/// disassembler) still references them.
+	attachments:          Vec<AttachmentCopy>,
 	/// Package scripts and commands data views run in terminal panes.
 	runs:                 Vec<data::Run>,
 	/// Files opened beside a data view, waiting to reveal a key.
@@ -736,6 +737,16 @@ impl ReadFrom {
 /// The browser buffers a video before handing it to the player; bound the
 /// download.
 pub(crate) const WEB_VIDEO_MAX: u64 = 512 << 20;
+
+/// An opened attachment's temporary [`LocalCopy`] paired with its consumer
+/// identity so cleanup survives canonicalized paths and specialized viewer
+/// replacements (`Body::Notebook`, `Body::Sqlite`, `Body::Browser`, etc.).
+pub(super) struct AttachmentCopy {
+	pub(super) copy:     LocalCopy,
+	pub(super) resolved: PathBuf,
+	pub(super) page_url: Option<String>,
+	pub(super) pane:     Option<u64>,
+}
 
 /// A file's copy on this machine for the platform's reader or player
 /// (`stencil_editor::Media::External` needs a local path): a remote file
@@ -1393,11 +1404,57 @@ impl Files {
 			}
 			blame.retain(docs);
 			editorconfigs.retain(|id, _| doc_index.contains_key(id));
-			self
-				.attachments
-				.retain(|copy| self.docs.iter().any(|d| d.file.path == copy.path()));
 			self.drop_closed_reads();
 		}
+	}
+
+	/// Drops temporary attachment copies whose consumers (owning pane, open
+	/// file doc, pending route, held daemon-startup open, or specialized
+	/// viewer pane) have all closed.
+	#[cfg(native)]
+	pub(super) fn prune_attachments(app: &mut Tern) {
+		if app.files.attachments.is_empty() {
+			return;
+		}
+		let Tern { files, session, daemon_ux, .. } = app;
+		files.attachments.retain(|att| {
+			let matches_path = |path: &Path| path == att.resolved || path == att.copy.path();
+			if att.pane.is_some_and(|id| session.pane(id).is_some()) {
+				return true;
+			}
+			if files
+				.docs
+				.iter()
+				.any(|d| d.file.host == crate::session::hosts::LOCAL && matches_path(&d.file.path))
+			{
+				return true;
+			}
+			if daemon_ux.files.iter().any(|held| {
+				held.open.file.host == crate::session::hosts::LOCAL
+					&& matches_path(&held.open.file.path)
+			}) {
+				return true;
+			}
+			session.panes.iter().any(|pane| match &pane.body {
+				crate::session::Body::File(f) => {
+					f.file.host == crate::session::hosts::LOCAL && matches_path(&f.file.path)
+				},
+				crate::session::Body::Notebook(n) => matches_path(&n.path),
+				crate::session::Body::Sqlite(s) => {
+					matches!(
+						&s.target,
+						crate::session::sqlite::Target::File { path, .. } if matches_path(path)
+					) || s.project_file.as_deref().is_some_and(matches_path)
+				},
+				crate::session::Body::Profile(p) => matches_path(&p.path),
+				crate::session::Body::Disasm(d) => matches_path(&d.path),
+				crate::session::Body::Browser(tabs) => att
+					.page_url
+					.as_deref()
+					.is_some_and(|url| tabs.iter().any(|(_, page)| page.url == url)),
+				_ => false,
+			})
+		});
 	}
 
 	/// Stop pulling or writing a file when its last block or handle closed.

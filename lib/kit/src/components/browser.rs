@@ -1534,6 +1534,7 @@ impl BrowserView {
 				tab.shoot(ui, page);
 			}
 		}
+		self.prune_icons();
 		self.wear_icons(ui);
 		let count = stencil_i18n::tr!("browser.tab_count", count = self.tabs.len());
 		set_text(ui, self.count, &count);
@@ -1681,9 +1682,32 @@ impl BrowserView {
 	/// names it, in its strip tab, its tile and its page area's card; `None`:
 	/// it could not load, and they keep their globe.
 	pub fn show_icon(&mut self, ui: &mut Document, url: &str, image: Option<&str>) {
+		self.fetching.remove(url);
+		if !self.tabs.iter().any(|(_, page)| page.icon == url) {
+			return;
+		}
 		self
 			.icons
 			.insert(url.to_owned(), image.unwrap_or_default().to_owned());
+		self.wear_icons(ui);
+	}
+
+	/// Drops retained icon data URLs and pending-fetch markers for addresses no
+	/// live tab in this view currently references.
+	pub fn prune_icons(&mut self) {
+		self
+			.icons
+			.retain(|url, _| self.tabs.iter().any(|(_, page)| page.icon == *url));
+		self
+			.fetching
+			.retain(|url| self.tabs.iter().any(|(_, page)| page.icon == *url));
+	}
+
+	/// Releases retained icon data URLs of non-shown tabs on memory pressure.
+	pub fn shed_icons(&mut self, ui: &mut Document) {
+		let shown = self.tabs.shown().icon.clone();
+		self.icons.retain(|url, _| *url == shown);
+		self.fetching.retain(|url| *url == shown);
 		self.wear_icons(ui);
 	}
 
@@ -3749,5 +3773,60 @@ mod tests {
 		app.ui.update(0.0);
 		assert_eq!(the_view(&app).tabs().shown().url, "https://a.dev/");
 		assert_ne!(app.ui.focused(), Some(field), "the page takes the keys back");
+	}
+
+	/// Navigating through many origins retains only icons referenced by live
+	/// tabs, ignores icons for URLs no open tab uses, and sheds non-shown tab
+	/// icons under memory pressure.
+	#[test]
+	fn browser_view_prunes_and_sheds_per_view_favicons() {
+		let mut ui = Document::new();
+		crate::install(&mut ui, &[&crate::testing::GEIST]);
+		ui.set_viewport(900.0, 600.0, 1.0);
+		let body = ui.body();
+		let mut tabs = Tabs::new(Page::new(String::from("https://s0.example/")));
+		let browser = BrowserView::mount(&mut ui, body, tabs.clone());
+
+		for i in 0..20 {
+			let url = format!("https://s{i}.example/");
+			let icon = format!("https://s{i}.example/favicon.ico");
+			tabs.shown_mut().navigate(&url);
+			tabs.shown_mut().icon = icon.clone();
+			browser.with(&mut ui, |ui, view| {
+				view.show(ui, &tabs);
+				view.show_icon(ui, &icon, Some("data:image/png;base64,AAAA"));
+				// An icon for an unrelated URL must not accumulate in this view.
+				view.show_icon(
+					ui,
+					"https://other.example/favicon.ico",
+					Some("data:image/png;base64,BBBB"),
+				);
+			});
+			assert_eq!(
+				browser.view(&ui).unwrap().icons.len(),
+				1,
+				"navigating through sites keeps only the live tab's icon"
+			);
+		}
+
+		// With two open tabs, shed_icons releases the background tab's copy
+		// while keeping the shown tab's icon.
+		let mut second = Page::new(String::from("https://bg.example/"));
+		second.icon = String::from("https://bg.example/favicon.ico");
+		tabs.open(second, None);
+		browser.with(&mut ui, |ui, view| {
+			view.show(ui, &tabs);
+			view.show_icon(ui, "https://bg.example/favicon.ico", Some("data:image/png;base64,CCCC"));
+		});
+		assert_eq!(browser.view(&ui).unwrap().icons.len(), 2);
+		browser.with(&mut ui, |ui, view| view.shed_icons(ui));
+		assert_eq!(browser.view(&ui).unwrap().icons.len(), 1);
+		assert!(
+			browser
+				.view(&ui)
+				.unwrap()
+				.icons
+				.contains_key("https://bg.example/favicon.ico")
+		);
 	}
 }

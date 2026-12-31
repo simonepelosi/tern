@@ -655,7 +655,8 @@ fn open_attachment(app: &mut Tern, id: u64, name: &str, bytes: Arc<[u8]>) {
 		match LocalCopy::write(id, std::ffi::OsStr::new(safe_name), &bytes) {
 			Ok(copy) => {
 				let path = copy.path().to_path_buf();
-				app.files.attachments.push(copy);
+				let resolved = paths::resolve(app, &FileRef::local(path.clone()));
+				let page_url = paths::page_url(&FileRef::local(resolved.clone()));
 				let from_archive = app
 					.session
 					.pane(id)
@@ -664,6 +665,12 @@ fn open_attachment(app: &mut Tern, id: u64, name: &str, bytes: Arc<[u8]>) {
 				let tabs = app.session.tabs.len();
 				let opened =
 					open_from(app, Open::new(FileRef::local(path), Where::Tab), plugins::Origin::Link);
+				app.files.attachments.push(AttachmentCopy {
+					copy,
+					resolved,
+					page_url,
+					pane: opened.block(),
+				});
 				if from_archive
 					&& app.session.tabs.len() > tabs
 					&& let Some(at) = opened.block().and_then(|block| app.session.tab_of(block))
@@ -722,7 +729,71 @@ mod tests {
 
 		open_entry(&mut app);
 		let entry = app.session.focus_id().unwrap();
+		let entry_path = app
+			.files
+			.attachments
+			.last()
+			.unwrap()
+			.copy
+			.path()
+			.to_path_buf();
+		assert!(entry_path.exists(), "extracted archive entry exists on disk");
+		// Closing an unrelated file pane must NOT unlink an open archive entry.
+		let other = super::super::open(
+			&mut app,
+			Open::new(FileRef::local(dir.path().join("other.txt")), Where::Tab),
+		)
+		.unwrap();
+		app.render();
+		assert_eq!(close(&mut app, Target::Pane(other)), Closing::Closed);
+		app.render();
+		assert!(entry_path.exists(), "open archive entry survives an unrelated close");
+
+		app.session.focus(entry);
 		assert_eq!(close(&mut app, Target::Pane(entry)), Closing::Closed);
+		app.render();
+		assert!(!entry_path.exists(), "archive entry is unlinked once its consumer closes");
+
+		// Specialized viewer replacement (e.g. a notebook replacing the file
+		// block, leaving no File `Doc`) keeps the extracted copy alive across
+		// unrelated closes and unlinks it once the specialized pane closes.
+		app.session.focus(archive);
+		open_attachment(
+			&mut app,
+			archive,
+			"analysis.ipynb",
+			Arc::from(&br#"{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}"#[..]),
+		);
+		let nb_pane = app.session.focus_id().unwrap();
+		let nb_path = app
+			.files
+			.attachments
+			.last()
+			.unwrap()
+			.copy
+			.path()
+			.to_path_buf();
+		app.session.bind_file_body(
+			nb_pane,
+			crate::session::Body::Notebook(Box::new(crate::session::notebook::NotebookBlock::new(
+				nb_path.clone(),
+			))),
+		);
+		app.render();
+		assert!(nb_path.exists(), "specialized notebook attachment survives doc removal");
+		let unrelated = super::super::open(
+			&mut app,
+			Open::new(FileRef::local(dir.path().join("unrelated.txt")), Where::Tab),
+		)
+		.unwrap();
+		app.render();
+		assert_eq!(close(&mut app, Target::Pane(unrelated)), Closing::Closed);
+		app.render();
+		assert!(nb_path.exists(), "specialized notebook attachment survives unrelated close");
+		app.session.focus(nb_pane);
+		assert_eq!(close(&mut app, Target::Pane(nb_pane)), Closing::Closed);
+		app.render();
+		assert!(!nb_path.exists(), "specialized notebook attachment unlinked when pane closes");
 		assert_eq!(app.session.focus_id(), Some(archive));
 
 		let tab = open_entry(&mut app);

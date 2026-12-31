@@ -583,6 +583,9 @@ impl QueryModel {
 				});
 				slot.insert(key);
 				self.thumb_order.push_back(hash);
+			} else if let Some(pos) = self.thumb_order.iter().position(|&h| h == hash) {
+				self.thumb_order.remove(pos);
+				self.thumb_order.push_back(hash);
 			}
 		}
 		while self.thumbs.len() > MAX_THUMBS {
@@ -614,25 +617,59 @@ impl QueryModel {
 			return;
 		}
 		let previous = self.last_view.replace(rows.start);
-		let Some(page) = self.cache.needed(rows.clone(), chunk, total).or_else(|| {
+		if let Some(page) = self.cache.needed(rows.clone(), chunk, total).or_else(|| {
 			if !self.fetches.is_empty() {
 				return None;
 			}
 			self.cache.prefetch(rows.clone(), previous?, chunk, total?)
-		}) else {
+		}) {
+			if !self.fetches.is_empty() {
+				let missing = self.cache.missing(rows);
+				if self
+					.fetches
+					.iter()
+					.any(|f| f.range.start <= missing.start && missing.end <= f.range.end)
+				{
+					return;
+				}
+			}
+			self.fetch(db, page, None);
 			return;
-		};
-		if !self.fetches.is_empty() {
-			let missing = self.cache.missing(rows);
-			if self
+		}
+		// Mounted rows whose data stays in RowCache may still miss thumbnails
+		// evicted past MAX_THUMBS: reload only those visible rows' thumbnails
+		// without restarting the query.
+		if source.thumbs
+			&& let Some(missing) = self.missing_thumb_range(rows)
+			&& !self
 				.fetches
 				.iter()
 				.any(|f| f.range.start <= missing.start && missing.end <= f.range.end)
-			{
-				return;
+		{
+			self.fetch(db, missing, None);
+		}
+	}
+
+	/// Smallest sub-range of `rows` that has a cached `thumb_of` entry whose
+	/// GPU image was evicted from `thumbs` and is not already queued in
+	/// `new_thumbs`.
+	fn missing_thumb_range(&self, rows: Range<usize>) -> Option<Range<usize>> {
+		let mut first = None;
+		let mut last = 0;
+		for r in rows {
+			let Some(cells) = self.thumb_of.get(r) else {
+				continue;
+			};
+			let missing = cells.iter().any(|(_, hash)| {
+				!self.thumbs.contains_key(hash)
+					&& !self.new_thumbs.iter().any(|(pending, _)| pending == hash)
+			});
+			if missing {
+				first.get_or_insert(r);
+				last = r;
 			}
 		}
-		self.fetch(db, page, None);
+		first.map(|start| start..last + 1)
 	}
 
 	/// Loads every row (DB4S `completeCache`): select all, copy all, plot.
@@ -1222,5 +1259,59 @@ mod tests {
 		m.release_thumbs(&mut ui, owner);
 		assert!(!ui.release_image_for(owner, k), "explicit release_thumbs freed the key from UI");
 		assert!(m.thumbs.is_empty());
+	}
+
+	/// Scrolling back to cached rows whose thumbnails were evicted past
+	/// [`MAX_THUMBS`] reloads those thumbnails without restarting the query.
+	#[test]
+	fn evicted_thumbnails_reload_on_scroll_back_without_restarting_query() {
+		let total = super::MAX_THUMBS + 12;
+		let mut sql = String::from("CREATE TABLE pics (img BLOB);");
+		for i in 0..total {
+			let r = (i & 0xff) as u8;
+			let g = ((i >> 8) & 0xff) as u8;
+			let mut png = Vec::new();
+			stencil_image::encode_png(1, 1, &[stencil_color::Rgba8::new(r, g, 0xaa, 255)], &mut png)
+				.expect("png");
+			let hex: String = png.iter().map(|b| format!("{b:02x}")).collect();
+			sql.push_str(&format!("INSERT INTO pics VALUES (X'{hex}');"));
+		}
+		let db = memory_db(&sql);
+
+		let mut ui = super::Document::new();
+		let owner = ui.create(stencil_ui::Tag::Div);
+		let body = ui.body();
+		ui.append(body, owner);
+
+		let mut m = QueryModel::new();
+		m.start(
+			&db,
+			Source { sql: String::from("SELECT rowid, img FROM pics"), thumbs: true, ..source(500) },
+			false,
+		);
+		settle(&mut m, &db);
+		let generation = m.generation;
+		assert_eq!(m.cache().loaded(), total, "all rows are cached in RowCache");
+		assert!(m.take_thumbs(&mut ui, owner));
+		assert_eq!(m.thumbs.len(), super::MAX_THUMBS);
+
+		let display = Display { image_preview: true, ..Display::default() };
+		assert!(
+			m.cell(&display, 0, 0).image.is_none(),
+			"row 0 thumbnail was evicted past MAX_THUMBS"
+		);
+
+		// Scrolling back to row 0 while rows remain cached reloads its thumbnail
+		// without restarting the query.
+		m.need(&db, 0..4);
+		assert!(!m.fetches.is_empty(), "missing thumbnail schedules a page fetch");
+		settle(&mut m, &db);
+		assert_eq!(m.generation, generation, "query was not restarted");
+		assert!(m.take_thumbs(&mut ui, owner));
+		assert!(
+			m.cell(&display, 0, 0).image.is_some(),
+			"row 0 thumbnail restored after scrolling back"
+		);
+		assert_eq!(m.thumbs.len(), super::MAX_THUMBS, "thumbnail cap stays enforced");
 	}
 }

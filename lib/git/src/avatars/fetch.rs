@@ -137,6 +137,22 @@ impl Avatars {
 		self.shared.ready.notify_one();
 	}
 
+	/// Forgets prior request deduplication for `email` so a later
+	/// [`Self::request`] reloads it (from disk cache when available).
+	pub fn forget(&mut self, email: &str) {
+		let target = normalize(email);
+		if target.is_empty() {
+			return;
+		}
+		self.requested.retain(|(e, _)| normalize(e) != target);
+	}
+
+	/// Forgets all prior request deduplication (e.g. after the UI releases
+	/// avatar textures on memory pressure) so visible avatars can reload.
+	pub fn forget_all(&mut self) {
+		self.requested.clear();
+	}
+
 	/// Takes every avatar resolved since the last call, keyed by the email
 	/// as requested.
 	pub fn drain(&self) -> Vec<(String, Avatar)> {

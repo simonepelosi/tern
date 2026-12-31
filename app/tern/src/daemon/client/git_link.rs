@@ -701,6 +701,28 @@ impl stencil_git::repos::Link for GitLink {
 		}
 	}
 
+	fn forget_avatar(&self, email: &str) {
+		let target = email.trim().to_lowercase();
+		if target.is_empty() {
+			return;
+		}
+		let mut state = self.line.state.lock();
+		state
+			.avatars
+			.asked
+			.retain(|(e, _)| e.trim().to_lowercase() != target);
+		state
+			.avatars
+			.answered
+			.retain(|e| e.trim().to_lowercase() != target);
+	}
+
+	fn forget_avatars(&self) {
+		let mut state = self.line.state.lock();
+		state.avatars.asked.clear();
+		state.avatars.answered.clear();
+	}
+
 	fn avatars(&self) -> Vec<(String, Avatar)> {
 		std::mem::take(&mut *self.line.arrived.lock())
 	}
