@@ -1827,12 +1827,13 @@ const STORE_FRAGMENT_ARRAYS: u32 = 4;
 
 #[derive(Debug)]
 pub struct PathStore {
-	/// The rows, on a device that binds them ([`Self::supported`]): one
-	/// unused row where the GPU had no room for them, so the primitive
-	/// pipelines' bindings stay whole. Without rows every path is encoded
-	/// with the frame that draws it.
+	/// The rows, allocated lazily on the first promoted path on a device that
+	/// binds them ([`Self::supported`]). While `None`, `make_main_bind` binds
+	/// the frame's `data` storage buffer in its place (never read while no
+	/// header names a stored row), avoiding a 4 MiB GPU allocation at startup
+	/// for windows that draw no retained vector paths.
 	buffer:  Option<gpu::Buffer>,
-	/// `buffer` holds rows.
+	/// Whether the device supports keeping rows and allocation has not failed.
 	keeps:   bool,
 	epoch:   u64,
 	/// Next free row. Row zero is reserved to distinguish inline headers.
@@ -1854,43 +1855,32 @@ impl PathStore {
 	}
 
 	pub(crate) fn new(device: &gpu::Device) -> Self {
-		let (buffer, keeps) = if Self::supported(device) {
-			let (buffer, keeps) = Self::allocate(device);
-			(Some(buffer), keeps)
-		} else {
-			(None, false)
-		};
 		Self {
-			buffer,
-			keeps,
-			epoch: 0,
-			next: 1,
-			full: false,
-			frame: 0,
+			buffer:  None,
+			keeps:   Self::supported(device),
+			epoch:   0,
+			next:    1,
+			full:    false,
+			frame:   0,
 			strokes: Strokes::default(),
-			shapes: HashMap::default(),
+			shapes:  HashMap::default(),
 		}
 	}
 
-	/// A buffer for the rows and whether it holds any: one row, never read,
-	/// when the GPU has no room for all of them.
-	fn allocate(device: &gpu::Device) -> (gpu::Buffer, bool) {
-		let buffer = |size| {
-			let desc =
-				BufferDesc { label: "stencil persistent path rows", size, uses: BufferUses::STORAGE };
-			device.buffer(&desc, None)
+	/// Allocates the persistent row buffer, or `None` if the GPU had no room.
+	fn allocate(device: &gpu::Device) -> Option<gpu::Buffer> {
+		let desc = BufferDesc {
+			label: "stencil persistent path rows",
+			size:  STORE_BYTES,
+			uses:  BufferUses::STORAGE,
 		};
-		let rows = buffer(STORE_BYTES);
-		if rows.is_void() {
-			(buffer(size_of::<[f32; 4]>() as u64), false)
-		} else {
-			(rows, true)
-		}
+		let rows = device.buffer(&desc, None);
+		(!rows.is_void()).then_some(rows)
 	}
 
 	/// The rows, for the last entry of the primitive pipelines' first group;
-	/// `None` on a device whose group has no such entry
-	/// ([`Self::supported`]).
+	/// `None` before the first path is promoted or on a device whose group has
+	/// no such entry ([`Self::supported`]).
 	pub(crate) fn binding(&self) -> Option<gpu::Bind<'_>> {
 		self
 			.buffer
@@ -1898,9 +1888,9 @@ impl PathStore {
 			.map(|buffer| gpu::Bind::buffer(buffer, 0, buffer.size()))
 	}
 
-	/// Whether paths can be kept: the device binds the rows and the GPU had
-	/// room for them. Without it every path is encoded with the frame that
-	/// draws it.
+	/// Whether paths can be kept: the device binds the rows and allocation has
+	/// not failed. Without it every path is encoded with the frame that draws
+	/// it.
 	const fn keeps(&self) -> bool {
 		self.keeps
 	}
@@ -1918,10 +1908,9 @@ impl PathStore {
 			// Without room for a new store the old rows stay, and what does
 			// not fit them is encoded with its frame until a later one finds
 			// room.
-			let (buffer, keeps) = Self::allocate(device);
-			if keeps || !self.keeps {
+			if let Some(buffer) = Self::allocate(device) {
 				self.buffer = Some(buffer);
-				self.keeps = keeps;
+				self.keeps = true;
 				self.shapes.clear();
 				self.next = 1;
 				self.epoch = self.epoch.wrapping_add(1);
@@ -1968,6 +1957,14 @@ impl PathStore {
 		if self.shapes.len() >= STORE_SHAPES || end * size_of::<[f32; 4]>() > STORE_BYTES as usize {
 			self.full = true;
 			return None;
+		}
+		if self.buffer.is_none() {
+			let Some(rows) = Self::allocate(device) else {
+				self.keeps = false;
+				return None;
+			};
+			self.buffer = Some(rows);
+			self.epoch = self.epoch.wrapping_add(1);
 		}
 		let at = self.next;
 		let buffer = self.buffer.as_ref()?;
@@ -2120,6 +2117,9 @@ impl PathMemo {
 				)
 			});
 		}
+		// Lazy allocation on the first promoted path bumps `store.epoch()`.
+		// Keep `self.recording` aligned so the next frame does not re-scan.
+		self.recording = Some((scene.stamp(), scale.to_bits(), store.epoch()));
 	}
 
 	pub(crate) fn append(
@@ -2217,6 +2217,7 @@ mod tests {
 		if !store.keeps() {
 			return;
 		}
+		assert!(store.binding().is_none(), "no 4 MiB GPU buffer allocated before first path");
 		let circle = || {
 			let mut builder = PathBuilder::new();
 			builder.push_circle(12.0, 14.0, 10.0);
@@ -2228,8 +2229,11 @@ mod tests {
 			store.keep(&gpu.device, cache, path, None, transform, 2.0)
 		};
 		assert!(keep(&mut store, &mut cache, &path, Affine2::IDENTITY).is_none());
+		assert!(store.binding().is_none(), "cold path must not allocate the store buffer");
 		drawn(&mut cache, &path, None, Affine2::IDENTITY, 2.0, 0);
 		let first = keep(&mut store, &mut cache, &path, Affine2::IDENTITY).unwrap();
+		assert!(store.binding().is_some(), "first promoted path allocates the store buffer");
+		assert_eq!(store.epoch(), 1, "lazy allocation bumps the bind epoch");
 		let used = store.next;
 		let move_by = Affine2::from_translation(Vec2::splat(4.0));
 		let second = keep(&mut store, &mut TileCache::default(), &circle(), move_by).unwrap();
@@ -2256,9 +2260,14 @@ mod tests {
 		);
 		assert!(data.is_empty());
 
+		let before = store.epoch();
 		store.full = true;
 		store.begin_frame(&gpu.device);
-		assert_eq!((store.epoch(), store.next), (1, 1), "rotation starts a distinct generation");
+		assert_eq!(
+			(store.epoch(), store.next),
+			(before + 1, 1),
+			"rotation starts a distinct generation"
+		);
 	}
 
 	#[test]

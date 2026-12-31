@@ -27,7 +27,7 @@ use stencil_ui::{EventKind, NodeId, Tag, ui};
 use super::files::{ListKind, Sheet};
 use crate::view::{
 	Tern,
-	git::{self, Origin, editor, fmt, menus},
+	git::{self, Origin, dialog, editor, fmt, menus},
 	phone_sheet::{self, Dismiss, Row, Spec},
 	touch::{self, Haptic},
 };
@@ -98,14 +98,15 @@ pub fn discard_files(app: &mut Tern, origin: &Origin, paths: &[String]) {
 	} else {
 		tr!("git.changes_sheets.discard_changes_to_count", count = paths.len())
 	};
+	let mut body = tr!("git.changes_sheets.discard_files_warning").into_owned();
+	if dialog::discard_is_final(app, origin) {
+		body.push(' ');
+		body.push_str(&tr!("git.dialog.no_undo"));
+	}
 	let (o, paths) = (origin.clone(), paths.to_vec());
-	confirm(
-		app,
-		&title,
-		&tr!("git.changes_sheets.discard_files_warning"),
-		&tr!("git.changes_sheets.discard"),
-		move |app| git::run(app, &o, Op::Discard(paths.clone())),
-	);
+	confirm(app, &title, &body, &tr!("git.changes_sheets.discard"), move |app| {
+		git::run(app, &o, Op::Discard(paths.clone()))
+	});
 }
 
 /// Asks before discarding the lines picked in git block `id`'s diff.
@@ -181,12 +182,11 @@ pub fn file(app: &mut Tern, sheet: Sheet, kind: &ListKind, path: &str) {
 				.filter(|_| matches!(change, Some(Change::Renamed | Change::Copied)));
 			(change, stat, old)
 		});
-	let request = DiffRequest {
-		path: path.to_owned(),
-		old_path,
-		scope: kind.scope(),
-		whitespace: Default::default(),
+	let Some(scope) = kind.scope() else {
+		return;
 	};
+	let request =
+		DiffRequest { path: path.to_owned(), old_path, scope, whitespace: Default::default() };
 	let can_edit = editor::can_edit(app, &origin, path);
 	let (dir, name) = fmt::split_path(path);
 	let sub = if dir.is_empty() {
@@ -549,7 +549,7 @@ mod tests {
 
 	/// A line numbered `no` saying `text`.
 	fn line(no: u32, text: &str) -> Line {
-		Line { no, text: text.to_owned(), mark: None, raw: None }
+		Line { no, text: text.to_owned(), mark: None, marks: Vec::new(), raw: None }
 	}
 
 	/// A diff of `rows` whose hunks start at `starts`.
@@ -581,6 +581,8 @@ mod tests {
 			dels: 0,
 			patchable: true,
 			assets: None,
+			mode_change: None,
+			submodule: None,
 		}
 	}
 

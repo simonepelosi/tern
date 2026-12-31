@@ -1235,7 +1235,7 @@ fn a_stalled_gpu_holds_up_no_window() {
 		assert!(turn(&mut renderer), "a GPU that keeps up paces nothing");
 		gpu.device.wait();
 	}
-	assert!(renderer.fragments.planners.threads.is_some(), "a planner took a pane");
+	assert!(!renderer.fragments.planners.batch.threads.lock().is_empty(), "a planner took a pane");
 
 	gpu.device.stall(true);
 	let (done, turns) = flume::unbounded();

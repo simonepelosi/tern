@@ -564,34 +564,42 @@ struct ScrollState {
 /// synchronized updates.
 struct VtState {
 	/// Saved cursor for the main (0) and alternate (1) screens.
-	saved:       [Option<Saved>; 2],
+	saved:            [Option<Saved>; 2],
 	/// First row of the scroll region.
-	top:         usize,
+	top:              usize,
 	/// Last row of the scroll region (inclusive).
-	bottom:      usize,
+	bottom:           usize,
 	/// What renderers show while a synchronized update holds
-	/// ([`Screen::shown`]): `Some` exactly while ?2026 is set.
-	frozen:      Option<sync::Frozen>,
+	/// ([`Screen::shown`]): `Some` exactly while ?2026 is set, but for a
+	/// batch parsed with [`Self::skip_sync_freeze`].
+	frozen:           Option<sync::Frozen>,
+	/// The rows of the last synchronized update that froze, for the next one
+	/// to overwrite while output keeps coming; [`Screen::poll_history`] frees
+	/// them once it pauses.
+	frozen_pool:      Vec<Line>,
+	/// Whether the batch being parsed ends every update it begins, so none
+	/// needs a frozen frame ([`Screen::begin_batch`]).
+	skip_sync_freeze: bool,
 	/// Tab stops per column.
-	tabs:        Vec<bool>,
+	tabs:             Vec<bool>,
 	/// Designated G0/G1 sets.
-	charsets:    [Charset; 2],
+	charsets:         [Charset; 2],
 	/// Which of G0/G1 is shifted in (SO/SI).
-	shift:       usize,
+	shift:            usize,
 	/// Last printed character, for REP.
-	last_char:   Option<char>,
+	last_char:        Option<char>,
 	/// Times text was printed, a line ended or one was cleared
 	/// ([`Screen::printed`]).
-	printed:     u64,
+	printed:          u64,
 	/// Kitty keyboard protocol flags for the main (0) and alternate (1)
 	/// screens.
-	key_flags:   [KeyFlagStack; 2],
+	key_flags:        [KeyFlagStack; 2],
 	/// OSC 8 hyperlink id printed cells take (0 = none).
-	active_link: u32,
+	active_link:      u32,
 	/// Modes saved by XTSAVE, restored by XTRESTORE.
-	saved_modes: SavedModes,
+	saved_modes:      SavedModes,
 	/// OSC 8 hyperlink URLs, indexed by the id cells carry.
-	links:       HyperlinkPool,
+	links:            HyperlinkPool,
 }
 
 /// How the cursor and the extra cursors are drawn.
@@ -869,19 +877,21 @@ impl Screen {
 				blocks:              false,
 			},
 			vt: VtState {
-				saved:       [None, None],
-				top:         0,
-				bottom:      rows - 1,
-				frozen:      None,
-				tabs:        default_tabs(cols, config.output_tab_width),
-				charsets:    [Charset::Ascii; 2],
-				shift:       0,
-				last_char:   None,
-				printed:     0,
-				key_flags:   [KeyFlagStack::new(), KeyFlagStack::new()],
-				active_link: 0,
-				saved_modes: SavedModes::default(),
-				links:       HyperlinkPool::new(),
+				saved:            [None, None],
+				top:              0,
+				bottom:           rows - 1,
+				frozen:           None,
+				frozen_pool:      Vec::new(),
+				skip_sync_freeze: false,
+				tabs:             default_tabs(cols, config.output_tab_width),
+				charsets:         [Charset::Ascii; 2],
+				shift:            0,
+				last_char:        None,
+				printed:          0,
+				key_flags:        [KeyFlagStack::new(), KeyFlagStack::new()],
+				active_link:      0,
+				saved_modes:      SavedModes::default(),
+				links:            HyperlinkPool::new(),
 			},
 			look: CursorLook {
 				cursor_shape:       CursorShape::Block,
@@ -1085,9 +1095,11 @@ impl Screen {
 		self.touch();
 		let _span = tracing::trace_span!("vt", bytes = bytes.len()).entered();
 		self.gfx.image_relay.relaying(false);
+		self.begin_batch(bytes);
 		let mut parser = std::mem::take(&mut self.parser);
 		let consumed = self.defer_surface_work(|screen| parser.advance_yielding(screen, bytes));
 		self.parser = parser;
+		self.end_batch();
 		self.lens_fed();
 		self.sweep_surface_anchors();
 		consumed
@@ -1122,6 +1134,7 @@ impl Screen {
 		let _span = tracing::trace_span!("vt", bytes = bytes.len()).entered();
 		let relaying = imageless.is_some();
 		self.gfx.image_relay.relaying(relaying);
+		self.begin_batch(&bytes);
 		let mut parser = std::mem::take(&mut self.parser);
 		if blobless.is_none() && !relaying {
 			parser.advance(self, &bytes);
@@ -1132,6 +1145,7 @@ impl Screen {
 			self.gfx.image_relay.referenced(parser.relayed());
 		}
 		self.parser = parser;
+		self.end_batch();
 		self.lens_fed();
 		self.sweep_surface_anchors();
 	}
@@ -1473,7 +1487,12 @@ impl Screen {
 			.and_then(|s| s.span(abs, cells.len()))
 			.map(|(from, to)| selection::whole_tabs(cells, from, to));
 		let selected = move |col| span.is_some_and(|span| selection::covers(span, cells, col));
-		let end = cells
+		let scan_end = if span.is_some() {
+			cells.len()
+		} else {
+			line.content_len().min(cells.len())
+		};
+		let end = cells[..scan_end]
 			.iter()
 			.enumerate()
 			.rposition(|(col, cell)| !cell.is_default_blank() || selected(col))
@@ -1486,7 +1505,8 @@ impl Screen {
 	}
 
 	/// The runs of `line`, absolute line `abs`, with `selection` and virtual
-	/// `marker` highlighted ([`Screen::runs`]).
+	/// `marker` highlighted ([`Screen::runs`]), pre-sizing each run's text
+	/// buffer via single-pass lookahead.
 	fn line_runs(
 		line: &Line,
 		selection: Option<Selection>,
@@ -1494,82 +1514,126 @@ impl Screen {
 		abs: u64,
 	) -> Vec<Run> {
 		let (cells, selected) = Self::run_cells(line, selection, abs);
+		if cells.is_empty() {
+			return Vec::new();
+		}
+		let end = cells.len();
 		let mut virtual_marks = Vec::new();
 		if let Some(marker) = marker {
 			let mut scratch = marks::LineScratch::default();
 			marks::mark_columns_into(line, marker, &mut virtual_marks, &mut scratch);
 		}
-		let mut runs: Vec<Run> = Vec::new();
-		// The packed pen of the last run, compared instead of its `Pen`.
-		let mut style = Style::DEFAULT;
-		// Whether the last run holds wide characters.
-		let mut wide = false;
-		for (col, &cell) in cells.iter().enumerate() {
+		let mut out = Vec::with_capacity(4);
+		let mut col = 0usize;
+		while col < end {
+			let cell = cells[col];
 			// A block's text is reported once, by its top-left cell.
 			if let Some(block) = cell.multicell()
 				&& !block.is_origin()
 			{
+				col += 1;
 				continue;
 			}
-			let selected = selected(col);
+			let sel = selected(col);
 			let mark = virtual_marks
 				.get(col)
 				.copied()
 				.unwrap_or(0)
 				.max(cell.mark());
 			// A spacer goes with the wide character before it.
+			let style = cell.style();
 			let cell_wide = cell.width() != Width::Narrow;
-			match runs.last_mut() {
-				Some(run)
-					if style == cell.style()
-						&& wide == cell_wide
-						&& run.link == cell.link()
-						&& run.mark == mark
-						&& run.selected == selected
-						&& usize::from(run.col + run.cols) == col
-						&& run.multicell.is_none()
-						&& cell.multicell().is_none() =>
-				{
-					let at = run.text.len();
-					line.push_text(col, &mut run.text);
-					if cell.has_extra() && run.clusters.is_empty() {
-						run.clusters = run.text[..at]
-							.char_indices()
-							.map(|(i, _)| i as u32)
-							.collect();
+			let link = cell.link();
+			let multicell = cell.multicell();
+			// Look ahead to the end of this uniform run so `text` can be
+			// sized once without growth reallocations.
+			let mut run_end = col + 1;
+			let mut any_extra = cell.has_extra();
+			if multicell.is_none() {
+				if selection.is_none() && virtual_marks.is_empty() {
+					while run_end < end {
+						let next = cells[run_end];
+						if next.style() != style
+							|| (next.width() != Width::Narrow) != cell_wide
+							|| next.link() != link
+							|| next.mark() != mark
+							|| next.multicell().is_some()
+						{
+							break;
+						}
+						any_extra |= next.has_extra();
+						run_end += 1;
 					}
-					if !run.clusters.is_empty() && run.text.len() > at {
-						run.clusters.push(at as u32);
+				} else {
+					while run_end < end {
+						let next = cells[run_end];
+						if next.style() != style
+							|| (next.width() != Width::Narrow) != cell_wide
+							|| next.link() != link
+							|| next.multicell().is_some()
+						{
+							break;
+						}
+						let next_mark = virtual_marks
+							.get(run_end)
+							.copied()
+							.unwrap_or(0)
+							.max(next.mark());
+						if next_mark != mark || selected(run_end) != sel {
+							break;
+						}
+						any_extra |= next.has_extra();
+						run_end += 1;
 					}
-					run.cols += 1;
-				},
-				_ => {
-					let mut text = String::new();
-					line.push_text(col, &mut text);
-					let cols = cell
-						.multicell()
-						.map_or(1, |block| u16::from(block.cells_wide()));
-					style = cell.style();
-					wide = cell_wide;
-					runs.push(Run {
-						text,
-						clusters: if cell.has_extra() {
-							vec![0]
-						} else {
-							Vec::new()
-						},
-						pen: cell.pen(),
-						link: cell.link(),
-						mark,
-						selected,
-						col: col as u16,
-						cols,
-						multicell: cell.multicell(),
-					});
-				},
+				}
 			}
+			let run_len = run_end - col;
+			let cols = multicell.map_or(run_len as u16, |block| u16::from(block.cells_wide()));
+			let mut text = String::with_capacity(run_len);
+			let mut clusters = Vec::new();
+			if any_extra {
+				clusters.reserve(run_len);
+				for (offset, &c) in cells[col..run_end].iter().enumerate() {
+					let c_col = col + offset;
+					let at = text.len();
+					if c.has_extra() {
+						line.push_text(c_col, &mut text);
+					} else if c.width() != Width::Spacer {
+						let ch = c.ch();
+						text.push(if ch == '\0' { ' ' } else { ch });
+					}
+					if text.len() > at {
+						clusters.push(at as u32);
+					}
+				}
+			} else if cell_wide {
+				for &c in &cells[col..run_end] {
+					if c.width() == Width::Spacer {
+						continue;
+					}
+					let ch = c.ch();
+					text.push(if ch == '\0' { ' ' } else { ch });
+				}
+			} else {
+				for &c in &cells[col..run_end] {
+					let ch = c.ch();
+					text.push(if ch == '\0' { ' ' } else { ch });
+				}
+			}
+			out.push(Run {
+				text,
+				clusters,
+				pen: cell.pen(),
+				link,
+				mark,
+				selected: sel,
+				col: col as u16,
+				cols,
+				multicell,
+			});
+			col = run_end;
 		}
-		runs
+		out
 	}
 
 	/// Takes the pending answers to terminal queries, TSP replies and errors

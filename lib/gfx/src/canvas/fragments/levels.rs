@@ -899,7 +899,9 @@ impl Fragments {
 		planners.queued.reverse();
 		out.cut();
 		let sent = Instant::now();
-		batch.send(&mut planners.queued, planners.lanes);
+		if let Some(cap) = batch.send(&mut planners.queued, planners.lanes) {
+			planners.lanes = planners.lanes.min(cap);
+		}
 		tracing::trace!(
 			remote = start,
 			caller = readers.len() - start,
