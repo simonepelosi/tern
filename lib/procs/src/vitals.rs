@@ -1,9 +1,7 @@
 //! Machine-wide vital signs: a sampler far cheaper than
 //! [`Sampler`](crate::Sampler) (no process table), and the thread that runs it.
 
-#[cfg(all(desktop, unix))]
-use std::ffi::CString;
-#[cfg(any(test, all(desktop, not(unix))))]
+#[cfg(any(test, desktop))]
 use std::path::Path;
 #[cfg(desktop)]
 use std::{
@@ -21,9 +19,7 @@ use stencil_thread::{Builder, Qos, Wake};
 #[cfg(not(any(target_os = "macos", wasm, target_os = "ios", target_os = "android")))]
 use sysinfo::Networks;
 #[cfg(desktop)]
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
-#[cfg(all(desktop, not(unix)))]
-use sysinfo::{DiskRefreshKind, Disks};
+use sysinfo::{CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
 
 #[cfg(desktop)]
 use crate::gpu::Gpu;
@@ -208,13 +204,8 @@ const DISK_EVERY: Duration = Duration::from_secs(15);
 struct Probe {
 	sys:        System,
 	gpu:        Gpu,
-	/// Null-terminated home directory path for direct `statvfs` on Unix.
-	#[cfg(unix)]
-	home_cstr:  Option<CString>,
-	#[cfg(not(unix))]
 	disks:      Disks,
 	/// Index in `disks` of the volume holding home.
-	#[cfg(not(unix))]
 	home:       Option<usize>,
 	/// Cached `(used, total)` home volume bytes and when it was last sampled.
 	disk_cache: Option<(u64, u64, Instant)>,
@@ -231,31 +222,18 @@ struct Probe {
 #[cfg(desktop)]
 impl Probe {
 	fn new() -> Self {
-		#[cfg(unix)]
-		let home_cstr = stencil_os::user::home().and_then(|home| {
-			use std::os::unix::ffi::OsStrExt as _;
-			CString::new(home.as_os_str().as_bytes()).ok()
-		});
-		#[cfg(not(unix))]
-		let (disks, home) = {
-			let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing())
-				.unwrap_or_else(|error| {
-					tracing::debug!(%error, "cannot list disks");
-					Disks::new().expect("sysinfo has a backend on every `SUPPORTED` platform")
-				});
-			let home = stencil_os::user::home()
-				.and_then(|home| home_volume(&home, disks.iter().map(|d| d.mount_point())));
-			(disks, home)
-		};
+		let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing())
+			.unwrap_or_else(|error| {
+				tracing::debug!(%error, "cannot list disks");
+				Disks::new().expect("sysinfo has a backend on every `SUPPORTED` platform")
+			});
+		let home = stencil_os::user::home()
+			.and_then(|home| home_volume(&home, disks.iter().map(|d| d.mount_point())));
 		Self {
 			sys: System::new_with_specifics(RefreshKind::nothing())
 				.expect("sysinfo has a backend on every `SUPPORTED` platform"),
 			gpu: Gpu::new(),
-			#[cfg(unix)]
-			home_cstr,
-			#[cfg(not(unix))]
 			disks,
-			#[cfg(not(unix))]
 			home,
 			disk_cache: None,
 			#[cfg(target_os = "macos")]
@@ -273,9 +251,6 @@ impl Probe {
 		{
 			return (used, total);
 		}
-		#[cfg(unix)]
-		let reading = self.home_cstr.as_deref().and_then(statvfs_space);
-		#[cfg(not(unix))]
 		let reading = self.home.and_then(|i| self.disks.get_mut(i)).map(|disk| {
 			disk.refresh_specifics(DiskRefreshKind::nothing().with_storage());
 			let total = disk.total_space();
@@ -354,24 +329,8 @@ impl Probe {
 	}
 }
 
-/// Used and total bytes of the filesystem holding `path` via a single
-/// `statvfs(2)` syscall (avoids CoreFoundation volume enumeration on macOS).
-#[cfg(all(desktop, unix))]
-fn statvfs_space(path: &std::ffi::CStr) -> Option<(u64, u64)> {
-	// SAFETY: `path` is a valid NUL-terminated string and `stat` is a properly
-	// aligned writable `libc::statvfs` buffer.
-	let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-	if unsafe { libc::statvfs(path.as_ptr(), &raw mut stat) } != 0 {
-		return None;
-	}
-	let block = u64::from(stat.f_frsize);
-	let total = u64::from(stat.f_blocks).saturating_mul(block);
-	let avail = u64::from(stat.f_bavail).saturating_mul(block);
-	Some((total.saturating_sub(avail), total))
-}
-
 /// Index of the mount point holding `home`: the longest one it lies under.
-#[cfg(any(test, all(desktop, not(unix))))]
+#[cfg(any(test, desktop))]
 fn home_volume<'a>(home: &Path, mounts: impl Iterator<Item = &'a Path>) -> Option<usize> {
 	mounts
 		.enumerate()
@@ -635,18 +594,15 @@ mod tests {
 		assert_eq!(home_volume(home, [Path::new("/mnt")].into_iter()), None);
 	}
 
-	#[cfg(unix)]
 	#[test]
-	fn statvfs_reads_root_volume_space_and_sample_disk_caches_for_interval() {
-		let root = CString::new("/").unwrap();
-		let (used, total) = statvfs_space(&root).expect("statvfs /");
-		assert!(total > 0);
-		assert!(used <= total);
-
+	fn sample_disk_caches_reading_for_interval() {
 		let mut probe = Probe::new();
 		let t0 = Instant::now();
 		let first = probe.sample_disk(t0);
-		assert!(first.1 > 0);
+		if probe.home.is_some() {
+			assert!(first.1 > 0);
+			assert!(first.0 <= first.1);
+		}
 		let cached_at = probe.disk_cache.unwrap().2;
 		// Within DISK_EVERY, sample_disk returns cached values without advancing
 		// timestamp.

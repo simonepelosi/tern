@@ -68,7 +68,10 @@ impl Daemon {
 
 	/// Enables periodic prompt timers for pane `id` only while a window shows
 	/// it and its prompt bar is up (not hidden or running a command).
-	pub(super) fn sync_prompt_timers(&self, id: u64) {
+	pub(super) fn sync_prompt_timers(&mut self, id: u64) {
+		if !self.prompts.tracks(id) {
+			return;
+		}
 		let active = !self.windows.unseen.contains_key(&id)
 			&& self
 				.panes

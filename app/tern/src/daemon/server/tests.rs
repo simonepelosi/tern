@@ -11179,3 +11179,44 @@ fn local_pane_gets_clients_session_env_without_mutating_daemon_or_leaking_to_rem
 	assert!(env1_restarted.contains("XAUTHORITY=\n"), "stale XAUTHORITY survived: {env1_restarted}");
 	assert!(env1_restarted.contains("HYPR=\n"), "stale HYPR survived: {env1_restarted}");
 }
+
+/// Daemon prompt timers pause when a pane is hidden (`Request::Shown`) or while
+/// a command runs (prompt bar down) and resume when visible and back at prompt.
+#[test]
+fn daemon_prompt_timers_follow_pane_visibility_and_prompt_bar_state() {
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let _window = welcomed(&mut daemon, 1);
+	let pane = 7;
+	fed_pane(&mut daemon, pane, "");
+	{
+		let p = daemon.panes.get_mut(&pane).unwrap();
+		p.prompt = Some(PromptStyle::Lean);
+	}
+	daemon.note(Note::Request(1, Request::Shown { panes: vec![pane] }));
+	daemon.prompt_open(pane);
+	// Before the first prompt bar appears, timers stay paused.
+	assert_eq!(daemon.prompts.timers_active(pane), Some(false));
+
+	// Native prompt state + OSC 133;A brings the prompt bar up -> timers
+	// activate via output().
+	let prompt = b"\x1b_npp;s;{\"status\":0}\x1b\\\x1b]133;A\x07$ ";
+	written(&mut daemon, pane, prompt);
+	assert_eq!(daemon.prompts.timers_active(pane), Some(true));
+
+	// Command starts (OSC 133;C lowers prompt bar) -> timers pause via output().
+	written(&mut daemon, pane, b"\x1b]133;C\x07running\r\n");
+	assert_eq!(daemon.prompts.timers_active(pane), Some(false));
+
+	// Next prompt arrives -> timers resume via output().
+	written(&mut daemon, pane, b"\x1b]133;D;0\x07\x1b_npp;s;{\"status\":0}\x1b\\\x1b]133;A\x07$ ");
+	assert_eq!(daemon.prompts.timers_active(pane), Some(true));
+
+	// Hiding the pane via Request::Shown pauses timers even at prompt.
+	daemon.note(Note::Request(1, Request::Shown { panes: vec![] }));
+	assert_eq!(daemon.prompts.timers_active(pane), Some(false));
+
+	// Showing the pane again resumes timers.
+	daemon.note(Note::Request(1, Request::Shown { panes: vec![pane] }));
+	assert_eq!(daemon.prompts.timers_active(pane), Some(true));
+}

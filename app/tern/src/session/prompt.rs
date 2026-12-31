@@ -23,9 +23,10 @@ use std::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
 	},
+	time::Duration,
 };
 
-use stencil_term::{PromptConfig, ShellState, Values};
+use stencil_term::{PromptConfig, ShellState, Values, prompt_bar::design::Clock};
 use tern_prompt::Engine;
 
 use super::Session;
@@ -55,13 +56,10 @@ pub fn prompt_env() -> (String, String) {
 /// Periodic cadence for the `time` segment under `config`: 1 s when the clock
 /// displays seconds, 60 s otherwise (aligned to minute boundaries by the
 /// engine).
-fn time_cadence(config: &PromptConfig) -> Option<std::time::Duration> {
+fn time_cadence(config: &PromptConfig) -> Duration {
 	match config.resolve().clock {
-		stencil_term::prompt_bar::design::Clock::H24Seconds => {
-			Some(std::time::Duration::from_secs(1))
-		},
-		stencil_term::prompt_bar::design::Clock::H24
-		| stencil_term::prompt_bar::design::Clock::H12 => Some(std::time::Duration::from_secs(60)),
+		Clock::H24Seconds => Duration::from_secs(1),
+		Clock::H24 | Clock::H12 => Duration::from_secs(60),
 	}
 }
 
@@ -89,6 +87,19 @@ enum Dir {
 	Temp(Option<PathBuf>),
 }
 
+/// Per-pane state tracked locally so hot paths (`output()`) skip locking the
+/// prompt engine mutex unless `timers_active` actually changes.
+struct TrackedPane {
+	state:         ShellState,
+	timers_active: bool,
+}
+
+impl Default for TrackedPane {
+	fn default() -> Self {
+		Self { state: ShellState::default(), timers_active: true }
+	}
+}
+
 /// One engine, the panes it tracks and their control files.
 ///
 /// The engine (its worker threads) starts with the first pane opened.
@@ -96,8 +107,8 @@ pub struct Prompts {
 	/// The engine, once a pane was opened.
 	engine:  Option<Engine>,
 	/// The panes it tracks, with the shell state each last reported
-	/// (default before its first prompt).
-	panes:   HashMap<u64, ShellState>,
+	/// (default before its first prompt) and cached timer activity.
+	panes:   HashMap<u64, TrackedPane>,
 	/// Where the control files go.
 	dir:     Dir,
 	/// What each pane's control file says ([`control_line`]).
@@ -217,11 +228,11 @@ impl Prompts {
 			tracing::warn!(id = pane, error = %error, "cannot write the pane's prompt control file");
 		}
 		let engine = self.engine.get_or_insert_with(|| Engine::new(wake));
-		if self.panes.insert(pane, ShellState::default()).is_some() {
+		if self.panes.insert(pane, TrackedPane::default()).is_some() {
 			engine.close(pane);
 		}
 		engine.open(pane, config.elements());
-		engine.set_time_cadence(pane, time_cadence(config));
+		engine.set_time_cadence(pane, Some(time_cadence(config)));
 		engine.observe(pane, cwd, &ShellState::default(), false);
 	}
 
@@ -243,9 +254,9 @@ impl Prompts {
 			return;
 		};
 		if let Some(state) = state {
-			*known = state;
+			known.state = state;
 		}
-		engine.observe(pane, cwd, known, new_prompt);
+		engine.observe(pane, cwd, &known.state, new_prompt);
 	}
 
 	/// `pane` shows `config` now: its shell leaves room for its prompt (style
@@ -260,17 +271,30 @@ impl Prompts {
 		}
 		if let Some(engine) = &self.engine {
 			engine.set_elements(pane, config.elements());
-			engine.set_time_cadence(pane, time_cadence(config));
+			engine.set_time_cadence(pane, Some(time_cadence(config)));
 		}
 	}
 
 	/// Sets whether periodic (`Watch::every`) prompt timers run for `pane`
 	/// (paused when the pane is unseen or its prompt bar is down while a
-	/// command runs).
-	pub fn set_timers_active(&self, pane: u64, active: bool) {
+	/// command runs). Checks tracked state before touching the engine mutex.
+	pub fn set_timers_active(&mut self, pane: u64, active: bool) {
+		let Some(tracked) = self.panes.get_mut(&pane) else {
+			return;
+		};
+		if tracked.timers_active == active {
+			return;
+		}
+		tracked.timers_active = active;
 		if let Some(engine) = &self.engine {
 			engine.set_timers_active(pane, active);
 		}
+	}
+
+	/// Whether periodic prompt timers are currently active for tracked `pane`.
+	#[cfg(test)]
+	pub fn timers_active(&self, pane: u64) -> Option<bool> {
+		self.panes.get(&pane).map(|t| t.timers_active)
 	}
 
 	/// Stops tracking `pane` (its program ended, it closed, or it never
