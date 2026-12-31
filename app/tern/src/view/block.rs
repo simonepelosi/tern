@@ -184,6 +184,51 @@ impl Reaction for Mounted {
 	}
 }
 
+#[cfg(test)]
+mod tests {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	use stencil_ui::Tag;
+
+	use super::{Provider, reactive};
+	use crate::view::Tern;
+
+	static PROVIDER_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+	fn count_provider(_app: &mut Tern) {
+		PROVIDER_CALLS.fetch_add(1, Ordering::Relaxed);
+	}
+
+	#[test]
+	fn provider_skips_screen_only_renders_and_runs_on_full_renders() {
+		let mut app = Tern::new(crate::session::Session::new(
+			crate::settings::Settings::default(),
+			std::env::temp_dir(),
+			true,
+		));
+		app.render();
+		app.drain_deferred();
+		let host = app.ui.create(Tag::Div);
+		let body = app.ui.body();
+		app.ui.append(body, host);
+		PROVIDER_CALLS.store(0, Ordering::Relaxed);
+		reactive::install::<Provider<()>>(&mut app.ui, host, count_provider);
+		app.drain_deferred();
+		assert_eq!(PROVIDER_CALLS.load(Ordering::Relaxed), 1, "initial install runs provider");
+
+		PROVIDER_CALLS.store(0, Ordering::Relaxed);
+		app.render_screens();
+		assert_eq!(
+			PROVIDER_CALLS.load(Ordering::Relaxed),
+			0,
+			"screen-only render must not run non-terminal block Provider<V>"
+		);
+
+		app.render();
+		assert_eq!(PROVIDER_CALLS.load(Ordering::Relaxed), 1, "full render still runs Provider<V>");
+	}
+}
+
 /// Dispatch snapshots can survive a render initiated by a callback. Only
 /// changing the set of pane instances copies the list; input/frame paths never
 /// build it.

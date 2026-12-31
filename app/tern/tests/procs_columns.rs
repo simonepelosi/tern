@@ -92,3 +92,50 @@ fn a_long_german_header_takes_no_more_than_its_label() {
 	let spare = header.w - label.w - CHEVRON;
 	assert!(spare < 1.5, "{spare}px beside a {}px label in {}px", label.w, header.w);
 }
+
+fn state_json(session: &mut Session<Tern>) -> serde_json::Value {
+	let (result, _) = session.control("state");
+	result.expect("state").expect("state json")
+}
+
+#[test]
+fn paging_updates_after_resize_while_sampling_is_paused() {
+	let (mut session, _dir) = processes("en", "cpu");
+	// Pause sampling so no sampler tick will refresh settings on our behalf.
+	control(&mut session, "click .pr-pause");
+	control(&mut session, "wait 100");
+	let state = state_json(&mut session);
+	assert_eq!(state["task_manager_blocks"]["paused"], serde_json::json!(true), "sampling paused");
+
+	// Focus the table, jump to row 0, and measure one PageDown jump at tall
+	// height.
+	control(&mut session, "click .pr-row");
+	control(&mut session, "key Home");
+	control(&mut session, "wait 100");
+	let first_pid = state_json(&mut session)["task_manager_blocks"]["blocks"][0]["selected"][0]
+		.as_u64()
+		.expect("first row selected");
+	control(&mut session, "key PageDown");
+	control(&mut session, "wait 100");
+	let tall_pid = state_json(&mut session)["task_manager_blocks"]["blocks"][0]["selected"][0]
+		.as_u64()
+		.expect("tall PageDown selected");
+	assert_ne!(tall_pid, first_pid, "PageDown moved off the first row");
+
+	// Shrink viewport height while still paused, without changing shell mode or
+	// driving terminal output, and verify PageDown jumps a shorter page.
+	control(&mut session, "resize 1200 320");
+	control(&mut session, "wait 200");
+	control(&mut session, "key Home");
+	control(&mut session, "wait 100");
+	control(&mut session, "key PageDown");
+	control(&mut session, "wait 100");
+	let short_pid = state_json(&mut session)["task_manager_blocks"]["blocks"][0]["selected"][0]
+		.as_u64()
+		.expect("short PageDown selected");
+	assert_ne!(short_pid, first_pid, "PageDown moved off the first row after resize");
+	assert_ne!(
+		short_pid, tall_pid,
+		"PageDown after shrinking viewport while paused must use the updated page height"
+	);
+}

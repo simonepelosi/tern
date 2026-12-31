@@ -3885,6 +3885,10 @@ impl Frame {
 		if self.next == self.len {
 			return None;
 		}
+		#[cfg(test)]
+		{
+			doc.flush_times.visited_children += 1;
+		}
 		let index = self.next;
 		let child = doc.nodes[self.node].children[index];
 		self.next += 1;
@@ -6432,11 +6436,11 @@ mod incremental {
 		assert_eq!(computed(&mut doc, svg).number(Property::Opacity), Some(0.25));
 	}
 
-	/// Marking a middle child in a long list uses its cached `index_hint`
-	/// instead of rewinding `dirty_from` to 0 and walking all preceding
-	/// siblings.
+	/// Marking or writing inline style on a mid-list child skips the clean
+	/// prefix of preceding siblings during the style walk while still applying
+	/// the updated style.
 	#[test]
-	fn marking_a_mid_list_child_uses_index_hint_for_dirty_from() {
+	fn mid_list_class_and_inline_style_updates_skip_clean_prefix() {
 		let mut doc = doc_with(".row.hot{margin-left:2px}");
 		let body = doc.body();
 		let list = el(&mut doc, body, Tag::Div, "list");
@@ -6444,12 +6448,28 @@ mod incremental {
 			.map(|_| el(&mut doc, list, Tag::Div, "row"))
 			.collect();
 		settle(&mut doc);
+
+		// Class change exercises `child_marked()`: walk enters at row 60 and
+		// skips the 60 clean siblings before it.
 		doc.add_class(rows[60], "hot");
-		assert_eq!(
-			doc.nodes[list].style.cache.dirty_from, 60,
-			"dirty_from should start at the marked child, not rewind to 0"
-		);
 		assert_eq!(restyled(&mut doc), 1);
+		assert!(
+			doc.flush_times.visited_children <= 45,
+			"expected style walk to skip the 60 clean siblings before rows[60], visited {}",
+			doc.flush_times.visited_children
+		);
 		assert_eq!(px(&mut doc, rows[60], Property::MarginLeft), 2.0);
+
+		// Inline style write exercises `child_dirty()`: walk enters at row 75
+		// and skips the 75 clean siblings before it.
+		settle(&mut doc);
+		doc.set_style(rows[75], "margin-left:7px");
+		assert_eq!(restyled(&mut doc), 1);
+		assert!(
+			doc.flush_times.visited_children <= 30,
+			"expected style walk to skip the 75 clean siblings before rows[75], visited {}",
+			doc.flush_times.visited_children
+		);
+		assert_eq!(px(&mut doc, rows[75], Property::MarginLeft), 7.0);
 	}
 }

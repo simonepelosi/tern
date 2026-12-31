@@ -261,23 +261,27 @@ impl Document {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FlushTimes {
 	/// Restyle (cascade, transitions) in ms.
-	pub style_ms:  f64,
+	pub style_ms:                f64,
 	/// Layout in ms.
-	pub layout_ms: f64,
+	pub layout_ms:               f64,
 	/// Elements whose selectors were matched or cascade re-run.
-	pub restyled:  u64,
+	pub restyled:                u64,
 	/// Boxes whose layout algorithm ran (layout cache misses), anonymous
 	/// text boxes included.
-	pub laid_out:  u64,
+	pub laid_out:                u64,
 	/// Boxes whose layout output was written.
-	pub emitted:   u64,
+	pub emitted:                 u64,
 	/// Flushes that ran a style or layout pass: one per frame when nothing
 	/// reads sizes between writes.
-	pub flushes:   u64,
+	pub flushes:                 u64,
 	/// Layouts run again within a flush because `content-visibility`
 	/// relevance or a virtual container's window changed after the one
 	/// before ([`crate::visibility`]).
-	pub rounds:    u64,
+	pub rounds:                  u64,
+	/// Child slots inspected during the style walk (used by tests to assert
+	/// clean-prefix skipping without pinning internal `dirty_from` state).
+	#[cfg(test)]
+	pub(crate) visited_children: u64,
 }
 
 /// The elements behind [`FlushTimes`]' counts, recorded while

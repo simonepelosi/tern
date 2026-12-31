@@ -582,6 +582,9 @@ pub struct ProcsView {
 	/// The first of the renderer's label probes whose sizes are watched
 	/// ([`watch_labels`]).
 	probe:         Option<NodeId>,
+	/// The renderer's `.pr-list` element whose measured height drives
+	/// `page_rows` when resized while sampling is paused.
+	list_probe:    Option<NodeId>,
 	/// Extracted app icon tokens already granted to this renderer instance.
 	#[cfg(all(native, windows))]
 	granted_icons: HashMap<PathBuf, String>,
@@ -723,6 +726,7 @@ fn mount(
 		page: None,
 		published: (0, 0),
 		probe: None,
+		list_probe: None,
 		#[cfg(all(native, windows))]
 		granted_icons: HashMap::new(),
 	}
@@ -734,24 +738,32 @@ fn mount(
 /// the zoom). A browser's renderer draws after its mount and anew on a reload,
 /// so this looks for probes until it watches ones still there.
 fn watch_labels(ui: &mut Document, view: &mut ProcsView) {
-	if view.probe.is_some_and(|probe| ui.contains(probe)) {
-		return;
-	}
 	let Some(host) = view.renderer.as_ref().map(|r| r.root()) else {
 		return;
 	};
-	view.probe = None;
-	for column in Column::ALL {
-		let code = column.code();
-		let Some(probe) = view.part(ui, &format!(".pr-w.{code}")) else {
-			continue;
-		};
-		view.probe.get_or_insert(probe);
-		let var = format!("--pr-w-{code}");
-		ui.observe_size(probe, move |doc, probe, size| {
-			// Whole pixels, rounded up: a hair under its text would cut it.
-			let width = doc.zoom_of(probe).local(size.w).ceil();
-			doc.style(host).var(&var, Length::Px(width));
+	if !view.probe.is_some_and(|probe| ui.contains(probe)) {
+		view.probe = None;
+		for column in Column::ALL {
+			let code = column.code();
+			let Some(probe) = view.part(ui, &format!(".pr-w.{code}")) else {
+				continue;
+			};
+			view.probe.get_or_insert(probe);
+			let var = format!("--pr-w-{code}");
+			ui.observe_size(probe, move |doc, probe, size| {
+				// Whole pixels, rounded up: a hair under its text would cut it.
+				let width = doc.zoom_of(probe).local(size.w).ceil();
+				doc.style(host).var(&var, Length::Px(width));
+			});
+		}
+	}
+	if !view.list_probe.is_some_and(|list| ui.contains(list))
+		&& let Some(list) = view.part(ui, ".pr-list")
+	{
+		view.list_probe = Some(list);
+		let id = view.id;
+		ui.observe_size(list, move |doc, _, _| {
+			super::defer(doc, move |app| resync(app, id));
 		});
 	}
 }
