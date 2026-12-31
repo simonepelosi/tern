@@ -250,13 +250,17 @@ use super::*;
 /// [`NOTE_IMAGE_LEVEL`]).
 /// 112: windows say when restored text is not saved
 /// (`crate::files::wire::Request::Discard`).
+/// 114: git sessions rebase interactively, resolve conflicts, blame, filter
+/// the commit graph, read diffstats, retry with a password and run the
+/// operations of the desktop git views (`stencil_git::worker::Job` and
+/// `stencil_git::ops::Op`; [`GIT_DESKTOP_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 113;
+pub const VERSION: u32 = 114;
 
 /// The first level whose windows hear which program is in front of a pane's
 /// terminal ([`Reply::Foreground`]).
@@ -273,6 +277,17 @@ pub const CARLY_VOICE_LEVEL: u32 = 109;
 /// First level whose file hub answers
 /// [`crate::files::wire::Request::SaveNoteImage`].
 pub const NOTE_IMAGE_LEVEL: u32 = 111;
+
+/// The first level whose daemons run the jobs and operations of the desktop
+/// git views.
+///
+/// Those are interactive rebases, conflict resolution, blame, graph filters,
+/// diffstats, password retries, shallow clones, submodules, worktrees and the
+/// rest that `client::git_link` does not name as known to older ones. An older
+/// daemon drops them as malformed and never answers, so a window refuses them
+/// itself, naming the host to update, and spells the settings it sends there
+/// as that daemon reads them (`GitRequest::for_early`).
+pub const GIT_DESKTOP_LEVEL: u32 = 114;
 
 /// The first level whose daemons name the remotes of directories' checkouts
 /// (`daemon::git::GitRequest::Remotes`).

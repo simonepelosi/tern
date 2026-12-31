@@ -33,6 +33,9 @@ pub(super) struct State {
 	/// Delete branch after merge, as toggled in Merge ⌄ (else the
 	/// repository's setting).
 	delete: Option<bool>,
+	/// The last rendered pull request tab, so switching tabs closes any hover
+	/// popover anchored inside the hidden tab.
+	tab:    Option<PullTab>,
 }
 
 /// Where the page keeps its drafts.
@@ -101,6 +104,10 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, target: &Target) {
 		_ => None,
 	};
 	let mine = info.is_some_and(|i| !i.viewer.is_empty() && i.viewer == author);
+	let review_threads = app
+		.github
+		.get::<Vec<crate::github::model::ReviewComment>>(&Query::ReviewComments(repo.clone(), number))
+		.map_or(0, |comments| super::current_thread_count(comments));
 	let tools = more::Tools {
 		repo: repo.clone(),
 		number,
@@ -136,6 +143,21 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, target: &Target) {
 							<span class="gh-pv-when" title={parts::date(pull.merged_at.as_deref().unwrap_or_default())}>{when.clone()}</span>
 						}
 					</span>
+					if review_threads > 0 {
+						<button class="btn sm quiet" type="button"
+							on:click={{
+								let repo = repo.clone();
+								move |doc: &mut Document, _: &mut UiEvent| {
+									let repo = repo.clone();
+									crate::view::defer(doc, move |app| {
+										super::send_threads_to_agent(app, id, &repo, number);
+									});
+								}
+							}}>
+							<i:sparkle/>
+							<span>{tr!("github.agent.send_threads", count = review_threads)}</span>
+						</button>
+					}
 				</div>
 				<nav class="gh-pv-tabs" role="tablist" aria-label={tr!("github_pull.tab.about")}>
 					for (t, icon, label, count) in &tabs, key = format!("{t:?}") {
@@ -158,7 +180,13 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, target: &Target) {
 					}
 				</nav>
 			</header>
-			<div ref={&mut scroll_el} class="gh-pv-scroll">
+			<div ref={&mut scroll_el} class="gh-pv-scroll"
+				on:scroll={|doc: &mut Document, ev: &mut UiEvent| {
+					let scroller = ev.current;
+					crate::view::defer_tracked(doc, move |app| {
+						crate::view::git::peek::close_if_detached_or_under(app, Some(scroller));
+					});
+				}}>
 				<div class="gh-pv-convo" class:gone={tab != PullTab::Conversation}>
 					<div class="gh-pv-main">
 						<div class="gh-pv-host" ref={&mut tl_host}/>
@@ -252,18 +280,25 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, target: &Target) {
 			}
 		},
 	}
+	let tab_changed = app
+		.stage
+		.registered_mut::<GitHubView>(id)
+		.is_some_and(|v| v.pull.tab.replace(tab) != Some(tab));
+	crate::view::git::peek::close_if_detached_or_under(app, tab_changed.then_some(host));
 }
 
 /// One row of the merge box: a tone glyph, a title and a dim detail.
 struct Fact {
 	/// The glyph and its tone class.
-	glyph:  (Icon, &'static str),
+	glyph:          (Icon, &'static str),
 	/// What it says.
-	title:  Cow<'static, str>,
+	title:          Cow<'static, str>,
 	/// More of it.
-	detail: String,
+	detail:         String,
 	/// Where it leads (the Checks tab).
-	href:   Option<String>,
+	href:           Option<String>,
+	/// Failing checks on this row, when an agent ask action is offered.
+	failing_checks: u32,
 }
 
 /// The merge methods `info` allows, in GitHub's order of preference.
@@ -325,6 +360,7 @@ fn checks_fact(tally: Tally, href: String) -> Option<Fact> {
 		title,
 		detail: detail.join(", "),
 		href: Some(href),
+		failing_checks: tally.failure,
 	})
 }
 
@@ -353,29 +389,33 @@ fn review_fact(pull: &Pull) -> Fact {
 				.collect::<Vec<_>>()
 				.join(", ");
 			Fact {
-				glyph:  (Icon::Diff, "bad"),
-				title:  tr!("github_pull.merge.changes_requested"),
-				detail: with_waiting(tr!("github_pull.merge.requested_by", who = who)),
-				href:   None,
+				glyph:          (Icon::Diff, "bad"),
+				title:          tr!("github_pull.merge.changes_requested"),
+				detail:         with_waiting(tr!("github_pull.merge.requested_by", who = who)),
+				href:           None,
+				failing_checks: 0,
 			}
 		},
 		"REVIEW_REQUIRED" => Fact {
-			glyph:  (Icon::Eye, "ask"),
-			title:  tr!("github_pull.merge.review_required"),
-			detail: with_waiting(tr!("github_pull.merge.review_required_sub").into_owned()),
-			href:   None,
+			glyph:          (Icon::Eye, "ask"),
+			title:          tr!("github_pull.merge.review_required"),
+			detail:         with_waiting(tr!("github_pull.merge.review_required_sub").into_owned()),
+			href:           None,
+			failing_checks: 0,
 		},
 		_ if approvals > 0 => Fact {
-			glyph:  (Icon::Check, "ok"),
-			title:  tr!("github_pull.merge.approved"),
-			detail: with_waiting(tr!("github_pull.merge.n_approvals", count = approvals)),
-			href:   None,
+			glyph:          (Icon::Check, "ok"),
+			title:          tr!("github_pull.merge.approved"),
+			detail:         with_waiting(tr!("github_pull.merge.n_approvals", count = approvals)),
+			href:           None,
+			failing_checks: 0,
 		},
 		_ => Fact {
-			glyph:  (Icon::Eye, "off"),
-			title:  tr!("github_pull.merge.no_reviews"),
-			detail: with_waiting(String::new()),
-			href:   None,
+			glyph:          (Icon::Eye, "off"),
+			title:          tr!("github_pull.merge.no_reviews"),
+			detail:         with_waiting(String::new()),
+			href:           None,
+			failing_checks: 0,
 		},
 	}
 }
@@ -387,6 +427,7 @@ fn merge_fact(pull: &Pull) -> Fact {
 		title,
 		detail: detail.into_owned(),
 		href: None,
+		failing_checks: 0,
 	};
 	if pull.mergeable == "CONFLICTING" || pull.merge_state_status == "DIRTY" {
 		return fact(
@@ -509,6 +550,22 @@ fn merge_box(
 									<div class="gh-mb-d">{f.detail.clone()}</div>
 								}
 							</div>
+							if f.failing_checks > 0 {
+								<button class="btn sm quiet gh-mb-btn" type="button"
+									on:click={{
+										let repo = repo.clone();
+										move |doc: &mut Document, ev: &mut UiEvent| {
+											ev.stop();
+											let repo = repo.clone();
+											crate::view::defer(doc, move |app| {
+												super::ask_agent_about_failing_checks(app, id, &repo, number);
+											});
+										}
+									}}>
+									<i:sparkle/>
+									<span>{tr!("github.agent.ask_checks", count = f.failing_checks)}</span>
+								</button>
+							}
 							if f.href.is_some() {
 								<span class="gh-mb-go" aria-hidden="true"><i:chev-r/></span>
 							}

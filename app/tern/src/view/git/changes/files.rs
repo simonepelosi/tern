@@ -28,10 +28,12 @@ use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
 use stencil_diff::patch::Diffstat;
 use stencil_git::{
+	merge::ConflictSide,
 	model::{Change, DiffRequest, FileChange, Oid, Scope, WorkingFile},
 	ops::Op,
 	repo::{OpenMode, RepoSession},
 	repos::Place,
+	settings::FileListMode,
 };
 use stencil_hash::HashSet;
 use stencil_i18n::tr;
@@ -199,16 +201,21 @@ struct Kept {
 pub enum ListKind {
 	/// A commit's files.
 	Commit(Oid),
-	/// A range's combined files.
+	/// A contiguous range's combined files.
 	Range {
 		/// Oldest commit.
 		oldest: Oid,
 		/// Newest commit.
 		newest: Oid,
 	},
+	/// A non-contiguous batch of selected commits (newest first); each file
+	/// opens in the newest selected commit that modified it.
+	Batch(Vec<Oid>),
 	/// Unstaged working-tree changes.
 	Unstaged,
-	/// Staged changes.
+	/// Unmerged conflicted files (desktop conflict section).
+	Conflicted,
+	/// Staged changes (resolved files during a conflict).
 	Staged,
 	/// A branch's changes since its merge base (a review's,
 	/// [`Scope::Compare`]).
@@ -234,24 +241,36 @@ impl ListKind {
 		}
 	}
 
-	/// The diff scope a row opens.
-	pub(super) fn scope(&self) -> Scope {
-		match self {
+	/// The diff scope shared by every row in this list (`None` for a
+	/// non-contiguous batch, where each file opens in its own commit).
+	pub(super) fn scope(&self) -> Option<Scope> {
+		Some(match self {
 			Self::Commit(id) => Scope::Commit(id.clone()),
 			Self::Range { oldest, newest } => {
 				Scope::Range { oldest: oldest.clone(), newest: newest.clone() }
 			},
-			Self::Unstaged => Scope::Unstaged,
+			Self::Batch(_) => return None,
+			Self::Unstaged | Self::Conflicted => Scope::Unstaged,
 			Self::Staged => Scope::Staged,
 			Self::Compare { base, tip } => Scope::Compare { base: base.clone(), tip: tip.clone() },
+		})
+	}
+
+	/// The diff scope a specific file entry opens in.
+	fn entry_scope(&self, entry: &Entry) -> Option<Scope> {
+		match self {
+			Self::Batch(_) => entry.commit.clone().map(Scope::Commit),
+			_ => self.scope(),
 		}
 	}
 
 	/// The context menu's scope.
 	const fn menu(&self) -> FileScope {
 		match self {
-			Self::Commit(_) | Self::Range { .. } | Self::Compare { .. } => FileScope::Committed,
-			Self::Unstaged => FileScope::Unstaged,
+			Self::Commit(_) | Self::Range { .. } | Self::Batch(_) | Self::Compare { .. } => {
+				FileScope::Committed
+			},
+			Self::Unstaged | Self::Conflicted => FileScope::Unstaged,
 			Self::Staged => FileScope::Staged,
 		}
 	}
@@ -259,15 +278,16 @@ impl ListKind {
 	/// Folder-key prefix (collapsed folders are remembered per list kind).
 	const fn prefix(&self) -> &'static str {
 		match self {
-			Self::Commit(_) | Self::Range { .. } | Self::Compare { .. } => "c:",
+			Self::Commit(_) | Self::Range { .. } | Self::Batch(_) | Self::Compare { .. } => "c:",
 			Self::Unstaged => "u:",
+			Self::Conflicted => "x:",
 			Self::Staged => "s:",
 		}
 	}
 
 	/// Working-tree list.
 	const fn wip(&self) -> bool {
-		matches!(self, Self::Unstaged | Self::Staged)
+		matches!(self, Self::Unstaged | Self::Conflicted | Self::Staged)
 	}
 }
 
@@ -288,6 +308,8 @@ pub struct Entry {
 	pub binary:   bool,
 	/// Line stats are known (commits and ranges).
 	pub stats:    bool,
+	/// Specific commit to diff this file in (used by [`ListKind::Batch`]).
+	pub commit:   Option<Oid>,
 }
 
 impl Entry {
@@ -301,6 +323,7 @@ impl Entry {
 			dels:     f.dels,
 			binary:   f.binary,
 			stats:    true,
+			commit:   None,
 		}
 	}
 
@@ -314,6 +337,7 @@ impl Entry {
 			dels:     0,
 			binary:   false,
 			stats:    false,
+			commit:   None,
 		}
 	}
 
@@ -331,6 +355,7 @@ impl Entry {
 			dels:     stat.map_or_default(|(_, d)| d),
 			binary:   false,
 			stats:    stat.is_some(),
+			commit:   None,
 		}
 	}
 }
@@ -405,11 +430,51 @@ pub fn flatten(
 	closed: &Keys,
 	filter: &str,
 ) -> Vec<Item> {
+	let mode = if tree {
+		FileListMode::Tree
+	} else {
+		FileListMode::Path
+	};
+	flatten_with(entries, mode, false, prefix, closed, filter)
+}
+
+/// Allocation-free case-insensitive comparison for sorting file basenames.
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+	if a.is_ascii() && b.is_ascii() {
+		return a
+			.as_bytes()
+			.iter()
+			.map(u8::to_ascii_lowercase)
+			.cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase));
+	}
+	a.chars()
+		.flat_map(char::to_lowercase)
+		.cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Like [`flatten`], supporting [`FileListMode`] (`Path` / `FullPath` / `Tree`)
+/// and optional `sort_by_name` ordering (by file basename, then full path).
+pub fn flatten_with(
+	entries: &[Entry],
+	mode: FileListMode,
+	sort_by_name: bool,
+	prefix: &str,
+	closed: &Keys,
+	filter: &str,
+) -> Vec<Item> {
 	let filter = filter.trim().to_lowercase();
 	let shows = |e: &Entry| filter.is_empty() || e.path.to_lowercase().contains(&filter);
-	if !tree {
+	if mode != FileListMode::Tree {
 		let mut order: Vec<usize> = (0..entries.len()).filter(|&i| shows(&entries[i])).collect();
-		order.sort_by(|&a, &b| entries[a].path.cmp(&entries[b].path));
+		if sort_by_name {
+			order.sort_by(|&a, &b| {
+				let na = fmt::split_path(&entries[a].path).1;
+				let nb = fmt::split_path(&entries[b].path).1;
+				cmp_ignore_case(na, nb).then_with(|| entries[a].path.cmp(&entries[b].path))
+			});
+		} else {
+			order.sort_by(|&a, &b| entries[a].path.cmp(&entries[b].path));
+		}
 		return order
 			.into_iter()
 			.map(|entry| Item::File { entry, depth: 0 })
@@ -432,6 +497,29 @@ pub fn flatten(
 	let mut out = Vec::with_capacity(entries.len());
 	emit(&root, "", 0, prefix, &mut closed.probe(), &mut out);
 	out
+}
+
+/// Counts `(matched, total)` files in `entries` against `filter`.
+#[must_use]
+pub fn filter_count(entries: &[Entry], filter: &str) -> (usize, usize) {
+	let q = filter.trim().to_lowercase();
+	if q.is_empty() {
+		return (entries.len(), entries.len());
+	}
+	let matched = entries
+		.iter()
+		.filter(|e| e.path.to_lowercase().contains(&q))
+		.count();
+	(matched, entries.len())
+}
+
+/// Returns the currently multi-picked file paths for `kind` in `sheet` (empty
+/// when fewer than 2 rows are picked).
+pub(super) fn picked_paths(app: &Tern, sheet: Sheet, kind: &ListKind) -> Vec<String> {
+	sheet
+		.lists(app)
+		.and_then(|l| l.of(kind))
+		.map_or_default(List::picked_paths)
 }
 
 /// Appends `dir`'s rows (see [`flatten`]); `path` is its folder path with
@@ -611,6 +699,7 @@ struct SlotData {
 	annotations:  Option<Annotations>,
 	badge_source: Option<Rc<Source>>,
 	tree:         bool,
+	full_path:    bool,
 	phone:        bool,
 	review_id:    Option<u64>,
 }
@@ -659,22 +748,31 @@ fn review_id(app: &Tern, sheet: Sheet) -> Option<u64> {
 /// `entries` and registers it with `sheet` (rows mount as the engine settles
 /// its window).
 pub fn mount(app: &mut Tern, sheet: Sheet, host: NodeId, kind: ListKind, entries: Vec<Entry>) {
-	let tree = app.session.settings.git.path_tree;
+	let mode = app.session.settings.git.file_list_mode();
+	let tree = mode == FileListMode::Tree;
+	let full_path = mode == FileListMode::FullPath;
+	let sort_by_name = app.session.settings.git.file_sort_by_name;
 	let stride = stride(app);
 	let phone = crate::view::phone::on(app);
 	let rev = review_id(app, sheet);
 	let annotations = annotations(app, sheet);
 	let badge_source = annotations.as_ref().and_then(|_| {
-		badge_source(app, sheet, &kind.scope()).map(|source| Rc::new(source.map(str::to_owned)))
+		let scope = kind.scope()?;
+		badge_source(app, sheet, &scope).map(|source| Rc::new(source.map(str::to_owned)))
 	});
 	let Some(lists) = sheet.lists(app) else {
 		return;
 	};
-	let items = flatten(&entries, tree, kind.prefix(), &lists.closed, &lists.filter);
+	let items =
+		flatten_with(&entries, mode, sort_by_name, kind.prefix(), &lists.closed, &lists.filter);
 	let label = match kind {
 		ListKind::Unstaged => tr!("git.changes_files.unstaged_files"),
+		ListKind::Conflicted => tr!("git.merge.conflicted_files"),
 		ListKind::Staged => tr!("git.changes_files.staged_files"),
-		ListKind::Commit(_) | ListKind::Range { .. } | ListKind::Compare { .. } => {
+		ListKind::Commit(_)
+		| ListKind::Range { .. }
+		| ListKind::Batch(_)
+		| ListKind::Compare { .. } => {
 			tr!("git.changes_files.changed_files")
 		},
 	};
@@ -747,6 +845,7 @@ pub fn mount(app: &mut Tern, sheet: Sheet, host: NodeId, kind: ListKind, entries
 			annotations,
 			badge_source,
 			tree,
+			full_path,
 			phone,
 			review_id: rev,
 		});
@@ -784,9 +883,10 @@ fn list_focused(app: &mut Tern, sheet: Sheet, host: NodeId) {
 	if list.cursor.is_some() || list.items.is_empty() {
 		return;
 	}
+	let phone = crate::view::phone::on(app);
 	let at = sheet
 		.repo(app)
-		.and_then(|repo| active(repo, &list.kind))
+		.and_then(|repo| active(repo, &list.kind, phone))
 		.and_then(|path| {
 			list.items.iter().position(
 				|item| matches!(item, Item::File { entry, .. } if list.entries[*entry].path == path),
@@ -808,12 +908,16 @@ fn open_item(app: &mut Tern, sheet: Sheet, i: usize, at: usize) {
 	else {
 		return;
 	};
-	let request = DiffRequest {
-		path:       e.path,
-		old_path:   e.old_path,
-		scope:      kind.scope(),
-		whitespace: Default::default(),
+	let phone = crate::view::phone::on(app);
+	if !phone && (kind == ListKind::Conflicted || e.change == Some(Change::Conflicted)) {
+		open_conflict(app, sheet, e.path);
+		return;
+	}
+	let Some(scope) = kind.entry_scope(&e) else {
+		return;
 	};
+	let request =
+		DiffRequest { path: e.path, old_path: e.old_path, scope, whitespace: Default::default() };
 	let mode = if e.change.is_none() {
 		OpenMode::File
 	} else {
@@ -853,7 +957,8 @@ fn click_mode(ev: &Event) -> Option<SelectMode> {
 /// anchor. While no row anchors the picks, ⇧ and ⌘ start them from the
 /// open file's row, else the cursor's. The cursor moves there.
 fn pick(app: &mut Tern, sheet: Sheet, kind: &ListKind, at: usize, mode: SelectMode) {
-	let active = sheet.repo(app).and_then(|repo| active(repo, kind));
+	let phone = crate::view::phone::on(app);
+	let active = sheet.repo(app).and_then(|repo| active(repo, kind, phone));
 	let Some(list) = sheet.lists_mut(app).and_then(|l| l.of_mut(kind)) else {
 		return;
 	};
@@ -877,8 +982,12 @@ fn pick(app: &mut Tern, sheet: Sheet, kind: &ListKind, at: usize, mode: SelectMo
 	list.cursor = Some(at);
 	list.repick();
 	let host = list.host;
+	let staged = *kind == ListKind::Staged;
 	pin_cursor(&mut app.ui, host, Some(at));
 	refill(app, sheet);
+	if staged {
+		app.render();
+	}
 }
 
 /// ⌘A: picks every row of list `i`.
@@ -886,10 +995,14 @@ fn pick_all(app: &mut Tern, sheet: Sheet, i: usize) {
 	let Some(list) = sheet.lists_mut(app).and_then(|l| l.all.get_mut(i)) else {
 		return;
 	};
+	let staged = list.kind == ListKind::Staged;
 	let order = list.keys();
 	list.picked.select_all(&order);
 	list.repick();
 	refill(app, sheet);
+	if staged {
+		app.render();
+	}
 }
 
 /// The files an action on row `at` of `sheet`'s `kind` list acts on: every
@@ -1019,7 +1132,9 @@ fn on_list_key(doc: &mut Document, ev: &mut Event) {
 		(Some(Key::Escape), _) if picking => true,
 		(Some(Key::Enter | Key::Space), Item::Folder { .. } | Item::File { .. }) => true,
 		(Some(Key::Char('v')), Item::File { .. }) if review => true,
-		(Some(Key::Char('s')), _) if kind == ListKind::Unstaged => true,
+		(Some(Key::Char('s')), _) if matches!(kind, ListKind::Unstaged | ListKind::Conflicted) => {
+			true
+		},
 		(Some(Key::Char('u')), _) if kind == ListKind::Staged => true,
 		(Some(Key::Delete | Key::Backspace), _) if kind == ListKind::Unstaged => true,
 		_ => false,
@@ -1157,6 +1272,9 @@ fn list_key(
 			list.repick();
 		}
 		refill(app, sheet);
+		if kind == ListKind::Staged && (extend || picking) {
+			app.render();
+		}
 		// A diff glimpsed from the Changes tab follows its cursor (not while
 		// ⇧ picks a range).
 		let glimpsing = !extend
@@ -1179,6 +1297,9 @@ fn list_key(
 					list.repick();
 				}
 				refill(app, sheet);
+				if kind == ListKind::Staged {
+					app.render();
+				}
 			},
 			(Some(Key::Enter), Item::Folder { key, .. })
 			| (Some(Key::Space), Item::Folder { key, .. }) => toggle_folder(app, sheet, key),
@@ -1191,7 +1312,7 @@ fn list_key(
 				let paths = paths(app);
 				git::review::toggle_read(app, id, &paths);
 			},
-			(Some(Key::Char('s')), _) if kind == ListKind::Unstaged => {
+			(Some(Key::Char('s')), _) if matches!(kind, ListKind::Unstaged | ListKind::Conflicted) => {
 				let paths = paths(app);
 				if let Some(origin) = sheet.origin(app) {
 					git::run(app, &origin, Op::Stage(paths));
@@ -1219,7 +1340,9 @@ fn list_key(
 /// Re-computes every list's rows in `sheet` (a folder opened or closed,
 /// the filter changed).
 pub(super) fn relayout(app: &mut Tern, sheet: Sheet) {
-	let tree = app.session.settings.git.path_tree;
+	let mode = app.session.settings.git.file_list_mode();
+	let tree = mode == FileListMode::Tree;
+	let sort_by_name = app.session.settings.git.file_sort_by_name;
 	let stride = stride(app);
 	let Tern { ui, stage, git, .. } = app;
 	let lists = match sheet {
@@ -1233,7 +1356,8 @@ pub(super) fn relayout(app: &mut Tern, sheet: Sheet) {
 	};
 	let (closed, filter) = (&lists.closed, &lists.filter);
 	for list in &mut lists.all {
-		let items = flatten(&list.entries, tree, list.kind.prefix(), closed, filter);
+		let items =
+			flatten_with(&list.entries, mode, sort_by_name, list.kind.prefix(), closed, filter);
 		ui.set_uniform_items(list.host, stencil_ui::ItemSelection::Widget, items.len(), stride);
 		ui.toggle_class(list.host, "tree", tree);
 		if list.cursor.is_some_and(|at| at >= items.len()) {
@@ -1256,21 +1380,66 @@ fn toggle_folder(app: &mut Tern, sheet: Sheet, key: &str) {
 	relayout(app, sheet);
 }
 
-/// Switches every list between paths and a tree, persisting the choice.
-pub fn set_tree(app: &mut Tern, tree: bool) {
-	if app.session.settings.git.path_tree == tree {
+/// The file currently focused in a git file list (Changes tab or commit
+/// inspector), if any.
+pub fn focused_file(app: &Tern) -> Option<DiffRequest> {
+	let focused = app.ui.focused()?;
+	let data = app.ui.state::<SlotData>(focused)?;
+	let at = data.marks.cursor?;
+	let Item::File { entry, .. } = data.items.get(at)? else {
+		return None;
+	};
+	let file = data.entries.get(*entry)?;
+	let scope = data.source.kind.entry_scope(file)?;
+	Some(DiffRequest {
+		path: file.path.clone(),
+		old_path: file.old_path.clone(),
+		scope,
+		whitespace: Default::default(),
+	})
+}
+
+/// Switches every list between Path / Full Path / Tree, persisting the choice.
+pub fn set_mode(app: &mut Tern, mode: FileListMode) {
+	if app.session.settings.git.file_list_mode() == mode {
 		return;
 	}
-	app.session.settings.git.path_tree = tree;
+	app.session.settings.git.set_file_list_mode(mode);
+	app.session.save_settings();
+	app.render();
+}
+
+/// Switches every list between paths and a tree, persisting the choice.
+pub fn set_tree(app: &mut Tern, tree: bool) {
+	set_mode(
+		app,
+		if tree {
+			FileListMode::Tree
+		} else {
+			FileListMode::Path
+		},
+	);
+}
+
+/// Toggles sorting flat file lists by file name (basename) vs full path.
+pub fn toggle_sort_by_name(app: &mut Tern) {
+	app.session.settings.git.file_sort_by_name = !app.session.settings.git.file_sort_by_name;
 	app.session.save_settings();
 	app.render();
 }
 
 /// The path of the file `repo` has open from its `kind` list, when one is.
-fn active(repo: &RepoSession, kind: &ListKind) -> Option<String> {
+fn active(repo: &RepoSession, kind: &ListKind, phone: bool) -> Option<String> {
+	if !phone
+		&& matches!(kind, ListKind::Conflicted | ListKind::Unstaged)
+		&& let Some(merge) = repo.merge.as_ref()
+	{
+		return Some(merge.path.clone());
+	}
 	let o = repo.open.as_ref()?;
 	let same = match (&o.request.scope, kind) {
 		(Scope::Commit(a), ListKind::Commit(b)) => a == b,
+		(Scope::Commit(a), ListKind::Batch(ids)) => ids.iter().any(|id| id == a),
 		(Scope::Range { oldest, newest }, ListKind::Range { oldest: o2, newest: n2 }) => {
 			oldest == o2 && newest == n2
 		},
@@ -1289,15 +1458,15 @@ fn marks(app: &Tern, sheet: Sheet, kind: &ListKind) -> Marks {
 	let Some(repo) = sheet.repo(app) else {
 		return Marks::default();
 	};
-	let active = active(repo, kind);
+	let active = active(repo, kind, crate::view::phone::on(app));
 	let checked = if *kind == ListKind::Unstaged {
 		repo.checked.iter().cloned().collect()
 	} else {
 		Vec::new()
 	};
-	let (read, notes) = match sheet {
-		Sheet::Block(id) if git::review::is(app, id) => {
-			(git::review::reviewed(app, id, &kind.scope()), git::review::comment_counts(app, id))
+	let (read, notes) = match (sheet, kind.scope()) {
+		(Sheet::Block(id), Some(scope)) if git::review::is(app, id) => {
+			(git::review::reviewed(app, id, &scope), git::review::comment_counts(app, id))
 		},
 		_ => (Vec::new(), Vec::new()),
 	};
@@ -1331,14 +1500,17 @@ pub fn refill(app: &mut Tern, sheet: Sheet) {
 		let Some(old) = app.ui.state::<SlotData>(host) else {
 			continue;
 		};
-		let tree = app.session.settings.git.path_tree;
-		let scope = annotations.as_ref().map(|_| kind.scope());
+		let mode = app.session.settings.git.file_list_mode();
+		let tree = mode == FileListMode::Tree;
+		let full_path = mode == FileListMode::FullPath;
+		let scope = annotations.as_ref().and_then(|_| kind.scope());
 		let source = scope
 			.as_ref()
 			.and_then(|scope| badge_source(app, sheet, scope));
 		let same_source = old.badge_source.as_deref().map(Source::borrowed) == source;
 		let badges_only = list.marks.as_deref() == Some(&marks)
 			&& old.tree == tree
+			&& old.full_path == full_path
 			&& old.phone == phone
 			&& old.review_id == rev;
 		let previous = if badges_only {
@@ -1371,6 +1543,7 @@ pub fn refill(app: &mut Tern, sheet: Sheet) {
 				source.map(|source| Rc::new(source.map(str::to_owned)))
 			},
 			tree,
+			full_path,
 			phone,
 			review_id: rev,
 		};
@@ -1495,6 +1668,8 @@ enum RowAction {
 	ToggleCheck,
 	Discard,
 	Stage,
+	TakeCurrent,
+	TakeIncoming,
 	PhoneStage,
 }
 
@@ -1556,9 +1731,10 @@ fn handle_row_action(
 				});
 			},
 			Item::File { entry, .. } => {
-				let path = list.entries[*entry].path.clone();
+				let file_entry = list.entries[*entry].clone();
+				let diff_scope = kind.entry_scope(&file_entry);
 				row_menu(app, sheet, &kind, at, x, y, |app, origin| {
-					menus::file(app, origin, &path, kind.menu(), x, y);
+					menus::file_in_scope(app, origin, &file_entry.path, kind.menu(), diff_scope, x, y);
 				});
 			},
 		},
@@ -1566,12 +1742,13 @@ fn handle_row_action(
 			let Item::File { entry, .. } = item else {
 				return;
 			};
-			let path = list.entries[*entry].path.clone();
+			let file_entry = list.entries[*entry].clone();
+			let diff_scope = kind.entry_scope(&file_entry);
 			touch::haptic(app, Haptic::Medium);
 			if kind.wip() {
-				super::sheets::file(app, sheet, &kind, &path);
+				super::sheets::file(app, sheet, &kind, &file_entry.path);
 			} else if let Some(origin) = sheet.origin(app) {
-				menus::file(app, &origin, &path, kind.menu(), x, y);
+				menus::file_in_scope(app, &origin, &file_entry.path, kind.menu(), diff_scope, x, y);
 			}
 		},
 		RowAction::Press => press_row(app, sheet, &kind, at),
@@ -1606,6 +1783,18 @@ fn handle_row_action(
 			}
 			if phone {
 				touch::haptic(app, Haptic::Light);
+			}
+			app.render();
+		},
+		RowAction::TakeCurrent | RowAction::TakeIncoming => {
+			let side = if matches!(action, RowAction::TakeCurrent) {
+				ConflictSide::Ours
+			} else {
+				ConflictSide::Theirs
+			};
+			let paths = targets(app, sheet, &kind, at, item.paths(&list.entries));
+			if let Some(origin) = sheet.origin(app) {
+				git::dialog::open(app, &origin, git::dialog::Form::TakeSide { paths, side });
 			}
 			app.render();
 		},
@@ -1741,8 +1930,12 @@ fn patch_row(doc: &mut Document, data: &SlotData, row: NodeId, at: usize) {
 						</span>
 					} else {
 						<span class="ki-path">
-							if !tree && !dir.is_empty() { <span class="ki-dir">{dir}</span> }
-							<span class="ki-name">{name}</span>
+							if !tree && data.full_path {
+								<span class="ki-name ki-fullpath">{e.path.as_str()}</span>
+							} else {
+								if !tree && !dir.is_empty() { <span class="ki-dir">{dir}</span> }
+								<span class="ki-name">{name}</span>
+							}
 							if let Some(old_name) = old_name { <span class="ki-from">{old_name}</span> }
 						</span>
 						if notes > 0 {
@@ -1833,22 +2026,7 @@ fn open(app: &mut Tern, sheet: Sheet, request: DiffRequest, mode: OpenMode) {
 		return;
 	}
 	if !own {
-		if git::block_for(app, &root)
-			.or_else(|| glimpsed(app, &root))
-			.is_none()
-		{
-			// Presses on the sheet show another file in the glimpse.
-			let from = match sheet {
-				Sheet::Changes => Some(app.tree.root),
-				Sheet::Block(id) => app.stage.pane_root(id),
-			};
-			if let Some(from) = from {
-				crate::view::glimpse::set_invoker(app, from);
-			}
-			app.session
-				.new_git(root.clone(), crate::view::file::Where::Glimpse);
-		}
-		app.session.repos.with(&root, |repo, _| repo.select_wip());
+		show_elsewhere(app, sheet, &root);
 	}
 	// The file already open in this block: a second click closes it, back
 	// to the commit list (a review keeps its diff).
@@ -1860,8 +2038,22 @@ fn open(app: &mut Tern, sheet: Sheet, request: DiffRequest, mode: OpenMode) {
 			.get(&root)
 			.and_then(|r| r.open.as_ref())
 			.is_some_and(|o| o.request.path == request.path && o.request.scope == request.scope);
+	let Some(origin) = sheet.origin(app) else {
+		return;
+	};
 	if shown {
+		if git::dialog::guard_unsaved(app, &origin, git::dialog::AfterUnsaved::CloseFile) {
+			app.render();
+			return;
+		}
 		app.session.repos.with(&root, |repo, _| repo.close_file());
+		app.render();
+		return;
+	}
+	if git::dialog::guard_unsaved(app, &origin, git::dialog::AfterUnsaved::OpenFile {
+		request: request.clone(),
+		mode,
+	}) {
 		app.render();
 		return;
 	}
@@ -1874,6 +2066,70 @@ fn open(app: &mut Tern, sheet: Sheet, request: DiffRequest, mode: OpenMode) {
 	{
 		git::diff::focus(app, id);
 	}
+	app.render();
+}
+
+/// Has a git block show the working tree of `root`, which `sheet` lists
+/// without a block of its own on it: the tab's, else a new one glimpsed over
+/// the tab.
+fn show_elsewhere(app: &mut Tern, sheet: Sheet, root: &Place) {
+	if git::block_for(app, root)
+		.or_else(|| glimpsed(app, root))
+		.is_none()
+	{
+		// Presses on the sheet show another file in the glimpse.
+		let from = match sheet {
+			Sheet::Changes => Some(app.tree.root),
+			Sheet::Block(id) => app.stage.pane_root(id),
+		};
+		if let Some(from) = from {
+			crate::view::glimpse::set_invoker(app, from);
+		}
+		app.session
+			.new_git(root.clone(), crate::view::file::Where::Glimpse);
+	}
+	app.session.repos.with(root, |repo, _| repo.select_wip());
+}
+
+/// Opens conflicted `path` in the desktop 3-pane merge conflict resolver.
+fn open_conflict(app: &mut Tern, sheet: Sheet, path: String) {
+	let Some(root) = sheet.root(app) else {
+		return;
+	};
+	let own = matches!(sheet, Sheet::Block(id) if git::root(app, id).as_ref() == Some(&root));
+	if !own {
+		show_elsewhere(app, sheet, &root);
+	}
+	let shown = own
+		&& app
+			.session
+			.repos
+			.get(&root)
+			.and_then(|r| r.merge.as_ref())
+			.is_some_and(|m| m.path == path);
+	if shown {
+		if let Sheet::Block(id) = sheet {
+			git::merge::request_close(app, id);
+		} else {
+			app.session
+				.repos
+				.with(&root, |repo, _| repo.close_conflict());
+		}
+		app.render();
+		return;
+	}
+	let Some(origin) = sheet.origin(app) else {
+		return;
+	};
+	if git::dialog::guard_unsaved(app, &origin, git::dialog::AfterUnsaved::OpenConflict {
+		path: path.clone(),
+	}) {
+		app.render();
+		return;
+	}
+	app.session
+		.repos
+		.with(&root, |repo, _| repo.open_conflict(&path));
 	app.render();
 }
 
@@ -1967,6 +2223,25 @@ fn row_actions(
 					on:click={|doc, ev| row_button(doc, ev, RowAction::Stage)}>
 					<i:minus/>{tr!("git.changes_files.unstage")}
 				</button>
+			} else if conflict {
+				<button class="ki-act icon" tabindex="-1"
+					title={tr!("git.merge.take_current")}
+					aria-label={tr!("git.merge.take_current")}
+					on:click={|doc, ev| row_button(doc, ev, RowAction::TakeCurrent)}>
+					<i:arrow-left/>
+				</button>
+				<button class="ki-act icon" tabindex="-1"
+					title={tr!("git.merge.take_incoming")}
+					aria-label={tr!("git.merge.take_incoming")}
+					on:click={|doc, ev| row_button(doc, ev, RowAction::TakeIncoming)}>
+					<i:arrow-right/>
+				</button>
+				<button class="ki-act icon" tabindex="-1"
+					title={tr!("git.merge.mark_resolved")}
+					aria-label={tr!("git.merge.mark_resolved")}
+					on:click={|doc, ev| row_button(doc, ev, RowAction::Stage)}>
+					<i:check/>
+				</button>
 			} else {
 				<button class="ki-act icon" tabindex="-1"
 					title={tr!(
@@ -1976,45 +2251,173 @@ fn row_actions(
 					aria-label={tr!("git.changes_files.discard_changes_2")}
 					on:click={|doc, ev| row_button(doc, ev, RowAction::Discard)}><i:revert/></button>
 				<button class="ki-act" tabindex="-1"
-					title={if conflict { tr!("git.changes_files.mark_resolved_stage_s") } else { tr!("git.changes_files.stage_s") }}
+					title={tr!("git.changes_files.stage_s")}
 					on:click={|doc, ev| row_button(doc, ev, RowAction::Stage)}>
-					<i:plus/>{if conflict { tr!("git.changes_files.resolve") } else { tr!("git.changes_files.stage") }}
+					<i:plus/>{tr!("git.changes_files.stage")}
 				</button>
 			}
 		</span>
 	);
 }
 
-/// The Path / Tree segmented toggle (`compact`: icons only), mounted or
-/// patched directly inside dedicated slot `parent`.
+/// Mounts or patches the Path / Full Path / Tree layout toggle inside `parent`.
+///
+/// On desktop, includes a Sort by Name toggle button (`compact`: icons only).
+/// On phone, keeps the 2-way Path / Tree segmented control without the desktop
+/// sort button so `.kp-tools` stays compact.
 pub fn mount_mode(app: &mut Tern, parent: NodeId, compact: bool) {
-	let tree = app.session.settings.git.path_tree;
+	let mode = app.session.settings.git.file_list_mode();
+	if crate::view::phone::on(app) {
+		let tree = mode == FileListMode::Tree;
+		let props = Segmented::default()
+			.icon_option("path", Icon::List, tr!("git.changes_files.paths"))
+			.icon_option("tree", Icon::Tree, tr!("git.changes_files.folder_tree"))
+			.value(if tree { "tree" } else { "path" });
+		let seg = ui!(retain &mut app.ui, parent =>
+			<Segmented props={props} class="ki-seg" class:compact={compact}
+				aria-label={tr!("git.changes_files.file_list_layout")}
+				on:action={|doc, _, act| {
+					let SegmentedAction::Select(value) = act;
+					let tree = value == "tree";
+					crate::view::defer(doc, move |app| set_tree(app, tree));
+					true
+				}}/>
+		);
+		if !compact {
+			let doc = &mut app.ui;
+			let &[_, path, tree] = doc.children(seg) else {
+				return;
+			};
+			if doc.children(path).len() == 1 {
+				doc.append_text(path, &tr!("git.changes_files.path"));
+			}
+			if doc.children(tree).len() == 1 {
+				doc.append_text(tree, &tr!("git.changes_files.tree"));
+			}
+		}
+		return;
+	}
+	let sort_by_name = app.session.settings.git.file_sort_by_name;
+	let value = match mode {
+		FileListMode::Path => "path",
+		FileListMode::FullPath => "full",
+		FileListMode::Tree => "tree",
+	};
 	let props = Segmented::default()
 		.icon_option("path", Icon::List, tr!("git.changes_files.paths"))
+		.icon_option("full", Icon::AlignLeft, tr!("git.changes_files.full_paths"))
 		.icon_option("tree", Icon::Tree, tr!("git.changes_files.folder_tree"))
-		.value(if tree { "tree" } else { "path" });
-	let seg = ui!(retain &mut app.ui, parent =>
-		<Segmented props={props} class="ki-seg" class:compact={compact}
-			aria-label={tr!("git.changes_files.file_list_layout")}
-			on:action={|doc, _, act| {
-				let SegmentedAction::Select(value) = act;
-				let tree = value == "tree";
-				crate::view::defer(doc, move |app| set_tree(app, tree));
-				true
-			}}/>
+		.value(value);
+	let mut seg = NodeId::default();
+	ui!(retain &mut app.ui, parent =>
+		<div class="ki-mode-bar">
+			<Segmented ref={&mut seg} props={props} class="ki-seg" class:compact={compact}
+				aria-label={tr!("git.changes_files.file_list_layout")}
+				on:action={|doc, _, act| {
+					let SegmentedAction::Select(value) = act;
+					let mode = match value.as_str() {
+						"full" => FileListMode::FullPath,
+						"tree" => FileListMode::Tree,
+						_ => FileListMode::Path,
+					};
+					crate::view::defer(doc, move |app| set_mode(app, mode));
+					true
+				}}/>
+			if mode != FileListMode::Tree {
+				<button class="icon-btn ki-sort" class:on={sort_by_name}
+					aria-pressed={if sort_by_name { "true" } else { "false" }}
+					aria-label={tr!("git.changes_files.sort_by_name")}
+					title={tr!("git.changes_files.sort_by_name")}
+					on:click={|doc: &mut Document, _| {
+						crate::view::defer(doc, toggle_sort_by_name);
+					}}>
+					<i:list-ordered/>
+				</button>
+			}
+		</div>
 	);
 	if !compact {
 		let doc = &mut app.ui;
-		let &[_, path, tree] = doc.children(seg) else {
+		let &[_, path, full, tree] = doc.children(seg) else {
 			return;
 		};
 		if doc.children(path).len() == 1 {
 			doc.append_text(path, &tr!("git.changes_files.path"));
 		}
+		if doc.children(full).len() == 1 {
+			doc.append_text(full, &tr!("git.changes_files.full_path"));
+		}
 		if doc.children(tree).len() == 1 {
 			doc.append_text(tree, &tr!("git.changes_files.tree"));
 		}
 	}
+}
+
+/// Mounts the desktop inline `Filter files` input with live match count into
+/// `slot` for `sheet`.
+///
+/// Typing updates `lists.filter`, relayouts every list in `sheet`, and updates
+/// the counter without disturbing input focus.
+pub fn mount_filter(app: &mut Tern, sheet: Sheet, slot: NodeId, matched: usize, total: usize) {
+	let query = sheet.lists(app).map_or_default(|l| l.filter.clone());
+	let filtering = !query.trim().is_empty();
+	let count_text = if filtering {
+		format!("{matched}/{total}")
+	} else {
+		String::new()
+	};
+	let mut input = NodeId::default();
+	ui!(patch &mut app.ui, slot =>
+		<div class="ki-filter">
+			<i:funnel class="ki-filter-ic"/>
+			<input ref={&mut input} class="ki-filter-in"
+				type="text"
+				placeholder={tr!("git.changes_files.filter_files")}
+				aria-label={tr!("git.changes_files.filter_files")}
+				autocomplete="off"
+				spellcheck="false"
+				on:input={move |doc: &mut Document, ev: &mut Event| {
+					let value = doc.input_value(ev.current).to_owned();
+					crate::view::defer(doc, move |app| set_filter(app, sheet, value));
+				}}
+				on:keydown={move |doc: &mut Document, ev: &mut Event| {
+					if ev.key == Some(Key::Escape) && !doc.input_value(ev.current).is_empty() {
+						ev.prevent();
+						ev.stop();
+						doc.set_input_value(ev.current, "");
+						crate::view::defer(doc, move |app| set_filter(app, sheet, String::new()));
+					}
+				}}/>
+			if filtering {
+				<span class="ki-filter-cnt">{count_text}</span>
+				<button class="icon-btn ki-filter-x"
+					aria-label={tr!("git.changes_files.clear_filter")}
+					title={tr!("git.changes_files.clear_filter")}
+					on:click={move |doc: &mut Document, _| {
+						crate::view::defer(doc, move |app| set_filter(app, sheet, String::new()));
+					}}><i:x/></button>
+			}
+		</div>
+	);
+	if app.ui.contains(input)
+		&& app.ui.focused() != Some(input)
+		&& app.ui.input_value(input) != query
+	{
+		app.ui.set_input_value(input, &query);
+	}
+}
+
+/// Updates `sheet`'s file filter, relayouts all its lists, and refreshes the
+/// match counter badge in place.
+fn set_filter(app: &mut Tern, sheet: Sheet, query: String) {
+	if let Some(lists) = sheet.lists_mut(app) {
+		if lists.filter == query {
+			return;
+		}
+		lists.filter = query;
+	}
+	relayout(app, sheet);
+	app.render();
 }
 
 /// A working-tree list whose counts each show their kind of change alone
@@ -2182,6 +2585,7 @@ mod tests {
 			annotations:  Some(annotations),
 			badge_source: None,
 			tree:         false,
+			full_path:    false,
 			phone:        false,
 			review_id:    None,
 		};
@@ -2320,5 +2724,24 @@ mod tests {
 			(Change::Added, 1),
 			(Change::Deleted, 1)
 		]);
+	}
+
+	#[test]
+	fn sort_by_name_orders_by_basename_and_filter_count_tracks_matches() {
+		let entries =
+			vec![entry("z/alpha.rs"), entry("a/zeta.rs"), entry("m/Beta.rs"), entry("b/alpha.rs")];
+		let by_name =
+			flatten_with(&entries, FileListMode::FullPath, true, "u:", &Keys::default(), "");
+		let paths: Vec<&str> = by_name
+			.iter()
+			.map(|item| match item {
+				Item::File { entry, depth: 0 } => entries[*entry].path.as_str(),
+				_ => panic!("full path mode is flat"),
+			})
+			.collect();
+		assert_eq!(paths, ["b/alpha.rs", "z/alpha.rs", "m/Beta.rs", "a/zeta.rs"]);
+		assert_eq!(filter_count(&entries, ""), (4, 4));
+		assert_eq!(filter_count(&entries, "ALPHA"), (2, 4));
+		assert_eq!(filter_count(&entries, "missing"), (0, 4));
 	}
 }

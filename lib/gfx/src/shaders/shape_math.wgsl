@@ -19,7 +19,23 @@ fn shape_unit(v: vec2f) -> vec2f {
 // axes positive): xy is the outward normal in that quadrant, z the
 // gradient-normalized implicit distance (exact for circles).
 fn superellipse_corner(d: vec2f, r: vec2f, e: f32) -> vec3f {
-	let u = d / r;
+	// Circular and elliptical corners need no transcendental powers.
+	if e <= 2.0 {
+		if abs(r.x - r.y) < 1e-3 {
+			let len = length(d);
+			let n = select(vec2f(0.70710678), d / len, len > 1e-6);
+			return vec3f(n, len - r.x);
+		}
+		let inv_r = vec2f(1.0) / r;
+		let u = d * inv_r;
+		let norm = length(u);
+		let u_hat = select(vec2f(0.70710678), u / norm, norm > 1e-6);
+		let grad = u_hat * inv_r;
+		let slope = max(length(grad), 1e-6);
+		return vec3f(grad / slope, (norm - 1.0) / slope);
+	}
+	let inv_r = vec2f(1.0) / r;
+	let u = d * inv_r;
 	// Scaling by the larger axis first keeps the powers bounded even well
 	// outside the shape and makes that axis's term one, so only the minor
 	// axis needs a power: norm = largest * (1 + ratio^e)^(1/e).
@@ -31,7 +47,7 @@ fn superellipse_corner(d: vec2f, r: vec2f, e: f32) -> vec3f {
 	let norm = largest * root;
 	// (u / norm)^(e - 1) = (u / largest)^(e - 1) * root / sum.
 	let lead = select(vec2f(minor, 1.0), vec2f(1.0, minor), u.x >= u.y);
-	let grad = lead * (root / sum) / r;
+	let grad = lead * (root / sum) * inv_r;
 	let slope = max(length(grad), 1e-6);
 	return vec3f(grad / slope, (norm - 1.0) / slope);
 }
@@ -91,9 +107,10 @@ fn shape_rrect_sample(p: vec2f, rect: vec4f, r0: vec4f, r1: vec4f, exponent: f32
 		return vec3f(side * corner.xy, corner.z);
 	}
 	let outside = max(edge, vec2f(0.0));
-	let size = length(outside);
-	if size > 1e-6 {
-		return vec3f(side * outside / size, size);
+	let size2 = dot(outside, outside);
+	if size2 > 1e-12 {
+		let inv_size = inverseSqrt(size2);
+		return vec3f(side * outside * inv_size, size2 * inv_size);
 	}
 	if edge.x > edge.y {
 		return vec3f(side.x, 0.0, edge.x);

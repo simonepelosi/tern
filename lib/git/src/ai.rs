@@ -60,13 +60,28 @@ pub trait Gateway {
 	fn drain(&self) -> Vec<(u64, Result<Value, String>)>;
 }
 
-/// How to ask: the model and the deadline of one request.
+/// Optional custom system prompt templates for each AI task (empty: built-in).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AiPrompts {
+	/// Custom prompt for commit message generation ([`AiTask::Compose`],
+	/// [`AiTask::Recompose`]).
+	pub commit:  String,
+	/// Custom prompt for commit explanations ([`AiTask::Explain`]).
+	pub explain: String,
+	/// Custom prompt for stash messages ([`AiTask::StashMessage`]).
+	pub stash:   String,
+}
+
+/// How to ask: the model, optional custom prompt templates and the deadline of
+/// one request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ai {
 	/// omp `--model` selector: a model (`sonnet`,
 	/// `anthropic/claude-sonnet-4-6`), a role (`@smol`) or a
 	/// comma-separated list whose first available entry wins.
 	pub model:   String,
+	/// Custom prompt templates (empty fields use the built-in prompts).
+	pub prompts: AiPrompts,
 	/// Deadline of one request.
 	pub timeout: Duration,
 }
@@ -80,7 +95,14 @@ impl Ai {
 		} else {
 			model
 		};
-		Self { model: model.to_owned(), timeout: TIMEOUT }
+		Self { model: model.to_owned(), prompts: AiPrompts::default(), timeout: TIMEOUT }
+	}
+
+	/// Attaches custom prompt templates to this request configuration.
+	#[must_use]
+	pub fn with_prompts(mut self, prompts: AiPrompts) -> Self {
+		self.prompts = prompts;
+		self
 	}
 
 	/// The chat completion body of one system + user prompt.
@@ -95,10 +117,10 @@ impl Ai {
 		})
 	}
 
-	/// The chat completion body asking for `task` ([`prompt`]).
+	/// The chat completion body asking for `task` ([`prompt_with`]).
 	pub fn request(&self, task: &AiTask) -> Value {
-		let (system, user) = prompt(task);
-		self.chat(system, &user)
+		let (system, user) = prompt_with(task, &self.prompts);
+		self.chat(&system, &user)
 	}
 
 	/// Posts chat completion `body` to `gateway` under `ticket`.
@@ -139,6 +161,36 @@ pub fn content(answer: Result<Value, String>) -> Result<String, String> {
 		.ok_or_else(|| AiError::NoContent.to_string())
 }
 
+/// One conflict hunk sent to the AI conflict resolver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiConflictHunk {
+	/// Zero-based conflict index within the file.
+	pub index:          usize,
+	/// Common ancestor (base) lines.
+	pub ancestor:       String,
+	/// Current / `HEAD` / Side A lines.
+	pub head:           String,
+	/// Incoming / `MERGE_HEAD` / Side B lines.
+	pub incoming:       String,
+	/// Preceding common lines for context.
+	pub context_before: String,
+	/// Following common lines for context.
+	pub context_after:  String,
+}
+
+/// One resolved conflict hunk returned by the AI conflict resolver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiConflictResolution {
+	/// Zero-based conflict index within the file.
+	pub conflict_index: usize,
+	/// Resolved lines (joined with `\n`).
+	pub resolved_code:  String,
+	/// Confidence percentage (`0..=100`).
+	pub confidence:     u8,
+	/// Concise explanation of how this conflict was resolved.
+	pub explanation:    String,
+}
+
 /// What to ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AiTask {
@@ -167,6 +219,22 @@ pub enum AiTask {
 		/// The staged unified patch.
 		patch: String,
 	},
+	/// Resolve 3-way merge conflict hunks for a file.
+	ResolveConflict {
+		/// Repository-relative file path.
+		path:        String,
+		/// Label for side A (current / HEAD).
+		left_label:  String,
+		/// Label for side B (incoming).
+		right_label: String,
+		/// Conflict hunks with surrounding context.
+		hunks:       Vec<AiConflictHunk>,
+	},
+	/// Write a concise one-line stash message for working-tree changes.
+	StashMessage {
+		/// The working-tree unified patch.
+		patch: String,
+	},
 }
 
 /// A successful answer.
@@ -181,6 +249,8 @@ pub enum AiReply {
 		/// Body wrapped at [`SUMMARY_LIMIT`] columns (may be empty).
 		body:    String,
 	},
+	/// [`AiTask::ResolveConflict`]: per-hunk resolutions with explanations.
+	ConflictResolutions(Vec<AiConflictResolution>),
 }
 
 /// One finished request, delivered by [`Ai::drain`].
@@ -203,7 +273,7 @@ pub enum AiError {
 	NoSummary,
 }
 
-/// The system and user messages for `task`.
+/// The system and user messages for `task` with built-in prompts.
 pub fn prompt(task: &AiTask) -> (&'static str, String) {
 	match task {
 		AiTask::Explain { subject, body, patch, agents } => (
@@ -234,9 +304,100 @@ pub fn prompt(task: &AiTask) -> (&'static str, String) {
 				cut_patch(patch)
 			),
 		),
+		AiTask::StashMessage { patch } => (
+			STASH_SYSTEM,
+			format!(
+				"Write a concise one-line Git stash message (<= {SUMMARY_LIMIT} characters, no \
+				 trailing period, no quotes) describing these work-in-progress \
+				 changes.\n\n<file_changes>\n{}</file_changes>\n\n<diff>\n{}\n</diff>",
+				patch_stat(patch),
+				cut_patch(patch)
+			),
+		),
+		AiTask::ResolveConflict { path, left_label, right_label, hunks } => {
+			(CONFLICT_SYSTEM, conflict_prompt(path, left_label, right_label, hunks))
+		},
 	}
 }
 
+/// The system and user messages for `task`, appending any non-empty custom
+/// instructions from `prompts` to the built-in system instructions.
+pub fn prompt_with(task: &AiTask, prompts: &AiPrompts) -> (String, String) {
+	let (default_sys, user) = prompt(task);
+	let custom = match task {
+		AiTask::Explain { .. } => prompts.explain.trim(),
+		AiTask::Recompose { .. } | AiTask::Compose { .. } => prompts.commit.trim(),
+		AiTask::StashMessage { .. } => prompts.stash.trim(),
+		AiTask::ResolveConflict { .. } => "",
+	};
+	let system = if custom.is_empty() {
+		default_sys.to_owned()
+	} else {
+		format!("{default_sys}\n\n{custom}")
+	};
+	(system, user)
+}
+
+/// System message for stash-message generation.
+const STASH_SYSTEM: &str = "You write brief, specific Git stash descriptions from supplied \
+                            working-tree changes. Reply with a single line only and never invent \
+                            changes absent from the patch.";
+
+/// System prompt for 3-way merge conflict resolution.
+const CONFLICT_SYSTEM: &str = "You are a careful software engineer resolving 3-way Git merge \
+                               conflicts. Preserve intended behavior from both sides when \
+                               compatible, never leave conflict markers, and never invent \
+                               unrelated code. Reply ONLY with valid JSON.";
+
+/// The leading `hunks` that fit a request whole: a side cut short would come
+/// back as a resolution without the rest of its lines.
+fn whole_hunks(hunks: &[AiConflictHunk]) -> &[AiConflictHunk] {
+	let mut size = 0;
+	let fit = hunks
+		.iter()
+		.take_while(|hunk| {
+			size += hunk.ancestor.len()
+				+ hunk.head.len()
+				+ hunk.incoming.len()
+				+ hunk.context_before.len()
+				+ hunk.context_after.len();
+			size <= MAX_PATCH
+		})
+		.count();
+	&hunks[..fit]
+}
+
+/// Formats the user prompt for [`AiTask::ResolveConflict`].
+fn conflict_prompt(
+	path: &str,
+	left_label: &str,
+	right_label: &str,
+	hunks: &[AiConflictHunk],
+) -> String {
+	let mut out = format!(
+		"Resolve the 3-way merge conflicts in `{path}`.\nSide A (current): {left_label}\nSide B \
+		 (incoming): {right_label}\n\nReply with one JSON object and nothing \
+		 else:\n{{\"resolutions\": [{{\"conflict_index\": 0, \"resolved_code\": \"...\", \
+		 \"confidence\": 0.9, \"explanation\": \"...\"}}]}}\n- `resolved_code`: exact replacement \
+		 lines joined with `\\n` (no surrounding context lines, no conflict markers).\n- \
+		 `confidence`: number in `0.0..=1.0`.\n- `explanation`: 1-2 concise sentences explaining \
+		 why this resolution was chosen.\n\n"
+	);
+	for hunk in whole_hunks(hunks) {
+		let _ = writeln!(out, "=== Conflict {} ===", hunk.index);
+		if !hunk.context_before.is_empty() {
+			let _ = writeln!(out, "<context_before>\n{}\n</context_before>", hunk.context_before);
+		}
+		let _ = writeln!(out, "<ancestor>\n{}\n</ancestor>", hunk.ancestor);
+		let _ = writeln!(out, "<head_a>\n{}\n</head_a>", hunk.head);
+		let _ = writeln!(out, "<incoming_b>\n{}\n</incoming_b>", hunk.incoming);
+		if !hunk.context_after.is_empty() {
+			let _ = writeln!(out, "<context_after>\n{}\n</context_after>", hunk.context_after);
+		}
+		out.push('\n');
+	}
+	out
+}
 /// llm-git's single-call commit prompt (`prompts/fast.md`), verbatim.
 const CONVENTIONAL_SYSTEM: &str =
 	"Senior engineer writing a conventional commit message. Respond in markdown for easier parsing.
@@ -508,7 +669,100 @@ pub fn parse_reply(task: &AiTask, content: &str) -> Result<AiReply, AiError> {
 			let (summary, body) = parse_conventional(content).ok_or(AiError::NoSummary)?;
 			Ok(AiReply::Message { summary, body })
 		},
+		AiTask::ResolveConflict { hunks, .. } => {
+			let resolved = parse_conflict_resolutions(content, whole_hunks(hunks).len())
+				.ok_or(AiError::NoContent)?;
+			Ok(AiReply::ConflictResolutions(resolved))
+		},
+		AiTask::StashMessage { .. } => {
+			let (summary, _) = parse_message(content).ok_or(AiError::NoSummary)?;
+			Ok(AiReply::Message { summary, body: String::new() })
+		},
 	}
+}
+
+/// Returns whether any line of `code` is a Git conflict marker (`<<<<<<<`,
+/// `|||||||`, `=======`, or `>>>>>>>`).
+fn contains_conflict_marker(code: &str) -> bool {
+	for raw_line in code.as_bytes().split(|&b| b == b'\n') {
+		let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+		if crate::merge::is_conflict_marker_line(line, b'<', true)
+			|| crate::merge::is_conflict_marker_line(line, b'|', true)
+			|| crate::merge::is_conflict_marker_line(line, b'=', false)
+			|| crate::merge::is_conflict_marker_line(line, b'>', true)
+		{
+			return true;
+		}
+	}
+	false
+}
+
+/// Parses JSON conflict resolutions returned for [`AiTask::ResolveConflict`].
+pub fn parse_conflict_resolutions(
+	content: &str,
+	expected_count: usize,
+) -> Option<Vec<AiConflictResolution>> {
+	let text = strip_fences(content);
+	let obj = json_object(text)?;
+	let list = obj
+		.get("resolutions")
+		.or_else(|| obj.get("conflicts"))
+		.and_then(Value::as_array)?;
+	let mut out = Vec::with_capacity(list.len());
+	let mut seen = std::collections::HashSet::with_capacity(list.len());
+	for item in list {
+		let Some(map) = item.as_object() else {
+			continue;
+		};
+		let Some(conflict_index) = map
+			.get("conflict_index")
+			.or_else(|| map.get("conflictIndex"))
+			.or_else(|| map.get("index"))
+			.and_then(Value::as_u64)
+			.and_then(|v| usize::try_from(v).ok())
+		else {
+			continue;
+		};
+		if conflict_index >= expected_count {
+			continue;
+		}
+		let Some(resolved_code) = map
+			.get("resolved_code")
+			.or_else(|| map.get("resolvedCode"))
+			.or_else(|| map.get("code"))
+			.and_then(Value::as_str)
+			.map(str::to_owned)
+		else {
+			continue;
+		};
+		if contains_conflict_marker(&resolved_code) {
+			continue;
+		}
+		if !seen.insert(conflict_index) {
+			continue;
+		}
+		let raw_conf = map.get("confidence").and_then(Value::as_f64).unwrap_or(0.8);
+		let pct = if raw_conf <= 1.0 {
+			(raw_conf * 100.0).round()
+		} else {
+			raw_conf.round()
+		};
+		#[expect(
+			clippy::cast_possible_truncation,
+			clippy::cast_sign_loss,
+			reason = "clamped 0..=100"
+		)]
+		let confidence = pct.clamp(0.0, 100.0) as u8;
+		let explanation = map
+			.get("explanation")
+			.or_else(|| map.get("summary"))
+			.and_then(Value::as_str)
+			.unwrap_or_default()
+			.trim()
+			.to_owned();
+		out.push(AiConflictResolution { conflict_index, resolved_code, confidence, explanation });
+	}
+	(!out.is_empty()).then_some(out)
 }
 
 /// A commit message `(summary, body)` from a reply.
@@ -813,6 +1067,107 @@ mod tests {
 			lines
 				.iter()
 				.any(|l| l.chars().count() > SUMMARY_LIMIT && l.starts_with("code"))
+		);
+	}
+
+	#[test]
+	fn resolve_conflict_prompt_and_reply_round_trip() {
+		let task = AiTask::ResolveConflict {
+			path:        String::from("src/lib.rs"),
+			left_label:  String::from("Commit abc1234 on main"),
+			right_label: String::from("Commit def5678 on feat"),
+			hunks:       vec![AiConflictHunk {
+				index:          0,
+				ancestor:       String::from("let x = 1;"),
+				head:           String::from("let x = 2;"),
+				incoming:       String::from("let x = 3;"),
+				context_before: String::from("fn f() {"),
+				context_after:  String::from("}"),
+			}],
+		};
+		let (sys, user) = prompt(&task);
+		assert!(sys.contains("JSON"));
+		assert!(user.contains("src/lib.rs"));
+		assert!(user.contains("<head_a>"));
+		assert!(user.contains("<incoming_b>"));
+
+		let reply = "```json\n{\"resolutions\":[{\"conflict_index\":0,\"resolved_code\":\"let x = \
+		             4;\",\"confidence\":0.92,\"explanation\":\"Combined both updates.\"}]}\n```";
+		let parsed = parse_reply(&task, reply).unwrap();
+		assert_eq!(
+			parsed,
+			AiReply::ConflictResolutions(vec![AiConflictResolution {
+				conflict_index: 0,
+				resolved_code:  String::from("let x = 4;"),
+				confidence:     92,
+				explanation:    String::from("Combined both updates."),
+			}])
+		);
+	}
+
+	#[test]
+	fn prompt_with_appends_custom_instructions_to_default_system_prompt() {
+		let task = AiTask::StashMessage { patch: String::from("+hello\n") };
+		let (default_sys, _) = prompt(&task);
+
+		let (empty_sys, _) = prompt_with(&task, &AiPrompts::default());
+		assert_eq!(empty_sys, default_sys);
+
+		let prompts =
+			AiPrompts { stash: String::from("  Always include ticket ID.  "), ..AiPrompts::default() };
+		let (custom_sys, _) = prompt_with(&task, &prompts);
+		assert_eq!(custom_sys, format!("{default_sys}\n\nAlways include ticket ID."));
+	}
+
+	#[test]
+	fn parse_conflict_resolutions_rejects_missing_index_and_conflict_markers() {
+		// Missing conflict_index must be rejected rather than defaulting to array
+		// position.
+		let missing_index = r#"{"resolutions":[{"resolved_code":"let x = 4;","confidence":0.9}]}"#;
+		assert_eq!(parse_conflict_resolutions(missing_index, 1), None);
+
+		// Out-of-range index or expected_count == 0 must be rejected.
+		let out_of_range =
+			r#"{"resolutions":[{"conflict_index":1,"resolved_code":"let x = 4;","confidence":0.9}]}"#;
+		assert_eq!(parse_conflict_resolutions(out_of_range, 1), None);
+		assert_eq!(
+			parse_conflict_resolutions(
+				r#"{"resolutions":[{"conflict_index":0,"resolved_code":"let x = 4;"}]}"#,
+				0
+			),
+			None
+		);
+
+		// Marker-tainted resolved_code (full block or single marker line) must be
+		// rejected.
+		let full_markers = r#"{"resolutions":[{"conflict_index":0,"resolved_code":"<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side"}]}"#;
+		assert_eq!(parse_conflict_resolutions(full_markers, 1), None);
+
+		let single_marker = r#"{"resolutions":[{"conflict_index":0,"resolved_code":"let x = 1;\n<<<<<<< HEAD\nlet y = 2;"}]}"#;
+		assert_eq!(parse_conflict_resolutions(single_marker, 1), None);
+
+		let sep_marker = r#"{"resolutions":[{"conflict_index":0,"resolved_code":"let x = 1;\n=======\nlet y = 2;"}]}"#;
+		assert_eq!(parse_conflict_resolutions(sep_marker, 1), None);
+
+		let close_marker =
+			r#"{"resolutions":[{"conflict_index":0,"resolved_code":"let x = 1;\n>>>>>>> branch"}]}"#;
+		assert_eq!(parse_conflict_resolutions(close_marker, 1), None);
+
+		// Valid sibling item survives when another item is missing index or
+		// tainted.
+		let mixed = r#"{"resolutions":[
+			{"resolved_code":"bad no index"},
+			{"conflict_index":0,"resolved_code":"<<<<<<< HEAD\n=======\n>>>>>>> side"},
+			{"conflict_index":1,"resolved_code":"let ok = true;","confidence":0.85,"explanation":"Kept valid hunk."}
+		]}"#;
+		assert_eq!(
+			parse_conflict_resolutions(mixed, 2),
+			Some(vec![AiConflictResolution {
+				conflict_index: 1,
+				resolved_code:  String::from("let ok = true;"),
+				confidence:     85,
+				explanation:    String::from("Kept valid hunk."),
+			}])
 		);
 	}
 }

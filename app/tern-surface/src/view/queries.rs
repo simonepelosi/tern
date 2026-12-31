@@ -72,6 +72,16 @@ impl Prompts {
 		self.indices.push(i);
 	}
 
+	/// Extends the indexed list by one appended block at index `i` without
+	/// clearing or replaying existing prompt marks.
+	pub(super) fn append(&mut self, i: usize, prompt: bool) {
+		self.len = i + 1;
+		if prompt {
+			self.indices.push(i);
+		}
+		self.checked = None;
+	}
+
 	/// Reconciles membership of a restamped block. Non-prompt edits
 	/// leave the marks current unless they also move the geometry.
 	pub(super) fn restamped(&mut self, i: usize, prompt: bool) {

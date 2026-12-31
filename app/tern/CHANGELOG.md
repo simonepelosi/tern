@@ -45,6 +45,7 @@ versions (`src/changelog.rs`).
 - Close a GitHub block with the × at the right end of its toolbar
 - `tern new tab SESSION --create` makes the session when it is missing, with the new tab as its first
 - **Your own STUN servers**: Settings › Hosts › Direct connections replaces the built-in ones with yours, or asks none
+- **Nix flake**: install or run Tern with Nix on Linux (x86-64, ARM64) and Apple silicon macOS; Nix compiles it on your machine and manages its updates
 
 #### omp & agent chats
 
@@ -67,6 +68,22 @@ versions (`src/changelog.rs`).
 - Right-click a session heading, a tab or empty space in the sidebar to start a new session
 - Drag a parked pane, or a block by its grip, onto empty space in the tab bar, or in side tabs grouped by session, to give it a new tab in that session
 
+#### Git
+
+- **Interactive rebase**: reorder, reword, squash or drop commits in a plan you review before it runs, or pick several onto another branch (computers only)
+- **Conflict resolver**: pick Ours, Theirs or single lines side by side and edit the result, or open your merge tool, then continue, skip or abort (computers only)
+- **Blame**: show who last changed each line beside a diff or file, and follow a file's history through renames with File History
+- **Edit in place**: change a file of the working tree inside a Git block, and stage single lines with a click
+- **Graph**: choose, order and resize its columns, filter by author, pin, solo or hide branches, and drag a branch onto another to merge or rebase
+- **Commit messages**: skip hooks, sign, add co-authors and start from your commit template
+- **More from menus**: worktrees, submodules, tags, upstreams, stash messages, patches, shallow clones, branch cleanup and repository maintenance
+- **Stash changes around Git operations**: pull, checkout, merge and rebase set your uncommitted changes aside when needed and put them back, and Undo brings back discarded files (Settings › Git turns it off)
+- Git asks for a missing password or passphrase in Tern, explains a repository it does not trust, and offers Pull and retry when a push is rejected
+- Draft a prompt for your agent from a pull request's review threads or failing checks, to read and send yourself
+- More keys in Git blocks: H goes to HEAD, ⇧H to the upstream, ⌘L (Ctrl+L) fetches, ⌥H (Alt+H) shows a file's history
+- **Keyboard shortcuts**: ⌘/ (Ctrl+Alt+/) lists every shortcut with a search
+- Blame, interactive rebase, the conflict resolver, graph filters and most new Git actions need this version on a remote host too; Tern says so when the host is older (Settings › Hosts updates it)
+
 #### Browser blocks
 
 - **Tern for localhost**: Settings › General › Links › Open web links in can open `localhost` links in Tern and every other site in your default browser
@@ -83,6 +100,8 @@ versions (`src/changelog.rs`).
 - Plugin panes can update visible rows while you scroll instead of waiting for you to stop
 - `cx:pick` and `cx:prompt` can open like the command palette (`placement = "window"`)
 - Programs can draw an icon over the first character of an editor decoration or Markdown mark (`leadingIcon`), and plugins can draw a crossed bell with the `bell-off` icon
+- Window plugins and Carly can read conflicts and blame, and prepare a commit message or a rebase plan that you confirm, with `cx.git`
+- `cx.github` reads the pull requests loaded in Tern and opens GitHub blocks
 
 #### Remote
 
@@ -117,24 +136,27 @@ versions (`src/changelog.rs`).
 - On Android, your keyboard can correct, suggest and swipe words in agent prompts in terminals, such as Claude Code's (Settings › Keyboard › Your keyboard's autocorrect in agent prompts)
 - The key row can stay out of chats, where **+** then has New line and Escape, or hide everywhere (Settings › Keyboard › Key row › Show key row)
 - New (+) lists the blocks your computer's plugins offer, under Plugins
-- Android foldables can show split panes on the unfolded inner screen with Settings › Appearance › Desktop layout, without changing system DPI
 - Swipe sideways on an omp question to go to the next or previous one; a swipe never answers or submits
 - In an empty omp composer, Space on the on-screen keyboard accepts the suggested next message
 
 ### Changed
 
+- Tern keeps fewer idle worker threads on machines with more than 8 CPU cores
+- Resizing windows and panes that show long lists of text rows is faster
 - **App icon**: Tern has a new default icon, Stencil Minimal (black with cyan wings and a pink bar), plus 10 alternates such as Obsidian, Paper and Aurora Indigo in Settings › Appearance › App icon
+- On desktop, Tern's window opens faster, most of all in dark mode or with many plugins installed
 - Command palette search lists exact names first, then names with a word that starts with your text, and finds panes by their tab's name and folder too
 - Open scrollback in editor opens a Tern editor block by default on desktop, with an External editor choice in Settings › Terminal › Scrolling
 - Links to a range of lines (`src/app.rs:10-20`, `src/app.rs#L10-L20`) open the file with those lines selected, and link previews mark them all
 - In dark themes, picture-in-picture and other floating blocks stand out with a lighter edge, as do windows with Tern's own title bar on Linux
 - ⌘-click (Ctrl-click on Windows and Linux) on a canvas object, even inside a group, adds it to or removes it from the selection instead of replacing the selection
-- A Tern installed with mise, or with Homebrew on Linux, no longer updates itself: update it there
 - On macOS, Windows and Linux, connecting to a host by its endpoint id asks your router (UPnP, NAT-PMP or PCP) for a temporary port, so more connections are direct
 - Tern uses less CPU and GPU while its window is in the background: working tabs and chats hold their animations still
 - Newly opened windows use less video memory at many sizes until enlarged, and idle windows on macOS use less memory, most noticeably after scrolling or animations
+- Windows open with less graphics memory and fewer threads, and parts of a window that fade or slide take less work to repaint
 - Long-running windows cap cached Git author avatars, SQLite image thumbnails, browser favicons, and closed attachment temp files instead of letting them accumulate in memory and VRAM
 - Terminal notifications sent in many pieces use less memory, especially when they include a large icon
+- Colored terminal output, accented, Greek and Cyrillic text, and programs that redraw the whole screen take less CPU
 
 #### omp & agent chats
 
@@ -144,11 +166,15 @@ versions (`src/changelog.rs`).
 - Commands in an agent chat's `/` list have their own icons
 - The Agents tray shows the finished count in a narrow bar to the right of its other cards, leaving more room for running and failed agents
 - In Claude Code ACP chats, `/resume` opens the session list when the agent has no command of its own by that name
+- Streaming replies use less CPU in long chats: the code, table or list above the line being written is no longer drawn again with it
 
 #### Tabs
 
-- Your account picture now sits at the far right of the tab bar, after Inbox
 - Inactive colored tabs show a tint instead of a dot on desktop; selected tabs in Rail and the vertical list keep their dot, as does the phone drawer
+
+#### Git
+
+- ⌘W (Ctrl+Shift+W) in a Git block with a file open closes the file first, then the block; both ask before unsaved edits are lost
 
 #### Browser blocks
 
@@ -340,6 +366,7 @@ versions (`src/changelog.rs`).
 - Sign-in and account refresh now use the system web proxy, avoiding a delay when checking for updates on networks that block direct connections
 - Remote service logs no longer grow without limit in a second file (for an older service, run `tern remote install --user`, or `sudo tern remote install` for the system one, then the restart command it prints)
 - On a Mac whose graphics driver can't run Tern, it stayed in the Dock with no window instead of saying why in a dialog
+- After quitting Tern while it was saving its compiled graphics, soon after a first launch or an update, each launch was slower until the next macOS update
 - The menu bar icon no longer shows a tooltip, which could get stuck on top of other apps on macOS 27; its menu still starts with what is running
 - Control-clicking an image in an omp chat also opened the viewer over the context menu
 
@@ -361,7 +388,6 @@ versions (`src/changelog.rs`).
 - The code editor could crash while composing text with an input method on Wayland
 - Tern now starts with CPU rendering when no graphics adapter can run the renderer
 - Inside WSL, panes lost the Windows folders on `PATH` and WSL's own variables, so `explorer.exe`, `clip.exe` and other Windows programs were not found
-- The Load average widget and card could say your cores were full while CPUs sat idle, when many tasks were only waiting on disk or other I/O
 
 #### iOS & Android
 

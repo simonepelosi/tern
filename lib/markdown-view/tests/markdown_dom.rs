@@ -1355,6 +1355,30 @@ fn the_copied_chip_stands_above_the_clicked_code_span() {
 	}
 }
 
+/// The Markdown a `<details>` folds can still be arriving: the summary
+/// opens it over the paragraph as last drawn, not the ones it replaced.
+#[test]
+fn a_details_opens_while_the_paragraph_in_it_streams() {
+	let mut doc = Document::new();
+	setup(&mut doc);
+	<stencil_markdown_view::Markdown as stencil_ui::Plugin>::install(&mut doc);
+	let body = doc.body();
+	let mut handle = MarkdownView::default()
+		.source("<details>\n<summary>More</summary>\n\nHidden")
+		.streaming(true)
+		.mount(&mut doc, body);
+	let details = handle.sections()[0].1;
+	handle.append(&mut doc, " content");
+	handle.append(&mut doc, " here");
+	doc.update(0.0);
+	assert_eq!(handle.sections()[0].1, details, "the details stays while its text streams");
+	let [summary] = with_class(&doc, details, "md-summary")[..] else {
+		panic!("one summary line");
+	};
+	click(&mut doc, summary);
+	assert!(!doc.has_class(handle.sections()[1].1, "md-shut"), "the summary opens it");
+}
+
 /// GitHub's `<details><summary>…</summary>`, Markdown, `</details>` starts
 /// closed, the Markdown between folded with it; its summary opens it and
 /// shows that Markdown, and closes it again.

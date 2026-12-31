@@ -39,6 +39,11 @@ struct Store {
 pub struct Images(Rc<RefCell<Store>>);
 
 impl Images {
+	/// Whether an uploaded texture is currently cached for lowercase `email`.
+	pub fn contains(&self, email: &str) -> bool {
+		self.0.borrow().images.contains_key(email)
+	}
+
 	fn inc_mounted(&self, key: &str) {
 		if !key.is_empty() {
 			*self
@@ -94,6 +99,14 @@ impl Avatars {
 
 	/// Requests an avatar fetch for `email` on the followed repository's host.
 	pub fn request(&self, repos: &Repos, email: &str) {
+		let trimmed = email.trim();
+		if trimmed.is_empty() {
+			return;
+		}
+		let store = self.images.0.borrow();
+		if store.images.contains_key(trimmed) || store.images.contains_key(&trimmed.to_lowercase()) {
+			return;
+		}
 		repos.avatar(self.host, email, self.github.clone());
 	}
 
@@ -190,15 +203,18 @@ impl Avatars {
 pub struct AuthorAvatar {
 	/// Author display name (used for initials and tooltip).
 	#[prop(into)]
-	pub name:   String,
+	pub name:       String,
 	/// Author email (used for lookup and tooltip).
 	#[prop(into)]
-	pub email:  String,
+	pub email:      String,
 	/// Extra CSS classes (e.g. `"sm"`, `"lg"`, `"kg-av l1"`).
 	#[prop(into)]
-	pub class:  String,
+	pub class:      String,
 	/// Shared uploaded-avatar image map.
-	pub images: Images,
+	pub images:     Images,
+	/// Co-author display names shown alongside the primary author in the
+	/// avatar tooltip.
+	pub co_authors: Vec<String>,
 }
 
 /// Live state for a mounted [`AuthorAvatar`].
@@ -208,11 +224,29 @@ pub struct AuthorAvatarState {
 	class:     String,
 }
 
+/// Formats an avatar tooltip combining the primary author with any co-authors.
+pub fn avatar_tooltip(name: &str, email: &str, co_authors: &[String]) -> String {
+	let primary = if email.trim().is_empty() {
+		name.to_owned()
+	} else {
+		format!("{name} <{email}>")
+	};
+	if co_authors.is_empty() {
+		primary
+	} else {
+		format!("{primary}, {}", co_authors.join(", "))
+	}
+}
+
+fn avatar_class(props: &AuthorAvatar) -> String {
+	format!("av-img {}", props.class)
+}
+
 fn kit_avatar(props: &AuthorAvatar) -> stencil_kit::Avatar {
 	stencil_kit::Avatar::new(stencil_kit::initials(&props.name))
 		.kind(stencil_kit::AvatarKind::Disc)
-		.class(format!("av-img {}", props.class))
-		.title(format!("{} <{}>", props.name, props.email))
+		.class(avatar_class(props))
+		.title(avatar_tooltip(&props.name, &props.email, &props.co_authors))
 }
 
 impl RetainedComponent for AuthorAvatar {
@@ -224,18 +258,20 @@ impl RetainedComponent for AuthorAvatar {
 		let key = props.email.trim().to_lowercase();
 		props.images.inc_mounted(&key);
 		let email_key = Rc::new(RefCell::new(key));
+		let class = avatar_class(&props);
 		let root = doc.mount_component::<stencil_kit::Avatar>(parent, kit_avatar(&props));
 		doc.set_painted(root, Disc { images: props.images.clone(), email: Rc::clone(&email_key) });
-		let state = AuthorAvatarState { email_key, images: props.images, class: props.class };
+		let state = AuthorAvatarState { email_key, images: props.images, class };
 		(root, state)
 	}
 
 	fn patch(doc: &mut Document, root: NodeId, state: &mut AuthorAvatarState, props: Self) {
-		if state.class != props.class {
+		let next_class = avatar_class(&props);
+		if state.class != next_class {
 			for token in state.class.split_whitespace() {
 				doc.remove_class(root, token);
 			}
-			state.class = props.class.clone();
+			state.class = next_class;
 		}
 		let next = props.email.trim().to_lowercase();
 		let prev = state.email_key.borrow().clone();
@@ -336,6 +372,18 @@ pub fn sync(app: &mut Tern) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn tooltip_includes_co_authors_after_primary() {
+		assert_eq!(avatar_tooltip("Ada", "ada@example.com", &[]), "Ada <ada@example.com>");
+		assert_eq!(
+			avatar_tooltip("Ada", "ada@example.com", &[
+				String::from("Grace Hopper"),
+				String::from("Linus")
+			]),
+			"Ada <ada@example.com>, Grace Hopper, Linus"
+		);
+	}
 
 	fn sample_image() -> ImageData {
 		ImageData {

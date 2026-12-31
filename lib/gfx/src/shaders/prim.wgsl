@@ -260,30 +260,121 @@ fn blur_row(px: f32, ym: f32, rect: vec4f, r0: vec4f, r1: vec4f, e: f32, inv_e: 
 	return select(0.0, hl - hr, xr > xl);
 }
 
-// Gaussian-blurred rounded rect: exact erf across x, 16-step erf-weighted
-// quadrature down y with the corner-adjusted horizontal extent per step.
+// Fast branchless inverse error function (Winitzki, a = 0.147), within
+// about 0.2%: it only places the quadrature's rows, whose weights are exact.
+fn erfinv_approx(x: f32) -> f32 {
+	let ln = log(max(1.0 - x * x, 1e-20));
+	let t = 4.33074675 + 0.5 * ln;
+	let rad = sqrt(max(t * t - 6.80272109 * ln, 0.0));
+	return sign(x) * sqrt(max(rad - t, 0.0));
+}
+
+// One symmetric Gauss-Legendre pair on [ua, ub] mapped through inverse normal CDF.
+fn gl_cdf_pair(
+	t: f32,
+	w: f32,
+	umid: f32,
+	uhalf: f32,
+	a: f32,
+	b: f32,
+	p: vec2f,
+	rect: vec4f,
+	c0: vec4f,
+	c1: vec4f,
+	e: f32,
+	inv_e: f32,
+	s_sqrt2: f32,
+	inv_s: f32,
+	phi_left: f32,
+	phi_right: f32,
+) -> f32 {
+	let dt = t * uhalf;
+	let u0 = clamp(umid - dt, 1e-6, 1.0 - 1e-6);
+	let u1 = clamp(umid + dt, 1e-6, 1.0 - 1e-6);
+	let y0 = clamp(p.y + s_sqrt2 * erfinv_approx(2.0 * u0 - 1.0), a, b);
+	let y1 = clamp(p.y + s_sqrt2 * erfinv_approx(2.0 * u1 - 1.0), a, b);
+	let v0 = blur_row(p.x, y0, rect, c0, c1, e, inv_e, inv_s, phi_left, phi_right);
+	let v1 = blur_row(p.x, y1, rect, c0, c1, e, inv_e, inv_s, phi_left, phi_right);
+	return w * (v0 + v1);
+}
+
+// 8-point Gauss-Legendre quadrature over a corner band [a, b] in CDF space,
+// unrolled into four symmetric pairs (no loops or dynamic array indexing).
+fn blur_band_gl8(
+	a: f32,
+	b: f32,
+	ua: f32,
+	ub: f32,
+	p: vec2f,
+	rect: vec4f,
+	c0: vec4f,
+	c1: vec4f,
+	e: f32,
+	inv_e: f32,
+	s_sqrt2: f32,
+	inv_s: f32,
+	phi_left: f32,
+	phi_right: f32,
+) -> f32 {
+	let du = ub - ua;
+	if du <= 1e-5 {
+		return 0.0;
+	}
+	let umid = 0.5 * (ua + ub);
+	let uhalf = 0.5 * du;
+	var acc = gl_cdf_pair(0.18343464, 0.36268378, umid, uhalf, a, b, p, rect, c0, c1, e, inv_e, s_sqrt2, inv_s, phi_left, phi_right);
+	acc += gl_cdf_pair(0.52553241, 0.31370665, umid, uhalf, a, b, p, rect, c0, c1, e, inv_e, s_sqrt2, inv_s, phi_left, phi_right);
+	acc += gl_cdf_pair(0.79666648, 0.22238103, umid, uhalf, a, b, p, rect, c0, c1, e, inv_e, s_sqrt2, inv_s, phi_left, phi_right);
+	acc += gl_cdf_pair(0.96028986, 0.10122854, umid, uhalf, a, b, p, rect, c0, c1, e, inv_e, s_sqrt2, inv_s, phi_left, phi_right);
+	return acc * uhalf;
+}
+
+// Gaussian-blurred rounded rect: exact erf across x, closed-form straight
+// middle span and 8-point CDF-warped Gauss-Legendre quadrature over active
+// corner bands.
 fn blurred_rrect(p: vec2f, rect: vec4f, r0: vec4f, r1: vec4f, e: f32, sigma: f32) -> f32 {
 	if rect.z <= 0.0 || rect.w <= 0.0 {
 		return 0.0;
 	}
+	let spread = 3.5 * sigma;
+	let left = rect.x;
+	let right = rect.x + rect.z;
+	if p.x <= left - spread || p.x >= right + spread {
+		return 0.0;
+	}
 	let top = rect.y;
 	let bottom = rect.y + rect.w;
-	let lo = max(top, p.y - 3.0 * sigma);
-	let hi = min(bottom, p.y + 3.0 * sigma);
+	let lo = max(top, p.y - spread);
+	let hi = min(bottom, p.y + spread);
 	if hi <= lo {
 		return 0.0;
 	}
-	let inv_s = 1.0 / (1.41421356 * sigma);
-	let inv_e = 1.0 / e;
+	let s_sqrt2 = 1.41421356 * sigma;
+	let inv_s = 1.0 / s_sqrt2;
+	let phi_left = phi(p.x - left, inv_s);
+	let phi_right = phi(p.x - right, inv_s);
+	let h_span = phi_left - phi_right;
+	if h_span <= 1e-4 {
+		return 0.0;
+	}
+	// Sharp corners have no corner bands, so x and y separate directly.
+	if all(r0 == vec4f(0.0)) && all(r1 == vec4f(0.0)) {
+		return clamp((phi(hi - p.y, inv_s) - phi(lo - p.y, inv_s)) * h_span, 0.0, 1.0);
+	}
 	// Where a corner's curved side lies at least four sigma away across x it
-	// changes nothing; each corner's band (tl, tr, br, bl) shrinks to the rows
-	// whose curve comes nearer, and a side whose corners both drop out loses
-	// its radii.
+	// changes nothing; check the unshrunk corner bounds first so straight-edge
+	// and deep-interior pixels separate without evaluating `superellipse_arc`.
 	let reach = 4.0 * sigma;
+	let left_gap = p.x - left - reach;
+	let right_gap = right - reach - p.x;
+	if (lo >= top + max(r0.y, r0.w) && hi <= bottom - max(r1.y, r1.w))
+		|| (left_gap >= max(r0.x, r1.z) && right_gap >= max(r0.z, r1.x))
+	{
+		return clamp((phi(hi - p.y, inv_s) - phi(lo - p.y, inv_s)) * h_span, 0.0, 1.0);
+	}
+	let inv_e = 1.0 / e;
 	let rx = vec4f(r0.x, r0.z, r1.x, r1.z);
 	let ry = vec4f(r0.y, r0.w, r1.y, r1.w);
-	let left_gap = p.x - rect.x - reach;
-	let right_gap = (rect.x + rect.z) - reach - p.x;
 	let q = clamp(vec4f(left_gap, right_gap, right_gap, left_gap) / max(rx, vec4f(1e-6)), vec4f(0.0), vec4f(1.0));
 	// The rows where the curve lies more than `gap` in from the side: a
 	// corner of exponent e lies 1 - (1 - k^e)^(1/e) radii in at row k (0 at
@@ -295,29 +386,23 @@ fn blurred_rrect(p: vec2f, rect: vec4f, r0: vec4f, r1: vec4f, e: f32, sigma: f32
 	let c1 = vec4f(select(vec2f(0.0), r1.xy, right_on), select(vec2f(0.0), r1.zw, left_on));
 	let band_top = max(band.x, band.y);
 	let band_bottom = max(band.z, band.w);
-	let phi_left = phi(p.x - rect.x, inv_s);
-	let phi_right = phi(p.x - (rect.x + rect.z), inv_s);
 	// Between the corner bands the horizontal extent is constant.
 	if lo >= top + band_top && hi <= bottom - band_bottom {
-		return clamp((phi(hi - p.y, inv_s) - phi(lo - p.y, inv_s)) * (phi_left - phi_right), 0.0, 1.0);
+		return clamp((phi(hi - p.y, inv_s) - phi(lo - p.y, inv_s)) * h_span, 0.0, 1.0);
 	}
-	// Only steps [0, n_top) and [n_bot, 16) center in a corner band (a
-	// step misplaced by rounding sits at the band's edge, where the corner
-	// adds nothing). The steps between share the straight sides'
-	// horizontal term: one combined step from row n_top to n_bot, whose
-	// weight is the CDF difference over their span, replaces them.
-	let dy = (hi - lo) / 16.0;
-	let n_top = u32(clamp(ceil((top + band_top - lo) / dy - 0.5), 0.0, 16.0));
-	let n_bot = u32(clamp(floor((bottom - band_bottom - lo) / dy - 0.5) + 1.0, 0.0, 16.0));
-	var prev = phi(lo - p.y, inv_s);
+	let y_top = clamp(top + band_top, lo, hi);
+	let y_bot = clamp(bottom - band_bottom, y_top, hi);
+	let u_top = phi(y_top - p.y, inv_s);
+	let u_bot = phi(y_bot - p.y, inv_s);
 	var sum = 0.0;
-	var end = 0u;
-	while end < 16u {
-		end = max(end + 1u, select(0u, n_bot, end == n_top));
-		let y1 = lo + dy * f32(end);
-		let next = phi(y1 - p.y, inv_s);
-		sum += (next - prev) * blur_row(p.x, y1 - 0.5 * dy, rect, c0, c1, e, inv_e, inv_s, phi_left, phi_right);
-		prev = next;
+	if y_bot > y_top {
+		sum += (u_bot - u_top) * h_span;
+	}
+	if y_top > lo {
+		sum += blur_band_gl8(lo, y_top, phi(lo - p.y, inv_s), u_top, p, rect, c0, c1, e, inv_e, s_sqrt2, inv_s, phi_left, phi_right);
+	}
+	if hi > y_bot {
+		sum += blur_band_gl8(y_bot, hi, u_bot, phi(hi - p.y, inv_s), p, rect, c0, c1, e, inv_e, s_sqrt2, inv_s, phi_left, phi_right);
 	}
 	return clamp(sum, 0.0, 1.0);
 }
@@ -576,7 +661,7 @@ fn glyph_blur(pr: Prim, local: vec2f, colored: bool) -> vec4f {
 	let spacing = max(1.0 / g.scale, sigma * 0.5);
 	let ratio = uv.zw / pr.rect.zw;
 	let radius = min(i32(ceil(3.0 * sigma / spacing)), 6);
-	let inv_sigma = 1.0 / sigma;
+	let stride = spacing / sigma;
 	let step = spacing * ratio;
 	var sum = vec4f(0.0);
 	if all(step == vec2f(1.0)) {
@@ -589,10 +674,10 @@ fn glyph_blur(pr: Prim, local: vec2f, colored: bool) -> vec4f {
 		// straddles the slot edge.
 		var y = lo.y;
 		while (y <= hi.y) {
-			let py = glyph_pair(y, phase.y, radius, spacing * inv_sigma);
+			let py = glyph_pair(y, phase.y, radius, stride);
 			var x = lo.x;
 			while (x <= hi.x) {
-				let px = glyph_pair(x, phase.x, radius, spacing * inv_sigma);
+				let px = glyph_pair(x, phase.x, radius, stride);
 				sum += glyph_sample(uv, center + vec2f(px.x, py.x), layer, colored) * (px.y * py.y);
 				x += 2;
 			}
@@ -606,25 +691,26 @@ fn glyph_blur(pr: Prim, local: vec2f, colored: bool) -> vec4f {
 		let hi = vec2i(last);
 		var y = lo.y;
 		while (y <= hi.y) {
-			let dy = f32(y) * spacing * inv_sigma;
+			let dy = f32(y) * stride;
 			let wy = exp(-0.5 * dy * dy);
+			let py = local.y + f32(y) * step.y;
 			var x = lo.x;
 			while (x <= hi.x) {
-				let delta = vec2f(f32(x), f32(y)) * spacing;
-				let dx = f32(x) * spacing * inv_sigma;
+				let dx = f32(x) * stride;
 				let weight = wy * exp(-0.5 * dx * dx);
-				sum += glyph_sample(uv, local + delta * ratio, layer, colored) * weight;
+				sum += glyph_sample(uv, vec2f(local.x + f32(x) * step.x, py), layer, colored) * weight;
 				x += 1;
 			}
 			y += 1;
 		}
 	}
-	// The weights are separable, so their sum is one axis's sum squared.
-	var axis = 0.0;
-	var x = -radius;
+	// The weights are separable and symmetric around zero, so their sum is
+	// one axis's sum squared.
+	var axis = 1.0;
+	var x = 1;
 	while (x <= radius) {
-		let dx = f32(x) * spacing * inv_sigma;
-		axis += exp(-0.5 * dx * dx);
+		let dx = f32(x) * stride;
+		axis += 2.0 * exp(-0.5 * dx * dx);
 		x += 1;
 	}
 	return sum / max(axis * axis, 1e-6);
@@ -836,7 +922,11 @@ fn fs_rect(in: VOut) -> @location(0) vec4f {
 fn fs_shadow(in: VOut) -> @location(0) vec4f {
 	let pr = prims.at[in.idx];
 	let clip = prim_clip(pr, in.p);
-	return shade_shadow(pr, in.p) * clip;
+	let color = shade_shadow(pr, in.p) * clip;
+	if color.a <= 0.0 {
+		discard;
+	}
+	return color;
 }
 
 // `shade_shadow` for the two shapes most shadows take, their record passed as
@@ -887,13 +977,16 @@ fn fs_shadow_sharp(in: ShadowSharpOut) -> @location(0) vec4f {
 	let inset = in.flags.z > 0.5;
 	let box_cov = rrect_cov(in.p, in.box_rect, in.box_r0, in.box_r1, in.flags.y);
 	if (inset && box_cov <= 0.0) || (!inset && box_cov >= 1.0) {
-		return vec4f(0.0);
+		discard;
 	}
 	var shape = 0.0;
 	if in.rect.z > 0.0 && in.rect.w > 0.0 {
 		shape = rrect_cov(in.p, in.rect, in.r0, in.r1, in.flags.x);
 	}
 	let cov = select(shape * (1.0 - box_cov), box_cov * (1.0 - shape), inset);
+	if cov <= 0.0 {
+		discard;
+	}
 	return in.color * (cov * clip);
 }
 
@@ -939,11 +1032,23 @@ fn fs_shadow_simple(in: ShadowSimpleOut) -> @location(0) vec4f {
 			discard;
 		}
 	}
+	// Early-out pixels outside the blur spread before evaluating box coverage.
+	let spread = 3.5 * in.params.x;
+	if in.p.x <= in.rect.x - spread
+		|| in.p.x >= in.rect.x + in.rect.z + spread
+		|| in.p.y <= in.rect.y - spread
+		|| in.p.y >= in.rect.y + in.rect.w + spread
+	{
+		discard;
+	}
 	let box_cov = rrect_cov(in.p, in.box_rect, in.box_r0, in.box_r1, in.params.z);
 	if box_cov >= 1.0 {
-		return vec4f(0.0);
+		discard;
 	}
 	let shape = blurred_rrect(in.p, in.rect, in.r0, in.r1, in.params.y, in.params.x);
+	if shape <= 0.0 {
+		discard;
+	}
 	return in.color * (shape * (1.0 - box_cov) * clip);
 }
 
@@ -993,7 +1098,7 @@ fn fs_path_atlas(in: PathAtlasOut) -> @location(0) vec4f {
 fn fs_solid_path(in: VOut) -> @location(0) vec4f {
 	let pr = prims.at[in.idx];
 	let clip = prim_clip(pr, in.p);
-	return pr.color * path_cov(pr.extra, in.p, g.scale) * clip;
+	return pr.color * (path_cov(pr.extra, in.p, g.scale) * clip);
 }
 
 @fragment
@@ -1018,7 +1123,7 @@ fn fs_painted_fill(in: VOut) -> @location(0) vec4f {
 	if outer <= 0.0 {
 		return vec4f(0.0);
 	}
-	return paint_main(pr, in.p, in.pos.xy - g.viewport) * outer * clip;
+	return paint_main(pr, in.p, in.pos.xy - g.viewport) * (outer * clip);
 }
 
 @fragment
@@ -1030,5 +1135,5 @@ fn fs_fill(in: FillOut) -> @location(0) vec4f {
 			discard;
 		}
 	}
-	return in.color * rrect_cov(in.p, in.rect, in.r0, in.r1, in.e) * clip;
+	return in.color * (rrect_cov(in.p, in.rect, in.r0, in.r1, in.e) * clip);
 }

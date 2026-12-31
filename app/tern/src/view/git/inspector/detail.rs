@@ -11,15 +11,23 @@
 use std::rc::Rc;
 
 use stencil_git::{
-	model::{Commit, CommitDetail, Oid, RangeDetail, RefKind, RefLabel, Snapshot, Stash, short},
-	ops::Op,
+	model::{
+		Commit, CommitDetail, Oid, RangeDetail, RefKind, RefLabel, ReviewSource, Snapshot, Stash,
+		short,
+	},
+	ops::{Op, StashVerb},
+	rebase::{reword_chars_left, reword_descendants, update_message_enabled},
 	repo::{AiAsk, AiPanel, AiState, RepoSession},
+	settings::{FileListMode, GitSettings},
 };
-use stencil_hash::HashSet;
+use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;
+use stencil_kit::{
+	FieldAction, Segmented, SegmentedAction, SubmitPolicy, TextArea, TextAreaAction, TextField,
+};
 use stencil_markdown_view::{MarkdownAction, MarkdownView};
 use stencil_ui::{
-	Document, Event, NodeId, Tag,
+	Document, Event, Key, NodeId, Tag,
 	css::{Keyword as K, Property as P},
 	ui,
 };
@@ -30,7 +38,7 @@ use super::{
 		self,
 		files::{self, Entry, ListKind, Sheet},
 	},
-	HeadActions, Same,
+	DetailMode, HeadActions, Same,
 };
 use crate::view::{
 	Tern,
@@ -39,7 +47,9 @@ use crate::view::{
 		avatar::AuthorAvatar,
 		code,
 		dialog::{self, Form},
-		fmt, menus, ref_label,
+		fmt, menus,
+		peek::{self, HoverCommit},
+		ref_label,
 	},
 };
 
@@ -47,11 +57,14 @@ use crate::view::{
 #[derive(Clone)]
 enum DetailAction {
 	AskAiCommit(u64),
+	AskAiExplain(u64),
+	SetDetailMode(u64, DetailMode),
 	JumpTo(u64, Oid),
+	JumpToWip(u64),
 	Copy(String),
 	Run(Origin, Op),
-	PhoneApplyStash(Origin, usize),
-	PhonePopStash(u64, Origin, usize),
+	CompareRange(Origin, Oid, Oid),
+	PhonePopStash(u64, Origin, Op),
 	PhoneDropStash(u64, usize),
 	PhoneRunSuccess(Origin, Op),
 	PhoneMore(u64, Oid, NodeId),
@@ -64,6 +77,11 @@ enum DetailAction {
 	DismissAi(u64),
 	ToggleAllFiles(u64),
 	RangeCommitClick(u64, Oid),
+	StartReword(u64),
+	RewordSummary(u64, String),
+	RewordBody(u64, String),
+	CancelReword(u64),
+	SubmitReword(u64, Origin, Oid),
 }
 
 /// A successful copy lasts for this SHA row's lifetime or until the timer
@@ -88,10 +106,56 @@ fn handle_action(app: &mut Tern, act: &DetailAction) -> bool {
 			}
 			app.render();
 		},
+		DetailAction::AskAiExplain(id) => {
+			if let Some(root) = git::root(app, *id) {
+				app.session.repos.ask_ai_explain(&root);
+			}
+			app.render();
+		},
+		DetailAction::SetDetailMode(id, mode) => {
+			if let Some(view) = git::view_mut(app, *id) {
+				view.inspector.mode = *mode;
+			}
+			if *mode == DetailMode::Explain
+				&& let Some(root) = git::root(app, *id)
+			{
+				let needs = app.session.repos.get(&root).is_some_and(|r| {
+					let sel = r.sel.commit();
+					!r.ai
+						.as_ref()
+						.is_some_and(|a| a.task == AiAsk::Explain && a.commit.as_deref() == sel)
+				});
+				if needs {
+					app.session.repos.ask_ai_explain(&root);
+				}
+			}
+			app.render();
+		},
 		DetailAction::JumpTo(id, commit) => {
+			peek::close_hover(app);
+			if let Some(origin) = Origin::block(app, *id)
+				&& dialog::guard_unsaved(app, &origin, dialog::AfterUnsaved::Jump {
+					target: commit.clone(),
+				}) {
+				app.render();
+				return true;
+			}
 			git::with_repo(app, *id, |repo, _| {
 				repo.close_file();
 				repo.jump(commit);
+			});
+			app.render();
+		},
+		DetailAction::JumpToWip(id) => {
+			if let Some(origin) = Origin::block(app, *id)
+				&& dialog::guard_unsaved(app, &origin, dialog::AfterUnsaved::ShowWip)
+			{
+				app.render();
+				return true;
+			}
+			git::with_repo(app, *id, |repo, _| {
+				repo.close_file();
+				repo.select_wip();
 			});
 			app.render();
 		},
@@ -100,17 +164,21 @@ fn handle_action(app: &mut Tern, act: &DetailAction) -> bool {
 			git::run(app, origin, op.clone());
 			app.render();
 		},
-		DetailAction::PhoneApplyStash(origin, index) => {
-			git::run(app, origin, Op::StashApply(*index));
-			crate::view::touch::haptic(app, crate::view::touch::Haptic::Success);
-			app.render();
+		DetailAction::CompareRange(origin, oldest, newest) => {
+			git::review::open(
+				app,
+				&origin.root,
+				Some(ReviewSource::Range { oldest: oldest.clone(), newest: newest.clone() }),
+			);
 		},
-		DetailAction::PhonePopStash(id, origin, index) => {
-			git::run(app, origin, Op::StashPop(*index));
+		DetailAction::PhonePopStash(id, origin, op) => {
+			git::run(app, origin, op.clone());
 			crate::view::touch::haptic(app, crate::view::touch::Haptic::Success);
 			git::phone_pop(app, *id, 1);
 		},
-		DetailAction::PhoneDropStash(id, index) => git::pages::drop_stash(app, *id, *index),
+		DetailAction::PhoneDropStash(id, index) => {
+			git::pages::drop_stash(app, *id, *index);
+		},
 		DetailAction::PhoneRunSuccess(origin, op) => {
 			git::run(app, origin, op.clone());
 			crate::view::touch::haptic(app, crate::view::touch::Haptic::Success);
@@ -136,7 +204,9 @@ fn handle_action(app: &mut Tern, act: &DetailAction) -> bool {
 			}
 		},
 		DetailAction::PushCommit(id, to) => git::pages::push_commit(app, *id, to),
-		DetailAction::OpenDialog(origin, form) => dialog::open(app, origin, form.clone()),
+		DetailAction::OpenDialog(origin, form) => {
+			dialog::open(app, origin, form.clone());
+		},
 		DetailAction::MoreRefs(id, sec) => more_refs(app, *id, *sec),
 		DetailAction::ToggleMore(id, body, more) => {
 			if let Some(m) = msg(app, *id) {
@@ -156,6 +226,7 @@ fn handle_action(app: &mut Tern, act: &DetailAction) -> bool {
 			app.render();
 		},
 		DetailAction::RangeCommitClick(id, commit) => {
+			peek::close_hover(app);
 			// On the phone the commit's page pushes over the range's.
 			if crate::view::phone::on(app) {
 				git::pages::push_commit(app, *id, commit);
@@ -164,8 +235,73 @@ fn handle_action(app: &mut Tern, act: &DetailAction) -> bool {
 			git::with_repo(app, *id, |repo, _| repo.select_commit(commit, false, false));
 			app.render();
 		},
+		DetailAction::StartReword(id) => start_inline_reword(app, *id),
+		DetailAction::RewordSummary(id, text) => {
+			if let Some(m) = msg(app, *id)
+				&& let Some(rw) = &mut m.reword
+			{
+				rw.summary.clone_from(text);
+				rw.dirty = true;
+			}
+			sync_reword_controls(app, *id);
+		},
+		DetailAction::RewordBody(id, text) => {
+			if let Some(m) = msg(app, *id)
+				&& let Some(rw) = &mut m.reword
+			{
+				rw.body.clone_from(text);
+				rw.dirty = true;
+			}
+			sync_reword_controls(app, *id);
+		},
+		DetailAction::CancelReword(id) => {
+			cancel_inline_reword(app, *id);
+		},
+		DetailAction::SubmitReword(id, origin, sha) => {
+			let valid = msg(app, *id).is_some_and(|m| {
+				m.reword
+					.as_ref()
+					.is_some_and(|rw| rw.sha == *sha && update_message_enabled(&rw.summary, &rw.body))
+			});
+			if !valid {
+				return true;
+			}
+			if let Some(rw) = msg(app, *id).and_then(|m| {
+				m.reword_focused = 0;
+				m.reword.take()
+			}) {
+				let (summary, body) = if rw.summary.trim().is_empty() {
+					let mut lines = rw.body.trim().lines();
+					let first = lines.next().unwrap_or_default().to_owned();
+					let rest = lines.collect::<Vec<_>>().join("\n");
+					(first, rest)
+				} else {
+					(rw.summary, rw.body)
+				};
+				git::run(app, origin, Op::RewordCommit { sha: sha.clone(), summary, body });
+				app.render();
+			}
+		},
 	}
 	true
+}
+
+/// Inline historical commit reword draft inside the Commit Detail message box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InlineReword {
+	/// Commit being reworded.
+	sha:      Oid,
+	/// Live summary draft.
+	summary:  String,
+	/// Live body draft.
+	body:     String,
+	/// Draft stamp for `TextField` / `TextArea`.
+	stamp:    u64,
+	/// Whether the draft was hydrated from full `CommitDetail` (vs. the
+	/// single-line graph summary while detail was still loading).
+	hydrated: bool,
+	/// Whether the user has edited summary or body yet.
+	dirty:    bool,
 }
 
 /// Shortest message box when dragged (px).
@@ -177,14 +313,29 @@ const MSG_MAX: f32 = 900.0;
 #[derive(Debug, Default)]
 pub struct MessageBox {
 	/// Height set by dragging the grip (kept across commits).
-	height: Option<f32>,
+	height:         Option<f32>,
 	/// Expanded to the full body.
-	open:   bool,
+	open:           bool,
 	/// Grip drag: pointer y, box height (px at the sheet's zoom) and the
 	/// zoom at press.
-	drag:   Option<(f32, f32, stencil_ui::Zoom)>,
+	drag:           Option<(f32, f32, stencil_ui::Zoom)>,
 	/// Ref pill pages past the first opened, and the commit they are of.
-	refs:   Option<(Oid, usize)>,
+	refs:           Option<(Oid, usize)>,
+	/// Inline historical reword draft (desktop only). One that was edited
+	/// outlives a look at another commit and shows again at its own.
+	reword:         Option<InlineReword>,
+	/// Monotonic stamp for opening inline reword drafts.
+	stamp:          u64,
+	/// Last inline reword stamp whose summary field was auto-focused.
+	reword_focused: u64,
+	/// Last mounted message section node, for in-place inline reword updates.
+	sec:            NodeId,
+	/// Last mounted header reword Pencil button, for syncing active state.
+	reword_btn:     NodeId,
+	/// Mounted reword summary character counter, patched in place on keystroke.
+	reword_chars:   NodeId,
+	/// Mounted reword submit button, patched in place on keystroke.
+	reword_save:    NodeId,
 }
 
 /// Ref pills the message shows before its `+N more` pill; each click on it
@@ -247,9 +398,126 @@ fn more_refs(app: &mut Tern, id: u64, sec: NodeId) {
 
 impl MessageBox {
 	/// Keep the user's height but start a new message collapsed.
-	pub const fn reset(&mut self) {
+	pub fn reset(&mut self) {
 		self.open = false;
 		self.drag = None;
+		self.reword.take_if(|rw| !rw.dirty);
+	}
+}
+
+/// Closes an active inline historical reword form inside block `id`'s
+/// inspector. Returns `true` if one was open.
+pub fn cancel_inline_reword(app: &mut Tern, id: u64) -> bool {
+	let was_open = git::view_mut(app, id).is_some_and(|view| {
+		let Some(super::Frame::Commit(c)) = &view.inspector.shown else {
+			return false;
+		};
+		let m = &mut view.inspector.msg;
+		m.reword.take_if(|rw| rw.sha == c.id).is_some()
+	});
+	if was_open {
+		remount_message(app, id);
+	}
+	was_open
+}
+
+/// Opens inline historical reword inside block `id`'s Commit Detail message
+/// section for the currently shown commit.
+pub fn start_inline_reword(app: &mut Tern, id: u64) {
+	if git::repo(app, id).is_some_and(|r| r.rebase.is_some()) {
+		return;
+	}
+	let Some(view) = git::view(app, id) else {
+		return;
+	};
+	if view.inspector.phone {
+		return;
+	}
+	let Some(super::Frame::Commit(c)) = &view.inspector.shown else {
+		return;
+	};
+	if c.stash.is_some() || c.descendants.is_none() {
+		return;
+	}
+	let (summary, body, hydrated) = match (&c.detail, &c.commit) {
+		(Some(d), _) => (d.0.subject.clone(), d.0.body.clone(), true),
+		(None, Some(commit)) => (commit.subject.clone(), commit.summary.clone(), false),
+		(None, None) => (String::new(), String::new(), false),
+	};
+	let sha = c.id.clone();
+	if let Some(m) = msg(app, id) {
+		// Asked for again, an open draft keeps its text and takes the focus.
+		if m.reword.as_ref().is_some_and(|rw| rw.sha == sha) {
+			m.reword_focused = 0;
+		} else {
+			m.stamp += 1;
+			m.reword =
+				Some(InlineReword { sha, summary, body, stamp: m.stamp, hydrated, dirty: false });
+		}
+	}
+	remount_message(app, id);
+}
+
+/// Re-patches block `id`'s message section in place when inline reword toggles
+/// or updates.
+fn remount_message(app: &mut Tern, id: u64) {
+	let Some((phone, sec, reword_btn, reword_sha)) = git::view(app, id).map(|v| {
+		(
+			v.inspector.phone,
+			v.inspector.msg.sec,
+			v.inspector.msg.reword_btn,
+			v.inspector.msg.reword.as_ref().map(|rw| rw.sha.clone()),
+		)
+	}) else {
+		return;
+	};
+	if sec == NodeId::default() || !app.ui.contains(sec) {
+		return;
+	}
+	let shown = git::view_mut(app, id).and_then(|v| v.inspector.shown.take());
+	if let Some(super::Frame::Commit(c)) = &shown
+		&& let Some(origin) = Origin::block(app, id)
+	{
+		let detail = c.detail.as_ref().map(|d| d.0.as_ref());
+		mount_message(app, id, sec, c, detail, &origin, phone);
+		if reword_btn != NodeId::default() && app.ui.contains(reword_btn) {
+			let active =
+				!phone && c.descendants.is_some() && reword_sha.as_deref() == Some(c.id.as_str());
+			app.ui.toggle_class(reword_btn, "on", active);
+			app.ui
+				.set_attr(reword_btn, "aria-pressed", if active { "true" } else { "false" });
+		}
+	}
+	if let Some(view) = git::view_mut(app, id) {
+		view.inspector.shown = shown;
+	}
+}
+
+/// Updates only the inline reword counter and submit button in place on
+/// keystroke instead of remounting the entire message section.
+fn sync_reword_controls(app: &mut Tern, id: u64) {
+	let Some((chars_node, save_node, left, can_save)) = git::view(app, id).and_then(|v| {
+		let m = &v.inspector.msg;
+		let rw = m.reword.as_ref()?;
+		Some((
+			m.reword_chars,
+			m.reword_save,
+			reword_chars_left(rw.summary.chars().count()),
+			update_message_enabled(&rw.summary, &rw.body),
+		))
+	}) else {
+		return;
+	};
+	if chars_node != NodeId::default() && app.ui.contains(chars_node) {
+		app.ui.set_text(chars_node, &left.to_string());
+		app.ui.toggle_class(chars_node, "over", left < 0);
+	}
+	if save_node != NodeId::default() && app.ui.contains(save_node) {
+		if can_save {
+			app.ui.remove_attr(save_node, "disabled");
+		} else {
+			app.ui.set_attr(save_node, "disabled", true);
+		}
 	}
 }
 
@@ -262,21 +530,32 @@ fn msg(app: &mut Tern, id: u64) -> Option<&mut MessageBox> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommitFrame {
 	/// The commit.
-	pub id: Oid,
+	pub id:       Oid,
 	/// Its detail, once loaded.
-	detail: Option<Same<CommitDetail>>,
+	detail:       Option<Same<CommitDetail>>,
 	/// Its graph row (refs, unpushed), when loaded.
-	commit: Option<Row>,
+	commit:       Option<Row>,
 	/// The stash entry it is.
-	stash:  Option<Stash>,
+	stash:        Option<Stash>,
 	/// It is `HEAD`.
-	head:   bool,
+	head:         bool,
+	/// Number of descendant commits above this commit on `HEAD`'s history
+	/// (`Some(0)` for `HEAD`, `Some(n)` for an ancestor, `None` if off-branch).
+	descendants:  Option<usize>,
 	/// The AI panel about it.
-	ai:     Option<AiPanel>,
-	/// Files as a tree.
-	tree:   bool,
+	ai:           Option<AiPanel>,
+	/// Active file-list display mode.
+	mode:         FileListMode,
+	/// Sort flat file lists by file name.
+	sort_by_name: bool,
+	/// Inline file filter text.
+	filter:       String,
+	/// Active inspector mode (`Details` vs `Explain`).
+	detail_mode:  DetailMode,
 	/// "All files".
-	all:    bool,
+	all:          bool,
+	/// Changed file count in the working tree (for the WIP quick-jump banner).
+	wip_files:    usize,
 }
 
 /// A graph row read through the shared snapshot, so a frame build copies no
@@ -311,8 +590,30 @@ impl std::fmt::Debug for Row {
 	}
 }
 
+/// Computes the reword-descendants count for `id` when no rebase is active.
+pub(super) fn descendants(repo: &RepoSession, id: &str) -> Option<usize> {
+	repo
+		.rebase
+		.is_none()
+		.then(|| {
+			repo
+				.snap
+				.head
+				.oid()
+				.and_then(|head| reword_descendants(&repo.snap.commits, head, id))
+		})
+		.flatten()
+}
+
 /// The frame for commit `id`.
-pub fn frame(repo: &RepoSession, id: &str, tree: bool) -> CommitFrame {
+pub fn frame(
+	repo: &RepoSession,
+	id: &str,
+	settings: &GitSettings,
+	filter: &str,
+	detail_mode: DetailMode,
+	descendants: Option<usize>,
+) -> CommitFrame {
 	CommitFrame {
 		id: id.to_owned(),
 		detail: repo
@@ -328,12 +629,16 @@ pub fn frame(repo: &RepoSession, id: &str, tree: bool) -> CommitFrame {
 			.map(|i| Row { snap: Rc::clone(&repo.snap), i }),
 		stash: repo.snap.stashes.iter().find(|s| s.target == id).cloned(),
 		head: repo.snap.head.oid() == Some(id),
-		ai: repo
-			.ai
-			.clone()
-			.filter(|a| a.commit.as_deref() == Some(id) && a.task != AiAsk::Compose),
-		tree,
+		descendants,
+		ai: repo.ai.clone().filter(|a| {
+			a.commit.as_deref() == Some(id) && !matches!(a.task, AiAsk::Compose | AiAsk::StashMessage)
+		}),
+		mode: settings.file_list_mode(),
+		sort_by_name: settings.file_sort_by_name,
+		filter: filter.to_owned(),
+		detail_mode,
 		all: repo.all_files,
+		wip_files: repo.snap.working.files.len(),
 	}
 }
 
@@ -362,9 +667,43 @@ pub fn mount(app: &mut Tern, id: u64, c: &CommitFrame, pill: Option<NodeId>) {
 	}
 
 	let detail = c.detail.as_ref().map(|d| d.0.as_ref());
+	if !phone && c.stash.is_none() && c.detail_mode == DetailMode::Explain {
+		let mut specs = vec![("commit_mode", Tag::Section), ("commit_msg", Tag::Section)];
+		if c.ai.is_some() {
+			specs.push(("commit_ai", Tag::Section));
+		} else {
+			specs.push(("commit_explain_empty", Tag::Section));
+		}
+		let slots = changes::reconcile_slots(&mut app.ui, scroll, &specs);
+		mount_mode_bar(&mut app.ui, id, slots[0], c.detail_mode);
+		mount_message(app, id, slots[1], c, detail, &origin, false);
+		if let Some(ai) = &c.ai {
+			mount_ai(app, id, slots[2], ai, c.id.as_str(), c.head, c.descendants);
+		} else {
+			ui!(patch &mut app.ui, slots[2] =>
+				<section class="ki-sec ki-ai">
+					<div class="ki-ai-body">
+						<button class="btn sm accent" on:click={DetailAction::AskAiExplain(id)}>
+							<i:sparkle/>{tr!("git.inspector_detail.explain_with_ai")}
+						</button>
+					</div>
+				</section>
+			);
+		}
+		return;
+	}
 	let has_people = detail.is_some() || c.commit.is_some();
 	let conflicts = detail.map_or(&[][..], |d| d.conflicts.as_slice());
-	let mut specs = vec![("commit_msg", Tag::Section)];
+	let show_mode = !phone && c.stash.is_none();
+	let show_wip_jump = !phone && c.wip_files > 0;
+	let mut specs = Vec::with_capacity(9);
+	if show_mode {
+		specs.push(("commit_mode", Tag::Section));
+	}
+	if show_wip_jump {
+		specs.push(("commit_wip_jump", Tag::Section));
+	}
+	specs.push(("commit_msg", Tag::Section));
 	if has_people {
 		specs.push(("commit_people", Tag::Section));
 	}
@@ -386,6 +725,12 @@ pub fn mount(app: &mut Tern, id: u64, c: &CommitFrame, pill: Option<NodeId>) {
 	let slots = changes::reconcile_slots(&mut app.ui, scroll, &specs);
 	let mut slots = slots.into_iter();
 	let mut next = || slots.next().expect("commit section");
+	if show_mode {
+		mount_mode_bar(&mut app.ui, id, next(), c.detail_mode);
+	}
+	if show_wip_jump {
+		mount_wip_jump(&mut app.ui, id, next(), c.wip_files);
+	}
 	mount_message(app, id, next(), c, detail, &origin, phone);
 	if let Some(d) = detail {
 		mount_people(app, next(), &d.author, &d.email, d.time, Some(d));
@@ -401,7 +746,7 @@ pub fn mount(app: &mut Tern, id: u64, c: &CommitFrame, pill: Option<NodeId>) {
 		mount_conflicts(app, next(), conflicts);
 	}
 	if !phone && let Some(ai) = &c.ai {
-		mount_ai(app, id, next(), ai, c.head);
+		mount_ai(app, id, next(), ai, c.id.as_str(), c.head, c.descendants);
 	}
 	if let Some(d) = detail {
 		let mut entries: Vec<Entry> = d.files.iter().map(Entry::committed).collect();
@@ -418,7 +763,7 @@ pub fn mount(app: &mut Tern, id: u64, c: &CommitFrame, pill: Option<NodeId>) {
 			);
 		}
 		let all = (!phone).then_some((c.all, c.all && d.tree.is_none()));
-		mount_files_head(app, id, next(), &entries, d.files.len(), all);
+		mount_files_head(app, id, next(), &entries, d.files.len(), &c.filter, all);
 		files::mount(app, Sheet::Block(id), next(), ListKind::Commit(c.id.clone()), entries);
 	} else {
 		mount_skeleton(app, next());
@@ -426,6 +771,27 @@ pub fn mount(app: &mut Tern, id: u64, c: &CommitFrame, pill: Option<NodeId>) {
 	if let Some(pill) = pill {
 		mount_pill(&mut app.ui, id, pill, c, detail, origin);
 	}
+}
+
+/// Quick-jump banner shown at the top of historical commit detail when the
+/// working tree has uncommitted changes.
+fn mount_wip_jump(doc: &mut Document, id: u64, sec: NodeId, count: usize) {
+	let label = tr!("git.inspector_detail.wip_files_changed", count = count);
+	ui!(patch doc, sec =>
+		<section class="ki-sec ki-wip-banner">
+			<button class="ki-wip-jump" on:click={DetailAction::JumpToWip(id)}>
+				<span class="ki-wj-ic"><i:diff/></span>
+				<span class="ki-wj-text">{label}</span>
+				<span class="ki-wj-go">{tr!("git.inspector_detail.view_changes")}<i:chev-r/></span>
+			</button>
+		</section>
+	);
+}
+
+/// `verb` on the stash entry `stash`, by its commit: its place in the stack
+/// moves when another one is pushed or popped meanwhile.
+fn stash_op(stash: &Stash, verb: StashVerb) -> Op {
+	Op::StashEntry { verb, index: stash.index, target: stash.target.clone() }
 }
 
 fn mount_message(
@@ -469,18 +835,60 @@ fn mount_message(
 			.and_then(|r| r.split_once(": "))
 			.map(|(b, _)| format!("on {b}"))
 	});
-	let stash_index = c.stash.as_ref().filter(|_| !phone).map(|s| s.index);
+	let stash_acts = c.stash.as_ref().filter(|_| !phone);
 	let local = c.commit.as_ref().is_some_and(|c| c.local);
 	let loading = c.ai.as_ref().is_some_and(|a| a.state == AiState::Loading);
 	let has_body = !body.trim().is_empty();
 	let mut subject_node = NodeId::default();
 	let mut body_node = NodeId::default();
 	let mut more = NodeId::default();
+	let mut reword_sum_node = NodeId::default();
+	let mut reword_body_node = NodeId::default();
+	let mut reword_chars_node = NodeId::default();
+	let mut reword_save_node = NodeId::default();
 	let mut ai_slot = None;
+	let reword_draft = if let Some(m) = msg(app, id) {
+		m.sec = sec;
+		if phone || c.descendants.is_none() {
+			if c.descendants.is_none() {
+				m.reword.take_if(|rw| rw.sha == c.id);
+			}
+			None
+		} else {
+			if let (Some(d), Some(rw)) = (detail, m.reword.as_mut())
+				&& rw.sha == c.id
+				&& !rw.hydrated
+				&& !rw.dirty
+			{
+				rw.summary.clone_from(&d.subject);
+				rw.body.clone_from(&d.body);
+				rw.hydrated = true;
+				m.stamp += 1;
+				rw.stamp = m.stamp;
+			}
+			m.reword.as_ref().filter(|rw| rw.sha == c.id).cloned()
+		}
+	} else {
+		None
+	};
 	let dragging = msg(app, id).is_some_and(|m| m.drag.is_some());
+	let reword_view = reword_draft.as_ref().map(|rw| {
+		(
+			rw,
+			reword_chars_left(rw.summary.chars().count()),
+			update_message_enabled(&rw.summary, &rw.body),
+			rw.sha.clone(),
+			origin.clone(),
+			origin.clone(),
+			rw.sha.clone(),
+		)
+	});
+	let has_refs = !refs.is_empty();
+	let has_stash_on = stash_on.is_some();
+	let show_refs = has_refs || has_stash_on || (phone && local);
 	ui!(patch &mut app.ui, sec =>
 		<section class="ki-sec ki-msg" class:gp-cmsg={phone}>
-			if !refs.is_empty() || stash_on.is_some() || (phone && local) {
+			if show_refs {
 				<div class="ki-refs">
 					for (base, kind_cls, text, icon) in pills, key = (kind_cls, text.clone()) {
 						<span class={format!("{base} {kind_cls}")}>
@@ -501,23 +909,26 @@ fn mount_message(
 					}
 				</div>
 			}
-			if let Some(index) = stash_index {
+			if let Some(stash) = stash_acts {
 				<div class="ki-stash-acts">
-					<button class="btn sm tint" title={tr!("git.inspector_detail.apply_the_stash_keeping_it")}
-						on:click={DetailAction::Run(origin.clone(), Op::StashApply(index))}>
+					<button class="btn sm tint"
+						title={tr!("git.inspector_detail.apply_the_stash_keeping_it")}
+						on:click={DetailAction::Run(origin.clone(), stash_op(stash, StashVerb::Apply))}>
 						<i:download/>{tr!("git.inspector_detail.apply")}
 					</button>
-					<button class="btn sm tint" title={tr!("git.inspector_detail.apply_the_stash_and_drop_it")}
-						on:click={DetailAction::Run(origin.clone(), Op::StashPop(index))}>
+					<button class="btn sm tint"
+						title={tr!("git.inspector_detail.apply_the_stash_and_drop_it")}
+						on:click={DetailAction::Run(origin.clone(), stash_op(stash, StashVerb::Pop))}>
 						<i:rewind/>{tr!("git.inspector_detail.pop")}
 					</button>
-					<button class="btn sm bad" title={tr!("git.inspector_detail.delete_the_stash")}
+					<button class="btn sm bad"
+						title={tr!("git.inspector_detail.delete_the_stash")}
 						on:click={DetailAction::OpenDialog(origin.clone(), Form::Confirm {
-							title:  tr!("git.inspector_detail.drop_stash", stash = format!("stash@{{{index}}}")),
+							title:  tr!("git.inspector_detail.drop_stash", stash = format!("stash@{{{}}}", stash.index)),
 							body:   tr!("git.inspector_detail.the_stashed_changes_are_deleted").into_owned(),
 							action: tr!("git.inspector_detail.drop_2").into_owned(),
 							danger: true,
-							op:     Op::StashDrop(index),
+							op:     stash_op(stash, StashVerb::Drop),
 						})}>
 						<i:trash/>{tr!("git.inspector_detail.drop")}
 					</button>
@@ -526,6 +937,81 @@ fn mount_message(
 			<h2 ref={&mut subject_node} class="ki-subject"/>
 			if !phone && local {
 				<div class="ki-local"><i:push/>{tr!("git.inspector_detail.not_pushed_yet")}</div>
+			}
+			if let Some((rw, left, can_save, rw_sha, rw_origin, key_origin, key_sha)) = reword_view {
+				<div class="ki-reword"
+					on:keydown={move |doc: &mut Document, ev: &mut Event| {
+						match ev.key {
+							Some(Key::Escape) => {
+								ev.prevent();
+								ev.stop();
+								doc.emit(ev.current, DetailAction::CancelReword(id));
+							},
+							Some(Key::Enter) if ev.mods.primary || ev.mods.secondary => {
+								ev.prevent();
+								ev.stop();
+								doc.emit(
+									ev.current,
+									DetailAction::SubmitReword(id, key_origin.clone(), key_sha.clone()),
+								);
+							},
+							_ => {},
+						}
+					}}>
+					<div class="ki-reword-top">
+						<span class="ki-reword-lbl">{tr!("git.rebase.reword_title")}</span>
+						<span ref={&mut reword_chars_node} class="kr-chars" class:over={left < 0}>{left.to_string()}</span>
+					</div>
+					if let Some(descendants) = c.descendants && descendants > 0 {
+						<div class="ki-reword-warn">
+							<i:warn/>
+							<span>{tr!("git.rebase.reword_downstream_warning", count = descendants)}</span>
+						</div>
+					}
+					<TextField
+						ref={&mut reword_sum_node}
+						props={TextField::default()
+							.value(rw.summary.as_str())
+							.key(rw.stamp)
+							.placeholder(tr!("git.rebase.summary_placeholder"))
+							.label(tr!("git.rebase.summary_placeholder"))}
+						on:action={move |doc, node, act: &FieldAction| match act {
+							FieldAction::Input(v) => {
+								doc.emit(node, DetailAction::RewordSummary(id, v.clone()))
+							},
+							FieldAction::Submit(_) => {
+								doc.emit(
+									node,
+									DetailAction::SubmitReword(id, rw_origin.clone(), rw_sha.clone()),
+								)
+							},
+							FieldAction::Escape => doc.emit(node, DetailAction::CancelReword(id)),
+						}}/>
+					<TextArea
+						ref={&mut reword_body_node}
+						props={TextArea::default()
+							.value(rw.body.as_str())
+							.key(rw.stamp)
+							.placeholder(tr!("git.rebase.description_placeholder"))
+							.label(tr!("git.rebase.description_placeholder"))
+							.spellcheck(false)
+							.min_rows(3)
+							.max_rows(8)
+							.submit_policy(SubmitPolicy::Never)}
+						on:action={move |doc, node, act: &TextAreaAction| {
+							let TextAreaAction::Input(v) = act;
+							doc.emit(node, DetailAction::RewordBody(id, v.clone()))
+						}}/>
+					<div class="ki-reword-acts">
+						<button class="btn sm" on:click={DetailAction::CancelReword(id)}>
+							{tr!("git.rebase.cancel")}
+						</button>
+						<button ref={&mut reword_save_node} class="btn sm accent" disabled={!can_save}
+							on:click={DetailAction::SubmitReword(id, origin.clone(), rw.sha.clone())}>
+							{tr!("git.rebase.update_message")}
+						</button>
+					</div>
+				</div>
 			}
 			if has_body {
 				<div class="ki-bodybox">
@@ -557,14 +1043,57 @@ fn mount_message(
 		</section>
 	);
 	code::set_text(&mut app.ui, subject_node, subject);
+	if let Some(m) = msg(app, id) {
+		m.reword_chars = reword_chars_node;
+		m.reword_save = reword_save_node;
+	}
 	if has_body {
 		code::set_text(&mut app.ui, body_node, body.trim_end());
 		sync_message(app, id, body_node, more);
 	} else if let Some(m) = msg(app, id) {
-		m.reset();
+		m.open = false;
+		m.drag = None;
 	}
 	if let (Some(ai_node), Some(ai)) = (ai_slot, &c.ai) {
-		mount_ai(app, id, ai_node, ai, c.head);
+		mount_ai(app, id, ai_node, ai, c.id.as_str(), c.head, c.descendants);
+	}
+	if reword_sum_node != NodeId::default()
+		&& let Some(input) = app
+			.ui
+			.component_state::<TextField>(reword_sum_node)
+			.map(|tf| tf.field().input)
+	{
+		menus::attach_text_field_menu(&mut app.ui, input, false);
+	}
+	if reword_body_node != NodeId::default()
+		&& let Some(input) = app
+			.ui
+			.component_state::<TextArea>(reword_body_node)
+			.map(|ta| ta.area().input)
+	{
+		menus::attach_text_field_menu(&mut app.ui, input, false);
+	}
+	if reword_sum_node != NodeId::default()
+		&& let Some(rw) = &reword_draft
+	{
+		let should_focus = msg(app, id).is_some_and(|m| m.reword_focused != rw.stamp);
+		if should_focus {
+			if let Some(m) = msg(app, id) {
+				m.reword_focused = rw.stamp;
+			}
+			let in_reword = app
+				.ui
+				.focused()
+				.is_some_and(|f| app.ui.closest(f, ".ki-reword").is_some());
+			if !in_reword
+				&& let Some(input) = app
+					.ui
+					.component_state::<TextField>(reword_sum_node)
+					.map(|tf| tf.field().input)
+			{
+				app.ui.focus(input);
+			}
+		}
 	}
 }
 
@@ -585,11 +1114,11 @@ fn mount_pill(
 			aria-label={tr!("git.inspector_detail.value_actions", value = short(&c.id))}>
 			if let Some(stash) = &c.stash {
 				<button class="gp-b tp-press tp-btn"
-					on:click={DetailAction::PhoneApplyStash(origin.clone(), stash.index)}>
+					on:click={DetailAction::PhoneRunSuccess(origin.clone(), stash_op(stash, StashVerb::Apply))}>
 					<i:download/>{tr!("git.inspector_detail.apply")}
 				</button>
 				<button class="gp-b gp-prim tp-press tp-btn"
-					on:click={DetailAction::PhonePopStash(id, origin, stash.index)}>
+					on:click={DetailAction::PhonePopStash(id, origin, stash_op(stash, StashVerb::Pop))}>
 					<i:rewind/>{tr!("git.inspector_detail.pop")}
 				</button>
 				<button class="gp-b gp-bad tp-press tp-btn"
@@ -697,7 +1226,35 @@ fn parents(d: &CommitDetail, stash: bool) -> &[Oid] {
 	}
 }
 
-/// The header's AI, jump-to-graph and copy actions.
+/// Details / Explain segmented switcher shown in its own strip below `.ki-head`
+/// so the header title and commit SHA chip never collide at narrow widths.
+fn mount_mode_bar(doc: &mut Document, id: u64, sec: NodeId, mode: DetailMode) {
+	let seg = Segmented::default()
+		.option("details", tr!("git.inspector_detail.details_tab"))
+		.option("explain", tr!("git.inspector_detail.explain_tab"))
+		.value(match mode {
+			DetailMode::Details => "details",
+			DetailMode::Explain => "explain",
+		});
+	ui!(patch doc, sec =>
+		<section class="ki-sec ki-mode-row">
+			<Segmented props={seg} class="ki-seg ki-mode-seg"
+				aria-label={tr!("git.inspector_detail.panel_mode")}
+				on:action={move |doc, node, act: &SegmentedAction| {
+					let SegmentedAction::Select(val) = act;
+					let next = if val == "explain" {
+						DetailMode::Explain
+					} else {
+						DetailMode::Details
+					};
+					doc.emit(node, DetailAction::SetDetailMode(id, next));
+					true
+				}}/>
+		</section>
+	);
+}
+
+/// The header's reword, AI, jump-to-graph and copy actions.
 fn mount_head_actions(app: &mut Tern, id: u64, acts: NodeId, c: &CommitFrame) {
 	let loading = c.ai.as_ref().is_some_and(|a| a.state == AiState::Loading);
 	let local = c.commit.as_ref().is_some_and(|c| c.local);
@@ -707,8 +1264,24 @@ fn mount_head_actions(app: &mut Tern, id: u64, acts: NodeId, c: &CommitFrame) {
 		tr!("git.inspector_detail.explain_this_commit_with_ai")
 	};
 	let show_jump = c.stash.is_none() && c.commit.is_some();
+	let show_reword = c.stash.is_none() && c.descendants.is_some();
+	let reword_open = show_reword
+		&& git::view(app, id)
+			.and_then(|v| v.inspector.msg.reword.as_ref())
+			.is_some_and(|rw| rw.sha == c.id);
+	let mut reword_btn = NodeId::default();
 	ui!(patch &mut app.ui, acts =>
 		<div class="ki-hacts">
+			if show_reword {
+				<button ref={&mut reword_btn} class="icon-btn ki-reword-btn"
+					class:on={reword_open}
+					aria-pressed={if reword_open { "true" } else { "false" }}
+					title={tr!("git.rebase.reword_commit")}
+					aria-label={tr!("git.rebase.reword_commit")}
+					on:click={DetailAction::StartReword(id)}>
+					<i:pen/>
+				</button>
+			}
 			<button class="icon-btn ki-ai-btn" class:busy={loading} title={ai_title.as_ref()}
 				aria-label={ai_title.as_ref()} on:click={DetailAction::AskAiCommit(id)}>
 				<i:sparkle/>
@@ -728,6 +1301,9 @@ fn mount_head_actions(app: &mut Tern, id: u64, acts: NodeId, c: &CommitFrame) {
 			</button>
 		</div>
 	);
+	if let Some(m) = msg(app, id) {
+		m.reword_btn = reword_btn;
+	}
 }
 
 fn start_drag(doc: &mut Document, ev: &mut Event, id: u64, body: NodeId) {
@@ -850,25 +1426,38 @@ fn mount_people(
 			.avatars
 			.request(&app.session.repos, &d.committer_email);
 	}
+	let co_authors: Vec<_> = detail.map_or_default(|d| {
+		d.co_authors
+			.iter()
+			.filter(|co| !co.email.eq_ignore_ascii_case(email))
+			.cloned()
+			.collect()
+	});
+	for co in &co_authors {
+		app.git.avatars.request(&app.session.repos, &co.email);
+	}
 	let images = app.git.avatars.images();
-	let when = tr!(
-		"git.inspector_detail.value_value2_ago",
-		value = fmt::date(time),
-		value2 = stencil_time::ago(fmt::now(), time, stencil_time::Format::COMPACT)
-	);
+	let now = fmt::now();
+	let date = fmt::date(time);
+	let ago = stencil_time::ago(now, time, stencil_time::Format::COMPACT);
+	let when = if now.saturating_sub(time) < 60 || ago == "now" {
+		format!("{date} · {ago}")
+	} else {
+		tr!("git.inspector_detail.value_value2_ago", value = &date, value2 = &ago)
+	};
 	ui!(patch &mut app.ui, sec =>
 		<section class="ki-sec ki-people">
 			<div class="ki-person">
 				<AuthorAvatar name={author} email={email} class="lg" images={images.clone()}/>
 				<div class="who">
 					<div class="nm"><b>{author}</b><span class="em">{email}</span></div>
-					<div class="when" title={fmt::date(time)}>{when}</div>
+					<div class="when" title={date}>{when}</div>
 				</div>
 			</div>
 			if let Some(d) = committer {
 				<div class="ki-committer">
 					<span class="k">{tr!("git.inspector_detail.committed_by")}</span>
-					<AuthorAvatar name={d.committer.clone()} email={d.committer_email.clone()} class="sm" images={images}/>
+					<AuthorAvatar name={d.committer.clone()} email={d.committer_email.clone()} class="sm" images={images.clone()}/>
 					<span class="v" title={format!("{} <{}>", d.committer, d.committer_email)}>
 						<b>{&d.committer}</b>{format!(" · {}", fmt::date(d.commit_time))}
 					</span>
@@ -879,11 +1468,25 @@ fn mount_people(
 					<span class="v">{fmt::date(d.commit_time)}</span>
 				</div>
 			}
+			if !co_authors.is_empty() {
+				<div class="ki-coauthors">
+					<span class="k">{tr!("git.inspector_detail.co_authored_by")}</span>
+					<div class="list">
+						for co in co_authors, key = co.email.clone() {
+							<div class="ki-coauthor">
+								<AuthorAvatar name={co.name.clone()} email={co.email.clone()} class="sm" images={images.clone()}/>
+								<b>{co.name}</b>
+								<span class="em">{co.email}</span>
+							</div>
+						}
+					</div>
+				</div>
+			}
 		</section>
 	);
 }
 
-/// The SHA and parents.
+/// The SHA, signature badge, and parents (with passive commit hover cards).
 fn mount_meta(app: &mut Tern, id: u64, sec: NodeId, d: &CommitDetail, stash: bool) {
 	let shown = parents(d, stash);
 	let parent_label = if stash {
@@ -898,6 +1501,34 @@ fn mount_meta(app: &mut Tern, id: u64, sec: NodeId, d: &CommitDetail, stash: boo
 			<div class="ki-kv">
 				<span class="k">{tr!("git.inspector_detail.sha")}</span>
 				<span class="v sha">{&d.id}</span>
+				if let Some(sig) = &d.signature {
+					<button class={format!("git-sig {}", peek::sig_tone(sig.status))}
+						aria-label={peek::sig_title(sig.status)}
+						title={peek::sig_title(sig.status)}
+						on:click={{
+							let sig = sig.clone();
+							move |doc: &mut Document, ev: &mut Event| {
+								ev.stop();
+								let anchor = ev.current;
+								let sig = sig.clone();
+								crate::view::defer(doc, move |app| peek::open_signature(app, anchor, &sig));
+							}
+						}}
+						on:pointerenter={{
+							let sig = sig.clone();
+							move |doc: &mut Document, ev: &mut Event| {
+								let anchor = ev.current;
+								let sig = sig.clone();
+								crate::view::defer_tracked(doc, move |app| peek::hover_signature(app, anchor, sig));
+							}
+						}}
+						on:pointerleave={|doc: &mut Document, ev: &mut Event| {
+							let anchor = ev.current;
+							crate::view::defer_tracked(doc, move |app| peek::leave_signature(app, anchor));
+						}}>
+						<i:{peek::sig_icon(sig.status)}/>
+					</button>
+				}
 				<button class="ki-mini" title={tr!("git.inspector_detail.copy_sha")}
 					aria-label={tr!("git.inspector_detail.copy_sha")}
 					on:click={DetailAction::Copy(d.id.clone())}>
@@ -911,8 +1542,22 @@ fn mount_meta(app: &mut Tern, id: u64, sec: NodeId, d: &CommitDetail, stash: boo
 						<span class="ki-none">{tr!("git.inspector_detail.none_root_commit")}</span>
 					} else {
 						for p in shown, key = p.clone() {
-							<button class="ki-sha" title={tr!("git.inspector_detail.jump_to_p", p = p)}
-								on:click={DetailAction::JumpTo(id, p.clone())}>
+							<button class="ki-sha"
+								on:click={DetailAction::JumpTo(id, p.clone())}
+								on:pointerenter={{
+									let sha = p.clone();
+									move |doc: &mut Document, ev: &mut Event| {
+										let anchor = ev.current;
+										let sha = sha.clone();
+										crate::view::defer_tracked(doc, move |app| {
+											peek::hover_commit_repo(app, id, &sha, anchor);
+										});
+									}
+								}}
+								on:pointerleave={|doc: &mut Document, ev: &mut Event| {
+									let anchor = ev.current;
+									crate::view::defer_tracked(doc, move |app| peek::leave_hover(app, anchor));
+								}}>
 								<i:commit/>{short(p)}
 							</button>
 						}
@@ -938,12 +1583,26 @@ fn mount_conflicts(app: &mut Tern, sec: NodeId, conflicts: &[String]) {
 }
 
 /// The AI panel: spinner, explanation, proposed message or error.
-fn mount_ai(app: &mut Tern, id: u64, sec: NodeId, ai: &AiPanel, head: bool) {
+fn mount_ai(
+	app: &mut Tern,
+	id: u64,
+	sec: NodeId,
+	ai: &AiPanel,
+	sha: &str,
+	head: bool,
+	descendants: Option<usize>,
+) {
 	let title = match ai.task {
 		AiAsk::Explain => tr!("git.inspector_detail.explanation"),
-		AiAsk::Recompose | AiAsk::Compose => tr!("git.inspector_detail.suggested_message"),
+		AiAsk::Recompose | AiAsk::Compose | AiAsk::StashMessage => {
+			tr!("git.inspector_detail.suggested_message")
+		},
 	};
-	let origin = if head { Origin::block(app, id) } else { None };
+	let origin = if head || descendants.is_some() {
+		Origin::block(app, id)
+	} else {
+		None
+	};
 	ui!(patch &mut app.ui, sec =>
 		<section class="ki-sec ki-ai">
 			<div class="ki-ai-head">
@@ -982,21 +1641,39 @@ fn mount_ai(app: &mut Tern, id: u64, sec: NodeId, ai: &AiPanel, head: bool) {
 							if !body.trim().is_empty() { <pre class="bd">{body}</pre> }
 							<div class="acts">
 								if let Some(o) = origin {
-									<button class="btn sm accent" title={tr!("git.inspector_detail.reword_head_with_this_message")}
-										on:click={DetailAction::Run(o, Op::Reword {
-											summary: summary.clone(), body: body.clone(),
+									<button class="btn sm accent"
+										title={if head {
+											tr!("git.inspector_detail.reword_head_tip")
+										} else {
+											tr!("git.inspector_detail.reword_commit_tip")
+										}}
+										on:click={DetailAction::Run(o, if head {
+											Op::Reword { summary: summary.clone(), body: body.clone() }
+										} else {
+											Op::RewordCommit {
+												sha:     sha.to_owned(),
+												summary: summary.clone(),
+												body:    body.clone(),
+											}
 										})}>
-										<i:check/>{tr!("git.inspector_detail.apply")}
+										<i:check/>
+										if head {
+											{tr!("git.inspector_detail.reword_head")}
+										} else {
+											{tr!("git.inspector_detail.reword_commit")}
+										}
 									</button>
 								}
-								<button class="btn sm" on:click={DetailAction::Copy(if body.trim().is_empty() {
+								<button class="btn sm"
+									title={tr!("git.inspector_detail.copy_suggested_tip")}
+									on:click={DetailAction::Copy(if body.trim().is_empty() {
 									summary.clone()
 								} else {
 									format!("{summary}\n\n{body}")
 								})}>
 									<i:copy/>{tr!("git.inspector_detail.copy")}
 								</button>
-								if !head {
+								if !head && descendants.is_none() {
 									<span class="note">{tr!("git.inspector_detail.only_head_can_be_reworded_here")}</span>
 								}
 							</div>
@@ -1011,18 +1688,21 @@ fn mount_ai(app: &mut Tern, id: u64, sec: NodeId, ai: &AiPanel, head: bool) {
 	);
 }
 
-/// The files header: title and count, the list toggles, then the counts
-/// by change kind. `all` is the All files toggle state and whether the tree
-/// is still loading (`None`: no toggle).
+/// The files header: title and count, the list toggles, inline filter, then the
+/// counts by change kind. `all` is the All files toggle state and whether the
+/// tree is still loading (`None`: no toggle).
 fn mount_files_head(
 	app: &mut Tern,
 	id: u64,
 	sec: NodeId,
 	entries: &[Entry],
 	changed: usize,
+	filter: &str,
 	all: Option<(bool, bool)>,
 ) {
+	let phone = crate::view::phone::on(app);
 	let mut mode_slot = NodeId::default();
+	let mut filter_slot = None;
 	let mut counts = NodeId::default();
 	ui!(patch &mut app.ui, sec =>
 		<section class="ki-sec ki-fsec">
@@ -1042,10 +1722,17 @@ fn mount_files_head(
 					<span ref={&mut mode_slot}/>
 				</span>
 			</div>
+			if !phone {
+				<div ref={&mut filter_slot}/>
+			}
 			<div ref={&mut counts} class="ki-counts"/>
 		</section>
 	);
-	files::mount_mode(app, mode_slot, false);
+	files::mount_mode(app, mode_slot, true);
+	if let Some(slot) = filter_slot {
+		let (matched, total) = files::filter_count(entries, filter);
+		files::mount_filter(app, Sheet::Block(id), slot, matched, total);
+	}
 	files::mount_counts(app, counts, entries, None);
 }
 
@@ -1060,52 +1747,157 @@ fn mount_skeleton(app: &mut Tern, sec: NodeId) {
 
 // ------------------------------------------------------------------ range
 
-/// What a range frame shows.
+/// What a multi-commit range or non-contiguous batch frame shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RangeFrame {
 	/// Selected ids, newest first.
-	pub ids: Vec<Oid>,
-	/// The combined detail, once loaded.
-	range:   Option<Same<RangeDetail>>,
+	pub ids:         Vec<Oid>,
+	/// The combined detail (range or batch), once loaded.
+	range:           Option<Same<RangeDetail>>,
 	/// The selected commits' graph rows.
-	commits: Vec<Commit>,
-	/// Files as a tree.
-	tree:    bool,
+	commits:         Vec<Commit>,
+	/// Active file-list display mode.
+	mode:            FileListMode,
+	/// Sort flat file lists by file name.
+	sort_by_name:    bool,
+	/// Inline file filter text.
+	filter:          String,
+	/// Changed file count in the working tree (for the WIP quick-jump banner).
+	wip_files:       usize,
+	/// Whether the selected commits are contiguous in the graph.
+	contiguous:      bool,
+	/// Whether the selection is a valid linear chain at `HEAD` that can be
+	/// squashed.
+	can_squash:      bool,
+	/// Whether cherry-picking the selected commits is applicable.
+	can_cherry_pick: bool,
 }
 
 /// The frame for the selected `ids`.
-pub fn range_frame(repo: &RepoSession, ids: &[Oid], tree: bool) -> RangeFrame {
-	let newest = ids.first().map(String::as_str);
-	let oldest = ids.last().map(String::as_str);
+pub fn range_frame(
+	repo: &RepoSession,
+	ids: &[Oid],
+	settings: &GitSettings,
+	filter: &str,
+) -> RangeFrame {
+	let head = repo.snap.head.oid();
+	let snap_commits = &repo.snap.commits;
+	let indices: Vec<Option<usize>> = if ids.is_empty() {
+		Vec::new()
+	} else if ids.len() > 4 {
+		let needed: HashSet<&str> = ids.iter().map(String::as_str).collect();
+		let mut pos_by_id: HashMap<&str, usize> =
+			HashMap::with_capacity_and_hasher(needed.len(), Default::default());
+		for (idx, commit) in snap_commits.iter().enumerate() {
+			if needed.contains(commit.id.as_str()) {
+				pos_by_id.entry(commit.id.as_str()).or_insert(idx);
+				if pos_by_id.len() == needed.len() {
+					break;
+				}
+			}
+		}
+		ids.iter()
+			.map(|id| pos_by_id.get(id.as_str()).copied())
+			.collect()
+	} else {
+		let mut found = vec![None; ids.len()];
+		let mut remaining = ids.len();
+		for (idx, commit) in snap_commits.iter().enumerate() {
+			for (slot, id) in ids.iter().enumerate() {
+				if found[slot].is_none() && commit.id == *id {
+					found[slot] = Some(idx);
+					remaining -= 1;
+				}
+			}
+			if remaining == 0 {
+				break;
+			}
+		}
+		found
+	};
+	let contiguous = indices.len() >= 2
+		&& indices.first().copied().flatten().is_some_and(|start| {
+			indices
+				.iter()
+				.enumerate()
+				.all(|(offset, &at)| start.checked_add(offset) == at)
+		});
+	let can_squash = ids.len() >= 2
+		&& !repo.snap.working.is_dirty()
+		&& head == Some(ids[0].as_str())
+		&& indices.windows(2).enumerate().all(|(i, pair)| {
+			pair[0].is_some_and(|idx| {
+				let commit = &snap_commits[idx];
+				commit.parents.len() == 1 && commit.parents[0] == ids[i + 1]
+			})
+		})
+		&& indices
+			.last()
+			.copied()
+			.flatten()
+			.is_some_and(|idx| snap_commits[idx].parents.len() == 1);
+	let range = repo.range.as_ref().and_then(|r| {
+		let matches = if contiguous {
+			r.ids.is_empty()
+				&& ids.first().is_some_and(|newest| r.newest == *newest)
+				&& ids.last().is_some_and(|oldest| r.oldest == *oldest)
+		} else {
+			r.ids == ids
+		};
+		matches.then(|| Same(Rc::clone(r)))
+	});
+	let commits = indices
+		.iter()
+		.filter_map(|&idx| idx.map(|i| snap_commits[i].clone()))
+		.collect();
 	RangeFrame {
 		ids: ids.to_vec(),
-		range: repo
-			.range
-			.as_ref()
-			.filter(|r| Some(r.newest.as_str()) == newest && Some(r.oldest.as_str()) == oldest)
-			.map(|r| Same(Rc::clone(r))),
-		commits: ids
-			.iter()
-			.filter_map(|id| repo.snap.commits.iter().find(|c| &c.id == id).cloned())
-			.collect(),
-		tree,
+		range,
+		commits,
+		mode: settings.file_list_mode(),
+		sort_by_name: settings.file_sort_by_name,
+		filter: filter.to_owned(),
+		wip_files: repo.snap.working.files.len(),
+		contiguous,
+		can_squash,
+		can_cherry_pick: !ids.is_empty() && ids.iter().all(|id| head != Some(id.as_str())),
 	}
 }
 
-/// Mounts a range's header and body into block `id`'s inspector.
+/// Default squashed commit message `(summary, body)` from selected commits
+/// (oldest first).
+pub(in crate::view::git) fn squash_prefill(commits: &[Commit]) -> (String, String) {
+	let mut ordered = commits.iter().rev();
+	let summary = ordered.next().map_or_default(|c| c.subject.clone());
+	let body = ordered
+		.map(|c| c.subject.as_str())
+		.filter(|s| !s.is_empty())
+		.collect::<Vec<_>>()
+		.join("\n\n");
+	(summary, body)
+}
+
+/// Mounts a range's or batch's header and body into block `id`'s inspector.
 pub fn mount_range(app: &mut Tern, id: u64, f: &RangeFrame) {
-	let Some(scroll) = git::view(app, id).map(|v| v.inspector.panel.lists.scroll) else {
+	let (Some(origin), Some(scroll)) =
+		(Origin::block(app, id), git::view(app, id).map(|v| v.inspector.panel.lists.scroll))
+	else {
 		return;
 	};
 	let n = f.ids.len();
 	let (newest, oldest) = (f.ids[0].clone(), f.ids[n - 1].clone());
 	let span = format!("{}..{}", short(&oldest), short(&newest));
+	let head_tag = if f.contiguous {
+		span.clone()
+	} else {
+		tr!("git.inspector_detail.batch").into_owned()
+	};
 	super::mount_head(
 		app,
 		id,
 		Icon::Layers,
 		&tr!("git.inspector_detail.n_commits", n = n),
-		&span,
+		&head_tag,
 		HeadActions::Range,
 	);
 	let authors: HashSet<&str> = f.commits.iter().map(|c| c.email.as_str()).collect();
@@ -1119,33 +1911,87 @@ pub fn mount_range(app: &mut Tern, id: u64, f: &RangeFrame) {
 	} else {
 		format!("{} – {}", fmt::short_date(first, now), fmt::short_date(last, now))
 	};
+	let cherry_ids: Vec<Oid> = f.ids.iter().rev().cloned().collect();
+	let (squash_summary, squash_body) = squash_prefill(&f.commits);
+	let phone = crate::view::phone::on(app);
+	let has_acts = !phone && (f.can_cherry_pick || f.can_squash || f.contiguous);
 	for c in &f.commits {
 		app.git.avatars.request(&app.session.repos, &c.email);
 	}
 	let images = app.git.avatars.images();
-	let mut specs = vec![("range_msg", Tag::Section)];
+	let show_wip_jump = !phone && f.wip_files > 0;
+	let mut specs = Vec::with_capacity(4);
+	if show_wip_jump {
+		specs.push(("range_wip_jump", Tag::Section));
+	}
+	specs.push(("range_msg", Tag::Section));
 	if f.range.is_some() {
 		specs.push(("range_fhead", Tag::Section));
 		specs.push(("range_list", Tag::Div));
 	} else {
 		specs.push(("range_skel", Tag::Section));
 	}
-	let slots = changes::reconcile_slots(&mut app.ui, scroll, &specs);
-	let range_sec = slots[0];
+	let mut slots = changes::reconcile_slots(&mut app.ui, scroll, &specs).into_iter();
+	if show_wip_jump {
+		mount_wip_jump(&mut app.ui, id, slots.next().expect("wip jump"), f.wip_files);
+	}
+	let range_sec = slots.next().expect("range msg");
 	ui!(patch &mut app.ui, range_sec =>
 		<section class="ki-sec ki-msg ki-range">
 			<h2 class="ki-subject">{tr!("git.inspector_detail.n_commits_selected", n = n)}</h2>
 			<div class="ki-range-meta">
-				<span>{span}</span>
-				<span class="dot">"·"</span>
+				if f.contiguous {
+					<span>{span}</span>
+					<span class="dot">"·"</span>
+				}
 				<span>{tr!("git.inspector_detail.count_plural_one_author_other_authors", count = authors.len())}</span>
 				<span class="dot">"·"</span>
 				<span>{when}</span>
 			</div>
+			if has_acts {
+				<div class="ki-range-acts">
+					if f.can_cherry_pick {
+						<button class="btn sm tint"
+							on:click={DetailAction::Run(origin.clone(), Op::CherryPickMany(cherry_ids))}>
+							<i:cherry/>{tr!("git.inspector_detail.cherry_pick_selected")}
+						</button>
+					}
+					if f.can_squash {
+						<button class="btn sm"
+							on:click={DetailAction::OpenDialog(origin.clone(), Form::Squash {
+								oldest: oldest.clone(),
+								newest: newest.clone(),
+								count: n,
+								summary: squash_summary,
+								body: squash_body,
+							})}>
+							<i:layers/>{tr!("git.inspector_detail.squash")}
+						</button>
+					}
+					if f.contiguous {
+						<button class="btn sm"
+							on:click={DetailAction::CompareRange(origin, oldest.clone(), newest.clone())}>
+							<i:diff/>{tr!("git.inspector_detail.compare")}
+						</button>
+					}
+				</div>
+			}
 			<div class="ki-commits">
 				for c in &f.commits, key = c.id.clone() {
-					<button class="ki-crow" title={c.subject.as_str()}
-						on:click={DetailAction::RangeCommitClick(id, c.id.clone())}>
+					<button class="ki-crow"
+						on:click={DetailAction::RangeCommitClick(id, c.id.clone())}
+						on:pointerenter={{
+							let hover = HoverCommit::from_commit(c);
+							move |doc: &mut Document, ev: &mut Event| {
+								let anchor = ev.current;
+								let hover = hover.clone();
+								crate::view::defer_tracked(doc, move |app| peek::hover_commit(app, anchor, hover));
+							}
+						}}
+						on:pointerleave={|doc: &mut Document, ev: &mut Event| {
+							let anchor = ev.current;
+							crate::view::defer_tracked(doc, move |app| peek::leave_hover(app, anchor));
+						}}>
 						<AuthorAvatar name={c.author.as_str()} email={c.email.as_str()} class="sm" images={images.clone()}/>
 						<code::Subject props={("s", c.subject.as_str())}/>
 						<span class="h">{short(&c.id)}</span>
@@ -1156,11 +2002,44 @@ pub fn mount_range(app: &mut Tern, id: u64, f: &RangeFrame) {
 	);
 	match &f.range {
 		Some(range) => {
-			let entries: Vec<Entry> = range.0.files.iter().map(Entry::committed).collect();
-			mount_files_head(app, id, slots[1], &entries, entries.len(), None);
-			files::mount(app, Sheet::Block(id), slots[2], ListKind::Range { oldest, newest }, entries);
+			let entries: Vec<Entry> = if f.contiguous {
+				range.0.files.iter().map(Entry::committed).collect()
+			} else {
+				range
+					.0
+					.files
+					.iter()
+					.enumerate()
+					.map(|(i, file)| {
+						let mut entry = Entry::committed(file);
+						entry.commit = range.0.file_commits.get(i).cloned();
+						entry
+					})
+					.collect()
+			};
+			mount_files_head(
+				app,
+				id,
+				slots.next().expect("range files head"),
+				&entries,
+				entries.len(),
+				&f.filter,
+				None,
+			);
+			let list_kind = if f.contiguous {
+				ListKind::Range { oldest, newest }
+			} else {
+				ListKind::Batch(f.ids.clone())
+			};
+			files::mount(
+				app,
+				Sheet::Block(id),
+				slots.next().expect("range files list"),
+				list_kind,
+				entries,
+			);
 		},
-		None => mount_skeleton(app, slots[1]),
+		None => mount_skeleton(app, slots.next().expect("range skeleton")),
 	}
 }
 
@@ -1233,6 +2112,8 @@ mod tests {
 			parents: Vec::new(),
 			refs,
 			local: false,
+			signature: None,
+			co_authors: Vec::new(),
 		};
 		let snap = |refs| Rc::new(Snapshot { commits: vec![commit(refs)], ..Snapshot::default() });
 		let old = Row { snap: snap(Vec::new()), i: 0 };

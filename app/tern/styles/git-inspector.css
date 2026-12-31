@@ -23,13 +23,70 @@
 		}
 		.gb.insp-open & {
 			display: flex;
-			animation: gbInspIn 0.32s var(--out);
+			animation: gbInspIn 0.25s var(--out);
 		}
+		html:not(.tn-phone) .gb.insp-open.insp-bottom & {
+			width: auto;
+			height: var(--insp-h, 340px);
+			min-height: 220px;
+			box-shadow: inset 0 1px 0 var(--l2);
+			animation: gbInspBottomIn 0.25s var(--out);
+		}
+	}
+	html:not(.tn-phone) .gb.insp-bottom .gb-main {
+		flex-direction: column;
+	}
+	html:not(.tn-phone)
+		.gb.insp-open.insp-bottom
+		.gb-inspector
+		> .ki.ki-wip:has(> .ki-foot > .ki-composer) {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) 320px;
+		grid-template-rows: auto minmax(0, 1fr);
+		> .ki-head {
+			grid-column: 1 / -1;
+			grid-row: 1;
+		}
+		> .ki-scroll {
+			grid-column: 1;
+			grid-row: 2;
+			min-width: 0;
+			min-height: 0;
+		}
+		> .ki-foot {
+			grid-column: 2;
+			grid-row: 2;
+			min-height: 0;
+			overflow-y: auto;
+			box-shadow: inset 1px 0 0 var(--l1);
+			.ki-composer {
+				flex: 1;
+				box-shadow: none;
+			}
+			.ki-cm-act,
+			.ki-op-bar {
+				margin-top: auto;
+			}
+		}
+		> .kit-bar-host {
+			top: 36px;
+			right: 320px;
+		}
+	}
+	.gb.resizing,
+	.gb.resizing * {
+		user-select: none;
 	}
 	@keyframes gbInspIn {
 		from {
 			opacity: 0;
 			transform: translateX(14px);
+		}
+	}
+	@keyframes gbInspBottomIn {
+		from {
+			opacity: 0;
+			transform: translateY(14px);
 		}
 	}
 	/* the sheet's content follows the font size (view/zoom.rs); the aside keeps the dragged width in window px */
@@ -73,6 +130,28 @@
 			&.dragging::after {
 				opacity: 1;
 				transition: opacity 0s;
+			}
+		}
+		html:not(.tn-phone) .gb.insp-open.insp-bottom & {
+			width: auto;
+			height: 0;
+			cursor: row-resize;
+			&::before {
+				top: -3px;
+				bottom: auto;
+				left: 0;
+				right: 0;
+				width: auto;
+				height: 7px;
+				cursor: row-resize;
+			}
+			&::after {
+				top: 0;
+				bottom: auto;
+				left: 0;
+				right: 0;
+				width: auto;
+				height: 1px;
 			}
 		}
 	}
@@ -296,9 +375,10 @@
 		.ki-eyebrow {
 			flex: 1;
 			min-width: 0;
+			overflow: hidden;
 			display: flex;
 			align-items: center;
-			gap: 7px;
+			gap: 6px;
 			font-size: 13px;
 			font-weight: 500;
 			color: var(--t2);
@@ -311,6 +391,10 @@
 			}
 			.lbl {
 				color: var(--t1);
+				overflow: hidden;
+				text-overflow: ellipsis;
+				min-width: 0;
+				flex: 0 1 auto;
 			}
 			.tag {
 				font: 11px var(--sans);
@@ -321,6 +405,7 @@
 				overflow: hidden;
 				text-overflow: ellipsis;
 				min-width: 0;
+				flex: 0 1 auto;
 			}
 		}
 		.ki-hacts {
@@ -339,10 +424,18 @@
 				background: var(--fill-2);
 				color: var(--t1);
 			}
+			&.on {
+				background: var(--row-cur);
+				color: var(--accent-ink);
+				box-shadow: inset 0 0 0 1px var(--accent-border);
+			}
 			.ico {
 				width: 14px;
 				height: 14px;
 			}
+		}
+		.ki-reword .fld-area-input {
+			font-family: var(--sans);
 		}
 		/* ink at rest; --live only while it works */
 		.ki-ai-btn {
@@ -424,7 +517,8 @@
 		}
 	}
 
-	/* spinner */
+	/* spinner: desktop 250ms flash guard so fast ops never flash a spinner;
+	   phone keeps immediate feedback (e.g. .kp-cm-go.busy .ki-spin) */
 	.ki .ki-spin {
 		display: inline-block;
 		width: 11px;
@@ -434,6 +528,22 @@
 		border-top-color: var(--accent);
 		animation: kiSpin 0.8s linear infinite;
 		flex: none;
+	}
+	html:not(.tn-phone) .ki .ki-spin {
+		opacity: 0;
+		animation:
+			kiSpin 0.8s linear 250ms infinite,
+			kiSpinShow 120ms var(--ease) 250ms forwards;
+	}
+	@keyframes kiSpinShow {
+		to {
+			opacity: 1;
+		}
+	}
+	@keyframes kiIconHide {
+		to {
+			opacity: 0;
+		}
 	}
 	@keyframes kiSpin {
 		to {
@@ -701,6 +811,43 @@
 				color: var(--t2);
 			}
 		}
+		.ki-coauthors {
+			display: flex;
+			flex-direction: column;
+			gap: 4px;
+			margin: 8px 0 0 38px;
+			font-size: 12px;
+			color: var(--t3);
+			min-width: 0;
+			.list {
+				display: flex;
+				flex-direction: column;
+				gap: 4px;
+				min-width: 0;
+			}
+		}
+		.ki-coauthor {
+			display: flex;
+			align-items: center;
+			gap: 6px;
+			min-width: 0;
+			white-space: nowrap;
+			b {
+				font-weight: 500;
+				color: var(--t2);
+				flex: none;
+				max-width: 55%;
+				overflow: hidden;
+				text-overflow: ellipsis;
+			}
+			.em {
+				min-width: 0;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				color: var(--t3);
+				user-select: text;
+			}
+		}
 		.ki-meta {
 			display: flex;
 			flex-direction: column;
@@ -804,9 +951,111 @@
 				font-size: 12px;
 				color: var(--t2);
 			}
+			&.bad {
+				background: var(--bad-tint);
+				box-shadow: inset 0 0 0 1px var(--bad-border);
+				.ttl {
+					color: var(--bad-ink);
+				}
+				li::marker {
+					color: var(--bad-ink);
+				}
+			}
 		}
 		.ki-op {
 			margin-bottom: 4px;
+		}
+		.ki-detached {
+			margin-bottom: 4px;
+			.ki-det-acts {
+				display: flex;
+				align-items: center;
+				gap: 6px;
+				margin-top: 8px;
+				padding-left: 20px;
+				.btn.sm {
+					height: 22px;
+					padding: 0 8px;
+					gap: 5px;
+					border-radius: 6px;
+					font-size: 12px;
+					.ico {
+						width: 12px;
+						height: 12px;
+					}
+				}
+			}
+		}
+	}
+
+	/* ---------- WIP quick-jump banner at the top of Commit Detail */
+	.gb-inspector {
+		.ki-wip-banner {
+			padding: 8px 10px;
+		}
+		.ki-wip-jump {
+			width: 100%;
+			height: 30px;
+			display: flex;
+			align-items: center;
+			gap: 7px;
+			padding: 0 8px;
+			border-radius: 6px;
+			text-align: left;
+			font-size: 12px;
+			color: var(--t1);
+			background: var(--fill-2);
+			transition:
+				background-color 0.15s var(--ease),
+				transform 0.3s var(--out);
+			&:hover {
+				background: var(--fill-3);
+				transition:
+					background-color 0s,
+					transform 0.3s var(--out);
+			}
+			&:active {
+				transform: scale(0.99);
+				transition: transform 0.1s var(--out);
+			}
+			&:focus-visible {
+				box-shadow:
+					inset 0 0 0 1px var(--accent),
+					0 0 0 3px var(--accent-border);
+			}
+			.ki-wj-ic {
+				flex: none;
+				display: grid;
+				place-items: center;
+				color: var(--warn-ink);
+				.ico {
+					width: 13px;
+					height: 13px;
+				}
+			}
+			.ki-wj-text {
+				flex: 1;
+				min-width: 0;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				white-space: nowrap;
+				font-weight: 500;
+				font-variant-numeric: tabular-nums;
+			}
+			.ki-wj-go {
+				flex: none;
+				display: inline-flex;
+				align-items: center;
+				gap: 2px;
+				font-size: 11px;
+				font-weight: 500;
+				color: var(--t2);
+				.ico {
+					width: 11px;
+					height: 11px;
+					color: var(--t3);
+				}
+			}
 		}
 	}
 
@@ -977,14 +1226,17 @@
 		.ki-ghead {
 			display: flex;
 			align-items: center;
-			gap: 7px;
+			flex-wrap: wrap;
+			gap: 4px 6px;
 			min-height: 24px;
+			min-width: 0;
 		}
 		.ki-ftitle,
 		.ki-gtitle {
 			font-size: 13px;
 			font-weight: 550;
 			color: var(--t1);
+			white-space: nowrap;
 		}
 		.ki-fn {
 			font: 500 11px/1 var(--sans);
@@ -992,16 +1244,16 @@
 			padding: 3px 5px;
 			border-radius: 4px;
 			background: var(--fill-2);
+			flex: none;
 		}
 		.ki-ftools,
 		.ki-gtools {
 			display: flex;
 			align-items: center;
-			gap: 6px;
-		}
-		.ki-ghead,
-		.ki-gtools {
-			flex-wrap: wrap;
+			flex-wrap: nowrap;
+			flex-shrink: 0;
+			gap: 4px;
+			min-width: 0;
 		}
 		.ki-counts {
 			display: flex;
@@ -1142,6 +1394,111 @@
 		.ki-hacts .ki-seg {
 			margin-right: 4px;
 		}
+		.ki-mode-row {
+			padding: 6px 12px;
+			display: flex;
+			align-items: center;
+		}
+		.ki-mode-seg {
+			width: 100%;
+			button {
+				flex: 1;
+				justify-content: center;
+			}
+		}
+		.ki-mode-bar {
+			display: inline-flex;
+			align-items: center;
+			gap: 4px;
+			flex: none;
+		}
+		.ki-sort {
+			width: 24px;
+			height: 24px;
+			border-radius: var(--ctl-r-sm);
+			color: var(--t3);
+			&:hover {
+				background: var(--fill-2);
+				color: var(--t1);
+			}
+			&.on {
+				color: var(--accent-ink);
+				background: var(--accent-tint);
+				box-shadow: inset 0 0 0 1px var(--accent-border);
+			}
+			.ico {
+				width: 13px;
+				height: 13px;
+			}
+		}
+		.ki-dock {
+			flex: none;
+		}
+		.ki-filter {
+			display: flex;
+			align-items: center;
+			gap: 6px;
+			height: 26px;
+			margin: 8px 12px 2px;
+			padding: 0 5px 0 8px;
+			border-radius: var(--ctl-r-sm);
+			background: var(--fill-1);
+			box-shadow: none;
+			transition:
+				background-color 0.15s var(--ease),
+				box-shadow 0.15s var(--ease);
+			&:hover {
+				background: var(--fill-2);
+				transition:
+					background-color 0s,
+					box-shadow 0.15s var(--ease);
+			}
+			&:focus-within {
+				background: var(--fill-1);
+				box-shadow: inset 0 0 0 1px var(--accent-ring);
+				transition:
+					background-color 0s,
+					box-shadow 0s;
+			}
+		}
+		.ki-filter-ic {
+			width: 12px;
+			height: 12px;
+			flex: none;
+			color: var(--t4);
+		}
+		.ki-filter-in {
+			all: unset;
+			flex: 1;
+			min-width: 0;
+			font: 12px var(--sans);
+			color: var(--t1);
+			cursor: text;
+			&::placeholder {
+				color: var(--t4);
+			}
+		}
+		.ki-filter-cnt {
+			flex: none;
+			font: 500 11px/1 var(--sans);
+			font-variant-numeric: tabular-nums;
+			color: var(--t3);
+		}
+		.ki-filter-x {
+			flex: none;
+			width: 18px;
+			height: 18px;
+			border-radius: 4px;
+			color: var(--t3);
+			&:hover {
+				background: var(--fill-2);
+				color: var(--t1);
+			}
+			.ico {
+				width: 11px;
+				height: 11px;
+			}
+		}
 	}
 
 	/* All files toggle + checkboxes */
@@ -1152,6 +1509,8 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
+		flex: none;
+		white-space: nowrap;
 		font-size: 12px;
 		font-weight: 500;
 		color: var(--t2);
@@ -1375,6 +1734,11 @@
 			overflow: hidden;
 			text-overflow: ellipsis;
 			color: var(--t1);
+			&.ki-fullpath {
+				flex: 1;
+				min-width: 0;
+				-stencil-ellipsis-at: path;
+			}
 		}
 		.ki-from {
 			margin-left: 6px;
@@ -1558,6 +1922,12 @@
 				color: var(--t4);
 			}
 		}
+		.ki-range-acts {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 6px;
+			margin-top: 8px;
+		}
 		.ki-commits {
 			display: flex;
 			flex-direction: column;
@@ -1616,6 +1986,49 @@
 				box-shadow: inset 0 1px 0 var(--l1);
 				padding-top: 10px;
 			}
+			.ki-gtoggle,
+			.ki-glabel {
+				display: inline-flex;
+				align-items: center;
+				gap: 6px;
+				padding: 2px 5px 2px 3px;
+				border-radius: 6px;
+				color: inherit;
+				min-width: 0;
+				overflow: hidden;
+			}
+			.ki-gtoggle {
+				transition: background-color 0.15s var(--ease);
+				&:hover {
+					background: var(--fill-2);
+					transition: background-color 0s;
+				}
+			}
+			.ki-gtitle {
+				overflow: hidden;
+				text-overflow: ellipsis;
+			}
+			.ki-gchev {
+				width: 12px;
+				height: 12px;
+				flex: none;
+				color: var(--t3);
+				transform: rotate(0deg);
+				transition: transform 0.15s var(--ease);
+				&.warn {
+					color: var(--warn-ink);
+				}
+			}
+			&.folded .ki-gchev {
+				transform: rotate(-90deg);
+			}
+		}
+		html:not(.tn-phone) & .ki-ghead {
+			flex-wrap: nowrap;
+			gap: 4px;
+		}
+		html:not(.tn-phone) & .ki-lines {
+			gap: 4px;
 		}
 		.ki-checkouts {
 			box-shadow: inset 0 1px 0 var(--l1);
@@ -1652,9 +2065,9 @@
 		.ki-gtools {
 			.btn.sm {
 				height: 22px;
-				padding: 0 8px;
+				padding: 0 6px;
 				font-size: 12px;
-				gap: 5px;
+				gap: 4px;
 				border-radius: 6px;
 				.ico {
 					width: 12px;
@@ -1728,11 +2141,24 @@
 			padding: 0 12px 10px;
 			box-shadow: inset 0 1px 0 var(--l1);
 		}
+		.ki-cm-mode {
+			display: flex;
+			align-items: center;
+			padding: 8px 0 2px;
+		}
 		.ki-cm-sum {
 			display: flex;
 			align-items: flex-start;
 			gap: 8px;
 			min-height: 34px;
+		}
+		.ki-desc-wrap {
+			display: flex;
+			flex-direction: column;
+			min-width: 0;
+			&[hidden] {
+				display: none;
+			}
 		}
 		/* borderless fields in the composer: the caret marks focus, never a ring */
 		.ki-summary,
@@ -1868,7 +2294,11 @@
 				opacity: 0.45;
 				pointer-events: none;
 			}
+			&[hidden] {
+				display: none;
+			}
 			&.ai {
+				position: relative;
 				&:hover .ico {
 					color: var(--live);
 				}
@@ -1883,17 +2313,77 @@
 				}
 				&.busy .ki-spin {
 					display: inline-block;
+					position: absolute;
 				}
 				&.busy .ico {
 					display: none;
 				}
 			}
-			&.amend.on {
+			&.amend.on,
+			&.sign.on {
 				color: var(--accent-ink);
 				background: var(--accent-tint-strong);
 				&:hover {
 					background: var(--accent-tint-strong);
 				}
+			}
+		}
+		html:not(.tn-phone) & .ki-cm-t.ai.busy .ico {
+			display: inline-block;
+			animation: kiIconHide 120ms var(--ease) 250ms forwards;
+		}
+		.ki-coauthors {
+			display: flex;
+			flex-direction: column;
+			gap: 1px;
+			margin: 2px 0 6px;
+			padding: 4px;
+			border-radius: 8px;
+			overflow: hidden;
+			background: var(--pop-fill);
+			backdrop-filter: var(--pop-filter);
+			box-shadow: var(--pop-shadow);
+		}
+		.ki-coauthor {
+			height: 24px;
+			display: flex;
+			align-items: center;
+			gap: 6px;
+			padding: 0 6px;
+			border-radius: 4px;
+			text-align: left;
+			font-size: 12px;
+			color: var(--t1);
+			transition: background-color 0.15s var(--ease);
+			&:hover {
+				background: var(--fill-2);
+				transition: background-color 0s;
+			}
+			&.sel {
+				background: var(--row-cur);
+			}
+			.ico {
+				width: 12px;
+				height: 12px;
+				flex: none;
+				color: var(--t3);
+			}
+			.nm {
+				flex: none;
+				max-width: 48%;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				white-space: nowrap;
+				font-weight: 500;
+			}
+			.em {
+				flex: 1;
+				min-width: 0;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				white-space: nowrap;
+				font-size: 11px;
+				color: var(--t3);
 			}
 		}
 		.ki-split {
@@ -2042,6 +2532,45 @@
 		}
 		.ki-ai-ic .ico-w {
 			display: flex;
+		}
+		.ki-gtitle.warn,
+		.ki-fn.warn {
+			color: var(--warn-ink);
+		}
+	}
+	.ki-op-bar {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding-top: 8px;
+		box-shadow: inset 0 1px 0 var(--l1);
+	}
+	.ki-op-btn {
+		flex: 1;
+		justify-content: center;
+		&.primary {
+			background: var(--ok-fill);
+			color: #fff;
+			&:hover {
+				background: var(--ok-fill-hover);
+			}
+			&:active {
+				background: var(--ok-fill-press);
+			}
+			&:disabled {
+				opacity: 0.45;
+				cursor: default;
+			}
+		}
+		&.danger {
+			background: var(--bad-fill);
+			color: #fff;
+			&:hover {
+				background: var(--bad-fill-hover);
+			}
+			&:active {
+				background: var(--bad-fill-press);
+			}
 		}
 	}
 }

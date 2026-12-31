@@ -25,7 +25,7 @@ use crate::{
 	Encoding, GitError, Repo,
 	asset::{self, MAX_FILE_BYTES, Sides, Source},
 	diff,
-	model::{DiffDoc, DiffRequest, Progress, Scope, Side, Update, Whitespace, short},
+	model::{DiffDoc, DiffRequest, ModeChange, Progress, Scope, Side, Update, Whitespace, short},
 };
 
 /// Bytes read per chunk.
@@ -594,7 +594,16 @@ fn align(
 	let patch = unified(old, new)?;
 	let parsed = diff::parse(&patch);
 	let (rows, hunks) = diff::align(&parsed.hunks, repo.config.encoding);
+	if rows.is_empty() {
+		return None;
+	}
+	let mode_change = match tree_mode_change(repo, req, parent) {
+		TreeModes::None => None,
+		TreeModes::Changed(mc) => Some(mc),
+		TreeModes::Submodule => return None,
+	};
 	let (adds, dels) = parsed.counts();
+	let submodule = diff::parse_submodule_diff(&parsed.header, &rows);
 	Some(DiffDoc {
 		request: req.clone(),
 		old_label,
@@ -606,7 +615,93 @@ fn align(
 		dels,
 		patchable: false,
 		assets: None,
+		mode_change,
+		submodule,
 	})
+}
+
+/// Tree entry mode comparison for a committed diff (`Commit`, `Range`, or
+/// `Compare`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TreeModes {
+	/// Same mode or only present on one side.
+	None,
+	/// Both sides exist with differing non-gitlink modes.
+	Changed(ModeChange),
+	/// At least one side is a submodule gitlink (`160000`).
+	Submodule,
+}
+
+/// Checks tree entry mode differences between the two sides of a committed
+/// diff (`Commit`, `Range`, or `Compare`).
+fn tree_mode_change(repo: &Repo, req: &DiffRequest, parent: Option<&str>) -> TreeModes {
+	let (base, tip) = match &req.scope {
+		Scope::Commit(id) => (parent.unwrap_or(diff::EMPTY_TREE), id.as_str()),
+		Scope::Range { newest, .. } => (parent.unwrap_or(diff::EMPTY_TREE), newest.as_str()),
+		Scope::Compare { base, tip } => (base.as_str(), tip.as_str()),
+		Scope::Staged | Scope::Unstaged => return TreeModes::None,
+	};
+	let mut args = vec![
+		"--literal-pathspecs",
+		"diff",
+		"--raw",
+		"-z",
+		"-M",
+		"--no-color",
+		"--no-ext-diff",
+		base,
+		tip,
+		"--",
+		req.path.as_str(),
+	];
+	if let Some(old) = req.old_path.as_deref().filter(|old| *old != req.path) {
+		args.push(old);
+	}
+	let Ok(raw) = repo.git_bytes(&args, None) else {
+		return TreeModes::None;
+	};
+	parse_raw_modes(&raw, &req.path)
+}
+
+/// Parses `git diff --raw -z` output to extract any file mode change (or
+/// submodule gitlink mode `160000`) for `path`.
+fn parse_raw_modes(raw: &[u8], path: &str) -> TreeModes {
+	let mut tokens = raw.split(|&b| b == 0);
+	while let Some(meta) = tokens.next() {
+		if meta.is_empty() {
+			continue;
+		}
+		let Some(rest) = meta.strip_prefix(b":") else {
+			continue;
+		};
+		let Ok(header) = std::str::from_utf8(rest) else {
+			continue;
+		};
+		let mut fields = header.split_ascii_whitespace();
+		let (Some(old_mode), Some(new_mode), Some(_), Some(_), Some(status)) =
+			(fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+		else {
+			continue;
+		};
+		if status.starts_with('R') || status.starts_with('C') {
+			let _old = tokens.next();
+		}
+		let entry_path = tokens.next();
+		if entry_path != Some(path.as_bytes()) {
+			continue;
+		}
+		if old_mode == "160000" || new_mode == "160000" {
+			return TreeModes::Submodule;
+		}
+		if old_mode != "000000" && new_mode != "000000" && old_mode != new_mode {
+			return TreeModes::Changed(ModeChange {
+				old: old_mode.to_owned(),
+				new: new_mode.to_owned(),
+			});
+		}
+		return TreeModes::None;
+	}
+	TreeModes::None
 }
 
 /// The hunks of `old` → `new` as `git diff -U3` body text (headers with
@@ -1069,5 +1164,31 @@ mod tests {
 		let out =
 			diff(&temp.repo(), &request("c.txt", Scope::Unstaged), &|| true, &mut |_| {}).unwrap();
 		assert!(out.is_none());
+	}
+
+	#[test]
+	fn parse_raw_modes_detects_mode_changes_renames_and_submodules() {
+		assert_eq!(
+			parse_raw_modes(b":100644 100755 abcdef0 1234567 M\0script.sh\0", "script.sh"),
+			TreeModes::Changed(ModeChange {
+				old: String::from("100644"),
+				new: String::from("100755"),
+			})
+		);
+		assert_eq!(
+			parse_raw_modes(b":100644 100755 abcdef0 1234567 R095\0old.sh\0new.sh\0", "new.sh"),
+			TreeModes::Changed(ModeChange {
+				old: String::from("100644"),
+				new: String::from("100755"),
+			})
+		);
+		assert_eq!(
+			parse_raw_modes(b":000000 100755 0000000 1234567 A\0new.sh\0", "new.sh"),
+			TreeModes::None
+		);
+		assert_eq!(
+			parse_raw_modes(b":160000 160000 abcdef0 1234567 M\0vendor/sub\0", "vendor/sub"),
+			TreeModes::Submodule
+		);
 	}
 }
