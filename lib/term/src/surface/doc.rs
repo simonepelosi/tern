@@ -2891,6 +2891,13 @@ impl WireMemo {
 	pub(crate) fn finish(&mut self) {
 		self.last = std::mem::take(&mut self.fresh);
 	}
+
+	/// Drops all cached wire JSON blocks (used when a surface closes or
+	/// hibernates so closed scrollback surfaces stop pinning snapshot copies).
+	pub(crate) fn clear(&mut self) {
+		self.fresh = HashMap::default();
+		self.last = HashMap::default();
+	}
 }
 
 /// A subtree serialized for a snapshot: its wire JSON without the values of

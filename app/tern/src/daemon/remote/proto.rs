@@ -725,6 +725,11 @@ impl Wire {
 	}
 }
 
+/// Most retained capacity in [`Compressor::out`] after an oversized frame so
+/// one large snapshot does not pin megabytes per stream for its lifetime.
+#[cfg(any(desktop, test))]
+const MAX_COMPRESSOR_OUT_CAP: usize = 128 << 10;
+
 /// Frames as the host writes them to one stream in a [`Codec`]: the
 /// length prefix and payload, compressed and flushed when the codec says.
 #[cfg(any(desktop, test))]
@@ -776,7 +781,11 @@ impl Compressor {
 				break;
 			}
 		}
-		Ok(Wire::Packed([Bytes::copy_from_slice(&self.out)]))
+		let packed = Bytes::copy_from_slice(&self.out);
+		if self.out.capacity() > MAX_COMPRESSOR_OUT_CAP {
+			self.out = Vec::new();
+		}
+		Ok(Wire::Packed([packed]))
 	}
 }
 
@@ -1261,5 +1270,19 @@ mod tests {
 			.expect("a frame");
 			assert_eq!(back, frame[..]);
 		}
+	}
+
+	#[test]
+	fn compressor_shrinks_output_buffer_after_oversized_frame() {
+		let mut comp = Compressor::new(Codec::Zstd).expect("zstd");
+		let large = Bytes::from(vec![b'A'; MAX_COMPRESSOR_OUT_CAP * 2]);
+		let _ = comp.frame(large).expect("compress large");
+		assert!(
+			comp.out.capacity() <= MAX_COMPRESSOR_OUT_CAP,
+			"capacity {} should shrink after oversized frame",
+			comp.out.capacity()
+		);
+		let small = Bytes::from_static(b"hello");
+		let _ = comp.frame(small).expect("compress small");
 	}
 }

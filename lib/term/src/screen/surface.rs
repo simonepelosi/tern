@@ -1717,6 +1717,7 @@ impl Screen {
 		if keep && matches!(surface.mode, SurfaceMode::Inline | SurfaceMode::Flow) {
 			surface.closed = true;
 			surface.doc.close();
+			surface.wire.0.lock().clear();
 			self.surface_changed(key);
 		} else {
 			self.remove_surface(key);
@@ -1732,6 +1733,7 @@ impl Screen {
 		surface.hibernated = false;
 		surface.closed = true;
 		surface.doc.close();
+		surface.wire.0.lock().clear();
 		self.surface_changed(key);
 	}
 

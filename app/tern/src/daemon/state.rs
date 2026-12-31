@@ -1816,6 +1816,10 @@ pub fn read_state(path: &Path) -> io::Result<State> {
 	file::read(path)
 }
 
+/// How long the state writer sits idle before shedding cached comparison
+/// buffers and shrinking its compression scratch buffer.
+const WRITER_IDLE_TRIM: Duration = Duration::from_secs(30);
+
 /// The writing thread: merges incoming updates in order (coalescing any queued
 /// updates without dropping dirty pane snapshots), then caps and saves only the
 /// dirty pane shards and the manifest off the daemon event loop.
@@ -1823,7 +1827,25 @@ fn write_all(path: &Path, rx: &Receiver<(Instant, StateUpdate)>, seed: Vec<PaneS
 	let mut log = Log::new(path);
 	let mut assembler = Assembler::with_seed(seed);
 	let mut retire = Vec::new();
-	while let Ok((queued, update)) = rx.recv() {
+	let mut trimmed = true;
+	loop {
+		let received = if trimmed {
+			rx.recv().map_err(|_| flume::RecvTimeoutError::Disconnected)
+		} else {
+			rx.recv_timeout(WRITER_IDLE_TRIM)
+		};
+		let (queued, update) = match received {
+			Ok(pair) => {
+				trimmed = false;
+				pair
+			},
+			Err(flume::RecvTimeoutError::Timeout) => {
+				log.trim_idle();
+				trimmed = true;
+				continue;
+			},
+			Err(flume::RecvTimeoutError::Disconnected) => break,
+		};
 		let started = Instant::now();
 		let wait_ms = started.duration_since(queued).as_millis();
 		retire.extend(update.retire_snapshots);

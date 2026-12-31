@@ -11179,3 +11179,39 @@ fn local_pane_gets_clients_session_env_without_mutating_daemon_or_leaking_to_rem
 	assert!(env1_restarted.contains("XAUTHORITY=\n"), "stale XAUTHORITY survived: {env1_restarted}");
 	assert!(env1_restarted.contains("HYPR=\n"), "stale HYPR survived: {env1_restarted}");
 }
+
+#[cfg(unix)]
+#[test]
+fn quiet_panes_stop_waking_for_fast_terminal_polls() {
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	fed_pane(&mut daemon, 7, "");
+	let now = Instant::now();
+	{
+		let pane = daemon.panes.get_mut(&7).unwrap();
+		pane.wrote_at = now;
+		pane.last_input_at = now;
+		pane.front_due = false;
+		pane.password = None;
+	}
+
+	// Unknown password state requires one fast check.
+	assert!(daemon.fast_terminal_poll_needed(now));
+	daemon.panes.get_mut(&7).unwrap().password = Some(false);
+	// Recent output still stays on fast cadence for FAST_PASSWORD_WINDOW.
+	assert!(daemon.fast_terminal_poll_needed(now));
+	// After FAST_PASSWORD_WINDOW with no output/input or front_due, fast poll
+	// turns off.
+	let quiet = now + FAST_PASSWORD_WINDOW + Duration::from_millis(1);
+	assert!(!daemon.fast_terminal_poll_needed(quiet));
+	// Active password prompt stays on fast cadence regardless of quiet time.
+	daemon.panes.get_mut(&7).unwrap().password = Some(true);
+	assert!(daemon.fast_terminal_poll_needed(quiet));
+	// Pending foreground check wakes immediately.
+	{
+		let pane = daemon.panes.get_mut(&7).unwrap();
+		pane.password = Some(false);
+		pane.front_due = true;
+	}
+	assert!(daemon.fast_terminal_poll_needed(quiet));
+}

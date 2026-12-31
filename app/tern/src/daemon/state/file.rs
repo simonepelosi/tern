@@ -257,6 +257,14 @@ impl<'a> Log<'a> {
 		self.last_live = live;
 	}
 
+	/// Releases all cached [`Cut`] comparison buffers and shrinks the zstd
+	/// scratch buffer after an idle period (shard chunk indices stay intact so
+	/// the next save still deduplicates against on-disk chunks).
+	pub(super) fn trim_idle(&mut self) {
+		self.evict_cuts_to(0);
+		self.codec.shrink();
+	}
+
 	/// Drops the oldest [`Cut`] comparison buffers until cached bytes across all
 	/// open shards are at or below [`CUT_CACHE_CAP`].
 	fn evict_cuts(&mut self) {
@@ -586,6 +594,13 @@ impl Codec {
 			.compress_to_buffer(bytes, &mut self.scratch)
 			.ok()?;
 		(n.saturating_add(COMPRESS_SAVINGS) <= bytes.len()).then(|| &self.scratch[..n])
+	}
+
+	/// Frees oversized scratch allocation once the writer goes idle.
+	fn shrink(&mut self) {
+		if self.scratch.capacity() > 64 << 10 {
+			self.scratch = Vec::new();
+		}
 	}
 }
 
@@ -1614,5 +1629,27 @@ mod tests {
 		assert!(shard_path(&path, 1).exists());
 		assert!(shard_path(&path, 2).exists());
 		assert_eq!(read_state(&path).expect("reads upgraded"), as_read(state));
+	}
+
+	#[test]
+	fn trim_idle_releases_cut_buffers_and_oversized_scratch_while_preserving_dedup() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let path = dir.path().join("daemon.state");
+		let mut screen = Screen::with_config(80, 5, Config::default());
+		feed(&mut screen, 0..400);
+		let state = state(vec![saved(1, &screen)]);
+		let mut log = Log::new(&path);
+		log.save(&state).expect("save");
+		assert!(log.shards[&1].cut_bytes() > 0);
+		log.codec.scratch.reserve(256 << 10);
+		assert!(log.codec.scratch.capacity() > (64 << 10));
+
+		log.trim_idle();
+		assert_eq!(log.shards[&1].cut_bytes(), 0, "Cut buffers released on idle");
+		assert_eq!(log.codec.scratch.capacity(), 0, "oversized codec scratch released");
+		// Chunk index stays intact, so saving the same state appends minimal
+		// bytes and reads back identically.
+		log.save(&state).expect("save after trim");
+		assert_eq!(read_state(&path).expect("reads"), as_read(state));
 	}
 }
