@@ -332,13 +332,15 @@ fn fit(app: &mut Tern, id: u64) {
 }
 
 /// Advances animations / highlighting inside every Explorer block's preview.
-pub fn tick_all(app: &mut Tern, window: bool) -> bool {
-	let ids: Vec<u64> = app
-		.session
-		.panes
+pub fn tick_all(app: &mut Tern, visible: &[u64], window: bool) -> bool {
+	let ids: Vec<u64> = visible
 		.iter()
-		.filter(|p| p.is_explorer())
-		.map(|p| p.id)
+		.copied()
+		.filter(|&id| {
+			app.session
+				.pane(id)
+				.is_some_and(crate::session::Pane::is_explorer)
+		})
 		.collect();
 	let mut need = false;
 	for id in ids {

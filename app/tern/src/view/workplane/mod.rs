@@ -793,18 +793,24 @@ fn mount(
 	input::install(ui, root, id);
 	ui.on_action::<WorkplaneAction>(root, move |doc, action| {
 		let action = *action;
-		super::defer(doc, move |app| match action {
-			WorkplaneAction::Measure => measure(app, id),
-			WorkplaneAction::ShowHint => show_hint(app, id),
-			WorkplaneAction::SaveCamera => save_camera(app, id),
-			WorkplaneAction::TickChrome => {
+		if matches!(action, WorkplaneAction::TickChrome) {
+			// Periodic clock tick patches only card components; avoid marking
+			// the entire window stale via untracked `defer`.
+			super::defer_tracked(doc, move |app| {
 				if let Some(view) = app.stage.registered_mut::<WorkplaneView>(id) {
 					view.chrome.timer = None;
 				}
 				if shown(app) == Some(id) {
 					chrome::sync(app, id);
 				}
-			},
+			});
+			return true;
+		}
+		super::defer(doc, move |app| match action {
+			WorkplaneAction::Measure => measure(app, id),
+			WorkplaneAction::ShowHint => show_hint(app, id),
+			WorkplaneAction::SaveCamera => save_camera(app, id),
+			WorkplaneAction::TickChrome => unreachable!(),
 		});
 		true
 	});
@@ -1411,11 +1417,21 @@ fn show_hint(app: &mut Tern, id: u64) {
 /// ring's springs ([`ring::tick`]).
 pub fn tick(app: &mut Tern) -> bool {
 	let now = app.ui.now;
+	let occluded = app.ui.occluded();
+	let active = shown(app);
 	let mut flying = false;
 	for id in app
 		.stage
 		.registered_ids::<crate::view::workplane::WorkplaneView>()
 	{
+		if Some(id) == active
+			&& let Some(view) = app.stage.registered::<WorkplaneView>(id)
+		{
+			let has_timer = view.chrome.timer.is_some();
+			if (occluded && has_timer) || (!occluded && !has_timer && view.chrome.has_panes()) {
+				chrome::sync(app, id);
+			}
+		}
 		// The camera first: the surface's recede and the rings' cards
 		// follow where it is this frame.
 		flying |= step_flight(app, id, now);

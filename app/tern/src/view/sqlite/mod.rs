@@ -4694,11 +4694,12 @@ pub fn editor_focused(app: &Tern) -> bool {
 
 /// Every frame: the SQLite blocks' editors (highlighting, blink, wrap);
 /// whether frames are still needed.
-pub fn tick(app: &mut Tern, window: bool) -> bool {
-	let mut frames = execute::tick(app, window);
+pub fn tick(app: &mut Tern, visible: &[u64], window: bool) -> bool {
+	let mut frames = execute::tick(app, visible, window);
 	let ids: Vec<u64> = app
 		.stage
 		.registered_views::<crate::view::sqlite::SqliteView>()
+		.filter(|v| visible.contains(&v.id))
 		.map(|v| v.id)
 		.collect();
 	for id in ids {

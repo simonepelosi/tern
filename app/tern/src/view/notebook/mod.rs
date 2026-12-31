@@ -1328,12 +1328,12 @@ fn sync_view(app: &mut Tern, id: u64) {
 
 /// Every frame: the cells' editors (highlighting, blink, wrap) and the
 /// double press window; whether frames are still needed.
-pub fn tick(app: &mut Tern, window: bool) -> bool {
+pub fn tick(app: &mut Tern, visible: &[u64], window: bool) -> bool {
 	// A light-dismissed cell menu doesn't render: its cell settles here.
 	let lifted: Vec<u64> = app
 		.stage
 		.registered_views::<crate::view::notebook::NotebookView>()
-		.filter(|v| v.phone.lifted().is_some())
+		.filter(|v| visible.contains(&v.id) && v.phone.lifted().is_some())
 		.map(|v| v.id)
 		.collect();
 	for id in lifted {
@@ -1343,6 +1343,9 @@ pub fn tick(app: &mut Tern, window: bool) -> bool {
 	let mut frames = false;
 	let Tern { ui, stage, .. } = app;
 	for view in stage.registered_views_mut::<crate::view::notebook::NotebookView>() {
+		if !visible.contains(&view.id) {
+			continue;
+		}
 		frames |= view.sheets.tick(ui, now, window);
 		let scroll = view.scroll(ui);
 		let Some(model) = &mut view.model else {
@@ -1351,7 +1354,7 @@ pub fn tick(app: &mut Tern, window: bool) -> bool {
 		if ui.box_size(scroll).h <= 0.0 {
 			continue;
 		}
-		let port = ui.rect(scroll).raw();
+		let port = ui.rect_now(scroll).raw();
 		for cell in &mut model.cells {
 			let Some(cv) = view.views.get_mut(cell.key) else {
 				continue;
@@ -1362,7 +1365,7 @@ pub fn tick(app: &mut Tern, window: bool) -> bool {
 			// Views off screen tick once laid out (their height must be
 			// right for the scroll); after that only what shows, and the
 			// focused one, keeps frames.
-			let r = ui.rect(cv.root).raw();
+			let r = ui.rect_now(cv.root).raw();
 			let near = r.y + r.h >= port.y - port.h && r.y <= port.y + port.h * 2.0;
 			let needs = near
 				|| code

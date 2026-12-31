@@ -132,6 +132,7 @@ versions (`src/changelog.rs`).
 - A Tern installed with mise, or with Homebrew on Linux, no longer updates itself: update it there
 - On macOS, Windows and Linux, connecting to a host by its endpoint id asks your router (UPnP, NAT-PMP or PCP) for a temporary port, so more connections are direct
 - Tern uses less CPU and GPU while its window is in the background: working tabs and chats hold their animations still
+- Idle windows wake far less often: Git polling pauses when unfocused or without Git views, fanned picture-in-picture cards rest while hovered, and hidden tabs skip background editor ticks
 - Newly opened windows use less video memory at many sizes until enlarged, and idle windows on macOS use less memory, most noticeably after scrolling or animations
 - Terminal notifications sent in many pieces use less memory, especially when they include a large icon
 

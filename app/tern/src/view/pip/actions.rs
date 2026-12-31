@@ -299,14 +299,20 @@ pub fn tick(app: &mut Tern) -> bool {
 		});
 		match (over, left) {
 			(true, Some(_)) => app.pip.fan = Some((owner, corner, None)),
-			(false, None) => app.pip.fan = Some((owner, corner, Some(app.ui.now))),
+			(false, None) => {
+				let now = app.ui.now;
+				app.pip.fan = Some((owner, corner, Some(now)));
+				app.ui.wake_at(now + FAN_LINGER_MS);
+			},
 			(false, Some(t)) if app.ui.now - t >= FAN_LINGER_MS => {
 				app.pip.fan = None;
 				app.render();
 			},
-			_ => {},
+			(false, Some(t)) => {
+				app.ui.wake_at(t + FAN_LINGER_MS);
+			},
+			(true, None) => {},
 		}
-		return true;
 	}
 	leaning
 }
@@ -323,6 +329,36 @@ pub fn fit(app: &mut Tern) {
 }
 
 // ------------------------------------------------------------ menu
+
+#[cfg(test)]
+mod tick_tests {
+	use crate::{layout::Corner, session::Session, settings::Settings, view::Tern};
+
+	#[test]
+	fn fanned_pip_does_not_busy_loop_while_hovered_and_wakes_once_on_leave() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.update(1000.0);
+		let owner = 1;
+		let corner = Corner::BottomRight;
+		app.pip.fan = Some((owner, corner, None));
+
+		// Leaving the deck records leave time and schedules a single wake instead
+		// of busy-looping.
+		assert!(!super::tick(&mut app), "fanned deck must not request continuous frames");
+		assert_eq!(app.pip.fan, Some((owner, corner, Some(1000.0))));
+		assert_eq!(app.ui.app_wake(), Some(1000.0 + super::FAN_LINGER_MS));
+
+		// Before the linger deadline passes, still no continuous frame loop.
+		app.ui.set_time(1200.0);
+		assert!(!super::tick(&mut app));
+		assert!(app.pip.fan.is_some());
+
+		// At the deadline, the fan folds cleanly.
+		app.ui.set_time(1000.0 + super::FAN_LINGER_MS);
+		assert!(!super::tick(&mut app));
+		assert!(app.pip.fan.is_none(), "fanned deck folds once linger elapses");
+	}
+}
 
 /// `PiP` `id`'s menu: focus, return to split; Dock (a side of the split)
 /// and Corner as rows of icon buttons, the current corner on the plate,

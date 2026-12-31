@@ -609,16 +609,18 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 
 /// Every frame: the editors' code views (highlighting, blink, wrap) of
 /// every shown Execute area; whether frames are still needed.
-pub fn tick(app: &mut Tern, window: bool) -> bool {
+pub fn tick(app: &mut Tern, visible: &[u64], window: bool) -> bool {
 	let now = app.ui.now;
 	let shown: Vec<u64> = app
 		.stage
 		.registered_views::<crate::view::sqlite::SqliteView>()
 		.filter(|v| {
-			app.session
-				.pane(v.id)
-				.and_then(crate::session::Pane::sqlite)
-				.is_some_and(|b| b.area == crate::session::sqlite::Area::Execute)
+			visible.contains(&v.id)
+				&& app
+					.session
+					.pane(v.id)
+					.and_then(crate::session::Pane::sqlite)
+					.is_some_and(|b| b.area == crate::session::sqlite::Area::Execute)
 		})
 		.map(|v| v.id)
 		.collect();
@@ -637,6 +639,7 @@ pub fn tick(app: &mut Tern, window: bool) -> bool {
 	let ids: Vec<u64> = app
 		.stage
 		.registered_views::<crate::view::sqlite::SqliteView>()
+		.filter(|v| visible.contains(&v.id))
 		.map(|v| v.id)
 		.collect();
 	for id in ids {

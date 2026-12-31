@@ -41,7 +41,7 @@ use crate::{
 };
 
 /// How often the clocks of sheets whose agents work tick (ms).
-const TICK_MS: f64 = 200.0;
+const TICK_MS: f64 = 1000.0;
 /// What a click on a sheet or tile does not go in through: its controls,
 /// its head and its resize grips.
 const CONTROLS: &str = "button, a, input, textarea, select, [role='button'], [role='link'], \
@@ -235,6 +235,11 @@ impl RetainedComponent for Card {
 }
 
 impl Chrome {
+	/// Whether any pane currently wears a card on this Workplane.
+	pub(super) fn has_panes(&self) -> bool {
+		!self.panes.is_empty()
+	}
+
 	/// Takes what it put on the panes away, as its Workplane goes.
 	pub(super) fn release(&self, ui: &mut UiDoc, stage: &Stage, plane: u64) {
 		for &pane in &self.panes {
@@ -339,10 +344,14 @@ pub(super) fn sync(app: &mut Tern, id: u64) {
 			);
 		}
 	}
-	if live && chrome.timer.is_none() {
-		chrome.timer = Some(ui.after_for(view_root, TICK_MS, move |doc| {
-			doc.emit(view_root, super::WorkplaneAction::TickChrome);
-		}));
+	if live && !ui.occluded() {
+		if chrome.timer.is_none() {
+			chrome.timer = Some(ui.after_for(view_root, TICK_MS, move |doc| {
+				doc.emit(view_root, super::WorkplaneAction::TickChrome);
+			}));
+		}
+	} else if let Some(timer) = chrome.timer.take() {
+		ui.cancel_timer_for(view_root, timer);
 	}
 	stage
 		.registered_mut::<WorkplaneView>(id)
