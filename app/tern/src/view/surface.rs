@@ -3120,15 +3120,11 @@ pub fn tick(
 /// (`visible:false`); the next draw reports it shown. Edits on their way as
 /// the link to the program is lost, at `now`, stay as drafts
 /// ([`View::set_offline`]), also when that comes after.
-pub fn hide(ui: &mut Document, views: &mut Views, term: &mut Terminal, now: f64) {
+pub fn hide(views: &mut Views, term: &mut Terminal, now: f64) {
 	views.request_fit();
 	let lost = term.input_held();
 	for m in &mut views.mounted {
 		m.view.away();
-		m.view.release_idle_images(ui);
-		for (_, copy) in &m.copies {
-			copy.release_idle_images(ui);
-		}
 		if lost {
 			m.view.set_offline(true, now);
 		}

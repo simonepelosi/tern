@@ -3004,7 +3004,7 @@ fn sync(app: &mut Tern, change: Change) {
 				// pane's edge once its tab shows.
 				view.turns = pane.signals.turns;
 				if let Some(term) = pane.term.as_mut() {
-					super::surface::hide(ui, &mut view.surfaces, term, ui.now);
+					super::surface::hide(&mut view.surfaces, term, ui.now);
 				}
 				super::tmux::hide(ui, &mut view.tmux, pane);
 			}

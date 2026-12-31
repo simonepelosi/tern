@@ -426,28 +426,66 @@ fn on(
 	});
 }
 
-/// Flips a checklist's popover/reminder disclosure, hydrating or clearing its
-/// lazily mounted item rows.
-fn flip_open(
+/// Clears all non-pseudo children of `container` in place.
+fn clear_children(ui: &mut Document, container: NodeId) {
+	for kid in ui.children(container).to_vec() {
+		if ui.node(kid).pseudo.is_none() {
+			ui.remove(kid);
+		}
+	}
+}
+
+/// Sets a HUD or reminder checklist's open state in place, preserving its head
+/// / pill element (and keyboard focus) while hydrating or clearing its lazy
+/// item container.
+fn set_open(
 	st: &mut State,
 	ui: &mut Document,
 	id: &str,
-	rc: &std::rc::Rc<std::cell::RefCell<State>>,
+	open: bool,
+	rc: Option<&std::rc::Rc<std::cell::RefCell<State>>>,
 ) {
 	let Some(m) = st.nodes.get_mut(id) else {
 		return;
 	};
+	let root = m.el;
 	let s = m.state::<Checklist>();
-	s.open = !s.open;
-	let open = s.open;
+	s.open = open;
 	let pill = s.pill.map(|p| p.el);
-	if !open
-		&& let Some(pop) = pop_el(ui, m.el)
-		&& pill.is_some()
-	{
-		ui.hide_top_layer(pop);
+	let folds = s.folds.clone();
+	let last = s.last.clone();
+	ui.toggle_class(root, "open", open);
+	if let Some(&head) = ui.children(root).first() {
+		ui.set_attr(head, "aria-expanded", if open { "true" } else { "false" });
 	}
-	draw_checklist(ui, m, id, rc);
+	if let Some(pop) = pop_el(ui, root) {
+		ui.toggle_class(pop, "sf-hidden", !open);
+		clear_children(ui, pop);
+		if open {
+			if let Some(pill_el) = pill {
+				present_pop(ui, pop, pill_el);
+			}
+			if let (Some(Value::Object(props)), Some(rc)) = (&last, rc) {
+				let phs = phases(Props(props));
+				let empty = HashSet::new();
+				full(ui, pop, &phs, &folds, &empty, id, rc);
+			}
+		} else if pill.is_some() {
+			ui.hide_top_layer(pop);
+		}
+	} else if let Some(items) = items_el(ui, root) {
+		clear_children(ui, items);
+		if open && let Some(Value::Object(props)) = &last {
+			let phs = phases(Props(props));
+			for item in phs
+				.iter()
+				.flat_map(|ph| ph.items.iter())
+				.filter(|i| matches!(i.status.as_str(), "pending" | "active" | "blocked"))
+			{
+				item_row(ui, items, item, false);
+			}
+		}
+	}
 	if open {
 		// Bounded by the pane once laid out ([`fit`]).
 		st.refit.push(id.to_owned());
@@ -457,6 +495,25 @@ fn flip_open(
 	if pill.is_none() {
 		st.folded(ui, id, open);
 	}
+}
+
+/// Flips a checklist's popover/reminder disclosure in place, keeping keyboard
+/// focus on its head or pill.
+fn flip_open(
+	st: &mut State,
+	ui: &mut Document,
+	id: &str,
+	rc: &std::rc::Rc<std::cell::RefCell<State>>,
+) {
+	let Some(open) = st
+		.nodes
+		.get(id)
+		.and_then(|m| m.get::<Checklist>())
+		.map(|s| !s.open)
+	else {
+		return;
+	};
+	set_open(st, ui, id, open, Some(rc));
 }
 
 /// The open HUD checklist whose popover `m` draws: its `div.sf-ck-pop`.
@@ -473,6 +530,13 @@ fn pop_el(ui: &Document, root: NodeId) -> Option<NodeId> {
 		.iter()
 		.copied()
 		.find(|&c| ui.has_class(c, "sf-ck-pop"))
+}
+
+fn items_el(ui: &Document, root: NodeId) -> Option<NodeId> {
+	ui.children(root)
+		.iter()
+		.copied()
+		.find(|&c| ui.has_class(c, "sf-ck-items"))
 }
 
 /// Presents HUD checklist popover `pop` in the top layer with light-dismiss
@@ -499,25 +563,7 @@ pub fn dismiss(st: &mut State, ui: &mut Document) -> bool {
 		.map(|(id, _)| id.clone())
 		.collect();
 	for id in &open {
-		if let Some(m) = st.nodes.get_mut(id) {
-			let s = m.state::<Checklist>();
-			s.open = false;
-			let root = m.el;
-			ui.toggle_class(root, "open", false);
-			if let Some(pop) = pop_el(ui, root) {
-				ui.toggle_class(pop, "sf-hidden", true);
-				ui.hide_top_layer(pop);
-				for kid in ui.children(pop).to_vec() {
-					if ui.node(kid).pseudo.is_none() {
-						ui.remove(kid);
-					}
-				}
-			}
-			if let Some(&head) = ui.children(root).first() {
-				ui.set_attr(head, "aria-expanded", "false");
-			}
-		}
-		st.dirty = true;
+		set_open(st, ui, id, false, None);
 		st.event(serde_json::json!({ "ev": "activate", "id": id, "item": "hud" }));
 	}
 	!open.is_empty()
@@ -770,12 +816,10 @@ fn agent(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	let collapsed = m.get::<Agent>().is_some_and(|s| s.collapsible) && cx.collapsed(node);
 	apply_agent_collapsed(cx.ui, m, collapsed);
 	let kids = m.state::<Agent>().kids;
-	// Collapsed agent rows hide `.sf-agent-kids` via `display: none`; avoid
-	// mounting nested subagent/tool DOM until the user expands the row.
+	// Collapsed agent rows hide `.sf-agent-kids` via `display: none`; leaving
+	// `m.kids` empty avoids mounting nested subagent/tool DOM until expanded
+	// and lets `sync_node`'s `release_missing` release them on re-collapse.
 	if collapsed {
-		for kid in std::mem::take(&mut m.kids) {
-			view::release(cx.ui, cx.st, cx.surface.doc(), &kid, node.id());
-		}
 		if let Some(kids) = kids {
 			cx.ui.add_class(kids, "sf-hidden");
 		}

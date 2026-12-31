@@ -612,28 +612,20 @@ fn fold(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 				&& age_child != Some(*id)
 		})
 		.collect();
-	// Collapsed with no preview, the body is `display: none` (except Console's
-	// thinking section, which transitions `grid-template-rows: 1fr -> 0fr`
-	// while folding). Skip mounting hidden body children until expanded,
-	// mirroring `kinds::tool`'s `hide_body`.
-	let console_thought =
-		!card && cx.st.look.skin == Some(crate::view::Chat::Console) && view::is_thought(node);
+	// Collapsed with no preview, the body is `display: none`, except:
+	// - Console's thinking section (transitions `grid-template-rows: 1fr ->
+	//   0fr`)
+	// - thoughts when `expand_thoughts` is on, where `.sf-work-inline` rules in
+	//   `omp-transcript.css` display `.collapsed > .sf-section-body:has(>
+	//   .sf-rail)` across Reader, Spine, and Console.
+	// Leaving hidden body children out of `kids` lets `sync_node`'s
+	// `release_missing` unmount them cleanly on re-collapse.
+	let keep_thought_body = !card
+		&& view::is_thought(node)
+		&& (cx.st.look.skin == Some(crate::view::Chat::Console) || cx.st.look.expand_thoughts);
 	let hide_body =
-		collapsed && m.get::<Fold>().is_some_and(|s| s.preview.is_none()) && !console_thought;
-	let had_body: Vec<String> = if hide_body {
-		m.kids
-			.iter()
-			.filter(|k| !kids.iter().any(|kept| kept == *k))
-			.cloned()
-			.collect()
-	} else {
-		Vec::new()
-	};
-	if hide_body {
-		for kid in had_body {
-			view::release(cx.ui, cx.st, cx.surface.doc(), &kid, node.id());
-		}
-	} else if let Some(body) = body {
+		collapsed && m.get::<Fold>().is_some_and(|s| s.preview.is_none()) && !keep_thought_body;
+	if !hide_body && let Some(body) = body {
 		kids.extend(cx.place_children(body, &rest));
 	}
 	m.state::<Fold>().body_hidden = hide_body && !rest.is_empty();
