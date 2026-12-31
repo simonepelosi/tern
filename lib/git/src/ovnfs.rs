@@ -465,13 +465,16 @@ impl Checkouts {
 				touched:  String::new(),
 				counted:  None,
 				worktree: Worktree {
-					name:    listed.name,
-					path:    listed.path,
-					branch:  None,
-					head:    None,
-					changes: 0,
-					locked:  false,
-					kind:    WorktreeKind::Checkout,
+					name:          listed.name,
+					path:          listed.path,
+					branch:        None,
+					head:          None,
+					changes:       0,
+					diff_counts:   crate::model::DiffCounts::default(),
+					locked:        false,
+					locked_reason: None,
+					prunable:      false,
+					kind:          WorktreeKind::Checkout,
 				},
 			});
 			let refresh = changed

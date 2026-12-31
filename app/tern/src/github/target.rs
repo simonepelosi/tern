@@ -39,16 +39,25 @@ impl Repo {
 		Self { owner: owner.into(), name: name.into() }
 	}
 
+	/// `owner/name` if both segments are valid GitHub repository identifiers
+	/// and `owner` is not a reserved github.com path segment.
+	pub fn validated(owner: &str, name: &str) -> Option<Self> {
+		(!RESERVED.contains(&owner.to_ascii_lowercase().as_str())
+			&& valid_owner(owner)
+			&& valid_name(name))
+		.then(|| Self::new(owner, name))
+	}
+
 	/// The repository `text` names: `owner/name`, or a github.com remote URL
 	/// (`https://github.com/owner/name.git`, `git@github.com:owner/name`).
 	pub fn parse(text: &str) -> Option<Self> {
 		let text = text.trim();
 		if let Some((owner, name)) = stencil_git::forge::github_repo(text) {
-			return Some(Self { owner, name });
+			return Self::validated(&owner, &name);
 		}
 		let (owner, name) = text.split_once('/')?;
 		let name = name.strip_suffix(".git").unwrap_or(name);
-		(valid_owner(owner) && valid_name(name)).then(|| Self::new(owner, name))
+		Self::validated(owner, name)
 	}
 
 	/// Its page: `https://github.com/owner/name`.
@@ -303,13 +312,7 @@ impl Target {
 		let mut path = url.path_segments()?.filter(|s| !s.is_empty());
 		let owner = path.next()?;
 		let name = path.next()?;
-		if RESERVED.contains(&owner.to_ascii_lowercase().as_str())
-			|| !valid_owner(owner)
-			|| !valid_name(name)
-		{
-			return None;
-		}
-		let repo = Repo::new(owner, name);
+		let repo = Repo::validated(owner, name)?;
 		let rest: Vec<&str> = path.collect();
 		let search = |key: &str| {
 			url.query_pairs()
@@ -635,5 +638,12 @@ mod tests {
 		assert_eq!(Repo::parse("stencil-hq"), None);
 		assert_eq!(Repo::parse("-bad/tern"), None);
 		assert_eq!(Repo::parse("stencil-hq/.."), None);
+		assert_eq!(Repo::parse("https://github.com/../.."), None);
+		assert_eq!(Repo::parse("https://github.com/a/b%2F.."), None);
+		assert_eq!(Repo::parse("https://github.com/-flag/x"), None);
+		assert_eq!(Repo::parse("git@github.com:-flag/x"), None);
+		assert_eq!(Repo::parse("orgs/tern"), None);
+		assert_eq!(Repo::validated("github.com:..", ".."), None);
+		assert_eq!(Repo::validated(" a", "b"), None);
 	}
 }

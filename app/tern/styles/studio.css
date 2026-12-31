@@ -326,6 +326,11 @@
 		.tb-add {
 			margin-left: auto;
 		}
+		/* the head reads as a title bar does: the session and its tools, then the account at the end */
+		#tabbar .tn-peers {
+			order: 2;
+			margin-left: 2px;
+		}
 		#panel {
 			left: 0;
 		}

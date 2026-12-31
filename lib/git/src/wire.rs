@@ -130,27 +130,23 @@ pub mod meta {
 	}
 }
 
-/// Bytes ([`Side::Media`], [`crate::asset::Blob::Bytes`]) as base64.
+/// Bytes ([`Side::Media`], [`crate::asset::Blob::Bytes`],
+/// [`crate::ops::Op::SaveConflictResolution`]) as base64.
 pub mod bytes {
-	use std::sync::Arc;
-
 	use serde::de::Error as _;
 	use stencil_encoding::base64::{Engine as _, STANDARD};
 
 	use super::{Deserialize, Deserializer, Serializer};
 
 	/// Writes the bytes in base64.
-	pub fn serialize<S: Serializer>(bytes: &Arc<[u8]>, s: S) -> Result<S::Ok, S::Error> {
-		s.serialize_str(&STANDARD.encode(bytes))
+	pub fn serialize<T: AsRef<[u8]>, S: Serializer>(bytes: &T, s: S) -> Result<S::Ok, S::Error> {
+		s.serialize_str(&STANDARD.encode(bytes.as_ref()))
 	}
 
 	/// Reads the bytes back.
-	pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<[u8]>, D::Error> {
+	pub fn deserialize<'de, T: From<Vec<u8>>, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
 		let text = String::deserialize(d)?;
-		STANDARD
-			.decode(text)
-			.map(Arc::from)
-			.map_err(D::Error::custom)
+		STANDARD.decode(text).map(T::from).map_err(D::Error::custom)
 	}
 }
 
@@ -290,10 +286,10 @@ mod tests {
 	/// An op with nested data.
 	fn op() -> Op {
 		Op::StageSelection {
-			lines: vec![("a.rs".into(), vec![LineSel { old: Some(3), new: None }, LineSel {
-				old: None,
-				new: Some(4),
-			}])],
+			lines: vec![("a.rs".into(), vec![
+				LineSel { old: Some(3), new: None, text: None },
+				LineSel { old: None, new: Some(4), text: Some("four".into()) },
+			])],
 			files: vec!["b.rs".into()],
 		}
 	}
@@ -314,37 +310,113 @@ mod tests {
 			Job::Refresh,
 			Job::Detail { id: "c".repeat(40), tree: true },
 			Job::Range { oldest: "a".into(), newest: "b".into() },
+			Job::Batch { ids: vec!["b".into(), "a".into()] },
 			Job::Diff(request()),
 			Job::Peek(request()),
 			Job::File(DiffRequest { scope: Scope::Staged, ..request() }),
 			Job::WholeSides(DiffRequest { scope: Scope::Staged, ..request() }),
 			Job::FileHistory { path: "x".into() },
+			Job::Blame { path: "x".into(), rev: Rev::Commit("a".into()) },
 			Job::Patch { scope: Scope::Commit("d".into()), agents: true },
 			Job::HeadMessage,
 			Job::RepoPrefs,
 			Job::Op(op()),
+			Job::OpWithAuth {
+				op:   Op::Fetch { prune: false },
+				auth: crate::ops::AuthInput {
+					kind:     crate::ops::AuthPromptKind::GpgPassphrase,
+					username: String::new(),
+					secret:   String::from("pass"),
+				},
+			},
 			Job::Configure(GitConfig::default()),
+			Job::SetVisibility(Box::new(crate::model::RefVisibility {
+				exclude_tags: true,
+				smart_branches: true,
+				pinned_branch: Some("refs/heads/main".into()),
+				..crate::model::RefVisibility::default()
+			})),
 			Job::StageUnits { tracked: vec!["a.rs".into()], untracked: vec!["n.txt".into()] },
 			Job::Blob { spec: "HEAD:models/a.glb".into() },
+			Job::CommitStats { ids: vec!["a".into(), "b".into()] },
+			Job::RebasePlan {
+				mode: crate::rebase::RebaseMode::Rebase,
+				base: Some("main".into()),
+				shas: Vec::new(),
+			},
+			Job::Op(Op::InteractiveRebase {
+				base:          Some("main".into()),
+				steps:         vec![crate::rebase::RebasePlanStep::pick("a".repeat(40))],
+				auto_stash:    true,
+				expected_head: Some("b".repeat(40)),
+			}),
+			Job::MergeConflict { path: "conflict.rs".into() },
+			Job::Op(Op::SaveConflictResolution {
+				path:     "conflict.rs".into(),
+				content:  b"resolved\n".to_vec(),
+				stage:    true,
+				expected: crate::merge::ConflictStamp {
+					stages:   [Some("1".into()), None, Some("3".into())],
+					worktree: Some(u64::MAX),
+				},
+			}),
+			Job::Op(Op::TakeConflictSide {
+				path: "conflict.rs".into(),
+				side: crate::merge::ConflictSide::Ours,
+			}),
+			Job::Op(Op::MarkAllResolved),
 		];
 		for job in jobs {
 			assert_eq!(round(&job), job);
 		}
+		// Older wire payloads omitting `expected_head` deserialize with `None`.
+		let legacy = r#"{"InteractiveRebase":{"base":"main","steps":[{"sha":"aaa","operation":"Pick","message":null}],"auto_stash":false}}"#;
+		let parsed: Op = serde_json::from_str(legacy).expect("parse legacy InteractiveRebase");
+		assert_eq!(parsed, Op::InteractiveRebase {
+			base:          Some("main".into()),
+			steps:         vec![crate::rebase::RebasePlanStep::pick("aaa")],
+			auto_stash:    false,
+			expected_head: None,
+		});
+		// SaveConflictResolution::content must be base64-encoded on the wire.
+		let save = Job::Op(Op::SaveConflictResolution {
+			path:     "conflict.rs".into(),
+			content:  b"resolved\n".to_vec(),
+			stage:    true,
+			expected: crate::merge::ConflictStamp::default(),
+		});
+		let json = serde_json::to_value(&save).unwrap();
+		assert!(
+			json["Op"]["SaveConflictResolution"]["content"].is_string(),
+			"expected base64 string for content, got {json}"
+		);
 	}
 
 	#[test]
 	fn events_round_trip() {
 		let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
 		let doc = DiffDoc {
-			request:   request(),
-			old_label: "old".into(),
-			new_label: "new".into(),
-			rows:      vec![DiffRow { kind: RowKind::Hunk, old: None, new: None }, DiffRow {
+			request:     request(),
+			old_label:   "old".into(),
+			new_label:   "new".into(),
+			rows:        vec![DiffRow { kind: RowKind::Hunk, old: None, new: None }, DiffRow {
 				kind: RowKind::Changed,
-				old:  Some(Line { no: 1, text: "a".into(), mark: Some((0, 1)), raw: None }),
-				new:  Some(Line { no: 1, text: "b".into(), mark: None, raw: None }),
+				old:  Some(Line {
+					no:    1,
+					text:  "a".into(),
+					mark:  Some((0, 1)),
+					marks: vec![(0, 1)],
+					raw:   None,
+				}),
+				new:  Some(Line {
+					no:    1,
+					text:  "b".into(),
+					mark:  None,
+					marks: Vec::new(),
+					raw:   None,
+				}),
 			}],
-			hunks:     vec![Hunk {
+			hunks:       vec![Hunk {
 				row:       0,
 				header:    "@@ -1 +1 @@".into(),
 				old_start: 1,
@@ -352,14 +424,16 @@ mod tests {
 				new_start: 1,
 				new_lines: 1,
 			}],
-			binary:    true,
-			adds:      1,
-			dels:      1,
-			patchable: false,
-			assets:    Some(Box::new(Assets {
+			binary:      true,
+			adds:        1,
+			dels:        1,
+			patchable:   false,
+			assets:      Some(Box::new(Assets {
 				old: Side::Media { size: 26, lfs: None, bytes: Arc::from(&png[..]) },
 				new: Side::LfsMissing { oid: "e".into(), size: 9 },
 			})),
+			mode_change: None,
+			submodule:   None,
 		};
 		let file = FileDoc {
 			path:   "w.txt".into(),
@@ -399,6 +473,8 @@ mod tests {
 			}],
 			tree:            Some(vec!["f".into()]),
 			conflicts:       Vec::new(),
+			signature:       None,
+			co_authors:      Vec::new(),
 		};
 		let events = [
 			Event::Snapshot(Box::new(Snapshot { name: "repo".into(), ..Snapshot::default() })),
@@ -415,29 +491,38 @@ mod tests {
 			Event::Diff(Box::new(doc)),
 			Event::File(Box::new(file.clone())),
 			Event::WholeSides(Box::new(file)),
+			Event::FileHistory {
+				path:     "x".into(),
+				commits:  Vec::new(),
+				changes:  vec![Some(Change::Modified)],
+				paths:    vec![("x".into(), Some("old_x".into()))],
+				has_more: true,
+			},
+			Event::Blame { path: "x".into(), rev: Rev::Worktree, blame: Box::default() },
 			Event::Done { op: op(), result: Err("nope".into()) },
 			Event::Done {
 				op:     Op::Stage(vec!["a".into()]),
 				result: Ok(Outcome {
-					message: "ok".into(),
-					commit:  Some(crate::ops::CommitOutcome {
+					message:   "ok".into(),
+					commit:    Some(crate::ops::CommitOutcome {
 						id:    "b".into(),
 						amend: false,
 						push:  Some(true),
 					}),
-					record:  Some(Record::Head {
+					record:    Some(Record::Head {
 						before: "a".into(),
 						after:  "b".into(),
 						mode:   ResetMode::Hard,
 						label:  "reset".into(),
 					}),
+					unchanged: false,
 				}),
 			},
 			Event::Failed { what: "diff".into(), error: "boom".into() },
 			Event::StageUnits(Ok(Units {
 				units: vec![Unit {
 					path:      "a.rs".into(),
-					lines:     Some(vec![LineSel { old: None, new: Some(2) }]),
+					lines:     Some(vec![LineSel { old: None, new: Some(2), text: None }]),
 					untracked: false,
 					kind:      UnitKind::Hunk,
 					change:    Some("+b".into()),
@@ -453,6 +538,25 @@ mod tests {
 			Event::Blob { spec: "HEAD:x".into(), blob: Blob::TooLarge { size: 9 } },
 			Event::Blob { spec: "HEAD:x".into(), blob: Blob::LfsMissing { oid: "e".into(), size: 9 } },
 			Event::Blob { spec: "HEAD:x".into(), blob: Blob::Failed("boom".into()) },
+			Event::CommitStats(vec![("a".into(), crate::graph::CommitStat {
+				files:     2,
+				additions: 5,
+				deletions: 1,
+			})]),
+			Event::RebasePlan(Ok(vec![crate::rebase::RebaseStep::new("a", "msg")])),
+			Event::RebasePlan(Err("nope".into())),
+			Event::MergeConflict(Box::new(crate::merge::MergeDoc {
+				path:          "conflict.rs".into(),
+				operation:     Some(crate::model::OperationKind::Merge),
+				left:          crate::merge::SideMeta::default(),
+				right:         crate::merge::SideMeta::default(),
+				kind:          crate::merge::ConflictKind::Text { hunks: Vec::new() },
+				eol:           crate::merge::LineEnding::Lf,
+				final_newline: true,
+				encoding:      crate::Encoding::Utf8,
+				stamp:         crate::merge::ConflictStamp::default(),
+				edited:        true,
+			})),
 		];
 		for event in events {
 			assert_eq!(round(&event), event);
@@ -486,5 +590,18 @@ mod tests {
 		// An older host's image side: its picture's bytes.
 		let json = r#"{"Image":{"picture":{"width":1,"height":1,"svg":false,"bytes":"YQBi"},"size":3,"lfs":null}}"#;
 		assert_eq!(serde_json::from_str::<Side>(json).expect("parse"), media);
+	}
+
+	#[test]
+	fn legacy_file_history_event_omitting_changes_and_has_more() {
+		let json = r#"{"FileHistory":{"path":"src/a.rs","commits":[]}}"#;
+		let event: Event = serde_json::from_str(json).expect("parse legacy FileHistory");
+		assert_eq!(event, Event::FileHistory {
+			path:     "src/a.rs".into(),
+			commits:  Vec::new(),
+			changes:  Vec::new(),
+			paths:    Vec::new(),
+			has_more: false,
+		});
 	}
 }

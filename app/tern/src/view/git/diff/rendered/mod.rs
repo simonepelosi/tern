@@ -65,8 +65,9 @@ const MAX_BYTES: usize = 2 << 20;
 pub struct Rendered {
 	/// The scroller (`div.kd-rd`), mounted on first use.
 	host:      Option<NodeId>,
-	/// What the view shows: the body's revision and whether side by side.
-	key:       Option<(u64, bool)>,
+	/// What the view shows: the body's revision, whether side by side, and
+	/// whether it is a whole-file preview (`OpenMode::File`).
+	key:       Option<(u64, bool, bool)>,
 	/// The file it shows.
 	path:      String,
 	/// What holds its top-level blocks: unified, the document; side by side,
@@ -145,11 +146,20 @@ fn is_markdown(path: &str) -> bool {
 	FileType::from_path(Path::new(path)) == Some(FileType::Markdown)
 }
 
-/// Whether `open` can show rendered: a Markdown file's diff that is text.
+/// Whether `open` can show rendered: a Markdown file's diff or whole-file
+/// view that is text.
 pub fn renders(open: &Open) -> bool {
-	open.mode == OpenMode::Diff
-		&& is_markdown(&open.request.path)
-		&& open.diff().is_none_or(|d| d.assets.is_none() && !d.binary)
+	if !is_markdown(&open.request.path) {
+		return false;
+	}
+	match open.mode {
+		OpenMode::Diff => open.diff().is_none_or(|d| d.assets.is_none() && !d.binary),
+		OpenMode::File => open
+			.file
+			.as_ref()
+			.is_none_or(|f| !f.binary && f.text.len() <= MAX_BYTES),
+		OpenMode::History => false,
+	}
 }
 
 /// Whether block `id`'s open file can show rendered ([`renders`]): not
@@ -162,11 +172,21 @@ pub fn offered(app: &Tern, id: u64) -> bool {
 	})
 }
 
-/// Whether block `id` is to show its diff rendered: the setting is on, its
-/// open file is a Markdown diff ([`renders`]) and find is closed (it
-/// searches the rows, which show while it is open).
+/// Whether block `id` is to show its diff or file rendered: the setting is on,
+/// its open file is Markdown ([`renders`]), inline editing is not active or
+/// pending, and find is closed (it searches the rows, or the file's source,
+/// which show while it is open).
 fn wanted(app: &Tern, id: u64) -> bool {
-	on(app) && open(app, id).is_some_and(|o| renders(o) && o.search.is_none())
+	on(app)
+		&& !super::editor::is_editing_or_pending(app, id)
+		&& open(app, id).is_some_and(|o| {
+			let finding = if o.mode == OpenMode::File {
+				super::editor::find_bar(app, id).is_some()
+			} else {
+				o.search.is_some()
+			};
+			renders(o) && !finding
+		})
 }
 
 /// Whether Markdown diffs show rendered (the setting).
@@ -187,7 +207,7 @@ pub fn settled(app: &Tern, id: u64) -> bool {
 	}
 	surface(app, id).is_some_and(|d| {
 		let revision = d.body.revision();
-		d.rendered.key.is_some_and(|(drawn, _)| drawn == revision)
+		d.rendered.key.is_some_and(|(drawn, ..)| drawn == revision)
 			|| matches!(&d.rendered.sides, Some((rev, Sides::Rows)) if *rev == revision)
 	})
 }
@@ -217,23 +237,39 @@ enum Ready {
 	Drawn(Arc<[String; 2]>, Rc<Aligned>),
 }
 
-/// Shows block `id`'s diff rendered when it should (`diff`: the body shows
-/// a diff), building the view for a new revision or layout; else puts the
-/// rows back.
-pub(super) fn sync(app: &mut Tern, id: u64, diff: bool) {
+/// Shows block `id`'s diff or whole Markdown file rendered when it should
+/// (`diff`: the body shows a diff; `file`: the body shows a whole file),
+/// building the view for a new revision or layout; else puts the rows or code
+/// view back.
+pub(super) fn sync(app: &mut Tern, id: u64, diff: bool, file: Option<&Rc<FileDoc>>) {
 	let Some(n) = nodes(app, id) else {
 		return;
 	};
 	let revision = surface(app, id)
 		.map(|d| d.body.revision())
-		.filter(|_| diff && wanted(app, id));
+		.filter(|_| (diff || file.is_some()) && wanted(app, id));
 	let Some(revision) = revision else {
 		rows(app, id, n.root);
 		return;
 	};
+	if let Some(file) = file {
+		if file.binary || file.text.len() > MAX_BYTES {
+			rows(app, id, n.root);
+			return;
+		}
+		let key = (revision, false, true);
+		if surface(app, id).is_some_and(|d| d.rendered.key != Some(key)) {
+			let text = file.text.to_string();
+			build_file(app, id, key, &text);
+		}
+		app.ui.add_class(n.root, "rd");
+		let zoom = f32::from(super::font(app)) / f32::from(crate::settings::DEFAULT_FONT);
+		app.ui.style(n.root).var("--kd-mdz", zoom);
+		return;
+	}
 	match ready(app, id, revision) {
 		Ready::Drawn(texts, aligned) => {
-			let key = (revision, crate::view::diff::splits(app));
+			let key = (revision, crate::view::diff::splits(app), false);
 			if surface(app, id).is_some_and(|d| d.rendered.key != Some(key)) {
 				build(app, id, key, &texts, &aligned);
 			}
@@ -380,9 +416,53 @@ fn texts(file: &FileDoc) -> Option<[String; 2]> {
 		.then(|| [old.map_or_default(ToString::to_string), file.text.to_string()])
 }
 
+/// Builds block `id`'s rendered preview for a whole Markdown file
+/// (`OpenMode::File`).
+fn build_file(app: &mut Tern, id: u64, key: (u64, bool, bool), text: &str) {
+	let _span = tracing::trace_span!("file_rendered", id, bytes = text.len()).entered();
+	let label = tr!("git.diff_head.rendered_markdown");
+	let path = open(app, id).map_or_default(|o| o.request.path.clone());
+	let Some(view) = nodes(app, id).map(|n| n.view(&app.ui)) else {
+		return;
+	};
+	clear(app, id);
+	let Some((ui, diff)) = split(app, id) else {
+		return;
+	};
+	let host = *diff.rendered.host.get_or_insert_with(|| {
+		let host = ui.create(Tag::Div);
+		ui.add_class(host, "kd-rd");
+		ui.set_attr(host, "tabindex", "0");
+		ui.set_attr(host, "role", "document");
+		ui.set_attr(host, "aria-label", label.into_owned());
+		ui.append(view, host);
+		let _ = stencil_kit::Scrollbar::attach(ui, view, host);
+		host
+	});
+	let col = ui.create(Tag::Div);
+	ui.add_class(col, "kd-rd-col");
+	ui.append(host, col);
+	let md_view = MarkdownView::default().source(text).mount(ui, col);
+	let level = md_view.root;
+	let r = &mut diff.rendered;
+	r.key = Some(key);
+	r.level = Some(level);
+	r.views = vec![md_view];
+	r.changes.clear();
+	let anchor = r.anchor.take().filter(|a| a.path == path && !a.split);
+	r.path = path;
+	r.cur = 0;
+	if let Some(anchor) = anchor {
+		restore(ui, host, level, anchor.top);
+	} else {
+		ui.scroll_to(host, 0.0, 0.0, stencil_ui::ScrollBehavior::Instant);
+	}
+	super::head::sync(app, id);
+}
+
 /// Builds block `id`'s rendered view for `key` of `texts` (old, new),
 /// `aligned` off the UI thread.
-fn build(app: &mut Tern, id: u64, key: (u64, bool), texts: &[String; 2], aligned: &Aligned) {
+fn build(app: &mut Tern, id: u64, key: (u64, bool, bool), texts: &[String; 2], aligned: &Aligned) {
 	let [old, new] = texts;
 	let _span = tracing::trace_span!("diff_rendered", id, bytes = old.len() + new.len()).entered();
 	let label = tr!("git.diff_head.rendered_markdown");
@@ -404,7 +484,7 @@ fn build(app: &mut Tern, id: u64, key: (u64, bool), texts: &[String; 2], aligned
 		let _ = stencil_kit::Scrollbar::attach(ui, view, host);
 		host
 	});
-	let (_, split_layout) = key;
+	let (_, split_layout, _) = key;
 	let (old_side, new_side) = (Side::new(old, &aligned.maps[0]), Side::new(new, &aligned.maps[1]));
 	let steps = &aligned.steps;
 
@@ -473,7 +553,7 @@ fn build(app: &mut Tern, id: u64, key: (u64, bool), texts: &[String; 2], aligned
 /// Where the reader is in rendered view `r`, shown: the top-level block at
 /// the top of its scroller and the one holding the change last stepped to.
 fn anchor(ui: &Document, r: &Rendered) -> Option<Anchor> {
-	let (host, level, (_, split)) = (r.host?, r.level?, r.key?);
+	let (host, level, (_, split, _)) = (r.host?, r.level?, r.key?);
 	let at = ui.node(host).scroll[1];
 	let top = ui
 		.children(level)
@@ -1319,7 +1399,9 @@ fn lay_split(ui: &mut Document, host: NodeId, els: &Els, steps: &[Step]) -> Node
 /// (current 0 before the first); `None` while it does not show rendered.
 pub fn position(app: &Tern, id: u64) -> Option<(usize, usize)> {
 	let r = &surface(app, id)?.rendered;
-	r.key.map(|_| (r.cur, r.changes.len()))
+	r.key
+		.filter(|(_, _, file)| !file)
+		.map(|_| (r.cur, r.changes.len()))
 }
 
 /// Scrolls block `id`'s rendered view to its next (`delta > 0`) or

@@ -791,11 +791,15 @@ pub(crate) fn fill_ascii(cells: &mut [Cell], bytes: &[u8], style: Style, link: u
 /// as narrow characters in `style` linking to `link`, whatever the cells
 /// held: the caller has applied kitty's clearing rules where they matter.
 /// No destination loads: the second and third words are the same in every cell.
+#[inline]
 pub(crate) fn overwrite_ascii(cells: &mut [Cell], bytes: &[u8], style: Style, link: u32) {
-	let words: &mut [[u64; 3]] = bytemuck::cast_slice_mut(&mut cells[..bytes.len()]);
-	let template: [u64; 3] = bytemuck::cast(Cell::text('\0', style, link));
+	let len = bytes.len();
+	let words: &mut [[u64; 3]] = bytemuck::cast_slice_mut(&mut cells[..len]);
+	let [t0, t1, t2]: [u64; 3] = bytemuck::cast(Cell::text('\0', style, link));
+	let byte_one: [u64; 3] = bytemuck::cast(Cell { bits: 1, ..Cell::BLANK });
+	let mul = byte_one[0];
 	#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
-	let (words, bytes) = if bytes.len() >= 8 {
+	let (words, bytes) = if len >= 16 {
 		use std::arch::aarch64::*;
 
 		let (groups, tail) = words.as_chunks_mut::<8>();
@@ -806,7 +810,9 @@ pub(crate) fn overwrite_ascii(cells: &mut [Cell], bytes: &[u8], style: Style, li
 		// SAFETY: NEON is enabled. Each output group holds 8 cells (192 bytes);
 		// each input group holds the eight bytes loaded.
 		unsafe {
-			let [x, y, z] = template.map(|word| vdup_n_u64(word));
+			let x = vdup_n_u64(t0);
+			let y = vdup_n_u64(t1);
+			let z = vdup_n_u64(t2);
 			let a = vreinterpretq_u8_u64(vcombine_u64(x, y));
 			let b = vreinterpretq_u8_u64(vcombine_u64(z, x));
 			let end = vreinterpretq_u8_u64(vcombine_u64(y, z));
@@ -831,9 +837,18 @@ pub(crate) fn overwrite_ascii(cells: &mut [Cell], bytes: &[u8], style: Style, li
 	} else {
 		(words, bytes)
 	};
-	let byte_one: [u64; 3] = bytemuck::cast(Cell { bits: 1, ..Cell::BLANK });
-	for (cell, &byte) in words.iter_mut().zip(bytes) {
-		*cell = [template[0] | (byte_one[0] * u64::from(byte)), template[1], template[2]];
+	// Tight 4-cell unrolled scalar path handles short SGR-fragmented tokens
+	// (1..=15 bytes) without NEON setup overhead, as well as the post-NEON tail.
+	let (quads, tail) = words.as_chunks_mut::<4>();
+	let (in_quads, rest) = bytes.as_chunks::<4>();
+	for (dst, &[b0, b1, b2, b3]) in quads.iter_mut().zip(in_quads) {
+		dst[0] = [t0 | (mul * u64::from(b0)), t1, t2];
+		dst[1] = [t0 | (mul * u64::from(b1)), t1, t2];
+		dst[2] = [t0 | (mul * u64::from(b2)), t1, t2];
+		dst[3] = [t0 | (mul * u64::from(b3)), t1, t2];
+	}
+	for (cell, &byte) in tail.iter_mut().zip(rest) {
+		*cell = [t0 | (mul * u64::from(byte)), t1, t2];
 	}
 }
 
@@ -849,6 +864,21 @@ pub(crate) struct Filled {
 	pub(crate) last_col: usize,
 }
 
+/// Whether every valid 2-byte UTF-8 sequence starting with `lead` is a simple
+/// narrow (`simple_width == 1`) character (Latin-1 letters through Spacing
+/// Modifiers, Greek, Cyrillic, Armenian, and Arabic U+0680..=U+06BF).
+#[inline(always)]
+const fn is_always_simple_narrow_2byte(lead: u8) -> bool {
+	matches!(lead, 0xc3..=0xcb | 0xce..=0xd1 | 0xd3..=0xd5 | 0xda)
+}
+
+/// Whether a 3-byte UTF-8 lead byte can belong to [`xutf::wide_run`]'s fast
+/// CJK/Hangul/fullwidth ranges (`0xe3..=0xef`, excluding PUA `0xee`).
+#[inline(always)]
+const fn is_wide_run_lead(lead: u8) -> bool {
+	matches!(lead, 0xe3..=0xed | 0xef)
+}
+
 /// Writes the leading simple characters ([`simple_width`]) of the valid UTF-8
 /// `bytes` into `cells` from `col` on, in `style` linking to `link`: a narrow
 /// cell each, or a wide cell and its spacer. Stops at the first character
@@ -858,9 +888,9 @@ pub(crate) struct Filled {
 /// may be in the way.
 ///
 /// `blank` says every cell from `col` on is [`Cell::BLANK`] (a row output
-/// scrolled in): then nothing needs checking, and every character but ASCII
-/// writes its cell and a spacer after it, which the next character
-/// overwrites when the one before was narrow, with no branch on its width.
+/// scrolled in): then nothing needs checking, narrow characters write a single
+/// 24-byte cell with no speculative spacer, and wide characters write their
+/// cell and trailing spacer only when `width == 2`.
 fn fill_text(
 	cells: &mut [Cell],
 	mut col: usize,
@@ -883,76 +913,113 @@ fn fill_text(
 	let mut filled = Filled { bytes: 0, end: col, last: '\0', last_col: col };
 	let mut at = 0;
 	if blank {
-		let start = col;
 		// Where the next run of wide characters may be tried: past the
 		// bytes of the last one that turned out to be something else.
 		let mut wide_retry = 0;
 		while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
-			// Four bytes to decode from, zeros past the end of a short tail.
-			let word = rest.first_chunk::<4>().copied().unwrap_or_else(|| {
-				let mut word = [0; 4];
-				word[..rest.len()].copy_from_slice(rest);
-				word
-			});
-			if word[0] >> 4 == 0xe && at >= wide_retry {
-				let cells = words.get_mut(col..).unwrap_or_default();
-				match fill_wide_run(cells, &bytes[at..], text, spacer) {
-					Some((last, count)) => {
-						filled.last = last;
-						filled.last_col = col + 2 * (count - 1);
-						col += 2 * count;
-						at += 3 * count;
-						continue;
-					},
-					None => wide_retry = at + 3 * xutf::WIDE_RUN,
-				}
+			if col >= words.len() {
+				break;
 			}
-			// A cell and the one after it for a spacer; in the last column,
-			// room for a narrow character only.
-			let (cell, next) = match words.get_mut(col..) {
-				Some([cell, next, ..]) => (cell, Some(next)),
-				Some([cell]) => (cell, None),
-				_ => break,
-			};
-			if word[0] < 0x80 {
+			let b0 = rest[0];
+			if b0 < 0x80 {
 				// Printable ASCII: one narrow cell, no table and no spacer.
-				*cell = text(u32::from(word[0]));
-				filled.last = char::from(word[0]);
+				words[col] = text(u32::from(b0));
+				filled.last = char::from(b0);
 				filled.last_col = col;
 				col += 1;
 				at += 1;
 				continue;
 			}
-			// Three bytes (most of the BMP: CJK, kana, Hangul) take a branch
-			// the predictor runs ahead with, so the next character's load
-			// need not wait for this one's length to be computed.
-			let (c, len) = if word[0] >> 4 == 0xe {
-				let cp = u32::from(word[0] & 0x0f) << 12
-					| u32::from(word[1] & 0x3f) << 6
-					| u32::from(word[2] & 0x3f);
-				(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER), 3)
-			} else {
-				decode_word(word)
-			};
-			let width = simple_width(c);
-			match (width, next) {
-				(0, _) | (2, None) => break,
-				(_, Some(next)) => {
-					*cell = text(c as u32 | u32::from(width >> 1) << WIDTH_SHIFT);
-					*next = spacer;
-				},
-				(_, None) => *cell = text(c as u32),
+			if b0 < 0xe0 {
+				// All 2-byte UTF-8 code points (U+0080..=U+07FF) are narrow or
+				// zero-width: never wide, so never write a trailing spacer.
+				let &[b0, b1, ..] = rest else {
+					break;
+				};
+				let cp = u32::from(b0 & 0x1f) << 6 | u32::from(b1 & 0x3f);
+				let c = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
+				if !is_always_simple_narrow_2byte(b0) && simple_width(c) == 0 {
+					break;
+				}
+				words[col] = text(c as u32);
+				filled.last = c;
+				filled.last_col = col;
+				col += 1;
+				at += 2;
+				continue;
 			}
-			filled.last = c;
-			filled.last_col = col;
-			col += usize::from(width);
-			at += len;
-		}
-		if col > start
-			&& let Some(cell) = words.get_mut(col)
-		{
-			// The spacer after a narrow last character.
-			*cell = bytemuck::cast(Cell::BLANK);
+			if b0 < 0xf0 {
+				if is_wide_run_lead(b0)
+					&& at >= wide_retry
+					&& col + 1 < words.len()
+					&& rest.get(3).is_some_and(|&next| is_wide_run_lead(next))
+				{
+					match fill_wide_run(&mut words[col..], rest, text, spacer) {
+						Some((last, count)) => {
+							filled.last = last;
+							filled.last_col = col + 2 * (count - 1);
+							col += 2 * count;
+							at += 3 * count;
+							continue;
+						},
+						None => wide_retry = at + 3 * xutf::WIDE_RUN,
+					}
+				}
+				let &[b0, b1, b2, ..] = rest else {
+					break;
+				};
+				let cp = u32::from(b0 & 0x0f) << 12 | u32::from(b1 & 0x3f) << 6 | u32::from(b2 & 0x3f);
+				let c = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
+				match simple_width(c) {
+					1 => {
+						words[col] = text(c as u32);
+						filled.last = c;
+						filled.last_col = col;
+						col += 1;
+					},
+					2 => {
+						let Some([cell, next, ..]) = words.get_mut(col..) else {
+							break;
+						};
+						*cell = text(c as u32 | 1 << WIDTH_SHIFT);
+						*next = spacer;
+						filled.last = c;
+						filled.last_col = col;
+						col += 2;
+					},
+					_ => break,
+				}
+				at += 3;
+				continue;
+			}
+			let &[b0, b1, b2, b3, ..] = rest else {
+				break;
+			};
+			let cp = u32::from(b0 & 0x07) << 18
+				| u32::from(b1 & 0x3f) << 12
+				| u32::from(b2 & 0x3f) << 6
+				| u32::from(b3 & 0x3f);
+			let c = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
+			match simple_width(c) {
+				1 => {
+					words[col] = text(c as u32);
+					filled.last = c;
+					filled.last_col = col;
+					col += 1;
+				},
+				2 => {
+					let Some([cell, next, ..]) = words.get_mut(col..) else {
+						break;
+					};
+					*cell = text(c as u32 | 1 << WIDTH_SHIFT);
+					*next = spacer;
+					filled.last = c;
+					filled.last_col = col;
+					col += 2;
+				},
+				_ => break,
+			}
+			at += 4;
 		}
 		// What stopped the run (a character that is not simple, the row's
 		// end) stops the checking loop below as well, which would read the
@@ -972,6 +1039,25 @@ fn fill_text(
 			col += 1;
 			at += 1;
 			filled.last = char::from(lead);
+			continue;
+		}
+		if lead < 0xe0 {
+			let Some(&[b0, b1, ..]) = bytes.get(at..) else {
+				break;
+			};
+			let cp = u32::from(b0 & 0x1f) << 6 | u32::from(b1 & 0x3f);
+			let c = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
+			if !is_always_simple_narrow_2byte(b0) && simple_width(c) == 0 {
+				break;
+			}
+			let Some(cell) = words.get_mut(col).filter(|cell| !is_occupied(cell)) else {
+				break;
+			};
+			*cell = text(c as u32);
+			filled.last_col = col;
+			col += 1;
+			at += 2;
+			filled.last = c;
 			continue;
 		}
 		let (c, len) = decode_utf8(bytes, at);
@@ -1032,23 +1118,6 @@ fn fill_wide_run(
 		*pair = [text(u32::from(point) | 1 << WIDTH_SHIFT), spacer];
 	}
 	Some((last, count))
-}
-
-/// The character starting the valid UTF-8 in `word` (which may go on past it)
-/// and its length, without a branch on the length.
-#[inline(always)]
-fn decode_word(word: [u8; 4]) -> (char, usize) {
-	let bits = u32::from_be_bytes(word);
-	let ones = word[0].leading_ones();
-	let len = ones + u32::from(ones == 0);
-	// All four bytes as if they made one character, then the bytes past the
-	// character shifted out: the lead byte keeps 7, 5, 4 or 3 bits.
-	let all = (bits >> 24 & 0x7f >> ones) << 18
-		| (bits >> 16 & 0x3f) << 12
-		| (bits >> 8 & 0x3f) << 6
-		| bits & 0x3f;
-	let cp = all >> (6 * (4 - len));
-	(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER), len as usize)
 }
 
 /// The character starting at `at` in the valid UTF-8 `bytes`, not ASCII, and
@@ -2731,7 +2800,7 @@ mod tests {
 
 	#[test]
 	fn ascii_overwrite_matches_whole_cells_at_every_tail_length() {
-		const TEXT: &[u8; 19] = b"abCD0123 efGH4567!?";
+		const TEXT: &[u8; 64] = b"abCD0123 efGH4567!?~`[]{}()<>+-*/=_,.;:'\"\\|@#$%^&0123456789abcde";
 		let pen = Pen {
 			bg: Color::Indexed(21),
 			fg: Color::Rgb(Rgb8([1, 2, 3])),
@@ -3066,5 +3135,65 @@ mod tests {
 		assert_eq!(all2[3].ch(), 'a');
 		assert_eq!(all2[4].ch(), 'b');
 		assert_eq!(cloned2.cells(), all2);
+	}
+
+	#[test]
+	fn fill_text_writes_narrow_utf8_without_spacers_and_preserves_wide_pairs() {
+		// Exhaustively verify the 2-byte fast-path invariants against xutf.
+		let mut buf = [0u8; 4];
+		for cp in 0x80..=0x7ffu32 {
+			let ch = char::from_u32(cp).expect("valid scalar");
+			let lead = ch.encode_utf8(&mut buf).as_bytes()[0];
+			let w = simple_width(ch);
+			assert_ne!(w, 2, "U+{cp:04X} must not be wide");
+			if is_always_simple_narrow_2byte(lead) {
+				assert_eq!(w, 1, "U+{cp:04X} under fast 2-byte lead 0x{lead:02x} must be width 1");
+			}
+		}
+
+		let style = Style::new(&Pen { fg: Color::Indexed(4), ..Pen::default() });
+		let sentinel = Cell::text('Z', style, 0);
+		let mut cells = vec![sentinel; 10];
+		// Narrow 2-byte, 3-byte and 4-byte characters on a blank row write
+		// only their own cells without touching the cell past `filled.end`.
+		let narrow = "éж→𐌀";
+		let filled = fill_text(&mut cells, 0, narrow.as_bytes(), style, 0, true);
+		assert_eq!(
+			(filled.bytes, filled.end, filled.last, filled.last_col),
+			(narrow.len(), 4, '𐌀', 3)
+		);
+		assert_eq!(cells[0], Cell::text('é', style, 0));
+		assert_eq!(cells[1], Cell::text('ж', style, 0));
+		assert_eq!(cells[2], Cell::text('→', style, 0));
+		assert_eq!(cells[3], Cell::text('𐌀', style, 0));
+		assert_eq!(cells[4], sentinel, "narrow UTF-8 must not write a speculative spacer past end");
+
+		// Wide 3-byte and 4-byte characters write their trailing spacer cell
+		// and stop cleanly before the last column when only 1 cell remains.
+		let mut wide_cells = vec![Cell::BLANK; 5];
+		let wide = "中🦀漢";
+		let filled = fill_text(&mut wide_cells, 0, wide.as_bytes(), style, 0, true);
+		assert_eq!(
+			(filled.bytes, filled.end, filled.last, filled.last_col),
+			("中🦀".len(), 4, '🦀', 2)
+		);
+		assert_eq!(wide_cells[0].ch(), '中');
+		assert_eq!(wide_cells[0].width(), Width::Wide);
+		assert_eq!(wide_cells[1].width(), Width::Spacer);
+		assert_eq!(wide_cells[2].ch(), '🦀');
+		assert_eq!(wide_cells[2].width(), Width::Wide);
+		assert_eq!(wide_cells[3].width(), Width::Spacer);
+		assert_eq!(wide_cells[4], Cell::BLANK);
+
+		// Non-simple characters (combining marks, ZWJ, VS16, regional indicators,
+		// Hangul jamo) stop `fill_text` at the exact byte boundary.
+		for stop in ["e\u{301}", "é\u{200d}", "❤\u{fe0f}", "a\u{1f1e9}", "é\u{1100}"] {
+			let mut row = vec![Cell::BLANK; 6];
+			let first = stop.chars().next().expect("first");
+			let got = fill_text(&mut row, 0, stop.as_bytes(), style, 0, true);
+			assert_eq!(got.bytes, first.len_utf8(), "must stop before non-simple in {stop:?}");
+			assert_eq!(got.end, 1);
+			assert_eq!(row[1], Cell::BLANK);
+		}
 	}
 }

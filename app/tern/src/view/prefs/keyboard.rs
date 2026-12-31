@@ -86,7 +86,107 @@ struct Chord {
 }
 
 /// Commands by keymap name, shared by the shortcut rows and the rebind toast.
-pub(super) type PluginCommands = BTreeMap<Rc<str>, crate::plugins::Command>;
+pub type PluginCommands = BTreeMap<Rc<str>, crate::plugins::Command>;
+
+/// One topic section in the live keyboard shortcuts cheatsheet.
+#[derive(Clone, Debug)]
+pub struct ShortcutGroup {
+	/// Localized section title.
+	pub title: String,
+	/// Bound shortcuts in this group, in display order.
+	pub items: Vec<ShortcutItem>,
+}
+
+/// One bound shortcut entry in the live keyboard shortcuts cheatsheet.
+#[derive(Clone, Debug)]
+pub struct ShortcutItem {
+	/// Human-readable command or action label.
+	pub label:  String,
+	/// Optional scope/context hint.
+	pub hint:   String,
+	/// Keymap action id (`settings.json` name) for search matching.
+	pub action: String,
+	/// Bound chords, each as a sequence of keycap labels (primary first).
+	pub chords: Vec<Vec<Cow<'static, str>>>,
+}
+
+/// Returns live bound shortcuts grouped by topic, reflecting active presets,
+/// user rebindings, and loaded plugins.
+pub fn cheatsheet_groups(
+	settings: &Settings,
+	plugins: &PluginCommands,
+	plugin_keys: &PluginKeys,
+) -> Vec<ShortcutGroup> {
+	let all = rows(settings, plugins, plugin_keys);
+	let mut groups = Vec::new();
+	for mine in all.chunk_by(|a, b| a.topic == b.topic) {
+		let items: Vec<ShortcutItem> = mine
+			.iter()
+			.filter(|row| !row.chords.is_empty())
+			.map(|row| {
+				let hint = match &row.target {
+					// The caps say which tabs (`⌘1–9`); only the tenth's own key
+					// needs words.
+					Target::Tabs => {
+						let tenth = keymap::shown_label(&Action::Tab(9));
+						let zero_based = row
+							.chords
+							.iter()
+							.any(|c| c.caps.last().is_some_and(|cap| cap.as_ref() == "0–9"));
+						if zero_based || tenth.is_empty() {
+							String::new()
+						} else {
+							tr!("prefs.keyboard.tenth_tab", tenth = stencil_i18n::Arg::display(&tenth))
+						}
+					},
+					Target::One(_) => row.hint.clone(),
+				};
+				ShortcutItem {
+					label: row.label.clone(),
+					hint,
+					action: match &row.target {
+						Target::One(action) => action.to_string(),
+						Target::Tabs => String::from("goto_tab"),
+					},
+					chords: row.chords.iter().map(|c| c.caps.clone()).collect(),
+				}
+			})
+			.collect();
+		if items.is_empty() {
+			continue;
+		}
+		groups.push(ShortcutGroup { title: topic_title(&mine[0].topic).into_owned(), items });
+	}
+	groups
+}
+
+/// Localized heading for `topic`.
+fn topic_title(topic: &Topic) -> Cow<'_, str> {
+	match topic {
+		Topic::Plugin(group) => Cow::Borrowed(group.as_str()),
+		Topic::Builtin(i) => match TOPICS[*i] {
+			"topic_tabs_and_sessions" => {
+				stencil_i18n::tr!("prefs.keyboard.topic_tabs_and_sessions")
+			},
+			"topic_blocks_and_splits" => {
+				stencil_i18n::tr!("prefs.keyboard.topic_blocks_and_splits")
+			},
+			"topic_scrollback_find_and_clipboard" => {
+				stencil_i18n::tr!("prefs.keyboard.topic_scrollback_find_and_clipboard")
+			},
+			"topic_window" => stencil_i18n::tr!("prefs.keyboard.topic_window"),
+			"topic_typing" => stencil_i18n::tr!("prefs.keyboard.topic_typing"),
+			"topic_editor" => stencil_i18n::tr!("prefs.keyboard.topic_editor"),
+			"topic_databases" => stencil_i18n::tr!("prefs.keyboard.topic_databases"),
+			"topic_notebooks" => stencil_i18n::tr!("prefs.keyboard.topic_notebooks"),
+			"topic_boards" => stencil_i18n::tr!("prefs.keyboard.topic_boards"),
+			"topic_canvases" => stencil_i18n::tr!("prefs.keyboard.topic_canvases"),
+			"topic_disassembler" => tr!("prefs.disasm.title"),
+			"topic_git" => stencil_i18n::tr!("prefs.keyboard.topic_git"),
+			_ => unreachable!("unknown shortcut topic"),
+		},
+	}
+}
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Topic {
@@ -226,30 +326,7 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 	pane_actions(doc, prefs, model);
 	let rows = rows(&model.settings, &model.plugin_commands, &model.plugin_keys);
 	for mine in rows.chunk_by(|a, b| a.topic == b.topic) {
-		let title = match &mine[0].topic {
-			Topic::Plugin(group) => Cow::Borrowed(group.as_str()),
-			Topic::Builtin(topic) => match TOPICS[*topic] {
-				"topic_tabs_and_sessions" => {
-					stencil_i18n::tr!("prefs.keyboard.topic_tabs_and_sessions")
-				},
-				"topic_blocks_and_splits" => {
-					stencil_i18n::tr!("prefs.keyboard.topic_blocks_and_splits")
-				},
-				"topic_scrollback_find_and_clipboard" => {
-					stencil_i18n::tr!("prefs.keyboard.topic_scrollback_find_and_clipboard")
-				},
-				"topic_window" => stencil_i18n::tr!("prefs.keyboard.topic_window"),
-				"topic_typing" => stencil_i18n::tr!("prefs.keyboard.topic_typing"),
-				"topic_editor" => stencil_i18n::tr!("prefs.keyboard.topic_editor"),
-				"topic_databases" => stencil_i18n::tr!("prefs.keyboard.topic_databases"),
-				"topic_notebooks" => stencil_i18n::tr!("prefs.keyboard.topic_notebooks"),
-				"topic_boards" => stencil_i18n::tr!("prefs.keyboard.topic_boards"),
-				"topic_canvases" => stencil_i18n::tr!("prefs.keyboard.topic_canvases"),
-				"topic_disassembler" => tr!("prefs.disasm.title"),
-				"topic_git" => stencil_i18n::tr!("prefs.keyboard.topic_git"),
-				_ => unreachable!("unknown shortcut topic"),
-			},
-		};
+		let title = topic_title(&mine[0].topic);
 		let sec = section(doc, prefs, &title);
 		for row in mine {
 			let labels: SmallVec<[_; 4]> = row.chords.iter().map(|c| cap_refs(&c.caps)).collect();
@@ -823,14 +900,17 @@ fn rows(settings: &Settings, plugins: &PluginCommands, plugin_keys: &PluginKeys)
 		});
 	}
 	let (topic, order) = place(&Action::Run(Command::NextTab));
+	let tenth = keymap::shown_label(&Action::Tab(9));
+	let tab_hint = if tenth.is_empty() {
+		tr!("prefs.keyboard.bind_any_digit_hint").into_owned()
+	} else {
+		tr!("prefs.keyboard.bind_digit_hint", tenth = stencil_i18n::Arg::display(&tenth))
+	};
 	rows.push(Row {
 		topic: Topic::Builtin(topic),
 		order,
 		label: stencil_i18n::tr!("prefs.keyboard.show_tab_by_number").into_owned(),
-		hint: tr!(
-			"prefs.keyboard.bind_digit_hint",
-			tenth = stencil_i18n::Arg::display(&keymap::shown_label(&Action::Tab(9)))
-		),
+		hint: tab_hint,
 		target: Target::Tabs,
 		chords: tabs,
 		changed: tabs_changed,

@@ -264,29 +264,16 @@ impl Params {
 			if pos >= len {
 				return None;
 			}
-			let mut byte = bytes[pos];
-			if byte.is_ascii_digit() {
-				let start = pos;
-				let mut value = u32::from(byte - b'0');
-				loop {
-					pos += 1;
-					if pos >= len {
-						return None;
-					}
-					byte = bytes[pos];
-					if !byte.is_ascii_digit() {
-						break;
-					}
-					if pos - start < usize::from(MAX_CSI_DIGITS) {
-						value = value.wrapping_mul(10).wrapping_add(u32::from(byte - b'0'));
-					}
-				}
+			let byte = bytes[pos];
+			let d0 = byte.wrapping_sub(b'0');
+			if d0 < 10 {
+				let (value, end) = parse_csi_digits(bytes, &mut pos, d0)?;
 				if n >= MAX_CSI_PARAMS {
 					return None;
 				}
 				self.values[n] = value;
 				n += 1;
-				sep = byte;
+				sep = end;
 			} else {
 				sep = byte;
 				if matches!(sep, b';' | b':') {
@@ -299,25 +286,35 @@ impl Params {
 			}
 		}
 		*at = pos;
-		let mut groups = n;
 		if sep == b':' {
-			// The last scalar opens a group. Only now do we need offsets.
-			groups -= 1;
-			if groups != 0 {
-				self.starts[1..=groups].copy_from_slice(&Self::SCALAR_STARTS[1..=groups]);
-			}
-			let mut group_start = groups;
-			loop {
-				sep = self.collect_field(bytes, at, &mut n)?;
-				if sep != b':' {
-					if n != group_start {
-						groups += 1;
-						self.starts[groups] = n as u16;
-						group_start = n;
-					}
-					if sep != b';' {
-						break;
-					}
+			return self.collect_colon_groups(bytes, at, n);
+		}
+		self.ngroups = n as u16;
+		self.nvalues = n as u16;
+		Some(sep)
+	}
+
+	/// Cold path for CSI parameter lists containing `:` sub-parameter groups
+	/// (for example `38:2::1:2:3m` or `4:3m`).
+	#[cold]
+	fn collect_colon_groups(&mut self, bytes: &[u8], at: &mut usize, mut n: usize) -> Option<u8> {
+		// The last scalar opens a group. Only now do we need offsets.
+		let mut groups = n - 1;
+		if groups != 0 {
+			self.starts[1..=groups].copy_from_slice(&Self::SCALAR_STARTS[1..=groups]);
+		}
+		let mut group_start = groups;
+		let mut sep;
+		loop {
+			sep = self.collect_field(bytes, at, &mut n)?;
+			if sep != b':' {
+				if n != group_start {
+					groups += 1;
+					self.starts[groups] = n as u16;
+					group_start = n;
+				}
+				if sep != b';' {
+					break;
 				}
 			}
 		}
@@ -385,25 +382,42 @@ impl PartialEq for Params {
 
 impl Eq for Params {}
 
+/// Parses a decimal CSI parameter whose first digit `d0` (`0..=9`) is at
+/// `*at`, leaving `*at` on the terminating non-digit byte. Only the low 32
+/// bits of the first 16 digits are delivered.
+#[inline]
+fn parse_csi_digits(bytes: &[u8], at: &mut usize, d0: u8) -> Option<(u32, u8)> {
+	let len = bytes.len();
+	let start = *at;
+	let mut pos = start;
+	let mut value = u32::from(d0);
+	loop {
+		pos += 1;
+		if pos >= len {
+			return None;
+		}
+		let byte = bytes[pos];
+		let d = byte.wrapping_sub(b'0');
+		if d >= 10 {
+			*at = pos;
+			return Some((value, byte));
+		}
+		if pos - start < usize::from(MAX_CSI_DIGITS) {
+			value = value.wrapping_mul(10).wrapping_add(u32::from(d));
+		}
+	}
+}
+
 /// Reads a decimal field of a complete CSI, leaving `at` on its terminator.
 /// Only the low 32 bits of the first 16 digits are delivered.
-#[inline(always)]
-fn whole_csi_value(bytes: &[u8], at: &mut usize, mut byte: u8) -> Option<(Option<u32>, u8)> {
-	if !byte.is_ascii_digit() {
+#[inline]
+fn whole_csi_value(bytes: &[u8], at: &mut usize, byte: u8) -> Option<(Option<u32>, u8)> {
+	let d0 = byte.wrapping_sub(b'0');
+	if d0 >= 10 {
 		return Some((None, byte));
 	}
-	let start = *at;
-	let mut value = u32::from(byte - b'0');
-	loop {
-		*at += 1;
-		byte = *bytes.get(*at)?;
-		if !byte.is_ascii_digit() {
-			return Some((Some(value), byte));
-		}
-		if *at - start < usize::from(MAX_CSI_DIGITS) {
-			value = value.wrapping_mul(10).wrapping_add(u32::from(byte - b'0'));
-		}
-	}
+	let (value, end) = parse_csi_digits(bytes, at, d0)?;
+	Some((Some(value), end))
 }
 
 /// One CSI sequence being accumulated.
@@ -1321,11 +1335,12 @@ impl Parser {
 						continue;
 					},
 					0x20..=0x7e => {
-						// A lone character between controls needs no vector scan.
+						// A lone character between controls or UTF-8 needs no vector
+						// scan.
 						at += 1;
 						if matches!(bytes.get(at), Some(0x20..=0x7e)) {
 							at += 1;
-							at += xutf::plain_prefix(&bytes[at..]);
+							at += plain_ascii_prefix(&bytes[at..]);
 						}
 						if bytes.get(at).is_none_or(u8::is_ascii) {
 							// SAFETY: the first byte and the entire prefix are
@@ -1569,7 +1584,7 @@ impl Parser {
 	) -> Option<usize> {
 		let mut byte = *bytes.get(at)?;
 		let leader = match byte {
-			b'?' | b'>' | b'<' | b'=' => {
+			b'<'..=b'?' => {
 				let leader = byte;
 				at += 1;
 				byte = *bytes.get(at)?;
@@ -1837,10 +1852,17 @@ impl Parser {
 	}
 
 	/// Sends the text collected so far, if any, as one run.
+	#[inline(always)]
 	fn flush_print<H: Handler>(&mut self, handler: &mut H) {
 		if self.print.is_empty() {
 			return;
 		}
+		self.flush_print_slow(handler);
+	}
+
+	/// Cold path for [`Self::flush_print`] when buffered text is non-empty.
+	#[cold]
+	fn flush_print_slow<H: Handler>(&mut self, handler: &mut H) {
 		handler.print(&self.print);
 		if self.print.capacity() > SCRATCH_CAP {
 			self.print = String::new();
@@ -1848,6 +1870,36 @@ impl Parser {
 			self.print.clear();
 		}
 	}
+}
+
+/// Returns the length of the longest printable ASCII (`0x20..=0x7e`) prefix of
+/// `bytes`.
+///
+/// Uses a single 8-byte GPR SWAR head probe so short SGR-fragmented tokens
+/// avoid SIMD setup before escalating directly to [`xutf::plain_prefix`] on
+/// longer runs without a 17–31 byte cliff.
+#[inline]
+fn plain_ascii_prefix(bytes: &[u8]) -> usize {
+	const LO: u64 = 0x2020_2020_2020_2020;
+	const ONE: u64 = 0x0101_0101_0101_0101;
+	const HI: u64 = 0x8080_8080_8080_8080;
+
+	if let Some((&b0, rest)) = bytes.split_first_chunk::<8>() {
+		let w0 = u64::from_le_bytes(b0);
+		let bad0 = (w0 | w0.wrapping_sub(LO) | w0.wrapping_add(ONE)) & HI;
+		if bad0 != 0 {
+			return (bad0.trailing_zeros() as usize) >> 3;
+		}
+		return 8 + xutf::plain_prefix(rest);
+	}
+	let mut i = 0;
+	for &b in bytes {
+		if !matches!(b, 0x20..=0x7e) {
+			break;
+		}
+		i += 1;
+	}
+	i
 }
 
 /// Whether `byte` is a CSI final byte: 0x40..=0x7e except `[` `\` `]` `^` `_`,
@@ -2865,5 +2917,248 @@ mod tests {
 		let mut parser = Parser::new();
 		parser.advance(&mut probe, b"\x1b[38:2::1:2:3;0m");
 		assert!(probe.checked);
+	}
+
+	#[test]
+	fn swar_plain_ascii_prefix_edge_cases() {
+		let scalar_ref = |bytes: &[u8]| {
+			bytes
+				.iter()
+				.take_while(|&&b| matches!(b, 0x20..=0x7e))
+				.count()
+		};
+
+		// Empty and all-printable lengths 0..=64 using boundary printable bytes.
+		for fill in [0x20u8, b'a', 0x7e] {
+			for len in 0..=64 {
+				let buf = vec![fill; len];
+				assert_eq!(plain_ascii_prefix(&buf), len, "fill={fill:#04x} len={len}");
+				assert_eq!(plain_ascii_prefix(&buf), xutf::plain_prefix(&buf));
+			}
+		}
+
+		// Every non-printable byte (0x00..=0x1f, 0x7f, 0x80..=0xff) placed at
+		// every position across lengths 1..=64 (with 0x20 and 0x7e prefixes to
+		// catch any cross-byte borrow/carry contamination in the SWAR words).
+		let bad_bytes: Vec<u8> = (0x00..=0x1f)
+			.chain([0x7f, 0x80, 0x81, 0x9b, 0xc2, 0xe0, 0xf0, 0xfe, 0xff])
+			.collect();
+		for fill in [0x20u8, 0x7e] {
+			for len in [1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64] {
+				let mut buf = vec![fill; len];
+				for pos in 0..len {
+					for &bad in &bad_bytes {
+						buf[pos] = bad;
+						let got = plain_ascii_prefix(&buf);
+						assert_eq!(got, pos, "fill={fill:#04x} len={len} pos={pos} bad={bad:#04x}");
+						assert_eq!(got, scalar_ref(&buf));
+						assert_eq!(got, xutf::plain_prefix(&buf));
+					}
+					buf[pos] = fill;
+				}
+			}
+		}
+
+		// Verify end-to-end parsing of short SGR-fragmented printable runs at
+		// every length 1..=32 against byte-by-byte parsing.
+		let mut stream = Vec::new();
+		for len in 1..=32 {
+			stream.extend_from_slice(b"\x1b[32m");
+			for j in 0..len {
+				stream.push(b'a' + (j % 26) as u8);
+			}
+			stream.extend_from_slice(b"\x1b[0m");
+		}
+		let bytewise: Vec<&[u8]> = stream.chunks(1).collect();
+		assert_eq!(parse_one(&stream), parse(&bytewise));
+	}
+
+	#[test]
+	fn csi_whole_fast_path_parity() {
+		/// Handler that declines `csi_scalar` and `csi_private_mode` so both
+		/// the fast-path direct dispatch and fallback `Handler::csi` paths are
+		/// verified against the byte-by-byte incremental state machine.
+		#[derive(Default)]
+		struct DecliningRecorder(Recorder);
+
+		impl Handler for DecliningRecorder {
+			fn print(&mut self, text: &str) {
+				self.0.print(text);
+			}
+
+			fn print_ascii(&mut self, text: &str) {
+				self.0.print_ascii(text);
+			}
+
+			fn execute(&mut self, byte: u8) {
+				self.0.execute(byte);
+			}
+
+			fn csi(&mut self, csi: &Csi<'_>) {
+				self.0.csi(csi);
+			}
+
+			fn esc(&mut self, intermediates: &[u8], final_byte: u8) {
+				self.0.esc(intermediates, final_byte);
+			}
+
+			fn osc(&mut self, osc: &Osc<'_>) {
+				self.0.osc(osc);
+			}
+
+			fn dcs(&mut self, data: &[u8]) {
+				self.0.dcs(data);
+			}
+
+			fn apc(&mut self, data: &[u8]) -> Chunk {
+				self.0.apc(data)
+			}
+
+			fn pm(&mut self, data: &[u8]) {
+				self.0.pm(data);
+			}
+
+			fn sos(&mut self, data: &[u8]) {
+				self.0.sos(data);
+			}
+		}
+
+		let cases: &[&[u8]] = &[
+			// 0-param and 1-param fast paths (1..=4 digits, plus 5+ and >16 digit
+			// wrap).
+			b"\x1b[m",
+			b"\x1b[0m",
+			b"\x1b[1m",
+			b"\x1b[32m",
+			b"\x1b[100m",
+			b"\x1b[1049m",
+			b"\x1b[12345m",
+			b"\x1b[4294967295m",
+			b"\x1b[4294967296m",
+			b"\x1b[9999999999999999m",
+			b"\x1b[99999999999999999999m",
+			b"\x1b[H",
+			b"\x1b[K",
+			b"\x1b[2K",
+			b"\x1b[J",
+			b"\x1b[2J",
+			// Standard multi-param SGR & cursor movement.
+			b"\x1b[1;32m",
+			b"\x1b[38;5;208m",
+			b"\x1b[38;2;255;128;64m",
+			b"\x1b[0;1;38;2;1;2;3;48;5;200m",
+			b"\x1b[12;40H",
+			b"\x1b[;40H",
+			b"\x1b[12;H",
+			b"\x1b[;m",
+			b"\x1b[1;;2m",
+			b"\x1b[1;m",
+			// Colon sub-parameters (Kitty / ITU T.416) and leading/trailing
+			// colons.
+			b"\x1b[4:3m",
+			b"\x1b[38:2::1:2:3m",
+			b"\x1b[38:2:0:10:20:30;48:5:99m",
+			b"\x1b[38:2:m",
+			b"\x1b[38:2:;1m",
+			b"\x1b[1;:2m",
+			b"\x1b[:1m",
+			b"\x1b[?:1m",
+			// Private modes & leaders & intermediates.
+			b"\x1b[?25l",
+			b"\x1b[?25h",
+			b"\x1b[?1049h",
+			b"\x1b[?2026l",
+			b"\x1b[?h",
+			b"\x1b[?1;2h",
+			b"\x1b[>4;2m",
+			b"\x1b[=5;1u",
+			b"\x1b[<u",
+			b"\x1b[ q",
+			b"\x1b[0 q",
+			b"\x1b[1;2!p",
+			// Embedded C0 control inside CSI (falls back to state machine).
+			b"\x1b[1\x07;2m",
+		];
+
+		const PADS: &[&[u8]] = &[b"", b"x", b"xy", b"xyz", b"trailing text"];
+		for &seq in cases {
+			// Exercise both at chunk end (short tail) and with >= 8 trailing
+			// bytes.
+			for &pad in PADS {
+				let mut input = Vec::with_capacity(seq.len() + pad.len());
+				input.extend_from_slice(seq);
+				input.extend_from_slice(pad);
+				let bytewise: Vec<&[u8]> = input.chunks(1).collect();
+				let expected = parse(&bytewise);
+				assert_eq!(parse_one(&input), expected, "seq={seq:?} pad={pad:?}");
+
+				// Also verify with a handler that declines `csi_scalar` /
+				// `csi_private_mode`.
+				let mut parser = Parser::new();
+				let mut rec = DecliningRecorder::default();
+				parser.advance(&mut rec, &input);
+				assert_eq!(rec.0.events, expected, "declining seq={seq:?} pad={pad:?}");
+			}
+		}
+
+		// Exact MAX_CSI_PARAMS (256) succeeds; 257 parameters are abandoned.
+		let mut max_ok = b"\x1b[".to_vec();
+		for i in 0..MAX_CSI_PARAMS {
+			if i > 0 {
+				max_ok.push(b';');
+			}
+			max_ok.extend_from_slice(i.to_string().as_bytes());
+		}
+		max_ok.push(b'm');
+		let bytewise_ok: Vec<&[u8]> = max_ok.chunks(1).collect();
+		assert_eq!(parse_one(&max_ok), parse(&bytewise_ok));
+
+		let mut over = max_ok[..max_ok.len() - 1].to_vec();
+		over.extend_from_slice(b";1m");
+		let bytewise_over: Vec<&[u8]> = over.chunks(1).collect();
+		assert_eq!(parse_one(&over), parse(&bytewise_over));
+		assert!(parse_one(&over).is_empty());
+
+		let mut over_tail = max_ok[..max_ok.len() - 1].to_vec();
+		over_tail.extend_from_slice(b";1;2m");
+		let bytewise_over_tail: Vec<&[u8]> = over_tail.chunks(1).collect();
+		assert_eq!(parse_one(&over_tail), parse(&bytewise_over_tail));
+		assert_eq!(parse_one(&over_tail), only_text("2m"));
+
+		// Verify `csi_private_mode` fast path fires with exact mode and state.
+		#[derive(Default)]
+		struct ModeProbe(Vec<(u32, bool)>);
+		impl Handler for ModeProbe {
+			fn print(&mut self, _text: &str) {}
+
+			fn print_ascii(&mut self, _text: &str) {}
+
+			fn execute(&mut self, _byte: u8) {}
+
+			fn csi(&mut self, _csi: &Csi<'_>) {}
+
+			fn csi_private_mode(&mut self, mode: u32, on: bool) -> bool {
+				self.0.push((mode, on));
+				true
+			}
+
+			fn esc(&mut self, _intermediates: &[u8], _final_byte: u8) {}
+
+			fn osc(&mut self, _osc: &Osc<'_>) {}
+
+			fn dcs(&mut self, _data: &[u8]) {}
+
+			fn apc(&mut self, _data: &[u8]) -> Chunk {
+				Chunk::None
+			}
+
+			fn pm(&mut self, _data: &[u8]) {}
+
+			fn sos(&mut self, _data: &[u8]) {}
+		}
+		let mut modes = ModeProbe::default();
+		let mut parser = Parser::new();
+		parser.advance(&mut modes, b"\x1b[?25l\x1b[?2026h\x1b[?1049l\x1b[?25h");
+		assert_eq!(modes.0, vec![(25, false), (2026, true), (1049, false), (25, true)]);
 	}
 }

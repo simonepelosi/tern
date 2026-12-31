@@ -20,7 +20,10 @@ use stencil_git::{
 	model::{LfsOp, PullMode, RepoPrefs},
 	ops::Op,
 	repos::Opening,
-	settings::{GitSettings, MIN_INITIAL_COMMITS, Profile},
+	settings::{
+		DateFormat, FileListMode, GitSettings, GraphDensity, InspectorDock, MIN_INITIAL_COMMITS,
+		Profile,
+	},
 };
 use stencil_icons::IconHandle;
 #[cfg(desktop)]
@@ -200,14 +203,26 @@ pub(super) fn discrete(git: &GitSettings) -> GitSettings {
 		ssh_private_key: String::new(),
 		ssh_public_key: String::new(),
 		external_editor: String::new(),
+		external_diff_tool: String::new(),
+		external_merge_tool: String::new(),
 		gpg_program: String::new(),
 		gpg_key_id: String::new(),
 		git_executable: String::new(),
+		date_format_custom: String::new(),
 		ai_model: String::new(),
+		ai_prompt_commit: String::new(),
+		ai_prompt_explain: String::new(),
+		ai_prompt_stash: String::new(),
 		ref_column_width: d.ref_column_width,
 		graph_column_width: d.graph_column_width,
 		message_column_width: d.message_column_width,
+		author_column_width: d.author_column_width,
+		changes_column_width: d.changes_column_width,
+		date_column_width: d.date_column_width,
+		sha_column_width: d.sha_column_width,
+		graph_columns_order: d.graph_columns_order,
 		inspector_width: d.inspector_width,
+		inspector_height: d.inspector_height,
 		..git.clone()
 	}
 }
@@ -283,10 +298,33 @@ fn fetching(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 			(PullMode::FetchAll, &stencil_i18n::tr!("prefs.git.fetch_only")),
 			(PullMode::FastForward, &stencil_i18n::tr!("prefs.git.fast_forward")),
 			(PullMode::FastForwardOnly, &stencil_i18n::tr!("prefs.git.ff_only")),
+			(PullMode::Merge, &stencil_i18n::tr!("prefs.git.merge")),
 			(PullMode::Rebase, &stencil_i18n::tr!("prefs.git.rebase")),
 		],
 		|s| s.git.pull_mode,
 		|s, v| s.git.pull_mode = v,
+	);
+
+	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.git.working_tree"));
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.auto_stash"),
+		&stencil_i18n::tr!("prefs.git.auto_stash_hint"),
+		|s| s.git.auto_stash,
+		|s, v| s.git.auto_stash = v,
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.auto_stash_on_rebase"),
+		&stencil_i18n::tr!("prefs.git.auto_stash_on_rebase_hint"),
+		|s| s.git.auto_stash_on_rebase,
+		|s, v| s.git.auto_stash_on_rebase = v,
 	);
 
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.git.history"));
@@ -327,7 +365,53 @@ fn fetching(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 
 /// Graph columns, diffs, encoding and panel sizes.
 fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
+	use stencil_git::graph::GraphColumn;
+
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.git.graph_columns"));
+	segmented(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.graph_density"),
+		&stencil_i18n::tr!("prefs.git.graph_density_desc"),
+		&[
+			(GraphDensity::Rich, &stencil_i18n::tr!("prefs.git.graph_density_rich")),
+			(GraphDensity::Compact, &stencil_i18n::tr!("prefs.git.graph_density_compact")),
+		],
+		|s| s.git.graph_density,
+		|s, v| s.git.graph_density = v,
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("git.graph.branch_tag"),
+		&stencil_i18n::tr!("git.graph.branch_tag_desc"),
+		|s| s.git.column_visible(GraphColumn::Ref),
+		|s, v| s.git.set_column_visible(GraphColumn::Ref, v),
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("git.graph.graph"),
+		&stencil_i18n::tr!("git.graph.graph_desc"),
+		|s| s.git.column_visible(GraphColumn::Graph),
+		|s, v| s.git.set_column_visible(GraphColumn::Graph, v),
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("git.graph.commit_message"),
+		&stencil_i18n::tr!("git.graph.commit_message_desc"),
+		|s| s.git.column_visible(GraphColumn::Message),
+		|s, v| s.git.set_column_visible(GraphColumn::Message, v),
+	);
 	switch(
 		doc,
 		prefs,
@@ -335,8 +419,33 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		sec,
 		&stencil_i18n::tr!("prefs.git.author"),
 		&stencil_i18n::tr!("prefs.git.avatar_and_name_of_each_commit_s"),
-		|s| s.git.show_commit_author,
-		|s, v| s.git.show_commit_author = v,
+		|s| s.git.column_visible(GraphColumn::Author),
+		|s, v| s.git.set_column_visible(GraphColumn::Author, v),
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.author_avatar_only"),
+		&stencil_i18n::tr!("prefs.git.author_avatar_only_desc"),
+		|s| s.git.author_avatar_only,
+		|s, v| {
+			s.git.author_avatar_only = v;
+			if !v && s.git.author_column_width <= 36.0 {
+				s.git.author_column_width = GitSettings::default().author_column_width;
+			}
+		},
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("git.graph.changes"),
+		&stencil_i18n::tr!("git.graph.changes_desc"),
+		|s| s.git.column_visible(GraphColumn::Changes),
+		|s, v| s.git.set_column_visible(GraphColumn::Changes, v),
 	);
 	switch(
 		doc,
@@ -345,9 +454,38 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		sec,
 		&stencil_i18n::tr!("prefs.git.date"),
 		&stencil_i18n::tr!("prefs.git.when_each_commit_was_made"),
-		|s| s.git.show_commit_date,
-		|s, v| s.git.show_commit_date = v,
+		|s| s.git.column_visible(GraphColumn::Datetime),
+		|s, v| s.git.set_column_visible(GraphColumn::Datetime, v),
 	);
+	segmented(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.date_format"),
+		&stencil_i18n::tr!("prefs.git.how_commit_dates_display_in_the_graph"),
+		&[
+			(DateFormat::Relative, &stencil_i18n::tr!("prefs.git.date_format_relative")),
+			(DateFormat::Short, &stencil_i18n::tr!("prefs.git.date_format_short")),
+			(DateFormat::Iso, &stencil_i18n::tr!("prefs.git.date_format_iso")),
+			(DateFormat::Custom, &stencil_i18n::tr!("prefs.git.date_format_custom")),
+		],
+		|s| s.git.date_format,
+		|s, v| s.git.date_format = v,
+	);
+	if model.settings.git.date_format == DateFormat::Custom {
+		text(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.git.custom_date_format"),
+			&stencil_i18n::tr!("prefs.git.custom_date_format_hint"),
+			"YYYY-MM-DD HH:mm",
+			|s| s.git.date_format_custom.clone(),
+			|s, v| s.git.date_format_custom = v,
+		);
+	}
 	switch(
 		doc,
 		prefs,
@@ -355,8 +493,8 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		sec,
 		&stencil_i18n::tr!("prefs.git.sha"),
 		&stencil_i18n::tr!("prefs.git.the_abbreviated_commit_id"),
-		|s| s.git.show_commit_sha,
-		|s, v| s.git.show_commit_sha = v,
+		|s| s.git.column_visible(GraphColumn::Sha),
+		|s, v| s.git.set_column_visible(GraphColumn::Sha, v),
 	);
 
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.git.diffs"));
@@ -380,15 +518,54 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		|s| s.git.diff_file_view,
 		|s, v| s.git.diff_file_view = v,
 	);
+	segmented(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.file_list_mode"),
+		&stencil_i18n::tr!("prefs.git.file_list_mode_hint"),
+		&[
+			(FileListMode::Path, &stencil_i18n::tr!("git.changes_files.path")),
+			(FileListMode::FullPath, &stencil_i18n::tr!("git.changes_files.full_path")),
+			(FileListMode::Tree, &stencil_i18n::tr!("git.changes_files.tree")),
+		],
+		|s| s.git.file_list_mode(),
+		|s, v| s.git.set_file_list_mode(v),
+	);
 	switch(
 		doc,
 		prefs,
 		model,
 		sec,
-		&stencil_i18n::tr!("prefs.git.file_tree"),
-		&stencil_i18n::tr!("prefs.git.list_changed_files_as_a_folder_tree"),
-		|s| s.git.path_tree,
-		|s, v| s.git.path_tree = v,
+		&stencil_i18n::tr!("prefs.git.sort_by_name"),
+		&stencil_i18n::tr!("prefs.git.sort_by_name_hint"),
+		|s| s.git.file_sort_by_name,
+		|s, v| s.git.file_sort_by_name = v,
+	);
+	segmented(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.detail_panel_dock"),
+		&stencil_i18n::tr!("prefs.git.detail_panel_dock_hint"),
+		&[
+			(InspectorDock::Right, &stencil_i18n::tr!("prefs.git.dock_right")),
+			(InspectorDock::Bottom, &stencil_i18n::tr!("prefs.git.dock_bottom")),
+		],
+		|s| s.git.inspector_dock,
+		|s, v| s.git.inspector_dock = v,
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.toolbar_labels"),
+		&stencil_i18n::tr!("prefs.git.toolbar_labels_hint"),
+		|s| s.git.show_toolbar_labels,
+		|s, v| s.git.show_toolbar_labels = v,
 	);
 	segmented(
 		doc,
@@ -400,6 +577,9 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		&[
 			(Encoding::Utf8, &stencil_i18n::tr!("prefs.git.utf_8")),
 			(Encoding::Latin1, &stencil_i18n::tr!("prefs.git.latin_1_iso_8859_1")),
+			(Encoding::Windows1252, &stencil_i18n::tr!("prefs.git.windows_1252")),
+			(Encoding::Utf16Le, &stencil_i18n::tr!("prefs.git.utf_16_le")),
+			(Encoding::Utf16Be, &stencil_i18n::tr!("prefs.git.utf_16_be")),
 		],
 		|s| s.git.encoding,
 		|s, v| s.git.encoding = v,
@@ -418,10 +598,10 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 			super::with_model(doc, prefs, |m| {
 				let d = GitSettings::default();
 				let s = &mut m.settings.git;
-				s.ref_column_width = d.ref_column_width;
-				s.graph_column_width = d.graph_column_width;
-				s.message_column_width = d.message_column_width;
+				s.reset_column_order_and_widths();
+				s.author_avatar_only = d.author_avatar_only;
 				s.inspector_width = d.inspector_width;
+				s.inspector_height = d.inspector_height;
 			});
 			save_with::<TernPrefsModel>(doc, prefs, At::Client);
 		}}><i:rewind/>{stencil_i18n::tr!("prefs.git.reset_sizes")}</button>
@@ -814,6 +994,39 @@ fn programs(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		|s| s.git.git_executable.clone(),
 		|s, v| s.git.git_executable = v,
 	);
+	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.git.external_tools"));
+	text(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.diff_tool"),
+		&stencil_i18n::tr!("prefs.git.diff_tool_hint"),
+		"meld",
+		|s| s.git.external_diff_tool.clone(),
+		|s, v| s.git.external_diff_tool = v,
+	);
+	text(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.merge_tool_command"),
+		&stencil_i18n::tr!("prefs.git.merge_tool_command_hint"),
+		"meld $LOCAL $BASE $REMOTE -o $MERGED",
+		|s| s.git.external_merge_tool.clone(),
+		|s, v| s.git.external_merge_tool = v,
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.delete_orig_after_merge"),
+		&stencil_i18n::tr!("prefs.git.delete_orig_after_merge_hint"),
+		|s| s.git.delete_orig_after_merge,
+		|s, v| s.git.delete_orig_after_merge = v,
+	);
 }
 
 // --------------------------------------------------------------------- ai
@@ -831,6 +1044,39 @@ fn ai(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		DEFAULT_MODEL,
 		|s| s.git.ai_model.clone(),
 		|s, v| s.git.ai_model = v,
+	);
+	text(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.ai_prompt_commit"),
+		&stencil_i18n::tr!("prefs.git.ai_prompt_commit_hint"),
+		&stencil_i18n::tr!("prefs.git.ai_prompt_default"),
+		|s| s.git.ai_prompt_commit.clone(),
+		|s, v| s.git.ai_prompt_commit = v,
+	);
+	text(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.ai_prompt_explain"),
+		&stencil_i18n::tr!("prefs.git.ai_prompt_explain_hint"),
+		&stencil_i18n::tr!("prefs.git.ai_prompt_default"),
+		|s| s.git.ai_prompt_explain.clone(),
+		|s, v| s.git.ai_prompt_explain = v,
+	);
+	text(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.git.ai_prompt_stash"),
+		&stencil_i18n::tr!("prefs.git.ai_prompt_stash_hint"),
+		&stencil_i18n::tr!("prefs.git.ai_prompt_default"),
+		|s| s.git.ai_prompt_stash.clone(),
+		|s, v| s.git.ai_prompt_stash = v,
 	);
 }
 
@@ -864,9 +1110,7 @@ pub(super) fn repo_state(app: &mut Tern) -> Option<(String, Option<RepoPrefs>)> 
 		Opening::Failed(_) => return None,
 	};
 	let repo = app.session.repos.get_mut(&root)?;
-	if repo.prefs.is_none() {
-		repo.load_prefs();
-	}
+	repo.ensure_prefs();
 	Some((repo.snap.name.clone(), repo.prefs.clone()))
 }
 

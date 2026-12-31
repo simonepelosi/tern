@@ -1075,6 +1075,8 @@ struct Prepared {
 	white_space:  WhiteSpace,
 	/// Only text and spaces, with no tabs, inline objects or forced breaks.
 	plain:        bool,
+	/// Whether the text holds a character that forces a line break.
+	forced:       bool,
 	/// First text item (paragraph strut and ellipsis style).
 	first_text:   Option<usize>,
 	/// Paragraph embedding level when the text has bidi content.
@@ -1112,6 +1114,12 @@ impl Shaped {
 	/// Min- and max-content widths without laying out lines or placing glyphs.
 	pub const fn intrinsic_widths(&self) -> (f32, f32) {
 		self.widths
+	}
+
+	/// Whether the content has no bidi levels and forces no line break: laid
+	/// out unwrapped it is at most one left-to-right line.
+	pub const fn is_single_ltr_line(&self) -> bool {
+		self.prepared.level.is_none() && !self.prepared.forced
 	}
 
 	/// Takes the sizes of the atomic boxes and floats in `items`, the items
@@ -1838,6 +1846,7 @@ impl Prepared {
 			items: infos,
 			white_space: para.white_space,
 			plain: non_text == 0 && !has_tabs && !forced,
+			forced,
 			first_text,
 			level: level.map(|base| base.number()),
 			writing_mode: para.writing_mode,
@@ -4636,4 +4645,41 @@ fn hit_bidi(stops: &[Stop], x: f32) -> (u32, usize) {
 		last = stop;
 	}
 	(last.span, last.right_offset() as usize)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{InlineItem, ParagraphStyle, WhiteSpace, shape};
+	use crate::{
+		bidi::Direction,
+		fonts::{Family, FontSystem, TextStyle},
+	};
+
+	#[test]
+	fn single_ltr_line_excludes_forced_breaks_and_bidi() {
+		let mut fonts = FontSystem::new();
+		let face = std::path::Path::new("tests/fixtures/GeistVariable.ttf");
+		fonts
+			.add_face("Geist", face, (100.0, 900.0), false)
+			.unwrap();
+		let style = TextStyle {
+			families: vec![Family::Named("Geist".to_owned())],
+			size: 15.0,
+			..TextStyle::default()
+		};
+		let mut single = |text: &str, para: &ParagraphStyle| {
+			let item = InlineItem::Text { text: text.to_owned(), style: style.clone(), span: 0 };
+			shape(&mut fonts, &[item], para).is_single_ltr_line()
+		};
+		let plain = ParagraphStyle::default();
+		assert!(single("hello world 123", &plain));
+		assert!(!single("hello שלום", &plain));
+
+		let pre = ParagraphStyle { white_space: WhiteSpace::Pre, ..plain.clone() };
+		assert!(single("single line", &pre));
+		assert!(!single("line 1\nline 2", &pre));
+
+		let rtl = ParagraphStyle { direction: Direction::Rtl, ..plain };
+		assert!(!single("hello", &rtl));
+	}
 }

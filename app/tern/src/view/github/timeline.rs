@@ -26,7 +26,13 @@ use crate::{
 		Answer, Data, Fail, Query, Repo,
 		model::{self, Comment, Commit, Event, Reactions, Review, ReviewComment, epoch},
 	},
-	view::{git::avatar::AuthorAvatar, notebook::output::Images},
+	view::{
+		git::{
+			avatar::AuthorAvatar,
+			peek::{self, HoverCommit},
+		},
+		notebook::output::Images,
+	},
 };
 
 /// The description a conversation opens with, drawn as its first post.
@@ -330,6 +336,8 @@ struct CommitRow {
 	short:    String,
 	/// Its page.
 	url:      String,
+	/// Payload for the passive commit hover card.
+	hover:    HoverCommit,
 }
 
 /// One drawn row of the conversation.
@@ -415,6 +423,7 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, cx: &Conversation<'_>)
 			}
 		</div>
 	);
+	peek::close_if_detached_or_under(app, None);
 }
 
 /// What `gh` said when `fail` happened (its own words for a refusal).
@@ -593,17 +602,30 @@ fn row<'a>(app: &Tern, cx: &Conversation<'a>, entry: Entry<'a>) -> Option<Row<'a
 				.iter()
 				.map(|e| {
 					let sha = e.sha.clone().unwrap_or_default();
+					let headline = e
+						.message
+						.as_deref()
+						.unwrap_or_default()
+						.lines()
+						.next()
+						.unwrap_or_default()
+						.to_owned();
+					let who = commit_login(cx.commits, e).map_or_else(|| login.clone(), str::to_owned);
+					let when = e.when().unwrap_or_default();
+					let hover = HoverCommit {
+						sha:       sha.clone(),
+						subject:   headline.clone(),
+						author:    who,
+						email:     String::new(),
+						time:      epoch(when).unwrap_or(0),
+						ago:       (!when.is_empty()).then(|| parts::ago(when)),
+						signature: None,
+					};
 					CommitRow {
-						headline: e
-							.message
-							.as_deref()
-							.unwrap_or_default()
-							.lines()
-							.next()
-							.unwrap_or_default()
-							.to_owned(),
-						short:    sha.chars().take(7).collect(),
-						url:      format!("https://github.com/{}/commit/{sha}", cx.repo),
+						headline,
+						short: sha.chars().take(7).collect(),
+						url: format!("https://github.com/{}/commit/{sha}", cx.repo),
+						hover,
 					}
 				})
 				.collect();
@@ -1082,7 +1104,28 @@ fn draw_line(doc: &mut Document, parent: NodeId, line: &Line, commits: &[CommitR
 							<div class="gh-push-row">
 								<i:commit/>
 								<span class="gh-push-msg" title={c.headline.clone()}>{c.headline.clone()}</span>
-								<span class="gh-sha" data-href={c.url.clone()}>{c.short.clone()}</span>
+								<span class="gh-sha" data-href={c.url.clone()}
+									on:click={|doc: &mut Document, _: &mut UiEvent| {
+										crate::view::defer(doc, |app| {
+											peek::close_hover(app);
+										});
+									}}
+									on:pointerenter={{
+										let hover = c.hover.clone();
+										move |doc: &mut Document, ev: &mut UiEvent| {
+											let anchor = ev.current;
+											let hover = hover.clone();
+											crate::view::defer(doc, move |app| {
+												peek::hover_commit(app, anchor, hover);
+											});
+										}
+									}}
+									on:pointerleave={|doc: &mut Document, ev: &mut UiEvent| {
+										let anchor = ev.current;
+										crate::view::defer(doc, move |app| {
+											peek::leave_hover(app, anchor);
+										});
+									}}>{c.short.clone()}</span>
 							</div>
 						}
 					</div>
