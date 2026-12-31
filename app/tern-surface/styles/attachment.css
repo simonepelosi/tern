@@ -415,6 +415,17 @@
 	}
 }
 
+@scope (.sf-region, .sf-attachment) {
+	:is(.sf-still, .sf-paused, .sf-hibernated, .sf-lost, .sf-covered, .sf-blurred)
+		.sf-attachment
+		.att-bar.indeterminate
+		> i {
+		animation: none;
+		width: 100%;
+		opacity: 0.35;
+	}
+}
+
 @keyframes att-sweep {
 	from {
 		transform: translateX(-100%);

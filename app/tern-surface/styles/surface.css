@@ -1632,7 +1632,6 @@
 	.sf-blurred .sf-tray-pip,
 	.sf-blurred [data-state='run']::before,
 	.sf-blurred .ask-glow,
-	.sf-blurred .att-bar.indeterminate > i,
 	.sf-blurred .sf-md .md .code-out-state[data-tone='live']::before,
 	.sf-blurred .sf-card[data-role='omp.app.live'] .sf-text[data-role='omp.app.live.dot'],
 	.sf-blurred [data-tone='pending']::before,
@@ -1644,8 +1643,6 @@
 	.sf-blurred .pk-level .pk-lv-glow,
 	.sf-blurred .sf-prefs .pf-caret,
 	.sf-blurred .sf-tool-askchip.kit-chip .dot,
-	.sf-blurred .sf-sk[data-variant='shimmer'] .sk-b::after,
-	.sf-blurred .sf-sk[data-variant='pulse'] > .sk-in,
 	.sf-blurred .sf-trace-spin,
 	.sf-blurred .sf-doc-caret.on {
 		animation: none !important;

@@ -235,16 +235,21 @@ impl Timers {
 	/// when none ever does.
 	#[cfg(test)]
 	pub(crate) fn tick(&mut self, ui: &mut Document, now: f64) -> Option<f64> {
-		self.tick_with(ui, now, 0.0)
+		self.tick_with(ui, now, false, None)
 	}
 
-	/// [`Self::tick`] with a minimum wake interval `min_step_ms` (for blurred
-	/// windows where 10 Hz tenths updates can step at 1 Hz instead).
+	/// [`Self::tick`] with optional blurred coarse tenths (`coarse_tenths`:
+	/// aligns fast tenths wakes to the shared 1000 ms document grid while
+	/// preserving whole-second clock boundaries and countdown completion) and
+	/// optional subtree scoping (`only_under`: when a modal sheet in `layer`
+	/// covers `main` and `dock`, keeps the sheet's own timers live while
+	/// suspending timers behind it).
 	pub(crate) fn tick_with(
 		&mut self,
 		ui: &mut Document,
 		now: f64,
-		min_step_ms: f64,
+		coarse_tenths: bool,
+		only_under: Option<NodeId>,
 	) -> Option<f64> {
 		if let Some(next) = self.next
 			&& now < next
@@ -252,7 +257,13 @@ impl Timers {
 			return next.is_finite().then_some(next);
 		}
 		let mut next = f64::INFINITY;
+		let shared_second = ((now / 1000.0).floor() + 1.0) * 1000.0;
 		for (el, timer) in self.map.values() {
+			if let Some(scope) = only_under
+				&& !ui.ancestors(*el).any(|a| a == scope)
+			{
+				continue;
+			}
 			let step = timer.step(now);
 			let seen = self.shown.get(el);
 			if seen.is_none_or(|s| s.step != step) {
@@ -276,8 +287,12 @@ impl Timers {
 				self.shown.insert(*el, Shown { step, text });
 			}
 			if let Some(t) = timer.due(now) {
-				let t = if min_step_ms > 0.0 {
-					t.max(now + min_step_ms)
+				let t = if coarse_tenths && timer.fast(now) {
+					if timer.countdown {
+						shared_second.min(timer.anchor).max(t)
+					} else {
+						shared_second.max(t)
+					}
 				} else {
 					t
 				};
@@ -458,23 +473,85 @@ mod tests {
 	}
 
 	#[test]
-	fn blurred_timers_throttle_tenths_to_min_step_and_reset_on_refocus() {
+	fn blurred_timers_align_tenths_to_shared_grid_without_delaying_clocks_or_countdowns() {
 		let mut ui = Document::new();
-		let el = ui.create(stencil_ui::Tag::Span);
 		let body = ui.body();
-		ui.append(body, el);
-		let timer = Timer::new(0.0, 0.0, None, Format::Short);
-		let mut timers = Timers::default();
-		timers.insert("t".into(), (el, timer));
-		// While blurred (1000 ms floor), a 100 ms tenths timer wakes at 1000 ms,
-		// not 100 ms.
-		assert_eq!(timers.tick_with(&mut ui, 0.0, 1000.0), Some(1000.0));
-		assert_eq!(timers.tick_with(&mut ui, 300.0, 1000.0), Some(1000.0));
-		assert_eq!(timers.formatted, 1, "intermediate ticks before 1000 ms skip reformatting");
+		let fast_a = ui.create(stencil_ui::Tag::Span);
+		let fast_b = ui.create(stencil_ui::Tag::Span);
+		ui.append(body, fast_a);
+		ui.append(body, fast_b);
+
+		// Two staggered blurred views share the exact same 1000 ms document grid.
+		let mut timers_a = Timers::default();
+		timers_a.insert("a".into(), (fast_a, Timer::new(0.0, 0.0, None, Format::Short)));
+		let mut timers_b = Timers::default();
+		timers_b.insert("b".into(), (fast_b, Timer::new(250.0, 0.0, None, Format::Short)));
+		assert_eq!(timers_a.tick_with(&mut ui, 150.0, true, None), Some(1000.0));
+		assert_eq!(timers_b.tick_with(&mut ui, 420.0, true, None), Some(1000.0));
+		assert_eq!(timers_a.tick_with(&mut ui, 500.0, true, None), Some(1000.0));
+		assert_eq!(timers_a.formatted, 1, "intermediate ticks before 1000 ms skip reformatting");
+
 		// On refocus, reset_wake resumes 100 ms tenths cadence immediately.
+		timers_a.reset_wake();
+		assert_eq!(timers_a.tick_with(&mut ui, 550.0, false, None), Some(600.0));
+		assert_eq!(ui.text_content(fast_a), "0.5s");
+
+		// A blurred Format::Clock countdown with 200 ms left finishes on time
+		// rather than waiting another 800 ms.
+		let clock_el = ui.create(stencil_ui::Tag::Span);
+		ui.append(body, clock_el);
+		let mut clock_timers = Timers::default();
+		clock_timers.insert("c".into(), (clock_el, Timer::new(100.0, -200.0, None, Format::Clock)));
+		assert_eq!(clock_timers.tick_with(&mut ui, 100.0, true, None), Some(300.0));
+		assert_eq!(clock_timers.tick_with(&mut ui, 300.0, true, None), None);
+		assert_eq!(ui.text_content(clock_el), "0:00");
+
+		// A blurred Format::Short countdown with 250 ms left also finishes at
+		// anchor.
+		let short_cd = ui.create(stencil_ui::Tag::Span);
+		ui.append(body, short_cd);
+		let mut short_timers = Timers::default();
+		short_timers.insert("s".into(), (short_cd, Timer::new(100.0, -250.0, None, Format::Short)));
+		assert_eq!(short_timers.tick_with(&mut ui, 100.0, true, None), Some(350.0));
+		assert_eq!(short_timers.tick_with(&mut ui, 350.0, true, None), None);
+		assert_eq!(ui.text_content(short_cd), "0.0s");
+	}
+
+	#[test]
+	fn covered_timers_suspend_background_region_while_modal_layer_keeps_ticking() {
+		let mut ui = Document::new();
+		let body = ui.body();
+		let main = ui.create(stencil_ui::Tag::Div);
+		let layer = ui.create(stencil_ui::Tag::Div);
+		ui.append(body, main);
+		ui.append(body, layer);
+
+		let bg_el = ui.create(stencil_ui::Tag::Span);
+		let picker_el = ui.create(stencil_ui::Tag::Span);
+		ui.append(main, bg_el);
+		ui.append(layer, picker_el);
+
+		let mut timers = Timers::default();
+		timers.insert("bg".into(), (bg_el, Timer::new(0.0, 0.0, None, Format::Short)));
+		timers.insert("picker".into(), (picker_el, Timer::new(0.0, 0.0, None, Format::Short)));
+
+		// Initial uncovered tick writes both.
+		assert_eq!(timers.tick_with(&mut ui, 0.0, false, None), Some(100.0));
+		assert_eq!(ui.text_content(bg_el), "0.0s");
+		assert_eq!(ui.text_content(picker_el), "0.0s");
+
+		// Modal sheet in `layer` covers `main`: picker timer advances normally
+		// while background timer stays frozen.
 		timers.reset_wake();
-		assert_eq!(timers.tick_with(&mut ui, 350.0, 0.0), Some(400.0));
-		assert_eq!(ui.text_content(el), "0.3s");
+		assert_eq!(timers.tick_with(&mut ui, 300.0, false, Some(layer)), Some(400.0));
+		assert_eq!(ui.text_content(picker_el), "0.3s", "visible modal picker timer keeps ticking");
+		assert_eq!(ui.text_content(bg_el), "0.0s", "covered background timer stays suspended");
+
+		// Closing the sheet resumes the background timer on the next tick.
+		timers.reset_wake();
+		assert_eq!(timers.tick_with(&mut ui, 500.0, false, None), Some(600.0));
+		assert_eq!(ui.text_content(bg_el), "0.5s");
+		assert_eq!(ui.text_content(picker_el), "0.5s");
 	}
 
 	#[test]

@@ -626,7 +626,10 @@ impl View {
 					let [main, dock, _] = cx.st.regions;
 					cx.ui.toggle_class(main, "sf-covered", covered);
 					cx.ui.toggle_class(dock, "sf-covered", covered);
-					cx.st.transcript.covered = covered;
+					if cx.st.transcript.covered != covered {
+						cx.st.transcript.covered = covered;
+						cx.st.clocks.timers.reset_wake();
+					}
 				}
 			}
 		}
@@ -1028,13 +1031,10 @@ impl View {
 		// rates reach their value, streams type out. While covered by a sheet
 		// or blurred in an unfocused window, avoid 10 Hz tenths repaints.
 		let blurred = st.sync.classes.contains(&Some("sf-blurred"));
+		let only_under = st.transcript.covered.then_some(st.regions[2]);
 		if !hibernated
 			&& st.host.lost_at.is_none()
-			&& !st.transcript.covered
-			&& let Some(t) = st
-				.clocks
-				.timers
-				.tick_with(ui, now, if blurred { 1000.0 } else { 0.0 })
+			&& let Some(t) = st.clocks.timers.tick_with(ui, now, blurred, only_under)
 		{
 			due(t);
 		}

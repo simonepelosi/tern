@@ -1514,8 +1514,38 @@ fn inactive_window_pauses_working_tab_and_surface_animations() {
 		"blurred surface holds spindle still"
 	);
 
-	// Animated images, approval-chip dots, and trace spinners pause when
-	// blurred, and recording dots pause when the window is inactive.
+	// Mounted shimmer & pulse skeletons, indeterminate attachment bars,
+	// animated images, trace spinners, and recording dots pause when blurred /
+	// inactive.
+	let sk_shimmer = app.ui.create(Tag::Div);
+	app.ui.add_class(sk_shimmer, "sf-skeleton");
+	app.ui.set_attr(sk_shimmer, "data-variant", "shimmer");
+	let sk_shimmer_in = app.ui.create(Tag::Div);
+	app.ui.add_class(sk_shimmer_in, "sk-in");
+	let sk_bar = app.ui.create(Tag::I);
+	app.ui.add_class(sk_bar, "sk-b");
+	app.ui.append(sk_shimmer_in, sk_bar);
+	app.ui.append(sk_shimmer, sk_shimmer_in);
+	app.ui.append(region, sk_shimmer);
+
+	let sk_pulse = app.ui.create(Tag::Div);
+	app.ui.add_class(sk_pulse, "sf-skeleton");
+	app.ui.set_attr(sk_pulse, "data-variant", "pulse");
+	let sk_pulse_in = app.ui.create(Tag::Div);
+	app.ui.add_class(sk_pulse_in, "sk-in");
+	app.ui.append(sk_pulse, sk_pulse_in);
+	app.ui.append(region, sk_pulse);
+
+	let att_host = app.ui.create(Tag::Div);
+	app.ui.add_class(att_host, "sf-attachment");
+	let att_bar = app.ui.create(Tag::Div);
+	app.ui.add_class(att_bar, "att-bar");
+	app.ui.add_class(att_bar, "indeterminate");
+	let att_fill = app.ui.create(Tag::I);
+	app.ui.append(att_bar, att_fill);
+	app.ui.append(att_host, att_bar);
+	app.ui.append(region, att_host);
+
 	let img_frame = app.ui.create(Tag::Div);
 	app.ui.add_class(img_frame, "sf-img-frame");
 	app.ui.append(region, img_frame);
@@ -1529,6 +1559,62 @@ fn inactive_window_pauses_working_tab_and_surface_animations() {
 	app.ui.append(rec_host, rec_dot);
 	app.ui.append(pane_body, rec_host);
 	stencil_window::update(&mut app, 250.0);
+	assert_eq!(
+		app.ui
+			.node(sk_pulse_in)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"blurred surface stops pulse skeleton"
+	);
+	let sk_after = app
+		.ui
+		.children(sk_bar)
+		.iter()
+		.copied()
+		.find(|&n| app.ui.node(n).pseudo == Some(stencil_ui::css::PseudoElement::After));
+	assert!(
+		sk_after.is_none_or(|n| {
+			app.ui
+				.node(n)
+				.style()
+				.computed
+				.get(Property::Display)
+				.to_string()
+				== "none"
+				|| app
+					.ui
+					.node(n)
+					.style()
+					.computed
+					.get(Property::AnimationName)
+					.to_string()
+					== "none"
+		}),
+		"blurred surface hides/stops shimmer skeleton ::after sweep"
+	);
+	assert_eq!(
+		app.ui
+			.node(att_fill)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"blurred surface stops indeterminate attachment bar"
+	);
+	assert_eq!(
+		app.ui
+			.node(att_fill)
+			.style()
+			.computed
+			.get(Property::Width)
+			.to_string(),
+		"100%",
+		"blurred indeterminate attachment bar rests as a full-width muted bar"
+	);
 	assert_eq!(
 		app.ui.node(img_frame).style().computed.var("--sf-anim-img"),
 		Some("still"),

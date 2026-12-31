@@ -1095,21 +1095,29 @@ struct Picture {
 	/// When the animation started on the document clock (NaN before its
 	/// first paint), shared with the node's seek hook.
 	start:   Rc<Cell<f64>>,
+	/// The last displayed frame index, held across `--sf-anim-img: still` so
+	/// completed or mid-playback animations never rewind to frame zero on blur.
+	shown:   Cell<usize>,
 }
 
 impl Painted for Picture {
 	fn paint(&mut self, cx: &mut PaintCx<'_>) {
-		let Self { frames, natural, radius, start } = self;
+		let Self { frames, natural, radius, start, shown } = self;
 		let still = cx
 			.style
 			.var("--sf-anim-img")
 			.is_some_and(|v| v.trim() == "still");
-		let (index, next) = if frames.animated() && !still {
-			if start.get().is_nan() {
-				start.set(cx.now);
+		let (index, next) = if frames.animated() {
+			if still {
+				(shown.get().min(frames.keys.len() - 1), None)
+			} else {
+				if start.get().is_nan() {
+					start.set(cx.now);
+				}
+				let (index, next) = anim::frame_at(&frames.delays, frames.plays, cx.now - start.get());
+				shown.set(index);
+				(index, next.map(|at| start.get() + at))
 			}
-			let (index, next) = anim::frame_at(&frames.delays, frames.plays, cx.now - start.get());
-			(index, next.map(|at| start.get() + at))
 		} else {
 			(0, None)
 		};
@@ -1157,7 +1165,7 @@ fn painted(ui: &mut Document, frames: Rc<FrameSet>, pixels: (u32, u32), radius: 
 		ui.set_painter_timeline(frame, Some(Rc::new(move |now, elapsed| start.set(now - elapsed))));
 	}
 	plate::mark(ui, frame, frames.ground);
-	ui.set_painted(frame, Picture { frames, natural, radius, start });
+	ui.set_painted(frame, Picture { frames, natural, radius, start, shown: Cell::new(0) });
 	frame
 }
 
@@ -1912,5 +1920,78 @@ mod tests {
 		assert_eq!(natural_size((Some(200.0), None), (400, 100)), Size::new(200.0, 50.0));
 		assert_eq!(natural_size((None, Some(50.0)), (400, 100)), Size::new(200.0, 50.0));
 		assert_eq!(natural_size((None, None), (400, 100)), Size::new(400.0, 100.0));
+	}
+
+	/// Blurring (`--sf-anim-img: still`) holds the displayed frame instead of
+	/// rewinding a completed or mid-playback animation to frame zero, and
+	/// stops requesting wakes.
+	#[test]
+	fn animated_picture_keeps_displayed_frame_across_blur_without_waking() {
+		use stencil_ui::{
+			color::{Rgb8, Rgba},
+			gfx::{ImageData, ImageFormat},
+		};
+
+		let Ok(gpu) = gfx::Gpu::new() else {
+			return;
+		};
+		for plays in [1u32, 0u32] {
+			let mut renderer = gfx::Renderer::new(&gpu);
+			let mut ui = Document::new();
+			let errors =
+				ui.add_sheet("t.css", "body{margin:0}img{display:block;width:8px;height:8px}");
+			assert!(errors.is_empty(), "{errors:?}");
+			ui.set_viewport(32.0, 32.0, 1.0);
+			let body = ui.body();
+			let host = ui.create(Tag::Div);
+			ui.append(body, host);
+			let solid = |px: [u8; 4]| ImageData {
+				width:  8,
+				height: 8,
+				format: ImageFormat::Rgba8Premul,
+				bytes:  px.repeat(64),
+			};
+			let blue = ui.add_image_for(body, solid([0, 0, 255, 255]));
+			let red = ui.add_image_for(body, solid([255, 0, 0, 255]));
+			let frames = Rc::new(FrameSet {
+				owner: body,
+				keys: Box::new([blue, red]),
+				delays: Box::new([100, 100]),
+				plays,
+				ground: stencil_media::Backdrop::Dark,
+			});
+			let node = painted(&mut ui, frames, (8, 8), 0.0);
+			ui.append(host, node);
+
+			let mut paint_pixel = |ui: &mut Document, t: f64| {
+				ui.update(t);
+				ui.scene(&gpu, &mut renderer);
+				let (scene, glyphs) = ui.last_frame();
+				let img = renderer.render_to_image(&gpu, scene, glyphs, 32, 32, 1.0, Rgba::WHITE);
+				(img.pixels[4 * 32 + 4].rgb(), ui.next_timer_due())
+			};
+
+			let (px0, wake0) = paint_pixel(&mut ui, 0.0);
+			assert_eq!(px0, Rgb8([0, 0, 255]), "plays={plays}: frame 0 is blue");
+			assert_eq!(wake0, Some(100.0));
+
+			let (px1, wake1) = paint_pixel(&mut ui, 150.0);
+			assert_eq!(px1, Rgb8([255, 0, 0]), "plays={plays}: frame 1 is red");
+			if plays == 1 {
+				assert_eq!(wake1, None, "completed finite animation asks for no wake");
+			} else {
+				assert_eq!(wake1, Some(200.0), "looping animation schedules next frame");
+			}
+
+			// Blurring holds frame 1 (never rewinds to blue) and requests no wake.
+			ui.style(host).var("--sf-anim-img", "still");
+			let (px_blur, wake_blur) = paint_pixel(&mut ui, 220.0);
+			assert_eq!(
+				px_blur,
+				Rgb8([255, 0, 0]),
+				"plays={plays}: blur must keep displayed red frame instead of rewinding to frame 0"
+			);
+			assert_eq!(wake_blur, None, "plays={plays}: blur must suppress frame wakes");
+		}
 	}
 }
