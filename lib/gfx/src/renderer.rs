@@ -2644,7 +2644,10 @@ impl Pipelines {
 			let (main, blend, filter) =
 				(self.main_layout.clone(), self.blend_layout.clone(), self.filter_layout.clone());
 			let module = self.filter_module.clone();
-			stencil_thread::pool(stencil_thread::Qos::Utility).spawn(move || {
+			// Share the user pool with `build_filters` and `warm_rest` so
+			// startup does not spin up the utility rayon pool just for copy
+			// pipelines.
+			stencil_thread::pool(stencil_thread::Qos::User).spawn(move || {
 				let _span = tracing::debug_span!(
 					"warm_pipelines",
 					copies = copies.len(),
@@ -3473,6 +3476,35 @@ fn sense_under(ground: Rgba, clear: Rgba) -> [f32; 3] {
 	[out.0[0], out.0[1], out.0[2]]
 }
 
+/// The prepass's [`Atlas::begin_uploads`] until [`Atlas::finish_uploads`].
+/// When a panic cuts it short (hosts catch those a frame raises), the atlas
+/// starts over: slots it placed hold no bitmap yet.
+struct UploadBatch<'a> {
+	shared: &'a mut Shared,
+	done:   bool,
+}
+
+impl<'a> UploadBatch<'a> {
+	const fn begin(shared: &'a mut Shared) -> Self {
+		shared.atlas.begin_uploads();
+		Self { shared, done: false }
+	}
+
+	fn finish(mut self, gpu: &Gpu) {
+		self.shared.atlas.finish_uploads(gpu);
+		self.done = true;
+	}
+}
+
+impl Drop for UploadBatch<'_> {
+	fn drop(&mut self) {
+		if !self.done {
+			self.shared.atlas.clear();
+			self.shared.atlas.clear_rasters();
+		}
+	}
+}
+
 /// Starts a frame and plans `frame.scene` into `canvas`: the serial prepass
 /// on this thread ([`Shared::begin_frame`], then glyph and path placement),
 /// the fragment canvases by dependency level (hashed, planned, uploaded and
@@ -3513,17 +3545,18 @@ fn plan_into(
 		atlas.queue_scene(scene);
 	};
 	let mut glyphs = GlyphPass::new(glyphs, &mut collect);
+	let batch = UploadBatch::begin(shared);
 	// Placement still uses the original serial page-touch order, so the
 	// parallel rasterization only changes when the glyphs are drawn, not the
 	// layout they end up in.
-	let writers = fragments.prepare(shared, gpu, &mut glyphs, &schedule);
-	let root_writes = canvas.prepare(shared, gpu, scene, &mut glyphs);
-	fragments.prepare_paths(shared, gpu, &schedule);
-	canvas.prepare_paths(shared, gpu, scene, scale);
+	let writers = fragments.prepare(batch.shared, gpu, &mut glyphs, &schedule);
+	let root_writes = canvas.prepare(batch.shared, gpu, scene, &mut glyphs);
+	fragments.prepare_paths(batch.shared, gpu, &schedule);
+	canvas.prepare_paths(batch.shared, gpu, scene, scale);
 	if writers {
-		canvas.prepare_hashes(shared, scene, None);
+		canvas.prepare_hashes(batch.shared, scene, None);
 	}
-	shared.atlas.clear_rasters();
+	batch.finish(gpu);
 	drop(span);
 	let view = View {
 		px,

@@ -3430,9 +3430,10 @@ mod tests {
 		let budget = Arc::new(BoundedQueue::new(SEND_BUDGET));
 		let (shared, client, mut requests) = input_link(&budget);
 		shared.welcomed(0, wire::GIT_LEVEL, None);
-		let engine = client
-			.git_link("box")
-			.open(Path::new("/srv/x"), GitConfig::default());
+		let engine =
+			client
+				.git_link("box")
+				.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 		let open = engine.submit(Job::Open);
 		let op = engine.submit(Job::Op(Op::StageAll));
 		let read = engine.submit(Job::HeadMessage);

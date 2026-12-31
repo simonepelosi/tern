@@ -375,22 +375,24 @@ fn writable(dir: &Path) -> bool {
 /// [`Relocation::current`] would move it does nothing.
 #[cfg(target_os = "macos")]
 pub fn integrate(how: Integration) {
-	let Some(home) = stencil_os::user::home() else {
-		return;
-	};
-	let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
-		return;
-	};
-	if in_store(&exe) {
-		tracing::info!(path = %exe.display(), "desktop integration left to the package store");
-		return;
-	}
-	if bundle_of(&exe).is_none_or(|bundle| origin(&bundle, &home, writable).is_some()) {
-		return;
-	}
-	worker(how, move || match how {
-		Integration::Refresh | Integration::Install => command_line(&exe, &home),
-		Integration::Remove => unlink_command_line(&exe, &home),
+	worker(how, move || {
+		let Some(home) = stencil_os::user::home() else {
+			return;
+		};
+		let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
+			return;
+		};
+		if in_store(&exe) {
+			tracing::info!(path = %exe.display(), "desktop integration left to the package store");
+			return;
+		}
+		if bundle_of(&exe).is_none_or(|bundle| origin(&bundle, &home, writable).is_some()) {
+			return;
+		}
+		match how {
+			Integration::Refresh | Integration::Install => command_line(&exe, &home),
+			Integration::Remove => unlink_command_line(&exe, &home),
+		}
 	});
 }
 
@@ -585,14 +587,14 @@ pub fn integrate(how: Integration) {
 	if how == Integration::Refresh && crate::commit().is_none() {
 		return;
 	}
-	let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
-		return;
-	};
-	if in_store(&exe) {
-		tracing::info!(path = %exe.display(), "desktop integration left to the package store");
-		return;
-	}
 	worker(how, move || {
+		let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
+			return;
+		};
+		if in_store(&exe) {
+			tracing::info!(path = %exe.display(), "desktop integration left to the package store");
+			return;
+		}
 		let home = stencil_os::user::home();
 		let app = stencil_platform::app_identity();
 		let associations = stencil_window::associations();

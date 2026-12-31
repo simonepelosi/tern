@@ -10,7 +10,7 @@ use std::{
 	hash::{Hash, Hasher},
 	ops::Deref,
 	path::{Path, PathBuf},
-	sync::Arc,
+	sync::{Arc, OnceLock},
 };
 
 use harfrust::{ShaperData, ShaperInstance, Tag, Variation};
@@ -447,14 +447,25 @@ impl From<Arc<dyn AsRef<[u8]> + Send + Sync>> for FaceData {
 	}
 }
 
+/// A face's harfrust shaping tables, read when it first shapes text.
+#[derive(Default)]
+pub struct LazyShaperData(OnceLock<ShaperData>);
+
+impl LazyShaperData {
+	/// A shaper builder for `font`, the face these tables are of.
+	pub fn shaper<'a>(&'a self, font: &harfrust::FontRef<'a>) -> harfrust::ShaperBuilder<'a> {
+		self.0.get_or_init(|| ShaperData::new(font)).shaper(font)
+	}
+}
+
 /// A loaded font face: bytes for shaping plus the backend's handle for raster.
 pub struct Face {
 	/// sfnt bytes.
 	pub data:        FaceData,
 	/// Face index inside a collection.
 	pub index:       u32,
-	/// harfrust caches for this face.
-	pub shaper:      ShaperData,
+	/// harfrust caches for this face, built when it first shapes text.
+	pub shaper:      LazyShaperData,
 	/// Design units per em.
 	pub upem:        f32,
 	/// CSS weight range this face serves (`@font-face` `font-weight`).
@@ -529,14 +540,10 @@ impl Face {
 				has_color,
 			)
 		};
-		let shaper = {
-			let font = harfrust::FontRef::from_index(&data, index).map_err(|e| e.to_string())?;
-			ShaperData::new(&font)
-		};
 		Ok(Self {
 			data,
 			index,
-			shaper,
+			shaper: LazyShaperData::default(),
 			upem,
 			weight: weight.or(wght).unwrap_or((os2_weight, os2_weight)),
 			italic,

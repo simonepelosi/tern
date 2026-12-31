@@ -1047,10 +1047,11 @@ fn a_web_window_runs_git_sessions_on_its_daemon() {
 	};
 	assert_eq!(Path::new(&found).canonicalize().expect("real path"), root);
 	let open = GitRequest::Open {
-		root:   found,
-		config: GitConfig::default(),
-		ticket: 1,
-		limit:  stencil_git::worker::DEFAULT_LIMIT,
+		root:       found,
+		config:     GitConfig::default(),
+		ticket:     1,
+		limit:      stencil_git::worker::DEFAULT_LIMIT,
+		visibility: Default::default(),
 	};
 	ask(&mut browser, 2, &open);
 	let deadline = Instant::now() + Duration::from_secs(20);

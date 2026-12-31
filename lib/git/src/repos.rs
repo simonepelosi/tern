@@ -37,10 +37,10 @@ use crate::{
 	GitConfig,
 	ai::{Ai, AiEvent, AiReply, AiTask, Gateway},
 	avatars::Avatar,
-	model::{PullMode, Scope, Whitespace},
+	model::{PullMode, RefVisibility, Scope, Whitespace},
 	notes::{Level, Notes},
-	ops::Op,
-	repo::{AiAsk, AiPatch, AiState, Quiet, RepoSession},
+	ops::{AuthInput, Op},
+	repo::{AiAsk, AiPatch, AiState, AuthPrompt, PushRejected, Quiet, RepoSession},
 	settings::GitSettings,
 	worker::Engine,
 };
@@ -110,6 +110,16 @@ enum Arrival {
 		/// The new worktree's root there, or why not.
 		found: Found,
 	},
+	/// Adding a directory to `safe.directory` finished.
+	Trusted {
+		/// The directory the user chose to trust.
+		dir:        Place,
+		/// Open a git block on the newly trusted repository once discovered.
+		open_block: bool,
+		/// `Ok(Some(root))` when re-discovered after trusting, `Ok(None)` when
+		/// trusted without needing discovery, or why trusting failed.
+		result:     Result<Option<PathBuf>, String>,
+	},
 }
 
 /// This machine's host slot in a [`Place`].
@@ -148,6 +158,17 @@ impl Place {
 	pub const fn at(&self, root: PathBuf) -> Self {
 		Self { host: self.host, root }
 	}
+
+	/// Stable settings key for per-repository preferences: the path string on
+	/// [`LOCAL`] (or when `host_key` is `None`/empty), or `"{host_key}:{root}"`
+	/// for remote hosts keyed by their stable host address.
+	pub fn settings_key(&self, host_key: Option<&str>) -> String {
+		let root = self.root.to_string_lossy();
+		match host_key.filter(|key| !key.is_empty()) {
+			Some(host) => format!("{host}:{root}"),
+			None => root.into_owned(),
+		}
+	}
 }
 
 /// A host's git: finds worktrees and runs repositories' jobs on that host
@@ -160,8 +181,9 @@ pub trait Link {
 	fn find(&self, dir: &Path, config: &GitConfig, done: Box<dyn FnOnce(Found) + Send>);
 
 	/// An engine running the jobs of the repository at worktree root
-	/// `root` there, configured with `config` (`Job::Open` is the first).
-	fn open(&self, root: &Path, config: GitConfig) -> Box<dyn Engine>;
+	/// `root` there, configured with `config` and initial graph `visibility`
+	/// (`Job::Open` is the first).
+	fn open(&self, root: &Path, config: GitConfig, visibility: RefVisibility) -> Box<dyn Engine>;
 
 	/// Creates a repository there as `how` says, with `config`; `done`
 	/// gets the new worktree's root there, or why not, on any thread.
@@ -188,12 +210,14 @@ pub enum Create {
 		/// The initial branch.
 		branch: String,
 	},
-	/// `git clone url dest`.
+	/// `git clone [--depth <n>] url dest`.
 	Clone {
 		/// What to clone.
-		url:  String,
+		url:   String,
 		/// Where to there.
-		dest: PathBuf,
+		dest:  PathBuf,
+		/// Optional shallow clone depth (`--depth`).
+		depth: Option<u32>,
 	},
 }
 
@@ -204,7 +228,9 @@ impl Create {
 	pub fn run(&self, config: &GitConfig) -> Found {
 		let made = match self {
 			Self::Init { dir, branch } => crate::ops::init(config, dir, branch),
-			Self::Clone { url, dest } => crate::ops::clone(config, url, dest),
+			Self::Clone { url, dest, depth } => {
+				crate::ops::clone_with_depth(config, url, dest, *depth)
+			},
 		};
 		made
 			.map_err(|error| error.to_string())
@@ -314,6 +340,9 @@ pub struct Repos {
 	arrivals:     Arc<Mutex<Vec<Arrival>>>,
 	/// Hosts' links by host slot.
 	links:        BTreeMap<u8, Linked>,
+	/// Stable host keys (e.g. `user@host:port`) by host slot, for persistent
+	/// per-repository settings keys.
+	host_keys:    BTreeMap<u8, String>,
 	/// Wakes the window.
 	waker:        stencil_thread::Later,
 	/// The settings last configured.
@@ -337,6 +366,7 @@ impl Repos {
 			dirs: HashMap::new(),
 			arrivals: Arc::new(Mutex::new(Vec::new())),
 			links: BTreeMap::new(),
+			host_keys: BTreeMap::new(),
 			waker,
 			settings: settings.clone(),
 		}
@@ -387,6 +417,7 @@ impl Repos {
 			"git settings applied"
 		);
 		let links = &self.links;
+		let host_keys = &self.host_keys;
 		for (place, entry) in &mut self.entries {
 			let linked = links.get(&place.host).is_some_and(|l| l.link.is_some());
 			entry.repo.configure(if linked {
@@ -396,6 +427,12 @@ impl Repos {
 			});
 			entry.repo.limit = entry.repo.limit.max(settings.commit_limit());
 			entry.repo.set_whitespace(settings.diff_whitespace);
+			let host_key = (place.host != LOCAL)
+				.then(|| host_keys.get(&place.host).map(String::as_str))
+				.flatten();
+			entry
+				.repo
+				.set_visibility(settings.visibility(&place.settings_key(host_key)));
 		}
 		// A directory git could not read may read with another executable.
 		self
@@ -436,6 +473,28 @@ impl Repos {
 			);
 		}
 		self.touch();
+	}
+
+	/// Registers the stable host key (e.g. `user@host:port`) for host slot
+	/// `host`, used to key persisted per-repository settings instead of the
+	/// ephemeral slot id. Passing `None` or an empty key clears it.
+	pub fn set_host_key(&mut self, host: u8, key: Option<String>) {
+		match key.filter(|k| !k.is_empty()) {
+			Some(key) => {
+				self.host_keys.insert(host, key);
+			},
+			None => {
+				self.host_keys.remove(&host);
+			},
+		}
+	}
+
+	/// Stable per-repository settings key for `place`.
+	pub fn settings_key(&self, place: &Place) -> String {
+		let host_key = (place.host != LOCAL)
+			.then(|| self.host_keys.get(&place.host).map(String::as_str))
+			.flatten();
+		place.settings_key(host_key)
 	}
 
 	/// Asks host `host`'s omp for its repositories' AI help through
@@ -534,7 +593,7 @@ impl Repos {
 					Arrival::Asked { dir: pending, generation: at } => {
 						pending == dir && *at == generation
 					},
-					Arrival::Found { .. } | Arrival::Created { .. } => false,
+					Arrival::Found { .. } | Arrival::Created { .. } | Arrival::Trusted { .. } => false,
 				});
 				if !asked {
 					arrivals.push(Arrival::Asked { dir: dir.clone(), generation });
@@ -623,14 +682,17 @@ impl Repos {
 			return Ok(());
 		}
 		let config = self.settings.git_config();
+		let visibility = self.settings.visibility(&self.settings_key(root));
 		let mut repo = match self.route(root.host)? {
-			Route::Link(link) => {
-				RepoSession::with_engine(root.clone(), link.open(&root.root, config.for_remote()))
-			},
+			Route::Link(link) => RepoSession::with_engine(
+				root.clone(),
+				link.open(&root.root, config.for_remote(), visibility.clone()),
+				visibility,
+			),
 			#[cfg(desktop)]
 			Route::Here => {
 				let cache = self.here.as_ref().and_then(|here| here.cache.clone());
-				RepoSession::open(root.root.clone(), config, cache, &self.waker)
+				RepoSession::open(root.root.clone(), config, cache, &self.waker, visibility)
 			},
 		};
 		repo.limit = self.settings.commit_limit();
@@ -732,7 +794,8 @@ impl Repos {
 	fn evict(&mut self, now: Instant) {
 		let before = self.entries.len();
 		self.entries.retain(|root, entry| {
-			let kept = entry.idle_since.is_none_or(|at| now < at + WARM_GRACE);
+			let kept =
+				entry.idle_since.is_none_or(|at| now < at + WARM_GRACE) || entry.repo.has_unsaved();
 			if !kept {
 				tracing::info!(host = root.host, root = %root.root.display(), "repository closed");
 			}
@@ -741,12 +804,13 @@ impl Repos {
 		let idle = self
 			.entries
 			.values()
-			.filter(|entry| entry.idle_since.is_some())
+			.filter(|entry| entry.idle_since.is_some() && !entry.repo.has_unsaved())
 			.count();
 		for _ in WARM_KEEP..idle {
 			let root = self
 				.entries
 				.iter()
+				.filter(|(_, entry)| !entry.repo.has_unsaved())
 				.filter_map(|(root, entry)| entry.idle_since.map(|at| (at, root)))
 				.min()
 				.map(|(_, root)| root.clone())
@@ -773,9 +837,20 @@ impl Repos {
 
 	/// Clones `url` into `dest` (on its host); [`Self::poll`] opens it.
 	pub fn clone_repo(&mut self, url: String, dest: Place) {
-		tracing::debug!(host = dest.host, dest = %dest.root.display(), "cloning a repository");
+		self.clone_repo_with_depth(url, dest, None);
+	}
+
+	/// Clones `url` into `dest` (on its host), optionally as a shallow clone
+	/// with `--depth`; [`Self::poll`] opens it.
+	pub fn clone_repo_with_depth(&mut self, url: String, dest: Place, depth: Option<u32>) {
+		tracing::debug!(
+			host = dest.host,
+			dest = %dest.root.display(),
+			depth = ?depth,
+			"cloning a repository"
+		);
 		self.creating = Some(tr!("repo.cloning", url = &url));
-		self.create(dest.host, Create::Clone { url, dest: dest.root });
+		self.create(dest.host, Create::Clone { url, dest: dest.root, depth });
 	}
 
 	/// Creates a repository on host `host`: on a thread of its own here,
@@ -871,6 +946,76 @@ impl Repos {
 		self.with(root, |repo, notes| repo.run(op, notes));
 	}
 
+	/// Retries `op` once in `root` with ephemeral credentials or passphrase.
+	pub fn run_with_auth(&mut self, root: &Place, op: Op, auth: AuthInput) {
+		self.with(root, |repo, notes| repo.run_with_auth(op, auth, notes));
+	}
+
+	/// Takes the next pending interactive auth or passphrase prompt across open
+	/// repositories, leaving any other repositories' prompts queued for later.
+	pub fn take_next_auth_prompt(&mut self) -> Option<(Place, AuthPrompt)> {
+		for (place, entry) in &mut self.entries {
+			if let Some(prompt) = entry.repo.take_auth_prompt() {
+				return Some((place.clone(), prompt));
+			}
+		}
+		None
+	}
+
+	/// Takes the next pending non-fast-forward push rejection across open
+	/// repositories, leaving any others queued for later.
+	pub fn take_next_push_rejected(&mut self) -> Option<(Place, PushRejected)> {
+		for (place, entry) in &mut self.entries {
+			if let Some(rejected) = entry.repo.take_push_rejected() {
+				return Some((place.clone(), rejected));
+			}
+		}
+		None
+	}
+
+	/// Adds `safe_path` to git's global `safe.directory` configuration on a
+	/// background thread and immediately reloads or opens `dir`.
+	pub fn trust_repository(&mut self, dir: &Place, safe_path: PathBuf, open_block: bool) {
+		#[cfg(desktop)]
+		if self.runs_here(dir.host) {
+			let (arrivals, wake) =
+				(Arc::clone(&self.arrivals), stencil_thread::Wake::Later(self.waker.clone()));
+			let config = self.settings.git_config();
+			let owned = dir.clone();
+			let started =
+				stencil_thread::Builder::new("git-trust", stencil_thread::Qos::User).spawn(move || {
+					let result = crate::ops::trust_repository(&config, &safe_path)
+						.map_err(|error| error.to_string())
+						.and_then(|()| {
+							if open_block {
+								crate::discover(&owned.root, &config).map(Some)
+							} else {
+								Ok(None)
+							}
+						});
+					arrivals
+						.lock()
+						.push(Arrival::Trusted { dir: owned, open_block, result });
+					wake.wake();
+				});
+			if let Err(error) = started {
+				tracing::error!(error = %error, "cannot start the repository trust thread");
+				self
+					.notes
+					.push(Level::Error, tr!("repo.trust-failed"), error.to_string());
+			}
+			self.touch();
+			return;
+		}
+		let _ = (dir, safe_path, open_block);
+		self.notes.push(
+			Level::Error,
+			tr!("repo.trust-failed"),
+			tr!("error.trust-remote-unsupported"),
+		);
+		self.touch();
+	}
+
 	/// Fetches every remote of `root` (pruning per the settings).
 	pub fn fetch(&mut self, root: &Place) {
 		let prune = self.settings.auto_prune;
@@ -944,9 +1089,22 @@ impl Repos {
 		}
 	}
 
+	/// Explicitly asks the AI to explain the selected commit of `root`.
+	pub fn ask_ai_explain(&mut self, root: &Place) {
+		if let Some(repo) = self.get_mut(root) {
+			repo.ask_ai_explain();
+		}
+	}
+
 	/// Asks the AI for a message for the staged changes of `root`.
 	pub fn ask_ai_compose(&mut self, root: &Place) {
 		self.with(root, |repo, notes| repo.ask_ai_compose(notes));
+	}
+
+	/// Asks the AI for a concise stash message for the working-tree changes of
+	/// `root`.
+	pub fn ask_ai_stash(&mut self, root: &Place) {
+		self.with(root, |repo, notes| repo.ask_ai_stash(notes));
 	}
 
 	/// Starts AI-assisted staging of `root`'s unstaged changes against
@@ -1049,6 +1207,40 @@ impl Repos {
 				}
 				polled.changed = true;
 			},
+			Arrival::Trusted { dir, open_block, result } => {
+				match result {
+					Ok(discovered) => {
+						self.dirs.remove(&dir);
+						if let Some(entry) = self.entries.get_mut(&dir) {
+							entry.repo.clear_untrusted();
+							entry.repo.reload();
+							entry.refreshed = Instant::now();
+						} else if let Some(root) = discovered {
+							let place = dir.at(root);
+							if let Err(error) = self.start(&place) {
+								tracing::warn!(error = %error, "cannot open the trusted repository");
+							}
+							self
+								.dirs
+								.insert(place.clone(), Dir::Found(Ok(place.root.clone())));
+							if open_block {
+								polled.created.push(place);
+							}
+						} else {
+							let _ = self.find(&dir, true);
+						}
+						self
+							.notes
+							.push(Level::Success, tr!("outcome.trusted-repo"), "");
+					},
+					Err(error) => {
+						self
+							.notes
+							.push(Level::Error, tr!("repo.trust-failed"), error);
+					},
+				}
+				polled.changed = true;
+			},
 		}
 	}
 }
@@ -1082,7 +1274,20 @@ impl Repos {
 					.collect();
 				for (ticket, answer) in asked {
 					if let Some(task) = entry.asks.remove(&ticket) {
-						entry.repo.ai_result(ai_state(Ai::reply(&task, answer)));
+						let event = Ai::reply(&task, answer);
+						if let AiTask::ResolveConflict { ref path, .. } = task {
+							let path = path.clone();
+							let res = match event {
+								AiEvent::Reply(AiReply::ConflictResolutions(items)) => Ok(items),
+								AiEvent::Failed(error) => Err(error),
+								AiEvent::Reply(_) => Err(crate::ai::AiError::NoContent.to_string()),
+							};
+							entry
+								.repo
+								.apply_ai_conflict_result(Some(ticket), &path, res);
+						} else {
+							entry.repo.ai_result(ai_state(event));
+						}
 						changed = true;
 					}
 				}
@@ -1115,9 +1320,22 @@ impl Repos {
 					Err(why) => repo.ai_result(AiState::Failed(why.to_owned())),
 				}
 			}
+			if let Some((path, task)) = repo.take_pending_merge_ai() {
+				match gateway {
+					Ok(gateway) => {
+						let ticket = self.next_ticket;
+						self.next_ticket += 1;
+						repo.set_merge_ai_ticket(&path, ticket);
+						ai.post(gateway, ticket, &ai.request(&task));
+						entry.asks.insert(ticket, task);
+					},
+					Err(why) => repo.apply_ai_conflict_result(None, &path, Err(why.to_owned())),
+				}
+			}
 			let canceled = repo.take_canceled();
-			if let Ok(gateway) = gateway {
-				for ticket in canceled {
+			for ticket in canceled {
+				entry.asks.remove(&ticket);
+				if let Ok(gateway) = gateway {
 					gateway.cancel(ticket);
 				}
 			}
@@ -1136,6 +1354,9 @@ fn ai_state(event: AiEvent) -> AiState {
 		AiEvent::Failed(error) => AiState::Failed(error),
 		AiEvent::Reply(AiReply::Explanation(text)) => AiState::Text(text),
 		AiEvent::Reply(AiReply::Message { summary, body }) => AiState::Message { summary, body },
+		AiEvent::Reply(AiReply::ConflictResolutions(_)) => {
+			AiState::Failed(crate::ai::AiError::NoContent.to_string())
+		},
 	}
 }
 
@@ -1169,6 +1390,9 @@ fn ai_task(repo: &RepoSession, patch: AiPatch) -> Option<AiTask> {
 			Some(AiTask::Recompose { subject, body, patch })
 		},
 		(AiAsk::Compose, Scope::Staged) => Some(AiTask::Compose { patch }),
+		(AiAsk::StashMessage, Scope::Unstaged | Scope::Staged) => {
+			Some(AiTask::StashMessage { patch })
+		},
 		_ => None,
 	}
 }
@@ -1312,10 +1536,16 @@ mod tests {
 			done(crate::discover(dir, config));
 		}
 
-		fn open(&self, root: &Path, config: GitConfig) -> Box<dyn Engine> {
+		fn open(&self, root: &Path, config: GitConfig, visibility: RefVisibility) -> Box<dyn Engine> {
 			let repo = crate::Repo { root: root.to_path_buf(), config };
 			let limit = crate::worker::DEFAULT_LIMIT;
-			Box::new(crate::worker::Worker::spawn(repo, None, limit, stencil_thread::Wake::Noop))
+			Box::new(crate::worker::Worker::spawn(
+				repo,
+				None,
+				limit,
+				visibility,
+				stencil_thread::Wake::Noop,
+			))
 		}
 
 		fn create(&self, how: Create, config: &GitConfig, done: Box<dyn FnOnce(Found) + Send>) {

@@ -2879,3 +2879,33 @@ ur = "لنک کاپی کریں"
 vi = "Sao chép liên kết"
 zh-Hans = "复制链接"
 zh-Hant = "複製連結"
+
+[github.files.mark_viewed]
+en = "Mark as viewed"
+
+[github.files.mark_unviewed]
+en = "Mark as unviewed"
+
+[github.files.copy_path]
+en = "Copy file path"
+
+[github.files.copy_github_link]
+en = "Copy GitHub link"
+
+[github.files.open_on_github]
+en = "Open file on GitHub"
+
+[github.files.open_local]
+en = "Open in local checkout"
+
+[github.agent.send_threads]
+en = "Send {count, plural, one {{count} review thread} other {{count} review threads}} to agent"
+
+[github.agent.ask_check]
+en = "Ask agent about failing check"
+
+[github.agent.ask_checks]
+en = "{count, plural, one {Ask agent about failing check} other {Ask agent about {count} failing checks}}"
+
+[github.agent.failed]
+en = "Couldn't start an agent"

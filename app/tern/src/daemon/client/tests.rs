@@ -1493,7 +1493,7 @@ fn a_reconnect_reopens_git_engines_before_their_reads_and_finds() {
 	let into = Arc::clone(&found);
 	let done = Box::new(move |root| *into.lock() = Some(root));
 	link.find(Path::new("/srv/x"), &GitConfig::default(), done);
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	let open = engine.submit(Job::Open);
 	let op = engine.submit(Job::Op(Op::StageAll));
 	let detail = engine.submit(Job::RepoPrefs);
@@ -1568,7 +1568,7 @@ fn a_reconnect_keeps_the_paged_history_and_reads_one_snapshot() {
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, super::super::wire::GIT_LEVEL, None);
 	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	let open = engine.submit(Job::Open);
 	let id = *shared
 		.git_line()
@@ -1614,7 +1614,7 @@ fn a_reconnect_to_a_daemon_without_git_sends_it_none() {
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, super::super::wire::GIT_LEVEL, None);
 	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	engine.submit(Job::Open);
 	shared.end_pending("gone");
 	sent.lock().clear();
@@ -1647,7 +1647,7 @@ fn a_daemon_too_old_to_host_git_gets_no_create_staging_or_avatar_asks() {
 	assert!(why.starts_with("box runs an older Tern"), "{why}");
 	assert!(why.ends_with("to create repositories there."), "{why}");
 
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	engine.submit(Job::Open);
 	sent.lock().clear();
 	let units = engine.submit(Job::StageUnits { tracked: Vec::new(), untracked: Vec::new() });
@@ -1773,6 +1773,272 @@ fn a_github_repository_ask_is_answered_by_the_host_or_fails_at_once() {
 	assert!(git_sent(&sent).is_empty(), "nothing goes out");
 }
 
+/// Every job and operation a daemon below
+/// [`super::super::wire::GIT_DESKTOP_LEVEL`] would drop unanswered.
+fn desktop_git_jobs() -> Vec<Job> {
+	use std::path::PathBuf;
+
+	use stencil_git::{
+		merge::{ConflictSide, ConflictStamp},
+		model::{PullMode, Record, Rev},
+		ops::{AuthInput, AuthPromptKind},
+		rebase::{RebaseMode, RebasePlanStep},
+	};
+
+	let s = String::from;
+	let commit = |no_verify, gpg_sign| Op::Commit {
+		summary: s("one"),
+		body: String::new(),
+		amend: false,
+		push: false,
+		no_verify,
+		gpg_sign,
+	};
+	let ops = vec![
+		commit(true, None),
+		commit(false, Some(false)),
+		Op::Pull(PullMode::Merge),
+		Op::StashFiles { paths: vec![s("a.rs")], message: Some(s("wip")) },
+		Op::StashDropMany(vec![s("aaaa"), s("bbbb")]),
+		Op::RewordCommit { sha: s("aaaa"), summary: s("fix"), body: String::new() },
+		Op::InteractiveRebase {
+			base:          Some(s("main")),
+			steps:         vec![RebasePlanStep::pick("aaaa")],
+			auto_stash:    true,
+			expected_head: None,
+		},
+		Op::InteractiveCherryPick { steps: vec![RebasePlanStep::pick("aaaa")] },
+		Op::CherryPickMany(vec![s("aaaa"), s("bbbb")]),
+		Op::Squash {
+			oldest:  s("aaaa"),
+			newest:  s("bbbb"),
+			summary: s("one"),
+			body:    String::new(),
+		},
+		Op::DropCommits(vec![s("aaaa")]),
+		Op::Skip,
+		Op::SaveConflictResolution {
+			path:     s("a.rs"),
+			content:  b"ok\n".to_vec(),
+			stage:    true,
+			expected: ConflictStamp::default(),
+		},
+		Op::TakeConflictSide { path: s("a.rs"), side: ConflictSide::Ours },
+		Op::MarkAllResolved,
+		Op::MarkConflicted(vec![s("a.rs")]),
+		Op::MergeInto { source: s("feature"), target: s("main") },
+		Op::PushBranch {
+			local:         s("feat"),
+			remote:        s("origin"),
+			remote_branch: s("feat"),
+		},
+		Op::FetchRemote(s("origin")),
+		Op::EditRemote {
+			name:     s("origin"),
+			url:      s("https://example.com/r.git"),
+			push_url: None,
+		},
+		Op::SetUpstream { branch: s("main"), upstream: Some(s("origin/main")) },
+		Op::DeleteBranchBoth {
+			name:          s("feat"),
+			remote:        s("origin"),
+			remote_branch: s("feat"),
+		},
+		Op::PushTagAll(s("v1.0")),
+		Op::DeleteTagRemote { remote: s("origin"), name: s("v1.0") },
+		Op::DeleteTagAllRemotes(s("v1.0")),
+		Op::AnnotateTag { name: s("v1.0"), message: s("Release 1.0") },
+		Op::EditStashMessage { target: s("aaaa"), message: s("wip") },
+		Op::CreateBranchFromStash { target: s("aaaa"), name: s("from-stash") },
+		Op::ApplyPatch(PathBuf::from("/srv/fix.patch")),
+		Op::DeleteFiles(vec![s("a.rs")]),
+		Op::IgnoreMany(vec![s("*.log")]),
+		Op::RestoreFilesFromCommit { commit: s("aaaa"), paths: vec![s("a.rs")] },
+		Op::UnstageAndDiscard(vec![s("a.rs")]),
+		Op::InitialCommit { summary: String::new() },
+		Op::Maintenance,
+		Op::Deepen(10),
+		Op::Unshallow,
+		Op::SubmoduleAdd { url: s("https://example.com/sub.git"), path: s("sub") },
+		Op::SubmoduleInit(None),
+		Op::SubmoduleUpdate { path: None, init: true, recursive: false },
+		Op::SubmoduleSync(None),
+		Op::SubmoduleUseHead(s("sub")),
+		Op::SubmoduleDiscard(s("sub")),
+		Op::SubmoduleRemove(s("sub")),
+		Op::SubmoduleEditUrl { path: s("sub"), url: s("https://example.com/sub.git") },
+		Op::SubmoduleCommit { path: s("sub"), message: s("Update sub") },
+		Op::WorktreeAdd {
+			path:       PathBuf::from("/srv/wt"),
+			target:     s("main"),
+			new_branch: None,
+		},
+		Op::WorktreeLock { path: PathBuf::from("/srv/wt"), reason: None },
+		Op::WorktreeUnlock(PathBuf::from("/srv/wt")),
+		Op::WorktreePrune,
+		Op::WorktreeRemove { path: PathBuf::from("/srv/wt"), force: false },
+		Op::WorktreeRemoveWithBranch {
+			path:          PathBuf::from("/srv/wt"),
+			branch:        s("feat"),
+			delete_remote: None,
+			force:         false,
+		},
+		Op::Undo(Record::Discard { stash: s("aaaa"), paths: vec![s("a.rs")] }),
+	];
+	let mut jobs: Vec<Job> = ops.into_iter().map(Job::Op).collect();
+	jobs.extend([
+		Job::OpWithAuth {
+			op:   Op::Fetch { prune: false },
+			auth: AuthInput {
+				kind:     AuthPromptKind::GpgPassphrase,
+				username: String::new(),
+				secret:   s("secret"),
+			},
+		},
+		Job::RebasePlan { mode: RebaseMode::Rebase, base: Some(s("main")), shas: Vec::new() },
+		Job::MergeConflict { path: s("a.rs") },
+		Job::Blame { path: s("a.rs"), rev: Rev::Worktree },
+		Job::Batch { ids: vec![s("aaaa"), s("bbbb")] },
+		Job::CommitStats { ids: vec![s("aaaa")] },
+		Job::VerifySignature { id: s("aaaa") },
+	]);
+	jobs
+}
+
+/// Below [`super::super::wire::GIT_DESKTOP_LEVEL`] every job and operation
+/// such a daemon would drop unanswered is answered here at once, an operation
+/// naming the host to update, and nothing goes out; from it on they go out.
+#[test]
+fn a_daemon_too_old_for_the_desktop_git_views_is_sent_none_of_their_jobs() {
+	use stencil_git::ops::StashVerb;
+
+	use super::super::git::{GitReply, GitRequest};
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL - 1, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
+	engine.submit(Job::Open);
+	sent.lock().clear();
+
+	for job in desktop_git_jobs() {
+		let ticket = engine.submit(job.clone());
+		let drained = engine.drain();
+		assert!(matches!(&drained[..], [(t, _)] if *t == ticket), "{job:?}: {drained:?}");
+		if let Job::Op(op) | Job::OpWithAuth { op, .. } = &job {
+			assert!(
+				matches!(&drained[0].1, Event::Done { op: got, result: Err(why) }
+					if got == op && why.starts_with("box runs an older Tern")),
+				"{job:?}: {drained:?}"
+			);
+		}
+	}
+	assert!(git_sent(&sent).is_empty(), "{:?}", git_sent(&sent));
+	// It takes a stash by its place, and the answer names what was asked.
+	let pop = Op::StashEntry { verb: StashVerb::Pop, index: 2, target: String::from("aaaa") };
+	let popped = engine.submit(Job::Op(pop.clone()));
+	assert!(
+		matches!(&git_sent(&sent)[..], [GitRequest::Job { job: Job::Op(Op::StashPop(2)), .. }]),
+		"{:?}",
+		git_sent(&sent)
+	);
+	let id = *shared
+		.git_line()
+		.state
+		.lock()
+		.tracks
+		.keys()
+		.next()
+		.expect("a session");
+	let event = Event::Done { op: Op::StashPop(2), result: Err(String::from("no")) };
+	let json = serde_json::to_string(&GitReply::Event { ticket: popped, event }).expect("json");
+	shared.git_line().reply(id, &json);
+	assert!(
+		matches!(&engine.drain()[..], [(t, Event::Done { op, .. })] if *t == popped && *op == pop),
+		"the operation asked for ends"
+	);
+	sent.lock().clear();
+	let plain = engine.submit(Job::Op(Op::StageAll));
+	assert!(
+		matches!(&git_sent(&sent)[..], [GitRequest::Job { ticket, .. }] if *ticket == plain),
+		"what it knows goes out"
+	);
+
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	for job in desktop_git_jobs() {
+		sent.lock().clear();
+		let ticket = engine.submit(job.clone());
+		assert!(
+			matches!(&git_sent(&sent)[..], [GitRequest::Job { ticket: t, job: got }]
+				if *t == ticket && *got == job),
+			"{job:?}"
+		);
+		assert!(engine.drain().is_empty(), "the daemon answers {job:?}");
+	}
+}
+
+/// A daemon below [`super::super::wire::GIT_DESKTOP_LEVEL`] cannot read a
+/// request naming a newer text encoding, so the repository would never open:
+/// it gets the nearest it knows. It would also clone all of a history asked
+/// for in part, so shallow clones are refused.
+#[test]
+fn a_daemon_too_old_for_an_encoding_still_opens_the_repository() {
+	use std::path::PathBuf;
+
+	use stencil_git::{Encoding, repos::Create};
+
+	use super::super::git::GitRequest;
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL - 1, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let config = GitConfig { encoding: Encoding::Windows1252, ..GitConfig::default() };
+	let engine = link.open(Path::new("/srv/x"), config.clone(), Default::default());
+	engine.submit(Job::Open);
+	engine.submit(Job::Configure(GitConfig { encoding: Encoding::Utf16Le, ..config.clone() }));
+	let requests = git_sent(&sent);
+	assert!(
+		matches!(&requests[..], [
+			GitRequest::Open { config: open, .. },
+			GitRequest::Job { job: Job::Configure(next), .. },
+		] if open.encoding == Encoding::Latin1 && next.encoding == Encoding::Utf8),
+		"{requests:?}"
+	);
+
+	sent.lock().clear();
+	let clone = |depth| Create::Clone {
+		url: String::from("https://example.com/repo.git"),
+		dest: PathBuf::from("/srv/repo"),
+		depth,
+	};
+	let answer = Arc::new(Mutex::new(None));
+	let slot = Arc::clone(&answer);
+	link.create(clone(Some(1)), &config, Box::new(move |r| *slot.lock() = Some(r)));
+	let why = answer
+		.lock()
+		.take()
+		.expect("answered at once")
+		.expect_err("too old");
+	assert!(why.starts_with("box runs an older Tern"), "{why}");
+	assert!(git_sent(&sent).is_empty(), "nothing goes out");
+	link.create(clone(None), &config, Box::new(|_| {}));
+	assert_eq!(git_sent(&sent).len(), 1, "a full clone does");
+
+	// A newer daemon gets the settings as they are.
+	sent.lock().clear();
+	shared.end_pending("gone");
+	shared.welcomed(1, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	shared.reconnected();
+	let requests = git_sent(&sent);
+	assert!(
+		matches!(&requests[..], [GitRequest::Open { config, .. }]
+			if config.encoding == Encoding::Utf16Le),
+		"{requests:?}"
+	);
+}
+
 /// Below [`super::super::wire::GIT_BLOB_LEVEL`] a stored file read is
 /// answered here ("too old") without sending anything; from it on it
 /// goes out.
@@ -1786,7 +2052,7 @@ fn a_daemon_too_old_to_read_blobs_gets_no_blob_reads() {
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, super::super::wire::GIT_BLOB_LEVEL - 1, None);
 	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	engine.submit(Job::Open);
 	sent.lock().clear();
 	let spec = String::from("HEAD:m.glb");
@@ -1811,6 +2077,76 @@ fn a_daemon_too_old_to_read_blobs_gets_no_blob_reads() {
 	);
 }
 
+#[test]
+fn git_link_evicts_superseded_blame_and_tracks_file_encodings_separately() {
+	use stencil_git::model::Rev;
+
+	use super::super::git::GitRequest;
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
+	engine.submit(Job::Open);
+	sent.lock().clear();
+
+	// Superseding blame reads keep only the newest in `reads`.
+	let first_blame = engine.submit(Job::Blame { path: String::from("a.rs"), rev: Rev::Worktree });
+	let second_blame = engine.submit(Job::Blame { path: String::from("b.rs"), rev: Rev::Worktree });
+	assert_ne!(first_blame, second_blame);
+
+	// SetFileEncoding produces no reply event and must not accumulate in
+	// `reads`.
+	engine.submit(Job::SetFileEncoding {
+		path:     String::from("a.rs"),
+		encoding: Some(stencil_git::Encoding::Utf16Le),
+	});
+	engine.submit(Job::SetFileEncoding {
+		path:     String::from("a.rs"),
+		encoding: Some(stencil_git::Encoding::Windows1252),
+	});
+	engine.submit(Job::SetFileEncoding { path: String::from("b.rs"), encoding: None });
+
+	// Reattach onto a fresh connection and inspect what gets replayed.
+	let sent2 = Arc::new(Mutex::new(Vec::new()));
+	let shared2 = Arc::new(Shared::new(Recorder(Arc::clone(&sent2))));
+	shared2.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	assert!(link.reattach(&Client::from_shared(Arc::clone(&shared2))));
+	let replayed = git_sent(&sent2);
+	let blames: Vec<_> = replayed
+		.iter()
+		.filter(|r| matches!(r, GitRequest::Job { job: Job::Blame { .. }, .. }))
+		.collect();
+	assert_eq!(blames.len(), 1, "only newest blame should replay: {replayed:?}");
+	assert!(
+		matches!(
+			blames[0],
+			GitRequest::Job { ticket, job: Job::Blame { path, .. } }
+				if *ticket == second_blame && path == "b.rs"
+		),
+		"{blames:?}"
+	);
+	let encodings: Vec<_> = replayed
+		.iter()
+		.filter(|r| matches!(r, GitRequest::Job { job: Job::SetFileEncoding { .. }, .. }))
+		.collect();
+	assert_eq!(encodings.len(), 1, "only latest active encoding override replays: {replayed:?}");
+	assert!(
+		matches!(
+			encodings[0],
+			GitRequest::Job {
+				job: Job::SetFileEncoding {
+					path,
+					encoding: Some(stencil_git::Encoding::Windows1252),
+				},
+				..
+			} if path == "a.rs"
+		),
+		"{encodings:?}"
+	);
+}
+
 /// Below [`super::super::wire::GIT_PEEK_LEVEL`] a diff preview (which
 /// such a daemon drops unanswered) is answered here as unsupported, with
 /// no error and nothing sent; from it on it goes out.
@@ -1827,7 +2163,7 @@ fn a_daemon_too_old_to_read_previews_gets_none_and_the_preview_falls_back() {
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, super::super::wire::GIT_PEEK_LEVEL - 1, None);
 	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	engine.submit(Job::Open);
 	sent.lock().clear();
 	let request = DiffRequest {
@@ -1855,6 +2191,142 @@ fn a_daemon_too_old_to_read_previews_gets_none_and_the_preview_falls_back() {
 		git_sent(&sent)
 	);
 	assert!(engine.drain().is_empty(), "the daemon answers it");
+}
+
+/// Below [`super::super::wire::GIT_DESKTOP_LEVEL`] a visibility filter is
+/// refused locally ("too old") without sending anything; from it on it goes
+/// out, and a reconnect opens the repository with the last one.
+#[test]
+fn a_daemon_too_old_for_visibility_refuses_it_and_a_newer_one_reopens_with_it() {
+	use stencil_git::model::RefVisibility;
+
+	use super::super::git::GitRequest;
+
+	let initial = RefVisibility {
+		exclude_tags: true,
+		pinned_branch: Some(String::from("refs/heads/main")),
+		..RefVisibility::default()
+	};
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL - 1, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), initial.clone());
+	let open = engine.submit(Job::Open);
+
+	sent.lock().clear();
+	let next = RefVisibility { exclude_remotes: true, ..initial };
+	let set = engine.submit(Job::SetVisibility(Box::new(next.clone())));
+	let drained = engine.drain();
+	assert!(
+		matches!(&drained[..], [(t, Event::Failed { what, error })]
+			if *t == set && what == "visibility" && error.starts_with("box runs an older Tern")),
+		"{drained:?}"
+	);
+	assert!(git_sent(&sent).is_empty(), "nothing goes out to an older daemon");
+
+	// Upgrading to GIT_DESKTOP_LEVEL sends SetVisibility without leaking into
+	// reads, and reconnect carries the updated visibility inside
+	// GitRequest::Open.
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	sent.lock().clear();
+	let set = engine.submit(Job::SetVisibility(Box::new(next.clone())));
+	assert!(
+		git_sent(&sent).iter().any(|r| matches!(
+			r,
+			GitRequest::Job { ticket, job: Job::SetVisibility(v) } if *ticket == set && **v == next
+		)),
+		"{:?}",
+		git_sent(&sent)
+	);
+	let id = *shared
+		.git_line()
+		.state
+		.lock()
+		.tracks
+		.keys()
+		.next()
+		.expect("a session");
+	let track = Arc::clone(&shared.git_line().state.lock().tracks[&id]);
+	assert!(track.state.lock().reads.is_empty(), "SetVisibility must not leak into reads");
+
+	sent.lock().clear();
+	shared.end_pending("gone");
+	shared.reconnected();
+	let again = git_sent(&sent);
+	assert_eq!(again.len(), 1, "{again:?}");
+	assert!(
+		matches!(&again[0], GitRequest::Open { ticket, visibility, .. }
+			if *ticket == open && *visibility == next),
+		"{again:?}"
+	);
+	assert!(track.state.lock().reads.is_empty());
+}
+
+/// Below [`super::super::wire::GIT_DESKTOP_LEVEL`] a commit-stats read
+/// (which such a daemon drops unanswered) is refused cleanly here without
+/// sending anything, without leaving `RepoSession::stats_loading` stuck
+/// `true`, and without replaying on reconnect; from it on it goes out.
+#[test]
+fn a_daemon_too_old_to_read_commit_stats_refuses_cleanly_without_replay() {
+	use std::path::PathBuf;
+
+	use stencil_git::{
+		notes::Notes,
+		repo::{Quiet, RepoSession},
+		repos::Place,
+	};
+
+	use super::super::git::GitRequest;
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL - 1, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
+	let mut session =
+		RepoSession::with_engine(Place::local(PathBuf::from("/srv/x")), engine, Default::default());
+	sent.lock().clear();
+
+	let ids = vec![String::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")];
+	session.request_commit_stats(ids.clone());
+	assert!(session.stats_loading);
+	assert!(git_sent(&sent).is_empty(), "nothing goes out to an older daemon");
+
+	let mut notes = Notes::default();
+	session.poll(&mut notes, Quiet::default());
+	assert!(!session.stats_loading, "refusal clears stats_loading");
+	assert!(notes.take_fresh().is_empty(), "refusal does not spam toast notes");
+	session.request_commit_stats(ids.clone());
+	assert!(!session.stats_loading, "unsupported daemon skips further requests");
+	assert!(git_sent(&sent).is_empty());
+
+	// Reconnecting must not replay the refused commit-stats read.
+	shared.end_pending("gone");
+	sent.lock().clear();
+	shared.reconnected();
+	assert!(
+		!git_sent(&sent)
+			.iter()
+			.any(|r| matches!(r, GitRequest::Job { job: Job::CommitStats { .. }, .. })),
+		"refused commit stats must not replay on reconnect: {:?}",
+		git_sent(&sent)
+	);
+
+	// Upgrading the daemon allows commit-stats requests after reload.
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	sent.lock().clear();
+	session.reload();
+	session.request_commit_stats(ids.clone());
+	assert!(session.stats_loading);
+	assert!(
+		git_sent(&sent).iter().any(|r| matches!(
+			r,
+			GitRequest::Job { job: Job::CommitStats { ids: asked }, .. } if *asked == ids
+		)),
+		"{:?}",
+		git_sent(&sent)
+	);
 }
 
 /// Avatar asks go out once each, are asked again after a reconnect
@@ -1991,7 +2463,7 @@ fn a_reattached_git_link_reopens_its_sessions_on_the_new_connection() {
 	let old = Arc::new(Shared::new(Recorder(Arc::clone(&old_sent))));
 	old.welcomed(0, super::super::wire::GIT_HOST_LEVEL, None);
 	let link = Client::from_shared(Arc::clone(&old)).git_link("box");
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	let open = engine.submit(Job::Open);
 	let op = engine.submit(Job::Op(Op::StageAll));
 	let read = engine.submit(Job::HeadMessage);

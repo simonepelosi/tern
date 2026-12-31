@@ -63,11 +63,14 @@ mod folders;
 pub mod graph;
 pub mod inspector;
 pub mod menus;
+pub mod merge;
 pub mod pages;
 pub mod palette;
 pub(in crate::view) mod patch_view;
 pub mod pathpick;
 pub mod peek;
+pub mod prompt;
+pub mod rebase;
 mod ref_label;
 pub mod refdrag;
 pub mod refs;
@@ -82,17 +85,19 @@ use std::cell::RefCell;
 use std::{fmt::Write as _, time::Duration};
 
 use stencil_git::{
-	model::Scope,
+	model::{Oid, PullMode, Scope},
 	notes::Notes,
-	ops::Op,
+	ops::{Op, Outcome, StashVerb},
 	repo::{RepoSession, Selection},
 	repos::{Located, Opening, Place},
 	settings::GitSettings,
 };
+use stencil_hash::HashMap;
 use stencil_i18n::tr;
 use stencil_kit::{Empty, Theme, ToastLevel};
 use stencil_math::Vec2;
-use stencil_ui::{Document, NodeId, ScrollBehavior, Sheet, css::Length, sheet, ui};
+use stencil_ui::{Document, NodeId, ScrollBehavior, Sheet, TimerId, css::Length, sheet, ui};
+use tern_icons::Icon;
 use web_time::Instant;
 
 use super::{
@@ -107,9 +112,11 @@ use crate::{
 
 const PANE: Sheet = sheet!("../../../styles/git.css");
 const GRAPH: Sheet = sheet!("../../../styles/git-graph.css");
+const REBASE: Sheet = sheet!("../../../styles/git-rebase.css");
 const INSPECTOR: Sheet = sheet!("../../../styles/git-inspector.css");
 const CODE: Sheet = sheet!("../../../styles/git-code.css");
 const DIFF: Sheet = sheet!("../../../styles/git-diff.css", rail);
+const MERGE: Sheet = sheet!("../../../styles/git-merge.css");
 const REFS: Sheet = sheet!("../../../styles/git-refs.css");
 pub(in crate::view) const DIALOG: Sheet = sheet!("../../../styles/git-dialog.css");
 pub(in crate::view) const PREFS: Sheet = sheet!("../../../styles/git-prefs.css");
@@ -121,6 +128,10 @@ const PHONE_SKINS: &[Sheet] = &[PHONE, REPO_PHONE, CODE];
 const INSPECTOR_MIN: f32 = 280.0;
 /// Widest inspector as a fraction of the block.
 const INSPECTOR_MAX: f32 = 0.6;
+/// Shortest bottom-docked inspector (px).
+const INSPECTOR_MIN_H: f32 = 220.0;
+/// Tallest bottom-docked inspector as a fraction of the block.
+const INSPECTOR_MAX_H: f32 = 0.7;
 /// How often the repositories on screen re-read their status while the
 /// window has focus (ms), at the most: a repository whose refresh is
 /// unanswered, or still resting after a slow one
@@ -137,35 +148,83 @@ const WATCHED_POLL: Duration = Duration::from_secs(30);
 const WATCH_RETRY_MS: f64 = 250.0;
 /// How often the auto-fetch clocks are checked (ms).
 const AUTO_FETCH_CHECK_MS: f64 = 30_000.0;
+/// Rapid key-step window (ms): commit steps arriving faster than this (or as
+/// host auto-repeats) defer heavy commit-detail RPCs until key release.
+const NAV_DEFER_WINDOW_MS: f64 = 80.0;
+/// Fallback delay (ms) to flush a deferred commit-detail fetch if a keyup is
+/// missed (e.g. window loses focus while a key is held).
+const NAV_FLUSH_DELAY_MS: f64 = 120.0;
 
 /// What every git block and the Files tabs share.
 #[derive(Default)]
 pub struct Git {
 	/// Author pictures.
-	pub avatars: avatar::Avatars,
+	pub avatars:          avatar::Avatars,
 	/// The open form dialog.
-	pub dialog:  dialog::Dialog,
+	pub dialog:           dialog::Dialog,
 	/// The open commit peek.
-	pub peek:    peek::PeekView,
+	pub peek:             peek::PeekView,
 	/// A branch or tag being pressed or dragged.
-	pub drag:    Option<refdrag::RefDrag>,
+	pub drag:             Option<refdrag::RefDrag>,
 	/// A ref drag just ended (swallows the click that follows).
-	pub dragged: bool,
+	pub dragged:          bool,
 	/// The Files pane's Changes tab.
-	pub changes: changes::Changes,
+	pub changes:          changes::Changes,
 	/// The Files pane's Refs tab.
-	pub refs:    refs::Refs,
+	pub refs:             refs::Refs,
 	/// A [`GitTimer::Watched`] is on its way.
 	#[cfg(native)]
-	watch_retry: bool,
+	watch_retry:          bool,
 	/// The [`focused_root`] lookup in a local pane's directory.
 	#[cfg(native)]
-	root:        RefCell<roots::Lookup>,
+	root:                 RefCell<roots::Lookup>,
 	/// Phone merges and branch deletes waiting to land, each then offering
 	/// its Undo toast ([`run_undoable`]).
-	undoable:    Vec<Undoable>,
+	undoable:             Vec<Undoable>,
 	/// The phone's folder picker sheet, while open.
-	folders:     Option<folders::Folders>,
+	folders:              Option<folders::Folders>,
+	/// Command-palette frecency scores (frequency + exponential recency decay).
+	pub frecency:         palette::Frecency,
+	/// Document time (`ui.now`, ms) of the last keyboard commit-step action.
+	nav_step_at:          f64,
+	/// Generation counter for the fallback detail-flush timer.
+	nav_flush_gen:        u64,
+	/// Pending fallback detail-flush timer (cancelled on next step or flush).
+	nav_flush_timer:      Option<TimerId>,
+	/// Repository currently holding a deferred commit-detail fetch.
+	nav_deferred:         Option<Place>,
+	/// Git block IDs visible on the previous [`Reaction::react`] pass (used to
+	/// close floating popovers when a block transitions visible -> hidden).
+	visible_blocks:       Vec<u64>,
+	/// Pending commit OID to inspect on a git block once its navigated
+	/// repository finishes opening (e.g. `Open Implied Commit` on a submodule).
+	pending_inspect:      HashMap<u64, Oid>,
+	/// Observed branch pushes waiting to succeed before opening a PR URL.
+	pending_pr_opens:     Vec<(OpResultRx, String)>,
+	/// Observed pulls waiting to succeed before retrying a rejected push.
+	pending_push_retries: Vec<PendingPushRetry>,
+	/// Detached external merge tool processes waiting to finish.
+	pending_merge_tools:  Vec<PendingMergeTool>,
+	/// What external diff tools still open say when they fail.
+	pending_diff_tools:   Vec<flume::Receiver<String>>,
+}
+
+/// Channel delivering the result of an observed git operation.
+type OpResultRx = flume::Receiver<Result<String, String>>;
+
+/// Pull-then-retry-push continuation waiting for an observed pull to finish,
+/// with the branch it pushes.
+type PendingPushRetry = (Origin, OpResultRx, Op, Option<String>);
+
+/// Detached external merge tool process waiting to finish.
+type PendingMergeTool = (Place, String, flume::Receiver<Result<Outcome, String>>);
+
+impl Git {
+	/// Whether a commit-detail fetch was deferred during rapid graph stepping.
+	#[must_use]
+	pub const fn has_deferred_detail(&self) -> bool {
+		self.nav_deferred.is_some()
+	}
 }
 
 /// An operation [`run_undoable`] started, until it lands.
@@ -193,48 +252,65 @@ pub struct Regions {
 	pub root:      NodeId,
 	/// `.gb-graph`: where the graph mounts.
 	pub graph:     NodeId,
+	/// `.gb-rebase`: where the interactive rebase panel mounts (over the graph).
+	pub rebase:    NodeId,
 	/// `.gb-surface`: where the diff surface mounts (over the graph).
 	pub surface:   NodeId,
 	/// `.gb-inspector`: the right sheet.
 	pub inspector: NodeId,
 }
 
-/// The inspector grip being dragged: pointer x and width at the press.
+/// The inspector grip being dragged: pointer coordinate and size at the press.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grip {
-	/// Pointer x at the press.
-	x0: f32,
-	/// Inspector width at the press.
-	w0: f32,
+	/// Pointer x (Right dock) or y (Bottom dock) at the press.
+	origin: f32,
+	/// Inspector width or height at the press.
+	size0:  f32,
+	/// Whether dragging the bottom-docked horizontal splitter.
+	bottom: bool,
 }
 
 /// One git block's mounted view.
 pub struct GitView {
 	/// The block (pane) id.
-	pub id:        u64,
+	pub id:         u64,
 	/// The repository it shows (its host and root).
-	pub root:      Place,
+	pub root:       Place,
 	/// Mount points.
-	pub regions:   Regions,
+	pub regions:    Regions,
 	/// The commit graph.
-	pub graph:     graph::Graph,
+	pub graph:      graph::Graph,
+	/// The interactive rebase and cherry-pick panel.
+	pub rebase:     rebase::RebasePanel,
 	/// The inspector sheet.
-	pub inspector: inspector::Inspector,
+	pub inspector:  inspector::Inspector,
 	/// The diff surface.
-	pub diff:      diff::Diff,
+	pub diff:       diff::Diff,
+	/// The desktop 3-way merge conflict resolver.
+	pub merge:      merge::MergeView,
 	/// The whole file at a revision.
-	pub editor:    editor::Editors,
+	pub editor:     editor::Editors,
 	/// The back / forward swipe.
-	pub travel:    travel::TravelView,
+	pub travel:     travel::TravelView,
 	/// A review's side, its sheet and the file it reads.
-	pub review:    review::Review,
+	pub review:     review::Review,
+	/// Inline toolbar prompt queue (non-blocking branch/tag/rename prompts).
+	pub prompts:    prompt::PromptQueue,
+	/// 1000ms-delayed bottom activity bar for long-running operations.
+	pub activity:   prompt::ActivityBar,
+	/// Top toolbar cache.
+	pub toolbar:    toolbar::Toolbar,
 	/// The inspector grip being dragged.
-	pub grip:      Option<Grip>,
+	pub grip:       Option<Grip>,
+	/// Cached WSL cross-filesystem warning for [`Self::root`], keyed by
+	/// `stencil_i18n::revision()`.
+	cross_fs_cache: Option<(u64, Option<String>)>,
 	/// The repository's controls have mounted in the stage.
-	mounted:       bool,
+	mounted:        bool,
 	/// The error the repository failed to open with, shown on the state
 	/// card.
-	failed:        Option<String>,
+	failed:         Option<String>,
 }
 
 impl GitView {
@@ -313,6 +389,13 @@ pub(in crate::view) static FACTORY: super::block::Factory = super::block::Factor
 	},
 	sync:    None,
 	detach:  Some(|app, id| {
+		rebase::cancel_drag(app, id);
+		app.git.pending_inspect.remove(&id);
+		let root = view(app, id).map(|v| v.regions.root);
+		peek::close_if_detached_or_under(app, root);
+		graph::close_author_popover(app, id);
+		graph::detach(app, id);
+		merge::on_hide(app, id);
 		if let Some(ending) = app.stage.registered::<GitView>(id).and_then(review::ending) {
 			review::end(app, ending);
 		}
@@ -338,10 +421,12 @@ fn mount_block(ui: &mut Document, body: NodeId, id: u64, root: Place) -> GitView
 	ui.attach_component_sheets(root_node, "tn-git", &[
 		PANE,
 		GRAPH,
+		REBASE,
 		INSPECTOR,
 		super::diff::SHEET,
 		DIFF,
 		super::comment::SHEET,
+		MERGE,
 		PHONE,
 		REPO_PHONE,
 		CODE,
@@ -352,12 +437,18 @@ fn mount_block(ui: &mut Document, body: NodeId, id: u64, root: Place) -> GitView
 		root,
 		regions,
 		graph: graph::Graph::default(),
+		rebase: rebase::RebasePanel::default(),
 		inspector: inspector::Inspector::default(),
 		diff: diff::Diff::default(),
+		merge: merge::MergeView::new(),
 		editor: editor::Editors::default(),
 		travel: travel::TravelView::default(),
 		review: review::Review::default(),
+		prompts: prompt::PromptQueue::default(),
+		activity: prompt::ActivityBar::default(),
+		toolbar: toolbar::Toolbar::default(),
 		grip: None,
+		cross_fs_cache: None,
 		mounted: false,
 		failed: None,
 	}
@@ -370,17 +461,24 @@ pub fn focus(app: &mut Tern, id: u64) {
 	let Some(regions) = view(app, id).map(|v| &v.regions) else {
 		return;
 	};
-	let open = repo(app, id).is_some_and(|r| r.open.is_some());
+	let phone = super::phone::on(app);
+	let merge_open = !phone && repo(app, id).is_some_and(|r| r.merge.is_some());
+	let open = merge_open || repo(app, id).is_some_and(|r| r.open.is_some());
+	let rebasing = !phone && repo(app, id).is_some_and(|r| r.rebase.is_some());
 	if app.ui.focused().is_some_and(|f| {
 		app.ui.ancestors(f).any(|a| a == regions.root)
-			&& !(open && app.ui.ancestors(f).any(|a| a == regions.graph))
+			&& !((open || rebasing) && app.ui.ancestors(f).any(|a| a == regions.graph))
 	}) {
 		return;
 	}
 	if review::is(app, id) {
 		review::focus(app, id);
+	} else if merge_open {
+		merge::focus(app, id);
 	} else if open {
 		diff::focus(app, id);
+	} else if rebasing {
+		rebase::focus(app, id);
 	} else {
 		graph::focus(app, id);
 	}
@@ -406,6 +504,9 @@ fn control_name(ui: &Document, node: NodeId) -> String {
 /// elsewhere), before `region` is cleared and rebuilt.
 pub fn keep(ui: &mut Document, region: NodeId) -> Option<Kept> {
 	let focused = ui.focused()?;
+	if !ui.inclusive_ancestors(focused).any(|a| a == region) {
+		return None;
+	}
 	let index = ui.tab_stops(region).iter().position(|&n| n == focused)?;
 	Some(Kept { index, name: control_name(ui, focused) })
 }
@@ -474,6 +575,8 @@ impl KeptScroll {
 enum GitTimer {
 	Poll,
 	AutoFetch,
+	/// Flushes a deferred commit-detail fetch if generation matches.
+	FlushDetail(u64),
 	/// A watched repository changed while its last refresh rested.
 	#[cfg(native)]
 	Watched,
@@ -495,9 +598,10 @@ pub(in crate::view) fn install(app: &mut Tern) {
 	};
 	skins("empty", &[PANE, GRAPH, INSPECTOR, super::diff::SHEET, DIFF, PHONE]);
 	skins("segmented", &[PANE, INSPECTOR, super::diff::SHEET, DIFF, PHONE, REPO_PHONE]);
-	skins("avatar", &[GRAPH, REPO_PHONE]);
-	skins("field", &[INSPECTOR, PHONE]);
+	skins("avatar", &[GRAPH, REBASE, REPO_PHONE]);
+	skins("field", &[INSPECTOR, REBASE, PHONE]);
 	refdrag::install(app);
+	graph::install(app);
 	app.ui.on_action::<GitTimer>(owner, |doc, act| {
 		let act = *act;
 		// Periodic: a poll's results arrive by the Git service, and a fetch
@@ -518,6 +622,12 @@ pub(in crate::view) fn install(app: &mut Tern) {
 				}
 				schedule_auto_fetch(app);
 			},
+			GitTimer::FlushDetail(seq) => {
+				if seq == app.git.nav_flush_gen {
+					app.git.nav_flush_timer = None;
+					flush_deferred_detail(app);
+				}
+			},
 			#[cfg(native)]
 			GitTimer::Watched => {
 				app.git.watch_retry = false;
@@ -532,7 +642,7 @@ pub(in crate::view) fn install(app: &mut Tern) {
 
 /// The visible git blocks, in mount order. Hidden tab views retain their
 /// mounted state but perform no sync, layout or periodic work.
-fn blocks(app: &Tern) -> Vec<u64> {
+pub(super) fn blocks(app: &Tern) -> Vec<u64> {
 	let visible = app.session.tab().map_or_default(|tab| tab.visible());
 	app.stage
 		.registered_entries::<GitView>()
@@ -550,9 +660,24 @@ impl Reaction for Git {
 
 	const PHASE: Phase = Phase::Details;
 
-	fn react(app: &mut Tern, _: NodeId, _: &(), _: Change) {
+	fn react(app: &mut Tern, _: NodeId, (): &(), _: Change) {
 		let _span = tracing::trace_span!("git_sync").entered();
 		let visible = blocks(app);
+		let prev_visible = std::mem::take(&mut app.git.visible_blocks);
+		let mut any_hidden = false;
+		for id in prev_visible {
+			if !visible.contains(&id) {
+				any_hidden = true;
+				let root = view(app, id).map(|v| v.regions.root);
+				peek::close_if_detached_or_under(app, root);
+				graph::on_hide(app, id);
+				merge::on_hide(app, id);
+			}
+		}
+		if any_hidden {
+			graph::close_ref_popover_every(app);
+		}
+		app.git.visible_blocks.clone_from(&visible);
 		for &id in &visible {
 			present_block(app, id);
 		}
@@ -560,6 +685,24 @@ impl Reaction for Git {
 		changes::sync_peek(app);
 		refs::sync(app);
 		dialog::sync(app);
+		if !dialog::is_open(app)
+			&& let Some((place, prompt)) = app.session.repos.take_next_auth_prompt()
+		{
+			dialog::open(app, &Origin::repo(place), dialog::Form::AuthPrompt {
+				op:     prompt.op,
+				kind:   prompt.kind,
+				detail: prompt.detail,
+			});
+		}
+		if !dialog::is_open(app)
+			&& let Some((place, rejected)) = app.session.repos.take_next_push_rejected()
+		{
+			prompt::open(
+				app,
+				&Origin::repo(place),
+				prompt::PromptRequest::push_rejected(rejected.op, rejected.detail),
+			);
+		}
 		avatar::sync(app);
 		let mut active = sheet_roots(app, &visible);
 		active.extend(visible.iter().filter_map(|&id| root(app, id)));
@@ -583,6 +726,14 @@ impl Reaction for Git {
 fn present_block(app: &mut Tern, id: u64) {
 	retarget(app, id);
 	open_repo(app, id);
+	if view(app, id).is_some_and(|v| v.failed.is_some()) {
+		app.git.pending_inspect.remove(&id);
+	} else if let Some(root) = root(app, id)
+		&& app.session.repos.get(&root).is_some()
+		&& let Some(oid) = app.git.pending_inspect.remove(&id)
+	{
+		app.session.repos.with(&root, |repo, _| repo.inspect(&oid));
+	}
 	let Some(block) = view(app, id) else {
 		return;
 	};
@@ -596,7 +747,9 @@ fn present_block(app: &mut Tern, id: u64) {
 		} else {
 			inspector::mount(app, id);
 		}
+		rebase::mount(app, id);
 		diff::mount(app, id);
+		merge::mount(app, id);
 		travel::mount(app, id);
 	}
 	let Some(tools) = sync_layout(app, id) else {
@@ -604,8 +757,10 @@ fn present_block(app: &mut Tern, id: u64) {
 	};
 	pages::sync(app, id, tools);
 	toolbar::sync(app, id, tools);
+	prompt::sync_overlay(app, id, tools);
 	// Reviews still need the graph's focus and history machinery.
 	graph::sync(app, id);
+	rebase::sync(app, id);
 	// Before the diff: a review opens the file it shows next.
 	if reviews {
 		review::sync(app, id);
@@ -613,6 +768,7 @@ fn present_block(app: &mut Tern, id: u64) {
 		inspector::sync(app, id);
 	}
 	diff::sync(app, id);
+	merge::sync(app, id);
 	travel::sync(app, id);
 }
 
@@ -635,16 +791,21 @@ fn sheet_roots(app: &Tern, blocks: &[u64]) -> Vec<Place> {
 /// Mounts block `id`'s view afresh when its block went to another
 /// repository ([`navigate`], [`back`], another window) since it mounted.
 fn retarget(app: &mut Tern, id: u64) {
-	let (Some(want), Some(view)) = (root(app, id), view(app, id)) else {
+	let (Some(want), Some(old)) =
+		(root(app, id), view(app, id).map(|v| (v.root.clone(), v.regions.root)))
+	else {
 		return;
 	};
-	if view.root == want {
+	if old.0 == want {
 		return;
 	}
-	let old = view.regions.root;
+	rebase::cancel_drag(app, id);
+	let old = old.1;
 	let Some(body) = app.ui.parent(old) else {
 		return;
 	};
+	graph::close_author_popover(app, id);
+	graph::detach(app, id);
 	app.ui.remove(old);
 	let fresh = mount_block(&mut app.ui, body, id, want);
 	// First in the body: the cards and the veil stack over it.
@@ -658,17 +819,53 @@ fn retarget(app: &mut Tern, id: u64) {
 /// Takes git block `id` to the repository at `root` (a linked worktree),
 /// in place; its toolbar's Back returns.
 pub fn navigate(app: &mut Tern, id: u64, root: &Place) {
-	let Ok(root) = block_root(app, root) else {
+	navigate_and_inspect(app, id, root, None);
+}
+
+/// Takes git block `id` to the repository at `root` in place, optionally
+/// inspecting `commit` immediately or as soon as the repository finishes
+/// opening at its canonical root.
+pub fn navigate_and_inspect(app: &mut Tern, id: u64, root: &Place, commit: Option<Oid>) {
+	let Ok(resolved) = block_root(app, root) else {
 		return;
 	};
-	app.session.navigate_git(id, root.root);
+	if let Some(origin) = Origin::block(app, id)
+		&& origin.root != resolved
+		&& editor::is_dirty(app, id)
+		&& dialog::guard_unsaved(app, &origin, dialog::AfterUnsaved::OpenSubmodule {
+			block:  id,
+			place:  root.clone(),
+			commit: commit.clone(),
+		}) {
+		return;
+	}
+	app.session.navigate_git(id, resolved.root.clone());
 	app.session.focus(id);
+	if let Some(oid) = commit {
+		if app.session.repos.get(&resolved).is_some() {
+			app.git.pending_inspect.remove(&id);
+			app.session
+				.repos
+				.with(&resolved, |repo, _| repo.inspect(&oid));
+		} else {
+			app.git.pending_inspect.insert(id, oid);
+		}
+	} else {
+		app.git.pending_inspect.remove(&id);
+	}
 	app.render();
 }
 
 /// Takes git block `id` back to the repository it showed before
 /// [`navigate`].
 pub fn back(app: &mut Tern, id: u64) {
+	if let Some(origin) = Origin::block(app, id)
+		&& editor::is_dirty(app, id)
+		&& dialog::guard_unsaved(app, &origin, dialog::AfterUnsaved::GitBack { block: id })
+	{
+		return;
+	}
+	app.git.pending_inspect.remove(&id);
 	app.session.git_back(id);
 	app.render();
 }
@@ -697,6 +894,11 @@ fn open_repo(app: &mut Tern, id: u64) {
 		return;
 	};
 	if app.session.repos.get(&view.root).is_some() {
+		if view.failed.is_some()
+			&& let Some(view) = view_mut(app, id)
+		{
+			view.failed = None;
+		}
 		return;
 	}
 	let root = view.root.clone();
@@ -733,40 +935,146 @@ struct Layout<'a> {
 	reviews:   bool,
 	only:      bool,
 	inspector: bool,
+	rebase:    bool,
+	bottom:    bool,
+	resizing:  bool,
 	surface:   bool,
+	activity:  Option<String>,
+	cross_fs:  Option<String>,
 	loading:   Option<String>,
 	error:     Option<&'a str>,
+	untrusted: Option<(Place, std::path::PathBuf)>,
 }
 
 /// Projects the block's layout and returns the toolbar parent for this pass.
 fn sync_layout(app: &mut Tern, id: u64) -> Option<NodeId> {
 	let _span = tracing::trace_span!("git_layout", id).entered();
+	let phone = super::phone::on(app);
 	let width = app.session.settings.git.inspector_width;
-	let Tern { ui, session, stage, .. } = app;
-	let view = stage.registered::<GitView>(id)?;
-	let repo = session.repos.get(&view.root);
-	let reviews = session
-		.pane(id)
-		.and_then(Pane::git)
-		.is_some_and(|g| g.review);
-	let surface = repo.is_some_and(|r| r.open.is_some());
-	// A glimpse showing a file shows the file alone.
-	let only = surface && !reviews && session.is_glimpse(id);
-	let inspector = reviews || (!only && repo.is_some_and(|r| r.sel != Selection::None));
-	let root = view.regions.root;
-	ui.style(root).var("--insp", Length::Px(width));
-	// Reviews have no graph and need the live working tree to pick a file.
-	let loading = view.failed.is_none()
-		&& repo.is_none_or(|r| if reviews { !r.ready } else { !r.has_snapshot() });
-	let (_, tools) = block_frame(ui, root, id, Layout {
+	let height = app.session.settings.git.inspector_height;
+	let bottom = !phone
+		&& app.session.settings.git.inspector_dock == stencil_git::settings::InspectorDock::Bottom;
+	let now_ms = app.ui.now;
+	let (
+		root,
+		wait_ms,
+		activity,
+		cross_fs,
 		reviews,
 		only,
 		inspector,
+		rebase,
 		surface,
-		loading: loading.then(|| fmt::root(&view.root)),
-		error: view.failed(),
+		loading,
+		error,
+		untrusted,
+		mounted,
+		resizing,
+	) = {
+		let Tern { session, stage, .. } = app;
+		let view = stage.registered_mut::<GitView>(id)?;
+		let repo = session.repos.get(&view.root);
+		let reviews = session
+			.pane(id)
+			.and_then(Pane::git)
+			.is_some_and(|g| g.review);
+		let surface = repo.is_some_and(|r| r.open.is_some() || (!phone && r.merge.is_some()));
+		let rebase = !phone && !reviews && !surface && repo.is_some_and(|r| r.rebase.is_some());
+		// A glimpse showing a file shows the file alone.
+		let only = surface && !reviews && session.is_glimpse(id);
+		let inspector = reviews || (!only && repo.is_some_and(|r| r.sel != Selection::None));
+		let (wait_ms, activity) = if phone {
+			// Clear hover/visibility state on phone so a previously hovered
+			// desktop bar cannot revive as a stuck ghost bar upon returning.
+			view.activity.reset();
+			(None, None)
+		} else {
+			let running_label = repo
+				.and_then(|r| r.running.first())
+				.map(|p| p.label.clone());
+			let wait_ms = view.activity.sync(now_ms, running_label.as_deref());
+			let activity = view.activity.visible.then(|| view.activity.label.clone());
+			(wait_ms, activity)
+		};
+		let i18n_rev = stencil_i18n::revision();
+		let cross_fs = match &view.cross_fs_cache {
+			Some((rev, cached)) if *rev == i18n_rev => cached.clone(),
+			_ => {
+				let computed = if crate::session::hosts::on_this_machine(view.root.host) {
+					stencil_git::diagnostics::wsl_cross_fs_warning(
+						&view.root.root,
+						stencil_git::diagnostics::is_wsl_env(),
+					)
+					.map(|w| w.detail)
+				} else {
+					None
+				};
+				view.cross_fs_cache = Some((i18n_rev, computed.clone()));
+				computed
+			},
+		};
+		let untrusted = view
+			.failed()
+			.and_then(|err| stencil_git::model::detect_untrusted_repo(err, &view.root.root))
+			.map(|u| (view.root.clone(), u.path))
+			.or_else(|| {
+				repo
+					.and_then(|r| r.untrusted.as_ref())
+					.map(|u| (view.root.clone(), u.path.clone()))
+			});
+		let error = view
+			.failed()
+			.or_else(|| repo.and_then(|r| r.untrusted.as_ref().map(|u| u.message.as_str())))
+			.map(str::to_owned);
+		// Reviews have no graph and need the live working tree to pick a file.
+		let loading =
+			error.is_none() && repo.is_none_or(|r| if reviews { !r.ready } else { !r.has_snapshot() });
+		let loading_path = loading.then(|| fmt::root(&view.root));
+		let resizing = view.grip.is_some();
+		(
+			view.regions.root,
+			wait_ms,
+			activity,
+			cross_fs,
+			reviews,
+			only,
+			inspector,
+			rebase,
+			surface,
+			loading_path,
+			error,
+			untrusted,
+			view.mounted,
+			resizing,
+		)
+	};
+	if let Some(delay) = wait_ms {
+		app.ui.after_for(root, delay, move |doc| {
+			crate::view::defer(doc, move |app| {
+				if let Some(v) = view_mut(app, id) {
+					v.activity.timer_fired();
+				}
+				sync_layout(app, id);
+			});
+		});
+	}
+	app.ui.style(root).var("--insp", Length::Px(width));
+	app.ui.style(root).var("--insp-h", Length::Px(height));
+	let (_, tools) = block_frame(&mut app.ui, root, id, Layout {
+		reviews,
+		only,
+		inspector,
+		rebase,
+		bottom: bottom && !reviews,
+		resizing,
+		surface,
+		activity,
+		cross_fs,
+		loading,
+		error: error.as_deref(),
+		untrusted,
 	});
-	view.mounted.then_some(tools)
+	mounted.then_some(tools)
 }
 
 /// Only the independently mounted graph, surface and inspector need slots
@@ -779,27 +1087,36 @@ fn block_frame(ui: &mut Document, root: NodeId, id: u64, layout: Layout<'_>) -> 
 	let mut regions = Regions { root, ..Default::default() };
 	ui!(patch ui, root =>
 		<div class="gb" class:review={layout.reviews} class:surface-only={layout.only}
-			class:insp-open={layout.inspector} class:surface-open={layout.surface}
+			class:insp-open={layout.inspector} class:insp-bottom={layout.bottom}
+			class:resizing={layout.resizing} class:rebase-open={layout.rebase}
+			class:surface-open={layout.surface}
 			class:stated={layout.error.is_some()} class:loading={layout.loading.is_some()}>
 			<div ref={&mut tools} class="gb-tools" role="toolbar" aria-label="Git"/>
+			if let Some(warn) = &layout.cross_fs {
+				<div class="gb-crossfs" role="status">
+					<i:warn/>
+					<span>{warn.as_str()}</span>
+				</div>
+			}
 			<div class="gb-main">
 				<section class="gb-center">
 					<div ref={&mut regions.graph} class="gb-graph"/>
+					<div ref={&mut regions.rebase} class="gb-rebase"/>
 					<div ref={&mut regions.surface} class="gb-surface"/>
 				</section>
 				<div class="gb-grip" title={tr!("git.mod.drag_to_resize")}
 					on:pointerdown={move |doc: &mut Document, ev: &mut stencil_ui::Event| {
-						let x0 = ev.x;
+						let (x0, y0) = (ev.x, ev.y);
 						ev.prevent();
 						ev.stop();
 						doc.set_pointer_capture(ev.current);
 						doc.add_class(ev.current, "dragging");
-						crate::view::defer(doc, move |app| grip_start(app, id, x0));
+						crate::view::defer(doc, move |app| grip_start(app, id, x0, y0));
 					}}
 					on:pointermove={move |doc: &mut Document, ev: &mut stencil_ui::Event| {
-						let x = ev.x;
+						let (x, y) = (ev.x, ev.y);
 						// Every hover moves here; the drag patches the frame itself.
-						crate::view::defer_tracked(doc, move |app| grip_drag(app, id, x));
+						crate::view::defer_tracked(doc, move |app| grip_drag(app, id, x, y));
 					}}
 					on:pointerup={move |doc: &mut Document, ev: &mut stencil_ui::Event| {
 						let target = ev.current;
@@ -807,6 +1124,25 @@ fn block_frame(ui: &mut Document, root: NodeId, id: u64, layout: Layout<'_>) -> 
 					}}/>
 				<aside ref={&mut regions.inspector} class="gb-inspector"/>
 			</div>
+			if let Some(label) = &layout.activity {
+				<div class="gb-activity" role="status" aria-live="polite"
+					on:pointerenter={move |doc: &mut Document, _| {
+						crate::view::defer(doc, move |app| {
+							if let Some(v) = view_mut(app, id) {
+								v.activity.set_hovered(true);
+							}
+						});
+					}}
+					on:pointerleave={move |doc: &mut Document, _| {
+						crate::view::defer(doc, move |app| {
+							if view_mut(app, id).is_some_and(|v| v.activity.set_hovered(false)) {
+								sync_layout(app, id);
+							}
+						});
+					}}>
+					<span class="gb-act-lbl gb-working">{label.as_str()}</span>
+				</div>
+			}
 			<div class="gb-state">
 				if let Some(path) = layout.loading {
 					<div class="gb-skel-path">{path}</div>
@@ -817,22 +1153,53 @@ fn block_frame(ui: &mut Document, root: NodeId, id: u64, layout: Layout<'_>) -> 
 					}
 				} else if let Some(error) = layout.error {
 					<div class="gb-failed">
-						<Empty title={cannot_open()} body={error.to_owned()}
-							skin={stencil_kit::EmptySkin {
-								root: "gb-card",
-								title: "gb-card-t",
-								body: "gb-card-s",
-								..Default::default()
-							}}/>
-						// Without a pane header there is no other close control
-						// on the block.
-						<button class="btn sm" on:click={move |ui, _| {
-							crate::view::defer(ui, move |app| {
-								crate::view::guard::close(app, crate::view::guard::Target::Pane(id));
-							});
-						}}>
-							{tr!("git.diff_head.close")}
-						</button>
+						if let Some((dir, safe_path)) = layout.untrusted {
+							<Empty icon={tern_icons::Icon::ShieldAlert}
+								title={tr!("git.mod.untrusted_repository")}
+								body={error.to_owned()}
+								skin={stencil_kit::EmptySkin {
+									root: "gb-card",
+									title: "gb-card-t",
+									body: "gb-card-s",
+									..Default::default()
+								}}/>
+							<div class="gb-failed-acts">
+								<button class="btn sm accent" on:click={move |ui, _| {
+									let dir = dir.clone();
+									let safe_path = safe_path.clone();
+									crate::view::defer(ui, move |app| {
+										app.session.repos.trust_repository(&dir, safe_path, false);
+										app.render();
+									});
+								}}>
+									{tr!("git.dialog.trust_repository")}
+								</button>
+								<button class="btn sm" on:click={move |ui, _| {
+									crate::view::defer(ui, move |app| {
+										crate::view::guard::close(app, crate::view::guard::Target::Pane(id));
+									});
+								}}>
+									{tr!("git.diff_head.close")}
+								</button>
+							</div>
+						} else {
+							<Empty title={cannot_open()} body={error.to_owned()}
+								skin={stencil_kit::EmptySkin {
+									root: "gb-card",
+									title: "gb-card-t",
+									body: "gb-card-s",
+									..Default::default()
+								}}/>
+							// Without a pane header there is no other close control
+							// on the block.
+							<button class="btn sm" on:click={move |ui, _| {
+								crate::view::defer(ui, move |app| {
+									crate::view::guard::close(app, crate::view::guard::Target::Pane(id));
+								});
+							}}>
+								{tr!("git.diff_head.close")}
+							</button>
+						}
 					</div>
 				}
 			</div>
@@ -859,9 +1226,14 @@ pub fn poll(app: &mut Tern) {
 	for id in blocks(app) {
 		diff::poll(app, id);
 	}
+	editor::poll(app);
 	pathpick::poll(app);
 	folders::poll(app);
 	poll_undoable(app);
+	poll_pr_opens(app);
+	poll_push_retries(app);
+	poll_merge_tools(app);
+	poll_diff_tools(app);
 	#[cfg(native)]
 	refresh_changed(app);
 	if app.git.avatars.poll(&mut app.ui, &app.session.repos) {
@@ -943,6 +1315,9 @@ pub fn window_focus(app: &mut Tern, focused: bool) {
 		refresh_shown(app);
 	} else {
 		refdrag::cancel(app);
+		for id in mounted(app) {
+			rebase::cancel_drag(app, id);
+		}
 	}
 }
 
@@ -994,6 +1369,67 @@ fn poll_shown(app: &mut Tern) {
 	}
 }
 
+/// Moves the commit selection by `delta` rows, deferring the heavy commit
+/// detail fetch while keys repeat rapidly so selection highlighting stays
+/// instant with zero input lag.
+pub(in crate::view) fn step_commit(app: &mut Tern, origin: &Origin, delta: isize, repeat: bool) {
+	if app
+		.git
+		.nav_deferred
+		.as_ref()
+		.is_some_and(|prev| prev != &origin.root)
+	{
+		flush_deferred_detail(app);
+	}
+	let now = app.ui.now;
+	let rapid =
+		repeat || (app.git.nav_step_at > 0.0 && now - app.git.nav_step_at < NAV_DEFER_WINDOW_MS);
+	app.git.nav_step_at = now;
+	if rapid {
+		app.session
+			.repos
+			.with(&origin.root, |repo, _| repo.step_deferred(delta));
+		app.git.nav_deferred = Some(origin.root.clone());
+		app.git.nav_flush_gen = app.git.nav_flush_gen.wrapping_add(1);
+		let seq = app.git.nav_flush_gen;
+		let owner = app.stage.root();
+		if let Some(prev) = app.git.nav_flush_timer.take() {
+			app.ui.cancel_timer_for(owner, prev);
+		}
+		let timer = app.ui.after_for(owner, NAV_FLUSH_DELAY_MS, move |doc| {
+			doc.emit(owner, GitTimer::FlushDetail(seq));
+		});
+		app.git.nav_flush_timer = Some(timer);
+	} else {
+		app.git.nav_deferred = None;
+		app.git.nav_flush_gen = app.git.nav_flush_gen.wrapping_add(1);
+		if let Some(prev) = app.git.nav_flush_timer.take() {
+			let owner = app.stage.root();
+			app.ui.cancel_timer_for(owner, prev);
+		}
+		app.session
+			.repos
+			.with(&origin.root, |repo, _| repo.step(delta));
+	}
+}
+
+/// Flushes any commit-detail request deferred during rapid graph stepping
+/// (called on keyup or fallback timer).
+pub(in crate::view) fn flush_deferred_detail(app: &mut Tern) {
+	if let Some(prev) = app.git.nav_flush_timer.take() {
+		let owner = app.stage.root();
+		app.ui.cancel_timer_for(owner, prev);
+	}
+	let Some(root) = app.git.nav_deferred.take() else {
+		return;
+	};
+	app.git.nav_flush_gen = app.git.nav_flush_gen.wrapping_add(1);
+	app.session
+		.repos
+		.with(&root, |repo, _| repo.flush_selection_detail());
+	app.render();
+}
+
 /// Polls the repositories on screen every [`POLL_MS`] while the window has
 /// focus.
 fn schedule_poll(app: &mut Tern) {
@@ -1012,25 +1448,45 @@ fn schedule_auto_fetch(app: &mut Tern) {
 }
 
 /// Starts dragging block `id`'s inspector grip.
-fn grip_start(app: &mut Tern, id: u64, x0: f32) {
-	let w0 = app.session.settings.git.inspector_width;
+fn grip_start(app: &mut Tern, id: u64, x0: f32, y0: f32) {
+	let reviews = app
+		.session
+		.pane(id)
+		.and_then(Pane::git)
+		.is_some_and(|g| g.review);
+	let bottom = !crate::view::phone::on(app)
+		&& !reviews
+		&& app.session.settings.git.inspector_dock == stencil_git::settings::InspectorDock::Bottom;
+	let (origin, size0) = if bottom {
+		(y0, app.session.settings.git.inspector_height)
+	} else {
+		(x0, app.session.settings.git.inspector_width)
+	};
 	let Some(view) = view_mut(app, id) else {
 		return;
 	};
-	view.grip = Some(Grip { x0, w0 });
+	view.grip = Some(Grip { origin, size0, bottom });
+	sync_layout(app, id);
 }
 
 /// Follows the pointer while block `id`'s grip is held.
-fn grip_drag(app: &mut Tern, id: u64, x: f32) {
+fn grip_drag(app: &mut Tern, id: u64, x: f32, y: f32) {
 	let Some(view) = view(app, id) else {
 		return;
 	};
-	let (Some(Grip { x0, w0 }), root) = (view.grip, view.regions.root) else {
+	let (Some(Grip { origin, size0, bottom }), root) = (view.grip, view.regions.root) else {
 		return;
 	};
 	let block = app.ui.rect_now(root).raw();
-	let max = (block.w * INSPECTOR_MAX).max(INSPECTOR_MIN);
-	app.session.settings.git.inspector_width = (w0 + x0 - x).clamp(INSPECTOR_MIN, max).round();
+	if bottom {
+		let max = (block.h * INSPECTOR_MAX_H).max(INSPECTOR_MIN_H);
+		app.session.settings.git.inspector_height =
+			(size0 + origin - y).clamp(INSPECTOR_MIN_H, max).round();
+	} else {
+		let max = (block.w * INSPECTOR_MAX).max(INSPECTOR_MIN);
+		app.session.settings.git.inspector_width =
+			(size0 + origin - x).clamp(INSPECTOR_MIN, max).round();
+	}
 	sync_layout(app, id);
 }
 
@@ -1110,11 +1566,20 @@ fn checkout(app: &mut Tern) -> Option<Result<Place, String>> {
 /// `error`): the phone's no-repository page, else a toast.
 fn refuse(app: &mut Tern, error: String) {
 	tracing::info!(error = %error, "no git block for the focused pane");
-	if let Ok(dir) = pane_dir(app)
-		&& pages::no_repo(app, &dir)
-	{
-		app.render();
-		return;
+	if let Ok(dir) = pane_dir(app) {
+		if let Some(untrusted) = stencil_git::model::detect_untrusted_repo(&error, &dir.root) {
+			dialog::open(app, &Origin::repo(dir.clone()), dialog::Form::TrustRepo {
+				dir,
+				path: untrusted.path,
+				open_block: true,
+			});
+			app.render();
+			return;
+		}
+		if pages::no_repo(app, &dir) {
+			app.render();
+			return;
+		}
 	}
 	app.session.out.toast(Toast {
 		level: ToastLevel::Info,
@@ -1376,9 +1841,59 @@ pub fn branch_line(repo: &RepoSession) -> String {
 	line
 }
 
-/// Runs `op` in `origin`'s repository.
+/// Runs `op` in `origin`'s repository, prompting first if a dirty inline-edited
+/// file would be affected by a checkout or destructive/worktree-mutating op.
 pub fn run(app: &mut Tern, origin: &Origin, op: Op) {
+	if matches!(
+		op,
+		Op::Checkout(_)
+			| Op::CheckoutDetached(_)
+			| Op::CreateBranch { .. }
+			| Op::Discard(_)
+			| Op::DiscardLines { .. }
+			| Op::Reset { .. }
+			| Op::Stash(_)
+			| Op::StashFile(_)
+			| Op::StashFiles { .. }
+			| Op::StashPop(_)
+			| Op::StashApply(_)
+			| Op::StashEntry { verb: StashVerb::Pop | StashVerb::Apply, .. }
+			| Op::CreateBranchFromStash { .. }
+			| Op::Pull(_)
+			| Op::Merge(_)
+			| Op::MergeInto { .. }
+			| Op::Rebase(_)
+			| Op::RebaseOnto { .. }
+			| Op::DeleteFile(_)
+			| Op::DeleteFiles(_)
+			| Op::RestoreFilesFromCommit { .. }
+			| Op::UnstageAndDiscard(_)
+			| Op::MarkConflicted(_)
+			| Op::DropCommits(_)
+			| Op::CherryPick(_)
+			| Op::CherryPickMany(_)
+			| Op::RewordCommit { .. }
+			| Op::ApplyPatch(_)
+			| Op::Revert(_)
+			| Op::FastForward(_)
+			| Op::FastForwardTo { .. }
+	) && dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::RunOp(op.clone()))
+	{
+		app.render();
+		return;
+	}
+	refs::clear_selection_for_op(app, &op);
 	app.session.repos.run(&origin.root, op);
+}
+
+/// Pulls `origin`'s repository with optional `mode`, prompting first if a
+/// dirty inline-edited file exists.
+pub fn pull(app: &mut Tern, origin: &Origin, mode: Option<PullMode>) {
+	if dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::Pull(mode)) {
+		app.render();
+		return;
+	}
+	app.session.repos.pull(&origin.root, mode);
 }
 
 /// Runs `op` (a merge or a branch delete on the phone) in `origin`'s
@@ -1426,6 +1941,161 @@ fn observe(
 	}
 }
 
+/// Submits `op` observed on `origin.root` and opens `url` in the browser only
+/// if the operation completes with `Ok(_)`.
+pub(in crate::view::git) fn push_and_open_link(
+	app: &mut Tern,
+	origin: &Origin,
+	op: Op,
+	url: String,
+) {
+	let mut rx = None;
+	app.session
+		.repos
+		.with(&origin.root, |repo, notes| match repo.run_observed(op) {
+			Ok(receiver) => rx = Some(receiver),
+			Err(err) => notes.push(stencil_git::notes::Level::Info, err, String::new()),
+		});
+	if let Some(receiver) = rx {
+		app.git.pending_pr_opens.push((receiver, url));
+	}
+	app.render();
+}
+
+/// The branch checked out in `origin`'s repository.
+fn head_branch(app: &Tern, origin: &Origin) -> Option<String> {
+	let repo = app.session.repos.get(&origin.root)?;
+	repo.snap.head.branch().map(str::to_owned)
+}
+
+/// Queues a pull-then-retry-push continuation to fire once `rx` completes with
+/// `Ok(_)`.
+pub(in crate::view::git) fn queue_push_retry(
+	app: &mut Tern,
+	origin: Origin,
+	rx: flume::Receiver<Result<String, String>>,
+	op: Op,
+) {
+	let branch = head_branch(app, &origin);
+	app.git.pending_push_retries.push((origin, rx, op, branch));
+}
+
+/// Opens PR links whose observed branch push succeeded.
+fn poll_pr_opens(app: &mut Tern) {
+	let mut open_urls = Vec::new();
+	app.git
+		.pending_pr_opens
+		.retain(|(rx, url)| match rx.try_recv() {
+			Ok(Ok(_)) => {
+				open_urls.push(url.clone());
+				false
+			},
+			Ok(Err(_)) | Err(flume::TryRecvError::Disconnected) => false,
+			Err(flume::TryRecvError::Empty) => true,
+		});
+	for url in open_urls {
+		crate::view::browser::open_link(app, &url);
+	}
+}
+
+/// Retries rejected pushes whose observed pull succeeded, unless another
+/// branch was checked out meanwhile: a push takes the one that is.
+fn poll_push_retries(app: &mut Tern) {
+	let mut ready = Vec::new();
+	app.git
+		.pending_push_retries
+		.retain(|(origin, rx, op, branch)| match rx.try_recv() {
+			Ok(Ok(_)) => {
+				ready.push((origin.clone(), op.clone(), branch.clone()));
+				false
+			},
+			Ok(Err(_)) | Err(flume::TryRecvError::Disconnected) => false,
+			Err(flume::TryRecvError::Empty) => true,
+		});
+	if !ready.is_empty() {
+		for (origin, op, branch) in ready {
+			if head_branch(app, &origin) == branch {
+				run(app, &origin, op);
+			}
+		}
+		app.render();
+	}
+}
+
+/// Delivers outcomes from finished external merge tool processes.
+fn poll_merge_tools(app: &mut Tern) {
+	let mut finished = Vec::new();
+	app.git
+		.pending_merge_tools
+		.retain(|(root, path, rx)| match rx.try_recv() {
+			Ok(result) => {
+				finished.push((root.clone(), path.clone(), result));
+				false
+			},
+			Err(flume::TryRecvError::Disconnected) => false,
+			Err(flume::TryRecvError::Empty) => true,
+		});
+	if finished.is_empty() {
+		return;
+	}
+	for (root, path, result) in finished {
+		match result {
+			Ok(outcome) => {
+				let level = if outcome.unchanged {
+					stencil_git::notes::Level::Info
+				} else {
+					stencil_git::notes::Level::Success
+				};
+				app.session
+					.repos
+					.notes
+					.push(level, outcome.message, String::new());
+				if !outcome.unchanged
+					&& let Some(repo) = app.session.repos.get_mut(&root)
+					&& repo.merge.as_ref().is_some_and(|m| m.path == path)
+				{
+					repo.discard_conflict();
+				}
+			},
+			Err(err_msg) => {
+				app.session.repos.notes.push(
+					stencil_git::notes::Level::Error,
+					tr!("git.merge.external_merge_tool").into_owned(),
+					err_msg,
+				);
+			},
+		}
+		app.session.repos.refresh(&root);
+	}
+	app.render();
+}
+
+/// Notes the external diff tools that failed.
+fn poll_diff_tools(app: &mut Tern) {
+	let mut failed = Vec::new();
+	app.git
+		.pending_diff_tools
+		.retain(|failure| match failure.try_recv() {
+			Ok(error) => {
+				failed.push(error);
+				false
+			},
+			Err(flume::TryRecvError::Disconnected) => false,
+			Err(flume::TryRecvError::Empty) => true,
+		});
+	if failed.is_empty() {
+		return;
+	}
+	for error in failed {
+		app.session.repos.notes.push(
+			stencil_git::notes::Level::Error,
+			tr!("git.menus.could_not_open_the_what", what = &tr!("git.menus.diff_tool")),
+			error,
+		);
+	}
+	app.render();
+}
+
 /// Whether an operation [`run_undoable`] started (or its Undo) is still
 /// running: `git wait` waits for it to land.
 pub const fn landing(app: &Tern) -> bool {
@@ -1465,6 +2135,9 @@ fn poll_undoable(app: &mut Tern) {
 		crate::view::phone_sheet::undo_toast(app, &text, move |app: &mut Tern| {
 			let record = record.clone();
 			observe(app, &root, None, |repo| {
+				if !repo.undo_guard().allows_undo_redo() {
+					return None;
+				}
 				// Later changes stay journaled; this one leaves the journal as
 				// it is reversed (Redo then replays it).
 				let at = repo.undo.iter().rposition(|r| *r == record)?;
@@ -1552,6 +2225,50 @@ pub fn reveal(app: &mut Tern, root: &Place) -> Option<u64> {
 		app.session.focus(focus);
 	}
 	Some(id)
+}
+
+/// Stable per-repository settings key for `root`: the local path on
+/// [`stencil_git::repos::LOCAL`], or `"{host_address}:{path}"` for remote
+/// hosts keyed by their stable address.
+pub(super) fn repo_settings_key(app: &Tern, root: &Place) -> String {
+	let host_key = (root.host != stencil_git::repos::LOCAL)
+		.then(|| {
+			app.session
+				.host(root.host)
+				.map(crate::session::hosts::Host::address)
+		})
+		.flatten();
+	root.settings_key(host_key)
+}
+
+/// Updates `origin`'s persisted graph ref visibility and pinned-branch state,
+/// pushes it to the repository session and re-renders.
+pub fn edit_visibility(
+	app: &mut Tern,
+	origin: &Origin,
+	edit: impl FnOnce(&mut stencil_git::model::RefVisibility),
+) {
+	let key = repo_settings_key(app, &origin.root);
+	let mut vis = app.session.settings.git.visibility(&key);
+	edit(&mut vis);
+	app.session.settings.git.set_visibility(&key, vis);
+	app.session.save_settings();
+	app.render();
+}
+
+/// Reveals a git block on `origin`'s repository and jumps to its pinned branch.
+pub fn jump_pinned(app: &mut Tern, origin: &Origin) {
+	if dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::JumpPinned) {
+		return;
+	}
+	if origin.block.is_none() {
+		let _ = reveal(app, &origin.root);
+	}
+	app.session.repos.with(&origin.root, |repo, _| {
+		repo.close_file();
+		let _ = repo.jump_pinned();
+	});
+	app.render();
 }
 
 /// Git block `id`'s parts borrowed at once.
