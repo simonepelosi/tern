@@ -403,7 +403,7 @@ pub(super) fn fit(
 					.find(|m| m.id == overlay.id)
 					.and_then(|m| m.term.as_mut());
 				if let Some(term) = hidden {
-					surface::hide(&mut overlay.surfaces, term, ui.now);
+					surface::hide(ui, &mut overlay.surfaces, term, ui.now);
 				}
 			}
 			continue;
@@ -511,7 +511,7 @@ pub(super) fn hide(ui: &mut Document, layer: &mut Layer, pane: &mut Pane) {
 		if overlay.shown
 			&& let Some(term) = tmux.mirror_mut(overlay.id).and_then(|m| m.term.as_mut())
 		{
-			surface::hide(&mut overlay.surfaces, term, ui.now);
+			surface::hide(ui, &mut overlay.surfaces, term, ui.now);
 		}
 	}
 }

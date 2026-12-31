@@ -519,7 +519,12 @@ impl State {
 		let Some(toggle) = flipped else {
 			return false;
 		};
-		let hydrate_tool = m.kind == Kind::Tool && !toggle.collapsed && m.kids.is_empty();
+		let hydrate = !toggle.collapsed
+			&& match m.kind {
+				Kind::Tool | Kind::Agent => m.kids.is_empty(),
+				Kind::Card | Kind::Section => kinds::layout::body_hidden(m),
+				_ => false,
+			};
 		let kids = m.kids.clone();
 		let mut ev = json!({ "ev": "toggle", "id": id, "collapsed": toggle.collapsed });
 		if toggle.key.parent.is_some() {
@@ -529,7 +534,7 @@ impl State {
 		self.refit_below(&kids);
 		self.event(ev);
 		self.refit.push(id.to_owned());
-		if hydrate_tool {
+		if hydrate {
 			self.redraw(id);
 		} else {
 			self.dirty = true;

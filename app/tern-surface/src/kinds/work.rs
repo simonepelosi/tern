@@ -291,9 +291,9 @@ fn draw_checklist(
 				let ring = ring(ui, pill, done, total);
 				let t = el(ui, pill, Tag::Span, "t");
 				let n = el(ui, pill, Tag::Span, "n");
-				let key = id.to_owned();
+				let (key, own) = (id.to_owned(), std::rc::Rc::clone(rc));
 				on(ui, rc, pill, move |st, ui| {
-					flip_open(st, ui, &key);
+					flip_open(st, ui, &key, &own);
 					st.event(serde_json::json!({ "ev": "activate", "id": key, "item": "hud" }));
 				});
 				let pill = Pill { el: pill, ring, t, n };
@@ -341,6 +341,7 @@ fn draw_checklist(
 			let pop = el(ui, root, Tag::Div, "sf-ck-pop");
 			ui.toggle_class(pop, "sf-hidden", !open);
 			let (pop_rc, pop_id) = (std::rc::Rc::clone(rc), id.to_owned());
+			let pop_own = std::rc::Rc::clone(rc);
 			view::on_doc(ui, &pop_rc, pop, EventKind::Dismiss, move |st, ui, ev| {
 				if ev.target == pop {
 					ev.prevent();
@@ -349,15 +350,15 @@ fn draw_checklist(
 						.get(&pop_id)
 						.is_some_and(|m| open_pop(ui, m).is_some())
 					{
-						flip_open(st, ui, &pop_id);
+						flip_open(st, ui, &pop_id, &pop_own);
 						st.event(serde_json::json!({ "ev": "activate", "id": pop_id, "item": "hud" }));
 					}
 				}
 			});
 			if open {
 				present_pop(ui, pop, pill.el);
+				full(ui, pop, &phases, &folds, &fresh, id, rc);
 			}
-			full(ui, pop, &phases, &folds, &fresh, id, rc);
 		},
 		"reminder" => {
 			let open_items: Vec<&Item> = phases
@@ -383,12 +384,14 @@ fn draw_checklist(
 			chips::append_icon(ui, chev, Icon::Chev);
 			let items = el(ui, root, Tag::Div, "sf-ck-items");
 			ui.toggle_class(root, "open", open);
-			for item in open_items {
-				item_row(ui, items, item, false);
+			if open {
+				for item in open_items {
+					item_row(ui, items, item, false);
+				}
 			}
-			let key = id.to_owned();
+			let (key, own) = (id.to_owned(), std::rc::Rc::clone(rc));
 			on(ui, rc, head, move |st, ui| {
-				flip_open(st, ui, &key);
+				flip_open(st, ui, &key, &own);
 			});
 		},
 		_ => full(ui, root, &phases, &folds, &fresh, id, rc),
@@ -423,8 +426,14 @@ fn on(
 	});
 }
 
-/// Flips a checklist's popover/reminder disclosure.
-fn flip_open(st: &mut State, ui: &mut Document, id: &str) {
+/// Flips a checklist's popover/reminder disclosure, hydrating or clearing its
+/// lazily mounted item rows.
+fn flip_open(
+	st: &mut State,
+	ui: &mut Document,
+	id: &str,
+	rc: &std::rc::Rc<std::cell::RefCell<State>>,
+) {
 	let Some(m) = st.nodes.get_mut(id) else {
 		return;
 	};
@@ -432,22 +441,13 @@ fn flip_open(st: &mut State, ui: &mut Document, id: &str) {
 	s.open = !s.open;
 	let open = s.open;
 	let pill = s.pill.map(|p| p.el);
-	let root = m.el;
-	// Cheap flip without a full redraw: the classes carry it.
-	ui.toggle_class(root, "open", open);
-	if let Some(pop) = pop_el(ui, root) {
-		ui.toggle_class(pop, "sf-hidden", !open);
-		if let Some(pill) = pill {
-			if open {
-				present_pop(ui, pop, pill);
-			} else {
-				ui.hide_top_layer(pop);
-			}
-		}
+	if !open
+		&& let Some(pop) = pop_el(ui, m.el)
+		&& pill.is_some()
+	{
+		ui.hide_top_layer(pop);
 	}
-	if let Some(&head) = ui.children(root).first() {
-		ui.set_attr(head, "aria-expanded", if open { "true" } else { "false" });
-	}
+	draw_checklist(ui, m, id, rc);
 	if open {
 		// Bounded by the pane once laid out ([`fit`]).
 		st.refit.push(id.to_owned());
@@ -499,7 +499,25 @@ pub fn dismiss(st: &mut State, ui: &mut Document) -> bool {
 		.map(|(id, _)| id.clone())
 		.collect();
 	for id in &open {
-		flip_open(st, ui, id);
+		if let Some(m) = st.nodes.get_mut(id) {
+			let s = m.state::<Checklist>();
+			s.open = false;
+			let root = m.el;
+			ui.toggle_class(root, "open", false);
+			if let Some(pop) = pop_el(ui, root) {
+				ui.toggle_class(pop, "sf-hidden", true);
+				ui.hide_top_layer(pop);
+				for kid in ui.children(pop).to_vec() {
+					if ui.node(kid).pseudo.is_none() {
+						ui.remove(kid);
+					}
+				}
+			}
+			if let Some(&head) = ui.children(root).first() {
+				ui.set_attr(head, "aria-expanded", "false");
+			}
+		}
+		st.dirty = true;
 		st.event(serde_json::json!({ "ev": "activate", "id": id, "item": "hud" }));
 	}
 	!open.is_empty()
@@ -588,8 +606,10 @@ fn full(
 			});
 		}
 		let items = el(ui, box_, Tag::Div, "sf-ck-items");
-		for item in &ph.items {
-			item_row(ui, items, item, fresh.contains(&item.id));
+		if !(folded && !lone) {
+			for item in &ph.items {
+				item_row(ui, items, item, fresh.contains(&item.id));
+			}
 		}
 	}
 }
@@ -750,7 +770,16 @@ fn agent(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	let collapsed = m.get::<Agent>().is_some_and(|s| s.collapsible) && cx.collapsed(node);
 	apply_agent_collapsed(cx.ui, m, collapsed);
 	let kids = m.state::<Agent>().kids;
-	if let Some(kids) = kids {
+	// Collapsed agent rows hide `.sf-agent-kids` via `display: none`; avoid
+	// mounting nested subagent/tool DOM until the user expands the row.
+	if collapsed {
+		for kid in std::mem::take(&mut m.kids) {
+			view::release(cx.ui, cx.st, cx.surface.doc(), &kid, node.id());
+		}
+		if let Some(kids) = kids {
+			cx.ui.add_class(kids, "sf-hidden");
+		}
+	} else if let Some(kids) = kids {
 		let ids: Vec<&str> = node.children().iter().map(|c| &**c).collect();
 		m.kids = cx.place_children(kids, &ids);
 		cx.ui.toggle_class(kids, "sf-hidden", m.kids.is_empty());

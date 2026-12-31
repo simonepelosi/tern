@@ -107,6 +107,9 @@ struct Fold {
 	irc_age:     Option<NodeId>,
 	/// The auto-fold is armed ([`irc::schedule_fold`]).
 	irc_armed:   bool,
+	/// Body children were intentionally skipped while collapsed without a
+	/// preview so expanding must re-render to hydrate them.
+	body_hidden: bool,
 	/// Props epoch last drawn.
 	props:       Derived<()>,
 }
@@ -609,16 +612,38 @@ fn fold(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 				&& age_child != Some(*id)
 		})
 		.collect();
-	if let Some(body) = body {
+	// Collapsed with no preview, the body is `display: none` (except Console's
+	// thinking section, which transitions `grid-template-rows: 1fr -> 0fr`
+	// while folding). Skip mounting hidden body children until expanded,
+	// mirroring `kinds::tool`'s `hide_body`.
+	let console_thought =
+		!card && cx.st.look.skin == Some(crate::view::Chat::Console) && view::is_thought(node);
+	let hide_body =
+		collapsed && m.get::<Fold>().is_some_and(|s| s.preview.is_none()) && !console_thought;
+	let had_body: Vec<String> = if hide_body {
+		m.kids
+			.iter()
+			.filter(|k| !kids.iter().any(|kept| kept == *k))
+			.cloned()
+			.collect()
+	} else {
+		Vec::new()
+	};
+	if hide_body {
+		for kid in had_body {
+			view::release(cx.ui, cx.st, cx.surface.doc(), &kid, node.id());
+		}
+	} else if let Some(body) = body {
 		kids.extend(cx.place_children(body, &rest));
 	}
+	m.state::<Fold>().body_hidden = hide_body && !rest.is_empty();
 	m.kids = kids;
 	if flipped {
 		// Previews below follow the open state (the program set `collapsed`).
 		cx.st.refit_below(&m.kids);
 	}
 	m.slot = body;
-	m.fit = card.then_some(FitWhen { resize: true, ..FitWhen::default() });
+	m.fit = (card && !hide_body).then_some(FitWhen { resize: true, ..FitWhen::default() });
 	let previews = m
 		.get::<Fold>()
 		.is_some_and(|s| s.collapsed && s.preview.is_some());
@@ -840,6 +865,12 @@ pub fn collapsed(m: &Mounted) -> Option<bool> {
 	m.get::<Fold>()
 		.filter(|s| s.collapsible)
 		.map(|s| s.collapsed)
+}
+
+/// Whether a card or section skipped mounting its body while collapsed, so
+/// expanding it needs a redraw to hydrate its children.
+pub fn body_hidden(m: &Mounted) -> bool {
+	m.get::<Fold>().is_some_and(|s| s.body_hidden)
 }
 
 /// Whether a card shows part of its body while collapsed (a `preview`;
