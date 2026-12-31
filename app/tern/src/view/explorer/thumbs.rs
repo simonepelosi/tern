@@ -47,27 +47,55 @@ impl RetainedComponent for ThumbSlot {
 	fn patch(doc: &mut Document, root: NodeId, _: &mut (), (entry, cover): Self::Props<'_>) {
 		let meta = entry.has_meta.then_some((entry.mtime, entry.size));
 		doc.hold_keyed(root, (entry.host, entry.path.clone(), meta, cover), |doc| {
-			let lease = Rc::new(Cell::new(None));
-			let active = Rc::downgrade(&lease);
 			let file = FileRef { host: entry.host, path: entry.path.clone() };
-			defer_tracked(doc, move |app| {
-				let Some(slot) = active.upgrade() else { return };
-				let (ready, demand) = ThumbCache::request(app, file, meta);
-				slot.set(Some(demand));
-				// Rebinding also delivers None for a pending replacement. Never
-				// clear a ready image when the same signal still owns the slot.
-				ready.bind_site::<ThumbSlot>(&mut app.ui, root, move |doc, node, uploaded| {
-					doc.toggle_class(node, "has-thumb", uploaded.is_some());
-					if let Some(image) = *uploaded {
-						doc.set_painted(node, ThumbBox { image, cover });
-					} else {
-						doc.clear_painted(node);
-					}
-				});
-			});
-			lease
+			lease_thumbnail(doc, root, file, meta, cover)
 		});
 	}
+}
+
+/// Share the window's decode queue and textures with the local path picker.
+/// A hidden row drops both its demand and its subscription immediately.
+#[cfg(desktop)]
+pub(in crate::view) fn local_thumbnail(
+	doc: &mut Document,
+	node: NodeId,
+	path: Option<&std::path::Path>,
+	meta: Option<(i64, u64)>,
+) {
+	doc.hold_keyed(node, (path.map(std::path::Path::to_owned), meta), |doc| {
+		// Disconnect the old signal before a queued answer can reach the
+		// new draft, including when it is empty or the row is offscreen.
+		Signal::<Option<Uploaded>>::new(None).bind_site::<ThumbSlot>(doc, node, |doc, node, _| {
+			doc.remove_class(node, "has-thumb");
+			doc.clear_painted(node);
+		});
+		path.map(|path| lease_thumbnail(doc, node, FileRef::local(path), meta, false))
+	});
+}
+
+fn lease_thumbnail(
+	doc: &mut Document,
+	root: NodeId,
+	file: FileRef,
+	meta: Option<(i64, u64)>,
+	cover: bool,
+) -> Rc<Cell<Option<Rc<Demand>>>> {
+	let lease = Rc::new(Cell::new(None));
+	let active = Rc::downgrade(&lease);
+	defer_tracked(doc, move |app| {
+		let Some(slot) = active.upgrade() else { return };
+		let (ready, demand) = ThumbCache::request(app, file, meta);
+		slot.set(Some(demand));
+		ready.bind_site::<ThumbSlot>(&mut app.ui, root, move |doc, node, uploaded| {
+			doc.toggle_class(node, "has-thumb", uploaded.is_some());
+			if let Some(image) = *uploaded {
+				doc.set_painted(node, ThumbBox { image, cover });
+			} else {
+				doc.clear_painted(node);
+			}
+		});
+	});
+	lease
 }
 
 /// The last unmount releases the texture to the LRU, even if the whole pane
@@ -133,7 +161,10 @@ impl ThumbCache {
 		if let Some((key, entry)) = cache.files.get_key_value(&file) {
 			let observed = entry.demand.upgrade();
 			cache.order.retain(|f| f.as_ref() != &file);
-			if entry.meta == meta && (observed.is_some() || meta.is_some()) {
+			// A typed path has no stat of its own. It can share a live tile
+			// or its pending read, but cannot validate an idle texture.
+			let live = observed.is_some() || matches!(entry.state, State::Loading);
+			if (meta.is_some() && entry.meta == meta) || (meta.is_none() && live) {
 				let key = Arc::clone(key);
 				let entry = cache.files.get_mut(&file).expect("current thumbnail");
 				let demand = observed.unwrap_or_else(|| {
@@ -214,7 +245,15 @@ impl ThumbCache {
 			#[cfg(native)]
 			if crate::session::hosts::on_this_machine(key.host) {
 				let file = Arc::clone(&key);
-				Self::decode(app, key, move || thumbnail::file(&file.path));
+				Self::decode(app, key, move || {
+					#[cfg(desktop)]
+					if !stencil_filetype::FileType::from_path(&file.path)
+						.is_some_and(thumbnail::supports)
+					{
+						return crate::view::background::image_thumbnail(&file.path);
+					}
+					thumbnail::file(&file.path)
+				});
 				continue;
 			}
 			let file = Arc::clone(&key);

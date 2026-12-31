@@ -73,6 +73,7 @@ impl UserData for DocsCx<'_> {
 				)
 			})?;
 			crate::plugins::ops::layout::begin(&mut app, &cx.caller);
+			let line = line.map(Into::into);
 			let id = file::open(&mut app, Open { file: FileRef::local(path), line, col: None, how })
 				.ok_or_else(|| {
 				mlua::Error::runtime(

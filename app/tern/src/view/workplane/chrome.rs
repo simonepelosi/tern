@@ -446,7 +446,9 @@ impl SheetFace {
 		}
 		let empty = Facts::default();
 		let facts = self.facts.as_ref().map_or(&empty, |(_, facts)| facts);
-		self.live = block.working() || facts.working.is_some() || facts.running > 0;
+		// A document outlives its program as that left it.
+		self.live =
+			block.alive() && (block.working() || facts.working.is_some() || facts.running > 0);
 		if let Some(since) = block.signals.since.filter(|_| self.live) {
 			self.time = duration(Duration::try_from(now.duration_since(since)).unwrap_or_default());
 		}

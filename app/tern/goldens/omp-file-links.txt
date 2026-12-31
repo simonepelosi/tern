@@ -1,7 +1,7 @@
 # File paths in an omp reply are file badges, as tool calls' targets are: a whole code span with a line
 # range, a bare path with a GitHub-style #L fragment and a Markdown link to a path (`ui.now`, and/or and
-# a glob stay text). A click on one opens the file in a block beside, caret on its line; paths resolve
-# against the pane's directory (OSC 7): the fixtures'.
+# a glob stay text). A click on the range opens the file in a block beside, those lines selected; paths
+# resolve against the pane's directory (OSC 7): the fixtures'.
 ready
 run "cd \"{fixtures}\" && clear"
 ready

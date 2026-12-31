@@ -1,7 +1,9 @@
 # A plugin's questions on the picker glass over the focused pane of a split, the window undimmed:
 # `cx:prompt` starting at "feature/" (selected, so typing replaces it), answered with ↵; then
 # `cx:pick`'s grouped rows with the current remote checked, filtered and chosen. Each answer
-# reaches the plugin, which toasts it.
+# reaches the plugin, which toasts it. Last, a pick placed in the window (`placement = "window"`):
+# like the command palette, centered over the dimmed window and there on the frame it opens; in
+# the dock layout grown out of the dock, its query in the dock's command field, the window undimmed.
 ready
 split right
 plugins fixtures
@@ -16,3 +18,13 @@ type "up"
 shot plugin-ask-pick-filtered
 picker enter
 shot plugin-ask-pick-answered
+wait 6000
+plugins run plugin.hello.project
+shot plugin-ask-window
+key Escape
+wait 6000
+layout dock
+wait 900
+plugins run plugin.hello.project
+wait 900
+shot plugin-ask-window-dock

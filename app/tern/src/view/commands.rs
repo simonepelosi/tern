@@ -9,10 +9,11 @@
 //! preset's, else Tern's default (a ⌘ chord on Apple keyboards, kitty's
 //! Ctrl+Shift one on PCs).
 
-use std::{borrow::Cow, path::Path};
+use std::{borrow::Cow, path::Path, sync::Arc};
 
 use stencil_i18n::Locale;
 use stencil_macros::keymap;
+use stencil_term::PromptBar;
 use stencil_termview::CommandPart;
 use stencil_ui::Shortcut;
 use tern_icons::Icon;
@@ -39,6 +40,19 @@ pub const SYNTAXES_GUIDE_URL: &str = "https://docs.stencil.so/tern/guides/syntax
 fn working_directory(pane: &Pane) -> Option<&Path> {
 	let path = pane.dir.path.as_path();
 	(!path.is_empty()).then_some(path)
+}
+
+/// Copies tab `id`'s id in its daemon and confirms it in the window.
+pub(super) fn copy_tab_id(app: &mut Tern, id: u64) {
+	copy_id(app, id, &stencil_i18n::tr!("core.command_feedback.copied_tab_id"));
+}
+
+/// Copies pane or tab `id` as its daemon knows it, a toast titled `title`
+/// showing it.
+fn copy_id(app: &mut Tern, id: u64, title: &str) {
+	let native = crate::session::hosts::native(id).to_string();
+	stencil_kit::toast(&mut app.ui, title, &native);
+	app.ui.copy(native);
 }
 
 /// Copies the named pane's working directory and confirms it in the window.
@@ -121,6 +135,9 @@ pub enum Command {
 	/// Rename the current session.
 	#[key(label = "core.commands.rename_session", icon = Icon::Pen)]
 	RenameSession,
+	/// Set or clear the current session's start folder.
+	#[key(label = "core.commands.set_session_start_folder", icon = Icon::FolderOpen)]
+	SetSessionStartFolder,
 	/// Lock (or unlock) the current session against closing
 	/// ([`super::guard`]).
 	#[key(label = "core.commands.lock_session", icon = Icon::Lock)]
@@ -191,6 +208,9 @@ pub enum Command {
 	/// Open a shell block beside the focused one.
 	#[key(label = "core.commands.new_shell_block", icon = Icon::Terminal)]
 	NewShellBlock,
+	/// Show or hide the active tab's shell Glimpse without ending it.
+	#[key(label = "core.commands.toggle_terminal_glimpse", icon = Icon::Terminal)]
+	ToggleTerminalGlimpse,
 	/// Open an agent block beside the focused one.
 	#[key(label = "core.commands.new_agent_block", icon = Icon::Sparkle)]
 	NewAgentBlock,
@@ -481,6 +501,11 @@ pub enum Command {
 	/// long one read from its end goes back to its start.
 	#[key(label = "core.commands.reply_start", icon = Icon::ChevUp)]
 	ReplyStart,
+	/// Quote the focused chat's selected transcript text into its docked
+	/// composer ([`super::composer::reply_quote`]), as the pane menu's Reply
+	/// with Selection does.
+	#[key(label = "core.commands.reply_with_selection", icon = Icon::TextQuote)]
+	ReplyWithSelection,
 	/// Edit the focused chat's draft in the editor ([`super::draft`]); in
 	/// the editor, put it back in the composer.
 	#[key(
@@ -525,6 +550,9 @@ pub enum Command {
 	/// Copy what the focused pane's command block in view printed.
 	#[key(label = "core.commands.copy_command_output", icon = Icon::Copy)]
 	CopyCommandOutput,
+	/// Copy that command line and, under it, what it printed, if anything.
+	#[key(label = "core.commands.copy_command_and_output", icon = Icon::Copy)]
+	CopyCommandAndOutput,
 	/// Fold or unfold the output of the focused pane's command block in
 	/// view, else the long output nearest its view.
 	#[key(
@@ -874,6 +902,10 @@ pub enum Command {
 	/// what `tern capture`, `tern process` and `tern wait` take on its host).
 	#[key(label = "core.commands.copy_pane_id", icon = Icon::Copy)]
 	CopyPaneId,
+	/// Copy the active tab's id as its daemon knows it (what `tern ls`
+	/// lists), to find the tab again by ([`super::jump`]).
+	#[key(label = "core.commands.copy_tab_id", icon = Icon::Copy)]
+	CopyTabId,
 	/// Copy the focused pane's full working directory path.
 	#[key(label = "core.commands.copy_working_directory", icon = Icon::Copy)]
 	CopyWorkingDirectory,
@@ -1448,6 +1480,14 @@ pub enum Command {
 	/// ([`super::file::send`]).
 	#[key(label = "core.commands.send_selection_to_agent", icon = Icon::Send)]
 	SendSelectionToAgent,
+	/// Comment on the passage picked in the focused rendered document
+	/// ([`super::file::comments`]).
+	#[key(label = "core.commands.comment_on_selection", icon = Icon::Message)]
+	CommentOnSelection,
+	/// Send every comment on the focused rendered document to an agent as one
+	/// message ([`super::file::comments`]).
+	#[key(label = "core.commands.send_comments_to_agent", icon = Icon::Send)]
+	SendCommentsToAgent,
 	/// Open the Inline AI Edit prompt bar anchored to the current selection or
 	/// caret in the focused code view ([`super::file::inline_ai`]).
 	#[key(label = "core.commands.inline_ai_edit", icon = Icon::Sparkle)]
@@ -1631,7 +1671,7 @@ impl Command {
 			Self::OpenLogs if super::phone::hostless(app) => {
 				stencil_i18n::tr!("core.commands.share_logs")
 			},
-			#[cfg(desktop)]
+			#[cfg(native)]
 			Self::ReportPerformance if super::report::profiling(app) => {
 				stencil_i18n::tr!("core.commands.finish_profiling")
 			},
@@ -1736,6 +1776,7 @@ impl Command {
 			}
 		}
 		match self {
+			Self::SetSessionStartFolder => !super::phone::on(app),
 			Self::BroadcastInput => super::broadcast::available(app),
 			Self::Carly | Self::CarlyNewConversation | Self::CarlyTasks | Self::NewCarlyBlock => {
 				super::carly::offered(app)
@@ -1766,19 +1807,25 @@ impl Command {
 			Self::Find => find::offered(app),
 			Self::NavigateBack | Self::NavigateForward => file.is_some(),
 			Self::DownloadGrammar => cfg!(desktop) && file.is_some_and(|b| b.mode.is_code()),
-			Self::ToggleSource => file.is_some_and(|b| {
-				matches!(
-					b.kind,
-					stencil_code::Kind::Markdown
-						| stencil_code::Kind::Markup
-						| stencil_code::Kind::Diagram
-						| stencil_code::Kind::Data
-						| stencil_code::Kind::Manifest
-						| stencil_code::Kind::Lockfile
-						| stencil_code::Kind::Tasks
-						| stencil_code::Kind::Rules
-				)
-			}),
+			Self::ToggleSource => {
+				let target = super::file::source_target(app);
+				target.is_some_and(|id| super::file::toggles_page(app, id))
+					|| target
+						.and_then(|id| app.session.pane(id)?.file())
+						.is_some_and(|b| {
+							matches!(
+								b.kind,
+								stencil_code::Kind::Markdown
+									| stencil_code::Kind::Markup
+									| stencil_code::Kind::Diagram
+									| stencil_code::Kind::Data
+									| stencil_code::Kind::Manifest
+									| stencil_code::Kind::Lockfile
+									| stencil_code::Kind::Tasks
+									| stencil_code::Kind::Rules
+							)
+						})
+			},
 			Self::NextChange | Self::PrevChange => {
 				super::file::focused(app).is_some_and(|id| super::file::has_changes(app, id))
 			},
@@ -1801,6 +1848,8 @@ impl Command {
 			},
 			Self::FocusChanges | Self::FocusBranches => super::files::in_repo(app),
 			Self::SendSelectionToAgent => super::file::send::available(app),
+			Self::CommentOnSelection => super::file::comments::available(app),
+			Self::SendCommentsToAgent => super::file::comments::sendable(app),
 			Self::InlineAiEdit | Self::TriggerEditPrediction => super::file::inline_ai::available(app),
 			Self::ToggleEditPredictions => true,
 			Self::MacosPermissions => cfg!(target_os = "macos"),
@@ -2008,6 +2057,9 @@ impl Command {
 			},
 			// As a git block, over a desktop window (the phone has no glimpses).
 			Self::ReviewChanges => Self::NewGitBlock.available(app) && !super::phone::on(app),
+			Self::ToggleTerminalGlimpse => {
+				!super::phone::on(app) && !app.is_quick() && app.session.tab().is_some()
+			},
 			// Databases open on any host: new and opened ones ask for a path
 			// on the current host; the recent list names this machine's.
 			Self::NewMemoryDatabase
@@ -2029,7 +2081,7 @@ impl Command {
 			#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 			Self::KeepQuick => false,
 			// A column to hide: tabs down the side.
-			Self::Sidebar => vtabs::vertical(app),
+			Self::Sidebar => vtabs::column(app),
 			Self::AgentInspector => super::inspector_dock::supported(app),
 			// The focused pane shows a chat with a prompt.
 			Self::ReplyStart => app
@@ -2037,9 +2089,16 @@ impl Command {
 				.focus_id()
 				.and_then(|id| app.stage.grid(&app.ui, id))
 				.is_some_and(stencil_termview::Grid::has_marks),
+			// The focused pane has transcript text selected to quote into
+			// its docked composer.
+			Self::ReplyWithSelection => app
+				.session
+				.focus_id()
+				.is_some_and(|id| super::composer::can_reply(app, id)),
 			// The focused pane shows a command block with that to copy.
 			Self::CopyCommand => has_command(app, CommandPart::Line),
 			Self::CopyCommandOutput => has_command(app, CommandPart::Output),
+			Self::CopyCommandAndOutput => has_command(app, CommandPart::Both),
 			// The draft editor is open, or the focused pane's composer holds
 			// a draft.
 			Self::EditDraft => super::draft::available(app),
@@ -2067,23 +2126,24 @@ impl Command {
 				.focus_id()
 				.and_then(|id| app.session.pane(id))
 				.is_some_and(|p| p.term.is_some()),
+			Self::CopyTabId => app.session.tab().is_some(),
 			Self::CopyWorkingDirectory => app.session.focused().and_then(working_directory).is_some(),
 			// The devtools' meter.
 			Self::Fps => cfg!(feature = "devtools"),
-			// A desktop window, which keeps and sends reports; one
-			// performance report at a time.
-			#[cfg(desktop)]
+			// Not a browser tab, which keeps no reports; one performance
+			// report at a time.
+			#[cfg(native)]
 			Self::ReportPerformance => super::report::performance_available(app),
-			#[cfg(not(desktop))]
+			#[cfg(wasm)]
 			Self::ReportPerformance | Self::ReportIssue => false,
-			// A desktop window's Files tree on a remote host (with a
-			// selection, to download).
 			#[cfg(desktop)]
 			Self::FilesUpload => super::files::ops::upload_dir(app, true).is_some(),
-			#[cfg(desktop)]
-			Self::FilesDownload => super::files::ops::download_selection(app).is_some(),
 			#[cfg(not(desktop))]
-			Self::FilesUpload | Self::FilesDownload => false,
+			Self::FilesUpload => false,
+			#[cfg(any(desktop, wasm))]
+			Self::FilesDownload => super::files::ops::can_download(app),
+			#[cfg(not(any(desktop, wasm)))]
+			Self::FilesDownload => false,
 			_ => true,
 		}
 	}
@@ -2189,6 +2249,14 @@ impl Command {
 				menus::rename_session(app, space, anchor);
 				return;
 			},
+			Self::SetSessionStartFolder => {
+				if self.available(app) {
+					let (space, anchor) = (app.session.space, super::sessions::anchor(app));
+					palette::close(app);
+					menus::edit_session_start_folder(app, space, anchor);
+				}
+				return;
+			},
 			Self::LockSession => {
 				super::guard::toggle_lock(app);
 				return;
@@ -2199,6 +2267,12 @@ impl Command {
 				return;
 			},
 			Self::NewShellBlock => s.new_block(BlockKind::Shell),
+			Self::ToggleTerminalGlimpse => {
+				if self.available(app) {
+					super::glimpse::toggle_terminal(app);
+				}
+				return;
+			},
 			Self::NewAgentBlock => s.new_block(BlockKind::Agent),
 			Self::NewBrowserBlock => {
 				super::browser::open(app, "");
@@ -2493,6 +2567,15 @@ impl Command {
 				jump_reply(app);
 				return;
 			},
+			Self::ReplyWithSelection => {
+				palette::close(app);
+				if let Some(id) = app.session.focus_id()
+					&& let Some(quoted) = super::composer::reply_quote(app, id)
+				{
+					super::composer::reply(app, id, &quoted);
+				}
+				return;
+			},
 			Self::EditDraft => {
 				palette::close(app);
 				super::draft::toggle(app);
@@ -2510,6 +2593,13 @@ impl Command {
 			},
 			Self::CopyCommandOutput => {
 				copy_command(app, CommandPart::Output);
+				return;
+			},
+			Self::CopyCommandAndOutput => {
+				match app.menus.pressed_command() {
+					Some((id, command)) => copy_command_of(app, id, &command),
+					None => copy_command(app, CommandPart::Both),
+				}
 				return;
 			},
 			Self::FoldOutput => {
@@ -2702,13 +2792,13 @@ impl Command {
 			Self::CopyPaneId => {
 				palette::close(app);
 				if let Some(id) = app.session.focus_id() {
-					let native = crate::session::hosts::native(id).to_string();
-					app.ui.copy(native.clone());
-					stencil_kit::toast(
-						&mut app.ui,
-						&stencil_i18n::tr!("core.command_feedback.copied_pane_id"),
-						&native,
-					);
+					copy_id(app, id, &stencil_i18n::tr!("core.command_feedback.copied_pane_id"));
+				}
+			},
+			Self::CopyTabId => {
+				palette::close(app);
+				if let Some(id) = app.session.tab().map(|tab| tab.id) {
+					copy_tab_id(app, id);
 				}
 			},
 			Self::CopyWorkingDirectory => {
@@ -2827,7 +2917,7 @@ impl Command {
 			},
 			Self::FilesDownload => {
 				palette::close(app);
-				#[cfg(desktop)]
+				#[cfg(any(desktop, wasm))]
 				super::files::ops::download(app);
 				return;
 			},
@@ -3060,13 +3150,13 @@ impl Command {
 			},
 			Self::ReportPerformance => {
 				palette::close(app);
-				#[cfg(desktop)]
+				#[cfg(native)]
 				super::report::performance(app);
 				return;
 			},
 			Self::ReportIssue => {
 				palette::close(app);
-				#[cfg(desktop)]
+				#[cfg(native)]
 				super::report::feedback(app);
 				return;
 			},
@@ -3149,6 +3239,16 @@ impl Command {
 			Self::SendSelectionToAgent => {
 				palette::close(app);
 				super::file::send::send(app);
+				return;
+			},
+			Self::CommentOnSelection => {
+				palette::close(app);
+				super::file::comments::comment(app);
+				return;
+			},
+			Self::SendCommentsToAgent => {
+				palette::close(app);
+				super::file::comments::send(app);
 				return;
 			},
 			Self::InlineAiEdit => {
@@ -3249,7 +3349,7 @@ fn scroll(app: &mut Tern, by: Scroll) {
 		return;
 	};
 	let Tern { ui, session, .. } = app;
-	let Some(term) = session.pane_mut(id).and_then(|p| p.term.as_mut()) else {
+	let Some(term) = session.pane_mut(id).and_then(Pane::navigable_mut) else {
 		return;
 	};
 	let page = i32::from(term.screen().rows().saturating_sub(1).max(1));
@@ -3273,7 +3373,7 @@ fn jump_prompt(app: &mut Tern, delta: i32) {
 		return;
 	};
 	let Tern { ui, session, .. } = app;
-	if let Some(term) = session.pane_mut(id).and_then(|p| p.term.as_mut()) {
+	if let Some(term) = session.pane_mut(id).and_then(Pane::navigable_mut) {
 		handle.with_term(ui, Some(term), |grid, ui, term| {
 			if let Some(term) = term {
 				grid.scroll_to_prompt(ui, term, delta);
@@ -3292,7 +3392,7 @@ fn jump_reply(app: &mut Tern) {
 		return;
 	};
 	let Tern { ui, session, .. } = app;
-	if let Some(term) = session.pane_mut(id).and_then(|p| p.term.as_mut()) {
+	if let Some(term) = session.pane_mut(id).and_then(Pane::navigable_mut) {
 		handle.with_term(ui, Some(term), |grid, ui, term| {
 			if let Some(term) = term {
 				grid.scroll_to_reply(ui, term);
@@ -3302,16 +3402,18 @@ fn jump_reply(app: &mut Tern) {
 }
 
 /// Whether the focused pane shows a command block with `part` to copy
-/// ([`stencil_termview::Grid::has_command`]).
+/// ([`stencil_termview::Grid::has_command`]). Its blocks stay drawn when its
+/// screen is gone, as after a restart that failed: nothing to copy from then.
 fn has_command(app: &Tern, part: CommandPart) -> bool {
 	app.session
-		.focus_id()
-		.and_then(|id| app.stage.grid(&app.ui, id))
+		.focused()
+		.filter(|pane| pane.term.is_some() || pane.ended.is_some())
+		.and_then(|pane| app.stage.grid(&app.ui, pane.id))
 		.is_some_and(|grid| grid.has_command(part))
 }
 
-/// Copies `part` of the focused pane's command block in view
-/// ([`stencil_termview::Grid::copy_command`]).
+/// Copies `part` of the focused pane's command block in view, also once its
+/// shell ended ([`stencil_termview::Grid::copy_command`]).
 fn copy_command(app: &mut Tern, part: CommandPart) {
 	let Some(id) = app.session.focus_id() else {
 		return;
@@ -3320,7 +3422,8 @@ fn copy_command(app: &mut Tern, part: CommandPart) {
 		return;
 	};
 	let Tern { ui, session, .. } = app;
-	if let Some(term) = session.pane_mut(id).and_then(|p| p.term.as_mut()) {
+	let pane = session.pane_mut(id);
+	if let Some(term) = pane.and_then(|p| p.term.as_mut().or(p.ended.as_mut())) {
 		handle.with_term(ui, Some(term), |grid, ui, term| {
 			if let Some(term) = term {
 				grid.copy_command(ui, term, part);
@@ -3329,8 +3432,25 @@ fn copy_command(app: &mut Tern, part: CommandPart) {
 	}
 }
 
-/// Folds or unfolds the command output at the focused pane's view
-/// ([`stencil_termview::Grid::toggle_fold`]).
+/// Copies the line and output of pane `id`'s `command`, also once its shell
+/// ended ([`stencil_termview::GridMenu::command`]).
+fn copy_command_of(app: &mut Tern, id: u64, command: &Arc<PromptBar>) {
+	let Some(handle) = app.stage.grid_handle(id) else {
+		return;
+	};
+	let Tern { ui, session, .. } = app;
+	let pane = session.pane_mut(id);
+	if let Some(term) = pane.and_then(|p| p.term.as_mut().or(p.ended.as_mut())) {
+		handle.with_term(ui, Some(term), |grid, ui, term| {
+			if let Some(term) = term {
+				grid.copy_command_of(ui, term, command);
+			}
+		});
+	}
+}
+
+/// Folds or unfolds the command output at the focused pane's view, also once
+/// its shell ended ([`stencil_termview::Grid::toggle_fold`]).
 fn fold_output(app: &mut Tern) {
 	let Some(id) = app.session.focus_id() else {
 		return;
@@ -3339,7 +3459,8 @@ fn fold_output(app: &mut Tern) {
 		return;
 	};
 	let Tern { ui, session, .. } = app;
-	if let Some(term) = session.pane_mut(id).and_then(|p| p.term.as_mut()) {
+	let pane = session.pane_mut(id);
+	if let Some(term) = pane.and_then(|p| p.term.as_mut().or(p.ended.as_mut())) {
 		handle.with_term(ui, Some(term), |grid, ui, term| {
 			if let Some(term) = term {
 				grid.toggle_fold(ui, term);
@@ -3350,8 +3471,7 @@ fn fold_output(app: &mut Tern) {
 
 /// Writes command output a pane's scrollback keeps only in part (the
 /// whole of it, [`stencil_termview::TermAction::Output`]) to a
-/// temporary file and opens it in the external editor, as
-/// [`open_scrollback`] does the scrollback.
+/// temporary file and opens it in the external editor.
 #[cfg(native)]
 pub(crate) fn open_output(app: &mut Tern, pane: u64, text: String) {
 	let path = std::env::temp_dir().join(format!(
@@ -3386,32 +3506,200 @@ pub(crate) fn open_output(app: &mut Tern, _pane: u64, _text: String) {
 	);
 }
 
-/// Writes the focused pane's scrollback to a temporary file and opens it in
-/// the external editor (Settings › Files), else the default application.
+/// Opens a local text snapshot of the focused terminal in the chosen editor.
 #[cfg(native)]
 fn open_scrollback(app: &mut Tern) {
 	let Some(pane) = app.session.focused() else {
 		return;
 	};
-	let Some(text) = pane.term.as_ref().map(|t| t.screen().scrollback_text()) else {
+	let Some(term) = pane.navigable() else {
 		return;
 	};
-	let path =
-		std::env::temp_dir().join(format!("tern-scrollback-{}-{}.txt", std::process::id(), pane.id));
-	match std::fs::write(&path, text) {
+	let origin = pane.id;
+	let text = term.screen().scrollback_text();
+	// A client without a session of its own shows no local blocks: opening
+	// one there would leave the remote terminal for the welcome page.
+	let target = if super::phone::hostless(app) {
+		settings::ScrollbackTarget::External
+	} else {
+		app.session.settings.scrollback_target
+	};
+	let open_files: stencil_hash::HashSet<_> = app
+		.session
+		.panes
+		.iter()
+		.filter_map(|pane| pane.file())
+		.filter(|block| block.file.host == crate::session::hosts::LOCAL)
+		.map(|block| block.file.path.clone())
+		.collect();
+	#[cfg(desktop)]
+	let mut external_editor = app.session.settings.git.external_editor.clone();
+	let (tx, rx) = flume::bounded(1);
+	let wake = app.ui.receive(app.stage.root(), rx, move |doc, result| {
 		#[cfg(desktop)]
-		Ok(()) if !app.session.settings.git.external_editor.trim().is_empty() => {
-			let line = app.session.settings.git.external_editor.clone();
-			super::git::menus::spawn_line(app, &line, &path, &stencil_i18n::tr!("git.menus.editor"));
-		},
-		Ok(()) => app.system.open_path(path),
-		Err(error) => stencil_kit::toast_level(
-			&mut app.ui,
-			stencil_kit::ToastLevel::Error,
-			&stencil_i18n::tr!("core.command_feedback.could_not_write_the_scrollback"),
-			&error.to_string(),
-		),
+		let external_editor = std::mem::take(&mut external_editor);
+		super::defer(doc, move |app| {
+			finish_scrollback(
+				app,
+				origin,
+				target,
+				result,
+				#[cfg(desktop)]
+				&external_editor,
+			);
+		});
+	});
+	if let Err(error) = stencil_thread::blocking::run(stencil_thread::Qos::User, move || {
+		if tx.send(scrollback_snapshot(&text, &open_files)).is_ok() {
+			wake.wake();
+		}
+	}) {
+		scrollback_failed(app, &error);
 	}
+}
+
+#[cfg(native)]
+fn scrollback_failed(app: &mut Tern, error: &std::io::Error) {
+	stencil_kit::toast_level(
+		&mut app.ui,
+		stencil_kit::ToastLevel::Error,
+		&stencil_i18n::tr!("core.command_feedback.could_not_write_the_scrollback"),
+		&error.to_string(),
+	);
+}
+
+#[cfg(native)]
+fn finish_scrollback(
+	app: &mut Tern,
+	origin: u64,
+	target: settings::ScrollbackTarget,
+	result: std::io::Result<std::path::PathBuf>,
+	#[cfg(desktop)] external_editor: &str,
+) {
+	use super::file::{self, FileRef, Open, Where};
+
+	let path = match result {
+		Ok(path) => path,
+		Err(error) => return scrollback_failed(app, &error),
+	};
+	if target == settings::ScrollbackTarget::Tern {
+		let here = app.session.focus_id() == Some(origin);
+		let phone = super::phone::on(app);
+		let file = FileRef::local(path);
+		let how = if !here || file.host != app.session.current_host() {
+			Where::Tab
+		} else if phone {
+			Where::Over(origin)
+		} else {
+			Where::Beside
+		};
+		// The terminal's input may still have a pending focus claim.
+		app.ui.blur();
+		file::open_source(app, Open::new(file, how));
+		super::stage::focus_grid(app);
+		return;
+	}
+	#[cfg(desktop)]
+	if !external_editor.trim().is_empty() {
+		super::git::menus::spawn_line(
+			app,
+			external_editor,
+			&path,
+			&stencil_i18n::tr!("git.menus.editor"),
+		);
+		return;
+	}
+	app.system.open_path(path);
+}
+
+/// A private, cached file per invocation, so a restored editor block or an
+/// external editor can read it after Tern exits.
+#[cfg(native)]
+fn scrollback_snapshot(
+	text: &str,
+	open_files: &stencil_hash::HashSet<std::path::PathBuf>,
+) -> std::io::Result<std::path::PathBuf> {
+	use std::io::Write as _;
+
+	let dir = stencil_os::user::Env::current()
+		.cache_dir("Tern")
+		.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?
+		.join("scrollback");
+	stencil_os::fs::private_dirs()
+		.recursive(true)
+		.create(&dir)?;
+	// Without the `\\?\` prefix std adds, which Windows' shell can't open.
+	let dir = dunce::canonicalize(&dir)?;
+	prune_scrollback_snapshots(&dir, open_files, std::time::SystemTime::now());
+	let mut file = tempfile::Builder::new()
+		.prefix("tern-scrollback-")
+		.suffix(".txt")
+		.tempfile_in(dir)?;
+	file.write_all(text.as_bytes())?;
+	file
+		.keep()
+		.map(|(_, path)| path)
+		.map_err(|error| error.error)
+}
+
+/// Remove old cached snapshots on subsequent captures. Leave the files the
+/// current session is using, and never remove other files from the directory.
+#[cfg(native)]
+fn prune_scrollback_snapshots(
+	dir: &std::path::Path,
+	open_files: &stencil_hash::HashSet<std::path::PathBuf>,
+	now: std::time::SystemTime,
+) {
+	let keep = std::time::Duration::from_hours(30 * 24);
+	let Ok(entries) = std::fs::read_dir(dir) else {
+		return;
+	};
+	for entry in entries.flatten() {
+		let name = entry.file_name();
+		let Some(name) = name.to_str() else {
+			continue;
+		};
+		if !name.starts_with("tern-scrollback-")
+			|| !name.ends_with(".txt")
+			|| !entry.file_type().is_ok_and(|kind| kind.is_file())
+		{
+			continue;
+		}
+		let path = entry.path();
+		if !open_files.contains(&path)
+			&& entry
+				.metadata()
+				.and_then(|meta| meta.modified())
+				.is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > keep))
+		{
+			let _ = std::fs::remove_file(path);
+		}
+	}
+}
+
+#[cfg(all(test, native))]
+#[test]
+fn scrollback_cache_prunes_only_unused_old_snapshots() {
+	use std::{
+		fs,
+		time::{Duration, SystemTime},
+	};
+	let dir = tempfile::tempdir().unwrap();
+	let now = SystemTime::now();
+	let stale = dir.path().join("tern-scrollback-stale.txt");
+	let open = dir.path().join("tern-scrollback-open.txt");
+	let recent = dir.path().join("tern-scrollback-recent.txt");
+	let unrelated = dir.path().join("unrelated.txt");
+	for path in [&stale, &open, &unrelated] {
+		fs::File::create(path)
+			.unwrap()
+			.set_modified(now - Duration::from_hours(31 * 24))
+			.unwrap();
+	}
+	fs::write(&recent, "new").unwrap();
+	prune_scrollback_snapshots(dir.path(), &std::iter::once(open.clone()).collect(), now);
+	assert!(!stale.exists());
+	assert!(open.exists() && recent.exists() && unrelated.exists());
 }
 
 /// A browser tab has no files or editors: says so.
@@ -3572,7 +3860,8 @@ pub fn select_all(app: &mut Tern) -> bool {
 		return true;
 	}
 	if let Some(handle) = app.stage.grid_handle(id) {
-		handle.with_term(&mut app.ui, app.session.term_or_mirror_mut(id), |grid, doc, term| {
+		let term = app.session.pane_mut(id).and_then(Pane::navigable_mut);
+		handle.with_term(&mut app.ui, term, |grid, doc, term| {
 			if let Some(term) = term {
 				grid.select_all(doc, term);
 			}
@@ -3583,20 +3872,21 @@ pub fn select_all(app: &mut Tern) -> bool {
 
 /// Moves focus to the pane in direction `dir`.
 ///
-/// The Files pane, left of the stage, is the left edge's neighbor while
-/// [`settings::Settings::focus_enters_files`] is on: ← from a block along
-/// that edge goes into it while it shows. → from it goes back to the block
-/// along that edge focused last, either way. With nothing further that
-/// way, [`settings::Settings::focus_edge`] decides: a move along the tab
-/// list (←/→ under tabs along the top, ↑/↓ beside side tabs) selects the
-/// previous or next tab
+/// The Files pane is the neighbor of the stage's edge on its side while
+/// [`settings::Settings::focus_enters_files`] is on: a move that way from a
+/// block along that edge goes into it while it shows. The opposite move from
+/// it goes back to the block along that edge focused last, either way. With
+/// nothing further that way, [`settings::Settings::focus_edge`] decides: a
+/// move along the tab list (←/→ under tabs along the top, ↑/↓ beside side
+/// tabs) selects the previous or next tab
 /// ([`Session::cross_tab`](crate::session::Session::cross_tab)), or focus
 /// wraps to the opposite edge of the tab
 /// ([`Session::focus_wrap`](crate::session::Session::focus_wrap)).
 pub fn focus_dir(app: &mut Tern, dir: Dir) {
+	let files = app.session.settings.file_tree.side.dir();
 	if super::files::has_focus(app) {
-		let moved = if dir == Dir::Right {
-			app.session.focus_edge(Dir::Left)
+		let moved = if dir == files.opposite() {
+			app.session.focus_edge(files)
 		} else {
 			app.session.settings.focus_edge == FocusEdge::Tab
 				&& along_tabs(app, dir)
@@ -3611,8 +3901,7 @@ pub fn focus_dir(app: &mut Tern, dir: Dir) {
 	}
 	if app.session.focus_dir(dir) {
 		app.render();
-	} else if dir == Dir::Left && app.session.settings.focus_enters_files && super::files::shows(app)
-	{
+	} else if dir == files && app.session.settings.focus_enters_files && super::files::shows(app) {
 		super::files::enter(app);
 	} else {
 		let moved = match app.session.settings.focus_edge {

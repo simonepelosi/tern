@@ -64,7 +64,11 @@ impl Session {
 		};
 		let blocks = t.blocks();
 		t.glimpse.is_none()
-			&& blocks.iter().all(|&id| self.can_hand_off(id))
+			&& blocks
+				.iter()
+				.copied()
+				.chain(t.terminal_glimpse)
+				.all(|id| self.can_hand_off(id))
 			&& !self
 				.nav
 				.covers
@@ -74,11 +78,11 @@ impl Session {
 
 	/// Takes pane `pane` (tagged id) out of this window without ending its
 	/// program and publishes the structure without it. If it was its tab's
-	/// only block the tab goes; if that leaves the window without a tab, a
-	/// fresh shell tab takes its place (the window never closes for it).
-	/// `None`, changing nothing, for a pane that can't move
-	/// ([`Session::can_hand_off`]): an unknown id, another host's pane, a
-	/// block that runs no program here (file, browser, git, … blocks), a
+	/// only block the tab goes, unless its hidden shell takes it over; if that
+	/// leaves the window without a tab, a fresh shell tab takes its place (the
+	/// window never closes for it). `None`, changing nothing, for a pane that
+	/// can't move ([`Session::can_hand_off`]): an unknown id, another host's
+	/// pane, a block that runs no program here (file, browser, git, … blocks), a
 	/// program that exited or could not start, a window without a daemon
 	/// that hands panes off.
 	///
@@ -97,9 +101,13 @@ impl Session {
 				Some(at) => {
 					let tab = &self.tabs[at];
 					let lone = tab.root == Node::Leaf(pane);
-					let leaf = tab.pip(pane).is_none() && tab.glimpse.is_none_or(|g| g.pane != pane);
+					let leaf = tab.pip(pane).is_none()
+						&& tab.glimpse.is_none_or(|g| g.pane != pane)
+						&& tab.terminal_glimpse != Some(pane);
 					if lone {
-						if !self.hand_over_pips(at, pane, pip::OVER_MOVED) {
+						if !self.hand_over_pips(at, pane, pip::OVER_MOVED)
+							&& !self.promote_terminal_glimpse(at)
+						{
 							self.remove_tab(at);
 						}
 					} else {
@@ -135,12 +143,15 @@ impl Session {
 		}
 		let at = self.tab_index(tab)?;
 		tracing::debug!(id = tab, "tab released to another window");
-		let tab = self.remove_tab(at);
+		// Taken first: removing a tab ends the shell it still holds.
+		let terminal_glimpse = self.tabs[at].terminal_glimpse.take();
+		let tab = Tab { terminal_glimpse, ..self.remove_tab(at) };
 		let panes = tab
 			.root
 			.leaves()
 			.into_iter()
 			.chain(tab.pips.iter().map(|p| p.pane))
+			.chain(tab.terminal_glimpse)
 			.filter_map(|pane| self.let_go_pane(pane))
 			.collect();
 		self.released();
@@ -157,11 +168,12 @@ impl Session {
 			.retain(|&(block, under)| block != pane && under != pane);
 		let at = self.panes.iter().position(|p| p.id == pane)?;
 		let mut moving = self.panes.remove(at);
-		// The omp session its screen reported goes along: the next window's
+		// The chat session its screen reported goes along: the next window's
 		// screen starts without it.
 		#[cfg(desktop)]
 		{
 			moving.agent.listed_omp_session = moving.omp_session().map(str::to_owned);
+			moving.agent.listed_acp_session = moving.acp_session().map(str::to_owned);
 		}
 		// Its inbox entries stay behind, and with them what tells an agent's
 		// end from a plain command's once the command's own alert is the mark:

@@ -1,7 +1,8 @@
-/* Files (src/view/files): the file tree pane at the stage's left edge. The stage gives up the pane's width as an inline
-   margin-left (set from Rust, 0 while hidden or overlaid; stage.css) and the pane hangs just outside it (right:100%),
-   so it keeps the stage's top and bottom under every layout's bars (the settings sheet's mirror, prefs.css). Rows are
-   the kit's .tree-row in a virtual div.rows (kit tree.css: 24px, --d indent, guides from --d, chevrons). */
+/* Files (src/view/files): the file tree pane at the stage's left edge, or its right (html.ft-right). The stage gives up
+   the pane's width as an inline margin on that side (set from Rust, 0 while hidden or overlaid; stage.css) and the pane
+   hangs just outside it (right:100%; on the right left:100%, past the Agent Inspector's column by an inline margin), so
+   it keeps the stage's top and bottom under every layout's bars (the settings sheet's mirror, prefs.css). Rows are the
+   kit's .tree-row in a virtual div.rows (kit tree.css: 24px, --d indent, guides from --d, chevrons). */
 
 @layer defaults {
 	@scope (.ft) {
@@ -59,6 +60,15 @@
 		zoom: var(--tn-zoom, 1);
 	}
 	.ft {
+		html.ft-right & {
+			right: auto;
+			left: 100%;
+			box-shadow: inset 1px 0 0 var(--l2);
+			/* the sidebar glyph's column stands where the pane does */
+			.ft-hide .ico {
+				transform: scaleX(-1);
+			}
+		}
 		html.tn-themed & {
 			background: var(--fill-1);
 		}
@@ -105,6 +115,14 @@
 				0 0 0 0.5px var(--pop-edge),
 				1px 0 2px light-dark(rgb(0 0 0/7%), rgb(0 0 0/40%)),
 				12px 0 28px -9px light-dark(rgb(0 0 0/20%), rgb(0 0 0/55%));
+		}
+		html.ft-over.ft-right & {
+			right: 0;
+			left: auto;
+			box-shadow:
+				0 0 0 0.5px var(--pop-edge),
+				-1px 0 2px light-dark(rgb(0 0 0/7%), rgb(0 0 0/40%)),
+				-12px 0 28px -9px light-dark(rgb(0 0 0/20%), rgb(0 0 0/55%));
 		}
 		/* with the widget bar along the window's foot, the pane is the window's own column down to that foot and the bar
 	   starts where the stage does (#widgetbar below): the pane reaches past the cards' feet by the bar's strip (its row,
@@ -1312,6 +1330,10 @@
 				var(--accent-ring) 3px 4px,
 				transparent 4px
 			);
+		}
+		html.ft-right & {
+			right: auto;
+			left: -4px;
 		}
 		html.ft-over & {
 			display: none;

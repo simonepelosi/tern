@@ -7,6 +7,7 @@ and closes like any other.
 ## Browser blocks
 
 **New browser block…** ⇧⌘B (Ctrl+Shift+B) opens a web page in a block.
+With the browser focused, ⌘T (Ctrl+T) opens a new tab in the same block.
 **Focus address field** ⌘L (Ctrl+Shift+L) types an address; ⌘[ ⌘] (Alt+←
 Alt+→) go back and forward, and ⌘R (Ctrl+R, F5) reloads the page.
 **Inspect page** ⌥⌘I (F12) opens the page's
@@ -14,14 +15,27 @@ inspector. **New browser picture in picture** ⌥⇧⌘B (Ctrl+Alt+Shift+B) floa
 a page over your blocks, and **Open URL in split** opens an address beside
 the focused block.
 
-Web links in terminal output open in a browser block unless Settings ›
-General › Links › Open web links in says Default browser.
+Web links in terminal output, Markdown and agent chats open in a browser
+block unless Settings › General › Links › Open web links in says Default
+browser. Tern for localhost opens only links to `localhost`, `127.0.0.1` and
+`[::1]` in a block, and other sites in the default browser. The setting is for
+links outside pages: one you click inside a browser block stays in browser
+blocks, whatever site it goes to.
 
 On macOS and Linux, a block's profile chip, in the address bar, picks where
 it keeps cookies, logins and caches. Settings › General › Browser › Website
 data for new browser blocks sets the default: one store for all, one per
 repository, one per session, or a profile you made with New profile… in
 the chip.
+
+Settings › General › Browser › Proxy sends web pages through an HTTP or
+SOCKS5 proxy, such as a local Clash or Surge: `http://127.0.0.1:7890` or
+`socks5://127.0.0.1:1080`, with `user:password@` before the host for one that
+asks for a login (kept as typed in `settings.json`). Every profile keeps its
+cookies, `localhost` loads directly, and a remote host's pages still load
+through the host. Empty, pages follow the system's proxy. The setting shows
+on macOS 14 and later and on Linux, not where ABKit draws pages in a process
+of its own.
 
 On macOS 15.4 and later, browser blocks run WebExtensions: Settings ›
 General › Browser extensions › Add… takes an unpacked extension's folder or
@@ -57,6 +71,12 @@ clipboard or pick where downloads go.
 ink, arrows, text and images that saves with the session. **Open canvas
 file…** opens one from a file. Carly can read and draw on canvases.
 
+With the Select tool, ⌘-click (Ctrl-click on Windows and Linux) to add an
+object to the selection. Click it again with the same key held to remove
+it. This works inside groups, too. Shift-click still toggles whole groups.
+Release ⌘ or Ctrl before double-clicking to edit text, crop an image or
+remove a line point. Otherwise the second click toggles the object again.
+
 **Bold** in the style panel applies to the words you select while editing a
 text box or a label, and to all of the text when the box itself is selected.
 The Sketch look's handwriting font has no bold; use the Clean or Mono look to
@@ -90,7 +110,8 @@ editor and extensions.
   process** samples the selected one into a flame graph.
 - **New screen block** shows the display of the machine the session runs
   on, live, and lets you control it. **Stop controlling the screen** ⌃⌥Esc
-  (Ctrl+Alt+Esc) leaves it view only.
+  (Ctrl+Alt+Esc) leaves it view only. On a Hyprland host, approving
+  a whole monitor allows control too; a shared window or region is view only.
 
 The screen block's toolbar:
 

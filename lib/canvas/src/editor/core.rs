@@ -575,6 +575,11 @@ impl Core {
 	/// ([`Self::shape_at`]), a click inside a hollow shape selects it.
 	#[must_use]
 	pub fn hollow_at(&self, p: DVec2) -> Option<Id> {
+		self.hollow_leaf_at(p).map(|id| self.selectable(id))
+	}
+
+	/// The smallest unlocked shape enclosing `p`, even inside a group.
+	pub(crate) fn hollow_leaf_at(&self, p: DVec2) -> Option<Id> {
 		self
 			.candidates(p, 0.0)
 			.into_iter()
@@ -586,7 +591,7 @@ impl Core {
 			})
 			.filter_map(|id| Some((id, self.page_frame(id)?)))
 			.min_by(|(_, a), (_, b)| (a.w * a.h).total_cmp(&(b.w * b.h)))
-			.map(|(id, _)| self.selectable(id))
+			.map(|(id, _)| id)
 	}
 
 	/// Shape `id`'s hit geometry, local; `None` when it is absent. Built once

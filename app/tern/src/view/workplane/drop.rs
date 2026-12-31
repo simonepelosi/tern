@@ -27,7 +27,7 @@ use crate::{
 	},
 	session::hosts::host_of,
 	view::{
-		addstrip,
+		addstrip::{self, Block},
 		commands::Command,
 		panedrag::{self, Dragged},
 	},
@@ -66,7 +66,7 @@ pub fn landing(app: &Tern, id: u64, over: u64, dragged: Dragged, at: Vec2) -> Op
 		Dragged::Pane(pane) => {
 			app.session.can_lie(pane) && host_of(pane) == host_of(id) && tab.sheet(pane).is_none()
 		},
-		Dragged::Block(command) => command == Command::NewShellBlock,
+		Dragged::Block(block) => block == Block::Command(Command::NewShellBlock),
 	};
 	if !lies {
 		return None;
@@ -121,7 +121,7 @@ pub fn commit(app: &mut Tern, id: u64, dragged: Dragged, landing: Landing) -> bo
 			.move_pane(pane, sheet, Place::Float(Corner::TopRight))
 			.then_some(pane),
 		(Dragged::Block(_), Landing::Sheet(at)) => addstrip::lay(app, id, at),
-		(Dragged::Block(command), Landing::Tile(sheet)) => addstrip::hang(app, command, sheet),
+		(Dragged::Block(block), Landing::Tile(sheet)) => addstrip::hang(app, block, sheet),
 	};
 	let Some(came) = came else {
 		return false;
@@ -243,7 +243,7 @@ mod tests {
 			)
 			.raw();
 		let at = Vec2::new(r.x + r.w * 0.4, r.y + r.h * 0.3);
-		let terminal = Dragged::Block(Command::NewShellBlock);
+		let terminal = Dragged::Block(Block::Command(Command::NewShellBlock));
 		let on_plane = landing(&app, plane, plane, terminal, at).expect("a place");
 		assert!(commit(&mut app, plane, terminal, on_plane));
 		let sheets: Vec<u64> = tab_of(&app, plane)
@@ -278,12 +278,12 @@ mod tests {
 			)
 			.raw();
 		let at = Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
-		let browser = Dragged::Block(Command::NewBrowserBlock);
+		let browser = Dragged::Block(Block::Command(Command::NewBrowserBlock));
 		let on_plane = |app: &Tern, dragged| landing(app, plane, plane, dragged, at);
 		assert_eq!(on_plane(&app, browser), None, "a page is no sheet");
 		assert_eq!(on_plane(&app, Dragged::Pane(plane)), None, "nor is the Workplane");
 		assert!(matches!(
-			on_plane(&app, Dragged::Block(Command::NewShellBlock)),
+			on_plane(&app, Dragged::Block(Block::Command(Command::NewShellBlock))),
 			Some(Landing::Sheet(_))
 		));
 		assert!(app.session.lay(first, plane, None));

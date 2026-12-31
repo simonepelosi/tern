@@ -581,6 +581,10 @@ impl FileView {
 				_ => {},
 			}
 		}
+		if self.page && (self.kind, self.mode) == (Kind::Code, Mode::Text) {
+			spec.modes = PAGE_MODES;
+			spec.page = true;
+		}
 		if self.has_external_facts(ui) {
 			spec.tools = true;
 		}
@@ -620,22 +624,9 @@ impl FileView {
 			return;
 		}
 		let root = self.root;
-		let mut seg = Segmented::<()>::default().value(spec.mode.name());
-		for &mode in spec.modes {
-			seg = if self.touch.on {
-				// A thumb reads words: Preview | Source, Picture | Source.
-				seg.option(mode.name(), touch_label(spec.kind, mode))
-			} else {
-				let title = shortcut_title(&mode_label(spec.kind, mode), &self.head.mode_keys);
-				seg.icon_option(mode.name(), mode_icon(spec.kind, mode), title)
-			};
-		}
-		let seg_root = ui.mount_component::<Segmented<()>>(self.head.modes, seg);
-		let thumb = ui.children(seg_root)[0];
-		let handle = SegmentedHandle { root: seg_root, thumb };
-		ui.add_class(handle.root, "mode-seg");
-		ui.set_attr(handle.root, "aria-label", tr!("file_toolbar.view"));
-		ui.on_action::<stencil_kit::SegmentedAction>(seg_root, move |ui, action| {
+		let handle =
+			mount_mode_control(ui, self.head.modes, spec, self.touch.on, &self.head.mode_keys);
+		ui.on_action::<stencil_kit::SegmentedAction>(handle.root, move |ui, action| {
 			let stencil_kit::SegmentedAction::Select(value) = action;
 			let Some(mode) = Mode::parse(value) else {
 				return false;
@@ -658,9 +649,10 @@ impl FileView {
 			.copied()
 			.find(|&m| m != spec.mode)
 			.map(|mode| {
-				let label = show_mode_label(spec.kind, mode);
+				let named = spec.named(mode);
+				let label = show_mode_label(spec.kind, named);
 				let title = shortcut_title(&label, keys);
-				(mode, label, title, mode_icon(spec.kind, mode))
+				(mode, label, title, mode_icon(spec.kind, named))
 			});
 		ui!(patch ui, self.head.mode_t =>
 			<span class="ed-mode-t">

@@ -810,7 +810,7 @@ fn open_hit(app: &mut Tern, file: usize, line: usize, beside: bool) {
 	} else {
 		Where::Default
 	};
-	let open = Open { file: FileRef { host, path }, line: Some(line), col: Some(col), how };
+	let open = Open { file: FileRef { host, path }, line: Some(line.into()), col: Some(col), how };
 	file::open_from(app, open, crate::plugins::Origin::Palette);
 }
 

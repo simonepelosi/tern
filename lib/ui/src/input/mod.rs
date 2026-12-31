@@ -78,7 +78,9 @@
 //! Overlay scrollbars flash when the pointer enters their container, stay
 //! shown while it is over one, and drag by their thumb ([`scrollbar`]); a
 //! text selection dragged past a scroll container's edge scrolls it
-//! ([`autoscroll`]).
+//! ([`autoscroll`]). Where the host has the gesture
+//! ([`crate::HostCaps::middle_scroll`]), a middle press on something that
+//! scrolls makes it follow the pointer ([`Document::start_middle_scroll`]).
 //!
 //! Handlers receive `&mut Document`, so handlers may mutate the tree
 //! freely (removed nodes are skipped). Events raised by default actions and
@@ -103,6 +105,7 @@ mod hold;
 mod host_text;
 mod keys;
 mod kinetic;
+mod middle_scroll;
 mod momentum;
 mod pointer;
 mod region;
@@ -154,7 +157,9 @@ use crate::{Document, ElementState, HostRequest, NodeId, gfx, paint::Hits};
 ///
 /// DOM `Range` boundary points inside text nodes: returned by
 /// [`Document::text_position_at`], measured by [`Document::caret_rect`] and
-/// [`Document::text_rects`], and the ends of a [`Selection`].
+/// [`Document::text_rects`], and the ends of a [`Selection`]. One beside an
+/// element that copies as text without drawing any ([`Document::atom_text`])
+/// has that element as its node, and offset 0 before it or 1 after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextPos {
 	/// The text node.
@@ -180,6 +185,7 @@ impl TextPos {
 				crate::NodeKind::Text(text) => text.is_char_boundary(self.offset),
 				crate::NodeKind::Element(_) => {
 					self.offset == 0
+						|| (self.offset == 1 && node.input.copy_text.is_some())
 						|| node
 							.input
 							.painted_text
@@ -393,6 +399,8 @@ pub struct Event {
 	pub swipe:          Option<SwipeDirection>,
 	/// What made a `Swipe`.
 	pub swipe_kind:     SwipeKind,
+	/// A standalone swipe with no preceding `Began` phase.
+	pub discrete_swipe: bool,
 	/// A `Swipe`'s progress toward navigating, `0..=1`.
 	pub progress:       f32,
 	/// Click count (1, 2, …) for pointer down / click / dblclick.
@@ -474,6 +482,7 @@ impl Event {
 			rotation: 0.0,
 			swipe: None,
 			swipe_kind: SwipeKind::Scroll,
+			discrete_swipe: false,
 			progress: 0.0,
 			clicks: 0,
 			delta: gfx::Vec2::ZERO,
@@ -529,6 +538,14 @@ impl Event {
 		if self.kind == EventKind::DragOver && self.answered.is_none_or(|n| n == self.current) {
 			self.answered = Some(self.current);
 			self.drop_op = op;
+		}
+	}
+
+	/// Rejects a `Drop` whose data did not match what the target accepted
+	/// during `DragOver`. The host gets a failed drop even if handlers ran.
+	pub const fn reject_drop(&mut self) {
+		if matches!(self.kind, EventKind::Drop) {
+			self.drop_op = None;
 		}
 	}
 
@@ -1013,6 +1030,21 @@ impl std::fmt::Debug for dyn SourceCopy {
 	}
 }
 
+/// What a finger did to the document text selection.
+///
+/// Emitted ([`Document::emit`]) from the selected text. A view that consumes
+/// [`TouchText::Offered`] shows its own menu over the selection, in place of
+/// the host's edit menu or the context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchText {
+	/// Its long press selected the word under it; it is still down.
+	Selected,
+	/// It took one of the selection's drag handles.
+	Grabbed,
+	/// It lifted off the selection it made or whose handle it dragged.
+	Offered,
+}
+
 /// The system edit menu of a document.
 ///
 /// The system edit menu a document asks the host to show
@@ -1137,12 +1169,16 @@ pub struct InputState {
 	focus_chain: Vec<NodeId>,
 	/// The pressed button, while down.
 	press: Option<Press>,
+	/// Custom completion of a mouse press transferred to a newly opened layer.
+	mouse_release: Option<pointer::MouseRelease>,
 	/// The selection or scrollbar drag in progress, while the primary
 	/// button is down.
 	drag: Option<Drag>,
 	/// Document time of the last selection drag autoscroll step, while the
 	/// pointer is past a scrollable edge ([`autoscroll`]).
 	autoscroll_at: Option<f64>,
+	/// The middle-button scroll under way ([`middle_scroll`]).
+	middle_scroll: Option<middle_scroll::MiddleScroll>,
 	/// The scroll container and axis (`0` horizontal, `1` vertical) whose
 	/// overlay scrollbar the pointer is over or drags ([`scrollbar`]).
 	bar: Option<(NodeId, usize)>,
@@ -1258,10 +1294,14 @@ impl InputState {
 		self.caret_hidden
 	}
 
-	/// Cursor the host should show: the override
+	/// Cursor the host should show: a middle-button scroll's
+	/// ([`Document::start_middle_scroll`]), else the override
 	/// ([`Document::override_cursor`]), else the one the elements under the
 	/// pointer ask for.
 	pub const fn cursor(&self) -> Cursor {
+		if let Some(scroll) = &self.middle_scroll {
+			return scroll.cursor;
+		}
 		match self.cursor_override {
 			Some(cursor) => cursor,
 			None => self.cursor,
@@ -1348,6 +1388,11 @@ impl InputState {
 	/// as a context menu or a window drag, swallows it).
 	pub fn pressed(&self) -> Option<PointerButton> {
 		self.press.map(|press| press.button)
+	}
+
+	/// The element the current press started on, before any capture transfer.
+	pub fn press_target(&self) -> Option<NodeId> {
+		self.press.map(|press| press.target)
 	}
 
 	/// Which text input, if any, owns the primary press. Containers that
@@ -1437,6 +1482,11 @@ impl InputState {
 	/// Views that pan under a finger leave its moves to the selection.
 	pub const fn selecting_text(&self) -> bool {
 		matches!(self.drag, Some(Drag::Text { .. }))
+	}
+
+	/// Whether a finger drags one of a selection's handles.
+	pub const fn dragging_handle(&self) -> bool {
+		self.handles.dragging()
 	}
 
 	/// Whether the fingers of the touch sequence in progress go to the
@@ -1793,7 +1843,7 @@ pub(crate) fn tick(doc: &mut crate::Document) -> bool {
 		focus::set_focus(doc, None, focus::FocusType::Script);
 	}
 	tooltip::tick(doc);
-	let moving = momentum::tick(doc) || kinetic::running(doc);
+	let moving = momentum::tick(doc) || kinetic::running(doc) || middle_scroll::running(doc);
 	let wheeling = wheel_smooth::tick(doc);
 	let settling = snap::tick(doc);
 	let smoothing = smooth::tick(doc);
@@ -1840,12 +1890,13 @@ fn anchored_ends(doc: &mut Document, node: NodeId, delta: gfx::Vec2, target_delt
 }
 
 /// Runs the document's due input timers — the long press of a held touch —
-/// steps the engine's trackpad momentum ([`kinetic`]) and delivers events
-/// queued outside input handling (Scroll events of momentum, snap and smooth
-/// scrolls; Focus/Blur from document calls). Returns whether a handler ran.
+/// steps the engine's trackpad momentum ([`kinetic`]) and the middle-button
+/// scroll ([`middle_scroll`]) and delivers events queued outside input
+/// handling (Scroll events of momentum, snap and smooth scrolls; Focus/Blur
+/// from document calls). Returns whether a handler ran.
 /// Called by [`Document::run_callbacks`].
 pub(crate) fn run_due(doc: &mut Document) -> bool {
-	let mut ran = kinetic::run(doc, &crate::paint::hits);
+	let mut ran = kinetic::run(doc, &crate::paint::hits) | middle_scroll::run(doc);
 	if doc.input.long_press_due().is_some_and(|due| due <= doc.now) {
 		ran |= touch::arena::fire(doc);
 		hold::sync(doc);
@@ -1857,6 +1908,7 @@ pub(crate) fn run_due(doc: &mut Document) -> bool {
 pub(crate) fn callbacks_pending(doc: &Document) -> bool {
 	!doc.input.pending.is_empty()
 		|| kinetic::running(doc)
+		|| middle_scroll::running(doc)
 		|| doc.input.long_press_due().is_some_and(|at| at <= doc.now)
 }
 
@@ -2059,6 +2111,9 @@ fn handle(doc: &mut Document, event: InputEvent, hit_test: HitTest<'_>) -> bool 
 	// (code run by a wake or an earlier event) would leave them naming
 	// removed nodes.
 	doc.flush_layout();
+	if let Some(ran) = middle_scroll::input(doc, &event) {
+		return finish(doc, ran);
+	}
 	if !doc.host.prefs.smooth_scroll || doc.reduced_motion {
 		// Resolve a preference change before an interaction can cancel the
 		// previously accepted travel.
@@ -2137,7 +2192,11 @@ fn handle(doc: &mut Document, event: InputEvent, hit_test: HitTest<'_>) -> bool 
 			// Selection handles take a finger's press before anything under
 			// them.
 			let direct = touch::takes(doc, &p, true) && button == PointerButton::Primary;
-			if direct && handles::grab(doc, pointer.id, gfx::Vec2::new(x, y)) {
+			let covered = direct && {
+				let under = hit(doc, x, y);
+				handles::covered(doc, under)
+			};
+			if direct && !covered && handles::grab(doc, pointer.id, gfx::Vec2::new(x, y)) {
 				return finish(doc, true);
 			}
 			handles::pressed(doc, direct);
@@ -2323,7 +2382,9 @@ impl Document {
 	/// handlers, runs default actions and delivers the events they raised.
 	///
 	/// Returns whether anything handled it: a handler ran or a default action
-	/// consumed it. Keys are the exception while a text field or an edit
+	/// consumed it. A `Drop` reports whether the target took the data
+	/// ([`Event::reject_drop`]); its `DragLeave` does not count.
+	/// Keys are the exception while a text field or an edit
 	/// context is focused: only [`Event::prevent`] or a default action
 	/// consumes a `KeyDown`, so unhandled keys reach the host's text input
 	/// system (which answers with [`InputEvent::Text`] /

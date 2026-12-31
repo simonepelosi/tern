@@ -20,8 +20,11 @@ use tokio::{io::AsyncReadExt as _, process::Child, task::JoinHandle};
 
 use super::Server;
 
-/// Most bytes one `send-keys -H` command carries.
-const SEND_KEYS_CHUNK: usize = 1000;
+/// Most bytes one `send-keys -H` command carries. A program can read what two
+/// commands wrote apart, and some take the rest of a cut escape sequence for
+/// typed text, so this is well past the longest `hello` reply. tmux's command
+/// parser takes under 10,000 arguments, and each byte is one.
+const SEND_KEYS_CHUNK: usize = 4096;
 /// How long a detached client may take to leave before it is killed.
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -469,6 +472,16 @@ mod tests {
 	}
 
 	#[test]
+	fn a_reply_stays_in_one_command_and_a_paste_is_cut() {
+		let lines: Vec<String> = send_keys_lines(3, &[0x61; 2000]).collect();
+		assert_eq!(lines, [format!("send-keys -H -t %3{}", " 61".repeat(2000))]);
+		let cut: Vec<usize> = send_keys_lines(3, &[0x61; 5000])
+			.map(|line| line.matches(" 61").count())
+			.collect();
+		assert_eq!(cut, [4096, 904]);
+	}
+
+	#[test]
 	fn output_is_unescaped_and_utf8_passes_through() {
 		let line = "%output %3 a\\033_tsp;q;{}\\033\\134 é\\015\\012\n".as_bytes();
 		assert_eq!(parse(&[line]), vec![output(3, "a\x1b_tsp;q;{}\x1b\\ é\r\n".as_bytes())]);
@@ -537,7 +550,7 @@ mod tests {
 		let (tx, _rx) = flume::unbounded();
 		let writer = Writer(Arc::new(Mutex::new(Queue { tx: Some(tx), kinds: VecDeque::new() })));
 		assert!(writer.command(Kind::Clients, "list-clients"));
-		writer.send_keys(3, &[0x1b; 1500]);
+		writer.send_keys(3, &[0x1b; SEND_KEYS_CHUNK + 500]);
 		assert!(writer.command(Kind::Panes, "list-panes"));
 		let block = |ok| Message::Block { ours: true, ok, lines: vec![] };
 		let reply = |kind| Some(Event::Reply { kind, ok: true, lines: vec![] });

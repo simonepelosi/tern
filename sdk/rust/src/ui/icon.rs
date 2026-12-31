@@ -66,6 +66,8 @@ string_enum!(
 		Help = "help",
 		/// `bell`.
 		Bell = "bell",
+		/// `bell-off`.
+		BellOff = "bell-off",
 		/// `shield`.
 		Shield = "shield",
 		/// `shield-alert`.

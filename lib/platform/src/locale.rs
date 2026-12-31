@@ -158,8 +158,7 @@ use imp as preferred;
 #[cfg(target_os = "android")]
 mod preferred {
 	use jni::{JavaVM, errors::Result, jni_sig, jni_str, objects::JString};
-
-	use crate::android::property;
+	use stencil_os::device::property;
 
 	fn java_languages() -> Option<Vec<String>> {
 		let app = crate::android::activity()?;

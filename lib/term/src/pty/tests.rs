@@ -1091,6 +1091,29 @@ fn paste_announces_an_event_in_mode_5522() {
 	);
 }
 
+/// A program may never read a paste it was told of: the next one is an
+/// event all the same, mode 2004 on or not.
+#[test]
+fn a_paste_after_an_unread_one_is_still_an_event() {
+	// Wide enough that neither event wraps.
+	let mut term = echo_back("printf '\\033[?2004h\\033[?5522h';", 1000);
+	assert!(wait_until(&mut term, Duration::from_secs(10), |term| term.screen().paste_events()));
+	term.paste("", vec![("image/png".into(), vec![0x89, b'P'])]);
+	term.paste("hi there!", Vec::new());
+	assert!(
+		wait_until(&mut term, Duration::from_secs(10), |term| {
+			screen_text(term).matches("status=DONE").count() == 2
+		}),
+		"{}",
+		screen_text(&term)
+	);
+	assert!(
+		!screen_text(&term).contains("[200~"),
+		"the later paste was bracketed: {}",
+		screen_text(&term)
+	);
+}
+
 #[test]
 fn a_paste_event_offers_the_clipboards_other_flavors() {
 	let png = (String::from("image/png"), vec![0x89, b'P']);
@@ -2039,12 +2062,18 @@ fn a_preset_reports_the_shell_state_and_tern_draws_its_look() {
 	}));
 	let (row, _) = live_bar(&term).unwrap();
 	term.write(b"\n");
+	// The empty Enter shows a predicted bar on the next row, with the state of
+	// the prompt before, until the shell starts the prompt itself.
 	let kept = wait_until(&mut term, Duration::from_secs(10), |term| {
-		live_bar(term).is_some_and(|(next, _)| next > row)
+		term.screen().prompt_bar_up() && live_bar(term).is_some_and(|(next, _)| next > row)
 	});
 	assert!(kept, "{}", drawn_text(&term));
 	let state = live_state(&term).unwrap();
-	assert_eq!((state.status, state.duration_ms), (1, None), "{state:?}");
+	assert_eq!(
+		(state.status, state.duration_ms),
+		(1, None),
+		"an empty line keeps the status and has no duration: {state:?}"
+	);
 	// The vi mode, while the prompt is up.
 	term.write(b"bindkey -v\n");
 	assert!(wait_until(&mut term, Duration::from_secs(10), |term| {

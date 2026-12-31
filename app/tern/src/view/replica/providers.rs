@@ -9,7 +9,7 @@ use stencil_i18n::tr;
 use stencil_kit::MenuItem;
 use stencil_markdown_view::{Builder, Hooks};
 use stencil_math::Size;
-use stencil_termview::mini::Mini;
+use stencil_termview::{BidiMode, mini::Mini};
 use stencil_ui::{Document, NodeId, Tag, ui};
 use stencil_webview::{WebDocument, WebProfile};
 use tern_plugins::{catalog::NativeResources, replica::NativeLeases};
@@ -384,6 +384,7 @@ impl Leaves {
 					screen,
 					session.settings.font_size,
 					cell.unwrap_or_else(|| metrics(session)),
+					session.settings.terminal_bidi.bidi(),
 				);
 			}
 		}
@@ -425,13 +426,14 @@ fn mirror(
 	screen: &stencil_term::Screen,
 	font: u16,
 	cell: Size,
+	bidi: BidiMode,
 ) {
 	doc.memo::<Mini, _>(
 		mini.root(),
-		(screen.shown().version(), screen.display_offset(), font, cell),
+		(screen.shown().version(), screen.display_offset(), font, cell, bidi),
 		|doc, _| {
 			mini.set_cell(doc, font, cell, cell.w);
-			mini.mirror(doc, screen);
+			mini.mirror(doc, screen, bidi);
 		},
 	);
 }
@@ -647,7 +649,9 @@ fn attach(
 		Identity::Terminal(_) => {
 			let screen = src.term.as_ref().unwrap().screen();
 			let mut mini = Mini::mount(&mut app.ui, body, 4);
-			mirror(&mut app.ui, &mut mini, screen, app.session.settings.font_size, cell);
+			let settings = &app.session.settings;
+			let bidi = settings.terminal_bidi.bidi();
+			mirror(&mut app.ui, &mut mini, screen, settings.font_size, cell, bidi);
 			Some(mini)
 		},
 		Identity::Web { address, .. } => {

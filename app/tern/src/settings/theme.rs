@@ -434,6 +434,129 @@ impl ComposerText {
 	}
 }
 
+/// The app icon shown in the Dock, taskbar, app switcher, and mobile Home
+/// Screen (Settings › Appearance › App icon).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Grammar)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppIconStyle {
+	/// Minimal dark three-color icon: black surface, cyan wings, pink bar
+	/// (default).
+	#[default]
+	#[op("stencil-minimal")]
+	StencilMinimal,
+	/// Minimal dark monochrome icon.
+	#[op("obsidian")]
+	Obsidian,
+	/// Minimal light monochrome icon.
+	#[op("paper")]
+	Paper,
+	/// Dithered indigo-to-aurora horizon icon.
+	#[op("aurora-indigo")]
+	AuroraIndigo,
+	/// Dithered burgundy-to-magenta horizon icon.
+	#[op("nebula-crimson")]
+	NebulaCrimson,
+	/// Dithered amber-to-gold horizon icon.
+	#[op("solar-ember")]
+	SolarEmber,
+	/// Dithered pine-to-seafoam horizon icon.
+	#[op("emerald-borealis")]
+	EmeraldBorealis,
+	/// Dithered violet-to-lavender horizon icon.
+	#[op("ultraviolet-eclipse")]
+	UltravioletEclipse,
+	/// Dithered monochrome carbon horizon icon.
+	#[op("monochrome-carbon")]
+	MonochromeCarbon,
+	/// Light dithered glacier-blue horizon icon.
+	#[op("glacier-paper")]
+	GlacierPaper,
+	/// Anodized dark titanium icon tuned for iOS Dark / Tinted home screens.
+	#[op("liquid-glass")]
+	LiquidGlass,
+}
+
+impl AppIconStyle {
+	/// Every icon variant in the picker's order.
+	pub const ALL: [Self; 11] = [
+		Self::StencilMinimal,
+		Self::Obsidian,
+		Self::Paper,
+		Self::AuroraIndigo,
+		Self::NebulaCrimson,
+		Self::SolarEmber,
+		Self::EmeraldBorealis,
+		Self::UltravioletEclipse,
+		Self::MonochromeCarbon,
+		Self::GlacierPaper,
+		Self::LiquidGlass,
+	];
+
+	/// Stable kebab-case identifier (matches serde and asset filenames).
+	pub const fn slug(self) -> &'static str {
+		match self {
+			Self::StencilMinimal => "stencil-minimal",
+			Self::Obsidian => "obsidian",
+			Self::Paper => "paper",
+			Self::AuroraIndigo => "aurora-indigo",
+			Self::NebulaCrimson => "nebula-crimson",
+			Self::SolarEmber => "solar-ember",
+			Self::EmeraldBorealis => "emerald-borealis",
+			Self::UltravioletEclipse => "ultraviolet-eclipse",
+			Self::MonochromeCarbon => "monochrome-carbon",
+			Self::GlacierPaper => "glacier-paper",
+			Self::LiquidGlass => "liquid-glass",
+		}
+	}
+
+	/// Display name in the picker.
+	pub const fn label(self) -> &'static str {
+		match self {
+			Self::StencilMinimal => "Stencil Minimal",
+			Self::Obsidian => "Obsidian",
+			Self::Paper => "Paper",
+			Self::AuroraIndigo => "Aurora Indigo",
+			Self::NebulaCrimson => "Nebula Crimson",
+			Self::SolarEmber => "Solar Ember",
+			Self::EmeraldBorealis => "Emerald Borealis",
+			Self::UltravioletEclipse => "Ultraviolet Eclipse",
+			Self::MonochromeCarbon => "Monochrome Carbon",
+			Self::GlacierPaper => "Glacier Paper",
+			Self::LiquidGlass => "Liquid Glass",
+		}
+	}
+
+	/// Resolves an iOS `UIApplication.alternateIconName` (`None`: primary
+	/// bundled icon) back to its [`AppIconStyle`].
+	pub fn from_alternate_name(name: Option<&str>) -> Self {
+		match name {
+			None => Self::default(),
+			Some(name) => Self::ALL
+				.into_iter()
+				.find(|style| style.alternate_name() == Some(name))
+				.unwrap_or_default(),
+		}
+	}
+
+	/// Alternate icon name registered in iOS `CFBundleAlternateIcons` and
+	/// Android `<activity-alias>` (`None` for the primary bundled icon).
+	pub const fn alternate_name(self) -> Option<&'static str> {
+		match self {
+			Self::StencilMinimal => None,
+			Self::Obsidian => Some("AppIconObsidian"),
+			Self::Paper => Some("AppIconPaper"),
+			Self::AuroraIndigo => Some("AppIconAuroraIndigo"),
+			Self::NebulaCrimson => Some("AppIconNebulaCrimson"),
+			Self::SolarEmber => Some("AppIconSolarEmber"),
+			Self::EmeraldBorealis => Some("AppIconEmeraldBorealis"),
+			Self::UltravioletEclipse => Some("AppIconUltravioletEclipse"),
+			Self::MonochromeCarbon => Some("AppIconMonochromeCarbon"),
+			Self::GlacierPaper => Some("AppIconGlacierPaper"),
+			Self::LiquidGlass => Some("AppIconLiquidGlass"),
+		}
+	}
+}
+
 /// Whether Tern's motion is reduced: animations and transitions jump to
 /// their end, the fire and the running pulses hold still, and programs are
 /// told to drop their own motion.

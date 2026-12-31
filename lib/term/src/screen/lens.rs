@@ -498,6 +498,15 @@ impl Screen {
 		self.shell.lens.as_ref().is_some_and(|c| !c.shadow())
 	}
 
+	/// The screen the program's output goes to: a capture's scratch screen
+	/// while it diverts the output, else this one.
+	pub(super) fn output(&self) -> &Self {
+		match self.shell.lens.as_deref() {
+			Some(cap) if !cap.shadow => &cap.scratch,
+			_ => self,
+		}
+	}
+
 	/// Updates a `ConPTY` shadow capture's covered row count after output
 	/// reached the main grid, aborting if the command entered the alternate
 	/// screen, erased its anchor or moved the cursor above its anchor.
@@ -656,7 +665,11 @@ impl Screen {
 		let before = cap.pending.len();
 		encode(&mut cap.pending);
 		cap.len += cap.pending.len() - before;
+		let printed = cap.scratch.vt.printed;
 		feed(&mut cap.scratch);
+		if !cap.shadow {
+			self.vt.printed += cap.scratch.vt.printed - printed;
+		}
 		cap.scratch.replies.clear();
 		cap.scratch.events.clear();
 		cap.drain_history();
@@ -756,6 +769,34 @@ impl Screen {
 		self.enforce_surface_budget();
 	}
 
+	/// The command can't be heard from again: its block shows all it has
+	/// printed and stops running, with no exit status. Without a native view
+	/// the output replays into the grid.
+	pub(super) fn lens_lost(&mut self) {
+		if let Some(mut cap) = self.shell.lens.take() {
+			// One that reads only finished output has no view of this one.
+			let view = if cap.lens.live() {
+				let tail = cap.tail();
+				cap.lens.tail(tail);
+				cap.lens.view()
+			} else {
+				None
+			};
+			match view {
+				Some(view) => {
+					let mut ops = Vec::new();
+					cap.flush(&mut ops);
+					if let Some(surface) = self.tsp.surfaces.get(cap.key) {
+						native_ops(&surface.doc, Some(view), &mut ops);
+					}
+					self.lens_apply(cap.key, &ops);
+				},
+				None => self.lens_unwind(*cap),
+			}
+		}
+		self.lens_restored(false);
+	}
+
 	/// The command turned interactive: the block goes and its output
 	/// replays into the grid.
 	pub(super) fn lens_abort(&mut self) {
@@ -768,7 +809,8 @@ impl Screen {
 	/// Removes the block and its anchor row, then replays every captured
 	/// byte through a parser of its own when the output was diverted; in
 	/// `ConPTY` shadow mode the grid already holds the output so only the
-	/// block and its anchor are dropped.
+	/// block and its anchor are dropped. Nothing of it counts as printed anew
+	/// ([`Screen::printed`]).
 	fn lens_unwind(&mut self, cap: Capture) {
 		let _span = tracing::trace_span!("lens_replay").entered();
 		let shadow = cap.shadow();
@@ -789,8 +831,10 @@ impl Screen {
 		raw.push_str(&pending);
 		self.unanchor(key, undo);
 		self.remove_surface(key);
+		let printed = self.vt.printed;
 		let mut parser = Parser::new();
 		parser.advance(self, raw.as_bytes());
+		self.vt.printed = printed;
 	}
 
 	/// Clears `key`'s anchor from both the grid and scrollback without

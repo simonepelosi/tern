@@ -20,7 +20,9 @@
 //! [`COVER_WAIT_MS`]), so the cover starts from the page as it last showed;
 //! the element's screen ([`crate::screen`]) then draws it blurred and, from
 //! the frame after (once that frame painted the still), the native view stays
-//! out of sight, live where it was, until nothing overlaps it any more. A
+//! out of sight, live where it was, until nothing overlaps it any more.
+//! A scrim supplies its own backdrop effect and leaves the page visible
+//! but noninteractive if no still arrives. A
 //! still drawn over a box of another size stretches to cover it, the page
 //! zoomed and shifted, so a page covered at another size than its still's
 //! (its element resized under the cover, or it showed covered) lays out at
@@ -99,42 +101,44 @@ impl Caps {
 pub struct WebLook {
 	/// Where the page shows (CSS px; the bounding box of a transformed
 	/// page).
-	pub rect:        Rect,
+	pub rect:          Rect,
 	/// The page's own box size.
-	pub size:        Size,
+	pub size:          Size,
 	/// Its box-to-viewport matrix when more than a translation and a
 	/// uniform scale.
-	pub transform:   Option<Mat4>,
+	pub transform:     Option<Mat4>,
 	/// Its uniform scale without a `transform`.
-	pub zoom:        f32,
+	pub zoom:          f32,
 	/// Compositor texels per page-box pixel when showing an ordered paint item.
-	pub density:     Option<f32>,
+	pub density:       Option<f32>,
 	/// A running animation or transition on the element or one of its
 	/// ancestors moves or scales it ([`NativeLayer::moving`]): the page is
 	/// in motion this frame.
-	pub moving:      bool,
+	pub moving:        bool,
 	/// Its page zoom.
-	pub page_zoom:   f32,
+	pub page_zoom:     f32,
 	/// Corner radii (top-left, top-right, bottom-right, bottom-left).
-	pub radius:      Corners,
+	pub radius:        Corners,
 	/// What the ancestors' overflow clips leave showing.
-	pub clip:        Option<Rect>,
+	pub clip:          Option<Rect>,
 	/// Opacity.
-	pub alpha:       f32,
+	pub alpha:         f32,
 	/// Kept running out of sight for automation.
-	pub offstage:    bool,
+	pub offstage:      bool,
 	/// Takes clicks and pointer moves.
-	pub interactive: bool,
+	pub interactive:   bool,
 	/// Takes the wheel.
-	pub wheel:       bool,
+	pub wheel:         bool,
 	/// Shows the page's scrollbars.
-	pub scrollbars:  bool,
+	pub scrollbars:    bool,
 	/// The page is isolated (a sandboxed frame on the web platform).
-	pub isolated:    bool,
+	pub isolated:      bool,
 	/// A plain Escape is the app's before the page's.
-	pub escapes:     bool,
+	pub escapes:       bool,
+	/// Trackpad pinches go to the web page itself.
+	pub pinch_to_page: bool,
 	/// What floats above it.
-	pub holes:       Vec<NativeHole>,
+	pub holes:         Vec<NativeHole>,
 }
 
 impl WebLook {
@@ -156,6 +160,7 @@ impl WebLook {
 			&& self.scrollbars == layer.scrollbars
 			&& self.isolated == layer.isolated
 			&& self.escapes == layer.escapes
+			&& self.pinch_to_page == layer.pinch_to_page
 			&& self.holes == holes
 	}
 
@@ -177,6 +182,7 @@ impl WebLook {
 		self.scrollbars = layer.scrollbars;
 		self.isolated = layer.isolated;
 		self.escapes = layer.escapes;
+		self.pinch_to_page = layer.pinch_to_page;
 		self.holes.clear();
 		self.holes.extend_from_slice(holes);
 	}
@@ -197,6 +203,7 @@ impl WebLook {
 			|| self.scrollbars != other.scrollbars
 			|| self.isolated != other.isolated
 			|| self.escapes != other.escapes
+			|| self.pinch_to_page != other.pinch_to_page
 			|| self.holes != other.holes
 	}
 }
@@ -231,7 +238,8 @@ struct Live {
 	id:        WebViewId,
 	/// The store it keeps its data in (its slot's when it was made).
 	profile:   WebProfile,
-	/// The proxy it loads through (its slot's when it was made).
+	/// The proxy it loads through ([`WebDocument::web_proxy`] when it was
+	/// made).
 	proxy:     Option<WebProxy>,
 	/// What its addresses load as (its slot's when it was made).
 	addresses: Option<WebAddresses>,
@@ -348,10 +356,10 @@ impl Views {
 	/// [`WebSlot::stills`](crate::WebSlot::stills)),
 	/// loads re-pointed addresses, passes on history, focus, snapshot and
 	/// Web Inspector requests ([`Self::take_inspectors`]), destroys the
-	/// views of slots
-	/// that went and makes a view again, at its slot's address, when its
-	/// slot's store changed (calls awaited from the old one go unanswered:
-	/// [`Self::take_orphans`]), then asks the host to erase the stores the
+	/// views of slots that went and makes a view again, at its slot's
+	/// address, when its slot's store or proxy changed (calls awaited from
+	/// the old one go unanswered: [`Self::take_orphans`]), then asks the
+	/// host to erase the stores the
 	/// document asked to ([`WebDocument::clear_web_data`]) and to ready the
 	/// servers it asked to ([`WebDocument::warm_web`]). On hosts whose
 	/// views do not move with the frame, views the app hid hide now.
@@ -366,7 +374,7 @@ impl Views {
 			let slot = slots.web_slot(live.node);
 			let kept = slot.is_some_and(|s| {
 				s.profile == live.profile
-					&& s.proxy == live.proxy
+					&& slots.web_proxy(live.node) == live.proxy.as_ref()
 					&& s.addresses == live.addresses
 					&& s.needs == live.needs
 			});
@@ -468,7 +476,8 @@ impl Views {
 						continue;
 					};
 					let store = convert::host_web_store(&slot.profile);
-					let proxy = slot.proxy.as_ref().map(convert::host_web_proxy);
+					let through = doc.web_proxy(node);
+					let proxy = through.map(convert::host_web_proxy);
 					let id = host.create_webview(&slot.load_url(), rect, store, proxy, slot.needs);
 					tracing::debug!(
 						id = id.0,
@@ -510,13 +519,14 @@ impl Views {
 						scrollbars: true,
 						isolated: slot.isolated,
 						escapes: slot.escapes,
+						pinch_to_page: slot.pinch_to_page,
 						holes: Vec::new(),
 					};
 					self.live.push(Live {
 						node,
 						id,
 						profile: slot.profile.clone(),
-						proxy: slot.proxy.clone(),
+						proxy: through.cloned(),
 						addresses: slot.addresses.clone(),
 						needs: slot.needs,
 						popups: slot.popups,
@@ -637,10 +647,14 @@ impl Views {
 				doc.web_snapshot(live.node);
 				live.retake = None;
 			}
-			doc.set_web_covered(live.node, covered);
-			screen::sync(doc, live.node);
+			// Under a scrim, reserve the still as soon as we ask for it.
+			// Even past the deadline, don't expose the element's placeholder
+			// if the capture is late or fails. The sheet already cuts through.
+			doc.set_web_covered(live.node, covered || (layer.scrim && !live.in_scene));
+			screen::sync(doc, live.node, layer.scrim);
 			live.show = rect.is_some() && !stand_in;
-			live.freeze = layer.frozen || live.cover == Cover::On { painted: true };
+			live.freeze = layer.frozen
+				|| (live.cover == Cover::On { painted: true } && (!layer.scrim || still.is_some()));
 			if let Some(rect) = rect.filter(|_| live.show) {
 				if live.freeze && live.shown && (layer.frozen || live.look.size == layer.size) {
 					// Where it was: the still moves instead. A covered page
@@ -835,6 +849,7 @@ fn host_look(look: &WebLook, out: &mut WebViewLook) {
 	out.scrollbars = look.scrollbars;
 	out.isolated = look.isolated;
 	out.escapes = look.escapes;
+	out.pinch_to_page = look.pinch_to_page;
 	out.holes.clear();
 	out.holes.extend(look.holes.iter().map(|h| WebViewHole {
 		rect:   h.rect,
@@ -890,23 +905,24 @@ mod tests {
 		doc.embed_web(page, "https://a.dev/");
 		doc.set_web_stills(page, true);
 		let look = WebLook {
-			rect:        Rect::new(0.0, 0.0, 200.0, 200.0),
-			size:        Size::new(200.0, 200.0),
-			transform:   None,
-			zoom:        1.0,
-			density:     Some(1.0),
-			moving:      false,
-			page_zoom:   1.0,
-			radius:      Corners::ZERO,
-			clip:        None,
-			alpha:       1.0,
-			offstage:    false,
-			interactive: true,
-			wheel:       true,
-			scrollbars:  true,
-			isolated:    false,
-			escapes:     false,
-			holes:       Vec::new(),
+			rect:          Rect::new(0.0, 0.0, 200.0, 200.0),
+			size:          Size::new(200.0, 200.0),
+			transform:     None,
+			zoom:          1.0,
+			density:       Some(1.0),
+			moving:        false,
+			page_zoom:     1.0,
+			radius:        Corners::ZERO,
+			clip:          None,
+			alpha:         1.0,
+			offstage:      false,
+			interactive:   true,
+			wheel:         true,
+			scrollbars:    true,
+			isolated:      false,
+			escapes:       false,
+			pinch_to_page: false,
+			holes:         Vec::new(),
 		};
 		let mut views = Views::default();
 		views.live.push(Live {
@@ -1038,6 +1054,78 @@ mod tests {
 		assert_eq!(frame(&mut doc, &mut views, page, 40.0), (false, false), "back at once");
 	}
 
+	fn open_sheet(doc: &mut Document, sheet: NodeId) -> NodeId {
+		use stencil_ui::top_layer::{InputTrap, LayerTier};
+
+		let scrim = doc.create(Tag::Div);
+		doc.set_style(
+			scrim,
+			"position:fixed;inset:0;background:rgba(0,0,0,.5);backdrop-filter:blur(3px)",
+		);
+		doc.append(doc.body(), scrim);
+		doc.set_native_decor(scrim, true);
+		doc.set_style(sheet, "position:fixed;inset:120px 0 0;background:white");
+		for node in [scrim, sheet] {
+			doc.show_top_layer(node, LayerTier::Sheet, InputTrap::None);
+		}
+		scrim
+	}
+
+	#[test]
+	fn a_sheet_keeps_the_page_visible_and_inert_when_capture_is_late() {
+		let (mut doc, page, sheet, mut views) = scene();
+		let scrim = open_sheet(&mut doc, sheet);
+		doc.style(scrim).text(Property::Opacity, "0");
+		frame(&mut doc, &mut views, page, 0.0);
+		assert!(doc.take_web_requests(page).snapshot);
+		assert!(!views.live[0].next.interactive && !views.live[0].next.wheel);
+		doc.style(scrim).text(Property::Opacity, "1");
+		for now in [COVER_WAIT_MS, COVER_WAIT_MS + 16.0] {
+			frame(&mut doc, &mut views, page, now);
+			let live = &views.live[0];
+			assert!(live.shown && !live.frozen && live.next.alpha > 0.0);
+			assert!(!live.next.interactive && !live.next.wheel);
+			assert_eq!(live.next.holes.len(), 1);
+			assert_eq!(live.next.holes[0].rect, Rect::new(0.0, 120.0, 400.0, 180.0));
+		}
+		still(&mut doc, page);
+		assert!(frame(&mut doc, &mut views, page, COVER_WAIT_MS + 32.0).1);
+		doc.remove(sheet);
+		doc.remove(scrim);
+		assert_eq!(frame(&mut doc, &mut views, page, COVER_WAIT_MS + 48.0), (false, false));
+		let look = &views.live[0].next;
+		assert!(look.interactive && look.wheel && look.holes.is_empty());
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn a_sheet_dims_the_pages_still_not_its_placeholder() {
+		use stencil_ui::{
+			color::{Rgba, Rgba8},
+			gfx,
+		};
+
+		let Ok(gpu) = gfx::Gpu::new() else {
+			tracing::warn!("no GPU for sheet readback");
+			return;
+		};
+		let mut renderer = gfx::Renderer::new(&gpu);
+		let (mut doc, page, sheet, mut views) = scene();
+		doc.set_style(page, "position:absolute;top:-80px;width:200px;height:400px;background:blue");
+		open_sheet(&mut doc, sheet);
+		frame(&mut doc, &mut views, page, 0.0);
+		still(&mut doc, page);
+		assert!(!frame(&mut doc, &mut views, page, 10.0).1);
+		doc.update(20.0);
+		let scene = doc.scene(&gpu, &mut renderer).clone();
+		assert!(frame(&mut doc, &mut views, page, 20.0).1);
+		let image =
+			renderer.render_to_image(&gpu, &scene, &mut doc.fonts, 400, 300, 1.0, Rgba::WHITE);
+		let Rgba8([r, g, b, _]) = image.pixel(50, 50);
+		assert!((100..210).contains(&r) && r == g && g == b, "dimmed white still: {r} {g} {b}");
+		assert_eq!(image.pixel(50, 150), Rgba8([255; 4]), "sheet above the scrim");
+	}
+
 	#[test]
 	fn without_a_still_in_time_the_page_is_covered_with_what_it_had() {
 		let (mut doc, page, menu, mut views) = scene();
@@ -1093,5 +1181,23 @@ mod tests {
 		assert!(doc.take_web_requests(page).snapshot, "then its still is taken again");
 		frame(&mut doc, &mut views, page, retake + 10.0);
 		assert!(!doc.take_web_requests(page).snapshot, "once");
+	}
+
+	#[test]
+	fn pinch_to_page_change_stages_and_updates_host_look() {
+		let (mut doc, page, _, mut views) = scene();
+		frame(&mut doc, &mut views, page, 0.0);
+		{
+			let live = &mut views.live[0];
+			live.look.clone_from(&live.next);
+		}
+		assert!(!views.live[0].next.pinch_to_page);
+		doc.set_web_pinch_to_page(page, true);
+		assert!(views.stage(&mut doc, CAPS, 10.0), "toggling pinch_to_page marks dirty");
+		assert!(views.live[0].next.pinch_to_page);
+		assert!(views.live[0].next.restyled(&views.live[0].look));
+		let mut host = WebViewLook::default();
+		host_look(&views.live[0].next, &mut host);
+		assert!(host.pinch_to_page);
 	}
 }

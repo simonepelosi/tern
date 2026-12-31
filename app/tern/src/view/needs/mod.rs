@@ -72,7 +72,7 @@ use tern_icons::Icon;
 pub use self::card::{Act, Choice};
 use self::card::{CardNodes, Face, Primary};
 use super::{
-	Tern, banners,
+	Tern, attention, banners,
 	commands::Command,
 	inbox, menus, phone,
 	reactive::{self, Change, Phase, Reaction},
@@ -1653,9 +1653,8 @@ fn run(app: &mut Tern, shelf: Shelf, front: Key, act: Act) {
 			}
 		},
 		Act::Mute => {
-			if let Some(tab) = app.session.pane_tab(pane).map(|t| t.id) {
-				app.session.mute_tab(tab, true);
-			}
+			attention::mute(app, pane);
+			return;
 		},
 		Act::Copy(code) => app.session.out.copy(code),
 		Act::Open(url) => app.system.open_url(url),

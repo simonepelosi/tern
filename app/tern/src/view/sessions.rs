@@ -7,10 +7,11 @@
 
 use std::convert::Infallible;
 
-use stencil_ui::{Document, NodeId, RetainedComponent, Sheet, sheet, ui};
+use stencil_ui::{Document, EventKind, NodeId, PointerButton, RetainedComponent, Sheet, sheet, ui};
 use tern_icons::Icon;
 
-use super::{Tern, commands::Command, palette, panedrag, tabbar};
+use super::{Tern, commands::Command, menus, palette, panedrag, tabbar};
+use crate::session::TabColor;
 
 pub(in crate::view) const SESSIONS: Sheet = sheet!("../../styles/sessions.css");
 
@@ -18,12 +19,14 @@ pub(in crate::view) const SESSIONS: Sheet = sheet!("../../styles/sessions.css");
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SessionChip {
 	pub name:   String,
+	pub color:  Option<TabColor>,
 	pub hidden: bool,
 }
 
 /// Snapshot of the session button's inputs.
 pub(super) fn chip(app: &Tern) -> SessionChip {
-	SessionChip { name: app.session.current_space().name.clone(), hidden: hidden(app) }
+	let space = app.session.current_space();
+	SessionChip { name: space.name.clone(), color: space.color, hidden: hidden(app) }
 }
 
 /// The mounted session button.
@@ -44,6 +47,17 @@ pub fn mount(app: &mut Tern) {
 		super::defer(doc, |app| palette::open_scope(app, palette::Scope::Sessions));
 		true
 	});
+	ui.on_event(bar, EventKind::PointerDown, move |doc, ev| {
+		if ev.button == PointerButton::Secondary {
+			ev.prevent();
+			ev.stop();
+			let (x, y) = (ev.x, ev.y);
+			super::defer(doc, move |app| {
+				let space = app.session.space;
+				menus::session_menu(app, space, bar, x, y);
+			});
+		}
+	});
 	panedrag::attach_space(ui, bar, None);
 	app.sessions = Sessions;
 }
@@ -51,6 +65,7 @@ pub fn mount(app: &mut Tern) {
 pub(in crate::view) fn install(app: &mut Tern) {
 	let bar = bar(app);
 	app.ui.mount_component::<Sessions>(bar, ());
+	app.ui.add_component_sheet("tn-session", &tabbar::TABS);
 }
 
 impl RetainedComponent for Sessions {
@@ -71,10 +86,12 @@ impl RetainedComponent for Sessions {
 			return;
 		};
 		ui!(patch doc, bar =>
-			<button hidden={chip.hidden} title={format!("{} · {}", chip.name, Command::SwitchSession.title())}
+			<button hidden={chip.hidden} data-tc={chip.color.map(TabColor::key)}
+				title={format!("{} · {}", chip.name, Command::SwitchSession.title())}
 				aria-label={chip.name.as_str()}
 				aria-description={stencil_i18n::tr!("core.sessions.switch_session")} aria-haspopup="dialog">
 				<i:stack/>
+				<span class="tn-tc" aria-hidden="true"/>
 				<span class="nmw"><span class="nm">{chip.name.as_str()}</span></span>
 			</button>
 		);

@@ -304,24 +304,10 @@ pub(super) fn marks(
 	if !ed.find.marks_shown() {
 		return;
 	}
-	let view = ui.rect_now(ed.root).raw();
-	let column = ui.rect_now(ed.editor.root()).raw();
-	let size = ed.editor.state().doc.content().size();
-	let x = column.x + 1.0;
-	let first = ed
-		.editor
-		.view()
-		.pos_at_coords(ui, x, view.y.max(column.y) + 1.0)
-		.map_or_default(|p| p.pos);
-	let last = ed
-		.editor
-		.view()
-		.pos_at_coords(ui, x, (view.y + view.h).min(column.y + column.h) - 1.0)
-		.map_or(size, |p| p.pos)
-		.max(first);
+	let shown = ed.shown_positions(ui);
 	let hay = haystack(&mut ed.haystack, &mut ed.find, &ed.editor.state().doc);
-	let lo = hay.map.at_of(first).saturating_sub(SLACK);
-	let hi = (hay.map.at_of(last) + SLACK).min(hay.text.len());
+	let lo = hay.map.at_of(shown.start).saturating_sub(SLACK);
+	let hi = (hay.map.at_of(shown.end) + SLACK).min(hay.text.len());
 	ed.find.scan(&hay.text, lo..hi);
 	let current = ed.find.current();
 	let mut at = None;

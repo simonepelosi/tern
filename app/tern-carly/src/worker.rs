@@ -61,6 +61,8 @@ enum Msg {
 	Request(Request),
 	/// Take (`true`) or release the lease.
 	Lease(bool),
+	/// End the voice call of the window that let go of her.
+	DropVoice,
 	/// The agent's child has frames.
 	Poke,
 	/// End.
@@ -171,6 +173,11 @@ impl Worker {
 		let _ = self.tx.send(Msg::Request(request));
 	}
 
+	/// Her window let go of her: ends its voice call, if any, unreported.
+	pub fn drop_voice(&self) {
+		let _ = self.tx.send(Msg::DropVoice);
+	}
+
 	/// The replies queued since the last call, oldest first.
 	pub fn take(&self) -> Vec<Reply> {
 		self.outbox.lock().replies.drain(..).collect()
@@ -244,6 +251,7 @@ impl Runner {
 			match message {
 				Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
 				Ok(Msg::Request(request)) => self.request(request),
+				Ok(Msg::DropVoice) => self.agent.voice_drop(),
 				Ok(Msg::Lease(held)) => {
 					self.leased = held;
 					if held {
@@ -297,6 +305,10 @@ impl Runner {
 				self.applied = seq;
 				self.push_schedule();
 			},
+			Request::VoiceConnect { call, sdp_offer, voice } => {
+				self.agent.voice_connect(call, &sdp_offer, &voice);
+			},
+			Request::VoiceStop => self.agent.voice_stop(),
 		}
 	}
 
@@ -357,7 +369,7 @@ mod tests {
 	use super::*;
 	use crate::{
 		agent::tests::FAKE_OMP,
-		event::{Answer, Tool},
+		event::{Answer, Tool, Voice},
 		prompt,
 	};
 
@@ -461,6 +473,59 @@ mod tests {
 		});
 		assert!(worker.pending_calls().is_empty());
 		assert!(!worker.state().busy);
+	}
+
+	#[test]
+	fn a_hosted_call_ends_when_stopped_and_silently_when_dropped() {
+		let dir = tempfile::tempdir().unwrap();
+		let (worker, log) = worker(&dir);
+		let connect = |call: &str| {
+			worker.send(Request::VoiceConnect {
+				call:      call.to_owned(),
+				sdp_offer: String::from("v=0 offer"),
+				voice:     String::new(),
+			});
+		};
+		let answer = |call: &str| {
+			Event::Voice(Voice::Answer { call: call.to_owned(), sdp: "v=0 answer".into() })
+		};
+		let ended =
+			|call: &str| Event::Voice(Voice::CallEnded { call: call.to_owned(), error: None });
+		let mut seen = Vec::new();
+		let mut heard = |event: Event| {
+			until(|| {
+				seen.extend(events(&worker.take()));
+				seen.contains(&event)
+			});
+		};
+		connect("c-1");
+		heard(answer("c-1"));
+		worker.send(Request::VoiceStop);
+		heard(ended("c-1"));
+		connect("c-2");
+		heard(answer("c-2"));
+		worker.drop_voice();
+		until(|| {
+			fs::read_to_string(&log)
+				.unwrap()
+				.matches(r#""type":"live_stop""#)
+				.count()
+				== 2
+		});
+		// A turn settles after it: by then its end would have been heard.
+		worker.send(Request::Ask {
+			text:     String::from("hi"),
+			attached: Vec::new(),
+			context:  String::new(),
+		});
+		let mut rest = Vec::new();
+		until(|| {
+			rest.extend(events(&worker.take()));
+			rest.iter().any(|event| matches!(event, Event::Done(..)))
+		});
+		assert!(!rest.contains(&ended("c-2")), "{rest:?}");
+		let log = fs::read_to_string(log).unwrap();
+		assert!(!log.contains(r#""type":"live_start""#), "{log}");
 	}
 
 	#[test]

@@ -260,6 +260,15 @@ pub fn thumb(cx: &mut Cx<'_>, key: &str, host: NodeId, blob: Option<&str>, radiu
 	cx.st.resources.images.thumbs.insert(key.to_owned(), h);
 }
 
+/// The original behind a thumbnail whose full image may be folded away.
+pub(super) fn blob(cache: &ImageCache, host: NodeId) -> Option<&str> {
+	cache
+		.thumbs
+		.values()
+		.find(|h| h.el == host)
+		.map(|h| h.blob.as_str())
+}
+
 /// Removes thumbnail `key` and lets go of its upload (a node unmounting).
 pub fn thumb_release(ui: &mut Document, st: &mut State, key: &str) {
 	release(ui, &mut st.resources.images, key);

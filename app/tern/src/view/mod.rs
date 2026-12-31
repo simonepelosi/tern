@@ -49,6 +49,8 @@ pub mod account;
 pub mod addstrip;
 pub mod annotate;
 pub mod app;
+#[cfg(native)]
+pub mod app_icon;
 pub mod ask;
 mod asleep;
 mod attach;
@@ -66,6 +68,7 @@ pub mod bundled;
 pub mod canvas;
 mod card;
 pub mod carly;
+pub mod chat_select;
 pub mod chooser;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod clawdi;
@@ -75,6 +78,7 @@ pub mod cloud;
 pub mod cloud_env;
 mod colors;
 pub mod commands;
+mod comment;
 pub mod complete;
 mod composer;
 pub mod crumbs;
@@ -115,6 +119,7 @@ pub mod hud;
 pub mod inbox;
 mod inspector;
 pub mod inspector_dock;
+pub mod jump;
 pub(crate) mod keymap;
 pub(crate) mod keys;
 pub mod lightbox;
@@ -154,6 +159,7 @@ pub mod phone_peek;
 pub mod phone_rise;
 pub mod phone_search;
 pub mod phone_sheet;
+mod phone_start_folder;
 pub mod phone_swipe;
 pub mod phone_switch;
 pub mod phone_watch;
@@ -186,7 +192,7 @@ pub mod remoteworld;
 #[cfg(native)]
 pub mod replay;
 pub(crate) mod replica;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod report;
 pub mod retro;
 pub mod runs;
@@ -207,6 +213,7 @@ pub mod sessworld;
 pub mod share_logs;
 pub mod shell;
 pub mod sidebar;
+mod sidebar_feedback;
 pub mod softkeys;
 pub mod sqlite;
 pub mod stage;
@@ -241,6 +248,8 @@ pub mod update;
 #[cfg(native)]
 pub mod upload;
 pub mod vtabs;
+#[cfg(wasm)]
+mod web_download;
 pub mod webdata;
 #[cfg(target_os = "macos")]
 mod webext;
@@ -268,7 +277,7 @@ use web_time::Instant;
 
 use crate::{
 	session::{Clip, Session},
-	settings::{LinkClick, LinkTarget, ThemePref},
+	settings::{LinkClick, ThemePref},
 };
 
 /// The blocks the SQLite and notebook blocks' editor ids name, by their
@@ -623,6 +632,10 @@ pub struct Tern {
 	/// What only a desktop window runs ([`Desktop`]).
 	#[cfg(desktop)]
 	pub desktop:              Desktop,
+	/// Report performance issue's recording and the Report issue dialog
+	/// ([`report`]).
+	#[cfg(native)]
+	pub report:               report::View,
 	/// The signed-in account's profile picture on its avatars.
 	pub picture:              picture::Picture,
 	/// This window among the process's windows.
@@ -687,6 +700,8 @@ pub struct PhoneUi {
 	pub agent:       phone_agent::Pill,
 	/// The phone's edit menu over a terminal's touch selection.
 	pub term_select: term_select::State,
+	/// Its edit menu over text selected in a chat message.
+	pub chat_select: Option<chat_select::Over>,
 	/// The phone's running, exited and crashed terminal parts: the Stop
 	/// pill, the confirm sheet, the crash bar.
 	pub term_run:    term_run::TermRun,
@@ -697,8 +712,8 @@ pub struct PhoneUi {
 }
 
 /// What only a desktop window runs: updates, managed tools, Send to
-/// cloud, pairing, session links, transfers, reports, the permissions
-/// guide, the quick terminal and the desktop pet.
+/// cloud, pairing, session links, transfers, the permissions guide, the
+/// quick terminal and the desktop pet.
 #[cfg(desktop)]
 #[derive(Default)]
 pub struct Desktop {
@@ -724,13 +739,11 @@ pub struct Desktop {
 	pub cloud_env:     cloud_env::Sheet,
 	/// The Connect from mobile sheet ([`pair`]).
 	pub pair:          pair::Sheet,
-	/// Session links being looked up in the daemon ([`session_link`]).
+	/// Session, pane and tab links being looked up in the daemon
+	/// ([`session_link`]).
 	pub session_links: session_link::Lookups,
 	/// Files moved between this machine and a remote host ([`transfer`]).
 	pub transfers:     transfer::Transfers,
-	/// Report performance issue's recording and the Report issue dialog
-	/// ([`report`]).
-	pub report:        report::View,
 }
 
 /// Input under way: taps, pastes waiting for the host,
@@ -986,6 +999,8 @@ impl Tern {
 			account: account::View::default(),
 			#[cfg(desktop)]
 			desktop: Desktop::default(),
+			#[cfg(native)]
+			report: report::View::default(),
 			picture: picture::Picture::default(),
 			windows: windows::Window::default(),
 			#[cfg(native)]
@@ -1038,6 +1053,9 @@ impl Tern {
 		peek::mount(&mut app);
 		park::mount(&mut app);
 		tabswipe::mount(&mut app);
+		// Ahead of the keyboard's listeners: a tap that only drops a chat
+		// selection moves no keys.
+		chat_select::install(&mut app);
 		softkeys::mount(&mut app);
 		zoom::mount(&mut app);
 		pip::mount(&mut app);
@@ -1239,12 +1257,13 @@ impl Tern {
 		let settings = &self.session.settings;
 		let host = stencil_ui::HostConfig {
 			prefs: stencil_ui::HostPrefs {
-				rubber_band:   settings.overscroll,
-				finger_swipes: !self.is_embed() && settings.three_finger_swipes,
-				smooth_scroll: settings.smooth_scroll,
-				wheel_scale:   settings.wheel_scale(),
-				middle_paste:  settings.middle_paste.pref(),
-				pc_keys:       settings.keyboard() == stencil_termview::Keyboard::Swapped,
+				rubber_band:             settings.overscroll,
+				finger_swipes:           !self.is_embed() && settings.three_finger_swipes,
+				smooth_scroll:           settings.smooth_scroll,
+				wheel_scale:             settings.wheel_scale(),
+				middle_paste:            settings.middle_paste.pref(),
+				pc_keys:                 settings.keyboard() == stencil_termview::Keyboard::Swapped,
+				right_option_as_control: settings.right_option_as_ctrl,
 			},
 			..*self.ui.host_config()
 		};
@@ -1255,8 +1274,12 @@ impl Tern {
 			.reduce_motion
 			.applies(self.system_motion);
 		self.ui.set_reduced_motion(reduce);
+		#[cfg(native)]
+		browser::apply_proxy(self);
 		self.apply_text_snap();
 		self.apply_theme(true);
+		#[cfg(native)]
+		app_icon::sync(self);
 		plugins::sync_css(self);
 		phone::apply(self);
 		let root = self.ui.root();
@@ -1325,6 +1348,19 @@ impl Tern {
 	/// reads pastes itself) and brings the pane's view back to the live end,
 	/// as typing does ([`stencil_termview::Grid::show_input`]).
 	pub fn paste_into(&mut self, pane: u64, text: &str, flavors: Vec<(String, Vec<u8>)>) {
+		self.pasting(pane, |session| session.paste_into(pane, text, flavors));
+	}
+
+	/// Pastes `text`, the caption of files just pasted into pane `pane`, as
+	/// [`Self::paste_into`] does but as no second paste event to a program
+	/// still reading the first ([`Session::paste_caption`]).
+	pub fn paste_caption(&mut self, pane: u64, text: &str) {
+		self.pasting(pane, |session| session.paste_caption(pane, text));
+	}
+
+	/// Runs `paste`, a paste into pane `pane`, after the input its view holds,
+	/// and brings the view back to the live end.
+	fn pasting(&mut self, pane: u64, paste: impl FnOnce(&mut Session)) {
 		self.stage.reclaim_terms(&mut self.session);
 		if let Some(handle) = self.stage.grid_handle(pane) {
 			self.stage.lend_terms(&mut self.session);
@@ -1334,7 +1370,7 @@ impl Tern {
 		composer::send_kept(self, pane);
 		// What a paste does to the composer is the program's to tell.
 		composer::sent(self, pane, tern_surface::EditSent::Other);
-		self.session.paste_into(pane, text, flavors);
+		paste(&mut self.session);
 		if let Some(handle) = self.stage.grid_handle(pane) {
 			let term = self.session.term_or_mirror_mut(pane);
 			handle.with_term(&mut self.ui, term, |grid, doc, term| {
@@ -1577,6 +1613,7 @@ impl Tern {
 		if self.tint != Some(variant) || self.overlay != sheet {
 			self.tint = Some(variant);
 			theme_picker::tint(self, &variant, sheet.as_deref());
+			picker::sync_style(self);
 			self.overlay = sheet;
 			self.session.set_colors(crate::profile::theme(&variant));
 		}
@@ -1614,6 +1651,7 @@ fn input_grid(doc: &Document, node: NodeId) -> Option<GridHandle> {
 /// `stencil-termview`.
 pub(super) fn wire_grid_actions(doc: &mut Document, grid: GridHandle, id: u64) {
 	doc.set_state(grid.root(), GridOwner { id, grid });
+	chat_select::listen(doc, grid.root(), id);
 	doc.on_action::<TermAction>(grid.root(), move |doc, action| {
 		let action = action.clone();
 		// Typing and scrubbing restyle what they touch; the rest may
@@ -1661,7 +1699,15 @@ fn handle_term_action(app: &mut Tern, id: u64, action: TermAction) {
 
 /// A tmux pane mirror's overlay grid opens its host pane's menu.
 fn grid_menu(app: &mut Tern, id: u64, mut menu: GridMenu) {
-	let id = app.session.mirror_host(id).unwrap_or(id);
+	let host = app.session.mirror_host(id);
+	if host.is_none() {
+		// A mirror's commands aren't its host pane's.
+		menu.command = app
+			.stage
+			.grid(&app.ui, id)
+			.and_then(|grid| grid.command_under(&app.ui, menu.y));
+	}
+	let id = host.unwrap_or(id);
 	if term_blocks::sha_menu(app, id, menu.x, menu.y) {
 		return;
 	}
@@ -1709,7 +1755,8 @@ fn grid_holds(doc: &mut Document, root: NodeId, input: Sending<'_>) -> bool {
 
 /// `TermPolicy::take_text`: text typed or committed into the grid that is
 /// not the program's: dropped while a chat's web page has the keyboard,
-/// one character the extra keys hold modifiers for, or the composer's.
+/// one character the extra keys hold modifiers for, a Space accepting the
+/// composer's suggestion on a phone, or the composer's.
 fn grid_text(doc: &mut Document, root: NodeId, text: &str) -> bool {
 	let Some(ctx) = keys::KeyContext::current(doc) else {
 		return false;
@@ -1743,7 +1790,31 @@ fn grid_text(doc: &mut Document, root: NodeId, text: &str) -> bool {
 		});
 		return true;
 	}
-	false
+	text == " " && extrakeys::row_shown(doc) && accept_suggestion(doc, root)
+}
+
+/// Accepts the suggestion omp's empty prompt shows in grid `root` by the
+/// `→` omp takes it with; false when there is none, or a key accepting it
+/// went already ([`tern_surface::View::take_suggestion`]).
+fn accept_suggestion(doc: &mut Document, root: NodeId) -> bool {
+	let Some(&GridOwner { id, grid }) = doc.state::<GridOwner>(root) else {
+		return false;
+	};
+	// A paste on its way fills the prompt first.
+	if window::input_waits(doc, id) {
+		return false;
+	}
+	let taken = grid
+		.with(doc, |_, doc, term| {
+			term
+				.and_then(|term| composer::omp_prompt(term.screen()))
+				.is_some_and(|live| tern_surface::View::take_suggestion(doc, root, live))
+		})
+		.unwrap_or(false);
+	if taken {
+		stencil_termview::press_key(doc, root, stencil_term::Key::Right);
+	}
+	taken
 }
 
 /// Queues input already routed to a terminal behind that pane's pending paste.
@@ -1784,9 +1855,15 @@ fn before_grid_send(doc: &mut Document, root: NodeId, input: Sending<'_>) -> boo
 	grid.with(doc, |_, doc, term| {
 		if let Some(term) = term
 			&& let Some(live) = term.screen().surfaces().live()
-			&& let Some(text) = tern_surface::View::take_kept(doc, root, live)
 		{
-			term.write(text.as_bytes());
+			// Text on its way fills the prompt: a suggestion still drawn there
+			// is none for a Space after it to accept.
+			if !matches!(input, Sending::Key(..)) {
+				tern_surface::View::take_suggestion(doc, root, live);
+			}
+			if let Some(text) = tern_surface::View::take_kept(doc, root, live) {
+				term.write(text.as_bytes());
+			}
 		}
 	});
 	// The summoned stack and the composer show what was sent themselves.
@@ -1985,7 +2062,8 @@ fn routed_link(
 
 /// The built-in handling of link `url` in pane `id` with `mods` held
 /// ([`open_url`]): an in-page `#fragment` the pane's Markdown
-/// heading it names ([`reveal_heading`]), a file in a file block
+/// heading it names ([`reveal_heading`]), the pane or tab a `tern://` link
+/// names ([`jump::follow`]), a file in a file block
 /// (`routes`: through the plugins' `tern.route.open` handlers first), a
 /// folder in the Files pane, a web link in a browser block or the browser
 /// (a remote host's `localhost` through a forwarded port, when
@@ -2011,6 +2089,9 @@ fn follow_link(
 	#[cfg(wasm)]
 	if app.is_embed() {
 		crate::web::embed::open_url(app, url);
+		return;
+	}
+	if jump::follow(app, id, url) {
 		return;
 	}
 	let host = crate::session::hosts::host_of(id);
@@ -2067,7 +2148,7 @@ fn follow_link(
 		}
 		return;
 	}
-	let in_tern = app.session.settings.link_target == LinkTarget::Tern;
+	let in_tern = app.session.settings.link_target.in_tern(url);
 	if browser::is_web(url) && in_tern != (mods.alt && !github_page) {
 		app.session.focus(id);
 		browser::open(app, url);

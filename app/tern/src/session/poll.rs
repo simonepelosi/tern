@@ -61,6 +61,7 @@ impl Session {
 			self.poll_attempts() | self.apply_daemon() | self.poll_plugins() | self.poll_prompts();
 		#[cfg(wasm)]
 		let daemon_changed = self.apply_daemon() | self.poll_prompts();
+		self.hear_fronts();
 		self.flush_canvas();
 		let heard = self.plugin.events.len();
 		// A window out of sight shows none of its panes: frames stop, so
@@ -104,6 +105,17 @@ impl Session {
 		let parsed = self.parse_wake();
 		for pane in &mut self.panes {
 			let Some(term) = pane.term.as_mut() else {
+				// Asleep out of sight: its program stopped, but what it
+				// finished or failed at stays.
+				if pane.hibernated
+					&& matches!(pane.signals.status, AttentionState::Working | AttentionState::Waiting)
+				{
+					self
+						.plugin
+						.events
+						.extend(pane.signals.report(pane.id, AttentionState::Idle));
+					changed = true;
+				}
 				continue;
 			};
 			if held.contains(&hosts::host_of(pane.id)) {
@@ -142,9 +154,13 @@ impl Session {
 				match classified {
 					ShellEvent::HandleVar(var) => {
 						let cleared_omp = matches!(var, HandleVar::OmpSession(None));
+						let cleared_acp = matches!(var, HandleVar::AcpSession(None));
 						pane.commands.handles.apply_var(var);
 						if cleared_omp {
 							pane.agent.listed_omp_session = None;
+						}
+						if cleared_acp {
+							pane.agent.listed_acp_session = None;
 						}
 					},
 					ShellEvent::Bell => {
@@ -185,6 +201,7 @@ impl Session {
 					},
 					ShellEvent::CommandStarted { cmdline, cwd } => {
 						pane.commands.handles.command_started();
+						pane.agent.listed_acp_session = None;
 						self.out.completions.push(Completing::Moved(pane.id));
 						self
 							.plugin
@@ -221,6 +238,7 @@ impl Session {
 					},
 					ShellEvent::CommandFinished { exit_status, .. } => {
 						let _ = pane.commands.handles.command_finished();
+						pane.agent.listed_acp_session = None;
 						self.out.completions.push(Completing::Moved(pane.id));
 						// A program that died mid-work leaves its progress up.
 						pane.commands.reports = false;
@@ -306,6 +324,12 @@ impl Session {
 					ShellEvent::Resume(_) => {},
 					ShellEvent::Status(Update { record, entered, mapped }) => {
 						pane.commands.reports |= record.is_some();
+						// Each state a batch of output went through.
+						let reported = AttentionState::of(record.as_ref().map(|r| r.state));
+						self
+							.plugin
+							.events
+							.extend(pane.signals.report(pane.id, reported));
 						let (state, msg) = record.map_or_default(|r| {
 							let state = r.state;
 							let text = attention::status_text(r);
@@ -485,14 +509,22 @@ impl Session {
 					pane.recover_wake_input();
 				}
 				pane.ended = pane.term.take();
-				pane.commands.running = None;
-				pane.title.clear();
-				pane.signals.progress = None;
+				pane.program_ended();
 				alerts.push(AlertChange::ResolveStatusWait(pane.id));
 				changed = true;
 			} else {
 				changed |= pane.replay_wake_input();
 			}
+			// A screen taken from the daemon (attached, reconnected, woken)
+			// and an exit change the status without an event above. A
+			// sleeping pane's screen keeps the last report of a program that
+			// no longer runs.
+			let state = pane
+				.state()
+				.filter(|state| !(pane.hibernated && state.under_way()));
+			let news = pane.signals.report(pane.id, AttentionState::of(state));
+			changed |= news.is_some();
+			self.plugin.events.extend(news);
 		}
 		#[cfg(native)]
 		self.poll_command_refresh();
@@ -528,7 +560,7 @@ impl Session {
 			if !unsent && self.end_session_on_success(id, status) {
 				continue;
 			}
-			let kept = unsent || self.keeps_open(id);
+			let kept = unsent || (!self.is_terminal_glimpse(id) && self.keeps_open(id));
 			// In sight (drawn in the window that has the keys), the pane's own
 			// card says how it ended: a toast would say it twice.
 			let in_sight = status != 0 && self.window_focused && self.drawn(id);
@@ -614,8 +646,14 @@ impl Session {
 				AlertChange::RefreshStatus(id, alert, detail) => {
 					self.inbox.refresh_status(id, alert, detail);
 				},
-				AlertChange::ResolveStatusWait(id) => self.resolve_status_wait(id),
+				AlertChange::ResolveStatusWait(id) => {
+					self.resolve_wait(id, crate::inbox::Kind::StatusWait);
+				},
 			}
+		}
+		#[cfg(native)]
+		{
+			changed |= self.poll_passwords(focus, &held);
 		}
 		self.exits.save();
 		if clipboard.is_some() {
@@ -635,6 +673,7 @@ impl Session {
 		let git_changed = self.wakes.bus.is_none() && self.poll_git();
 		changed |= git_changed;
 		changed |= self.themes.poll();
+		changed |= self.follow_relay_switch();
 		#[cfg(desktop)]
 		{
 			changed |= self.agents.poll();

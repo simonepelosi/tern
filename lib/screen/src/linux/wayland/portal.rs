@@ -13,6 +13,7 @@
 //! answered while the signals queue up.
 
 use std::{
+	cell::Cell,
 	collections::HashMap,
 	fs,
 	future::{Future, poll_fn},
@@ -117,15 +118,35 @@ pub struct Plan {
 }
 
 impl Plan {
-	/// Whether sessions take input (`RemoteDesktop`).
-	pub const fn remote(&self) -> bool {
-		self.remote.is_some()
-	}
-
 	/// Whether the pointer comes as stream metadata, not in the frames.
 	pub const fn cursor_metadata(&self) -> bool {
 		self.screen_cast >= 2 && self.cursor_mode == CURSOR_METADATA
 	}
+}
+
+/// Who takes a session's input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+	/// The portal, on the `RemoteDesktop` devices the host granted.
+	Portal(u32),
+	/// The compositor itself, if it can: the portal has no remote control to
+	/// ask the host for.
+	Compositor,
+	/// Nobody: the host was asked for remote control and it did not come
+	/// about.
+	Nobody,
+}
+
+/// How a session is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+	/// Remote control, through this version of `RemoteDesktop`.
+	Control(u32),
+	/// The screen alone, for the compositor to take the input
+	/// ([`Access::Compositor`]).
+	Screen,
+	/// The screen alone, to look at.
+	View,
 }
 
 /// A started session.
@@ -134,22 +155,35 @@ pub struct Session {
 	pub path:      OwnedObjectPath,
 	/// The stream shared.
 	pub stream:    Stream,
-	/// The `RemoteDesktop` devices granted; `None` for a `ScreenCast`-only
-	/// session (no input at all).
-	pub devices:   Option<u32>,
+	/// Who takes its input.
+	pub input:     Access,
 	/// The portal shares the host's clipboard with it.
 	pub clipboard: bool,
 }
 
 /// A stream a started session shares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stream {
 	/// Its `PipeWire` node.
-	pub node: u32,
+	pub node:     u32,
 	/// Its size in the compositor's logical coordinates (what input speaks).
-	pub size: Option<(u32, u32)>,
+	pub size:     Option<(u32, u32)>,
+	/// Its place in the compositor's logical coordinates.
+	pub position: Option<(i32, i32)>,
+	/// What the portal calls the output it shows: its connector's name, from
+	/// Hyprland's.
+	pub output:   Option<String>,
 	/// Its `ScreenCast` source type, from portals that say.
-	source:   Option<u32>,
+	pub source:   Option<u32>,
+}
+
+impl Stream {
+	/// Whether it shows a whole monitor, as asked: Hyprland's portal lets the
+	/// host pick a window or a region instead, and says so. `None` from a
+	/// portal that doesn't say.
+	pub fn is_monitor(&self) -> Option<bool> {
+		self.source.map(|source| source == SOURCE_MONITOR)
+	}
 }
 
 /// What `Start` granted.
@@ -273,27 +307,39 @@ impl Portal {
 	/// desktop lacks it: GNOME's under niri; or a `RemoteDesktop`-only
 	/// backend's session reaches a `ScreenCast` backend that never made it:
 	/// Hyprland's), the session is closed and the screen shared alone through
-	/// a `ScreenCast` session, view only.
+	/// a `ScreenCast` session. The compositor may take that one's input only
+	/// if the host was never asked for remote control: a request that ended
+	/// after that leaves the session view only.
 	pub fn start(&self, plan: &Plan) -> Result<Session, Failure> {
+		let asked = Cell::new(false);
 		if let Some(version) = plan.remote {
-			match self.share(plan, Some(version)) {
+			match self.share(plan, Ask::Control(version), &asked) {
 				Err(failure)
 					if view_only_instead(&failure) && !self.status.closing.load(Ordering::Acquire) =>
 				{
 					tracing::warn!(
 						error = %failure,
-						"the desktop portal's remote desktop session failed; sharing view only"
+						"the desktop portal's remote desktop session failed; sharing the screen alone"
 					);
 				},
 				shared => return shared,
 			}
 		}
-		self.share(plan, None)
+		let ask = if plan.target == Target::Monitor && !asked.get() {
+			Ask::Screen
+		} else {
+			Ask::View
+		};
+		self.share(plan, ask, &asked)
 	}
 
-	/// A view-only fallback must not spend or replace a remote-control
-	/// grant. Keep the original file for the host's primary interface.
-	fn share(&self, plan: &Plan, remote: Option<u32>) -> Result<Session, Failure> {
+	/// Starts a session as `ask` says, setting `asked` once the host is asked.
+	/// Each way keeps its own grant ([`token_name`]).
+	fn share(&self, plan: &Plan, ask: Ask, asked: &Cell<bool>) -> Result<Session, Failure> {
+		let remote = match ask {
+			Ask::Control(version) => Some(version),
+			Ask::Screen | Ask::View => None,
+		};
 		let main = if remote.is_some() {
 			REMOTE_DESKTOP
 		} else {
@@ -304,7 +350,7 @@ impl Portal {
 			.tokens
 			.as_deref()
 			.filter(|_| persist)
-			.map(|dir| dir.join(token_name(plan.target, remote.is_none() && plan.remote())));
+			.map(|dir| dir.join(token_name(plan.target, ask)));
 		let (started, (path, stream, clipboard)) =
 			with_restore(file.as_deref(), &self.restore, |restore| {
 				// The source went: neither spend the grant nor ask the host.
@@ -316,14 +362,19 @@ impl Portal {
 				// A rejected selection cannot be repeated on the same session.
 				self.abandon();
 				let path = self.create_session(main)?;
-				let (started, clipboard) = self.select_and_start(plan, remote, &path, restore)?;
+				let (started, clipboard) =
+					self.select_and_start(plan, remote, &path, restore, asked)?;
 				let stream = plan.target.stream(&started)?;
 				Ok((started, (path, stream, clipboard)))
 			})?;
 		Ok(Session {
 			path,
 			stream,
-			devices: remote.map(|_| started.devices),
+			input: match ask {
+				Ask::Control(_) => Access::Portal(started.devices),
+				Ask::Screen => Access::Compositor,
+				Ask::View => Access::Nobody,
+			},
 			clipboard: clipboard && started.clipboard,
 		})
 	}
@@ -335,6 +386,7 @@ impl Portal {
 		remote: Option<u32>,
 		path: &OwnedObjectPath,
 		restore: Option<&str>,
+		asked: &Cell<bool>,
 	) -> Result<(Started, bool), RequestFailure> {
 		let Plan { target, screen_cast, clipboard, cursor_mode, .. } = *plan;
 		let main = if remote.is_some() {
@@ -392,6 +444,7 @@ impl Portal {
 
 		let token = new_token();
 		let options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
+		asked.set(true);
 		let results = self.request(main, "Start", &token, &(path, "", options))?;
 		Ok((parse_start(&results), clipboard))
 	}
@@ -608,10 +661,10 @@ impl Target {
 	/// The stream `started` shares of it. A portal may ignore the source type
 	/// asked for and share something real: that is no virtual display.
 	fn stream(self, started: &Started) -> Result<Stream, Failure> {
-		let stream = *started
-			.streams
-			.first()
-			.ok_or_else(|| Failure::new(FailureKind::Other, stencil_i18n::tr!("portal.no_screen")))?;
+		let stream =
+			started.streams.first().cloned().ok_or_else(|| {
+				Failure::new(FailureKind::Other, stencil_i18n::tr!("portal.no_screen"))
+			})?;
 		if self == Self::Virtual && stream.source.is_some_and(|source| source != SOURCE_VIRTUAL) {
 			return Err(Failure::new(
 				FailureKind::Unsupported,
@@ -926,8 +979,9 @@ fn string_list(value: Option<&OwnedVariant>) -> Vec<String> {
 }
 
 /// What a `Start` answer granted: `streams` (`a(ua{sv})`: node, then
-/// properties with the logical `size` as `(ii)` and the `source_type` as
-/// `u`), `devices` (`u`), `clipboard_enabled` (`b`), `restore_token` (`s`).
+/// properties with the logical `size` and `position` as `(ii)`, the
+/// `source_type` as `u` and the `mapping_id` as `s`), `devices` (`u`),
+/// `clipboard_enabled` (`b`), `restore_token` (`s`).
 fn parse_start(results: &Results) -> Started {
 	let mut started = Started::default();
 	if let Some(Variant::U32(devices)) = results.get("devices").map(|value| unwrap(value)) {
@@ -948,16 +1002,16 @@ fn parse_start(results: &Results) -> Started {
 
 /// One `(ua{sv})` stream.
 fn stream(value: &Variant<'_>) -> Option<Stream> {
-	let Variant::Structure(stream) = unwrap(value) else {
+	let Variant::Structure(fields) = unwrap(value) else {
 		return None;
 	};
-	let [node, properties] = stream.fields() else {
+	let [node, properties] = fields.fields() else {
 		return None;
 	};
 	let Variant::U32(node) = unwrap(node) else {
 		return None;
 	};
-	let (mut size, mut source) = (None, None);
+	let mut stream = Stream { node: *node, ..Stream::default() };
 	if let Variant::Dict(properties) = unwrap(properties) {
 		for (key, value) in properties.iter() {
 			let Variant::Str(key) = unwrap(key) else {
@@ -969,15 +1023,21 @@ fn stream(value: &Variant<'_>) -> Option<Stream> {
 						&& *width > 0
 						&& *height > 0
 					{
-						size = Some((*width as u32, *height as u32));
+						stream.size = Some((*width as u32, *height as u32));
 					}
 				},
-				("source_type", Variant::U32(kind)) => source = Some(*kind),
+				("position", Variant::Structure(pair)) => {
+					if let [Variant::I32(x), Variant::I32(y)] = pair.fields() {
+						stream.position = Some((*x, *y));
+					}
+				},
+				("mapping_id", Variant::Str(id)) => stream.output = Some(id.as_str().to_owned()),
+				("source_type", Variant::U32(kind)) => stream.source = Some(*kind),
 				_ => {},
 			}
 		}
 	}
-	Some(Stream { node: *node, size, source })
+	Some(stream)
 }
 
 /// Only a portal rejection of a selection or Start can be a rejected
@@ -1061,13 +1121,16 @@ fn token_dir() -> Option<PathBuf> {
 }
 
 /// The file of the restore token of sessions sharing `target`. A grant
-/// restores what it was given for, so each target keeps its own.
-const fn token_name(target: Target, view_only_fallback: bool) -> &'static str {
-	match (target, view_only_fallback) {
-		(Target::Monitor, false) => "portal-restore-token",
-		(Target::Monitor, true) => "portal-screencast-restore-token",
-		(Target::Virtual, false) => "portal-virtual-restore-token",
-		(Target::Virtual, true) => "portal-virtual-screencast-restore-token",
+/// restores what it was given for, so each target and way to ask keeps its
+/// own: builds before [`Ask::Screen`] kept view-only grants under the other
+/// two names, and none of those may come back as control.
+const fn token_name(target: Target, ask: Ask) -> &'static str {
+	match (target, ask) {
+		(Target::Monitor, Ask::Control(_)) => "portal-restore-token",
+		(Target::Monitor, Ask::Screen) => "portal-screen-control-restore-token",
+		(Target::Monitor, Ask::View) => "portal-screencast-restore-token",
+		(Target::Virtual, Ask::Control(_)) => "portal-virtual-restore-token",
+		(Target::Virtual, Ask::Screen | Ask::View) => "portal-virtual-screencast-restore-token",
 	}
 }
 
@@ -1153,6 +1216,9 @@ mod tests {
 		shares:    u32,
 		/// Whether it has restore tokens.
 		remembers: bool,
+		/// The `RemoteDesktop` member that fails: a request it ends itself, or
+		/// `version` for a portal without the interface.
+		fails:     Option<&'static str>,
 		/// [`MockPortal::asked`].
 		asked:     flume::Sender<u32>,
 		/// [`MockPortal::closed`].
@@ -1169,7 +1235,7 @@ mod tests {
 		/// Serves connections until the test ends; the portal says it offers
 		/// `available` source types, and has no restore tokens.
 		fn start(available: u32, shares: u32) -> Self {
-			Self::serving(available, shares, false)
+			Self::serving(available, shares, false, None)
 		}
 
 		/// A portal that keeps grants as `xdg-desktop-portal` does: a token
@@ -1177,10 +1243,20 @@ mod tests {
 		/// again once that session's start is answered to a client still
 		/// there.
 		fn remembering() -> Self {
-			Self::serving(SOURCE_MONITOR, SOURCE_MONITOR, true)
+			Self::serving(SOURCE_MONITOR, SOURCE_MONITOR, true, None)
 		}
 
-		fn serving(available: u32, shares: u32, remembers: bool) -> Self {
+		/// [`MockPortal::remembering`], its `RemoteDesktop` failing at `member`.
+		fn failing(member: &'static str) -> Self {
+			Self::serving(SOURCE_MONITOR, SOURCE_MONITOR, true, Some(member))
+		}
+
+		fn serving(
+			available: u32,
+			shares: u32,
+			remembers: bool,
+			fails: Option<&'static str>,
+		) -> Self {
 			let socket = std::env::temp_dir().join(new_token());
 			let tokens = socket.with_added_extension("tokens");
 			let listener = UnixListener::bind(&socket).expect("bus socket");
@@ -1193,6 +1269,7 @@ mod tests {
 				available,
 				shares,
 				remembers,
+				fails,
 				asked: asked_tx,
 				closed: closed_tx,
 				spent: spent_tx,
@@ -1239,7 +1316,6 @@ mod tests {
 				portal,
 				live: Arc::default(),
 				handshake: Some(handshake),
-				remote: plan.remote(),
 				clipboard: None,
 				lines: Lines::default(),
 			}
@@ -1267,7 +1343,7 @@ mod tests {
 
 	/// Answers one client's calls until it leaves.
 	fn serve(mut messages: MessageStream, serving: &Serving) {
-		let Serving { available, shares, remembers, asked, closed, spent, prompted, granted } =
+		let Serving { available, shares, remembers, fails, asked, closed, spent, prompted, granted } =
 			serving;
 		// The grant the session restores.
 		let mut restores = None;
@@ -1278,6 +1354,8 @@ mod tests {
 				continue;
 			}
 			let member = header.member().expect("a method").as_str();
+			let fails = |iface: &str, member: &str| iface == REMOTE_DESKTOP && *fails == Some(member);
+			let failed = fails(header.interface().map_or("", |iface| iface.as_str()), member);
 			let body = message.body();
 			let results = match member {
 				"Hello" => {
@@ -1290,7 +1368,7 @@ mod tests {
 						(SCREEN_CAST, "version") => 3 + u32::from(*remembers),
 						(SCREEN_CAST, "AvailableSourceTypes") => *available,
 						(SCREEN_CAST, "AvailableCursorModes") => CURSOR_EMBEDDED,
-						(REMOTE_DESKTOP, "version") => 1 + u32::from(*remembers),
+						(REMOTE_DESKTOP, "version") if !fails(&iface, &name) => 1 + u32::from(*remembers),
 						(REMOTE_DESKTOP, "AvailableDeviceTypes") => DEVICE_KEYBOARD | DEVICE_POINTER,
 						_ => {
 							let error = "org.freedesktop.DBus.Error.InvalidArgs";
@@ -1310,6 +1388,9 @@ mod tests {
 						panic!("no source types");
 					};
 					asked.send(*types).expect("the test listens");
+					if options.contains_key("restore_token") {
+						let _ = spent.send(());
+					}
 					HashMap::new()
 				},
 				"Close" => {
@@ -1343,7 +1424,7 @@ mod tests {
 			let request =
 				ObjectPath::try_from(format!("{PATH}/request/{}", new_token())).expect("a path");
 			wait(conn.reply(&header, &request)).expect("reply");
-			let starts = *remembers && member == "Start";
+			let starts = *remembers && member == "Start" && !failed;
 			if starts {
 				if restores.take().is_none() {
 					let _ = prompted.send(());
@@ -1351,7 +1432,11 @@ mod tests {
 				std::thread::sleep(STARTING);
 				*granted.lock() = Some("the-grant".to_owned());
 			}
-			let answer = (0_u32, results);
+			let answer = if failed {
+				(2_u32, HashMap::new())
+			} else {
+				(0_u32, results)
+			};
 			let answered =
 				wait(conn.emit_signal(None::<BusName<'_>>, &request, REQUEST, "Response", &answer));
 			if starts && answered.is_err() {
@@ -1398,13 +1483,47 @@ mod tests {
 	fn a_virtual_display_is_asked_for_only_by_name() {
 		let portal = MockPortal::start(SOURCE_MONITOR | SOURCE_VIRTUAL, SOURCE_VIRTUAL);
 		let session = portal.share(Target::of("virtual")).expect("shared");
-		assert_eq!((session.stream.node, session.devices), (42, Some(3)), "with control");
+		assert_eq!((session.stream.node, session.input), (42, Access::Portal(3)), "with control");
 		assert_eq!(portal.asked.try_recv(), Ok(SOURCE_VIRTUAL));
 		let closed = portal.closed.recv_timeout(METHOD_TIMEOUT);
 		assert_eq!(closed, Ok(()), "the display goes with its session");
 		for id in ["portal", "DP-1"] {
 			portal.share(Target::of(id)).expect("shared");
 			assert_eq!(portal.asked.try_recv(), Ok(SOURCE_MONITOR), "{id}");
+		}
+	}
+
+	#[test]
+	fn the_compositor_takes_input_only_where_nobody_was_asked_for_control() {
+		let input = |fails| {
+			let session = MockPortal::failing(fails).share(Target::Monitor);
+			session.expect("the screen alone").input
+		};
+		assert_eq!(input("version"), Access::Compositor, "no RemoteDesktop: Hyprland's");
+		assert_eq!(input("CreateSession"), Access::Compositor, "none behind it: GNOME's under niri");
+		assert_eq!(input("SelectDevices"), Access::Compositor);
+		// The host saw the question, whatever became of it.
+		assert_eq!(input("Start"), Access::Nobody);
+	}
+
+	#[test]
+	fn a_grant_to_look_never_comes_back_as_control() {
+		let portal = MockPortal::failing("version");
+		fs::create_dir_all(&portal.tokens).expect("tokens");
+		// What builds before kept for their view-only sessions.
+		let old = ["portal-restore-token", "portal-screencast-restore-token"];
+		for name in old {
+			fs::write(portal.tokens.join(name), "the-grant").expect("token");
+		}
+		let session = portal.share(Target::Monitor).expect("approved");
+		assert_eq!(session.input, Access::Compositor);
+		assert_eq!(portal.spent.try_iter().count(), 0, "no old grant is offered");
+		assert_eq!(portal.prompted.try_iter().count(), 1, "the host is asked again");
+		// The new grant is remembered on its own.
+		portal.share(Target::Monitor).expect("restored");
+		assert_eq!(portal.spent.try_iter().count(), 1);
+		for name in old {
+			assert_eq!(load_token(&portal.tokens.join(name)).as_deref(), Some("the-grant"));
 		}
 	}
 
@@ -1482,8 +1601,14 @@ mod tests {
 		]));
 		assert_eq!(parse_start(&results), Started {
 			streams:       vec![
-				Stream { node: 61, size: Some((1280, 800)), source: Some(SOURCE_MONITOR) },
-				Stream { node: 62, size: None, source: Some(SOURCE_MONITOR) },
+				Stream {
+					node: 61,
+					size: Some((1280, 800)),
+					position: Some((0, 0)),
+					source: Some(SOURCE_MONITOR),
+					..Stream::default()
+				},
+				Stream { node: 62, source: Some(SOURCE_MONITOR), ..Stream::default() },
 			],
 			devices:       3,
 			clipboard:     true,
@@ -1497,10 +1622,34 @@ mod tests {
 		let streams = vec![(44_u32, HashMap::from([("size", Variant::from((1920_i32, 1080_i32)))]))];
 		let results = over_the_wire(HashMap::from([("streams", Variant::from(streams))]));
 		assert_eq!(parse_start(&results), Started {
-			streams: vec![Stream { node: 44, size: Some((1920, 1080)), source: None }],
+			streams: vec![Stream { node: 44, size: Some((1920, 1080)), ..Stream::default() }],
 			..Started::default()
 		});
 		assert_eq!(parse_start(&Results::new()), Started::default());
+	}
+
+	#[test]
+	fn tells_a_monitor_from_what_hyprland_shares_instead() {
+		// xdg-desktop-portal-hyprland: a monitor by its connector's name, a
+		// window or a region by its source type alone.
+		let shared = |source: u32, name: Option<&str>| {
+			let mut stream = HashMap::from([
+				("position", Variant::from((1920_i32, -200_i32))),
+				("source_type", Variant::from(source)),
+			]);
+			if let Some(name) = name {
+				stream.insert("mapping_id", Variant::from(name));
+			}
+			let streams = vec![(7_u32, stream)];
+			let results = over_the_wire(HashMap::from([("streams", Variant::from(streams))]));
+			parse_start(&results).streams.remove(0)
+		};
+		let monitor = shared(SOURCE_MONITOR, Some("DP-2"));
+		assert_eq!(monitor.is_monitor(), Some(true));
+		assert_eq!((monitor.output.as_deref(), monitor.position), (Some("DP-2"), Some((1920, -200))));
+		assert_eq!(shared(2, None).is_monitor(), Some(false), "a window");
+		assert_eq!(shared(SOURCE_VIRTUAL, None).is_monitor(), Some(false), "a region");
+		assert_eq!(Stream::default().is_monitor(), None, "a portal that doesn't say");
 	}
 
 	#[test]

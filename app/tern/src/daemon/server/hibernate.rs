@@ -2100,6 +2100,7 @@ impl Daemon {
 		p.sent.invalidate(p.seq);
 		p.typed = None;
 		p.password = None;
+		p.front = None;
 		p.last_cpu = None;
 		p.state_dirty = true;
 		cold.kept_shell = kept_shell;
@@ -2455,6 +2456,7 @@ impl Daemon {
 					plugin: None,
 					limits,
 					reopens: None,
+					folder_of: None,
 				};
 				// Only the woken program finds `RESUME_ENV` set: a login shell's
 				// typed line carries it, as a kept shell's does, so neither the
@@ -2703,6 +2705,7 @@ impl Daemon {
 		p.resume_file = resume_file;
 		p.last_cpu = None;
 		p.password = None;
+		p.front = None;
 		p.state_dirty = true;
 		let held = hibernated.pending;
 		self.retire_snapshot(hibernated.snapshot_path);
@@ -3102,6 +3105,8 @@ impl Daemon {
 			moved_to:      None,
 			tmux:          FollowedTmux::default(),
 			password:      None,
+			front:         None,
+			front_due:     false,
 			shadow:        None,
 			cc:            None,
 			limits:        saved.limits,

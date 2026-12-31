@@ -31,7 +31,7 @@ pub(super) fn open(app: &mut Tern, page: Option<usize>, line: Option<u32>, how: 
 		Some(page) => crate::manual::file(&root, page),
 		None => crate::manual::contents(&root),
 	};
-	let open = Open { file: FileRef::local(path), line, col: None, how };
+	let open = Open { file: FileRef::local(path), line: line.map(Into::into), col: None, how };
 	file::open_from(app, open, crate::plugins::Origin::Palette);
 	super::stage::focus_grid(app);
 }

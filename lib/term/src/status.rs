@@ -690,6 +690,10 @@ fn text(value: &[u8], (encoded, decoded): (usize, usize)) -> Option<String> {
 /// Whether `c` is a direction override or another invisible formatting
 /// character that could disguise text shown outside the grid. Joiners stay:
 /// emoji sequences and some scripts need them.
+///
+/// This list is for dropping them from a line the embedder shows.
+/// `stencil_text::is_hidden` is the wider one, for drawing them as markers; a
+/// character added here belongs there too.
 #[must_use]
 pub const fn invisible(c: char) -> bool {
 	matches!(

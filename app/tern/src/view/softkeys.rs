@@ -22,8 +22,9 @@
 //! press what a hardware keyboard's keys would there. It's drawn at
 //! the window's foot on the iOS app and Android alike, whose windows shrink
 //! above the keyboard, phone shell or not ([`super::extrakeys`]); the web
-//! client, whose browser lays the keyboard over the page, has none. While the
-//! focused pane is a chat, `#panel`
+//! client, whose browser lays the keyboard over the page, has none. Where it
+//! shows is Settings › Keyboard › Show key row: by default everywhere. While
+//! the focused pane is a chat, `#panel`
 //! carries `.ph-chat`, and while the user types into a pane `.ph-typing`
 //! ([`sync`]): the phone shell floats a chat's folded composer as a pill over
 //! the home indicator and spreads it to the window's edges over the keyboard
@@ -35,6 +36,9 @@
 //!
 //! A mouse or trackpad pointer (an iPad's) and every desktop keep the
 //! desktop's rules: a press focuses what it lands on, panes take focus back.
+//! There a field keeps the keys whatever a finger taps, for a hardware
+//! keyboard, so on Windows the tap itself asks for the on-screen one, and only
+//! where it types ([`clicked`]).
 
 use serde_json::{Value, json};
 use stencil_math::Vec2;
@@ -47,6 +51,7 @@ use super::{
 	Tern,
 	reactive::{self, Change, Phase, Reaction},
 };
+use crate::settings::ShowKeyRow;
 
 const EXTRA_KEYS: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/extrakeys.css");
 
@@ -58,15 +63,31 @@ const EXTRA_KEYS: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/extrakeys
 const TYPING: &str = "input,textarea,[contenteditable],[role=textbox],[role=searchbox],.sf-types,\
                       [data-keyrow],[data-composer-part],#cmp,[data-role='omp.overlay.console'] \
                       .sf-term-clip";
+/// Of [`TYPING`], the fields and what types into them; the rest holds
+/// controls too.
+const FIELD: &str = "input,textarea,[contenteditable],[role=textbox],[role=searchbox],.sf-types";
+/// Controls: a press acts on them.
+const CONTROL: &str = "button,a,[role=button],.sf-act";
+/// A note open to edit. Its text (`.md`) is narrower and often shorter.
+const NOTE: &str = ".mde.editable";
 /// A pane's surface content over or under its cells: a covering view, a
 /// chat's dock, overlays.
 const SURFACE: &str = ".tv-cover,.tv-dock,.tv-layer";
 /// A pane's scrollbar: any shared `.kit-bar` (grid, editor, PDF, diff, …).
 const SCROLLBAR: &str = ".kit-bar,.tv-bar,.ed-sbar";
 
+/// Whether this desktop has an on-screen keyboard for a finger's tap to ask
+/// for ([`clicked`]).
+const ON_SCREEN: bool = cfg!(any(windows, test));
+
 /// The pane's input policy. The capture phase reads it on the hit grid,
 /// including for panes other than the focused one.
 struct PluginGrid;
+
+/// On such a desktop, whether a finger's press under way types, where that is
+/// plain as it lands: on a text field or what belongs to one (its well, its
+/// label), which may be read-only, and on a scrollbar.
+struct Landed(Option<bool>);
 
 /// One press state for capture, bubble and programmatic focus changes.
 #[derive(Clone, Copy, Default)]
@@ -127,7 +148,7 @@ impl Reaction for SoftKeys {
 	const PHASE: Phase = Phase::Details;
 
 	fn react(app: &mut Tern, _: NodeId, _: &(), _: Change) {
-		if touch_client(app) {
+		if ON_SCREEN || touch_client(app) {
 			for pane in &app.session.panes {
 				let Some(tv) = app
 					.stage
@@ -193,6 +214,10 @@ pub fn mount(app: &mut Tern) {
 		.on_capture(body, EventKind::PointerCancel, |doc, _: &mut Event| scrolled(doc));
 	app.ui.on_capture(body, EventKind::PointerMove, moved);
 	app.ui.on_capture(body, EventKind::PointerUp, released);
+	if ON_SCREEN {
+		app.ui.on_capture(body, EventKind::PointerDown, landed);
+		app.ui.on_capture(body, EventKind::Click, clicked);
+	}
 	super::extrakeys::mount(app);
 }
 
@@ -357,6 +382,46 @@ fn types(doc: &Document, target: NodeId) -> bool {
 		&& doc.closest(target, "button").is_none()
 		&& doc.state::<PluginGrid>(tv).is_none()
 		&& (doc.closest(target, ".tv-block").is_none() || !chat(doc, tv))
+}
+
+/// Whether a finger's tap at `at`, on `target`, asks a desktop for its
+/// on-screen keyboard: where a press [`types`], but not on a control there (a
+/// chat's model, folder and context meter, in its composer), which acts
+/// without typing. In the room around a composer's text and controls, the
+/// nearer of them is what the finger meant. Around a note's text a press lands
+/// on the line there, but left of it selects a block.
+fn asks(doc: &Document, target: NodeId, at: Vec2) -> bool {
+	if let Some(note) = doc.closest(target, NOTE) {
+		return doc.closest(target, "button,.md").is_none()
+			&& doc
+				.query_all_in(note, ".md")
+				.unwrap_or_default()
+				.first()
+				.is_some_and(|&text| at.x >= doc.rect_now(text).raw().x);
+	}
+	if !types(doc, target) {
+		return false;
+	}
+	let field = doc.closest(target, FIELD);
+	let control = doc
+		.closest(target, CONTROL)
+		.is_some_and(|c| !doc.matches(c, FIELD) && doc.closest(c, FIELD) == field);
+	if control || field.is_some() {
+		return !control;
+	}
+	doc.closest(target, ".tv-dock").is_none_or(|dock| {
+		let away = |selector, field| {
+			doc.query_all_in(dock, selector)
+				.unwrap_or_default()
+				.into_iter()
+				.filter(|&n| doc.matches(n, FIELD) == field)
+				.map(|n| doc.rect_now(n).raw())
+				.filter(|r| r.w > 0.0 && r.h > 0.0)
+				.map(|r| at.distance(at.clamp(Vec2::new(r.x, r.y), Vec2::new(r.right(), r.bottom()))))
+				.fold(f32::INFINITY, f32::min)
+		};
+		away(FIELD, true) <= away(CONTROL, false)
+	})
 }
 
 /// Whether grid `tv` shows a chat: a dock (its composer) under the cells.
@@ -529,8 +594,9 @@ fn scrolled(doc: &mut Document) {
 /// go of the field now, so the keyboard goes down once the tap landed on what
 /// the finger touched, and a field its click focuses keeps focus; one that
 /// engaged typing ([`engaging`]) shows it now, the composer opening, unless
-/// it was a long press that selected terminal text ([`selecting`]). The
-/// secondary button a long press's context menu lifts ends no press.
+/// it was a long press that selected text ([`selecting`], a chat's once its
+/// program exited). The secondary button a long press's context menu lifts
+/// ends no press.
 fn released(doc: &mut Document, ev: &mut Event) {
 	if ev.button != PointerButton::Primary {
 		return;
@@ -547,7 +613,7 @@ fn released(doc: &mut Document, ev: &mut Event) {
 		set_press(doc, st);
 		if engaged {
 			crate::view::defer(doc, |app| {
-				if selecting(app) {
+				if selecting(app) || super::chat_select::shown(app) {
 					let mut st = press_state(&app.ui);
 					st.engaged = false;
 					set_press(&mut app.ui, st);
@@ -558,6 +624,39 @@ fn released(doc: &mut Document, ev: &mut Event) {
 		} else {
 			crate::view::defer(doc, follow_focus);
 		}
+	}
+}
+
+/// A finger's press on a desktop (capture): notes whether it types while the
+/// document still tells what field it is for, which it no longer does by the
+/// click ([`clicked`]).
+fn landed(doc: &mut Document, ev: &mut Event) {
+	if ev.pointer.kind != PointerType::Touch || doc.has_class(doc.root(), "tn-touch") {
+		return;
+	}
+	let types = if doc.closest(ev.target, SCROLLBAR).is_some() {
+		Some(false)
+	} else if let PressFocus::Field(field) = doc.input().press_focus() {
+		Some(doc.edit_context(field).is_none_or(|edit| !edit.read_only))
+	} else {
+		None
+	};
+	doc.set_state(doc.body(), Landed(types));
+}
+
+/// A click (capture, before its handlers, which may ask for the keyboard
+/// themselves: [`Document::raise_keyboard`]): on a desktop, a finger's
+/// brings the on-screen keyboard up only where it types, as it [`landed`] or
+/// where it [`asks`] to.
+fn clicked(doc: &mut Document, ev: &mut Event) {
+	if ev.pointer.kind != PointerType::Touch || doc.has_class(doc.root(), "tn-touch") {
+		return;
+	}
+	let landed = doc
+		.take_state::<Landed>(doc.body())
+		.and_then(|landed| landed.0);
+	if !landed.unwrap_or_else(|| asks(doc, ev.target, Vec2::new(ev.x, ev.y))) {
+		doc.forget_tap();
 	}
 }
 
@@ -589,7 +688,7 @@ fn blur_field_doc(doc: &mut Document) {
 /// The focused pane's input has the
 /// keys (a terminal's, or a chat's composer's, which keeps it focused), or
 /// its completion sheet, which they type on in, with nothing covering the
-/// pane.
+/// pane, and the row shows there ([`crate::settings::ShowKeyRow`]).
 pub fn key_row(app: &Tern) -> bool {
 	let Some(grid) = app
 		.session
@@ -598,10 +697,36 @@ pub fn key_row(app: &Tern) -> bool {
 	else {
 		return false;
 	};
+	let wanted = match app.session.settings.show_key_row {
+		ShowKeyRow::Always => true,
+		ShowKeyRow::Terminals => !composing(app),
+		ShowKeyRow::Never => false,
+	};
 	// The welcome (no host yet) covers the panes: no terminal takes keys.
-	!super::phone::greets(app)
+	wanted
+		&& !super::phone::greets(app)
 		&& (grid.focused(&app.ui) || completing(app))
 		&& app.ui.children(grid.cover()).is_empty()
+}
+
+/// Whether the focused pane's keys go to a chat's composer with a +, whose
+/// menu has what the row would ([`super::attach`]).
+///
+/// Whatever else takes them needs the row: a full-screen program run from the
+/// chat (an editor), omp's interactive console, an answer to omp's question,
+/// and the field of a program that has no composer or reads no pastes
+/// ([`super::surface::attaches`]).
+fn composing(app: &Tern) -> bool {
+	let Some(pane) = app.session.focused() else {
+		return false;
+	};
+	!super::extrakeys::full_screen(app)
+		&& pane
+			.term
+			.as_ref()
+			.zip(app.stage.surfaces(pane.id))
+			.and_then(|(term, views)| views.editing(term))
+			.is_some_and(|view| view.composes_with_attach(&app.ui))
 }
 
 /// Whether the completion sheet (`super::complete`) holds focus.
@@ -1031,6 +1156,226 @@ mod tests {
 		app.ui.focus(field);
 		super::resume(&mut app, true);
 		assert!(app.ui.has_class(app.regions.panel, "ph-typing"));
+	}
+
+	/// On a desktop a finger asks for the on-screen keyboard on a chat's
+	/// composer, a terminal's cells and a search field: not on the composer's
+	/// controls, on what the chat said or on the window's.
+	#[test]
+	fn a_desktop_tap_asks_for_the_keyboard_only_to_type() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let body = app.ui.body();
+		let ui = &mut app.ui;
+		let mut text = NodeId::default();
+		let mut model = NodeId::default();
+		let mut folder = NodeId::default();
+		let mut said = NodeId::default();
+		let mut link = NodeId::default();
+		let mut cells = NodeId::default();
+		let mut search = NodeId::default();
+		let mut tab = NodeId::default();
+		ui!(retain ui, body =>
+			<div>
+				<div class="tv">
+					<div class="tv-block">
+						<div ref={&mut said}>"Which files?"</div>
+						<a ref={&mut link}>"a page"</a>
+					</div>
+					<div class="tv-dock">
+						<div class="sf-region sf-dock">
+							<div data-composer-part="composer">
+								<div role="textbox"><span ref={&mut text}>"hi"</span></div>
+								<div ref={&mut model} data-composer-part="model" class="sf-act">"Opus"</div>
+								<div role="button"><span ref={&mut folder}>"~/src"</span></div>
+							</div>
+						</div>
+					</div>
+				</div>
+				<div class="tv"><div ref={&mut cells} class="tv-rows"/></div>
+				<div ref={&mut search} class="sf-act" role="searchbox"/>
+				<button ref={&mut tab}>"omp"</button>
+			</div>
+		);
+		let asks = |node| super::asks(&app.ui, node, Vec2::ZERO);
+		assert!(asks(text), "the composer's text");
+		assert!(asks(cells), "a terminal's cells");
+		assert!(asks(search), "a field that acts on a press too");
+		assert!(!asks(model), "a control of the composer's");
+		assert!(!asks(folder), "a button in it");
+		assert!(!asks(said), "what the chat said");
+		assert!(!asks(link), "a link in it");
+		assert!(!asks(tab), "a tab");
+	}
+
+	/// A composer's controls are smaller than a finger: one that misses the
+	/// model by a little asks for no keyboard, one that misses the text does.
+	#[test]
+	fn a_finger_in_a_composers_room_means_what_is_nearer() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let body = app.ui.body();
+		let ui = &mut app.ui;
+		let mut room = NodeId::default();
+		let mut text = NodeId::default();
+		let mut model = NodeId::default();
+		ui!(retain ui, body =>
+			<div class="tv-dock" style="position:fixed;display:block;left:0;top:0;width:400px;height:200px;z-index:999">
+				<div ref={&mut room} data-composer-part="composer" style="position:absolute;left:20px;top:20px;width:300px;height:100px">
+					<div ref={&mut text} role="textbox" style="position:absolute;left:10px;top:10px;width:280px;height:20px"/>
+					<div ref={&mut model} class="sf-act" style="position:absolute;left:10px;top:60px;width:100px;height:24px"/>
+				</div>
+			</div>
+		);
+		app.render();
+		app.ui.update(1000.0);
+		let text = app.ui.rect(text).raw();
+		let model = app.ui.rect(model).raw();
+		assert_eq!((text.h, model.h), (20.0, 24.0), "laid out");
+		let asks = |x: f32, y: f32| super::asks(&app.ui, room, Vec2::new(x, y));
+		assert!(asks(text.x + 50.0, text.bottom() + 8.0), "just under the text");
+		assert!(asks(model.right() + 150.0, model.y + 12.0), "beside the model, off by itself");
+		assert!(!asks(model.x + 50.0, model.y - 6.0), "just over the model");
+		assert!(!asks(model.x + 50.0, model.bottom() + 8.0), "just under it");
+		assert!(!asks(model.right() + 6.0, model.y + 12.0), "just beside it");
+	}
+
+	/// A field keeps the keys on a desktop as a finger taps a button, and the
+	/// on-screen keyboard stays down, unless what the button does asks for it.
+	#[test]
+	fn a_desktop_button_brings_no_keyboard_of_its_own() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let body = app.ui.body();
+		let ui = &mut app.ui;
+		let mut field = NodeId::default();
+		let mut copy = NodeId::default();
+		let mut paste = NodeId::default();
+		ui!(retain ui, body =>
+			<div>
+				<input ref={&mut field} style="position:fixed;left:20px;top:200px;width:200px;height:30px;z-index:999"/>
+				<button ref={&mut copy} style="position:fixed;left:20px;top:300px;width:200px;height:40px;z-index:999">"Copy"</button>
+				<button ref={&mut paste} style="position:fixed;left:20px;top:400px;width:200px;height:40px;z-index:999">"Paste"</button>
+			</div>
+		);
+		app.ui
+			.on(paste, EventKind::Click, |doc, _| doc.raise_keyboard());
+		app.render();
+		app.ui.update(1000.0);
+
+		assert!(tapped(&mut app, field), "a tap on the field types");
+		assert!(!tapped(&mut app, copy), "a button types nothing");
+		assert!(tapped(&mut app, paste), "its click asked for the keyboard");
+	}
+
+	/// A note's text names no role and a search's glyph lies beside its input,
+	/// yet a finger on them types. A read-only view takes no text, and a
+	/// scrollbar scrolls, a terminal's as an editor's.
+	#[test]
+	fn a_desktop_tap_goes_by_the_field_it_lands_in() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let body = app.ui.body();
+		let ui = &mut app.ui;
+		let mut note = NodeId::default();
+		let mut rail = NodeId::default();
+		let mut glyph = NodeId::default();
+		let mut hex = NodeId::default();
+		let mut track = NodeId::default();
+		ui!(retain ui, body =>
+			<div>
+				<div ref={&mut note} tabindex="0" style="position:fixed;left:20px;top:100px;width:200px;height:60px;z-index:999">
+					<div ref={&mut rail} class="kit-bar ed-sbar has" style="position:absolute;display:block;right:0;top:0;width:14px;height:60px"/>
+				</div>
+				<label style="position:fixed;left:20px;top:200px;width:200px;height:40px;z-index:999">
+					<span ref={&mut glyph} style="position:absolute;left:0;top:0;width:40px;height:40px"/>
+					<input style="position:absolute;left:50px;top:0;width:150px;height:40px"/>
+				</label>
+				<div ref={&mut hex} role="textbox" tabindex="0" style="position:fixed;left:20px;top:300px;width:200px;height:60px;z-index:999"/>
+				<div class="tv" style="position:fixed;left:20px;top:400px;width:200px;height:100px;z-index:999">
+					<div ref={&mut track} class="kit-bar tv-bar has"/>
+				</div>
+			</div>
+		);
+		for (node, read_only) in [(note, false), (hex, true)] {
+			app.ui
+				.set_edit_context(node, Some(EditContext { multiline: true, read_only }));
+		}
+		app.render();
+		app.ui.update(1000.0);
+
+		assert!(tapped(&mut app, note), "a note's text");
+		assert!(tapped(&mut app, glyph), "the label of an input");
+		assert!(!tapped(&mut app, hex), "a read-only view");
+		assert!(!tapped(&mut app, rail), "an editor's scrollbar");
+		assert!(!tapped(&mut app, track), "a terminal's scrollbar");
+	}
+
+	/// Around a note's text a finger lands on a line and types: beside one, or
+	/// under the last. Left of the text it selects a block, on a to-do's box it
+	/// ticks that, and a note open to read takes no text.
+	#[test]
+	fn a_desktop_tap_around_a_notes_text_types() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let body = app.ui.body();
+		let ui = &mut app.ui;
+		let mut note = NodeId::default();
+		let mut text = NodeId::default();
+		let mut todo = NodeId::default();
+		let mut add = NodeId::default();
+		let mut reading = NodeId::default();
+		ui!(retain ui, body =>
+			<div>
+				<div ref={&mut note} class="mde editable" style="position:fixed;left:20px;top:100px;width:400px;height:200px;z-index:999">
+					<div ref={&mut text} class="md" style="position:absolute;left:100px;top:0;width:200px;height:40px">
+						<span ref={&mut todo} role="checkbox" style="position:absolute;left:0;top:0;width:20px;height:20px"/>
+					</div>
+					<button ref={&mut add} style="position:absolute;left:320px;top:0;width:20px;height:20px">"+"</button>
+				</div>
+				<div ref={&mut reading} class="mde" style="position:fixed;left:20px;top:400px;width:400px;height:200px;z-index:999">
+					<div class="md" style="position:absolute;left:100px;top:0;width:200px;height:40px"/>
+				</div>
+			</div>
+		);
+		app.ui
+			.set_edit_context(text, Some(EditContext { multiline: true, read_only: false }));
+		app.render();
+		app.ui.update(1000.0);
+
+		assert!(tapped(&mut app, text), "its text");
+		assert!(tapped(&mut app, note), "under the last line");
+		assert!(tapped_at(&mut app, Vec2::new(380.0, 120.0)), "right of a line");
+		assert!(!tapped_at(&mut app, Vec2::new(60.0, 120.0)), "left of one");
+		assert!(!tapped(&mut app, todo), "a to-do's box");
+		assert!(!tapped(&mut app, add), "a button beside the text");
+		assert!(!tapped(&mut app, reading), "a note open to read");
+	}
+
+	/// Whether a finger's tap on the middle of `node` is told to the host.
+	fn tapped(app: &mut Tern, node: NodeId) -> bool {
+		let at = app.ui.rect(node).raw().center();
+		assert_eq!(app.ui.hit_test(at.x, at.y), Some(node), "the tap lands on it");
+		tapped_at(app, at)
+	}
+
+	/// Whether a finger's tap at `at` is told to the host.
+	fn tapped_at(app: &mut Tern, at: Vec2) -> bool {
+		let Vec2 { x, y } = at;
+		let (kind, button) = (PointerType::Touch, PointerButton::Primary);
+		let pointer = Pointer { kind, id: 1, pressure: 0.5, primary: true, ..Pointer::MOUSE };
+		let mods = Modifiers::default();
+		for ev in [
+			InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods },
+			InputEvent::PointerUp { x, y, button, pointer, mods },
+		] {
+			app.ui.handle_input(ev);
+			app.drain_deferred();
+		}
+		let mut requests = Vec::new();
+		app.ui.drain_host_requests(&mut requests);
+		requests
+			.iter()
+			.any(|r| matches!(r, HostRequest::Tapped(PointerType::Touch)))
 	}
 
 	/// A finger's tap on the scrollbar of a terminal or an editor types

@@ -1,9 +1,9 @@
-# Phone, Latest (chat-actions-11): scrolled back more than a screen into a long chat while omp works on a turn, a centred 44pt glass pill above the working row and the composer, clear of the turn rail, reads "↓ Latest ● turn N" (the live turn, counted from the prompts). A tap glides to the end; nearer than a screen it fades away.
+# Phone, Latest: even less than a screen back, the button sits above the working row and composer.
 size 390 844 3
 phone
 home-indicator 34
 ready
 surface-play "goldens/fixtures/omp-scrollback.jsonl" until s:1#138
-scroll 60
+scroll 10
 wait 500
 shot phone-chat-actions-latest

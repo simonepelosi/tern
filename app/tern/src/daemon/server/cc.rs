@@ -468,6 +468,8 @@ impl Daemon {
 			moved_to: None,
 			tmux: FollowedTmux::default(),
 			password: None,
+			front: None,
+			front_due: false,
 			shadow: None,
 			cc: Some(CcPane { gateway, tmux, gone, bracketed }),
 			limits: None,

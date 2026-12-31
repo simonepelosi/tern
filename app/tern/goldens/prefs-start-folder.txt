@@ -1,5 +1,5 @@
 # Settings › General › Tabs and splits: New tabs start in (Current directory, Start folder) and the
-# Start folder field, empty (home) with its folder picker.
+# separately named Global start folder field, empty (home) with its folder picker.
 ready
 prefs general
 prefs search "start folder"

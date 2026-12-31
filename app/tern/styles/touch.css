@@ -13,12 +13,15 @@
 
 @layer defaults;
 
+html:is(.tn-phone, .tn-touch, .win-tablet) {
+	--tp-ctl: 44px;
+}
+
 @scope (:root:is(.tn-phone, .tn-touch)) {
 	:scope:is(html) {
-		/* a row, a two-line row, a control's least side (Apple's 44pt) */
+		/* a row and a two-line row */
 		--tp-row: 44px;
 		--tp-row-lg: 56px;
-		--tp-ctl: 44px;
 		/* iOS's type ladder: the bar's title, body (a row's label), a row's
 	   value or second line, footnote, caption; nothing under 11 */
 		--tp-title: 17px;
@@ -113,6 +116,15 @@
 				line-height: var(--tp-text-lh);
 				letter-spacing: -0.02em;
 				.ico {
+					width: 20px;
+					height: 20px;
+				}
+			}
+			/* a control row's icon and label keep the items' columns */
+			.mi-row:not(.bare) {
+				gap: 6px 12px;
+				padding-inline-start: 16px;
+				> .mi-lead .ico {
 					width: 20px;
 					height: 20px;
 				}

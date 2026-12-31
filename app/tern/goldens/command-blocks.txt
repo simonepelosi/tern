@@ -2,7 +2,7 @@
 # the next, pipelines and `&&` lists included. Under the pointer a block shows its toolbar at the
 # right end of its prompt's row: exit status and duration, Copy command, Copy output and, for output
 # longer than the screen, Fold (command-blocks-folded: its middle behind a marker, the button now
-# Unfold). With the prompt above the view the toolbar stays at the view's top
+# Unfold). With the prompt above the view the toolbar stays at the view's top, led by the command
 # (command-blocks-pinned).
 ready
 carly tool lua {"code":"cx.settings:set_many({command_blocks = true}); return cx.settings:get('command_blocks')"}

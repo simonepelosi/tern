@@ -116,7 +116,14 @@
 		}
 		/* Tern's own window controls (html.csd, tabs.css) take the far end */
 		&.csd:not(.tabs-v) #tabbar {
-			padding-right: calc(112px / var(--tn-zoom, 1));
+			padding-right: calc(var(--tn-csd-end) / var(--tn-zoom, 1));
+		}
+		@media (max-width: 600px) {
+			/* The trailing caption buttons already take their space; give
+			   the active tab the leading space reserved for traffic lights. */
+			&.csd.win-tablet:not(.tabs-v) #tabbar {
+				padding-left: calc(12px / var(--tn-zoom, 1));
+			}
 		}
 	}
 
@@ -137,6 +144,10 @@
 			width: 15px;
 			height: 15px;
 			color: inherit;
+		}
+		.tn-tc {
+			width: 9px;
+			height: 9px;
 		}
 		&:hover {
 			color: var(--t1);
@@ -315,11 +326,6 @@
 		.tb-add {
 			margin-left: auto;
 		}
-		/* the head reads as a title bar does: the session and its tools, then the account at the end */
-		#tabbar .tn-peers {
-			order: 2;
-			margin-left: 2px;
-		}
 		#panel {
 			left: 0;
 		}
@@ -365,11 +371,19 @@
 		}
 	}
 
-	/* the foot: a gear for Preferences, then the filter as a well */
+	/* the foot: a gear for Preferences, the inbox bell, then the filter as a
+   well. Restart to update and Send to cloud sit above that row and match
+   the filter's height and corners. */
 	:scope {
+		#sidebar .tn-vt-foot {
+			margin: 6px 0 0;
+			> button {
+				height: 28px;
+				border-radius: var(--ctl-r);
+			}
+		}
 		.tn-vt-find {
 			height: 28px;
-			margin: 6px 0 0;
 			padding: 0;
 			gap: 6px;
 			background: none;
@@ -417,7 +431,7 @@
 			box-shadow: inset 0 0 0 1px var(--l1);
 		}
 	}
-	/* under them the inbox bell (inbox.rs foot_badge): the column's head row,
+	/* the foot's inbox bell (inbox.rs foot_badge): the column's head row,
    which the titlebar shrinks to, has no room for the bar's */
 	:scope.tabs-v {
 		#tabbar .tn-ib-badge {
@@ -426,10 +440,9 @@
 		#sidebar .tn-ib-foot {
 			display: inline-flex;
 			flex: none;
-			align-self: flex-start;
 			width: 28px;
 			height: 28px;
-			margin: 6px 0 0;
+			margin: 0;
 			align-items: center;
 			justify-content: center;
 			border-radius: 8px;

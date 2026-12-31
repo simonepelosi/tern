@@ -6,6 +6,19 @@
 //! It uses Tern's relay ([`default_infra`]) unless a test hook
 //! ([`use_relay`]) says otherwise.
 //!
+//! [`Settings::relay`](crate::settings::Settings::relay) ([`allowed`]) says
+//! whether this machine may use a relay at all. Off, [`infra`] names none, so
+//! no client is made, warmed or probed; one already made stops, its
+//! connections closing so their links reconnect by direct ways. No STUN
+//! server or router is asked either: only that client and a relayed service
+//! ask them.
+//!
+//! A running client or service learns of a change without polling
+//! ([`changed_from`]): from a watch on `settings.json` (macOS, Linux and
+//! Windows) and from this process's own saves ([`settings_changed`]). Where
+//! the file cannot be watched, a change made elsewhere applies at the next
+//! dial or start.
+//!
 //! A connection made through the relay moves to a direct path once one
 //! answers (the host advertises its addresses after login; `stencil_net`'s
 //! `direct`), and the direct address it moved to is remembered beside
@@ -15,9 +28,14 @@
 //! The client is made on first use, or ahead of it ([`warm`]) as soon as
 //! the app knows it will dial a host through the relay.
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use std::sync::Arc;
 use std::{
-	path::PathBuf,
-	sync::atomic::{AtomicBool, Ordering},
+	path::{Path, PathBuf},
+	sync::{
+		LazyLock,
+		atomic::{AtomicBool, Ordering},
+	},
 	time::Duration,
 };
 
@@ -30,6 +48,7 @@ use stencil_net::{
 	relay::{RelayError, RelayIdentity, RelayLink, RelayTarget, Relaying},
 	tls,
 };
+use tokio::sync::watch;
 use ureq::http::HeaderValue;
 
 use super::addresses;
@@ -84,13 +103,187 @@ pub(super) enum DialError {
 	Stopped,
 }
 
-/// The process's client, once made.
+/// The process's client, once made, while the setting allows one.
 static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
 
 /// Tern's relay: the node route (`/node`) of the omp relay service (the
 /// platform repo's `apps/relay`). Until that route is deployed, a node on
 /// the default configuration keeps redialing it quietly in the background.
 const RELAY: &str = "https://my.omp.sh";
+
+/// How long changes to the settings have to be quiet before they are acted
+/// on: a burst of writes, or a file read half written, counts as what it ends
+/// as.
+const SETTLE: Duration = Duration::from_millis(300);
+
+/// How long a stopped client waits for its connections' closes to go out.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// Sent whenever the settings may have changed ([`settings_changed`]).
+static CHANGED: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::new(()));
+
+/// The folder whose `settings.json` decides, in place of the configuration
+/// directory, when the test hook ([`use_settings`]) names one.
+static SETTINGS: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// [`Settings::relay`](crate::settings::Settings::relay) as the file has it
+/// now; a save still queued counts once written ([`settings_changed`]).
+pub(super) fn allowed() -> bool {
+	let dir = SETTINGS.lock().clone().or_else(crate::settings::config_dir);
+	dir.is_none_or(|dir| Settings::saved_relay_in(&dir))
+}
+
+/// The relay `--relay value` names: none for `none`.
+///
+/// # Errors
+/// `value` is neither `none` nor a URL.
+#[cfg(desktop)]
+pub(super) fn named(value: &str) -> Result<Infra, url::ParseError> {
+	if value == "none" {
+		Ok(Infra::none())
+	} else {
+		value.parse().map(Infra::relay)
+	}
+}
+
+/// What an installed service's `--relay value` names, trusting its
+/// `--relay-ca` file `ca` for it: one that names nothing usable is no relay.
+#[cfg(desktop)]
+pub(super) fn of_installed(value: &str, ca: Option<&Path>) -> Infra {
+	let mut infra = named(value).unwrap_or_else(|_| Infra::none());
+	if let (Some(target), Some(ca)) = (&mut infra.relay, ca) {
+		// A file the service cannot use either leaves the relay untrusted.
+		target.ca = super::serve::relay_ca(ca).ok();
+	}
+	infra
+}
+
+/// The settings may have changed: this process saved or reloaded them, or
+/// their file changed.
+pub fn settings_changed() {
+	CHANGED.send_replace(());
+}
+
+/// Resolves once [`allowed`] settles on something other than `was`, the value
+/// the caller's client or service was built from.
+pub(super) async fn changed_from(was: bool) {
+	// Watched before the value is compared, so no change falls in between.
+	let changes = CHANGED.subscribe();
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	let _watch = watch_file(settings_changed);
+	settled_from(was, changes).await;
+}
+
+/// [`changed_from`], told of changes by `changes` alone.
+async fn settled_from(was: bool, mut changes: watch::Receiver<()>) {
+	loop {
+		if allowed() != was {
+			while matches!(tokio::time::timeout(SETTLE, changes.changed()).await, Ok(Ok(()))) {}
+			if allowed() != was {
+				return;
+			}
+		}
+		// [`CHANGED`] is never dropped.
+		if changes.changed().await.is_err() {
+			std::future::pending::<()>().await;
+		}
+	}
+}
+
+/// Watches `settings.json`, calling `changed` at each change, until
+/// dropped.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn watch_file(changed: impl Fn() + Send + 'static) -> Option<stencil_os::watch::FileWatch> {
+	let path = SETTINGS
+		.lock()
+		.as_ref()
+		.map(|dir| dir.join("settings.json"))
+		.or_else(crate::settings::file)?;
+	let watch = stencil_os::watch::files(SETTLE / 4, move |_| changed())
+		.inspect_err(|error| {
+			tracing::warn!(
+				error = %error,
+				"cannot watch the settings: the relay setting applies at the next dial or start"
+			);
+		})
+		.ok()?;
+	watch.add(&path);
+	Some(watch)
+}
+
+/// A window's watch on `settings.json`, whose relay switch it follows.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub struct Switch {
+	/// What was read off the window's thread.
+	seen:   Arc<Seen>,
+	/// The watch.
+	_watch: Option<stencil_os::watch::FileWatch>,
+}
+
+/// What a [`Switch`]'s reads leave for its window.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[derive(Default)]
+struct Seen {
+	/// Held from a read to its store, so the newest read is stored last.
+	reading: Mutex<()>,
+	/// What the file said, until the window takes it, and the switches it
+	/// includes ([`crate::settings::relay_turns`] before the read).
+	value:   Mutex<Option<(Option<u64>, bool)>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+impl Switch {
+	/// Watches the file, reading it at each change and then waking `wake`.
+	pub(crate) fn new(wake: stencil_thread::Wake) -> Self {
+		let seen = Arc::<Seen>::default();
+		let look = {
+			let seen = Arc::clone(&seen);
+			move || {
+				let reading = seen.reading.lock();
+				let turns = crate::settings::relay_turns();
+				let on = allowed();
+				*seen.value.lock() = Some((turns, on));
+				drop(reading);
+				wake.wake();
+			}
+		};
+		let watch = watch_file(look.clone());
+		// Looked at once: the file may have changed since it was loaded.
+		if let Err(error) =
+			stencil_thread::Builder::new("tern-relay-look", stencil_thread::Qos::User).spawn(look)
+		{
+			tracing::warn!(error = %error, "cannot read the relay setting");
+		}
+		Self { seen, _watch: watch }
+	}
+
+	/// What the file said, when it was read since the last look. A read that
+	/// a switch of this process's own outdates, or that saw the file without
+	/// one, is dropped: the switch's write brings the next.
+	pub(crate) fn moved(&self) -> Option<bool> {
+		let (turns, on) = self.seen.value.lock().take()?;
+		(turns.is_some() && turns == crate::settings::relay_turns()).then_some(on)
+	}
+}
+
+/// Refuses what only the relay can reach (a cloud machine) while the setting
+/// is off, before anything is created or resumed. Blocks.
+///
+/// # Errors
+/// What to tell the user.
+#[cfg(desktop)]
+pub fn cloud_gate() -> Result<(), String> {
+	allowed().ok_or_else(|| stencil_i18n::tr!("daemon.remote_relay.cloud_needs_relay").into_owned())
+}
+
+/// Asks the process's relay client, if made, to prove its link and refresh
+/// its NAT discovery now.
+pub(super) fn check() {
+	if let Some(client) = CLIENT.try_lock().and_then(|slot| slot.clone()) {
+		client.link.check();
+		client.punch.refresh();
+	}
+}
 
 /// Tern's relay ([`RELAY`]), through the environment's proxy: where clients
 /// dial hosts by endpoint id and `tern remote serve` links by default.
@@ -144,8 +337,11 @@ pub(super) fn warm(needed: impl FnOnce() -> bool + Send + 'static) {
 }
 
 /// The relay this process dials through and how it reaches it: Tern's, or
-/// the test hook's.
+/// the test hook's; none while the setting is off.
 pub(super) fn infra() -> Infra {
+	if !allowed() {
+		return Infra::none();
+	}
 	OVERRIDE.lock().clone().unwrap_or_else(default_infra)
 }
 
@@ -156,21 +352,22 @@ pub(super) fn user_agent() -> HeaderValue {
 
 /// The process's client: made on first use (a fresh identity, no server
 /// role), on a thread and runtime of its own; later links and reconnects
-/// share it. Blocks until it is bound.
+/// share it. Turning the setting off stops it, closing its connections; the
+/// next call once it is on makes another. Blocks until it is bound.
 ///
 /// # Errors
 /// When it cannot be made (tried again next time), or no relay is
-/// configured.
+/// configured or allowed.
 pub(super) fn client() -> Result<Client, String> {
 	let _span = tracing::debug_span!("relay_client").entered();
-	let mut slot = CLIENT.lock();
-	if let Some(client) = &*slot {
-		return Ok(client.clone());
-	}
 	let infra = infra();
 	let Some(target) = infra.relay.clone() else {
 		return Err(String::from("no relay configured"));
 	};
+	let mut slot = CLIENT.lock();
+	if let Some(client) = &*slot {
+		return Ok(client.clone());
+	}
 	let identity = RelayIdentity::ephemeral().map_err(|e| e.to_string())?;
 	let (tx, rx) = flume::bounded(1);
 	stencil_thread::Builder::new("tern-relay", stencil_thread::Qos::User)
@@ -192,22 +389,34 @@ pub(super) fn client() -> Result<Client, String> {
 					proxy: infra.proxy.clone(),
 					user_agent: Some(user_agent()),
 				};
-				let made = bind(relaying).map(|(link, direct, punch)| Client {
+				let bound = match bind(relaying) {
+					Ok(bound) => bound,
+					Err(error) => {
+						tracing::warn!(error = %error, "cannot start the relay client");
+						let _ = tx.send(Err(error));
+						return;
+					},
+				};
+				let (punch::Bound { endpoint, direct, punch, .. }, link) = bound;
+				tracing::info!("relay client started");
+				let _ = tx.send(Ok(Client {
 					runtime: tokio::runtime::Handle::current(),
-					link,
+					link: link.clone(),
 					direct,
-					punch,
+					punch: punch.clone(),
 					infra,
-				});
-				match &made {
-					Ok(_) => tracing::info!("relay client started"),
-					Err(error) => tracing::warn!(error = %error, "cannot start the relay client"),
-				}
-				let serving = made.is_ok();
-				let _ = tx.send(made);
-				if serving {
-					std::future::pending::<()>().await;
-				}
+				}));
+				changed_from(true).await;
+				// The link goes first, so nothing more is said to the relay.
+				// The slot is this client's: only its thread empties it.
+				*CLIENT.lock() = None;
+				link.stop();
+				punch.stop();
+				// The connections made here close, and their links reconnect by
+				// their direct ways.
+				tracing::info!("relay client stopped: the relay is off");
+				endpoint.close(noq::VarInt::from_u32(0), b"relay off");
+				let _ = tokio::time::timeout(CLOSE_WAIT, endpoint.wait_idle()).await;
 			});
 		})
 		.map_err(|e| e.to_string())?;
@@ -276,9 +485,9 @@ pub fn use_stun_servers(settings: &Settings) {
 /// An endpoint on a fresh port of every address (IPv6 dual-stack, IPv4
 /// when that fails), linked to the relay `relaying` names, its direct paths
 /// advertising this host's addresses.
-fn bind(relaying: Relaying) -> Result<(RelayLink, Direct, Puncher), String> {
+fn bind(relaying: Relaying) -> Result<(punch::Bound, RelayLink), String> {
 	let socket = stencil_net::live::bind_dual_stack_udp(0).map_err(|e| e.to_string())?;
-	let punch::Bound { link, direct, punch, .. } = punch::bind(
+	let bound = punch::bind(
 		socket,
 		tls::endpoint_config(),
 		None,
@@ -287,8 +496,11 @@ fn bind(relaying: Relaying) -> Result<(RelayLink, Direct, Puncher), String> {
 		punch_config(),
 	)
 	.map_err(|e| e.to_string())?;
-	let link = link.ok_or_else(|| String::from("no relay link"))?;
-	Ok((link, direct, punch))
+	let link = bound
+		.link
+		.clone()
+		.ok_or_else(|| String::from("no relay link"))?;
+	Ok((bound, link))
 }
 
 /// Connects `client` to the host whose endpoint id is `id` with `config`
@@ -361,6 +573,14 @@ fn follow(id: NodeId, conn: &Conn, memo: PathBuf) {
 	});
 }
 
+/// Test hook, not part of the interface: this process reads
+/// [`Settings::relay`](crate::settings::Settings::relay) from
+/// `settings.json` in `dir`, not from the user's configuration directory.
+#[doc(hidden)]
+pub fn use_settings(dir: &Path) {
+	*SETTINGS.lock() = Some(dir.to_path_buf());
+}
+
 /// Test hook, not part of the interface: this process dials through the
 /// relay at `url` in place of Stencil's, trusting `ca` (a DER certificate,
 /// a test relay's self-signed one) for it when given, reached through the
@@ -376,4 +596,38 @@ pub fn use_relay(url: &str, ca: Option<&[u8]>) -> Result<(), String> {
 	let infra = Infra { relay: Some(RelayTarget { url, ca }), proxy: ProxyMode::Environment };
 	*OVERRIDE.lock() = Some(infra);
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Told of changes by this process alone (no file watch), a client or
+	/// service acts on what the setting settles at: not at all for a switch
+	/// turned back at once.
+	#[test]
+	fn a_change_is_acted_on_once_it_settles() {
+		let dir = tempfile::tempdir().expect("tmp");
+		use_settings(dir.path());
+		let set = |on: bool| {
+			std::fs::write(dir.path().join("settings.json"), format!(r#"{{"relay":{on}}}"#))
+				.expect("settings");
+			settings_changed();
+		};
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.expect("runtime");
+		runtime.block_on(async {
+			let mut changed = std::pin::pin!(settled_from(true, CHANGED.subscribe()));
+			set(false);
+			set(true);
+			let early = tokio::time::timeout(SETTLE * 3, &mut changed).await;
+			assert!(early.is_err(), "it ended where it began");
+			set(false);
+			tokio::time::timeout(Duration::from_secs(10), changed)
+				.await
+				.expect("off for good");
+		});
+	}
 }

@@ -338,6 +338,9 @@ fn unpeek(app: &mut Tern) {
 	let Some(mut o) = app.phone_ui.peek.open.take() else {
 		return;
 	};
+	if let Some(pane) = o.pane {
+		super::chat_select::left(app, pane);
+	}
 	put_back(&mut app.ui, &mut o, &app.stage);
 	app.render();
 }
@@ -365,7 +368,7 @@ fn follow(app: &mut Tern) {
 }
 
 /// Switch: the peeked pane becomes the tab's shown pane.
-fn switch(app: &mut Tern) {
+pub(super) fn switch(app: &mut Tern) {
 	let Some(pane) = peeked(app) else {
 		return;
 	};
@@ -377,7 +380,7 @@ fn switch(app: &mut Tern) {
 /// The peeked pane's last command output (a terminal's, by its shell's
 /// prompt marks), trailing blank lines dropped.
 fn last_output(app: &Tern) -> Option<String> {
-	let term = app.session.pane(peeked(app)?)?.term.as_ref()?;
+	let term = app.session.pane(peeked(app)?)?.navigable()?;
 	let out = term.screen().command_output(CommandOutput::LastNonEmpty)?;
 	let out = out.trim_end();
 	(!out.trim().is_empty()).then(|| out.to_owned())

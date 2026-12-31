@@ -250,6 +250,8 @@ impl Daemon {
 					say(CarlyReply::Elsewhere);
 					return;
 				}
+				// The old holder's microphone and speaker go with it.
+				hosted.worker.drop_voice();
 				if let Some(old) = self.clients.get(&hosted.holder.0) {
 					send_omp(&old.conn.tx, hosted.holder.1, &OmpReply::Agent(CarlyReply::Taken));
 				}
@@ -376,6 +378,8 @@ impl Daemon {
 				continue;
 			}
 			hosted.worker.set_lease(false);
+			// The call's microphone and speaker went with the holder.
+			hosted.worker.drop_voice();
 			// Only what was dropped while parked loses a resume: start the
 			// parked backlog from what the live one kept.
 			let mut backlog = park::Backlog::new(CARLY_BACKLOG);

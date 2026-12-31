@@ -76,7 +76,7 @@ impl Daemon {
 /// # Errors
 /// There is no cache folder (no home), or the folder or file can't be
 /// written.
-fn save(png: &[u8]) -> io::Result<PathBuf> {
+pub(crate) fn save(png: &[u8]) -> io::Result<PathBuf> {
 	let dir = Env::current()
 		.cache_dir("Tern")
 		.ok_or_else(|| {

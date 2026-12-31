@@ -1,0 +1,23 @@
+# Right-to-left terminal rows: Arabic, Hebrew and Persian words join and read
+# right to left, while LTR words, numbers, paths, box borders, wide cells and
+# colors keep their columns. Selection, Copy, Find and IME composition follow
+# the drawn columns.
+size 1100 700
+ready
+run "clear; printf '%b\\n' 'السلام عليكم — مرحبا' 'שלום src/main.rs' 'پژوهش 123abc' '│ אב │ x │ גד. │' '\\e[31mمرح\\e[32mبا\\e[0m لا' 'אב 日本 🙂' 'שלום עולם مرحبا بالعالم السلام عليكم پژوهش 123abc שלום src/main.rs שלום עולם مرحبا بالعالم السلام عليكم پژوهش 123abc שלום src/main.rs שלום עולם مرحبا بالعالم السلام عليكم پژوهش 123abc שלום src/main.rs שלום עולם مرحبا بالعالم السلام عليكم پژوهش 123abc שלום src/main.rs שלום עולם مرحبا بالعالم السلام عليكم پژوهش 123abc שלום src/main.rs שלום עולם مرحبا بالعالم السلام عليكم پژوهش 123abc שלום src/main.rs שלום עולם مرحبا بالعالم السلام عليكم پژوهش 123abc שלום src/main.rs שלום עולם مرحبا بالعالم السلام عليكم پژوهش 123abc שלום src/main.rs '"
+shot terminal-bidi-rows
+key Meta+a
+shot terminal-bidi-selected
+freeze-anims
+copy
+motion-at 120
+shot terminal-bidi-copied
+thaw
+find "אב"
+shot terminal-bidi-find
+key Escape
+type "echo "
+preedit "אבג"
+wait 100
+shot terminal-bidi-composition
+preedit ""

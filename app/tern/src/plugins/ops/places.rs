@@ -26,7 +26,9 @@ pub fn sessions(app: &Tern, caps: &Caps) -> Value {
 	page(
 		app.session.spaces.iter().map(|space| {
 			json!({
-				"id": space.id, "name": space.name, "host": hosts::host_of(space.id),
+				"id": space.id, "name": space.name,
+				"color": space.color.map(crate::session::TabColor::key),
+				"host": hosts::host_of(space.id),
 				"current": space.id == app.session.space, "locked": space.locked,
 				"note": space.note, "tabs": app.session.space_tabs(space.id).len(),
 			})

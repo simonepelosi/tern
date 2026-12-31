@@ -381,21 +381,22 @@ echo "$spec" > "$package/dist/index.js"
 
 		fn agent(version: &str) -> Agent {
 			Agent {
-				id:        "fake".to_owned(),
-				name:      "Fake".to_owned(),
-				cli:       None,
-				cli_path:  None,
-				launch:    Launch::Npm {
+				id:         "fake".to_owned(),
+				name:       "Fake".to_owned(),
+				cli:        None,
+				cli_path:   None,
+				launch:     Launch::Npm {
 					package: "@scope/fake-acp".to_owned(),
 					version: version.to_owned(),
 					cli_env: "FAKE_CLI",
 				},
-				source:    crate::catalog::Source::BuiltIn,
-				version:   None,
-				icon:      crate::catalog::AgentIcon::None,
-				installed: None,
-				available: true,
-				typed:     true,
+				source:     crate::catalog::Source::BuiltIn,
+				version:    None,
+				icon:       crate::catalog::AgentIcon::None,
+				installed:  None,
+				available:  true,
+				typed:      true,
+				host_tools: true,
 			}
 		}
 

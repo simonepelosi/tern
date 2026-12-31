@@ -53,26 +53,40 @@ pub fn class_icons() -> (HICON, HICON) {
 /// app icon the window keeps its class icons.
 pub struct WindowIcons {
 	/// The large icon (Alt+Tab, the taskbar button).
-	large: Cell<HICON>,
+	large:        Cell<HICON>,
 	/// The small icon (the title bar).
-	small: Cell<HICON>,
+	small:        Cell<HICON>,
+	/// Optional runtime PNG override set via `Host::set_app_icon`.
+	override_png: Cell<Option<&'static [u8]>>,
 }
 
 impl WindowIcons {
 	/// No icons yet.
 	pub const fn new() -> Self {
-		Self { large: Cell::new(ptr::null_mut()), small: Cell::new(ptr::null_mut()) }
+		Self {
+			large:        Cell::new(ptr::null_mut()),
+			small:        Cell::new(ptr::null_mut()),
+			override_png: Cell::new(None),
+		}
 	}
 
 	/// Gives `hwnd` icons for its current DPI, destroying those they replace.
 	pub fn update(&self, hwnd: HWND) {
-		if app_identity().icon.is_none() {
+		let custom = self.override_png.get();
+		if custom.is_none() && app_identity().icon.is_none() {
 			return;
 		}
 		// SAFETY: plain query of this window.
 		let dpi = unsafe { GetDpiForWindow(hwnd) };
-		set(hwnd, ICON_BIG, &self.large, SM_CXICON, dpi);
-		set(hwnd, ICON_SMALL, &self.small, SM_CXSMICON, dpi);
+		set(hwnd, ICON_BIG, &self.large, SM_CXICON, dpi, custom);
+		set(hwnd, ICON_SMALL, &self.small, SM_CXSMICON, dpi, custom);
+	}
+
+	/// Replaces `hwnd`'s window and taskbar icon with `png` (`None` restores
+	/// the app identity's bundled icon).
+	pub fn set_override(&self, hwnd: HWND, png: Option<&'static [u8]>) {
+		self.override_png.set(png.filter(|bytes| !bytes.is_empty()));
+		self.update(hwnd);
 	}
 
 	/// Returns `hwnd` to its class icons and destroys the window's own (the
@@ -92,12 +106,23 @@ impl WindowIcons {
 	}
 }
 
-/// Sets `hwnd`'s `kind` icon to the app's at `metric` for `dpi`, kept in
-/// `slot` (destroying the one it replaces).
-fn set(hwnd: HWND, kind: u32, slot: &Cell<HICON>, metric: SYSTEM_METRICS_INDEX, dpi: u32) {
+/// Sets `hwnd`'s `kind` icon to `custom` (or the app's bundled icon) at
+/// `metric` for `dpi`, kept in `slot` (destroying the one it replaces).
+fn set(
+	hwnd: HWND,
+	kind: u32,
+	slot: &Cell<HICON>,
+	metric: SYSTEM_METRICS_INDEX,
+	dpi: u32,
+	custom: Option<&'static [u8]>,
+) {
 	// SAFETY: plain system metric query.
 	let side = unsafe { GetSystemMetricsForDpi(metric, dpi) };
-	let Some(icon) = create(side) else {
+	let icon = match custom {
+		Some(bytes) => create_from_bytes(bytes, side),
+		None => create(side),
+	};
+	let Some(icon) = icon else {
 		return;
 	};
 	// SAFETY: sets this window's icon; the window doesn't own it.
@@ -114,6 +139,12 @@ fn set(hwnd: HWND, kind: u32, slot: &Cell<HICON>, metric: SYSTEM_METRICS_INDEX, 
 fn create(side: i32) -> Option<HICON> {
 	let side = side.max(1);
 	let image = image_for(app_identity().icon?, side as u32)?;
+	create_from_bytes(image, side)
+}
+
+/// Decodes a PNG or DIB `image` into a `side`-square `HICON`.
+fn create_from_bytes(image: &[u8], side: i32) -> Option<HICON> {
+	let side = side.max(1);
 	// SAFETY: `image` is a whole PNG or DIB icon image of `len` bytes.
 	let icon = unsafe {
 		CreateIconFromResourceEx(

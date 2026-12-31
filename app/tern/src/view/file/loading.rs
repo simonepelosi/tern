@@ -71,21 +71,31 @@ pub(super) fn inspect_document(app: &mut Tern, id: u64, size: u64, large: bool, 
 			return;
 		}
 		let kind = stencil_editor::sniff(&file.path, &head);
-		let from = ReadFrom::here(file.host, false);
+		let from = ReadFrom::here(file.host, false, kind);
 		d.size = size;
 		d.bytes = None;
 		d.pages = None;
 		d.local = None;
+		if from == ReadFrom::Memory {
+			d.kind = kind;
+			if size > WEB_VIDEO_MAX {
+				d.load =
+					Load::Failed(Failure { kind: FailureKind::TooLarge(size), detail: String::new() });
+			} else {
+				read_whole(app, id, &file, head, size);
+			}
+			return;
+		}
 		if matches!(kind, Kind::External | Kind::Audio | Kind::Video) {
 			d.kind = kind;
 			let head: Arc<[u8]> = head.into();
 			d.head = Some(Arc::clone(&head));
-			match from {
-				ReadFrom::Copy => copy_external(app, id, &file, head, size),
-				ReadFrom::Nowhere if kind != Kind::External => {
-					d.load = Load::Failed(browser_player_failure());
-				},
-				ReadFrom::Disk | ReadFrom::Nowhere => d.load = Load::Ready,
+			if from == ReadFrom::Copy {
+				copy_external(app, id, &file, head, size);
+			} else if from == ReadFrom::Nowhere && kind == Kind::Audio {
+				d.load = Load::Failed(browser_player_failure());
+			} else {
+				d.load = Load::Ready;
 			}
 			return;
 		}
@@ -102,24 +112,30 @@ pub(super) fn inspect_document(app: &mut Tern, id: u64, size: u64, large: bool, 
 			// A fact card / hex view reads individual pages, not the file.
 			d.head = Some(head.into());
 			open_pages(app, id, file.path);
-		} else if head.len() as u64 >= size {
-			d.bytes = Some(Arc::from(head));
-			d.load = Load::Ready;
 		} else {
-			read_through(app, owner, &file, head, size, move |app, read| {
-				if let Some(d) = app.files.doc_mut(id) {
-					match read {
-						Ok((bytes, size)) => {
-							d.bytes = Some(Arc::from(bytes));
-							d.size = size;
-							d.load = Load::Ready;
-						},
-						Err(err) => d.load = Load::Failed(failure(&err)),
-					}
-				}
-			});
+			read_whole(app, id, &file, head, size);
 		}
 	});
+}
+
+fn read_whole(app: &mut Tern, id: u64, file: &FileRef, head: Vec<u8>, size: u64) {
+	let ready = move |app: &mut Tern, read: Result<(Vec<u8>, u64), wire::Error>| {
+		if let Some(d) = app.files.doc_mut(id) {
+			match read {
+				Ok((bytes, size)) => {
+					d.bytes = Some(bytes.into());
+					d.size = size;
+					d.load = Load::Ready;
+				},
+				Err(err) => d.load = Load::Failed(failure(&err)),
+			}
+		}
+	};
+	if head.len() as u64 >= size {
+		ready(app, Ok((head, size)));
+	} else {
+		read_through(app, ReadOwner::Document(id), file, head, size, ready);
+	}
 }
 
 /// The hub's watch told what binary document `doc`'s file is now
@@ -269,7 +285,7 @@ pub(super) fn settle(app: &mut Tern, doc: u64, now: f64) {
 	};
 	for _ in 0..app.files.client.settled(doc, failure.is_none()) {
 		if let Some(failure) = failure.clone() {
-			events::apply(app, FileEvent::SaveFailed { doc, failure }, now);
+			events::apply(app, FileEvent::SaveFailed { doc, to: None, failure }, now);
 		}
 	}
 }

@@ -3,8 +3,8 @@
 //! `append`s make, so a program sends text as it arrives and never paces it
 //! itself.
 //!
-//! A [`Typing`] steps on the view's clock, [`STEP_MS`] apart
-//! ([`crate::View::tick`] wakes the frames): each step shows at least
+//! A [`Typing`] steps on the document's [`STEP_HZ`] grid
+//! ([`crate::View::tick`] wakes the frames): each full step shows at least
 //! [`MIN_STEP`] graphemes and an eighth of the backlog, so a burst is caught
 //! up within about a second while a slow stream reads as typing (omp's
 //! terminal render types at the same pace). Steps are measured in time, not
@@ -20,8 +20,9 @@ use std::ops::Range;
 use stencil_markdown::{Math, backtick_runs, escaped};
 use stencil_term::surface::{Derived, EpochId};
 
-/// Time between steps (ms).
-const STEP_MS: f64 = 1000.0 / 30.0;
+/// The paced repaint grid; elapsed time, not the grid, sets how much to show.
+const STEP_HZ: f64 = 30.0;
+const STEP_MS: f64 = 1000.0 / STEP_HZ;
 /// Fewest graphemes a step shows.
 const MIN_STEP: f64 = 3.0;
 /// The share of the backlog a step shows.
@@ -37,13 +38,13 @@ const MATH_TRIES: usize = 3;
 #[derive(Debug)]
 pub struct Typing {
 	/// Bytes shown, valid only for this revision of the source.
-	shown:  Derived<usize>,
+	shown: Derived<usize>,
 	/// Document time (ms) of the last step.
-	at:     f64,
+	at:    f64,
 	/// Graphemes owed to the next step (less than one).
-	carry:  f64,
-	/// The source runs on past `shown`.
-	behind: bool,
+	carry: f64,
+	/// The next step's deadline while the source runs on past `shown`.
+	next:  Option<f64>,
 }
 
 impl Typing {
@@ -52,13 +53,13 @@ impl Typing {
 	pub fn new(epoch: EpochId, initial: usize, now: f64) -> Self {
 		let mut shown = Derived::default();
 		shown.set(epoch, initial);
-		Self { shown, at: now, carry: 0.0, behind: false }
+		Self { shown, at: now, carry: 0.0, next: None }
 	}
 
 	/// When the next step is due (document ms); `None` while the whole
 	/// source shows.
 	pub fn due(&self) -> Option<f64> {
-		self.behind.then_some(self.at + STEP_MS)
+		self.next
 	}
 
 	/// Whether a step is due at `now`.
@@ -69,7 +70,7 @@ impl Typing {
 	/// Whether `self` already shows `len` bytes of `epoch` with nothing left
 	/// to type out.
 	pub fn settled(&self, epoch: EpochId, len: usize) -> bool {
-		!self.behind && self.shown.get(epoch) == Some(&len)
+		self.next.is_none() && self.shown.get(epoch) == Some(&len)
 	}
 
 	/// Carries only a validated prefix into the new revision. When a node
@@ -79,12 +80,13 @@ impl Typing {
 		let shown = *self.shown.update(epoch, |old| {
 			source.floor_char_boundary(old.unwrap_or(0).min(kept.unwrap_or(source.len())))
 		});
-		let behind = shown < source.len();
-		if behind && !self.behind {
+		if shown == source.len() {
+			self.next = None;
+		} else if self.next.is_none() {
 			self.at = now - STEP_MS;
 			self.carry = 0.0;
+			self.next = Some(now);
 		}
-		self.behind = behind;
 		shown
 	}
 
@@ -92,7 +94,7 @@ impl Typing {
 	/// what [`streamed`] shows of it) and types nothing until it grows.
 	pub fn finish(&mut self, epoch: EpochId, len: usize) {
 		self.shown.set(epoch, len);
-		self.behind = false;
+		self.next = None;
 		self.carry = 0.0;
 	}
 
@@ -113,6 +115,8 @@ impl Typing {
 		}
 		let steps = (now - self.at) / STEP_MS;
 		self.at = now;
+		// Don't ask for a tick again if this frame already took it early.
+		self.next = Some(stencil_ui::anim::grid_after(now + EARLY_MS, STEP_HZ));
 		let rest = &source[shown..];
 		let backlog = xutf::graphemes_str(rest).count();
 		let caught = backlog as f64 * (1.0 - (1.0 - CATCH_UP).powf(steps));
@@ -135,7 +139,7 @@ impl Typing {
 			// Held at a line of markers still arriving ([`marks`]): nothing
 			// more shows until the source grows, which retargets.
 			if settled < cut {
-				self.behind = false;
+				self.next = None;
 			}
 		}
 		settled
@@ -459,6 +463,24 @@ mod tests {
 		let fast = typed(&text, STEP_MS / 4.0, 8);
 		assert_eq!(fast[3], fast[0]);
 		assert_eq!(fast[4], paced[1]);
+	}
+
+	#[test]
+	fn staggered_streams_join_the_grid_without_borrowing_text_from_the_next_step() {
+		let epoch = EpochId::new(stencil_term::surface::InstanceUid::fresh(), 1);
+		let text = "abcdefghijklmnopqrst";
+		// Three graphemes immediately, then 90/s from each arrival.
+		for (first, at_tick, at_100) in [(5.0, 5, 11), (17.0, 4, 10)] {
+			let mut typing = Typing::new(epoch, 0, first);
+			assert_eq!(typing.step(epoch, text, None, first, Math::On), 3);
+			assert_eq!(typing.due(), Some(STEP_MS));
+			let early = STEP_MS - 0.5;
+			let shown = typing.step(epoch, text, None, early, Math::On);
+			assert_eq!(shown, at_tick);
+			assert_eq!(typing.due(), Some(2.0 * STEP_MS));
+			assert_eq!(typing.step(epoch, text, None, STEP_MS, Math::On), shown);
+			assert_eq!(typing.step(epoch, text, None, 100.0, Math::On), at_100);
+		}
 	}
 
 	#[test]

@@ -1,8 +1,8 @@
 /* Auto update (view/update.rs): the Restart to update chip in the chrome, the constructive tint chip
    the Updates card's button wears too (kit .btn.tint),
    shown while a new build waits for a restart (html.tn-update, never
-   behind the gate). One chip per chrome: #tabbar (before the inbox
-   bell), and the vertical tab column where rail has no tab bar. */
+   behind the gate). Only one shows at a time: in #tabbar (before the
+   inbox bell), or in the sidebar when #tabbar is too narrow for it. */
 
 @layer defaults;
 
@@ -137,21 +137,24 @@
 		}
 	}
 }
-/* the vertical tab column's foot: rail and studio, whose tab bar shrinks
-   to the column's head row with vertical tabs, too narrow for it */
+/* with vertical tabs, rail, studio and float shrink the tab bar to the
+   sidebar's width, too narrow for the chip: it shows above the tab filter
+   instead (tabs.css .tn-vt-foot) */
 @scope (html.tn-update) {
 	:scope {
 		#sidebar .tn-up {
 			display: none;
 		}
-		&.tabs-v:is(.lay-rail, .lay-studio) {
+		&.tabs-v:is(.lay-rail, .lay-studio, .lay-float) {
 			#tabbar .tn-up {
 				display: none;
 			}
 			#sidebar .tn-up {
-				display: inline-flex;
-				align-self: flex-start;
-				margin: 8px 0 0 4px;
+				display: flex;
+				.lbl {
+					overflow: hidden;
+					text-overflow: ellipsis;
+				}
 			}
 		}
 	}

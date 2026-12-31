@@ -298,9 +298,9 @@ use stencil_platform as platform;
 #[cfg(feature = "tray")]
 pub use stencil_platform::Tray;
 pub use stencil_platform::{
-	AccelMods, Accelerator, Action, Agent, AppIcon, AppIdentity, Associations, Backdrop,
-	BundleConfig, Check, Chrome, Clipboard, ClipboardData, Daemon, DesktopEntry, Display, Event,
-	FileRole, FileType, Host, HostError, Image, Level, MacBundle, Material, Menu, MenuItem,
+	AccelMods, Accelerator, Action, Agent, AppIcon, AppIconChoice, AppIdentity, Associations,
+	Backdrop, BundleConfig, Check, Chrome, Clipboard, ClipboardData, Daemon, DesktopEntry, Display,
+	Event, FileRole, FileType, Host, HostError, Image, Level, MacBundle, Material, Menu, MenuItem,
 	PlistValue, Rect, Role, RoleItem, Size, Submenu, SubmenuKind, UrlScheme, Vec2, WindowOptions,
 };
 #[cfg(feature = "share")]
@@ -755,7 +755,9 @@ impl FrameState {
 	/// # Panics
 	/// In check mode, panics if skipped document stages do work.
 	pub fn finish<D: Doc>(&mut self, doc: &mut D, tick: FrameTick) -> FrameWork {
+		let ticking = tick.ticking;
 		let mut work = self.finish_document(doc, tick);
+		work.more |= ticking;
 		self.finish_hover(doc, &mut work);
 		if work.updated || work.check {
 			work.more |= doc.ui().schedule_motion();
@@ -767,7 +769,8 @@ impl FrameState {
 	/// Layout and callbacks, up to the point where a window can paint. The
 	/// stationary pointer is evaluated against that scene's *finished*
 	/// order (including recording promotions), not a second provisional
-	/// order built between fit and paint.
+	/// order built between fit and paint. Here `more` excludes the app's
+	/// tick: a window paces that separately from work due next refresh.
 	fn finish_document<D: Doc>(&mut self, doc: &mut D, tick: FrameTick) -> FrameWork {
 		let ui = doc.ui();
 		let generation = ui.generation();
@@ -814,7 +817,7 @@ impl FrameState {
 		let follow_up = !tick.app && entered;
 		self.invalidated |= follow_up;
 		FrameWork {
-			more: self.continued || animating || follow_up || ui.refresh_pending(),
+			more: fitting || animating || follow_up || ui.refresh_pending(),
 			updated,
 			sync: tick.app || fitting || entered,
 			check: tick.check,
@@ -948,6 +951,8 @@ trait PushHost {
 	#[cfg(target_os = "macos")]
 	fn set_pc_keys(&mut self, pc_keys: bool);
 	#[cfg(target_os = "macos")]
+	fn set_right_option_as_control(&mut self, on: bool);
+	#[cfg(target_os = "macos")]
 	fn set_key_repeat(&mut self, on: bool);
 	fn set_ime(&mut self, enabled: bool);
 	fn set_text_input(&mut self, input: Option<&platform::TextInput>);
@@ -974,6 +979,11 @@ impl PushHost for Host {
 	}
 
 	#[cfg(target_os = "macos")]
+	fn set_right_option_as_control(&mut self, on: bool) {
+		Self::set_right_option_as_control(self, on);
+	}
+
+	#[cfg(target_os = "macos")]
 	fn set_key_repeat(&mut self, on: bool) {
 		Self::set_key_repeat(self, on);
 	}
@@ -993,9 +1003,9 @@ impl PushHost for Host {
 				// A tap that focused a field brings its keyboard up (phone
 				// browsers' too); elsewhere no software keyboard waits for
 				// one.
-				#[cfg(not(desktop))]
+				#[cfg(any(not(desktop), windows))]
 				self.tapped(kind);
-				#[cfg(desktop)]
+				#[cfg(all(desktop, not(windows)))]
 				let _ = kind;
 			},
 			HostRequest::EditMenu(menu) => {
@@ -1108,17 +1118,17 @@ impl HostSync {
 	/// Pushes the document's cursor (when `cursor` is set; drivers skip it for
 	/// injected pointer events), on iOS its touch slop
 	/// ([`InputTuning::touch_slop`](stencil_ui::InputTuning::touch_slop)),
-	/// on macOS whether text editing keys mean what they do on a PC
-	/// ([`HostPrefs::pc_keys`](stencil_ui::HostPrefs::pc_keys)), whether the
+	/// on macOS its modifier preferences
+	/// ([`HostPrefs`](stencil_ui::HostPrefs)), whether the
 	/// focused text input takes the input method ([`Document::set_ime`]),
 	/// on macOS whether held keys repeat in it ([`Document::set_key_repeat`]),
 	/// its caret (with the focused field's text and glyphs for a host that
 	/// reads fields), then carries out its [`HostRequest`]s. On iOS the text
 	/// input goes again as the window comes back into focus (the app may have
 	/// lost its field while it was away). The requests: a finger's or pen's
-	/// tap (iOS, Android and phone browsers bring the software keyboard up on
-	/// it), the edit menu a long press asks for (iOS shows it), copied text,
-	/// the primary selection (Linux; dropped elsewhere), a hide of the
+	/// tap (iOS, Android, Windows and phone browsers bring the software keyboard
+	/// up on it), the edit menu a long press asks for (iOS shows it), copied
+	/// text, the primary selection (Linux; dropped elsewhere), a hide of the
 	/// pointer while typing, a composition the app committed itself (the
 	/// input method drops its own) and requested drag out of the window
 	/// ([`Document::start_drag`](stencil_ui::Document::start_drag); iOS and
@@ -1155,7 +1165,11 @@ impl HostSync {
 			}
 		}
 		#[cfg(target_os = "macos")]
-		host.set_pc_keys(doc.host_config().prefs.pc_keys);
+		{
+			let prefs = doc.host_config().prefs;
+			host.set_pc_keys(prefs.pc_keys);
+			host.set_right_option_as_control(prefs.right_option_as_control);
+		}
 		#[cfg(target_os = "macos")]
 		host.set_key_repeat(doc.focused().is_some_and(|n| doc.key_repeat(n)));
 		// Before the caret: text input coming on takes the input's choice
@@ -1189,15 +1203,16 @@ mod frame_tests {
 
 	#[derive(Default)]
 	struct Probe {
-		ui:     Document,
-		ticks:  u32,
-		fits:   u32,
-		frames: u32,
-		calls:  Rc<Cell<u32>>,
-		write:  bool,
-		hover:  Rc<Cell<u32>>,
+		ui:      Document,
+		ticks:   u32,
+		fits:    u32,
+		frames:  u32,
+		calls:   Rc<Cell<u32>>,
+		write:   bool,
+		hover:   Rc<Cell<u32>>,
 		/// The tick asks for a wake this long (ms) after its frame's time.
-		wake:   Option<f64>,
+		wake:    Option<f64>,
+		ticking: bool,
 	}
 
 	impl Doc for Probe {
@@ -1215,7 +1230,7 @@ mod frame_tests {
 				let root = self.ui.root();
 				self.ui.set_attr(root, "data-changed", "true");
 			}
-			false
+			self.ticking
 		}
 
 		fn fit(&mut self, _now_ms: f64) -> bool {
@@ -1236,6 +1251,19 @@ mod frame_tests {
 	fn assert_motion_frame(work: &FrameWork) {
 		assert!(!work.updated && !work.sync, "only motion advanced");
 		assert!(!work.accessibility(false, false), "accessibility waited");
+	}
+
+	#[test]
+	fn a_continuing_app_tick_does_not_demand_an_unpaced_refresh() {
+		let mut doc = Probe { ticking: true, ..Probe::default() };
+		let mut state = FrameState { check: false, ..FrameState::default() };
+		assert!(step(&mut state, &mut doc, 0.0).more, "headless still runs the next tick");
+		let tick = state.begin(&mut doc, 33.0, 33.0);
+		assert!(tick.ticking);
+		assert!(!state.finish_document(&mut doc, tick).more, "the window can stay capped");
+		doc.ticking = false;
+		assert!(!step(&mut state, &mut doc, 66.0).more);
+		assert_eq!(doc.ticks, 3, "the paced continuation ran, then stopped");
 	}
 
 	#[test]
@@ -1507,6 +1535,9 @@ mod frame_tests {
 
 			#[cfg(target_os = "macos")]
 			fn set_pc_keys(&mut self, _: bool) {}
+
+			#[cfg(target_os = "macos")]
+			fn set_right_option_as_control(&mut self, _: bool) {}
 
 			#[cfg(target_os = "macos")]
 			fn set_key_repeat(&mut self, _: bool) {}

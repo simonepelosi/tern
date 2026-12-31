@@ -413,6 +413,31 @@ fn a_draft_typed_while_the_link_is_lost_is_what_the_program_gets() {
 	assert!(edits(&mut pane).is_empty());
 }
 
+/// What was typed into a shown secret field while the link was lost is not
+/// kept once the program is lost for good; a plain field's draft is.
+#[test]
+fn a_lost_programs_secret_draft_goes() {
+	for secret in [false, true] {
+		let mut pane = Keyboard::new();
+		pane.screen.feed(
+			b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"t\",\"features\":[\"edit\"]}\x1b\\",
+		);
+		pane.frame(json!([
+			["add","dock","s1",null,{"id":"dock","k":"col","c":[
+				{"id":"field","k":"input","p":{"text":"","cursor":0,"secret":secret,"reveal":true}}
+			]}],
+			["focus","field"]
+		]));
+		pane.view.set_offline(true, pane.ui.now);
+		pane.view.sent(&mut pane.ui, EditSent::Text("hunter2"));
+		assert!(pane.view.unsent(), "typed while the link is lost, secret={secret}");
+		let kept = pane.view.take_drafts();
+		let want = (!secret).then(|| ("field".to_owned(), "hunter2".to_owned(), 7));
+		assert_eq!(kept, Vec::from_iter(want));
+		assert!(!pane.view.unsent(), "none waits any more");
+	}
+}
+
 #[test]
 fn a_hibernated_surface_draws_main_and_dock_edits_locally_and_its_controls_still_act() {
 	let mut pane = Keyboard::new();

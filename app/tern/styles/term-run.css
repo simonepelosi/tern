@@ -288,6 +288,13 @@
 				zoom: 1;
 			}
 		}
+		/* a lost host's text ends above the recover bar, so its last lines can
+	   be read: the bar's 112px and the 4px under it. The id outranks the
+	   chat's and the find bar's own padding (phone-layout.css,
+	   term-overlay-layout.css) */
+		:is(#panel, .pe-frame) .tn-pane.ta-exited.kept > .tn-body {
+			padding-bottom: calc(var(--tn-home) + 116px);
+		}
 		.ta-exit-line {
 			position: absolute;
 			left: 12px;

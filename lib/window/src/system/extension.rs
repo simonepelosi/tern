@@ -291,7 +291,7 @@ fn headless(driver: &mut dyn Driver, word: Word) -> Result<Option<Json>, String>
 		},
 		Word::OpenFiles(paths) => deliver_target(driver, SystemEvent::OpenFiles(paths)),
 		Word::OpenUrl(url) => deliver_target(driver, SystemEvent::OpenUrl(url)),
-		Word::Receive(paths) => deliver_target(driver, SystemEvent::Received(paths)),
+		Word::Receive(share) => deliver_target(driver, SystemEvent::Received(share)),
 		Word::SecondInstance(args) => {
 			let cwd = std::env::current_dir().unwrap_or_default();
 			for event in crate::second_instance(args, cwd) {
@@ -399,7 +399,7 @@ impl Integration {
 			},
 			Word::OpenFiles(paths) => deliver_target(driver, SystemEvent::OpenFiles(paths)),
 			Word::OpenUrl(url) => deliver_target(driver, SystemEvent::OpenUrl(url)),
-			Word::Receive(paths) => deliver_target(driver, SystemEvent::Received(paths)),
+			Word::Receive(share) => deliver_target(driver, SystemEvent::Received(share)),
 			Word::SecondInstance(args) => {
 				let cwd = std::env::current_dir().unwrap_or_default();
 				for event in crate::second_instance(args, cwd) {

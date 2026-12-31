@@ -8,13 +8,11 @@
 //! started again unless helpers keep dying young ([`Attempts`]), and a tray
 //! attached while the setting is off is told to quit. The loop never reads
 //! the setting: a watch of `settings.json` reads it on its own thread when
-//! the file changes and notes the loop ([`Note::TrayIcon`]). Only a
+//! the file changes and notes the loop ([`super::Note::HostPolicies`]). Only a
 //! `tern daemon` process serving its user's own socket in a graphical
 //! session has a helper ([`Tray::of`]); a daemon inside another program
 //! never starts any ([`Tray::none`]).
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use std::sync::Arc;
 use std::{
 	io,
 	path::{Path, PathBuf},
@@ -22,11 +20,6 @@ use std::{
 	time::{Duration, Instant},
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use stencil_os::watch::FileWatch;
-
-#[cfg(doc)]
-use super::Note;
 use super::{
 	ClientKind, Daemon, Reply,
 	wire::{QUICK_LEVEL, Show, TRAY_LEVEL},
@@ -34,11 +27,6 @@ use super::{
 
 /// How often the daemon looks whether its helper still runs.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
-
-/// How long `settings.json` rests after a change before it is read: a
-/// save replaces it once, an editor may write it in pieces.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-const SETTLE: Duration = Duration::from_millis(200);
 
 /// How long a helper runs before its end stops counting against the next
 /// start: one that lived this long showed its icon.
@@ -103,24 +91,19 @@ pub(super) struct Tray {
 	/// Settings › Sessions › Show in the menu bar, as `settings.json` last
 	/// said.
 	wanted:    bool,
-	/// Watches `settings.json` for that setting.
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	_watch:    Option<FileWatch>,
 }
 
 impl Tray {
 	/// No helper, ever: a daemon inside another program (tests, stand-ins).
 	pub(super) const fn none() -> Self {
 		Self {
-			launch: None,
-			helper: None,
-			attempts: Attempts { failed: 0, next: None },
-			looked: None,
+			launch:    None,
+			helper:    None,
+			attempts:  Attempts { failed: 0, next: None },
+			looked:    None,
 			dismissed: None,
-			retired: false,
-			wanted: false,
-			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-			_watch: None,
+			retired:   false,
+			wanted:    false,
 		}
 	}
 
@@ -131,13 +114,13 @@ impl Tray {
 	/// icon) in a graphical session ([`graphical`]), as the
 	/// executable this process runs now, while the setting is on: `wanted`
 	/// as the daemon read its settings starting up, then as a watch of
-	/// `settings.json` tells the loop through `notes`
-	/// ([`Note::TrayIcon`]). In a macOS bundle Tern's helper app `Tern Tray`
+	/// `settings.json` tells the loop ([`super::Note::HostPolicies`]).
+	/// In a macOS bundle Tern's helper app `Tern Tray`
 	/// runs it, `tern-tray` ([`stencil_platform::helper_program`]): the tray
 	/// uses `AppKit`, so run as Tern.app it would check in with Launch Services
 	/// as Tern, and opening Tern would activate it instead of opening a window.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	pub(super) fn of(socket: &Path, wanted: bool, notes: &Arc<super::Notes>) -> Self {
+	pub(super) fn of(socket: &Path, wanted: bool) -> Self {
 		let own = crate::daemon::is_own_daemon(
 			socket,
 			stencil_os::user::Env::current(),
@@ -155,8 +138,7 @@ impl Tray {
 				let tern = <crate::view::Tern as stencil_window::App>::identity();
 				stencil_platform::helper_program(&tern, &exe)
 			});
-		let watch = launch.as_ref().and_then(|_| watch_setting(notes));
-		Self { launch, wanted, _watch: watch, ..Self::none() }
+		Self { launch, wanted, ..Self::none() }
 	}
 
 	/// The setting is `on` now: the loop's next look
@@ -347,23 +329,6 @@ impl Daemon {
 			.filter(|focused| among.contains(focused))
 			.or_else(|| among.first().copied())
 	}
-}
-
-/// Watches `settings.json` for the tray setting: each time the file
-/// changes it is read on the watch's own thread and the loop told what it
-/// says ([`Note::TrayIcon`]). `None` when it cannot be watched: the helper
-/// then follows what the daemon read starting up.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn watch_setting(notes: &Arc<super::Notes>) -> Option<FileWatch> {
-	let path = crate::settings::file()?;
-	let notes = Arc::clone(notes);
-	let watch = stencil_os::watch::files(SETTLE, move |_| {
-		notes.send(super::Note::TrayIcon(crate::settings::Settings::saved_tray_icon()));
-	})
-	.inspect_err(|error| tracing::warn!(error = %error, "cannot watch the settings for the tray"))
-	.ok()?;
-	watch.add(&path);
-	Some(watch)
 }
 
 /// `exe`'s `tern tray`, with no stdio. It finds this daemon as windows do

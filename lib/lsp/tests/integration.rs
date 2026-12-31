@@ -96,17 +96,16 @@ fn test_env(_program: &str) -> HostEnvironment {
 		entered.send(()).unwrap();
 		release.recv_timeout(Duration::from_secs(5)).unwrap();
 	}
-	// Explicit environment without PATH or ambient Zed discovery dirs
-	// (HOME/XDG_DATA_HOME/LOCALAPPDATA) so missing-server tests do not depend
-	// on binaries installed on the host.
-	#[cfg(windows)]
-	let vars: Vec<(String, String)> = std::env::var("SYSTEMROOT")
-		.ok()
-		.map(|v| (String::from("SYSTEMROOT"), v))
-		.into_iter()
-		.collect();
-	#[cfg(not(windows))]
-	let vars: Vec<(String, String)> = Vec::new();
+	// Only the test host's home contains the server. Don't inherit PATH
+	// or the developer's Zed discovery directories.
+	let exe = std::env::current_exe().unwrap();
+	let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+	let mut vars = vec![(home.to_owned(), exe.parent().unwrap().to_str().unwrap().to_owned())];
+	if cfg!(windows)
+		&& let Ok(root) = std::env::var("SYSTEMROOT")
+	{
+		vars.push(("SYSTEMROOT".to_owned(), root));
+	}
 	HostEnvironment::Login(Cow::Owned(vars))
 }
 
@@ -136,6 +135,8 @@ fn run_mock_server() {
 	let mut canceled_hover = false;
 	let mut held_hover = None;
 	let mut initialization_options = Value::Null;
+	let mut root_uri = Value::Null;
+	let mut opened = Value::Null;
 
 	while let Ok(Some(msg)) = read_frame(&mut reader) {
 		match msg {
@@ -180,9 +181,11 @@ fn run_mock_server() {
 				}
 				if method == "initialize" {
 					initialization_options = params["initializationOptions"].clone();
+					root_uri = params["rootUri"].clone();
 				}
 				let result: Value = match method.as_str() {
 					"fixture/initializationOptions" => initialization_options.clone(),
+					"fixture/workspaceDocument" => json!({ "rootUri": root_uri, "document": opened }),
 					"initialize" => json!({
 						"capabilities": {
 							"textDocumentSync": 2,
@@ -435,6 +438,7 @@ fn run_mock_server() {
 						.unwrap_or_default()
 						.clone_into(&mut doc_text);
 					publish_diag(&mut writer, &doc_uri, &doc_text);
+					opened = params["textDocument"].clone();
 				},
 				"textDocument/didChange" => {
 					if let Some(changes) = params["contentChanges"].as_array() {
@@ -500,8 +504,6 @@ fn run_tests() {
 	// 1. Default config MUST be disabled and spawn zero servers.
 	let default_cfg = LspConfig::default();
 	assert!(!default_cfg.enabled, "LSP must be default OFF");
-	// An empty host search path makes installed-server discovery independent
-	// of the developer's machine. The explicit test command is absolute.
 	let mgr = LspManager::with_host_env(default_cfg, test_env);
 	mgr.did_open(file.clone(), 1, Rope::from(initial));
 	assert!(mgr.client_for(&file).is_none(), "no server may spawn when LSP is disabled");
@@ -518,7 +520,7 @@ fn run_tests() {
 	enabled_cfg.servers.insert(
 		"rust".to_owned(),
 		serde_json::from_value(json!({
-			"command": exe,
+			"command": format!("~/{}", exe.file_name().unwrap().to_str().unwrap()),
 			"args": ["--mock-server"],
 			"initialization_options": options,
 		}))
@@ -864,7 +866,80 @@ fn run_tests() {
 	warm_servers(enabled_cfg.clone(), &file, &ts, initial);
 	transient_queries(LspConfig { idle_timeout_secs: 0, ..enabled_cfg }, &file, initial);
 	repeated_start_failures(&dir, &exe);
+	configured_language(&dir, &exe);
 	let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn configured_language(dir: &Path, exe: &Path) {
+	use stencil_lsp::uri::path_to_uri;
+
+	let repo = dir.join("mono");
+	let package = repo.join("package");
+	let sources = package.join("src");
+	std::fs::create_dir_all(&sources).unwrap();
+	std::fs::create_dir(repo.join(".git")).unwrap();
+	std::fs::write(repo.join("package.blood"), "").unwrap();
+	std::fs::write(package.join("package.blood"), "").unwrap();
+	let path = sources.join("Main.BLOOD");
+	let source = Rope::from("ERR");
+	let mgr = LspManager::with_host_env(
+		LspConfig { enabled: true, idle_timeout_secs: 0, ..Default::default() },
+		test_env,
+	);
+	mgr.did_open(path.clone(), 1, source.snapshot());
+	assert!(mgr.status_for(&path).is_none());
+	let cfg: LspConfig = serde_json::from_value(json!({
+		"enabled": true,
+		"idle_timeout_secs": 0,
+		"servers": { "blood": {
+			"command": exe, "args": ["--mock-server"], "extensions": ["blood"],
+			"root_markers": ["package.blood"]
+		} }
+	}))
+	.unwrap();
+	mgr.set_config(cfg.clone());
+	let ready = await_status(&mgr, &path, |s| matches!(s, ServerStatus::Ready));
+	assert_eq!(ready.workspace, package);
+	let client = mgr.client_for(&path).unwrap();
+	let wire_document = |client: &stencil_lsp::LspClient| {
+		let (_, answer) = client
+			.send_request("fixture/workspaceDocument", None)
+			.unwrap();
+		answer
+			.recv_timeout(Duration::from_secs(5))
+			.unwrap()
+			.unwrap()
+	};
+	let opened = wire_document(&client);
+	assert_eq!(opened["rootUri"], path_to_uri(&package));
+	assert_eq!(opened["document"]["languageId"], "blood");
+	assert_eq!(opened["document"]["uri"], path_to_uri(&path));
+
+	let mut without_marker = cfg.clone();
+	without_marker
+		.servers
+		.get_mut("blood")
+		.unwrap()
+		.root_markers
+		.clear();
+	mgr.set_config(without_marker);
+	let ready = await_status(&mgr, &path, |s| matches!(s, ServerStatus::Ready));
+	assert_eq!(ready.workspace, repo);
+
+	let mut remapped = cfg;
+	let spec = remapped.servers.remove("blood").unwrap();
+	remapped.servers.insert("otherBloodId".into(), spec);
+	mgr.set_config(remapped);
+	let ready = await_status(&mgr, &path, |s| matches!(s, ServerStatus::Ready));
+	assert_eq!(ready.language, "otherBloodId");
+	let same_package = sources.join("query.blood");
+	let _lease = mgr.transient_open(same_package.clone(), source).unwrap();
+	let queried = wire_document(&mgr.client_for(&same_package).unwrap());
+	assert_eq!(queried["document"]["languageId"], "otherBloodId");
+	assert_eq!(queried["document"]["uri"], path_to_uri(&same_package));
+	mgr.set_config(LspConfig { enabled: true, ..Default::default() });
+	assert!(mgr.status_for(&path).is_none());
+	assert!(mgr.status_for(&same_package).is_none());
 }
 
 /// Closing a server's last document forgets its failure, so every open looks

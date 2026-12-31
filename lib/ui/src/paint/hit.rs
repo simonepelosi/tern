@@ -147,10 +147,23 @@ pub fn hits(doc: &Document, x: f32, y: f32) -> Hits {
 /// The pointer target under a passive edge strip. Modal restrictions are the
 /// same as for the original hit; skip the strip and its generated boxes.
 pub(crate) fn hit_below(doc: &Document, x: f32, y: f32, strip: NodeId) -> Option<NodeId> {
+	hit_past(doc, x, y, |probe| probe.skip = Some(strip))
+}
+
+/// [`hit_test`] passing over what opacity 0 keeps from being painted and
+/// gesture edges painting nothing, which take the pointer but cover nothing:
+/// what is seen at the point.
+pub(crate) fn hit_painted(doc: &Document, x: f32, y: f32) -> Option<NodeId> {
+	hit_past(doc, x, y, |probe| probe.painted = true)
+}
+
+/// The pointer target of a probe passing over what `set` has it pass over,
+/// under the same modal restrictions as any hit.
+fn hit_past(doc: &Document, x: f32, y: f32, set: impl FnOnce(&mut Probe<'_>)) -> Option<NodeId> {
 	let plan = plan(doc);
 	let target = with_scratch(|scratch| {
 		let mut probe = Probe::new(doc, &plan, x, y, scratch);
-		probe.skip = Some(strip);
+		set(&mut probe);
 		probe.run().pointer
 	});
 	target
@@ -380,6 +393,9 @@ struct Probe<'a> {
 	inert:   Atom,
 	/// Passive strip ignored when resolving the tap underneath.
 	skip:    Option<NodeId>,
+	/// Passes over what opacity 0 keeps from being painted, and gesture edges
+	/// painting nothing.
+	painted: bool,
 	/// The topmost box only the wheel stops at, above the pointer's.
 	wheel:   Option<NodeId>,
 	/// Reusable scratch buffers (clip verdicts, space cache, stack).
@@ -402,7 +418,17 @@ impl<'a> Probe<'a> {
 			scratch.spaces.resize(plan.spaces.len(), (0, None));
 		}
 		scratch.pending.clear();
-		Self { doc, plan, x, y, inert: Atom::new("inert"), skip: None, wheel: None, scratch }
+		Self {
+			doc,
+			plan,
+			x,
+			y,
+			inert: Atom::new("inert"),
+			skip: None,
+			painted: false,
+			wheel: None,
+			scratch,
+		}
 	}
 
 	/// The point in `space`; `None` when the space is degenerate.
@@ -419,6 +445,29 @@ impl<'a> Probe<'a> {
 		let p = in_space(self.plan, space, self.x, self.y);
 		*slot = (epoch, p);
 		p
+	}
+
+	/// Whether the probe passes over `node`, and over all of the layer it is
+	/// the root of, for its opacity ([`Self::painted`]).
+	fn unseen(&self, node: NodeId) -> bool {
+		self.painted && convert::opacity(&self.doc.node(node).style.computed) == 0.0
+	}
+
+	/// Whether the probe passes over box `node` alone, a `data-gesture-edge`
+	/// area (or a generated box enlarging one) painting nothing of its own
+	/// ([`Self::painted`]).
+	fn blank_edge(&self, node: NodeId) -> bool {
+		if !self.painted {
+			return false;
+		}
+		let n = self.doc.node(node);
+		let edge = if n.pseudo.is_some() {
+			self.doc.parent(node)
+		} else {
+			Some(node)
+		};
+		edge.is_some_and(|edge| self.doc.attr(edge, "data-gesture-edge").is_some())
+			&& !super::native_view::paints(n)
 	}
 
 	/// Whether the viewport point passes every clip of the chain starting at
@@ -500,6 +549,9 @@ impl<'a> Probe<'a> {
 					let Item::Push { node: push_node, geo, space } = plan.items[at] else {
 						continue;
 					};
+					if self.unseen(push_node) {
+						continue;
+					}
 					let g = plan.geos[geo as usize];
 					if !self.clipped_in(g.clip) {
 						continue;
@@ -627,6 +679,10 @@ impl<'a> Probe<'a> {
 		if let Some(skip) = self.skip
 			&& (skip == node || (doc.node(node).pseudo.is_some() && doc.parent(node) == Some(skip)))
 		{
+			return None;
+		}
+		// A box folding its opacity into its color has no layer to pass over.
+		if self.unseen(node) || self.blank_edge(node) {
 			return None;
 		}
 		let geo = plan.geos[geo as usize];
@@ -894,6 +950,23 @@ pub fn to_local(doc: &Document, node: NodeId, x: f32, y: f32) -> Option<Vec2> {
 	};
 	let p = geometry::unproject(&geometry::to_viewport(doc, target), x, y)?;
 	Some(p)
+}
+
+/// What box `node` clips its contents to, in its border-box px and unbounded
+/// along an axis that does not clip; `None` when neither does. The layers it
+/// presents (`layers`, [`Document::show_scoped_layer`]) it clips on both.
+pub fn overflow_clip(doc: &Document, node: NodeId, layers: bool) -> Option<gfx::Rect> {
+	let n = doc.node(node);
+	let axes = if layers {
+		[true; 2]
+	} else {
+		Look::of_node(n).clip()
+	};
+	(n.layout.has_box && axes != [false; 2]).then(|| {
+		geometry::BoxGeom::of(doc, node, Vec2::ZERO, Vec2::ZERO, doc.scale)
+			.overflow_clip(axes)
+			.0
+	})
 }
 
 impl Document {

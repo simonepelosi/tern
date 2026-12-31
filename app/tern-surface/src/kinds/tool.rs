@@ -1240,8 +1240,10 @@ fn path_href(raw: &str, explicit: Option<&str>, meta: &[Value]) -> String {
 	if let Some(position) = suffix.strip_prefix(':') {
 		href.push_str("#L");
 		let mut parts = position.splitn(2, ':');
+		// Of several places read (`:5-16,90`, `:19,59`), the first.
 		let line = parts.next().unwrap_or_default();
-		if let Some((start, end)) = line.split_once('-').or_else(|| line.split_once(',')) {
+		let line = line.split_once(',').map_or(line, |(first, _)| first);
+		if let Some((start, end)) = line.split_once('-') {
 			href.push_str(start);
 			href.push_str("-L");
 			href.push_str(end);

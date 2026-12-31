@@ -2,10 +2,10 @@
 //!
 //! The iOS client ([`CLIENT`], the web client in a phone's or tablet's
 //! browser, or any window a scenario's `phone on` makes one) under
-//! [`COMPACT`] px wide, or filling a foldable phone opened up ([`unfolded`]),
-//! trades its layout's chrome for a phone's
-//! (`html.tn-phone`, `styles/phone.css`; no `lay-*` class applies meanwhile
-//! and [`super::shell::layout`] is `None`):
+//! [`COMPACT`] px wide, or filling a foldable phone opened up ([`unfolded`])
+//! unless Settings › Appearance › Desktop layout when unfolded is on, trades
+//! its layout's chrome for a phone's (`html.tn-phone`, `styles/phone.css`; no
+//! `lay-*` class applies meanwhile and [`super::shell::layout`] is `None`):
 //!
 //! - **The top bar** (`#tn-ph-top`): the menu button, wearing the active tab's
 //!   Deck icon, which opens the drawer — or, in a child page of the focused
@@ -144,6 +144,9 @@ impl Reaction for Phone {
 	fn react(app: &mut Tern, owner: NodeId, _: &(), change: Change) {
 		present_hello(app, owner);
 		super::phone_watch::sync(app);
+		if change == Change::Full {
+			super::phone_start_folder::sync_browse(app);
+		}
 		// A screen update can change the focused terminal's dock or
 		// full-screen mode without moving focus (also on a tablet).
 		if change == Change::Screens && client(app) {
@@ -349,6 +352,8 @@ struct Space {
 	id:     u64,
 	/// Its name.
 	name:   String,
+	/// Its color label.
+	color:  Option<crate::session::TabColor>,
 	/// It is the current one.
 	on:     bool,
 	/// It is locked (closing its tabs asks first).
@@ -838,23 +843,30 @@ pub const fn touch_first(app: &mut Tern, touch_first: bool) {
 	app.phone_ui.bar.client = touch_first;
 }
 
+/// Whether to offer Android's unfolded layout preference, also in scenarios
+/// emulating a large Android screen (`phone large`).
+pub(super) const fn android_layouts(app: &Tern) -> bool {
+	cfg!(target_os = "android") || app.phone_ui.bar.large
+}
+
 /// Whether the window should show the shell: a phone client's, at most
-/// [`COMPACT`] px wide or filling a foldable phone opened up ([`unfolded`]).
+/// [`COMPACT`] px wide or unfolded without the desktop layout override.
 fn wanted(app: &Tern) -> bool {
 	let width = app.ui.viewport.w;
 	!app.is_embed()
-		&& (CLIENT || app.phone_ui.bar.client)
+		&& client(app)
 		&& width > 0.0
-		&& (width <= COMPACT || unfolded(app))
+		&& (width <= COMPACT || (!app.session.settings.desktop_when_unfolded && unfolded(app)))
 }
 
 /// Whether the window fills a foldable phone opened up: on Android, a screen
 /// at least 600 dp across (Android's line for tablet layouts) whose window is
 /// shorter than [`UNFOLDED`] either way, as the software keyboard leaves it.
 /// Too small for the desktop's panes side by side and too wide for
-/// [`COMPACT`], it is a phone held in two hands. A phone on its side (under
-/// 600 dp across) and a tablet keep the desktop layouts. A scenario's `phone
-/// unfolded` stands in for one.
+/// [`COMPACT`], it is a phone held in two hands, unless its user has the
+/// desktop's panes there anyway (`desktop_when_unfolded`, [`wanted`]). A phone
+/// on its side (under 600 dp across) and a tablet keep the desktop layouts. A
+/// scenario's `phone unfolded` stands in for one.
 fn unfolded(app: &Tern) -> bool {
 	#[cfg(target_os = "android")]
 	if let Some(screen) = stencil_platform::android::screen_dp() {
@@ -913,6 +925,9 @@ pub fn apply(app: &mut Tern) {
 	app.ui.take_state::<MenuMotion>(menu);
 	let html = app.ui.root();
 	app.ui.toggle_class(html, "tn-phone", on);
+	if on {
+		super::chat_select::entered(&mut app.ui);
+	}
 	// The panes join the window card, under its top bar, or go back to their
 	// place in `<body>` (before the ambient band).
 	let panel = app.regions.panel;
@@ -936,7 +951,8 @@ pub fn apply(app: &mut Tern) {
 			app.ui.insert_before(tools, bell, Some(more));
 		} else {
 			let strip = tabbar::strip(app);
-			app.ui.append(strip, bell);
+			let peers = slot(&app.ui, "tn-peers");
+			app.ui.insert_before(strip, bell, Some(peers));
 		}
 	}
 	#[cfg(native)]
@@ -1183,6 +1199,7 @@ fn sheet(app: &Tern) -> Sheet {
 		.map(|sp| Space {
 			id:     sp.id,
 			name:   sp.name.clone(),
+			color:  sp.color,
 			on:     sp.id == s.space,
 			locked: sp.locked,
 			folded: sp.folded,
@@ -1425,11 +1442,12 @@ fn sync_drawer(app: &mut Tern) {
 			for space in &next.spaces, key = space.id {
 				<section class="dw-space" class:on={space.on} class:folded={space.folded}>
 					<div class="dw-sh">
-						<button class="dw-sn tp-press"
+						<button class="dw-sn tp-press" data-tc={space.color.map(crate::session::TabColor::key)}
 							aria-current={if space.on { "true" } else { "false" }}
 							aria-expanded={if space.folded { "false" } else { "true" }}
 							title={if space.folded { tr!("phone.shell.show_its_tabs") } else { tr!("phone.shell.fold_its_tabs") }}
 							on:click={PhoneAction::Fold(space.id)}>
+							<span class="tn-tc" aria-hidden="true"/>
 							<span class="lbl">{space.name.as_str()}</span>
 							<span class="meta">{space.tabs.len()}</span>
 							<span class="dw-chev" aria-hidden="true"><i:chev/></span>
@@ -1561,6 +1579,10 @@ fn draw_row(ui: &mut Document, wrap: NodeId, tab: &TabItem, pane: Option<&PaneIt
 	if let Some(m) = &tab.mark {
 		label = tr!("phone.shell.tab_status", label = &label, status = &m.words);
 	}
+	if row.muted {
+		label =
+			tr!("phone.shell.tab_status", label = &label, status = &tr!("core.tabbar.alerts_off"));
+	}
 	ui!(retain ui, wrap =>
 		<button class="dw-tab tp-press ph-sw-row" role="listitem" class:on={row.on}
 			class:need={tone.is_some()} data-tone={tone} data-tc={row.color.map(|c| c.key())}
@@ -1572,6 +1594,7 @@ fn draw_row(ui: &mut Document, wrap: NodeId, tab: &TabItem, pane: Option<&PaneIt
 				<span class="dw-tt">{row.title.as_str()}</span>
 				<span class="dw-sub" class:run={tab.runs}>{sub}</span>
 			</span>
+			if row.muted { <span class="dw-mute" aria-hidden="true"><i:bell-off/></span> }
 			<span class="tn-tc" aria-hidden="true"/>
 			if let Some(m) = &tab.chip {
 				<span class="dw-mark" data-tone={m.tone}>{m.words.as_str()}</span>
@@ -1628,14 +1651,26 @@ fn draw_card(ui: &mut Document, root: NodeId, tab: &TabItem) {
 	let tab_id = row.id;
 	let sub = tab.sub.as_str();
 	let tone = tab.mark.as_ref().filter(|m| m.needs).map(|m| m.tone);
+	let mut label = if let Some(m) = &tab.mark {
+		tr!(
+			"phone.shell.tab_description_with_status",
+			title = &row.title,
+			sub = sub,
+			status = &m.words
+		)
+	} else {
+		tr!("phone.shell.tab_description", title = &row.title, sub = sub)
+	};
+	if row.muted {
+		label =
+			tr!("phone.shell.tab_status", label = &label, status = &tr!("core.tabbar.alerts_off"));
+	}
 	let mut shot = NodeId::default();
 	ui!(patch ui, root =>
 		<button class="dw-tcard tp-press" class:on={row.on} data-tab={tab_id.to_string()}
 			class:need={tone.is_some()} data-tone={tone} data-tc={row.color.map(|c| c.key())}
 			aria-current={if row.on { "true" } else { "false" }}
-			aria-label={if let Some(m) = &tab.mark {
-				tr!("phone.shell.tab_description_with_status", title = &row.title, sub = sub, status = &m.words)
-			} else { tr!("phone.shell.tab_description", title = &row.title, sub = sub) }}
+			aria-label={label}
 			on:click={PhoneAction::ShowTab(tab_id)}
 			on:pointerdown={move |doc, ev| tab_hold(doc, ev, tab_id)}>
 			<span ref={&mut shot} class="dw-shot" class:blank={tab.shot.is_none()}>
@@ -1651,6 +1686,7 @@ fn draw_card(ui: &mut Document, root: NodeId, tab: &TabItem) {
 				<span class="dw-tx">
 					<span class="dw-tt">{row.title.as_str()}</span><span class="dw-sub">{sub}</span>
 				</span>
+				if row.muted { <span class="dw-mute" aria-hidden="true"><i:bell-off/></span> }
 				if row.panes > 1 {
 					<span class="dw-np" title={tr!("phone.shell.pane_count", count = row.panes)}>{row.panes}</span>
 				}
@@ -1772,8 +1808,13 @@ fn show_tab(app: &mut Tern, index: usize) {
 
 /// Closes the drawer on a new tab in session `id`.
 fn new_tab_in(app: &mut Tern, id: u64) {
+	if app.session.space_of(id).is_none() {
+		return;
+	}
 	close(app);
-	app.session.switch_space(id);
+	if id != app.session.space {
+		app.session.switch_space(id);
+	}
 	Command::NewTab.run(app);
 }
 
@@ -2219,6 +2260,14 @@ pub enum Script {
 	/// at any width.
 	#[op("phone unfolded [{on}]")]
 	Unfolded(Option<OnOff>),
+	/// Shows iOS's drag handles at the ends of text a finger selects, as the
+	/// iOS app does.
+	#[op("phone handles")]
+	Handles,
+	/// Has the software keyboard up (bare: on), or not, as the host would
+	/// say; `size` gives the window the room it leaves.
+	#[op("phone keyboard [{on}]")]
+	Keyboard(Option<OnOff>),
 	/// Makes the window the phone client, as the iOS app is (bare: on), or
 	/// not: at most 600 px wide, it takes the phone shell.
 	///
@@ -2256,6 +2305,16 @@ impl Script {
 			},
 			Self::Large(on) => app.phone_ui.bar.large = on.is_none_or(OnOff::on),
 			Self::Unfolded(on) => app.phone_ui.bar.unfolded = on.is_none_or(OnOff::on),
+			Self::Handles => {
+				let mut host = *app.ui.host_config();
+				host.caps.selection_handles = stencil_ui::SelectionHandles::Lollipop;
+				host.caps.edit_menus = true;
+				app.ui.set_host_config(host);
+			},
+
+			Self::Keyboard(on) => {
+				super::phone_sheet::set_keyboard(app, on.is_none_or(OnOff::on));
+			},
 			Self::Phone(on) => app.phone_ui.bar.client = on.is_none_or(OnOff::on),
 		}
 		app.render();

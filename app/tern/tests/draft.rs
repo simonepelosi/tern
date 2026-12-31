@@ -185,6 +185,83 @@ fn typing_right_after_select_all_replaces_the_whole_draft() {
 	assert_eq!(edit["text"], "k", "the first key replaces the selection: {edit}");
 }
 
+/// What reached the chat program, distinguishing a paste from a key or
+/// submission.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplyInput {
+	Key(Vec<u8>),
+	Paste(String),
+}
+
+struct ReplyRecorder(flume::Sender<ReplyInput>);
+
+impl stencil_term::DeferredInput for ReplyRecorder {
+	fn write(&mut self, bytes: &[u8]) {
+		self.0.send(ReplyInput::Key(bytes.to_vec())).unwrap();
+	}
+
+	fn paste(&mut self, text: &str, _: Vec<(String, Vec<u8>)>) {
+		self.0.send(ReplyInput::Paste(text.to_owned())).unwrap();
+	}
+}
+
+#[test]
+fn reply_with_selection_from_a_recorded_shortcut_and_the_palette() {
+	let mut session = open_draft("reply-with-selection");
+	for line in [
+		r#"prefs search "Reply with Selection""#,
+		r#"click ".pf-key[data-q*='reply_with_selection'] .pf-add""#,
+		"key F8",
+		"key Enter",
+		"prefs close",
+	] {
+		run(&mut session, line);
+	}
+
+	let (send, input) = flume::unbounded();
+	let app = session.app();
+	let pane = app.session.focus_id().unwrap();
+	app.stage
+		.grid_handle(pane)
+		.unwrap()
+		.with(&mut app.ui, |_, _, term| {
+			term
+				.unwrap()
+				.defer_input(Some(Box::new(ReplyRecorder(send))));
+		})
+		.unwrap();
+
+	// Double-click the first word of the fixture's message, not a fixed screen
+	// position.
+	let paragraph = app.ui.query_all(".md p").unwrap()[0];
+	let rect = app.ui.rect_now(paragraph).raw();
+	let select = format!("dblclick {:.0} {:.0}", rect.x + 12.0, rect.y + 9.0);
+	let quote = ReplyInput::Paste("> Tighten\n\n".into());
+	for steps in [&["key F8"][..], &["palette", r#"type ">Reply with Selection""#, "key Enter"]] {
+		run(&mut session, &select);
+		// Headless clicks lay out without the frame that publishes shortcut
+		// context.
+		run(&mut session, "wait 9");
+		assert_eq!(stencil_ui::input::selection_text(&session.app().ui), "Tighten");
+		for step in steps {
+			run(&mut session, step);
+		}
+		assert_eq!(input.try_recv().as_ref(), Ok(&quote), "{steps:?}");
+		assert!(input.is_empty(), "{steps:?} must not paste twice or submit");
+		let focused = state(&mut session)["focused_element"].to_string();
+		assert!(focused.contains("tv-input"), "the chat has the keys: {focused}");
+	}
+
+	// Neither an empty selection nor the draft itself is a transcript selection.
+	for step in ["click .sf-editor", "key Meta+a"] {
+		run(&mut session, step);
+		run(&mut session, "wait 9");
+		run(&mut session, "key F8");
+		assert_eq!(input.try_recv(), Ok(ReplyInput::Key(b"\x1b[19~".to_vec())), "{step}");
+		assert!(input.is_empty(), "only F8 reaches the program after {step}");
+	}
+}
+
 #[test]
 fn ime_commit_replaces_the_selected_composer_text() {
 	let composition = ["preedit \"に\"", "preedit \"にほん\"", "commit \"日本\""];

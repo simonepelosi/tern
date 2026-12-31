@@ -21,13 +21,17 @@
 
 use std::{
 	borrow::Cow,
-	sync::atomic::{AtomicU64, Ordering},
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
 };
 
 use stencil_hash::HashMap;
 
 use crate::{
 	listing::{Flags, Kind, Listing},
+	search::GlobFilter,
 	sort,
 	status::{Status, StatusDelta, StatusMap},
 };
@@ -74,6 +78,8 @@ struct Bits;
 impl Bits {
 	/// Cut to the pasteboard (rendered dim until pasted).
 	const CUT: u8 = 4;
+	/// Excluded by a tree glob on this entry or one of its folders.
+	const EXCLUDED: u8 = 8;
 	/// The slot is free.
 	const FREE: u8 = 2;
 	/// Shown open (expanded).
@@ -146,6 +152,8 @@ pub struct Tree {
 	ranks:        HashMap<NodeIx, u32>,
 	/// Git status of every changed path (paths relative to the root).
 	status:       StatusMap,
+	/// User exclusions from the visible tree; listings and paths stay intact.
+	exclusions:   Option<Arc<GlobFilter>>,
 	/// Bumps on every change.
 	generation:   u64,
 	/// Scratch path buffer.
@@ -189,6 +197,7 @@ impl Tree {
 			errors:       HashMap::default(),
 			ranks:        HashMap::default(),
 			status:       StatusMap::default(),
+			exclusions:   None,
 			generation:   next_generation(),
 			scratch:      Vec::new(),
 		}
@@ -340,6 +349,60 @@ impl Tree {
 	/// The status map (paths relative to the root).
 	pub const fn statuses(&self) -> &StatusMap {
 		&self.status
+	}
+
+	/// Whether the tree has any compiled exclusions.
+	pub const fn has_exclusions(&self) -> bool {
+		self.exclusions.is_some()
+	}
+
+	/// Sets the visible-path exclusions. The caller rebuilds its flat rows.
+	pub fn set_exclusions(&mut self, exclusions: Option<Arc<GlobFilter>>) {
+		if let Some(filter) = &exclusions {
+			let match_path = filter.has_path_exclusions();
+			let mut path = std::mem::take(&mut self.scratch);
+			// Visit parents before children. Recycled slots need not be in tree
+			// order.
+			let mut stack = self.kids(self.root()).to_vec();
+			while let Some(ix) = stack.pop() {
+				let excluded = self.excluded(self.parent(ix)) || {
+					let rel = if match_path {
+						self.rel_path(ix, &mut path);
+						path.as_slice()
+					} else {
+						self.name(ix)
+					};
+					filter.excludes_entry(&String::from_utf8_lossy(rel))
+				};
+				let bits = &mut self.nodes[ix.at()].bits;
+				if excluded {
+					*bits |= Bits::EXCLUDED;
+				} else {
+					*bits &= !Bits::EXCLUDED;
+				}
+				stack.extend_from_slice(self.kids(ix));
+			}
+			self.scratch = path;
+		} else if self.exclusions.is_some() {
+			for node in &mut self.nodes {
+				node.bits &= !Bits::EXCLUDED;
+			}
+		}
+		self.exclusions = exclusions;
+		self.generation = next_generation();
+	}
+
+	/// Whether a root-relative path (even one not yet listed) is excluded.
+	pub fn excludes_path(&self, rel: &[u8]) -> bool {
+		self
+			.exclusions
+			.as_ref()
+			.is_some_and(|filter| filter.excludes_path(&String::from_utf8_lossy(rel)))
+	}
+
+	/// Whether this entry or any of its folders is excluded.
+	fn excluded(&self, ix: NodeIx) -> bool {
+		self.nodes[ix.at()].bits & Bits::EXCLUDED != 0
 	}
 
 	/// Whether `ancestor` is `ix` or one of its folders.
@@ -515,6 +578,12 @@ impl Tree {
 			path.push(b'/');
 		}
 		let base = path.len();
+		let inherited = self.excluded(dir);
+		let match_path = !inherited
+			&& self
+				.exclusions
+				.as_deref()
+				.is_some_and(GlobFilter::has_path_exclusions);
 		let start = self.kids.len();
 		let (mut i, mut j) = (0, 0);
 		while i < old_len || j < listing.len() {
@@ -557,11 +626,22 @@ impl Tree {
 						kind: e.kind,
 						load: Load::Unloaded,
 						flags: e.flags,
-						bits: 0,
+						bits: if inherited { Bits::EXCLUDED } else { 0 },
 						status,
 						agg,
 					});
 					self.set_name(ix, e.name);
+					if !inherited && let Some(filter) = &self.exclusions {
+						let name = self.name(ix);
+						let rel = if match_path {
+							&path[..base + name.len()]
+						} else {
+							name
+						};
+						if filter.excludes_entry(&String::from_utf8_lossy(rel)) {
+							self.nodes[ix.at()].bits |= Bits::EXCLUDED;
+						}
+					}
 					self.kids.push(ix);
 					merged.added += 1;
 					j += 1;
@@ -873,7 +953,9 @@ impl View {
 	/// Whether `ix` shows under these settings.
 	pub fn shows(self, tree: &Tree, ix: NodeIx) -> bool {
 		let flags = tree.flags(ix);
-		(self.hidden || !flags.has(Flags::HIDDEN)) && (self.ignored || !flags.has(Flags::IGNORED))
+		(self.hidden || !flags.has(Flags::HIDDEN))
+			&& (self.ignored || !flags.has(Flags::IGNORED))
+			&& !tree.excluded(ix)
 	}
 
 	/// Whether rows follow the tree's own order (names, ascending).
@@ -1323,6 +1405,71 @@ mod tests {
 		tree.merge(tree.root(), &listing(&[("src", false)]));
 		assert_ne!(tree.resolve(b"src"), Some(src));
 		assert!(!tree.is_live(a));
+	}
+
+	#[test]
+	fn exclusions_follow_refreshes_and_reused_nodes() {
+		let paths = [
+			(&b"src/generated/deep/hidden.rs"[..], false),
+			(&b"src/retired.tmp"[..], false),
+			(&b"elsewhere/generated/visible.rs"[..], false),
+		];
+		let (mut tree, _) = Tree::from_paths(paths, &StatusMap::default());
+		let view = View { compact: false, ..View::default() };
+		let shows = |tree: &Tree, path: &[u8]| view.shows(tree, tree.resolve(path).unwrap());
+		let src = tree.resolve(b"src").unwrap();
+		let generated = tree.resolve(b"src/generated").unwrap();
+		let retired = tree.resolve(b"src/retired.tmp").unwrap();
+		let filter = GlobFilter::tree_exclusions(
+			&["src/generated/", "src/*.tmp", "scratch/"].map(str::to_owned),
+		);
+		tree.set_exclusions(Some(Arc::new(filter)));
+		assert!(!shows(&tree, b"src/generated/deep/hidden.rs"));
+		assert!(!shows(&tree, b"src/retired.tmp"));
+		assert!(shows(&tree, b"elsewhere/generated/visible.rs"));
+		assert!(tree.excludes_path(b"src/generated/deep/unlisted.rs"));
+		assert!(!tree.excludes_path(b"elsewhere/generated/unlisted.rs"));
+
+		let mut flat = Flat::default();
+		flat.rebuild(&tree, view);
+		tree.merge(src, &listing(&[("generated", true), ("scratch", true)]));
+		flat.refresh(&tree, view, src);
+		tree.merge(
+			src,
+			&listing(&[
+				("generated", true),
+				("scratch", true),
+				("fresh.rs", false),
+				("new.tmp", false),
+			]),
+		);
+		flat.refresh(&tree, view, src);
+		assert_eq!(tree.resolve(b"src/fresh.rs"), Some(retired));
+		assert!(!shows(&tree, b"src/new.tmp"));
+		assert!(!shows(&tree, b"src/scratch"));
+		assert_eq!(names(&tree, &flat), [
+			"elsewhere",
+			"  generated",
+			"    visible.rs",
+			"src",
+			"  fresh.rs",
+		]);
+
+		tree.merge(generated, &listing(&[("deep", true), ("new.rs", false)]));
+		assert!(!shows(&tree, b"src/generated/new.rs"));
+		let filter = GlobFilter::tree_exclusions(&["fresh.rs".to_owned()]);
+		tree.set_exclusions(Some(Arc::new(filter)));
+		assert!(shows(&tree, b"src/generated/deep/hidden.rs"));
+		assert!(shows(&tree, b"src/generated/new.rs"));
+		assert!(shows(&tree, b"src/new.tmp"));
+		assert!(shows(&tree, b"src/scratch"));
+		assert!(!shows(&tree, b"src/fresh.rs"));
+		let filter = GlobFilter::tree_exclusions(&["/fresh.rs".to_owned(), "/elsewhere".to_owned()]);
+		tree.set_exclusions(Some(Arc::new(filter)));
+		assert!(shows(&tree, b"src/fresh.rs"), "a leading slash names the root's own entry");
+		assert!(!shows(&tree, b"elsewhere/generated/visible.rs"));
+		tree.set_exclusions(None);
+		assert!(shows(&tree, b"src/fresh.rs"));
 	}
 
 	#[test]

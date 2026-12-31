@@ -24,18 +24,26 @@
 //! puts one) resumes without the question. A link that names no session
 //! file (an omp that never reported one) finds the pane it ran in while
 //! that still shows an omp chat.
+//!
+//! Links to panes and tabs ([`super::jump`]) wait, find their host and look
+//! through this machine's other windows the same way ([`open_place`]).
 
-use std::path::{Path, PathBuf};
+use std::{
+	collections::BTreeSet,
+	io,
+	path::{Path, PathBuf},
+};
 
 use flume::{Receiver, TryRecvError};
 use stencil_i18n::tr;
 use stencil_kit::ToastLevel;
 use stencil_window::ClipboardData;
 
-use super::{Tern, services::Capability};
+use super::{Tern, jump, services::Capability};
 use crate::{
 	daemon::{
 		client::Client,
+		script::Script,
 		wire::{ClientKind, PaneInfo, Show},
 	},
 	session::{
@@ -115,27 +123,46 @@ fn is_link(url: &str) -> bool {
 		&& matches!(url.as_bytes().get(PREFIX.len()), None | Some(b'?' | b'/'))
 }
 
-/// The daemon lookups under way ([`open_url`] of a session not in this
-/// window).
+/// What a followed link leads to.
+#[derive(Debug)]
+enum Goal {
+	/// An omp session.
+	Chat(Link),
+	/// A pane or tab.
+	Place(jump::Link),
+}
+
+impl Goal {
+	/// The host it is on, by name; `None`: this machine.
+	fn host(&self) -> Option<&str> {
+		match self {
+			Self::Chat(link) => link.host.as_deref(),
+			Self::Place(link) => link.host.as_deref(),
+		}
+	}
+}
+
+/// The daemon lookups under way ([`open_url`] of a session, pane or tab not
+/// in this window).
 #[derive(Default)]
 pub struct Lookups {
-	/// Each worker's answer, with the link it looked up.
-	asks: Vec<Receiver<(Link, Found)>>,
+	/// Each worker's answer, with what it looked up.
+	asks: Vec<Receiver<(Goal, Found)>>,
 	/// Links that came before what they name could show ([`open_held`]):
 	/// while this machine's daemon could still replace the launch's tabs,
 	/// or their host was on its way.
-	held: Vec<Link>,
+	held: Vec<Goal>,
 }
 
 pub(in crate::view) fn install(app: &mut Tern) {
 	app.subscribe(app.stage.root(), &[Capability::SessionLink], poll);
 }
 
-/// What the daemon said of a link's session.
+/// What the daemon said of a link's session, pane or tab.
 enum Found {
 	/// A window on this machine holds its pane and was asked to show it.
 	Shown,
-	/// No pane runs it any more.
+	/// No pane runs it any more, or nothing has its id.
 	Gone,
 	/// The daemon could not be asked, or no window took the ask.
 	Failed(String),
@@ -225,14 +252,22 @@ fn escape_html(text: &str) -> String {
 	out
 }
 
-/// Comes back to the omp session a link names, which the system opened;
-/// `false` for any other link.
+/// Comes back to the omp session, pane or tab a link names, which the
+/// system opened; `false` for any other link.
 pub fn open_url(app: &mut Tern, url: &str) -> bool {
+	if jump::is_link(url) {
+		match jump::Link::parse(url) {
+			Some(link) => open_place(app, link),
+			None => jump::malformed(app, url),
+		}
+		app.render();
+		return true;
+	}
 	if !is_link(url) {
 		return false;
 	}
 	if let Some(link) = Link::parse(url) {
-		open(app, link);
+		open(app, Goal::Chat(link));
 	} else {
 		tracing::warn!(url, "not a session link Tern takes");
 		stencil_kit::toast_level(
@@ -246,20 +281,26 @@ pub fn open_url(app: &mut Tern, url: &str) -> bool {
 	true
 }
 
-/// Brings Tern forward on the pane running `link`'s session, asks the
-/// daemon for it when this window holds none, else resumes it. A link
-/// whose session cannot show yet waits ([`open_held`]).
-fn open(app: &mut Tern, link: Link) {
+/// Brings Tern forward on the pane or tab `link` names, in this window or
+/// another on this machine; a toast says when none has it.
+pub(super) fn open_place(app: &mut Tern, link: jump::Link) {
+	open(app, Goal::Place(link));
+}
+
+/// Brings Tern forward on the pane or tab `goal` leads to, asks the
+/// daemon for it when this window holds none, else resumes the session it
+/// names. A goal that cannot show yet waits ([`open_held`]).
+fn open(app: &mut Tern, goal: Goal) {
 	// A launch's link comes before the window attached: neither the daemon,
 	// the tabs it keeps nor the hosts it reconnects were asked yet.
 	if !app.session.local_settled() {
-		app.desktop.session_links.held.push(link);
+		app.desktop.session_links.held.push(goal);
 		return;
 	}
-	let host = match &link.host {
+	let host = match goal.host() {
 		None => LOCAL,
 		Some(name) => {
-			let Some(host) = app.session.hosts().iter().find(|h| h.name == *name) else {
+			let Some(host) = app.session.hosts().iter().find(|h| h.name == name) else {
 				stencil_kit::toast_level(
 					&mut app.ui,
 					ToastLevel::Error,
@@ -272,7 +313,7 @@ fn open(app: &mut Tern, link: Link) {
 			// daemon attached and listed its panes: the session a relaunch
 			// shows there first must not stay in front.
 			if app.session.host_arriving(host.id) {
-				app.desktop.session_links.held.push(link);
+				app.desktop.session_links.held.push(goal);
 				return;
 			}
 			if host.link.client().is_none() {
@@ -288,16 +329,45 @@ fn open(app: &mut Tern, link: Link) {
 			host.id
 		},
 	};
-	if let Some(id) = find(app, host, &link) {
-		super::notices::bring_forward(app, Some(id));
+	if go(app, host, &goal) {
 		return;
 	}
 	// Another window may hold it, or this one before it heard of it.
 	if host == LOCAL && app.session.attached() {
-		ask_daemon(app, link);
+		ask_daemon(app, goal);
 		return;
 	}
-	resume(app, host, link.session.as_deref());
+	give_up(app, host, &goal);
+}
+
+/// Brings Tern forward on what this window holds of `goal` on host `host`;
+/// `false` when it holds none.
+fn go(app: &mut Tern, host: HostId, goal: &Goal) -> bool {
+	match goal {
+		Goal::Chat(link) => {
+			let Some(id) = find(app, host, link) else {
+				return false;
+			};
+			super::notices::bring_forward(app, Some(id));
+		},
+		Goal::Place(link) => {
+			let Some(place) = link.target.live(&app.session, host) else {
+				return false;
+			};
+			place.go(app);
+			super::notices::bring_forward(app, None);
+		},
+	}
+	true
+}
+
+/// No window holds `goal`, which is on host `host`: a session resumes, a
+/// pane or tab is gone.
+fn give_up(app: &mut Tern, host: HostId, goal: &Goal) {
+	match goal {
+		Goal::Chat(link) => resume(app, host, link.session.as_deref()),
+		Goal::Place(link) => jump::gone(app, link.target),
+	}
 }
 
 /// Follows the links [`open`] held back once this machine's daemon settled;
@@ -309,8 +379,8 @@ pub(in crate::view) fn open_held(app: &mut Tern) {
 	}
 	let held = std::mem::take(&mut app.desktop.session_links.held);
 	let count = held.len();
-	for link in held {
-		open(app, link);
+	for goal in held {
+		open(app, goal);
 	}
 	// Only a link that went somewhere changed what shows; one still waiting
 	// asks for no frame.
@@ -340,17 +410,16 @@ fn find(app: &Tern, host: HostId, link: &Link) -> Option<u64> {
 	}
 }
 
-/// Asks this machine's daemon on a worker for the pane running `link`'s
-/// session and has the window holding it show it; [`poll`] takes the
-/// answer.
-fn ask_daemon(app: &mut Tern, link: Link) {
+/// Asks this machine's daemon on a worker for the pane `goal` leads to and
+/// has the window holding it show it; [`poll`] takes the answer.
+fn ask_daemon(app: &mut Tern, goal: Goal) {
 	let (tx, rx) = flume::bounded(1);
 	let wake = app.service_wake(Capability::SessionLink);
 	let spawned = stencil_thread::Builder::new("tern-session-link", stencil_thread::Qos::User)
 		.spawn(move || {
 			let _span = tracing::debug_span!("session_link_lookup").entered();
-			let found = look_up(&link);
-			if tx.send((link, found)).is_ok() {
+			let found = look_up(&goal);
+			if tx.send((goal, found)).is_ok() {
 				wake.wake();
 			}
 		});
@@ -368,10 +437,10 @@ fn ask_daemon(app: &mut Tern, link: Link) {
 	}
 }
 
-/// What this machine's daemon says of `link`'s session, having the window
-/// holding its pane show it ([`Show::Pane`]: only command lines and the
-/// tray may ask, so the worker connects as one). Blocks.
-fn look_up(link: &Link) -> Found {
+/// What this machine's daemon says of `goal`, having the window holding its
+/// pane show it ([`Show::Pane`]: only command lines and the tray may ask, so
+/// the worker connects as one). Blocks.
+fn look_up(goal: &Goal) -> Found {
 	let Some(socket) = crate::daemon::socket_path() else {
 		return Found::Failed(
 			tr!("stage.session_link.no_directory_for_the_daemon_s_socket").into_owned(),
@@ -385,7 +454,17 @@ fn look_up(link: &Link) -> Found {
 		Ok(inspect) => inspect,
 		Err(error) => return Found::Failed(error.to_string()),
 	};
-	let Some(pane) = running(&inspect.panes, link) else {
+	let pane = match goal {
+		Goal::Chat(link) => running(&inspect.panes, link),
+		Goal::Place(link) => {
+			let windows = inspect.clients.iter().filter_map(|c| c.window.as_deref());
+			match pane_in(&socket, windows.collect(), link.target) {
+				Ok(pane) => pane,
+				Err(error) => return Found::Failed(error.to_string()),
+			}
+		},
+	};
+	let Some(pane) = pane else {
 		return Found::Gone;
 	};
 	match client.show(Show::Pane(pane)) {
@@ -395,6 +474,37 @@ fn look_up(link: &Link) -> Found {
 		},
 		Err(error) => Found::Failed(error),
 	}
+}
+
+/// The pane to show for `target` among the windows of keys `windows`, each
+/// of which the daemon on `socket` answers for alone: a tab's focused pane,
+/// else another whose program the daemon runs. Blocks.
+///
+/// # Errors
+/// When the daemon stops answering.
+fn pane_in(
+	socket: &Path,
+	windows: BTreeSet<&str>,
+	target: jump::Target,
+) -> io::Result<Option<u64>> {
+	for key in windows {
+		let window = Script::connect_in(socket, key)?.inspect();
+		let found = match target {
+			jump::Target::Pane(id) => window.panes.iter().any(|p| p.pane == id).then_some(id),
+			jump::Target::Tab(id) => window
+				.tree
+				.sessions
+				.iter()
+				.flat_map(|s| &s.tabs)
+				.find(|t| t.id == id)
+				.and_then(|t| t.blocks.iter().filter(|b| b.live).max_by_key(|b| b.focused))
+				.map(|b| b.id),
+		};
+		if found.is_some() {
+			return Ok(found);
+		}
+	}
+	Ok(None)
 }
 
 /// The pane among a daemon's `panes` whose program still runs `link`'s
@@ -426,18 +536,17 @@ fn poll(app: &mut Tern) {
 			Err(TryRecvError::Empty) => true,
 			Err(TryRecvError::Disconnected) => false,
 		});
-	for (link, found) in answers {
+	for (goal, found) in answers {
 		match found {
 			Found::Shown => {},
-			Found::Gone => resume(app, LOCAL, link.session.as_deref()),
+			Found::Gone => give_up(app, LOCAL, &goal),
 			Found::Failed(error) => {
-				tracing::warn!(%error, "cannot look up a session link in the daemon");
-				stencil_kit::toast_level(
-					&mut app.ui,
-					ToastLevel::Error,
-					&tr!("stage.session_link.couldn_t_find_the_session"),
-					&error,
-				);
+				tracing::warn!(%error, ?goal, "cannot look up a link in the daemon");
+				let title = match goal {
+					Goal::Chat(_) => tr!("stage.session_link.couldn_t_find_the_session"),
+					Goal::Place(_) => tr!("stage.jump.couldn_t_find_it"),
+				};
+				stencil_kit::toast_level(&mut app.ui, ToastLevel::Error, &title, &error);
 			},
 		}
 		app.render();
@@ -593,6 +702,56 @@ fn host_label(app: &Tern, host: HostId) -> String {
 mod tests {
 	use super::*;
 
+	/// A pane or tab another window of this machine holds is found by the
+	/// daemon that numbered it, under that window's key.
+	#[cfg(unix)]
+	#[test]
+	fn a_place_is_found_in_whichever_window_holds_it() {
+		use std::{
+			thread,
+			time::{Duration, Instant},
+		};
+
+		use crate::settings::Settings;
+
+		let dir = tempfile::tempdir().expect("tmp");
+		let socket = crate::daemon::private_socket(dir.path());
+		let path = socket.clone();
+		stencil_thread::Builder::new("tern-daemon", stencil_thread::Qos::User)
+			.spawn(move || crate::daemon::serve(&path))
+			.expect("spawn");
+		let deadline = Instant::now() + Duration::from_secs(5);
+		let (client, welcome) = loop {
+			match Client::connect_as(&socket, ClientKind::Window, "second") {
+				Ok(attached) => break attached,
+				Err(error) => assert!(Instant::now() < deadline, "no daemon: {error}"),
+			}
+			thread::sleep(Duration::from_millis(5));
+		};
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(crate::session::Session::new(settings, dir.path().into(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let host = app
+			.session
+			.attach_client("box", client, welcome)
+			.expect("the window attaches");
+		app.session.switch_host(host);
+		app.render();
+		let pane = hosts::native(app.session.focus_id().expect("a pane"));
+		let tab = hosts::native(app.session.tab().expect("a tab").id);
+
+		let find = |target| pane_in(&socket, BTreeSet::from(["", "second"]), target);
+		while find(jump::Target::Tab(tab)).expect("the daemon answers") != Some(pane) {
+			assert!(Instant::now() < deadline, "the window's tab never showed up");
+			app.poll();
+			app.session.publish();
+			thread::sleep(Duration::from_millis(5));
+		}
+		assert_eq!(find(jump::Target::Pane(pane)).unwrap(), Some(pane));
+		assert_eq!(find(jump::Target::Pane(tab)).unwrap(), None);
+	}
+
 	/// A link reads back as it was written, whatever its session file and
 	/// host hold; a link of another version, without a pane or not Tern's
 	/// reads as none, and a session that is no session file is dropped.
@@ -661,6 +820,7 @@ mod tests {
 			title: String::new(),
 			followed: false,
 			omp_session_file: file.map(str::to_owned),
+			acp_session: None,
 			quiet_ms: 0,
 			working: false,
 			hibernated: false,

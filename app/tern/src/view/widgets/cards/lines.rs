@@ -10,7 +10,8 @@
 //!   heading says where the view is.
 //! - The commands it holds (a click on the failed ones goes to the last one),
 //!   the memory it takes in this window, and how many lines the limit let go.
-//! - Find, Top, End and Clear, the scrollback's own commands.
+//! - Find, Top, End and Clear, the scrollback's own commands (no Clear for a
+//!   lost host's text).
 //!
 //! Everything comes off the terminal the window already holds: the bars'
 //! index and a walk over the packed pages' sizes, none unpacked, so a read
@@ -24,9 +25,12 @@ use stencil_ui::{Document, Event, NodeId, css::Length, ui};
 use tern_icons::Icon;
 
 use super::{Card, Cx, Tern};
-use crate::view::{
-	commands::Command,
-	prefs::{self, Page},
+use crate::{
+	session::Pane,
+	view::{
+		commands::Command,
+		prefs::{self, Page},
+	},
 };
 
 /// The map's width in its viewBox units: the card's inner width (px).
@@ -85,6 +89,9 @@ struct Kept {
 	offset:   usize,
 	/// A full-screen program has the screen.
 	alt:      bool,
+	/// It is a lost host's text ([`Pane::keeps_text`]), with no program to
+	/// clear.
+	lost:     bool,
 	/// Lines the limit let go, once it is reached.
 	dropped:  u64,
 	/// The commands marked; `None` when the shell marks none.
@@ -141,7 +148,7 @@ fn watch(doc: &mut Document, body: NodeId, was: Seen) {
 			let now = app
 				.session
 				.focused()
-				.and_then(|pane| Some((pane.id, pane.term.as_ref()?.screen().display_offset())));
+				.and_then(|pane| Some((pane.id, pane.navigable()?.screen().display_offset())));
 			if now == was {
 				watch(&mut app.ui, body, was);
 			} else {
@@ -154,7 +161,7 @@ fn watch(doc: &mut Document, body: NodeId, was: Seen) {
 /// What the focused terminal keeps now; `None` for a pane without one.
 fn read(app: &Tern) -> Option<Kept> {
 	let pane = app.session.focused()?;
-	let screen = pane.term.as_ref()?.screen();
+	let screen = pane.navigable()?.screen();
 	let lines = screen.history_len();
 	let rows = usize::from(screen.rows());
 	let limit = app.session.settings.scrollback_lines.max(rows);
@@ -162,7 +169,8 @@ fn read(app: &Tern) -> Option<Kept> {
 	let mut commands = Commands::default();
 	let mut marked = false;
 	let mut ticks: Vec<(u16, Tick)> = Vec::new();
-	let at_prompt = screen.at_shell_prompt();
+	// Nor does a lost host's text say one runs.
+	let idle = screen.at_shell_prompt() || pane.term.is_none();
 	let mut bars = screen.history_bars().chain(screen.grid_bars()).peekable();
 	while let Some((row, bar)) = bars.next() {
 		marked = true;
@@ -171,7 +179,7 @@ fn read(app: &Tern) -> Option<Kept> {
 			Some(_) => Tick::Failed,
 			// The newest bar's command runs unless its prompt waits; an
 			// older one without a status never ran one.
-			None if !at_prompt && bars.peek().is_none() => Tick::Running,
+			None if !idle && bars.peek().is_none() => Tick::Running,
 			None => continue,
 		};
 		match tick {
@@ -196,6 +204,7 @@ fn read(app: &Tern) -> Option<Kept> {
 		limit,
 		offset: screen.display_offset(),
 		alt: screen.alt_screen(),
+		lost: pane.keeps_text(),
 		dropped: if lines >= limit { dropped } else { 0 },
 		commands: marked.then_some(commands),
 		ticks: Rc::new(ticks),
@@ -319,8 +328,10 @@ fn scrollback(doc: &mut Document, body: NodeId, k: &Kept) -> NodeId {
 					on:click={|doc, ev| run(doc, ev, Command::ScrollTop)}><i:arrow-up/><span>{tr!("widgets.cards_lines.top")}</span></button>
 				<button class="wgc-btn" class:off={!scrolls || k.offset == 0} title={Command::ScrollBottom.title()}
 					on:click={|doc, ev| run(doc, ev, Command::ScrollBottom)}><i:arrow-down/><span>{tr!("widgets.cards_lines.end")}</span></button>
-				<button class="wgc-btn danger wgc-lines-clear" aria-label={tr!("widgets.cards_lines.clear_scrollback")} title={clear_title}
-					on:click={|doc, ev| run(doc, ev, Command::Clear)}><i:eraser/></button>
+				if !k.lost {
+					<button class="wgc-btn danger wgc-lines-clear" aria-label={tr!("widgets.cards_lines.clear_scrollback")} title={clear_title}
+						on:click={|doc, ev| run(doc, ev, Command::Clear)}><i:eraser/></button>
+				}
 			</div>
 		</div>
 	)
@@ -444,7 +455,7 @@ fn last_failed(app: &mut Tern) {
 
 /// The focused pane's screen.
 fn focused_screen(app: &Tern) -> Option<&Screen> {
-	Some(app.session.focused()?.term.as_ref()?.screen())
+	Some(app.session.focused()?.navigable()?.screen())
 }
 
 /// Scrolls the focused terminal's view to `offset` lines back.
@@ -454,7 +465,7 @@ fn scroll_to(app: &mut Tern, offset: usize) {
 	};
 	let Tern { ui, session, stage, .. } = app;
 	let (Some(term), Some(handle)) =
-		(session.pane_mut(id).and_then(|p| p.term.as_mut()), stage.grid_handle(id))
+		(session.pane_mut(id).and_then(Pane::navigable_mut), stage.grid_handle(id))
 	else {
 		return;
 	};

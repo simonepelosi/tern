@@ -130,6 +130,7 @@ export type IconName =
    | 'info'
    | 'help'
    | 'bell'
+   | 'bell-off'
    | 'shield'
    | 'shield-alert'
    | 'slash'
@@ -587,12 +588,18 @@ export interface TextProps {
    readonly sources?: boolean;
 }
 
+/** A styled match in Markdown prose or code. */
+export interface MdMark extends SpanData {
+   /** Draw this icon over the first character, keeping the original text for copying. */
+   readonly leadingIcon?: IconName;
+}
+
 /** Props of `md`. */
 export interface MdProps {
    readonly text?: string;
    /** The source is still arriving. */
    readonly stream?: boolean;
-   readonly marks?: readonly (string | SpanData)[];
+   readonly marks?: readonly (string | MdMark)[];
    /** The folder a shell code block's Run runs in (`~` the home, relative under the pane's folder); default the pane's. */
    readonly cwd?: string;
    /** `false`: shell code blocks offer no Run. */
@@ -1296,6 +1303,8 @@ export interface Decor {
    readonly to: number;
    readonly s: SpanToken;
    readonly fx?: SpanFx;
+   /** Draw this icon over the first character, keeping the original text for copying. */
+   readonly leadingIcon?: IconName;
    /** The id of an image blob the range stands for (an attachment drawn as a token): copying the range copies the image. */
    readonly blob?: string;
 }

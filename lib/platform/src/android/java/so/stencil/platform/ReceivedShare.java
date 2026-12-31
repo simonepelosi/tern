@@ -31,6 +31,17 @@ final class ReceivedShare {
 
     private ReceivedShare() {}
 
+    /** Whether a share of type {@code type} is of text: a link, a quote, a text file. */
+    static boolean isText(String type) {
+        return type != null && type.regionMatches(true, 0, "text/", 0, 5);
+    }
+
+    /** The original selection, including indentation and line breaks; null if blank. */
+    static String text(CharSequence extra) {
+        String text = extra == null ? "" : extra.toString();
+        return text.trim().isEmpty() ? null : text;
+    }
+
     /**
      * The items a share carries, in the sender's order: its EXTRA_STREAM's, else
      * its ClipData's (senders fill in either or both); repeats and nulls dropped,

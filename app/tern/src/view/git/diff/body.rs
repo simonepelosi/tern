@@ -307,6 +307,11 @@ impl Body {
 		&self.rows.layout
 	}
 
+	/// Whether every unchanged line shows ([`Rows::unfolded`]).
+	pub(super) fn unfolded(&self) -> Option<bool> {
+		self.rows.unfolded()
+	}
+
 	/// The diff shown.
 	pub fn doc_ref(&self) -> Option<&DiffDoc> {
 		self.rows.doc()
@@ -2261,15 +2266,85 @@ fn apply_hunk(app: &mut Tern, id: u64, revision: u64, header: usize, action: Row
 
 #[cfg(all(test, desktop))]
 mod tests {
-	use std::{fmt::Write, fs, time::Instant};
+	use std::{fmt::Write, fs, path::Path, time::Instant};
 
 	use stencil_git::{fixture, repos::Place};
+	use stencil_kit::rail;
 
 	use super::*;
 	use crate::{
 		session::{Session, git::annotations::Set},
 		settings::Settings,
 	};
+
+	/// The working-tree review of `root`, polled until its first file's diff
+	/// is `ready`.
+	fn reviewing(root: &Path, ready: impl Fn(&Body) -> bool) -> (Tern, u64) {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, root.to_owned(), true));
+		app.session.set_wake(Wake::Noop);
+		app.ui.set_viewport(1000.0, 620.0, 1.0);
+		let id = app.session.review_git(Place::local(root.to_owned()), None);
+		let start = Instant::now();
+		loop {
+			app.poll();
+			app.render();
+			app.ui.update(0.0);
+			if surface(&app, id).is_some_and(|d| ready(&d.body)) {
+				return (app, id);
+			}
+			assert!(start.elapsed() < Duration::from_secs(10), "diff did not load");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+
+	#[test]
+	fn the_header_toggle_opens_the_whole_file_and_marks_its_changes() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = fixture::repo(dir.path()).unwrap();
+		let (mut app, id) = reviewing(&root, |b| b.unfolded().is_some());
+		let bar = surface(&app, id).unwrap().n.bar.unwrap().bar();
+		let toggle = |app: &Tern| app.ui.query_all(".kd-ctx").unwrap()[0];
+		let pressed = |app: &Tern| app.ui.attr(toggle(app), "aria-pressed") == Some(&"true".into());
+		let marks = |app: &Tern| rail::geometry(&app.ui, bar).map_or(0, |g| g.marks.len());
+		let joined = |app: &Tern| app.ui.query_all(".kd-r.hk.joined").unwrap().len();
+		let press = |app: &mut Tern| {
+			let button = toggle(app);
+			assert!(app.ui.click(button));
+			app.drain_deferred();
+			app.ui.update(0.0);
+		};
+		assert_eq!((pressed(&app), marks(&app), joined(&app)), (false, 0, 0));
+
+		press(&mut app);
+		assert!(pressed(&app));
+		assert!(joined(&app) > 0, "headers recede");
+		let bands = marks(&app);
+		assert!(bands > 0, "changes are marked");
+
+		// Find hits follow the bands; a press on either goes where it points.
+		git::with_repo(&mut app, id, |repo, _| repo.set_diff_search(Some("lane")));
+		app.render();
+		let hits = marks(&app) - bands;
+		assert!(hits > 1);
+		minimap::jump(&mut app, id, bands - 1);
+		let last = surface(&app, id)
+			.unwrap()
+			.body
+			.doc_ref()
+			.unwrap()
+			.hunks
+			.len()
+			- 1;
+		assert!(last > 0);
+		assert_eq!(super::super::open(&app, id).unwrap().hunk, last);
+		minimap::jump(&mut app, id, bands + hits - 1);
+		let search = super::super::open(&app, id).unwrap().search.as_ref();
+		assert_eq!(search.unwrap().cur, hits - 1);
+
+		press(&mut app);
+		assert_eq!((pressed(&app), marks(&app), joined(&app)), (false, hits, 0));
+	}
 
 	#[test]
 	fn plugin_notes_keep_code_in_place_and_retarget_an_in_flight_scroll() {
@@ -2281,23 +2356,7 @@ mod tests {
 			writeln!(text, "// Replacement {i}").unwrap();
 		}
 		fs::write(root.join(path), text).unwrap();
-		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
-		let mut app = Tern::new(Session::new(settings, root.clone(), true));
-		app.session.set_wake(Wake::Noop);
-		app.ui.set_viewport(1000.0, 620.0, 1.0);
-		let id = app.session.review_git(Place::local(root), None);
-
-		let start = Instant::now();
-		loop {
-			app.poll();
-			app.render();
-			app.ui.update(0.0);
-			if surface(&app, id).is_some_and(|d| d.body.rows.layout.len() > 200) {
-				break;
-			}
-			assert!(start.elapsed() < Duration::from_secs(10), "diff did not load");
-			std::thread::sleep(Duration::from_millis(5));
-		}
+		let (mut app, id) = reviewing(&root, |b| b.rows.layout.len() > 200);
 
 		let diff = surface(&app, id).unwrap();
 		let (scroll, rows) = (diff.n.scroll, &diff.body.rows);

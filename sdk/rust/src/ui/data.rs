@@ -519,18 +519,21 @@ pub struct Hunk {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Decor {
 	/// Start.
-	pub from: usize,
+	pub from:         usize,
 	/// End.
-	pub to:   usize,
+	pub to:           usize,
 	/// Style tokens.
-	pub s:    String,
+	pub s:            String,
 	/// An effect.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub fx:   Option<super::types::Fx>,
+	pub fx:           Option<super::types::Fx>,
 	/// The id of an image blob the range stands for (an attachment drawn as
 	/// a token): copying the range copies the image.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub blob: Option<String>,
+	pub blob:         Option<String>,
+	/// An icon drawn over the first character, which stays in the text.
+	#[serde(rename = "leadingIcon", skip_serializing_if = "Option::is_none")]
+	pub leading_icon: Option<String>,
 }
 
 /// A shimmer's sweep colors, as span tokens.

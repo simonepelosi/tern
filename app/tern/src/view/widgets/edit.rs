@@ -1022,7 +1022,7 @@ fn builtin_about(value: Builtin) -> std::borrow::Cow<'static, str> {
 		Builtin::Gpu => tr!("widgets.builtin_descriptions.gpu"),
 		Builtin::Disk => tr!("widgets.builtin_descriptions.disk"),
 		Builtin::Network => tr!("widgets.builtin_descriptions.network"),
-		Builtin::Load => tr!("widgets.builtin_descriptions.load"),
+		Builtin::Load => tr!("widgets.cards_cpu.load_average_over_1_5_and_15_minutes"),
 		Builtin::Agents => tr!("widgets.builtin_descriptions.agents"),
 		Builtin::Clock => tr!("widgets.builtin_descriptions.clock"),
 		Builtin::Version => tr!("widgets.builtin_descriptions.version"),

@@ -29,6 +29,7 @@
     "fix:changelog": "bun tools/build/changelog.ts fix"
   },
   "devDependencies": {
+    "@resvg/resvg-js": "2.6.2",
     "@types/node": "catalog:",
     "oxfmt": "catalog:",
     "oxlint": "catalog:",

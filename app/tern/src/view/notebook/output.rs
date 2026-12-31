@@ -918,7 +918,18 @@ fn menu_items(copy: &Rc<Copyable>, dir: &Path) -> Vec<MenuItem> {
 					.lead(Icon::Image)
 					.on_click(move |doc: &mut Document| {
 						let p = p.clone();
-						crate::view::defer(doc, move |app| copy_image(app, &p, file));
+						crate::view::defer(doc, move |app| {
+							let Some(bytes) = p.bytes() else {
+								return;
+							};
+							// Unrecognized bytes are taken for markup, whose error
+							// says nothing about a raster.
+							if file != FileType::Svg && stencil_image::Format::sniff(&bytes).is_none() {
+								copy_failed(app, &tr!("blocks.notebook.unknown_image_format"));
+								return;
+							}
+							copy_image(app, bytes);
+						});
 					}),
 			);
 		}
@@ -956,13 +967,10 @@ fn menu_items(copy: &Rc<Copyable>, dir: &Path) -> Vec<MenuItem> {
 
 /// Copy image: the picture on the clipboard (SVG drawn at 2× on the GPU,
 /// as the screen draws it).
-fn copy_image(app: &mut Tern, payload: &Payload, file: FileType) {
-	let Some(bytes) = payload.bytes() else {
-		return;
-	};
-	if file == FileType::Svg {
+pub(in crate::view) fn copy_image(app: &mut Tern, bytes: impl AsRef<[u8]> + Send + 'static) {
+	let Some(format) = stencil_image::Format::sniff(bytes.as_ref()) else {
 		let fonts = SvgFonts::of(&mut app.ui.fonts);
-		let picture = Svg::parse(&bytes, Some(&fonts))
+		let picture = Svg::parse(bytes.as_ref(), Some(&fonts))
 			.map_err(|e| e.to_string())
 			.and_then(|svg| {
 				stencil_ui::picture::Picture::at_scale(svg, 2.0)
@@ -997,12 +1005,25 @@ fn copy_image(app: &mut Tern, payload: &Payload, file: FileType) {
 			Err(e) => copy_failed(app, &e),
 		}
 		return;
+	};
+	let decode = move || stencil_image::decode(format, bytes.as_ref(), images::LIMITS);
+	#[cfg(native)]
+	{
+		let (tx, rx) = flume::bounded(1);
+		let wake = app.ui.receive(app.stage.root(), rx, |doc, bitmap| {
+			crate::view::defer(doc, move |app| copy_bitmap(app, bitmap));
+		});
+		stencil_thread::pool(stencil_thread::Qos::User).spawn(move || {
+			let _ = tx.send(decode());
+			drop(tx);
+			wake.wake();
+		});
 	}
-	let bitmap = stencil_image::Format::sniff(&bytes)
-		.ok_or_else(|| {
-			stencil_image::Error::Malformed(tr!("blocks.notebook.unknown_image_format").into_owned())
-		})
-		.and_then(|f| stencil_image::decode(f, &bytes, stencil_image::Limits::NONE));
+	#[cfg(not(native))]
+	copy_bitmap(app, decode());
+}
+
+fn copy_bitmap(app: &mut Tern, bitmap: Result<stencil_image::Bitmap, stencil_image::Error>) {
 	match bitmap {
 		Ok(b) => {
 			let size = [b.width, b.height];

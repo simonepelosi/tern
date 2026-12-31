@@ -38,7 +38,7 @@ as `nil`; the next handler runs.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `path` | `string` | Absolute path; canonical (symlinks and `..` resolved) when the file exists. |
-| `line` | `number?` | 1-based line to reveal. |
+| `line` | `number?` | 1-based line to reveal: a range's first. |
 | `col` | `number?` | 1-based column on it. |
 | `host` | `string` | Name of the host the file lives on. |
 | `how` | `string` | Where it would open (below). |

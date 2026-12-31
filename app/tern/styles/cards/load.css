@@ -1,10 +1,10 @@
 /* The Load average widget's card (view/widgets/cards/load.rs), over the
    shared frame in widget-cards.css. Classes: `.wgc-load-*`.
 
-   .wgc-load-top     the hero (1-minute figure · trend chip · share) and the
+   .wgc-load-top     the hero (1-minute figure · trend · load per CPU) and the
                      sentence saying what it means (.wgc-load-say)
-   .wgc-load-hist    the 1-minute graph under the dashed all-cores line
-   .wgc-load-avgs    the three averages as columns: label, figure, gauge, share
+   .wgc-load-hist    the 1-minute graph under the dashed CPU count line
+   .wgc-load-avgs    the three averages as columns: label, figure, gauge, ratio
    .wgc-load-off     a count the OS doesn't tell (hidden) */
 
 .wgc[data-widget='load'] {
@@ -64,10 +64,6 @@
 		letter-spacing: -0.003em;
 		color: var(--t2);
 		text-wrap: balance;
-	}
-	.wgc-load-word {
-		font-weight: 550;
-		color: var(--t1);
 	}
 	.wgc-load-span {
 		font: 400 11px var(--sans);

@@ -31,8 +31,19 @@ pub fn canonical(key: &str) -> &str {
 	key.strip_prefix("terminal.").unwrap_or(key)
 }
 
-/// `settings` as a JSON tree.
+/// `settings` as a JSON tree for plugins, scripts and Carly to read: the
+/// browser proxy goes without its login, which is the user's alone.
 pub fn tree(settings: &Settings) -> Result<Value, String> {
+	let mut tree = whole(settings)?;
+	if let Some(proxy) = &settings.browser_proxy {
+		tree["browser_proxy"] = json!(proxy.without_login());
+	}
+	Ok(tree)
+}
+
+/// `settings` as a JSON tree with every secret in it, to change and read
+/// back as [`Settings`].
+fn whole(settings: &Settings) -> Result<Value, String> {
 	serde_json::to_value(settings).map_err(|error| error.to_string())
 }
 
@@ -472,9 +483,11 @@ pub fn set_many(app: &mut Tern, changes: &Map<String, Value>) -> Result<(), Stri
 	apply(app, next)
 }
 
-/// The window's settings with `changes`, validated but not applied.
+/// The window's settings with `changes`, validated but not applied. The
+/// browser proxy written back as [`tree`] reads it keeps its login.
 pub fn patched(app: &Tern, changes: &Map<String, Value>) -> Result<Settings, String> {
-	let mut value = tree(&app.session.settings)?;
+	let settings = &app.session.settings;
+	let mut value = whole(settings)?;
 	let mut keys = Vec::new();
 	for (key, change) in changes {
 		let key = canonical(key);
@@ -493,6 +506,12 @@ pub fn patched(app: &Tern, changes: &Map<String, Value>) -> Result<Settings, Str
 			));
 		}
 		keys.push(key);
+		if key == "browser_proxy"
+			&& let Some(proxy) = &settings.browser_proxy
+			&& change.as_str() == Some(proxy.without_login().as_str())
+		{
+			continue;
+		}
 		replace(&mut value, key, change.clone())?;
 	}
 	validate_special(&value, app)?;
@@ -503,6 +522,11 @@ pub fn patched(app: &Tern, changes: &Map<String, Value>) -> Result<Settings, Str
 /// errors the current one has not.
 pub fn apply(app: &mut Tern, next: Settings) -> Result<(), String> {
 	let old = &app.session.settings;
+	// Plugins and Carly change preferences through here, the Settings screen
+	// does not: what this machine reaches the network through is the user's.
+	if next.relay != old.relay {
+		return Err(stencil_i18n::tr!("cli.plugins_ops_settings.yours_alone", key = "relay"));
+	}
 	let keys = old.keybinds != next.keybinds
 		|| old.keymap != next.keymap
 		|| old.keymap_prefix != next.keymap_prefix

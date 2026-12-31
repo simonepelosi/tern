@@ -64,7 +64,8 @@ fn click_node(app: &mut App, clock: &mut Clock, node: stencil_ui::NodeId) {
 	clock.frame(app);
 }
 
-/// The bar's buttons: Turn into, the marks, Link.
+/// The bar's buttons: Turn into, the marks, Link (no Comment: no host here
+/// takes them).
 fn buttons(app: &mut App) -> [stencil_ui::NodeId; 6] {
 	app.md()
 		.chrome
@@ -73,6 +74,9 @@ fn buttons(app: &mut App) -> [stencil_ui::NodeId; 6] {
 		.as_ref()
 		.expect("mounted")
 		.buttons()
+		.as_array()
+		.copied()
+		.expect("six buttons")
 }
 
 /// Presses `key` with `mods`.

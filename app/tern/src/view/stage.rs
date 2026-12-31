@@ -237,9 +237,8 @@ const LINGER_MS: f64 = 30_000.0;
 /// still settling after them finish when the pane shows.
 const WARM_TRIES: u8 = 60;
 
-/// Background panes sample content and motion at most this often.
+/// Background panes sample content and motion on the same document grid.
 const BACKGROUND_HZ: u16 = 30;
-const BACKGROUND_MS: f64 = 1000.0 / BACKGROUND_HZ as f64;
 /// How long a pane that lost the keys or the pointer keeps full rate (ms):
 /// the motion leaving starts, its composer folding
 /// ([`tern_surface::view::FOLD_MS`]) and its focus light draining
@@ -257,6 +256,9 @@ const EDGE_EPS: f32 = 0.001;
 const MIN_COLS: f32 = 12.0;
 /// Rows every split pane keeps at least below its header ([`floor`]).
 const MIN_ROWS: f32 = 3.0;
+/// The most padding above and below a lost host's text (px), so a row of it
+/// fits under the card in a pane of [`MIN_ROWS`].
+const KEPT_PAD_Y: f32 = 2.0;
 
 /// What the stage laid out last: the tab and its panes' and dividers'
 /// places (fractions of the stage).
@@ -558,6 +560,12 @@ struct PanePace {
 }
 
 impl PanePace {
+	/// A late batch still belongs to its original slot. Counting a full
+	/// interval from its delivery would miss the next motion tick.
+	fn next_batch(last: f64) -> f64 {
+		stencil_ui::anim::grid_after(last, f64::from(BACKGROUND_HZ))
+	}
+
 	fn set(&mut self, ui: &mut Document, root: NodeId, visible: bool, focused: bool) {
 		let idle = visible && !focused && ui.hovered_within(root).is_none();
 		if idle && self.engaged {
@@ -574,7 +582,7 @@ impl PanePace {
 			if capped
 				&& self
 					.sample
-					.is_some_and(|(last, _)| ui.now < last + BACKGROUND_MS)
+					.is_some_and(|(last, _)| ui.now < Self::next_batch(last))
 			{
 				self.wake(ui);
 			}
@@ -604,7 +612,7 @@ impl PanePace {
 				self.armed = false;
 				return true;
 			}
-			if self.capped && now >= last && now < last + BACKGROUND_MS {
+			if self.capped && now >= last && now < Self::next_batch(last) {
 				return false;
 			}
 		}
@@ -620,7 +628,7 @@ impl PanePace {
 			&& let Some((last, _)) = self.sample
 		{
 			self.armed = true;
-			ui.wake_at(last + BACKGROUND_MS);
+			ui.wake_at(Self::next_batch(last));
 		}
 	}
 
@@ -633,7 +641,8 @@ impl PanePace {
 		if !self.armed
 			&& (more
 				|| self.sample.is_some_and(|(last, _)| {
-					ui.app_wake().is_some_and(|due| due < last + BACKGROUND_MS)
+					ui.app_wake()
+						.is_some_and(|due| due < Self::next_batch(last))
 				})) {
 			self.wake(ui);
 		}
@@ -690,6 +699,7 @@ impl GridStyle {
 				pointer: settings.pointer_shape.pointer(),
 				scrollbar: settings.scrollbar.scrollbar(),
 				right_click: settings.right_click.right_click(),
+				bidi: settings.terminal_bidi.bidi(),
 				command_blocks: settings.command_blocks,
 				..profile::GRID
 			},
@@ -798,9 +808,13 @@ impl PaneView {
 	) {
 		// A clock-only tick can sync the surface before the next full draw.
 		self.surfaces.take_replay(pane);
-		let Some(style) = style else {
+		let Some(mut style) = style else {
 			return;
 		};
+		// A lost host's text shares a pane of any height with its card.
+		if pane.keeps_text() && !style.touch {
+			style.options.padding.y = style.options.padding.y.min(KEPT_PAD_Y);
+		}
 		grid.set_options(ui, style.options);
 		// The phone's touch controls over the cells (term_blocks.rs).
 		grid.set_touch(ui, style.touch);
@@ -962,11 +976,24 @@ pub struct Stage {
 	pressed:            Option<u64>,
 	/// `.tn-stage` size last passed to [`resized`].
 	last_size:          gfx::Size,
+	/// The software keyboard slides, the window's foot on it
+	/// ([`Stage::follow_keyboard`]).
+	sliding:            bool,
+	/// It landed since the last [`fit`].
+	landed:             bool,
 	/// How many panes each tab shown held at its last sync ([`balance`]).
 	counts:             HashMap<u64, usize>,
 }
 
 impl Stage {
+	/// The software keyboard set off (`sliding`), and the window follows it
+	/// frame by frame, or it landed.
+	#[cfg(any(test, target_os = "android"))]
+	pub(super) const fn follow_keyboard(&mut self, sliding: bool) {
+		self.landed |= self.sliding && !sliding;
+		self.sliding = sliding;
+	}
+
 	/// Opens the same-tick handoff from stage draws to the pane clocks.
 	pub(super) const fn begin_tick(&mut self) {
 		self.ticks += 1;
@@ -1089,9 +1116,9 @@ impl Stage {
 		}
 	}
 
-	/// Moves each grid pane's live `Terminal`, and its tmux pane mirrors',
-	/// into their shared [`TermSlot`]s so document-level `Grid` input/callback
-	/// handlers can borrow them.
+	/// Moves each grid pane's `Terminal` ([`Pane::lend`]), and its tmux pane
+	/// mirrors', into their shared [`TermSlot`]s so document-level `Grid`
+	/// input/callback handlers can borrow them.
 	pub(super) fn lend_terms(&self, session: &mut Session) {
 		for view in &self.panes {
 			let Some(pane) = session.pane_mut(view.id) else {
@@ -1099,7 +1126,7 @@ impl Stage {
 			};
 			if let Some(slot) = view.body.term_slot()
 				&& slot.borrow().is_none()
-				&& let Some(term) = pane.term.take()
+				&& let Some(term) = pane.lend()
 			{
 				*slot.borrow_mut() = Some(term);
 			}
@@ -1117,7 +1144,7 @@ impl Stage {
 			if let Some(slot) = view.body.term_slot()
 				&& let Some(term) = slot.borrow_mut().take()
 			{
-				pane.term = Some(term);
+				pane.give_back(term);
 			}
 			view.tmux.reclaim_terms(pane);
 		}
@@ -1272,8 +1299,8 @@ const LISTS: &str =
 	 .sf-doc-flow, .sf-tape-body, .sf-tape-insp-body, .sf-split-body, .sf-wr-list, \
 	 .sf-wr-viewport, .ed-arch-tree, .ed-dl-scroll, .ed-dl-detail, .ed-dj-list, .ed-dr-list, \
 	 .ed-dr-side, .ed-dt-scroll, .ed-contents-list, .ed-cmp-list, .ed-docx, .ed-diagram, \
-	 .ed-pdf-outline-list, .ed-slides-nav-list, .ed-slides-stage-wrap, .ed-slides-notes-body, \
-	 .tb-scroll, .gr-scroll, [data-role='omp.plan.body']";
+	 .ed-pdf-outline-list, .ed-slides-nav-list, .ed-slides-notes-body, .tb-scroll, .gr-scroll, \
+	 [data-role='omp.plan.body']";
 
 /// Mounts the stage and its empty state into the panel.
 pub fn mount(app: &mut Tern) {
@@ -1320,7 +1347,8 @@ pub fn mount(app: &mut Tern) {
 /// the window's rounded corner, and a card there is square in a square one
 /// (`style.css`). A stage of cards reaches past the window's edges by their
 /// padding. Each layout places the stage in its own rules (bars, tab column,
-/// widget bar, dock); its edges move only with its size.
+/// widget bar, dock); its edges move only with its size, but for a Files
+/// pane changing sides (`files::sync_width` asks again).
 fn window_corners(doc: &mut Document, stage: NodeId, size: gfx::Size) {
 	let at = doc.offset_in(stage, doc.root());
 	let left = at.x < 0.5;
@@ -2196,7 +2224,7 @@ fn head_press(app: &mut Tern, id: u64, ev: &mut Event) {
 		let selected = app
 			.session
 			.pane(id)
-			.and_then(|p| p.term.as_ref())
+			.and_then(Pane::navigable)
 			.and_then(|t| t.screen().selection_text())
 			.is_some_and(|t| !t.is_empty());
 		ev.stop();
@@ -2746,7 +2774,8 @@ fn sync(app: &mut Tern, change: Change) {
 					.map(|x| (x, 0.0))
 					.or(carried)
 					.unwrap_or((0.0, 0.0));
-				let to = -sign * (w + super::files::room(app) + super::inspector_dock::room(app));
+				let (left, right) = columns(app);
+				let to = -sign * (w + left + right);
 				let slide = Slide { start: app.ui.now, from, to, v };
 				let cards = app
 					.session
@@ -2899,6 +2928,14 @@ fn sync(app: &mut Tern, change: Change) {
 		// A pane on its way out of sight (zooming in) shows until the
 		// motion ends.
 		let me = view.id;
+		// In sight or not: its host may be back before it shows again.
+		if let Some(pane) = session.pane_mut(me).filter(|p| p.keeps_text()) {
+			let shown = pane.unsent_shown.take();
+			if let Some(term) = pane.navigable_mut() {
+				view.surfaces.drop_input(term, shown.as_ref(), ui.now);
+			}
+			pane.unsent_shown = shown;
+		}
 		let summoned = front == Some(me);
 		let session_pip = session.is_pip(me);
 		let floating = !summoned && (session_pip || pip.shows(me));
@@ -2969,7 +3006,7 @@ fn sync(app: &mut Tern, change: Change) {
 				if let Some(term) = pane.term.as_mut() {
 					super::surface::hide(&mut view.surfaces, term, ui.now);
 				}
-				super::tmux::hide(&mut view.tmux, pane, ui.now);
+				super::tmux::hide(ui, &mut view.tmux, pane);
 			}
 			continue;
 		};
@@ -3024,6 +3061,7 @@ fn sync(app: &mut Tern, change: Change) {
 			}
 		}
 		ui.toggle_class(view.root, "glimpse", glimpsed);
+		ui.toggle_class(view.root, "terminal-glimpse", glimpsed && session.is_terminal_glimpse(me));
 		ui.toggle_class(view.root, "summoned", summoned);
 		ui.toggle_class(view.root, "sheet", lying.is_some_and(|p| !p.tile));
 		ui.toggle_class(view.root, "tile", lying.is_some_and(|p| p.tile));
@@ -3084,6 +3122,7 @@ fn sync(app: &mut Tern, change: Change) {
 			}
 		});
 		let wait = wait_of(session, view.id);
+		let reconnects = session.retry_reconnects(view.id);
 		let Some(pane) = session.pane_mut(view.id) else {
 			continue;
 		};
@@ -3123,7 +3162,12 @@ fn sync(app: &mut Tern, change: Change) {
 		let zoomed = worn.zoomed && on && !session_pip;
 		let lone = worn.lone && lying.is_none();
 		sync_head(ui, view, pane, &place, git, zoomed, lone, studio, float);
-		sync_card(ui, view, pane, &place, one);
+		let card = if one {
+			Card::Phone { reconnects }
+		} else {
+			Card::Desktop
+		};
+		sync_card(ui, view, pane, &place, card);
 		sync_wait(ui, view.inner, wait);
 		// A program drawing a live surface shows its own progress (omp's
 		// composer takes the live tint): the bar steps aside.
@@ -3703,11 +3747,12 @@ fn start_slide(app: &mut Tern) {
 	for node in coming_cards {
 		anims.push(go_card(&mut app.ui, node, 0.0));
 	}
+	let (left, right) = columns(app);
 	let clip = InsetRect {
 		top:    Length::ZERO,
-		right:  Length::Px(-super::inspector_dock::room(app)),
+		right:  Length::Px(-right),
 		bottom: Length::ZERO,
-		left:   Length::Px(-super::files::room(app)),
+		left:   Length::Px(-left),
 		radii:  InsetRect::SQUARE,
 	};
 	app.ui.style(app.stage.root).set(Property::ClipPath, clip);
@@ -3723,6 +3768,28 @@ fn start_slide(app: &mut Tern) {
 		motion.anims = anims;
 		motion.timer = Some(timer);
 	}
+}
+
+/// The room (px) the columns beside the stage take at its left and right:
+/// the Files pane on its side, the Agent Inspector at the right.
+fn columns(app: &Tern) -> (f32, f32) {
+	let (left, right) = super::files::room(app);
+	(left, right + super::inspector_dock::room(app))
+}
+
+/// Gives the columns beside the stage their room as its margins, one beyond
+/// the other; each column calls it as its own room changes.
+///
+/// Margins, not custom properties: a custom property changing on the stage
+/// restyles every element under it (the columns and the terminals included),
+/// a margin restyles the stage alone.
+pub fn make_room(app: &mut Tern) {
+	let (left, right) = columns(app);
+	app.ui
+		.style(app.stage.root)
+		.set(Property::MarginLeft, left)
+		.set(Property::MarginRight, right);
+	super::files::stand_past(app, super::inspector_dock::room(app));
 }
 
 /// Moves the panes on screen out of the stage's old box `was` (viewport
@@ -3880,9 +3947,9 @@ fn ripple(
 	}
 }
 
-/// Makes `button`, the close button ending a browser or file block's own
-/// toolbar (`.tn-bar-x`), close block `id` at once, as the header's does;
-/// where the pane wears its header the toolbar's button hides (stage.css).
+/// Makes the close button at the end of a block's own toolbar close pane
+/// `id` as the header's does. Where the header shows, the toolbar button
+/// hides (`.tn-bar-x` in shell.css).
 pub(super) fn closes(doc: &mut Document, button: NodeId, id: u64) {
 	doc.add_class(button, "tn-bar-x");
 	doc.on_event(button, EventKind::PointerDown, |_, ev| ev.stop());
@@ -4330,7 +4397,7 @@ fn sync_head(
 	});
 	// The process table and Carly have no directory to name; a file block's
 	// toolbar names its location, a git block's its branch, a SQLite block's
-	// its database.
+	// its database. A file's page without a title goes by the file's name.
 	let site = web.map(|page| page.site());
 	let (cwd, path) = if pane.file().is_some()
 		|| pane.procs().is_some()
@@ -4341,6 +4408,7 @@ fn sync_head(
 		|| pane.notebook().is_some()
 		|| pane.profile().is_some()
 		|| pane.disasm().is_some()
+		|| web.is_some_and(|page| page.title.is_empty() && page.url.starts_with("file:"))
 	{
 		("", "")
 	} else if let Some(site) = site.as_deref() {
@@ -4562,33 +4630,44 @@ fn card_host(doc: &mut Document, inner: NodeId) -> NodeId {
 	ui!(retain doc, inner => <div class="tn-card-host"/>)
 }
 
+/// Which card an ended pane shows.
+#[derive(Clone, Copy)]
+enum Card {
+	/// The desktop's, in the pane.
+	Desktop,
+	/// The phone shell's bar, whose Retry `reconnects` the pane's host or
+	/// starts a program there.
+	Phone { reconnects: bool },
+}
+
 /// Syncs a pane's exit or error card (an exit's detail: where, as `place`
-/// names it). On the phone shell (`phone`) the scrollback stays at full
-/// contrast and the card is the exit line and recover bar instead
-/// ([`super::term_run::exit_card`]).
-fn sync_card(ui: &mut Document, view: &PaneView, pane: &Pane, place: &Place, phone: bool) {
+/// names it). A lost program did not fail to start: the reason is its card's
+/// title. On the phone shell the scrollback stays at full contrast and the card
+/// is the exit line and recover bar instead ([`super::term_run::exit_card`]).
+fn sync_card(ui: &mut Document, view: &PaneView, pane: &Pane, place: &Place, card: Card) {
+	let phone = matches!(card, Card::Phone { .. });
 	let ended = pane.error.is_some() || pane.exited.is_some();
 	ui.toggle_class(view.root, "ended", ended);
+	ui.toggle_class(view.root, "kept", pane.keeps_text());
 	ui.toggle_class(view.root, "ta-exited", phone && ended);
 	let id = view.id;
 	let host = card_host(ui, view.inner);
 	let desktop = if phone {
 		None
 	} else if let Some(error) = &pane.error {
-		Some((
-			if pane.plugin.is_some() {
-				tr!("stage.stage.could_not_start_block")
-			} else {
-				tr!("stage.stage.could_not_start_shell")
-			},
-			error.as_str(),
-			tr!("stage.stage.retry"),
-		))
+		let (title, detail) = if pane.program_lost {
+			(std::borrow::Cow::Borrowed(error.as_str()), None)
+		} else if pane.plugin.is_some() {
+			(tr!("stage.stage.could_not_start_block"), Some(error.as_str()))
+		} else {
+			(tr!("stage.stage.could_not_start_shell"), Some(error.as_str()))
+		};
+		Some((title, detail, tr!("stage.stage.retry")))
 	} else {
 		pane.exited.map(|status| {
 			(
 				std::borrow::Cow::Owned(tr!("stage.stage.shell_exited_with_code", status = status)),
-				place.label.as_str(),
+				Some(place.label.as_str()),
 				tr!("stage.stage.restart"),
 			)
 		})
@@ -4606,7 +4685,9 @@ fn sync_card(ui: &mut Document, view: &PaneView, pane: &Pane, place: &Place, pho
 				<div class="tn-card" role="alert">
 					<span class="tn-card-ic"><i:warn/></span>
 					<div class="tn-card-t">{title}</div>
-					<div class="tn-card-s">{detail}</div>
+					if let Some(detail) = detail {
+						<div class="tn-card-s">{detail}</div>
+					}
 					<div class="tn-card-row">
 						<button class="btn sm" on:click={move |doc, _| super::defer(doc, move |app| {
 							app.session.retry(id);
@@ -4624,10 +4705,11 @@ fn sync_card(ui: &mut Document, view: &PaneView, pane: &Pane, place: &Place, pho
 			}
 		</div>
 	);
-	if let Some(slot) = phone_slot {
+	if let (Some(slot), Card::Phone { reconnects }) = (phone_slot, card) {
 		if ui.children(slot).is_empty() {
 			super::term_run::exit_card(ui, slot, id, pane, pane.error.as_deref());
 		}
+		super::term_run::sync_exit_action(ui, slot, pane, reconnects);
 		place_exit_line(ui, view, pane, slot);
 	}
 }
@@ -4673,10 +4755,7 @@ fn wait_of(session: &Session, id: u64) -> Option<Wait> {
 	let pane = session
 		.pane(id)
 		.filter(|p| p.body.is_program() && p.alive())?;
-	// An outline's cells are a shell's screen, but no chat's.
-	let screen = pane.term.as_ref().is_none_or(|term| {
-		term.with_screen_summary(|s| s.outline && (s.live || s.chat_doc.is_some()))
-	});
+	let screen = pane.term.is_none() || pane.unloaded();
 	let link = matches!(host.link.state, HostState::Stalled | HostState::Reconnecting { .. });
 	(screen || link).then(|| Wait { host: host.name.clone(), screen, link })
 }
@@ -4922,6 +5001,13 @@ pub fn fit(app: &mut Tern) {
 	let mut resized = false;
 	let Tern { ui, session, stage, .. } = app;
 	let visible_set: HashSet<u64> = visible.iter().copied().collect();
+	// The cards over the stage take the height it landed at after this fit:
+	// terminals take their sizes in the next.
+	let landed = std::mem::take(&mut stage.landed);
+	if landed {
+		ui.wake_at(ui.now);
+	}
+	let sliding = stage.sliding || landed;
 	let motion = stage.motion.as_ref();
 	let traveling = |id| motion.is_some_and(|m| m.travels.contains_key(&id));
 	let mut plans = Vec::new();
@@ -4948,7 +5034,7 @@ pub fn fit(app: &mut Tern) {
 		// full-screen program must hear each visible size so its redraw
 		// lands inside the box, not at the old screen's clipped edge.
 		let held = traveling(view.id) && !term.screen().alt_screen();
-		if held && view.surfaces.is_empty() {
+		if held && !sliding && view.surfaces.is_empty() {
 			view.pace.unsettled = true;
 			continue;
 		}
@@ -4958,10 +5044,21 @@ pub fn fit(app: &mut Tern) {
 		{
 			continue;
 		}
-		let sizing = if held || pane.term.is_none() {
+		// A size under a sliding keyboard lasts one frame. Terminals and their
+		// programs take the one it lands at. One without its pane's columns yet,
+		// shown for the first time, takes a size at once: until it has one it
+		// draws nothing, or as wide as on another device.
+		let sizing = if sliding
+			&& pane.term.is_some()
+			&& handle.get(ui).is_some_and(|grid| grid.fits_columns(term))
+		{
+			Sizing::Covered
+		} else if held {
 			Sizing::Fixed
-		} else if pane.hibernated {
+		} else if pane.hibernated || (pane.term.is_none() && pane.keeps_text()) {
 			Sizing::Local
+		} else if pane.term.is_none() {
+			Sizing::Fixed
 		} else {
 			Sizing::Live
 		};
@@ -5060,6 +5157,7 @@ pub fn fit(app: &mut Tern) {
 			&& !view.surfaces.folding()
 			&& !(wrote && ui.needs_flush())
 			&& !traveling(view.id)
+			&& !sliding
 			&& !postponed.contains(&view.id);
 		view.pace.after_fit(ui, view.root, settled);
 		view.pace.follow(ui, false);
@@ -5086,7 +5184,8 @@ pub fn fit(app: &mut Tern) {
 /// resize. A sleeping pane rewraps here alone
 /// ([`stencil_termview::Resize::apply_local`]), its program none the
 /// wiser, and its daemon keeps the size for the wake
-/// ([`Session::resize_hibernated`]).
+/// ([`Session::resize_hibernated`]). So does a lost host's text, which no
+/// daemon hears of.
 fn resize(session: &mut Session, plans: &[(u64, super::surface::Planned, bool)]) {
 	use stencil_thread::Qos;
 	let mut asleep = Vec::new();
@@ -5099,7 +5198,8 @@ fn resize(session: &mut Session, plans: &[(u64, super::surface::Planned, bool)])
 			if pane.hibernated {
 				asleep.push(pane.id);
 			}
-			Some((pane.term.as_mut()?, resize, pane.hibernated))
+			let local = pane.hibernated || pane.term.is_none();
+			Some((pane.navigable_mut()?, resize, local))
 		})
 		.collect();
 	let _span =
@@ -5243,7 +5343,7 @@ pub fn tick(app: &mut Tern) -> bool {
 				// This window's own PTYs (headless runs) say nothing when a prompt
 				// starts; the daemon's panes wake the window ([`super::secure`]).
 				grid.set_password_input(doc, password);
-				let term = session.pane_mut(view.id).and_then(|p| p.term.as_mut());
+				let term = session.pane_mut(view.id).and_then(Pane::navigable_mut);
 				more |= grid.tick(doc, term, window);
 				if let Some(pane) = session.pane_mut(view.id) {
 					let focused = typed == Some(view.id);
@@ -5256,8 +5356,7 @@ pub fn tick(app: &mut Tern) -> bool {
 			let surface_active = redraw
 				|| session.pane(view.id).is_some_and(|pane| {
 					pane
-						.term
-						.as_ref()
+						.navigable()
 						.is_some_and(|t| !view.surfaces.is_empty() || !t.screen().surfaces().is_empty())
 				});
 			if !surface_active {
@@ -5287,7 +5386,7 @@ pub fn tick(app: &mut Tern) -> bool {
 					checkout,
 				};
 				view.sync_grid(doc, grid, pane, &me, &shown, style);
-				if active && let Some(term) = pane.term.as_mut() {
+				if active && let Some(term) = pane.navigable_mut() {
 					more |= super::surface::tick(doc, grid, &mut view.surfaces, term, &me, &shown);
 					view.bind_grid(doc, grid, Some(term));
 				}

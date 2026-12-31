@@ -4,7 +4,11 @@ use std::borrow::Cow;
 
 use unicode_linebreak::BreakOpportunity;
 
-use crate::{fonts::TextTransform, layout::WhiteSpace};
+use crate::{
+	fonts::TextTransform,
+	hidden::{self, HiddenText},
+	layout::WhiteSpace,
+};
 
 /// Line break opportunity after a grapheme cluster.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,12 +61,13 @@ fn push(out: &mut String, map: &mut Vec<u32>, at: usize, ch: char, transform: Te
 }
 
 /// Appends a span to the paragraph, borrowing unchanged text until a second
-/// span contributes. Only transformed spans need a source-byte map; returns
-/// the start of this span's entries in `map` when present.
+/// span contributes. Only transformed or marked spans need a source-byte map;
+/// returns the start of this span's entries in `map` when present.
 pub fn process<'a>(
 	text: &'a str,
 	mode: WhiteSpace,
 	transform: TextTransform,
+	hidden: HiddenText,
 	out: &mut Cow<'a, str>,
 	map: &mut Vec<u32>,
 	prev_space: &mut bool,
@@ -84,7 +89,8 @@ pub fn process<'a>(
 		}
 		true
 	};
-	if transform == TextTransform::None && unchanged() {
+	let marks = hidden != HiddenText::Normal && text.contains(hidden::is_hidden);
+	if transform == TextTransform::None && !marks && unchanged() {
 		*prev_space = collapse && text.ends_with(' ');
 		if out.is_empty() {
 			*out = Cow::Borrowed(text);
@@ -95,19 +101,30 @@ pub fn process<'a>(
 	}
 	let start = map.len();
 	let out = out.to_mut();
+	let put = |out: &mut String, map: &mut Vec<u32>, at: usize, ch: char| {
+		if marks && hidden::is_hidden(ch) {
+			let before = out.len();
+			hidden::push(out, ch, &text[at + ch.len_utf8()..], hidden);
+			map.extend(std::iter::repeat_n(at as u32, out.len() - before));
+		} else {
+			push(out, map, at, ch, transform);
+		}
+	};
 	out.reserve(text.len());
 	map.reserve(text.len());
 	match mode {
 		WhiteSpace::Normal | WhiteSpace::NoWrap => {
 			for (at, ch) in text.char_indices() {
-				if collapsible(ch) {
+				// A form feed collapses, but where hidden text shows it is a
+				// marker.
+				if collapsible(ch) && !(marks && hidden::is_hidden(ch)) {
 					if !*prev_space {
 						out.push(' ');
 						map.push(at as u32);
 						*prev_space = true;
 					}
 				} else {
-					push(out, map, at, ch, transform);
+					put(out, map, at, ch);
 					*prev_space = false;
 				}
 			}
@@ -120,7 +137,7 @@ pub fn process<'a>(
 					'\r' => '\n',
 					ch => ch,
 				};
-				push(out, map, at, ch, transform);
+				put(out, map, at, ch);
 			}
 			*prev_space = false;
 		},

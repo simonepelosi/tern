@@ -248,6 +248,9 @@ message Spawn {
   // ran. Unset, or a block the daemon no longer keeps: the program afresh,
   // as a daemon before those levels starts it.
   optional uint64 reopens = 12;
+  // The target host's local Session id whose saved Start folder to use
+  // (protocol 108). When set, cwd is "~", the host default for older daemons.
+  optional uint64 folder_of = 13;
 }
 
 // What a window asks the daemon.
@@ -1289,6 +1292,9 @@ message PaneInfo {
   bool can_sleep = 19;
   // No question of its program waits for an answer (level 94).
   bool settled = 20;
+  // The `<agent>:<session>` the `tern acp` chat it runs reported
+  // (`tern_acp_session`).
+  optional string acp_session = 21;
 }
 
 // One process of a pane.
@@ -1845,6 +1851,12 @@ message Reply {
     uint64 pane = 1;
     bool on = 2;
   }
+  // The program in front of a pane's terminal, past a shell waiting on it,
+  // on sync and changes (level 113); without a `program`, it cannot be told.
+  message Foreground {
+    uint64 pane = 1;
+    optional string program = 2;
+  }
   // What the tmux client running in pane `pane` shows (level 32); without a
   // `view`, no tmux client runs there any more.
   message Tmux {
@@ -2191,6 +2203,8 @@ message Reply {
     Viewers viewers = 76;
     // Level 106.
     PluginUiAck plugin_ui_ack = 77;
+    // Level 113.
+    Foreground foreground = 78;
   }
   // 59: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 17, 21, 59;

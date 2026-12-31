@@ -1,0 +1,26 @@
+# The unfolded layout setting shows a split on the inner screen, not the cover.
+# The setting is reachable from either screen.
+size 760 830 2
+phone
+phone large
+phone unfolded
+home-indicator 24
+layout studio
+ready
+split right
+ready
+prefs appearance
+a11y scroll-into-view ".pf-row[data-q^='glass frost']"
+wait 400
+shot foldable-settings
+a11y scroll-into-view "[role=switch][aria-label='Desktop layout when unfolded']"
+click "[role=switch][aria-label='Desktop layout when unfolded']"
+prefs close
+wait 400
+shot foldable-splits
+size 390 844 2
+phone unfolded off
+prefs appearance
+a11y scroll-into-view ".pf-row[data-q^='glass frost']"
+wait 400
+shot foldable-cover-settings

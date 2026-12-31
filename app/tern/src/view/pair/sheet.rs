@@ -10,7 +10,8 @@
 //! its link ([`Link`]) as a QR code: dark modules on a white card with a
 //! quiet zone in both themes (phones read no inverted codes), drawn by a
 //! painter on whole device pixels. Under it the host's name and a
-//! countdown to the code's expiry; New code replaces it (the old one is
+//! countdown to the code's expiry (and, with the relay setting off, where
+//! the phone has to be); New code replaces it (the old one is
 //! withdrawn), Close or Esc withdraws it. Every second while it shows, the
 //! sheet looks at the offers file: once the phone used the code, the sheet
 //! turns into "Connected" with a check and closes a beat later.
@@ -145,7 +146,9 @@ enum Prepared {
 	Off,
 	/// A fresh code.
 	Code(Box<Code>),
-	/// It failed, why.
+	/// Turning remote access on failed, why.
+	NotAllowed(String),
+	/// Making the code failed, why.
 	Failed(String),
 }
 
@@ -322,7 +325,7 @@ fn prepare(job: Job) -> Prepared {
 			std::thread::sleep(std::time::Duration::from_millis(100));
 		}
 		if let Err(error) = pair::allow_connections() {
-			return Prepared::Failed(error);
+			return Prepared::NotAllowed(error);
 		}
 	} else if job == Job::Check && !pair::remote_access_on() {
 		return Prepared::Off;
@@ -344,7 +347,8 @@ fn prepare(job: Job) -> Prepared {
 
 /// A fresh offer in `dir` and the code showing it. Blocks.
 fn mint(dir: PathBuf) -> Result<Code, String> {
-	let (link, offer) = pair::code(&dir, jiff::Timestamp::now().as_second())?;
+	let addrs = pair::own_addrs()?;
+	let (link, offer) = pair::code(&dir, jiff::Timestamp::now().as_second(), addrs)?;
 	let qr = Arc::new(Qr::encode(&link.to_url())?);
 	Ok(Code { link, offer: offer.id, expires: offer.expires, dir: Some(dir), qr })
 }
@@ -383,18 +387,20 @@ pub(super) fn poll(app: &mut Tern) {
 		}
 		return;
 	}
+	// Allowing's button goes away with any answer but its own failure.
 	let focus = matches!(prepared, Prepared::Off)
-		|| (app.desktop.pair.phase == Phase::Allowing && matches!(prepared, Prepared::Code(_)));
+		|| (app.desktop.pair.phase == Phase::Allowing
+			&& !matches!(prepared, Prepared::NotAllowed(_)));
 	match prepared {
 		Prepared::Off => app.desktop.pair.phase = Phase::Off(None),
 		Prepared::Code(code) => show(app, *code),
+		Prepared::NotAllowed(why) => {
+			tracing::warn!(error = %why, "remote access not turned on");
+			app.desktop.pair.phase = Phase::Off(Some(why));
+		},
 		Prepared::Failed(why) => {
 			tracing::warn!(error = %why, "no pairing code");
-			app.desktop.pair.phase = if app.desktop.pair.phase == Phase::Allowing {
-				Phase::Off(Some(why))
-			} else {
-				Phase::Failed(why)
-			};
+			app.desktop.pair.phase = Phase::Failed(why);
 		},
 	}
 	present(app, focus);
@@ -523,6 +529,7 @@ fn off_text() -> String {
 /// Patches the dialog's body. The card owns its countdown or delayed
 /// dismissal, so neither can survive the dialog that displayed the offer.
 fn present(app: &mut Tern, focus: bool) {
+	let relay_off = !app.session.settings.relay;
 	let sheet = &app.desktop.pair;
 	let Some(dialog) = sheet.dialog else {
 		return;
@@ -599,6 +606,9 @@ fn present(app: &mut Tern, focus: bool) {
 						<span class="grow"/>
 						<span class="tn-pq-left" class:gone={*phase == Phase::Expired}>{remaining}</span>
 					</div>
+					if relay_off && code.is_some() {
+						<div class="tn-pq-note">{stencil_i18n::tr!("files_carly.pair_sheet.relay_off")}</div>
+					}
 					<div class="tn-pq-note">{stencil_i18n::tr!("files_carly.pair_sheet.no_tern_on_your_phone_yet_get_it_at_build_stencil_so_te")}</div>
 					if let Phase::Failed(error) = phase {
 						<div class="tn-hd-err" role="alert">{error.as_str()}</div>
@@ -660,6 +670,10 @@ pub enum Step {
 	/// The code's time ran out.
 	#[op("expired")]
 	Expired,
+	/// The relay is off and this computer has no address a phone could
+	/// reach.
+	#[op("no-address")]
+	NoAddress,
 }
 
 /// The sheet's world commands.
@@ -669,7 +683,8 @@ pub enum Script {
 	/// a step.
 	///
 	/// `off`: remote access is off; `paired`: the phone used the code (the
-	/// sheet closes 1.6 s later); `expired`: its time ran out.
+	/// sheet closes 1.6 s later); `expired`: its time ran out; `no-address`:
+	/// no code, the relay off and no address to offer.
 	#[op("connect-mobile [{step}]")]
 	Open(Option<Step>),
 }
@@ -695,7 +710,40 @@ impl Script {
 				app.desktop.pair.phase = Phase::Expired;
 				present(app, false);
 			},
+			Some(Step::NoAddress) => {
+				app.desktop.pair.phase =
+					Phase::Failed(stencil_i18n::tr!("daemon.remote_pair.no_address").into_owned());
+				present(app, false);
+			},
 		}
 		Ok(Settle::After(450.0))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::path::PathBuf;
+
+	use super::*;
+	use crate::{session::Session, settings::Settings};
+
+	/// After Allow connections, a code that cannot be made (with the relay
+	/// off, no address to offer) is the sheet's failure: only turning remote
+	/// access on failing leaves it saying remote access is off.
+	#[test]
+	fn a_code_that_fails_once_remote_access_is_on_shows_as_the_failure() {
+		for (answer, phase) in [
+			(Prepared::Failed(String::from("no address")), "failed"),
+			(Prepared::NotAllowed(String::from("no service manager")), "off"),
+		] {
+			let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+			open(&mut app);
+			let (tx, rx) = flume::bounded(1);
+			app.desktop.pair.phase = Phase::Allowing;
+			app.desktop.pair.job = Some(rx);
+			assert!(tx.send(answer).is_ok(), "the sheet waits for the answer");
+			poll(&mut app);
+			assert_eq!(state(&app)["phase"], phase);
+		}
 	}
 }

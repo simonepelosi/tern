@@ -291,7 +291,8 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	{
 		cx.st.dirty = true;
 	}
-	if ps.fill(ui, &mut cx.st.clocks.timers, cx.env.now) {
+	let now = cx.st.host.lost_at.unwrap_or(cx.env.now);
+	if ps.fill(ui, &mut cx.st.clocks.timers, now) {
 		cx.st.dirty = true;
 	}
 	if scrolled {

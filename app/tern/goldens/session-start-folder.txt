@@ -1,0 +1,8 @@
+# The command palette opens the anchored folder editor for the active session.
+ready
+session rename "Website"
+palette set session start folder
+key Enter
+expect-node ".tn-session-start-folder:not(.closing) input:focus"
+type "~/work/website"
+shot session-start-folder-draft

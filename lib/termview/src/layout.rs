@@ -60,6 +60,7 @@ impl Grid {
 		let screen = term.screen();
 		let was_pixels = self.view.pixels;
 		self.view.pixels = self.options.smooth_scroll && !screen.alt_screen();
+		let was_on_foot = std::mem::take(&mut self.view.on_foot);
 		if screen.alt_screen() {
 			self.scrolling.motion.clear();
 		}
@@ -95,6 +96,10 @@ impl Grid {
 			owner.map_or_else(|| screen.anchors(), |a| vec![a])
 		};
 		let row_h = f64::from(m.h);
+		let rows_h = segments::rows(rows) * row_h;
+		let foot = f64::from(ui.box_size(self.root).h - self.cut(ui) - 2.0 * self.options.padding.y);
+		// The foot slides over rows; a full screen is just cut there.
+		let covered = self.sizing.covered && !screen.alt_screen() && foot < rows_h;
 		let has_box = ui.node(self.root).layout().has_box;
 		self.view.stale = !self.surfaces.blocks.is_empty() && (ui.needs_flush() || !has_box);
 		let next = &mut self.view.spans.next;
@@ -177,6 +182,14 @@ impl Grid {
 			},
 			|(row, _)| i64::from(row) - i64::try_from(offset).unwrap_or(0),
 		);
+		// Under a sliding foot the last row in use stays in sight. The blank
+		// rows below it go first: nothing moves until the foot reaches it.
+		if covered && owner.is_none() {
+			self.view.cursor_at = used() - 1;
+			if end == rows {
+				self.view.pin = Some(0);
+			}
+		}
 		let spans = &mut self.view.spans;
 		if regapped
 			|| spans.blocks != spans.next
@@ -190,11 +203,8 @@ impl Grid {
 		// ending at the rows instead would leave a gap above the dock that
 		// grows with the pane's height and snaps shut a row at a time, the
 		// tail-locked content lurching against a dock gliding with the edge.
-		let floor = if dock > 0.0 {
-			f64::from(ui.box_size(self.root).h - self.cut(ui) - 2.0 * self.options.padding.y)
-		} else {
-			segments::rows(rows) * row_h
-		};
+		// A foot that slides over the rows ends them too.
+		let floor = if dock > 0.0 || covered { foot } else { rows_h };
 		// Seated over a slot, the dock reserves no room at the bottom.
 		let seated = if has_box {
 			self.slotted(ui).is_some()
@@ -204,7 +214,7 @@ impl Grid {
 		let reserved = if seated { 0.0 } else { dock };
 		self.view.view_h = (floor - f64::from(reserved)).max(row_h);
 		let back = i64::try_from(offset).unwrap_or(0);
-		if !self.view.layout.segmented() && !self.view.pixels {
+		if !self.view.layout.segmented() && !self.view.pixels && !covered {
 			self.view.pos = Pos { lead: 0, px: 0.0, follow: offset == 0 };
 			self.view.scroll = self.view.layout.y(-back);
 			self.view.spot = None;
@@ -218,8 +228,18 @@ impl Grid {
 		{
 			self.view.pos = Pos { lead: 0, px: 0.0, follow: offset == 0 };
 			self.view.spot = None;
-			self.scrolling.glide = None;
 			self.scrolling.motion.clear();
+			// Long output leaving the scrollback or folding moves the view by
+			// other than the lines it pushed, too: a glide to a prompt goes on
+			// from there. One whose prompt went ends at its next step.
+			match &mut self.scrolling.glide {
+				Some(Glide { from, aim: Aim::Prompt { generation, .. }, .. })
+					if *generation != screen.history_generation() =>
+				{
+					*from = self.view.layout.y(-back);
+				},
+				glide => *glide = None,
+			}
 		}
 		let mut top = self.view.pos.lead - back;
 		if !self.view.pos.follow
@@ -286,6 +306,21 @@ impl Grid {
 		self.settle(term, s);
 		if self.view.pos.follow || !(self.view.stale || awaiting_item) {
 			self.view.resume = None;
+		}
+		if self.view.pos.follow && owner.is_none() {
+			let last = Some(self.view.cursor_at);
+			if covered {
+				self.view.on_foot = s > self.view.layout.tail(rows_h, self.view.pin, last);
+			} else if was_on_foot && !self.sizing.covered {
+				// The foot rests, and the terminal took the rows that fit: less
+				// than one is left between the last row in use and the foot. A
+				// finger may hold the band meanwhile.
+				let used = i64::from(term.screen().used_rows());
+				let left = foot - (self.view.layout.y(used - 1) + row_h - s);
+				if (0.0..row_h).contains(&left) && self.scrolling.band.over == 0.0 {
+					wheel::spring_from(ui, self, left as f32);
+				}
+			}
 		}
 		if self.view.pos.follow {
 			self.view.spot = None;

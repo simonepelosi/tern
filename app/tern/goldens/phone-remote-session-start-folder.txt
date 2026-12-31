@@ -1,0 +1,30 @@
+# The same remote Session on a phone and in a tablet's wider layout.
+# Lose the connection while browsing: discard stale suggestions before Done.
+size 390 844 3
+phone
+home-indicator 34
+ready
+remote loopback tester@folder-box
+session rename Website
+click .ph-menu
+wait 500
+click .dw-smore
+wait 500
+click "[data-key='set-session-start-folder']"
+expect-node "#tn-ph-session-folder-input"
+wait 500
+shot phone-remote-session-start-folder
+click "#tn-ph-session-folder-input"
+commit "~"
+remote state folder-box failed The connection went away
+expect-node "#tn-ph-session-folder:has(.ps-note):not(:has(.ph-session-folder-suggestion))"
+shot phone-remote-session-start-folder-offline
+click "#tn-ph-session-folder-done"
+expect-node ".ps-sheet[aria-hidden='true']:has(#tn-ph-session-folder), #tn-ps-scrim[hidden]"
+wait 500
+remote state folder-box connected
+size 1280 800 2
+palette set session start folder
+key Enter
+expect-node ".tn-session-start-folder:not(.closing) input:focus"
+shot tablet-remote-session-start-folder

@@ -484,9 +484,8 @@ pub struct Env<'a> {
 	/// branch's pull request): chips in the composer bar after the place
 	/// ([`sync_tags`], `.sf-tags`).
 	pub tags:              Tags<'a>,
-	/// Tern's "Chat width": how wide the Reader and Spine chat styles' column
-	/// runs (`.sf-width-wide`, `.sf-width-full` on the regions); Console keeps
-	/// its own measure ([`Chat::sized`]).
+	/// Tern's "Chat width": how wide the chat style's column runs
+	/// (`.sf-width-wide`, `.sf-width-full` on the regions).
 	pub chat_width:        ChatWidth,
 	/// How an empty Reader chat opens (`.sf-intro-*` on the regions): Tern
 	/// picks one per launch unless its "Welcome intro" setting names one.
@@ -656,12 +655,6 @@ impl Chat {
 		}
 	}
 
-	/// Whether [`Env::chat_width`] sizes this style's column: Reader's and
-	/// Spine's; Console keeps its terminal measure.
-	pub const fn sized(self) -> bool {
-		matches!(self, Self::Reader | Self::Spine)
-	}
-
 	/// How this style's dock sits in the pane: the Reader's composer card
 	/// floats clear of its edges, the scrollbar and the transcript running
 	/// on beside and under it to the pane's bottom, and waits in the pane's
@@ -698,21 +691,20 @@ impl Chat {
 	}
 }
 
-/// How wide a chat's column runs in the styles it sizes ([`Env::chat_width`],
-/// [`Chat::sized`]).
+/// How wide a chat's column runs ([`Env::chat_width`]).
 ///
-/// The transcript keeps to it and the composer to a narrower box, both
-/// centered in the pane. Each style's sheet sets the widths.
+/// The transcript keeps to it, centered in the pane, as does the composer
+/// (Reader's on a narrower box). Each style's sheet sets the widths.
 #[derive(
 	Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum ChatWidth {
 	/// A reading column: Reader's on 880px, its composer 736px; Spine's 920px
-	/// column, its prose on 760px.
+	/// column, its prose on 760px; Console's 1040px.
 	#[default]
 	Standard,
 	/// A broader one: Reader's on 1000px, its composer 856px; Spine's 1240px
-	/// column, its prose on 1080px.
+	/// column, its prose on 1080px; Console's 1240px.
 	Wide,
 	/// The pane's whole width, the prose with it; Reader's composer 144px
 	/// narrower (at least 736px).
@@ -732,8 +724,7 @@ impl ChatWidth {
 		}
 	}
 
-	/// The class a sized style's regions carry for it; none for the standard
-	/// column.
+	/// The class the regions carry for it; none for the standard column.
 	const fn class(self) -> Option<&'static str> {
 		match self {
 			Self::Standard => None,
@@ -1351,13 +1342,13 @@ pub struct CopiedTable {
 /// One rendered surface (see the module docs).
 pub struct View {
 	/// State shared with the DOM handlers.
-	st:     Rc<RefCell<State>>,
+	pub(crate) st: Rc<RefCell<State>>,
 	/// A failed view's Reload button requests a fresh mount at the next entry.
-	reload: Rc<Cell<bool>>,
+	reload:        Rc<Cell<bool>>,
 	/// The crashed page while the view is failed ([`View::fail`]).
-	crash:  Option<Crashed>,
+	crash:         Option<Crashed>,
 	/// The independently mutable document last synced or fitted.
-	read:   Option<InstanceUid>,
+	read:          Option<InstanceUid>,
 }
 
 /// A failed view's crashed page ([`View::fail`]).
@@ -1625,6 +1616,9 @@ enum Do {
 	/// Sends a `diff` line's action with its fields (`side`, `old`, `new`):
 	/// `actions.line` ([`crate::kinds::diff`]).
 	Line(String, serde_json::Map<String, Value>),
+	/// Opens the Spotlight results of the work run holding these blocks
+	/// ([`crate::fold::spotlight_run`]).
+	Spotlight(Vec<String>),
 	/// Reports a control the user flipped ([`kinds::el::changed`]).
 	Flip,
 	/// Copies a thought's text ([`crate::thoughts::text`]): its Copy button.
@@ -1802,6 +1796,10 @@ pub struct Host {
 	/// timers, rates or streams ([`View::tick`]), and its composer edits
 	/// locally ([`View::local_draft`]).
 	pub(crate) hibernated: bool,
+	/// Document time (ms) of the first sync after the program was lost for
+	/// good ([`Surfaces::lost`](stencil_term::Surfaces::lost)): its timers
+	/// and animations hold from then on.
+	pub(crate) lost_at:    Option<f64>,
 	/// The link to the program is lost ([`View::set_offline`]): its editors
 	/// edit their drafts here until it is back.
 	pub(crate) offline:    bool,
@@ -1895,7 +1893,7 @@ pub(crate) struct Look {
 #[derive(Default)]
 struct Synced {
 	/// The flags, chat skin, width and intro classes on all three regions.
-	classes:        [Option<&'static str>; 15],
+	classes:        [Option<&'static str>; 16],
 	/// The `o` role the regions carry as `data-surface`.
 	role:           Option<String>,
 	/// The program's `hello` name (`omp`, `hermes`) the regions carry as
@@ -2209,6 +2207,9 @@ pub struct Editing {
 	pub focus: Option<String>,
 	/// A waking program's prompt while its host still holds the edit.
 	pub(crate) queued: Option<Box<(String, kinds::editing::Echo)>>,
+	/// Whether the focus takes a prompt written in Markdown
+	/// ([`kinds::editor::takes_markdown_prompt`]).
+	markdown_prompt: bool,
 	/// The focus moved to a node since the last fit, which brings it into
 	/// view ([`reveal_focus`]).
 	focus_moved: bool,

@@ -85,9 +85,9 @@
 	}
 
 	/* rail and float: the head is one row under the traffic lights, where
-   rail's own column starts: the account, the session button with its name
-   (taking the room, down to its icon), then +, Files, Settings and the bell
-   as bare icons. Float gives up its pill: the terminal runs to the window's top */
+   rail's own column starts: the session button with its name (taking the room,
+   down to its icon), then the tools and the account. Float gives up its pill:
+   the terminal runs to the window's top */
 	html.lay-float.tabs-v {
 		--tn-rail-top: calc(52px * var(--tn-zoom, 1));
 		#tabbar {
@@ -130,9 +130,6 @@
 			align-items: center;
 			gap: 2px;
 			height: 32px;
-		}
-		.tn-peers {
-			margin: 0 2px 0 0;
 		}
 		/* the session's name leads the head: it keeps room for a word (50px) before the icons
 	   beside it crowd it, and gives way with an ellipsis past that */
@@ -226,13 +223,29 @@
    on the strip slides it out over them as a glass drawer, with the bar
    that heads it in rail and studio; leaving slides it back, quicker than
    it came. */
-	html.tabs-v.tabs-auto {
+	html.lay-rail.tabs-h.tabs-auto {
+		#panel {
+			left: calc(var(--vt-strip) * var(--tn-zoom, 1));
+		}
+		&.tn-widgets #widgetbar {
+			left: var(--vt-strip);
+		}
+		#tabbar {
+			--drawer-width: var(--rail-w);
+		}
+		&:not(.tn-vt-out) .tn-rail-grip {
+			display: none;
+		}
+	}
+	html.tabs-auto {
 		/* The drawer and its reveal strip stop where the bottom widgets start. */
-		&.tn-widgets:not(.lay-dock) #sidebar {
+		&.tabs-v.tn-widgets:not(.lay-dock) #sidebar,
+		&.lay-rail.tabs-h.tn-widgets #tabbar {
 			bottom: var(--tn-wg-height);
 		}
-		#sidebar {
-			transform: translateX(calc(var(--vt-strip) - var(--vt-w)));
+		&.tabs-v #sidebar,
+		&.lay-rail.tabs-h #tabbar {
+			transform: translateX(calc(var(--vt-strip) - var(--drawer-width, var(--vt-w))));
 			transition:
 				transform 0.2s var(--ease),
 				background-color 0.2s var(--ease),
@@ -255,7 +268,8 @@
 				transition: opacity 0.16s var(--ease);
 			}
 		}
-		&.tn-vt-out #sidebar {
+		&.tabs-v.tn-vt-out #sidebar,
+		&.lay-rail.tabs-h.tn-vt-out #tabbar {
 			transform: none;
 			transition:
 				transform 0.3s var(--out),
@@ -309,7 +323,7 @@
    px at the zoom, layouts.css) */
 	#tn-band {
 		display: none;
-		html.lay-rail.tabs-v.tabs-auto &,
+		html.lay-rail.tabs-auto &,
 		html.lay-studio.tabs-v.tabs-auto &,
 		html.csd.lay-studio.tabs-v & {
 			display: block;
@@ -322,14 +336,14 @@
 			-webkit-app-region: drag;
 		}
 	}
-	html.lay-rail.tabs-v.tabs-auto {
-		--tn-band: max(28px, calc(40px * var(--tn-zoom, 1)));
+	html.lay-rail.tabs-auto {
+		--tn-band: max(var(--tn-title-min), calc(40px * var(--tn-zoom, 1)));
 	}
 	html.lay-studio.tabs-v.tabs-auto,
 	html.csd.lay-studio.tabs-v {
 		--tn-band: var(--tn-bar);
 	}
-	html.lay-rail.tabs-v.tabs-auto #panel {
+	html.lay-rail.tabs-auto #panel {
 		top: var(--tn-band);
 	}
 
@@ -342,12 +356,12 @@
 	}
 
 	html.csd {
+		--tn-csd-end: calc(112px + 3 * (var(--tn-caption-ctl, 28px) - 28px));
 		#tabbar {
-			padding-right: calc(112px / var(--tn-zoom, 1));
+			padding-right: calc(var(--tn-csd-end) / var(--tn-zoom, 1));
 		}
-		/* the rail has no top bar: the controls take the top of its tab column, the
-     room it keeps above the tabs (at least the controls' 52 window px), never
-     the terminal's */
+		/* The rail's controls keep 12px on either side of their height, above
+		   the tab column rather than over its tabs. */
 		&.lay-rail,
 		&.lay-float.tabs-v {
 			#tabbar {
@@ -361,7 +375,10 @@
 		}
 		&.lay-rail,
 		&.lay-float.tabs-v {
-			--tn-rail-top: max(52px, calc(52px * var(--tn-zoom, 1)));
+			--tn-rail-top: max(
+				calc(var(--tn-caption-ctl, 28px) + 24px),
+				calc(52px * var(--tn-zoom, 1))
+			);
 		}
 	}
 

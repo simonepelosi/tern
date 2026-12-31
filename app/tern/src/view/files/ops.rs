@@ -39,17 +39,20 @@ use crate::{
 #[derive(Default)]
 pub struct OpsState {
 	/// The rename field showing.
-	field:             Option<Field>,
+	field: Option<Field>,
 	/// The body's scroll listener that keeps the field over its row.
-	attached:          bool,
+	attached: bool,
 	/// Paths copied from the tree (⌘C), pasted by ⌘V.
-	copied:            Option<(hosts::HostId, Vec<PathBuf>)>,
+	copied: Option<(hosts::HostId, Vec<PathBuf>)>,
 	/// A remote trash in flight: its host and items (a "no trash" failure
 	/// offers a permanent delete).
-	trashing:          Option<(hosts::HostId, Vec<PathBuf>)>,
+	trashing: Option<(hosts::HostId, Vec<PathBuf>)>,
 	/// Destination held while the window reads the pasteboard for
 	/// [`paste_clipboard`].
 	pub paste_pending: Option<FileRef>,
+	/// Files waiting for the browser, ordered across download actions.
+	#[cfg(wasm)]
+	pub(in crate::view) downloads: crate::view::web_download::Queue,
 }
 
 impl OpsState {
@@ -1179,10 +1182,27 @@ pub fn upload_files(app: &mut Tern, at_cursor: bool) {
 	}
 }
 
+/// Whether the tree has a selection the current platform can download.
+#[cfg(any(desktop, wasm))]
+pub fn can_download(app: &Tern) -> bool {
+	#[cfg(desktop)]
+	{
+		download_selection(app).is_some()
+	}
+	#[cfg(wasm)]
+	{
+		if super::super::phone::on(app) {
+			super::phone::download_selection(app).is_some()
+		} else {
+			web_download_rows(app).is_some()
+		}
+	}
+}
+
 /// The selected rows of a remote tree (else the cursor row), as Download
 /// takes them; `None` on this machine's tree or with nothing selected.
 #[cfg(desktop)]
-pub fn download_selection(app: &Tern) -> Option<(hosts::HostId, Vec<crate::daemon::open::Remote>)> {
+fn download_selection(app: &Tern) -> Option<(hosts::HostId, Vec<crate::daemon::open::Remote>)> {
 	let root = app.session.files.root()?;
 	if hosts::on_this_machine(root.key.host) {
 		return None;
@@ -1214,6 +1234,60 @@ pub fn download(app: &mut Tern) {
 	}
 }
 
+/// Whether the browser can save a tree row listed as `kind`: a file or a
+/// link to one, never a folder, socket or device.
+#[cfg(wasm)]
+pub(super) const fn web_downloadable(kind: stencil_files::listing::Kind) -> bool {
+	use stencil_files::listing::Kind;
+	matches!(kind, Kind::File | Kind::SymlinkFile)
+}
+
+/// The rows Download takes on the web: the whole selection, only when every
+/// row of it is a file.
+#[cfg(wasm)]
+fn web_download_rows(app: &Tern) -> Option<Vec<usize>> {
+	let root = app.session.files.root()?;
+	let (tree, flat, _) = root.shown();
+	let mut rows = filetree::top_most(root);
+	if rows.is_empty() {
+		rows.push(input::cursor(app)?);
+	}
+	rows
+		.iter()
+		.all(|&i| {
+			flat
+				.get(i)
+				.is_some_and(|row| web_downloadable(tree.kind(row.tail)))
+		})
+		.then_some(rows)
+}
+
+/// Gives the selected files to the browser's Downloads flow.
+#[cfg(wasm)]
+pub fn download(app: &mut Tern) {
+	let files = if super::super::phone::on(app) {
+		let Some((root, picked)) = super::phone::download_selection(app) else {
+			app.system.beep();
+			return;
+		};
+		picked
+			.iter()
+			.map(|rel| FileRef { host: root.key.host, path: root.abs(rel) })
+			.collect()
+	} else {
+		let Some(rows) = web_download_rows(app) else {
+			app.system.beep();
+			return;
+		};
+		rows
+			.into_iter()
+			.filter_map(|i| super::row_path(app, i))
+			.map(|(host, path, _)| FileRef { host, path })
+			.collect()
+	};
+	crate::view::web_download::enqueue(app, files);
+}
+
 /// Space: a file glimpses (focus stays) and Space again on it closes the
 /// glimpse (Quick Look); a folder toggles.
 pub fn toggle_glimpse(app: &mut Tern, row: usize) {
@@ -1225,19 +1299,17 @@ pub fn toggle_glimpse(app: &mut Tern, row: usize) {
 		return;
 	}
 	let file = FileRef { host, path };
-	let shown = app
-		.session
-		.glimpse()
-		.and_then(|g| app.session.pane(g.pane))
-		.and_then(|p| p.file())
-		.is_some_and(|b| b.file == file);
+	// The glimpse names the file its row links to.
+	let shown = file::glimpsed(app).is_some_and(|shown| {
+		shown.host == file.host
+			&& (shown.path == file.path || shown.path == file::resolve(app, &file))
+	});
 	if shown {
 		crate::view::glimpse::escape(app);
+		super::focus_rows(app);
 	} else {
-		crate::view::glimpse::set_invoker(app, app.tree.root);
-		file::open(app, file::Open::new(file, file::Where::Glimpse));
+		super::activate(app, row, file::Where::Glimpse, false);
 	}
-	super::focus_rows(app);
 }
 
 #[cfg(test)]

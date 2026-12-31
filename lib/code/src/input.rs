@@ -33,8 +33,8 @@ use super::{
 	select::{self, Motion, Unit},
 };
 use crate::{
-	CodeAction, CodeHover, CodePolicy, MenuContext, OpenTarget, cells, find, ghost::GhostText, host,
-	keys::Chord,
+	CodeAction, CodeHover, CodePolicy, LineRange, MenuContext, OpenTarget, cells, find,
+	ghost::GhostText, host, keys::Chord,
 };
 
 /// Attaches the view's handlers.
@@ -55,6 +55,7 @@ pub fn wire(
 			.is_some_and(|n| !n.view.focused(ui))
 		{
 			clear_preedit(ui, root);
+			crate::vim::mapping::interrupt(ui, root);
 			host::lend(ui, root, |ui, view, doc| {
 				let _ = view.clear_ghost_text(ui, doc);
 			});
@@ -1027,6 +1028,12 @@ fn before_input(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 		return;
 	};
 	ev.prevent();
+	crate::vim::mapping::interrupt(ui, root);
+	apply_input(ui, root, input);
+}
+
+/// Apply a committed input, including a buffered key released by Vim.
+pub(super) fn apply_input(ui: &mut stencil_ui::Document, root: NodeId, input: BeforeInput) {
 	// Typing and the key bindings' commands hide the pointer; pastes and the
 	// Edit menu's commands (a mouse may choose them) do not.
 	let typing = match &input {
@@ -1778,6 +1785,7 @@ fn keydown(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 		.context::<CodePolicy>(root)
 		.is_some_and(|p| p.keeps.as_ref().is_some_and(|f| f(ui, root, &press)))
 	{
+		crate::vim::mapping::interrupt(ui, root);
 		return;
 	}
 	// Active snippet session takes Tab / ⇧Tab / Esc (and ⌥Space to cycle
@@ -1834,6 +1842,8 @@ fn keydown(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 		}
 	}
 	if copy_before_vim(ui, root, &press) {
+		// Copy the selection before releasing any buffered Insert keys over it.
+		crate::vim::mapping::interrupt(ui, root);
 		ev.prevent();
 		ev.stop();
 		return;
@@ -2021,6 +2031,7 @@ pub(crate) fn run_chord(ui: &mut stencil_ui::Document, root: NodeId, c: Chord) {
 /// ([`pointermove`]) and a long press opens the menu instead of selecting
 /// as it goes. A finger touching down stops a flick.
 fn pointerdown(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
+	crate::vim::mapping::interrupt(ui, root);
 	if ui.direct(ev.pointer) && ev.button == PointerButton::Primary {
 		// Focus stays where it is: panning brings up no keyboard.
 		ev.keep_focus();
@@ -2132,7 +2143,7 @@ fn press(ui: &mut stencil_ui::Document, root: NodeId, ev: &Event) -> bool {
 				Then::LspClick(at, link_target)
 			} else if ev.button == PointerButton::Auxiliary {
 				// The middle button: a drag makes a column box; a click leaves
-				// the caret here and pastes the primary selection at release.
+				// the caret here and scrolls or pastes at release.
 				let mode = DragMode::Box(row, col);
 				let drag = Drag::new(
 					mode,
@@ -2307,7 +2318,8 @@ enum LinkPosition {
 
 /// The link or path and the byte range of its text: the whitespace-delimited
 /// token around the hit, trimmed of quotes and brackets. `scheme://…` is a URL;
-/// a token with a slash or extension is a path (`path:line:col` accepted).
+/// a token with a slash or extension is a path (`path:line:col` and
+/// `path:start-end` accepted).
 fn link_at(
 	text: &stencil_textbuf::Rope,
 	position: LinkPosition,
@@ -2355,10 +2367,10 @@ fn link_at(
 		let url = token.trim_end_matches(['.', ':']);
 		return Some((from..from + url.len(), OpenTarget::Url(url.to_owned())));
 	}
-	// path[:line[:col]]
+	// path[:line[:col]] or path:start-end
 	let mut parts = token.splitn(3, ':');
 	let path = parts.next()?;
-	let line = parts.next().and_then(|n| n.parse().ok());
+	let line = parts.next().and_then(LineRange::parse);
 	let col = parts
 		.next()
 		.and_then(|n| n.trim_end_matches(':').parse().ok());
@@ -2517,8 +2529,10 @@ fn autoscroll(ui: &mut stencil_ui::Document, root: NodeId) {
 /// Release of the drag's button: a held selection never dragged clicks
 /// where it was pressed; dragged text drops where the drop caret shows,
 /// moved, or copied with ⌥ (PC: Ctrl), as one undo step; a middle click
-/// pastes the primary selection at its caret (the host reads it); a word,
-/// line or everything pick is kept for ⇧-click.
+/// starts the host's middle-button scroll
+/// ([`stencil_ui::Document::start_middle_scroll`]), else pastes the primary
+/// selection at its caret (the host reads it); a word, line or everything
+/// pick is kept for ⇧-click.
 fn pointerup(ui: &mut stencil_ui::Document, root: NodeId, ev: &Event) {
 	host::run(ui, root, |ui, view, doc, out| {
 		if ui.direct(ev.pointer)
@@ -2564,7 +2578,9 @@ fn pointerup(ui: &mut stencil_ui::Document, root: NodeId, ev: &Event) {
 			DragMode::Move(None) => Did::Nothing,
 			DragMode::Box(..) if drag.button == PointerButton::Auxiliary && !drag.far => {
 				view.set_caret(ui, doc, drag.origin.head);
-				if !doc.read_only() {
+				let own =
+					[view.max_x(doc) > 0.0, view.layout != Layout::Inline && view.max_offset() > 0.0];
+				if !ui.start_middle_scroll(root, own) && !doc.read_only() {
 					ui.paste_primary();
 				}
 				Did::Moved
@@ -2913,7 +2929,7 @@ mod tests {
 			link_at(&text, Byte(34)),
 			Some((32..47, OpenTarget::Path {
 				path:     "src/lib.rs".into(),
-				line:     Some(12),
+				line:     Some(12.into()),
 				col:      Some(4),
 				fragment: None,
 			}))
@@ -2928,6 +2944,17 @@ mod tests {
 			}))
 		);
 		assert_eq!(link_at(&text, Byte(62)), None);
+		for (range, span) in [("(src/lib.rs:10-20)\n", 1..17), ("(src/lib.rs:10–20)\n", 1..19)] {
+			assert_eq!(
+				link_at(&rope(range), Byte(5)),
+				Some((span, OpenTarget::Path {
+					path:     "src/lib.rs".into(),
+					line:     Some(LineRange::new(10, 20)),
+					col:      None,
+					fragment: None,
+				}))
+			);
+		}
 		// Comment markers and lone slashes open nothing.
 		let text = rope("//! docs\n/* x */ a / b\n");
 		assert_eq!(link_at(&text, Byte(1)), None);

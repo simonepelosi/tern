@@ -354,7 +354,9 @@ fn run_chat(
 		Box::new(move |request: &ForkRequest<'_>| fork::fork_pane(&cache, request)) as _
 	});
 	let mcp_servers = mcp_servers(settings, &agent.id);
-	let host_tools = host_tools(settings, &agent.id);
+	// An agent that never calls the host's file and terminal tools (Pi) gets
+	// none advertised, whatever the setting says.
+	let host_tools = agent.host_tools && host_tools(settings, &agent.id);
 	// The chat creates it when it first writes there.
 	let state_dir =
 		crate::daemon::state_dir().map_or_else(|| dirs.cache.join("state"), |dir| dir.join("acp"));

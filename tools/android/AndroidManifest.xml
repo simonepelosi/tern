@@ -73,10 +73,6 @@
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
             <meta-data android:name="android.app.lib_name" android:value="tern" />
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
             <!-- "Connect from mobile" codes (tern://pair?…): the camera app
                  or a browser opens them in Tern. -->
             <intent-filter>
@@ -85,12 +81,14 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="tern" />
             </intent-filter>
-            <!-- Pictures shared from another app (Photos, a screenshot, Files…):
-                 Tern copies them and asks which agent chat they go to. -->
+            <!-- Pictures, links and text shared from another app (Photos, a
+                 browser, Files…): Tern copies them and asks which agent chat
+                 they go to. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
@@ -98,6 +96,142 @@
                 <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
+        <!-- Launcher aliases for Settings › Appearance › App icon. The default
+             alias starts enabled; StencilActivity.setAppIcon enables the chosen
+             alias before disabling the previous one so the launcher never sees
+             zero entries. -->
+        <activity-alias
+            android:name=".LauncherDefault"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher"
+            android:label="Tern"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherAppIconObsidian"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher_obsidian"
+            android:label="Tern"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherAppIconPaper"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher_paper"
+            android:label="Tern"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherAppIconAuroraIndigo"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher_aurora_indigo"
+            android:label="Tern"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherAppIconNebulaCrimson"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher_nebula_crimson"
+            android:label="Tern"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherAppIconSolarEmber"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher_solar_ember"
+            android:label="Tern"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherAppIconEmeraldBorealis"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher_emerald_borealis"
+            android:label="Tern"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherAppIconUltravioletEclipse"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher_ultraviolet_eclipse"
+            android:label="Tern"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherAppIconMonochromeCarbon"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher_monochrome_carbon"
+            android:label="Tern"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherAppIconGlacierPaper"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher_glacier_paper"
+            android:label="Tern"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherAppIconLiquidGlass"
+            android:targetActivity="so.stencil.platform.StencilActivity"
+            android:icon="@mipmap/ic_launcher_liquid_glass"
+            android:label="Tern"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <!-- A notification's buttons answer it without opening Tern; only
              Tern's own notifications may send to it. -->
         <receiver

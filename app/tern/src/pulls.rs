@@ -194,14 +194,30 @@ fn work(asks: &Receiver<Vec<Key>>, answers: &Sender<(Key, Option<Pull>)>, wake: 
 fn ask(dir: &std::path::Path) -> Option<Pull> {
 	let _span = tracing::debug_span!("pull_request", path = %dir.display()).entered();
 	let args = ["pr", "view", "--json", "number,url,title,baseRefName"];
+	let deadline = Instant::now() + TIMEOUT;
 	let output = env::command("gh", &args)
 		.ok_or(Bounded::NotFound)
 		.and_then(|mut command| {
 			console::windowless(&mut command)
 				.current_dir(dir)
 				.env("GH_PROMPT_DISABLED", "1");
-			bounded::output(command, None, Instant::now() + TIMEOUT, LIMIT)
+			bounded::output(command, None, deadline, LIMIT)
 		});
+	#[cfg(windows)]
+	let output = match output {
+		Err(Bounded::NotFound) => match crate::pathlink::wsl_share(dir) {
+			Some((distro, linux_dir)) => {
+				let mut command = crate::github::query::wsl_gh_command(distro, &linux_dir, &args);
+				console::windowless(&mut command);
+				bounded::output(command, None, deadline, LIMIT).and_then(|out| {
+					crate::github::query::wsl_gh_output(out)
+						.ok_or_else(|| Bounded::Failed("the WSL login shell did not run gh".to_owned()))
+				})
+			},
+			None => Err(Bounded::NotFound),
+		},
+		other => other,
+	};
 	match output {
 		Ok(out) => parse(&out),
 		Err(Bounded::NotFound) => {

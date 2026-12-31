@@ -56,6 +56,15 @@
 		:is(.tn-stage, .tp) {
 			top: 0;
 		}
+		/* sized by its edges: the panel is the card's, its stage down to the foot, so the rows follow
+	   the drag */
+		&.tn-quick-sized #panel {
+			bottom: 0;
+			height: auto;
+		}
+		&.tn-quick-sized.tn-quick-foot .tn-stage {
+			bottom: 32px;
+		}
 	}
 
 	/* its foot, once the card shows more than the prompt: the card's own keys */
@@ -204,6 +213,9 @@
 	:scope.tn-quick-staged.tn-quick-summon {
 		body {
 			clip-path: inset(0 0 calc(100% - var(--tn-quick-window, 100%)) 0 round 12px);
+		}
+		&.tn-quick-sized #panel {
+			bottom: calc(100% - var(--tn-quick-window, 100%));
 		}
 		&.tn-quick-foot #tn-quick-foot {
 			top: calc(var(--tn-quick-window, 100%) - 32px);

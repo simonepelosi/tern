@@ -311,6 +311,7 @@ ends that happened meanwhile (at most 64 per plugin). The payload:
 | `cwd` | `(ev, cx)` | `{pane: number, path: string}` |
 | `title` | `(ev, cx)` | `{pane: number, title: string}` |
 | `agent_state` | `(ev, cx)` | `{pane: number, old: string?, new: string}` |
+| `status_changed` | `(ev, cx)` | `{pane: number, state: string, outcome: string?}` |
 | `review_changed` | `(ev, cx)` | `{pane: number}` |
 | `git_changed` | `(ev, cx)` | `{repo: string}` |
 | `settings_changed` | `(ev, cx)` | `{}` |
@@ -438,6 +439,42 @@ since the last look fires with `old` nil. A closed agent fires
 | `pane` | The agent's pane |
 | `old` | Its state at the last look (`nil`: new since) |
 | `new` | Its state now |
+
+### `status_changed`
+
+What a pane's program reports it is doing changed: the state of its most
+urgent [program status](../scripts/terminal.md#status-changes-from-a-shell)
+record (OSC 7501, or `OSC 9;4` progress standing in for one). It fires for
+every pane in this window's sessions that runs a program, local or remote,
+whether or not Tern knows the program as an agent, with the names
+`tern events` uses:
+
+```lua
+tern.on("status_changed", function(ev, cx)
+	if ev.state == "waiting_input" then
+		cx:toast("info", string.format("Pane %d is waiting for you", ev.pane))
+	end
+end)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `pane` | The pane |
+| `state` | `working`, `waiting_input` or `idle` |
+| `outcome` | `done` or `error` when an `idle` program said how its work ended, else `nil` |
+
+`cx.session:panes()` gives the same as each pane's `status`. Read it first:
+loading or reloading a plugin replays nothing. Another record or message in
+the same state, such as a second question, fires nothing, nor do
+notifications and bells. `done` and `error` stay after you have seen the
+pane, until the program reports again or clears them; `alert` says whether
+something in it is unseen.
+
+A program that exits, or whose pane goes to sleep, while `working` or
+`waiting_input` turns `idle`. When the window attaches or reconnects to a
+host, a pane fires once if its status is not the one the window last had
+(`idle` for a pane new to it). While a host is disconnected its panes keep the
+status last heard, which may be out of date.
 
 ### `review_changed`
 

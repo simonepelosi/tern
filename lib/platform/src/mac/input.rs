@@ -22,6 +22,10 @@ use crate::{
 /// `NX_DEVICERALTKEYMASK`: the device-dependent bit of the right Option key
 /// in `NSEvent.modifierFlags`.
 const DEVICE_RIGHT_ALT: NSUInteger = 0x40;
+/// Device-dependent Option and target-modifier bits from `IOLLEvent.h`.
+const DEVICE_LEFT_ALT: NSUInteger = 0x20;
+const DEVICE_RIGHT_CONTROL: NSUInteger = 0x2000;
+const DEVICE_RIGHT_COMMAND: NSUInteger = 0x10;
 
 /// Lowest pen [`Pointer::id`]: tablet device ids are offset past the
 /// mouse's 1.
@@ -234,6 +238,15 @@ pub fn repeated_text(flags: NSEventModifierFlags, characters: String) -> Option<
 
 /// Whether the modifier key behind a `flagsChanged:` event is now down.
 pub const fn modifier_key_down(code: u16, flags: NSEventModifierFlags) -> bool {
+	// The aggregate Option flag stays set when either side stays down.
+	// Retain the aggregate fallback for synthesized events without side bits.
+	if flags.0 & (DEVICE_LEFT_ALT | DEVICE_RIGHT_ALT) != 0 {
+		match code {
+			vk::OPTION => return flags.0 & DEVICE_LEFT_ALT != 0,
+			vk::RIGHT_OPTION => return flags.0 & DEVICE_RIGHT_ALT != 0,
+			_ => {},
+		}
+	}
 	let flag = match code {
 		vk::SHIFT | vk::RIGHT_SHIFT => NSEventModifierFlags::Shift,
 		vk::CONTROL | vk::RIGHT_CONTROL => NSEventModifierFlags::Control,
@@ -244,6 +257,110 @@ pub const fn modifier_key_down(code: u16, flags: NSEventModifierFlags) -> bool {
 		_ => return false,
 	};
 	flags.contains(flag)
+}
+
+/// Effective flags with only the right Option key moved to the Control
+/// role. Physical Control/Command and left Option keep all their bits.
+pub fn right_option_flags(
+	flags: NSEventModifierFlags,
+	on: bool,
+	pc_keys: bool,
+) -> NSEventModifierFlags {
+	if !on || flags.0 & DEVICE_RIGHT_ALT == 0 {
+		return flags;
+	}
+	let mut flags = flags;
+	flags.0 &= !DEVICE_RIGHT_ALT;
+	if flags.0 & DEVICE_LEFT_ALT == 0 {
+		flags &= !NSEventModifierFlags::Option;
+	}
+	if pc_keys {
+		flags |= NSEventModifierFlags::Command;
+		flags.0 |= DEVICE_RIGHT_COMMAND;
+	} else {
+		flags |= NSEventModifierFlags::Control;
+		flags.0 |= DEVICE_RIGHT_CONTROL;
+	}
+	flags
+}
+
+/// Native modifier key code for a remapped right Option transition.
+fn right_option_code(code: u16, on: bool, pc_keys: bool) -> u16 {
+	if on && code == vk::RIGHT_OPTION {
+		if pc_keys {
+			vk::RIGHT_COMMAND
+		} else {
+			vk::RIGHT_CONTROL
+		}
+	} else {
+		code
+	}
+}
+
+/// Builds a modifier transition from its physical direction and effective
+/// flags. A target modifier held physically must not turn a release into
+/// another press.
+pub fn modifier_event(event: &NSEvent, on: bool, pc_keys: bool) -> Event {
+	let code = event.keyCode();
+	let flags = event.modifierFlags();
+	let at = keycodes::from_mac(right_option_code(code, on, pc_keys));
+	Event::Key {
+		key:       Key::from(at),
+		code:      at,
+		unshifted: None,
+		chars:     String::new(),
+		mods:      modifiers(right_option_flags(flags, on, pc_keys)),
+		repeat:    false,
+		down:      modifier_key_down(code, flags),
+	}
+}
+
+/// Converts a key before both application dispatch and AppKit text input.
+/// Unrelated keys borrow their original event, with no allocation. Right
+/// Option's release is converted too, including when left Option stays held.
+/// `None` leaves the event as it came: nothing to convert, or AppKit would
+/// not build the new one.
+pub fn right_option_event(event: &NSEvent, on: bool, pc_keys: bool) -> Option<Retained<NSEvent>> {
+	if !on {
+		return None;
+	}
+	let flags = event.modifierFlags();
+	let kind = event.r#type();
+	let modifier = kind == NSEventType::FlagsChanged;
+	if flags.0 & DEVICE_RIGHT_ALT == 0 && !(modifier && event.keyCode() == vk::RIGHT_OPTION) {
+		return None;
+	}
+	let flags = right_option_flags(flags, on, pc_keys);
+	let (chars, bare) = if modifier {
+		(NSString::from_str(""), NSString::from_str(""))
+	} else {
+		// AppKit re-translates the physical key using the actual layout,
+		// without touching its dead-key state. Reusing the Option event's
+		// strings would leak accents and other Option characters.
+		let translated = |flags| {
+			event
+				.charactersByApplyingModifiers(flags)
+				.unwrap_or_else(|| NSString::from_str(""))
+		};
+		let chars = translated(flags);
+		let bare_flags = flags
+			& !(NSEventModifierFlags::Control
+				| NSEventModifierFlags::Command
+				| NSEventModifierFlags::Option);
+		(chars, translated(bare_flags))
+	};
+	NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+		kind,
+		event.locationInWindow(),
+		flags,
+		event.timestamp(),
+		event.windowNumber(),
+		None,
+		&chars,
+		&bare,
+		!modifier && event.isARepeat(),
+		right_option_code(event.keyCode(), modifier, pc_keys),
+	)
 }
 
 /// Builds the [`Event::Key`] for a key-down or key-up `NSEvent`.
@@ -381,6 +498,232 @@ pub fn typed_replaced(typed: &str, replacement: NSRange) -> &str {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Deliberately stale Option text: conversion must translate the actual
+	/// layout, not reuse either string supplied by the source event.
+	fn right_option_native_key(
+		kind: NSEventType,
+		code: u16,
+		flags: NSEventModifierFlags,
+		repeat: bool,
+	) -> Retained<NSEvent> {
+		use objc2_foundation::NSPoint;
+
+		let stale = NSString::from_str("stale-option-text");
+		NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+			kind,
+			NSPoint::new(17.0, 29.0),
+			flags,
+			123.25,
+			0,
+			None,
+			&stale,
+			&stale,
+			repeat,
+			code,
+		)
+		.expect("a synthetic native key event")
+	}
+
+	fn right_option_held(left: bool, right: bool) -> NSEventModifierFlags {
+		let mut flags = NSEventModifierFlags::empty();
+		if left || right {
+			flags |= NSEventModifierFlags::Option;
+		}
+		if left {
+			flags.0 |= DEVICE_LEFT_ALT;
+		}
+		if right {
+			flags.0 |= DEVICE_RIGHT_ALT;
+		}
+		flags
+	}
+
+	#[test]
+	fn right_option_disabled_and_left_only_keep_native_events() {
+		for flags in [
+			NSEventModifierFlags::empty(),
+			right_option_held(true, false),
+			right_option_held(false, true),
+			right_option_held(true, true),
+		] {
+			let event = right_option_native_key(NSEventType::KeyDown, 8, flags, false);
+			assert!(right_option_event(&event, false, false).is_none());
+			assert_eq!(right_option_flags(flags, false, false), flags);
+			assert_eq!(
+				modifier_event(
+					&right_option_native_key(NSEventType::FlagsChanged, vk::RIGHT_OPTION, flags, false),
+					false,
+					false,
+				),
+				Event::Key {
+					key:       Key::from(keycodes::from_mac(vk::RIGHT_OPTION)),
+					code:      keycodes::from_mac(vk::RIGHT_OPTION),
+					unshifted: None,
+					chars:     String::new(),
+					mods:      modifiers(flags),
+					repeat:    false,
+					down:      modifier_key_down(vk::RIGHT_OPTION, flags),
+				}
+			);
+		}
+		for flags in [NSEventModifierFlags::empty(), right_option_held(true, false)] {
+			for pc_keys in [false, true] {
+				let event = right_option_native_key(NSEventType::KeyDown, 8, flags, false);
+				assert!(right_option_event(&event, true, pc_keys).is_none());
+				assert_eq!(right_option_flags(flags, true, pc_keys), flags);
+			}
+		}
+	}
+
+	#[test]
+	fn right_option_preserves_other_modifiers_and_pc_swap() {
+		for pc_keys in [false, true] {
+			for left in [false, true] {
+				for extra in [
+					NSEventModifierFlags::empty(),
+					NSEventModifierFlags::Shift,
+					NSEventModifierFlags::Command,
+					NSEventModifierFlags::Control,
+					NSEventModifierFlags::Shift
+						| NSEventModifierFlags::Command
+						| NSEventModifierFlags::Control,
+				] {
+					let mut expected_flags = extra;
+					if left {
+						expected_flags |= right_option_held(true, false);
+					}
+					if pc_keys {
+						expected_flags |= NSEventModifierFlags::Command;
+					} else {
+						expected_flags |= NSEventModifierFlags::Control;
+					}
+					let converted =
+						right_option_flags(right_option_held(left, true) | extra, true, pc_keys);
+					assert_eq!(modifiers(converted), modifiers(expected_flags));
+					assert!(!modifiers(converted).alt_right);
+					assert_eq!(converted.0 & DEVICE_LEFT_ALT != 0, left);
+					assert_eq!(converted.0 & DEVICE_RIGHT_ALT, 0);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn right_option_native_modifier_transitions_keep_both_release_orders() {
+		let empty = NSEventModifierFlags::empty();
+		let left = right_option_held(true, false);
+		let right = right_option_held(false, true);
+		let both = right_option_held(true, true);
+		for pc_keys in [false, true] {
+			for sequence in [
+				[
+					(vk::RIGHT_OPTION, right, true),
+					(vk::OPTION, both, true),
+					(vk::RIGHT_OPTION, left, false),
+					(vk::OPTION, empty, false),
+				],
+				[
+					(vk::OPTION, left, true),
+					(vk::RIGHT_OPTION, both, true),
+					(vk::OPTION, right, false),
+					(vk::RIGHT_OPTION, empty, false),
+				],
+				[
+					(vk::OPTION, left, true),
+					(vk::RIGHT_OPTION, both, true),
+					(vk::RIGHT_OPTION, left, false),
+					(vk::OPTION, empty, false),
+				],
+				[
+					(vk::RIGHT_OPTION, right, true),
+					(vk::OPTION, both, true),
+					(vk::OPTION, right, false),
+					(vk::RIGHT_OPTION, empty, false),
+				],
+			] {
+				for (code, flags, expected_down) in sequence {
+					let original =
+						right_option_native_key(NSEventType::FlagsChanged, code, flags, false);
+					let Event::Key { code: actual_code, down, mods, .. } =
+						modifier_event(&original, true, pc_keys)
+					else {
+						unreachable!()
+					};
+					let expected_code = if code == vk::RIGHT_OPTION {
+						if pc_keys {
+							vk::RIGHT_COMMAND
+						} else {
+							vk::RIGHT_CONTROL
+						}
+					} else {
+						vk::OPTION
+					};
+					assert_eq!(actual_code, keycodes::from_mac(expected_code));
+					assert_eq!(down, expected_down);
+					let has_right = flags.0 & DEVICE_RIGHT_ALT != 0;
+					assert_eq!(mods, Modifiers {
+						primary: pc_keys && has_right,
+						secondary: !pc_keys && has_right,
+						alt: flags.0 & DEVICE_LEFT_ALT != 0,
+						..Modifiers::default()
+					});
+					let converted = right_option_event(&original, true, pc_keys);
+					if has_right || code == vk::RIGHT_OPTION {
+						let converted = converted.unwrap();
+						assert_eq!(converted.r#type(), NSEventType::FlagsChanged);
+						assert_eq!(converted.keyCode(), expected_code);
+						assert_eq!(modifiers(converted.modifierFlags()), mods);
+						assert_eq!(converted.timestamp().to_bits(), original.timestamp().to_bits());
+						assert_eq!(converted.locationInWindow(), original.locationInWindow());
+						assert_eq!(converted.windowNumber(), original.windowNumber());
+					} else {
+						assert!(converted.is_none());
+					}
+				}
+			}
+			// A physical target modifier is still held when right Option is
+			// released: keep that modifier, but report a release, not a press.
+			for physical in [NSEventModifierFlags::Control, NSEventModifierFlags::Command] {
+				let original = right_option_native_key(
+					NSEventType::FlagsChanged,
+					vk::RIGHT_OPTION,
+					left | physical,
+					false,
+				);
+				let Event::Key { down, mods, .. } = modifier_event(&original, true, pc_keys) else {
+					unreachable!()
+				};
+				assert!(!down);
+				assert_eq!(mods, modifiers(left | physical));
+			}
+			// Conversely, releasing physical Control/Command while right
+			// Option stays down must not release its remapped modifier.
+			for (code, physical) in [
+				(vk::CONTROL, NSEventModifierFlags::Control),
+				(vk::COMMAND, NSEventModifierFlags::Command),
+			] {
+				for expected_down in [true, false] {
+					let flags = if expected_down {
+						right | physical
+					} else {
+						right
+					};
+					let original =
+						right_option_native_key(NSEventType::FlagsChanged, code, flags, false);
+					let Event::Key { down, mods, .. } = modifier_event(&original, true, pc_keys) else {
+						unreachable!()
+					};
+					assert_eq!(down, expected_down);
+					assert_eq!(mods, Modifiers {
+						primary: pc_keys || (expected_down && code == vk::COMMAND),
+						secondary: !pc_keys || (expected_down && code == vk::CONTROL),
+						..Modifiers::default()
+					});
+				}
+			}
+		}
+	}
 
 	#[test]
 	fn only_plain_typed_text_repeats() {

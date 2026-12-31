@@ -64,6 +64,8 @@ pub struct Entry {
 	pub dir:  bool,
 	/// A directory holding a git repository (`.git` inside).
 	pub repo: bool,
+	/// Local file version for reusing thumbnails as rows scroll back into view.
+	pub meta: Option<(i64, u64)>,
 }
 
 /// The path `text` names: `~` and `~/…` expand to `home`, relative paths
@@ -104,14 +106,19 @@ pub fn tilde(path: &Path, home: Option<&Path>) -> String {
 /// Splits typed `text` into the directory part (through the last `/`) and
 /// the name prefix after it; `""` and `"~"` list the home directory.
 pub fn split(text: &str) -> (String, String) {
+	let (dir, prefix) = split_prefix(text);
+	(dir.to_owned(), prefix.to_owned())
+}
+
+fn split_prefix(text: &str) -> (&str, &str) {
 	let text = text.trim_start();
 	if text.is_empty() || text == "~" {
-		return (String::from("~/"), String::new());
+		return ("~/", "");
 	}
-	text.rfind('/').map_or_else(
-		|| (String::new(), text.to_owned()),
-		|at| (text[..=at].to_owned(), text[at + 1..].to_owned()),
-	)
+	match text.rfind('/') {
+		Some(at) => text.split_at(at + 1),
+		None => ("", text),
+	}
 }
 
 /// Whether `dir` holds a git repository.
@@ -138,11 +145,16 @@ pub fn list(dir: &Path, prefix: &str, kind: Kind) -> Vec<Entry> {
 			}
 			let path = item.path();
 			// `metadata` follows symlinks, so a linked directory lists as one.
-			let dir = std::fs::metadata(&path).is_ok_and(|m| m.is_dir());
+			let metadata = std::fs::metadata(&path).ok();
+			let dir = metadata.as_ref().is_some_and(|m| m.is_dir());
 			if !dir && kind == Kind::Dir {
 				return None;
 			}
-			Some(Entry { repo: dir && is_repo(&path), name, dir })
+			let meta = metadata.filter(|m| m.is_file()).and_then(|m| {
+				let time = jiff::Timestamp::try_from(m.modified().ok()?).ok()?;
+				Some((time.as_second(), m.len()))
+			});
+			Some(Entry { repo: dir && is_repo(&path), name, dir, meta })
 		})
 		.collect();
 	entries.sort_by(|a, b| {
@@ -161,6 +173,26 @@ pub fn completions(text: &str, kind: Kind, home: Option<&Path>) -> Vec<Entry> {
 	list(&expand(&dir, home), &prefix, kind)
 }
 
+fn folder_prefix(text: &str) -> (&str, &str) {
+	let (dir, leaf) = split_prefix(text.trim());
+	(if dir.is_empty() { "~/" } else { dir }, leaf)
+}
+
+const SUGGESTIONS: usize = 8;
+
+pub(in crate::view) fn suggest_folders(text: &str, home: &Path) -> Vec<String> {
+	let (dir, leaf) = folder_prefix(text);
+	folder_labels(dir, &list(&expand(dir, Some(home)), leaf, Kind::Dir))
+}
+
+fn folder_labels(dir: &str, entries: &[Entry]) -> Vec<String> {
+	entries
+		.iter()
+		.take(SUGGESTIONS)
+		.map(|entry| format!("{dir}{}", entry.name))
+		.collect()
+}
+
 /// `text` with its name part replaced by `entry` (directories end in `/`
 /// so the next level lists at once).
 pub fn complete(text: &str, entry: &Entry) -> String {
@@ -171,14 +203,6 @@ pub fn complete(text: &str, entry: &Entry) -> String {
 /// Called after the user edits or completes a picker's text.
 pub type OnChange = Rc<dyn Fn(&mut Tern, &str)>;
 
-/// A remote listing a picker waits for.
-struct Pending {
-	/// The listing.
-	listing: crate::daemon::client::Listing,
-	/// The entries that arrived so far.
-	listed:  Vec<crate::browse::Entry>,
-}
-
 /// The host's registration for a mounted picker.
 #[derive(Clone, Copy)]
 pub struct Picker {
@@ -186,27 +210,36 @@ pub struct Picker {
 	pub input: NodeId,
 }
 
+type Suggestions = fn(&mut Document, NodeId, &[String], bool);
+
+struct Pending {
+	listing: crate::daemon::client::Listing,
+	listed:  Vec<crate::browse::Entry>,
+}
+
 struct Listing {
-	root:       NodeId,
-	kind:       Kind,
-	source:     Source,
-	on_change:  OnChange,
+	root:        NodeId,
+	kind:        Kind,
+	source:      Source,
+	/// Absent for drafts: keep the host expression intact until confirmation.
+	on_change:   Option<OnChange>,
+	suggestions: Option<Suggestions>,
 	/// The folder part and name prefix last listed ([`split`]).
-	asked:      (String, String),
+	asked:       (String, String),
 	/// That folder as its arrived listing named it.
-	here:       String,
+	here:        String,
 	/// The entries of `asked`; none from another folder.
-	entries:    Vec<Entry>,
+	entries:     Vec<Entry>,
 	/// `entries` are every match, so a longer prefix only narrows them.
-	whole:      bool,
+	whole:       bool,
 	/// The listing for `asked` has not arrived.
-	waiting:    bool,
+	waiting:     bool,
 	/// Tab waits for that listing.
-	held:       bool,
-	completion: Option<Completion>,
+	held:        bool,
+	completion:  Option<Completion>,
 	/// Enter completes only after the user moved the highlight.
-	navigated:  bool,
-	pending:    Option<Pending>,
+	navigated:   bool,
+	pending:     Option<Pending>,
 }
 
 impl Listing {
@@ -240,15 +273,47 @@ pub struct Opts<'a> {
 
 /// Mounts a picker into `parent` and lists the initial completions.
 pub fn mount(app: &mut Tern, parent: NodeId, opts: &Opts<'_>) -> Picker {
-	let doc = &mut app.ui;
+	let (input, root) = field(&mut app.ui, parent, opts.value, opts.placeholder, opts.inline, None);
+	mount_input(
+		&mut app.ui,
+		input,
+		root,
+		opts.kind,
+		opts.source.clone(),
+		Some(opts.on_change.clone()),
+		None,
+	)
+}
+
+/// Edit a named target's path expression, interpreted on its own host.
+pub(in crate::view) fn mount_expression(
+	app: &mut Tern,
+	parent: NodeId,
+	target: &str,
+	value: &str,
+	placeholder: &str,
+	source: Source,
+) -> Picker {
+	let (input, root) = field(&mut app.ui, parent, value, placeholder, true, Some(target));
+	mount_input(&mut app.ui, input, root, Kind::Dir, source, None, None)
+}
+
+fn field(
+	doc: &mut Document,
+	parent: NodeId,
+	value: &str,
+	placeholder: &str,
+	inline: bool,
+	target: Option<&str>,
+) -> (NodeId, NodeId) {
 	let root = doc.create(Tag::Div);
 	doc.append(parent, root);
 	let mut field_node = NodeId::default();
 	ui!(patch doc, root =>
-		<div class="pp" class:inline={opts.inline} class:float={!opts.inline}>
+		<div class="pp" class:inline={inline} class:float={!inline}>
 			<div class="pp-field">
 				<i:folder/>
-				<TextField ref={&mut field_node} value={opts.value} placeholder={opts.placeholder}
+				<TextField ref={&mut field_node} value={value} placeholder={placeholder}
 					on:action={|doc, node, act| {
 						if !matches!(act, FieldAction::Input(_)) {
 							return false;
@@ -261,6 +326,9 @@ pub fn mount(app: &mut Tern, parent: NodeId, opts: &Opts<'_>) -> Picker {
 				<span class="pp-git" title={tr!("git.pathpick.a_git_repository")}>
 					<i:branch/>{tr!("git.pathpick.git")}
 				</span>
+				if let Some(name) = target {
+					<span class="pp-caption">{name}</span>
+				}
 			</div>
 		</div>
 	);
@@ -270,11 +338,42 @@ pub fn mount(app: &mut Tern, parent: NodeId, opts: &Opts<'_>) -> Picker {
 		.field()
 		.input;
 	doc.on(field_input, EventKind::KeyDown, keydown);
+	(field_input, root)
+}
+
+/// Use the same listing and draft input in a sheet with its own suggestion
+/// rows.
+pub(in crate::view) fn mount_suggestions(
+	app: &mut Tern,
+	input: NodeId,
+	root: NodeId,
+	value: &str,
+	source: Source,
+	show: Suggestions,
+) -> Picker {
+	let doc = &mut app.ui;
+	set_draft(doc, input, value);
+	doc.on_event(input, EventKind::Input, move |doc, _| {
+		crate::view::defer(doc, move |app| refresh(app, input));
+	});
+	mount_input(doc, input, root, Kind::Dir, source, None, Some(show))
+}
+
+fn mount_input(
+	doc: &mut Document,
+	input: NodeId,
+	root: NodeId,
+	kind: Kind,
+	source: Source,
+	on_change: Option<OnChange>,
+	suggestions: Option<Suggestions>,
+) -> Picker {
 	let mut listing = Listing {
 		root,
-		kind: opts.kind,
-		source: opts.source.clone(),
-		on_change: Rc::clone(&opts.on_change),
+		kind,
+		source,
+		on_change,
+		suggestions,
 		asked: Default::default(),
 		here: String::new(),
 		entries: Vec::new(),
@@ -285,9 +384,15 @@ pub fn mount(app: &mut Tern, parent: NodeId, opts: &Opts<'_>) -> Picker {
 		navigated: false,
 		pending: None,
 	};
-	fill(doc, field_input, &mut listing);
-	doc.set_state(field_input, listing);
-	Picker { input: field_input }
+	fill(doc, input, &mut listing);
+	doc.set_state(input, listing);
+	Picker { input }
+}
+
+pub(in crate::view) fn detach(doc: &mut Document, picker: Picker) {
+	doc.take_state::<Listing>(picker.input);
+	#[cfg(native)]
+	cancel_local(doc, picker.input);
 }
 
 /// What an empty list says: why the folder could not be listed
@@ -350,14 +455,23 @@ pub(in crate::view) fn read_local<T: Send + 'static>(
 /// Re-lists `picker`'s completions from its text. The rows that still match
 /// stay usable meanwhile; no row of another folder is selectable.
 fn fill(doc: &mut Document, input: NodeId, picker: &mut Listing) {
-	let text = doc.input_value(input).to_owned();
-	let (dir, prefix) = split(&text);
+	let text = doc.input_value(input);
+	let (dir, prefix) = if let Some(show) = picker.suggestions {
+		if matches!(picker.source, Source::Local) {
+			// Fit the sheet to the same local suggestions as Settings in one
+			// layout.
+			let paths = suggest_folders(text, &crate::session::home_dir());
+			return show(doc, picker.root, &paths, false);
+		}
+		let (dir, leaf) = folder_prefix(text);
+		(dir.to_owned(), leaf.to_owned())
+	} else {
+		split(text)
+	};
 	let typed = prefix.to_lowercase();
 	let (last_dir, last_prefix) = &picker.asked;
-	let narrowed = picker.whole
-		&& *last_dir == dir
-		&& typed.starts_with(&last_prefix.to_lowercase())
-		&& typed.starts_with('.') == last_prefix.starts_with('.');
+	let same_dir = *last_dir == dir && typed.starts_with('.') == last_prefix.starts_with('.');
+	let narrowed = picker.whole && same_dir && typed.starts_with(&last_prefix.to_lowercase());
 	if narrowed {
 		picker
 			.entries
@@ -390,7 +504,9 @@ fn fill(doc: &mut Document, input: NodeId, picker: &mut Listing) {
 		});
 		return;
 	}
-	if narrowed {
+	if picker.suggestions.is_some() {
+		show_suggestions(doc, picker, false);
+	} else if narrowed {
 		let kind = picker.kind;
 		let repo = picker.entries.iter().any(|e| e.repo && e.name == prefix);
 		let here = picker.here.clone();
@@ -409,14 +525,24 @@ fn fill(doc: &mut Document, input: NodeId, picker: &mut Listing) {
 		});
 	}
 	if let Source::Remote(client) = &picker.source {
+		// A listing covers all children. Prefix edits don't need a second
+		// request.
+		if same_dir && picker.pending.is_some() {
+			return;
+		}
+		let path = if picker.on_change.is_none() {
+			std::borrow::Cow::Borrowed(picker.asked.0.trim())
+		} else {
+			dir_path.to_string_lossy()
+		};
 		let depth = Depth::Children { hidden: prefix.starts_with('.') };
-		let listing = client.list_dir(&dir_path.to_string_lossy(), depth, picker.kind == Kind::Dir);
+		let listing = client.list_dir(&path, depth, picker.kind == Kind::Dir);
 		picker.pending = Some(Pending { listing, listed: Vec::new() });
 		return;
 	}
 	#[cfg(native)]
 	{
-		let target = expand(&text, Some(&home));
+		let target = expand(doc.input_value(input), Some(&home));
 		let kind = picker.kind;
 		let started = read_local(
 			doc,
@@ -436,10 +562,7 @@ fn fill(doc: &mut Document, input: NodeId, picker: &mut Listing) {
 			},
 		);
 		if let Err(error) = started {
-			picker.waiting = false;
-			picker.whole = false;
-			picker.entries.clear();
-			render(doc, input, picker, "", false, "", || error.to_string());
+			arrive(doc, input, picker, Vec::new(), "", false, Some(error.to_string()));
 		}
 	}
 }
@@ -464,10 +587,15 @@ fn arrive(
 	picker.entries = entries;
 	picker.waiting = false;
 	picker.whole = missing.is_none() && picker.entries.len() < LIMIT;
+	if picker.suggestions.is_some() {
+		let failed = missing.is_some() && matches!(picker.source, Source::Remote(_));
+		show_suggestions(doc, picker, failed);
+		return;
+	}
 	let (kind, prefix) = (picker.kind, picker.asked.1.clone());
 	render(doc, input, picker, here, repo, &prefix, || empty_note(kind, &prefix, missing));
 	let row = moved.and_then(|name| picker.entries.iter().position(|e| e.name == name));
-	picker.navigated = row.is_some();
+	picker.navigated = row.is_some() && picker.completion.is_some();
 	if let (Some(row), Some(completion)) = (row, picker.completion) {
 		completion.select(doc, row, ListboxReveal::Nearest);
 	}
@@ -491,41 +619,80 @@ fn arrive(
 /// Shows remote listings that finished in the pickers waiting for them.
 pub fn poll(app: &mut Tern) {
 	let doc = &mut app.ui;
-	for &Picker { input } in app.git.dialog.pickers.iter().chain(&app.prefs.git.pickers) {
-		let Some(pending) = doc
-			.state_mut::<Listing>(input)
-			.and_then(|p| p.pending.as_mut())
-		else {
-			continue;
+	for &picker in app.git.dialog.pickers.iter().chain(&app.prefs.git.pickers) {
+		poll_picker(doc, picker);
+	}
+}
+
+fn poll_picker(doc: &mut Document, Picker { input }: Picker) {
+	let Some(pending) = doc
+		.state_mut::<Listing>(input)
+		.and_then(|p| p.pending.as_mut())
+	else {
+		return;
+	};
+	let (more, done) = pending.listing.drain();
+	pending.listed.extend(more);
+	if !done {
+		return;
+	}
+	let mut picker = doc.take_state::<Listing>(input).expect("pending picker");
+	let Pending { listing, listed } = picker.pending.take().expect("pending listing");
+	let prefix = picker.asked.1.to_lowercase();
+	let mut entries: Vec<_> = listed
+		.into_iter()
+		.filter(|e| {
+			(e.dir || picker.kind == Kind::File) && e.name().to_lowercase().starts_with(&prefix)
+		})
+		.map(|e| Entry { name: e.name().to_owned(), dir: e.dir, repo: false, meta: None })
+		.collect();
+	entries.sort_by_cached_key(|e| (!e.dir, e.name.to_lowercase()));
+	entries.truncate(LIMIT);
+	let here = listing.root().unwrap_or_else(|| {
+		let (dir, _) = split(doc.input_value(input));
+		expand(&dir, Some(Path::new("~"))).display().to_string()
+	});
+	arrive(doc, input, &mut picker, entries, &here, false, listing.error());
+	doc.set_state(input, picker);
+}
+
+/// Settles only results from the live connection that issued the request.
+pub(in crate::view) fn poll_remote(
+	doc: &mut Document,
+	picker: Picker,
+	current: Option<&crate::daemon::client::Client>,
+) {
+	let Some(listing) = doc.state::<Listing>(picker.input) else {
+		return;
+	};
+	if matches!(&listing.source, Source::Remote(client) if current.is_some_and(|c| client.same(c))) {
+		return poll_picker(doc, picker);
+	}
+
+	let input = picker.input;
+	doc.with_node_state(input, |doc, picker: &mut Listing| {
+		picker.held = false;
+		arrive(
+			doc,
+			input,
+			picker,
+			Vec::new(),
+			"",
+			false,
+			Some(tr!("cli.session_hosts.the_host_is_not_connected").into_owned()),
+		);
+	});
+	detach(doc, picker);
+}
+
+fn show_suggestions(doc: &mut Document, picker: &Listing, failed: bool) {
+	if let Some(show) = picker.suggestions {
+		let paths = if failed {
+			Vec::new()
+		} else {
+			folder_labels(&picker.asked.0, &picker.entries)
 		};
-		let (more, done) = pending.listing.drain();
-		pending.listed.extend(more);
-		if !done {
-			continue;
-		}
-		let mut picker = doc.take_state::<Listing>(input).expect("pending picker");
-		let pending = picker.pending.take().expect("pending listing");
-		let want = picker.asked.1.to_lowercase();
-		let kind = picker.kind;
-		let mut entries: Vec<_> = pending
-			.listed
-			.into_iter()
-			.filter(|e| e.name().to_lowercase().starts_with(&want))
-			.filter(|e| e.dir || kind == Kind::File)
-			.map(|e| Entry { name: e.name().to_owned(), dir: e.dir, repo: false })
-			.collect();
-		entries.sort_by(|a, b| {
-			b.dir
-				.cmp(&a.dir)
-				.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-		});
-		entries.truncate(LIMIT);
-		let here = pending.listing.root().unwrap_or_else(|| {
-			let (dir, _) = split(doc.input_value(input));
-			expand(&dir, Some(Path::new("~"))).display().to_string()
-		});
-		arrive(doc, input, &mut picker, entries, &here, false, pending.listing.error());
-		doc.set_state(input, picker);
+		show(doc, picker.root, &paths, failed);
 	}
 }
 
@@ -540,9 +707,27 @@ fn render(
 	prefix: &str,
 	note: impl FnOnce() -> String,
 ) {
+	// An exact file gets the preview space even when other names share
+	// its prefix. Keep the directory listing for subsequent edits, but
+	// detach the popup and its accessibility anchor like any empty list.
+	let entries = picker.entries.as_slice();
+	#[cfg(desktop)]
+	let entries = if let Some(slots) = doc.state_mut::<Thumbnails>(input) {
+		slots.0.clear();
+		if entries
+			.iter()
+			.any(|entry| !entry.dir && entry.name == prefix)
+		{
+			picker.navigated = false;
+			&[][..]
+		} else {
+			entries
+		}
+	} else {
+		entries
+	};
 	let cut = prefix.chars().count();
-	let rows: Vec<_> = picker
-		.entries
+	let rows: Vec<_> = entries
 		.iter()
 		.map(|entry| {
 			let icon = if entry.repo {
@@ -600,6 +785,11 @@ fn render(
 		</div>
 	);
 	let Some(popup) = popup else { return };
+	// The expression editor closes on blur. Touch capture must see its
+	// suggestions as accessories before the completion handles PointerDown.
+	if picker.on_change.is_none() && picker.suggestions.is_none() {
+		doc.set_attr(popup, "data-preserve-focus", "");
+	}
 	let completion = *doc
 		.component_state::<Completion>(popup)
 		.expect("mounted path completions");
@@ -616,6 +806,71 @@ fn render(
 		}
 	}
 	picker.completion = Some(completion);
+	#[cfg(desktop)]
+	if doc.state::<Thumbnails>(input).is_some() {
+		let dir = expand(&picker.asked.0, Some(&crate::session::home_dir()));
+		let mut slots = Vec::new();
+		for (i, row) in completion.list().shown_nodes(doc) {
+			let entry = &picker.entries[i];
+			let path = dir.join(&entry.name);
+			let media = !entry.dir
+				&& stencil_filetype::FileType::from_path(&path)
+					.is_some_and(stencil_av::thumbnail::supports);
+			doc.toggle_class(row, "pp-media", media);
+			if media && let Some(lead) = completion.lead_slot(doc, i) {
+				slots.push(ThumbnailRow { lead, path, meta: entry.meta });
+			}
+		}
+		doc.set_state(input, Thumbnails(slots));
+		refresh_thumbnails(doc, input);
+	}
+}
+
+#[cfg(desktop)]
+struct ThumbnailRow {
+	lead: NodeId,
+	path: PathBuf,
+	meta: Option<(i64, u64)>,
+}
+
+#[cfg(desktop)]
+struct Thumbnails(Vec<ThumbnailRow>);
+
+/// Opt a local file picker into image thumbnails. Only decode rows in view.
+#[cfg(desktop)]
+pub(in crate::view) fn thumbnails(doc: &mut Document, input: NodeId) {
+	const SHEET: stencil_ui::Sheet = stencil_ui::sheet!("../../../styles/path-thumbnails.css");
+	let _ = doc.add_component_sheet("listbox", &SHEET);
+
+	doc.set_state(input, Thumbnails(Vec::new()));
+	doc.on(input, EventKind::Focus, move |doc, _| refresh_thumbnails(doc, input));
+	doc.on(input, EventKind::Blur, move |doc, _| refresh_thumbnails(doc, input));
+}
+
+#[cfg(desktop)]
+pub(in crate::view) fn refresh_thumbnails(doc: &mut Document, input: NodeId) {
+	if doc.state::<Thumbnails>(input).is_none() {
+		return;
+	}
+	doc.after_layout(input, move |doc| {
+		doc.with_node_state(input, |doc, slots: &mut Thumbnails| {
+			for ThumbnailRow { lead, path, meta } in &slots.0 {
+				if !doc.contains(*lead) {
+					continue;
+				}
+				let visible = doc.focused() == Some(input)
+					&& doc
+						.visible_part(*lead)
+						.is_some_and(|[top, bottom]| bottom > top);
+				crate::view::explorer::local_thumbnail(
+					doc,
+					*lead,
+					visible.then_some(path.as_path()),
+					*meta,
+				);
+			}
+		});
+	});
 }
 
 /// Re-lists the completions of the picker at `input` (after the host set
@@ -635,7 +890,7 @@ fn input(app: &mut Tern, node: NodeId) {
 	let Some(on_change) = app
 		.ui
 		.state::<Listing>(node)
-		.map(|p| Rc::clone(&p.on_change))
+		.and_then(|p| p.on_change.clone())
 	else {
 		return;
 	};
@@ -652,11 +907,26 @@ fn apply(app: &mut Tern, input: NodeId, i: usize) {
 		return;
 	};
 	let text = complete(app.ui.input_value(input), entry);
-	let on_change = Rc::clone(&picker.on_change);
+	let on_change = picker.on_change.clone();
 	app.ui.set_input_value(input, &text);
 	app.ui.focus(input);
 	refresh(app, input);
-	on_change(app, &text);
+	if let Some(on_change) = on_change {
+		on_change(app, &text);
+	}
+}
+
+fn set_draft(doc: &mut Document, input: NodeId, text: &str) {
+	doc.set_input_value(input, text);
+	let end = text.chars().count();
+	doc.select_input_range(input, end, end);
+}
+
+pub(in crate::view) fn choose_suggestion(app: &mut Tern, input: NodeId, text: &str) {
+	if app.ui.state::<Listing>(input).is_some() {
+		set_draft(&mut app.ui, input, text);
+		refresh(app, input);
+	}
 }
 
 /// ↑/↓ highlight; Tab completes a partial name or moved highlight (otherwise
@@ -669,6 +939,12 @@ fn keydown(doc: &mut Document, ev: &mut Event) {
 	let m = ev.mods;
 	let plain = !m.primary && !m.secondary && !m.alt;
 	let Some(completion) = picker.completion.filter(|_| !picker.entries.is_empty()) else {
+		// An exact file has matches but no popup. Keep the page's arrow
+		// navigation from moving focus away before Enter applies the path.
+		if !picker.entries.is_empty() && matches!(ev.key, Some(Key::Up | Key::Down)) && plain {
+			ev.stop();
+			return;
+		}
 		// The rows are on their way. Tab waits for them and Enter for Tab; a
 		// second Tab leaves a folder that does not answer.
 		let hold = plain
@@ -723,7 +999,7 @@ mod tests {
 	#[cfg(native)]
 	use stencil_ui::{InputEvent, Key, Modifiers, NodeId};
 
-	use super::{Entry, Kind, complete, completions, expand, list, split, tilde};
+	use super::{Entry, Kind, complete, completions, expand, list, split, suggest_folders, tilde};
 	#[cfg(native)]
 	use super::{Listing, LocalRead, Opts, Source, Tern, apply, input, mount};
 	#[cfg(native)]
@@ -769,6 +1045,28 @@ mod tests {
 		assert_eq!(split("/usr/lo"), (String::from("/usr/"), String::from("lo")));
 		assert_eq!(split("/usr/"), (String::from("/usr/"), String::new()));
 		assert_eq!(split("proj"), (String::new(), String::from("proj")));
+	}
+
+	#[test]
+	fn folder_suggestions_keep_the_typed_directory_without_a_trailing_slash() {
+		let tree = Tree::new(
+			"suggest-folders",
+			&[".config", "code/site", "code/stencil", "Downloads"],
+			&[],
+			&[],
+		);
+		let home = &tree.0;
+		for (text, expected) in [
+			("", &["~/code", "~/Downloads"][..]),
+			("~", &["~/code", "~/Downloads"]),
+			("d", &["~/Downloads"]),
+			("~/.c", &["~/.config"]),
+			("~/code/st", &["~/code/stencil"]),
+			("code/", &["code/site", "code/stencil"]),
+			("nowhere/x", &[]),
+		] {
+			assert_eq!(suggest_folders(text, home).as_slice(), expected, "{text:?}");
+		}
 	}
 
 	#[test]
@@ -896,6 +1194,142 @@ mod tests {
 		}
 	}
 
+	#[cfg(desktop)]
+	impl Mounted {
+		fn background(dir: &Path) -> Self {
+			use crate::view::prefs;
+
+			let mut app = Tern::new(Session::new(Settings::default(), dir.to_owned(), true));
+			let (tx, wakes) = flume::bounded(1);
+			app.wakes
+				.bus
+				.set_wake(stencil_thread::Wake::Channel(tx.clone()));
+			app.ui.set_work_wake(stencil_thread::Wake::Channel(tx));
+			app.ui.set_viewport(1280.0, 800.0, 1.0);
+			prefs::open(&mut app, Some(prefs::Page::Appearance));
+			app.render();
+			app.drain_deferred();
+			let field = app.prefs.git.pickers.last().unwrap().input;
+			app.ui.update(1000.0);
+			app.ui.focus(field);
+			app.ui
+				.scroll_into_view(field, stencil_ui::ScrollBlock::Center);
+			Self { app, wakes, field, changed: Rc::default() }
+		}
+
+		fn wait_until(&mut self, ready: impl Fn(&Tern) -> bool) {
+			let deadline = std::time::Instant::now() + Duration::from_secs(5);
+			loop {
+				self.app.poll();
+				self.app.ui.dispatch_pending();
+				self.app.ui.begin_layout_batch();
+				self.app.ui.update(2000.0);
+				self.app.ui.finish_layout(|_| {});
+				self.app.drain_deferred();
+				if ready(&self.app) {
+					return;
+				}
+				self
+					.wakes
+					.recv_deadline(deadline)
+					.expect("background picker ready");
+			}
+		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn an_exact_picture_closes_completions_and_enter_applies_the_draft() {
+		use crate::settings::BackgroundSource;
+
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("wallpaper");
+		let other = dir.path().join("wallpaper-copy.png");
+		let pixels = [stencil_color::Rgba8::new(9, 8, 7, 255)];
+		stencil_image::encode_png(1, 1, &pixels, std::fs::File::create(&file).unwrap()).unwrap();
+		std::fs::copy(&file, &other).unwrap();
+		let mut m = Mounted::background(dir.path());
+		m.type_text(&format!("{}/wall", dir.path().display()));
+		m.settle();
+		assert!(m.app.ui.attr(m.field, "aria-activedescendant").is_some());
+		m.type_text(other.to_str().unwrap());
+		assert!(m.app.ui.attr(m.field, "aria-controls").is_none());
+		m.app.drain_deferred();
+		// Change the path before the queued result can be delivered. The
+		// old image may paint in the list, never as the current draft.
+		m.type_text(&format!("{}/wall", dir.path().display()));
+		m.settle();
+		m.wait_until(|app| !app.ui.query_all(".pp-media .has-thumb").unwrap().is_empty());
+		assert!(
+			m.app
+				.ui
+				.query_all(".tn-bg-preview.has-thumb")
+				.unwrap()
+				.is_empty()
+		);
+		m.type_text(file.to_str().unwrap());
+		m.settle();
+		m.wait_until(|app| {
+			!app
+				.ui
+				.query_all(".tn-bg-preview.has-thumb")
+				.unwrap()
+				.is_empty()
+		});
+		assert!(m.app.session.settings.background.source.is_none());
+		assert!(m.app.ui.attr(m.field, "aria-controls").is_none());
+		assert!(m.app.ui.attr(m.field, "aria-activedescendant").is_none());
+		assert!(
+			m.app
+				.ui
+				.query_all(".tn-bg-picker .pp.has")
+				.unwrap()
+				.is_empty()
+		);
+		m.press(Key::Down);
+		assert_eq!(m.app.ui.focused(), Some(m.field));
+		m.press(Key::Enter);
+		m.wait_until(|app| app.session.settings.background.source.is_some());
+		assert_eq!(
+			m.app.session.settings.background.source,
+			Some(BackgroundSource::File(file.to_str().unwrap().to_owned()))
+		);
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn scrolling_settings_reveals_thumbnails_and_blurring_releases_them() {
+		let dir = tempfile::tempdir().unwrap();
+		for i in 0..4 {
+			std::fs::copy("goldens/fixtures/files/photo.jpg", dir.path().join(format!("{i}.jpg")))
+				.unwrap();
+		}
+		let mut m = Mounted::background(dir.path());
+		m.app
+			.ui
+			.scroll_into_view(m.field, stencil_ui::ScrollBlock::End);
+		m.type_text(&format!("{}/", dir.path().display()));
+		m.settle();
+		m.app.ui.update(2000.0);
+		let lead = m
+			.app
+			.ui
+			.state::<Listing>(m.field)
+			.unwrap()
+			.completion
+			.unwrap()
+			.row(&m.app.ui, 3)
+			.unwrap()
+			.lead;
+		assert!(!m.app.ui.has_class(lead, "has-thumb"));
+		m.app
+			.ui
+			.scroll_into_view(m.field, stencil_ui::ScrollBlock::Start);
+		m.wait_until(|app| app.ui.has_class(lead, "has-thumb"));
+		m.app.ui.blur();
+		m.wait_until(|app| !app.ui.has_class(lead, "has-thumb"));
+	}
+
 	#[cfg(native)]
 	#[test]
 	fn a_local_picker_completes_only_the_latest_directory() {
@@ -970,7 +1404,7 @@ mod tests {
 		let home = tree.0.clone();
 		let found = completions("~/mu", Kind::Dir, Some(&home));
 		assert_eq!(complete("~/mu", &found[0]), "~/music/", "keeps the tilde form");
-		let file = Entry { name: String::from("a.patch"), dir: false, repo: false };
+		let file = Entry { name: String::from("a.patch"), dir: false, repo: false, meta: None };
 		assert_eq!(complete("~/x/a.p", &file), "~/x/a.patch", "files get no slash");
 	}
 }

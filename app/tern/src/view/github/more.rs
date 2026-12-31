@@ -98,6 +98,21 @@ fn menu(app: &mut Tern, id: u64, anchor: NodeId, tools: &Tools) {
 				.on_click(move |doc| {
 					let dir = dir.clone();
 					crate::view::defer(doc, move |app| {
+						#[cfg(windows)]
+						if on_this_machine(host_of(app.session.space))
+							&& !crate::github::query::native_gh_installed()
+							&& let Some((distro, linux_dir)) = crate::pathlink::wsl_share(&dir)
+						{
+							let num = number.to_string();
+							let args =
+								crate::github::query::wsl_gh_interactive_args(distro, &linux_dir, &[
+									"pr", "checkout", &num,
+								]);
+							app.session
+								.new_tab_program(Some(dir), String::from("wsl.exe"), args);
+							app.render();
+							return;
+						}
 						app.session.new_tab_with(Launch {
 							cwd: Some(dir),
 							command: Some(format!("gh pr checkout {number}")),

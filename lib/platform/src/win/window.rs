@@ -34,6 +34,7 @@ use windows_sys::Win32::UI::{
 };
 use windows_sys::{
 	Win32::{
+		Devices::Display::{AR_ENABLED, AR_NOSENSOR, AR_NOT_SUPPORTED, GetAutoRotationState},
 		Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
 		Graphics::{
 			Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
@@ -68,16 +69,17 @@ use windows_sys::{
 				CREATESTRUCTW, CW_USEDEFAULT, ClipCursor, CreateWindowExW, DefWindowProcW,
 				DestroyWindow, DispatchMessageW, DrawMenuBar, EndMenu, GWL_EXSTYLE, GWL_STYLE,
 				GWLP_USERDATA, GetClientRect, GetCursorPos, GetMenu, GetMessageW, GetSystemMetrics,
-				GetWindowLongPtrW, GetWindowPlacement, HMENU, HTCAPTION, HTCLIENT, HTMAXBUTTON,
-				HWND_TOP, IDC_ARROW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
-				MA_NOACTIVATE, MB_ICONINFORMATION, MB_OK, MINMAXINFO, MSG, MessageBoxW,
-				PEEK_MESSAGE_REMOVE_TYPE, PM_QS_INPUT, PM_QS_POSTMESSAGE, PM_REMOVE, PeekMessageW,
-				PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SM_CXDOUBLECLK,
-				SM_CYDOUBLECLK, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_MAXIMIZE,
-				SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-				SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-				SWP_NOZORDER, SendMessageW, SetCursor, SetCursorPos, SetForegroundWindow, SetMenu,
-				SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+				GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HMENU, HTCAPTION, HTCLIENT,
+				HTMAXBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IsIconic,
+				IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONINFORMATION,
+				MB_OK, MINMAXINFO, MSG, MessageBoxW, NID_INTEGRATED_TOUCH, PEEK_MESSAGE_REMOVE_TYPE,
+				PM_QS_INPUT, PM_QS_POSTMESSAGE, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+				RegisterClassExW, SIZE_MINIMIZED, SM_CONVERTIBLESLATEMODE, SM_CXDOUBLECLK,
+				SM_CYDOUBLECLK, SM_DIGITIZER, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
+				SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+				SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+				SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetCursorPos, SetForegroundWindow,
+				SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
 				SystemParametersInfoW, TPM_LEFTALIGN, TPM_TOPALIGN, TranslateMessage, WINDOWPLACEMENT,
 				WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
 				WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
@@ -87,12 +89,13 @@ use windows_sys::{
 				WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
 				WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
 				WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-				WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
-				WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP,
-				WM_POINTERUPDATE, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-				WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-				WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-				WS_OVERLAPPEDWINDOW, WS_POPUP, WindowFromPoint,
+				WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCPOINTERDOWN,
+				WM_NCPOINTERUP, WM_NCPOINTERUPDATE, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
+				WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POWERBROADCAST, WM_QUIT,
+				WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
+				WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
+				WM_XBUTTONUP, WNDCLASSEXW, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
+				WindowFromPoint,
 			},
 		},
 	},
@@ -118,15 +121,18 @@ use super::{
 	dialog,
 	drag::{self, Drag},
 	frame,
+	grip::{self, Corner, Grip},
 	host::Host,
 	icon::{self, WindowIcons},
 	ime,
-	input::{self, KeyMessage},
+	input::{self, Contact, KeyMessage},
+	input_pane::TouchKeyboard,
 	menu::{Chosen, MenuBar, NativeMenu, colorref, wide},
 	pinch::{self, Pinch},
 	shortcuts::Shortcuts,
 	system::{self, SystemState},
 	taskbar::{self, Taskbar},
+	touch_keyboard,
 };
 #[cfg(feature = "tray")]
 use crate::Tray;
@@ -165,6 +171,9 @@ pub const WM_WEBVIEW: u32 = WM_APP + 7;
 /// Posted by the global input monitor's hooks ([`global_input`]).
 #[cfg(feature = "global-input")]
 pub const WM_GLOBAL_INPUT: u32 = WM_APP + 8;
+/// Posted as the on-screen keyboard comes, changes and goes while the window
+/// is in full screen ([`TouchKeyboard::told`]).
+pub const WM_TOUCH_KEYBOARD: u32 = WM_APP + 9;
 /// Timer id of [`Host::request_frame_after`].
 const FRAME_TIMER: usize = 1;
 /// Timer id of [`pinch::PAUSE_MS`], set while a touchpad pinch is under way.
@@ -207,7 +216,7 @@ pub enum Deferred {
 	/// Mutations of native child windows may synchronously run app callbacks.
 	#[cfg(feature = "webview")]
 	Web(super::host::WebMutation),
-	/// Move the window with the pointer (title-bar drag).
+	/// Move the window with the mouse (title-bar drag).
 	Drag,
 	/// Maximize or restore.
 	ToggleMaximized,
@@ -231,6 +240,8 @@ pub enum Deferred {
 	Dialog(Box<dialog::Request>),
 	/// Show the About box.
 	About,
+	/// Ask for the on-screen keyboard.
+	TouchKeyboard,
 }
 
 pub(crate) struct QueuedCommand(Rc<Shared>, Deferred);
@@ -339,6 +350,21 @@ enum Queued {
 	Wake,
 }
 
+/// The left-button press being dispatched, as [`Shared::begin_window_drag`]
+/// takes it up.
+#[derive(Clone, Copy)]
+enum Pressing {
+	/// The mouse's.
+	Mouse,
+	/// The primary pen or touch contact's.
+	Contact {
+		/// Its pointer id.
+		id: u32,
+		/// Where it landed, in screen px.
+		at: POINT,
+	},
+}
+
 /// The windowed placement full screen replaced.
 struct Restore {
 	/// `GWL_STYLE` before full screen.
@@ -348,6 +374,9 @@ struct Restore {
 	/// The client size and frame [`Shared::windowed_place`] gives in full
 	/// screen.
 	place:     (DSize, [i32; 4]),
+	/// That position without the on-screen keyboard, where Windows had the
+	/// window clear of it.
+	home:      Option<RECT>,
 }
 
 /// Everything the window procedure and the [`Host`] share.
@@ -388,8 +417,8 @@ pub struct Shared {
 	framed:                  Cell<bool>,
 	/// When the pending `request_frame_after` timer is due.
 	timer_deadline:          Cell<Option<f64>>,
-	/// Client size (px) and DPI last delivered to [`App::resized`].
-	delivered:               Cell<Option<(i32, i32, u32)>>,
+	/// Size (points) and DPI last delivered to [`App::resized`].
+	delivered:               Cell<Option<(DSize, u32)>>,
 	/// Client size in points.
 	pub size:                Cell<DSize>,
 	/// Device px per point.
@@ -411,19 +440,29 @@ pub struct Shared {
 	buttons:                 Cell<u8>,
 	/// Previous press, for click counting.
 	last_press:              Cell<Option<Press>>,
-	/// Pen and touch contacts down in the client area (pointer ids), in
+	/// Pen and touch contacts the app was told are down (pointer ids), in
 	/// press order.
 	contacts:                RefCell<Vec<u32>>,
+	/// The contact holding the window: it moves or sizes it, and the app
+	/// hears nothing of it.
+	pub grip:                Cell<Option<Grip>>,
+	/// Where the mouse cursor was, in screen px, as such a contact took the
+	/// window along: the window goes by under it ([`Self::cursor_rests`]).
+	cursor_rest:             Cell<Option<(i32, i32)>>,
 	/// Previous primary pen or touch press, for tap counting.
 	last_tap:                Cell<Option<Press>>,
 	/// The touchpad pinch under way over the window.
 	pinch:                   Cell<Pinch>,
 	/// A left-button press is being dispatched (window drags allowed).
-	pub pressing:            Cell<bool>,
+	pressing:                Cell<Option<Pressing>>,
 	/// Caret rect of the focused text field; `Some` enables text input.
 	caret:                   Cell<Option<DRect>>,
 	/// The IME is enabled while text input is on ([`Self::set_ime`]).
 	ime:                     Cell<bool>,
+	/// What pressed in the client area last.
+	pressed_by:              Cell<PointerType>,
+	/// The on-screen keyboard over the window.
+	touch_keyboard:          TouchKeyboard,
 	/// A non-empty IME composition was reported.
 	marked:                  Cell<bool>,
 	/// High surrogate of a `WM_CHAR` pair awaiting its low half.
@@ -449,6 +488,8 @@ pub struct Shared {
 	pub reduce_transparency: Cell<bool>,
 	/// Last reported high-contrast setting.
 	pub increase_contrast:   Cell<bool>,
+	/// Last reported tablet posture.
+	pub tablet_posture:      Cell<bool>,
 	/// The app's name (the window title) for role labels and the About box.
 	title:                   String,
 	/// The message the taskbar broadcasts when it is (re)created.
@@ -468,7 +509,7 @@ pub struct Shared {
 	#[cfg(feature = "tray")]
 	tray:                    RefCell<Option<TrayIcon>>,
 	/// The window's icons at its DPI.
-	icons:                   WindowIcons,
+	pub(super) icons:        WindowIcons,
 	/// The accessibility adapter and its state.
 	pub a11y:                Accessibility,
 	/// Drag and drop in both directions.
@@ -864,11 +905,15 @@ impl Shared {
 			buttons: Cell::new(0),
 			last_press: Cell::new(None),
 			contacts: RefCell::new(Vec::new()),
+			grip: Cell::new(None),
+			cursor_rest: Cell::new(None),
 			last_tap: Cell::new(None),
 			pinch: Cell::default(),
-			pressing: Cell::new(false),
+			pressing: Cell::new(None),
 			caret: Cell::new(None),
 			ime: Cell::new(true),
+			pressed_by: Cell::default(),
+			touch_keyboard: TouchKeyboard::default(),
 			marked: Cell::new(false),
 			high_surrogate: Cell::new(None),
 			alt_code: Cell::default(),
@@ -880,6 +925,7 @@ impl Shared {
 			reduce_motion: Cell::new(false),
 			reduce_transparency: Cell::new(reduce_transparency()),
 			increase_contrast: Cell::new(false),
+			tablet_posture: Cell::new(false),
 			title: options.title.clone(),
 			#[cfg(feature = "tray")]
 			taskbar_created,
@@ -1102,6 +1148,9 @@ impl Shared {
 	/// Layouts flyout meanwhile), watching for the pointer to leave the
 	/// non-client area.
 	fn maximize_hovered(&self, lparam: LPARAM) {
+		if self.cursor_rests() {
+			return;
+		}
 		if !self.on_maximize.replace(true) {
 			let mut track = TRACKMOUSEEVENT {
 				cbSize:      mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1160,6 +1209,10 @@ impl Shared {
 				self.notify_resize();
 				// Restored from minimized: the frame held meanwhile ticks.
 				self.pace();
+			},
+			WM_TOUCH_KEYBOARD => {
+				self.touch_keyboard.told(wparam, lparam);
+				self.notify_resize();
 			},
 			WM_DPICHANGED => {
 				// SAFETY: `lParam` of `WM_DPICHANGED` is the suggested window
@@ -1269,6 +1322,9 @@ impl Shared {
 			WM_CAPTURECHANGED if lparam as HWND != self.hwnd() => self.buttons.set(0),
 			WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
 				return self.contact_message(msg, input::pointer_id(wparam));
+			},
+			WM_NCPOINTERDOWN | WM_NCPOINTERUPDATE | WM_NCPOINTERUP => {
+				return self.frame_contact(msg, wparam);
 			},
 			WM_POINTERCAPTURECHANGED => self.contact_lost(input::pointer_id(wparam)),
 			WM_POINTERLEAVE => return self.contact_left(input::pointer_id(wparam)),
@@ -1448,6 +1504,7 @@ impl Shared {
 		self.dark.set(dark_theme());
 		self.reduce_motion.set(reduce_motion());
 		self.increase_contrast.set(increase_contrast());
+		self.tablet_posture.set(tablet_posture());
 		set_dark_title_bar(hwnd, self.dark.get());
 		self.icons.update(hwnd);
 		let _ = self.pacer.set(Pacer::start(hwnd, WM_TICK));
@@ -1575,20 +1632,29 @@ impl Shared {
 		(width, height, dpi)
 	}
 
-	/// Size or DPI changed: `resized` then a synchronous `frame`.
+	/// Size or DPI changed, or the on-screen keyboard over a window in full
+	/// screen: `resized` then a synchronous `frame`. There the app gets the
+	/// height above the keyboard, since Windows leaves the window under it;
+	/// [`Self::size`] stays the client area's, which apps keep to open the
+	/// window at again.
 	fn notify_resize(&self) {
 		if !self.attached.get() {
 			return;
 		}
-		let measured = self.measure();
+		let (width, height, dpi) = self.measure();
 		self.a11y.rescale(self.scale.get());
 		self.webviews.rescale(self.scale.get());
 		#[cfg(feature = "webview")]
 		self.wpe.rescale(self.scale.get());
-		if measured.0 <= 0 || measured.1 <= 0 || self.delivered.get() == Some(measured) {
+		let (mut size, scale) = (self.size.get(), self.scale.get());
+		if self.is_fullscreen() {
+			size.h = size
+				.h
+				.min(f64::from(self.touch_keyboard.room(self.hwnd())) / scale);
+		}
+		if width <= 0 || height <= 0 || self.delivered.get() == Some((size, dpi)) {
 			return;
 		}
-		let (size, scale) = (self.size.get(), self.scale.get());
 		let requested = self.frame_requested.replace(false);
 		let now = clock::now();
 		let ran = self.with_client(|app, host| {
@@ -1603,7 +1669,7 @@ impl Shared {
 			self.queued.borrow_mut().push(Queued::Resize);
 			return;
 		}
-		self.delivered.set(Some(measured));
+		self.delivered.set(Some((size, dpi)));
 		self.framed.set(true);
 		self.pace();
 	}
@@ -1872,6 +1938,14 @@ impl Shared {
 				self.dispatch(reply);
 			},
 			Deferred::About => crate::window_commands::native_loop(|| self.about()),
+			Deferred::TouchKeyboard => {
+				if self.is_fullscreen() {
+					self.touch_keyboard.watch(hwnd);
+					// It may be up already.
+					self.notify_resize();
+				}
+				self.touch_keyboard.ask(hwnd);
+			},
 		}
 	}
 
@@ -2263,6 +2337,9 @@ impl Shared {
 			self.locked_moved(lparam);
 			return;
 		}
+		if self.cursor_rests() {
+			return;
+		}
 		let moved = self.mouse_at.replace(Some(lparam)) != Some(lparam);
 		if moved && self.typing_hidden.replace(false) {
 			self.apply_cursor();
@@ -2286,10 +2363,37 @@ impl Shared {
 		});
 	}
 
+	/// A contact takes the window along under the mouse cursor: the app hears
+	/// that the pointer left.
+	fn rest_cursor(&self) {
+		self.cursor_rest.set(Some(cursor_at()));
+		if self.buttons.get() == 0 {
+			self.dispatch(Event::PointerLeave);
+		}
+	}
+
+	/// Whether the mouse cursor is still where it was as a contact took the
+	/// window along: a move over the window is the window's then, which Windows
+	/// may repeat long after the contact lifted.
+	fn cursor_rests(&self) -> bool {
+		let rests = self
+			.cursor_rest
+			.get()
+			.is_some_and(|rest| rest == cursor_at());
+		if !rests {
+			self.cursor_rest.set(None);
+		}
+		rests
+	}
+
 	/// Mouse press or release, with mouse capture while any button is held
 	/// and click counts like AppKit's at the system's double-click time and
 	/// distance.
 	fn pointer_button(&self, button: PointerButton, down: bool, lparam: LPARAM) {
+		if down && self.cursor_rest.take().is_some() && self.buttons.get() == 0 {
+			// The mouse is in use where it rested: the app hears where first.
+			self.pointer_moved(0, lparam);
+		}
 		let pos = self.point(input::lparam_point(lparam));
 		let mods = input::held().modifiers(Keymap::Pc);
 		let bit = match button {
@@ -2300,6 +2404,7 @@ impl Shared {
 			PointerButton::Forward => 16,
 		};
 		if down {
+			self.pressed_by.set(PointerType::Mouse);
 			if self.buttons.get() == 0 {
 				// SAFETY: captures the mouse for this thread's window.
 				unsafe { SetCapture(self.hwnd()) };
@@ -2309,7 +2414,9 @@ impl Shared {
 				Press::next(self.last_press.get(), clock::now(), pos, button, self.multi_click());
 			self.last_press.set(Some(press));
 			self.end_pinch();
-			self.pressing.set(button == PointerButton::Primary);
+			self
+				.pressing
+				.set((button == PointerButton::Primary).then_some(Pressing::Mouse));
 			self.dispatch(Event::PointerDown {
 				pos: pos.as_vec2(),
 				button,
@@ -2317,7 +2424,7 @@ impl Shared {
 				pointer: Pointer::MOUSE,
 				mods,
 			});
-			self.pressing.set(false);
+			self.pressing.set(None);
 		} else {
 			let held = self.buttons.get();
 			self.buttons.set(held & !bit);
@@ -2338,17 +2445,57 @@ impl Shared {
 	/// down, move or lift is [`Event::PointerDown`] (left button, taps
 	/// counted like clicks), a pressed [`Event::PointerMove`] and
 	/// [`Event::PointerUp`]; a pen in range but not touching hovers with
-	/// unpressed moves; a canceled contact is [`Event::PointerCancel`].
+	/// unpressed moves; a canceled contact is [`Event::PointerCancel`]. The
+	/// contact holding the window ([`Self::grip`]) moves or sizes it instead;
+	/// the app hears of one on a corner only once it lifts as a tap.
 	/// Handled messages return 0 so Windows synthesizes no mouse messages
 	/// from them; the mouse and touchpad get default processing (they keep
 	/// the `WM_MOUSE*` path).
 	fn contact_message(&self, msg: u32, id: u32) -> Option<LRESULT> {
 		let contact = input::contact(id)?;
-		let pointer = contact.pointer;
 		if contact.flags & POINTER_FLAG_CANCELED != 0 {
 			self.contact_lost(id);
 			return Some(0);
 		}
+		if let Some(grip) = self.grip.get().filter(|grip| grip.id == id) {
+			if msg != WM_POINTERUP {
+				self.follow(grip, contact.screen);
+				return Some(0);
+			}
+			self.grip.set(None);
+			let (.., client) = self.client_middle();
+			// Not beside another contact, whose scroll it would end.
+			if self.contacts.borrow().is_empty()
+				&& grip.tapped(clock::now(), window_rect(self.hwnd()), client)
+			{
+				let pressure = input::pressure_of(None, true);
+				let pointer = Pointer { pressure, ..contact.pointer };
+				self.tell_contact(WM_POINTERDOWN, id, &Contact {
+					screen: grip.from,
+					pointer,
+					..contact
+				});
+				// It is up already: no press to drag the window by.
+				self.grip.set(None);
+				self.tell_contact(msg, id, &contact);
+			}
+			return Some(0);
+		}
+		if msg == WM_POINTERDOWN
+			&& !self.contacts.borrow().contains(&id)
+			&& let Some(corner) = self.corner_under(&contact)
+		{
+			self.hold(id, contact.screen, Some(corner));
+			return Some(0);
+		}
+		self.tell_contact(msg, id, &contact);
+		Some(0)
+	}
+
+	/// Tells the app what `msg` of `contact` is to it
+	/// ([`Self::contact_message`]).
+	fn tell_contact(&self, msg: u32, id: u32, contact: &Contact) {
+		let pointer = contact.pointer;
 		let mut client = contact.screen;
 		// SAFETY: converts a screen point for this window.
 		unsafe { ScreenToClient(self.hwnd(), &mut client) };
@@ -2359,6 +2506,7 @@ impl Shared {
 		match msg {
 			WM_POINTERDOWN if !down => {
 				self.contacts.borrow_mut().push(id);
+				self.pressed_by.set(pointer.kind);
 				let clicks = if pointer.primary {
 					let limits = self.multi_click().for_taps();
 					let tap = Press::next(
@@ -2374,6 +2522,11 @@ impl Shared {
 					1
 				};
 				self.end_pinch();
+				self.pressing.set(
+					pointer
+						.primary
+						.then_some(Pressing::Contact { id, at: contact.screen }),
+				);
 				self.dispatch(Event::PointerDown {
 					pos: pos.as_vec2(),
 					button: PointerButton::Primary,
@@ -2381,6 +2534,7 @@ impl Shared {
 					pointer,
 					mods,
 				});
+				self.pressing.set(None);
 			},
 			WM_POINTERUP if down => {
 				self.contacts.borrow_mut().retain(|&held| held != id);
@@ -2396,12 +2550,164 @@ impl Shared {
 			},
 			_ => {},
 		}
-		Some(0)
+	}
+
+	/// `WM_NCPOINTERDOWN`/`UPDATE`/`UP` of a contact that landed on the
+	/// window's frame. A finger on a bottom corner ([`Self::corner_under`]), or
+	/// on the resize band along the top of the client area, which is the
+	/// app's title bar to it and too thin to aim for, is handled like one in
+	/// the client area; default processing sizes the window with the others.
+	/// So is a contact on the app's maximize button in tablet posture, which
+	/// Snap Layouts makes non-client even for touch: the button gets it, and
+	/// the mouse's hit test stays what Snap Layouts needs.
+	fn frame_contact(&self, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
+		let id = input::pointer_id(wparam);
+		if msg == WM_NCPOINTERDOWN {
+			let hit = (wparam >> 16) & 0xffff;
+			if !(self.tablet_posture.get() && self.is_maximize_hit(hit)) {
+				let contact = input::contact(id)?;
+				let (.., client) = self.client_middle();
+				let top = matches!(hit as u32, HTTOP | HTTOPLEFT | HTTOPRIGHT)
+					&& (client.left..client.right).contains(&contact.screen.x)
+					&& contact.screen.y >= client.top;
+				if contact.pointer.kind != PointerType::Touch
+					|| !top && self.corner_under(&contact).is_none()
+				{
+					return None;
+				}
+			}
+			return self.contact_message(WM_POINTERDOWN, id);
+		}
+		if !self.holds(id) && !self.contacts.borrow().contains(&id) {
+			return None;
+		}
+		let msg = if msg == WM_NCPOINTERUP {
+			WM_POINTERUP
+		} else {
+			WM_POINTERUPDATE
+		};
+		self.contact_message(msg, id)
+	}
+
+	/// The bottom corner the primary touch `contact` is on, by which it sizes
+	/// the window: one with a sizing border, not maximized.
+	fn corner_under(&self, contact: &Contact) -> Option<Corner> {
+		if contact.pointer.kind != PointerType::Touch || !contact.pointer.primary {
+			return None;
+		}
+		// SAFETY: plain query of this window.
+		let style = unsafe { GetWindowLongPtrW(self.hwnd(), GWL_STYLE) } as u32;
+		if style & (WS_THICKFRAME | WS_MAXIMIZE) != WS_THICKFRAME {
+			return None;
+		}
+		let (.., client) = self.client_middle();
+		grip::corner_at(contact.screen, client, (grip::CORNER * self.scale.get()).round() as i32)
+	}
+
+	/// Moves the window with the press being dispatched (see
+	/// [`Host::begin_window_drag`]): the mouse in the system's move loop, which
+	/// a contact is not seen by, so that one holds the window itself.
+	pub fn begin_window_drag(&self) {
+		match self.pressing.get() {
+			Some(Pressing::Mouse) => self.defer(Deferred::Drag),
+			Some(Pressing::Contact { id, at }) if !self.is_fullscreen() => self.hold(id, at, None),
+			_ => {},
+		}
+	}
+
+	/// Has contact `id`, which landed at `from` (screen px), hold the window by
+	/// `corner`, or to move it. The app hears no more of it, as it hears no
+	/// release of the mouse from the system's move loop.
+	fn hold(&self, id: u32, from: POINT, corner: Option<Corner>) {
+		self.contacts.borrow_mut().retain(|&held| held != id);
+		let hwnd = self.hwnd();
+		// SAFETY: plain query of this window.
+		let zoomed = unsafe { IsZoomed(hwnd) } != 0;
+		let (since, frame, work) = (clock::now(), window_rect(hwnd), work_area(from));
+		self
+			.grip
+			.set(Some(Grip { id, since, from, frame, work, corner, zoomed, moving: false }));
+	}
+
+	/// Whether contact `id` holds the window.
+	fn holds(&self, id: u32) -> bool {
+		self.grip.get().is_some_and(|grip| grip.id == id)
+	}
+
+	/// Has the window follow the contact holding it, now at `at` (screen px),
+	/// once it went further than a tap does; a maximized one restores under it.
+	fn follow(&self, mut grip: Grip, at: POINT) {
+		let hwnd = self.hwnd();
+		let work = work_area(at);
+		let at = grip::confine(at, work);
+		// SAFETY: plain queries of this window.
+		let (zoomed, minimized, dpi) =
+			unsafe { (IsZoomed(hwnd) != 0, IsIconic(hwnd) != 0, GetDpiForWindow(hwnd)) };
+		if self.is_fullscreen() || minimized || zoomed != grip.zoomed {
+			// A shortcut made it so while it was held: it stays.
+			return;
+		}
+		if !grip.moving {
+			if !grip.drags(at, grip::SLOP * self.scale.get()) {
+				return;
+			}
+			grip.moving = true;
+			// The window goes along, so the next press may well land on the same
+			// spot of it: that is no double tap.
+			self.last_tap.set(None);
+			self.grip.set(Some(grip));
+			self.rest_cursor();
+		}
+		if zoomed {
+			grip = self.restore_under(grip, at);
+		}
+		let (least, flags) = match grip.corner {
+			Some(_) => (self.frame_size(self.min_size), SWP_NOZORDER | SWP_NOACTIVATE),
+			None => ((0, 0), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE),
+		};
+		let RECT { left, top, right, bottom } = grip.frame_at(at, work, least);
+		// SAFETY: positioning this thread's window.
+		unsafe {
+			SetWindowPos(hwnd, ptr::null_mut(), left, top, right - left, bottom - top, flags);
+		}
+		// SAFETY: plain query of this window.
+		if unsafe { GetDpiForWindow(hwnd) } != dpi && self.holds(grip.id) {
+			// Mostly on a display of another scale now, it took the rect the
+			// system suggested (`WM_DPICHANGED`): the contact holds that one.
+			self
+				.grip
+				.set(Some(Grip { from: at, frame: window_rect(hwnd), ..grip }));
+		}
+	}
+
+	/// Restores the maximized window under the contact holding it, now at `at`
+	/// (screen px), like the system's move loop does under the mouse.
+	fn restore_under(&self, grip: Grip, at: POINT) -> Grip {
+		let hwnd = self.hwnd();
+		let length = mem::size_of::<WINDOWPLACEMENT>() as u32;
+		let mut placement = WINDOWPLACEMENT { length, ..Default::default() };
+		// SAFETY: plain query of this window; `placement` is sized.
+		unsafe { GetWindowPlacement(hwnd, &mut placement) };
+		let grip = grip.restored(at, placement.rcNormalPosition);
+		self.grip.set(Some(grip));
+		// Workspace coordinates: off by a taskbar at the top or left, which the
+		// caller's move makes up for.
+		placement.rcNormalPosition = grip.frame;
+		placement.showCmd = SW_SHOWNORMAL as u32;
+		// SAFETY: a show-state and position change of this window; `placement`
+		// is sized.
+		unsafe { SetWindowPlacement(hwnd, &placement) };
+		grip
 	}
 
 	/// The system took contact `id` away (`WM_POINTERCAPTURECHANGED`, a
-	/// canceled pointer): [`Event::PointerCancel`] if it was down here.
+	/// canceled pointer): [`Event::PointerCancel`] if it was down here. The
+	/// window stays where a contact that held it left it.
 	fn contact_lost(&self, id: u32) {
+		if self.holds(id) {
+			self.grip.set(None);
+			return;
+		}
 		let mut contacts = self.contacts.borrow_mut();
 		let Some(index) = contacts.iter().position(|&held| held == id) else {
 			return;
@@ -2572,6 +2878,15 @@ impl Shared {
 		}
 	}
 
+	/// A tap of `kind` ([`Host::tapped`]): a finger's asks for the on-screen
+	/// keyboard ([`touch_keyboard::wanted`]).
+	pub fn tapped(&self, kind: PointerType) {
+		let typing = self.caret.get().is_some() && self.has_focus();
+		if touch_keyboard::wanted(kind, self.pressed_by.get(), typing) {
+			self.defer(Deferred::TouchKeyboard);
+		}
+	}
+
 	/// Turns the IME on (the default) or off for focused text fields: off,
 	/// the window has no input context and keys type through the keyboard
 	/// layout alone. A composition in progress ends.
@@ -2657,7 +2972,11 @@ impl Shared {
 	fn toggle_fullscreen(&self) {
 		let hwnd = self.hwnd();
 		let restore = self.fullscreen.borrow_mut().take();
-		if let Some(restore) = restore {
+		if let Some(mut restore) = restore {
+			let keyboard = self.touch_keyboard.unwatch();
+			if let Some(home) = restore.home.filter(|_| !keyboard) {
+				restore.placement.rcNormalPosition = home;
+			}
 			self.apply_backdrop();
 			self.dispatch(Event::Fullscreen(false));
 			let bar = self.bar_handle();
@@ -2689,9 +3008,20 @@ impl Shared {
 		};
 		let monitor = monitor_rect(hwnd, false);
 		let (size, frame, _) = self.windowed_place();
+		let asked = self.touch_keyboard.asked();
+		let home = asked
+			.then(|| {
+				self
+					.touch_keyboard
+					.normal_home(hwnd, placement.rcNormalPosition)
+			})
+			.flatten();
 		self
 			.fullscreen
-			.replace(Some(Restore { style, placement, place: (size, frame) }));
+			.replace(Some(Restore { style, placement, place: (size, frame), home }));
+		if asked {
+			self.touch_keyboard.watch(hwnd);
+		}
 		self.apply_backdrop();
 		self.dispatch(Event::Fullscreen(true));
 		let windowed = WS_OVERLAPPEDWINDOW as isize;
@@ -2736,7 +3066,8 @@ impl Shared {
 
 	/// The client size in points and outer frame in pixels; for a maximized
 	/// window, the normal bounds and a flag to maximize after reopening; in
-	/// full screen, the bounds it had before.
+	/// full screen, the bounds it had before; for one clear of the on-screen
+	/// keyboard, [`Self::place_off_keyboard`].
 	pub fn windowed_place(&self) -> (DSize, [i32; 4], bool) {
 		if let Some(restore) = &*self.fullscreen.borrow() {
 			let (size, frame) = restore.place;
@@ -2745,15 +3076,18 @@ impl Shared {
 		let hwnd = self.hwnd();
 		// SAFETY: plain query of this window.
 		if unsafe { IsZoomed(hwnd) } == 0 {
-			return (self.size.get(), system::window_pixels(hwnd), false);
+			let (size, frame) = self
+				.place_off_keyboard()
+				.unwrap_or_else(|| (self.size.get(), system::window_pixels(hwnd)));
+			return (size, frame, false);
 		}
 		// SAFETY: `WINDOWPLACEMENT` is plain data; all-zero is valid.
 		let mut placement: WINDOWPLACEMENT = unsafe { mem::zeroed() };
 		placement.length = mem::size_of::<WINDOWPLACEMENT>() as u32;
 		// SAFETY: plain queries of this window; `placement` is sized.
-		let (dpi, ex_style) = unsafe {
+		let ex_style = unsafe {
 			GetWindowPlacement(hwnd, &mut placement);
-			(GetDpiForWindow(hwnd), GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32)
+			GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32
 		};
 		// Workspace coordinates: those of a window with a taskbar button
 		// count from the primary monitor's work area.
@@ -2773,19 +3107,40 @@ impl Shared {
 			(0, 0)
 		};
 		let normal = placement.rcNormalPosition;
-		let scale = f64::from(dpi.max(1)) / BASE_DPI;
-		let (border_width, border_height) = self.frame_size(DSize { w: 0.0, h: 0.0 });
-		let size = DSize {
-			w: f64::from(normal.right - normal.left - border_width) / scale,
-			h: f64::from(normal.bottom - normal.top - border_height) / scale,
-		};
 		let frame = [
 			normal.left + dx,
 			normal.top + dy,
 			normal.right - normal.left,
 			normal.bottom - normal.top,
 		];
-		(size, frame, true)
+		(self.client_size(frame), frame, true)
+	}
+
+	/// While Windows has the window clear of the on-screen keyboard, the client
+	/// size in points and outer frame in pixels it goes back to as that goes.
+	pub fn place_off_keyboard(&self) -> Option<(DSize, [i32; 4])> {
+		let hwnd = self.hwnd();
+		// SAFETY: plain query of this window.
+		let minimized = unsafe { IsIconic(hwnd) } != 0;
+		// Neither of those frames is one Windows moved clear of it.
+		if !self.touch_keyboard.asked() || minimized || self.is_fullscreen() {
+			return None;
+		}
+		let [left, top, right, bottom] = self.touch_keyboard.home(hwnd)?;
+		let frame = [left, top, right - left, bottom - top];
+		Some((self.client_size(frame), frame))
+	}
+
+	/// The client size in points of the window at an outer frame in pixels.
+	fn client_size(&self, [_, _, width, height]: [i32; 4]) -> DSize {
+		// SAFETY: plain query of this window.
+		let dpi = unsafe { GetDpiForWindow(self.hwnd()) };
+		let scale = f64::from(dpi.max(1)) / BASE_DPI;
+		let (border_width, border_height) = self.frame_size(DSize { w: 0.0, h: 0.0 });
+		DSize {
+			w: f64::from(width - border_width) / scale,
+			h: f64::from(height - border_height) / scale,
+		}
 	}
 
 	/// Resizes the client area to `size` points (restoring a maximized
@@ -3114,8 +3469,12 @@ impl Shared {
 		self.show_popups();
 	}
 
-	/// `WM_SETTINGCHANGE`: reports theme and animation-setting changes.
+	/// `WM_SETTINGCHANGE`: refreshes appearance and device settings.
 	fn settings_changed(&self) {
+		let tablet = tablet_posture();
+		if self.tablet_posture.replace(tablet) != tablet {
+			self.dispatch(Event::TabletPosture(tablet));
+		}
 		let dark = dark_theme();
 		if self.dark.replace(dark) != dark {
 			set_dark_title_bar(self.hwnd(), dark);
@@ -3160,6 +3519,31 @@ pub fn monitor_rect(hwnd: HWND, work: bool) -> RECT {
 	// SAFETY: `info` is sized; the nearest monitor always exists.
 	unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) };
 	if work { info.rcWork } else { info.rcMonitor }
+}
+
+/// The work area of the display at `at` (screen px).
+fn work_area(at: POINT) -> RECT {
+	let mut info =
+		MONITORINFO { cbSize: mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+	// SAFETY: `info` is sized; the nearest monitor always exists.
+	unsafe { GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut info) };
+	info.rcWork
+}
+
+/// Where the mouse cursor is, in screen px.
+fn cursor_at() -> (i32, i32) {
+	let mut at = POINT { x: 0, y: 0 };
+	// SAFETY: `at` is writable.
+	unsafe { GetCursorPos(&mut at) };
+	(at.x, at.y)
+}
+
+/// The outer rect of `hwnd` in screen px.
+fn window_rect(hwnd: HWND) -> RECT {
+	let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+	// SAFETY: `rect` is writable.
+	unsafe { GetWindowRect(hwnd, &mut rect) };
+	rect
 }
 
 /// Whether apps use the dark theme
@@ -3232,6 +3616,21 @@ fn increase_contrast() -> bool {
 		)
 	};
 	read != 0 && setting.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+
+/// Slate mode is not defined for desktops, so require integrated touch and a
+/// screen that can rotate: a touch all-in-one may read as a slate for good,
+/// but has no rotation sensor.
+fn tablet_posture() -> bool {
+	let mut rotation = AR_ENABLED;
+	// SAFETY: the metrics take no pointers; GetAutoRotationState writes one
+	// AR_STATE to the live local.
+	unsafe {
+		GetSystemMetrics(SM_CONVERTIBLESLATEMODE) == 0
+			&& GetSystemMetrics(SM_DIGITIZER) as u32 & NID_INTEGRATED_TOUCH != 0
+			&& (GetAutoRotationState(&raw mut rotation) == 0
+				|| rotation & (AR_NOSENSOR | AR_NOT_SUPPORTED) == 0)
+	}
 }
 
 /// Draws the title bar dark or light (Windows 10 20H1 and later; ignored

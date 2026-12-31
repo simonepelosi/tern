@@ -35,10 +35,15 @@ pub(super) fn tag(doc: &mut Document, prefs: prefs::Prefs) {
 			stencil_i18n::tr!("prefs.appearance.show_agent_activity_in_tabs"),
 			"status working task current step omp claude osc 7501",
 		),
+		(
+			stencil_i18n::tr!("prefs.files.side"),
+			"explorer file tree sidebar position placement dock left right",
+		),
 		(stencil_i18n::tr!("prefs.files.wrap_code"), "word wrap soft wrap long lines"),
 		(stencil_i18n::tr!("prefs.files.wrap_prose"), "word wrap soft wrap long lines"),
 		(stencil_i18n::tr!("prefs.files.line_numbers"), "gutter"),
 		(stencil_i18n::tr!("prefs.files.markdown_opens_as"), "preview rendered source"),
+		(stencil_i18n::tr!("prefs.files.markdown_editing"), "read only read-only preview links"),
 		(stencil_i18n::tr!("prefs.files.math_input"), "math latex formula dollar delimiter typeset"),
 		(
 			stencil_i18n::tr!("prefs.files.structured"),
@@ -48,6 +53,13 @@ pub(super) fn tag(doc: &mut Document, prefs: prefs::Prefs) {
 			stencil_i18n::tr!("prefs.files.online"),
 			"network internet registry npm crates json schema schemastore offline",
 		),
+		#[cfg(desktop)]
+		(
+			stencil_i18n::tr!("prefs.files.use_vimrc"),
+			"vim keybindings shortcuts mappings mapleader clipboard unnamed unnamedplus",
+		),
+		#[cfg(desktop)]
+		(stencil_i18n::tr!("prefs.files.vimrc_path"), "vim config file dotfiles _vimrc"),
 		(
 			stencil_i18n::tr!("prefs.git.editor"),
 			"external editor vscode visual studio code cursor sublime zed vim ide open in",
@@ -60,6 +72,10 @@ pub(super) fn tag(doc: &mut Document, prefs: prefs::Prefs) {
 		(
 			stencil_i18n::tr!("prefs.agents.draft_feedback"),
 			"mcp report bug issue feature request suggest claude codex",
+		),
+		(
+			stencil_i18n::tr!("prefs.agents.password"),
+			"sudo ssh passphrase prompt echo notify notification shell background",
 		),
 		(stencil_i18n::tr!("prefs.agents.fold_work"), "tool calls work worked expand collapse steps"),
 		(stencil_i18n::tr!("prefs.agents.fold_finished"), "done settled hide steps collapse"),
@@ -86,11 +102,23 @@ pub(super) fn tag(doc: &mut Document, prefs: prefs::Prefs) {
 			"wake resume hibernate hibernation sleep typing keystroke",
 		),
 		(
+			stencil_i18n::tr!("prefs.agents.wake_on_focus"),
+			"wake resume hibernate hibernation sleep focus click switch",
+		),
+		(
 			stencil_i18n::tr!("prefs.agents.lazy_restore"),
 			"lazy restore startup launch hibernate hibernation sleep memory ram wake",
 		),
 		(stencil_i18n::tr!("prefs.pages.show_hidden_files"), "dotfiles"),
+		(
+			stencil_i18n::tr!("prefs.files.exclude_files"),
+			"hide files folders patterns globs dotfiles",
+		),
 		(stencil_i18n::tr!("prefs.pages.auto_save"), "autosave"),
+		(
+			stencil_i18n::tr!("prefs.keyboard.show_key_row"),
+			"extra keys toolbar accessory bar hide esc escape tab ctrl alt arrows chat",
+		),
 		(
 			stencil_i18n::tr!("prefs.appearance.balance_splits"),
 			"equalize even out auto resize panes blocks",
@@ -99,7 +127,7 @@ pub(super) fn tag(doc: &mut Document, prefs: prefs::Prefs) {
 		#[cfg(target_os = "windows")]
 		(
 			stencil_i18n::tr!("prefs.pages.right_click"),
-			"right click secondary mouse clipboard paste context menu popup terminal",
+			"right click secondary mouse clipboard copy paste context menu popup terminal",
 		),
 	];
 	let table = table.map(|(label, words)| (stencil_i18n::search_key(&label), words));

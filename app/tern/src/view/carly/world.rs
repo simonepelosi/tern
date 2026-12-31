@@ -460,6 +460,79 @@ mod tests {
 	use super::{Json, Script, StepState, literal};
 
 	#[test]
+	fn voice_transcript_switch_leaves_the_orb_and_carly_block_live() {
+		use tern_carly::{Event, Origin, Voice};
+
+		use crate::{
+			session::Session,
+			settings::Settings,
+			view::{Tern, carly, prefs},
+		};
+
+		let dir = tempfile::tempdir().unwrap();
+		let mut app = Tern::new(Session::new(Settings::default(), dir.path().to_owned(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		carly::block::open(&mut app);
+		let play = |app: &mut Tern, line: &str| {
+			line.parse::<Script>().unwrap().run(app).unwrap();
+		};
+		let visible_text = |app: &Tern, selector: &str, text: &str| {
+			app.ui
+				.query_all(selector)
+				.unwrap()
+				.into_iter()
+				.any(|node| app.ui.visible(node) && app.ui.text_content(node).contains(text))
+		};
+		let toggle = |app: &mut Tern| {
+			prefs::open(app, Some(prefs::Page::Carly));
+			let label = stencil_i18n::tr!("prefs.carly.show_voice_transcript_card");
+			let selector = format!(r#"[role=switch][aria-label="{label}"]"#);
+			let switch = app.ui.query_all(&selector).unwrap()[0];
+			assert!(app.ui.click(switch));
+			app.drain_deferred();
+			prefs::close(app);
+			app.ui.update(app.ui.now + 500.0);
+		};
+
+		play(&mut app, "carly open");
+		play(&mut app, "carly voice listening 0.6");
+		play(&mut app, "carly heard Is the build done?");
+		carly::apply(&mut app, Event::Started(Origin::Voice));
+		app.ui.update(500.0);
+		assert!(visible_text(&app, "#carly .cy-card", "Is the build done?"));
+
+		toggle(&mut app);
+		assert!(!visible_text(&app, "#carly .cy-card", ""));
+		assert!(visible_text(&app, "#carly.live[data-phase=listening] .cy-sphere", ""));
+		assert!(visible_text(&app, ".tn-cy-block .cb-side.out", "Is the build done?"));
+
+		play(&mut app, "carly voice working 0.2");
+		play(&mut app, "carly step run Check build");
+		app.ui.update(app.ui.now + 500.0);
+		assert!(visible_text(&app, ".tn-cy-block .cy-step.run", "Check build"));
+		play(&mut app, "carly voice speaking 0.8");
+		play(&mut app, "carly said The build passed.");
+		play(&mut app, "carly voice off");
+		app.ui.update(app.ui.now + 500.0);
+		assert!(!visible_text(&app, "#carly .cy-card", ""));
+		assert!(visible_text(&app, ".tn-cy-block .cb-reply", "The build passed."));
+
+		toggle(&mut app);
+		assert!(visible_text(&app, "#carly .cy-card", "The build passed."));
+		toggle(&mut app);
+		carly::apply(&mut app, Event::Voice(Voice::Ended(Some("Microphone lost".into()))));
+		carly::sync(&mut app);
+		app.ui.update(app.ui.now + 500.0);
+		assert!(visible_text(&app, "#carly .cy-notice", "Microphone lost"));
+		assert!(!visible_text(&app, "#carly .cy-log", "The build passed."));
+
+		play(&mut app, "carly ask What changed?");
+		play(&mut app, "carly reply The lockfile changed.");
+		app.ui.update(app.ui.now + 500.0);
+		assert!(visible_text(&app, "#carly .cy-log", "The lockfile changed."));
+	}
+
+	#[test]
 	fn last_shows_new_context_after_the_previous_turn_completed() {
 		use crate::{session::Session, settings::Settings, view::Tern};
 

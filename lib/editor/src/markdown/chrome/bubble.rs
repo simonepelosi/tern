@@ -1,6 +1,7 @@
 //! The bubble editor bar: a small glass toolbar over a text selection with
 //! Turn into (the block kind of the selection, as a menu), Bold, Italic,
-//! Strikethrough, Code and Link (the link card's field, [`link_card::open`]).
+//! Strikethrough, Code and Link (the link card's field, [`link_card::open`]),
+//! and Comment where the host takes them ([`EditorPolicy::comments`]).
 //!
 //! It is for a non-empty text selection (or everything selected) holding
 //! text while the editor is editable and focused (or focus is in the bar or
@@ -28,6 +29,7 @@
 //! its menu, Esc and Tab go back to the editor. ⌘/⌃ chords (⌘B, ⇧⌘K, …)
 //! still reach the editor.
 
+use smallvec::SmallVec;
 use stencil_icons::{Icon, IconHandle};
 use stencil_kit::{IconButton, Menu, MenuHandle, MenuItem};
 use stencil_markdown::{
@@ -51,9 +53,12 @@ use super::{
 	handle, link_card,
 	source::{inside, run},
 };
-use crate::markdown::{
-	MarkdownEditor, MarkdownHandle,
-	input::{report, with},
+use crate::{
+	host::EditorPolicy,
+	markdown::{
+		MarkdownEditor, MarkdownHandle,
+		input::{Did, report, with},
+	},
 };
 
 /// The bar's distance from the selection (px).
@@ -264,6 +269,8 @@ enum Action {
 	Mark(Mark),
 	/// Opens the link card's field.
 	Link,
+	/// Asks the host for a comment on the selection.
+	Comment,
 }
 
 /// The bar's elements.
@@ -278,13 +285,18 @@ struct Bar {
 	marks:      [NodeId; 4],
 	/// The Link button.
 	link:       NodeId,
+	/// The Comment button.
+	comment:    Option<NodeId>,
 }
 
 impl Bar {
 	/// Every button in order (the arrow keys' path).
-	const fn buttons(&self) -> [NodeId; 6] {
+	fn buttons(&self) -> SmallVec<[NodeId; 7]> {
 		let [b, i, s, c] = self.marks;
 		[self.turn, b, i, s, c, self.link]
+			.into_iter()
+			.chain(self.comment)
+			.collect()
 	}
 }
 
@@ -546,8 +558,17 @@ fn mount(ui: &mut Document, col: NodeId, ed_root: NodeId) -> Bar {
 		.label(stencil_i18n::tr!("markdown_link.link"))
 		.title(stencil_i18n::tr!("markdown_link.shortcut", shortcut = mod_key('K', true)))
 		.mount_in(ui, root);
+	let takes_comments = ui
+		.context::<EditorPolicy>(ed_root)
+		.is_some_and(|p| p.comments);
+	let comment = takes_comments.then(|| {
+		IconButton::default()
+			.icon(Icon::Message)
+			.title(stencil_i18n::tr!("markdown_format.comment"))
+			.mount_in(ui, root)
+	});
 	ui.append(col, root);
-	let bar = Bar { root, turn, turn_label, marks, link };
+	let bar = Bar { root, turn, turn_label, marks, link, comment };
 	for b in bar.buttons() {
 		ui.set_attr(b, "tabindex", "-1");
 	}
@@ -569,6 +590,9 @@ fn mount(ui: &mut Document, col: NodeId, ed_root: NodeId) -> Bar {
 		ui.on_event(b, EventKind::Click, move |ui, _| act(ui, ed_root, Action::Mark(m)));
 	}
 	ui.on_event(link, EventKind::Click, move |ui, _| act(ui, ed_root, Action::Link));
+	if let Some(comment) = comment {
+		ui.on_event(comment, EventKind::Click, move |ui, _| act(ui, ed_root, Action::Comment));
+	}
 	bar
 }
 
@@ -770,6 +794,7 @@ fn act(ui: &mut Document, root: NodeId, action: Action) {
 				}
 				link_card::open(ed, ui);
 			},
+			Action::Comment => out.push(Did::Comment),
 		}
 		update(ed, ui, false);
 	});

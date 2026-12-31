@@ -454,7 +454,7 @@ impl Sender {
 
 /// The thread: posts what `jobs` brings until the loop drops its end.
 fn run(jobs: &Receiver<Job>, report: &(dyn Fn(Outcome) + Send + Sync)) {
-	let agent = crate::account::http_agent(Some(POST_TIMEOUT));
+	let agent = crate::service::http_agent(Some(POST_TIMEOUT));
 	let mut queue = Queue::default();
 	let mut pace = Pace::default();
 	// The number of the newest state the gateway took, by grant.

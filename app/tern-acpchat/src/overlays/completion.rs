@@ -25,6 +25,16 @@ pub const KEY: &str = "complete";
 /// The most rows offered.
 const LIMIT: usize = 50;
 
+/// A command the `/` list can offer, local or the agent's.
+pub struct Command {
+	/// The name typed after `/`.
+	pub name:  String,
+	/// What it does.
+	pub about: String,
+	/// Its icon.
+	pub icon:  &'static str,
+}
+
 /// One row.
 struct Row {
 	/// What replaces the token.
@@ -97,13 +107,13 @@ impl Completion {
 	}
 
 	/// Looks again when the text before `composer`'s caret changed:
-	/// `commands` (`(name, description)`) for a leading `/`, the files of
-	/// `cwd` for an `@token`. `agent` is the agent's command list: a draft
-	/// reading `/name ` for one with `input.hint` ghosts the hint.
+	/// `commands` for a leading `/`, the files of `cwd` for an `@token`.
+	/// `agent` is the agent's command list: a draft reading `/name ` for one
+	/// with `input.hint` ghosts the hint.
 	pub fn update(
 		&mut self,
 		composer: &Composer,
-		commands: &[(String, String)],
+		commands: &[Command],
 		agent: &[acp::AvailableCommand],
 		files: &mut Files,
 		cwd: &Path,
@@ -125,25 +135,24 @@ impl Completion {
 			let mut query = found.query;
 			let canonical;
 			if let Some(skill) = query.strip_prefix("ck-")
-				&& !commands.iter().any(|(name, _)| name.starts_with(query))
-				&& commands.iter().any(|(name, _)| {
-					name
+				&& !commands.iter().any(|c| c.name.starts_with(query))
+				&& commands.iter().any(|c| {
+					c.name
 						.strip_prefix("ck:")
 						.is_some_and(|s| s.starts_with(skill))
 				}) {
 				canonical = format!("ck:{skill}");
 				query = &canonical;
 			}
-			let ranked =
-				stencil_textbuf::fuzzy::rank(commands.iter(), query, |(name, _)| name.as_str());
+			let ranked = stencil_textbuf::fuzzy::rank(commands.iter(), query, |c| c.name.as_str());
 			self.rows = ranked
 				.into_iter()
 				.take(LIMIT)
 				.map(|hit| Row {
-					text:   format!("/{} ", hit.item.0),
-					label:  hit.item.0.clone(),
-					detail: (!hit.item.1.is_empty()).then(|| hit.item.1.clone()),
-					icon:   "slash",
+					text:   format!("/{} ", hit.item.name),
+					label:  hit.item.name.clone(),
+					detail: (!hit.item.about.is_empty()).then(|| hit.item.about.clone()),
+					icon:   hit.item.icon,
 				})
 				.collect();
 			self.from = 0;
@@ -358,7 +367,11 @@ mod tests {
 	fn ghost(text: &str) -> String {
 		let mut completion = Completion::default();
 		let composer = composer(text);
-		let commands = [("review".to_owned(), "Review a file".to_owned())];
+		let commands = [Command {
+			name:  "review".to_owned(),
+			about: "Review a file".to_owned(),
+			icon:  "action",
+		}];
 		completion.update(&composer, &commands, &agent(), &mut Files::default(), Path::new("/"));
 		completion.ghost(&composer)
 	}
@@ -377,8 +390,10 @@ mod tests {
 		let composer = composer("/ck-co");
 		completion.update(&composer, &[], &[], &mut Files::default(), Path::new("/"));
 		assert!(!completion.is_open(), "the agent listed nothing yet");
-		let commands =
-			[("ck:cook".to_owned(), "Cook".to_owned()), ("cost".to_owned(), String::new())];
+		let commands = [
+			Command { name: "ck:cook".to_owned(), about: "Cook".to_owned(), icon: "action" },
+			Command { name: "cost".to_owned(), about: String::new(), icon: "action" },
+		];
 		completion.commands_changed();
 		completion.update(&composer, &commands, &[], &mut Files::default(), Path::new("/"));
 		assert_eq!(completion.rows.first().map(|r| r.label.as_str()), Some("ck:cook"));
@@ -403,7 +418,11 @@ mod tests {
 	fn accepting_the_row_leads_to_the_hint() {
 		let mut completion = Completion::default();
 		let mut composer = composer("/rev");
-		let commands = [("review".to_owned(), "Review a file".to_owned())];
+		let commands = [Command {
+			name:  "review".to_owned(),
+			about: "Review a file".to_owned(),
+			icon:  "action",
+		}];
 		let agent = agent();
 		completion.update(&composer, &commands, &agent, &mut Files::default(), Path::new("/"));
 		assert!(completion.key_press(&Key::named("tab"), &mut composer));

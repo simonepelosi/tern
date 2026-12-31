@@ -43,15 +43,18 @@ Links › Open GitHub pages in Tern turns this off.
   annotations and artifacts, each job's steps and logs. Re-run all or
   failed jobs, re-run one job, or cancel a run.
 
-The toolbar goes Back and Forward (⌘[ and ⌘]), reloads (⌘R) and, in its
-corner, opens the page on GitHub in your browser. Pages that run (a run in
-progress, pending checks) refresh on their own.
+The toolbar goes Back and Forward (⌘[ and ⌘]), reloads (⌘R) and opens the
+page on GitHub in your browser (↗). The × at the right closes the block,
+not the pull request or issue. With pane headers on, the × is in the header.
+Runs in progress and pending checks refresh on their own.
 
 GitHub blocks talk to GitHub through the [GitHub CLI](https://cli.github.com)
 on the computer running the Tern window, for panes on remote hosts too.
 Install it and sign in there with `gh auth login` (a block that finds it
-signed out offers to). Phones and browser tabs open GitHub pages in the
-browser.
+signed out offers to). On Windows without it, Tern uses the `gh` of your
+default WSL distribution, and for pull request badges and **Check out** the
+one in the checkout's own distribution. Phones and browser tabs open GitHub
+pages in the browser.
 
 ## Moving around
 
@@ -109,6 +112,10 @@ branch's pull request when `gh` knows one, or a recent commit. **Review**
 in a commit's menu in a git block reviews that commit (**Review selected
 commits** with several selected reviews them as one change); **Review** in
 a branch's menu reviews that branch.
+
+From a shell, `tern review --base main` opens the focused checkout's branch
+review against `main` in a background tab; `--name` names it and `--focus`
+shows it. See [Command line review](../scripts/git.md#reviewing-a-branch-from-a-shell).
 
 - **Comments**: pick lines in the gutter (click, ⇧-click or drag) and
   press c, or **Comment** in the bar over the picked lines; or hover a

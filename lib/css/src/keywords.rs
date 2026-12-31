@@ -359,6 +359,9 @@ keywords! {
 	SubpixelAntialiased => "subpixel-antialiased",
 	// -stencil-text-snap
 	Pixel => "pixel",
+	// -stencil-hidden-text (with `normal`)
+	Mark => "mark",
+	MarkAll => "mark-all",
 	// -stencil-ellipsis-at (with `end`, `middle`)
 	Path => "path",
 	// font-variant-ligatures (with `normal`, `none`)

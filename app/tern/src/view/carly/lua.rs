@@ -1414,13 +1414,22 @@ mod tests {
 			args: json!({ "code": "return stored_context() == cx.session:focused()" }),
 			..call
 		};
-		match run(&mut app, &call) {
-			Outcome::Now(answer) => {
-				assert!(!answer.error, "{}", answer.text);
-				assert!(answer.text.ends_with("→ true"), "{}", answer.text);
-			},
-			Outcome::Wait(_) => panic!("the stored context read is synchronous"),
-		}
+		let mut outcome = run(&mut app, &call);
+		let answer = loop {
+			match outcome {
+				Outcome::Now(answer) => break answer,
+				// A slice out of wall time goes on at once: it awaits nothing.
+				Outcome::Wait(Pending::Lua(mut slice)) if slice.blocked.is_empty() => {
+					outcome = match step(&mut app, &mut slice, Instant::now()) {
+						Some(answer) => Outcome::Now(answer),
+						None => Outcome::Wait(Pending::Lua(slice)),
+					};
+				},
+				Outcome::Wait(_) => panic!("the stored context read is synchronous"),
+			}
+		};
+		assert!(!answer.error, "{}", answer.text);
+		assert!(answer.text.ends_with("→ true"), "{}", answer.text);
 	}
 
 	/// Runs `code` as a `lua` call to its answer.

@@ -14,6 +14,7 @@ use super::Screen;
 use crate::{
 	cell::{Cell, OutputTab, Width},
 	config::StripTrailingSpaces,
+	surface::SurfaceState,
 };
 
 /// A cell position, its line counted absolutely (the number of lines ever
@@ -518,8 +519,9 @@ impl Screen {
 
 	/// Selects everything kept: the scrollback and the screen (on the
 	/// alternate screen only the screen, which has no scrollback), from the
-	/// first line holding text to the last. Drops the selection when no line
-	/// holds any; true when something is selected.
+	/// first line holding text to the last. The anchor row of a closed surface
+	/// holds that surface's. Drops the selection when no line holds any; true
+	/// when something is selected.
 	pub fn select_all(&mut self) -> bool {
 		let top = if self.alt_screen() {
 			self.scroll.pushed
@@ -527,7 +529,14 @@ impl Screen {
 			self.scroll.pushed - self.scroll.history.len() as u64
 		};
 		let bottom = self.scroll.pushed + self.grid.len() as u64;
-		let holds_text = |abs: &u64| self.line_at_abs(*abs).is_some_and(|l| !line_is_empty(l));
+		let output = |abs: u64| {
+			self
+				.line_at_abs(abs)
+				.and_then(|line| self.tsp.surfaces.get(line.surface?))
+				.is_some_and(|s| s.state() == SurfaceState::Closed && !s.doc().is_empty())
+		};
+		let holds_text =
+			|abs: &u64| self.line_at_abs(*abs).is_some_and(|l| !line_is_empty(l)) || output(*abs);
 		let (Some(first), Some(last)) =
 			((top..bottom).find(holds_text), (top..bottom).rev().find(holds_text))
 		else {
@@ -535,7 +544,12 @@ impl Screen {
 			return false;
 		};
 		let start = Point { line: first, col: 0 };
-		let end = Point { line: last, col: self.trimmed_range(last).1 };
+		let col = if output(last) {
+			self.cols - 1
+		} else {
+			self.trimmed_range(last).1
+		};
+		let end = Point { line: last, col };
 		self.set_selection(Some(Selection {
 			start,
 			end,

@@ -1,7 +1,7 @@
 //! Drawing a frame from the terminal ([`Grid::draw`]): the rows, the cursor and
 //! the back pill; and a frame's writes ([`Grid::tick`]).
 
-use super::{wheel::coast, *};
+use super::{paint::RowMode, wheel::coast, *};
 
 impl Grid {
 	/// The top of visible row `row` (px below the cells' origin) as last
@@ -32,6 +32,54 @@ impl Grid {
 		frame
 			.and_then(|f| f.tops.get(usize::from(slot)).copied())
 			.unwrap_or_else(|| f32::from(slot) * h)
+	}
+
+	/// The columns (first, count) the `cols` from logical column `col` on of
+	/// drawn slot `slot` show between, whatever else lies there: what is
+	/// placed beside them.
+	fn shown_cols(&self, doc: &Document, slot: u16, col: u16, cols: u16) -> (u16, u16) {
+		let cells = doc.painted::<Cells>(self.drawn.rows_el);
+		let row = cells
+			.as_ref()
+			.and_then(|cells| cells.frame.rows.get(usize::from(slot)));
+		let spans = row.map_or_default(|row| row.spans(col, cols));
+		match (spans.first(), spans.last()) {
+			(Some(&(from, _)), Some(&(last, n))) => (from, last + n - from),
+			_ => (col, cols),
+		}
+	}
+
+	/// The column logical cell (`row`, `col`) is drawn at, and whether its
+	/// text reads right to left; `row` is a visible row, or a range row when
+	/// hidden rows exist.
+	pub(super) fn shown_cell(&self, doc: &Document, row: i64, col: u16) -> (u16, bool) {
+		let slot = if self.drawn.ranges.is_empty() {
+			u16::try_from(row).ok()
+		} else {
+			self.slot_of(row)
+		};
+		let cells = doc.painted::<Cells>(self.drawn.rows_el);
+		slot
+			.zip(cells.as_ref())
+			.and_then(|(slot, cells)| cells.frame.rows.get(usize::from(slot)))
+			.map_or((col, false), |row| {
+				let shown = row.shown(col);
+				(shown, row.reads_rtl(shown))
+			})
+	}
+
+	/// The logical column drawn at column `col` of range row `range`.
+	pub(super) fn logical_col(&self, doc: &Document, range: i64, col: u16) -> u16 {
+		let slot = if self.drawn.ranges.is_empty() {
+			u16::try_from(range + self.drawn.offset).ok()
+		} else {
+			self.slot_of(range)
+		};
+		let cells = doc.painted::<Cells>(self.drawn.rows_el);
+		slot
+			.zip(cells.as_ref())
+			.and_then(|(slot, cells)| cells.frame.rows.get(usize::from(slot)))
+			.map_or(col, |row| row.logical(col))
 	}
 
 	/// Maps range row `range` to its index in `frame.rows` when drawn under
@@ -92,25 +140,29 @@ impl Grid {
 		if let Some(inline) = &mut self.fingers.inline {
 			inline.hide(ui);
 		}
-		if let Some(commands) = &mut self.commands {
-			commands.hide(ui);
+		if self
+			.commands
+			.as_mut()
+			.is_some_and(|commands| commands.hide(ui))
+		{
+			self.focus(ui);
 		}
 		ui.add_class(self.cursor.el, "gone");
-		self.state_class(ui, "scrolled", false);
+		self.set_scrolled(ui, false);
 		ui.remove_class(self.track.bar, "has");
 	}
 
-	/// Sets state class `class` (`scrolled`, `far`) on the root, where hosts
-	/// and scripts read it, and on the controls whose rules it styles (the
-	/// back pill, the prompt stepper). The rules read it off the control: a
-	/// rule reading it off the root has every element of the view checked
-	/// against it when it flips, 10 to 16 ms of a frame in a long chat on a
-	/// phone, as a flick passes the last screen or reaches the end.
-	fn state_class(&self, ui: &mut Document, class: &str, on: bool) {
-		ui.toggle_class(self.root, class, on);
-		ui.toggle_class(self.pill.el, class, on);
+	/// Sets the `scrolled` class on the root, where hosts and scripts read it,
+	/// and on the controls whose rules it styles (the back pill, the prompt
+	/// stepper). The rules read it off the control: a rule reading it off the
+	/// root has every element of the view checked against it when it flips, 10
+	/// to 16 ms of a frame in a long chat on a phone, as a flick reaches the
+	/// end.
+	fn set_scrolled(&self, ui: &mut Document, on: bool) {
+		ui.toggle_class(self.root, "scrolled", on);
+		ui.toggle_class(self.pill.el, "scrolled", on);
 		if let Some(inline) = &self.fingers.inline {
-			ui.toggle_class(inline.step, class, on);
+			ui.toggle_class(inline.step, "scrolled", on);
 		}
 	}
 
@@ -139,6 +191,10 @@ impl Grid {
 		// A held synchronized update draws the frame it began on.
 		let drawn = screen.shown();
 		let offset = i64::try_from(screen.display_offset()).unwrap_or(0);
+		let reorder = self.options.bidi.reorders(screen);
+		let input = screen
+			.input_start()
+			.map(|(row, col)| (i64::from(row) - offset, col));
 		self.drawn.offset = offset;
 		let has_hidden = self.view.layout.has_hidden();
 		self.drawn.ranges.clear();
@@ -274,19 +330,26 @@ impl Grid {
 							None => runs,
 						}
 					};
+					let fixed = drawn.fixed_columns_at_range(range);
+					let mode = RowMode {
+						reorder,
+						input_start: input.filter(|&(at, _)| at == range).map(|(_, col)| col),
+					};
 					changed |= if !shown {
 						push_carry(range, top);
 						row.clear()
 					} else if stamped {
-						row.set_from(
+						row.set_from_with(
 							Source {
 								stamp: drawn.row_stamp_at_range(range),
 								abs:   drawn.abs_row_at_range(range),
 							},
+							mode,
+							&fixed,
 							runs,
 						)
 					} else {
-						row.set(runs())
+						row.set_with(runs(), mode, &fixed)
 					};
 					push_bar(range, bar, &mut styled, &mut bars);
 				}
@@ -310,13 +373,23 @@ impl Grid {
 							None => runs,
 						}
 					};
+					let fixed = drawn.fixed_columns_at_range(range);
+					let mode = RowMode {
+						reorder,
+						input_start: input.filter(|&(at, _)| at == range).map(|(_, col)| col),
+					};
 					changed |= if !shown {
 						push_carry(range, top);
 						row.clear()
 					} else if stamped {
-						row.set_from(Source { stamp: drawn.row_stamp(v), abs: drawn.abs_row(v) }, runs)
+						row.set_from_with(
+							Source { stamp: drawn.row_stamp(v), abs: drawn.abs_row(v) },
+							mode,
+							&fixed,
+							runs,
+						)
 					} else {
-						row.set(runs())
+						row.set_with(runs(), mode, &fixed)
 					};
 					push_bar(range, bar, &mut styled, &mut bars);
 				}
@@ -332,7 +405,7 @@ impl Grid {
 			for ((top, runs, plates), row) in styled.into_iter().zip(&mut frame.rows[n..]) {
 				changed |= match plates {
 					Some(plates) => row.set_shaped(runs, plates),
-					None => row.set(runs),
+					None => row.set_with(runs, RowMode { reorder, input_start: None }, &[]),
 				};
 				tops.push(top);
 			}
@@ -381,6 +454,9 @@ impl Grid {
 			.filter(|_| self.editor.placement.at.is_none())
 			.and_then(|p| {
 				let (r, c) = cursor_cell_slot?;
+				// Placed by the columns the row is drawn at.
+				let row = frame.rows.get(usize::from(r));
+				let c = row.map_or(c, |row| row.shown(c));
 				Composition::lay_out(&p, (r, c), screen.cols())
 			})
 			.filter(|c| on_view(&tops, c.row));
@@ -389,11 +465,11 @@ impl Grid {
 		let composed = composition.map(|c| {
 			frame.composed = Some(frame.rows.len());
 			let mut row = Row::default();
-			row.set(c.runs);
+			row.set_with(c.runs, RowMode { reorder, input_start: None }, &[]);
 			frame.rows.push(row);
 			tops.push(tops[usize::from(c.row)]);
 			changed = true;
-			(c.row, c.end, c.caret)
+			(c.row, c.start, c.end, c.caret)
 		});
 		changed |= frame.tops != tops;
 		drop(cells);
@@ -476,43 +552,59 @@ impl Grid {
 			drawn.cursor().is_some()
 		};
 		let at = match composed {
-			Some((r, _, caret)) => cursor_shown.then_some((r, caret)),
+			Some((r, _, _, caret)) => cursor_shown.then_some((r, caret)),
 			None => cursor,
 		};
-		let runs = |row: usize| frame.rows.get(row)?.runs.as_deref();
-		// The cell under the cursor, by its row among the frame's.
-		let under = at.and_then(|(r, c)| {
-			let row = match composed {
-				Some((_, end, _)) if c < end => frame.composed?,
-				_ => usize::from(r),
-			};
-			Some((row, c))
-		});
+		// The row that holds cursor cell (`r`, `c`), its logical column there
+		// and the one it is drawn at. A composition has a row of its own and
+		// lies where the cells around it are drawn, so does the caret after it,
+		// which covers the character underneath.
+		let cell = |(r, c): (u16, u16)| {
+			let under = usize::from(r);
+			let shown = |row: usize| frame.rows.get(row).map_or(c, |row| row.shown(c));
+			match (composed, frame.composed) {
+				(Some((_, start, end, _)), Some(own))
+					if c >= start && (c < end || frame.rows[own].caret(start, c) != c) =>
+				{
+					(own, c, frame.rows[own].caret(start, c))
+				},
+				(Some(_), _) => {
+					let logical = frame.rows.get(under).map_or(c, |row| row.logical(c));
+					(under, logical, c)
+				},
+				_ => (under, c, shown(under)),
+			}
+		};
+		let under = at.map(cell);
 		let tones = look::cursor_tones(cursor_colors, || {
 			let (runs, c) = under
-				.and_then(|(row, c)| Some((runs(row)?, c)))
+				.and_then(|(row, c, _)| Some((frame.rows.get(row)?.logical_runs()?, c)))
 				.unwrap_or_default();
 			look::cell_tones(runs, c, &frame.palette, frame.bold_bright)
 		});
 		let (ch, cols, word) = under
-			.and_then(|(row, c)| {
+			.and_then(|(row, c, shown)| {
+				let runs = frame.rows.get(row)?.logical_runs()?;
 				// A sized glyph can reach outside the cursor. Replay its actual
 				// ink clipped to this cell, not a second, normal-sized character.
-				if look::run_at(runs(row)?, c).is_some_and(paint::sized_ink) {
+				if look::run_at(runs, c).is_some_and(paint::sized_ink) {
 					return Some((String::new(), 1, Some(row)));
 				}
-				let (ch, cols) = cell_text(runs(row)?, c);
+				let (ch, cols) = cell_text(runs, c);
 				// One being composed that ends here lies in a row of its own.
 				let composed = frame.composed.filter(|_| ch.trim().is_empty());
 				let word = std::iter::once(row)
 					.chain(composed)
-					.find(|&row| runs(row).is_some_and(|runs| in_word(runs, c)));
+					.find(|&row| frame.rows.get(row).is_some_and(|row| row.in_word(shown)));
 				Some((ch.to_owned(), cols, word))
 			})
 			.unwrap_or_default();
+		let drawn_at = |at: (u16, u16)| (at.0, cell(at).2);
 		let field = composed
-			.map(|(r, _, caret)| (r, caret))
-			.or(cursor_cell_slot);
+			.map(|(r, _, _, caret)| (r, caret))
+			.or(cursor_cell_slot)
+			.map(drawn_at);
+		let at = at.map(drawn_at);
 		let y = at
 			.and_then(|(r, _)| frame.tops.get(usize::from(r)).copied())
 			.unwrap_or(0.0);
@@ -630,23 +722,12 @@ impl Grid {
 			screen.display_offset()
 		};
 		if up != self.pill.up {
-			self.state_class(ui, "scrolled", up > 0);
+			self.set_scrolled(ui, up > 0);
 			if up > 0 {
 				ui.set_text(self.pill.back, &stencil_i18n::tr!("grid.lines_below", count = up));
 			}
 			self.pill.up = up;
 		}
-		let far = up > 0
-			&& if self.view.layout.segmented() {
-				self.tail() - self.view.scroll >= self.view.view_h
-			} else {
-				up >= usize::from(screen.rows())
-			};
-		if far != self.pill.far {
-			self.state_class(ui, "far", far);
-			self.pill.far = far;
-		}
-		self.sync_turn(ui);
 		self.sync_edge(ui);
 		self.sync_bar(ui, term.screen(), docked);
 		let rows = i64::from(term.screen().rows());
@@ -695,33 +776,6 @@ impl Grid {
 			&& top + row_h > 0.0
 	}
 
-	/// Whether the program works on its last mark's turn (omp mid-turn):
-	/// on a phone the back pill names that turn ("● turn 11", counted from
-	/// the marks, [`Grid::set_marks`]).
-	pub fn set_live(&mut self, ui: &mut Document, live: bool) {
-		if live != self.pill.live {
-			self.pill.live = live;
-			self.sync_turn(ui);
-		}
-	}
-
-	/// Shows the live turn in the back pill: the count of marks while the
-	/// program works, nothing otherwise (`.tv.live`).
-	fn sync_turn(&mut self, ui: &mut Document) {
-		let turns = if self.pill.live {
-			self.surfaces.blocks.iter().map(|b| b.marks.len()).sum()
-		} else {
-			0
-		};
-		if turns != self.pill.turns {
-			ui.toggle_class(self.root, "live", turns > 0);
-			if turns > 0 {
-				ui.set_text(self.pill.turn, &stencil_i18n::tr!("grid.turn", count = turns));
-			}
-			self.pill.turns = turns;
-		}
-	}
-
 	/// Emphasizes the search hit at (range row, column, columns) — the
 	/// find's current match, in [`stencil_term::Screen::marker_hits`]'s
 	/// terms — or none; it follows the view as it scrolls.
@@ -754,6 +808,19 @@ impl Grid {
 			}
 			return;
 		}
+		// Over the stretch the match starts in, never text between its parts.
+		let (col, cols) = {
+			let cells = ui.painted::<Cells>(self.drawn.rows_el);
+			let row = cells
+				.as_ref()
+				.and_then(|cells| cells.frame.rows.get(usize::from(row)));
+			row.and_then(|row| {
+				let first = row.shown(col);
+				let mut spans = row.spans(col, cols).into_iter();
+				spans.find(|&(from, n)| (from..from + n).contains(&first))
+			})
+			.unwrap_or((col, cols))
+		};
 		let rect = gfx::Rect::new(f32::from(col) * m.w, top, f32::from(cols) * m.w, m.h);
 		let old = self.flash.pulse_rect.replace(rect);
 		if old != Some(rect) {
@@ -826,14 +893,14 @@ impl Grid {
 			.frame
 			.rows
 			.get(usize::from(slot))?
-			.runs
+			.logical_runs()?
 			.iter()
-			.flatten()
 			.filter(|run| run.col < col + cols && col < run.col + run.cols)
 			.filter_map(|run| run.multicell.map(|b| b.cells_high()))
 			.max()
 			.unwrap_or(1);
 		let m = self.sizing.metrics?;
+		let (col, cols) = self.shown_cols(ui, slot, col, cols);
 		let rect = stencil_ui::PxRect::new(gfx::Rect::new(
 			f32::from(col) * m.w,
 			self.slot_top(ui, slot),
@@ -862,6 +929,12 @@ impl Grid {
 		cols: u16,
 	) -> Option<(NodeId, stencil_ui::PxRect<stencil_ui::LocalPx>)> {
 		let m = self.sizing.metrics?;
+		let slot = if self.drawn.ranges.is_empty() {
+			Some(row)
+		} else {
+			self.slot_of(i64::from(row) - self.drawn.offset)
+		};
+		let (col, cols) = slot.map_or((col, cols), |slot| self.shown_cols(doc, slot, col, cols));
 		Some((
 			self.drawn.rows_el,
 			stencil_ui::PxRect::new(gfx::Rect::new(
@@ -924,6 +997,7 @@ impl Grid {
 			}
 		} else {
 			self.scrolling.motion.clear();
+			self.scrolling.glide = None;
 			self.fingers.coast = None;
 			if recomposed {
 				self.typing.preedit = ui.node(self.typing.input).input().preedit().cloned();

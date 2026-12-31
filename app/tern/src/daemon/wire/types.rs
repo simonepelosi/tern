@@ -550,6 +550,9 @@ pub struct PaneInfo {
 	/// The session file the omp it runs reported (`omp_session_file`);
 	/// `None` from daemons that don't say.
 	pub omp_session_file: Option<String>,
+	/// The `<agent>:<session>` the `tern acp` chat it runs reported
+	/// (`tern_acp_session`); `None` from daemons that don't say.
+	pub acp_session:      Option<String>,
 	/// Milliseconds since its program last wrote output (0 from daemons that
 	/// don't say).
 	pub quiet_ms:         u64,
@@ -987,6 +990,8 @@ pub struct Spawn {
 	/// The pane id (the window allocates it from its id block).
 	pub pane:      u64,
 	/// Working directory.
+	///
+	/// With [`Self::folder_of`], this is `"~"` for older daemons.
 	pub cwd:       String,
 	/// The program; empty for the daemon's machine's shell (its Shell
 	/// setting, else `$SHELL` as the daemon sees it, run with the login
@@ -1020,4 +1025,6 @@ pub struct Spawn {
 	/// ran when [`Request::Kill`] closed it, or runs now; `None`, or a block
 	/// the daemon no longer keeps: the program afresh.
 	pub reopens:   Option<u64>,
+	/// The target host's local Session id whose saved Start folder to use.
+	pub folder_of: Option<u64>,
 }

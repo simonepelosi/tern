@@ -155,6 +155,14 @@ fn level(share: f32, (warn, bad): (f32, f32)) -> Option<&'static str> {
 	}
 }
 
+pub(super) fn logical_cpus(count: usize) -> String {
+	tr!("widgets.cards_load.logical_cpus", value = stencil_i18n::Arg::display(&count))
+}
+
+pub(super) fn load_title(count: usize) -> String {
+	tr!("widgets.face.load_average_intervals", cpus = logical_cpus(count))
+}
+
 /// `share` (0–1) as a whole percent: `33%`.
 fn percent(share: f32) -> String {
 	format!("{:.0}%", (share * 100.0).clamp(0.0, 100.0))
@@ -265,14 +273,7 @@ fn system(history: &std::collections::VecDeque<Vitals>, b: Builtin) -> Option<Me
 			let text = now
 				.load
 				.map_or_else(|| String::from("—"), |[a, b, c]| format!("{a:.2} {b:.2} {c:.2}"));
-			Meter {
-				text,
-				title: tr!(
-					"widgets.face.load_average_over_1_5_and_15_minutes_on_cores",
-					value = stencil_i18n::Arg::display(&now.cores),
-				),
-				..Meter::default()
-			}
+			Meter { text, title: load_title(now.cores), ..Meter::default() }
 		},
 		_ => return None,
 	};

@@ -583,7 +583,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 
 	// Catalog.
 	let reset = changed(&mut ps.drawn, "items", get("items"));
-	let now = cx.env.now;
+	let now = cx.st.host.lost_at.unwrap_or(cx.env.now);
 	if reset {
 		ps.items = p
 			.arr("items")

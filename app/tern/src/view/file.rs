@@ -39,7 +39,9 @@ use std::{
 	},
 };
 
-use stencil_code::{Document, FileMeta, Kind, MenuContext, Mode, OpenTarget};
+use stencil_code::{
+	Document, FileMeta, Kind, LineRange, MenuContext, Mode, OpenTarget, document::Spot,
+};
 use stencil_editor::{
 	Bar, Crumb, Failure, FailureKind, FileAction, FileHandle, FileView, Load, SaveFailed,
 	SaveRequest, Status,
@@ -79,6 +81,8 @@ const PHONE_TABLE: Sheet = sheet!("../../styles/file-phone-table.css");
 pub(in crate::view) fn install(app: &mut Tern) {
 	let owner = app.stage.root();
 	app.subscribe(owner, &[Capability::Files], poll);
+	#[cfg(desktop)]
+	reactive::install::<vimrc::Import>(&mut app.ui, owner, ());
 	reactive::install::<bind::Documents>(&mut app.ui, owner, ());
 	reactive::install::<bind::FileStatus>(&mut app.ui, owner, ());
 }
@@ -113,6 +117,7 @@ pub(in crate::view) static FACTORY: super::block::Factory = super::block::Factor
 			FileHandle::mount(ui, cx.slots.body, block.kind, block.mode, rendered, source.clone());
 		let root = handle.root();
 		editor_host::wire(ui, root, id);
+		comments::install(ui, handle, id);
 		data::watch_access(ui, root);
 		reactive::install::<bind::FilePane>(ui, root, (id, source));
 		let close = handle
@@ -163,6 +168,7 @@ mod bind;
 mod blame;
 mod close;
 pub(in crate::view) mod code_host;
+pub mod comments;
 mod content;
 mod context_menu;
 mod data;
@@ -197,6 +203,8 @@ pub mod served;
 pub mod sheets;
 mod undo;
 mod views;
+#[cfg(desktop)]
+mod vimrc;
 mod web;
 mod wiki;
 
@@ -206,7 +214,7 @@ pub use actions::{
 	run_code_chord, run_markdown_chord, toggle_vim_mode, toggle_wrap, wraps,
 };
 pub(crate) use bind::shown_kind;
-pub(super) use bind::{forget_removed_hosts, sync_preview, text_prefs};
+pub(super) use bind::{editor_prefs, forget_removed_hosts, sync_preview};
 pub(super) use close::loses_text;
 use close::*;
 pub use close::{close_now, close_pane, guard_close, quit, show_table};
@@ -227,6 +235,8 @@ pub(super) use editor_host::mode;
 pub use events::{hold_loads, poll};
 #[cfg(desktop)]
 pub(crate) use fetch::fetch_download;
+#[cfg(wasm)]
+pub(super) use fetch::fetch_web_download;
 use fetch::*;
 pub(crate) use fetch::{
 	cancel_fetches, fetch_asset, inspect, looking_up, read_through, stream_copy, worker_io,
@@ -243,8 +253,8 @@ pub use format::{format_document, format_selection};
 pub(super) use gitfiles::{parse_runs, set_synthetic_runs};
 use handles::*;
 pub use handles::{
-	change_document, close_document, document, document_save_state, open_document, reopen_document,
-	replace_document, revert_document, save_document,
+	change_document, close_document, discard_document, document, document_save_state, open_document,
+	reopen_document, replace_document, revert_document, save_document, unsaved_text,
 };
 use loading::*;
 pub(crate) use lsp::request_format;
@@ -255,13 +265,16 @@ use opening::*;
 #[cfg(native)]
 pub use opening::{Held, open_held};
 pub use opening::{associations, goto, moved, open, open_files, open_from, removed};
-pub(super) use opening::{open_found, open_linked, open_resolved, open_source};
+pub(super) use opening::{
+	glimpsed, open_found, open_linked, open_resolved, open_source, show_source, source_target,
+	toggles_page,
+};
 use paste::*;
-pub use paste::{paste_markdown_image, pasted_markdown, takes_markdown};
+pub use paste::{paste_markdown_image, pasted_markdown, takes_image, takes_markdown};
 #[cfg(desktop)]
 pub(crate) use paths::resolve_job;
 pub(super) use paths::{HubPath, linked_file, look_up};
-pub use paths::{file_url, link_path, pane_dir};
+pub use paths::{file_url, link_path, page_url, pane_dir};
 pub(crate) use paths::{normalize, resolve, resolve_at};
 pub use phone::{Return, keep_as_tab, open_page, phone_crumbs, phone_pop};
 pub(super) use preview::{PreviewData, TEXT_BYTES, preview_file, preview_text};
@@ -384,6 +397,9 @@ pub struct Files {
 	last_handle:          u64,
 	/// Stats [`stat`] asked, by ticket, and where each answer goes.
 	stats:                Vec<(u64, StatReply)>,
+	/// Pasted images on their way into their notes, in the order pasted
+	/// ([`save_with_note`]).
+	note_images:          Vec<NoteImage>,
 	/// Byte fetches of blocks that ended ([`fetch_bytes`]): block, key,
 	/// bytes or why not.
 	arrived:              Vec<(u64, String, Fetched)>,
@@ -422,9 +438,16 @@ pub struct Files {
 	jumps:                nav::JumpHistory,
 	/// Off-thread git blame loader and per-document cache.
 	blame:                blame::BlameManager,
+	/// Comments on rendered documents ([`comments`]).
+	comments:             comments::Comments,
 	/// `.editorconfig` overrides per document of a file on this machine, read
 	/// once when a block first binds it.
 	editorconfigs:        HashMap<u64, editorconfig::EditorConfig>,
+	/// The selected Vim configuration, shared by file and draft editors.
+	vimrc:                Option<Arc<stencil_code::Vimrc>>,
+	/// The current request, including after it finishes or fails.
+	#[cfg(desktop)]
+	vimrc_path:           Option<Arc<str>>,
 }
 
 /// Where closing a tab or session stands with the unsaved text of its file
@@ -644,6 +667,9 @@ enum Fetching {
 	/// ([`fetch_download`]).
 	#[cfg(desktop)]
 	Download(u64),
+	/// A file the browser collects in a Blob for Download.
+	#[cfg(wasm)]
+	WebDownload(crate::view::web_download::Read),
 	/// A file a remote host's page asked for, handed to it as its pieces
 	/// come ([`served`]).
 	#[cfg(native)]
@@ -671,23 +697,34 @@ pub(crate) enum ReadFrom {
 	/// A [`LocalCopy`]: the file is on another host, or it is a revision of
 	/// it.
 	Copy,
-	/// Nowhere: the web client has no reader for the host's files, nor files
-	/// of its own to copy them to (`std::env::temp_dir` panics there).
+	/// The browser video player decodes a bounded in-memory copy.
+	Memory,
+	/// No disk or player for this format in the browser.
 	Nowhere,
 }
 
 impl ReadFrom {
-	/// For a file on `host` (`revision`: a git revision of it, not the file
-	/// on disk), in this client.
-	pub(crate) const fn here(host: crate::session::hosts::HostId, revision: bool) -> Self {
-		Self::of(host, revision, cfg!(wasm))
+	/// Chooses a source for a reader or player on this client.
+	pub(crate) const fn here(
+		host: crate::session::hosts::HostId,
+		revision: bool,
+		kind: Kind,
+	) -> Self {
+		Self::of(host, revision, kind, cfg!(wasm))
 	}
 
-	/// For a file on `host` (`revision`: a git revision of it), in the web
-	/// client when `browser`.
-	const fn of(host: crate::session::hosts::HostId, revision: bool, browser: bool) -> Self {
+	const fn of(
+		host: crate::session::hosts::HostId,
+		revision: bool,
+		kind: Kind,
+		browser: bool,
+	) -> Self {
 		if browser {
-			Self::Nowhere
+			if matches!(kind, Kind::Video) {
+				Self::Memory
+			} else {
+				Self::Nowhere
+			}
 		} else if host == crate::session::hosts::LOCAL && !revision {
 			Self::Disk
 		} else {
@@ -695,6 +732,10 @@ impl ReadFrom {
 		}
 	}
 }
+
+/// The browser buffers a video before handing it to the player; bound the
+/// download.
+pub(crate) const WEB_VIDEO_MAX: u64 = 512 << 20;
 
 /// A file's copy on this machine for the platform's reader or player
 /// (`stencil_editor::Media::External` needs a local path): a remote file
@@ -822,7 +863,7 @@ impl FirstChange {
 		let Some(line) = view.first_change(ui, doc) else {
 			return false;
 		};
-		view.goto(ui, doc, line, 0);
+		view.goto(ui, doc, (line + 1).into(), None);
 		true
 	}
 }
@@ -867,6 +908,27 @@ enum Leave {
 	/// Its file is staged as resolved and the page goes
 	/// ([`disk::staged`]).
 	Stage,
+}
+
+/// Where a note's Save As stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum SaveAs {
+	/// None under way.
+	#[default]
+	Idle,
+	/// Its hub has not answered the one to this path: the note is not closed
+	/// (which would delete it) and takes no image (its hub refuses them).
+	Pending(PathBuf),
+	/// The last one, to this path, failed: the block says so until the user
+	/// saves again, whatever the note's own saves do.
+	Failed(PathBuf),
+}
+
+impl SaveAs {
+	/// Whether its hub has not answered.
+	const fn pending(&self) -> bool {
+		matches!(self, Self::Pending(_))
+	}
 }
 
 /// One open file.
@@ -917,6 +979,8 @@ struct Doc {
 	saved_undo:  usize,
 	/// The last save failed (the block shows why, with the fix).
 	save_failed: Option<SaveFailed>,
+	/// Where its Save As stands, for a note.
+	save_as:     SaveAs,
 	/// Blocks leaving once this save finishes.
 	leaving:     Vec<(u64, Leave)>,
 	/// The user kept their text over this disk version (its hash): the next
@@ -970,6 +1034,26 @@ struct Mine {
 }
 
 impl Doc {
+	/// Whether its hub said what it holds: its text is on the way, or why not.
+	const fn answered(&self) -> bool {
+		self.text.is_some() || self.error.is_some()
+	}
+
+	/// A Save As of this note to `to` was sent to its hub.
+	fn save_as_sent(&mut self, to: PathBuf) {
+		self.save_as = SaveAs::Pending(to);
+		self.save_failed = None;
+	}
+
+	/// No answer to a Save As under way comes any more: the blocks waiting
+	/// for it stay.
+	fn save_as_lost(&mut self) {
+		if self.save_as.pending() {
+			self.save_as = SaveAs::Idle;
+			self.leaving.clear();
+		}
+	}
+
 	/// Its stored git versions as a hover card takes them ([`peeked`]).
 	fn peek_git(&self) -> PeekGit {
 		if self.git_known {
@@ -1002,6 +1086,7 @@ impl Doc {
 			saved: None,
 			saved_undo: 0,
 			save_failed: None,
+			save_as: SaveAs::Idle,
 			leaving: Vec::new(),
 			over: None,
 			size: 0,
@@ -1268,16 +1353,33 @@ impl Files {
 		}
 	}
 
-	/// Closes the documents no block shows and no handle binds.
+	/// Whether document `d` holds text its file on disk does not.
+	fn unsaved(&self, d: &Doc) -> bool {
+		d.edited || d.restored || (d.answered() && self.client.dirty(d.id))
+	}
+
+	/// Closes the documents no block shows, no handle binds and no route to a
+	/// page waits for.
 	fn close_unused(&mut self) {
 		let Self {
-			client, lsp, blocks, handles, docs, doc_index, peeked, blame, editorconfigs, ..
+			client,
+			lsp,
+			routes,
+			blocks,
+			handles,
+			docs,
+			doc_index,
+			peeked,
+			blame,
+			editorconfigs,
+			..
 		} = self;
 		let before = docs.len();
 		docs.retain(|d| {
 			let used = blocks.iter().any(|s| s.doc == d.id)
 				|| handles.iter().any(|b| b.doc == Some(d.id))
-				|| *peeked == Some(d.id);
+				|| *peeked == Some(d.id)
+				|| routes.values().any(|r| r.doc == Some(d.id));
 			if !used {
 				client.close(d.id);
 				lsp.forget_doc(d.id);
@@ -1300,9 +1402,12 @@ impl Files {
 		let docs = &self.doc_index;
 		let live =
 			|owner: ReadOwner| !matches!(owner, ReadOwner::Document(id) if !docs.contains_key(&id));
-		self
+		for fetch in self
 			.fetches
-			.retain(|f| !matches!(f.what, Fetching::Read(owner, _) if !live(owner)));
+			.extract_if(.., |f| matches!(f.what, Fetching::Read(owner, _) if !live(owner)))
+		{
+			self.client.cancel_bytes(fetch.ticket);
+		}
 		self.io.retain(|(owner, _)| owner.is_none_or(live));
 	}
 

@@ -969,6 +969,17 @@ fn lift_items(app: &Tern, target: &Target) -> Vec<Item> {
 					}
 				},
 			));
+			#[cfg(wasm)]
+			if let Some(root) = app.session.files.root()
+				&& super::is_downloadable(root, rel)
+			{
+				let target = FileRef { host, path: root.abs(rel) };
+				v.push(item(
+					&stencil_i18n::tr!("files_carly.files_menu.download"),
+					Icon::Download,
+					move |app| crate::view::web_download::enqueue(app, vec![target.clone()]),
+				));
+			}
 			v.push(
 				item(
 					&stencil_i18n::tr!("files_carly.files_phone_acts.rename"),

@@ -131,7 +131,8 @@ pub fn font_size(app: &Tern) -> u16 {
 	}
 }
 
-/// Steps the focused view's font, or resets it when `by` is absent.
+/// Steps the focused view's font, or resets it (and a focused browser block's
+/// page zoom) when `by` is absent.
 pub fn step_font(app: &mut Tern, by: Option<i16>) {
 	let s = &app.session.settings;
 	if editor_active(app) {
@@ -142,6 +143,9 @@ pub fn step_font(app: &mut Tern, by: Option<i16>) {
 			.zoom_font(s.font_size.saturating_add_signed(step));
 	} else {
 		app.session.reset_font();
+		if let Some(id) = app.session.focus_id() {
+			app.session.set_page_zoom(id, 1.0);
+		}
 	}
 }
 
@@ -194,6 +198,10 @@ fn magnify(app: &mut Tern, phase: ScrollPhase, ev_scale: f32) {
 /// stays. A floating block
 /// that is not expanded resizes under the pinch instead (`pip`).
 pub fn magnify_page(app: &mut Tern, id: u64, ev: &mut Event) {
+	if super::browser::pinch_to_page_active(app) {
+		app.zoom.page = None;
+		return;
+	}
 	if ev.is_prevented() || (app.session.is_pip(id) && !app.pip.expanded_is(id)) {
 		return;
 	}

@@ -101,8 +101,8 @@ pub(crate) use self::{
 	convert::accent,
 	geometry::{contains_rounded, has_transform, map_rect, to_parent_content},
 	hit::{
-		client_rect, hit_below, hit_ink_covers_subtree, hit_test, hover_bounds, layout_client_rect,
-		map_hover_bounds, shows_moves, takes_pointer, to_local,
+		client_rect, hit_below, hit_ink_covers_subtree, hit_painted, hit_test, hover_bounds,
+		layout_client_rect, map_hover_bounds, overflow_clip, shows_moves, takes_pointer, to_local,
 	},
 };
 use crate::{

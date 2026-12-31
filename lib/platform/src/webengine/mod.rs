@@ -82,19 +82,24 @@ pub mod wpe;
 )]
 pub mod wpe_platform;
 
-use std::cell::{Cell, RefCell};
+use std::{
+	cell::{Cell, RefCell},
+	collections::HashMap,
+};
 
 use engine::Page;
 
+#[cfg(any(target_os = "macos", windows))]
+use crate::WebStore;
 #[cfg(target_os = "linux")]
 pub use crate::linux::web::present::Presenter;
 #[cfg(target_os = "macos")]
 pub use crate::mac::wpe::Presenter;
 #[cfg(windows)]
 pub use crate::win::wpe::Presenter;
-use crate::{ClipboardData, DSize, DVec2, WebViewId, WebViewLook, WebViewSnapshot};
-#[cfg(any(target_os = "macos", windows))]
-use crate::{WebProxy, WebStore};
+use crate::{
+	ClipboardData, DSize, DVec2, WebProxy, WebProxyProtocol, WebViewId, WebViewLook, WebViewSnapshot,
+};
 
 /// What erases a store's website data ([`Eraser::running`]): the engine
 /// loaded into this process, or the app's running `ABHost`.
@@ -236,12 +241,16 @@ pub fn origin_host(url: &str) -> Option<String> {
 	(host.parse::<std::net::Ipv4Addr>().is_err() && !host.is_empty()).then(|| host.to_owned())
 }
 
-/// A [`WebProxy`] a web view keeps, to make its page
-/// again elsewhere.
-#[cfg(any(target_os = "macos", windows))]
+/// A [`WebProxy`] kept: by a web view, to make its page again elsewhere, and
+/// by an engine, for each store it sent through one ([`Routes`]).
+#[derive(PartialEq, Eq)]
 pub struct KeptProxy {
 	/// [`WebProxy::realm`].
-	realm:    String,
+	realm:    Option<String>,
+	/// [`WebProxy::protocol`].
+	protocol: WebProxyProtocol,
+	/// [`WebProxy::host`].
+	host:     String,
 	/// [`WebProxy::port`].
 	port:     u16,
 	/// [`WebProxy::user`].
@@ -250,12 +259,13 @@ pub struct KeptProxy {
 	password: String,
 }
 
-#[cfg(any(target_os = "macos", windows))]
 impl KeptProxy {
 	/// Keeps `proxy`.
 	pub fn of(proxy: WebProxy<'_>) -> Self {
 		Self {
-			realm:    proxy.realm.to_owned(),
+			realm:    proxy.realm.map(str::to_owned),
+			protocol: proxy.protocol,
+			host:     proxy.host.to_owned(),
 			port:     proxy.port,
 			user:     proxy.user.to_owned(),
 			password: proxy.password.to_owned(),
@@ -265,11 +275,41 @@ impl KeptProxy {
 	/// The proxy kept.
 	pub fn get(&self) -> WebProxy<'_> {
 		WebProxy {
-			realm:    &self.realm,
+			realm:    self.realm.as_deref(),
+			protocol: self.protocol,
+			host:     &self.host,
 			port:     self.port,
 			user:     &self.user,
 			password: &self.password,
 		}
+	}
+}
+
+/// The proxies an engine's persistent stores load through, by directory: an
+/// engine sets a proxy on a whole store, which keeps it until told
+/// otherwise.
+#[derive(Default)]
+pub struct Routes(RefCell<HashMap<String, KeptProxy>>);
+
+impl Routes {
+	/// The store kept in `dir` loads through `proxy` from now on (`None`: as
+	/// the system does). Whether it did not already: the engine is to be told
+	/// then, and only then, since telling it may drop the connections of the
+	/// store's other pages.
+	pub fn change(&self, dir: &str, proxy: Option<WebProxy<'_>>) -> bool {
+		let mut routes = self.0.borrow_mut();
+		if routes.get(dir).map(KeptProxy::get) == proxy {
+			return false;
+		}
+		match proxy {
+			Some(proxy) => {
+				routes.insert(dir.to_owned(), KeptProxy::of(proxy));
+			},
+			None => {
+				routes.remove(dir);
+			},
+		}
+		true
 	}
 }
 
@@ -469,7 +509,30 @@ fn page_layout(moving: bool, current: (u32, u32, f64), css: DSize, scale: f64) -
 mod tests {
 	use stencil_math::DSize;
 
-	use super::{origin, origin_host, page_layout};
+	use super::{Routes, origin, origin_host, page_layout};
+	use crate::{WebProxy, WebProxyProtocol};
+
+	#[test]
+	fn a_store_changes_route_only_when_its_proxy_does() {
+		let routes = Routes::default();
+		let proxy = WebProxy {
+			realm:    None,
+			protocol: WebProxyProtocol::Http,
+			host:     "proxy.lan",
+			port:     7890,
+			user:     "",
+			password: "",
+		};
+		assert!(!routes.change("default", None), "a store starts out direct");
+		assert!(routes.change("default", Some(proxy)));
+		assert!(!routes.change("default", Some(proxy)), "another page of the store");
+		assert!(!routes.change("work", None), "stores route apart");
+		assert!(routes.change("default", Some(WebProxy { port: 7891, ..proxy })));
+		let socks = WebProxy { protocol: WebProxyProtocol::Socks5, port: 7891, ..proxy };
+		assert!(routes.change("default", Some(socks)), "the same port speaking another protocol");
+		assert!(routes.change("default", None), "the proxy was taken off");
+		assert!(!routes.change("default", None));
+	}
 
 	#[test]
 	fn a_moving_page_keeps_its_scale_until_its_box_changes() {

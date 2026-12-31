@@ -57,7 +57,8 @@ function parseArgs(argv) {
 const opts = parseArgs(process.argv.slice(1));
 
 process.env.NODE_ENV = 'production';
-app.commandLine.appendSwitch('force-device-scale-factor', '1');
+// On macOS the display decides the scale, as for the other apps.
+if (process.platform !== 'darwin') app.commandLine.appendSwitch('force-device-scale-factor', '1');
 // Linux: no `ozone-platform` here: Chromium picks the platform before this script runs, so the
 // switch would be ignored. With DISPLAY set and no WAYLAND_DISPLAY (Xvfb) it selects X11 on its own.
 if (opts.unthrottled) {

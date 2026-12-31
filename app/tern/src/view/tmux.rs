@@ -169,6 +169,7 @@ fn mount_overlay(ui: &mut Document, body: NodeId, host: u64, id: u64) -> Overlay
 	let slot = super::stage::TermSlot::default();
 	let grid = GridHandle::mount(ui, root, Rc::clone(&slot) as TermSource);
 	grid.with_grid(ui, |g, _| g.set_keyless(true));
+	super::chat_select::listen(ui, grid.root(), id);
 	// After the grid's own handlers (bubbling): its press already went to
 	// the surfaces or the mirror's cells.
 	ui.on_event(root, EventKind::PointerDown, move |doc, ev| {
@@ -497,10 +498,12 @@ impl Layer {
 	}
 }
 
-/// Host pane `pane` went out of sight at `now`: the programs of its shown
-/// overlays hear it once ([`surface::hide`]).
-pub(super) fn hide(layer: &mut Layer, pane: &mut Pane, now: f64) {
+/// Host pane `pane` went out of sight: the programs of its shown overlays
+/// hear it once ([`surface::hide`]). Without its tmux client (its host is
+/// lost) the overlays go, as in [`sync`].
+pub(super) fn hide(ui: &mut Document, layer: &mut Layer, pane: &mut Pane) {
 	let Some(tmux) = pane.tmux.as_mut() else {
+		layer.clear(ui);
 		return;
 	};
 	for overlay in &mut layer.overlays {
@@ -508,7 +511,7 @@ pub(super) fn hide(layer: &mut Layer, pane: &mut Pane, now: f64) {
 		if overlay.shown
 			&& let Some(term) = tmux.mirror_mut(overlay.id).and_then(|m| m.term.as_mut())
 		{
-			surface::hide(&mut overlay.surfaces, term, now);
+			surface::hide(&mut overlay.surfaces, term, ui.now);
 		}
 	}
 }

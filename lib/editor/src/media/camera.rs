@@ -1,6 +1,6 @@
-//! The image view's camera: where the image sits in the viewport and how
-//! big, and everything that moves it — zoom steps, fit, pinch, pans with a
-//! rubber band past the edges, flings, and spring flights between poses.
+//! The camera for images and slides: where the content sits in the viewport
+//! and how big, and everything that moves it — zoom steps, fit, pinch, pans
+//! with a rubber band past the edges, flings, and spring flights between poses.
 //!
 //! Coordinates: the viewport is the view's stage in CSS px, `(0, 0)` at its
 //! top-left; the image is in image px. A [`Pose`] maps one onto the other:
@@ -40,6 +40,10 @@ pub const MIN_ZOOM: f32 = 0.25;
 /// Largest margin around a fitted image (CSS px); smaller views use 3% of
 /// their shorter side, so a picture-in-picture glance stays full.
 const FIT_PAD: f32 = 16.0;
+/// Margin around a fitted page, in CSS px.
+const PAGE_PAD: f32 = 24.0;
+/// A page can magnify up to eight times its fitted size.
+const PAGE_MAX_ZOOM: f32 = 8.0;
 /// How far a pinch may stretch past the zoom range, as a factor, before it
 /// stops following the fingers (the rubber band of zoom).
 const PINCH_STRETCH: f32 = 1.35;
@@ -102,9 +106,18 @@ struct Drag {
 	start:  Vec2,
 }
 
+/// How the content fits the viewport and where its zoom range ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+	Image,
+	Page,
+}
+
 /// The camera (see the module docs).
 #[derive(Clone, Debug)]
 pub struct Camera {
+	/// Fit and zoom bounds for the content.
+	framing: Framing,
 	/// Image size (image px).
 	size:    Size,
 	/// `k` at 100%.
@@ -139,6 +152,7 @@ impl Camera {
 	/// fitting a viewport not measured yet.
 	pub const fn new(size: Size, unit: f32) -> Self {
 		Self {
+			framing: Framing::Image,
 			size,
 			unit,
 			view: Size::ZERO,
@@ -153,6 +167,11 @@ impl Camera {
 			smooth: false,
 			limit: false,
 		}
+	}
+
+	/// A page camera that zooms from Fit up to eight times Fit.
+	pub const fn for_page(size: Size) -> Self {
+		Self { framing: Framing::Page, smooth: true, ..Self::new(size, 1.0) }
 	}
 
 	/// Sets whether flights take the touch screen's smooth spring (.5, 0)
@@ -206,6 +225,13 @@ impl Camera {
 		}
 		let shift = Vec2::from((view - old) / 2.0);
 		let origin = self.pose.origin + shift;
+		if self.framing == Framing::Page {
+			// A resize changes both ends of a page's zoom range.
+			self.pose.origin = origin;
+			let pose = self.pose_at(self.pose.k, self.center());
+			self.jump(pose, pose.k == self.fit_k());
+			return;
+		}
 		self.pose.origin = self.clamp_origin(self.pose.k, origin);
 		if let Some(flight) = &mut self.flight {
 			flight.to.origin += shift;
@@ -261,30 +287,41 @@ impl Camera {
 		self.flight.is_some() || self.fling.is_some() || self.wheel.is_some()
 	}
 
-	/// The margin around a fitted image.
-	fn pad(&self) -> f32 {
-		(self.view.w.min(self.view.h) * 0.03).clamp(0.0, FIT_PAD)
-	}
-
-	/// `k` of Fit: contain within the padded viewport, never past 100%.
+	/// `k` of Fit: contain within the padded viewport, without enlarging images.
 	pub fn fit_k(&self) -> f32 {
-		let pad = self.pad() * 2.0;
-		let (w, h) = ((self.view.w - pad).max(1.0), (self.view.h - pad).max(1.0));
 		if self.size.w <= 0.0 || self.size.h <= 0.0 || self.view.w <= 0.0 || self.view.h <= 0.0 {
 			return self.unit;
 		}
-		(w / self.size.w).min(h / self.size.h).min(self.unit)
+		let short = self.view.w.min(self.view.h);
+		let pad = 2.0
+			* match self.framing {
+				Framing::Image => (short * 0.03).clamp(0.0, FIT_PAD),
+				Framing::Page => PAGE_PAD.min(short * 0.25),
+			};
+		let w = (self.view.w - pad).max(1.0);
+		let h = (self.view.h - pad).max(1.0);
+		let k = (w / self.size.w).min(h / self.size.h);
+		match self.framing {
+			Framing::Image => k.min(self.unit),
+			Framing::Page => k,
+		}
 	}
 
-	/// The smallest `k` a zoom may rest at: 25%, or Fit when that is
-	/// smaller.
+	/// The smallest `k` a zoom may rest at.
 	pub fn min_k(&self) -> f32 {
-		self.fit_k().min(MIN_ZOOM * self.unit)
+		let fit = self.fit_k();
+		match self.framing {
+			Framing::Image => fit.min(MIN_ZOOM * self.unit),
+			Framing::Page => fit,
+		}
 	}
 
-	/// The largest `k` (3200%).
+	/// The largest `k` a zoom may rest at.
 	pub fn max_k(&self) -> f32 {
-		MAX_ZOOM * self.unit
+		match self.framing {
+			Framing::Image => MAX_ZOOM * self.unit,
+			Framing::Page => PAGE_MAX_ZOOM * self.fit_k(),
+		}
 	}
 
 	/// The allowed origins on `axis` at scale `k`: one centered value when
@@ -470,6 +507,11 @@ impl Camera {
 		[self.fit_k(), self.unit]
 			.into_iter()
 			.any(|level| crosses(k, self.pose.k, level))
+	}
+
+	/// Whether a phased pinch is still active.
+	pub const fn pinching(&self) -> bool {
+		self.pinch.is_some()
 	}
 
 	/// The pinch ended: settles into bounds about `anchor`.

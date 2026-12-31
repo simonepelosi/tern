@@ -1,7 +1,8 @@
 /* Quick pickers (view/picker.rs) on the palette's glass: Change interface
    style, Go to directory, Insert path (anchored under the terminal cursor,
    the window not dimmed), Move pane to tab, and plugins' questions
-   (anchored over the focused pane, the window not dimmed). Paths:
+   (anchored over the focused pane, the window not dimmed, unless the plugin
+   places them like the palette). Paths:
    the parent dim, the name strong; fuzzy hits are tinted, not heavier. The
    card is the palette's .tn-cmdk and follows the font size with it
    (overlays.css); picker.rs places an anchored card over its zoom. */

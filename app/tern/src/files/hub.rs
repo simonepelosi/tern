@@ -99,7 +99,8 @@
 //! restored buffer (clean again if the disk already holds its text; in
 //! conflict if the disk changed since the journal's base). Buffers nobody
 //! shows linger: a clean one for [`LINGER`] (a window reconnecting picks it
-//! up), a dirty one until it is closed.
+//! up), a dirty one until it is closed. Restored text nobody changed or let go
+//! of ([`Request::Discard`]) stays when it is closed too: no user was asked.
 //!
 //! # Notes
 //!
@@ -121,17 +122,25 @@
 //! file keeps its text and the buffer its own, journaled and not saved,
 //! until a window saves or reverts it. A note that cannot be saved is
 //! journaled too.
+//! An image pasted into a note ([`Request::SaveNoteImage`]) is kept beside
+//! it as `<notes dir>/<id>-<n>.png`; the note links to it by that name, and
+//! [`Request::Bytes`] of `note:<name>` reads it. A note's images go with its
+//! file, whether its text still links to them or not; Save As first copies
+//! those the text links to (any note's) beside the new file, and fails when
+//! one cannot be copied. An image a window was told is kept is never lost to a
+//! Save As, whichever window asks for that: it waits for the images on their
+//! way, copies those not linked yet too, and the note takes no other meanwhile.
 //! [`Request::DeleteNote`] removes a note;
 //! Save As turns one into an ordinary file (the note file goes). A note
 //! whose deletion never arrived (its window's link was down and the window
 //! went away) is found once per hub lifetime by [`Hub::reconcile_notes`]:
 //! the daemon hands it the notes its first structure names, and note files
 //! nothing names, that are not open and were not written in the last
-//! [`ORPHAN_AGE`], go.
+//! [`ORPHAN_AGE`], go; so do images as old whose note file is gone.
 
 use std::{
 	borrow::Cow,
-	collections::{HashMap, VecDeque},
+	collections::{HashMap, HashSet, VecDeque},
 	io,
 	path::{Path, PathBuf},
 	sync::{
@@ -155,8 +164,9 @@ use super::{
 	disk::{self, Blocks},
 	journal,
 	wire::{
-		CHUNK, DISK, Disk, DiskChange, EntryKind, Error, GitBases, Meta, NOTE_PREFIX, REPLACE,
-		ReplaceError, ReplaceTarget, Reply, Request, SaveFailure, note_id,
+		CHUNK, DISK, Disk, DiskChange, EntryKind, Error, GitBases, MAX_NOTE_IMAGE_BYTES, Meta,
+		NOTE_PREFIX, REPLACE, ReplaceError, ReplaceTarget, Reply, Request, SaveFailure, image_owner,
+		is_note_image, linked_image, note_id,
 	},
 };
 use crate::{daemon::outbox::Outbox, pb};
@@ -581,51 +591,237 @@ impl Notes {
 	fn file(&self, id: &str) -> PathBuf {
 		self.dir.join(format!("{id}.md"))
 	}
+
+	/// The file a read of `path` by range means: a note (`note:<id>`), an
+	/// image kept with one (`note:<name>`), else the path itself. `None` for
+	/// any other `note:` path.
+	fn readable(&self, path: &str) -> Option<PathBuf> {
+		if let Some(id) = note_id(path) {
+			return Some(self.file(id));
+		}
+		match path.strip_prefix(NOTE_PREFIX) {
+			Some(name) => is_note_image(name).then(|| self.dir.join(name)),
+			None => Some(expand_home(path)),
+		}
+	}
 }
 
-/// Removes the note files (`<id>.md`) in `dir` whose id is not in `keep`
-/// and that were not written for `age`.
-fn remove_orphans(dir: &Path, keep: &[String], age: Duration) {
+/// Keeps `png` with note `id`, whose file is `note`, as `<id>-<n>.png`
+/// beside it (the first free `n`): the image's file name.
+fn save_note_image(note: &Path, id: &str, png: &[u8]) -> Result<String, Error> {
+	use std::io::Write as _;
+	if png.len() > MAX_NOTE_IMAGE_BYTES {
+		return Err(Error::TooLarge(png.len() as u64));
+	}
+	if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+		return Err(Error::Io(String::from("not a PNG image")));
+	}
+	let mut n = 1u64;
+	let (name, path, mut file) = loop {
+		let name = format!("{id}-{n}.png");
+		let path = note.with_file_name(&name);
+		match stencil_os::fs::private_files()
+			.write(true)
+			.create_new(true)
+			.open(&path)
+		{
+			Ok(file) => break (name, path, file),
+			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => n += 1,
+			Err(error) => return Err(error.into()),
+		}
+	};
+	// The note is looked for last: one deleted meanwhile takes no image,
+	// which nothing would remove.
+	let kept = file
+		.write_all(png)
+		.and_then(|()| file.sync_all())
+		.and_then(|()| std::fs::metadata(note));
+	drop(file);
+	if let Err(error) = kept {
+		if let Err(error) = std::fs::remove_file(&path) {
+			tracing::warn!(path = %path.display(), error = %error, "cannot remove unkept note image");
+		}
+		return Err(error.into());
+	}
+	Ok(name)
+}
+
+/// Copies the images kept in `notes` that `text` links to, and `others`,
+/// beside `target`, the file `text` is about to be written to: the copies
+/// made. A copy that fails, or another file with an image's name, undoes them
+/// all.
+fn copy_note_images(
+	notes: &Path,
+	text: &str,
+	others: &[String],
+	target: &Path,
+) -> Result<Vec<PathBuf>, Error> {
+	let targets = stencil_markdown::targets(text);
+	let mut names: Vec<&str> = targets.iter().filter_map(|t| linked_image(t)).collect();
+	names.extend(others.iter().map(String::as_str));
+	names.sort_unstable();
+	names.dedup();
+	let mut copies = Vec::new();
+	for name in names {
+		let to = target.with_file_name(name);
+		match copy_note_image(&notes.join(name), &to) {
+			Ok(true) => copies.push(to),
+			Ok(false) => {},
+			Err(error) => {
+				remove_copies(&copies);
+				return Err(error);
+			},
+		}
+	}
+	Ok(copies)
+}
+
+/// Copies kept image `from` to `to`, a new file with a new file's usual
+/// permissions; whether it made one. It does not when `to` holds the same
+/// already, nor when `from` is gone (the note shows it as missing, too).
+fn copy_note_image(from: &Path, to: &Path) -> Result<bool, Error> {
+	let mut image = match std::fs::File::open(from) {
+		Ok(image) => image,
+		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+		Err(error) => return Err(error.into()),
+	};
+	let mut copy = match std::fs::File::create_new(to) {
+		Ok(copy) => copy,
+		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+			if same_content(from, to) {
+				return Ok(false);
+			}
+			let name = to.file_name().unwrap_or_default().to_string_lossy();
+			return Err(Error::Io(stencil_i18n::tr!(
+				"cli.files_hub.a_different_file_has_the_images_name",
+				name = stencil_i18n::Arg::display(&name),
+			)));
+		},
+		Err(error) => return Err(error.into()),
+	};
+	let copied = io::copy(&mut image, &mut copy).and_then(|_| copy.sync_all());
+	drop(copy);
+	if let Err(error) = copied {
+		remove_copies(&[to.to_path_buf()]);
+		return Err(error.into());
+	}
+	Ok(true)
+}
+
+/// Whether `a` and `b` are both files holding the same bytes.
+fn same_content(a: &Path, b: &Path) -> bool {
+	let file = |path| disk::stat(path).ok().filter(|s| s.kind == EntryKind::File);
+	let (Some(one), Some(other)) = (file(a), file(b)) else {
+		return false;
+	};
+	one.size == other.size
+		&& matches!((disk::hash(a), disk::hash(b)), (Ok((_, a)), Ok((_, b))) if a == b)
+}
+
+/// Removes `copies`, made for a Save As that failed.
+fn remove_copies(copies: &[PathBuf]) {
+	for copy in copies {
+		if let Err(error) = std::fs::remove_file(copy) {
+			tracing::warn!(path = %copy.display(), error = %error, "cannot remove note image copy");
+		}
+	}
+}
+
+/// Removes note file `note`, then the images kept with it: in this order,
+/// as [`save_note_image`] looks for the note last. A note that cannot be
+/// removed keeps its images.
+fn remove_note(note: &Path) {
+	if remove_note_file(note)
+		&& let Some(dir) = note.parent()
+		&& let Some(id) = note.file_stem().and_then(|id| id.to_str())
+	{
+		remove_images(dir, |owner, _| owner == id);
+	}
+}
+
+/// Removes note file `note` alone; whether it is gone.
+fn remove_note_file(note: &Path) -> bool {
+	std::fs::remove_file(note)
+		.or_else(|error| match error.kind() {
+			io::ErrorKind::NotFound => Ok(()),
+			_ => Err(error),
+		})
+		.inspect_err(|error| {
+			tracing::warn!(path = %note.display(), error = %error, "cannot remove note");
+		})
+		.is_ok()
+}
+
+/// Removes the kept images in `dir` that `goes` says to, by their note's id
+/// and their file.
+fn remove_images(dir: &Path, goes: impl Fn(&str, &std::fs::DirEntry) -> bool) {
+	for (name, entry) in notes_dir_files(dir) {
+		if image_owner(&name).is_some_and(|owner| goes(owner, &entry))
+			&& let Err(error) = std::fs::remove_file(entry.path())
+		{
+			tracing::warn!(path = %entry.path().display(), error = %error, "cannot remove note image");
+		}
+	}
+}
+
+/// The files in notes folder `dir` with their names (none when it is
+/// missing).
+fn notes_dir_files(dir: &Path) -> Vec<(String, std::fs::DirEntry)> {
 	let entries = match std::fs::read_dir(dir) {
 		Ok(entries) => entries,
 		Err(error) => {
 			if error.kind() != io::ErrorKind::NotFound {
-				tracing::warn!(path = %dir.display(), error = %error, "cannot list orphan notes");
+				tracing::warn!(path = %dir.display(), error = %error, "cannot list notes");
 			}
-			return;
+			return Vec::new();
 		},
 	};
+	entries
+		.filter_map(|entry| {
+			let entry = entry
+				.inspect_err(|error| {
+					tracing::warn!(path = %dir.display(), error = %error, "cannot inspect note file");
+				})
+				.ok()?;
+			Some((entry.file_name().into_string().ok()?, entry))
+		})
+		.collect()
+}
+
+/// Removes the note files (`<id>.md`) in `dir` whose id is not in `keep`
+/// and that were not written for `age`, with their images, and the images
+/// as old whose note file is gone (a crash or a late write left them). The
+/// folder is listed twice however many go: for the notes, then for the images.
+fn remove_orphans(dir: &Path, keep: &[String], age: Duration) {
 	let now = std::time::SystemTime::now();
-	for entry in entries.filter_map(|entry| {
+	let old = |entry: &std::fs::DirEntry| {
 		entry
-			.inspect_err(|error| {
-				tracing::warn!(path = %dir.display(), error = %error, "cannot inspect orphan note");
-			})
-			.ok()
-	}) {
-		let path = entry.path();
-		let Some(id) = path
-			.file_name()
-			.and_then(|n| n.to_str())
-			.and_then(|n| n.strip_suffix(".md"))
-		else {
-			continue;
-		};
-		if keep.iter().any(|k| k == id) {
-			continue;
-		}
-		let old = entry
 			.metadata()
 			.and_then(|m| m.modified())
 			.inspect_err(|error| {
-				tracing::warn!(path = %path.display(), error = %error,
+				tracing::warn!(path = %entry.path().display(), error = %error,
 					"cannot read orphan note metadata");
 			})
-			.is_ok_and(|at| now.duration_since(at).is_ok_and(|d| d >= age));
-		if old && let Err(error) = std::fs::remove_file(&path) {
-			tracing::warn!(path = %path.display(), error = %error, "cannot remove orphan note");
+			.is_ok_and(|at| now.duration_since(at).is_ok_and(|d| d >= age))
+	};
+	let keep: HashSet<&str> = keep.iter().map(String::as_str).collect();
+	let mut gone = HashSet::new();
+	for (name, entry) in notes_dir_files(dir) {
+		if let Some(id) = name.strip_suffix(".md")
+			&& !keep.contains(id)
+			&& old(&entry)
+			&& remove_note_file(&entry.path())
+		{
+			gone.insert(id.to_owned());
 		}
 	}
+	remove_images(dir, |owner, entry| {
+		let missing = || {
+			let note = dir.join(format!("{owner}.md"));
+			note.try_exists().is_ok_and(|there| !there)
+		};
+		gone.contains(owner) || !keep.contains(owner) && old(entry) && missing()
+	});
 }
 
 /// The ids of every note path (`"note:<id>"`, quoted) in `text`: the
@@ -927,6 +1123,17 @@ enum Msg {
 		/// The buffers it concerns.
 		buffers:  Vec<Landed>,
 	},
+	/// A worker kept an image with a note, or failed to.
+	NoteImage {
+		/// The note.
+		handle: u64,
+		/// The connection asking.
+		conn:   u64,
+		/// Its request id.
+		id:     u64,
+		/// The image's file name.
+		result: Result<String, Error>,
+	},
 	/// Write what is not on disk yet, then say so.
 	Flush(Sender<Result<(), String>>),
 	/// Delete orphaned notes: every one but these ids.
@@ -959,9 +1166,9 @@ enum Msg {
 		version: u64,
 		/// The connection that saved.
 		conn:    u64,
-		/// It wrote the buffer's own file (not Save As).
-		own:     bool,
-		/// Save As: the new path.
+		/// Save As: the path asked for.
+		asked:   Option<String>,
+		/// Save As: the file written.
 		to:      Option<PathBuf>,
 		/// What happened.
 		result:  Result<(Rope, disk::Written), SaveFailure>,
@@ -1309,6 +1516,9 @@ struct Entry {
 	saved_text:  Option<Rope>,
 	/// Its text came from a journal.
 	restored:    bool,
+	/// A window changed that text, or its user let go of it
+	/// ([`Request::Discard`]): it closes as any other.
+	answered:    bool,
 	/// This user may not write the file.
 	read_only:   bool,
 	/// The disk change last reported and not resolved.
@@ -1319,6 +1529,13 @@ struct Entry {
 	saving:      bool,
 	/// Saves to run after it, one per destination.
 	save_next:   VecDeque<SaveRequest>,
+	/// The save running is a Save As of a note.
+	exporting:   bool,
+	/// Images workers are keeping with this note.
+	images_due:  usize,
+	/// Images kept with this note that no text of it linked to yet: their
+	/// windows' links are still on the way.
+	images_new:  Vec<String>,
 	/// It was saved while a rename was under way: its windows are told once
 	/// the text is where the file is.
 	unsaid:      bool,
@@ -1384,11 +1601,15 @@ impl Entry {
 			clean: Some(0),
 			saved_text: None,
 			restored: false,
+			answered: false,
 			read_only: false,
 			seen: None,
 			replicas: Vec::new(),
 			saving: false,
 			save_next: VecDeque::new(),
+			exporting: false,
+			images_due: 0,
+			images_new: Vec::new(),
 			unsaid: false,
 			attaching: 0,
 			checking: false,
@@ -1529,7 +1750,13 @@ impl Entry {
 			base:        self.disk,
 			over:        save.over,
 			create_dirs: save.create_dirs,
+			export:      None,
 		}
+	}
+
+	/// Whether a Save As of it runs or waits.
+	fn exports(&self) -> bool {
+		self.exporting || self.save_next.iter().any(|save| save.to.is_some())
 	}
 
 	/// What a window with `access` is told about it.
@@ -1576,6 +1803,10 @@ impl Entry {
 	) {
 		let before = self.note.is_none().then(|| self.rope.snapshot());
 		changes.apply(&mut self.rope);
+		if !self.images_new.is_empty() {
+			let text = self.rope.to_string();
+			self.images_new.retain(|name| !text.contains(name.as_str()));
+		}
 		if let Some(before) = before {
 			lsp.did_change(&self.path, version, &before, &changes, self.rope.snapshot());
 		}
@@ -1959,8 +2190,11 @@ impl State {
 				self.attached(handle, conn, replica, version, &path);
 				self.next_rename();
 			},
-			Msg::Saved { handle, version, conn, own, to, result } => {
-				self.saved(handle, version, conn, own, to, result);
+			Msg::NoteImage { handle, conn, id, result } => {
+				self.image_kept(handle, conn, id, result);
+			},
+			Msg::Saved { handle, version, conn, asked, to, result } => {
+				self.saved(handle, version, conn, asked, to, result);
 				self.next_rename();
 				self.end_flushes();
 			},
@@ -2195,9 +2429,10 @@ impl State {
 				self.take_back(handle, &Given { conn, id, base, was, replica, version, pending, text });
 			},
 			Request::Bytes { id, path, offset, len } => {
-				let note = note_id(&path).map(|id| self.notes.file(id));
+				let Some(path) = self.notes.readable(&path) else {
+					return sink.send(Reply::Failed { id, error: Error::Denied });
+				};
 				self.pool.run(move || {
-					let path = note.unwrap_or_else(|| expand_home(&path));
 					let result =
 						disk::read_range(&path, offset, len, CHUNK, |offset, bytes, size, last| {
 							sink.send(Reply::Bytes { id, offset, bytes: bytes.into(), size, last });
@@ -2251,7 +2486,13 @@ impl State {
 			},
 			Request::Revert { handle } => {
 				if self.may_edit(conn, handle) {
+					self.answer(handle);
 					self.check(handle, CheckKind::Revert(None));
+				}
+			},
+			Request::Discard { handle } => {
+				if self.may_edit(conn, handle) {
+					self.answer(handle);
 				}
 			},
 			Request::Reopen { handle, encoding } => {
@@ -2586,6 +2827,12 @@ impl State {
 					.is_some_and(|c| c.access == Access::Edit)
 				{
 					self.delete_note(&path);
+				}
+			},
+			Request::SaveNoteImage { id, path, png } => {
+				// Failed, not refused: the window waits for this request's end.
+				if let Err(error) = self.keep_image(conn, id, &path, png) {
+					sink.send(Reply::Failed { id, error });
 				}
 			},
 			Request::LspConfig { config } => {
@@ -3224,6 +3471,7 @@ impl State {
 		};
 		let version = entry.server.commit(changes.clone());
 		entry.apply(&self.lsp, version, origin, seq, changes.clone());
+		entry.answered = true;
 		self.broadcast_edit(handle, &Reply::Edited { handle, version, origin, seq, changes });
 	}
 
@@ -3370,14 +3618,77 @@ impl State {
 		}
 	}
 
-	/// Starts saving `handle` on a worker.
+	/// Keeps `png` with note `path` (`note:<id>`) on a worker, for request `id`
+	/// of `conn`: [`Self::image_kept`] answers it. Refuses one for a note no
+	/// window has open, or one a Save As turns into a file.
+	fn keep_image(&mut self, conn: u64, id: u64, path: &str, png: Bytes) -> Result<(), Error> {
+		let edits = self
+			.conns
+			.get(&conn)
+			.is_some_and(|c| c.access == Access::Edit);
+		let note = note_id(path).filter(|_| edits).ok_or(Error::Denied)?;
+		let open = self
+			.files
+			.iter_mut()
+			.find(|(_, e)| e.note.as_deref() == Some(note));
+		let (&handle, entry) = open.ok_or(Error::NotFound)?;
+		if entry.exports() {
+			return Err(Error::Io(String::from("the note is being saved as a file")));
+		}
+		entry.images_due += 1;
+		let (note, file, tx) = (note.to_owned(), self.notes.file(note), self.tx.clone());
+		self.pool.run(move || {
+			let result = save_note_image(&file, &note, &png).inspect_err(|error| {
+				tracing::warn!(path = %file.display(), error = %error, "cannot keep note image");
+			});
+			let _ = tx.send(Msg::NoteImage { handle, conn, id, result });
+		});
+		Ok(())
+	}
+
+	/// A worker kept an image with note `handle` for request `id` of `conn`, or
+	/// failed to; a Save As may have waited for it.
+	fn image_kept(&mut self, handle: u64, conn: u64, id: u64, result: Result<String, Error>) {
+		let mut next = None;
+		if let Some(entry) = self.files.get_mut(&handle) {
+			entry.images_due -= 1;
+			if let Ok(name) = &result {
+				entry.images_new.push(name.clone());
+			}
+			if entry.images_due == 0
+				&& !entry.saving
+				&& entry.loading.is_none()
+				&& self.renames.is_empty()
+			{
+				next = entry.save_next.pop_front();
+			}
+		}
+		self.send(conn, match result {
+			Ok(name) => Reply::NoteImage { id, name },
+			Err(error) => Reply::Failed { id, error },
+		});
+		if let Some(save) = next {
+			self.start_save(handle, save);
+		}
+	}
+
+	/// Starts saving `handle` on a worker; a note's Save As once the images on
+	/// their way are kept ([`Self::image_kept`]).
 	fn start_save(&mut self, handle: u64, save: SaveRequest) {
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
+		let exports = save.to.is_some() && entry.note.is_some();
+		if exports && entry.images_due > 0 {
+			entry.save_next.push_front(save);
+			return;
+		}
 		entry.saving = true;
+		entry.exporting = exports;
 		entry.save_at = None;
-		let job = entry.save_job(&save);
+		let mut job = entry.save_job(&save);
+		job.export =
+			exports.then(|| Export { notes: self.notes.dir.clone(), new: entry.images_new.clone() });
 		let (version, conn, tx) = (entry.version(), save.conn, self.tx.clone());
 		self.pool.run(move || {
 			let (to, result) = match job.run() {
@@ -3396,25 +3707,27 @@ impl State {
 					(None, Err(error))
 				},
 			};
-			let _ = tx.send(Msg::Saved { handle, version, conn, own: job.same, to, result });
+			let _ = tx.send(Msg::Saved { handle, version, conn, asked: save.to, to, result });
 		});
 	}
 
-	/// A save finished: the buffer is clean at `version` (moved to `to`
-	/// for Save As), or the saving window learns why not.
+	/// A save finished: the buffer is clean at `version` (moved to `to` for a
+	/// Save As, `asked` by that name), or the saving window learns why not.
 	fn saved(
 		&mut self,
 		handle: u64,
 		version: u64,
 		conn: u64,
-		own: bool,
+		asked: Option<String>,
 		to: Option<PathBuf>,
 		result: Result<(Rope, disk::Written), SaveFailure>,
 	) {
+		let own = asked.is_none();
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
 		entry.saving = false;
+		entry.exporting = false;
 		match result {
 			Ok((text, written)) => {
 				tracing::debug!(id = handle, path = %to.as_ref().unwrap_or(&entry.path).display(),
@@ -3459,17 +3772,26 @@ impl State {
 					let note = entry.note.take().is_some();
 					if note {
 						entry.save_at = None;
+						// Deleting the note meanwhile does not mean the new file.
+						entry.delete = false;
 					}
-					// Saved As a file of its own: the note is gone, except the
-					// other text of a conflict.
-					if note && !disputed {
-						let note = from.clone();
+					if note {
+						entry.images_new.clear();
+						// Typed while it was written: its links are copied too.
+						let late = (!entry.is_clean()).then(|| entry.rope.snapshot());
+						let (dir, note, to) = (self.notes.dir.clone(), from.clone(), to.clone());
 						self.pool.run(move || {
-							if let Err(error) = std::fs::remove_file(&note)
-								&& error.kind() != io::ErrorKind::NotFound
+							if let Some(late) = late
+								&& let Err(error) = copy_note_images(&dir, &late.to_string(), &[], &to)
 							{
 								tracing::warn!(path = %note.display(), error = %error,
-									"cannot remove exported note");
+									"note kept: an image linked late cannot be copied");
+								return;
+							}
+							// Saved As a file of its own: the note is gone, except
+							// the other text of a conflict.
+							if !disputed {
+								remove_note(&note);
 							}
 						});
 					}
@@ -3515,9 +3837,21 @@ impl State {
 				if self.journals.is_some() {
 					entry.journal_at = Some(Instant::now());
 				}
-				self.broadcast(handle, &Reply::SaveFailed { handle, failure });
+				self.broadcast(handle, &Reply::SaveFailed { handle, to: None, failure });
 			},
-			Err(failure) => self.send(conn, Reply::SaveFailed { handle, failure }),
+			Err(failure) => {
+				// A failed Save As took the place of the note's own save, still
+				// due.
+				if !own
+					&& entry.note.is_some()
+					&& !entry.disputed()
+					&& !entry.is_clean()
+					&& entry.save_next.is_empty()
+				{
+					entry.save_next.push_back(SaveRequest::auto());
+				}
+				self.send(conn, Reply::SaveFailed { handle, to: asked, failure });
+			},
 		}
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
@@ -3592,7 +3926,9 @@ impl State {
 		}
 		let reply = match entry.clean.zip(entry.disk) {
 			Some((version, disk)) => Reply::Saved { handle, version, disk },
-			None => Reply::SaveFailed { handle, failure: SaveFailure::Error(Error::NotFound) },
+			None => {
+				Reply::SaveFailed { handle, to: None, failure: SaveFailure::Error(Error::NotFound) }
+			},
 		};
 		self.broadcast(handle, &reply);
 	}
@@ -3608,7 +3944,11 @@ impl State {
 		for save in std::mem::take(&mut entry.save_next) {
 			let reply = match saved {
 				Some((version, disk)) if save.to.is_none() => Reply::Saved { handle, version, disk },
-				_ => Reply::SaveFailed { handle, failure: SaveFailure::Error(Error::NotFound) },
+				_ => Reply::SaveFailed {
+					handle,
+					to: save.to,
+					failure: SaveFailure::Error(Error::NotFound),
+				},
 			};
 			self.send(save.conn, reply);
 		}
@@ -3851,7 +4191,7 @@ impl State {
 		self.rekey(handle, to, gives_way);
 		if let Some(failure) = failed {
 			// Said to be saved or about to be: it is not, there.
-			self.broadcast(handle, &Reply::SaveFailed { handle, failure });
+			self.broadcast(handle, &Reply::SaveFailed { handle, to: None, failure });
 		}
 		// The file may hold something else by now, and what was heard of the
 		// old path meant this rename.
@@ -4025,7 +4365,7 @@ impl State {
 				tracing::warn!(id = handle, path = %entry.path.display(), error = %error,
 					"cannot check file changes");
 				let failure = SaveFailure::Error(error);
-				self.broadcast(handle, &Reply::SaveFailed { handle, failure });
+				self.broadcast(handle, &Reply::SaveFailed { handle, to: None, failure });
 			},
 		}
 		let Some(entry) = self.files.get_mut(&handle) else {
@@ -4104,8 +4444,16 @@ impl State {
 		});
 	}
 
+	/// `handle`'s user does not save its unsaved text.
+	fn answer(&mut self, handle: u64) {
+		if let Some(entry) = self.files.get_mut(&handle) {
+			entry.answered = true;
+		}
+	}
+
 	/// Connection `conn` closed its copy `replica` of `handle`: the last
-	/// window closing it drops the buffer, unless its text was `unseen`.
+	/// window closing it drops the buffer, unless it holds unsaved text nobody
+	/// was asked about: `unseen` there, or restored.
 	///
 	/// An older window names no copy (0): all it shows go. One on its way may
 	/// be a later one it still wants, so it stays, but does not keep the buffer
@@ -4114,9 +4462,9 @@ impl State {
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
-		// Nobody was asked about unsaved changes the window did not show, so the
-		// buffer lingers.
-		let mut early = unseen;
+		// Nobody was asked about unsaved changes the window did not show, nor
+		// about restored ones no window changed or let go of: the buffer lingers.
+		let mut unasked = unseen || entry.restored && !entry.answered;
 		if replica == 0 {
 			entry.replicas.retain(|r| r.conn != Some(conn));
 			for r in &mut entry.replicas {
@@ -4132,7 +4480,7 @@ impl State {
 			};
 			// Not live yet, it lacks what changed since its text was sent.
 			let gone = entry.replicas.remove(at);
-			early |= gone.conn.is_none() && gone.sent != Some((entry.version(), entry.is_clean()));
+			unasked |= gone.conn.is_none() && gone.sent != Some((entry.version(), entry.is_clean()));
 			if let Some(waiters) = &mut entry.loading {
 				waiters.retain(|w| w.replica != replica);
 			}
@@ -4148,15 +4496,15 @@ impl State {
 			if !entry.saving {
 				self.start_save(handle, SaveRequest::auto());
 			}
-		} else if last && !early && !entry.saving {
+		} else if last && !unasked && !entry.saving {
 			self.drop_entry(handle);
 		} else if !entry.shown() && entry.idle_since.is_none() {
 			entry.idle_since = Some(Instant::now());
 		}
 	}
 
-	/// Deletes note `path` (`note:<id>`): its buffer and its file, once a
-	/// load or save of it is done.
+	/// Deletes note `path` (`note:<id>`): its buffer, its file and its
+	/// images, once a load or save of it is done.
 	fn delete_note(&mut self, path: &str) {
 		let Some(id) = note_id(path) else {
 			return;
@@ -4175,19 +4523,13 @@ impl State {
 			Some((handle, false)) => self.delete_now(handle),
 			None => {
 				let file = self.notes.file(id);
-				self.pool.run(move || {
-					if let Err(error) = std::fs::remove_file(&file)
-						&& error.kind() != io::ErrorKind::NotFound
-					{
-						tracing::warn!(path = %file.display(), error = %error, "cannot delete note");
-					}
-				});
+				self.pool.run(move || remove_note(&file));
 			},
 		}
 	}
 
-	/// Deletes, on a worker, the note files not in `keep`, not open and
-	/// left alone for [`ORPHAN_AGE`] (the first call only).
+	/// Deletes, on a worker, the notes not in `keep`, not open and left
+	/// alone for [`ORPHAN_AGE`] ([`remove_orphans`]; the first call only).
 	fn reconcile(&mut self, mut keep: Vec<String>) {
 		if std::mem::replace(&mut self.reconciled, true) {
 			return;
@@ -4199,22 +4541,17 @@ impl State {
 			.run(move || remove_orphans(&dir, &keep, ORPHAN_AGE));
 	}
 
-	/// Forgets note `handle` and removes its file.
+	/// Forgets note `handle` and removes its file and its images.
 	fn delete_now(&mut self, handle: u64) {
 		let Some(entry) = self.files.get(&handle) else {
 			return;
 		};
 		let file = entry.path.clone();
 		let reply = Outside::Deleted.reply(handle, entry.version());
+		self.say_saves(handle, false);
 		self.broadcast(handle, &reply);
 		self.drop_entry(handle);
-		self.pool.run(move || {
-			if let Err(error) = std::fs::remove_file(&file)
-				&& error.kind() != io::ErrorKind::NotFound
-			{
-				tracing::warn!(path = %file.display(), error = %error, "cannot delete open note");
-			}
-		});
+		self.pool.run(move || remove_note(&file));
 	}
 
 	/// Forgets `handle` and its journal.
@@ -4652,11 +4989,21 @@ struct SaveJob {
 	create_dirs: bool,
 	/// The buffer is a note's: no window showed that its file is read-only.
 	note:        bool,
+	/// Save As of a note: the images that go with the text.
+	export:      Option<Export>,
+}
+
+/// The images a note's Save As copies beside the new file.
+struct Export {
+	/// The notes folder, where those its text links to are.
+	notes: PathBuf,
+	/// Those kept with it that nothing links to yet ([`Entry::images_new`]).
+	new:   Vec<String>,
 }
 
 impl SaveJob {
-	/// Checks the disk did not change unseen, then writes: the file
-	/// written and how.
+	/// Checks the disk did not change unseen, copies a note's images, then
+	/// writes: the file written and how.
 	fn run(&self) -> Result<(PathBuf, disk::Written), SaveFailure> {
 		let _span = tracing::debug_span!("file_save", path = %self.path.display(),
 			bytes = self.rope.len())
@@ -4694,8 +5041,24 @@ impl SaveJob {
 			}
 		}
 		let target = disk::target(&self.path).map_err(failed)?;
+		let copies = match &self.export {
+			// The hub's own folder: a file there would go as an orphan.
+			Some(Export { notes, .. })
+				if target.parent() == dunce::canonicalize(notes).ok().as_deref() =>
+			{
+				return Err(SaveFailure::Error(Error::Denied));
+			},
+			Some(Export { notes, new }) => {
+				copy_note_images(notes, &self.rope.to_string(), new, &target)
+					.map_err(SaveFailure::Error)?
+			},
+			None => Vec::new(),
+		};
 		let written =
-			disk::save(&target, encoding::encode(&self.rope, &self.text)).map_err(failed)?;
+			disk::save(&target, encoding::encode(&self.rope, &self.text)).map_err(|error| {
+				remove_copies(&copies);
+				failed(error)
+			})?;
 		Ok((target, written))
 	}
 }
@@ -4912,6 +5275,194 @@ mod tests {
 	/// A disk state told apart by `n`.
 	fn at(n: u64) -> Disk {
 		Disk { mtime: n.try_into().unwrap(), size: n, inode: n, hash: n }
+	}
+
+	/// A hub's state in `dir` with windows 1 and 2, what each hears, what its
+	/// workers report, and buffer 42 of note `one`, holding `text`. Nothing is
+	/// done with a report until the test hands it over ([`report`]).
+	fn noted(dir: &Path, text: &str) -> (State, [flume::Receiver<Reply>; 2], flume::Receiver<Msg>) {
+		let notes = Notes { dir: dir.join("notes"), temporary: false };
+		std::fs::create_dir_all(&notes.dir).unwrap();
+		std::fs::create_dir_all(dir.join("out")).unwrap();
+		let path = notes.file("one");
+		std::fs::write(&path, text).unwrap();
+		let (tx, reports) = flume::unbounded();
+		let mut state = State::new(tx, Pool::start(1).unwrap(), None, None, notes);
+		let mut entry = Entry::new(path.clone(), Rope::from(text), TextMeta::default());
+		entry.note = Some(String::from("one"));
+		let (stat, hash) = super::disk::hash(&path).unwrap();
+		entry.disk = Some(stat.disk(hash));
+		let heard = [1, 2].map(|conn| {
+			let (tx, replies) = flume::unbounded();
+			let sink = Sink::Values(Arc::new(move |r| {
+				let _ = tx.send(r);
+			}));
+			state.handle(Msg::Join(conn, Access::Edit, sink));
+			entry.replicas.push(Replica {
+				id:      conn,
+				conn:    Some(conn),
+				opening: None,
+				sent:    None,
+				seq:     0,
+			});
+			replies
+		});
+		state.files.insert(42, entry);
+		state.paths.insert(path, 42);
+		(state, heard, reports)
+	}
+
+	/// Hands `state` the next report of its workers.
+	fn report(state: &mut State, reports: &flume::Receiver<Msg>) {
+		let patience = std::time::Duration::from_secs(10);
+		state.handle(reports.recv_timeout(patience).expect("a report"));
+	}
+
+	/// Window `conn` pastes an image into note `one` as request `id`.
+	fn paste(state: &mut State, conn: u64, id: u64) {
+		let mut png = Vec::new();
+		let dot = [stencil_color::Rgba8::new(0, 0, 0, 255)];
+		stencil_image::encode_png(1, 1, &dot, &mut png).unwrap();
+		let path = String::from("note:one");
+		state.handle(Msg::Request(conn, Request::SaveNoteImage { id, path, png: png.into() }));
+	}
+
+	/// Window `conn` saves the note, as the file `to` if any.
+	fn save(state: &mut State, conn: u64, to: Option<&Path>) {
+		let to = to.map(|to| to.to_str().unwrap().to_owned());
+		state.handle(Msg::Request(conn, Request::Save {
+			handle: 42,
+			version: 0,
+			to,
+			over: None,
+			create_dirs: false,
+		}));
+	}
+
+	/// Window `conn` types `text` at the note's start, its `seq`th edit, over
+	/// `base`.
+	fn type_first(state: &mut State, conn: u64, (seq, base): (u64, u64), text: &str) {
+		let len = state.files[&42].rope.len();
+		let changes = stencil_textbuf::ChangeSet::insert(len, 0, text);
+		state.handle(Msg::Request(conn, Request::Edit { handle: 42, base, seq, changes }));
+	}
+
+	/// The names in `dir`, sorted.
+	fn names(dir: &Path) -> Vec<String> {
+		let mut names: Vec<String> = std::fs::read_dir(dir)
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+			.collect();
+		names.sort();
+		names
+	}
+
+	/// An image another window was told is kept is beside the file Save As
+	/// writes, whether that window's link came before, after or not at all; the
+	/// note takes none while the Save As waits or runs.
+	#[test]
+	fn save_as_keeps_every_image_a_window_was_told_is_kept() {
+		for linked in [true, false] {
+			let tmp = tempfile::tempdir().unwrap();
+			let out = dunce::canonicalize(tmp.path()).unwrap().join("out");
+			let (mut state, [_, other], reports) = noted(tmp.path(), "Look");
+			paste(&mut state, 2, 5);
+			save(&mut state, 1, Some(&out.join("kept.md")));
+			assert!(!state.files[&42].saving, "it waits for the image on its way");
+			paste(&mut state, 2, 6);
+			report(&mut state, &reports);
+			assert!(state.files[&42].saving);
+			paste(&mut state, 2, 7);
+			if linked {
+				type_first(&mut state, 2, (1, 0), "![](one-1.png)");
+			}
+			report(&mut state, &reports);
+			state.pool.finish();
+
+			let answers: Vec<(u64, bool)> = other
+				.try_iter()
+				.filter_map(|reply| match reply {
+					Reply::NoteImage { id, name } => Some((id, name == "one-1.png")),
+					Reply::Failed { id, .. } => Some((id, false)),
+					_ => None,
+				})
+				.collect();
+			assert_eq!(answers, [(6, false), (5, true), (7, false)]);
+			assert_eq!(names(&out), ["kept.md", "one-1.png"]);
+			assert_eq!(state.files[&42].path, out.join("kept.md"));
+			assert!(names(&tmp.path().join("notes")).is_empty());
+		}
+	}
+
+	/// A link typed while Save As writes the file is not in that file yet, but
+	/// its image is beside it.
+	#[test]
+	fn save_as_copies_an_image_linked_while_it_writes() {
+		let tmp = tempfile::tempdir().unwrap();
+		let out = tmp.path().join("out");
+		let (mut state, _heard, reports) = noted(tmp.path(), "Look");
+		paste(&mut state, 1, 5);
+		report(&mut state, &reports);
+		// Linked, and the link deleted again.
+		type_first(&mut state, 1, (1, 0), "![](one-1.png)");
+		let len = state.files[&42].rope.len();
+		let changes = stencil_textbuf::ChangeSet::delete(len, 0.."![](one-1.png)".len());
+		state.handle(Msg::Request(1, Request::Edit { handle: 42, base: 1, seq: 2, changes }));
+		save(&mut state, 1, Some(&out.join("kept.md")));
+		type_first(&mut state, 2, (1, 2), "![](one-1.png)");
+		report(&mut state, &reports);
+		state.pool.finish();
+		assert_eq!(std::fs::read_to_string(out.join("kept.md")).unwrap(), "Look");
+		assert_eq!(names(&out), ["kept.md", "one-1.png"]);
+		assert!(names(&tmp.path().join("notes")).is_empty());
+	}
+
+	/// A Save As asked while the note saves itself runs though the window saves
+	/// the note too, and its failure names it.
+	#[test]
+	fn a_queued_save_as_outlives_an_ordinary_save() {
+		let tmp = tempfile::tempdir().unwrap();
+		let missing = tmp.path().join("missing/kept.md");
+		let (mut state, [heard, _], reports) = noted(tmp.path(), "Look");
+		type_first(&mut state, 1, (1, 0), "x");
+		for to in [None, Some(missing.as_path()), None] {
+			save(&mut state, 1, to);
+		}
+		for _ in 0..3 {
+			report(&mut state, &reports);
+		}
+		let answers: Vec<Option<String>> = heard
+			.try_iter()
+			.filter_map(|reply| match reply {
+				Reply::Saved { .. } => Some(None),
+				Reply::SaveFailed { to, .. } => Some(to),
+				_ => None,
+			})
+			.collect();
+		let failed = missing.to_str().unwrap().to_owned();
+		assert_eq!(answers, [None, Some(failed), None]);
+		assert!(!state.files[&42].saving);
+	}
+
+	/// Save As into the notes folder is refused: Tern would remove the file as
+	/// a note nothing names.
+	#[test]
+	fn a_note_is_not_saved_as_a_file_among_the_notes() {
+		let tmp = tempfile::tempdir().unwrap();
+		let (mut state, [heard, _], reports) = noted(tmp.path(), "Look");
+		for name in ["one.md", "kept.md"] {
+			save(&mut state, 1, Some(&tmp.path().join("notes").join(name)));
+			report(&mut state, &reports);
+			let refused = heard.try_iter().any(|reply| {
+				matches!(reply, Reply::SaveFailed {
+					to: Some(_),
+					failure: SaveFailure::Error(Error::Denied),
+					..
+				})
+			});
+			assert!(refused, "{name}");
+		}
+		assert_eq!(names(&tmp.path().join("notes")), ["one.md"]);
 	}
 
 	/// However a rename ends for a buffer, the save it held back is answered
@@ -5591,7 +6142,7 @@ mod tests {
 		assert_eq!(kept, [true, true, false]);
 	}
 
-	/// The hub restarts with a file's unsaved text, and the window closes the
+	/// The hub restores a file's unsaved text, and the window closes the
 	/// file before it hears of it there: text it had shown, and so asked about,
 	/// goes, also when it was reading the file again, and whether the hub hears
 	/// of the close before it knows the text went out or after; text that had
@@ -5614,6 +6165,8 @@ mod tests {
 				}
 				let mut hub = Stepped::new(true);
 				hub.restores(&file, SHOWN + 1);
+				let entry = hub.state.files.get_mut(&(SHOWN + 1)).expect("held");
+				entry.restored = true;
 				window.in_process(LOCAL, &hub.hub);
 				if again {
 					window.resync(doc);

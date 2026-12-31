@@ -50,6 +50,29 @@ array: `git_blocks.blocks[]` contains each block's `id`, `focused`, `repo`,
 `repo.head` and repository counts for opening/loading; `repo.open.error`
 reports open-file errors. `repo` can be null before the repository opens.
 
+## Reviewing a branch from a shell
+
+`tern review [--base REF] [--name NAME] [--focus] [DIR]` opens Tern's review
+of the branch checked out in DIR (default the current directory) against REF,
+in a new tab of the session showing the command. Without `--base` it uses the
+branch's default base branch, as the Branch widget does. `--name` names the
+tab; without `--focus` the tab stays in the background and the shown session,
+tab and focus stay as they are. `--window KEY` opens it in that window's shown
+session instead.
+
+The command answers once Git compared the branch checked out now with its
+base. An unknown base, or one sharing no history with the branch, fails and
+leaves an open review as it was.
+
+An open review of the same branch in the window is reused: its base and name
+change instead of opening another tab. The checkout must be on a branch, not a
+detached HEAD. A window must show the command or be named by `--window`;
+without one the command fails.
+
+```text
+$ tern review --base main --name "Feature" --focus /path/to/checkout
+```
+
 ## Graph and selection
 
 | Command | Does |

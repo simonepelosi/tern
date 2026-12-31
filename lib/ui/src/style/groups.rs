@@ -281,6 +281,7 @@ const GROUPS: &[&[Property]] = {
 			P::TextWrap,
 			P::TextFit,
 			P::TextTransform,
+			P::StencilHiddenText,
 			P::TabSize,
 			P::BorderCollapse,
 			P::TextDecorationSkipInk,

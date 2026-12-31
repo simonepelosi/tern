@@ -59,8 +59,8 @@ const MAX_STEPS: usize = 20;
 const WAVE_FRAME_MS: f64 = 80.0;
 /// How fast a wave's drawn level follows the sent one (time constant, ms).
 const WAVE_EASE_MS: f64 = 90.0;
-/// How often a swinging wave repaints, ms: 30 Hz, the paced motion rate.
-const WAVE_REPAINT_MS: f64 = 1000.0 / 30.0;
+/// Swinging waves wake on the same grid as paced repaints.
+const WAVE_REPAINT_HZ: f64 = 30.0;
 /// A drawn level at or below this is silence: dots, and no more frames.
 const WAVE_REST: f32 = 0.002;
 /// Maximum static waveform peaks accepted on a `wave` meter.
@@ -779,7 +779,7 @@ impl Painted for Wave {
 				.fill(gfx::Rect::new(x, mid - h / 2.0, row.bar, h), radii, &paint);
 		}
 		if running && (self.level > 0.0 || shown > WAVE_REST) && cx.in_view(cx.content) {
-			cx.request_frame_at(cx.now + WAVE_REPAINT_MS);
+			cx.request_frame_at(stencil_ui::anim::grid_after(cx.now, WAVE_REPAINT_HZ));
 		}
 	}
 }

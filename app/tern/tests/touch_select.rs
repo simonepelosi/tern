@@ -7,8 +7,13 @@
 
 use serde_json::json;
 use stencil_harness::{Session, Viewport};
+use stencil_image::{Format, Limits, decode};
 use stencil_math::{Rect, Vec2};
-use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton, PointerType, css::Property};
+use stencil_ui::{
+	InputEvent, Modifiers, Pointer, PointerButton, PointerType, Tag,
+	color::{Rgb8, Rgba},
+	css::{Keyword, Property},
+};
 use stencil_window::{Doc, Json};
 use tern::{session, settings::Settings, view::Tern};
 
@@ -423,6 +428,193 @@ fn tap(session: &mut Session<Tern>, selector: &str) {
 fn tap_at(session: &mut Session<Tern>, x: f32, y: f32) {
 	run(session, &format!("touch tap 1 {x} {y}"));
 	run(session, "wait 300");
+}
+
+#[test]
+fn a_phone_chat_can_return_from_less_than_a_screen_back_and_follow_output() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	let play = "surface-play \"goldens/fixtures/omp-scrollback.jsonl\"";
+	run(&mut session, &format!("{play} until s:1#134"));
+	let at_end = |s: &mut Session<Tern>| s.app().ui.query_all(".tv.scrolled").unwrap().is_empty();
+	assert!(at_end(&mut session));
+	run(&mut session, "scroll 10");
+	run(&mut session, "wait 500");
+	assert!(!at_end(&mut session));
+	assert_tappable(&mut session, ".tv-back");
+	tap(&mut session, ".tv-back");
+	run(&mut session, &format!("{play} from s:1#134 until s:1#138"));
+	run(&mut session, "wait 800");
+	assert!(at_end(&mut session), "the tap reached the live end");
+	run(&mut session, &format!("{play} from s:1#138 until s:1#141"));
+	assert!(at_end(&mut session), "the view followed the reply");
+}
+
+/// The button leaves where it stood instead of dropping onto the composer
+/// while still visible, and once gone takes no taps.
+#[test]
+fn a_phone_chats_latest_button_fades_out_above_the_composer() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = scrolled_back(&dir);
+	let rect = |s: &mut Session<Tern>, selector: &str| {
+		let ui = &s.app().ui;
+		ui.rect_now(ui.query_all(selector).unwrap()[0]).raw()
+	};
+	let opacity = |s: &mut Session<Tern>| {
+		let ui = &s.app().ui;
+		let button = ui.query_all(".tv-back").unwrap()[0];
+		let style = &ui.node(button).style().computed;
+		style.number(Property::Opacity).unwrap_or(1.0)
+	};
+	let button = rect(&mut session, ".tv-back");
+	let dock = rect(&mut session, ".tv-dock");
+	assert!(dock.h > 40.0 && button.bottom() <= dock.y, "shown above the composer");
+	let at = button.center();
+	run(&mut session, &format!("touch tap 1 {} {}", at.x, at.y));
+	let left = (0..200).any(|_| {
+		run(&mut session, "wait 8");
+		session
+			.app()
+			.ui
+			.query_all(".tv-back.scrolled")
+			.unwrap()
+			.is_empty()
+	});
+	assert!(left, "the tap reached the live end");
+	assert!(opacity(&mut session) > 0.5, "it fades instead of vanishing");
+	for _ in 0..12 {
+		assert_eq!(rect(&mut session, ".tv-back"), button, "it fades where it stood");
+		run(&mut session, "wait 16");
+	}
+	assert!(opacity(&mut session) < 0.01, "it is gone");
+	let ui = &session.app().ui;
+	let hit = ui.hit_test(at.x, at.y).expect("the transcript");
+	assert!(ui.closest(hit, ".tv-back").is_none(), "nothing unseen takes the tap");
+}
+
+/// A phone chat scrolled back, so its button to the newest message shows.
+fn scrolled_back(dir: &tempfile::TempDir) -> Session<Tern> {
+	let mut session = phone(dir);
+	run(&mut session, "surface-play \"goldens/fixtures/omp-scrollback.jsonl\" until s:1#134");
+	run(&mut session, "scroll 10");
+	run(&mut session, "wait 500");
+	session
+}
+
+/// The button's face and its arrow's ink, as drawn while content of `color`
+/// fills the transcript behind it.
+fn latest_over(session: &mut Session<Tern>, color: Rgba) -> (Rgb8, Rgb8) {
+	let ui = &mut session.app().ui;
+	let button = ui.query_all(".tv-back.scrolled").unwrap()[0];
+	let view = ui.parent(button).expect("the chat's view");
+	let content = ui.create(Tag::Div);
+	ui.style(content)
+		.set(Property::Position, Keyword::Absolute)
+		.set(Property::Left, 0.0)
+		.set(Property::Top, 0.0)
+		.text(Property::Width, "100%")
+		.text(Property::Height, "100%")
+		.set(Property::ZIndex, 3)
+		.set(Property::BackgroundColor, color);
+	ui.append(view, content);
+	let shot = run(session, "shot latest").expect("shot replies");
+	let png = std::fs::read(shot["png"].as_str().expect("png path")).expect("the shot");
+	let image = decode(Format::Png, &png, Limits::NONE).expect("a PNG");
+	let ui = &mut session.app().ui;
+	let icon = ui.query_all(".tv-back.scrolled .ico").unwrap()[0];
+	let at = ui.rect_now(icon).raw();
+	ui.remove(content);
+	let px = |v: f32| (v * 3.0).round() as u32;
+	// The arrow leaves the corners of its box to the face.
+	let face = image.pixel(px(at.x), px(at.y)).rgb();
+	let ink = (px(at.y)..px(at.bottom()))
+		.flat_map(|y| (px(at.x)..px(at.right())).map(move |x| (x, y)))
+		.map(|(x, y)| image.pixel(x, y).rgb())
+		.max_by(|a, b| a.contrast(face).total_cmp(&b.contrast(face)))
+		.expect("the arrow's box");
+	(face, ink)
+}
+
+/// The arrow reads on its face over a dark screenshot in a light theme and
+/// over a light one in a dark theme.
+#[test]
+fn a_phone_chats_latest_arrow_reads_over_content_of_the_other_tone() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = scrolled_back(&dir);
+	for (appearance, content) in [("light", Rgba::BLACK), ("dark", Rgba::WHITE)] {
+		run(&mut session, &format!("appearance {appearance}"));
+		for increased in ["off", "on"] {
+			run(&mut session, &format!("increase-contrast {increased}"));
+			let (face, ink) = latest_over(&mut session, content);
+			let contrast = ink.contrast(face);
+			assert!(
+				contrast >= 3.0,
+				"{appearance}, increased contrast {increased}: {ink:?} on {face:?} is {contrast:.2}:1"
+			);
+		}
+	}
+}
+
+/// "Latest" on a phone is the arrow alone, named for a screen reader. Beside it
+/// the words of a "Worked for" row and of a step stay in sight, and the row
+/// opens from everywhere outside the button's own target.
+#[test]
+fn a_phone_chats_latest_arrow_leaves_the_rows_beside_it_open() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	run(&mut session, "size 320 568 3");
+	run(&mut session, "surface-play \"goldens/fixtures/omp-scrollback.jsonl\" until s:1#134");
+	let mut beside = 0;
+	for _ in 0..12 {
+		run(&mut session, "scroll 1");
+		run(&mut session, "wait 500");
+		let ui = &session.app().ui;
+		let button = ui.query_all(".tv-back").unwrap()[0];
+		let name = ui.attr(button, "aria-label").and_then(|v| v.text());
+		assert_eq!(name.as_deref(), Some("Latest"));
+		let target = ui.rect_now(button).raw();
+		assert_eq!((target.w, target.h), (44.0, 44.0));
+		let dashes = ui.rect_now(ui.query_all(".tv-bar").unwrap()[0]).raw();
+		let dock = ui.rect_now(ui.query_all(".tv-dock").unwrap()[0]).raw();
+		assert!(target.right() <= dashes.x && target.bottom() <= dock.y);
+		for words in ui.query_all(".sf-work-label, .sf-work-text").unwrap() {
+			let row = ui
+				.closest(words, ".sf-work-head, .sf-work-line")
+				.expect("a row");
+			let at = ui.rect_now(row).raw();
+			let y = at.center().y;
+			if y <= target.y || y >= target.bottom() {
+				continue;
+			}
+			beside += 1;
+			assert!(ui.rect_now(words).raw().right() <= target.x, "its words stay in sight");
+			for x in [at.x + 4.0, target.x - 2.0, target.right() + 2.0] {
+				let hit = ui.hit_test(x, y).expect("a row");
+				assert_eq!(ui.closest(hit, ".sf-work-head, .sf-work-line"), Some(row));
+			}
+		}
+	}
+	assert!(beside > 0, "rows passed beside the button");
+}
+
+#[test]
+fn a_desktop_chat_keeps_its_own_button_back_to_the_live_screen() {
+	let dir = tempfile::tempdir().expect("shots");
+	let args = vec![String::from("--dir"), dir.path().to_string_lossy().into_owned()];
+	let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
+	let viewport = Viewport { width: 1100.0, height: 700.0, scale: 2.0 };
+	session
+		.open("desktop-latest", dir.path().to_path_buf(), viewport, false, "")
+		.expect("tern boots");
+	run(&mut session, "ready");
+	run(&mut session, "surface-play \"goldens/fixtures/omp-scrollback.jsonl\" until s:1#134");
+	run(&mut session, "scroll 10");
+	run(&mut session, "wait 500");
+	let ui = &session.app().ui;
+	let button = ui.query_all(".tv-back.scrolled").unwrap()[0];
+	let name = ui.attr(button, "aria-label").and_then(|v| v.text());
+	assert_eq!(name.as_deref(), Some("Back to the live screen"));
+	assert_eq!(ui.rect_now(button).raw().h, 28.0);
 }
 
 fn value(session: &mut Session<Tern>, selector: &str) -> String {
@@ -1338,6 +1530,34 @@ fn the_terminal_menu_keeps_its_full_size_where_its_labels_fit() {
 			);
 		}
 	}
+}
+
+#[test]
+fn reading_markdown_keeps_find_but_only_offers_edit_in_source() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("notes.md");
+	std::fs::write(&path, "# Notes\n\nText\n").unwrap();
+	let mut session = narrow(&dir);
+	session.app().session.settings.files.markdown_editing = false;
+	run(&mut session, "file autosave off");
+	run(&mut session, &format!("file open {:?}", path.to_str().unwrap()));
+	run(&mut session, "file wait");
+	run(&mut session, "wait 400");
+	assert_in_reach(&mut session, ".ed-ph-find");
+	run(&mut session, "expect-node .ed-ph-edit[hidden]");
+	run(&mut session, "file mode source");
+	run(&mut session, "wait 400");
+	assert_in_reach(&mut session, ".ed-ph-edit");
+	tap(&mut session, ".ed-ph-edit");
+	run(&mut session, "type Change");
+	tap(&mut session, ".fp-done");
+	run(&mut session, "file mode rendered");
+	run(&mut session, "wait 400");
+	assert_in_reach(&mut session, ".ed-ph-save");
+	tap(&mut session, ".ed-ph-save");
+	run(&mut session, "file wait saved");
+	assert!(std::fs::read_to_string(&path).unwrap().contains("Change"));
+	run(&mut session, "expect-node .ed-ph-edit[hidden]");
 }
 
 #[test]

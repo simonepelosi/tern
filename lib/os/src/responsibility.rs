@@ -420,20 +420,44 @@ mod tests {
 		command.spawn().expect("spawn /bin/sleep")
 	}
 
-	/// A disclaimed child is responsible for itself; another answers as
-	/// this process does.
+	/// A disclaimed child is responsible for itself; another inherits the
+	/// responsible process of its parent.
 	#[test]
 	fn disclaimed_child_is_its_own_responsible_process() {
+		// Without a live responsible process macOS reports every child's
+		// own pid. Start the comparison in a known, live root.
+		const ROOT: &str = "STENCIL_TEST_RESPONSIBILITY_ROOT";
+		let Some(marker) = std::env::var_os(ROOT) else {
+			let dir = tempfile::tempdir().expect("test directory");
+			let marker = dir.path().join("ran");
+			let mut command = Command::new(std::env::current_exe().expect("test binary"));
+			command
+				.args([
+					"--exact",
+					"responsibility::tests::disclaimed_child_is_its_own_responsible_process",
+				])
+				.env(ROOT, &marker);
+			disclaim(&mut command).expect("disclaim");
+			let status = command.status().expect("start responsible parent");
+			assert!(status.success(), "responsible parent exited with {status}");
+			assert!(marker.exists(), "the child ran the comparison");
+			return;
+		};
 		let mut plain = sleeper(false);
 		let mut own = sleeper(true);
+		let own_pid = libc::pid_t::try_from(own.id()).expect("a process id");
 		let plain_responsible = responsible(plain.id());
 		let own_responsible = responsible(own.id());
+		// This process, unless it runs from a volume `disclaim` leaves alone.
+		let parent = responsible(std::process::id());
 		let _ = plain.kill();
 		let _ = own.kill();
 		let _ = plain.wait();
 		let _ = own.wait();
-		assert_eq!(plain_responsible, responsible(std::process::id()));
-		assert_eq!(own_responsible, libc::pid_t::try_from(own.id()).expect("a process id"));
+
+		assert_eq!(plain_responsible, parent);
+		assert_eq!(own_responsible, own_pid);
+		std::fs::File::create_new(marker).expect("record comparison");
 	}
 
 	/// The program gets `command`'s arguments, standard streams and

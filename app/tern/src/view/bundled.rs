@@ -131,6 +131,23 @@ impl BundledView {
 		return self.remote.root();
 	}
 
+	/// Approves a host-owned image for this view's canvases under `token`.
+	#[cfg(native)]
+	pub fn grant_image(
+		&self,
+		doc: &mut Document,
+		token: String,
+		key: stencil_ui::ImageKey,
+	) -> Result<(), String> {
+		self.instance.grant_image(doc, token, key)
+	}
+
+	/// Revokes a host-owned image grant previously approved under `token`.
+	#[cfg(native)]
+	pub fn revoke_image(&self, doc: &mut Document, token: &str) {
+		self.instance.revoke_image(doc, token);
+	}
+
 	/// Retire the view, its VM and its timers.
 	#[cfg_attr(native, allow(unused_variables, reason = "the local VM needs no route"))]
 	pub fn unmount(self, doc: &mut Document, session: &Session) {

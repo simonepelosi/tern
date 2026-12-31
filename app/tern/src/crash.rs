@@ -5,16 +5,16 @@
 //! UI thread also leaves a report. Both live in the logs folder's
 //! `crashes/` ([`stencil_trace::crash`]).
 //!
-//! [`hooks`] fills its context: this build (version, commit, target) as
-//! diagnostics start, the system (OS and its version, kernel, Linux desktop
-//! and session type, CPUs, memory, locale) on a background thread, and the
-//! window's GPU once its adapter is picked ([`gpu`]).
+//! [`hooks`] fills its context ([`facts`]): this build (version, commit,
+//! target) as diagnostics start, the system (OS and its version, kernel, Linux
+//! desktop and session type, CPUs, memory, locale) on a background thread, and
+//! the window's GPU once its adapter is picked ([`facts::gpu`]).
 //!
 //! Sending (`send`): `POST {build_url}/api/products/tern/crashes`, the
 //! report gzipped, with the account's access token when a window has one at
 //! hand and anonymous otherwise. A report the build service took (202) or
 //! will never take (400, 404, 413) is deleted; one it could not take now
-//! (429, 5xx, no network) waits for the next run (`keep`). A desktop
+//! (429, 5xx, no network) waits for the next run ([`service::keep`]). A desktop
 //! window sends what is pending shortly after it starts ([`start`]); a crash
 //! or freeze starts `tern crash-report send`, a detached sender that can
 //! upload even if the UI thread never runs again.
@@ -34,9 +34,9 @@ use std::{
 };
 
 use stencil_thread::{Builder, Qos};
-use stencil_trace::{CrashHooks, crash_context};
+use stencil_trace::CrashHooks;
 
-use crate::{account, settings::Settings, update};
+use crate::{account, facts, service, settings::Settings};
 
 /// `0` never sends, `1` always does (a development build too), whatever
 /// the setting.
@@ -79,113 +79,15 @@ pub const fn hooks() -> CrashHooks {
 /// Fills the reports' context: this build now, the system on a background
 /// thread.
 fn context() {
-	build_context();
-	if let Err(e) = Builder::new("tern-crash-facts", Qos::Background).spawn(system) {
+	facts::build();
+	if let Err(e) = Builder::new("tern-crash-facts", Qos::Background).spawn(facts::system) {
 		tracing::debug!(error = %e, "cannot gather the system for crash reports");
-	}
-}
-
-/// The report command has no window or crash hooks and needs the facts before
-/// it exits.
-pub(crate) fn report_context() {
-	build_context();
-	system();
-}
-
-fn build_context() {
-	crash_context("version", crate::VERSION);
-	if let Some(commit) = crate::commit() {
-		crash_context("commit", commit);
-	}
-	crash_context("target", update::target());
-	crash_context("os", std::env::consts::OS);
-	crash_context("arch", std::env::consts::ARCH);
-	if let Some(locale) = locale() {
-		crash_context("locale", &locale);
-	}
-}
-
-/// The system's facts that take reading files or asking the system.
-fn system() {
-	let capacity = stencil_procs::capacity();
-	crash_context("cpus", &capacity.cpus.to_string());
-	crash_context("memory_mb", &(capacity.memory >> 20).to_string());
-	#[cfg(target_os = "linux")]
-	{
-		let release = ["/etc/os-release", "/usr/lib/os-release"]
-			.into_iter()
-			.find_map(|path| fs::read_to_string(path).ok());
-		if let Some(name) = release.as_deref().and_then(pretty_name) {
-			crash_context("os_version", name);
-		}
-		for (key, var) in [("desktop", "XDG_CURRENT_DESKTOP"), ("session", "XDG_SESSION_TYPE")] {
-			if let Ok(value) = std::env::var(var) {
-				crash_context(key, &value);
-			}
-		}
-	}
-	#[cfg(not(target_os = "linux"))]
-	if let Ok(version) = sysinfo::System::long_os_version() {
-		crash_context("os_version", &version);
-	}
-	if let Ok(kernel) = sysinfo::System::kernel_version() {
-		crash_context("kernel", &kernel);
-	}
-}
-
-/// `PRETTY_NAME` of an `os-release` file (`Ubuntu 24.04.1 LTS`).
-#[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code, reason = "read on Linux"))]
-fn pretty_name(os_release: &str) -> Option<&str> {
-	os_release
-		.lines()
-		.find_map(|line| line.trim().strip_prefix("PRETTY_NAME="))
-		.map(|value| value.trim().trim_matches(['"', '\'']))
-		.filter(|value| !value.is_empty())
-}
-
-/// The user's locale: `LC_ALL`, `LC_MESSAGES` or `LANG`.
-#[cfg(unix)]
-fn locale() -> Option<String> {
-	["LC_ALL", "LC_MESSAGES", "LANG"]
-		.into_iter()
-		.find_map(|var| std::env::var(var).ok().filter(|value| !value.is_empty()))
-}
-
-/// The user's locale name (`en-US`).
-#[cfg(windows)]
-fn locale() -> Option<String> {
-	use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
-
-	// LOCALE_NAME_MAX_LENGTH.
-	let mut name = [0u16; 85];
-	// SAFETY: `name` is writable for the length passed.
-	let len = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
-	// The length counts the terminating NUL; 0 is a failure.
-	let len = usize::try_from(len).ok().filter(|&len| len > 1)?;
-	Some(String::from_utf16_lossy(&name[..len - 1]))
-}
-
-/// The GPU the window renders with, for the reports.
-pub fn gpu(info: &stencil_ui::gfx::GpuInfo) {
-	crash_context("gpu", &info.name);
-	crash_context("gpu_backend", info.backend);
-	crash_context("gpu_driver", &info.driver);
-	crash_context("gpu_software", if info.software { "true" } else { "false" });
-}
-
-/// A `0`-or-`1` override's verdict ([`ENV`], [`crate::report::ENV`]):
-/// `Some` for `0` or `1`.
-pub(crate) fn forced(value: Option<&str>) -> Option<bool> {
-	match value?.trim() {
-		"0" => Some(false),
-		"1" => Some(true),
-		_ => None,
 	}
 }
 
 /// [`ENV`]'s verdict for this process.
 fn forced_here() -> Option<bool> {
-	forced(std::env::var(ENV).ok().as_deref())
+	service::forced(std::env::var(ENV).ok().as_deref())
 }
 
 /// Whether this Tern sends its reports: [`ENV`] when set, else a shipped
@@ -267,20 +169,9 @@ pub fn main() -> ExitCode {
 	ExitCode::SUCCESS
 }
 
-/// Whether a report the build service answered `status` for (`None`: it
-/// was not reached) stays for a later run: rate limits, server errors and
-/// the network pass; anything else (taken, malformed, too large, unknown
-/// product) won't change. User reports ([`crate::report`]) follow it too.
-pub(crate) const fn keep(status: Option<u16>) -> bool {
-	match status {
-		None => true,
-		Some(status) => matches!(status, 408 | 429 | 500..=599),
-	}
-}
-
 /// Sends up to [`PER_RUN`] reports of `dir`, newest first, to
-/// [`update::build_url`], deleting each per [`keep`]; stops at the first
-/// that stays. One sender runs at a time (`wait`s for one running, or
+/// [`service::build_url`], deleting each per [`service::keep`]; stops at the
+/// first that stays. One sender runs at a time (`wait`s for one running, or
 /// leaves it the reports); `token` is asked once, when there are reports.
 fn send(dir: &Path, wait: bool, token: impl FnOnce() -> Option<String>) {
 	let Ok(lock) = File::create(dir.join(LOCK)) else {
@@ -299,12 +190,12 @@ fn send(dir: &Path, wait: bool, token: impl FnOnce() -> Option<String>) {
 		return;
 	}
 	let token = token();
-	let url = format!("{}/api/products/{PRODUCT}/crashes", update::build_url());
-	let agent = account::http_agent(Some(API_TIMEOUT));
+	let url = format!("{}/api/products/{PRODUCT}/crashes", service::build_url());
+	let agent = service::http_agent(Some(API_TIMEOUT));
 	for (path, json) in reports {
 		let status = upload(&agent, &url, token.as_deref(), &json);
 		let name = path.file_name().unwrap_or_default();
-		if keep(status) {
+		if service::keep(status) {
 			tracing::info!(report = %name.display(), status, "crash report not sent; kept for later");
 			break;
 		}
@@ -385,16 +276,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn taken_or_refused_reports_go_and_unreachable_or_busy_ones_stay() {
-		for status in [202, 200, 400, 404, 413] {
-			assert!(!keep(Some(status)), "{status} deletes");
-		}
-		for status in [None, Some(429), Some(500), Some(502), Some(503), Some(408)] {
-			assert!(keep(status), "{status:?} keeps");
-		}
-	}
-
-	#[test]
 	fn queued_qa_panics_do_not_crowd_out_real_crash_reports() {
 		let tmp = tempfile::tempdir().unwrap();
 		let queued = |ms, process, message| {
@@ -427,20 +308,5 @@ mod tests {
 		assert!(qa.iter().all(|file| !file.exists()));
 		assert!(tmp.path().join("11-1.json").is_file(), "the next real report stays queued");
 		assert!(real.is_file());
-	}
-
-	#[test]
-	fn the_variable_forces_either_way_and_anything_else_defers() {
-		assert_eq!(forced(Some("0")), Some(false));
-		assert_eq!(forced(Some(" 1 ")), Some(true));
-		assert_eq!(forced(Some("yes")), None);
-		assert_eq!(forced(None), None);
-	}
-
-	#[test]
-	fn the_os_release_pretty_name_is_read() {
-		let text = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
-		assert_eq!(pretty_name(text), Some("Ubuntu 24.04.1 LTS"));
-		assert_eq!(pretty_name("ID=arch\n"), None);
 	}
 }

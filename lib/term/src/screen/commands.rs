@@ -9,10 +9,13 @@
 //! The bars keep the line only while the host asks for it
 //! ([`crate::SurfaceEnv::keep_commands`]).
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use super::{Screen, elide::OutputFold};
-use crate::{cell::Prompt, prompt_bar::RowBar};
+use crate::{
+	cell::Prompt,
+	prompt_bar::{PromptBar, RowBar},
+};
 
 /// Rows from a prompt's first one searched for its command's output: more
 /// than a command line takes, so a prompt whose output lost its mark costs a
@@ -111,6 +114,37 @@ impl Screen {
 				.filter(|_| !running)
 				.and_then(|at| self.output_fold(at)),
 		})
+	}
+
+	/// The bar of the prompt on range row `row`, which tells the command run
+	/// there from every other ([`Screen::prompt_of`]): a resize or older
+	/// scrollback gives its lines other numbers, and the same line may run
+	/// twice.
+	#[must_use]
+	pub fn command_bar(&self, row: i64) -> Option<&Arc<PromptBar>> {
+		let bar = if let Ok(row) = usize::try_from(row) {
+			self.grid.get(row)?.bar.as_ref()?
+		} else {
+			let (abs, index) = (self.abs_of_range(row), &self.shell.bar_index);
+			&index[index.binary_search_by_key(&abs, |&(at, _)| at).ok()?].1
+		};
+		Some(&bar.bar)
+	}
+
+	/// The absolute line of the prompt whose [`Screen::command_bar`] is
+	/// `bar`; `None` once it is gone or was drawn anew, as for new colors or
+	/// by a resize rewrapping the scrollback it is in.
+	#[must_use]
+	pub fn prompt_of(&self, bar: &Arc<PromptBar>) -> Option<u64> {
+		let is = |row: &RowBar| Arc::ptr_eq(&row.bar, bar);
+		let grid = self.grid.iter();
+		grid
+			.zip(self.scroll.pushed..)
+			.find_map(|(line, abs)| line.bar.as_ref().is_some_and(is).then_some(abs))
+			.or_else(|| {
+				let mut index = self.shell.bar_index.iter().rev();
+				index.find_map(|(abs, row)| is(row).then_some(*abs))
+			})
 	}
 
 	/// The whole text the command run at the prompt on range row `row`

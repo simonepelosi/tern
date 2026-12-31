@@ -29,9 +29,9 @@ use stencil_kit::{
 	toast_level,
 };
 use stencil_lsp::{
-	ServerStatus,
+	LspConfig, ServerStatus,
 	position::{lsp_range_to_byte, text_edits_to_changeset},
-	registry::{ServerPreference, language_id_for_path, language_id_for_text, preferred_server},
+	registry::{ServerPreference, language_id, preferred_server},
 	types::{
 		CodeActionOrCommand, CompletionContext, CompletionItem, CompletionList,
 		CompletionTriggerKind, DiagnosticSeverity, Documentation, InlayHintLabel, Location,
@@ -437,13 +437,17 @@ pub(in crate::view) struct FocusedServer<'a> {
 	pub(in crate::view) online:    bool,
 }
 
-/// The language server language of `doc`: its path's, or for an unnamed
-/// script, its interpreter line's.
-pub(super) fn doc_language(doc: &Doc) -> Option<&'static str> {
-	match &doc.text {
-		Some(text) => language_id_for_text(&doc.file.path, &text.borrow().text),
-		None => language_id_for_path(&doc.file.path),
-	}
+fn doc_language<'a>(doc: &Doc, config: Option<&'a LspConfig>) -> Option<&'a str> {
+	let text = doc.text.as_ref().map(|text| text.borrow());
+	language_id(&doc.file.path, text.as_ref().map(|text| &text.text), config)
+}
+
+/// Whether the editor should try language-server navigation before opening a
+/// link.
+pub(super) fn navigation_available(doc: &Doc, config: Option<&LspConfig>) -> bool {
+	config
+		.and_then(|config| preferred_server(doc_language(doc, Some(config))?, config))
+		.is_some_and(|pref| !matches!(pref, ServerPreference::Disabled))
 }
 
 /// Reads only the focused source's host report; unsupported views have no
@@ -462,11 +466,15 @@ pub(in crate::view) fn focused_server(app: &Tern) -> Option<FocusedServer<'_>> {
 		.files
 		.doc_of_block(block)
 		.filter(|doc| online && doc.file == pane.file);
-	let report = doc.and_then(|doc| app.files.lsp.servers.get(&doc.id));
-	let language = report
-		.map(|s| s.language.as_str())
-		.or_else(|| doc.map_or_else(|| language_id_for_path(&pane.file.path), doc_language))?;
-	let preference = preferred_server(language, app.files.client.lsp_config()?)?;
+	let config = app.files.client.lsp_config()?;
+	let language = doc.map_or_else(
+		|| language_id(&pane.file.path, None, Some(config)),
+		|doc| doc_language(doc, Some(config)),
+	)?;
+	let preference = preferred_server(language, config)?;
+	let report = doc
+		.and_then(|doc| app.files.lsp.servers.get(&doc.id))
+		.filter(|s| s.language == language);
 	let enabled = app.session.settings.lsp.enabled;
 	let off = !enabled || matches!(preference, ServerPreference::Disabled);
 	let report = report.filter(|_| !off);
@@ -1717,11 +1725,7 @@ pub(super) fn on_cmd_click(
 	let Some(doc) = app.files.doc_of_block(block) else {
 		return false;
 	};
-	let participates = doc_language(doc)
-		.zip(app.files.client.lsp_config())
-		.and_then(|(lang, config)| preferred_server(lang, config))
-		.is_some_and(|pref| !matches!(pref, ServerPreference::Disabled));
-	if !participates {
+	if !navigation_available(doc, app.files.client.lsp_config()) {
 		return false;
 	}
 	let method = if mods.shift {

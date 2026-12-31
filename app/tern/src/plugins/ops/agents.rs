@@ -331,6 +331,108 @@ enum Delivery {
 	Pty,
 }
 
+/// Whether `node` is a field that takes text.
+fn editable(node: &Node) -> bool {
+	matches!(node.kind(), Kind::Editor | Kind::Input)
+		&& node.props().get("readonly").and_then(Json::as_bool) != Some(true)
+		&& node.props().get("disabled").and_then(Json::as_bool) != Some(true)
+}
+
+/// A draft never submits. Only a live composer, focused where its program
+/// says what has the focus, can take it automatically. A terminal's output,
+/// even a login prompt, says nothing about where a paste would go.
+#[cfg(native)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Draft {
+	Wait,
+	Composer,
+	Manual,
+	Gone,
+}
+
+/// Bind a share to the same recipient as a queued prompt, but without
+/// requiring the composer to advertise submission.
+#[cfg(native)]
+pub(crate) struct DraftTarget {
+	chat:   Option<ChatTarget>,
+	launch: Option<(u64, u64)>,
+}
+
+#[cfg(native)]
+impl DraftTarget {
+	pub(crate) fn capture(pane: &Pane) -> Self {
+		Self {
+			chat:   ChatTarget::capture(pane),
+			launch: pane
+				.agent
+				.command
+				.is_none()
+				.then(|| (pane.terminal_instance(), pane.commands.generation)),
+		}
+	}
+
+	pub(crate) fn state(&mut self, pane: &Pane) -> Draft {
+		if exited(pane) {
+			return Draft::Gone;
+		}
+		if pane.hibernated || pane.waking || pane.handing_over() {
+			return Draft::Wait;
+		}
+		let Some(term) = &pane.term else {
+			return Draft::Wait;
+		};
+		let screen = term.screen();
+		let surfaces = screen.surfaces();
+		let live = surfaces.live();
+		if self.chat.is_none() {
+			if let Some(launch) = self.launch
+				&& (launch != (pane.terminal_instance(), pane.commands.generation)
+					|| pane.commands.finished == Some(launch.1))
+			{
+				return Draft::Gone;
+			}
+			self.chat = ChatTarget::capture(pane);
+		}
+		if let Some(target) = &mut self.chat {
+			match target.check(pane, screen, live) {
+				Err(_) => return Draft::Gone,
+				Ok(false) => return Draft::Wait,
+				Ok(true) => {},
+			}
+		}
+		let Some(surface) = live else {
+			return if pane.plugin.is_none()
+				&& !surfaces.listening()
+				&& (screen.bracketed_paste() || screen.paste_events())
+			{
+				Draft::Manual
+			} else {
+				Draft::Wait
+			};
+		};
+		// Only omp says which field has the focus ([`ready`]).
+		let dialect = is_omp(pane, screen) || surface.speaks_omp();
+		let doc = surface.doc();
+		let composer = |node: &Node| editable(node) && part::in_prompt_composer(doc, node);
+		let takes = || {
+			if surface.chat() && !dialect {
+				find(doc, doc.root(), &composer).is_some()
+			} else {
+				doc.focus().and_then(|id| doc.get(id)).is_some_and(composer)
+			}
+		};
+		if surface.state() == stencil_term::SurfaceState::Live
+			&& surface.listens()
+			&& !Pane::prerequisite(surface)
+			&& takes()
+		{
+			Draft::Composer
+		} else {
+			Draft::Wait
+		}
+	}
+}
+
 enum DeliveryError {
 	ChatGone,
 	Unsupported(&'static str),
@@ -396,9 +498,7 @@ fn ready(
 		}
 		let doc = surface.doc();
 		let target_ready = |node: &Node| {
-			matches!(node.kind(), Kind::Editor | Kind::Input)
-				&& node.props().get("readonly").and_then(Json::as_bool) != Some(true)
-				&& node.props().get("disabled").and_then(Json::as_bool) != Some(true)
+			editable(node)
 				&& (!surfaces.features().send
 					|| node.props().get("sendable").and_then(Json::as_bool) == Some(true))
 		};

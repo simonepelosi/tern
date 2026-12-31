@@ -25,6 +25,7 @@ enum HeadAction {
 	ToggleScope(bool),
 	ToggleWrap,
 	ToggleRendered,
+	ToggleContext,
 	CycleWs,
 	SetSplit(bool),
 	SetImageSplit(bool),
@@ -59,6 +60,7 @@ pub(super) fn install(doc: &mut Document, root: NodeId, id: u64) {
 			},
 			HeadAction::ToggleWrap => diff::toggle_wrap(app),
 			HeadAction::ToggleRendered => super::rendered::toggle(app, id),
+			HeadAction::ToggleContext => super::toggle_all_context(app, id),
 			HeadAction::CycleWs => cycle_whitespace(app, id),
 			HeadAction::SetSplit(split) => diff::set_split(app, split),
 			HeadAction::SetImageSplit(split) => set_image_split(app, id, split),
@@ -252,6 +254,8 @@ pub fn sync(app: &mut Tern, id: u64) {
 	};
 	let ws_title = tr!("git.diff_head.whitespace_value_b", value = ws.label());
 	let formatting = ws == Whitespace::IgnoreFormatting;
+	let unfolded = super::unfolded(app, id);
+	let context_label = tr!("git.palette.toggle_all_unchanged_lines");
 	let here_ext = cfg!(desktop) && menus::here(&origin);
 
 	ui!(patch &mut app.ui, w =>
@@ -385,6 +389,18 @@ pub fn sync(app: &mut Tern, id: u64) {
 							on:click={HeadAction::ToggleWrap}>
 							<i:wrap/>
 						</button>
+						if let Some(unfolded) = unfolded {
+							<button class="kd-chip kd-ctx" class:on={unfolded}
+								aria-pressed={if unfolded { "true" } else { "false" }}
+								title={crate::view::git::titled(
+									&context_label,
+									crate::view::keymap::GitKey::AllContext,
+								)}
+								aria-label={context_label}
+								on:click={HeadAction::ToggleContext}>
+								<i:unfold/>
+							</button>
+						}
 					</span>
 				}
 			</div>

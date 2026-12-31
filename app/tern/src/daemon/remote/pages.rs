@@ -31,7 +31,7 @@
 use std::{
 	fmt::{self, Write as _},
 	io,
-	net::{IpAddr, Ipv4Addr},
+	net::Ipv4Addr,
 	sync::{
 		Arc, OnceLock,
 		atomic::{AtomicBool, Ordering},
@@ -53,7 +53,7 @@ use super::{
 	origin::{Origin, Origins, token_matches},
 	tunnel,
 };
-use crate::settings::RemoteLocalhost;
+use crate::{loopback, settings::RemoteLocalhost};
 
 /// The proxy on this machine through which browser blocks load pages from
 /// a remote host (`Client::page_proxy`): HTTP on loopback (`127.0.0.1`)
@@ -245,7 +245,7 @@ async fn serve(mut client: TcpStream, tunnels: Arc<Tunnels>, credentials: Arc<[u
 	{
 		Some("127.0.0.1")
 	} else if tunnels.local.load(Ordering::Relaxed) {
-		loopback(host)
+		loopback::target(host)
 	} else {
 		None
 	};
@@ -515,21 +515,6 @@ fn route(head: &[u8], credentials: &[u8]) -> Result<Route, Refusal> {
 	}
 	out.push_str("\r\n");
 	Ok(Route::Forward { host, port, head: out.into_bytes() })
-}
-
-/// What to connect to on this machine for `host` when it is a loopback name
-/// or address: `localhost` for `localhost` and its subdomains (every
-/// loopback address the name resolves to, `::1` and `127.0.0.1`), the
-/// address itself for a loopback one; `None` for any other host.
-fn loopback(host: &str) -> Option<&str> {
-	let last = host.rsplit_once('.').map_or(host, |(_, last)| last);
-	if last.eq_ignore_ascii_case("localhost") {
-		return Some("localhost");
-	}
-	host
-		.parse::<IpAddr>()
-		.is_ok_and(|ip| ip.to_canonical().is_loopback())
-		.then_some(host)
 }
 
 /// The host and port of `authority` (`host:port`, `[v6]:port`); without a
@@ -816,29 +801,6 @@ mod tests {
 			} else {
 				assert_eq!(answer, "", "{first}");
 			}
-		}
-	}
-
-	/// With `localhost` on this machine, the proxy connects here for every
-	/// loopback name and address, and through the host for anything else,
-	/// names that merely contain `localhost` included.
-	#[test]
-	fn loopback_names_and_addresses_connect_here() {
-		for (host, here) in [
-			("localhost", Some("localhost")),
-			("LocalHost", Some("localhost")),
-			("app.localhost", Some("localhost")),
-			("127.0.0.1", Some("127.0.0.1")),
-			("127.3.2.1", Some("127.3.2.1")),
-			("::1", Some("::1")),
-			("::ffff:127.0.0.1", Some("::ffff:127.0.0.1")),
-			("localhost.example.com", None),
-			("mylocalhost", None),
-			("10.0.0.1", None),
-			("::2", None),
-			("example.com", None),
-		] {
-			assert_eq!(loopback(host), here, "{host}");
 		}
 	}
 }

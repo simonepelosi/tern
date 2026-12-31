@@ -301,8 +301,9 @@ pub struct DocWindow<D: Doc> {
 	battery_polled:         Option<(Instant, bool)>,
 	/// App time (ms) of the user's last input ([`interactive`]).
 	input_at:               f64,
-	/// Document time (ms) of the last frame that drew ([`Self::paced`]).
-	drawn_at:               Option<f64>,
+	/// Document time (ms) of the last draw or out-of-sight tick
+	/// ([`Self::paced`]).
+	paced_at:               Option<f64>,
 	/// The user's cap as last set on the host.
 	frame_limit:            Option<u32>,
 	/// [`RenderOptions::paced`] as last asked of the host.
@@ -900,15 +901,15 @@ impl<D: Doc> DocWindow<D> {
 	/// ask for (output a wake delivered, the app's tick, a timer come due):
 	/// [`INPUT_HOLD_MS`] after the last input such frames step on the
 	/// document's motion grid ([`stencil_ui::anim::FramePolicy::pace`]) after
-	/// the last one drawn, so streaming output redraws at 60 Hz rather than
-	/// on every refresh of a 120 or 165 Hz display, each of which the system
-	/// compositor composites too. `None`: the next refresh.
+	/// the last draw or hidden tick, so streaming output redraws at 60 Hz rather
+	/// than on every refresh of a 120 or 165 Hz display, each of which the
+	/// system compositor composites too. `None`: the next refresh.
 	fn paced(&mut self, app_now: f64) -> Option<f64> {
 		if app_now - self.input_at < INPUT_HOLD_MS {
 			return None;
 		}
 		let hz = self.doc.ui().frame_policy().hz(AnimClass::Motion)?;
-		let due = grid_after(self.drawn_at?, hz);
+		let due = grid_after(self.paced_at?, hz);
 		let ms = self.timeline.app_ms(due - self.timeline.at(app_now))?;
 		(ms > 0.0).then_some(ms / 1000.0)
 	}
@@ -1042,7 +1043,7 @@ impl<D: Doc> DocWindow<D> {
 			battery: None,
 			battery_polled: None,
 			input_at: f64::NEG_INFINITY,
-			drawn_at: None,
+			paced_at: None,
 			frame_limit: None,
 			#[cfg(any(target_os = "macos", target_os = "linux"))]
 			paced_asked: true,
@@ -1761,6 +1762,8 @@ impl<D: Doc> DocWindow<D> {
 		};
 		#[cfg(target_os = "macos")]
 		let sync = web || self.sync_backing || host.live_resizing();
+		#[cfg(target_os = "macos")]
+		surface.set_tiled(!self.transparent || host.tiled_backdrop());
 		#[cfg(target_os = "ios")]
 		let sync = web || host.live_resizing();
 		#[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1954,7 +1957,7 @@ impl<D: Doc> DocWindow<D> {
 			let redraw = self.stale;
 			self.present(host, web, painted_at, source);
 			self.stale |= redraw;
-			self.drawn_at = Some(now);
+			self.paced_at = Some(now);
 			// The trim above ran before this frame, perhaps the last for long.
 			host.request_frame_after(Renderer::FIRST_TRIM.as_secs_f64());
 			sample.web = web;
@@ -2007,6 +2010,15 @@ impl<D: Doc> DocWindow<D> {
 		}
 	}
 
+	/// Output and app ticks follow the same motion grid. On a Mac the
+	/// display link itself may already be ticking at that rate.
+	fn request_paced(host: &mut Host, wait: f64) {
+		#[cfg(target_os = "macos")]
+		host.request_paced_frame(wait);
+		#[cfg(not(target_os = "macos"))]
+		host.request_frame_after(wait);
+	}
+
 	/// Asks for the frame after the one at [`Self::now`]: at the next refresh
 	/// when `next`, else at the app's paced tick when it is `ticking`, else
 	/// when the document's next timer comes due, no sooner than `paced`.
@@ -2014,7 +2026,7 @@ impl<D: Doc> DocWindow<D> {
 		if next {
 			host.request_frame();
 		} else if let Some(wait) = paced.filter(|_| ticking) {
-			host.request_frame_after(wait);
+			Self::request_paced(host, wait);
 		} else if let Some(due) = self.doc.ui().next_timer_due()
 			&& let Some(ms) = self.timeline.app_ms(due - self.doc_now())
 		{
@@ -2478,6 +2490,9 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 			// UITextInteraction draws and drives the focused field's caret,
 			// selection, handles and loupe.
 			text_interaction:  cfg!(target_os = "ios"),
+			// Windows apps and browsers scroll toward the pointer after a
+			// middle click.
+			middle_scroll:     cfg!(target_os = "windows"),
 			keyboard_layout:   keyboard_layout(),
 			// Touch selections elsewhere get the document's handles, in the
 			// platform's look.
@@ -2647,7 +2662,7 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		// end up waiting for. A full drawable pool alone does not imply the GPU
 		// is behind: the display can be a refresh deeper even after all the GPU
 		// work has finished.
-		let behind = self.renderer.gpu_behind(&self.gpu);
+		let behind = visible && self.renderer.gpu_behind(&self.gpu);
 		if let Some(held) = self.held.take()
 			&& visible
 			&& !behind
@@ -2805,6 +2820,10 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 			self.seen = true;
 		}
 		let scene = if !visible {
+			// No draw advances the grid here. Without a fresh anchor every
+			// subsequent wake or app tick is overdue, even on a fast display
+			// or an unpaced host. Reveal requests its own immediate frame.
+			self.paced_at = Some(now);
 			// A window coming up counts as out of sight for a moment: the
 			// frame drawn ahead of it stays good unless the document changed.
 			#[cfg(target_os = "macos")]
@@ -2875,7 +2894,7 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 			}
 		}
 		sample.thread = perf::thread_cpu_ms() - cpu;
-		sample.why = perf::Why::of(self.doc.ui(), ticking, more);
+		sample.why = perf::Why::of(self.doc.ui(), ticking, more || ticking);
 		if sync {
 			self.sync(host);
 		} else {
@@ -2953,6 +2972,9 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		// come due too. Out of sight, only the tick keeps frames coming.
 		let paced = self.paced(self.now);
 		let next = (more && visible) || self.scrolls.pending() || (ticking && paced.is_none());
+		// Hidden ticks pace app work, not independent timer deadlines.
+		let paced = paced.filter(|_| visible || ticking);
+		let more = more || ticking;
 		// Only paced work (or nothing) pending and no input for a while: the
 		// display may refresh at the motion rate.
 		#[cfg(target_os = "macos")]
@@ -3078,7 +3100,7 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		let wait = self.paced(now).unwrap_or(0.0);
 		self.deliver_queued(host);
 		self.trim_after_turn(host, self.trim_waits);
-		host.request_frame_after(wait);
+		Self::request_paced(host, wait);
 	}
 }
 

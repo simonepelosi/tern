@@ -59,24 +59,6 @@
 				}
 				border-radius: calc(var(--ed-pill) / 2);
 				border: 0;
-				/* the phone's floating bar (phone.css --ph-bar-*): small glass,
-			   flipping with the text under it both ways */
-				background: var(--pop-fill);
-				backdrop-filter: var(--pop-filter);
-				box-shadow: var(--ph-bar-shadow);
-				-stencil-backdrop-sense: auto;
-				--t1: var(--glass-t1);
-				--t2: var(--glass-t2);
-				--t3: var(--glass-t3);
-				--t4: var(--glass-t4);
-				--l1: var(--glass-l1);
-				--l2: var(--glass-l2);
-				&:-stencil-backdrop-dark {
-					color-scheme: dark;
-				}
-				&:-stencil-backdrop-light:where([data-theme='dark'] *) {
-					color-scheme: light;
-				}
 				/* the desktop's location, history, facts and ⋯ with its slot */
 				.ed-nav,
 				.ed-loc,
@@ -116,6 +98,46 @@
 				overflow-x: auto;
 				scrollbar-width: none;
 				touch-action: pan-x;
+			}
+			/* Floating bars read against the document, not the window theme. */
+			> .ed-bar,
+			> .ed-body > .cmt-bar > .cmt-list {
+				background: var(--pop-fill);
+				backdrop-filter: var(--pop-filter);
+				box-shadow: var(--ph-bar-shadow);
+				-stencil-backdrop-sense: auto;
+				--t1: var(--glass-t1);
+				--t2: var(--glass-t2);
+				--t3: var(--glass-t3);
+				--t4: var(--glass-t4);
+				--l1: var(--glass-l1);
+				--l2: var(--glass-l2);
+				&:-stencil-backdrop-dark {
+					color-scheme: dark;
+				}
+				&:-stencil-backdrop-light:where([data-theme='dark'] *) {
+					color-scheme: light;
+				}
+			}
+			/* Saved comments clear the toolbar. Writing takes its place. */
+			> .ed-body > .cmt-bar {
+				bottom: var(--ed-pill-clear);
+				> .cmt-list {
+					height: auto;
+					padding-block: 4px;
+				}
+			}
+			&:has(> .ed-body > .cmt:not(:empty)) > .ed-bar {
+				display: none;
+			}
+			> .ed-body {
+				.cmt-k {
+					display: none;
+				}
+				.cmt-list .btn.sm,
+				.cmt-r .btn.sm {
+					height: var(--tp-ctl);
+				}
 			}
 			/* short of that room the chip drops to its count, then ‹ › go (a tap
 		   on the chip still steps), then the chip */

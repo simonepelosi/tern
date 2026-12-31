@@ -15,8 +15,8 @@
 //! (⌘+ / ⌘− / ⌘0, `f`, `i`, ⌘C). The images
 //! beside the clicked one (a message's attachment row) come along: ←/→
 //! and the side buttons step through them, the bar counting `2 / 3`. The
-//! bar names the image and carries the view's zoom menu, Open (when the
-//! program named the image's file or page) and Close. Esc, Close, a
+//! bar names the image and carries the zoom menu, Copy Image, Open (when
+//! the program named the image's file or page) and Close. Esc, Close, a
 //! press anywhere off the image (the margin, beside a fitted image) or
 //! pulling an image that is not zoomed in up or down (dragged, or two
 //! fingers on the trackpad: [`pull`]) closes it. Right-click: Copy image,
@@ -30,7 +30,7 @@
 //! [`MediaView`]'s model view hosted under [`MODEL`].
 //!
 //! DOM: `.tn-lb[role=dialog]` > `.tn-lb-bar` (`.tn-lb-name`, `.tn-lb-count`,
-//! the view's tools, Open, Close), `.tn-lb-frame` (the view, or
+//! the view's tools, Copy Image, Open, Close), `.tn-lb-frame` (the view, or
 //! `.tn-lb-err` when it cannot decode), `.tn-lb-nav.prev` / `.next`.
 
 use std::{rc::Rc, sync::Arc};
@@ -56,6 +56,7 @@ mod pull;
 enum Action {
 	Close,
 	Step(bool),
+	Copy,
 	Open,
 }
 
@@ -133,14 +134,19 @@ fn actions(ui: &mut Document, root: NodeId) {
 	ui.on_action::<Action>(root, move |doc, action| {
 		let action = *action;
 		super::defer(doc, move |app| {
-			if app.lightbox.open.as_ref().is_none_or(|lb| lb.root != root) {
+			let Some(lb) = app.lightbox.open.as_ref().filter(|lb| lb.root == root) else {
 				return;
-			}
+			};
 			match action {
 				Action::Close => {
 					close(app);
 				},
 				Action::Step(forward) => step(app, forward),
+				Action::Copy => {
+					if let Some(view) = lb.image(&app.ui) {
+						copy_image(&mut app.ui, view.root());
+					}
+				},
 				Action::Open => open_outside(app),
 			}
 		});
@@ -244,6 +250,8 @@ fn desktop(ui: &mut Document, host: NodeId) -> (NodeId, NodeId, NodeId) {
 				<span ref={&mut name} class="tn-lb-name"/>
 				<span ref={&mut count} class="tn-lb-count"/>
 				<span ref={&mut tools} class="tn-lb-tools"/>
+				<button class="icon-btn tn-lb-copy" title={tr!("stage.lightbox.copy_image")} aria-label={tr!("stage.lightbox.copy_image")}
+					on:click={Action::Copy}><i:copy/></button>
 				<button ref={&mut open} class="btn sm tn-lb-open" title={tr!("stage.lightbox.open_in_its_app")}
 					on:click={Action::Open}><i:open/>{tr!("stage.lightbox.open")}</button>
 				<button class="icon-btn tn-lb-close" title={tr!("stage.lightbox.close_esc")} aria-label={tr!("stage.lightbox.close")}

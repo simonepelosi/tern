@@ -415,6 +415,7 @@ impl Screen {
 
 	/// ED: erase in display.
 	pub(super) fn erase_display(&mut self, how: u32, private: bool) {
+		self.vt.printed += 1;
 		let how = if how == 22 {
 			self.move_into_scrollback();
 			2
@@ -478,6 +479,7 @@ impl Screen {
 
 	/// EL: erase in line.
 	fn erase_line(&mut self, how: u32, private: bool) {
+		self.vt.printed += 1;
 		let x = self.cursor_x();
 		let (start, len) = match how {
 			0 => (x, self.cols.saturating_sub(x)),

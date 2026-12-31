@@ -38,6 +38,8 @@ use crate::layout::Rect;
 pub const RECT: Rect = Rect { x: 0.06, y: 0.045, w: 0.88, h: 0.91 };
 /// How long a glimpse takes to grow out of a hover card (ms).
 pub const GROW_MS: f64 = 200.0;
+/// How long a glimpse takes to arrive (ms, glimpse.css `tnGlIn`).
+const ARRIVE_MS: f64 = 220.0;
 /// The share of the pointer's travel a dragged glimpse follows at first.
 const PULL_GAIN: f32 = 0.18;
 /// The farthest (px at the default font size) a dragged glimpse leans.
@@ -56,6 +58,8 @@ pub struct Glimpses {
 	scrim:   NodeId,
 	/// The glimpse light dismiss closes: its block, view root and invoker.
 	armed:   Option<(u64, NodeId, Option<NodeId>, stencil_kit::AttachedPopover)>,
+	/// The glimpse last shown and when it opened.
+	opened:  Option<(u64, f64)>,
 	/// Where the next glimpse opens from ([`set_invoker`]).
 	invoker: Option<NodeId>,
 	/// The viewport box the next glimpse grows out of ([`grow_from`]).
@@ -91,7 +95,19 @@ pub fn mount(app: &mut Tern) {
 		.attach_component_sheets(stage, super::stage::STAGE_HOST, &[GLIMPSE]);
 	app.ui.add_component_sheet("kbd", &GLIMPSE);
 	let ui = &mut app.ui;
-	app.glimpse.scrim = ui!(retain ui, stage => <div class="tn-gl-scrim" aria-hidden="true"/>);
+	app.glimpse.scrim = ui!(retain ui, stage =>
+		<div class="tn-gl-scrim" aria-hidden="true" on:pointerdown={|doc, ev| {
+			if doc.has_class(ev.current, "terminal") {
+				ev.prevent();
+				ev.stop();
+				super::defer(doc, |app| {
+					if app.session.hide_terminal_glimpse() {
+						app.render();
+					}
+				});
+			}
+		}}/>
+	);
 	// Capture: the panes under the drag stop its `DragOver` for themselves.
 	let body = ui.body();
 	ui.on_capture_event(body, EventKind::DragOver, |doc, ev| {
@@ -163,10 +179,27 @@ pub fn sync(app: &mut Tern) {
 	// Summoned panes stand on the same dim (`super::summon`).
 	let scrim = app.glimpse.scrim;
 	let summoned = !app.session.summoned().is_empty();
+	let terminal = shown.is_some_and(|(id, _)| app.session.is_terminal_glimpse(id));
+	app.ui
+		.toggle_class(scrim, "terminal", terminal && !summoned);
 	app.ui
 		.toggle_class(scrim, "on", shown.is_some() || summoned);
+	// A terminal's backdrop takes the dismiss press instead of passing
+	// it through to a different block, which would take the keys.
 	let pending = app.glimpse.invoker.take();
+	let pending = if terminal { Some(scrim) } else { pending };
 	let armed = app.glimpse.armed;
+	let now = app.ui.now;
+	match (shown, app.glimpse.opened) {
+		// Another view in the same card (an HTML file's page and its source):
+		// it stands where the one before did, not arriving again.
+		(Some((id, root)), Some((was, at))) if was == id => {
+			if now - at > ARRIVE_MS && armed.is_some_and(|a| a.1 != root) {
+				app.ui.add_class(root, "swapped");
+			}
+		},
+		(shown, _) => app.glimpse.opened = shown.map(|(id, _)| (id, now)),
+	}
 	if let (Some((id, root)), Some(from)) = (shown, app.glimpse.grow.take())
 		&& armed.is_none_or(|a| a.0 != id)
 	{
@@ -231,8 +264,8 @@ fn grow(doc: &mut Document, root: NodeId, from: gfx::Rect) {
 	doc.animate(root, keys, timing(GROW_MS, TimingFunction::Linear, Fill::Backwards));
 }
 
-/// A press outside glimpse `id`: closes it as its × does, unless it holds
-/// unsaved text; then it stays (armed again on the next sync).
+/// A press outside glimpse `id`: hides the tab's terminal or closes another
+/// block unless it holds unsaved text (armed again on the next sync).
 fn dismiss(app: &mut Tern, id: u64) {
 	let Some((_, _, invoker, handle)) = app.glimpse.armed.take_if(|a| a.0 == id) else {
 		return;
@@ -241,24 +274,41 @@ fn dismiss(app: &mut Tern, id: u64) {
 	if app.session.glimpse().is_none_or(|g| g.pane != id) {
 		return;
 	}
-	app.glimpse.invoker = invoker;
-	if super::file::loses_text(app, id) {
-		app.render();
-		return;
+	if !app.session.hide_terminal_glimpse() {
+		app.glimpse.invoker = invoker;
+		if !super::file::loses_text(app, id) {
+			guard::close(app, guard::Target::Pane(id));
+		}
 	}
-	guard::close(app, guard::Target::Pane(id));
 	app.render();
 }
 
-/// Esc: closes the glimpse as its × does (asking first when that would);
-/// false when none shows.
+/// Glimpse Back: hides the tab's terminal or closes another Glimpse as its
+/// × does (asking first when that would). False when none shows.
 pub fn escape(app: &mut Tern) -> bool {
 	let Some(g) = app.session.glimpse() else {
 		return false;
 	};
-	guard::close(app, guard::Target::Pane(g.pane));
+	if !app.session.hide_terminal_glimpse() {
+		guard::close(app, guard::Target::Pane(g.pane));
+	}
 	app.render();
 	true
+}
+
+/// Shows or hides the tab's terminal, handing it the keyboard on show.
+pub(super) fn toggle_terminal(app: &mut Tern) {
+	super::palette::close(app);
+	app.session.toggle_terminal_glimpse();
+	app.render();
+	// Unlike passive stage sync, invoking the command takes focus even
+	// from a field in another surface, such as Files.
+	if let Some(g) = app.session.glimpse()
+		&& app.session.is_terminal_glimpse(g.pane)
+		&& let Some(grid) = app.stage.grid_handle(g.pane)
+	{
+		grid.focus(&mut app.ui);
+	}
 }
 
 /// Whether the keys are in a canvas shown as the glimpse: a canvas reads

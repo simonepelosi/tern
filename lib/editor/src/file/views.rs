@@ -68,6 +68,7 @@ impl FileView {
 		if self.prefs.as_ref() == Some(&prefs) {
 			return;
 		}
+		let editing_changed = self.markdown_editing() != prefs.markdown_editing;
 		if let (Some(code), Some(doc)) = (self.views.code, doc) {
 			code.with_view(ui, |ui, code| apply_prefs(ui, code, doc, &prefs, self.kind));
 		}
@@ -76,6 +77,9 @@ impl FileView {
 				md.set_cursor(ui, prefs.cursor);
 				md.set_ime(ui, prefs.ime);
 				md.set_math_input(prefs.math_input);
+				if let Some(doc) = doc {
+					md.set_editable(ui, prefs.markdown_editing && !doc.read_only());
+				}
 			});
 		}
 		if let Some(hex) = self.views.hex {
@@ -88,6 +92,13 @@ impl FileView {
 		{
 			self.feed_git(ui, doc);
 		}
+		if editing_changed && self.touch.on && self.mode == Mode::Rendered {
+			self.sync_touch(ui);
+		}
+	}
+
+	pub(super) fn markdown_editing(&self) -> bool {
+		self.prefs.as_ref().is_none_or(|p| p.markdown_editing)
 	}
 
 	/// Shows `doc` (text kinds; `None` until its metadata arrived) in the
@@ -154,14 +165,15 @@ impl FileView {
 				} else {
 					None
 				};
-				let prefs = self.prefs.clone();
+				let prefs = self.prefs.as_ref();
+				let editable = self.markdown_editing() && !doc.read_only();
 				let touch_on = self.touch.on;
 				let pending = self.fed.pending_anchor.take();
 				md.with_view(ui, |ui, md| {
 					if git_bases.is_some() {
 						md.set_git_bases(git_bases);
 					}
-					if fresh && let Some(ref prefs) = prefs {
+					if fresh && let Some(prefs) = prefs {
 						md.set_cursor(ui, prefs.cursor);
 						md.set_ime(ui, prefs.ime);
 						md.set_math_input(prefs.math_input);
@@ -169,7 +181,7 @@ impl FileView {
 					if fresh {
 						md.set_touch(ui, touch_on);
 					}
-					md.set_editable(ui, !doc.read_only());
+					md.set_editable(ui, editable);
 					match parsed {
 						Some(parsed) => md.show_parsed(ui, doc, parsed),
 						None => md.show(ui, doc),
@@ -622,19 +634,30 @@ impl FileView {
 		}
 	}
 
-	/// Moves the caret to 0-based `line`, `col` and shows it (flashing the
-	/// line); binaries in hex go to that byte offset of `line` rows; a
-	/// rendered Markdown document puts its caret on the nearest stop.
-	pub fn goto(&mut self, ui: &mut UiDocument, doc: &Document, line: u32, col: u32) {
+	/// Moves the caret to `line`, `col` (1-based) and shows it (flashing the
+	/// line), or selects the lines of a range; binaries in hex go to that byte
+	/// offset of `line` rows; a rendered Markdown document puts its caret, or
+	/// the selection's ends, on the nearest stops; a structured view reveals
+	/// the entry there.
+	pub fn goto(&mut self, ui: &mut UiDocument, doc: &Document, lines: LineRange, col: Option<u32>) {
 		if self.mode == Mode::Rendered && self.kind != Kind::Markup && self.views.markdown.is_none() {
 			// Not shown yet (the goto came with the open): mount it first.
 			self.show(ui, Some(doc));
 		}
+		let line = lines.first.saturating_sub(1);
+		let col = col.unwrap_or(1).saturating_sub(1);
 		if self.mode == Mode::Rendered
 			&& self.kind != Kind::Markup
 			&& let Some(md) = self.views.markdown
 		{
-			let line = (line as usize).min(doc.text.len_lines().saturating_sub(1));
+			let end = doc.text.len_lines().saturating_sub(1);
+			let line = (line as usize).min(end);
+			if !lines.is_single() {
+				let last = (lines.last as usize - 1).min(end);
+				let range = doc.text.line_to_byte(line)..doc.text.line_range(last).end;
+				md.with_view(ui, |ui, md| md.goto_range(ui, doc, range));
+				return;
+			}
 			let text = doc.text.line(line);
 			let text = text.trim_end_matches(['\n', '\r']);
 			let at = text
@@ -654,7 +677,11 @@ impl FileView {
 			// Saturating: a saved caret target (`tern open FILE:LINE:COL`,
 			// a structure) may name any number.
 			code.with_view(ui, |ui, code| {
-				code.goto(ui, doc, (line as usize).saturating_add(1), Some(col.saturating_add(1)));
+				if lines.is_single() {
+					code.goto(ui, doc, (line as usize).saturating_add(1), Some(col.saturating_add(1)));
+				} else {
+					code.goto_lines(ui, doc, lines);
+				}
 			});
 		}
 	}
@@ -863,17 +890,17 @@ impl FileView {
 			.is_some_and(|f| f == self.root || ui.ancestors(f).any(|a| a == self.root))
 	}
 
-	/// Whether the keyboard is in the text: the code view or the rendered
-	/// Markdown editor has focus (a phone is editing).
+	/// Whether the keyboard is in the text. A rendered Markdown view can
+	/// have focus for selection and copy without accepting edits.
 	pub fn editing(&self, ui: &UiDocument) -> bool {
 		let Some(f) = ui.focused() else {
 			return false;
 		};
 		let text = match self.mode {
-			Mode::Rendered if self.kind == Kind::Markup => None,
-			Mode::Rendered => self
+			Mode::Rendered if self.kind != Kind::Markup => self
 				.views
 				.markdown
+				.filter(|md| md.view(ui).is_some_and(|ed| ed.editable()))
 				.map(crate::markdown::MarkdownHandle::root),
 			Mode::Text | Mode::Source => self.views.code.map(stencil_code::CodeHandle::root),
 			_ => None,

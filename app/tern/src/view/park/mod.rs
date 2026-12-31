@@ -13,6 +13,11 @@
 //! way; one dragged up lands where a dragged pane would
 //! ([`super::panedrag`]), a swap parking the pane it lands on. A card
 //! dragged up or down with the secondary button grows or shrinks the pile.
+//! It holds the session's cards, or with [`PileScope::OwnTab`] those parked
+//! out of the current tab and those whose tab is gone; the hand deals the
+//! session's either way.
+//!
+//! [`PileScope::OwnTab`]: crate::settings::PileScope::OwnTab
 //!
 //! **The hand.** ⌃⇧↑ (Parked panes) deals the pile's cards out over the
 //! stage, which stays put under a dimmed, blurred scrim ([`hand`]): a
@@ -662,6 +667,32 @@ mod tests {
 			grid.is_some_and(|g| app.ui.closest(focused, ".tv").is_some_and(|tv| tv == g)),
 			"closing gives the keys back to the pane"
 		);
+	}
+
+	/// With cards kept to their own tabs the pile changes with the tab, and
+	/// the hand still deals the whole session's.
+	#[test]
+	fn the_pile_follows_the_tab_and_the_hand_shows_every_card() {
+		use crate::{settings::PileScope, view::commands::Command};
+
+		let (mut app, left, right) = split_app();
+		Command::ParkPane.run(&mut app);
+		app.session.new_tab();
+		app.render();
+		let cards = |app: &Tern| app.ui.query_all(".pk-card").expect("parses").len();
+		assert_eq!(cards(&app), 1, "every tab shows it by default");
+
+		app.session.settings.park_pile_scope = PileScope::OwnTab;
+		app.render();
+		assert_eq!(cards(&app), 0);
+		assert_eq!(pile::state(&app)["more"], 0);
+		Command::ParkedPanes.run(&mut app);
+		assert_eq!(app.park.hand.selected(), Some(right), "the hand has it");
+		hand::close(&mut app);
+
+		app.session.focus(left);
+		app.render();
+		assert_eq!(cards(&app), 1, "back on its tab");
 	}
 
 	/// A pane dragged onto the pile is parked; the pile takes it even with

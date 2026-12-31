@@ -9,9 +9,9 @@ ready
 surface-play "goldens/fixtures/omp-transcript-user.jsonl" until 61
 wait 300
 shot phone-chat-actions-hold-edit-before
-touch down 1 300 320
+touch down 1 357 325
 wait 700
-touch up 1 300 320
+touch up 1 357 325
 wait 400
 touch down 2 160 421
 touch up 2 160 421

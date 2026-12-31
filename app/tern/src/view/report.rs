@@ -25,42 +25,47 @@
 //! ([`stencil_trace::profile`]).
 //!
 //! Filing runs on a worker ([`crate::report::file`]); a toast says where
-//! the report went: sent, saved or kept for a later launch. In a development
-//! build every performance report on disk offers Fix it, which starts an
-//! agent on it in Tern's checkout.
+//! the report went: sent, saved or kept for a later launch. On a desktop, a
+//! report left on disk offers its folder, and in a development build every
+//! performance report there offers Fix it, which starts an agent on it in
+//! Tern's checkout.
+//!
+//! A phone reports the same way, without a Stencil account; its images come
+//! from the photo library.
 
-use std::{
-	borrow::Cow,
-	iter,
-	path::{Path, PathBuf},
-	time::Duration,
-};
+use std::{borrow::Cow, path::PathBuf, time::Duration};
+#[cfg(desktop)]
+use std::{iter, path::Path};
 
 use serde::Deserialize;
 use stencil_color::{Rgb8, Rgba};
 use stencil_i18n::tr;
 use stencil_image::{Bitmap, PremulBitmap};
+#[cfg(desktop)]
+use stencil_kit::ToastAction;
 use stencil_kit::{
 	Checkbox, CheckboxHandle, Dialog, DialogHandle, DialogSize, SubmitPolicy, TextArea,
-	TextAreaAction, TextAreaHandle, ToastAction, ToastLevel, ToastSpec,
+	TextAreaAction, TextAreaHandle, ToastLevel, ToastSpec,
 };
 use stencil_thread::{Builder, Qos};
 use stencil_trace::profile::Stopping;
 use stencil_ui::{
-	Document, Event, EventKind, ImageKey, NodeId, PaintCx, Painted, PointerButton,
+	Blob, Document, Event, EventKind, ImageKey, NodeId, PaintCx, Painted, PointerButton,
 	RetainedComponent, TimerId,
 	gfx::{self, ImageData, ImageFormat},
 	ui,
 };
 use tern_icons::Icon;
 
-use super::{Tern, stage};
+use super::Tern;
+#[cfg(desktop)]
+use super::stage;
 use crate::{
 	daemon::open::Feedback as Drafted,
-	plugins::ops::agents,
 	report::{self, Draft, Filed, Kind, Log},
-	settings::AgentPlacement,
 };
+#[cfg(desktop)]
+use crate::{plugins::ops::agents, settings::AgentPlacement};
 
 /// How long a performance report profiles (ms).
 const PROFILE_MS: f64 = 20_000.0;
@@ -252,8 +257,7 @@ struct Shot {
 /// Whether a performance profiling runs (Report performance issue reads
 /// Finish profiling).
 pub fn profiling(app: &Tern) -> bool {
-	app.desktop
-		.report
+	app.report
 		.perf
 		.as_ref()
 		.is_some_and(|perf| perf.profile.is_some())
@@ -261,7 +265,7 @@ pub fn profiling(app: &Tern) -> bool {
 
 /// Whether Report performance issue runs: none is being filed.
 pub fn performance_available(app: &Tern) -> bool {
-	app.desktop.report.perf.is_none() || profiling(app)
+	app.report.perf.is_none() || profiling(app)
 }
 
 /// Report performance issue: starts profiling, or finishes the profiling
@@ -271,7 +275,7 @@ pub fn performance(app: &mut Tern) {
 		finish(app);
 		return;
 	}
-	if app.desktop.report.perf.is_some() {
+	if app.report.perf.is_some() {
 		return;
 	}
 	let profile = match Profile::start() {
@@ -315,20 +319,14 @@ pub fn performance(app: &mut Tern) {
 	sheets(ui);
 	ui.add_class(body, "tn-perf-on");
 	let fade = ui.after_for(notice, NOTICE_MS, |doc| super::defer(doc, fade_notice));
-	app.desktop.report.perf =
+	app.report.perf =
 		Some(Perf { profile: Some(profile), started, pill, notice: Some((notice, fade)) });
 	app.render();
 }
 
 /// Fades the notice away.
 fn fade_notice(app: &mut Tern) {
-	let Some((notice, fade)) = app
-		.desktop
-		.report
-		.perf
-		.as_mut()
-		.and_then(|perf| perf.notice.take())
-	else {
+	let Some((notice, fade)) = app.report.perf.as_mut().and_then(|perf| perf.notice.take()) else {
 		return;
 	};
 	app.ui.cancel_timer_for(notice, fade);
@@ -343,7 +341,7 @@ fn fade_notice(app: &mut Tern) {
 /// Stops the profile and files its report; the pill says so meanwhile.
 fn finish(app: &mut Tern) {
 	let now = app.ui.now;
-	let Some(perf) = app.desktop.report.perf.as_mut() else {
+	let Some(perf) = app.report.perf.as_mut() else {
 		return;
 	};
 	let Some(profile) = perf.profile.take() else {
@@ -402,7 +400,7 @@ fn facts(app: &Tern) -> Vec<(&'static str, String)> {
 		("panes", app.session.panes.len().to_string()),
 		("saving_power", stencil_platform::saving_power().to_string()),
 	];
-	if let Some(hz) = app.desktop.report.refresh_hz {
+	if let Some(hz) = app.report.refresh_hz {
 		facts.push(("display_refresh_hz", hz.to_string()));
 	}
 	facts
@@ -438,7 +436,7 @@ fn cancel(app: &mut Tern) {
 /// Takes the profiling's pill and notice down; its profile, if still
 /// recording, stops and goes ([`Profile`]'s drop).
 fn clear_perf(app: &mut Tern) {
-	let Some(perf) = app.desktop.report.perf.take() else {
+	let Some(perf) = app.report.perf.take() else {
 		return;
 	};
 	if let Some((notice, fade)) = perf.notice {
@@ -532,7 +530,6 @@ fn fits(text: &str) -> Result<(), String> {
 fn prefill(app: &mut Tern, opening: Opening) -> Result<(), String> {
 	fits(&opening.text)?;
 	if app
-		.desktop
 		.report
 		.dialog
 		.as_ref()
@@ -547,7 +544,7 @@ fn prefill(app: &mut Tern, opening: Opening) -> Result<(), String> {
 
 /// Report issue or feature request…: opens the dialog, or focuses it.
 pub fn feedback(app: &mut Tern) {
-	if let Some(dialog) = &app.desktop.report.dialog
+	if let Some(dialog) = &app.report.dialog
 		&& dialog.handle.is_open(&app.ui)
 	{
 		dialog.area.focus(&mut app.ui);
@@ -603,7 +600,7 @@ fn open(app: &mut Tern, Opening { kind, text, log }: Opening) {
 		let TextAreaAction::Input(text) = action;
 		let enabled = !text.trim().is_empty();
 		super::defer(doc, move |app| {
-			if let Some(dialog) = &app.desktop.report.dialog {
+			if let Some(dialog) = &app.report.dialog {
 				dialog
 					.handle
 					.set_primary_enabled(&mut app.ui, enabled && !dialog.loading);
@@ -629,8 +626,7 @@ fn open(app: &mut Tern, Opening { kind, text, log }: Opening) {
 	);
 	handle.set_primary_enabled(ui, enabled);
 	area.focus(ui);
-	app.desktop.report.dialog =
-		Some(Feedback { handle, area, kind, add, shot: None, loading: false, log });
+	app.report.dialog = Some(Feedback { handle, area, kind, add, shot: None, loading: false, log });
 }
 
 /// The dialog's title for `kind`.
@@ -653,7 +649,7 @@ fn placeholder(kind: Kind) -> std::borrow::Cow<'static, str> {
 
 /// The header switched between Issue and Feature request.
 fn set_kind(app: &mut Tern, value: &str) {
-	let Some(dialog) = app.desktop.report.dialog.as_mut() else {
+	let Some(dialog) = app.report.dialog.as_mut() else {
 		return;
 	};
 	dialog.kind = if value == Kind::Feature.id() {
@@ -669,11 +665,35 @@ fn set_kind(app: &mut Tern, value: &str) {
 	dialog.area.focus(&mut app.ui);
 }
 
+/// The image a picker answered with.
+enum Picked {
+	/// A file (a desktop's file picker).
+	File(PathBuf),
+	/// A picture's contents (a phone's photo library, which names no paths).
+	Contents(Blob),
+}
+
+impl Picked {
+	/// The first of a picker's `files` and `blobs`; `None` when canceled.
+	fn first(files: Vec<PathBuf>, blobs: Vec<Blob>) -> Option<Self> {
+		let file = files.into_iter().next().map(Self::File);
+		file.or_else(|| blobs.into_iter().next().map(Self::Contents))
+	}
+
+	/// Decodes it; runs on a worker.
+	fn load(self) -> std::io::Result<Bitmap> {
+		match self {
+			Self::File(path) => report::load_image(&path),
+			Self::Contents(blob) => report::decode_image(&blob.bytes),
+		}
+	}
+}
+
 /// Native picker. Its answer and the decoder's result belong to this
 /// particular draft, not the next one opened in the same window.
 fn pick(app: &mut Tern) {
-	use stencil_window::system::{DialogResult, FileFilter, OpenDialog};
-	let Some(dialog) = app.desktop.report.dialog.as_ref().filter(|d| !d.loading) else {
+	use stencil_window::system::{DialogResult, FileFilter, OpenDialog, PickSource};
+	let Some(dialog) = app.report.dialog.as_ref().filter(|d| !d.loading) else {
 		return;
 	};
 	let layer = dialog.handle.layer;
@@ -684,13 +704,14 @@ fn pick(app: &mut Tern) {
 				.map(String::from)
 				.collect(),
 		}],
+		source: PickSource::Photos,
 		..OpenDialog::default()
 	};
 	app.system
 		.open_dialog_then(picker, move |app: &mut Tern, result| {
-			if let DialogResult::Open { files, .. } = result
-				&& let Some(path) = files.into_iter().next()
-				&& let Some(dialog) = app.desktop.report.dialog.as_mut()
+			if let DialogResult::Open { files, blobs } = result
+				&& let Some(picked) = Picked::first(files, blobs)
+				&& let Some(dialog) = app.report.dialog.as_mut()
 				&& dialog.handle.layer == layer
 				&& !dialog.loading
 			{
@@ -701,7 +722,7 @@ fn pick(app: &mut Tern) {
 					super::defer(doc, move |app| attach(app, layer, result));
 				});
 				let spawned = Builder::new("tern-report-image", Qos::Utility).spawn(move || {
-					let result = report::load_image(&path).map(|image| (thumbnail(&image), image));
+					let result = picked.load().map(|image| (thumbnail(&image), image));
 					if tx.send(result).is_ok() {
 						wake.wake();
 					}
@@ -715,7 +736,7 @@ fn pick(app: &mut Tern) {
 
 /// Takes the window without the dialog and attaches it.
 fn shoot(app: &mut Tern) {
-	let Some(dialog) = app.desktop.report.dialog.as_mut().filter(|d| !d.loading) else {
+	let Some(dialog) = app.report.dialog.as_mut().filter(|d| !d.loading) else {
 		return;
 	};
 	dialog.loading = true;
@@ -742,7 +763,6 @@ fn shoot(app: &mut Tern) {
 /// Replace only on success; a failed decode leaves the previous masks intact.
 fn attach(app: &mut Tern, layer: NodeId, result: std::io::Result<(PremulBitmap, Bitmap)>) {
 	let Some(dialog) = app
-		.desktop
 		.report
 		.dialog
 		.as_mut()
@@ -816,7 +836,7 @@ fn attach(app: &mut Tern, layer: NodeId, result: std::io::Result<(PremulBitmap, 
 
 /// Removes the attached screenshot.
 fn detach(app: &mut Tern) {
-	let Some(dialog) = app.desktop.report.dialog.as_mut() else {
+	let Some(dialog) = app.report.dialog.as_mut() else {
 		return;
 	};
 	let Some(shot) = dialog.shot.take() else {
@@ -959,13 +979,7 @@ fn mask_event(doc: &mut Document, ev: &mut Event) {
 }
 
 fn undo_mask(app: &mut Tern) {
-	let Some(shot) = app
-		.desktop
-		.report
-		.dialog
-		.as_ref()
-		.and_then(|d| d.shot.as_ref())
-	else {
+	let Some(shot) = app.report.dialog.as_ref().and_then(|d| d.shot.as_ref()) else {
 		return;
 	};
 	if let Some(Some(undo)) = app.ui.update_painted::<Thumb, _>(shot.preview, |t| {
@@ -978,7 +992,7 @@ fn undo_mask(app: &mut Tern) {
 
 /// Send: files the report and closes the dialog (a blank one shakes).
 fn submit(app: &mut Tern) {
-	let Some(dialog) = &app.desktop.report.dialog else {
+	let Some(dialog) = &app.report.dialog else {
 		return;
 	};
 	if dialog.loading {
@@ -989,7 +1003,7 @@ fn submit(app: &mut Tern) {
 		dialog.handle.shake(&mut app.ui);
 		return;
 	}
-	let Some(dialog) = app.desktop.report.dialog.take() else {
+	let Some(dialog) = app.report.dialog.take() else {
 		return;
 	};
 	let log = if dialog.log.checked(&app.ui) {
@@ -1011,7 +1025,7 @@ fn submit(app: &mut Tern) {
 
 /// The user dismissed the dialog (Esc, Cancel, ×).
 fn closed(app: &mut Tern) {
-	app.desktop.report.dialog = None;
+	app.report.dialog = None;
 	app.render();
 }
 
@@ -1033,7 +1047,7 @@ fn file(app: &mut Tern, mut draft: Draft, profile: Option<(Stopping, Duration)>)
 		);
 		return;
 	}
-	let access = super::account::access(app);
+	let token = token(app);
 	let (tx, rx) = flume::bounded(1);
 	let owner = app.ui.body();
 	let wake = app.ui.receive(owner, rx, move |doc, report| {
@@ -1044,7 +1058,10 @@ fn file(app: &mut Tern, mut draft: Draft, profile: Option<(Stopping, Duration)>)
 	});
 	let spawned = Builder::new("tern-report", Qos::Utility).spawn(move || {
 		draft.trace = profile.and_then(|(trace, took)| Some((trace.wait()?.path, took)));
-		let filed = report::file(draft, || access.and_then(|a| a.token(report::TOKEN_WAIT).ok()));
+		// A desktop's crash reports gathered them at launch.
+		#[cfg(not(desktop))]
+		crate::facts::gather();
+		let filed = report::file(draft, token);
 		if tx.send(filed).is_ok() {
 			wake.wake();
 		}
@@ -1054,9 +1071,22 @@ fn file(app: &mut Tern, mut draft: Draft, profile: Option<(Stopping, Duration)>)
 	}
 }
 
+/// Gets the account's access token on the worker, when the window has one.
+#[cfg(desktop)]
+fn token(app: &Tern) -> impl FnOnce() -> Option<String> + Send + use<> {
+	let access = super::account::access(app);
+	move || access?.token(report::TOKEN_WAIT).ok()
+}
+
+/// A phone has no Stencil account: its reports go without a token.
+#[cfg(not(desktop))]
+const fn token(_: &Tern) -> impl FnOnce() -> Option<String> + Send + use<> {
+	|| None
+}
+
 /// A toast saying where a report went; a performance profile's
-/// pill goes. A report saved here offers to show its folder and, a
-/// performance report in a development build, Fix it ([`fix_it`]).
+/// pill goes. On a desktop, a report saved here offers to show its folder
+/// and, a performance report in a development build, Fix it ([`offer`]).
 fn filed(app: &mut Tern, profiled: bool, filed: &Filed) {
 	if profiled {
 		clear_perf(app);
@@ -1097,14 +1127,25 @@ fn filed(app: &mut Tern, profiled: bool, filed: &Filed) {
 		),
 	};
 	let toast = ToastSpec { level, text: &text, sub: &sub, ..ToastSpec::default() };
-	let Some(dir) = dir else {
-		toast.show(&mut app.ui);
+	#[cfg(desktop)]
+	if let Some(dir) = dir {
+		offer(app, toast, dir, fix);
 		return;
-	};
+	}
+	// A phone's app folder shows in no file manager.
+	#[cfg(not(desktop))]
+	let _ = dir;
+	toast.show(&mut app.ui);
+}
+
+/// Shows `toast` with a button revealing the report's folder `dir` and, for
+/// `fix`, Fix it ([`fix_it`]).
+#[cfg(desktop)]
+fn offer(app: &mut Tern, toast: ToastSpec<'_>, dir: &Path, fix: bool) {
 	let reveal_label = stencil_platform::reveal_label();
 	let fix_label = tr!("stage.report.fix_it");
 	let action = fix.then(|| {
-		let dir = dir.clone();
+		let dir = dir.to_owned();
 		ToastAction {
 			label:    &fix_label,
 			keys:     "",
@@ -1115,7 +1156,7 @@ fn filed(app: &mut Tern, profiled: bool, filed: &Filed) {
 			}),
 		}
 	});
-	let dir = dir.clone();
+	let dir = dir.to_owned();
 	let reveal = ToastAction {
 		label:    &reveal_label,
 		keys:     "",
@@ -1136,6 +1177,7 @@ fn filed(app: &mut Tern, profiled: bool, filed: &Filed) {
 
 /// Prefer the checkout being run. An installed developer bundle can be
 /// outside every checkout, with Finder's working directory.
+#[cfg(desktop)]
 fn checkout() -> Option<PathBuf> {
 	let source = stencil_harness::SourceCrate { package: env!("CARGO_PKG_NAME"), source: file!() };
 	let workspace = |tern: &Path| {
@@ -1155,6 +1197,7 @@ fn checkout() -> Option<PathBuf> {
 
 /// Resolve the agent's working directory only on click. If the checkout
 /// moved, let the developer choose it rather than using the active project.
+#[cfg(desktop)]
 fn fix_report(app: &mut Tern, dir: PathBuf) {
 	if let Some(root) = checkout() {
 		fix_it(app, root, &dir);
@@ -1189,6 +1232,7 @@ fn fix_report(app: &mut Tern, dir: PathBuf) {
 /// Fix it: starts Settings' agent in checkout `root`, in a tab of its own,
 /// on the performance report saved in `dir` ([`report::fix_prompt`]); the
 /// agent takes focus.
+#[cfg(desktop)]
 fn fix_it(app: &mut Tern, root: PathBuf, dir: &Path) {
 	let prompt = report::fix_prompt(dir);
 	match agents::start(app, root, None, prompt, Some(AgentPlacement::NewTab), false) {
@@ -1219,7 +1263,7 @@ fn report_action_prefills_without_sending_or_replacing_a_draft() {
 	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
 	let args = json!({"kind": "feature", "text": "Allow this\non mobile"});
 	actions::run(&mut app, "report_issue", Some(&args)).unwrap();
-	let dialog = app.desktop.report.dialog.as_ref().unwrap();
+	let dialog = app.report.dialog.as_ref().unwrap();
 	assert_eq!(dialog.kind, Kind::Feature);
 	assert_eq!(dialog.area.value(&app.ui), "Allow this\non mobile");
 	assert!(
@@ -1228,7 +1272,7 @@ fn report_action_prefills_without_sending_or_replacing_a_draft() {
 			.is_none()
 	);
 	assert!(actions::run(&mut app, "report_issue", Some(&json!({"text":"replace"}))).is_err());
-	let dialog = app.desktop.report.dialog.as_ref().unwrap();
+	let dialog = app.report.dialog.as_ref().unwrap();
 	assert_eq!(dialog.area.value(&app.ui), "Allow this\non mobile");
 }
 
@@ -1240,11 +1284,11 @@ fn an_agents_draft_leaves_the_log_out_and_never_replaces_a_draft() {
 	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
 	let drafted = |topic, text: &str| Drafted { topic, text: text.into() };
 	assert!(draft(&mut app, drafted(Topic::Issue, &"x".repeat(report::MAX_MESSAGE + 1))).is_err());
-	assert!(app.desktop.report.dialog.is_none());
+	assert!(app.report.dialog.is_none());
 
 	draft(&mut app, drafted(Topic::Feature, "Tabs in rows")).unwrap();
 	assert!(draft(&mut app, drafted(Topic::Issue, "replace")).is_err());
-	let dialog = app.desktop.report.dialog.as_ref().unwrap();
+	let dialog = app.report.dialog.as_ref().unwrap();
 	assert_eq!(dialog.kind, Kind::Feature);
 	assert_eq!(dialog.area.value(&app.ui), "Tabs in rows");
 	assert!(!dialog.log.checked(&app.ui));
@@ -1269,7 +1313,27 @@ fn report_action_requires_explicit_boolean_submit_and_valid_text() {
 	let args = json!({"kind":"performance", "text":"slow", "submit":true});
 	let error = actions::run_command(&mut app, "report_issue", Some(&args)).unwrap_err();
 	assert_eq!(error, tr!("stage.report.this_session_keeps_no_files"));
-	assert!(app.desktop.report.dialog.is_none());
+	assert!(app.report.dialog.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_phones_picked_picture_loads_from_its_contents_and_canceling_picks_none() {
+	let image = Bitmap { width: 2, height: 1, pixels: vec![Rgb8::WHITE.opaque(); 2] };
+	let blob = |bytes: Vec<u8>| Blob {
+		name:  String::from("IMG_1.png"),
+		mime:  String::from("image/png"),
+		bytes: bytes.into(),
+	};
+	let png = report::screenshot_png(&image).unwrap();
+	let loaded = Picked::first(Vec::new(), vec![blob(png)])
+		.unwrap()
+		.load()
+		.unwrap();
+	assert_eq!((loaded.width, loaded.height, loaded.pixels), (2, 1, image.pixels));
+	let broken = Picked::first(Vec::new(), vec![blob(b"not a picture".to_vec())]).unwrap();
+	assert!(broken.load().is_err());
+	assert!(Picked::first(Vec::new(), Vec::new()).is_none());
 }
 
 #[cfg(test)]

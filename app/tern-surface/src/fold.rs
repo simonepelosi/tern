@@ -79,7 +79,10 @@
 //! the line reads their star and the tokens they saved together ("★ 2.2k",
 //! [`Spot`]), always shown, and a click on it runs the first note's click
 //! action. The head shows the sum for the whole run, whether its steps are
-//! folded or shown.
+//! folded or shown; a click on it runs a note's `run` action, naming all the
+//! run's notes ([`spotlight_run`]). Neither counts what held-back notes would
+//! have saved, unless all of its notes were held back ([`Spot::figure`],
+//! [`Spot::total`]).
 //! Which steps show ([`Projection::update`]):
 //! - a run shows its last [`RECENT`] + 1 steps, working or not, holding the
 //!   ones before them only when two or more (else they show); a thought reading
@@ -212,6 +215,8 @@ struct HeadDom {
 	stat:         [NodeId; 2],
 	/// The Spotlight figure for all the run's steps.
 	spot:         SpotFigure,
+	/// The figure is a button of its own ([`Self::draw_spot`]).
+	spot_opens:   bool,
 	/// The steps it holds ([`Show::Gone`]): their tools' icons and "+12", on
 	/// a line of their own under the head and its pictures.
 	more:         More,
@@ -239,6 +244,50 @@ impl HeadDom {
 		}
 	}
 
+	/// Draws the Spotlight total of `steps`, the run at `key`: a button while
+	/// one of their notes takes a click for the whole run, with or without a
+	/// count, else a part of the head. Reports a change to what the head's
+	/// label says of it.
+	fn draw_spot(
+		&mut self,
+		ui: &mut UiDocument,
+		rc: &Rc<RefCell<State>>,
+		key: &str,
+		steps: &[Step],
+	) -> bool {
+		let opens = steps.iter().any(|step| step.runs);
+		let counted = self.spot.draw(ui, Spot::total(steps), opens);
+		let toggled = self.spot_opens != opens;
+		self.spot_opens = opens;
+		let el = self.spot.el;
+		if toggled {
+			ui.toggle_class(el, "sf-act", opens);
+			if opens {
+				ui.set_attr(el, "role", "button");
+				ui.set_attr(el, "tabindex", "0");
+				ui.set_attr(el, "aria-haspopup", "dialog");
+				on_spot(ui, rc, el, key);
+			} else {
+				for attr in ["role", "tabindex", "aria-haspopup", "aria-label"] {
+					ui.remove_attr(el, attr);
+				}
+				// A listener left behind would keep it a click target of its own
+				// for assistive technology.
+				ui.off(el, EventKind::Click);
+				ui.off(el, EventKind::KeyDown);
+			}
+		}
+		if opens && (toggled || counted) {
+			let name = if self.spot.value.is_empty() {
+				"Spotlight".to_owned()
+			} else {
+				tr!("fold.spotlight_total", value = self.spot.value.as_str())
+			};
+			ui.set_attr(el, "aria-label", name);
+		}
+		counted || toggled
+	}
+
 	/// Refreshes the mounted head and its accessible label when the model
 	/// header or spotlight figure changed since last paint.
 	fn draw_header(&mut self, ui: &mut UiDocument, header: Header, spot_changed: bool) {
@@ -257,7 +306,8 @@ impl HeadDom {
 			aria.push(' ');
 			aria.push_str(&stat);
 		}
-		if !self.spot.value.is_empty() {
+		// A button of its own says its count itself.
+		if !self.spot_opens && !self.spot.value.is_empty() {
 			aria.push_str(&tr!("fold.spotlight", value = self.spot.value.as_str()));
 		}
 		ui.set_attr(self.label, "aria-label", aria);
@@ -1125,6 +1175,9 @@ struct Step {
 	act:    Act,
 	/// The Spotlight note on it, as its line shows it.
 	spot:   Option<Spot>,
+	/// One of its Spotlight notes takes a click for the whole run
+	/// (`actions.run`).
+	runs:   bool,
 	/// A thought still streaming: it shows whole, folding into no line until
 	/// it ends ([`Projection::update`]).
 	live:   bool,
@@ -1159,26 +1212,29 @@ const SPOTLIGHT_SHOOTING_TOKENS: f64 = 10_000.0;
 #[derive(PartialEq)]
 struct Spot {
 	/// The notes' node ids: their blocks stay folded.
-	ids:   Vec<String>,
+	ids:     Vec<String>,
 	/// The first note with a click action, and the action: a click on the
 	/// figure runs it. Read from the document, as the notes stay folded,
 	/// never mounted, so no handler holds their actions.
-	click: Option<(String, String)>,
+	click:   Option<(String, String)>,
 	/// The leading note's star, if any.
-	star:  Option<Span>,
+	star:    Option<Span>,
 	/// Tokens saved, summed (negative: reshaping cost more).
-	saved: f64,
+	saved:   f64,
+	/// [`Self::saved`] of the notes whose shaping applied, without what the
+	/// held-back ones would have saved; none when all were held back.
+	applied: Option<f64>,
 	/// `accent` when any note's shaping applied, else the first's `tone`.
-	tone:  Option<String>,
+	tone:    Option<String>,
 	/// The notes' words, for the tooltip.
-	title: String,
+	title:   String,
 }
 
 impl Spot {
 	/// Note `node` (role `omp.tool.spotlight`) as a spot; `None` for other
 	/// blocks and a note without a figure in its words.
 	fn of(node: &Node) -> Option<Self> {
-		if node.role() != Some("omp.tool.spotlight") {
+		if !spotlight_note(node) {
 			return None;
 		}
 		let p = Props(node.props());
@@ -1193,11 +1249,14 @@ impl Spot {
 			.obj("actions")
 			.and_then(|a| a.str("click"))
 			.map(|act| (node.id().to_owned(), act.to_owned()));
+		// The accessible name has the exact count where the words round it.
+		let saved = p.str("aria").and_then(saved).or_else(|| saved(&words))?;
 		Some(Self {
 			ids: vec![node.id().to_owned()],
 			click,
 			star: spans.into_iter().find(|s| icon(&s)),
-			saved: saved(&words)?,
+			saved,
+			applied: (!words.contains("would save")).then_some(saved),
 			tone: p.tone().map(str::to_owned),
 			title: words.trim().to_owned(),
 		})
@@ -1212,6 +1271,7 @@ impl Spot {
 		self.ids.extend(other.ids);
 		self.click = self.click.take().or(other.click);
 		self.saved += other.saved;
+		self.applied = sum(self.applied, other.applied);
 		self.title = format!("{} · {}", self.title, other.title);
 	}
 
@@ -1222,19 +1282,56 @@ impl Spot {
 			|| (accent(current) == accent(self) && current.star.is_none() && self.star.is_some())
 	}
 
-	/// The run's total and the step that lends it a star and tone.
+	/// The figure a step's line shows, by the rule of the run's
+	/// [`Self::total`].
+	fn figure(&self) -> f64 {
+		self.applied.unwrap_or(self.saved)
+	}
+
+	/// The run's total and the step that lends it a star and tone. Held-back
+	/// notes saved nothing: they count only in a run without any other.
 	fn total(steps: &[Step]) -> Option<(&Self, f64)> {
 		let mut spots = steps.iter().filter_map(|step| step.spot.as_ref());
 		let first = spots.next()?;
-		let (mut star, mut saved) = (first, first.saved);
+		let (mut star, mut saved, mut applied) = (first, first.saved, first.applied);
 		for spot in spots {
 			saved += spot.saved;
+			applied = sum(applied, spot.applied);
 			if spot.leads(star) {
 				star = spot;
 			}
 		}
-		Some((star, saved))
+		Some((star, applied.unwrap_or(saved)))
 	}
+}
+
+/// Whether `node` is omp's Spotlight note.
+fn spotlight_note(node: &Node) -> bool {
+	node.role() == Some("omp.tool.spotlight")
+}
+
+/// The action note `node` runs for its whole run, if any.
+fn run_act(node: &Node) -> Option<&str> {
+	Props(node.props()).obj("actions")?.str("run")
+}
+
+/// The click on the Spotlight total of a run of blocks `ids`: the first note
+/// with a `run` action, the action, and the `key`s of all the run's notes in
+/// order, those without a figure too, so the program knows which run it is.
+pub(crate) fn spotlight_run<'d>(
+	doc: &'d Document,
+	ids: &[String],
+) -> Option<(&'d Node, &'d str, Vec<&'d str>)> {
+	let notes = || {
+		ids.iter()
+			.filter_map(|id| doc.get(id))
+			.filter(|n| spotlight_note(n))
+	};
+	let (node, act) = notes().find_map(|n| Some((n, run_act(n)?)))?;
+	let keys = notes()
+		.filter_map(|n| Props(n.props()).str("key"))
+		.collect();
+	Some((node, act, keys))
 }
 
 /// The Spotlight star and figure on a run's head or a step's line.
@@ -1254,19 +1351,29 @@ impl SpotFigure {
 		let icon = el_in(ui, el, Tag::Span, "sf-work-spot-icon");
 		ui.add_class(icon, "sf-hidden");
 		let count = el_in(ui, el, Tag::Span, "sf-work-spot-count");
+		ui.add_class(count, "sf-hidden");
 		Self { el, icon, count, star: None, shooting: false, value: String::new() }
 	}
 
-	/// Shows "★ 2.2k" saved, "★ +340" spent, or nothing without a figure.
+	/// Shows "★ 2.2k" saved, "★ +340" spent, or without a figure the star alone
+	/// when it `opens` something, else nothing. What opens something always has
+	/// a star, a plain one when the notes bring none (omp's held-back ones).
 	/// Reports a change to the accessible count.
-	fn draw(&mut self, ui: &mut UiDocument, figure: Option<(&Spot, f64)>) -> bool {
+	fn draw(&mut self, ui: &mut UiDocument, figure: Option<(&Spot, f64)>, opens: bool) -> bool {
 		let tone = figure.and_then(|(spot, _)| spot.tone.as_ref());
 		match tone {
 			Some(tone) => ui.set_attr(self.el, "data-tone", tone.clone()),
 			None => ui.remove_attr(self.el, "data-tone"),
 		}
-		let (star, saved) = figure.map_or((None, 0.0), |(spot, saved)| (spot.star.as_ref(), saved));
-		self.draw_star(ui, star, saved);
+		let star = figure.and_then(|(spot, _)| spot.star.as_ref());
+		let plain = (opens && star.is_none()).then(|| Span {
+			t: SPOTLIGHT_STAR.into(),
+			s: "icon".into(),
+			..Span::default()
+		});
+		let saved = figure.map_or(0.0, |(_, saved)| saved);
+		self.draw_star(ui, star.or(plain.as_ref()), saved);
+		ui.toggle_class(self.el, "sf-hidden", figure.is_none() && !opens);
 		let value = match figure {
 			None => String::new(),
 			Some(_) if saved < 0.0 => format!("+{}", compact(-saved)),
@@ -1276,7 +1383,7 @@ impl SpotFigure {
 			return false;
 		}
 		ui.set_text(self.count, &value);
-		ui.toggle_class(self.el, "sf-hidden", value.is_empty());
+		ui.toggle_class(self.count, "sf-hidden", value.is_empty());
 		self.value = value;
 		true
 	}
@@ -2012,7 +2119,7 @@ fn draw_run(cx: &mut Cx<'_>, key: &str, run: Run) {
 		head.opens.retain(|id, _| firsts.contains(id.as_str()));
 		head.steps = run.steps;
 		if let Some(dom) = &mut head.dom {
-			spot_changed = dom.spot.draw(cx.ui, Spot::total(&head.steps));
+			spot_changed = dom.draw_spot(cx.ui, cx.rc, key, &head.steps);
 		}
 		for step in &head.steps {
 			let Some(line) = head.lines.get_mut(&step.ids[0]) else {
@@ -2108,7 +2215,7 @@ fn mount_head(cx: &mut Cx<'_>, key: &str, region: NodeId) {
 	if let Some(head) = cx.st.transcript.folds.get_mut(key) {
 		head.dom = Some(dom);
 		if let Some(dom) = &mut head.dom {
-			let spot_changed = dom.spot.draw(cx.ui, Spot::total(&head.steps));
+			let spot_changed = dom.draw_spot(cx.ui, cx.rc, key, &head.steps);
 			if let Some(header) = head.header {
 				dom.draw_header(cx.ui, header, spot_changed);
 			}
@@ -2159,7 +2266,41 @@ fn build_dom(cx: &mut Cx<'_>, key: &str) -> HeadDom {
 		});
 	}
 	let more = More::build(cx, key);
-	HeadDom { el, counter, label, stat, spot, more, shots, drawn_header: None, painted_all: None }
+	HeadDom {
+		el,
+		counter,
+		label,
+		stat,
+		spot,
+		spot_opens: false,
+		more,
+		shots,
+		drawn_header: None,
+		painted_all: None,
+	}
+}
+
+/// Makes a click on the Spotlight total `el`, or Enter or Space on it, open
+/// the results of the run at `key` ([`spotlight_run`]).
+fn on_spot(ui: &mut UiDocument, rc: &Rc<RefCell<State>>, el: NodeId, key: &str) {
+	for kind in [EventKind::Click, EventKind::KeyDown] {
+		let key = key.to_owned();
+		view::on_doc(ui, rc, el, kind, move |st, ui, ev| {
+			if kind == EventKind::KeyDown && !matches!(ev.key, Some(Key::Enter | Key::Space)) {
+				return;
+			}
+			let Some(head) = st.transcript.folds.get(&key) else {
+				return;
+			};
+			ev.stop();
+			ev.prevent();
+			if kind == EventKind::Click && view::click_selected(ui) {
+				return;
+			}
+			let ids = head.steps.iter().flat_map(|s| &s.ids).cloned().collect();
+			view::run_spotlight(st, ui, &key, ids, ev.mods);
+		});
+	}
 }
 
 /// Freezes the requested run's changes when its review opens.
@@ -2425,7 +2566,7 @@ fn draw(ui: &mut UiDocument, el: NodeId, line: &mut LineBody, step: &Step) {
 		None => ui.remove_attr(line.ic, "title"),
 	}
 	let spot = step.spot.as_ref();
-	line.spot.draw(ui, spot.map(|s| (s, s.saved)));
+	line.spot.draw(ui, spot.map(|s| (s, s.figure())), false);
 	match spot {
 		Some(s) => ui.set_attr(line.spot.el, "title", s.title.clone()),
 		None => ui.remove_attr(line.spot.el, "title"),
@@ -3247,6 +3388,7 @@ fn runs(
 			None => match (cur.last_mut(), node) {
 				(Some(step), Some(node)) if carried(doc, node) => {
 					step.ids.push((**id).to_owned());
+					step.runs |= spotlight_note(node) && run_act(node).is_some();
 					if let Some(note) = Spot::of(node) {
 						match &mut step.spot {
 							Some(spot) => spot.join(note),
@@ -3426,6 +3568,7 @@ impl Step {
 			took,
 			act,
 			spot: None,
+			runs: false,
 			live: false,
 			bodies: Vec::new(),
 			waits: Vec::new(),

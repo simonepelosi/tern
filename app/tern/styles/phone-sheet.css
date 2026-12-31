@@ -100,6 +100,12 @@
 		/* symmetric, so the middle column is the sheet's middle */
 		padding: 0 var(--ps-card-in) 8px;
 	}
+	/* no room for Back's whole name beside the title and Done, in a sheet that asks for this
+	   (phone_sheet.rs `Spec::fit_back`): its column gives way, and the name drops out of sight
+	   (.ps-back) */
+	.ps-head.ps-tight {
+		grid-template-columns: minmax(44px, 1fr) minmax(0, auto) minmax(max-content, 1fr);
+	}
 	/* the pane & tab sheet heads with what it acts on: the pane's icon, then
 	   its name and line read from it, left-aligned, out to Done (a share
 	   sheet's header), so a long name ellipsizes in all the room there is */
@@ -299,7 +305,8 @@
 		&.lg {
 			min-height: var(--tp-row-lg, 56px);
 		}
-		> .ico {
+		/* a plugin's own icon may be off the 16px grid, without .ico */
+		> svg {
 			flex: none;
 			width: 20px;
 			height: 20px;
@@ -316,11 +323,11 @@
 			background: var(--l1);
 		}
 		&.bad,
-		&.bad > .ico {
+		&.bad > svg {
 			color: var(--bad);
 		}
 		&[disabled],
-		&[disabled] > .ico {
+		&[disabled] > svg {
 			color: var(--t4);
 		}
 	}
@@ -527,6 +534,55 @@
 		}
 	}
 
+	.ph-session-folder-editing .ps-back {
+		min-width: 44px;
+
+		.ps-back-t {
+			display: none;
+		}
+	}
+
+	.ph-session-folder {
+		.ph-session-folder-field {
+			margin: 12px calc(var(--ps-card-in) + 16px) 0;
+
+			&::after {
+				content: '';
+				display: block;
+				height: 1px;
+				background: var(--l2);
+			}
+			&:focus-within::after {
+				background: var(--accent-ink);
+			}
+		}
+		.ph-session-folder-label {
+			color: var(--t2);
+			font: 500 var(--tp-meta)/18px var(--sans);
+		}
+		input {
+			display: block;
+			width: 100%;
+			min-height: 44px;
+			padding: 0;
+			border: 0;
+			border-radius: 0;
+			outline: none;
+			background: transparent;
+			color: var(--t1);
+			caret-color: var(--accent-ink);
+			font: 400 var(--tp-text)/var(--tp-text-lh) var(--sans);
+		}
+		.ph-session-folder-suggestion {
+			padding-block: 8px;
+
+			.ps-lbl {
+				white-space: normal;
+				overflow-wrap: anywhere;
+			}
+		}
+	}
+
 	/* ---------- the pane & tab sheet (phone_actions.rs) */
 	/* its sections stack 12px apart from the header down, the agent's groups
 	   (phone_agent.rs, an omp chat's) included when they lead or follow
@@ -597,6 +653,7 @@
 			box-shadow: none;
 		}
 		/* the chosen one: a ring drawn round it */
+		&.on[data-tc]::before,
 		&.on::before {
 			box-shadow:
 				0 0 0 2px var(--bg-3),

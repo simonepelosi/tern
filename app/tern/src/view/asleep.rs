@@ -3,7 +3,8 @@
 //! A pane whose program goes to sleep drains to grey, its colour shrinking
 //! into its middle; it stays as readable as before. Woken, a circle of the
 //! pane in colour grows back out from the middle, quickly at first and ever
-//! slower; once its program is back the circle opens to the corners. A wake
+//! slower; once its program is back the pane is whole at once, with nothing
+//! left to play over a chat that is ready. A wake
 //! that takes a moment shows three bobbing dots on a card in the middle
 //! (`.tn-resume`, shown 250 ms in, stage.css).
 //!
@@ -26,8 +27,7 @@ const HOLD: f32 = 0.7;
 const TAU_MS: f64 = 700.0;
 /// How long a wake's run lasts before it rests at [`HOLD`].
 const WAKE_MS: f64 = 6000.0;
-/// How long the circle takes to close (falling asleep, a failed wake) or to
-/// open to the corners (back).
+/// How long the circle takes to close (falling asleep, a failed wake).
 const TURN_MS: f64 = 300.0;
 /// Keyframes a wake's run samples its curve at (linear between).
 const SAMPLES: usize = 12;
@@ -88,7 +88,7 @@ struct Run {
 impl Asleep {
 	/// Shows `sleep` on pane `root` (its grid `grid`) at `now`: the classes
 	/// its resting look and card follow and, for a pane in sight, the run
-	/// from the look it shows now.
+	/// from the look it shows now. A program that is back shows whole at once.
 	pub(super) fn sync(
 		&mut self,
 		ui: &mut Document,
@@ -108,7 +108,7 @@ impl Asleep {
 		if let Some(run) = self.run.take() {
 			ui.anim_cancel(run.id);
 		}
-		if first || !visible {
+		if first || !visible || sleep == Sleep::Awake {
 			return;
 		}
 		let span = sleep.span();
@@ -189,9 +189,8 @@ mod tests {
 		asleep.sync(&mut ui, root, grid, Sleep::Asleep, 0.0, true);
 		assert!(asleep.run.is_none(), "the first state shows without motion");
 		asleep.sync(&mut ui, root, grid, Sleep::Waking, 1000.0, true);
-		asleep.sync(&mut ui, root, grid, Sleep::Awake, 1600.0, true);
-		let run = asleep.run.expect("opening");
+		asleep.sync(&mut ui, root, grid, Sleep::Asleep, 1600.0, true);
+		let run = asleep.run.expect("closing after a failed wake");
 		assert_eq!(run.from, reveal(Sleep::Waking, 0.0, 600.0));
-		assert!(!ui.has_class(root, "waking") && !ui.has_class(root, "asleep"), "awake");
 	}
 }

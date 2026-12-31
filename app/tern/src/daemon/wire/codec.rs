@@ -785,6 +785,9 @@ impl From<&Reply> for pb::Reply {
 			&Reply::PasswordInput { pane, on } => {
 				Kind::PasswordInput(reply::PasswordInput { pane, on })
 			},
+			Reply::Foreground { pane, program } => {
+				Kind::Foreground(reply::Foreground { pane: *pane, program: program.clone() })
+			},
 			Reply::Tmux { pane, view } => {
 				Kind::Tmux(reply::Tmux { pane: *pane, view: view.as_ref().map(reply::TmuxView::from) })
 			},
@@ -1107,6 +1110,7 @@ impl TryFrom<pb::Reply> for Reply {
 			Kind::Identity(m) => Self::Identity(m.try_into()?),
 			Kind::KeepOpen(m) => Self::KeepOpen { pane: m.pane, on: m.on },
 			Kind::PasswordInput(m) => Self::PasswordInput { pane: m.pane, on: m.on },
+			Kind::Foreground(m) => Self::Foreground { pane: m.pane, program: m.program },
 			Kind::Tmux(m) => {
 				Self::Tmux { pane: m.pane, view: m.view.map(TmuxView::try_from).transpose()? }
 			},
@@ -1378,6 +1382,7 @@ impl Reply {
 			| Self::Failed { pane, .. }
 			| Self::KeepOpen { pane, .. }
 			| Self::PasswordInput { pane, .. }
+			| Self::Foreground { pane, .. }
 			| Self::Tmux { pane, .. }
 			| Self::PromptValues { pane, .. }
 			| Self::PromptConfig { pane, .. }

@@ -602,6 +602,9 @@ properties! {
 		// `text-box-trim` trims to.
 		TextBoxEdge => "text-box-edge", "auto", true, false, Layout;
 		TextTransform => "text-transform", "none", true, false, Layout;
+		// `normal | mark | mark-all`: whether invisible and direction-changing
+		// characters draw as markers (`stencil_text::HiddenText`).
+		StencilHiddenText => "-stencil-hidden-text", "normal", true, false, Layout;
 		FontVariantNumeric => "font-variant-numeric", "normal", true, false, Layout;
 		// `normal | text | emoji | unicode` (css-fonts-4 §6.13): the default
 		// presentation of emoji characters (`stencil_text::EmojiVariant`).
@@ -2339,6 +2342,7 @@ pub fn longhand<'i>(property: Property, input: &mut Parser<'i>) -> ResultAt<'i, 
 		P::TextWrap => kw(input, &[K::Wrap, K::Nowrap, K::Balance, K::Pretty, K::Stable]),
 		P::TextFit => text_fit(input),
 		P::TextTransform => kw(input, &[K::None, K::Uppercase, K::Lowercase, K::Capitalize]),
+		P::StencilHiddenText => kw(input, &[K::Normal, K::Mark, K::MarkAll]),
 		P::Isolation => kw(input, &[K::Auto, K::Isolate]),
 		P::Contain => contain(input),
 		P::ContainerType => kw(input, &[K::Normal, K::Size, K::InlineSize]),

@@ -740,7 +740,12 @@ pub fn open_window(mtm: MainThreadMarker, options: &WindowOptions, app: Box<dyn 
 	let material = options.material.filter(|_| !bare);
 	if options.translucent() {
 		window.setOpaque(false);
-		window.setBackgroundColor(Some(&NSColor::clearColor()));
+		let fill = if material.is_some() {
+			material_fill()
+		} else {
+			NSColor::clearColor()
+		};
+		window.setBackgroundColor(Some(&fill));
 	} else {
 		window.setBackgroundColor(Some(&ns_color(options.background)));
 	}
@@ -855,6 +860,13 @@ fn vibrancy(
 	container.addSubview(&effect);
 	container.addSubview(view);
 	(container, effect)
+}
+
+/// A nonzero fill lets AppKit supply the window's rounded outline. With
+/// clearColor even a small update over a live material can make the window
+/// server composite the entire window. The material itself stays active.
+pub(super) fn material_fill() -> Retained<NSColor> {
+	NSColor::colorWithWhite_alpha(1.0, 0.001)
 }
 
 /// `color` (straight-alpha sRGB) as an `NSColor`.

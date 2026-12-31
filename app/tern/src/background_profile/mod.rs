@@ -66,7 +66,7 @@ static SCHEDULER: OnceLock<Thread> = OnceLock::new();
 
 /// The setting's value with [`ENV`] applied.
 pub fn effective(setting: bool) -> bool {
-	crate::crash::forced(std::env::var(ENV).ok().as_deref()).unwrap_or(setting)
+	crate::service::forced(std::env::var(ENV).ok().as_deref()).unwrap_or(setting)
 }
 
 /// Follows the settings: turning profiling on lets a started scheduler

@@ -1395,6 +1395,14 @@ impl Document {
 		true
 	}
 
+	/// Has the host's input method start afresh, forgetting the text it typed
+	/// ([`HostRequest::EndComposition`](crate::HostRequest::EndComposition)):
+	/// the app moved the caret or changed the text of an input whose text it
+	/// owns, so a correction would replace the wrong word.
+	pub const fn restart_input_method(&mut self) {
+		self.input.end_composition = true;
+	}
+
 	/// Gives text field `node` `behavior` (its editing beyond plain text;
 	/// [`FieldBehavior`]), replacing any it had, or plain text editing
 	/// again (`None`).

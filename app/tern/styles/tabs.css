@@ -114,6 +114,19 @@
 		.g-sp-cur::part(head) {
 			color: var(--t2);
 		}
+		/* Session color dot in vertical tab group headers (vtabs.rs mount_session). */
+		.nav-group::part(tc) {
+			display: none;
+			flex: none;
+			width: 7px;
+			height: 7px;
+			margin-right: 2px;
+			border-radius: 999px;
+			background: var(--tc);
+		}
+		.nav-group[data-sc-g]::part(tc) {
+			display: block;
+		}
 		/* a repository or directory gives up its middle, never its own name */
 		.g-path::part(label) {
 			-stencil-ellipsis-at: path;
@@ -232,13 +245,29 @@
 		font-size: 13px;
 		color: var(--t3);
 	}
+	/* the foot: the filter row and, above it, Restart to update and Send to
+   cloud, the same size as the filter. update.css and cloud.css decide when
+   they show. */
+	#sidebar .tn-vt-foot {
+		flex: none;
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		margin: 2px 4px 4px;
+		> button {
+			height: 30px;
+			margin: 0;
+			padding: 0 10px;
+			border-radius: 8px;
+			font-size: 13px;
+		}
+	}
 	.tn-vt-find {
 		flex: none;
 		display: flex;
 		align-items: center;
 		gap: 8px;
 		height: 30px;
-		margin: 2px 4px 4px;
 		padding: 0 10px;
 		border-radius: 8px;
 		background: var(--fill-2);
@@ -282,7 +311,8 @@
 		.tn-vt .nav-row .meta.keys {
 			display: none;
 		}
-		.tn-vt-find {
+		.tn-vt-find,
+		#sidebar .tn-vt-foot > button {
 			padding: 0 7px;
 		}
 	}
@@ -384,13 +414,13 @@
 
 	/* window controls the app draws in place of a system title bar (Linux,
    Windows; view/csd.rs): top right, the top bar keeps clear of them. Like
-   the traffic lights they keep their size (28px tall) at any font, centered
-   in the zoomed bar (--tn-bar) */
+   the traffic lights they keep their size at any font, centered in the
+   zoomed bar (--tn-bar) */
 	.csd-ctl {
 		display: none;
 		html.csd & {
 			position: fixed;
-			top: calc((var(--tn-bar) - 28px) / 2);
+			top: calc((var(--tn-bar) - var(--tn-caption-ctl, 28px)) / 2);
 			right: 8px;
 			z-index: 70;
 			display: flex;
@@ -400,6 +430,10 @@
 		}
 	}
 	html.csd {
+		.csd-ctl .icon-btn {
+			width: var(--tn-caption-ctl, var(--ctl-h-sm));
+			height: var(--tn-caption-ctl, var(--ctl-h-sm));
+		}
 		.csd-ctl .csd-close:hover {
 			background: var(--bad-fill);
 			color: #fff;
@@ -519,37 +553,14 @@
 	}
 
 	/* tab color labels (session.rs TabColor, picked in the tab menu,
-   menus.rs): data-tc on a tab (tabbar.rs color) or a swatch sets --tc; a
-   labeled tab ends its row with a dot (Mission Control's tabs lead their
-   caption with it), and where the active tab is a floating fill (float,
-   tiles, studio) the fill takes the color, as does the fill gliding between
-   tabs (layouts.css .tb-fill), without the ring. Rail's active tab is joined
-   to the terminal, so it keeps its fill. */
-	/* the colors are the theme's data hues (themes.css: its ANSI colors and hues between them) */
-	[data-tc='red'] {
-		--tc: var(--data-5);
-	}
-	[data-tc='orange'] {
-		--tc: var(--data-2);
-	}
-	[data-tc='yellow'] {
-		--tc: var(--data-6);
-	}
-	[data-tc='green'] {
-		--tc: var(--data-1);
-	}
-	[data-tc='teal'] {
-		--tc: var(--data-4);
-	}
-	[data-tc='blue'] {
-		--tc: var(--data-0);
-	}
-	[data-tc='purple'] {
-		--tc: var(--data-7);
-	}
-	[data-tc='pink'] {
-		--tc: var(--data-3);
-	}
+   menus.rs): data-tc on a tab (tabbar.rs color) or a swatch sets --tc
+   (themes.css, shared with session colors);
+   where a tab carries a surface wash the wash is the sole color marker
+   (hiding .tn-tc so there is one carrier per fact). Float, tiles, studio
+   and dock never show the dot in the tab bar. Rail and the vertical list
+   show it on the tabs without a wash (the active one, and lifted, picked
+   and drop-target ones); Mission Control cards and the phone drawer always
+   do. */
 	.tn-tc {
 		display: none;
 		flex: none;
@@ -561,12 +572,36 @@
 			display: block;
 		}
 	}
-	/* the open tab of a color: its fill takes the color (its dot names it); its edge stays the
-   layout's, never the color's (an edge's color is state) */
-	html.lay-float .tt.on[data-tc],
-	html.lay-tiles .tt.on[data-tc],
-	html.lay-studio .tt.on[data-tc] {
+	/* inactive colored tabs: soft surface wash across every desktop layout and
+   vertical list; exclude .lifted so dragged tabs keep their opaque --bg-6
+   card, exclude .picked and .drop so selection and drop-target tints survive,
+   and hide the duplicate .tn-tc dot (Rail and the vertical list show it on
+   the tabs excluded here) */
+	#tabbar .tt[data-tc]:not(.on, .lifted, .picked, .drop),
+	.tn-vt .nav-row[data-tc]:not(.on, .lifted, .picked, .drop) {
+		background: rgb(from var(--tc) r g b / var(--tc-wash-a, 9%));
+		&:hover {
+			background: rgb(from var(--tc) r g b / var(--tc-wash-hover-a, 15%));
+		}
+		&:active {
+			background: rgb(from var(--tc) r g b / var(--tc-wash-active-a, 18%));
+		}
+		.tn-tc {
+			display: none;
+		}
+	}
+	/* the open tab of a color: floating fills (float, tiles, studio, dock) take
+   the color wash; Rail and the vertical list keep their neutral selected fill
+   and show .tn-tc as the color cue */
+	html.lay-float .tt.on[data-tc]:not(.lifted, .picked, .drop),
+	html.lay-tiles .tt.on[data-tc]:not(.lifted, .picked, .drop),
+	html.lay-studio .tt.on[data-tc]:not(.lifted, .picked, .drop) {
 		background: rgb(from var(--tc) r g b/18%);
+	}
+	/* their tabs are sized by content: a dot that came and went with a tab's
+   state would change its width and shift its neighbors */
+	html:is(.lay-float, .lay-tiles, .lay-studio, .lay-dock) #tabbar .tt .tn-tc {
+		display: none;
 	}
 	#tabbar .tb-fill[data-tc] {
 		background: rgb(from var(--tc) r g b/18%);
@@ -576,8 +611,9 @@
 	}
 
 	/* a tab with resource limits: a quiet gauge after its title (tabbar.rs,
-   vtabs.rs), titled with them */
-	.tn-lim {
+   vtabs.rs), titled with them; a muted one: a crossed bell */
+	.tn-lim,
+	.tn-muted {
 		display: grid;
 		place-items: center;
 		flex: none;

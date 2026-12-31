@@ -30,6 +30,24 @@ fn held_completion_replies_are_not_merged_with_typing() {
 	]);
 }
 
+/// The link as window tests move it.
+impl Client {
+	/// The link drops.
+	pub(crate) fn drops(&self) {
+		self.shared.end_pending("the connection dropped");
+	}
+
+	/// The dropped link reaches a daemon of protocol `level`.
+	pub(crate) fn reconnects(&self, level: u32) {
+		self.shared.welcomed(2, level, None);
+	}
+
+	/// The daemon is gone for good (window tests).
+	pub(crate) fn lose(&self) {
+		self.shared.push(Update::Lost);
+	}
+}
+
 /// Requests within the byte budget arrive in the order sent, and `close`
 /// finishes the connection cleanly after them.
 #[cfg(unix)]
@@ -1193,6 +1211,7 @@ fn pane_restart_replaces_a_late_wake_atomically_and_supports_older_daemons() {
 		plugin:    None,
 		limits:    None,
 		reopens:   None,
+		folder_of: None,
 	};
 	let (client, sent) = recording(wire::HIBERNATE_LEVEL, None);
 	let snapshot = |instance, restart_id| Reply::Snapshot {
@@ -1353,6 +1372,7 @@ fn mirrors_take_the_daemons_prompt_values_and_config_in_order_with_their_screens
 		plugin:    None,
 		limits:    None,
 		reopens:   None,
+		folder_of: None,
 	};
 	// While a preview shows, a new pane takes it; a commit ends it.
 	let rainbow = PromptConfig { style: PromptStyle::Rainbow, ..config.clone() };
@@ -2343,6 +2363,7 @@ fn a_retired_mirror_is_freed_after_the_pane_lock() {
 		plugin:    None,
 		limits:    None,
 		reopens:   None,
+		folder_of: None,
 	};
 	type Retire<'a> = &'a dyn Fn(&Client);
 	let retire: [(&str, usize, Retire<'_>); 5] = [

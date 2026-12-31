@@ -10,8 +10,8 @@
 //! a pen-orange pip and toggles the column. Rail's column draws it as a
 //! row like New tab and Files above it: the bell, Inbox, the count and the
 //! shortcut. Studio with vertical tabs, whose bar is the column's head row,
-//! keeps a second badge at the column's foot ([`foot_badge`]) and shows that
-//! one.
+//! keeps a second badge beside the filter at the column's foot
+//! ([`foot_badge`]) and shows that one.
 //!
 //! The column has four sections, top to bottom, each shown only while it
 //! has something:
@@ -77,7 +77,8 @@
 //! A pane counts as read once it has stayed in sight (focused, its window in
 //! front) for [`READ_MS`] ([`sync_sight`]): tabs and sessions passed through
 //! on the way elsewhere (⇧⌘], a session switch) keep their alerts and
-//! entries.
+//! entries. That stay also wakes a hibernated pane under the Wake on focus
+//! setting.
 
 use std::time::Duration;
 
@@ -128,7 +129,7 @@ pub(in crate::view) fn install(app: &mut Tern) {
 	app.ui.on_action(owner, |doc, action: &Clock| {
 		let action = *action;
 		super::defer(doc, move |app| match action {
-			Clock::Read(pane) => read(app, pane),
+			Clock::Read { pane, wakes } => read(app, pane, wakes),
 			Clock::Ladder => {
 				app.inbox.ladder = None;
 				app.render();
@@ -478,7 +479,11 @@ struct Glide(AnimId);
 
 #[derive(Clone, Copy)]
 enum Clock {
-	Read(u64),
+	/// `pane` stayed in sight; `wakes` unless it came into sight awake.
+	Read {
+		pane:  u64,
+		wakes: bool,
+	},
 	Ladder,
 }
 
@@ -670,11 +675,13 @@ pub fn badge(app: &mut Tern, parent: NodeId, before: Option<NodeId>) {
 	}
 }
 
-/// Mounts the count badge at the foot of the vertical tab column
-/// (`#sidebar`), which Studio shows in place of the tab bar's while its
-/// tabs are vertical (`studio.css`).
-pub fn foot_badge(app: &mut Tern, sidebar: NodeId) {
-	let button = build(app, sidebar);
+/// Mounts a second count badge in the sidebar's filter row, before `field`.
+/// Studio with vertical tabs shows it instead of the tab bar's badge
+/// (`studio.css`).
+pub fn foot_badge(app: &mut Tern, field: NodeId) {
+	let row = app.ui.parent(field).expect("the filter's row");
+	let button = build(app, row);
+	app.ui.insert_before(row, button, Some(field));
 	app.ui.set_attr(button, "id", "tn-ib-badge-foot");
 	app.ui.add_class(button, "tn-ib-foot");
 	app.ui.attach_component_sheets(button, BADGE_HOST, &[
@@ -1131,8 +1138,14 @@ pub(super) fn sync_sight(app: &mut Tern) {
 		app.ui.cancel_timer_for(owner, timer);
 	}
 	app.inbox.sight = now.map(|pane| {
+		// Put to sleep while in sight, it stays asleep. Until its daemon answers
+		// (`instance` 0) a pane only looks awake.
+		let wakes = app
+			.session
+			.pane(pane)
+			.is_some_and(|p| p.hibernated || p.instance == 0);
 		let timer = app.ui.after_for(owner, READ_MS, move |doc| {
-			doc.emit(owner, Clock::Read(pane));
+			doc.emit(owner, Clock::Read { pane, wakes });
 		});
 		(pane, Some(timer))
 	});
@@ -1160,8 +1173,10 @@ pub(super) fn acknowledge_in_sight(app: &mut Tern) {
 	}
 }
 
-/// Pane `pane` stayed in sight [`READ_MS`]: its alert and entries go.
-fn read(app: &mut Tern, pane: u64) {
+/// Pane `pane` stayed in sight [`READ_MS`]: its alert and entries go, and
+/// under Wake on focus it wakes, if it `wakes` at all and no wake of it failed:
+/// trying that again is the user's call.
+fn read(app: &mut Tern, pane: u64, wakes: bool) {
 	if app.inbox.sight.map(|(p, _)| p) != Some(pane) {
 		return;
 	}
@@ -1170,6 +1185,15 @@ fn read(app: &mut Tern, pane: u64) {
 			sight.1 = None;
 		}
 		app.session.seen();
+		if wakes
+			&& app.session.settings.hibernate.wake_on_focus
+			&& app
+				.session
+				.pane(pane)
+				.is_some_and(|p| p.wake_error.is_none())
+		{
+			app.session.wake_pane(pane);
+		}
 		app.render();
 	} else {
 		// Out of sight since, with no render to notice: the next one starts
@@ -2396,10 +2420,13 @@ fn keep(app: &mut Tern, tab: u64) {
 	sweep(app);
 }
 
-/// Mutes chatty tab `tab`: nothing it does is recorded, its entries go.
+/// Mutes chatty tab `tab` ([`super::attention::set_alerts`]), its rows
+/// sliding away as in [`sweep`].
 fn mute(app: &mut Tern, tab: u64) {
-	app.session.mute_tab(tab, true);
-	sweep(app);
+	// Before the mute, which renders.
+	app.inbox.swept = true;
+	super::attention::set_alerts(app, tab, false);
+	focus_list(app);
 }
 
 /// Gives the list the keyboard back after a button in it took a press.
@@ -2802,7 +2829,8 @@ mod tests {
 		let mut app = app(Layout::Studio, TabOrientation::Vertical);
 		let foot = foot_button(&app).expect("a foot badge");
 		let bar = badge_button(&app).expect("a bar badge");
-		assert_eq!(app.ui.parent(foot), Some(app.regions.sidebar));
+		let row = child(&app.ui, super::super::vtabs::foot(&app), "tn-vt-find");
+		assert_eq!(app.ui.parent(foot), Some(row));
 		assert_eq!(bell(&app), app.ui.children(foot).first().copied());
 		assert_ne!(foot, bar);
 

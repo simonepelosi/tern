@@ -16,6 +16,7 @@
 //! the save state) under it ([`phone_top`]); the file view's toolbar floats
 //! at the foot as one pill (`stencil_editor::FileView::set_touch`).
 
+use stencil_code::LineRange;
 use stencil_editor::{Bar, FileView};
 use stencil_ui::{Document, NodeId, PointerButton, RetainedComponent, Tag, ui};
 use tern_icons::Icon;
@@ -410,7 +411,7 @@ fn done(app: &mut Tern) {
 	app.render();
 }
 
-/// Opens `file` at `line` (1-based) as the phone's file page.
+/// Opens `file` at `line` as the phone's file page.
 ///
 /// It is pushed over the focused pane, Back named `back`'s label (else for
 /// that pane) and
@@ -420,7 +421,7 @@ fn done(app: &mut Tern) {
 pub fn open_page(
 	app: &mut Tern,
 	file: FileRef,
-	line: Option<u32>,
+	line: Option<LineRange>,
 	origin: plugins::Origin,
 	back: Option<Return>,
 ) -> Option<u64> {

@@ -10,11 +10,11 @@ use crate::{
 	types::{
 		AssembleResult, BackendConfig, BackendId, BinaryMeta, BytesChunk, CfgGraph, DataKind,
 		DecompileOptions, DecompiledFunc, EaInfo, EvalExprResult, ExecResult, ExportInfo, ExportKind,
-		ExportResult, FindNextKind, FunctionInfo, ImportInfo, LinearMetrics, LinearSlice, ListSort,
-		MutationResult, NameInfo, NavBand, OperandRepr, PagedList, PatchedByte, ProblemInfo,
-		ProgressEvent, ProximityGraph, SearchHit, SearchKind, SegmentInfo, SignatureInfo,
-		StackFrameInfo, StringEncoding, StringInfo, TypeDetail, TypeLibInfo, TypeSummary,
-		XrefTreeNode, XrefsResult,
+		ExportResult, FindNextKind, FunctionFolder, FunctionInfo, FunctionLink, ImportInfo,
+		LinearMetrics, LinearSlice, ListSort, MutationResult, NameInfo, NavBand, OperandRepr,
+		PagedList, PatchedByte, ProblemInfo, ProgressEvent, ProximityGraph, SearchHit, SearchKind,
+		SegmentInfo, SignatureInfo, StackFrameInfo, StringEncoding, StringInfo, TypeDetail,
+		TypeLibInfo, TypeSummary, XrefTreeNode, XrefsResult,
 	},
 };
 
@@ -69,13 +69,51 @@ pub enum DisasmOp {
 	/// Paginated, filterable Functions table.
 	ListFunctions {
 		/// Start item index.
-		offset: u64,
+		offset:     u64,
 		/// Page size.
-		limit:  u32,
+		limit:      u32,
 		/// Optional case-insensitive substring/regex filter.
-		filter: Option<String>,
+		filter:     Option<String>,
 		/// Sort key.
-		sort:   ListSort,
+		sort:       ListSort,
+		/// Leave out functions named after their address.
+		#[serde(default)]
+		named_only: bool,
+		/// Only what this folder holds directly (`"/"`: what no folder holds);
+		/// `None` lists every function.
+		#[serde(default)]
+		folder:     Option<String>,
+	},
+	/// Every function folder, each parent before its children.
+	ListFunctionFolders {
+		/// Count only functions with a name of their own.
+		named_only: bool,
+	},
+	/// Create a function folder and move `functions` into it.
+	CreateFunctionFolder {
+		/// Path from the root.
+		path:      String,
+		/// Entries to move.
+		functions: Vec<FunctionLink>,
+	},
+	/// Rename or move a function folder.
+	RenameFunctionFolder {
+		/// Current path.
+		path:     String,
+		/// New path.
+		new_path: String,
+	},
+	/// Delete a function folder, leaving what it holds in its parent.
+	DeleteFunctionFolder {
+		/// Path from the root.
+		path: String,
+	},
+	/// Move functions into a folder (`"/"`: out of theirs).
+	MoveFunctions {
+		/// Entries to move.
+		functions: Vec<FunctionLink>,
+		/// Destination path.
+		folder:    String,
 	},
 	/// Paginated, filterable Strings table.
 	ListStrings {
@@ -594,6 +632,8 @@ pub enum DisasmReply {
 	Decompile(DecompiledFunc),
 	/// Paginated functions list.
 	Functions(PagedList<FunctionInfo>),
+	/// Function folders.
+	FunctionFolders(Vec<FunctionFolder>),
 	/// Paginated strings list.
 	Strings(PagedList<StringInfo>),
 	/// Paginated imports list.

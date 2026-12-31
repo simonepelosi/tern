@@ -341,6 +341,7 @@ fn mount_block(ui: &mut Document, body: NodeId, id: u64, root: Place) -> GitView
 		INSPECTOR,
 		super::diff::SHEET,
 		DIFF,
+		super::comment::SHEET,
 		PHONE,
 		REPO_PHONE,
 		CODE,
@@ -571,6 +572,8 @@ impl Reaction for Git {
 		// Hidden inspectors keep linked worktrees and composer drafts.
 		let mut retained = sheet_roots(app, &mounted(app));
 		retained.extend(super::prefs::git::retained_root(app));
+		#[cfg(native)]
+		retained.extend(app.opens.reviewing().cloned());
 		app.session.retain_repos(&retained);
 		#[cfg(native)]
 		crate::plugins::reviews_rendered(app);

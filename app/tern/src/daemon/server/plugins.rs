@@ -357,9 +357,7 @@ impl Daemon {
 			let Some(plugins) = &self.hubs.plugins else {
 				return Err(no_block(&launch.kind));
 			};
-			let cwd = Some(expand_home(&spawn.cwd))
-				.filter(|dir| enterable_dir(dir))
-				.unwrap_or_else(crate::session::home_dir);
+			let cwd = super::spawn_cwd(expand_home(&spawn.cwd));
 			let block = BlockLaunch {
 				kind:  launch.kind.clone(),
 				args:  launch.args.clone(),
@@ -422,6 +420,8 @@ impl Daemon {
 				moved_to: None,
 				tmux: super::FollowedTmux::default(),
 				password: None,
+				front: None,
+				front_due: false,
 				shadow: None,
 				cc: None,
 				seq,

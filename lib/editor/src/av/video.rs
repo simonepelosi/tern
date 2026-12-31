@@ -1,6 +1,7 @@
-//! [`VideoView`]: the native GPU video player (`Mode::Video`).
+//! [`VideoView`]: the GPU video player (`Mode::Video`).
 //!
-//! Opens video streams off the UI thread via `stencil_code::work`, presents
+//! Native video streams open off-thread via `stencil_code::work`; the browser
+//! opens in-memory video on the UI thread. The view presents
 //! zero-copy `IOSurface` frames on macOS (`add_external_image`) or in-place
 //! updated premultiplied RGBA8 textures (`update_image`) with zero per-frame
 //! DOM relayout. The picture fills the view; its transport floats over its
@@ -22,10 +23,9 @@ use std::{
 };
 
 use stencil_av::{MediaSource, VideoFrame, VideoInfo, VideoPlayer};
-use stencil_code::{
-	MenuContext,
-	work::{self, Budget, Handle, Task},
-};
+use stencil_code::MenuContext;
+#[cfg(not(target_arch = "wasm32"))]
+use stencil_code::work::{self, Budget, Handle, Task};
 use stencil_color::Rgba;
 use stencil_icons::Icon;
 use stencil_kit::{decorative_icon, toast};
@@ -80,6 +80,7 @@ pub struct Handoff {
 }
 
 /// Background worker task opening [`VideoPlayer`].
+#[cfg(not(target_arch = "wasm32"))]
 struct OpenVideoTask {
 	source:   MediaSource,
 	headless: bool,
@@ -87,6 +88,7 @@ struct OpenVideoTask {
 	done:     bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Task for OpenVideoTask {
 	type Out = Result<VideoPlayer, String>;
 
@@ -349,7 +351,7 @@ impl VideoHandle {
 	}
 }
 
-/// Native GPU video player view (`Mode::Video`).
+/// GPU video player view (`Mode::Video`).
 pub struct VideoView {
 	root:           NodeId,
 	stage:          NodeId,
@@ -366,6 +368,7 @@ pub struct VideoView {
 	waker:          Wake,
 	headless:       bool,
 	source_key:     VideoSourceKey,
+	#[cfg(not(target_arch = "wasm32"))]
 	opening:        Option<Handle<Result<VideoPlayer, String>>>,
 	player:         Option<VideoPlayer>,
 	info:           Option<VideoInfo>,
@@ -388,6 +391,7 @@ pub struct VideoView {
 	source:         Option<MediaSource>,
 	/// Where to go, and whether to play, once the opening source lands
 	/// ([`VideoView::resume`]).
+	#[cfg(not(target_arch = "wasm32"))]
 	pending:        Option<(f64, bool)>,
 	/// Whether a mouse or pen is over the view.
 	hover:          bool,
@@ -484,6 +488,14 @@ impl VideoView {
 		doc.on(root, EventKind::PointerMove, move |doc, ev| on_pointer_move(doc, root, ev));
 		doc.on(root, EventKind::PointerLeave, move |doc, ev| on_pointer_leave(doc, root, ev));
 		doc.on(stage, EventKind::PointerDown, move |doc, ev| on_stage_down(doc, root, ev));
+		#[cfg(target_arch = "wasm32")]
+		doc.on(stage, EventKind::Click, move |doc, ev| {
+			// For non-mouse pointers browsers grant activation on release,
+			// which is when the engine dispatches this click.
+			if ev.pointer.kind != PointerType::Mouse {
+				on_stage_primary(doc, root, ev);
+			}
+		});
 		doc.on(hud, EventKind::PointerDown, |_, ev| ev.stop());
 		doc.on(hud, EventKind::PointerEnter, move |doc, ev| on_hud_hover(doc, root, ev, true));
 		doc.on(hud, EventKind::PointerLeave, move |doc, ev| on_hud_hover(doc, root, ev, false));
@@ -550,6 +562,7 @@ impl VideoView {
 			waker: waker.clone(),
 			headless: false,
 			source_key: VideoSourceKey::None,
+			#[cfg(not(target_arch = "wasm32"))]
 			opening: None,
 			player: None,
 			info: None,
@@ -568,6 +581,7 @@ impl VideoView {
 			duration_secs: None,
 			scrubbing_vol: false,
 			source: None,
+			#[cfg(not(target_arch = "wasm32"))]
 			pending: None,
 			hover: false,
 			over_hud: false,
@@ -634,12 +648,14 @@ impl VideoView {
 		self.open_source(doc, MediaSource::bytes(Arc::clone(bytes), ext));
 	}
 
-	/// Starts background opening of `source` after releasing any previous
-	/// player and GPU texture.
+	/// Opens `source` after releasing any previous player and GPU texture.
 	fn open_source(&mut self, doc: &mut Document, source: MediaSource) {
 		self.clear_active(doc);
 		self.source = Some(source.clone());
-		self.pending = None;
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			self.pending = None;
+		}
 		self.error = None;
 		self.info = None;
 		self.duration_secs = None;
@@ -661,36 +677,54 @@ impl VideoView {
 
 		let wake = self.waker.clone();
 		let headless = self.headless;
-		self.opening = Some(work::spawn(
-			OpenVideoTask { source, headless, wake: wake.clone(), done: false },
-			wake,
-		));
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			self.opening = Some(work::spawn(
+				OpenVideoTask { source, headless, wake: wake.clone(), done: false },
+				wake,
+			));
+		}
+		#[cfg(target_arch = "wasm32")]
+		{
+			let result =
+				VideoPlayer::open(source, headless, Some(wake)).map_err(|err| err.to_string());
+			self.apply_open_result(doc, result);
+		}
 	}
 
-	/// Polls background open completion, uploads newly decoded frames with zero
-	/// relayout, and syncs transport HUD state. Returns `true` while loading,
-	/// awaiting frame 0, or playing.
+	/// Uploads newly decoded frames with zero relayout and syncs the HUD.
+	/// Returns `true` if the host should keep ticking without waiting for a
+	/// media event.
 	pub fn tick(&mut self, doc: &mut Document, _now: f64) -> bool {
-		let mut open_result = None;
-		if let Some(handle) = &self.opening {
-			let done = handle.drain(|res| open_result = Some(res));
-			if open_result.is_some() || done {
-				self.opening = None;
-			} else {
-				#[cfg(wasm)]
-				work::drive(doc);
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			let mut open_result = None;
+			if let Some(handle) = &self.opening {
+				let done = handle.drain(|res| open_result = Some(res));
+				if open_result.is_some() || done {
+					self.opening = None;
+				}
+			}
+			if let Some(res) = open_result {
+				self.apply_open_result(doc, res);
 			}
 		}
 
-		if let Some(res) = open_result {
-			self.apply_open_result(doc, res);
-		}
-
 		let Some(player) = &self.player else {
+			#[cfg(not(target_arch = "wasm32"))]
 			return self.opening.is_some();
+			#[cfg(target_arch = "wasm32")]
+			return false;
 		};
 
 		let frame = player.latest_frame();
+		#[cfg(target_arch = "wasm32")]
+		if let Some(err) = player.playback_error() {
+			self.clear_active(doc);
+			self.apply_open_result(doc, Err(err.to_string()));
+			doc.mark_paint(self.stage);
+			return false;
+		}
 		let st = player.state();
 
 		if let Some((seq, frame)) = frame
@@ -725,12 +759,16 @@ impl VideoView {
 		self.sync_controls(doc, st.playing, st.muted, st.looping, st.rate, st.volume);
 		self.sync_ratio(doc);
 		self.sync_hud(doc);
-		st.playing || self.opening.is_some() || (self.last_frame_seq == 0 && !st.ready)
+		#[cfg(not(target_arch = "wasm32"))]
+		return st.playing || self.opening.is_some() || (self.last_frame_seq == 0 && !st.ready);
+		#[cfg(target_arch = "wasm32")]
+		return st.playing;
 	}
 
 	/// True once background open settled and frame 0 (or an error card) has
 	/// arrived.
 	pub fn settled(&self) -> bool {
+		#[cfg(not(target_arch = "wasm32"))]
 		if self.opening.is_some() {
 			return false;
 		}
@@ -789,7 +827,10 @@ impl VideoView {
 		self.clear_active(doc);
 		self.source_key = VideoSourceKey::None;
 		self.source = None;
-		self.pending = None;
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			self.pending = None;
+		}
 	}
 
 	/// Where the video stands (its source, time, whether it plays), for
@@ -815,7 +856,12 @@ impl VideoView {
 		}
 		self.source_key = key;
 		self.open_source(doc, source);
-		self.pending = Some((at, playing));
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			self.pending = Some((at, playing));
+		}
+		#[cfg(target_arch = "wasm32")]
+		self.go_to(doc, at, playing);
 	}
 
 	/// Seeks to `at` and plays or pauses.
@@ -834,7 +880,10 @@ impl VideoView {
 
 	/// Drops the active player, open task, and GPU texture.
 	fn clear_active(&mut self, doc: &mut Document) {
-		self.opening = None;
+		#[cfg(not(target_arch = "wasm32"))]
+		{
+			self.opening = None;
+		}
 		self.player = None;
 		self.last_frame_seq = 0;
 		if let Some(texture) = self.stage_state.take() {
@@ -863,6 +912,7 @@ impl VideoView {
 				self.sync_timecode(doc, st.position_secs, self.duration_secs);
 				self.sync_controls(doc, st.playing, st.muted, st.looping, st.rate, st.volume);
 				self.sync_ratio(doc);
+				#[cfg(not(target_arch = "wasm32"))]
 				if let Some((at, playing)) = self.pending.take() {
 					self.go_to(doc, at, playing);
 				}
@@ -1205,20 +1255,28 @@ fn on_stage_down(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		return;
 	}
 	if ev.button == PointerButton::Primary {
-		ev.prevent();
-		// A finger has no hover: its first tap raises the bar, a tap while
-		// it shows plays or pauses.
-		let touch = ev.pointer.kind == PointerType::Touch;
-		with_video(doc, root, |doc, v| {
-			v.focus(doc);
-			if !touch || v.shown_hud {
-				v.toggle(doc);
-			}
-			if touch {
-				v.poke_hud(doc);
-			}
-		});
+		#[cfg(target_arch = "wasm32")]
+		if ev.pointer.kind != PointerType::Mouse {
+			return;
+		}
+		on_stage_primary(doc, root, ev);
 	}
+}
+
+fn on_stage_primary(doc: &mut Document, root: NodeId, ev: &mut Event) {
+	ev.prevent();
+	// A finger has no hover: its first tap raises the bar, a tap while it
+	// shows plays or pauses.
+	let touch = ev.pointer.kind == PointerType::Touch;
+	with_video(doc, root, |doc, v| {
+		v.focus(doc);
+		if !touch || v.shown_hud {
+			v.toggle(doc);
+		}
+		if touch {
+			v.poke_hud(doc);
+		}
+	});
 }
 
 fn on_keydown(doc: &mut Document, root: NodeId, ev: &mut Event) {

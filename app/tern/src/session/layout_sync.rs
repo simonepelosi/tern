@@ -17,7 +17,7 @@ use std::collections::{HashSet, VecDeque};
 
 use serde::Serialize;
 
-use super::attach::{SavedTab, Structure};
+use super::attach::{SavedPane, SavedTab, Structure};
 use crate::layout::{Axis, Dir, Node, Sheet, Split};
 
 /// What a window knows of the structure its daemon keeps for it.
@@ -111,9 +111,11 @@ impl LayoutSync {
 /// stays closed, and one theirs closed does not come back. A session or
 /// tab only the window changed is the window's; one both changed is
 /// theirs, with the window's blocks opened and closed in it. The Files
-/// width merges separately: theirs wins only if they resized it. Each
-/// block ends up in one tab at most. What the window shows (its session,
-/// tab and size) stays its own as it adopts the result.
+/// width merges separately: theirs wins only if they resized it. So does a
+/// block that went from a file's text to its viewer or page, or back: the
+/// window's stands where only the window did that. Each block ends up in one
+/// tab at most. What the window shows (its session, tab and size) stays its
+/// own as it adopts the result.
 pub(super) fn rebase(base: &Structure, mine: &Structure, mut theirs: Structure) -> Structure {
 	let ids = |s: &Structure| -> HashSet<u64> { s.panes.iter().map(|p| p.id).collect() };
 	let (before, now, there) = (ids(base), ids(mine), ids(&theirs));
@@ -187,6 +189,17 @@ pub(super) fn rebase(base: &Structure, mine: &Structure, mut theirs: Structure) 
 		.tabs
 		.retain_mut(|tab| keep_blocks(tab, |id| live.contains(&id) && placed.insert(id)));
 	theirs.panes.retain(|p| !closed.contains(&p.id));
+	for pane in &mut theirs.panes {
+		if let Some(shown) = mine.panes.iter().find(|p| p.id == pane.id)
+			&& let Some(was) = base.panes.iter().find(|p| p.id == pane.id)
+			&& was.file.is_some() != shown.file.is_some()
+			// Theirs left it as it was; or it became the file's viewer or page
+			// here, where theirs merely moved its caret or scrolled.
+			&& (same(was, pane) || (shown.file.is_none() && same_file(was, pane)))
+		{
+			*pane = shown.clone();
+		}
+	}
 	theirs.panes.extend(
 		mine
 			.panes
@@ -221,6 +234,11 @@ pub(super) fn rebase(base: &Structure, mine: &Structure, mut theirs: Structure) 
 	theirs
 }
 
+/// Whether `a` and `b` are file blocks of one file.
+fn same_file(a: &SavedPane, b: &SavedPane) -> bool {
+	matches!((&a.file, &b.file), (Some(a), Some(b)) if a.path == b.path)
+}
+
 /// Whether `a` and `b` say the same.
 fn same(a: &impl Serialize, b: &impl Serialize) -> bool {
 	match (serde_json::to_value(a), serde_json::to_value(b)) {
@@ -243,6 +261,7 @@ fn blocks(tab: &SavedTab) -> Vec<u64> {
 	let mut ids = tab.root.leaves();
 	ids.extend(tab.pips.iter().map(|pip| pip.pane));
 	ids.extend(tab.sheets.iter().flat_map(Sheet::panes));
+	ids.extend(tab.terminal_glimpse);
 	ids
 }
 
@@ -255,6 +274,10 @@ fn blocks(tab: &SavedTab) -> Vec<u64> {
 /// sheet theirs lost goes beside the focused block too: nothing stays in no
 /// tab, and the window parts it from a Workplane as it adopts the result.
 fn place(tab: &mut SavedTab, mine: &SavedTab, id: u64) {
+	if mine.terminal_glimpse == Some(id) && tab.terminal_glimpse.is_none() {
+		tab.terminal_glimpse = Some(id);
+		return;
+	}
 	let first = tab.root.leaves().first().copied().unwrap_or(tab.focus);
 	let plane = matches!((&tab.root, &mine.root), (Node::Leaf(a), Node::Leaf(b)) if a == b);
 	if let Some(sheet) = mine
@@ -361,6 +384,7 @@ fn keep_blocks(tab: &mut SavedTab, mut keep: impl FnMut(u64) -> bool) -> bool {
 		sheet.tiles.retain(|tile| kept && keep(tile.pane));
 		kept
 	});
+	tab.terminal_glimpse.take_if(|id| !keep(*id));
 	if gone.len() == leaves.len() {
 		if tab.pips.is_empty() {
 			return false;

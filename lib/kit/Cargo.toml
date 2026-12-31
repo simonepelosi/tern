@@ -13,6 +13,7 @@ license.workspace = true
 serde = ["dep:serde"]
 
 [dependencies]
+stencil-encoding.workspace = true
 stencil-hash.workspace = true
 serde = { workspace = true, optional = true }
 # Browser views: a search engine's predicted searches (`browser::predictions`).

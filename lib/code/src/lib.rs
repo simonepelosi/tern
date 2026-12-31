@@ -157,7 +157,7 @@ use stencil_ui::{
 	Atom as ClassAtom, EditCommand, EditContext, Modifiers, NodeId, PointerButton, ScrollGlide,
 	Sheet, TimerId, WheelScroll, css::Value, gfx, sheet, ui,
 };
-pub use stencil_vim::{ExCommand as VimExCommand, VimMode, VimStatus};
+pub use stencil_vim::{ExCommand as VimExCommand, VimMode, VimStatus, vimrc::Vimrc};
 
 pub use self::{
 	atom::{Atom, AtomKind},
@@ -168,7 +168,7 @@ pub use self::{
 	find::{FindAction, FindBar},
 	ghost::{Advance as GhostAdvance, GhostText},
 	host::{
-		AtomHover, CodeAction, CodeData, CodeHandle, CodePolicy, CodeSource, DocMut, Feel,
+		AtomHover, CodeAction, CodeData, CodeHandle, CodePolicy, CodeSource, DocMut, Feel, LineRange,
 		MenuContext, OpenTarget, Undoable, chord_keys,
 	},
 	inlay::{CodeHover, InlayHint, InlayKind, InlayTooltip},
@@ -625,8 +625,8 @@ struct Scroll {
 	glide:          ScrollGlide,
 	/// The byte the glide centers.
 	glide_at:       usize,
-	/// A caret reveal asked before the cell was measured (a goto with the
-	/// open): the primary caret is revealed at the first layout (true:
+	/// A caret reveal asked before the first layout (a goto with the open):
+	/// the primary caret is revealed once the view has its box (true:
 	/// centered).
 	reveal_due:     Option<bool>,
 	/// A [`CodeView::place`] asked before the cell was measured (a restored

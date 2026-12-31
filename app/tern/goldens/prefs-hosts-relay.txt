@@ -1,0 +1,16 @@
+# Settings › Hosts › Sharing: Use Stencil's relay, on (the default) and switched off; a search for
+# "relay" finds the row. Then Connect from mobile with the relay off: the sheet says where the
+# phone has to be, and, with no address a phone could reach, why there is no code.
+ready
+prefs hosts
+shot prefs-hosts-relay-on
+click ".pf-row:nth-child(2) [role=switch]"
+wait 500
+shot prefs-hosts-relay-off
+prefs search relay
+shot prefs-hosts-relay-search
+prefs close
+connect-mobile
+shot connect-mobile-relay-off
+connect-mobile no-address
+shot connect-mobile-no-address

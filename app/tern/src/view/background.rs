@@ -10,7 +10,7 @@ use stencil_i18n::tr;
 use stencil_thread::{Qos, blocking};
 use stencil_ui::{Document, ImageKey, NodeId, PaintCx, Painted, TimerId, gfx};
 
-pub(super) use self::playback::video_ready;
+pub(super) use self::{deck::image_thumbnail, playback::video_ready};
 use self::{
 	deck::{Deck, Media},
 	playback::Playback,

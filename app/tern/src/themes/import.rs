@@ -286,7 +286,7 @@ fn unescape(text: &str) -> String {
 fn fetch(url: &str) -> Result<String, Error> {
 	let _span = tracing::debug_span!("themes_import_fetch", url).entered();
 	let fail = |why: String| Error::Fetch { url: url.to_owned(), why };
-	let mut response = crate::account::http_agent(Some(FETCH_TIMEOUT))
+	let mut response = crate::service::http_agent(Some(FETCH_TIMEOUT))
 		.get(url)
 		.config()
 		.max_redirects(5)

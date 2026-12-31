@@ -214,12 +214,7 @@ pub fn mount(app: &mut Tern) {
 				app.session.focus(pane);
 				app.render();
 			},
-			Action::Mute(pane) => {
-				if let Some(tab) = app.session.pane_tab(pane).map(|t| t.id) {
-					app.session.mute_tab(tab, true);
-					app.render();
-				}
-			},
+			Action::Mute(pane) => super::attention::mute(app, pane),
 		});
 		true
 	});
@@ -576,7 +571,7 @@ fn card_menu(app: &mut Tern, slot: NodeId, x: f32, y: f32) {
 				doc.emit(stack, Action::Open(pane));
 			}),
 		MenuItem::new(tr!("phone.banners.mute_this_tab"))
-			.lead(Icon::Bell)
+			.lead(Icon::BellOff)
 			.on_click(move |doc| {
 				doc.emit(stack, Action::Mute(pane));
 			}),

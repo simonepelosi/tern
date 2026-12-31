@@ -28,6 +28,12 @@
 //!   messageId, messageFingerprint?, messageOccurrence?}` forks up to a message
 //!   ([`fork_meta`], [`fingerprint`]); both read it from any client.
 //!
+//! ACP beyond the schema crate:
+//!
+//! - Session cursors: `cursor_update` session updates announce the positions
+//!   `session/fork` takes as its `cursorId` ([`Cursor`]), to a client that
+//!   declared `session.cursors`.
+//!
 //! Other agents:
 //!
 //! - Cursor's `cursor/*` requests and notifications: [`cursor`].
@@ -43,7 +49,12 @@
 //!   ([`error_auth_methods`]).
 //! - Antigravity: its step list as `update_steps` tool calls ([`steps`]),
 //!   steering by another `session/prompt` ([`prompt_steering`]), and AIR's fork
-//!   points by `messageId` alone, from 1.6.0 ([`message_cut`]).
+//!   points by `messageId` alone, from 1.6.0 ([`cut`]).
+//! - Mistral Vibe: `session/fork._meta.messageId` forks after the turn of that
+//!   user message ([`prompt_fork_meta`], [`cut`]).
+//! - `OpenCode`: the folder a session belongs to in the error refusing it
+//!   elsewhere ([`session_folder`]), and `session/list` entries tagged
+//!   `_meta["opencode/child-session"]` ([`child_session`]).
 //!
 //! Parsing is lenient: unknown strings and missing optional fields degrade
 //! to `None` (or [`AuthKind::Other`]) instead of failing.
@@ -57,7 +68,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{acp, catalog::CODEX_ADAPTER, news::Version};
+use crate::{RpcError, acp, catalog::CODEX_ADAPTER, news::Version};
 
 /// `value[key]` as an owned string; `None` when absent or not a string.
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -69,16 +80,58 @@ fn text(value: &Value, key: &str) -> Option<String> {
 /// before its first prompt, as a saved model does.
 const ANTIGRAVITY_CUT: (u64, u64, u64) = (1, 6, 0);
 
-/// Whether the agent's `session/fork` takes a fork point ([`fork_meta`])
-/// without its launch saying so.
+/// What a copy keeps when `session/fork` names a message to cut at.
 ///
-/// Antigravity advertises only the plain fork, so its version decides.
-pub fn message_cut(init: &acp::InitializeResponse) -> bool {
-	init.agent_info.as_ref().is_some_and(|info| {
-		info.name == ANTIGRAVITY
-			&& Version::parse(&info.version)
-				.is_some_and(|v| (v.major, v.minor, v.patch) >= ANTIGRAVITY_CUT)
-	})
+/// ACP's fork capability alone copies the whole session, and an agent that
+/// doesn't know the message's `_meta` would do so too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+	/// The session up to an answer's message ([`fork_meta`]): the calls its
+	/// turn made after it are dropped (Claude).
+	Message,
+	/// The session up to the end of the turn holding an answer's message
+	/// ([`fork_meta`]; Codex, Antigravity).
+	Turn,
+	/// The session up to the end of the turn a user message started
+	/// ([`prompt_fork_meta`]; Mistral Vibe).
+	Prompt,
+}
+
+/// How the agent's `session/fork` cuts, for one whose launch doesn't say so
+/// ([`Launch::cut`](crate::catalog::Launch::cut)).
+///
+/// These agents advertise only the plain fork. Antigravity's version decides;
+/// every Vibe that forks reads the message, or refuses.
+pub fn cut(init: &acp::InitializeResponse) -> Option<Cut> {
+	let info = init.agent_info.as_ref()?;
+	match info.name.as_str() {
+		ANTIGRAVITY => Version::parse(&info.version)
+			.is_some_and(|v| (v.major, v.minor, v.patch) >= ANTIGRAVITY_CUT)
+			.then_some(Cut::Turn),
+		VIBE => Some(Cut::Prompt),
+		_ => None,
+	}
+}
+
+/// The folder a session belongs to, when `err` refuses to load or resume it
+/// under another: `OpenCode`'s `-32602` with `data: {sessionId, cwd,
+/// directory}`. `None` for any other error.
+pub fn session_folder(err: &RpcError) -> Option<&str> {
+	if err.code != RpcError::INVALID_PARAMS {
+		return None;
+	}
+	let data = err.data.as_ref()?;
+	data.get("cwd")?;
+	data.get("directory")?.as_str()
+}
+
+/// Whether a `session/list` entry is a subagent's session (`OpenCode` lists
+/// them beside the user's own).
+pub fn child_session(info: &acp::SessionInfo) -> bool {
+	info
+		.meta
+		.as_ref()
+		.is_some_and(|meta| meta.contains_key("opencode/child-session"))
 }
 
 /// `_session/steering` (request).
@@ -98,6 +151,9 @@ pub fn steering(init: &acp::InitializeResponse) -> bool {
 
 /// Antigravity's `agentInfo.name` (`agy acp`).
 pub const ANTIGRAVITY: &str = "Antigravity ACP Server";
+
+/// Mistral Vibe's `agentInfo.name` (`vibe-acp`).
+const VIBE: &str = "@mistralai/mistral-vibe";
 
 /// Whether the agent steers its running turn with another `session/prompt`.
 ///
@@ -148,7 +204,7 @@ pub struct SteerRequest {
 	/// The session whose running turn takes the input.
 	session_id: acp::SessionId,
 	/// What to inject.
-	prompt:     Vec<acp::ContentBlock>,
+	pub prompt: Vec<acp::ContentBlock>,
 	/// Asks for `promptRequired` instead of a detached turn when idle.
 	#[serde(rename = "_meta")]
 	meta:       Value,
@@ -962,6 +1018,62 @@ pub fn fork_meta(
 	meta
 }
 
+/// `_meta` for a `session/fork` that ends with the turn of the user message
+/// `message_id` (Mistral Vibe).
+pub fn prompt_fork_meta(message_id: &str) -> acp::Meta {
+	let mut meta = acp::Meta::new();
+	meta.insert(String::from("messageId"), json!(message_id));
+	meta
+}
+
+/// The `sessionUpdate` tag of a [`Cursor`].
+pub const CURSOR_UPDATE: &str = "cursor_update";
+
+/// A position in a session that `session/fork` can end a copy at: everything
+/// the agent did before it is in the copy, nothing after it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor {
+	/// Its id, the fork's `cursorId`.
+	pub id: String,
+	/// Where it is.
+	pub at: Anchor,
+}
+
+/// What a [`Cursor`] is next to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Anchor {
+	/// Right before the user message with this `messageId`.
+	BeforeUser(String),
+	/// Right after the agent message with this `messageId`.
+	AfterMessage(String),
+	/// Right after the thought with this `messageId`.
+	AfterThought(String),
+	/// Right after the call with this `toolCallId`.
+	AfterTool(String),
+	/// Right after the compaction with this `compactionId`.
+	AfterCompaction(String),
+}
+
+impl Cursor {
+	/// The cursor a `cursor_update` announces; `None` for one that a fork
+	/// can't take, or at a place Tern doesn't know.
+	pub fn parse(update: &Value) -> Option<Self> {
+		update
+			.pointer("/capabilities/fork")
+			.filter(|fork| fork.is_object())?;
+		let anchor = update.get("anchor")?;
+		let at = match (anchor.get("type")?.as_str()?, anchor.get("position")?.as_str()?) {
+			("user_message", "before") => Anchor::BeforeUser(text(anchor, "messageId")?),
+			("agent_message", "after") => Anchor::AfterMessage(text(anchor, "messageId")?),
+			("agent_thought", "after") => Anchor::AfterThought(text(anchor, "messageId")?),
+			("tool_call", "after") => Anchor::AfterTool(text(anchor, "toolCallId")?),
+			("compaction", "after") => Anchor::AfterCompaction(text(anchor, "compactionId")?),
+			_ => return None,
+		};
+		Some(Self { id: text(update, "cursorId")?, at })
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1049,24 +1161,25 @@ mod tests {
 	}
 
 	#[test]
-	fn antigravity_cuts_at_a_message_from_1_6_0() {
+	fn a_fork_is_cut_only_for_agents_known_to_cut_it() {
 		let cuts = |info: Value| {
 			let mut init = json!({ "protocolVersion": 1 });
 			if !info.is_null() {
 				init["agentInfo"] = info;
 			}
-			message_cut(&serde_json::from_value(init).unwrap())
+			cut(&serde_json::from_value(init).unwrap())
 		};
 		for (name, version, cut) in [
-			(ANTIGRAVITY, "1.5.32", false),
-			(ANTIGRAVITY, "1.6.0", true),
-			(ANTIGRAVITY, "1.10.0", true),
-			(ANTIGRAVITY, "", false),
-			("claude-agent-acp", "1.6.1", false),
+			(ANTIGRAVITY, "1.5.32", None),
+			(ANTIGRAVITY, "1.6.0", Some(Cut::Turn)),
+			(ANTIGRAVITY, "1.10.0", Some(Cut::Turn)),
+			(ANTIGRAVITY, "", None),
+			("@mistralai/mistral-vibe", "3.2.10", Some(Cut::Prompt)),
+			("claude-agent-acp", "1.6.1", None),
 		] {
 			assert_eq!(cuts(json!({ "name": name, "version": version })), cut, "{name} {version}");
 		}
-		assert!(!cuts(Value::Null));
+		assert_eq!(cuts(Value::Null), None);
 	}
 
 	#[test]

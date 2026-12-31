@@ -123,6 +123,12 @@ impl Document {
 			.map_or([false; 2], |s| std::array::from_fn(|axis| s.user[axis] && s.max[axis] > 0.0))
 	}
 
+	/// Whether a box has already consumed part of this trackpad gesture,
+	/// on either axis. Read during a wheel or scroll-swipe event.
+	pub fn scroll_latched(&self) -> bool {
+		self.input.latch.is_some()
+	}
+
 	/// Destination of a running programmatic or snap scroll, if any.
 	pub fn scroll_target(&self, node: NodeId) -> Option<gfx::Vec2> {
 		smooth::target(self, node)
@@ -391,6 +397,21 @@ pub(super) struct Wheel {
 	pub(super) momentum: ScrollPhase,
 	/// Modifier keys.
 	pub(super) mods:     Modifiers,
+}
+
+impl Wheel {
+	/// The Wheel event of the scroll at `target`.
+	const fn event(&self, target: NodeId) -> Event {
+		let mut event = Event::new(EventKind::Wheel, target);
+		event.x = self.pos.x;
+		event.y = self.pos.y;
+		event.delta = self.delta;
+		event.precise = self.precise;
+		event.phase = self.phase;
+		event.momentum = self.momentum;
+		event.mods = self.mods;
+		event
+	}
 }
 
 /// `node`'s used `overscroll-behavior-x` / `-y`: its computed values when it
@@ -754,14 +775,7 @@ pub(super) fn wheel(doc: &mut Document, hit: impl Fn(&Document) -> Hits, wheel: 
 	if swipe::track(doc, &wheel) {
 		return true;
 	}
-	let mut event = Event::new(EventKind::Wheel, target);
-	event.x = wheel.pos.x;
-	event.y = wheel.pos.y;
-	event.delta = wheel.delta;
-	event.precise = wheel.precise;
-	event.phase = wheel.phase;
-	event.momentum = wheel.momentum;
-	event.mods = wheel.mods;
+	let mut event = wheel.event(target);
 	ran |= dispatch(doc, &mut event);
 	if event.is_prevented() {
 		swipe::refuse(doc);
@@ -784,6 +798,22 @@ pub(super) fn wheel(doc: &mut Document, hit: impl Fn(&Document) -> Hits, wheel: 
 		select::follow_scroll(doc);
 	}
 	ran |= swipe::offer(doc, target, &wheel, rest);
+	scrolled || ran
+}
+
+/// Dispatches `wheel` at `target`, then scrolls unless a handler prevented
+/// it, wherever the pointer is: no hit test, hover or navigation swipe
+/// ([`wheel`] has them). Returns whether a handler ran or a box moved.
+pub(super) fn send(doc: &mut Document, target: NodeId, wheel: &Wheel) -> bool {
+	let mut event = wheel.event(target);
+	let ran = dispatch(doc, &mut event);
+	if event.is_prevented() || !doc.contains(target) {
+		return ran;
+	}
+	let (scrolled, _) = scroll_default(doc, target, &Wheel { delta: event.delta, ..*wheel });
+	if scrolled {
+		select::follow_scroll(doc);
+	}
 	scrolled || ran
 }
 

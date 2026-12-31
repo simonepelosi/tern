@@ -40,8 +40,33 @@ use stencil_ui::{
 	Document, Keymap, NodeId, Tag,
 	css::{Property as P, Value as CssValue},
 };
+use tern_icons::Icon;
 
 use crate::tokens;
+
+/// Keep the first character in the text flow for selection and editor
+/// offsets. Return the remaining label to draw in the same styled run.
+pub(crate) fn append_leading_icon<'a>(
+	ui: &mut Document,
+	parent: NodeId,
+	text: &'a str,
+	icon: Option<Icon>,
+) -> &'a str {
+	let Some(icon) = icon else { return text };
+	let Some(first) = text.chars().next() else {
+		return text;
+	};
+	let (fallback, label) = text.split_at(first.len_utf8());
+	let slot = ui.create(Tag::Span);
+	ui.add_class(slot, "sf-t-icon");
+	ui.add_class(slot, "sf-leading-icon");
+	ui.append(parent, slot);
+	let glyph = ui.create(Tag::Span);
+	ui.append(slot, glyph);
+	ui.append_text(glyph, fallback);
+	crate::kinds::chips::append_icon(ui, slot, icon);
+	label
+}
 
 /// One styled run (`TspSpan`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -487,10 +512,10 @@ pub(crate) fn render_cited(
 		};
 		let span = &spans[i];
 		if span.cite.is_empty() {
-			return append_run(doc, parent, spans, i);
+			return append_run(doc, parent, spans, i, None);
 		}
 		let bare = Span { cite: Vec::new(), ..span.clone() };
-		let cite = cite_el(doc, parent, &bare, &span.cite, &numbered);
+		let cite = cite_el(doc, parent, &bare, &span.cite, &numbered, None);
 		let el = cite.el;
 		doc.set_state(el, cite);
 		el
@@ -503,9 +528,19 @@ pub(crate) fn render_cited(
 
 /// [`append`], returning the cited spans drawn, in order.
 pub fn append_cited(ui: &mut Document, parent: NodeId, spans: &[Span]) -> Vec<CiteEl> {
-	if let Some(split) = icon_runs(spans) {
-		return append_cited(ui, parent, &split);
-	}
+	append_with_icon(ui, parent, spans, None)
+}
+
+/// A mark or decoration may split into several runs. Only the first
+/// character of the original range gets the overlay.
+pub(crate) fn append_with_icon(
+	ui: &mut Document,
+	parent: NodeId,
+	spans: &[Span],
+	mut icon: Option<Icon>,
+) -> Vec<CiteEl> {
+	let split = icon_runs(spans);
+	let spans = split.as_deref().unwrap_or(spans);
 	let numbered = sources(spans);
 	let mut cited = Vec::new();
 	for (i, span) in spans.iter().enumerate() {
@@ -514,20 +549,32 @@ pub fn append_cited(ui: &mut Document, parent: NodeId, spans: &[Span]) -> Vec<Ci
 		}
 		if !span.cite.is_empty() {
 			let bare = Span { cite: Vec::new(), ..span.clone() };
-			cited.push(cite_el(ui, parent, &bare, &span.cite, &numbered));
+			cited.push(cite_el(ui, parent, &bare, &span.cite, &numbered, icon.take()));
 			continue;
 		}
-		append_run(ui, parent, spans, i);
+		append_run(ui, parent, spans, i, icon.take());
 	}
 	cited
 }
 
-fn append_run(ui: &mut Document, parent: NodeId, spans: &[Span], i: usize) -> NodeId {
+fn append_run(
+	ui: &mut Document,
+	parent: NodeId,
+	spans: &[Span],
+	i: usize,
+	icon: Option<Icon>,
+) -> NodeId {
 	let span = &spans[i];
 	let classes = tokens::span_classes(&span.s);
 	let fx = matches!(span.fx.as_str(), "shimmer" | "pulse");
 	let theme = tokens::theme_color(&span.s);
-	if classes.is_empty() && !fx && span.href.is_none() && span.title.is_none() && theme.is_none() {
+	if icon.is_none()
+		&& classes.is_empty()
+		&& !fx
+		&& span.href.is_none()
+		&& span.title.is_none()
+		&& theme.is_none()
+	{
 		return ui.append_text(parent, &span.t);
 	}
 	let el = ui.create(Tag::Span);
@@ -554,6 +601,7 @@ fn append_run(ui: &mut Document, parent: NodeId, spans: &[Span], i: usize) -> No
 		ui.set_attr(el, "data-href", href.clone());
 		ui.set_attr(el, "title", link_title(href));
 		if crate::files::names_path(href)
+			&& icon.is_none()
 			&& !classes.contains(&"icon")
 			&& !has_leading_icon(&span.t)
 			&& !follows_linked_icon(spans, i, href)
@@ -564,20 +612,22 @@ fn append_run(ui: &mut Document, parent: NodeId, spans: &[Span], i: usize) -> No
 	if let Some(color) = theme {
 		ui.style(el).text(P::Color, color);
 	}
-	if classes.contains(&"key") && is_key_id(&span.t) {
-		let cap = stencil_kit::named_chord(&span.t.split('+').collect::<Vec<_>>());
-		ui.set_attr(el, "title", span.t.clone());
+	let label = append_leading_icon(ui, el, &span.t, icon);
+	if label.is_empty() {
+		ui.append(parent, el);
+		return el;
+	}
+	if classes.contains(&"key") && is_key_id(label) {
+		let cap = stencil_kit::named_chord(&label.split('+').collect::<Vec<_>>());
+		ui.set_attr(el, "title", label.to_owned());
 		ui.append_text(el, &cap);
 	} else if classes.contains(&"path") {
 		// Give Markdown's location spans the same isolation as its file chips.
-		if span.href.is_some()
-			&& span.t.contains(':')
-			&& stencil_markdown::location(&span.t).is_some()
-		{
+		if span.href.is_some() && label.contains(':') && stencil_markdown::location(label).is_some() {
 			ui.add_class(el, "md-loc");
 		}
 		// Dim directory, strong file name, quiet position.
-		let (file, position) = split_line_suffix(&span.t);
+		let (file, position) = split_line_suffix(label);
 		let cut = file
 			.trim_end_matches(['/', '\\'])
 			.rfind(['/', '\\'])
@@ -596,7 +646,7 @@ fn append_run(ui: &mut Document, parent: NodeId, spans: &[Span], i: usize) -> No
 			ui.append(el, ln);
 		}
 	} else {
-		ui.append_text(el, &span.t);
+		ui.append_text(el, label);
 	}
 	ui.append(parent, el);
 	el
@@ -610,13 +660,14 @@ fn cite_el(
 	bare: &Span,
 	cites: &[Cite],
 	numbered: &[(u32, &Cite)],
+	icon: Option<Icon>,
 ) -> CiteEl {
 	let el = ui.create(Tag::Span);
 	ui.add_class(el, "sf-cite");
 	ui.set_attr(el, "data-href", cites[0].href.clone());
 	let run = ui.create(Tag::Span);
 	ui.add_class(run, "run");
-	append(ui, run, std::slice::from_ref(bare));
+	append_with_icon(ui, run, std::slice::from_ref(bare), icon);
 	ui.append(el, run);
 	let mk = ui.create(Tag::Span);
 	ui.add_class(mk, "mk");

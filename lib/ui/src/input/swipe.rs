@@ -445,6 +445,7 @@ pub(super) fn discrete(
 	}
 	let target = hit.unwrap_or_else(|| doc.root());
 	let mut end = event(SwipeKind::Fingers, target, pos, direction, ScrollPhase::Ended, 1.0);
+	end.discrete_swipe = true;
 	let ran = dispatch(doc, &mut end);
 	doc.input.swipe_claimed = end.is_prevented();
 	ran

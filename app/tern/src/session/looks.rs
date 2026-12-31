@@ -122,7 +122,12 @@ impl Session {
 		for client in self.clients() {
 			client.theme(colors);
 		}
-		for term in self.panes.iter_mut().filter_map(|p| p.term.as_mut()) {
+		// Also the text that stays of a program that ended or was lost.
+		for term in self
+			.panes
+			.iter_mut()
+			.filter_map(|p| p.term.as_mut().or(p.ended.as_mut()))
+		{
 			term.respond(|screen| screen.set_theme(colors));
 		}
 	}

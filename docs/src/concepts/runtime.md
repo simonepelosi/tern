@@ -177,7 +177,7 @@ The hook is the unit that is paused:
 | Context | Hook names |
 | --- | --- |
 | Host | `load` (the entry); `<block>.init`, `<block>.view`, `<block>.title`, `<block>.key`, `<block>.event`, `<block>.resize`, `<block>.save`; `<lens>.open`, `<lens>.line`, `<lens>.finish`, `<lens>.view`, `<lens>.event`; each `tern.on` event name (`command_started`, `cwd`, …) and `spawn`; `timer`; `process`; `fetch` |
-| Window | `load`; `command <id>`; `bind <n>`; `override <command>`; `available plugin.<plugin>.<id>`; `route.open`; `route.link`; `tab_title`; `window_title`; `status`; each `tern.on` event name (`window_start`, `focus`, …); `timer`; `process`; `fetch` |
+| Window | `load`; `command <id>`; `bind <n>`; `override <command>`; `available plugin.<plugin>.<id>`; `available chrome.tab_item <id>`; `chrome.tab_item <id>`; `route.open`; `route.link`; `tab_title`; `window_title`; `status`; each `tern.on` event name (`window_start`, `focus`, …); `timer`; `process`; `fetch` |
 
 So a `view` that trips stops rendering every block of that type while it is
 paused, and one slow timer callback holds all of the plugin's timer

@@ -1,0 +1,21 @@
+# Console's column at each Chat width (Settings › Appearance › Programs) in a wide window: Standard keeps the
+# transcript and the prompt's box on 1040px, Wide moves both to 1240px, Full width runs them across the pane, and the
+# agents tray over the prompt starts and ends with its box.
+size 1920 1000
+ready
+palette "Chat style: Console"
+key Enter
+surface-play "goldens/fixtures/omp-chat.jsonl" until 3
+wait 300
+shot omp-chat-console-width-standard
+carly tool lua {"code":"cx.settings:set_many({chat_width = 'Wide'}); return cx.settings:get('chat_width')"}
+carly ok
+wait 300
+shot omp-chat-console-width-wide
+carly tool lua {"code":"cx.settings:set_many({chat_width = 'Full'}); return cx.settings:get('chat_width')"}
+carly ok
+wait 300
+shot omp-chat-console-width-full
+surface-play "goldens/fixtures/omp-tray.jsonl" until 1
+wait 700
+shot omp-chat-console-width-tray

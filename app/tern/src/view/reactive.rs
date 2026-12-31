@@ -357,6 +357,7 @@ pub(super) fn provide_structural(app: &mut Tern) {
 		.provide(root, super::zoom::UiZoom(super::zoom::factor(app)));
 	app.ui.provide(root, super::sessions::chip(app));
 	app.ui.provide(root, super::tabswipe::gate_input(app));
+	super::sidebar::sync_swipe_gate(app);
 }
 
 /// Publish structural identity separately from delivery: after the stage has

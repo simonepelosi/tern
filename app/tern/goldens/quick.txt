@@ -3,7 +3,8 @@
 # then Summon, whose terminal keeps the rows of its tallest card, the document
 # clipped to the card its window would be: the state's `quick.height` is one
 # line at the fresh prompt, then down to the cursor once a command printed,
-# the foot naming Keep as a tab and Clear.
+# the foot naming Keep as a tab and Clear. Dragged taller, the card keeps that
+# height, its terminal and foot filling it.
 size 1200 480
 ready
 quick drop
@@ -17,3 +18,6 @@ run "echo one; echo two; echo three"
 expect "three"
 wait 300
 shot quick-summon-output
+quick drag 300
+wait 300
+shot quick-summon-sized

@@ -46,6 +46,11 @@
 			height: 13px;
 			color: var(--t3);
 		}
+		/* While the session has a color label, its dot replaces the generic stack glyph
+		   so the button keeps a single leading marker. */
+		&[data-tc] .ico {
+			display: none;
+		}
 		/* the name's frame: none but where the Files views may fold the name away (files-layout.css) */
 		.nmw {
 			display: contents;

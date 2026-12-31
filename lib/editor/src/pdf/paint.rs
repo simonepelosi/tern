@@ -110,6 +110,11 @@ pub struct PdfScene {
 	/// Search match highlight rectangles in canvas local coordinates (sorted by
 	/// page).
 	pub match_rects:     Vec<PageHighlight>,
+	/// The passages commented on, in canvas local coordinates (sorted by page;
+	/// `current`: its comment is open).
+	pub mark_rects:      Vec<PageHighlight>,
+	/// The box drawn around a passage to comment on.
+	pub region:          Option<PageHighlight>,
 	/// Opacity multiplier for search highlights (`0.0..=1.0`, for fade-out).
 	pub find_alpha:      f32,
 	/// Current 0-based page index (for accessible text prioritization).
@@ -126,8 +131,9 @@ pub struct PdfStagePainted {
 	/// Shared scene state updated by [`super::PdfView`].
 	scene:  Shared,
 	/// Cached CSS token colors:
-	/// `[paper_bg, page_border, page_shadow, selection, hit, hit_current]`.
-	tokens: [VarColor; 6],
+	/// `[paper_bg, page_border, page_shadow, selection, hit, hit_current,
+	/// note, note_current, region]`.
+	tokens: [VarColor; 9],
 }
 
 impl PdfStagePainted {
@@ -144,7 +150,17 @@ impl Painted for PdfStagePainted {
 			return;
 		}
 
-		let [paper_tok, border_tok, shadow_tok, sel_tok, hit_tok, cur_tok] = &mut self.tokens;
+		let [
+			paper_tok,
+			border_tok,
+			shadow_tok,
+			sel_tok,
+			hit_tok,
+			cur_tok,
+			note_tok,
+			note_cur_tok,
+			region_tok,
+		] = &mut self.tokens;
 		let read_color = |tok: &mut VarColor, name: &str, fallback: Rgba| {
 			tok.sync(cx.style, name);
 			tok.get(fallback)
@@ -158,6 +174,11 @@ impl Painted for PdfStagePainted {
 		let sel_color = read_color(sel_tok, "--ed-pdf-sel", Rgba::new(0.16, 0.48, 0.96, 0.28));
 		let hit_color = read_color(hit_tok, "--ed-pdf-hit", Rgba::new(0.96, 0.72, 0.10, 0.34));
 		let cur_color = read_color(cur_tok, "--ed-pdf-hit-cur", Rgba::new(0.98, 0.56, 0.06, 0.56));
+		let note_color = read_color(note_tok, "--ed-note", Rgba::new(0.91, 0.33, 0.18, 0.16));
+		let note_cur_color =
+			read_color(note_cur_tok, "--ed-note-cur", Rgba::new(0.91, 0.33, 0.18, 0.30));
+		let region_color =
+			read_color(region_tok, "--ed-pdf-region", Rgba::new(0.91, 0.33, 0.18, 1.0));
 
 		let origin = cx.content.raw().origin();
 		let radii = Radii::all(PAGE_RADIUS);
@@ -322,6 +343,28 @@ impl Painted for PdfStagePainted {
 			// Subtle hairline border around the page card.
 			cx.scene
 				.ring(rect, radii, 1.0, &gfx::Paint::Solid(border_color));
+
+			// Passages commented on (O(log C) lookup).
+			let start = scene.mark_rects.partition_point(|hl| hl.page < page_idx);
+			for hl in scene.mark_rects[start..]
+				.iter()
+				.take_while(|hl| hl.page == page_idx)
+			{
+				let ink = if hl.current {
+					note_cur_color
+				} else {
+					note_color
+				};
+				let r = hl.rect.translate(origin.x, origin.y);
+				cx.scene.fill(r, Radii::all(2.0), &gfx::Paint::Solid(ink));
+			}
+			if let Some(hl) = scene.region.filter(|hl| hl.page == page_idx) {
+				let r = hl.rect.translate(origin.x, origin.y);
+				cx.scene
+					.fill(r, Radii::all(2.0), &gfx::Paint::Solid(note_color));
+				cx.scene
+					.ring(r, Radii::all(2.0), 1.0, &gfx::Paint::Solid(region_color));
+			}
 
 			// Search match highlights on this page (O(log M) lookup).
 			if show_matches {

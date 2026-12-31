@@ -151,6 +151,13 @@ impl Host {
 		}
 	}
 
+	/// Whether the page has a software keyboard up, as far as a browser says:
+	/// the hidden `<textarea>` that raises it has the focus on a touch-first
+	/// device. Android's Back can put the keyboard away and leave the focus.
+	pub fn keyboard_up(&self) -> bool {
+		super::shared::touch_first() && self.shared.is_active(&self.shared.textarea)
+	}
+
 	/// Always `false`: the hidden `<textarea>` mirrors no field
 	/// ([`TextInput::field`] stays `None`).
 	pub const fn reads_text_fields(&self) -> bool {

@@ -14,7 +14,7 @@ fn run(session: &mut Session<Tern>, line: &str) -> Option<Json> {
 }
 
 /// Builds a PDF with a red rectangle on the first page and blue on the rest.
-fn test_pdf(heights: &[u32]) -> Vec<u8> {
+pub(crate) fn test_pdf(heights: &[u32]) -> Vec<u8> {
 	let mut pdf = Vec::new();
 	pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 	let mut offsets = vec![0usize];

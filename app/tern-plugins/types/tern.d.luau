@@ -13,7 +13,7 @@
 -- resume. A native call that never returns hangs its thread: in the window half, the window.
 
 --- API supplied to a pure pane UI program. Keys are per instance; "" is its mount root.
---- All callbacks are discrete, not animation/scroll callbacks. A browser receives the same
+--- Callbacks are discrete by default. A browser receives the same
 --- native operations from a connection-private UI VM. No I/O, clock or process APIs exist;
 --- `require(name)` loads only its `[ui.<name>]` entry's `modules` (by file stem, once per instance;
 --- a cycle or a failing module faults only this instance) and `tern.i18n.t(key, args)` reads only
@@ -29,13 +29,17 @@ export type PaneUI = {
 	--- Forward a native event as `event(ui, ev)`. `contextmenu` is a secondary press (⌃-click, a
 	--- touch long press) and claims it; `keydown`/`keyup` observe without claiming and never fire
 	--- while an IME composes; `wheel` and `scroll` arrive once as a burst starts and once as it
-	--- settles. `pointermove` arrives at most once a frame per pointer, folding the moves between
+	--- settles. Prefer `ui.vlist` or `ui.vgrid` for fixed-height rows from a `CapView`. For other
+	--- data or variable heights, `ui.bind(key,"scroll","frame")` reports the latest offset and sizes
+	--- after layout, at most once per frame. Rebinding changes the cadence for future scrolls.
+	--- Allow extra rows for the round trip in a browser. `pointermove` arrives at most once a frame
+	--- per pointer, folding the moves between
 	--- (`ev.coalesced` counts them), never while the node is hidden; a `pointerup` (bound anywhere or
 	--- not) delivers the pending move first, a `pointercancel` drops it. Over a `canvas`, pointer and
 	--- wheel events carry the hit region under the pointer as `value`.
 	bind: (key:string,event:"click"|"dblclick"|"contextmenu"|"pointerdown"|"pointerup"|"pointermove"
 		|"pointercancel"|"pointerenter"|"pointerleave"|"wheel"|"scroll"|"focus"|"blur"|"focusin"
-		|"focusout"|"keydown"|"keyup"|"input"|"submit"|"drop"|"dismiss")->(),
+		|"focusout"|"keydown"|"keyup"|"input"|"submit"|"drop"|"dismiss",cadence:"frame"?)->(),
 	--- Claim a keymap chord (`"escape"`, `"shift+down"`, `"cmd+a"`) while focus is inside the node; it
 	--- arrives as `{ev="shortcut", value=action}`. In a text field only chords that do not edit
 	--- (escape, up/down, page up/down, an input's enter, ⌘/⌃ chords) are taken; Tab is never
@@ -1004,6 +1008,9 @@ export type PaneInfo = {
 	cwd: string?,
 	--- Window inspection: program only for terminal/agent; host listing always supplies it.
 	program: string?,
+	--- Window terminal/agent only: name of the program in front of the terminal now (`nvim`), the shell's own at its
+	--- prompt; nil when it cannot be told.
+	foreground_program: string?,
 	--- Pane title.
 	title: string,
 	--- Window terminal/agent only: whether the program reports work in progress.
@@ -1026,6 +1033,9 @@ export type PaneInfo = {
 	--- Window only: startup error and unseen alert.
 	error: string?,
 	alert: boolean?,
+	--- Window terminal/agent/plugin only: what the program reports it is doing (OSC 7501, or OSC 9;4 progress
+	--- standing in), as `status_changed` tells it; `idle` without an outcome also when it never reported.
+	status: { state: "idle" | "working" | "waiting_input", outcome: ("done" | "error")? }?,
 	--- Window only: browser address, native file/root path and plugin-qualified block kind.
 	url: string?,
 	path: string?,
@@ -1246,8 +1256,8 @@ export type BlockRead = { info: PaneInfo } & (
 
 --- A session lifecycle row; ids use the same exact Lua numbering as panes and tabs.
 export type ManagedSession = {
-	id: number, name: string, host: number, current: boolean,
-	locked: boolean, note: string?, tabs: number,
+	id: number, name: string, color: TabColor?, host: number, current: boolean, locked: boolean,
+	note: string?, tabs: number,
 }
 --- Session ids, exact names, or "@current"; nil also means the current session.
 export type SessionSpec = number | string
@@ -1323,6 +1333,8 @@ export type AgentBlock = {
 	delivery_error: string?,
 	--- The session file of the omp it runs, a path on the pane's host, as `tern inspect --json` lists it.
 	omp_session_file: string?,
+	--- The session of the `tern acp` chat it runs, as `<agent>:<session>` (`agy:…`, `claude:…`), as `tern inspect --json` lists it.
+	acp_session: string?,
 }
 
 --- Prompt admission: accepted means dispatched by Tern, not acknowledged by the agent.
@@ -1717,6 +1729,9 @@ export type Corner = "tl" | "tr" | "bl" | "br"
 export type TabColor = "red" | "orange" | "yellow" | "green" | "teal" | "blue" | "purple" | "pink"
 --- Reveal a result (default true); plugins and Carly share the same defaults.
 export type Reveal = { focus: boolean? }
+--- Window only: where `cx.layout:new_tab` and `:tab` open their tab. `session` names the session (any case) on the
+--- host the tab opens on; a missing one is created with the tab as its first. Default: the current session.
+export type TabOpts = { focus: boolean?, session: string? }
 --- Window only: `cx.layout:float` options. `size = {w, h}` sets its glance size (focusing still grows it): each
 --- value up to 1 is that share of the frame it floats over, above 1 about that many terminal cells (columns wide,
 --- rows tall); the layout clamps it to the frame.
@@ -1726,7 +1741,7 @@ export type FloatOpts = { focus: boolean?, size: { number }? }
 --- share of the split it opens in, set before it shows, so it appears at that width with no resize.
 export type BlockOpts = { focus: boolean?, target: number?, dir: Dir?, ratio: number? }
 --- Window only: a named session and its ordered tabs.
-export type SessionInfo = { id: number, name: string, current: boolean, locked: boolean, tabs: { number } }
+export type SessionInfo = { id: number, name: string, color: TabColor?, current: boolean, locked: boolean, tabs: { number } }
 --- A split tree: pane and its kind at a leaf; id, [1] left/top and [2] right/bottom at a split.
 export type TabTree = { pane: number?, kind: PaneKind?, id: number?, split: ("right" | "down")?, ratio: number?, [number]: TabTree }
 --- A floating block and its tiled owner.
@@ -1770,6 +1785,29 @@ export type TabInfo = {
 	panes: number,
 	--- Whether a command is running in it.
 	busy: boolean,
+}
+
+--- The tab menu when it opened, not the window's current focus.
+export type TabMenuInfo = {
+	--- The tab the user pressed.
+	tab: TabInfo,
+	--- Tabs picked together in session order, or just `tab`. Always includes `tab`.
+	selection: { TabInfo },
+	--- Display name of their host.
+	host: string,
+}
+
+--- Window only: an item after Tern's own in a tab's context menu.
+export type TabItemDef = {
+	--- Id within the plugin (letters, digits, `_` and `-`).
+	id: string,
+	title: string,
+	--- Named icon (default and unknown: `puzzle`).
+	icon: string?,
+	--- Called when the menu opens, without a cx (4 ms). False or an error hides the item.
+	available: ((info: TabMenuInfo) -> boolean)?,
+	--- Runs without activating the pressed tab (50 ms).
+	run: (info: TabMenuInfo, cx: WindowCx) -> (),
 }
 
 --- Window only: the window being titled, as a table of its state.
@@ -2134,6 +2172,8 @@ export type TabSpec = {
 	ratio: number?,
 	--- What this leaf runs.
 	launch: Launch?,
+	--- Gives this leaf's pane the tab's focus (default: the last pane opened has it; the first leaf that asks wins).
+	focus: boolean?,
 	--- `[1]` and `[2]`: the sides of `split`.
 	[number]: TabSpec,
 }
@@ -2225,6 +2265,17 @@ export type AgentStateEvent = {
 	old: ("working" | "waiting_input" | "idle" | "exited")?,
 	--- Its state now.
 	new: "working" | "waiting_input" | "idle" | "exited",
+}
+
+--- Window only: `status_changed` payload: the state of a pane's most urgent program status record changed, as
+--- `PaneInfo.status` gives it. Local and remote panes, agents or not.
+export type StatusChangedEvent = {
+	--- Pane id.
+	pane: number,
+	--- Its state now; `idle` also once the program cleared its status.
+	state: "idle" | "working" | "waiting_input",
+	--- How the work of an `idle` program ended, when it said so.
+	outcome: ("done" | "error")?,
 }
 
 --- Window only: `review_changed` payload: a review of a local repository opened, or shows another source, side or
@@ -2757,8 +2808,8 @@ end
 
 --- Window only: `cx.layout`, pane and tab arrangement.
 declare extern type LayoutCx with
-	--- Opens a tab running launch and reveals it by default.
-	function new_tab(self, launch: Launch?, reveal: Reveal?): number?
+	--- Opens a tab running launch and reveals it by default; `session` names its session, created when missing.
+	function new_tab(self, launch: Launch?, opts: TabOpts?): number?
 	--- Splits target; the default gives its tab's focus to the new pane without switching tabs.
 	function split(self, target: number, dir: Dir, launch: Launch?, reveal: Reveal?): number?
 	--- Focuses a pane in this window and clears its alert (inbox entry and tab mark).
@@ -2769,8 +2820,8 @@ declare extern type LayoutCx with
 	function move(self, pane: number, target: number, dir: Dir | "swap", reveal: Reveal?): boolean
 	--- Grows (or, negative, shrinks) pane toward dir by cells; false when no divider moved.
 	function resize(self, pane: number, dir: Dir, cells: number): boolean
-	--- Builds and names a workspace tree; returns tab and any launch failure.
-	function tab(self, spec: TabSpec, reveal: Reveal?): (number?, string?)
+	--- Builds and names a workspace tree; returns tab and any launch failure. Takes `new_tab`'s options.
+	function tab(self, spec: TabSpec, opts: TabOpts?): (number?, string?)
 	--- Moves pane beside the destination tab's focused leaf.
 	function move_to_tab(self, pane: number, tab: number, reveal: Reveal?): (boolean, string?)
 	--- Moves pane to a new last tab (default its own session), returning the tab.
@@ -2796,6 +2847,8 @@ declare extern type LayoutCx with
 	function order_tab(self, tab: number, position: number): ()
 	--- Renames a session; blank and unknown sessions return false with a reason.
 	function rename_session(self, session: number, name: string): (boolean, string?)
+	--- Sets a session's color; nil clears it. Unknown sessions return false with a reason.
+	function color_session(self, session: number, color: TabColor?): (boolean, string?)
 	--- Captures all trees, floats, names, colors, tab order and parked panes.
 	function snapshot(self): LayoutSnapshot
 	--- Restores a snapshot, refusing if blocks opened or closed since.
@@ -2929,10 +2982,10 @@ declare extern type WindowCx with
 	function action(self, name: string, args: ReportArgs?): ()
 	--- Opens Carly and asks a shown question from a plugin callback.
 	function ask_carly(self, text: string): ()
-	--- Asks the user to choose one of `opts.items` in a picker over the focused pane; resolves with
-	--- the chosen item (the table passed in), nil when the user dismissed the picker.
+	--- Asks the user to choose one of `opts.items` in a picker, over the focused pane by default;
+	--- resolves with the chosen item (the table passed in), nil when the user dismissed the picker.
 	function pick(self, opts: PickOptions): Awaitable<PickItem?>
-	--- Asks the user to type a line in a field over the focused pane; resolves with the text,
+	--- Asks the user to type a line in a field, over the focused pane by default; resolves with the text,
 	--- nil when the user dismissed it.
 	function prompt(self, opts: PromptOptions?): Awaitable<string?>
 	--- Shows a toast; `sub` is a secondary line.
@@ -2997,6 +3050,9 @@ export type PickOptions = {
 	icon: string?,
 	--- What ↵ does, in the key legend (default `select`).
 	action: string?,
+	--- Where it is drawn (default `"pane"`, over the focused pane); `"window"` draws it like the command
+	--- palette, over the dimmed window.
+	placement: ("pane" | "window")?,
 }
 
 --- Window only: what `cx:prompt` asks.
@@ -3009,6 +3065,8 @@ export type PromptOptions = {
 	icon: string?,
 	--- What ↵ does, in the key legend (default `confirm`).
 	action: string?,
+	--- Where it is drawn, as for `cx:pick`.
+	placement: ("pane" | "window")?,
 }
 
 --- Desktop window only: durable Carly task. Exactly one of when/on is required.
@@ -3393,8 +3451,9 @@ declare tern: {
 	--- for `focus`, `pane_created`, `pane_closed` (PaneLifecycleEvent), `pane_exited` (PaneExitedEvent),
 	--- `pane_alert_changed` (PaneAlertChangedEvent),
 	--- `tab_created`, `tab_closed` (TabEvent), `command_started`, `command_finished`, `cwd`,
-	--- `title`, `agent_finished`, `agent_state` (AgentStateEvent), `review_changed` (ReviewChangedEvent),
-	--- `git_changed` (GitChangedEvent), `settings_changed` (SettingsChangedEvent),
+	--- `title`, `agent_finished`, `agent_state` (AgentStateEvent), `status_changed` (StatusChangedEvent),
+	--- `review_changed` (ReviewChangedEvent), `git_changed` (GitChangedEvent),
+	--- `settings_changed` (SettingsChangedEvent),
 	--- `float_moved` (FloatMovedEvent), `split_resized` (SplitResizedEvent), `zoom_changed` (ZoomChangedEvent), `session_ended` (SessionEndedEvent), `budget`
 	--- (BudgetEvent), `canvas_action(ev: CanvasAction, cx) -> boolean?` (truthy consumes the owner's click),
 	--- `canvas_resized` (CanvasResized; every owner handler runs),
@@ -3426,6 +3485,7 @@ declare tern: {
 		& ((name: "title", fn: (ev: TitleEvent, cx: EffectCx) -> ()) -> ())
 		& ((name: "agent_finished", fn: (ev: AgentFinishedEvent, cx: WindowCx) -> ()) -> ())
 		& ((name: "agent_state", fn: (ev: AgentStateEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "status_changed", fn: (ev: StatusChangedEvent, cx: WindowCx) -> ()) -> ())
 		& ((name: "review_changed", fn: (ev: ReviewChangedEvent, cx: WindowCx) -> ()) -> ())
 		& ((name: "git_changed", fn: (ev: GitChangedEvent, cx: WindowCx) -> ()) -> ())
 		& ((name: "settings_changed", fn: (ev: SettingsChangedEvent, cx: WindowCx) -> ()) -> ())
@@ -3472,6 +3532,8 @@ declare tern: {
 	chrome: {
 		--- Window only: a tab's title; nil keeps the default.
 		tab_title: (fn: (tab: TabInfo) -> string?) -> (),
+		--- Window only: adds an action to tab context menus. Reusing an id replaces it in place; unloading removes it.
+		tab_item: (def: TabItemDef) -> (),
 		--- Window only: the window's title; nil keeps the default.
 		window_title: (fn: (win: WindowInfo) -> string?) -> (),
 		--- Window only: segments for the focused pane, shown in the widget bar's "Plugin segments" widget; nil

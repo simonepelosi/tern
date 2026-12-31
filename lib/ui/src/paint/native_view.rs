@@ -57,8 +57,8 @@ pub struct Scratch {
 	slots:         Vec<NodeId>,
 	/// Slots that are not in the paint order, in slot order.
 	unmarked:      Vec<NodeId>,
-	/// Visible hole boxes with the item index they paint at.
-	holes:         Vec<(usize, NativeHole)>,
+	/// Visible holes, their paint index and whether they are decorative scrims.
+	holes:         Vec<(usize, NativeHole, bool)>,
 	/// The holes that show ([`shows`]), whose content is no occluder.
 	cutting:       Vec<NodeId>,
 	/// Per-call memoized clip chain rectangles, indexed by clip arena index
@@ -198,7 +198,18 @@ fn fill(
 	clip_cache.clear();
 	clip_cache.resize(plan.clips.len(), None);
 	for &(at, node, is_hole) in &*marks {
-		if !is_hole || !RasterSpec::shows(doc, node) {
+		if !is_hole {
+			continue;
+		}
+		let scrim = views.decor.contains(&node) && !views.holes.contains(&node);
+		// A scrim takes input even at the transparent start of its fade.
+		// Start the capture then, before the sheet rises over the page.
+		let shows = if scrim {
+			!Look::of_node(doc.node(node)).hidden()
+		} else {
+			RasterSpec::shows(doc, node)
+		};
+		if !shows {
 			continue;
 		}
 		cutting.push(node);
@@ -206,7 +217,7 @@ fn fill(
 			&& let Some(rect) = visible(full, clip_cached(plan, at, clip_cache))
 		{
 			let radius = radius(doc, node, geo) * scale(plan, at);
-			boxes.push((at, NativeHole { rect, radius }));
+			boxes.push((at, NativeHole { rect, radius }, scrim));
 		}
 	}
 	for &node in &*unmarked {
@@ -231,18 +242,33 @@ fn fill(
 			layers.push(hidden(node));
 			continue;
 		};
-		let allowed = doc.layer_allows(node);
-		let interactive = allowed && !convert::no_pointer(style);
 		let start = holes.len();
 		let seen = cut.unwrap_or(rect);
-		holes.extend(
-			boxes
-				.iter()
-				.filter(|(after, hole)| *after > at && overlaps(&seen, &hole.rect))
-				.map(|(_, hole)| *hole),
-		);
+		let mut cover = None;
+		for &(after, hole, scrim) in &*boxes {
+			if after <= at || !overlaps(&seen, &hole.rect) {
+				continue;
+			}
+			// Composite a scrim over the page rather than cutting the page
+			// away. A scrolled page can extend beyond the window.
+			if scrim
+				&& hole.radius == Corners::ZERO
+				&& hole.rect.contains_rect(
+					&seen.intersect(&gfx::Rect::from_origin_size(gfx::Vec2::ZERO, doc.viewport)),
+				) {
+				cover = Some(hole);
+			} else {
+				holes.push(hole);
+			}
+		}
+		let allowed = cover.is_none() && doc.layer_allows(node);
+		let interactive = allowed && !convert::no_pointer(style);
 		let start_cover = holes.len();
-		occluders(doc, plan, at, node, &seen, cutting, clip_cache, holes);
+		if let Some(scrim) = cover {
+			holes.push(scrim);
+		} else {
+			occluders(doc, plan, at, node, &seen, cutting, clip_cache, holes);
+		}
 		let (transform, zoom) = transform(plan, geo);
 		layers.push(NativeLayer {
 			node,
@@ -258,6 +284,7 @@ fn fill(
 			interactive,
 			wheel: interactive || (allowed && convert::wheel_only(style)),
 			scrollbars: !style.is(Property::ScrollbarWidth, Keyword::None),
+			scrim: cover.is_some(),
 			holes: start..start_cover,
 			occluders: start_cover..holes.len(),
 		});
@@ -362,7 +389,7 @@ fn occluders(
 /// Whether box `n` paints something of its own: a background, border or
 /// box shadow, an outline, a backdrop filter, text, painted or SVG content,
 /// or a list marker.
-fn paints(n: &Node) -> bool {
+pub(super) fn paints(n: &Node) -> bool {
 	let look = Look::of_node(n);
 	!look.hidden()
 		&& (look.decorated()
@@ -394,6 +421,7 @@ const fn hidden(node: NodeId) -> NativeLayer {
 		interactive: true,
 		wheel: true,
 		scrollbars: true,
+		scrim: false,
 		holes: 0..0,
 		occluders: 0..0,
 	}
@@ -584,6 +612,41 @@ mod tests {
 		assert_eq!(doc.hit_test(45.0, 35.0), Some(modal));
 		doc.hide_top_layer(modal);
 		assert!(derive(&mut doc).0[0].interactive);
+	}
+
+	#[test]
+	fn a_sheet_scrim_covers_a_scrolled_page_but_only_the_sheet_cuts_it() {
+		use crate::top_layer::{InputTrap, LayerTier};
+		let (mut doc, stage, page) = scene();
+		doc.set_style(stage, "position:relative;width:400px;height:300px");
+		doc.set_style(page, "position:absolute;top:-80px;width:200px;height:400px");
+		let scrim = doc.create(Tag::Div);
+		let sheet = doc.create(Tag::Div);
+		doc.set_style(scrim, "position:fixed;inset:0;background:rgba(0,0,0,.3)");
+		doc.set_style(
+			sheet,
+			"position:fixed;left:0;top:120px;width:400px;height:180px;background:white",
+		);
+		for node in [scrim, sheet] {
+			doc.append(doc.body(), node);
+			doc.show_top_layer(node, LayerTier::Sheet, InputTrap::None);
+		}
+		doc.set_native_decor(scrim, true);
+		let (layers, holes) = derive(&mut doc);
+		let view = &layers[0];
+		assert!(view.scrim && !view.interactive && !view.wheel);
+		assert_eq!(holes[view.occluders.start].rect, Rect::new(0.0, 0.0, 400.0, 300.0));
+		assert_eq!(holes[view.holes.clone()].len(), 1);
+		assert_eq!(holes[view.holes.start].rect, Rect::new(0.0, 120.0, 400.0, 180.0));
+		assert_eq!(doc.hit_test(40.0, 50.0), Some(scrim));
+		assert_eq!(doc.hit_test(40.0, 150.0), Some(sheet));
+
+		doc.remove(sheet);
+		doc.remove(scrim);
+		let (layers, _) = derive(&mut doc);
+		assert!(layers[0].interactive && layers[0].wheel && layers[0].holes.is_empty());
+		assert!(!layers[0].scrim && !layers[0].occluded());
+		assert_eq!(doc.hit_test(40.0, 50.0), Some(page));
 	}
 
 	#[test]

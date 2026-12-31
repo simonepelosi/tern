@@ -1498,7 +1498,7 @@ mod tests {
 			(".zprofile", "echo profile says hi\n"),
 			(
 				".zshrc",
-				"echo zshrc banner\nexport PATH=\"$HOME/rc-bin:$PATH\"\nexport \
+				"echo zshrc banner\nexport PATH=\"$HOME/rc-bin:$HOME/my tools:/usr/bin:/bin\"\nexport \
 				 XDG_DATA_HOME=\"$HOME/data\"\nexport CLINE_API_KEY=\"secret key\"\nexport \
 				 GPG_TTY=$(tty)\n",
 			),
@@ -1525,8 +1525,7 @@ mod tests {
 		let vars = &answer.vars;
 		let path = vars[0].1.as_deref().expect("a PATH");
 		assert_eq!(vars[0].0, "PATH");
-		assert!(path.starts_with(&format!("{}/rc-bin:", home.display())), "{path}");
-		assert!(!path.contains(char::is_whitespace), "{path}");
+		assert_eq!(path, format!("{0}/rc-bin:{0}/my tools:/usr/bin:/bin", home.display()));
 		// omp keeps its data under `$XDG_DATA_HOME/omp` when the shell sets it.
 		assert_eq!(vars[1..], [
 			("XDG_CONFIG_HOME", None),

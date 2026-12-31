@@ -33,6 +33,7 @@
 //!   context menu; the finger's moves extend the selection by words, and its
 //!   lift offers Copy: the host's edit menu beside the selection where it has
 //!   one ([`crate::HostCaps::edit_menus`]), else the context menu at the lift.
+//!   A view receiving [`TouchText`] actions shows a menu of its own instead.
 //!   Where selections show handles ([`crate::HostCaps::selection_handles`]) and
 //!   the host has no text interaction of its own
 //!   ([`crate::HostCaps::text_interaction`]), a press held in a text field
@@ -85,7 +86,7 @@
 use smallvec::SmallVec;
 
 use super::{
-	Drag, EventKind, Modifiers, Pointer, PointerButton, PointerType, ScrollPhase, assist,
+	Drag, EventKind, Modifiers, Pointer, PointerButton, PointerType, ScrollPhase, TouchText, assist,
 	dispatch::dispatch,
 	edit, field, focus, gesture,
 	handles::{self, Owner},
@@ -929,6 +930,18 @@ pub(super) fn cancel(doc: &mut Document, id: u32) -> bool {
 	}
 }
 
+/// Whether a long press on `target` at viewport point `pos` selects the
+/// document text there rather than opening the context menu.
+pub(super) fn selects_word(doc: &Document, target: NodeId, pos: Vec2) -> bool {
+	select::over_text(doc, target, pos)
+		&& !doc
+			.inclusive_ancestors(target)
+			.any(|n| edit::is_edit(doc, n))
+		&& doc
+			.closest(target, "[role=textbox],[role=searchbox]")
+			.is_none()
+}
+
 /// The held press's long-press time came: selects the word under it when it
 /// is over selectable text (or, where touch selects there, in a field or
 /// the focused input's host text), else opens the context menu with a
@@ -985,17 +998,12 @@ pub(super) fn long_press(doc: &mut Document) -> bool {
 	// click does, and goes on extending it by words; editors (edit
 	// contexts, and text boxes a view edits itself, `role=textbox`) keep
 	// the context menu's press, which offers Paste.
-	if select::over_text(doc, press.target, press.pos)
-		&& !doc
-			.inclusive_ancestors(press.target)
-			.any(|n| edit::is_edit(doc, n))
-		&& doc
-			.closest(press.target, "[role=textbox],[role=searchbox]")
-			.is_none()
+	if selects_word(doc, press.target, press.pos)
 		&& let Some(drag) = select::pointer_down(doc, press.target, press.pos, 2, false)
 	{
 		doc.input.drag = Some(drag);
 		doc.input.touch.select = Some(Owner::Text);
+		doc.emit(press.target, TouchText::Selected);
 		return true;
 	}
 	let menu = assist::context_menu(doc, press.target, press.pos, press.pointer);
@@ -1012,6 +1020,9 @@ pub(super) fn long_press(doc: &mut Document) -> bool {
 fn offer_menu(doc: &mut Document, owner: Owner, target: NodeId, p: PointerInput) -> bool {
 	if !handles::live(doc, owner) {
 		return false;
+	}
+	if handles::offered(doc, owner) {
+		return true;
 	}
 	if doc.host.caps.edit_menus {
 		return handles::show_menu(doc, owner);

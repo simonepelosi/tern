@@ -167,6 +167,20 @@ alike:
 | `waiting_input` | A question or permission prompt waits for you, or a prompt could not be delivered. |
 | `idle` | It rests: it finished, failed or never started. |
 | `exited` | Its program exited. `status_changed` never says this; `pane_exited` does. |
+
+## Opening tabs from a shell
+
+`tern new tab [SESSION]` opens a tab in SESSION (its id or name), else in the
+session shown, and fails when there is no such session. With `--create` a
+missing session is made, with this tab as its first:
+
+```text
+$ tern new tab Profiles --create -- omp
+```
+
+Commands run at once make one session between them, and it keeps its name
+when its only tab is renamed.
+
 ## Parking blocks from a shell
 
 `tern park BLOCK` parks a block as Park pane does: it leaves its tab, its
@@ -184,11 +198,14 @@ $ tern unpark nvim work --no-focus --json
 
 BLOCK is named as for every `tern` command (an id, `@focused`, a title, a
 program name, `SESSION/BLOCK`), parked blocks included; SESSION by id or
-name. Parking lives in the window, so both commands hand
-[`park block` and `park unpark`](terminal.md) to the window on this machine
-that shows the sessions, as `tern ctl` does, and fail with its reason: a block
-parked already, one that has its tab to itself, a block that is not parked.
-With no such window they fail at once.
+name. Both fail, saying why, for a block parked already, one that has its tab
+to itself, and a block that is not parked.
+
+While a window on this machine shows the sessions, both commands hand
+[`park block` and `park unpark`](terminal.md) to it, as `tern ctl` does. With
+none, as on a remote host, they change the sessions in the daemon: windows and
+phones attached from other machines follow at once, and with nobody attached
+the next one to connect finds the block where the command left it.
 
 ## Examples
 

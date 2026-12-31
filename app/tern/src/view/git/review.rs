@@ -373,7 +373,7 @@ pub fn watch(app: &Tern, before: &BTreeMap<u64, Watched>) -> BTreeMap<u64, Watch
 				marks:  app.session.reviews.rev(),
 				snap:   repo.map(|r| Rc::downgrade(&r.snap)),
 				detail: repo
-					.and_then(|r| r.review.as_ref()?.detail.as_ref())
+					.and_then(|r| r.review(&source_of(app, id)?)?.detail.as_ref())
 					.map(Rc::downgrade),
 			};
 			let kept = before.get(&id).filter(|w| w.read == read);
@@ -498,6 +498,70 @@ pub(in crate::view::git) fn show(
 	true
 }
 
+/// Shows branch review `source` of the checkout at `root` in a tab.
+///
+/// A tab holding a review of that branch already turns to `source`'s base,
+/// named `name` when given; else a new one opens in the session of pane
+/// `near` ([`Session::review_git_in_tab`]). Without `focus` what the window
+/// shows stays, a glimpse included. The review's id; `None` when the window
+/// has no session on `root`'s host.
+///
+/// [`Session::review_git_in_tab`]: crate::session::Session::review_git_in_tab
+pub fn open_in_tab(
+	app: &mut Tern,
+	root: Place,
+	source: ReviewSource,
+	near: Option<u64>,
+	name: Option<&str>,
+	focus: bool,
+) -> Option<u64> {
+	let id = if let Some(id) = tab_reviewing(app, &root, &source) {
+		if source_of(app, id).as_ref() != Some(&source) {
+			app.session.set_review_source(id, Some(source));
+			if let Some(view) = git::view_mut(app, id) {
+				view.review.at = 0;
+			}
+		}
+		id
+	} else {
+		app.session.review_git_in_tab(root, source, near)?
+	};
+	if name.is_some()
+		&& let Some(at) = app.session.tab_of(id)
+	{
+		app.session.name_tab(app.session.tabs[at].id, name);
+	}
+	if focus {
+		app.session.focus(id);
+	}
+	app.render();
+	Some(id)
+}
+
+/// The review a tab holds (no glimpse) of the branch `source` compares, in
+/// the checkout at `root`.
+fn tab_reviewing(app: &Tern, root: &Place, source: &ReviewSource) -> Option<u64> {
+	let ReviewSource::Branch { tip, .. } = source else {
+		return None;
+	};
+	app.session.panes.iter().map(|pane| pane.id).find(|&id| {
+		matches!(source_of(app, id), Some(ReviewSource::Branch { tip: held, .. }) if held == *tip)
+			&& git::root(app, id).as_ref() == Some(root)
+			&& app.session.tab_of(id).is_some()
+			&& !app.session.is_glimpse(id)
+	})
+}
+
+/// The sources the reviews of the checkout at `root` read.
+fn sources(app: &Tern, root: &Place) -> Vec<ReviewSource> {
+	app.session
+		.panes
+		.iter()
+		.filter(|pane| git::root(app, pane.id).as_ref() == Some(root))
+		.filter_map(|pane| pane.git()?.source.clone())
+		.collect()
+}
+
 /// Syncs review `id` with its repository once it was read: picks the side,
 /// asks for its source's files, keeps a file open while the review has
 /// focus ([`follow`]), and rebuilds the sheet when its files changed.
@@ -524,11 +588,9 @@ pub fn sync(app: &mut Tern, id: u64) {
 	let counts = (working.unstaged().count(), working.staged().count());
 	let status = wip::fingerprint(working);
 	let refs = repo.snap.refs_sig;
-	let (detail, error) = repo
-		.review
-		.as_ref()
-		.filter(|r| Some(&r.source) == source.as_ref())
-		.map_or((None, None), |r| (r.detail.clone(), r.error.clone()));
+	let read = source.as_ref().and_then(|s| repo.review(s));
+	let unasked = read.is_none();
+	let (detail, error) = read.map_or((None, None), |r| (r.detail.clone(), r.error.clone()));
 	let pull = repo
 		.snap
 		.head
@@ -553,17 +615,22 @@ pub fn sync(app: &mut Tern, id: u64) {
 		});
 	view.inspector.panel.root = Some(root.clone());
 	let ask = source.clone().filter(|s| {
-		view
-			.review
-			.asked
-			.as_ref()
-			.is_none_or(|(a, at)| a != s || *at != refs)
+		unasked
+			|| view
+				.review
+				.asked
+				.as_ref()
+				.is_none_or(|(a, at)| a != s || *at != refs)
 	});
 	if let Some(s) = &ask {
 		view.review.asked = Some((s.clone(), refs));
 	}
 	if let Some(s) = ask {
-		app.session.repos.with(&root, |repo, _| repo.read_review(s));
+		let sources = sources(app, &root);
+		app.session.repos.with(&root, |repo, _| {
+			repo.keep_reviews(|read| sources.contains(read));
+			repo.read_review(s);
+		});
 	}
 	if unread {
 		let host = crate::filetree::host_identity(&app.session, root.host);
@@ -637,12 +704,7 @@ pub(super) fn annotation_scope<'a>(
 
 /// What `source` holds, once review `id`'s repository read it.
 fn detail_of<'a>(app: &'a Tern, id: u64, source: &ReviewSource) -> Option<&'a Rc<ReviewDetail>> {
-	git::repo(app, id)?
-		.review
-		.as_ref()
-		.filter(|r| r.source == *source)?
-		.detail
-		.as_ref()
+	git::repo(app, id)?.review(source)?.detail.as_ref()
 }
 
 /// The trees review `id`'s files open in: its side's, else its source's
@@ -755,9 +817,7 @@ fn stamps(repo: &RepoSession, source: Option<&ReviewSource>, scope: &Scope) -> V
 			.collect();
 	};
 	repo
-		.review
-		.as_ref()
-		.filter(|r| r.source == *source)
+		.review(source)
 		.and_then(|r| r.detail.as_ref())
 		.filter(|d| d.scope == *scope)
 		.map_or_default(|d| d.files.iter().map(|f| (f.path.clone(), f.stamp)).collect())

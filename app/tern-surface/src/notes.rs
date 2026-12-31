@@ -543,7 +543,7 @@ fn hover(st: &mut State, at: Option<usize>) {
 
 /// The part of the selection in drawn node `node` (`m`), when it covers
 /// some of the node's own text (see [`View::selection`]).
-fn selected(
+pub(crate) fn selected(
 	ui: &Document,
 	doc: &stencil_term::Document,
 	node: &Node,

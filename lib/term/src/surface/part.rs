@@ -131,6 +131,37 @@ pub fn in_prompt_composer(doc: &Document, field: &Node) -> bool {
 		.any(takes_prompts)
 }
 
+/// Whether composer container `node` drafts a command or code rather than
+/// Markdown: `markdown: false`, else omp's `omp.editor.bash` and
+/// `omp.editor.python` where no `composerPart` overrides the role.
+#[must_use]
+pub fn drafts_code(node: &Node) -> bool {
+	match node.prop("markdown").and_then(Value::as_bool) {
+		Some(markdown) => !markdown,
+		None => {
+			text(node, "composerPart").is_none()
+				&& matches!(node.role(), Some("omp.editor.bash" | "omp.editor.python"))
+		},
+	}
+}
+
+/// Whether `field` is in a prompt composer whose draft is Markdown: nothing
+/// around it [`asks`], and the nearest `markdown` prop or composer container,
+/// itself included, does not say it [`drafts_code`].
+#[must_use]
+pub fn in_markdown_composer(doc: &Document, field: &Node) -> bool {
+	let around =
+		|| std::iter::successors(Some(field), |node| node.parent().and_then(|id| doc.get(id)));
+	in_prompt_composer(doc, field)
+		&& !around().any(asks)
+		&& around()
+			.find(|node| {
+				node.prop("markdown").is_some_and(Value::is_boolean)
+					|| composer(node) == Some("composer")
+			})
+			.is_some_and(|node| !drafts_code(node))
+}
+
 /// Whether `node` names the chat's model: the composer's `model` part, or
 /// omp's status bar segment (`omp.status.model`).
 #[must_use]

@@ -304,7 +304,7 @@ pub struct ImageView {
 	pointer:       Option<Vec2>,
 	/// The pixel under it.
 	readout:       Option<(u32, u32, Rgba8)>,
-	/// A copy waiting for the still's exact pixels to be decoded again.
+	/// A copy waiting for the first frame or a still's exact pixels.
 	copy:          bool,
 	/// Facts changed since the host last looked.
 	facts_dirty:   bool,
@@ -1210,17 +1210,21 @@ impl ImageView {
 			self.color_copy = false;
 			copied_color(doc, &hex);
 		}
-		if self.copy && matches!(&self.content, Content::Raster(p) if p.held()) {
-			self.copy = false;
-			let root = self.root;
-			doc.after_for(root, 0.0, move |doc| copy_image(doc, root));
-		}
 		let visible = match &self.content {
 			Content::Raster(p) => p.visible(),
 			Content::Anim(p) => p.visible(),
 			Content::Vector(_) => true,
 			Content::None => false,
 		};
+		if self.copy
+			&& match self.opened {
+				Some(_) => visible,
+				None => matches!(&self.content, Content::Raster(p) if p.held()),
+			} {
+			self.copy = false;
+			let root = self.root;
+			doc.after_for(root, 0.0, move |doc| copy_image(doc, root));
+		}
 		if let Content::Raster(p) = &self.content
 			&& let Some(at) = self.loaded
 		{
@@ -1535,6 +1539,7 @@ impl ImageView {
 		);
 		self.failure = Some(failure);
 		self.opened = None;
+		self.copy = false;
 		doc.remove_class(self.root, "loading");
 		doc.remove_class(self.ph, "on");
 		self.facts_dirty = true;
@@ -1640,6 +1645,11 @@ pub fn copy_image(doc: &mut Document, media_root: NodeId) {
 		return;
 	};
 	let Some(Some(copy)) = with_state::<ImageView, _>(doc, root, |doc, v| {
+		// A new load can still have the previous page's pixels.
+		if v.opened.is_some() {
+			v.copy = true;
+			return None;
+		}
 		let bitmap = match &mut v.content {
 			Content::Raster(p) => {
 				let full = p.exact(&v.wake);

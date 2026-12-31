@@ -248,12 +248,32 @@ pub fn place(grid: &mut Grid, ui: &mut Document, screen: &Screen) {
 	let Some(ts) = grid.fingers.tsel.as_ref() else {
 		return;
 	};
-	let (top0, top1, y0, y1, first_le_last, show0, show1) = if grid.drawn.ranges.is_empty() {
+	// Where the end cells are drawn: a selection starts at the right edge of
+	// right-to-left text and ends at its left one.
+	let x0 = |row, col| {
+		let (shown, rtl) = grid.shown_cell(ui, row, col);
+		f32::from(shown + u16::from(rtl)) * m.w
+	};
+	let x1 = |row, col| {
+		let (shown, rtl) = grid.shown_cell(ui, row, col);
+		f32::from(shown + u16::from(!rtl)) * m.w
+	};
+	let (top0, top1, y0, y1, first_le_last, show0, show1, x0, x1) = if grid.drawn.ranges.is_empty() {
 		let rows = i64::from(screen.rows());
 		let shown = |r: i64| (0..rows).contains(&r);
 		let (first, last) = (r0.max(0), r1.min(rows - 1));
 		let top = |r: i64| grid.row_top(ui, u16::try_from(r.max(0)).unwrap_or(0));
-		(top(r0), top(r1), top(first), top(last) + m.h, first <= last, shown(r0), shown(r1))
+		(
+			top(r0),
+			top(r1),
+			top(first),
+			top(last) + m.h,
+			first <= last,
+			shown(r0),
+			shown(r1),
+			x0(r0, c0),
+			x1(r1, c1),
+		)
 	} else {
 		let offset = i64::try_from(screen.display_offset()).unwrap_or(0);
 		let (rg0, rg1) = (r0 - offset, r1 - offset);
@@ -269,6 +289,8 @@ pub fn place(grid: &mut Grid, ui: &mut Document, screen: &Screen) {
 			first <= last,
 			grid.slot_of(rg0).is_some(),
 			grid.slot_of(rg1).is_some(),
+			x0(rg0, c0),
+			x1(rg1, c1),
 		)
 	};
 	let view_h = super::px(grid.view.view_h);
@@ -285,8 +307,8 @@ pub fn place(grid: &mut Grid, ui: &mut Document, screen: &Screen) {
 			);
 		}
 	};
-	let start = show0.then(|| Vec2::new(f32::from(c0) * m.w, top0 + m.h - tall));
-	let end = show1.then(|| Vec2::new(f32::from(c1 + 1) * m.w, top1));
+	let start = show0.then(|| Vec2::new(x0, top0 + m.h - tall));
+	let end = show1.then(|| Vec2::new(x1, top1));
 	let ([a, b], anchor) = (ts.handles, ts.anchor);
 	handle(ui, a, start);
 	handle(ui, b, end);
@@ -337,7 +359,7 @@ pub fn press(
 		(i64::from(vis), grid.row_top(ui, vis))
 	};
 	let origin = ui.rect(grid.drawn.rows_el).raw();
-	let cx = origin.x + (f32::from(col) + 0.5) * m.w;
+	let cx = origin.x + (f32::from(grid.shown_cell(ui, row, col).0) + 0.5) * m.w;
 	let cy = origin.y + top + m.h / 2.0;
 	let lens = grid.mirror(ui, loupe_el);
 	if let Some(ts) = grid.fingers.tsel.as_mut() {
@@ -370,7 +392,7 @@ fn loupe(ui: &mut Document, grid: &Grid, finger: Vec2, at: (i64, u16)) {
 	let x = (finger.x - layer.x - w / 2.0).clamp(4.0, (layer.w - w - 4.0).max(4.0));
 	let y = (finger.y - layer.y - LOUPE_LIFT - h).max(0.0);
 	ui.set_style(ts.loupe, InlineStyle::new().with(P::Left, x).with(P::Top, y));
-	let px = (f32::from(at.1) + 0.5) * m.w;
+	let px = (f32::from(grid.shown_cell(ui, at.0, at.1).0) + 0.5) * m.w;
 	let top = if grid.view.layout.has_hidden() {
 		grid.range_top(ui, at.0)
 	} else {

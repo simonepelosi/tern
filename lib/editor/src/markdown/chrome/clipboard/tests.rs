@@ -2,7 +2,11 @@
 //! host's input path: what lands in the document's text, where the caret
 //! goes, what the clipboard holds.
 
-use std::path::PathBuf;
+use std::{
+	ops::Range,
+	path::{Path, PathBuf},
+	rc::Rc,
+};
 
 use stencil_math::Vec2;
 use stencil_ui::{
@@ -10,9 +14,12 @@ use stencil_ui::{
 	Pointer, PointerButton,
 };
 
-use crate::markdown::{
-	menu_command, menu_copy_markdown, menu_diagram,
-	tests::{App, app, frame, goto},
+use crate::{
+	host::EditorPolicy,
+	markdown::{
+		menu_command, menu_copy_markdown, menu_diagram,
+		tests::{App, app, frame, goto},
+	},
 };
 
 /// The viewport point of source offset `at` (the middle of its caret).
@@ -290,6 +297,39 @@ fn a_paste_without_text_asks_the_host_for_an_image_it_then_inserts() {
 }
 
 #[test]
+fn an_image_that_comes_late_goes_where_it_was_pasted() {
+	let place = |app: &mut App, name: &str, at: Range<usize>| {
+		let txs = app.with(|md, ui, doc| md.insert_image_at(ui, doc, name, at));
+		assert!(!txs.is_empty(), "the host forwards the change");
+	};
+	let text = "One\n\nTwo words\n";
+	let two = text.find("Two").expect("two");
+	// The caret went to the next paragraph, and stays there.
+	let mut app = app(text);
+	goto(&mut app, 3);
+	let at = app.with(|md, ui, doc| md.paste_range(ui, doc));
+	assert_eq!(at, 3..3);
+	goto(&mut app, two);
+	place(&mut app, "a.png", at);
+	assert_eq!(app.text(), "One![](a.png)\n\nTwo words\n");
+	assert_eq!(app.head(), app.text().find("Two").expect("two"));
+	// Still there: the caret goes after the image.
+	goto(&mut app, 0);
+	place(&mut app, "b.png", 0..0);
+	assert_eq!(app.text(), "![](b.png)One![](a.png)\n\nTwo words\n");
+	assert_eq!(app.head(), "![](b.png)".len());
+	// Over the text selected at the paste.
+	let two = app.text().find("Two").expect("two");
+	select(&mut app, two + 3, two);
+	let at = app.with(|md, ui, doc| md.paste_range(ui, doc));
+	assert_eq!(at, two..two + 3);
+	goto(&mut app, 0);
+	place(&mut app, "c.png", at);
+	assert_eq!(app.text(), "![](b.png)One![](a.png)\n\n![](c.png) words\n");
+	assert_eq!(app.head(), 0);
+}
+
+#[test]
 fn dropped_files_and_urls_land_after_the_block_each_its_own() {
 	let text = "First paragraph.\n\nSecond paragraph.\n\nThird.\n";
 	let mut app = app(text);
@@ -313,6 +353,71 @@ fn dropped_files_and_urls_land_after_the_block_each_its_own() {
 	let end = app.text().find(">\n\nThird").expect("third");
 	assert_eq!(app.head(), end, "the caret after the last dropped item");
 	assert!(drop_line(&mut app).is_none(), "the line goes with the drop");
+}
+
+#[test]
+fn picked_files_are_linked_in_the_line_at_the_caret_keeping_the_selection() {
+	let text = "Look: here\n";
+	let mut app = app(text);
+	select(&mut app, "Look: ".len(), "Look: here".len());
+	let files = ["/docs/notes.pdf", "/docs/img/cat photo.png"].map(PathBuf::from);
+	let txs = app.with(|md, ui, doc| md.insert_files_at_caret(ui, doc, &files));
+	assert_eq!(txs.len(), 1, "one change for the host to forward");
+	assert_eq!(app.text(), "Look: here[notes](notes.pdf)![cat photo](<img/cat photo.png>)\n");
+	assert_eq!(app.head(), app.text().trim_end().len(), "the caret after the last one");
+}
+
+#[test]
+fn a_dropped_files_link_names_it_whatever_characters_its_name_holds() {
+	let mut app = app("Top\n");
+	let Vec2 { x, y } = point(&mut app, 1);
+	let names = [
+		"a#1?.png",
+		"100%25.pdf",
+		"b [1] (2).png",
+		"c(3).png",
+		"d<4>.png",
+		r"e\[5].png",
+		"f&copy;.png",
+	];
+	let files = names.map(|name| Path::new("/docs").join(name)).to_vec();
+	drop_at(&mut app, x, y, DragData { files, ..DragData::default() });
+	assert_eq!(stencil_markdown::targets(&app.text()), [
+		"a%231%3F.png",
+		"100%2525.pdf",
+		"b [1] (2).png",
+		"c(3).png",
+		"d%3C4%3E.png",
+		r"e\[5].png",
+		"f&copy;.png",
+	]);
+}
+
+#[test]
+fn a_drop_of_files_the_host_does_not_take_inserts_nothing() {
+	let text = "Top\n";
+	let mut app = app(text);
+	let root = app.md.root();
+	let policy = app
+		.ui
+		.context::<EditorPolicy>(root)
+		.cloned()
+		.expect("a policy");
+	app.ui.provide(root, EditorPolicy {
+		take_files: Some(Rc::new(|_, _, files| files != [Path::new("/docs/a.png")])),
+		..policy
+	});
+	let Vec2 { x, y } = point(&mut app, 1);
+	let dropped = |name: &str| DragData {
+		files: vec![Path::new("/docs").join(name)],
+		urls: vec![String::from("https://example.com/a")],
+		..DragData::default()
+	};
+	drop_at(&mut app, x, y, dropped("a.png"));
+	assert_eq!(app.text(), text);
+	assert!(drop_line(&mut app).is_none(), "the line goes with the drop");
+	drop_at(&mut app, x, y, dropped("b.png"));
+	assert_eq!(stencil_markdown::targets(&app.text()), ["b.png", "https://example.com/a"]);
 }
 
 #[test]

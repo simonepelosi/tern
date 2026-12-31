@@ -1141,10 +1141,122 @@ struct Drawn {
 	/// The screen showed this frame when it was drawn, so the root canvas
 	/// uploaded nothing: its final pass cannot draw.
 	shown:          bool,
-	/// Top-left surface-pixel regions `[x, y, w, h]` that changed relative to
-	/// the previous frame drawn into the same retained root canvas (`None`:
-	/// full or unknown).
+	/// Top-left surface-pixel regions `[x, y, w, h]` in which the root canvas
+	/// changed relative to the previous frame drawn into it (`None`: full or
+	/// unknown). [`Self::damage_since`] adds the pieces'.
 	present_damage: Option<Vec<[u32; 4]>>,
+	/// Disjoint parts of the acquired buffer the final pass must replace,
+	/// including changes from frames this buffer missed.
+	#[cfg(target_os = "macos")]
+	repair:         Option<gpu::Repair>,
+}
+
+impl Drawn {
+	/// What the next frame's damage counts from once this one is presented;
+	/// `None` when its root canvas kept no frame to compare with.
+	fn base(&self, previous: Option<PresentBase>) -> Option<PresentBase> {
+		let Root::Blit(root) = &self.root else {
+			return None;
+		};
+		let mut pieces = previous.map(|base| base.pieces).unwrap_or_default();
+		pieces.clear();
+		pieces.extend(
+			self
+				.pieces
+				.as_deref()
+				.unwrap_or_default()
+				.iter()
+				.map(PresentedPiece::of),
+		);
+		Some(PresentBase {
+			placement: self.placement,
+			background: self.background,
+			blank: root.is_none(),
+			pieces,
+		})
+	}
+
+	/// The top-left surface-pixel regions `[x, y, w, h]` this frame changes of
+	/// `base`, the frame drawn and presented right before it; `None` when it
+	/// may change any.
+	fn damage_since(&mut self, base: &PresentBase) -> Option<Vec<[u32; 4]>> {
+		let blank = matches!(self.root, Root::Blit(None));
+		let pieces = self.pieces.as_deref().unwrap_or_default();
+		if (base.placement, base.background, base.blank) != (self.placement, self.background, blank)
+			|| !pieces
+				.iter()
+				.map(|p| p.id)
+				.eq(base.pieces.iter().map(|p| p.id))
+		{
+			return None;
+		}
+		let mut damage = self.present_damage.take()?;
+		for (then, piece) in base.pieces.iter().zip(pieces) {
+			then.damage(piece, &mut damage);
+		}
+		Some(damage)
+	}
+}
+
+/// The frame last presented, as far as telling what the next one changes of
+/// it takes ([`Drawn::damage_since`]).
+#[derive(Debug, PartialEq)]
+struct PresentBase {
+	placement:  Placement,
+	background: PremulRgba,
+	/// The root canvas drew nothing: the clear showed alone.
+	blank:      bool,
+	/// In paint order.
+	pieces:     Vec<PresentedPiece>,
+}
+
+/// A [`Placed`] piece as presented.
+#[derive(Debug, PartialEq)]
+struct PresentedPiece {
+	id:         FragmentId,
+	generation: u64,
+	/// Where its canvas's window lies in the full raster, and its size.
+	window:     [[u32; 2]; 2],
+	origin:     [i32; 2],
+	scissor:    [u32; 4],
+}
+
+impl PresentedPiece {
+	fn of(piece: &Placed) -> Self {
+		Self {
+			id:         piece.id,
+			generation: piece.published.generation,
+			window:     [piece.published.at, piece.published.px],
+			origin:     piece.origin,
+			scissor:    piece.scissor,
+		}
+	}
+
+	/// Adds the surface regions that change as `piece` shows in its place.
+	fn damage(&self, piece: &Placed, damage: &mut Vec<[u32; 4]>) {
+		let now = Self::of(piece);
+		if (self.window, self.origin, self.scissor) != (now.window, now.origin, now.scissor) {
+			damage.extend([self.scissor, now.scissor]);
+			return;
+		}
+		if self.generation == now.generation {
+			return;
+		}
+		let redraw = piece.published.redraw.as_ref();
+		let Some(redraw) = redraw.filter(|_| self.generation + 1 == now.generation) else {
+			damage.push(now.scissor);
+			return;
+		};
+		let [left, top, width, height] = now.scissor.map(i64::from);
+		let [x, y] = now.origin.map(i64::from);
+		damage.extend(redraw.iter().filter_map(|rect| {
+			let [rx, ry, rw, rh] = rect.map(i64::from);
+			let (x0, y0) = ((x + rx).max(left), (y + ry).max(top));
+			let (x1, y1) = ((x + rx + rw).min(left + width), (y + ry + rh).min(top + height));
+			// Inside the scissor, which is unsigned.
+			(x0 < x1 && y0 < y1).then(|| [x0, y0, x1 - x0, y1 - y0].map(|v| v as u32))
+		}));
+	}
 }
 
 /// How a window frame's root canvas reaches the drawable.
@@ -1225,13 +1337,12 @@ pub struct Renderer {
 	/// What the drawable last presented shows, while nothing may have left the
 	/// screen behind it ([`Self::forget_screen`]).
 	screen:                   Option<Screen>,
-	/// Whether the frame last presented had no hoisted pieces
-	/// (`pieces.is_none()`) and was drawn through the retained root canvas
-	/// (`Root::Blit`), so a follow-up retained-root frame without pieces can
-	/// trust its root redraw rects as exact presentation damage relative to the
-	/// last presented frame. Reset whenever `screen` is invalidated or a frame
-	/// is skipped/not presented.
-	present_damage_base:      Option<(Placement, PremulRgba)>,
+	/// The frame last presented, when it was drawn through the retained root
+	/// canvas (`Root::Blit`): a follow-up frame can trust its root redraw
+	/// rects, and its pieces' against these, as exact presentation damage.
+	/// Reset whenever `screen` is invalidated or a frame is skipped/not
+	/// presented.
+	present_damage_base:      Option<PresentBase>,
 	/// Side renders since the last window frame.
 	side_renders:             u32,
 	/// Render targets those side renders created.
@@ -4587,16 +4698,13 @@ impl Renderer {
 		// Presentation damage is trustworthy only when the last presented frame
 		// is still what the screen shows (not forgotten/skipped/resized/etc.),
 		// had the same placement and background, and both frames are retained
-		// root blits without hoisted pieces.
-		let base = (drawn.placement, drawn.background);
-		let damage = (self.screen.is_some() && self.present_damage_base == Some(base))
-			.then(|| drawn.present_damage.take())
-			.flatten();
-		let next_base =
-			(matches!(drawn.root, Root::Blit(_)) && drawn.pieces.is_none()).then_some(base);
+		// root blits under the same pieces.
+		let previous = self
+			.present_damage_base
+			.take()
+			.filter(|_| self.screen.is_some());
 		// Until this present shows, the screen may hold anything.
 		self.screen = None;
-		self.present_damage_base = None;
 		let start = web_time::Instant::now();
 		let span = tracing::trace_span!("acquire").entered();
 		let acquired = surface.acquire(gpu);
@@ -4609,7 +4717,16 @@ impl Renderer {
 				return skip;
 			},
 		};
-		drawable.set_damage(damage);
+		let next_base = if surface.tracks_damage() {
+			drawable.set_damage(previous.as_ref().and_then(|base| drawn.damage_since(base)));
+			#[cfg(target_os = "macos")]
+			{
+				drawn.repair = drawable.repair_area();
+			}
+			drawn.base(previous)
+		} else {
+			None
+		};
 		before_present();
 		#[cfg(native)]
 		if self.shows_ahead(gpu, surface) {
@@ -4630,7 +4747,7 @@ impl Renderer {
 	/// nothing: the screen may not show the last frame presented (the window was
 	/// hidden, exposed or resized), or the present must go out with the frame
 	/// (native view geometry in its transaction).
-	pub const fn forget_screen(&mut self) {
+	pub fn forget_screen(&mut self) {
 		self.screen = None;
 		self.present_damage_base = None;
 	}
@@ -5177,11 +5294,10 @@ impl Renderer {
 			own
 		};
 		// Trustworthy presentation damage: only when the final pass copies the
-		// retained root canvas alone (no direct-to-drawable pass and no hoisted
-		// pieces that can change outside root damage) and the root canvas's own
-		// redraw rects are known (not a full redraw). Translate into drawable
+		// retained root canvas (no direct-to-drawable pass) and the root canvas's
+		// own redraw rects are known (not a full redraw). Translate into drawable
 		// coordinates when `origin` places the content inside a larger surface.
-		let present_damage = (!direct && pieces.is_none())
+		let present_damage = (!direct)
 			.then(|| {
 				let [left, top] = origin.unwrap_or([0, 0]);
 				self.root.damage.redraw.as_ref().map(|rects| {
@@ -5210,6 +5326,8 @@ impl Renderer {
 			epoch: self.fragments.epoch(),
 			shown,
 			present_damage,
+			#[cfg(target_os = "macos")]
+			repair: None,
 		});
 		self.root.timings.passes = passes;
 		self.root.timings.filter_passes = filter_passes;
@@ -5322,6 +5440,10 @@ impl Renderer {
 			.filter(|_| samples > 1)
 			.map(|m| &m.texture);
 		let stamp = self.gpu_timer.as_ref().and_then(|t| t.last_pass());
+		#[cfg(target_os = "macos")]
+		let repair = drawn.repair.as_deref();
+		#[cfg(not(target_os = "macos"))]
+		let repair: Option<&[[u32; 4]]> = None;
 		let mut pass = commands.pass(&PassDesc {
 			resolve: msaa.map(|_| target),
 			// Under MSAA only the resolved drawable is kept.
@@ -5331,7 +5453,15 @@ impl Renderer {
 				Store::Store
 			},
 			stamp,
-			..PassDesc::new("stencil present", msaa.unwrap_or(target), Load::Clear(drawn.background))
+			..PassDesc::new(
+				"stencil present",
+				msaa.unwrap_or(target),
+				if repair.is_some() {
+					Load::Load
+				} else {
+					Load::Clear(drawn.background)
+				},
+			)
 		});
 		let mut own = 0;
 		let filter_bind = self.root.filter_bind();
@@ -5344,9 +5474,11 @@ impl Renderer {
 			Root::Blit(params) => {
 				if let Some([left, top]) = origin {
 					pass.viewport(Rect::new(left as f32, top as f32, w as f32, h as f32));
-					pass.scissor([left, top, w, h]);
 				}
-				// A root canvas that drew was uploaded and has a blit pipeline.
+				// On a blank root a full pass already cleared the background.
+				// A repair must replace it under the pieces before blending,
+				// otherwise e.g. a fading glyph accumulates over its old self.
+				let params = params.or(repair.map(|_| self.root.bufs.clear_params));
 				if let (Some(params), Some(bind), Some(blit)) =
 					(params, filter_bind, self.sh.pipes.blit.get(&format))
 				{
@@ -5357,10 +5489,15 @@ impl Renderer {
 						.as_ref()
 						.unwrap_or(&self.sh.dummy);
 					pass.pipeline(blit);
-					pass.bind(0, bind, &[*params]);
+					pass.bind(0, bind, &[params]);
 					pass.bind(1, &root.bind, &[]);
 					pass.bind(2, &self.sh.dummy.bind, &[]);
-					pass.draw(0..3, 0..1);
+					let [left, top] = origin.unwrap_or_default();
+					let bounds = [left, top, w, h];
+					for &rect in repair.unwrap_or(std::slice::from_ref(&bounds)) {
+						pass.scissor(gpu::clip(rect, bounds));
+						pass.draw(0..3, 0..1);
+					}
 				}
 			},
 		}
@@ -5373,10 +5510,20 @@ impl Renderer {
 			pass.pipeline(over);
 			pass.bind(2, &self.sh.dummy.bind, &[]);
 			for piece in pieces {
-				pass.scissor(piece.scissor);
-				pass.bind(0, bind, &[piece.params]);
-				pass.bind(1, &piece.published.bind, &[]);
-				pass.draw(0..3, 0..1);
+				let mut bound = false;
+				for &rect in repair.unwrap_or(std::slice::from_ref(&piece.scissor)) {
+					let clip = gpu::clip(rect, piece.scissor);
+					if clip[2] == 0 || clip[3] == 0 {
+						continue;
+					}
+					if !bound {
+						pass.bind(0, bind, &[piece.params]);
+						pass.bind(1, &piece.published.bind, &[]);
+						bound = true;
+					}
+					pass.scissor(clip);
+					pass.draw(0..3, 0..1);
+				}
 			}
 		}
 		drop(pass);
@@ -6897,6 +7044,95 @@ mod tests {
 		assert_eq!(gpu.failures(), 0);
 	}
 
+	/// Repairing a buffer must first restore what was behind the old
+	/// translucent piece, even when there was no root texture to copy.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn metal_repair_replaces_the_background_before_blending() {
+		let gpu = Gpu::new().unwrap();
+		let size = [640, 256];
+		let placement = Placement { size, origin: None, format: Format::Bgra8, opaque: Some(false) };
+		let clear = Rgba::new(0.25, 0.0, 0.5, 0.5);
+		for blank in [true, false] {
+			let mut renderer = Renderer::new(&gpu);
+			let mut reference = Renderer::new(&gpu);
+			let target = renderer.offscreen_target(&gpu.device, size, placement.format);
+			let id = FragmentId::next();
+			let lower = FragmentId::next();
+			let mut base = None;
+			for version in 1..=3 {
+				let mut frag = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+				frag.fill(
+					Rect::new(140.0 + version as f32 * 8.0, 8.0, 24.0, 16.0),
+					Radii::ZERO,
+					&Paint::Solid(Rgba::new(1.0, 1.0, 1.0, 0.5)),
+				);
+				let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+				if !blank {
+					scene.fill(
+						Rect::new(16.0, 8.0, 512.0, 100.0),
+						Radii::ZERO,
+						&Paint::Solid(Rgba::BLACK),
+					);
+				}
+				scene.fragment(
+					Rect::new(128.0, 32.0, 256.0, 64.0),
+					&Arc::new(Fragment {
+						id,
+						version,
+						size: crate::Size::new(256.0, 64.0),
+						origin: crate::Vec2::ZERO,
+						scene: frag,
+					}),
+				);
+				let mut indicator = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+				indicator.fill(
+					Rect::new(version as f32 * 4.0, 2.0, 8.0, 8.0),
+					Radii::ZERO,
+					&Paint::Solid(Rgba::new(0.0, 1.0, 0.0, 0.5)),
+				);
+				scene.fragment(
+					Rect::new(512.0, 200.0, 32.0, 32.0),
+					&Arc::new(Fragment {
+						id: lower,
+						version,
+						size: crate::Size::new(32.0, 32.0),
+						origin: crate::Vec2::ZERO,
+						scene: indicator,
+					}),
+				);
+				renderer.draw_frame(
+					&gpu,
+					placement,
+					&scene,
+					&mut NoGlyphs,
+					1.0,
+					clear,
+					Compose::Present,
+					Encoding::Ahead,
+				);
+				let mut drawn = renderer.drawn.take().unwrap();
+				if let Some(last) = &base {
+					let damage = drawn.damage_since(last).unwrap();
+					assert_eq!(damage, [[256, 32, 128, 64], [512, 200, 32, 32]]);
+					drawn.repair = Some(gpu::Repair::from_slice(&damage));
+				}
+				base = drawn.base(base);
+				renderer.submit_frame(&gpu, &target, drawn, None, None);
+				renderer.end_window_frame();
+				reference.render_offscreen(&gpu, &scene, &mut NoGlyphs, size[0], size[1], 1.0, clear);
+				let actual = renderer.offscreen_texels(&gpu);
+				let expected = reference.offscreen_texels(&gpu);
+				assert_eq!(actual.len(), expected.len());
+				assert_eq!(
+					actual.iter().zip(expected).position(|(&a, b)| a != b),
+					None,
+					"first differing byte, blank={blank}, version={version}"
+				);
+			}
+		}
+	}
+
 	#[test]
 	fn vmware_splits_frame_data_unless_overridden() {
 		const NVIDIA: u32 = 0x10de;
@@ -6907,7 +7143,7 @@ mod tests {
 	}
 
 	#[test]
-	fn present_damage_tracks_retained_root_and_falls_back_for_pieces_or_direct() {
+	fn present_damage_tracks_the_retained_root_and_the_pieces_over_it() {
 		let gpu = Gpu::new().unwrap();
 		let mut renderer = Renderer::new(&gpu);
 		let size = [512, 256];
@@ -6930,6 +7166,7 @@ mod tests {
 		);
 		let first = renderer.drawn.take().unwrap();
 		assert_eq!(first.present_damage, None);
+		let base = first.base(None).unwrap();
 		renderer.submit_and_end(&gpu, &mut { first });
 
 		// Second frame with a small local change: partial root damage translated
@@ -6949,40 +7186,59 @@ mod tests {
 			Compose::Present,
 			Encoding::Here,
 		);
-		let second = renderer.drawn.take().unwrap();
-		assert_eq!(second.present_damage, Some(vec![[8, 12, 128, 128]]));
-		renderer.submit_and_end(&gpu, &mut { second });
+		let mut second = renderer.drawn.take().unwrap();
+		assert_eq!(second.damage_since(&base), Some(vec![[8, 12, 128, 128]]));
+		let base = second.base(Some(base)).unwrap();
+		renderer.submit_and_end(&gpu, &mut second);
 
-		// Hoisted piece in final pass: conservatively falls back to full (None).
-		let mut frag_scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
-		frag_scene.fill(
-			Rect::new(0.0, 0.0, 32.0, 32.0),
-			Radii::ZERO,
-			&Paint::Solid(Rgba::new(0.0, 1.0, 0.0, 1.0)),
-		);
-		let frag = Arc::new(Fragment {
-			id:      FragmentId::next(),
-			version: 1,
-			size:    crate::Size::new(32.0, 32.0),
-			origin:  crate::Vec2::ZERO,
-			scene:   frag_scene,
-		});
-		let mut with_piece = scene.clone();
-		with_piece.fragment(Rect::new(200.0, 16.0, 32.0, 32.0), &frag);
-		renderer.draw_frame(
-			&gpu,
-			placement,
-			&with_piece,
-			&mut NoGlyphs,
-			1.0,
-			Rgba::BLACK,
-			Compose::Present,
-			Encoding::Here,
-		);
-		let third = renderer.drawn.take().unwrap();
-		assert!(third.pieces.is_some());
-		assert_eq!(third.present_damage, None);
-		renderer.submit_and_end(&gpu, &mut { third });
+		// A piece over the root canvas, 256 px wide: two damage tiles.
+		let id = FragmentId::next();
+		let mut piece = |version: u32, x: f32, dot: f32| {
+			let mut frag = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+			let fill = |frag: &mut Scene, rect: Rect, color: Rgba| {
+				frag.fill(rect, Radii::ZERO, &Paint::Solid(color));
+			};
+			fill(&mut frag, Rect::new(0.0, 0.0, 256.0, 64.0), Rgba::new(0.0, 1.0, 0.0, 1.0));
+			fill(&mut frag, Rect::new(dot, 8.0, 8.0, 8.0), Rgba::BLACK);
+			let frag = Arc::new(Fragment {
+				id,
+				version: version.into(),
+				size: crate::Size::new(256.0, 64.0),
+				origin: crate::Vec2::ZERO,
+				scene: frag,
+			});
+			let mut scene = scene.clone();
+			scene.fragment(Rect::new(x, 16.0, 256.0, 64.0), &frag);
+			renderer.draw_frame(
+				&gpu,
+				placement,
+				&scene,
+				&mut NoGlyphs,
+				1.0,
+				Rgba::BLACK,
+				Compose::Present,
+				Encoding::Here,
+			);
+			let mut drawn = renderer.drawn.take().unwrap();
+			assert!(drawn.pieces.is_some());
+			renderer.submit_and_end(&gpu, &mut drawn);
+			drawn
+		};
+		// It was not there before: anything may change.
+		let mut appeared = piece(1, 200.0, 140.0);
+		assert_eq!(appeared.damage_since(&base), None);
+		let base = appeared.base(Some(base)).unwrap();
+		// The same frame again changes nothing.
+		assert_eq!(piece(1, 200.0, 140.0).damage_since(&base), Some(vec![]));
+		// Its second tile alone, where the piece lies in the surface.
+		let mut changed = piece(2, 200.0, 150.0);
+		assert_eq!(changed.damage_since(&base), Some(vec![[336, 28, 128, 64]]));
+		let shown = changed.base(None).unwrap();
+		// Two generations on, what the one between changed counts too.
+		assert_eq!(piece(3, 200.0, 160.0).damage_since(&base), Some(vec![[208, 28, 256, 64]]));
+		// Moved: where it was and where it is.
+		let moved = piece(3, 210.0, 160.0).damage_since(&shown).unwrap();
+		assert!(moved.contains(&[208, 28, 256, 64]) && moved.contains(&[218, 28, 256, 64]));
 	}
 
 	#[test]

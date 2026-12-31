@@ -43,6 +43,8 @@ pub struct Surface {
 	shared: Arc<Shared>,
 	layer:  Arc<Layer>,
 	mode:   PresentationMode,
+	#[cfg(target_os = "macos")]
+	tiled:  bool,
 }
 
 /// Shared by the surface, its drawables and their pending presents.
@@ -120,6 +122,16 @@ impl crate::gpu::Surface<Metal> {
 	}
 
 	#[cfg(target_os = "macos")]
+	pub(crate) const fn tiled(&self) -> bool {
+		self.raw.tiled
+	}
+
+	#[cfg(target_os = "macos")]
+	pub(crate) const fn set_tiled(&mut self, tiled: bool) {
+		self.raw.tiled = tiled;
+	}
+
+	#[cfg(target_os = "macos")]
 	pub(crate) fn reset_backing(&self) {
 		self.raw.layer.pool.reset_backing();
 	}
@@ -168,8 +180,10 @@ impl Surface {
 		}
 		Ok(Self {
 			shared: Arc::clone(shared),
-			mode:   PresentationMode::for_resize(layer.presentsWithTransaction()),
-			layer:  Arc::new(Layer {
+			mode: PresentationMode::for_resize(layer.presentsWithTransaction()),
+			#[cfg(target_os = "macos")]
+			tiled: false,
+			layer: Arc::new(Layer {
 				raw: Obj(layer.retain()),
 				#[cfg(target_os = "macos")]
 				pool: super::pool::Pool::new(layer),
@@ -277,12 +291,15 @@ impl backend::Surface<Metal> for Surface {
 		}
 		#[cfg(target_os = "macos")]
 		return match self.layer.pool.lease(&self.shared) {
-			Ok(Some(lease)) => Acquired::Ready(Drawable {
-				texture: lease.texture(),
-				raw:     lease,
-				layer:   Arc::clone(&self.layer),
-				mode:    self.mode,
-			}),
+			Ok(Some(mut lease)) => {
+				lease.tiled = self.tiled;
+				Acquired::Ready(Drawable {
+					texture: lease.texture(),
+					raw:     lease,
+					layer:   Arc::clone(&self.layer),
+					mode:    self.mode,
+				})
+			},
 			Ok(None) => Acquired::Timeout,
 			Err(error) => {
 				self.shared.faults.raise(error);
@@ -395,8 +412,21 @@ impl Drawable {
 	}
 }
 
+#[cfg(target_os = "macos")]
+impl crate::gpu::Drawable<Metal> {
+	/// What this particular drawable lacks after `set_damage`.
+	pub(crate) fn repair_area(&mut self) -> Option<crate::gpu::Repair> {
+		self.raw.raw.repair_area()
+	}
+}
+
 impl backend::Drawable<Metal> for Drawable {
 	fn texture(&self) -> Texture {
 		self.texture.clone()
+	}
+
+	#[cfg(target_os = "macos")]
+	fn set_damage(&mut self, damage: Option<Vec<[u32; 4]>>) {
+		self.raw.set_damage(damage);
 	}
 }

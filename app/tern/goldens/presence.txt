@@ -1,5 +1,5 @@
-# Presence: two others attached to the same session as this window — the peer stack beside the
-# host button shows their initials, and the host popover lists each with its identity chain, its
+# Presence: two others attached to the same session as this window — the peer stack at the end
+# of the bar shows their initials, and the host popover lists each with its identity chain, its
 # kind and since when. The host is played by a session daemon running in this process
 # (`remote loopback`); the peers are staged (`remote peer-join`).
 ready

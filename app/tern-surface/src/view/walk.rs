@@ -624,7 +624,21 @@ fn common(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 		"data-tip-clear",
 		(part::composer(node) == Some("composer")).then_some("bar"),
 	);
-	set_attr_opt(ui, el, "data-chat-part", part::chat(node).map(part::Chat::name));
+	// Its part and slots decide which texts in it say what it says (`.sf-said`)
+	// too; those draw again only for their own props.
+	let chat = part::chat(node).map(part::Chat::name);
+	let doc = cx.surface.doc();
+	if chat.is_some() || ui.attr(el, "data-chat-part").is_some() {
+		for text in doc.children(node) {
+			if text.kind() == Kind::Text
+				&& let Some(drawn) = cx.st.nodes.get(text.id())
+			{
+				ui.toggle_class(drawn.el, "sf-said", crate::select::said(doc, text));
+			}
+		}
+	}
+	set_attr_opt(ui, el, "data-chat-part", chat);
+	ui.toggle_class(el, "sf-said", crate::select::said(doc, node));
 	// A thought still streaming: Expand thoughts leaves its head
 	// (omp-transcript.css).
 	set_attr_opt(ui, el, "data-live", (is_thought(node) && part::live(node)).then_some("true"));

@@ -38,6 +38,17 @@ impl Grid {
 		}
 	}
 
+	/// Whether `term` has the columns that fit the element: not before the
+	/// first [`Grid::fit`], nor while it has the size it took elsewhere (with
+	/// a cell from [`Grid::adopt_cell`]).
+	pub fn fits_columns(&self, term: &Terminal) -> bool {
+		let (Some(m), Some(gfx::Size { w, h })) = (self.sizing.metrics, self.sizing.size) else {
+			return false;
+		};
+		grid_size(w - self.sizing.aside, h, m, self.options.padding)
+			.is_some_and(|(cols, _)| cols == term.screen().cols())
+	}
+
 	/// Takes `cell` (measured by another grid with the same font and
 	/// options) when this grid has none yet, so a grid that was never laid
 	/// out (a hidden tab's) can [`Grid::draw`] for its mirrors.
@@ -99,11 +110,23 @@ impl Grid {
 	/// A dock rides the bottom edge even between whole rows, so its blocks
 	/// and the scrollbar may need a draw without a terminal resize.
 	pub fn fit_viewport(&mut self, ui: &Document) -> Fit {
+		self.viewport(ui, false)
+	}
+
+	/// Fits only the viewport while the pane's foot slides over the rows for a
+	/// moment, as with a software keyboard: the rows in use stay above it, and
+	/// the terminal keeps its size until [`Self::fit`] gives it a lasting one.
+	pub fn fit_covered(&mut self, ui: &Document) -> Fit {
+		self.viewport(ui, true)
+	}
+
+	fn viewport(&mut self, ui: &Document, covered: bool) -> Fit {
 		let Some(size) = self.sizing.size else {
 			return Fit::default();
 		};
 		let grown = (size.h - self.sizing.box_h).abs() >= 0.01;
 		self.sizing.box_h = size.h;
+		let turned = std::mem::replace(&mut self.sizing.covered, covered) != covered;
 		let redocked = || {
 			self
 				.dock
@@ -111,7 +134,8 @@ impl Grid {
 				.is_some_and(|d| d.moved(self.docked_for(ui, ui.box_size(self.dock.el).h)))
 		};
 		let draw = (!self.surfaces.blocks.is_empty() && (grown || redocked()))
-			|| (grown && ui.has_class(self.track.bar, "has"));
+			|| (grown && (covered || ui.has_class(self.track.bar, "has")))
+			|| turned;
 		Fit { resize: None, draw }
 	}
 

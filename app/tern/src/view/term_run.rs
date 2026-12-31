@@ -986,8 +986,8 @@ fn take_closing(app: &mut Tern, id: u64) -> bool {
 /// the dim exit line ending the scrollback (`zsh exited · 3 · 10:44`, its
 /// place set by the stage) and the recover bar rising after it (no haptic:
 /// no touch caused it). An exited shell offers Restart shell; one that
-/// could not start (`error`) Retry, or Reconnect on a remote host; Close
-/// block closes undoably ([`close_undoable`]).
+/// could not start (`error`) Retry, or Reconnect while its host is lost
+/// ([`sync_exit_action`]); Close block closes undoably ([`close_undoable`]).
 pub(super) fn exit_card(
 	ui: &mut Document,
 	host: NodeId,
@@ -997,23 +997,12 @@ pub(super) fn exit_card(
 ) {
 	let name = shell_name(pane);
 	let time = stencil_time::clock::zoned().strftime("%H:%M").to_string();
-	let remote = crate::session::hosts::host_of(id) != crate::session::hosts::LOCAL;
 	let status = pane.exited.filter(|_| error.is_none());
 	let bad = error.is_some() || status.is_some_and(|s| s != 0);
-	let (title, primary) = match (status, error) {
-		(Some(_), _) | (None, None) => (
-			tr!("stage.term_run.exited", name = AsRef::<str>::as_ref(&name),),
-			tr!("stage.term_run.restart_shell"),
-		),
-		(None, Some(error)) => (
-			error.to_owned(),
-			if remote {
-				tr!("stage.term_run.reconnect")
-			} else {
-				tr!("stage.term_run.retry")
-			},
-		),
-	};
+	let title = error.map_or_else(
+		|| tr!("stage.term_run.exited", name = AsRef::<str>::as_ref(&name)),
+		str::to_owned,
+	);
 	if let Some(status) = status {
 		let line = ui.create(Tag::Div);
 		ui.append(host, line);
@@ -1045,7 +1034,7 @@ pub(super) fn exit_card(
 				</button>
 				<button class="ta-primary tp-press"
 					on:click={move |doc, _| crate::view::defer(doc, move |app| restart(app, id))}>
-					<i:refresh/>{primary}
+					<i:refresh/><span class="ta-exit-act"/>
 				</button>
 			</div>
 		</div>
@@ -1061,6 +1050,28 @@ pub(super) fn exit_card(
 	let exit_time = ui.create(Tag::Span);
 	ui.append(head, exit_time);
 	ui!(patch ui, exit_time => <span class="ta-exit-time">{time.as_str()}</span>);
+}
+
+/// Names what the exit bar in `slot` does to bring pane `pane` back, which
+/// changes as its host is lost or comes back under it: `reconnects` when it
+/// calls the host ([`crate::session::Session::retry_reconnects`]).
+pub(super) fn sync_exit_action(ui: &mut Document, slot: NodeId, pane: &Pane, reconnects: bool) {
+	let action = if pane.error.is_none() {
+		tr!("stage.term_run.restart_shell")
+	} else if reconnects {
+		tr!("stage.term_run.reconnect")
+	} else {
+		tr!("stage.term_run.retry")
+	};
+	let label = ui
+		.query_all_in(slot, ".ta-exit-act")
+		.ok()
+		.and_then(|found| found.first().copied());
+	if let Some(label) = label
+		&& ui.text_content(label) != action
+	{
+		ui.set_text(label, &action);
+	}
 }
 
 // ------------------------------------------------------------------ crash

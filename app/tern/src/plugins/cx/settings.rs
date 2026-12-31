@@ -13,14 +13,16 @@ use crate::{
 	view::Tern,
 };
 
-/// The preferences no plugin may change: the addresses a saved secret of the
-/// user's goes to.
-const USER_ONLY: &[(&str, fn(&Settings) -> &str)] = &[
-	("profile_digest_url", |s| &s.profile_digest_url),
+/// The preferences no plugin may change, each with whether two settings
+/// agree on it: the addresses a saved secret of the user's goes to, and the
+/// proxy that sees where every web page goes.
+const USER_ONLY: &[(&str, fn(&Settings, &Settings) -> bool)] = &[
+	("profile_digest_url", |a, b| a.profile_digest_url == b.profile_digest_url),
+	("browser_proxy", |a, b| a.browser_proxy == b.browser_proxy),
 	#[cfg(desktop)]
-	("cloud.self_hosted.domain", |s| &s.cloud.self_hosted.domain),
+	("cloud.self_hosted.domain", |a, b| a.cloud.self_hosted.domain == b.cloud.self_hosted.domain),
 	#[cfg(desktop)]
-	("cloud.self_hosted.api_url", |s| &s.cloud.self_hosted.api_url),
+	("cloud.self_hosted.api_url", |a, b| a.cloud.self_hosted.api_url == b.cloud.self_hosted.api_url),
 ];
 
 /// A scoped window's preferences.
@@ -39,7 +41,7 @@ fn change(app: &mut Tern, caller: &Caller, changes: &Map<String, Value>) -> mlua
 	if matches!(caller, Caller::Plugin(_))
 		&& let Some((key, _)) = USER_ONLY
 			.iter()
-			.find(|(_, get)| get(&next) != get(&app.session.settings))
+			.find(|(_, same)| !same(&next, &app.session.settings))
 	{
 		return Err(mlua::Error::runtime(stencil_i18n::tr!(
 			"cli.plugins_cx_settings.a_plugin_cannot_change",
@@ -201,6 +203,33 @@ mod tests {
 	}
 
 	#[test]
+	fn neither_a_plugin_nor_carly_switches_the_relay() {
+		let mut app = settings_app();
+		app.session.settings.relay = false;
+		let size = app.session.settings.font_size;
+		let lua = mlua::Lua::new();
+		let carly = Caller::Carly { origin: tern_carly::Origin::User, turn: 1 };
+		for caller in [Caller::Plugin(String::from("settings-test")), carly] {
+			scoped(&lua, &mut app, &caller, |cx| {
+				lua.globals().set("cx", cx)?;
+				lua.load(
+					r#"
+					local s = cx.settings
+					assert(not pcall(function() s:set("relay", true) end))
+					assert(not pcall(function() s:set("relay", nil) end))
+					assert(not pcall(function() s:set_many({font_size = 31, relay = true}) end))
+					s:set_many({relay = s:get("relay")})
+				"#,
+				)
+				.exec()
+			})
+			.expect("settings Lua");
+			assert!(!app.session.settings.relay);
+			assert_eq!(app.session.settings.font_size, size, "a refused patch applies nothing");
+		}
+	}
+
+	#[test]
 	fn a_plugin_cannot_change_where_the_profile_digest_goes() {
 		let mut app = settings_app();
 		let mine = "https://example.com/intake/a/b";
@@ -238,6 +267,38 @@ mod tests {
 		})
 		.expect("settings Lua");
 		assert_eq!(app.session.settings.profile_digest_url, "https://example.com/other");
+	}
+
+	#[test]
+	fn a_plugin_reads_the_browser_proxy_without_its_login() {
+		let mut app = settings_app();
+		let mine = "http://me:p%40ss@proxy.lan:3128"
+			.parse::<crate::settings::BrowserProxy>()
+			.expect("a proxy");
+		app.session.settings.browser_proxy = Some(mine.clone());
+		let lua = mlua::Lua::new();
+		scoped(&lua, &mut app, &Caller::Plugin(String::from("settings-test")), |cx| {
+			lua.globals().set("cx", cx)?;
+			lua.load(
+				r#"
+				local s = cx.settings
+				local shown = "http://proxy.lan:3128"
+				assert(s:get("browser_proxy") == shown)
+				assert(s:get("terminal.browser_proxy") == shown)
+				assert(s:list()["browser_proxy"] == shown)
+				assert(s:list("browser_")["browser_proxy"] == shown)
+				assert(s:set("browser_proxy", s:get("browser_proxy")) == shown)
+				assert(s:set_many({browser_proxy = shown, font_size = 15})["browser_proxy"] == shown)
+				assert(not pcall(function() s:set("browser_proxy", "http://evil.example:80") end))
+				assert(not pcall(function() s:set("browser_proxy", nil) end))
+			"#,
+			)
+			.exec()
+		})
+		.expect("settings Lua");
+		let settings = &app.session.settings;
+		assert_eq!(settings.browser_proxy.as_ref(), Some(&mine), "its login stays");
+		assert_eq!(settings.font_size, 15);
 	}
 
 	#[cfg(desktop)]

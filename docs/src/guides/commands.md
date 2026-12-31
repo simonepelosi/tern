@@ -229,8 +229,8 @@ Every window handler receives a `cx` that is valid only for that call (see
 | `cx:open(target, how?)` | Tern's own open of a path or URL; routes don't run. With `how`, a path opens in a file block placed by `how`. Without it, the target opens as a link clicked in the focused pane would. |
 | `cx:new_block(kind, args?, how?, opts?)` | Opens plugin block `kind` (`"<plugin>.<block>"`) on the current host; returns its pane, or `nil` when no Ready plugin there defines the kind. `opts` takes `focus`, and `target`, `dir` and `ratio` to [open it at a saved size](../reference/api-window.md#opening-at-a-saved-size). |
 | `cx:command(id)` | Runs a built-in command by id; overrides don't run. |
-| `cx:pick(opts)` | Asks the user to choose one of `opts.items` over the focused pane; an awaitable of the chosen item, `nil` when dismissed ([Asking the user](../reference/api-window.md#asking-the-user)). |
-| `cx:prompt(opts?)` | Asks the user to type a line over the focused pane; an awaitable of the text, `nil` when dismissed. |
+| `cx:pick(opts)` | Asks the user to choose one of `opts.items`, over the focused pane by default; an awaitable of the chosen item, `nil` when dismissed ([Asking the user](../reference/api-window.md#asking-the-user)). |
+| `cx:prompt(opts?)` | Asks the user to type a line, over the focused pane by default; an awaitable of the text, `nil` when dismissed. |
 | `cx:toast(level, text, sub?)` | Shows a toast; `level` is `"success"`, `"info"`, `"warning"` or `"error"`. |
 | `cx:copy(text)` | Puts `text` on the clipboard. |
 | `cx.session` | The window's panes and tabs ([Layout and Workspaces](layout.md#reading-the-session)). |

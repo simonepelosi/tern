@@ -179,6 +179,7 @@ windows.workspace = true
 windows-collections = { workspace = true, optional = true }
 windows-core.workspace = true
 windows-sys = { workspace = true, features = [
+	"Win32_Devices_Display",
 	"Win32_Media",
 	"Win32_Media_Audio",
 	"Win32_UI_Accessibility",
@@ -229,6 +230,10 @@ wasm-bindgen-test.workspace = true
 [[example]]
 name = "tray"
 required-features = ["tray"]
+
+[[example]]
+name = "web_drop"
+required-features = ["webview"]
 
 [[example]]
 name = "window"

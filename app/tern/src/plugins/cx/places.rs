@@ -65,9 +65,9 @@ fn session_spec(value: LuaValue) -> mlua::Result<Option<Value>> {
 /// A session row in Lua's exact-id numbering.
 fn session_row(app: &Tern, id: u64) -> Value {
 	let space = app.session.space_of(id).expect("resolved session");
-	json!({ "id": lua_id(space.id), "name": space.name, "host": hosts::host_of(space.id),
-		"current": space.id == app.session.space, "locked": space.locked,
-		"note": space.note, "tabs": app.session.space_tabs(space.id).len() })
+	json!({ "id": lua_id(space.id), "name": space.name, "color": space.color.map(crate::session::TabColor::key),
+		"host": hosts::host_of(space.id), "current": space.id == app.session.space,
+		"locked": space.locked, "note": space.note, "tabs": app.session.space_tabs(space.id).len() })
 }
 
 impl UserData for SessionsCx<'_> {

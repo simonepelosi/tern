@@ -46,9 +46,9 @@ use crate::{
 
 /// Default timeout for interactive LSP requests.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// Timeout for the `initialize` handshake (servers like rust-analyzer may index
-/// briefly).
-const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for the `initialize` handshake. Most servers answer within seconds,
+/// but `elixir-ls` first downloads and compiles itself on a new machine.
+const INIT_TIMEOUT: Duration = Duration::from_mins(3);
 /// Timeout for graceful `shutdown` before terminating the child process.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 

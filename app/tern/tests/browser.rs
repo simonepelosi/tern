@@ -281,6 +281,7 @@ fn a_json_browser_script_follows_its_panes_window() {
 			plugin:    None,
 			limits:    None,
 			reopens:   None,
+			folder_of: None,
 		},
 		stencil_term::Config::default(),
 	);

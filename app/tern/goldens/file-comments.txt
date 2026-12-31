@@ -1,0 +1,61 @@
+# Comments on rendered documents (view/file/comments.rs). In a PDF the toolbar's Comment draws a box
+# to comment on; the comment's passage stays marked and the bar at the foot counts it, lists it and
+# sends it. In rendered Markdown a comment is on the selected text. With one agent block the comments
+# go to it as its next message.
+size 1280 900
+confirm-close never
+ready
+# A stand-in agent at a marked prompt: what reaches it is typed there.
+agent-command "printf '\\033[1m✻ Agent\\033[0m ready\\n\\n\\033]133;A\\007> \\033]133;B\\007'; stty -icanon; exec cat >/dev/null"
+block agent
+wait 300
+focus left
+close
+wait 200
+file open report.pdf beside
+file wait
+wait 300
+click ".ed-pdf-tools .ed-pdf-btn[aria-pressed=false]:last-child"
+down 678 317
+move 1243 792
+wait 100
+shot file-comments-box
+up 1243 792
+wait 400
+type "This table needs a header row that stands apart."
+shot file-comments-composer
+key Meta+Enter
+wait 400
+# A second one, on a line's text.
+down 690 118
+move 900 118
+up 900 118
+click ".ed-pdf-tools .ed-pdf-btn[aria-pressed=false]:last-child"
+wait 400
+type "Say which plan."
+key Meta+Enter
+wait 400
+move 640 880
+shot file-comments-marked
+click .cmt-n
+wait 300
+shot file-comments-list
+key Escape
+wait 200
+click .cmt-send
+# The pictures are drawn in real time, then the agent takes focus.
+expect-node .cmt-bar:empty
+expect "Say which plan."
+shot file-comments-sent
+file open notes.md beside
+file wait
+dblclick ".mde p"
+wait 600
+shot file-comments-markdown-bar
+click .mde-bubble>.icon-btn:last-child
+wait 400
+type "Tighten this."
+shot file-comments-markdown
+key Meta+Enter
+wait 400
+shot file-comments-markdown-marked

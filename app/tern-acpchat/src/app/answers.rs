@@ -11,14 +11,16 @@ use stencil_acp::{
 use super::{
 	App, Ui,
 	requests::{Cancel, ConfigPick, Copied, Pending, Request},
+	session::Preset,
 	sign_in::{AuthNeed, auth_need, merge_methods},
 };
 use crate::{
 	agy::Selection,
-	model::{CardAction, Tone},
+	model::{AsideStatus, CardAction, Tone},
 	osc,
 	overlay::Feed,
 	overlays::{auth, picker},
+	picks::Picks,
 	sessions::Index,
 	transcript::End,
 };
@@ -142,19 +144,21 @@ impl App {
 							self.transcript.start_session(keep);
 							ui.raw(&osc::title(self.name()));
 						}
-						if let Some(place) = renewal {
-							self.renewed(&r.session_id, place);
+						if let Some(renewal) = renewal {
+							self.renewed(&r.session_id, renewal);
 						}
 						if let Some(selection) = selection {
 							selection.save(&self.launch.state_dir, &r.session_id);
 						}
-						self.session_opened(ui, r.session_id, r.modes, r.config_options);
+						// Read afresh: another chat may have picked since.
+						let picks = Picks::load(&self.launch.state_dir, &self.launch.agent.id);
+						self.session_opened(ui, r.session_id, r.modes, r.config_options, picks);
 					},
 					Err(err) => self.malformed("session/new", &err),
 				}
 			},
 			Pending::Load(id) => match serde_json::from_value::<acp::LoadSessionResponse>(result) {
-				Ok(r) => self.session_opened(ui, id, r.modes, r.config_options),
+				Ok(r) => self.session_opened(ui, id, r.modes, r.config_options, Picks::default()),
 				Err(err) => self.reopen_failed(&id, |app| app.malformed(request.method, &err)),
 			},
 			Pending::Resume(id) => {
@@ -168,7 +172,7 @@ impl App {
 								agent = self.name()
 							),
 						);
-						self.session_opened(ui, id, r.modes, r.config_options);
+						self.session_opened(ui, id, r.modes, r.config_options, Picks::default());
 					},
 					Err(err) => self.reopen_failed(&id, |app| app.malformed(request.method, &err)),
 				}
@@ -183,20 +187,35 @@ impl App {
 							self.reopen(r.session_id);
 						} else {
 							self.transcript.forget_rewind_context();
-							self.session_opened(ui, r.session_id, r.modes, r.config_options);
+							self.session_opened(
+								ui,
+								r.session_id,
+								r.modes,
+								r.config_options,
+								Picks::default(),
+							);
 						}
 					},
 					Err(err) => self.malformed("session/fork", &err),
 				}
 			},
 			Pending::Newest => match serde_json::from_value::<acp::ListSessionsResponse>(result) {
-				Ok(r) => match r
-					.sessions
-					.into_iter()
-					.max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-				{
-					Some(newest) => self.reopen(newest.session_id),
-					None => self.new_session(),
+				Ok(r) => {
+					let listed = !r.sessions.is_empty();
+					let newest = self
+						.without_asides(r.sessions)
+						.into_iter()
+						.filter(|s| !ext::child_session(s))
+						.max_by(|a, b| a.updated_at.cmp(&b.updated_at));
+					match (newest, r.next_cursor) {
+						(Some(newest), _) => self.reopen(newest.session_id),
+						// Only side questions' forks and subagents so far: the
+						// chats come later.
+						(None, Some(next)) if listed && !next.is_empty() => {
+							self.list(Some(next), Pending::Newest);
+						},
+						(None, _) => self.new_session(),
+					}
 				},
 				Err(err) => {
 					self.malformed("session/list", &err);
@@ -204,9 +223,20 @@ impl App {
 				},
 			},
 			Pending::Sessions => match serde_json::from_value::<acp::ListSessionsResponse>(result) {
-				Ok(r) => self
-					.overlays
-					.feed(picker::SESSIONS, Feed::Sessions { list: r.sessions, next: r.next_cursor }),
+				Ok(r) => {
+					let listed = !r.sessions.is_empty();
+					let list = self.without_asides(r.sessions);
+					match r.next_cursor {
+						// A page of side questions' forks alone leaves no row to
+						// scroll past, so the picker would never ask for the next.
+						Some(next) if listed && list.is_empty() && !next.is_empty() => {
+							self.list(Some(next), Pending::Sessions);
+						},
+						next => self
+							.overlays
+							.feed(picker::SESSIONS, Feed::Sessions { list, next }),
+					}
+				},
 				Err(err) => self
 					.overlays
 					.feed(picker::SESSIONS, Feed::Failed(err.to_string())),
@@ -229,7 +259,7 @@ impl App {
 			},
 			// A prompt held for the model goes once its thinking level, sent
 			// now, is answered too.
-			Pending::SetConfig { effort, pick } => {
+			Pending::SetConfig { effort, pick, picked } => {
 				let current = pick
 					.as_ref()
 					.is_none_or(|p| self.session.id.as_ref() == Some(&p.session));
@@ -260,8 +290,11 @@ impl App {
 						.as_ref()
 						.is_some_and(|c| c.model == p.selection.model)
 				});
-				let pending =
-					current && switched && effort.is_some_and(|level| self.apply_effort(&level.0));
+				let agreed = current && switched;
+				if agreed && let Some(picked) = picked {
+					self.keep_pick(picked);
+				}
+				let pending = agreed && effort.is_some_and(|effort| self.apply_effort(&effort));
 				if !pending && let (Some(pick), Some(selection)) = (pick, confirmed) {
 					selection.save(&self.launch.state_dir, &pick.session);
 				}
@@ -286,6 +319,7 @@ impl App {
 				self.overlays.feed(picker::SESSIONS, Feed::Deleted(id));
 			},
 			Pending::Close => {},
+			Pending::Aside { note, step } => self.aside_answered(note, step, result),
 			Pending::Logout => {
 				// Not every agent reports the change (`_auth/status_update`).
 				self.drop_quota();
@@ -295,30 +329,35 @@ impl App {
 					stencil_i18n::tr!("app_answers.signed_out_of", agent = self.name()),
 				);
 			},
-			Pending::SetLegacyModel { model, effort } => {
+			Pending::SetLegacyModel { model, effort, picked } => {
 				if let Some(models) = &mut self.session.legacy {
 					models.current = model;
 				}
+				if let Some(picked) = picked {
+					self.keep_pick(picked);
+				}
 				if let Some(effort) = effort {
-					self.apply_effort(&effort.0);
+					self.apply_effort(&effort);
 				}
 				self.drain_queue(ui);
 			},
 		}
 	}
 
-	/// Session `id` opened. Over ACP, agy opens every one on the same model,
-	/// so a chat with no saved choice goes on the one in agy's settings.
+	/// Session `id` opened, a new one on what the user last picked (`picks`,
+	/// none for a chat going on). Over ACP, agy opens every one on the same
+	/// model, so a chat with no saved choice goes on the one in agy's settings.
 	fn session_opened(
 		&mut self,
 		ui: &mut Ui,
 		id: acp::SessionId,
 		modes: Option<acp::SessionModeState>,
 		config: Option<Vec<acp::SessionConfigOption>>,
+		picks: Picks,
 	) {
 		let home = self.home.as_deref().filter(|_| self.agy());
-		let default = home.and_then(crate::agy::default_model);
-		self.adopt(ui, id, modes, config, default.as_deref());
+		let configured = home.and_then(crate::agy::default_model);
+		self.adopt(ui, id, modes, config, Preset { picks, configured });
 	}
 
 	/// Roll back only the value this request put on screen. An agent
@@ -412,7 +451,12 @@ impl App {
 				self.open_auth_for(&err, need);
 			},
 			Pending::Load(id) | Pending::Resume(id) => {
-				if !self.retry_reopen_in_session_folder(&id, &err) {
+				if self.retry_reopen_in_session_folder(&id, &err) {
+					return;
+				}
+				if let Some(home) = ext::session_folder(&err) {
+					self.renew_away(&id, home.to_owned());
+				} else {
 					self.reopen_failed(&id, |app| app.session_error(err));
 				}
 			},
@@ -458,6 +502,7 @@ impl App {
 			Pending::QuotaStatus => {
 				tracing::debug!(code = err.code, message = %err.message, "quota/status failed");
 			},
+			Pending::Aside { note, step } => self.aside_refused(note, step, err),
 			Pending::Logout => {
 				self.transcript.notice(
 					Tone::Error,
@@ -486,6 +531,7 @@ impl App {
 				);
 			},
 			Pending::Newest => self.new_session(),
+			Pending::Aside { note, .. } => self.end_aside(note, AsideStatus::Stopped),
 			Pending::Sessions => self.overlays.feed(
 				picker::SESSIONS,
 				Feed::Failed(stencil_i18n::tr!("app_answers.cancelled").into_owned()),

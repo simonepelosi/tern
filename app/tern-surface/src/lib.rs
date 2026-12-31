@@ -113,6 +113,7 @@ pub mod notes;
 mod page;
 pub mod props;
 mod rewind;
+pub mod select;
 mod swipe;
 pub mod tape;
 pub mod text;

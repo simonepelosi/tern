@@ -227,6 +227,15 @@ fn the_order_shown_while_dragging_is_the_order_dropped() {
 
 #[test]
 fn escape_cancels_and_everything_slides_back() {
+	assert_drag_cancelled(|app| app.key(Key::Escape));
+}
+
+#[test]
+fn turning_off_editing_mid_drag_restores_the_original_order() {
+	assert_drag_cancelled(|app| app.with(|md, ui, _| md.set_editable(ui, false)));
+}
+
+fn assert_drag_cancelled(cancel: impl FnOnce(&mut App)) {
 	let mut app = app(SIX);
 	let mut clock = Clock(16.0);
 	let els = blocks(&mut app);
@@ -238,7 +247,7 @@ fn escape_cancels_and_everything_slides_back() {
 	clock.run(&mut app, 300.0);
 	let shown = shown_order(&mut app, &els);
 	assert_eq!(shown[1], "P4 four", "{shown:?}");
-	app.key(Key::Escape);
+	cancel(&mut app);
 	clock.run(&mut app, 400.0);
 	pointer(&mut app, "up", gx, y);
 	clock.run(&mut app, 16.0);
@@ -341,6 +350,24 @@ fn the_grip_opens_the_block_menu_inside_the_pane() {
 	pointer(&mut app, "up", gx, gy);
 	clock.run(&mut app, 16.0);
 	assert!(!menu.is_open(&app.ui));
+}
+
+#[test]
+fn turning_off_editing_dismisses_the_open_block_menu_and_handle() {
+	let mut app = app(SIX);
+	let mut clock = Clock(16.0);
+	let Vec2 { x, y } = grip_of(&mut app, &mut clock, 0);
+	pointer(&mut app, "down", x, y);
+	pointer(&mut app, "up", x, y);
+	clock.run(&mut app, 16.0);
+	let handle = &app.md().chrome.handle;
+	let menu = handle.menu.expect("block menu");
+	let grip = handle.els.expect("handle").root;
+	assert!(menu.is_open(&app.ui) && app.ui.has_class(grip, "on"));
+	app.with(|md, ui, _| md.set_editable(ui, false));
+	clock.run(&mut app, 300.0);
+	assert!(!menu.is_open(&app.ui));
+	assert!(!app.ui.has_class(grip, "on"));
 }
 
 /// Asserts the open block menu (or Turn into menu) lies inside the pane

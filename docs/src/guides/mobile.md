@@ -34,8 +34,11 @@ Pairing needs Tern on the computer and the app on the phone, nothing else.
 
 On a computer without a window (a server you reach over SSH), run
 `tern remote pair` in its shell instead: it prints the code in the terminal,
-with its link below, under the same rules. Your own remote service must be
-running there (`tern remote serve --user`, or `tern remote install --user`).
+with its link below, under the same rules. Pass `--addr IP:PORT` (repeatable,
+up to four addresses) to replace automatic private-network discovery with
+explicit addresses in order while keeping relay fallback. Your own remote
+service must be running there (`tern remote serve --user`, or
+`tern remote install --user`).
 
 The code carries the computer's host key, so the phone trusts that computer
 without asking, and its addresses on each private network it is on; the
@@ -82,10 +85,28 @@ to an older Tern afterwards, pair the phone once more: it does not read
 A service started with `--authorized-keys FILE` reads only that file, and
 pairing adds to it.
 
+When none of those addresses answers, the phone reaches the computer through
+Stencil's relay. With **Settings › Hosts › Sharing › Use Stencil's relay** off
+on the computer it does not, so the phone has to be on the computer's network
+or your VPN; see
+[Using Tern without the relay](../guide/remote.md#using-tern-without-the-relay).
+
 ## Adding a host by address
 
 On the phone's first screen, **Add a host by address** connects to a host
 you name instead of scanning a code.
+
+## Sharing to Tern
+
+Share a picture, a link or text from another app and choose **Tern** in the
+share sheet. Tern opens and asks where it goes: **New chat** starts an agent
+on the computer you are viewing, in the directory a new block would start in;
+below it are open chats that can take what you shared. Tern waits for the
+chat's prompt, even if you need to sign in first. Nothing is sent for you.
+
+If a terminal agent doesn't tell Tern when its prompt is ready, tap **Paste**
+once you see the prompt. If the notice has gone, press and hold the terminal
+and choose **Paste shared item**. Ordinary **Paste** still uses the clipboard.
 
 ## Notifications and the Live Activity
 

@@ -330,6 +330,22 @@ pub(super) fn methods<'a, M: UserDataMethods<LayoutCx<'a>>>(methods: &mut M) {
 		app.session.rename_space(session, name);
 		Ok((true, None))
 	});
+	methods.add_method("color_session", |_, cx, (session, color): (i64, Option<String>)| {
+		let color = color
+			.as_deref()
+			.map(parse_color)
+			.transpose()
+			.map_err(mlua::Error::runtime)?;
+		let mut app = borrow(&cx.app)?;
+		let session = app_id(session);
+		if app.session.space_of(session).is_none() {
+			return Ok((false, Some("unknown session")));
+		}
+
+		begin(&mut app, &cx.caller);
+		app.session.color_space(session, color);
+		Ok((true, None))
+	});
 	methods.add_method("snapshot", |_, cx, ()| Ok(Snapshot(borrow(&cx.app)?.session.snapshot())));
 	methods.add_method("restore", |_, cx, snap: mlua::AnyUserData| {
 		let snap = snap.borrow::<Snapshot>()?;
@@ -369,6 +385,7 @@ pub(super) fn session_methods<'a, M: UserDataMethods<SessionCx<'a>>>(methods: &m
 			let t = lua.create_table()?;
 			t.set("id", lua_id(space.id))?;
 			t.set("name", space.name.as_str())?;
+			t.set("color", space.color.map(crate::session::TabColor::key))?;
 			t.set("current", space.id == app.session.space)?;
 			t.set("locked", space.locked)?;
 			t.set(
@@ -697,6 +714,11 @@ mod tests {
 			local p = cx.layout:split(tabs[1].pane, 'down', nil, {focus=true})
 			cx.layout:name_tab(tabs[1].id, 'Build')
 			cx.layout:color_tab(tabs[1].id, 'teal')
+			local sessions = cx.session:sessions()
+			local ok = cx.layout:color_session(sessions[1].id, 'orange')
+			assert(ok and cx.session:sessions()[1].color == 'orange')
+			cx.layout:color_session(sessions[1].id, nil)
+			assert(cx.session:sessions()[1].color == nil)
 			cx.layout:order_tab(tabs[1].id, 2)
 			assert(p and cx.session:focused() == p)
 			cx.layout:focus(tabs[2].pane)

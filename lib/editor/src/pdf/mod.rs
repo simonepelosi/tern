@@ -5,9 +5,10 @@
 //! renders visible pages into retained GPU fragments via `stencil-pdf-gfx` with
 //! LRU caching, and provides continuous multi-page scrolling, zoom & rotation,
 //! document outline navigation, text selection & copy, cross-page search,
-//! interactive link annotations, and encrypted PDF password unlock.
+//! interactive link annotations, encrypted PDF password unlock, and the
+//! passages and marks a host's comments sit on.
 
 mod paint;
 mod view;
 
-pub use view::{PdfFacts, PdfHandle, PdfView, PdfZoom};
+pub use view::{PdfFacts, PdfHandle, PdfMark, PdfPassage, PdfSpan, PdfView, PdfZoom};

@@ -20,7 +20,7 @@ use crate::{
 	composer::Attachment,
 	model::{self, Entry, Tone, User},
 	osc, prompt,
-	transcript::{End, now_ms},
+	transcript::{Carry, End, now_ms},
 	view::dock::{Delivery, Queued},
 };
 
@@ -31,6 +31,8 @@ pub(super) struct Steer {
 	/// The images the agent got, for its user card.
 	pub(super) images: Vec<Option<String>>,
 	pub(super) media:  Vec<model::Attachment>,
+	/// What was sent, for a later rewind once the agent takes it.
+	pub(super) sent:   Vec<acp::ContentBlock>,
 	/// How many prompts ahead of the follow-ups were queued before it.
 	pub(super) before: usize,
 }
@@ -411,7 +413,7 @@ impl App {
 
 	/// `text` and `attachments` as prompt blocks for this agent, with a
 	/// notice when images had to stay behind.
-	fn build(&mut self, text: &str, attachments: Vec<Attachment>) -> prompt::Prompt {
+	pub(super) fn build(&mut self, text: &str, attachments: Vec<Attachment>) -> prompt::Prompt {
 		let none = acp::PromptCapabilities::default();
 		let caps = self.agent.caps().map_or(&none, |c| &c.prompt_capabilities);
 		let mut built = prompt::build(text, &self.launch.cwd, attachments, caps);
@@ -451,10 +453,14 @@ impl App {
 			return;
 		}
 		let request = ext::SteerRequest::new(session, built.blocks);
-		let before = ahead(&self.prompts.queue);
-		self.prompts.steering =
-			Some(Steer { prompt, images: built.images, media: built.media, before });
 		self.request(ext::STEERING, &request, Pending::Steer);
+		self.prompts.steering = Some(Steer {
+			prompt,
+			images: built.images,
+			media: built.media,
+			sent: request.prompt,
+			before: ahead(&self.prompts.queue),
+		});
 	}
 
 	/// Sends `prompt` as another `session/prompt` while the turn runs. The
@@ -473,6 +479,7 @@ impl App {
 		});
 		let request = acp::PromptRequest::new(session, built.blocks);
 		self.request(acp::AGENT_METHOD_NAMES.session_prompt, &request, Pending::Prompt(None));
+		self.transcript.keep_files(request.prompt);
 	}
 
 	/// The agent answered the steer: taken, it joins the transcript (its own
@@ -488,22 +495,38 @@ impl App {
 				attachments: steer.media,
 				..User::live(steer.prompt.text, steer.images, now_ms())
 			});
+			self.transcript.keep_files(steer.sent);
 		} else {
 			steer.requeue(&mut self.prompts.queue);
 		}
 		self.drain_queue(ui);
 	}
 
-	/// What goes ahead of `new` in a session that began without the messages
-	/// before it: all of them, for Antigravity as many as it reads along.
-	pub(super) fn earlier_messages(&self, new: &prompt::Prompt) -> Option<acp::ContentBlock> {
-		let server = self.agent.init.as_ref().and_then(|i| i.agent_info.as_ref());
-		let room = if self.agy() || server.is_some_and(|info| info.name == ext::ANTIGRAVITY) {
+	/// What goes ahead of `new` in a session that began without the
+	/// conversation before it ([`Transcript::rewind_context`]): for Antigravity
+	/// as much as it reads along.
+	///
+	/// [`Transcript::rewind_context`]: crate::transcript::Transcript::rewind_context
+	pub(super) fn earlier_messages(&self, new: &prompt::Prompt) -> Vec<acp::ContentBlock> {
+		let room = if self.antigravity() {
 			agy::REWOUND_PROMPT.saturating_sub(new.text_len())
 		} else {
 			usize::MAX
 		};
-		self.transcript.rewind_context(room)
+		let none = acp::PromptCapabilities::default();
+		let limits = &self.agent.images;
+		let client = self.agent.client.as_ref();
+		self.transcript.rewind_context(&Carry {
+			room,
+			caps: self.agent.caps().map_or(&none, |c| &c.prompt_capabilities),
+			images: ext::ImageLimits {
+				max_bytes:  limits.max_bytes,
+				max_images: limits
+					.max_images
+					.map(|max| max.saturating_sub(new.images.len())),
+			},
+			terminal: &|id: &str| Some(client?.terminal(id)?.output.to_owned()),
+		})
 	}
 
 	/// Sends `prompt` as `session/prompt`.
@@ -515,19 +538,22 @@ impl App {
 		if built.blocks.is_empty() {
 			return;
 		}
-		if let Some(history) = self.earlier_messages(&built) {
-			built.blocks.insert(0, history);
-		}
+		let mut blocks = self.earlier_messages(&built);
+		let earlier = blocks.len();
+		blocks.append(&mut built.blocks);
 		self.transcript.submit_user(User {
 			attachments: built.media,
 			..User::live(prompt.text.clone(), built.images, now_ms())
 		});
-		let request = acp::PromptRequest::new(session, built.blocks);
+		let request = acp::PromptRequest::new(session, blocks);
 		self.request(
 			acp::AGENT_METHOD_NAMES.session_prompt,
 			&request,
 			Pending::Prompt(Some(prompt.text)),
 		);
+		self
+			.transcript
+			.keep_files(request.prompt.into_iter().skip(earlier));
 		self.index_session(None);
 		self.prompts.turn = Some(Turn {
 			started:   Instant::now(),

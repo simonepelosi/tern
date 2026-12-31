@@ -32,9 +32,9 @@ Run the binary directly (as above) rather than `bunx electron`: the `electron` n
 
 - `BrowserWindow` 1280×800 with `useContentSize`, at (0, 0), `resizable: false`, title `ui-bench electron <case>` (the page cannot change it), no application menu (`Menu.setApplicationMenu(null)`), background `#0f1115` (the page's own color, so no white flash).
 - `webPreferences`: `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `backgroundThrottling: false`, `devTools: false`, `spellcheck: false`. `NODE_ENV=production`.
-- `--force-device-scale-factor=1` (appended in `main.js`; checked to take effect from there).
+- `--force-device-scale-factor=1`, except on macOS (appended in `main.js`; checked to take effect from there).
 - X11: Chromium chooses its Ozone platform before `main.js` runs, so an `ozone-platform` switch appended there is ignored (verified: with a `WAYLAND_DISPLAY` set it still tries Wayland). Under the harness's Xvfb (DISPLAY set, no `WAYLAND_DISPLAY`) Chromium's auto-detection picks X11. If a Wayland session variable leaks into the environment, pass `--ozone-platform=x11` on the command line.
-- macOS: `main.js` calls `app.focus({ steal: true })` right after creating the window, so the app (launched from a terminal) is frontmost and its window never occluded. The window is shown at creation as on Linux. `Menu.setApplicationMenu(null)` leaves the menu bar without an app menu; the Dock icon is Electron's. `--force-device-scale-factor=1` matches the scale-1 main display, so it changes nothing there.
+- macOS: `main.js` calls `app.focus({ steal: true })` right after creating the window, so the app (launched from a terminal) is frontmost and its window never occluded. The window is shown at creation as on Linux. `Menu.setApplicationMenu(null)` leaves the menu bar without an app menu; the Dock icon is Electron's. The window takes the main display's scale.
 - `--unthrottled` → `--disable-frame-rate-limit` and `--disable-gpu-vsync` (on macOS too: 60 `grid` frames took 129 ms, ~465 fps, on a 165 Hz display).
 - Nothing else. In particular no `--ignore-gpu-blocklist`, no `--enable-gpu-rasterization`, no `--disable-gpu`: Chromium decides its own rendering path.
 

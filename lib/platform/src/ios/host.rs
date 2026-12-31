@@ -306,6 +306,12 @@ impl Host {
 		self.controller.set_background(color);
 	}
 
+	/// Whether the software keyboard is up over the window, which ends above
+	/// it.
+	pub fn keyboard_up(&self) -> bool {
+		self.controller.keyboard_up()
+	}
+
 	/// Lets the view run under the home indicator, down to the screen's foot
 	/// while the keyboard is down (`false`, the default: it stops above).
 	/// Running under it, the app keeps what a finger needs out of the
@@ -715,6 +721,18 @@ impl Host {
 	/// asks for.
 	pub fn set_badge(&mut self, text: Option<&str>) {
 		system::set_badge(text);
+	}
+
+	/// Whether UIKit supports alternate Home Screen icons on this device.
+	pub fn app_icon_supported(&self) -> bool {
+		system::app_icon_supported()
+	}
+
+	/// Switches the iOS Home Screen icon to `choice`'s alternate icon name
+	/// (`None` restores the primary app icon); the completion handler reports
+	/// the outcome as [`Event::AppIconFinished`](crate::Event::AppIconFinished).
+	pub fn set_app_icon(&mut self, choice: Option<&crate::AppIconChoice>) {
+		system::set_app_icon(&self.view, choice);
 	}
 
 	/// No-op: iOS has no attention request.

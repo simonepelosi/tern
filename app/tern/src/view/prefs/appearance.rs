@@ -63,6 +63,8 @@ use super::{
 	super::touch::{self, Haptic},
 	TernPrefsModel, kit,
 };
+#[cfg(native)]
+use crate::settings::AppIconStyle;
 #[cfg(desktop)]
 use crate::settings::{BACKGROUND_FADE_MS_RANGE, BACKGROUND_INTERVAL_RANGE, BackgroundSource};
 use crate::{
@@ -70,7 +72,7 @@ use crate::{
 	settings::{
 		ComposerText, DEFAULT_BLUR, DEFAULT_GLASS_FROST, DEFAULT_PADDING, DEFAULT_WEIGHT, Density,
 		DiffLayout, FIXED_BLUR, Headings, Layout, MAX_BLUR, MAX_CURSOR_GLIDE, MAX_DIM, MAX_GAP,
-		MAX_PADDING, MarkdownColors, Material, PaneHeaders, PointerShape, ProgramSettings,
+		MAX_PADDING, MarkdownColors, Material, PaneHeaders, PileScope, PointerShape, ProgramSettings,
 		ReduceMotion, Ripples, Settings, TAB_WIDTH_RANGE, TabGrouping, TabOrientation, TabSorting,
 		ThemePref, WEIGHT_RANGE, WelcomeIntro,
 	},
@@ -120,6 +122,10 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 		{
 			import_row(doc, prefs, model, sec);
 			background(doc, prefs, model);
+		}
+		#[cfg(native)]
+		if model.app_icon_supported {
+			app_icon_section(doc, prefs, model);
 		}
 		section(doc, prefs, &stencil_i18n::tr!("prefs.appearance.text"))
 	};
@@ -236,6 +242,18 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 	if !phone {
 		window_style(doc, prefs, model, sec);
 	}
+	if model.android {
+		switch(
+			doc,
+			prefs,
+			model,
+			sec,
+			&tr!("prefs.appearance.desktop_when_unfolded"),
+			&tr!("prefs.appearance.show_split_panes_on_the_inner_screen"),
+			|s| s.desktop_when_unfolded,
+			|s, v| s.desktop_when_unfolded = v,
+		);
+	}
 	stepper(
 		doc,
 		prefs,
@@ -335,6 +353,24 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 			.unit(stencil_i18n::tr!("prefs.units.percent"))
 			.zero(stencil_i18n::tr!("prefs.zero.off")),
 	);
+	// The phone shell has no pile.
+	if !phone {
+		let labels = PileScope::ALL.map(PileScope::localized_label);
+		let scopes = std::array::from_fn::<_, { PileScope::ALL.len() }, _>(|i| {
+			(PileScope::ALL[i], labels[i].as_ref())
+		});
+		segmented(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.appearance.show_parked_panes"),
+			&stencil_i18n::tr!("prefs.appearance.show_parked_panes_hint"),
+			&scopes,
+			|s| s.park_pile_scope,
+			|s, v| s.park_pile_scope = v,
+		);
+	}
 	if model.has_widget_bar {
 		let ctl = actions(
 			doc,
@@ -389,6 +425,139 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 	);
 
 	programs(doc, prefs, model);
+}
+
+/// The App icon section: visual grid of Tern's built-in app icons, Stencil
+/// Minimal first, with neutral-plate selection and instant live switching.
+#[cfg(native)]
+fn app_icon_section(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel) {
+	let label = tr!("prefs.appearance.app_icon");
+	let sec = section(doc, prefs, &label);
+	let grid = doc.create(Tag::Div);
+	doc.append(sec, grid);
+	ui!(patch doc, grid =>
+		<div class="tn-ic" role="radiogroup" aria-label={label.clone()}
+			on:keydown={move |doc: &mut Document, ev: &mut Event| icon_gallery_key(doc, prefs, ev)}/>
+	);
+	let chosen = model.settings.app_icon;
+	for style in AppIconStyle::ALL {
+		let on = style == chosen;
+		let name = style.label();
+		let mut thumb = NodeId::default();
+		let tile = doc.create(Tag::Button);
+		doc.append(grid, tile);
+		ui!(patch doc, tile =>
+			<button class="tn-ic-t" class:on={on} role="radio"
+				aria-checked={on.to_string()} aria-label={name} data-icon={style.slug()}
+				on:click={move |doc: &mut Document, _| pick_app_icon(doc, prefs, style)}>
+				<span ref={&mut thumb} class="tn-ic-img" aria-hidden="true"/>
+				<span class="tn-ic-n"><span class="nm">{name}</span><i:check/></span>
+			</button>
+		);
+		crate::view::app_icon::paint_preview(doc, thumb, style);
+	}
+	focus::rove(doc, grid);
+}
+
+/// Updates the mounted App icon picker's model and checked tile to `style`
+/// without saving (used when an asynchronous platform switch is rejected).
+#[cfg(native)]
+pub(crate) fn sync_app_icon(doc: &mut Document, prefs: kit::Prefs, style: AppIconStyle) {
+	super::with_model(doc, prefs, |m| {
+		m.settings.app_icon = style;
+	});
+	check_app_icon(doc, prefs, style);
+}
+
+/// Checks `style`'s tile in the mounted App icon picker, if it shows.
+#[cfg(native)]
+fn check_app_icon(doc: &mut Document, prefs: kit::Prefs, style: AppIconStyle) {
+	let page = prefs.doc(doc);
+	if let Some(grid) = find(doc, page, "tn-ic") {
+		let want = style.slug();
+		for tile in doc.children(grid).to_vec() {
+			let on = doc
+				.attr(tile, "data-icon")
+				.and_then(|v| v.text())
+				.is_some_and(|slug| slug == want);
+			doc.toggle_class(tile, "on", on);
+			doc.set_attr(tile, "aria-checked", on.to_string());
+		}
+		focus::rove(doc, grid);
+	}
+}
+
+/// Persists `style`, updates the icon picker's checked tile in place, and
+/// switches the host's Dock / taskbar / Home Screen icon immediately.
+#[cfg(native)]
+fn pick_app_icon(doc: &mut Document, prefs: kit::Prefs, style: AppIconStyle) {
+	let changed = super::with_model(doc, prefs, |m| {
+		let changed = m.settings.app_icon != style;
+		m.settings.app_icon = style;
+		changed
+	});
+	check_app_icon(doc, prefs, style);
+	if !changed {
+		return;
+	}
+	crate::view::defer(doc, move |app| {
+		app.session.settings.app_icon = style;
+		app.session.save_settings();
+		touch::haptic(app, Haptic::Selection);
+		app.render();
+	});
+}
+
+/// Arrow-key navigation across the app icon picker grid: moves the roving
+/// Tab stop with focus (`focus::rove_to`), and Space/Enter selects the
+/// focused tile.
+#[cfg(native)]
+fn icon_gallery_key(doc: &mut Document, prefs: kit::Prefs, ev: &mut Event) {
+	if ev.mods.primary || ev.mods.secondary || ev.mods.alt {
+		return;
+	}
+	let Some(tile) = doc.focused().filter(|&n| doc.has_class(n, "tn-ic-t")) else {
+		return;
+	};
+	let Some(grid) = doc.parent(tile) else {
+		return;
+	};
+	let items = doc.children(grid).to_vec();
+	let Some(at) = items.iter().position(|&t| t == tile) else {
+		return;
+	};
+	let to = match ev.key {
+		Some(Key::Left) => at.checked_sub(1),
+		Some(Key::Right) => Some(at + 1),
+		Some(Key::Up) => at.checked_sub(columns(doc, &items)),
+		Some(Key::Down) => Some(at + columns(doc, &items)),
+		Some(Key::Home) => Some(0),
+		Some(Key::End) => items.len().checked_sub(1),
+		Some(Key::Enter | Key::Space | Key::Char(' ')) => {
+			ev.prevent();
+			ev.stop();
+			if let Some(style) = items
+				.get(at)
+				.and_then(|&t| doc.attr(t, "data-icon"))
+				.and_then(|v| v.text())
+				.and_then(|slug| AppIconStyle::ALL.into_iter().find(|s| s.slug() == slug))
+			{
+				pick_app_icon(doc, prefs, style);
+			}
+			return;
+		},
+		_ => return,
+	};
+	let next = to.and_then(|i| items.get(i)).copied();
+	if next.is_none() && matches!(ev.key, Some(Key::Up | Key::Down)) {
+		return;
+	}
+	ev.prevent();
+	ev.stop();
+	if let Some(next) = next {
+		focus::rove_to(doc, grid, next);
+		focus::focus(doc, next);
+	}
 }
 
 /// The Appearance row: light, dark, or following the system; returns its
@@ -499,6 +668,13 @@ fn background(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel)
 	}
 }
 
+#[cfg(desktop)]
+fn background_preview(doc: &mut Document, node: NodeId, text: &str) {
+	let path = (!text.trim().is_empty())
+		.then(|| crate::view::git::pathpick::expand(text, Some(&crate::session::home_dir())));
+	crate::view::explorer::local_thumbnail(doc, node, path.as_deref(), None);
+}
+
 /// Opening a directory in the completion list is navigation, not a request
 /// to start a slideshow. Commit the finished path on Apply or Enter.
 #[cfg(desktop)]
@@ -507,6 +683,9 @@ fn background_picker(app: &mut Tern, prefs: kit::Prefs, ctl: NodeId, path: Strin
 
 	let apply = app.ui.create(Tag::Button);
 	let clear = app.ui.create(Tag::Button);
+	let preview = app.ui.create(Tag::Div);
+	app.ui.add_class(ctl, "tn-bg-picker");
+	app.ui.add_class(preview, "tn-bg-preview");
 	let empty = path.is_empty();
 	let opts = pathpick::Opts {
 		value:       &path,
@@ -516,6 +695,7 @@ fn background_picker(app: &mut Tern, prefs: kit::Prefs, ctl: NodeId, path: Strin
 		source:      crate::browse::Source::Local,
 		on_change:   std::rc::Rc::new(move |app, text| {
 			pathpick::cancel_local(&mut app.ui, prefs.root());
+			background_preview(&mut app.ui, preview, text);
 			let changed = super::with_model(&app.ui, prefs, |m| {
 				m.settings
 					.background
@@ -530,9 +710,12 @@ fn background_picker(app: &mut Tern, prefs: kit::Prefs, ctl: NodeId, path: Strin
 	};
 	let input = super::mount_path(app, ctl, &opts);
 	let doc = &mut app.ui;
+	pathpick::thumbnails(doc, input);
 	doc.set_attr(input, "aria-label", tr!("prefs.background.source"));
 	doc.append(ctl, apply);
 	doc.append(ctl, clear);
+	doc.append(ctl, preview);
+	background_preview(doc, preview, &path);
 	ui!(patch doc, apply =>
 		<button class="btn sm" hidden={true} on:click={move |doc: &mut Document, _| {
 			apply_background(doc, prefs, input);
@@ -851,7 +1034,7 @@ fn programs(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		model,
 		sec,
 		&stencil_i18n::tr!("prefs.appearance.chat_width"),
-		&stencil_i18n::tr!("prefs.appearance.how_wide_reader_s_and_spine_s"),
+		&stencil_i18n::tr!("prefs.appearance.how_wide_the_chat_s_column_runs"),
 		&widths,
 		|s| s.chat_width,
 		|s, v| s.chat_width = v,
@@ -1269,13 +1452,18 @@ fn adjust_row(
 		} else {
 			Cow::Owned(unread(&typed))
 		};
-		if let Some(h) = doc
-			.closest(ev.current, ".pf-row")
-			.and_then(|row| find(doc, row, "h"))
-		{
-			doc.set_text(h, &hint);
-		}
+		set_hint(doc, ev.current, &hint);
 	});
+}
+
+/// Has the row holding control `field` say `hint`.
+pub(super) fn set_hint(doc: &mut Document, field: NodeId, hint: &str) {
+	if let Some(h) = doc
+		.closest(field, ".pf-row")
+		.and_then(|row| find(doc, row, "h"))
+	{
+		doc.set_text(h, hint);
+	}
 }
 
 /// The Thicken text row: the switch, then the strength it
@@ -2200,6 +2388,10 @@ fn phone_head(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel)
 	}
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.appearance.theme"));
 	theme_list(doc, prefs, model, sec);
+	#[cfg(native)]
+	if model.app_icon_supported {
+		app_icon_section(doc, prefs, model);
+	}
 	section(doc, prefs, &stencil_i18n::tr!("prefs.appearance.text"))
 }
 
@@ -2928,5 +3120,150 @@ mod tests {
 		app.render();
 		assert_eq!(app.session.theme(!dark), index, "the click kept the look for its appearance");
 		assert_eq!(app.session.theme(dark), saved, "the window's appearance keeps its theme");
+	}
+
+	/// Arrow keys move focus and the roving `tabindex=0` stop across the App
+	/// icon grid, Tab re-entry lands back on that focused tile, and Space /
+	/// Enter selects it and updates `Settings` + `System`.
+	#[cfg(native)]
+	#[test]
+	fn app_icon_keyboard_roving_focus_selection_and_rejection_rollback() {
+		use stencil_window::system::{HasSystem as _, SystemEvent};
+
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		prefs::open(&mut app, Some(prefs::Page::Appearance));
+		app.render();
+		stencil_window::update(&mut app, 1000.0);
+
+		let page = app.prefs.kit.doc(&app.ui);
+		let grid = find(&app.ui, page, "tn-ic").expect("the app icon grid");
+		let items = app.ui.children(grid).to_vec();
+		assert_eq!(items.len(), AppIconStyle::ALL.len(), "every icon variant shows");
+		assert_eq!(
+			app.system.json()["appIcon"],
+			Value::Null,
+			"default stencil-minimal uses primary icon"
+		);
+
+		let send_key = |app: &mut Tern, key: Key, shift: bool| {
+			let mods = Modifiers { shift, ..Modifiers::default() };
+			app.ui.handle_input(InputEvent::KeyDown {
+				key,
+				physical: stencil_ui::Physical::default(),
+				mods,
+				repeat: false,
+			});
+			app.drain_deferred();
+		};
+
+		// Focus the initially checked tile (Stencil Minimal, index 0) and press
+		// Right -> Obsidian (index 1).
+		app.ui.focus(items[0]);
+		send_key(&mut app, Key::Right, false);
+		assert_eq!(app.ui.focused(), Some(items[1]), "Right moves focus to Obsidian");
+		assert_eq!(
+			app.ui
+				.attr(items[1], "tabindex")
+				.and_then(|v| v.text())
+				.as_deref(),
+			Some("0"),
+			"roving Tab stop moves to focused unchecked tile"
+		);
+		assert_eq!(
+			app.ui
+				.attr(items[0], "tabindex")
+				.and_then(|v| v.text())
+				.as_deref(),
+			Some("-1"),
+			"previous tile drops off Tab order"
+		);
+
+		// Leave the grid with Tab, then Shift+Tab re-enters on items[1] (not
+		// items[0]).
+		send_key(&mut app, Key::Tab, false);
+		assert_ne!(app.ui.focused(), Some(items[1]), "Tab leaves the radiogroup");
+		send_key(&mut app, Key::Tab, true);
+		assert_eq!(
+			app.ui.focused(),
+			Some(items[1]),
+			"Shift+Tab re-enters the radiogroup on the roving stop"
+		);
+
+		// Move right twice more -> Aurora Indigo (index 3) and press Space to
+		// select.
+		send_key(&mut app, Key::Right, false);
+		send_key(&mut app, Key::Right, false);
+		let aurora = items[3];
+		assert_eq!(
+			app.ui
+				.attr(aurora, "data-icon")
+				.and_then(|v| v.text())
+				.as_deref(),
+			Some("aurora-indigo")
+		);
+		send_key(&mut app, Key::Space, false);
+		assert_eq!(app.session.settings.app_icon, AppIconStyle::AuroraIndigo);
+		assert_eq!(app.system.json()["appIcon"], json!("aurora-indigo"));
+		assert!(app.ui.has_class(aurora, "on"));
+
+		// Rejected switch from primary -> Aurora Indigo (e.g. iOS user canceled /
+		// UIKit error): Settings, picker, and System all roll back to primary and
+		// allow retrying Aurora Indigo.
+		app.system_event(&SystemEvent::AppIconFinished {
+			active: None,
+			error:  Some(String::from("user canceled")),
+		});
+		assert_eq!(app.session.settings.app_icon, AppIconStyle::StencilMinimal);
+		assert_eq!(app.system.json()["appIcon"], Value::Null);
+		assert!(!app.ui.has_class(aurora, "on"));
+		assert!(app.ui.has_class(items[0], "on"));
+
+		// Retrying Aurora Indigo via Enter succeeds cleanly.
+		app.ui.focus(aurora);
+		send_key(&mut app, Key::Enter, false);
+		assert_eq!(app.session.settings.app_icon, AppIconStyle::AuroraIndigo);
+		assert_eq!(app.system.json()["appIcon"], json!("aurora-indigo"));
+		assert!(app.ui.has_class(aurora, "on"));
+
+		// Rejected reset from Aurora Indigo -> Stencil Minimal restores Aurora
+		// Indigo and allows retry.
+		app.ui.focus(items[0]);
+		send_key(&mut app, Key::Enter, false);
+		assert_eq!(app.session.settings.app_icon, AppIconStyle::StencilMinimal);
+		app.system_event(&SystemEvent::AppIconFinished {
+			active: Some(String::from("AppIconAuroraIndigo")),
+			error:  Some(String::from("reset failed")),
+		});
+		assert_eq!(app.session.settings.app_icon, AppIconStyle::AuroraIndigo);
+		assert_eq!(app.system.json()["appIcon"], json!("aurora-indigo"));
+		assert!(app.ui.has_class(aurora, "on"));
+
+		// Retrying reset to primary works after rollback.
+		app.ui.focus(items[0]);
+		send_key(&mut app, Key::Enter, false);
+		assert_eq!(app.session.settings.app_icon, AppIconStyle::StencilMinimal);
+		assert_eq!(app.system.json()["appIcon"], Value::Null);
+		assert!(!app.ui.has_class(aurora, "on"));
+	}
+
+	/// When the attached host cannot switch icons at runtime (e.g. a Wayland
+	/// compositor without `xdg_toplevel_icon_manager_v1` or an iOS device with
+	/// `supportsAlternateIcons == false`), the App icon section is omitted.
+	#[cfg(native)]
+	#[test]
+	fn app_icon_section_is_hidden_when_host_does_not_support_switching() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.system.set_app_icon_supported_for_test(false);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		prefs::open(&mut app, Some(prefs::Page::Appearance));
+		app.render();
+		stencil_window::update(&mut app, 1000.0);
+
+		let page = app.prefs.kit.doc(&app.ui);
+		assert!(
+			find(&app.ui, page, "tn-ic").is_none(),
+			"app icon section must stay hidden when host capability is false"
+		);
 	}
 }

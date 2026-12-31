@@ -39,48 +39,53 @@ enum Phase {
 #[derive(Debug)]
 struct Mirror {
 	/// Where it stands.
-	phase:   Phase,
+	phase:      Phase,
 	/// Sync cursor `(epoch, seq, numbering)` of this mirror; `None` until
 	/// synced or spawned in the current daemon run.
-	cursor:  Option<SyncCursor>,
+	cursor:     Option<SyncCursor>,
 	/// The absolute line its next older scrollback page ends before.
-	before:  u64,
+	before:     u64,
 	/// Older scrollback remains at the daemon.
-	more:    bool,
+	more:       bool,
 	/// Its first page is still to come without the view asking.
-	first:   bool,
+	first:      bool,
 	/// The view scrolled to the top of its scrollback: the next older page
 	/// is wanted.
-	wanted:  bool,
-	/// The window holds a terminal for it (it started the pane, or the pane
-	/// was in sync once): after a reconnect it syncs again whether or not
-	/// the window ever said its order.
-	held:    bool,
+	wanted:     bool,
+	/// The window holds a terminal for it, or a screen that becomes one (it
+	/// started the pane, or the pane's screen came once): after a reconnect
+	/// it syncs again whether or not the window ever said its order.
+	held:       bool,
 	/// It is only an outline ([`stencil_term::Screen::outline`]): output
 	/// goes on reaching it, but drawing it takes a fresh screen.
-	outline: bool,
+	outline:    bool,
 	/// Its pane sleeps ([`wire::Reply::Hibernated`]) and no live screen came
 	/// since: syncing it again waits until the window shows it.
-	asleep:  bool,
+	asleep:     bool,
+	/// A [`Request::RestartPane`] of it is in flight on this connection:
+	/// what comes of that tells whether the daemon runs it, not the answer
+	/// to a sync asked for before.
+	restarting: bool,
 	/// Image blobs its screen asked for that have not come, each with the
 	/// connection asked ([`Pull::generation`]).
-	blobs:   Vec<(u64, String)>,
+	blobs:      Vec<(u64, String)>,
 }
 
 impl Mirror {
 	/// A mirror with nothing in it yet.
 	const fn due() -> Self {
 		Self {
-			phase:   Phase::Due,
-			cursor:  None,
-			before:  0,
-			more:    false,
-			first:   false,
-			wanted:  false,
-			held:    false,
-			outline: false,
-			asleep:  false,
-			blobs:   Vec::new(),
+			phase:      Phase::Due,
+			cursor:     None,
+			before:     0,
+			more:       false,
+			first:      false,
+			wanted:     false,
+			held:       false,
+			outline:    false,
+			asleep:     false,
+			restarting: false,
+			blobs:      Vec::new(),
 		}
 	}
 }
@@ -167,6 +172,7 @@ impl Pull {
 		for mirror in self.mirrors.values_mut() {
 			mirror.phase = Phase::Due;
 			mirror.wanted = false;
+			mirror.restarting = false;
 		}
 	}
 
@@ -176,19 +182,16 @@ impl Pull {
 			return;
 		}
 		// One this connection synced already (the window just started it)
-		// stays.
-		self
-			.mirrors
-			.retain(|pane, m| panes.contains(pane) || m.phase == Phase::Synced);
-		for (&pane, _) in self
-			.mirrors
-			.iter()
-			.filter(|(_, m)| m.phase == Phase::Synced)
-		{
-			if !panes.contains(&pane) {
-				panes.push(pane);
+		// stays. So does one whose screen the window holds: the list alone
+		// does not end it (its start may still be on its way), the answer to
+		// its sync does ([`Self::synced`]'s `gone`).
+		self.mirrors.retain(|pane, m| {
+			let kept = m.phase == Phase::Synced || m.held || m.asleep;
+			if kept && !panes.contains(pane) {
+				panes.push(*pane);
 			}
-		}
+			kept || panes.contains(pane)
+		});
 		for &pane in &panes {
 			let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
 			if mirror.phase == Phase::Synced {
@@ -237,6 +240,7 @@ impl Pull {
 		let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
 		// A live screen: the pane is awake again, and asks for its images.
 		mirror.asleep = false;
+		mirror.held = true;
 		mirror.outline = outline;
 		mirror.blobs.clear();
 		outline
@@ -333,11 +337,25 @@ impl Pull {
 		}
 	}
 
-	/// Clears pane `pane`'s live sync cursor so a reconnect asks for a fresh
-	/// snapshot rather than replaying against a discarded inbox.
-	pub(super) fn invalidate(&mut self, pane: u64) {
+	/// The window asks the daemon to restart pane `pane`: its screen comes
+	/// with the new program, or [`Self::restart_failed`] says that none does.
+	/// A reconnect asks for a fresh snapshot rather than replaying against a
+	/// discarded inbox.
+	pub(super) fn restarting(&mut self, pane: u64) {
+		let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
+		mirror.cursor = None;
+		mirror.held = true;
+		mirror.restarting = true;
+		if self.on && !self.panes.contains(&pane) {
+			self.panes.push(pane);
+		}
+	}
+
+	/// The daemon could not restart pane `pane`: one not in sync is asked for
+	/// again with the next [`Self::pump`].
+	pub(super) fn restart_failed(&mut self, pane: u64) {
 		if let Some(mirror) = self.mirrors.get_mut(&pane) {
-			mirror.cursor = None;
+			mirror.restarting = false;
 		}
 	}
 
@@ -387,7 +405,8 @@ impl Pull {
 	/// Pane `pane` is in sync at output `seq` (`lines`: where its first
 	/// scrollback page ends, in the daemon's scrollback numbering
 	/// `numbering`; `replayed`: its mirror kept its screen, and its paging
-	/// goes on as it was), or `gone`.
+	/// goes on as it was), or `gone`. True when that ends a pane whose screen
+	/// the window holds: not one started again since it was asked for.
 	pub(super) fn synced(
 		&mut self,
 		pane: u64,
@@ -395,12 +414,21 @@ impl Pull {
 		replayed: bool,
 		gone: bool,
 		out: &mut Vec<Request>,
-	) {
+	) -> bool {
 		if !self.on {
-			return;
+			return false;
 		}
+		let mut ended = false;
 		if gone {
-			self.forget(pane);
+			match self.mirrors.get_mut(&pane) {
+				// Started since it was asked for.
+				Some(mirror) if mirror.phase == Phase::Synced => {},
+				Some(mirror) if mirror.restarting => mirror.phase = Phase::Due,
+				mirror => {
+					ended = mirror.is_some_and(|m| m.held || m.asleep);
+					self.forget(pane);
+				},
+			}
 		} else {
 			if !self.panes.contains(&pane) {
 				// Another window started it.
@@ -408,6 +436,7 @@ impl Pull {
 			}
 			let epoch = self.epoch.unwrap_or(0);
 			let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
+			mirror.restarting = false;
 			// Hibernated already completed this sync without a live
 			// cursor. Record scrollback numbering so cold HistoryPage
 			// requests can run when lines > 0; reconnect still sends
@@ -422,7 +451,7 @@ impl Pull {
 					self.drop_page(pane);
 				}
 				self.pump(out);
-				return;
+				return false;
 			}
 			mirror.phase = Phase::Synced;
 			mirror.held = true;
@@ -443,6 +472,7 @@ impl Pull {
 			}
 		}
 		self.pump(out);
+		ended
 	}
 
 	/// Pane `pane`'s scrollback page came, answering `request`: older lines
@@ -557,6 +587,13 @@ impl Pull {
 		self.epoch
 	}
 
+	/// Whether the daemon listed the panes it runs on this connection, and
+	/// pane `pane` is none of them.
+	#[cfg(native)]
+	pub(super) fn lacks(&self, pane: u64) -> bool {
+		self.on && self.listed && !self.panes.contains(&pane)
+	}
+
 	/// Pane `pane`'s mirror is current.
 	pub(super) fn in_sync(&self, pane: u64) -> bool {
 		self
@@ -629,10 +666,9 @@ impl Pull {
 			let due: Vec<u64> = self
 				.queue()
 				.filter(|p| {
-					self
-						.mirrors
-						.get(p)
-						.is_some_and(|m| m.phase == Phase::Due && (!m.asleep || on_screen.contains(p)))
+					self.mirrors.get(p).is_some_and(|m| {
+						m.phase == Phase::Due && !m.restarting && (!m.asleep || on_screen.contains(p))
+					})
 				})
 				.take(SYNCS - asked)
 				.collect();
@@ -802,6 +838,89 @@ mod tests {
 		pull.welcomed(wire::PULL_LEVEL, &mut out);
 		pull.listed(7, vec![1, 2], &mut out);
 		assert_eq!(out, [Request::Sync { pane: 2, epoch: 7, have: Some(0) }]);
+	}
+
+	/// A pane whose screen the window holds is not ended by a list without it:
+	/// it is asked for, and only the daemon's `gone` ends it. A sleeping one
+	/// out of sight waits to be shown. A daemon that pushes is asked nothing.
+	#[test]
+	fn a_list_without_a_held_pane_asks_for_it() {
+		let mut pull = Pull::default();
+		let mut out = Vec::new();
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		pull.listed(7, vec![1, 2], &mut out);
+		pull.prioritize(&[1, 2], 1, false, None, &mut out);
+		pull.synced(1, (3, 0, 0), false, false, &mut out);
+		pull.hibernated(2, &mut out);
+		pull.lost();
+		// Started while the link was down: its start goes out first.
+		pull.spawned(3);
+		pull.lost();
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		out.clear();
+		pull.listed(8, Vec::new(), &mut out);
+		assert_eq!(out, [Request::Sync { pane: 1, epoch: 8, have: None }, Request::Sync {
+			pane:  3,
+			epoch: 8,
+			have:  None,
+		}]);
+		assert!([1, 2, 3].into_iter().all(|p| pull.runs(p)), "the list ends none");
+		pull.synced(3, (0, 0, 0), false, false, &mut out);
+		pull.synced(1, (0, 0, 0), false, true, &mut out);
+		assert!(!pull.runs(1) && pull.runs(2) && pull.runs(3));
+
+		let mut pull = Pull::default();
+		out.clear();
+		pull.welcomed(wire::PULL_LEVEL - 1, &mut out);
+		pull.spawned(1);
+		pull.listed(8, Vec::new(), &mut out);
+		assert_eq!(out, []);
+	}
+
+	/// A pane started again while its sync is in flight outlives the answer
+	/// to it, and is asked for again after the next reconnect.
+	#[test]
+	fn an_old_gone_answer_does_not_forget_a_pane_started_again() {
+		let sync = |pane, epoch| Request::Sync { pane, epoch, have: None };
+		let mut pull = Pull::default();
+		let mut out = Vec::new();
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		pull.listed(7, vec![1, 2], &mut out);
+		pull.prioritize(&[1, 2], 2, false, None, &mut out);
+		// Pane 2's screen came, but the link dropped before its `Synced`.
+		pull.synced(1, (3, 0, 0), false, false, &mut out);
+		assert!(!pull.snapshot(2), "whole, not an outline");
+		pull.lost();
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		out.clear();
+		pull.listed(8, Vec::new(), &mut out);
+		assert_eq!(out, [sync(1, 8), sync(2, 8)]);
+
+		pull.spawned(1);
+		pull.restarting(2);
+		out.clear();
+		assert!(!pull.synced(1, (0, 0, 0), false, true, &mut out));
+		assert!(!pull.synced(2, (0, 0, 0), false, true, &mut out));
+		assert!(pull.in_sync(1) && pull.runs(1) && pull.runs(2));
+		assert_eq!(out, [], "the restart's outcome says whether pane 2 runs");
+		pull.restart_failed(2);
+		pull.pump(&mut out);
+		assert_eq!(out, [sync(2, 8)]);
+		assert!(pull.synced(2, (0, 0, 0), false, true, &mut out), "nothing runs there");
+
+		// Another window starts pane 2; the link drops before its `Synced`.
+		assert!(!pull.snapshot(2), "whole, not an outline");
+		pull.lost();
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		out.clear();
+		pull.listed(9, Vec::new(), &mut out);
+		assert_eq!(out, [sync(1, 9), sync(2, 9)]);
+		// A restart asked for on the last connection never reached this one.
+		pull.lost();
+		pull.restarting(1);
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		pull.listed(9, Vec::new(), &mut out);
+		assert!(pull.synced(1, (0, 0, 0), false, true, &mut out));
 	}
 
 	#[test]

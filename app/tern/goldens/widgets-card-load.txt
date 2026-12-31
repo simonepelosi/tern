@@ -1,7 +1,7 @@
 # Widget cards: the Load average card pinned above its widget (`widgets card load`), from fixed data
 # (`widgets fixture`, 12 cores): the last minute's 3.21 rising against the last 15 minutes' 2.40 at
-# 27% of capacity with a sentence saying what that means, the 1-minute load over the bar's 80 s under
-# a dashed line where every core is busy, the 1, 5 and 15-minute averages as gauges filling at 12,
+# 0.27× per CPU, the 1-minute load over the bar's 80 s with
+# a dashed line at the CPU count, the 1, 5 and 15-minute averages as gauges filling at 12,
 # the processor's use and the processes and threads right now, and Show processes in the foot.
 size 1280 800
 ready

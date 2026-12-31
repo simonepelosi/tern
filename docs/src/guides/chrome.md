@@ -277,6 +277,31 @@ Segments render inside the `status` widget as
 tooltip. They show only while the user's bar holds the Plugin segments
 widget.
 
+## Tab menu items
+
+Offer an action only when the user right-clicks one of several picked tabs.
+The same item works in the horizontal strip and the vertical sidebar. Use
+`info.selection` rather than `cx.session:tabs()`, which lists the whole
+window. See [Window API](../reference/api-window.md#ternchrometab_item).
+
+```lua
+tern.chrome.tab_item({
+	id = "copy-names",
+	title = "Copy selected tab names",
+	icon = "copy",
+	available = function(info)
+		return #info.selection > 1
+	end,
+	run = function(info, cx)
+		local names = {}
+		for _, tab in info.selection do
+			table.insert(names, tab.name or tab.title)
+		end
+		cx:copy(table.concat(names, "\n"))
+	end,
+})
+```
+
 ## Files pane buttons
 
 `tern.files.button` adds a button to the Files pane's header, beside its own

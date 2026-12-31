@@ -700,6 +700,61 @@ pub struct Marker {
 	width: usize,
 }
 
+/// The number and delimiter leading an ordered list item (`2.`, `2)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrderedMarker {
+	/// The item's number.
+	pub number: u64,
+	/// `.` or `)`.
+	pub delim:  char,
+	/// Width in bytes, without the space after it.
+	pub width:  usize,
+}
+
+/// The ordered list marker at the start of `rest`, followed by a space, tab
+/// or the line end.
+pub fn ordered_marker(rest: &str) -> Option<OrderedMarker> {
+	let Marker { start, ch, width } = list_marker(rest)?;
+	Some(OrderedMarker { number: start?, delim: char::from(ch), width })
+}
+
+/// Whether byte `at` of `src` lies in a code block, past the start of its
+/// opening fence or its indentation.
+///
+/// Reads every line as written, without the orphan-fence repair: `src` is a
+/// draft, its last fence still being typed.
+pub fn in_code_block(src: &str, at: usize) -> bool {
+	with_blocks(src, |blocks| {
+		blocks.nodes.iter().any(|node| {
+			matches!(node.kind, Kind::Fence { .. } | Kind::Indented(_))
+				&& node.start < at
+				&& at <= blocks.line_end(node.last_line)
+		})
+	})
+}
+
+/// Whether the list marker at byte `marker` of `src` starts an item after
+/// another one of the same list. Reads `src` as [`in_code_block`] does.
+pub fn follows_list_item(src: &str, marker: usize) -> bool {
+	with_blocks(src, |blocks| {
+		blocks
+			.nodes
+			.iter()
+			.filter(|node| matches!(node.kind, Kind::List { .. }))
+			.flat_map(|list| list.children.iter().skip(1))
+			.any(|&item| blocks.nodes[item].start == marker)
+	})
+}
+
+/// Reads the block tree of `src`, every line as written.
+fn with_blocks<R>(src: &str, read: impl FnOnce(&Machine<'_, '_, '_>) -> R) -> R {
+	let lines = split_lines(src);
+	let none = Definitions::default();
+	let mut machine = Machine::new(src, &lines, &none, Options::default());
+	machine.run();
+	read(&machine)
+}
+
 /// The list marker at the start of `rest`, followed by a space, tab or the
 /// line end.
 pub fn list_marker(rest: &str) -> Option<Marker> {

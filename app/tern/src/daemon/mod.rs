@@ -251,7 +251,10 @@
 //! without echoing it) comes as
 //! [`Reply::PasswordInput`](wire::Reply::PasswordInput) after the
 //! histories and whenever it changes, so windows protect the keystrokes
-//! typed into it.
+//! typed into it. A window at [`wire::FOREGROUND_LEVEL`] also hears which
+//! program is in front of a pane's terminal
+//! ([`Reply::Foreground`](wire::Reply::Foreground)) with the pane's sync and
+//! whenever it changes, for its plugins.
 //!
 //! A window at [`wire::PULL_LEVEL`] (42) pulls the screens instead, so the
 //! one the user looks at comes first and a reconnect costs only what it
@@ -604,15 +607,27 @@
 //! session never gets it. There the window runs it on this host's blocks
 //! alone, in this daemon's ids (`crate::view::automation`). Remote clients
 //! never send ops: only this machine's scripts drive browsers, so a client
-//! cannot drive another client's pages through this daemon. With no
-//! window the op fails at once (`no_window`), and a window
+//! cannot drive another client's pages through this daemon.
+//!
+//! A script picks the window itself, for the logins of its pages, with two
+//! ops the daemon handles. `{"op":"clients"}` answers `{"ok":{"epoch",
+//! "clients"}}`: this run of the daemon and every connected client that runs
+//! browser ops, whichever session it shows.
+//! `{"op":"on_client","epoch","conn","request":OP}` relays `OP` to client
+//! `conn` alone, never falling back to another: `epoch` must be this run's
+//! (connection numbers start over with the daemon), the client must show the
+//! session the op belongs to, and `OP`'s `block` must not live in another
+//! window. Anything else fails with `no_window`, a local window of another
+//! key included.
+//!
+//! With no window the op fails at once (`no_window`), and a window
 //! leaving fails the ops it held (`window_closed`). The daemon never times
 //! an op out: callers do. What the ops do is the window's
 //! (`crate::view::automation`): `open` floats a browser picture in picture
 //! over the block `owner` names (as `TERN_PANE` does) without taking focus
 //! (or, with `how`, docks a focused browser block beside, below or over it,
 //! refused as `unsupported` for a web page of a pane on this machine while
-//! web links open in the default browser),
+//! links to it open in the default browser),
 //! `blocks` lists every browser block of the window (the user's too), and
 //! the rest drive the page of the `block` they name, any browser block.
 //!
@@ -771,6 +786,8 @@ mod scope;
 pub mod script;
 #[cfg(native)]
 mod server;
+#[cfg(native)]
+pub(crate) use server::save_image;
 pub mod sqlite;
 #[cfg(native)]
 mod state;

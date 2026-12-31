@@ -484,6 +484,21 @@ impl Surface {
 		self.inner.set_presentation_mode(mode, || handoff.settle());
 	}
 
+	/// Present local changes in tiles and reuse untouched drawable pixels.
+	/// Both opaque and translucent Metal surfaces can retain their contents.
+	#[cfg(target_os = "macos")]
+	pub fn set_tiled(&mut self, tiled: bool) {
+		self.inner.set_tiled(tiled);
+	}
+
+	/// Only tiled Metal and the GL backends consume presentation damage.
+	pub(crate) fn tracks_damage(&self) -> bool {
+		#[cfg(target_os = "macos")]
+		return self.inner.tiled();
+		#[cfg(not(target_os = "macos"))]
+		return cfg!(any(target_os = "linux", target_os = "android", windows));
+	}
+
 	/// Retire the previous display's buffers before reconfiguring the window.
 	/// Publish the first replacement inside the backing change's transaction.
 	#[cfg(target_os = "macos")]

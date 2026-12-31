@@ -1,8 +1,8 @@
-//! `cx:pick` and `cx:prompt`: Tern's quick picker over the focused pane,
-//! asking the user to choose one of a plugin's items or to type a line
-//! ([`picker::ask`]). Each returns an awaitable the answer settles: the
-//! chosen item (the very table passed in) or the typed text, `nil` when the
-//! user dismissed the picker.
+//! `cx:pick` and `cx:prompt`: Tern's quick picker over the focused pane, or
+//! in the command palette's place (`placement = "window"`), asking the user to
+//! choose one of a plugin's items or to type a line ([`picker::ask`]). Each
+//! returns an awaitable the answer settles: the chosen item (the very table
+//! passed in) or the typed text, `nil` when the user dismissed the picker.
 
 use mlua::{AnyUserData, Lua, Table, UserDataMethods, Value};
 use tern_icons::Icon;
@@ -11,7 +11,7 @@ use tern_plugins::vm::Awaitable;
 use super::{Cx, borrow};
 use crate::view::{
 	Tern,
-	picker::{self, Answer, Ask, Item, Question},
+	picker::{self, Answer, Ask, Item, Placement, Question},
 };
 
 /// Registers `pick` and `prompt` on the window `cx`.
@@ -47,6 +47,7 @@ pub(super) fn methods<'a, M: UserDataMethods<Cx<'a>>>(methods: &mut M) {
 			});
 			tables.push(table);
 		}
+		let placement = placement(Some(&opts), "cx:pick")?;
 		if items.is_empty() {
 			return Err(mlua::Error::runtime(
 				stencil_i18n::tr!("cli.plugins_cx_ask.cx_pick_items_is_empty").into_owned(),
@@ -57,6 +58,7 @@ pub(super) fn methods<'a, M: UserDataMethods<Cx<'a>>>(methods: &mut M) {
 			icon,
 			action: text(Some(&opts), "action")?.unwrap_or_else(|| String::from("select")),
 			question: Question::Items(items),
+			placement,
 		};
 		let mut app = borrow(&cx.app)?;
 		show(lua, &mut app, "pick", ask, move |_, answer| {
@@ -73,6 +75,7 @@ pub(super) fn methods<'a, M: UserDataMethods<Cx<'a>>>(methods: &mut M) {
 			icon:        icon(opts)?,
 			action:      text(opts, "action")?.unwrap_or_else(|| String::from("confirm")),
 			question:    Question::Text(text(opts, "value")?.unwrap_or_default()),
+			placement:   placement(opts, "cx:prompt")?,
 		};
 		let mut app = borrow(&cx.app)?;
 		show(lua, &mut app, "prompt", ask, |lua, answer| match answer {
@@ -106,6 +109,19 @@ fn text(opts: Option<&Table>, key: &str) -> mlua::Result<Option<String>> {
 	opts.map_or(Ok(None), |opts| opts.get(key))
 }
 
+/// Where `opts.placement` draws the question of `method`; over the pane
+/// when absent.
+fn placement(opts: Option<&Table>, method: &str) -> mlua::Result<Placement> {
+	match text(opts, "placement")?.as_deref() {
+		None | Some("pane") => Ok(Placement::Pane),
+		Some("window") => Ok(Placement::Window),
+		Some(_) => Err(mlua::Error::runtime(stencil_i18n::tr!(
+			"cli.plugins_cx_ask.placement_is_unknown",
+			method = stencil_i18n::Arg::display(&method),
+		))),
+	}
+}
+
 /// The field's icon `opts` names; unknown or absent: `puzzle`, as for a
 /// `tern.command` row.
 fn icon(opts: Option<&Table>) -> mlua::Result<Icon> {
@@ -131,7 +147,7 @@ mod tests {
 	use crate::{
 		session::Session,
 		settings::Settings,
-		view::{Tern, picker},
+		view::{Tern, palette, picker},
 	};
 
 	/// The handlers' budget. Not the window's 50 ms
@@ -147,7 +163,7 @@ mod tests {
 		}
 	}
 
-	/// A window VM and a headless window without panes.
+	/// A window VM and a headless window, not yet drawn: no pane shows.
 	fn setup(name: &str) -> (Dir, Vm, Tern) {
 		let dir = Dir(std::env::temp_dir().join(format!("tern-ask-{name}-{}", std::process::id())));
 		std::fs::create_dir_all(&dir.0).expect("VM dir");
@@ -225,6 +241,51 @@ mod tests {
 			panic!("the typed text");
 		};
 		assert_eq!(text.to_str().expect("utf-8"), "feature/ask");
+	}
+
+	#[test]
+	fn a_question_placed_in_the_window_takes_the_palettes_place_and_arrival() {
+		let (_dir, vm, mut app) = setup("placement");
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+		// The left edge, top and width of the card `sel`; its height follows its
+		// rows.
+		let card = |app: &mut Tern, sel: &str| {
+			app.render();
+			let node = app.ui.query_all(sel).expect("selector")[0];
+			let r = app.ui.rect(node).raw();
+			(r.x, r.y, r.w)
+		};
+		// Whether the question's dim or card is animating in.
+		let arriving = |app: &Tern| {
+			let effects = app.ui.animations();
+			["#pick", "#pick > .cmdk"].iter().any(|sel| {
+				let node = app.ui.query_all(sel).expect("selector")[0];
+				effects.iter().any(|effect| effect.node == node)
+			})
+		};
+		palette::open(&mut app);
+		let palette = card(&mut app, "#pal > .cmdk");
+		for (code, window) in [
+			("cx:prompt()", false),
+			("cx:prompt({ placement = 'window' })", true),
+			("cx:pick({ items = { { label = 'a' } }, placement = 'pane' })", false),
+			("cx:pick({ items = { { label = 'a' } }, placement = 'window' })", true),
+		] {
+			run::<()>(&vm, &mut app, code).expect(code);
+			let drawn = card(&mut app, "#pick > .cmdk");
+			assert_eq!(drawn == palette, window, "{code}: {drawn:?}, palette {palette:?}");
+			assert_eq!(arriving(&app), !window, "{code}: the arrival on its first frame");
+		}
+		picker::cancel(&mut app);
+		for code in [
+			"cx:prompt({ placement = 'center' })",
+			"cx:pick({ items = { { label = 'a' } }, placement = 'center' })",
+		] {
+			let failure = run::<()>(&vm, &mut app, code).expect_err(code);
+			assert!(failure.contains("placement must be"), "{code}: {failure}");
+			assert!(!picker::is_open(&app), "{code}");
+		}
 	}
 
 	#[test]

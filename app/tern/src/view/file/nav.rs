@@ -10,6 +10,7 @@
 use stencil_textbuf::{Bias, ChangeSet, Rope};
 
 use super::*;
+use crate::session::file::line_mode;
 
 /// Maximum number of entries kept in the global jump stack.
 const MAX_JUMPS: usize = 128;
@@ -29,6 +30,9 @@ pub struct JumpSpot {
 	pub line:   u32,
 	/// Cached 0-based byte column (fallback when the file is currently closed).
 	pub col:    u32,
+	/// The view showed lines. Going back to a picture or a diagram names none,
+	/// which would open its source ([`line_mode`]).
+	pub lines:  bool,
 }
 
 /// Workspace-wide back/forward jump stack.
@@ -190,7 +194,9 @@ pub(super) fn current_spot(app: &Tern) -> Option<JumpSpot> {
 /// Captures block `id`'s location (at `override_offset` if given, else primary
 /// caret).
 pub(super) fn spot_of(app: &Tern, id: u64, override_offset: Option<usize>) -> Option<JumpSpot> {
-	let file = app.session.pane(id).and_then(Pane::file)?.file.clone();
+	let block = app.session.pane(id).and_then(Pane::file)?;
+	let file = block.file.clone();
+	let lines = line_mode(block.kind, &file.path, block.mode, 1.into()) == block.mode;
 	let doc = app.files.doc_of_block(id).and_then(|d| d.text.as_ref());
 	let offset = override_offset.or_else(|| {
 		code_handle(app, id)
@@ -202,9 +208,9 @@ pub(super) fn spot_of(app: &Tern, id: u64, override_offset: Option<usize>) -> Op
 			let text = text.borrow();
 			let at = text.text.floor_char(at.min(text.text.len()));
 			let pt = text.text.byte_to_point(at);
-			Some(JumpSpot { file, offset: at, line: pt.line, col: pt.col })
+			Some(JumpSpot { file, offset: at, line: pt.line, col: pt.col, lines })
 		},
-		_ => Some(JumpSpot { file, offset: offset.unwrap_or(0), line: 0, col: 0 }),
+		_ => Some(JumpSpot { file, offset: offset.unwrap_or(0), line: 0, col: 0, lines }),
 	}
 }
 
@@ -266,7 +272,7 @@ pub fn step(app: &mut Tern, forward: bool) -> bool {
 	}
 	let opened_id = open(app, Open {
 		file: spot.file.clone(),
-		line: Some(spot.line + 1),
+		line: spot.lines.then(|| (spot.line + 1).into()),
 		col:  Some(spot.col + 1),
 		how:  Where::Default,
 	});
@@ -299,7 +305,7 @@ mod tests {
 	use super::*;
 
 	fn spot(path: &str, offset: usize, line: u32, col: u32) -> JumpSpot {
-		JumpSpot { file: FileRef::local(PathBuf::from(path)), offset, line, col }
+		JumpSpot { file: FileRef::local(PathBuf::from(path)), offset, line, col, lines: true }
 	}
 
 	#[test]
@@ -382,7 +388,7 @@ mod tests {
 		let file = FileRef::local(PathBuf::from("/src/lib.rs"));
 		let mut h = JumpHistory::default();
 		// Record at start of "line 2" (offset 14, line 2, col 0).
-		h.record(JumpSpot { file: file.clone(), offset: 14, line: 2, col: 0 });
+		h.record(JumpSpot { file: file.clone(), offset: 14, line: 2, col: 0, lines: true });
 
 		// Insert two lines before offset 14.
 		let cs = ChangeSet::insert(rope.len(), 0, "added 1\nadded 2\n");

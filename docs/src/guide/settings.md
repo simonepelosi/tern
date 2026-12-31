@@ -7,7 +7,8 @@ Every change applies at once.
 
 | Page | What it holds |
 | --- | --- |
-| General | Your shell; what new tabs and splits start; copy on select; links; browser data; the Files pane; auto-save; macOS permissions, Windows Explorer integration and other system integration; updates; the tools Tern manages (omp, ovnfs, ABKit) |
+| General | Your shell; what new tabs and splits start; copy on select; links; browser data; macOS permissions, Windows Explorer integration and other system integration; updates; the tools Tern manages (omp, ovnfs, ABKit) |
+| Files & Editor | The [Files pane](files.md), including which names or globs to exclude; reading, editing and saving files; language servers |
 | Agents | The agent new agent blocks run, agent notifications, ACP chats, custom agents and MCP servers |
 | Appearance | Theme, light or dark, terminal backgrounds, interface style (layout, tabs on top or side), panes, fonts, chat style, the cursor |
 | Terminal | Scrolling and scrollback, native program surfaces and command output, folding, the native prompt, security (clipboard, links, notifications from programs) and pasting |
@@ -83,7 +84,14 @@ motion** pauses animations and videos and switches slides without fading.
 
 ## Mobile key row
 
-In the iOS and Android apps, swipe sideways above the keyboard to reach
+**Settings › Keyboard › Key row › Show key row** (`show_key_row`) says where
+the iOS and Android apps show a row of keys above the keyboard: `"always"`
+(the default), `"terminals"` or `"never"`. In a chat without the row, **+** in
+the message box has **New line** and **Escape**, and a tap on the
+conversation hides the keyboard. With `"terminals"`, the row still shows
+where there is no **+**, such as while you answer a question from omp.
+
+Swipe sideways on the row to reach
 more keys, including Paste, Enter and Hide keyboard. In **Settings ›
 Keyboard › Key row**, use the arrows to reorder keys, × to remove one
 and + to put it back. The order stays on this device. Swipe up on an
@@ -120,6 +128,13 @@ desktop's keyboard settings. Settings › Keyboard › Quick terminal sets its
 style and whether it hides when it loses focus. **Keep as a tab in the main
 window** ⌘↩ (Ctrl+Alt+Enter) keeps its terminal.
 
+Drag the card's edges to size it; it opens at that size from then on. As
+**Summon** it grows with its output until you drag its top or bottom edge;
+drag it back down to a line and it sizes itself again. Summon remembers its
+size on macOS, on Windows and on Wayland desktops where the quick terminal is
+an ordinary window, not on X11 or as a layer surface. If a bar of your own
+covers the top of **Drop**, raise **Distance from the top** to hang it lower.
+
 ## Default shortcuts
 
 Mac chords first, PC chords (Windows and Linux) in parentheses. Settings ›
@@ -138,7 +153,7 @@ Keyboard shows the ones your keyboard and preset use.
 | **Show/hide files** | ⌃⌘E (Ctrl+Shift+E) |
 | **Focus Files** | ⇧⌘E (Ctrl+0) |
 | **Toggle tab orientation** | ⇧⌘S (Ctrl+Shift+\\) |
-| **Show/hide sidebar** | ⌘B (Ctrl+Alt+Shift+\\) |
+| **Show/hide sidebar** | ⌘B (Ctrl+Alt+Shift+\\); two-finger swipe left / right |
 | **Show/hide widget bar** | ⌘J (Ctrl+Alt+Shift+J) |
 | **Peek at tabs** | ⌃⌥↓ (Ctrl+Alt+↓) |
 | **Mission Control** | ⌃⌥↑ (Ctrl+Alt+↑) |
@@ -165,6 +180,7 @@ Keyboard shows the ones your keyboard and preset use.
 | Tab 1 to 9 | ⌘1…⌘9 (Ctrl+Shift+1…9) |
 | **Next block**, **Previous block** | ⌘] ⌘[ (Ctrl+Shift+] Ctrl+Shift+[) |
 | **Switch session…** | ⌃⌘K (Ctrl+Shift+Space) |
+| **Set session start folder…** (selected session in switcher or palette) | F3 |
 | **New session** | ⇧⌘N (Ctrl+Shift+F9) |
 | **Find pane in all sessions…** | ⌃⌥⌘K (Ctrl+Alt+Shift+Space) |
 | **Show running tabs…** | ⌃⌥⌘R (Ctrl+Alt+Shift+D) |

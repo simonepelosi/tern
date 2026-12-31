@@ -222,8 +222,10 @@ impl Drop for FeatureSet {
 	}
 }
 
+/// `WEBKIT_NETWORK_PROXY_MODE_DEFAULT`: the system's.
+const PROXY_DEFAULT: c_uint = 0;
 /// `WEBKIT_NETWORK_PROXY_MODE_CUSTOM`.
-pub const PROXY_CUSTOM: c_uint = 2;
+const PROXY_CUSTOM: c_uint = 2;
 
 /// View px WebKit scrolls per wheel tick when it does not step by the
 /// view's size (`Scrollbar::pixelsPerLineStep()`).
@@ -240,40 +242,38 @@ pub fn line_step(view: f64) -> f64 {
 	}
 }
 
-/// Hands `set` network proxy settings sending every connection of a store
-/// through `proxy` (no host excepted; its credentials in the proxy's URI,
-/// which libsoup answers the proxy's `407` with), freed once set.
-pub fn with_proxy(api: &ProxyApi, proxy: WebProxy<'_>, set: impl FnOnce(*mut c_void)) {
-	let uri = glib::c_string(&proxy_uri(proxy));
-	let none: [*const c_char; 1] = [std::ptr::null()];
-	// SAFETY: a NUL-terminated URI and an empty NUL-terminated list, which
-	// the settings copy.
-	let settings = unsafe { (api.webkit_network_proxy_settings_new)(uri.as_ptr(), none.as_ptr()) };
+/// Hands `set` the proxy mode and settings sending a store's connections
+/// through `proxy` (its credentials in the proxy's URI, which libsoup
+/// answers an HTTP proxy's `407` with and GIO a SOCKS5 proxy's handshake),
+/// or the system's way without one. A proxy of a realm carries every
+/// address, one without all but this machine's own. The settings are freed
+/// once set.
+pub fn with_proxy(
+	api: &ProxyApi,
+	proxy: Option<WebProxy<'_>>,
+	set: impl FnOnce(c_uint, *mut c_void),
+) {
+	let Some(proxy) = proxy else {
+		set(PROXY_DEFAULT, std::ptr::null_mut());
+		return;
+	};
+	let uri = glib::c_string(&proxy.url());
+	let own = [c"localhost".as_ptr(), c"127.0.0.0/8".as_ptr(), c"::1".as_ptr(), std::ptr::null()];
+	let direct = if proxy.realm.is_some() {
+		&own[3..]
+	} else {
+		&own[..]
+	};
+	// SAFETY: a NUL-terminated URI and a null-terminated list of
+	// NUL-terminated hosts, which the settings copy.
+	let settings = unsafe { (api.webkit_network_proxy_settings_new)(uri.as_ptr(), direct.as_ptr()) };
 	if settings.is_null() {
 		tracing::warn!("WebKit made no proxy settings; the page loads directly");
 		return;
 	}
-	set(settings);
+	set(PROXY_CUSTOM, settings);
 	// SAFETY: the settings made above, which the setter copied.
 	unsafe { (api.webkit_network_proxy_settings_free)(settings) };
-}
-
-/// `proxy` as a URI: `http://user:password@127.0.0.1:port`, the credentials
-/// percent-encoded.
-fn proxy_uri(proxy: WebProxy<'_>) -> String {
-	use std::fmt::Write as _;
-
-	let encode = |text: &str| {
-		text.bytes().fold(String::new(), |mut out, byte| {
-			if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-				out.push(char::from(byte));
-			} else {
-				let _ = write!(out, "%{byte:02X}");
-			}
-			out
-		})
-	};
-	format!("http://{}:{}@127.0.0.1:{}", encode(proxy.user), encode(proxy.password), proxy.port)
 }
 
 /// Erases every entry of `types` (the engine's `WEBKIT_WEBSITE_DATA_ALL`)

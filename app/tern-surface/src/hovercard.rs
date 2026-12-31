@@ -17,7 +17,7 @@
 //! .sf-picture > div.md > span.md-img`), in place of the tooltip naming its
 //! target; it draws in place once the host's decode lands ([`arrived`]).
 //! A link to any other file the host found (`.sf-file`, [`crate::files`])
-//! previews its lines under a head naming it (its icon, path and line):
+//! previews its text under a head naming it (its icon, path and lines):
 //! `div.sf-hovercard.sf-peek > div.sf-peek-head + div.sf-peek-code >
 //! div.sf-peek-ln[.on] > span.no + span.tx`, highlighted for the file's
 //! language once the host read them.
@@ -64,7 +64,7 @@
 //! [`InputState::tooltip_warm`]: stencil_ui::input::InputState::tooltip_warm
 //! [`InputState::dismissals`]: stencil_ui::input::InputState::dismissals
 
-use std::{borrow::Cow, path::Path, rc::Rc};
+use std::{borrow::Cow, ops::RangeInclusive, path::Path, rc::Rc};
 
 use stencil_filetype::{FileType, SHEBANG_HEAD_BYTES};
 use stencil_hash::HashMap;
@@ -121,9 +121,9 @@ enum Source {
 	/// The lines of the file a link leads to ([`crate::files::target`]).
 	File {
 		/// The path asked of the host.
-		path: String,
-		/// The line linked to.
-		line: Option<u32>,
+		path:  String,
+		/// The lines linked to.
+		lines: Option<RangeInclusive<u32>>,
 	},
 	/// The commit a commit chip names: its hash as written.
 	Commit(String),
@@ -341,10 +341,15 @@ fn el(ui: &mut Document, parent: NodeId, tag: Tag, class: &str) -> NodeId {
 	el
 }
 
-/// Draws file card `card`'s head (the file's icon, then `path` with its
-/// `line`) over the area its lines fill once read ([`fill_code`]); returns
-/// that area.
-fn file_card(ui: &mut Document, card: NodeId, path: &str, line: Option<u32>) -> NodeId {
+/// Draws file card `card`'s head (the file's icon, then `path` with the
+/// `lines` linked to) over the area its text fills once read
+/// ([`fill_code`]); returns that area.
+fn file_card(
+	ui: &mut Document,
+	card: NodeId,
+	path: &str,
+	lines: Option<&RangeInclusive<u32>>,
+) -> NodeId {
 	ui.add_class(card, "sf-peek");
 	let head = el(ui, card, Tag::Div, "sf-peek-head");
 	let ic = el(ui, head, Tag::I, "sf-file-ic");
@@ -360,26 +365,39 @@ fn file_card(ui: &mut Document, card: NodeId, path: &str, line: Option<u32>) -> 
 	}
 	let name = el(ui, at, Tag::Span, "name");
 	ui.append_text(name, &shown[cut..]);
-	if let Some(line) = line {
+	if let Some(lines) = lines {
 		let ln = el(ui, at, Tag::Span, "ln");
-		ui.append_text(ln, &format!(":{line}"));
+		let (first, last) = (lines.start(), lines.end());
+		let shown = if first == last {
+			format!(":{first}")
+		} else {
+			format!(":{first}-{last}")
+		};
+		ui.append_text(ln, &shown);
 	}
 	el(ui, card, Tag::Div, "sf-peek-code")
 }
 
-/// Fills file card area `code` with the lines of `text` around `line`
-/// ([`crate::files::excerpt`]), numbered, the linked one marked `.on` and
+/// Fills file card area `code` with the lines of `text` around `linked`
+/// ([`crate::files::excerpt`]), numbered, those marked `.on` and
 /// highlighted using the path or the file's shebang; without any lines
 /// (unreadable, binary, past its end) the card keeps its head alone.
-fn fill_code(ui: &mut Document, code: NodeId, path: &str, line: Option<u32>, text: &str) {
-	let Some((first, lines)) = crate::files::excerpt(text, line) else {
+fn fill_code(
+	ui: &mut Document,
+	code: NodeId,
+	path: &str,
+	linked: Option<&RangeInclusive<u32>>,
+	text: &str,
+) {
+	let Some((first, lines)) = crate::files::excerpt(text, linked.map(|lines| *lines.start()))
+	else {
 		ui.remove(code);
 		return;
 	};
 	let mut fill = Vec::with_capacity(lines.len());
 	for (no, text) in (first..).zip(lines) {
 		let row = el(ui, code, Tag::Div, "sf-peek-ln");
-		ui.toggle_class(row, "on", line == Some(no));
+		ui.toggle_class(row, "on", linked.is_some_and(|lines| lines.contains(&no)));
 		let n = el(ui, row, Tag::Span, "no");
 		ui.append_text(n, &no.to_string());
 		let tx = el(ui, row, Tag::Span, "tx");
@@ -513,8 +531,8 @@ pub(crate) fn sync(cx: &mut Cx<'_>) -> bool {
 			let source = if cx.env.images.is_some() && names_picture(&href) {
 				Source::Picture(href.into_owned())
 			} else if ui.has_class(el, "sf-file") {
-				let (path, line) = crate::files::target(&href)?;
-				Source::File { path, line }
+				let (path, lines) = crate::files::target(&href)?;
+				Source::File { path, lines }
 			} else {
 				return None;
 			};
@@ -593,7 +611,9 @@ pub(crate) fn sync(cx: &mut Cx<'_>) -> bool {
 			Source::Picture(src) => {
 				images = picture(ui, el, host_el, src, cx.env.images.as_ref());
 			},
-			Source::File { path, line } => code = Some(file_card(ui, el, path, *line)),
+			Source::File { path, lines } => {
+				code = Some(file_card(ui, el, path, lines.as_ref()));
+			},
 			Source::Commit(_) => {
 				if let Some(c) = &commit {
 					commit_card(ui, el, c, stencil_time::clock::now().as_second());
@@ -617,16 +637,16 @@ pub(crate) fn sync(cx: &mut Cx<'_>) -> bool {
 	// A file card's lines, once the host read them.
 	if let Some(card) = cx.st.chrome.hover.card.as_ref()
 		&& let Some(code) = card.code
-		&& let Source::File { path, line } = &card.host.source
+		&& let Source::File { path, lines } = &card.host.source
 	{
-		let (path, line) = (path.clone(), *line);
+		let (path, lines) = (path.clone(), lines.clone());
 		let text = match crate::files::head(cx.st, &path) {
 			Head::Reading(_) => None,
 			Head::Text(text) => Some(text),
 			Head::Unreadable => Some(Rc::from("")),
 		};
 		if let Some(text) = text {
-			fill_code(cx.ui, code, &path, line, &text);
+			fill_code(cx.ui, code, &path, lines.as_ref(), &text);
 			if let Some(card) = cx.st.chrome.hover.card.as_mut() {
 				card.code = None;
 			}

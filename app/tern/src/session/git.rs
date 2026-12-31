@@ -316,6 +316,38 @@ impl super::Session {
 		id
 	}
 
+	/// Opens a review of `source` in the repository at `root` in a tab of its
+	/// own, after every tab, without showing it: in the session of pane
+	/// `near`, else the session shown, or the one its host showed last.
+	/// Returns its id; `None`, nothing changed, with no session on `root`'s
+	/// host.
+	pub fn review_git_in_tab(
+		&mut self,
+		root: Place,
+		source: ReviewSource,
+		near: Option<u64>,
+	) -> Option<u64> {
+		use super::hosts::host_of;
+
+		let host = root.host;
+		let space = near
+			.and_then(|pane| self.pane_space(pane))
+			.into_iter()
+			.chain(self.tab().map(|tab| tab.space))
+			.chain(self.host(host).and_then(|h| h.space))
+			.find(|&space| host_of(space) == host && self.space_of(space).is_some())
+			.or_else(|| self.host_spaces(host).first().map(|space| space.id))?;
+		let id = self.id_on(host);
+		tracing::debug!(id, host, path = %root.root.display(), "git review opened in a tab");
+		let block =
+			GitBlock { root: root.root, back: Vec::new(), review: true, source: Some(source) };
+		self.push_pane(Pane::git_block(id, block));
+		let tab = self.id_on(host);
+		self.push_tab(super::Tab::alone(tab, space, id));
+		self.touch();
+		Some(id)
+	}
+
 	/// Has review `id` read `source` (`None`: the working tree).
 	pub fn set_review_source(&mut self, id: u64, source: Option<ReviewSource>) {
 		let Some(block) = self.pane_mut(id).and_then(Pane::git_mut) else {

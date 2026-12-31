@@ -1,5 +1,6 @@
 # Auto update: a new build downloaded in the background is announced once ("Update ready", Restart),
 # then a Restart to update pill waits in the chrome of every layout; the palette offers it too.
+# In side tabs, a running Send to cloud stacks above it.
 ready
 update downloading 42
 update ready
@@ -12,10 +13,20 @@ shot update-rail-vertical
 tabs horizontal
 layout float
 shot update-float
+tabs vertical
+shot update-float-vertical
+cloud uploading 12 48
+wait 3000
+shot update-float-vertical-cloud
+cloud off
+tabs horizontal
 layout tiles
 shot update-tiles
 layout studio
 shot update-studio
+tabs vertical
+shot update-studio-vertical
+tabs horizontal
 layout tiles
 palette "update"
 shot update-palette

@@ -528,13 +528,42 @@ pub fn set_horizontal_rule(cx: &mut Cx<'_>) -> bool {
 	true
 }
 
-/// Inserts an image.
+/// Inserts an image over the selection.
 pub fn set_image(image: Image) -> impl Fn(&mut Cx<'_>) -> bool {
-	let attrs = Attrs::Image(Arc::new(image));
+	core::insert_content(image_content(image), InsertOptions::default())
+}
+
+/// Inserts an image over `from..to`, wherever the selection is: the selection
+/// stays on what it was on, without the image when that goes in at its edge.
+pub fn insert_image_at(image: Image, from: usize, to: usize) -> impl Fn(&mut Cx<'_>) -> bool {
+	let options = InsertOptions { update_selection: false, ..InsertOptions::default() };
+	let insert = core::insert_content_at(InsertAt::Range(from, to), image_content(image), options);
 	move |cx| {
-		let node = NodeType::Image.create(Some(attrs.clone()), Fragment::empty(), MarkSet::none());
-		core::insert_content(Content::Node(node), InsertOptions::default())(cx)
+		let selected = cx.selection();
+		let first = cx.tr.steps().len();
+		if !insert(cx) {
+			return false;
+		}
+		if !cx.dry && selected.is_text() && !selected.empty() {
+			let mapping = cx.tr.mapping().slice_from(first);
+			let start = mapping.map(selected.from(), 1);
+			let end = mapping.map(selected.to(), -1).max(start);
+			let (anchor, head) = if selected.anchor() < selected.head() {
+				(start, end)
+			} else {
+				(end, start)
+			};
+			let kept = Selection::between(cx.tr.doc(), anchor, head, None);
+			cx.tr.set_selection(kept);
+		}
+		true
 	}
+}
+
+/// `image` as a node to insert.
+fn image_content(image: Image) -> Content {
+	let attrs = Attrs::Image(Arc::new(image));
+	Content::Node(NodeType::Image.create(Some(attrs), Fragment::empty(), MarkSet::none()))
 }
 
 /// Inserts a math block of `tex` at the selection's start (Tiptap's

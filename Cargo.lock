@@ -7671,6 +7671,7 @@ dependencies = [
  "block2",
  "etude",
  "flume",
+ "js-sys",
  "libloading",
  "ndk",
  "ndk-sys",
@@ -7696,6 +7697,10 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "web-sys",
  "windows",
  "zune-jpeg",
 ]
@@ -8461,6 +8466,7 @@ dependencies = [
  "stencil-cfg",
  "stencil-checkout",
  "stencil-diagram-view",
+ "stencil-encoding",
  "stencil-harness",
  "stencil-hash",
  "stencil-highlight",
@@ -8755,6 +8761,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]
@@ -8967,8 +8974,12 @@ dependencies = [
  "stencil-platform",
  "stencil-thread",
  "tracing",
+ "wayland-client",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
  "windows",
  "x11rb",
+ "xkbcommon-dl",
  "zbus",
 ]
 
@@ -9139,6 +9150,7 @@ name = "stencil-termview"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "icu_properties",
  "parking_lot",
  "stencil-cfg",
  "stencil-effects",
@@ -9948,8 +9960,10 @@ dependencies = [
  "stencil-notebook",
  "stencil-os",
  "stencil-path",
+ "stencil-pdf",
  "stencil-platform",
  "stencil-procs",
+ "stencil-raster",
  "stencil-screen",
  "stencil-secrets",
  "stencil-settings",
@@ -11584,6 +11598,19 @@ dependencies = [
  "bitflags 2.13.2",
  "wayland-backend",
  "wayland-client",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-protocols-misc"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
+dependencies = [
+ "bitflags 2.13.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wayland-scanner",
 ]
 

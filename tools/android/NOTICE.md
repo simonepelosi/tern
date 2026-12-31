@@ -8,6 +8,7 @@ into the APK, unchanged but for D8 compiling the Java classes into `classes.dex`
 | --- | --- | --- | --- |
 | `libc++_shared.so` | LLVM's libc++ and libc++abi as Android NDK 27.1.12297006 builds them | Apache-2.0 WITH LLVM-exception (and the legacy University of Illinois/NCSA license) | [`libcxx-LICENSE.TXT`](licenses/libcxx-LICENSE.TXT), [`libcxxabi-LICENSE.TXT`](licenses/libcxxabi-LICENSE.TXT) |
 | rustls-platform-verifier 0.2.0 (AAR) | The Android half of the `rustls-platform-verifier-android` crate (same project and release, listed with the Rust crates) | MIT OR Apache-2.0 | the crate's, in the Rust section |
+| AndroidX WebKit 1.18.0 | WebView profiles | Apache-2.0, The Android Open Source Project | [`Apache-2.0.txt`](licenses/Apache-2.0.txt) |
 | kotlin-stdlib 2.2.10 | The Kotlin standard library the verifier runs on | Apache-2.0, © 2010-2024 JetBrains s.r.o. and Kotlin Programming Language contributors; parts derived from GWT and Guava (Apache-2.0), ThreeTen backport (BSD-3-Clause) and Boost (BSL-1.0) | [`kotlin-COPYRIGHT.txt`](licenses/kotlin-COPYRIGHT.txt), [`kotlin-NOTICE.txt`](licenses/kotlin-NOTICE.txt), [`Apache-2.0.txt`](licenses/Apache-2.0.txt), [`kotlin-threetenbp_license.txt`](licenses/kotlin-threetenbp_license.txt), [`kotlin-boost_LICENSE.txt`](licenses/kotlin-boost_LICENSE.txt) |
 
 The libc++ texts are `libcxx/LICENSE.TXT` and `libcxxabi/LICENSE.TXT` of

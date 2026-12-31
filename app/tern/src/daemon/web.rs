@@ -420,7 +420,7 @@ impl Client {
 	/// in a development build the directory `just tern-web` builds.
 	fn builtin() -> Self {
 		if cfg!(stencil_shipping) {
-			Self::Shell(ShellSource::new(crate::update::build_url(), crate::VERSION, SHELL_RETRY))
+			Self::Shell(ShellSource::new(crate::service::build_url(), crate::VERSION, SHELL_RETRY))
 		} else {
 			Self::Dir(default_assets())
 		}

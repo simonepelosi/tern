@@ -70,7 +70,7 @@ struct Saving {
 	/// The file written.
 	path:   PathBuf,
 	/// The text written.
-	text:   String,
+	text:   Rope,
 }
 
 /// One SQL tab.
@@ -100,6 +100,9 @@ pub struct Tab {
 	pub message: results::Message,
 	/// The block document on its file.
 	handle: Option<DocHandle>,
+	/// The document's text the tab last took or wrote: any other is not what
+	/// its user saw ([`discard`]).
+	read: Option<Rope>,
 	/// The document's `disk_seq` last seen.
 	disk_seq: u64,
 	/// Waits for the document's text (edits are refused meanwhile).
@@ -249,6 +252,7 @@ fn make(app: &mut Tern, id: u64, title: String, text: &str, cursor: usize) -> Op
 		result_version: 0,
 		message: results::Message::default(),
 		handle: None,
+		read: None,
 		disk_seq: 0,
 		loading: None,
 		saving: None,
@@ -773,8 +777,23 @@ pub fn answer_unsaved(app: &mut Tern, id: u64, key: u32, button: usize) {
 			}
 			save(app, id, Some(key), false);
 		},
-		1 => close(app, id, key),
+		1 => {
+			discard(app, id, key);
+			close(app, id, key);
+		},
 		_ => {},
+	}
+}
+
+/// The user lets go of tab `key`'s text: the unsaved changes its file had when
+/// the tab took them go too. Others stay (kept over a restart while the tab
+/// went on with its own text): its user was not asked about those.
+pub(super) fn discard(app: &mut Tern, id: u64, key: u32) {
+	let Some((h, read)) = find(app, id, key).and_then(|t| t.handle.zip(t.read.as_ref())) else {
+		return;
+	};
+	if file::unsaved_text(app, h).is_some_and(|text| text == *read) {
+		file::discard_document(app, h);
 	}
 }
 
@@ -1024,7 +1043,7 @@ pub fn save(app: &mut Tern, id: u64, key: Option<u32>, as_new: bool) {
 pub fn save_to(app: &mut Tern, id: u64, key: u32, path: PathBuf) -> bool {
 	let Some((text, own, pending)) = find(app, id, key).filter(|t| t.loading.is_none()).map(|t| {
 		let own = t.handle.filter(|_| t.file.as_ref() == Some(&path));
-		(t.doc.borrow().text.to_string(), own, t.saving.as_ref().map(|s| s.handle))
+		(t.doc.borrow().text.snapshot(), own, t.saving.as_ref().map(|s| s.handle))
 	}) else {
 		return false;
 	};
@@ -1032,9 +1051,14 @@ pub fn save_to(app: &mut Tern, id: u64, key: u32, path: PathBuf) -> bool {
 		file::open_document(app, id, &FileRef { host: host_of(id), path: path.clone() }, true)
 	});
 	tracing::debug!(block = id, path = %path.display(), "SQL file saving");
-	file::replace_document(app, h, &text);
+	file::replace_document(app, h, &text.to_string());
 	file::save_document(app, h, None, None, false);
+	// A document that refuses changes keeps its text.
+	let wrote = own.is_some() && file::unsaved_text(app, h).is_some_and(|now| now == text);
 	if let Some(tab) = find_mut(app, id, key) {
+		if wrote {
+			tab.read = Some(text.snapshot());
+		}
 		tab.saving = Some(Saving { handle: h, path, text });
 	}
 	if let Some(old) = pending.filter(|old| *old != h) {
@@ -1070,6 +1094,10 @@ fn saved(app: &mut Tern, id: u64, key: u32, state: SaveState) {
 			if on_this_machine(host_of(id)) {
 				super::super::note_dir(app, &s.path);
 			}
+			if find(app, id, key).is_some_and(|t| t.handle != Some(s.handle)) {
+				// What the tab took from the old file is in the new one.
+				discard(app, id, key);
+			}
 			let seq = file::document(app, s.handle).map_or_default(|d| d.disk_seq);
 			let (close_now, old) = app
 				.stage
@@ -1085,7 +1113,8 @@ fn saved(app: &mut Tern, id: u64, key: u32, state: SaveState) {
 						tab.title = file_title(&s.path);
 						tab.file = Some(s.path.clone());
 						// Typing while it saved keeps the tab modified.
-						tab.modified = tab.doc.borrow().text != s.text.as_str();
+						tab.modified = tab.doc.borrow().text != s.text;
+						tab.read = Some(s.text);
 						tab.unwatched = false;
 						tab.disk_seq = seq;
 						tab.handle.replace(s.handle).filter(|h| *h != s.handle)
@@ -1862,7 +1891,7 @@ fn poll_load(app: &mut Tern, id: u64, key: u32) -> bool {
 			|| tr!("sqlite.execute_tabs.it_isn_t_text").into_owned(),
 			ToString::to_string,
 		)),
-		(Load::Ready, Some(text)) => Ok(text.to_string()),
+		(Load::Ready, Some(text)) => Ok(text),
 	};
 	if let Some(tab) = find_mut(app, id, key) {
 		tab.loading = None;
@@ -1876,9 +1905,10 @@ fn poll_load(app: &mut Tern, id: u64, key: u32) -> bool {
 				Loading::Project(at) => at,
 				Loading::Open | Loading::Reload => 0,
 			};
-			replace_text(app, id, key, &text, caret);
+			replace_text(app, id, key, &text.to_string(), caret);
 			if let Some(tab) = find_mut(app, id, key) {
 				tab.modified = false;
+				tab.read = Some(text.snapshot());
 			}
 		},
 		Err(e) => {

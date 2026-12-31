@@ -336,6 +336,61 @@ fn a_sleeping_screen_kept_over_a_reconnect_asks_for_its_images_again() {
 	}
 }
 
+/// A sleeping program's caption goes to its daemon behind the picture, as
+/// input any daemon passes on, and as an ordinary paste to a program that
+/// takes no bracketed ones.
+#[cfg(desktop)]
+#[test]
+fn a_sleeping_programs_caption_follows_its_picture() {
+	use stencil_term::{Inbox, Terminal};
+
+	use crate::daemon::{
+		client,
+		identity::Identity,
+		wire::{Request, VERSION},
+	};
+	for (modes, bracketed) in [("\x1b[?2004h\x1b[?5522h", true), ("\x1b[?5522h", false)] {
+		let (client, sent) = client::recording(VERSION, None);
+		let mut session =
+			Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+		session.attach(client.clone(), Welcome {
+			ids:      1,
+			layout:   None,
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		});
+		session.set_wake(stencil_thread::Wake::Noop);
+		let id = session.focus_id().unwrap();
+		let mut screen = stencil_term::Screen::new(80, 24);
+		screen.feed(modes.as_bytes());
+		let link = Asleep { pane: native(id), client, input: Default::default() };
+		let pane = session.pane_mut(id).unwrap();
+		pane.term = Some(Terminal::remote(screen, link, &Inbox::new()));
+		pane.hibernated = true;
+		sent.lock().clear();
+		session.paste_into(id, "", vec![("image/png".into(), vec![7, 8, 9])]);
+		session.paste_caption(id, "look");
+		let sent = sent.lock();
+		let [Request::Paste { text, flavors, .. }, caption] = sent.as_slice() else {
+			panic!("the picture, then its caption: {sent:?}");
+		};
+		assert!(text.is_empty() && flavors.len() == 1);
+		match caption {
+			Request::Input { pane, bytes } if bracketed => {
+				assert_eq!((*pane, bytes.as_ref()), (native(id), &b"\x1b[200~look\x1b[201~"[..]));
+			},
+			Request::Paste { pane, text, .. } if !bracketed => {
+				assert_eq!((*pane, text.as_str()), (native(id), "look"));
+			},
+			other => panic!("bracketed {bracketed}: {other:?}"),
+		}
+	}
+}
+
 /// A remote host whose connection drops says so unless its notices are
 /// off (that host's, or every host's); its status says it either way.
 #[test]
@@ -583,6 +638,188 @@ fn a_mirrored_browser_block_follows_sends_not_where_the_other_page_went() {
 	assert_eq!(page(&s), followed, "an older send never wins");
 }
 
+/// The daemon names the program in front of a pane, so an agent a script
+/// started takes prose while it runs, and the shell before and after it
+/// keys.
+#[cfg(unix)]
+#[test]
+fn an_agent_started_by_a_script_takes_prose_until_it_ends() {
+	use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+	use crate::program::Program;
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let script = |name: &str, body: &str| {
+		let path = dir.path().join(name);
+		std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
+		std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+	};
+	script("claude", "echo agent; read line");
+	script("work", "exec ./claude");
+	let mut s = attached(dir.path());
+	s.set_wake(stencil_thread::Wake::Noop);
+	let id = s.focus_id().expect("the first tab has a pane");
+	// Every question may go at once: document time runs far ahead.
+	let mut now = 0.0;
+	let mut reads = |s: &mut Session, prose: bool| {
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		loop {
+			s.poll();
+			now += 1.0e6;
+			s.follow_front(id, now, false);
+			let pane = s.pane(id).expect("the pane");
+			if pane.front_program().is_some() && Program::prompts_in_prose(pane) == prose {
+				return;
+			}
+			assert!(std::time::Instant::now() < deadline, "prose: {:?}", pane.front_program());
+			thread::sleep(Duration::from_millis(5));
+		}
+	};
+	let types = |s: &mut Session, text: &[u8]| {
+		let pane = s.pane_mut(id).expect("the pane");
+		pane.term.as_mut().expect("its terminal").write(text);
+	};
+	reads(&mut s, false);
+	types(&mut s, b"cd . && ./work\r");
+	reads(&mut s, true);
+	types(&mut s, b"\r");
+	reads(&mut s, false);
+}
+
+/// A question waits its turn while the screen only changes, but not when a
+/// program takes the alternate screen or the keyboard opens.
+#[test]
+fn the_program_in_front_is_asked_again_at_once_for_an_editor_or_the_keyboard() {
+	use stencil_term::{Inbox, Screen, Terminal};
+
+	use crate::session::tests::Played;
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	s.set_wake(stencil_thread::Wake::Noop);
+	let id = s.focus_id().expect("the first tab has a pane");
+	let shows = |s: &mut Session, outputs: &[&str]| {
+		let mut screen = Screen::new(80, 24);
+		for output in outputs {
+			screen.feed(output.as_bytes());
+		}
+		s.pane_mut(id).expect("the pane").term =
+			Some(Terminal::remote(screen, Played, &Inbox::new()));
+	};
+	let asks = |s: &mut Session, afresh: bool| {
+		let due = s.follow_front(id, 1.0, afresh);
+		let asked = s
+			.pane_mut(id)
+			.expect("the pane")
+			.front
+			.answer
+			.take()
+			.is_some();
+		(asked, due.is_some())
+	};
+	shows(&mut s, &["agent"]);
+	assert_eq!(asks(&mut s, false), (true, false));
+	assert_eq!(asks(&mut s, false), (false, false), "nothing changed");
+	assert_eq!(asks(&mut s, true), (true, false), "the keyboard opened");
+	shows(&mut s, &["agent", "more"]);
+	assert_eq!(asks(&mut s, false), (false, true), "output waits");
+	shows(&mut s, &["agent", "more", "\x1b[?1049h"]);
+	assert_eq!(asks(&mut s, false), (true, false), "an editor opened");
+}
+
+/// An HTML file's page and its source take each other's place under one id: the
+/// block comes back as whichever it showed, and another window follows it
+/// there, but not over text typed in this one.
+#[test]
+fn a_block_going_from_page_to_source_restores_and_is_followed() {
+	use crate::session::file::{FileRef, Where};
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	let file = FileRef::local(dir.path().join("index.html"));
+	let url = stencil_os::path::file_url(&file.path).expect("absolute");
+	let id = s.new_browser(&url, Where::Beside);
+	let shown = |s: &Session| {
+		let pane = s.pane(id).expect("the block");
+		(pane.file().map(|b| b.file.clone()), s.page_file(id))
+	};
+	let page = s.structure(LOCAL);
+	s.show_page_source(id, file.clone());
+	let source = s.structure(LOCAL);
+
+	for (structure, want) in
+		[(&page, (None, Some(file.clone()))), (&source, (Some(file.clone()), None))]
+	{
+		s.adopt(LOCAL, structure.clone(), Adopt::Update);
+		assert_eq!(shown(&s), want, "followed");
+		let mut fresh = attached(dir.path());
+		fresh.adopt(LOCAL, structure.clone(), Adopt::Update);
+		assert_eq!(shown(&fresh), want, "restored");
+	}
+
+	s.set_file_dirty(id, true);
+	s.adopt(LOCAL, page, Adopt::Update);
+	assert_eq!(shown(&s), (Some(file), None), "unsaved text stays");
+}
+
+/// A file block that became its viewer or page stays that when another
+/// window's structure from before comes in first; one where the other window
+/// changed what the block shows is followed.
+#[test]
+fn a_viewer_bound_since_outlives_a_structure_from_before() {
+	use crate::session::{
+		Body,
+		file::{FileRef, Open, Where},
+		layout_sync::rebase,
+		notebook::NotebookBlock,
+	};
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	let open = |s: &mut Session, name: &str| {
+		let file = FileRef::local(dir.path().join(name));
+		s.open_file(&Open::new(file, Where::Beside))
+			.expect("opens")
+			.id
+	};
+	let (notebook, page) = (open(&mut s, "a.ipynb"), open(&mut s, "b.html"));
+	let kept = s.structure(LOCAL);
+	let html = FileRef::local(dir.path().join("b.html"));
+	let url = stencil_os::path::file_url(&html.path).expect("absolute");
+	let ipynb = dir.path().join("a.ipynb");
+	s.bind_file_body(notebook, Body::Notebook(Box::new(NotebookBlock::new(ipynb))));
+	s.bind_file_body(page, Body::Browser(Tabs::new(Page::new(url))));
+	let bound = |s: &Session| {
+		let notebook = s.pane(notebook).is_some_and(|p| p.notebook().is_some());
+		(notebook, s.page_file(page))
+	};
+
+	let mine = s.structure(LOCAL);
+	s.adopt(LOCAL, rebase(&kept, &mine, kept.clone()), Adopt::Update);
+	assert_eq!(bound(&s), (true, Some(html.clone())));
+	// Nor does one where the other window only scrolled the source.
+	let mut scrolled = kept.clone();
+	for file in scrolled.panes.iter_mut().filter_map(|p| p.file.as_mut()) {
+		file.top = 5;
+	}
+	s.adopt(LOCAL, rebase(&kept, &mine, scrolled), Adopt::Update);
+	assert_eq!(bound(&s), (true, Some(html.clone())));
+	// Even as it is, it turns no viewer back.
+	s.adopt(LOCAL, kept, Adopt::Update);
+	assert!(bound(&s).0);
+
+	// The other window went to the page's source, from the page both showed.
+	s.adopt(LOCAL, mine.clone(), Adopt::Update);
+	let mut other = attached(dir.path());
+	other.adopt(LOCAL, mine.clone(), Adopt::Update);
+	other.show_page_source(page, html.clone());
+	let theirs = other.structure(LOCAL);
+	let now = s.structure(LOCAL);
+	s.adopt(LOCAL, rebase(&mine, &now, theirs), Adopt::Update);
+	assert_eq!(bound(&s), (true, None));
+	assert_eq!(s.pane(page).and_then(Pane::file).map(|b| b.file.clone()), Some(html));
+}
+
 #[test]
 fn adopting_keeps_session_keys_and_keys_older_sessions() {
 	let dir = tempfile::tempdir().expect("tmp");
@@ -605,6 +842,22 @@ fn adopting_keeps_session_keys_and_keys_older_sessions() {
 	assert!(fresh.len() == 32 && fresh != key);
 	let published = s.structure(LOCAL);
 	assert!(published.spaces.iter().all(|x| !x.key.is_empty()));
+}
+
+#[test]
+fn a_terminal_glimpse_restores_hidden_with_the_same_shell() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	let owner = s.focus_id().expect("the tab's block");
+	s.toggle_terminal_glimpse();
+	let terminal = s.focus_id().expect("a terminal Glimpse has focus");
+	let saved = s.structure(LOCAL);
+	s.adopt(LOCAL, saved, Adopt::Show(Show::Saved));
+	assert_eq!(s.focus_id(), Some(owner), "the original block has focus on restore");
+	assert!(s.glimpse().is_none(), "the Glimpse is not presented on restore");
+	s.toggle_terminal_glimpse();
+	assert_eq!(s.glimpse().expect("the shell comes back").pane, terminal);
+	assert_eq!(s.focus_id(), Some(terminal));
 }
 
 /// A safe start (#113): a saved structure one of whose panes panics as
@@ -661,8 +914,14 @@ fn a_pane_whose_restore_panics_is_skipped_and_the_others_restore() {
 fn a_session_whose_only_pane_fails_to_restore_keeps_a_fresh_tab() {
 	let dir = tempfile::tempdir().expect("tmp");
 	let mut s = attached(dir.path());
+	let foreground = s.space;
+	s.set_session_start_folder(foreground, &dir.path().to_string_lossy());
 	let space = s.new_space(Some(String::from("solo")));
 	let only = s.focus_id().expect("its first tab has a pane");
+	let project = dir.path().join("project");
+	std::fs::create_dir(&project).expect("project");
+	s.set_session_start_folder(space, &project.to_string_lossy());
+	s.switch_space(foreground);
 	let saved = s.structure(LOCAL);
 
 	crate::unwind::trip("adopt", only);
@@ -672,7 +931,7 @@ fn a_session_whose_only_pane_fails_to_restore_keeps_a_fresh_tab() {
 	let tabs: Vec<&Tab> = s.tabs.iter().filter(|t| t.space == space).collect();
 	assert_eq!(tabs.len(), 1, "a fresh tab in place of the closed one");
 	assert!(!tabs[0].root.leaves().contains(&only));
-	assert!(s.pane(tabs[0].focus).is_some(), "its pane exists");
+	assert_eq!(s.pane(tabs[0].focus).expect("replacement pane").dir.path, project);
 	let published = s.structure(LOCAL);
 	for x in &published.spaces {
 		assert!(
@@ -716,6 +975,7 @@ fn stopping_the_daemon_spares_only_resting_panes() {
 		title:            String::new(),
 		followed:         false,
 		omp_session_file: None,
+		acp_session:      None,
 		quiet_ms:         0,
 		working:          false,
 		hibernated:       false,
@@ -798,6 +1058,7 @@ fn a_move_buffered_before_an_outage_gives_way_to_the_inspection_after_it() {
 			title: String::new(),
 			followed: false,
 			omp_session_file: None,
+			acp_session: None,
 			quiet_ms: 0,
 			working: false,
 			hibernated: false,
@@ -1329,6 +1590,31 @@ fn tab_colors_round_trip_and_older_tabs_read_uncolored() {
 	assert_eq!(tab.color, None);
 }
 
+#[test]
+fn session_colors_round_trip_and_older_sessions_read_uncolored() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	let first = s.space;
+	let second = s.new_space(Some(String::from("prod")));
+	s.color_space(first, Some(TabColor::Teal));
+	let json = serde_json::to_string(&s.structure(LOCAL)).expect("structure serializes");
+	let back: Structure = serde_json::from_str(&json).expect("structure parses");
+	let colors: Vec<Option<TabColor>> = back.spaces.iter().map(|sp| sp.color).collect();
+	assert_eq!(colors, [Some(TabColor::Teal), None]);
+	assert_eq!(back.spaces[1].id, second);
+
+	// Re-adopting after local state changes restores the persisted colors.
+	s.color_space(first, None);
+	s.color_space(second, Some(TabColor::Red));
+	s.adopt(LOCAL, back, Adopt::Update);
+	assert_eq!(s.space_of(first).and_then(|sp| sp.color), Some(TabColor::Teal));
+	assert_eq!(s.space_of(second).and_then(|sp| sp.color), None);
+
+	let old = r#"{"id":1,"name":"work"}"#;
+	let space: SavedSpace = serde_json::from_str(old).expect("an older session parses");
+	assert_eq!(space.color, None);
+}
+
 /// A tab's resource ceilings outlive the window in its structure (the
 /// daemon's scripts split under them); an unlimited tab writes none, and
 /// older tabs read unlimited.
@@ -1406,6 +1692,34 @@ fn project_name_remains_shared_after_reopen_but_legacy_names_stay_independent() 
 	s.name_tab(tab, Some("Books"));
 	assert_eq!(s.current_space().name, "Old projects");
 	assert_eq!(s.tab_title(s.tab_by_id(tab).unwrap()), "Books");
+}
+
+#[test]
+fn a_restored_empty_session_starts_tabs_in_its_saved_folder() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	s.settings.new_tabs = crate::settings::TabDir::Home;
+	s.settings.close_empty_sessions = false;
+	let empty = s.space;
+	assert!(s.set_session_start_folder(empty, "~/project with spaces"));
+	s.close_tab(s.nav.active);
+	let json = serde_json::to_string(&s.structure(LOCAL)).expect("save the layout");
+
+	let home = tempfile::tempdir().expect("home on reopen");
+	let project = home.path().join("project with spaces");
+	std::fs::write(&project, b"not a directory").unwrap();
+	s.user_home = home.path().to_owned();
+	let saved = serde_json::from_str(&json).expect("read the layout");
+	s.adopt(LOCAL, saved, Adopt::Show(Show::Saved));
+	assert_eq!(s.space, empty);
+	assert!(s.tab().is_none());
+	// A regular file falls back to home without erasing the saved choice.
+	s.new_tab();
+	assert_eq!(s.focused().unwrap().dir.path, home.path());
+	std::fs::remove_file(&project).unwrap();
+	std::fs::create_dir(&project).unwrap();
+	s.new_tab();
+	assert_eq!(s.focused().unwrap().dir.path, project);
 }
 
 #[test]
@@ -2486,15 +2800,17 @@ fn a_window_that_showed_a_remote_session_gets_one_here_only_if_that_host_fails()
 	// stays here.
 	let remote = tagged(host, 1);
 	s.spaces.push(Space {
-		id:         remote,
-		name:       String::from("work"),
-		shared_tab: None,
-		key:        String::new(),
-		locked:     false,
-		folded:     false,
-		note:       None,
-		park:       Park::default(),
-		protected:  Vec::new(),
+		id:           remote,
+		name:         String::from("work"),
+		color:        None,
+		shared_tab:   None,
+		key:          String::new(),
+		start_folder: None,
+		locked:       false,
+		folded:       false,
+		note:         None,
+		park:         Park::default(),
+		protected:    Vec::new(),
 	});
 	s.switch_space(remote);
 	s.set_host_state(host, HostState::Connected);
@@ -2778,28 +3094,30 @@ fn attach_keeps_scrollback_that_arrives_before_a_snapshot_installs() {
 /// ([`crate::session::exits`]).
 #[cfg(desktop)]
 pub(in crate::session) mod failures {
-	use std::{thread, time::Duration};
+	use std::{sync::Arc, thread, time::Duration};
 
 	use bytes::Bytes;
+	use parking_lot::Mutex;
 
 	use crate::{
 		daemon::{
 			client::{self, Client, Welcome},
 			identity::Identity,
-			wire::{Reply, VERSION},
+			wire::{Reply, Request, VERSION},
 		},
-		plugins::cx::agents,
-		session::{Alert, Session, hosts},
+		inbox::{Entry, Kind},
+		plugins::{Event, TurnEnd, cx::agents},
+		session::{Alert, Pane, Session, hosts},
 		settings::Settings,
 	};
 
 	/// A host's daemon as a window hears it: run `run`, with a pane out of
 	/// sight, whose program fails, and one in front.
 	pub(in crate::session) struct Host {
-		client: Client,
-		run:    u64,
+		pub(in crate::session) client: Client,
+		run: u64,
 		/// The daemon's id of the pane out of sight.
-		pane:   u64,
+		pub(in crate::session) pane: u64,
 		layout: String,
 	}
 
@@ -2881,6 +3199,43 @@ pub(in crate::session) mod failures {
 			s.poll();
 		}
 
+		/// The host is lost for good.
+		pub(in crate::session) fn lost(&self, s: &mut Session) {
+			self.client.lose();
+			s.poll();
+		}
+
+		/// The host of pane `id`, lost before, is attached again; it has sent no
+		/// screen yet.
+		pub(in crate::session) fn comes_back(&self, s: &mut Session, id: u64) -> Self {
+			let back = self.relaunched();
+			s.attach_host(hosts::host_of(id), back.client.clone(), back.welcome());
+			s.poll();
+			back
+		}
+
+		/// The daemon says that the pane sleeps, out of sight.
+		pub(in crate::session) fn sleeps(&self, s: &mut Session) {
+			self.client.hear(Reply::Hibernated {
+				pane:             self.pane,
+				snapshot:         1,
+				title:            String::new(),
+				cwd:              String::new(),
+				cols:             80,
+				rows:             24,
+				omp_session_file: None,
+				keep_awake:       false,
+				header:           Bytes::new(),
+				tail_screen:      Bytes::new(),
+				tail_chunks:      0,
+				loaded_chunks:    Vec::new(),
+				wake_error:       None,
+				instance:         1,
+				history_lines:    0,
+			});
+			s.poll();
+		}
+
 		/// The daemon dropped the pane's block and could not start another.
 		pub(in crate::session) fn fails_to_restart(&self, s: &mut Session) {
 			self.client.hear(Reply::Failed {
@@ -2924,6 +3279,676 @@ pub(in crate::session) mod failures {
 		}
 		assert_eq!((told(&s, id), s.inbox.next()), (1, next));
 		assert_eq!(s.pane(id).and_then(|p| p.exited), Some(2), "the pane still says so");
+	}
+
+	/// The text of a lost host's pane is no exit, and the screen the host
+	/// sends again takes its place.
+	#[test]
+	fn a_lost_hosts_text_stays_until_its_screen_comes_again() {
+		let host = Host::new(7);
+		let mut s = window();
+		let id = host.attach(&mut s, "me@box");
+		host.connects(&mut s, 1, None);
+		let term = s.pane_mut(id).and_then(|p| p.term.as_mut());
+		term.unwrap().screen_mut().feed(b"still here\r\n");
+		let toasts = told(&s, id);
+		// Nothing polled for a minute as its clocks counted on.
+		s.clock_origin = web_time::Instant::now().checked_sub(Duration::from_secs(60));
+		host.lost(&mut s);
+		let pane = s.pane(id).expect("it stays");
+		assert!(pane.term.is_none() && !pane.alive(), "its program is lost");
+		let text = |pane: &crate::session::Pane| {
+			let kept = pane.ended.as_ref();
+			kept.map(|term| term.screen().scrollback_text().trim_end().to_owned())
+		};
+		assert_eq!(text(pane).as_deref(), Some("still here"), "its text stays");
+		let clock = pane.ended.as_ref().unwrap().screen().surface_clock();
+		assert!(clock >= 60_000, "its clocks stop at the loss, not at the last poll: {clock}");
+		assert_eq!((pane.exited, told(&s, id)), (None, toasts), "no exit is told");
+		assert!(!listed(&s, id) && !pane.runs_program());
+
+		let back = host.comes_back(&mut s, id);
+		let pane = s.pane(id).expect("it stays");
+		assert_eq!(text(pane).as_deref(), Some("still here"), "until the screen came");
+		back.connects(&mut s, 1, None);
+		let pane = s.pane(id).expect("it stays");
+		assert!(pane.term.is_some() && pane.ended.is_none() && pane.alive());
+	}
+
+	/// The prompts Tern drew in the text of a lost host or an exited shell
+	/// follow the theme, as a running shell's do.
+	#[test]
+	fn prompts_in_text_that_stays_follow_the_theme() {
+		use stencil_color::Rgb8;
+		use stencil_term::{Config, PromptConfig, PromptStyle, Screen, Theme};
+
+		let light = Theme {
+			foreground: Rgb8::new(0x20, 0x20, 0x20),
+			background: Rgb8::new(0xff, 0xff, 0xff),
+			..Theme::default()
+		};
+		let draw = |screen: &mut Screen| {
+			screen.set_prompt_config(PromptConfig {
+				style: PromptStyle::Lean,
+				..PromptConfig::default()
+			});
+			screen.feed(
+				b"\x1b_npp;s;{\"status\":0,\"env\":{\"HOME\":\"/home/u\"}}\x1b\\\x1b]133;A\x07  \x1b]133;B\x07",
+			);
+		};
+		let bars = |screen: &Screen| {
+			let bars = screen.prompt_bars().into_iter();
+			bars.map(|(_, row)| row.bar).collect::<Vec<_>>()
+		};
+		let mut fresh = Screen::with_config(80, 24, Config { theme: light, ..Config::default() });
+		draw(&mut fresh);
+		assert!(!bars(&fresh).is_empty(), "a prompt is drawn");
+		for lost in [true, false] {
+			let host = Host::new(7);
+			let mut s = window();
+			let id = host.attach(&mut s, "me@box");
+			host.connects(&mut s, 1, None);
+			let pane = s.pane_mut(id).unwrap();
+			draw(pane.term.as_mut().unwrap().screen_mut());
+			if lost {
+				host.lost(&mut s);
+			} else {
+				pane.ended = pane.term.take();
+			}
+			s.set_colors(light);
+			let text = s.pane(id).unwrap().ended.as_ref().unwrap();
+			assert_eq!(bars(text.screen()), bars(&fresh), "lost={lost}");
+		}
+	}
+
+	/// No progress bar goes on over the text of a lost host.
+	#[test]
+	fn a_lost_hosts_text_shows_no_progress() {
+		let host = Host::new(7);
+		let mut s = window();
+		let id = host.attach(&mut s, "me@box");
+		host.connects(&mut s, 1, None);
+		let term = s.pane_mut(id).and_then(|p| p.term.as_mut());
+		term.unwrap().screen_mut().feed(b"\x1b]9;4;3\x07");
+		s.poll();
+		assert!(s.pane(id).unwrap().progress().is_some());
+		host.lost(&mut s);
+		let pane = s.pane(id).unwrap();
+		assert!(pane.ended.is_some());
+		assert_eq!(pane.progress(), None);
+	}
+
+	/// A window on a remote host whose requests are kept.
+	pub(in crate::session) struct Watched {
+		pub(in crate::session) s: Session,
+		pub(in crate::session) host: Host,
+		sent: Arc<Mutex<Vec<Request>>>,
+		/// The window's id of the host's pane.
+		pub(in crate::session) id: u64,
+	}
+
+	impl Watched {
+		/// The host attached; no screen of its pane came yet.
+		fn attached() -> Self {
+			let (client, sent) = client::recording(VERSION, None);
+			let host = Host { client, ..Host::new(7) };
+			let mut s = window();
+			s.set_wake(stencil_thread::Wake::Noop);
+			let id = host.attach(&mut s, "me@box");
+			Self { s, host, sent, id }
+		}
+
+		/// Its pane is in sync and shows `still here`.
+		pub(in crate::session) fn synced() -> Self {
+			let mut w = Self::attached();
+			w.host.connects(&mut w.s, 1, None);
+			w.answer(false);
+			let term = w.s.pane_mut(w.id).and_then(|p| p.term.as_mut());
+			term.expect("it runs").screen_mut().feed(b"still here");
+			w
+		}
+
+		/// The daemon answers a sync of the pane: in sync, or `gone`.
+		pub(in crate::session) fn answer(&self, gone: bool) {
+			self.host.client.hear(Reply::Synced {
+				pane: self.host.pane,
+				seq: 0,
+				lines: 0,
+				replayed: false,
+				gone,
+				generation: 0,
+				child_pid: None,
+			});
+		}
+
+		/// The pane's screen comes, of restart `restart_id` (0: of none).
+		fn screen(&self, restart_id: u64) {
+			let screen = stencil_term::Screen::with_config(80, 24, stencil_term::Config::default());
+			self.host.client.hear(Reply::Snapshot {
+				pane: self.host.pane,
+				cols: 80,
+				rows: 24,
+				exited: None,
+				keep_open: true,
+				screen: Bytes::from(screen.save()),
+				instance: 1,
+				restart_id,
+			});
+		}
+
+		/// The daemon lists no pane, in its run `epoch`.
+		fn lists_none(&self, epoch: u64) {
+			self
+				.host
+				.client
+				.hear(Reply::Panes { epoch, panes: Vec::new() });
+		}
+
+		/// The dropped link reaches a daemon that does not run the pane, and
+		/// the window asks for it.
+		pub(in crate::session) fn reconnects_without_it(&self) {
+			self.host.client.reconnects(VERSION);
+			self.asked();
+			self.lists_none(8);
+			assert!(self.asked(), "the daemon is asked");
+		}
+
+		/// Whether the window asked for the pane's screen since the last call.
+		pub(in crate::session) fn asked(&self) -> bool {
+			std::mem::take(&mut *self.sent.lock())
+				.iter()
+				.any(|r| matches!(r, Request::Sync { pane, .. } if *pane == self.host.pane))
+		}
+
+		/// The user restarts the pane; the request's id.
+		pub(in crate::session) fn restarts(&mut self) -> u64 {
+			self.s.restart(self.id);
+			let restart = self.sent.lock().iter().find_map(|r| match r {
+				Request::RestartPane { id, .. } => Some(*id),
+				_ => None,
+			});
+			restart.expect("a restart goes out")
+		}
+
+		/// The pane falls asleep, and this window wakes it.
+		#[track_caller]
+		fn wakes(&mut self) {
+			self.host.sleeps(&mut self.s);
+			assert!(self.pane().hibernated);
+			self.s.wake_pane(self.id);
+			let woken =
+				|r: &Request| matches!(r, Request::Wake { pane, .. } if *pane == self.host.pane);
+			assert!(self.sent.lock().iter().any(woken), "the daemon is asked to wake it");
+		}
+
+		pub(in crate::session) fn pane(&self) -> &Pane {
+			self.s.pane(self.id).expect("it stays")
+		}
+
+		/// The pane says that its session is gone, takes no keys and nothing
+		/// starts in it by itself.
+		#[track_caller]
+		fn ended(&self) {
+			let pane = self.pane();
+			assert!(pane.term.is_none() && !pane.alive(), "nothing takes keys");
+			assert_eq!(pane.error.as_deref(), Some("The session is gone"));
+			assert_eq!(pane.exited, None, "no exit");
+			let spawned = |r: &Request| matches!(r, Request::Spawn(_));
+			assert!(!self.sent.lock().iter().any(spawned), "nothing starts by itself");
+		}
+
+		/// [`Self::ended`], and its last text stays to be read.
+		#[track_caller]
+		pub(in crate::session) fn ended_with_text(&mut self) {
+			self.ended();
+			self.keeps_its_text();
+		}
+
+		/// Its last text is there to be read.
+		#[track_caller]
+		pub(in crate::session) fn keeps_its_text(&mut self) {
+			assert!(self.pane().keeps_text());
+			let kept = self.s.pane_mut(self.id).and_then(|p| p.navigable_mut());
+			let text = kept.expect("its text").screen().scrollback_text();
+			assert!(text.contains("still here"));
+		}
+
+		/// The new program of restart `restart_id` runs, and the window takes
+		/// its screen.
+		pub(in crate::session) fn restarted(&mut self, restart_id: u64) {
+			self.screen(restart_id);
+			self.answer(false);
+			for _ in 0..200 {
+				self.s.poll();
+				if !self.host.client.screen_waits(self.host.pane) {
+					break;
+				}
+				thread::sleep(Duration::from_millis(5));
+			}
+		}
+	}
+
+	/// A reconnect to a daemon that does not run the pane ends it, once the
+	/// daemon says so: until then, and for one just started, it stays. Its
+	/// last text stays after that.
+	#[test]
+	fn a_pane_its_daemon_no_longer_runs_ends_on_its_word() {
+		let mut w = Watched::synced();
+		w.asked();
+		// In sync on this connection: a list sent before it says nothing.
+		w.lists_none(7);
+		w.s.poll();
+		assert!(!w.asked() && w.pane().term.is_some() && w.pane().alive());
+
+		w.host.client.drops();
+		w.reconnects_without_it();
+		w.s.poll();
+		assert!(w.pane().term.is_some() && w.pane().alive(), "not ended yet");
+		w.answer(true);
+		w.s.poll();
+		w.ended_with_text();
+		// Keys typed at its text go nowhere.
+		let kept = w.s.pane_mut(w.id).and_then(|p| p.navigable_mut());
+		kept.expect("its text").write(b"typed");
+		let typed = |r: &Request| matches!(r, Request::Input { .. });
+		assert!(!w.sent.lock().iter().any(typed), "nothing is typed");
+	}
+
+	/// A pane the user restarted before the old answer came, or before the
+	/// window took it, keeps its mirror until the new program's screen comes,
+	/// and starts afresh with it.
+	#[test]
+	fn an_old_answer_does_not_end_a_restarted_pane() {
+		for restarted_first in [true, false] {
+			let mut w = Watched::synced();
+			w.host.client.drops();
+			w.reconnects_without_it();
+			w.s.pane_mut(w.id).expect("the pane").agent.pending = true;
+			let restart = if restarted_first {
+				let restart = w.restarts();
+				w.answer(true);
+				restart
+			} else {
+				w.answer(true);
+				w.restarts()
+			};
+			w.s.poll();
+			let pane = w.pane();
+			assert!(pane.term.is_some() && pane.alive(), "its restart is under way");
+			assert_eq!(pane.restart_id, Some(restart));
+
+			w.restarted(restart);
+			let pane = w.pane();
+			assert!(pane.term.is_some() && pane.alive() && pane.restart_id.is_none());
+			assert!(!pane.agent.pending, "nothing of the last program carries over");
+		}
+	}
+
+	/// Another window started the pane again before this one took the answer:
+	/// its new screen replaces the old without the pane ending between.
+	#[test]
+	fn a_new_screen_after_the_answer_keeps_the_pane() {
+		let mut w = Watched::synced();
+		w.host.client.drops();
+		w.reconnects_without_it();
+		w.answer(true);
+		w.screen(0);
+		w.answer(false);
+		w.s.poll();
+		let pane = w.pane();
+		assert!(pane.term.is_some() && pane.alive() && !pane.keeps_text(), "until it is read");
+	}
+
+	/// A restart that fails after the old answer leaves nothing running: the
+	/// daemon is asked again, and its answer ends the pane.
+	#[test]
+	fn a_failed_restart_of_a_gone_pane_ends_it() {
+		let mut w = Watched::synced();
+		w.host.client.drops();
+		w.reconnects_without_it();
+		let restart_id = w.restarts();
+		w.answer(true);
+		w.asked();
+		w.host.client.hear(Reply::Failed {
+			pane: w.host.pane,
+			error: String::from("no such program"),
+			terminal: false,
+			restart_id,
+		});
+		assert!(w.asked(), "the daemon is asked again");
+		w.answer(true);
+		w.s.poll();
+		w.ended_with_text();
+	}
+
+	/// A restart asked for while the link was down never reaches the daemon:
+	/// it holds up no answer and fails with it, once, also in a pane that was
+	/// gone before. Started from another window, the pane sleeps and wakes.
+	#[test]
+	fn a_restart_during_an_outage_does_not_keep_a_gone_pane() {
+		for gone_before in [true, false] {
+			let mut w = Watched::synced();
+			w.host.client.drops();
+			if gone_before {
+				w.reconnects_without_it();
+				w.answer(true);
+				w.s.poll();
+				w.ended_with_text();
+				w.host.client.drops();
+			}
+			w.s.poll();
+			let toasts = told(&w.s, w.id);
+			w.restarts();
+			w.reconnects_without_it();
+			w.answer(true);
+			w.s.poll();
+			w.ended_with_text();
+			assert_eq!(w.pane().restart_id, None, "no restart is under way");
+			assert_eq!(told(&w.s, w.id), toasts + 1, "it says that nothing started");
+			w.host.client.drops();
+			w.s.poll();
+			w.ended_with_text();
+			assert_eq!(told(&w.s, w.id), toasts + 1, "once");
+
+			w.host.client.reconnects(VERSION);
+			w.restarted(0);
+			assert!(w.pane().term.is_some() && w.pane().alive());
+			w.wakes();
+		}
+	}
+
+	/// Another window started the pane again before this one took the answer:
+	/// the restart that never went out is not left under way.
+	#[test]
+	fn a_new_screen_after_the_answer_ends_a_restart_that_never_went_out() {
+		let mut w = Watched::synced();
+		w.host.client.drops();
+		w.s.poll();
+		w.restarts();
+		w.reconnects_without_it();
+		w.answer(true);
+		w.restarted(0);
+		let pane = w.pane();
+		assert!(pane.term.is_some() && pane.alive() && pane.restart_id.is_none());
+		w.wakes();
+	}
+
+	/// A Retry pressed again before the window took the answer is under way:
+	/// the failure of the one that never went out does not end it.
+	#[test]
+	fn a_restart_that_never_went_out_does_not_end_the_next() {
+		let mut w = Watched::synced();
+		w.host.client.drops();
+		w.s.poll();
+		w.restarts();
+		w.reconnects_without_it();
+		w.answer(true);
+		w.asked();
+		let restart = w.restarts();
+		w.s.poll();
+		let pane = w.pane();
+		assert!(pane.term.is_some() && pane.alive(), "its restart is under way");
+		assert_eq!(pane.restart_id, Some(restart));
+	}
+
+	/// No program is left to put to sleep in a gone pane. One another window
+	/// started there says itself whether it can.
+	#[test]
+	fn a_gone_pane_offers_no_sleep() {
+		for started_again in [false, true] {
+			let mut w = Watched::synced();
+			w.host.client.hear(Reply::SleepState {
+				pane:       w.host.pane,
+				can_sleep:  true,
+				keep_awake: false,
+			});
+			w.s.poll();
+			assert!(w.s.sleep_commands(w.pane()), "it runs a program that can sleep");
+
+			w.host.client.drops();
+			w.reconnects_without_it();
+			w.answer(true);
+			if started_again {
+				w.restarted(0);
+				assert!(w.pane().alive());
+			} else {
+				w.s.poll();
+				w.ended_with_text();
+			}
+			assert!(!w.s.sleep_commands(w.pane()));
+		}
+	}
+
+	/// A screen the last connection sent and the window has yet to take does
+	/// not bring back a pane that is gone, shown before or not.
+	#[test]
+	fn a_leftover_screen_does_not_revive_a_gone_pane() {
+		for shown in [true, false] {
+			let mut w = if shown {
+				Watched::synced()
+			} else {
+				let w = Watched::attached();
+				let panes = vec![w.host.pane];
+				w.host.client.hear(Reply::Panes { epoch: 7, panes });
+				w
+			};
+			w.screen(0);
+			w.answer(false);
+			w.host.client.drops();
+			w.reconnects_without_it();
+			w.answer(true);
+			for _ in 0..3 {
+				w.s.poll();
+				if shown {
+					w.ended_with_text();
+				} else {
+					w.ended();
+				}
+			}
+		}
+	}
+
+	/// The link dropping before the window took the answer does not lose it.
+	#[test]
+	fn a_drop_right_after_the_answer_still_ends_the_pane() {
+		let mut w = Watched::synced();
+		w.host.client.drops();
+		w.reconnects_without_it();
+		w.answer(true);
+		w.host.client.drops();
+		w.s.poll();
+		w.ended_with_text();
+	}
+
+	/// An older daemon counts the programs of a pane started again under a
+	/// gone one's id from 1: the window takes the new one's screen, and tells
+	/// of its failure as of any other.
+	#[test]
+	fn a_program_started_in_a_gone_pane_may_count_from_one() {
+		for failed in [false, true] {
+			let mut w = Watched::synced();
+			let exits = |w: &mut Watched| {
+				w.host
+					.client
+					.hear(Reply::Exited { pane: w.host.pane, status: 2 });
+				w.s.poll();
+				told(&w.s, w.id)
+			};
+			if failed {
+				assert_eq!(exits(&mut w), 1);
+			} else {
+				w.host.connects(&mut w.s, 2, None);
+			}
+			w.host.client.drops();
+			w.host.client.reconnects(VERSION);
+			w.asked();
+			// The same run of the daemon.
+			w.lists_none(7);
+			assert!(w.asked(), "the daemon is asked");
+			w.answer(true);
+			w.s.poll();
+			let before = told(&w.s, w.id);
+
+			let restart = w.restarts();
+			w.restarted(restart);
+			let pane = w.pane();
+			assert!(pane.term.is_some() && pane.alive() && !pane.keeps_text());
+			assert_eq!(exits(&mut w), before + 1);
+		}
+	}
+
+	/// So may one restarted after the link came back, before the daemon said
+	/// that the old program is gone.
+	#[test]
+	fn a_program_restarted_before_the_gone_answer_may_count_from_one() {
+		let mut w = Watched::synced();
+		w.host.connects(&mut w.s, 2, None);
+		w.host.client.drops();
+		w.host.client.reconnects(VERSION);
+		w.asked();
+		// The same run of the daemon.
+		w.lists_none(7);
+		assert!(w.asked(), "the daemon is asked");
+		let restart = w.restarts();
+		w.answer(true);
+		w.s.poll();
+		assert_eq!(w.pane().restart_id, Some(restart), "its restart is under way");
+
+		w.restarted(restart);
+		let pane = w.pane();
+		assert!(pane.term.is_some() && pane.alive() && !pane.keeps_text());
+		assert_eq!(pane.restart_id, None, "the new program's screen is taken");
+	}
+
+	/// A Retry of a gone pane that fails, because the link drops or the
+	/// daemon says so, leaves its text: nothing replaced it. The next Retry's
+	/// screen does.
+	#[test]
+	fn a_failed_retry_keeps_a_gone_panes_text() {
+		for dropped in [true, false] {
+			let mut w = Watched::synced();
+			w.host.client.drops();
+			w.reconnects_without_it();
+			w.answer(true);
+			w.s.poll();
+			w.ended_with_text();
+
+			let restart_id = w.restarts();
+			let error = if dropped {
+				w.host.client.drops();
+				"the connection dropped"
+			} else {
+				w.host.client.hear(Reply::Failed {
+					pane: w.host.pane,
+					error: String::from("no such program"),
+					terminal: false,
+					restart_id,
+				});
+				"no such program"
+			};
+			w.s.poll();
+			w.keeps_its_text();
+			let pane = w.pane();
+			assert!(pane.term.is_none() && !pane.alive() && pane.restart_id.is_none());
+			assert_eq!(pane.error.as_deref(), Some(error), "its card offers Retry");
+
+			if dropped {
+				w.reconnects_without_it();
+			}
+			w.answer(true);
+			w.s.poll();
+			w.keeps_its_text();
+
+			w.asked();
+			let restart = w.restarts();
+			w.restarted(restart);
+			let pane = w.pane();
+			assert!(pane.term.is_some() && pane.alive() && !pane.keeps_text());
+		}
+	}
+
+	/// A gone pane shows no work under way and waits for nobody. One whose
+	/// host is lost may still run there: that it waits for the user stands.
+	#[test]
+	fn only_a_gone_pane_ends_what_its_program_was_doing() {
+		for gone in [true, false] {
+			let mut w = Watched::synced();
+			let term = w.s.pane_mut(w.id).and_then(|p| p.term.as_mut());
+			// Paused at 30 percent: it waits for the user.
+			term
+				.expect("it runs")
+				.screen_mut()
+				.feed(b"\x1b]9;4;4;30\x07");
+			w.s.poll();
+			let doing = |w: &Watched| {
+				let waits = |e: &Entry| e.pane == w.id && e.kind() == Kind::StatusWait;
+				(w.pane().signals.progress.is_some(), w.s.inbox.entries().iter().any(waits))
+			};
+			assert_eq!(doing(&w), (true, true));
+
+			w.host.client.drops();
+			w.s.poll();
+			assert_eq!(doing(&w), (true, true), "the link may come back");
+			if gone {
+				w.reconnects_without_it();
+				w.answer(true);
+				w.s.poll();
+				w.ended_with_text();
+				assert_eq!(w.pane().progress(), None);
+				assert_eq!(doing(&w), (false, false));
+			} else {
+				w.host.lost(&mut w.s);
+				assert!(w.pane().keeps_text());
+				assert_eq!(doing(&w), (false, true), "the host may come back");
+			}
+		}
+	}
+
+	/// Plugins and Carly's watches hear once that an agent ended with its
+	/// pane, not again as the pane closes. One whose program had exited was
+	/// told of then, and a shell is no agent.
+	#[test]
+	fn an_agent_whose_pane_is_gone_is_told_of_once() {
+		// What runs in the pane: an agent block's command, or a command line
+		// at its shell's prompt.
+		for (block, line, exited) in
+			[(true, "", false), (false, "omp", false), (true, "", true), (false, "make", false)]
+		{
+			let mut w = Watched::synced();
+			let pane = w.s.pane_mut(w.id).expect("the pane");
+			pane.agent.command = block.then(|| String::from("omp"));
+			if !line.is_empty() {
+				let started = format!("\x1b]133;A\x07$ \x1b]133;C;cmdline={line}\x07");
+				let term = pane.term.as_mut().expect("it runs");
+				term.screen_mut().feed(started.as_bytes());
+			}
+			w.s.poll();
+			let agent = block || line == "omp";
+			assert_eq!(w.pane().is_agent(), agent);
+			if exited {
+				let exit = Reply::Exited { pane: w.host.pane, status: 2 };
+				w.host.client.hear(exit);
+				w.s.poll();
+				assert_eq!(w.pane().exited, Some(2));
+			}
+
+			w.host.client.drops();
+			w.reconnects_without_it();
+			w.answer(true);
+			w.s.poll();
+			assert!(w.pane().term.is_none() && !w.pane().alive());
+			w.s.close_pane(w.id);
+			assert!(w.s.pane(w.id).is_none(), "closed");
+			let events = w.s.plugin.events.iter();
+			let told: Vec<_> = events
+				.filter_map(|event| match event {
+					Event::AgentFinished { pane, end } => Some((*pane, *end)),
+					_ => None,
+				})
+				.collect();
+			let once = agent.then_some((w.id, TurnEnd::Exited));
+			assert_eq!(told, once.as_slice(), "block: {block}, line: {line:?}, exited: {exited}");
+		}
 	}
 
 	#[test]

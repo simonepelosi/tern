@@ -20,6 +20,10 @@ use objc2::{
 	runtime::{AnyObject, Bool, ProtocolObject, Sel},
 	sel,
 };
+#[cfg(feature = "tray")]
+use objc2_app_kit::{
+	NSAccessibility, NSCellImagePosition, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+};
 use objc2_app_kit::{
 	NSAllRomanInputSourcesLocaleIdentifier, NSAppearanceCustomization, NSAppearanceNameAqua,
 	NSAppearanceNameDarkAqua, NSApplication, NSCursor, NSDragOperation, NSDraggingContext,
@@ -29,8 +33,6 @@ use objc2_app_kit::{
 	NSViewFrameDidChangeNotification, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
 	NSWindowStyleMask, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
-#[cfg(feature = "tray")]
-use objc2_app_kit::{NSCellImagePosition, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
 use objc2_foundation::{
 	MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSDate, NSNotification,
 	NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRangePointer, NSRect,
@@ -48,8 +50,8 @@ use super::{
 	drag::{self, DropTarget, Outgoing, Source},
 	host::Host,
 	input::{
-		self, edit_command, key_event, modifier_key_down, modifiers, pc_command, scroll_delta,
-		scroll_phase, swipe_direction, unbound_command, utf16_len,
+		self, edit_command, key_event, modifiers, pc_command, scroll_delta, scroll_phase,
+		swipe_direction, unbound_command, utf16_len,
 	},
 	menu::{self, Built, Mode},
 	system, window,
@@ -317,6 +319,9 @@ pub struct ViewIvars {
 	clock: RefCell<Option<Clock>>,
 	/// The cap the app asked the clock for ([`StencilView::set_frame_rate`]).
 	frame_rate: Cell<Option<f64>>,
+	/// Ambient cap actually applied to a built-in display link, not a
+	/// requested rate on an external screen or a fallback timer.
+	link_rate: Cell<Option<f64>>,
 	/// User frame cap, independent of the preferred display-link range.
 	frame_gate: crate::FrameGate,
 	/// Frames run unpaced ([`StencilView::set_paced`]): a
@@ -377,6 +382,8 @@ pub struct ViewIvars {
 	/// Held keys type again instead of going to the input system
 	/// (`set_key_repeat`).
 	key_repeat: Cell<bool>,
+	/// Right Option supplies the Control role instead of Option.
+	right_option_as_control: Cell<bool>,
 	/// Current IME marked text.
 	marked: RefCell<String>,
 	/// IME selection inside `marked`, in UTF-16 units.
@@ -477,6 +484,7 @@ impl ViewIvars {
 			wake_queued: Arc::new(AtomicBool::new(false)),
 			clock: RefCell::new(None),
 			frame_rate: Cell::new(None),
+			link_rate: Cell::new(None),
 			frame_gate: crate::FrameGate::default(),
 			unpaced: Cell::new(false),
 			unpaced_gate: crate::Unpaced::default(),
@@ -502,6 +510,7 @@ impl ViewIvars {
 			ime: Cell::new(true),
 			pc_keys: Cell::new(false),
 			key_repeat: Cell::new(false),
+			right_option_as_control: Cell::new(false),
 			marked: RefCell::new(String::new()),
 			marked_selection: Cell::new(NSRange::new(0, 0)),
 			typed: RefCell::new(String::new()),
@@ -745,7 +754,7 @@ define_class!(
 				precise,
 				phase: scroll_phase(event.phase()),
 				momentum: scroll_phase(event.momentumPhase()),
-				mods: modifiers(event.modifierFlags()),
+				mods: self.modifiers(event.modifierFlags()),
 			};
 			self.dispatch_ns(event, scroll);
 		}
@@ -840,6 +849,8 @@ define_class!(
 			if super::webinput::stray(event) {
 				return Bool::YES;
 			}
+			let remapped = self.remapped_key_event(event);
+			let event = remapped.as_deref().unwrap_or(event);
 			let iv = self.ivars();
 			// AppKit may ask again for the same key-down (unclaimed ⌘ keys come
 			// back up to three times); the app sees it once.
@@ -869,6 +880,8 @@ define_class!(
 			if super::webinput::stray(event) {
 				return;
 			}
+			let remapped = self.remapped_key_event(event);
+			let event = remapped.as_deref().unwrap_or(event);
 			if !self.passed_equivalent(event) && self.dispatch_ns(event, key_event(event, true)) {
 				// The app moved on from what the input system typed.
 				self.ivars().typed.borrow_mut().clear();
@@ -906,6 +919,8 @@ define_class!(
 			if super::webinput::stray(event) {
 				return;
 			}
+			let remapped = self.remapped_key_event(event);
+			let event = remapped.as_deref().unwrap_or(event);
 			if !self.dispatch_ns(event, key_event(event, false)) {
 				// SAFETY: forwarding the same selector and argument to NSView.
 				let _: () = unsafe { msg_send![super(self), keyUp: event] };
@@ -917,18 +932,17 @@ define_class!(
 			if super::webinput::stray(event) {
 				return;
 			}
-			let code = event.keyCode();
-			let flags = event.modifierFlags();
-			let at = crate::keycodes::from_mac(code);
-			let key = Event::Key {
-				key: Key::from(at),
-				code: at,
-				unshifted: None,
-				chars: String::new(),
-				mods: modifiers(flags),
-				repeat: false,
-				down: modifier_key_down(code, flags),
-			};
+			let iv = self.ivars();
+			// Direction comes from the physical key, not the combined target
+			// flags: releasing right Option must release its key even while
+			// physical Control (or left Option) stays held.
+			let key = input::modifier_event(
+				event,
+				iv.right_option_as_control.get(),
+				iv.pc_keys.get(),
+			);
+			let remapped = self.remapped_key_event(event);
+			let event = remapped.as_deref().unwrap_or(event);
 			if !self.dispatch_ns(event, key) {
 				// SAFETY: forwarding the same selector and argument to NSView.
 				let _: () = unsafe { msg_send![super(self), flagsChanged: event] };
@@ -1065,23 +1079,12 @@ define_class!(
 
 		#[unsafe(method(draggingEntered:))]
 		fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-			self.drag_entered(info)
+			self.drag_entered(info, false)
 		}
 
 		#[unsafe(method(draggingUpdated:))]
 		fn dragging_updated(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-			let target = &self.ivars().drop_target;
-			if !target.inside() {
-				return self.drag_entered(info);
-			}
-			let mask = info.draggingSourceOperationMask();
-			target.update(mask);
-			self.dispatch(Event::DragOver {
-				pos:     self.drag_pos(info),
-				allowed: drag::ops(mask),
-				mods:    modifiers(NSEvent::modifierFlags_class()),
-			});
-			target.reply()
+			self.drag_updated(info, false)
 		}
 
 		#[unsafe(method(draggingExited:))]
@@ -1091,25 +1094,12 @@ define_class!(
 
 		#[unsafe(method(prepareForDragOperation:))]
 		fn prepare_for_drag_operation(&self, _info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-			let accepted = self.ivars().drop_target.accepted().is_some();
-			if !accepted {
-				self.drag_left();
-			}
-			accepted
+			self.accepts_drop()
 		}
 
 		#[unsafe(method(performDragOperation:))]
 		fn perform_drag_operation(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-			let target = &self.ivars().drop_target;
-			let accepted = target.accepted();
-			if let Some(op) = accepted {
-				target.leave();
-				let data = drag::read(&info.draggingPasteboard());
-				self.dispatch(Event::Drop { pos: self.drag_pos(info), data, op });
-			} else {
-				self.drag_left();
-			}
-			accepted.is_some()
+			self.perform_drop(info)
 		}
 
 		#[unsafe(method(concludeDragOperation:))]
@@ -1792,8 +1782,21 @@ impl StencilView {
 				(Some(a), Some(b)) => Some(a.min(b)),
 				(a, b) => a.or(b),
 			};
-			clock.set_rate(rate.filter(|_| builtin));
+			let rate = rate.filter(|_| builtin);
+			clock.set_rate(rate);
+			iv.link_rate
+				.set(rate.filter(|_| ambient.is_some() && matches!(clock, Clock::Link(_))));
 		}
+	}
+
+	/// Whether the link already spaces ambient frames by at least `wait`.
+	pub(crate) fn link_paces(&self, wait: f64) -> bool {
+		let iv = self.ivars();
+		!iv.unpaced.get()
+			&& iv
+				.link_rate
+				.get()
+				.is_some_and(|hz| wait <= hz.recip() + 1e-6)
 	}
 
 	/// Requests a display-link frame, or while unpaced one from the main
@@ -2038,23 +2041,76 @@ impl StencilView {
 		}
 	}
 
-	/// A drag entered the view: asks the app about it.
-	fn drag_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+	/// A drag entered the view. Over a native page, offer the app only
+	/// potential links from other apps, never files or a page's own drags.
+	fn drag_entered(
+		&self,
+		info: &ProtocolObject<dyn NSDraggingInfo>,
+		over_page: bool,
+	) -> NSDragOperation {
+		if over_page && info.draggingSource().is_some() {
+			return NSDragOperation::None;
+		}
+		let kinds = drag::kinds(&info.draggingPasteboard());
+		if over_page && (kinds.files != 0 || !(kinds.urls || kinds.text)) {
+			return NSDragOperation::None;
+		}
 		let target = &self.ivars().drop_target;
 		let mask = info.draggingSourceOperationMask();
 		target.enter(mask);
 		self.dispatch(Event::DragEnter {
-			pos:     self.drag_pos(info),
-			kinds:   drag::kinds(&info.draggingPasteboard()),
+			pos: self.drag_pos(info),
+			kinds,
 			allowed: drag::ops(mask),
-			mods:    modifiers(NSEvent::modifierFlags_class()),
+			mods: self.modifiers(NSEvent::modifierFlags_class()),
 		});
 		target.reply()
 	}
 
+	/// Asks the app again, entering on the first query from a native page.
+	pub(super) fn drag_updated(
+		&self,
+		info: &ProtocolObject<dyn NSDraggingInfo>,
+		over_page: bool,
+	) -> NSDragOperation {
+		let target = &self.ivars().drop_target;
+		if !target.inside() {
+			return self.drag_entered(info, over_page);
+		}
+		let mask = info.draggingSourceOperationMask();
+		target.update(mask);
+		self.dispatch(Event::DragOver {
+			pos:     self.drag_pos(info),
+			allowed: drag::ops(mask),
+			mods:    self.modifiers(NSEvent::modifierFlags_class()),
+		});
+		target.reply()
+	}
+
+	/// Whether the app takes this drop, ending the drag if not.
+	fn accepts_drop(&self) -> bool {
+		let accepted = self.ivars().drop_target.accepted().is_some();
+		if !accepted {
+			self.drag_left();
+		}
+		accepted
+	}
+
+	/// The app can still reject the drop once it sees the pasteboard data.
+	fn perform_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+		let target = &self.ivars().drop_target;
+		let Some(op) = target.accepted() else {
+			self.drag_left();
+			return false;
+		};
+		target.leave();
+		let data = drag::read(&info.draggingPasteboard());
+		self.dispatch(Event::Drop { pos: self.drag_pos(info), data, op })
+	}
+
 	/// The drag over the view left, was canceled or rejected: forgets it
 	/// and tells the app once.
-	fn drag_left(&self) {
+	pub(super) fn drag_left(&self) {
 		if self.ivars().drop_target.leave() {
 			self.dispatch(Event::DragLeave);
 		}
@@ -2096,7 +2152,7 @@ impl StencilView {
 				pos: DVec2 { x: p.x, y: p.y }.as_vec2(),
 				button,
 				pointer: Pointer { pressure: 0.0, ..source.pointer },
-				mods: modifiers(NSEvent::modifierFlags_class()),
+				mods: self.modifiers(NSEvent::modifierFlags_class()),
 			});
 		}
 		self.dispatch(Event::DragEnded(drag::performed(operation)));
@@ -2141,6 +2197,11 @@ impl StencilView {
 	/// See [`Host::set_key_repeat`](super::host::Host::set_key_repeat).
 	pub(crate) fn set_key_repeat(&self, on: bool) {
 		self.ivars().key_repeat.set(on);
+	}
+
+	/// See [`Host::set_right_option_as_control`].
+	pub(crate) fn set_right_option_as_control(&self, on: bool) {
+		self.ivars().right_option_as_control.set(on);
 	}
 
 	/// Turns input methods on (the default) or off in focused text fields.
@@ -2322,13 +2383,9 @@ impl StencilView {
 			(true, true) => NSCellImagePosition::ImageOnly,
 			(false, _) => NSCellImagePosition::NoImage,
 		});
-		// Setting a tool tip, even the same, has AppKit drop the one it
-		// shows without hiding its window: from a menu bar item of an app
-		// in the background that window then floats above every app.
-		let shown = button.toolTip().map(|t| t.to_string());
-		if shown.as_deref() != tray.tooltip.as_deref() {
-			button.setToolTip(tray.tooltip.as_deref().map(NSString::from_str).as_deref());
-		}
+		// VoiceOver's name for the icon, not a tool tip: on macOS 27 AppKit
+		// can leave a status item's floating above every app.
+		button.setAccessibilityLabel(tray.tooltip.as_deref().map(NSString::from_str).as_deref());
 		let built = tray
 			.menu
 			.as_ref()
@@ -2380,6 +2437,8 @@ impl StencilView {
 	/// comes back up to does not deliver it again.
 	#[cfg(feature = "webview")]
 	pub(super) fn page_escape(&self, event: &NSEvent) -> bool {
+		let remapped = self.remapped_key_event(event);
+		let event = remapped.as_deref().unwrap_or(event);
 		if self.dispatch_ns(event, key_event(event, true)) {
 			return true;
 		}
@@ -2396,6 +2455,25 @@ impl StencilView {
 	/// key-down the menu bar gets next.
 	pub(crate) fn hold_key(&self) {
 		self.ivars().key_held.set(self.menus_next());
+	}
+
+	/// The modifiers of `flags`, right Option taken for Control where it acts
+	/// as one, so a click or a scroll agrees with the keys.
+	fn modifiers(&self, flags: NSEventModifierFlags) -> Modifiers {
+		let iv = self.ivars();
+		modifiers(input::right_option_flags(
+			flags,
+			iv.right_option_as_control.get(),
+			iv.pc_keys.get(),
+		))
+	}
+
+	/// A converted native event only when this key uses right Option.
+	/// Keep its timestamp, code and type so key-equivalent deduplication
+	/// recognizes both the original and the converted key-down.
+	fn remapped_key_event(&self, event: &NSEvent) -> Option<Retained<NSEvent>> {
+		let iv = self.ivars();
+		input::right_option_event(event, iv.right_option_as_control.get(), iv.pc_keys.get())
 	}
 
 	/// Whether `event` is the key-down `performKeyEquivalent:` already
@@ -2557,11 +2635,16 @@ impl StencilView {
 			self.pause_clock(!self.streaming(refresh + 1));
 			return;
 		}
+		let requested = iv.frame_requested.get();
 		let target = iv.clock.borrow().as_ref().map(Clock::target_timestamp);
 		if let Some(target) = target {
 			self.draw_requested(refresh, target);
 		}
-		self.pause_clock(!iv.frame_requested.get() && !self.streaming(refresh + 1));
+		// Give streaming output until the next capped tick to request it.
+		// Suspending and restarting the link between writes can skip that
+		// tick. Without a request it runs no app frame and pauses here.
+		let coast = requested && iv.link_rate.get().is_some();
+		self.pause_clock(!coast && !iv.frame_requested.get() && !self.streaming(refresh + 1));
 	}
 
 	/// Whether resizes stream at refresh `refresh`: a synchronous resize
@@ -2926,7 +3009,7 @@ impl StencilView {
 	fn pointer_button(&self, event: &NSEvent, button: PointerButton, down: bool) {
 		let pos = self.event_pos(event);
 		let mut pointer = input::pointer(event);
-		let mods = modifiers(event.modifierFlags());
+		let mods = self.modifiers(event.modifierFlags());
 		let translated = if down {
 			let activate = self.ivars().click_activates_window.get();
 			if !activate {
@@ -2951,7 +3034,7 @@ impl StencilView {
 			let delta = Event::PointerDelta {
 				dx:   event.deltaX(),
 				dy:   event.deltaY(),
-				mods: modifiers(event.modifierFlags()),
+				mods: self.modifiers(event.modifierFlags()),
 			};
 			self.dispatch_ns(event, delta);
 			return;
@@ -2965,7 +3048,7 @@ impl StencilView {
 			pos:     self.event_pos(event),
 			pressed: NSEvent::pressedMouseButtons() & 0b111 != 0,
 			pointer: input::pointer(event),
-			mods:    modifiers(event.modifierFlags()),
+			mods:    self.modifiers(event.modifierFlags()),
 		};
 		self.dispatch_ns(event, moved);
 	}

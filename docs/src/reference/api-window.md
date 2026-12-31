@@ -99,7 +99,7 @@ Every registering member (`tern.command`, `tern.bind`, `tern.override`,
 `tern.css`, `tern.on`, `tern.carly.export`, `tern.carly.context`) may be
 called while the entry loads or later, from any handler. Registrations made
 during a call take effect when the call returns: the palette rows, the
-keymap's plugin layer, the Files pane's and git blocks' entries and the
+keymap's plugin layer, tab menu items, the Files pane's and git blocks' entries and the
 formatters are read again, and new sheets are installed. A reload drops them
 all with the VM and runs the entry again.
 
@@ -266,7 +266,7 @@ Hook name `route.open`.
 | Field | Meaning |
 | --- | --- |
 | `path` | Absolute path; canonical (symlinks and `..` resolved) when it exists |
-| `line`, `col` | Position to reveal, 1-based, when the request names one |
+| `line`, `col` | Position to reveal, 1-based, when the request names one (a range of lines: its first) |
 | `host` | Name of the host the file lives on |
 | `how` | Where it would open: `default`, `beside`, `below`, `split`, `tab`, `replace` (in place of the focused block), `over` (in the focused pane's slot until it closes), `preview`, `glimpse` (over the whole tab until a click outside it; a click on a file in the Files pane asks for it) |
 | `origin` | What asked: `palette`, `files` (the Files pane), `drop`, `link` (a file link in a pane or file block), `system` (Finder's Open With, the Dock), `cli` (`tern open`), `carly` (Carly's window context) |
@@ -375,6 +375,10 @@ tern.chrome.tab_title: (fn: (tab: TabInfo) -> string?) -> ()
 
 type TabInfo = {
 	id: number,
+	session: number,
+	color: TabColor?,
+	position: number,
+	pane: number,
 	name: string?,
 	cwd: string?,
 	program: string,
@@ -390,6 +394,10 @@ string; `nil` or `""` keeps Tern's.
 | Field | Meaning |
 | --- | --- |
 | `id` | Tab id |
+| `session` | Id of the session containing the tab |
+| `color` | Tab color, if set |
+| `position` | One-based position in the session |
+| `pane` | Id of the focused pane in the tab |
 | `name` | The name the user gave the tab, if any |
 | `cwd` | The focused pane's working directory (`""` when unknown) |
 | `program` | The focused pane's program |
@@ -862,6 +870,53 @@ tern.chrome.status(function(pane)
 end)
 ```
 
+## `tern.chrome.tab_item`
+
+```lua
+tern.chrome.tab_item: (def: TabItemDef) -> ()
+
+type TabItemDef = {
+	id: string,
+	title: string,
+	icon: string?,
+	available: ((info: TabMenuInfo) -> boolean)?,
+	run: (info: TabMenuInfo, cx: WindowCx) -> (),
+}
+
+type TabMenuInfo = {
+	tab: TabInfo,
+	selection: { TabInfo },
+	host: string,
+}
+```
+
+Adds an item after Tern's own in the tab strip and sidebar context menus,
+in plugin order. Overview cards, sessions and hosts have separate menus.
+`title` labels the row. `id` and `icon` work as for
+[`tern.files.button`](#ternfilesbutton). Registering the same `id` again
+replaces the row in place. This does not add a command to the palette.
+
+`info.tab` is the tab the user pressed, **not** necessarily the active tab.
+If it belongs to a multi-selection, `info.selection` contains exactly those
+tabs in session order, including the pressed one. Otherwise it contains only
+`info.tab`. Each is a [TabInfo](#ternchrometab_title), including `id`,
+`session`, `position` and the focused block's `pane` id. `host` is their
+host's display name. Use the [ids](#pane-and-tab-ids), not names or positions,
+to identify tabs and panes in this window.
+
+`available` runs when the menu opens, without a `cx` (hook
+`available chrome.tab_item <id>`, 4 ms). A falsy result or an error hides
+just that item. Without a check the item always shows. Choosing it calls
+`run` with the same snapshot and a fresh `cx` (hook `chrome.tab_item <id>`,
+50 ms), without switching tabs. A click is ignored if the plugin unloaded or
+replaced the item, or if any target closed, changed session or changed its
+focused pane. A hook error shows a toast; exceeding the budget also
+[pauses that hook](../concepts/runtime.md#a-tripped-budget).
+
+Raises ``tern.chrome.tab_item: bad id `<id>` (letters, digits, `_` and `-`)``
+or a conversion error for invalid fields.
+[Example: copy the selected tab names](../guides/chrome.md#tab-menu-items).
+
 ## `tern.files.button`
 
 ```lua
@@ -1044,6 +1099,7 @@ a fresh `cx`, except `window_start`, which receives only `cx`.
 | `cwd` | `({pane, path}, cx)` |
 | `title` | `({pane, title}, cx)` |
 | `agent_state` | `({pane, old, new}, cx)`: an agent's state, as `cx.agents:list()` gives it (`working`, `waiting_input`, `idle`, `exited`), changed; `old` is `nil` for an agent new since the last look |
+| `status_changed` | `({pane, state, outcome?}, cx)`: what a pane's program reports it is doing (OSC 7501) changed, in any pane, local or remote: `state` is `working`, `waiting_input` or `idle`, `outcome` `done` or `error` once it said how its work ended; `cx.session:panes()` gives the same as `status` ([Events](events.md#status_changed)) |
 | `review_changed` | `({pane}, cx)`: a review of a local repository opened, or shows another source, side or file, or other files marked reviewed; read it with `cx.git:review(ev.pane)` |
 | `git_changed` | `({repo}, cx)`: the refs, working tree or running operation of a local repository Tern follows for a git view changed; read it with `cx.git:repo(ev.repo)` or `cx.git:status(ev.repo)` |
 | `settings_changed` | `({}, cx)`: a preference changed in this window, whatever changed it; read the current values with `cx.settings:get(key)` |
@@ -1239,8 +1295,8 @@ running raises `cx is already in use`.
 | `cx:command(id)` | Runs built-in command `id`; overrides don't run | ``unknown command `<id>` `` |
 | `cx:action(name)` | Runs any keymap action, including `plugin.<id>.<command>`, with ordinary window-plugin capabilities for Carly too | Unknown action or plugin handler |
 | `cx:ask_carly(text)` | Opens Carly and asks a shown question from any window-plugin context, including callbacks, exports and Carly itself | Empty question |
-| `cx:pick(opts)` | [Asks the user](#asking-the-user) to choose one of `opts.items` in a picker over the focused pane; resolves with the chosen item, `nil` when dismissed | `cx:pick: items is missing`, `cx:pick: items is empty`, `cx:pick: item <n> is not a table`, `cx:pick: item <n> has no label` |
-| `cx:prompt(opts?)` | [Asks the user](#asking-the-user) to type a line in a field over the focused pane; resolves with the text, `nil` when dismissed | |
+| `cx:pick(opts)` | [Asks the user](#asking-the-user) to choose one of `opts.items` in a picker, over the focused pane by default; resolves with the chosen item, `nil` when dismissed | `cx:pick: items is missing`, `cx:pick: items is empty`, `cx:pick: item <n> is not a table`, `cx:pick: item <n> has no label`, `cx:pick: placement must be "pane" or "window"` |
+| `cx:prompt(opts?)` | [Asks the user](#asking-the-user) to type a line in a field, over the focused pane by default; resolves with the text, `nil` when dismissed | `cx:prompt: placement must be "pane" or "window"` |
 | `cx:toast(level, text, sub?)` | Shows a toast in this window; `sub` is a second line | ``unknown toast level `<level>` (success, info, warning or error)`` |
 | `cx:notify(opts)` | [Posts a system notification](#system-notifications) under Tern's name while Tern is not the active app; `true` when it posted, `false` while Tern is active (nothing posts: toast instead) | `cx:notify: title is missing`, `cx:notify: only plugins post notifications` (Carly) |
 | `cx:remove_notification(id?)` | Takes back this plugin's notification `id` (default `""`), shown or not | `cx:notify: only plugins post notifications` (Carly) |
@@ -1311,7 +1367,10 @@ takes its notification out of Notification Center.
 
 `cx:pick` and `cx:prompt` ask the person at the window a question in
 Tern's own picker, drawn over the focused pane without dimming the rest of
-the window (centered over the dimmed window when no pane shows). They
+the window (centered over the dimmed window when no pane shows). With
+`placement = "window"` it is drawn like the command palette instead, over the
+dimmed window: use it for a choice that is not about one pane, such as a
+project or session switcher. They
 return at once with an [awaitable](api-shared.md#awaitables-and-ternsleep); the answer arrives in
 `:next(function(answer, err, cx) … end)` with a fresh `cx`, or through
 `await` in Carly's Lua.
@@ -1321,8 +1380,9 @@ type PickItem = {
 	label: string, detail: string?, group: string?, icon: string?, current: boolean?,
 	[string]: any,
 }
-type PickOptions = { items: { PickItem }, placeholder: string?, icon: string?, action: string? }
-type PromptOptions = { value: string?, placeholder: string?, icon: string?, action: string? }
+type Placement = "pane" | "window"
+type PickOptions = { items: { PickItem }, placeholder: string?, icon: string?, action: string?, placement: Placement? }
+type PromptOptions = { value: string?, placeholder: string?, icon: string?, action: string?, placement: Placement? }
 ```
 
 | Option | Meaning |
@@ -1332,6 +1392,7 @@ type PromptOptions = { value: string?, placeholder: string?, icon: string?, acti
 | `placeholder` | The empty field's hint, also the picker's accessible name |
 | `icon` | The field's Tern icon; unknown or absent shows `puzzle` |
 | `action` | What ↵ does, shown in the key legend: `select` (pick) or `confirm` (prompt) unless given |
+| `placement` | `"pane"` (default) draws it over the focused pane, `"window"` like the command palette; anything else raises |
 
 | Item field | Meaning |
 | --- | --- |
@@ -1780,8 +1841,8 @@ end
 `find_session` matches an id, then an exact name, then the name ignoring case.
 `find_tab` matches a one-based position or title words within the given
 session (default current); `tab_of` includes floating blocks. Unknown matches
-return `nil`. `TabInfo` additionally includes `session`, `color`, one-based
-`position` and focused `pane`; all four participate in chrome cache invalidation.
+return `nil`. The [tab's](#ternchrometab_title) `session`, `color`, `position`
+and `pane` all participate in chrome cache invalidation.
 
 `layout(tab)` returns `{tab, root, floats, zoomed, focus}` or `nil`.
 A `TabTree` leaf is `{pane, kind}`, `kind` as `pane(id).kind` reports it; a split is
@@ -1796,10 +1857,42 @@ trees, not the TSP trees returned by `surface`.
 `pane` and `panes` include window-only kind/tab/focused/floating/parked/busy/at_prompt,
 current `running = {line, ms}`, `last = {line, status, took_ms}`, exited/error/alert,
 browser URL, native path and plugin block kind. Host `tern.pane.list` stays unchanged.
-Inspection supplies `program`, `busy`, `at_prompt`, `running`, `last` and `exited`
-only for `kind = "terminal" | "agent"`; they are absent for every other kind,
-including native and plugin blocks. `tern.chrome.status` keeps its existing
+Inspection supplies `program`, `foreground_program`, `busy`, `at_prompt`, `running`,
+`last` and `exited` only for `kind = "terminal" | "agent"`; they are absent for every
+other kind, including native and plugin blocks. `status = {state, outcome?}` is what the
+pane's program reports it is doing, as [`status_changed`](events.md#status_changed)
+tells it: `state` is `"working"`, `"waiting_input"` or `"idle"` (also when it never
+reported), `outcome` `"done"` or `"error"`. Plugin blocks have it too, native blocks
+don't. `tern.chrome.status` keeps its existing
 `StatusPaneInfo` payload, including the backing `program` and `busy` for all kinds.
+
+`program` is a name read from the command line: the command the shell reports running,
+else the command the block was started with, else its shell. An alias shows as typed.
+`foreground_program` is the name of the program in front of its terminal now: `nvim`
+while Neovim runs, `fish` at a fish prompt. Reading it starts no process, so a key
+binding can decide with it. A change draws nothing by itself: a `tern.chrome.status`
+formatter sees it the next time the window draws.
+
+```luau
+local pane = cx.session:pane("@focused")
+if pane and (pane.foreground_program or pane.program) == "nvim" then
+	-- hand the key to Neovim
+end
+```
+
+- A shell waiting on one command in its own process group, as in
+  `fish -ic 'nvim init.lua; exit'`, reports the command, not the shell.
+- It is `nil` when the program cannot be told: a shell has several commands in its
+  process group, a pipeline's first program has ended, the program exited or the
+  pane sleeps, right after a pane opens, on Windows hosts, and on hosts running an
+  older Tern. Treat `nil` as unknown, not as a shell.
+- Only shells are looked through. A program that starts another one in front of it
+  reports its own name: `git` while `git commit` runs an editor, and `sudo`, `ssh` or
+  `tmux` for what runs inside them.
+- It is a process name without directory or arguments, so an alias reports what it
+  runs. Linux cuts names at 15 characters.
+- It follows the terminal with a short delay: about 0.2 seconds after the program
+  writes, up to 2 seconds for one that writes nothing.
 
 `read` returns `{kind, info, ...}` using each block's actual model: terminal lines
 (including TSP surfaces), plugin text, browser URL/title/loading/history, file text
@@ -2058,8 +2151,8 @@ them doesn't re-enter the plugin to run that callback.
 Carly's `actions` tool; unknown and ambiguous labels error. `cx:action(name, args?)`
 is the shortcut to the same dispatch. Closing is noninteractive, like Carly's tool.
 
-On desktop, `report_issue` accepts an optional table with `text`, `kind`
-(`"issue"` by default, `"feature"` or `"performance"`), and `submit`. Omit
+On a desktop or a phone, `report_issue` accepts an optional table with `text`,
+`kind` (`"issue"` by default, `"feature"` or `"performance"`), and `submit`. Omit
 `submit` to let the user review the draft, choose a screenshot and decide
 whether to include logs. A new draft won't overwrite an open one.
 
@@ -2122,14 +2215,16 @@ Operations on a loading or failed notebook raise the real loading/file error.
 `cx.agents:list()` returns agents across every session: agent blocks, and shells
 running omp (typed at the prompt; they have no `command`), both of
 `kind = "agent"`: `{pane, command, model, cwd, state, last_message, pid,
-omp_session_file}`. Unknown metadata is absent (`nil`). `pid` is the integer PID
-of the live local PTY child. It is `nil` for remote panes, panes without a live
-local child, and local daemons that have not reported a PID. If the agent was
-started from an existing shell, the PID identifies the shell, not necessarily
-the agent. `omp_session_file` is the session file an omp agent reported, a path
-on the pane's host and the one `tern inspect --json` lists; other agents have
-none. Targets accept pane ids, handles returned by `cx.agents:get`, and resolve
-specs such as `"@focused"` or an agent title. From a shell, `tern agents --json`
+omp_session_file, acp_session}`. Unknown metadata is absent (`nil`). `pid` is
+the integer PID of the live local PTY child. It is `nil` for remote panes,
+panes without a live local child, and local daemons that have not reported a
+PID. If the agent was started from an existing shell, the PID identifies the
+shell, not necessarily the agent. `omp_session_file` is the session file an omp
+agent reported, a path on the pane's host and the one `tern inspect --json`
+lists; other agents have none. `acp_session` is the session a `tern acp` chat
+reported, as `<agent>:<session>` (`agy:…`, `claude:…`); other agents have none.
+Targets accept pane ids, handles returned by `cx.agents:get`, and resolve specs
+such as `"@focused"` or an agent title. From a shell, `tern agents --json`
 prints the same rows, `tern agents transcript AGENT` an agent's messages, and
 `tern agents wait AGENT` waits until it is idle.
 
@@ -2341,9 +2436,11 @@ clamp. Null/nil clears optional preferences; `get` returns nil for them.
 `list` retains unset keys as `tern.json.null`. Headless sessions remain ephemeral.
 `cx.actions:keys()` shows the effective bindings.
 
-The addresses a saved secret goes to are the user's alone: `set` and `set_many`
-raise when a plugin would change `profile_digest_url`,
-`cloud.self_hosted.domain` or `cloud.self_hosted.api_url`.
+The addresses a saved secret goes to and the proxy web pages load through are the
+user's alone: `set` and `set_many` raise when a plugin would change
+`profile_digest_url`, `browser_proxy`, `cloud.self_hosted.domain` or
+`cloud.self_hosted.api_url`. `browser_proxy` reads without its user name and
+password.
 
 ```lua
 cx.settings:set_many({["carly.model"] = "@smol", notebook = {start_on_open = true}})
@@ -2558,13 +2655,13 @@ return page.ok
 
 ```lua
 declare extern type LayoutCx with
-	function new_tab(self, launch: Launch?, reveal: Reveal?): number?
+	function new_tab(self, launch: Launch?, opts: TabOpts?): number?
 	function split(self, target: number, dir: Dir, launch: Launch?, reveal: Reveal?): number?
 	function focus(self, pane: number): ()
 	function close(self, pane: number): ()
 	function move(self, pane: number, target: number, dir: Dir | "swap", reveal: Reveal?): boolean
 	function resize(self, pane: number, dir: Dir, cells: number): boolean
-	function tab(self, spec: TabSpec, reveal: Reveal?): (number?, string?)
+	function tab(self, spec: TabSpec, opts: TabOpts?): (number?, string?)
 	function move_to_tab(self, pane: number, tab: number, reveal: Reveal?): (boolean, string?)
 	function move_to_new_tab(self, pane: number, session: number?, reveal: Reveal?): (number?, string?)
 	function float(self, pane: number, over: number?, corner: Corner?, opts: FloatOpts?): (boolean, string?)
@@ -2577,6 +2674,7 @@ declare extern type LayoutCx with
 	function color_tab(self, tab: number, color: TabColor?): ()
 	function order_tab(self, tab: number, position: number): ()
 	function rename_session(self, session: number, name: string): (boolean, string?)
+	function color_session(self, session: number, color: TabColor?): (boolean, string?)
 	function snapshot(self): LayoutSnapshot
 	function restore(self, snap: LayoutSnapshot): (boolean, string?)
 	function arrange(self, spec: Arrange): ({ TabArrangement }?, string?)
@@ -2586,18 +2684,19 @@ type Dir = "right" | "down" | "left" | "up"
 type Corner = "tl" | "tr" | "bl" | "br"
 type TabColor = "red" | "orange" | "yellow" | "green" | "teal" | "blue" | "purple" | "pink"
 type Reveal = { focus: boolean? }
+type TabOpts = { focus: boolean?, session: string? }
 type FloatOpts = { focus: boolean?, size: { number }? }
 ```
 
 | Method | Behavior | Returns |
 | --- | --- | --- |
-| `new_tab(launch?)` | Opens a tab in the current session running `launch`, makes it active | The new pane, or `nil` when `launch.block` names a type the host lacks |
+| `new_tab(launch?, opts?)` | Opens a tab running `launch` in the current session or `opts.session`, makes it active | The new pane, or `nil` when `launch.block` names a type the host lacks |
 | `split(target, dir, launch?)` | Splits pane `target` with a new pane on its `dir` side, on `target`'s host, in `target`'s directory unless `launch.cwd` is set; the new pane takes its tab's focus | The new pane, or `nil` when `target` is in no tab or the block type is missing |
 | `focus(pane)` | Focuses the pane (in this window) and clears its alert at once, as the user seeing it does; focusing back in the same callback leaves it cleared | nothing |
 | `close(pane)` | Raw session close for plugins and Carly | nothing |
 | `move(pane, target, dir, reveal?)` | Moves pane to target's edge, or swaps for `"swap"`; reveals by default for plugins and Carly | `true` when it moved, `false` when it was refused |
 | `resize(pane, dir, cells)` | Moves the pane's nearest divider toward dir by about cells; negative moves it the other way | `true` when a divider moved, `false` when none did |
-| `tab(spec)` | Builds a workspace tab and names it | The tab id (`nil` when its first pane can't start), then an error string when any pane couldn't start ([Workspaces](#workspaces)) |
+| `tab(spec, opts?)` | Builds a workspace tab in the current session or `opts.session` and names it | The tab id (`nil` when its first pane can't start), then an error string when any pane couldn't start ([Workspaces](#workspaces)) |
 
 `split`, `move` and `resize` raise ``unknown direction `<dir>` (right, down,
 left or up)``. `move` refuses (returns `false`) to move a pane to another
@@ -2607,6 +2706,18 @@ host.
 creation reveals as before, `move` focuses the moved block, and a default
 `split` hands its target tab's focus to the new block without switching tabs.
 Explicit true reveals the result; false preserves shown focus.
+
+`TabOpts` is `Reveal` plus `session`, the name of the session the tab opens in
+(exact, else in any case). It is looked up on the host the tab opens on: the
+current one for plugins. When that host has none, Tern creates it with the
+tab as its first, so no extra shell starts; when the tab can't open, no
+session is left behind. A session made this way keeps its name when its only
+tab is renamed. A blank name, or a value that isn't a string (a session id),
+raises.
+
+```lua
+cx.layout:new_tab({ cwd = "/src/api", command = "omp" }, { session = "Profiles" })
+```
 
 `move_to_tab` puts a block beside the destination tab's focused leaf;
 `move_to_new_tab` makes a final tab in the block's own or specified session.
@@ -2648,6 +2759,8 @@ not strictly between 0 and 1 raises ``ratio must be between 0 and 1``.
 nil/blank; `color_tab` clears for nil; both raise for a tab that does not
 exist, naming the session's tabs. `order_tab` uses a one-based session
 position. `rename_session` refuses a blank name or unknown session.
+`color_session` clears for nil and returns `false, why` for an unknown
+session.
 `snapshot` captures trees, floats, names, colors, order and parked panes, not
 programs.
 `restore` returns `false, why` if blocks opened/closed or a saved session
@@ -2739,6 +2852,7 @@ type TabSpec = {
 	split: Dir?,
 	ratio: number?,
 	launch: Launch?,
+	focus: boolean?,
 	[number]: TabSpec,
 }
 ```
@@ -2749,7 +2863,13 @@ setting the first side's share (default half); a node without
 them is a leaf that runs its `launch`. `cwd` is inherited downward until a
 node names its own, and a leaf's `launch.cwd` wins over both. `name` on the
 root names the tab, whether or not it is the active one when the build
-ends. A `launch` on a node that has children is ignored.
+ends. A `launch` or `focus` on a node that has children is ignored.
+
+A leaf with `focus = true` has the tab's focus once the tab is built; when
+several ask, the first does (`[1]` before `[2]`). When none asks, or the one
+that does can't start, the last pane opened has it. With
+`cx.layout:tab(spec, { focus = false })` the window stays where it is, and
+the leaf has the focus when the tab is next shown.
 
 The leftmost leaf opens the tab; the tree is then filled by splitting, `[1]`
 before `[2]` at each level. `tab` returns two values: the tab's id, and an

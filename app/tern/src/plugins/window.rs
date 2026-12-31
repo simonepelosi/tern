@@ -50,7 +50,7 @@ use super::{
 };
 use crate::{
 	reviews,
-	session::{Toast, hosts},
+	session::{Session, Toast, hosts},
 	settings::Settings,
 	view::{
 		Tern,
@@ -76,7 +76,7 @@ const CALL: Duration = Context::Window.budget();
 /// Most inputs a formatter's cache keeps before it starts over.
 const CACHE_MAX: usize = 256;
 /// The `tern.on` names the window context knows.
-const EVENTS: [&str; 31] = [
+const EVENTS: [&str; 32] = [
 	"window_start",
 	"locale",
 	"canvas_action",
@@ -87,6 +87,7 @@ const EVENTS: [&str; 31] = [
 	"editor_hover",
 	"budget",
 	"agent_state",
+	"status_changed",
 	"review_changed",
 	"git_changed",
 	"settings_changed",
@@ -351,6 +352,8 @@ struct Handlers {
 	link:          Vec<Function>,
 	/// `tern.chrome.tab_title`.
 	tab_title:     Option<Function>,
+	/// `tern.chrome.tab_item`, in registration order.
+	tab_items:     Vec<Rc<TabItemDef>>,
 	/// `tern.chrome.window_title`.
 	window_title:  Option<Function>,
 	/// `tern.chrome.status`.
@@ -426,8 +429,7 @@ struct WidgetViews {
 	panes: HashMap<PaneInput, HashMap<usize, Option<WidgetView>>>,
 }
 
-/// A button or menu item on a built-in pane (`tern.files.button`,
-/// `tern.git`).
+/// A plugin button or menu item on a built-in pane or tab.
 struct ButtonDef {
 	/// Its id within the plugin.
 	id:    String,
@@ -1026,6 +1028,27 @@ fn install(
 	tern.set("route", route)?;
 
 	let chrome = lua.create_table()?;
+	let h = Rc::clone(handlers);
+	chrome.set(
+		"tab_item",
+		lua.create_function(move |_, def: Table| {
+			let item = Rc::new(TabItemDef {
+				button:    button_def("tern.chrome.tab_item", &def)?,
+				available: def.get("available")?,
+			});
+			let mut h = h.borrow_mut();
+			match h
+				.tab_items
+				.iter_mut()
+				.find(|b| b.button.id == item.button.id)
+			{
+				Some(old) => *old = item,
+				None => h.tab_items.push(item),
+			}
+			h.changed = true;
+			Ok(())
+		})?,
+	)?;
 	type Slot = fn(&mut Handlers) -> &mut Option<Function>;
 	let slots: [(&str, Slot); 3] = [
 		("tab_title", |h| &mut h.tab_title),
@@ -1167,20 +1190,7 @@ fn button_fn(
 ) -> mlua::Result<Function> {
 	let (h, api) = (Rc::clone(handlers), api.into());
 	lua.create_function(move |_, def: Table| {
-		let id: String = def.get("id")?;
-		if !valid_name(&id) {
-			return Err(mlua::Error::runtime(stencil_i18n::tr!(
-				"cli.plugins_window.button_bad_id_letters_digits",
-				api = api.as_str(),
-				id = stencil_i18n::Arg::display(&id),
-			)));
-		}
-		let icon = def
-			.get::<Option<String>>("icon")?
-			.and_then(|i| tern_surface::icons::named(&i))
-			.map_or("puzzle", |i| i.name())
-			.to_owned();
-		let button = ButtonDef { title: def.get("title")?, icon, run: def.get("run")?, id };
+		let button = button_def(&api, &def)?;
 		let mut h = h.borrow_mut();
 		let buttons = list(&mut h);
 		match buttons.iter_mut().find(|b| b.id == button.id) {
@@ -1190,6 +1200,25 @@ fn button_fn(
 		h.changed = true;
 		Ok(())
 	})
+}
+
+/// Reads the fields shared by buttons and menu items before changing any
+/// registration.
+fn button_def(api: &str, def: &Table) -> mlua::Result<ButtonDef> {
+	let id: String = def.get("id")?;
+	if !valid_name(&id) {
+		return Err(mlua::Error::runtime(stencil_i18n::tr!(
+			"cli.plugins_window.button_bad_id_letters_digits",
+			api = api,
+			id = stencil_i18n::Arg::display(&id),
+		)));
+	}
+	let icon = def
+		.get::<Option<String>>("icon")?
+		.and_then(|i| tern_surface::icons::named(&i))
+		.map_or("puzzle", |i| i.name())
+		.to_owned();
+	Ok(ButtonDef { title: def.get("title")?, icon, run: def.get("run")?, id })
 }
 
 /// Whether `name` is a command id or sheet name: ASCII letters, digits,
@@ -1403,6 +1432,11 @@ fn event_table(lua: &Lua, event: &Event) -> mlua::Result<Table> {
 			t.set("pane", lua_id(*pane))?;
 			t.set("old", *old)?;
 			t.set("new", *new)?;
+		},
+		Event::StatusChanged { pane, state } => {
+			t.set("pane", lua_id(*pane))?;
+			t.set("state", state.agent_state())?;
+			t.set("outcome", state.outcome())?;
 		},
 		Event::GitChanged { repo } => t.set("repo", repo.as_str())?,
 		Event::SettingsChanged => {},
@@ -2301,6 +2335,143 @@ pub fn run_action(app: &mut Tern, name: &str) -> bool {
 	})
 }
 
+/// A `tern.chrome.tab_item` registration. An open menu holds only a weak
+/// reference: replacing the item or unloading its VM retires the old row.
+struct TabItemDef {
+	button:    ButtonDef,
+	available: Option<Function>,
+}
+
+/// The tabs the menu opened over, in session order. The pressed tab is
+/// always one of them, even without a multi-selection.
+struct TabMenu {
+	host:      String,
+	selection: Vec<TabInput>,
+	target:    usize,
+}
+
+impl TabMenu {
+	fn new(s: &Session, id: u64, picked: &[u64]) -> Option<Self> {
+		let tab = s.tab_by_id(id)?;
+		let host = s.host(hosts::host_of(id))?.name.clone();
+		let selection = if picked.contains(&id) {
+			s.tabs
+				.iter()
+				.filter(|t| t.space == tab.space)
+				.enumerate()
+				.filter(|(_, t)| picked.contains(&t.id))
+				.map(|(i, t)| TabInput::at(t, i + 1, |pane| s.pane(pane)))
+				.collect()
+		} else {
+			vec![TabInput::of(s, tab)]
+		};
+		let target = selection.iter().position(|t| t.id == id)?;
+		Some(Self { host, selection, target })
+	}
+
+	fn table(&self, lua: &Lua) -> mlua::Result<Table> {
+		let info = lua.create_table()?;
+		info.set("host", self.host.as_str())?;
+		let selection = lua.create_table_with_capacity(self.selection.len(), 0)?;
+		for (i, tab) in self.selection.iter().enumerate() {
+			let row = tab_table(lua, tab)?;
+			if i == self.target {
+				info.set("tab", &row)?;
+			}
+			selection.raw_set(i + 1, row)?;
+		}
+		info.set("selection", selection)?;
+		Ok(info)
+	}
+}
+
+/// One visible plugin action in an open tab menu.
+#[derive(Clone)]
+pub struct TabAction {
+	def:  Weak<TabItemDef>,
+	menu: Rc<TabMenu>,
+}
+
+impl Window {
+	/// Checks availability without a `cx`: opening a menu must not move
+	/// focus. Don't borrow the handlers across a call back into Luau.
+	pub(crate) fn tab_items(
+		&self,
+		s: &Session,
+		id: u64,
+		picked: &[u64],
+	) -> Vec<(String, tern_icons::Icon, TabAction)> {
+		let mut items = Vec::new();
+		let mut plugins = self
+			.registry
+			.plugins
+			.iter()
+			.filter(|p| !p.handlers.borrow().tab_items.is_empty())
+			.peekable();
+		if plugins.peek().is_none() {
+			return items;
+		}
+		let Some(input) = TabMenu::new(s, id, picked).map(Rc::new) else {
+			return items;
+		};
+		for p in plugins {
+			let defs = p.handlers.borrow().tab_items.clone();
+			for def in defs {
+				let b = &def.button;
+				if let Some(check) = &def.available {
+					let hook = format!("available chrome.tab_item {}", b.id);
+					let shown =
+						self.format(p, &hook, check, |lua| input.table(lua), |_, v| Ok(truthy(&v)));
+					if shown != Some(true) {
+						continue;
+					}
+				}
+				let icon = tern_surface::icons::named(&b.icon).unwrap_or(tern_icons::Icon::Puzzle);
+				let action = TabAction { def: Rc::downgrade(&def), menu: Rc::clone(&input) };
+				items.push((b.title.clone(), icon, action));
+			}
+		}
+		// A menu can open in an otherwise idle window. Deliver failures and
+		// budget events without waiting for unrelated session activity.
+		if !self.chrome.failures.borrow().is_empty() {
+			stencil_thread::Wake::Later(self.host.wake.clone()).wake();
+		}
+		items
+	}
+}
+
+impl TabAction {
+	/// Never retarget a stale click to the current tab, or silently run on
+	/// only the surviving part of a selection.
+	pub(crate) fn run(&self, app: &mut Tern) {
+		let Some(def) = self.def.upgrade() else {
+			return;
+		};
+		if !self.menu.selection.iter().all(|t| {
+			app.session
+				.tab_by_id(t.id)
+				.is_some_and(|tab| tab.space == t.session && tab.focus == t.pane)
+				&& app.session.pane(t.pane).is_some()
+		}) {
+			return;
+		}
+		with(app, true, |w, app| {
+			let Some(p) = w.registry.plugins.iter().find(|p| {
+				p.handlers
+					.borrow()
+					.tab_items
+					.iter()
+					.any(|item| Rc::ptr_eq(item, &def))
+			}) else {
+				return;
+			};
+			let hook = format!("chrome.tab_item {}", def.button.id);
+			let args = |lua: &Lua| Ok(MultiValue::from_vec(vec![Value::Table(self.menu.table(lua)?)]));
+			invoke(p, app, &hook, CALL, &def.button.run, args, |_| Ok(()));
+		});
+	}
+}
+
 /// Runs plugin `plugin`'s Files pane button `id` (`tern.files.button`)
 /// with the pane as `files` and a fresh `cx`. False when no loaded plugin
 /// has it.
@@ -2624,7 +2795,7 @@ fn hover_table(lua: &Lua, hover: &EditorHover) -> mlua::Result<Table> {
 	t.set("host", hover.host.as_str())?;
 	t.set("path", hover.path.as_str())?;
 	t.set("uri", hover.uri.as_str())?;
-	t.set("language", hover.language)?;
+	t.set("language", hover.language.as_deref())?;
 	t.set("revision", hover.revision)?;
 	t.set("byte", hover.byte)?;
 	t.set("word", hover.word.as_str())?;
@@ -2949,11 +3120,13 @@ fn listeners(registry: &Registry, name: &str, at: Instant, index: usize) -> Opti
 }
 
 /// At capacity, protect lifecycle and focus ahead of shell commands, then
-/// fit the latest title and directory per pane. Retain in place so even
+/// fit the latest title, directory and status per pane. Retain in place so even
 /// interleaved survivors stay in event order. Returns non-coalescible losses.
 fn trim_events(queue: &mut VecDeque<Delivery>) -> usize {
 	let update = |event: &Event| match event {
-		Event::Title { pane, .. } | Event::Cwd { pane, .. } => Some((event.name(), *pane)),
+		Event::Title { pane, .. } | Event::Cwd { pane, .. } | Event::StatusChanged { pane, .. } => {
+			Some((event.name(), *pane))
+		},
 		_ => None,
 	};
 	let command =

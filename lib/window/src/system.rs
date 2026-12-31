@@ -22,7 +22,7 @@
 //! answer them deterministically through the extension's words ([`commands`]:
 //! `dialog open /a`, `dialog button 1 checked`, `notification-click ID`,
 //! `global-shortcut ACCEL`, `global-input key`, `permission accessibility
-//! on`, `open-files`, `receive PATH`, `power lock`, `push-token TOKEN`,
+//! on`, `open-files`, `receive --text TEXT`, `power lock`, `push-token TOKEN`,
 //! `live-activity-answer ID ASK ANSWER`, `share-finish SERVICE`, …);
 //! registration there only flips the recorded state.
 //!
@@ -80,10 +80,11 @@ use stencil_platform::{
 	self as platform, Accelerator, ClipboardData, Event, Host, HostError, Rect, ShareData,
 };
 pub use stencil_platform::{
-	AppPhase, Contents, DialogId, DialogResult, Display, FileFilter, GlobalInput, HapticCapability,
-	HapticFeedback, HapticOutcome, KeepAwake, LiveActivity, LiveActivityEnd, MessageBox,
-	MessageKind, Notification, NotificationAction, NotificationChannel, OpenDialog, Permission,
-	Pick, PickSource, PowerEvent, Progress, PushKey, PushService, PushToken, SaveDialog, Sound,
+	AppIconChoice, AppPhase, Contents, DialogId, DialogResult, Display, FileFilter, GlobalInput,
+	HapticCapability, HapticFeedback, HapticOutcome, KeepAwake, LiveActivity, LiveActivityEnd,
+	MessageBox, MessageKind, Notification, NotificationAction, NotificationChannel, OpenDialog,
+	Permission, Pick, PickSource, PowerEvent, Progress, PushKey, PushService, PushToken, SaveDialog,
+	Sound,
 };
 #[cfg(native)]
 use stencil_thread::{Builder, Qos};
@@ -162,7 +163,7 @@ pub(crate) fn system_event(event: Event) -> Result<SystemEvent, Event> {
 		},
 		Event::OpenFiles(paths) => SystemEvent::OpenFiles(paths),
 		Event::OpenUrl(url) => SystemEvent::OpenUrl(url),
-		Event::Received(paths) => SystemEvent::Received(paths),
+		Event::Received(share) => SystemEvent::Received(share),
 		Event::SecondInstance { args, cwd } => SystemEvent::SecondInstance { args, cwd },
 		Event::GlobalShortcut(accelerator) => SystemEvent::GlobalShortcut(accelerator),
 		Event::GlobalInput(input) => SystemEvent::GlobalInput(input),
@@ -171,6 +172,7 @@ pub(crate) fn system_event(event: Event) -> Result<SystemEvent, Event> {
 		Event::AccentColor(color) => SystemEvent::AccentColor(color),
 		Event::DisplaysChanged => SystemEvent::DisplaysChanged,
 		Event::ShareFinished(service) => SystemEvent::ShareFinished(service),
+		Event::AppIconFinished { active, error } => SystemEvent::AppIconFinished { active, error },
 		other => return Err(other),
 	})
 }
@@ -265,11 +267,11 @@ pub enum SystemEvent {
 	/// The system asked the app to open a URL of a scheme it registered
 	/// (also `--open-url` on the launch's or a second launch's command line).
 	OpenUrl(String),
-	/// Another app shared these files with this one through the system's
-	/// share sheet (iOS and Android): copies in the app's temporary storage,
-	/// the app's to read
+	/// Another app shared this with this one through the system's share
+	/// sheet (iOS and Android): links and text in its text, files as copies
+	/// in the app's temporary storage, the app's to read
 	/// ([`Event::Received`](stencil_platform::Event::Received)).
-	Received(Vec<PathBuf>),
+	Received(ShareData),
 	/// Another launch handed over its command line (`single_instance` in
 	/// [`#[app]`](crate::app)); its `--open-url` / `--open-file`
 	/// requests follow as [`SystemEvent::OpenUrl`] / [`SystemEvent::OpenFiles`].
@@ -304,6 +306,17 @@ pub enum SystemEvent {
 	/// it, this event never arrives: free what the share held at the next
 	/// share or launch too.
 	ShareFinished(Option<String>),
+	/// A runtime app icon switch requested through [`System::set_app_icon`]
+	/// completed asynchronously (iOS, and Android when it failed): `active` is
+	/// the platform's actual alternate icon name (`None`: primary bundled icon)
+	/// and `error` is `Some` when the platform rejected the switch.
+	AppIconFinished {
+		/// Active alternate icon name reported by the platform (`None`:
+		/// primary bundled icon).
+		active: Option<String>,
+		/// Failure reason when the platform rejected the switch.
+		error:  Option<String>,
+	},
 	/// [`System::register_associations`] (`registered`) or
 	/// [`System::unregister_associations`] succeeded.
 	Associations {
@@ -495,6 +508,8 @@ impl AssocJob {
 struct State {
 	/// Dock / taskbar badge.
 	badge:            Option<String>,
+	/// Selected runtime app icon (`None`: the bundled primary icon).
+	app_icon:         Option<AppIconChoice>,
 	/// Dock / taskbar progress.
 	progress:         Progress,
 	/// Window title (`None`: the window options' title, never set).
@@ -600,6 +615,13 @@ pub struct System {
 	/// Whether the host shows live surfaces, as it said at attach and at
 	/// the app's last phase; `None` headless.
 	live_allowed:      Option<bool>,
+	/// Whether the attached host supports runtime app icon switching; `None`
+	/// headless (where native builds support it and wasm does not).
+	app_icon_allowed:  Option<bool>,
+	/// The last app icon choice before the in-flight `set_app_icon` push, so a
+	/// rejected asynchronous switch (e.g. iOS `setAlternateIconName:`) rolls
+	/// back `want`/`pushed` and lets the user retry the same tile.
+	prev_app_icon:     Option<AppIconChoice>,
 	/// The live surfaces shown and not ended, for inspection.
 	#[cfg(native)]
 	live:              Vec<LiveActivity>,
@@ -1105,6 +1127,40 @@ impl System {
 		self.set(|s| &mut s.badge, text.map(str::to_owned));
 	}
 
+	/// Whether the host can switch the app icon at runtime. Headless (no host
+	/// attached) defaults to `cfg!(native)` so scenarios can test the picker.
+	pub const fn app_icon_supported(&self) -> bool {
+		match self.app_icon_allowed {
+			Some(allowed) => allowed,
+			None => cfg!(native),
+		}
+	}
+
+	/// Sets the app's Dock / taskbar / Home Screen icon; `None` restores the
+	/// bundled primary icon.
+	pub fn set_app_icon(&mut self, choice: Option<AppIconChoice>) {
+		if self.want.app_icon != choice {
+			self.want.app_icon = choice;
+			self.dirty = true;
+		}
+	}
+
+	/// Test/headless override for [`Self::app_icon_supported`].
+	#[cfg(native)]
+	pub const fn set_app_icon_supported_for_test(&mut self, supported: bool) {
+		self.app_icon_allowed = Some(supported);
+	}
+
+	/// Reconciles `want`/`pushed` after a platform reports the actual active
+	/// icon via [`SystemEvent::AppIconFinished`]. On rejection
+	/// (`error.is_some()`), resets `want` and `pushed` back to `actual` so the
+	/// next click on the rejected tile retries `Host::set_app_icon` cleanly.
+	pub fn reconcile_app_icon(&mut self, actual: Option<AppIconChoice>) {
+		self.want.app_icon = actual.clone();
+		self.pushed.app_icon = actual.clone();
+		self.prev_app_icon = actual;
+	}
+
 	/// Sets the Dock / taskbar progress indicator.
 	pub fn set_progress(&mut self, progress: Progress) {
 		self.set(|s| &mut s.progress, progress);
@@ -1304,6 +1360,7 @@ impl System {
 		self.displays = host.displays();
 		self.haptic_capability = host.haptic_capability();
 		self.live_allowed = Some(host.live_activities());
+		self.app_icon_allowed = Some(host.app_icon_supported());
 		self.refresh();
 	}
 
@@ -1538,6 +1595,10 @@ impl System {
 		if want.badge != pushed.badge {
 			host.set_badge(want.badge.as_deref());
 		}
+		if want.app_icon != pushed.app_icon {
+			self.prev_app_icon = pushed.app_icon.clone();
+			host.set_app_icon(want.app_icon.as_ref());
+		}
 		if want.progress != pushed.progress {
 			host.set_progress(want.progress);
 		}
@@ -1623,6 +1684,24 @@ impl System {
 			SystemEvent::NotificationClicked { id, .. } => self.posted.retain(|n| n.id != *id),
 			SystemEvent::ShareFinished(_) => self.share_answered(),
 			SystemEvent::Associations { registered } => self.registered = *registered,
+			SystemEvent::AppIconFinished { active, error } => {
+				if error.is_some() {
+					// Restore the prior confirmed icon (or primary when the
+					// platform reports `None`) so `push_state` will re-send if
+					// the user retries the rejected icon.
+					let actual = match active.as_deref() {
+						None => None,
+						Some(name) => self
+							.prev_app_icon
+							.clone()
+							.filter(|c| c.alternate == Some(name)),
+					};
+					self.want.app_icon = actual.clone();
+					self.pushed.app_icon = actual;
+				} else {
+					self.prev_app_icon = self.pushed.app_icon.clone();
+				}
+			},
 			_ => {},
 		}
 	}
@@ -1652,6 +1731,9 @@ impl System {
 			}
 		}
 		if std::mem::take(&mut self.dirty) {
+			if self.want.app_icon != self.pushed.app_icon {
+				self.prev_app_icon = self.pushed.app_icon.clone();
+			}
 			self.pushed.clone_from(&self.want);
 		}
 		copied
@@ -1820,6 +1902,8 @@ impl System {
 				"shown": self.live.iter().map(live_activity_json).collect::<Vec<_>>(),
 			},
 			"badge": want.badge,
+			"appIcon": want.app_icon.as_ref().map(|c| c.id),
+			"appIconSupported": self.app_icon_supported(),
 			"progress": progress_json(want.progress),
 			"title": want.title,
 			"edited": want.edited,
@@ -2386,5 +2470,51 @@ mod tests {
 				result: Ok(HapticOutcome::Submitted),
 			}
 		);
+	}
+
+	#[test]
+	fn rejected_app_icon_switch_and_reset_rollback_and_allow_retry() {
+		let mut system = System::default();
+		let aurora = AppIconChoice {
+			id:        "aurora-indigo",
+			alternate: Some("AppIconAuroraIndigo"),
+			png:       &[],
+		};
+
+		// 1. Failed switch from primary -> Aurora Indigo: rolls back to None and
+		//    allows retry.
+		system.set_app_icon(Some(aurora.clone()));
+		system.settle();
+		assert_eq!(system.pushed.app_icon.as_ref(), Some(&aurora));
+		system.observe(&SystemEvent::AppIconFinished {
+			active: None,
+			error:  Some(String::from("user canceled")),
+		});
+		assert_eq!(system.want.app_icon, None);
+		assert_eq!(system.pushed.app_icon, None);
+		// Retrying the same tile marks dirty so push_state will re-dispatch.
+		system.set_app_icon(Some(aurora.clone()));
+		assert!(system.dirty, "retrying a rejected switch must re-push");
+		system.settle();
+		system.observe(&SystemEvent::AppIconFinished {
+			active: Some(String::from("AppIconAuroraIndigo")),
+			error:  None,
+		});
+		assert_eq!(system.pushed.app_icon.as_ref(), Some(&aurora));
+
+		// 2. Failed reset from Aurora Indigo -> primary: restores Aurora Indigo
+		//    and allows retry.
+		system.set_app_icon(None);
+		system.settle();
+		assert_eq!(system.pushed.app_icon, None);
+		system.observe(&SystemEvent::AppIconFinished {
+			active: Some(String::from("AppIconAuroraIndigo")),
+			error:  Some(String::from("reset failed")),
+		});
+		assert_eq!(system.want.app_icon.as_ref(), Some(&aurora));
+		assert_eq!(system.pushed.app_icon.as_ref(), Some(&aurora));
+		// Retrying reset marks dirty again.
+		system.set_app_icon(None);
+		assert!(system.dirty, "retrying a rejected reset must re-push");
 	}
 }

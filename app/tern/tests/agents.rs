@@ -16,7 +16,11 @@ const AGENT: &str = "printf ready; sleep 600";
 
 /// A headless Tern, booted, writing its shots to `shots`.
 fn session(shots: &Path) -> Session<Tern> {
-	let args = vec![String::from("--dir"), checkout::crate_dir().display().to_string()];
+	session_in(shots, &checkout::crate_dir())
+}
+
+fn session_in(shots: &Path, cwd: &Path) -> Session<Tern> {
+	let args = vec![String::from("--dir"), cwd.display().to_string()];
 	let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
 	let viewport = Viewport { width: 900.0, height: 600.0, scale: 1.0 };
 	session
@@ -74,6 +78,71 @@ fn agents_commands_answer_the_window_s_agents_and_their_conversations() {
 
 	let (missing, _) = session.control("agents transcript 999999");
 	assert!(missing.is_err(), "no block has that id: {missing:?}");
+}
+
+/// Each agent reads one line. A submission would end its prompt, so typing
+/// one more character must still extend the same draft after the paste.
+#[test]
+fn files_menu_sends_the_mixed_selection_only_to_the_chosen_agent() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path();
+	std::fs::create_dir(root.join("src")).unwrap();
+	for path in ["src/x", "src/other", "a"] {
+		std::fs::write(root.join(path), "").unwrap();
+	}
+	let mut session = session_in(&root.join("shots"), root);
+	let prompt = if cfg!(windows) {
+		"cmd.exe /d /c set /p draft=Draft:"
+	} else {
+		"printf 'Draft:'; read -r draft"
+	};
+	for line in [
+		"size 1440 720",
+		"ready",
+		&format!("agent-command {prompt:?}"),
+		"block agent",
+		"expect Draft:",
+		"type A",
+		"expect Draft:A",
+		"block agent",
+		"expect Draft:",
+		"type B",
+		"expect Draft:B",
+		"files show",
+		"files wait",
+		"files expand src",
+		"files wait",
+		"files select src src/x a",
+		"files wait",
+		"click .ft-row.on right",
+		"wait 300",
+	] {
+		run(&mut session, line);
+	}
+	let ui = &mut session.app().ui;
+	let send = ui
+		.query_all(".pop .mi")
+		.unwrap()
+		.into_iter()
+		.find(|&node| ui.text_content(node).contains("Send to Agent"))
+		.expect("Send to Agent in the Files menu");
+	let at = ui.rect_now(send).raw().center();
+	run(&mut session, &format!("click {} {}", at.x, at.y));
+
+	// B is most recent. Pick A instead, then check both live prompts.
+	let child = if cfg!(windows) { r"src\x" } else { "src/x" };
+	let draft = format!("Draft:Asrc/ {child} a !");
+	for line in [
+		"picker down",
+		"picker enter",
+		"type !",
+		&format!("expect {draft:?}"),
+		"focus next",
+		"type ?",
+		"expect Draft:B?",
+	] {
+		run(&mut session, line);
+	}
 }
 
 #[test]

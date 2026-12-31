@@ -558,36 +558,58 @@ fn download(shared: &Shared, name: Option<&str>, contents: &[u8]) -> Result<(), 
 	let view = unsafe { Uint8Array::view(contents) };
 	let blob = Blob::new_with_u8_array_sequence_and_options(&Array::of1(&view), &options);
 	drop(view);
-	let url = web_sys::Url::create_object_url_with_blob(&blob.map_err(failed)?).map_err(failed)?;
-	let anchor = shared
-		.document
+	click_download(&shared.window, &shared.document, name, &blob.map_err(failed)?)
+}
+
+/// Gives a browser-owned Blob to the current page's download manager.
+/// Success means the download was requested, not that the browser saved it.
+pub fn download_blob(name: &str, blob: &Blob) -> Result<(), String> {
+	let window =
+		web_sys::window().ok_or_else(|| stencil_i18n::tr!("web_error.no_page_body").into_owned())?;
+	let document = window
+		.document()
+		.ok_or_else(|| stencil_i18n::tr!("web_error.no_page_body").into_owned())?;
+	click_download(&window, &document, Some(name), blob)
+}
+
+fn click_download(
+	window: &web_sys::Window,
+	document: &Document,
+	name: Option<&str>,
+	blob: &Blob,
+) -> Result<(), String> {
+	let failed = |error: JsValue| message(&error);
+	let body = document
+		.body()
+		.ok_or_else(|| stencil_i18n::tr!("web_error.no_page_body").into_owned())?;
+	let anchor = document
 		.create_element("a")
 		.map_err(failed)?
 		.unchecked_into::<HtmlAnchorElement>();
-	anchor.set_href(&url);
 	if let Some(name) = name {
 		anchor.set_download(name);
 	} else {
 		anchor.set_download(&stencil_i18n::tr!("dialog.download"));
 	}
 	let _ = anchor.style().set_property("display", "none");
-	let body = shared
-		.document
-		.body()
-		.ok_or_else(|| stencil_i18n::tr!("web_error.no_page_body").into_owned())?;
-	let _ = body.append_child(&anchor);
+	let url = web_sys::Url::create_object_url_with_blob(blob).map_err(failed)?;
+	anchor.set_href(&url);
+	let revoke_url = url.clone();
+	let revoke = Closure::once(move || {
+		let _ = web_sys::Url::revoke_object_url(&revoke_url);
+	});
+	if let Err(error) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+		revoke.as_ref().unchecked_ref(),
+		DOWNLOAD_URL_MS,
+	) {
+		let _ = web_sys::Url::revoke_object_url(&url);
+		return Err(failed(error));
+	}
+	let _ = revoke.into_js_value();
+	body.append_child(&anchor).map_err(failed)?;
 	anchor.click();
 	anchor.remove();
-	tracing::debug!(bytes = contents.len(), "download started");
-	let revoke = Closure::once_into_js(move || {
-		let _ = web_sys::Url::revoke_object_url(&url);
-	});
-	let _ = shared
-		.window
-		.set_timeout_with_callback_and_timeout_and_arguments_0(
-			revoke.unchecked_ref(),
-			DOWNLOAD_URL_MS,
-		);
+	tracing::debug!(bytes = blob.size(), "download requested");
 	Ok(())
 }
 

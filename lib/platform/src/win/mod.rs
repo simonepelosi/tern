@@ -29,7 +29,9 @@
 //! Input comes from window messages, typing and IME
 //! composition from `WM_CHAR` and IMM32; Alt codes (Alt held while typing a
 //! code on the numeric keypad) are composed by the host itself, their
-//! digits withheld from the app. Menus are native `HMENU`s: the
+//! digits withheld from the app. A finger's tap on a text field asks for the
+//! on-screen keyboard, above which the app is laid out where Windows leaves
+//! the window under it (see `touch_keyboard`). Menus are native `HMENU`s: the
 //! window's menu bar (with its
 //! accelerators matched against unconsumed key-downs), context menus from
 //! `TrackPopupMenuEx`, and the menu of a notification-area (tray) icon
@@ -77,6 +79,10 @@
 //! taps count like clicks (the double-click time, a fingertip-wide slop); a
 //! pen in range hovers with unpressed moves; a canceled contact or lost
 //! pointer capture is [`Event::PointerCancel`](crate::Event::PointerCancel).
+//! The system's move and size loops don't see contacts, so one that drags
+//! the app's topbar, or a finger on a bottom corner (reaching further than
+//! the border there), moves or sizes the window itself (see `grip`), without
+//! Aero Snap.
 //! The system's touch and pen feedback (contact visualization, tap and
 //! press-and-hold indicators, press-and-hold right-click) is off for the
 //! window: the document recognizes long presses, touch pinches and touch
@@ -106,10 +112,12 @@ mod drag;
 mod frame;
 #[cfg(feature = "global-input")]
 mod global_input;
+mod grip;
 mod host;
 mod icon;
 mod ime;
 mod input;
+mod input_pane;
 mod menu;
 #[cfg(feature = "notifications")]
 mod notify;
@@ -124,6 +132,7 @@ mod shortcuts;
 pub mod spelling;
 mod system;
 mod taskbar;
+mod touch_keyboard;
 #[cfg(feature = "tray")]
 mod tray;
 #[cfg(feature = "webview-drive")]

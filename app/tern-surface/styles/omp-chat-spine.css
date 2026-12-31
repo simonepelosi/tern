@@ -1154,16 +1154,20 @@
 	   and ring showed through over the chips and the prompt. The paper's hairline is the tray's
 	   bottom edge, its own ring the top and sides */
 	:scope .sf-col[data-role='omp.tray'] {
+		--sf-tray-edge: 1px;
 		margin-left: var(--sp-side);
 		margin-right: var(--sp-side);
 		backdrop-filter: none;
 	}
 	:scope .sf-col[data-role='omp.tray'].closed:not(.tier-dots) {
 		box-shadow: inset 0 0 0 1px var(--sf-tray-ring);
+		--sf-tray-edge-b: 1px;
+		--sf-tray-main-r: 15px 0 0 15px;
 	}
 	:scope .sf-col[data-role='omp.tray']:not(.closed, .tier-dots, .phone) {
 		margin-bottom: 0;
-		padding-bottom: 0;
+		--sf-tray-tuck: 0px;
+		--sf-tray-main-r: 15px 0 0;
 		box-shadow:
 			inset 1px 0 0 var(--sf-tray-ring),
 			inset -1px 0 0 var(--sf-tray-ring),

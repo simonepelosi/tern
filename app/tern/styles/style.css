@@ -111,6 +111,16 @@
 		}
 	}
 
+	/* ---------- a floating Linux window that decorates itself (html.win-edge, csd.rs) has no border of the
+   system's, only a black shadow or none: a hairline over everything parts it from a dark window behind it, in the
+   host's circular corners */
+	:scope.win-edge {
+		border-radius: var(--win-edge-r);
+		corner-shape: round;
+		-stencil-rim: linear-gradient(var(--win-edge), var(--win-edge));
+		-stencil-rim-width: 1px;
+	}
+
 	/* ---------- flush panes in the window's corners: where the stage's corner is the window's (.win-tr, .win-br:
    stage.rs window_corners), the pane there keeps its scrollbar's ends clear of the window's rounded corner as a
    card keeps them clear of its own (--tv-corner-tr/-br, termview.css); a card's body sets its own corners over

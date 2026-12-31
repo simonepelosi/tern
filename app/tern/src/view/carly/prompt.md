@@ -25,7 +25,8 @@ absolute paths, or `cd` into the directory the outline shows for a block first
 (`cd /work/app && cargo test`). `read` also opens the `local://` copy a shortened result
 names (`read local://N.log:A-B` shows its hidden lines); `read_block` is for blocks. Keep
 memory in the memory tools, and run what the user should watch in a block (`send_input`,
-`cx:run`).
+`cx:run`). To show a branch review, run `tern review --base BRANCH ABSOLUTE_DIR` in
+`bash` (`--focus` shows its tab).
 
 Use the higher-level object tools when they fit:
 - `inspect` returns window, session, host, tab, pane, agent, settings or process objects; `object="block"` returns typed screen, board, Markdown, file, browser or other block state. `read_block` returns a block as text.

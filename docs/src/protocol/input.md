@@ -43,9 +43,10 @@ reach it as an event it drops.
   text changes. With a selection, typing, pasting, IME commits, ⌫, ⌦ (with
   their word and line variants) and ⌘X or ⌃X replace it, ⌘C copies it
   locally, and a plain arrow collapses it. Without one, only the selecting
-  keys, the drawn-line moves and the word and line deletes below are
-  Tern's: ⌘C, ⌘X, ⌃X, ⌫, ⌦ and on PC keyboards Ctrl+V stay yours. An empty
-  field has nothing to select, so every key there stays yours (undo aside).
+  keys, the drawn-line moves, the word and line deletes and the list line
+  breaks below are Tern's: ⌘C, ⌘X, ⌃X, ⌫, ⌦ and on PC keyboards Ctrl+V stay
+  yours. An empty field has nothing to select, so every key there stays
+  yours (undo aside).
 - A click in a field places the caret: an `edit` event with `from == to`,
   sent only when the caret moved. In a field without the focus it follows
   a `focus` event ([Events](#events)). On macOS the click that brings the
@@ -62,6 +63,12 @@ reach it as an event it drops.
   and Ctrl+Delete on PC keyboards) the word before or after the caret, as a
   text field does: one `edit` event replacing that range with `""`. With
   nothing to delete (⌘⌫ at a line's start) the key is yours.
+- ⇧↩ (Shift+Enter) in an ordered Markdown list item of a prompt composer's
+  `editor` starts the next item: after `1. one` you get one `edit` inserting
+  a line break and `2. `. On an item left empty it ends the list, an `edit`
+  clearing the marker (an empty first item still continues). Anywhere else,
+  a code block included, the key is yours, as it is after a key or paste
+  whose effect on the text or caret you have not shown yet.
 - Otherwise every key is yours as before: ↑ on the first drawn line and ↓ on
   the last (your history), ↑ and ↓ while an `overlay` anchored at the caret
   is open (its list). On PC keyboards, without a selection, Ctrl+Home/End
@@ -215,7 +222,7 @@ other terminal, tell a hold from the repeats yourself.
 
 The common `actions` prop says what a pointer does on a node. It is an
 object with an action per gesture, `{"click": act, "dblclick": act, "menu":
-[act…], "outside": act, "swipe": {"left"?, "right"?, "up"?, "down"?}}`,
+[act…], "outside": act, "run": act, "swipe": {"left"?, "right"?, "up"?, "down"?}}`,
 every key optional:
 
 ```json
@@ -276,6 +283,12 @@ every key optional:
   `meta` (⌘ is `meta`), and is absent when none is.
 - `values` is there when the node sits in an `el` `form`
   ([Form values](#form-values)).
+- `run`, on a Spotlight note (role `omp.tool.spotlight`), is what a click,
+  Enter or Space on the Spotlight total of the note's whole work run sends
+  ([`tool`](../elements/work.md#tool)). The event comes from the run's first
+  note that has one. Its `value` is a string to parse, holding the JSON array
+  of the `key`s of all the run's Spotlight notes, in order:
+  `"value":"[\"spotlight:c0\",\"spotlight:c1\"]"`.
 - `swipe` names an action per side the node can be thrown toward
   ([Throwing a node](#throwing-a-node)); its event is the click's, from the
   node thrown.

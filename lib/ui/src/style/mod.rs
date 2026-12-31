@@ -5346,6 +5346,11 @@ pub fn text_style(style: &ComputedStyle) -> text::TextStyle {
 			Some(Keyword::Capitalize) => text::TextTransform::Capitalize,
 			_ => text::TextTransform::None,
 		},
+		hidden: match style.keyword(Property::StencilHiddenText) {
+			Some(Keyword::Mark) => text::HiddenText::Mark,
+			Some(Keyword::MarkAll) => text::HiddenText::MarkAll,
+			_ => text::HiddenText::Normal,
+		},
 		nowrap: matches!(white_space(style), text::WhiteSpace::NoWrap | text::WhiteSpace::Pre),
 		emoji: match style.keyword(Property::FontVariantEmoji) {
 			Some(Keyword::Text) => text::EmojiVariant::Text,

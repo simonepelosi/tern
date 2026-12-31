@@ -374,6 +374,16 @@ impl Reveal {
 		regions.iter().any(|r| !self.hidden(r.lines()).is_empty())
 	}
 
+	/// Whether hunk `hunk` runs on into the lines around it: `regions` has
+	/// some, and none next to the hunk is folded away.
+	pub fn joins(&self, regions: &[Region], hunk: usize) -> bool {
+		!regions.is_empty()
+			&& regions
+				.iter()
+				.filter(|r| r.hunk == hunk || r.hunk == hunk + 1)
+				.all(|r| self.hidden(r.lines()).is_empty())
+	}
+
 	/// Reveals every line of `regions`.
 	pub fn all(&mut self, regions: &[Region]) {
 		for r in regions {
@@ -565,6 +575,26 @@ mod tests {
 			Vis::Hunk { row: 0, hunk: 0 },
 		]);
 		assert_eq!(layout.first, [3]);
+	}
+
+	#[test]
+	fn a_hunk_joins_its_surroundings_once_both_gaps_are_open() {
+		let regions = [Region { hunk: 0, old: 1, new: 1, len: 3 }, Region {
+			hunk: 1,
+			old:  10,
+			new:  10,
+			len:  40,
+		}];
+		let joins = |reveal: &Reveal| [0, 1].map(|hunk| reveal.joins(&regions, hunk));
+		let mut reveal = Reveal::default();
+		assert_eq!(joins(&reveal), [false, false]);
+		reveal.add(10..49);
+		assert_eq!(joins(&reveal), [false, false], "a line is still folded");
+		reveal.add(49..50);
+		assert_eq!(joins(&reveal), [false, true], "nothing follows the last hunk");
+		reveal.all(&regions);
+		assert_eq!(joins(&reveal), [true, true]);
+		assert!(!reveal.joins(&[], 0), "a diff without its surroundings");
 	}
 
 	#[test]

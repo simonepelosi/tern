@@ -205,13 +205,12 @@ pub struct ExplorerBlock {
 }
 
 impl ExplorerBlock {
-	/// Creates a new Files block rooted at `dir`.
-	pub fn new(dir: PathBuf) -> Self {
+	fn new(dir: PathBuf, mode: ViewMode) -> Self {
 		Self {
 			dir,
 			back: Vec::new(),
 			forward: Vec::new(),
-			mode: ViewMode::Grid,
+			mode,
 			sort: SortKey::Name,
 			descending: false,
 			group: GroupBy::None,
@@ -354,7 +353,8 @@ impl Session {
 		let focus = self.focus_id();
 		let id = self.id_on(host);
 		tracing::debug!(id, host, path = %dir.display(), "explorer block opened");
-		self.push_pane(Pane::explorer_block(id, dir.clone(), ExplorerBlock::new(dir)));
+		let block = ExplorerBlock::new(dir.clone(), self.settings.files.default_block_view);
+		self.push_pane(Pane::explorer_block(id, dir, block));
 		self.put(focus, id, how);
 		id
 	}
@@ -400,7 +400,7 @@ mod tests {
 
 	#[test]
 	fn history_and_up_navigation_invariants() {
-		let mut b = ExplorerBlock::new(PathBuf::from("/a/b/c"));
+		let mut b = ExplorerBlock::new(PathBuf::from("/a/b/c"), ViewMode::Grid);
 		assert!(!b.can_back());
 		assert!(!b.can_forward());
 		assert!(b.can_up());
@@ -425,7 +425,7 @@ mod tests {
 
 	#[test]
 	fn sort_toggle_defaults_and_flips() {
-		let mut b = ExplorerBlock::new(PathBuf::from("/tmp"));
+		let mut b = ExplorerBlock::new(PathBuf::from("/tmp"), ViewMode::Grid);
 		assert_eq!(b.sort, SortKey::Name);
 		assert!(!b.descending);
 		b.toggle_sort(SortKey::Name);

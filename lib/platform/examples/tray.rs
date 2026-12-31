@@ -1,9 +1,10 @@
 //! Live smoke test for an accessory app (macOS, Windows, Linux): a process
 //! whose only UI is a tray icon. Its window is never shown and it has no
 //! Dock icon, app switcher entry or taskbar button. The tray has a template
-//! icon, a title (macOS), a tooltip and a menu with a header, two actions,
-//! a check item that toggles, a submenu, a separator and Quit; without the
-//! menu (`--no-menu`) clicking the icon reports a click instead.
+//! icon, a title (macOS), a tooltip (Windows and Linux) and a menu with a
+//! header, two actions, a check item that toggles, a submenu, a separator
+//! and Quit; without the menu (`--no-menu`) clicking the icon reports a
+//! click instead.
 //!
 //! Every menu choice and tray click is logged; `STENCIL_LOG=info` shows
 //! them on standard error:

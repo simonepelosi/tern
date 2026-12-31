@@ -1,0 +1,24 @@
+# omp's questions on the smallest phone (320pt wide): the open question following a finger that
+# swipes to the next one and drifts 30px down. The tabs and buttons stay, and so does the chat behind
+# the sheet. The ask card, docked too, folds its other questions instead of giving them tabs: the open
+# one slides under the card's edge and the card stays.
+size 320 568 3
+phone
+home-indicator 0
+ready
+surface-play "goldens/fixtures/omp-panel-ask-multi.jsonl" until 2
+wait 900
+touch down 1 200 380
+touch move 1 150 395 steps 4
+touch move 1 100 410 steps 4
+shot phone-omp-ask-swipe
+touch cancel 1
+wait 600
+size 390 844 3
+surface-play "goldens/fixtures/omp-ask.jsonl" until s:1#187
+wait 900
+shot phone-omp-ask-swipe-card-rest
+touch down 1 330 320
+touch move 1 275 335 steps 4
+touch move 1 220 350 steps 4
+shot phone-omp-ask-swipe-card

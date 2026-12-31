@@ -54,19 +54,18 @@ pub fn location_target(text: &str) -> Option<OpenTarget> {
 	Some(OpenTarget::Path { path: path.to_owned(), line, col, fragment: None })
 }
 
-/// Splits `path[:line[:col]]` or `path:start-end` (a range names its first
-/// line; a bare `:line[:col]` has an empty path).
-pub fn split_position(text: &str) -> (&str, Option<u32>, Option<u32>) {
+/// Splits `path[:line[:col]]` or `path:start-end` (a bare `:line[:col]` has an
+/// empty path).
+pub fn split_position(text: &str) -> (&str, Option<LineRange>, Option<u32>) {
 	let mut parts = text.rsplitn(3, ':');
 	let last = parts.next().unwrap_or_default();
 	let mid = parts.next();
 	let first = parts.next();
-	let number = last.parse::<u32>().ok();
-	match (first, mid, number) {
-		(Some(path), Some(line), Some(col)) if line.parse::<u32>().is_ok() => {
-			(path, line.parse().ok(), Some(col))
+	match (first, mid, last.parse().ok()) {
+		(Some(path), Some(line), Some(col)) if let Ok(line) = line.parse::<u32>() => {
+			(path, Some(line.into()), Some(col))
 		},
-		(_, Some(_), _) if let Some(line) = number.or_else(|| range_start(last)) => {
+		(_, Some(_), _) if let Some(line) = LineRange::parse(last) => {
 			let cut = text.len() - last.len() - 1;
 			(&text[..cut], Some(line), None)
 		},
@@ -101,10 +100,10 @@ fn file_position(target: &str, name: &str) -> bool {
 	line.is_some() && path == name
 }
 
-/// The path, line and column a link `href` without a scheme names: the path
-/// is `%XX`-decoded, its `:line[:col]` suffix or else the `#L12`, `#L12C4`
-/// or `#12` fragment gives the position.
-pub fn path_link(href: &str) -> (String, Option<u32>, Option<u32>) {
+/// The path, lines and column a link `href` without a scheme names: the path
+/// is `%XX`-decoded, its `:line[:col]` or `:start-end` suffix or else the
+/// fragment ([`fragment_position`]) gives the position.
+pub fn path_link(href: &str) -> (String, Option<LineRange>, Option<u32>) {
 	let (path, fragment) = href
 		.split_once('#')
 		.map_or((href, None), |(p, f)| (p, Some(f)));
@@ -117,23 +116,34 @@ pub fn path_link(href: &str) -> (String, Option<u32>, Option<u32>) {
 	(decoded.into_owned(), line, col)
 }
 
-/// The first line of a `start-end` range (`10-20`).
-fn range_start(range: &str) -> Option<u32> {
-	let (start, end) = range.split_once('-')?;
-	end.parse::<u32>().ok()?;
-	start.parse().ok()
-}
-
-/// The line and column a URL fragment names (`L12`, `L12C4`, `12`, `L12:4`;
-/// a range `L10-L20` or `L10-20` names its first line); none for any other
-/// fragment.
-pub fn fragment_position(fragment: &str) -> (Option<u32>, Option<u32>) {
+/// The lines and column a URL fragment names: `L12`, `L12C4`, `12`, `L12:4`,
+/// or a range `L10-L20`, `L10-20` or `10-20`.
+///
+/// A range is of whole lines: columns written in it (`L10C5-L20C7`) are left
+/// out. Any other fragment names none, a heading that starts with a number
+/// (`3-setup`) among them.
+pub fn fragment_position(fragment: &str) -> (Option<LineRange>, Option<u32>) {
 	let f = fragment.trim_start_matches(['L', 'l']);
-	let f = f.split_once('-').map_or(f, |(start, _)| start);
-	let (line, col) = f
+	let (start, end) = f
+		.split_once('-')
+		.map_or((f, None), |(start, end)| (start, Some(end)));
+	let (line, col) = start
 		.split_once(['C', 'c', ':'])
-		.map_or((f, None), |(l, c)| (l, Some(c)));
-	(line.parse().ok(), col.and_then(|c| c.parse().ok()))
+		.map_or((start, None), |(l, c)| (l, Some(c)));
+	let Ok(first) = line.parse::<u32>() else {
+		return (None, None);
+	};
+	let Some(end) = end else {
+		return (Some(first.into()), col.and_then(|c| c.parse().ok()));
+	};
+	let end = end.trim_start_matches(['L', 'l']);
+	let digits = end.find(|c: char| !c.is_ascii_digit()).unwrap_or(end.len());
+	if f.len() == fragment.len() && digits < end.len() {
+		return (None, None);
+	}
+	// From a line on (`L50-`), it is that line.
+	let last = end[..digits].parse().unwrap_or(first);
+	(Some(LineRange::new(first, last)), None)
 }
 
 /// A `file://` URL's path as a local path: on Windows `/C:/x` (or `/C:\x`)

@@ -8,6 +8,37 @@ use stencil_term::ScreenSummary;
 
 use super::*;
 
+/// The far end of a lost host's text ([`Pane::keep_text`]).
+struct Nowhere;
+
+impl stencil_term::Link for Nowhere {
+	fn write(&mut self, _bytes: &[u8]) {}
+
+	/// As a link that never comes back: the views keep the drafts typed while
+	/// it was lost and drop clicks.
+	fn holds_input(&self) -> bool {
+		true
+	}
+
+	fn resize(&mut self, _cols: u16, _rows: u16, _width: u16, _height: u16) {}
+
+	fn paste(&mut self, _text: &str, _flavors: Vec<(String, Vec<u8>)>) {}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		None
+	}
+
+	fn clear(&mut self) {}
+}
+
+/// Text that waited for the wake of a lost program
+/// ([`Pane::take_lost_draft`]).
+pub(super) struct LostDraft {
+	text:     String,
+	/// The surface and the composer in it that it was typed in.
+	composer: Option<(stencil_term::SurfaceId, String)>,
+}
+
 /// A command the shell reported started (OSC 133;C).
 #[derive(Clone, Debug)]
 pub struct Running {
@@ -167,6 +198,8 @@ pub struct Pane {
 	pub term:                 Option<Terminal>,
 	/// Where it works ([`WorkDir`]).
 	pub dir:                  WorkDir,
+	/// Host session to consult on first launch (including a deferred chooser).
+	pub(super) folder_of:     Option<u64>,
 	/// The title the program set (OSC 0/2), empty when none. The running
 	/// command's first surface clears it: until then it is the shell's.
 	pub title:                String,
@@ -177,14 +210,19 @@ pub struct Pane {
 	pub commands:             PaneCommands,
 	/// The program exited with this status (the pane stays to show it).
 	pub exited:               Option<i32>,
-	/// Why the program could not start.
+	/// Why no program runs: it could not start, or it was lost
+	/// ([`Self::program_lost`]).
 	pub error:                Option<String>,
+	/// Whether `error` says that the program was lost, not that it could not
+	/// start.
+	pub program_lost:         bool,
 	/// What its program signalled ([`PaneSignals`]).
 	pub signals:              PaneSignals,
 	/// Its agent and the prompt handed to it ([`AgentTurn`]).
 	pub agent:                AgentTurn,
 	/// The exited program's screen, its surfaces closed (kept to draw the
-	/// transcript it left without its live parts).
+	/// transcript it left without its live parts), or that of one whose host
+	/// was lost ([`Pane::keep_text`]).
 	pub ended:                Option<Terminal>,
 	/// What it shows.
 	pub body:                 Body,
@@ -209,6 +247,10 @@ pub struct Pane {
 	/// the login shell); empty on a remote host, whose daemon picks its own
 	/// ([`Pane::shell`]).
 	pub(super) shell:         String,
+	/// Direct program and arguments to spawn instead of the configured shell
+	/// (for example, invoking `wsl.exe` on Windows when falling back to `gh`
+	/// inside WSL regardless of the user's Windows shell setting).
+	pub(super) direct:        Option<(String, Vec<String>)>,
 	/// Whether `title` only names `cwd` ([`echoes_dir`]) as last worked out,
 	/// with what it was worked out from: it reads the home directory and
 	/// this machine's name, which a frame asking every pane's label must
@@ -230,7 +272,7 @@ pub struct Pane {
 	/// any.
 	pub(crate) restart_id:    Option<u64>,
 	/// Latest daemon instance generation observed for this pane.
-	pub(super) instance:      u64,
+	pub(crate) instance:      u64,
 	/// It sleeps and its wake is under way: its live screen follows.
 	pub waking:               bool,
 	/// Its daemon never puts it to sleep ([`Session::set_keep_awake`]).
@@ -253,14 +295,24 @@ pub struct Pane {
 	/// Input whose original chat cannot safely be identified, never sent to a
 	/// program.
 	pub(crate) unsent:        Option<String>,
-	/// Show the recovered draft when its pane next has focus.
+	/// Show the recovered draft when its pane next has focus
+	/// ([`Self::unsent_due`]).
 	pub(crate) show_unsent:   bool,
+	/// It was lost with its program: nothing says that the chat did not
+	/// reopen.
+	pub(crate) unsent_lost:   bool,
+	/// The surface and the composer in it that show it in the text kept last
+	/// ([`Self::keep_text`]).
+	pub(crate) unsent_shown:  Option<(stencil_term::SurfaceId, String)>,
 	/// The outstanding Find generation and its reply, if delivered.
 	pub(crate) cold_search:   Option<ColdSearch>,
 	/// The notes plugins set on its text, which its surface views draw.
 	pub notes:                PaneNotes,
 	/// Notes and file badges plugins contribute to this git pane, never saved.
 	pub git_annotations:      git::annotations::Annotations,
+	/// The program in front of its terminal, asked of its daemon
+	/// ([`Session::follow_front`]).
+	pub(super) front:         super::front::Front,
 }
 
 /// The notes plugins set on a pane's text (`cx.session:annotate`), which
@@ -354,6 +406,8 @@ pub enum WakeInput {
 	Move(String),
 	Bytes(Vec<u8>),
 	Paste(String, Vec<(String, Vec<u8>)>),
+	/// The caption of files pasted before it ([`Session::paste_caption`]).
+	Caption(String),
 }
 
 impl WakeInput {
@@ -443,12 +497,20 @@ impl WakeQueue {
 			.any(|i| matches!(i, WakeInput::Draft { .. } | WakeInput::Move(_)))
 	}
 
+	/// The composer its last draft was typed in.
+	fn composer(&self) -> Option<String> {
+		self.0.read().items.iter().rev().find_map(|i| match i {
+			WakeInput::Draft { node, .. } => Some(node.clone()),
+			_ => None,
+		})
+	}
+
 	// Once a key goes to the program we cannot predict its effect on the draft.
 	pub(crate) fn forwarding(&self) -> bool {
 		let queue = self.0.read();
 		matches!(
 			queue.items[queue.restart.unwrap_or_default()..].last(),
-			Some(WakeInput::Bytes(_) | WakeInput::Paste(..))
+			Some(WakeInput::Bytes(_) | WakeInput::Paste(..) | WakeInput::Caption(_))
 		)
 	}
 
@@ -526,6 +588,7 @@ impl WakeQueue {
 					canceled |= !flavors.is_empty();
 					text
 				},
+				WakeInput::Caption(text) => text,
 				WakeInput::Bytes(bytes) => {
 					let Ok(text) = String::from_utf8(bytes) else {
 						canceled = true;
@@ -634,6 +697,18 @@ impl Pane {
 		}
 	}
 
+	/// Shows `error`: why its program could not start.
+	pub(super) fn fail_start(&mut self, error: String) {
+		self.error = Some(error);
+		self.program_lost = false;
+	}
+
+	/// Shows `error`: how its program, which had started, was lost.
+	pub(super) fn lose_program(&mut self, error: String) {
+		self.error = Some(error);
+		self.program_lost = true;
+	}
+
 	/// Keep all input for the surviving program if replacement did not commit.
 	pub(super) fn cancel_restart(&mut self) -> bool {
 		if !std::mem::take(&mut self.restarting) {
@@ -660,12 +735,71 @@ impl Pane {
 		handles.handle
 	}
 
+	/// Ends the terminal its daemon fed, which runs it no more or is gone
+	/// itself: `error` shows until a daemon sends its screen again. A remote
+	/// host's text stays to be read meanwhile, its clocks stopped at `clock`
+	/// ([`Self::keep_text`]), but not a plugin block's: the block goes on
+	/// showing its last view. Nor does a chat's a phone had not loaded
+	/// ([`Self::unloaded`]): its text was not here. Input waiting for a remote
+	/// pane's wake ends too: its text becomes an unsent draft
+	/// ([`Self::keep_lost_draft`]).
+	pub(super) fn drop_terminal(&mut self, error: &str, clock: SurfaceClock) {
+		self.cancel_restart();
+		let local = super::hosts::host_of(self.id) == super::hosts::LOCAL;
+		let draft = if local { None } else { self.take_lost_draft() };
+		// The next daemon counts screens from 1 again.
+		self.instance = 0;
+		// Its sleep went with the daemon that kept it; a reattach says
+		// again whether it sleeps.
+		if std::mem::take(&mut self.hibernated) {
+			self.waking = false;
+			self.wake_error = None;
+			self.hibernate_meta = None;
+			self.cold_search = None;
+			self.pending_chunks.clear();
+			if self.term.is_none() {
+				self.lose_program(error.to_owned());
+			}
+		}
+		if self.term.as_ref().is_some_and(Terminal::is_remote) {
+			if local || self.plugin.is_some() || self.unloaded() {
+				self.term = None;
+			} else {
+				self.keep_text(clock);
+			}
+			self.commands.running = None;
+			self.signals.progress = None;
+			self.lose_program(error.to_owned());
+		}
+		if let Some(draft) = draft {
+			self.keep_lost_draft(draft);
+		}
+		// The daemon watching its tmux client is gone with its mirrors.
+		self.tmux = None;
+	}
+
+	/// Its program ended: nothing it ran or said it was doing goes on. A
+	/// status wait the inbox lists is the session's to resolve
+	/// ([`Session::resolve_wait`]).
+	pub(super) fn program_ended(&mut self) {
+		self.commands.running = None;
+		self.signals.progress = None;
+		self.title.clear();
+	}
+
 	/// Keep orphaned text in the pane's local draft editor. Neither a shell
 	/// nor a later, unrelated chat inherits its queued Returns.
 	pub(super) fn recover_wake_input(&mut self) {
-		let Some(queue) = self.wake_input.take() else {
-			return;
-		};
+		if let Some(text) = self.take_wake_text() {
+			self.keep_unsent(text);
+			self.show_unsent = true;
+			self.unsent_lost = false;
+		}
+	}
+
+	/// Ends the wait of input for a wake; its text, if any.
+	fn take_wake_text(&mut self) -> Option<String> {
+		let queue = self.wake_input.take()?;
 		if let Some(term) = &mut self.term {
 			term.defer_input(None);
 		}
@@ -673,10 +807,66 @@ impl Pane {
 		if canceled {
 			self.wake_error = Some(stencil_i18n::tr!("stage.pane.wake_input_canceled").into_owned());
 		}
-		if let Some(text) = text.filter(|text| !text.is_empty()) {
-			self.keep_unsent(text);
-			self.show_unsent = true;
-		}
+		text.filter(|text| !text.is_empty())
+	}
+
+	/// Takes the input waiting for the wake of a program that is lost: no
+	/// later one may hear its Returns and clicks. Its text goes to
+	/// [`Self::keep_lost_draft`] once the pane's own is kept.
+	pub(super) fn take_lost_draft(&mut self) -> Option<LostDraft> {
+		let node = self.wake_input.as_ref()?.composer();
+		let text = self.take_wake_text();
+		// The loss is told already, and no wake failed.
+		self.wake_error = None;
+		let surface = self
+			.term
+			.as_ref()
+			.and_then(|t| t.screen().surfaces().active_inline_id());
+		Some(LostDraft { text: text?, composer: surface.zip(node) })
+	}
+
+	/// Keeps `draft` as an unsent one, which the kept text
+	/// ([`Self::keep_text`]) shows in the composer it was typed in, when that
+	/// is there.
+	pub(super) fn keep_lost_draft(&mut self, draft: LostDraft) {
+		let LostDraft { text, composer } = draft;
+		self.keep_unsent(text);
+		self.show_unsent = true;
+		self.unsent_lost = true;
+		self.unsent_shown = composer;
+		self.refresh_unsent_in_text();
+	}
+
+	/// Has the kept text's composer that shows the unsent draft show it as it
+	/// is now, empty once there is none.
+	pub(crate) fn refresh_unsent_in_text(&mut self) {
+		let text = self.unsent.as_deref().unwrap_or_default();
+		self.unsent_shown =
+			self
+				.unsent_shown
+				.take()
+				.zip(self.ended.as_mut())
+				.and_then(|((key, node), term)| {
+					let surfaces = term.screen().surfaces();
+					let field = surfaces.get(key)?.doc().get(&node)?;
+					// One never sent shows there already, with its attachments.
+					if field.text() != text {
+						let cursor = text.encode_utf16().count();
+						term.screen_mut().keep_lost_draft(key, &node, text, cursor);
+					}
+					Some((key, node))
+				});
+	}
+
+	/// Whether the kept text is there and shows the recovered draft.
+	pub(crate) fn unsent_in_text(&self) -> bool {
+		self.unsent_shown.is_some() && self.keeps_text()
+	}
+
+	/// Whether the recovered draft is due to be shown: not while the text that
+	/// stays of its program shows it.
+	pub(crate) fn unsent_due(&self) -> bool {
+		self.show_unsent && !self.unsent_in_text()
 	}
 
 	/// Retain an unsent draft without overwriting an earlier recovery.
@@ -730,6 +920,7 @@ impl Pane {
 		self.hibernate_meta = None;
 		self.commands.handles.command_started();
 		self.agent.listed_omp_session = None;
+		self.agent.listed_acp_session = None;
 		self.cold_search = None;
 		self.pending_chunks.clear();
 		self.can_sleep = false;
@@ -742,9 +933,7 @@ impl Pane {
 		self.agent.carly_turn = false;
 		self.exited = None;
 		self.error = None;
-		self.commands.running = None;
-		self.signals.progress = None;
-		self.title.clear();
+		self.program_ended();
 		self.surfaced = false;
 	}
 
@@ -850,9 +1039,25 @@ impl Pane {
 		true
 	}
 
+	/// Whether the program on `screen` takes a caption as a bracketed paste:
+	/// it reads pastes itself (mode 5522) and takes bracketed ones too (mode
+	/// 2004).
+	pub(crate) const fn brackets_caption(screen: &stencil_term::Screen) -> bool {
+		screen.paste_events() && screen.bracketed_paste()
+	}
+
+	/// What types `text`, the caption of files just pasted, into the program
+	/// on `screen` that [`Self::brackets_caption`]; `None` for any other. Its
+	/// control codes go as their symbols: written as input, the text has
+	/// nothing else to keep them from ending the bracket.
+	pub(super) fn caption_input(screen: &stencil_term::Screen, text: &str) -> Option<Vec<u8>> {
+		Self::brackets_caption(screen)
+			.then(|| stencil_term::encode_paste(&crate::paste::replace_controls(text), true))
+	}
+
 	/// A dialog can be the prerequisite for the editor becoming sendable.
 	/// Its keystrokes and pastes must go to it, never into a pending prompt.
-	fn prerequisite(surface: &stencil_term::Surface) -> bool {
+	pub(crate) fn prerequisite(surface: &stencil_term::Surface) -> bool {
 		use stencil_term::surface::{Kind, part};
 		let doc = surface.doc();
 		if doc
@@ -1010,6 +1215,10 @@ impl Pane {
 				},
 				WakeInput::Bytes(bytes) => term.write(&bytes),
 				WakeInput::Paste(text, flavors) => term.paste(&text, flavors),
+				WakeInput::Caption(text) => match Self::caption_input(term.screen(), &text) {
+					Some(input) => term.write(&input),
+					None => term.paste(&text, Vec::new()),
+				},
 			}
 		}
 		true
@@ -1062,6 +1271,7 @@ impl HibernatedMeta {
 
 /// Where a pane works: its directory, the host that reported it, and
 /// whether its shell did.
+#[derive(Clone)]
 pub struct WorkDir {
 	/// The working directory: where it started, then what the shell reports
 	/// (OSC 7), or, with no shell reporting it (an agent), where its daemon
@@ -1126,36 +1336,59 @@ pub struct AgentTurn {
 	/// the window it moved from knew: what an omp that reported its session
 	/// before this window saw its output runs (`Pane::omp_session`).
 	pub listed_omp_session: Option<String>,
+	/// The `tern acp` chat its daemon listed it with, as
+	/// `listed_omp_session` is for omp (`Pane::acp_session`).
+	pub listed_acp_session: Option<String>,
 }
 
 /// What a pane's program signalled: alerts, bells, finished turns and
 /// progress.
 pub struct PaneSignals {
 	/// The newest unseen [`Alert`] (the inbox keeps the rest).
-	pub alert:          Option<Alert>,
+	pub alert:           Option<Alert>,
 	/// Bells rung so far (the view flashes when it grows).
-	pub bells:          u32,
+	pub bells:           u32,
 	/// Pieces of work its program said it finished so far (OSC 7501
 	/// `done`; the view closes the edge ring when it grows).
-	pub turns:          u32,
+	pub turns:           u32,
 	/// The composer should not highlight a failure from the current status
 	/// after it has been seen. A new status resets this.
-	pub failure_seen:   bool,
+	pub failure_seen:    bool,
 	/// When its program's status ([`Pane::state`]) last changed
 	/// ([`stencil_time::clock::now`]: pinned in headless runs); `None` before
 	/// it said any or once it cleared it. The Agents widget's card tells how
 	/// long each agent has been working or waiting.
-	pub since:          Option<jiff::Timestamp>,
+	pub since:           Option<jiff::Timestamp>,
 	/// Progress the program reported (OSC 9;4): state and percent.
-	pub progress:       Option<(ProgressState, u8)>,
+	pub progress:        Option<(ProgressState, u8)>,
 	/// Its program said so itself (OSC 7501) when it last failed out of
 	/// sight, not its progress alone (OSC 9;4): what lets its tab say it.
-	pub said_failed:    bool,
+	pub said_failed:     bool,
+	/// The password prompt its program rests at ([`password`]).
+	#[cfg(native)]
+	pub(super) password: Option<password::Prompt>,
 	/// The status records the poll last read for the tab's line
 	/// ([`Records::revision`]), while [`Settings::tab_activity`] shows it.
-	pub(super) records: u64,
+	pub(super) records:  u64,
 	/// What the line could read of them ([`crate::attention::line_hash`]).
-	pub(super) line:    u64,
+	pub(super) line:     u64,
+	/// The state of its program's status reports as plugins last heard it
+	/// ([`PaneSignals::report`]) and read it (`cx.session:panes()`), so the
+	/// two always agree.
+	pub status:          AttentionState,
+}
+
+impl PaneSignals {
+	/// Takes `state` as what the program of pane `pane` reports now; the
+	/// event telling plugins when that is another state.
+	pub(super) fn report(
+		&mut self,
+		pane: u64,
+		state: AttentionState,
+	) -> Option<crate::plugins::Event> {
+		(std::mem::replace(&mut self.status, state) != state)
+			.then_some(crate::plugins::Event::StatusChanged { pane, state })
+	}
 }
 
 /// What views other than a pane's surface views read of its program's
@@ -1287,6 +1520,7 @@ impl Pane {
 				carly_turn: false,
 				launching: false,
 				listed_omp_session: None,
+				listed_acp_session: None,
 			},
 			commands: PaneCommands {
 				handles:    shell_events::HandleTracker::new(),
@@ -1300,20 +1534,25 @@ impl Pane {
 			},
 			term: None,
 			dir: WorkDir { path: cwd, host: None, reported: false },
+			folder_of: None,
 			title: String::new(),
 			surfaced: false,
 			exited: None,
 			error: None,
+			program_lost: false,
 			signals: PaneSignals {
-				alert:        None,
-				bells:        0,
-				turns:        0,
-				failure_seen: false,
-				since:        None,
-				progress:     None,
-				said_failed:  false,
-				records:      0,
-				line:         0,
+				alert:                   None,
+				bells:                   0,
+				turns:                   0,
+				failure_seen:            false,
+				since:                   None,
+				progress:                None,
+				said_failed:             false,
+				#[cfg(native)]
+				password:                None,
+				records:                 0,
+				line:                    0,
+				status:                  AttentionState::Idle,
 			},
 			ended: None,
 			body: Body::Program,
@@ -1323,6 +1562,7 @@ impl Pane {
 			end_on_success: false,
 			reopens: None,
 			shell: String::new(),
+			direct: None,
 			echo: RefCell::new(None),
 			place: RefCell::new(None),
 			surface_facts: None,
@@ -1340,9 +1580,12 @@ impl Pane {
 			wake_draft: None,
 			unsent: None,
 			show_unsent: false,
+			unsent_lost: false,
+			unsent_shown: None,
 			cold_search: None,
 			notes: PaneNotes::default(),
 			git_annotations: git::annotations::Annotations::default(),
+			front: super::front::Front::default(),
 		}
 	}
 
@@ -1434,6 +1677,19 @@ impl Pane {
 	/// mid-work. The view gives it the edge glow (stage.css `.tn-glow`).
 	pub fn carly_working(&self) -> bool {
 		self.agent.carly_turn && self.agent.prompt.is_none() && self.working()
+	}
+
+	/// Whether its program stopped to ask for a password that nobody saw it
+	/// ask for or answered yet (`agents.notify_password`).
+	pub const fn awaits_password(&self) -> bool {
+		#[cfg(native)]
+		{
+			matches!(self.signals.password, Some(prompt) if prompt.waits())
+		}
+		#[cfg(wasm)]
+		{
+			false
+		}
 	}
 
 	/// Whether it is an agent, however it started: an agent block (it runs
@@ -1534,6 +1790,15 @@ impl Pane {
 			.term
 			.as_ref()
 			.is_some_and(|term| term.with_screen_summary(|s| s.outline))
+	}
+
+	/// Whether its terminal is the outline of a chat or another surface
+	/// ([`Self::outlined`]): the cells are a shell's screen, but none of what
+	/// the program shows.
+	pub fn unloaded(&self) -> bool {
+		self.term.as_ref().is_some_and(|term| {
+			term.with_screen_summary(|s| s.outline && (s.live || s.chat_doc.is_some()))
+		})
 	}
 
 	/// Whether its live surface is a chat session
@@ -1763,6 +2028,34 @@ impl Pane {
 			.or(self.agent.listed_omp_session.as_deref())
 	}
 
+	/// The `<agent>:<session>` of the `tern acp` chat it runs: the one the
+	/// chat reported since this window saw its output (the OSC 1337 user
+	/// variable [`ACP_SESSION_VAR`](shell_events::ACP_SESSION_VAR)), else the
+	/// one its daemon listed it with ([`Pane::listed_acp_session`]); `None`
+	/// when neither said one. The screen's copy of the variable counts only
+	/// in an agent block: in a shell it outlives the chat that set it.
+	#[cfg(native)]
+	pub fn acp_session(&self) -> Option<&str> {
+		match &self.commands.handles.handle {
+			Some(shell_events::SessionHandle::Acp(session)) => return Some(session.as_str()),
+			// An omp started where a chat ended without taking its report back.
+			Some(shell_events::SessionHandle::Omp(_)) => return None,
+			None => {},
+		}
+		self
+			.term
+			.as_ref()
+			.filter(|_| self.agent.command.is_some())
+			.and_then(|t| {
+				t.screen()
+					.user_vars()
+					.iter()
+					.find(|(name, _)| name == shell_events::ACP_SESSION_VAR)
+			})
+			.and_then(|(_, session)| shell_events::parse_acp_session(session))
+			.or(self.agent.listed_acp_session.as_deref())
+	}
+
 	/// Where the omp session it runs keeps its `local://` files, when this
 	/// machine can read that directory: the pane and what it reports are
 	/// both of this machine. omp keeps them beside the session file:
@@ -1964,6 +2257,75 @@ impl Pane {
 		args
 	}
 
+	/// The terminal to scroll, search and select in: its program's, or a
+	/// lost host's text ([`Self::keep_text`]), not the last screen of a
+	/// program that exited.
+	pub fn navigable(&self) -> Option<&Terminal> {
+		let kept = || {
+			self
+				.ended
+				.as_ref()
+				.filter(|t| t.screen().local_navigation())
+		};
+		self.term.as_ref().or_else(kept)
+	}
+
+	/// [`Self::navigable`], to change.
+	pub fn navigable_mut(&mut self) -> Option<&mut Terminal> {
+		let kept = self
+			.ended
+			.as_mut()
+			.filter(|t| t.screen().local_navigation());
+		self.term.as_mut().or(kept)
+	}
+
+	/// Keeps the screen of a program whose host was lost, or runs it no more,
+	/// to be read: it says nothing of what the program does now, its clocks
+	/// stop at `clock`, and input goes nowhere.
+	pub(super) fn keep_text(&mut self, clock: SurfaceClock) {
+		let Some(mut lost) = self.term.take() else {
+			return;
+		};
+		// Out of the terminal, whose worker may parse on what is left of the
+		// output.
+		let mut screen = std::mem::replace(lost.screen_mut(), stencil_term::Screen::new(1, 1));
+		screen.set_surface_clock(clock.now_ms());
+		screen.program_exited();
+		screen.program_lost();
+		let mut term = Terminal::remote(screen, Nowhere, &stencil_term::Inbox::new());
+		term.set_local_navigation(true);
+		self.ended = Some(term);
+		self.unsent_shown = None;
+	}
+
+	/// Whether it shows the text of a lost host's program
+	/// ([`Self::keep_text`]), not the last screen of one that exited.
+	pub fn keeps_text(&self) -> bool {
+		self
+			.ended
+			.as_ref()
+			.is_some_and(|t| t.screen().local_navigation())
+	}
+
+	/// Takes the terminal its grid scrolls and selects in
+	/// ([`Self::navigable`]). [`Self::give_back`] returns it.
+	pub(crate) fn lend(&mut self) -> Option<Terminal> {
+		self
+			.term
+			.take()
+			.or_else(|| self.ended.take_if(|t| t.screen().local_navigation()))
+	}
+
+	/// Returns what [`Self::lend`] took.
+	pub(crate) fn give_back(&mut self, term: Terminal) {
+		// Awake, only a lost host's text navigates locally.
+		if !self.hibernated && term.screen().local_navigation() {
+			self.ended = Some(term);
+		} else {
+			self.term = Some(term);
+		}
+	}
+
 	/// Whether a program runs (or is about to start) in the pane.
 	pub const fn alive(&self) -> bool {
 		self.exited.is_none() && self.error.is_none()
@@ -1978,3 +2340,6 @@ impl Pane {
 			.is_some_and(|term| term.with_screen_summary(|summary| summary.at_prompt))
 	}
 }
+
+#[cfg(all(test, desktop))]
+mod tests;

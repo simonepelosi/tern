@@ -63,7 +63,10 @@
 use std::{
 	io::{self, BufRead as _, BufReader, Write as _},
 	path::{Path, PathBuf},
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
 	thread,
 	time::{Duration, Instant, SystemTime},
 };
@@ -199,6 +202,9 @@ pub struct Request {
 	/// A database `tern db` opens (`files` is empty then).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub database:         Option<Database>,
+	/// A branch review `tern review` opens (`files` is empty then).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub review:           Option<Review>,
 	/// A developer crash of `pane`'s surface view (`files` is empty then).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub crash:            Option<String>,
@@ -213,6 +219,24 @@ pub struct Request {
 	/// which the window may raise itself.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub activation_token: Option<String>,
+}
+
+/// A branch review `tern review` opens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+	/// A directory inside the checkout, absolute.
+	pub path:  String,
+	/// The branch, tag or commit to compare with; `None` uses the branch's
+	/// default base.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub base:  Option<String>,
+	/// A name for the review's tab.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub name:  Option<String>,
+	/// Bring the review's tab forward and focus it; otherwise it opens in the
+	/// background.
+	#[serde(default)]
+	pub focus: bool,
 }
 
 /// What `tern download` or `tern upload` asks the window showing its pane.
@@ -477,6 +501,9 @@ impl Replier {
 	}
 }
 
+/// Distinguishes listeners started in the same nanosecond by one process.
+static LISTENERS: AtomicU64 = AtomicU64::new(0);
+
 impl Listener {
 	/// Listens on a socket of this process's own, in a private directory
 	/// under the temporary directory; `wake` wakes the window per request.
@@ -487,7 +514,8 @@ impl Listener {
 		let nonce = SystemTime::now()
 			.duration_since(SystemTime::UNIX_EPOCH)
 			.map_or_default(|d| d.subsec_nanos());
-		let dir = std::env::temp_dir().join(format!("tern-{}-{nonce:08x}", std::process::id()));
+		let seq = LISTENERS.fetch_add(1, Ordering::Relaxed);
+		let dir = std::env::temp_dir().join(format!("tern-{}-{nonce:08x}-{seq}", std::process::id()));
 		// Pipes live apart from the filesystem on Windows.
 		let socket = if cfg!(windows) {
 			super::private_socket(&dir)
@@ -635,6 +663,7 @@ pub fn open(
 			database: None,
 			crash: None,
 			transfer: None,
+			review: None,
 			feedback: None,
 			activation_token: activation_token(),
 		};
@@ -649,6 +678,7 @@ pub fn open(
 		database: None,
 		crash: None,
 		transfer: None,
+		review: None,
 		feedback: None,
 		activation_token: activation_token(),
 	};
@@ -656,6 +686,65 @@ pub fn open(
 		return Ok(opened);
 	}
 	in_daemon(script, near, files, place, wait)
+}
+
+/// Opens branch review `review` in the Tern window showing the pane this
+/// process runs in.
+///
+/// Unlike [`open`], a review lives in a window's git view, so there is no
+/// daemon fallback: no window taking opens is an error. The request carries
+/// [`Request::review`] and the window replies with the review's block once
+/// the branch and its base were read. `window` names another window by its
+/// key: the review opens in the session that one shows.
+///
+/// # Errors
+/// Outside a Tern window, when the window is too old for reviews, or when the
+/// checkout, branch or base fails.
+pub fn open_review(review: &Review, window: Option<&str>) -> io::Result<Opened> {
+	let _span =
+		tracing::debug_span!("open_review", base = ?review.base, focus = review.focus).entered();
+	let set = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+	let token = review.focus.then(activation_token).flatten();
+	let request = |pane| Request {
+		files: Vec::new(),
+		place: Place::Default,
+		pane,
+		wait: false,
+		database: None,
+		crash: None,
+		transfer: None,
+		review: Some(review.clone()),
+		feedback: None,
+		activation_token: token.clone(),
+	};
+	let opened = if window.is_none()
+		&& let Some(socket) = set(WINDOW_SOCKET_ENV)
+	{
+		let pane = set(WINDOW_PANE_ENV).and_then(|p| p.to_str()?.parse().ok());
+		in_window(Path::new(&socket), &request(pane))?
+	} else {
+		let socket = script::socket().ok_or_else(|| {
+			io::Error::other(stencil_i18n::tr!("daemon.open.runs_pane_only").into_owned())
+		})?;
+		// The daemon sends a request naming a pane to the window showing it,
+		// whatever window was asked for: one asked for hears of no pane.
+		let (script, near) = match window {
+			Some(key) => (Script::connect_cli_in(&socket, key)?, None),
+			None => (Script::connect_cli_here_in(&socket)?, script::pane_here(&socket)),
+		};
+		relayed(&script, &request(near))?.ok_or_else(|| {
+			io::Error::other(
+				stencil_i18n::tr!("daemon.open.no_window_takes_review_requests").into_owned(),
+			)
+		})?
+	};
+	if opened.blocks.len() != 1 {
+		return Err(io::Error::new(
+			io::ErrorKind::Unsupported,
+			stencil_i18n::tr!("daemon.open.window_showing_pane_too_old_review").into_owned(),
+		));
+	}
+	Ok(opened)
 }
 
 /// Crashes the surface view of the pane this process runs in.
@@ -702,6 +791,7 @@ pub fn crash_pane() -> io::Result<()> {
 			stencil_i18n::tr!("daemon.open.developer_triggered_pane_crash").into_owned(),
 		),
 		transfer:         None,
+		review:           None,
 		feedback:         None,
 		activation_token: None,
 	};
@@ -779,6 +869,7 @@ pub fn transfer(transfer: Transfer) -> io::Result<Vec<String>> {
 		wait: false,
 		database: None,
 		crash: None,
+		review: None,
 		transfer: Some(transfer),
 		feedback: None,
 		activation_token: None,
@@ -801,6 +892,7 @@ pub fn draft(feedback: Feedback) -> io::Result<()> {
 		database: None,
 		crash: None,
 		transfer: None,
+		review: None,
 		feedback: Some(feedback),
 		activation_token: None,
 	})?)
@@ -890,6 +982,7 @@ pub fn open_database(db: &Database, place: Place, window: Option<&str>) -> io::R
 			database: Some(db.clone()),
 			crash: None,
 			transfer: None,
+			review: None,
 			feedback: None,
 			activation_token: activation_token(),
 		};
@@ -1122,6 +1215,7 @@ mod tests {
 			transfer:         Some(Transfer::Download {
 				files: vec![Remote { path: String::from("/srv/logs"), dir: true }],
 			}),
+			review:           None,
 			feedback:         None,
 			activation_token: None,
 		};

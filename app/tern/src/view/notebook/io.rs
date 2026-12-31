@@ -20,6 +20,7 @@ use stencil_kit::ToastLevel;
 #[cfg(desktop)]
 use stencil_notebook::store;
 use stencil_notebook::{Notebook, store::Export};
+use stencil_textbuf::Rope;
 use stencil_window::system::{DialogResult, FileFilter, MessageBox, MessageKind};
 
 use super::{Phase, kernel, model::Model};
@@ -93,6 +94,15 @@ impl File {
 			writing: None,
 			reading: false,
 		}
+	}
+
+	/// Whether the document's `text` was loaded or written here: any other is
+	/// another window's, or was kept over a restart.
+	fn ours(&self, text: &Rope) -> bool {
+		[&self.text, &self.replaced]
+			.into_iter()
+			.flatten()
+			.any(|ours| *text == ours.as_str())
 	}
 
 	/// Nothing waits on the hub: no save, checkpoint, revert or read in
@@ -403,15 +413,8 @@ pub fn save(app: &mut Tern, id: u64, checkpoint_too: bool) {
 	let again = Again { checkpoint: checkpoint_too, to: None, rename: None };
 	// Another window typing into the file (a text block on it): its
 	// unsaved text is never merged with this JSON unasked.
-	let theirs = file::document(app, f.handle).is_some_and(|state| {
-		!state.clean
-			&& state.text.as_ref().is_some_and(|text| {
-				[&f.text, &f.replaced]
-					.into_iter()
-					.flatten()
-					.all(|ours| *text != ours.as_str())
-			})
-	});
+	let theirs = file::document(app, f.handle)
+		.is_some_and(|state| !state.clean && state.text.as_ref().is_some_and(|text| !f.ours(text)));
 	if theirs {
 		ask_overwrite(
 			app,
@@ -1580,6 +1583,7 @@ fn answer_close(app: &mut Tern, blocks: &[(u64, u64)], then: Then, button: usize
 		{
 			view.let_go = Some(asked);
 			view.closing = None;
+			discard(app, id);
 		}
 	}
 	if saves.is_empty() {
@@ -1588,6 +1592,23 @@ fn answer_close(app: &mut Tern, blocks: &[(u64, u64)], then: Then, button: usize
 		// The saves settle the blocks; the close goes on once they have
 		// ([`poll_close`]); a failed one keeps the blocks open.
 		app.notebooks.after_saves = Some((saves, then));
+	}
+}
+
+/// The user lets go of block `id`'s notebook: the unsaved changes its file had
+/// when it loaded go too. Others stay (kept over a restart while the block
+/// went on with its own cells): its user was not asked about those.
+fn discard(app: &mut Tern, id: u64) {
+	let Some(f) = app
+		.stage
+		.registered::<crate::view::notebook::NotebookView>(id)
+		.and_then(|v| v.file.as_ref())
+	else {
+		return;
+	};
+	let h = f.handle;
+	if file::unsaved_text(app, h).is_some_and(|text| f.ours(&text)) {
+		file::discard_document(app, h);
 	}
 }
 

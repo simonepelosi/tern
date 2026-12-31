@@ -90,6 +90,7 @@ stencil-pdf = { path = "lib/pdf" }
 stencil-pdf-gfx = { path = "lib/pdf-gfx" }
 stencil-platform = { path = "lib/platform" }
 stencil-procs = { path = "lib/procs" }
+stencil-raster = { path = "lib/raster" }
 stencil-screen = { path = "lib/screen" }
 stencil-secrets = { path = "lib/secrets" }
 stencil-settings = { path = "lib/settings" }
@@ -300,6 +301,7 @@ hmac = { version = "0.13.0", default-features = false }
 http = { version = "1.5.0", default-features = false, features = ["std"] }
 # Loopback fixture requests for trusted film production scripts.
 httparse = "1.10.1"
+icu_properties = "2.4.0"
 # SIXEL resamples into an exact terminal cell rectangle with Lanczos3.
 # All codec work belongs to stencil-image.
 image = { version = "0.25", default-features = false }
@@ -787,6 +789,8 @@ wayland-protocols = { version = "0.32.13", features = ["client", "staging", "uns
 # (`Level::Status` windows) on the overlay layer of KDE, wlroots compositors,
 # Hyprland and COSMIC.
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+# stencil-screen (Linux): the virtual keyboard of wlroots, Hyprland and niri.
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 web-sys = { version = "0.3", features = [
 	"AddEventListenerOptions",
 	"BinaryType",
@@ -859,8 +863,9 @@ web-time = "1.1.0"
 webview2-com = "0.39.1"
 # The Win32 host's OLE drag and drop (COM objects via `#[implement]`, whose
 # expansion names `windows_core`), file dialogs, spell checking (`ISpellChecker`),
-# toast notifications and the share sheet (WinRT); stencil-screen's Windows
-# host (DXGI desktop duplication on Direct3D 11, SendInput, the clipboard);
+# toast notifications, the share sheet and the on-screen keyboard (WinRT);
+# stencil-screen's Windows host (DXGI desktop duplication on Direct3D 11,
+# SendInput, the clipboard);
 # stencil-gfx's Direct3D 11 backend (DXGI, DirectComposition swapchains, FXC
 # loaded from the system folder) and OpenGL backend's WGL layer (pixel formats,
 # contexts, `opengl32.dll`); the version accesskit_windows already uses.
@@ -871,6 +876,7 @@ windows = { version = "0.62.2", default-features = false, features = [
 	"Storage",
 	"Storage_Streams",
 	"UI_Notifications",
+	"UI_ViewManagement",
 	"Win32_Devices_Display",
 	"Win32_Foundation",
 	"Win32_Globalization",
@@ -891,6 +897,7 @@ windows = { version = "0.62.2", default-features = false, features = [
 	"Win32_System_StationsAndDesktops",
 	"Win32_System_SystemServices",
 	"Win32_System_Threading",
+	"Win32_System_WinRT",
 	"Win32_UI_HiDpi",
 	"Win32_UI_Input_KeyboardAndMouse",
 	"Win32_UI_Shell",

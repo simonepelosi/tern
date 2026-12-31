@@ -1,0 +1,48 @@
+# The disassembler's navigator over a synthetic database of 6,000 functions.
+# Flat: the Functions list as opened, then scrolled until it is all loaded
+# (6000 of 6000). In folders: Net open from the keyboard, with the folder in
+# it and its functions; the field naming a new folder; the same tree in the
+# phone's width.
+ready
+disasm fixture flat
+shot disasm-navigator-flat
+move 150 500
+wheel 0 200000
+disasm wait
+wheel 0 200000
+disasm wait
+wheel 0 200000
+disasm wait
+wheel 0 200000
+disasm wait
+wheel 0 200000
+disasm wait
+wheel 0 200000
+disasm wait
+wheel 0 200000
+disasm wait
+wheel 0 200000
+disasm wait
+wheel 0 200000
+disasm wait
+wheel 0 200000
+disasm wait
+wheel 0 200000
+disasm wait
+wheel 0 200000
+wait 300
+shot disasm-navigator-end
+disasm fixture folders
+click .tn-pane.on .da-side-filter
+key Down
+key Right
+disasm wait
+shot disasm-navigator-folders
+click ".tn-pane.on .da-side-extra .da-ic-btn"
+wait 300
+shot disasm-navigator-name
+key Escape
+phone
+size 390 844 3
+wait 600
+shot disasm-navigator-phone

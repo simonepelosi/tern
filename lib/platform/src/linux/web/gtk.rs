@@ -72,6 +72,7 @@ use crate::{
 	PointerButton, WebProxy, WebStore, WebViewSnapshot,
 	dl::{Library, api},
 	linux::now,
+	webengine::Routes,
 	webview::SCRIPT_WORLD,
 };
 
@@ -450,6 +451,8 @@ pub struct Engine {
 	/// WebKitGTK steps a mouse's wheel tick by the view's size, not
 	/// [`LINE_STEP`] (2.42 and later): see [`wheel_ticks`].
 	steps:            bool,
+	/// The proxies those contexts load through.
+	routes:           Routes,
 	/// Its network proxy settings, when it has them.
 	proxy:            Option<(webkit::ProxyApi, GtkProxy)>,
 	/// View-transition features to keep off on every view (`ViewTransitions`,
@@ -517,6 +520,7 @@ impl Engine {
 			get,
 			set,
 			contexts: RefCell::default(),
+			routes: Routes::default(),
 			sandbox: sandboxed(),
 			dark: Cell::new(None),
 			steps: version >= (2, 42),
@@ -718,22 +722,20 @@ impl Engine {
 		webkit::save_downloads(&self.glib, context);
 	}
 
-	/// Sends the connections of web `context`'s store through `proxy`.
-	fn route(&self, context: *mut c_void, proxy: WebProxy<'_>) {
+	/// Sends the connections of web `context`'s store through `proxy`, or
+	/// the system's way without one.
+	fn route(&self, context: *mut c_void, proxy: Option<WebProxy<'_>>) {
 		let Some((settings, set)) = &self.proxy else {
 			tracing::warn!("this WebKitGTK cannot proxy a page; it loads directly");
 			return;
 		};
 		// SAFETY: a live context, which owns its manager.
 		let manager = unsafe { (self.gtk.webkit_web_context_get_website_data_manager)(context) };
-		webkit::with_proxy(settings, proxy, |raw| {
-			// SAFETY: a live manager and settings, which it copies.
+		webkit::with_proxy(settings, proxy, |mode, raw| {
+			// SAFETY: a live manager and settings (null for the system's way),
+			// which it copies.
 			unsafe {
-				(set.webkit_website_data_manager_set_network_proxy_settings)(
-					manager,
-					webkit::PROXY_CUSTOM,
-					raw,
-				);
+				(set.webkit_website_data_manager_set_network_proxy_settings)(manager, mode, raw);
 			}
 		});
 	}
@@ -803,7 +805,11 @@ impl Engine {
 				context
 			},
 		};
-		if let Some(proxy) = proxy {
+		let rerouted = match &dir {
+			Some(dir) => self.routes.change(dir, proxy),
+			None => proxy.is_some(),
+		};
+		if rerouted {
 			self.route(context, proxy);
 		}
 		let gtk = &self.gtk;

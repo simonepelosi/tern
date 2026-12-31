@@ -97,6 +97,13 @@ pub(super) struct Pane {
 	/// Whether its windows were last told its program waits for a password
 	/// ([`Reply::PasswordInput`]); `None` until they were told at all.
 	pub(super) password:      Option<bool>,
+	/// The program in front of its terminal, as its windows were last told
+	/// ([`Reply::Foreground`]).
+	pub(super) front:         Option<String>,
+	/// It wrote since [`Self::front`] was read: another program may have
+	/// come in front ([`Daemon::check_fronts`]).
+	#[cfg_attr(not(unix), expect(dead_code, reason = "only unix looks between sweeps"))]
+	pub(super) front_due:     bool,
 	/// The tmux pane it mirrors ([`watch`]): no user's pane, so no
 	/// structure, state file, plugin or event names it, and only windows
 	/// at [`wire::TMUX_LEVEL`] get it.
@@ -217,6 +224,15 @@ impl Pane {
 		self.open && self.exited.is_none() && self.term.password_input()
 	}
 
+	/// Whether the processes in front of its terminal are looked at: a user's
+	/// pane running a program on this machine.
+	pub(super) const fn reads_front(&self) -> bool {
+		(process::FOLLOWS || cfg!(windows))
+			&& self.plugin.is_none()
+			&& self.shadow.is_none()
+			&& self.exited.is_none()
+	}
+
 	/// Whether it follows where its program works ([`Pane::moved_to`]): it
 	/// runs a command (`-c`: an agent), which still runs, and no shell
 	/// reported a directory (OSC 7), which would say better.
@@ -266,6 +282,7 @@ impl Pane {
 				title: h.meta.title.clone(),
 				followed: false,
 				omp_session_file: h.meta.omp_session_file.clone(),
+				acp_session: h.meta.acp_session.clone(),
 				quiet_ms: u64::try_from(self.wrote_at.elapsed().as_millis()).unwrap_or(u64::MAX),
 				working: false,
 				hibernated,
@@ -291,6 +308,10 @@ impl Pane {
 			followed: self.tmux.dir.is_some(),
 			omp_session_file: match &self.handles.handle {
 				Some(Handle::Omp(file)) => Some(file.clone()),
+				_ => None,
+			},
+			acp_session: match &self.handles.handle {
+				Some(Handle::Acp(session)) => Some(session.clone()),
 				_ => None,
 			},
 			quiet_ms: u64::try_from(self.wrote_at.elapsed().as_millis()).unwrap_or(u64::MAX),

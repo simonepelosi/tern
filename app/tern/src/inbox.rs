@@ -5,8 +5,8 @@
 //! pane out of sight rings the bell, finishes a long command, exits with a
 //! failure, or its program says it waits on you, finished or failed (OSC
 //! 7501; a program that does not report its status waits on you when it
-//! sends a notification), and drops a pane's entries once the pane is seen
-//! or closed.
+//! sends a notification, and any does once it stops to ask for a password),
+//! and drops a pane's entries once the pane is seen or closed.
 //! Repeats coalesce: a pane has at most one entry per kind, moved to the
 //! top with a count, so a chatty program never floods the list. Order comes
 //! from a sequence number, never the clock, so headless runs are
@@ -188,6 +188,8 @@ pub enum Kind {
 	Waiting,
 	/// A program reports being blocked.
 	StatusWait,
+	/// A program stopped to ask for a password.
+	PasswordWait,
 	/// A program finished a piece of work.
 	Finished,
 	/// A program failed.
@@ -448,14 +450,22 @@ impl Session {
 		self.record_as(pane, Alert::Waiting, Kind::StatusWait, detail);
 	}
 
-	/// Resolves only the pane's status wait and restores the mark of what
-	/// remains.
-	pub(crate) fn resolve_status_wait(&mut self, pane: u64) {
+	/// Records that pane `pane`'s program stopped out of sight to ask for a
+	/// password.
+	#[cfg(native)]
+	pub(crate) fn record_password_wait(&mut self, pane: u64) {
+		let detail = stencil_i18n::tr!("cli.inbox.waiting_for_a_password").into_owned();
+		self.record_as(pane, Alert::Waiting, Kind::PasswordWait, Some(detail));
+	}
+
+	/// Resolves only the pane's wait of kind `kind` and restores the mark of
+	/// what remains.
+	pub(crate) fn resolve_wait(&mut self, pane: u64, kind: Kind) {
 		let Some(index) = self
 			.inbox
 			.entries
 			.iter()
-			.position(|e| e.pane == pane && e.kind == Kind::StatusWait)
+			.position(|e| e.pane == pane && e.kind == kind)
 		else {
 			return;
 		};
@@ -510,15 +520,17 @@ impl Session {
 		taken
 	}
 
-	/// Puts entries taken out back (Undo), except resolved status waits
-	/// and entries whose pane is gone, and restores their panes' marks.
+	/// Puts entries taken out back (Undo), except resolved waits and entries
+	/// whose pane is gone, and restores their panes' marks.
 	pub fn restore_entries(&mut self, entries: Vec<Entry>) {
 		let alive: Vec<Entry> = entries
 			.into_iter()
 			.filter(|e| {
-				self
-					.pane(e.pane)
-					.is_some_and(|p| e.kind != Kind::StatusWait || p.state() == Some(State::Blocked))
+				self.pane(e.pane).is_some_and(|p| match e.kind {
+					Kind::StatusWait => p.state() == Some(State::Blocked),
+					Kind::PasswordWait => p.awaits_password(),
+					_ => true,
+				})
 			})
 			.collect();
 		#[expect(

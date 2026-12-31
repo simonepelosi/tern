@@ -846,6 +846,25 @@ impl Screen {
 		set
 	}
 
+	/// Sets the text of field `node_id` of a surface a lost program left
+	/// ([`Screen::program_lost`]) to the draft the user had typed there, its
+	/// caret at `cursor` (UTF-16).
+	pub fn keep_lost_draft(&mut self, key: SurfaceId, node_id: &str, text: &str, cursor: usize) {
+		if !self.tsp.surfaces.lost() {
+			return;
+		}
+		let Some(surface) = self.tsp.surfaces.get_mut(key) else {
+			return;
+		};
+		let draft =
+			serde_json::json!({"text": text, "cursor": cursor, "anchor": null, "decor": null});
+		surface
+			.doc
+			.apply_frame(&[serde_json::json!(["set", node_id, draft])], 0);
+		self.touch();
+		self.surface_changed(key);
+	}
+
 	/// The pane's program exited: every open surface closes as if with
 	/// `keep:true` (full-screen ones are discarded, inline and flow ones
 	/// kept), so the dead pane still
@@ -866,6 +885,60 @@ impl Screen {
 		for key in open {
 			self.close_surface(key, true);
 		}
+	}
+
+	/// Closes every surface the program had up, hibernated ones too, keeping
+	/// all it showed ([`Screen::program_lost`]), and stops their clocks
+	/// ([`Surfaces::lost`]). Their paging ends: chunks not loaded can't come
+	/// any more, and the loaded ones must stay. Returns the full-screen ones,
+	/// now inline and without an anchor yet; an empty one is removed.
+	pub(super) fn keep_surfaces(&mut self) -> Vec<SurfaceId> {
+		self.tsp.surfaces.forget_program();
+		self.tsp.surfaces.lost = true;
+		self.tsp.acks.clear();
+		let up: Vec<SurfaceId> = self
+			.tsp
+			.surfaces
+			.list
+			.iter()
+			.filter(|s| !s.closed)
+			.map(Surface::key)
+			.collect();
+		let mut pages = Vec::new();
+		for key in up {
+			let Some(surface) = self.tsp.surfaces.get_mut(key) else {
+				continue;
+			};
+			surface.doc.keep_lost();
+			surface.hibernated = false;
+			surface.closed = true;
+			surface.paged = None;
+			if surface.mode == SurfaceMode::Screen {
+				if surface
+					.doc
+					.get("main")
+					.is_none_or(|main| main.children().is_empty())
+				{
+					self.remove_surface(key);
+					continue;
+				}
+				surface.mode = SurfaceMode::Inline;
+				surface.buffer = Buffer::Main;
+				surface.stands_in = false;
+				pages.push(key);
+			}
+			self.surface_changed(key);
+		}
+		pages
+	}
+
+	/// Anchors `key` on a row of its own below the main screen's text.
+	pub(super) fn anchor_below(&mut self, key: SurfaceId) {
+		let used = self.end_text();
+		(self.vt.top, self.vt.bottom) = (0, self.rows - 1);
+		(self.cursor.row, self.cursor.col, self.cursor.wrap_pending) =
+			(used.saturating_sub(1), 0, false);
+		self.anchor_inline(key);
 	}
 
 	/// The shell printed a prompt (OSC 133;A), so the program is gone and the

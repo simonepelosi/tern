@@ -58,6 +58,10 @@ windows-sys = { workspace = true, features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+zbus.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { workspace = true, features = ["bus-impl"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc.workspace = true

@@ -255,6 +255,12 @@ impl Rows {
 		}
 	}
 
+	/// Whether every unchanged line around the hunks shows; `None` for a diff
+	/// that has none to reveal.
+	pub fn unfolded(&self) -> Option<bool> {
+		(!self.regions.is_empty()).then(|| !self.reveal.hides(&self.regions))
+	}
+
 	/// Digits of the largest line number shown (at least 3; the sides'
 	/// lengths while unchanged lines can be revealed).
 	pub fn digits(&self) -> usize {
@@ -642,7 +648,8 @@ fn ctx_code(
 	}
 }
 
-/// A `@@` hunk header, whose action names the actual source row.
+/// A `@@` hunk header, whose action names the actual source row. It recedes
+/// (`.joined`) once no line next to its hunk is folded away.
 fn hunk_row(ui: &mut Document, b: &Rows, node: NodeId, row: usize, hunk: usize, pick: bool) {
 	let Some(doc) = b.doc() else {
 		return;
@@ -665,8 +672,9 @@ fn hunk_row(ui: &mut Document, b: &Rows, node: NodeId, row: usize, hunk: usize, 
 		value = h.new_start,
 		value3 = h.new_start + h.new_lines.saturating_sub(1)
 	);
+	let joined = b.reveal.joins(&b.regions, hunk);
 	ui!(patch ui, node =>
-		<div class="hk">
+		<div class="hk" class:joined={joined}>
 		<span class="kd-w">
 			<span class="kd-hh">{range}</span>
 			<span class="kd-hx">{context}</span>

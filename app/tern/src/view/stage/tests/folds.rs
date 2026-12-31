@@ -62,7 +62,7 @@ impl Chat {
 		chat
 	}
 
-	fn feed(&mut self, bytes: &[u8]) {
+	pub(super) fn feed(&mut self, bytes: &[u8]) {
 		self.app.stage.reclaim_terms(&mut self.app.session);
 		let pane = self.app.session.pane_mut(self.pane).unwrap();
 		pane.term.as_mut().unwrap().screen_mut().feed(bytes);

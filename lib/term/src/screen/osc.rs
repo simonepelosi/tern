@@ -2092,4 +2092,47 @@ mod tests {
 		assert_eq!(screen.key_flags(), 3);
 		assert_eq!(ctrl_c(&screen), b"\x1b[99;5u");
 	}
+
+	#[test]
+	fn a_prompt_for_a_line_ends_in_a_colon_right_before_the_cursor() {
+		let after = |output: &str| {
+			let mut screen = Screen::new(20, 4);
+			osc(&mut screen, output);
+			screen.after_prompt()
+		};
+		assert!(after("Password:"));
+		assert!(after("Password: "));
+		assert!(after("パスワード："), "a wide colon");
+		assert!(after("0123456789012345678:"), "in the last column");
+		assert!(after("0123456789012345678: "), "its blank wrapped to the next row");
+		assert!(after("012345678901234567: "), "its blank in the last column");
+		assert!(after("012345678901234567:  "), "a blank on either row");
+		for output in ["", "Password", "Password:   ", "Go? ", "a:\x1b[?25l", "\x1b[?1049ha:"] {
+			assert!(!after(output), "{output:?}");
+		}
+		for output in
+			["0123456789012345678:   ", "0123456789012345678:\r\n ", "0123456789012345678? "]
+		{
+			assert!(!after(output), "{output:?}");
+		}
+	}
+
+	#[test]
+	fn only_what_changes_the_text_counts_as_printed() {
+		let mut s = Screen::new(40, 6);
+		osc(&mut s, "Reading the list\r\nPassword: ");
+		let before = s.printed();
+		s.resize(7, 4);
+		s.resize(40, 6);
+		s.select((0, 0), (1, 1));
+		s.feed(b"\x1b]2;title\x07\x1b[31m");
+		assert_eq!(s.printed(), before);
+		for output in
+			["\rPassword: ", "\x1b[b", "\x1b]66;;:\x07", "\n", "\x1b[2K", "\x1b[2J", "\x1bc"]
+		{
+			let before = s.printed();
+			s.feed(output.as_bytes());
+			assert_ne!(s.printed(), before, "{output:?}");
+		}
+	}
 }

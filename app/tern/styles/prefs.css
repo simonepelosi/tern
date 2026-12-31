@@ -337,8 +337,11 @@
 				}
 			}
 		}
-		/* wide: four themes a row */
+		/* wide: four themes a row and four app icons a row so two-word labels never truncate */
 		&.wide .tn-pg {
+			grid-template-columns: repeat(4, minmax(0, 1fr));
+		}
+		&.wide .tn-ic {
 			grid-template-columns: repeat(4, minmax(0, 1fr));
 		}
 		&:not(.wide) {
@@ -1202,6 +1205,109 @@
 		}
 	}
 
+	.tn-bg-picker {
+		flex-wrap: wrap;
+	}
+	.tn-bg-preview:not(.has-thumb) {
+		display: none;
+	}
+	.tn-bg-preview {
+		flex: 0 0 100%;
+		height: 144px;
+	}
+
+	/* ---------- app icon gallery: built-in icon variants with neutral lifted-plate selection */
+	.tn-ic {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 8px;
+		padding: 12px;
+	}
+	.tn-ic-t {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 7px;
+		padding: 11px 6px 10px;
+		border-radius: 10px;
+		text-align: center;
+		background: transparent;
+		box-shadow: inset 0 0 0 1px transparent;
+		transition:
+			background-color 0.14s var(--ease),
+			box-shadow 0.14s var(--ease),
+			transform 0.25s var(--out);
+		&:hover {
+			background: var(--fill-1);
+			box-shadow: inset 0 0 0 1px var(--l1);
+			transition:
+				background-color 0s,
+				box-shadow 0s,
+				transform 0.25s var(--out);
+		}
+		&:active {
+			transform: scale(0.97);
+			transition: transform 0.1s var(--out);
+		}
+		&.on {
+			background: var(--sel-bg);
+			box-shadow: var(--sel-shadow);
+		}
+		&:focus-visible {
+			outline: none;
+			box-shadow:
+				inset 0 0 0 1px var(--l3),
+				var(--row-focus);
+		}
+	}
+	.tn-ic-img {
+		display: block;
+		width: 60px;
+		height: 60px;
+		flex: none;
+	}
+	:scope.sheet.stack .tn-ic-img {
+		width: 58px;
+		height: 58px;
+	}
+	.tn-ic-n {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		max-width: 100%;
+		padding: 0 2px;
+		font-size: 12px;
+		font-weight: 500;
+		line-height: 15px;
+		color: var(--t2);
+		white-space: nowrap;
+		.nm {
+			min-width: 0;
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+		:scope.sheet.stack & {
+			white-space: normal;
+			text-wrap: balance;
+		}
+		.ico {
+			display: none;
+			position: absolute;
+			top: 7px;
+			right: 7px;
+			width: 13px;
+			height: 13px;
+			color: var(--t1);
+		}
+		.tn-ic-t.on & {
+			color: var(--t1);
+			.ico {
+				display: block;
+			}
+		}
+	}
+
 	/* ---------- two steppers in one row (Appearance › Padding: across, down), each just its number */
 	.pf-ctl.pair .pf-step .v {
 		min-width: 44px;
@@ -1559,6 +1665,9 @@
 			margin: 0 0 0 auto;
 		}
 		.tn-pg {
+			grid-template-columns: repeat(3, minmax(0, 1fr));
+		}
+		.tn-ic {
 			grid-template-columns: repeat(3, minmax(0, 1fr));
 		}
 	}

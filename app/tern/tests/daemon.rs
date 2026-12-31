@@ -239,6 +239,7 @@ fn pane(pane: u64, program: &str, args: &[&str]) -> Spawn {
 		plugin: None,
 		limits: None,
 		reopens: None,
+		folder_of: None,
 	}
 }
 
@@ -731,6 +732,7 @@ fn a_daemon_killed_hard_comes_back_with_the_structure_screen_and_scrollback() {
 		plugin: None,
 		limits: None,
 		reopens: None,
+		folder_of: None,
 	};
 	let mut term = client.spawn(spawn, Config::default());
 	wait_for(&mut term, "the output", |t| t.contains("before-crash"));
@@ -1441,6 +1443,7 @@ fn the_daemon_answers_the_surface_hello_without_further_input_and_names_tern() {
 		plugin: None,
 		limits: None,
 		reopens: None,
+		folder_of: None,
 	};
 	// The window's own screen drops its replies (the daemon's is
 	// authoritative), and nothing is ever typed into the pane.
@@ -1468,6 +1471,7 @@ fn a_second_window_sees_the_same_pane_live_and_its_input_reaches_the_program() {
 		plugin: None,
 		limits: None,
 		reopens: None,
+		folder_of: None,
 	};
 	let mut mine = first.spawn(spawn, Config::default());
 	// The other window gets the new pane's screen, then its output.
@@ -1751,7 +1755,13 @@ fn mirrors_closing_together_end_their_window() {
 
 #[test]
 fn process_names_the_job_in_front_of_the_shell() {
-	let d = daemon("process");
+	// Keep the user's shell startup files (e.g. coreutils gnubin shims whose
+	// proc_name is `gsleep`) out of PATH.
+	let home = tempfile::tempdir().expect("home");
+	let d = daemon_with("process", &[
+		("SHELL", "/bin/sh"),
+		("HOME", home.path().to_str().expect("a UTF-8 path")),
+	]);
 	let (script, welcome) = connect_cli(&d.socket);
 	let id = welcome.ids + 1;
 	// An interactive shell gives each job the terminal.

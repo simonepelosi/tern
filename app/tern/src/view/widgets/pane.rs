@@ -49,7 +49,7 @@ pub fn status(s: &Session) -> Status {
 			.last
 			.as_ref()
 			.map(|l| (l.status, duration(l.took))),
-		lines:   p.term.as_ref().map_or_default(|t| t.screen().history_len()),
+		lines:   p.navigable().map_or_default(|t| t.screen().history_len()),
 		size:    p
 			.term
 			.as_ref()

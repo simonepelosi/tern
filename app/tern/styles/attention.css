@@ -55,7 +55,7 @@
 		#panel .tn-pane {
 			transition: opacity 0.3s var(--ease);
 		}
-		#panel.lk-lost .tn-pane {
+		#panel.lk-lost .tn-pane:not(.kept) {
 			opacity: 0.42;
 		}
 		/* the stage's own reconnecting chip: the pill below says it */
@@ -504,6 +504,19 @@
 /* ---------- the Attention sheet (attention.rs) */
 @scope (html.tn-phone) {
 	:scope {
+		/* This sheet's touch targets: 44px once Medium has scaled the sheet down
+		   to its float inset (16px off a 320px window, phone_sheet.rs `Geom::scale`) */
+		.at-sheet {
+			--at-tap: 47px;
+			.ps-done,
+			.ps-back {
+				min-width: var(--at-tap);
+				height: var(--at-tap);
+			}
+			.ps-done {
+				justify-content: center;
+			}
+		}
 		/* Clear leads the header; Chat and ⋯ sit before Done on their pages */
 		.at-clear,
 		.at-hb {
@@ -513,7 +526,9 @@
 			flex: none;
 			display: inline-flex;
 			align-items: center;
-			height: 44px;
+			justify-content: center;
+			min-width: var(--at-tap);
+			height: var(--at-tap);
 			padding: 0 10px;
 			border-radius: var(--ctl-r-touch);
 			font: 400 16px/20px var(--sans);
@@ -554,7 +569,10 @@
 				color: var(--t3);
 			}
 		}
+		/* its own stacking context: the rows' layers stay under Carly's dock */
 		.at-list {
+			position: relative;
+			z-index: 0;
 			padding-bottom: 8px;
 		}
 
@@ -622,6 +640,7 @@
 			white-space: nowrap;
 		}
 		.at-t {
+			-stencil-hidden-text: mark;
 			overflow: hidden;
 			font: 550 15px/20px var(--sans);
 			letter-spacing: -0.003em;
@@ -629,6 +648,7 @@
 			text-overflow: ellipsis;
 		}
 		.at-ses {
+			-stencil-hidden-text: mark;
 			flex: none;
 			font: 400 13px/1 var(--sans);
 			color: var(--t3);
@@ -641,6 +661,7 @@
 			font-variant-numeric: tabular-nums;
 		}
 		.at-det {
+			-stencil-hidden-text: mark;
 			overflow: hidden;
 			font: 400 14px/19px var(--sans);
 			color: var(--t2);
@@ -735,6 +756,19 @@
 			color: var(--t3);
 			text-wrap: balance;
 		}
+		/* a short window's Medium has room for the words over the dock, not the mark */
+		@media (max-height: 700px) {
+			.at-empty {
+				padding: 8px 24px;
+			}
+			/* no notification and no schedule: the words end right over the dock */
+			.at-list.bare {
+				padding-bottom: 0;
+			}
+			.at-empty-ic {
+				display: none;
+			}
+		}
 		.at-task {
 			display: flex;
 			align-items: center;
@@ -803,7 +837,7 @@
 		}
 		.at-stop {
 			flex: none;
-			height: 44px;
+			height: var(--at-tap);
 			padding: 0 14px;
 			border-radius: 22px;
 			font: 500 15px/1 var(--sans);
@@ -819,6 +853,7 @@
 			padding: 4px 16px 6px;
 		}
 		.at-chip {
+			-stencil-hidden-text: mark;
 			display: inline-flex;
 			align-items: center;
 			height: 24px;
@@ -846,9 +881,11 @@
 			}
 		}
 		.at-msg {
+			-stencil-hidden-text: mark;
 			margin: 8px 16px;
 			font: 400 15px/22px var(--sans);
 			color: var(--t1);
+			overflow-wrap: anywhere;
 			user-select: text;
 		}
 		.at-code {
@@ -861,7 +898,7 @@
 		.at-code-hd {
 			display: flex;
 			align-items: center;
-			height: 44px;
+			height: var(--at-tap);
 			padding: 0 4px 0 14px;
 			font: 400 13px/1 var(--sans);
 			color: var(--t3);
@@ -871,7 +908,7 @@
 			display: inline-flex;
 			align-items: center;
 			gap: 6px;
-			height: 44px;
+			height: var(--at-tap);
 			padding: 0 10px;
 			border-radius: 10px;
 			color: var(--t2);
@@ -893,9 +930,11 @@
 			user-select: text;
 		}
 		.at-code-x {
+			-stencil-hidden-text: mark-all;
 			color: var(--ok-ink);
 		}
 		.at-out {
+			-stencil-hidden-text: mark;
 			margin: 0 12px;
 			border-radius: 14px;
 			color: var(--t2);
@@ -906,11 +945,22 @@
 			flex: 1;
 		}
 
-		/* Carly is the sheet's only footer. */
-		.at-dock {
-			&[hidden] {
-				display: none;
+		/* Carly is the sheet's only footer: a solid dock the rows scroll behind. */
+		.at-sheet .ps-foot {
+			isolation: isolate;
+			background: none;
+			/* one box past the foot's end: at Medium the scaled sheet leaves the foot
+			   short of its visible edge, on a fraction of a pixel */
+			&::before {
+				content: '';
+				position: absolute;
+				z-index: -1;
+				inset: 0 0 -24px;
+				background: var(--bg-6);
+				box-shadow: 0 -1px 0 var(--l1);
 			}
+		}
+		.at-dock {
 			flex: 1;
 			min-width: 0;
 			display: flex;
@@ -934,18 +984,20 @@
 			/* a finger's targets: the orb, the mic and Stop, a step head */
 			.cy-orb {
 				box-sizing: content-box;
-				padding: 11px;
-				/* the padding draws (its glass disc and rim grow to 44px): the field
-			   keeps the pill's gap from that, not from the 22px orb inside */
-				margin: -11px 0 -11px -11px;
+				--pad: calc((var(--at-tap) - 22px) / 2);
+				padding: var(--pad);
+				/* the padding draws (its glass disc and rim grow to the target): the
+			   field keeps the pill's gap from that, not from the 22px orb inside */
+				margin: calc(-1 * var(--pad)) 0 calc(-1 * var(--pad)) -11px;
 			}
 			.cy-mic,
 			.cy-spin {
-				min-width: 44px;
-				min-height: 44px;
+				min-width: var(--at-tap);
+				min-height: var(--at-tap);
 			}
-			.cy-steps-head {
-				min-height: 44px;
+			.cy-steps-head,
+			.cy-take {
+				min-height: var(--at-tap);
 			}
 			/* the field's line centered in the pill (carly.css centers its 20px box) */
 			.cy-editor .fld-area::part(input) {
@@ -959,9 +1011,23 @@
 		.at-sheet.at-carly-page .ps-foot {
 			top: 78px;
 			align-items: stretch;
+			/* it spans the page, so only her card and pill draw and take touches */
+			pointer-events: none;
+			&::before {
+				display: none;
+			}
+		}
+		/* the foot rises over the sheet as that sinks: the header stays on top */
+		.at-sheet.at-carly-page :is(.ps-grab, .ps-head) {
+			position: relative;
+			z-index: 1;
+		}
+		.at-sheet.at-carly-page:not(.ps-mid) :is(.ps-grab, .ps-head) {
+			background: var(--bg-6);
 		}
 		.at-sheet.at-carly-page #carly.tn-carly.at-in {
 			height: 100%;
+			pointer-events: auto;
 			flex-direction: column-reverse;
 			.cy-card {
 				display: block;
@@ -973,16 +1039,37 @@
 			.cy-card[hidden] {
 				display: none;
 			}
-			/* Run in <pane> before Copy, both at the code card's end, each a 44 px
-		   target over the head's slim row */
-			.code-head > .btn {
-				min-height: 44px;
-				margin-top: -8px;
-				margin-bottom: -8px;
+			/* Run in <pane> before Copy, both at the code card's end; a code or
+		   diagram card clips what overhangs its head, so the head holds a full
+		   target over its rule */
+			:is(.code-head, .mfig-head) {
+				height: calc(var(--at-tap) + 1px);
 			}
+			.code-head > * {
+				flex: none;
+			}
+			:is(.code-head, .mfig-head) > :is(.btn, .icon-btn) {
+				flex: none;
+				justify-content: center;
+				min-width: var(--at-tap);
+				min-height: var(--at-tap);
+			}
+			/* a long pane name gives way, never Copy */
 			.code-head > .cy-run {
+				flex: 0 1 auto;
 				margin-left: auto;
+				&::part(label) {
+					min-width: 0;
+					overflow: hidden;
+					text-overflow: ellipsis;
+				}
 			}
+		}
+		/* at Medium her answer takes what shows under the header, not the height
+		   it would have at Large */
+		.at-sheet.at-carly-page.ps-mid #carly.tn-carly.at-in {
+			height: calc(var(--ps-mid) - 78px - 12px - var(--ps-foot-pad));
+			margin-top: auto;
 		}
 
 		/* the bell's count, readable at a glance (≥ 12px, tabular) */

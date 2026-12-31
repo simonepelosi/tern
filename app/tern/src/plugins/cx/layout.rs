@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mlua::{Table, UserDataMethods};
+use mlua::{Table, UserDataMethods, Value};
 
 use super::{
 	Caller, LayoutCx, app_id, borrow,
@@ -20,6 +20,7 @@ use crate::{
 pub(super) fn methods<'a, M: UserDataMethods<LayoutCx<'a>>>(methods: &mut M) {
 	methods.add_method("new_tab", |_, cx, (spec, opts): (Option<Table>, Option<Table>)| {
 		let reveal = layout_ext::reveal(opts.as_ref())?;
+		let name = session_name(opts.as_ref())?;
 		let mut launch = launch(spec.as_ref())?;
 		let mut app = borrow(&cx.app)?;
 		let anchor = app.session.focus_id();
@@ -27,10 +28,8 @@ pub(super) fn methods<'a, M: UserDataMethods<LayoutCx<'a>>>(methods: &mut M) {
 		let shown = Shown::capture(&app.session);
 
 		begin(&mut app, &cx.caller);
-		if let Some(host) = host {
-			app.session.switch_host(host);
-		}
-		let pane = app.session.new_tab_with(launch);
+		let pane =
+			open_tab(&mut app.session, host, name.as_deref(), |session| session.new_tab_with(launch));
 		if !reveal {
 			shown.restore(&mut app.session);
 		}
@@ -118,6 +117,7 @@ pub(super) fn methods<'a, M: UserDataMethods<LayoutCx<'a>>>(methods: &mut M) {
 	});
 	methods.add_method("tab", |_, cx, (spec, opts): (Table, Option<Table>)| {
 		let reveal = layout_ext::reveal(opts.as_ref())?;
+		let name = session_name(opts.as_ref())?;
 		let mut spec = workspace::spec(&spec)?;
 		let mut app = borrow(&cx.app)?;
 		let anchor = app.session.focus_id();
@@ -131,11 +131,9 @@ pub(super) fn methods<'a, M: UserDataMethods<LayoutCx<'a>>>(methods: &mut M) {
 		let shown = Shown::capture(&app.session);
 
 		begin(&mut app, &cx.caller);
-		if let Some(host) = host {
-			app.session.switch_host(host);
-		}
-		let space = app.session.space;
-		let (tab, missing) = app.session.build_tab(space, &spec);
+		let (tab, missing) = open_tab(&mut app.session, host, name.as_deref(), |session| {
+			session.build_tab(session.space, &spec)
+		});
 		if !reveal {
 			shown.restore(&mut app.session);
 		}
@@ -147,6 +145,46 @@ pub(super) fn methods<'a, M: UserDataMethods<LayoutCx<'a>>>(methods: &mut M) {
 		});
 		Ok((tab.map(lua_id), error))
 	});
+}
+
+/// The `session` option of a new tab: the name of the session it opens in. A
+/// session id raises rather than naming a session after the number.
+fn session_name(opts: Option<&Table>) -> mlua::Result<Option<String>> {
+	let name = match opts.map(|t| t.get::<Value>("session")).transpose()? {
+		None | Some(Value::Nil) => return Ok(None),
+		Some(Value::String(name)) => name.to_str()?.trim().to_owned(),
+		Some(other) => {
+			return Err(mlua::Error::runtime(format!(
+				"session must be a session's name, not a {}",
+				other.type_name()
+			)));
+		},
+	};
+	if name.is_empty() {
+		return Err(mlua::Error::runtime(
+			stencil_i18n::tr!("cli.plugins_ops_places.session_name_cannot_be_blank").into_owned(),
+		));
+	}
+	Ok(Some(name))
+}
+
+/// Runs `open`, which opens a tab in the current session, on `host` (`None`:
+/// the current one): in its session called `name`, made when missing
+/// ([`Session::open_in_named`]), else in the one it shows.
+fn open_tab<T>(
+	session: &mut Session,
+	host: Option<hosts::HostId>,
+	name: Option<&str>,
+	open: impl FnOnce(&mut Session) -> T,
+) -> T {
+	if let Some(name) = name {
+		let host = host.unwrap_or_else(|| session.current_host());
+		return session.open_in_named(host, name, open);
+	}
+	if let Some(host) = host {
+		session.switch_host(host);
+	}
+	open(session)
 }
 
 /// Carly launches inherit the anchor's machine and directory, not the
@@ -305,11 +343,96 @@ mod tests {
 	}
 
 	fn run(app: &mut Tern, code: &str) -> mlua::Result<()> {
+		run_as(app, &carly(), code)
+	}
+
+	fn run_as(app: &mut Tern, caller: &Caller, code: &str) -> mlua::Result<()> {
 		let lua = mlua::Lua::new();
-		cx::scoped(&lua, app, &carly(), |cx| {
+		cx::scoped(&lua, app, caller, |cx| {
 			lua.globals().set("cx", cx)?;
 			lua.load(code).exec()
 		})
+	}
+
+	#[test]
+	fn a_tab_in_a_named_session_makes_it_once_with_that_tab_first() {
+		for caller in [Caller::Plugin("test".into()), carly()] {
+			let session = Session::new(Settings::default(), PathBuf::from("/home"), true);
+			let mut app = Tern::new(session);
+			run_as(
+				&mut app,
+				&caller,
+				"
+				local home = cx.sessions:current()
+				local first = cx.layout:new_tab({command='one'}, {session='Profiles'})
+				local made = cx.sessions:current()
+				assert(made.name == 'Profiles' and made.tabs == 1, 'only the tab asked for')
+				assert(cx.session:focused() == first)
+
+				-- Naming its only tab leaves the session findable by its name.
+				cx.layout:name_tab(cx.session:tab_of(first), 'api')
+				cx.sessions:switch(home.id)
+				local tab = cx.layout:tab({name='web', {}, {}}, {session=' profiles ', focus=false})
+				assert(cx.sessions:current().id == home.id, 'focus=false keeps what is shown')
+				local all = cx.session:sessions()
+				assert(#all == 2 and all[2].name == 'Profiles' and #all[2].tabs == 2)
+				assert(all[2].tabs[2] == tab)
+
+				-- As the first tab of another, unseen, a tree works too.
+				tab = cx.layout:tab({name='web', {}, {}}, {session='Trees', focus=false})
+				assert(cx.sessions:current().id == home.id)
+				all = cx.session:sessions()
+				assert(#all == 3 and all[3].name == 'Trees' and #all[3].tabs == 1)
+				assert(all[3].tabs[1] == tab)
+			",
+			)
+			.expect("tabs in named sessions");
+		}
+	}
+
+	#[test]
+	fn a_tab_that_cannot_open_leaves_no_session_and_the_window_as_it_was() {
+		let session = Session::new(Settings::default(), PathBuf::from("/home"), true);
+		let mut app = Tern::new(session);
+		run(
+			&mut app,
+			"
+			local focus, home = cx.session:focused(), cx.sessions:current().id
+			cx.sessions:create({name='Other'})
+			cx.layout:focus(focus)
+			for _, name in {'Profiles', 'Other'} do
+				local launch = {block='missing.block'}
+				assert(cx.layout:new_tab(launch, {session=name}) == nil)
+				local tab, why = cx.layout:tab({launch=launch}, {session=name})
+				assert(tab == nil and why)
+				assert(#cx.sessions:list() == 2 and cx.session:focused() == focus)
+			end
+			for _, bad in {'  ', 7, true} do
+				assert(not pcall(function() cx.layout:new_tab({}, {session=bad}) end))
+			end
+			assert(#cx.session:tabs() == 2 and cx.sessions:current().id == home)
+		",
+		)
+		.expect("failures change nothing");
+	}
+
+	#[test]
+	fn a_named_session_is_looked_up_on_the_host_the_tab_opens_on() {
+		let mut session = Session::new(Settings::default(), PathBuf::from("/home"), true);
+		let local = session.new_space(Some("Profiles".into()));
+		let remote = session.stage_host("developer@devbox").unwrap();
+		session.new_space_on(remote, Some("Build".into()));
+		let mut app = Tern::new(session);
+		run_as(
+			&mut app,
+			&Caller::Plugin("test".into()),
+			"cx.layout:new_tab({command='ls'}, {session='Profiles'})",
+		)
+		.unwrap();
+		assert_eq!(app.session.space_tabs(local).len(), 1);
+		assert_eq!(app.session.current_space().name, "Profiles");
+		assert_eq!(app.session.current_host(), remote);
+		assert_eq!(app.session.space_tabs(app.session.space).len(), 1);
 	}
 
 	#[test]
@@ -391,6 +514,44 @@ mod tests {
 					.all(|p| p.dir.path == Path::new("~/project") || p.dir.path == Path::new("~")),
 				"{code}"
 			);
+		}
+	}
+
+	#[test]
+	fn a_workspace_leaf_takes_the_focus_it_asks_for() {
+		// The spec, and the command of the pane its tab leaves focused.
+		for (spec, want) in [
+			("{L('a')}, {split='down', {L('b')}, {L('c')}}", "c"),
+			("{L('a'), focus=true}, {split='down', {L('b')}, {L('c')}}", "a"),
+			("{L('a')}, {split='down', {L('b'), focus=true}, {L('c')}}", "b"),
+			// The first of several, though `c` opens before `b`.
+			("{split='down', {L('a')}, {L('b'), focus=true}}, {L('c'), focus=true}", "b"),
+			// A split is no leaf, and `false` asks for nothing.
+			("{L('a'), focus=false}, {split='down', focus=true, {L('b')}, {L('c')}}", "c"),
+			// A leaf that can't start leaves the focus where it would be.
+			("{split='down', {L('a')}, {L('b')}}, {launch={block='no.such'}, focus=true}", "b"),
+			// Half a split is its one leaf.
+			("{L('a'), focus=true}", "a"),
+		] {
+			for reveal in [true, false] {
+				let session = Session::new(Settings::default(), PathBuf::from("/home"), true);
+				let before = session.focus_id();
+				let mut app = Tern::new(session);
+				let spec = spec.replace("L(", "launch=L(");
+				run(
+					&mut app,
+					&format!(
+						"local function L(c) return {{command=c}} end; assert(cx.layout:tab({{{spec}}}, \
+						 {{focus={reveal}}}))"
+					),
+				)
+				.unwrap();
+				let built = app.session.tabs.last().unwrap();
+				let focused = app.session.pane(built.focus).unwrap();
+				assert_eq!(focused.agent.command.as_deref(), Some(want), "{spec}");
+				let shown = if reveal { Some(built.focus) } else { before };
+				assert_eq!(app.session.focus_id(), shown, "{spec}, focus={reveal}");
+			}
 		}
 	}
 

@@ -1,0 +1,31 @@
+# Open the session folder editor, then raise a simulated keyboard and type a
+# long path. Back discards the draft and returns to the same session menu.
+size 390 844 3
+phone
+home-indicator 34
+ready
+session rename Website
+click .ph-menu
+wait 500
+click .dw-smore
+wait 500
+shot phone-folders
+click "[data-key='set-session-start-folder']"
+wait 500
+expect-node "#tn-ph-session-folder-input"
+shot phone-session-start-folder
+click "#tn-ph-session-folder-input"
+home-indicator 0
+size 390 470 3
+commit "~/Projects and work trees/Website release/Content and documentation"
+wait 500
+expect-node "#tn-ph-session-folder-input:focus"
+shot phone-session-start-folder-keyboard
+click "#ps-back"
+home-indicator 34
+size 390 844 3
+wait 500
+click "[data-key='set-session-start-folder']"
+wait 500
+expect-node "#tn-ph-session-folder-input"
+shot phone-session-start-folder-cancelled

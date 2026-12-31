@@ -53,7 +53,7 @@ pub use location::{
 };
 use stencil_code::{
 	Anchor, BlameEntry, CodeHandle, CodeView, Document, Kind, Layout as CodeLayout, LineNumberMode,
-	MenuContext, Mode, OpenTarget, WhitespaceMode, WrapIndent, WrapMode, git, work,
+	LineRange, MenuContext, Mode, OpenTarget, WhitespaceMode, WrapIndent, WrapMode, git, work,
 };
 use stencil_i18n::tr;
 use stencil_icons::Icon;
@@ -160,6 +160,10 @@ pub struct Prefs {
 	pub ime:               bool,
 	/// Vim modal editing in the code view.
 	pub vim_mode:          bool,
+	/// Optional Vim settings and mappings shared by the host's editors.
+	pub vimrc:             Option<Arc<stencil_code::Vimrc>>,
+	/// Allow editing in rendered Markdown without affecting Source.
+	pub markdown_editing:  bool,
 	/// Automatic math delimiter conversion while typing in the Markdown
 	/// editor.
 	pub math_input:        stencil_markdown::edit::rules::MathInput,
@@ -186,6 +190,8 @@ impl Default for Prefs {
 			cursor:            CursorStyle::PLAIN,
 			ime:               true,
 			vim_mode:          false,
+			vimrc:             None,
+			markdown_editing:  true,
 			math_input:        stencil_markdown::edit::rules::MathInput::default(),
 		}
 	}
@@ -375,6 +381,8 @@ pub struct FileView {
 	rendered:          bool,
 	/// The host shows the file as a table too ([`Self::set_table`]).
 	table:             bool,
+	/// The host shows the file as a page too ([`Self::set_page`]).
+	page:              bool,
 	/// The views that show the file.
 	views:             Views,
 	/// What the views were last fed.
@@ -831,6 +839,7 @@ impl FileView {
 			mode,
 			rendered,
 			table: false,
+			page: false,
 			views: Views {
 				media:    MediaView::new(body, tools).without_external_card(),
 				code:     None,
@@ -1911,8 +1920,21 @@ impl FileView {
 		self.apply_chrome(ui);
 	}
 
+	/// Offers the host's page of an HTML file in the mode control, as
+	/// Markdown's: Rendered beside the text, which is its Source. The host
+	/// carries out [`Mode::Rendered`] via [`EditorAction::Mode`].
+	pub fn set_page(&mut self, ui: &mut UiDocument, page: bool) {
+		if self.page == page {
+			return;
+		}
+		self.page = page;
+		self.head.chrome = None;
+		self.apply_chrome(ui);
+	}
+
 	/// Puts the mode control back on the mode shown, after a choice the
-	/// host did not carry out (yet): Table asks about unsaved text first.
+	/// host did not carry out (yet): Table asks about unsaved text first, a
+	/// page opens beside it.
 	pub fn reset_mode_control(&self, ui: &mut UiDocument) {
 		if let Some(seg) = self.head.seg {
 			seg.set_value(ui, self.mode.name());
@@ -1989,33 +2011,27 @@ impl FileView {
 			|| matches!(self.mode, Mode::Hex | Mode::Pdf)
 			|| (data::data_mode(self.mode) && self.views.data.is_some())
 			|| (self.mode == Mode::Table && self.views.csv.is_some());
-		let editable = self.touch.on
-			&& ready
-			&& text
-			&& status.is_none_or(|s| s.read_only.is_none())
-			&& !self.editing(ui);
 		let editing = self.touch.on && self.editing(ui);
+		let writable =
+			self.touch.on && ready && text && status.is_none_or(|s| s.read_only.is_none()) && !editing;
 		ui.toggle_class(self.root, "editing", editing);
 		// The Markdown key strip rides the keyboard while it is in the text.
-		if let Some(md) = self.views.markdown
-			&& let Some(keys) = md.keys(ui)
-			&& let Some(ed) = md.view(ui)
-		{
-			let typing = editing && self.mode == Mode::Rendered && ed.editable();
-			ui.set_attr(keys, "hidden", !typing);
+		if let Some(keys) = self.views.markdown.and_then(|md| md.keys(ui)) {
+			ui.set_attr(keys, "hidden", !editing || self.mode != Mode::Rendered);
 		}
-		let save = editable && status.is_some_and(|s| s.dirty && !s.auto_save);
+		let save = writable && status.is_some_and(|s| s.dirty && !s.auto_save);
+		let edit = writable && !save && (self.mode != Mode::Rendered || self.markdown_editing());
 		let info = self.touch.on && self.mode == Mode::Model;
 		let share = self.touch.on && self.mode == Mode::Image;
 		// The table shows and hides its own `+`.
 		let add = self.touch.on && self.mode == Mode::Table && self.views.csv.is_some();
 		ui.set_attr(p.find, "hidden", !(self.touch.on && ready && finds));
 		ui.set_attr(p.save, "hidden", !save);
-		ui.set_attr(p.edit, "hidden", !editable || save);
+		ui.set_attr(p.edit, "hidden", !edit);
 		ui.set_attr(p.info, "hidden", !info);
 		ui.set_attr(p.share, "hidden", !share);
 		// With no button to hold, the switch ends the pill.
-		ui.set_attr(p.end, "hidden", !(editable || info || share || add));
+		ui.set_attr(p.end, "hidden", !(edit || save || info || share || add));
 	}
 }
 
@@ -2048,6 +2064,7 @@ fn apply_prefs(
 	code.set_blame_gutter(ui, doc, prefs.blame_gutter);
 	code.set_cursor(ui, prefs.cursor);
 	code.set_vim_mode(ui, prefs.vim_mode);
+	code.set_vimrc(ui, prefs.vimrc.clone());
 	ui.set_ime(code.root(), prefs.ime);
 	code.set_line_height(
 		ui,
@@ -2120,7 +2137,71 @@ struct Chrome {
 	modes: &'static [Mode],
 	/// The shown view's own tools (the image's zoom menu and `ⓘ`) show.
 	tools: bool,
+	/// The text is a page's source ([`FileView::set_page`]).
+	page:  bool,
 }
+
+impl Chrome {
+	/// What the control calls and draws `mode` as: a page's text is its
+	/// Source.
+	fn named(self, mode: Mode) -> Mode {
+		if self.page && mode == Mode::Text {
+			Mode::Source
+		} else {
+			mode
+		}
+	}
+}
+
+/// Mounts `spec`'s mode control into `parent`.
+///
+/// Each mode is an icon with its name and the toggle's `keys` as tooltip;
+/// under a finger (`touch`) its word. The control emits
+/// [`stencil_kit::SegmentedAction`] with the chosen mode's [`Mode::name`].
+fn mount_mode_control(
+	ui: &mut UiDocument,
+	parent: NodeId,
+	spec: Chrome,
+	touch: bool,
+	keys: &str,
+) -> SegmentedHandle {
+	let kind = spec.kind;
+	let mut seg = Segmented::<()>::default().value(spec.mode.name());
+	for &mode in spec.modes {
+		let named = spec.named(mode);
+		seg = if touch {
+			// A thumb reads words: Preview | Source, Picture | Source.
+			seg.option(mode.name(), touch_label(kind, named))
+		} else {
+			let title = shortcut_title(&mode_label(kind, named), keys);
+			seg.icon_option(mode.name(), mode_icon(kind, named), title)
+		};
+	}
+	let root = ui.mount_component::<Segmented<()>>(parent, seg);
+	let thumb = ui.children(root)[0];
+	ui.add_class(root, "mode-seg");
+	ui.set_attr(root, "aria-label", tr!("file_toolbar.view"));
+	SegmentedHandle { root, thumb }
+}
+
+/// Mounts an HTML file's mode control into the toolbar of the view a host
+/// shows its page in.
+///
+/// It offers Rendered (chosen) and Source as the file's own block does
+/// ([`FileView::set_page`]); `keys` is the toggle's shortcut.
+pub fn mount_page_control(ui: &mut UiDocument, parent: NodeId, keys: &str) -> SegmentedHandle {
+	let spec = Chrome {
+		kind:  Kind::Code,
+		mode:  Mode::Rendered,
+		modes: PAGE_MODES,
+		tools: false,
+		page:  true,
+	};
+	mount_mode_control(ui, parent, spec, false, keys)
+}
+
+/// The mode control of an HTML file: its page and its text.
+const PAGE_MODES: &[Mode] = &[Mode::Rendered, Mode::Text];
 
 /// The toolbar spec for `kind` shown in `mode` (`rendered`: Markdown lists
 /// Rendered first). The mode control offers only the kind's everyday
@@ -2163,6 +2244,7 @@ const fn chrome(kind: Kind, mode: Mode, rendered: bool) -> Chrome {
 		mode,
 		modes: if offered { modes } else { &[] },
 		tools: matches!(mode, Mode::Image | Mode::Model | Mode::Pdf | Mode::Slides),
+		page: false,
 	}
 }
 
@@ -2580,7 +2662,7 @@ impl FileView {
 		if let Some(spec) = self.head.chrome.filter(|c| !c.modes.is_empty()) {
 			for &mode in spec.modes {
 				rows.push(
-					MenuEntry::new(mode_label(spec.kind, mode), FileAction::Show(mode))
+					MenuEntry::new(mode_label(spec.kind, spec.named(mode)), FileAction::Show(mode))
 						.radio(mode == spec.mode),
 				);
 			}

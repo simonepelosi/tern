@@ -12,6 +12,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
+import android.content.pm.ResolveInfo;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -34,22 +35,29 @@ import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.MotionEvent;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.WindowManager;
+import android.view.animation.AnimationUtils;
+import android.view.animation.Interpolator;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.CorrectionInfo;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.SurroundingText;
 import android.view.inputmethod.TextAttribute;
 import android.view.inputmethod.TextSnapshot;
+import android.webkit.WebView;
+import android.widget.FrameLayout;
 import android.widget.Magnifier;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -57,14 +65,16 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.text.BreakIterator;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 
 /**
- * NativeActivity's surface and input queue, with an editor only for IME input, the
- * edit menu and loupe, and a pre-draw gate that keeps the launch screen until the
- * first native frame presented. Native code posts the app's notifications through
+ * NativeActivity's surface and input queue, with web pages over the surface, an
+ * editor only for IME input, the edit menu and loupe, and a pre-draw gate keeping
+ * the launch screen until the first native frame presented. Native code posts notifications through
  * it (StencilNotifications) and hears their taps and buttons from it; it asks for
  * the push service's token and keeps the keys of pushed notifications through it
  * too (PushStore), and shows each host's live update through it (LiveUpdate),
@@ -104,6 +114,9 @@ public final class StencilActivity extends NativeActivity {
     // The keyboard types each key at once where native code reports no field (a
     // terminal whose input takes no input method): see editorInputType.
     private boolean rawKeys;
+    // Where native code reports no field, the input takes prose all the same (a coding
+    // agent's prompt in a terminal): the keyboard may suggest and correct words.
+    private boolean prose;
     // The system swaps the keyboard for Xiaomi's Secure Keyboard in password inputs
     // (see secureKeyboardOn); read whenever the window gains focus, as the user turns
     // it off in the system's settings.
@@ -120,11 +133,14 @@ public final class StencilActivity extends NativeActivity {
     private boolean presented;
     private EditorView editor;
     private View nativeContent;
+    private SurfaceView nativeSurface;
+    FrameLayout surfaceStack;
+    private final WebViews webViews = new WebViews(this);
     // Native code registered nativeOpenUrl and nativeReceived (UI thread only);
     // until then, the launch link and the shares copied, oldest first, wait here.
     private boolean nativeReady;
     private String pendingUrl;
-    private final ArrayList<String[]> pendingReceived = new ArrayList<>();
+    private final ArrayList<Runnable> pendingReceived = new ArrayList<>();
     // The last intent whose link or shared images were forwarded: each delivery
     // is handled once.
     private Intent forwarded;
@@ -169,9 +185,18 @@ public final class StencilActivity extends NativeActivity {
     private static native void nativeInsets(
             boolean keyboardVisible, int backGestureLeft, int backGestureRight);
 
+    static native void nativeWebEvent(long id, int kind, String value, double a, double b);
+
+    static native void nativeWebSnapshot(long id, int width, int height, int stride, ByteBuffer rgba);
+    /**
+     * What the window's foot keeps clear of while the keyboard slides, in pixels; -1 once
+     * it has landed.
+     */
+    private static native void nativeKeyboardSlide(int foot);
+
     private static native void nativeOpenUrl(String url);
 
-    private static native void nativeReceived(String[] paths);
+    private static native void nativeReceived(String[] paths, String text);
 
     /** The system runs short of memory: the native loop lets go of what it can make again. */
     private static native void nativeMemoryShort();
@@ -229,6 +254,7 @@ public final class StencilActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        WebProfiles.onStartup(this);
         View decor = getWindow().getDecorView();
         decor.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
             @Override
@@ -244,9 +270,34 @@ public final class StencilActivity extends NativeActivity {
         });
         ViewGroup content = findViewById(android.R.id.content);
         nativeContent = content.getChildAt(0);
+        // With takeSurface(this), Android skips drawing the entire view tree. Give
+        // NativeActivity the same full-window surface via a SurfaceView instead.
+        // Its original content still reports the inset rect and owns no pixels;
+        // the native queue still gets first refusal on every gesture.
+        getWindow().takeSurface(null);
+        // Let the surface's background show beneath the system bar icons.
+        getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        nativeSurface = new SurfaceView(this);
+        nativeSurface.getHolder().addCallback(this);
+        surfaceStack = new FrameLayout(this);
+        surfaceStack.setMotionEventSplittingEnabled(false);
+        surfaceStack.addView(nativeSurface);
+        ((ViewGroup) decor).addView(surfaceStack,
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+
         editor = new EditorView();
-        // Do not replace NativeActivity's content view or take its surface/input queue.
         addContentView(editor, new ViewGroup.LayoutParams(1, 1));
+        // Native focus changes may arrive before the page lets go of the IME.
+        decor.getViewTreeObserver().addOnGlobalFocusChangeListener((before, after) -> {
+            if (before == editor && after instanceof WebView) {
+                // Dismiss the address keyboard before WebView handles the tap.
+                // A tap on a page field can then request its own keyboard.
+                inputMethodManager().hideSoftInputFromWindow(editor.getWindowToken(), 0);
+            } else if (before instanceof WebView && !surfaceStack.hasFocus()) {
+                editor.post(() -> applyTextInput(false));
+            }
+        });
         editor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
             WindowInsets insets = editor.getRootWindowInsets();
             boolean keyboard = insets != null && (Build.VERSION.SDK_INT >= 30
@@ -271,6 +322,12 @@ public final class StencilActivity extends NativeActivity {
             backGestureRight = right;
             nativeInsets(keyboard, left, right);
         });
+        // Android 12 never shows the keyboard of a window that follows it but draws
+        // without the system's renderer, as this one does: it queues the keyboard's
+        // moves for a frame that does not come.
+        if (Build.VERSION.SDK_INT >= 33) {
+            decor.setWindowInsetsAnimationCallback(new KeyboardSlide(decor));
+        }
         applyTextInput(true);
         // A recreated activity or a launch from Recents carries the link it
         // already opened.
@@ -278,6 +335,164 @@ public final class StencilActivity extends NativeActivity {
             forwardUrl(getIntent());
             forwardReceived(getIntent());
             forwardClick(getIntent());
+        }
+    }
+
+    /**
+     * Follows the software keyboard as it slides (Android 13 and later). The system lays
+     * the window out for the keyboard's resting place before it moves; native code keeps
+     * the window's foot on the moving keyboard instead, until it lands.
+     */
+    private static final class KeyboardSlide extends WindowInsetsAnimation.Callback {
+        // How far the window goes ahead of the keyboard on its way down, in ms. The window's
+        // frames show a little later than the keyboard's own: on its way up the keyboard
+        // hides that, on its way down a gap would open between them.
+        private static final int LEAD = 30;
+        // Display frames to wait for the inset a slide up left out.
+        private static final int PATIENCE = 30;
+
+        private final View decor;
+        // The slide under way, once prepared.
+        private WindowInsetsAnimation slide;
+        // The keyboard's inset at rest, hidden and shown; the slide goes up.
+        private int low;
+        private int high;
+        private boolean rising;
+        // The keyboard's inset a frame ago, and that frame's time in ms.
+        private int before;
+        private long time;
+        // The keyboard's inset when it last rested, the window's height then, and which
+        // keyboard it was.
+        private boolean resting = true;
+        private int rest;
+        private int room;
+        private String board;
+        // What the slide up under way leaves out of that inset. Gboard on Android 17,
+        // reopened, slides in with a fraction of its inset (145 of 1044 px on a Pixel 10
+        // Pro) and has all of it only once it has landed. A floating keyboard has none,
+        // and nothing is missing.
+        private int missing;
+        private int patience;
+
+        KeyboardSlide(View decor) {
+            super(DISPATCH_MODE_CONTINUE_ON_SUBTREE);
+            this.decor = decor;
+        }
+
+        @Override
+        public void onPrepare(WindowInsetsAnimation animation) {
+            WindowInsets insets = decor.getRootWindowInsets();
+            if ((animation.getTypeMask() & WindowInsets.Type.ime()) == 0 || insets == null) {
+                return;
+            }
+            slide = animation;
+            int keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom;
+            if (resting && keyboard > 0) {
+                rest = keyboard;
+                room = decor.getHeight();
+                board = board();
+            }
+            resting = false;
+            missing = 0;
+            follow(insets, keyboard);
+        }
+
+        @Override
+        public WindowInsetsAnimation.Bounds onStart(
+                WindowInsetsAnimation animation, WindowInsetsAnimation.Bounds bounds) {
+            WindowInsets insets = decor.getRootWindowInsets();
+            if (animation == slide && insets != null) {
+                low = bounds.getLowerBound().bottom;
+                high = bounds.getUpperBound().bottom;
+                rising = insets.isVisible(WindowInsets.Type.ime());
+                if (Build.VERSION.SDK_INT >= 37 && rising && high > 0 && high < rest / 4
+                        && room == decor.getHeight() && board().equals(board)) {
+                    missing = rest - high;
+                }
+                time = 0;
+            }
+            return bounds;
+        }
+
+        @Override
+        public WindowInsets onProgress(
+                WindowInsets insets, List<WindowInsetsAnimation> running) {
+            if (slide == null || !running.contains(slide)) {
+                return insets;
+            }
+            int keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom;
+            // A keyboard that leaves moves the window no further once it is behind the bars:
+            // it has landed there, well before the slide ends. A back swipe, whose slide has
+            // no duration, may still bring it back.
+            if (!rising && slide.getDurationMillis() > 0 && keyboard <= bars(insets)) {
+                nativeKeyboardSlide(-1);
+            } else {
+                follow(insets, rising ? keyboard : ahead(keyboard));
+            }
+            return insets;
+        }
+
+        // Where the keyboard on its way down will be in LEAD ms.
+        private int ahead(int keyboard) {
+            Interpolator curve = slide.getInterpolator();
+            long ms = slide.getDurationMillis();
+            if (curve != null && ms > 0) {
+                float gone = curve.getInterpolation(
+                        Math.min(slide.getFraction() + LEAD / (float) ms, 1));
+                return Math.round(high + (low - high) * gone);
+            }
+            // A back swipe's slide tells neither: the keyboard goes on as fast as it went
+            // since the last frame.
+            long now = AnimationUtils.currentAnimationTimeMillis();
+            float speed = (keyboard - before) / (float) Math.max(now - time, 1);
+            before = keyboard;
+            time = now;
+            return Math.max(low, keyboard + Math.round(Math.min(speed, 0) * LEAD));
+        }
+
+        @Override
+        public void onEnd(WindowInsetsAnimation animation) {
+            if (animation != slide) {
+                return;
+            }
+            slide = null;
+            patience = missing > 0 ? PATIENCE : 0;
+            decor.post(this::land);
+        }
+
+        private void land() {
+            // A slide that turns around ends the one before just before it prepares.
+            if (slide != null || resting) {
+                return;
+            }
+            WindowInsets insets = decor.getRootWindowInsets();
+            if (patience-- > 0 && insets != null
+                    && insets.getInsets(WindowInsets.Type.ime()).bottom == high) {
+                decor.postOnAnimation(this::land);
+                return;
+            }
+            resting = true;
+            nativeKeyboardSlide(-1);
+        }
+
+        // Puts the window's foot on the keyboard, or on the bars while that is behind them.
+        private void follow(WindowInsets insets, int keyboard) {
+            nativeKeyboardSlide(Math.max(keyboard + missing, bars(insets)));
+        }
+
+        private static int bars(WindowInsets insets) {
+            return insets.getInsets(WindowInsets.Type.systemBars()).bottom;
+        }
+
+        // Which keyboard the user has, and whether a hardware one stands in for its keys.
+        private String board() {
+            if (Build.VERSION.SDK_INT < 37) {
+                return "";
+            }
+            InputMethodInfo info = decor.getContext()
+                    .getSystemService(InputMethodManager.class).getCurrentInputMethodInfo();
+            int hard = decor.getResources().getConfiguration().hardKeyboardHidden;
+            return (info == null ? "" : info.getId()) + hard;
         }
     }
 
@@ -799,8 +1014,9 @@ public final class StencilActivity extends NativeActivity {
     }
 
     /**
-     * Copies the images a SEND or SEND_MULTIPLE intent shares into the cache for
-     * native code, once per delivery (UI thread; the copying runs off it).
+     * Hands native code the text a SEND or SEND_MULTIPLE intent shares and copies
+     * of its files in the cache, once per delivery (UI thread; the copying runs
+     * off it).
      */
     private void forwardReceived(Intent intent) {
         if (intent == null || intent == forwarded
@@ -814,8 +1030,10 @@ public final class StencilActivity extends NativeActivity {
         }
         forwarded = intent;
         ArrayList<Uri> stream = new ArrayList<>();
-        // The sender's extras may hold anything: only links are taken.
+        String extra = null;
+        // The sender's extras may hold anything: only text and links are taken.
         try {
+            extra = ReceivedShare.text(intent.getCharSequenceExtra(Intent.EXTRA_TEXT));
             if (multiple) {
                 ArrayList<Uri> items = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
                 if (items != null) {
@@ -834,29 +1052,45 @@ public final class StencilActivity extends NativeActivity {
         } catch (RuntimeException e) {
             Log.w(TAG, "cannot read a share's stream", e);
         }
+        final String text = extra;
+        final String type = intent.getType();
         ArrayList<Uri> clip = new ArrayList<>();
         ClipData data = intent.getClipData();
-        if (data != null) {
+        // Text's clip is only the picture its share sheet previews it with.
+        if (data != null && !ReceivedShare.isText(type)) {
             for (int i = 0; i < data.getItemCount(); i++) {
                 clip.add(data.getItemAt(i).getUri());
             }
         }
         final ArrayList<Uri> uris = ReceivedShare.items(stream, clip);
         if (uris.isEmpty()) {
-            Log.w(TAG, "a share carried no items");
+            if (text == null) {
+                Log.w(TAG, "a share carried no items");
+            } else {
+                deliverReceived(new String[0], text);
+            }
             return;
         }
-        final String type = intent.getType();
-        new Thread(() -> copyReceived(uris, type), "stencil-share").start();
+        new Thread(() -> copyReceived(uris, type, text), "stencil-share").start();
+    }
+
+    /** Hands a share to native code, now or once it is ready (UI thread). */
+    private void deliverReceived(String[] paths, String text) {
+        if (nativeReady) {
+            nativeReceived(paths, text);
+        } else {
+            pendingReceived.add(() -> nativeReceived(paths, text));
+        }
     }
 
     /**
-     * Copies the shared images at {@code uris} (the intent's type {@code type}) into a
-     * new share directory and hands their paths to native code on the UI thread;
-     * items that cannot be read are left out, and nothing is handed over when none
-     * could.
+     * Copies the shared images and text files at {@code uris} (the intent's type
+     * {@code type}) into a new share directory and hands their paths and the
+     * share's {@code text} (null: none) to native code on the UI thread; items that
+     * cannot be read are left out, and nothing is handed over when none could and
+     * there is no text.
      */
-    private void copyReceived(ArrayList<Uri> uris, String type) {
+    private void copyReceived(ArrayList<Uri> uris, String type, String text) {
         ContentResolver resolver = getContentResolver();
         PackageManager packages = getPackageManager();
         String own = getPackageName();
@@ -885,8 +1119,8 @@ public final class StencilActivity extends NativeActivity {
                     continue;
                 }
                 String mime = FileMedia.offered(resolver.getType(uri), type);
-                if (mime != null && !FileMedia.image(mime)) {
-                    Log.w(TAG, "a share item is no image: " + mime);
+                if (mime != null && !FileMedia.image(mime) && !ReceivedShare.isText(mime)) {
+                    Log.w(TAG, "a share item is no image or text: " + mime);
                     continue;
                 }
                 String extension = FileMedia.extension(mime);
@@ -908,16 +1142,12 @@ public final class StencilActivity extends NativeActivity {
         }
         if (paths.isEmpty()) {
             dir.delete();
-            return;
+            if (text == null) {
+                return;
+            }
         }
         final String[] received = paths.toArray(new String[0]);
-        runOnUiThread(() -> {
-            if (nativeReady) {
-                nativeReceived(received);
-            } else {
-                pendingReceived.add(received);
-            }
-        });
+        runOnUiThread(() -> deliverReceived(received, text));
     }
 
     /**
@@ -931,8 +1161,8 @@ public final class StencilActivity extends NativeActivity {
             pendingUrl = null;
             nativeOpenUrl(url);
         }
-        for (String[] paths : pendingReceived) {
-            nativeReceived(paths);
+        for (Runnable deliver : pendingReceived) {
+            deliver.run();
         }
         pendingReceived.clear();
     }
@@ -1158,6 +1388,81 @@ public final class StencilActivity extends NativeActivity {
     }
 
     /**
+     * The launcher {@code <activity-alias>}es declared for this activity, enabled or
+     * not, found through {@link PackageManager} so the platform layer stays app-agnostic.
+     */
+    private ArrayList<ComponentName> launcherAliases() {
+        String pkg = getPackageName();
+        Intent query = new Intent(Intent.ACTION_MAIN);
+        query.addCategory(Intent.CATEGORY_LAUNCHER);
+        query.setPackage(pkg);
+        ArrayList<ComponentName> aliases = new ArrayList<>();
+        for (ResolveInfo info : getPackageManager()
+                .queryIntentActivities(query, PackageManager.MATCH_DISABLED_COMPONENTS)) {
+            if (info.activityInfo != null && info.activityInfo.name.startsWith(pkg + ".Launcher")) {
+                aliases.add(new ComponentName(pkg, info.activityInfo.name));
+            }
+        }
+        return aliases;
+    }
+
+    /**
+     * Switches the active launcher {@code <activity-alias>} to {@code ".Launcher" + name}
+     * (or {@code ".LauncherDefault"} when {@code name} is empty). Returns null once
+     * switched, else why it could not.
+     */
+    public String setAppIcon(String name) {
+        try {
+            PackageManager pm = getPackageManager();
+            String pkg = getPackageName();
+            String suffix = (name == null || name.isEmpty()) ? "Default" : name;
+            ComponentName want = new ComponentName(pkg, pkg + ".Launcher" + suffix);
+            ArrayList<ComponentName> aliases = launcherAliases();
+            if (!aliases.contains(want)) {
+                return "no launcher alias named " + suffix;
+            }
+            // The wanted alias first, so the launcher never sees none.
+            if (pm.getComponentEnabledSetting(want) != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                pm.setComponentEnabledSetting(
+                        want,
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                        PackageManager.DONT_KILL_APP);
+            }
+            for (ComponentName other : aliases) {
+                if (!other.equals(want)
+                        && pm.getComponentEnabledSetting(other)
+                                != PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
+                    pm.setComponentEnabledSetting(
+                            other,
+                            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                            PackageManager.DONT_KILL_APP);
+                }
+            }
+            return null;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot switch launcher icon", e);
+            return e.toString();
+        }
+    }
+
+    /** The name {@link #setAppIcon} switched to last, or null for the default icon. */
+    public String alternateAppIcon() {
+        PackageManager pm = getPackageManager();
+        String prefix = getPackageName() + ".Launcher";
+        for (ComponentName alias : launcherAliases()) {
+            // The manifest enables only the default alias, so an alternate is
+            // active only when it was enabled explicitly.
+            String name = alias.getClassName().substring(prefix.length());
+            if (!name.equals("Default")
+                    && pm.getComponentEnabledSetting(alias)
+                            == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                return name;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Called on the UI thread; an unchanged session never restarts composition. Native
      * code starts a new generation when {@code raw} (raw keys) or {@code secret} (a
      * password input) changes, so the input method reads the new input type.
@@ -1196,12 +1501,19 @@ public final class StencilActivity extends NativeActivity {
     public void setTextField(long session, long ack, String text, int anchor, int focus,
             boolean autocorrect, boolean live) {
         try {
+            boolean nextProse = text == null && autocorrect;
+            boolean proseChanged = prose != nextProse;
+            prose = nextProse;
             if (session != generation) {
                 field = text == null ? null
                         : new FieldMirror(session, text, anchor, focus, autocorrect, live);
                 return;
             }
             if (field == null && text == null) {
+                if (proseChanged) {
+                    // The input method reads the new input type.
+                    replaceField(null);
+                }
                 return;
             }
             if (field == null || text == null || field.autocorrect != autocorrect) {
@@ -1311,9 +1623,8 @@ public final class StencilActivity extends NativeActivity {
                 return;
             }
             if (loupe == null) {
-                View decor = getWindow().getDecorView();
-                loupe = Build.VERSION.SDK_INT >= 29 ? new Magnifier.Builder(decor).build()
-                        : newMagnifier(decor);
+                loupe = Build.VERSION.SDK_INT >= 29 ? new Magnifier.Builder(nativeSurface).build()
+                        : newMagnifier(nativeSurface);
             }
             loupe.show(x, y);
         } catch (RuntimeException e) {
@@ -1393,6 +1704,12 @@ public final class StencilActivity extends NativeActivity {
     }
 
     private void applyTextInput(boolean restart) {
+        if (surfaceStack.hasFocus()) {
+            // The page owns its own input connection, even if the native field
+            // just blurred and would normally dismiss the keyboard.
+            editor.setFocusable(false);
+            return;
+        }
         InputMethodManager manager = inputMethodManager();
         if (inputEnabled) {
             if (restart || !editor.hasFocus()) {
@@ -1439,16 +1756,19 @@ public final class StencilActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        webViews.setPaused(false);
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        webViews.setPaused(true);
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        webViews.destroyAll();
         if (editor != null) {
             editor.cancelConnection();
         }
@@ -1499,10 +1819,10 @@ public final class StencilActivity extends NativeActivity {
             FieldMirror mirror = field != null && field.session == generation ? field : null;
             if (mirror == null) {
                 info.inputType = secretKeys ? SECRET_INPUT_TYPE
-                        : editorInputType(rawKeys, secureKeyboard);
+                        : editorInputType(rawKeys, prose, secureKeyboard);
                 info.initialSelStart = ORIGIN;
                 info.initialSelEnd = ORIGIN;
-                connection = new EditorConnection(this, generation);
+                connection = new EditorConnection(this, generation, prose && !rawKeys);
                 return connection;
             }
             // Prose takes suggestions and autocorrection; commands and code don't; a
@@ -1531,7 +1851,8 @@ public final class StencilActivity extends NativeActivity {
                 // while the native field stays focused. Restore it after layout,
                 // without showing a keyboard the user may have just dismissed.
                 post(() -> {
-                    if (inputEnabled && hasWindowFocus() && !hasFocus()) {
+                    if (inputEnabled && hasWindowFocus() && !hasFocus()
+                            && !surfaceStack.hasFocus()) {
                         focusEditor(inputMethodManager());
                     }
                 });
@@ -1663,15 +1984,18 @@ public final class StencilActivity extends NativeActivity {
      * Keyboard instead of the user's ({@code secureKeyboard}), they ask for key events
      * alone, a type that keyboard leaves to the user's. Otherwise the keyboard may
      * compose (an input method's languages, gesture typing) but suggests nothing it
-     * could not replace: only the text being typed is mirrored.
+     * could not replace: only the text being typed is mirrored. Where a program reads
+     * sentences ({@code prose}) it suggests and corrects words too: a correction
+     * replaces the composition, or the last words committed (see EditorConnection).
      */
-    static int editorInputType(boolean raw, boolean secureKeyboard) {
+    static int editorInputType(boolean raw, boolean prose, boolean secureKeyboard) {
         if (raw && secureKeyboard) {
             return InputType.TYPE_NULL;
         }
         int variation = raw ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD : 0;
         return InputType.TYPE_CLASS_TEXT | variation | InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                | (prose && !raw ? InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+                        : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
     }
 
     /**
@@ -1780,9 +2104,15 @@ public final class StencilActivity extends NativeActivity {
         // Return the input method sent while it still composed (kind, key code,
         // meta state of each event), held until the composition ends.
         private final ArrayList<int[]> heldReturn = new ArrayList<>();
+        // Where a program reads prose, input methods tidy the text around a word: Gboard
+        // took the PADs before the first one for stray spaces and deleted all it had read
+        // with the word, as many Backspaces in the program's own text. One PAD stands for
+        // that text there, and a deletion of known text ends where that starts.
+        private final boolean sentences;
 
-        EditorConnection(EditorView view, long session) {
+        EditorConnection(EditorView view, long session, boolean sentences) {
             super(view, session);
+            this.sentences = sentences;
             Selection.setSelection(composing, 0);
         }
 
@@ -2040,12 +2370,13 @@ public final class StencilActivity extends NativeActivity {
         /**
          * Up to {@code n} UTF-16 units before the cursor: the editable's, then the
          * committed tail's, then PAD for native text the connection doesn't know,
-         * as far back as offset 0.
+         * as far back as offset 0 (one PAD among sentences).
          */
         private String textBefore(int n) {
             int cursor = Math.min(Selection.getSelectionStart(composing),
                     Selection.getSelectionEnd(composing));
-            int count = Math.max(0, Math.min(n, base + cursor));
+            int most = sentences ? Math.min(base, committed.length() + 1) : base;
+            int count = Math.max(0, Math.min(n, most + cursor));
             int fromEditable = Math.min(count, cursor);
             int fromCommitted = Math.min(count - fromEditable, committed.length());
             StringBuilder text = new StringBuilder(count);
@@ -2063,12 +2394,14 @@ public final class StencilActivity extends NativeActivity {
 
         /**
          * Up to {@code n} UTF-16 units after the cursor: the editable's, then PAD for
-         * native text the connection doesn't know (at most ORIGIN units).
+         * native text the connection doesn't know (at most ORIGIN units, one among
+         * sentences).
          */
         private String textAfter(int n) {
             int cursor = Math.max(Selection.getSelectionStart(composing),
                     Selection.getSelectionEnd(composing));
-            int count = Math.max(0, Math.min(n, ORIGIN));
+            int most = sentences ? composing.length() - cursor + 1 : ORIGIN;
+            int count = Math.max(0, Math.min(n, most));
             int fromEditable = Math.min(count, composing.length() - cursor);
             StringBuilder text = new StringBuilder(count);
             text.append(composing, cursor, cursor + fromEditable);
@@ -2107,6 +2440,30 @@ public final class StencilActivity extends NativeActivity {
             String text = before + composing.subSequence(a, b) + textAfter(afterLength);
             return new SurroundingText(text, before.length(), before.length() + b - a,
                     base + a - before.length());
+        }
+
+        // AnySoftKeyboard asks this for the cursor's offset when it takes up a word
+        // again. Told nothing it took 0, marked no text and composed the whole word
+        // after the letters already typed: "tto".
+        @Override
+        public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
+            if (!isActive() || !sentences) {
+                return null;
+            }
+            int a = Math.min(Selection.getSelectionStart(composing),
+                    Selection.getSelectionEnd(composing));
+            int b = Math.max(Selection.getSelectionStart(composing),
+                    Selection.getSelectionEnd(composing));
+            int all = COMMITTED_TAIL + composing.length() + 1;
+            String before = textBefore(all);
+            ExtractedText extracted = new ExtractedText();
+            extracted.text = before + composing.subSequence(a, b) + textAfter(all);
+            extracted.startOffset = base + a - before.length();
+            extracted.partialStartOffset = -1;
+            extracted.partialEndOffset = -1;
+            extracted.selectionStart = before.length();
+            extracted.selectionEnd = before.length() + b - a;
+            return extracted;
         }
 
         @Override
@@ -2282,7 +2639,13 @@ public final class StencilActivity extends NativeActivity {
             if (composing.length() != length) {
                 reportPreedit();
             }
-            int outsideBefore = takeCommitted(Math.max(0, before - availableBefore), codePoints);
+            int beyond = Math.max(0, before - availableBefore);
+            if (sentences && committed.length() != 0) {
+                beyond = Math.min(beyond, codePoints
+                        ? Character.codePointCount(committed, 0, committed.length())
+                        : committed.length());
+            }
+            int outsideBefore = takeCommitted(beyond, codePoints);
             int outsideAfter = Math.max(0, after - availableAfter);
             if (outsideBefore != 0 || outsideAfter != 0) {
                 // The native document is not mirrored: these are counts of native

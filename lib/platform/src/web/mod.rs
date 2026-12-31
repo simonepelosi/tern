@@ -80,6 +80,7 @@ mod webview {
 
 use std::rc::Rc;
 
+pub use dialog::download_blob;
 pub(crate) use events::MULTI_CLICK;
 pub use host::{Host, Proxy};
 pub use input::browser_keymap;

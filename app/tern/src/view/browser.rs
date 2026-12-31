@@ -48,6 +48,7 @@ use std::time::Duration;
 
 #[cfg(native)]
 use flume::{Receiver, Sender};
+use stencil_code::Mode;
 #[cfg(native)]
 use stencil_harness::{CommandError, Settle};
 #[cfg(desktop)]
@@ -57,17 +58,23 @@ use stencil_i18n::tr;
 use stencil_kit::ToastLevel;
 #[cfg(native)]
 use stencil_kit::browser::predictions;
-use stencil_kit::browser::{
-	BROWSER_HOST, Browser, BrowserAction, BrowserPolicy, BrowserView, Page, TabEdit, Tabs, address,
+use stencil_kit::{
+	SegmentedAction,
+	browser::{
+		BROWSER_HOST, Browser, BrowserAction, BrowserPolicy, BrowserView, Page, TabEdit, Tabs,
+		address,
+	},
 };
 use stencil_platform::ShareData;
 #[cfg(native)]
 use stencil_thread::{Qos, Wake};
 use stencil_ui::{
-	Document, Event, EventKind, NodeId, ScrollPhase, Sheet,
+	Document, DragData, DropOp, Event, EventKind, NodeId, ScrollPhase, Sheet,
 	css::{Property as P, Transform},
 	sheet, ui,
 };
+#[cfg(native)]
+use stencil_webview::WebProxyProtocol;
 use stencil_webview::{WebDocument as _, WebEvent, WebInspector, WebNav, WebProfile, WebProxy};
 use stencil_window::grammar::Grammar;
 use tern_icons::Icon;
@@ -81,12 +88,9 @@ use super::{
 	phone_sheet::{self, Detent, Dismiss, Row, Spec},
 	touch::{self, Haptic},
 };
+use crate::session::{Pane, file::Where};
 #[cfg(desktop)]
 use crate::session::{Toast, hosts::HostId};
-use crate::{
-	session::{Pane, file::Where},
-	settings::LinkTarget,
-};
 
 const PHONE: Sheet = sheet!("../../styles/browser-phone.css");
 
@@ -111,9 +115,9 @@ const PREDICT_TIMEOUT: Duration = Duration::from_secs(3);
 const PREDICT_BYTES: u64 = 64 * 1024;
 
 /// What an address field asks the worker: the browser view's id, the text
-/// typed and the window's wake.
+/// typed, the proxy to ask through and the window's wake.
 #[cfg(native)]
-type Ask = (u64, String, Wake);
+type Ask = (u64, String, Option<WebProxy>, Wake);
 
 /// What the worker answers: the browser view's id, the text and the
 /// searches predicted for it.
@@ -346,11 +350,12 @@ fn inspect_beside(app: &mut Tern, id: u64, inspector: &WebInspector) {
 #[cfg(native)]
 fn predict(app: &mut Tern, id: u64, text: &str) {
 	let wake = app.service_wake(Capability::Predictions);
+	let proxy = local_proxy(&app.session).cloned();
 	if app.predictions.worker.is_none() {
 		app.predictions.worker = start_predicting();
 	}
 	if let Some((asks, _)) = &app.predictions.worker {
-		let _ = asks.send((id, text.to_owned(), wake));
+		let _ = asks.send((id, text.to_owned(), proxy, wake));
 	}
 }
 
@@ -361,14 +366,19 @@ fn start_predicting() -> Option<(Sender<Ask>, Receiver<Answer>)> {
 	let (ask, asks) = flume::unbounded::<Ask>();
 	let (answer, answers) = flume::unbounded();
 	let spawned = stencil_thread::Builder::new("tern-predict", Qos::User).spawn(move || {
-		let agent = predict_agent();
+		let mut through = None;
+		let mut agent = predict_agent(None);
 		while let Ok(mut latest) = asks.recv() {
 			// Text typed meanwhile makes the older asks moot.
 			while let Ok(newer) = asks.try_recv() {
 				latest = newer;
 			}
-			let (id, text, wake) = latest;
+			let (id, text, proxy, wake) = latest;
 			let _span = tracing::debug_span!("browser_predict").entered();
+			if proxy != through {
+				agent = predict_agent(proxy.as_ref());
+				through = proxy;
+			}
 			// A failure keeps what the field lists.
 			let queries = match predict_fetch(&agent, &text) {
 				Ok(queries) => queries,
@@ -393,14 +403,17 @@ fn start_predicting() -> Option<(Sender<Ask>, Receiver<Answer>)> {
 }
 
 /// The HTTP agent asking Google: rustls with the platform's trust store,
-/// each request done within [`PREDICT_TIMEOUT`].
+/// each request done within [`PREDICT_TIMEOUT`], through `proxy` when given
+/// (else the environment's).
 #[cfg(native)]
-fn predict_agent() -> ureq::Agent {
-	let config = stencil_thread::ureq::config()
+fn predict_agent(proxy: Option<&WebProxy>) -> ureq::Agent {
+	let mut config = stencil_thread::ureq::config()
 		.timeout_global(Some(PREDICT_TIMEOUT))
-		.user_agent(format!("Tern/{}", crate::VERSION))
-		.build();
-	stencil_thread::ureq::agent(config)
+		.user_agent(format!("Tern/{}", crate::VERSION));
+	if let Some(proxy) = proxy.and_then(request_proxy) {
+		config = config.proxy(Some(proxy));
+	}
+	stencil_thread::ureq::agent(config.build())
 }
 
 /// The searches Google predicts for `text`.
@@ -532,6 +545,7 @@ fn sync_page(app: &mut Tern, id: u64) {
 	// Its host's files and `localhost` load from there.
 	#[cfg(native)]
 	let served = super::file::served::addresses(session, id);
+	sync_source(ui, web, id, session.page_file(id).is_some());
 	web.with(ui, |ui, view| {
 		view.show(ui, tabs);
 		// The phone's address capsule names the shown page's site.
@@ -547,12 +561,55 @@ fn sync_page(app: &mut Tern, id: u64) {
 	});
 }
 
+/// Offers the file view's Rendered and Source in browser block `id`'s toolbar
+/// while it shows an HTML `file`'s page ([`super::file::show_source`]).
+fn sync_source(ui: &mut Document, web: Browser, id: u64, file: bool) {
+	let slot = web.view_slot();
+	let mounted = ui.children(slot).first().copied();
+	if mounted.is_some() == file {
+		return;
+	}
+	if let Some(control) = mounted {
+		ui.remove(control);
+		return;
+	}
+	let keys = super::file::editor_host::mode_keys();
+	let control = stencil_editor::file::mount_page_control(ui, slot, &keys);
+	ui.on_event(control.root, EventKind::PointerDown, |_, ev| ev.stop());
+	ui.on_action::<SegmentedAction>(control.root, move |doc, SegmentedAction::Select(mode)| {
+		if Mode::parse(mode) == Some(Mode::Text) {
+			super::defer(doc, move |app| {
+				super::file::show_source(app, id);
+				// The page stays while its source opens beside it.
+				if app.ui.contains(control.root) {
+					control.set_value(&mut app.ui, Mode::Rendered.name());
+				}
+			});
+		}
+		true
+	});
+}
+
 /// Actions emitted by the phone's address capsule buttons.
 #[derive(Clone, Copy)]
 enum CapsuleAction {
 	More(NodeId),
 	ReloadOrStop,
 	Overview,
+}
+
+/// Prefer the link a mail client supplies over its display text. A plain
+/// text drop must itself be a web address, never a search or a command.
+fn dropped_link(data: &DragData) -> Option<url::Url> {
+	let text = data.urls.first().or(data.text.as_ref())?.trim();
+	let (_, rest) = text.split_once(':')?;
+	if !is_web(text)
+		|| rest.strip_prefix("//")?.starts_with(['/', '\\'])
+		|| text.chars().any(|c| c.is_whitespace() || c.is_control())
+	{
+		return None;
+	}
+	url::Url::parse(text).ok()
 }
 
 /// Mounts browser block `id`'s view showing `tabs` into its pane body.
@@ -562,6 +619,29 @@ fn mount(ui: &mut Document, body: NodeId, id: u64, tabs: &Tabs) -> Browser {
 	#[cfg(target_os = "macos")]
 	super::webext::dress(ui, view);
 	receive(ui, view, id);
+	ui.on(view.root(), EventKind::DragOver, |_, ev| {
+		if ev.kinds.files == 0 && (ev.kinds.urls || ev.kinds.text) {
+			let op = [DropOp::Copy, DropOp::Link]
+				.into_iter()
+				.find(|&op| ev.allowed.contains(op));
+			ev.set_drop_operation(op);
+		}
+	});
+	ui.on(view.root(), EventKind::Drop, move |doc, ev| {
+		if ev.kinds.files != 0 {
+			return;
+		}
+		let Some(url) = ev.data.as_ref().and_then(dropped_link) else {
+			ev.reject_drop();
+			return;
+		};
+		ev.stop();
+		super::defer(doc, move |app| {
+			app.ui.blur();
+			app.session.focus(id);
+			load(app, id, url.as_str());
+		});
+	});
 	ui.on_action::<CapsuleAction>(view.root(), move |doc, action| {
 		let action = *action;
 		super::defer(doc, move |app| match action {
@@ -779,6 +859,64 @@ pub(super) fn route(session: &crate::session::Session, id: u64) -> Option<(Strin
 	}
 }
 
+/// The proxy this machine's pages load through (Settings › General ›
+/// Browser, [`crate::settings::Settings::browser_proxy`]): `None` without
+/// one, and wherever this window's web views take none
+/// (`stencil_platform::webview_proxies`).
+#[cfg(native)]
+fn local_proxy(session: &crate::session::Session) -> Option<&WebProxy> {
+	let proxy = session.settings.browser_proxy.as_ref()?;
+	stencil_platform::webview_proxies().then(|| proxy.web())
+}
+
+/// The proxy what browser block `id`'s pages name loads through: their
+/// host's ([`route`]), else this machine's ([`local_proxy`]).
+#[cfg(native)]
+pub(super) fn proxy(session: &crate::session::Session, id: u64) -> Option<WebProxy> {
+	route(session, id)
+		.map(|(_, proxy)| proxy)
+		.or_else(|| local_proxy(session).cloned())
+}
+
+/// Has the window's web views load through the proxy the settings name
+/// ([`local_proxy`]), those of a remote host's blocks through their host
+/// ([`route`]).
+#[cfg(native)]
+pub(super) fn apply_proxy(app: &mut Tern) {
+	let Tern { ui, session, .. } = app;
+	ui.set_web_default_proxy(local_proxy(session));
+}
+
+/// `proxy` for Tern's own requests about pages (icons, predicted searches):
+/// one of no realm leaves this machine's own addresses out, as the pages'
+/// engine does.
+#[cfg(native)]
+pub(super) fn request_proxy(proxy: &WebProxy) -> Option<ureq::Proxy> {
+	let host = if proxy.host.contains(':') {
+		format!("[{}]", proxy.host)
+	} else {
+		proxy.host.clone()
+	};
+	let protocol = match proxy.protocol {
+		WebProxyProtocol::Http => ureq::ProxyProtocol::Http,
+		// The proxy looks names up, as it does for the pages.
+		WebProxyProtocol::Socks5 => ureq::ProxyProtocol::Socks5h,
+	};
+	let mut builder = ureq::Proxy::builder(protocol).host(&host).port(proxy.port);
+	if !proxy.user.is_empty() {
+		builder = builder.username(&proxy.user).password(&proxy.password);
+	}
+	if proxy.realm.is_none() {
+		for own in ["localhost", "*.localhost", "127.*", "[::1]"] {
+			builder = builder.no_proxy(own);
+		}
+	}
+	builder
+		.build()
+		.inspect_err(|error| tracing::warn!(%error, "cannot use the browser proxy"))
+		.ok()
+}
+
 /// Opens web page `url` where web links open (Settings › General › Links,
 /// [`crate::settings::Settings::link_target`]): a browser block beside the
 /// focused pane, or the default browser.
@@ -787,7 +925,7 @@ pub fn open_link(app: &mut Tern, url: &str) {
 	if super::github::route(app, focus, url) {
 		return;
 	}
-	if app.session.settings.link_target == LinkTarget::Tern {
+	if app.session.settings.link_target.in_tern(url) {
 		open(app, url);
 	} else {
 		app.system.open_url(url);
@@ -797,14 +935,14 @@ pub fn open_link(app: &mut Tern, url: &str) {
 /// The pointer rests on link `url` in pane `id`: readies its server, so a
 /// click loads its page without the lookup and handshakes.
 ///
-/// Only when a click would open it in a browser block (a web address, links
-/// opening in Tern: Settings › General › Links), in the store that block
+/// Only when a click would open it in a browser block (a web address whose
+/// links open in Tern: Settings › General › Links), in the store that block
 /// would start in ([`Session::new_page_profile`]); not for a pane of
 /// another host, whose pages load through it ([`route`]).
 ///
 /// [`Session::new_page_profile`]: crate::session::Session::new_page_profile
 pub fn warm_link(app: &mut Tern, id: u64, url: &str) {
-	if !is_web(url) || app.session.settings.link_target != LinkTarget::Tern {
+	if !is_web(url) || !app.session.settings.link_target.in_tern(url) {
 		return;
 	}
 	let host = crate::session::hosts::host_of(id);
@@ -841,9 +979,8 @@ pub fn focus_field(app: &mut Tern) {
 /// Back or forward through its page's history (⌘[ ⌘], PCs Alt+← Alt+→:
 /// `browser.back`, `browser.forward`), reload (⌘R, PCs Ctrl+R and F5:
 /// `browser.reload`), find on the page (PCs Ctrl+F: `browser.find`, the
-/// window's find bar), and in a block with tabs Chrome's tab keys: a new tab
-/// (⌘T, PCs Ctrl+T), close the shown one (⌘W, PCs Ctrl+W), the next or
-/// previous one (⌃Tab ⌃⇧Tab).
+/// window's find bar), or open a new tab (⌘T, PCs Ctrl+T). With multiple
+/// tabs, close the shown one (⌘W, PCs Ctrl+W) or switch tabs (⌃Tab ⌃⇧Tab).
 pub fn run(app: &mut Tern, key: BrowserKey) {
 	let Some(id) = app.session.focus_id() else {
 		return;
@@ -885,8 +1022,7 @@ pub fn run(app: &mut Tern, key: BrowserKey) {
 	}
 }
 
-/// Whether the focused block is a browser block with tabs, where Chrome's
-/// tab keys act on them ([`BrowserKey::on_tabs`]).
+/// Whether the focused browser block has more than one tab.
 pub fn tabbed(app: &Tern) -> bool {
 	app.session
 		.focused()
@@ -1197,6 +1333,13 @@ const fn sheet_covers(_: &Tern) -> bool {
 	false
 }
 
+/// Whether browser trackpad pinch pass-through is active for this process and
+/// settings: requires both the user toggle and a web engine that delivers
+/// page-level pinch input (macOS WPE WebKit).
+pub fn pinch_to_page_active(app: &Tern) -> bool {
+	app.session.settings.browser_pinch_to_page && stencil_platform::webview_pinch_to_page()
+}
+
 /// Applies Tern's policy to the web views on the stage before the window
 /// syncs them.
 ///
@@ -1221,7 +1364,8 @@ pub fn sync(app: &mut Tern) {
 	let away = away(app);
 	let focus = app.session.focus_id();
 	let zoom = super::zoom::factor(app);
-	let Tern { ui, stage, session, automation, .. } = app;
+	let pinch_to_page = pinch_to_page_active(app);
+	let Tern { ui, stage, session, pip, automation, .. } = app;
 	let root = stage.root();
 	for i in 0..ui.native_slots().len() {
 		let page = ui.native_slots()[i].node;
@@ -1245,8 +1389,12 @@ pub fn sync(app: &mut Tern) {
 		let want = !overlay && !away && focus == Some(id) && ui.focused() != Some(web.field());
 		let tabs = session.pane(id).and_then(Pane::tabs);
 		let driven = automation.drives(id);
+		let pass_pinch = pinch_to_page
+			&& !(session.is_pip(id) && !pip.expanded_is(id))
+			&& session.workplane_of(id).is_none();
 		web.with(ui, |ui, view| {
 			view.allow_transfers(peers && !driven);
+			view.set_pinch_to_page(ui, pass_pinch);
 			let shown = view.page();
 			for (tab, page) in view.pages() {
 				ui.web_focus(page, want && page == shown);
@@ -1329,8 +1477,180 @@ impl Script {
 
 #[cfg(test)]
 mod tests {
+	use std::{
+		io::{BufRead as _, BufReader, Read as _, Write as _},
+		net::{Ipv4Addr, TcpListener},
+	};
+
 	use super::*;
 	use crate::{session::Session, settings::Settings};
+
+	#[test]
+	fn dropping_a_link_navigates_the_shown_tab_of_the_target_block() {
+		use stencil_ui::{DragOps, InputEvent, Modifiers};
+
+		let settings = Settings { shell: String::from("/bin/sh"), ..Default::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let id = app
+			.session
+			.new_browser("https://first.example/", Where::Tab);
+		app.session.edit_tabs(id, TabEdit::New);
+		let other = app
+			.session
+			.new_browser("https://other.example/", Where::Beside);
+		app.render();
+		app.ui.update(1000.0);
+		let view = web(&app, id).expect("the target block");
+		let page = view.page(&app.ui).expect("its blank tab");
+		let drop_on = |app: &mut Tern, node, data: DragData, allowed, op| {
+			let pos = app.ui.rect(node).raw().center();
+			let (x, y) = (pos.x, pos.y);
+			let kinds = data.kinds();
+			let mods = Modifiers::default();
+			app.ui
+				.handle_input(InputEvent::DragEnter { x, y, kinds, allowed, mods });
+			assert_eq!(app.ui.input().drop_operation(), Some(op));
+			let accepted = app.ui.handle_input(InputEvent::Drop { x, y, data, op });
+			app.drain_deferred();
+			accepted
+		};
+		let subject = DragData { text: Some(String::from("Message subject")), ..Default::default() };
+		assert!(!drop_on(&mut app, page, subject, DragOps::COPY, DropOp::Copy));
+		assert_eq!(app.session.focus_id(), Some(other));
+		let url = "https://example.com/mail?a=1&b=2#section";
+		let link = DragData {
+			urls: vec![url.to_owned()],
+			text: Some(String::from("Read this message")),
+			..DragData::default()
+		};
+		assert!(drop_on(&mut app, page, link, DragOps::COPY, DropOp::Copy));
+		assert_eq!(app.session.focus_id(), Some(id));
+		assert_eq!(url_of(&app, id), url);
+		assert_eq!(url_of(&app, other), "https://other.example/");
+		assert_eq!(app.ui.web_slot(page).unwrap().url, url);
+
+		app.ui.focus(view.field());
+		app.ui.set_input_value(view.field(), "unfinished");
+		let text =
+			DragData { text: Some(String::from(" http://localhost:8080/ ")), ..Default::default() };
+		assert!(drop_on(&mut app, view.field(), text, DragOps::LINK, DropOp::Link));
+		assert_eq!(app.ui.input_value(view.field()), "http://localhost:8080/");
+		assert_ne!(app.ui.focused(), Some(view.field()));
+		run(&mut app, BrowserKey::PrevTab);
+		assert_eq!(url_of(&app, id), "https://first.example/");
+	}
+
+	#[test]
+	fn dropped_text_is_never_a_search_or_an_executable_address() {
+		for text in [
+			"message subject",
+			"javascript:alert(1)",
+			"data:text/html,hello",
+			"file:///tmp/message",
+			"mailto:user@example.com",
+			"https://",
+			"https://example.com/ and more",
+			"https://example.com/\nhttps://other.example/",
+		] {
+			let data = DragData { text: Some(text.to_owned()), ..Default::default() };
+			assert_eq!(dropped_link(&data), None, "{text}");
+		}
+	}
+
+	#[test]
+	fn the_proxy_setting_carries_the_window_s_pages() {
+		if !stencil_platform::webview_proxies() {
+			return;
+		}
+		let settings = Settings { shell: String::from("/bin/sh"), ..Default::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let id = app.session.new_browser("https://example.com/", Where::Tab);
+		app.render();
+		let page = web(&app, id)
+			.and_then(|web| web.page(&app.ui))
+			.expect("the block's view");
+		assert_eq!(app.ui.web_proxy(page), None);
+		let typed = "http://proxy.lan:7890"
+			.parse::<crate::settings::BrowserProxy>()
+			.expect("a proxy");
+		app.session.settings.browser_proxy = Some(typed.clone());
+		app.render();
+		assert_eq!(app.ui.web_proxy(page), Some(typed.web()));
+		assert_eq!(proxy(&app.session, id).as_ref(), Some(typed.web()), "its icons too");
+		app.session.settings.browser_proxy = None;
+		app.render();
+		assert_eq!(app.ui.web_proxy(page), None);
+	}
+
+	#[test]
+	fn requests_about_pages_leave_this_machine_s_addresses_out_of_the_proxy() {
+		let local = WebProxy {
+			realm:    None,
+			protocol: WebProxyProtocol::Http,
+			host:     String::from("::1"),
+			port:     7890,
+			user:     String::from("a@b"),
+			password: String::from("p:w/d"),
+		};
+		let direct = |proxy: &ureq::Proxy, url: &str| proxy.is_no_proxy(&url.parse().expect("a URL"));
+		let proxy = request_proxy(&local).expect("a proxy");
+		assert_eq!((proxy.username(), proxy.password()), (Some("a@b"), Some("p:w/d")));
+		assert_eq!(proxy.port(), 7890);
+		for own in
+			["http://localhost:3000/", "http://a.localhost/", "http://127.0.0.1/", "http://[::1]/"]
+		{
+			assert!(direct(&proxy, own), "{own}");
+		}
+		assert!(!direct(&proxy, "https://example.com/"));
+		let remote = WebProxy { realm: Some(String::from("me@devbox")), ..local };
+		let proxy = request_proxy(&remote).expect("a proxy");
+		assert!(!direct(&proxy, "http://localhost:3000/"), "a host's localhost is the host's");
+	}
+
+	/// The proxy is asked for the name, so it is never looked up here.
+	#[test]
+	fn requests_about_pages_hand_a_socks_proxy_the_login_and_the_name() {
+		let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+		let port = listener.local_addr().expect("its address").port();
+		let served = stencil_thread::Builder::new("test-socks", Qos::User)
+			.spawn(move || {
+				let (mut client, _) = listener.accept().expect("a client");
+				let mut take = |len: usize, answer: &[u8]| {
+					let mut bytes = vec![0; len];
+					client.read_exact(&mut bytes).expect("the client's part");
+					client.write_all(answer).expect("the answer");
+					bytes
+				};
+				let offered = take(4, &[5, 2]);
+				let login = take(b"\x01\x02me\x04p@ss".len(), &[1, 0]);
+				let target = take(b"\x05\x01\x00\x03\x0cpage.invalid\x00\x50".len(), &[
+					5, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+				]);
+				let request = BufReader::new(&client).lines();
+				request
+					.map(|line| line.expect("the request"))
+					.take_while(|line| !line.is_empty())
+					.for_each(drop);
+				client
+					.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+					.expect("the page");
+				(offered, login, target)
+			})
+			.expect("a thread");
+		let proxy = format!("socks5://me:p%40ss@127.0.0.1:{port}")
+			.parse::<crate::settings::BrowserProxy>()
+			.expect("a proxy");
+		let body = predict_agent(Some(proxy.web()))
+			.get("http://page.invalid/")
+			.call()
+			.and_then(|mut answer| answer.body_mut().read_to_string());
+		assert_eq!(body.expect("the page"), "ok");
+		let (offered, login, target) = served.join().expect("the proxy's side");
+		assert_eq!(offered, [5, 2, 2, 0]);
+		assert_eq!(login, b"\x01\x02me\x04p@ss");
+		assert_eq!(target, b"\x05\x01\x00\x03\x0cpage.invalid\x00\x50");
+	}
 
 	#[test]
 	fn the_font_size_keys_zoom_the_focused_browser_page() {
@@ -1457,6 +1777,41 @@ mod tests {
 		assert!(short(&mut app, 1280.0, true), "reading on keeps it short");
 		assert!(!short(&mut app, 900.0, false), "scrolling up brings it back");
 		assert_eq!(app.ui.text_content(label), "example.com", "the site, as Safari names it");
+	}
+
+	#[test]
+	fn phone_keyboard_resize_does_not_occlude_browser_page() {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Default::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.ui.set_viewport(360.0, 780.0, 3.0);
+		let id = app
+			.session
+			.new_browser("https://accounts.google.com/", Where::Tab);
+		super::super::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		app.render();
+		// Keyboard opens: viewport shrinks below 520px.
+		app.ui.set_viewport(360.0, 364.0, 3.0);
+		app.render();
+		let (mut layers, mut holes) = (Vec::new(), Vec::new());
+		app.ui.native_layers(&mut layers, &mut holes);
+		let page = web(&app, id)
+			.and_then(|web| web.page(&app.ui))
+			.expect("the block's view");
+		let layer = layers
+			.iter()
+			.find(|l| l.node == page)
+			.expect("its web view");
+		assert!(
+			!layer.occluded(),
+			"page at {:?} is occluded by {:?} (holes={:?}, interactive={})",
+			layer.rect,
+			&holes[layer.occluders.clone()],
+			&holes[layer.holes.clone()],
+			layer.interactive
+		);
+		assert!(layer.interactive, "page must stay interactive while keyboard is up");
 	}
 
 	#[test]

@@ -2402,6 +2402,29 @@ impl Graphics {
 		}
 	}
 
+	/// The first cell, as (row, column), of every placement that sits on a
+	/// line, for [`Self::set_rows`] to put back once the lines moved.
+	pub fn cells(&self) -> impl Iterator<Item = (i32, i32)> {
+		self
+			.images
+			.values()
+			.flat_map(|image| image.placements.values())
+			.filter(|placement| !placement.is_virtual && !placement.is_cell_image())
+			.map(|placement| (placement.start_row, placement.start_column))
+	}
+
+	/// Moves the placements of [`Self::cells`] to `rows`, in its order.
+	pub fn set_rows(&mut self, rows: impl IntoIterator<Item = i32>) {
+		self.touch();
+		self
+			.images
+			.values_mut()
+			.flat_map(|image| image.placements.values_mut())
+			.filter(|placement| !placement.is_virtual && !placement.is_cell_image())
+			.zip(rows)
+			.for_each(|(placement, row)| placement.start_row = row);
+	}
+
 	/// Recompute the cell based sizes after the cell size in pixels changed.
 	pub fn rescale(&mut self, cell: CellSize) {
 		self.touch();

@@ -60,6 +60,13 @@ pub struct ServerOverride {
 	/// Override arguments passed to the command.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub args:                   Option<Vec<String>>,
+	/// File extensions that use this entry's key as their LSP language ID.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub extensions:             Vec<String>,
+	/// Workspace markers to look for before using the language's default
+	/// markers.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub root_markers:           Vec<String>,
 	/// Extra initialization options merged into
 	/// `initializeParams.initializationOptions`.
 	#[serde(skip_serializing_if = "Option::is_none")]

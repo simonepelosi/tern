@@ -46,7 +46,8 @@
 //! menu, a dialog, a floating card: [`WebLayer::occluders`]) would show under
 //! the native view, so the driver covers the page while it lasts
 //! ([`WebSlot::covered`]): the native view stays live out of sight and the
-//! element's screen draws the page's still, blurred. Apps list nothing for
+//! element's screen draws the page's still under a blur or the covering
+//! scrim's own backdrop effect. Apps list nothing for
 //! this; the paint order decides. The screen is a child the driver keeps
 //! last in the element (`div.web-screen`, absolutely positioned over it, so
 //! the element is its containing block): it draws the page's frames, or the
@@ -76,7 +77,7 @@
 use std::{borrow::Cow, ops::Range, rc::Rc, sync::Arc};
 
 use stencil_math::{Corners, Mat4};
-pub use stencil_platform::WebNeeds;
+pub use stencil_platform::{WebNeeds, WebProxyProtocol};
 use stencil_ui::{
 	Document, Event, ImageKey, NativeHole, NativeLayer, NativeView, NodeId,
 	gfx::{Rect, Size},
@@ -198,80 +199,86 @@ pub enum WebInspector {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WebLayer {
 	/// The element.
-	pub node:        NodeId,
+	pub node:          NodeId,
 	/// The element's box through transforms, where the page lays out;
 	/// `None` while it does not show (the app hides it; the element is
 	/// detached, undisplayed, invisible, empty or clipped away).
-	pub rect:        Option<Rect>,
+	pub rect:          Option<Rect>,
 	/// The element's own box size (before transforms): the size the page
 	/// lays out at; while it does not show, the size it stays live at when
 	/// [`Self::offstage`].
-	pub size:        Size,
+	pub size:          Size,
 	/// It does not show, yet the app keeps its page live out of sight at
 	/// `size` ([`WebDocument::set_web_offstage`]): drivers that can show a
 	/// page translucent keep the native view laid out at `size`, invisible
 	/// (`alpha` 0) and taking no input, behind the shown ones; else it hides.
-	pub offstage:    bool,
+	pub offstage:      bool,
 	/// The element's box-to-viewport matrix (column-major, mapping `(0, 0)
 	/// … size` onto the viewport) when it is more than a translation and a
 	/// uniform scale (rotated, tilted in perspective, scaled unevenly);
 	/// `None` when the page shows at `rect` (scaled by `zoom`).
-	pub transform:   Option<Mat4>,
+	pub transform:     Option<Mat4>,
 	/// The uniform scale the element shows at (1 unscaled) when it has no
 	/// `transform`: the page keeps its layout viewport at `size` and is
 	/// drawn `zoom` times as large at `rect` (never reflowed, still
 	/// interactive).
-	pub zoom:        f32,
+	pub zoom:          f32,
 	/// Compositor texels per page-box px; offstage pages use the host scale.
-	pub density:     Option<f32>,
+	pub density:       Option<f32>,
 	/// A running animation or transition on the element or one of its
 	/// ancestors moves or scales it ([`NativeLayer::moving`]): the page is
 	/// in motion this frame.
-	pub moving:      bool,
+	pub moving:        bool,
 	/// The page zoom ([`WebDocument::set_web_page_zoom`]; 1: none): the page
 	/// lays out at `size` over it and draws its content that many times
 	/// larger (reflowed, as a browser's ⌘+ does), then shows at `zoom` or
 	/// through `transform` as any page does.
-	pub page_zoom:   f32,
+	pub page_zoom:     f32,
 	/// `border-radius` per corner (top-left, top-right, bottom-right,
 	/// bottom-left), in the element's own box (before `transform`).
-	pub radius:      Corners,
+	pub radius:        Corners,
 	/// The part of `rect` the ancestors' `overflow` clips leave showing;
 	/// `None` when they leave all of it.
-	pub clip:        Option<Rect>,
+	pub clip:          Option<Rect>,
 	/// The product of the element's and its ancestors' `opacity`
 	/// (animations included).
-	pub alpha:       f32,
+	pub alpha:         f32,
 	/// `pointer-events` is neither `none` nor `-stencil-wheel`: the page
 	/// takes clicks and moves; else they reach the document under it.
-	pub interactive: bool,
+	pub interactive:   bool,
 	/// The page takes the wheel: it is `interactive`, or the element's
 	/// `pointer-events` is `-stencil-wheel`.
-	pub wheel:       bool,
+	pub wheel:         bool,
 	/// The page shows its scrollbars: the element's `scrollbar-width` is not
 	/// `none` (hosts hide them without changing the page's layout).
-	pub scrollbars:  bool,
+	pub scrollbars:    bool,
 	/// The page is isolated ([`WebDocument::set_web_isolated`]): the web
 	/// platform gives its frame an opaque origin; native hosts ignore it.
-	pub isolated:    bool,
+	pub isolated:      bool,
 	/// A plain Escape pressed while the page has the keyboard is the
 	/// app's first ([`WebDocument::set_web_escapes`]).
-	pub escapes:     bool,
+	pub escapes:       bool,
+	/// Trackpad pinches over the page go to the web page itself rather than
+	/// bubbling up to the host view ([`WebDocument::set_web_pinch_to_page`]).
+	pub pinch_to_page: bool,
 	/// The document draws a still in its place
 	/// ([`WebDocument::set_web_frozen`]): drivers keep the native view where
 	/// it was, invisible and taking no input (so it stays live and can still
 	/// take a snapshot).
-	pub frozen:      bool,
+	pub frozen:        bool,
+	/// A top-layer scrim supplies the cover's backdrop effect
+	/// ([`NativeLayer::scrim`]).
+	pub scrim:         bool,
 	/// The holes painting above it that show and overlap what shows of it
 	/// ([`NativeLayer::holes`]): indices into the holes
 	/// [`WebDocument::web_layers`] filled.
-	pub holes:       Range<usize>,
+	pub holes:         Range<usize>,
 	/// What the document paints above it over what shows, as boxes
 	/// ([`NativeLayer::occluders`]; indices into the holes
 	/// [`WebDocument::web_layers`] filled): drivers cover a page drawn above
 	/// the document with its still ([`WebSlot::covered`]) while any is there,
 	/// and keep the pointer from a page the document draws there.
-	pub occluders:   Range<usize>,
+	pub occluders:     Range<usize>,
 }
 
 impl WebLayer {
@@ -293,35 +300,55 @@ pub enum WebProfile {
 	/// A persistent store of its own: the same name finds the same data in
 	/// every run, and every page naming it shares it.
 	Named(String),
-	/// A store of the web view's own that is never written to disk: its
-	/// data goes with the view.
+	/// A store of the web view's own. On Android, the provider can keep
+	/// data on disk until a subsequent app launch.
 	Private,
 }
 
-/// An HTTP proxy on this machine's loopback that a page loads through.
+/// A proxy that pages load through: one page's
+/// ([`WebDocument::set_web_proxy`]) or the whole document's
+/// ([`WebDocument::set_web_default_proxy`]).
 ///
-/// See [`WebDocument::set_web_proxy`]: `CONNECT` tunnels (and absolute-form
-/// requests) to `127.0.0.1:port` with Basic credentials `user` and
-/// `password`. Hosts set a proxy on a whole website data store, so the
-/// page keeps its data in a store of `realm` (where the proxy leads, the
-/// same in every run) beside its profile's. Hosts that cannot proxy a page
-/// (`stencil_platform::webview_proxies`) load it directly.
+/// Connections go to `host:port` as `protocol` says, with the credentials
+/// `user` and `password`. Hosts set a proxy on a whole website data store:
+/// with a `realm` (another network the proxy leads into, the same in every
+/// run) the page keeps its data in a store of the realm beside its
+/// profile's; without one the profile's own store loads through it, all but
+/// this machine's own addresses (`localhost`, `127.0.0.1`, `::1`). Hosts
+/// that cannot proxy a page (`stencil_platform::webview_proxies`) load it
+/// directly.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct WebProxy {
-	/// Where the proxy leads: names the stores of its pages.
-	pub realm:    String,
-	/// The loopback port it listens on.
+	/// Where the proxy leads, when not to the network this machine is on:
+	/// names the stores of its pages.
+	pub realm:    Option<String>,
+	/// What it speaks.
+	pub protocol: WebProxyProtocol,
+	/// The host it listens on: a name or an IP address (IPv6 without
+	/// brackets).
+	pub host:     String,
+	/// The port it listens on.
 	pub port:     u16,
-	/// The user name it asks for.
+	/// The user name it asks for; empty when it asks for none.
 	pub user:     String,
 	/// The password it asks for.
 	pub password: String,
+}
+
+impl WebProxy {
+	/// Its address, `scheme://user:password@host:port`, the credentials
+	/// (when it asks for any) percent-encoded.
+	pub fn url(&self) -> String {
+		crate::convert::host_web_proxy(self).url()
+	}
 }
 
 impl std::fmt::Debug for WebProxy {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("WebProxy")
 			.field("realm", &self.realm)
+			.field("protocol", &self.protocol)
+			.field("host", &self.host)
 			.field("port", &self.port)
 			.finish_non_exhaustive()
 	}
@@ -378,10 +405,10 @@ pub struct WebSlot {
 	/// web views cannot be): it hides the view and delivers fresh stills
 	/// ([`WebEvent::Snapshot`]) while this lasts.
 	pub stand_in: bool,
-	/// The driver covers the page with its still, blurred, because something
-	/// the document paints above it overlaps it ([`WebLayer::occluders`]),
-	/// which the native view would hide: the view stays live out of sight
-	/// meanwhile. Without a still the element's own content shows.
+	/// The driver draws the page's still under something the native view
+	/// would hide ([`WebLayer::occluders`]). Without a still the element's
+	/// own content shows, except under a [`WebLayer::scrim`], where the
+	/// live view remains visible but takes no input.
 	pub covered: bool,
 	/// The page shows in the document itself: its engine draws it offscreen
 	/// and the element's screen draws its latest frame ([`Self::frame`]),
@@ -413,8 +440,9 @@ pub struct WebSlot {
 	/// Where the page keeps its cookies and storage
 	/// ([`WebDocument::set_web_profile`]).
 	pub profile: WebProfile,
-	/// The proxy the page loads through ([`WebDocument::set_web_proxy`];
-	/// `None`: directly).
+	/// The proxy of its own the page loads through
+	/// ([`WebDocument::set_web_proxy`]; `None`: the document's,
+	/// [`WebDocument::web_proxy`]).
 	pub proxy: Option<WebProxy>,
 	/// What its addresses load as ([`WebDocument::set_web_addresses`];
 	/// `None`: as written).
@@ -433,6 +461,9 @@ pub struct WebSlot {
 	/// The page may open popups in windows of the engine's own
 	/// ([`WebDocument::set_web_popups`]).
 	pub popups: bool,
+	/// Trackpad pinches go to the web page itself
+	/// ([`WebDocument::set_web_pinch_to_page`]).
+	pub pinch_to_page: bool,
 	/// While the element does not show, the size (CSS px) its page stays
 	/// live at out of sight ([`WebDocument::set_web_offstage`]); `None`: it
 	/// hides.
@@ -507,6 +538,7 @@ impl WebSlot {
 			isolated: false,
 			escapes: false,
 			popups: false,
+			pinch_to_page: false,
 			offstage: None,
 			load: None,
 			navs: Vec::new(),
@@ -580,6 +612,9 @@ struct WebState {
 	/// Addresses whose servers are to be readied for a page of a store
 	/// ([`WebDocument::warm_web`]), oldest first.
 	warms:  Vec<(WebProfile, String)>,
+	/// The proxy pages without one of their own load through
+	/// ([`WebDocument::set_web_default_proxy`]).
+	proxy:  Option<WebProxy>,
 	/// The document's native layers, as [`WebDocument::web_layers`] reads
 	/// them (capacity kept).
 	native: Vec<NativeLayer>,
@@ -600,11 +635,25 @@ pub trait WebDocument {
 	/// address afresh there, its history gone.
 	fn set_web_profile(&mut self, node: NodeId, profile: &WebProfile);
 
-	/// Loads element `node`'s page through `proxy` (`None`: directly),
-	/// giving the element a slot with no address yet when it has none. A
-	/// web view made already another way is made again this way: it loads
-	/// the slot's address afresh, its history gone.
+	/// Loads element `node`'s page through `proxy` (`None`: the document's,
+	/// [`Self::set_web_default_proxy`]), giving the element a slot with no
+	/// address yet when it has none. A web view made already another way is
+	/// made again this way: it loads the slot's address afresh, its history
+	/// gone.
 	fn set_web_proxy(&mut self, node: NodeId, proxy: Option<&WebProxy>);
+
+	/// Loads every page of the document without a proxy of its own
+	/// ([`Self::set_web_proxy`]) through `proxy` (`None`: directly). It names
+	/// no realm: the pages keep the stores they have. Web views made already
+	/// another way are made again, as [`Self::set_web_proxy`] says.
+	///
+	/// Documents of one process share their stores, so they are to agree on
+	/// the proxy: a store loads as the last view made in it says.
+	fn set_web_default_proxy(&mut self, proxy: Option<&WebProxy>);
+
+	/// The proxy element `node`'s page loads through: its own, else the
+	/// document's; `None` when it loads directly or has no web view.
+	fn web_proxy(&self, node: NodeId) -> Option<&WebProxy>;
 
 	/// Loads element `node`'s addresses as `addresses` maps them (`None`: as
 	/// written), giving the element a slot with no address yet when it has
@@ -635,8 +684,10 @@ pub trait WebDocument {
 	/// TCP and TLS), else looks its host up (Linux), else does nothing
 	/// (the system's `WKWebView` and `WebView2`, iOS, Android, the web). A
 	/// [`Private`] store is ignored (each page has its own), and so is an
-	/// address that is not `http` or `https`. Not for pages loaded through
-	/// a proxy ([`Self::set_web_proxy`]): their connections are the proxy's.
+	/// address that is not `http` or `https`, and every one while the
+	/// document has a proxy ([`Self::set_web_default_proxy`]). Not for pages
+	/// loaded through one of their own ([`Self::set_web_proxy`]): their
+	/// connections are the proxy's.
 	///
 	/// [`Private`]: WebProfile::Private
 	fn warm_web(&mut self, profile: &WebProfile, url: &str);
@@ -670,6 +721,12 @@ pub trait WebDocument {
 	/// new window, the page only asks ([`WebEvent::NewWindow`]). `WebView2`
 	/// alone opens any (Windows). Ignored without a web view.
 	fn set_web_popups(&mut self, node: NodeId, popups: bool);
+
+	/// Sends trackpad pinches over element `node`'s page to the web page
+	/// itself (`pinch_to_page`) instead of bubbling them up to the host view
+	/// ([`WebLayer::pinch_to_page`]). Gives the element a slot with no
+	/// address yet when it has none.
+	fn set_web_pinch_to_page(&mut self, node: NodeId, pinch_to_page: bool);
 
 	/// Keeps element `node`'s page live while the element does not show:
 	/// laid out at `size` (CSS px), painting and running its timers as a
@@ -799,6 +856,21 @@ impl WebDocument for Document {
 		}
 	}
 
+	fn set_web_default_proxy(&mut self, proxy: Option<&WebProxy>) {
+		debug_assert!(proxy.is_none_or(|p| p.realm.is_none()), "a page of its own names a realm");
+		if self.ext_ref::<WebState>().and_then(|s| s.proxy.as_ref()) != proxy {
+			let state = self.ext::<WebState>();
+			state.proxy = proxy.cloned();
+			// Asked for before their connections were the proxy's.
+			state.warms.clear();
+		}
+	}
+
+	fn web_proxy(&self, node: NodeId) -> Option<&WebProxy> {
+		let own = self.web_slot(node)?.proxy.as_ref();
+		own.or_else(|| self.ext_ref::<WebState>()?.proxy.as_ref())
+	}
+
 	fn set_web_addresses(&mut self, node: NodeId, addresses: Option<&WebAddresses>) {
 		if let Some(slot) = slot_or_new(self, node)
 			&& slot.addresses.as_ref() != addresses
@@ -822,12 +894,12 @@ impl WebDocument for Document {
 	}
 
 	fn warm_web(&mut self, profile: &WebProfile, url: &str) {
-		if *profile == WebProfile::Private {
+		let state = self.ext::<WebState>();
+		if *profile == WebProfile::Private || state.proxy.is_some() {
 			return;
 		}
-		let warms = &mut self.ext::<WebState>().warms;
-		warms.retain(|(p, u)| p != profile || u != url);
-		warms.push((profile.clone(), url.to_owned()));
+		state.warms.retain(|(p, u)| p != profile || u != url);
+		state.warms.push((profile.clone(), url.to_owned()));
 	}
 
 	fn set_web_page_zoom(&mut self, node: NodeId, zoom: f32) {
@@ -860,6 +932,15 @@ impl WebDocument for Document {
 	fn set_web_popups(&mut self, node: NodeId, popups: bool) {
 		if let Some(slot) = slot_mut(self, node) {
 			slot.popups = popups;
+		}
+	}
+
+	fn set_web_pinch_to_page(&mut self, node: NodeId, pinch_to_page: bool) {
+		if let Some(slot) = slot_or_new(self, node)
+			&& slot.pinch_to_page != pinch_to_page
+		{
+			slot.pinch_to_page = pinch_to_page;
+			self.mark_paint(node);
 		}
 	}
 
@@ -999,26 +1080,28 @@ impl WebDocument for Document {
 			};
 			layers.push(match layer.rect {
 				Some(rect) if !slot.hidden => WebLayer {
-					node:        layer.node,
-					rect:        Some(rect),
-					size:        layer.size,
-					offstage:    false,
-					transform:   layer.transform,
-					zoom:        layer.zoom,
-					density:     Some(layer.density),
-					moving:      layer.moving,
-					page_zoom:   slot.page_zoom,
-					radius:      layer.radius,
-					clip:        layer.clip,
-					alpha:       layer.alpha,
-					interactive: layer.interactive,
-					wheel:       layer.wheel,
-					scrollbars:  layer.scrollbars,
-					isolated:    slot.isolated,
-					escapes:     slot.escapes,
-					frozen:      slot.frozen,
-					holes:       layer.holes,
-					occluders:   layer.occluders,
+					node:          layer.node,
+					rect:          Some(rect),
+					size:          layer.size,
+					offstage:      false,
+					transform:     layer.transform,
+					zoom:          layer.zoom,
+					density:       Some(layer.density),
+					moving:        layer.moving,
+					page_zoom:     slot.page_zoom,
+					radius:        layer.radius,
+					clip:          layer.clip,
+					alpha:         layer.alpha,
+					interactive:   layer.interactive,
+					wheel:         layer.wheel,
+					scrollbars:    layer.scrollbars,
+					isolated:      slot.isolated,
+					escapes:       slot.escapes,
+					pinch_to_page: slot.pinch_to_page,
+					frozen:        slot.frozen,
+					scrim:         layer.scrim,
+					holes:         layer.holes,
+					occluders:     layer.occluders,
 				},
 				_ => hidden(slot),
 			});
@@ -1072,8 +1155,10 @@ const fn hidden(slot: &WebSlot) -> WebLayer {
 		scrollbars: true,
 		isolated: slot.isolated,
 		escapes: slot.escapes,
+		pinch_to_page: slot.pinch_to_page,
 		frozen: false,
 		offstage,
+		scrim: false,
 		holes: 0..0,
 		occluders: 0..0,
 	}
@@ -1273,6 +1358,58 @@ mod tests {
 	}
 
 	#[test]
+	fn pages_load_through_the_documents_proxy_unless_they_have_their_own() {
+		let mut doc = Document::new();
+		let [local, remote] = std::array::from_fn(|_| {
+			let page = doc.create(Tag::Div);
+			doc.append(doc.body(), page);
+			doc.embed_web(page, "https://example.com/");
+			page
+		});
+		let upstream = WebProxy {
+			realm:    None,
+			protocol: WebProxyProtocol::Http,
+			host:     String::from("proxy.lan"),
+			port:     7890,
+			user:     String::new(),
+			password: String::new(),
+		};
+		let host = WebProxy { realm: Some(String::from("me@devbox")), ..upstream.clone() };
+		doc.set_web_proxy(remote, Some(&host));
+		doc.warm_web(&WebProfile::Default, "https://a.dev/");
+		doc.set_web_default_proxy(Some(&upstream));
+		doc.warm_web(&WebProfile::Default, "https://b.dev/");
+		assert_eq!(doc.web_proxy(local), Some(&upstream));
+		assert_eq!(doc.web_proxy(remote), Some(&host));
+		assert!(take_warms(&mut doc).is_empty(), "no connection goes around the proxy");
+		doc.set_web_default_proxy(None);
+		doc.warm_web(&WebProfile::Default, "https://b.dev/");
+		assert_eq!(doc.web_proxy(local), None);
+		assert_eq!(doc.web_proxy(remote), Some(&host));
+		assert_eq!(take_warms(&mut doc).len(), 1);
+	}
+
+	#[test]
+	fn a_proxys_address_escapes_its_credentials_and_brackets_ipv6() {
+		let proxy = |host: &str, user: &str, password: &str| WebProxy {
+			realm:    None,
+			protocol: WebProxyProtocol::Http,
+			host:     host.to_owned(),
+			port:     8080,
+			user:     user.to_owned(),
+			password: password.to_owned(),
+		};
+		assert_eq!(proxy("127.0.0.1", "", "").url(), "http://127.0.0.1:8080");
+		assert_eq!(proxy("::1", "", "").url(), "http://[::1]:8080");
+		assert_eq!(
+			proxy("proxy.lan", "a b:c@d/é", "tern-1.x_~").url(),
+			"http://a%20b%3Ac%40d%2F%C3%A9:tern-1.x_~@proxy.lan:8080"
+		);
+		let socks = WebProxy { protocol: WebProxyProtocol::Socks5, ..proxy("::1", "me", "p@ss") };
+		assert_eq!(socks.url(), "socks5://me:p%40ss@[::1]:8080");
+	}
+
+	#[test]
 	fn data_erasures_reach_the_driver_once_per_store_and_never_for_private_pages() {
 		let mut doc = Document::new();
 		let named = WebProfile::Named(String::from("work"));
@@ -1437,6 +1574,16 @@ mod tests {
 			rgba:   vec![255; 4],
 		});
 		assert!(doc.take_web_capture(page).is_none());
+	}
+
+	#[test]
+	fn pinch_to_page_reaches_the_layer() {
+		let (mut doc, _, page) = scene("width:100px;height:100px");
+		assert!(!derive(&mut doc).0[0].pinch_to_page, "host pinch handling is the default");
+		doc.set_web_pinch_to_page(page, true);
+		assert!(derive(&mut doc).0[0].pinch_to_page);
+		doc.set_web_pinch_to_page(page, false);
+		assert!(!derive(&mut doc).0[0].pinch_to_page);
 	}
 
 	#[test]

@@ -487,12 +487,19 @@ impl From<Picture> for Answer {
 /// A host's claim on an image ([`Answer::hold`]): what it keeps alive lives
 /// while any clone of the claim does.
 #[derive(Clone)]
-pub struct Hold(#[expect(dead_code, reason = "held for its reference count")] Rc<dyn Any>);
+pub struct Hold(Rc<dyn Any>);
 
 impl Hold {
 	/// A claim keeping `owner` alive, counted in its strong count.
 	pub fn new<T: Any>(owner: Rc<T>) -> Self {
 		Self(owner)
+	}
+
+	/// The host's owner of the picture actually drawn at `frame`, for
+	/// context actions that need the original without resolving its URL again.
+	pub fn owner_at<T: Any>(doc: &Document, frame: NodeId) -> Option<Rc<T>> {
+		let paint = doc.painted::<FramePaint>(frame)?;
+		Rc::clone(&paint.hold.as_ref()?.0).downcast().ok()
 	}
 }
 
@@ -1158,7 +1165,6 @@ struct FramePaint {
 	/// (`object-fit: contain`) instead of filling it.
 	fit:  Option<gfx::Size>,
 	/// The host's claim on what it draws.
-	#[expect(dead_code, reason = "held for its reference count")]
 	hold: Option<Hold>,
 }
 

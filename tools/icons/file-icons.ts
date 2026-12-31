@@ -30,6 +30,8 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+import { badgedFolder } from './folder-badge';
+
 const ROOT = join(import.meta.dir, '..', '..');
 const SVG = join(ROOT, 'lib', 'icons', 'svg');
 const TABLE = join(ROOT, 'lib', 'icons', 'src', 'files', 'table.rs');
@@ -175,8 +177,23 @@ const ids = [...used].sort((a, b) => Number(isClone(a)) - Number(isClone(b)) || 
 const byGlyph = new Map<string, string>();
 const glyphs = new Map<string, string>();
 const stems = new Map<string, string>();
+// Only Celestial's named folders share the two-layer artwork. Its link has a dedicated glyph.
+const badges = new Map<string, boolean>();
+if (manifest.name === 'celestial-icons' || manifest.displayName === 'Celestial Icons') {
+   for (const id of Object.values(folders)) badges.set(id, false);
+   for (const id of Object.values(opens)) badges.set(id, true);
+   for (const id of [theme.folder, theme.folderExpanded, 'folder-link', 'folder-link-open']) {
+      badges.delete(id);
+   }
+}
+function load(id: string): string {
+   const path = paths.get(id);
+   if (!path) throw new Error(`icon ${id} is not defined`);
+   return monochrome(readFileSync(join(dirname(themePath), path), 'utf8'), id);
+}
 for (const id of ids) {
-   const glyph = monochrome(readFileSync(join(dirname(themePath), paths.get(id) ?? ''), 'utf8'), id);
+   const open = badges.get(id);
+   const glyph = open === undefined ? load(id) : badgedFolder(id, open, load);
    const same = isClone(id) ? byGlyph.get(glyph) : undefined;
    const stem = same ?? PREFIX + id.toLowerCase().replace(/[^a-z0-9]+/g, '-');
    if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(stem)) throw new Error(`icon ${id}: no kebab-case name`);

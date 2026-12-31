@@ -16,7 +16,10 @@ use super::{
 	hub::{Access, Hub, Sink, WATCH_SETTLE},
 	wire::{DiskChange, Error, Reply, Request},
 };
-use crate::session::{file::FileRef, hosts::LOCAL};
+use crate::session::{
+	file::FileRef,
+	hosts::{HostId, LOCAL},
+};
 
 /// How long a test waits for the hub.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -316,6 +319,31 @@ fn a_window_that_was_away_catches_up_and_resends_what_it_typed() {
 	}
 	assert_eq!(a.text(), "offline base\nonline ");
 	assert!(!a.heard(|e| matches!(e, FileEvent::Reopened { .. })));
+}
+
+/// Unsaved text discarded while a restarted hub is still asked for the file:
+/// it does not come back with the journal.
+#[test]
+fn text_discarded_as_its_hub_restarts_stays_discarded() {
+	let (dir, path) = fixture("w.txt", "saved\n");
+	let old = hub_in(dir.path());
+	let mut w = Window::open(&old, &path);
+	w.type_at(0, "typed ");
+	w.until(|w| w.heard(|e| matches!(e, FileEvent::Edited { ack: true, .. })));
+	w.files.disconnect(LOCAL);
+	drop(old);
+	let hub = hub_in(dir.path());
+	w.files.in_process(LOCAL, &hub);
+	w.files.revert(w.doc);
+	w.files.close(w.doc);
+	w.heard.clear();
+	// Once the hub answered, it has heard of the discard and the close.
+	let start = Instant::now();
+	while !w.heard(|e| matches!(e, FileEvent::Loaded { .. })) && start.elapsed() < PATIENCE {
+		w.drive();
+		thread::sleep(Duration::from_millis(2));
+	}
+	assert_eq!(Window::open(&hub, &path).text(), "saved\n");
 }
 
 /// The path `w` was last told its file has.
@@ -898,6 +926,30 @@ fn a_read_larger_than_a_window_comes_whole_and_ends_once() {
 		got.extend_from_slice(&piece);
 	}
 	assert_eq!(got, bytes[7..]);
+}
+
+/// An empty file still yields a terminal byte event for the browser's
+/// zero-length download; it must not wait for a piece containing data.
+#[test]
+fn an_empty_file_read_completes_at_zero() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("empty");
+	std::fs::write(&path, []).unwrap();
+	let hub = hub();
+	let mut files = Files::new();
+	files.in_process(LOCAL, &hub);
+	let ticket = files.bytes(&FileRef::local(path), 0..0);
+	let mut heard = Vec::new();
+	wait(
+		&mut files,
+		&mut heard,
+		|e| matches!(e, FileEvent::Bytes { ticket: t, last: true, .. } if *t == ticket),
+	);
+	assert!(matches!(
+		heard.as_slice(),
+		[FileEvent::Bytes { ticket: t, offset: 0, bytes, size: 0, last: true }]
+			if *t == ticket && bytes.is_empty()
+	));
 }
 
 #[test]
@@ -1556,6 +1608,479 @@ fn orphaned_notes_go_once_and_named_open_or_fresh_ones_stay() {
 	hub.reconcile_notes(Vec::new());
 	thread::sleep(Duration::from_millis(100));
 	assert!(notes.join("named.md").exists());
+}
+
+/// A PNG of `side` × `side` pixels.
+fn png(side: u32) -> bytes::Bytes {
+	let mut bytes = Vec::new();
+	let pixels = vec![stencil_color::Rgba8::new(40, 120, 220, 255); (side * side) as usize];
+	stencil_image::encode_png(side, side, &pixels, &mut bytes).expect("encodes");
+	bytes.into()
+}
+
+/// Has `file`'s hub keep `png` with the note: the image's name, or why not.
+fn keep_image(files: &mut Files, file: &FileRef, png: &bytes::Bytes) -> Result<String, Error> {
+	let asked = files.save_note_image(file, png.clone());
+	let mut heard = Vec::new();
+	wait(files, &mut heard, |e| {
+		matches!(e, FileEvent::NoteImage { ticket, .. } | FileEvent::Failed { ticket, .. }
+			if *ticket == asked)
+	});
+	heard
+		.into_iter()
+		.find_map(|e| match e {
+			FileEvent::NoteImage { ticket, name } if ticket == asked => Some(Ok(name)),
+			FileEvent::Failed { ticket, error, .. } if ticket == asked => Some(Err(error)),
+			_ => None,
+		})
+		.expect("waited for it")
+}
+
+/// Reads `path` whole through `host`'s hub.
+fn read_whole(files: &mut Files, host: HostId, path: &str) -> Result<Vec<u8>, Error> {
+	let asked = files.bytes(&FileRef { host, path: PathBuf::from(path) }, 0..u64::MAX);
+	let mut heard = Vec::new();
+	wait(files, &mut heard, |e| match e {
+		FileEvent::Bytes { ticket, last, .. } => *ticket == asked && *last,
+		FileEvent::Failed { ticket, .. } => *ticket == asked,
+		_ => false,
+	});
+	let mut read = Vec::new();
+	for event in heard {
+		match event {
+			FileEvent::Bytes { ticket, bytes, .. } if ticket == asked => {
+				read.extend_from_slice(&bytes)
+			},
+			FileEvent::Failed { ticket, error, .. } if ticket == asked => return Err(error),
+			_ => {},
+		}
+	}
+	Ok(read)
+}
+
+/// The PNG files in `notes`, sorted.
+fn images_in(notes: &Path) -> Vec<String> {
+	let mut names = names_in(notes);
+	names.retain(|name| name.ends_with(".png"));
+	names
+}
+
+#[test]
+fn a_notes_images_take_the_next_free_number_and_outlive_the_hub() {
+	let dir = tempfile::tempdir().unwrap();
+	let notes = super::hub::notes_dir(&dir.path().join("buffers"));
+	let hub = hub_in(dir.path());
+	let mut w = Window::open(&hub, Path::new("note:0a1b"));
+	let note = FileRef::local("note:0a1b");
+	// The second number is taken already: its file must stay as it is.
+	std::fs::write(notes.join("0a1b-2.png"), "someone's").unwrap();
+	let (first, third) = (png(3), png(5));
+	assert_eq!(keep_image(&mut w.files, &note, &first), Ok(String::from("0a1b-1.png")));
+	assert_eq!(keep_image(&mut w.files, &note, &third), Ok(String::from("0a1b-3.png")));
+	assert_eq!(std::fs::read(notes.join("0a1b-2.png")).unwrap(), b"someone's");
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt as _;
+		let mode = std::fs::metadata(notes.join("0a1b-1.png"))
+			.unwrap()
+			.permissions()
+			.mode();
+		assert_eq!(mode & 0o777, 0o600, "only its owner reads it");
+	}
+	drop(w);
+	drop(hub);
+	let hub = hub_in(dir.path());
+	let mut files = Files::new();
+	files.in_process(LOCAL, &hub);
+	assert_eq!(read_whole(&mut files, LOCAL, "note:0a1b-1.png"), Ok(first.to_vec()));
+	assert_eq!(read_whole(&mut files, LOCAL, "note:0a1b-3.png"), Ok(third.to_vec()));
+}
+
+#[test]
+fn a_notes_image_is_kept_on_the_notes_own_host() {
+	let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+	let remote = 7;
+	let mut w = Window::open(&hub_in(here.path()), Path::new("note:same"));
+	w.files.in_process(remote, &hub_in(there.path()));
+	let note = FileRef { host: remote, path: PathBuf::from("note:same") };
+	let opened = w.files.open(&note, true);
+	w.until(|w| w.heard(|e| matches!(e, FileEvent::Loaded { doc } if *doc == opened)));
+	let image = png(3);
+	assert_eq!(keep_image(&mut w.files, &note, &image), Ok(String::from("same-1.png")));
+	let notes = |dir: &Path| super::hub::notes_dir(&dir.join("buffers"));
+	assert_eq!(images_in(&notes(there.path())), ["same-1.png"]);
+	assert!(images_in(&notes(here.path())).is_empty());
+	assert_eq!(read_whole(&mut w.files, remote, "note:same-1.png"), Ok(image.to_vec()));
+	assert_eq!(read_whole(&mut w.files, LOCAL, "note:same-1.png"), Err(Error::NotFound));
+}
+
+#[test]
+fn an_image_a_note_cannot_take_fails_and_leaves_no_file() {
+	let dir = tempfile::tempdir().unwrap();
+	let notes = super::hub::notes_dir(&dir.path().join("buffers"));
+	let hub = hub_in(dir.path());
+	let mut w = Window::open(&hub, Path::new("note:open"));
+	let open = FileRef::local("note:open");
+
+	let mut large = png(3).to_vec();
+	large.resize(super::wire::MAX_NOTE_IMAGE_BYTES + 1, 0);
+	let size = large.len() as u64;
+	assert_eq!(keep_image(&mut w.files, &open, &large.into()), Err(Error::TooLarge(size)));
+	let text = bytes::Bytes::from_static(b"#!/bin/sh\n");
+	assert!(matches!(keep_image(&mut w.files, &open, &text), Err(Error::Io(_))));
+	// Deleted: no note file to keep it with.
+	let gone = FileRef::local("note:gone");
+	let doc = w.files.open(&gone, true);
+	w.until(|w| w.heard(|e| matches!(e, FileEvent::Loaded { doc: loaded } if *loaded == doc)));
+	w.files.close(doc);
+	w.files.delete_note(&gone);
+	w.until(|_| !note_file(dir.path(), "gone").exists());
+	assert_eq!(keep_image(&mut w.files, &gone, &png(3)), Err(Error::NotFound));
+	let outside = FileRef::local("note:../open");
+	assert_eq!(keep_image(&mut w.files, &outside, &png(3)), Err(Error::Denied));
+	assert!(images_in(&notes).is_empty(), "{:?}", images_in(&notes));
+
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt as _;
+		let allow = |mode| {
+			std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(mode)).unwrap();
+		};
+		allow(0o500);
+		let refused = keep_image(&mut w.files, &open, &png(3));
+		allow(0o700);
+		assert_eq!(refused, Err(Error::Denied));
+		assert!(images_in(&notes).is_empty());
+	}
+}
+
+/// Opens note `id` in `w` too, beside its own document.
+fn open_too(w: &mut Window, id: &str) {
+	let opened = w.files.open(&FileRef::note(LOCAL, id), true);
+	w.until(|w| w.heard(|e| matches!(e, FileEvent::Loaded { doc } if *doc == opened)));
+}
+
+/// Has the hub keep `n` images with open note `id`.
+fn keep_images(w: &mut Window, id: &str, n: usize) -> FileRef {
+	let note = FileRef::note(LOCAL, id);
+	for n in 1..=n {
+		let kept = keep_image(&mut w.files, &note, &png(n as u32));
+		assert_eq!(kept, Ok(format!("{id}-{n}.png")));
+	}
+	note
+}
+
+/// Makes `text` the whole text of `w`'s document and waits for the hub to
+/// save it.
+fn write_note(w: &mut Window, text: &str) {
+	let edits = vec![(0..w.rope.len(), Arc::from(text))];
+	let changes = ChangeSet::from_edits(w.rope.len(), edits).expect("an edit");
+	changes.apply(&mut w.rope);
+	w.heard.clear();
+	w.files.edit(w.doc, &changes);
+	w.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { .. })));
+}
+
+/// The names in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+	let mut names: Vec<String> = std::fs::read_dir(dir)
+		.expect("a folder")
+		.map(|entry| {
+			let name = entry.expect("an entry").file_name();
+			name.into_string().expect("UTF-8")
+		})
+		.collect();
+	names.sort();
+	names
+}
+
+/// Waits until `dir` holds exactly the files `names`.
+fn until_names(dir: &Path, names: &[&str]) {
+	let start = Instant::now();
+	while names_in(dir) != names {
+		assert!(start.elapsed() < PATIENCE, "{:?}, not {names:?}", names_in(dir));
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
+#[test]
+fn deleting_a_note_removes_its_images_and_no_others() {
+	let dir = tempfile::tempdir().unwrap();
+	let notes = super::hub::notes_dir(&dir.path().join("buffers"));
+	let original = dir.path().join("cat-1.png");
+	std::fs::write(&original, "original").unwrap();
+	let hub = hub_in(dir.path());
+	let mut w = Window::open(&hub, Path::new("note:cat"));
+	open_too(&mut w, "cat-1");
+	open_too(&mut w, "ca");
+	let open = keep_images(&mut w, "cat", 2);
+	keep_images(&mut w, "cat-1", 1);
+	let closed = keep_images(&mut w, "ca", 1);
+	write_note(&mut w, &format!("![](cat-1.png) ![mine]({})", original.display()));
+
+	w.files.delete_note(&open);
+	until_names(&notes, &["ca-1.png", "ca.md", "cat-1-1.png", "cat-1.md"]);
+	drop(w);
+	drop(hub);
+
+	// One no window shows goes the same way.
+	let hub = hub_in(dir.path());
+	let mut files = Files::new();
+	files.in_process(LOCAL, &hub);
+	files.delete_note(&closed);
+	until_names(&notes, &["cat-1-1.png", "cat-1.md"]);
+	assert_eq!(std::fs::read(&original).unwrap(), b"original");
+}
+
+#[test]
+fn an_image_outlives_its_link_until_its_note_goes() {
+	let dir = tempfile::tempdir().unwrap();
+	let notes = super::hub::notes_dir(&dir.path().join("buffers"));
+	let hub = hub_in(dir.path());
+	let mut w = Window::open(&hub, Path::new("note:undo"));
+	let note = keep_images(&mut w, "undo", 1);
+	write_note(&mut w, "![](undo-1.png)");
+	write_note(&mut w, "no picture");
+	assert_eq!(read_whole(&mut w.files, LOCAL, "note:undo-1.png"), Ok(png(1).to_vec()));
+	w.files.close(w.doc);
+	w.files.delete_note(&note);
+	until_names(&notes, &[]);
+}
+
+#[test]
+fn the_cleanup_takes_images_of_notes_nothing_names_and_of_none() {
+	let dir = tempfile::tempdir().unwrap();
+	let notes = super::hub::notes_dir(&dir.path().join("buffers"));
+	std::fs::create_dir_all(&notes).unwrap();
+	let old = std::time::SystemTime::now() - super::hub::ORPHAN_AGE - Duration::from_secs(60);
+	for name in [
+		"named.md",
+		"named-1.png",
+		"open.md",
+		"open-1.png",
+		"fresh-1.png",
+		"orphan.md",
+		"orphan-1.png",
+		"gone-1.png",
+		"unrelated.png",
+	] {
+		let file = std::fs::File::create(notes.join(name)).unwrap();
+		file.set_modified(old).unwrap();
+	}
+	for name in ["fresh.md", "orphan-2.png", "late-1.png"] {
+		std::fs::write(notes.join(name), "just made").unwrap();
+	}
+	let hub = hub_in(dir.path());
+	let _w = Window::open(&hub, Path::new("note:open"));
+	hub.reconcile_notes(vec![String::from("named")]);
+	until_names(&notes, &[
+		"fresh-1.png",
+		"fresh.md",
+		"late-1.png",
+		"named-1.png",
+		"named.md",
+		"open-1.png",
+		"open.md",
+		"unrelated.png",
+	]);
+}
+
+#[test]
+fn save_as_copies_the_images_the_text_links_to() {
+	let dir = tempfile::tempdir().unwrap();
+	let notes = super::hub::notes_dir(&dir.path().join("buffers"));
+	let (pictures, out) = (dir.path().join("pictures"), dir.path().join("out"));
+	std::fs::create_dir(&pictures).unwrap();
+	std::fs::create_dir(&out).unwrap();
+	let original = pictures.join("shot-1.png");
+	std::fs::write(&original, "original").unwrap();
+	let hub = hub_in(dir.path());
+	let mut w = Window::open(&hub, Path::new("note:one"));
+	open_too(&mut w, "two");
+	keep_images(&mut w, "one", 2);
+	keep_images(&mut w, "two", 1);
+	// The original's name is taken here, too: its link means the original.
+	std::fs::write(notes.join("shot-1.png"), "another note's").unwrap();
+	let text = format!(
+		"![](one-1.png) and ![](two-1.png)\n\n![shot]({})\n\n`one-2.png` ![](gone-1.png)\n",
+		original.display()
+	);
+	write_note(&mut w, &text);
+
+	w.heard.clear();
+	w.files.save(w.doc, Some(out.join("kept.md")), None);
+	w.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { .. } | FileEvent::SaveFailed { .. })));
+	assert_eq!(names_in(&out), ["kept.md", "one-1.png", "two-1.png"]);
+	assert_eq!(std::fs::read_to_string(out.join("kept.md")).unwrap(), text);
+	assert_eq!(std::fs::read(out.join("one-1.png")).unwrap(), png(1).to_vec());
+	assert_eq!(std::fs::read(out.join("two-1.png")).unwrap(), png(1).to_vec());
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt as _;
+		let mode = |name| {
+			let meta = std::fs::metadata(out.join(name)).unwrap();
+			meta.permissions().mode() & 0o777
+		};
+		assert_eq!(mode("one-1.png"), mode("kept.md"), "as any new file");
+	}
+	until_names(&notes, &["shot-1.png", "two-1.png", "two.md"]);
+	assert_eq!(names_in(&pictures), ["shot-1.png"]);
+	assert_eq!(std::fs::read(&original).unwrap(), b"original");
+}
+
+#[test]
+fn save_as_that_cannot_copy_an_image_leaves_the_note_as_it_was() {
+	let dir = tempfile::tempdir().unwrap();
+	let notes = super::hub::notes_dir(&dir.path().join("buffers"));
+	let out = dir.path().join("out");
+	std::fs::create_dir(&out).unwrap();
+	let hub = hub_in(dir.path());
+	let mut w = Window::open(&hub, Path::new("note:one"));
+	keep_images(&mut w, "one", 2);
+	write_note(&mut w, "![](one-1.png)![](one-2.png)");
+	let save_as = |w: &mut Window| {
+		w.heard.clear();
+		w.files.save(w.doc, Some(out.join("kept.md")), None);
+		w.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { .. } | FileEvent::SaveFailed { .. })));
+		w.heard(|e| matches!(e, FileEvent::Saved { .. }))
+	};
+
+	// Another file has the second image's name.
+	std::fs::write(out.join("one-2.png"), "someone's").unwrap();
+	assert!(!save_as(&mut w));
+	assert_eq!(names_in(&out), ["one-2.png"], "the first copy went again");
+	assert_eq!(std::fs::read(out.join("one-2.png")).unwrap(), b"someone's");
+	assert_eq!(names_in(&notes), ["one-1.png", "one-2.png", "one.md"]);
+
+	// The second image cannot be read.
+	std::fs::remove_file(out.join("one-2.png")).unwrap();
+	std::fs::remove_file(notes.join("one-2.png")).unwrap();
+	std::fs::create_dir(notes.join("one-2.png")).unwrap();
+	assert!(!save_as(&mut w));
+	assert!(names_in(&out).is_empty(), "{:?}", names_in(&out));
+
+	// Still a note: it goes on saving itself.
+	write_note(&mut w, "still a note ![](one-1.png)![](one-2.png)");
+	let kept = std::fs::read_to_string(note_file(dir.path(), "one")).unwrap();
+	assert!(kept.starts_with("still a note"), "{kept}");
+
+	// The same image there already is as good as a copy.
+	std::fs::remove_dir(notes.join("one-2.png")).unwrap();
+	std::fs::write(notes.join("one-2.png"), png(2)).unwrap();
+	std::fs::write(out.join("one-2.png"), png(2)).unwrap();
+	assert!(save_as(&mut w));
+	assert_eq!(names_in(&out), ["kept.md", "one-1.png", "one-2.png"]);
+	until_names(&notes, &[]);
+}
+
+#[test]
+fn an_image_another_window_just_pasted_survives_save_as() {
+	let dir = tempfile::tempdir().unwrap();
+	let notes = super::hub::notes_dir(&dir.path().join("buffers"));
+	let out = dir.path().join("out");
+	std::fs::create_dir(&out).unwrap();
+	let hub = hub_in(dir.path());
+	let mut w = Window::open(&hub, Path::new("note:one"));
+	let mut other = Window::open(&hub, Path::new("note:one"));
+	keep_images(&mut other, "one", 1);
+	w.files.save(w.doc, Some(out.join("kept.md")), None);
+	w.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { .. })));
+	// Its link comes only now.
+	other.type_at(0, "![](one-1.png)");
+	w.until(|w| w.rope.to_string().contains("one-1.png"));
+	assert_eq!(names_in(&out), ["kept.md", "one-1.png"]);
+	assert_eq!(std::fs::read(out.join("one-1.png")).unwrap(), png(1).to_vec());
+	until_names(&notes, &[]);
+}
+
+#[test]
+fn text_typed_before_a_failed_save_as_is_saved_with_the_note() {
+	let dir = tempfile::tempdir().unwrap();
+	let hub = hub_in(dir.path());
+	let mut w = Window::open(&hub, Path::new("note:typed"));
+	w.type_at(0, "last words");
+	// No such folder, and none is made.
+	w.files
+		.save(w.doc, Some(dir.path().join("missing/kept.md")), None);
+	w.until(|w| w.heard(|e| matches!(e, FileEvent::SaveFailed { .. })));
+	w.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { .. })));
+	assert_eq!(std::fs::read_to_string(note_file(dir.path(), "typed")).unwrap(), "last words");
+}
+
+#[test]
+fn a_note_deleted_while_save_as_runs_leaves_the_new_file() {
+	let dir = tempfile::tempdir().unwrap();
+	let notes = super::hub::notes_dir(&dir.path().join("buffers"));
+	let out = dir.path().join("out");
+	std::fs::create_dir(&out).unwrap();
+	std::fs::write(out.join("kept-1.png"), "someone's").unwrap();
+	let hub = hub_in(dir.path());
+	let mut w = Window::open(&hub, Path::new("note:quit"));
+	let note = keep_images(&mut w, "quit", 1);
+	write_note(&mut w, "![](quit-1.png)");
+	w.files.save(w.doc, Some(out.join("kept.md")), None);
+	w.files.delete_note(&note);
+	until_names(&out, &["kept-1.png", "kept.md", "quit-1.png"]);
+	until_names(&notes, &[]);
+	// What the hub still had to remove is removed once it stopped.
+	drop(w);
+	drop(hub);
+	assert_eq!(names_in(&out), ["kept-1.png", "kept.md", "quit-1.png"]);
+}
+
+#[test]
+fn a_window_that_may_only_view_the_host_keeps_no_image() {
+	use super::{
+		hub::{Access, Sink},
+		wire::{Reply, Request},
+	};
+
+	let dir = tempfile::tempdir().unwrap();
+	let hub = hub_in(dir.path());
+	let _w = Window::open(&hub, Path::new("note:seen"));
+	let (tx, rx) = flume::unbounded();
+	let viewer = hub.attach(
+		Access::View,
+		Sink::Values(Arc::new(move |reply| {
+			let _ = tx.send(reply);
+		})),
+	);
+	hub.request(viewer, Request::SaveNoteImage {
+		id:   4,
+		path: String::from("note:seen"),
+		png:  png(3),
+	});
+	let answer = rx.recv_timeout(PATIENCE).expect("an answer");
+	assert_eq!(answer, Reply::Failed { id: 4, error: Error::Denied });
+	assert!(images_in(&super::hub::notes_dir(&dir.path().join("buffers"))).is_empty());
+}
+
+#[test]
+fn only_a_note_and_its_images_read_from_the_notes_folder() {
+	let dir = tempfile::tempdir().unwrap();
+	let hub = hub_in(dir.path());
+	let mut w = Window::open(&hub, Path::new("note:0a1b"));
+	let notes = super::hub::notes_dir(&dir.path().join("buffers"));
+	std::fs::write(notes.join("secret.txt"), "private").unwrap();
+	std::fs::write(dir.path().join("0a1b-1.png"), "outside").unwrap();
+	for name in ["0a1b.md", "secret.txt", "../0a1b-1.png", "0a1b-1.png/../0a1b.md", ""] {
+		let path = format!("note:{name}");
+		assert_eq!(read_whole(&mut w.files, LOCAL, &path), Err(Error::Denied), "{path}");
+	}
+}
+
+#[test]
+fn an_older_daemon_fails_a_notes_image_without_waiting_for_a_reply() {
+	use crate::daemon::{client::Client, wire as daemon};
+
+	let mut files = Files::new();
+	files.connect(LOCAL, &Client::replaying(daemon::NOTE_IMAGE_LEVEL - 1));
+	let asked = files.save_note_image(&FileRef::local("note:0a1b"), png(3));
+	assert!(
+		files
+			.poll()
+			.any(|e| matches!(e, FileEvent::Failed { ticket, .. } if ticket == asked))
+	);
 }
 
 #[test]

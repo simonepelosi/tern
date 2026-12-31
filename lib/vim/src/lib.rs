@@ -12,6 +12,7 @@ pub mod motion;
 pub mod operator;
 pub mod registers;
 pub mod textobj;
+pub mod vimrc;
 pub mod visual;
 
 #[cfg(test)]
@@ -61,7 +62,7 @@ pub struct VimContext {
 	/// Number of visible lines in the viewport (for `H`/`M`/`L`, `⌃D`/`⌃U`,
 	/// `⌃F`/`⌃B`).
 	pub visible_lines: usize,
-	/// System clipboard text, if available (for `"+p` / `"*p`).
+	/// System clipboard text, if available (see [`VimState::needs_clipboard`]).
 	pub clipboard:     Option<String>,
 }
 
@@ -122,7 +123,7 @@ pub struct VimOutcome {
 	/// Ex command for the host (`:w`, `:q`, `:wq`, `:e`, `:vs`, `:sp`, `:set`,
 	/// `:noh`).
 	pub ex:         Option<ExCommand>,
-	/// Text to place on the system clipboard (`"+`/`"*` yanks or deletes).
+	/// Text to place on the system clipboard after accepting the command.
 	pub clipboard:  Option<String>,
 	/// If `Some(from_offset)`, a large jump motion occurred starting from
 	/// `from_offset`.
@@ -158,6 +159,11 @@ pub struct VimStatus {
 enum RecordedEvent {
 	/// A keystroke dispatched through `handle_key`.
 	Key(KeyStroke),
+	/// A put and its register, so replay can request the clipboard without
+	/// mistaking a literal `p` (a register name, `fp`, etc.) for a put.
+	Put(KeyStroke, Option<char>),
+	/// Dot repeat or the register after `@`, not a literal `.` or `@`.
+	Replay(KeyStroke),
 	/// Committed text inserted while in Insert or Replace mode.
 	InsertText(String),
 	/// Backspace while in Insert mode.
@@ -250,7 +256,7 @@ pub struct VimState {
 	dot_capture:      Option<Vec<RecordedEvent>>,
 	/// Current command's raw key buffer (promoted to `dot_capture` when an edit
 	/// occurs).
-	cmd_keys:         Vec<KeyStroke>,
+	cmd_keys:         Vec<RecordedEvent>,
 	/// Last completed editing command sequence (replayed by `.`).
 	last_dot:         Option<Vec<RecordedEvent>>,
 	/// Active macro recording: `(register_lowercase, append, events)`.
@@ -264,6 +270,8 @@ pub struct VimState {
 	replaying:        usize,
 	/// Events consumed across all frames of the current replay.
 	replay_steps:     usize,
+	/// A replay's writes aren't delivered to the host until it returns.
+	replay_clipboard: Option<String>,
 	/// Whether the view is currently showing relative line numbers.
 	relative_numbers: bool,
 }
@@ -303,6 +311,7 @@ impl VimState {
 			last_macro:       None,
 			replaying:        0,
 			replay_steps:     0,
+			replay_clipboard: None,
 			relative_numbers: false,
 		}
 	}
@@ -328,6 +337,64 @@ impl VimState {
 	/// Sets relative line numbers state.
 	pub const fn set_relative_numbers(&mut self, on: bool) {
 		self.relative_numbers = on;
+	}
+
+	/// Mirrors unnamed writes to the system clipboard and uses it for puts.
+	pub const fn set_clipboard(&mut self, enabled: bool) {
+		self.registers.share_clipboard = enabled;
+	}
+
+	/// Whether the host should supply clipboard text for this key. A dot
+	/// repeat or macro can put too, including from a nested replay.
+	#[must_use]
+	pub fn needs_clipboard(&self, stroke: KeyStroke) -> bool {
+		match self.recorded_key(stroke) {
+			RecordedEvent::Put(_, reg) => self.registers.uses_clipboard(reg),
+			RecordedEvent::Replay(key) => self.replay_needs_clipboard(key, &mut 0),
+			_ => false,
+		}
+	}
+
+	fn replay_needs_clipboard(&self, key: KeyStroke, visited: &mut u32) -> bool {
+		let events = match key.plain_char() {
+			Some('.') => self.last_dot.as_ref(),
+			Some(ch) => {
+				let Some(reg) = self.macro_register(ch) else {
+					return false;
+				};
+				// Look at each register once, even in recursive macros.
+				let bit = 1 << (reg as u32 - 'a' as u32);
+				if *visited & bit != 0 {
+					return false;
+				}
+				*visited |= bit;
+				self.macros.get(&reg)
+			},
+			None => return false,
+		};
+		events.is_some_and(|events| {
+			events.iter().any(|event| match event {
+				RecordedEvent::Put(_, reg) => self.registers.uses_clipboard(*reg),
+				RecordedEvent::Replay(key) => self.replay_needs_clipboard(*key, visited),
+				_ => false,
+			})
+		})
+	}
+
+	fn macro_register(&self, ch: char) -> Option<char> {
+		match ch {
+			'@' => self.last_macro,
+			'a'..='z' | 'A'..='Z' => Some(ch.to_ascii_lowercase()),
+			_ => None,
+		}
+	}
+
+	fn put_register(&mut self, ctx: &VimContext) -> Option<RegisterEntry> {
+		let clipboard = self
+			.replay_clipboard
+			.as_deref()
+			.or(ctx.clipboard.as_deref());
+		self.registers.read(self.register.take(), clipboard)
 	}
 
 	/// Access to the register bank.
@@ -542,6 +609,36 @@ impl VimState {
 		}
 	}
 
+	/// Literal arguments to a command and the key that ends a recording
+	/// must reach Vim without being remapped, and so must a `0` that extends
+	/// a count.
+	#[must_use]
+	pub fn can_map(&self, stroke: KeyStroke) -> bool {
+		self.prefix.is_none()
+			&& !self.stops_recording(stroke)
+			&& !(self.count.is_some() && stroke.plain_char() == Some('0'))
+	}
+
+	fn stops_recording(&self, stroke: KeyStroke) -> bool {
+		self.mode == VimMode::Normal
+			&& self.prefix.is_none()
+			&& self.recording.is_some()
+			&& stroke.plain_char() == Some('q')
+	}
+
+	fn recorded_key(&self, stroke: KeyStroke) -> RecordedEvent {
+		match (self.mode, self.prefix, stroke.plain_char()) {
+			(mode, None, Some('p' | 'P')) if mode == VimMode::Normal || mode.is_visual() => {
+				RecordedEvent::Put(stroke, self.register)
+			},
+			(VimMode::Normal, None, Some('.'))
+			| (VimMode::Normal, Some(PendingPrefix::PlayMacro), Some('@' | 'a'..='z' | 'A'..='Z')) => {
+				RecordedEvent::Replay(stroke)
+			},
+			_ => RecordedEvent::Key(stroke),
+		}
+	}
+
 	/// Processes a single key stroke against `rope` and `sels`.
 	pub fn handle_key(
 		&mut self,
@@ -552,16 +649,15 @@ impl VimState {
 	) -> VimOutcome {
 		// Record into active macro unless we are stopping macro recording (`q` in
 		// Normal).
-		let stopping_macro = self.mode == VimMode::Normal
-			&& self.prefix.is_none()
-			&& self.recording.is_some()
-			&& stroke.plain_char() == Some('q');
 		if self.replaying == 0
-			&& !stopping_macro
-			&& let Some((_, _, rec)) = &mut self.recording
+			&& self.recording.is_some()
+			&& !self.stops_recording(stroke)
 			&& (!matches!(self.mode, VimMode::Insert | VimMode::Replace) || stroke.is_cancel())
 		{
-			rec.push(RecordedEvent::Key(stroke));
+			let event = self.recorded_key(stroke);
+			if let Some((_, _, rec)) = &mut self.recording {
+				rec.push(event);
+			}
 		}
 
 		// Clear transient message on next key unless we're in command-line mode.
@@ -753,7 +849,7 @@ impl VimState {
 		let is_dot_trigger =
 			self.prefix.is_none() && self.pending_op.is_none() && stroke.plain_char() == Some('.');
 		if self.replaying == 0 && !is_dot_trigger {
-			self.cmd_keys.push(stroke);
+			self.cmd_keys.push(self.recorded_key(stroke));
 		}
 
 		let cur = clamp_normal(rope, sels.primary().head);
@@ -1133,9 +1229,8 @@ impl VimState {
 			},
 			'p' | 'P' => {
 				let count = self.take_total_count();
-				let reg = self.register.take();
 				let after = ch == 'p';
-				if let Some(entry) = self.registers.read(reg, ctx.clipboard.as_deref())
+				if let Some(entry) = self.put_register(ctx)
 					&& let Some(op_res) = operator::put(rope, cur, &entry, after, count, &ctx.eol)
 				{
 					self.finalize_immediate_edit();
@@ -1489,14 +1584,7 @@ impl VimState {
 			PendingPrefix::PlayMacro => {
 				let count = self.take_total_count();
 				self.clear_pending();
-				let reg = if ch == '@' {
-					self.last_macro
-				} else if ch.is_ascii_alphabetic() {
-					Some(ch.to_ascii_lowercase())
-				} else {
-					None
-				};
-				if let Some(reg) = reg {
+				if let Some(reg) = self.macro_register(ch) {
 					self.last_macro = Some(reg);
 					return self.replay_macro(reg, count, rope, &Selections::caret(cur), ctx);
 				}
@@ -1747,7 +1835,7 @@ impl VimState {
 				self.clear_pending();
 				self.mode = VimMode::Insert;
 				if self.replaying == 0 {
-					self.dot_capture = Some(self.cmd_keys.drain(..).map(RecordedEvent::Key).collect());
+					self.dot_capture = Some(std::mem::take(&mut self.cmd_keys));
 				}
 				return VimOutcome {
 					handled: true,
@@ -1892,52 +1980,22 @@ impl VimState {
 			return VimOutcome { handled: true, ..VimOutcome::default() };
 		}
 		if ch == 'p' || ch == 'P' {
-			// Visual paste: replace selected range with register text, yanking
-			// replaced text.
 			let mode = self.mode;
-			let reg = self.register.take();
 			self.last_visual = Some(self.visual.line_bounds(rope));
 			self.mode = VimMode::Normal;
-			let Some(entry) = self.registers.read(reg, ctx.clipboard.as_deref()) else {
-				self.clear_pending();
-				return VimOutcome { handled: true, ..VimOutcome::default() };
-			};
-			let ranges = operator_ranges(rope, mode, &self.visual);
-			if let Some(r) = ranges.first() {
-				let replaced = rope.text(r.clone()).into_owned();
-				let mut clip = None;
-				self.registers.write(
-					None,
-					RegisterEntry::new(
-						replaced,
-						if mode == VimMode::VisualLine {
-							RegisterKind::Linewise
-						} else {
-							RegisterKind::Charwise
-						},
-					),
-					false,
-					&mut clip,
-				);
-				let mut text = entry.text;
-				if mode == VimMode::VisualLine && !text.ends_with('\n') && r.end < rope.len() {
-					text.push_str(&ctx.eol);
-				}
-				let changes = ChangeSet::replace(rope.len(), r.clone(), text.as_str());
-				let mut after = rope.clone();
-				after.apply(&changes);
-				let caret = clamp_normal(&after, r.start + text.len().saturating_sub(1));
-				self.on_changes(&changes);
-				self.clear_pending();
-				return VimOutcome {
-					handled: true,
-					changes: Some(changes),
-					sels: Some(Selections::caret(caret)),
-					needs_edit: true,
-					..VimOutcome::default()
-				};
-			}
+			let entry = self.put_register(ctx);
 			self.clear_pending();
+			if let Some(entry) = entry
+				&& let Some(result) = operator::put_visual(
+					rope,
+					mode,
+					&operator_ranges(rope, mode, &self.visual),
+					entry,
+					(ch == 'p' || !self.registers.share_clipboard).then_some(&mut self.registers),
+					&ctx.eol,
+				) {
+				return self.emit_op_result(result);
+			}
 			return VimOutcome { handled: true, ..VimOutcome::default() };
 		}
 		let op = match ch {
@@ -1973,7 +2031,7 @@ impl VimState {
 				None,
 			);
 			if res.next_mode == VimMode::Insert && self.replaying == 0 {
-				self.dot_capture = Some(self.cmd_keys.drain(..).map(RecordedEvent::Key).collect());
+				self.dot_capture = Some(std::mem::take(&mut self.cmd_keys));
 			} else if res.changes.is_some() {
 				self.finalize_immediate_edit();
 			} else {
@@ -2285,7 +2343,7 @@ impl VimState {
 		);
 		if res.next_mode == VimMode::Insert {
 			if self.replaying == 0 {
-				self.dot_capture = Some(self.cmd_keys.drain(..).map(RecordedEvent::Key).collect());
+				self.dot_capture = Some(std::mem::take(&mut self.cmd_keys));
 			}
 		} else if res.changes.is_some() {
 			self.finalize_immediate_edit();
@@ -2351,7 +2409,7 @@ impl VimState {
 			VimMode::Insert
 		};
 		if self.replaying == 0 {
-			self.dot_capture = Some(self.cmd_keys.drain(..).map(RecordedEvent::Key).collect());
+			self.dot_capture = Some(std::mem::take(&mut self.cmd_keys));
 		}
 		VimOutcome { handled: true, sels: Some(Selections::caret(pos)), ..VimOutcome::default() }
 	}
@@ -2381,7 +2439,7 @@ impl VimState {
 		self.goal_col = None;
 		self.mode = VimMode::Insert;
 		if self.replaying == 0 {
-			self.dot_capture = Some(self.cmd_keys.drain(..).map(RecordedEvent::Key).collect());
+			self.dot_capture = Some(std::mem::take(&mut self.cmd_keys));
 		}
 		VimOutcome {
 			handled: true,
@@ -2417,8 +2475,7 @@ impl VimState {
 
 	fn finalize_immediate_edit(&mut self) {
 		if self.replaying == 0 && !self.cmd_keys.is_empty() {
-			let events: Vec<RecordedEvent> = self.cmd_keys.drain(..).map(RecordedEvent::Key).collect();
-			self.last_dot = Some(events);
+			self.last_dot = Some(std::mem::take(&mut self.cmd_keys));
 		} else {
 			self.cmd_keys.clear();
 		}
@@ -2490,7 +2547,6 @@ impl VimState {
 		let mut work_rope = rope.clone();
 		let mut work_sels = sels.clone();
 		let mut composed = ChangeSet::new(rope.len());
-		let mut last_clipboard = None;
 		let mut last_scroll = None;
 		let mut last_ex = None;
 
@@ -2507,7 +2563,9 @@ impl VimState {
 				}
 				self.replay_steps += 1;
 				match ev {
-					RecordedEvent::Key(stroke) => {
+					RecordedEvent::Key(stroke)
+					| RecordedEvent::Put(stroke, _)
+					| RecordedEvent::Replay(stroke) => {
 						let out = self.handle_key(*stroke, &work_rope, &work_sels, ctx);
 						if let Some(cs) = out.changes {
 							work_rope.apply(&cs);
@@ -2517,7 +2575,7 @@ impl VimState {
 							work_sels = s;
 						}
 						if out.clipboard.is_some() {
-							last_clipboard = out.clipboard;
+							self.replay_clipboard = out.clipboard;
 						}
 						if out.scroll.is_some() {
 							last_scroll = out.scroll;
@@ -2572,7 +2630,11 @@ impl VimState {
 			sels: Some(work_sels),
 			scroll: last_scroll,
 			ex: last_ex,
-			clipboard: last_clipboard,
+			clipboard: if self.replaying == 0 {
+				self.replay_clipboard.take()
+			} else {
+				None
+			},
 			needs_edit: has_changes,
 			..VimOutcome::default()
 		}

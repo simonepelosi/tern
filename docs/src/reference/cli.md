@@ -382,7 +382,8 @@ printf '%s\n' 'Please add a shortcut for this' | tern report feature --no-log --
 Tern sends the report under your signed-in account when available. It includes
 the build, system details and, unless you pass `--no-log`, the end of Tern's
 log if available. `performance` sends what you describe, not a recording;
-use **Report performance issue** in the palette to record a profile.
+use **Report performance issue** in the palette, or in the phone app's search,
+to record a profile.
 
 Only `--screenshot` attaches an image. The CLI sends it without prompting.
 To review or redact a screenshot, use **Report issue or feature request** in

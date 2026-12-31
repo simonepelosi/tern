@@ -13,7 +13,9 @@
 //! screen, under a permission dialog or in picture-in-picture still
 //! animates. `NativeActivity`'s surface includes the system
 //! bars; its content rectangle defines the visible view inside that surface
-//! and above the software keyboard (`adjustResize`).
+//! and above the software keyboard (`adjustResize`), whose slide in and out
+//! the view follows frame by frame from Android 13 on
+//! (`WindowInsetsAnimation`).
 //!
 //! Input: fingers and styluses are touch and pen pointers through the iOS
 //! host's gesture recognizer (a second finger pinches or swipes unless the
@@ -45,14 +47,13 @@
 //! activity's resume, pause and stop are the app's phases ([`AppPhase`]).
 //! An open dialog is the system's photo picker, camera app or document
 //! picker, answered with contents instead of paths (`picker`). There is no
-//! native menu sheet, save dialog, message box, web view or accessibility
-//! adapter yet. The back camera streams through camera2 (`crate::camera`).
+//! native menu sheet, save dialog, message box or accessibility adapter
+//! yet. Android `WebView`s sit above the native surface (`webview`). The
+//! back camera streams through camera2 (`crate::camera`).
 
 #[cfg(feature = "associations")]
 pub mod associations;
 mod boot;
-#[cfg(feature = "locale")]
-pub(crate) use boot::property;
 #[cfg(feature = "camera")]
 pub(crate) mod camera;
 mod clipboard;
@@ -82,6 +83,8 @@ mod share;
 #[cfg(feature = "spelling")]
 pub mod spelling;
 pub mod storage;
+#[cfg(feature = "webview")]
+mod webview;
 
 use std::{
 	cell::{Cell, RefCell},
@@ -97,7 +100,7 @@ use std::{
 /// The `NativeActivity` glue: what `android_main` receives.
 pub use android_activity::AndroidApp;
 use android_activity::{
-	InputStatus, MainEvent, PollEvent,
+	InputStatus, MainEvent, PollEvent, Rect,
 	input::{InputEvent, Keycode, MetaState, MotionAction},
 	ndk::native_window::NativeWindow,
 };
@@ -105,6 +108,7 @@ pub use host::{Host, Proxy};
 pub(crate) use input::MULTI_CLICK;
 use jni::{JavaVM, jni_sig, jni_str, objects::JObject};
 use parking_lot::Mutex;
+use stencil_os::device::property;
 
 use crate::{
 	App, AppPhase, DSize, DVec2, DialogResult, Event, PowerEvent, Vec2, WindowOptions,
@@ -113,7 +117,7 @@ use crate::{
 
 /// Whether Android runs in its emulator, by the name of the Vulkan driver.
 pub fn emulator() -> bool {
-	boot::property(c"ro.hardware.vulkan").as_deref() == Some("ranchu")
+	property(c"ro.hardware.vulkan").as_deref() == Some("ranchu")
 }
 
 /// The activity `android_main` received.
@@ -188,6 +192,13 @@ pub fn large_screen() -> bool {
 	SCREEN_DP.lock()[0] >= 600
 }
 
+/// Whether the software keyboard is up, as the system shows it: also down
+/// once the user put it away from a field that keeps the focus. A change
+/// wakes the app ([`App::wake`]).
+pub fn keyboard_visible() -> bool {
+	ime::keyboard_visible()
+}
+
 /// The screen as the activity's configuration measures it, in dp, none of it
 /// changed by the software keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +217,14 @@ pub struct ScreenDp {
 pub fn screen_dp() -> Option<ScreenDp> {
 	let [smallest, width, height] = *SCREEN_DP.lock();
 	(smallest > 0 && width > 0 && height > 0).then_some(ScreenDp { smallest, width, height })
+}
+
+/// A launcher icon switch Android refused ([`Host::set_app_icon`]).
+struct IconRefusal {
+	/// The alternate icon that stayed (`None`: the app's default icon).
+	active: Option<String>,
+	/// Why the switch failed.
+	error:  String,
 }
 
 /// Values read from the activity's live `Resources` configuration.
@@ -301,6 +320,9 @@ pub(crate) struct State {
 	content:       Cell<[u32; 4]>,
 	/// A content callback has supplied geometry for this surface size.
 	content_valid: Cell<bool>,
+	/// What the content's foot keeps clear of while the software keyboard
+	/// slides, in device pixels, as [`Looper::take_slide`] last took it.
+	foot:          Cell<Option<i32>>,
 	/// Device pixels per point.
 	scale:         Cell<f64>,
 	/// The night theme is in effect.
@@ -339,6 +361,9 @@ pub(crate) struct State {
 	/// The push service's registration tokens, as Java reports them.
 	#[cfg(feature = "notifications")]
 	tokens:        push::Tokens,
+	/// The launcher icon switches Android refused, sent from the Java UI
+	/// thread.
+	icon_refusals: (flume::Sender<IconRefusal>, flume::Receiver<IconRefusal>),
 	/// The focused input's element id while text input is on.
 	text_input:    Cell<Option<u64>>,
 	/// The software keyboard is shown.
@@ -379,12 +404,14 @@ impl State {
 			clicks: notify::Clicks::new(&activity).expect("take Android's notification clicks"),
 			#[cfg(feature = "notifications")]
 			tokens: push::Tokens::new(&activity).expect("take Android's push tokens"),
+			icon_refusals: flume::unbounded(),
 			activity,
 			window: RefCell::new(None),
 			size: Cell::new(DSize::default()),
 			surface_size: Cell::new([0, 0]),
 			content: Cell::new([0, 0, 0, 0]),
 			content_valid: Cell::new(false),
+			foot: Cell::new(None),
 			scale: Cell::new(1.0),
 			dark: Cell::new(false),
 			light_bars: Cell::new(None),
@@ -481,7 +508,7 @@ impl State {
 	/// Publishes content and surface geometry before app callbacks. A raw
 	/// resize can arrive before the matching content rectangle: wait for
 	/// that callback rather than showing the old viewport at the new size.
-	fn measure(&self, content_changed: bool) -> Option<(DSize, f64)> {
+	fn measure(&self, mut rect: Rect, content_changed: bool) -> Option<(DSize, f64)> {
 		let window = self.window.borrow();
 		let Some(window) = window.as_ref() else {
 			if content_changed {
@@ -496,7 +523,11 @@ impl State {
 		} else if previous != [0, 0] && previous != surface {
 			self.content_valid.set(false);
 		}
-		let rect = self.activity.content_rect();
+		// While the keyboard slides, the rectangle already is the one for its
+		// resting place.
+		if let Some(foot) = self.foot.get() {
+			rect.bottom = surface[1] as i32 - foot;
+		}
 		let valid = self.content_valid.get()
 			&& rect.left >= 0
 			&& rect.top >= 0
@@ -550,8 +581,13 @@ struct Looper {
 	phase:    Option<AppPhase>,
 	/// The surface, content rectangle and scale last reported.
 	reported: Option<([u32; 2], [u32; 4], f64)>,
+	/// The software keyboard was up when the app last heard
+	/// ([`keyboard_visible`]).
+	typing:   bool,
 	/// The vsync whose frame waits for a finger's moves ([`moves`]).
 	held:     Option<crate::FrameTime>,
+	/// When the sliding software keyboard last moved; `None` while it rests.
+	slide:    Option<f64>,
 	/// The activity was not destroyed.
 	running:  bool,
 }
@@ -575,7 +611,9 @@ pub fn run(options: WindowOptions, app: Box<dyn App>) -> ! {
 		attached: false,
 		phase: None,
 		reported: None,
+		typing: false,
 		held: None,
+		slide: None,
 		running: true,
 	};
 	while looper.running {
@@ -593,22 +631,34 @@ impl Looper {
 	fn turn(&mut self) {
 		let activity = self.state.activity.clone();
 		activity.poll_events(self.timeout(), |event| self.poll_event(event));
+		if self.take_slide() {
+			self.measure(false);
+		}
 		// The looper may return for something else with a wake queued (the
 		// camera's callbacks run on this thread); while the flag stays set,
 		// no proxy wakes the looper again.
-		if self.attached && self.state.wake_queued.swap(false, Ordering::AcqRel) {
-			self.app.wake(&mut self.host);
+		if self.attached {
+			let typing = keyboard_visible();
+			let turned = std::mem::replace(&mut self.typing, typing) != typing;
+			if self.state.wake_queued.swap(false, Ordering::AcqRel) || turned {
+				self.app.wake(&mut self.host);
+			}
 		}
 		self.input(&activity);
 		self.release_edge();
 		self.text_input();
 		self.arrivals();
+		#[cfg(feature = "webview")]
+		while let Some(event) = self.host.webviews.next() {
+			self.dispatch(event);
+		}
 		if self.state.ime.memory_short() {
 			self.low_memory();
 		}
 		self.picked();
 		#[cfg(feature = "share")]
 		self.shared();
+		self.icon_refused();
 		#[cfg(feature = "notifications")]
 		self.notification_clicks();
 		#[cfg(feature = "notifications")]
@@ -628,6 +678,7 @@ impl Looper {
 			self.held = vsync;
 		} else if let Some(time) = vsync
 			&& self.state.frame.get()
+			&& !self.sliding()
 			&& self
 				.state
 				.frame_gate
@@ -656,6 +707,44 @@ impl Looper {
 		let period = self.state.frames.period() as f64 / 1e9;
 		let asked = self.state.frame.get();
 		self.state.moves.wait(time.now, period, asked, now())
+	}
+
+	/// Takes where the software keyboard is, if it set off, moved on or
+	/// landed since the last call: the next [`Self::measure`] puts the
+	/// content's foot there. The app hears of the first and the last
+	/// ([`Host::keyboard_slides`]) on a turn of their own before that, as
+	/// neither need move anything.
+	fn take_slide(&mut self) -> bool {
+		if !ime::keyboard_slid() {
+			return false;
+		}
+		let foot = ime::keyboard_slide();
+		let turned = foot.is_some() != self.state.foot.replace(foot).is_some();
+		self.slide = foot.map(|_| now());
+		if turned && self.attached {
+			self.app.wake(&mut self.host);
+		}
+		true
+	}
+
+	/// The content rectangle, with the slide it was laid out for taken: as
+	/// the keyboard sets off, the system lays the window out for where it
+	/// comes to rest, just after it tells of the slide.
+	fn content_rect(&mut self) -> Rect {
+		loop {
+			let rect = self.state.activity.content_rect();
+			if !self.take_slide() {
+				return rect;
+			}
+		}
+	}
+
+	/// The keyboard slides, and its steps draw the frames
+	/// ([`Self::take_slide`]): a display callback would draw each of them
+	/// twice. False once it rests or stands still under the user's finger.
+	fn sliding(&self) -> bool {
+		let frame = self.state.frames.period() as f64 / 1e9;
+		self.slide.is_some_and(|at| now() - at < frame * 2.5)
 	}
 
 	/// No zero-timeout loop while a display callback is pending: the looper
@@ -812,7 +901,8 @@ impl Looper {
 			.frames
 			.configure(&self.state.activity, &window, self.state.frame_gate.limit());
 		self.state.window.replace(Some(window));
-		let _ = self.state.measure(false);
+		let rect = self.content_rect();
+		let _ = self.state.measure(rect, false);
 		self.reported = None;
 		if self.attached {
 			self.app.surface_created(&mut self.host);
@@ -840,12 +930,20 @@ impl Looper {
 	/// Reports changed content, backing surface or density, then draws the
 	/// frame [`App::resized`] promises.
 	fn measure(&mut self, content_changed: bool) {
-		let Some((size, scale)) = self.state.measure(content_changed) else {
+		let rect = self.content_rect();
+		let Some((size, scale)) = self.state.measure(rect, content_changed) else {
 			return;
 		};
 		let geometry = (self.state.surface_size.get(), self.state.content.get(), scale);
 		if !self.attached || self.reported == Some(geometry) {
 			return;
+		}
+		#[cfg(feature = "webview")]
+		if self
+			.reported
+			.is_none_or(|(_, old, density)| old[..2] != geometry.1[..2] || density != scale)
+		{
+			self.host.webviews.reposition(&self.state);
 		}
 		self.reported = Some(geometry);
 		self.app.resized(&mut self.host, size.as_size(), scale);
@@ -973,7 +1071,7 @@ impl Looper {
 		while let Some(arrival) = self.state.ime.next_arrival() {
 			let event = match arrival {
 				ime::Arrival::Url(url) => Event::OpenUrl(url),
-				ime::Arrival::Files(files) => Event::Received(files),
+				ime::Arrival::Share(share) => Event::Received(share),
 			};
 			self.dispatch(event);
 		}
@@ -984,6 +1082,13 @@ impl Looper {
 		while let Some((id, blobs)) = self.state.picker.next() {
 			let result = DialogResult::Open { files: Vec::new(), blobs };
 			self.dispatch(Event::Dialog { id, result });
+		}
+	}
+
+	/// Delivers the launcher icon switches Android refused.
+	fn icon_refused(&mut self) {
+		while let Ok(IconRefusal { active, error }) = self.state.icon_refusals.1.try_recv() {
+			self.dispatch(Event::AppIconFinished { active, error: Some(error) });
 		}
 	}
 
@@ -1040,6 +1145,10 @@ impl Looper {
 		self.text_input();
 		let taken = match event {
 			InputEvent::MotionEvent(motion) => {
+				#[cfg(feature = "webview")]
+				if self.host.webviews.takes_motion(&self.state, motion) {
+					return InputStatus::Unhandled;
+				}
 				match motion.action() {
 					MotionAction::Down => self.state.hide_edit_menu(),
 					MotionAction::Move => self.state.moves.moved(now()),
@@ -1054,6 +1163,14 @@ impl Looper {
 				true
 			},
 			InputEvent::KeyEvent(key) => {
+				#[cfg(feature = "webview")]
+				if self
+					.host
+					.webviews
+					.takes_key(key.key_code(), key.meta_state())
+				{
+					return InputStatus::Unhandled;
+				}
 				let time = key.event_time() as f64 / 1e9;
 				self.state.event_time.set(Some(time));
 				let state = Rc::clone(&self.state);

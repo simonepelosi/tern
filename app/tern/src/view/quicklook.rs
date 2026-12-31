@@ -22,12 +22,12 @@
 //! under [`BLOCK`].
 //!
 //! The same card flies out of a file row of the Files pane while the
-//! pointer rests on it ([`hover_row`], timed by `files::flyout`): right of
-//! the pane, its top at the row's and a notch pointing at it, clamped
-//! inside the stage. It holds no focus and has no Open button (a click on
-//! the row glimpses the file); its header names the file, its `+adds
-//! −dels` against git once known and a Peek chip. Its text comes from the
-//! document the window holds open for it ([`file::hold_peek`]), with its
+//! pointer rests on it ([`hover_row`], timed by `files::flyout`): beside
+//! the pane over the stage, its top at the row's and a notch pointing at
+//! it, clamped inside the stage. It holds no focus and has no Open button
+//! (a click on the row glimpses the file); its header names the file, its
+//! `+adds −dels` against git once known and a Peek chip. Its text comes from
+//! the document the window holds open for it ([`file::hold_peek`]), with its
 //! stored git versions, so the card marks the changes and, like a block
 //! opened afresh, centers the first one ([`file::FirstChange`]).
 //!
@@ -45,7 +45,7 @@
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use stencil_code::{CodeAction, Document, FileMeta, Kind, Mode, OpenTarget, work};
+use stencil_code::{CodeAction, Document, FileMeta, Kind, LineRange, Mode, OpenTarget, work};
 use stencil_editor::{
 	EditorAction, EditorPolicy, EditorSource, FileHandle, FileView, Load, Status,
 	human_size as human, markdown::Parsed,
@@ -66,6 +66,7 @@ use super::{
 	Tern,
 	file::{self, FileRef, Open, TEXT_BYTES, Where},
 };
+use crate::{session::file::line_mode, settings::FilesSide};
 
 /// The id the peek's file view and web page are hosted under (no block
 /// has it).
@@ -112,10 +113,22 @@ pub struct QuickLook {
 /// What a peek shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
-	/// A file, at a 1-based line and column.
-	File(FileRef, Option<u32>, Option<u32>),
+	/// A file, at a 1-based line (or lines) and column.
+	File(FileRef, Option<LineRange>, Option<u32>),
 	/// A web page.
 	Url(String),
+}
+
+impl Target {
+	/// The mode the peek shows it in once it is known to be `kind`: a
+	/// link's lines in one that has them ([`line_mode`]).
+	fn mode(&self, kind: Kind, rendered: bool) -> Mode {
+		let mode = kind.default_mode(rendered);
+		match self {
+			Self::File(file, Some(line), _) => line_mode(kind, &file.path, mode, *line),
+			_ => mode,
+		}
+	}
 }
 
 /// The open card.
@@ -156,9 +169,9 @@ struct Preview {
 	doc:    Rc<RefCell<Option<Document>>>,
 }
 
-/// The zero-based line and column to reveal once a force-click preview has a
+/// The line (or lines) and column to reveal once a force-click preview has a
 /// size.
-struct Reveal(u32, u32);
+struct Reveal(LineRange, Option<u32>);
 
 /// A Markdown text waiting for its tree ([`Preparse`]) to show rendered.
 struct Reading {
@@ -543,7 +556,8 @@ pub fn open(app: &mut Tern, owner: u64, target: &OpenTarget, at: Rect) -> bool {
 			}
 		},
 		Target::File(file, ..) => {
-			let preview = mount_view(app, card_body, kind);
+			let mode = target.mode(kind, app.session.settings.files.markdown_rendered);
+			let preview = mount_view(app, card_body, kind, mode);
 			if let Some(pop) = app.quicklook.pop.as_mut() {
 				pop.preview = Some(preview);
 			}
@@ -557,7 +571,7 @@ pub fn open(app: &mut Tern, owner: u64, target: &OpenTarget, at: Rect) -> bool {
 }
 
 /// Mounts the peek's file view, for a file of `kind`, into `body`.
-fn mount_view(app: &mut Tern, body: NodeId, kind: Kind) -> Preview {
+fn mount_view(app: &mut Tern, body: NodeId, kind: Kind, mode: Mode) -> Preview {
 	let rendered = app.session.settings.files.markdown_rendered;
 	let headless = app.session.ephemeral();
 	let waker = file::editor_host::waker(app);
@@ -570,14 +584,7 @@ fn mount_view(app: &mut Tern, body: NodeId, kind: Kind) -> Preview {
 		..EditorPolicy::default()
 	});
 	let doc = Rc::new(RefCell::new(None));
-	let handle = FileHandle::mount(
-		ui,
-		body,
-		kind,
-		kind.default_mode(rendered),
-		rendered,
-		Rc::clone(&doc) as EditorSource,
-	);
+	let handle = FileHandle::mount(ui, body, kind, mode, rendered, Rc::clone(&doc) as EditorSource);
 	handle.with_view(ui, |ui, view| view.set_headless(ui, headless));
 	ui.on_action::<EditorAction>(handle.root(), move |ui, event| {
 		let event = event.clone();
@@ -615,7 +622,7 @@ fn mount_view(app: &mut Tern, body: NodeId, kind: Kind) -> Preview {
 /// is the caller's to restyle ([`row_card`]): it is mounted for this call
 /// and removed when it closes, and its file is read at once.
 pub fn open_row(app: &mut Tern, file: &FileRef, row: Rect, side: Rect, warm: bool) -> bool {
-	show_row(app, file, row, side, warm, Lease::Lent)
+	show_row(app, file, row, (side, FilesSide::Left), warm, Lease::Lent)
 }
 
 /// [`open_row`] for the Files pane's own hover card.
@@ -624,9 +631,11 @@ pub fn open_row(app: &mut Tern, file: &FileRef, row: Rect, side: Rect, warm: boo
 /// kept shell ([`hide_row`]) comes back, and only the first is mounted.
 /// `warm` (the pointer came from another row's card) also holds the file's
 /// read back until the pointer rested [`ROW_REST_MS`] on the row: rows it
-/// only crosses name their file in the card and read nothing.
-pub fn hover_row(app: &mut Tern, file: &FileRef, row: Rect, side: Rect, warm: bool) -> bool {
-	show_row(app, file, row, side, warm, Lease::Kept)
+/// only crosses name their file in the card and read nothing. The card opens
+/// over the stage: left of a pane on the right.
+pub fn hover_row(app: &mut Tern, file: &FileRef, row: Rect, pane: Rect, warm: bool) -> bool {
+	let side = app.session.settings.file_tree.side;
+	show_row(app, file, row, (pane, side), warm, Lease::Kept)
 }
 
 /// Fills a row's card's header: the path as the pane names it (`full`,
@@ -681,14 +690,21 @@ fn show_row(
 	app: &mut Tern,
 	file: &FileRef,
 	row: Rect,
-	side: Rect,
+	(pane, side): (Rect, FilesSide),
 	warm: bool,
 	lease: Lease,
 ) -> bool {
 	let stage = app.ui.rect(app.stage.root()).raw();
 	let zoom = super::zoom::factor(app);
-	let left = side.max().x + ROW_GAP;
-	let w = (ROW_WIDTH * zoom).min(stage.max().x - EDGE - left);
+	let room = match side {
+		FilesSide::Left => stage.max().x - pane.max().x,
+		FilesSide::Right => pane.x - stage.x,
+	};
+	let w = (ROW_WIDTH * zoom).min(room - ROW_GAP - EDGE);
+	let left = match side {
+		FilesSide::Left => pane.max().x + ROW_GAP,
+		FilesSide::Right => pane.x - ROW_GAP - w,
+	};
 	let h = (ROW_HEIGHT * zoom).min(stage.h - 2.0 * EDGE);
 	if w < ROW_MIN_WIDTH * zoom || h < ROW_MIN_WIDTH * zoom * 0.5 {
 		return false;
@@ -757,6 +773,8 @@ fn show_row(
 	.x;
 	let notch = (row.center().y - top).clamp(NOTCH_INSET * zoom, h - NOTCH_INSET * zoom);
 	app.ui.toggle_class(root, "up", top < row.y);
+	app.ui
+		.toggle_class(root, "leftward", side == FilesSide::Right);
 	app.ui.set_style(
 		root,
 		InlineStyle::new()
@@ -779,7 +797,7 @@ fn show_row(
 		preview
 	} else {
 		let body = child(&app.ui, root, "tn-ql-body");
-		mount_view(app, body, kind)
+		mount_view(app, body, kind, mode)
 	};
 	app.quicklook.pop = Some(Pop {
 		n,
@@ -1129,10 +1147,11 @@ fn set_kind(app: &mut Tern, kind: Kind) {
 	};
 	if pop.kind != kind {
 		pop.kind = kind;
+		let mode = pop.target.mode(kind, rendered);
 		if let Some(preview) = &pop.preview {
 			preview
 				.handle
-				.with_view(ui, |ui, view| view.set_kind(ui, kind, kind.default_mode(rendered)));
+				.with_view(ui, |ui, view| view.set_kind(ui, kind, mode));
 		}
 	}
 }
@@ -1227,8 +1246,7 @@ fn present_text(
 		}
 	});
 	if let Target::File(_, Some(line), col) = pop.target {
-		let target = Reveal(line.saturating_sub(1), col.unwrap_or(1).saturating_sub(1));
-		app.ui.set_state(preview.handle.root(), target);
+		app.ui.set_state(preview.handle.root(), Reveal(line, col));
 		reveal(&mut app.ui, preview.handle);
 	}
 }
@@ -1529,7 +1547,9 @@ pub fn state(app: &Tern) -> serde_json::Value {
 		return serde_json::Value::Null;
 	};
 	let (target, line) = match &pop.target {
-		Target::File(file, line, _) => (file.path.to_string_lossy().into_owned(), *line),
+		Target::File(file, line, _) => {
+			(file.path.to_string_lossy().into_owned(), line.map(|lines| lines.first))
+		},
 		Target::Url(url) => (url.clone(), None),
 	};
 	let text = pop

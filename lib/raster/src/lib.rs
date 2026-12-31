@@ -1,6 +1,7 @@
-//! Headless document rendering. [`svg::render`] and [`pdf::render`] paint
-//! directly into caller-sized premultiplied RGBA surfaces, without a display,
-//! GPU adapter or browser. [`parse_svg`] also supplies fonts for bare hosts.
+//! Headless document rendering. [`svg::render`], [`pdf::render`] and
+//! [`pdf::render_area`] paint directly into caller-sized premultiplied RGBA
+//! surfaces, without a display, GPU adapter or browser. [`parse_svg`] also
+//! supplies fonts for bare hosts.
 
 use std::sync::LazyLock;
 

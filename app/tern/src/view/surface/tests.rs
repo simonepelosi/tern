@@ -240,6 +240,49 @@ fn press_key(app: &mut Tern, key: Key) {
 	app.drain_deferred();
 }
 
+/// ⇧↩ pressed right after ←, with no frame between them, goes to the program
+/// as a key: the caret on screen is not where the program has it by then.
+#[test]
+fn shift_return_right_after_an_arrow_goes_to_the_program() {
+	use stencil_ui::InputEvent;
+	use stencil_window::Doc;
+
+	use crate::{
+		session::{Session, tests::Heard},
+		settings::Settings,
+	};
+
+	for arrow in [false, true] {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let pane = app.session.focus_id().expect("the first tab's pane");
+		let written = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+		let draft = json!({"text": "1. first", "cursor": 8});
+		app.session.pane_mut(pane).expect("the pane").term =
+			Some(omp_chat(draft, Heard(written.clone())));
+		draw_frame(&mut app);
+		crate::view::composer::publish(&mut app);
+		crate::view::keys::publish(&mut app);
+		if arrow {
+			press_key(&mut app, Key::Left);
+		}
+		written.lock().clear();
+		let mods = Modifiers { shift: true, ..Modifiers::default() };
+		app.ui().handle_input(InputEvent::KeyDown {
+			key: Key::Enter,
+			mods,
+			physical: Default::default(),
+			repeat: false,
+		});
+		app.stage.reclaim_terms(&mut app.session);
+		app.drain_deferred();
+		let written = String::from_utf8(written.lock().clone()).expect("UTF-8");
+		assert_eq!(written.contains(r#""ev":"edit""#), !arrow, "{written:?}");
+		assert!(!written.is_empty(), "the key is never lost");
+	}
+}
+
 fn in_tray(app: &Tern, pane: u64) -> bool {
 	app.stage.surfaces(pane).unwrap().tray_focused(&app.ui)
 }

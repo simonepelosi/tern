@@ -40,17 +40,18 @@ use std::{
 #[cfg(target_os = "linux")]
 use stencil_input::Held;
 
+use super::{
+	Routes,
+	engine::{Caps, Input, Sink, store_dir, store_dirs},
+	glib::{self, Glib},
+	webkit::{self, Report, View},
+	wpe_platform::{self, Platform},
+};
 #[cfg(target_os = "linux")]
 use super::{
 	engine::{Buttons, Dmabuf, Format, Frame, Plane, Shm, TouchPhase, WheelStep},
 	glib::Destroy,
 	now,
-};
-use super::{
-	engine::{Caps, Input, Sink, store_dir, store_dirs},
-	glib::{self, Glib},
-	webkit::{self, Report, View},
-	wpe_platform::{self, Platform},
 };
 use crate::{
 	ClipboardData, WebInspector, WebProxy, WebStore,
@@ -382,6 +383,8 @@ pub struct Engine {
 	/// Network sessions of the persistent stores, by directory
 	/// ([`store_dir`]; kept for the process's life).
 	sessions:   RefCell<HashMap<String, usize>>,
+	/// The proxies those sessions load through.
+	routes:     Routes,
 	/// Its network proxy settings, when it has them.
 	proxy:      Option<(webkit::ProxyApi, WpeProxy)>,
 	/// Its connecting ahead of a page, when it has it ([`Self::warm`]).
@@ -602,6 +605,7 @@ impl Engine {
 			new,
 			backend,
 			sessions: RefCell::default(),
+			routes: Routes::default(),
 			proxy,
 			preconnect,
 			#[cfg(not(windows))]
@@ -766,17 +770,17 @@ impl Engine {
 		session
 	}
 
-	/// Sends network `session`'s connections through `proxy`.
-	fn route(&self, session: *mut c_void, proxy: WebProxy<'_>) {
+	/// Sends network `session`'s connections through `proxy`, or the
+	/// system's way without one.
+	fn route(&self, session: *mut c_void, proxy: Option<WebProxy<'_>>) {
 		let Some((settings, set)) = &self.proxy else {
 			tracing::warn!("this WPE WebKit cannot proxy a page; it loads directly");
 			return;
 		};
-		webkit::with_proxy(settings, proxy, |raw| {
-			// SAFETY: a live session and settings, which it copies.
-			unsafe {
-				(set.webkit_network_session_set_proxy_settings)(session, webkit::PROXY_CUSTOM, raw);
-			}
+		webkit::with_proxy(settings, proxy, |mode, raw| {
+			// SAFETY: a live session and settings (null for the system's way),
+			// which it copies.
+			unsafe { (set.webkit_network_session_set_proxy_settings)(session, mode, raw) };
 		});
 	}
 
@@ -913,7 +917,11 @@ impl Engine {
 				session
 			},
 		};
-		if let Some(proxy) = proxy {
+		let rerouted = match &dir {
+			Some(dir) => self.routes.change(dir, proxy),
+			None => proxy.is_some(),
+		};
+		if rerouted {
 			self.route(session, proxy);
 		}
 		// SAFETY: the web view type with its construct properties, the list

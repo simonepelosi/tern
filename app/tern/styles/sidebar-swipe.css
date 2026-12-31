@@ -1,0 +1,38 @@
+@layer defaults;
+
+@scope (.sidebar-swipe) {
+	:scope {
+		position: absolute;
+		z-index: 29;
+		top: calc(50% - 17px);
+		left: 12px;
+		width: 34px;
+		height: 34px;
+		border-radius: 50%;
+		display: grid;
+		place-items: center;
+		pointer-events: none;
+		color: var(--t2);
+		background: var(--pop-fill);
+		backdrop-filter: var(--pop-filter);
+		box-shadow: var(--pop-shadow);
+		opacity: 0;
+		transform: translateX(-18px);
+		&.hide-column {
+			transform: translateX(18px);
+			.ico {
+				transform: rotate(180deg);
+			}
+		}
+		&.returning {
+			transition:
+				transform 0.3s spring(300ms, 0.15),
+				opacity 0.18s var(--ease, ease);
+		}
+		.ico {
+			width: 15px;
+			height: 15px;
+			stroke-width: 1.8;
+		}
+	}
+}

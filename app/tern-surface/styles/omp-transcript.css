@@ -204,6 +204,9 @@
 	:scope .sf-work-line:focus-visible {
 		box-shadow: 0 0 0 1px var(--accent);
 	}
+	:scope .sf-work-spot:focus-visible {
+		box-shadow: 0 0 0 1px var(--t3);
+	}
 	/* the head's words, diff stats and Spotlight figure trimmed to their capitals: centered as
 	   flex items, they share one line with the star and the chevron */
 	:scope .sf-work-head .sf-work-label {
@@ -590,7 +593,7 @@
 		display: none;
 	}
 	/* the Spotlight figure of the step ("★ 1.2k"), always shown at the line's end; a pill on hover
-	   when a click opens the comparison. The head shows the run's total after its diff stats, in
+	   when a click opens the comparisons. The head shows the run's total after its diff stats, in
 	   their face. Its star centers on the count's capitals. */
 	:is(.sf-work-row, .sf-work-head) > .sf-work-spot {
 		display: flex;
@@ -623,11 +626,11 @@
 		-stencil-text-blur: 1.5px;
 		-stencil-text-duration: 180ms;
 	}
-	.sf-work-row > .sf-work-spot.sf-act:hover {
+	:is(.sf-work-row, .sf-work-head) > .sf-work-spot.sf-act:hover {
 		background: var(--fill-3);
 		transition-duration: 0s;
 	}
-	.sf-work-row > .sf-work-spot.sf-act[data-tone='accent']:hover {
+	:is(.sf-work-row, .sf-work-head) > .sf-work-spot.sf-act[data-tone='accent']:hover {
 		background: rgb(from var(--sf-c-accent) r g b/12%);
 	}
 }

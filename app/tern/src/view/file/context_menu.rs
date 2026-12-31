@@ -193,6 +193,9 @@ pub fn menu(app: &mut Tern, id: u64, x: f32, y: f32, at: &MenuContext) {
 				if send::snippet(app, id).is_some() {
 					code.push(item(Command::SendSelectionToAgent));
 				}
+				if is_block && comments::available(app) {
+					code.push(item(Command::CommentOnSelection));
+				}
 			}
 			if is_block {
 				code.push(item(Command::GoToLine));
@@ -402,7 +405,7 @@ fn file_rows(app: &Tern, id: u64, file: &FileRef, send: bool) -> Vec<MenuItem> {
 	});
 	items.extend(open_with_menu(app, file, outside));
 	if send {
-		items.push(send_item(file));
+		items.push(send_item(Rc::new([send::SendPath { file: file.clone(), folder: false }])));
 	}
 	items
 }
@@ -553,15 +556,13 @@ pub(in crate::view) fn open_with_menu(
 	})
 }
 
-/// "Send to Agent…" for `file`: its path lands in an agent's prompt, unsent
-/// ([`send::send_file`]); with several agents the picker asks which.
-pub(in crate::view) fn send_item(file: &FileRef) -> MenuItem {
-	let file = file.clone();
+/// "Send to Agent…" keeps the paths selected when the menu opened.
+pub(in crate::view) fn send_item(paths: Rc<[send::SendPath]>) -> MenuItem {
 	MenuItem::new(stencil_i18n::tr!("files_carly.file_context_menu.send_to_agent"))
 		.lead(Icon::Send)
 		.on_click(move |doc| {
-			let file = file.clone();
-			crate::view::defer(doc, move |app| send::send_file(app, file));
+			let paths = paths.clone();
+			crate::view::defer(doc, move |app| send::send_paths(app, paths));
 		})
 }
 

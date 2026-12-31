@@ -207,7 +207,7 @@ plain click opens it too, unless ⇧ is held or the click ended a text selection
 | --- | --- |
 | A URL with a scheme (`https://…`, `mailto:…`) | Through the window's link handling, `tern.route.link` first (see [Routing](../guides/routing.md)) |
 | `file://…` | The file, in a file block, through Tern's system integration |
-| No scheme: a path (`./README.md`, `docs/a.md:12`, `../b.md#L3`, `src/a.rs:10-20`, `src/a.rs#L10-L20`, `~/x`, `C:\x`) | `%XX`-decoded; a relative one resolves against the pane's working directory (inside an `md` node with a `cwd`, against that folder), on the pane's host; it opens in a file block like a `file://` link, at the line (a range at its first line). A path that does not exist on this machine shows a toast naming the resolved path |
+| No scheme: a path (`./README.md`, `docs/a.md:12`, `../b.md#L3`, `src/a.rs:10-20`, `src/a.rs#L10-L20`, `~/x`, `C:\x`) | `%XX`-decoded; a relative one resolves against the pane's working directory (inside an `md` node with a `cwd`, against that folder), on the pane's host; it opens in a file block like a `file://` link, at the line (a range with its lines selected). A path that does not exist on this machine shows a toast naming the resolved path |
 
 `tern.ui.path(p, cwd)` builds a `path` span linked to the absolute `file://` URL.
 
@@ -407,17 +407,25 @@ dialect below) it is drawn the same way; a tag without a `src` draws nothing. A 
 written; copied as HTML it is an `img` keeping its size.
 
 **Selecting.** The text selects like a page's: drag with a mouse, or hold a finger on a word on a touch screen and
-drag on to extend by words. When the finger lifts, Copy shows. This works on a phone held upright too. Only an
-agent chat's transcript takes the hold there for its own menu.
+drag on to extend by words. When the finger lifts, Copy shows. This works on a phone held upright too. In an
+agent chat there, holding a word of a message selects it, with handles to drag, and shows the selection menu
+(Copy, Select Paragraph, Select Message). Its more button (⋯) opens the message menu, with Quote and more for the
+selected text; holding beside the text opens it too.
 
 **Build it:** `tern.ui.md(text, opts?)` (`opts`: `cwd`, `run`, `icons`, `head`, as below; see [UI Builders](../reference/ui.md#text-and-code)), or
 `tern.ui.node("md", { text = src, stream = true })`.
+
+A `marks` entry can set `leadingIcon` to an [icon name](data.md#icon).
+For example, `{"t":"✦ Astra","leadingIcon":"provider:openai"}` draws the
+logo in place of `✦` without changing the text. An unknown name leaves
+the fallback character visible. If marks with the same text specify
+different icons, all occurrences keep the fallback.
 
 | Prop | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `text` | string | `""` | The Markdown source |
 | `stream` | bool | `false` | The source is still arriving: the last block is provisional (`.streaming`), it may be an unclosed fence or list. Its last element draws at 86% opacity, and a trailing paragraph, heading or list item ends in a pulsing accent caret. A mermaid, math or TikZ fence left open shows as code until it closes or `stream` turns off, so a half-written diagram is never laid out. Text that arrives while the pane shows the node types out at a steady pace (feature `pace`): 30 steps a second, each at least three characters and an eighth of what waits, so a burst catches up within about a second. A link's destination, a formula and a table row appear whole. It shows whole once `stream` turns off and when the node first draws with a restored screen |
-| `marks` | `Spans` | none | Spans drawn in place of their literal text wherever it occurs in prose. At each point the earliest match wins, the longest on a tie. omp uses it for chips, skills and mentions in a sent prompt. A mark whose `href` is `agent://<id>` or `job://<id>` is a live chip instead of a link, its `status` (`failed`, `queued`, `running`, `done`, `stopped`) drawn as a glyph and color; a click sends `action` `fleet.thread` with the id as `value` on the `md` node. A mark with an `expansion` (the whole text a collapsed paste stands for) is a button: a click opens that text read-only in Tern's draft editor |
+| `marks` | `Spans` | none | Spans drawn in place of their literal text wherever it occurs in prose. At each point the earliest match wins, the longest on a tie. omp uses it for chips, skills and mentions in a sent prompt. A mark whose `href` is `agent://<id>` or `job://<id>` is a live chip instead of a link, its `status` (`failed`, `queued`, `running`, `done`, `stopped`) drawn as a glyph and color; a click sends `action` `fleet.thread` with the id as `value` on the `md` node. A mark with an `expansion` (the whole text a collapsed paste stands for) is a button: a click opens that text read-only in Tern's draft editor. A mark also takes `leadingIcon`, an icon name drawn over its first character |
 | `cwd` | string | the pane's | The text's folder: relative image sources, path links (`[a](docs/a.md:12)`) and path spans (`` `src/a.rs:10` ``) resolve against it, their text staying as written, and a shell code block's Run runs in it. `~` is the home, a relative path is under the pane's folder. Run reports a path that is no folder there (`Couldn't start: no folder …`) |
 | `run` | bool | `true` | `false`: shell code blocks offer no Run (text the program does not trust) |
 | `icons` | bool | `true` in omp chats styled Reader or Spine, else `false` | Code block heads are icons: the language its own in its GitHub color (`.code-lang`; one without an icon keeps its word), Run a play (Stop a stop while it runs), Copy a copy that turns into a check once copied (`.code-icon`); their words are the tooltip and accessible name. The card is `.head-icons` |

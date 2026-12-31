@@ -1,6 +1,6 @@
 /* Pictures in picture (view/pip.rs): a block floating over its owner as an
    opaque card on the modal shadow ladder (a 0.5px edge, contact, near and
-   drop) with the rim's light on top, a 24px head strip, and a slight
+   drop) with the floats' rim on top (glimpse.css), a 24px head strip, and a slight
    perspective turn to face the owner's center, outer edges nearer (the
    transform is written by pip.rs). Glance cards are passive (the card is the handle); focused ones are ordinary
    blocks moved by their strip. Per-layout lengths: --pip-inset (from the
@@ -48,7 +48,6 @@
 		overflow: hidden;
 		cursor: grab;
 		box-shadow: var(--modal-shadow);
-		-stencil-rim: var(--rim);
 		transition:
 			box-shadow 0.12s var(--ease),
 			opacity 0.15s var(--ease),
@@ -167,8 +166,9 @@
 		color: var(--t3);
 		cursor: inherit;
 		box-shadow: inset 0 -1px 0 var(--l1);
-		/* a header, not more body: a faint wash under the card's rim light */
-		background: var(--fill-1);
+		/* a header, not more body: a faint wash under the card's rim light, in the dark a raised face, as
+	   lightness is what lifts a card there */
+		background: light-dark(var(--fill-1), var(--bg-5));
 		/* the card's top corners, which the focus light (stage.css) inherits */
 		border-radius: var(--pip-r) var(--pip-r) 0 0;
 		transition: opacity 0.3s var(--ease);

@@ -36,9 +36,18 @@ The Ghostty and kitty presets (Settings › Keyboard › Preset) bind them that
 way too.
 
 Settings › General › Tabs and splits sets what new tabs and splits start
-(a shell, an agent, or **Ask every time**) and whether new tabs start in the
-current directory or in your start folder. Splits always start in the
-directory of the block they split.
+(a shell, an agent, or **Ask every time**). **New tabs start in** lets you
+choose between **Current directory** and **Start folder**. Splits inherit
+the directory of the block they split when available.
+
+Whenever Tern uses **Start folder**, it looks for the [session's own
+folder](#session-start-folder) first, then the computer's **Global start
+folder**. Set the latter in the desktop app or leave it empty to use your
+home folder. An explicitly chosen directory always takes precedence.
+
+Hold or right-click **+** to pick a block for a new tab. On desktop, **omp**
+appears next to Terminal when Tern detects it. Click the icon to open omp
+even if another agent is your default, or drag it onto a pane to open a split.
 
 With **Ask every time**, a new tab or split opens a block chooser where the
 block will stand: the terminal, the agent, the browser, note, database,
@@ -52,16 +61,28 @@ to Settings › General.
 
 Tabs run along the top or down the side: Settings › Appearance › Interface
 style › Tabs, or **Toggle tab orientation** ⇧⌘S (Ctrl+Shift+\\). Side tabs
-list every session's tabs. With **Hide side tabs** on, the list tucks into
+list every session's tabs. Right-click a session heading, a tab or empty
+space in the sidebar and choose **New session** to start one.
+
+With **Hide side tabs** on, the list tucks into
 a strip at the window's edge and slides out while the pointer rests there;
-**Show/hide sidebar** ⌘B (Ctrl+Alt+Shift+\\) hides or shows it. The same
-section has **Scroll over side tabs to switch tabs**, **Number side tabs
-across sessions** and **Show agent activity in tabs**: while an agent works,
-waits on you, has failed, or has finished and you haven't looked yet, its tab
-says under its name what the agent reports (its OSC 7501 status message). When
-it reports no text, the tab says the step over its chat's composer while it
-works, as with omp, or else its state. In a split tab, the block that needs you
-most speaks for the tab. Side tabs and the Rail layout show it.
+**Show/hide sidebar** ⌘B (Ctrl+Alt+Shift+\\) hides or shows it. This also
+works with Rail's own tab column, without switching to the grouped list. On a
+trackpad, a two-finger swipe left hides the sidebar and a swipe right
+shows it. The gesture leaves the sidebar alone if content scrolled or the
+pointer is over a horizontal scroller, Git block, GitHub page, diff, code
+view or carousel, even at the end. Turn it off in Settings › Terminal ›
+Scrolling › **Two-finger sidebar swipes**; three-finger gestures stay as
+they are.
+
+Settings › Appearance › Interface style has **Scroll over side tabs to switch
+tabs**, **Number side tabs across sessions** and **Show agent activity in
+tabs**: while an agent works, waits on you, has failed, or has finished and
+you haven't looked yet, its tab says under its name what the agent reports
+(its OSC 7501 status message). When it reports no text, the tab says the step
+over its chat's composer while it works, as with omp, or else its state. In a
+split tab, the block that needs you most speaks for the tab. Side tabs and the
+Rail layout show it.
 
 The button at the end of the filter groups the side tabs by session, git
 remote, directory or status, as do Settings › Appearance › **Group side
@@ -137,7 +158,10 @@ the others.
 A block also drags by the grip on its top edge: onto another block to
 split, swap or float there, onto a tab, the New tab button or the pile of
 parked panes. Hold it over another tab for a moment and that tab opens
-under it, so you can drop it where you want it there.
+under it, so you can drop it where you want it there. Dropped on empty
+space in the tab bar or the sidebar, it gets a new tab: in the sidebar, in
+the session you drop it on, while the side tabs are grouped by session.
+Cards drag out of the pile of parked panes the same way.
 
 Parked panes wait as a pile of cards on the window's bottom edge. **Parked
 panes** deals them out in columns by what they need from you: needs you,
@@ -151,7 +175,10 @@ the selected one back beside the focused block, ⌫ closes its pane and Esc
 puts the cards away.
 
 Settings › Appearance › Panes sets when blocks show a header and whether
-unfocused ones dim.
+unfocused ones dim. **Show parked panes** there can keep each card to the tab
+it was parked from instead of showing it in every tab of the session. A card
+whose tab has closed or moved to another session shows in every tab, and
+**Parked panes** still deals out the whole session's.
 
 ## Sessions
 
@@ -179,17 +206,46 @@ sessions…** ⌃⌥⌘K (Ctrl+Alt+Shift+Space), or the palette's Panes tab, fin
 them in every session: each pane is listed under its session's name, and ⏎
 switches to that session and focuses the pane.
 
+Both also find a pane or tab in any session by its whole ID. **Copy pane ID**
+and **Copy tab ID** copy one, from the palette or a right-click on the block or
+tab.
+
 Settings › Sessions › This window › Clicking another session's tab sets
 whether clicking a tab of another session in the side tabs switches to it
 at once.
 
+### Session start folder
+
+Choose **Set session start folder…** from the command palette or a session
+heading's right-click menu. To edit another session without switching
+to it, select its row in **Switch session…** or the palette's **All** scope
+and press F3 or click the folder icon.
+
+Type a path or pick a suggestion. Press Enter to save or Esc to cancel.
+Clear the field to follow **Global start folder** again. For [phones and
+tablets](remote.md#phones-and-tablets), use the session menu or switcher.
+
+The session's computer resolves relative paths from your home folder.
+Enter `~` to use that folder even if the global default points elsewhere.
+If the path isn't a directory at launch, Tern warns you and uses your
+home folder without changing the saved path.
+
+Renaming or restarting a session keeps its folder. Existing tabs stay where they are.
+
 ## The session daemon
 
-Your programs run in Tern's session daemon, not in the window. Closing a
-window or quitting Tern leaves them running, and the next window brings the
-sessions back with their screens and scrollback. Closing a block, tab or
-session is what ends its programs; Settings › Sessions › Closing › Confirm
-before closing sets when Tern asks first.
+Quitting Tern or closing the last window leaves your programs running in
+the session daemon. The next launch brings the sessions back with their
+screens and scrollback. Closing one of several windows ends its programs
+unless another window keeps them running.
+
+By default, **Confirm before closing** in Settings › Sessions › Closing
+also applies when you quit. On desktop, if the daemon keeps your programs
+running, check **Don't ask again** when quitting or closing the last window
+and confirm. To bring those prompts back, turn on **Confirm before quitting**
+in the same settings. Other windows still follow the closing rule, even if
+someone else is viewing them. Tern still asks about unsaved notebooks and
+databases.
 
 Settings › Sessions › Daemon shows whether the daemon runs. There:
 

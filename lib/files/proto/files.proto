@@ -307,6 +307,8 @@ message Request {
     // Tags the answers (`Event.Matches`).
     uint32 generation = 1;
     string query = 2;
+    // Tree exclusion patterns.
+    repeated string exclude = 3;
   }
   // Changes files: runs an operation, or reverts a record (undo; reverting
   // the result redoes).
@@ -418,6 +420,8 @@ message Event {
     bool done = 5;
     // How long matching took, in milliseconds.
     float ms = 6;
+    // The engine applied the tree exclusions before ranking and counting.
+    bool exclusions_applied = 7;
   }
   // An operation finished.
   message OpDone {

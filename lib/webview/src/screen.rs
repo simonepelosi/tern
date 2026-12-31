@@ -3,8 +3,8 @@
 //! the element's), where the document draws the page: the latest frame of a
 //! page that shows in the document ([`WebSlot::in_scene`], [`WebSlot::frame`],
 //! stretched over the element's box), else, while the page is covered
-//! ([`WebSlot::covered`]), its still, blurred by its veil (`div.web-veil`, its
-//! one child: a backdrop blur over what it draws). Being last in the element,
+//! ([`WebSlot::covered`]), its still, blurred by its veil (`div.web-veil`)
+//! unless a scrim supplies the backdrop effect. Being last in the element,
 //! it draws over the element's own content (a placeholder card, the still the
 //! app draws for a frozen page), and under whatever the document paints
 //! above the element, as the page would show there.
@@ -35,12 +35,13 @@ const VEILED: &str = "position:absolute;inset:0;pointer-events:none;transition:b
 /// Brings element `node`'s screen in step with its slot: made when the page
 /// first shows in the document or is covered, kept the element's last child
 /// (an app appending content after it would draw over the page), blurred
-/// while covered.
-pub fn sync(doc: &mut Document, node: NodeId) {
+/// while covered unless the cover is itself a scrim.
+pub fn sync(doc: &mut Document, node: NodeId, scrim: bool) {
 	let Some(slot) = doc.web_slot(node) else {
 		return;
 	};
-	let (covered, needed) = (slot.covered && !slot.in_scene, slot.covered || slot.in_scene);
+	let veil = slot.covered && !slot.in_scene && !scrim;
+	let needed = slot.covered || slot.in_scene;
 	let (screen, blurred) = match slot.screen.filter(|&(s, _)| doc.parent(s) == Some(node)) {
 		Some(screen) => screen,
 		None if needed => (make(doc, node), false),
@@ -49,12 +50,12 @@ pub fn sync(doc: &mut Document, node: NodeId) {
 	if doc.children(node).last() != Some(&screen) {
 		doc.append(node, screen);
 	}
-	if blurred != covered {
-		if let Some(&veil) = doc.children(screen).first() {
-			doc.set_style(veil, if covered { VEILED } else { VEIL });
+	if blurred != veil {
+		if let Some(&child) = doc.children(screen).first() {
+			doc.set_style(child, if veil { VEILED } else { VEIL });
 		}
 		if let Some(slot) = slot_mut(doc, node) {
-			slot.screen = Some((screen, covered));
+			slot.screen = Some((screen, veil));
 		}
 	}
 }
@@ -155,7 +156,7 @@ pub fn show(doc: &mut Document, node: NodeId, pixels: WebPixels) {
 		doc.remove_image(old);
 		replaced(doc, node);
 	} else {
-		sync(doc, node);
+		sync(doc, node, false);
 		repaint(doc, node);
 	}
 }
@@ -165,7 +166,7 @@ pub fn show(doc: &mut Document, node: NodeId, pixels: WebPixels) {
 /// content ([`sync`] records any tree or style edits). Keeps normal
 /// invalidation for a screen the app exposed.
 fn replaced(doc: &mut Document, node: NodeId) {
-	sync(doc, node);
+	sync(doc, node, false);
 	if let Some((screen, _)) = doc.web_slot(node).and_then(|s| s.screen)
 		&& matches!(doc.attr(screen, "aria-hidden"), Some(AttrValue::Str(v)) if v == "true")
 	{

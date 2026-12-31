@@ -58,7 +58,7 @@ jobs:
            if: matrix.recipe == 'clippy'
            run: |
               sudo apt-get update
-              sudo apt-get install -y --no-install-recommends mold mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri fonts-dejavu-core jq
+              sudo apt-get install -y --no-install-recommends mold mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri fonts-dejavu-core libxkbcommon0 xkb-data jq
               echo 'COMPILER_PATH=/usr/libexec/mold' >>"$GITHUB_ENV"
 
          - name: Check

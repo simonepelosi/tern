@@ -236,6 +236,8 @@ message Request {
   // `Reply.Bytes` pieces.
   message Bytes {
     uint64 id = 1;
+    // A path, or an image kept with a note (`note:<name>`, the name
+    // `Reply.NoteImage` gave).
     string path = 2;
     uint64 offset = 3;
     uint64 len = 4;
@@ -269,6 +271,11 @@ message Request {
   }
   // Drop a file's unsaved changes: back to the disk's content.
   message Revert {
+    uint64 handle = 1;
+  }
+  // The user does not save a file's unsaved changes: text restored from a
+  // journal is dropped as any other by the last window closing it.
+  message Discard {
     uint64 handle = 1;
   }
   // Read a file again in another encoding, dropping unsaved changes.
@@ -389,6 +396,14 @@ message Request {
   message EndWorkspaceSymbols {
     uint64 id = 1;
   }
+  // Keep a PNG of at most 20 MiB with a note: `Reply.NoteImage`, or
+  // `Reply.Failed`.
+  message SaveNoteImage {
+    uint64 id = 1;
+    // The note (`note:<id>`).
+    string path = 2;
+    bytes png = 3;
+  }
 
 
   oneof kind {
@@ -417,6 +432,8 @@ message Request {
     Thumbnail thumbnail = 23;
     Recover recover = 24;
     Moved moved = 25;
+    SaveNoteImage save_note_image = 26;
+    Discard discard = 27;
   }
 }
 
@@ -509,6 +526,8 @@ message Reply {
       // Writing failed.
       Error error = 3;
     }
+    // The Save As that failed: its request's `to`. Level 111.
+    optional string to = 4;
   }
   // How a file on disk changed.
   enum DiskChange {
@@ -634,6 +653,13 @@ message Reply {
     repeated WorkspaceSymbol symbols = 3;
     bool done = 4;
   }
+  // Answer to `Request.SaveNoteImage`.
+  message NoteImage {
+    uint64 id = 1;
+    // How the note's text links to the image; `Request.Bytes` reads it as
+    // `note:<name>`.
+    string name = 2;
+  }
 
   oneof kind {
     Meta meta = 1;
@@ -656,5 +682,6 @@ message Reply {
     Formatted formatted = 18;
     WorkspaceSymbols workspace_symbols = 19;
     Moved moved = 20;
+    NoteImage note_image = 21;
   }
 }

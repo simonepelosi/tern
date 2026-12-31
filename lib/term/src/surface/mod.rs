@@ -948,6 +948,8 @@ pub struct Surfaces {
 	pub(crate) clock:       u64,
 	/// Whether the host set the clock yet.
 	pub(crate) clock_set:   bool,
+	/// The program can't be reached any more ([`Surfaces::lost`]).
+	pub(crate) lost:        bool,
 	/// The host's hello inputs.
 	pub(crate) env:         SurfaceEnv,
 	/// Retention budget in bytes.
@@ -1195,6 +1197,14 @@ impl Surfaces {
 	#[must_use]
 	pub const fn clock(&self) -> u64 {
 		self.clock
+	}
+
+	/// Whether the program that drew them was lost for good
+	/// ([`crate::Screen::program_lost`]): nothing it said runs is known to,
+	/// so views hold their clocks and animations.
+	#[must_use]
+	pub const fn lost(&self) -> bool {
+		self.lost
 	}
 
 	/// The host's hello inputs.

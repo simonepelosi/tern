@@ -1,5 +1,6 @@
 //! Hosts: whether this machine's sessions may be shared
-//! ([`crate::settings::Settings::share_sessions`]), which machine remote
+//! ([`crate::settings::Settings::share_sessions`]) and whether it may use
+//! Stencil's relay ([`crate::settings::Settings::relay`]), which machine remote
 //! panes' browser blocks reach at `localhost`
 //! ([`crate::settings::Settings::remote_localhost`]), the ports forwarded
 //! for the default browser ([`forwarding`]), the STUN servers asked for
@@ -60,7 +61,8 @@ pub(super) fn discrete(cloud: &CloudSettings) -> CloudSettings {
 
 /// Builds the page.
 pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
-	// Only a desktop serves its sessions: a browser tab and iOS are clients.
+	// Only a desktop serves its sessions and keeps the relay choice: a browser
+	// tab and iOS are clients.
 	#[cfg(desktop)]
 	{
 		let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.hosts.sharing"));
@@ -76,6 +78,20 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 			),
 			|s| s.share_sessions,
 			|s, v| s.share_sessions = v,
+		);
+		// Not tied to sharing: it also governs connecting to other hosts.
+		switch(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.hosts.relay"),
+			&stencil_i18n::tr!(
+				"prefs.hosts.relay_help",
+				machine = &crate::session::hosts::this_machine()
+			),
+			|s| s.relay,
+			|s, v| s.relay = v,
 		);
 	}
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.hosts.connected"));

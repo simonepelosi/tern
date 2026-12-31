@@ -51,6 +51,14 @@ use serde_json::Value as Json;
 
 use super::{browser_error, wire::Reply};
 
+/// Connection numbers are reused on restart. The epoch is a decimal string
+/// on the JSON boundary so JavaScript clients need not round a u64.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BrowserClient {
+	pub epoch: u64,
+	pub conn:  u64,
+}
+
 /// What a relayed op's successful answer does to the pins and to what its
 /// script's session holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,28 +147,62 @@ impl Relay {
 	/// Script `script`'s op `id` (`json`): the frame to send, a
 	/// [`Reply::BrowserCall`] to the window `choose` picks, given the window
 	/// the op's `block` is pinned to (it checks that one is still connected,
-	/// else falls back to another) and the pane the op's `owner` names, or
-	/// at once a [`Reply::Browser`] error to the script when the op is no
-	/// JSON object or no window is there to run it.
+	/// else falls back to another), the pane the op's `owner` names and the
+	/// client an `on_client` op asks for; or at once a [`Reply::Browser`] to
+	/// the script: `list`'s answer to `clients`, or an error when the op is
+	/// malformed or no window is there to run it.
 	pub(super) fn ask(
 		&mut self,
 		script: u64,
 		id: u64,
-		json: String,
-		choose: impl FnOnce(Option<u64>, Option<u64>) -> Option<u64>,
+		mut json: String,
+		list: impl FnOnce() -> String,
+		choose: impl FnOnce(Option<u64>, (Option<u64>, Option<BrowserClient>)) -> Option<u64>,
 	) -> Frame {
 		let _span = tracing::trace_span!("browser_relay", id, bytes = json.len()).entered();
-		let Ok(Json::Object(op)) = serde_json::from_str::<Json>(&json) else {
+		let Ok(Json::Object(mut op)) = serde_json::from_str::<Json>(&json) else {
 			tracing::warn!(id, "malformed browser operation");
 			let error = browser_error("invalid", "a browser op is a JSON object");
 			return (script, Reply::Browser { id, json: error });
+		};
+		if op.get("op").and_then(Json::as_str) == Some("clients") {
+			return (script, Reply::Browser { id, json: list() });
+		}
+		// A distinct op, not an optional field: an older daemon must not silently
+		// execute the request in the local window's login instead.
+		let client = if op.get("op").and_then(Json::as_str) == Some("on_client") {
+			let epoch = op
+				.get("epoch")
+				.and_then(Json::as_str)
+				.and_then(|s| s.parse().ok());
+			let (Some(epoch), Some(conn), Some(Json::Object(inner))) =
+				(epoch, op.get("conn").and_then(Json::as_u64), op.remove("request"))
+			else {
+				let error =
+					browser_error("invalid", "on_client requires an epoch, connection id and request");
+				return (script, Reply::Browser { id, json: error });
+			};
+			op = inner;
+			json = serde_json::to_string(&op).expect("a parsed JSON object");
+			Some(BrowserClient { epoch, conn })
+		} else {
+			None
 		};
 		let block = op.get("block").and_then(Json::as_u64);
 		// A block the script took over stays with its window when the script's
 		// own pane moves to another.
 		let held = self.sessions.get(&script);
 		let pinned = block.and_then(|b| self.pins.get(&b).or_else(|| held?.get(&b)).copied());
-		let Some(window) = choose(pinned, op.get("owner").and_then(Json::as_u64)) else {
+		let owner = op.get("owner").and_then(Json::as_u64);
+		let Some(window) = choose(pinned, (owner, client)) else {
+			if client.is_some() {
+				let error = browser_error(
+					"no_window",
+					"that client cannot run this request: take its epoch and connection from `clients` \
+					 again, and pick one that shows the request's session and holds its block",
+				);
+				return (script, Reply::Browser { id, json: error });
+			}
 			let error = browser_error(
 				"no_window",
 				"no Tern window is open to show the browser: none on this machine runs browser ops, \
@@ -419,7 +461,13 @@ mod tests {
 		let mut relay = Relay::default();
 		let (script, window, other) = (1, 2, 3);
 		let open = call(
-			relay.ask(script, 7, String::from(r#"{"op":"open","owner":5}"#), |_, _| Some(window)),
+			relay.ask(
+				script,
+				7,
+				String::from(r#"{"op":"open","owner":5}"#),
+				|| unreachable!(),
+				|_, _| Some(window),
+			),
 			window,
 		);
 		assert_eq!(
@@ -437,47 +485,97 @@ mod tests {
 		assert_eq!(relay.answer(window, open, String::from("{}")), None, "answered once");
 		// The pinned window is offered for the block; another op is not.
 		let state = call(
-			relay.ask(script, 8, String::from(r#"{"op":"state","block":9}"#), |pinned, _| {
-				assert_eq!(pinned, Some(window));
-				pinned
-			}),
+			relay.ask(
+				script,
+				8,
+				String::from(r#"{"op":"state","block":9}"#),
+				|| unreachable!(),
+				|pinned, _| {
+					assert_eq!(pinned, Some(window));
+					pinned
+				},
+			),
 			window,
 		);
 		relay.answer(window, state, String::from(r#"{"ok":{}}"#));
-		relay.ask(script, 9, String::from(r#"{"op":"blocks"}"#), |pinned, _| {
-			assert_eq!(pinned, None);
-			Some(other)
-		});
+		relay.ask(
+			script,
+			9,
+			String::from(r#"{"op":"blocks"}"#),
+			|| unreachable!(),
+			|pinned, _| {
+				assert_eq!(pinned, None);
+				Some(other)
+			},
+		);
 		// A failed close keeps the pin; a successful one drops it.
-		let close =
-			call(relay.ask(script, 10, String::from(r#"{"op":"close","block":9}"#), |p, _| p), window);
+		let close = call(
+			relay.ask(
+				script,
+				10,
+				String::from(r#"{"op":"close","block":9}"#),
+				|| unreachable!(),
+				|p, _| p,
+			),
+			window,
+		);
 		relay.answer(window, close, browser_error("failed", "no"));
-		let close =
-			call(relay.ask(script, 11, String::from(r#"{"op":"close","block":9}"#), |p, _| p), window);
+		let close = call(
+			relay.ask(
+				script,
+				11,
+				String::from(r#"{"op":"close","block":9}"#),
+				|| unreachable!(),
+				|p, _| p,
+			),
+			window,
+		);
 		relay.answer(window, close, String::from(r#"{"ok":{}}"#));
-		relay.ask(script, 12, String::from(r#"{"op":"state","block":9}"#), |pinned, _| {
-			assert_eq!(pinned, None);
-			Some(window)
-		});
+		relay.ask(
+			script,
+			12,
+			String::from(r#"{"op":"state","block":9}"#),
+			|| unreachable!(),
+			|pinned, _| {
+				assert_eq!(pinned, None);
+				Some(window)
+			},
+		);
 	}
 
 	#[test]
 	fn a_window_leaving_fails_its_calls_and_a_script_leaving_forgets_its_own() {
 		let mut relay = Relay::default();
 		let (script, window) = (1, 2);
-		let (_, bad) =
-			browser(relay.ask(script, 1, String::from("[1]"), |_, _| Some(window)), script);
+		let (_, bad) = browser(
+			relay.ask(script, 1, String::from("[1]"), || unreachable!(), |_, _| Some(window)),
+			script,
+		);
 		assert_eq!(bad["error"]["kind"], "invalid");
-		let (_, none) =
-			browser(relay.ask(script, 2, String::from(r#"{"op":"blocks"}"#), |_, _| None), script);
+		let (_, none) = browser(
+			relay.ask(script, 2, String::from(r#"{"op":"blocks"}"#), || unreachable!(), |_, _| None),
+			script,
+		);
 		assert_eq!(none["error"]["kind"], "no_window");
 		let open = call(
-			relay.ask(script, 3, String::from(r#"{"op":"open","owner":1}"#), |_, _| Some(window)),
+			relay.ask(
+				script,
+				3,
+				String::from(r#"{"op":"open","owner":1}"#),
+				|| unreachable!(),
+				|_, _| Some(window),
+			),
 			window,
 		);
 		relay.answer(window, open, String::from(r#"{"ok":{"block":4}}"#));
 		let broken = call(
-			relay.ask(script, 7, String::from(r#"{"op":"blocks"}"#), |_, _| Some(window)),
+			relay.ask(
+				script,
+				7,
+				String::from(r#"{"op":"blocks"}"#),
+				|| unreachable!(),
+				|_, _| Some(window),
+			),
 			window,
 		);
 		let (_, failed) = browser(
@@ -487,16 +585,40 @@ mod tests {
 			script,
 		);
 		assert_eq!(failed["error"]["kind"], "failed", "an answer that is not JSON");
-		call(relay.ask(script, 4, String::from(r#"{"op":"state","block":4}"#), |p, _| p), window);
+		call(
+			relay.ask(
+				script,
+				4,
+				String::from(r#"{"op":"state","block":4}"#),
+				|| unreachable!(),
+				|p, _| p,
+			),
+			window,
+		);
 		let frames = relay.left(window);
 		assert_eq!(frames.len(), 1);
 		let (id, closed) = browser(frames.into_iter().next().expect("one"), script);
 		assert_eq!((id, closed["error"]["kind"].as_str()), (4, Some("window_closed")));
-		relay.ask(script, 5, String::from(r#"{"op":"state","block":4}"#), |pinned, _| {
-			assert_eq!(pinned, None, "its pins went with it");
-			None
-		});
-		let late = call(relay.ask(script, 6, String::from(r#"{"op":"blocks"}"#), |_, _| Some(3)), 3);
+		relay.ask(
+			script,
+			5,
+			String::from(r#"{"op":"state","block":4}"#),
+			|| unreachable!(),
+			|pinned, _| {
+				assert_eq!(pinned, None, "its pins went with it");
+				None
+			},
+		);
+		let late = call(
+			relay.ask(
+				script,
+				6,
+				String::from(r#"{"op":"blocks"}"#),
+				|| unreachable!(),
+				|_, _| Some(3),
+			),
+			3,
+		);
 		assert!(relay.left(script).is_empty());
 		assert_eq!(relay.answer(3, late, String::from(r#"{"ok":{}}"#)), None, "its script is gone");
 	}
@@ -526,7 +648,8 @@ mod tests {
 		relay.session(omp);
 		relay.session(other);
 		let op = |relay: &mut Relay, script, json: &str, to: u64, answer: &str| {
-			let call = call(relay.ask(script, 1, String::from(json), |_, _| Some(to)), to);
+			let call =
+				call(relay.ask(script, 1, String::from(json), || unreachable!(), |_, _| Some(to)), to);
 			relay.answer(to, call, String::from(answer));
 		};
 		op(&mut relay, omp, r#"{"op":"open","owner":1}"#, window, r#"{"ok":{"block":4}}"#);
@@ -557,10 +680,16 @@ mod tests {
 		let next = |relay: &mut Relay, script| {
 			let mut pinned = None;
 			let json = String::from(r#"{"op":"state","block":5}"#);
-			let frame = relay.ask(script, 2, json, |at, _| {
-				pinned = at;
-				Some(second)
-			});
+			let frame = relay.ask(
+				script,
+				2,
+				json,
+				|| unreachable!(),
+				|at, _| {
+					pinned = at;
+					Some(second)
+				},
+			);
 			relay.answer(second, self::call(frame, second), String::from(r#"{"ok":{}}"#));
 			pinned
 		};

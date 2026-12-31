@@ -2,9 +2,13 @@
 //! width, the gutter) and moving it: reveals, jumps gliding to their place,
 //! placing a byte at a height, restoring an anchor.
 
+use smallvec::SmallVec;
 use stencil_ui::{NodeId, ScrollBehavior};
 
-use crate::{Anchor, CodeHandle, CodeView, Document, Layout, MARGIN_COLS, MARGIN_ROWS, paint};
+use crate::{
+	Anchor, CodeHandle, CodeView, Document, Layout, MARGIN_COLS, MARGIN_ROWS, display::DisplayMap,
+	paint, sticky::MAX_STICKY_LINES,
+};
 
 impl CodeHandle {
 	/// Reveals the focused inline editor's caret in its scrolling page.
@@ -181,14 +185,73 @@ impl CodeView {
 	}
 
 	/// The offset that centers byte `at`'s row (px, clamped), as a centered
-	/// reveal scrolls.
+	/// reveal scrolls; with the caret there, the rows selected down from it
+	/// ([`Self::goto_lines`]), from the first when they do not all fit.
 	pub(crate) fn centered(&mut self, doc: &Document, at: usize) -> f64 {
 		let h = self.row_h();
-		let (_, row, _) = self.text.map.point(&doc.text, at.min(doc.text.len()));
+		let at = at.min(doc.text.len());
+		let first = doc.text.byte_to_line(at);
+		let sel = self.sels.primary();
+		let ranged = sel.is_backward() && sel.head == at;
+		let last = if ranged {
+			// The break ending the last line selected starts no row of its own.
+			doc.text.byte_to_line(sel.end() - 1)
+		} else {
+			first
+		};
+		self.measure_around(doc, first, last);
+		let (_, row, _) = self.text.map.point(&doc.text, at);
+		let rows = if ranged {
+			let (_, bottom, _) = self
+				.text
+				.map
+				.point(&doc.text, doc.text.line_range(last).end);
+			bottom - row + 1
+		} else {
+			1
+		};
 		let view = f64::from(self.text.size[1]);
+		// Sticky Scroll covers the top rows.
+		let margin = (MAX_STICKY_LINES as f64 * h).min((view - h) * 0.5);
+		let above = ((rows as f64).mul_add(-h, view) * 0.5).max(margin);
 		(row as f64)
-			.mul_add(h, -(view - h) * 0.5)
+			.mul_add(h, -above)
 			.clamp(0.0, self.max_offset())
+	}
+
+	/// Measures the wraps of the lines a view centered on `first..=last`
+	/// shows: those lines, and the ones over them. A line not measured yet
+	/// counts as one row; the rest of its rows, once it shows, would push the
+	/// place down, off the screen below long lines.
+	fn measure_around(&mut self, doc: &Document, first: usize, last: usize) {
+		let view = (f64::from(self.text.size[1]) / self.row_h()).ceil() as u64;
+		let map = &mut self.text.map;
+		if !map.wraps() {
+			return;
+		}
+		let mut reshaped: SmallVec<[usize; 4]> = SmallVec::new();
+		let mut measure = |map: &mut DisplayMap, line: usize| {
+			if map.measure(&doc.text, line) != 0 {
+				reshaped.push(line);
+			}
+		};
+		let mut row = map.row_of(first);
+		let end = row + view;
+		while row < end.min(map.rows())
+			&& let Some(line) = map.line_to_wrap(row).filter(|&line| line <= last)
+		{
+			measure(map, line);
+			row = map.row_of(line) + u64::from(map.line_rows(line));
+		}
+		let mut top = map.top_of(first);
+		while top > 0
+			&& map.top_of(first) - top < view / 2
+			&& let Some(line) = map.line_to_wrap(top - 1)
+		{
+			measure(map, line);
+			top = map.top_of(line);
+		}
+		self.unfill(&reshaped);
 	}
 
 	/// The primary caret's line, visual row and display column.
@@ -234,7 +297,7 @@ impl CodeView {
 		if self.unfold_hiding(doc.text.byte_to_line(at.min(doc.text.len()))) {
 			self.sync_marks(ui, doc);
 		}
-		let Some(m) = self.font.metrics else {
+		let Some(m) = self.font.metrics.filter(|_| self.boxed()) else {
 			self.scroll.reveal_due = Some(center);
 			return;
 		};
@@ -308,6 +371,13 @@ impl CodeView {
 		)
 	}
 
+	/// Whether the view has the box it reveals in: its first tick measures the
+	/// cell, but can come ahead of its first layout. An inline view takes its
+	/// height from its rows.
+	pub(crate) fn boxed(&self) -> bool {
+		self.layout == Layout::Inline || self.text.size[1] > 0.0
+	}
+
 	/// Whether the view has laid out (its row metrics are known): only
 	/// then can it scroll ([`CodeView::place`] waits for it).
 	pub const fn laid_out(&self) -> bool {
@@ -323,9 +393,9 @@ impl CodeView {
 	pub fn place(&mut self, ui: &mut stencil_ui::Document, doc: &Document, at: usize, y: f32) {
 		self.catch_up(doc);
 		self.clear_wheel();
+		self.scroll.reveal_due = None;
 		let Some(m) = self.font.metrics else {
 			self.scroll.place_due = Some((at, y));
-			self.scroll.reveal_due = None;
 			return;
 		};
 		self.scroll.place_due = None;

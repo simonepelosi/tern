@@ -8,6 +8,7 @@
 	display: inline-flex;
 	align-items: center;
 	gap: 6px;
+	max-width: 100%;
 	.sld-track {
 		/* A host may size the track (a plugin slider's `width`/`height`). */
 		width: var(--sld-w, 112px);
@@ -84,6 +85,22 @@
 		font-variant-numeric: tabular-nums;
 		text-align: right;
 		color: var(--t2);
+		/* one line, cut short where its host has no room for it */
+		white-space: nowrap;
+		overflow: clip;
+		text-overflow: ellipsis;
+		/* the room of the widest step (`data-steps`, drawn unseen in a line of no height): a drag
+		   moves nothing beside it */
+		&[data-steps]::before {
+			content: attr(data-steps);
+			display: block;
+			/* Keep the intrinsic width measurable even in a shared column. */
+			width: max-content;
+			height: 0;
+			overflow: hidden;
+			visibility: hidden;
+			white-space: pre;
+		}
 	}
 	&.min .sld-v {
 		color: var(--t3);

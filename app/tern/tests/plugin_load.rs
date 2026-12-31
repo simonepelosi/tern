@@ -53,8 +53,11 @@ fn hello(dir: &Path) -> std::path::PathBuf {
 
 /// `tern plugin test PACKAGE ARGS…`, away from any window or daemon.
 fn plugin_test(package: &Path, args: &[&Path]) -> Output {
+	let config = tempfile::tempdir().expect("plugin test settings");
+	crate::english_settings(config.path());
 	let mut command = Command::new(checkout::tern());
 	command
+		.env(tern::settings::CONFIG_DIR_ENV, config.path())
 		.args(["plugin", "test"])
 		.arg(package)
 		.args(args)

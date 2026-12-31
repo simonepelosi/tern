@@ -54,6 +54,8 @@ mod terminfo;
 mod transfer;
 mod width;
 
+#[cfg(windows)]
+pub use self::pty::front_paths;
 #[cfg(unix)]
 pub use self::pty::ssh_command;
 #[cfg(native)]

@@ -200,6 +200,7 @@ fn pane(pane: u64, program: &str, args: &[&str]) -> Spawn {
 		plugin: None,
 		limits: None,
 		reopens: None,
+		folder_of: None,
 	}
 }
 
@@ -427,7 +428,9 @@ fn a_builtin_lens_a_window_turns_off_leaves_its_commands_on_the_daemons_grid() {
 
 #[test]
 fn a_plugin_block_is_a_pane_that_counts_and_survives_a_restart() {
-	let mut d = Daemon::start("block", config_dir(None, &[]));
+	let config = config_dir(None, &[]);
+	crate::english_settings(config.path());
+	let mut d = Daemon::start("block", config);
 	let (client, welcome) = connect(&d.socket);
 	let id = welcome.ids + 1;
 	let term = client.spawn(block(id, "hello.counter"), mirror_config(&welcome));

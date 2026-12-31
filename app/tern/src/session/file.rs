@@ -21,12 +21,16 @@
 //! rendered, is never taken over by another open, and is called by its
 //! first heading or line ([`note_title`]).
 
-use std::path::{Path, PathBuf};
+use std::{
+	path::{Path, PathBuf},
+	sync::atomic::{AtomicU64, Ordering},
+};
 
 use serde::{Deserialize, Serialize};
-use stencil_code::{Kind, Mode};
+use stencil_code::{Kind, LineRange, Mode};
 use stencil_encoding::hex;
 use stencil_filetype::{Class, FileType};
+use stencil_webview::WebProfile;
 
 use super::{
 	Body, Pane, Session,
@@ -245,8 +249,8 @@ pub enum Where {
 pub struct Open {
 	/// The file.
 	pub file: FileRef,
-	/// The line to show (1-based).
-	pub line: Option<u32>,
+	/// The line to show (1-based), or the lines to select.
+	pub line: Option<LineRange>,
 	/// The column on that line (1-based, in characters).
 	pub col:  Option<u32>,
 	/// Which block shows it.
@@ -308,8 +312,9 @@ pub struct FileBlock {
 	/// recorded where its view stood. Without one, a new look at the file
 	/// starts at its first git change ([`Start`]).
 	pub saved_view: bool,
-	/// A caret target the view applies once (line and column, 0-based).
-	pub goto:       Option<(u32, u32)>,
+	/// A caret target the view applies once: the line, or the lines to
+	/// select, and the column (1-based).
+	pub goto:       Option<(LineRange, Option<u32>)>,
 	/// A 3D scene's viewpoint, by name, the view binds once (an `Anchor`
 	/// to `world.wrl#Entry` opened the file).
 	pub viewpoint:  Option<String>,
@@ -322,19 +327,23 @@ pub struct FileBlock {
 	pub forward:    Vec<FileRef>,
 	/// When it last had focus ([`Session::note_file_focus`]'s clock).
 	pub focused_at: u64,
-	/// Bumped whenever it starts showing another file, so views reload.
+	/// Another whenever it starts showing another file, so views reload
+	/// ([`next_epoch`]).
 	pub epoch:      u64,
 	/// A note's title ([`note_title`]; `None`: no words yet).
 	pub title:      Option<String>,
+	/// The website data store and zoom of the file's page this block showed
+	/// before its text, for when it shows it again.
+	pub page:       Option<(WebProfile, f32)>,
 }
 
 /// Where a file block's view starts once its text is in
 /// ([`FileBlock::start`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Start {
-	/// On a caret target (an opened `FILE:LINE:COL`, a link): line and
-	/// column, 0-based.
-	Goto(u32, u32),
+	/// On a caret target (an opened `FILE:LINE:COL`, a link): line or lines,
+	/// and column, 1-based.
+	Goto(LineRange, Option<u32>),
 	/// Where it stood ([`FileBlock::view`]).
 	Saved,
 	/// On the file's first change against git once the diff lands (scrolled
@@ -388,6 +397,14 @@ pub struct SavedFile {
 	pub goto:    Option<(u32, u32)>,
 }
 
+impl SavedFile {
+	/// Its caret target as [`FileBlock::goto`] keeps one.
+	fn target(&self) -> Option<(LineRange, Option<u32>)> {
+		let (line, col) = self.goto?;
+		Some((line.saturating_add(1).into(), Some(col.saturating_add(1))))
+	}
+}
+
 impl FileBlock {
 	/// A block showing `file` (`rendered`: Markdown opens rendered; a note
 	/// always does).
@@ -408,8 +425,9 @@ impl FileBlock {
 			back: Vec::new(),
 			forward: Vec::new(),
 			focused_at: 0,
-			epoch: 0,
+			epoch: next_epoch(),
 			title: None,
+			page: None,
 		}
 	}
 
@@ -461,9 +479,7 @@ impl FileBlock {
 	pub fn follow(&mut self, host: HostId, saved: &SavedFile) {
 		let file = FileRef { host, path: PathBuf::from(&saved.path) };
 		if file == self.file {
-			if saved.goto.is_some() {
-				self.goto = saved.goto;
-			}
+			self.goto = saved.target().or(self.goto);
 			if let Some(mode) = Mode::parse(&saved.mode).filter(|&m| self.allows(m)) {
 				self.mode = mode;
 			}
@@ -480,9 +496,7 @@ impl FileBlock {
 	/// Takes a saved block's mode, view, preview state, note title and
 	/// caret target.
 	fn apply(&mut self, saved: &SavedFile) {
-		if saved.goto.is_some() {
-			self.goto = saved.goto;
-		}
+		self.goto = saved.target().or(self.goto);
 		if self.is_note() && saved.title.is_some() {
 			self.title.clone_from(&saved.title);
 		}
@@ -512,12 +526,10 @@ impl FileBlock {
 		}
 	}
 
-	/// A line link into JSON Lines addresses the source, not a record row.
-	fn target_line(&mut self, position: (u32, u32)) {
-		self.goto = Some(position);
-		if self.kind == Kind::Data && stencil_db::format::JSONL.names(&self.file.path) {
-			self.mode = Mode::Source;
-		}
+	/// Shows `line`, a link's, at `col` in the mode that can ([`line_mode`]).
+	fn target_line(&mut self, line: LineRange, col: Option<u32>) {
+		self.goto = Some((line, col));
+		self.mode = line_mode(self.kind, &self.file.path, self.mode, line);
 	}
 
 	/// Whether the block's kind can be shown in `mode`.
@@ -540,6 +552,7 @@ impl FileBlock {
 	fn reset(&mut self, rendered: bool) {
 		(self.kind, self.mode) = kind_of(&self.file, rendered);
 		self.title = None;
+		self.page = None;
 		self.dirty = false;
 		self.restored = false;
 		self.view = ViewState::default();
@@ -547,7 +560,7 @@ impl FileBlock {
 		self.goto = None;
 		self.viewpoint = None;
 		self.heading = None;
-		self.epoch += 1;
+		self.epoch = next_epoch();
 	}
 
 	/// Whether another file may take its place: it is clean (a preview's
@@ -801,17 +814,59 @@ fn kind_of(file: &FileRef, rendered: bool) -> (Kind, Mode) {
 		return (Kind::Markdown, Kind::Markdown.default_mode(true));
 	}
 	let kind = Kind::guess(&file.path);
-	(kind, opening_mode(kind, &file.path, rendered, false))
+	(kind, opening_mode(kind, &file.path, rendered, None))
 }
 
 /// The default presentation of a file block opened by a window or the
-/// daemon. JSON Lines opens as records, unless a link addresses its source.
-pub(crate) fn opening_mode(kind: Kind, path: &Path, rendered: bool, at_line: bool) -> Mode {
-	if kind == Kind::Data && !at_line && stencil_db::format::JSONL.names(path) {
+/// daemon, at `line` when a link names one ([`line_mode`]). JSON Lines opens
+/// as records.
+pub(crate) fn opening_mode(
+	kind: Kind,
+	path: &Path,
+	rendered: bool,
+	line: Option<LineRange>,
+) -> Mode {
+	let mode = if kind == Kind::Data && stencil_db::format::JSONL.names(path) {
 		Mode::Outline
 	} else {
 		kind.default_mode(rendered)
+	};
+	line.map_or(mode, |line| line_mode(kind, path, mode, line))
+}
+
+/// The mode a link to `line` shows a `kind` file at `path` in, from `mode`.
+///
+/// That is `mode` itself, or the source when `mode` has nothing to show for
+/// the link: a picture, a diagram, bytes and rendered markup have no lines, a
+/// structured view reveals one entry but selects no range, and a line of JSON
+/// Lines is its source, not a record row.
+pub(crate) fn line_mode(kind: Kind, path: &Path, mode: Mode, line: LineRange) -> Mode {
+	let shown = match mode {
+		Mode::Image | Mode::Diagram | Mode::Hex => false,
+		Mode::Rendered => kind != Kind::Markup,
+		Mode::Outline => line.is_single() && !stencil_db::format::JSONL.names(path),
+		Mode::Form | Mode::Packages | Mode::Rules => line.is_single(),
+		_ => true,
+	};
+	// Code's own view is its text; it has no other source.
+	let text = if kind == Kind::Code {
+		Mode::Text
+	} else {
+		Mode::Source
+	};
+	if shown || !kind.modes(true).contains(&text) {
+		mode
+	} else {
+		text
 	}
+}
+
+/// An epoch no block had before ([`FileBlock::epoch`]): a pane going from its
+/// file's page back to its text takes a new block under the same id, which an
+/// answer still on its way to the one before must not pass for.
+fn next_epoch() -> u64 {
+	static NEXT: AtomicU64 = AtomicU64::new(1);
+	NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// What [`Session::open_file`] did.
@@ -848,9 +903,6 @@ impl Session {
 			self.switch_host(file.host);
 		}
 		let rendered = self.settings.files.markdown_rendered;
-		let goto = open
-			.line
-			.map(|l| (l.saturating_sub(1), open.col.unwrap_or(1).saturating_sub(1)));
 		let glimpse = self.glimpse().map(|g| g.pane);
 		// Opening the file the glimpse shows somewhere lasting keeps the
 		// glimpse there instead of opening it twice.
@@ -859,9 +911,9 @@ impl Session {
 			&& self.keep_glimpse(open.how).is_some()
 		{
 			if let Some(block) = self.pane_mut(id).and_then(Pane::file_mut)
-				&& let Some(position) = goto
+				&& let Some(line) = open.line
 			{
-				block.target_line(position);
+				block.target_line(line, open.col);
 			}
 			return Some(Opened { id, fresh: false });
 		}
@@ -869,10 +921,12 @@ impl Session {
 			Where::Glimpse => {
 				let clean = glimpse.filter(|&id| {
 					hosts::host_of(id) == file.host
-						&& self
-							.pane(id)
-							.and_then(Pane::file)
-							.is_some_and(FileBlock::replaceable)
+						&& self.pane(id).is_some_and(|p| match p.file() {
+							Some(block) => block.replaceable(),
+							// A look at an HTML file's page goes on to the next
+							// file in the same card.
+							None => p.tabs().is_some_and(|t| t.len() == 1) && self.page_file(id).is_some(),
+						})
 				});
 				if let Some(id) = glimpse.filter(|&id| self.shows(id, file)) {
 					Opened { id, fresh: false }
@@ -985,9 +1039,9 @@ impl Session {
 			},
 		};
 		if let Some(block) = self.pane_mut(opened.id).and_then(Pane::file_mut)
-			&& let Some(position) = goto
+			&& let Some(line) = open.line
 		{
-			block.target_line(position);
+			block.target_line(line, open.col);
 		}
 		tracing::debug!(id = opened.id, host = file.host, fresh = opened.fresh, "file block opened");
 		self.note_file_focus();
@@ -1118,7 +1172,8 @@ impl Session {
 		{
 			block.kind = kind;
 			if kind == Kind::Hex || !kind.modes(rendered).contains(&block.mode) {
-				block.mode = opening_mode(kind, &block.file.path, rendered, block.goto.is_some());
+				let line = block.goto.map(|(line, _)| line);
+				block.mode = opening_mode(kind, &block.file.path, rendered, line);
 			}
 			self.touch();
 		}
@@ -1225,6 +1280,23 @@ impl Session {
 			self.touch();
 		}
 		moved
+	}
+
+	/// A rename or move on disk: pages of `from` (or of a file under it, when
+	/// it was a directory) load from its new path; whether there were any.
+	pub fn pages_moved(&mut self, from: &FileRef, to: &FileRef) -> bool {
+		let mut any = false;
+		for pane in &mut self.panes {
+			if hosts::host_of(pane.id) == from.host
+				&& let Some(tabs) = pane.tabs_mut()
+			{
+				any |= super::web::move_pages(tabs, from, to);
+			}
+		}
+		if any {
+			self.touch();
+		}
+		any
 	}
 
 	/// What in-process pane `pane`'s programs get for `tern open` to reach
@@ -1350,15 +1422,31 @@ impl Session {
 			.map(|&(id, _)| id)
 	}
 
-	/// File block `id` starts showing `file`.
+	/// Block `id` starts showing `file`; one showing a page becomes a file
+	/// block, the pane staying where it is.
 	fn retarget(&mut self, id: u64, file: FileRef, rendered: bool) {
 		let Some(pane) = self.pane_mut(id) else {
 			return;
 		};
 		pane.dir.path = file.dir();
-		if let Body::File(block) = &mut pane.body {
-			block.show(file, rendered);
+		match &mut pane.body {
+			Body::File(block) => block.show(file, rendered),
+			body => *body = Body::File(Box::new(FileBlock::new(file, rendered))),
 		}
+	}
+
+	/// Source: browser block `id` shows the text of `file`, whose page it
+	/// showed ([`Self::page_file`]), in the page's place.
+	pub fn show_page_source(&mut self, id: u64, file: FileRef) {
+		let look = self
+			.pane(id)
+			.and_then(Pane::page)
+			.map(|page| (page.profile.clone(), page.zoom));
+		self.retarget(id, file, self.settings.files.markdown_rendered);
+		if let Some(block) = self.pane_mut(id).and_then(Pane::file_mut) {
+			block.page = look;
+		}
+		self.touch();
 	}
 
 	/// Text (a CSV file's Table / Text switch): a new file block on SQLite
@@ -1675,10 +1763,10 @@ mod tests {
 		let mode = |s: &Session, id| s.pane(id).unwrap().file().unwrap().mode;
 		assert_eq!(mode(&s, id), Mode::Outline);
 		let mut link = Open::new(file, Where::Default);
-		link.line = Some(3);
+		link.line = Some(3.into());
 		assert_eq!(s.open_file(&link).unwrap().id, id);
 		assert_eq!(mode(&s, id), Mode::Source);
-		assert_eq!(s.pane(id).unwrap().file().unwrap().goto, Some((2, 0)));
+		assert_eq!(s.pane(id).unwrap().file().unwrap().goto, Some((3.into(), None)));
 		assert_eq!(open(&mut s, "/tmp/events.NDJSON", Where::Default).id, id);
 		assert_eq!(mode(&s, id), Mode::Source, "revealing a file keeps its mode");
 		let table = s.swap_to_table(id).unwrap();
@@ -1768,6 +1856,21 @@ mod tests {
 		let moved = s.file_moved(&FileRef::local("/tmp/src"), &FileRef::local("/tmp/lib"));
 		assert_eq!(moved, [a.id, b.id]);
 		assert_eq!(s.blocks_showing(&FileRef::local("/tmp/lib/deep/b.rs")), [b.id]);
+
+		// Pages go along, in every tab, where they stood in the page.
+		let page = s.new_browser("file:///tmp/lib/a%20b.html?x=1#top", Where::Beside);
+		assert!(s.open_web_tab(page, "file:///tmp/lib/deep/c.html", 0));
+		let web = s.new_browser("https://example.com/tmp/lib/a.html", Where::Beside);
+		let urls = |s: &Session, id| -> Vec<String> {
+			let tabs = s.pane(id).and_then(Pane::tabs).expect("a browser block");
+			tabs.iter().map(|(_, page)| page.url.clone()).collect()
+		};
+		assert!(s.pages_moved(&FileRef::local("/tmp/lib"), &FileRef::local("/tmp/new")));
+		assert!(
+			s.pages_moved(&FileRef::local("/tmp/new/a b.html"), &FileRef::local("/tmp/new/d.html"))
+		);
+		assert_eq!(urls(&s, page), ["file:///tmp/new/d.html?x=1#top", "file:///tmp/new/deep/c.html"]);
+		assert_eq!(urls(&s, web), ["https://example.com/tmp/lib/a.html"]);
 	}
 
 	#[test]
@@ -1851,6 +1954,38 @@ mod tests {
 	}
 
 	#[test]
+	fn a_link_to_lines_opens_the_source_where_the_view_cannot_show_them() {
+		let mut s = session();
+		let mut mode = |name: &str, line: LineRange| {
+			let file = FileRef::local(format!("/tmp/{name}"));
+			let open = Open { line: Some(line), ..Open::new(file, Where::Tab) };
+			let id = s.open_file(&open).expect("attached").id;
+			s.pane(id).and_then(Pane::file).expect("block").mode
+		};
+		let (line, range) = (LineRange::from(4), LineRange::new(4, 9));
+		// No lines in a picture, a diagram or rendered markup.
+		for name in ["logo.svg", "flow.mmd", "guide.rst"] {
+			assert_eq!(mode(name, line), Mode::Source, "{name}");
+		}
+		// A structured view reveals the entry on a line, and selects no range.
+		for (name, structured) in [
+			("Cargo.toml", Mode::Form),
+			("Cargo.lock", Mode::Packages),
+			("justfile", Mode::Form),
+			(".gitignore", Mode::Rules),
+		] {
+			assert_eq!(mode(name, line), structured, "{name}");
+			assert_eq!(mode(name, range), Mode::Source, "{name}");
+		}
+		// These show lines as they open, and a photo has none to show.
+		assert_eq!(mode("notes.md", range), Mode::Rendered);
+		assert_eq!(mode("main.rs", range), Mode::Text);
+		assert_eq!(mode("photo.png", range), Mode::Image);
+		// Bytes have no lines, but a code file's text does.
+		assert_eq!(line_mode(Kind::Code, Path::new("main.rs"), Mode::Hex, line), Mode::Text);
+	}
+
+	#[test]
 	fn a_view_starts_at_a_line_then_its_saved_place_then_the_first_change() {
 		let mut s = session();
 		// A new look at a file: its first change (the top without one).
@@ -1859,13 +1994,13 @@ mod tests {
 		assert_eq!(start(&s, id), Some(Start::FirstChange));
 		// An explicit line wins over everything.
 		let line = Open {
-			line: Some(12),
+			line: Some(12.into()),
 			col: Some(3),
 			..Open::new(FileRef::local("/tmp/start-b.rs"), Where::Beside)
 		};
 		let lined = s.open_file(&line).expect("attached").id;
 		assert_ne!(lined, id);
-		assert_eq!(start(&s, lined), Some(Start::Goto(11, 2)));
+		assert_eq!(start(&s, lined), Some(Start::Goto(12.into(), Some(3))));
 		// Once its view stood somewhere, that is where it goes back to; a
 		// line target still wins.
 		s.set_file_view(id, ViewState { line: 40, ..ViewState::default() });
@@ -1873,8 +2008,8 @@ mod tests {
 		let block = s.pane(id).and_then(Pane::file).expect("block").clone();
 		let mut restored = FileBlock::restore(hosts::LOCAL, &block.saved());
 		assert_eq!(restored.start(), Start::Saved);
-		restored.goto = Some((7, 0));
-		assert_eq!(restored.start(), Start::Goto(7, 0));
+		restored.goto = Some((8.into(), None));
+		assert_eq!(restored.start(), Start::Goto(8.into(), None));
 		// The same block shown another file (the glimpse following the tree)
 		// is a new look.
 		let glimpse = open(&mut s, "/tmp/start-c.rs", Where::Glimpse).id;

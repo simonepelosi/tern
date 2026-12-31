@@ -122,6 +122,38 @@ fn a_large_font_keeps_settings_inside_their_cards() {
 	check("settings-font", 640.0, 640.0, &["ready", "ui-font-size 20", "locale de"]);
 }
 
+/// Show key row's three choices on the smallest phone: each label whole and
+/// inside the control's outline.
+#[test]
+fn a_small_phone_shows_every_choice_of_the_key_row() {
+	for (locale, label) in [("en", "Only in terminals"), ("de", "Nur in Terminals")] {
+		let locale = format!("locale {locale}");
+		let (mut session, _dir) =
+			booted("settings-key-row", 320.0, 568.0, &["phone", "ready", &locale]);
+		run(&mut session, "prefs keyboard");
+		run(&mut session, "wait 600");
+		let ui = &session.app().ui;
+		let groups = ui.query_all(".pf-seg").expect("selector");
+		let group = groups
+			.into_iter()
+			.find(|&group| ui.text_content(group).contains(label))
+			.expect("Show key row");
+		let outline = ui.rect_now(group).raw();
+		let choices = ui.query_all_in(group, "button").expect("selector");
+		assert_eq!(choices.len(), 3);
+		for choice in choices {
+			let text = ui.text_content(choice);
+			let r = ui.rect_now(choice).raw();
+			assert!(
+				r.x >= outline.x - 0.5 && r.right() <= outline.right() + 0.5,
+				"{locale}: {text:?} at {r:?} leaves {outline:?}"
+			);
+			let (shown, whole) = (ui.client_size(choice).w, ui.scroll_size(choice).w);
+			assert!(whole <= shown + 0.5, "{locale}: {text:?} shows {shown} of {whole}px");
+		}
+	}
+}
+
 /// Padding's hint says "across, then down": its steppers stay side by side
 /// where a phone has the room, also while one's number is typed.
 #[test]
@@ -265,6 +297,27 @@ fn a_remote_tabs_machine_choice_shows_both_machines() {
 		let out = misplaced(&mut session, "plugins");
 		assert!(out.is_empty(), "{width}px: {}", out.join("\n"));
 	}
+}
+
+/// The relay is each machine's own, changed only there: in a remote tab its
+/// row offers no choice of machines, and its switch changes this one's.
+#[test]
+fn a_remote_tabs_relay_switch_is_this_machines_alone() {
+	let (mut session, _dir) = booted("settings-relay", 1280.0, 3000.0, &["ready"]);
+	run(&mut session, "remote loopback can@devbox");
+	run(&mut session, "prefs hosts");
+	run(&mut session, "wait 600");
+	let ui = &session.app().ui;
+	let row = ui.query_all(".pf-row:nth-child(2)").expect("selector")[0];
+	assert!(
+		ui.query_all_in(row, ".pf-seg")
+			.expect("selector")
+			.is_empty(),
+		"no At host choice"
+	);
+	assert!(session.app().session.settings.relay, "on by default");
+	run(&mut session, "click \".pf-row:nth-child(2) [role=switch]\"");
+	assert!(!session.app().session.settings.relay, "this machine's relay is off");
 }
 
 #[test]
@@ -556,10 +609,12 @@ fn a_hosts_hidden_buttons_leave_no_blank_line() {
 			"remote state gpu-box failed Timed out after 30 s",
 			"prefs hosts",
 		];
-		let (mut session, _dir) = booted("settings-hosts-blank", 1280.0, 1600.0, &setup);
+		// Tall enough that the page never scrolls: a scroll to the focused
+		// button would move what Tab's order is read from.
+		let (mut session, _dir) = booted("settings-hosts-blank", 1280.0, 3000.0, &setup);
 		// The rows follow the window both ways while the page is open.
 		for width in [1280, 680, 600, 520, 440, 1280] {
-			run(&mut session, &format!("size {width} 1600"));
+			run(&mut session, &format!("size {width} 3000"));
 			run(&mut session, "wait 600");
 			let at = format!("{locale}, {width}px at {font}");
 			let ui = &session.app().ui;

@@ -259,7 +259,7 @@ fn fetch(url: &str) -> Result<Vec<PremulBitmap>, String> {
 	if !url.starts_with("https://") && !url.starts_with(&format!("{origin}/")) {
 		return Err(format!("{url}: not an https URL"));
 	}
-	let mut response = crate::account::http_agent(Some(std::time::Duration::from_secs(30)))
+	let mut response = crate::service::http_agent(Some(std::time::Duration::from_secs(30)))
 		.get(url)
 		.call()
 		.map_err(|e| format!("{url}: {e}"))?;

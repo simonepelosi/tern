@@ -2,19 +2,20 @@
 //! it in, as iOS presses in what a touch-and-hold opens a menu on. The
 //! element is the press target's nearest inclusive ancestor declaring a
 //! scale, unless one declaring `none` (holds nothing here or above) comes
-//! first.
+//! first. A finger on text its long press selects presses nothing in: the
+//! word stays put under it.
 //!
 //! The element's `scale` eases toward the declared number over the long
 //! press ([`crate::InputTuning::long_press_ms`]), reaching it as the long
 //! press fires. A handler taking the long press (stopping or preventing its
 //! secondary `PointerDown`, as it opens its menu) pops it back on a bouncy
 //! spring; a finger lifting first, a pan or pinch taking the touch, a
-//! handler keeping the press, or text selected by the long press let it go
-//! on a smooth one. A long press nothing took leaves it pressed until the
-//! finger lifts. The ease starts slow, so a tap or the start of a pan barely
-//! moves it. Reduced motion drops the bounce. It presses in about the center
-//! of its part on screen, so a turn taller than the screen stays under the
-//! finger instead of sliding toward a center out of sight.
+//! handler keeping the press let it go on a smooth one. A long press nothing
+//! took leaves it pressed until the finger lifts. The ease starts slow, so a
+//! tap or the start of a pan barely moves it. Reduced motion drops the bounce.
+//! It presses in about the center of its part on screen, so a turn taller than
+//! the screen stays under the finger instead of sliding toward a center out of
+//! sight.
 //!
 //! The press-in is a [`Document::animate`] effect on `scale`, composited over
 //! the element's own transitions and animations: it leaves the element's own
@@ -28,6 +29,7 @@ use crate::{
 	anim::{AnimId, Fill, Keyframe, Timing},
 	css::{Keyword, Length, Position, Property, TimingFunction, Transform, Value},
 	gfx,
+	input::touch,
 };
 
 /// The press-in's ease toward its depth: a slow start, steady through the
@@ -168,9 +170,12 @@ fn press(doc: &mut Document, last: Option<Run>) {
 	let (Some(press), Some(due)) = (doc.input.press, doc.input.touch.long_press_due()) else {
 		return;
 	};
-	let found = doc
-		.inclusive_ancestors(press.target)
-		.find_map(|n| Some((n, depth(doc, n)?)));
+	let found = (!touch::selects_word(doc, press.target, press.pos))
+		.then(|| {
+			doc.inclusive_ancestors(press.target)
+				.find_map(|n| Some((n, depth(doc, n)?)))
+		})
+		.flatten();
 	let Some((node, Some(to))) = found else {
 		doc.input.hold = Hold::Bare;
 		return;

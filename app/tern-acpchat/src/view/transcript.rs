@@ -123,6 +123,7 @@ pub fn entry(
 		Entry::Welcome => super::welcome::node(key, cx),
 		Entry::News(None) => return assignments.map(|(_, node)| node).collect(),
 		Entry::News(Some(notes)) => super::news::node(transcript, notes, item.id, key),
+		Entry::Aside(aside) => super::btw::node(aside, item.id, key),
 		Entry::User(user) => user_node(user, index, key),
 		Entry::Notice { tone, text, href } => {
 			let mut span = Span::new(text.as_str());

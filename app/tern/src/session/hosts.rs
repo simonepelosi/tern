@@ -1395,22 +1395,7 @@ impl Session {
 		cwd: Option<PathBuf>,
 		open_tab: bool,
 	) -> u64 {
-		let name = name
-			.map(|n| n.trim().to_owned())
-			.filter(|n| !n.is_empty())
-			.unwrap_or_else(|| self.random_name());
-		let id = self.id_on(host);
-		self.spaces.push(Space {
-			id,
-			name,
-			shared_tab: None,
-			key: super::webdata::space_key(),
-			locked: false,
-			protected: Vec::new(),
-			folded: false,
-			note: None,
-			park: Park::default(),
-		});
+		let id = self.add_space(host, name);
 		self.switch_space(id);
 		if open_tab {
 			let cwd = cwd.unwrap_or_else(|| {
@@ -1461,8 +1446,10 @@ impl Session {
 			self.spaces.push(Space {
 				id: space,
 				name,
+				color: None,
 				shared_tab: None,
 				key: super::webdata::space_key(),
+				start_folder: None,
 				locked: false,
 				protected: Vec::new(),
 				folded: false,
@@ -2176,14 +2163,14 @@ impl Session {
 		}
 	}
 
-	/// Opens a tab in this machine's start folder, quoting launch `words`
-	/// for the local pane's configured shell even if a remote host is showing.
+	/// Opens a tab in the Start folder of this machine's session, quoting
+	/// launch `words` for the local pane's configured shell even if a remote
+	/// host is showing.
 	#[cfg(desktop)]
 	pub(crate) fn open_here(&mut self, words: &[String]) {
 		self.switch_host(LOCAL);
-		let home = self.local_home();
 		let command = crate::daemon::shell_command_line(&self.settings.shell_program(), words);
-		self.open_tab_running(self.space, home, command);
+		self.open_tab_running(self.space, None, command);
 	}
 
 	/// How to reach remote host `id`.
@@ -2192,13 +2179,13 @@ impl Session {
 	}
 
 	/// Opens a tab on remote host `id` running shell command line `command`
-	/// in its home directory, showing that host's sessions first.
+	/// in the session's Start folder, showing that host's sessions first.
 	pub fn open_on(&mut self, id: HostId, command: String) {
 		if id == LOCAL || self.host(id).is_none() {
 			return;
 		}
 		self.switch_host(id);
-		self.open_tab_running(self.space, remote_home(), Some(command));
+		self.open_tab_running(self.space, None, Some(command));
 	}
 
 	/// Has remote host `id` wait on a new connection attempt, whose news
@@ -2258,7 +2245,7 @@ impl Session {
 				)]
 				let mut result = remote::connect_with(&spec, &options);
 				#[cfg(hosts)]
-				if matches!(&result, Err(ConnectError::Unreachable(_))) {
+				if matches!(&result, Err(ConnectError::Unreachable(_) | ConnectError::RelayOff)) {
 					match resume_cloud(
 						&spec.to_string(),
 						secrets,
@@ -2951,6 +2938,9 @@ fn cloud_recovery(
 	let Some(machine) = store.host(host) else {
 		return Ok(None);
 	};
+	// A cloud machine is reached through the relay alone: none is woken
+	// while the setting is off.
+	remote::cloud_gate()?;
 	let settings = crate::settings::Settings::load().cloud;
 	// Compare identities before accessing credentials or making provider calls.
 	let matches = match (&machine.provider, settings.provider) {

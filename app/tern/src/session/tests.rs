@@ -43,6 +43,29 @@ fn an_agent_guards_closing_only_mid_turn() {
 	assert!(!build.runs_program(), "a reporting command with its progress cleared");
 }
 
+/// What an agent reported stays while another program is in front of it.
+#[test]
+fn a_status_report_takes_prose_only_where_the_front_names_nothing() {
+	use crate::program::Program;
+
+	let mut screen = stencil_term::Screen::new(80, 24);
+	screen.feed(b"\x1b]7501;state=working:app=claude\x07");
+	let mut pane = Pane::new(1, PathBuf::from("/tmp"), None);
+	pane.term = Some(Terminal::remote(screen, Played, &stencil_term::Inbox::new()));
+	assert!(Program::prompts_in_prose(&pane), "before the daemon answered");
+	for (front, prose) in [
+		(Program::Claude, true),
+		(Program::Ssh, true),
+		(Program::Tmux, true),
+		(Program::Other, true),
+		(Program::Vim, false),
+		(Program::Shell, false),
+	] {
+		pane.front.known = Some((pane.commands.generation, front));
+		assert_eq!(Program::prompts_in_prose(&pane), prose, "{front:?}");
+	}
+}
+
 #[test]
 fn a_starting_omp_holds_typing_until_it_shows_a_surface_or_draws_in_the_cells() {
 	let output = |bytes: &str| {
@@ -272,7 +295,25 @@ fn panes_with_nothing_to_inherit_start_in_the_start_folder() {
 	// New tabs set to the start folder go there whatever is focused.
 	s.settings.new_tabs = TabDir::Home;
 	s.new_tab();
+	assert_eq!(cwd(&s), Some(code.clone()));
+	// Only a default launch uses the override, never an explicit or inherited
+	// folder.
+	s.set_session_start_folder(s.space, &tmp.path().to_string_lossy());
+	s.new_tab();
+	assert_eq!(cwd(&s).as_deref(), Some(tmp.path()));
+	s.new_tab_in(code.clone());
+	assert_eq!(cwd(&s), Some(code.clone()));
+	s.settings.new_tabs = TabDir::Focused;
+	s.new_tab();
 	assert_eq!(cwd(&s), Some(code));
+	s.pane_mut(s.focus_id().unwrap()).unwrap().dir.host = Some("nested.ssh".into());
+	s.new_tab();
+	assert_eq!(cwd(&s).as_deref(), Some(tmp.path()));
+	s.settings.new_tabs = TabDir::Home;
+	s.set_session_start_folder(s.space, " \t ");
+	s.settings.start_folder = tmp.path().join("project").to_string_lossy().into_owned();
+	s.new_tab();
+	assert_eq!(cwd(&s), Some(tmp.path().join("project")));
 	// A start folder that is gone starts at home.
 	s.settings.start_folder = tmp.path().join("gone").to_string_lossy().into_owned();
 	s.new_space(None);
@@ -284,12 +325,183 @@ fn panes_with_nothing_to_inherit_start_in_the_start_folder() {
 }
 
 #[test]
+fn background_plugin_uses_the_focus_before_the_target_sessions_default() {
+	use file::Where;
+	use tern_plugins::catalog::CANVAS;
+
+	let project = tempfile::tempdir().unwrap();
+	let current = tempfile::tempdir().unwrap();
+	let explicit = tempfile::tempdir().unwrap();
+	for (override_set, nested, cwd, expected) in [
+		(false, false, None, current.path()),
+		(true, false, None, current.path()),
+		(true, true, None, project.path()),
+		(true, true, Some(explicit.path()), explicit.path()),
+	] {
+		for over in [false, true] {
+			let mut s = session();
+			let target = s.focus_id().unwrap();
+			if override_set {
+				s.set_session_start_folder(s.space, &project.path().to_string_lossy());
+			}
+			s.new_space(None);
+			s.new_tab_in(current.path().to_owned());
+			if nested {
+				s.pane_mut(s.focus_id().unwrap()).unwrap().dir.host = Some("ssh".into());
+			}
+			let how = if over {
+				Where::Over(target)
+			} else {
+				Where::Split(target, Dir::Right)
+			};
+			let id = s
+				.new_plugin_block(hosts::LOCAL, CANVAS, vec![], cwd.map(Path::to_owned), how)
+				.unwrap();
+			assert_eq!(s.pane(id).unwrap().dir.path, expected, "over={over}, nested={nested}");
+		}
+	}
+}
+
+#[cfg(desktop)]
+#[test]
+fn remote_session_start_folders_use_host_session_ids_and_require_peer_support() {
+	use crate::daemon::{
+		client::{self, Welcome},
+		identity::Identity,
+		wire::{Request, SESSION_START_FOLDER_LEVEL},
+	};
+
+	let (client, sent) = client::recording(SESSION_START_FOLDER_LEVEL, None);
+	let mut s = session();
+	s.settings.new_tabs = TabDir::Home;
+	s.settings.new_blocks = crate::settings::NewBlocks::Shell;
+	let host = s
+		.attach_client("test@folder.invalid", client.clone(), Welcome {
+			ids:      1 << 20,
+			layout:   None,
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  SESSION_START_FOLDER_LEVEL,
+			plugins:  None,
+			window:   Some(String::new()),
+		})
+		.expect("a remote host");
+	s.set_wake(Wake::Noop);
+	let space = s.space;
+	let spawned_dir = || {
+		sent.lock().drain(..).find_map(|request| match request {
+			Request::Spawn(spawn) | Request::RestartPane { spawn, .. } => {
+				Some((spawn.cwd, spawn.folder_of))
+			},
+			_ => None,
+		})
+	};
+
+	client.pretend_level(SESSION_START_FOLDER_LEVEL - 1);
+	sent.lock().clear();
+	// Bare ~ is the daemon's configured default, not the user's home.
+	s.new_tab();
+	assert_eq!(spawned_dir(), Some(("~".into(), None)));
+	assert!(!s.set_session_start_folder(space, "~"));
+
+	client.pretend_level(SESSION_START_FOLDER_LEVEL);
+	// The same text is raw in a saved layout, but an explicit launch path
+	// still follows the client's normal platform conversion.
+	let raw = r"/srv/one\two";
+	s.set_session_start_folder(space, raw);
+	assert!(sent.lock().iter().any(|r| match r {
+		Request::SwapLayout { json, .. } => {
+			let layout: serde_json::Value = serde_json::from_str(json).unwrap();
+			layout["spaces"][0]["start_folder"] == raw
+		},
+		_ => false,
+	}));
+	s.settings.new_blocks = NewBlocks::Ask;
+	s.new_tab_terminal();
+	assert_eq!(spawned_dir(), Some(("~".into(), Some(hosts::native(space)))));
+	s.new_tab_with(Launch { cwd: Some(PathBuf::from(raw)), ..Launch::default() });
+	let expected = if cfg!(windows) { "/srv/one/two" } else { raw };
+	assert_eq!(spawned_dir(), Some((expected.into(), None)));
+
+	s.new_tab();
+	let chooser = s.focus_id().unwrap();
+	let saved = attach::SavedPane::of(s.pane(chooser).unwrap(), hosts::native(chooser));
+	let saved: attach::SavedPane =
+		serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+	*s.pane_mut(chooser).unwrap() = saved.pane(host, chooser);
+	s.await_choice(chooser);
+	s.new_block(BlockKind::Shell);
+	assert_eq!(spawned_dir(), Some(("~".into(), Some(hosts::native(space)))));
+	s.settings.new_blocks = crate::settings::NewBlocks::Shell;
+
+	let fallback = || Some(("~".into(), Some(hosts::native(space))));
+	let agent = s
+		.new_tab_with(Launch { command: Some("echo agent".into()), ..Launch::default() })
+		.unwrap();
+	assert_eq!(spawned_dir(), fallback());
+	let other = s.new_space_on(host, Some("Other".into()));
+	sent.lock().clear();
+	s.split_at(agent, Dir::Right, Launch::default()).unwrap();
+	assert_eq!(spawned_dir(), fallback(), "split uses the target, not the active Session");
+	s.restart(agent);
+	assert_eq!(spawned_dir(), fallback(), "restart uses the target's Session");
+	s.new_tab();
+	assert_eq!(spawned_dir(), Some(("~".into(), Some(hosts::native(other)))));
+
+	s.switch_space(space);
+	s.focus(agent);
+	s.settings.new_tabs = TabDir::Focused;
+	s.new_tab();
+	assert_eq!(spawned_dir(), fallback(), "Current directory falls back for an agent");
+	let workplane = s.new_workplane();
+	s.split_at(workplane, Dir::Right, Launch::default())
+		.unwrap();
+	assert_eq!(spawned_dir(), fallback(), "non-program blocks also carry unresolved cwd");
+	for (cwd, expected) in [("~", fallback()), ("~/project", Some(("~/project".into(), None)))] {
+		s.new_tab_in(PathBuf::from(cwd));
+		assert_eq!(spawned_dir(), expected, "explicit cwd {cwd}");
+	}
+	let dir = &mut s.pane_mut(agent).unwrap().dir;
+	dir.path = PathBuf::from("/srv/reported");
+	dir.reported = true;
+	s.restart(agent);
+	assert_eq!(spawned_dir(), Some(("/srv/reported".into(), None)));
+	s.split_at(agent, Dir::Right, Launch::default()).unwrap();
+	assert_eq!(spawned_dir(), Some(("/srv/reported".into(), None)));
+	s.settings.new_tabs = TabDir::Home;
+
+	client.pretend_level(SESSION_START_FOLDER_LEVEL - 1);
+	s.out.toasts.clear();
+	s.new_tab();
+	assert_eq!(spawned_dir(), None);
+	assert!(
+		s.out
+			.toasts
+			.iter()
+			.any(|notice| notice.level == ToastLevel::Error)
+	);
+	s.new_tab_with(Launch { command: Some("echo blocked".into()), ..Launch::default() });
+	assert_eq!(spawned_dir(), None, "an implicit command directory must not bypass the override");
+	let blocked = s.focus_id().unwrap();
+	client.pretend_level(SESSION_START_FOLDER_LEVEL);
+	s.retry(blocked);
+	assert_eq!(spawned_dir(), fallback(), "retry after a host upgrade");
+	client.pretend_level(SESSION_START_FOLDER_LEVEL - 1);
+
+	s.new_tab_in(PathBuf::from("an explicitly requested folder"));
+	assert_eq!(spawned_dir(), Some(("an explicitly requested folder".into(), None)));
+}
+
+#[test]
 fn empty_sessions_reopen_in_their_own_last_folder() {
 	let mut s = session();
 	s.settings.close_empty_sessions = false;
 	let first = s.space;
 	let a = tempfile::tempdir().expect("first folder");
 	let b = tempfile::tempdir().expect("second folder");
+	let project = tempfile::tempdir().expect("session start folder");
+	assert!(s.set_session_start_folder(first, &project.path().to_string_lossy()));
 	let pane = s.focus_id().expect("first pane");
 	s.pane_mut(pane).expect("pane").dir.path = a.path().to_owned();
 	s.close_pane(pane);
@@ -327,12 +539,14 @@ fn closing_a_background_terminal_does_not_change_the_sessions_last_folder() {
 fn home_overrides_an_empty_sessions_last_folder() {
 	let mut s = session();
 	let project = tempfile::tempdir().expect("project");
+	let start = tempfile::tempdir().expect("session start folder");
+	assert!(s.set_session_start_folder(s.space, &start.path().to_string_lossy()));
 	let pane = s.focus_id().expect("a pane");
 	s.pane_mut(pane).expect("pane").dir.path = project.path().to_owned();
 	s.close_tab(s.nav.active);
 	s.settings.new_tabs = TabDir::Home;
 	s.new_tab();
-	assert_eq!(s.focused().expect("new pane").dir.path, PathBuf::from("/tmp"));
+	assert_eq!(s.focused().expect("new pane").dir.path, start.path());
 }
 
 #[test]
@@ -823,6 +1037,95 @@ fn the_prompt_ending_a_seen_failure_is_news_while_tabs_show_it() {
 }
 
 #[test]
+fn plugins_hear_each_status_a_program_reports_and_what_a_new_screen_holds() {
+	use AttentionState::{Failed, Finished, Idle, Waiting, Working};
+
+	struct Exiting;
+	impl stencil_term::Link for Exiting {
+		fn write(&mut self, _: &[u8]) {}
+
+		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+		fn exit_status(&mut self) -> Option<i32> {
+			Some(1)
+		}
+
+		fn clear(&mut self) {}
+	}
+
+	let mut s = session();
+	let id = s.focus_id().expect("a pane");
+	let feed = stencil_term::Inbox::new();
+	let screen = stencil_term::Screen::new(80, 24);
+	s.pane_mut(id).expect("the pane").term = Some(Terminal::remote(screen, Played, &feed));
+	let told = |s: &mut Session| -> Vec<AttentionState> {
+		s.poll();
+		s.plugin
+			.events
+			.drain(..)
+			.filter_map(|event| match event {
+				crate::plugins::Event::StatusChanged { pane, state } => {
+					assert_eq!(pane, id);
+					Some(state)
+				},
+				_ => None,
+			})
+			.collect()
+	};
+	// A screen that comes from the daemon with its records in place, as
+	// after a reconnect.
+	let attach = |s: &mut Session, output: &str| {
+		let mut held = stencil_term::Screen::new(80, 24);
+		held.feed(output.as_bytes());
+		let screen = stencil_term::Screen::restore(&held.save(), Default::default()).unwrap();
+		s.pane_mut(id).expect("the pane").term =
+			Some(Terminal::remote(screen, Played, &stencil_term::Inbox::new()));
+	};
+	assert_eq!(told(&mut s), []);
+	feed.push(b"\x1b]7501;state=working\x07\x1b]7501;state=blocked\x07\x1b]7501;state=done\x07");
+	assert_eq!(told(&mut s), [Working, Waiting, Finished], "a whole turn in one batch");
+	// The most urgent record counts: another one, a message or a bell in the
+	// same state is no news.
+	feed.push(b"\x1b]7501;state=blocked:id=a\x07");
+	assert_eq!(told(&mut s), [Waiting]);
+	feed.push(b"\x1b]7501;state=blocked:id=b\x07\x1b]7501;state=blocked:id=b:msg=TmV4dD8=\x07\x07");
+	feed.push(b"\x1b]7501;state=working:id=c\x07");
+	assert_eq!(told(&mut s), []);
+	feed.push(b"\x1b]7501;state=clear\x07");
+	assert_eq!(told(&mut s), [Idle]);
+
+	attach(&mut s, "\x1b]7501;state=blocked\x07");
+	assert_eq!(told(&mut s), [Waiting], "it asked while the window was away");
+	attach(&mut s, "\x1b]7501;state=blocked\x07");
+	assert_eq!(told(&mut s), [], "nothing changed meanwhile");
+
+	// Asleep, on screen or out of sight, no program works or waits.
+	s.pane_mut(id).expect("the pane").hibernated = true;
+	assert_eq!(told(&mut s), [Idle]);
+	s.pane_mut(id).expect("the pane").hibernated = false;
+	assert_eq!(told(&mut s), [Waiting]);
+	let pane = s.pane_mut(id).expect("the pane");
+	pane.hibernated = true;
+	pane.term = None;
+	assert_eq!(told(&mut s), [Idle]);
+	attach(&mut s, "\x1b]7501;state=error\x07");
+	assert_eq!(told(&mut s), [Failed]);
+	s.pane_mut(id).expect("the pane").term = None;
+	assert_eq!(told(&mut s), [], "how it ended stays");
+
+	// The program exits mid-work, in a pane that stays open.
+	let pane = s.pane_mut(id).expect("the pane");
+	pane.hibernated = false;
+	let feed = stencil_term::Inbox::new();
+	feed.push(b"\x1b]7501;state=working\x07");
+	pane.term = Some(Terminal::remote(stencil_term::Screen::new(80, 24), Exiting, &feed));
+	assert_eq!(told(&mut s), [Working, Idle]);
+	assert_eq!(s.pane(id).map(|p| p.signals.status), Some(Idle));
+}
+
+#[test]
 fn an_agent_turn_ends_for_plugins_unless_a_prompt_waits_for_it() {
 	let mut s = session();
 	let agent = s.focus_id().expect("a pane");
@@ -1069,15 +1372,17 @@ fn panes_move_into_other_sessions_on_their_host_only() {
 	// Another host's session and tabs refuse it, with a toast.
 	let remote = hosts::tagged(1, 50);
 	s.spaces.push(Space {
-		id:         remote,
-		name:       String::from("far"),
-		shared_tab: None,
-		key:        webdata::space_key(),
-		locked:     false,
-		protected:  Vec::new(),
-		folded:     false,
-		note:       None,
-		park:       Park::default(),
+		id:           remote,
+		name:         String::from("far"),
+		color:        None,
+		shared_tab:   None,
+		key:          webdata::space_key(),
+		start_folder: None,
+		locked:       false,
+		protected:    Vec::new(),
+		folded:       false,
+		note:         None,
+		park:         Park::default(),
 	});
 	s.tabs
 		.push(Tab::alone(hosts::tagged(1, 51), remote, hosts::tagged(1, 52)));
@@ -1253,15 +1558,17 @@ fn moving_a_tab_rejects_missing_same_and_cross_host_destinations() {
 	let id = s.tab().unwrap().id;
 	let remote = hosts::tagged(1, 50);
 	s.spaces.push(Space {
-		id:         remote,
-		name:       String::from("remote"),
-		shared_tab: None,
-		key:        webdata::space_key(),
-		locked:     false,
-		protected:  Vec::new(),
-		folded:     false,
-		note:       None,
-		park:       Park::default(),
+		id:           remote,
+		name:         String::from("remote"),
+		color:        None,
+		shared_tab:   None,
+		key:          webdata::space_key(),
+		start_folder: None,
+		locked:       false,
+		protected:    Vec::new(),
+		folded:       false,
+		note:         None,
+		park:         Park::default(),
 	});
 	let before = s.tabs.clone();
 	assert!(!s.move_tab_to_space(id, s.space));
@@ -2228,6 +2535,18 @@ fn a_launch_never_starts_the_panes_its_daemon_runs() {
 	assert_eq!(s.pane(pane).and_then(|p| s.local_child_pid(p)), Some(12345));
 	assert!(!started(&sent));
 
+	// The program in front is the one its daemon last named; none once the
+	// pane's program exited.
+	let front = |s: &Session| s.pane(pane).and_then(|p| s.foreground_program(p));
+	assert_eq!(front(&s), None, "not told yet");
+	client.hear(Reply::Foreground { pane: native, program: Some(String::from("nvim")) });
+	assert_eq!(front(&s).as_deref(), Some("nvim"));
+	client.hear(Reply::Foreground { pane: native, program: None });
+	assert_eq!(front(&s), None, "it cannot be told");
+	client.hear(Reply::Foreground { pane: native, program: Some(String::from("sh")) });
+	client.hear(Reply::Exited { pane: native, status: 0 });
+	assert_eq!(front(&s), None, "nothing runs");
+
 	// The daemon lists the panes it runs without it: it starts here.
 	let (mut s, client, sent) = launch(PULL_LEVEL);
 	client.hear(Reply::Panes { epoch: 1, panes: Vec::new() });
@@ -2363,6 +2682,189 @@ fn a_save_in_one_window_keeps_what_another_saved() {
 	// for this reset.
 	b.set_widgets(Vec::new());
 	assert!(Settings::load().widgets.is_empty());
+}
+
+/// A window over the config directory `dir`, saving there and following its
+/// relay switch.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn relay_window(dir: &std::path::Path) -> Session {
+	// SAFETY: nextest runs each test in a process of its own; nothing
+	// else reads the environment here.
+	unsafe { std::env::set_var(crate::settings::CONFIG_DIR_ENV, dir) };
+	let mut window = Session::new(Settings::load(), PathBuf::from("/tmp"), true);
+	window.ephemeral = false;
+	window
+}
+
+/// The file's relay switch once the window's saves are on disk.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn relay_on_disk(dir: &std::path::Path) -> bool {
+	crate::settings::flush();
+	Settings::saved_relay_in(dir)
+}
+
+/// A save writes the relay switch only when this window turned it: one that
+/// has not seen another writer turn it off does not turn it on, whether the
+/// file then reads, is broken, or a symlink was moved under it.
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn a_save_leaves_the_relay_to_the_file_unless_the_window_switched_it() {
+	let dir = tempfile::tempdir().expect("a config directory");
+	let file = dir.path().join("settings.json");
+	let mut window = relay_window(dir.path());
+	assert!(window.settings.relay);
+	std::fs::write(&file, r#"{"relay":false}"#).expect("another writer");
+	window.toggle_copy_on_select();
+	assert!(!relay_on_disk(dir.path()));
+	assert!(Settings::load().copy_on_select, "the save itself landed");
+	std::fs::write(&file, "half a fi").expect("broken");
+	window.toggle_copy_on_select();
+	assert!(!relay_on_disk(dir.path()), "what cannot tell stays off");
+	// The window's own switch is saved: off, then on again.
+	std::fs::write(&file, "{}").expect("on");
+	window.settings.relay = false;
+	window.save_settings();
+	assert!(!relay_on_disk(dir.path()));
+	window.settings.relay = true;
+	window.save_settings();
+	assert!(relay_on_disk(dir.path()));
+	// A dotfile setup: the file is a symlink, its target or the link swapped.
+	#[cfg(unix)]
+	{
+		let dots = tempfile::tempdir().expect("dotfiles");
+		let target = dots.path().join("settings.json");
+		std::fs::write(&target, "{}").expect("target");
+		std::fs::remove_file(&file).expect("removed");
+		std::os::unix::fs::symlink(&target, &file).expect("linked");
+		let next = dots.path().join("next");
+		std::fs::write(&next, r#"{"relay":false}"#).expect("next");
+		std::fs::rename(&next, &target).expect("replaced at the target");
+		window.toggle_copy_on_select();
+		assert!(!relay_on_disk(dir.path()));
+		std::fs::remove_file(&file).expect("unlinked");
+		std::os::unix::fs::symlink(dots.path().join("gone"), &file).expect("linked to nothing");
+		window.toggle_copy_on_select();
+		assert!(!relay_on_disk(dir.path()), "a link to nothing tells nothing");
+	}
+}
+
+/// An open window's relay switch follows the file, and only that setting;
+/// a value that is no boolean reads as off and turning it on sticks.
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn a_windows_relay_switch_follows_the_file() {
+	let dir = tempfile::tempdir().expect("a config directory");
+	let file = dir.path().join("settings.json");
+	std::fs::write(&file, "{}").expect("settings");
+	let mut window = relay_window(dir.path());
+	// Changed after the window loaded it, before the watch.
+	std::fs::write(&file, r#"{"relay":false}"#).expect("off");
+	window.watch_relay_switch();
+	let shows = |window: &mut Session, on: bool| {
+		let deadline = Instant::now() + Duration::from_secs(20);
+		while window.settings.relay != on {
+			assert!(Instant::now() < deadline, "the window still shows relay {}", !on);
+			window.follow_relay_switch();
+			std::thread::sleep(Duration::from_millis(20));
+		}
+	};
+	shows(&mut window, false);
+	std::fs::write(&file, "{}").expect("on");
+	shows(&mut window, true);
+	std::fs::write(&file, r#"{"relay":false,"copy_on_select":true}"#).expect("off");
+	shows(&mut window, false);
+	assert!(!window.settings.copy_on_select, "nothing else is reloaded");
+	std::fs::write(&file, r#"{"relay":"false"}"#).expect("no boolean");
+	window.settings.relay = true;
+	window.save_settings();
+	assert!(relay_on_disk(dir.path()), "turning it on sticks");
+	#[cfg(unix)]
+	{
+		let dots = tempfile::tempdir().expect("dotfiles");
+		let target = dots.path().join("settings.json");
+		let next = dots.path().join("next");
+		std::fs::write(&target, "{}").expect("target");
+		std::fs::remove_file(&file).expect("removed");
+		std::os::unix::fs::symlink(&target, &file).expect("linked");
+		shows(&mut window, true);
+		// Nothing says when the watch has taken up the link: replace again
+		// until it has.
+		let deadline = Instant::now() + Duration::from_secs(20);
+		while window.settings.relay {
+			assert!(Instant::now() < deadline, "the target is not followed");
+			std::fs::write(&next, r#"{"relay":false}"#).expect("next");
+			std::fs::rename(&next, &target).expect("replaced at the target");
+			std::thread::sleep(Duration::from_millis(100));
+			window.follow_relay_switch();
+		}
+		let other = dots.path().join("other.json");
+		std::fs::write(&other, "{}").expect("other");
+		std::fs::remove_file(&file).expect("unlinked");
+		std::os::unix::fs::symlink(&other, &file).expect("linked anew");
+		shows(&mut window, true);
+	}
+}
+
+/// A write that fails says so and leaves the switch to the next one.
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn a_relay_switch_that_could_not_be_saved_goes_with_the_next_save() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().expect("a config directory");
+	std::fs::write(dir.path().join("settings.json"), "{}").expect("settings");
+	let mut window = relay_window(dir.path());
+	let writable = |on: bool| {
+		let set = |path: &std::path::Path, mode: u32| {
+			std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+				.expect("permissions");
+		};
+		set(&dir.path().join("settings.json"), if on { 0o600 } else { 0o400 });
+		set(dir.path(), if on { 0o700 } else { 0o500 });
+	};
+	writable(false);
+	window.settings.relay = false;
+	window.save_settings();
+	assert!(relay_on_disk(dir.path()), "the write failed");
+	writable(true);
+	window.settings.copy_on_select = !window.settings.copy_on_select;
+	window.save_settings();
+	assert!(!relay_on_disk(dir.path()), "the switch is not lost");
+}
+
+/// A read of the file as it was before the window's own switch, its write
+/// not landed, does not turn the switch back: here a write that failed, and
+/// the watch's first read.
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn a_read_of_the_file_before_the_windows_switch_landed_is_not_followed() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().expect("a config directory");
+	std::fs::write(dir.path().join("settings.json"), "{}").expect("settings");
+	let mut window = relay_window(dir.path());
+	let writable = |on: bool| {
+		let set = |path: &std::path::Path, mode: u32| {
+			std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+				.expect("permissions");
+		};
+		set(&dir.path().join("settings.json"), if on { 0o600 } else { 0o400 });
+		set(dir.path(), if on { 0o700 } else { 0o500 });
+	};
+	// The write cannot land: the file goes on saying on.
+	writable(false);
+	window.settings.relay = false;
+	window.save_settings();
+	assert!(relay_on_disk(dir.path()), "the write failed");
+	let (read_tx, read_rx) = flume::unbounded();
+	window.wakes.wake = stencil_thread::Wake::Channel(read_tx);
+	window.watch_relay_switch();
+	read_rx
+		.recv_timeout(Duration::from_secs(20))
+		.expect("the file is read");
+	window.follow_relay_switch();
+	assert!(!window.settings.relay, "the window shows its own switch");
+	writable(true);
 }
 
 #[test]

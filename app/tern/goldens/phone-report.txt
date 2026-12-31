@@ -1,0 +1,28 @@
+# Reports from the phone, by the drawer's search: Report performance issue starts the profile (its pill
+# under the top bar, the notice asking for the slowness in the middle), and Report issue or feature
+# request… opens the dialog, its words, image buttons and Send within the phone's width.
+size 390 844 3
+phone
+status-bar 59
+home-indicator 34
+ready
+palette "report perfor"
+wait 600
+shot phone-report-search
+key Enter
+wait 600
+freeze-anims
+shot phone-report-profiling
+thaw
+click ".tn-perf-btn[aria-label^=Cancel]"
+wait 400
+palette "report issue"
+key Enter
+wait 600
+freeze-anims
+shot phone-report-issue
+thaw
+type "Scrolling a long chat stutters."
+wait 200
+freeze-anims
+shot phone-report-issue-typed

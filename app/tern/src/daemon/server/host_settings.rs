@@ -2,12 +2,35 @@
 //! ([`crate::settings::side`]): the Settings screen of a window on another
 //! machine, showing a tab that runs here ([`Request::HostSettings`]).
 
+#[cfg(desktop)]
+use std::{sync::Arc, time::Duration};
+
 use serde_json::{Map, Value};
+#[cfg(desktop)]
+use stencil_os::watch::{FileWatch, files};
 
 #[cfg(doc)]
 use super::Request;
 use super::{Daemon, Reply};
+#[cfg(desktop)]
+use super::{Note, Notes};
 use crate::settings::{Settings, side};
+
+/// Watches the desktop daemon's live policies without reading files on its
+/// loop.
+#[cfg(desktop)]
+pub(super) fn watch(notes: &Arc<Notes>) -> Option<FileWatch> {
+	let path = crate::settings::file()?;
+	let notes = Arc::clone(notes);
+	let watch = files(Duration::from_millis(200), move |_| {
+		let (tray, sleep) = Settings::saved_host_policies();
+		notes.send(Note::HostPolicies { tray, sleep });
+	})
+	.inspect_err(|error| tracing::warn!(%error, "cannot watch the daemon's settings"))
+	.ok()?;
+	watch.add(&path);
+	Some(watch)
+}
 
 impl Daemon {
 	/// Answers client `from`'s [`Request::HostSettings`]: applies and saves

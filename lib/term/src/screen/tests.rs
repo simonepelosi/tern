@@ -293,6 +293,70 @@ fn alternate_screen_restores_the_main_screen() {
 	assert_eq!(s.cursor(), Some((1, 2)));
 }
 
+/// A lost program's full screen goes on below the shell's text: smaller
+/// sizes rewrap and scroll it instead of cutting it.
+#[test]
+fn a_lost_programs_alternate_screen_survives_smaller_sizes() {
+	let mut s = screen(10, 4, "shell\r\n$ vim");
+	s.feed(b"\x1b[?1049h\x1b[1;3r\x1b[1;1Hone\x1b[2;1Htwo\x1b[3;1Hthree\x1b[4;1Hstatus bar");
+	s.feed(b"\x1b[?2026h");
+	s.program_lost();
+	assert!(!s.alt_screen() && !s.synchronized());
+	assert_eq!(rows(&s), ["one", "two", "three", "status bar"], "it looks as it did");
+	let all = "shell\n$ vim\none\ntwo\nthree\nstatus bar\n";
+	for (cols, lines) in [(10, 2), (6, 2), (10, 4)] {
+		s.resize(cols, lines);
+		assert_eq!(s.scrollback_text(), all, "at {cols}x{lines}");
+	}
+	s.scroll_display(i32::MAX);
+	assert_eq!(text(&s, 0), "shell");
+	s.scroll_display(i32::MIN);
+	s.resize(4, 1);
+	s.resize(12, 1);
+	assert_eq!(rows(&s), ["status bar"], "a wider one still ends with the last line");
+	s.resize(12, 3);
+	assert_eq!(rows(&s), ["two", "three", "status bar"], "a taller one fills up again");
+
+	let mut s = screen(10, 4, "old\r\n\x1b[2J\x1b[Hnew");
+	s.program_lost();
+	let shown = rows(&s);
+	s.resize(10, 2);
+	s.resize(10, 4);
+	assert_eq!(rows(&s), shown, "a cleared screen stays clear");
+
+	let mut s = screen(10, 3, "shell\r\n$ \x1b[?1049h");
+	s.program_lost();
+	assert_eq!(rows(&s), ["shell", "$ ", ""], "an empty one is left");
+	assert_eq!(s.cursor(), Some((1, 2)));
+}
+
+/// A full shell row whose continuation was erased still counts as wrapped: a
+/// lost program's first row starts a line of its own below it all the same,
+/// whether that row is in the grid or has scrolled off.
+#[test]
+fn a_lost_programs_alternate_screen_never_continues_the_shells_line() {
+	for lines in [4, 1] {
+		let mut s = screen(10, lines, "1234567890 \r\x1b[K");
+		s.feed(b"\x1b[?1049h\x1b[Hone");
+		s.program_lost();
+		for cols in [10, 20, 6, 20] {
+			s.resize(cols, lines);
+			assert_eq!(s.scrollback_text(), "1234567890\none\n", "at {cols}x{lines}");
+			assert_eq!(text(&s, 0), "one", "at {cols}x{lines}");
+		}
+	}
+}
+
+/// No shell draws a lost program's prompt again: a narrower screen rewraps
+/// what was typed at it.
+#[test]
+fn a_lost_programs_prompt_rewraps() {
+	let mut s = screen(20, 4, "\x1b]133;A\x07$ \x1b]133;B\x07echo one two");
+	s.program_lost();
+	s.resize(8, 4);
+	assert_eq!(s.scrollback_text(), "$ echo one two\n");
+}
+
 #[test]
 fn counting_prompts_leaves_cold_scrollback_packed() {
 	let config = Config { scrollback_lines: 1025, ..Config::default() };

@@ -312,9 +312,9 @@ fn sync_reveals(app: &mut Tern) {
 				.text(text.text.line_to_byte(line)..at)
 				.chars()
 				.count();
-			let line = u32::try_from(line).unwrap_or(u32::MAX);
-			let col = u32::try_from(col).unwrap_or(u32::MAX);
-			handle.with_view(ui, |ui, view| view.goto(ui, &text, line, col));
+			let line = u32::try_from(line + 1).unwrap_or(u32::MAX);
+			let col = u32::try_from(col + 1).unwrap_or(u32::MAX);
+			handle.with_view(ui, |ui, view| view.goto(ui, &text, line.into(), Some(col)));
 		}
 		false
 	});

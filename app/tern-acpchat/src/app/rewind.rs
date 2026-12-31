@@ -8,8 +8,10 @@ use super::App;
 use crate::{model::Tone, transcript::Rewind};
 
 impl App {
-	/// Prefer a native cut. A whole-session fork would leak later turns into
-	/// the edited conversation, so otherwise start fresh with the prefix.
+	/// Prefer a copy the agent cuts right before the prompt: it keeps all the
+	/// agent knew then. A whole-session fork would leak later turns into the
+	/// edited conversation, so otherwise start fresh, the next prompt bringing
+	/// what the chat knows of the earlier ones.
 	pub(super) fn rewind(&mut self, entry: usize) {
 		let Some(text) = self.transcript.user_text(entry).map(str::to_owned) else {
 			return;
@@ -20,18 +22,21 @@ impl App {
 				.notice(Tone::Info, stencil_i18n::tr!("app_rewind.stop_the_turn_first").into_owned());
 			return;
 		}
-		let can_cut = (self.launch.agent.launch.supports_message_cut()
-			|| self.agent.init.as_ref().is_some_and(ext::message_cut))
-			&& self.agent.can_fork()
-			&& self.agent.caps().is_some_and(|c| c.load_session);
-		match self.transcript.rewind_point(entry, can_cut) {
+		let forks = self.agent.can_fork() && self.agent.caps().is_some_and(|c| c.load_session);
+		let cut = self
+			.launch
+			.agent
+			.launch
+			.cut()
+			.or_else(|| self.agent.init.as_ref().and_then(ext::cut));
+		match self.transcript.rewind_point(entry, forks, cut) {
 			Some(Rewind::Start) => self.new_session_with_prefix(0),
 			Some(Rewind::WithContext(keep)) => self.new_session_with_prefix(keep),
-			Some(Rewind::At(point)) => {
+			Some(Rewind::At(fork)) => {
 				let Some(id) = self.session.id.clone() else {
 					return;
 				};
-				self.fork_session(id, Some((&point, entry)));
+				self.fork_session(id, Some((&fork, entry)));
 			},
 			None => return,
 		}

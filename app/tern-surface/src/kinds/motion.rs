@@ -90,9 +90,8 @@ const LAYER_LAG_MS: [f64; 3] = [0.0, 120.0, 240.0];
 /// the paced repaint rate ([`stencil_ui::anim::Pace`]), so the mark draws
 /// on the frames endless CSS animations draw on.
 const SPINDLE_FRAMES: u32 = 36;
-/// How long each loop frame shows, ms: [`SPINDLE_MS`] over
-/// [`SPINDLE_FRAMES`] (36).
-const SPINDLE_FRAME_MS: f64 = SPINDLE_MS / 36.0;
+const SPINDLE_HZ: f64 = SPINDLE_FRAMES as f64 * 1000.0 / SPINDLE_MS;
+const SPINDLE_FRAME_MS: f64 = 1000.0 / SPINDLE_HZ;
 /// How long a running mark holds still, ms, before its frames are drawn at
 /// its own sub-pixel phase: moves in between (a rubber band, a transition,
 /// wheel steps between paints) keep the phase drawn so far.
@@ -368,23 +367,17 @@ fn indicator(ui: &mut Document, el: NodeId, style: &str) -> NodeId {
 	window
 }
 
-/// The start of a Spindle loop begun at `now`: the loop frame boundary at or
-/// before it, on the document-wide grid of [`SPINDLE_FRAME_MS`] (30 Hz), so
-/// every spinner on screen steps on the same frames as the others and as
-/// paced repaints, instead of each adding frames of its own.
-fn loop_start(now: f64) -> f64 {
-	(now / SPINDLE_FRAME_MS).floor() * SPINDLE_FRAME_MS
-}
-
 /// Appends the Spindle mark to `el`: a `span.sf-spindle` drawn by
-/// [`paint_spindle`], its loop starting on the frame grid before now
-/// ([`loop_start`]).
+/// [`paint_spindle`], starting in the current slot of the repaint grid.
 fn mark(ui: &mut Document, el: NodeId) -> NodeId {
 	let mark = ui.create(Tag::Span);
 	ui.add_class(mark, "sf-spindle");
 	ui.set_attr(mark, "aria-hidden", "true");
-	let start = loop_start(ui.now);
-	ui.set_painted(mark, Spindle { start: Cell::new(Some(start)), placed: Cell::new(None) });
+	let first_end = stencil_ui::anim::grid_after(ui.now, SPINDLE_HZ);
+	ui.set_painted(mark, Spindle {
+		first_end: Cell::new(Some(first_end)),
+		placed:    Cell::new(None),
+	});
 	ui.append(el, mark);
 	// Its repaint every loop frame records it alone.
 	ui.set_retention(mark, Retention::FRAGMENT);
@@ -393,11 +386,10 @@ fn mark(ui: &mut Document, el: NodeId) -> NodeId {
 
 /// A Spindle mark's paint state.
 struct Spindle {
-	/// When the running loop started, ms (on the frame grid, [`loop_start`]);
-	/// `None` while still.
-	start:  Cell<Option<f64>>,
+	/// End of the loop's first frame on the document grid, `None` while still.
+	first_end: Cell<Option<f64>>,
 	/// Where the running mark last painted.
-	placed: Cell<Option<Placed>>,
+	placed:    Cell<Option<Placed>>,
 }
 
 impl Painted for Spindle {
@@ -427,6 +419,23 @@ struct Placed {
 }
 
 impl Spindle {
+	/// The running frame and the document tick at which to replace it. Use
+	/// the same boundary for both: flooring `now` by the period separately
+	/// can put the start one frame early at an exact tick (e.g. 1000 ms).
+	fn frame(&self, now: f64) -> (u32, f64) {
+		let end = stencil_ui::anim::grid_after(now, SPINDLE_HZ);
+		let first = self.first_end.get().unwrap_or(end);
+		self.first_end.set(Some(first));
+		let t = (end - first).rem_euclid(SPINDLE_MS);
+		#[expect(
+			clippy::cast_possible_truncation,
+			clippy::cast_sign_loss,
+			reason = "0..=SPINDLE_FRAMES"
+		)]
+		let f = (t / SPINDLE_FRAME_MS).round() as u32;
+		(f % SPINDLE_FRAMES, end)
+	}
+
 	/// The quarter-pixel phase to draw the view box at device px `at` with,
 	/// at `now`. A still mark, and a running one at rest for [`REST_MS`],
 	/// draws at its own phase; a running one on the move keeps the phase it
@@ -456,25 +465,6 @@ impl Spindle {
 fn quarter(v: f32) -> f32 {
 	let q = ((v - v.floor()) * 4.0).round() / 4.0;
 	if q >= 1.0 { 0.0 } else { q }
-}
-
-/// The loop frame shown `elapsed` ms into a running loop: each shows for
-/// [`SPINDLE_FRAME_MS`] from its start.
-fn loop_frame(elapsed: f64) -> u32 {
-	let t = elapsed.rem_euclid(SPINDLE_MS);
-	#[expect(
-		clippy::cast_possible_truncation,
-		clippy::cast_sign_loss,
-		reason = "0..=SPINDLE_FRAMES"
-	)]
-	let f = frames_in(t) as u32;
-	f % SPINDLE_FRAMES
-}
-
-/// Whole loop frames in `elapsed` ms; one a hair short in floating point
-/// counts as reached.
-fn frames_in(elapsed: f64) -> f64 {
-	(elapsed / SPINDLE_FRAME_MS + 1e-6).floor()
 }
 
 /// The raster cache key of loop `frame` in `color` at `k` device px per user
@@ -513,14 +503,11 @@ fn paint_spindle(spindle: &Spindle, cx: &mut PaintCx<'_>) {
 		.var("--sf-spindle")
 		.is_none_or(|v| v.trim() != "still");
 	let frame = if running {
-		let t0 = spindle.start.get().unwrap_or_else(|| loop_start(cx.now));
-		spindle.start.set(Some(t0));
-		let elapsed = cx.now - t0;
-		let shown = frames_in(elapsed);
-		cx.request_frame_at((shown + 1.0).mul_add(SPINDLE_FRAME_MS, t0));
-		loop_frame(elapsed)
+		let (frame, end) = spindle.frame(cx.now);
+		cx.request_frame_at(end);
+		frame
 	} else {
-		spindle.start.set(None);
+		spindle.first_end.set(None);
 		0
 	};
 	let (vw, vh) = (SPINDLE_VIEW.w, SPINDLE_VIEW.h);
@@ -788,7 +775,15 @@ mod tests {
 	use stencil_math::Vec2;
 	use stencil_ui::color::Rgba;
 
-	use super::{REST_MS, SPINDLE_FRAMES, SPINDLE_MS, Spindle, frame_key, loop_frame, quarter};
+	use super::{REST_MS, SPINDLE_FRAMES, SPINDLE_MS, Spindle, frame_key, quarter};
+
+	#[test]
+	fn spindle_starting_on_a_tick_shows_frame_zero_and_keeps_the_grid() {
+		let spindle = Spindle { first_end: Cell::new(None), placed: Cell::new(None) };
+		assert_eq!(spindle.frame(1000.0), (0, 31_000.0 / 30.0));
+		assert_eq!(spindle.frame(1042.0), (1, 16_000.0 / 15.0));
+		assert_eq!(spindle.frame(2200.0), (0, 67_000.0 / 30.0));
+	}
 
 	/// A running mark moving by fractions of a device px (a rubber band
 	/// following wheel steps at half the paint rate) rasterizes one loop's
@@ -796,7 +791,7 @@ mod tests {
 	/// draws at its own quarter-pixel phase again.
 	#[test]
 	fn a_moving_spindle_replays_its_first_loop() {
-		let spindle = Spindle { start: Cell::new(None), placed: Cell::new(None) };
+		let spindle = Spindle { first_end: Cell::new(None), placed: Cell::new(None) };
 		let (color, k) = (Rgba([0.9, 0.9, 0.9, 1.0]), 0.25);
 		let x = 40.25;
 		let mut y = 300.5_f32;
@@ -809,7 +804,7 @@ mod tests {
 				y += 0.37;
 			}
 			let phase = spindle.phase(Vec2::new(x, y), now, true);
-			if keys.insert(frame_key(loop_frame(now), color, k, phase)) {
+			if keys.insert(frame_key(spindle.frame(now).0, color, k, phase)) {
 				if i < SPINDLE_FRAMES {
 					misses.0 += 1;
 				} else {

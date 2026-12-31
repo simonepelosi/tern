@@ -11,7 +11,8 @@
 //!
 //! A shipped build sends it too ([`sends`]): `POST
 //! {build_url}/api/products/tern/reports`, `multipart/form-data` with those
-//! three parts, with the account's access token when it has one. The build
+//! three parts, with the account's access token when it has one (a phone,
+//! where nobody signs in, sends without). The build
 //! service refuses a report with any part over its cap (413), so a report is
 //! saved within them: the user's words cut at [`MAX_MESSAGE`], the log's
 //! newest lines as many as fit [`MAX_FIELDS`] ([`fields`]), the screenshot
@@ -40,8 +41,9 @@ use stencil_encoding::hex;
 use stencil_thread::{Builder, Qos};
 use stencil_trace::crash::Snapshot;
 
-use crate::{account, crash, daemon::open::Topic, update};
+use crate::{daemon::open::Topic, service};
 
+#[cfg(desktop)]
 pub mod cli;
 
 /// `0` never sends, `1` always does (a development build too).
@@ -80,6 +82,8 @@ const MAX_FIELDS: usize = 1 << 20;
 const MAX_TRACE: u64 = 32 << 20;
 /// The `screenshot` part.
 const MAX_SCREENSHOT: usize = 8 << 20;
+/// The largest image file a screenshot is read from.
+const MAX_IMAGE: usize = 64 << 20;
 /// The most of the user's words the build service keeps; it drops the rest.
 pub(crate) const MAX_MESSAGE: usize = 16 << 10;
 /// The product the reports are about.
@@ -117,21 +121,25 @@ impl From<Topic> for Kind {
 	}
 }
 
-/// Decode a screenshot once, so the preview and the upload use the same
-/// pixels. Never forward the source file's metadata or animation frames.
+/// The screenshot in the file at `path` ([`decode_image`]).
 pub(crate) fn load_image(path: &Path) -> io::Result<stencil_image::Bitmap> {
-	use stencil_image::{Format, Limits};
-	const MAX_FILE: u64 = 64 << 20;
 	let mut bytes = Vec::new();
 	File::open(path)?
-		.take(MAX_FILE + 1)
+		.take(MAX_IMAGE as u64 + 1)
 		.read_to_end(&mut bytes)?;
-	if bytes.len() as u64 > MAX_FILE {
+	decode_image(&bytes)
+}
+
+/// Decode a screenshot once, so the preview and the upload use the same
+/// pixels. Never forward the source file's metadata or animation frames.
+pub(crate) fn decode_image(bytes: &[u8]) -> io::Result<stencil_image::Bitmap> {
+	use stencil_image::{Format, Limits};
+	if bytes.len() > MAX_IMAGE {
 		return Err(io::Error::other("Screenshot exceeds 64 MiB"));
 	}
-	let format = Format::sniff(&bytes).ok_or_else(|| io::Error::other("Unknown image format"))?;
+	let format = Format::sniff(bytes).ok_or_else(|| io::Error::other("Unknown image format"))?;
 	let limits = Limits { side: 16_384, pixels: 40_000_000 };
-	stencil_image::decode(format, &bytes, limits).map_err(io::Error::other)
+	stencil_image::decode(format, bytes, limits).map_err(io::Error::other)
 }
 
 /// A report to [`file`].
@@ -223,7 +231,7 @@ enum Sent {
 /// Whether this Tern sends its reports: [`ENV`] when set, else whether it
 /// is a shipped build.
 pub fn sends() -> bool {
-	crash::forced(std::env::var(ENV).ok().as_deref()).unwrap_or(cfg!(stencil_shipping))
+	service::forced(std::env::var(ENV).ok().as_deref()).unwrap_or(cfg!(stencil_shipping))
 }
 
 /// The reports' folder (`None` without a logs folder).
@@ -261,14 +269,15 @@ pub fn file(draft: Draft, token: impl FnOnce() -> Option<String>) -> Filed {
 	if let Err(e) = lock {
 		return Filed::Later(dir, e.to_string());
 	}
-	let agent = account::http_agent(Some(UPLOAD_TIMEOUT));
+	let agent = service::http_agent(Some(UPLOAD_TIMEOUT));
 	let sent = deliver(&agent, &url(), token().as_deref(), &dir);
 	settle(dir, sent)
 }
 
-/// Sends the pending reports shortly after a desktop window starts, once a
-/// process, on a thread of its own; `access` gets the token for them.
-pub fn start(access: account::Access) {
+/// Sends the pending reports shortly after a window starts, once a process,
+/// on a thread of its own; `token` gets the account's access token for them,
+/// if any.
+pub fn start(token: impl FnOnce() -> Option<String> + Send + 'static) {
 	static STARTED: AtomicBool = AtomicBool::new(false);
 	if STARTED.swap(true, Ordering::Relaxed) {
 		return;
@@ -279,7 +288,7 @@ pub fn start(access: account::Access) {
 			return;
 		}
 		if let Some(root) = folder() {
-			send_pending(&root, || access.token(TOKEN_WAIT).ok());
+			send_pending(&root, token);
 		}
 	});
 	if let Err(e) = spawned {
@@ -290,6 +299,7 @@ pub fn start(access: account::Access) {
 /// The first prompt of the agent Fix it starts on the performance report
 /// saved in `dir` (a development build's toast, `view::report`), working
 /// in Tern's checkout.
+#[cfg(desktop)]
 pub fn fix_prompt(dir: &Path) -> String {
 	format!(
 		"Tern was slow while I recorded a performance report, saved in {dir}: {TRACE} is a gzipped \
@@ -303,7 +313,7 @@ pub fn fix_prompt(dir: &Path) -> String {
 
 /// The build service's report intake.
 fn url() -> String {
-	format!("{}/api/products/{PRODUCT}/reports", update::build_url())
+	format!("{}/api/products/{PRODUCT}/reports", service::build_url())
 }
 
 /// Writes `draft` into a new folder of `root` (`<time>-<kind>`), its
@@ -461,7 +471,7 @@ fn prune(root: &Path, keep: usize) {
 }
 
 /// Sends up to [`PER_RUN`] pending reports of `root`, newest first,
-/// stopping at the first that stays ([`crash::keep`]). Leaves them to a
+/// stopping at the first that stays ([`service::keep`]). Leaves them to a
 /// sender already running; `token` is asked once, when there are reports.
 fn send_pending(root: &Path, token: impl FnOnce() -> Option<String>) {
 	let Ok(lock) = File::create(root.join(LOCK)) else {
@@ -477,7 +487,7 @@ fn send_pending(root: &Path, token: impl FnOnce() -> Option<String>) {
 	reports.reverse();
 	let token = token();
 	let url = url();
-	let agent = account::http_agent(Some(UPLOAD_TIMEOUT));
+	let agent = service::http_agent(Some(UPLOAD_TIMEOUT));
 	for dir in reports.into_iter().take(PER_RUN) {
 		let sent = deliver(&agent, &url, token.as_deref(), &dir);
 		if matches!(settle(dir, sent), Filed::Later(..)) {
@@ -550,13 +560,13 @@ fn settle(dir: PathBuf, sent: Sent) -> Filed {
 			let _ = fs::remove_file(dir.join(PENDING));
 			return Filed::Lost(e.to_string());
 		},
-		Sent::Answered { status, .. } if crash::keep(Some(status)) => {
+		Sent::Answered { status, .. } if service::keep(Some(status)) => {
 			tracing::info!(report = %name, status, "report not sent; kept for later");
 			return Filed::Later(
 				dir,
 				stencil_i18n::tr!(
 					"cli.report.answered",
-					value_1 = stencil_i18n::Arg::display(&(update::build_url())),
+					value_1 = stencil_i18n::Arg::display(&(service::build_url())),
 					status = stencil_i18n::Arg::display(&status),
 				),
 			);

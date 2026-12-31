@@ -29,38 +29,17 @@ use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 use objc2_foundation::{
 	MainThreadMarker, NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
 	NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSProcessInfo, NSRect, NSSize,
-	NSString, ns_string,
+	ns_string,
 };
 use objc2_io_kit::{
 	IOObjectRelease, IORegistryEntryCreateCFProperty, IOServiceGetMatchingService,
 	IOServiceMatching, kIOMainPortDefault,
 };
 use stencil_color::Rgba;
+use stencil_os::sleep::{AssertionKind, SleepInhibitor, assert_idle};
 
 use super::{secure_input, view::StencilView, window};
 use crate::{DVec2, Display, Event, KeepAwake, PowerEvent, dispatch::contain};
-
-/// `IOPMAssertionID`.
-type AssertionId = u32;
-
-/// `kIOPMAssertionLevelOn`.
-const ASSERTION_LEVEL_ON: u32 = 255;
-/// `kIOReturnSuccess`.
-const IO_RETURN_SUCCESS: i32 = 0;
-
-#[link(name = "IOKit", kind = "framework")]
-unsafe extern "C" {
-	/// Creates a power assertion of `kind` (a `CFString` assertion type)
-	/// named `name` (a `CFString` shown by `pmset -g assertions`).
-	fn IOPMAssertionCreateWithName(
-		kind: *const c_void,
-		level: u32,
-		name: *const c_void,
-		id: *mut AssertionId,
-	) -> i32;
-	/// Releases a power assertion.
-	fn IOPMAssertionRelease(id: AssertionId) -> i32;
-}
 
 /// A window's power assertion.
 struct Assertion {
@@ -68,8 +47,8 @@ struct Assertion {
 	owner: usize,
 	/// What it keeps awake.
 	keep:  KeepAwake,
-	/// `IOKit`'s id.
-	id:    AssertionId,
+	/// Released when the window stops asking for it.
+	_held: SleepInhibitor,
 }
 
 thread_local! {
@@ -394,12 +373,18 @@ pub fn prevent_sleep(owner: &StencilView, keep: Option<KeepAwake>) {
 			if Some(awake[index].keep) == keep {
 				return;
 			}
-			release(awake.swap_remove(index).id);
+			awake.swap_remove(index);
 		}
-		if let Some(keep) = keep
-			&& let Some(id) = create(keep)
-		{
-			awake.push(Assertion { owner, keep, id });
+		if let Some(keep) = keep {
+			let kind = match keep {
+				KeepAwake::System => AssertionKind::System,
+				KeepAwake::Display => AssertionKind::Display,
+			};
+			let name = NSProcessInfo::processInfo().processName();
+			match assert_idle(kind, &name) {
+				Ok(held) => awake.push(Assertion { owner, keep, _held: held }),
+				Err(error) => tracing::warn!(%error, "cannot create the power assertion"),
+			}
 		}
 	});
 }
@@ -407,37 +392,4 @@ pub fn prevent_sleep(owner: &StencilView, keep: Option<KeepAwake>) {
 /// Releases `owner`'s power assertion (its window is closing).
 pub fn window_closed(owner: &StencilView) {
 	prevent_sleep(owner, None);
-}
-
-/// Creates a `PreventUserIdleSystemSleep` or `PreventUserIdleDisplaySleep`
-/// assertion named after the process; `None` if `IOKit` refused.
-fn create(keep: KeepAwake) -> Option<AssertionId> {
-	let kind = NSString::from_str(match keep {
-		KeepAwake::System => "PreventUserIdleSystemSleep",
-		KeepAwake::Display => "PreventUserIdleDisplaySleep",
-	});
-	let name = NSProcessInfo::processInfo().processName();
-	let mut id = 0;
-	// SAFETY: `NSString` is toll-free bridged to `CFString`; both strings
-	// outlive the call and `id` is a valid out-pointer.
-	let status = unsafe {
-		IOPMAssertionCreateWithName(
-			ptr::from_ref::<NSString>(&kind).cast(),
-			ASSERTION_LEVEL_ON,
-			ptr::from_ref::<NSString>(&name).cast(),
-			&mut id,
-		)
-	};
-	if status != IO_RETURN_SUCCESS {
-		tracing::warn!(status, "cannot create the power assertion");
-		return None;
-	}
-	Some(id)
-}
-
-/// Releases a power assertion.
-fn release(id: AssertionId) {
-	// SAFETY: `id` came from `IOPMAssertionCreateWithName` and is released
-	// once (its entry just left `AWAKE`).
-	unsafe { IOPMAssertionRelease(id) };
 }

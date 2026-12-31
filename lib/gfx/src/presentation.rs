@@ -124,6 +124,13 @@ impl DisplayMonitor {
 	pub fn shown(&self, frame: usize, at: f64) -> Option<ShownCounters> {
 		self.inner.lock().finish(frame, at)
 	}
+
+	/// Leaves frame `frame` out of the measurements: nothing tells whether
+	/// it was shown.
+	#[cfg(target_os = "macos")]
+	pub(crate) fn forget(&self, frame: usize) {
+		self.inner.lock().pending.retain(|p| p.0 != frame);
+	}
 }
 
 impl Measurements {

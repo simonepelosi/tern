@@ -396,7 +396,8 @@ pub struct BlockType {
 	pub icon:       String,
 	/// File-name globs it opens ("Open with <title>").
 	pub files:      Vec<String>,
-	/// Whether the palette offers "New <title> block".
+	/// Whether the palette offers "New <title> block", and the chooser and the
+	/// phone's New list it.
 	pub palette:    bool,
 	/// Whether the block has its tab to itself: it opens in a tab of its
 	/// own and never splits, floats or shares that tab (older catalogs

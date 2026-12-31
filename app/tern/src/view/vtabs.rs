@@ -53,7 +53,8 @@
 //! session's on the same host, and dragging a
 //! group's head moves the whole session among its host's: the switcher
 //! order, which restarts keep ([`super::tabdrag`]). ⌥↑↓ on a focused head
-//! moves its session too.
+//! moves its session too. Grouped by session, a pane dropped on the list's
+//! empty space gets a new tab in the session it was dropped on ([`landing`]).
 //!
 //! Switching animates FLIP-style: every tab measures where it was, the
 //! chrome switches, and each tab travels from its old place into its new
@@ -163,6 +164,8 @@ struct Row {
 	color:  Option<TabColor>,
 	/// Its resource limits (a gauge shows while it has any).
 	limits: Limits,
+	/// Its alerts are muted (a crossed bell shows).
+	muted:  bool,
 	/// Filter hits in the title.
 	hits:   Vec<usize>,
 	/// The active tab of the current session.
@@ -207,6 +210,8 @@ struct Group {
 	icon:    Option<Icon>,
 	/// Its name.
 	name:    String,
+	/// Its color label (session groups only).
+	color:   Option<TabColor>,
 	/// What its name abbreviates.
 	full:    Option<String>,
 	/// The current session, or the group holding the active tab.
@@ -224,6 +229,9 @@ struct Group {
 pub struct Vtabs {
 	/// The list owns keyboard navigation, drag and row reconciliation.
 	list:  NodeId,
+	/// Holds the filter row and, above it, the Restart to update and Send to
+	/// cloud buttons.
+	foot:  NodeId,
 	/// The field's kit handle supplies value, focus and clear.
 	field: Option<FieldHandle>,
 	/// Where each tab is listed, while the list derives it.
@@ -344,6 +352,7 @@ pub fn mount_list(app: &mut Tern, side: NodeId) {
 	let ghosts = ui!(retain ui, side => <div class="tn-vt tn-vt-ghosts" aria-hidden="true"/>);
 	ui.attach_component_sheets(ghosts, "tn-vt-ghosts", &[tabbar::TABS]);
 	tabdrag::attach(ui, list, List::Vertical);
+	panedrag::attach_empty(ui, list, landing);
 	ui.on_event(list, EventKind::Wheel, wheel);
 	// The changes held back while the list was pointed at show together.
 	for kind in [EventKind::PointerLeave, EventKind::FocusOut] {
@@ -362,12 +371,42 @@ pub fn let_go(app: &mut Tern) {
 	}
 }
 
+/// Where `pane` dropped at `ev` on the list's empty space lands: the session
+/// around the pointer, else (between sessions, below the last) the nearest
+/// one above on the pane's host, as a pane cannot move to another. Nowhere
+/// while the list is grouped another way: its groups are no sessions.
+fn landing(doc: &Document, ev: &Event, pane: u64) -> Option<panedrag::Landing> {
+	let list = ev.current;
+	let entry = doc
+		.inclusive_ancestors(ev.target)
+		.find(|&n| doc.parent(n) == Some(list));
+	let (space, group) = match entry {
+		Some(entry) => sessions(doc, list).find(|(_, group)| group.root == entry),
+		None => sessions(doc, list)
+			.filter(|&(space, group)| {
+				let at = doc.rect_now(group.root).raw();
+				// The filter hides groups without hits: they have no box.
+				host_of(space) == host_of(pane) && at.h > 0.0 && at.y <= ev.y
+			})
+			.last(),
+	}?;
+	Some(panedrag::Landing { space: Some(space), lit: Some(group.head) })
+}
+
+/// The sidebar's foot. Restart to update and Send to cloud go above its
+/// filter row, so the filter doesn't move when they appear.
+pub const fn foot(app: &Tern) -> NodeId {
+	app.vtabs.foot
+}
+
 /// Mounts the filter row into the sidebar: the field, and a Preferences
-/// gear before it that only the studio layout shows.
-pub fn mount_filter(app: &mut Tern, side: NodeId) {
+/// gear before it that only the studio layout shows. Returns the field's
+/// place in the row.
+pub fn mount_filter(app: &mut Tern, side: NodeId) -> NodeId {
 	let ui = &mut app.ui;
 	let mut field_slot = None;
-	let root = ui!(retain ui, side =>
+	let foot = ui!(retain ui, side => <div class="tn-vt-foot"/>);
+	let root = ui!(retain ui, foot =>
 		<div class="tn-vt-find">
 			<button class="icon-btn tn-vt-gear" title={super::commands::Command::Preferences.title()} aria-label={stencil_i18n::tr!("core.vtabs.preferences")}
 				on:click={|doc, _| super::defer(doc, |app| super::prefs::open(app, None))}><i:gear/></button>
@@ -377,11 +416,12 @@ pub fn mount_filter(app: &mut Tern, side: NodeId) {
 					let button = ev.current;
 					super::defer(doc, move |app| {
 						let items = arrange_items(app);
-						super::menus::toggle_above(app, button, Menu::default().items(items));
+						super::menus::toggle_above(app, button, Menu::default().items(items), false);
 					});
 				}}><i:list-tree/></button>
 		</div>
 	);
+	ui.attach_component_sheets(foot, "tn-vt-foot", &[tabbar::TABS]);
 	ui.attach_component_sheets(root, "tn-vt-find", &[tabbar::TABS]);
 	let field_host = field_slot.expect("mounted filter field slot");
 	let search = SearchField::default()
@@ -409,6 +449,8 @@ pub fn mount_filter(app: &mut Tern, side: NodeId) {
 		}
 	});
 	app.vtabs.field = Some(field);
+	app.vtabs.foot = foot;
+	field_host
 }
 
 /// With [`Settings::wheel_tabs`](crate::settings::Settings) on, a wheel
@@ -816,6 +858,7 @@ fn groups(
 						title: option.label,
 						color: tab.color,
 						limits: tab.limits,
+						muted: s.inbox.muted(tab.id),
 						hits,
 						on: shown(i),
 						picked: picked.contains(&tab.id),
@@ -828,12 +871,16 @@ fn groups(
 					})
 				})
 				.collect();
+			let color = session
+				.and_then(|space| s.space_of(space))
+				.and_then(|sp| sp.color);
 			let keep = query.is_empty() || !rows.is_empty();
 			keep.then(|| Group {
 				folded: query.is_empty() && s.group_folded(&group.key),
 				key: group.key,
 				icon: group.icon,
 				name: group.name,
+				color,
 				full: group.full,
 				current,
 				rows,
@@ -864,7 +911,7 @@ fn sync(app: &mut Tern) {
 	app.ui.toggle_class(html, "tabs-v", vertical);
 	app.ui.toggle_class(html, "tabs-h", !vertical);
 	if was_vertical != vertical {
-		// Toggle Sidebar claims its keys only in the vertical layout.
+		// Toggle Sidebar claims its keys only with a tab column.
 		super::keys::refresh_editor_keys(app);
 	}
 	if !vertical {
@@ -1133,6 +1180,7 @@ fn patch_row(doc: &mut Document, root: NodeId, row: &Row) {
 		labels:  &row.labels,
 		color:   row.color,
 		limits:  &row.limits,
+		muted:   row.muted,
 		deck:    &row.deck,
 		on:      row.on,
 		picked:  row.picked,
@@ -1192,6 +1240,11 @@ fn mount_session(ui: &mut Document, parent: NodeId, group: &Group, space: u64) -
 			&stencil_i18n::tr!("core.vtabs.new_tab_in_this_session"),
 		))
 		.mount(ui, parent);
+	let dot = ui.create(Tag::Span);
+	ui.add_class(dot, "tn-tc");
+	ui.set_attr(dot, "part", "tc");
+	ui.set_attr(dot, "aria-hidden", "true");
+	ui.insert_before(h.head, dot, Some(h.label));
 	ui.set_state(h.root, Mounted(group.key.clone()));
 	ui.attach_component_sheets(h.items, "tn-vt-items", &[tabbar::TABS]);
 	ui.on_action::<NavGroupAction>(h.root, move |doc, action| {
@@ -1204,7 +1257,9 @@ fn mount_session(ui: &mut Document, parent: NodeId, group: &Group, space: u64) -
 				if space != app.session.space {
 					app.session.switch_space(space);
 				}
-				super::commands::Command::NewTab.run(app);
+				if space == app.session.space {
+					super::commands::Command::NewTab.run(app);
+				}
 			},
 			NavGroupAction::Toggle(folded) => app.session.set_folded(space, folded),
 		});
@@ -1235,6 +1290,11 @@ fn patch_entry(ui: &mut Document, root: NodeId, entry: &Entry<'_>) {
 			let h = *ui.component_state::<NavGroup>(root).expect("session group");
 			ui.toggle_class(root, "g-sp-cur", group.current);
 			ui.toggle_class(root, "g-sp", !group.current);
+			match group.color {
+				Some(color) => ui.patch_attr(root, "data-sc-g", color.key()),
+				None => ui.remove_attr(root, "data-sc-g"),
+			}
+			tabbar::color(ui, h.head, group.color);
 			if ui.text_content(h.label) != group.name {
 				ui.set_text(h.label, &group.name);
 			}

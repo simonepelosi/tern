@@ -18,7 +18,8 @@
 //! - [`rendered`]: a Markdown file's change drawn as documents, its changed
 //!   blocks and words marked (Rendered Markdown), in place of the rows.
 //! - [`minimap`]: the shared overlay scrollbar (`.kit-bar`) over the rows,
-//!   carrying find-hit marks while searching.
+//!   carrying find-hit marks while searching and change bands while every
+//!   unchanged line shows.
 //! - [`history`]: the file's commits (History mode).
 //! - [`phone`]: the page it is on the phone: one control row, a pinned hunk bar
 //!   and a floating thumb bar instead of the header and the floating
@@ -124,6 +125,8 @@ pub struct Diff {
 	open:     bool,
 	/// Row state.
 	body:     body::Body,
+	/// What the scrollbar's change bands stand for.
+	bands:    Vec<minimap::Band>,
 	/// History list state.
 	history:  history::History,
 	/// Uploaded image previews.
@@ -204,7 +207,7 @@ pub fn mount(app: &mut Tern, id: u64) {
 				</div>
 			</div>
 			<div class="kd-foot"/>
-			<div ref={&mut cmt} class="kd-cmt"/>
+			<div ref={&mut cmt} class="cmt"/>
 		</div>
 	);
 	let scrollbar = Scrollbar::attach(ui, view, scroll)
@@ -399,9 +402,20 @@ pub fn sync(app: &mut Tern, id: u64) {
 	}
 	head::sync(app, id);
 	history::sync(app, id);
+	let before = unfolded(app, id);
 	body::sync(app, id);
+	if unfolded(app, id) != before {
+		// The header's toggle follows the rows.
+		head::sync(app, id);
+	}
 	head::sync_bar(app, id);
 	phone::sync_pin(app, id);
+}
+
+/// Whether block `id`'s rows show every unchanged line of their diff; `None`
+/// when there is none to reveal.
+fn unfolded(app: &Tern, id: u64) -> Option<bool> {
+	surface(app, id)?.body.unfolded()
 }
 
 /// Gives block `id`'s rows the keys (a review's focus home).

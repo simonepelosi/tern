@@ -110,22 +110,36 @@ impl Origin {
 	}
 }
 
+/// The package manager whose own folders hold `real` (a program's path,
+/// links resolved): a Nix or Guix store, Homebrew's `Cellar`, mise's
+/// installs or a `node_modules`. Stricter than [`Origin::classify`], which
+/// also goes by the folders package managers link programs into. Tern's
+/// updater leaves such a copy of Tern alone ([`crate::update::Install`]).
+pub fn packager(real: &Path) -> Option<Origin> {
+	let text = real.to_string_lossy().replace('\\', "/");
+	if text.starts_with("/nix/store/") || text.starts_with("/gnu/store/") {
+		Some(Origin::NixStore)
+	} else if text.contains("/Cellar/") {
+		Some(Origin::Homebrew)
+	} else if text.contains("/mise/installs/") {
+		Some(Origin::Mise)
+	} else if real
+		.components()
+		.any(|part| part.as_os_str() == "node_modules")
+	{
+		Some(Origin::Npm)
+	} else {
+		None
+	}
+}
+
 /// The source checkout `real` (an omp's path, links resolved) runs from: the
 /// nearest folder above it holding `.git` (a folder, or a worktree's file),
 /// below `home` (a dotfiles repository in the home folder holds every
 /// binary under it, and isn't omp's). `None` for anything a package manager
-/// put there: a path through `node_modules`, a Nix or Guix store,
-/// Homebrew's `Cellar` or mise's installs, whatever repository holds them.
+/// put there ([`packager`]), whatever repository holds it.
 pub fn checkout(real: &Path, home: &Path) -> Option<PathBuf> {
-	let text = real.to_string_lossy().replace('\\', "/");
-	let packaged = real
-		.components()
-		.any(|part| part.as_os_str() == "node_modules")
-		|| text.starts_with("/nix/store/")
-		|| text.starts_with("/gnu/store/")
-		|| text.contains("/Cellar/")
-		|| text.contains("/mise/installs/");
-	if packaged {
+	if packager(real).is_some() {
 		return None;
 	}
 	real
