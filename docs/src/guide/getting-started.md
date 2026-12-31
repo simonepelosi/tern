@@ -64,6 +64,33 @@ iPhone, iPad and Android are also on
 - **Phones and tablets:** see [Tern on iPhone, iPad and
   Android](../guides/mobile.md).
 
+### Nix
+
+On Linux (x86-64, ARM64) and Apple silicon macOS, the repository's flake
+compiles Tern on your machine. Name the release to install:
+
+```sh
+nix profile install github:stencil-hq/tern/v<version>
+```
+
+or add it to your own flake:
+
+```nix
+{
+  inputs.tern.url = "github:stencil-hq/tern/v<version>";
+}
+```
+
+```nix
+{
+  environment.systemPackages = [ inputs.tern.packages.${pkgs.stdenv.hostPlatform.system}.tern ];
+}
+```
+
+Releases after 1.0.8 have the flake. Without a version, Nix builds the newest
+development code instead. A Tern that Nix installed doesn't update itself:
+update it with Nix.
+
 ### Check your copy
 
 Tern's official desktop sources are [stencil.so/tern](https://stencil.so/tern),
@@ -116,10 +143,6 @@ automatically** on, Tern checks every hour, downloads new builds in the
 background and installs them when you quit. **Check for updates** checks
 now, and **Restart to update** installs a downloaded build at once. On
 macOS and Linux your programs keep running across the update.
-
-A Tern that mise installed, or Homebrew on Linux, doesn't update itself, so
-a version you pinned stays the one you run. Settings › General says so;
-update it with the package manager.
 
 Tern keeps the version an update replaced. If the new one misbehaves,
 **Go back to <version>** beside **Check for updates** (or **Go back to the

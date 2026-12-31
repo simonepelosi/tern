@@ -632,8 +632,8 @@ fn leave_pending(app: &Tern) {
 
 /// Starts what one window carries: the updater, the report senders
 /// and the tool managers. The first window of a launch
-/// does once it can be woken, and the window that takes over from it
-/// ([`inherit`]).
+/// does once it takes input (`window::start_services`), and the window that
+/// takes over from it ([`inherit`]).
 #[cfg(desktop)]
 pub(super) fn carry(app: &mut Tern) {
 	use super::services::Capability;
@@ -1598,6 +1598,12 @@ fn open_windows(app: &mut Tern, host: &mut Host) {
 		|| app.daemon_ux.probe.is_some()
 		|| (!app.session.attached() && !app.windows.reopens.is_empty())
 	{
+		return;
+	}
+	// They share this window's account ([`super::account::share`]), whose
+	// worker starts with the launch's services.
+	#[cfg(desktop)]
+	if app.launch.services_due {
 		return;
 	}
 	while let Some((key, action)) = next_open(app) {

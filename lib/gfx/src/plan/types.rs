@@ -129,9 +129,9 @@ pub(super) const fn opacity_of(layer: &Layer) -> f32 {
 /// frame (from its own draws, rasters already cached and canvases it
 /// composites 1:1 at the top level) keeps it; while the recording and the
 /// view stay, a frame where only what those canvases show changed, or only
-/// the opacity of slotted layers composited at the top level, patches the
-/// items and composites the plan recorded for them instead of planning
-/// again: all a new plan would change.
+/// the opacity of slotted layers composited at the top level or, by whole
+/// texels, their place, patches the items and composites the plan recorded
+/// for them instead of planning again: all a new plan would change.
 #[derive(Debug, Default)]
 pub struct Replay {
 	/// The last plan can be replayed.

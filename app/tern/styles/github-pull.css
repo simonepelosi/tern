@@ -1002,6 +1002,26 @@
 			column-gap: 10px;
 		}
 	}
+	@container gh (width < 640px) {
+		.gh-mb-row {
+			flex-wrap: wrap;
+			row-gap: 8px;
+		}
+		.gh-mb-text {
+			flex: 1 1 160px;
+		}
+		.gh-pv-meta > .btn,
+		.gh-mb-btn {
+			max-width: 100%;
+			min-width: 0;
+			overflow: hidden;
+		}
+		.gh-pv-meta > .btn > span,
+		.gh-mb-btn > span {
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+	}
 }
 
 @keyframes ghpSpin {

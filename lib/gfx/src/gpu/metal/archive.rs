@@ -50,10 +50,134 @@ use objc2_metal::{
 	MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLDevice, MTLLanguageVersion, MTLPipelineOption,
 	MTLRenderPipelineDescriptor, MTLRenderPipelineState,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use super::Obj;
 use crate::gpu::cache::{self, Key};
+
+/// Tracks in-flight [`Archive::save`] calls so a normal process exit
+/// (`atexit`) waits for them to finish or removes their crash marks on
+/// timeout without masking real Metal driver crashes (which skip `atexit`).
+struct SaveTracker {
+	exiting: AtomicBool,
+	state:   Mutex<ActiveSaves>,
+	done:    Condvar,
+}
+
+/// Locked state of [`SaveTracker`].
+struct ActiveSaves {
+	exiting:   bool,
+	timed_out: bool,
+	next_id:   u64,
+	active:    Vec<(u64, PathBuf, PathBuf)>,
+}
+
+/// RAII registration of one active archive write in [`SaveTracker`].
+struct SaveGuard<'a> {
+	tracker: &'a SaveTracker,
+	id:      u64,
+}
+
+impl Drop for SaveGuard<'_> {
+	fn drop(&mut self) {
+		let mut state = self.tracker.state.lock();
+		state.active.retain(|(id, ..)| *id != self.id);
+		if state.active.is_empty() {
+			self.tracker.done.notify_all();
+		}
+	}
+}
+
+impl SaveTracker {
+	const fn new() -> Self {
+		Self {
+			exiting: AtomicBool::new(false),
+			state:   Mutex::new(ActiveSaves {
+				exiting:   false,
+				timed_out: false,
+				next_id:   0,
+				active:    Vec::new(),
+			}),
+			done:    Condvar::new(),
+		}
+	}
+
+	fn is_exiting(&self) -> bool {
+		self.exiting.load(Ordering::Acquire)
+	}
+
+	fn timed_out(&self) -> bool {
+		self.state.lock().timed_out
+	}
+
+	/// Creates `mark` and registers an active write unless the process is
+	/// already exiting. Creating the mark under the lock guarantees no save
+	/// thread can write a mark after [`Self::settle_at_exit`] has started and
+	/// cleaned up stale marks.
+	fn begin(&self, mark: &Path, tmp: &Path) -> Result<Option<SaveGuard<'_>>, String> {
+		let mut state = self.state.lock();
+		if state.exiting {
+			return Ok(None);
+		}
+		std::fs::write(mark, []).map_err(|error| error.to_string())?;
+		state.next_id += 1;
+		let id = state.next_id;
+		state
+			.active
+			.push((id, mark.to_path_buf(), tmp.to_path_buf()));
+		Ok(Some(SaveGuard { tracker: self, id }))
+	}
+
+	/// Marks the process as exiting so no new archive saves start while
+	/// `done::settle_at_exit` drains in-flight GPU work.
+	fn begin_exit(&self) {
+		self.exiting.store(true, Ordering::Release);
+		self.state.lock().exiting = true;
+	}
+
+	/// Blocks new saves and waits up to `deadline` for in-flight saves to
+	/// finish. Any save still running past `deadline` has its mark and temp
+	/// file removed so a normal exit never poisons future launches.
+	fn settle_at_exit(&self, deadline: Instant) {
+		self.exiting.store(true, Ordering::Release);
+		let mut state = self.state.lock();
+		state.exiting = true;
+		while !state.active.is_empty() {
+			if self.done.wait_until(&mut state, deadline).timed_out() {
+				break;
+			}
+		}
+		if state.active.is_empty() {
+			return;
+		}
+		state.timed_out = true;
+		let stale: Vec<(PathBuf, PathBuf)> = state
+			.active
+			.iter()
+			.map(|(_, mark, tmp)| (mark.clone(), tmp.clone()))
+			.collect();
+		drop(state);
+		for (mark, tmp) in stale {
+			let _ = std::fs::remove_file(mark);
+			let _ = std::fs::remove_file(tmp);
+		}
+	}
+}
+
+/// Process-wide tracker for active Metal binary archive writes.
+static SAVES: SaveTracker = SaveTracker::new();
+
+/// Marks the process as exiting so no new Metal binary archive writes start
+/// while in-flight GPU work drains at exit (`atexit`).
+pub(super) fn begin_exit() {
+	SAVES.begin_exit();
+}
+
+/// Waits, up to `deadline`, for any in-flight Metal binary archive write to
+/// finish before normal process exit (`atexit`).
+pub(super) fn settle_at_exit(deadline: Instant) {
+	SAVES.settle_at_exit(deadline);
+}
 
 /// Bumped when what the backend puts in an archive changes in a way Metal
 /// would not notice.
@@ -415,7 +539,8 @@ impl Archive {
 		if due.log {
 			self.log();
 		}
-		if !due.save || !self.writes || self.saving.swap(true, Ordering::AcqRel) {
+		if !due.save || !self.writes || SAVES.is_exiting() || self.saving.swap(true, Ordering::AcqRel)
+		{
 			return;
 		}
 		settle.saving(missed);
@@ -448,21 +573,24 @@ impl Archive {
 	/// ([`Self::mark`]); a failure is logged and the pipelines are compiled
 	/// again next launch.
 	fn save(&self) {
-		if !self.writes {
+		if !self.writes || SAVES.is_exiting() {
 			return;
 		}
+		super::done::ensure_exit_hook();
 		let _span = tracing::debug_span!("metal_binary_archive_save").entered();
 		let tmp = self
 			.path
 			.with_extension(format!("{}.tmp", std::process::id()));
-		let write = || -> Result<u64, String> {
+		let write = || -> Result<Option<u64>, String> {
 			if let Some(dir) = self.path.parent() {
 				std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
 			}
 			let _ = std::fs::remove_file(&tmp);
 			let url =
 				NSURL::from_file_path(&tmp).ok_or_else(|| "no file URL for the archive".to_owned())?;
-			std::fs::write(&self.mark, []).map_err(|error| error.to_string())?;
+			let Some(_guard) = SAVES.begin(&self.mark, &tmp)? else {
+				return Ok(None);
+			};
 			// Flush any descriptors queued by recent compiles before writing,
 			// keeping a single write-lock acquisition through serialization.
 			let serialized = {
@@ -476,8 +604,17 @@ impl Archive {
 				}
 				self.raw.serializeToURL_error(&url)
 			};
-			// Metal returned: the next launch may write again.
-			std::fs::remove_file(&self.mark).map_err(|error| error.to_string())?;
+			// Metal returned: the next launch may write again. `NotFound` can
+			// happen if `settle_at_exit` already timed out and cleaned up.
+			if let Err(error) = std::fs::remove_file(&self.mark)
+				&& error.kind() != std::io::ErrorKind::NotFound
+			{
+				return Err(error.to_string());
+			}
+			if SAVES.timed_out() {
+				let _ = std::fs::remove_file(&tmp);
+				return Ok(None);
+			}
 			serialized.map_err(|error| error.localizedDescription().to_string())?;
 			let bytes = std::fs::metadata(&tmp)
 				.map_err(|error| error.to_string())?
@@ -486,14 +623,18 @@ impl Archive {
 				return Err(format!("{bytes} bytes, past the {MAX_BYTES} kept"));
 			}
 			std::fs::rename(&tmp, &self.path).map_err(|error| error.to_string())?;
-			Ok(bytes)
+			Ok(Some(bytes))
 		};
 		match write() {
-			Ok(bytes) => tracing::info!(
+			Ok(Some(bytes)) => tracing::info!(
 				bytes,
 				added = self.added.load(Ordering::Relaxed),
 				path = %self.path.display(),
 				"metal binary archive kept"
+			),
+			Ok(None) => tracing::debug!(
+				path = %self.path.display(),
+				"metal binary archive save skipped during process exit"
 			),
 			Err(error) => {
 				let _ = std::fs::remove_file(&tmp);
@@ -525,6 +666,13 @@ impl Drop for Archive {
 			);
 			return;
 		}
+		if SAVES.is_exiting() {
+			tracing::debug!(
+				path = %self.path.display(),
+				"metal binary archive save skipped during process exit"
+			);
+			return;
+		}
 		autoreleasepool(|_| self.save());
 	}
 }
@@ -549,7 +697,7 @@ mod tests {
 	};
 	use stencil_thread::{Builder, Qos};
 
-	use super::{Archive, Due, Identity, Obj, STABLE_SUBMITS, Settle, kept};
+	use super::{Archive, Due, Identity, Obj, STABLE_SUBMITS, SaveTracker, Settle, kept};
 
 	const IDLE: Due = Due { log: false, save: false };
 
@@ -736,5 +884,52 @@ mod tests {
 		std::fs::write(&path, [7; 17]).unwrap();
 		assert_eq!(kept(&path, 16), None, "too large");
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn normal_exit_waits_for_in_flight_archive_save_and_cleans_mark_on_timeout() {
+		let dir = tempfile::tempdir().unwrap();
+		let mark = dir.path().join("archive.mtlar.mark");
+		let tmp = dir.path().join("archive.tmp");
+
+		// 1. A save that finishes before the exit deadline completes and removes
+		//    its mark; calling `begin_exit` blocks new saves immediately while
+		//    letting the already-active save finish before `settle_at_exit`.
+		let tracker = SaveTracker::new();
+		std::fs::write(&tmp, [1, 2, 3]).unwrap();
+		let guard = tracker
+			.begin(&mark, &tmp)
+			.unwrap()
+			.expect("not exiting yet");
+		assert!(mark.exists());
+		tracker.begin_exit();
+		assert!(tracker.is_exiting());
+		assert!(tracker.begin(&mark, &tmp).unwrap().is_none(), "no new save starts after begin_exit");
+		std::thread::scope(|scope| {
+			Builder::new("metal-archive-exit-test", Qos::User)
+				.spawn_scoped(scope, || {
+					std::thread::sleep(Duration::from_millis(20));
+					std::fs::remove_file(&mark).unwrap();
+					drop(guard);
+				})
+				.unwrap();
+			tracker.settle_at_exit(std::time::Instant::now() + Duration::from_secs(2));
+		});
+		assert!(!mark.exists(), "mark removed by finished save");
+		assert!(tmp.exists(), "in-time save was not cancelled");
+		assert!(!tracker.timed_out());
+		assert!(tracker.begin(&mark, &tmp).unwrap().is_none(), "no new save starts once exiting");
+
+		// 2. A save still running past the exit deadline has its mark and temp
+		//    file cleaned up so normal exit never poisons future launches.
+		let stuck = SaveTracker::new();
+		std::fs::write(&tmp, [4, 5, 6]).unwrap();
+		let guard = stuck.begin(&mark, &tmp).unwrap().expect("not exiting yet");
+		assert!(mark.exists());
+		stuck.settle_at_exit(std::time::Instant::now() + Duration::from_millis(10));
+		assert!(stuck.timed_out());
+		assert!(!mark.exists(), "normal exit timeout removes crash mark");
+		assert!(!tmp.exists(), "normal exit timeout removes temp file");
+		drop(guard);
 	}
 }

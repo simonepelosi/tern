@@ -523,7 +523,7 @@ fn child(ui: &Document, parent: NodeId, class: &str) -> NodeId {
 		.expect("tab bar slot")
 }
 
-/// `.tb-lead`, the host and session buttons' box before the tabs.
+/// `.tb-lead`, the host, peer and session buttons' box before the tabs.
 pub fn lead(app: &Tern) -> NodeId {
 	child(&app.ui, strip(app), "tb-lead")
 }
@@ -533,7 +533,7 @@ pub fn command_field(app: &Tern) -> NodeId {
 	child(&app.ui, strip(app), "tb-cmd")
 }
 
-/// `.tb-in`, the strip holding the tabs and their controls.
+/// `.tb-in`, the strip the bell ends while the bar holds it.
 pub fn strip(app: &Tern) -> NodeId {
 	app.ui.parent(app.tabbar.tabs).expect("mounted tab strip")
 }

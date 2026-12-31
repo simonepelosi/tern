@@ -24,8 +24,7 @@ use objc2_core_foundation::CFNumber;
 use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType};
 #[cfg(target_os = "macos")]
 use objc2_security::{
-	SecCSFlags, SecCode, SecCodeSignatureFlags, SecStaticCode, kSecCSSigningInformation,
-	kSecCodeInfoFlags,
+	SecCSFlags, SecCode, SecCodeSignatureFlags, SecStaticCode, kSecCodeInfoFlags,
 };
 use objc2_security::{
 	SecCopyErrorMessageString, SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate,
@@ -217,11 +216,12 @@ fn signature_flags() -> Option<SecCodeSignatureFlags> {
 	// SAFETY: returned retained (the Copy rule).
 	let on_disk = unsafe { CFRetained::from_raw(NonNull::new(on_disk.cast_mut())?) };
 	let mut info: *const CFDictionary = ptr::null();
-	// SAFETY: as above.
+	// SAFETY: as above. `kSecCodeInfoFlags` is a generic key returned by
+	// `DefaultFlags` without parsing the CMS signature or certificate chain.
 	let status = unsafe {
 		SecCode::copy_signing_information(
 			&on_disk,
-			SecCSFlags(kSecCSSigningInformation),
+			SecCSFlags::DefaultFlags,
 			NonNull::from(&mut info),
 		)
 	};

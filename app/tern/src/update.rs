@@ -63,10 +63,7 @@
 //! folder (the executable, on Windows also `tern.com`, `conpty.dll` and
 //! `OpenConsole.exe`) in the executable's folder, and the package's
 //! `LICENSE` and `THIRD-PARTY-NOTICES.txt` only where Tern's notices
-//! already are ([`Install::keeps_notices`]). A copy in a package manager's
-//! own folders (mise's installs, Homebrew's `Cellar`) never updates itself,
-//! writable or not: its manager records which version is there
-//! ([`Install::locate`]). Each old entry is renamed aside to
+//! already are ([`Install::keeps_notices`]). Each old entry is renamed aside to
 //! `.<name>.old-<stamp>` first (running programs, the session daemon and its
 //! `OpenConsole.exe`s among them, keep their open files), the new one
 //! renamed into place (copied across volumes), and a failure renames
@@ -153,7 +150,6 @@ use stencil_thread::Wake;
 
 use crate::{
 	account::{self, Access},
-	managed::packager,
 	service::{self, build_url, target},
 	signed,
 };
@@ -662,8 +658,8 @@ fn is_notice(path: &str) -> bool {
 
 impl Install {
 	/// Where the running executable is installed; the reason when it
-	/// doesn't update itself (a package manager installed it, on macOS it is
-	/// not in an app bundle, or its folder is read-only).
+	/// cannot update itself (on macOS not in an app bundle, or its folder is
+	/// read-only).
 	///
 	/// # Errors
 	/// The message to show.
@@ -677,12 +673,6 @@ impl Install {
 				e = stencil_i18n::Arg::display(&e)
 			)
 		})?;
-		if let Some(manager) = packager(&exe) {
-			return Err(stencil_i18n::tr!(
-				"core.update.a_package_manager_installed_this_tern",
-				manager = stencil_i18n::Arg::display(&manager.label())
-			));
-		}
 		let install = Self::of(&exe)?;
 		install.probe()?;
 		Ok(install)
@@ -4448,41 +4438,6 @@ pub(crate) mod tests {
 		let opt = unwritable(Path::new("/opt/tern"), false, &read_only);
 		assert!(opt.starts_with("Tern can't update itself in /opt/tern"), "{opt}");
 		assert!(!opt.contains("administrator"), "{opt}");
-	}
-
-	#[test]
-	fn a_copy_a_package_manager_installed_is_left_alone() {
-		let tmp = tempfile::tempdir().expect("tmp");
-		let root = dunce::canonicalize(tmp.path()).expect("canonical");
-		let installed = |dir: &str| {
-			let exe = root.join(dir).join(if cfg!(target_os = "macos") {
-				"Tern.app/Contents/MacOS/tern"
-			} else {
-				"tern"
-			});
-			fs::create_dir_all(exe.parent().expect("folder")).expect("folder");
-			fs::write(&exe, "tern").expect("exe");
-			exe
-		};
-		let mise = installed(".local/share/mise/installs/github-stencil-hq-tern/1.0.2/tern");
-		let why = Install::locate(&mise).expect_err("mise's copy");
-		assert!(why.contains("mise"), "{why}");
-		let brew = installed(".linuxbrew/Cellar/tern/1.0.2/bin");
-		let why = Install::locate(&brew).expect_err("Homebrew's copy");
-		assert!(why.contains("Homebrew"), "{why}");
-		// Started through a link from elsewhere.
-		#[cfg(unix)]
-		{
-			let link = root.join("tern");
-			std::os::unix::fs::symlink(&mise, &link).expect("link");
-			let why = Install::locate(&link).expect_err("a link to mise's copy");
-			assert!(why.contains("mise"), "{why}");
-		}
-		// The user's own copy still updates, in a folder merely named like one.
-		for own in [".local/tern", "src/mise/tern"] {
-			let exe = installed(own);
-			assert_eq!(Install::locate(&exe).expect("own copy").exe(), exe);
-		}
 	}
 
 	#[test]

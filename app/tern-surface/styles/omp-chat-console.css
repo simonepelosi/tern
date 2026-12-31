@@ -1669,7 +1669,8 @@
 		margin-top: calc(var(--bud-h) - 11.5px);
 	}
 	/* Settings › Context line off: the box keeps the bud's room itself */
-	html.tn-no-context :scope:not(.sf-compact)
+	html.tn-no-context
+		:scope:not(.sf-compact)
 		.sf-col[data-role^='omp.editor']:has(
 			> [data-role='omp.composer.line'] > [data-role='omp.composer.mode']
 		)

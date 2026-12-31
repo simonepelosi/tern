@@ -242,18 +242,6 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 	if !phone {
 		window_style(doc, prefs, model, sec);
 	}
-	if model.android {
-		switch(
-			doc,
-			prefs,
-			model,
-			sec,
-			&tr!("prefs.appearance.desktop_when_unfolded"),
-			&tr!("prefs.appearance.show_split_panes_on_the_inner_screen"),
-			|s| s.desktop_when_unfolded,
-			|s, v| s.desktop_when_unfolded = v,
-		);
-	}
 	stepper(
 		doc,
 		prefs,

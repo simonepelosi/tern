@@ -261,11 +261,7 @@
 				var(--glass-tint) 76%,
 				rgb(from var(--tc) r g b/72%)
 			);
-			--tn-sc-dock-tint: color-mix(
-				in oklab,
-				rgb(0 0 0/90%) 78%,
-				rgb(from var(--tc) r g b/90%)
-			);
+			--tn-sc-dock-tint: color-mix(in oklab, rgb(0 0 0/90%) 78%, rgb(from var(--tc) r g b/90%));
 			> body {
 				--tc: initial;
 			}

@@ -374,8 +374,13 @@ fn a_sleeping_programs_caption_follows_its_picture() {
 		sent.lock().clear();
 		session.paste_into(id, "", vec![("image/png".into(), vec![7, 8, 9])]);
 		session.paste_caption(id, "look");
+		// The session may ask about the pane from another thread meanwhile.
 		let sent = sent.lock();
-		let [Request::Paste { text, flavors, .. }, caption] = sent.as_slice() else {
+		let input: Vec<&Request> = sent
+			.iter()
+			.filter(|request| matches!(request, Request::Paste { .. } | Request::Input { .. }))
+			.collect();
+		let [Request::Paste { text, flavors, .. }, caption] = input.as_slice() else {
 			panic!("the picture, then its caption: {sent:?}");
 		};
 		assert!(text.is_empty() && flavors.len() == 1);

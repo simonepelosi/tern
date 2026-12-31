@@ -22,6 +22,9 @@
 //! and quitting included
 //! (`super::sqlite::guard_close`); notebooks with unsaved changes ask Save
 //! / Don't Save / Cancel the same way (`super::notebook::guard_close`).
+//! Files edited inside a git block ask the same way
+//! (`super::git::editor::guard_close`), and the window's unsaved conflict
+//! resolutions ask before they go (`super::git::dialog::guard_conflicts`).
 //! Quitting asks about those of every window ([`super::windows::quit`]).
 //! File blocks with unsaved text the close would lose ask Save / Don't Save
 //! / Cancel last, once nothing else stops it ([`perform`]): a block alone
@@ -106,6 +109,20 @@ pub fn close(app: &mut Tern, target: Target) -> Closing {
 	if super::notebook::guard_close(app, target) {
 		return Closing::Asking;
 	}
+	// Git inline editors with unsaved changes ask Save / Don't Save / Cancel
+	// first.
+	if super::git::editor::guard_close(app, target) {
+		return Closing::Asking;
+	}
+	// The window holds what was picked in conflicts not saved yet; closing a
+	// block or tab keeps it.
+	if matches!(target, Target::Window | Target::PaneThenWindow(_))
+		&& super::git::dialog::guard_conflicts(
+			app,
+			super::git::dialog::AfterUnsaved::CloseTarget(target),
+		) {
+		return Closing::Asking;
+	}
 	let keeps = target == Target::Window && app.session.attached();
 	if let Some(running) = confirmation(app, target, keeps) {
 		super::ask::close(app, vec![target], &running);
@@ -158,7 +175,11 @@ pub fn close_tabs(app: &mut Tern, ids: &[u64]) -> Closing {
 	}
 	let targets: Vec<Target> = targets
 		.into_iter()
-		.filter(|&t| !super::sqlite::guard_close(app, t) && !super::notebook::guard_close(app, t))
+		.filter(|&t| {
+			!super::sqlite::guard_close(app, t)
+				&& !super::notebook::guard_close(app, t)
+				&& !super::git::editor::guard_close(app, t)
+		})
 		.collect();
 	if targets.is_empty() {
 		return Closing::Asking;

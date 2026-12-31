@@ -265,7 +265,13 @@ mod tests {
 
 	/// Line `no` reading `text`.
 	fn line(no: u32, text: &str) -> Line {
-		Line { no, text: text.replace('\t', "    "), mark: None, raw: Some(text.into()) }
+		Line {
+			no,
+			text: text.replace('\t', "    "),
+			mark: None,
+			marks: Vec::new(),
+			raw: Some(text.into()),
+		}
 	}
 
 	/// A row of `kind` with lines `old` and `new`.
@@ -278,18 +284,18 @@ mod tests {
 	fn doc(header: (u32, u32, u32, u32), rows: Vec<DiffRow>) -> DiffDoc {
 		let (old_start, old_lines, new_start, new_lines) = header;
 		DiffDoc {
-			request:   DiffRequest {
+			request:     DiffRequest {
 				path:       "src/new.rs".into(),
 				old_path:   None,
 				scope:      Scope::Unstaged,
 				whitespace: Default::default(),
 			},
-			old_label: "index".into(),
-			new_label: "worktree".into(),
-			rows:      std::iter::once(row(RowKind::Hunk, None, None))
+			old_label:   "index".into(),
+			new_label:   "worktree".into(),
+			rows:        std::iter::once(row(RowKind::Hunk, None, None))
 				.chain(rows)
 				.collect(),
-			hunks:     vec![Hunk {
+			hunks:       vec![Hunk {
 				row: 0,
 				header: format!("@@ -{old_start},{old_lines} +{new_start},{new_lines} @@"),
 				old_start,
@@ -297,11 +303,13 @@ mod tests {
 				new_start,
 				new_lines,
 			}],
-			binary:    false,
-			adds:      0,
-			dels:      0,
-			patchable: true,
-			assets:    None,
+			binary:      false,
+			adds:        0,
+			dels:        0,
+			patchable:   true,
+			assets:      None,
+			mode_change: None,
+			submodule:   None,
 		}
 	}
 

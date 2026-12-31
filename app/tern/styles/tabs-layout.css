@@ -85,9 +85,9 @@
 	}
 
 	/* rail and float: the head is one row under the traffic lights, where
-   rail's own column starts: the session button with its name (taking the room,
-   down to its icon), then the tools and the account. Float gives up its pill:
-   the terminal runs to the window's top */
+   rail's own column starts: the account, the session button with its name
+   (taking the room, down to its icon), then +, Files, Settings and the bell
+   as bare icons. Float gives up its pill: the terminal runs to the window's top */
 	html.lay-float.tabs-v {
 		--tn-rail-top: calc(52px * var(--tn-zoom, 1));
 		#tabbar {
@@ -130,6 +130,9 @@
 			align-items: center;
 			gap: 2px;
 			height: 32px;
+		}
+		.tn-peers {
+			margin: 0 2px 0 0;
 		}
 		/* the session's name leads the head: it keeps room for a word (50px) before the icons
 	   beside it crowd it, and gives way with an ellipsis past that */

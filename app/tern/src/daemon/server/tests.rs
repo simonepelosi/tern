@@ -4310,6 +4310,34 @@ fn a_git_result_too_large_for_a_frame_fails_under_its_ticket() {
 		matches!(&event, GitEvent::Done { op: Op::StageAll, result: Err(e) } if e.len() < 100),
 		"{event:?}"
 	);
+	// An oversized SaveConflictResolution reply strips `content` so the
+	// fallback error frame stays small.
+	let big_save = GitReply::Event {
+		ticket: 9,
+		event:  GitEvent::Done {
+			op:     Op::SaveConflictResolution {
+				path:     String::from("big.txt"),
+				content:  vec![b'a'; 4096],
+				stage:    true,
+				expected: stencil_git::merge::ConflictStamp::default(),
+			},
+			result: Err(String::from("ok")),
+		},
+	};
+	let fallback = git_json(1, &big_save, 1024).expect("sent");
+	assert!(fallback.len() <= 1024, "fallback frame must fit: {} bytes", fallback.len());
+	let (ticket, event) = decode(&fallback);
+	assert_eq!(ticket, 9);
+	assert!(
+		matches!(
+			&event,
+			GitEvent::Done {
+				op:     Op::SaveConflictResolution { path, content, stage: true, .. },
+				result: Err(e),
+			} if path == "big.txt" && content.is_empty() && e.len() < 100
+		),
+		"{event:?}"
+	);
 }
 
 #[test]
@@ -4359,7 +4387,13 @@ fn a_git_session_finds_and_opens_a_repository_on_the_daemons_machine() {
 	send(&mut daemon, 1, &GitRequest::Find { dir, config: config.clone() });
 	let root_string = stencil_files::proto::path_string(&root);
 	// A reopened engine keeps the history its view paged in.
-	let open = GitRequest::Open { root: root_string.clone(), config, ticket: 7, limit: 1 };
+	let open = GitRequest::Open {
+		root: root_string.clone(),
+		config,
+		ticket: 7,
+		limit: 1,
+		visibility: Default::default(),
+	};
 	send(&mut daemon, 2, &open);
 	assert_eq!(daemon.clients[&1].sessions.gits.len(), 1);
 
@@ -4728,7 +4762,13 @@ fn a_git_session_reads_ai_staging_units_on_the_daemons_machine() {
 	let (mut daemon, wakeup, rx) = git_daemon();
 	let root = stencil_files::proto::path_string(&root);
 	let config = GitConfig::default();
-	send_git_request(&mut daemon, 2, &GitRequest::Open { root, config, ticket: 1, limit: 10 });
+	send_git_request(&mut daemon, 2, &GitRequest::Open {
+		root,
+		config,
+		ticket: 1,
+		limit: 10,
+		visibility: Default::default(),
+	});
 	let job = Job::StageUnits {
 		tracked:   vec![String::from("a.txt")],
 		untracked: vec![String::from("n.txt")],

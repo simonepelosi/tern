@@ -2803,6 +2803,8 @@ fn the_native_prompt_returns_after_a_program_dies_on_the_alternate_screen() {
 	let fixture = std::env::temp_dir().join(format!("stencil-npp-alt-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&fixture);
 	std::fs::create_dir_all(&fixture).expect("fixture");
+	// Ubuntu's bash prints a sudo hint above the first prompt without it.
+	std::fs::write(fixture.join(".hushlogin"), "").expect("fixture");
 	let base = [
 		("HOME".to_owned(), fixture.to_string_lossy().into_owned()),
 		("PATH".to_owned(), "/usr/bin:/bin".to_owned()),

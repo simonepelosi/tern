@@ -130,6 +130,8 @@ fn file(patch: &FilePatch<'_>) -> Option<FileDiff> {
 	let (adds, dels) = patch.counts();
 	let doc = (!patch.hunks.is_empty()).then(|| {
 		let (rows, hunks) = stencil_git::diff::align(&patch.hunks, Encoding::Utf8);
+		let mode_change = stencil_git::diff::parse_mode_change(&patch.header);
+		let submodule = stencil_git::diff::parse_submodule_diff(&patch.header, &rows);
 		Arc::new(DiffDoc {
 			request: DiffRequest {
 				path:       path.clone(),
@@ -146,6 +148,8 @@ fn file(patch: &FilePatch<'_>) -> Option<FileDiff> {
 			dels,
 			patchable: false,
 			assets: None,
+			mode_change,
+			submodule,
 		})
 	});
 	Some(FileDiff {

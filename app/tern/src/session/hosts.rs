@@ -1428,6 +1428,7 @@ impl Session {
 			host.git = None;
 		}
 		let gone = stencil_i18n::tr!("cli.session_hosts.the_host_is_not_connected").into_owned();
+		self.repos.set_host_key(id, None);
 		self.repos.set_gateway(id, Err(gone.clone()));
 		self.repos.set_link(id, Err(gone));
 		let current = self.current_host() == id;
@@ -1547,6 +1548,10 @@ impl Session {
 		let Some(host) = self.hosts.iter_mut().find(|h| h.id == id) else {
 			return;
 		};
+		let address = host.address().to_owned();
+		self
+			.repos
+			.set_host_key(id, (!address.is_empty()).then_some(address));
 		if let (Some(client), Some(git)) = (host.link.client(), &host.git)
 			&& self.repos.linked(id)
 			&& git.reattach(client)
@@ -1852,8 +1857,9 @@ impl Session {
 		if !host.named {
 			host.name = spec.name();
 		}
-		host.kind = HostKind::Remote(address);
+		host.kind = HostKind::Remote(address.clone());
 		host.spec = Some(spec);
+		self.repos.set_host_key(id, Some(address));
 		if remote::rekey_settings(&mut self.settings, old, new) {
 			self.save_settings();
 		}

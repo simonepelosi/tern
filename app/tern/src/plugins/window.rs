@@ -36,7 +36,7 @@ use stencil_ui::Document;
 use tern_plugins::{
 	catalog::{Entry, Problem, Status},
 	clock::Clock,
-	manifest::{Package, Paths},
+	manifest::{Installed, Package, Paths},
 	sources::Sources,
 	vm::{self, Children, Context, Failure, Setup, Vm},
 	watch::Watcher,
@@ -1911,8 +1911,9 @@ fn invoke<R>(
 /// entries and the watch on their directory. Failures become toasts.
 ///
 /// Reads them here: the window has no frame to hold up yet, and its first
-/// one needs their keys and routes.
-pub fn load(app: &mut Tern) {
+/// one needs their keys and routes. `installed`: what the directory holds,
+/// when the launch read it already ([`crate::syntaxes::install`]).
+pub fn load(app: &mut Tern, installed: Option<Installed>) {
 	let wake = app.plugins.host.wake.clone();
 	let version = app.plugins.registry.version;
 	// Headless runs stay deterministic: their windows start without
@@ -1921,7 +1922,9 @@ pub fn load(app: &mut Tern) {
 	let found = if app.session.ephemeral() {
 		None
 	} else {
-		job(app, Asked::All).map(Job::read)
+		// The window's settings were read for it: they are the saved ones.
+		let switches = Some(super::switches(&app.session.settings));
+		job(app, Asked::All).map(|job| Job { switches, installed, ..job }.read())
 	};
 	app.plugins = start(app, found, wake, version, &[], HashMap::new());
 	settle(app);
@@ -1985,6 +1988,7 @@ fn job(app: &Tern, asked: Asked) -> Option<Job> {
 		watch: (!ephemeral && asked == Asked::All)
 			.then(|| stencil_thread::Wake::Later(app.plugins.host.wake.clone())),
 		asked,
+		installed: None,
 	})
 }
 

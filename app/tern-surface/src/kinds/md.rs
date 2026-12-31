@@ -108,6 +108,7 @@ use std::{
 	borrow::Cow,
 	cell::RefCell,
 	fmt::Write as _,
+	ops::Range,
 	rc::{Rc, Weak},
 	sync::Arc,
 };
@@ -206,6 +207,9 @@ struct Chunk {
 	hosts: MarkHosts,
 	/// Its source, tokens or definitions changed since its view was drawn.
 	dirty: bool,
+	/// Its view is drawn whole ([`MarkdownHandle::set_source`]): more than its
+	/// source growing ([`MarkdownHandle::append`]) made it dirty.
+	whole: bool,
 	/// Its view was last rendered as the provisional tail of a stream.
 	live:  bool,
 	/// What it is to a thought's [`rail`], as its source was last drawn.
@@ -228,6 +232,9 @@ struct MdState {
 	/// The revision of the retained source and marks used by detached copy
 	/// handlers. A fit or pace can update these before the ordinary walk.
 	source_epoch: Option<EpochId>,
+	/// The last streaming-stable chunk of `source` contains `]:`: text after
+	/// it can complete or change a link reference definition.
+	def_marker:   bool,
 	/// `stream` drawn.
 	stream:       bool,
 	/// [`crate::Env::run_code`] drawn.
@@ -710,10 +717,28 @@ fn draw_node(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 	// before the view syncs, a node the walk did not draw again). The
 	// typing and the chunks follow the text then too, else they would cut
 	// the new text where the old one was cut.
-	let changed = new_revision && s.source != source;
+	let (changed, appended) = if new_revision {
+		if source.len() > s.source.len() && source.as_bytes().starts_with(s.source.as_bytes()) {
+			(true, Some(&source[s.source.len()..]))
+		} else if s.source != source {
+			(true, None)
+		} else {
+			(false, None)
+		}
+	} else {
+		(false, None)
+	};
 	let links = Schemes::new(p.arr("links").iter().filter_map(serde_json::Value::as_str));
 	let options = body.options(links);
-	let redefined = if changed || s.body != body {
+	let scan_defs = if s.body != body {
+		true
+	} else if let Some(delta) = appended {
+		s.def_marker || delta.contains("]:") || (s.source.ends_with(']') && delta.starts_with(':'))
+	} else {
+		changed
+	};
+	let redefined = if scan_defs {
+		s.def_marker = tail_has_def_marker(&options, source);
 		let definitions = options.definitions(source);
 		if *s.defs == definitions {
 			false
@@ -727,73 +752,117 @@ fn draw_node(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 	let old = changed.then_some(s.source.as_str());
 	let shown = typed(cx, node, old, source, stream, body.math(), first);
 	let drawn = &source[..shown];
-	if first
-		|| body != s.body
-		|| Some(&shown) != s.shown.get(epoch)
-		|| (changed && s.source.get(..shown) != Some(drawn))
-	{
-		// A thought's rail steps by paragraph: the one being written is a
-		// chunk of its own before its line ends.
-		let chunks = options.chunk_iter(drawn);
-		let parts: Vec<_> = if body == Body::Rail {
-			chunks.eager()
-		} else {
-			chunks
-		}
-		.collect();
-		// Runs follow their chunks: forgotten with the code they ran, moved
-		// with chunks the text before them moved (all at once, from the old
-		// starts, so no run moves twice).
-		let mut moves = Vec::new();
-		for (index, range) in parts.iter().enumerate() {
-			let part = &drawn[range.clone()];
-			match s.chunks.get_mut(index) {
-				Some(chunk) if chunk.src == part => {
-					if chunk.start != range.start {
-						moves.push((chunk.start, range.start));
-					}
-					chunk.start = range.start;
-				},
-				Some(chunk) => {
-					// The menu still copies the previous source.
-					if let Some(view) = &chunk.view {
-						cx.ui.remove_class(view.root, "copy-target");
-					}
-					run::lose(cx.st, node.id(), chunk.start, |code| part.contains(code));
-					if chunk.start != range.start {
-						moves.push((chunk.start, range.start));
-					}
-					part.clone_into(&mut chunk.src);
-					chunk.start = range.start;
-					chunk.dirty = true;
-				},
-				None => {
-					s.chunks.push(Chunk {
-						src:   part.to_owned(),
-						start: range.start,
-						view:  None,
-						hosts: MarkHosts::default(),
-						dirty: true,
-						live:  false,
-						line:  rail::Line::default(),
-						cut:   0,
-					});
-				},
+	let drawn_changed = if appended.is_some() {
+		shown > s.source.len()
+	} else {
+		changed && s.source.get(..shown) != Some(drawn)
+	};
+	if first || body != s.body || Some(&shown) != s.shown.get(epoch) || drawn_changed {
+		let prev_drawn_len = s
+			.chunks
+			.last()
+			.map_or(0, |last| last.start + last.src.len());
+		let can_tail_chunk = !first
+			&& body == s.body
+			&& (!changed || appended.is_some())
+			&& !s.chunks.is_empty()
+			&& shown >= prev_drawn_len;
+		if !(can_tail_chunk && shown == prev_drawn_len) {
+			let (base_index, base_offset) = if can_tail_chunk {
+				let tail_idx = s.chunks.len() - 1;
+				// Eager chunking (thought rails) splits before an unfinished
+				// last line, which a later append can merge back into the
+				// preceding chunk (e.g. a growing bare fence).
+				let from_idx = if body == Body::Rail && !s.chunks[tail_idx].src.contains('\n') {
+					tail_idx.saturating_sub(1)
+				} else {
+					tail_idx
+				};
+				(from_idx, s.chunks[from_idx].start)
+			} else {
+				(0, 0)
+			};
+			// A thought's rail steps by paragraph: the one being written is a
+			// chunk of its own before its line ends.
+			let slice = &drawn[base_offset..];
+			let chunks = options.chunk_iter(slice);
+			let mut parts_len = base_index;
+			// Runs follow their chunks: forgotten with the code they ran, moved
+			// with chunks the text before them moved (all at once, from the old
+			// starts, so no run moves twice).
+			let mut moves = Vec::new();
+			let mut apply = |range: Range<usize>| {
+				let abs_start = base_offset + range.start;
+				let part = &slice[range];
+				let index = parts_len;
+				parts_len += 1;
+				match s.chunks.get_mut(index) {
+					Some(chunk) if chunk.src == part => {
+						if chunk.start != abs_start {
+							moves.push((chunk.start, abs_start));
+						}
+						chunk.start = abs_start;
+					},
+					Some(chunk) => {
+						// The menu still copies the previous source.
+						if let Some(view) = &chunk.view {
+							cx.ui.remove_class(view.root, "copy-target");
+						}
+						run::lose(cx.st, node.id(), chunk.start, |code| part.contains(code));
+						if chunk.start != abs_start {
+							moves.push((chunk.start, abs_start));
+						}
+						if part.len() > chunk.src.len()
+							&& part.as_bytes().starts_with(chunk.src.as_bytes())
+						{
+							chunk.src.push_str(&part[chunk.src.len()..]);
+						} else {
+							part.clone_into(&mut chunk.src);
+							chunk.whole = true;
+						}
+						chunk.start = abs_start;
+						chunk.dirty = true;
+					},
+					None => {
+						s.chunks.push(Chunk {
+							src:   part.to_owned(),
+							start: abs_start,
+							view:  None,
+							hosts: MarkHosts::default(),
+							dirty: true,
+							whole: false,
+							live:  false,
+							line:  rail::Line::default(),
+							cut:   0,
+						});
+					},
+				}
+			};
+			if body == Body::Rail {
+				for range in chunks.eager() {
+					apply(range);
+				}
+			} else {
+				for range in chunks {
+					apply(range);
+				}
 			}
-		}
-		for gone in s.chunks.drain(parts.len()..) {
-			forget_hosts(cx.st, &gone.hosts);
-			run::lose(cx.st, node.id(), gone.start, |_| false);
-			if let Some(view) = gone.view {
-				cx.ui.remove(view.root);
+			for gone in s.chunks.drain(parts_len..) {
+				forget_hosts(cx.st, &gone.hosts);
+				run::lose(cx.st, node.id(), gone.start, |_| false);
+				if let Some(view) = gone.view {
+					cx.ui.remove(view.root);
+				}
 			}
-		}
-		if !moves.is_empty() {
-			cx.st.resources.runs.relocate(node.id(), &moves);
+			if !moves.is_empty() {
+				cx.st.resources.runs.relocate(node.id(), &moves);
+			}
 		}
 		s.shown.set(epoch, shown);
 	}
-	if changed {
+	if let Some(delta) = appended {
+		s.source.push_str(delta);
+	} else if changed {
 		source.clone_into(&mut s.source);
 	}
 	s.source_epoch = Some(epoch);
@@ -809,6 +878,7 @@ fn draw_node(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 	{
 		for chunk in &mut s.chunks {
 			chunk.dirty = true;
+			chunk.whole = true;
 		}
 	}
 	s.links = links;
@@ -830,6 +900,15 @@ fn draw_node(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 	}
 	draw(cx, node.id(), el, s);
 	m.fit = Some(FitWhen { resize: true, ..FitWhen::default() });
+}
+
+/// Whether the last streaming-stable chunk of `source` contains `]:`.
+fn tail_has_def_marker(options: &Options, source: &str) -> bool {
+	if !source.contains("]:") {
+		return false;
+	}
+	let last_start = options.chunk_iter(source).last().map_or(0, |r| r.start);
+	source[last_start..].contains("]:")
 }
 
 /// How much of `source` (bytes) `node` draws, `old` the source it drew from
@@ -1084,6 +1163,7 @@ fn draw(cx: &mut Cx<'_>, id: &str, el: NodeId, s: &mut MdState) {
 		// shell code offers Run ([`run::decorate`]).
 		if chunk.live != live && (chunk.src.contains("```") || chunk.src.contains("~~~")) {
 			chunk.dirty = true;
+			chunk.whole = true;
 		}
 		if chunk.view.is_none() || chunk.dirty {
 			(chunk.line, chunk.cut) = if s.body == Body::Rail {
@@ -1094,6 +1174,7 @@ fn draw(cx: &mut Cx<'_>, id: &str, el: NodeId, s: &mut MdState) {
 			};
 		}
 		let redraw = chunk.view.is_none() || chunk.dirty;
+		let mut rebuilt_from = 0;
 		if chunk.view.is_none() {
 			chunk.view = Some(mount_view(cx.ui, el, Content {
 				source:      &rail::shown(&chunk.src, chunk.cut),
@@ -1110,18 +1191,36 @@ fn draw(cx: &mut Cx<'_>, id: &str, el: NodeId, s: &mut MdState) {
 				diff_tools:  true,
 			}));
 			chunk.dirty = false;
+			chunk.whole = false;
 			chunk.live = live;
 		}
 		let view = chunk.view.as_mut().expect("a selected chunk is mounted");
 		if chunk.dirty {
-			forget_hosts(cx.st, &chunk.hosts);
 			view.set_streaming(live);
 			view.set_options(s.body.options(s.links));
 			view.set_code_icons(s.code.icons);
 			view.set_cwd(s.code.cwd());
 			view.set_definitions(Rc::clone(&s.defs));
-			view.set_source(cx.ui, &footnote_marks(&rail::shown(&chunk.src, chunk.cut)));
+			let shown = rail::shown(&chunk.src, chunk.cut);
+			let rendered = footnote_marks(&shown);
+			if chunk.whole {
+				forget_hosts(cx.st, &chunk.hosts);
+				view.set_source(cx.ui, &rendered);
+			} else if let Some(delta) = rendered.strip_prefix(view.source()) {
+				rebuilt_from = view.append(cx.ui, delta);
+				chunk.hosts.borrow_mut().retain(|(host, _)| {
+					let alive = cx.ui.contains(*host);
+					if !alive {
+						cx.st.chrome.hover.forget(*host);
+					}
+					alive
+				});
+			} else {
+				forget_hosts(cx.st, &chunk.hosts);
+				view.set_source(cx.ui, &rendered);
+			}
 			chunk.dirty = false;
+			chunk.whole = false;
 			chunk.live = live;
 		}
 		if redraw {
@@ -1129,11 +1228,13 @@ fn draw(cx: &mut Cx<'_>, id: &str, el: NodeId, s: &mut MdState) {
 				cx.st.chrome.hover.host_part(*host, id, part);
 			}
 			// Claimed first: the path link passes leave claimed links alone.
-			claim_links(cx.ui, view.root, &s.links);
-			if let Some(base) = s.code.cwd() {
-				crate::files::rebase_links(cx.ui, view.root, base);
+			for &(_, section) in &view.sections()[rebuilt_from..] {
+				claim_links(cx.ui, section, &s.links);
+				if let Some(base) = s.code.cwd() {
+					crate::files::rebase_links(cx.ui, section, base);
+				}
+				crate::files::note_links(cx.ui, section);
 			}
-			crate::files::note_links(cx.ui, view.root);
 		}
 		cx.ui.toggle_class(view.root, "streaming", live);
 		order.push(view.root);
@@ -1827,5 +1928,159 @@ mod tests {
 			(marks[0].span.clone(), Some(&marks[0])),
 			(marks[0].span.clone(), Some(&marks[0])),
 		]);
+	}
+
+	/// A window and the way to send its surface a frame of ops, drawn at once.
+	fn surface() -> (Document, impl FnMut(&mut Document, serde_json::Value)) {
+		use stencil_math::Size;
+		use stencil_term::{Config, Screen, Surfaces};
+
+		use crate::view::{
+			Chat, ChatWidth, DESIGN_FONT, Env, Hosts, Intro, Place, TAB_WIDTH, Tags, View,
+		};
+
+		fn make_env(surfaces: &Surfaces, now: f64) -> Env<'_> {
+			Env {
+				surfaces,
+				dark: false,
+				reduce_motion: true,
+				font: DESIGN_FONT,
+				ui_font: DESIGN_FONT,
+				cell: Size::new(8.0, 17.0),
+				advance: 8.0,
+				now,
+				visible: true,
+				sized_headings: false,
+				theme_markdown: false,
+				split_diffs: false,
+				tab_width: TAB_WIDTH,
+				fold_work: false,
+				fold_finished: false,
+				expand_thoughts: false,
+				thought_lines: 1,
+				wrap_code: false,
+				chat: Chat::default(),
+				focused: true,
+				fold_unfocused: false,
+				window_focused: true,
+				phone: false,
+				compact: false,
+				caption: Default::default(),
+				place: Place::default(),
+				dir: "",
+				tags: Tags::default(),
+				chat_width: ChatWidth::default(),
+				intro: Intro::default(),
+				settings_window: false,
+				native_editing: true,
+				markdown_composer: false,
+				plain_links: false,
+				run_code: false,
+				native_output: true,
+				images: None,
+				images_version: 0,
+				attach: false,
+				draft_editor: false,
+				web: None,
+			}
+		}
+
+		let mut ui = Document::new();
+		ui.set_viewport(800.0, 600.0, 1.0);
+		ui.set_lazy(false);
+		let body = ui.body();
+		let mut make_host = || {
+			let el = ui.create(Tag::Div);
+			ui.append(body, el);
+			el
+		};
+		let hosts = Hosts { main: make_host(), dock: make_host(), layer: make_host() };
+		let mut view = View::mount(&mut ui, hosts);
+		let mut screen = Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+		screen.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\"}\x1b\\");
+		let mut seq = 0u64;
+		let send = move |ui: &mut Document, ops: serde_json::Value| {
+			seq += 1;
+			let frame = serde_json::json!({"sf": "s1", "s": seq, "ops": ops});
+			screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+			let surfaces = screen.surfaces();
+			let surface = surfaces.active_inline().unwrap();
+			let now = ui.now;
+			let env = make_env(surfaces, now);
+			view.sync(ui, surface, &env);
+			ui.update(now);
+			view.fit(ui, surface, &env);
+		};
+		(ui, send)
+	}
+
+	/// The frame mounting `main` around the streaming `md` node `m`.
+	fn streaming(text: &str) -> serde_json::Value {
+		serde_json::json!([["add", "main", "s1", null, {
+			"id": "main",
+			"k": "col",
+			"c": [{"id": "m", "k": "md", "p": {"text": text, "cwd": "sub", "stream": true}}],
+		}]])
+	}
+
+	#[test]
+	fn a_line_being_written_leaves_the_block_before_it_in_place() {
+		let code = "```rust\nfn main() {}\n```\n\n";
+		let (mut ui, mut send) = surface();
+		send(&mut ui, streaming(&format!("{code}It")));
+		let pre = ui.query_all("pre").unwrap();
+		assert_eq!(pre.len(), 1);
+		for text in ["It prints", "It prints nothing"] {
+			send(&mut ui, serde_json::json!([["set", "m", {"text": format!("{code}{text}")}]]));
+			assert_eq!(ui.query_all("pre").unwrap(), pre, "{text}");
+			assert!(ui.text_content(ui.body()).contains(text), "{text}");
+		}
+	}
+
+	#[test]
+	fn relative_cwd_links_are_not_double_rebased_across_streaming_appends() {
+		use serde_json::json;
+
+		let (mut ui, mut send) = surface();
+		let link_hrefs = |ui: &Document| -> Vec<String> {
+			ui.query_all("a[href]")
+				.unwrap()
+				.into_iter()
+				.filter_map(|el| ui.attr(el, "href")?.text().map(Cow::into_owned))
+				.collect()
+		};
+		let path_hrefs = |ui: &Document| -> Vec<String> {
+			ui.query_all(".sf-link[data-href]")
+				.unwrap()
+				.into_iter()
+				.filter_map(|el| ui.attr(el, "data-href")?.text().map(Cow::into_owned))
+				.collect()
+		};
+
+		send(&mut ui, streaming("See [first](a.rs) and dir/one.rs\n\nSecond"));
+		assert_eq!(link_hrefs(&ui), ["sub/a.rs"]);
+		assert_eq!(path_hrefs(&ui), ["sub/dir/one.rs"]);
+
+		send(
+			&mut ui,
+			json!([["set", "m", {
+				"text": "See [first](a.rs) and dir/one.rs\n\nSecond line",
+			}]]),
+		);
+		assert_eq!(link_hrefs(&ui), ["sub/a.rs"]);
+		assert_eq!(path_hrefs(&ui), ["sub/dir/one.rs"]);
+
+		send(
+			&mut ui,
+			json!([["set", "m", {
+				"text": "See [first](a.rs) and dir/one.rs\n\nSecond line\n\nThird [second](b.rs)\n",
+			}]]),
+		);
+		assert_eq!(link_hrefs(&ui), ["sub/a.rs", "sub/b.rs"]);
+		assert_eq!(path_hrefs(&ui), ["sub/dir/one.rs"]);
+
+		send(&mut ui, json!([["set", "m", {"stream": false}]]));
+		assert_eq!(link_hrefs(&ui), ["sub/a.rs", "sub/b.rs"]);
+		assert_eq!(path_hrefs(&ui), ["sub/dir/one.rs"]);
 	}
 }

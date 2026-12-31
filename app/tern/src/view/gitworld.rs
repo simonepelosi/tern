@@ -4,7 +4,12 @@
 //!
 //! `state.git_blocks.blocks[]` describes the blocks ([`state`]).
 
-use std::{fmt, path::PathBuf, rc::Rc, str::FromStr};
+use std::{
+	fmt,
+	path::{Path, PathBuf},
+	rc::Rc,
+	str::FromStr,
+};
 
 use serde_json::{Value, json};
 #[cfg(desktop)]
@@ -12,6 +17,7 @@ use stencil_git::fixture;
 use stencil_git::{
 	ai_stage::Outcome,
 	model::{DiffDoc, DiffRequest, Head, ReviewSource, RowKind, Scope, Snapshot, Whitespace},
+	rebase::RebaseMode,
 	repo::{AiAsk, AiPanel, AiStaging, AiState, Open, OpenMode, RepoSession, Selection, Travel},
 };
 use stencil_harness::{CommandError, Settle};
@@ -245,6 +251,9 @@ pub enum Toggle {
 	/// Markdown diffs rendered.
 	#[op("rendered")]
 	Rendered,
+	/// Inline git blame in diffs and file views.
+	#[op("blame")]
+	Blame,
 }
 
 /// How `git whitespace` has diffs treat whitespace ([`Whitespace`]).
@@ -461,6 +470,7 @@ impl Git {
 					Toggle::Wrap => &mut prefs.diff_wrap,
 					Toggle::Tree => &mut prefs.path_tree,
 					Toggle::Rendered => &mut prefs.diff_markdown_rendered,
+					Toggle::Blame => &mut prefs.diff_blame,
 				};
 				*setting = on.on();
 				app.session.save_settings();
@@ -887,6 +897,7 @@ fn settled(app: &Tern) -> bool {
 			.is_none_or(|p| p.doc.is_some() || p.error.is_some() || p.unsupported)
 		&& repo.open.as_ref().is_none_or(|open| {
 			open_loaded(open)
+				&& blame_settled(app, id, repo, open)
 				&& match open.mode {
 					OpenMode::File => editor::settled(app, id),
 					OpenMode::Diff | OpenMode::History => {
@@ -896,6 +907,35 @@ fn settled(app: &Tern) -> bool {
 					},
 				}
 		})
+}
+
+/// Whether inline git blame for `open` is not needed or has loaded for its
+/// current revision.
+fn blame_settled(app: &Tern, id: u64, repo: &RepoSession, open: &Open) -> bool {
+	if !app.session.settings.git.diff_blame
+		|| crate::view::phone::on(app)
+		|| open.error.is_some()
+		|| !diff::blame_fits(app, id, open)
+	{
+		return true;
+	}
+	let blameable = match open.mode {
+		OpenMode::File => open
+			.file
+			.as_ref()
+			.is_some_and(|f| !f.binary && !f.text.is_empty()),
+		OpenMode::Diff | OpenMode::History => {
+			!diff::rendered::shown(app, id)
+				&& open.doc.as_ref().is_some_and(|d| {
+					!d.binary && d.assets.is_none() && d.rows.iter().any(|r| r.new.is_some())
+				})
+		},
+	};
+	if !blameable {
+		return true;
+	}
+	let rev = open.blame_rev();
+	open.blame_requested.as_ref() == Some(&rev) && !repo.blame_in_flight()
 }
 
 /// Whether the git block commands act on is [`settled`] and its whole
@@ -937,10 +977,15 @@ pub fn read(app: &Tern, id: u64, caps: &super::read::Caps) -> Value {
 	let Some(view) = app.stage.registered::<crate::view::git::GitView>(id) else {
 		return json!({ "ready": false });
 	};
-	let mut value = json!({ "root": view.root.root, "ready": false });
 	let Some(repo) = app.session.repos.get(&view.root) else {
-		return value;
+		return json!({ "root": view.root.root, "ready": false });
 	};
+	read_repo(&view.root.root, repo, caps)
+}
+
+/// What [`read`] says of `repo`, from memory, its lists capped.
+fn read_repo(root: &Path, repo: &RepoSession, caps: &super::read::Caps) -> Value {
+	let mut value = json!({ "root": root, "ready": false });
 	let snap = &repo.snap;
 	value["ready"] = json!(repo.ready);
 	value["provisional"] = json!(snap.provisional);
@@ -968,7 +1013,10 @@ pub fn read(app: &Tern, id: u64, caps: &super::read::Caps) -> Value {
 		Selection::Worktree(root) => {
 			json!({ "kind": "worktree", "root": root.display().to_string() })
 		},
-		Selection::Commits { ids, .. } => json!({ "kind": "commits", "ids": ids }),
+		Selection::Commits { ids, .. } => {
+			let shown = &ids[..ids.len().min(caps.rows)];
+			json!({ "kind": "commits", "ids": shown, "count": ids.len() })
+		},
 	};
 	value["open"] = json!(repo.open.as_ref().map(|o| json!({
 		"path": o.request.path, "mode": format!("{:?}", o.mode).to_lowercase(),
@@ -1010,6 +1058,23 @@ pub fn read(app: &Tern, id: u64, caps: &super::read::Caps) -> Value {
 	let conflicts: Vec<_> = conflicts.take(caps.rows).map(|f| &f.path).collect();
 	value["conflicts_more"] = json!(total.saturating_sub(conflicts.len()));
 	value["conflicts"] = json!(conflicts);
+	if let Some(merge) = &repo.merge {
+		value["resolving"] = json!({
+			"path": merge.path,
+			"unresolved": merge.doc.as_ref().map(|doc| doc.unresolved_count(merge.binary_selection)),
+		});
+	}
+	if let Some(rebase) = &repo.rebase {
+		value["rebase"] = json!({
+			"mode": match rebase.mode {
+				RebaseMode::Rebase => "rebase",
+				RebaseMode::CherryPick => "cherry-pick",
+			},
+			"steps": rebase.steps.len(),
+			"onto": (!rebase.base.is_empty()).then_some(rebase.base.as_str()),
+			"auto_stash": rebase.auto_stash,
+		});
+	}
 	let from = caps
 		.from
 		.unwrap_or(1)
@@ -1150,6 +1215,8 @@ mod tests {
 			"git set split on",
 			"git set image-split on",
 			"git set tree off",
+			"git set blame on",
+			"git set blame off",
 			"git whitespace ignore-formatting",
 			"git ai staged",
 			"git tab changes",
@@ -1184,5 +1251,122 @@ mod tests {
 		let path = Some(String::from("src/lib.rs"));
 		assert_eq!(parse("git diff \"src/lib.rs\""), Git::Diff(path.clone()));
 		assert_eq!(parse("git diff \"src/lib.rs\" file"), Git::DiffFile(path));
+	}
+
+	struct DummyEngine;
+
+	impl stencil_git::worker::Engine for DummyEngine {
+		fn submit(&self, _job: stencil_git::worker::Job) -> u64 {
+			1
+		}
+
+		fn drain(&self) -> Vec<(u64, stencil_git::worker::Event)> {
+			Vec::new()
+		}
+	}
+
+	fn ready_session(snap: super::Snapshot) -> super::RepoSession {
+		let root = std::path::PathBuf::from("/repo");
+		let mut session = super::RepoSession::with_engine(
+			stencil_git::repos::Place::local(root),
+			Box::new(DummyEngine),
+			stencil_git::model::RefVisibility::default(),
+		);
+		session.set_snapshot(std::rc::Rc::new(snap));
+		session.ready = true;
+		session
+	}
+
+	fn base_snapshot() -> super::Snapshot {
+		super::Snapshot {
+			path: std::path::PathBuf::from("/repo"),
+			name: String::from("repo"),
+			head: super::Head::Branch {
+				name: String::from("main"),
+				oid:  Some(String::from("1111111111111111111111111111111111111111")),
+			},
+			..super::Snapshot::default()
+		}
+	}
+
+	#[test]
+	fn read_lists_conflicts_and_names_what_is_open_without_its_text() {
+		use stencil_git::{
+			merge::{ConflictChunk, ConflictKind, ConflictStamp, MergeDoc, MergeHunk, SideMeta},
+			model::{Change, Conflict, WorkingFile},
+			rebase::{RebaseMode, RebaseSession, RebaseStep},
+			repo::MergeSession,
+		};
+
+		let caps = crate::view::read::Caps { rows: 20, ..crate::view::read::Caps::default() };
+		let mut snap = base_snapshot();
+		for i in 0..22 {
+			snap.working.files.push(WorkingFile {
+				path:           format!("src/file_{i:02}.rs"),
+				old_path:       None,
+				staged:         Some(Change::Conflicted),
+				unstaged:       Some(Change::Conflicted),
+				staged_stat:    None,
+				unstaged_stat:  None,
+				conflict:       Some(Conflict::BothModified),
+				staged_stamp:   0,
+				unstaged_stamp: 0,
+			});
+		}
+		let mut session = ready_session(snap);
+		let ids: Vec<String> = (0..25).map(|i| format!("{i:040x}")).collect();
+		session.sel = super::Selection::Commits { anchor: ids[0].clone(), ids };
+		let value = super::read_repo(&session.root, &session, &caps);
+		assert_eq!(value["conflicts"].as_array().unwrap().len(), 20);
+		assert_eq!(value["conflicts"][0], "src/file_00.rs");
+		assert_eq!(value["conflicts_more"], 2);
+		assert_eq!(value["selection"]["ids"].as_array().unwrap().len(), 20);
+		assert_eq!(value["selection"]["count"], 25);
+		assert!(value.get("resolving").is_none());
+		assert!(value.get("rebase").is_none());
+
+		let mut merge = MergeSession::loading(String::from("src/file_00.rs"));
+		merge.doc = Some(MergeDoc {
+			path:          String::from("src/file_00.rs"),
+			operation:     None,
+			left:          SideMeta::default(),
+			right:         SideMeta::default(),
+			eol:           stencil_git::merge::LineEnding::Lf,
+			final_newline: true,
+			encoding:      stencil_git::Encoding::Utf8,
+			kind:          ConflictKind::Text {
+				hunks: vec![MergeHunk::Conflict(ConflictChunk {
+					left_lines: vec![String::from("our secret")],
+					right_lines: vec![String::from("their secret")],
+					..ConflictChunk::default()
+				})],
+			},
+			stamp:         ConflictStamp::default(),
+			edited:        false,
+		});
+		session.merge = Some(merge);
+		let mut rebase = RebaseSession::new_loading(
+			1,
+			RebaseMode::Rebase,
+			String::from("main"),
+			None,
+			None,
+			String::from("main"),
+			0,
+			1,
+			true,
+		);
+		rebase.set_steps(vec![RebaseStep::new("aaaa", "first"), RebaseStep::new("bbbb", "second")]);
+		session.rebase = Some(rebase);
+		let value = super::read_repo(&session.root, &session, &caps);
+		assert_eq!(
+			value["resolving"],
+			serde_json::json!({ "path": "src/file_00.rs", "unresolved": 1 })
+		);
+		assert_eq!(
+			value["rebase"],
+			serde_json::json!({ "mode": "rebase", "steps": 2, "onto": "main", "auto_stash": true })
+		);
+		assert!(!value.to_string().contains("secret"));
 	}
 }

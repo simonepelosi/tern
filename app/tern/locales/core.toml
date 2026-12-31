@@ -31815,51 +31815,6 @@ vi = "Bản cập nhật không chứa gói ứng dụng."
 zh-Hans = "更新包中没有应用程序包。"
 zh-Hant = "更新包中沒有應用程式包。"
 
-[core.update.a_package_manager_installed_this_tern]
-en = "A package manager installed this Tern ({manager}), so it doesn't update itself. Update it there."
-ar = "ثُبّتت نسخة Tern هذه عبر مدير حزم ({manager})، لذا لا تحدّث نفسها. حدّثها من هناك."
-bg = "Този Tern ({manager}) е инсталиран от мениджър на пакети и не се обновява сам. Обновете го там."
-bn = "এই Tern ({manager}) একটি প্যাকেজ ম্যানেজার ইনস্টল করেছে, তাই এটি নিজে আপডেট হয় না। সেখান থেকেই আপডেট করুন।"
-cs = "Tuto aplikaci Tern nainstaloval správce balíčků ({manager}), takže se neaktualizuje sama. Aktualizujte ji tam."
-da = "En pakkehåndtering har installeret denne Tern ({manager}), så den opdaterer sig ikke selv. Opdatér den dér."
-de = "Ein Paketmanager hat dieses Tern installiert ({manager}), daher aktualisiert es sich nicht selbst. Aktualisiere es dort."
-el = "Αυτό το Tern το εγκατέστησε ένας διαχειριστής πακέτων ({manager}), οπότε δεν ενημερώνεται μόνο του. Ενημερώστε το εκεί."
-es = "Un gestor de paquetes instaló este Tern ({manager}), así que no se actualiza solo. Actualízalo desde allí."
-et = "Selle Terni ({manager}) on paigaldanud paketihaldur, seega see ei uuenda ennast ise. Uuenda seda seal."
-fa = "این Tern ({manager}) را یک مدیر بسته نصب کرده است، بنابراین خودش را به‌روز نمی‌کند. آن را از همان‌جا به‌روز کنید."
-fi = "Pakettienhallinta asensi tämän Ternin ({manager}), joten se ei päivitä itseään. Päivitä se siellä."
-fil = "Isang package manager ang nag-install ng Tern na ito ({manager}), kaya hindi ito nag-a-update nang mag-isa. I-update ito doon."
-fr = "Un gestionnaire de paquets a installé ce Tern ({manager}), il ne se met donc pas à jour lui-même. Mettez-le à jour depuis celui-ci."
-he = "מנהל חבילות התקין את Tern הזה ({manager}), ולכן הוא לא מתעדכן בעצמו. עדכנו אותו שם."
-hi = "इस Tern ({manager}) को पैकेज मैनेजर ने इंस्टॉल किया है, इसलिए यह खुद को अपडेट नहीं करता। इसे वहीं से अपडेट करें।"
-hr = "Ovaj Tern instalirao je upravitelj paketa ({manager}), pa se ne ažurira sam. Ažurirajte ga tamo."
-hu = "Ezt a Ternt csomagkezelő telepítette ({manager}), ezért nem frissíti önmagát. Frissítse ott."
-id = "Pengelola paket memasang Tern ini ({manager}), jadi Tern tidak memperbarui dirinya sendiri. Perbarui lewat pengelola paket tersebut."
-it = "Questa copia di Tern è stata installata da un gestore di pacchetti ({manager}), quindi non si aggiorna da sola. Aggiornarla da lì."
-ja = "この Tern はパッケージマネージャー ({manager}) でインストールされているため、自動では更新されません。そちらで更新してください。"
-kk = "Бұл Tern-ді пакет менеджері орнатқан ({manager}), сондықтан ол өздігінен жаңармайды. Оны сол жерден жаңартыңыз."
-ko = "패키지 관리자가 이 Tern({manager})을 설치했으므로 자체적으로 업데이트되지 않습니다. 해당 패키지 관리자에서 업데이트하세요."
-lt = "Šį Tern ({manager}) įdiegė paketų tvarkytuvė, todėl jis pats neatsinaujina. Atnaujinkite jį ten."
-ms = "Pengurus pakej memasang Tern ini ({manager}), jadi ia tidak mengemas kini dirinya sendiri. Kemas kininya di sana."
-nb = "En pakkebehandler installerte denne Tern-versjonen ({manager}), så den oppdaterer seg ikke selv. Oppdater den der."
-nl = "Een pakketbeheerder heeft deze Tern geïnstalleerd ({manager}), dus Tern werkt zichzelf niet bij. Werk Tern daar bij."
-pl = "Ten Tern został zainstalowany przez menedżer pakietów ({manager}), więc sam się nie aktualizuje. Zaktualizuj go tam."
-pt-BR = "Um gerenciador de pacotes instalou este Tern ({manager}), então ele não se atualiza sozinho. Atualize-o por lá."
-pt-PT = "Um gestor de pacotes instalou este Tern ({manager}), por isso ele não se atualiza sozinho. Atualize-o por lá."
-ro = "Acest Tern a fost instalat de un manager de pachete ({manager}), deci nu se actualizează singur. Actualizează-l de acolo."
-ru = "Этот Tern ({manager}) установлен менеджером пакетов и сам не обновляется. Обновите его там."
-si = "පැකේජ කළමනාකරුවෙකු ({manager}) මෙම Tern ස්ථාපනය කර ඇති නිසා එය තනිවම යාවත්කාලීන නොවේ. එය යාවත්කාලීන කරන්නේ එතැනිනි."
-sk = "Tento Tern nainštaloval správca balíkov ({manager}), preto sa neaktualizuje sám. Aktualizujte ho tam."
-sr = "Овај Tern ({manager}) је инсталиран преко менаџера пакета, па се не ажурира сам. Ажурирај га тамо."
-sv = "Ett pakethanteringsprogram installerade den här Tern ({manager}), så den uppdaterar sig inte själv. Uppdatera den där."
-th = "Tern นี้ติดตั้งโดยตัวจัดการแพ็กเกจ ({manager}) จึงอัปเดตตัวเองไม่ได้ โปรดอัปเดตผ่านตัวจัดการแพ็กเกจนั้น"
-tr = "Bu Tern'i bir paket yöneticisi kurdu ({manager}), bu yüzden kendini güncellemez. Güncellemeyi oradan yapın."
-uk = "Цей Tern установлено менеджером пакетів ({manager}), тому він не оновлюється сам. Оновіть його там."
-ur = "اس Tern کو پیکیج مینیجر ({manager}) نے انسٹال کیا ہے، اس لیے یہ خود کو اپ ڈیٹ نہیں کرتا۔ اسے وہیں سے اپ ڈیٹ کریں۔"
-vi = "Trình quản lý gói ({manager}) đã cài đặt Tern này nên nó không tự cập nhật. Hãy cập nhật tại đó."
-zh-Hans = "此 Tern 由包管理器（{manager}）安装，不会自行更新。请通过包管理器更新。"
-zh-Hant = "這個 Tern 是由套件管理員（{manager}）安裝的，因此不會自行更新。請透過該套件管理員更新。"
-
 [core.update.this_is_a_development_build_it_doesn_t_update]
 en = "This is a development build: it doesn't update itself."
 ar = "هذا إصدار تطويري: لا يحدّث نفسه."
@@ -48194,3 +48149,21 @@ ur = "ایجنٹ انسپیکٹر چھپائیں"
 vi = "Ẩn Trình kiểm tra tác nhân"
 zh-Hans = "隐藏智能体检查器"
 zh-Hant = "隱藏智慧代理檢閱器"
+
+[core.commands.keyboard_shortcuts]
+en = "Keyboard shortcuts"
+
+[core.command_keywords.keyboard_shortcuts]
+en = "keybindings|cheatsheet|hotkeys|keys|help"
+
+[core.shortcuts.title]
+en = "Keyboard shortcuts"
+
+[core.shortcuts.search_placeholder]
+en = "Filter shortcuts…"
+
+[core.shortcuts.customize]
+en = "Customize…"
+
+[core.shortcuts.no_matches]
+en = "No matching shortcuts"
