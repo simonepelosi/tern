@@ -1438,6 +1438,20 @@ impl Canvas {
 			.extend(self.frame.frame_target.replace(t));
 	}
 
+	/// Retires any persistent frame target held by a blank transparent fragment
+	/// canvas and clears its planned passes: a blank fragment draws nothing, so
+	/// it needs neither a persistent texture nor a clear pass.
+	pub(crate) fn retire_blank_frame(&mut self) {
+		self.bufs.ops.clear();
+		self.frame.shift = None;
+		self.frame.drawable = None;
+		self.targets.retired.extend(self.frame.frame_target.take());
+		self.forget(Tex::Frame);
+		self.damage.full_redraw = false;
+		self.damage.redraw = Some(Vec::new());
+		self.damage.tiles.clear();
+	}
+
 	/// Between frames, with the GPU done with them: lets the system take the
 	/// persistent frame's memory if it runs short, which only the next plan
 	/// reads.

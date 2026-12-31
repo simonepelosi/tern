@@ -237,11 +237,16 @@ impl Grid {
 			// when the block has not moved since the previous draw.
 			let selected =
 				span.is_some_and(|s| selection.as_ref().is_some_and(|r| r.contains(&s.row)));
+			let shown = span.map(|s| (px(self.view.layout.y(s.row) - self.view.scroll), px(s.h)));
+			let retention = if shown.is_some() {
+				Retention::WINDOWED
+			} else {
+				Retention::NONE
+			};
 			for el in std::iter::once(block.el).chain(block.copies.iter().map(|&(_, el)| el)) {
-				window_content(doc, el);
+				set_block_retention(doc, el, retention);
 				doc.toggle_class(el, "grid-selected", selected);
 			}
-			let shown = span.map(|s| (px(self.view.layout.y(s.row) - self.view.scroll), px(s.h)));
 			if shown == block.shown {
 				continue;
 			}
@@ -257,16 +262,15 @@ impl Grid {
 	}
 }
 
-/// Records what block host `el` holds into windowed fragments
-/// ([`stencil_ui::retention::Recording::Windowed`]), each the part near
-/// what shows: moving the host with the scroll ([`place_block`]) then only
-/// places their recordings anew, the content as it was not painted again,
-/// however tall it is.
-fn window_content(doc: &mut Document, el: NodeId) {
+/// Sets retention on block host `el`'s children: [`Retention::WINDOWED`] while
+/// shown so moving the host with scroll re-places its recording without
+/// repainting, and [`Retention::NONE`] while hidden so its fragment canvas is
+/// dropped instead of staying resident.
+fn set_block_retention(doc: &mut Document, el: NodeId, retention: Retention) {
 	for i in 0..doc.children(el).len() {
 		let child = doc.children(el)[i];
 		if !doc.node(child).is_text() {
-			doc.set_retention(child, Retention::WINDOWED);
+			doc.set_retention(child, retention);
 		}
 	}
 }

@@ -3353,6 +3353,70 @@ fn shadow_index_preserves_reuse_priority_and_eviction() {
 	assert_eq!(canvas.shadow_for(1 + POOL_FRAMES, &gpu.device, Tex::Pool(p1), 4), 0);
 }
 
+#[test]
+fn blank_fragment_allocates_no_frame_target_and_releases_prior_target() {
+	let gpu = Gpu::new().unwrap();
+	let mut renderer = Renderer::new(&gpu);
+	let id = FragmentId::next();
+	let rect = Rect::new(8.0, 8.0, 200.0, 120.0);
+
+	// An initially blank fragment publishes blank without creating a frame
+	// target.
+	let blank_frag = Arc::new(Fragment {
+		id,
+		version: 1,
+		size: Size::new(200.0, 120.0),
+		origin: Vec2::ZERO,
+		scene: Scene::new(stencil_color::Rgba8::TRANSPARENT),
+	});
+	// Warm the root frame target once so `t.created` measures only the fragment.
+	frame(&mut renderer, &gpu, &Scene::new(stencil_color::Rgba8::TRANSPARENT));
+	let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	scene.fragment(rect, &blank_frag);
+	let t = frame(&mut renderer, &gpu, &scene);
+	assert_eq!(t.created, 0, "a blank fragment allocates no GPU target");
+	let fc = renderer
+		.fragments
+		.get(id)
+		.expect("blank fragment canvas entry");
+	assert!(fc.canvas.frame.frame_target.is_none());
+	assert!(fc.published.as_ref().is_some_and(|p| p.blank));
+	assert_eq!(fc.canvas.resident_bytes(), 0);
+
+	// Once it draws content, it allocates a frame target and renders.
+	let mut drawn_scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	fill(&mut drawn_scene, Rect::new(0.0, 0.0, 80.0, 40.0), Rgba::new(0.8, 0.2, 0.2, 1.0));
+	let drawn_frag = Arc::new(Fragment {
+		id,
+		version: 2,
+		size: Size::new(200.0, 120.0),
+		origin: Vec2::ZERO,
+		scene: drawn_scene,
+	});
+	let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	scene.fragment(rect, &drawn_frag);
+	frame(&mut renderer, &gpu, &scene);
+	let fc = renderer.fragments.get(id).expect("drawn fragment");
+	assert!(fc.canvas.frame.frame_target.is_some());
+	assert!(fc.published.as_ref().is_some_and(|p| !p.blank));
+
+	// Turning blank again retires the frame target back to the recycler.
+	let blank_frag_v3 = Arc::new(Fragment {
+		id,
+		version: 3,
+		size: Size::new(200.0, 120.0),
+		origin: Vec2::ZERO,
+		scene: Scene::new(stencil_color::Rgba8::TRANSPARENT),
+	});
+	let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+	scene.fragment(rect, &blank_frag_v3);
+	frame(&mut renderer, &gpu, &scene);
+	let fc = renderer.fragments.get(id).expect("re-blanked fragment");
+	assert!(fc.canvas.frame.frame_target.is_none());
+	assert!(fc.published.as_ref().is_some_and(|p| p.blank));
+	assert_eq!(fc.canvas.memory().frames, 0);
+}
+
 test_gpu::batch!(shared_device_regressions:
 	graph_tiles_a_disjoint_input_and_keeps_source_alpha_available,
 	rotated_backdrop_graph_flood_respects_its_local_subregion,

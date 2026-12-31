@@ -69,7 +69,8 @@ impl Canvas {
 		let c = clear.clamp().premultiply();
 		let held = self.frame.frame_target.as_ref().map(|t| [t.w, t.h]);
 		self.frame.frame_dims = view.frame_dims(sh, held);
-		if drawable.is_none() {
+		let defer_blank = drawable.is_none() && me.is_some() && c.0[3] == 0.0;
+		if drawable.is_none() && !defer_blank {
 			self.ensure_frame(sh, device, view);
 		}
 		// Leaves drawn by the last plan of this view into this frame are
@@ -134,7 +135,14 @@ impl Canvas {
 		self.bufs.prims.truncate(self.bufs.prim_count);
 		self.bufs.runs.entries.truncate(self.bufs.runs.cursor);
 		self.emit(surf);
-		if let Some(origin) = drawable {
+		let blank_fragment = defer_blank && self.blank();
+		if defer_blank {
+			if blank_fragment {
+				self.retire_blank_frame();
+			} else {
+				self.ensure_frame(sh, device, view);
+			}
+		} else if let Some(origin) = drawable {
 			// A fresh drawable can serve as the frame only if the last pass
 			// completely defines it and preceding work never touches it.
 			view.drawable = match self.bufs.ops.split_last() {
@@ -151,11 +159,13 @@ impl Canvas {
 			self.ensure_frame(sh, device, view);
 		}
 		drop(span);
-		if !damaged {
-			let _span = tracing::trace_span!("damage").entered();
-			self.damage([w, h], origin, scale, me.is_some());
+		if !blank_fragment {
+			if !damaged {
+				let _span = tracing::trace_span!("damage").entered();
+				self.damage([w, h], origin, scale, me.is_some());
+			}
+			self.plan_msaa(sh, device);
 		}
-		self.plan_msaa(sh, device);
 		self.leaves.view = self.leaves.track.then_some(key);
 		// Replayable while it drew only into its frame, from targets that
 		// outlive the frame.

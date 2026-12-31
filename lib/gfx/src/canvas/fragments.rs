@@ -1642,8 +1642,12 @@ impl FragCanvas {
 		};
 		self.complete = canvas.bufs.missing == 0;
 		// A moved window's new target is new pixels too, whatever it redraws.
+		// Transitioning into or out of blankness changes what parents draw too.
+		let blank = canvas.blank();
+		let was_blank = self.published.as_ref().is_some_and(|p| p.blank);
 		let changed = canvas.damage.redraw.as_ref().is_none_or(|r| !r.is_empty())
-			|| canvas.frame.shift.is_some();
+			|| canvas.frame.shift.is_some()
+			|| (self.published.is_some() && blank != was_blank);
 		if changed {
 			self.generation += 1;
 		}
@@ -1657,15 +1661,16 @@ impl FragCanvas {
 			} else {
 				canvas.damage.redraw.clone()
 			};
-			self.published = canvas.frame.frame_target.as_ref().map(|t| {
-				#[cfg_attr(
-					wasm,
-					expect(
-						clippy::arc_with_non_send_sync,
-						reason = "wasm GPU handles are not Send; the browser runs one thread"
-					)
-				)]
-				Arc::new(Published {
+			#[cfg_attr(
+				wasm,
+				expect(
+					clippy::arc_with_non_send_sync,
+					reason = "wasm GPU handles are not Send; the browser runs one thread"
+				)
+			)]
+			let publish = |published: Published| Some(Arc::new(published));
+			self.published = match canvas.frame.frame_target.as_ref() {
+				Some(t) => publish(Published {
 					size: self.size,
 					scale: self.scale,
 					at: self.window.at,
@@ -1675,9 +1680,22 @@ impl FragCanvas {
 					tiles: canvas.damage.tiles.clone(),
 					redraw,
 					bind: t.bind.clone(),
-					blank: canvas.blank(),
-				})
-			});
+					blank,
+				}),
+				None if blank => publish(Published {
+					size:       self.size,
+					scale:      self.scale,
+					at:         self.window.at,
+					px:         self.px,
+					dims:       [1, 1],
+					generation: self.generation,
+					tiles:      Vec::new(),
+					redraw:     Some(Vec::new()),
+					bind:       sh.dummy.bind.clone(),
+					blank:      true,
+				}),
+				None => None,
+			};
 		}
 		let mut recorded = if encode {
 			let commands = commands.get_or_insert_with(|| encoder.commands(device));

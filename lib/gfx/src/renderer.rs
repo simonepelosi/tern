@@ -5197,8 +5197,8 @@ impl Renderer {
 			let raster = sane_scale(scale);
 			let mut placed = Vec::with_capacity(pieces.len());
 			for piece in pieces {
-				// One without a target shows nothing.
-				let Some(published) = views.shared(piece.id) else {
+				// One without a target or with nothing drawn shows nothing.
+				let Some(published) = views.shared(piece.id).filter(|p| !p.blank) else {
 					continue;
 				};
 				if published.scale != raster {

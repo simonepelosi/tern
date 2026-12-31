@@ -4613,3 +4613,76 @@ fn a_middle_press_scrolls_the_scrollback_unless_the_program_takes_the_mouse() {
 	let reports = String::from_utf8(sent.lock().clone()).unwrap();
 	assert!(reports.starts_with("\x1b[<1;") && reports.ends_with('m'), "{reports:?}");
 }
+
+#[test]
+fn gone_surface_block_hides_layout_and_drops_windowed_retention() {
+	<stencil_effects::Effects as stencil_ui::Plugin>::register();
+	<stencil_kit::Kit as stencil_ui::Plugin>::register();
+	let mut doc = Document::new();
+	doc.add_compiled(&SHEET);
+	doc.set_viewport(800.0, 600.0, 1.0);
+	let body = doc.body();
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let inbox = stencil_term::Inbox::new();
+	let config = stencil_term::Config { surfaces: true, ..stencil_term::Config::default() };
+	let mut screen = stencil_term::Screen::with_config(80, 24, config);
+	// Create an inline surface at row 0, then enter alt-screen so its block
+	// becomes `.gone`.
+	screen.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"flow\"}\x1b\\");
+	let key = screen
+		.surfaces()
+		.iter()
+		.next()
+		.expect("inline surface")
+		.key();
+	let term = Rc::new(RefCell::new(Terminal::remote(screen, Recorder(sent), &inbox)));
+	let handle = GridHandle::mount(&mut doc, body, term.clone());
+	doc.set_style(handle.root(), "width:800px;height:600px");
+
+	let (block_el, child_el) = handle
+		.with_grid(&mut doc, |grid, doc| {
+			let block = grid.block(doc, key);
+			let child = doc.create(Tag::Div);
+			doc.set_style(child, "width:600px;height:120px;background:#234");
+			doc.append(block, child);
+			grid.adopt_cell(doc, Cell(Metrics { font: 13, w: 8.0, h: 17.0, advance: 8.0 }));
+			grid.draw(doc, &mut term.borrow_mut());
+			(block, child)
+		})
+		.expect("grid");
+	doc.update(0.0);
+	handle.with_grid(&mut doc, |grid, doc| grid.draw(doc, &mut term.borrow_mut()));
+	doc.update(16.0);
+	assert!(!doc.has_class(block_el, "gone"), "anchored block is shown");
+	assert!(doc.node(block_el).layout().has_box, "shown block is laid out");
+	let gpu = stencil_ui::gfx::Gpu::new().ok();
+	let mut renderer = gpu.as_ref().map(stencil_ui::gfx::Renderer::new);
+	if let (Some(gpu), Some(renderer)) = (gpu.as_ref(), renderer.as_mut()) {
+		doc.scene(gpu, renderer);
+		assert!(doc.fragment(child_el).is_some(), "shown block child records a windowed fragment");
+	}
+
+	// Switch to alt screen: the inline block has no anchor and becomes `.gone`.
+	term.borrow_mut().screen_mut().feed(b"\x1b[?1049h");
+	handle.with_grid(&mut doc, |grid, doc| grid.draw(doc, &mut term.borrow_mut()));
+	doc.update(32.0);
+	assert!(doc.has_class(block_el, "gone"), "unanchored block gets .gone");
+	assert!(!doc.node(block_el).layout().has_box, ".tv-block.gone is display: none");
+	if let (Some(gpu), Some(renderer)) = (gpu.as_ref(), renderer.as_mut()) {
+		doc.scene(gpu, renderer);
+		assert!(doc.fragment(child_el).is_none(), "gone block drops fragment retention");
+	}
+
+	// Leave alt screen: the block restores layout and windowed retention.
+	term.borrow_mut().screen_mut().feed(b"\x1b[?1049l");
+	handle.with_grid(&mut doc, |grid, doc| grid.draw(doc, &mut term.borrow_mut()));
+	doc.update(48.0);
+	handle.with_grid(&mut doc, |grid, doc| grid.draw(doc, &mut term.borrow_mut()));
+	doc.update(64.0);
+	assert!(!doc.has_class(block_el, "gone"), "returning to main screen clears .gone");
+	assert!(doc.node(block_el).layout().has_box, "restored block lays out again");
+	if let (Some(gpu), Some(renderer)) = (gpu.as_ref(), renderer.as_mut()) {
+		doc.scene(gpu, renderer);
+		assert!(doc.fragment(child_el).is_some(), "restored block regains fragment retention");
+	}
+}

@@ -2941,6 +2941,34 @@ mod tests {
 	}
 
 	#[test]
+	fn visibility_hidden_fragment_root_emits_no_fragment_reference() {
+		let Ok(gpu) = gfx::Gpu::new() else {
+			return;
+		};
+		let mut renderer = gfx::Renderer::new(&gpu);
+		let mut doc = Document::new();
+		let [pane, _row, _side] = fragment_page(&mut doc);
+		doc.set_retention(pane, Retention::WINDOWED);
+		doc.update(0.0);
+		doc.scene(&gpu, &mut renderer);
+		assert_eq!(references(&doc), 1, "visible windowed fragment emits a reference");
+
+		doc.style(pane).text(Property::Visibility, "hidden");
+		doc.update(16.0);
+		doc.scene(&gpu, &mut renderer);
+		assert_eq!(
+			references(&doc),
+			0,
+			"visibility: hidden fragment with no visible descendants emits no fragment reference"
+		);
+
+		doc.style(pane).text(Property::Visibility, "visible");
+		doc.update(32.0);
+		doc.scene(&gpu, &mut renderer);
+		assert_eq!(references(&doc), 1, "restoring visibility re-emits the fragment reference");
+	}
+
+	#[test]
 	fn recording_keeps_clean_runs_and_layers_when_another_row_changes() {
 		struct Image(super::ImageKey);
 		impl crate::Painted for Image {

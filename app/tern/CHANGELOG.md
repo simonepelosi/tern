@@ -133,6 +133,7 @@ versions (`src/changelog.rs`).
 - On macOS, Windows and Linux, connecting to a host by its endpoint id asks your router (UPnP, NAT-PMP or PCP) for a temporary port, so more connections are direct
 - Tern uses less CPU and GPU while its window is in the background: working tabs and chats hold their animations still
 - Newly opened windows use less video memory at many sizes until enlarged, and idle windows on macOS use less memory, most noticeably after scrolling or animations
+- Off-screen surface blocks and blank layers release their layout and video memory instead of staying allocated in the background
 - Terminal notifications sent in many pieces use less memory, especially when they include a large icon
 
 #### omp & agent chats

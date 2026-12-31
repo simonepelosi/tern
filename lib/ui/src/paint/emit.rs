@@ -1095,9 +1095,11 @@ impl<'a> Emitter<'a> {
 				placement.window = state.window;
 			}
 		}
-		self
-			.scene
-			.fragment(gfx::Rect::from_origin_size(origin + at, fragment.size), &fragment);
+		if fragment.scene.draws_anything() {
+			self
+				.scene
+				.fragment(gfx::Rect::from_origin_size(origin + at, fragment.size), &fragment);
+		}
 		self.outer_ink(node, border, view, true);
 		if translation.is_none() {
 			self.close(plan);
@@ -1538,6 +1540,9 @@ impl<'a> Emitter<'a> {
 		self.sync(plan, self.base);
 		if layered {
 			self.scene.pop_layer();
+		}
+		if !self.scene.draws_anything() {
+			self.scene.clear(stencil_color::Rgba8::TRANSPARENT);
 		}
 		self.resume();
 		(self.snap, self.bound, self.local) = saved;
