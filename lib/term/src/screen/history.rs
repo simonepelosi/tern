@@ -113,9 +113,11 @@ impl Screen {
 	}
 
 	/// Collects any finished background scrollback pack jobs without blocking,
-	/// freeing uncollected `Done` buffers once streaming pauses. Jobs still
-	/// running wake `wake` when they are over, to be collected by another call.
+	/// freeing uncollected `Done` buffers and the rows kept for the next
+	/// synchronized update once streaming pauses. Jobs still running wake
+	/// `wake` when they are over, to be collected by another call.
 	pub(crate) fn poll_history(&mut self, #[cfg(native)] wake: &Wake) {
+		self.vt.frozen_pool = Vec::new();
 		self.scroll.history.poll_ready(
 			#[cfg(native)]
 			wake,

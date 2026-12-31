@@ -11,9 +11,6 @@ use crate::{
 	model::{DiffDoc, DiffRequest, FileBases, FileDoc, Rev, Scope, Whitespace, short},
 };
 
-/// The empty tree: the base of a root commit.
-pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
 /// How many leading bytes [`file`] scans for a NUL to call content binary.
 const BINARY_PROBE: usize = 8000;
 
@@ -191,6 +188,8 @@ pub fn diff_sides(
 			dels: 0,
 			patchable: false,
 			assets: Some(Box::new(assets)),
+			mode_change: None,
+			submodule: None,
 		});
 	}
 	let mut paths = vec![req.path.as_str()];
@@ -266,6 +265,10 @@ pub fn diff_sides(
 	} else {
 		None
 	};
+	let mode_change = parse_mode_change(&patch.header);
+	let submodule = (!patch.binary)
+		.then(|| parse_submodule_diff(&patch.header, &rows))
+		.flatten();
 	let mut doc = DiffDoc {
 		request: req.clone(),
 		old_label,
@@ -277,8 +280,11 @@ pub fn diff_sides(
 		dels,
 		patchable: req.whitespace.patchable()
 			&& !conflicted
+			&& submodule.is_none()
 			&& matches!(req.scope, Scope::Staged | Scope::Unstaged),
 		assets,
+		mode_change,
+		submodule,
 	};
 	if req.whitespace == Whitespace::IgnoreFormatting {
 		formatting::demote(&mut doc);
@@ -905,5 +911,71 @@ pub mod tests {
 		let doc = whole(&parent.repo(), &req).unwrap();
 		assert_eq!(doc.text, format!("Subproject commit {new}\n").as_str());
 		assert_eq!(doc.bases.index.unwrap(), format!("Subproject commit {old}\n").as_str());
+
+		let diff_doc = diff(&parent.repo(), &req).unwrap();
+		let sub_diff = diff_doc.submodule.expect("submodule diff parsed");
+		assert_eq!(sub_diff.old.as_deref(), Some(old.as_str()));
+		assert_eq!(sub_diff.new.as_deref(), Some(new.as_str()));
+		assert!(!sub_diff.dirty);
+		assert!(!diff_doc.patchable);
+	}
+
+	#[test]
+	fn intraline_tokens_highlights_multiple_changed_words() {
+		let old = "let alpha = foo(bar, baz);";
+		let new = "let alpha = qux(bar, quux);";
+		let (old_marks, new_marks) = intraline_tokens(old, new);
+		let old_slices: Vec<&str> = old_marks.iter().map(|&(a, z)| &old[a..z]).collect();
+		let new_slices: Vec<&str> = new_marks.iter().map(|&(a, z)| &new[a..z]).collect();
+		assert_eq!(old_slices, vec!["foo", "baz"]);
+		assert_eq!(new_slices, vec!["qux", "quux"]);
+	}
+
+	#[test]
+	fn parse_mode_change_reads_old_and_new_modes() {
+		let header: &[&[u8]] =
+			&[b"diff --git a/run.sh b/run.sh", b"old mode 100644", b"new mode 100755"];
+		assert_eq!(
+			parse_mode_change(header),
+			Some(ModeChange { old: "100644".into(), new: "100755".into() })
+		);
+		let unchanged: &[&[u8]] = &[b"old mode 100644", b"new mode 100644"];
+		assert_eq!(parse_mode_change(unchanged), None);
+	}
+
+	#[test]
+	fn parse_submodule_diff_detects_dirty_and_clean_subprojects() {
+		let patch = concat!(
+			"diff --git a/sub b/sub\n",
+			"index 1111111..2222222 160000\n",
+			"--- a/sub\n",
+			"+++ b/sub\n",
+			"@@ -1 +1 @@\n",
+			"-Subproject commit 1111111111111111111111111111111111111111\n",
+			"+Subproject commit 2222222222222222222222222222222222222222-dirty\n",
+		);
+		let parsed = parse(patch.as_bytes());
+		let (rows, _) = align(&parsed.hunks, Encoding::Utf8);
+		let sub = parse_submodule_diff(&parsed.header, &rows).expect("submodule diff");
+		assert_eq!(sub.old.as_deref(), Some("1111111111111111111111111111111111111111"));
+		assert_eq!(sub.new.as_deref(), Some("2222222222222222222222222222222222222222"));
+		assert!(sub.dirty);
+	}
+
+	#[test]
+	fn find_line_ranges_supports_case_word_and_regex() {
+		assert_eq!(find_line_ranges("Foo foo FOO", "foo", false, false, false), vec![
+			(0, 3),
+			(4, 7),
+			(8, 11)
+		]);
+		assert_eq!(find_line_ranges("Foo foo FOO", "foo", true, false, false), vec![(4, 7)]);
+		assert_eq!(find_line_ranges("foobar foo _foo", "foo", false, true, false), vec![(7, 10)]);
+		assert_eq!(find_line_ranges("a1 b22 c333", r"[a-z]\d+", false, false, true), vec![
+			(0, 2),
+			(3, 6),
+			(7, 11)
+		]);
+		assert!(find_line_ranges("abc", "[", false, false, true).is_empty());
 	}
 }

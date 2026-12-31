@@ -19,11 +19,15 @@ pub use runner::Worker;
 
 use crate::{
 	GitConfig, ai_stage,
+	blame::BlameFile,
+	merge::MergeDoc,
 	model::{
-		Commit, CommitDetail, DiffDoc, DiffRequest, FileDoc, Oid, Operation, RangeDetail, RepoPrefs,
-		ReviewDetail, ReviewSource, Scope, Snapshot, Update, Working,
+		Change, Commit, CommitDetail, DiffCounts, DiffDoc, DiffRequest, FileDoc, Oid, Operation,
+		RangeDetail, RefVisibility, RepoPrefs, Rev, ReviewDetail, ReviewSource, Scope, Snapshot,
+		Update, Working,
 	},
-	ops::{Op, Outcome},
+	ops::{AuthInput, Op, Outcome},
+	rebase::{RebaseMode, RebaseStep},
 };
 
 #[cfg(native)]
@@ -59,6 +63,11 @@ pub enum Job {
 		/// Newest selected commit.
 		newest: Oid,
 	},
+	/// An arbitrary (non-contiguous) batch of selected commits, newest first.
+	Batch {
+		/// Selected commit ids, newest first.
+		ids: Vec<Oid>,
+	},
 	/// What a review source holds ([`Event::Review`]).
 	Review(ReviewSource),
 	/// One file's aligned diff, streamed: [`Event::DiffStream`] progress
@@ -83,6 +92,13 @@ pub enum Job {
 		/// Path.
 		path: String,
 	},
+	/// Per-line blame for a file at a revision.
+	Blame {
+		/// Path.
+		path: String,
+		/// Revision to blame.
+		rev:  Rev,
+	},
 	/// Unified patch text for the AI prompts.
 	Patch {
 		/// Which trees.
@@ -97,8 +113,26 @@ pub enum Job {
 	RepoPrefs,
 	/// A mutation, followed by a refresh.
 	Op(Op),
+	/// A mutation retried once with ephemeral credentials or passphrase,
+	/// followed by a refresh.
+	OpWithAuth {
+		/// The mutation to retry.
+		op:   Op,
+		/// Ephemeral credentials or passphrase (never persisted or logged).
+		auth: AuthInput,
+	},
 	/// New call settings for every later job.
 	Configure(GitConfig),
+	/// Per-file text encoding override (`None` restores the repository default).
+	SetFileEncoding {
+		/// Repository-relative path.
+		path:     String,
+		/// Explicit encoding, or `None` to clear the override.
+		encoding: Option<crate::Encoding>,
+	},
+	/// New graph ref visibility and pinned-branch state; triggers a fresh
+	/// snapshot using that filter.
+	SetVisibility(Box<RefVisibility>),
 	/// The AI staging units of the unstaged changes to `tracked` (their
 	/// hunks) and of the `untracked` files (their heads).
 	StageUnits {
@@ -112,6 +146,35 @@ pub enum Job {
 	Blob {
 		/// Git's `<rev>:<repo-relative path>` (`:0:<path>`: the index).
 		spec: String,
+	},
+	/// Per-commit diffstats (`files`, `additions`, `deletions`) for the
+	/// graph's `Changes` column, answered by [`Event::CommitStats`].
+	CommitStats {
+		/// Commit ids to measure.
+		ids: Vec<Oid>,
+	},
+	/// Enumerate commits for an interactive rebase (`base..HEAD`) or
+	/// interactive cherry-pick (`shas`), answered by [`Event::RebasePlan`].
+	RebasePlan {
+		/// Panel mode (`Rebase` enumerates `base..HEAD`; `CherryPick` reads
+		/// `shas`).
+		mode: RebaseMode,
+		/// Base revision for `RebaseMode::Rebase` (`None` for root).
+		base: Option<String>,
+		/// Chronological commit SHAs for `RebaseMode::CherryPick`.
+		shas: Vec<Oid>,
+	},
+	/// Read unmerged stages (`:1:`, `:2:`, `:3:`) and commit metadata for
+	/// `path`, answered by [`Event::MergeConflict`].
+	MergeConflict {
+		/// Repository-relative path.
+		path: String,
+	},
+	/// Verify a single commit's GPG/SSH signature off the critical `Detail`
+	/// read path, answered by [`Event::Signature`].
+	VerifySignature {
+		/// Commit OID to verify.
+		id: Oid,
 	},
 }
 
@@ -133,17 +196,23 @@ pub enum Event {
 	/// Refs unchanged: fresh index and worktree status only.
 	Status {
 		/// Index and worktree status.
-		working:   Working,
+		working:         Working,
 		/// The operation in progress.
-		operation: Option<Operation>,
+		operation:       Option<Operation>,
+		/// Pending merge/squash message or configured `commit.template`.
+		#[serde(default)]
+		commit_template: Option<(String, String)>,
 	},
 	/// Updated changed-path count from a linked worktree, independent of
 	/// history.
 	Worktree {
 		/// Root as listed in the snapshot.
-		path:    std::path::PathBuf,
+		path:        std::path::PathBuf,
 		/// Zero removes the working-tree row.
-		changes: usize,
+		changes:     usize,
+		/// Per-change-type breakdown for `changes`.
+		#[serde(default)]
+		diff_counts: DiffCounts,
 	},
 	/// A commit's detail.
 	Detail(Box<CommitDetail>),
@@ -166,9 +235,28 @@ pub enum Event {
 	/// A file's history.
 	FileHistory {
 		/// The file.
-		path:    String,
+		path:     String,
 		/// Newest first.
-		commits: Vec<Commit>,
+		commits:  Vec<Commit>,
+		/// Per-commit file change kind (parallel to `commits`).
+		#[serde(default)]
+		changes:  Vec<Option<Change>>,
+		/// Per-commit `(path, old_path)` (parallel to `commits`), where
+		/// `old_path` is `Some` for renames and copies.
+		#[serde(default)]
+		paths:    Vec<(String, Option<String>)>,
+		/// Older commits remain beyond the loaded window.
+		#[serde(default)]
+		has_more: bool,
+	},
+	/// Per-line blame for a file at a revision.
+	Blame {
+		/// The file.
+		path:  String,
+		/// Revision blamed.
+		rev:   Rev,
+		/// Parsed blame entries.
+		blame: Box<BlameFile>,
 	},
 	/// Patch text.
 	Patch {
@@ -211,6 +299,19 @@ pub enum Event {
 		spec: String,
 		/// What it holds.
 		blob: crate::asset::Blob,
+	},
+	/// Per-commit diffstats ([`Job::CommitStats`]).
+	CommitStats(Vec<(Oid, crate::graph::CommitStat)>),
+	/// Enumerated interactive rebase or cherry-pick steps ([`Job::RebasePlan`]).
+	RebasePlan(Result<Vec<RebaseStep>, String>),
+	/// A parsed 3-way merge conflict document ([`Job::MergeConflict`]).
+	MergeConflict(Box<MergeDoc>),
+	/// Verified GPG/SSH signature for commit `id` ([`Job::VerifySignature`]).
+	Signature {
+		/// Commit OID that was checked.
+		id:        Oid,
+		/// Parsed signature status, or `None` if unsigned.
+		signature: Option<crate::model::Signature>,
 	},
 }
 

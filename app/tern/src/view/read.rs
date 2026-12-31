@@ -578,6 +578,12 @@ pub fn text(kind: &str, value: &Value, chars: usize) -> String {
 					let _ = writeln!(out, "!! {}", path.as_str().unwrap_or_default());
 				}
 			}
+			if let Some(path) = value["resolving"]["path"].as_str() {
+				let _ = match value["resolving"]["unresolved"].as_u64() {
+					Some(left) => writeln!(out, "Resolving {path} ({left} conflicts left)"),
+					None => writeln!(out, "Resolving {path}"),
+				};
+			}
 			omitted(&mut out, value, "conflicts_more", "rows");
 			if let Some(commits) = value["commits"].as_array() {
 				for commit in commits {

@@ -125,6 +125,9 @@ fn other_marks(base: char, tail: &str, mut end: usize, left: usize) -> usize {
 #[must_use]
 #[inline]
 pub(crate) fn widens_narrow_cell(c: char) -> bool {
+	if c.is_ascii() {
+		return false;
+	}
 	char_width(c) != 0 && {
 		let mut cluster = xutf::Cluster::new('a');
 		cluster.push(c) && cluster.width() == 2
@@ -199,6 +202,7 @@ impl Segmenter {
 	///
 	/// The first character of a cell always continues it: there is no break
 	/// before the character that starts a cell.
+	#[inline]
 	pub(crate) fn step(&mut self, c: char) -> bool {
 		// A later character continues the cluster unless xutf starts a new
 		// one with it: the last cluster of what was stepped, which kitty's
@@ -260,6 +264,7 @@ impl Segmenter {
 	/// ([`xutf::Cluster::joins_simple`]), as after another simple character
 	/// or a base and its combining marks. False for a segmenter nothing was
 	/// stepped into, which takes any character as its cell's first.
+	#[inline]
 	pub(crate) fn breaks_before_simple(&self) -> bool {
 		self.cluster.is_some_and(|cluster| !cluster.joins_simple())
 	}

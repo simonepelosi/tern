@@ -24,7 +24,12 @@ impl Canvas {
 		#[cfg(any(target_os = "macos", target_os = "ios"))]
 		self.rouse();
 		self.replay.reset();
-		self.leaves.begin(me.is_some() && drawable.is_none());
+		// Skip top-level leaf tracking whenever the scene has backdrop-reading
+		// layers: `leaves.on` is disabled under backdrops anyway, so collecting
+		// leaves into `self.leaves.cur` would only waste HashMap work.
+		self
+			.leaves
+			.begin(me.is_some() && drawable.is_none() && !self.damage.hashes.backdrops);
 		self.timings.created = 0;
 		self.timings.backdrops = 0;
 		self.bufs.missing = 0;
@@ -187,8 +192,9 @@ impl Canvas {
 
 	/// Replays the last plan for `view` instead of planning `scene` again
 	/// ([`Replay`]): `scene` is the recording it planned, and only what the
-	/// canvases it composites at the top level show, or the opacity of
-	/// slotted layers it composites at the top level, may have changed. Their
+	/// canvases it composites at the top level show, or the opacity and place
+	/// ([`can_patch_translation`]) of slotted layers it composites at the top
+	/// level, may have changed. Their
 	/// items (and composites) are patched as a plan would record them, the
 	/// damage follows from the items, and the ops, instances and data stand
 	/// (the frame data too, unless [`Replay::patched`]). False, with nothing
@@ -220,18 +226,34 @@ impl Canvas {
 				return false;
 			}
 		}
-		// Only their opacity may change, without one ceasing to show or
-		// turning opaque (a plan could then fold it).
+		let View { px, scale, window, clip, .. } = view;
+		let origin = Vec2::from(window.map_or_default(|v| v.at.map(|t| t as f32 / scale)));
+		let frame_bounds =
+			Rect::from_origin_size(origin, Size::new(px[0] as f32 / scale, px[1] as f32 / scale));
+		let safe_bounds = clip.map_or(frame_bounds, |c| frame_bounds.intersect(&c));
+		let root_clip_hash = clip.map_or(0, |r| mix(0, hash_of(&(r, Radii::ZERO))));
+		// Opacity changes always replay (without ceasing to show or turning
+		// opaque, which a plan could fold). Exact whole-texel 2D translations
+		// of unclipped, uncropped, unfiltered normal-blend layers also replay
+		// by patching the composite matrix, draw bounds and item rects.
 		for site in &r.sites {
 			let Some((scene, Cmd::PushLayer(layer))) = scene.get_command(site.cmd) else {
 				return false;
 			};
 			let layer = sh.slots.resolve(scene.data.layer(*layer));
 			let opacity = opacity_of(&layer);
+			if opacity <= 0.0 || (site.opacity < 1.0 && opacity >= 1.0) {
+				return false;
+			}
 			if layer.transform != site.transform
-				|| opacity <= 0.0
-				|| (site.opacity < 1.0 && opacity >= 1.0)
-			{
+				&& !can_patch_translation(
+					site,
+					&layer,
+					&self.bufs.comps[site.comp],
+					scale,
+					safe_bounds,
+					root_clip_hash,
+				) {
 				return false;
 			}
 		}
@@ -249,11 +271,19 @@ impl Canvas {
 			}
 		}
 		let _span = tracing::trace_span!("replay", commands = scene.command_count()).entered();
-		// Patch the items (and composites), noting what they held.
+		// Patch the items (and composites), noting what they held and which
+		// item rects actually changed so damage only rehashes dirty tiles.
 		let Replay { uses, tiles, sites, hashes, undo, undo_comps, .. } = &mut self.replay;
 		undo.clear();
 		undo_comps.clear();
+		let mut dirty_rects: Vec<Rect> = Vec::new();
+		let mut undo_rects: Vec<(usize, Rect)> = Vec::new();
+		let mut undo_comp_m: Vec<(usize, Mat4)> = Vec::new();
+		let mut undo_draws: Vec<(usize, usize, Rect)> = Vec::new();
+		let mut site_updates: Vec<(usize, f32, Mat4, u64)> = Vec::new();
 		let items = &mut self.surfaces.items[0];
+		let comps = &mut self.bufs.comps;
+		let ops = &mut self.bufs.ops;
 		for u in uses.iter() {
 			let Some(p) = frags
 				.get(u.id)
@@ -262,24 +292,74 @@ impl Canvas {
 				continue;
 			};
 			for (at, &t) in u.items.clone().zip(&tiles[u.tiles.clone()]) {
-				undo.push((at, items[at].1));
-				items[at].1 = mix(p.tiles[t as usize], u.how);
+				let next = mix(p.tiles[t as usize], u.how);
+				if next != items[at].1 {
+					undo.push((at, items[at].1));
+					items[at].1 = next;
+					dirty_rects.push(items[at].0);
+				}
 			}
 		}
-		for site in sites.iter() {
+		for (site_idx, site) in sites.iter().enumerate() {
 			let Some((scene, Cmd::PushLayer(layer))) = scene.get_command(site.cmd) else {
 				continue;
 			};
 			let layer = sh.slots.resolve(scene.data.layer(*layer));
 			let opacity = opacity_of(&layer);
-			if opacity.to_bits() == site.opacity.to_bits() {
+			let opacity_changed = opacity.to_bits() != site.opacity.to_bits();
+			let transform_changed = layer.transform != site.transform;
+			if !opacity_changed && !transform_changed {
 				continue;
 			}
-			// What `plan_layer` composites and records, at the new opacity.
-			let params = &mut self.bufs.comps[site.comp].params;
-			undo_comps.push((site.comp, params[0]));
-			params[0] = opacity;
-			let how = mix(site.placed, composite_look(&layer, &sh.images));
+			// What `plan_layer` composites and records, at the new opacity /
+			// translation.
+			if opacity_changed {
+				undo_comps.push((site.comp, comps[site.comp].params[0]));
+				comps[site.comp].params[0] = opacity;
+			}
+			let delta = Vec2::new(
+				layer.transform.w_axis.x - site.transform.w_axis.x,
+				layer.transform.w_axis.y - site.transform.w_axis.y,
+			);
+			let next_placed = if transform_changed {
+				undo_comp_m.push((site.comp, comps[site.comp].m));
+				comps[site.comp].m.w_axis.x += delta.x;
+				comps[site.comp].m.w_axis.y += delta.y;
+				let comp_u32 = site.comp as u32;
+				'find_draw: for (op_idx, op) in ops.iter_mut().enumerate() {
+					if let Op::Pass { draws, .. } = op {
+						for (draw_idx, d) in draws.iter_mut().enumerate() {
+							if d.pipe.composites() && d.range.contains(&comp_u32) {
+								undo_draws.push((op_idx, draw_idx, d.bounds));
+								let start = d.range.start as usize;
+								let mut new_bounds = project_bounds(&comps[start].m, &comps[start].quad)
+									.unwrap_or(frame_bounds);
+								for c in &comps[start + 1..d.range.end as usize] {
+									let b = project_bounds(&c.m, &c.quad).unwrap_or(frame_bounds);
+									new_bounds = new_bounds.union(&b);
+								}
+								d.bounds = new_bounds;
+								break 'find_draw;
+							}
+						}
+					}
+				}
+				let h = mix(
+					site.placed,
+					hash_of(&(
+						u64::from(layer.transform.w_axis.x.to_bits()),
+						u64::from(layer.transform.w_axis.y.to_bits()),
+					)),
+				);
+				if h == site.placed {
+					h.wrapping_add(1)
+				} else {
+					h
+				}
+			} else {
+				site.placed
+			};
+			let how = mix(next_placed, composite_look(&layer, &sh.images));
 			let mut inside = hashes[site.hashes.clone()].iter();
 			for (k, at) in site.items.clone().enumerate() {
 				let hash = match site.key {
@@ -291,15 +371,65 @@ impl Canvas {
 						mix(mix(h, how), site.clip)
 					},
 				};
-				undo.push((at, items[at].1));
-				items[at].1 = hash;
+				if transform_changed {
+					let old_rect = items[at].0;
+					let new_rect = old_rect + delta;
+					undo_rects.push((at, old_rect));
+					items[at].0 = new_rect;
+					dirty_rects.push(old_rect);
+					dirty_rects.push(new_rect);
+				}
+				if hash != items[at].1 {
+					undo.push((at, items[at].1));
+					items[at].1 = hash;
+					if !transform_changed {
+						dirty_rects.push(items[at].0);
+					}
+				}
 			}
+			site_updates.push((site_idx, opacity, layer.transform, next_placed));
 		}
 		// The damage of the patched items, unless it reaches leaves the last
 		// (partial) plan left out: they have no draws to redraw it with.
-		let View { px, scale, window, .. } = view;
-		let origin = Vec2::from(window.map_or_default(|v| v.at.map(|t| t as f32 / scale)));
-		let redraw = self.damage_rects(px, origin, scale, self.damage.full_redraw);
+		let tile_len = px[0].div_ceil(crate::damage::TILE) as usize
+			* px[1].div_ceil(crate::damage::TILE) as usize;
+		let (redraw, tiles_updated) =
+			if self.damage.tiles.len() == tile_len && self.damage.root_reads.is_empty() {
+				let mut rects = self
+					.damage
+					.redraw
+					.take()
+					.unwrap_or_else(|| std::mem::take(&mut self.damage.rect_scratch));
+				rects.clear();
+				if dirty_rects.is_empty() {
+					(Some(rects), false)
+				} else {
+					let updated = crate::damage::tile_hashes_dirty(
+						&self.surfaces.items[0],
+						&dirty_rects,
+						origin,
+						scale,
+						px,
+						0,
+						&self.damage.tiles,
+						&mut self.damage.tile_scratch,
+					);
+					if updated {
+						crate::damage::damaged_tiles(
+							&self.damage.tiles,
+							&self.damage.tile_scratch,
+							px,
+							&mut rects,
+							&mut self.damage.damage_scratch,
+						);
+						crate::damage::normalize(&mut rects);
+						crate::damage::whole_if_most(&mut rects, px);
+					}
+					(Some(rects), updated)
+				}
+			} else {
+				(self.damage_rects(px, origin, scale, self.damage.full_redraw), true)
+			};
 		let kept = &self.leaves.kept_bounds;
 		let clash = !kept.is_empty()
 			&& redraw.as_ref().is_none_or(|rects| {
@@ -317,8 +447,21 @@ impl Canvas {
 			for &(at, hash) in self.replay.undo.iter().rev() {
 				self.surfaces.items[0][at].1 = hash;
 			}
+			for (at, rect) in undo_rects.into_iter().rev() {
+				self.surfaces.items[0][at].0 = rect;
+			}
 			for &(at, opacity) in self.replay.undo_comps.iter().rev() {
 				self.bufs.comps[at].params[0] = opacity;
+			}
+			for (at, m) in undo_comp_m.into_iter().rev() {
+				self.bufs.comps[at].m = m;
+			}
+			for (op_idx, draw_idx, bounds) in undo_draws.into_iter().rev() {
+				if let Some(Op::Pass { draws, .. }) = self.bufs.ops.get_mut(op_idx)
+					&& let Some(d) = draws.get_mut(draw_idx)
+				{
+					d.bounds = bounds;
+				}
 			}
 			// The plan to come decides its damage against the tiles as shown.
 			if let Some(rects) = redraw {
@@ -329,7 +472,9 @@ impl Canvas {
 		self.damage.full_redraw = false;
 		self.damage.redraw = redraw;
 		self.timings.full_redraw = self.damage.redraw.is_none();
-		std::mem::swap(&mut self.damage.tiles, &mut self.damage.tile_scratch);
+		if tiles_updated {
+			std::mem::swap(&mut self.damage.tiles, &mut self.damage.tile_scratch);
+		}
 		// What the patched plan read.
 		let Replay { uses, sites, undo_comps, patched, .. } = &mut self.replay;
 		for u in uses.iter_mut() {
@@ -337,12 +482,12 @@ impl Canvas {
 				u.seen.generation = p.generation;
 			}
 		}
-		for site in sites.iter_mut() {
-			if let Some((scene, Cmd::PushLayer(layer))) = scene.get_command(site.cmd) {
-				site.opacity = opacity_of(&sh.slots.resolve(scene.data.layer(*layer)));
-			}
+		for (site_idx, opacity, transform, placed) in site_updates {
+			sites[site_idx].opacity = opacity;
+			sites[site_idx].transform = transform;
+			sites[site_idx].placed = placed;
 		}
-		*patched = !undo_comps.is_empty();
+		*patched = !undo_comps.is_empty() || !undo_comp_m.is_empty();
 		self.timings.created = 0;
 		self.timings.backdrops = 0;
 		// The cached rasters it composites stay for the frames after.
@@ -739,5 +884,173 @@ impl Canvas {
 				self.finish_item(sh, surf, hash);
 			}
 		}
+	}
+}
+
+/// Whether `m` is an exact 2D translation matrix (`z` untouched, unit axes).
+#[inline]
+fn is_pure_translation(m: &Mat4) -> bool {
+	m.x_axis == Vec4::X
+		&& m.y_axis == Vec4::Y
+		&& m.z_axis == Vec4::Z
+		&& m.w_axis.z == 0.0
+		&& m.w_axis.w == 1.0
+}
+
+/// Whether `site`'s transform change can be replayed by patching its composite
+/// matrix, draw bounds and item rects with 100% pixel-exact output:
+/// - whole-texel 2D translation (preserves sub-texel phase and atlas alignment)
+/// - no scene clips around the layer (`site.clip == root_clip_hash`)
+/// - no filters, mask, output clip, backdrop, vibrancy, custom raster
+///   scale/offset, or non-normal blend
+/// - both old and new padded bounds lie strictly inside `safe_bounds` (neither
+///   was cropped at plan time nor clips at the new position).
+fn can_patch_translation(
+	site: &SlotSite,
+	layer: &Layer,
+	comp: &Comp,
+	scale: f32,
+	safe_bounds: Rect,
+	root_clip_hash: u64,
+) -> bool {
+	if site.clip != root_clip_hash
+		|| !is_pure_translation(&site.transform)
+		|| !is_pure_translation(&layer.transform)
+		|| !is_pure_translation(&comp.m)
+		|| !layer.filters.is_empty()
+		|| layer.mask.is_some()
+		|| layer.output_clip.is_some()
+		|| layer.blend != BlendMode::Normal
+		|| layer.reads_backdrop()
+		|| layer.vibrancy.is_some()
+		|| layer.raster_offset.is_some()
+		|| layer.raster_scale.is_some()
+		|| layer.bounds.is_empty()
+		|| !(scale.is_finite() && scale > 0.0)
+	{
+		return false;
+	}
+	let dx = layer.transform.w_axis.x - site.transform.w_axis.x;
+	let dy = layer.transform.w_axis.y - site.transform.w_axis.y;
+	if !(dx.is_finite() && dy.is_finite())
+		|| (dx * scale).fract() != 0.0
+		|| (dy * scale).fract() != 0.0
+	{
+		return false;
+	}
+	let old_bounds = layer.bounds + Vec2::new(site.transform.w_axis.x, site.transform.w_axis.y);
+	let new_bounds = layer.bounds + Vec2::new(layer.transform.w_axis.x, layer.transform.w_axis.y);
+	let pad = 2.0 / scale;
+	safe_bounds.contains_rect(&old_bounds.outset(pad))
+		&& safe_bounds.contains_rect(&new_bounds.outset(pad))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{GlyphImage, GlyphKey, GlyphSource, Gpu, Renderer};
+
+	struct NoGlyphs;
+
+	impl GlyphSource for NoGlyphs {
+		fn rasterize(&mut self, _: GlyphKey) -> Option<GlyphImage> {
+			None
+		}
+	}
+
+	#[test]
+	fn replay_plan_patches_whole_texel_translation_and_matches_fresh_render() {
+		let gpu = Gpu::new().unwrap();
+		let mut renderer = Renderer::new(&gpu);
+		let id = FragmentId::next();
+		let slot = SlotId::next();
+		let mut inner = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		inner.fill(
+			Rect::new(0.0, 0.0, 256.0, 128.0),
+			Radii::ZERO,
+			&Paint::Solid(Rgba::new(0.2, 0.2, 0.2, 1.0)),
+		);
+		let mut layer = Layer::new(Rect::new(0.0, 0.0, 32.0, 24.0));
+		layer.opacity = 0.75;
+		layer.transform = Mat4::from_translation(Vec3::new(16.0, 16.0, 0.0));
+		layer.slot = Some(slot);
+		inner.push_layer(layer);
+		inner.fill(
+			Rect::new(2.0, 2.0, 28.0, 20.0),
+			Radii::all(4.0),
+			&Paint::Solid(Rgba::new(0.9, 0.2, 0.3, 1.0)),
+		);
+		inner.fill(
+			Rect::new(8.0, 6.0, 16.0, 12.0),
+			Radii::ZERO,
+			&Paint::Solid(Rgba::new(0.1, 0.8, 0.3, 0.5)),
+		);
+		inner.pop_layer();
+		let frag = Arc::new(Fragment {
+			id,
+			version: 1,
+			size: Size::new(256.0, 128.0),
+			origin: Vec2::ZERO,
+			scene: inner,
+		});
+		let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		scene.fragment(Rect::new(0.0, 0.0, 256.0, 128.0), &frag);
+		let at = |x: f32, y: f32, opacity: f32| crate::SlotValue {
+			opacity:   Some(opacity),
+			transform: Some(Mat4::from_translation(Vec3::new(x, y, 0.0))),
+		};
+		// Frame 1 rasters the layer; Frame 2 composites from cache (enabling
+		// replay).
+		renderer.set_slot(slot, at(16.0, 16.0, 0.75));
+		renderer.render_to_image(&gpu, &scene, &mut NoGlyphs, 256, 128, 1.0, Rgba::BLACK);
+		renderer.set_slot(slot, at(16.0, 16.0, 0.7));
+		renderer.render_to_image(&gpu, &scene, &mut NoGlyphs, 256, 128, 1.0, Rgba::BLACK);
+
+		// Frame 3: intra-tile whole-texel translation + opacity must replay and
+		// damage tile 0.
+		renderer.set_slot(slot, at(40.0, 20.0, 0.65));
+		let replayed_same_tile =
+			renderer.render_to_image(&gpu, &scene, &mut NoGlyphs, 256, 128, 1.0, Rgba::BLACK);
+		assert_eq!(renderer.frame_timings().replayed, 1, "whole-texel intra-tile move replays");
+
+		// Frame 4: cross-tile whole-texel translation must replay and match a
+		// fresh render.
+		renderer.set_slot(slot, at(160.0, 32.0, 0.6));
+		let replayed_cross_tile =
+			renderer.render_to_image(&gpu, &scene, &mut NoGlyphs, 256, 128, 1.0, Rgba::BLACK);
+		assert_eq!(renderer.frame_timings().replayed, 1, "whole-texel cross-tile move replays");
+
+		let mut fresh = Renderer::new(&gpu);
+		fresh.set_slot(slot, at(40.0, 20.0, 0.65));
+		let expected_same =
+			fresh.render_to_image(&gpu, &scene, &mut NoGlyphs, 256, 128, 1.0, Rgba::BLACK);
+		for (i, (p, q)) in replayed_same_tile
+			.pixels
+			.iter()
+			.zip(&expected_same.pixels)
+			.enumerate()
+		{
+			let off = p.0.iter().zip(q.0).map(|(x, y)| x.abs_diff(y)).max();
+			assert!(off <= Some(1), "intra-tile pixel {} {}: {p:?} vs {q:?}", i % 256, i / 256);
+		}
+		let mut fresh2 = Renderer::new(&gpu);
+		fresh2.set_slot(slot, at(160.0, 32.0, 0.6));
+		let expected_cross =
+			fresh2.render_to_image(&gpu, &scene, &mut NoGlyphs, 256, 128, 1.0, Rgba::BLACK);
+		for (i, (p, q)) in replayed_cross_tile
+			.pixels
+			.iter()
+			.zip(&expected_cross.pixels)
+			.enumerate()
+		{
+			let off = p.0.iter().zip(q.0).map(|(x, y)| x.abs_diff(y)).max();
+			assert!(off <= Some(1), "cross-tile pixel {} {}: {p:?} vs {q:?}", i % 256, i / 256);
+		}
+
+		// Fractional translation must fall back cleanly to full plan (not
+		// replay).
+		renderer.set_slot(slot, at(160.5, 32.0, 0.6));
+		renderer.render_to_image(&gpu, &scene, &mut NoGlyphs, 256, 128, 1.0, Rgba::BLACK);
+		assert_eq!(renderer.frame_timings().replayed, 0, "fractional translation replans");
 	}
 }

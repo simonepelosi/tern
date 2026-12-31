@@ -393,7 +393,20 @@ pub(super) fn git_json(
 	tracing::warn!(id, ticket, bytes = json.len(), "git result too large to send");
 	let error = String::from("The result is too large to send from the host");
 	let event = match event {
-		Event::Done { op, .. } => Event::Done { op: op.clone(), result: Err(error) },
+		Event::Done { op, .. } => {
+			let op = match op {
+				stencil_git::ops::Op::SaveConflictResolution { path, stage, expected, .. } => {
+					stencil_git::ops::Op::SaveConflictResolution {
+						path:     path.clone(),
+						content:  Vec::new(),
+						stage:    *stage,
+						expected: expected.clone(),
+					}
+				},
+				other => other.clone(),
+			};
+			Event::Done { op, result: Err(error) }
+		},
 		Event::Diff(_) | Event::DiffStream(_) => Event::Failed { what: "diff".into(), error },
 		Event::File(_) => Event::Failed { what: "file".into(), error },
 		Event::WholeSides(_) => Event::Failed { what: "whole sides".into(), error },
@@ -404,6 +417,8 @@ pub(super) fn git_json(
 		Event::Blob { spec, .. } => {
 			Event::Blob { spec: spec.clone(), blob: stencil_git::asset::Blob::Failed(error) }
 		},
+		Event::MergeConflict(_) => Event::Failed { what: "merge conflict".into(), error },
+		Event::RebasePlan(_) => Event::RebasePlan(Err(error)),
 		_ => Event::Failed { what: "result".into(), error },
 	};
 	serde_json::to_string(&GitReply::Event { ticket: *ticket, event }).ok()
@@ -529,7 +544,7 @@ pub(super) fn git_create(
 	let home = |path: &str| path_string(&crate::files::hub::expand_home(path));
 	let how = match how {
 		Create::Init { dir, branch } => Create::Init { dir: home(&dir), branch },
-		Create::Clone { url, dest } => Create::Clone { url, dest: home(&dest) },
+		Create::Clone { url, dest, depth } => Create::Clone { url, dest: home(&dest), depth },
 	};
 	let tx = client.conn.tx.clone();
 	let made = stencil_thread::Builder::new("tern-daemon-git-create", stencil_thread::Qos::User)
@@ -957,7 +972,7 @@ impl Daemon {
 					send_git(&client.conn.tx, id, &reply);
 				}
 			},
-			GitRequest::Open { root, config, ticket, limit } => {
+			GitRequest::Open { root, config, ticket, limit, visibility } => {
 				if !room(&client.sessions.gits, id, MAX_GITS) {
 					let event = GitEvent::Failed {
 						what:  "repository".into(),
@@ -976,7 +991,7 @@ impl Daemon {
 					.cache_dir("Tern")
 					.map(|dir| dir.join("git"));
 				let repo = Repo { root: PathBuf::from(root), config };
-				let worker = GitWorker::spawn(repo, cache, limit, wake);
+				let worker = GitWorker::spawn(repo, cache, limit, visibility, wake);
 				worker.submit_with(ticket, Job::Open);
 				retire(
 					client
@@ -987,8 +1002,30 @@ impl Daemon {
 						.collect(),
 				);
 			},
-			GitRequest::Job { ticket, job } => {
+			GitRequest::Job { ticket, mut job } => {
 				if let Some(worker) = client.sessions.gits.get(&id) {
+					if let stencil_git::worker::Job::Op(op)
+					| stencil_git::worker::Job::OpWithAuth { op, .. } = &mut job
+					{
+						use stencil_git::ops::Op;
+						match op {
+							Op::WorktreeAdd { path, .. }
+							| Op::WorktreeLock { path, .. }
+							| Op::WorktreeUnlock(path)
+							| Op::WorktreeRemove { path, .. }
+							| Op::WorktreeRemoveWithBranch { path, .. }
+							| Op::ApplyPatch(path) => {
+								if let Some(expanded) = path
+									.to_str()
+									.filter(|raw| *raw == "~" || raw.starts_with("~/"))
+									.map(expand_home)
+								{
+									*path = expanded;
+								}
+							},
+							_ => {},
+						}
+					}
 					worker.submit_with(ticket, job);
 				}
 			},
