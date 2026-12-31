@@ -628,7 +628,6 @@ impl Reaction for ProcsView {
 	type Props = u64;
 
 	const PHASE: Phase = Phase::Blocks;
-	const SCREENS: bool = true;
 	const SHEET: Option<(&'static str, &'static stencil_ui::Sheet)> = Some((SCOPE, &SHEET));
 	const SKINS: &'static [stencil_ui::Sheet] = &[super::block_pill::BLOCK_PILL];
 

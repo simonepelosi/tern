@@ -63,7 +63,6 @@ impl<V: 'static> Reaction for Provider<V> {
 	type Props = fn(&mut Tern);
 
 	const PHASE: Phase = Phase::Providers;
-	const SCREENS: bool = true;
 
 	fn react(app: &mut Tern, _: NodeId, sync: &Self::Props, _: Change) {
 		sync(app);

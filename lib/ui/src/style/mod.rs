@@ -3914,10 +3914,14 @@ impl Frame {
 /// `::after` at most).
 const MARKED_TAIL: usize = 4;
 
-/// The index of `child` in `children` when it is among the last
-/// [`MARKED_TAIL`], else 0: a lower bound on it found without walking the
-/// list (children are added at the end).
-fn tail_index(children: &[NodeId], child: NodeId) -> usize {
+/// The index of `child` in `children`, resolved in O(1) from `hint`
+/// ([`NodeStyle::index_hint`]) when still accurate, else checked among the
+/// last [`MARKED_TAIL`], else 0: a safe lower bound found without scanning
+/// long child lists.
+fn tail_index(children: &[NodeId], child: NodeId, hint: usize) -> usize {
+	if children.get(hint) == Some(&child) {
+		return hint;
+	}
 	children
 		.iter()
 		.rev()
@@ -3960,7 +3964,8 @@ pub(crate) fn child_marked(nodes: &mut Nodes, node: NodeId) {
 		return;
 	};
 	let element = n.pseudo.is_none() && !n.is_text();
-	let at = tail_index(&nodes[parent].children, node);
+	let hint = n.style.index_hint.get();
+	let at = tail_index(&nodes[parent].children, node, hint);
 	nodes[parent].style.mark_child(at, element);
 }
 
@@ -3968,6 +3973,7 @@ pub(crate) fn child_marked(nodes: &mut Nodes, node: NodeId) {
 /// children ([`Document::insert_before`]): nothing before it changed.
 pub(crate) fn child_inserted(nodes: &mut Nodes, parent: NodeId, child: NodeId, index: usize) {
 	let n = &mut nodes[child];
+	n.style.index_hint.set(index);
 	let element = n.pseudo.is_none() && !n.is_text();
 	for class in &n.classes {
 		n.style.subtree_classes |= class.bit();
@@ -3982,11 +3988,12 @@ pub(crate) fn child_inserted(nodes: &mut Nodes, parent: NodeId, child: NodeId, i
 /// latest ([`NodeCache::dirty_from`]). Every writer of `Dirty::STYLE`,
 /// `CASCADE`, `ANIMATED` or `DESCENDANT` calls it for the node it flags.
 pub(crate) fn child_dirty(nodes: &mut Nodes, parent: NodeId, child: NodeId) {
+	let hint = nodes[child].style.index_hint.get();
 	let n = &mut nodes[parent];
 	if let Some(cache) = n.style.cache.held_mut()
 		&& cache.dirty_from != 0
 	{
-		cache.dirty_from = cache.dirty_from.min(tail_index(&n.children, child));
+		cache.dirty_from = cache.dirty_from.min(tail_index(&n.children, child, hint));
 	}
 }
 
@@ -6423,5 +6430,26 @@ mod incremental {
 		assert_eq!(computed(&mut doc, svg).number(Property::Opacity), Some(0.5));
 		doc.set_attr(svg, "opacity", "0.25");
 		assert_eq!(computed(&mut doc, svg).number(Property::Opacity), Some(0.25));
+	}
+
+	/// Marking a middle child in a long list uses its cached `index_hint`
+	/// instead of rewinding `dirty_from` to 0 and walking all preceding
+	/// siblings.
+	#[test]
+	fn marking_a_mid_list_child_uses_index_hint_for_dirty_from() {
+		let mut doc = doc_with(".row.hot{margin-left:2px}");
+		let body = doc.body();
+		let list = el(&mut doc, body, Tag::Div, "list");
+		let rows: Vec<NodeId> = (0..100)
+			.map(|_| el(&mut doc, list, Tag::Div, "row"))
+			.collect();
+		settle(&mut doc);
+		doc.add_class(rows[60], "hot");
+		assert_eq!(
+			doc.nodes[list].style.cache.dirty_from, 60,
+			"dirty_from should start at the marked child, not rewind to 0"
+		);
+		assert_eq!(restyled(&mut doc), 1);
+		assert_eq!(px(&mut doc, rows[60], Property::MarginLeft), 2.0);
 	}
 }
