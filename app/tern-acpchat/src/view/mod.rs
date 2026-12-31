@@ -100,25 +100,25 @@ pub struct Context<'a> {
 #[derive(Default)]
 pub struct Main {
 	/// `(id, rev)` of the entry each of `blocks` was built from, in order.
-	built:      Vec<(u64, u64)>,
+	built:       Vec<(u64, u64)>,
 	/// A child's assignment is context, not an editable prompt.
-	assignment: Option<Node<Msg>>,
+	assignment:  Option<Node<Msg>>,
 	/// Revision of assignments after the last entry of a local child's log.
-	tail_rev:   u64,
+	tail_rev:    u64,
 	/// The launch turn and child-local folds that built the native view.
-	native:     Option<(u64, u64)>,
+	native:      Option<(u64, u64)>,
 	/// Each entry's blocks, in transcript order.
-	blocks:     Vec<Vec<Node<Msg>>>,
-	/// Per-entry cached tool-call `Node<Msg>` subtrees `(tool_rev, node)`,
-	/// allowing O(1) pointer reuse inside a long streaming turn.
-	tool_cache: HashMap<u64, transcript::ToolCache>,
+	blocks:      Vec<Vec<Node<Msg>>>,
+	/// Per-entry cached tool-call `Node<Msg>` subtrees, parallel to `built` so
+	/// removed entries drop in O(1) without scanning all turns.
+	tool_caches: Vec<Option<transcript::ToolCache>>,
 	/// The `main` root over `blocks`, rebuilt only when one of them changes.
-	root:       Option<Node<Msg>>,
+	root:        Option<Node<Msg>>,
 	/// The name, version and logo the welcome card was built with.
-	welcome:    Option<(String, String, Option<String>)>,
+	welcome:     Option<(String, String, Option<String>)>,
 	/// Entries built by the last [`Main::nodes`].
 	#[cfg(test)]
-	rebuilt:    usize,
+	rebuilt:     usize,
 }
 
 impl Main {
@@ -234,39 +234,48 @@ impl Main {
 					{
 						self.rebuilt += 1;
 					}
-					let cache = matches!(item.entry, Entry::Turn(_))
-						.then(|| self.tool_cache.entry(item.id).or_default());
+					let cache = if matches!(item.entry, Entry::Turn(_)) {
+						Some(self.tool_caches[index].get_or_insert_default())
+					} else {
+						self.tool_caches[index] = None;
+						None
+					};
 					self.blocks[index] = entry_blocks(transcript, index, item, cx, child, cache);
 					self.built[index].1 = item.rev;
 					changed = true;
 				}
 			}
 		} else {
-			let mut old: HashMap<u64, (u64, Vec<Node<Msg>>)> = self
+			let mut old: HashMap<u64, (u64, Vec<Node<Msg>>, Option<transcript::ToolCache>)> = self
 				.built
 				.drain(..)
 				.zip(self.blocks.drain(..))
-				.map(|((id, rev), blocks)| (id, (rev, blocks)))
+				.zip(self.tool_caches.drain(..))
+				.map(|(((id, rev), blocks), cache)| (id, (rev, blocks, cache)))
 				.collect();
 			for (index, item) in items.iter().enumerate() {
-				let blocks = match old.remove(&item.id) {
-					Some((rev, blocks)) if !stale(item, rev) => blocks,
-					_ => {
+				let (blocks, cache) = match old.remove(&item.id) {
+					Some((rev, blocks, cache)) if !stale(item, rev) => (blocks, cache),
+					prev => {
 						#[cfg(test)]
 						{
 							self.rebuilt += 1;
 						}
-						let cache = matches!(item.entry, Entry::Turn(_))
-							.then(|| self.tool_cache.entry(item.id).or_default());
-						entry_blocks(transcript, index, item, cx, child, cache)
+						let mut cache = if matches!(item.entry, Entry::Turn(_)) {
+							prev
+								.and_then(|(_, _, c)| c)
+								.or_else(|| Some(transcript::ToolCache::default()))
+						} else {
+							None
+						};
+						let blocks = entry_blocks(transcript, index, item, cx, child, cache.as_mut());
+						(blocks, cache)
 					},
 				};
 				self.built.push((item.id, item.rev));
 				self.blocks.push(blocks);
+				self.tool_caches.push(cache);
 			}
-			self
-				.tool_cache
-				.retain(|id, _| self.built.iter().any(|&(live, _)| live == *id));
 		}
 		match &self.root {
 			Some(root) if !changed => root.clone(),
@@ -890,10 +899,9 @@ mod tests {
 			.find(|n| n.kind() == "tool")
 			.expect("tool node")
 			.clone();
-		assert_eq!(
-			tool1.props(),
-			tool2.props(),
-			"settled tool node preserved across streaming chunks"
+		assert!(
+			std::ptr::eq(tool1.props(), tool2.props()),
+			"settled tool node Arc must be reused by pointer identity across streaming chunks"
 		);
 		// Toggling the tool invalidates its cached node.
 		t.toggle("t1", false);
@@ -903,6 +911,46 @@ mod tests {
 			.iter()
 			.find(|n| n.kind() == "tool")
 			.expect("tool node");
+		assert!(!std::ptr::eq(tool1.props(), tool3.props()));
 		assert_eq!(tool3.props()["collapsed"], json!(false));
+	}
+
+	/// A settled observed `Log::Local` subagent with no `Tool::children` drops
+	/// its Open transcript action on the same `Main` once `forget_observed()`
+	/// runs during a session switch that retains scrollback.
+	#[test]
+	fn forget_observed_removes_open_transcript_action_on_same_main() {
+		let mut t = agy_parent();
+		observe(&mut t, ToolStatus::Done, vec![said(1, "Done.")]);
+		let call_id = t
+			.observed()
+			.next()
+			.expect("observed subagent")
+			.tool
+			.id
+			.clone();
+		assert!(t.tool(&call_id).unwrap().children.is_empty());
+
+		let cx = context();
+		let mut main = Main::new();
+		let open_label = stencil_i18n::tr!("overlays_roster.open_transcript").into_owned();
+		let has_open_action = |root: &Node<Msg>| -> bool {
+			fn walk(n: &Node<Msg>, label: &str) -> bool {
+				if n.props().get("text").and_then(|v| v.as_str()) == Some(label) {
+					return true;
+				}
+				n.child_nodes().iter().any(|c| walk(c, label))
+			}
+			walk(root, &open_label)
+		};
+		let before = main.nodes(&t, &cx);
+		assert!(has_open_action(&before), "observed subagent shows Open action before switch");
+
+		t.forget_observed();
+		let after = main.nodes(&t, &cx);
+		assert!(
+			!has_open_action(&after),
+			"forget_observed must drop dead Open action on the same Main instance"
+		);
 	}
 }

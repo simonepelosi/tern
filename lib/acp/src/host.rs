@@ -54,11 +54,6 @@ const WAIT: &str = acp::CLIENT_METHOD_NAMES.terminal_wait_for_exit;
 /// The bytes a terminal's reader takes at a time.
 const CHUNK: usize = 8192;
 
-/// Fallback output byte cap when an agent calls `terminal/create` without an
-/// explicit `outputByteLimit`, preventing runaway command output from growing
-/// without bound in memory.
-const DEFAULT_OUTPUT_BYTE_LIMIT: usize = 4 << 20;
-
 /// How long a terminal's exit waits for the rest of its output.
 const OUTPUT_SETTLE: Duration = Duration::from_secs(1);
 
@@ -242,13 +237,9 @@ impl Host {
 			.env("PAGER", "")
 			.env("GIT_PAGER", "cat")
 			.envs(request.env.iter().map(|var| (&var.name, &var.value)));
-		let limit = Some(
-			request
-				.output_byte_limit
-				.map_or(DEFAULT_OUTPUT_BYTE_LIMIT, |limit| {
-					usize::try_from(limit).unwrap_or(DEFAULT_OUTPUT_BYTE_LIMIT)
-				}),
-		);
+		let limit = request
+			.output_byte_limit
+			.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
 		let run = start(command, limit, &self.wake).map_err(|error| {
 			RpcError::new(
 				RpcError::INTERNAL,

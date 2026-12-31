@@ -118,7 +118,8 @@ pub struct ToolCache {
 	/// Global expand-all state the cached nodes were built with.
 	expanded: bool,
 	/// Cached single-tool blocks: `tool.id -> (tool.rev, Node)`.
-	singles:  stencil_hash::HashMap<String, (u64, Node<Msg>)>,
+	/// Uses `std::collections::HashMap` because `tool.id` is peer-supplied.
+	singles:  std::collections::HashMap<String, (u64, Node<Msg>)>,
 }
 
 impl ToolCache {
@@ -349,7 +350,9 @@ fn turn(
 				// bump `tool.rev`) reuse their cached `Node<Msg>` directly.
 				// Running tools may embed `cx.now - started` ages, so only
 				// settled calls are cached across timestamps.
-				let cacheable = tool.status.settled() && tool.children.is_empty();
+				let cacheable = tool.status.settled()
+					&& tool.children.is_empty()
+					&& !transcript.observed().any(|o| o.tool.id == tool.id);
 				let node = if cacheable && let Some(cache) = tool_cache.as_deref_mut() {
 					if let Some((rev, cached)) = cache.singles.get(&tool.id)
 						&& *rev == tool.rev

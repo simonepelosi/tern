@@ -613,9 +613,13 @@ impl ToolStatus {
 	}
 }
 
-/// Most bytes retained in [`TermBuf::output`] per tool call (head trimmed on
-/// UTF-8 boundaries when streaming output exceeds this cap).
+/// Most rolling tail bytes retained in [`TermBuf`] per tool call for display.
 pub const MAX_TERM_BUF_BYTES: usize = 512 << 10;
+
+/// Bounded leading prefix retained in [`TermBuf`] once output overflows
+/// [`MAX_TERM_BUF_BYTES`], so rewind context preserves the command's initial
+/// diagnostics alongside the rolling tail and exact omitted byte count.
+pub const TERM_BUF_HEAD_BYTES: usize = 16 << 10;
 
 /// Terminal output an agent streams in a tool's `_meta` (`terminal_info`,
 /// `terminal_output`, `terminal_exit`: the Zed convention), kept for display.
@@ -623,8 +627,16 @@ pub const MAX_TERM_BUF_BYTES: usize = 512 << 10;
 pub struct TermBuf {
 	/// The terminal's id.
 	pub id:     String,
-	/// Everything it printed (capped at [`MAX_TERM_BUF_BYTES`]).
-	pub output: String,
+	/// Backing buffer for the rolling tail; live slice starts at `tail_start`.
+	tail_buf:   String,
+	/// Start byte offset of the active tail inside `tail_buf` (amortized
+	/// compaction avoids O(N) shifts on every small chunk).
+	tail_start: usize,
+	/// Leading prefix saved on first overflow so rewind context keeps head +
+	/// tail diagnostics.
+	head:       String,
+	/// Bytes omitted between `head` and the live tail once overflowed.
+	dropped:    usize,
 	/// Its exit code, once it exited.
 	pub exit:   Option<i32>,
 	/// Whether it exited, also when no exit code came (Claude reports none
@@ -633,77 +645,165 @@ pub struct TermBuf {
 }
 
 impl TermBuf {
+	/// The live rolling tail retained for display (at most
+	/// [`MAX_TERM_BUF_BYTES`]).
+	pub fn output(&self) -> &str {
+		&self.tail_buf[self.tail_start..]
+	}
+
+	/// Backing buffer capacity of the rolling tail (for tests).
+	#[cfg(test)]
+	pub(crate) fn output_capacity(&self) -> usize {
+		self.tail_buf.capacity()
+	}
+
+	/// Leading prefix captured when output overflows [`MAX_TERM_BUF_BYTES`].
+	pub fn head(&self) -> &str {
+		&self.head
+	}
+
+	/// Exact byte count omitted between [`Self::head`] and [`Self::output`]
+	/// once output overflows [`MAX_TERM_BUF_BYTES`] (`0` while untruncated).
+	pub const fn dropped(&self) -> usize {
+		self.dropped
+	}
+
 	/// Appends `data`, keeping at most [`MAX_TERM_BUF_BYTES`] of the tail on a
-	/// valid UTF-8 boundary.
+	/// valid UTF-8 boundary with amortized compaction, bounding single large
+	/// chunks before allocation, and preserving up to [`TERM_BUF_HEAD_BYTES`]
+	/// of leading output for rewind context.
 	pub fn push_output(&mut self, data: &str) {
-		self.output.push_str(data);
-		if self.output.len() > MAX_TERM_BUF_BYTES {
-			let cut = self
-				.output
-				.ceil_char_boundary(self.output.len() - MAX_TERM_BUF_BYTES);
-			self.output.drain(..cut);
+		if data.is_empty() {
+			return;
+		}
+		let live_len = self.tail_buf.len() - self.tail_start;
+		if self.dropped == 0 && live_len.saturating_add(data.len()) <= MAX_TERM_BUF_BYTES {
+			self.tail_buf.push_str(data);
+			return;
+		}
+		// Ensure the bounded leading prefix is captured before discarding any
+		// leading bytes on the first overflow.
+		if self.dropped == 0 && self.head.is_empty() {
+			let live = &self.tail_buf[self.tail_start..];
+			let from_live = live.floor_char_boundary(live.len().min(TERM_BUF_HEAD_BYTES));
+			self.head.push_str(&live[..from_live]);
+			if self.head.len() < TERM_BUF_HEAD_BYTES {
+				let rem = TERM_BUF_HEAD_BYTES - self.head.len();
+				let from_data = data.floor_char_boundary(data.len().min(rem));
+				self.head.push_str(&data[..from_data]);
+			}
+		}
+		if data.len() >= MAX_TERM_BUF_BYTES {
+			// Single oversized chunk: never grow `tail_buf` to `data.len()`.
+			let keep_from = data.ceil_char_boundary(data.len() - MAX_TERM_BUF_BYTES);
+			let total_discarded = if self.dropped == 0 {
+				(live_len + keep_from).saturating_sub(self.head.len())
+			} else {
+				live_len + keep_from
+			};
+			self.dropped = self.dropped.saturating_add(total_discarded);
+			self.tail_buf.clear();
+			if self.tail_buf.capacity() > MAX_TERM_BUF_BYTES.saturating_mul(2) {
+				self.tail_buf = String::with_capacity(MAX_TERM_BUF_BYTES);
+			}
+			self.tail_buf.push_str(&data[keep_from..]);
+			self.tail_start = 0;
+			return;
+		}
+		self.tail_buf.push_str(data);
+		let new_live = self.tail_buf.len() - self.tail_start;
+		if new_live > MAX_TERM_BUF_BYTES {
+			let new_start = self
+				.tail_buf
+				.ceil_char_boundary(self.tail_buf.len() - MAX_TERM_BUF_BYTES);
+			let advance = new_start - self.tail_start;
+			if self.dropped == 0 {
+				// First overflow: `self.head` already retained the first
+				// `self.head.len()` bytes of the stream.
+				self.dropped = advance.saturating_sub(self.head.len());
+			} else {
+				self.dropped = self.dropped.saturating_add(advance);
+			}
+			self.tail_start = new_start;
+		}
+		// Amortized compaction: only shift once dead prefix reaches cap.
+		if self.tail_start >= MAX_TERM_BUF_BYTES {
+			self.tail_buf.drain(..self.tail_start);
+			self.tail_start = 0;
 		}
 	}
+}
+
+/// Source identity of a successfully uploaded tool image, so `tool_update`
+/// skips redundant disk reads, base64 decodes, and blob uploads without ever
+/// suppressing a newly resolved `read_image` path or retrying after `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImageSource {
+	ReadPath(std::path::PathBuf),
+	Inline { mime: String, hash: u64, len: usize },
+	Link(String),
 }
 
 /// One tool call, merged from `tool_call` and its `tool_call_update`s.
 #[derive(Clone, Debug)]
 pub struct Tool {
 	/// `toolCallId`.
-	pub id:         String,
+	pub id:                 String,
 	/// omp's tool name (`bash`, `read`, `edit`, …; see [`tool_name`]).
-	pub name:       String,
+	pub name:               String,
 	/// The name the agent gave (`_meta.tool_name`, `_meta.claudeCode.toolName`
 	/// or `name`), before aliasing.
-	pub given:      Option<String>,
+	pub given:              Option<String>,
 	/// The call's `_meta`, merged across updates: top-level keys replace,
 	/// `claudeCode` merges by key (so `PostToolUse`'s
 	/// `claudeCode.toolResponse` stays next to `toolName`). Terminal output
 	/// is not kept here (see [`Tool::term`]).
-	pub meta:       acp::Meta,
+	pub meta:               acp::Meta,
 	/// The call that spawned this one (a subagent's call): Claude's
 	/// `_meta.claudeCode.parentToolUseId`, or the Codex collab call whose
 	/// receiver thread made it.
-	pub parent:     Option<String>,
+	pub parent:             Option<String>,
 	/// The ids of the calls this one's subagents made, in arrival order (they
 	/// live in [`Turn::nested`]).
-	pub children:   Vec<String>,
+	pub children:           Vec<String>,
 	/// What this call's subagents said (message chunks addressed to it).
-	pub said:       String,
+	pub said:               String,
 	/// What this call's subagents thought.
-	pub thought:    String,
+	pub thought:            String,
 	/// ACP's title.
-	pub title:      String,
+	pub title:              String,
 	/// ACP's kind.
-	pub kind:       acp::ToolKind,
+	pub kind:               acp::ToolKind,
 	/// Where it stands.
-	pub status:     ToolStatus,
+	pub status:             ToolStatus,
 	/// What it produced.
-	pub content:    Vec<acp::ToolCallContent>,
+	pub content:            Vec<acp::ToolCallContent>,
 	/// The files it touches.
-	pub locations:  Vec<acp::ToolCallLocation>,
+	pub locations:          Vec<acp::ToolCallLocation>,
 	/// Its raw input.
-	pub raw_input:  Option<Value>,
+	pub raw_input:          Option<Value>,
 	/// Its raw output.
-	pub raw_output: Option<Value>,
+	pub raw_output:         Option<Value>,
 	/// When it started (wall-clock ms).
-	pub started:    u64,
+	pub started:            u64,
 	/// How long it ran, once settled (ms).
-	pub took:       Option<u64>,
+	pub took:               Option<u64>,
 	/// Terminal output streamed in `_meta`.
-	pub term:       Option<TermBuf>,
+	pub term:               Option<TermBuf>,
 	/// Uploaded images as (content index, blob id): `image` content items
 	/// (a live read's first one from the file it read), and `resource_link`
 	/// items naming a local image file (Codex's `view_image` sends only the
 	/// path), in content order.
-	pub images:     Vec<(usize, String)>,
+	pub images:             Vec<(usize, String)>,
+	/// Source cache for successfully uploaded images `(index, source, blob_id)`.
+	pub(crate) image_cache: Vec<(usize, ImageSource, String)>,
 	/// A state note the card shows (`disconnected`: a subagent whose session
 	/// ended without a result, `needs input`: one waiting for the user).
-	pub note:       Option<&'static str>,
+	pub note:               Option<&'static str>,
 	/// Bumped whenever this call, one of its nested children, its terminal, or
 	/// its fold state changes so [`crate::view::Main`] reuses unchanged tool
 	/// subtrees across streaming chunks.
-	pub rev:        u64,
+	pub rev:                u64,
 }
 
 impl Tool {
@@ -729,6 +829,7 @@ impl Tool {
 			took: None,
 			term: None,
 			images: Vec::new(),
+			image_cache: Vec::new(),
 			note: None,
 			rev: 0,
 		}

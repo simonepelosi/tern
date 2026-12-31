@@ -837,7 +837,7 @@ fn updates_patch_the_call_and_merge_its_meta() {
 	assert_eq!(tool.content.len(), 1, "an update without content keeps it");
 	assert_eq!((tool.status, tool.took), (ToolStatus::Done, Some(300)));
 	let term = tool.term.as_ref().expect("terminal output");
-	assert_eq!((term.output.as_str(), term.exit), ("> vitest\nPASS\n", Some(0)));
+	assert_eq!((term.output(), term.exit), ("> vitest\nPASS\n", Some(0)));
 	assert!(tool.meta.get("terminal_output").is_none());
 	assert!(tool.meta.contains_key("terminal_exit") && tool.meta.contains_key("terminal_info"));
 
@@ -1682,44 +1682,184 @@ fn preempted_turn_ends_without_abort_error_and_cancels_open_tools() {
 }
 
 #[test]
-fn term_buf_caps_output_on_utf8_boundary_and_terminal_changed_indexes_in_o1() {
+fn term_buf_preserves_head_and_tail_for_rewind_and_bounds_capacity() {
 	let mut t = Transcript::new();
 	t.submit("run", 0, 1_000);
-	let long_chunk = "é".repeat(crate::model::MAX_TERM_BUF_BYTES);
+	let head_marker = "HEAD_FIRST_DIAGNOSTIC\n";
+	let tail_marker = "\nTAIL_FINAL_SUMMARY";
+	let filler = "é".repeat(crate::model::MAX_TERM_BUF_BYTES);
+	let huge = format!("{head_marker}{filler}{tail_marker}");
 	apply(
 		&mut t,
 		json!({
 			"sessionUpdate": "tool_call",
 			"toolCallId": "c1",
 			"kind": "execute",
-			"status": "in_progress",
+			"status": "completed",
 			"title": "big",
-			"content": [{"type": "terminal", "terminalId": "term-42"}],
-			"_meta": {"terminal_output": {"terminal_id": "term-42", "data": long_chunk}}
+			"_meta": {"terminal_output": {"terminal_id": "term-42", "data": huge}}
 		}),
 		1_100,
 	);
-	let tool = t.tool("c1").expect("tool");
-	let out = &tool.term.as_ref().expect("term").output;
-	assert!(out.len() <= crate::model::MAX_TERM_BUF_BYTES);
-	assert!(out.ends_with('é'));
+	let term = t.tool("c1").expect("tool").term.as_ref().expect("term");
+	assert!(term.output().len() <= crate::model::MAX_TERM_BUF_BYTES);
+	assert!(term.output().ends_with(tail_marker));
+	assert!(
+		term.output_capacity() <= crate::model::MAX_TERM_BUF_BYTES * 2 + 4096,
+		"single huge chunk must not bloat backing capacity: {}",
+		term.output_capacity()
+	);
+	assert!(term.head().starts_with(head_marker), "bounded prefix keeps initial diagnostic");
+	assert!(term.dropped() > 0, "dropped byte count recorded on overflow");
 
-	let rev_before = t.items()[1].rev;
-	let tool_rev_before = t.tool("c1").unwrap().rev;
-	t.terminal_changed("term-42");
-	assert_eq!(t.items()[1].rev, rev_before + 1);
-	assert_eq!(t.tool("c1").unwrap().rev, tool_rev_before + 1);
-	// Unrelated terminal id leaves revisions untouched.
-	t.terminal_changed("term-unknown");
-	assert_eq!(t.items()[1].rev, rev_before + 1);
+	// Full rewind payload carries both head and tail markers and reports the
+	// full omitted byte count (including bytes dropped before rewind).
+	let rewind_text = carried(&mut t, 32_768);
+	assert!(
+		rewind_text.contains("HEAD_FIRST_DIAGNOSTIC"),
+		"rewind must carry head diagnostic: {rewind_text}"
+	);
+	assert!(
+		rewind_text.contains("TAIL_FINAL_SUMMARY"),
+		"rewind must carry tail summary: {rewind_text}"
+	);
+	let expected_min_omitted = huge.len().saturating_sub(32_768);
+	let omitted_str = rewind_text
+		.split("<truncated ")
+		.nth(1)
+		.and_then(|s| s.split(" bytes>").next())
+		.expect("truncation marker in rewind");
+	let omitted: usize = omitted_str.parse().expect("omitted byte count");
+	assert!(
+		omitted >= expected_min_omitted,
+		"omitted count {omitted} must reflect full stream length (expected >= \
+		 {expected_min_omitted})"
+	);
 }
 
 #[test]
-fn identical_tool_update_content_skips_reuploading_images() {
+fn terminal_index_updates_on_rebind_and_retract_and_plan_toggle_precedence_holds() {
+	let mut t = Transcript::new();
+	t.submit("first", 0, 1_000);
+	apply(
+		&mut t,
+		json!({
+			"sessionUpdate": "tool_call",
+			"toolCallId": "p",
+			"kind": "execute",
+			"status": "in_progress",
+			"title": "cmd",
+			"rawInput": {"command": "echo hi"},
+			"content": [{"type": "terminal", "terminalId": "term-1"}]
+		}),
+		1_100,
+	);
+	// Rebind tool "p" from term-1 to term-2.
+	apply(
+		&mut t,
+		json!({
+			"sessionUpdate": "tool_call_update",
+			"toolCallId": "p",
+			"content": [{"type": "terminal", "terminalId": "term-2"}]
+		}),
+		1_150,
+	);
+	let mut main = crate::view::Main::new();
+	let mut term2_text = String::from("v1");
+	let render_tool = |t: &Transcript, main: &mut crate::view::Main, text: &str| {
+		let lookup = |id: &str| (id == "term-2").then(|| (text.to_owned(), None, true));
+		let cx = crate::view::Context {
+			cwd:      Path::new("/work"),
+			now:      1_200,
+			terminal: &lookup,
+			name:     "Agent",
+			version:  "",
+			logo:     None,
+		};
+		main.nodes(t, &cx)
+	};
+	let _ = render_tool(&t, &mut main, &term2_text);
+	let rev_before = t.tool("p").unwrap().rev;
+	// Old terminal id must no longer invalidate tool "p".
+	t.terminal_changed("term-1");
+	assert_eq!(t.tool("p").unwrap().rev, rev_before);
+	// New terminal id invalidates and updates rendered output.
+	term2_text = String::from("v2-from-term-2");
+	t.terminal_changed("term-2");
+	assert_eq!(t.tool("p").unwrap().rev, rev_before + 1);
+	let after = render_tool(&t, &mut main, &term2_text);
+	let bash_out = with_role(&after, "omp.tool.bash.output");
+	assert_eq!(
+		bash_out
+			.first()
+			.and_then(|n| n.props().get("text"))
+			.and_then(|v| v.as_str()),
+		Some("v2-from-term-2"),
+		"rebound terminal rendered updated output"
+	);
+
+	// PlanDoc with the same id "p" in another turn: toggle("p/plan") must
+	// invalidate the plan's turn, not the tool's turn.
+	t.end_turn(End::Response(json!({"stopReason": "end_turn"})), 1_300);
+	t.submit("second", 0, 1_400);
+	apply(
+		&mut t,
+		json!({"sessionUpdate": "plan_update", "plan": {"type": "markdown", "planId": "p", "content": "# Steps\n- one"}}),
+		1_500,
+	);
+	let tool_turn_rev = t.items()[1].rev;
+	let plan_turn_rev = t.items()[3].rev;
+	t.toggle("p/plan", true);
+	assert_eq!(t.items()[1].rev, tool_turn_rev, "plan toggle must not hit tool turn");
+	assert_eq!(t.items()[3].rev, plan_turn_rev + 1, "plan toggle must invalidate plan turn");
+
+	// Retracting a live turn removes its terminal edges so a retried call with
+	// the same id does not inherit stale terminal subscriptions.
+	t.end_turn(End::Response(json!({"stopReason": "end_turn"})), 1_600);
+	t.submit("third", 0, 1_700);
+	apply(
+		&mut t,
+		json!({
+			"sessionUpdate": "tool_call",
+			"toolCallId": "retry-id",
+			"kind": "execute",
+			"status": "in_progress",
+			"title": "attempt 1",
+			"content": [{"type": "terminal", "terminalId": "term-old"}]
+		}),
+		1_750,
+	);
+	t.retract();
+	t.submit("third retry", 0, 1_800);
+	apply(
+		&mut t,
+		json!({
+			"sessionUpdate": "tool_call",
+			"toolCallId": "retry-id",
+			"kind": "execute",
+			"status": "in_progress",
+			"title": "attempt 2",
+			"content": [{"type": "terminal", "terminalId": "term-new"}]
+		}),
+		1_850,
+	);
+	let retry_rev = t.tool("retry-id").unwrap().rev;
+	t.terminal_changed("term-old");
+	assert_eq!(t.tool("retry-id").unwrap().rev, retry_rev, "retracted edge must not survive");
+	t.terminal_changed("term-new");
+	assert_eq!(t.tool("retry-id").unwrap().rev, retry_rev + 1);
+}
+
+#[test]
+fn image_upload_cache_dedups_by_source_and_handles_late_read_path_and_retries() {
 	let mut t = Transcript::new();
 	t.submit("img", 0, 1_000);
 	let uploads = std::cell::Cell::new(0usize);
+	let fail_once = std::cell::Cell::new(true);
 	let mut upload = |_bytes: Vec<u8>, _mime: &str| {
+		if fail_once.replace(false) {
+			return None;
+		}
 		let n = uploads.get() + 1;
 		uploads.set(n);
 		Some(format!("blob-{n}"))
@@ -1741,19 +1881,69 @@ fn identical_tool_update_content_skips_reuploading_images() {
 		"content": img_content,
 	}))
 	.unwrap();
+	// First upload returns None: must not be cached as a hit.
 	t.apply(call, 1_100, &mut upload);
-	assert_eq!(uploads.get(), 1);
+	assert_eq!(uploads.get(), 0);
+	assert_eq!(t.tool("img1").unwrap().image(0), None);
 
-	// Re-sending the exact same content during a status update skips
+	// Retrying with the same content succeeds once `blob` succeeds.
+	let patch1: acp::SessionUpdate = serde_json::from_value(json!({
+		"sessionUpdate": "tool_call_update",
+		"toolCallId": "img1",
+		"content": img_content,
+	}))
+	.unwrap();
+	t.apply(patch1, 1_150, &mut upload);
+	assert_eq!(uploads.get(), 1);
+	assert_eq!(t.tool("img1").unwrap().image(0), Some("blob-1"));
+
+	// Subsequent identical status update reuses the cached blob without
 	// re-uploading.
-	let patch: acp::SessionUpdate = serde_json::from_value(json!({
+	let patch2: acp::SessionUpdate = serde_json::from_value(json!({
 		"sessionUpdate": "tool_call_update",
 		"toolCallId": "img1",
 		"status": "completed",
 		"content": img_content,
 	}))
 	.unwrap();
-	t.apply(patch, 1_200, &mut upload);
-	assert_eq!(uploads.get(), 1, "unchanged tool content must not re-upload images");
+	t.apply(patch2, 1_200, &mut upload);
+	assert_eq!(uploads.get(), 1, "unchanged source must not re-upload");
 	assert_eq!(t.tool("img1").unwrap().image(0), Some("blob-1"));
+
+	// Late path arrival on Antigravity "Showing binary file …": initial call
+	// lacks path (no upload), later patch supplies `locations` with same text
+	// and must upload the file image.
+	let dir = tempfile::tempdir().expect("tempdir");
+	let img_path = dir.path().join("shot.png");
+	let png = stencil_encoding::base64::decode_forgiving(
+		b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+	)
+	.expect("png");
+	std::fs::write(&img_path, png).expect("write png");
+	let agy_content = json!([{
+		"type": "content",
+		"content": {"type": "text", "text": "Showing binary file of type image/png: shot.png"}
+	}]);
+	let agy_call: acp::SessionUpdate = serde_json::from_value(json!({
+		"sessionUpdate": "tool_call",
+		"toolCallId": "agy1",
+		"kind": "read",
+		"status": "in_progress",
+		"title": "Read shot.png",
+		"content": agy_content,
+	}))
+	.unwrap();
+	t.apply(agy_call, 1_300, &mut upload);
+	assert_eq!(t.tool("agy1").unwrap().image(0), None);
+	let agy_patch: acp::SessionUpdate = serde_json::from_value(json!({
+		"sessionUpdate": "tool_call_update",
+		"toolCallId": "agy1",
+		"status": "completed",
+		"locations": [{"path": img_path}],
+		"content": agy_content,
+	}))
+	.unwrap();
+	t.apply(agy_patch, 1_350, &mut upload);
+	assert_eq!(uploads.get(), 2, "late location arrival must upload the resolved image");
+	assert_eq!(t.tool("agy1").unwrap().image(0), Some("blob-2"));
 }

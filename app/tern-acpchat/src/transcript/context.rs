@@ -320,9 +320,13 @@ fn call(tool: &Tool, room: usize, terminal: &dyn Fn(&str) -> Option<String>) -> 
 		call.insert("input".to_owned(), input);
 	}
 	call.insert("status".to_owned(), json!(tool.status.name()));
-	let result = result(tool, asked, terminal);
+	let (result, extra_omitted) = result(tool, asked, terminal);
 	if !result.is_empty() {
-		call.insert("result".to_owned(), json!(fitted(&result, room / 2)));
+		let fitted_text = match extra_omitted {
+			Some((head, dropped, tail)) => fitted_split(head, dropped, tail, room / 2),
+			None => fitted(&result, room / 2),
+		};
+		call.insert("result".to_owned(), json!(fitted_text));
 	}
 	format!("{CALL}{}\n", Value::Object(call))
 }
@@ -333,11 +337,11 @@ fn result<'a>(
 	tool: &'a Tool,
 	asked: usize,
 	terminal: &dyn Fn(&str) -> Option<String>,
-) -> Cow<'a, str> {
+) -> (Cow<'a, str>, Option<(&'a str, usize, &'a str)>) {
 	if let Some(Value::String(output)) = &tool.raw_output
 		&& !output.trim().is_empty()
 	{
-		return Cow::Borrowed(output);
+		return (Cow::Borrowed(output), None);
 	}
 	let mut parts: Vec<Cow<'a, str>> = Vec::new();
 	for content in &tool.content {
@@ -365,20 +369,23 @@ fn result<'a>(
 	}
 	parts.retain(|part| !part.trim().is_empty());
 	if parts.is_empty()
-		&& let Some(term) = tool.term.as_ref().filter(|term| !term.output.is_empty())
+		&& let Some(term) = tool.term.as_ref().filter(|term| !term.output().is_empty())
 	{
-		return Cow::Borrowed(&term.output);
+		if term.dropped() > 0 {
+			return (Cow::Borrowed(term.output()), Some((term.head(), term.dropped(), term.output())));
+		}
+		return (Cow::Borrowed(term.output()), None);
 	}
 	if parts.is_empty()
 		&& let Some(output) = tool.raw_output.as_ref().filter(|output| !output.is_null())
 	{
-		return Cow::Owned(output.to_string());
+		return (Cow::Owned(output.to_string()), None);
 	}
 	if parts.is_empty() {
 		// What a subagent said, for an agent that gives its answer nowhere else.
-		return Cow::Borrowed(&tool.said);
+		return (Cow::Borrowed(&tool.said), None);
 	}
-	Cow::Owned(parts.join("\n"))
+	(Cow::Owned(parts.join("\n")), None)
 }
 
 /// The images `tool` returned.
@@ -454,6 +461,28 @@ fn fitted(text: &str, room: usize) -> Cow<'_, str> {
 		// The note of the cut takes under 40.
 		Cow::Owned(without_middle(text, room.saturating_sub(40)))
 	}
+}
+
+/// Formats an already-split `(head, dropped, tail)` buffer into `room`
+/// JSON-quoted bytes, preserving the head prefix, tail suffix, and the exact
+/// total omitted byte count (both `dropped` and any bytes trimmed from `head`
+/// / `tail` to fit `room`).
+fn fitted_split<'a>(head: &'a str, dropped: usize, tail: &'a str, room: usize) -> Cow<'a, str> {
+	let budget = room.saturating_sub(40);
+	let half = |chars: &mut dyn Iterator<Item = char>| -> usize {
+		let mut left = budget / 2;
+		chars
+			.map_while(|c| {
+				left = left.checked_sub(quoted_len(c))?;
+				Some(c.len_utf8())
+			})
+			.sum()
+	};
+	let start = half(&mut head.chars());
+	let end_keep = half(&mut tail.chars().rev());
+	let tail_from = tail.len() - end_keep;
+	let omitted = dropped + (head.len() - start) + tail_from;
+	Cow::Owned(format!("{}<truncated {} bytes>{}", &head[..start], omitted, &tail[tail_from..]))
 }
 
 /// The start and the end of `text`, each as long as JSON quotes it in half of

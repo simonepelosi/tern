@@ -466,8 +466,8 @@ fn run(tool: &Tool, cx: &Cx<'_>) -> Run {
 		return Run { output, exit, running, images: false };
 	}
 	let exit = tool.term.as_ref().and_then(|t| t.exit);
-	if let Some(buf) = tool.term.as_ref().filter(|t| !t.output.is_empty()) {
-		return Run { output: buf.output.clone(), exit, running, images: false };
+	if let Some(buf) = tool.term.as_ref().filter(|t| !t.output().is_empty()) {
+		return Run { output: buf.output().to_owned(), exit, running, images: false };
 	}
 	if let Some(response) = tool_response(tool) {
 		let part = |key: &str| {

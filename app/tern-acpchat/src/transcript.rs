@@ -508,64 +508,67 @@ impl Folds {
 #[derive(Debug, Default)]
 pub struct Transcript {
 	/// The entries, in order.
-	items:         Vec<Item>,
+	items:          Vec<Item>,
 	/// The next entry id.
-	next:          u64,
+	next:           u64,
 	/// The prefix the first edited prompt must bring to a fresh session.
-	rewind_prefix: usize,
+	rewind_prefix:  usize,
 	/// The records such a prompt brought to this session, as its replay told:
 	/// their conversation is on no entry.
-	prior:         String,
+	prior:          String,
 	/// The open session's first entry. Those before it were kept from one it
 	/// replaced: it doesn't hold their messages, and may use their ids again
 	/// (Antigravity's count its steps).
-	session_start: usize,
+	session_start:  usize,
 	/// The streaming turn's index.
-	live:          Option<usize>,
+	live:           Option<usize>,
 	/// The live turn's earlier segments (entry indices, oldest first): each
 	/// steer closes the live segment and opens the next after its user card.
-	segments:      Vec<usize>,
+	segments:       Vec<usize>,
 	/// The live submission's user entry (its index): where it starts.
-	submission:    Option<usize>,
+	submission:     Option<usize>,
 	/// Where each tool call is.
-	tools:         HashMap<String, Loc>,
+	tools:          HashMap<String, Loc>,
 	/// Client terminal id -> tool call ids referencing that terminal, for O(1)
 	/// [`Self::terminal_changed`] invalidation.
-	terminals:     HashMap<String, Vec<String>>,
+	terminals:      HashMap<String, Vec<String>>,
+	/// Reverse index: tool call id -> terminal ids it currently references, so
+	/// rebinding or retracting removes stale `terminals` edges in O(1).
+	tool_terminals: HashMap<String, Vec<String>>,
 	/// Running shell calls in display order. Never populated by history replay.
-	jobs:          Vec<String>,
+	jobs:           Vec<String>,
 	/// Threads (Codex collab threads, subagent sessions) → the call their
 	/// updates land under.
-	threads:       HashMap<String, String>,
+	threads:        HashMap<String, String>,
 	/// Where each compaction is, by `compactionId`.
-	compactions:   HashMap<String, Loc>,
+	compactions:    HashMap<String, Loc>,
 	/// Where each plan document is, by `planId`.
-	plans:         HashMap<String, Loc>,
+	plans:          HashMap<String, Loc>,
 	/// Inter-session messages, by (the session they were seen on, empty for
 	/// the open one; `messageId`).
-	relays:        HashMap<(String, String), Relay>,
+	relays:         HashMap<(String, String), Relay>,
 	/// The text of messages streamed before the `session_message` that
 	/// places them, keyed as `relays`.
-	unplaced:      HashMap<(String, String), String>,
+	unplaced:       HashMap<(String, String), String>,
 	/// The subagents spawned, in spawn order.
-	agents:        Vec<Agent>,
+	agents:         Vec<Agent>,
 	/// Fold choices in the main conversation.
-	pub folds:     Folds,
+	pub folds:      Folds,
 	/// The session's cost when the live turn started.
-	cost_at_start: Option<f64>,
+	cost_at_start:  Option<f64>,
 	/// The live turn is agent-initiated ([`Transcript::agent_turn`]).
-	agent_live:    bool,
+	agent_live:     bool,
 	/// The last Codex error notice (`_meta.codex.error`), to drop repeats.
-	codex_error:   Option<String>,
+	codex_error:    Option<String>,
 	/// Codex said the thread closed (noticed once).
-	codex_closed:  bool,
+	codex_closed:   bool,
 	/// Codex said the thread was archived (noticed once).
-	codex_archive: bool,
+	codex_archive:  bool,
 	/// Session-level state the updates carry.
-	pub session:   Session,
+	pub session:    Session,
 	/// The pictures this Antigravity subagent's calls looked at, by call, until
 	/// its transcript opens ([`Transcript::show_pictures`]).
-	pub pictures:  Vec<(String, PathBuf)>,
+	pub pictures:   Vec<(String, PathBuf)>,
 }
 
 impl Transcript {
@@ -717,6 +720,9 @@ impl Transcript {
 		self.segments.clear();
 		self.submission = None;
 		self.tools.retain(|_, loc| loc.entry < keep);
+		self
+			.tool_terminals
+			.retain(|id, _| self.tools.contains_key(id));
 		self.terminals.retain(|_, calls| {
 			calls.retain(|id| self.tools.contains_key(id));
 			!calls.is_empty()
@@ -954,6 +960,11 @@ impl Transcript {
 		self.compactions.retain(|_, loc| kept(loc.entry));
 		self.plans.retain(|_, loc| kept(loc.entry));
 		let tools = &self.tools;
+		self.tool_terminals.retain(|id, _| tools.contains_key(id));
+		self.terminals.retain(|_, calls| {
+			calls.retain(|id| tools.contains_key(id));
+			!calls.is_empty()
+		});
 		self.threads.retain(|_, parent| tools.contains_key(parent));
 		self.agents.retain(|agent| tools.contains_key(&agent.call));
 		self.jobs.retain(|id| tools.contains_key(id));
@@ -1408,14 +1419,32 @@ impl Transcript {
 		}
 	}
 
-	/// Registers every terminal id currently referenced by `tool` so
-	/// [`Self::terminal_changed`] resolves in O(1).
+	/// Synchronizes the terminal ids currently referenced by `call_id`,
+	/// removing stale edges when a tool replaces or drops its terminal so
+	/// [`Self::terminal_changed`] resolves in O(1) without stale invalidations.
 	pub(super) fn index_tool_terminals(&mut self, call_id: &str, terminals: Vec<String>) {
-		for term_id in terminals {
-			let entry = self.terminals.entry(term_id).or_default();
-			if !entry.iter().any(|c| c == call_id) {
-				entry.push(call_id.to_owned());
+		if let Some(prev) = self.tool_terminals.remove(call_id) {
+			for old_term in prev {
+				if let Some(calls) = self.terminals.get_mut(&old_term) {
+					calls.retain(|c| c != call_id);
+					if calls.is_empty() {
+						self.terminals.remove(&old_term);
+					}
+				}
 			}
+		}
+		let mut unique = Vec::new();
+		for term_id in terminals {
+			if !unique.iter().any(|t| t == &term_id) {
+				let entry = self.terminals.entry(term_id.clone()).or_default();
+				if !entry.iter().any(|c| c == call_id) {
+					entry.push(call_id.to_owned());
+				}
+				unique.push(term_id);
+			}
+		}
+		if !unique.is_empty() {
+			self.tool_terminals.insert(call_id.to_owned(), unique);
 		}
 	}
 
@@ -1433,6 +1462,23 @@ impl Transcript {
 	/// The user folded (`collapsed`) or unfolded the tool node `key`.
 	pub fn toggle(&mut self, key: &str, collapsed: bool) {
 		self.folds.overrides.insert(key.to_owned(), collapsed);
+		let non_tool = key
+			.strip_suffix("/compaction")
+			.and_then(|id| self.compactions.get(id))
+			.or_else(|| key.strip_suffix("/plan").and_then(|id| self.plans.get(id)));
+		if let Some(item) = non_tool.and_then(|loc| self.items.get_mut(loc.entry)) {
+			item.rev += 1;
+			return;
+		}
+		if let Some(index) = key
+			.strip_prefix("plan-")
+			.or_else(|| Some(key.strip_prefix("news-")?.split_once('/')?.0))
+			.and_then(|i| i.parse::<u64>().ok())
+			.and_then(|id| self.items.iter().position(|item| item.id == id))
+		{
+			self.items[index].rev += 1;
+			return;
+		}
 		let tool_id = self
 			.tools
 			.contains_key(key)
@@ -1445,20 +1491,6 @@ impl Transcript {
 			.map(str::to_owned);
 		if let Some(id) = tool_id {
 			let _ = self.with_tool(&id, |_| {});
-			return;
-		}
-		let call = key
-			.strip_suffix("/compaction")
-			.and_then(|id| self.compactions.get(id))
-			.or_else(|| key.strip_suffix("/plan").and_then(|id| self.plans.get(id)));
-		let index = call.map(|loc| loc.entry).or_else(|| {
-			key.strip_prefix("plan-")
-				.or_else(|| Some(key.strip_prefix("news-")?.split_once('/')?.0))
-				.and_then(|i| i.parse::<u64>().ok())
-				.and_then(|id| self.items.iter().position(|item| item.id == id))
-		});
-		if let Some(item) = index.and_then(|i| self.items.get_mut(i)) {
-			item.rev += 1;
 		}
 	}
 
@@ -2174,38 +2206,68 @@ const DRAWN_SVG_MAX: usize = 256 << 10;
 fn upload(
 	content: &[acp::ToolCallContent],
 	mut read: Option<&Path>,
+	prev: &[(usize, crate::model::ImageSource, String)],
 	blob: &mut dyn FnMut(Vec<u8>, &str) -> Option<String>,
-) -> Vec<(usize, String)> {
-	content
-		.iter()
-		.enumerate()
-		.filter_map(|(i, c)| {
-			let acp::ToolCallContent::Content(c) = c else {
-				return None;
-			};
-			let id = match &c.content {
-				acp::ContentBlock::Text(text) if text.text.starts_with(LOOKED_AT_IMAGE) => read
-					.take()
-					.and_then(drawn_image)
-					.and_then(|(bytes, mime)| blob(bytes, mime)),
-				acp::ContentBlock::Image(image) => read
-					.take()
-					.and_then(drawn_image)
-					.and_then(|(bytes, mime)| blob(bytes, mime))
-					.or_else(|| {
+) -> (Vec<(usize, String)>, Vec<(usize, crate::model::ImageSource, String)>) {
+	use crate::model::ImageSource;
+	let cached = |index: usize, source: &ImageSource| -> Option<String> {
+		prev
+			.iter()
+			.find(|(idx, src, _)| *idx == index && src == source)
+			.map(|(_, _, id)| id.clone())
+	};
+	let mut images = Vec::new();
+	let mut next_cache = Vec::new();
+	for (i, c) in content.iter().enumerate() {
+		let acp::ToolCallContent::Content(c) = c else {
+			continue;
+		};
+		let resolved: Option<(ImageSource, String)> = match &c.content {
+			acp::ContentBlock::Text(text) if text.text.starts_with(LOOKED_AT_IMAGE) => {
+				read.take().and_then(|path| {
+					let src = ImageSource::ReadPath(path.to_path_buf());
+					let id = cached(i, &src)
+						.or_else(|| drawn_image(path).and_then(|(bytes, mime)| blob(bytes, mime)))?;
+					Some((src, id))
+				})
+			},
+			acp::ContentBlock::Image(image) => read
+				.take()
+				.and_then(|path| {
+					let src = ImageSource::ReadPath(path.to_path_buf());
+					let id = cached(i, &src)
+						.or_else(|| drawn_image(path).and_then(|(bytes, mime)| blob(bytes, mime)))?;
+					Some((src, id))
+				})
+				.or_else(|| {
+					let src = ImageSource::Inline {
+						mime: image.mime_type.clone(),
+						hash: stencil_hash::stable_hash(image.data.as_bytes()),
+						len:  image.data.len(),
+					};
+					let id = cached(i, &src).or_else(|| {
 						let bytes =
 							stencil_encoding::base64::decode_forgiving(image.data.as_bytes()).ok()?;
 						blob(bytes, &image.mime_type)
-					}),
-				acp::ContentBlock::ResourceLink(link) => {
+					})?;
+					Some((src, id))
+				}),
+			acp::ContentBlock::ResourceLink(link) => {
+				let src = ImageSource::Link(link.uri.clone());
+				let id = cached(i, &src).or_else(|| {
 					let path = link.uri.strip_prefix("file://").unwrap_or(&link.uri);
 					local_image(Path::new(path)).and_then(|(bytes, mime)| blob(bytes, mime))
-				},
-				_ => None,
-			}?;
-			Some((i, id))
-		})
-		.collect()
+				});
+				id.map(|id| (src, id))
+			},
+			_ => None,
+		};
+		if let Some((src, id)) = resolved {
+			images.push((i, id.clone()));
+			next_cache.push((i, src, id));
+		}
+	}
+	(images, next_cache)
 }
 
 /// The image file a live `read` call read, by its first location, else its

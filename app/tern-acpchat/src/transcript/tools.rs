@@ -106,7 +106,9 @@ impl Transcript {
 		tool.raw_output = call.raw_output;
 		merge_meta(&mut tool, call.meta.as_ref());
 		tool.resolve();
-		tool.images = upload(&tool.content, read_image(&tool, live), blob);
+		let (images, cache) = upload(&tool.content, read_image(&tool, live), &[], blob);
+		tool.images = images;
+		tool.image_cache = cache;
 		if tool.status.settled() {
 			tool.took = Some(0);
 		}
@@ -140,7 +142,6 @@ impl Transcript {
 				.any(|a| matches!(a.log, Log::Local(_)) && a.call == id);
 		let updated = self.with_tool(&id, |tool| {
 			let f = update.fields;
-			let mut content_changed = false;
 			if let Some(name) = meta_name(update.meta.as_ref()).or(f.name) {
 				tool.given = Some(name);
 			}
@@ -151,11 +152,7 @@ impl Transcript {
 				tool.title = title;
 			}
 			if let Some(content) = f.content {
-				let next = shown(content);
-				if next != tool.content {
-					tool.content = next;
-					content_changed = true;
-				}
+				tool.content = shown(content);
 			}
 			if let Some(locations) = f.locations {
 				tool.locations = locations;
@@ -176,9 +173,10 @@ impl Transcript {
 			}
 			merge_meta(tool, update.meta.as_ref());
 			tool.resolve();
-			if content_changed {
-				tool.images = upload(&tool.content, read_image(tool, live), blob);
-			}
+			let read = read_image(tool, live).map(std::path::Path::to_path_buf);
+			let (images, cache) = upload(&tool.content, read.as_deref(), &tool.image_cache, blob);
+			tool.images = images;
+			tool.image_cache = cache;
 			let terms: Vec<String> = tool.terminals().map(str::to_owned).collect();
 			(receiver_threads(tool), terms)
 		});
@@ -293,12 +291,13 @@ impl Transcript {
 				)))
 			})
 			.collect();
-		let images = upload(&content, None, blob);
+		let (images, cache) = upload(&content, None, &[], blob);
 		let description = image.description;
 		self.with_ext_call(&image.tool_call_id, now, |tool| {
 			tool.given = Some("GenerateImage".to_owned());
 			tool.title = description;
 			tool.images = images;
+			tool.image_cache = cache;
 			tool.content = content;
 			finish_call(tool, ToolStatus::Done, now);
 		});

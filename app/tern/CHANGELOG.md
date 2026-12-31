@@ -142,7 +142,7 @@ versions (`src/changelog.rs`).
 - Commands in an agent chat's `/` list have their own icons
 - The Agents tray shows the finished count in a narrow bar to the right of its other cards, leaving more room for running and failed agents
 - In Claude Code ACP chats, `/resume` opens the session list when the agent has no command of its own by that name
-- Long ACP agent turns stream with lower CPU and memory by reusing unchanged tool cards across chunks, indexing terminal updates, skipping redundant image re-uploads, and bounding uncapped terminal output buffers
+- Long ACP agent turns stream more smoothly and use less memory
 
 #### Tabs
 
