@@ -438,7 +438,12 @@ impl Sides {
 				};
 			}
 		}
-		if self.untracked.is_none() && repo.abs(&req.path).and_then(fs::symlink_metadata).is_err() {
+		if self.untracked.is_none()
+			&& repo
+				.abs(&req.path)
+				.and_then(fs::symlink_metadata)
+				.map_or(true, |m| m.is_dir())
+		{
 			self.untracked = Some(false);
 		}
 		let pending = [self.old.size, self.new.size].map(|size| size == Size::Unknown);

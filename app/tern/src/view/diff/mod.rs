@@ -42,6 +42,40 @@ pub const fn splits(app: &Tern) -> bool {
 	}
 }
 
+/// Whether unified diffs show all unchanged lines inline (full-file inline
+/// diff) instead of folding them into hunk gaps.
+pub const fn full_context(app: &Tern) -> bool {
+	!crate::view::phone::on(app) && app.session.settings.git.diff_full_context
+}
+
+/// Whether syntax highlighting is enabled in diff views.
+pub const fn syntax_highlight(app: &Tern) -> bool {
+	app.session.settings.git.diff_syntax_highlight
+}
+
+/// Switches desktop diffs between Hunk (`split = false, full = false`),
+/// Full-File Inline (`split = false, full = true`), and Split (`split = true`).
+pub fn set_layout_mode(app: &mut Tern, split: bool, full: bool) {
+	let git = &mut app.session.settings.git;
+	let changed = git.diff_split != split || (!split && git.diff_full_context != full);
+	if changed {
+		git.diff_split = split;
+		if !split {
+			git.diff_full_context = full;
+		}
+		app.session.save_settings();
+		app.render();
+	}
+}
+
+/// Toggles syntax highlighting in diff views (persisted).
+pub fn toggle_syntax_highlight(app: &mut Tern) {
+	let on = &mut app.session.settings.git.diff_syntax_highlight;
+	*on = !*on;
+	app.session.save_settings();
+	app.render();
+}
+
 /// Shows diffs side by side (`split`) or unified, everywhere they show
 /// (persisted).
 pub fn set_split(app: &mut Tern, split: bool) {

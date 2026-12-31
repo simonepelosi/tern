@@ -28,6 +28,7 @@
 
 		/* ---------- the header row: segment and Select, or the range header */
 		.gb.gp .gb-tools {
+			position: static;
 			zoom: 1;
 			height: auto;
 			padding: 8px 12px;
@@ -332,10 +333,16 @@
 		/* ---------- History: the graph as two-line rows, the lanes a gutter */
 		.gb.gp {
 			.kg-head,
-			.kg-bar,
+			.kg-head-gear,
+			.kg-minimap,
+			.kg-timeline-badge,
+			.kg-changes,
+			.kg-streak,
 			.kg-link,
 			.kg-sum,
 			.kg-wip-ic,
+			.kg-up,
+			.gb-activity,
 			.kg-author .av-img {
 				display: none;
 			}
@@ -490,6 +497,19 @@
 					border-radius: 999px;
 					font: 500 13px/22px var(--sans);
 				}
+				&.merge-conflict {
+					.kg-c.kg-msg {
+						flex-wrap: nowrap;
+						gap: 8px;
+					}
+					.kg-subj {
+						flex: 0 1 auto;
+						min-width: 0;
+					}
+				}
+			}
+			.kg-row.stash .kg-c.kg-author {
+				display: none;
 			}
 			/* a long press lifts the row under the finger */
 			.kg-row.gp-lift {
@@ -524,7 +544,7 @@
 					box-shadow: inset 0 0 0 1.5px var(--l4);
 					background: none;
 				}
-				&.wip::before {
+				&:is(.wip, .stash)::before {
 					opacity: 0.4;
 				}
 				&.gp-pick {
@@ -1283,6 +1303,9 @@
 		.ki-head {
 			zoom: 1;
 		}
+		.ki-dock {
+			display: none;
+		}
 		.ki-scroll {
 			padding-bottom: calc(var(--gp-bar) + var(--tn-home, 0px) + 24px);
 		}
@@ -1582,10 +1605,12 @@
 				display: flex;
 				align-items: center;
 				justify-content: center;
-				padding: 0 4px;
+				padding: 0 3px;
 				white-space: nowrap;
+				overflow: hidden;
+				text-overflow: ellipsis;
 				height: 40px;
-				font: 500 14px/20px var(--sans);
+				font: 500 13px/18px var(--sans);
 				color: var(--t3);
 				& + .gp-pm {
 					box-shadow: inset 1px 0 0 var(--l2);

@@ -77,6 +77,7 @@ use stencil_git::{
 	model::{DiffRequest, ReviewDetail, ReviewSource, Scope, Snapshot, WorkingFile, short},
 	repo::{Open, OpenMode, RepoSession, adjacent},
 	repos::Place,
+	settings::FileListMode,
 };
 use stencil_hash::HashSet;
 use stencil_i18n::tr;
@@ -224,24 +225,26 @@ pub struct Ending {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Frame {
 	/// What the review reads.
-	reading: Reading,
+	reading:      Reading,
 	/// The source's files once read ([`Reading::Source`]).
-	detail:  Option<Rc<ReviewDetail>>,
+	detail:       Option<Rc<ReviewDetail>>,
 	/// Why the source could not be read.
-	error:   Option<String>,
+	error:        Option<String>,
 	/// Fingerprint of the working tree's status (0 for a source).
-	status:  u64,
+	status:       u64,
 	/// Files on each side of the working tree: unstaged, staged.
-	counts:  (usize, usize),
-	/// Files as a folder tree.
-	tree:    bool,
+	counts:       (usize, usize),
+	/// Active file-list display mode.
+	mode:         FileListMode,
+	/// Sort flat file lists by file name.
+	sort_by_name: bool,
 	/// Files marked reviewed.
-	read:    usize,
+	read:         usize,
 	/// Comments on what it reads.
-	notes:   usize,
+	notes:        usize,
 	/// The checked-out branch's pull request (its number), when `gh`
 	/// knows one.
-	pull:    Option<u64>,
+	pull:         Option<u64>,
 }
 
 impl Frame {
@@ -597,7 +600,8 @@ pub fn sync(app: &mut Tern, id: u64) {
 		.branch()
 		.and_then(|branch| app.session.pulls.get(&root.root, branch))
 		.map(|p| p.number);
-	let tree = app.session.settings.git.path_tree;
+	let mode = app.session.settings.git.file_list_mode();
+	let sort_by_name = app.session.settings.git.file_sort_by_name;
 	let focused = app.session.focus_id() == Some(id);
 	let Some(view) = git::view_mut(app, id) else {
 		return;
@@ -646,7 +650,8 @@ pub fn sync(app: &mut Tern, id: u64) {
 		Some(source) => (Reading::Source(source), 0),
 		None => (Reading::Side(side), status),
 	};
-	let next = Frame { reading, detail, error, status, counts, tree, read, notes, pull };
+	let next =
+		Frame { reading, detail, error, status, counts, mode, sort_by_name, read, notes, pull };
 	let shown = git::view(app, id).and_then(|v| v.review.shown.as_ref());
 	if shown != Some(&next) {
 		let moved = shown.is_none_or(|s| s.reading != next.reading);

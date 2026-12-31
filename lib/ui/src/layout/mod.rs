@@ -213,7 +213,9 @@ pub struct InlineLayout {
 	/// element; runs whose span is an element (the holder's strut or the
 	/// ellipsis) use that element's style.
 	pub spans:     Vec<NodeId>,
-	/// Content origin of the formatting context inside the owner's border box.
+	/// Content origin of the formatting context inside the owner's border box:
+	/// where the lines are placed from, so past the content edge when it holds
+	/// the offset of a centered or right-aligned line.
 	pub origin:    Vec2,
 	/// Inline elements with their span ranges and box edges.
 	elements:      Vec<inline::InlineElement>,

@@ -7695,6 +7695,33 @@ vi = "không tìm thấy omp trên {host}: trợ giúp AI chạy qua omp ở đ�
 zh-Hans = "在 {host} 上找不到 omp：该主机通过 omp 提供 AI 帮助，请从 omp.sh 安装"
 zh-Hant = "在 {host} 上找不到 omp：該主機透過 omp 提供 AI 幫助，請從 omp.sh 安裝"
 
+[daemon.client_git_link.choose_a_file_encoding_there]
+en = "choose a file's encoding there"
+
+[daemon.client_git_link.create_shallow_clones_there]
+en = "create shallow clones there"
+
+[daemon.client_git_link.filter_the_graph_there]
+en = "filter or pin branches in the graph there"
+
+[daemon.client_git_link.resolve_conflicts_there]
+en = "resolve conflicts in Tern there"
+
+[daemon.client_git_link.retry_with_a_password_there]
+en = "retry Git commands with a password there"
+
+[daemon.client_git_link.show_blame_there]
+en = "show blame there"
+
+[daemon.client_git_link.show_picked_commits_there]
+en = "show several commits together there"
+
+[daemon.client_git_link.use_interactive_rebase_there]
+en = "use interactive rebase there"
+
+[daemon.client_git_link.use_this_action_there]
+en = "use this Git action there"
+
 [daemon.client_launch.stop_old_session_pid]
 en = "could not stop the old session daemon (pid {pid}): {error}"
 ar = "تعذّر إيقاف خدمة الجلسات القديمة (pid {pid}): {error}"

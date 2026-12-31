@@ -170,9 +170,229 @@ const fn is_change(kind: RowKind) -> bool {
 	matches!(kind, RowKind::Changed | RowKind::Added | RowKind::Deleted)
 }
 
+/// Sorted table of standard Git / GitHub / Gitmoji `:shortcode:` names
+/// (without colons) mapped to Unicode emojis.
+const EMOJI_SHORTCODES: &[(&str, &str)] = &[
+	("+1", "👍"),
+	("-1", "👎"),
+	("100", "💯"),
+	("adhesive_bandage", "🩹"),
+	("alembic", "⚗️"),
+	("alien", "👽"),
+	("ambulance", "🚑"),
+	("arrow_down", "⬇️"),
+	("arrow_up", "⬆️"),
+	("art", "🎨"),
+	("beers", "🍻"),
+	("bento", "🍱"),
+	("bookmark", "🔖"),
+	("boom", "💥"),
+	("bricks", "🧱"),
+	("bug", "🐛"),
+	("building_construction", "🏗️"),
+	("bulb", "💡"),
+	("busts_in_silhouette", "👥"),
+	("camera_flash", "📸"),
+	("card_file_box", "🗃️"),
+	("chart_with_upwards_trend", "📈"),
+	("checkered_flag", "🏁"),
+	("children_crossing", "🚸"),
+	("clown_face", "🤡"),
+	("coffin", "⚰️"),
+	("construction", "🚧"),
+	("construction_worker", "👷"),
+	("dizzy", "💫"),
+	("egg", "🥚"),
+	("eyes", "👀"),
+	("fire", "🔥"),
+	("gear", "⚙️"),
+	("globe_with_meridians", "🌐"),
+	("goal_net", "🥅"),
+	("hammer", "🔨"),
+	("heart", "❤️"),
+	("heavy_minus_sign", "➖"),
+	("heavy_plus_sign", "➕"),
+	("iphone", "📱"),
+	("key", "🔑"),
+	("label", "🏷️"),
+	("lipstick", "💄"),
+	("lock", "🔒"),
+	("loud_sound", "🔊"),
+	("mag", "🔍"),
+	("memo", "📝"),
+	("money_with_wings", "💸"),
+	("monocle_face", "🧐"),
+	("mute", "🔇"),
+	("necktie", "👔"),
+	("package", "📦"),
+	("passport_control", "🛂"),
+	("pencil2", "✏️"),
+	("poop", "💩"),
+	("pushpin", "📌"),
+	("recycle", "♻️"),
+	("rewind", "⏪"),
+	("rocket", "🚀"),
+	("safety_vest", "🦺"),
+	("see_no_evil", "🙈"),
+	("seedling", "🌱"),
+	("shield", "🛡️"),
+	("sparkles", "✨"),
+	("speech_balloon", "💬"),
+	("star", "⭐"),
+	("stethoscope", "🩺"),
+	("tada", "🎉"),
+	("technologist", "🧑‍💻"),
+	("test_tube", "🧪"),
+	("thread", "🧵"),
+	("thumbsdown", "👎"),
+	("thumbsup", "👍"),
+	("triangular_flag_on_post", "🚩"),
+	("truck", "🚚"),
+	("twisted_rightwards_arrows", "🔀"),
+	("warning", "⚠️"),
+	("wastebasket", "🗑️"),
+	("wheelchair", "♿"),
+	("white_check_mark", "✅"),
+	("wrench", "🔧"),
+	("zap", "⚡"),
+];
+
+/// One piece of a string split around recognized `:shortcode:` emoji tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmojiSegment<'a> {
+	/// Plain literal text.
+	Text(&'a str),
+	/// A recognized shortcode (`raw`, e.g. `":sparkles:"`) and its emoji glyph.
+	Emoji {
+		/// Original `:shortcode:` slice preserved when copying.
+		raw:   &'a str,
+		/// Unicode emoji glyph for display.
+		glyph: &'static str,
+	},
+}
+
+/// Looks up a Git/GitHub emoji shortcode name (without surrounding colons).
+pub fn emoji_shortcode(name: &str) -> Option<&'static str> {
+	EMOJI_SHORTCODES
+		.binary_search_by_key(&name, |&(k, _)| k)
+		.ok()
+		.map(|i| EMOJI_SHORTCODES[i].1)
+}
+
+/// Calls `visit` for each plain-text or recognized `:shortcode:` segment in
+/// `text`, returning `true` if at least one shortcode matched.
+pub fn scan_emoji_shortcodes<'a>(text: &'a str, mut visit: impl FnMut(EmojiSegment<'a>)) -> bool {
+	if !text.contains(':') {
+		if !text.is_empty() {
+			visit(EmojiSegment::Text(text));
+		}
+		return false;
+	}
+	let bytes = text.as_bytes();
+	let mut matched = false;
+	let mut emitted = 0;
+	let mut i = 0;
+	while i < bytes.len() {
+		if bytes[i] == b':' {
+			let mut j = i + 1;
+			while j < bytes.len()
+				&& (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'+' | b'-'))
+			{
+				j += 1;
+			}
+			if j > i + 1
+				&& j < bytes.len()
+				&& bytes[j] == b':'
+				&& let Some(glyph) = emoji_shortcode(&text[i + 1..j])
+			{
+				if emitted < i {
+					visit(EmojiSegment::Text(&text[emitted..i]));
+				}
+				visit(EmojiSegment::Emoji { raw: &text[i..=j], glyph });
+				matched = true;
+				emitted = j + 1;
+				i = j + 1;
+				continue;
+			}
+		}
+		i += 1;
+	}
+	if emitted < text.len() {
+		visit(EmojiSegment::Text(&text[emitted..]));
+	}
+	matched
+}
+
+/// Replaces recognized `:shortcode:` tokens in `text` with Unicode emojis,
+/// returning borrowed text when nothing matches.
+pub fn replace_emoji_shortcodes(text: &str) -> std::borrow::Cow<'_, str> {
+	if !text.contains(':') {
+		return std::borrow::Cow::Borrowed(text);
+	}
+	let mut out = String::new();
+	let mut any = false;
+	scan_emoji_shortcodes(text, |seg| match seg {
+		EmojiSegment::Text(s) => out.push_str(s),
+		EmojiSegment::Emoji { glyph, .. } => {
+			any = true;
+			out.push_str(glyph);
+		},
+	});
+	if any {
+		std::borrow::Cow::Owned(out)
+	} else {
+		std::borrow::Cow::Borrowed(text)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn emoji_table_is_sorted_and_unique() {
+		for pair in EMOJI_SHORTCODES.windows(2) {
+			assert!(
+				pair[0].0 < pair[1].0,
+				"emoji table out of order: {:?} >= {:?}",
+				pair[0].0,
+				pair[1].0
+			);
+		}
+	}
+
+	#[test]
+	fn replaces_known_emoji_shortcodes_and_leaves_unknown_intact() {
+		assert_eq!(replace_emoji_shortcodes(":sparkles: add feature"), "✨ add feature");
+		assert_eq!(
+			replace_emoji_shortcodes(":bug: fix crash :fire: remove dead code"),
+			"🐛 fix crash 🔥 remove dead code"
+		);
+		assert_eq!(
+			replace_emoji_shortcodes(":rocket::tada: release :white_check_mark:"),
+			"🚀🎉 release ✅"
+		);
+		assert_eq!(
+			replace_emoji_shortcodes("fix: handle foo::bar and :not_an_emoji:"),
+			"fix: handle foo::bar and :not_an_emoji:"
+		);
+		let plain = "plain commit message";
+		assert!(matches!(replace_emoji_shortcodes(plain), std::borrow::Cow::Borrowed(_)));
+	}
+
+	#[test]
+	fn scans_emoji_segments_preserving_raw_shortcodes() {
+		let mut parts = Vec::new();
+		let found = scan_emoji_shortcodes("feat: :zap: faster :lock: auth", |seg| parts.push(seg));
+		assert!(found);
+		assert_eq!(parts, vec![
+			EmojiSegment::Text("feat: "),
+			EmojiSegment::Emoji { raw: ":zap:", glyph: "⚡" },
+			EmojiSegment::Text(" faster "),
+			EmojiSegment::Emoji { raw: ":lock:", glyph: "🔒" },
+			EmojiSegment::Text(" auth"),
+		]);
+	}
 
 	#[test]
 	fn reflows_are_noise() {

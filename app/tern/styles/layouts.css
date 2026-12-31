@@ -108,7 +108,7 @@
    either way, a touch pan; tabbar.rs sideways), the edges tabs hide past
    fading out (.more-start / .more-end, tabbar.rs follow); rail's column
    scrolls them down instead */
-	/* the host and session buttons before the tabs (tabbar.rs): parts of
+	/* the host, peer and session buttons before the tabs (tabbar.rs): parts of
    the strip, no box of their own, except where tiles' tabs keep clear of
    the Files pane (files.css) */
 	.tb-lead {
@@ -527,8 +527,7 @@
 	.tb-set {
 		display: none;
 	}
-	html.lay-rail #tabbar .tb-set,
-	html.lay-rail.tabs-v #tabbar .tn-peers {
+	html.lay-rail #tabbar .tb-set {
 		order: 1;
 	}
 	html.lay-rail #tabbar .tb-set[aria-pressed='true'] {

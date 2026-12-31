@@ -14,14 +14,19 @@
 
 use stencil_git::{
 	model::Scope,
+	notes::Level,
 	ops::Op,
 	repo::{OpenMode, RowAction, Selection, Travel},
 };
-use stencil_ui::Tag;
+use stencil_i18n::tr;
+use stencil_ui::{NodeId, Tag};
 
 use crate::view::{
 	Tern, files,
-	git::{self, Origin, changes, dialog, diff, editor, graph, peek, refs, review, toolbar, travel},
+	git::{
+		self, Origin, changes, dialog, diff, editor, graph, merge, peek, rebase, refs, review,
+		toolbar, travel,
+	},
 	keymap::GitKey,
 	prefs,
 };
@@ -63,17 +68,52 @@ pub fn applies(app: &Tern, key: GitKey) -> bool {
 		return false;
 	};
 	let in_block = block(app).is_some();
+	if block(app).is_some_and(|id| editor::is_editing(app, id)) {
+		return matches!(key, GitKey::Find | GitKey::NextHunk | GitKey::PrevHunk);
+	}
 	let reviewing = block(app).is_some_and(|id| review::is(app, id));
 	let graph = in_block && !reviewing;
 	let repo = app.session.repos.get(&origin.root);
 	let open = repo.and_then(|r| r.open.as_ref());
+	let phone = crate::view::phone::on(app);
+	let rebasing = !phone && repo.is_some_and(|r| r.rebase.is_some());
+	let rewording = !phone
+		&& repo
+			.and_then(|r| r.rebase.as_ref())
+			.is_some_and(|s| s.rewording_sha.is_some());
+	let merge_open = !phone && repo.is_some_and(|r| r.merge.is_some());
 	match key {
-		GitKey::Find => in_block && repo.is_some(),
-		GitKey::NewBranch => repo.is_some(),
-		GitKey::Undo | GitKey::Redo | GitKey::Back | GitKey::Forward => {
-			repo.is_some() && !typing(app)
+		GitKey::Find => in_block && repo.is_some() && !rebasing,
+		GitKey::NewBranch => repo.is_some() && !rebasing,
+		GitKey::Fetch => in_block && repo.is_some() && !rebasing,
+		GitKey::Undo | GitKey::Redo => repo.is_some() && !typing(app) && !rebasing,
+		GitKey::Back | GitKey::Forward => repo.is_some() && !typing(app) && !rebasing,
+		GitKey::NextCommit | GitKey::PrevCommit => {
+			(graph && repo.is_some() && open.is_none() && !rewording && !merge_open)
+				|| (in_block
+					&& !typing(app)
+					&& !rebasing
+					&& !merge_open
+					&& open.is_some_and(|o| {
+						o.mode == OpenMode::History && o.history.as_ref().is_some_and(|h| !h.is_empty())
+					}))
 		},
-		GitKey::NextCommit | GitKey::PrevCommit => graph && repo.is_some() && open.is_none(),
+		GitKey::FirstParent
+		| GitKey::FirstChild
+		| GitKey::JumpHead
+		| GitKey::JumpUpstream
+		| GitKey::FirstCommit
+		| GitKey::LastCommit => graph && repo.is_some() && open.is_none() && !rebasing && !merge_open,
+		GitKey::FileHistory => {
+			!typing(app)
+				&& !rebasing
+				&& !merge_open
+				&& repo.is_some_and(|r| {
+					open.is_some()
+						|| changes::files::focused_file(app).is_some()
+						|| git::palette::context_file(r).is_some()
+				})
+		},
 		GitKey::NextLine | GitKey::PrevLine => {
 			reviewing && open.is_some_and(|o| o.mode == OpenMode::Diff)
 		},
@@ -83,33 +123,43 @@ pub fn applies(app: &Tern, key: GitKey) -> bool {
 				.focused()
 				.is_some_and(|n| app.ui.closest(n, "button,a").is_some());
 			let selected = repo.is_some_and(|r| r.sel.commit().is_some());
-			graph && !on_button && (peek::root(app).is_some() || (open.is_none() && selected))
+			graph
+				&& !rebasing
+				&& !on_button
+				&& !merge_open
+				&& (peek::root(app).is_some() || (open.is_none() && selected))
 		},
-		GitKey::SelectWip => !reviewing && repo.is_some() && open.is_none(),
-		GitKey::Composer => !reviewing && repo.is_some(),
-		GitKey::Refresh => repo.is_some(),
+		GitKey::SelectWip => {
+			!reviewing && !rebasing && repo.is_some() && open.is_none() && !merge_open
+		},
+		GitKey::Composer => !reviewing && !rebasing && repo.is_some(),
+		GitKey::Refresh => repo.is_some() && !rebasing,
 		GitKey::FilterRefs => refs::has_focus(app),
-		GitKey::NextHunk
-		| GitKey::PrevHunk
-		| GitKey::NextFile
-		| GitKey::PrevFile
-		| GitKey::Wrap
-		| GitKey::Whitespace => open.is_some(),
+		GitKey::NextHunk | GitKey::PrevHunk | GitKey::Wrap => open.is_some() || merge_open,
+		GitKey::NextFile | GitKey::PrevFile | GitKey::Whitespace => open.is_some(),
 		GitKey::ExpandContext | GitKey::AllContext => open.is_some_and(|o| o.mode != OpenMode::File),
 		GitKey::Edit => open.is_some_and(|o| {
 			o.home == Scope::Unstaged && editor::can_edit(app, &origin, &o.request.path)
 		}),
 		GitKey::Stage => {
-			open.is_some_and(|o| matches!(o.request.scope, Scope::Staged | Scope::Unstaged))
+			!rebasing
+				&& open.is_some_and(|o| matches!(o.request.scope, Scope::Staged | Scope::Unstaged))
 		},
 		GitKey::DiscardLines | GitKey::DiscardFile => {
-			open.is_some_and(|o| o.request.scope == Scope::Unstaged)
+			!rebasing && open.is_some_and(|o| o.request.scope == Scope::Unstaged)
 		},
 		GitKey::Comment => reviewing && open.is_some_and(|o| o.mode == OpenMode::Diff),
 		GitKey::MarkReviewed => {
 			reviewing
 				&& open.is_some_and(|o| matches!(o.request.scope, Scope::Staged | Scope::Unstaged))
 		},
+		GitKey::ExternalDiff => {
+			cfg!(desktop)
+				&& in_block
+				&& git::menus::here(&origin)
+				&& open.is_some_and(|o| o.mode == OpenMode::Diff)
+		},
+		GitKey::SaveMerge => merge_open,
 	}
 }
 
@@ -132,6 +182,43 @@ pub fn run(app: &mut Tern, key: GitKey) {
 		}),
 		GitKey::NextCommit => step(app, &origin, 1),
 		GitKey::PrevCommit => step(app, &origin, -1),
+		GitKey::FirstParent => {
+			git::flush_deferred_detail(app);
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.step_first_parent());
+		},
+		GitKey::FirstChild => {
+			git::flush_deferred_detail(app);
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.step_first_child());
+		},
+		GitKey::JumpHead => {
+			git::flush_deferred_detail(app);
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.jump_head());
+		},
+		GitKey::JumpUpstream => {
+			git::flush_deferred_detail(app);
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.jump_head_upstream());
+		},
+		GitKey::FirstCommit => {
+			git::flush_deferred_detail(app);
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.jump_first_commit());
+		},
+		GitKey::LastCommit => {
+			git::flush_deferred_detail(app);
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.jump_last_commit());
+		},
+		GitKey::Fetch => app.session.repos.fetch(&origin.root),
 		GitKey::Peek => peek_selected(app, &origin),
 		GitKey::SelectWip => {
 			app.session
@@ -142,18 +229,45 @@ pub fn run(app: &mut Tern, key: GitKey) {
 		GitKey::Composer => changes::focus_composer(app, &origin),
 		GitKey::Refresh => app.session.repos.reload(&origin.root),
 		GitKey::FilterRefs => refs::focus_filter(app),
-		GitKey::NextHunk => in_block(app, &origin, |app, id| diff::hunk(app, id, 1)),
-		GitKey::PrevHunk => in_block(app, &origin, |app, id| diff::hunk(app, id, -1)),
+		GitKey::FileHistory => open_file_history(app, &origin),
+		GitKey::NextHunk => in_block(app, &origin, |app, id| {
+			if !crate::view::phone::on(app) && git::repo(app, id).is_some_and(|r| r.merge.is_some()) {
+				merge::step_conflict(app, id, 1);
+			} else {
+				diff::hunk(app, id, 1);
+			}
+		}),
+		GitKey::PrevHunk => in_block(app, &origin, |app, id| {
+			if !crate::view::phone::on(app) && git::repo(app, id).is_some_and(|r| r.merge.is_some()) {
+				merge::step_conflict(app, id, -1);
+			} else {
+				diff::hunk(app, id, -1);
+			}
+		}),
 		GitKey::NextLine => in_block(app, &origin, |app, id| review::step_line(app, id, 1)),
 		GitKey::PrevLine => in_block(app, &origin, |app, id| review::step_line(app, id, -1)),
 		GitKey::NextFile => in_block(app, &origin, |app, id| diff::step_file(app, id, 1)),
 		GitKey::PrevFile => in_block(app, &origin, |app, id| diff::step_file(app, id, -1)),
-		GitKey::Wrap => crate::view::diff::toggle_wrap(app),
+		GitKey::Wrap => {
+			if !crate::view::phone::on(app)
+				&& app
+					.session
+					.repos
+					.get(&origin.root)
+					.is_some_and(|r| r.merge.is_some())
+			{
+				in_block(app, &origin, merge::toggle_wrap);
+			} else {
+				crate::view::diff::toggle_wrap(app);
+			}
+		},
 		GitKey::Whitespace => in_block(app, &origin, diff::cycle_whitespace),
 		GitKey::ExpandContext => in_block(app, &origin, diff::expand_context),
 		GitKey::AllContext => in_block(app, &origin, diff::toggle_all_context),
 		GitKey::Edit => {
-			if let Some(path) = open_path(app, &origin) {
+			if let Some(id) = block(app) {
+				editor::start_inline(app, id);
+			} else if let Some(path) = open_path(app, &origin) {
 				editor::start(app, &origin, &path);
 			}
 		},
@@ -166,6 +280,14 @@ pub fn run(app: &mut Tern, key: GitKey) {
 		},
 		GitKey::Comment => in_block(app, &origin, diff::comment),
 		GitKey::MarkReviewed => in_block(app, &origin, review::toggle_open_read),
+		GitKey::ExternalDiff =>
+		{
+			#[cfg(desktop)]
+			if let Some(path) = open_path(app, &origin) {
+				git::menus::external_diff(app, &origin, &path);
+			}
+		},
+		GitKey::SaveMerge => in_block(app, &origin, merge::save),
 	}
 	app.render();
 }
@@ -188,11 +310,77 @@ fn open_path(app: &Tern, origin: &Origin) -> Option<String> {
 	Some(open.request.path.clone())
 }
 
-/// Moves the commit selection (no diff open).
+/// Moves the commit selection (no diff open), deferring commit detail on rapid
+/// key repeats, steps File History commits when History mode is active, or
+/// steps in the active interactive rebase panel.
 fn step(app: &mut Tern, origin: &Origin, delta: isize) {
-	app.session
+	let phone = crate::view::phone::on(app);
+	let (in_history, rebasing) = app
+		.session
 		.repos
-		.with(&origin.root, |repo, _| repo.step(delta));
+		.get(&origin.root)
+		.map_or((false, false), |r| {
+			(
+				r.open.as_ref().is_some_and(|o| o.mode == OpenMode::History),
+				!phone && r.rebase.is_some(),
+			)
+		});
+	if in_history {
+		app.session.repos.with(&origin.root, |repo, _| {
+			repo.step_history(delta);
+		});
+	} else if rebasing {
+		app.session.repos.with(&origin.root, |repo, _| {
+			repo.step_rebase_selection(delta);
+		});
+	} else {
+		let repeat = app.input.key_repeat;
+		git::step_commit(app, origin, delta, repeat);
+	}
+}
+
+/// ⌥H / Alt+H: opens File History for the active or focused file
+/// (toggling back to Diff if already in History mode for that file).
+fn open_file_history(app: &mut Tern, origin: &Origin) {
+	let open_mode = app
+		.session
+		.repos
+		.get(&origin.root)
+		.and_then(|r| r.open.as_ref())
+		.map(|o| o.mode);
+	if let Some(mode) = open_mode {
+		let next = if mode == OpenMode::History {
+			OpenMode::Diff
+		} else {
+			OpenMode::History
+		};
+		if dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::SetMode(next)) {
+			return;
+		}
+		in_block(app, origin, |app, id| {
+			git::with_repo(app, id, |repo, _| repo.set_mode(next));
+		});
+		return;
+	}
+	let request = changes::files::focused_file(app).or_else(|| {
+		app.session
+			.repos
+			.get(&origin.root)
+			.and_then(git::palette::context_file)
+	});
+	let Some(mut request) = request else {
+		return;
+	};
+	let wip = matches!(request.scope, Scope::Staged | Scope::Unstaged);
+	in_block(app, origin, |app, id| {
+		git::with_repo(app, id, |repo, _| {
+			if wip && repo.sel != Selection::Wip {
+				repo.select_wip();
+			}
+			request.whitespace = repo.whitespace;
+			repo.open_file(request, OpenMode::History);
+		});
+	});
 }
 
 /// Space: opens the peek for the selected commit under its graph row, or
@@ -260,6 +448,89 @@ fn discard_key(app: &mut Tern, origin: &Origin) {
 	}
 }
 
+/// Whether keyboard focus is missing, detached, or stranded inside `hidden`.
+fn focus_stranded(app: &Tern, hidden: Option<NodeId>) -> bool {
+	app.ui
+		.focused()
+		.is_none_or(|f| !app.ui.contains(f) || !app.ui.is_attached(f))
+		|| hidden.is_some_and(|root| app.ui.contains(root) && app.ui.focused_within(root).is_some())
+}
+
+/// Moves focus out of a newly hidden File History pane back into the open
+/// Diff or File surface.
+fn refocus_surface_mode(app: &mut Tern, id: u64, mode: OpenMode) {
+	let history = diff::history_node(app, id);
+	if !focus_stranded(app, history) {
+		return;
+	}
+	if mode == OpenMode::File {
+		editor::focus(app, id);
+	}
+	if focus_stranded(app, history) {
+		diff::focus(app, id);
+	}
+}
+
+/// `Cmd+W` 3-tier close stack inside a git block:
+/// 1. File History open → close File History (returning to Diff/File if open
+///    underneath, else to the graph).
+/// 2. Expanded Diff / File view open → close Diff/File view back to the graph.
+/// 3. Otherwise return `false` so `Cmd+W` closes the pane normally.
+pub fn close_layer(app: &mut Tern) -> bool {
+	let Some(id) = block(app) else {
+		return false;
+	};
+	let Some(origin) = Origin::block(app, id) else {
+		return false;
+	};
+	if review::is(app, id) {
+		let mut unwound = None;
+		app.session.repos.with(&origin.root, |repo, _| {
+			if let Some(open) = &repo.open
+				&& open.mode == OpenMode::History
+			{
+				let prev = open.prev_mode.unwrap_or(OpenMode::Diff);
+				repo.set_mode(prev);
+				unwound = Some(prev);
+			}
+		});
+		if let Some(prev) = unwound {
+			app.render();
+			refocus_surface_mode(app, id, prev);
+			return true;
+		}
+		return false;
+	}
+	if dialog::guard_unsaved(app, &origin, dialog::AfterUnsaved::CloseFile) {
+		app.render();
+		return true;
+	}
+	let mut closed = false;
+	app.session.repos.with(&origin.root, |repo, _| {
+		closed = repo.close_layer();
+	});
+	if !closed {
+		return false;
+	}
+	app.render();
+	let open_mode = app
+		.session
+		.repos
+		.get(&origin.root)
+		.and_then(|r| r.open.as_ref())
+		.map(|o| o.mode);
+	match open_mode {
+		None => {
+			let surface = git::view(app, id).map(|v| v.regions.surface);
+			if focus_stranded(app, surface) {
+				graph::focus(app, id);
+			}
+		},
+		Some(mode) => refocus_surface_mode(app, id, mode),
+	}
+	true
+}
+
 /// Esc: closes the commit peek, else, with focus in a git block or tab,
 /// the topmost of the repository's transients: the diff's find, the diff,
 /// focus in the inspector (back to the graph), the graph's search, the
@@ -268,6 +539,11 @@ fn discard_key(app: &mut Tern, origin: &Origin) {
 /// review). False when nothing closed.
 pub fn escape(app: &mut Tern) -> bool {
 	if peek::close(app) {
+		return true;
+	}
+	if let Some(id) = block(app)
+		&& (git::prompt::cancel(app, id) || graph::escape(app, id))
+	{
 		return true;
 	}
 	let Some(origin) = origin(app) else {
@@ -297,29 +573,103 @@ pub fn escape(app: &mut Tern) -> bool {
 	let Some(repo) = app.session.repos.get(&origin.root) else {
 		return false;
 	};
-	let (open, diff_search, search, sel) = (
+	let phone = crate::view::phone::on(app);
+	let (open, merge_open, diff_search, search, sel, rebasing, planned, rewording) = (
 		repo.open.is_some(),
+		!phone && repo.merge.is_some(),
 		repo.open.as_ref().is_some_and(|o| o.search.is_some()),
 		repo.search.is_some(),
 		repo.sel != Selection::None,
+		!phone && repo.rebase.is_some(),
+		repo
+			.rebase
+			.as_ref()
+			.is_some_and(stencil_git::rebase::RebaseSession::is_modified),
+		!phone
+			&& repo
+				.rebase
+				.as_ref()
+				.is_some_and(|r| r.rewording_sha.is_some()),
 	);
-	if !diff_search && !open && in_inspector {
+	if !diff_search
+		&& let Some((id, _)) = shown
+		&& git::inspector::cancel_inline_reword(app, id)
+	{
+		app.render();
+		git::inspector::focus(app, id);
+		return true;
+	}
+	if rebasing && !open && !merge_open {
+		if let Some((id, _)) = shown
+			&& rebase::cancel_drag(app, id)
+		{
+			app.render();
+			return true;
+		}
+		if rewording {
+			app.session.repos.with(&origin.root, |repo, _| {
+				repo.edit_rebase(stencil_git::rebase::RebaseSession::cancel_reword);
+			});
+			app.render();
+			if let Some((id, _)) = shown {
+				rebase::focus(app, id);
+			}
+			return true;
+		}
+		// Esc is pressed in passing: only the Cancel button drops a plan the
+		// user worked on.
+		if planned {
+			app.session.repos.notes.push(
+				Level::Info,
+				tr!("git.rebase.plan_stays_open"),
+				tr!("git.rebase.cancel_discards_it"),
+			);
+			app.render();
+			return true;
+		}
+		app.session
+			.repos
+			.with(&origin.root, |repo, _| repo.cancel_rebase());
+		app.render();
 		if let Some((id, _)) = shown {
 			graph::focus(app, id);
 		}
 		return true;
 	}
-	app.session.repos.with(&origin.root, |repo, _| {
-		if diff_search {
-			repo.set_diff_search(None);
-		} else if open {
-			repo.close_file();
-		} else if search {
-			repo.close_search();
-		} else if sel {
-			repo.clear_selection();
+	if !diff_search && !open && !merge_open && in_inspector {
+		if let Some((id, _)) = shown {
+			graph::focus(app, id);
 		}
-	});
+		return true;
+	}
+	if !diff_search && merge_open {
+		if let Some((id, _)) = shown {
+			merge::escape(app, id);
+		} else {
+			app.session
+				.repos
+				.with(&origin.root, |repo, _| repo.close_conflict());
+		}
+	} else {
+		if !diff_search
+			&& open
+			&& dialog::guard_unsaved(app, &origin, dialog::AfterUnsaved::CloseFile)
+		{
+			app.render();
+			return true;
+		}
+		app.session.repos.with(&origin.root, |repo, _| {
+			if diff_search {
+				repo.set_diff_search(None);
+			} else if open {
+				repo.close_file();
+			} else if search {
+				repo.close_search();
+			} else if sel {
+				repo.clear_selection();
+			}
+		});
+	}
 	app.render();
 	if let Some((id, _)) = shown
 		&& app
@@ -329,5 +679,5 @@ pub fn escape(app: &mut Tern) -> bool {
 	{
 		graph::focus(app, id);
 	}
-	diff_search || open || search || sel
+	diff_search || merge_open || open || search || sel
 }

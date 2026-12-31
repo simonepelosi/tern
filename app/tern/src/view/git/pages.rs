@@ -36,7 +36,7 @@ use stencil_git::{
 	model::{
 		Branch, Commit, Head, Oid, PullMode, ResetMode, Snapshot, Tag as GitTag, WorktreeKind, short,
 	},
-	ops::Op,
+	ops::{Op, StashVerb},
 	repo::{PendingKind, Selection},
 };
 use stencil_hash::{HashMap, HashSet};
@@ -144,7 +144,10 @@ enum PagesAction {
 	OpenForm(Form),
 	OpenBranch(BranchRef),
 	HoldBranch(BranchRef, Vec2),
-	PopStash(usize),
+	PopStash {
+		index:  usize,
+		target: Oid,
+	},
 	Inspect(Oid),
 	HoldStash(usize, Vec2),
 	Jump(Oid),
@@ -394,7 +397,7 @@ fn handle_action(app: &mut Tern, id: u64, action: &PagesAction) {
 		PagesAction::EndRange => end_range(app, id),
 		PagesAction::Branch => act(app, id, branch_switcher),
 		PagesAction::Pull => act(app, id, |app, o| {
-			app.session.repos.pull(&o.root, None);
+			super::pull(app, o, None);
 			app.render();
 		}),
 		PagesAction::HoldPull(rect) => hold_pull(app, id, *rect),
@@ -438,9 +441,9 @@ fn handle_action(app: &mut Tern, id: u64, action: &PagesAction) {
 			touch::haptic(app, Haptic::Medium);
 			menu(app, Anchor::Point(*point), None, groups);
 		},
-		PagesAction::PopStash(index) => {
-			let index = *index;
-			act(app, id, |app, o| super::run(app, o, Op::StashPop(index)));
+		PagesAction::PopStash { index, target } => {
+			let op = Op::StashEntry { verb: StashVerb::Pop, index: *index, target: target.clone() };
+			act(app, id, |app, o| super::run(app, o, op));
 			touch::haptic(app, Haptic::Success);
 			app.render();
 		},
@@ -448,11 +451,7 @@ fn handle_action(app: &mut Tern, id: u64, action: &PagesAction) {
 			super::with_repo(app, id, |repo, _| repo.inspect(target));
 			app.render();
 		},
-		PagesAction::HoldStash(index, point) => {
-			let groups = stash_actions(app, id, *index);
-			touch::haptic(app, Haptic::Medium);
-			menu(app, Anchor::Point(*point), None, groups);
-		},
+		PagesAction::HoldStash(index, point) => hold_stash(app, id, *index, *point),
 		PagesAction::Jump(target) => {
 			super::with_repo(app, id, |repo, _| repo.jump(target));
 			app.render();
@@ -766,7 +765,7 @@ fn hold_pull(app: &mut Tern, id: u64, rect: gfx::Rect) {
 				touch::haptic(app, Haptic::Selection);
 				app.session.settings.git.pull_mode = mode;
 				app.session.save_settings();
-				app.session.repos.pull(&o.root, Some(mode));
+				super::pull(app, &o, Some(mode));
 				app.render();
 			})
 		})
@@ -1351,6 +1350,7 @@ fn patch_ref(doc: &mut Document, node: NodeId, row: &RefRow) {
 			} else {
 				tr!("git.pages.stash_on_branch", stash = stash, branch = on)
 			};
+			let popped = target.clone();
 			ui!(patch doc, node =>
 				<div class="gp-row gp-stash tp-press" role="button" tabindex="0"
 					on:click={PagesAction::Inspect(target.clone())}
@@ -1369,7 +1369,7 @@ fn patch_ref(doc: &mut Document, node: NodeId, row: &RefRow) {
 					<button class="gp-mini tp-press tp-btn" title={tr!("git.pages.apply_and_drop_this_stash")}
 						on:click={move |doc, ev| {
 							ev.stop();
-							doc.emit(ev.current, PagesAction::PopStash(index));
+							doc.emit(ev.current, PagesAction::PopStash { index, target: popped.clone() });
 						}}>{tr!("git.pages.pop")}</button>
 					<span class="gp-chev"><i:chev-r/></span>
 				</div>
@@ -2221,12 +2221,30 @@ fn tag_actions(app: &Tern, id: u64, name: &str) -> Vec<Vec<Act>> {
 	]
 }
 
+/// Opens the phone action menu for stash `index` at `point` (used by both the
+/// Refs list and inline stash rows in the graph).
+pub(super) fn hold_stash(app: &mut Tern, id: u64, index: usize, point: Vec2) {
+	let groups = stash_actions(app, id, index);
+	touch::haptic(app, Haptic::Medium);
+	menu(app, Anchor::Point(point), None, groups);
+}
+
+/// The commit of stash `index`.
+fn stash_target(app: &Tern, id: u64, index: usize) -> Option<Oid> {
+	let stashes = &super::repo(app, id)?.snap.stashes;
+	stashes
+		.iter()
+		.find(|s| s.index == index)
+		.map(|s| s.target.clone())
+}
+
 /// The actions on stash `index`.
 fn stash_actions(app: &Tern, id: u64, index: usize) -> Vec<Vec<Act>> {
-	let Some(origin) = Origin::block(app, id) else {
+	let (Some(origin), Some(target)) = (Origin::block(app, id), stash_target(app, id, index)) else {
 		return Vec::new();
 	};
-	let run = |op: Op| {
+	let run = |verb: StashVerb| {
+		let op = Op::StashEntry { verb, index, target: target.clone() };
 		let o = origin.clone();
 		move |app: &mut Tern| {
 			super::run(app, &o, op.clone());
@@ -2236,11 +2254,20 @@ fn stash_actions(app: &Tern, id: u64, index: usize) -> Vec<Vec<Act>> {
 	};
 	vec![
 		vec![
-			Act::new(tr!("git.pages.apply"), Icon::Download, run(Op::StashApply(index))),
-			Act::new(tr!("git.pages.pop"), Icon::Rewind, run(Op::StashPop(index))),
+			Act::new(tr!("git.pages.apply"), Icon::Download, run(StashVerb::Apply)),
+			Act::new(tr!("git.pages.pop"), Icon::Rewind, run(StashVerb::Pop)),
 		],
 		vec![
-			Act::new(tr!("git.pages.drop"), Icon::Trash, move |app| drop_stash(app, id, index)).bad(),
+			Act::new(tr!("git.pages.drop"), Icon::Trash, move |app| {
+				// Its index moves when another stash comes or goes.
+				let index = super::repo(app, id)
+					.and_then(|r| r.snap.stashes.iter().find(|s| s.target == target))
+					.map(|s| s.index);
+				if let Some(index) = index {
+					drop_stash(app, id, index);
+				}
+			})
+			.bad(),
 		],
 	]
 }
@@ -2291,13 +2318,7 @@ pub fn commit_actions(app: &Tern, id: u64, commit: &str) -> Vec<Vec<Act>> {
 	if is_head {
 		let o = origin.clone();
 		rewrite.push(Act::new(tr!("git.pages.edit_message"), Icon::Pen, move |app| {
-			let detail = app
-				.session
-				.repos
-				.get(&o.root)
-				.and_then(|r| r.detail.clone());
-			let (summary, body) = detail.map_or_default(|d| (d.subject.clone(), d.body.clone()));
-			super::dialog::open(app, &o, Form::EditMessage { summary, body });
+			super::dialog::edit_message(app, &o);
 		}));
 	}
 	// HEAD itself is already on its branch: no cherry-pick, no soft reset.
@@ -2613,6 +2634,8 @@ pub fn drop_stash(app: &mut Tern, id: u64, index: usize) {
 	let Some(stash) = repo.snap.stashes.iter().find(|s| s.index == index) else {
 		return;
 	};
+	let target = stash.target.clone();
+	let entry = move |verb| Op::StashEntry { verb, index, target: target.clone() };
 	let (on, message) = split_stash(&stash.message);
 	let lines = repo
 		.detail
@@ -2643,8 +2666,8 @@ pub fn drop_stash(app: &mut Tern, id: u64, index: usize) {
 		),
 		lines,
 		action: tr!("git.pages.drop_stash", stash = format!("stash@{{{index}}}")),
-		op: (origin, Op::StashDrop(index)),
-		safer: Some((tr!("git.pages.apply_then_drop_pop").into_owned(), Op::StashPop(index))),
+		op: (origin, entry(StashVerb::Drop)),
+		safer: Some((tr!("git.pages.apply_then_drop_pop").into_owned(), entry(StashVerb::Pop))),
 	});
 }
 
@@ -2964,10 +2987,17 @@ fn actions_sheet(app: &mut Tern, origin: &Origin) {
 	);
 	let remotes = snap.remotes.len();
 	let dirty = snap.working.files.len();
-	let undo = repo
-		.undo
-		.last()
-		.map(|r| r.undo_label().trim_start_matches("Undid ").to_owned());
+	let can_undo = repo.can_undo();
+	let undo_meta = if can_undo {
+		repo
+			.undo
+			.last()
+			.map(|r| r.undo_label().trim_start_matches("Undid ").to_owned())
+	} else if repo.undo_guard().rebase_in_progress() && !repo.undo.is_empty() {
+		Some(tr!("git.toolbar.undo_blocked_rebase").into_owned())
+	} else {
+		None
+	};
 	let head_oid = snap.head.oid().map(str::to_owned);
 	let origin = origin.clone();
 	phone_sheet::open(
@@ -3018,11 +3048,11 @@ fn actions_sheet(app: &mut Tern, origin: &Origin) {
 			let o = origin.clone();
 			phone_sheet::Tile::new(tr!("git.pages.undo"), Icon::Undo)
 				.meta(
-					undo
+					undo_meta
 						.clone()
 						.unwrap_or_else(|| tr!("git.pages.nothing_to_undo").into_owned()),
 				)
-				.disabled(undo.is_none())
+				.disabled(!can_undo)
 				.on_click(move |doc| {
 					let o = o.clone();
 					crate::view::defer(doc, move |app| {
@@ -3045,9 +3075,10 @@ fn actions_sheet(app: &mut Tern, origin: &Origin) {
 								role="radio" aria-checked={if mode == current { "true" } else { "false" }}
 								title={mode.label()}
 								on:click={mode}>{match mode {
-									PullMode::FetchAll => tr!("git.pages.fetch_only"),
+									PullMode::FetchAll => tr!("git.toolbar.fetch_short"),
 									PullMode::FastForward => tr!("git.pages.fast_fwd"),
 									PullMode::FastForwardOnly => tr!("git.pages.ff_only"),
+									PullMode::Merge => tr!("git.pages.merge"),
 									PullMode::Rebase => tr!("git.pages.rebase"),
 								}}</button>
 						}

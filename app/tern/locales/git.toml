@@ -136,7 +136,7 @@ zh-Hans = "要丢弃对 {count, plural, other {{count} 个文件}}的更改吗�
 zh-Hant = "要丟棄對 {count, plural, other {{count} 個檔案}}的更改嗎？"
 
 [git.changes.discard_warning]
-en = "The files return to their staged state; untracked files are deleted. This cannot be undone."
+en = "The files return to their staged state; untracked files are deleted."
 ar = "تعود الملفات إلى حالتها عند التجهيز، وتُحذف الملفات غير المتتبَّعة. لا يمكن التراجع عن ذلك."
 bg = "Файловете се връщат в състоянието си от подготовката, а непроследяваните файлове се изтриват. Това действие не може да се отмени."
 bn = "ফাইলগুলো তাদের স্টেজড অবস্থায় ফিরে যায়; আনট্র্যাকড ফাইলগুলো মুছে যায়। এটি পূর্বাবস্থায় ফেরানো যাবে না।"
@@ -584,51 +584,6 @@ ur = "کمٹ میں ترمیم کریں"
 vi = "Sửa đổi"
 zh-Hans = "修订"
 zh-Hant = "修訂"
-
-[git.changes_composer.summary_length_72_is_the_convention]
-en = "Summary length (72 is the convention)"
-ar = "طول الملخّص (المتعارف عليه 72 حرفًا)"
-bg = "Дължина на резюмето (по правило 72 знака)"
-bn = "সারাংশের দৈর্ঘ্য (৭২ প্রচলিত নিয়ম)"
-cs = "Délka shrnutí (obvykle 72 znaků)"
-da = "Længde på oversigten (72 tegn er normen)"
-de = "Länge der Zusammenfassung (üblich sind 72 Zeichen)"
-el = "Μήκος σύνοψης (72 είναι ο κανόνας)"
-es = "Longitud del resumen (72 es la convención)"
-et = "Kokkuvõtte pikkus (tavaliselt 72 märki)"
-fa = "طول خلاصه (معمولاً ۷۲ نویسه)"
-fi = "Yhteenvedon pituus (72 on vakiintunut käytäntö)"
-fil = "Haba ng buod (72 ang nakasanayan)"
-fr = "Longueur du résumé (72 caractères par convention)"
-he = "אורך הסיכום (72 הוא המקובל)"
-hi = "सारांश की लंबाई (आम तौर पर 72 वर्ण)"
-hr = "Duljina sažetka (uobičajeno 72 znaka)"
-hu = "Az összefoglaló hossza (általában 72 karakter)"
-id = "Panjang ringkasan (umumnya 72 karakter)"
-it = "Lunghezza del riepilogo (per convenzione, 72 caratteri)"
-ja = "要約の文字数（72文字が目安）"
-kk = "Қысқаша мазмұнның ұзындығы (әдетте 72 таңба)"
-ko = "요약 길이 (관례상 72자)"
-lt = "Santraukos ilgis (įprastai 72 ženklai)"
-ms = "Panjang ringkasan (lazimnya 72 aksara)"
-nb = "Lengde på sammendraget (72 tegn er vanlig)"
-nl = "Lengte van de samenvatting (72 tekens is gebruikelijk)"
-pl = "Długość podsumowania (konwencja to 72)"
-pt-BR = "Comprimento do resumo (72 é a convenção)"
-pt-PT = "Comprimento do resumo (72 é a convenção)"
-ro = "Lungimea rezumatului (72 de caractere, conform convenției)"
-ru = "Длина заголовка (рекомендуется 72 символа)"
-si = "සාරාංශයේ දිග (සම්මතය අකුරු 72යි)"
-sk = "Dĺžka zhrnutia (zvyčajne 72 znakov)"
-sr = "Дужина сажетка (уобичајено је 72 знака)"
-sv = "Sammanfattningens längd (72 tecken är brukligt)"
-th = "ความยาวสรุป (นิยมใช้ 72 อักขระ)"
-tr = "Özet uzunluğu (72 kuraldır)"
-uk = "Довжина заголовка (зазвичай до 72 символів)"
-ur = "خلاصے کی لمبائی (عام رواج 72 حروف کا ہے)"
-vi = "Độ dài tóm tắt (quy ước là 72)"
-zh-Hans = "摘要长度（惯例为 72 个字符）"
-zh-Hant = "摘要長度（慣例為 72 個字元）"
 
 [git.changes_composer.write_the_message_from_the_staged]
 en = "Write the message from the staged changes"
@@ -3015,51 +2970,6 @@ vi = "Stage"
 zh-Hans = "暂存"
 zh-Hant = "暫存"
 
-[git.changes_files.mark_resolved_stage_s]
-en = "Mark resolved (stage)  S"
-ar = "وضع علامة «تم الحل» (تجهيز)  S"
-bg = "Отбележи като разрешен (добави към подготовката)  S"
-bn = "সমাধান চিহ্নিত করুন (স্টেজ)  S"
-cs = "Označit za vyřešené (připravit k zápisu)  S"
-da = "Markér som løst (føj til stagingområdet)  S"
-de = "Als gelöst markieren (vormerken)  S"
-el = "Σήμανση ως επιλυμένο (προετοιμασία)  S"
-es = "Marcar como resuelto (preparar)  S"
-et = "Märgi lahendatuks (lisa indeksisse)  S"
-fa = "علامت‌گذاری به‌عنوان حل‌شده (آماده‌سازی)  S"
-fi = "Merkitse ratkaistuksi (vaiheista)  S"
-fil = "Markahang naresolba (i-stage)  S"
-fr = "Marquer comme résolu (indexer)  S"
-he = "סמן כפתור (העלה לבמה)  S"
-hi = "टकराव को सुलझा हुआ चिह्नित करें (स्टेज करें)  S"
-hr = "Označi kao riješeno (pripremi)  S"
-hu = "Megoldottnak jelölés (előkészítés)  S"
-id = "Tandai sudah diselesaikan (masukkan ke staging)  S"
-it = "Contrassegnare come risolto (aggiungere all’indice)  S"
-ja = "解決済みにする（ステージに追加）  S"
-kk = "Шешілді деп белгілеу (индекске қосу)  S"
-ko = "해결됨으로 표시 (스테이징)  S"
-lt = "Pažymėti kaip išspręstą (paruošti fiksuoti)  S"
-ms = "Tandakan selesai (masukkan ke dalam indeks)  S"
-nb = "Merk som løst (klargjør)  S"
-nl = "Als opgelost markeren (stagen)  S"
-pl = "Oznacz jako rozwiązane (przygotuj)  S"
-pt-BR = "Marcar como resolvido (preparar)  S"
-pt-PT = "Marcar como resolvido (preparar)  S"
-ro = "Marchează ca rezolvat (pregătește pentru înregistrare)  S"
-ru = "Отметить конфликт как разрешённый (добавить в индекс)  S"
-si = "විසඳූ බව සලකුණු කරන්න (ස්ටේජ් කරන්න)  S"
-sk = "Označiť ako vyriešené (pripraviť na commit)  S"
-sr = "Означи као решено (припреми)  S"
-sv = "Markera som löst (lägg till i indexet)  S"
-th = "ทำเครื่องหมายว่าแก้แล้ว (จัดเข้าดัชนี)  S"
-tr = "Çözüldü olarak işaretle (hazırla)  S"
-uk = "Позначити як розв’язане (додати до індексу)  S"
-ur = "حل شدہ نشان زد کریں (اسٹیج کریں)  S"
-vi = "Đánh dấu đã giải quyết (đưa vào stage)  S"
-zh-Hans = "标记为已解决（暂存）  S"
-zh-Hant = "標記為已解決（暫存）  S"
-
 [git.changes_files.stage_s]
 en = "Stage  S"
 ar = "تجهيز  S"
@@ -5086,7 +4996,7 @@ zh-Hans = "此差异块中还有 {count, plural, other {{count} 行}}"
 zh-Hant = "此差異區塊中還有 {count, plural, other {{count} 行}}"
 
 [git.changes_sheets.discard_files_warning]
-en = "The files go back to their staged state, and untracked files are deleted. Discarded changes can't be recovered."
+en = "The files go back to their staged state, and untracked files are deleted."
 ar = "تعود الملفات إلى حالتها المجهّزة، وتُحذف الملفات غير المتتبَّعة. لا يمكن استعادة التغييرات المستبعَدة."
 bg = "Файловете се връщат към подготвеното си състояние, а непроследяваните файлове се изтриват. Отхвърлените промени не могат да се възстановят."
 bn = "ফাইলগুলি তাদের স্টেজড অবস্থায় ফিরে যায়, এবং আনট্র্যাকড ফাইলগুলি মুছে ফেলা হয়। বাতিল করা পরিবর্তনগুলি পুনরুদ্ধার করা যায় না।"
@@ -14985,51 +14895,6 @@ vi = "Thay đổi tiếp theo"
 zh-Hans = "下一处更改"
 zh-Hant = "下一處更改"
 
-[git.diff_head.edit_the_file_in_a_file]
-en = "Edit the file in a file block  E"
-ar = "تعديل الملف في كتلة ملف  E"
-bg = "Редактирай файла във файлов блок  E"
-bn = "ফাইল ব্লকে ফাইলটি সম্পাদনা করুন  E"
-cs = "Upravit soubor v souborovém bloku  E"
-da = "Rediger filen i en filblok  E"
-de = "Datei in einem Dateiblock bearbeiten  E"
-el = "Επεξεργασία του αρχείου σε μπλοκ αρχείου  E"
-es = "Editar el archivo en un bloque de archivo  E"
-et = "Muuda faili failiplokis  E"
-fa = "ویرایش فایل در یک بلوک فایل  E"
-fi = "Muokkaa tiedostoa tiedostolohkossa E"
-fil = "I-edit ang file sa isang file block  E"
-fr = "Modifier le fichier dans un bloc de fichier  E"
-he = "ערוך את הקובץ בבלוק E"
-hi = "फ़ाइल को फ़ाइल ब्लॉक में संपादित करें  E"
-hr = "Uredi datoteku u bloku datoteke  E"
-hu = "Fájl szerkesztése fájlblokkban  E"
-id = "Edit berkas di blok berkas  E"
-it = "Modificare il file in un blocco file  E"
-ja = "ファイルをファイルブロックで編集  E"
-kk = "Файлды файл блогында өңдеу  E"
-ko = "파일 블록에서 파일 편집  E"
-lt = "Taisyti failą failo bloke  E"
-ms = "Edit fail dalam blok fail  E"
-nb = "Rediger filen i en filblokk  E"
-nl = "Bestand in een bestandsblok bewerken  E"
-pl = "Edytuj plik w bloku pliku  E"
-pt-BR = "Editar o arquivo em um bloco de arquivo  E"
-pt-PT = "Editar o ficheiro num bloco de ficheiro  E"
-ro = "Editează fișierul într-un bloc de fișier  E"
-ru = "Редактировать файл в файловом блоке  E"
-si = "ගොනු බ්ලොක් එකක ගොනුව සංස්කරණය කරන්න  E"
-sk = "Upraviť súbor v bloku súboru  E"
-sr = "Уреди датотеку у блоку датотеке  E"
-sv = "Redigera filen i ett filblock  E"
-th = "แก้ไขไฟล์ในบล็อกไฟล์  E"
-tr = "Dosyayı bir dosya bloğunda düzenle  E"
-uk = "Редагувати файл у файловому блоці  E"
-ur = "فائل بلاک میں فائل کی ترمیم کریں  E"
-vi = "Sửa tệp trong khối tệp  E"
-zh-Hans = "在文件块中编辑此文件  E"
-zh-Hant = "在檔案區塊中編輯此檔案  E"
-
 [git.diff_head.edit]
 en = "Edit"
 ar = "تعديل"
@@ -22500,6 +22365,30 @@ vi = "Tải thêm commit"
 zh-Hans = "加载更多提交"
 zh-Hant = "載入更多提交"
 
+[git.graph.enter_branch_name]
+en = "Enter branch name"
+
+[git.graph.enter_tag_name]
+en = "Enter tag name"
+
+[git.graph.open_worktree]
+en = "Open"
+
+[git.graph.upstream_ahead_push]
+en = "{ahead} ahead of {upstream} — double-click to push"
+
+[git.graph.upstream_behind_ahead_checkout]
+en = "{behind} behind, {ahead} ahead of {upstream} — double-click to check out"
+
+[git.graph.upstream_behind_ahead_pull]
+en = "{behind} behind, {ahead} ahead of {upstream} — double-click to pull"
+
+[git.graph.upstream_behind_pull]
+en = "{behind} behind {upstream} — double-click to pull"
+
+[git.graph.wip_message_placeholder]
+en = "Commit summary"
+
 [git.graph.working_tree]
 en = "Working tree"
 ar = "شجرة العمل"
@@ -23534,6 +23423,81 @@ ur = "{value} اور مزید {count}"
 vi = "{value} và {count} mục khác"
 zh-Hans = "{value} 等，另有 {count} 项"
 zh-Hant = "{value} 等，另有 {count} 項"
+
+[git.graph.changes]
+en = "Changes"
+
+[git.graph.columns]
+en = "Columns"
+
+[git.graph.column_settings]
+en = "Column settings"
+
+[git.graph.reset_column_widths]
+en = "Reset column widths"
+
+[git.graph.reset_column_order]
+en = "Reset column order"
+
+[git.graph.git_preferences]
+en = "Git preferences…"
+
+[git.graph.branch_tag_desc]
+en = "Branches, tags and worktree badges beside each commit"
+
+[git.graph.graph_desc]
+en = "Branch lane topology and commit nodes"
+
+[git.graph.commit_message_desc]
+en = "Subject line of each commit"
+
+[git.graph.changes_desc]
+en = "Opt-in file count and diffstat meter per commit"
+
+[git.graph.changes_summary]
+en = "{files} files changed, +{additions} / -{deletions}"
+
+[git.graph.filter_by_author]
+en = "Filter by author"
+
+[git.graph.filter_authors]
+en = "Filter authors…"
+
+[git.graph.clear_filter]
+en = "Clear"
+
+[git.graph.no_matching_authors]
+en = "No matching authors"
+
+[git.graph.filter_matching_commits]
+en = "Filter matching commits"
+
+[git.graph.show_all_commits]
+en = "Show all commits"
+
+[git.graph.no_filtered_commits]
+en = "No commits match the active filter"
+
+[git.graph.minimap]
+en = "Commit graph minimap"
+
+[git.graph.timeline_today]
+en = "Today"
+
+[git.graph.timeline_yesterday]
+en = "Yesterday"
+
+[git.graph.timeline_this_week]
+en = "This week"
+
+[git.graph.timeline_last_week]
+en = "Last week"
+
+[git.graph.timeline_this_month]
+en = "This month"
+
+[git.graph.timeline_last_month]
+en = "Last month"
 
 [git.inspector.close_esc]
 en = "Close  Esc"
@@ -24704,51 +24668,6 @@ ur = "تبدیلی پڑھی جا رہی ہے…"
 vi = "Đang đọc thay đổi…"
 zh-Hans = "正在读取变更…"
 zh-Hant = "正在讀取變更…"
-
-[git.inspector_detail.reword_head_with_this_message]
-en = "Reword HEAD with this message"
-ar = "استبدل رسالة إيداع HEAD بهذه الرسالة"
-bg = "Замени съобщението на HEAD с това"
-bn = "এই বার্তা দিয়ে HEAD পুনরায় লিখুন"
-cs = "Nahradit zprávu commitu HEAD touto zprávou"
-da = "Omformuler HEAD med denne besked"
-de = "Commit-Nachricht von HEAD durch diese Nachricht ersetzen"
-el = "Αναδιατύπωση του HEAD με αυτό το μήνυμα"
-es = "Reescribir HEAD con este mensaje"
-et = "Kasuta seda sõnumit HEAD-i muudatuskinnituse jaoks"
-fa = "جایگزینی پیام کامیت HEAD با این پیام"
-fi = "Kirjoita HEADin viesti uudelleen tällä viestillä"
-fil = "Palitan ang mensahe ng HEAD ng mensaheng ito"
-fr = "Remplacer le message de HEAD par celui-ci"
-he = "ניסוח מחדש של HEAD עם הודעה זו"
-hi = "HEAD का कमिट संदेश इससे बदलें"
-hr = "Zamijeni poruku zapisa HEAD ovom porukom"
-hu = "A HEAD commitüzenetének lecserélése erre"
-id = "Ubah pesan commit HEAD menjadi pesan ini"
-it = "Usare questo messaggio per il commit HEAD"
-ja = "HEAD のコミットメッセージをこの内容に変更"
-kk = "HEAD коммитінің хабарын осы мәтінмен ауыстыру"
-ko = "HEAD 커밋 메시지를 이 메시지로 변경"
-lt = "Pakeisti HEAD fiksavimo pranešimą šiuo tekstu"
-ms = "Tukar mesej komit HEAD kepada mesej ini"
-nb = "Bruk denne meldingen som commitmelding for HEAD"
-nl = "Dit bericht gebruiken voor HEAD"
-pl = "Zmień opis HEAD na ten komunikat"
-pt-BR = "Reescrever HEAD com esta mensagem"
-pt-PT = "Reescrever HEAD com esta mensagem"
-ro = "Înlocuiește mesajul comiterii HEAD cu acesta"
-ru = "Заменить сообщение коммита HEAD этим текстом"
-si = "HEAD හි පණිවිඩය මෙයින් ප්‍රතිස්ථාපනය කරන්න"
-sk = "Použiť túto správu pre commit HEAD"
-sr = "Замени поруку комита HEAD овом поруком"
-sv = "Använd det här meddelandet för incheckningen vid HEAD"
-th = "ใช้ข้อความนี้แทนข้อความคอมมิตที่ HEAD"
-tr = "HEAD'i bu mesajla yeniden yaz"
-uk = "Замінити повідомлення коміту HEAD на це"
-ur = "HEAD کا پیغام اس پیغام سے بدلیں"
-vi = "Viết lại thông điệp HEAD bằng thông điệp này"
-zh-Hans = "用此提交说明改写 HEAD 的提交说明"
-zh-Hant = "用此訊息改寫 HEAD 的提交訊息"
 
 [git.inspector_detail.copy]
 en = "Copy"
@@ -26414,51 +26333,6 @@ ur = "یہاں ٹیگ بنائیں…"
 vi = "Tạo tag tại đây…"
 zh-Hans = "在此处创建标签…"
 zh-Hant = "在此處建立標籤…"
-
-[git.menus.reset_hard]
-en = "Reset hard?"
-ar = "هل تريد إجراء إعادة ضبط كاملة؟"
-bg = "Да се извърши ли принудително нулиране?"
-bn = "হার্ড রিসেট?"
-cs = "Provést tvrdý reset?"
-da = "Nulstil og kassér ændringer?"
-de = "Harten Reset durchführen?"
-el = "Σκληρή επαναφορά;"
-es = "¿Hacer reset hard?"
-et = "Lähtestada ja hüljata muudatused?"
-fa = "بازنشانی سخت انجام شود؟"
-fi = "Palautetaanko kovasti?"
-fil = "Mag-hard reset?"
-fr = "Forcer la réinitialisation ?"
-he = "לבצע איפוס קשיח?"
-hi = "हार्ड रीसेट करें?"
-hr = "Vrati stanje i odbaci lokalne promjene?"
-hu = "Kemény visszaállítás?"
-id = "Lakukan reset hard?"
-it = "Eseguire un reset forzato?"
-ja = "ハードリセットしますか？"
-kk = "Өзгерістерді тастап, бастапқы күйге қайтару керек пе?"
-ko = "하드 리셋할까요?"
-lt = "Atkurti būseną atmetant vietinius pakeitimus?"
-ms = "Tetapkan semula (hard)?"
-nb = "Utføre en hard tilbakestilling?"
-nl = "Harde reset uitvoeren?"
-pl = "Reset twardy?"
-pt-BR = "Fazer reset hard?"
-pt-PT = "Fazer reset hard?"
-ro = "Resetezi și renunți la modificări?"
-ru = "Выполнить жёсткий сброс?"
-si = "හාඩ් රීසෙට් කරන්නද?"
-sk = "Vykonať tvrdý reset?"
-sr = "Принудно вратити стање и одбацити измене?"
-sv = "Göra en hård återställning?"
-th = "รีเซ็ตแบบล้างการเปลี่ยนแปลงหรือไม่?"
-tr = "Sert sıfırlansın mı?"
-uk = "Виконати жорстке скидання?"
-ur = "ہارڈ ری سیٹ کریں؟"
-vi = "Reset cứng?"
-zh-Hans = "要执行硬重置吗？"
-zh-Hant = "要執行強制重設嗎？"
 
 [git.menus.reset_hard_2]
 en = "Reset hard"
@@ -36359,51 +36233,6 @@ ur = "فورس پُش کریں"
 vi = "Force push"
 zh-Hans = "强制推送"
 zh-Hant = "強制推送"
-
-[git.palette.reset_hard]
-en = "Reset hard?"
-ar = "إعادة الضبط الكاملة؟"
-bg = "Да се върне ли клонът с отхвърляне на промените?"
-bn = "হার্ড রিসেট?"
-cs = "Provést tvrdý reset?"
-da = "Nulstil og kassér ændringer?"
-de = "Hart zurücksetzen?"
-el = "Σκληρή επαναφορά;"
-es = "¿Reset hard?"
-et = "Kas lähtestada ja hüljata kohalikud muudatused?"
-fa = "بازنشانی سخت انجام شود؟"
-fi = "Palautetaanko kovasti?"
-fil = "Mag-hard reset?"
-fr = "Réinitialiser en supprimant les modifications ?"
-he = "לבצע איפוס קשיח?"
-hi = "हार्ड रीसेट करें?"
-hr = "Ponovno postaviti stanje i odbaciti promjene?"
-hu = "Kemény visszaállítás?"
-id = "Reset hard?"
-it = "Eseguire il reset hard?"
-ja = "ハードリセットしますか？"
-kk = "Жергілікті өзгерістерді жойып, бастапқы күйге қайтару керек пе?"
-ko = "변경 사항을 버리고 재설정할까요?"
-lt = "Atkurti būseną atmetant visus pakeitimus?"
-ms = "Tetapkan semula (hard)?"
-nb = "Utføre en hard tilbakestilling?"
-nl = "Harde reset uitvoeren?"
-pl = "Reset twardy?"
-pt-BR = "Redefinir e descartar alterações?"
-pt-PT = "Redefinir e descartar alterações?"
-ro = "Resetezi și renunți la modificări?"
-ru = "Выполнить жёсткий сброс?"
-si = "හාඩ් රීසෙට් කරන්නද?"
-sk = "Vykonať tvrdý reset?"
-sr = "Принудно вратити стање и одбацити измене?"
-sv = "Göra en hård återställning?"
-th = "รีเซ็ตแบบล้างการเปลี่ยนแปลงหรือไม่?"
-tr = "Sert sıfırlansın mı?"
-uk = "Скинути й відкинути зміни?"
-ur = "ہارڈ ری سیٹ کریں؟"
-vi = "Reset cứng?"
-zh-Hans = "硬重置？"
-zh-Hant = "強制重設？"
 
 [git.palette.reset_hard_2]
 en = "Reset hard"
@@ -47699,3 +47528,1599 @@ ur = "حذف کریں…"
 vi = "Xóa…"
 zh-Hans = "删除…"
 zh-Hant = "刪除…"
+
+[git.diff_head.blame]
+en = "Show or hide inline blame column"
+
+[git.diff.view_on_graph]
+en = "View {sha} on graph"
+
+[git.diff.end_of_history]
+en = "End of history"
+
+[git.diff.uncommitted]
+en = "Uncommitted"
+
+[git.diff.you]
+en = "You"
+
+[git.palette.show_blame]
+en = "Show blame"
+
+[git.palette.hide_blame]
+en = "Hide blame"
+
+[git.changes_composer.stage_all_and_commit]
+en = "Stage all and commit"
+
+[git.changes_composer.skip_hooks]
+en = "Skip hooks (--no-verify)"
+
+[git.changes_composer.sign_commit_gpg]
+en = "Sign commit (GPG)"
+
+[git.changes_composer.skipping_hooks_note]
+en = "Hooks skipped (--no-verify)"
+
+[git.changes_composer.add_co_author]
+en = "Add co-author"
+
+[git.changes_composer.co_authors]
+en = "Co-authors"
+
+[git.changes_composer.summary_characters_remaining]
+en = "Characters remaining (72-character summary limit)"
+
+[git.changes_wip.detached_head]
+en = "Detached HEAD"
+
+[git.changes_wip.detached_head_body]
+en = "Commits at {sha} will not belong to a branch."
+
+[git.changes_wip.create_branch]
+en = "Create branch"
+
+[git.inspector_detail.wip_files_changed]
+en = "{count, plural, one {{count} file changed in WIP} other {{count} files changed in WIP}}"
+
+[git.inspector_detail.view_changes]
+en = "View changes"
+
+[git.toolbar.undo_blocked_rebase]
+en = "Undo unavailable during rebase"
+
+[git.toolbar.redo_blocked_rebase]
+en = "Redo unavailable during rebase"
+
+[git.graph.merge_conflict_count_into_branch]
+en = "{count, plural, one {1 file conflict when merging into {branch}} other {{count} file conflicts when merging into {branch}}}"
+
+[git.graph.file_conflict_count]
+en = "{count, plural, one {1 file conflict} other {{count} file conflicts}}"
+
+[git.changes_wip.merge_conflicts_detected]
+en = "Merge conflicts detected"
+
+[git.dialog.dont_save]
+en = "Don't save"
+
+[git.dialog.external_modified_body]
+en = "This file was modified outside Tern. Reload from disk or overwrite with your changes?"
+
+[git.dialog.external_modified_title]
+en = "File changed on disk"
+
+[git.dialog.overwrite]
+en = "Overwrite"
+
+[git.dialog.reload_from_disk]
+en = "Reload from disk"
+
+[git.dialog.unsaved_changes_body]
+en = "You have unsaved changes in this file. Save before continuing?"
+
+[git.dialog.unsaved_changes_title]
+en = "Unsaved file changes"
+
+[git.diff_body.file_mode_changed]
+en = "File mode changed: {old} → {new}"
+
+[git.diff_body.open_implied_commit]
+en = "Open implied commit"
+
+[git.diff_body.open_submodule]
+en = "Open submodule"
+
+[git.diff_body.sparse_checkout_read_only]
+en = "Outside sparse-checkout cone — read-only"
+
+[git.diff_body.sparse_checkout_read_only_hint]
+en = "This file lies outside the active sparse-checkout cone and cannot be edited locally."
+
+[git.diff_body.stage_this_line]
+en = "Stage this line"
+
+[git.diff_body.submodule_changed]
+en = "Submodule"
+
+[git.diff_body.submodule_dirty]
+en = "Dirty"
+
+[git.diff_body.unstage_this_line]
+en = "Unstage this line"
+
+[git.diff_body.use_current_head]
+en = "Use current HEAD"
+
+[git.diff_body.windows_filemode_note]
+en = "On Windows, mode changes require core.filemode = true."
+
+[git.diff_head.edit_this_file]
+en = "Edit"
+
+[git.diff_head.hunk_view]
+en = "Hunk view"
+
+[git.diff_head.inline_full_file]
+en = "Inline full-file diff"
+
+[git.diff_head.open_in_external_diff_tool]
+en = "Open in external diff tool"
+
+[git.diff_head.save_changes]
+en = "Save changes"
+
+[git.diff_head.syntax_highlighting]
+en = "Syntax highlighting"
+
+[git.diff_head.text_encoding]
+en = "Text encoding"
+
+[git.editor.could_not_save_file]
+en = "Could not save file"
+
+[git.editor.unsaved_edits_kept]
+en = "Unsaved edits to {path} are kept"
+
+[git.editor.edit_the_file_again_to_go_on]
+en = "Edit the file again to go on with them"
+
+[git.editor.encoding_lacks_characters]
+en = "The text has characters {encoding} cannot store"
+
+[git.menus.diff_tool]
+en = "diff tool"
+
+[git.palette.open_in_external_diff_tool]
+en = "Open in external diff tool"
+
+[git.palette.toggle_syntax_highlighting]
+en = "Toggle syntax highlighting"
+
+[git.sig.verified]
+en = "Verified signature"
+
+[git.sig.bad]
+en = "Bad signature"
+
+[git.sig.unverified]
+en = "Unverified signature"
+
+[git.sig.expired]
+en = "Expired signature"
+
+[git.sig.expired_key]
+en = "Expired signing key"
+
+[git.sig.revoked_key]
+en = "Revoked signing key"
+
+[git.sig.cannot_check]
+en = "Signature could not be checked"
+
+[git.sig.verified_detail]
+en = "Signed with a valid, trusted key."
+
+[git.sig.bad_detail]
+en = "The signature does not match the commit data."
+
+[git.sig.unverified_detail]
+en = "Valid signature, but key trust is unknown."
+
+[git.sig.expired_detail]
+en = "This signature was valid, but has expired."
+
+[git.sig.expired_key_detail]
+en = "Signed by a key that has since expired."
+
+[git.sig.revoked_key_detail]
+en = "Signed by a key that has been revoked."
+
+[git.sig.cannot_check_detail]
+en = "Unable to verify signature locally (public key may be missing)."
+
+[git.sig.signer]
+en = "Signer"
+
+[git.sig.key_id]
+en = "Key ID"
+
+[git.sig.fingerprint]
+en = "Fingerprint"
+
+[git.sig.copy_fingerprint]
+en = "Copy fingerprint"
+
+[git.inspector_detail.co_authored_by]
+en = "Co-authored by"
+
+[git.inspector_detail.batch]
+en = "batch"
+
+[git.inspector_detail.cherry_pick_selected]
+en = "Cherry-pick selected"
+
+[git.inspector_detail.squash]
+en = "Squash"
+
+[git.inspector_detail.compare]
+en = "Compare"
+
+[git.dialog.squash_note]
+en = "Combines the selected commits into a single commit at HEAD; pushed history will need a force push."
+
+[git.dialog.squash_commits]
+en = "Squash {count} commits"
+
+[git.dialog.squash]
+en = "Squash"
+
+[git.menus.cherry_pick_n_commits]
+en = "Cherry-pick {n} commits"
+
+[git.menus.squash_n_commits]
+en = "Squash {n} commits…"
+
+[git.changes_wip.empty_repo_initial_commit_hint]
+en = "This repository has no commits yet. Create an initial commit or add files to begin tracking history."
+
+[git.dialog.auth_ephemeral_note]
+en = "Used once for this operation and never saved."
+
+[git.dialog.auth_no_newlines]
+en = "Credentials and passphrases cannot contain line breaks"
+
+[git.dialog.auth_required]
+en = "Authentication required"
+
+[git.dialog.authenticate]
+en = "Authenticate"
+
+[git.dialog.continue]
+en = "Continue"
+
+[git.dialog.enter_passphrase]
+en = "Enter a passphrase"
+
+[git.dialog.enter_password_or_token]
+en = "Enter a password or personal access token"
+
+[git.dialog.gpg_passphrase_placeholder]
+en = "Enter GPG signing passphrase"
+
+[git.dialog.gpg_passphrase_title]
+en = "GPG signing passphrase"
+
+[git.dialog.passphrase]
+en = "Passphrase"
+
+[git.dialog.password_or_token]
+en = "Password or token"
+
+[git.dialog.password_or_token_placeholder]
+en = "Password or personal access token"
+
+[git.dialog.ssh_passphrase_placeholder]
+en = "Enter SSH key passphrase"
+
+[git.dialog.ssh_passphrase_title]
+en = "SSH key passphrase"
+
+[git.dialog.trust_repository]
+en = "Trust repository"
+
+[git.dialog.trust_repository_body]
+en = "Git blocked access to {path} because it is owned by another user. Adding it to your global safe.directory configuration allows Git to open it."
+
+[git.dialog.trust_repository_title]
+en = "Trust this repository?"
+
+[git.dialog.username]
+en = "Username"
+
+[git.dialog.username_placeholder]
+en = "Username (optional for token)"
+
+[git.graph.create_initial_commit]
+en = "Create initial commit"
+
+[git.graph.empty_repo_body]
+en = "This repository has no commits yet. Create an initial commit to get started, or add files and commit them."
+
+[git.mod.untrusted_repository]
+en = "Untrusted repository"
+
+[git.palette.optimizing_repo_detail]
+en = "Optimizing repository objects and commit-graph caches"
+
+[git.palette.perform_repo_maintenance]
+en = "Run repository maintenance"
+
+[git.palette.running_repo_maintenance]
+en = "Running repository maintenance…"
+
+[git.toolbar.optimizing]
+en = "Optimizing…"
+
+[git.menus.pin_to_left]
+en = "Pin to left"
+
+[git.menus.unpin_from_left]
+en = "Unpin from left"
+
+[git.menus.solo]
+en = "Solo"
+
+[git.menus.unsolo]
+en = "Unsolo"
+
+[git.menus.hide_in_graph]
+en = "Hide in graph"
+
+[git.menus.show_in_graph]
+en = "Show in graph"
+
+[git.menus.unsolo_all]
+en = "Unsolo all"
+
+[git.menus.show_all_refs]
+en = "Show all refs"
+
+[git.menus.enable_smart_branches]
+en = "Smart branches"
+
+[git.menus.disable_smart_branches]
+en = "Disable smart branches"
+
+[git.menus.show_local_branches]
+en = "Show local branches"
+
+[git.menus.hide_local_branches]
+en = "Hide local branches"
+
+[git.menus.show_remote_branches]
+en = "Show remote branches"
+
+[git.menus.hide_remote_branches]
+en = "Hide remote branches"
+
+[git.menus.show_tags]
+en = "Show tags"
+
+[git.menus.hide_tags]
+en = "Hide tags"
+
+[git.menus.jump_to_pinned_value]
+en = "Jump to pinned ({value})"
+
+[git.graph.smart_branches]
+en = "Smart branches"
+
+[git.graph.soloing_count]
+en = "Soloing {count}"
+
+[git.graph.filtered_refs]
+en = "Refs hidden"
+
+[git.graph.unsolo_all]
+en = "Unsolo all"
+
+[git.graph.show_all]
+en = "Show all"
+
+[git.graph.no_commits_match_filter]
+en = "No commits match the active ref filter"
+
+[git.graph.no_commits_match_filter_body]
+en = "Adjust the ref visibility filter or clear it to view commit history."
+
+[git.graph.unpin_branch]
+en = "Unpin branch"
+
+[git.graph.ref_visibility]
+en = "Ref visibility"
+
+[git.palette.enable_smart_branches]
+en = "Enable smart branches"
+
+[git.palette.disable_smart_branches]
+en = "Disable smart branches"
+
+[git.palette.solo_current_branch]
+en = "Solo current branch"
+
+[git.palette.unsolo_current_branch]
+en = "Unsolo current branch"
+
+[git.palette.unsolo_all_refs]
+en = "Unsolo all refs"
+
+[git.palette.show_all_refs]
+en = "Show all refs in graph"
+
+[git.palette.pin_current_branch_to_left]
+en = "Pin current branch to left"
+
+[git.palette.unpin_current_branch]
+en = "Unpin current branch"
+
+[git.palette.jump_to_pinned_branch]
+en = "Jump to pinned branch"
+
+[git.palette.unpin_pinned_branch]
+en = "Unpin pinned branch"
+
+[git.palette.compact_graph_density]
+en = "Compact graph density"
+
+[git.palette.rich_graph_density]
+en = "Rich graph density"
+
+[git.graph.beginning_of_history_filtered_count]
+en = "Beginning of history · {shown} of {count, plural, one {{count} commit} other {{count} commits}}"
+
+[git.rebase.auto_stash]
+en = "Auto-stash"
+
+[git.rebase.cancel]
+en = "Cancel"
+
+[git.rebase.cancel_cherry_pick]
+en = "Cancel cherry-pick"
+
+[git.rebase.cancel_rebase]
+en = "Cancel rebase"
+
+[git.rebase.cherry_picking_count_onto]
+en = "Cherry-picking {count, plural, one {# commit} other {# commits}} onto {base}"
+
+[git.rebase.ctx_drop]
+en = "Drop commit"
+
+[git.rebase.ctx_move_down]
+en = "Move down"
+
+[git.rebase.ctx_move_up]
+en = "Move up"
+
+[git.rebase.ctx_pick]
+en = "Pick commit"
+
+[git.rebase.ctx_reword]
+en = "Reword commit"
+
+[git.rebase.ctx_squash]
+en = "Squash commit"
+
+[git.rebase.description_placeholder]
+en = "Description (optional)"
+
+[git.rebase.interactive_cherry_pick]
+en = "Interactive cherry-pick…"
+
+[git.rebase.interactive_rebase_onto]
+en = "Interactive rebase {branch} onto {target}"
+
+[git.rebase.loading_commits]
+en = "Loading commits…"
+
+[git.rebase.onto]
+en = "onto"
+
+[git.rebase.op_drop]
+en = "Drop"
+
+[git.rebase.op_pick]
+en = "Pick"
+
+[git.rebase.op_reword]
+en = "Reword"
+
+[git.rebase.op_squash]
+en = "Squash"
+
+[git.rebase.rebasing]
+en = "Rebasing"
+
+[git.rebase.plan_open]
+en = "A rebase plan is still open"
+
+[git.rebase.plan_open_detail]
+en = "Start or cancel it first."
+
+[git.rebase.rebasing_count_onto]
+en = "Rebasing {count, plural, one {# commit} other {# commits}} onto {base}"
+
+[git.rebase.reset]
+en = "Reset"
+
+[git.rebase.reword_commit]
+en = "Reword commit"
+
+[git.rebase.reword_downstream_warning]
+en = "Rebases {count, plural, one {# descendant commit} other {# descendant commits}}"
+
+[git.rebase.reword_title]
+en = "Reword commit"
+
+[git.rebase.start_cherry_pick]
+en = "Start cherry-pick"
+
+[git.rebase.start_rebase]
+en = "Start rebase"
+
+[git.rebase.summary_placeholder]
+en = "Commit summary"
+
+[git.rebase.title_cherry_pick]
+en = "Interactive cherry-pick"
+
+[git.rebase.title_rebase]
+en = "Interactive rebase"
+
+[git.rebase.update_failed]
+en = "Could not update commit message"
+
+[git.rebase.update_message]
+en = "Update message"
+
+[git.merge.abort_merge]
+en = "Abort merge"
+
+[git.merge.abort_op]
+en = "Abort {op}"
+
+[git.merge.abort_rebase]
+en = "Abort rebase"
+
+[git.merge.ai_merge_summary]
+en = "AI merge summary"
+
+[git.merge.all_resolved]
+en = "All resolved"
+
+[git.merge.ancestor_save_prompt]
+en = "No side is selected. Save the ancestor image?"
+
+[git.merge.auto_resolve_ai]
+en = "Auto-resolve"
+
+[git.merge.binary_file]
+en = "Binary file"
+
+[git.merge.both_deleted_desc]
+en = "{file} was deleted on both sides."
+
+[git.merge.cancel]
+en = "Cancel"
+
+[git.merge.cannot_merge_in_app]
+en = "Cannot merge in app"
+
+[git.merge.cannot_save_title]
+en = "Cannot save"
+
+[git.merge.collapse_ai_summary]
+en = "Collapse AI summary"
+
+[git.merge.commit_and_merge]
+en = "Commit and merge"
+
+[git.merge.confidence_pct]
+en = "{pct}% confidence"
+
+[git.merge.conflict_n]
+en = "Conflict {n}"
+
+[git.merge.conflict_x_of_y]
+en = "Conflict {cur} of {total}"
+
+[git.merge.conflicted_files]
+en = "Conflicted files"
+
+[git.merge.continue_op]
+en = "Continue {op}"
+
+[git.merge.continue_rebase]
+en = "Continue rebase"
+
+[git.merge.create_conflict_chunks]
+en = "Create conflict markers"
+
+[git.merge.delete_file]
+en = "Delete file"
+
+[git.merge.discard_and_close]
+en = "Discard and close"
+
+[git.merge.discard_changes_prompt]
+en = "You have unsaved merge changes. Discard them and close?"
+
+[git.merge.done_editing]
+en = "Done editing"
+
+[git.merge.dont_take_line]
+en = "Remove line from output"
+
+[git.merge.edit_conflict_output]
+en = "Edit conflict output"
+
+[git.merge.edit_output]
+en = "Edit output"
+
+[git.merge.editing]
+en = "Editing"
+
+[git.merge.empty_side]
+en = "(empty)"
+
+[git.merge.external_merge_tool]
+en = "External merge tool"
+
+[git.merge.keep_base_version]
+en = "Keep base version"
+
+[git.merge.keep_modified_version]
+en = "Keep modified version"
+
+[git.merge.keep_new_version]
+en = "Keep new version"
+
+[git.merge.load_failed]
+en = "Could not load conflict"
+
+[git.merge.loading_conflict]
+en = "Loading conflict…"
+
+[git.merge.mark_all_resolved]
+en = "Mark all resolved"
+
+[git.merge.mark_resolved]
+en = "Mark resolved"
+
+[git.merge.mixed_binary_text_hint]
+en = "One side is binary and the other is text. Choose a side or open an external merge tool."
+
+[git.merge.mixed_binary_text_title]
+en = "Binary and text conflict"
+
+[git.merge.modify_delete_no_base]
+en = "{file} was added on one side and absent on the other."
+
+[git.merge.modify_delete_title]
+en = "Modify/delete conflict"
+
+[git.merge.modify_delete_with_base]
+en = "{file} was modified in {modified} and deleted in {deleted}."
+
+[git.merge.n_bytes]
+en = "{count} bytes"
+
+[git.merge.n_conflicts]
+en = "{count} conflicts"
+
+[git.merge.n_of_total_unresolved]
+en = "{count} of {total} unresolved"
+
+[git.merge.next_conflict]
+en = "Next conflict"
+
+[git.merge.no_ancestor_file]
+en = "No ancestor file"
+
+[git.merge.no_image]
+en = "No image"
+
+[git.merge.one_conflict]
+en = "1 conflict"
+
+[git.merge.open_resolver]
+en = "Open merge resolver"
+
+[git.merge.output]
+en = "Output"
+
+[git.merge.previous_conflict]
+en = "Previous conflict"
+
+[git.merge.reset]
+en = "Reset"
+
+[git.merge.resolved_empty]
+en = "(resolved empty)"
+
+[git.merge.resolved_files]
+en = "Resolved files"
+
+[git.merge.resolving_with_ai]
+en = "Resolving with AI…"
+
+[git.merge.save_ancestor]
+en = "Save ancestor"
+
+[git.merge.save_and_resolve]
+en = "Save and resolve"
+
+[git.merge.save_output]
+en = "Save output"
+
+[git.merge.select_side_before_saving]
+en = "Select side A or B before saving."
+
+[git.merge.show_ai_summary]
+en = "Show AI summary"
+
+[git.merge.skip_commit]
+en = "Skip commit"
+
+[git.merge.take_all]
+en = "Take all from this side"
+
+[git.merge.take_chunk]
+en = "Take this chunk"
+
+[git.merge.take_current]
+en = "Take current"
+
+[git.merge.take_incoming]
+en = "Take incoming"
+
+[git.merge.toggle_word_wrap]
+en = "Toggle word wrap"
+
+[git.merge.unresolved_empty_base]
+en = "(empty base)"
+
+[git.merge.unresolved_base_prompt]
+en = "Some conflicts are unresolved. Saving the output keeps the common ancestor's lines there, drops both sides' changes and marks the file resolved. Conflict markers leave the file in conflict."
+
+[git.merge.reset_prompt]
+en = "Reset this file's conflicts and lose every pick and edit made here?"
+
+[git.merge.overwrite_prompt]
+en = "This file was also edited outside the resolver. Replace those edits?"
+
+[git.merge.replace_file]
+en = "Replace edits"
+
+[git.merge.edited_elsewhere]
+en = "Edited outside the resolver"
+
+[git.merge.conflict_gone]
+en = "This file is no longer in conflict: it was resolved, or the operation ended, outside this view. What you picked here can't be saved."
+
+[git.merge.untake_all]
+en = "Untake all from this side"
+
+[git.merge.untake_chunk]
+en = "Untake this chunk"
+
+[git.menus.pull]
+en = "Pull"
+
+[git.menus.push]
+en = "Push"
+
+[git.menus.push_s_to_t]
+en = "Push {s} to {t}"
+
+[git.refs.branch_actions]
+en = "Branch actions"
+
+[git.refs.branches_short]
+en = "Local"
+
+[git.refs.checked_out]
+en = "Checked out"
+
+[git.refs.delete_count_branches]
+en = "Delete {count, plural, one {{count} branch} other {{count} branches}}…"
+
+[git.refs.delete_count_stashes]
+en = "Drop {count, plural, one {{count} stash} other {{count} stashes}}…"
+
+[git.refs.expand_all_sections]
+en = "Expand all sections"
+
+[git.refs.fetch_all]
+en = "Fetch all remotes"
+
+[git.refs.folder_actions]
+en = "Folder actions"
+
+[git.refs.hide_all_section]
+en = "Hide all {section}"
+
+[git.refs.hide_count_branches]
+en = "Hide {count, plural, one {{count} branch} other {{count} branches}}"
+
+[git.refs.hide_count_stashes]
+en = "Hide {count, plural, one {{count} stash} other {{count} stashes}}"
+
+[git.refs.hide_empty_sections]
+en = "Hide empty sections"
+
+[git.refs.hide_in_graph]
+en = "Hide in graph"
+
+[git.refs.initialize_submodule]
+en = "Initialize submodule"
+
+[git.changes_composer.composer_mode]
+en = "Composer mode"
+
+[git.changes_composer.nothing_to_stash]
+en = "Nothing to stash"
+
+[git.changes_composer.stash_all]
+en = "Stash all"
+
+[git.changes_composer.stash_message_placeholder]
+en = "Stash message (optional)"
+
+[git.changes_composer.stash_selected_count]
+en = "Stash selected ({count})"
+
+[git.changes_composer.write_stash_message]
+en = "Write stash message"
+
+[git.changes_composer.write_stash_message_hint]
+en = "Write a stash message from the changes"
+
+[git.changes_files.clear_filter]
+en = "Clear filter"
+
+[git.changes_files.filter_files]
+en = "Filter files"
+
+[git.changes_files.full_path]
+en = "Full path"
+
+[git.changes_files.full_paths]
+en = "Full paths"
+
+[git.changes_files.sort_by_name]
+en = "Sort by name"
+
+[git.changes_wip.discard_selected]
+en = "Discard selected ({count})"
+
+[git.changes_wip.stash_selected]
+en = "Stash selected ({count})"
+
+[git.changes_wip.unstage_selected_k]
+en = "Unstage selected ({k})"
+
+[git.dialog.add_submodule]
+en = "Add submodule"
+
+[git.dialog.add_submodule_action]
+en = "Add submodule"
+
+[git.dialog.add_worktree]
+en = "Add worktree"
+
+[git.dialog.add_worktree_action]
+en = "Add worktree"
+
+[git.dialog.branch_cleanup]
+en = "Clean up branches"
+
+[git.dialog.branch_cleanup_note]
+en = "Deleted local branches can be restored from Undo until garbage collection."
+
+[git.dialog.branch_cleanup_sub]
+en = "Remove local branches that are merged or whose upstream is gone."
+
+[git.dialog.cleanup_count]
+en = "{selected} of {total} selected"
+
+[git.dialog.cleanup_gone]
+en = "Upstream gone"
+
+[git.dialog.cleanup_merged]
+en = "Merged"
+
+[git.dialog.delete_branches]
+en = "Delete branches"
+
+[git.dialog.delete_selected_count]
+en = "Delete selected ({count})"
+
+[git.dialog.depth_must_be_positive]
+en = "Depth must be a positive number."
+
+[git.dialog.enter_submodule_path]
+en = "Enter a path for the submodule."
+
+[git.dialog.enter_worktree_target]
+en = "Enter a branch or commit to check out."
+
+[git.dialog.no_branches_to_clean]
+en = "No merged or gone local branches to clean up."
+
+[git.dialog.optional_new_branch]
+en = "Optional new branch name"
+
+[git.dialog.select_all]
+en = "Select all"
+
+[git.dialog.select_at_least_one_branch]
+en = "Select at least one branch to delete."
+
+[git.dialog.shallow_depth]
+en = "Shallow depth"
+
+[git.dialog.shallow_depth_placeholder]
+en = "Full history (optional, e.g. 50)"
+
+[git.dialog.submodule_path]
+en = "Path"
+
+[git.dialog.submodule_url]
+en = "Repository URL"
+
+[git.dialog.worktree_folder]
+en = "Worktree folder"
+
+[git.dialog.worktree_new_branch]
+en = "New branch"
+
+[git.dialog.worktree_target]
+en = "Branch or commit"
+
+[git.inspector_detail.details_tab]
+en = "Details"
+
+[git.inspector_detail.explain_tab]
+en = "Explain"
+
+[git.inspector_detail.panel_mode]
+en = "Detail panel mode"
+
+[git.pages.merge]
+en = "Merge"
+
+[git.palette.toggle_detail_dock]
+en = "Toggle detail panel dock"
+
+[git.prompt.branch_at]
+en = "Branch at {commit}"
+
+[git.prompt.inline_prompt]
+en = "Inline git prompt"
+
+[git.prompt.new_branch]
+en = "New branch"
+
+[git.prompt.optional_message]
+en = "Optional message"
+
+[git.prompt.rename_branch]
+en = "Rename {name}"
+
+[git.prompt.stash_message]
+en = "Stash message"
+
+[git.prompt.tag_at]
+en = "Tag at {commit}"
+
+[git.refs.lock_worktree]
+en = "Lock worktree"
+
+[git.refs.locked]
+en = "Locked"
+
+[git.refs.locked_reason]
+en = "Locked: {reason}"
+
+[git.refs.maximize_section]
+en = "Maximize section"
+
+[git.refs.open_submodule]
+en = "Open submodule"
+
+[git.refs.open_worktree]
+en = "Open worktree"
+
+[git.refs.prunable]
+en = "Prunable"
+
+[git.refs.prune_worktrees]
+en = "Prune worktrees"
+
+[git.refs.refresh_worktrees]
+en = "Refresh worktrees"
+
+[git.refs.remote_actions]
+en = "Remote actions"
+
+[git.refs.remotes_short]
+en = "Remotes"
+
+[git.refs.remove_worktree]
+en = "Remove worktree…"
+
+[git.refs.remove_worktree_body]
+en = "Removes the linked worktree directory and unregisters it from this repository."
+
+[git.refs.remove_worktree_name]
+en = "Remove worktree {name}?"
+
+[git.refs.removing_worktree]
+en = "Removing worktree…"
+
+[git.refs.show_all_section]
+en = "Show all {section}"
+
+[git.refs.show_count_branches]
+en = "Show {count, plural, one {{count} branch} other {{count} branches}}"
+
+[git.refs.show_count_stashes]
+en = "Show {count, plural, one {{count} stash} other {{count} stashes}}"
+
+[git.refs.show_in_graph]
+en = "Show in graph"
+
+[git.refs.solo_count_branches]
+en = "Solo {count, plural, one {{count} branch} other {{count} branches}}"
+
+[git.refs.solo_in_graph]
+en = "Solo"
+
+[git.refs.stash_actions]
+en = "Stash actions"
+
+[git.refs.status_filtering]
+en = "Filtering"
+
+[git.refs.status_reset_filter]
+en = "Reset"
+
+[git.refs.status_reset_show_all]
+en = "Show all"
+
+[git.refs.status_reset_unsolo]
+en = "Reset"
+
+[git.refs.status_viewing]
+en = "Viewing"
+
+[git.refs.stop_soloing]
+en = "Stop soloing"
+
+[git.refs.sub_added_init]
+en = "Added (initialized)"
+
+[git.refs.sub_added_uninit]
+en = "Added (uninitialized)"
+
+[git.refs.sub_deleted]
+en = "Deleted folder"
+
+[git.refs.sub_dirty]
+en = "Dirty"
+
+[git.refs.sub_in_sync]
+en = "In sync"
+
+[git.refs.sub_out_of_sync]
+en = "Out of sync"
+
+[git.refs.submodule_actions]
+en = "Submodule actions"
+
+[git.refs.submodules_short]
+en = "Submods"
+
+[git.refs.sync_submodule]
+en = "Sync submodule"
+
+[git.refs.tag_actions]
+en = "Tag actions"
+
+[git.refs.unlock_worktree]
+en = "Unlock worktree"
+
+[git.refs.unsolo_count_branches]
+en = "Stop soloing {count, plural, one {{count} branch} other {{count} branches}}"
+
+[git.refs.update_submodule]
+en = "Update submodule"
+
+[git.refs.worktree_actions]
+en = "Worktree actions"
+
+[git.refs.worktrees_short]
+en = "Trees"
+
+[git.toolbar.add_submodule]
+en = "Add submodule…"
+
+[git.toolbar.add_worktree]
+en = "Add worktree…"
+
+[git.toolbar.branch_short]
+en = "Branch"
+
+[git.toolbar.clean_up_branches]
+en = "Clean up branches…"
+
+[git.toolbar.deepen_history]
+en = "Deepen history (+50)"
+
+[git.toolbar.dock_details_bottom]
+en = "Dock details bottom"
+
+[git.toolbar.dock_details_right]
+en = "Dock details right"
+
+[git.toolbar.fetch_short]
+en = "Fetch"
+
+[git.toolbar.pop_short]
+en = "Pop"
+
+[git.toolbar.prune_worktrees]
+en = "Prune worktrees"
+
+[git.toolbar.pull_mode]
+en = "Pull ({mode})"
+
+[git.toolbar.pull_mode_behind]
+en = "Pull ({mode}, {count} behind)"
+
+[git.toolbar.push_ahead]
+en = "Push ({count} ahead)"
+
+[git.toolbar.show_button_labels]
+en = "Show button labels"
+
+[git.toolbar.stash_short]
+en = "Stash"
+
+[git.toolbar.sync_submodules]
+en = "Sync submodules"
+
+[git.toolbar.unshallow_repository]
+en = "Unshallow repository"
+
+[git.toolbar.update_submodules]
+en = "Update submodules"
+
+[git.dialog.annotate_tag]
+en = "Annotate tag"
+
+[git.dialog.annotate_tag_note]
+en = "Replaces the local tag with an annotated tag carrying this message."
+
+[git.dialog.apply]
+en = "Apply"
+
+[git.dialog.apply_patch]
+en = "Apply patch"
+
+[git.dialog.apply_patch_note]
+en = "Applies a unified diff or mailbox patch to the working tree."
+
+[git.dialog.choose_patch_file]
+en = "Choose a patch file"
+
+[git.dialog.create_branch_from_stash]
+en = "Create branch from stash"
+
+[git.dialog.create_branch_from_stash_note]
+en = "Creates a branch at the stash's base commit, applies the stash, and drops it if clean."
+
+[git.dialog.edit_remote]
+en = "Edit remote"
+
+[git.dialog.edit_stash_message]
+en = "Edit stash message"
+
+[git.dialog.enter_stash_message]
+en = "Enter a stash message"
+
+[git.dialog.enter_tag_message]
+en = "Enter a tag message"
+
+[git.dialog.enter_upstream_branch]
+en = "Enter an upstream branch (e.g. origin/main)"
+
+[git.dialog.patch_file]
+en = "Patch file"
+
+[git.dialog.patch_file_not_found]
+en = "Patch file does not exist"
+
+[git.dialog.set_upstream]
+en = "Set upstream"
+
+[git.dialog.set_upstream_note]
+en = "Leave blank to unset the upstream tracking branch."
+
+[git.dialog.stash_message_placeholder]
+en = "Describe the stashed changes"
+
+[git.dialog.tag_annotation_placeholder]
+en = "Release notes or annotation message"
+
+[git.dialog.upstream_branch]
+en = "Upstream branch"
+
+[git.menus.all_remotes]
+en = "All remotes…"
+
+[git.menus.annotate_tag]
+en = "Annotate tag…"
+
+[git.menus.apply_patch]
+en = "Apply patch…"
+
+[git.menus.blame]
+en = "Blame"
+
+[git.menus.branches_count]
+en = "Branches ({count})"
+
+[git.menus.compare_against_working_tree]
+en = "Compare with HEAD"
+
+[git.menus.copy_link_to_branch]
+en = "Copy link to branch"
+
+[git.menus.copy_link_to_tag]
+en = "Copy link to tag"
+
+[git.menus.create_branch_from_stash]
+en = "Create branch from stash…"
+
+[git.menus.create_worktree_from_branch]
+en = "Create worktree from branch…"
+
+[git.menus.create_worktree_from_commit]
+en = "Create worktree from commit…"
+
+[git.menus.delete_count_files]
+en = "Delete {count} files…"
+
+[git.menus.delete_count_files_body]
+en = "{count} files will be removed from disk."
+
+[git.menus.delete_count_files_title]
+en = "Delete {count} files?"
+
+[git.menus.delete_local_and_remote]
+en = "Delete local & remote…"
+
+[git.menus.delete_local_and_remote_body]
+en = "Deletes local branch {local} and runs git push {remote} --delete {remote_branch}."
+
+[git.menus.delete_local_and_remote_title]
+en = "Delete {local} and {remote}/{remote_branch}?"
+
+[git.menus.delete_tag_all_remotes_body]
+en = "Deletes refs/tags/{tag} from every configured remote."
+
+[git.menus.delete_tag_all_remotes_title]
+en = "Delete tag {tag} on all remotes?"
+
+[git.menus.delete_tag_on_remote]
+en = "Delete tag on remote"
+
+[git.menus.delete_tag_on_remote_body]
+en = "Runs git push {remote} --delete refs/tags/{tag}."
+
+[git.menus.delete_tag_on_remote_title]
+en = "Delete tag {tag} on {remote}?"
+
+[git.menus.drop_n_commits]
+en = "Drop {n} commits…"
+
+[git.menus.drop_n_commits_body]
+en = "Removes {n} commits from the current branch history via rebase."
+
+[git.menus.drop_n_commits_title]
+en = "Drop {n} commits?"
+
+[git.menus.edit_stash_message]
+en = "Edit stash message…"
+
+[git.menus.ignore_count_files]
+en = "Ignore {count} files"
+
+[git.menus.mark_count_resolved]
+en = "Mark {count} resolved"
+
+[git.menus.mark_count_reviewed]
+en = "Mark {count} reviewed"
+
+[git.menus.mark_count_unreviewed]
+en = "Mark {count} unreviewed"
+
+[git.menus.mark_reviewed]
+en = "Mark reviewed"
+
+[git.menus.mark_unreviewed]
+en = "Mark unreviewed"
+
+[git.menus.open_in_external_diff]
+en = "Open in external diff"
+
+[git.menus.pull_ff]
+en = "Pull (Fast-forward if possible)"
+
+[git.menus.pull_ff_only]
+en = "Pull (Fast-forward only)"
+
+[git.menus.pull_merge]
+en = "Pull (Merge)"
+
+[git.menus.pull_rebase]
+en = "Pull (Rebase)"
+
+[git.menus.push_s_and_start_pr]
+en = "Push {s} & start pull request"
+
+[git.menus.push_tag_all_remotes]
+en = "Push tag to all remotes"
+
+[git.menus.save_file_as_patch]
+en = "Save file as patch…"
+
+[git.menus.set_upstream]
+en = "Set upstream…"
+
+[git.menus.start_pull_request]
+en = "Start pull request"
+
+[git.menus.stash_count_files]
+en = "Stash {count} files"
+
+[git.prompt.force_push_lease]
+en = "Force push (--force-with-lease)"
+
+[git.prompt.pull_and_retry]
+en = "Pull and retry"
+
+[git.prompt.push_rejected]
+en = "Push rejected"
+
+[git.prompt.push_rejected_body]
+en = "The remote contains commits not present locally. Pull before pushing, or force push with lease."
+
+[git.refs.discard_submodule_body]
+en = "Resets the submodule working tree to its recorded commit, discarding uncommitted changes."
+
+[git.refs.discard_submodule_changes]
+en = "Discard submodule changes…"
+
+[git.refs.discard_submodule_title]
+en = "Discard changes in {path}?"
+
+[git.refs.edit_remote]
+en = "Edit remote…"
+
+[git.refs.open_worktree_new_tab]
+en = "Open worktree in new tab"
+
+[git.refs.remove_submodule]
+en = "Remove submodule…"
+
+[git.refs.remove_submodule_body]
+en = "Deinitializes and removes the submodule from the repository."
+
+[git.refs.remove_submodule_title]
+en = "Remove submodule {path}?"
+
+[git.refs.remove_worktree_and_both_branches]
+en = "Remove worktree & delete local + remote branch…"
+
+[git.refs.remove_worktree_and_both_branches_body]
+en = "Removes the linked worktree, deletes local branch {branch}, and deletes {remote}/{remote_branch}."
+
+[git.refs.remove_worktree_and_both_branches_title]
+en = "Remove worktree {name} and delete {branch}?"
+
+[git.refs.remove_worktree_and_branch]
+en = "Remove worktree & delete branch…"
+
+[git.refs.remove_worktree_and_branch_body]
+en = "Removes the linked worktree and deletes local branch {branch}."
+
+[git.refs.remove_worktree_and_branch_title]
+en = "Remove worktree {name} and delete {branch}?"
+
+[git.dialog.commit]
+en = "Commit"
+
+[git.dialog.commit_message]
+en = "Commit message"
+
+[git.dialog.commit_submodule]
+en = "Commit submodule changes"
+
+[git.dialog.commit_submodule_note]
+en = "Stages and commits the submodule's current pointer in the superproject."
+
+[git.dialog.commit_submodule_placeholder]
+en = "Update {path} submodule"
+
+[git.dialog.edit_submodule_url]
+en = "Edit submodule URL"
+
+[git.dialog.enter_commit_message]
+en = "Enter a commit message"
+
+[git.graph.menu_author_avatar_only]
+en = "Author avatars only"
+
+[git.graph.menu_density_compact]
+en = "Compact density"
+
+[git.graph.menu_density_rich]
+en = "Rich density"
+
+[git.menus.cherry_pick_count_files_from_stash]
+en = "Cherry-pick {count, plural, one {{count} file} other {{count} files}} from stash"
+
+[git.menus.cherry_pick_file_from_stash]
+en = "Cherry-pick file from stash"
+
+[git.menus.cherry_pick_folder_from_stash]
+en = "Cherry-pick from stash"
+
+[git.menus.copy_link_to_commit]
+en = "Copy link to this commit"
+
+[git.menus.drop_commit]
+en = "Drop commit…"
+
+[git.menus.drop_commit_body]
+en = "Removes this commit from the current branch history via rebase."
+
+[git.menus.drop_commit_title]
+en = "Drop commit {sha}?"
+
+[git.menus.ignore_all_files_in_folder]
+en = "All files in folder"
+
+[git.menus.ignore_all_files_in_folder_single]
+en = "Ignore all files in {dir}/"
+
+[git.menus.mark_as_conflicted]
+en = "Mark as conflicted"
+
+[git.menus.mark_conflicted_files_resolved]
+en = "Mark conflicted files as resolved"
+
+[git.menus.mark_count_conflicted]
+en = "Mark {count} conflicted"
+
+[git.menus.push_s_to]
+en = "Push {s} to…"
+
+[git.menus.restore_count_files_from_commit]
+en = "Restore {count, plural, one {{count} file} other {{count} files}} from commit"
+
+[git.menus.restore_file_from_commit]
+en = "Restore file from this commit"
+
+[git.menus.restore_folder_from_commit]
+en = "Restore folder from commit"
+
+[git.menus.take_current_count]
+en = "Take current ({count})"
+
+[git.menus.take_incoming_count]
+en = "Take incoming ({count})"
+
+[git.menus.unstage_and_discard]
+en = "Unstage and discard…"
+
+[git.menus.unstage_and_discard_all]
+en = "Unstage and discard all…"
+
+[git.menus.unstage_and_discard_body]
+en = "Both staged and unstaged changes will be discarded; newly added files will be removed."
+
+[git.menus.unstage_and_discard_count]
+en = "Unstage and discard {count}…"
+
+[git.menus.unstage_and_discard_count_body]
+en = "Both staged and unstaged changes in {count, plural, one {{count} file} other {{count} files}} will be discarded; newly added files will be removed."
+
+[git.menus.unstage_and_discard_count_title]
+en = "Unstage and discard {count, plural, one {{count} file} other {{count} files}}?"
+
+[git.menus.unstage_and_discard_folder_title]
+en = "Unstage and discard all changes in {path}/?"
+
+[git.menus.unstage_and_discard_title]
+en = "Unstage and discard changes to {value}?"
+
+[git.menus.reset_hard_title]
+en = "Reset {branch} hard to {commit}?"
+
+[git.menus.replace_changes_title]
+en = "Replace your changes to {value}?"
+
+[git.menus.replace_changes_body]
+en = "The version from {commit} takes the place of your uncommitted changes."
+
+[git.menus.replace]
+en = "Replace"
+
+[git.menus.mark_conflicted_title]
+en = "Mark {value} as conflicted again?"
+
+[git.menus.mark_conflicted_body]
+en = "The conflict takes the place of your resolution in the working tree."
+
+[git.dialog.no_undo]
+en = "This can't be undone."
+
+[git.dialog.take_side_title]
+en = "Replace your edits in {value}?"
+
+[git.dialog.take_side_body]
+en = "What was edited there since the conflict is replaced. This can't be undone."
+
+[git.dialog.unsaved_conflicts_title]
+en = "Discard unsaved conflict resolutions?"
+
+[git.dialog.unsaved_conflicts_body]
+en = "What you picked in {value} was not saved yet."
+
+[git.rebase.plan_stays_open]
+en = "Your rebase plan stays open"
+
+[git.rebase.cancel_discards_it]
+en = "Cancel discards it."
+
+[git.merge.take_current_ref]
+en = "Take current ({name})"
+
+[git.merge.take_incoming_ref]
+en = "Take incoming ({name})"
+
+[git.refs.commit_submodule_changes]
+en = "Commit changes…"
+
+[git.refs.edit_submodule_url]
+en = "Edit URL…"
+
+[git.inspector_detail.reword_head]
+en = "Reword HEAD"
+
+[git.inspector_detail.reword_head_tip]
+en = "Replace HEAD's commit message with this suggestion (undoable)"
+
+[git.inspector_detail.reword_commit]
+en = "Reword commit"
+
+[git.inspector_detail.reword_commit_tip]
+en = "Rewrite this commit's message in history via interactive rebase"
+
+[git.inspector_detail.copy_suggested_tip]
+en = "Copy suggested message to clipboard"

@@ -12,29 +12,37 @@
 //! (side by side, wrapped) is the setting the git block's have
 //! ([`crate::view::diff`]).
 
+#[cfg(native)]
+use std::path::{Component, Path};
 use std::{
 	collections::BTreeMap,
 	hash::{Hash, Hasher},
+	path::PathBuf,
 	sync::Arc,
 };
 
+use sha2::{Digest as _, Sha256};
+use stencil_encoding::hex;
 use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;
-use stencil_kit::{CheckAction, Checkbox, ToastLevel};
-use stencil_ui::{Document, Event, NodeId, ScrollBlock, ui};
+use stencil_kit::{CheckAction, Checkbox, MenuItem, ToastLevel};
+use stencil_ui::{Document, Event, NodeId, PointerButton, ScrollBlock, ui};
 use tern_icons::Icon;
 
 use super::{
 	Tern, parts,
 	patch::{Anchor, Host, NeedsFile, Note, Patch, PatchProps, Thread, thread},
 };
+#[cfg(native)]
+use crate::session::file::{FileRef, Open, Where};
 use crate::{
 	github::{
-		Answer, Data, Fail, Query, Repo,
+		Answer, Data, Fail, PullTab, Query, Repo, Target,
 		diff::{Change, FileDiff},
 		model::{self, ReviewComment},
 	},
 	reviews::Side,
+	session::Pane,
 	view::{diff, git::fmt, zoom},
 };
 
@@ -58,6 +66,14 @@ pub(super) struct State {
 	opened:    HashSet<u64>,
 	/// The files' column, for the width a diff will have.
 	column:    Option<NodeId>,
+}
+
+impl State {
+	/// Whether `path` is marked viewed in this tab.
+	#[cfg(native)]
+	pub(super) fn is_viewed(&self, path: &str) -> bool {
+		self.viewed.contains(path)
+	}
 }
 
 /// Whether `path` is a generated file GitHub does not render by default.
@@ -306,10 +322,9 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 	app.github.want(&notes_q, now, super::FRESH_PAGE);
 	let diff_slot = app.github.slot(&diff_q).cloned().unwrap_or_default();
 	let notes_slot = app.github.slot(&notes_q).cloned().unwrap_or_default();
-	let mut comments = app
-		.github
-		.get::<Vec<ReviewComment>>(&notes_q)
-		.map_or_default(|list| threads(app, list));
+	let comments_list = app.github.get::<Vec<ReviewComment>>(&notes_q);
+	let review_threads = comments_list.map_or(0, |list| super::current_thread_count(list));
+	let mut comments = comments_list.map_or_default(|list| threads(app, list));
 	let texts = texts(app, id, repo, pull);
 	let host_of = Host { repo: repo.clone(), block: id, images: app.notebooks.images.clone() };
 	let (split, wrap, zoom) = (diff::splits(app), diff::wraps(app), zoom::factor(app));
@@ -382,7 +397,13 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 				viewed,
 				body,
 				quiet,
-				url: format!("https://github.com/{repo}/blob/{}/{}", pull.head_ref_oid, file.path),
+				url: github_file_url(
+					repo,
+					pull.number,
+					&pull.head_ref_oid,
+					&file.path,
+					file.change == Change::Deleted,
+				),
 				inline,
 				above,
 				comments: count,
@@ -436,6 +457,22 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 					</span>
 				</span>
 				<span class="ghf-sp"/>
+				if review_threads > 0 {
+					<button class="btn sm quiet" type="button"
+						on:click={{
+							let repo = repo.clone();
+							let number = pull.number;
+							move |doc: &mut Document, _: &mut Event| {
+								let repo = repo.clone();
+								crate::view::defer(doc, move |app| {
+									super::send_threads_to_agent(app, id, &repo, number);
+								});
+							}
+						}}>
+						<i:sparkle/>
+						<span>{tr!("github.agent.send_threads", count = review_threads)}</span>
+					</button>
+				}
 				<span class="ghf-note-fail" class:gone={!notes_fail}>
 					<span>{tr!("github_tabs.files.comments_failed")}</span>
 					<button class="btn sm quiet" type="button"
@@ -485,7 +522,8 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 				</div>
 				<pre class="ghf-fail-err">{fail_text.unwrap_or_default()}</pre>
 			</div>
-			<div class="ghf-cols">
+			<div class="ghf-cols"
+				on:pointerdown={move |doc: &mut Document, ev: &mut Event| on_context_menu(doc, ev, id)}>
 				<nav class="ghf-tree" role="tree" aria-label={tr!("github_tabs.files.tree")} memo={tree_memo}>
 					for row in rows, key = row.key.clone() {
 						<div class="ghf-node" class:dir={row.file.is_none()}
@@ -497,7 +535,12 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 							style:--d={row.depth.to_string().as_str()}
 							data-key={row.key.clone()}
 							data-file={row.file.map(|i| i.to_string())}
-							on:click={move |doc: &mut Document, ev: &mut Event| pick(doc, ev.current, id)}>
+							data-path={row.file.and_then(|i| sections.get(i)).map(|s| s.file.path.clone())}
+							on:click={move |doc: &mut Document, ev: &mut Event| {
+								if !(cfg!(target_os = "macos") && ev.mods.secondary) {
+									pick(doc, ev.current, id);
+								}
+							}}>
 							for g in 0..row.depth, key = g {
 								<i class="ghf-g" aria-hidden="true" style:--g={g.to_string().as_str()}/>
 							}
@@ -526,7 +569,9 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 									aria-expanded={if s.show == Show::Shut { "false" } else { "true" }}
 									aria-label={tr!("github_tabs.files.fold")}
 									on:click={move |doc: &mut Document, ev: &mut Event| {
-										if let Some(path) = file_path(doc, ev.current) {
+										if !(cfg!(target_os = "macos") && ev.mods.secondary)
+											&& let Some(path) = file_path(doc, ev.current)
+										{
 											crate::view::defer(doc, move |app| fold(app, id, path));
 										}
 									}}><i:chev/></button>
@@ -557,7 +602,11 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 									aria-label={tr!("github_tabs.files.copy_path")}
 									title={tr!("github_tabs.files.copy_path")}
 									data-copy={s.file.path.clone()}
-									on:click={|doc: &mut Document, ev: &mut Event| super::commits::copied(doc, ev.current)}>
+									on:click={|doc: &mut Document, ev: &mut Event| {
+										if !(cfg!(target_os = "macos") && ev.mods.secondary) {
+											super::commits::copied(doc, ev.current);
+										}
+									}}>
 									<i:copy/><i:check/></button>
 								<button class="icon-btn ghf-act" type="button" data-href={s.url.clone()}
 									aria-label={tr!("github_tabs.files.open")}
@@ -788,11 +837,225 @@ fn pick(doc: &mut Document, row: NodeId, id: u64) {
 	});
 }
 
+/// Whether press `ev` asks for a file row's context menu: the secondary
+/// button, or macOS ⌃-click.
+const fn asks_menu(ev: &Event) -> bool {
+	matches!(ev.button, PointerButton::Secondary)
+		|| (cfg!(target_os = "macos")
+			&& matches!(ev.button, PointerButton::Primary)
+			&& ev.mods.secondary)
+}
+
+/// The repo-relative file path for a PR file row containing `target`: a file
+/// row in the tree (`.ghf-node[data-file]`) or a file section header
+/// (`.ghf-fh` inside `.ghf-file`). Returns `None` for directory rows, diff
+/// bodies, and comments so their own menus keep working.
+fn row_path(doc: &Document, target: NodeId) -> Option<String> {
+	if let Some(node) = doc.closest(target, ".ghf-node") {
+		let _ = super::commits::data(doc, node, "data-file")?;
+		return super::commits::data(doc, node, "data-path")
+			.or_else(|| super::commits::data(doc, node, "data-key"));
+	}
+	if doc.closest(target, ".ghf-fh").is_some() {
+		return file_path(doc, target);
+	}
+	None
+}
+
+/// Delegated `PointerDown` handler on `.ghf-cols`: opens a PR file row's
+/// context menu without allocating per-row closures.
+fn on_context_menu(doc: &mut Document, ev: &mut Event, id: u64) {
+	if !asks_menu(ev)
+		|| doc
+			.closest(ev.target, "input,textarea,button,[role=checkbox]")
+			.is_some()
+	{
+		return;
+	}
+	let Some(path) = row_path(doc, ev.target) else {
+		return;
+	};
+	ev.prevent();
+	ev.stop();
+	let (x, y) = (ev.x, ev.y);
+	crate::view::defer(doc, move |app| open_context_menu(app, id, path, x, y));
+}
+
+/// The GitHub pull request Files changed diff anchor URL for `path`.
+fn diff_url(repo: &Repo, number: u64, path: &str) -> String {
+	let base = Target::Pull { repo: repo.clone(), number, tab: PullTab::Files }.url();
+	let digest = hex::encode(&Sha256::digest(path.as_bytes()));
+	format!("{base}#diff-{digest}")
+}
+
+/// The GitHub blob URL for `path` at commit `head_ref_oid`.
+fn blob_url(repo: &Repo, head_ref_oid: &str, path: &str) -> String {
+	let base = repo.url();
+	let Ok(mut url) = url::Url::parse(&base) else {
+		return format!("{base}/blob/{head_ref_oid}/{path}");
+	};
+	if let Ok(mut segs) = url.path_segments_mut() {
+		segs.push("blob");
+		segs.push(head_ref_oid);
+		for seg in path.split('/').filter(|s| !s.is_empty()) {
+			segs.push(seg);
+		}
+	}
+	url.into()
+}
+
+/// The GitHub URL to open for PR file `path`: its blob at `head_ref_oid`,
+/// falling back to the PR diff anchor when the file was deleted or no head
+/// commit OID is known.
+fn github_file_url(
+	repo: &Repo,
+	number: u64,
+	head_ref_oid: &str,
+	path: &str,
+	deleted: bool,
+) -> String {
+	if deleted || head_ref_oid.is_empty() {
+		diff_url(repo, number, path)
+	} else {
+		blob_url(repo, head_ref_oid, path)
+	}
+}
+
+/// Repo-relative `rel` inside `root`, unless its parts lead out of it. Names
+/// the file without reading the disk.
+#[cfg(native)]
+fn checkout_file(root: &Path, rel: &str) -> Option<PathBuf> {
+	let rel = Path::new(rel);
+	let inside = !rel.as_os_str().is_empty()
+		&& rel
+			.components()
+			.all(|part| matches!(part, Component::Normal(_)));
+	inside.then(|| root.join(rel))
+}
+
+/// Names `rel` in the local checkout of `repo` the user is most likely in
+/// ([`super::matching_repo_roots`]).
+#[cfg(native)]
+fn local_checkout_file(app: &Tern, id: u64, repo: &Repo, rel: &str) -> Option<PathBuf> {
+	let root = super::matching_repo_roots(app, id, repo)
+		.into_iter()
+		.next()?;
+	checkout_file(&root, rel)
+}
+
+#[cfg(not(native))]
+const fn local_checkout_file(_app: &Tern, _id: u64, _repo: &Repo, _rel: &str) -> Option<PathBuf> {
+	None
+}
+
+/// Opens a resolved local checkout file in Tern's file viewer/editor.
+#[cfg(native)]
+fn open_local_file(app: &mut Tern, path: PathBuf) {
+	crate::view::file::open(app, Open::new(FileRef::local(path), Where::Default));
+}
+
+#[cfg(not(native))]
+fn open_local_file(_app: &mut Tern, _path: PathBuf) {}
+
+/// Opens the right-click context menu for PR file `path` at viewport (`x`,
+/// `y`).
+fn open_context_menu(app: &mut Tern, id: u64, path: String, x: f32, y: f32) {
+	let Some(Target::Pull { repo, number, .. }) = app
+		.session
+		.pane(id)
+		.and_then(Pane::github)
+		.map(|b| b.target.clone())
+	else {
+		return;
+	};
+	let viewed = app
+		.stage
+		.registered::<super::GitHubView>(id)
+		.is_some_and(|v| v.files.viewed.contains(&path));
+	let pull_q = Query::Pull(repo.clone(), number);
+	let pull_data = app.github.slot(&pull_q).and_then(|s| s.data.clone());
+	let pull = pull_data.as_deref().and_then(model::Pull::of);
+	let head_ref_oid = pull.map_or("", |p| p.head_ref_oid.as_str());
+	let diff_q = Query::Diff(repo.clone(), number);
+	let diff_data = app.github.slot(&diff_q).and_then(|s| s.data.clone());
+	let deleted = diff_data
+		.as_deref()
+		.and_then(<Vec<FileDiff>>::of)
+		.and_then(|files| {
+			files
+				.iter()
+				.find(|f| f.path == path)
+				.map(|f| f.change == Change::Deleted)
+		})
+		.unwrap_or_else(|| {
+			pull.is_some_and(|p| {
+				p.files
+					.iter()
+					.any(|f| f.path == path && Change::of(&f.change_type) == Change::Deleted)
+			})
+		});
+	let link_url = diff_url(&repo, number, &path);
+	let open_url = github_file_url(&repo, number, head_ref_oid, &path, deleted);
+	let local_path = if deleted {
+		None
+	} else {
+		local_checkout_file(app, id, &repo, &path)
+	};
+
+	let mut items = Vec::with_capacity(6);
+	let next_viewed = !viewed;
+	let view_path = path.clone();
+	items.push(
+		MenuItem::new(if viewed {
+			tr!("github.files.mark_unviewed")
+		} else {
+			tr!("github.files.mark_viewed")
+		})
+		.lead(if viewed { Icon::EyeOff } else { Icon::Check })
+		.on_click(move |doc| {
+			let path = view_path.clone();
+			crate::view::defer(doc, move |app| set_viewed(app, id, path, next_viewed));
+		}),
+	);
+	items.push(MenuItem::separator());
+	let copy_path = path;
+	items.push(
+		MenuItem::new(tr!("github.files.copy_path"))
+			.lead(Icon::Copy)
+			.on_click(move |doc| doc.copy(copy_path.clone())),
+	);
+	items.push(
+		MenuItem::new(tr!("github.files.copy_github_link"))
+			.lead(Icon::Link)
+			.on_click(move |doc| doc.copy(link_url.clone())),
+	);
+	items.push(
+		MenuItem::new(tr!("github.files.open_on_github"))
+			.lead(Icon::Open)
+			.on_click(move |doc| {
+				let url = open_url.clone();
+				crate::view::defer(doc, move |app| app.system.open_url(url));
+			}),
+	);
+	if let Some(local_path) = local_path {
+		items.push(
+			MenuItem::new(tr!("github.files.open_local"))
+				.lead(Icon::File)
+				.on_click(move |doc| {
+					let local_path = local_path.clone();
+					crate::view::defer(doc, move |app| open_local_file(app, local_path));
+				}),
+		);
+	}
+	let _ = crate::view::menus::open_at(app, x, y, items);
+}
+
 #[cfg(test)]
 mod tests {
 	use stencil_hash::HashSet;
 
-	use super::{Show, generated, show, tree};
+	use super::{Show, blob_url, diff_url, generated, github_file_url, show, tree};
+	use crate::github::Repo;
 
 	#[test]
 	fn lock_files_and_bundles_are_generated() {
@@ -839,5 +1102,33 @@ mod tests {
 		]);
 		shut.insert("lib/".to_owned());
 		assert_eq!(rows(&shut)[4..], [row(0, "lib"), row(0, "Cargo.lock")]);
+	}
+
+	#[test]
+	fn diff_and_blob_urls_encode_paths_and_handle_deleted_files() {
+		let repo = Repo::new("stencil-hq", "tern");
+		let expected_diff = "https://github.com/stencil-hq/tern/pull/91/files\
+			#diff-b1a35a68f14e696205874893c07fd24fdb88882b47c23cc0e0c80a30c7d53759";
+		assert_eq!(diff_url(&repo, 91, "src/lib.rs"), expected_diff);
+		assert_eq!(
+			blob_url(&repo, "deadbeef", "src/my file#1.rs"),
+			"https://github.com/stencil-hq/tern/blob/deadbeef/src/my%20file%231.rs"
+		);
+		assert_eq!(
+			github_file_url(&repo, 91, "deadbeef", "src/lib.rs", false),
+			"https://github.com/stencil-hq/tern/blob/deadbeef/src/lib.rs"
+		);
+		assert_eq!(github_file_url(&repo, 91, "deadbeef", "src/lib.rs", true), expected_diff);
+		assert_eq!(github_file_url(&repo, 91, "", "src/lib.rs", false), expected_diff);
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn checkout_files_stay_in_the_checkout() {
+		let root = std::path::Path::new("/repo");
+		assert_eq!(super::checkout_file(root, "src/lib.rs"), Some(root.join("src/lib.rs")));
+		for out in ["", "../secret.txt", "src/../../secret.txt", "/etc/passwd"] {
+			assert_eq!(super::checkout_file(root, out), None, "{out}");
+		}
 	}
 }

@@ -52,13 +52,15 @@ impl Asked {
 /// What to read.
 pub(super) struct Job {
 	/// Which plugins' window halves.
-	pub asked:    Asked,
+	pub asked:     Asked,
 	/// Where the packages and their data are.
-	pub paths:    Paths,
+	pub paths:     Paths,
 	/// Which plugins may load; `None`: the saved settings say.
-	pub switches: Option<Switches>,
+	pub switches:  Option<Switches>,
+	/// What the plugins directory holds; `None`: not read yet.
+	pub installed: Option<Installed>,
 	/// Watches the packages, calling this on a change.
-	pub watch:    Option<Wake>,
+	pub watch:     Option<Wake>,
 }
 
 /// What a [`Job`] read.
@@ -115,10 +117,10 @@ impl Half {
 impl Job {
 	/// Reads it, waiting for the disk as long as that takes.
 	pub fn read(self) -> Found {
-		let Self { asked, paths, switches, watch } = self;
+		let Self { asked, paths, switches, installed, watch } = self;
 		let _span = tracing::debug_span!("plugins_window_read").entered();
 		let switches = switches.unwrap_or_else(|| plugins::switches(&Settings::load()));
-		let installed = manifest::load(&paths.plugins);
+		let installed = installed.unwrap_or_else(|| manifest::load(&paths.plugins));
 		// Before the entries and modules are read, so an edit to one meanwhile
 		// is seen.
 		let watcher = watch.map(|wake| Watcher::new(&paths.plugins, &installed, wake));

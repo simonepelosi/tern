@@ -165,7 +165,7 @@ pub(in crate::view) static FACTORY: super::block::Factory = super::block::Factor
 
 mod actions;
 mod bind;
-mod blame;
+pub(in crate::view) mod blame;
 mod close;
 pub(in crate::view) mod code_host;
 pub mod comments;

@@ -7378,51 +7378,6 @@ vi = "Đã hủy bỏ thay đổi trong {count, plural, other {{count} tệp}}"
 zh-Hans = "已丢弃 {count, plural, other {{count} 个文件}}中的更改"
 zh-Hant = "已丟棄 {count, plural, other {{count} 個檔案}}中的更改"
 
-[outcome.discarded-lines]
-en = "Discarded {count, plural, one {{count} line} other {{count} lines}} in {path}"
-ar = "تم التخلّي عن {count, plural, zero {{count} من الأسطر} one {سطر واحد ({count})} two {سطرين ({count})} few {{count} أسطر} many {{count} سطرًا} other {{count} سطر}} في {path}"
-bg = "Отхвърлени редове в {path}: {count, plural, one {{count} ред} other {{count} реда}}"
-bn = "{path}-এ {count, plural, one {{count}টি লাইন} other {{count}টি লাইন}} বাতিল করা হয়েছে"
-cs = "Zahozeno {count, plural, one {{count} řádek} few {{count} řádky} many {{count} řádku} other {{count} řádků}} v {path}"
-da = "Kasserede {count, plural, one {{count} linje} other {{count} linjer}} i {path}"
-de = "{count, plural, one {{count} Zeile} other {{count} Zeilen}} in {path} verworfen"
-el = "Απορρίφθηκαν {count, plural, one {{count} γραμμή} other {{count} γραμμές}} στο {path}"
-es = "Se descartó {count, plural, one {{count} línea} other {{count} líneas}} en {path}"
-et = "Failis {path} hüljati {count, plural, one {{count} rida} other {{count} rida}}"
-fa = "تغییرات {count, plural, one {{count} خط} other {{count} خط}} در {path} دور ریخته شد"
-fi = "Hylätty {count, plural, one {{count} rivi} other {{count} riviä}} tiedostossa {path}"
-fil = "Itinapon ang {count, plural, one {{count} linya} other {{count} linya}} sa {path}"
-fr = "Abandon de {count, plural, one {{count} ligne} other {{count} lignes}} dans {path}"
-he = "בוטלו שינויים ב־{count, plural, one {{count} שורה} other {{count} שורות}} בנתיב {path}"
-hi = "{path} में {count, plural, one {{count} पंक्ति त्याग दी गई} other {{count} पंक्तियाँ त्याग दी गईं}}"
-hr = "U datoteci {path} {count, plural, one {{count} redak je odbačen} few {{count} retka su odbačena} other {{count} redaka je odbačeno}}"
-hu = "{count, plural, one {{count} sor} other {{count} sor}} módosításai elvetve ebben a fájlban: {path}"
-id = "{count, plural, other {{count} baris}} di {path} dibuang"
-it = "Scartate le modifiche a {count, plural, one {{count} riga} other {{count} righe}} in {path}"
-ja = "{path} の{count, plural, other {{count} 行}}の変更を破棄しました"
-kk = "{path} файлындағы {count, plural, one {{count} жолдың} other {{count} жолдың}} өзгерісі жойылды"
-ko = "{path}에서 {count, plural, other {{count}줄}}의 변경 사항을 폐기했습니다."
-lt = "Atmesti {count, plural, one {{count} eilutės} few {{count} eilučių} many {{count} eilutės} other {{count} eilučių}} pakeitimai ({path})"
-ms = "{count, plural, other {{count} baris}} dalam {path} dibuang"
-nb = "Forkastet {count, plural, one {{count} linje} other {{count} linjer}} i {path}"
-nl = "{count, plural, one {{count} regel} other {{count} regels}} in {path} verworpen"
-pl = "Odrzucono {count, plural, one {{count} linię} few {{count} linie} many {{count} linii} other {{count} linii}} w {path}"
-pt-BR = "Descarte de {count, plural, one {{count} linha} other {{count} linhas}} em {path} concluído"
-pt-PT = "Descarte de {count, plural, one {{count} linha} other {{count} linhas}} em {path} concluído"
-ro = "S-a renunțat la modificările din {count, plural, one {{count} linie} few {{count} linii} other {{count} de linii}} din {path}"
-ru = "В {path} отменены изменения в {count, plural, one {{count} строке} few {{count} строках} many {{count} строках} other {{count} строки}}"
-si = "{path} හි {count, plural, one {පේළි {count}ක්} other {පේළි {count}ක්}} ඉවත දැමුවා"
-sk = "V súbore {path} sa zahodilo {count, plural, one {{count} riadok} few {{count} riadky} many {{count} riadka} other {{count} riadkov}}"
-sr = "Одбачено је {count, plural, one {{count} ред} few {{count} реда} other {{count} редова}} у датотеци {path}"
-sv = "Kasserade {count, plural, one {{count} rad} other {{count} rader}} i {path}"
-th = "ทิ้งการเปลี่ยนแปลง {count, plural, other {{count} บรรทัด}} ใน {path} แล้ว"
-tr = "{path} içindeki {count, plural, one {{count} satırdan} other {{count} satırdan}} vazgeçildi"
-uk = "Відкинуто зміни у файлі {path}: {count, plural, one {{count} рядок} few {{count} рядки} many {{count} рядків} other {{count} рядка}}"
-ur = "{path} میں {count, plural, one {{count} سطر} other {{count} سطریں}} ضائع کر دی گئیں"
-vi = "Đã hủy bỏ {count, plural, other {{count} dòng}} trong {path}"
-zh-Hans = "已丢弃 {path} 中 {count, plural, other {{count} 行}}的更改"
-zh-Hant = "已丟棄 {path} 中 {count, plural, other {{count} 行}}的更改"
-
 [outcome.fast-forward-current]
 en = "Fast-forward: already up to date"
 ar = "التقديم المباشر: الحالة محدّثة بالفعل"
@@ -11427,3 +11382,597 @@ ur = "خالی جگہیں نظر انداز کریں"
 vi = "Bỏ qua khoảng trắng"
 zh-Hans = "忽略空白"
 zh-Hant = "忽略空白"
+
+[undo.preview-head]
+en = "{redo, select, true {Redo {name} ({target})} other {Undo {name} ({target})}}"
+
+[undo.preview-head-plain]
+en = "{redo, select, true {Redo {name}} other {Undo {name}}}"
+
+[undo.preview-checkout]
+en = "{redo, select, true {Redo checkout {target}} other {Undo checkout {target}}}"
+
+[undo.preview-create-branch]
+en = "{redo, select, true {Redo create branch {branch}} other {Undo create branch {branch}}}"
+
+[undo.preview-delete-branch]
+en = "{redo, select, true {Redo delete branch {branch}} other {Undo delete branch {branch}}}"
+
+[undo.preview-delete-branches]
+en = "{redo, select, true {Redo delete {count} branches} other {Undo delete {count} branches}}"
+
+[undo.preview-rename]
+en = "{redo, select, true {Redo rename {from} → {to}} other {Undo rename {from} → {to}}}"
+
+[op.submodule-use-head]
+en = "Update submodule"
+
+[outcome.submodule-use-head]
+en = "Updated submodule {path}"
+
+[op.cherry-pick-many]
+en = "Cherry-picking {count, plural, one {{count} commit} other {{count} commits}}"
+
+[op.squash]
+en = "Squashing commits"
+
+[outcome.squashed]
+en = "Squashed into {id}"
+
+[error.squash-requires-head]
+en = "Only a contiguous chain of commits ending at HEAD can be squashed"
+
+[error.squash-requires-clean]
+en = "Commit or stash working tree changes before squashing"
+
+[error.squash-requires-parent]
+en = "The oldest selected commit has no parent to squash onto"
+
+[error.empty-trust-path]
+en = "Repository path is empty"
+
+[error.invalid-trust-path]
+en = "Repository path must be a valid absolute path"
+
+[error.trust-remote-unsupported]
+en = "Cannot update safe.directory on a remote host"
+
+[op.initial-commit]
+en = "Create initial commit"
+
+[op.maintenance]
+en = "Run repository maintenance"
+
+[outcome.maintenance-finished]
+en = "Repository maintenance complete"
+
+[outcome.trusted-repo]
+en = "Added repository to safe.directory"
+
+[repo.trust-failed]
+en = "Could not trust repository"
+
+[error.invalid-auth-input]
+en = "Credentials and passphrases cannot contain line breaks"
+
+[error.empty-rebase-plan]
+en = "Interactive rebase plan has no commits to apply"
+
+[error.invalid-rebase-plan]
+en = "Invalid interactive rebase plan"
+
+[error.rebase-head-moved]
+en = "HEAD changed since the interactive rebase plan was prepared"
+
+[error.cherry-pick-merge-commit]
+en = "Cannot interactive cherry-pick merge commit {id}"
+
+[error.rebase-too-many-commits]
+en = "Interactive rebase is limited to {max} commits at a time"
+
+[error.reword-not-ancestor]
+en = "Only commits on the current branch history can be reworded"
+
+[error.reword-merge-history]
+en = "Cannot reword a merge commit or a commit with merge commits above it"
+
+[op.reword-commit]
+en = "Reword {id}"
+
+[op.interactive-rebase]
+en = "Interactive rebase"
+
+[op.interactive-cherry-pick]
+en = "Interactive cherry-pick"
+
+[outcome.reworded-commit]
+en = "Reworded commit {id}"
+
+[outcome.interactive-rebase]
+en = "Rebased {count, plural, one {{count} commit} other {{count} commits}}"
+
+[outcome.interactive-cherry-pick]
+en = "Cherry-picked {count, plural, one {{count} commit} other {{count} commits}}"
+
+[repo.rebase-no-commits]
+en = "No commits to rebase in that range"
+
+[repo.rebase-load-failed]
+en = "Could not load commits for interactive rebase"
+
+[repo.rebase-step-failed]
+en = "Updating rebase steps failed"
+
+[error.not-conflicted]
+en = "{path} has no unresolved merge conflict"
+
+[error.skip-requires-rebase]
+en = "Skip commit is only available during a rebase"
+
+[error.empty-merge-tool]
+en = "External merge tool command is empty"
+
+[error.merge-tool-not-found]
+en = "Could not launch merge tool \"{tool}\": {error}"
+
+[error.merge-tool-failed]
+en = "Merge tool \"{tool}\" exited with an error"
+
+[error.merge-cannot-save-conflicts]
+en = "Select side A or B before saving this conflict"
+
+[error.merge-mixed-binary-text]
+en = "Mixed binary and text conflicts cannot be merged in-app"
+
+[merge.applied-patch-or-stash]
+en = "Applied patch or stash"
+
+[merge.commit-on-branch]
+en = "Commit {sha} on {branch}"
+
+[merge.commit-sha]
+en = "Commit {sha}"
+
+[merge.save-failed]
+en = "Could not save conflict resolution"
+
+[op.skip]
+en = "Skipping commit"
+
+[op.save-conflict]
+en = "Saving {path}"
+
+[op.resolve-conflict]
+en = "Resolving {path}"
+
+[op.mark-all-resolved]
+en = "Marking conflicts resolved"
+
+[outcome.skipped-commit]
+en = "Skipped commit"
+
+[outcome.resolved-conflict]
+en = "Resolved {path}"
+
+[outcome.saved-conflict]
+en = "Saved {path}"
+
+[outcome.deleted-conflict]
+en = "Deleted {path}"
+
+[outcome.no-conflicts-to-resolve]
+en = "No conflicted files to mark resolved"
+
+[outcome.marked-all-resolved]
+en = "Marked {count} conflicted files resolved"
+
+[outcome.merge-tool-unchanged]
+en = "Merge tool exited without changes to {path}"
+
+[op.stash-drop-many]
+en = "Dropping {count, plural, one {{count} stash} other {{count} stashes}}"
+
+[op.push-branch]
+en = "Pushing {branch} to {remote}"
+
+[outcome.dropped-stashes]
+en = "Dropped {count, plural, one {{count} stash} other {{count} stashes}}"
+
+[pull-mode.merge]
+en = "Pull (merge)"
+
+[error.invalid-depth]
+en = "Depth must be at least 1"
+
+[error.empty-submodule-url]
+en = "Submodule URL is empty"
+
+[repo.nothing-to-stash]
+en = "Nothing to stash"
+
+[op.stash-files]
+en = "Stashing {count} files…"
+
+[op.deepen]
+en = "Deepening shallow clone by {count} commits…"
+
+[op.unshallow]
+en = "Unshallowing repository…"
+
+[op.submodule-add]
+en = "Adding submodule {path}…"
+
+[op.submodule-init]
+en = "Initializing submodules…"
+
+[op.submodule-update]
+en = "Updating submodules…"
+
+[op.submodule-sync]
+en = "Syncing submodules…"
+
+[op.worktree-add]
+en = "Adding worktree…"
+
+[op.worktree-lock]
+en = "Locking worktree…"
+
+[op.worktree-unlock]
+en = "Unlocking worktree…"
+
+[op.worktree-prune]
+en = "Pruning worktrees…"
+
+[op.worktree-remove]
+en = "Removing worktree…"
+
+[outcome.stashed-files]
+en = "Stashed {count, plural, one {{count} file} other {{count} files}}"
+
+[outcome.deepened]
+en = "Deepened history by {count, plural, one {{count} commit} other {{count} commits}}"
+
+[outcome.unshallowed]
+en = "Converted repository to full history"
+
+[outcome.submodule-added]
+en = "Added submodule {path}"
+
+[outcome.submodule-inited]
+en = "Initialized submodules"
+
+[outcome.submodule-updated]
+en = "Updated submodules"
+
+[outcome.submodule-synced]
+en = "Synced submodule URLs"
+
+[outcome.worktree-added]
+en = "Added worktree {path}"
+
+[outcome.worktree-locked]
+en = "Locked worktree {path}"
+
+[outcome.worktree-unlocked]
+en = "Unlocked worktree {path}"
+
+[outcome.worktree-pruned]
+en = "Pruned stale worktrees"
+
+[outcome.worktree-removed]
+en = "Removed worktree {path}"
+
+[diagnostics.wsl-from-windows]
+en = "Repository is stored inside WSL and opened from Windows; cross-filesystem git operations are slow. Move the repo to a native Windows drive or open it from WSL."
+
+[diagnostics.windows-from-wsl]
+en = "Repository is on a Windows drive (/mnt/…) accessed from WSL; cross-filesystem git operations are slow. Clone it inside the Linux filesystem (e.g. ~/…) for native speed."
+
+[diagnostics.ssh-forge-missing-user]
+en = "SSH URL for {host} omits a username; most Git hosts expect `git@{host}`."
+
+[diagnostics.ssh-missing-user]
+en = "SSH URL omits a username; SSH will use your local username or the User entry for `{host}` in ~/.ssh/config."
+
+[diagnostics.ssh-forge-wrong-user]
+en = "Using SSH user `{user}` with {host}; hosted Git forges usually require `git@{host}`."
+
+[diagnostics.ssh-config-alias]
+en = "Host `{host}` looks like an SSH config alias; verify its HostName and IdentityFile in ~/.ssh/config."
+
+[record.discard-file]
+en = "{redo, select, true {Redid discard {path}} other {Undid discard {path}}}"
+
+[record.discard-files]
+en = "{redo, select, true {Redid discard {count} files} other {Undid discard {count} files}}"
+
+[undo.preview-discard-file]
+en = "{redo, select, true {Redo discard {path}} other {Undo discard {path}}}"
+
+[undo.preview-discard-files]
+en = "{redo, select, true {Redo discard {count} files} other {Undo discard {count} files}}"
+
+[error.unknown-tag]
+en = "Tag {name} not found"
+
+[error.empty-tag-message]
+en = "Tag message is empty"
+
+[error.empty-stash-message]
+en = "Stash message is empty"
+
+[error.drop-not-ancestor]
+en = "Can only drop commits on the current branch"
+
+[error.drop-merge-history]
+en = "Cannot drop commits across merge history"
+
+[error.drop-requires-parent]
+en = "Cannot drop the root commit"
+
+[error.invalid-undo-stash]
+en = "Invalid undo stash reference"
+
+[outcome.auto-stash-pop-conflict]
+en = "Auto-stashed changes conflicted on restore and remain in {entry}."
+
+[outcome.auto-stash-kept]
+en = "Auto-stashed changes were kept in {entry}."
+
+[outcome.fetched-remote]
+en = "Fetched {remote}"
+
+[outcome.edited-remote]
+en = "Updated remote {name}"
+
+[outcome.set-upstream]
+en = "Set upstream of {branch} to {upstream}"
+
+[outcome.unset-upstream]
+en = "Unset upstream of {branch}"
+
+[outcome.deleted-branch-both]
+en = "Deleted {name} locally and on {remote}"
+
+[outcome.pushed-tag-all]
+en = "Pushed tag {name} to {count, plural, one {{count} remote} other {{count} remotes}}"
+
+[outcome.deleted-tag-remote]
+en = "Deleted tag {name} on {remote}"
+
+[outcome.deleted-tag-all-remotes]
+en = "Deleted tag {name} on {count, plural, one {{count} remote} other {{count} remotes}}"
+
+[outcome.annotated-tag]
+en = "Annotated tag {name}"
+
+[outcome.edited-stash-message]
+en = "Updated message for {entry}"
+
+[outcome.created-branch-from-stash]
+en = "Created branch {name} from {entry}"
+
+[outcome.dropped-commits]
+en = "Dropped {count, plural, one {{count} commit} other {{count} commits}}"
+
+[outcome.submodule-discarded]
+en = "Discarded changes in submodule {path}"
+
+[outcome.submodule-removed]
+en = "Removed submodule {path}"
+
+[outcome.worktree-removed-with-branch]
+en = "Removed worktree {path} and deleted branch {branch}"
+
+[outcome.worktree-removed-with-branch-remote]
+en = "Removed worktree {path} and deleted branch {branch} locally and on {remote}"
+
+[outcome.applied-patch]
+en = "Applied patch {path}"
+
+[outcome.deleted-files]
+en = "Deleted {count, plural, one {{count} file} other {{count} files}}"
+
+[outcome.ignored-many]
+en = "Added {count, plural, one {{count} pattern} other {{count} patterns}} to .gitignore"
+
+[outcome.already-ignored-many]
+en = "All patterns are already in .gitignore"
+
+[op.worktree-remove-with-branch]
+en = "Removing worktree and branch {branch}…"
+
+[op.fetch-remote]
+en = "Fetching {remote}…"
+
+[op.edit-remote]
+en = "Updating remote {name}…"
+
+[op.set-upstream]
+en = "Setting upstream for {branch}…"
+
+[op.unset-upstream]
+en = "Unsetting upstream for {branch}…"
+
+[op.delete-branch-both]
+en = "Deleting {name} locally and on {remote}…"
+
+[op.push-tag-all]
+en = "Pushing tag {name} to all remotes…"
+
+[op.delete-tag-remote]
+en = "Deleting tag {name} on {remote}…"
+
+[op.delete-tag-all-remotes]
+en = "Deleting tag {name} on all remotes…"
+
+[op.annotate-tag]
+en = "Annotating tag {name}…"
+
+[op.edit-stash-message]
+en = "Updating stash message…"
+
+[op.create-branch-from-stash]
+en = "Creating branch {name} from stash…"
+
+[op.drop-commits]
+en = "Dropping {count, plural, one {{count} commit} other {{count} commits}}…"
+
+[op.submodule-discard]
+en = "Discarding submodule {path}…"
+
+[op.submodule-remove]
+en = "Removing submodule {path}…"
+
+[op.apply-patch]
+en = "Applying patch…"
+
+[op.delete-files]
+en = "Deleting {count, plural, one {{count} file} other {{count} files}}…"
+
+[op.ignore-many]
+en = "Updating .gitignore…"
+
+[outcome.discarded-files-no-undo]
+en = "Discarded changes in {count, plural, one {{count} file} other {{count} files}} (cannot be undone)"
+
+[error.conflict-markers-remain]
+en = "Conflict markers remain in {count, plural, one {{path}} other {{count} files (starting with {path})}} — resolve them before staging"
+
+[outcome.discarded-lines-no-undo]
+en = "Discarded {count, plural, one {{count} line} other {{count} lines}} in {path} (cannot be undone)"
+
+[outcome.restored-file]
+en = "Restored {path} from {id}"
+
+[outcome.restored-files]
+en = "Restored {count, plural, one {{count} file} other {{count} files}} from {id}"
+
+[outcome.marked-conflicted]
+en = "Marked {path} conflicted"
+
+[outcome.marked-conflicted-many]
+en = "Marked {count, plural, one {{count} file} other {{count} files}} conflicted"
+
+[outcome.submodule-url-updated]
+en = "Updated the URL of submodule {path}"
+
+[outcome.submodule-committed]
+en = "Committed submodule {path}"
+
+[error.changes-in-the-way]
+en = "Uncommitted changes are in the way. Commit, stash or discard them first.\n{error}"
+
+[error.partly-staged]
+en = "{path} has staged and unstaged changes, and the staged version would be lost. Commit, stash or unstage it first."
+
+[error.unresolved-conflict]
+en = "{path} still has a conflict. Resolve it first."
+
+[error.undo-during-operation]
+en = "A merge, rebase, cherry-pick or revert is in progress. Finish or abort it first."
+
+[error.undo-moved-head]
+en = "HEAD moved since this change, so undoing or redoing it could lose commits. Use Reset to move the branch."
+
+[error.undo-discard-changed]
+en = "{path} changed since it was discarded, and undoing would overwrite it. The discarded version is in commit {id}."
+
+[error.redo-discard-changed]
+en = "The files changed since the discard was undone. Discard them again instead."
+
+[error.nested-repository]
+en = "{path} holds another Git repository. Delete it yourself if you no longer need it."
+
+[error.restore-over-changes]
+en = "{path} has uncommitted changes that restoring would overwrite. Commit, stash or discard them first."
+
+[error.invalid-ignore-pattern]
+en = "An ignore pattern must be one line"
+
+[error.commit-during-sequence]
+en = "More commits of this cherry-pick follow. Use Continue instead of Commit."
+
+[error.rebase-merge-history]
+en = "Cannot rebase interactively across a merge commit: the merge and how its conflicts were resolved would be lost"
+
+[error.squash-merge-history]
+en = "Cannot squash across a merge commit"
+
+[error.checked-out-elsewhere]
+en = "Branch {branch} is checked out in another worktree"
+
+[error.stash-gone]
+en = "That stash is no longer in the list"
+
+[error.multiline-stash-message]
+en = "A stash message must be one line"
+
+[error.folder-in-the-way]
+en = "A folder is in the place of {path}. Move it away first."
+
+[error.conflict-file-changed]
+en = "{path} changed on disk since the resolver opened it. Reopen the conflict to continue."
+
+[error.builtin-conflict-side]
+en = "{path} is a link, which the built-in Git cannot resolve. Choose a Git executable in the preferences."
+
+[error.diff-changed]
+en = "{path} changed since this diff was read. Nothing was done."
+
+[error.worktree-other-branch]
+en = "That is not a linked worktree with branch {branch} checked out"
+
+[error.worktree-locked]
+en = "The worktree is locked. Unlock it first."
+
+[error.worktree-dirty]
+en = "The worktree has uncommitted changes or untracked files"
+
+[error.invalid-submodule-url]
+en = "The submodule URL has invalid characters"
+
+[error.patch-not-a-file]
+en = "{path} is not a file"
+
+[error.patch-too-large]
+en = "{path} is larger than {max} MiB"
+
+[op.merge-into]
+en = "Merging {source} into {target}"
+
+[op.restore-file]
+en = "Restoring {path}"
+
+[op.restore-files]
+en = "Restoring {count, plural, one {{count} file} other {{count} files}}"
+
+[op.mark-conflicted-file]
+en = "Marking {path} conflicted"
+
+[op.mark-conflicted]
+en = "Marking {count, plural, one {{count} file} other {{count} files}} conflicted"
+
+[op.submodule-edit-url]
+en = "Changing the URL of submodule {path}"
+
+[op.submodule-commit]
+en = "Committing submodule {path}"
+
+[error.merge-unencodable]
+en = "The text has characters this file's encoding cannot store"
+
+[merge.picks-outdated]
+en = "{path} has another conflict now"
+
+[merge.picks-outdated-detail]
+en = "The unsaved choices made for the earlier one no longer fit and were dropped"
+
+[repo.rebase-outdated]
+en = "The rebase plan was closed"
+
+[repo.rebase-outdated-detail]
+en = "The branch moved, so the plan no longer matches its commits"
+
+[repo.load-blame-failed]
+en = "Could not load blame"

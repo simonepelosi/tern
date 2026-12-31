@@ -404,11 +404,16 @@ impl Screen {
 		let mut at = 0;
 		while at < text.len() {
 			let tail = &text[at..];
-			let (c, width) = if at == 0 {
-				first
+			let (c, width, c_len) = if at == 0 {
+				(first.0, first.1, first.0.len_utf8())
 			} else {
-				let c = tail.chars().next().expect("nonempty text");
-				(c, usize::from(simple_width(c)))
+				let b0 = tail.as_bytes()[0];
+				if is_printable_ascii(b0) {
+					(char::from(b0), 1, 1)
+				} else {
+					let c = tail.chars().next().expect("nonempty text");
+					(c, usize::from(simple_width(c)), c.len_utf8())
+				}
 			};
 			if width == 0 {
 				break;
@@ -425,8 +430,11 @@ impl Screen {
 			}
 			let (row, col) = (self.cursor.row, self.cursor.col);
 			let (style, link) = (self.cursor.style, self.vt.active_link);
-			let clusters =
-				self.grid[row].write_clusters(col, cols, tail, Cell::text(c, style, link), width);
+			let clusters = if next_may_start_neutral_mark(&tail[c_len..]) {
+				self.grid[row].write_clusters(col, cols, tail, Cell::text(c, style, link), width)
+			} else {
+				None
+			};
 			let marked = clusters.is_some();
 			let filled = clusters
 				.unwrap_or_else(|| self.grid[row].write_text(col, cols, tail.as_bytes(), style, link));
@@ -435,7 +443,7 @@ impl Screen {
 				self.write_new_cell(c, width as u8, state);
 				state.start_cell(c);
 				state.ascii = c.is_ascii() && is_printable_ascii(c as u8);
-				at += c.len_utf8();
+				at += c_len;
 				continue;
 			}
 			at += filled.bytes;
@@ -1375,6 +1383,27 @@ impl SizeCommand {
 			}
 		}
 		Some(command)
+	}
+}
+
+/// Whether `rest` starts with a character that could attach to a preceding
+/// simple base inside [`Line::write_clusters`], i.e. a width-neutral
+/// zero-width mark ([`width_neutral`]). Rejects empty tails, ASCII, and
+/// UTF-8 lead bytes whose entire BMP range has non-zero width without
+/// decoding or calling `other_marks` / `xutf::Cluster::new`.
+#[inline]
+fn next_may_start_neutral_mark(rest: &str) -> bool {
+	let Some(&b0) = rest.as_bytes().first() else {
+		return false;
+	};
+	match b0 {
+		0x20..=0x7e | 0xc3..=0xcb | 0xce..=0xd1 | 0xd3..=0xd5 | 0xda | 0xe3..=0xe9 | 0xeb..=0xee => {
+			false
+		},
+		// Combining Diacritical Marks (U+0300..=U+036F).
+		0xcc => true,
+		0xcd if rest.as_bytes().get(1).is_some_and(|&b1| b1 <= 0xaf) => true,
+		_ => rest.chars().next().is_some_and(width_neutral),
 	}
 }
 
@@ -2814,5 +2843,47 @@ mod tests {
 		goto(&mut s, 0, 0);
 		s.feed(b"\rx");
 		assert_eq!(block_line(&s, 0), "x\0\0\0\0\0");
+	}
+
+	#[test]
+	fn neutral_mark_filter_never_misses_bmp_marks_and_matches_scalar() {
+		let mut buf = [0u8; char::MAX_LEN_UTF8];
+		for cp in 0..=0xffffu32 {
+			let Some(ch) = char::from_u32(cp) else {
+				continue;
+			};
+			if width_neutral(ch) {
+				let s = ch.encode_utf8(&mut buf);
+				assert!(
+					next_may_start_neutral_mark(s),
+					"U+{cp:04X} is width_neutral and must not be filtered out"
+				);
+			}
+		}
+		for ch in ['\u{101fd}', '\u{e0020}', '\u{e0100}'] {
+			let s = ch.encode_utf8(&mut buf);
+			assert!(next_may_start_neutral_mark(s));
+		}
+		assert!(!next_may_start_neutral_mark(""));
+		assert!(!next_may_start_neutral_mark("a"));
+		assert!(!next_may_start_neutral_mark("é"));
+		assert!(!next_may_start_neutral_mark("ж"));
+		assert!(!next_may_start_neutral_mark("中"));
+		assert!(!next_may_start_neutral_mark("→"));
+		assert!(!next_may_start_neutral_mark("🦀"));
+		assert!(!next_may_start_neutral_mark("\u{fe0f}"));
+		assert!(!next_may_start_neutral_mark("\u{fe0e}"));
+
+		// Plain non-ASCII UTF-8 mixed with combining marks, emoji ZWJ, flags,
+		// variation selectors, Hangul jamo, Indic conjuncts and CJK wide chars.
+		let mixed = concat!(
+			"café résumé naïve привет мир αβγδε →←↑↓ ─│┌┐ ",
+			"e\u{301} a\u{308} \u{627}\u{64b} ",
+			"👩\u{200d}👧 👨\u{200d}👩\u{200d}👧\u{200d}👦 ",
+			"🇩🇪🇺🇸 ❤\u{fe0f} 🙂\u{fe0e} ",
+			"\u{1100}\u{1161}\u{11a8} क\u{94d}ष 中文日本語가나다🦀",
+		);
+		assert_same_as_scalar(17, 6, &[mixed.as_bytes()]);
+		assert_same_as_scalar(80, 4, &[mixed.repeat(3).as_bytes()]);
 	}
 }

@@ -1879,8 +1879,16 @@ pub const WEB_VIEWS: stencil_window::WebViewPolicy = stencil_window::WebViewPoli
 /// `--dir` lacks its value, the directory does not resolve, or the file to
 /// open does not open.
 pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
-	stencil_secrets::boot(mode);
 	let headless = mode == Mode::Headless;
+	// Picking a window's store reads this executable's code signature on
+	// macOS, some 10 ms: beside the boot, which waits for it below. Nothing
+	// before that may ask for the store.
+	if cfg!(target_os = "macos") && !headless {
+		let _ = stencil_thread::Builder::new("secrets", stencil_thread::Qos::Interactive)
+			.spawn(move || stencil_secrets::boot(mode));
+	} else {
+		stencil_secrets::boot(mode);
+	}
 	// Listing the installed font families is a round trip to the font
 	// server: beside the boot, before the first text layout needs it.
 	#[cfg(target_os = "macos")]
@@ -1909,10 +1917,13 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	stencil_window::perf::launch_mark("settings");
 	// Headless runs (shots, goldens) highlight with the built-in grammars
 	// only, whatever the machine has in its syntax folder and plugins.
-	#[cfg(native)]
-	if !headless {
-		crate::syntaxes::install(&settings);
-	}
+	let installed = if headless {
+		None
+	} else {
+		// What is wrong with a plugin is said in the interface's language.
+		crate::i18n::init_locale(&settings.language);
+		crate::syntaxes::install(&settings)
+	};
 	// Grammar regexes compile off the UI thread while the window comes up,
 	// not on the first code block shown (omp's /copy picker).
 	#[cfg(native)]
@@ -1944,10 +1955,6 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 		stencil_screen::source::force_synthetic();
 		stencil_procs::force_synthetic();
 	}
-	// Windows integrates only when asked: a registration in place is kept
-	// current whatever the setting (Settings shows the registration).
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	let integrate = !headless && (cfg!(windows) || settings.desktop_integration);
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	let recovery = !headless && crate::launch_guard::recovering();
 	#[cfg(target_os = "macos")]
@@ -1980,18 +1987,18 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	if !headless && !recovery {
 		session.attach_daemon();
 	}
-	// A macOS Tern bundle links itself onto the shell's PATH; a packaged
-	// Linux Tern runs wherever its tarball was extracted; a packaged
-	// Windows Tern's updates skip the installer's registration.
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	if integrate {
-		crate::firstrun::integrate(crate::firstrun::Integration::Refresh);
-	}
 	#[cfg(not(hosts))]
 	if !headless {
 		session.remote_only();
 	}
-	let mut app = Tern::new(session);
+	if !headless {
+		// Waits for the thread above, and picks the store if that never ran.
+		stencil_secrets::boot(mode);
+	}
+	let mut app = Tern::unrendered(session, installed);
+	if headless {
+		app.render();
+	}
 	// The view built: the kit, its fonts and the plugins loaded.
 	stencil_window::perf::launch_mark("ui");
 	// Offscreen frames have no desktop behind them to show through (nor do
@@ -2032,6 +2039,9 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 		super::account::launch(&mut app);
 		// A desktop window manages omp once the user asks.
 		super::managed::launch(&mut app);
+		// Both start, with the updater, the report senders and the desktop
+		// integration, once the window takes input (`window::start_services`).
+		app.launch.services_due = true;
 	}
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	if recovery {

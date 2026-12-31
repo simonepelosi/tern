@@ -736,6 +736,7 @@ impl<'a> Here<'a> {
 		let notebook = super::notebook::focused(app).is_some();
 		// The scratch file editor takes keys before the pane it covers.
 		let draft = super::draft::focused(app);
+		let git_editor = super::git::editor::editor_focused(app);
 		Self {
 			plugin_block: crate::plugins::focused_block(app),
 			embed: app.is_embed(),
@@ -758,7 +759,7 @@ impl<'a> Here<'a> {
 			disasm: super::disasm::focused(app).is_some(),
 			screen: super::screen::focused(app),
 			draft,
-			editor: draft.or(file),
+			editor: draft.or(file).or_else(|| git_editor.then_some(Mode::Text)),
 			grid: app
 				.ui
 				.focused()
@@ -1809,9 +1810,14 @@ fn keydown_event(doc: &mut Document, ev: &mut Event) {
 	}
 	let mods = ev.mods;
 	let time = ev.time;
+	let repeat = ev.repeat;
 	// A key that only types re-renders nothing: [`keydown_app`] marks the
 	// window edited where the keymap or the chrome acted.
-	super::defer_tracked(doc, move |app| keydown_app(app, &press, mods, time));
+	super::defer_tracked(doc, move |app| {
+		app.input.key_repeat = repeat;
+		keydown_app(app, &press, mods, time);
+		app.input.key_repeat = false;
+	});
 }
 
 /// What the document keydown listener has the app do with `press`
@@ -1926,6 +1932,11 @@ pub(super) fn keyup_app(app: &mut Tern, mods: Modifiers, time: f64, up: Option<&
 	if matches!(up.key, OPTION) || !mods.alt {
 		super::pip::option(app, false);
 	}
+	if app.git.has_deferred_detail()
+		&& matches!(up.key, Key::Up | Key::Down | Key::Char('j' | 'k' | 'J' | 'K'))
+	{
+		super::git::flush_deferred_detail(app);
+	}
 	let keymap = keymap::current();
 	let (ran, after) = release(&keymap, &app.input.taps, up, time, |a| applies(app, a));
 	app.input.taps = after;
@@ -2021,6 +2032,9 @@ fn pressed(app: &mut Tern, action: Action) {
 			super::draft::close(app);
 			return;
 		}
+	}
+	if matches!(action, Action::Run(Command::ClosePane)) && git::close_layer(app) {
+		return;
 	}
 	run(app, action);
 }
