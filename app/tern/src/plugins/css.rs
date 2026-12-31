@@ -23,8 +23,23 @@ pub(crate) fn widget_styles(
 }
 
 /// What an unresolvable `url()` becomes: CSS's invalid URL, which loads
-/// nothing (the reason was logged here).
+/// nothing ([`resolve_urls`] logs the reason).
 const INVALID: &str = "about:invalid";
+
+/// Whether `url` stays as written: a `data:` URL or a `#fragment`, which name
+/// no file.
+fn stays(url: &str) -> bool {
+	url.starts_with('#') || stencil_encoding::data_url::strip_scheme(url).is_some()
+}
+
+/// `css` with every `url()` that [`resolve_urls`] would look up loading
+/// nothing. Borrowed when there is none, so the sheet installs as it is; asks
+/// nothing of the disk.
+pub fn without_files(css: &str) -> Cow<'_, str> {
+	stencil_ui::css::rewrite_urls(css, &mut |url| {
+		(!stays(url.trim())).then(|| String::from(INVALID))
+	})
+}
 
 /// Plugin `plugin`'s sheet `css` with every `url()` naming a file resolved
 /// to that file's absolute path inside `dir`, the plugin's directory
@@ -32,9 +47,10 @@ const INVALID: &str = "about:invalid";
 /// machine). `data:` URLs and `#fragment` references stay as written.
 /// Absolute paths, other schemes, `..` and links out of `dir` are refused, as
 /// are missing files: each becomes [`INVALID`], with one warning per URL.
+///
+/// With a `dir` it waits for the disk, so never call it on the UI thread then.
 pub fn resolve_urls<'a>(css: &'a str, plugin: &str, dir: Option<&Path>) -> Cow<'a, str> {
-	// Looked up for a sheet that names a file only: `tern.css` calls this on
-	// the UI thread.
+	// Looked up for a sheet that names a file only.
 	let root = LazyCell::new(|| dir.and_then(|d| dunce::canonicalize(d).ok()));
 	let mut warned = HashSet::new();
 	let mut refuse = |url: &str, why: &str| {
@@ -45,7 +61,7 @@ pub fn resolve_urls<'a>(css: &'a str, plugin: &str, dir: Option<&Path>) -> Cow<'
 	};
 	stencil_ui::css::rewrite_urls(css, &mut |url| {
 		let url = url.trim();
-		if url.starts_with('#') || stencil_encoding::data_url::strip_scheme(url).is_some() {
+		if stays(url) {
 			return None;
 		}
 		let Some(root) = &*root else {

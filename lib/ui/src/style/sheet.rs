@@ -2058,8 +2058,11 @@ impl Document {
 		};
 		let hosts: SmallVec<[NodeId; 4]> = filed
 			.iter()
-			.copied()
-			.filter(|&id| with_attribute_text(self.nodes[id].attr(attr), |v| v == Some(component)))
+			.filter(|&id| {
+				self.nodes.get(id).is_some_and(|node| {
+					with_attribute_text(node.attr(attr), |value| value == Some(component))
+				})
+			})
 			.collect();
 		self.styles.selection_cache.clear();
 		for host in hosts {

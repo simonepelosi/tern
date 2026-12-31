@@ -9316,6 +9316,7 @@ dependencies = [
  "bytemuck",
  "flume",
  "hashbrown 0.17.1",
+ "indexmap 2.14.2",
  "parking_lot",
  "serde",
  "slotmap",
@@ -10274,7 +10275,7 @@ dependencies = [
 
 [[package]]
 name = "tern-sdk"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "base64 0.23.1",
  "libc",

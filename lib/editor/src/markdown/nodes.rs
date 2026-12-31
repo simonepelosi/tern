@@ -620,7 +620,7 @@ pub(super) fn descendants_with(ui: &Document, root: NodeId, class: &str) -> Vec<
 }
 
 /// The first child of `parent` with `class`.
-fn child_with(ui: &Document, parent: NodeId, class: &str) -> Option<NodeId> {
+pub(super) fn child_with(ui: &Document, parent: NodeId, class: &str) -> Option<NodeId> {
 	ui.children(parent)
 		.iter()
 		.copied()

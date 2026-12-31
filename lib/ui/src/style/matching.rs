@@ -12,7 +12,7 @@ use hashbrown::{HashTable, hash_table::Entry};
 use smallvec::SmallVec;
 use stencil_hash::{FixedState, HashMap, HashSet};
 
-use super::elements::ElementIndex;
+use super::elements::{Carriers, ElementIndex};
 use crate::{
 	Atom, AttrValue, Document, ElementState, Node, NodeId, Nodes, Tag,
 	css::{
@@ -894,7 +894,7 @@ impl CompiledCompound {
 	/// ones of every alternative of an `:is()`. False, leaving `out` as it
 	/// was, when it names none or they are more than `most`.
 	fn carriers(&self, index: &ElementIndex, most: usize, out: &mut Vec<NodeId>) -> bool {
-		type Lists<'a> = SmallVec<[&'a [NodeId]; 4]>;
+		type Lists<'a> = SmallVec<[&'a Carriers; 4]>;
 		let count = |lists: &Lists<'_>| lists.iter().map(|list| list.len()).sum::<usize>();
 		if self.never {
 			return true;
@@ -925,7 +925,7 @@ impl CompiledCompound {
 		if let Some(lists) = fewest {
 			let few = count(&lists) <= most;
 			if few {
-				out.extend(lists.into_iter().flatten());
+				out.extend(lists.into_iter().flat_map(Carriers::iter));
 			}
 			return few;
 		}

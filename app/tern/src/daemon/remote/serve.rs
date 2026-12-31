@@ -71,6 +71,7 @@ use super::{
 	install, profile,
 	relay::{default_infra, user_agent},
 	service::Service,
+	user_keys::UserKeys,
 };
 use crate::daemon::identity::{self, sanitize};
 
@@ -101,16 +102,16 @@ enum Mode {
 	/// ([`crate::settings::Settings::share_sessions`]).
 	User {
 		/// The user.
-		account:    Account,
+		account: Account,
 		/// Who may act as them.
-		policy:     Policy,
-		/// Their `authorized_keys`.
-		authorized: PathBuf,
+		policy:  Policy,
+		/// The keys that log in.
+		keys:    UserKeys,
 		/// The service's state directory: its "Connect from mobile" offers
 		/// ([`pair`](super::pair)).
-		state:      PathBuf,
+		state:   PathBuf,
 		/// Where it connects for a login (`--access`'s `forward`).
-		forward:    Forward,
+		forward: Forward,
 	},
 	/// Root: any user the policy (re-read per connection) allows, through a
 	/// real login.
@@ -858,13 +859,10 @@ fn user_mode(args: &Args) -> Result<(Mode, PathBuf), String> {
 		},
 		None => (Policy::own_keys(&account.name), Forward::default()),
 	};
-	let authorized = args
-		.authorized_keys
-		.clone()
-		.unwrap_or_else(|| account.home.join(".ssh").join("authorized_keys"));
 	let dir = state_dir(true, args.state_dir.as_deref())
 		.ok_or("no config directory for the host key; pass --state-dir DIR")?;
-	Ok((Mode::User { account, policy, authorized, state: dir.clone(), forward }, dir))
+	let keys = UserKeys::new(args.authorized_keys.as_deref(), &account.home, Some(&dir));
+	Ok((Mode::User { account, policy, keys, state: dir.clone(), forward }, dir))
 }
 
 /// The system service `args` ask for, from its state directory and policy

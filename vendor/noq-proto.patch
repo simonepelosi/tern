@@ -22,6 +22,15 @@ and every datagram of the server's flight after its first as long again.
 Handshake packets now leave unpaced, within the anti-amplification limit and
 the congestion window. Drop it once upstream sends its initial window unpaced.
 
+A server that refused a ClientHello spanning two datagrams (any with a
+post-quantum key share) sent no CONNECTION_CLOSE: the refusal came with the
+second datagram, and a close went out only on a validated path, which a
+handshake has not reached. The dialer retransmitted its hello until its idle
+timeout instead of learning, say, that the server speaks none of its ALPNs.
+While the Initial keys exist the path is the original one, and the
+anti-amplification limit bounds the close. Backported from upstream #943; drop
+it on noq-proto 1.7.0, which has it.
+
 Reapply on a fresh copy of a newer noq-proto:
 `patch -p1 -d vendor/noq-proto < vendor/noq-proto.patch`.
 
@@ -87,3 +96,21 @@ Reapply on a fresh copy of a newer noq-proto:
                                  path.data = prev;
                                  self.set_loss_detection_timer(now, path_id);
                              }
+@@ -4511,11 +4538,16 @@
+             // schedule such a packet. We should also fix this some day. This makes us
+             // vulnerable to an attacker faking a migration at the right time and then we'd
+             // be unable to send the CONNECTION_CLOSE to the real remote.
++            //
++            // stencil patch (upstream #943): while the Initial keys exist no migration is
++            // possible, so an unvalidated path is the original one and the anti-amplification
++            // limit bounds the close.
+             if self
+                 .paths
+                 .get(&path_id)
+                 .map(|p| {
+-                    p.data.validated && p.data.network_path.is_probably_same_path(&network_path)
++                    (p.data.validated || self.crypto_state.has_keys(EncryptionLevel::Initial))
++                        && p.data.network_path.is_probably_same_path(&network_path)
+                 })
+                 .unwrap_or(false)
+             {

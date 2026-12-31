@@ -199,7 +199,7 @@ Tern for iPhone, iPad and Android drives your computer's sessions. On the
 computer, **Connect from mobile…** shows a pairing code to scan with the
 app; `tern remote pair` prints one in a terminal. See
 [Tern on iPhone, iPad and Android](../guides/mobile.md) for getting
-the app, pairing and adding hosts by address.
+the app, pairing, removing a phone and adding hosts by address.
 
 A paired computer reaches the phone while the app is closed: an agent that
 starts waiting for you sends a notification, and while agents work a Live

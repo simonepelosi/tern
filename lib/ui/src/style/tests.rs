@@ -6475,8 +6475,11 @@ fn a_component_types_first_mount_restyles_nothing_around_it() {
 	let detached = el(&mut doc, body, Tag::Div, "");
 	let away = el(&mut doc, detached, Tag::Span, "x");
 	doc.attach_component_sheets(detached, "chip", &[CHIP]);
+	let removed = el(&mut doc, body, Tag::Div, "");
+	doc.attach_component_sheets(removed, "chip", &[CHIP]);
 	restyle(&mut doc);
 	doc.detach(detached);
+	doc.remove(removed);
 	let restyled = restyled_by(&mut doc, |doc| {
 		crate::tree::NODE_WALKS.take();
 		assert!(doc.add_component_sheet("chip", &SKIN).is_empty());

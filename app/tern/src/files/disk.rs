@@ -425,27 +425,10 @@ fn replaceable(target: &Path, meta: &fs::Metadata) -> bool {
 /// (Windows: `ReplaceFileW` keeps its attributes and ACL).
 #[cfg(windows)]
 fn replaceable(target: &Path, meta: &fs::Metadata) -> bool {
-	!meta.permissions().readonly() && links(target).is_ok_and(|n| n == 1)
-}
-
-/// How many hard links `path` has.
-#[cfg(windows)]
-fn links(path: &Path) -> io::Result<u32> {
-	use std::os::windows::io::AsRawHandle as _;
-
-	use windows_sys::Win32::Storage::FileSystem::{
-		BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-	};
-	let file = File::open(path)?;
-	// SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid; the handle is
-	// open for the call and the struct outlives it.
-	unsafe {
-		let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-		if GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) == 0 {
-			return Err(io::Error::last_os_error());
-		}
-		Ok(info.nNumberOfLinks)
-	}
+	!meta.permissions().readonly()
+		&& File::open(target)
+			.and_then(|file| stencil_os::fs::links(&file))
+			.is_ok_and(|n| n == 1)
 }
 
 /// Writes `pieces` to `path` (see the [module docs](self)) and syncs it.

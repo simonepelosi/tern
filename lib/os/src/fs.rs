@@ -9,8 +9,9 @@
 //! make links as Windows needs them, file or directory links, and on
 //! Windows `junction` a folder link any user may make; the browser has no
 //! file system to link in. On Windows [`changed`] says when a file
-//! last changed, renames included, and [`owned_by_me`] whether a file is the
-//! user's to trust.
+//! last changed, renames included, [`owned_by_me`] whether a file is the
+//! user's to trust, and [`written_only_by_me`] whether its DACL also keeps
+//! others from writing it. [`links`] counts a file's names.
 
 use std::{
 	fs::{DirBuilder, File, OpenOptions},
@@ -87,13 +88,179 @@ pub fn changed(path: &Path) -> Option<std::time::SystemTime> {
 	file_time(ticks)
 }
 
+/// How many names (hard links) `file` has; 0 on Unix once all are removed.
+///
+/// # Errors
+/// When its metadata cannot be read.
+#[cfg(any(unix, windows))]
+pub fn links(file: &File) -> io::Result<u64> {
+	#[cfg(unix)]
+	{
+		Ok(std::os::unix::fs::MetadataExt::nlink(&file.metadata()?))
+	}
+	#[cfg(windows)]
+	{
+		use std::os::windows::io::AsRawHandle as _;
+
+		use windows_sys::Win32::Storage::FileSystem::{
+			BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+		};
+		// SAFETY: plain data, valid all zeroes.
+		let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+		// SAFETY: an open file's handle; `info` is writable and outlives the
+		// call.
+		if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(info.nNumberOfLinks.into())
+	}
+}
+
+/// A file's owner and DACL.
+#[cfg(windows)]
+struct Security {
+	/// What holds both, from `GetSecurityInfo`.
+	descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+	/// The owner, in `descriptor`.
+	owner:      windows_sys::Win32::Security::PSID,
+	/// The DACL, in `descriptor`; null when the file has none, which lets
+	/// everyone do everything.
+	dacl:       *mut windows_sys::Win32::Security::ACL,
+}
+
+#[cfg(windows)]
+impl Security {
+	/// `file`'s, which must be open for reading.
+	fn of(file: &File) -> io::Result<Self> {
+		use std::{os::windows::io::AsRawHandle as _, ptr};
+
+		use windows_sys::Win32::Security::{
+			Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+			DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+		};
+		let mut security = Self {
+			descriptor: ptr::null_mut(),
+			owner:      ptr::null_mut(),
+			dacl:       ptr::null_mut(),
+		};
+		// SAFETY: a live file handle with read access and out-parameters; the
+		// descriptor holds the owner and the DACL and is freed on drop.
+		let error = unsafe {
+			GetSecurityInfo(
+				file.as_raw_handle(),
+				SE_FILE_OBJECT,
+				OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+				&raw mut security.owner,
+				ptr::null_mut(),
+				&raw mut security.dacl,
+				ptr::null_mut(),
+				&raw mut security.descriptor,
+			)
+		};
+		if error == 0 {
+			Ok(security)
+		} else {
+			Err(io::Error::from_raw_os_error(error.cast_signed()))
+		}
+	}
+
+	/// Whether the owner is `me`, the administrators or the system.
+	fn trusted_owner(&self, me: &crate::sid::User) -> bool {
+		trusted(me, self.owner)
+	}
+
+	/// Whether the DACL lets nobody but `me`, the administrators, the system
+	/// and the file's owner write the file, or change who may. Denials are
+	/// not weighed: they only narrow what this finds.
+	fn written_only_by(&self, me: &crate::sid::User) -> io::Result<bool> {
+		use windows_sys::Win32::{
+			Foundation::{GENERIC_ALL, GENERIC_WRITE},
+			Security::{
+				ACCESS_ALLOWED_ACE, GetAce, INHERIT_ONLY_ACE, IsWellKnownSid, PSID,
+				WinCreatorOwnerRightsSid,
+			},
+			Storage::FileSystem::{FILE_APPEND_DATA, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER},
+		};
+
+		/// The rights that change the file's data or its security.
+		const WRITE: u32 =
+			FILE_WRITE_DATA | FILE_APPEND_DATA | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+		/// `ACCESS_ALLOWED_ACE_TYPE`, `ACCESS_ALLOWED_CALLBACK_ACE_TYPE`: a
+		/// mask, then a SID.
+		const ALLOWED: [u8; 2] = [0x0, 0x9];
+		/// The compound, object and callback object types that allow, whose SID
+		/// is elsewhere; files have none, so one is taken as someone else's.
+		const ALLOWED_OTHERWISE: [u8; 3] = [0x4, 0x5, 0xb];
+
+		if self.dacl.is_null() {
+			return Ok(false);
+		}
+		// SAFETY: a DACL in the live descriptor.
+		let count = unsafe { (*self.dacl).AceCount };
+		for index in 0..u32::from(count) {
+			let mut ace = std::ptr::null_mut();
+			// SAFETY: the live DACL, an index below its count, an
+			// out-parameter.
+			if unsafe { GetAce(self.dacl, index, &raw mut ace) } == 0 {
+				return Err(io::Error::last_os_error());
+			}
+			let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+			// SAFETY: every entry starts with this header.
+			let header = unsafe { (*ace).Header };
+			let plain = ALLOWED.contains(&header.AceType);
+			if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
+				|| !(plain || ALLOWED_OTHERWISE.contains(&header.AceType))
+			{
+				continue;
+			}
+			// SAFETY: in every type that allows, the mask follows the header.
+			if unsafe { (*ace).Mask } & WRITE == 0 {
+				continue;
+			}
+			// SAFETY: the address of a field in the live entry, read only for
+			// the types that have a SID there.
+			let sid: PSID = unsafe { &raw mut (*ace).SidStart }.cast();
+			// SAFETY: a valid SID, checked to be one by its entry's type.
+			let owner_rights = || unsafe { IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0 };
+			if !plain || !(trusted(me, sid) || owner_rights()) {
+				return Ok(false);
+			}
+		}
+		Ok(true)
+	}
+}
+
+#[cfg(windows)]
+impl Drop for Security {
+	fn drop(&mut self) {
+		// SAFETY: allocated by GetSecurityInfo (or null), freed once.
+		unsafe { windows_sys::Win32::Foundation::LocalFree(self.descriptor) };
+	}
+}
+
+/// Whether the valid `sid` is `me`, the administrators or the system, who
+/// could write anything of the user's anyway.
+#[cfg(windows)]
+fn trusted(me: &crate::sid::User, sid: windows_sys::Win32::Security::PSID) -> bool {
+	use windows_sys::Win32::Security::{
+		IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+	};
+	me.is(sid)
+		// SAFETY: a valid SID.
+		|| unsafe {
+			IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+				|| IsWellKnownSid(sid, WinLocalSystemSid) != 0
+		}
+}
+
 /// Whether `file` (opened for reading, a directory too) belongs to this
 /// user, the administrators or the system.
 ///
 /// The administrators and the system could write anything of the user's
 /// anyway; a file another user made is not the user's to trust. Its DACL is
-/// not examined: files under the user's profile inherit one that admits the
-/// user, the administrators and the system only.
+/// not examined ([`written_only_by_me`] does): files under the user's
+/// profile inherit one that admits the user, the administrators and the
+/// system only.
 ///
 /// Unix callers compare the owner's uid instead; Windows has no uid.
 ///
@@ -101,46 +268,22 @@ pub fn changed(path: &Path) -> Option<std::time::SystemTime> {
 /// When its owner or this process's user cannot be read.
 #[cfg(windows)]
 pub fn owned_by_me(file: &File) -> io::Result<bool> {
-	use std::{os::windows::io::AsRawHandle as _, ptr};
+	Ok(Security::of(file)?.trusted_owner(&crate::sid::User::current()?))
+}
 
-	use windows_sys::Win32::{
-		Foundation::LocalFree,
-		Security::{
-			Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-			IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, WinBuiltinAdministratorsSid,
-			WinLocalSystemSid,
-		},
-	};
-
+/// Whether `file` (opened for reading) is [`owned_by_me`] and its DACL lets
+/// nobody but this user, the administrators and the system write it or
+/// change its owner or DACL, wherever it is. Others may read it.
+///
+/// Unix callers use `strict::foreign_writers` instead.
+///
+/// # Errors
+/// When its owner, its DACL or this process's user cannot be read.
+#[cfg(windows)]
+pub fn written_only_by_me(file: &File) -> io::Result<bool> {
 	let me = crate::sid::User::current()?;
-	let mut owner: PSID = ptr::null_mut();
-	let mut descriptor = ptr::null_mut();
-	// SAFETY: a live file handle with read access and out-parameters; the
-	// descriptor holds `owner` and is freed below.
-	let error = unsafe {
-		GetSecurityInfo(
-			file.as_raw_handle(),
-			SE_FILE_OBJECT,
-			OWNER_SECURITY_INFORMATION,
-			&raw mut owner,
-			ptr::null_mut(),
-			ptr::null_mut(),
-			ptr::null_mut(),
-			&raw mut descriptor,
-		)
-	};
-	if error != 0 {
-		return Err(io::Error::from_raw_os_error(error.cast_signed()));
-	}
-	// SAFETY: `owner` points into the live descriptor.
-	let trusted = me.is(owner)
-		|| unsafe {
-			IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
-				|| IsWellKnownSid(owner, WinLocalSystemSid) != 0
-		};
-	// SAFETY: allocated by GetSecurityInfo, freed once.
-	unsafe { LocalFree(descriptor) };
-	Ok(trusted)
+	let security = Security::of(file)?;
+	Ok(security.trusted_owner(&me) && security.written_only_by(&me)?)
 }
 
 /// Opens `path` with `options` without following a link in its place.
@@ -339,7 +482,110 @@ pub fn copy_link(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(all(test, windows))]
 mod tests {
-	use super::{LinkTo, symlink};
+	use std::{
+		fs::{File, OpenOptions},
+		os::windows::ffi::OsStrExt as _,
+		path::Path,
+		ptr,
+	};
+
+	use windows_sys::Win32::Security::{
+		Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+		DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, SetFileSecurityW,
+	};
+
+	use super::{LinkTo, Security, owned_by_me, symlink, written_only_by_me};
+	use crate::sid::User;
+
+	/// `text`, NUL-terminated.
+	fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+		text.encode_wide().chain([0]).collect()
+	}
+
+	/// The DACL `sddl` spells, without an owner.
+	fn parse(sddl: &str) -> Security {
+		let mut security = Security {
+			descriptor: ptr::null_mut(),
+			owner:      ptr::null_mut(),
+			dacl:       ptr::null_mut(),
+		};
+		let (mut present, mut defaulted) = (0, 0);
+		// SAFETY: a NUL-terminated string and out-parameters; the DACL is in
+		// the descriptor, which `security` frees.
+		let parsed = unsafe {
+			ConvertStringSecurityDescriptorToSecurityDescriptorW(
+				wide(sddl.as_ref()).as_ptr(),
+				SDDL_REVISION_1,
+				&raw mut security.descriptor,
+				ptr::null_mut(),
+			) != 0
+				&& GetSecurityDescriptorDacl(
+					security.descriptor,
+					&raw mut present,
+					&raw mut security.dacl,
+					&raw mut defaulted,
+				) != 0
+		};
+		assert!(parsed, "{sddl}: {}", std::io::Error::last_os_error());
+		security
+	}
+
+	/// A DACL giving everything to me, the administrators and the system, and
+	/// what `more` says.
+	fn mine_and(more: &str) -> String {
+		let me = User::current().unwrap().sid_string().unwrap();
+		format!("D:P(A;;FA;;;{me})(A;;FA;;;BA)(A;;FA;;;SY){more}")
+	}
+
+	#[test]
+	fn a_dacl_that_lets_others_write_or_take_over_is_not_mine_alone() {
+		let me = User::current().unwrap();
+		for (more, expected) in [
+			("", true),
+			("(A;;FR;;;WD)", true),
+			// Nobody gains by a denial, an entry for what a folder would hold,
+			// or the owner's rights.
+			("(D;;FW;;;WD)", true),
+			("(A;OICIIO;FA;;;WD)", true),
+			("(A;;FA;;;S-1-3-4)", true),
+			("(A;;FW;;;WD)", false),
+			("(A;;FA;;;BU)", false),
+			("(A;;GA;;;AU)", false),
+			("(A;;WD;;;WD)", false),
+			("(A;;WO;;;WD)", false),
+		] {
+			assert_eq!(parse(&mine_and(more)).written_only_by(&me).unwrap(), expected, "{more}");
+		}
+		let mut none = parse(&mine_and(""));
+		none.dacl = ptr::null_mut();
+		assert!(!none.written_only_by(&me).unwrap(), "no DACL admits everyone");
+	}
+
+	#[test]
+	fn a_file_of_mine_is_written_only_by_me_until_its_dacl_lets_others() {
+		let path = std::env::temp_dir().join(format!("stencil-os-dacl-{}", std::process::id()));
+		File::create(&path).unwrap();
+		for (more, expected) in [("", true), ("(A;;FR;;;WD)", true), ("(A;;FW;;;WD)", false)] {
+			let dacl = mine_and(more);
+			let security = parse(&dacl);
+			// SAFETY: a NUL-terminated path and a live descriptor.
+			let set = unsafe {
+				SetFileSecurityW(
+					wide(path.as_os_str()).as_ptr(),
+					DACL_SECURITY_INFORMATION,
+					security.descriptor,
+				)
+			};
+			assert!(set != 0, "{dacl}: {}", std::io::Error::last_os_error());
+			// As pairing opens it, and as a login does.
+			for file in [OpenOptions::new().read(true).append(true).open(&path), File::open(&path)] {
+				let file = file.unwrap();
+				assert!(owned_by_me(&file).unwrap(), "{dacl}");
+				assert_eq!(written_only_by_me(&file).unwrap(), expected, "{dacl}");
+			}
+		}
+		std::fs::remove_file(&path).unwrap();
+	}
 
 	/// Without the privilege or Developer Mode Windows refuses with
 	/// `ERROR_PRIVILEGE_NOT_HELD`; with Developer Mode the link must be made.

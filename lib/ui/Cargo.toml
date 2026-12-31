@@ -33,6 +33,7 @@ accesskit.workspace = true
 bytemuck.workspace = true
 flume.workspace = true
 hashbrown.workspace = true
+indexmap.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, optional = true }
 slotmap.workspace = true

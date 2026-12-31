@@ -16,10 +16,11 @@
 //! A remote terminal may parse in the background instead
 //! ([`Terminal::parse_in_background`]): output pushed to its [`Inbox`]
 //! wakes a [`Job`] that parses between the owner's turns. Its dedicated
-//! worker sleeps between batches and retires after a quiet interval; a
+//! worker sleeps between batches and retires when the pane stays drained; a
 //! flooded pane neither queues work ahead of another nor holds a general
-//! pool thread. While the owner holds the lease the job parks, and the release
-//! resumes it; an owner asking for the screen while the job parses sleeps
+//! pool thread. While the owner holds the lease the worker parks without
+//! retiring, so release can wake it without starting a thread. An owner
+//! asking for the screen while the job parses sleeps
 //! until the chunk in hand is parsed ([`Job::hand_over`]). Whole turns stand
 //! in place of per-draw locks, so the screen keeps its plain references.
 //!
@@ -715,15 +716,18 @@ impl Job {
 		}
 	}
 
-	/// The owner's turn ended: a parked job parses on.
-	fn resume(self: &Arc<Self>) {
+	/// The owner's turn ended: wake the worker parked on its lease.
+	fn resume(&self) {
 		if self
 			.phase
 			.compare_exchange(PARKED, RUNNING, Ordering::SeqCst, Ordering::SeqCst)
 			.is_ok()
 		{
 			tracing::trace!("pty job resumed");
-			self.schedule();
+			// Serialize the notification with the worker checking the phase
+			// and going to sleep.
+			let _worker = self.worker.lock();
+			self.ready.notify_one();
 		}
 	}
 
@@ -733,7 +737,8 @@ impl Job {
 		match *worker {
 			Worker::Absent => {
 				let job = Arc::clone(self);
-				match Builder::new("term-mirror-parser", Qos::User).spawn(move || job.run()) {
+				match Builder::new("term-mirror-parser", Qos::User).spawn(move || job.run(WORKER_IDLE))
+				{
 					Ok(_) => *worker = Worker::Live,
 					Err(error) => {
 						*worker = Worker::Closed;
@@ -757,10 +762,10 @@ impl Job {
 		self.wake.wake();
 	}
 
-	/// Runs ready slices, sleeps during a lull, and gives the thread back
-	/// after sustained silence. A kick/resume publishes RUNNING before
-	/// taking `worker`: either this sees work or it is woken/started again.
-	fn run(&self) {
+	/// Runs ready slices and retires only after the pane has drained.
+	/// A kick/resume publishes RUNNING before taking `worker`: either this
+	/// sees work or it is woken/started again.
+	fn run(&self, idle: Duration) {
 		let mut pending: Option<PendingPrepared> = None;
 		let mut worker = self.worker.lock();
 		loop {
@@ -780,14 +785,16 @@ impl Job {
 				continue;
 			}
 
-			// A brief refill gap still belongs to the burst. Once it's over
-			// (or we've handed the screen to the owner), retain just the warm
-			// thread for a while, with no outstanding credit or screen lock.
-			let delay = if phase == SETTLING {
-				DRAIN_GRACE
-			} else {
-				WORKER_IDLE
-			};
+			if phase == PARKED {
+				// Pending work is not silence. Keep the worker until the
+				// owner releases the screen or closes the pane.
+				self.ready.wait(&mut worker);
+				continue;
+			}
+
+			// A brief refill gap still belongs to the burst. After it, keep
+			// the thread warm for a while with no credit or screen lock.
+			let delay = if phase == SETTLING { DRAIN_GRACE } else { idle };
 			let quiet = self.ready.wait_while_for(
 				&mut worker,
 				|w| *w == Worker::Live && self.phase.load(Ordering::Acquire) == phase,
@@ -796,8 +803,8 @@ impl Job {
 			if !quiet.timed_out() || *worker == Worker::Closed {
 				continue;
 			}
-			if phase != SETTLING {
-				if pending.is_none() && self.phase.load(Ordering::Acquire) == phase {
+			if phase == IDLE {
+				if self.phase.load(Ordering::Acquire) == IDLE {
 					*worker = Worker::Absent;
 					return;
 				}
@@ -980,7 +987,7 @@ mod tests {
 	use stencil_thread::{Builder, Qos, Wake};
 	use web_time::Instant;
 
-	use super::{IDLE, Lease, ParseTarget};
+	use super::{IDLE, Lease, ParseTarget, Worker};
 	use crate::{
 		Config, Event, Screen,
 		pty::{Inbox, Silent, SurfaceClock, Terminal},
@@ -1090,6 +1097,45 @@ mod tests {
 		drop(term);
 		assert!(!inbox.parses_in_background(), "a live worker must not keep its pane attached");
 		drop(resume);
+	}
+
+	#[test]
+	fn releasing_a_parked_parser_does_not_start_a_thread() {
+		let (report, reports) = flume::unbounded();
+		let inbox = Inbox::with_on_consumed(move |bytes, _| {
+			let _ = report.send((std::thread::current().id(), bytes));
+		});
+		let mut term = Terminal::remote(Screen::new(8, 1), Silent, &inbox);
+		term.parse_in_background(Wake::Noop);
+		let _ = term.screen();
+		let job = term.state.job.clone().unwrap();
+		*job.worker.lock() = Worker::Live;
+		inbox.push_output(Bytes::from_static(b"\x07"), 1);
+
+		let (retired, retirement) = flume::bounded(1);
+		let worker = Builder::new("test-parked-parser", Qos::User)
+			.spawn(move || {
+				job.run(Duration::ZERO);
+				let _ = retired.send(());
+			})
+			.unwrap();
+		let timeout = Duration::from_secs(5);
+		let id = worker.thread().id();
+		assert_eq!(reports.recv_timeout(timeout), Ok((id, 0)), "worker parked behind the owner");
+		// An immediate idle deadline gives a worker that treats PARKED as
+		// quiet a chance to exit before releasing the screen.
+		let _ = retirement.recv_timeout(Duration::from_millis(250));
+
+		term.release();
+		assert_eq!(
+			reports.recv_timeout(timeout),
+			Ok((id, 1)),
+			"the queued output must be parsed by the parked worker"
+		);
+		assert!(term.pump());
+		assert!(matches!(term.events()[..], [Event::Bell]));
+		assert_eq!(retirement.recv_timeout(timeout), Ok(()), "a quiet worker can still retire");
+		worker.join().unwrap();
 	}
 
 	/// When thread creation fails, the producer can keep relying on the

@@ -7348,6 +7348,49 @@ fn idle_job(daemon: &mut Daemon) -> process::Job {
 	job
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn scheduled_work_keeps_a_finished_chat_awake_until_due() {
+	let dir = tempfile::tempdir().unwrap();
+	let (wakeup, mut daemon, _window, _session) = sleepy_daemon(dir.path(), "exit 0");
+	let future = state::unix_now_ms() + 60_000;
+	let report = |daemon: &mut Daemon, ms| {
+		let pane = daemon.panes.get_mut(&7).unwrap();
+		pane
+			.term
+			.screen_mut()
+			.feed(format!("\x1b]7578;{ms}\x07").as_bytes());
+		assert!(answer(7, pane).0.is_empty(), "a deadline is not a status change");
+	};
+	let pane = daemon.panes.get_mut(&7).unwrap();
+	pane.term.screen_mut().feed(b"\x1b]7501;state=done\x07");
+	assert_eq!(answer(7, pane).0, [Event::StatusChanged {
+		pane:  7,
+		state: AttentionState::Finished,
+	}]);
+	let job = idle_job(&mut daemon);
+	let settings = daemon.defaults.hibernate.clone();
+
+	report(&mut daemon, future);
+	daemon.scan_idle_with(settings.clone());
+	assert!(daemon.panes[&7].sleep.is_awake() && job.alive());
+	assert_eq!(daemon.panes[&7].attention.state(), AttentionState::Finished);
+	assert!(daemon.can_sleep(7), "an explicit Hibernate pane is still allowed");
+
+	report(&mut daemon, 0);
+	assert!(daemon.sleep_candidate(7, false).is_ok(), "canceling clears the guard");
+	report(&mut daemon, future);
+	assert!(daemon.sleep_candidate(7, false).is_err(), "a new deadline restores the guard");
+	report(&mut daemon, 1);
+	idle_job(&mut daemon);
+	daemon.scan_idle_with(settings);
+	settle_sleep(&mut daemon, &wakeup);
+	assert!(
+		daemon.panes[&7].is_hibernated() && !job.alive(),
+		"the past deadline no longer blocks sleep"
+	);
+}
+
 /// An idle chat's rendering traffic must not keep its worker and heap alive.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]

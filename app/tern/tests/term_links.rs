@@ -72,6 +72,10 @@ impl Window {
 
 	/// The files open in blocks once every click had its time.
 	fn opened(&mut self) -> Vec<String> {
+		// A ⌘-click opens when its existence check answers, if that is within
+		// the click's window: settle it before the wait runs app time past that
+		// window faster than the check runs.
+		self.run("link-read");
 		let double_click = stencil_platform::double_click_time().as_millis();
 		self.run(&format!("wait {}", double_click + 600));
 		self.run("link-read");

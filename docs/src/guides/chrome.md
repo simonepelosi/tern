@@ -406,7 +406,7 @@ Two sources install style sheets into every window on the machine:
 | Source | Sheet name | When |
 | --- | --- | --- |
 | Manifest `styles` | `plugin:local:<id>:styles` | At load, before the window entry runs. The files are concatenated in order (at most 256 KiB in total). Works without a window entry, and stays when the window entry fails to load. |
-| `tern.css(name, source)` | `plugin:local:<id>:<name>` | When the call that made it returns: after the entry finishes loading, or after the handler that called it. |
+| `tern.css(name, source)` | `plugin:local:<id>:<name>` | When the call that made it returns: after the entry finishes loading, or after the handler that called it. One that names files waits for them ([Images](#images-url)). |
 
 `name` is ASCII letters, digits, `_` and `-`, and not `styles`; anything else
 raises `tern.css: bad name`. Calling `tern.css` again with the same name
@@ -498,6 +498,9 @@ the rule is in), such as `url(icons/ts.svg)` or `url('./icons/ts.svg')`.
 Tern resolves it when it installs the sheet, in manifest `styles` and
 `tern.css` sheets alike, and loads it once per image however many rules and
 rows use it, off the UI thread: the rows paint it once it has loaded.
+The files a `tern.css` sheet names are looked up off the UI thread too. Until
+they are found, a new sheet applies without them, and a replaced one stays as
+it was.
 
 - `background-image` paints SVG, PNG, JPEG, GIF, WebP, BMP, ICO and TIFF
   files (an animation's first frame), up to 4096 px a side. A raster's

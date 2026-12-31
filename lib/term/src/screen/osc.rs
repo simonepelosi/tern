@@ -5,7 +5,10 @@
 //! modules. Replies are framed with the terminator of the request that caused
 //! them ([`frame_reply`]) and queued in `Screen::replies`.
 
-use std::path::{Path, PathBuf};
+use std::{
+	num::NonZeroU64,
+	path::{Path, PathBuf},
+};
 
 use stencil_encoding::{base64::decode_python, percent};
 
@@ -87,6 +90,8 @@ impl Screen {
 			Some(7501) => self.program_status(payload, osc.data.len(), bell),
 			// OSC 7577: how to resume the program after a terminal restart.
 			Some(7577) => self.program_resume(payload, osc.data.len(), bell),
+			// OSC 7578: the program's next scheduled deadline.
+			Some(7578) => self.report_keep_awake_until(payload),
 			// OSC 5113: file transfers.
 			Some(5113) => self.transfer(payload),
 			// systemd's OSC 3008 context protocol: ignored, as in kitty.
@@ -222,10 +227,10 @@ impl Screen {
 		&self.host.status
 	}
 
-	/// The process attached to the terminal exited: its records go, but for
-	/// `done` and `error` ones, which wait to be seen (see
-	/// [`crate::status`]).
+	/// The attached process exited: discard its deadline and status
+	/// records except `done` and `error`, which wait to be seen.
 	pub fn program_exited(&mut self) {
+		self.host.keep_awake_until_ms = None;
 		self.change_status(Records::exited);
 	}
 
@@ -274,6 +279,23 @@ impl Screen {
 		let whole = b"\x1b]".len() + len + if bell { 1 } else { 2 };
 		if let Some(report) = self.host.resume.verify(body, whole) {
 			self.events.push(Event::Resume(report));
+		}
+	}
+
+	/// The program's reported deadline for inhibiting idle hibernation, in Unix
+	/// milliseconds.
+	#[must_use]
+	pub const fn keep_awake_until_ms(&self) -> Option<NonZeroU64> {
+		self.host.keep_awake_until_ms
+	}
+
+	/// OSC 7578: replace the deadline, or clear it with zero.
+	fn report_keep_awake_until(&mut self, body: &[u8]) {
+		if body.len() <= 20
+			&& body.first().is_some_and(u8::is_ascii_digit)
+			&& let Ok(ms) = str::from_utf8(body).unwrap_or_default().parse()
+		{
+			self.host.keep_awake_until_ms = NonZeroU64::new(ms);
 		}
 	}
 
@@ -618,6 +640,7 @@ impl Screen {
 				// Without a command line it may be the running program's own
 				// mark (omp prints one per message).
 				if params.is_some_and(|params| params.starts_with(b"cmdline")) {
+					self.host.keep_awake_until_ms = None;
 					self.host.status.command();
 				}
 				self.shell.command_running = true;
@@ -1532,6 +1555,25 @@ mod tests {
 				_ => None,
 			})
 			.collect()
+	}
+
+	#[test]
+	fn scheduled_deadline_survives_program_marks_but_not_the_next_command() {
+		let mut screen = Screen::new(20, 4);
+		osc(&mut screen, "\x1b]7578;1750000000000\x1b\\");
+		osc(&mut screen, "\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07");
+		for malformed in
+			["", "+1", "-1", "1.5", "1;2", "18446744073709551616", "000000000000000000000"]
+		{
+			osc(&mut screen, &format!("\x1b]7578;{malformed}\x07"));
+			assert_eq!(screen.keep_awake_until_ms().map(|ms| ms.get()), Some(1_750_000_000_000));
+		}
+		osc(&mut screen, "\x1b]133;C;cmdline_url=other\x07");
+		assert_eq!(screen.keep_awake_until_ms(), None, "the next job inherits no deadline");
+
+		osc(&mut screen, "\x1b]7578;1750000000000\x07");
+		screen.program_exited();
+		assert_eq!(screen.keep_awake_until_ms(), None, "the exiting job leaves no deadline");
 	}
 
 	#[test]

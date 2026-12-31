@@ -421,6 +421,9 @@ mod update;
 // Updating a host resolves its build from this machine.
 #[cfg(desktop)]
 mod upgrade;
+// Who logs in to a user's own service: authorized_keys and paired devices.
+#[cfg(desktop)]
+mod user_keys;
 #[cfg(all(unix, hosts))]
 mod utmp;
 

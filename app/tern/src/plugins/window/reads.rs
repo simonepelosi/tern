@@ -13,7 +13,7 @@ use tern_plugins::{
 	watch::Watcher,
 };
 
-use crate::{plugins, settings::Settings};
+use crate::{plugins, session::hosts::LOCAL, settings::Settings};
 
 /// Which plugins a reload replaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,9 +80,11 @@ pub(super) struct Half {
 	/// The package's sheets, then each UI entry's, confined to its mounts
 	/// (`[data-ui=<name>]`), with their `url()`s resolved: what the web tab
 	/// installs from the catalog (`view::plugins::sync_css`).
-	pub styles:  String,
+	pub styles:        String,
+	/// Its widgets' sheet, scoped to them and resolved alike, when it has one.
+	pub widget_styles: Option<String>,
 	/// What its window entry runs from, when it has one, or why it cannot.
-	pub sources: Option<Result<Sources, String>>,
+	pub sources:       Option<Result<Sources, String>>,
 }
 
 impl Half {
@@ -93,8 +95,15 @@ impl Half {
 			sheet.push_str(&bundle.styles);
 		}
 		Self {
-			styles:  plugins::css::resolve_urls(&sheet, package.id(), Some(&package.dir)).into_owned(),
-			sources: package
+			styles:        plugins::css::resolve_urls(&sheet, package.id(), Some(&package.dir))
+				.into_owned(),
+			widget_styles: plugins::css::widget_styles(
+				&package.widget_css,
+				package.id(),
+				LOCAL,
+				Some(&package.dir),
+			),
+			sources:       package
 				.manifest
 				.window
 				.as_deref()

@@ -1,8 +1,8 @@
 //! Whose accounts a login may act as and where their keys are: the served
-//! user in user mode; in system mode the password database and each user's
-//! own `authorized_keys`, as only they could have written it.
+//! user in user mode ([`UserKeys`]); in system mode the password database
+//! and each user's own `authorized_keys`, as only they could have written it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 #[cfg(unix)]
 use std::{
 	ffi::CStr,
@@ -10,21 +10,21 @@ use std::{
 	fs::File,
 	io::{self, Read as _},
 	os::{fd::FromRawFd as _, unix::ffi::OsStrExt as _},
+	path::Path,
 };
 
-use stencil_net::{
-	policy::{self, Policy, Privilege},
-	proof,
-};
+use stencil_net::policy::{self, Policy, Privilege};
+#[cfg(unix)]
+use stencil_net::proof;
 #[cfg(unix)]
 use stencil_os::strict;
 use stencil_os::user::Account;
 use stencil_sshkey::AuthorizedKey;
 
 use super::{Mode, Refusal, Server, connection::Authed};
-use crate::daemon::remote::access::Forward;
 #[cfg(unix)]
 use crate::daemon::remote::access::{self, Pam};
+use crate::daemon::remote::{access::Forward, user_keys::UserKeys};
 
 /// The largest `authorized_keys` read (system mode).
 #[cfg(unix)]
@@ -82,7 +82,7 @@ impl Server {
 	/// Where the accounts a login may act as, and their keys, come from.
 	pub(super) fn accounts(&self) -> Accounts<'_> {
 		match &self.mode {
-			Mode::User { account, authorized, .. } => Accounts::Served { account, authorized },
+			Mode::User { account, keys, .. } => Accounts::Served { account, keys },
 			#[cfg(unix)]
 			Mode::System { .. } => Accounts::System,
 		}
@@ -92,12 +92,12 @@ impl Server {
 /// Whose accounts and `authorized_keys` a login is checked against.
 #[derive(Clone, Copy)]
 pub(super) enum Accounts<'a> {
-	/// User mode: only the served account, and the file it names.
+	/// User mode: only the served account, and the keys of its service.
 	Served {
 		/// The account.
-		account:    &'a Account,
-		/// Its `authorized_keys`.
-		authorized: &'a Path,
+		account: &'a Account,
+		/// The keys.
+		keys:    &'a UserKeys,
 	},
 	/// System mode: the password database, and each user's own
 	/// `authorized_keys` (ignored, like sshd's `StrictModes`, when others
@@ -160,14 +160,14 @@ impl Accounts<'_> {
 	#[cfg_attr(windows, expect(unused_variables, reason = "only system mode looks in the home"))]
 	pub(super) fn authorized_path(self, account: &Account) -> PathBuf {
 		match self {
-			Self::Served { authorized, .. } => authorized.to_owned(),
+			Self::Served { keys, .. } => keys.authorized.clone(),
 			#[cfg(unix)]
 			Self::System => account.home.join(".ssh/authorized_keys"),
 		}
 	}
 
-	/// The `authorized_keys` entries whose keys may log in as `account`, or
-	/// why the file does not count.
+	/// The entries whose keys may log in as `account` (`authorized_keys`',
+	/// and in user mode the paired ones), or why the file does not count.
 	#[cfg_attr(
 		windows,
 		expect(
@@ -178,7 +178,7 @@ impl Accounts<'_> {
 	)]
 	pub(super) fn authorized_keys(self, account: &Account) -> Result<Vec<AuthorizedKey>, String> {
 		match self {
-			Self::Served { authorized, .. } => Ok(proof::ssh::authorized_keys(authorized)),
+			Self::Served { keys, .. } => Ok(keys.entries()),
 			#[cfg(unix)]
 			Self::System => owned_authorized_keys(&account.home, account.uid)
 				.map(|text| proof::ssh::parse_authorized_keys(&text)),
