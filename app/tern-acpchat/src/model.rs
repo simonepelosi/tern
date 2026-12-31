@@ -124,6 +124,62 @@ pub enum Entry {
 	/// never reach the agent, a copy or a stored session. `None` once a newer
 	/// card replaced it: it draws nothing, and no entry's index moves.
 	News(Option<Notes>),
+	/// A side question (`/btw`). For the user alone, like the release notes.
+	Aside(Box<Aside>),
+}
+
+/// How a side question went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AsideStatus {
+	/// Being answered.
+	Live,
+	/// Answered.
+	Done,
+	/// Stopped before its answer ended.
+	Stopped,
+	/// It couldn't be asked or answered, and why.
+	Failed(String),
+}
+
+/// A side question and its answer, shown where it was asked.
+#[derive(Clone, Debug)]
+pub struct Aside {
+	/// What the user asked.
+	pub question: String,
+	/// The answer so far (Markdown).
+	pub answer:   String,
+	/// The call it runs: its id and title.
+	pub call:     Option<(String, String)>,
+	/// A call came after the last text: the next one is its own paragraph.
+	pub split:    bool,
+	/// How it went.
+	pub status:   AsideStatus,
+	/// Folded to one line.
+	pub folded:   bool,
+}
+
+impl Aside {
+	/// `question`, just asked.
+	pub const fn new(question: String) -> Self {
+		Self {
+			question,
+			answer: String::new(),
+			call: None,
+			split: false,
+			status: AsideStatus::Live,
+			folded: false,
+		}
+	}
+
+	/// Appends `text` to the answer.
+	pub fn say(&mut self, text: &str) {
+		if std::mem::take(&mut self.split) && !self.answer.is_empty() {
+			self.answer.truncate(self.answer.trim_end().len());
+			self.answer.push_str("\n\n");
+		}
+		self.call = None;
+		self.answer.push_str(text);
+	}
 }
 
 /// A user prompt.
@@ -137,9 +193,15 @@ pub struct User {
 	pub blobs:       Vec<String>,
 	/// Resource links and embedded resources a replay carried, as chips.
 	pub attachments: Vec<Attachment>,
+	/// What went with the text, as sent or replayed: a rewind the agent can't
+	/// make brings it to a new session. Bounded across the chat, the older
+	/// ones going first.
+	pub files:       Vec<acp::ContentBlock>,
 	/// The replayed chunks' `messageId`: chunks of another id start another
 	/// card.
 	pub message:     Option<String>,
+	/// The id of the session cursor right before it, once the agent told.
+	pub cursor:      Option<String>,
 	/// When it was sent (wall-clock ms).
 	pub at:          u64,
 }
@@ -156,7 +218,16 @@ impl User {
 	/// A prompt of `text` with `images` images (counted, not shown), sent at
 	/// `at`.
 	pub const fn new(text: String, images: usize, at: u64) -> Self {
-		Self { text, images, blobs: Vec::new(), attachments: Vec::new(), message: None, at }
+		Self {
+			text,
+			images,
+			blobs: Vec::new(),
+			attachments: Vec::new(),
+			files: Vec::new(),
+			message: None,
+			cursor: None,
+			at,
+		}
 	}
 }
 
@@ -330,6 +401,8 @@ pub struct Turn {
 	/// The `messageId` of the last text or thought block: a chunk of another
 	/// id starts a new block.
 	pub message:     Option<String>,
+	/// The session cursor after what the agent did last when it told it.
+	pub cursor:      Option<ext::Cursor>,
 }
 
 impl Turn {
@@ -350,7 +423,35 @@ impl Turn {
 			source: None,
 			status_line: None,
 			message: None,
+			cursor: None,
 		}
+	}
+
+	/// Whether `anchor` is right after the last thing the agent did in the
+	/// turn.
+	pub fn ends_at(&self, anchor: &ext::Anchor) -> bool {
+		use ext::Anchor::{AfterCompaction, AfterMessage, AfterThought, AfterTool};
+		self.blocks.iter().rev().find_map(|block| match block {
+			Block::Text(_, id) => {
+				Some(matches!((id, anchor), (Some(id), AfterMessage(at)) if id == at))
+			},
+			Block::Thinking(_) => {
+				Some(matches!((&self.message, anchor), (Some(id), AfterThought(at)) if id == at))
+			},
+			Block::Tool(tool) => Some(matches!(anchor, AfterTool(at) if tool.id == *at)),
+			Block::Compaction(c) => Some(matches!(anchor, AfterCompaction(at) if c.id == *at)),
+			_ => None,
+		}) == Some(true)
+	}
+
+	/// Whether the turn made calls after its last message with an id.
+	pub fn calls_after_message(&self) -> bool {
+		self
+			.blocks
+			.iter()
+			.rev()
+			.take_while(|block| !matches!(block, Block::Text(_, Some(_))))
+			.any(|block| matches!(block, Block::Tool(_)))
 	}
 
 	/// The `messageId` of the turn's last text block that has one: where a

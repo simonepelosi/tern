@@ -68,6 +68,25 @@ fn key_row_missing_or_unusable_restores_the_built_in_keys() {
 }
 
 #[test]
+fn show_key_row_reads_its_choices_and_defaults_alone_on_an_unknown_one() {
+	for (word, choice) in [
+		("always", ShowKeyRow::Always),
+		("terminals", ShowKeyRow::Terminals),
+		("never", ShowKeyRow::Never),
+	] {
+		let settings = Settings::parse(format!(r#"{{"show_key_row":"{word}"}}"#).as_bytes());
+		assert_eq!(settings.show_key_row, choice);
+	}
+	for unknown in [r#""sometimes""#, "true", "null"] {
+		let text = format!(r#"{{"show_key_row":{unknown},"key_row":["paste"],"font_size":17}}"#);
+		let settings = Settings::parse(text.as_bytes());
+		assert_eq!(settings.show_key_row, ShowKeyRow::Always, "{unknown}");
+		assert_eq!(settings.key_row, [RowKey::Paste], "the settings beside it stay");
+		assert_eq!(settings.font_size, 17);
+	}
+}
+
+#[test]
 fn hibernate_partial_override_and_clamp() {
 	let defaults = HibernateSettings::default();
 	let mut loaded: Settings =
@@ -93,11 +112,12 @@ fn hibernate_partial_override_and_clamp() {
 #[test]
 fn saves_only_values_off_their_defaults() {
 	assert_eq!(Settings::default().changes().expect("json"), serde_json::json!({}));
-	let mut settings = Settings { font_size: 15, ..Settings::default() };
+	let mut settings = Settings { font_size: 15, right_option_as_ctrl: true, ..Settings::default() };
 	settings.cursor.glide = 120;
 	settings.sqlite.drop.quoted = false;
 	settings.files.auto_save = AutoSave::AfterDelay(1200);
 	settings.files.wrap_indent = WrapIndentSetting::Same;
+	settings.files.markdown_editing = false;
 	settings.prompt_parts.icons = Some(false);
 	settings
 		.keybinds
@@ -107,14 +127,61 @@ fn saves_only_values_off_their_defaults() {
 		changes,
 		serde_json::json!({
 			"font_size": 15,
+			"right_option_as_ctrl": true,
 			"cursor": {"glide": 120},
 			"sqlite": {"drop": {"quoted": false}},
-			"files": {"auto_save": {"after_delay": 1200}, "wrap_indent": "same"},
+			"files": {
+				"auto_save": {"after_delay": 1200},
+				"wrap_indent": "same",
+				"markdown_editing": false,
+			},
 			"prompt_parts": {"icons": false},
 			"keybinds": {"ctrl+a": "new_tab"},
 		})
 	);
 	assert_eq!(Settings::parse(changes.to_string().as_bytes()), settings);
+}
+
+#[cfg(native)]
+#[test]
+fn saved_default_files_view_does_not_override_a_restored_blocks_view() {
+	use crate::session::{Pane, Session, attach::SavedPane, explorer::ViewMode, file::Where};
+
+	let profile = tempfile::tempdir().unwrap();
+	let dir = profile.path().to_path_buf();
+	let mut session = Session::new(Settings::load_from(&dir), dir.clone(), true);
+	let id = session.open_explorer(None, Where::Tab);
+	session.update_explorer(id, |block| block.mode = ViewMode::List);
+	let pane = session.pane(id).unwrap();
+	let saved = serde_json::to_vec(&SavedPane::of(pane, id)).unwrap();
+
+	session.settings.files.default_block_view = ViewMode::Columns;
+	write(&dir, session.settings.changes().unwrap()).unwrap();
+	assert_eq!(
+		serde_json::from_slice::<Value>(&std::fs::read(dir.join(FILE)).unwrap()).unwrap(),
+		serde_json::json!({"files": {"default_block_view": "columns"}}),
+	);
+
+	let mut reopened = Session::new(Settings::load_from(&dir), dir, true);
+	let id = reopened.open_explorer(None, Where::Tab);
+	assert_eq!(reopened.pane(id).and_then(Pane::explorer).unwrap().mode, ViewMode::Columns);
+
+	let restored: SavedPane = serde_json::from_slice(&saved).unwrap();
+	let pane = restored.pane(reopened.current_host(), id);
+	assert_eq!(pane.explorer().unwrap().mode, ViewMode::List);
+}
+
+#[test]
+fn vim_mode_does_not_opt_existing_users_into_reading_a_vimrc() {
+	let mut settings = Settings::parse(br#"{"files":{"vim_mode":true}}"#);
+	assert!(settings.files.vim_mode);
+	assert!(!settings.files.use_vimrc);
+	settings.files.vimrc_path = "~/dotfiles/vimrc".into();
+	settings.files.use_vimrc = true;
+	settings.files.vim_mode = false;
+	let saved = settings.changes().unwrap();
+	let restored = Settings::parse(saved.to_string().as_bytes());
+	assert_eq!(restored.files, settings.files);
 }
 
 #[test]
@@ -141,6 +208,30 @@ fn background_round_trips_locally_and_rejects_a_bad_source_in_isolation() {
 	assert!(!settings.background.shuffle);
 	assert_eq!(settings.background.interval, BACKGROUND_INTERVAL_RANGE.1);
 	assert_eq!(settings.background.fade_ms, BACKGROUND_FADE_MS_RANGE.1);
+}
+
+#[test]
+fn app_icon_defaults_to_stencil_minimal_and_round_trips_locally() {
+	assert_eq!(Settings::default().app_icon, AppIconStyle::StencilMinimal);
+	assert_eq!(AppIconStyle::StencilMinimal.alternate_name(), None);
+	let loaded = Settings::parse(br#"{"app_icon":"aurora-indigo"}"#);
+	assert_eq!(loaded.app_icon, AppIconStyle::AuroraIndigo);
+	let changes = loaded.changes().expect("settings diff");
+	assert_eq!(changes, serde_json::json!({"app_icon": "aurora-indigo"}));
+	assert_eq!(Settings::parse(changes.to_string().as_bytes()), loaded);
+	assert!(
+		!side::host_part(&loaded).contains_key("app_icon"),
+		"app icon is a viewer-only preference"
+	);
+	assert_eq!(
+		Settings::parse(br#"{"app_icon":"unknown-icon"}"#).app_icon,
+		AppIconStyle::StencilMinimal
+	);
+	for style in AppIconStyle::ALL {
+		if style != AppIconStyle::StencilMinimal {
+			assert!(style.alternate_name().is_some(), "alternate icon name missing for {style:?}");
+		}
+	}
 }
 
 #[test]
@@ -210,6 +301,28 @@ fn right_click_defaults_to_paste_and_round_trips_context_menu() {
 	assert_eq!(changes, serde_json::json!({"right_click": "context_menu"}));
 	assert_eq!(Settings::parse(changes.to_string().as_bytes()), menu);
 	assert_eq!(Settings::parse(br#"{"right_click":"paste"}"#).right_click, RightClick::Paste);
+	assert_eq!(
+		Settings::parse(br#"{"right_click":"copy_or_paste"}"#).right_click,
+		RightClick::CopyOrPaste
+	);
+}
+
+#[test]
+fn browser_pinch_to_page_defaults_off_and_round_trips() {
+	let defaults = Settings::default();
+	assert!(!defaults.browser_pinch_to_page);
+	assert!(
+		defaults
+			.changes()
+			.expect("json")
+			.get("browser_pinch_to_page")
+			.is_none()
+	);
+
+	let enabled = Settings { browser_pinch_to_page: true, ..Settings::default() };
+	let changes = enabled.changes().expect("json");
+	assert_eq!(changes, serde_json::json!({"browser_pinch_to_page": true}));
+	assert_eq!(Settings::parse(changes.to_string().as_bytes()), enabled);
 }
 
 #[test]
@@ -318,6 +431,7 @@ fn round_trips_defaults_missing_keys_and_clamps_the_font() {
 		font_size: 15,
 		widgets: crate::widgets::classic(),
 		overscroll: false,
+		confirm_quit: false,
 		native_prompt: false,
 		prompt_style: PromptStyle::Starship,
 		prompt_parts: Parts {
@@ -339,6 +453,7 @@ fn round_trips_defaults_missing_keys_and_clamps_the_font() {
 		reduce_motion: ReduceMotion::On,
 		pointer_shape: PointerShape::Arrow,
 		scrollbar: Scrollbar::Always,
+		terminal_bidi: crate::settings::TerminalBidi::Always,
 		..Settings::default()
 	};
 	let changes = settings.changes().expect("json");
@@ -354,6 +469,7 @@ fn round_trips_defaults_missing_keys_and_clamps_the_font() {
 	assert!(saved.contains(r#""reduce_motion": "on""#), "{saved}");
 	assert!(saved.contains(r#""pointer_shape": "arrow""#), "{saved}");
 	assert!(saved.contains(r#""scrollbar": "always""#), "{saved}");
+	assert!(saved.contains(r#""terminal_bidi": "always""#), "{saved}");
 	assert_eq!(settings.prompt(), None);
 	assert_eq!(settings.render_options().msaa, 4);
 	std::fs::write(
@@ -381,7 +497,8 @@ fn round_trips_defaults_missing_keys_and_clamps_the_font() {
 	let odd: Settings = serde_json::from_str(r#"{"prompt_parts":"classic"}"#).expect("parse");
 	assert_eq!(odd.prompt_parts, Parts::default());
 	std::fs::write(dir.join(FILE), b"not json").expect("write");
-	assert_eq!(Settings::load_from(&dir), Settings::default());
+	// Whether the relay is allowed is not known, so it is not.
+	assert_eq!(Settings::load_from(&dir), Settings { relay: false, ..Settings::default() });
 	let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -571,6 +688,16 @@ fn chat_autocorrect_defaults_on_and_round_trips_off() {
 }
 
 #[test]
+fn agent_suggestions_are_opt_in() {
+	assert!(!Settings::default().agent_suggestions);
+	assert!(!Settings::parse(b"{}").agent_suggestions);
+	let settings = Settings { agent_suggestions: true, ..Settings::default() };
+	let changes = settings.changes().expect("json");
+	assert_eq!(changes, serde_json::json!({"agent_suggestions": true}));
+	assert_eq!(Settings::parse(br#"{"agent_suggestions": true}"#), settings);
+}
+
+#[test]
 fn cell_adjustments_round_trip_and_load_leniently() {
 	for (adjust, json) in [(CellAdjust::Px(-2), "-2"), (CellAdjust::Percent(12.5), r#""12.5%""#)] {
 		let settings =
@@ -617,6 +744,8 @@ fn the_start_folder_resolves_under_home_and_falls_back_to_it() {
 	] {
 		assert_eq!(start_folder_in(text, home), want, "{text:?}");
 	}
+	let slashed = start_folder_in("~/code/", home);
+	assert!(!slashed.to_string_lossy().ends_with('/'), "a prompt names it: {slashed:?}");
 	let settings = Settings { start_folder: String::from("~/code"), ..Settings::default() };
 	let changes = settings.changes().expect("json");
 	assert_eq!(changes, serde_json::json!({"start_folder": "~/code"}));
@@ -711,6 +840,7 @@ fn local_state_migrates_without_moving_preferences_or_unknown_fields() {
 	assert_eq!(settings.tabs_width, Some(294));
 	assert_eq!(settings.font_size, 17);
 	assert_eq!(settings.file_tree.width, 321);
+	assert!(settings.file_tree.exclude.is_empty());
 	assert!((settings.git.inspector_width - 410.0).abs() < f32::EPSILON);
 	assert_eq!(settings.sqlite.last_dir, "/data");
 	let json = |file: &Path| serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap();
@@ -885,4 +1015,38 @@ fn hibernate_settings_route_host_and_viewer_sides() {
 	assert_eq!(side::of("hibernate.min_rss_mb"), Some(Side::HOST));
 	assert_eq!(side::of("hibernate.lazy_restore"), Some(Side::HOST));
 	assert_eq!(side::of("hibernate.wake_on_type"), Some(Side::VIEWER));
+	assert_eq!(side::of("hibernate.wake_on_focus"), Some(Side::VIEWER));
+}
+
+/// The relay setting fails closed, and what a dial reads is what the
+/// settings screen loads.
+#[test]
+fn the_relay_is_on_without_a_say_and_off_when_the_file_cannot_tell() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let file = dir.path().join(FILE);
+	let relay = || {
+		let loaded = Settings::load_from(dir.path()).relay;
+		assert_eq!(Settings::saved_relay_in(dir.path()), loaded, "load and light read agree");
+		loaded
+	};
+	assert!(relay(), "no file");
+	for (text, on) in [
+		(r#"{"font_size": 17}"#, true),
+		(r#"{"relay": true}"#, true),
+		(r#"{"relay": false}"#, false),
+		(r#"{"relay": "false"}"#, false),
+		(r#"{"relay": null}"#, false),
+		(r#"{"relay": 1}"#, false),
+		(r#"{"relay": true"#, false),
+		("[]", false),
+		("", false),
+	] {
+		std::fs::write(&file, text).expect("write");
+		assert_eq!(relay(), on, "{text:?}");
+	}
+	// A directory where the file goes: it exists and reading it fails,
+	// whoever runs the test.
+	std::fs::remove_file(&file).expect("remove");
+	std::fs::create_dir(&file).expect("dir");
+	assert!(!relay(), "unreadable");
 }

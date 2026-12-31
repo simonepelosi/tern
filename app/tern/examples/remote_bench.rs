@@ -747,6 +747,7 @@ mod bench {
 				plugin: None,
 				limits: None,
 				reopens: None,
+				folder_of: None,
 			};
 			let term = client.spawn(spawn, Config::default());
 			let label = format!("{kind:?}-{}", n + 1).to_lowercase();

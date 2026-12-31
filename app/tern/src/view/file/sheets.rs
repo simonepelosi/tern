@@ -705,7 +705,8 @@ fn symbol_line(symbols: &[JumpSymbol], typed: &str) -> Option<usize> {
 fn pick(app: &mut Tern, pane: u64, line: usize) {
 	phone_sheet::close(app);
 	touch::haptic(app, Haptic::Selection);
-	super::goto(app, pane, u32::try_from(line).unwrap_or(u32::MAX), 0);
+	let line = u32::try_from(line + 1).unwrap_or(u32::MAX);
+	super::goto(app, pane, line.into(), None);
 	app.render();
 }
 

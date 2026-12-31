@@ -671,6 +671,7 @@ pub fn start(app: &mut Tern, origin: &Origin, path: &str) {
 	});
 	let path = stencil_files::proto::join(&origin.root.root, path.as_bytes());
 	let file = FileRef { host: origin.root.host, path };
+	let line = line.map(Into::into);
 	crate::view::file::open(app, Open { file, line, col: None, how: Where::Default });
 	app.render();
 }

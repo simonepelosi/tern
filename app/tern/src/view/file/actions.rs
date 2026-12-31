@@ -112,7 +112,12 @@ pub fn action(app: &mut Tern, id: u64, action: FileAction) {
 					.is_some_and(|d| d.save_failed.is_some())
 			}) =>
 		{
-			save(app, id);
+			if let Some(to) = doc.and_then(|doc| failed_save_as(app, doc)) {
+				let again = SaveRequest { version: 0, as_path: Some(to), ask: false };
+				super::editor_host::save(app, id, again);
+			} else {
+				save(app, id);
+			}
 		},
 		FileAction::Retry => {
 			if let Some(doc) = doc {
@@ -153,17 +158,30 @@ pub fn action(app: &mut Tern, id: u64, action: FileAction) {
 		FileAction::Share => phone::share(app, id),
 		FileAction::CreateFolders => {
 			if let Some(doc) = doc {
+				let to = failed_save_as(app, doc);
 				let over = app.files.doc_mut(doc).and_then(|d| {
 					d.saving = Some(app.ui.now);
 					d.savers.push_back(None);
 					d.save_failed = None;
+					if let Some(to) = to.clone() {
+						d.save_as_sent(to);
+					}
 					d.over.take()
 				});
-				app.files.client.save_creating(doc, None, over);
+				app.files.client.save_creating(doc, to, over);
 			}
 		},
 	}
 	app.render();
+}
+
+/// Where the Save As of note document `doc` that failed was to write: what the
+/// error's buttons try again.
+fn failed_save_as(app: &Tern, doc: u64) -> Option<PathBuf> {
+	match &app.files.doc(doc)?.save_as {
+		SaveAs::Failed(to) => Some(to.clone()),
+		_ => None,
+	}
 }
 
 fn on_off(on: bool) -> std::borrow::Cow<'static, str> {
@@ -207,9 +225,18 @@ pub fn command(app: &mut Tern, command: crate::view::commands::Command) {
 		}
 		return;
 	}
-	let Some(id) = focused(app) else {
+	let target = if command == Command::ToggleSource {
+		opening::source_target(app)
+	} else {
+		focused(app)
+	};
+	let Some(id) = target else {
 		return;
 	};
+	if command == Command::ToggleSource && app.session.page_file(id).is_some() {
+		opening::show_source(app, id);
+		return;
+	}
 	match command {
 		Command::Save => save(app, id),
 		Command::SaveAs => action(app, id, FileAction::SaveAs),
@@ -357,6 +384,7 @@ pub fn command(app: &mut Tern, command: crate::view::commands::Command) {
 					Mode::Outline | Mode::Form | Mode::Packages | Mode::Rules,
 				)) => Mode::Source,
 				Some((_, Mode::Source)) => Mode::Rendered,
+				Some((Kind::Code, Mode::Text)) if opening::toggles_page(app, id) => Mode::Rendered,
 				_ => return,
 			};
 			super::editor_host::mode(app, id, next);

@@ -1356,7 +1356,15 @@ fn menu_command(app: &mut Tern, key: u64, command: MenuCommand) {
 
 /// Asks for an image to insert into block `id` at page point `at`.
 fn pick_image(app: &mut Tern, id: u64, at: DVec2) {
-	let dialog = OpenDialog {
+	app.system
+		.open_dialog_then(image_dialog(), move |app: &mut Tern, result| {
+			answer(app, Ask::Image(id, at), &result);
+		});
+}
+
+/// The dialog asking which images to insert: several, of the types Tern shows.
+pub(in crate::view) fn image_dialog() -> OpenDialog {
+	OpenDialog {
 		title: Some(tr!("blocks.canvas.insert_image_2").into_owned()),
 		button: Some(tr!("blocks.canvas.insert").into_owned()),
 		multiple: true,
@@ -1368,11 +1376,7 @@ fn pick_image(app: &mut Tern, id: u64, at: DVec2) {
 				.collect(),
 		}],
 		..OpenDialog::default()
-	};
-	app.system
-		.open_dialog_then(dialog, move |app: &mut Tern, result| {
-			answer(app, Ask::Image(id, at), &result);
-		});
+	}
 }
 
 /// New canvas block: an empty canvas beside the focused block, on the

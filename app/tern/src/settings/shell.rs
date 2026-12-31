@@ -153,6 +153,32 @@ impl Scrollbar {
 	}
 }
 
+/// When terminals show right-to-left text in reading order
+/// ([`Settings::terminal_bidi`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalBidi {
+	/// Main-screen rows reorder; alternate-screen programs keep their drawn
+	/// order.
+	#[default]
+	Auto,
+	/// Every row reorders.
+	Always,
+	/// No row reorders.
+	Off,
+}
+
+impl TerminalBidi {
+	/// The grid's bidi mode.
+	pub const fn bidi(self) -> stencil_termview::BidiMode {
+		match self {
+			Self::Auto => stencil_termview::BidiMode::Auto,
+			Self::Always => stencil_termview::BidiMode::Always,
+			Self::Off => stencil_termview::BidiMode::Off,
+		}
+	}
+}
+
 /// Whether programs in panes may use a capability, kitty's `yes`/`ask`/`no`
 /// option values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +255,9 @@ pub enum RightClick {
 	/// context menu.
 	#[default]
 	Paste,
+	/// Copies the selection and clears it; without one, a program tracking
+	/// the mouse gets the click, else as [`RightClick::Paste`].
+	CopyOrPaste,
 	/// Opens the context menu.
 	ContextMenu,
 }
@@ -238,6 +267,7 @@ impl RightClick {
 	pub const fn right_click(self) -> GridRightClick {
 		match self {
 			Self::Paste => GridRightClick::Paste,
+			Self::CopyOrPaste => GridRightClick::CopyOrPaste,
 			Self::ContextMenu => GridRightClick::Menu,
 		}
 	}
@@ -404,6 +434,18 @@ impl Settings {
 		start_folder_in(&self.start_folder, &crate::session::home_dir())
 	}
 
+	/// Resolve on the target host. An absent override uses the host's usual
+	/// start directory; an invalid override falls back to the user's home.
+	pub(crate) fn start_folder_for(
+		session: Option<&str>,
+		home: &Path,
+		default: impl FnOnce() -> PathBuf,
+	) -> PathBuf {
+		session
+			.filter(|path| !path.trim().is_empty())
+			.map_or_else(default, |path| start_folder_in(path, home))
+	}
+
 	/// The native prompt style new shells start with; `None` when
 	/// [`Settings::native_prompt`] is off.
 	pub fn prompt(&self) -> Option<PromptStyle> {
@@ -444,7 +486,9 @@ pub fn start_folder_in(text: &str, home: &Path) -> PathBuf {
 		_ => home.join(text),
 	};
 	if dir.is_dir() {
-		return dir;
+		// Without a slash completion leaves at its end: a prompt showing the
+		// last part of `$PWD` would show nothing.
+		return dir.components().collect();
 	}
 	tracing::warn!(start_folder = text, "the start folder is not a folder: starting at home");
 	home.to_path_buf()

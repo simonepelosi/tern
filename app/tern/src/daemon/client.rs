@@ -593,6 +593,15 @@ pub enum Update {
 		/// The pane.
 		pane: u64,
 	},
+	/// The daemon, asked for the screen of pane `pane`, which the window
+	/// holds, runs no such pane. [`Client::take_gone`] tells whether it was
+	/// started again since.
+	Gone {
+		/// The pane.
+		pane:    u64,
+		/// The restart asked for while the link was down, which never went out.
+		restart: Option<u64>,
+	},
 	/// A network link's state changed.
 	Link(LinkState),
 	/// A script's browser automation op for this window
@@ -1593,6 +1602,12 @@ impl Client {
 		self.shared.panes.lock().map.get(&pane)?.child_pid
 	}
 
+	/// The program in front of pane `pane`'s terminal as its daemon last
+	/// said ([`wire::Reply::Foreground`]).
+	pub fn foreground(&self, pane: u64) -> Option<String> {
+		self.shared.panes.lock().map.get(&pane)?.foreground.clone()
+	}
+
 	/// Pane `pane`'s recording as the daemon last said; `None` while it is
 	/// not recorded.
 	pub fn recording(&self, pane: u64) -> Option<Recording> {
@@ -1642,12 +1657,13 @@ impl Client {
 		let (generation, retired) = {
 			let mut panes = self.shared.panes.lock();
 			let generation = panes.pull.generation();
-			panes.pull.invalidate(pane);
+			panes.pull.restarting(pane);
 			// A pending screen has no parser to repay its receipts. Release
 			// its credit before the daemon tries to sync a replacement (or
 			// the original if restart fails). Keep an installed mirror live.
 			let state = panes.map.entry(pane).or_default();
 			state.exit = None;
+			state.gone = false;
 			state.pending_restart = Some(restart_id);
 			let mut discarded = None;
 			if state.pending.is_some() {
@@ -1672,7 +1688,9 @@ impl Client {
 			let replaced = restart.then(|| (panes.map.remove(&pane), panes.take_checkpoint(pane)));
 			let inbox = self.shared.pane_inbox(&mut panes, pane);
 			let state = panes.map.entry(pane).or_default();
+			state.gone = false;
 			state.child_pid = None;
+			state.foreground = None;
 			state.inbox = Some(inbox.clone());
 			let cold = state.cold_inbox.take();
 			state.told = Some((spawn.cols, spawn.rows));
@@ -1886,6 +1904,19 @@ impl Client {
 		self.shared.panes.lock().pull.in_sync(pane)
 	}
 
+	/// Whether pane `pane`'s program waits for a password; `None` while its
+	/// mirror is not in sync or the daemon has yet to say so on this
+	/// connection.
+	#[cfg(native)]
+	pub fn password_input(&self, pane: u64) -> Option<bool> {
+		let panes = self.shared.panes.lock();
+		if panes.pull.in_sync(pane) {
+			panes.map.get(&pane)?.password
+		} else {
+			panes.pull.lacks(pane).then_some(false)
+		}
+	}
+
 	/// Whether pane `pane`'s screen came and waits for
 	/// [`Client::take_terminal`].
 	pub fn screen_waits(&self, pane: u64) -> bool {
@@ -1924,6 +1955,19 @@ impl Client {
 	pub fn screen_due(&self, pane: u64) -> bool {
 		let panes = self.shared.panes.lock();
 		panes.waits(pane) || panes.pull.runs(pane)
+	}
+
+	/// Whether the daemon said that it runs pane `pane` no more
+	/// ([`Update::Gone`]) and neither this window nor another started it
+	/// again since; says so once.
+	pub fn take_gone(&self, pane: u64) -> bool {
+		self
+			.shared
+			.panes
+			.lock()
+			.map
+			.get_mut(&pane)
+			.is_some_and(|state| std::mem::take(&mut state.gone))
 	}
 
 	/// Takes `reply` as if the daemon sent it (window tests).
@@ -3454,6 +3498,13 @@ impl Client {
 		self.shared.level() >= wire::CARLY_LEVEL
 	}
 
+	/// Whether the daemon (as its last welcome said) connects its hosted
+	/// Carly's realtime voice to a window's own microphone and speaker
+	/// ([`tern_carly::remote::Request::VoiceConnect`]).
+	pub fn runs_carly_voice(&self) -> bool {
+		self.shared.level() >= wire::CARLY_VOICE_LEVEL
+	}
+
 	/// Whether the daemon (as its last welcome said) runs notebook kernels
 	/// for a window ([`Client::notebook_session`]).
 	pub fn runs_notebooks(&self) -> bool {
@@ -3742,6 +3793,18 @@ pub(crate) fn recording_background(level: u32) -> (Client, Arc<Mutex<Vec<bool>>>
 	let shared = Arc::new(Shared::new(BackgroundRecorder(Arc::clone(&background))));
 	shared.welcomed(0, level, None);
 	(Client::from_shared(shared), background)
+}
+
+/// Drops `client`'s link, as an outage does (window tests).
+#[cfg(all(test, desktop))]
+pub(crate) fn drop_link(client: &Client) {
+	client.shared.end_pending("the link dropped");
+}
+
+/// Brings `client`'s link back after [`drop_link`].
+#[cfg(all(test, desktop))]
+pub(crate) fn restore_link(client: &Client) {
+	client.shared.push(Update::Link(LinkState::Connected));
 }
 
 /// [`recording`] for a phone, which shows every window's sessions

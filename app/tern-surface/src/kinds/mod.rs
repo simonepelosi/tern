@@ -29,6 +29,7 @@ use stencil_ui::{Document, NodeId, Tag};
 use crate::view::{Cx, Mounted, Pass};
 
 pub mod ask_phone;
+pub mod ask_swipe;
 pub mod attachment;
 pub mod avatar;
 pub mod block;
@@ -183,6 +184,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 			layout::render(cx, node, m, pass);
 			forms_phone::mark(cx, node, m);
 			ask_phone::mark(cx, node, m);
+			ask_swipe::mark(cx, node, m);
 		},
 		Kind::Text if crate::tray::owns_call(cx.ui, node, m.el) => {
 			crate::tray::render_call(cx, node, m, pass);
@@ -310,6 +312,7 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 		Kind::Col => {
 			forms_phone::fit(cx, node, m);
 			ask_phone::fit(cx, node, m);
+			ask_swipe::fit(cx, node, m);
 		},
 		_ => {},
 	}

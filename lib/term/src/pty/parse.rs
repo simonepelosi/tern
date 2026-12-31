@@ -1811,4 +1811,47 @@ mod tests {
 			assert!(s.paste_events);
 		});
 	}
+
+	/// A large frame still being prepared when the host is lost never reaches
+	/// the screen kept to be read: that is taken out of the terminal, and the
+	/// frame goes with what is left there.
+	#[test]
+	fn a_frame_in_preparation_never_reaches_a_lost_screen() {
+		let config = Config { surfaces: true, ..Config::default() };
+		let inbox = Inbox::new();
+		let mut term = Terminal::remote(Screen::with_config(80, 24, config), Silent, &inbox);
+		term.parse_in_background(Wake::Noop);
+		term.release();
+		let job = Arc::clone(term.state.job.as_ref().expect("a background parser"));
+		// This test takes the worker's turns.
+		*job.worker.lock() = super::Worker::Live;
+		let mut wire = Vec::new();
+		wire.extend_from_slice(
+			b"\x1b_tsp;o;{\"id\":\"app\",\"mode\":\"screen\"}\x1b\\\x1b_tsp;f;{\"sf\":\"app\",\"s\":1,\"ops\":[[\"add\",\"main\",\"app\",null,{\"id\":\"main\",\"k\":\"col\",\"c\":[{\"id\":\"a\",\"k\":\"text\",\"p\":{\"text\":\"seen\"}}]}]]}\x1b\\",
+		);
+		let late = serde_json::json!({"sf": "app", "s": 2, "ops": [
+			["set", "a", {"text": "late ".repeat(2000)}],
+		]});
+		crate::surface::wire::chunked(&mut wire, "f", "c=late", late.to_string().as_bytes(), 2048);
+		inbox.push_output(Bytes::from(wire), 1);
+		let mut pending = {
+			let mut state = job.state.lock();
+			state.take(&job.inbox);
+			let (_, credit) = state.parse(super::JOB_CHUNK, || false, ParseTarget::Worker);
+			let late = state.screen.take_deferred_surface().expect("a large frame");
+			state.deferred_in_flight = true;
+			let generation = state.screen.surface_generation();
+			Some(super::PendingPrepared { surface: late.prepare(), credit, generation })
+		};
+
+		let mut kept = std::mem::replace(term.screen_mut(), Screen::new(1, 1));
+		kept.program_lost();
+		term.release();
+		job.slice(&mut pending);
+		assert!(pending.is_none(), "the frame had its turn");
+		assert!(term.screen().surfaces().is_empty());
+		let doc = kept.surfaces().iter().next().expect("the kept app").doc();
+		doc.check();
+		assert_eq!(doc.text(), "seen\n");
+	}
 }

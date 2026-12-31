@@ -320,6 +320,15 @@ fn hide(ed: &mut MarkdownEditor, ui: &mut UiDoc) {
 	h.block = None;
 }
 
+/// A live preference change can arrive mid-hover or mid-drag.
+pub(in crate::markdown) fn disable(ed: &mut MarkdownEditor, ui: &mut UiDoc) {
+	if let Some(menu) = ed.chrome.handle.menu.take() {
+		menu.close(ui);
+	}
+	cancel(ed, ui);
+	hide(ed, ui);
+}
+
 /// Shows the handle beside the caret's block (touch).
 fn show_at_caret(ed: &mut MarkdownEditor, ui: &mut UiDoc) {
 	let state = ed.editor.state();
@@ -402,7 +411,9 @@ pub(super) fn key(ed: &mut MarkdownEditor, ui: &mut UiDoc, press: &KeyPress) -> 
 /// drag at the pane's edges and ends a settle. Whether more frames are
 /// needed.
 pub(super) fn tick(ed: &mut MarkdownEditor, ui: &mut UiDoc, now: f64) -> bool {
-	mount(ed, ui);
+	if ed.editor.editable() {
+		mount(ed, ui);
+	}
 	paint_picked(ed, ui);
 	if let Some(d) = &ed.chrome.handle.drag {
 		if !d.doc.ptr_eq(&ed.editor.state().doc) {

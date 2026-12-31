@@ -1,9 +1,16 @@
-# omp's tray over the composer, three agents and a failing job (AppleMetal, IntentReview, CapabilityReview, the shader-bench rerun): the status row floating above the tray as without one (the turn's timer and words, the todo), the box starting at the cards with the context line on its top edge and no bar on the selected card, a quiet MAIN bar at the row's left marking the main session, four cards sharing the rest (dot, name whole, then on these 175px cards the elapsed in one unit and the tool count without its gear, `2h/236`; tool · what it does; model and stats; the job's id and its last two output lines in red), the first selected, the row tucked behind the composer; then with a queued message, the queue between the status row and the tray, the tray still joined to the composer.
+# omp's tray over the composer, three agents and a failing job (AppleMetal, IntentReview, CapabilityReview, the shader-bench rerun): the status row floating above the tray as without one (the turn's timer and words, the todo), the box starting at the cards with the context line on its top edge and no bar on the selected card, the MAIN bar at the row's left lit as where you are, four cards sharing the rest (dot, name whole, then on these 175px cards the elapsed in one unit and the tool count without its gear, `2h/236`; tool · what it does; model and stats; the job's id and its last two output lines in red), no card lit at rest, the row tucked behind the composer; then a pick with the mouse, a click on the job's scrubber segment and the pointer moved on over IntentReview's card: the job's card lit as the selection, the scrubber's dot over its segment, IntentReview's card in its hover face, the MAIN bar still lit as where you are; then, the pointer gone and the tray back at rest, with a queued message, the queue between the status row and the tray, the tray still joined to the composer.
 size 1280 800
 ready
 surface-play "goldens/fixtures/omp-tray.jsonl" until 1
 wait 700
 shot omp-tray
+click ".sf-tray-segs > i[data-status='failed']"
+wait 500
+hover ".sf-tray-card[data-id='tc.IntentReview']"
+wait 300
+shot omp-tray-pick
+move 640 120
+wait 1400
 surface-play "goldens/fixtures/omp-tray.jsonl" from 1 until 2
 wait 700
 shot omp-tray-queue

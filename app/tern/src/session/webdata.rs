@@ -67,7 +67,7 @@ pub enum Store {
 	///
 	/// [`Settings::browser_profiles`]: crate::settings::Settings::browser_profiles
 	Named(String),
-	/// Kept in memory only, gone with the web view.
+	/// A separate store for one view. Android requests deletion on close.
 	Private,
 	/// The agents' own ([`AGENT`]), unless the user made a profile so named.
 	Agent,

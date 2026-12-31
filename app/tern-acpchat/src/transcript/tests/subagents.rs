@@ -1642,12 +1642,14 @@ fn fork_points_name_the_last_message_with_its_fingerprint_and_occurrence() {
 	// Rewinding to a prompt cuts after the answer before it.
 	let (first, seventh) = (point(1), point(7));
 	t.submit("f", 0, 6_000);
-	assert_eq!(t.rewind_point(0, true), Some(Rewind::Start));
-	assert_eq!(t.rewind_point(2, true), Some(Rewind::At(first)));
-	assert_eq!(t.rewind_point(8, true), Some(Rewind::At(seventh)));
-	assert_eq!(t.rewind_point(8, false), Some(Rewind::WithContext(8)), "whole forks cannot cut");
-	assert_eq!(t.rewind_point(10, true), Some(Rewind::WithContext(10)), "no message id");
-	assert_eq!(t.rewind_point(1, true), None, "a turn");
+	let cut = Some(Cut::Message);
+	assert_eq!(t.rewind_point(0, true, cut), Some(Rewind::Start));
+	assert_eq!(t.rewind_point(2, true, cut), Some(Rewind::At(Fork::Answer(first))));
+	assert_eq!(t.rewind_point(8, true, cut), Some(Rewind::At(Fork::Answer(seventh))));
+	assert_eq!(t.rewind_point(8, true, None), Some(Rewind::WithContext(8)), "whole forks can't cut");
+	assert_eq!(t.rewind_point(8, false, cut), Some(Rewind::WithContext(8)), "no forks");
+	assert_eq!(t.rewind_point(10, true, cut), Some(Rewind::WithContext(10)), "no message id");
+	assert_eq!(t.rewind_point(1, true, cut), None, "a turn");
 
 	let nodes = render(&t);
 	for entry in [0, 2, 4, 10] {

@@ -169,6 +169,31 @@ impl PaneHeaders {
 	}
 }
 
+/// Which tabs show a parked pane's card in the pile
+/// (`crate::session::Session::piled`). Parked panes themselves (⌃⇧↑) are the
+/// session's either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PileScope {
+	/// Every tab of its session, the default.
+	#[default]
+	EveryTab,
+	/// The tab it was parked out of; every tab once that one is gone.
+	OwnTab,
+}
+
+impl PileScope {
+	/// Every choice, in the picker's order.
+	pub const ALL: [Self; 2] = [Self::EveryTab, Self::OwnTab];
+
+	/// The display text in the active locale.
+	pub fn localized_label(self) -> std::borrow::Cow<'static, str> {
+		match self {
+			Self::EveryTab => stencil_i18n::tr!("core.settings_pile_scope_label.every_tab"),
+			Self::OwnTab => stencil_i18n::tr!("core.settings_pile_scope_label.own_tab"),
+		}
+	}
+}
+
 /// Where the tab list sits, switched at runtime (⇧⌘S). Each layout reads
 /// it its own way (`view::vtabs` has the rule). Automation names it by its
 /// word (`tabs horizontal|vertical`).

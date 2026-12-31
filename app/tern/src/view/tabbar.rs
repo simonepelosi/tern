@@ -5,9 +5,9 @@
 //! block before the title instead, the focused leaf's last), each icon
 //! wearing its own pane's state ([`deck::Mark`]), title, the focused leaf's
 //! directory, pane count, a gauge while the tab has resource limits
-//! ([`limits_text`]), then the tab's shortcut where a layout shows it
-//! and its color label ([`meta`], [`color`]); once ⌥ alone has stayed down
-//! a moment, its number instead, the digit ⌥N
+//! ([`limits_text`]), a crossed bell while it is muted, then the tab's
+//! shortcut where a layout shows it and its color label ([`meta`], [`color`]);
+//! once ⌥ alone has stayed down a moment, its number instead, the digit ⌥N
 //! picks it by ([`number`], [`hold_numbers`]); the pointer resting on it
 //! shows its card ([`super::tabcard`]), and its `title` says the same in
 //! words ([`tooltip`]). While the pane its title names works, a glint
@@ -20,8 +20,9 @@
 //! `studio.css`, Settings alone) places and styles per layout (`html.lay-*`)
 //! and hides where a layout leaves them out. Tabs take
 //! dropped panes
-//! (`panedrag::attach_tab`), the new-tab button takes one into a tab of its
-//! own (`panedrag::attach_space`) and opens dropped files in new tabs
+//! (`panedrag::attach_tab`), the new-tab button and the strip's empty space
+//! take one into a tab of its own (`panedrag::attach_space`,
+//! `panedrag::attach_empty`), the button opens dropped files in new tabs
 //! (`files::drag::attach_new_tab`), and tabs are dragged to new places
 //! ([`tabdrag`]). Shift-clicks and ⌘-clicks (Ctrl on PCs) pick tabs
 //! together (`.picked`), which closing closes together ([`pick`],
@@ -195,6 +196,8 @@ pub struct TabRow {
 	pub color:  Option<TabColor>,
 	/// Its resource limits (a gauge shows while it has any).
 	pub limits: Limits,
+	/// Its alerts are muted (a crossed bell shows).
+	pub muted:  bool,
 	/// The focused leaf's directory, and the pane count when split; in Rail
 	/// with [`Settings::tab_activity`](crate::settings::Settings), what a
 	/// program in it says instead ([`Self::said`]).
@@ -439,6 +442,7 @@ fn rows_in(app: &Tern, space: u64, picked: &[u64], painted: &[(u64, NodeId)]) ->
 				title: deck.beside(title),
 				color: t.color,
 				limits: t.limits,
+				muted: s.inbox.muted(t.id),
 				// Where the tab lists show a second line (rail, side lists), it
 				// leads with what the tab's icons say in words: the state a
 				// glyph's tint and badge alone would leave to guess. With
@@ -519,7 +523,7 @@ fn child(ui: &Document, parent: NodeId, class: &str) -> NodeId {
 		.expect("tab bar slot")
 }
 
-/// `.tb-lead`, the host, peer and session buttons' box before the tabs.
+/// `.tb-lead`, the host and session buttons' box before the tabs.
 pub fn lead(app: &Tern) -> NodeId {
 	child(&app.ui, strip(app), "tb-lead")
 }
@@ -529,7 +533,7 @@ pub fn command_field(app: &Tern) -> NodeId {
 	child(&app.ui, strip(app), "tb-cmd")
 }
 
-/// `.tb-in`, the strip the bell ends while the bar holds it.
+/// `.tb-in`, the strip holding the tabs and their controls.
 pub fn strip(app: &Tern) -> NodeId {
 	app.ui.parent(app.tabbar.tabs).expect("mounted tab strip")
 }
@@ -677,9 +681,8 @@ pub(super) fn gauge_title(limited: &str) -> String {
 	stencil_i18n::tr!("core.tabbar.limited_to_limited", limited = limited)
 }
 
-/// Labels tab node `root` with `color` (`data-tc`, which tints the `.tn-tc`
-/// dot ending its row and, where the active tab is a floating fill, the
-/// fill), or clears it.
+/// Labels tab node `root` with `color` (`data-tc`, which tints the tab's
+/// surface, or its `.tn-tc` dot where the layout keeps one), or clears it.
 pub fn color(ui: &mut Document, root: NodeId, color: Option<TabColor>) {
 	match color {
 		Some(c) => ui.set_attr(root, "data-tc", c.key()),
@@ -1005,6 +1008,13 @@ pub fn mount(app: &mut Tern) {
 	super::sidebar::mount_rail_grip(ui, bar);
 	let add = super::addstrip::mount(ui, add_btn, add_icon, blocks);
 	panedrag::attach_space(ui, add_btn, None);
+	panedrag::attach_empty(ui, bar, move |doc, ev, _| {
+		let on = ev.target;
+		let empty = on == bar || on == inner || on == tabs || doc.has_class(on, "tb-sp");
+		// With vertical tabs the bar lists none: the sidebar takes the pane.
+		(empty && !doc.has_class(doc.root(), "tabs-v"))
+			.then_some(panedrag::Landing { space: None, lit: Some(add_btn) })
+	});
 	super::files::drag::attach_new_tab(ui, add_btn);
 	tabdrag::attach(ui, tabs, List::Bar);
 	// One Tab stop (the active tab); ← → Home End move to another, ⏎ / Space
@@ -1178,6 +1188,7 @@ pub fn sync(app: &mut Tern) {
 
 fn sync_for(app: &mut Tern, change: Change) {
 	let _span = tracing::trace_span!("tabbar_sync").entered();
+	panedrag::track(app);
 	sync_prefs(app);
 	// Picked tabs that no longer hold (closed, another tab or session
 	// active) are dropped for good.
@@ -1454,6 +1465,7 @@ fn patch_tab(doc: &mut Document, node: NodeId, rows: &[TabRow], i: usize) {
 		labels:  &row.labels,
 		color:   row.color,
 		limits:  &row.limits,
+		muted:   row.muted,
 		deck:    &row.deck,
 		on:      row.on,
 		picked:  row.picked,
@@ -3144,6 +3156,44 @@ mod tests {
 		app.drain_deferred();
 		app.render();
 		assert_eq!(app.session.nav.active, active, "the open tab stays open");
+	}
+
+	#[test]
+	fn releasing_a_tab_context_press_on_rename_opens_the_field() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(1024.0, 600.0, 1.0);
+		app.render();
+		app.ui.update(1000.0);
+		let id = app.session.tabs[0].id;
+		let tab = tab_nodes(&app)
+			.into_iter()
+			.find_map(|(t, n)| (t == id).then_some(n))
+			.expect("tab button");
+		let c = app.ui.rect(tab).raw().center();
+		let (pointer, mods, button) =
+			(Pointer::MOUSE, Modifiers::default(), PointerButton::Secondary);
+		app.ui.handle_input(InputEvent::PointerDown {
+			x: c.x,
+			y: c.y,
+			button,
+			clicks: 1,
+			pointer,
+			mods,
+		});
+		app.drain_deferred();
+		app.ui.update(1300.0);
+		let menu = app.menus.root().expect("menu opened with the button held");
+		// Rename is the first row of the tab menu.
+		let rename = app.ui.children(menu)[0];
+		let c = app.ui.rect(rename).raw().center();
+		app.ui
+			.handle_input(InputEvent::PointerMove { x: c.x, y: c.y, pointer, mods });
+		app.drain_deferred();
+		assert!(!menus::editing(&app), "hover does not rename");
+		app.ui
+			.handle_input(InputEvent::PointerUp { x: c.x, y: c.y, button, pointer, mods });
+		app.drain_deferred();
+		assert!(menus::editing(&app), "release opens the rename field");
 	}
 
 	/// Double-clicking a tab in the strip opens the inline rename popover.

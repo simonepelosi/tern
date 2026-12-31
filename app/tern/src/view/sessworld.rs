@@ -29,6 +29,9 @@ pub enum Sess {
 	/// Renames the current session.
 	#[op("session rename {name}")]
 	Rename(String),
+	/// Sets the current session's color (`none` clears it).
+	#[op("session color {color}")]
+	Color(String),
 	/// Closes the current session.
 	///
 	/// Through [`super::guard`]: a locked session refuses, and Confirm before
@@ -123,6 +126,22 @@ impl Sess {
 			Self::Rename(name) => {
 				let space = s.space;
 				s.rename_space(space, name.clone());
+			},
+			Self::Color(name) => {
+				let space = s.space;
+				let color = if name.eq_ignore_ascii_case("none") {
+					None
+				} else {
+					Some(
+						crate::session::TabColor::ALL
+							.into_iter()
+							.find(|c| c.key().eq_ignore_ascii_case(name))
+							.ok_or_else(|| {
+								CommandError::Failed(format!("unknown session color “{name}”"))
+							})?,
+					)
+				};
+				s.color_space(space, color);
 			},
 			Self::Close => {
 				let space = s.space;
@@ -312,6 +331,7 @@ mod tests {
 			plugin:    None,
 			limits:    None,
 			reopens:   None,
+			folder_of: None,
 		});
 		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
 		let mut app = Tern::new(Session::new(settings, dir.path().to_path_buf(), true));

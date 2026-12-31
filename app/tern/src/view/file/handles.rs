@@ -197,6 +197,32 @@ pub fn reopen_document(app: &mut Tern, h: DocHandle, encoding: &str) {
 	}
 }
 
+/// The text of `doc` when it has unsaved changes: while its hub sends it again
+/// ([`FileEvent::Reopened`]), as it was before.
+pub(super) fn unsaved_in(doc: &Doc, client: &client::Files) -> Option<Rope> {
+	if let Some(mine) = &doc.mine {
+		return mine.dirty.then(|| mine.text.snapshot());
+	}
+	let text = doc
+		.text
+		.as_ref()
+		.filter(|_| doc.load == Load::Ready && client.dirty(doc.id))?;
+	Some(text.borrow().text.snapshot())
+}
+
+/// Handle `h`'s text when it has unsaved changes.
+pub fn unsaved_text(app: &Tern, h: DocHandle) -> Option<Rope> {
+	unsaved_in(app.files.doc_of_handle(h)?, &app.files.client)
+}
+
+/// The user, who was shown handle `h`'s unsaved changes ([`unsaved_text`]),
+/// does not save them ([`client::Files::discard`]).
+pub fn discard_document(app: &mut Tern, h: DocHandle) {
+	if let Some(doc) = app.files.doc_of_handle(h).map(|d| d.id) {
+		app.files.client.discard(doc);
+	}
+}
+
 /// Closes handle `h` once the text and save it gave before the document
 /// loaded are sent; the document closes when no file block shows it and
 /// no other handle binds it.

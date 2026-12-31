@@ -496,6 +496,51 @@ impl Conn {
 		Some(buffer)
 	}
 
+	/// Applies a square PNG (or `None` to restore the bundled icon) onto
+	/// `toplevel` via `xdg_toplevel_icon_manager_v1`.
+	///
+	/// The protocol allows destroying the transient `xdg_toplevel_icon_v1`
+	/// immediately after `set_icon` (the compositor copies its state), followed
+	/// by its `wl_buffer`, so repeated switches never leak protocol objects or
+	/// shared memory.
+	pub fn apply_toplevel_icon(
+		&self,
+		toplevel: &wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel,
+		png: Option<&[u8]>,
+	) {
+		let Some(manager) = self.globals.icons.as_ref() else {
+			return;
+		};
+		let Some(bytes) = png else {
+			if let Some(icon) = self.toplevel_icon() {
+				manager.set_icon(toplevel, Some(icon));
+			}
+			return;
+		};
+		let Ok(image) =
+			stencil_image::decode(stencil_image::Format::Png, bytes, stencil_image::Limits::NONE)
+		else {
+			return;
+		};
+		if image.width != image.height || image.width == 0 {
+			return;
+		}
+		let Some(buffer) = self.shm_buffer(image.width, image.height, &image.pixels) else {
+			return;
+		};
+		let icon = manager.create_icon(&self.qh, ());
+		icon.add_buffer(&buffer, 1);
+		manager.set_icon(toplevel, Some(&icon));
+		icon.destroy();
+		buffer.destroy();
+	}
+
+	/// Whether the compositor advertised `xdg_toplevel_icon_manager_v1` and
+	/// `wl_shm` so runtime window icons can be updated.
+	pub const fn supports_toplevel_icon(&self) -> bool {
+		self.globals.icons.is_some() && self.globals.shm.is_some()
+	}
+
 	/// The app's icon for toplevels: named after the app id (the themed
 	/// icon `register_associations` installs) with the app's square PNG
 	/// renders up to [`TOPLEVEL_ICON_MAX`] as pixel data. `None` when the

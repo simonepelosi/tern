@@ -239,6 +239,26 @@
 		display: flex;
 		gap: 2px;
 	}
+	/* a host's view switch (Browser::view_slot): the segmented group at bar scale */
+	.kit-web-view {
+		flex: none;
+		display: flex;
+		&:empty {
+			display: none;
+		}
+		.seg.mode-seg {
+			height: var(--ctl-h-sm);
+			margin: 0;
+			border-radius: var(--ctl-r-sm);
+		}
+		.seg::part(segment) {
+			padding: 0 7px;
+		}
+		.ico-seg .ico {
+			width: 14px;
+			height: 14px;
+		}
+	}
 	/* the toolbar's + stands in for the strip's while there is no strip */
 	.kit-web.tabbed .kit-web-add {
 		display: none;

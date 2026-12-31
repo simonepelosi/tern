@@ -214,30 +214,67 @@ pub struct DisasmSession {
 	cancel:      Arc<CancelState>,
 }
 
+/// The backend's end of a [`DisasmSession`]: the operations asked for and the
+/// events answering them.
+pub struct DisasmPeer {
+	cmd_rx:   Receiver<SupervisorCmd>,
+	event_tx: Sender<DisasmEvent>,
+	wake:     Wake,
+}
+
+impl DisasmPeer {
+	/// The next operation and the ticket its reply goes under, waiting for one;
+	/// `None` once the session closed.
+	pub fn recv(&self) -> Option<(u64, DisasmOp)> {
+		match self.cmd_rx.recv() {
+			Ok(SupervisorCmd::Op { ticket, op }) => Some((ticket, op)),
+			Ok(SupervisorCmd::Shutdown { .. }) | Err(_) => None,
+		}
+	}
+
+	/// The next operation already asked for, if any.
+	pub fn try_recv(&self) -> Option<(u64, DisasmOp)> {
+		match self.cmd_rx.try_recv() {
+			Ok(SupervisorCmd::Op { ticket, op }) => Some((ticket, op)),
+			Ok(SupervisorCmd::Shutdown { .. }) | Err(_) => None,
+		}
+	}
+
+	/// Sends `event` to the session.
+	pub fn send(&self, event: DisasmEvent) {
+		Emit { tx: &self.event_tx, wake: &self.wake }.send(event);
+	}
+}
+
 impl DisasmSession {
-	/// Spawn a background supervisor thread that resolves the backend, prepares
-	/// the database store, starts and authenticates the Python worker, opens the
-	/// binary, and services [`DisasmOp`]s.
-	pub fn start(opts: DisasmOpenOptions, wake: Wake) -> Self {
+	/// A session whose backend is the caller, at the other end.
+	pub fn pair(wake: Wake) -> (Self, DisasmPeer) {
 		let (cmd_tx, cmd_rx) = flume::unbounded();
 		let (event_tx, event_rx) = flume::unbounded();
-		let cancel = Arc::new(CancelState::new());
-		let cancel_bg = Arc::clone(&cancel);
-
-		let spawn_res = Builder::new("disasm-supervisor", Qos::User).spawn(move || {
-			run_supervisor(opts, cmd_rx, event_tx, wake, cancel_bg);
-		});
-		if let Err(err) = spawn_res {
-			tracing::error!(error = %err, "failed to spawn disasm-supervisor thread");
-		}
-
-		Self {
+		let session = Self {
 			cmd_tx,
 			event_rx,
 			next_ticket: AtomicU64::new(1),
 			closed: AtomicBool::new(false),
-			cancel,
+			cancel: Arc::new(CancelState::new()),
+		};
+		(session, DisasmPeer { cmd_rx, event_tx, wake })
+	}
+
+	/// Spawn a background supervisor thread that resolves the backend, prepares
+	/// the database store, starts and authenticates the Python worker, opens the
+	/// binary, and services [`DisasmOp`]s.
+	pub fn start(opts: DisasmOpenOptions, wake: Wake) -> Self {
+		let (session, DisasmPeer { cmd_rx, event_tx, wake }) = Self::pair(wake);
+		let cancel = Arc::clone(&session.cancel);
+
+		let spawn_res = Builder::new("disasm-supervisor", Qos::User).spawn(move || {
+			run_supervisor(opts, cmd_rx, event_tx, wake, cancel);
+		});
+		if let Err(err) = spawn_res {
+			tracing::error!(error = %err, "failed to spawn disasm-supervisor thread");
 		}
+		session
 	}
 
 	/// Enqueue a [`DisasmOp`] and return its monotonic ticket ID (matched on
@@ -394,8 +431,8 @@ fn run_supervisor(
 		"project": project_dir.to_string_lossy(),
 	});
 
-	let (open_val, mut dirty) = match worker.rpc("open", open_params) {
-		Ok(pair) => pair,
+	let open_val = match worker.rpc("open", open_params) {
+		Ok(val) => val,
 		Err(err) => {
 			worker.kill();
 			if !loc.is_inplace && loc.is_new {
@@ -413,17 +450,16 @@ fn run_supervisor(
 		.unwrap_or_else(|| loc.open_path.display().to_string());
 	let mut exec_since_save = false;
 
-	emit.send(DisasmEvent::Opened { meta, dirty });
+	emit.send(DisasmEvent::Opened { meta, dirty: worker.dirty });
 
 	// Service incoming operations FIFO with idle autosave when dirty.
 	loop {
-		let next_cmd = if dirty {
+		let next_cmd = if worker.dirty {
 			match cmd_rx.recv_timeout(AUTOSAVE_IDLE) {
 				Ok(cmd) => Some(cmd),
 				Err(RecvTimeoutError::Timeout) => {
 					match worker.rpc("save", json!({})) {
-						Ok((val, new_dirty)) => {
-							dirty = new_dirty;
+						Ok(val) => {
 							exec_since_save = false;
 							let saved_path = extract_saved_path(&val, &db_path);
 							db_path.clone_from(&saved_path);
@@ -447,21 +483,21 @@ fn run_supervisor(
 
 		let Some(cmd) = next_cmd else {
 			// Channel dropped: close gracefully saving if needed.
-			let should_save = dirty || exec_since_save;
+			let should_save = worker.dirty || exec_since_save;
 			let _ = worker.close_gracefully(should_save);
 			break;
 		};
 
 		match cmd {
 			SupervisorCmd::Shutdown { save } => {
-				let should_save = save.unwrap_or(dirty || exec_since_save);
+				let should_save = save.unwrap_or(worker.dirty || exec_since_save);
 				let _ = worker.close_gracefully(should_save);
 				break;
 			},
 			SupervisorCmd::Op { ticket, op } => {
 				if let DisasmOp::Close { save } = op {
 					let res = worker.close_gracefully(save).map(|()| DisasmReply::Closed);
-					emit.send(DisasmEvent::Reply { ticket, result: res, dirty: false });
+					emit.send(DisasmEvent::Reply { ticket, result: res, dirty: worker.dirty });
 					break;
 				}
 
@@ -470,8 +506,7 @@ fn run_supervisor(
 				let (method, params) = encode_op(&op);
 
 				match worker.rpc(method, params) {
-					Ok((val, new_dirty)) => {
-						dirty = new_dirty;
+					Ok(val) => {
 						if is_exec {
 							exec_since_save = true;
 						} else if is_save {
@@ -481,11 +516,11 @@ fn run_supervisor(
 						if let Ok(DisasmReply::Saved { ref path }) = reply {
 							db_path.clone_from(path);
 						}
-						emit.send(DisasmEvent::Reply { ticket, result: reply, dirty });
+						emit.send(DisasmEvent::Reply { ticket, result: reply, dirty: worker.dirty });
 					},
 					Err(err) => {
 						let exited = worker.has_exited();
-						emit.send(DisasmEvent::Reply { ticket, result: Err(err), dirty });
+						emit.send(DisasmEvent::Reply { ticket, result: Err(err), dirty: worker.dirty });
 						if exited {
 							emit.send(DisasmEvent::WorkerExited { message: worker.exit_message() });
 							break;
@@ -611,6 +646,8 @@ struct WorkerProcess {
 	dir:     SessionDir,
 	_lock:   FileLock,
 	next_id: u64,
+	/// Whether the database has unsaved changes, as last reported.
+	dirty:   bool,
 }
 
 impl WorkerProcess {
@@ -703,6 +740,7 @@ impl WorkerProcess {
 			dir,
 			_lock: lock,
 			next_id: 1,
+			dirty: false,
 		})
 	}
 
@@ -732,7 +770,7 @@ impl WorkerProcess {
 		}
 	}
 
-	fn rpc(&mut self, method: &str, params: Value) -> Result<(Value, bool)> {
+	fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
 		let id = self.next_id;
 		self.next_id += 1;
 
@@ -790,32 +828,9 @@ impl WorkerProcess {
 					if resp_id != id {
 						continue;
 					}
-					let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
-					if ok {
-						let dirty = parsed
-							.get("dirty")
-							.and_then(Value::as_bool)
-							.unwrap_or(false);
-						let result = parsed.get("result").cloned().unwrap_or(Value::Null);
-						break Ok((result, dirty));
-					}
-					let err_obj = parsed.get("error");
-					let kind = err_obj
-						.and_then(|e| e.get("type").or_else(|| e.get("kind")))
-						.and_then(Value::as_str)
-						.unwrap_or("WorkerError")
-						.to_owned();
-					let message = err_obj
-						.and_then(|e| e.get("message"))
-						.and_then(Value::as_str)
-						.unwrap_or("worker request failed")
-						.to_owned();
-					if kind.eq_ignore_ascii_case("KeyboardInterrupt")
-						|| kind.eq_ignore_ascii_case("Cancelled")
-					{
-						break Err(DisasmError::Cancelled(message));
-					}
-					break Err(DisasmError::Rpc { kind, message });
+					let (result, dirty) = decode_response(parsed, self.dirty);
+					self.dirty = dirty;
+					break result;
 				},
 				Err(err) => {
 					break Err(DisasmError::Worker(format!(
@@ -978,10 +993,32 @@ fn encode_op(op: &DisasmOp) -> (&'static str, Value) {
 		DisasmOp::Decompile { func_ea, il_level } => {
 			("decompile", json!({ "func_ea": func_ea, "il_level": il_level }))
 		},
-		DisasmOp::ListFunctions { offset, limit, filter, sort } => (
+		DisasmOp::ListFunctions { offset, limit, filter, sort, named_only, folder } => (
 			"list_functions",
-			json!({ "offset": offset, "limit": limit, "filter": filter, "sort": sort }),
+			json!({
+				"offset": offset,
+				"limit": limit,
+				"filter": filter,
+				"sort": sort,
+				"named_only": named_only,
+				"folder": folder,
+			}),
 		),
+		DisasmOp::ListFunctionFolders { named_only } => {
+			("list_function_folders", json!({ "named_only": named_only }))
+		},
+		DisasmOp::CreateFunctionFolder { path, functions } => {
+			("create_function_folder", json!({ "path": path, "functions": functions }))
+		},
+		DisasmOp::RenameFunctionFolder { path, new_path } => {
+			("rename_function_folder", json!({ "path": path, "new_path": new_path }))
+		},
+		DisasmOp::DeleteFunctionFolder { path } => {
+			("delete_function_folder", json!({ "path": path }))
+		},
+		DisasmOp::MoveFunctions { functions, folder } => {
+			("move_functions", json!({ "functions": functions, "folder": folder }))
+		},
 		DisasmOp::ListStrings { offset, limit, filter, sort } => (
 			"list_strings",
 			json!({ "offset": offset, "limit": limit, "filter": filter, "sort": sort }),
@@ -1141,6 +1178,35 @@ fn encode_op(op: &DisasmOp) -> (&'static str, Value) {
 	}
 }
 
+/// The outcome in a worker's response frame, and whether the database now has
+/// unsaved changes. Not every worker says so with an error; the database is
+/// then as dirty as it was.
+fn decode_response(mut response: Value, was_dirty: bool) -> (Result<Value>, bool) {
+	let dirty = response.get("dirty").and_then(Value::as_bool);
+	if response.get("ok").and_then(Value::as_bool) == Some(true) {
+		let result = response.get_mut("result").map_or_default(Value::take);
+		return (Ok(result), dirty.unwrap_or(false));
+	}
+	let err_obj = response.get("error");
+	let kind = err_obj
+		.and_then(|e| e.get("type").or_else(|| e.get("kind")))
+		.and_then(Value::as_str)
+		.unwrap_or("WorkerError")
+		.to_owned();
+	let message = err_obj
+		.and_then(|e| e.get("message"))
+		.and_then(Value::as_str)
+		.unwrap_or("worker request failed")
+		.to_owned();
+	let error =
+		if kind.eq_ignore_ascii_case("KeyboardInterrupt") || kind.eq_ignore_ascii_case("Cancelled") {
+			DisasmError::Cancelled(message)
+		} else {
+			DisasmError::Rpc { kind, message }
+		};
+	(Err(error), dirty.unwrap_or(was_dirty))
+}
+
 fn decode_optional_ea(val: &Value) -> Option<u64> {
 	if val.is_null() {
 		None
@@ -1181,6 +1247,9 @@ fn decode_reply(op: &DisasmOp, val: Value, fallback_db_path: &str) -> Result<Dis
 			DisasmReply::Decompile(serde_json::from_value(val)?)
 		},
 		DisasmOp::ListFunctions { .. } => DisasmReply::Functions(serde_json::from_value(val)?),
+		DisasmOp::ListFunctionFolders { .. } => {
+			DisasmReply::FunctionFolders(serde_json::from_value(val)?)
+		},
 		DisasmOp::ListStrings { .. } => DisasmReply::Strings(serde_json::from_value(val)?),
 		DisasmOp::ListImports { .. } => DisasmReply::Imports(serde_json::from_value(val)?),
 		DisasmOp::ListExports { .. } => DisasmReply::Exports(serde_json::from_value(val)?),
@@ -1224,6 +1293,10 @@ fn decode_reply(op: &DisasmOp, val: Value, fallback_db_path: &str) -> Result<Dis
 		| DisasmOp::MakeDataEx { .. }
 		| DisasmOp::SetOperandReprEx { .. }
 		| DisasmOp::DeleteFunction { .. }
+		| DisasmOp::CreateFunctionFolder { .. }
+		| DisasmOp::RenameFunctionFolder { .. }
+		| DisasmOp::DeleteFunctionFolder { .. }
+		| DisasmOp::MoveFunctions { .. }
 		| DisasmOp::EditFunction { .. }
 		| DisasmOp::SetFuncEnd { .. }
 		| DisasmOp::RenameStackVar { .. }
@@ -1257,7 +1330,8 @@ fn decode_reply(op: &DisasmOp, val: Value, fallback_db_path: &str) -> Result<Dis
 mod tests {
 	use super::*;
 	use crate::types::{
-		DataKind, DecompileOptions, ExportKind, FindNextKind, ListSort, OperandRepr, StringEncoding,
+		DataKind, DecompileOptions, ExportKind, FindNextKind, FunctionLink, ListSort, OperandRepr,
+		StringEncoding,
 	};
 
 	#[cfg(unix)]
@@ -1331,6 +1405,29 @@ mod tests {
 				"set_operand_repr_ex",
 			),
 			(DisasmOp::DeleteFunction { ea: 1 }, "delete_function"),
+			(DisasmOp::ListFunctionFolders { named_only: true }, "list_function_folders"),
+			(
+				DisasmOp::CreateFunctionFolder {
+					path:      String::from("/net"),
+					functions: vec![FunctionLink { ea: 1, folder: String::from("/") }],
+				},
+				"create_function_folder",
+			),
+			(
+				DisasmOp::RenameFunctionFolder {
+					path:     String::from("/net"),
+					new_path: String::from("/http"),
+				},
+				"rename_function_folder",
+			),
+			(DisasmOp::DeleteFunctionFolder { path: String::from("/net") }, "delete_function_folder"),
+			(
+				DisasmOp::MoveFunctions {
+					functions: vec![FunctionLink { ea: 1, folder: String::from("/net") }],
+					folder:    String::from("/"),
+				},
+				"move_functions",
+			),
 			(
 				DisasmOp::EditFunction {
 					ea:       1,
@@ -1443,6 +1540,47 @@ mod tests {
 			assert_eq!(method, expected_method);
 			assert!(params.is_object());
 		}
+	}
+
+	#[test]
+	fn a_failed_request_leaves_the_dirty_state_the_worker_reports() {
+		let failed = |dirty: Value, was_dirty| {
+			let mut response = json!({
+				"id": 1,
+				"ok": false,
+				"error": { "type": "ValueError", "message": "no" },
+			});
+			if !dirty.is_null() {
+				response["dirty"] = dirty;
+			}
+			let (result, dirty) = decode_response(response, was_dirty);
+			assert!(matches!(
+				result,
+				Err(DisasmError::Rpc { kind, message }) if kind == "ValueError" && message == "no"
+			));
+			dirty
+		};
+		assert!(failed(json!(true), false));
+		assert!(!failed(json!(false), true));
+		assert!(failed(Value::Null, true), "a worker that does not say changes nothing");
+		assert!(!failed(Value::Null, false));
+
+		let (result, dirty) =
+			decode_response(json!({ "id": 1, "ok": true, "result": [1], "dirty": true }), false);
+		assert_eq!(result.unwrap(), json!([1]));
+		assert!(dirty);
+		let (result, dirty) = decode_response(json!({ "id": 1, "ok": true }), true);
+		assert_eq!(result.unwrap(), Value::Null);
+		assert!(!dirty, "success without the bit is clean");
+	}
+
+	#[test]
+	fn function_links_go_to_the_worker_with_their_folder() {
+		let (_, params) = encode_op(&DisasmOp::MoveFunctions {
+			functions: vec![FunctionLink { ea: 1, folder: String::from("/net") }],
+			folder:    String::from("/"),
+		});
+		assert_eq!(params, json!({ "functions": [{ "ea": 1, "folder": "/net" }], "folder": "/" }));
 	}
 
 	#[test]

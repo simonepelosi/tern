@@ -417,7 +417,8 @@
 				animation: phSheetUp 0.5s var(--ph-spring);
 			}
 			.tn-rename-row,
-			.tn-rename-offer {
+			.tn-rename-offer,
+			.tn-rename-colors {
 				height: var(--tp-row);
 				padding: 0 12px;
 				border-radius: calc(var(--ph-sheet-r) - var(--menu-pad));
@@ -491,6 +492,25 @@
 			.ico {
 				width: 13px;
 				height: 13px;
+			}
+		}
+
+		/* ---------- dialogs: clear of the status bar and the home indicator; the
+	   head's tabs on a row of their own, under the title they would cut off */
+		.mdl-layer:not(.alert) {
+			padding-top: max(48px, calc(var(--tn-top, 0px) + 12px));
+			padding-bottom: max(24px, calc(var(--tn-home) + 12px));
+		}
+		.mdl-head:has(> .mdl-tabs) {
+			flex-wrap: wrap;
+			.mdl-titles {
+				flex: 1 1 0;
+			}
+			.mdl-tabs {
+				order: 1;
+				flex: 1 1 100%;
+				/* ends with the body's fields: the head's end padding is the ×'s */
+				margin-right: 8px;
 			}
 		}
 

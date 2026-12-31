@@ -388,7 +388,8 @@ impl Document {
 		}
 	}
 
-	pub(crate) fn layer_root(&self, n: NodeId) -> bool {
+	/// Whether `n` is the root of a presented layer.
+	pub fn layer_root(&self, n: NodeId) -> bool {
 		self.nodes[n].layer_flags & 1 != 0
 	}
 

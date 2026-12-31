@@ -18,8 +18,8 @@ pub(super) fn linked_path(host: crate::session::hosts::HostId, dir: &Path, path:
 }
 
 /// The path (percent-decoded) and line/column a `file://host/path` URL
-/// clicked in a pane on `host` names (`#L12`, `#L12C4` or `#12` fragments
-/// give the line); `None` for other URLs.
+/// clicked in a pane on `host` names (`#L12`, `#L12C4`, `#12` or `#L10-L20`
+/// fragments give the lines); `None` for other URLs.
 ///
 /// The link resolves on `host`, the host of the pane that printed it, so the
 /// URL's host part (`ls --hyperlink` writes its machine's name) is dropped,
@@ -33,7 +33,7 @@ pub fn file_url(
 	url: &str,
 	host: crate::session::hosts::HostId,
 	dir: &Path,
-) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+) -> Option<(PathBuf, Option<LineRange>, Option<u32>)> {
 	let here = crate::session::hosts::on_this_machine(host);
 	let shares = cfg!(windows) && here;
 	// WSL's server names a Windows host's share wherever the pane runs: a
@@ -53,7 +53,7 @@ pub fn file_url(
 /// `None` where a page there could not load it: a `~` path, which only the
 /// host's hub expands, and a file on a remote Windows host's server share
 /// (its pages load the host's own files, `crate::daemon::remote`'s `origin`).
-pub(super) fn page_url(file: &FileRef) -> Option<String> {
+pub fn page_url(file: &FileRef) -> Option<String> {
 	use stencil_os::path::{PathStyle, file_url_of};
 	if crate::session::hosts::on_this_machine(file.host) {
 		return stencil_os::path::file_url(&file.path);
@@ -88,7 +88,7 @@ pub(super) fn file_url_text(
 	url: &str,
 	windows: bool,
 	server: impl FnOnce(&str) -> bool,
-) -> Option<(String, Option<u32>, Option<u32>)> {
+) -> Option<(String, Option<LineRange>, Option<u32>)> {
 	let rest = url.strip_prefix("file://")?;
 	let (rest, fragment) = rest
 		.split_once('#')
@@ -124,7 +124,11 @@ pub(super) fn file_url_text(
 /// before the shell reports one). On another machine `~` stays as written:
 /// the host's hub expands it. A WSL program's Linux path names the WSL file
 /// system ([`crate::pathlink::resolve_in`]).
-pub fn link_path(app: &Tern, id: u64, url: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+pub fn link_path(
+	app: &Tern,
+	id: u64,
+	url: &str,
+) -> Option<(PathBuf, Option<LineRange>, Option<u32>)> {
 	let (written, line, col) = crate::pathlink::linked(url)?;
 	let host = crate::session::hosts::host_of(id);
 	let home = if crate::session::hosts::on_this_machine(host) {

@@ -330,13 +330,22 @@ impl App {
 		self.agent.quota = super::Quota::default();
 		self.agent.client = Some(client);
 		self.agent.spec = Some(spec);
-		let request = acp::InitializeRequest::new(ProtocolVersion::V1)
-			.client_capabilities(client_caps(self.launch.host_tools))
-			.client_info(
-				acp::Implementation::new("tern", self.launch.tern_version.clone())
-					.title("Tern".to_owned()),
-			);
-		self.request(acp::AGENT_METHOD_NAMES.initialize, &request, Pending::Initialize);
+		let mut request = params(
+			&acp::InitializeRequest::new(ProtocolVersion::V1)
+				.client_capabilities(client_caps(self.launch.host_tools))
+				.client_info(
+					acp::Implementation::new("tern", self.launch.tern_version.clone())
+						.title("Tern".to_owned()),
+				),
+		);
+		// Asks for `cursor_update`s ([`ext::Cursor`]). The schema crate has no
+		// field for it yet.
+		request["clientCapabilities"]["session"]["cursors"] = json!({});
+		self.send(Request {
+			what:   Pending::Initialize,
+			method: acp::AGENT_METHOD_NAMES.initialize,
+			params: request,
+		});
 	}
 
 	/// The `_meta` every session request carries: for Claude, the messages

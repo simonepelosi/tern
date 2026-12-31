@@ -24,7 +24,7 @@ use flume::RecvTimeoutError;
 use parking_lot::{Condvar, Mutex};
 use stencil_thread::{Builder, Qos};
 
-use crate::{matcher::PathMatcher, proto::Match};
+use crate::{matcher::PathMatcher, proto::Match, search::GlobFilter};
 
 /// A start's flag: the path is a directory (or a symlink to one).
 const DIR: u32 = 1 << 31;
@@ -760,6 +760,9 @@ pub struct Filter {
 	matchers:   Vec<PathMatcher>,
 	/// Per-thread results, reused.
 	parts:      Vec<Part>,
+	/// The current tree exclusion patterns and their compiled filter.
+	exclude:    Vec<String>,
+	exclusions: Option<GlobFilter>,
 	/// Every matching slot, ascending, over `0..scanned`.
 	hits:       Vec<u32>,
 	/// The previous query's hits while rescanning them (a reused buffer).
@@ -843,6 +846,8 @@ impl Filter {
 		Self {
 			matchers: vec![PathMatcher::default(); threads],
 			parts: (0..threads).map(|_| Part::default()).collect(),
+			exclude: Vec::new(),
+			exclusions: None,
 			hits: Vec::new(),
 			spare: Vec::new(),
 			top: Vec::new(),
@@ -887,6 +892,16 @@ impl Filter {
 			m.set_query("");
 		}
 		self.reset();
+	}
+
+	/// Updates the tree exclusions, discarding the previous matches when they
+	/// change.
+	fn set_exclusions(&mut self, exclude: Vec<String>) {
+		if self.exclude != exclude {
+			self.exclusions = (!exclude.is_empty()).then(|| GlobFilter::tree_exclusions(&exclude));
+			self.exclude = exclude;
+			self.reset();
+		}
 	}
 
 	/// Runs `query` over the whole index: over the previous matches only when
@@ -979,8 +994,9 @@ impl Filter {
 		};
 		let next = AtomicUsize::new(0);
 		let limit = self.limit;
+		let exclusions = self.exclusions.as_ref();
 		let work = &|m: &mut PathMatcher, part: &mut Part| {
-			scan_part(m, index, cands, &next, part, limit, cancel);
+			scan_part(m, index, cands, &next, part, limit, cancel, exclusions);
 		};
 		for part in &mut self.parts[..parts] {
 			part.hits.clear();
@@ -1025,6 +1041,7 @@ fn scan_part(
 	part: &mut Part,
 	limit: usize,
 	cancel: &AtomicBool,
+	exclusions: Option<&GlobFilter>,
 ) {
 	let n = cands.len();
 	loop {
@@ -1037,8 +1054,13 @@ fn scan_part(
 			return;
 		}
 		let mut visit = |i: usize| {
-			if !index.is_removed(i)
-				&& let Some(score) = m.score(index.path(i))
+			if index.is_removed(i) {
+				return;
+			}
+			let path = index.path(i);
+			if let Some(score) = m.score(path)
+				&& !exclusions
+					.is_some_and(|filter| filter.excludes_path(&String::from_utf8_lossy(path)))
 			{
 				part.hits.push(i as u32);
 				push_top(&mut part.top, Hit { index: i as u32, score }, limit, index);
@@ -1121,7 +1143,7 @@ pub struct Found {
 /// What the owner tells the index thread.
 enum Command {
 	/// Run this query (empty: stop emitting).
-	Query(u32, String),
+	Query(u32, String, Vec<String>),
 	/// A path appeared.
 	Insert(Vec<u8>, bool),
 	/// A path (and its subtree) went.
@@ -1189,9 +1211,9 @@ impl Indexer {
 	/// results are emitted now over what is indexed so far and again as the
 	/// index grows (about every 50 ms while building); the last one has
 	/// `done`. Watcher patches re-emit the active query.
-	pub fn query(&self, generation: u32, query: String) {
+	pub fn query(&self, generation: u32, query: String, exclude: Vec<String>) {
 		self.stats.stale.store(true, Relaxed);
-		self.send(Command::Query(generation, query));
+		self.send(Command::Query(generation, query, exclude));
 	}
 
 	/// Adds a path the watcher found (not already indexed).
@@ -1309,7 +1331,9 @@ impl Service {
 			self.publish(index);
 			while let Ok(command) = self.rx.try_recv() {
 				match command {
-					Command::Query(generation, query) => self.set_query(generation, query),
+					Command::Query(generation, query, exclude) => {
+						self.set_query(generation, query, exclude);
+					},
 					patch => self.pending.push(patch),
 				}
 			}
@@ -1357,10 +1381,11 @@ impl Service {
 	}
 
 	/// Makes `query` the active one.
-	fn set_query(&mut self, generation: u32, query: String) {
+	fn set_query(&mut self, generation: u32, query: String, exclude: Vec<String>) {
 		self.generation = generation;
 		self.query = query;
 		self.fresh = true;
+		self.filter.set_exclusions(exclude);
 		if self.query.is_empty() {
 			self.filter.clear();
 		}
@@ -1369,7 +1394,7 @@ impl Service {
 	/// Applies one command to the built index.
 	fn apply(&mut self, index: &mut PathIndex, command: Command) {
 		match command {
-			Command::Query(generation, query) => self.set_query(generation, query),
+			Command::Query(generation, query, exclude) => self.set_query(generation, query, exclude),
 			Command::Insert(rel, is_dir) => {
 				if index.find(&rel).is_none() && index.insert(&rel, is_dir) {
 					self.changed = true;
@@ -1653,6 +1678,55 @@ mod tests {
 	}
 
 	#[test]
+	fn exclusions_apply_before_the_match_limit_and_survive_incremental_scans() {
+		let mut idx = PathIndex::new();
+		for i in 0..=TOP {
+			assert!(idx.insert(format!("tmp/{i}/needle.rs").as_bytes(), false));
+		}
+		let visible = b"long-visible-folder/needle.rs";
+		let other = b"long-visible-folder/needful.rs";
+		assert!(idx.insert(visible, false));
+		assert!(idx.insert(other, false));
+		let cancel = AtomicBool::new(false);
+		let mut filter = Filter::default();
+		assert!(filter.run(&idx, "need", &cancel));
+		assert_eq!(filter.total(), TOP + 3);
+		assert_eq!(filter.results().len(), TOP);
+		assert!(
+			filter
+				.results()
+				.iter()
+				.all(|h| idx.path(h.index as usize).starts_with(b"tmp/"))
+		);
+
+		filter.set_exclusions(vec!["tmp/".into()]);
+		assert!(filter.run(&idx, "need", &cancel));
+		assert_eq!(filter.total(), 2);
+		assert_eq!(filter.results().len(), 2);
+		assert!(filter.run(&idx, "needle", &cancel));
+		assert_eq!(filter.total(), 1);
+		assert_eq!(idx.path(filter.results()[0].index as usize), visible);
+
+		assert!(idx.insert(b"tmp/new/needle.rs", false));
+		assert!(idx.insert(b"long-visible-folder/needle-new.rs", false));
+		assert!(filter.extend(&idx, &cancel));
+		assert_eq!(filter.total(), 2);
+		assert_eq!(filter.results().len(), 2);
+		assert_eq!(idx.path(filter.results()[0].index as usize), visible);
+
+		filter.set_exclusions(vec!["long-visible-folder/".into()]);
+		assert!(filter.run(&idx, "needle", &cancel));
+		assert_eq!(filter.total(), TOP + 2);
+		assert_eq!(filter.results().len(), TOP);
+
+		filter.set_exclusions(Vec::new());
+		assert!(filter.run(&idx, "needle visible", &cancel));
+		assert_eq!(filter.total(), 2);
+		assert_eq!(filter.results().len(), 2);
+		assert_eq!(idx.path(filter.results()[0].index as usize), visible);
+	}
+
+	#[test]
 	fn canceled_runs_leave_nothing_and_restart_fresh() {
 		let paths = synthetic(40_000, 3);
 		let mut idx = PathIndex::new();
@@ -1687,14 +1761,14 @@ mod tests {
 				.map(|m| String::from_utf8_lossy(&m.path).into_owned())
 				.collect()
 		};
-		indexer.query(1, "carg".into());
+		indexer.query(1, "carg".into(), Vec::new());
 		let found = wait_done(1);
 		assert_eq!(names(&found), ["Cargo.toml"]);
 		assert_eq!(found.indexed as usize, indexer.len());
 		assert!(indexer.built_at().is_some() && indexer.bytes() > 0 && !indexer.capped());
 
-		indexer.query(2, "zzz".into());
-		indexer.query(3, "rs".into());
+		indexer.query(2, "zzz".into(), Vec::new());
+		indexer.query(3, "rs".into(), Vec::new());
 		let found = wait_done(3);
 		assert_eq!(names(&found)[0], "src/main.rs");
 		assert!(found.items.iter().all(|m| !m.dir));
@@ -1708,7 +1782,7 @@ mod tests {
 		};
 		while !patched(&wait_done(3)) {}
 
-		indexer.query(4, String::new());
+		indexer.query(4, String::new(), Vec::new());
 		indexer.insert(b"other.rs".to_vec(), false);
 		assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "an empty query emits nothing");
 		drop(indexer);

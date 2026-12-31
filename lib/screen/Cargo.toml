@@ -62,7 +62,13 @@ pollster.workspace = true
 # live, the portal's private token file and nonblocking pipes; the async I/O
 # runtime the Wayland portal's D-Bus calls run on.
 stencil-os.workspace = true
+# Input where the portal has none: the compositor's virtual pointer and
+# keyboard, and the keymap whose state the keyboard reports.
+wayland-client.workspace = true
+wayland-protocols-misc.workspace = true
+wayland-protocols-wlr.workspace = true
 x11rb.workspace = true
+xkbcommon-dl.workspace = true
 zbus.workspace = true
 
 # The tests' stand-in for the session bus serves the portal peer to peer, and

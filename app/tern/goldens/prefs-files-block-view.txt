@@ -1,0 +1,13 @@
+# Settings › Files & Editor, on desktop and in the phone's stacked Settings.
+size 1440 900
+ready
+prefs files
+wait 500
+shot prefs-files-block-view
+prefs close
+size 390 844 3
+phone
+home-indicator 34
+prefs files
+wait 500
+shot prefs-files-block-view-phone

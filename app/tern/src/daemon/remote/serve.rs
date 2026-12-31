@@ -163,7 +163,7 @@ impl Server {
 		Service {
 			version: crate::VERSION.to_owned(),
 			commit: crate::commit().unwrap_or_default().to_owned(),
-			target: crate::update::target().to_owned(),
+			target: crate::service::target().to_owned(),
 			#[cfg(unix)]
 			system: matches!(self.mode, Mode::System { .. }),
 			#[cfg(windows)]
@@ -190,9 +190,30 @@ struct Args {
 	/// `--relay`, `--relay-ca`: the relay clients with no direct way reach
 	/// the service through (none with `--relay none`).
 	relay:           Infra,
+	/// Whether `--relay` was given.
+	named_relay:     bool,
 	/// How the service finds addresses to offer: no STUN servers with
 	/// `--no-stun`, no router port mapping with `--no-portmap`.
 	punch:           PunchConfig,
+}
+
+impl Args {
+	/// Holds a user's own service to
+	/// [`Settings::relay`](crate::settings::Settings::relay) off: no relay, no
+	/// STUN server, no router port mapping.
+	///
+	/// # Errors
+	/// What to print: `--relay` named a relay, which the setting refuses, also
+	/// when a running service starts again because the setting changed.
+	fn keep_off_relay(&mut self) -> Result<(), String> {
+		if self.named_relay && self.relay.relay.is_some() {
+			return Err(stencil_i18n::tr!("daemon.remote_serve.relay_off").into_owned());
+		}
+		self.relay = Infra::none();
+		self.punch.stun_servers = Some(Vec::new());
+		self.punch.portmap = false;
+		Ok(())
+	}
 }
 
 /// The variable naming the service's state directory when `--state-dir`
@@ -399,6 +420,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 		authorized_keys: None,
 		state_dir:       None,
 		relay:           default_infra(),
+		named_relay:     false,
 		punch:           PunchConfig::for_server(),
 	};
 	let mut ca = None;
@@ -424,6 +446,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 			"--state-dir" => out.state_dir = Some(PathBuf::from(value()?)),
 			"--relay" => {
 				let value = value()?;
+				out.named_relay = true;
 				out.relay.relay = if value == "none" {
 					None
 				} else {
@@ -464,7 +487,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 ///
 /// # Errors
 /// What to print: the file cannot be read, or holds no certificate.
-fn relay_ca(path: &Path) -> Result<CertificateDer<'static>, String> {
+pub(super) fn relay_ca(path: &Path) -> Result<CertificateDer<'static>, String> {
 	let why = |error: String| format!("--relay-ca: {}: {error}", path.display());
 	let bytes = std::fs::read(path).map_err(|e| why(e.to_string()))?;
 	let cert = if bytes.starts_with(b"-----BEGIN") {
@@ -605,7 +628,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 		);
 		ExitCode::FAILURE
 	};
-	let args = match parse(args) {
+	let mut args = match parse(args) {
 		Ok(args) => args,
 		Err(error) => {
 			tracing::error!(error = %error, "remote server startup failed");
@@ -619,6 +642,22 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			return ExitCode::from(2);
 		},
 	};
+	// A user's own service goes by their relay setting; the system service
+	// (root) does not read it.
+	let allowed = args.user.then(super::relay::allowed);
+	if allowed == Some(false)
+		&& let Err(error) = args.keep_off_relay()
+	{
+		errln!(
+			"{}",
+			stencil_i18n::tr!(
+				"daemon.remote_serve.serve_2",
+				error = stencil_i18n::Arg::display(&error),
+			)
+		);
+		errln!("{}", stencil_i18n::tr!("daemon.remote_serve.see_help"));
+		return ExitCode::from(2);
+	}
 	#[cfg(unix)]
 	let mode = if args.user {
 		user_mode(&args)
@@ -655,10 +694,12 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 		},
 	};
 	// Found before any install renames this executable aside.
-	let takes = std::env::current_exe()
+	let exe = std::env::current_exe()
 		.and_then(|exe| exe.canonicalize())
-		.ok()
-		.and_then(|exe| super::update::updatable(&exe))
+		.ok();
+	let takes = exe
+		.as_deref()
+		.and_then(super::update::updatable)
 		.map(|install| {
 			if args.user {
 				Takes::Build(install)
@@ -812,11 +853,28 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			accept_loop(Arc::clone(&server), endpoint.clone(), Some(direct)),
 			tracing::debug_span!("remote_accept"),
 		));
-		tokio::select! {
-			() = asked => {},
-			() = server.updates.restart.now.notified() => {},
+		// A user's own service whose setting changed starts again, to serve as
+		// it says now. An update being installed restarts it by itself.
+		let turned = async {
+			let (Some(was), Some(exe)) = (allowed, exe) else {
+				return std::future::pending().await;
+			};
+			loop {
+				super::relay::changed_from(was).await;
+				if !server.updates.restart.busy() {
+					return exe;
+				}
+				// The update's own restart picks the setting up; should it
+				// fail, look again.
+				server.updates.restart.failed.notified().await;
+			}
+		};
+		let turned = tokio::select! {
+			() = asked => None,
+			() = server.updates.restart.now.notified() => None,
+			exe = turned => Some(exe),
 			_ = accepting => return Err(ExitCode::FAILURE),
-		}
+		};
 		tracing::info!("remote server stopping");
 		errln!("{}", stencil_i18n::tr!("daemon.remote_serve.serve_stopping"));
 		tracing::Instrument::instrument(
@@ -829,8 +887,17 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 		if let Some(link) = &link {
 			link.stop();
 		}
-		let again = server.updates.restart.exe.lock().take();
-		Ok(again)
+		let updated = server.updates.restart.exe.lock().take();
+		Ok(updated
+			.map(|exe| {
+				let why =
+					stencil_i18n::tr!("daemon.remote_serve_update.serve_starting_again_updated_build");
+				(exe, why)
+			})
+			.or_else(|| {
+				let why = stencil_i18n::tr!("daemon.remote_serve.relay_changed");
+				turned.map(|exe| (exe, why))
+			}))
 	});
 	// The endpoint, the connections and every task go with the runtime
 	// (and on Windows the control pipe after them): what starts next finds
@@ -839,7 +906,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	#[cfg(windows)]
 	drop(held);
 	match served {
-		Ok(Some(exe)) => start_again(&exe),
+		Ok(Some((exe, why))) => start_again(&exe, &why),
 		Ok(None) => ExitCode::SUCCESS,
 		Err(code) => code,
 	}

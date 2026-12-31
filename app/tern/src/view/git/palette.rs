@@ -32,7 +32,7 @@ use stencil_git::{
 };
 use stencil_hash::HashSet;
 use stencil_i18n::tr;
-use stencil_textbuf::fuzzy::{fuzzy, long_match};
+use stencil_textbuf::fuzzy::long_match;
 use stencil_ui::{NodeId, Shortcut, ui};
 use tern_icons::Icon;
 
@@ -43,7 +43,7 @@ use crate::view::{
 	Tern,
 	commands::Command,
 	keymap::{self, GitKey},
-	palette::Scope,
+	palette::{FIT, Field, Scope, rate, rate_row},
 	prefs,
 };
 
@@ -52,8 +52,9 @@ use crate::view::{
 const COMMIT_SCAN: usize = 20_000;
 /// Most rows a scoped list shows (bounds the DOM for huge ref lists).
 const SCOPED_CAP: usize = 300;
-/// Score of a commit whose id starts with the typed hex prefix.
-const SHA_SCORE: f64 = 60.0;
+/// Score of a commit whose id starts with the typed hex prefix: above any
+/// match in a text.
+const SHA_SCORE: f64 = 4.0 * FIT;
 
 /// A palette section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -486,8 +487,8 @@ pub fn search(ctx: &Context<'_>, scope: Scope, query: &str) -> Vec<Section> {
 
 /// [`long_match`] of `query` in a commit subject or author, a little under
 /// a short label with the same hits so commands stay first.
-fn long_hit(query: &str, text: &str) -> Option<(f64, Vec<usize>)> {
-	long_match(query, text).map(|m| (m.score - 0.5, m.hits))
+fn long_hit(query: &str, text: &str, field: Field) -> Option<(f64, Vec<usize>)> {
+	long_match(query, text).map(|m| (rate(&m, text, field) - 0.5, m.hits))
 }
 
 /// Hits with how many match: all of them.
@@ -496,8 +497,8 @@ fn counted(hits: Vec<Hit>) -> (Vec<Hit>, usize) {
 	(hits, total)
 }
 
-/// Matches `query` against an item: the label (highlighted), else the sub
-/// line, else the keywords, each a little weaker.
+/// Matches `query` against an item: the label (highlighted), the sub line
+/// and the keywords.
 fn score(item: &Item, query: &str) -> Option<(f64, Vec<usize>)> {
 	score_parts(query, &item.label, item.sub.as_deref(), item.keywords)
 }
@@ -509,13 +510,8 @@ fn score_parts(
 	sub: Option<&str>,
 	keywords: &str,
 ) -> Option<(f64, Vec<usize>)> {
-	if let Some(m) = fuzzy(query, label) {
-		return Some((m.score, m.hits));
-	}
-	if let Some(m) = sub.and_then(|s| fuzzy(query, s)) {
-		return Some((m.score - 3.0, Vec::new()));
-	}
-	fuzzy(query, keywords).map(|m| (m.score - 4.0, Vec::new()))
+	let sub = sub.map(|s| (s, Field::Detail));
+	rate_row(query, label, sub.into_iter().chain([(keywords, Field::Keyword)]))
 }
 
 /// Keeps the items matching `query`, best first (registry order breaks
@@ -1221,10 +1217,10 @@ fn commits(ctx: &Context<'_>, query: &str) -> Vec<Hit> {
 	for (i, c) in scan.enumerate() {
 		if hex && c.id.starts_with(&prefix) {
 			found.push((SHA_SCORE, i, Vec::new()));
-		} else if let Some((score, marks)) = long_hit(query, &c.subject) {
+		} else if let Some((score, marks)) = long_hit(query, &c.subject, Field::Label) {
 			found.push((score, i, marks));
-		} else if let Some((score, _)) = long_hit(query, &c.author) {
-			found.push((score - 3.0, i, Vec::new()));
+		} else if let Some((score, _)) = long_hit(query, &c.author, Field::Detail) {
+			found.push((score, i, Vec::new()));
 		}
 	}
 	found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));

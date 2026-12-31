@@ -210,6 +210,13 @@ tools included) read as one diff stat, and each step's line reads its own beside
 its text.
 Hover the head's stat to preview the affected files and their counts. Click
 it to review the run's recorded diffs, independently of the files on disk.
+The head also shows a star and the tokens the run's Spotlight notes saved
+together, without what held-out results only would have saved, unless every
+result in the run was held out. When a note offers a `run` action, a click,
+Enter or Space on this total runs it for the whole run and leaves the fold as
+it is ([Pointer actions](../protocol/input.md#pointer-actions)), and the star
+always shows, alone when no note has a count; without a `run` action the total
+is part of the head.
 
 Each step reads as one `div.sf-work-line`: the tool's icon and `intent` (else its
 `title`, with the `command` or `target` beside it), the command and the time on
@@ -220,8 +227,11 @@ clicking anywhere else on the line toggles the step when it is expandable. A tho
 files and the accent when it ran an outside program, its tooltip in words
 (`"read"` leaves none). The Spotlight notes on a step (role
 `omp.tool.spotlight`) always fold: the line reads their star and the tokens they
-saved together ("★ 2.2k"), a click on it running the first note's `click` action
-(omp opens the comparison). A run shows the lines of its last five steps, the
+saved together ("★ 2.2k"), held-out results counted as in the head, a click on
+it running the first note's `click` action (omp opens the comparison). A count in
+a note's `aria` (`"spotlight: saved 1,550 toks"`) replaces the rounded one in its
+words ("saved 1.6K toks"), on the line and in the head's total.
+A run shows the lines of its last five steps, the
 head naming the tools and count of the steps before those (their icons and
 "+12"); a thought read in full (Tern's *Fold thinking* off) counts a step per
 step of its rail, so the head holds the first ones of a long thought. While the
@@ -231,8 +241,8 @@ last step shows whole (`.sf-work-now`); once an answer, a cancel, an interrupted
 reply, a failed request, a prompt or the turn's end comes, that step folds to its
 line too. With Tern's *Fold finished work* switch on, a run the agent no longer
 works on holds every step the user did not open, so it reads as its head and the
-line of their icons and count alone. A click on the head lines up every step, and
-a second folds them back.
+line of their icons and count alone. A click elsewhere on the head lines up every
+step, and a second folds them back.
 A click on a line opens its step under it (`.sf-work-open`), the line
 standing for its own head: what the step folds away (its thoughts, a tool's hidden
 body) opens, while a tool or card collapsed to a `preview` keeps it, its button

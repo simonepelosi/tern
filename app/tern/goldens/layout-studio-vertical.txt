@@ -1,5 +1,5 @@
 # Studio, vertical tabs: session groups down the left under the traffic lights, each row a Deck
-# icon and title, the active one highlighted; a Preferences gear and the filter at the foot.
+# icon and title, the active one highlighted; a Preferences gear, the bell and the filter at the foot.
 ready
 layout studio
 session rename "design"

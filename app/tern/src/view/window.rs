@@ -1050,6 +1050,44 @@ impl Asked {
 	}
 }
 
+/// Code views waiting for a Vim put. Only live windows attach a system
+/// clipboard; an offscreen document can supply its own in-memory clipboard.
+#[cfg(desktop)]
+#[derive(Default)]
+struct VimPuts(VecDeque<stencil_code::vim::ClipboardRead>);
+
+#[cfg(desktop)]
+pub(super) fn vim_clipboard(ui: &mut Document, read: stencil_code::vim::ClipboardRead) {
+	let window = ui.root();
+	if let Some(puts) = ui.state_mut::<VimPuts>(window) {
+		puts.0.push_back(read);
+	} else {
+		let text = ui
+			.state::<ClipboardData>(window)
+			.and_then(|data| data.text.clone());
+		stencil_code::vim::clipboard_ready(ui, read, text);
+	}
+}
+
+#[cfg(desktop)]
+fn read_vim_puts(ui: &mut Document, host: &Host) {
+	let window = ui.root();
+	while let Some(read) = ui
+		.state_mut::<VimPuts>(window)
+		.and_then(|puts| puts.0.pop_front())
+	{
+		if ui.contains(read.root) {
+			stencil_window::read_clipboard(
+				ui,
+				read.root,
+				host.clipboard_reader(),
+				|clipboard| clipboard.text(),
+				move |ui, text| stencil_code::vim::clipboard_ready(ui, read, text),
+			);
+		}
+	}
+}
+
 /// Reads the system clipboard `reader` off the UI thread
 /// ([`stencil_window::read_clipboard`]: a slow or hung app that copied
 /// never stalls the window) and lands the paste as `landing` says once
@@ -1258,6 +1296,12 @@ fn wait_for_read(app: &mut Tern, pane: u64) -> u64 {
 		.or_default()
 		.push_back(PaneInput::Reading { id, timer });
 	id
+}
+
+/// Whether input for pane `pane` waits behind a paste that has not landed
+/// ([`queue_grid_input`]).
+pub(super) fn input_waits(doc: &mut Document, pane: u64) -> bool {
+	Pastes::queue(doc, pane).is_some()
 }
 
 /// Accepts input already routed to this pane if an earlier paste has not
@@ -1666,8 +1710,8 @@ fn ask_paste(app: &mut Tern) {
 
 /// Edit ▸ Paste's routes ([`Tern::paste`]): a canvas holding the keys, the
 /// draft editor ([`paste_draft`]), a rendered Markdown view's copied
-/// Markdown, a grid ([`paste`]). Whether one took it; else the window
-/// pastes the text into the focused field.
+/// Markdown, a note's image, a grid ([`paste`]). Whether one took it; else the
+/// window pastes the text into the focused field.
 fn paste_doc(app: &mut Tern, clipboard: &dyn stencil_window::Clipboard) -> bool {
 	if super::canvas::takes_paste(app) && super::canvas::paste(app, clipboard) {
 		return true;
@@ -1679,6 +1723,14 @@ fn paste_doc(app: &mut Tern, clipboard: &dyn stencil_window::Clipboard) -> bool 
 	// Rendered Markdown pastes copied Markdown with its formatting.
 	if let Some(markdown) = super::file::pasted_markdown(app, clipboard) {
 		app.ui.handle_input(InputEvent::Paste(markdown));
+		app.render();
+		return true;
+	}
+	if super::file::takes_image(app)
+		&& clipboard.text().is_none_or(|text| text.is_empty())
+		&& let Some(image) = clipboard.data().image
+	{
+		super::file::paste_markdown_image(app, image);
 		app.render();
 		return true;
 	}
@@ -1805,6 +1857,10 @@ impl Doc for Tern {
 	// starts again for `tern restart`; headless sessions never attach.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	fn attached(&mut self, host: &mut Host) {
+		#[cfg(windows)]
+		super::csd::set_tablet_posture(self, host.tablet_posture());
+		#[cfg(desktop)]
+		self.ui.set_state(self.ui.root(), VimPuts::default());
 		if self.is_quick() {
 			// No controls at all: the app's chrome, which draws none here.
 			stencil_kit::chrome::controls::WindowControls::request(host, false);
@@ -1849,6 +1905,9 @@ impl Doc for Tern {
 			super::windows::carry(self);
 			super::cloud::attach(self, bus.waker(Capability::Cloud));
 		}
+		// A phone has no Stencil account: its reports go without one.
+		#[cfg(all(native, not(desktop)))]
+		crate::report::start(|| None);
 		super::carly::set_wake(self, bus.waker(Capability::Carly));
 		let windows = bus.clone();
 		super::windows::attach(self, Wake::new(move || windows.wake_window()));
@@ -1900,6 +1959,10 @@ impl Doc for Tern {
 	}
 
 	fn host_event(&mut self, host: &mut Host, event: &Event) -> bool {
+		if let Event::TabletPosture(on) = *event {
+			super::csd::set_tablet_posture(self, on);
+			return true;
+		}
 		self.stage.reclaim_terms(&mut self.session);
 		self.drain_deferred();
 		// The window the user works in sizes the programs it shows, though
@@ -2065,7 +2128,9 @@ impl Doc for Tern {
 		// The system clipboard waits on the app that copied: what reads more
 		// than the text reads it off the UI thread ([`read_paste`]); a grid's
 		// and a draft's paste take their own routes there.
-		if (super::canvas::takes_paste(self) || super::file::takes_markdown(self))
+		if (super::canvas::takes_paste(self)
+			|| super::file::takes_markdown(self)
+			|| super::file::takes_image(self))
 			&& let Some(reader) = clipboard.detach()
 		{
 			read_paste(self, reader, Landing::Doc);
@@ -2223,6 +2288,7 @@ impl Doc for Tern {
 		// The find bar and tab fades follow measured geometry and scroll,
 		// including when only the document moved.
 		super::find::follow(self);
+		super::chat_select::follow(self);
 		// The phone marks links in the rows the grids now show.
 		super::termlinks::fit(self);
 		// A page that crashed drawing gets the phone's crash bar.
@@ -2240,9 +2306,9 @@ impl Doc for Tern {
 	}
 
 	fn sync(&mut self, host: &mut Host) {
-		#[cfg(target_os = "macos")]
+		#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 		{
-			self.desktop.report.refresh_hz = Some(host.refresh_hz());
+			self.report.refresh_hz = Some(host.refresh_hz());
 		}
 		self.turn(host);
 		// The turn is over, whatever it last looked at: panes parsing in the
@@ -2277,8 +2343,8 @@ impl HasSystem for Tern {
 				return;
 			},
 			#[cfg(native)]
-			SystemEvent::Received(paths) => {
-				super::received::received(self, paths);
+			SystemEvent::Received(share) => {
+				super::received::received(self, share);
 				return;
 			},
 			// A browser tab never gets one: each page is its own instance.
@@ -2344,13 +2410,18 @@ impl HasSystem for Tern {
 				super::notices::phase(self, *phase);
 				return;
 			},
+			#[cfg(native)]
+			SystemEvent::AppIconFinished { active, error } => {
+				super::app_icon::finished(self, active.as_deref(), error.as_deref());
+				return;
+			},
 			SystemEvent::GlobalShortcut(accelerator)
 				if super::windows::hotkey_pressed(self, *accelerator) =>
 			{
 				return;
 			},
 			// A registered link: a "Connect from mobile" code pairs, a link to
-			// an omp session comes back to it, one to a host's window
+			// an omp session, a pane or a tab goes to it, one to a host's window
 			// (`tern remote attach`) shows it. Plugins get the next chance.
 			SystemEvent::OpenUrl(url) => {
 				#[cfg(native)]
@@ -2409,8 +2480,8 @@ impl GpuPolicy for Tern {
 	fn opened(&mut self, info: &stencil_ui::gfx::GpuInfo) {
 		#[cfg(native)]
 		super::hangs::attach(self);
-		#[cfg(desktop)]
-		crate::crash::gpu(info);
+		#[cfg(native)]
+		crate::facts::gpu(info);
 		// Record the actual adapter, not the renderer setting that requested it.
 		#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 		crate::launch_guard::opened(info);
@@ -2512,7 +2583,11 @@ impl Tern {
 				set_status_bar(self, host.status_bar());
 				#[cfg(target_os = "ios")]
 				set_overscan(self, host.overscan());
+				#[cfg(target_os = "android")]
+				self.stage.follow_keyboard(host.keyboard_slides());
 			}
+			#[cfg(not(desktop))]
+			super::phone_sheet::set_keyboard(self, host.keyboard_up());
 			let lights =
 				tabbar::titlebar_height(super::shell::chrome(self), super::zoom::factor(self));
 			if self.lights != Some(lights) {
@@ -2526,6 +2601,9 @@ impl Tern {
 			if !self.is_quick() {
 				reopen(self, host, Reopen::Shown);
 				let size = host.size();
+				// Windows shrinks it only while the on-screen keyboard is up.
+				#[cfg(windows)]
+				let size = host.size_off_keyboard().unwrap_or(size);
 				// Full screen's size is the display's, not the window's.
 				if !host.is_fullscreen() && self.session.set_window_place(DSize::from(size), None, None)
 				{
@@ -2542,6 +2620,8 @@ impl Tern {
 					paste_asked(self, &*host);
 				}
 			}
+			#[cfg(desktop)]
+			read_vim_puts(&mut self.ui, host);
 			super::git::host_sync(self);
 			#[cfg(native)]
 			super::daemon::ask(self);

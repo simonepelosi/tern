@@ -581,7 +581,7 @@ if [[ -n ${TERN_ACP-} ]]; then
 			command "$cli" "$@"
 		fi
 	}
-	for _ksi_cli in claude codex copilot agy vibe; do
+	for _ksi_cli in claude codex copilot agy vibe opencode pi; do
 		(( $+functions[$_ksi_cli] || $+aliases[$_ksi_cli] )) ||
 			functions[$_ksi_cli]="_ksi_acp $_ksi_cli \"\$@\""
 	done

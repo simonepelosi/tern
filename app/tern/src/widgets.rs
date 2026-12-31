@@ -278,7 +278,7 @@ impl Builtin {
 			Self::Gpu => "Graphics processor load",
 			Self::Disk => "Space used on the home volume",
 			Self::Network => "Download and upload speed",
-			Self::Load => "Runnable processes, 1, 5 and 15 minutes",
+			Self::Load => "Load average over 1, 5 and 15 minutes",
 			Self::Agents => "Agents working, and those waiting on you",
 			Self::Clock => "The time",
 			Self::Version => "Tern's version, and an update ready to install",

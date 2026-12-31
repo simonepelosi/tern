@@ -187,6 +187,72 @@ fn a_chat_shows_nothing_of_the_inspector_while_its_setting_is_off() {
 	assert!(!offered(&app));
 }
 
+/// Where the first node `selector` matches shows.
+fn rect(app: &mut Tern, selector: &str) -> stencil_ui::gfx::Rect {
+	let node = app.ui.query_all(selector).unwrap()[0];
+	app.ui.rect(node).raw()
+}
+
+/// The stage, the inspector and Files at rest, in frames from `at` on.
+fn boxes(app: &mut Tern, at: f64) -> [stencil_ui::gfx::Rect; 3] {
+	// The inspector takes its room once a frame fits the stage's size.
+	for frame in 0..3 {
+		let now = at + 500.0 * f64::from(frame);
+		app.render();
+		app.ui.update(now);
+		stencil_window::Doc::fit(app, now);
+	}
+	[".tn-stage", ".tn-inspector", ".ft"].map(|selector| rect(app, selector))
+}
+
+#[test]
+fn files_floating_on_the_right_stands_at_the_windows_edge_over_the_inspector() {
+	let dir = tempfile::tempdir().unwrap();
+	let (mut app, _) = chat(dir.path(), true);
+	// Narrow enough for Files to float, wide enough for the inspector.
+	app.ui.set_viewport(800.0, 720.0, 1.0);
+	app.session.settings.file_tree.side = crate::settings::FilesSide::Right;
+	app.change_chrome(|c| (c.files.width, c.files.open) = (350, true));
+	let [stage, inspector, over] = boxes(&mut app, 0.0);
+	assert!(app.ui.has_class(app.ui.root(), "ft-over"));
+	assert!(inspector.w > 0.0 && (stage.max().x - inspector.x).abs() < 0.5, "{inspector:?}");
+	assert!((over.max().x - inspector.max().x).abs() < 0.5, "{over:?}, {inspector:?}");
+
+	crate::view::inspector_dock::toggle(&mut app);
+	let [stage, _, alone] = boxes(&mut app, 2000.0);
+	assert!((alone.x - over.x).abs() < 0.5, "Files moved: {over:?} → {alone:?}");
+	assert!((stage.max().x - alone.max().x).abs() < 0.5, "{stage:?}, {alone:?}");
+}
+
+#[test]
+fn files_on_the_right_stands_beyond_the_inspector_and_stays_put() {
+	let dir = tempfile::tempdir().unwrap();
+	let (mut app, _) = chat(dir.path(), true);
+	app.session.settings.file_tree.side = crate::settings::FilesSide::Right;
+	app.change_chrome(|c| c.files.open = true);
+	let [stage, inspector, files] = boxes(&mut app, 0.0);
+	assert!((stage.max().x - inspector.x).abs() < 0.5, "{stage:?}, {inspector:?}");
+	assert!((inspector.max().x - files.x).abs() < 0.5, "{inspector:?}, {files:?}");
+
+	crate::view::inspector_dock::toggle(&mut app);
+	let [stage, _, alone] = boxes(&mut app, 2000.0);
+	assert!((alone.x - files.x).abs() < 0.5, "Files moved: {files:?} → {alone:?}");
+	assert!((stage.max().x - alone.x).abs() < 0.5, "{stage:?}, {alone:?}");
+
+	// Hiding Files, the inspector travels out to the window's edge with it,
+	// its resize edge on the seam all the way.
+	crate::view::inspector_dock::toggle(&mut app);
+	let [_, start, _] = boxes(&mut app, 4000.0);
+	let seam = rect(&mut app, ".tn-insp-grip").x - start.x;
+	crate::view::files::toggle(&mut app);
+	app.ui.update(5100.0);
+	let mid = rect(&mut app, ".tn-inspector");
+	let grip = rect(&mut app, ".tn-insp-grip");
+	let [_, end, _] = boxes(&mut app, 6000.0);
+	assert!(start.x < mid.x && mid.x < end.x, "{start:?} → {mid:?} → {end:?}");
+	assert!((grip.x - mid.x - seam).abs() < 0.5, "{grip:?} left the seam of {mid:?}");
+}
+
 #[test]
 #[cfg(native)]
 fn inspector_toggle_and_width_are_local_to_each_window() {

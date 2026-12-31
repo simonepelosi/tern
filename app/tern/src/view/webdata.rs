@@ -15,7 +15,7 @@
 //! again in it. Settings › General › Browser picks the store new blocks
 //! and agents' pages start in and deletes profiles ([`delete_profile`]).
 //!
-//! Only macOS and Linux keep pages in stores of their choosing
+//! Only macOS, Linux and Android keep pages in stores of their choosing
 //! ([`STORES`]); elsewhere the chip stays hidden.
 
 use stencil_i18n::tr;
@@ -37,7 +37,7 @@ use crate::{
 /// Whether this build's browser blocks keep their pages in website data
 /// stores of their choosing (the chip, its menu, Settings › General ›
 /// Browser).
-pub const STORES: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+pub const STORES: bool = cfg!(any(target_os = "macos", target_os = "linux", target_os = "android"));
 
 /// What browser block `id`'s profile chip says; `None` hides it (a build
 /// without stores, the peek's page, no browser block).

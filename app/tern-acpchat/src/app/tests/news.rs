@@ -348,7 +348,7 @@ fn changelog_shows_the_recent_notes_whatever_the_setting() {
 	chat.initialized();
 	chat.session("s1");
 	let commands = chat.app.all_commands();
-	assert_eq!(commands.iter().filter(|(n, _)| n == "changelog").count(), 1);
+	assert_eq!(commands.iter().filter(|c| c.name == "changelog").count(), 1);
 
 	chat.app.transcript.notice(Tone::Info, "earlier");
 	chat.submit("/changelog", Delivery::Interrupt);
@@ -423,8 +423,9 @@ fn an_agent_keeps_its_own_changelog() {
 		chat.app.transcript.session.commands =
 			vec![acp::AvailableCommand::new("changelog", "The agent's own")];
 		let commands = chat.app.all_commands();
-		let own: Vec<_> = commands.iter().filter(|(n, _)| n == "changelog").collect();
-		assert!(matches!(own[..], [(_, about)] if about == "The agent's own"));
+		let own: Vec<_> = commands.iter().filter(|c| c.name == "changelog").collect();
+		assert_eq!(own.len(), 1);
+		assert_eq!(own[0].about, "The agent's own");
 		chat.submit("/changelog", Delivery::Interrupt);
 		assert_eq!(chat.prompted(1), ["/changelog"]);
 	}

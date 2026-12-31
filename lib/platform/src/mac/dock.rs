@@ -38,6 +38,9 @@ thread_local! {
 	/// dropped: the process exits with it.
 	static BAR: ManuallyDrop<RefCell<Option<Retained<ProgressBar>>>> =
 		const { ManuallyDrop::new(RefCell::new(None)) };
+	/// Set once `set_app_icon` installed an explicit user choice so the
+	/// deferred `after_launch` install does not overwrite it.
+	static CUSTOM_ICON: Cell<bool> = const { Cell::new(false) };
 }
 
 define_class!(
@@ -135,6 +138,9 @@ pub fn after_launch() {
 /// (`CFBundleIconFile` / `CFBundleIconName`): unbundled runs (`cargo run`,
 /// `target/release/<app>`) would show the generic executable icon.
 pub fn install_app_icon(mtm: MainThreadMarker) {
+	if CUSTOM_ICON.with(Cell::get) {
+		return;
+	}
 	let Some(icon) = crate::app_identity().icon else {
 		return;
 	};
@@ -168,6 +174,47 @@ pub fn install_app_icon(mtm: MainThreadMarker) {
 	unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
 	// A progress bar shown before this drew over the generic icon: redraw it
 	// over this one.
+	let shown = BAR.with(|bar| bar.borrow_mut().take().map(|bar| bar.ivars().get()));
+	if let Some(progress) = shown {
+		set_progress(mtm, progress);
+	}
+}
+
+/// Sets the running app's Dock and app-switcher icon to `choice` (`None` or
+/// empty PNG restores the primary bundled icon).
+pub fn set_app_icon(mtm: MainThreadMarker, choice: Option<&crate::AppIconChoice>) {
+	let png = choice.filter(|c| !c.png.is_empty()).map(|c| c.png);
+	let Some(bytes) = png else {
+		CUSTOM_ICON.with(|c| c.set(false));
+		let app = NSApplication::sharedApplication(mtm);
+		// Passing `nil` restores the bundle's primary icon when bundled.
+		// SAFETY: `nil` is explicitly documented to reset to the default icon.
+		unsafe { app.setApplicationIconImage(None) };
+		install_app_icon(mtm);
+		refresh_progress(mtm);
+		return;
+	};
+	CUSTOM_ICON.with(|c| c.set(true));
+	// SAFETY: `bytes` is `'static` and read-only; `freeWhenDone: false` leaves
+	// it untouched when `NSData` is released.
+	let data = unsafe {
+		NSData::dataWithBytesNoCopy_length_freeWhenDone(
+			NonNull::from(bytes).cast(),
+			bytes.len(),
+			false,
+		)
+	};
+	let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+		tracing::warn!("cannot decode the selected app icon");
+		return;
+	};
+	// SAFETY: `image` is a valid non-nil `NSImage`.
+	unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+	refresh_progress(mtm);
+}
+
+/// Redraws an active Dock progress overlay over the current application icon.
+fn refresh_progress(mtm: MainThreadMarker) {
 	let shown = BAR.with(|bar| bar.borrow_mut().take().map(|bar| bar.ivars().get()));
 	if let Some(progress) = shown {
 		set_progress(mtm, progress);

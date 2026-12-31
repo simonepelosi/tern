@@ -90,7 +90,9 @@
 //!   Input is the mouse and touchpad (wheel steps, magnify steps with Ctrl;
 //!   pinches as phased ones) plus pen and touch contacts from `WM_POINTER*`
 //!   messages (pressure, pen tilt); touch pinch and rotate are the document's
-//!   to recognize from the touches. The close button, Alt+F4 and the taskbar's
+//!   to recognize from the touches. A finger's tap on a text field asks for the
+//!   on-screen keyboard (`Host::tapped`), and the content of a window left
+//!   under it is laid out above it. The close button, Alt+F4 and the taskbar's
 //!   Close window arrive as `Event::CloseRequested` first. Its accessibility
 //!   tree is exposed to Narrator and other UI Automation clients through
 //!   AccessKit's Windows adapter. Drag and drop goes through OLE: the window is
@@ -128,31 +130,32 @@
 //!   ones get a GTK-like frame while they float: libadwaita's shadow outside
 //!   the window on subsurfaces, resize handles in a band outside the edges, and
 //!   rounded corners (`Host::window_radius`) the app clips its content to;
-//!   maximized, tiled and full-screen windows are square without a shadow.
-//!   Frameless, tiled and X11's client-decorated windows resize from a band
-//!   inside their edges and are square. Windows with a material are translucent
-//!   (the desktop shows through unblurred; on X11 only where a compositing
-//!   manager runs), blurred behind by compositors with
-//!   `ext_background_effect_v1` or `KWin` on X11 (`Host::set_backdrop`).
-//!   Desktop accessories: [`Chrome::Bare`] windows show only the app's pixels
-//!   (no frame, decorations or host-drawn shadow; translucent on Wayland and on
-//!   X11 where a compositing manager runs, opaque X11 windows elsewhere), and
-//!   where a window takes the pointer (`Host::set_input_region`: rects, or none
-//!   for click-through windows) is its input region (Wayland) or input shape
-//!   (X11). On Wayland compositors with `zwlr_layer_shell_v1` (KDE, wlroots
-//!   compositors, Hyprland, COSMIC) [`Level::Status`] windows are overlay layer
-//!   surfaces: above every window on every workspace, placed at their
-//!   `position` (and `Window::set_frame`) within the output they opened on,
-//!   taking the keyboard only on demand while `Window::make_key` holds;
-//!   elsewhere (GNOME, Weston) they are ordinary toplevels the compositor
-//!   places, neither above nor sticky. On X11 the window manager is asked
-//!   through the EWMH: `_NET_WM_STATE_ABOVE` for the floating and status
-//!   levels, sticky on every desktop for `all_spaces`, out of the taskbar and
-//!   pager and never focused (ICCCM's No Input model) for `non_activating`
-//!   until `Window::make_key` sets the input focus, `position` and
-//!   `Window::set_frame` as `USPosition` with static gravity. The global input
-//!   monitor (`Host::set_input_monitor`) reports raw `XInput` 2 key and wheel
-//!   presses on X11 and nothing on Wayland, which shows no client others'
+//!   maximized, tiled and full-screen windows are square without a shadow. No
+//!   host draws a line around them: over a dark window behind, the app's own
+//!   edge parts the two (`Host::edge_radius`). Frameless, tiled and X11's
+//!   client-decorated windows resize from a band inside their edges and are
+//!   square. Windows with a material are translucent (the desktop shows through
+//!   unblurred; on X11 only where a compositing manager runs), blurred behind
+//!   by compositors with `ext_background_effect_v1` or `KWin` on X11
+//!   (`Host::set_backdrop`). Desktop accessories: [`Chrome::Bare`] windows show
+//!   only the app's pixels (no frame, decorations or host-drawn shadow;
+//!   translucent on Wayland and on X11 where a compositing manager runs, opaque
+//!   X11 windows elsewhere), and where a window takes the pointer
+//!   (`Host::set_input_region`: rects, or none for click-through windows) is
+//!   its input region (Wayland) or input shape (X11). On Wayland compositors
+//!   with `zwlr_layer_shell_v1` (KDE, wlroots compositors, Hyprland, COSMIC)
+//!   [`Level::Status`] windows are overlay layer surfaces: above every window
+//!   on every workspace, placed at their `position` (and `Window::set_frame`)
+//!   within the output they opened on, taking the keyboard only on demand while
+//!   `Window::make_key` holds; elsewhere (GNOME, Weston) they are ordinary
+//!   toplevels the compositor places, neither above nor sticky. On X11 the
+//!   window manager is asked through the EWMH: `_NET_WM_STATE_ABOVE` for the
+//!   floating and status levels, sticky on every desktop for `all_spaces`, out
+//!   of the taskbar and pager and never focused (ICCCM's No Input model) for
+//!   `non_activating` until `Window::make_key` sets the input focus, `position`
+//!   and `Window::set_frame` as `USPosition` with static gravity. The global
+//!   input monitor (`Host::set_input_monitor`) reports raw `XInput` 2 key and
+//!   wheel presses on X11 and nothing on Wayland, which shows no client others'
 //!   input. The pointer's screen position is the X server's, on Wayland known
 //!   only over layer surfaces; idle time is `MIT-SCREEN-SAVER`'s, unknown on
 //!   Wayland. The server's close button arrives as `Event::CloseRequested`
@@ -415,6 +418,11 @@ mod win_pinch;
 #[allow(dead_code, reason = "only its tests run off Windows")]
 #[path = "win/accessory.rs"]
 mod win_accessory;
+// The Windows host's on-screen keyboard rules, tested everywhere.
+#[cfg(all(test, not(windows)))]
+#[allow(dead_code, reason = "only its tests run off Windows")]
+#[path = "win/touch_keyboard.rs"]
+mod win_touch_keyboard;
 
 pub use accelerator::{AccelMods, Accelerator, AcceleratorError};
 /// The accessibility tree vocabulary of [`Host::update_accessibility`] and
@@ -453,7 +461,8 @@ pub use dialog::{
 pub use global_input::GlobalInput;
 pub use helper::{app_program, helper_program};
 pub use identity::{
-	AppIcon, AppIdentity, BundleConfig, DesktopEntry, MacBundle, app_identity, set_app_identity,
+	AppIcon, AppIconChoice, AppIdentity, BundleConfig, DesktopEntry, MacBundle, app_identity,
+	set_app_identity,
 };
 pub use input::{Event, PointerSample, keyboard_layout};
 #[cfg(native)]
@@ -505,7 +514,7 @@ pub use system::{
 };
 pub use text_input::{EditMenu, TextField, TextFieldFrame, TextInput, TextLine};
 #[cfg(wasm)]
-pub use web::{Host, Mount, Proxy, browser_keymap, rasterize_svg, touch_first};
+pub use web::{Host, Mount, Proxy, browser_keymap, download_blob, rasterize_svg, touch_first};
 #[cfg(feature = "webview-drive")]
 pub use webcall::{
 	DialogKind, DownloadState, ImageEncoding, PointerAction, WebAnswer, WebCall, WebCookie, WebEdit,
@@ -514,8 +523,9 @@ pub use webcall::{
 #[cfg(feature = "webview")]
 pub use webview::{
 	UserAgent, WebContextMenu, WebFrame, WebInspector, WebNav, WebNeeds, WebPatch, WebPixels,
-	WebProxy, WebRect, WebRelease, WebStore, WebViewEvent, WebViewHole, WebViewId, WebViewLook,
-	WebViewPolicy, WebViewSnapshot, set_webview_policy, webview_policy, webview_proxies,
+	WebProxy, WebProxyProtocol, WebRect, WebRelease, WebStore, WebViewEvent, WebViewHole, WebViewId,
+	WebViewLook, WebViewPolicy, WebViewSnapshot, set_webview_policy, webview_pinch_to_page,
+	webview_policy, webview_proxies,
 };
 #[cfg(windows)]
 pub use win::{Host, Proxy, Window};

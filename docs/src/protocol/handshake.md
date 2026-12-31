@@ -164,6 +164,6 @@ own renderer. omp starts this way.
 - `TERN_TSP=0` is the user's switch for running one program with its own
   interface (`TERN_TSP=0 omp`, `TERN_TSP=0 claude`; `tern plain omp` sets it
   in any shell): with it set, don't probe. The [SDKs](sdks.md) report no
-  TSP, Tern's `claude`, `codex`, `copilot`, `agy` and `vibe` wrappers run the CLI
-  itself rather than Tern's chat, and omp draws its text interface. A switch
+  TSP, Tern's `claude`, `codex`, `copilot`, `agy`, `vibe`, `opencode` and `pi` wrappers
+  run the CLI itself rather than Tern's chat, and omp draws its text interface. A switch
   of your own may force your ANSI renderer too (omp has `PI_TUI_NATIVE=0`).

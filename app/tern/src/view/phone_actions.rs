@@ -9,10 +9,11 @@
 //! picture), Park pane (with an Undo toast), Move to… (a page: another tab or
 //! another session), Restart shell (red, asking first while a program runs), a
 //! Text size stepper, and Close pane in a split tab. Then **This tab**:
-//! Rename…, its color as a line of dots, Send to cloud (or Bring back), Limits
-//! (a page of vCPU and RAM steppers that applies as you leave it) and Close
-//! tab, last and red. Each row runs the command that does it from the palette
-//! and the desktop's menus; a row that opens more UI closes the sheet first.
+//! Rename…, its color as a line of dots, Alerts (a switch: off mutes the tab),
+//! Send to cloud (or Bring back), Limits (a page of vCPU and RAM steppers that
+//! applies as you leave it) and Close tab, last and red. Each row runs the
+//! command that does it from the palette and the desktop's menus; a row that
+//! opens more UI closes the sheet first.
 
 use std::{
 	cell::Cell,
@@ -170,6 +171,7 @@ fn this_pane(app: &mut Tern, page: NodeId) {
 	};
 	let split = s.tab().is_some_and(|t| t.root.leaves().len() > 1);
 	let parks = Command::ParkPane.available(app);
+	let restartable = s.restartable(pane);
 	let ui = &mut app.ui;
 	phone_sheet::section(ui, page, &tr!("phone.actions.this_pane_2"));
 	let group = phone_sheet::group(ui, page, &tr!("phone.actions.this_pane_2"));
@@ -201,6 +203,7 @@ fn this_pane(app: &mut Tern, page: NodeId) {
 		.icon(Icon::Refresh)
 		.destructive()
 		.key("restart")
+		.disabled(!restartable)
 		.on_click(move |doc| crate::view::defer(doc, move |app| term_actions::restart(app, pane)))
 		.mount(ui, group);
 	text_size(app, group);
@@ -212,8 +215,8 @@ fn this_pane(app: &mut Tern, page: NodeId) {
 	}
 }
 
-/// This tab: Rename…, Color, Send to cloud, Limits, Close tab. Its heading
-/// names the tab only when the header (`tab_named`) doesn't already.
+/// This tab: Rename…, Color, Alerts, Send to cloud, Limits, Close tab. Its
+/// heading names the tab only when the header (`tab_named`) doesn't already.
 fn this_tab(app: &mut Tern, page: NodeId, tab_named: bool) {
 	let s = &app.session;
 	let Some((id, color, limits)) = s.tab().map(|t| (t.id, t.color, t.limits)) else {
@@ -225,6 +228,7 @@ fn this_tab(app: &mut Tern, page: NodeId, tab_named: bool) {
 		let title = s.tab().map_or_default(|t| s.tab_title(t));
 		tr!("phone.actions.this_tab_title", title = &title)
 	};
+	let alerts = !s.inbox.muted(id);
 	// Bring back stands in for Send where the tab is in the cloud.
 	let cloud = [Command::BringBackFromCloud, Command::SendToCloud]
 		.into_iter()
@@ -238,6 +242,13 @@ fn this_tab(app: &mut Tern, page: NodeId, tab_named: bool) {
 		.on_click(|doc| crate::view::defer(doc, |app| run(app, Command::Rename)))
 		.mount(ui, group);
 	colors(ui, group, id, color);
+	Row::new(tr!("core.menus.alerts"))
+		.icon(Icon::Bell)
+		.key("alerts")
+		.switch(alerts, move |doc, on| {
+			crate::view::defer(doc, move |app| super::attention::set_alerts(app, id, on));
+		})
+		.mount(ui, group);
 	if let Some(command) = cloud {
 		command_row(command).key("cloud").mount(ui, group);
 	}
@@ -259,6 +270,22 @@ fn this_tab(app: &mut Tern, page: NodeId, tab_named: bool) {
 		.destructive()
 		.key("close-tab")
 		.mount(&mut app.ui, group);
+}
+
+/// Sets the open sheet's Alerts switch to how its tab stands (Undo turned
+/// its alerts back on).
+pub(super) fn sync_alerts(app: &mut Tern) {
+	let Some(on) = app.session.tab().map(|t| !app.session.inbox.muted(t.id)) else {
+		return;
+	};
+	for row in app
+		.ui
+		.query_all(".ps-row[data-key=alerts]")
+		.unwrap_or_default()
+	{
+		app.ui
+			.set_attr(row, "aria-checked", if on { "true" } else { "false" });
+	}
 }
 
 /// A row running `command`, labeled and iconed as the palette shows it.
@@ -392,15 +419,21 @@ fn show_font(ui: &mut Document, step: phone_sheet::Stepper, font: u16) {
 	ui.set_attr(step.plus, "disabled", font >= max);
 }
 
-/// Color: the tab's color as a line of dots (none, then each color); a tap
-/// colors the tab and draws the ring round its dot.
-fn colors(ui: &mut Document, group: NodeId, tab: u64, current: Option<TabColor>) {
+/// Color: a line of dots (none, then each color); a tap applies `apply` and
+/// draws the ring round its dot.
+pub(super) fn color_dots(
+	ui: &mut Document,
+	group: NodeId,
+	aria_label: &str,
+	current: Option<TabColor>,
+	apply: impl Fn(&mut Tern, Option<TabColor>) + Copy + 'static,
+) {
 	let row = phone_sheet::control_row(ui, group, &tr!("phone.actions.color"), Some(Icon::Palette));
 	ui.add_class(row, "ps-colors");
 	let dots = ui.create(Tag::Span);
 	ui.append(row, dots);
 	ui!(patch ui, dots =>
-		<span class="ps-dots" role="radiogroup" aria-label={tr!("phone.actions.tab_color")}/>
+		<span class="ps-dots" role="radiogroup" aria-label={aria_label}/>
 	);
 	for color in std::iter::once(None).chain(TabColor::ALL.map(Some)) {
 		let (key, label) = color
@@ -414,7 +447,7 @@ fn colors(ui: &mut Document, group: NodeId, tab: u64, current: Option<TabColor>)
 		);
 		ui.on(dot, EventKind::Click, move |doc, _| {
 			crate::view::defer(doc, move |app| {
-				app.session.color_tab(tab, color);
+				apply(app, color);
 				let ui = &mut app.ui;
 				for &other in &ui.children(dots).to_vec() {
 					let on = other == dot;
@@ -426,6 +459,13 @@ fn colors(ui: &mut Document, group: NodeId, tab: u64, current: Option<TabColor>)
 			})
 		});
 	}
+}
+
+/// Color: the tab's color as a line of dots (none, then each color).
+fn colors(ui: &mut Document, group: NodeId, tab: u64, current: Option<TabColor>) {
+	color_dots(ui, group, &tr!("phone.actions.tab_color"), current, move |app, color| {
+		app.session.color_tab(tab, color);
+	});
 }
 
 /// What a tab's limits read as in its row: `2 vCPU · 8 GB`, or Off.

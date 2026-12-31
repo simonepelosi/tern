@@ -75,6 +75,8 @@ use self::env::Env;
 use self::unix::Local;
 #[cfg(windows)]
 use self::windows::Local;
+#[cfg(windows)]
+pub use self::windows::front_paths;
 use crate::{
 	CellSize, Event, Key, KeyAction, KeyEvent, Mods, MouseButton, MouseEvent, RelayedBlob,
 	RelayedImage, Screen,

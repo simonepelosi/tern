@@ -39,6 +39,27 @@ fn mode_control_follows_kind_and_mode() {
 }
 
 #[test]
+fn focusing_locked_markdown_does_not_begin_editing() {
+	let mut ui = UiDocument::new();
+	let body = ui.body();
+	let mut meta =
+		stencil_code::FileMeta::new("doc.md", Kind::Markdown, 4, Default::default(), false);
+	meta.read_only = Some("locked".into());
+	let doc = Document::new(Rope::from("Read"), meta, &Wake::Noop);
+	let source = Rc::new(std::cell::RefCell::new(doc));
+	let file = FileHandle::mount(&mut ui, body, Kind::Markdown, Mode::Rendered, false, source);
+	file
+		.with(&mut ui, |ui, view, doc| {
+			view.set_touch(ui, true);
+			view.show(ui, doc.as_deref());
+			view.focus(ui);
+			assert!(view.contains_focus(ui));
+			assert!(!view.editing(ui));
+		})
+		.expect("mounted file");
+}
+
+#[test]
 fn data_kinds_offer_their_views() {
 	// The structured view leads; Source stays one click away; hex steps
 	// the control aside.
@@ -75,15 +96,19 @@ fn data_kinds_offer_their_views() {
 #[test]
 fn positions_split_off_paths() {
 	assert_eq!(split_position("src/a.rs"), ("src/a.rs", None, None));
-	assert_eq!(split_position("src/a.rs:12"), ("src/a.rs", Some(12), None));
-	assert_eq!(split_position("src/a.rs:12:4"), ("src/a.rs", Some(12), Some(4)));
-	assert_eq!(split_position(":120"), ("", Some(120), None));
-	assert_eq!(split_position(":120:8"), ("", Some(120), Some(8)));
+	assert_eq!(split_position("src/a.rs:12"), ("src/a.rs", Some(12.into()), None));
+	assert_eq!(split_position("src/a.rs:12:4"), ("src/a.rs", Some(12.into()), Some(4)));
+	assert_eq!(split_position(":120"), ("", Some(120.into()), None));
+	assert_eq!(split_position(":120:8"), ("", Some(120.into()), Some(8)));
 	// A Windows drive or a URL-ish colon stays in the path.
 	assert_eq!(split_position("C:/x"), ("C:/x", None, None));
-	// A range names its first line; a half range is no position.
-	assert_eq!(split_position("src/a.rs:10-20"), ("src/a.rs", Some(10), None));
+	// A range names its lines, backwards its first; a half one is no position.
+	assert_eq!(split_position("src/a.rs:10-20"), ("src/a.rs", Some(LineRange::new(10, 20)), None));
+	assert_eq!(split_position("src/a.rs:20-10"), ("src/a.rs", Some(20.into()), None));
 	assert_eq!(split_position("src/a.rs:10-"), ("src/a.rs:10-", None, None));
+	// A list names its first place, and a name may hold a colon and a comma.
+	assert_eq!(split_position("src/a.rs:5-8,20"), ("src/a.rs", Some(LineRange::new(5, 8)), None));
+	assert_eq!(split_position("data:1,x.csv"), ("data:1,x.csv", None, None));
 }
 
 #[test]
@@ -112,21 +137,27 @@ fn links_without_a_scheme_are_paths() {
 fn path_links_carry_positions_and_escapes() {
 	let link = |s| path_link(s);
 	assert_eq!(link("./a.md"), ("./a.md".into(), None, None));
-	assert_eq!(link("../b.md#L3"), ("../b.md".into(), Some(3), None));
-	assert_eq!(link("b.md#L3C4"), ("b.md".into(), Some(3), Some(4)));
-	assert_eq!(link("docs/x.md:12"), ("docs/x.md".into(), Some(12), None));
-	assert_eq!(link("docs/x.md:12:5"), ("docs/x.md".into(), Some(12), Some(5)));
+	assert_eq!(link("../b.md#L3"), ("../b.md".into(), Some(3.into()), None));
+	assert_eq!(link("b.md#L3C4"), ("b.md".into(), Some(3.into()), Some(4)));
+	assert_eq!(link("docs/x.md:12"), ("docs/x.md".into(), Some(12.into()), None));
+	assert_eq!(link("docs/x.md:12:5"), ("docs/x.md".into(), Some(12.into()), Some(5)));
 	assert_eq!(link("my%20docs/a%2Bb.md"), ("my docs/a+b.md".into(), None, None));
-	assert_eq!(link("C:/x/y.md:7"), ("C:/x/y.md".into(), Some(7), None));
+	assert_eq!(link("C:/x/y.md:7"), ("C:/x/y.md".into(), Some(7.into()), None));
 	assert_eq!(link("C:\\x\\y.md"), ("C:\\x\\y.md".into(), None, None));
-	// A heading slug is not a position.
-	assert_eq!(link("a.md#install"), ("a.md".into(), None, None));
+	// A heading slug is not a position, one that starts with a number neither.
+	for heading in ["a.md#install", "a.md#3-setup", "a.md#2-10-ways"] {
+		assert_eq!(link(heading), ("a.md".into(), None, None), "{heading}");
+	}
 	// The suffix wins over the fragment.
-	assert_eq!(link("a.md:2#L9"), ("a.md".into(), Some(2), None));
-	// Ranges open at their first line.
-	assert_eq!(link("a.rs#L10-L20"), ("a.rs".into(), Some(10), None));
-	assert_eq!(link("a.rs#L10-20"), ("a.rs".into(), Some(10), None));
-	assert_eq!(link("a.rs:10-20"), ("a.rs".into(), Some(10), None));
+	assert_eq!(link("a.md:2#L9"), ("a.md".into(), Some(2.into()), None));
+	// Ranges name their lines, whole.
+	let range = Some(LineRange::new(10, 20));
+	for href in ["a.rs:10-20", "a.rs#L10-L20", "a.rs#L10-20", "a.rs#10-20", "a.rs#L10C5-L20C7"] {
+		assert_eq!(link(href), ("a.rs".into(), range, None), "{href}");
+	}
+	// From a line on, or backwards, it is the first.
+	assert_eq!(link("a.rs#L50-L"), ("a.rs".into(), Some(50.into()), None));
+	assert_eq!(link("a.rs#L20-L10"), ("a.rs".into(), Some(20.into()), None));
 }
 
 #[test]

@@ -135,11 +135,11 @@ pub fn run(app: &mut Tern, action: &str, args: Option<&Value>) -> Result<String,
 pub fn run_command(app: &mut Tern, id: &str, args: Option<&Value>) -> Result<String, String> {
 	if let Some(command) = Command::from_id(id) {
 		if let Some(args) = args {
-			#[cfg(desktop)]
+			#[cfg(native)]
 			if matches!(command, Command::ReportIssue) {
 				return crate::view::report::action(app, args);
 			}
-			#[cfg(not(desktop))]
+			#[cfg(wasm)]
 			let _ = args;
 			return Err(format!("Action {id} takes no arguments"));
 		}

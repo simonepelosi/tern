@@ -29,6 +29,7 @@ pub fn tick(app: &mut Tern, visible: &[u64], window: bool) -> bool {
 	frames |= super::gitfiles::tick(app, visible);
 	frames |= super::predict::tick(app);
 	frames |= super::inline_ai::tick(app);
+	frames |= super::comments::tick(app, visible);
 	super::blame::tick(app, visible);
 	frames |= crate::view::quicklook::tick(app, window);
 	frames |= crate::view::draft::tick(app, window);

@@ -195,10 +195,9 @@ fn ask_plugins(app: &mut Tern, block: u64, doc: u64, byte: usize, anchor: gfx::R
 		.session
 		.host(d.file.host)
 		.map_or_default(|h| h.name.clone());
-	let path = &d.file.path;
-	let (uri, language) =
-		(stencil_lsp::uri::path_to_uri(path), stencil_lsp::registry::language_id_for_path(path));
-	let path = path.to_string_lossy().into_owned();
+	let language = super::doc_language(d, app.files.client.lsp_config()).map(str::to_owned);
+	let uri = stencil_lsp::uri::path_to_uri(&d.file.path);
+	let path = d.file.path.to_string_lossy().into_owned();
 	let state = &mut app.files.lsp.hover;
 	state.seq += 1;
 	let seq = state.seq;

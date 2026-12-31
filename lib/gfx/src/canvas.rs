@@ -202,6 +202,9 @@ pub struct Published {
 	pub(crate) generation: u64,
 	/// Per damage tile of the target: hash of what it shows.
 	pub(crate) tiles:      Vec<u64>,
+	/// The device rects of the target the generation before it differs in
+	/// (`None`: anywhere).
+	pub(crate) redraw:     Option<Vec<[u32; 4]>>,
 	/// The bindings sampling the target.
 	pub(crate) bind:       gpu::Bindings,
 	/// The canvas's plan drew nothing ([`Canvas::blank`]): the target is

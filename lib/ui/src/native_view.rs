@@ -120,6 +120,9 @@ pub struct NativeLayer {
 	/// The view shows its scrollbars: the element's `scrollbar-width` is not
 	/// `none`.
 	pub scrollbars:  bool,
+	/// A top-layer scrim covers the visible page. It blocks input and
+	/// supplies its own backdrop effect over the page in the document.
+	pub scrim:       bool,
 	/// The holes painting above it that show (neither invisible nor faded
 	/// out) and overlap what shows of it: indices into the holes
 	/// [`Document::native_layers`] filled.
@@ -128,8 +131,8 @@ pub struct NativeLayer {
 	/// the boxes [`Document::native_layers`] filled, after the holes): those
 	/// with a background, border, shadow, outline, backdrop filter, text or
 	/// painted content, other than the element's own content, the holes,
-	/// decoration ([`Document::set_native_decor`]) and later views'
-	/// elements (a box inside another listed is left out). A
+	/// decoration (except a [`Self::scrim`]) and later views' elements
+	/// (a box inside another listed is left out). A
 	/// view drawn above the document would hide them, so it has to make way
 	/// while any is there; one the document draws itself takes no input
 	/// there.
@@ -239,7 +242,10 @@ impl Document {
 	/// above (`true`) or unmarks it: a wash or a ring a view drawn above the
 	/// document may hide, so neither it nor its content occludes one
 	/// ([`NativeLayer::occluders`]). A view the document draws shows it as
-	/// painted; it takes no input there either way.
+	/// painted. A decorative top layer spanning the visible view is a
+	/// [`NativeLayer::scrim`] instead: it blocks input and composites
+	/// over the page. An explicit hole ([`Self::set_native_hole`]) still
+	/// cuts through.
 	pub fn set_native_decor(&mut self, node: NodeId, decor: bool) {
 		let marks = &mut self.native_views.decor;
 		let at = marks.iter().position(|&n| n == node);

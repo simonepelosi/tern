@@ -165,7 +165,28 @@ impl Script {
 		op!("classes", (k, v), (String, String), k.len() + v.len(), UiOp::Classes(k, v));
 		op!("field", (k, v), (String, String), k.len() + v.len(), UiOp::Field(k, v));
 		op!("debounce", (k, ms), (String, u16), k.len(), UiOp::Debounce(k, ms));
-		op!("bind", (k, v), (String, String), k.len() + v.len(), UiOp::Bind(k, v));
+		let sink = batch.clone();
+		api.raw_set(
+			"bind",
+			lua.create_function(move |_, (k, name, cadence): (String, String, Option<String>)| {
+				use super::events::FRAME_SCROLL;
+				let mut sink = sink.borrow_mut();
+				if cadence.is_some() && !(name == "scroll" && cadence.as_deref() == Some("frame")) {
+					return Err(mlua::Error::runtime("only scroll supports the 'frame' cadence"));
+				}
+				if name == "scroll" {
+					sink.charge(k.len() + FRAME_SCROLL.len())?;
+					sink.ops.push(if cadence.is_some() {
+						UiOp::Attr(k.clone(), FRAME_SCROLL.into(), String::new())
+					} else {
+						UiOp::Unset(k.clone(), FRAME_SCROLL.into())
+					});
+				}
+				sink.charge(k.len() + name.len())?;
+				sink.ops.push(UiOp::Bind(k, name));
+				Ok(())
+			})?,
+		)?;
 		op!("scroll", (k, x, y), (String, i32, i32), k.len(), UiOp::Scroll(k, x, y));
 		op!("follow", (k, on), (String, Option<bool>), k.len(), UiOp::Follow(k, on.unwrap_or(true)));
 		op!(
@@ -1395,6 +1416,121 @@ return {
 		to(&mut doc, 130.0, 60.0);
 		frame(&mut doc, 180.0);
 		assert_eq!(names(&heard), [pair("hover", "bg")]);
+	}
+
+	#[test]
+	fn frame_scroll_reports_the_latest_offset_before_the_burst_ends() {
+		let mut doc = Document::new();
+		doc.set_viewport(400.0, 300.0, 1.0);
+		doc.add_sheet(
+			"test",
+			".box{display:block;height:100px;overflow:auto}
+			 .page{display:block;height:800px;position:relative}
+			 .row{position:absolute;top:var(--top,0px);height:20px}",
+		);
+		let body = doc.body();
+		let a = Instance::mount(
+			r#"local calls = {live=0, default=0}
+			return {mount=function(ui)
+				for _,k in {"live","default"} do
+					ui.el(k,"","div");ui.classes(k,"box")
+					ui.el(k.."p",k,"div");ui.classes(k.."p","page")
+					ui.el(k.."r",k.."p","div");ui.classes(k.."r","row")
+					ui.bind(k,"scroll")
+				end
+				ui.bind("live","scroll","frame")
+			end, event=function(ui,ev)
+				assert(ev.ev=="scroll" and ev.clientHeight==100 and ev.scrollHeight==800)
+				local k=ev.key
+				calls[k]+=1
+				ui.attr(k.."r","--top",ev.scrollTop.."px")
+				ui.text(k.."r",calls[k]..":"..(1+ev.scrollTop//20))
+			end}"#,
+			&mut doc,
+			body,
+			Json::Null,
+		)
+		.unwrap();
+		frame(&mut doc, 0.0);
+		let node = |key: &str| a.state.borrow().tree.node(key).unwrap();
+		let wheel = |doc: &mut Document, dy| {
+			for key in ["live", "default"] {
+				let r = doc.rect(node(key)).raw();
+				doc.handle_input(InputEvent::Wheel {
+					x: r.x + 10.0,
+					y: r.y + 10.0,
+					dx: 0.0,
+					dy,
+					precise: true,
+					phase: stencil_ui::ScrollPhase::None,
+					momentum: stencil_ui::ScrollPhase::None,
+					mods: Modifiers::default(),
+				});
+			}
+		};
+		wheel(&mut doc, 20.0);
+		frame(&mut doc, 16.0);
+		wheel(&mut doc, 160.0);
+		wheel(&mut doc, 160.0);
+		frame(&mut doc, 32.0);
+		assert_eq!(doc.text_content(node("liver")), "2:18");
+		assert_eq!(doc.text_content(node("defaultr")), "1:2");
+		assert_eq!(doc.rect(node("liver")).raw().y, doc.rect(node("live")).raw().y);
+		frame(&mut doc, 160.0);
+		assert_eq!(doc.text_content(node("liver")), "2:18");
+		assert_eq!(doc.text_content(node("defaultr")), "2:18");
+	}
+
+	#[test]
+	fn returning_to_burst_keeps_the_pending_frame_report() {
+		let mut doc = Document::new();
+		doc.set_viewport(400.0, 300.0, 1.0);
+		doc.add_sheet(
+			"test",
+			".box{display:block;height:100px;overflow:auto}.page{display:block;height:800px}",
+		);
+		let body = doc.body();
+		let a = Instance::mount(
+			r#"return {mount=function(ui)
+				ui.el("box","","div");ui.classes("box","box")
+				ui.el("page","box","div");ui.classes("page","page")
+				ui.bind("box","scroll","frame")
+			end, update=function(ui) ui.bind("box","scroll") end}"#,
+			&mut doc,
+			body,
+			Json::Null,
+		)
+		.unwrap();
+		let heard = hear(|sink| a.set_service_sink(sink));
+		let n = a.state.borrow().tree.node("box").unwrap();
+		let offsets = || heard.borrow().iter().map(|ev| ev.dy).collect::<Vec<_>>();
+		frame(&mut doc, 0.0);
+		doc.scroll_to(n, 0.0, 20.0, stencil_ui::ScrollBehavior::Auto);
+		assert!(doc.dispatch_pending());
+		assert!(heard.borrow().is_empty());
+		a.update(&mut doc, true.into()).unwrap();
+		frame(&mut doc, 16.0);
+		assert_eq!(offsets(), [20]);
+		doc.scroll_to(n, 0.0, 40.0, stencil_ui::ScrollBehavior::Auto);
+		frame(&mut doc, 32.0);
+		doc.scroll_to(n, 0.0, 60.0, stencil_ui::ScrollBehavior::Auto);
+		frame(&mut doc, 48.0);
+		assert_eq!(offsets(), [20, 40]);
+		frame(&mut doc, 160.0);
+		assert_eq!(offsets(), [20, 40, 60]);
+	}
+
+	#[test]
+	fn only_scroll_accepts_frame_cadence() {
+		let script = Script::new(
+			r#"return {mount=function(ui,args) ui.bind("box",args.event,args.cadence) end}"#,
+		)
+		.unwrap();
+		for (event, cadence) in [("wheel", "frame"), ("scroll", "unknown")] {
+			let args = serde_json::json!({"event": event, "cadence": cadence});
+			let error = script.model(true, &args).unwrap_err();
+			assert!(error.contains("only scroll supports the 'frame' cadence"), "{error}");
+		}
 	}
 
 	#[test]

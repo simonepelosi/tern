@@ -154,6 +154,7 @@ mod pane;
 #[cfg_attr(not(hosts), allow(dead_code, reason = "hosted sessions park only where they run"))]
 mod park;
 mod paste;
+pub(crate) use paste::save as save_image;
 mod persist;
 mod plugins;
 mod prompt;
@@ -161,6 +162,8 @@ mod prompt;
 mod push;
 mod put;
 mod recordings;
+#[cfg(desktop)]
+mod remote_sleep;
 mod reopen;
 mod replay;
 mod restart;
@@ -198,15 +201,16 @@ const IDLE_EXIT: Duration = Duration::from_secs(10);
 const FIRST_CLIENT: Duration = Duration::from_secs(60);
 /// How often the daemon checks that its socket is still its own.
 const CLAIM_CHECK: Duration = Duration::from_secs(1);
-/// How often panes running a command read where their programs work, and
-/// panes with a tmux client in front ask its server where its pane works
-/// ([`Daemon::follow_dirs`]).
+/// How often every pane's foreground program is read, panes running a
+/// command read where their programs work, and panes with a tmux client in
+/// front ask its server where its pane works ([`Daemon::follow_dirs`]).
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// How often, while a window is attached, the panes are checked for a
-/// program waiting for a password ([`Daemon::check_passwords`]): nothing
-/// signals a terminal turning its echo off.
+/// program waiting for a password ([`Daemon::check_passwords`]), and those
+/// that wrote for another program in front ([`Daemon::check_fronts`]):
+/// nothing signals a terminal turning its echo off or changing hands.
 #[cfg(unix)]
-const PASSWORD_EVERY: Duration = Duration::from_millis(200);
+const TERMINALS_EVERY: Duration = Duration::from_millis(200);
 /// The id block each window gets (see [`Reply::Welcome`]).
 const ID_BLOCK: u64 = 1 << 32;
 /// The snapshot size past which an older network window gets the screen
@@ -347,10 +351,9 @@ enum Note {
 	/// The prompt engine has fresh values for panes' bars
 	/// ([`Daemon::prompt_values`]).
 	Prompt,
-	/// `settings.json` changed: whether its user wants the tray icon now
-	/// (read off the loop, [`tray::Tray::of`]).
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	TrayIcon(bool),
+	/// `settings.json` changed; reapply the policies read off the loop.
+	#[cfg(desktop)]
+	HostPolicies { tray: bool, sleep: crate::settings::RemoteSleepSettings },
 	/// A hosted Carly queued replies ([`Daemon::carly_events`]).
 	#[cfg(hosts)]
 	Carly(CarlyKey),
@@ -378,6 +381,11 @@ enum Note {
 		/// What its server said.
 		answer: Option<tmux::Answer>,
 	},
+	/// The tmux client in front of each pane looked into, if one is
+	/// ([`Daemon::find_tmux`]); `None` when the system's processes could not
+	/// be listed.
+	#[cfg(windows)]
+	TmuxClients(Option<Vec<(u64, Option<tmux::Client>)>>),
 	/// A watched tmux session's control client heard something
 	/// ([`Daemon::tmux_control`]).
 	TmuxControl {
@@ -495,6 +503,9 @@ struct Daemon {
 	sleep_states: HashMap<u64, (bool, bool)>,
 	/// Connections by id.
 	clients:      HashMap<u64, Client>,
+	/// Host sleep policy based on remote connections' last input.
+	#[cfg(desktop)]
+	remote_sleep: remote_sleep::RemoteSleep,
 	/// Waits not answered yet, oldest first.
 	waits:        Vec<Waiter>,
 	/// Window keys, their structures and whose sizes apply.
@@ -889,6 +900,12 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 	if process {
 		daemon.sqlites.stage_in_cache();
 	}
+	#[cfg(desktop)]
+	let _settings_watch = if process {
+		host_settings::watch(&daemon.notes)
+	} else {
+		None
+	};
 	// Panes started before any window says (restored ones, scripts') follow
 	// the settings. Take the settings file stamp before reading so a save
 	// racing startup is still picked up on the next `scan_idle`.
@@ -903,9 +920,10 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 	// restored below get theirs again.
 	daemon.prompts.clear_files();
 	daemon.load_plugins(&settings);
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	#[cfg(desktop)]
 	if process {
-		daemon.tray = tray::Tray::of(socket, settings.tray_icon, &daemon.notes);
+		daemon.tray = tray::Tray::of(socket, settings.tray_icon);
+		daemon.remote_sleep.configure(settings.remote_sleep);
 	}
 	accept(incoming, Arc::clone(&daemon.notes))?;
 	let mut gc_ok = true;
@@ -942,6 +960,8 @@ fn serve_with(socket: &Path, host: Host<'_>) -> io::Result<Option<i32>> {
 		});
 	}
 	let end = daemon.run(wakeup, &claim);
+	#[cfg(desktop)]
+	daemon.remote_sleep.release();
 	daemon.stop_plugins();
 	daemon.tmux_stop();
 	// What the programs showed last is saved for the next daemon to restore:
@@ -1203,6 +1223,8 @@ impl Daemon {
 			retired: HashMap::new(),
 			sleep_states: HashMap::new(),
 			clients: HashMap::new(),
+			#[cfg(desktop)]
+			remote_sleep: remote_sleep::RemoteSleep::default(),
 			waits: Vec::new(),
 			windows: Windows {
 				layouts:    BTreeMap::new(),
@@ -1583,6 +1605,39 @@ impl Daemon {
 		}
 	}
 
+	/// Tells windows which program came in front of the panes that wrote
+	/// since the last look. A program taking over the terminal nearly always
+	/// writes, so quiet panes wait for [`Daemon::follow_dirs`].
+	#[cfg(unix)]
+	fn check_fronts(&mut self) {
+		let due: Vec<(u64, Option<u32>)> = self
+			.panes
+			.iter_mut()
+			.filter_map(|(&id, p)| {
+				let due = std::mem::take(&mut p.front_due) && p.reads_front();
+				due.then(|| (id, process::front(&p.term)))
+			})
+			.collect();
+		for (id, front) in due {
+			self.tell_front(id, front);
+		}
+	}
+
+	/// Tells pane `id`'s windows the program process `front` runs, now in
+	/// front of its terminal ([`Reply::Foreground`]), when that changed since
+	/// they were last told.
+	#[cfg(not(windows))]
+	fn tell_front(&mut self, id: u64, front: Option<u32>) {
+		let program = front.and_then(process::program);
+		let Some(pane) = self.panes.get_mut(&id).filter(|p| p.front != program) else {
+			return;
+		};
+		pane.front.clone_from(&program);
+		self.tell_pane_at(id, &Reply::Foreground { pane: id, program }, |level| {
+			level >= wire::FOREGROUND_LEVEL
+		});
+	}
+
 	/// A window is attached: someone hears about the panes.
 	#[cfg(unix)]
 	fn watched(&self) -> bool {
@@ -1638,11 +1693,13 @@ impl Daemon {
 			// A daemon nobody watches does not poll the panes' terminals.
 			#[cfg(unix)]
 			let timeout = if self.watched() {
-				let left = PASSWORD_EVERY.saturating_sub(asked.elapsed()).as_millis();
+				let left = TERMINALS_EVERY.saturating_sub(asked.elapsed()).as_millis();
 				timeout.min(i32::try_from(left).unwrap_or(i32::MAX))
 			} else {
 				timeout
 			};
+			#[cfg(desktop)]
+			let timeout = self.remote_sleep.wait(Instant::now(), timeout);
 			if !self.wait(&mut wakeup, timeout) {
 				return End::Failed;
 			}
@@ -1701,8 +1758,9 @@ impl Daemon {
 			self.sweep_notebooks();
 			self.sweep_sqlites(Instant::now());
 			#[cfg(unix)]
-			if asked.elapsed() >= PASSWORD_EVERY && self.watched() {
+			if asked.elapsed() >= TERMINALS_EVERY && self.watched() {
 				self.check_passwords();
+				self.check_fronts();
 				asked = Instant::now();
 			}
 			self.answer_waits();
@@ -1933,6 +1991,7 @@ impl Daemon {
 		self.saves.dirty = true;
 		pane.state_dirty = true;
 		pane.wrote_at = Instant::now();
+		pane.front_due = true;
 		let (events, hooks, observed, resume_changed, sleep_changed) = answer(id, pane);
 		// Nobody hears of a mirror: its program is the tmux pane's.
 		let (events, hooks, observed) = if shadow {
@@ -2168,23 +2227,31 @@ impl Daemon {
 		}
 	}
 
-	/// Follows tmux clients in front of the panes' shells
+	/// Follows the programs in front of the panes' terminals
+	/// ([`Daemon::tell_front`]), tmux clients among them
 	/// ([`Daemon::follow_tmux`]), and where the programs of the panes
 	/// running a command work ([`Daemon::follow_dir`]); the tmux sessions
-	/// watched are queried again ([`Daemon::tmux_sweep`]). Where neither can
-	/// be read ([`process::FOLLOWS`]: Windows) no pane is looked into: the
-	/// process in front would cost a snapshot of the whole system per pane,
-	/// on the loop that carries keys to the panes.
+	/// watched are queried again ([`Daemon::tmux_sweep`]). On Windows the
+	/// clients are looked for off this loop, which carries keys to the panes
+	/// ([`Daemon::find_tmux`]), and directories are not followed
+	/// ([`process::FOLLOWS`]).
 	fn follow_dirs(&mut self) {
 		let ids: Vec<u64> = self
 			.panes
 			.iter()
-			.filter(|_| process::FOLLOWS)
-			.filter(|(_, p)| p.plugin.is_none() && p.shadow.is_none() && p.exited.is_none())
+			.filter(|(_, p)| p.reads_front())
 			.map(|(&id, _)| id)
 			.collect();
+		#[cfg(windows)]
+		self.find_tmux(&ids);
+		#[cfg(not(windows))]
 		for id in ids {
-			if !self.follow_tmux(id) {
+			let front = self
+				.panes
+				.get(&id)
+				.and_then(|pane| process::front(&pane.term));
+			self.tell_front(id, front);
+			if !self.follow_tmux(id, front) {
 				self.follow_dir(id);
 			}
 		}
@@ -2241,25 +2308,70 @@ impl Daemon {
 		}
 	}
 
-	/// Follows a tmux client in front of pane `id`'s shell into the
-	/// directory of the tmux pane it shows, asking its server on a thread of
-	/// its own ([`Note::Tmux`], [`Daemon::tmux_answered`]); once it left,
-	/// tells the shell's own directory again and stops watching for it
-	/// ([`Daemon::tmux_unhost`]). True while one is in front.
-	fn follow_tmux(&mut self, id: u64) -> bool {
+	/// Looks for the tmux clients in front of the shells of panes `ids` on a
+	/// thread of its own, one look at a time ([`Note::TmuxClients`],
+	/// [`Daemon::tmux_in_front`]).
+	#[cfg(windows)]
+	fn find_tmux(&mut self, ids: &[u64]) {
+		// A `tmux -CC` client's session shows as tabs, not over its pane.
+		let ids: Vec<u64> = ids
+			.iter()
+			.copied()
+			.filter(|&id| !self.is_gateway(id))
+			.collect();
+		let wrote = ids
+			.iter()
+			.filter_map(|id| Some(self.panes.get(id)?.wrote_at));
+		if !self.watch.looks.due(wrote) {
+			return;
+		}
+		let (panes, programs): (Vec<u64>, Vec<u32>) = ids
+			.iter()
+			.filter_map(|&id| Some((id, self.panes.get(&id)?.term.child_pid()?)))
+			.unzip();
+		if panes.is_empty() {
+			return;
+		}
+		self.watch.looks.start(Instant::now());
+		let notes = Arc::clone(&self.notes);
+		let looked = stencil_thread::Builder::new("tern-daemon-tmux", stencil_thread::Qos::User)
+			.spawn(move || {
+				let look = || {
+					let paths = stencil_term::front_paths(&programs, tmux::runs)?;
+					let clients = paths.iter().map(|path| tmux::first_client(path));
+					Some(panes.into_iter().zip(clients).collect())
+				};
+				// Always answers: no look starts while one is out.
+				let clients = std::panic::catch_unwind(std::panic::AssertUnwindSafe(look));
+				notes.send(Note::TmuxClients(clients.ok().flatten()));
+			});
+		if let Err(error) = looked {
+			tracing::warn!(error = %error, "cannot look for tmux clients");
+			self.watch.looks.end(None);
+		}
+	}
+
+	/// Follows a tmux client in front of pane `id`'s shell (process `front`)
+	/// into the directory of the tmux pane it shows
+	/// ([`Daemon::tmux_in_front`]). True while one is in front.
+	#[cfg(not(windows))]
+	fn follow_tmux(&mut self, id: u64, front: Option<u32>) -> bool {
 		// A `tmux -CC` client's session shows as tabs, not over its pane.
 		if self.is_gateway(id) {
 			return true;
 		}
+		self.tmux_in_front(id, front.and_then(tmux::client))
+	}
+
+	/// `client` is the tmux client in front of pane `id`'s shell, if any: its
+	/// server is asked which directory and session it shows, on a thread of
+	/// its own ([`Note::Tmux`], [`Daemon::tmux_answered`]); once it left,
+	/// tells the shell's own directory again and stops watching for it
+	/// ([`Daemon::tmux_unhost`]). True while one is in front.
+	fn tmux_in_front(&mut self, id: u64, client: Option<tmux::Client>) -> bool {
 		let Some(pane) = self.panes.get_mut(&id) else {
 			return false;
 		};
-		let client = pane
-			.term
-			.foreground_pgid()
-			.and_then(|g| u32::try_from(g).ok())
-			.and_then(process::worker)
-			.and_then(tmux::client);
 		let Some(client) = client else {
 			if pane.tmux.dir.take().is_some() {
 				let dir = pane.dir().to_string_lossy().into_owned();
@@ -2332,8 +2444,12 @@ impl Daemon {
 	/// ([`Pane::follows_dir`]: no shell reports its directory) and, when it
 	/// moved, tells subscribers ([`Event::CwdChanged`]), the plugins' hooks
 	/// and their pane list. The first read only counts as a move when it
-	/// is not where the pane started.
+	/// is not where the pane started. Nothing where that costs too much
+	/// ([`process::FOLLOWS`]).
 	fn follow_dir(&mut self, id: u64) {
+		if !process::FOLLOWS {
+			return;
+		}
 		let Some(pane) = self.panes.get_mut(&id).filter(|p| p.follows_dir()) else {
 			return;
 		};
@@ -2389,6 +2505,7 @@ impl Daemon {
 					"pane process exited"
 				);
 				pane.exited = Some(status);
+				pane.front = None;
 				pane.state_dirty = true;
 				pane.open = false;
 				pane.attention.ended();
@@ -2431,6 +2548,8 @@ impl Daemon {
 					.insert(id, Client::new(tx, pid, self.local.clone()));
 			},
 			Note::Gone(id) => {
+				#[cfg(desktop)]
+				self.remote_sleep.left(id);
 				if let Some(hub) = &self.hubs.files {
 					hub.leave(id);
 				}
@@ -2607,11 +2726,28 @@ impl Daemon {
 			},
 			Note::Plugins => self.plugins_ready(),
 			Note::Tmux { pane, client, answer } => self.tmux_answered(pane, &client, answer),
+			#[cfg(windows)]
+			Note::TmuxClients(clients) => {
+				let found = clients
+					.as_ref()
+					.map(|clients| clients.iter().any(|(_, client)| client.is_some()));
+				self.watch.looks.end(found);
+				for (id, client) in clients.unwrap_or_default() {
+					// It may have become a gateway while the look was out.
+					let runs = self.panes.get(&id).is_some_and(|p| p.exited.is_none());
+					if runs && !self.is_gateway(id) {
+						self.tmux_in_front(id, client);
+					}
+				}
+			},
 			Note::TmuxControl { helper, events } => self.tmux_control(helper, events),
 			Note::TmuxCc { gateway, pane, ask } => self.cc_asked(gateway, pane, ask),
 			Note::Prompt => self.prompt_values(),
-			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-			Note::TrayIcon(on) => self.tray.want(on),
+			#[cfg(desktop)]
+			Note::HostPolicies { tray, sleep } => {
+				self.tray.want(tray);
+				self.remote_sleep.configure(sleep);
+			},
 			#[cfg(hosts)]
 			Note::Carly(key) => self.carly_events(&key),
 			#[cfg(hosts)]
@@ -2667,7 +2803,10 @@ impl Daemon {
 		.entered();
 		// Nothing but a hello (or `tern whoami`'s question) before the
 		// hello: a connection that skips it is dropped.
-		let greeted = self.clients.get(&from).is_some_and(|c| c.conn.ready);
+		let client = self.clients.get(&from);
+		let greeted = client.is_some_and(|c| c.conn.ready);
+		#[cfg(desktop)]
+		let remote = client.is_some_and(|c| c.conn.kind == ClientKind::Remote);
 		if !greeted && !matches!(request, Request::Hello { .. } | Request::Whoami { .. }) {
 			tracing::warn!(id = from, "daemon request before hello");
 			self.note(Note::Gone(from));
@@ -2704,9 +2843,14 @@ impl Daemon {
 		// What the user does in a pane (keys, pastes, clicks, actions in its
 		// surface) answers the notice it waited with; focus reports, acks and
 		// the pointer's motion do not.
-		if let Some(p) = attention::acted_in(&request).and_then(|pane| self.panes.get_mut(&pane)) {
+		let acted = attention::acted_in(&request);
+		if let Some(p) = acted.and_then(|pane| self.panes.get_mut(&pane)) {
 			p.attention.answered();
 			p.attention.acted(Instant::now());
+		}
+		#[cfg(desktop)]
+		if remote && remote_sleep::user_input(&request, acted.is_some()) {
+			self.remote_sleep.input(from, Instant::now());
 		}
 		// Only user input changes the pane's last typist.
 		match &request {
@@ -2743,7 +2887,7 @@ impl Daemon {
 			},
 			Request::Spawn(spawn) => {
 				self.spend(from);
-				self.spawn(from, &spawn, false, 0);
+				self.spawn(from, spawn, false, 0);
 			},
 			Request::RestartPane { id, mut spawn } => {
 				self.spend(from);
@@ -2751,7 +2895,7 @@ impl Daemon {
 				if let Some(p) = self.panes.get(&spawn.pane) {
 					spawn.keep_open = p.keep_open;
 				}
-				self.spawn(from, &spawn, true, id);
+				self.spawn(from, spawn, true, id);
 			},
 			Request::Input { pane, .. }
 			| Request::Key { pane, .. }
@@ -3221,6 +3365,7 @@ impl Daemon {
 			Request::Canvas(request) => self.canvas(from, request),
 			// Scripts drive browsers; windows and remote clients do not.
 			Request::Browser { id, json } => {
+				let epoch = self.epoch;
 				let Self {
 					hubs: Hubs { relay, .. },
 					clients,
@@ -3231,9 +3376,22 @@ impl Daemon {
 				if let Some(script) = clients.get(&from)
 					&& script.conn.kind == ClientKind::Cli
 				{
-					let (to, reply) = relay.ask(from, id, json, |pinned, owner| {
+					let list = || {
+						let available: Vec<_> = clients
+							.iter()
+							.filter(|(_, c)| browses(c) && !c.key.closed)
+							.map(|(&conn, c)| c.info(conn))
+							.collect();
+						serde_json::json!({"ok": {"epoch": epoch.to_string(), "clients": available}})
+							.to_string()
+					};
+					let (to, reply) = relay.ask(from, id, json, list, |pinned, (named, requested)| {
 						let scope = |pane| Some((pane, panes.get(&pane)?.window.as_str()));
-						let owner = owner.and_then(scope);
+						let owner = named.and_then(scope);
+						// A chosen client never stands in for a pane that is gone.
+						if requested.is_some() && named.is_some() && owner.is_none() {
+							return None;
+						}
 						let window = script.key.window.as_str();
 						let (window, owner) = match script.conn.json {
 							// Unlike `tern browser`, a JSON script's hello has no
@@ -3244,6 +3402,13 @@ impl Daemon {
 							},
 							None => (window, owner),
 						};
+						if let Some(target) = requested {
+							if target.epoch != epoch {
+								return None;
+							}
+							let session = owner.map_or(window, |(_, key)| key);
+							return browser_on_client(clients, session, pinned, target.conn);
+						}
 						browser_window(clients, window, *focused, pinned, owner)
 					});
 					self.send(to, &reply);
@@ -3425,7 +3590,8 @@ impl Daemon {
 		| files::wire::Request::Search { id, .. }
 		| files::wire::Request::Replace { id, .. }
 		| files::wire::Request::Format { id, .. }
-		| files::wire::Request::WorkspaceSymbols { id, .. }) = request
+		| files::wire::Request::WorkspaceSymbols { id, .. }
+		| files::wire::Request::SaveNoteImage { id, .. }) = request
 		else {
 			return;
 		};
@@ -3645,6 +3811,12 @@ impl Daemon {
 			client.conn.session_env = None;
 		}
 		client.conn.kind = kind;
+		#[cfg(desktop)]
+		if kind == ClientKind::Remote {
+			self.remote_sleep.joined(id, Instant::now());
+		} else {
+			self.remote_sleep.left(id);
+		}
 		if let Some(identity) = identity {
 			client.conn.identity = identity;
 		}
@@ -3846,7 +4018,7 @@ impl Daemon {
 	/// under its id, as does one [`Request::Kill`] removed.
 	/// Only an explicit restart can replace a running or sleeping pane,
 	/// regardless of whether a concurrent wake has already committed.
-	fn spawn(&mut self, from: u64, spawn: &Spawn, restart: bool, restart_id: u64) {
+	fn spawn(&mut self, from: u64, mut spawn: Spawn, restart: bool, restart_id: u64) {
 		let current = self.panes.get(&spawn.pane);
 		if current.is_some_and(|p| p.shadow.is_some() || !self.sees(from, &p.window)) {
 			self.send(from, &Reply::Failed {
@@ -3879,7 +4051,15 @@ impl Daemon {
 		let window = current.map_or_else(|| self.window_of(from), |p| p.window.clone());
 		let replacing_block =
 			(restart && current.is_some() && spawn.plugin.is_some()).then(|| window.clone());
-		match self.start_reopened(spawn, identity, window, session_env.as_deref()) {
+		if let Some(session) = spawn.folder_of {
+			let cwd = Settings::start_folder_for(
+				self.session_start_folder(from, session).as_deref(),
+				&crate::session::home_dir(),
+				|| Settings::load().start_folder_dir(),
+			);
+			spawn.cwd = cwd.to_string_lossy().into_owned();
+		}
+		match self.start_reopened(&spawn, identity, window, session_env.as_deref()) {
 			Ok(()) => {
 				// A window takes a pane it starts for its id's first program;
 				// only the screen tells one that knows of instances otherwise.
@@ -4207,6 +4387,14 @@ impl Daemon {
 				framed(&Reply::SleepState { pane, can_sleep, keep_awake }).map(SharedFrame::from),
 			);
 		}
+		// Its changes are not in the replay log: the program in front now
+		// comes with every sync. A snapshot clears the name a window has, a
+		// replay must say when there is none.
+		if client.conn.version >= wire::FOREGROUND_LEVEL && (replayed || p.front.is_some()) {
+			frames.extend(
+				framed(&Reply::Foreground { pane, program: p.front.clone() }).map(SharedFrame::from),
+			);
+		}
 		let synced = Reply::Synced {
 			pane,
 			seq: p.seq,
@@ -4471,6 +4659,8 @@ impl Daemon {
 			moved_to: None,
 			tmux: FollowedTmux::default(),
 			password: None,
+			front: None,
+			front_due: false,
 			shadow: None,
 			cc: None,
 			limits: spawn.limits,
@@ -4521,16 +4711,12 @@ impl Daemon {
 		let sandbox = crate::limits::confine(spawn.limits.as_ref(), &self.socket.to_string_lossy())?;
 		// A window cannot know a remote home: a bare `~` (a window's
 		// "nothing to inherit" on another machine) is this machine's start
-		// folder, `~/…` expands here, and a directory that is gone or may
-		// not be entered starts the program at home.
-		let asked = if spawn.cwd == "~" {
+		// folder and `~/…` expands here.
+		let mut cwd = spawn_cwd(if spawn.cwd == "~" {
 			settings.start_folder_dir()
 		} else {
 			expand_home(&spawn.cwd)
-		};
-		let mut cwd = Some(asked)
-			.filter(|dir| enterable_dir(dir))
-			.unwrap_or_else(crate::session::home_dir);
+		});
 		let mut env = vec![
 			(String::from(IDENTITY_ENV), identity.to_env()),
 			(String::from(PANE_ENV), spawn.pane.to_string()),
@@ -4685,6 +4871,16 @@ pub(super) struct SpawnContext<'a> {
 	/// Preloaded host settings, avoiding repeated `settings.json` reloads
 	/// when restoring many panes at once.
 	pub(super) settings:    Option<&'a Settings>,
+}
+
+/// Falls back to the current user's home if the launch directory is gone or
+/// may not be entered.
+fn spawn_cwd(dir: PathBuf) -> PathBuf {
+	if enterable_dir(&dir) {
+		dir
+	} else {
+		crate::session::home_dir()
+	}
 }
 
 /// A program [`Daemon::spawn_term`] started: its terminal, and the program,
@@ -4845,16 +5041,9 @@ fn process_info(pane: u64, p: &Pane) -> ProcessInfo {
 		.foreground_pgid()
 		.filter(|_| alive)
 		.and_then(|g| u32::try_from(g).ok());
-	ProcessInfo {
-		pane,
-		child: p
-			.term
-			.child_pid()
-			.filter(|_| alive)
-			.and_then(process::describe),
-		group,
-		foreground: group.and_then(process::describe),
-	}
+	let child = p.term.child_pid().filter(|_| alive);
+	let [child, foreground] = process::describe([child, group]);
+	ProcessInfo { pane, child, group, foreground }
 }
 
 /// This machine's shell running `args`: the Shell setting of `settings`

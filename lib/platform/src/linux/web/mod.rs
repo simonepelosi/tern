@@ -161,7 +161,7 @@ impl WebViews {
 	}
 
 	/// Adds a web view loading `url` at `rect` (points) to `win`, its data
-	/// in `store` (through `proxy`: in the store of the proxy's realm beside
+	/// in `store` (through a `proxy` of a realm: in that realm's store beside
 	/// it, [`engine::proxied_name`]); a page that cannot exist reports why
 	/// ([`WebViewEvent::Failed`]).
 	pub fn create(

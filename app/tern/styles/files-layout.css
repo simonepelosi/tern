@@ -1,9 +1,16 @@
 /* The Files pane shares its room with the surrounding bars. Their edges
-   glide on the panes' spring while the pane slides (files::make_room). */
-:root.tn-widgets:is(.dense-islands, .lay-tiles):not(.lay-dock, .ft-over) #widgetbar {
+   glide on the panes' spring while the pane slides (files::make_room). On
+   the right (.ft-right) the widget bar ends before it. */
+:root.tn-widgets:is(.dense-islands, .lay-tiles):not(.lay-dock, .ft-over, .ft-right) #widgetbar {
 	margin-left: calc(var(--ft-room, 0px) / var(--tn-zoom, 1));
 	&.ft-glide {
 		transition: margin-left 0.5s spring(0.32884s, 0);
+	}
+}
+:root.tn-widgets.ft-right:is(.dense-islands, .lay-tiles):not(.lay-dock, .ft-over) #widgetbar {
+	margin-right: calc(var(--ft-room, 0px) / var(--tn-zoom, 1));
+	&.ft-glide {
+		transition: margin-right 0.5s spring(0.32884s, 0);
 	}
 }
 /* The lead keeps its place; the session hairline ends the space its buttons

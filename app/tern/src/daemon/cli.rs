@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// The commands, as `tern <command>` (`crate::completion` completes each).
-pub(crate) const COMMANDS: [&str; 35] = [
+pub(crate) const COMMANDS: [&str; 36] = [
 	"ls",
 	"inspect",
 	"new",
@@ -58,6 +58,7 @@ pub(crate) const COMMANDS: [&str; 35] = [
 	"agents",
 	"events",
 	"open",
+	"review",
 	"db",
 	"browser",
 	"plugin",
@@ -73,11 +74,11 @@ pub(crate) const COMMANDS: [&str; 35] = [
 /// Every command's syntax, a line each (some take two), as `tern <command>
 /// --help` and a wrong call show them (`crate::completion` completes every
 /// flag they name).
-pub(crate) const SYNTAX: [(&str, &str); 53] = [
+pub(crate) const SYNTAX: [(&str, &str); 54] = [
 	("ls", "tern ls [--json]                          "),
 	("inspect", "tern inspect [--json]                     "),
 	("new", "tern new session NAME [LAUNCH]                "),
-	("new", "tern new tab [SESSION] [--no-agent] [LAUNCH]  "),
+	("new", "tern new tab [SESSION [--create]] [--no-agent] [LAUNCH]  "),
 	("split", "tern split BLOCK right|down [--no-agent] [LAUNCH]  "),
 	("run", "tern run BLOCK COMMAND...                 "),
 	("move", "tern move BLOCK below|above|left-of|right-of BLOCK"),
@@ -105,6 +106,7 @@ pub(crate) const SYNTAX: [(&str, &str); 53] = [
 	("agents", "tern agents wait AGENT [--until STATE,...] [--timeout SECONDS] [--json]"),
 	("events", "tern events [--filter KIND,...]           "),
 	("open", "tern open [--split right|down|--tab|--preview] [--wait] PATH[:LINE[:COL]]..."),
+	("review", "tern review [--base REF] [--name NAME] [--focus] [DIR]"),
 	(
 		"db",
 		"tern db PATH|--project FILE [--read-only] [--sql FILE]... [--table T] [--import-csv \
@@ -167,6 +169,7 @@ const SYNTAX_DESCRIPTIONS: [Option<&str>; SYNTAX.len()] = [
 	Some("daemon.cli.events_summary"),
 	None,
 	None,
+	None,
 	Some("daemon.cli.browser_summary"),
 	Some("daemon.cli.browser_extension_add_summary"),
 	Some("daemon.cli.browser_extension_list_summary"),
@@ -206,7 +209,7 @@ fn block_note() -> std::borrow::Cow<'static, str> {
 }
 
 /// Details of the commands that have more to say than their syntax.
-const DETAILS: [(&str, &str); 19] = [
+const DETAILS: [(&str, &str); 20] = [
 	("record", "daemon.cli.record_details"),
 	("move", "daemon.cli.move_details"),
 	("download", "daemon.cli.download_details"),
@@ -221,6 +224,7 @@ const DETAILS: [(&str, &str); 19] = [
 	("park", "daemon.cli.park_details"),
 	("unpark", "daemon.cli.unpark_details"),
 	("open", "daemon.cli.open_details"),
+	("review", "daemon.cli.review_details"),
 	("db", "daemon.cli.db_details"),
 	("browser", "daemon.cli.browser_details"),
 	("plugin", "daemon.cli.plugin_details"),
@@ -284,7 +288,7 @@ fn usage(name: &str) -> String {
 }
 
 /// Flags that take a value.
-const VALUED: [&str; 16] = [
+const VALUED: [&str; 18] = [
 	"--window",
 	"--cwd",
 	"--until",
@@ -301,10 +305,15 @@ const VALUED: [&str; 16] = [
 	"--project",
 	"--last",
 	"--out",
+	"--base",
+	"--name",
 ];
 /// The flags of a block's launch.
 const SESSION_LAUNCH: [&str; 3] = ["--cwd", "--keep-open", "--end-on-success"];
 const LAUNCH: [&str; 4] = ["--cwd", "--keep-open", "--end-on-success", "--no-agent"];
+/// The flags of `tern new tab SESSION`: [`LAUNCH`]'s, and making SESSION
+/// when it is missing.
+const NEW_TAB: [&str; 5] = ["--create", "--cwd", "--keep-open", "--end-on-success", "--no-agent"];
 
 /// Whether `tern <name>` is one of these commands.
 pub fn handles(name: &str) -> bool {
@@ -577,6 +586,15 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 			print_created(created, json)?;
 			Ok(ExitCode::SUCCESS)
 		},
+		("new", ["tab", session]) if args.has("--create") => {
+			args.allow(&NEW_TAB)?;
+			let created =
+				args
+					.script()?
+					.new_tab_in_named(session, &args.launch(true), &args.command)?;
+			print_created(created, json)?;
+			Ok(ExitCode::SUCCESS)
+		},
 		("new", ["tab", rest @ ..]) if rest.len() <= 1 => {
 			args.allow(&LAUNCH)?;
 			let mut script = args.script()?;
@@ -711,7 +729,7 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 		},
 		("park", [block]) => {
 			args.allow(&[])?;
-			let script = args.script()?;
+			let mut script = args.script()?;
 			let pane = script.resolve(block)?;
 			script.park(pane)?;
 			done(json, "block", pane)?;
@@ -719,7 +737,7 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 		},
 		("unpark", [block, session @ ..]) if session.len() <= 1 => {
 			args.allow(&["--no-focus"])?;
-			let script = args.script()?;
+			let mut script = args.script()?;
 			let pane = script.resolve(block)?;
 			let session = session
 				.first()
@@ -1001,6 +1019,34 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 			} else {
 				ExitCode::SUCCESS
 			})
+		},
+		("review", words) if words.len() <= 1 => {
+			args.allow(&["--base", "--name", "--focus"])?;
+			let cwd = std::env::current_dir()?;
+			let dir = cwd.join(words.first().copied().unwrap_or("."));
+			let path = dunce::canonicalize(&dir).unwrap_or(dir);
+			if !path.is_dir() {
+				return Err(Fail::Usage(stencil_i18n::tr!(
+					"daemon.cli.review_takes_a_directory",
+					dir = stencil_i18n::Arg::display(&path.display()),
+				)));
+			}
+			let review = open::Review {
+				path:  path.to_string_lossy().into_owned(),
+				base:  args.value("--base").map(str::to_owned),
+				name:  args
+					.value("--name")
+					.map(str::trim)
+					.filter(|name| !name.is_empty())
+					.map(str::to_owned),
+				focus: args.has("--focus"),
+			};
+			args.check_window()?;
+			let opened = open::open_review(&review, args.value("--window"))?;
+			if json {
+				print_json(&opened)?;
+			}
+			Ok(ExitCode::SUCCESS)
 		},
 		("db", words) => {
 			args.allow(&[

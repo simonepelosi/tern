@@ -4,15 +4,15 @@
 //! web view's report, else the origin's `/favicon.ico`), and the browser
 //! views ask the window for the image of each address they have none of
 //! ([`stencil_kit::browser::BrowserAction::FetchIcon`]). A worker ([`Icons`])
-//! loads it on the network, each address once a window: through the
-//! block's host when its pages load from there ([`super::browser::route`]),
+//! loads it on the network, each address once a window: through the proxy
+//! the block's pages load through ([`super::browser::proxy`]),
 //! at most [`ICON_BYTES`] within [`ICON_TIMEOUT`], kept only when it reads
 //! as an image, and every view gets it as a `data:` image
 //! ([`stencil_kit::browser::BrowserView::show_icon`]). Headless sessions
 //! load none: their pages' icons come as `data:` images
 //! (`webview SELECTOR icon "data:…"`).
 
-use std::{fmt::Write as _, time::Duration};
+use std::time::Duration;
 
 use flume::{Receiver, Sender};
 use stencil_encoding::base64::{Engine as _, STANDARD};
@@ -64,7 +64,7 @@ pub fn fetch(app: &mut Tern, id: u64, url: &str) {
 	if app.icons.worker.is_none() {
 		app.icons.worker = start();
 	}
-	let proxy = super::browser::route(&app.session, id).map(|(_, proxy)| proxy);
+	let proxy = super::browser::proxy(&app.session, id);
 	let wake = app.service_wake(Capability::Icons);
 	if let Some((asks, _)) = &app.icons.worker {
 		let _ = asks.send((url.to_owned(), proxy, wake));
@@ -131,14 +131,9 @@ fn start() -> Option<(Sender<Ask>, Receiver<Answer>)> {
 /// An agent loading icons: rustls with the platform's trust store, each
 /// load done within [`ICON_TIMEOUT`], through `proxy` when given.
 fn agent(proxy: Option<&WebProxy>) -> ureq::Agent {
-	let proxy = proxy.and_then(|p| {
-		let address =
-			format!("http://{}:{}@127.0.0.1:{}", escape(&p.user), escape(&p.password), p.port);
-		ureq::Proxy::new(&address).ok()
-	});
 	let config = stencil_thread::ureq::config()
 		.timeout_global(Some(ICON_TIMEOUT))
-		.proxy(proxy)
+		.proxy(proxy.and_then(super::browser::request_proxy))
 		.user_agent(format!("Tern/{}", crate::VERSION))
 		.build();
 	stencil_thread::ureq::agent(config)
@@ -165,19 +160,6 @@ fn data_image(bytes: &[u8]) -> Option<String> {
 	Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
 }
 
-/// `text` percent-encoded for a URL's user information.
-fn escape(text: &str) -> String {
-	let mut out = String::with_capacity(text.len());
-	for byte in text.bytes() {
-		if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-			out.push(char::from(byte));
-		} else {
-			let _ = write!(out, "%{byte:02X}");
-		}
-	}
-	out
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -195,11 +177,5 @@ mod tests {
 		assert_eq!(data_image(b"<svgjunk/>"), None, "not the SVG root tag");
 		assert_eq!(data_image(b"<?xml version=\"1.0\"?><html><svg/></html>"), None, "nested SVG");
 		assert_eq!(data_image(b""), None);
-	}
-
-	#[test]
-	fn proxy_credentials_are_escaped_into_the_address() {
-		assert_eq!(escape("a b:c@d/é"), "a%20b%3Ac%40d%2F%C3%A9");
-		assert_eq!(escape("tern-1.x_~"), "tern-1.x_~");
 	}
 }

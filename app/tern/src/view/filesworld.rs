@@ -13,7 +13,10 @@ use stencil_harness::{CommandError, Settle};
 use stencil_window::grammar::{self, Arg, Grammar};
 
 use super::{Tern, files};
-use crate::filetree::{self, RootKey};
+use crate::{
+	filetree::{self, RootKey},
+	settings::FilesSide,
+};
 
 /// Settle after a command (ms).
 const SETTLED_MS: f64 = 350.0;
@@ -96,6 +99,9 @@ pub enum Files {
 	/// Sets the current tab's Files pane width in px.
 	#[op("files width {px}")]
 	Width(u16),
+	/// Sets the side of the panes it stands on.
+	#[op("files side {side}")]
+	Side(FilesSide),
 	/// Reveals a path relative to the shown root and focuses its row.
 	#[op("files reveal {path}")]
 	Reveal(String),
@@ -297,6 +303,7 @@ impl Files {
 				return Ok(Settle::Until { done: live_known, then: SETTLED_MS });
 			},
 			Self::Width(px) => app.session.set_files_width(*px),
+			Self::Side(side) => app.session.settings.file_tree.side = *side,
 			Self::Reveal(rel) => {
 				files::set_open(app, true);
 				app.render();
@@ -747,7 +754,7 @@ impl Tern {
 			"selected": flat.rows().iter().filter(|r| sel.contains(&r.tail))
 				.take(64).map(|r| rel(&r.tail)).collect::<Vec<_>>(),
 			"filter": root.filter.as_ref().map(|f| serde_json::json!({
-				"query": f.query, "matches": f.total, "indexed": f.indexed, "done": f.done, "ms": f.ms,
+				"query": f.query, "matches": f.visible, "indexed": f.indexed, "done": f.done, "ms": f.ms,
 				"applyMs": self.tree.apply_ms,
 			})),
 			"status": { "runs": root.status.0, "lastMs": root.status.1 },

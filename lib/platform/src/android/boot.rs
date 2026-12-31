@@ -13,6 +13,7 @@ use std::{
 
 use android_activity::AndroidApp;
 use jni::{JavaVM, jni_sig, jni_str, objects::JObject};
+use stencil_os::device::property;
 use stencil_thread::{Builder, Qos};
 
 /// `ANDROID_LOG_INFO`.
@@ -86,19 +87,6 @@ fn debuggable(app: &AndroidApp) -> bool {
 		Ok(flags & FLAG_DEBUGGABLE != 0)
 	})
 	.unwrap_or(false)
-}
-
-/// System property `name`'s value, if it is set to anything.
-pub fn property(name: &CStr) -> Option<String> {
-	let mut value = [0; libc::PROP_VALUE_MAX as usize];
-	// SAFETY: `name` is NUL-terminated, and `value` holds `PROP_VALUE_MAX`
-	// bytes, the most the call writes (its NUL included).
-	let text = unsafe {
-		libc::__system_property_get(name.as_ptr(), value.as_mut_ptr());
-		CStr::from_ptr(value.as_ptr())
-	};
-	let text = text.to_string_lossy();
-	(!text.is_empty()).then(|| text.into_owned())
 }
 
 /// A debuggable build's launch options, which a developer sets from a

@@ -160,7 +160,7 @@ pub fn first_parent(repo: &Repo, id: &str) -> Result<Option<String>, GitError> {
 /// `assets`); binary diffs, image paths and LFS pointer changes get their
 /// sides classified into `assets` (previews, resolved LFS objects).
 pub fn diff(repo: &Repo, req: &DiffRequest) -> Result<DiffDoc, GitError> {
-	diff_sides(repo, req, asset::Sides::of(repo, req)?)
+	diff_sides(repo, req, &mut asset::Sides::of(repo, req)?)
 }
 
 /// [`diff`] of `sides`, without looking up again what is known of them
@@ -168,7 +168,7 @@ pub fn diff(repo: &Repo, req: &DiffRequest) -> Result<DiffDoc, GitError> {
 pub fn diff_sides(
 	repo: &Repo,
 	req: &DiffRequest,
-	mut sides: asset::Sides,
+	sides: &mut asset::Sides,
 ) -> Result<DiffDoc, GitError> {
 	let _span = tracing::debug_span!("diff_doc", path = %req.path).entered();
 	sides.probe(repo, req)?;

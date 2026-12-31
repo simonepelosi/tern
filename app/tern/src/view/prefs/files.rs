@@ -8,9 +8,10 @@ use stencil_ui::Document;
 
 use super::TernPrefsModel;
 use crate::{
+	session::explorer::ViewMode,
 	settings::{
-		self, AutoSave, GitChangesSetting, LineNumberSetting, WhitespaceSetting, WrapIndentSetting,
-		format_rulers, parse_rulers,
+		self, AutoSave, FilesSide, GitChangesSetting, LineNumberSetting, WhitespaceSetting,
+		WrapIndentSetting, format_rulers, parse_rulers,
 	},
 	view::{
 		commands::Command,
@@ -21,6 +22,7 @@ use crate::{
 /// The page's sections, by what the person is doing: finding files, reading
 /// them, saving them, sending them elsewhere.
 pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
+	files_blocks(doc, prefs, model);
 	opening(doc, prefs, model);
 	reading(doc, prefs, model);
 	ai(doc, prefs, model);
@@ -139,9 +141,49 @@ fn language_servers(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefs
 	}
 }
 
-/// Files pane: what it lists and what a click does.
+/// The starting view for new Files blocks, not the sidebar tree.
+fn files_blocks(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
+	use stencil_i18n::tr;
+
+	let sec = section(doc, prefs, &tr!("prefs.files.files_blocks"));
+	segmented(
+		doc,
+		prefs,
+		model,
+		sec,
+		&tr!("prefs.files.default_block_view"),
+		"",
+		&[
+			(ViewMode::Grid, &tr!("files_carly.explorer.grid_view")),
+			(ViewMode::List, &tr!("files_carly.explorer.list_view")),
+			(ViewMode::Columns, &tr!("files_carly.explorer.columns_view")),
+			(ViewMode::Gallery, &tr!("files_carly.explorer.gallery_view")),
+		],
+		|s| s.files.default_block_view,
+		|s, v| s.files.default_block_view = v,
+	);
+}
+
+/// Files pane: where it stands, what it lists and what a click does.
 fn opening(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.files.files_pane"));
+	// The phone's Files is a page of its own, with no side to stand on.
+	if !model.phone {
+		segmented(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.files.side"),
+			&stencil_i18n::tr!("prefs.files.side_hint"),
+			&[
+				(FilesSide::Left, &stencil_i18n::tr!("prefs.files.side_left")),
+				(FilesSide::Right, &stencil_i18n::tr!("prefs.files.side_right")),
+			],
+			|s| s.file_tree.side,
+			|s, v| s.file_tree.side = v,
+		);
+	}
 	switch(
 		doc,
 		prefs,
@@ -164,6 +206,17 @@ fn opening(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		&stencil_i18n::tr!("prefs.pages.what_git_ignores_shows_dimmed"),
 		|s| s.file_tree.ignored,
 		|s, v| s.file_tree.ignored = v,
+	);
+	text(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.files.exclude_files"),
+		&stencil_i18n::tr!("prefs.files.exclude_files_hint"),
+		"AGENTS.md, *.log, .agent",
+		|s| s.file_tree.exclude.join(", "),
+		|s, v| s.file_tree.exclude = stencil_files::search::parse_globs(&v),
 	);
 	switch(
 		doc,
@@ -223,8 +276,8 @@ fn opening(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		prefs,
 		model,
 		sec,
-		&stencil_i18n::tr!("prefs.pages.move_focus_left_into_files"),
-		&stencil_i18n::tr!("prefs.pages.from_a_block_on_the_left_edge"),
+		&stencil_i18n::tr!("prefs.pages.move_focus_into_files"),
+		&stencil_i18n::tr!("prefs.pages.from_a_block_beside_files"),
 		|s| s.focus_enters_files,
 		|s, v| s.focus_enters_files = v,
 	);
@@ -286,6 +339,16 @@ fn reading(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		],
 		|s| s.files.markdown_rendered,
 		|s, v| s.files.markdown_rendered = v,
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.files.markdown_editing"),
+		&stencil_i18n::tr!("prefs.files.markdown_editing_hint"),
+		|s| s.files.markdown_editing,
+		|s, v| s.files.markdown_editing = v,
 	);
 	switch(
 		doc,
@@ -529,6 +592,34 @@ fn reading(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		|s| s.files.vim_mode,
 		|s, v| s.files.vim_mode = v,
 	);
+	#[cfg(desktop)]
+	{
+		switch(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.files.use_vimrc"),
+			&stencil_i18n::tr!("prefs.files.use_vimrc_hint"),
+			|s| s.files.use_vimrc,
+			|s, v| s.files.use_vimrc = v,
+		);
+		text(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.files.vimrc_path"),
+			&stencil_i18n::tr!("prefs.files.vimrc_path_hint"),
+			if cfg!(windows) {
+				"~/_vimrc"
+			} else {
+				"~/.vimrc"
+			},
+			|s| s.files.vimrc_path.clone(),
+			|s, v| s.files.vimrc_path = v,
+		);
+	}
 }
 
 /// AI & Edit Predictions: inline ghost-text completions and custom FIM
@@ -674,6 +765,38 @@ impl AutoSaveKind {
 			(Self::Focus, _) => AutoSave::OnFocusChange,
 			(Self::Delay, AutoSave::AfterDelay(ms)) => AutoSave::AfterDelay(ms),
 			(Self::Delay, _) => AutoSave::AfterDelay(settings::AUTO_SAVE_MS),
+		}
+	}
+}
+
+#[cfg(all(test, native))]
+mod tests {
+	use crate::{
+		session::Session,
+		settings::Settings,
+		view::{Tern, phone, prefs},
+	};
+
+	#[test]
+	fn the_panes_side_is_offered_only_where_the_pane_can_show() {
+		#[cfg(windows)]
+		stencil_platform::set_app_identity(<Tern as stencil_window::App>::identity());
+		for on_phone in [false, true] {
+			let session = Session::new(Settings::default(), std::env::temp_dir(), true);
+			let mut app = Tern::new(session);
+			if on_phone {
+				app.ui.set_viewport(390.0, 844.0, 3.0);
+				phone::Script::Phone(None)
+					.run(&mut app)
+					.expect("the phone shell");
+			}
+			prefs::open(&mut app, Some(prefs::Page::Files));
+			app.render();
+			let text = app.ui.text_content(app.prefs.kit.target(&app.ui));
+			let hidden_files = stencil_i18n::tr!("prefs.pages.show_hidden_files");
+			let side = stencil_i18n::tr!("prefs.files.side");
+			assert!(text.contains(hidden_files.as_ref()), "the page shows");
+			assert_eq!(text.contains(side.as_ref()), !on_phone, "on a phone: {on_phone}");
 		}
 	}
 }

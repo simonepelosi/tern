@@ -6,9 +6,9 @@
 //! real window session that must show what the commands add and keep it
 //! when it publishes again; `tern agents` against stand-in windows that
 //! answer the control lines relayed to them; `tern park` and `tern unpark`
-//! with a stand-in window answering the lines they relay; `tern mcp`
-//! drafting in one; and `tern plugin` on a temporary plugins directory with
-//! no daemon.
+//! with a stand-in window answering the lines they relay, and with none,
+//! editing the sessions in the daemon; `tern mcp` drafting in a window; and
+//! `tern plugin` on a temporary plugins directory with no daemon.
 #![cfg(unix)]
 
 use std::{
@@ -44,6 +44,8 @@ struct Daemon {
 	child:  Child,
 	/// Its socket.
 	socket: PathBuf,
+	/// Private settings shared by the daemon and its CLI clients.
+	dir:    tempfile::TempDir,
 }
 
 impl Drop for Daemon {
@@ -54,24 +56,39 @@ impl Drop for Daemon {
 	}
 }
 
-/// The state file of the daemon on `socket`.
-fn state_of(socket: &Path) -> PathBuf {
-	socket.with_added_extension("state")
-}
-
 /// Starts `tern daemon` on a fresh socket; blocks run `/bin/sh` as their
 /// login shell there.
 fn daemon(name: &str) -> Daemon {
-	let socket = std::env::temp_dir().join(format!("tern-cli-{name}-{}.sock", std::process::id()));
-	let _ = std::fs::remove_file(&socket);
-	let _ = std::fs::remove_file(state_of(&socket));
-	let child = Command::new(checkout::tern())
+	let dir = tempfile::tempdir().expect("daemon directory");
+	start_daemon(&checkout::tern(), dir, name)
+}
+
+// On macOS even `--version` on a newly linked or copied executable can take
+// longer than the socket deadline. Launch each image before timing the daemon.
+#[cfg(target_os = "macos")]
+fn prepare_image(executable: &Path, dir: &Path) {
+	let output = Command::new(executable)
+		.arg("--version")
+		.env(tern::settings::CONFIG_DIR_ENV, dir)
+		.env("SHELL", "/bin/sh")
+		.output()
+		.expect("the installed image runs");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn start_daemon(executable: &Path, dir: tempfile::TempDir, name: &str) -> Daemon {
+	crate::english_settings(dir.path());
+	#[cfg(target_os = "macos")]
+	prepare_image(executable, dir.path());
+	let socket = dir.path().join(format!("{name}.sock"));
+	let child = Command::new(executable)
 		.args(["daemon", "--socket"])
 		.arg(&socket)
+		.env(tern::settings::CONFIG_DIR_ENV, dir.path())
 		.env("SHELL", "/bin/sh")
 		.spawn()
 		.expect("the daemon starts");
-	Daemon { child, socket }
+	Daemon { child, socket, dir }
 }
 
 /// Connects a window, waiting for the daemon to listen.
@@ -94,6 +111,8 @@ fn command(socket: &Path, args: &[&str]) -> Command {
 	command
 		.args(args)
 		.env("TERN_DAEMON_SOCKET", socket)
+		.env("SHELL", "/bin/sh")
+		.env(tern::settings::CONFIG_DIR_ENV, socket.parent().expect("daemon directory"))
 		.env_remove("TERN_PANE_SOCKET")
 		.env_remove("TERN_WINDOW_SOCKET")
 		.env_remove("TERN_WINDOW_KEY");
@@ -278,6 +297,7 @@ fn commands_edit_the_structure_every_window_follows_and_drive_blocks() {
 		plugin:    None,
 		limits:    None,
 		reopens:   None,
+		folder_of: None,
 	});
 	window.publish(
 		json!({
@@ -469,6 +489,7 @@ fn structure_edits_made_at_once_all_land() {
 		plugin:    None,
 		limits:    None,
 		reopens:   None,
+		folder_of: None,
 	});
 	window.publish(
 		json!({
@@ -534,7 +555,9 @@ fn structure_edits_made_at_once_all_land() {
 	let new_tab = ["new", "tab", "--json", "--", "sleep", "60"];
 	let split_right = ["split", one.as_str(), "right", "--json", "--", "sleep", "60"];
 	let split_down = ["split", two.as_str(), "down", "--json", "--", "sleep", "60"];
-	let commands: [&[&str]; 6] = [&new_tab, &new_tab, &new_tab, &new_tab, &split_right, &split_down];
+	let named = ["new", "tab", "Profiles", "--create", "--json", "--", "sleep", "60"];
+	let commands: [&[&str]; 8] =
+		[&new_tab, &new_tab, &new_tab, &new_tab, &split_right, &split_down, &named, &named];
 	for round in 0..3 {
 		let children: Vec<Child> = commands
 			.iter()
@@ -560,6 +583,50 @@ fn structure_edits_made_at_once_all_land() {
 		want.sort_unstable();
 		assert_eq!(placed(&d.socket), (want.clone(), Vec::new()), "round {round}");
 	}
+	// Those naming a session that was missing made one between them.
+	let ls = json_of(&d.socket, &["ls", "--json"]);
+	let sessions: Vec<(&str, usize)> = ls["sessions"]
+		.as_array()
+		.expect("sessions")
+		.iter()
+		.map(|s| (s["name"].as_str().expect("a name"), s["tabs"].as_array().expect("tabs").len()))
+		.collect();
+	assert_eq!(sessions, [("work", 15), ("Profiles", 6)], "{ls:#}");
+}
+
+#[test]
+fn new_tab_makes_a_missing_session_only_when_asked() {
+	let d = daemon("create");
+	let (_window, _) = connect(&d.socket);
+	let missing = tern(&d.socket, &["new", "tab", "Profiles", "--", "sleep", "60"]);
+	assert!(!missing.status.success(), "a mistyped session is not made");
+	let unnamed = tern(&d.socket, &["new", "tab", "--create", "--", "sleep", "60"]);
+	assert_eq!(unnamed.status.code(), Some(2), "--create needs a session to make");
+	assert_eq!(placed(&d.socket), (Vec::new(), Vec::new()));
+
+	let create = |name: &str| {
+		json_of(&d.socket, &["new", "tab", name, "--create", "--json", "--", "sleep", "60"])
+	};
+	let first = create("Profiles");
+	// Renaming its only tab leaves the session its name.
+	ok(&d.socket, &["rename", &first["block"].to_string(), "api"]);
+	let second = create("profiles");
+	assert_eq!(first["session"], second["session"]);
+	let ls = json_of(&d.socket, &["ls", "--json"]);
+	let made: Vec<&Value> = ls["sessions"]
+		.as_array()
+		.expect("sessions")
+		.iter()
+		.filter(|s| s["name"] == "Profiles")
+		.collect();
+	assert_eq!(made.len(), 1, "{ls:#}");
+	let blocks: Vec<&Value> = made[0]["tabs"]
+		.as_array()
+		.expect("tabs")
+		.iter()
+		.map(|t| &t["blocks"][0]["id"])
+		.collect();
+	assert_eq!(blocks, [&first["block"], &second["block"]], "no shell beside them: {ls:#}");
 }
 
 /// Waits until `window` hears that Tern restarts.
@@ -598,14 +665,7 @@ fn restart_tells_the_windows_and_hands_the_daemon_a_build_installed_over_its_own
 	let dir = tempfile::tempdir().expect("temp dir");
 	let installed = dir.path().join("tern");
 	std::fs::copy(checkout::tern(), &installed).expect("installs");
-	let socket = dir.path().join("daemon.sock");
-	let child = Command::new(&installed)
-		.args(["daemon", "--socket"])
-		.arg(&socket)
-		.env("SHELL", "/bin/sh")
-		.spawn()
-		.expect("the daemon starts");
-	let mut d = Daemon { child, socket };
+	let mut d = start_daemon(&installed, dir, "daemon");
 	let (window, _) = connect(&d.socket);
 	let echo = r#"while IFS= read -r line; do echo "reply: $line"; done"#;
 	let block = ok(&d.socket, &["new", "session", "work", "--", "/bin/sh", "-c", echo]);
@@ -633,9 +693,11 @@ fn restart_tells_the_windows_and_hands_the_daemon_a_build_installed_over_its_own
 	// daemon waits for the window to leave, then hands its state to that build.
 	let (window, welcome) = connect(&d.socket);
 	let layout = welcome.layout.expect("the window sees the work session");
-	let staged = dir.path().join("tern.new");
+	let staged = d.dir.path().join("tern.new");
 	std::fs::copy(checkout::tern(), &staged).expect("stages");
 	std::fs::rename(&staged, &installed).expect("installs over it");
+	#[cfg(target_os = "macos")]
+	prepare_image(&installed, d.dir.path());
 	let restarted = restart_leaving(&d.socket, window);
 	assert_eq!(restarted["relaunched"], 1, "{restarted}");
 	assert_eq!(restarted["failed"], 0, "{restarted}");
@@ -817,6 +879,7 @@ fn park_and_unpark_ask_the_window_showing_the_sessions() {
 		plugin:    None,
 		limits:    None,
 		reopens:   None,
+		folder_of: None,
 	});
 	window.publish(
 		json!({
@@ -881,11 +944,192 @@ fn park_and_unpark_ask_the_window_showing_the_sessions() {
 	assert!(why.contains("block 9 is not parked"), "{why}");
 	let usage = tern(&d.socket, &["unpark", &shell_id, "other", "more"]);
 	assert_eq!(usage.status.code(), Some(2));
+}
 
-	// With no window showing the sessions, it fails at once.
+#[test]
+fn park_and_unpark_edit_the_sessions_with_no_window_on_the_machine() {
+	let d = daemon("park-alone");
+	let leave = |window: Client| {
+		window.detach();
+		eventually("the window to leave", || {
+			json_of(&d.socket, &["inspect", "--json"])["clients"]
+				.as_array()?
+				.iter()
+				.all(|c| c["kind"] != "window")
+				.then_some(())
+		});
+	};
+	// What the daemon keeps for the next window.
+	let kept = || {
+		let (window, welcome) = connect(&d.socket);
+		leave(window);
+		let json = welcome.layout.expect("a structure");
+		serde_json::from_str::<Value>(&json).expect("the structure is JSON")
+	};
+	// A window opens a tab split between two programs and leaves.
+	let (window, welcome) = connect(&d.socket);
+	let ids = welcome.ids;
+	let (work, tab, main, worker) = (ids, ids + 1, ids + 2, ids + 3);
+	let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+	for pane in [main, worker] {
+		window.start(Spawn {
+			pane,
+			cwd: tmp.clone(),
+			program: String::from("/bin/sh"),
+			args: vec![String::from("-c"), String::from("sleep 600")],
+			cols: 80,
+			rows: 24,
+			theme: None,
+			keep_open: false,
+			prompt: None,
+			plugin: None,
+			limits: None,
+			reopens: None,
+			folder_of: None,
+		});
+	}
+	let split = json!({
+		"Split": { "id": ids + 4, "axis": "Row", "ratio": 0.5, "a": { "Leaf": main }, "b": { "Leaf": worker } }
+	});
+	window.publish(
+		json!({
+			"spaces": [{ "id": work, "name": "work" }],
+			"space": work,
+			"tabs": [{
+				"id": tab, "space": work, "name": null, "root": split,
+				"focus": main, "zoomed": false,
+			}],
+			"active": tab,
+			"panes": [
+				{ "id": main, "cwd": tmp, "command": null },
+				{ "id": worker, "cwd": tmp, "command": null },
+			],
+			"recent": [],
+		})
+		.to_string(),
+	);
+	window.inspect().expect("the daemon answers");
+	leave(window);
+	let id = worker.to_string();
+	let program = || json_of(&d.socket, &["process", &id, "--json"])["child"]["pid"].as_u64();
+	let running = program();
+	assert!(running.is_some());
+
+	assert_eq!(json_of(&d.socket, &["park", &id, "--json"]), json!({ "block": worker }));
+	let work = &json_of(&d.socket, &["ls", "--json"])["sessions"][0];
+	assert_eq!(work["parked"][0]["id"], worker);
+	assert_eq!(work["tabs"].as_array().map(Vec::len), Some(1));
+	let again = tern(&d.socket, &["park", &id]);
+	assert_eq!(again.status.code(), Some(1), "parked already");
+	assert!(!again.stderr.is_empty());
+	// Its program runs on, and a window attaching later finds the deck.
+	assert_eq!(program(), running);
+	let parked = kept();
+	assert_eq!(parked["spaces"][0]["park"]["quiet"], json!([worker]));
+
+	// --no-focus leaves the tab shown.
+	let quiet = ["unpark", &id, "--no-focus", "--json"];
+	assert_eq!(json_of(&d.socket, &quiet), json!({ "block": worker }));
+	let back = kept();
+	assert_eq!(back["active"], parked["active"]);
+	assert_eq!(back["tabs"][1]["root"], json!({ "Leaf": worker }));
+}
+
+/// `tern review` routes its checkout, base, name and focus to a window that
+/// takes opens; an old window and no window are told apart.
+#[test]
+fn review_asks_a_window_that_takes_opens() {
+	let d = daemon("review");
+	let tmp = tempfile::tempdir().expect("tmp");
+	let path = tmp.path().canonicalize().expect("canonical");
+	let path_text = path.to_string_lossy().into_owned();
+	let (window, _) = connect(&d.socket);
+	window.take_opens();
+	window.inspect().expect("the daemon answers");
+
+	let child = command(&d.socket, &[
+		"review",
+		"--base",
+		"develop",
+		"--name",
+		"Feature",
+		path_text.as_str(),
+		"--json",
+	])
+	.stdout(Stdio::piped())
+	.stderr(Stdio::piped())
+	.spawn()
+	.expect("tern review runs");
+	let (call, asked) = eventually("the review open call", || {
+		window.updates().into_iter().find_map(|u| match u {
+			Update::OpenCall { call, request } => Some((call, request)),
+			_ => None,
+		})
+	});
+	let request: Value = serde_json::from_str(&asked).expect("the request is JSON");
+	assert_eq!(request["files"], json!([]));
+	assert_eq!(
+		request["review"],
+		json!({"path": path_text.as_str(), "base": "develop", "name": "Feature", "focus": false})
+	);
+	window.answer_open(call, json!({"reply": "opened", "blocks": [42]}).to_string());
+	let done = child.wait_with_output().expect("tern review ends");
+	assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+	let printed: Value = serde_json::from_slice(&done.stdout).expect("JSON");
+	assert_eq!(printed, json!({"blocks": [42], "discarded": false}));
+
+	// A window from before reviews opens no blocks; the command says why.
+	let old = command(&d.socket, &["review", path_text.as_str()])
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.expect("tern review runs");
+	let call = eventually("the old window's review open call", || {
+		window.updates().into_iter().find_map(|u| match u {
+			Update::OpenCall { call, .. } => Some(call),
+			_ => None,
+		})
+	});
+	window.answer_open(call, json!({"reply": "opened", "blocks": []}).to_string());
+	let done = old.wait_with_output().expect("tern review ends");
+	assert_eq!(done.status.code(), Some(1));
+	let why = String::from_utf8_lossy(&done.stderr);
+	assert!(why.contains("too old for reviews"), "{why}");
+
+	// `--window` names the window, whichever one's pane asks and whatever
+	// socket that window gave it.
+	let (other, _) =
+		Client::connect_as(&d.socket, ClientKind::Window, "2").expect("a second window");
+	other.take_opens();
+	other.inspect().expect("the daemon answers");
+	let named = command(&d.socket, &["review", "--window", "2", path_text.as_str()])
+		.env("TERN_WINDOW_SOCKET", tmp.path().join("nobody.sock"))
+		.env("TERN_WINDOW_PANE", "7")
+		.env("TERN_PANE_SOCKET", &d.socket)
+		.env("TERN_PANE", "7")
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.expect("tern review runs");
+	let (call, asked) = eventually("the named window's review open call", || {
+		other.updates().into_iter().find_map(|u| match u {
+			Update::OpenCall { call, request } => Some((call, request)),
+			_ => None,
+		})
+	});
+	let request: Value = serde_json::from_str(&asked).expect("the request is JSON");
+	assert_eq!(request["pane"], Value::Null, "a pane would send it to the window showing that");
+	other.answer_open(call, json!({"reply": "opened", "blocks": [43]}).to_string());
+	let done = named.wait_with_output().expect("tern review ends");
+	assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+	other.detach();
+
+	// With no window taking opens, it fails at once.
 	window.detach();
-	let alone = tern(&d.socket, &["park", &shell_id]);
+	let alone = tern(&d.socket, &["review", path_text.as_str()]);
 	assert_eq!(alone.status.code(), Some(1));
+	let why = String::from_utf8_lossy(&alone.stderr);
+	assert!(why.contains("no Tern window takes review requests"), "{why}");
 }
 
 /// `tern plugin ARGS…` with Tern's config (and so its plugins directory)
@@ -893,7 +1137,6 @@ fn park_and_unpark_ask_the_window_showing_the_sessions() {
 fn plugin(config: &Path, args: &[&str]) -> Output {
 	let socket = config.join("no-daemon.sock");
 	command(&socket, &[&["plugin"], args].concat())
-		.env("TERN_CONFIG_DIR", config)
 		.current_dir(config)
 		.output()
 		.expect("tern plugin runs")
@@ -922,6 +1165,7 @@ fn plugin_err(config: &Path, args: &[&str]) -> String {
 fn plugin_commands_install_list_link_and_remove_packages() {
 	let config = tempfile::tempdir().expect("tmp");
 	let config = std::fs::canonicalize(config.path()).expect("canonical");
+	crate::english_settings(&config);
 	let plugins = config.join("plugins");
 	let fixture = checkout::crate_dir().join("../tern-plugins/fixtures/hello");
 	let fixture = std::fs::canonicalize(fixture).expect("the fixture");
@@ -1295,6 +1539,7 @@ fn agents_wait_returns_an_open_question_but_not_one_just_answered() {
 		plugin:    None,
 		limits:    None,
 		reopens:   None,
+		folder_of: None,
 	});
 	window.publish(
 		json!({

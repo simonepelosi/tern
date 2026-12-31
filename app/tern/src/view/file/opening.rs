@@ -4,6 +4,7 @@
 use stencil_filetype::FileType as T;
 
 use super::*;
+use crate::session::file::line_mode;
 
 /// Opens `open` for `origin`: what became of it.
 ///
@@ -24,10 +25,7 @@ pub fn open_from(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Ope
 			open
 		},
 	};
-	// A glimpse from the Files pane, the palette or the like keeps showing
-	// the source; a link's shows the page as it always did.
-	let pages = origin == plugins::Origin::Link || open.how != Where::Glimpse;
-	open_resolved(app, open, pages).into()
+	open_resolved(app, open, true).into()
 }
 
 /// [`open_from`] for a followed link: its file is looked up off the window's
@@ -88,7 +86,7 @@ fn route(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Routed {
 	}
 	let request = OpenRequest {
 		path: open.file.path.to_string_lossy().into_owned(),
-		line: open.line,
+		line: open.line.map(|lines| lines.first),
 		col: open.col,
 		host: app
 			.session
@@ -191,7 +189,21 @@ pub(in crate::view) fn open_resolved(app: &mut Tern, mut open: Open, pages: bool
 		&& crate::session::SHOWS_PAGES
 		&& open.line.is_none()
 		&& matches!(T::from_path(&open.file.path), Some(T::Html | T::Xhtml));
-	if matches!(open.how, Where::Default | Where::Preview | Where::Replace(_)) && open.line.is_none()
+	let glimpse = app.session.glimpse().map(|g| g.pane);
+	let looked = glimpse.filter(|&id| shown_file(app, id).as_ref() == Some(&open.file));
+	// Opened to stay, the page the glimpse shows is kept there; for another
+	// look it stays as it is.
+	if page && let Some(id) = looked.filter(|&id| app.session.page_file(id).is_some()) {
+		if !matches!(open.how, Where::Glimpse | Where::Preview) {
+			app.session.keep_glimpse(open.how);
+			app.files.note_recent(&open.file);
+		}
+		app.render();
+		return Some(id);
+	}
+	if matches!(open.how, Where::Default | Where::Preview | Where::Replace(_))
+		&& open.line.is_none()
+		&& !(page && looked.is_some())
 	{
 		// A block already showing this file should keep its notebook kernel,
 		// database connection, disassembler state, or website store.
@@ -236,13 +248,20 @@ pub(in crate::view) fn open_resolved(app: &mut Tern, mut open: Open, pages: bool
 			.routes
 			.get(&opened.id)
 			.is_some_and(|r| r.epoch == epoch && r.reading);
-		let route =
-			Route { epoch, page, how: open.how, at_line: open.line.is_some(), origin, reading };
+		let route = Route {
+			epoch,
+			page,
+			how: open.how,
+			at_line: open.line.is_some(),
+			origin,
+			reading,
+			doc: None,
+		};
 		// A hover or another block may already hold the file. Reuse its
 		// bounded prefix rather than starting a second network request.
 		let held = app.files.doc_of(&open.file);
 		let doc = held.filter(|d| d.load == Load::Ready);
-		if doc.is_some_and(|d| d.edited || d.restored) {
+		if held.is_some_and(|d| app.files.unsaved(d)) {
 			app.files.routes.remove(&opened.id);
 		} else if doc.is_some_and(|d| d.new_file) {
 			app.files.routes.remove(&opened.id);
@@ -294,25 +313,175 @@ pub(in crate::view) fn open_resolved(app: &mut Tern, mut open: Open, pages: bool
 			.map(|b| b.kind)
 			== Some(Kind::Data)
 	{
-		app.session.set_file_mode(opened.id, Mode::Outline);
+		let mode = open
+			.line
+			.map_or(Mode::Outline, |line| line_mode(Kind::Data, &open.file.path, Mode::Outline, line));
+		app.session.set_file_mode(opened.id, mode);
 	}
 	app.files.note_recent(&open.file);
 	app.render();
-	if let Some((line, col)) = open.line.map(|l| (l, open.col.unwrap_or(1))) {
-		goto(app, opened.id, line.saturating_sub(1), col.saturating_sub(1));
+	if let Some(line) = open.line {
+		goto(app, opened.id, line, open.col);
 	}
 	Some(opened.id)
+}
+
+/// The file block `id` shows: its text, or an HTML file's page.
+fn shown_file(app: &Tern, id: u64) -> Option<FileRef> {
+	let block = app.session.pane(id)?.file();
+	block.map_or_else(|| app.session.page_file(id), |b| Some(b.file.clone()))
+}
+
+/// The file the glimpse shows, as its text or its page.
+pub(in crate::view) fn glimpsed(app: &Tern) -> Option<FileRef> {
+	shown_file(app, app.session.glimpse()?.pane)
+}
+
+/// Whether `doc`'s blocks offer its page (Rendered): an HTML file, by its
+/// content too (an `.html` may hold an SVG drawing), where this build shows
+/// pages.
+pub(super) fn has_page(doc: &Doc) -> bool {
+	let html = |ty| matches!(ty, Some(T::Html | T::Xhtml));
+	crate::session::SHOWS_PAGES
+		&& html(T::from_path(&doc.file.path))
+		&& paths::page_url(&doc.file).is_some()
+		&& doc.load == Load::Ready
+		&& doc.disk.is_some()
+		&& doc.text.as_ref().is_some_and(|text| {
+			let text = &text.borrow().text;
+			let end = text.floor_char(text.len().min(stencil_filetype::HEAD_BYTES));
+			html(T::detect(&doc.file.path, None, text.text(0..end).as_bytes()))
+		})
+}
+
+/// The block ⌘E acts on: the glimpse while the keys are in the Files pane it
+/// opened from, else the focused block.
+pub(in crate::view) fn source_target(app: &Tern) -> Option<u64> {
+	app.session
+		.glimpse()
+		.map(|g| g.pane)
+		.filter(|&id| crate::view::files::has_focus(app) && shown_file(app, id).is_some())
+		.or_else(|| app.session.focus_id())
+}
+
+/// Whether block `id` switches between an HTML file's page and its source
+/// (⌘E).
+pub(in crate::view) fn toggles_page(app: &Tern, id: u64) -> bool {
+	app.session.page_file(id).is_some() || app.files.doc_of_block(id).is_some_and(has_page)
+}
+
+/// Rendered: the page of HTML file block `id`'s file, in the text's place.
+///
+/// The page shows the file as saved, so a block with unsaved text keeps it
+/// (a glimpse by staying as a block) and the page opens beside it.
+pub(super) fn show_page(app: &mut Tern, id: u64) {
+	let Some((file, epoch, dirty)) = app
+		.session
+		.pane(id)
+		.and_then(Pane::file)
+		.map(|b| (b.file.clone(), b.epoch, b.dirty))
+	else {
+		return;
+	};
+	let Some(url) = paths::page_url(&file) else {
+		return;
+	};
+	let Some(doc) = app.files.doc_of_block(id).filter(|d| has_page(d)) else {
+		return;
+	};
+	if !dirty && !app.files.unsaved(doc) {
+		let route = Route {
+			epoch,
+			page: true,
+			how: Where::Default,
+			at_line: false,
+			origin: None,
+			reading: false,
+			doc: None,
+		};
+		let look = app
+			.session
+			.pane(id)
+			.and_then(Pane::file)
+			.and_then(|b| b.page.clone());
+		// Its name decides from here: `has_page` read the content.
+		bind_target(app, id, file, route, Some(&[]));
+		if let Some(((profile, zoom), page)) =
+			look.zip(app.session.pane_mut(id).and_then(Pane::page_mut))
+		{
+			(page.profile, page.zoom) = (profile, zoom);
+		}
+		app.render();
+		return;
+	}
+	if let Some(handle) = file_handle(app, id) {
+		handle.with_view(&mut app.ui, |ui, view| view.reset_mode_control(ui));
+	}
+	if app.session.is_glimpse(id) {
+		app.session.keep_glimpse(Where::Beside);
+	}
+	let open = app.session.tab().and_then(|tab| {
+		tab.blocks()
+			.into_iter()
+			.find(|&block| app.session.page_file(block).as_ref() == Some(&file))
+	});
+	if let Some(page) = open {
+		app.session.focus(page);
+		crate::view::browser::load(app, page, &url);
+	} else {
+		let profile = app.session.new_page_profile(&file.dir(), file.host);
+		app.session.new_browser_beside(id, &url, profile);
+	}
+	app.render();
+}
+
+/// Source: the text of the HTML file whose page browser block `id` shows, in
+/// the page's place once it is looked up ([`look_up`]); beside it while the
+/// block has other tabs, which would go with the page.
+pub(in crate::view) fn show_source(app: &mut Tern, id: u64) {
+	let Some(page) = app.session.page_file(id) else {
+		return;
+	};
+	look_up(app, page.clone(), move |app, file, kind| {
+		if app.session.page_file(id).as_ref() != Some(&page) {
+			// It went to another page, or closed, meanwhile.
+			return;
+		}
+		if kind == crate::pathlink::Kind::Missing {
+			// Its text would open as a new, empty file.
+			stencil_kit::toast_level(
+				&mut app.ui,
+				stencil_kit::ToastLevel::Info,
+				file.name(),
+				&stencil_i18n::tr!("files_carly.carly_attach.not_found"),
+			);
+			return;
+		}
+		let tabs = app.session.pane(id).and_then(Pane::tabs);
+		if tabs.is_some_and(|tabs| tabs.len() > 1) {
+			app.session.focus(id);
+			open_source(app, Open::new(file, Where::Beside));
+			return;
+		}
+		app.files.note_recent(&file);
+		app.session.show_page_source(id, file);
+		bind::choose_mode(app, id, false);
+		app.render();
+	});
 }
 
 /// Per-open policy, never applied to a restored editor or explicit source.
 #[derive(Clone, Copy)]
 pub(super) struct Route {
-	epoch:   u64,
-	page:    bool,
-	how:     Where,
-	at_line: bool,
-	origin:  Option<u64>,
-	reading: bool,
+	epoch:          u64,
+	page:           bool,
+	how:            Where,
+	at_line:        bool,
+	origin:         Option<u64>,
+	reading:        bool,
+	/// The document asked for unsaved text before a page shows
+	/// ([`page_settled`]).
+	pub(super) doc: Option<u64>,
 }
 
 /// Inspect the file through its owning hub before attaching a document,
@@ -338,13 +507,17 @@ pub(super) fn inspect_routes(app: &mut Tern) {
 		})
 		.collect();
 	for (id, Route { epoch, page, .. }, file) in requests {
+		// A page's address takes the path the host's hub makes of its `~`.
+		let rooted = crate::session::hosts::on_this_machine(file.host) || !file.path.starts_with("~");
+		if page && rooted && !page_settled(app, id, &file) {
+			continue;
+		}
 		app.files
 			.routes
 			.get_mut(&id)
 			.expect("pending route")
 			.reading = true;
-		// A page's address takes the path the host's hub makes of its `~`.
-		if page && !crate::session::hosts::on_this_machine(file.host) && file.path.starts_with("~") {
+		if page && !rooted {
 			let host = file.host;
 			fetch::locate(app, &file, move |app, path| {
 				let Some(route) = app.files.routes.get_mut(&id).filter(|r| r.epoch == epoch) else {
@@ -396,6 +569,31 @@ pub(super) fn inspect_routes(app: &mut Tern) {
 	}
 }
 
+/// Whether block `id`'s route may show `file`'s page: its hub said it holds no
+/// unsaved text of it. Text it does hold (kept over a restart, or typed in
+/// another window) shows in the editor, the route over; until the hub answers,
+/// the route waits.
+fn page_settled(app: &mut Tern, id: u64, file: &FileRef) -> bool {
+	let files = &mut app.files;
+	let held = files.doc_of(file).map(|d| (d.id, d.answered()));
+	let (doc, answered) = held.unwrap_or_else(|| {
+		let doc = files.client.open(file, true);
+		files.push_doc(Doc::new(doc, file.clone(), Kind::guess(&file.path)));
+		(doc, false)
+	});
+	if let Some(route) = files.routes.get_mut(&id) {
+		route.doc = Some(doc);
+	}
+	if !answered {
+		return false;
+	}
+	let unsaved = files.doc(doc).is_some_and(|d| files.unsaved(d));
+	if unsaved {
+		files.routes.remove(&id);
+	}
+	!unsaved
+}
+
 fn bind_target(app: &mut Tern, id: u64, file: FileRef, route: Route, head: Option<&[u8]>) {
 	use crate::session::{
 		Body,
@@ -413,7 +611,13 @@ fn bind_target(app: &mut Tern, id: u64, file: FileRef, route: Route, head: Optio
 	let path = file.path;
 	let body = if let Some(url) = url {
 		use stencil_kit::browser::{Page, Tabs};
-		let profile = app.session.new_page_profile(&dir, file.host);
+		// A look runs the page's scripts away from the user's sign-ins, until
+		// it is kept.
+		let profile = if app.session.is_glimpse(id) {
+			stencil_webview::WebProfile::Private
+		} else {
+			app.session.new_page_profile(&dir, file.host)
+		};
 		Body::Browser(Tabs::new(Page { profile, ..Page::new(url) }))
 	} else if !route.at_line
 		&& route.how != Where::Glimpse
@@ -457,6 +661,9 @@ pub(in crate::view) fn open_source(app: &mut Tern, open: Open) -> Option<u64> {
 	app.files.routes.remove(&opened.id);
 	bind::choose_mode(app, opened.id, false);
 	app.session.set_file_mode(opened.id, Mode::Source);
+	if let Some(under) = app.session.covered(opened.id) {
+		phone::cover(app, under);
+	}
 	app.files.note_recent(&open.file);
 	app.render();
 	Some(opened.id)
@@ -471,8 +678,9 @@ pub(in crate::view) fn open_source(app: &mut Tern, open: Open) -> Option<u64> {
 /// `crate::view::world::boot`'s launch directory). The `tern:`
 /// scheme carries "Connect from mobile" codes (`tern://pair?…`,
 /// [`crate::view::pair`]), links to omp sessions (`tern://omp?…`,
-/// `crate::view::session_link`) and to a host's window (`tern://attach?…`,
-/// `tern remote attach`).
+/// `crate::view::session_link`), to panes and tabs (`tern://pane/…`,
+/// `tern://tab/…`, [`crate::view::jump`]) and to a host's window
+/// (`tern://attach?…`, `tern remote attach`).
 pub fn associations() -> stencil_window::Associations {
 	use stencil_window::{FileRole, FileType, UrlScheme};
 	/// The OS's owned description for one kind of file.
@@ -757,7 +965,8 @@ pub fn open_files(app: &mut Tern, paths: &[PathBuf]) {
 /// ([`client::Files::moved`]).
 pub fn moved(app: &mut Tern, from: &FileRef, to: &FileRef) {
 	app.files.client.moved(from, to);
-	if follow(app, from, to) {
+	let pages = app.session.pages_moved(from, to);
+	if follow(app, from, to) || pages {
 		app.render();
 	}
 }
@@ -777,8 +986,18 @@ pub(super) fn doc_moved(app: &mut Tern, doc: u64, to: &str) -> bool {
 	if crate::files::client::same_path(&d.file.path.to_string_lossy(), to) {
 		return gone;
 	}
+	let from = d.file.clone();
 	d.file.path = PathBuf::from(to);
 	let file = d.file.clone();
+	if matches!(T::from_path(&from.path), Some(T::Html | T::Xhtml)) {
+		let to = file.clone();
+		fetch::stat(app, &from.clone(), move |app, found| {
+			// Saved as another file, the one its pages show is still there.
+			if found == Err(wire::Error::NotFound) && app.session.pages_moved(&from, &to) {
+				app.render();
+			}
+		});
+	}
 	let shown: Vec<u64> = app
 		.files
 		.blocks
@@ -824,6 +1043,26 @@ pub(super) fn follow(app: &mut Tern, from: &FileRef, to: &FileRef) -> bool {
 	true
 }
 
+/// Document `doc`'s hub knows it as `path` now: when it was a note, Save As
+/// made it that file, and its blocks follow.
+pub(super) fn note_became_file(app: &mut Tern, doc: u64, path: &str) {
+	let Some(note) = app
+		.files
+		.doc(doc)
+		.map(|d| d.file.clone())
+		.filter(FileRef::is_note)
+	else {
+		return;
+	};
+	if wire::note_id(path).is_none() {
+		if let Some(d) = app.files.doc_mut(doc) {
+			d.save_as = SaveAs::Idle;
+		}
+		let file = FileRef { host: note.host, path: PathBuf::from(path) };
+		follow(app, &note, &file);
+	}
+}
+
 /// A file the tree trashed (or a directory holding open files): clean
 /// blocks show the deleted bar with Close, dirty ones keep their text as
 /// unsaved work at the old path (Save recreates it).
@@ -843,8 +1082,9 @@ pub fn removed(app: &mut Tern, file: &FileRef) {
 	}
 }
 
-/// Moves file block `id`'s caret to `line`, `col` (0-based) and shows it.
-pub fn goto(app: &mut Tern, id: u64, line: u32, col: u32) {
+/// Moves file block `id`'s caret to `line`, `col` (1-based) and shows it, or
+/// selects the lines of a range.
+pub fn goto(app: &mut Tern, id: u64, line: LineRange, col: Option<u32>) {
 	nav::record_current(app);
 	let moved = {
 		let Tern { ui, stage, files, session, .. } = app;

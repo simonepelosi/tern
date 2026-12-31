@@ -12,10 +12,10 @@ pub(super) fn spec(table: &Table) -> mlua::Result<TabSpec> {
 	let first = table.get::<Option<Table>>(1)?;
 	let second = table.get::<Option<Table>>(2)?;
 	let cwd = table.get::<Option<String>>("cwd")?.map(PathBuf::from);
-	let (sides, leaf) = match (first, second) {
-		(Some(a), Some(b)) => (Some(Box::new((spec(&a)?, spec(&b)?))), Launch::default()),
+	let (sides, (leaf, focus)) = match (first, second) {
+		(Some(a), Some(b)) => (Some(Box::new((spec(&a)?, spec(&b)?))), (Launch::default(), false)),
 		(Some(a), None) => (None, leftmost(&a, cwd.as_deref())?),
-		(None, _) => (None, launch(table.get::<Option<Table>>("launch")?.as_ref())?),
+		(None, _) => (None, leaf(table)?),
 	};
 	let split = if sides.is_some() {
 		table
@@ -37,21 +37,27 @@ pub(super) fn spec(table: &Table) -> mlua::Result<TabSpec> {
 				.into_owned(),
 		));
 	}
-	Ok(TabSpec { cwd, name: table.get("name")?, split, ratio, launch: leaf, sides })
+	Ok(TabSpec { cwd, name: table.get("name")?, split, ratio, launch: leaf, focus, sides })
+}
+
+/// What a leaf runs, and whether it asks for the focus.
+fn leaf(table: &Table) -> mlua::Result<(Launch, bool)> {
+	let launch = launch(table.get::<Option<Table>>("launch")?.as_ref())?;
+	Ok((launch, table.get::<Option<bool>>("focus")?.unwrap_or(false)))
 }
 
 // A partial tree retains the old builder's leftmost-leaf behavior.
-fn leftmost(table: &Table, inherited: Option<&Path>) -> mlua::Result<Launch> {
+fn leftmost(table: &Table, inherited: Option<&Path>) -> mlua::Result<(Launch, bool)> {
 	let cwd = table.get::<Option<String>>("cwd")?.map(PathBuf::from);
 	let cwd = cwd.as_deref().or(inherited);
 	if let Some(first) = table.get::<Option<Table>>(1)? {
 		return leftmost(&first, cwd);
 	}
-	let mut leaf = launch(table.get::<Option<Table>>("launch")?.as_ref())?;
-	if leaf.cwd.is_none() {
-		leaf.cwd = cwd.map(Path::to_path_buf);
+	let (mut launch, focus) = leaf(table)?;
+	if launch.cwd.is_none() {
+		launch.cwd = cwd.map(Path::to_path_buf);
 	}
-	Ok(leaf)
+	Ok((launch, focus))
 }
 
 #[cfg(test)]

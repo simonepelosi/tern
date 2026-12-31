@@ -1,0 +1,11 @@
+# The diff surface with every unchanged line revealed (⇧Z, or the header's toggle, which reads
+# pressed): the hunk headers recede to quiet rules that keep their actions, and the scrollbar marks
+# where the changes are. The pointer rests on the scrollbar so that it shows.
+ready
+git open fixture
+zoom
+git diff "src/graph.rs"
+git context all
+hover .kd-mini
+wait 300
+shot git-context-all

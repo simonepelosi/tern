@@ -793,7 +793,7 @@ if [[ -n ${TERN_ACP-} ]]; then
 			builtin command "$cli" "$@"
 		fi
 	}
-	for _ksi_cli in claude codex copilot agy vibe; do
+	for _ksi_cli in claude codex copilot agy vibe opencode pi; do
 		builtin declare -F "$_ksi_cli" > /dev/null || builtin alias "$_ksi_cli" > /dev/null 2>&1 ||
 			builtin eval "$_ksi_cli() { _ksi_acp $_ksi_cli \"\$@\"; }"
 	done

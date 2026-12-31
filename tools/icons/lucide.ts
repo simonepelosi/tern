@@ -24,7 +24,7 @@ const ICONS = [
    'activity', 'align-center=text-align-center', 'align-justify=text-align-justify',
    'align-left=text-align-start', 'align-right=text-align-end', 'arrow-diag=arrow-up-right',
    'arrow-down', 'arrow-left', 'arrow-right', 'arrow-up', 'asterisk', 'back=chevron-left', 'backspace=delete',
-   'bell', 'binary', 'blend', 'blur=sun-dim', 'bold', 'bolt=zap', 'box', 'braces', 'brain',
+   'bell', 'bell-off', 'binary', 'blend', 'blur=sun-dim', 'bold', 'bolt=zap', 'box', 'braces', 'brain',
    'branch=git-branch', 'broadcast=radio', 'bug', 'calendar', 'camera', 'cart=shopping-cart',
    'chart=chart-column', 'check', 'cherry', 'chev=chevron-down', 'chev-r=chevron-right',
    'chev-up=chevron-up', 'clipboard', 'clock', 'code', 'columns=columns-3',
@@ -73,6 +73,7 @@ const ICONS = [
  */
 const OPTICAL: Record<string, [number, number]> = {
    bell: [0, 0.5],
+   'bell-off': [0, 0.5],
 };
 
 /**

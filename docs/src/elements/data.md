@@ -1050,13 +1050,13 @@ return ui.row({ ui.node("icon", { name = "branch", tone = "accent" }), ui.text("
 
 ### Icon names
 
-Tern ships these 208 icons:
+Tern ships these 209 icons:
 
 | Group | Names |
 | --- | --- |
 | Apps and brands | `app-btop`, `app-bun`, `app-claude`, `app-codex`, `app-deno`, `app-docker`, `app-go`, `app-hammer`, `app-helix`, `app-hermes`, `app-htop`, `app-java`, `app-node`, `app-omp`, `app-python`, `app-ruby`, `app-rust`, `app-vim`, `logo`, `tern`, `pi-mark` |
 | Arrows and navigation | `arrow-up`, `arrow-down`, `arrow-left`, `arrow-right`, `back`, `forward`, `chev`, `chev-r`, `chev-up`, `corner-down-right`, `expand`, `shrink`, `minimize`, `fit`, `zoom-in`, `zoom-out`, `more`, `grip`, `compass` |
-| Status and alerts | `check`, `x`, `x-circle`, `warn`, `info`, `help`, `bell`, `shield`, `shield-alert`, `slash`, `slash-circle`, `lock`, `key`, `key-round`, `plus`, `minus`, `clock`, `timer` |
+| Status and alerts | `check`, `x`, `x-circle`, `warn`, `info`, `help`, `bell`, `bell-off`, `shield`, `shield-alert`, `slash`, `slash-circle`, `lock`, `key`, `key-round`, `plus`, `minus`, `clock`, `timer` |
 | Files and documents | `doc`, `file`, `file-code`, `file-image`, `file-pdf`, `file-plus`, `files`, `folder`, `folder-go`, `folder-minus`, `folder-open`, `folder-plus`, `markdown`, `note`, `clipboard`, `save`, `inbox`, `image`, `newspaper`, `trash` |
 | Version control | `branch`, `commit`, `merge`, `rebase`, `pull`, `push`, `fetch`, `stash`, `cherry`, `diff`, `unified`, `split`, `split-down`, `revert`, `history` |
 | Playback and actions | `play`, `pause`, `stop`, `rewind`, `fast-forward`, `frame-next`, `frame-prev`, `repeat`, `redo`, `undo`, `run`, `reel`, `mic`, `wave`, `vibrate`, `power`, `send`, `share`, `open`, `download`, `copy`, `scissors` |
@@ -1070,8 +1070,8 @@ string (`"app-vim"`).
 
 
 <figure class="tn-figure">
-<img class="tn-light" loading="lazy" decoding="async" src="../figures/elements-data-icons.light.png" srcset="../figures/elements-data-icons.light.png 2x" alt="All 208 icons in a four-column grid, each labeled with its name, in alphabetical order">
-<img class="tn-dark" loading="lazy" decoding="async" src="../figures/elements-data-icons.dark.png" srcset="../figures/elements-data-icons.dark.png 2x" alt="All 208 icons in a four-column grid, each labeled with its name, in alphabetical order">
+<img class="tn-light" loading="lazy" decoding="async" src="../figures/elements-data-icons.light.png" srcset="../figures/elements-data-icons.light.png 2x" alt="All 209 icons in a four-column grid, each labeled with its name, in alphabetical order">
+<img class="tn-dark" loading="lazy" decoding="async" src="../figures/elements-data-icons.dark.png" srcset="../figures/elements-data-icons.dark.png 2x" alt="All 209 icons in a four-column grid, each labeled with its name, in alphabetical order">
 <figcaption>Every icon, as <code>icon</code> nodes in the current text color.</figcaption>
 </figure>
 
@@ -1733,9 +1733,15 @@ page icon, the title, the host and "Click to load". A focused page never goes id
 **Lazily.** No page loads until its node first shows in the pane: a transcript resumed with ten pages far up its
 scrollback starts none of them. A page that went idle, or failed, stays as it is when it scrolls away and back.
 
-**Private.** Each page keeps its cookies and storage in a store of its own that is never written to disk and goes
-with the page, and runs apart from Tern and from every other page: its address is one your program chose, not one
-the user did.
+**Private.** Each page uses a separate store for cookies and website data. On macOS and Linux the store stays
+in memory and goes away with the page.
+
+On Android, each embedded page uses a temporary WebView profile. Android can write its data to disk.
+Tern requests deletion when the page closes, including at normal shutdown. The provider can retain data
+until a later launch. Tern retries deletion at startup, even if you open no embedded pages.
+If you never reopen Tern, data can remain on disk. If the WebView provider does not support separate profiles,
+Tern shows an error instead of sharing the browser's cookies. Pages load from the phone's network,
+subject to Android's cleartext HTTP policy. Android WebView cannot open local files in Tern.
 
 **Which address.** `url` is an absolute `http://`, `https://` or `file://` address. Anything else shows the
 caption row alone, with no page. For a program on a remote host, `file://` addresses and `http://` ones on

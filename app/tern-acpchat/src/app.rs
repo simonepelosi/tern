@@ -53,6 +53,7 @@ use crate::{
 
 mod agent;
 mod answers;
+mod btw;
 mod commands;
 mod events;
 mod input;
@@ -258,6 +259,8 @@ struct App {
 	requests:     Requests,
 	/// The running turn, the prompts waiting for it and the steer out.
 	prompts:      Prompts,
+	/// The side questions asked (`/btw`).
+	asides:       Vec<btw::Run>,
 	/// The program status (OSC 7501).
 	status:       Status,
 	/// Per-terminal OSC 7577 token captured at launch (`None` when unsupported).
@@ -551,6 +554,7 @@ impl App {
 			},
 			requests: Requests::default(),
 			prompts: Prompts::default(),
+			asides: Vec::new(),
 			status: Status::default(),
 			// An elevated daemon takes no reports.
 			resume_token: std::env::var(osc::RESUME_TOKEN_ENV)
@@ -581,6 +585,18 @@ impl App {
 	/// Whether the agent is Tern's own Antigravity entry.
 	fn agy(&self) -> bool {
 		self.launch.agent.id == "agy" && self.launch.agent.source == Source::BuiltIn
+	}
+
+	/// Whether the agent is Tern's own Pi entry.
+	fn pi(&self) -> bool {
+		self.launch.agent.id == "pi" && self.launch.agent.source == Source::BuiltIn
+	}
+
+	/// Whether the agent is Antigravity: Tern's own entry, or another that
+	/// says so.
+	fn antigravity(&self) -> bool {
+		let server = self.agent.init.as_ref().and_then(|i| i.agent_info.as_ref());
+		self.agy() || server.is_some_and(|info| info.name == ext::ANTIGRAVITY)
 	}
 
 	/// The limits the dock shows: the connection's quota snapshot, else the

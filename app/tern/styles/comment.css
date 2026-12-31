@@ -1,0 +1,117 @@
+/* The composer a comment is written in (view/comment.rs), floating over the
+   foot of a review's diff or a rendered document, and there the bar of a
+   document's comments (view/file/comments.rs). */
+
+@layer defaults;
+
+@scope (.gb-surface, .ed) {
+	:scope .cmt,
+	:scope .cmt-bar {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 14px;
+		z-index: 9;
+		display: flex;
+		justify-content: center;
+		padding: 0 16px;
+		pointer-events: none;
+	}
+	:scope .cmt {
+		zoom: var(--tn-zoom, 1);
+	}
+	.cmt-box {
+		pointer-events: auto;
+		width: min(560px, 100%);
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding: 10px;
+		border-radius: 12px;
+		background: var(--pop-fill);
+		backdrop-filter: var(--pop-filter);
+		box-shadow: var(--pop-shadow);
+		animation: cmtRise 0.38s var(--out);
+		.fld.fld-area {
+			width: 100%;
+			&::part(input) {
+				font-family: var(--sans);
+			}
+		}
+	}
+	@keyframes cmtRise {
+		from {
+			opacity: 0;
+			transform: translateY(12px) scale(0.98);
+		}
+	}
+	.cmt-h {
+		display: flex;
+		align-items: center;
+		gap: 7px;
+		padding: 0 2px;
+		font-size: 12px;
+		.ico {
+			width: 13px;
+			height: 13px;
+			flex: none;
+			color: var(--accent-ink);
+		}
+	}
+	.cmt-t {
+		font-weight: 500;
+		color: var(--t1);
+		font-variant-numeric: tabular-nums;
+	}
+	.cmt-f {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-family: var(--sans);
+		font-size: 11px;
+		color: var(--t3);
+	}
+	.cmt-r {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		.grow {
+			flex: 1;
+		}
+		.btn.sm {
+			height: 26px;
+			padding: 0 10px;
+			border-radius: var(--ctl-r);
+			font-size: 12px;
+		}
+	}
+	.cmt-k {
+		padding-left: 2px;
+		font-size: 11px;
+		color: var(--t4);
+	}
+
+	/* a document's comments, while none is being written */
+	.cmt-list {
+		pointer-events: auto;
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		height: 38px;
+		padding: 0 6px;
+		border-radius: 11px;
+		white-space: nowrap;
+		background: var(--pop-fill);
+		backdrop-filter: var(--pop-filter);
+		box-shadow: var(--pop-shadow);
+		animation: cmtRise 0.38s var(--out);
+		.btn.sm {
+			height: 26px;
+			padding: 0 10px;
+			border-radius: var(--ctl-r);
+			font-size: 12px;
+			font-variant-numeric: tabular-nums;
+		}
+	}
+}

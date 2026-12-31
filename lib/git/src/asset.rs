@@ -505,10 +505,17 @@ impl Sides {
 		Ok((!assets.is_text()).then_some(assets))
 	}
 
-	/// Both sides classified: placeholders over [`MAX_FILE_BYTES`], the
-	/// rest read (blobs not yet read in one `git cat-file --batch`), the
-	/// LFS object store looked up only for a pointer to resolve.
-	fn assets(&mut self, repo: &Repo) -> Result<Assets, GitError> {
+	/// Whether the change has an old and a new side (sizes probed).
+	pub const fn both(&self) -> bool {
+		self.old.size.bytes().is_some() && self.new.size.bytes().is_some()
+	}
+
+	/// Reads the blobs up to [`MAX_FILE_BYTES`] not read yet (sizes probed),
+	/// in one `git cat-file --batch`.
+	///
+	/// # Errors
+	/// A failed `git cat-file`.
+	pub fn read_blobs(&mut self, repo: &Repo) -> Result<(), GitError> {
 		let pending = [&self.old, &self.new].map(|known| {
 			known.spec().is_some()
 				&& known.bytes.is_none()
@@ -530,6 +537,14 @@ impl Sides {
 				}
 			}
 		}
+		Ok(())
+	}
+
+	/// Both sides classified: placeholders over [`MAX_FILE_BYTES`], the
+	/// rest read ([`Self::read_blobs`]), the LFS object store looked up only
+	/// for a pointer to resolve.
+	fn assets(&mut self, repo: &Repo) -> Result<Assets, GitError> {
+		self.read_blobs(repo)?;
 		let (old, new) = (self.old.content(repo), self.new.content(repo));
 		let pointer = |content: &Content<'_>| matches!(content, Content::Bytes(bytes) if parse_lfs_pointer(bytes).is_some());
 		let store = if pointer(&old) || pointer(&new) {

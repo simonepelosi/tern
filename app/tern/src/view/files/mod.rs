@@ -1,9 +1,11 @@
-//! Files: the file tree pane at the left edge of the stage, in every
-//! layout (`styles/files.css`; the state is [`crate::filetree`]).
+//! Files: the file tree pane beside the stage, in every layout, at its left
+//! or its right ([`FilesSide`]; `styles/files.css`; the state is
+//! [`crate::filetree`]).
 //!
 //! The pane hangs just outside the stage (`right:100%`, the settings
-//! sheet's mirror) and the stage gives up its width (an inline
-//! `margin-left` on the stage), so it keeps the stage's top and bottom
+//! sheet's mirror; on the right `left:100%`, beyond the Agent Inspector's
+//! column) and the stage gives up its width (an inline margin on the stage,
+//! [`super::stage::make_room`]), so it keeps the stage's top and bottom
 //! under every layout's bars and joins the active tab the way the
 //! terminals do. Nothing mounts, no thread starts and no file is read
 //! until it first shows.
@@ -27,7 +29,7 @@
 //!   header.ft-head
 //!     button.ft-title  glyph · root name · host chip · chevron (the views' door, [`switch`])
 //!     div.ft-tools     pin · plugins · more (new file, collapse all, …) · div.ft-fv (the views as
-//!                      segments, with Side tabs, [`band::Segments`]) · hide
+//!                      segments, with Side tabs or on the right, [`band::Segments`]) · hide
 //!     div.ft-views[role=tablist]  Files · Changes · Branches & tags, dropped from the title
 //!   div.ft-filter   funnel · input · count (shown on ⌘F or /)
 //!   div.ft-main                 a retained fragment ([`sync_retention`])
@@ -93,7 +95,7 @@ use super::{
 use crate::{
 	filetree::{self, Effect, FilesTab, RootKey},
 	session::{file::FileRef, hosts},
-	settings::{DEFAULT_TREE_WIDTH, MAX_TREE_WIDTH, MIN_TREE_WIDTH},
+	settings::{DEFAULT_TREE_WIDTH, FilesSide, MAX_TREE_WIDTH, MIN_TREE_WIDTH},
 };
 
 pub(in crate::view) const FILES: Sheet = sheet!("../../../styles/files.css", effects);
@@ -130,6 +132,17 @@ const SLIDE_MS: f64 = 280.0;
 /// How long the pane's parts take to arrive one after another as it slides
 /// in (ms; files.css `.enter`).
 const ENTER_MS: f64 = 320.0;
+
+/// Where the pane stands beside the stage ([`sync_width`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Place {
+	/// The stage's margin it stands in (px): 0 while hidden or overlaid.
+	room: u16,
+	/// It floats over a narrow stage.
+	over: bool,
+	/// The side of the stage it is on.
+	side: FilesSide,
+}
 
 /// The pane riding the stage's edge in or out ([`sync_width`]).
 struct Slide {
@@ -168,7 +181,7 @@ struct HeadProps {
 	tab:         FilesTab,
 	/// Whether the pane follows a git checkout.
 	in_repo:     bool,
-	/// The header offers the segments with Side tabs.
+	/// The header offers the segments ([`band::in_header`]).
 	header_tabs: bool,
 	/// One-click tabs replace the title's dropdown ([`band::holds`]).
 	view_tabs:   bool,
@@ -453,8 +466,8 @@ pub struct TreeView {
 	/// Document time (ms) the loading card went up; a skeleton that showed
 	/// stays at least [`SKELETON_HOLD_MS`] ([`card_props`]).
 	loading_at:   Option<f64>,
-	/// The stage's `margin-left` set (px) and whether overlaid.
-	width:        Option<(u16, bool)>,
+	/// Where it was last placed.
+	place:        Option<Place>,
 	/// Shown (the stage's margin changes at once: [`sync_width`]).
 	open:         bool,
 	/// The pane's views in the title bar over it.
@@ -841,8 +854,8 @@ pub fn focus_on(app: &mut Tern, tab: FilesTab) {
 	}
 }
 
-/// Gives the shown pane keyboard focus, keeping it shown (← from a block
-/// along the stage's left edge, `commands::focus_dir`).
+/// Gives the shown pane keyboard focus, keeping it shown (a move towards it
+/// from a block along the stage's edge, `commands::focus_dir`).
 pub fn enter(app: &mut Tern) {
 	if shows(app) {
 		focus_tab(app);
@@ -909,6 +922,7 @@ pub fn here(app: &Tern) -> Option<NodeIx> {
 /// header, rows and cards.
 pub fn sync(app: &mut Tern) {
 	let _span = tracing::trace_span!("files_sync").entered();
+	filetree::sync_exclusions(&mut app.session);
 	// A keyboard tab switch can interrupt a pointer drag.
 	if let Some(grip) = app.tree.grip
 		&& app.session.tab().map(|t| t.id) != Some(grip.tab)
@@ -944,7 +958,8 @@ pub fn sync(app: &mut Tern) {
 		if !open {
 			// The stage has already shown its closed layout; the first open should
 			// slide.
-			app.tree.width = Some((0, false));
+			let side = app.session.settings.file_tree.side;
+			app.tree.place = Some(Place { room: 0, over: false, side });
 			drag::sync_meta(app);
 			return;
 		}
@@ -1099,38 +1114,41 @@ fn sync_view(app: &mut Tern) {
 	app.tree.view_key = Some(wanted);
 }
 
-/// Sets the stage's `margin-left`: the pane's width while shown (0 when it
-/// overlays a narrow stage, or hidden). The pane hangs outside the stage, so
-/// it rides the stage's edge: the margin changes at once and the stage's
-/// panes give way or grow back from where they stood
+/// Sets the stage's margin on the pane's side: the pane's width while shown
+/// (0 when it overlays a narrow stage, or hidden). The pane hangs outside the
+/// stage, so it rides the stage's edge: the margin changes at once and the
+/// stage's panes give way or grow back from where they stood
 /// ([`super::stage::resize_from`]) as the pane slides in or out beside
 /// them on their spring. A slide under way turns around from where it
-/// shows.
+/// shows. A pane shown on the other side now slides in there.
 fn sync_width(app: &mut Tern, open: bool) {
 	let width = clamp_width(app, width(app));
 	let panel = app.ui.viewport.w;
 	let over = open && panel - f32::from(width) < NARROW;
-	let want = (if open && !over { width } else { 0 }, over);
+	let side = app.session.settings.file_tree.side;
+	let want = Place { room: if open && !over { width } else { 0 }, over, side };
 	let root = app.tree.root;
 	app.ui
 		.style(root)
 		.var("--ft-w", Length::Px(f32::from(width)));
 	if app.session.take_files_landing() {
 		// As if the window had opened this way: no old place to slide from.
-		app.tree.width = None;
+		app.tree.place = None;
 		app.tree.open = open;
 	}
-	if app.tree.width == Some(want) && app.tree.open == open {
+	if app.tree.place == Some(want) && app.tree.open == open {
 		return;
 	}
-	let first = app.tree.width.is_none();
+	let first = app.tree.place.is_none();
 	let was_open = app.tree.open;
+	let crosses = open && was_open && app.tree.place.is_some_and(|p| p.side != side);
 	// A pane away with a sliding tab takes its new place at once.
 	let away = come_back(app);
 	app.tree.open = open;
-	app.tree.width = Some(want);
-	let shown = stop_slide(app);
+	app.tree.place = Some(want);
+	let shown = stop_slide(app).filter(|_| !crosses);
 	let was = app.ui.rect(app.stage.root()).raw();
+	let inspector = super::inspector_dock::stand(app);
 	let hides = !open && was_open && !away;
 	// Where the pane leaves from: where it shows, else its place before the
 	// stage takes its room back (or before it stops floating).
@@ -1139,7 +1157,7 @@ fn sync_width(app: &mut Tern, open: bool) {
 	} else {
 		None
 	};
-	let shows = open && !was_open && !first;
+	let shows = crosses || open && !was_open && !first;
 	// The bars' edges glide with the slide ([`glide`]): armed before the
 	// room changes, as the next rect read restyles them, and kept through a
 	// slide turning around so their glide retargets from where they show;
@@ -1147,31 +1165,59 @@ fn sync_width(app: &mut Tern, open: bool) {
 	// ([`ride`]).
 	glide(app, shows || hides);
 	make_room(app, want);
+	if crosses {
+		// The stage moves without changing size, and its observer places the
+		// window corners by where it stands.
+		app.ui.renotify_sizes();
+	}
 	if shows {
 		slide_in(app, was, shown);
 	} else if let Some(from) = from {
 		slide_out(app, was, from);
 	}
+	// The inspector stands between the panes and a pane on the right.
+	if (shows || hides)
+		&& let Some(from) = inspector
+	{
+		super::inspector_dock::ride(app, from, SLIDE_MS);
+	}
 }
 
-/// Gives the stage's left `room` (px) and floats the pane over it or not.
-/// A margin, not a custom property: a custom property changing on the
-/// stage restyles every element under it (the pane and the terminals
-/// included), a margin restyles the stage alone. The bars around the pane
-/// learn the room too (`--ft-room`, restyling each alone): where the pane
-/// runs on to the window's foot, the widget bar starts where the stage does,
-/// and tiles' tabs and the session button's hairline before them stand no
-/// further left than the cards (the tab bar's `.tb-lead`, files.css).
-fn make_room(app: &mut Tern, (room, over): (u16, bool)) {
-	let stage = app.stage.root();
-	app.ui.style(stage).set(P::MarginLeft, f32::from(room));
-	for bar in [super::widgets::bar(app), super::tabbar::lead(app)] {
-		app.ui
-			.style(bar)
-			.var("--ft-room", Length::Px(f32::from(room)));
+/// Gives the pane its room beside the stage ([`super::stage::make_room`])
+/// and floats it over the stage or not. The bars around the pane learn the
+/// room too (`--ft-room`, restyling each alone): where the pane runs on to
+/// the window's foot, the widget bar spans the stage alone, and tiles' tabs
+/// and the session button's hairline before them stand no further left than
+/// the cards (the tab bar's `.tb-lead`, files.css), which a pane on the
+/// right leaves where they are.
+fn make_room(app: &mut Tern, Place { room, over, side }: Place) {
+	super::stage::make_room(app);
+	let room = f32::from(room);
+	let right = side == FilesSide::Right;
+	let lead = if right { 0.0 } else { room };
+	for (bar, room) in [(super::widgets::bar(app), room), (super::tabbar::lead(app), lead)] {
+		app.ui.style(bar).var("--ft-room", Length::Px(room));
 	}
 	let html = app.ui.root();
 	app.ui.toggle_class(html, "ft-over", over);
+	app.ui.toggle_class(html, "ft-right", right);
+}
+
+/// Stands a pane on the right at the window's edge, the Agent Inspector's
+/// `column` px beyond the stage's ([`super::stage::make_room`]): past the
+/// column in its own room, over it while it floats.
+pub(in crate::view) fn stand_past(app: &mut Tern, column: f32) {
+	if !mounted(app) {
+		return;
+	}
+	let right = app.tree.place.is_some_and(|p| p.side == FilesSide::Right);
+	let column = if right { column } else { 0.0 };
+	// It hangs from the stage's right edge by its left side, floating by its
+	// right one (files.css): the margin on that side moves it.
+	app.ui
+		.style(app.tree.root)
+		.set(P::MarginLeft, column)
+		.set(P::MarginRight, -column);
 }
 
 /// Lets the bars' edges beside the pane ([`make_room`]) glide to a new
@@ -1194,10 +1240,16 @@ fn slide_in(app: &mut Tern, was: Rect, shown: Option<Rect>) {
 	// Laid out where it lands ([`sync`] keeps it on).
 	app.ui.add_class(node, "on");
 	let to = app.ui.rect(node).raw();
-	let dx = app.ui.rect(app.stage.root()).raw().x - was.x;
+	let now = app.ui.rect(app.stage.root()).raw();
+	// How far the stage's edge beside the pane moved, and where the pane
+	// stands just outside the window.
+	let (dx, outside) = match app.session.settings.file_tree.side {
+		FilesSide::Left => (now.x - was.x, -to.w),
+		FilesSide::Right => (now.max().x - was.max().x, app.ui.viewport.w),
+	};
 	let from = shown.unwrap_or_else(|| {
 		if dx.abs() < 0.5 {
-			Rect::new(-to.w, to.y, to.w, to.h)
+			Rect::new(outside, to.y, to.w, to.h)
 		} else {
 			to.translate(-dx, 0.0)
 		}
@@ -1278,11 +1330,16 @@ pub fn stage_resized(app: &mut Tern) {
 	}
 }
 
-/// The room the pane takes beside the stage (px): its width while shown,
-/// 0 while hidden or floating over a narrow stage. A tab on the stage's
-/// carousel is the stage and this room ([`super::stage`]).
-pub fn room(app: &Tern) -> f32 {
-	app.tree.width.map_or(0.0, |(w, _)| f32::from(w))
+/// The room the pane takes at the stage's left and right (px).
+///
+/// Its width on its side while shown, 0 while hidden or floating over a
+/// narrow stage. A tab on the stage's carousel is the stage and this room
+/// ([`super::stage`]).
+pub fn room(app: &Tern) -> (f32, f32) {
+	app.tree.place.map_or((0.0, 0.0), |p| match p.side {
+		FilesSide::Left => (f32::from(p.room), 0.0),
+		FilesSide::Right => (0.0, f32::from(p.room)),
+	})
 }
 
 /// Takes the pane away with the tab sliding out on the carousel.
@@ -1377,7 +1434,11 @@ fn grip_move(app: &mut Tern, x: f32) {
 	let Some(grip) = app.tree.grip else {
 		return;
 	};
-	let raw = f32::from(grip.from) + x - grip.x;
+	let raw = f32::from(grip.from)
+		+ match app.session.settings.file_tree.side {
+			FilesSide::Left => x - grip.x,
+			FilesSide::Right => grip.x - x,
+		};
 	// Past half the minimum the edge lets go (Finder, VS Code): the pane
 	// dims at its minimum and hides on release; dragging back keeps it.
 	let collapsing = raw < f32::from(MIN_TREE_WIDTH) / 2.0;
@@ -1516,7 +1577,7 @@ fn filter_props(app: &Tern) -> (bool, String, bool) {
 					count = compact_count(f.indexed)
 				)
 			} else if f.answered {
-				f.total.to_string()
+				f.visible.to_string()
 			} else {
 				String::new()
 			}
@@ -1577,7 +1638,7 @@ fn card_props(app: &mut Tern) -> CardProps {
 			if r
 				.filter
 				.as_ref()
-				.is_some_and(|f| f.answered && f.total == 0 && f.done) =>
+				.is_some_and(|f| f.answered && f.visible == 0 && f.done) =>
 		{
 			CardProps::NoMatch(r.filter.as_ref().map_or_default(|f| f.query.clone()))
 		},
@@ -1708,12 +1769,7 @@ pub fn activate(app: &mut Tern, i: usize, how: file::Where, focus_editor: bool) 
 /// Row `i`, a file, shows in the glimpse when one shows a file (the cursor
 /// moving through the tree with a file glimpsed).
 pub fn follow_glimpse(app: &mut Tern, i: usize) {
-	let glimpsing = app
-		.session
-		.glimpse()
-		.and_then(|g| app.session.pane(g.pane))
-		.is_some_and(|p| p.file().is_some());
-	if glimpsing && matches!(row_path(app, i), Some((_, _, false))) {
+	if file::glimpsed(app).is_some() && matches!(row_path(app, i), Some((_, _, false))) {
 		activate(app, i, file::Where::Glimpse, false);
 	}
 }
@@ -1794,15 +1850,14 @@ pub fn open_folder(app: &mut Tern) {
 
 /// Shows directory `dir` in the tree: revealed and selected when it is
 /// under the shown root, else pinned as the tab's root (a directory given
-/// to `view::file::open`, Open folder…).
+/// to `view::file::open`, Open folder…). An excluded directory has no row
+/// to reveal, so it is pinned too.
 pub fn open_dir(app: &mut Tern, dir: &FileRef) {
 	set_open(app, true);
 	filetree::set_tab(&mut app.session, FilesTab::Files);
-	let under = app
-		.session
-		.files
-		.root()
-		.and_then(|r| filetree::under_root(r, dir.host, &dir.path));
+	let under = app.session.files.root().and_then(|r| {
+		filetree::under_root(r, dir.host, &dir.path).filter(|rel| !r.tree.excludes_path(rel))
+	});
 	match under {
 		Some(rel) if !rel.is_empty() => filetree::reveal(&mut app.session, rel, true),
 		Some(_) => {},
@@ -1832,20 +1887,30 @@ pub fn reveal_cwd(app: &mut Tern) {
 	reveal_path(app, host, &dir, true);
 }
 
-/// Reveals `path` on `host` when it is under the shown root; outside a
-/// pinned root, says so.
+/// Reveals `path` on `host` when it is under the shown root; when it is
+/// excluded or outside a pinned root, says so.
 fn reveal_path(app: &mut Tern, host: hosts::HostId, path: &Path, focus: bool) {
 	set_open(app, true);
 	if focus {
 		filetree::set_tab(&mut app.session, FilesTab::Files);
 	}
 	app.render();
-	let under = app
-		.session
-		.files
-		.root()
-		.and_then(|r| filetree::under_root(r, host, path));
+	let root = app.session.files.root();
+	let under = root.and_then(|r| filetree::under_root(r, host, path));
+	let excluded = root
+		.zip(under.as_ref())
+		.is_some_and(|(r, rel)| r.tree.excludes_path(rel));
 	match under {
+		Some(_) if excluded => {
+			if focus {
+				stencil_kit::toast_level(
+					&mut app.ui,
+					ToastLevel::Info,
+					&stencil_i18n::tr!("files_carly.files_mod.excluded_from_the_pane"),
+					&stencil_i18n::tr!("prefs.files.exclude_files"),
+				);
+			}
+		},
 		Some(rel) => {
 			filetree::reveal(&mut app.session, rel, focus);
 			app.render();
@@ -1911,7 +1976,7 @@ pub fn poll(app: &mut Tern) {
 	let start = stencil_window::perf::thread_cpu_ms();
 	let answer = |app: &Tern| {
 		let filter = app.session.files.root().and_then(|r| r.filter.as_ref());
-		filter.map(|f| (f.generation, f.answered, f.total, f.indexed, f.done))
+		filter.map(|f| (f.generation, f.answered, f.visible, f.indexed, f.done))
 	};
 	let before = answer(app);
 	let Some(effects) = filetree::poll(&mut app.session) else {
@@ -2079,6 +2144,101 @@ mod tests {
 		a.render();
 		a.ui.update(0.0);
 		assert_eq!(pane_width(&mut a), shown + 100.0);
+	}
+
+	/// A window `width` px wide whose Files pane shows on `side`, at rest.
+	fn shown(side: FilesSide, width: f32) -> Tern {
+		let mut settings = Settings::default();
+		settings.file_tree.open = true;
+		settings.file_tree.side = side;
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.ui.set_viewport(width, 800.0, 1.0);
+		app.render();
+		app.ui.update(0.0);
+		app.ui.update(1000.0);
+		app
+	}
+
+	/// The stage's box and the pane's.
+	fn boxes(app: &mut Tern) -> (Rect, Rect) {
+		(app.ui.rect(app.stage.root()).raw(), app.ui.rect(app.tree.root).raw())
+	}
+
+	#[test]
+	fn the_pane_takes_its_room_from_the_stage_on_its_side() {
+		let mut app = shown(FilesSide::Left, 1280.0);
+		let (stage, pane) = boxes(&mut app);
+		assert!((pane.max().x - stage.x).abs() < 0.5, "left of the stage: {pane:?}, {stage:?}");
+		assert!((stage.max().x - 1280.0).abs() < 8.0, "the stage keeps its right: {stage:?}");
+
+		let mut app = shown(FilesSide::Right, 1280.0);
+		let (stage, pane) = boxes(&mut app);
+		assert!((stage.max().x - pane.x).abs() < 0.5, "right of the stage: {stage:?}, {pane:?}");
+		assert!((pane.max().x - 1280.0).abs() < 8.0, "at the window's edge: {pane:?}");
+		assert!(stage.x < 8.0, "the stage keeps its left: {stage:?}");
+	}
+
+	#[test]
+	fn a_pane_on_the_right_slides_in_from_that_edge() {
+		let mut app = shown(FilesSide::Right, 1280.0);
+		toggle(&mut app);
+		app.ui.update(2000.0);
+		toggle(&mut app);
+		app.ui.update(2000.0);
+		let (_, start) = boxes(&mut app);
+		app.ui.update(2100.0);
+		let (_, mid) = boxes(&mut app);
+		app.ui.update(3000.0);
+		let (_, end) = boxes(&mut app);
+		assert!(start.x > mid.x && mid.x > end.x, "{start:?} → {mid:?} → {end:?}");
+	}
+
+	#[test]
+	fn a_shown_pane_crosses_to_the_other_side_and_gives_its_room_back() {
+		let mut app = shown(FilesSide::Left, 1280.0);
+		let (_, left) = boxes(&mut app);
+		app.session.settings.file_tree.side = FilesSide::Right;
+		app.render();
+		app.ui.update(1000.0);
+		app.ui.update(2000.0);
+		let (stage, right) = boxes(&mut app);
+		assert!((right.w - left.w).abs() < 0.5, "{left:?} → {right:?}");
+		assert!(stage.x < 8.0 && (stage.max().x - right.x).abs() < 0.5, "{stage:?}, {right:?}");
+	}
+
+	#[test]
+	fn a_narrow_window_floats_the_pane_from_its_side() {
+		for side in [FilesSide::Left, FilesSide::Right] {
+			let mut app = shown(side, 700.0);
+			let (stage, pane) = boxes(&mut app);
+			assert!(app.ui.has_class(app.ui.root(), "ft-over"));
+			assert!(stage.w > 680.0, "{side:?}: the stage keeps its width: {stage:?}");
+			let gap = match side {
+				FilesSide::Left => pane.x,
+				FilesSide::Right => 700.0 - pane.max().x,
+			};
+			assert!(gap.abs() < 8.0, "{side:?}: {gap}px from the window's edge");
+		}
+	}
+
+	#[test]
+	fn dragging_the_edge_into_the_stage_widens_the_pane() {
+		for (side, into) in [(FilesSide::Left, 40.0), (FilesSide::Right, -40.0)] {
+			let mut app = shown(side, 1280.0);
+			let grip = app.ui.query_all(".ft-grip").unwrap()[0];
+			let before = app.session.files_width();
+			let x = app.ui.rect(grip).raw().center().x;
+			grip_down(&mut app, grip, x);
+			grip_move(&mut app, x + into);
+			let (stage, pane) = boxes(&mut app);
+			grip_up(&mut app);
+			assert_eq!(app.session.files_width(), before + 40, "{side:?}");
+			let seam = match side {
+				FilesSide::Left => stage.x - pane.max().x,
+				FilesSide::Right => pane.x - stage.max().x,
+			};
+			assert!(seam.abs() < 0.5, "{side:?}: the edge follows the pointer, {seam}px off");
+		}
 	}
 
 	#[test]

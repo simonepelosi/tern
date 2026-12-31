@@ -876,10 +876,7 @@ fn settled(app: &Tern) -> bool {
 		}),
 	};
 	// A review's source reads in the background.
-	let review = repo
-		.review
-		.as_ref()
-		.is_none_or(|r| r.detail.is_some() || r.error.is_some());
+	let review = repo.reviews_read();
 	repo.ready
 		&& detail
 		&& review

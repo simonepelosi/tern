@@ -732,6 +732,12 @@ impl Screen {
 		}
 	}
 
+	/// The running command prints no more, without having ended: its output
+	/// stays as it is.
+	pub(super) const fn elide_stopped(&mut self) {
+		self.shell.elided.running = None;
+	}
+
 	/// The running command ended (`OSC 133;D`, or the next prompt): output
 	/// longer than the fold length folds.
 	pub(super) fn elide_finished(&mut self) {
@@ -1113,6 +1119,17 @@ impl Screen {
 		self.shell.elided.check_running();
 	}
 
+	/// Whether the newest scrollback line is a marker: taken back to the
+	/// grid, it would lose the lines it stands for ([`Screen::elide_trim`]).
+	pub(super) fn marker_ends_history(&self) -> bool {
+		self
+			.shell
+			.elided
+			.markers
+			.back()
+			.is_some_and(|m| m.abs + 1 == self.scroll.pushed)
+	}
+
 	/// `added` older lines went before the scrollback: absolute numbers
 	/// moved up by that.
 	pub(super) fn elide_prepended(&mut self, added: u64) {
@@ -1491,6 +1508,39 @@ mod tests {
 		let row = show(&mut s, fold);
 		assert_eq!(s.click_marker(row), Some(MarkerClick::Unfolded));
 		assert_eq!(text(&s, fold + 1), "line 11");
+	}
+
+	/// The rows a taller screen takes back from a lost program's scrollback
+	/// end at a fold, whose hidden lines nothing would print again.
+	#[test]
+	fn a_lost_programs_fold_survives_a_wider_and_taller_screen() {
+		let mut s = folding(20_000, 1_000);
+		s.resize(40, 16);
+		// The next to last line takes two rows, one once the screen is wider.
+		let line = |n: u32| match n {
+			199 => format!("line 199 {}", "x".repeat(40)),
+			_ => format!("line {n}"),
+		};
+		run(&mut s, "build", (1..=200).map(line));
+		s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+		// Folds up to the last scrollback line, right above the grid.
+		let output = -(s.history_len() as i64) + 1;
+		assert_eq!(s.toggle_output_fold(output), Some(OutputFold::Folded));
+		let fold = s.shell.elided.markers.back().expect("fold").abs;
+		assert_eq!(fold + 1, s.scroll.pushed);
+		s.program_lost();
+		s.resize(40, 6);
+		s.resize(80, 30);
+
+		assert!(s.scrollback_text().contains("line 10\n▸ "));
+		let hidden = SearchMarker::itext("line 100", 1).expect("marker");
+		assert!(s.unfold_matches(&hidden), "a search opens the fold");
+		let all = s.scrollback_text();
+		let numbers: Vec<u32> = all
+			.lines()
+			.filter_map(|l| l.strip_prefix("line ")?.split(' ').next()?.parse().ok())
+			.collect();
+		assert_eq!(numbers, (1..=200).collect::<Vec<_>>());
 	}
 
 	#[test]

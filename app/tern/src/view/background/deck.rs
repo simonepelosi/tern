@@ -130,7 +130,9 @@ fn unreadable() -> String {
 	tr!("stage.surface_media.can_t_read_the_file").into_owned()
 }
 
-fn media(path: &Path, wake: &Wake) -> Result<Media, String> {
+/// Read an image with the same format detection for previews and playback.
+/// A movie only needs its header and is left to the video provider.
+fn image_source(path: &Path) -> Result<Option<(Format, Vec<u8>)>, String> {
 	// A file may have been replaced since the folder was listed.
 	let mut file = crate::files::disk::open_read(path).map_err(|e| e.to_string())?;
 	let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -150,7 +152,7 @@ fn media(path: &Path, wake: &Wake) -> Result<Media, String> {
 	bytes.resize(head, 0);
 	file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
 	if video_container(&bytes) {
-		return video(path, wake);
+		return Ok(None);
 	}
 	if size > MAX_BYTES {
 		return Err(tr!("blocks.notebook.image_too_large").into_owned());
@@ -167,6 +169,18 @@ fn media(path: &Path, wake: &Wake) -> Result<Media, String> {
 	let format = Format::sniff(&bytes)
 		.or_else(|| hint.filter(|f| f.extension_only()))
 		.ok_or_else(unreadable)?;
+	Ok(Some((format, bytes)))
+}
+
+pub(in crate::view) fn image_thumbnail(path: &Path) -> Option<PremulBitmap> {
+	let (format, bytes) = image_source(path).ok()??;
+	format.preview(&bytes, stencil_av::thumbnail::MAX_SIDE, SOURCE_LIMITS)
+}
+
+fn media(path: &Path, wake: &Wake) -> Result<Media, String> {
+	let Some((format, bytes)) = image_source(path)? else {
+		return video(path, wake);
+	};
 	if matches!(format, Format::Gif | Format::Png | Format::Webp)
 		&& let Ok(info) = read_info(format, &bytes)
 		&& info.frames > 1

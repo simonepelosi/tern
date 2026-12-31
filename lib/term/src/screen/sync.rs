@@ -314,6 +314,28 @@ impl Shown<'_> {
 			})
 	}
 
+	/// Range-row counterpart of [`Screen::fixed_columns_at_range`].
+	#[must_use]
+	pub fn fixed_columns_at_range(&self, row: i64) -> Vec<bool> {
+		let Some(frozen) = self.frozen else {
+			return self.screen.fixed_columns_at_range(row);
+		};
+		let Some(line) = usize::try_from(row)
+			.ok()
+			.and_then(|r| frozen.frame.lines.get(r))
+		else {
+			return Vec::new();
+		};
+		if !line.cells().iter().any(|c| c.multicell().is_some()) {
+			return Vec::new();
+		}
+		line
+			.cells()
+			.iter()
+			.map(|c| c.multicell().is_some())
+			.collect()
+	}
+
 	/// Range-row counterpart of [`Shown::runs`].
 	#[must_use]
 	pub fn runs_at_range(&self, row: i64) -> Vec<Run> {

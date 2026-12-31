@@ -11,9 +11,9 @@
    #widgetbar carry `zoom:var(--tn-zoom)`, their px drawn for the default
    size, so what places the unzoomed panel and stage beside them multiplies
    its px by the zoom. --tn-bar is a layout's top bar in window px: its px at
-   the zoom, never under 28px (a standard macOS title bar, so the traffic
-   lights fit at the smallest font; tabbar::MIN_TITLEBAR); the bar takes it
-   over the zoom, the stage starts under it.
+   the zoom, at least --tn-title-min (28px for macOS traffic lights,
+   tabbar::MIN_TITLEBAR; taller for Windows tablet targets). The bar takes
+   it over the zoom, the stage starts under it.
 
    The window runs to the screen's foot, under an iPad's or iPhone's home
    indicator: --tn-home is how far it reaches up into the window (window
@@ -31,6 +31,7 @@
 	@scope (html) {
 		:scope {
 			--rail-w: 212px;
+			--tn-title-min: 28px;
 			--tn-home: 0px;
 			/* how far the iOS status bar reaches down into the window (window px, window.rs
 			   set_status_bar): non-zero only while the phone shell runs under it */
@@ -69,14 +70,19 @@
 		display: none;
 		zoom: var(--tn-zoom, 1);
 	}
+	html.win-tablet {
+		--tn-caption-ctl: var(--tp-ctl);
+		/* Keep the full target below the native resize band. */
+		--tn-title-min: calc(var(--tp-ctl) + 24px);
+	}
 	html.lay-float {
-		--tn-bar: max(28px, calc(44px * var(--tn-zoom, 1)));
+		--tn-bar: max(var(--tn-title-min), calc(44px * var(--tn-zoom, 1)));
 	}
 	html.lay-tiles {
-		--tn-bar: max(28px, calc(40px * var(--tn-zoom, 1)));
+		--tn-bar: max(var(--tn-title-min), calc(40px * var(--tn-zoom, 1)));
 	}
 	html.lay-studio {
-		--tn-bar: max(28px, calc(38px * var(--tn-zoom, 1)));
+		--tn-bar: max(var(--tn-title-min), calc(38px * var(--tn-zoom, 1)));
 	}
 	#tabbar {
 		position: fixed;
@@ -102,7 +108,7 @@
    either way, a touch pan; tabbar.rs sideways), the edges tabs hide past
    fading out (.more-start / .more-end, tabbar.rs follow); rail's column
    scrolls them down instead */
-	/* the host, peer and session buttons before the tabs (tabbar.rs): parts of
+	/* the host and session buttons before the tabs (tabbar.rs): parts of
    the strip, no box of their own, except where tiles' tabs keep clear of
    the Files pane (files.css) */
 	.tb-lead {
@@ -156,6 +162,11 @@
 		--tb-gap: 2px;
 		--tb-btn: 28px;
 		--tb-btn-r: 8px;
+	}
+	/* Only the bars along the top edge; the side rail and bottom dock keep
+	   their own control sizes. Divide out font zoom to keep a full hit target. */
+	html.win-tablet:is(.lay-tiles, .lay-studio, .lay-float.tabs-h) #tabbar {
+		--tb-btn: calc(var(--tp-ctl) / var(--tn-zoom, 1));
 	}
 	/* the session and host buttons (sessions.css, hosts.css) answer the
    pointer as the icon buttons do; as rows of rail's column they tint
@@ -403,7 +414,7 @@
 				padding 0.18s var(--ease),
 				opacity 0.14s var(--ease);
 			&.open {
-				max-width: 320px;
+				max-width: 360px;
 				padding: 0 5px 0 3px;
 				opacity: 1;
 				transition:
@@ -516,7 +527,8 @@
 	.tb-set {
 		display: none;
 	}
-	html.lay-rail #tabbar .tb-set {
+	html.lay-rail #tabbar .tb-set,
+	html.lay-rail.tabs-v #tabbar .tn-peers {
 		order: 1;
 	}
 	html.lay-rail #tabbar .tb-set[aria-pressed='true'] {
@@ -1028,7 +1040,7 @@
 	   24px tall and round by the pill's radius less that padding, half
 	   their own height */
 		#tabbar {
-			--tb-in-h: 32px;
+			--tb-in-h: calc(var(--tb-btn) + 8px);
 			--tb-btn: 24px;
 			--tb-btn-r: calc(var(--tb-in-h) / 2 - 4px);
 		}
@@ -1173,6 +1185,37 @@
 	/* what the pill holds fades with it, but for a child that times its own transitions (a button) */
 	:where(html.lay-float .tb-in) > * {
 		transition: opacity 0.3s var(--ease);
+	}
+
+	/* Session color Soft Wash (html[data-sc], themes.css --tn-sc-*):
+	   tints the top bar across Tiles, Studio, Float's glass pill, Rail/vertical
+	   column heads, and auto-hidden drag bands. */
+	html[data-sc]:is(.lay-tiles, .lay-studio) #tabbar,
+	html[data-sc]:is(.lay-rail, .lay-float).tabs-v #tabbar,
+	html[data-sc] #tn-band {
+		background-color: var(--tn-sc-bar);
+		box-shadow: inset 0 -1px 0 var(--tn-sc-edge);
+	}
+	/* Rail's default column runs top-to-bottom: wash only its top head band
+	   above the tab list rather than the full height of the column. */
+	html[data-sc].lay-rail.tabs-h #tabbar::before {
+		content: '';
+		position: absolute;
+		top: 0;
+		left: 0;
+		right: 0;
+		height: calc(var(--tn-rail-top) / var(--tn-zoom, 1));
+		pointer-events: none;
+		background-color: var(--tn-sc-bar);
+		box-shadow: inset 0 -1px 0 var(--tn-sc-edge);
+		transition:
+			background-color 0.2s var(--ease),
+			box-shadow 0.2s var(--ease);
+	}
+	html[data-sc].lay-float.tabs-h #tabbar .tb-in:not(.tn-typing),
+	html[data-sc].lay-float.tabs-h #tabbar .tb-in:focus-within {
+		backdrop-filter: glass(var(--glass-frost), var(--tn-sc-glass-tint));
+		background-color: var(--tn-sc-bar);
 	}
 
 	/* ---------- tiles: every pane its own card on the glass, on the window's

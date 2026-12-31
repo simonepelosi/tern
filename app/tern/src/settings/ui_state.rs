@@ -35,6 +35,8 @@ const ROOT: &[&str] = &[
 	"inspector_width",
 	"park_pile",
 	"park_pile_size",
+	"quick_summon_width",
+	"quick_summon_height",
 ];
 
 /// Fields of settings sections that are state.
@@ -214,7 +216,24 @@ impl Preferences {
 		self.0 = next;
 		edits
 	}
+
+	/// Takes on the relay switch the file now has ([`Settings::relay`]), so
+	/// that it is no edit of this writer's; whether it is another than before.
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	pub(crate) fn follow_relay(&mut self, on: bool) -> bool {
+		let values = self.0.as_object_mut().unwrap();
+		let was = !values.contains_key(RELAY);
+		if on {
+			values.remove(RELAY);
+		} else {
+			values.insert(RELAY.to_owned(), Value::Bool(false));
+		}
+		was != on
+	}
 }
+
+/// The key of [`Settings::relay`], saved only while it is off.
+pub(super) const RELAY: &str = "relay";
 
 fn changes(before: &Object, after: &Object, prefix: &str, edits: &mut Edits) {
 	let removed = before.keys().filter(|key| !after.contains_key(*key));
@@ -294,7 +313,10 @@ pub(super) fn save(dir: &Path, edits: Edits) -> io::Result<()> {
 			return Ok(());
 		}
 	}
-	merge(&dir.join(FILE), prefs)
+	merge(&dir.join(FILE), prefs)?;
+	// What follows the relay switch looks once it is on disk.
+	crate::daemon::remote::settings_changed();
+	Ok(())
 }
 
 fn merge(file: &Path, edits: Edits) -> io::Result<()> {
@@ -311,8 +333,17 @@ fn merge(file: &Path, edits: Edits) -> io::Result<()> {
 		values = migrated;
 		changed = true;
 	}
+	// A file that holds nothing but may not use the relay for that (it is
+	// blank, or a link to nothing) must not allow it by being filled in.
+	let held_off = values.is_empty()
+		&& file.ends_with(FILE)
+		&& !edits.contains_key(RELAY)
+		&& !super::relay_in(file, &fs::read(file));
 	for (name, value) in edits {
 		changed |= apply(&mut values, &name, value);
+	}
+	if changed && held_off {
+		values.insert(RELAY.to_owned(), Value::Bool(false));
 	}
 	if changed {
 		replace(file, &values)?;

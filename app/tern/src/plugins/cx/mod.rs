@@ -598,6 +598,48 @@ mod tests {
 		assert_eq!(list_pid(&mut app), Some(pid));
 	}
 
+	/// A shell run with a command keeps it in its own process group: the
+	/// command is in front, while `program` still names the block's own.
+	#[cfg(any(target_os = "macos", target_os = "linux"))]
+	#[test]
+	fn a_pane_names_the_command_its_shell_waits_on() {
+		let cwd = std::env::temp_dir();
+		let mut app = Tern::new(Session::new(Settings::default(), cwd.clone(), true));
+		let id = app.session.new_agent(cwd.clone(), String::from("sh"), None);
+		let term = stencil_term::Terminal::spawn_command(
+			"/bin/sh",
+			&["-c", "cat; :"],
+			&cwd,
+			80,
+			24,
+			stencil_thread::Wake::Noop,
+		)
+		.expect("start PTY child");
+		app.session.pane_mut(id).expect("agent").term = Some(term);
+		let lua = mlua::Lua::new();
+		let names = |app: &mut Tern| {
+			scoped(&lua, app, &Caller::Plugin(String::from("test")), |cx| {
+				lua.globals().set("cx", cx)?;
+				lua.globals().set("id", super::lua_id(id))?;
+				lua.load("local p = cx.session:pane(id); return p.program, p.foreground_program")
+					.eval::<(Option<String>, Option<String>)>()
+			})
+			.expect("inspect pane")
+		};
+		let deadline = std::time::Instant::now() + BUDGET;
+		let program = loop {
+			let (program, front) = names(&mut app);
+			if front.as_deref() == Some("cat") {
+				break program;
+			}
+			assert!(std::time::Instant::now() < deadline, "cat never came in front: {front:?}");
+			std::thread::sleep(Duration::from_millis(5));
+		};
+		assert!(program.is_some_and(|p| p != "cat"), "`program` keeps its meaning");
+		app.session.pane_mut(id).expect("agent").exited = Some(0);
+		assert_eq!(names(&mut app).1, None, "nothing runs");
+	}
+
 	/// A window makes a call per timer, event and line of output: the `cx`
 	/// and its namespaces reuse the VM's method tables instead of building
 	/// their own on every call.

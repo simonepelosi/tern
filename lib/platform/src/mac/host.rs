@@ -238,6 +238,18 @@ impl Host {
 		self.view.request_frame_after(seconds);
 	}
 
+	/// Requests an ambient frame. The capped display link already paces
+	/// these frames: waiting for a timer before asking for the next tick
+	/// can miss it. Real timer deadlines still use
+	/// [`Self::request_frame_after`].
+	pub fn request_paced_frame(&mut self, wait: f64) {
+		if self.view.link_paces(wait) {
+			self.request_frame();
+		} else {
+			self.request_frame_after(wait);
+		}
+	}
+
 	/// Caps the display link at `hz` frames a second while the app's frames
 	/// need no more (paced ambient animation), letting a variable-refresh
 	/// display (`ProMotion`) refresh slower; `None` (the default) is the
@@ -310,11 +322,20 @@ impl Host {
 			if self.shadow.is_none() {
 				self.shadow = Some(self.window.hasShadow());
 				self.window.setHasShadow(false);
+				// The mask, not the full window, now defines the outline.
+				if !effect.isHidden() {
+					self.window.setBackgroundColor(Some(&NSColor::clearColor()));
+				}
 			}
 		} else {
 			// SAFETY: clearing the mask.
 			unsafe { layer.setMask(None) };
 			if let Some(shadow) = self.shadow.take() {
+				if !effect.isHidden() {
+					self
+						.window
+						.setBackgroundColor(Some(&window::material_fill()));
+				}
 				self.window.setHasShadow(shadow);
 				self.window.invalidateShadow();
 			}
@@ -331,9 +352,9 @@ impl Host {
 	/// its swapchain opaque too). No-op without a material. The blur is
 	/// best effort: a window server that refuses it leaves the desktop sharp.
 	///
-	/// While blurred the window's background is white at 0.001 alpha instead
-	/// of clear: AppKit then fills the window's rounded frame, and the window
-	/// server shapes the blur to it (over a clear background it blurs the
+	/// With an unclipped material or blur the background is white at 0.001 alpha
+	/// instead of clear: AppKit then fills the window's rounded frame, and the
+	/// window server shapes the blur to it (over a clear background it blurs the
 	/// full rectangle, square corners included).
 	///
 	/// Under the system's Reduce Transparency AppKit paints the vibrancy as
@@ -391,8 +412,8 @@ impl Host {
 	/// while opaque (clear otherwise, as the view made it).
 	fn fill(&self, backdrop: Backdrop) {
 		let fill = match backdrop {
-			Backdrop::Material => NSColor::clearColor(),
-			Backdrop::Blur(_) => NSColor::colorWithWhite_alpha(1.0, 0.001),
+			Backdrop::Material if self.shadow.is_some() => NSColor::clearColor(),
+			Backdrop::Material | Backdrop::Blur(_) => window::material_fill(),
 			Backdrop::Opaque => window::ns_color(self.background.with_alpha(1.0)),
 		};
 		self.window.setBackgroundColor(Some(&fill));
@@ -402,6 +423,12 @@ impl Host {
 			NSColor::clearColor()
 		};
 		self.layer.setBackgroundColor(Some(&layer.CGColor()));
+	}
+
+	/// Whether the window server can limit a backdrop update to the
+	/// changed part of the frame. Bare windows have no effect view.
+	pub fn tiled_backdrop(&self) -> bool {
+		self.effect.is_some() && self.shadow.is_none() && self.backdrop.blurs()
 	}
 
 	/// Applies the last requested backdrop again: Reduce Transparency
@@ -615,6 +642,13 @@ impl Host {
 	/// Off by default.
 	pub fn set_key_repeat(&mut self, on: bool) {
 		self.view.set_key_repeat(on);
+	}
+
+	/// Treats right Option as Control, leaving left Option unchanged.
+	/// Uses the swapped Control role when [`Self::set_pc_keys`] is on.
+	/// Off by default.
+	pub fn set_right_option_as_control(&mut self, on: bool) {
+		self.view.set_right_option_as_control(on);
 	}
 
 	/// Whether the key press being delivered goes to the menu bar next
@@ -1112,6 +1146,17 @@ impl Host {
 		dock::set_badge(self.view.mtm(), text);
 	}
 
+	/// macOS always supports runtime Dock icon updates.
+	pub const fn app_icon_supported(&self) -> bool {
+		true
+	}
+
+	/// Sets the Dock and app-switcher icon to `choice` (`None` restores the
+	/// primary app icon). App-wide: the last call from any window wins.
+	pub fn set_app_icon(&mut self, choice: Option<&crate::AppIconChoice>) {
+		dock::set_app_icon(self.view.mtm(), choice);
+	}
+
 	/// Bounces the Dock icon until the app is activated (`critical`) or
 	/// once (`NSApp.requestUserAttention`); activating the app ends it.
 	/// No-op while the app is active.
@@ -1263,8 +1308,8 @@ impl Host {
 	/// data store, a named one a persistent store of its own (macOS 14 and
 	/// later; before, one kept for the process's life), a private page a
 	/// non-persistent store of its own. With a `proxy` (macOS 14 and later)
-	/// the page loads through it, in a store of the proxy's realm beside
-	/// `store` (`WKWebsiteDataStore.proxyConfigurations`); older systems
+	/// the page loads through it, in `store` or a store of the proxy's realm
+	/// beside it (`WKWebsiteDataStore.proxyConfigurations`); older systems
 	/// load it directly. Where WPE WebKit is installed (`~/.o2/lib/abkit`), and
 	/// with `STENCIL_WEBKIT=agent`, the app's pages are drawn by it instead
 	/// ([`wpe`]): a layer-backed view of the page's frames in the same place,

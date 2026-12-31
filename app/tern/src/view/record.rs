@@ -478,7 +478,7 @@ fn live_url() -> String {
 fn post(bearer: &Bearer, cast: &[u8]) -> Result<String, String> {
 	let token = bearer.token()?;
 	let origin = live_url();
-	let mut response = crate::account::http_agent(Some(UPLOAD_TIMEOUT))
+	let mut response = crate::service::http_agent(Some(UPLOAD_TIMEOUT))
 		.post(format!("{origin}/api/clips"))
 		.header("Authorization", &format!("Bearer {token}"))
 		.header("Content-Type", stencil_filetype::mime::APPLICATION_X_NDJSON)

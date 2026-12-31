@@ -2798,6 +2798,10 @@ def _rpc_decompile_ex(params):
 # ---------------------------------------------------------------------------
 
 
+# Largest page a list RPC returns.
+_MAX_PAGE = 20000
+
+
 def _func_flags(bv, f):
     flags = []
     sym = bv.get_symbol_at(f.start)
@@ -2817,11 +2821,13 @@ def _rpc_list_functions(params):
     wait_analysis()
     bv = _bv()
     offset = max(0, int(params.get("offset") or 0))
-    limit = max(1, min(2000, int(params.get("limit") or 200)))
+    limit = max(1, min(_MAX_PAGE, int(params.get("limit") or 200)))
     rx = _regex(params.get("filter"))
     sort_key = (params.get("sort") or "address").lower()
 
     matched = [f for f in bv.functions if rx is None or rx.search(f.name)]
+    if params.get("named_only"):
+        matched = [f for f in matched if f.name != f"sub_{f.start:x}"]
     total = len(matched)
 
     if sort_key == "name":
@@ -2873,7 +2879,7 @@ def _rpc_list_strings(params):
     wait_analysis()
     bv = _bv()
     offset = max(0, int(params.get("offset") or 0))
-    limit = max(1, min(2000, int(params.get("limit") or 200)))
+    limit = max(1, min(_MAX_PAGE, int(params.get("limit") or 200)))
     rx = _regex(params.get("filter"))
     sort_key = (params.get("sort") or "address").lower()
 
@@ -2924,7 +2930,7 @@ def _rpc_list_imports(params):
     wait_analysis()
     bv = _bv()
     offset = max(0, int(params.get("offset") or 0))
-    limit = max(1, min(2000, int(params.get("limit") or 200)))
+    limit = max(1, min(_MAX_PAGE, int(params.get("limit") or 200)))
     all_imports = imports(params.get("filter"))
     total = len(all_imports)
     items = []
@@ -2947,7 +2953,7 @@ def _rpc_list_exports(params):
     wait_analysis()
     bv = _bv()
     offset = max(0, int(params.get("offset") or 0))
-    limit = max(1, min(2000, int(params.get("limit") or 200)))
+    limit = max(1, min(_MAX_PAGE, int(params.get("limit") or 200)))
     rx = _regex(params.get("filter"))
     all_exports = [(ea, name) for ea, name in _exports() if rx is None or rx.search(name)]
     total = len(all_exports)
@@ -2987,7 +2993,7 @@ def _rpc_list_types(params):
     wait_analysis()
     bv = _bv()
     offset = max(0, int(params.get("offset") or 0))
-    limit = max(1, min(2000, int(params.get("limit") or 200)))
+    limit = max(1, min(_MAX_PAGE, int(params.get("limit") or 200)))
     rx = _regex(params.get("filter"))
 
     entries = []
@@ -3473,7 +3479,7 @@ def _rpc_list_names(params):
     wait_analysis()
     bv = _bv()
     offset = max(0, int(params.get("offset") or 0))
-    limit = max(1, min(2000, int(params.get("limit") or 200)))
+    limit = max(1, min(_MAX_PAGE, int(params.get("limit") or 200)))
     rx = _regex(params.get("filter"))
     sort_key = (params.get("sort") or "address").lower()
 
@@ -3560,7 +3566,7 @@ def _rpc_list_problems(params):
     wait_analysis()
     bv = _bv()
     offset = max(0, int(params.get("offset") or 0))
-    limit = max(1, min(2000, int(params.get("limit") or 200)))
+    limit = max(1, min(_MAX_PAGE, int(params.get("limit") or 200)))
     all_probs = _collect_problems(bv)
     return {
         "total": len(all_probs),

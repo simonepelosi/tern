@@ -12,9 +12,12 @@ use std::{
 };
 
 use android_activity::{AndroidAppWaker, WindowManagerFlags};
-use jni::{jni_sig, jni_str, objects::JValue};
+use jni::{
+	jni_sig, jni_str,
+	objects::{JString, JValue},
+};
 
-use super::{State, haptics, ime::on_ui_thread, now, refresh};
+use super::{IconRefusal, State, haptics, ime::on_ui_thread, now, refresh};
 #[cfg(feature = "share")]
 use crate::ShareData;
 #[cfg(feature = "tray")]
@@ -39,16 +42,24 @@ use crate::{WebNav, WebViewId};
 /// [`run`](crate::run) runs on).
 pub struct Host {
 	/// What the host and the app share.
-	state:             Rc<State>,
+	state:               Rc<State>,
 	/// Whether the device has a vibrator, asked once.
-	haptic_capability: HapticCapability,
+	haptic_capability:   HapticCapability,
+	#[cfg(feature = "webview")]
+	pub(super) webviews: super::webview::Views,
 }
 
 impl Host {
 	/// The app's handle on `state`.
 	pub(crate) fn new(state: Rc<State>) -> Self {
 		let haptic_capability = haptics::capability(&state.activity);
-		Self { state, haptic_capability }
+		Self {
+			#[cfg(feature = "webview")]
+			webviews: super::webview::Views::new(&state.activity)
+				.expect("register Android web view callbacks"),
+			state,
+			haptic_capability,
+		}
 	}
 
 	/// The `ANativeWindow*` of the activity's window, for
@@ -217,6 +228,12 @@ impl Host {
 		false
 	}
 
+	/// Whether the software keyboard slides in or out: until it has landed,
+	/// the window's height follows it frame by frame.
+	pub fn keyboard_slides(&self) -> bool {
+		self.state.foot.get().is_some()
+	}
+
 	/// Always `false`: the window has no full-screen mode of its own.
 	pub const fn is_fullscreen(&self) -> bool {
 		false
@@ -360,13 +377,12 @@ impl Host {
 
 	/// Drops the composition the keyboard holds, committing nothing: the
 	/// app committed it itself. The input connection starts again, the old
-	/// one's composition going nowhere.
+	/// one's composition going nowhere. So does the text it committed letter
+	/// by letter, without a composition: a correction would replace whatever
+	/// is before the cursor now.
 	pub fn end_composition(&mut self) {
-		// A focus change already replaced the old input connection.
-		if self.state.ime.composing.get() {
-			self.state.ime.restart();
-			self.state.sync_keyboard(false);
-		}
+		self.state.ime.restart();
+		self.state.sync_keyboard(false);
 	}
 
 	/// Keeps system-bar icons legible over the document's background.
@@ -400,6 +416,12 @@ impl Host {
 			])?;
 			Ok(())
 		});
+	}
+
+	/// Whether the software keyboard is up over the window, which ends above
+	/// it. [`App::wake`](crate::App::wake) follows a change.
+	pub fn keyboard_up(&self) -> bool {
+		super::ime::keyboard_visible()
 	}
 
 	/// No-op: the window stops above the navigation bar.
@@ -882,6 +904,53 @@ impl Host {
 	/// No-op: launchers badge apps from their notifications.
 	pub const fn set_badge(&mut self, _text: Option<&str>) {}
 
+	/// Android supports runtime launcher icon switching via `<activity-alias>`.
+	pub const fn app_icon_supported(&self) -> bool {
+		true
+	}
+
+	/// Switches the active launcher `<activity-alias>` via
+	/// `StencilActivity.setAppIcon`; a refusal arrives as
+	/// [`Event::AppIconFinished`](crate::Event::AppIconFinished) with the icon
+	/// that stayed.
+	pub fn set_app_icon(&mut self, choice: Option<&crate::AppIconChoice>) {
+		let name = choice.and_then(|c| c.alternate).unwrap_or("");
+		let refused = self.state.icon_refusals.0.clone();
+		let waker = self.state.activity.create_waker();
+		on_ui_thread(&self.state.activity, "set the app icon", move |env, activity| {
+			let name = env.new_string(name)?;
+			let error = env
+				.call_method(
+					activity,
+					jni_str!("setAppIcon"),
+					jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+					&[JValue::Object(&name)],
+				)?
+				.l()?;
+			if error.is_null() {
+				return Ok(());
+			}
+			let error = env.cast_local::<JString>(error)?.try_to_string(env)?;
+			let active = env
+				.call_method(
+					activity,
+					jni_str!("alternateAppIcon"),
+					jni_sig!("()Ljava/lang/String;"),
+					&[],
+				)?
+				.l()?;
+			let active = if active.is_null() {
+				None
+			} else {
+				Some(env.cast_local::<JString>(active)?.try_to_string(env)?)
+			};
+			if refused.send(IconRefusal { active, error }).is_ok() {
+				waker.wake();
+			}
+			Ok(())
+		});
+	}
+
 	/// No-op: Android has no attention request.
 	pub const fn request_attention(&mut self, _critical: bool) {}
 
@@ -963,18 +1032,18 @@ impl Host {
 	/// against.
 	pub const fn set_secure_input(&mut self, _on: bool) {}
 
-	/// An id for a web view that never shows: web views are not embedded
-	/// yet.
+	/// Loads directly in Android's `WebView`. Named and private pages
+	/// require a provider that supports separate profiles.
 	#[cfg(feature = "webview")]
 	pub fn create_webview(
 		&mut self,
-		_url: &str,
-		_rect: Rect,
-		_store: crate::WebStore<'_>,
+		url: &str,
+		rect: Rect,
+		store: crate::WebStore<'_>,
 		_proxy: Option<crate::WebProxy<'_>>,
 		_needs: crate::WebNeeds,
 	) -> WebViewId {
-		WebViewId::next()
+		self.webviews.create(&self.state, url, rect, store)
 	}
 
 	/// Nothing: Android's `WebView` offers apps no connecting to a server
@@ -982,9 +1051,14 @@ impl Host {
 	#[cfg(feature = "webview")]
 	pub const fn warm_web(&mut self, _store: crate::WebStore<'_>, _url: &str) {}
 
-	/// No-op: no page keeps website data here ([`Self::create_webview`]).
+	/// Clears only the requested store. Private pages own their data until
+	/// close.
 	#[cfg(feature = "webview")]
-	pub const fn clear_web_data(&mut self, _store: crate::WebStore<'_>) {}
+	pub fn clear_web_data(&mut self, store: crate::WebStore<'_>) {
+		if store != crate::WebStore::Private {
+			super::webview::Views::clear_data(&self.state, store);
+		}
+	}
 
 	/// Answers at once that Android cannot drive pages
 	/// ([`WebCall`](crate::WebCall)).
@@ -998,54 +1072,62 @@ impl Host {
 		Some(crate::webcall::unsupported())
 	}
 
-	/// No-op: see [`Self::create_webview`].
+	/// Shows or hides the page and its input region together.
 	#[cfg(feature = "webview")]
-	pub const fn set_webview_visible(&mut self, _id: WebViewId, _visible: bool) {}
+	pub fn set_webview_visible(&mut self, id: WebViewId, visible: bool) {
+		self.webviews.visible(&self.state, id, visible);
+	}
 
-	/// No-op: see [`Self::create_webview`].
+	/// No-op: a page here opens no windows of its own.
 	#[cfg(feature = "webview")]
 	pub const fn set_webview_popups(&mut self, _id: WebViewId, _on: bool) {}
 
-	/// No-op: see [`Self::create_webview`].
+	/// Loads `url` in the existing page.
 	#[cfg(feature = "webview")]
-	pub const fn webview_navigate(&mut self, _id: WebViewId, _url: &str) {}
-
-	/// No-op: see [`Self::create_webview`].
-	#[cfg(feature = "webview")]
-	pub const fn webview_go(&mut self, _id: WebViewId, _nav: WebNav) {}
-
-	/// No-op: see [`Self::create_webview`].
-	#[cfg(feature = "webview")]
-	pub const fn focus_webview(&mut self, _id: WebViewId, _on: bool) {}
-
-	/// No-op: see [`Self::create_webview`].
-	#[cfg(feature = "webview")]
-	pub const fn destroy_webview(&mut self, _id: WebViewId) {}
-
-	/// No-op: see [`Self::create_webview`].
-	#[cfg(feature = "webview")]
-	pub const fn place_webview(
-		&mut self,
-		_id: WebViewId,
-		_rect: Rect,
-		_look: Option<&crate::WebViewLook>,
-	) {
+	pub fn webview_navigate(&mut self, id: WebViewId, url: &str) {
+		super::webview::Views::navigate(&self.state, id, url);
 	}
 
-	/// No-op: see [`Self::create_webview`].
+	/// Moves through history, reloads or stops the page.
 	#[cfg(feature = "webview")]
-	pub const fn order_webviews(&mut self, _order: &[WebViewId]) {}
+	pub fn webview_go(&mut self, id: WebViewId, nav: WebNav) {
+		super::webview::Views::go(&self.state, id, nav);
+	}
 
-	/// No-op: see [`Self::create_webview`].
+	/// Gives the page keyboard focus or returns it to the native content.
 	#[cfg(feature = "webview")]
-	pub const fn webview_snapshot(&mut self, _id: WebViewId) {}
+	pub fn focus_webview(&mut self, id: WebViewId, on: bool) {
+		super::webview::Views::focus(&self.state, id, on);
+	}
 
-	/// Says the page has no Web Inspector: see [`Self::create_webview`].
+	/// Removes the page and stops accepting its callbacks.
+	#[cfg(feature = "webview")]
+	pub fn destroy_webview(&mut self, id: WebViewId) {
+		self.webviews.destroy(&self.state, id);
+	}
+
+	/// Moves the page, retaining its previous style on a move alone.
+	#[cfg(feature = "webview")]
+	pub fn place_webview(&mut self, id: WebViewId, rect: Rect, look: Option<&crate::WebViewLook>) {
+		self.webviews.place(&self.state, id, rect, look);
+	}
+
+	/// Stacks the pages back to front.
+	#[cfg(feature = "webview")]
+	pub fn order_webviews(&mut self, order: &[WebViewId]) {
+		super::webview::Views::order(&self.state, order);
+	}
+
+	/// Asks the page for a still before a native overlay covers it.
+	#[cfg(feature = "webview")]
+	pub fn webview_snapshot(&mut self, id: WebViewId) {
+		super::webview::Views::snapshot(&self.state, id);
+	}
+
+	/// Android has no in-app Web Inspector.
 	#[cfg(feature = "webview")]
 	pub fn inspect_webview(&mut self, _id: WebViewId) -> Option<crate::WebInspector> {
-		Some(crate::WebInspector::Unavailable(
-			stencil_i18n::tr!("webview.inspector.android").into_owned(),
-		))
+		Some(crate::WebInspector::Unavailable(stencil_i18n::tr!("system.unsupported").into_owned()))
 	}
 
 	/// No-op: there is no compositor transaction to open.
@@ -1054,7 +1136,7 @@ impl Host {
 	/// No-op: see [`Self::begin_geometry`].
 	pub const fn commit_geometry(&mut self) {}
 
-	/// Always `false`: no web view shows.
+	/// Android composes the native surface and `WebView`s independently.
 	#[cfg(feature = "webview")]
 	pub const fn webviews_in_step(&self) -> bool {
 		false
@@ -1066,22 +1148,22 @@ impl Host {
 		true
 	}
 
-	/// Always `false`: no web view shows.
+	/// The Android layer supports zoom, not arbitrary CSS transforms.
 	#[cfg(feature = "webview")]
 	pub const fn webview_transforms(&self) -> bool {
 		false
 	}
 
-	/// Always `false`: no web view shows.
+	/// Android layers can fade over the native surface.
 	#[cfg(feature = "webview")]
 	pub const fn webview_alpha(&self) -> bool {
-		false
+		true
 	}
 
-	/// Always `false`: no web view shows.
+	/// Android `WebView`s can supply stills for previews and overlays.
 	#[cfg(feature = "webview")]
 	pub const fn webview_stills(&self) -> bool {
-		false
+		true
 	}
 
 	/// Whether web view `id`'s page shows in the app's own scene (its frames

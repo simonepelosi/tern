@@ -27,7 +27,8 @@
 //! ([`workplane::drop`]): on the plane a terminal block lies as a sheet
 //! where it is dropped, on a sheet or a tile any pane hangs off that sheet.
 //! The New tab button (+), the session button and the vertical list's
-//! session heads take it into a new tab of that session ([`attach_space`]);
+//! session heads take it into a new tab of that session ([`attach_space`]),
+//! as does the empty space between and after the tabs ([`attach_empty`]);
 //! the parked panes' pile on the
 //! stage's bottom edge parks it (`park`). A card dragged out of the pile is
 //! a parked pane on the same drag: it lands as a pane does, a swap parking
@@ -67,9 +68,9 @@ use tern_icons::Icon;
 #[derive(Clone, Copy, Default)]
 struct ActiveDrag(Option<Dragged>);
 
-use super::{Tern, commands::Command, workplane};
+use super::{Tern, addstrip::Block, workplane};
 use crate::{
-	layout::{Dir, Place, Rect},
+	layout::{Dir, Node, Place, Rect},
 	session::hosts::host_of,
 };
 
@@ -94,9 +95,8 @@ const CORNER_ZONE: f32 = 0.2;
 pub enum Dragged {
 	/// A pane, moving to a new place.
 	Pane(u64),
-	/// A new block out of the New tab button's strip, `Command` opening it
-	/// where it lands ([`super::addstrip`]).
-	Block(Command),
+	/// A new block from the New tab button's strip ([`super::addstrip`]).
+	Block(Block),
 }
 
 impl Dragged {
@@ -375,9 +375,109 @@ pub fn attach_tab(ui: &mut Document, node: NodeId, tab: u64) {
 	});
 }
 
+/// Where a pane dropped on a tab list's empty space goes.
+#[derive(Clone, Copy)]
+pub struct Landing {
+	/// The space whose new tab takes it (`None`: the current one).
+	pub space: Option<u64>,
+	/// What lights up for it (`None`: the drop is refused with a toast, or
+	/// changes nothing).
+	pub lit:   Option<NodeId>,
+}
+
+/// Where the dragged pane is, as of the last presentation: on `doc.body()`
+/// beside [`ActiveDrag`], so that listeners know during dispatch which
+/// spaces' new tabs it [`fits`].
+#[derive(Clone, Copy)]
+struct Origin {
+	/// The current space.
+	current:  u64,
+	/// The space where it has a tab to itself: a new one there changes
+	/// nothing.
+	alone_in: Option<u64>,
+}
+
+/// Keeps [`Origin`] current while a pane is dragged: a tab the drag springs
+/// open can switch the session under it.
+pub fn track(app: &mut Tern) {
+	let Some(pane) = app.pane_drag.dragging.and_then(Dragged::pane) else {
+		return;
+	};
+	let s = &app.session;
+	let tab = s.tab_of(pane).map(|at| &s.tabs[at]);
+	let origin = (tab.is_some() || s.parked(pane)).then(|| Origin {
+		current:  s.space,
+		alone_in: tab.filter(|t| t.root == Node::Leaf(pane)).map(|t| t.space),
+	});
+	let body = app.ui.body();
+	app.ui.set_state(body, origin);
+}
+
+/// Whether the dragged pane `pane` can get a new tab in space `space`
+/// (`None`: the current one).
+fn fits(doc: &Document, pane: u64, space: Option<u64>) -> bool {
+	doc.state::<Option<Origin>>(doc.body())
+		.copied()
+		.flatten()
+		.is_some_and(|origin| {
+			let space = space.unwrap_or(origin.current);
+			origin.alone_in != Some(space) && host_of(pane) == host_of(space)
+		})
+}
+
+/// The element a drag over this one lights ([`light`]).
+struct Lit(NodeId);
+
+/// Lights `to` as the target of a drag over `node`, in place of what the
+/// drag's last move there lit.
+fn light(ui: &mut Document, node: NodeId, to: Option<NodeId>) {
+	let old = ui.state::<Lit>(node).map(|lit| lit.0);
+	// Another target's leave can have put out what both light.
+	if old == to && to.is_none_or(|to| ui.has_class(to, "drop")) {
+		return;
+	}
+	if let Some(Lit(old)) = ui.take_state::<Lit>(node) {
+		ui.remove_class(old, "drop");
+	}
+	if let Some(to) = to {
+		ui.add_class(to, "drop");
+		ui.set_state(node, Lit(to));
+	}
+}
+
 /// Makes element `node` take dropped panes into a new tab of space `space`
 /// (`None`: the current one, for the tab bar's New tab and session buttons).
+///
+/// It answers for every pane: a drop on another host's session toasts why
+/// the pane cannot go there.
 pub fn attach_space(ui: &mut Document, node: NodeId, space: Option<u64>) {
+	attach_landing(ui, node, move |doc, _, pane| {
+		Some(Landing { space, lit: fits(doc, pane, space).then_some(node) })
+	});
+}
+
+/// Makes tab list `node` take panes dropped on its empty space into a new tab.
+///
+/// `landing` says where, for the event and the dragged pane (`None`: not
+/// empty space, or no session there takes it). Tabs and other targets inside
+/// answer first.
+pub fn attach_empty(
+	ui: &mut Document,
+	node: NodeId,
+	landing: impl Fn(&Document, &Event, u64) -> Option<Landing> + Copy + 'static,
+) {
+	attach_landing(ui, node, move |doc, ev, pane| {
+		landing(doc, ev, pane).filter(|to| fits(doc, pane, to.space))
+	});
+}
+
+/// Makes element `node` take dropped panes where `landing` says (`None`: it
+/// leaves the drag unanswered).
+fn attach_landing(
+	ui: &mut Document,
+	node: NodeId,
+	landing: impl Fn(&Document, &Event, u64) -> Option<Landing> + Copy + 'static,
+) {
 	let over = move |doc: &mut Document, ev: &mut Event| {
 		let Some(pane) = doc
 			.state::<ActiveDrag>(doc.body())
@@ -387,29 +487,22 @@ pub fn attach_space(ui: &mut Document, node: NodeId, space: Option<u64>) {
 		else {
 			return;
 		};
+		let Some(Landing { lit, .. }) = landing(doc, ev, pane) else {
+			light(doc, node, None);
+			return;
+		};
 		ev.set_drop_operation(Some(DropOp::Move));
 		ev.stop();
-		super::defer(doc, move |app| {
-			let s = &app.session;
-			let target_space = space.unwrap_or(s.space);
-			let own = !s.parked(pane)
-				&& s
-					.tabs
-					.iter()
-					.find(|t| t.holds(pane))
-					.is_none_or(|t| t.space == target_space && t.root.leaves() == [pane]);
-			let fits = !own && host_of(pane) == host_of(target_space);
-			app.ui.toggle_class(node, "drop", fits);
-		});
+		light(doc, node, lit);
 	};
 	ui.on_event(node, EventKind::DragEnter, over);
 	ui.on_event(node, EventKind::DragOver, over);
-	ui.on_event(node, EventKind::DragLeave, move |doc, _| {
-		doc.remove_class(node, "drop");
-	});
+	ui.on_event(node, EventKind::DragLeave, move |doc, _| light(doc, node, None));
 	ui.on_event(node, EventKind::Drop, move |doc, ev| {
-		doc.remove_class(node, "drop");
 		let Some(pane) = payload(ev) else {
+			return;
+		};
+		let Some(Landing { space, .. }) = landing(doc, ev, pane) else {
 			return;
 		};
 		ev.stop();
@@ -466,7 +559,7 @@ pub fn start(app: &mut Tern, dragged: Dragged) {
 	begin(app, dragged);
 	let text = match dragged {
 		Dragged::Pane(pane) => format!("{PAYLOAD}{pane}"),
-		Dragged::Block(command) => format!("{BLOCK_PAYLOAD}{}", command.id()),
+		Dragged::Block(block) => format!("{BLOCK_PAYLOAD}{}", block.id()),
 	};
 	let data = DragData { text: Some(text), ..DragData::default() };
 	app.ui.start_drag(data, None, DragOps::from(dragged.op()));
@@ -478,6 +571,7 @@ pub fn begin(app: &mut Tern, dragged: Dragged) {
 	app.pane_drag.dragging = Some(dragged);
 	let body = app.ui.body();
 	app.ui.set_state(body, ActiveDrag(Some(dragged)));
+	track(app);
 	let overlay = app.pane_drag.overlay;
 	app.ui.show_top_layer(
 		overlay,
@@ -521,10 +615,7 @@ fn dropped(ev: &Event) -> Option<Dragged> {
 		return id.trim().parse().ok().map(Dragged::Pane);
 	}
 	let id = text.strip_prefix(BLOCK_PAYLOAD)?.trim();
-	super::addstrip::BLOCKS
-		.iter()
-		.find(|(_, command)| command.id() == id)
-		.map(|&(_, command)| Dragged::Block(command))
+	Block::from_id(id).map(Dragged::Block)
 }
 
 /// Where a pointer at (`fx`, `fy`), in fractions of a pane, lands: a
@@ -655,8 +746,8 @@ fn finish_pane(app: &mut Tern, outcome: drag::Finish<Option<(Dragged, u64, Place
 fn commit_pane(app: &mut Tern, dropped: Dragged, pane: u64, place: Place) {
 	let moved = match (dropped, place) {
 		(Dragged::Pane(moved), _) => moved,
-		(Dragged::Block(command), Place::Edge(dir)) => {
-			super::addstrip::land(app, command, pane, dir);
+		(Dragged::Block(block), Place::Edge(dir)) => {
+			super::addstrip::land(app, block, pane, dir);
 			return;
 		},
 		(Dragged::Block(_), _) => return,
@@ -855,7 +946,7 @@ pub fn cancel(app: &mut Tern) -> bool {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use super::{super::commands::Command, *};
 
 	#[test]
 	fn the_pointer_picks_the_nearest_edge_or_the_center() {
@@ -979,6 +1070,252 @@ mod tests {
 		app.drain_deferred();
 		assert_eq!(app.session.nav.active, 2);
 		assert_eq!(app.pane_drag.dragging(), Some(Dragged::Pane(pane)), "the drag goes on");
+	}
+
+	/// A window with two sessions of one tab each, the second current.
+	fn two_sessions(tabs: crate::settings::TabOrientation) -> (Tern, [u64; 2]) {
+		let settings =
+			crate::settings::Settings { shell: String::from("/bin/sh"), tabs, ..Default::default() };
+		let session = crate::session::Session::new(settings, std::env::temp_dir(), true);
+		let mut app = Tern::new(session);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+		let first = app.session.space;
+		let second = app.session.new_space(Some(String::from("second")));
+		app.render();
+		(app, [first, second])
+	}
+
+	/// Lists a session of another host, with a tab, below the others.
+	fn add_far_session(app: &mut Tern) -> u64 {
+		use crate::session::{Space, Tab, hosts::tagged, park::Park, webdata};
+
+		let far = tagged(1, 50);
+		app.session.spaces.push(Space {
+			id:           far,
+			name:         String::from("far"),
+			shared_tab:   None,
+			key:          webdata::space_key(),
+			locked:       false,
+			protected:    Vec::new(),
+			folded:       false,
+			note:         None,
+			color:        None,
+			start_folder: None,
+			park:         Park::default(),
+		});
+		app.session
+			.tabs
+			.push(Tab::alone(tagged(1, 51), far, tagged(1, 52)));
+		app.render();
+		far
+	}
+
+	/// Splits a pane off the current tab and parks it.
+	fn park_one(app: &mut Tern) -> u64 {
+		Command::SplitRight.run(app);
+		let pane = app.session.focus_id().expect("the split's pane");
+		assert!(app.session.park_pane(pane));
+		app.render();
+		pane
+	}
+
+	/// The group of session `space` in the vertical list.
+	fn group(app: &Tern, space: u64) -> NodeId {
+		super::super::vtabs::groups_of(app, host_of(space))
+			.into_iter()
+			.find_map(|(id, root)| (id == space).then_some(root))
+			.expect("the session is listed")
+	}
+
+	/// The only node with class `class` in `under`.
+	fn only(app: &Tern, under: NodeId, class: &str) -> NodeId {
+		let found = app.ui.query_all(class).expect("parses");
+		let mut found = found
+			.into_iter()
+			.filter(|&n| app.ui.inclusive_ancestors(n).any(|up| up == under));
+		let node = found.next().expect("one matches");
+		assert_eq!(found.next(), None, "{class} is ambiguous");
+		node
+	}
+
+	/// Drags pane `pane` in over `at`; what the system hears and what is lit,
+	/// both as the event returns.
+	fn hover(app: &mut Tern, pane: u64, at: Vec2) -> (Option<DropOp>, Vec<NodeId>) {
+		use stencil_ui::{InputEvent, Modifiers, input::DragKinds};
+
+		app.ui.update(1000.0);
+		begin(app, Dragged::Pane(pane));
+		app.ui.handle_input(InputEvent::DragEnter {
+			x:       at.x,
+			y:       at.y,
+			kinds:   DragKinds { text: true, ..DragKinds::default() },
+			allowed: DragOps::MOVE,
+			mods:    Modifiers::default(),
+		});
+		(app.ui.input().drop_operation(), lit(app))
+	}
+
+	fn lit(app: &Tern) -> Vec<NodeId> {
+		app.ui
+			.query_all(".tb-add.drop, .nav-head.drop")
+			.expect("parses")
+			.into_iter()
+			.collect()
+	}
+
+	/// A parked pane dropped on a tab list's empty space gets a tab of its
+	/// own: down the side in the nearest session above the pointer that can
+	/// take it, along the strip in the current one.
+	#[test]
+	fn a_parked_pane_dropped_on_empty_space_gets_its_own_tab_there() {
+		use stencil_ui::InputEvent;
+
+		use crate::settings::TabOrientation;
+
+		#[derive(Debug, PartialEq)]
+		enum Spot {
+			BetweenSessions,
+			BelowAll,
+			BelowAnotherHost,
+			Strip,
+		}
+
+		for spot in [Spot::BetweenSessions, Spot::BelowAll, Spot::BelowAnotherHost, Spot::Strip] {
+			let (mut app, [first, second]) = two_sessions(if spot == Spot::Strip {
+				TabOrientation::Horizontal
+			} else {
+				TabOrientation::Vertical
+			});
+			let pane = park_one(&mut app);
+			if spot == Spot::BelowAnotherHost {
+				let far = add_far_session(&mut app);
+				app.ui.update(1000.0);
+				let mut y = |space| app.ui.rect(group(&app, space)).raw().y;
+				assert!(y(far) > y(second), "the other host's session is the nearest");
+			}
+			app.ui.update(1000.0);
+
+			let root = app.ui.root();
+			let (at, space, head) = if spot == Spot::Strip {
+				let r = app.ui.rect(only(&app, root, ".tb-sp")).raw();
+				(r.center(), second, only(&app, root, ".tb-add"))
+			} else {
+				let (at, space) = if spot == Spot::BetweenSessions {
+					let r = app.ui.rect(group(&app, second)).raw();
+					(Vec2::new(r.center().x, r.y - 3.0), first)
+				} else {
+					let r = app.ui.rect(super::super::vtabs::list(&app)).raw();
+					(Vec2::new(r.center().x, r.y + r.h - 4.0), second)
+				};
+				(at, space, only(&app, group(&app, space), ".nav-head"))
+			};
+
+			assert_eq!(hover(&mut app, pane, at), (Some(DropOp::Move), vec![head]), "{spot:?}");
+			let data = DragData { text: Some(format!("{PAYLOAD}{pane}")), ..DragData::default() };
+			app.ui
+				.handle_input(InputEvent::Drop { x: at.x, y: at.y, data, op: DropOp::Move });
+			app.drain_deferred();
+			app.render();
+
+			assert_eq!(lit(&app), [], "{spot:?} lets go of the light");
+			assert!(!app.session.parked(pane));
+			let tab = app.session.tab().expect("the new tab shows");
+			assert_eq!((tab.root.leaves(), tab.space), (vec![pane], space), "{spot:?}");
+		}
+	}
+
+	/// Empty space where a drop would move nothing leaves the drag
+	/// unanswered: a pane alone in its tab over its own strip, a session on
+	/// another host.
+	#[test]
+	fn empty_space_refuses_a_pane_it_cannot_move() {
+		use crate::settings::TabOrientation;
+
+		let (mut app, _) = two_sessions(TabOrientation::Horizontal);
+		let alone = app.session.focus_id().expect("the tab's pane");
+		app.ui.update(1000.0);
+		let strip = only(&app, app.ui.root(), ".tb-sp");
+		let at = app.ui.rect(strip).raw().center();
+		assert_eq!(hover(&mut app, alone, at), (None, vec![]), "its own strip");
+
+		let (mut app, _) = two_sessions(TabOrientation::Vertical);
+		let pane = park_one(&mut app);
+		let far = add_far_session(&mut app);
+		app.ui.update(1000.0);
+		let root = group(&app, far);
+		let r = app.ui.rect(root).raw();
+		// Outside the head's rounded corner, where only the group is hit.
+		let at = Vec2::new(r.x + 0.5, r.y + 0.5);
+		assert_eq!(app.ui.hit_test(at.x, at.y), Some(root));
+		assert_eq!(hover(&mut app, pane, at), (None, vec![]), "another host's session");
+	}
+
+	/// Opening another tab hides the source card. Canceling still puts
+	/// away the drop pocket and leaves the card in its original tab.
+	#[test]
+	fn canceling_a_parked_card_drag_after_another_tab_opens() {
+		use stencil_ui::{InputEvent, Modifiers, Pointer, input::DragKinds};
+
+		use crate::settings::{PileScope, Settings};
+
+		let settings = Settings {
+			shell: String::from("/bin/sh"),
+			park_pile_scope: PileScope::OwnTab,
+			..Default::default()
+		};
+		let session = crate::session::Session::new(settings, std::env::temp_dir(), true);
+		let mut app = Tern::new(session);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+		Command::NewTab.run(&mut app);
+		app.session.select_tab(0);
+		Command::SplitRight.run(&mut app);
+		app.render();
+		app.ui.update(1000.0);
+		let pane = app.session.focus_id().expect("the split");
+		Command::ParkPane.run(&mut app);
+		app.ui.update(2000.0);
+
+		let card = app.ui.query_all(".pk-card").expect("parses")[0];
+		let r = app.ui.rect(card).raw();
+		let (x, y) = (r.center().x, r.y + 12.0);
+		let (pointer, mods, button) = (Pointer::MOUSE, Modifiers::default(), PointerButton::Primary);
+		let input = |app: &mut Tern, ev| {
+			app.ui.handle_input(ev);
+			app.drain_deferred();
+		};
+		input(&mut app, InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+		input(&mut app, InputEvent::PointerMove { x, y: y - 40.0, pointer, mods });
+		assert_eq!(app.pane_drag.dragging(), Some(Dragged::Pane(pane)));
+
+		let tab = app.ui.query_all(".tb-tabs .tt").expect("parses")[1];
+		let Vec2 { x, y } = app.ui.rect(tab).raw().center();
+		let kinds = DragKinds { text: true, ..DragKinds::default() };
+		input(&mut app, InputEvent::DragEnter { x, y, kinds, allowed: DragOps::MOVE, mods });
+		app.ui.update(2000.0 + SPRING_MS + 1.0);
+		app.ui.run_callbacks();
+		app.drain_deferred();
+		app.render();
+		assert_eq!(app.session.nav.active, 1);
+		assert!(app.ui.query_all(".pk-card").expect("parses").is_empty());
+		assert_eq!(app.pane_drag.dragging(), Some(Dragged::Pane(pane)));
+
+		input(&mut app, InputEvent::DragEnd(None));
+		assert!(app.pane_drag.dragging().is_none());
+		assert!(!app.ui.has_class(app.ui.root(), "tn-dragging"));
+		assert!(app.session.parked(pane));
+		app.session.select_tab(0);
+		app.render();
+		assert_eq!(
+			app.ui
+				.query_all(".pk-card:not(.lifted)")
+				.expect("parses")
+				.len(),
+			1
+		);
 	}
 
 	/// A middle press on a block's grip closes the block, as on a tab.

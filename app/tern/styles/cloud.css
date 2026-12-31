@@ -1,8 +1,8 @@
 /* Send to cloud (view/cloud.rs): the progress chip in the chrome (flat accent tint),
    shown while a send runs (html.tn-cloud), naming its step; a
-   click asks to stop it. One chip per chrome, in the Restart to update
-   pill's slots (update.css): #tabbar (before the inbox bell), and the
-   vertical tab column where rail has no tab bar. */
+   click asks to stop it. It shows in the same places as Restart to update
+   (update.css): #tabbar (before the inbox bell), or the sidebar when
+   #tabbar is too narrow for it. */
 
 @layer defaults;
 
@@ -231,21 +231,20 @@
 		}
 	}
 }
-/* the vertical tab column's foot: rail and studio, whose tab bar shrinks
-   to the column's head row with vertical tabs, too narrow for it */
+/* with vertical tabs, rail, studio and float shrink the tab bar to the
+   sidebar's width, too narrow for the chip: it shows above the tab filter
+   instead (tabs.css .tn-vt-foot) */
 @scope (html.tn-cloud) {
 	:scope {
 		#sidebar .tn-kick {
 			display: none;
 		}
-		&.tabs-v:is(.lay-rail, .lay-studio) {
+		&.tabs-v:is(.lay-rail, .lay-studio, .lay-float) {
 			#tabbar .tn-kick {
 				display: none;
 			}
 			#sidebar .tn-kick {
-				display: inline-flex;
-				align-self: flex-start;
-				margin: 8px 0 0 4px;
+				display: flex;
 			}
 		}
 	}

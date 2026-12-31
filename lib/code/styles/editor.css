@@ -29,6 +29,9 @@
 	--ed-flash: var(--l2);
 	--ed-mark: var(--tv-m1, var(--warn-ring));
 	--ed-hit: var(--tv-m2, var(--accent-tint-strong));
+	/* Passages commented on, and the one whose comment is open */
+	--ed-note: rgb(from var(--ink-pen, var(--warn)) r g b/16%);
+	--ed-note-cur: rgb(from var(--ink-pen, var(--warn)) r g b/32%);
 	--ed-caret: var(--accent);
 	--ed-copied: var(--accent-tint-strong);
 	--ed-occur: light-dark(rgb(from var(--ed-fg) r g b/10%), rgb(from var(--ed-fg) r g b/14%));

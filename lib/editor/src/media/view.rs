@@ -54,6 +54,9 @@ pub enum Media<'a> {
 	/// A video file at this path on this machine (`VideoView`, streamed from
 	/// disk).
 	Video(&'a Path),
+	/// A video held in memory, for a client with no path to stream it from (a
+	/// browser).
+	VideoBytes(&'a Arc<[u8]>),
 	/// No built-in preview is available for this kind of file.
 	NoPreview(Kind),
 	/// Nothing to draw: a card with `icon`, `title` and `detail` (binary, too
@@ -414,6 +417,13 @@ impl MediaView {
 				self
 					.ensure_video(doc, waker)
 					.with(doc, |doc, video| video.show_path(doc, path));
+			},
+			Media::VideoBytes(bytes) => {
+				self.reveal(doc, Shown::Video);
+				name.clone_into(&mut self.name);
+				self
+					.ensure_video(doc, waker)
+					.with(doc, |doc, video| video.show_bytes(doc, bytes, name));
 			},
 			Media::NoPreview(kind) => {
 				let (icon, detail) = match kind {

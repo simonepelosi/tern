@@ -1,5 +1,5 @@
 # The New tab button's block strip: a right-click on + stretches the
-# blocks a new tab can hold out of it as icons (no agents);
+# blocks a new tab can hold out of it as icons;
 # resting on Database shows its tooltip; choosing Browser opens a browser
 # block in a tab of its own, the strip folded back into +. Terminal dragged
 # onto that browser's left edge shows the half it takes, and dropped there

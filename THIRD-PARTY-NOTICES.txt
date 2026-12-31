@@ -8944,6 +8944,7 @@ into the APK, unchanged but for D8 compiling the Java classes into `classes.dex`
 | --- | --- | --- | --- |
 | `libc++_shared.so` | LLVM's libc++ and libc++abi as Android NDK 27.1.12297006 builds them | Apache-2.0 WITH LLVM-exception (and the legacy University of Illinois/NCSA license) | [`libcxx-LICENSE.TXT`](licenses/libcxx-LICENSE.TXT), [`libcxxabi-LICENSE.TXT`](licenses/libcxxabi-LICENSE.TXT) |
 | rustls-platform-verifier 0.2.0 (AAR) | The Android half of the `rustls-platform-verifier-android` crate (same project and release, listed with the Rust crates) | MIT OR Apache-2.0 | the crate's, in the Rust section |
+| AndroidX WebKit 1.18.0 | WebView profiles | Apache-2.0, The Android Open Source Project | [`Apache-2.0.txt`](licenses/Apache-2.0.txt) |
 | kotlin-stdlib 2.2.10 | The Kotlin standard library the verifier runs on | Apache-2.0, © 2010-2024 JetBrains s.r.o. and Kotlin Programming Language contributors; parts derived from GWT and Guava (Apache-2.0), ThreeTen backport (BSD-3-Clause) and Boost (BSL-1.0) | [`kotlin-COPYRIGHT.txt`](licenses/kotlin-COPYRIGHT.txt), [`kotlin-NOTICE.txt`](licenses/kotlin-NOTICE.txt), [`Apache-2.0.txt`](licenses/Apache-2.0.txt), [`kotlin-threetenbp_license.txt`](licenses/kotlin-threetenbp_license.txt), [`kotlin-boost_LICENSE.txt`](licenses/kotlin-boost_LICENSE.txt) |
 
 The libc++ texts are `libcxx/LICENSE.TXT` and `libcxxabi/LICENSE.TXT` of
@@ -39226,6 +39227,7 @@ SOFTWARE.
 - wayland-client 0.31.15 (MIT, https://github.com/smithay/wayland-rs): LICENSE.txt
 - wayland-cursor 0.31.14 (MIT, https://github.com/smithay/wayland-rs): LICENSE.txt
 - wayland-protocols 0.32.13 (MIT, https://github.com/smithay/wayland-rs): LICENSE.txt
+- wayland-protocols-misc 0.3.12 (MIT, https://github.com/smithay/wayland-rs): LICENSE.txt
 - wayland-protocols-wlr 0.3.12 (MIT, https://github.com/smithay/wayland-rs): LICENSE.txt
 - wayland-scanner 0.31.11 (MIT, https://github.com/smithay/wayland-rs): LICENSE.txt
 - wayland-sys 0.31.11 (MIT, https://github.com/smithay/wayland-rs): LICENSE.txt
@@ -39249,6 +39251,33 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+-------------------------------------------------------------------------------
+- wayland-protocols-misc 0.3.12 (MIT, https://github.com/smithay/wayland-rs): protocols/virtual-keyboard-unstable-v1.xml
+
+Copyright © 2008-2011  Kristian Høgsberg
+Copyright © 2010-2013  Intel Corporation
+Copyright © 2012-2013  Collabora, Ltd.
+Copyright © 2018       Purism SPC
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice (including the next
+paragraph) shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 -------------------------------------------------------------------------------
 - wayland-protocols 0.32.13 (MIT, https://github.com/smithay/wayland-rs): protocols/COPYING

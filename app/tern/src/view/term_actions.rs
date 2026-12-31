@@ -88,10 +88,25 @@ pub fn open(app: &mut Tern, id: u64) {
 /// Fills the sheet's first page for pane `id`.
 fn build(app: &mut Tern, page: NodeId, id: u64) {
 	let facts = Facts::of(app, id);
+	#[cfg(native)]
+	if let Some(share) = super::received::manual(app, id) {
+		let group = phone_sheet::group(&mut app.ui, page, "");
+		Row::new(tr!("stage.received.paste_shared_item"))
+			.icon(Icon::Clipboard)
+			.key("paste-shared")
+			.on_click(move |doc| {
+				super::defer(doc, move |app| {
+					phone_sheet::close(app);
+					super::received::paste_shared(app, share);
+				})
+			})
+			.mount(&mut app.ui, group);
+	}
 	let ui = &mut app.ui;
 	let tiles = phone_sheet::tiles(ui, page);
 	Tile::new(tr!("phone.term_actions.paste"), Icon::Clipboard)
 		.key("paste")
+		.disabled(facts.kept)
 		.on_click(move |doc| super::defer(doc, move |app| run(app, Command::Paste)))
 		.mount(ui, tiles);
 	Tile::new(tr!("phone.term_actions.select_output"), Icon::Selection)
@@ -134,13 +149,14 @@ fn build(app: &mut Tern, page: NodeId, id: u64) {
 		.icon(Icon::PathInsert)
 		.value(facts.folder.clone())
 		.key("insert-path")
+		.disabled(facts.kept)
 		.on_click(|doc| super::defer(doc, |app| run(app, Command::InsertPath)))
 		.mount(ui, group);
 	Row::new(tr!("phone.term_actions.open_scrollback_in_editor"))
 		.icon(Icon::File)
 		.value(tr!("phone.term_actions.line_count", count = grouped(facts.lines)))
 		.key("open-scrollback")
-		.disabled(!facts.live)
+		.disabled(!facts.text)
 		.on_click(|doc| super::defer(doc, |app| run(app, Command::OpenScrollback)))
 		.mount(ui, group);
 	Row::new(tr!("phone.term_actions.fold_long_output"))
@@ -163,6 +179,7 @@ fn build(app: &mut Tern, page: NodeId, id: u64) {
 		.value(facts.shell)
 		.destructive()
 		.key("restart")
+		.disabled(!facts.restarts)
 		.on_click(move |doc| super::defer(doc, move |app| restart(app, id)))
 		.mount(ui, shell);
 }
@@ -257,8 +274,15 @@ struct Facts {
 	folder:   String,
 	/// Lines in the scrollback and on the screen.
 	lines:    usize,
-	/// The shell runs (it has a terminal to clear or save).
+	/// It has text to save: its terminal's, or a lost host's.
+	text:     bool,
+	/// The shell runs (it has a terminal to clear).
 	live:     bool,
+	/// It shows a lost host's text ([`crate::session::Pane::keeps_text`]),
+	/// with no program to paste into.
+	kept:     bool,
+	/// Its shell can start again ([`crate::session::Session::restartable`]).
+	restarts: bool,
 	/// The shell marks its commands (OSC 133), so output can be selected
 	/// and folded by command.
 	blocks:   bool,
@@ -270,7 +294,7 @@ impl Facts {
 	/// Reads them off pane `id`.
 	fn of(app: &Tern, id: u64) -> Self {
 		let pane = app.session.pane(id);
-		let term = pane.and_then(|p| p.term.as_ref());
+		let term = pane.and_then(crate::session::Pane::navigable);
 		let lines = term.map_or(0, |t| {
 			let screen = t.screen();
 			screen.history_len() + usize::from(screen.rows())
@@ -281,7 +305,10 @@ impl Facts {
 			commands: term_history::count(app),
 			folder: term_history::folder_label(app, id),
 			lines,
-			live: term.is_some(),
+			text: term.is_some(),
+			live: pane.is_some_and(|p| p.term.is_some()),
+			kept: pane.is_some_and(crate::session::Pane::keeps_text),
+			restarts: app.session.restartable(id),
 			blocks,
 			shell,
 		}

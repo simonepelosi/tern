@@ -580,9 +580,14 @@ impl Toplevel {
 		false
 	}
 
-	/// Always 0: no client-side frame rounds the corners.
-	pub const fn radius(&self, _win: &Win) -> f64 {
-		0.0
+	/// 0 while the app decorates the window in the window manager's place
+	/// and it floats, as no client-side frame rounds the corners; else none.
+	pub const fn edge_radius(&self, win: &Win) -> Option<f64> {
+		if self.chrome.is_switchable() && !self.decorated.get() && !win.states.get().constrained() {
+			Some(0.0)
+		} else {
+			None
+		}
 	}
 
 	/// Asks `KWin` to blur behind the window (`Blur(0)` and `Opaque`: not),
@@ -1172,25 +1177,58 @@ fn pixel(color: stencil_color::Rgba) -> u32 {
 	u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
 }
 
+impl Toplevel {
+	/// X11 windows always accept `_NET_WM_ICON` updates.
+	pub const fn supports_icon(&self) -> bool {
+		true
+	}
+
+	/// Replaces `_NET_WM_ICON` with `png` (`None` restores the app's bundled
+	/// icon).
+	pub fn set_icon(&self, png: Option<&'static [u8]>) {
+		let data = match png {
+			Some(bytes) => icon_from_png(bytes),
+			None => icon(),
+		};
+		if let Some(data) = data {
+			let _ = self.x.xcb.change_property32(
+				PropMode::REPLACE,
+				self.window,
+				self.x.atoms._NET_WM_ICON,
+				AtomEnum::CARDINAL,
+				&data,
+			);
+		}
+	}
+}
+
+/// Encodes one square PNG into `_NET_WM_ICON` ARGB words.
+fn icon_from_png(png: &[u8]) -> Option<Vec<u32>> {
+	let image =
+		stencil_image::decode(stencil_image::Format::Png, png, stencil_image::Limits::NONE).ok()?;
+	if image.width != image.height || image.width == 0 {
+		return None;
+	}
+	let mut data = Vec::with_capacity(2 + image.pixels.len());
+	data.extend([image.width, image.height]);
+	data.extend(image.pixels.iter().map(|pixel| {
+		let [r, g, b, a] = pixel.0;
+		u32::from(a) << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
+	}));
+	Some(data)
+}
+
 /// The app's icon as `_NET_WM_ICON` data: each square PNG render up to
 /// [`ICON_MAX`] as its width, height and non-premultiplied ARGB pixels.
 fn icon() -> Option<Vec<u32>> {
 	let art = app_identity().icon?;
 	let mut data = Vec::new();
 	for &(px, png) in art.png.iter().filter(|&&(px, _)| px <= ICON_MAX) {
-		let Ok(image) =
-			stencil_image::decode(stencil_image::Format::Png, png, stencil_image::Limits::NONE)
-		else {
-			continue;
-		};
-		if image.width != image.height || image.width != px {
-			continue;
+		if let Some(words) = icon_from_png(png)
+			&& words.first().copied() == Some(px)
+		{
+			data.extend(words);
 		}
-		data.extend([image.width, image.height]);
-		data.extend(image.pixels.iter().map(|pixel| {
-			let [r, g, b, a] = pixel.0;
-			u32::from(a) << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
-		}));
 	}
 	(!data.is_empty()).then_some(data)
 }

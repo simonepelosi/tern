@@ -88,12 +88,12 @@ pub fn send(
 		id:     &id,
 		app:    "tern",
 		build:  &build,
-		target: crate::update::target(),
+		target: crate::service::target(),
 		since:  digest.since,
 		until:  digest.until,
 		report: &digest.report,
 	});
-	if crate::crash::keep(status) {
+	if crate::service::keep(status) {
 		// Still pending: a later try sends it under the same id.
 		return Ok(());
 	}
@@ -102,7 +102,7 @@ pub fn send(
 
 /// Posts `body`: the endpoint's status, `None` when it was not reached.
 fn post(endpoint: &Url, token: &str, body: &Body<'_>) -> Option<u16> {
-	let agent = crate::account::http_agent(Some(TIMEOUT));
+	let agent = crate::service::http_agent(Some(TIMEOUT));
 	let answer = agent
 		.post(endpoint.as_str())
 		.header("Authorization", &format!("Bearer {token}"))

@@ -132,13 +132,15 @@ fn kept(cx: &Cx<'_>) -> Option<Kept> {
 	{
 		return None;
 	}
-	let screen = cx.app.session.focused()?.term.as_ref()?.screen();
+	let pane = cx.app.session.focused()?;
+	let screen = pane.navigable()?.screen();
 	if screen.alt_screen() {
 		return None;
 	}
 	let lines = screen.history_len();
 	let rows = usize::from(screen.rows());
-	let at_prompt = screen.at_shell_prompt();
+	// Nor does a lost host's text say one runs.
+	let idle = screen.at_shell_prompt() || pane.term.is_none();
 	let bars: Vec<_> = screen.history_bars().chain(screen.grid_bars()).collect();
 	let newest = bars.len().saturating_sub(1);
 	let commands = bars
@@ -150,7 +152,7 @@ fn kept(cx: &Cx<'_>) -> Option<Kept> {
 				Some(_) => Went::Failed,
 				// The newest bar's command runs unless its prompt waits; an
 				// older one without a status never ran one.
-				None if i == newest && !at_prompt => Went::Running,
+				None if i == newest && !idle => Went::Running,
 				None => return None,
 			};
 			let at = (lines as i64 + row).clamp(0, (lines + rows) as i64) as usize;

@@ -340,7 +340,7 @@ fn run(
 	control: &Control,
 	report: &(dyn Fn(Polled) + Send + Sync),
 ) {
-	let agent = crate::account::http_agent(Some(POLL_TIMEOUT));
+	let agent = crate::service::http_agent(Some(POLL_TIMEOUT));
 	let mut attempt = control
 		.pending_backoff(Instant::now())
 		.map_or(0, |b| b.attempt);

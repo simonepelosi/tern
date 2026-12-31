@@ -455,7 +455,7 @@ fn finish(
 }
 
 /// Removes the popover without touching the document.
-fn remove(ed: &mut MarkdownEditor, ui: &mut UiDoc) {
+pub(in crate::markdown) fn remove(ed: &mut MarkdownEditor, ui: &mut UiDoc) {
 	if let Some(s) = ed.chrome.source.take() {
 		ui.hide_top_layer(s.pop);
 		ui.remove(s.pop);

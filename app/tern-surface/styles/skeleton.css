@@ -219,9 +219,9 @@
 	}
 }
 
-/* Still while hidden or hibernated. */
+/* Still while hidden, hibernated or lost with its program. */
 @scope (.sf-region, .sf-skeleton) {
-	:is(.sf-paused, .sf-hibernated) .sf-skeleton {
+	:is(.sf-paused, .sf-hibernated, .sf-lost) .sf-skeleton {
 		& .sk-b::after {
 			display: none;
 			animation: none;

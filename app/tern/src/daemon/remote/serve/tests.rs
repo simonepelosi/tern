@@ -84,6 +84,23 @@ async fn a_silent_login_helper_is_given_up_on() {
 	assert!(child.try_wait().expect("asks").is_none(), "it holds the login open");
 }
 
+/// With the relay setting off a service has no relay, asks no STUN server
+/// and maps no port, and refuses a `--relay` naming one; `--relay none`
+/// stands.
+#[test]
+fn a_service_held_off_the_relay_asks_nobody_and_refuses_a_named_relay() {
+	let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+	for asked in [&["--user"][..], &["--user", "--relay", "none"]] {
+		let mut off = parse(&args(asked)).expect("parses");
+		assert_eq!(off.keep_off_relay(), Ok(()), "{asked:?}");
+		assert!(off.relay.relay.is_none(), "{asked:?}");
+		assert_eq!(off.punch.stun_servers, Some(Vec::new()), "{asked:?}");
+		assert!(!off.punch.portmap, "{asked:?}");
+	}
+	let mut named = parse(&args(&["--user", "--relay", "https://relay.example"])).expect("parses");
+	assert!(named.keep_off_relay().is_err());
+}
+
 #[test]
 fn arguments_parse_and_authorized_keys_are_user_mode_only() {
 	let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
@@ -288,7 +305,11 @@ fn host_key_shows_the_installed_services_key_or_says_who_can() {
 	use install::Installed;
 	fn system(state_dir: Option<&'static str>) -> impl Fn(bool) -> Option<Installed> {
 		move |user| {
-			(!user).then(|| Installed { user: false, state_dir: state_dir.map(PathBuf::from) })
+			(!user).then(|| Installed {
+				user: false,
+				state_dir: state_dir.map(PathBuf::from),
+				..Installed::default()
+			})
 		}
 	}
 	// Root without a service of its own: the system service, where it was
@@ -302,14 +323,25 @@ fn host_key_shows_the_installed_services_key_or_says_who_can() {
 	// not), or a system unit running a --user service (a cloud machine's),
 	// or nothing installed: theirs.
 	let mine = |user: bool| {
-		user.then(|| Installed { user: true, state_dir: Some(PathBuf::from("/srv/me")) })
+		user.then(|| Installed {
+			user: true,
+			state_dir: Some(PathBuf::from("/srv/me")),
+			..Installed::default()
+		})
 	};
-	let both =
-		|user: bool| Some(Installed { user, state_dir: user.then(|| PathBuf::from("/srv/me")) });
+	let both = |user: bool| {
+		Some(Installed {
+			user,
+			state_dir: user.then(|| PathBuf::from("/srv/me")),
+			..Installed::default()
+		})
+	};
 	assert_eq!(key_service(false, mine), Ok((true, Some(PathBuf::from("/srv/me")))));
 	assert_eq!(key_service(true, mine), Ok((true, Some(PathBuf::from("/srv/me")))));
 	assert_eq!(key_service(true, both), Ok((true, Some(PathBuf::from("/srv/me")))));
-	let cloud = |user: bool| (!user).then_some(Installed { user: true, state_dir: None });
+	let cloud = |user: bool| {
+		(!user).then_some(Installed { user: true, state_dir: None, ..Installed::default() })
+	};
 	assert_eq!(key_service(false, cloud), Ok((true, None)));
 	assert!(key_service(true, cloud).is_err(), "root is not the user it runs as");
 	assert_eq!(key_service(false, |_| None), Ok((true, None)));
@@ -1201,7 +1233,7 @@ fn a_window_updates_a_users_service_over_its_link_from_the_build_index() {
 	// The acceptance says what the service is.
 	let service = client::service_of(&spec, &options).expect("the service answers");
 	assert_eq!(service.version, crate::VERSION);
-	assert_eq!(service.target, updates::target());
+	assert_eq!(service.target, crate::service::target());
 	assert!(service.updates && !service.system, "{service:?}");
 	assert!(server.updates.restart.exe.lock().is_none(), "nothing asked of it yet");
 

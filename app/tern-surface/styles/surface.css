@@ -64,20 +64,8 @@
 	.sf-tool-body .sf-shell {
 		flex-shrink: 0;
 	}
-	/* The console's runs read as a markdown fence (omp-chat-console.css draws it for the plain
-	   command code): the shell command segment keeps the same ```bash fence and left rule. */
-	.sf-chat-console .sf-tool [data-role='omp.run'] > .sf-shell::before,
-	.sf-chat-console .sf-tool [data-role='omp.run'] > .sf-shell::after {
-		content: '```';
-		display: block;
-		height: var(--sf-lh);
-		color: var(--t4);
-		user-select: none;
-		-webkit-user-select: none;
-	}
-	.sf-chat-console .sf-tool [data-role='omp.run'] > .sf-shell::before {
-		content: '```bash';
-	}
+	/* The console's runs hang their command behind a left rule (omp-chat-console.css draws it for
+	   the plain command code): the shell command segment keeps the same rule. */
 	.sf-chat-console .sf-tool [data-role='omp.run'] > .sf-shell > .sf-shell-main {
 		margin-left: calc(0.5 * var(--sf-cw));
 		padding-left: calc(1.5 * var(--sf-cw));
@@ -556,6 +544,22 @@
 		font-style: normal;
 		font-weight: 400;
 		text-decoration: none;
+	}
+	/* A named mark paints over its fallback, which still owns the text offsets. */
+	.sf-leading-icon {
+		position: relative;
+		& > span {
+			color: transparent;
+		}
+		& > .ico {
+			position: absolute;
+			width: 1em;
+			height: 1em;
+			left: 50%;
+			top: 50%;
+			transform: translate(-50%, -50%);
+			pointer-events: none;
+		}
 	}
 	/* the room of the space omp drops on each side text touches */
 	.sf-t-icon.gap-before {
@@ -1653,7 +1657,8 @@
 	.sf-hibernated .sf-mt-wave,
 	.sf-paused .sf-mt-wave,
 	.sf-covered .sf-mt-wave,
-	.sf-blurred .sf-mt-wave {
+	.sf-blurred .sf-mt-wave,
+	.sf-lost .sf-mt-wave {
 		--sf-wave: still;
 	}
 	/* a block scrolled back into a virtualized main (view.rs `sync_window`): arrivals start
@@ -1665,14 +1670,24 @@
 	/* under a sheet (view.rs): every animation holds its frame until the sheet goes, so nothing
 	   under the dim and blur asks for frames. Starting over, the held frame is the end, not the
 	   invisible first one: whatever arrives or joins a work run meanwhile (a streaming reply)
-	   shows as arrived */
+	   shows as arrived. So does what a program lost for good left (`.sf-lost`), for good */
 	.sf-covered *,
 	.sf-covered ::before,
-	.sf-covered ::after {
+	.sf-covered ::after,
+	.sf-lost *,
+	.sf-lost ::before,
+	.sf-lost ::after {
 		animation-play-state: paused !important;
 		animation-delay: -60s !important;
 	}
-	.sf-covered .sf-spindle {
+	/* what scrolling drives (content.css's wide tables) has no time to hold: the text still scrolls */
+	.sf-lost .sf-md .tbl,
+	.sf-lost .sf-md .tbl :is(th, td) {
+		animation-play-state: running !important;
+		animation-delay: 0s !important;
+	}
+	.sf-covered .sf-spindle,
+	.sf-lost .sf-spindle {
 		--sf-spindle: still;
 	}
 

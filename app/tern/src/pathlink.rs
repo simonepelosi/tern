@@ -22,6 +22,7 @@ use std::{
 
 #[cfg(native)]
 use flume::{Receiver, Sender};
+use stencil_code::LineRange;
 #[cfg(native)]
 use stencil_thread::Wake;
 
@@ -247,19 +248,48 @@ pub fn below<'a>(path: &'a Path, dir: &Path) -> Option<&'a Path> {
 	Some(Path::new(rest.trim_start_matches(sep)))
 }
 
+/// Splits a WSL share path (`\\wsl.localhost\Ubuntu\home\me` or
+/// `\\wsl$\Ubuntu\home\me`) into its borrowed `(distro, tail)` parts without
+/// allocating.
+fn wsl_share_parts(path: &str) -> Option<(&str, &str)> {
+	let sep = ['/', '\\'];
+	let rest = path
+		.strip_prefix(r"\\")
+		.or_else(|| path.strip_prefix("//"))?;
+	let (server, rest) = rest.split_once(sep)?;
+	if !wsl_server(server) {
+		return None;
+	}
+	let (distro, tail) = rest.split_once(sep).unwrap_or((rest, ""));
+	(!distro.is_empty()).then_some((distro, tail))
+}
+
+/// The WSL distribution and Linux path inside it for a WSL share path
+/// (`\\wsl.localhost\Ubuntu\home\me` or `\\wsl$\Ubuntu\home\me`).
+///
+/// Accepts either separator; the share root itself maps to `"/"`.
+#[cfg(any(windows, test))]
+pub(crate) fn wsl_share(path: &Path) -> Option<(&str, String)> {
+	let sep = ['/', '\\'];
+	let (distro, tail) = wsl_share_parts(path.to_str()?)?;
+	let mut linux = String::new();
+	for part in tail.split(sep).filter(|p| !p.is_empty()) {
+		linux.push('/');
+		linux.push_str(part);
+	}
+	if linux.is_empty() {
+		linux.push('/');
+	}
+	Some((distro, linux))
+}
+
 /// The WSL distribution whose share holds `path` (a [`windows_root`] root,
 /// or anything below it), by either name Windows gives it:
 /// `\\wsl.localhost\Ubuntu`, and `\\wsl$\Ubuntu` as Windows 10 names it.
 /// Either separator: a Mac reads a remote WSL shell's directory as
 /// `//wsl.localhost/Ubuntu/home/me`.
 fn wsl_distro(path: &str) -> Option<&str> {
-	let sep = ['/', '\\'];
-	let rest = path
-		.strip_prefix(r"\\")
-		.or_else(|| path.strip_prefix("//"))?;
-	let (server, rest) = rest.split_once(sep)?;
-	let distro = rest.split(sep).next().unwrap_or_default();
-	(wsl_server(server) && !distro.is_empty()).then_some(distro)
+	wsl_share_parts(path).map(|(distro, _)| distro)
 }
 
 /// Whether `server` is the one Windows serves WSL's file systems under:
@@ -376,7 +406,7 @@ pub fn wsl_at(path: &Path, dir: &Path, here: bool) -> Option<PathBuf> {
 
 /// The default WSL distribution's name, read once.
 #[cfg(windows)]
-fn default_distro() -> Option<&'static str> {
+pub(crate) fn default_distro() -> Option<&'static str> {
 	static DISTRO: std::sync::LazyLock<Option<String>> =
 		std::sync::LazyLock::new(lxss::default_distro);
 	DISTRO.as_deref()
@@ -518,11 +548,10 @@ pub fn up(into: &mut PathBuf) {
 ///
 /// The path is as written, `%XX`-decoded: an OSC 8 or Markdown link such as
 /// `./README.md`, `../b.md#L3`, `docs/x.md:12`, `src/a.rs:10-20`,
-/// `src/a.rs#L10-L20` (a range names its first line), `~/notes.md` or
-/// `C:\x\y.md`. `None` for a target with a URL scheme (`https:`, `file:`,
-/// `mailto:`), an in-document `#anchor` or nothing; resolve the path with
-/// [`resolve`].
-pub fn linked(target: &str) -> Option<(String, Option<u32>, Option<u32>)> {
+/// `src/a.rs#L10-L20`, `~/notes.md` or `C:\x\y.md`. `None` for a target with
+/// a URL scheme (`https:`, `file:`, `mailto:`), an in-document `#anchor` or
+/// nothing; resolve the path with [`resolve`].
+pub fn linked(target: &str) -> Option<(String, Option<LineRange>, Option<u32>)> {
 	if target.is_empty() || target.starts_with('#') || stencil_editor::file::has_scheme(target) {
 		return None;
 	}
@@ -1076,23 +1105,24 @@ mod tests {
 			Some((out, line, col))
 		};
 		assert_eq!(at("./a.md"), Some(("/w/proj/a.md".into(), None, None)));
-		assert_eq!(at("../b.md#L3"), Some(("/w/b.md".into(), Some(3), None)));
-		assert_eq!(at("docs/x.md:12"), Some(("/w/proj/docs/x.md".into(), Some(12), None)));
+		assert_eq!(at("../b.md#L3"), Some(("/w/b.md".into(), Some(3.into()), None)));
+		assert_eq!(at("docs/x.md:12"), Some(("/w/proj/docs/x.md".into(), Some(12.into()), None)));
 		assert_eq!(at("my%20docs/x.md"), Some(("/w/proj/my docs/x.md".into(), None, None)));
 		assert_eq!(at("~/x"), Some(("/home/me/x".into(), None, None)));
 		assert_eq!(at("/etc/hosts"), Some(("/etc/hosts".into(), None, None)));
-		// Ranges name their first line, in either form.
-		assert_eq!(at("src/a.rs:10-20"), Some(("/w/proj/src/a.rs".into(), Some(10), None)));
-		assert_eq!(at("src/a.rs#L10-L20"), Some(("/w/proj/src/a.rs".into(), Some(10), None)));
-		assert_eq!(at("a.rs#L7C3"), Some(("/w/proj/a.rs".into(), Some(7), Some(3))));
+		// Ranges name their lines, in either form.
+		let range = Some(LineRange::new(10, 20));
+		assert_eq!(at("src/a.rs:10-20"), Some(("/w/proj/src/a.rs".into(), range, None)));
+		assert_eq!(at("src/a.rs#L10-L20"), Some(("/w/proj/src/a.rs".into(), range, None)));
+		assert_eq!(at("a.rs#L7C3"), Some(("/w/proj/a.rs".into(), Some(7.into()), Some(3))));
 		// A bare file name with a position is no `notes.md:` URL scheme.
-		assert_eq!(at("notes.md:3"), Some(("/w/proj/notes.md".into(), Some(3), None)));
-		assert_eq!(at("a.rs:10-20"), Some(("/w/proj/a.rs".into(), Some(10), None)));
-		assert_eq!(at("a.rs:10:5"), Some(("/w/proj/a.rs".into(), Some(10), Some(5))));
+		assert_eq!(at("notes.md:3"), Some(("/w/proj/notes.md".into(), Some(3.into()), None)));
+		assert_eq!(at("a.rs:10-20"), Some(("/w/proj/a.rs".into(), range, None)));
+		assert_eq!(at("a.rs:10:5"), Some(("/w/proj/a.rs".into(), Some(10.into()), Some(5))));
 		// Parentheses and an encoded `#` stay in the path.
 		assert_eq!(
 			at("app/(auth)/a%23b.tsx#L4"),
-			Some(("/w/proj/app/(auth)/a#b.tsx".into(), Some(4), None))
+			Some(("/w/proj/app/(auth)/a#b.tsx".into(), Some(4.into()), None))
 		);
 		// A drive letter is a path (`C:/x` is not a URL scheme).
 		assert_eq!(linked("C:/x/y.md"), Some(("C:/x/y.md".into(), None, None)));
@@ -1101,5 +1131,27 @@ mod tests {
 		for url in ["https://stencil.so/a", "mailto:a@b.c", "file:///a.md", "#heading", ""] {
 			assert_eq!(linked(url), None, "{url}");
 		}
+	}
+
+	#[test]
+	fn wsl_share_splits_distribution_and_linux_path() {
+		assert_eq!(
+			wsl_share(Path::new(r"\\wsl.localhost\Ubuntu\home\me\repo")),
+			Some(("Ubuntu", String::from("/home/me/repo")))
+		);
+		assert_eq!(
+			wsl_share(Path::new(r"\\wsl$\Debian\srv\app\")),
+			Some(("Debian", String::from("/srv/app")))
+		);
+		assert_eq!(
+			wsl_share(Path::new(r"\\wsl.localhost\Ubuntu")),
+			Some(("Ubuntu", String::from("/")))
+		);
+		assert_eq!(
+			wsl_share(Path::new("//wsl.localhost/Ubuntu/home/me")),
+			Some(("Ubuntu", String::from("/home/me")))
+		);
+		assert_eq!(wsl_share(Path::new(r"C:\Users\me")), None);
+		assert_eq!(wsl_share(Path::new(r"\\fileserver\share\dir")), None);
 	}
 }

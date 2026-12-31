@@ -73,6 +73,7 @@ serves both entries.
 | `tern.chrome.refresh` | host widgets | yes | [Host](api-host.md#ternchromerefresh), [Window](api-window.md#ternchromerefresh) |
 | `tern.chrome.program_icon` | no | yes | [Window](api-window.md#ternchromeprogram_icon) |
 | `tern.chrome.widget` | yes | yes | [Host](api-host.md#ternchromewidget), [Window](api-window.md#ternchromewidget) |
+| `tern.chrome.tab_item` | no | yes | [Window](api-window.md#ternchrometab_item) |
 | `tern.files.button` | no | yes | [Window](api-window.md#ternfilesbutton) |
 | `tern.git.button`, `file_item`, `line_item` | no | yes | [Window](api-window.md#terngit) |
 | `tern.css` | no | yes | [Window](api-window.md#terncss) |

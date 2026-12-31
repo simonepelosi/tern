@@ -41,6 +41,24 @@ pub struct Address {
 	/// Whether the interface is up (`IFF_UP`; on Windows, its operational
 	/// status is up).
 	pub up:        bool,
+	/// What kind of link the system says it is.
+	pub link:      Link,
+}
+
+/// What the system says an interface is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+	/// Nothing told apart below: hardware, and virtual adapters the system
+	/// shows as hardware (`ZeroTier`'s, a VM host's).
+	#[default]
+	Other,
+	/// A tunnel: point-to-point (`IFF_POINTOPOINT`, as `WireGuard`, `utun`
+	/// and `tun` are); on Windows a tunnel, PPP or proprietary virtual
+	/// adapter.
+	Tunnel,
+	/// (Linux) a bridge with no hardware behind any port: Docker's,
+	/// Podman's, libvirt's.
+	VirtualBridge,
 }
 
 /// Every IPv4 and IPv6 address of this host's interfaces, in the system's
@@ -87,7 +105,12 @@ pub fn addresses() -> io::Result<Vec<Address>> {
 			.to_string_lossy()
 			.into_owned();
 		let up = ifa.ifa_flags & libc::IFF_UP as libc::c_uint != 0;
-		out.push(Address { interface, ip, up });
+		let link = if ifa.ifa_flags & libc::IFF_POINTOPOINT as libc::c_uint != 0 {
+			Link::Tunnel
+		} else {
+			bridge_link(&interface)
+		};
+		out.push(Address { interface, ip, up, link });
 	}
 	// SAFETY: `list` came from getifaddrs and is freed once; no reference into
 	// it survives.
@@ -104,12 +127,19 @@ pub fn addresses() -> io::Result<Vec<Address>> {
 /// When `GetAdaptersAddresses` fails.
 #[cfg(windows)]
 pub fn addresses() -> io::Result<Vec<Address>> {
+	use windows_sys::Win32::NetworkManagement::IpHelper::{
+		IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL, IF_TYPE_TUNNEL,
+	};
 	let adapters = WindowsAdapters::read(0)?;
 	let mut out = Vec::new();
 	for record in adapters.records() {
 		// SAFETY: the name belongs to `adapters` and is valid until it drops.
 		let interface = unsafe { windows_friendly_name(record.FriendlyName) };
 		let up = record.OperStatus == IfOperStatusUp;
+		let link = match record.IfType {
+			IF_TYPE_TUNNEL | IF_TYPE_PPP | IF_TYPE_PROP_VIRTUAL => Link::Tunnel,
+			_ => Link::Other,
+		};
 		let mut unicast = record.FirstUnicastAddress;
 		while !unicast.is_null() {
 			// SAFETY: `unicast` is a node of the adapter's list, in `adapters`.
@@ -117,11 +147,43 @@ pub fn addresses() -> io::Result<Vec<Address>> {
 			unicast = entry.Next;
 			// SAFETY: this socket address is from the adapter's unicast list.
 			if let Some(ip) = unsafe { windows_ip(entry.Address.lpSockaddr) } {
-				out.push(Address { interface: interface.clone(), ip, up });
+				out.push(Address { interface: interface.clone(), ip, up, link });
 			}
 		}
 	}
 	Ok(out)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+const fn bridge_link(_interface: &str) -> Link {
+	Link::Other
+}
+
+#[cfg(target_os = "linux")]
+fn bridge_link(interface: &str) -> Link {
+	bridge_link_in(std::path::Path::new("/sys/class/net"), interface)
+}
+
+/// [`Link::VirtualBridge`] when `sys` (`/sys/class/net`) shows `interface` as
+/// a bridge none of whose ports is hardware or a bond of it. A LAN bridge
+/// (`br0`, Proxmox's) holds such a port.
+#[cfg(any(target_os = "linux", test))]
+fn bridge_link_in(sys: &std::path::Path, interface: &str) -> Link {
+	let bridge = sys.join(interface);
+	if !bridge.join("bridge").is_dir() {
+		return Link::Other;
+	}
+	let hardware = |port: std::ffi::OsString| {
+		let port = sys.join(port);
+		port.join("device").exists() || port.join("bonding").exists()
+	};
+	let wired = std::fs::read_dir(bridge.join("brif"))
+		.is_ok_and(|ports| ports.flatten().any(|port| hardware(port.file_name())));
+	if wired {
+		Link::Other
+	} else {
+		Link::VirtualBridge
+	}
 }
 
 #[cfg(windows)]
@@ -554,5 +616,34 @@ mod route_tests {
 			default_route(table),
 			Some((String::from("wlan0"), Some(Ipv4Addr::new(10, 0, 0, 1))))
 		);
+	}
+}
+
+#[cfg(test)]
+mod link_tests {
+	use super::*;
+
+	/// A bridge over hardware is a LAN's; one over virtual ports alone, or
+	/// none, is a host's own.
+	#[test]
+	fn a_bridge_with_no_hardware_behind_it_is_virtual() {
+		let sys = tempfile::tempdir().expect("sys");
+		for path in [
+			"enp3s0/device",
+			"veth1",
+			"br0/bridge",
+			"br0/brif/enp3s0",
+			"br0/brif/veth1",
+			"docker0/bridge",
+			"docker0/brif/veth1",
+			"virbr0/bridge",
+		] {
+			std::fs::create_dir_all(sys.path().join(path)).expect("made");
+		}
+		let link = |name| bridge_link_in(sys.path(), name);
+		assert_eq!(link("br0"), Link::Other);
+		assert_eq!(link("enp3s0"), Link::Other);
+		assert_eq!(link("docker0"), Link::VirtualBridge);
+		assert_eq!(link("virbr0"), Link::VirtualBridge);
 	}
 }

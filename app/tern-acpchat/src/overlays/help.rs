@@ -8,6 +8,7 @@ use tern_sdk::{Key, Node, ui};
 use crate::{
 	msg::Msg,
 	overlay::{Action, Button, Overlay, Step, actions_row},
+	overlays::completion::Command,
 };
 
 /// The help sheet's key.
@@ -52,8 +53,8 @@ const HOTKEYS: &[Group] = &[
 
 /// The help sheet.
 pub struct Help {
-	/// Local commands, then the agent's: `(name, description)`.
-	commands: Vec<(String, String)>,
+	/// Local commands, then the agent's.
+	commands: Vec<Command>,
 	/// The agent's name, heading its commands.
 	agent:    String,
 	/// How many of `commands` are local.
@@ -62,7 +63,7 @@ pub struct Help {
 
 impl Help {
 	/// The sheet listing `local` commands and `agent`'s.
-	pub fn new(local: Vec<(String, String)>, agent: &str, theirs: Vec<(String, String)>) -> Self {
+	pub fn new(local: Vec<Command>, agent: &str, theirs: Vec<Command>) -> Self {
 		let count = local.len();
 		let mut commands = local;
 		commands.extend(theirs);
@@ -117,10 +118,10 @@ impl Overlay for Help {
 				let rows = list
 					.iter()
 					.enumerate()
-					.map(|(i, (name, text))| {
+					.map(|(i, Command { name, about, .. })| {
 						json!({
 							"id": i.to_string(),
-							"cells": {"keys": [{"s": "", "t": format!("/{name}")}], "action": [{"t": text}]},
+							"cells": {"keys": [{"s": "", "t": format!("/{name}")}], "action": [{"t": about}]},
 						})
 					})
 					.collect();

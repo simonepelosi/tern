@@ -311,7 +311,7 @@ pub struct Launched {
 	/// What its first tab runs (`tern -e COMMAND`).
 	pub command: Option<String>,
 	/// `tern FILE[:LINE[:COL]]`: the file, opened in a tab of its own.
-	pub file:    Option<(std::path::PathBuf, Option<u32>, Option<u32>)>,
+	pub file:    Option<(std::path::PathBuf, Option<stencil_code::LineRange>, Option<u32>)>,
 }
 
 /// A window's entry among the open windows, gone with the window.
@@ -604,7 +604,8 @@ pub(super) fn carry(app: &mut Tern) {
 	super::account::attach(app, bus.waker(Capability::Account));
 	super::update::start(app, bus.waker(Capability::Update));
 	if let Some(access) = super::account::access(app) {
-		crate::report::start(access.clone());
+		let reports = access.clone();
+		crate::report::start(move || reports.token(crate::report::TOKEN_WAIT).ok());
 		crate::crash::start(access);
 	}
 	super::managed::start(app, &bus.waker(Capability::Managed));
@@ -643,8 +644,11 @@ fn dock_badge(app: &Tern) -> Option<usize> {
 	let mut panes = smallvec::SmallVec::<[u64; 8]>::new();
 	if enabled {
 		panes.extend(app.session.inbox.entries().iter().filter_map(|entry| {
-			matches!(entry.kind(), Kind::StatusWait | Kind::Finished | Kind::Failed)
-				.then_some(entry.pane)
+			matches!(
+				entry.kind(),
+				Kind::StatusWait | Kind::PasswordWait | Kind::Finished | Kind::Failed
+			)
+			.then_some(entry.pane)
 		}));
 		panes.sort_unstable();
 		panes.dedup();
@@ -1698,7 +1702,8 @@ mod tests {
 		assert_eq!(dock_badge(&app), None, "off by default");
 		app.session.settings.agents.dock_badge = true;
 		assert_eq!(dock_badge(&app), Some(2), "each unread pane counts once");
-		app.session.resolve_status_wait(first);
+		app.session
+			.resolve_wait(first, crate::inbox::Kind::StatusWait);
 		assert_eq!(dock_badge(&app), None, "the first pane still has an unread turn");
 		let finished = app
 			.session
@@ -1715,7 +1720,8 @@ mod tests {
 		assert_eq!(dock_badge(&app), Some(0), "reading clears the last unread turn");
 		app.session.record_status_wait(first, None);
 		assert_eq!(dock_badge(&app), Some(1));
-		app.session.resolve_status_wait(first);
+		app.session
+			.resolve_wait(first, crate::inbox::Kind::StatusWait);
 		assert_eq!(dock_badge(&app), Some(0), "resolving the only request clears the badge");
 	}
 

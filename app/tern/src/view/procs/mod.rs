@@ -54,9 +54,15 @@
 //! the row's page and a row swiped left rests open on Quit and Force.
 
 pub(crate) mod cap;
+#[cfg(all(native, windows))]
+mod icons;
 pub(crate) mod table;
 pub(crate) mod units;
 
+#[cfg(all(native, windows))]
+use std::collections::HashSet;
+#[cfg(all(native, windows))]
+use std::path::{Path, PathBuf};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use serde_json::{Value as Json, json};
@@ -154,23 +160,28 @@ pub struct Procs {
 	/// The sample `procs sample` waits for the focused block to show.
 	#[cfg(native)]
 	awaited:      u64,
+	/// Native application icons cached across mounts (`exe -> ImageKey`).
+	#[cfg(all(native, windows))]
+	icons:        icons::AppIcons,
 }
 
 impl Default for Procs {
 	fn default() -> Self {
 		Self {
-			wake:                   stencil_thread::Wake::Noop,
-			feeds:                  HashMap::new(),
-			interval:               2,
-			paused:                 false,
-			hidden:                 false,
-			kept:                   HashMap::new(),
-			models:                 cap::Models::default(),
-			standalones:            cap::Standalones::default(),
-			signal:                 tern_plugins::replica::cap::Signal::default(),
-			expiry_armed:           false,
+			wake: stencil_thread::Wake::Noop,
+			feeds: HashMap::new(),
+			interval: 2,
+			paused: false,
+			hidden: false,
+			kept: HashMap::new(),
+			models: cap::Models::default(),
+			standalones: cap::Standalones::default(),
+			signal: tern_plugins::replica::cap::Signal::default(),
+			expiry_armed: false,
 			#[cfg(native)]
-			awaited:                0,
+			awaited: 0,
+			#[cfg(all(native, windows))]
+			icons: icons::AppIcons::default(),
 		}
 	}
 }
@@ -198,6 +209,8 @@ impl Procs {
 				live.set_wake(wake.clone());
 			}
 		}
+		#[cfg(all(native, windows))]
+		self.icons.set_wake(wake.clone());
 		self.wake = wake;
 	}
 
@@ -538,37 +551,40 @@ struct ProcsMirror {
 /// commands.
 pub struct ProcsView {
 	/// The block.
-	id:        u64,
+	id:            u64,
 	/// The pane body the renderer fills.
-	body:      NodeId,
+	body:          NodeId,
 	/// The raw snapshot and `ui.vlist` index a native renderer reads; a
 	/// browser's renderer reads its daemon's ([`cap::Hosted`]).
-	shared:    Rc<RefCell<Shared>>,
+	shared:        Rc<RefCell<Shared>>,
 	/// The Luau renderer (`None` when it failed to mount): held for the
 	/// mount's lifetime, dropping it ends its VM.
-	renderer:  Option<super::bundled::BundledView>,
+	renderer:      Option<super::bundled::BundledView>,
 	/// Tells a native renderer the snapshot or settings changed.
-	signal:    tern_plugins::replica::cap::Signal,
+	signal:        tern_plugins::replica::cap::Signal,
 	/// What the renderer sent its window, waiting for the window's thread
 	/// ([`effect`]).
-	effects:   Rc<RefCell<Vec<(String, String)>>>,
+	effects:       Rc<RefCell<Vec<(String, String)>>>,
 	/// Latest state synced by `ui.luau` (`ui.publish.sync(...)`).
-	mirror:    Rc<RefCell<ProcsMirror>>,
+	mirror:        Rc<RefCell<ProcsMirror>>,
 	/// The settings the renderer last had.
-	settled:   Option<cap::Settings>,
+	settled:       Option<cap::Settings>,
 	/// Backs pressed over its process page ([`cap::Settings::pops`]).
-	pops:      u64,
+	pops:          u64,
 	/// The filter the window set last, and how many it set
 	/// ([`cap::Settings::filter`]).
-	filter:    (u64, String),
+	filter:        (u64, String),
 	/// The process whose page the renderer pushed, and its name (the
 	/// phone's top bar says "Processes" over it).
-	page:      Option<(u32, String)>,
+	page:          Option<(u32, String)>,
 	/// The view's and the snapshot's revisions the renderer last heard of.
-	published: (u64, u64),
+	published:     (u64, u64),
 	/// The first of the renderer's label probes whose sizes are watched
 	/// ([`watch_labels`]).
-	probe:     Option<NodeId>,
+	probe:         Option<NodeId>,
+	/// Extracted app icon tokens already granted to this renderer instance.
+	#[cfg(all(native, windows))]
+	granted_icons: HashMap<PathBuf, String>,
 }
 
 /// What [`FACTORY`]'s `prepare` hands a mount: the block's model, which
@@ -641,6 +657,8 @@ fn mount(
 ) -> ProcsView {
 	let Prepared { shared, wake, feel } = prepared;
 	shared.borrow_mut().wake = wake.clone();
+	#[cfg(all(native, windows))]
+	shared.borrow_mut().clear_app_icons();
 	let signal = tern_plugins::replica::cap::Signal::default();
 	// This block's own `procs` alone, leased under an explicit `Access`: not
 	// the window's registry, which would let it reach another block's processes.
@@ -706,6 +724,8 @@ fn mount(
 		page: None,
 		published: (0, 0),
 		probe: None,
+		#[cfg(all(native, windows))]
+		granted_icons: HashMap::new(),
 	}
 }
 
@@ -999,6 +1019,22 @@ fn sync_view(app: &mut Tern, id: u64) {
 		return;
 	}
 	let feed = procs.feeds.get(&hosts::host_of(id));
+	#[cfg(all(native, windows))]
+	if hosts::on_this_machine(hosts::host_of(id)) {
+		if let Some(renderer) = &view.renderer {
+			sync_view_app_icons(
+				ui,
+				&mut procs.icons,
+				feed.and_then(|f| f.snapshot.as_deref()),
+				&mut view.granted_icons,
+				&view.shared,
+				&mut |ui, token, key| renderer.grant_image(ui, token, key),
+				&mut |ui, token| renderer.revoke_image(ui, token),
+			);
+		} else {
+			procs.icons.poll(ui);
+		}
+	}
 	let revisions = {
 		let mut s = view.shared.borrow_mut();
 		s.apply(settings.clone());
@@ -1568,16 +1604,89 @@ impl Rated {
 	}
 }
 
+/// Polls background icon extraction, observes active executables, revokes
+/// evicted/stale grants first, and grants ready application icons to `shared`.
+#[cfg(all(native, windows))]
+pub(in crate::view::procs) fn sync_view_app_icons(
+	ui: &mut Document,
+	icons: &mut icons::AppIcons,
+	snap: Option<&stencil_procs::Snapshot>,
+	granted: &mut HashMap<PathBuf, String>,
+	shared: &Rc<RefCell<Shared>>,
+	grant: &mut dyn FnMut(&mut Document, String, stencil_ui::ImageKey) -> Result<(), String>,
+	revoke: &mut dyn FnMut(&mut Document, &str),
+) {
+	icons.poll(ui);
+	let Some(snap) = snap else {
+		return;
+	};
+	// Catalogued programs show their own tile, so they take no cache slot.
+	let active: HashSet<&Path> = snap
+		.procs
+		.iter()
+		.filter(|p| {
+			crate::program::Program::of_process(&p.name, &p.cmd) == crate::program::Program::Other
+		})
+		.filter_map(|p| p.exe.as_deref())
+		.collect();
+	icons.observe_and_request(ui, &active);
+
+	let stale: Vec<PathBuf> = granted
+		.iter()
+		.filter(|(exe, tok)| {
+			icons
+				.get(exe)
+				.is_none_or(|(cur_tok, _)| cur_tok != tok.as_str())
+		})
+		.map(|(exe, _)| exe.clone())
+		.collect();
+	let mut revoked = Vec::new();
+	for exe in stale {
+		if let Some(tok) = granted.remove(&exe) {
+			revoke(ui, &tok);
+			revoked.push(exe);
+		}
+	}
+
+	let mut newly_granted = Vec::new();
+	for &exe in &active {
+		if granted.contains_key(exe) {
+			continue;
+		}
+		if let Some((token, img_key)) = icons.get(exe)
+			&& grant(ui, token.to_owned(), img_key).is_ok()
+		{
+			let owned = exe.to_path_buf();
+			granted.insert(owned.clone(), token.to_owned());
+			newly_granted.push((owned, token.to_owned()));
+		}
+	}
+
+	if !revoked.is_empty() || !newly_granted.is_empty() {
+		let mut s = shared.borrow_mut();
+		for exe in revoked {
+			s.remove_app_icon(&exe);
+		}
+		for (exe, token) in newly_granted {
+			s.set_app_icon(exe, token);
+		}
+	}
+}
+
 /// A sample or signal result, or a standalone lease opening or closing.
 pub(super) fn subscribe(app: &mut Tern, owner: NodeId) {
 	app.subscribe(owner, &[Capability::Procs], |app| {
+		#[cfg(all(native, windows))]
+		let icons_fresh = app.procs.icons.poll(&mut app.ui);
+		#[cfg(not(all(native, windows)))]
+		let icons_fresh = false;
 		let standalone = app
 			.procs
 			.standalones
 			.borrow()
 			.iter()
 			.any(|s| s.model.strong_count() == 0 || !app.procs.feeds.contains_key(&s.host));
-		if standalone || app.procs.feeds.values().any(Feed::fresh) {
+		if standalone || icons_fresh || app.procs.feeds.values().any(Feed::fresh) {
 			sync(app);
 		}
 	});

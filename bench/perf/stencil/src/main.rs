@@ -205,24 +205,35 @@ pub struct Bench {
 	unthrottled: Option<Unthrottled>,
 	/// Where the run is.
 	phase:       Phase,
+	/// `first_frame` was printed.
+	announced:   bool,
 }
 
 impl Bench {
+	/// Prints `first_frame` in the first callback after the launch turned
+	/// interactive; whether it was printed.
+	fn announce(&mut self) -> bool {
+		if !self.announced && !self.headless && perf::interactive() {
+			self.announced = true;
+			// The window's own size and scale, as its last resize gave
+			// them to the document.
+			emit(&json!({
+				"ev": "first_frame",
+				"scale": self.ui.scale,
+				"width": self.ui.viewport.w,
+				"height": self.ui.viewport.h,
+			}));
+		}
+		self.announced
+	}
+
 	/// Advances the run at callback time `at`; whether to draw the next frame.
 	fn run(&mut self, at: Instant) -> bool {
+		if !self.announce() {
+			return true;
+		}
 		match &mut self.phase {
 			Phase::Launching => {
-				if !perf::interactive() {
-					return true;
-				}
-				// The window's own size and scale, as its last resize gave
-				// them to the document.
-				emit(&json!({
-					"ev": "first_frame",
-					"scale": self.ui.scale,
-					"width": self.ui.viewport.w,
-					"height": self.ui.viewport.h,
-				}));
 				if self.case == Case::Startup {
 					let until = self.ui.now + self.idle_ms;
 					self.ui.wake_at(until);
@@ -284,6 +295,11 @@ impl Doc for Bench {
 
 	fn gpu(&mut self) -> Option<&mut dyn GpuPolicy> {
 		self.unthrottled.as_mut().map(|u| u as &mut dyn GpuPolicy)
+	}
+
+	/// A wake: the launch may turn interactive on one, before the next frame.
+	fn refresh(&mut self) {
+		self.announce();
 	}
 
 	/// The frame callback: once per produced frame while the run asks for
@@ -691,5 +707,6 @@ fn boot(args: &[String], mode: Mode) -> Result<Bench, String> {
 		headless: mode == Mode::Headless,
 		unthrottled: args.unthrottled.then_some(Unthrottled),
 		phase: Phase::Launching,
+		announced: false,
 	})
 }

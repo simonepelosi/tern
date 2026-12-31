@@ -7,9 +7,9 @@ use stencil_kit::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use stencil_kit::{Switch, SwitchAction};
-#[cfg(desktop)]
-use stencil_ui::Event;
 use stencil_ui::{Document, Modifiers, NodeId, Tag, ui};
+#[cfg(native)]
+use stencil_ui::{Event, EventKind, Key};
 use tern_icons::Icon;
 
 #[cfg(native)]
@@ -64,10 +64,71 @@ fn data_choices(s: &settings::Settings) -> impl Iterator<Item = BrowserData> + '
 		.chain(s.browser_profiles.iter().cloned().map(BrowserData::Profile))
 }
 
+/// The Proxy row: the proxy this machine's pages load through, as typed
+/// (empty: the system's). It takes effect with ↵ or on leaving the field,
+/// not as it is typed, since every page loads again through another proxy;
+/// while it reads as none, its hint says so and the last one holds.
+#[cfg(native)]
+fn browser_proxy(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, sec: NodeId) {
+	let label = tr!("prefs.pages.browser_proxy");
+	let hint = format!(
+		"{} {}",
+		tr!("prefs.pages.browser_proxy_hint"),
+		tr!("prefs.pages.browser_proxy_note")
+	);
+	let ctl = row(doc, prefs, sec, &label, &hint);
+	if prefs.stacked(doc) {
+		stack(doc, ctl);
+	}
+	let input = doc.create(Tag::Input);
+	doc.append(ctl, input);
+	ui!(patch doc, input =>
+		<input class="pf-in" dir="ltr" placeholder="http://127.0.0.1:7890" autocomplete="off"
+			spellcheck="false" aria-label={label.into_owned()}/>
+	);
+	if let Some(proxy) = &model.settings.browser_proxy {
+		doc.set_input_value(input, &proxy.to_string());
+	}
+	let take = move |doc: &mut Document| {
+		let typed = doc.input_value(input).trim().to_owned();
+		let read = if typed.is_empty() {
+			Some(None)
+		} else {
+			typed.parse::<settings::BrowserProxy>().ok().map(Some)
+		};
+		let hint = if read.is_some() {
+			tr!("prefs.pages.browser_proxy_hint")
+		} else {
+			tr!("prefs.pages.browser_proxy_unread")
+		};
+		super::appearance::set_hint(doc, input, &hint);
+		let Some(proxy) = read else {
+			return;
+		};
+		let changed = super::with_model(doc, prefs, |m| {
+			let changed = m.settings.browser_proxy != proxy;
+			m.settings.browser_proxy = proxy;
+			changed
+		});
+		if changed {
+			stencil_kit::prefs::save_with::<TernPrefsModel>(doc, prefs, At::Client);
+		}
+	};
+	doc.on_event(input, EventKind::KeyDown, move |doc, ev: &mut Event| {
+		if ev.key == Some(Key::Enter) {
+			ev.prevent();
+			take(doc);
+		}
+	});
+	doc.on_event(input, EventKind::Blur, move |doc, _| take(doc));
+}
+
 /// The Browser section: whether Open in default browser closes the block,
-/// and (macOS and Linux) the website data store new browser blocks and the
-/// pages agents open start in, and the profiles the user made, each deleted
-/// (with its data) after asking ([`crate::view::ask::delete_profile`]).
+/// the proxy pages load through (where the engine takes one,
+/// [`stencil_platform::webview_proxies`]), and (macOS and Linux) the
+/// website data store new browser blocks and the pages agents open start in,
+/// and the profiles the user made, each deleted (with its data) after asking
+/// ([`crate::view::ask::delete_profile`]).
 fn browser(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.pages.browser"));
 	switch(
@@ -80,6 +141,22 @@ fn browser(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		|s| s.browser_close_on_open,
 		|s, v| s.browser_close_on_open = v,
 	);
+	#[cfg(native)]
+	if stencil_platform::webview_proxies() {
+		browser_proxy(doc, prefs, model, sec);
+	}
+	if stencil_platform::webview_pinch_to_page() {
+		switch(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.pages.browser_pinch_to_page"),
+			&stencil_i18n::tr!("prefs.pages.browser_pinch_to_page_hint"),
+			|s| s.browser_pinch_to_page,
+			|s, v| s.browser_pinch_to_page = v,
+		);
+	}
 	if !crate::view::webdata::STORES {
 		return;
 	}
@@ -338,6 +415,7 @@ pub fn general(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel
 		&stencil_i18n::tr!("prefs.pages.right_click_hint"),
 		&[
 			(settings::RightClick::Paste, &stencil_i18n::tr!("prefs.pages.paste")),
+			(settings::RightClick::CopyOrPaste, &stencil_i18n::tr!("prefs.pages.copy_or_paste")),
 			(settings::RightClick::ContextMenu, &stencil_i18n::tr!("prefs.pages.context_menu")),
 		],
 		|s| s.right_click,
@@ -375,6 +453,7 @@ pub fn general(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel
 		),
 		&[
 			(LinkTarget::Tern, &stencil_i18n::tr!("prefs.pages.tern")),
+			(LinkTarget::Localhost, &stencil_i18n::tr!("prefs.pages.tern_for_localhost")),
 			(LinkTarget::Browser, &stencil_i18n::tr!("prefs.pages.default_browser")),
 		],
 		|s| s.link_target,
@@ -408,26 +487,31 @@ pub fn general(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel
 	}
 }
 
-/// General › Tabs and splits › Start folder: this machine's folder for
-/// windows, sessions and tabs with nothing to inherit
-/// ([`settings::Settings::start_folder`]), a field with the path picker's
-/// drop-down of folders; on the phone's stacked sheet, a text row pushing
-/// its editor, which suggests folders ([`super::phone::suggest`]).
+/// General › Tabs and splits › Global start folder: the host's default folder
+/// ([`settings::Settings::start_folder`]). The desktop build also uses
+/// its existing text editor when running with stacked settings.
 #[cfg(desktop)]
 fn start_folder(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel, sec: NodeId) {
 	use crate::view::git::pathpick;
 
-	let hint = stencil_i18n::tr!(
-		"prefs.pages.where_new_windows_and_sessions_on_host",
-		host = hosts::this_machine().as_ref()
-	);
+	let remote_host = model.remote_host;
+	let host = remote_host.and_then(|id| model.hosts.iter().find(|host| host.id == id));
+
+	let host = if let Some(host) = host {
+		std::borrow::Cow::Borrowed(host.name.as_str())
+	} else {
+		hosts::this_machine()
+	};
+	let hint =
+		stencil_i18n::tr!("prefs.pages.where_new_windows_and_sessions_on_host", host = host.as_ref());
+	let label = stencil_i18n::tr!("prefs.pages.global_start_folder");
 	if prefs.stacked(doc) {
 		text(
 			doc,
 			prefs,
 			model,
 			sec,
-			&stencil_i18n::tr!("prefs.pages.start_folder"),
+			&label,
 			&hint,
 			"~",
 			|s| s.start_folder.clone(),
@@ -435,21 +519,21 @@ fn start_folder(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 		);
 		return;
 	}
-	let ctl =
-		super::path_row(doc, prefs, sec, &stencil_i18n::tr!("prefs.pages.start_folder"), &hint);
+	let ctl = super::path_row(doc, prefs, sec, &label, &hint);
 	let at = super::remote::place_key(doc, prefs, model, ctl, "start_folder");
 	let value = super::remote::settings(model, at).start_folder.clone();
-	let remote_host = model.remote_host;
 	crate::view::defer(doc, move |app| {
 		if !app.ui.contains(ctl) {
 			return;
 		}
 		// The host's folders, through its daemon, for a remote host's.
 		let source = match (at, remote_host) {
-			(At::Host, Some(host)) => app
-				.session
-				.files_client(host)
-				.map_or_default(crate::browse::Source::Remote),
+			(At::Host, Some(host)) => {
+				let Some(client) = app.session.files_client(host) else {
+					return;
+				};
+				crate::browse::Source::Remote(client)
+			},
 			_ => crate::browse::Source::Local,
 		};
 		let opts = pathpick::Opts {
@@ -758,6 +842,32 @@ pub fn terminal(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 		|s| s.scrollbar,
 		|s, v| s.scrollbar = v,
 	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.pages.sidebar_swipes"),
+		&stencil_i18n::tr!("prefs.pages.sidebar_swipes_hint"),
+		|s| s.sidebar_swipes,
+		|s, v| s.sidebar_swipes = v,
+	);
+
+	segmented(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.pages.terminal_bidi"),
+		&stencil_i18n::tr!("prefs.pages.when_terminals_reorder_right_to_left_text_automatic"),
+		&[
+			(settings::TerminalBidi::Auto, &stencil_i18n::tr!("prefs.pages.automatic")),
+			(settings::TerminalBidi::Always, &stencil_i18n::tr!("prefs.pages.always")),
+			(settings::TerminalBidi::Off, &stencil_i18n::tr!("prefs.pages.off")),
+		],
+		|s| s.terminal_bidi,
+		|s, v| s.terminal_bidi = v,
+	);
 	// Only macOS and Linux trackpads report three fingers moving.
 	if cfg!(any(target_os = "macos", target_os = "linux")) {
 		switch(
@@ -812,6 +922,21 @@ pub fn terminal(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 		|s| i64::try_from(s.scrollback_lines).unwrap_or(i64::MAX),
 		|s, v| s.scrollback_lines = usize::try_from(v).unwrap_or(profile::SCROLLBACK_LINES),
 		Steps::new(1_000, 10_000_000, 10_000).unit(stencil_i18n::tr!("prefs.units.lines")),
+	);
+	#[cfg(hosts)]
+	segmented(
+		doc,
+		prefs,
+		model,
+		sec,
+		&tr!("prefs.pages.open_scrollback_in"),
+		&tr!("prefs.pages.open_scrollback_in_hint"),
+		&[
+			(settings::ScrollbackTarget::Tern, &tr!("prefs.pages.tern")),
+			(settings::ScrollbackTarget::External, &tr!("prefs.git.external_editor")),
+		],
+		|s| s.scrollback_target,
+		|s, v| s.scrollback_target = v,
 	);
 
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.pages.programs"));
@@ -1164,6 +1289,17 @@ pub fn sessions(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 		],
 		|s| s.confirm_close,
 		|s, v| s.confirm_close = v,
+	);
+	#[cfg(desktop)]
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.pages.confirm_before_quitting"),
+		&stencil_i18n::tr!("prefs.pages.confirm_before_quitting_hint"),
+		|s| s.confirm_quit,
+		|s, v| s.confirm_quit = v,
 	);
 	switch(
 		doc,
@@ -1642,4 +1778,64 @@ pub(super) fn copy(app: &mut Tern, text: &str) {
 	app.session.out.copy(text.to_owned());
 	stencil_kit::toast(&mut app.ui, &stencil_i18n::tr!("prefs.pages.copied"), text);
 	app.render();
+}
+
+#[cfg(test)]
+mod tests {
+	use stencil_ui::InputEvent;
+
+	use super::*;
+	use crate::{session::Session, settings::Settings, view::prefs};
+
+	/// The proxy waits for ↵ or the field's end (the page closing over it
+	/// included), and a text that is none leaves the one there was.
+	#[test]
+	fn a_typed_proxy_applies_once_done_and_only_when_it_reads() {
+		if !stencil_platform::webview_proxies() {
+			return;
+		}
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		prefs::open(&mut app, Some(prefs::Page::General));
+		app.render();
+		app.drain_deferred();
+		let fields = app
+			.ui
+			.query_all("input[aria-label='Proxy']")
+			.expect("a selector");
+		let &[field] = &fields[..] else {
+			panic!("one Proxy field, not {}", fields.len());
+		};
+		let saved = |app: &Tern| {
+			app.session
+				.settings
+				.browser_proxy
+				.as_ref()
+				.map(ToString::to_string)
+		};
+		let write = |app: &mut Tern, text: &str| {
+			app.ui.focus(field);
+			app.ui.set_input_value(field, "");
+			app.ui.handle_input(InputEvent::Text(text.to_owned()));
+			app.drain_deferred();
+		};
+		write(&mut app, "127.0.0.1:7890");
+		assert_eq!(saved(&app), None, "still typing");
+		app.ui.handle_input(InputEvent::KeyDown {
+			key:      Key::Enter,
+			mods:     Modifiers::default(),
+			repeat:   false,
+			physical: Default::default(),
+		});
+		app.drain_deferred();
+		assert_eq!(saved(&app).as_deref(), Some("http://127.0.0.1:7890"));
+		write(&mut app, "socks4://127.0.0.1:1080");
+		app.ui.blur();
+		app.drain_deferred();
+		assert_eq!(saved(&app).as_deref(), Some("http://127.0.0.1:7890"), "no proxy it takes");
+		write(&mut app, "");
+		prefs::close(&mut app);
+		assert_eq!(saved(&app), None, "cleared as the page closed");
+	}
 }

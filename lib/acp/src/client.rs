@@ -104,6 +104,13 @@ pub enum Event {
 		/// What happened to it.
 		update:     ext::Subagent,
 	},
+	/// `cursor_update`: a position `session_id` can be forked at.
+	Cursor {
+		/// The session it is in.
+		session_id: acp::SessionId,
+		/// The position.
+		cursor:     ext::Cursor,
+	},
 	/// The answer to a [`Client::request`].
 	Answer {
 		/// The id [`Client::request`] returned.
@@ -342,20 +349,29 @@ fn notification(method: String, params: Value) -> Option<Event> {
 	}
 }
 
-/// The event for a `session/update`: adapter-private subagent updates first
-/// (the schema's own `subagent_update` has another tag), then the schema's;
-/// `None` for updates that do not parse.
+/// The event for a `session/update`: adapter-private subagent updates (the
+/// schema's own `subagent_update` has another tag) and session cursors first,
+/// then the schema's; `None` for updates that do not parse.
 fn update(params: &Value) -> Option<Event> {
 	if let Some(update) = params.get("update")
-		&& let Some(tag @ (ext::SUBAGENT_SPAWNED | ext::SUBAGENT_STATE)) =
+		&& let Some(tag @ (ext::SUBAGENT_SPAWNED | ext::SUBAGENT_STATE | ext::CURSOR_UPDATE)) =
 			update.get("sessionUpdate").and_then(Value::as_str)
 	{
-		let session = params.get("sessionId").and_then(Value::as_str);
-		if let (Some(session), Some(update)) = (session, ext::Subagent::parse(update)) {
-			return Some(Event::Subagent { session_id: acp::SessionId::new(session), update });
+		let event = params
+			.get("sessionId")
+			.and_then(Value::as_str)
+			.and_then(|session| {
+				let session_id = acp::SessionId::new(session);
+				if tag == ext::CURSOR_UPDATE {
+					ext::Cursor::parse(update).map(|cursor| Event::Cursor { session_id, cursor })
+				} else {
+					ext::Subagent::parse(update).map(|update| Event::Subagent { session_id, update })
+				}
+			});
+		if event.is_none() {
+			tracing::debug!(tag, "dropped a session update Tern can't use");
 		}
-		tracing::debug!(tag, "dropped a malformed subagent update");
-		return None;
+		return event;
 	}
 	match acp::SessionNotification::deserialize(params) {
 		Ok(update) => Some(Event::Update(update)),
@@ -641,6 +657,37 @@ mod tests {
 				"subagentSessionId": "a7f3c2", "state": "running" } }),
 		);
 		assert!(unknown.is_none());
+	}
+
+	#[test]
+	fn cursors_arrive_only_where_a_fork_can_start() {
+		let cursor = |capabilities: Value, anchor: Value| {
+			let update = json!({ "sessionUpdate": "cursor_update", "cursorId": "before:7f",
+				"capabilities": capabilities, "anchor": anchor });
+			match event("session/update", json!({ "sessionId": "sess_01", "update": update })) {
+				Some(Event::Cursor { session_id, cursor }) => {
+					assert_eq!(&*session_id.0, "sess_01");
+					Some(cursor)
+				},
+				None => None,
+				_ => panic!("not a cursor"),
+			}
+		};
+		let user = json!({ "type": "user_message", "messageId": "u2", "position": "before" });
+		let call = json!({ "type": "tool_call", "toolCallId": "toolu_01", "position": "after" });
+		for (anchor, at) in [
+			(&user, ext::Anchor::BeforeUser("u2".to_owned())),
+			(&call, ext::Anchor::AfterTool("toolu_01".to_owned())),
+		] {
+			let id = "before:7f".to_owned();
+			let parsed = cursor(json!({ "fork": {}, "rewind": {} }), anchor.clone());
+			assert_eq!(parsed, Some(ext::Cursor { id, at }));
+		}
+		// Withdrawn, no fork point, and a place that isn't known.
+		assert_eq!(cursor(Value::Null, user.clone()), None);
+		assert_eq!(cursor(json!({ "rewind": {} }), user), None);
+		let plan = json!({ "type": "plan", "position": "after" });
+		assert_eq!(cursor(json!({ "fork": {} }), plan), None);
 	}
 
 	#[test]

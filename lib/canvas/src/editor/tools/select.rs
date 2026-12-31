@@ -4,18 +4,21 @@
 //! an arrow or line end, a line's point or the add handle between two (which
 //! inserts a point there), an arrow's bend handle or its label (which slides
 //! along it), a resize or rotate handle, a mouse's rotate zone outside a
-//! corner, a shape (locked
-//! ones are skipped; an unentered group's children select the group), the
-//! inside of the selection box (moves the whole selection), empty canvas
-//! (marquee, or a lasso with ⌥). ⌘ or ⌃ presses the shape itself inside
-//! its group. A click that never drags selects: Shift toggles, a click on
-//! a selected group enters it and selects the child there, a click on the
-//! selected text box edits it, a click off the shapes selects the
-//! smallest hollow shape around it or else clears the selection and
-//! leaves the entered group. A double click on a line's point removes it.
-//! A double click on an image crops it; in crop
-//! mode presses work the crop box and the picture instead
-//! ([`crate::editor::crop`]).
+//! corner, a shape (locked ones are skipped; an unentered group's children
+//! select the group), the inside of the selection box (moves the whole
+//! selection), empty canvas (marquee, or a lasso with ⌥).
+//!
+//! A click that never drags selects. Shift toggles at the current group
+//! level; Ctrl (⌘ on Apple) toggles the shape itself inside its group.
+//! With Ctrl (⌘ on Apple) held, a second click toggles again instead of
+//! editing text, cropping an image or removing a line point.
+//!
+//! A plain click on a selected group enters it and selects the child there.
+//! Clicking a selected text box edits it. Clicking off the shapes selects
+//! the smallest hollow shape around the click or else clears the selection
+//! and leaves the entered group. A double click on a line's point removes
+//! it. A double click on an image crops it; in crop mode presses work the
+//! crop box and the picture instead ([`crate::editor::crop`]).
 //!
 //! A mouse also rotates from just outside the box's corners, as in tldraw:
 //! the rotate cursor shows there, turned to the corner and the box.
@@ -156,7 +159,7 @@ enum Press {
 enum Click {
 	/// Nothing more: the press selected it.
 	Keep,
-	/// Removes it (Shift on a selected one).
+	/// Toggles it on release, so a drag can still move the selection.
 	Toggle,
 	/// Selects it alone (it was one of several).
 	Narrow,
@@ -245,9 +248,11 @@ enum State {
 	Idle,
 	/// Pressed, not yet dragging.
 	Pointing {
-		at:    DVec2,
-		page:  DVec2,
-		press: Press,
+		at:      DVec2,
+		page:    DVec2,
+		press:   Press,
+		/// Ctrl (⌘ on Apple) held at press, not the live drag modifier.
+		primary: bool,
 	},
 	/// A finger moving the page (it pressed empty canvas).
 	Pan,
@@ -455,6 +460,31 @@ impl Select {
 			.collect()
 	}
 
+	/// A new pick replaces any selected groups around it or children
+	/// inside it. Ctrl can cross group boundaries; stay in a group only
+	/// when all the picks belong to it.
+	fn toggle(core: &mut Core, id: Id, primary: bool) {
+		let mut sel = std::mem::take(&mut core.selection);
+		if let Some(i) = sel.iter().position(|&s| s == id) {
+			sel.remove(i);
+		} else if let Some(shape) = core.doc.shape(id) {
+			for group in core.ancestors(id) {
+				sel.retain(|&s| s != group);
+			}
+			if matches!(shape.kind, Kind::Group) {
+				sel.retain(|&s| !core.ancestors(s).any(|a| a == id));
+			}
+			sel.push(id);
+		}
+		if primary {
+			core.focus = sel
+				.first()
+				.and_then(|&s| core.parent(s))
+				.filter(|&group| sel.iter().all(|&s| core.parent(s) == Some(group)));
+		}
+		core.selection = sel;
+	}
+
 	/// A press past the threshold becomes a drag.
 	fn begin(&mut self, core: &mut Core, start: DVec2, press: Press) {
 		self.state = match press {
@@ -516,6 +546,14 @@ impl Select {
 				None => State::Idle,
 			},
 			Press::Shape { .. } | Press::Area => {
+				// Ctrl-click adds on release, but Ctrl-drag on an unselected
+				// shape still moves just that shape without snapping.
+				if let Press::Shape { id, click: Click::Toggle } = press
+					&& !core.selection.contains(&id)
+				{
+					core.focus = core.parent(id);
+					core.set_selection(vec![id]);
+				}
 				// ⌥-drag moves copies, left where the originals were.
 				let copied = if self.mods.alt {
 					Self::copy(core)
@@ -1279,7 +1317,8 @@ impl Gesture for Select {
 			// goes on as usual).
 			let grip = (p.clicks < 2).then(|| crop::grip_at(core, p.pos)).flatten();
 			if let Some(grip) = grip {
-				self.state = State::Pointing { at: p.pos, page, press: Press::Crop(grip) };
+				self.state =
+					State::Pointing { at: p.pos, page, press: Press::Crop(grip), primary: false };
 				return;
 			}
 			crop::end(core);
@@ -1288,7 +1327,8 @@ impl Gesture for Select {
 				return;
 			}
 		}
-		if p.clicks >= 2 && !self.lasso {
+		let primary = p.mods.primary && !self.lasso;
+		if p.clicks >= 2 && !self.lasso && !p.mods.primary {
 			let handled = match Self::handle_at(core, p.pos, p.device) {
 				Some(Handle::Resize(5 | 7)) => Self::unwrap(core),
 				Some(Handle::Vertex(i)) => Self::remove_point(core, i),
@@ -1300,23 +1340,27 @@ impl Gesture for Select {
 			self.state = State::Idle;
 			return;
 		}
-		// ⌘ or ⌃ reaches into groups: the shape itself, not its group.
-		let hit = if p.mods.primary || p.mods.secondary {
-			core.leaf_at(page)
-		} else {
-			core.shape_at(page)
+		// ⌘ or ⌃ reaches into groups: the shape itself, not its group. A
+		// plain press on a shape picked that way keeps it, so a drag moves
+		// the picks rather than the group around one of them.
+		let hit = || {
+			let leaf = core.leaf_at(page)?;
+			let picked = !p.mods.shift && !self.lasso && core.selection.contains(&leaf);
+			Some(if p.mods.primary || p.mods.secondary || picked {
+				leaf
+			} else {
+				core.selectable(leaf)
+			})
 		};
 		let press = if let Some(h) = Self::handle_at(core, p.pos, p.device) {
 			Press::Handle(h)
-		} else if let Some(id) = hit.filter(|id| !self.lasso || core.selection.contains(id)) {
+		} else if let Some(id) = hit().filter(|id| !self.lasso || core.selection.contains(id)) {
 			let selected = core.selection.contains(&id);
-			let click = if p.mods.shift {
-				if !selected {
-					let mut sel = core.selection.clone();
-					sel.push(id);
-					core.set_selection(sel);
-				}
-				if selected { Click::Toggle } else { Click::Keep }
+			let click = if p.mods.shift && !selected {
+				Self::toggle(core, id, primary);
+				Click::Keep
+			} else if p.mods.shift || primary {
+				Click::Toggle
 			} else if !selected {
 				core.focus = core.parent(id);
 				core.set_selection(vec![id]);
@@ -1339,7 +1383,7 @@ impl Gesture for Select {
 		} else {
 			Press::Empty { lasso: self.lasso || p.mods.alt }
 		};
-		self.state = State::Pointing { at: p.pos, page, press };
+		self.state = State::Pointing { at: p.pos, page, press, primary };
 	}
 
 	fn moved(&mut self, core: &mut Core, input: Input<'_>) {
@@ -1378,7 +1422,7 @@ impl Gesture for Select {
 						.filter(|id| !core.selection.contains(id))
 				};
 			},
-			State::Pointing { at, page: start, press } => {
+			State::Pointing { at, page: start, press, .. } => {
 				let slop = f64::from(core.tuning.touch_slop);
 				let threshold = match press {
 					// A label is clicked twice to edit: it slides only on a
@@ -1451,17 +1495,12 @@ impl Gesture for Select {
 					core.set_selection(hit);
 				}
 			},
-			State::Pointing { press: Press::Shape { id, click }, .. } => match click {
-				Click::Toggle => {
-					let sel = core
-						.selection
-						.iter()
-						.copied()
-						.filter(|&s| s != id)
-						.collect();
-					core.set_selection(sel);
+			State::Pointing { press: Press::Shape { id, click }, primary, .. } => match click {
+				Click::Toggle => Self::toggle(core, id, primary),
+				Click::Narrow => {
+					core.focus = core.parent(id);
+					core.set_selection(vec![id]);
 				},
-				Click::Narrow => core.set_selection(vec![id]),
 				Click::Enter(child) => {
 					core.focus = Some(id);
 					core.set_selection(vec![child]);
@@ -1469,6 +1508,18 @@ impl Gesture for Select {
 				},
 				Click::Edit => core.begin_edit(id, false),
 				Click::Keep => {},
+			},
+			// Ctrl can also toggle a hollow interior or a shape beneath a
+			// handle (not the interior around one: a rotate handle lies in
+			// whatever encloses the selection). The handle still takes a drag.
+			State::Pointing { page, press, primary: true, .. } => {
+				let hit = match press {
+					Press::Handle(_) => core.leaf_at(page),
+					_ => core.hollow_leaf_at(page),
+				};
+				if let Some(id) = hit {
+					Self::toggle(core, id, true);
+				}
 			},
 			// A click off the shapes (inside the selection's box too) inside
 			// a hollow shape selects it (the smallest one there); elsewhere
@@ -1478,13 +1529,7 @@ impl Gesture for Select {
 				let hollow = core.hollow_at(page);
 				if self.mods.shift {
 					if let Some(id) = hollow {
-						let mut sel = core.selection.clone();
-						if let Some(i) = sel.iter().position(|&s| s == id) {
-							sel.remove(i);
-						} else {
-							sel.push(id);
-						}
-						core.set_selection(sel);
+						Self::toggle(core, id, false);
 					}
 				} else {
 					core.focus = hollow.and_then(|id| core.parent(id));
@@ -2098,6 +2143,90 @@ mod tests {
 		assert_eq!(core.focus, None);
 		let cmd = Modifiers { primary: true, ..Modifiers::default() };
 		click(&mut select, &mut core, with(cmd, mouse(150.0, 150.0, 2000.0)));
+		assert_eq!((core.selection.clone(), core.focus), (vec![a], Some(g)));
+	}
+
+	#[test]
+	fn primary_click_enters_a_nested_hollow_shape_and_toggles_it_from_its_edge() {
+		let mut core = core();
+		let a = rect(&mut core, 100.0, 100.0, 100.0, 100.0);
+		let b = solid(&mut core, 300.0, 100.0, 100.0, 100.0);
+		let inner = group(&mut core, &[a, b]);
+		let c = solid(&mut core, 500.0, 100.0, 100.0, 100.0);
+		group(&mut core, &[inner, c]);
+		let mut select = Select::default();
+		let primary = Modifiers { primary: true, ..Modifiers::default() };
+		feed(&mut select, &mut core, 'd', &with(primary, mouse(150.0, 150.0, 0.0)));
+		// Releasing Ctrl before the mouse doesn't turn the click into a plain
+		// one.
+		feed(&mut select, &mut core, 'u', &mouse(150.0, 150.0, 10.0));
+		assert_eq!(core.selection, [a]);
+		assert_eq!(core.focus, Some(inner));
+		let edge = with(primary, mouse(100.0, 150.0, 100.0));
+		drag(&mut select, &mut core, &[edge.clone(), edge]);
+		assert!(core.selection.is_empty());
+		assert_eq!(core.focus, None);
+	}
+
+	#[test]
+	fn primary_click_replaces_selected_ancestors_but_keeps_unrelated_shapes() {
+		let mut core = core();
+		let a = solid(&mut core, 100.0, 100.0, 100.0, 100.0);
+		let b = rect(&mut core, 300.0, 100.0, 100.0, 100.0);
+		let inner = group(&mut core, &[a, b]);
+		let c = solid(&mut core, 500.0, 100.0, 100.0, 100.0);
+		let outer = group(&mut core, &[inner, c]);
+		let other = solid(&mut core, 700.0, 100.0, 100.0, 100.0);
+		let mut select = Select::default();
+		let click = |core: &mut Core, select: &mut Select, mods, x, t| {
+			let p = with(mods, mouse(x, 150.0, t));
+			drag(select, core, &[p.clone(), p]);
+		};
+		let primary = Modifiers { primary: true, ..Modifiers::default() };
+		click(&mut core, &mut select, Modifiers::default(), 150.0, 0.0);
+		click(&mut core, &mut select, SHIFT, 750.0, 100.0);
+		assert_eq!(core.selection, [outer, other]);
+		click(&mut core, &mut select, primary, 350.0, 200.0);
+		assert_eq!(core.selection, [other, b], "the hollow leaf, not either group");
+		click(&mut core, &mut select, primary, 150.0, 300.0);
+		assert_eq!(core.selection, [other, b, a]);
+		assert_eq!(core.focus, None);
+		click(&mut core, &mut select, SHIFT, 550.0, 400.0);
+		assert_eq!(core.selection, [other, outer], "the group replaces both descendants");
+		click(&mut core, &mut select, primary, 150.0, 500.0);
+		assert_eq!(core.selection, [other, a]);
+		click(&mut core, &mut select, primary, 750.0, 600.0);
+		assert_eq!(core.selection, [a]);
+		assert_eq!(core.focus, Some(inner));
+	}
+
+	#[test]
+	fn a_plain_drag_moves_picks_from_different_groups_without_their_siblings() {
+		let mut core = core();
+		let a = solid(&mut core, 100.0, 100.0, 100.0, 100.0);
+		let b = solid(&mut core, 300.0, 100.0, 100.0, 100.0);
+		let g = group(&mut core, &[a, b]);
+		let c = solid(&mut core, 500.0, 100.0, 100.0, 100.0);
+		let mut select = Select::default();
+		let primary = Modifiers { primary: true, ..Modifiers::default() };
+		for (x, t) in [(150.0, 0.0), (550.0, 100.0)] {
+			let p = with(primary, mouse(x, 150.0, t));
+			drag(&mut select, &mut core, &[p.clone(), p]);
+		}
+		assert_eq!((core.selection.clone(), core.focus), (vec![a, c], None));
+		drag(&mut select, &mut core, &[
+			mouse(150.0, 150.0, 1000.0),
+			mouse(170.0, 160.0, 1010.0),
+			mouse(180.0, 175.0, 1020.0),
+		]);
+		assert_eq!(at(&core, a), DVec2::new(130.0, 125.0));
+		assert_eq!(at(&core, c), DVec2::new(530.0, 125.0));
+		assert_eq!(at(&core, b), DVec2::new(300.0, 100.0), "the group's other child stays");
+		assert_eq!(core.selection, [a, c]);
+
+		// A plain click then narrows to the shape, inside its group.
+		let p = mouse(180.0, 175.0, 2000.0);
+		drag(&mut select, &mut core, &[p.clone(), p]);
 		assert_eq!((core.selection.clone(), core.focus), (vec![a], Some(g)));
 	}
 

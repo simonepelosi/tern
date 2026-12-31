@@ -145,6 +145,14 @@ impl Session {
 	}
 
 	/// Pane `pane`'s terminal, or mirror `pane`'s when no pane has that id.
+	pub fn term_or_mirror(&self, pane: u64) -> Option<&Terminal> {
+		match self.pane(pane) {
+			Some(pane) => pane.term.as_ref(),
+			None => self.mirror_term(pane),
+		}
+	}
+
+	/// [`Self::term_or_mirror`], mutably.
 	pub fn term_or_mirror_mut(&mut self, pane: u64) -> Option<&mut Terminal> {
 		if self.pane(pane).is_some() {
 			return self.pane_mut(pane)?.term.as_mut();

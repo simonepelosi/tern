@@ -39,6 +39,7 @@ fn declarations(dir: &Path) -> BTreeMap<PathBuf, String> {
 #[test]
 fn the_checked_in_macos_bundle_declares_what_tern_bundle_writes() {
 	let temp = tempfile::tempdir().expect("a temporary folder");
+	crate::english_settings(temp.path());
 	let exe = temp.path().join("tern");
 	fs::write(&exe, "").expect("a stand-in executable");
 	let status = Command::new(tern())
@@ -51,6 +52,7 @@ fn the_checked_in_macos_bundle_declares_what_tern_bundle_writes() {
 		.arg("--out")
 		.arg(temp.path())
 		.env("HOME", temp.path())
+		.env(tern::settings::CONFIG_DIR_ENV, temp.path())
 		.env("LC_ALL", "C")
 		.status()
 		.expect("running tern bundle");

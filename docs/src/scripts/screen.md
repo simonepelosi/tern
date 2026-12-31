@@ -95,9 +95,13 @@ for input for the daemon's app. On Wayland, approve screen sharing and
 remote control at the host's display. Portals that support remembering
 this choice return a restore token for later sessions. If the permission
 expires or is revoked, someone at the host must approve sharing again.
-X11 asks no permission. Windows cannot inject input into higher-integrity
-windows, such as an elevated program. Capture failures appear in `failure`;
-input refusals appear in `input_refused` even when control is enabled.
+Hyprland's portal only shares the screen: sharing a whole monitor there allows
+control too, while a shared window or region is view only. The clipboard is
+not shared with such a host, so a paste there inserts the host's own
+clipboard. X11 asks no permission. Windows cannot inject input into
+higher-integrity windows, such as an elevated program. Capture failures
+appear in `failure`; input refusals appear in `input_refused` even when
+control is enabled.
 
 This follows the screen-input golden: click the synthetic editor, type into
 the shared canvas and send a text commit before capturing it.

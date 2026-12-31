@@ -2,9 +2,12 @@
 # and close buttons (the close button's tooltip names its key), F2's rename
 # field over the list (↵ keeps the new name, the switcher stays open), and
 # ⇧⌘⌫ closing the selected session.
+# The folder action edits that same row without activating it, including in
+# a compact window where the session name has to truncate.
 ready
+size 1200 800
 session rename "tern"
-session new "website"
+session new "Website release workspace and production deployment checklist"
 session new "scratch"
 ready
 sessions
@@ -12,6 +15,21 @@ key Down
 hover ".tn-pl-item[aria-selected=true] .tn-pl-acts .danger"
 wait 700
 shot sessions-row-actions
+key F3
+wait 250
+shot sessions-folder-wide
+key Escape
+size 520 650
+wait 300
+hover ".tn-pl-item[aria-selected=true] .cmdk-start-folder"
+wait 700
+shot sessions-folder-row-narrow
+click ".tn-pl-item[aria-selected=true] .cmdk-start-folder"
+wait 250
+shot sessions-folder-narrow
+key Escape
+size 1200 800
+wait 300
 key F2
 key Meta+a
 type "docs"

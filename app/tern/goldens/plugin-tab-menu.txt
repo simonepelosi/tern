@@ -1,0 +1,17 @@
+# The hello fixture offers an action only for a multi-selection. Right-clicking
+# the first tab keeps the last open; the greeting names all three in strip order.
+ready
+plugins fixtures
+rename "Design"
+tab new
+rename "Build"
+tab new
+rename "Test"
+wait 400
+click ".tt" shift
+click ".tt" right
+wait 300
+shot plugin-tab-menu
+click ".pop .mi:last-child"
+wait 300
+shot plugin-tab-menu-greeting

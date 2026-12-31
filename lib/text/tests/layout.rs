@@ -8,9 +8,9 @@ use stencil_math::{Affine2, Rect, Vec2};
 use stencil_path::{PathBuilder, Seg};
 use stencil_text::{
 	Align, BoxAlign, Direction, EllipsisAt, Family, Fit, FitLines, FitMode, FontSmoothing,
-	FontSystem, GlyphMask, InlineItem, Kerning, LineHeight, OverEdge, OverflowWrap, Paragraph,
-	ParagraphStyle, PlacedGlyph, TextBoxTrim, TextSnap, TextStyle, TextTransform, UnderEdge,
-	WhiteSpace, Wrap, layout, layout_shaped, relayout_shaped, shape,
+	FontSystem, GlyphMask, HiddenText, InlineItem, Kerning, LineHeight, OverEdge, OverflowWrap,
+	Paragraph, ParagraphStyle, PlacedGlyph, TextBoxTrim, TextSnap, TextStyle, TextTransform,
+	UnderEdge, WhiteSpace, Wrap, layout, layout_shaped, relayout_shaped, shape,
 };
 
 const FONTS: &str = "tests/fixtures";
@@ -1381,6 +1381,63 @@ fn glyphs(paragraph: &Paragraph) -> Vec<(u16, f32)> {
 }
 
 #[test]
+fn hidden_text_draws_markers_that_leave_their_neighbours_in_order() {
+	let mut fonts = fonts();
+	let para = ParagraphStyle::default();
+	let source = "# \u{202e}gnp.exe\u{202c}";
+	let style = TextStyle { hidden: HiddenText::Mark, ..mono(13.0) };
+	let marked = layout(&mut fonts, &text(source, &style), None, &para);
+	let reference = layout(&mut fonts, &text("# <U+202E>gnp.exe<U+202C>", &mono(13.0)), None, &para);
+	assert_eq!(glyphs(&marked), glyphs(&reference));
+	assert_eq!(marked.lines[0].runs[0].text_range, 0..source.len(), "offsets keep the source");
+}
+
+#[test]
+fn hidden_text_modes_share_no_cached_shapes_and_leave_plain_text_alone() {
+	let mut fonts = fonts();
+	let para = ParagraphStyle::default();
+	let modes = [HiddenText::Normal, HiddenText::Mark, HiddenText::MarkAll];
+	let mut lay = |source: &str, hidden| {
+		layout(&mut fonts, &text(source, &TextStyle { hidden, ..sans(13.0) }), None, &para)
+	};
+	// A joiner or a variation selector in an emoji: unseen, unseen, marked; a
+	// zero-width space: unseen, marked, marked. Each mode again after the
+	// others.
+	for (source, marks) in [
+		("👩\u{200d}💻", [false, false, true]),
+		("❤\u{fe0f}", [false, false, true]),
+		("a\u{200b}b", [false, true, true]),
+	] {
+		let first = modes.map(|mode| lay(source, mode));
+		for (i, marked) in marks.into_iter().enumerate() {
+			assert_eq!(first[i].width > first[0].width + 20.0, marked, "{source:?} {:?}", modes[i]);
+			assert_eq!(glyphs(&lay(source, modes[i])), glyphs(&first[i]), "{source:?} again");
+		}
+	}
+	for source in ["cargo test  --all\t| tee", "שלום abc עולם", "مرحبا", "👍🏽 ❤", ""]
+	{
+		let [normal, mark, all] = modes.map(|mode| lay(source, mode));
+		assert!(normal == mark && normal == all, "{source:?} has nothing to mark");
+	}
+}
+
+#[test]
+fn every_hidden_character_draws_its_marker_where_white_space_collapses() {
+	let mut fonts = fonts();
+	let para = ParagraphStyle::default();
+	let mut lay = |source: &str, hidden| {
+		glyphs(&layout(&mut fonts, &text(source, &TextStyle { hidden, ..mono(13.0) }), None, &para))
+	};
+	for ch in ('\0'..='\u{ffff}').filter(|&ch| stencil_text::is_hidden(ch)) {
+		let marker = format!("a <U+{:04X}> b.sh", u32::from(ch));
+		let marked = lay(&format!("a {ch} b.sh"), HiddenText::MarkAll);
+		assert_eq!(marked, lay(&marker, HiddenText::Normal), "{marker}");
+	}
+	// Unmarked, a form feed is white space like the others.
+	assert_eq!(lay("a\u{c}b", HiddenText::Normal), lay("a b", HiddenText::Normal));
+}
+
+#[test]
 fn text_transform_shapes_mapped_text_but_keeps_source_offsets() {
 	let mut fonts = fonts();
 	let para = ParagraphStyle::default();
@@ -1993,6 +2050,23 @@ fn mixed_text_reorders_only_the_right_to_left_run() {
 	assert_eq!(hebrew.len(), 1, "{hebrew:?}");
 	assert!((hebrew[0].x + hebrew[0].w - x(4)).abs() < 1e-3);
 	assert!((hebrew[0].x - x(3)).abs() > 1.0, "starts after the space");
+}
+
+#[test]
+fn a_bidi_selection_ending_at_a_marker_leaves_it_out() {
+	let mut fonts = fonts();
+	let para = pre(Direction::Ltr);
+	let style = TextStyle { hidden: HiddenText::Mark, ..mono(14.0) };
+	let mut lay = |source: &str| layout(&mut fonts, &text(source, &style), None, &para);
+	// Hebrew 0..6, the override 6..9, "abc" 9..12.
+	let paragraph = lay("אבג\u{202e}abc");
+	assert!(paragraph.is_bidi());
+	for (from, to, drawn) in [(0, 6, "אבג"), (6, 9, "<U+202E>"), (9, 12, "abc")] {
+		let rects = paragraph.selection_rects((7, from), (7, to));
+		let width: f32 = rects.iter().map(|rect| rect.w).sum();
+		let want = lay(drawn).width;
+		assert!((width - want).abs() < 0.5, "{drawn}: {width} for {want}, {rects:?}");
+	}
 }
 
 #[test]

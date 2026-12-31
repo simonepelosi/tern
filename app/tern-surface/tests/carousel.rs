@@ -157,6 +157,115 @@ fn a_discrete_swipe_is_claimed_only_when_it_moves_a_slide() {
 }
 
 #[test]
+fn a_swipe_past_the_last_slide_belongs_to_the_parent() {
+	use std::{cell::RefCell, rc::Rc};
+
+	use stencil_ui::{
+		EventKind, InputEvent, Modifiers,
+		ScrollPhase::{Began, Changed, Ended, None},
+	};
+
+	let mut p = pane(json!({"variant": "arrows", "index": 2}));
+	let stage = part(&p, ".sf-carousel-stage", 0);
+	let track = part(&p, ".sf-carousel-track", 0);
+	let ui = &mut p.app.ui;
+	let at = ui.rect(stage).raw().center();
+	let hit = ui.hit_test(at.x, at.y).expect("slide");
+	assert!(ui.inclusive_ancestors(hit).any(|n| n == stage));
+	let phases = Rc::new(RefCell::new(Vec::new()));
+	let seen = Rc::clone(&phases);
+	ui.on_event(ui.body(), EventKind::Swipe, move |_, ev| {
+		seen.borrow_mut().push(ev.phase);
+		ev.prevent();
+	});
+	for (dx, phase) in [(0.0, Began), (12.0, Changed), (160.0, Changed), (0.0, Ended)] {
+		ui.handle_input(InputEvent::Wheel {
+			x: at.x,
+			y: at.y,
+			dx,
+			dy: 0.0,
+			precise: true,
+			phase,
+			momentum: None,
+			mods: Modifiers::default(),
+		});
+		assert!(!ui.has_class(track, "drag"), "the last slide must not pull past the end");
+	}
+	assert_eq!(*phases.borrow(), [Began, Changed, Ended]);
+	assert_eq!(shown(&p), 2);
+	assert!(events(&mut p).is_empty());
+}
+
+#[test]
+fn movable_carousel_handles_discrete_and_phased_swipes_once() {
+	use stencil_ui::{
+		EventKind, InputEvent,
+		ScrollPhase::{Began, Canceled, Changed, Ended},
+		SwipeDirection,
+	};
+
+	let mut p = pane(json!({"variant": "arrows"}));
+	let stage = part(&p, ".sf-carousel-stage", 0);
+	let ui = &mut p.app.ui;
+	let at = ui.rect(stage).raw().center();
+	ui.on_event(ui.body(), EventKind::Swipe, |_, _| panic!("carousel swipe escaped"));
+	ui.handle_input(InputEvent::Swipe {
+		x:         at.x,
+		y:         at.y,
+		direction: SwipeDirection::Left,
+	});
+	p.sync();
+	assert_eq!(shown(&p), 1);
+	assert_eq!(events(&mut p), [change(1)]);
+	for end in [Canceled, Ended] {
+		for (dx, phase) in [(0.0, Began), (-160.0, Changed), (0.0, end)] {
+			p.app
+				.ui
+				.handle_input(InputEvent::FingerSwipe { x: at.x, y: at.y, dx, dy: 0.0, phase });
+		}
+		p.sync();
+		if end == Canceled {
+			assert_eq!(shown(&p), 1);
+			assert!(events(&mut p).is_empty());
+		} else {
+			assert_eq!(shown(&p), 2);
+			assert_eq!(events(&mut p), [change(2)]);
+		}
+	}
+}
+
+#[test]
+fn changing_index_does_not_steal_a_parent_swipe_on_release() {
+	use std::{cell::Cell, rc::Rc};
+
+	use stencil_ui::{
+		EventKind, InputEvent,
+		ScrollPhase::{Began, Changed, Ended},
+	};
+
+	let mut p = pane(json!({"variant":"arrows", "index":2}));
+	let stage = part(&p, ".sf-carousel-stage", 0);
+	let at = p.app.ui.rect(stage).raw().center();
+	let ended = Rc::new(Cell::new(false));
+	let seen = ended.clone();
+	p.app
+		.ui
+		.on_event(p.app.ui.body(), EventKind::Swipe, move |_, ev| {
+			ev.prevent();
+			seen.set(ev.phase == Ended);
+		});
+	let fingers = |dx, phase| InputEvent::FingerSwipe { x: at.x, y: at.y, dx, dy: 0.0, phase };
+	p.app.ui.handle_input(fingers(0.0, Began));
+	p.app.ui.handle_input(fingers(-160.0, Changed));
+	p.frame(json!([["set", "c", {"index": 0}]]));
+	p.sync();
+	p.app.ui.handle_input(fingers(0.0, Ended));
+	assert!(ended.get());
+	assert_eq!(shown(&p), 0);
+	assert!(events(&mut p).is_empty());
+}
+
+#[test]
 fn an_inert_carousel_draws_but_never_moves() {
 	let mut p = Pane::new();
 	p.screen

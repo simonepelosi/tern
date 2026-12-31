@@ -9,12 +9,11 @@
 //!   the drawable's acquire semaphore, and one `vkQueuePresentKHR`. A fence per
 //!   submission tells when what it named may be freed and its command pools
 //!   reused.
-//! - **Private renders have a separate submission lane.** A second queue in the
-//!   same graphics family runs them at the lowest relative priority where
-//!   available. Each lane owns its uploads, fences and stream serials.
-//!   Semaphores import prior foreground writes for the worker and return its
-//!   finished writes to the foreground. Only the worker waits on its fence; a
-//!   single-queue device shares the queue lock, not the flight lists.
+//! - **Private renders have a separate submission lane.** Each lane owns its
+//!   uploads, fences and stream serials, and every lane submits to the device's
+//!   one queue under its lock. A worker's submission first flushes the
+//!   foreground's pending uploads; barriers order the rest. Only the worker
+//!   waits on its fence.
 //! - **Every image rests in one layout** chosen by its uses (sampled ones in
 //!   `SHADER_READ_ONLY_OPTIMAL`, attachments only rendered into in their
 //!   attachment layout, drawables in `PRESENT_SRC_KHR`). Passes take it from

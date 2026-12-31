@@ -11,7 +11,8 @@
 //! in an `ABHost` child process of the app; started with
 //! `STENCIL_WEBKIT=wpe`: the same, the engine in the app's process),
 //! Windows a `WebView2` controller in a
-//! child window, Linux a WPE WebKit page (the installed one when there is
+//! child window, Android a `WebView` above the activity's `SurfaceView`,
+//! Linux a WPE WebKit page (the installed one when there is
 //! one, else the system's, else WebKitGTK 4.1's, rendered
 //! offscreen; each loaded at run time) on subsurfaces of the
 //! window, the web an `<iframe>` over the canvas (cross-origin frames report
@@ -135,8 +136,11 @@ impl WebViewId {
 
 /// Where a web view keeps its cookies, storage and caches
 /// ([`Host::create_webview`](crate::Host::create_webview),
-/// [`Host::clear_web_data`](crate::Host::clear_web_data)). macOS and Linux
-/// honor it; the other hosts keep every page in their default store.
+/// [`Host::clear_web_data`](crate::Host::clear_web_data)).
+///
+/// macOS and Linux honor it. Android requires multi-profile support for
+/// non-default stores and uses disk-backed temporary profiles for private
+/// pages. The other hosts keep every page in their default store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WebStore<'a> {
 	/// The app's default store, shared by every page that names no other.
@@ -144,8 +148,8 @@ pub enum WebStore<'a> {
 	/// A persistent store of its own: the same name finds the same data in
 	/// every run, and every page naming it shares it.
 	Named(&'a str),
-	/// A store of the view's own that is never written to disk: its data
-	/// goes with the view.
+	/// A store of the view's own. Android requests deletion on close
+	/// and retries on launch. On macOS and Linux it stays in memory.
 	Private,
 }
 
@@ -161,30 +165,102 @@ impl WebStore<'_> {
 	}
 }
 
-/// An HTTP proxy on this machine's loopback that a web view's pages load
-/// through.
+/// What a [`WebProxy`] speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WebProxyProtocol {
+	/// HTTP: every connection a `CONNECT` tunnel (or, for `http:` on Linux,
+	/// an absolute-form request), with Basic credentials.
+	Http,
+	/// SOCKS5 (RFC 1928), with a user name and password (RFC 1929).
+	Socks5,
+}
+
+impl WebProxyProtocol {
+	/// The scheme of its proxies' addresses ([`WebProxy::url`]).
+	pub const fn scheme(self) -> &'static str {
+		match self {
+			Self::Http => "http",
+			Self::Socks5 => "socks5",
+		}
+	}
+}
+
+/// A proxy that a web view's pages load through.
 ///
 /// See [`Host::create_webview`](crate::Host::create_webview). Every
-/// connection a `CONNECT` tunnel (or, for `http:` on Linux, an
-/// absolute-form request) to `127.0.0.1:port`, with Basic credentials
-/// `user` and `password`.
+/// connection goes to `host:port` as `protocol` says, with the credentials
+/// `user` and `password` unless `user` is empty.
 ///
-/// Engines set a proxy on a whole website data store, so a proxied view
-/// keeps its data in a store of the proxy's own beside the one it names:
-/// the views of one `realm` (where the proxy leads, the same in every run)
-/// and one store share theirs. macOS (14 and later) and Linux honor it;
-/// on the other hosts, and older macOS, the page loads directly
-/// ([`webview_proxies`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Engines set a proxy on a whole website data store. A proxy leading into
+/// another network names it (`realm`, the same in every run): its views
+/// keep their data in a store of the realm's own beside the one they name,
+/// and it carries every address. One without a realm is only another way
+/// out of this machine: its views keep their data in the very store they
+/// name, which loads through it for every view until one is made without a
+/// proxy, and this machine's own addresses (`localhost`, `127.0.0.1`,
+/// `::1`) load directly.
+///
+/// macOS (14 and later) and Linux honor it; on the other hosts, and older
+/// macOS, the page loads directly ([`webview_proxies`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WebProxy<'a> {
-	/// Where the proxy leads: names the stores of its views.
-	pub realm:    &'a str,
-	/// The loopback port it listens on.
+	/// Where the proxy leads, when not to the network this machine is on:
+	/// names the stores of its views.
+	pub realm:    Option<&'a str>,
+	/// What it speaks.
+	pub protocol: WebProxyProtocol,
+	/// The host it listens on: a name or an IP address (IPv6 without
+	/// brackets).
+	pub host:     &'a str,
+	/// The port it listens on.
 	pub port:     u16,
-	/// The user name it asks for.
+	/// The user name it asks for; empty when it asks for none.
 	pub user:     &'a str,
 	/// The password it asks for.
 	pub password: &'a str,
+}
+
+impl WebProxy<'_> {
+	/// Its address, `scheme://user:password@host:port`, the credentials
+	/// (when it asks for any) percent-encoded.
+	pub fn url(&self) -> String {
+		use std::fmt::Write as _;
+
+		fn encode(out: &mut String, text: &str) {
+			for byte in text.bytes() {
+				if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+					out.push(char::from(byte));
+				} else {
+					let _ = write!(out, "%{byte:02X}");
+				}
+			}
+		}
+		let mut url = format!("{}://", self.protocol.scheme());
+		if !self.user.is_empty() {
+			encode(&mut url, self.user);
+			url.push(':');
+			encode(&mut url, self.password);
+			url.push('@');
+		}
+		let _ = if self.host.contains(':') {
+			write!(url, "[{}]:{}", self.host, self.port)
+		} else {
+			write!(url, "{}:{}", self.host, self.port)
+		};
+		url
+	}
+}
+
+impl std::fmt::Debug for WebProxy<'_> {
+	/// Without its credentials.
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("WebProxy")
+			.field("realm", &self.realm)
+			.field("protocol", &self.protocol)
+			.field("host", &self.host)
+			.field("port", &self.port)
+			.finish_non_exhaustive()
+	}
 }
 
 /// Whether this host's web views load through a [`WebProxy`].
@@ -218,6 +294,30 @@ pub fn webview_proxies() -> bool {
 		crate::win::wpe::enabled() && crate::win::wpe::proxies()
 	}
 	#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+	{
+		false
+	}
+}
+
+/// Whether this host's web views forward trackpad pinches to web pages
+/// ([`WebViewLook::pinch_to_page`]).
+///
+/// Only macOS WPE WebKit pages translate trackpad pinches to page-level
+/// Ctrl+wheel input; system `WKWebView` and other platforms keep host page
+/// zoom.
+#[cfg_attr(
+	not(target_os = "macos"),
+	expect(
+		clippy::missing_const_for_fn,
+		reason = "macOS checks whether WPE is enabled at run time"
+	)
+)]
+pub fn webview_pinch_to_page() -> bool {
+	#[cfg(target_os = "macos")]
+	{
+		crate::mac::wpe::enabled()
+	}
+	#[cfg(not(target_os = "macos"))]
 	{
 		false
 	}
@@ -521,56 +621,56 @@ impl std::fmt::Debug for WebViewSnapshot {
 pub struct WebViewLook {
 	/// Corner radii in CSS order (top-left, top-right, bottom-right,
 	/// bottom-left), in the page's own box, before `transform` and `zoom`.
-	pub radius:      stencil_math::DCorners,
+	pub radius:        stencil_math::DCorners,
 	/// The page's own box (CSS px): its layout viewport under `transform`
 	/// or a `zoom` other than 1, taken as is (never derived from the
 	/// rectangle, whose division by `zoom` misses a whole px by a float
 	/// ulp and reflows the page).
-	pub size:        crate::Size,
+	pub size:          crate::Size,
 	/// Column-major 4×4 matrix mapping the page's box (`(0, 0)` to `size`)
 	/// onto the view's points (CSS `matrix3d` order) when that is more than
 	/// a translation (scaled, rotated, tilted in perspective); the rectangle
 	/// the app gives is its bounding box there. `None`: it fills that
 	/// rectangle as is. Hosts that cannot transform a web view report so
 	/// ([`Host::webview_transforms`](crate::Host::webview_transforms)).
-	pub transform:   Option<stencil_math::DMat4>,
+	pub transform:     Option<stencil_math::DMat4>,
 	/// The uniform scale (1: none) when it has no `transform`: the page
 	/// lays out at `size` and draws `zoom` times as large in the rectangle
 	/// the app gives (a scaled-down page keeps its layout, text sizes
 	/// included, and stays interactive).
-	pub zoom:        f64,
+	pub zoom:          f64,
 	/// Texels per page-box pixel on the compositor's raster grid. A window
 	/// hosting a standalone inspector instead uses its own backing scale.
-	pub density:     Option<f64>,
+	pub density:       Option<f64>,
 	/// A running animation or transition on the page's element or one of
 	/// its ancestors moves or scales it: while `true`, a look that changes
 	/// only the device scale keeps the page's current layout scale, so a
 	/// motion that scales the page re-lays it out once, at its end
 	/// ([`Web::relayout`](crate::webengine::Web::relayout)).
-	pub moving:      bool,
+	pub moving:        bool,
 	/// The page zoom (1: none), as a browser's ⌘+ zooms: the page lays out
 	/// at `size` over it, its text and images that many times larger
 	/// (reflowed), then shows at `zoom` or through `transform`.
-	pub page_zoom:   f64,
+	pub page_zoom:     f64,
 	/// The part of the view's rectangle that shows (the ancestors'
 	/// overflow clip); `None`: all of it.
-	pub clip:        Option<Rect>,
+	pub clip:          Option<Rect>,
 	/// Opacity, `0..=1`.
-	pub alpha:       f64,
+	pub alpha:         f64,
 	/// A page kept live out of sight for automation; macOS and Linux mute it.
-	pub offstage:    bool,
+	pub offstage:      bool,
 	/// The page takes clicks and pointer moves; else they reach the app's
 	/// view under it.
-	pub interactive: bool,
+	pub interactive:   bool,
 	/// The page takes the wheel (even when not `interactive`).
-	pub wheel:       bool,
+	pub wheel:         bool,
 	/// The page shows its scrollbars; hosts that can hide them do so
 	/// without changing its layout (the scrollbar gutter stays).
-	pub scrollbars:  bool,
+	pub scrollbars:    bool,
 	/// The page is isolated from the app: the web platform sandboxes its
 	/// frame (`allow-scripts` only, so an opaque origin) and sends no
 	/// referrer; native hosts ignore it.
-	pub isolated:    bool,
+	pub isolated:      bool,
 	/// A plain Escape pressed while the page has the keyboard is the app's
 	/// first: it gets the key press as any other, and the page only when the
 	/// app leaves it, so the app can take the keyboard back from a page with
@@ -579,32 +679,37 @@ pub struct WebViewLook {
 	/// every key that types nothing first: such a page gives it only its
 	/// chords, its function keys and this Escape, and keeps its arrows,
 	/// Delete, Home and End. The web's frames keep their keys.
-	pub escapes:     bool,
+	pub escapes:       bool,
+	/// Trackpad pinches over the page go to the web page itself, as synthetic
+	/// Ctrl+wheel, rather than bubbling up to the host view. Only macOS WPE
+	/// WebKit pages honor it ([`webview_pinch_to_page`]).
+	pub pinch_to_page: bool,
 	/// Areas the view does not cover: what the app draws above it there
 	/// shows through.
-	pub holes:       Vec<WebViewHole>,
+	pub holes:         Vec<WebViewHole>,
 }
 
 impl Default for WebViewLook {
 	/// A plain rectangle: square corners, unclipped, opaque, taking input.
 	fn default() -> Self {
 		Self {
-			radius:      stencil_math::DCorners::ZERO,
-			size:        crate::Size::default(),
-			transform:   None,
-			zoom:        1.0,
-			density:     None,
-			moving:      false,
-			page_zoom:   1.0,
-			clip:        None,
-			alpha:       1.0,
-			offstage:    false,
-			interactive: true,
-			wheel:       true,
-			scrollbars:  true,
-			isolated:    false,
-			escapes:     false,
-			holes:       Vec::new(),
+			radius:        stencil_math::DCorners::ZERO,
+			size:          crate::Size::default(),
+			transform:     None,
+			zoom:          1.0,
+			density:       None,
+			moving:        false,
+			page_zoom:     1.0,
+			clip:          None,
+			alpha:         1.0,
+			offstage:      false,
+			interactive:   true,
+			wheel:         true,
+			scrollbars:    true,
+			isolated:      false,
+			escapes:       false,
+			pinch_to_page: false,
+			holes:         Vec::new(),
 		}
 	}
 }

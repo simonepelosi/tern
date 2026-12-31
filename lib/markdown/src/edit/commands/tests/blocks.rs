@@ -403,6 +403,24 @@ fn set_image_inserts_an_image() {
 }
 
 #[test]
+fn an_image_put_elsewhere_leaves_the_selection_on_its_text() {
+	let image = || Image { src: "a.png".into(), alt: "A".into(), title: None, tag: None };
+	let placed = |doc: &Built, (from, to): (usize, usize), want: &Built| {
+		apply(doc, insert_image_at(image(), from, to), Some(want));
+	};
+	let img = || img_of("a.png", "A");
+	// At either edge of a selection made forward or backward, and past it.
+	placed(&doc_![p!["1<a>2<b>3"]], (2, 2), &doc_![p!["1", img(), "<a>2<b>3"]]);
+	placed(&doc_![p!["1<a>2<b>3"]], (3, 3), &doc_![p!["1<a>2<b>", img(), "3"]]);
+	placed(&doc_![p!["1<b>2<a>3"]], (3, 3), &doc_![p!["1<b>2<a>", img(), "3"]]);
+	placed(&doc_![p!["1<a>2<b>3"]], (4, 4), &doc_![p!["1<a>2<b>3", img()]]);
+	// Over text, with the caret in another paragraph.
+	placed(&doc_![p!["123"], p!["4<a>"]], (2, 3), &doc_![p!["1", img(), "3"], p!["4<a>"]]);
+	// Over more than what is selected: none of it is left to select.
+	placed(&doc_![p!["1<a>2<b>3"]], (1, 4), &doc_![p![img(), "<a>"]]);
+}
+
+#[test]
 fn insert_math_block_and_inline_math() {
 	apply(
 		&doc_![p!["a<a>b"]],

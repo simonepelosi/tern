@@ -11,7 +11,7 @@
 //! Comment, Stack Variable Rename & Type, Rename Register (`V`), Change SP
 //! Delta, and Force Call Type.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, rc::Rc};
 
 use stencil_disasm::{
 	DataKind, DisasmOp, EvalExprResult, ExportKind, LocalVarInfo, OperandRepr, SearchKind,
@@ -2280,12 +2280,14 @@ fn jump_candidates(view: &DisasmView, block: &DisasmBlock, raw_query: &str) -> V
 		}
 	}
 
-	for func in &view.sidebar.functions {
+	for func in view.sidebar.loaded_functions() {
 		let label = func.demangled.as_deref().unwrap_or(&func.name);
 		let score =
 			match_score(&ql, label, Some(func.ea)).or_else(|| match_score(&ql, &func.name, None));
-		if let Some(score) = score {
-			seen_names.insert((func.ea, func.name.clone()));
+		// A function that several folders list is loaded once for each.
+		if let Some(score) = score
+			&& seen_names.insert((func.ea, func.name.clone()))
+		{
 			items.push(JumpItem {
 				ea:     func.ea,
 				kind:   "Func",
@@ -2584,9 +2586,9 @@ fn active_calc_result(view: &DisasmView, expr: &str) -> Option<EvalExprResult> {
 	Some(eval_expr_static(view, trimmed))
 }
 
-fn filtered_struct_types(view: &DisasmView, query: &str) -> Vec<TypeSummary> {
+fn filtered_struct_types(view: &DisasmView, query: &str) -> Vec<Rc<TypeSummary>> {
 	let ql = query.trim().to_ascii_lowercase();
-	let mut out: Vec<(u32, TypeSummary)> = view
+	let mut out: Vec<(u32, Rc<TypeSummary>)> = view
 		.sidebar
 		.types
 		.iter()
@@ -2600,9 +2602,9 @@ fn filtered_struct_types(view: &DisasmView, query: &str) -> Vec<TypeSummary> {
 		.collect()
 }
 
-fn filtered_enum_types(view: &DisasmView, query: &str) -> Vec<TypeSummary> {
+fn filtered_enum_types(view: &DisasmView, query: &str) -> Vec<Rc<TypeSummary>> {
 	let ql = query.trim().to_ascii_lowercase();
-	let mut out: Vec<(u32, TypeSummary)> = view
+	let mut out: Vec<(u32, Rc<TypeSummary>)> = view
 		.sidebar
 		.types
 		.iter()

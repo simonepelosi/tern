@@ -120,7 +120,7 @@ pub fn poll(app: &mut Tern) {
 	listed.retain(|e| e.dir && !e.name().starts_with('.'));
 	let mut entries: Vec<Entry> = listed
 		.iter()
-		.map(|e| Entry { name: e.name().to_owned(), dir: true, repo: false })
+		.map(|e| Entry { name: e.name().to_owned(), dir: true, repo: false, meta: None })
 		.collect();
 	entries.sort_by_key(|e| e.name.to_lowercase());
 	render(app, Some(entries), error);

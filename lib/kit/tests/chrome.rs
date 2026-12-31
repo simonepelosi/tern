@@ -48,6 +48,9 @@ impl App for Tools {
 			("path", LONG_PATH.to_owned(), 120),
 			("path-key", format!("{LONG_PATH}  ⌘B"), 160),
 			("path-rows", format!("{LONG_PATH}\nModified"), 200),
+			("wide-rows", vec!["語".repeat(49); 24].join("\n"), 240),
+			("short-rows", vec!["echo one"; 24].join("\n"), 280),
+			("paragraph", "word ".repeat(400), 320),
 		] {
 			let button = ui.create(Tag::Button);
 			ui.add_class(button, class);
@@ -184,5 +187,42 @@ fn a_path_longer_than_the_tooltip_breaks_inside_it() {
 			"{anchor}: label {label:?} leaves the tooltip {tip:?}"
 		);
 		assert!(label.h > 16.0, "{anchor}: the path takes several lines");
+	}
+}
+
+/// Text taller than the room beside its control is cut there, and says so:
+/// the tooltip covers neither the control nor the window's edge.
+#[test]
+fn a_tooltip_taller_than_its_room_is_cut() {
+	let mut session = Session::<Tools>::new(Vec::new()).expect("a GPU");
+	let viewport = Viewport { width: 400.0, height: 300.0, scale: 1.0 };
+	session
+		.open("tips", PathBuf::new(), viewport, false, "")
+		.expect("boots");
+	for anchor in [".wide-rows", ".short-rows", ".paragraph"] {
+		for line in [format!("hover {anchor}"), "wait 800".to_owned()] {
+			session.control(&line).0.expect(&line);
+		}
+		let doc: &mut Document = session.app().ui();
+		let mut rect = |selector: &str| {
+			let node = dump::query(doc, selector).expect("selector")[0];
+			doc.rect_now(node).raw()
+		};
+		let (tip, control) = (rect(".tooltip"), rect(anchor));
+		assert!(
+			tip.y >= control.y + control.h && tip.y + tip.h <= 300.0,
+			"{anchor}: {tip:?} beside {control:?}"
+		);
+		let labels = dump::query(doc, ".tooltip .tt-lbl").expect("selector");
+		for &label in &labels {
+			let at = doc.rect_now(label).raw();
+			assert!(at.y >= tip.y && at.y + at.h <= tip.y + tip.h, "{anchor}: {at:?} in {tip:?}");
+			assert!(at.h % 16.0 < 0.1, "{anchor}: whole lines, {at:?}");
+		}
+		if anchor == ".short-rows" {
+			let last = labels.last().map(|&label| doc.text_content(label));
+			assert!(labels.len() < 24, "{} rows", labels.len());
+			assert_eq!(last.as_deref(), Some("echo one…"));
+		}
 	}
 }

@@ -6,14 +6,16 @@
 //! it open each in a new tab (`files::drag::attach_new_tab`). Holding it, its
 //! secondary press, resting the pointer on it, or ↓ / → while it has focus
 //! stretches an icon-only strip out of it: the blocks a new tab can hold
-//! (terminal, browser, note, database, …; no agents), each opening its block
-//! in a tab of its own through that block's own command ([`open_block`]).
+//! (terminal, omp, files, browser, …), each opening its block in a tab
+//! of its own ([`open_block`]).
 //! The first, the terminal ([`LEAD`]), is + itself while the strip is out:
 //! it turns into the terminal's icon and opens one. An icon dragged onto a
 //! pane instead opens its block on the side of that pane the drop overlay
 //! shows ([`land`]; the drag is `panedrag`'s). Esc, input elsewhere, or
 //! (when hovering opened it) the pointer leaving folds it back. The morph
 //! itself is CSS (`styles/layouts.css`, `.tb-add.open`, `.tb-blocks.open`).
+
+use std::borrow::Cow;
 
 use stencil_i18n::tr;
 use stencil_icons::IconHandle;
@@ -29,7 +31,7 @@ use super::{
 	commands::Command,
 	panedrag::{self, Dragged},
 };
-use crate::{layout::Dir, session::Landing};
+use crate::{layout::Dir, session::Landing, settings::DEFAULT_AGENT};
 
 /// How long a press on + is held before the strip opens (ms).
 const HOLD_MS: f64 = 400.0;
@@ -42,8 +44,8 @@ const HOVER_MS: f64 = 600.0;
 /// stays hovered (the strip is its aim target).
 const LEAVE_MS: f64 = 250.0;
 
-/// The blocks the strip offers, in its order: one icon per block type (no
-/// agents), + standing for the first ([`LEAD`]).
+/// Blocks shared with the chooser. After the terminal the strip offers
+/// omp specifically, the chooser the user's configured agent.
 pub const BLOCKS: [(&str, Command); 11] = [
 	("stage.addstrip.terminal", Command::NewShellBlock),
 	("stage.crumbs.files", Command::NewFilesBlock),
@@ -61,6 +63,41 @@ pub const BLOCKS: [(&str, Command); 11] = [
 /// The block + turns into while the strip is out, what a new tab holds by
 /// default: the terminal.
 const LEAD: (&str, Command) = BLOCKS[0];
+
+/// What a strip button opens. The omp button is independent of both the
+/// configured agent and the New agent block shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+	/// A block opened by its regular command.
+	Command(Command),
+	/// An omp chat, regardless of the configured agent.
+	Omp,
+}
+
+impl Block {
+	/// The block's drag payload, without the `tern-block:` prefix.
+	pub const fn id(self) -> &'static str {
+		match self {
+			Self::Command(command) => command.id(),
+			Self::Omp => "new_omp_block",
+		}
+	}
+
+	/// Only accept blocks offered by the strip, never arbitrary commands.
+	pub fn from_id(id: &str) -> Option<Self> {
+		std::iter::once(Self::Command(LEAD.1))
+			.chain(icons().map(|(_, block)| block))
+			.find(|block| block.id() == id)
+	}
+}
+
+/// The icons that stretch out of +, in display and keyboard order.
+fn icons() -> impl Iterator<Item = (&'static str, Block)> {
+	let rest = BLOCKS[1..]
+		.iter()
+		.map(|&(key, command)| (key, Block::Command(command)));
+	std::iter::once(("omp", Block::Omp)).chain(rest)
+}
 
 /// The strip's state.
 #[derive(Default)]
@@ -88,19 +125,26 @@ pub struct AddStrip {
 /// button `button`, whose icon is `icon` ([`click`] stays its click
 /// handler).
 pub fn mount(ui: &mut Document, button: NodeId, icon: IconHandle, strip: NodeId) -> AddStrip {
-	for (i, &(key, command)) in BLOCKS[1..].iter().enumerate() {
-		let name = tr!(key);
+	for (i, (key, block)) in icons().enumerate() {
+		let (name, tip, glyph) = match block {
+			Block::Omp => (Cow::Borrowed(key), Cow::Borrowed(key), tern_icons::Icon::AppOmp),
+			Block::Command(command) => {
+				let name = tr!(key);
+				let tip = Cow::Owned(title(&name, command));
+				(name, tip, command.icon())
+			},
+		};
 		let btn = ui.create(Tag::Button);
 		ui.append(strip, btn);
 		ui!(patch ui, btn =>
-			<button class="icon-btn tb-blk" style:--i={i} aria-label={name.clone()} title={title(&name, command)}
+			<button class="icon-btn tb-blk" style:--i={i} aria-label={name} title={tip}
 				on:pointerdown={move |doc, ev| {
 					let ev = ev.clone();
-					super::defer_tracked(doc, move |app| panedrag::arm(app, Dragged::Block(command), &ev));
+					super::defer_tracked(doc, move |app| panedrag::arm(app, Dragged::Block(block), &ev));
 				}}
-				on:click={move |doc, _| super::defer(doc, move |app| choose(app, command))}/>
+				on:click={move |doc, _| super::defer(doc, move |app| choose(app, block))}/>
 		);
-		IconHandle::mount(command.icon(), ui, btn);
+		IconHandle::mount(glyph, ui, btn);
 	}
 	// The pointer heading from + into the strip keeps + hovered on the way
 	// (an inert, folded strip takes no pointer and holds nothing).
@@ -151,9 +195,9 @@ pub fn click(app: &mut Tern, _: &mut Event) {
 		return;
 	}
 	if app.tabbar.add.open {
-		choose(app, LEAD.1);
+		choose(app, Block::Command(LEAD.1));
 	} else {
-		open_block(app, Command::NewTab, Landing::Tab);
+		open_block(app, Block::Command(Command::NewTab), Landing::Tab);
 	}
 }
 
@@ -180,7 +224,7 @@ fn arm(app: &mut Tern, ev: &Event) {
 		return;
 	}
 	if app.tabbar.add.open {
-		panedrag::arm(app, Dragged::Block(LEAD.1), ev);
+		panedrag::arm(app, Dragged::Block(Block::Command(LEAD.1)), ev);
 		return;
 	}
 	let Some(button) = app.tabbar.add.button else {
@@ -264,8 +308,14 @@ fn open(app: &mut Tern, hovered: bool) {
 		return;
 	};
 	let children = app.ui.children(strip).to_vec();
-	for (&child, (_, command)) in children.iter().zip(&BLOCKS[1..]) {
-		let available = command.available(app);
+	for (&child, (_, block)) in children.iter().zip(icons()) {
+		let available = match block {
+			Block::Command(command) => command.available(app),
+			#[cfg(desktop)]
+			Block::Omp => app.session.agents.omp(),
+			#[cfg(not(desktop))]
+			Block::Omp => true,
+		};
 		app.ui.toggle_class(child, "off", !available);
 	}
 	let (key, lead) = LEAD;
@@ -356,27 +406,27 @@ fn key(doc: &mut Document, button: NodeId, strip: NodeId, ev: &mut Event) {
 }
 
 /// A block's icon chosen: the strip folds and the block opens in a new tab.
-fn choose(app: &mut Tern, command: Command) {
+fn choose(app: &mut Tern, block: Block) {
 	close(app);
-	open_block(app, command, Landing::Tab);
+	open_block(app, block, Landing::Tab);
 }
 
 /// A block's icon dropped on pane `pane`: the strip folds and the block
 /// opens on that pane's `dir` side, as though it had focus (a git block
 /// shows its checkout, a terminal starts in its directory).
-pub fn land(app: &mut Tern, command: Command, pane: u64, dir: Dir) {
+pub fn land(app: &mut Tern, block: Block, pane: u64, dir: Dir) {
 	close(app);
 	app.session.focus(pane);
-	open_block(app, command, Landing::Edge(dir));
+	open_block(app, block, Landing::Edge(dir));
 }
 
 /// A block's icon dropped on a card of a Workplane: the strip folds and the
 /// block opens hanging off the sheet `card` is or hangs off, as though the
 /// card had focus. The tile it opened, if it opened one.
-pub fn hang(app: &mut Tern, command: Command, card: u64) -> Option<u64> {
+pub fn hang(app: &mut Tern, block: Block, card: u64) -> Option<u64> {
 	close(app);
 	app.session.focus(card);
-	open_block(app, command, Landing::Over);
+	open_block(app, block, Landing::Over);
 	app.session
 		.focus_id()
 		.filter(|&pane| pane != card && app.session.tile(pane).is_some())
@@ -391,10 +441,46 @@ pub fn lay(app: &mut Tern, plane: u64, at: Vec2) -> Option<u64> {
 	app.session.dispatch(plane, Some(at), cwd, None)
 }
 
-/// Runs `command` with the block or tab it opens landing at `landing` rather
-/// than beside the focused pane or right of the active tab.
-fn open_block(app: &mut Tern, command: Command, landing: Landing) {
+/// Opens the block at `landing` rather than beside the focused pane or
+/// right of the active tab.
+fn open_block(app: &mut Tern, block: Block, landing: Landing) {
 	app.session.nav.landing = landing;
-	command.run(app);
+	match block {
+		Block::Command(command) => command.run(app),
+		Block::Omp => {
+			app.session.new_agent_block(String::from(DEFAULT_AGENT));
+			app.render();
+		},
+	}
 	app.session.nav.landing = Landing::Beside;
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{
+		session::Session,
+		settings::{AgentPlacement, Settings},
+	};
+
+	#[test]
+	fn omp_uses_the_strips_destination_even_with_another_default_agent() {
+		let settings = Settings { agent_command: "other".into(), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let shell = app.session.focus_id().expect("a shell");
+		app.session.settings.agent_placement = AgentPlacement::Split;
+		choose(&mut app, Block::Omp);
+		assert_eq!(app.session.tabs.len(), 2);
+		let omp = app.session.focused().expect("new tab");
+		assert_eq!(omp.agent.command.as_deref(), Some("omp"));
+		assert_eq!(app.session.tabs[0].root.leaves(), [shell]);
+
+		app.session.settings.agent_placement = AgentPlacement::NewTab;
+		app.session.select_tab(0);
+		land(&mut app, Block::Omp, shell, Dir::Left);
+		let split = app.session.focused().expect("new split");
+		assert_eq!(split.agent.command.as_deref(), Some("omp"));
+		assert_eq!(app.session.tabs.len(), 2);
+		assert_eq!(app.session.tabs[0].root.leaves(), [split.id, shell]);
+	}
 }

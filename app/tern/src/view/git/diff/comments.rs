@@ -4,8 +4,8 @@
 //! A comment is on the file itself, or lines of one side of its diff
 //! ([`Lines`]): the picked lines, else the line its row's comment button
 //! (`.kd-ca`, on hover) or the line cursor is on (C, the picked-lines bar's
-//! Comment). The composer floats over the rows' foot (`.kd-cmt`, in place of
-//! the picked-lines bar) while the rows of its lines show it (`.cm`); ⌘↩
+//! Comment). The composer ([`composer`]) floats over the rows' foot in place
+//! of the picked-lines bar while the rows of its lines show it (`.cm`); ⌘↩
 //! (Ctrl+Enter) saves, Esc cancels, and Ask agent sends what it says as a
 //! question about the lines instead ([`ask_about`]). Comments show under
 //! their lines as rows of their own (`body`'s `Vis::Note` rows), each with
@@ -18,9 +18,8 @@ use std::path::Path;
 
 use stencil_git::{model::Scope, repo::OpenMode};
 use stencil_i18n::tr;
-use stencil_kit::{SubmitPolicy, TextArea, TextAreaHandle};
-use stencil_ui::{Document, Key, NodeId, ui};
-use tern_icons::Icon;
+use stencil_kit::TextAreaHandle;
+use stencil_ui::{Document, NodeId};
 
 use super::{DiffSnippet, body, nodes, surface, surface_mut};
 use crate::{
@@ -28,9 +27,9 @@ use crate::{
 	session::hosts::HostId,
 	view::{
 		Tern,
+		comment::{Composer, ComposerAction, composer},
 		file::send::{fence, shown},
 		git::{self, fmt},
-		keymap,
 	},
 };
 
@@ -46,19 +45,13 @@ pub struct Draft {
 	area:    TextAreaHandle,
 }
 
-#[derive(Clone, Copy)]
-enum CommentAction {
-	Cancel,
-	Ask,
-	Submit,
-}
-
 pub(super) fn install(doc: &mut Document, host: NodeId, id: u64) {
-	doc.on_action::<CommentAction>(host, move |doc, &act| {
+	doc.on_action::<ComposerAction>(host, move |doc, &act| {
 		crate::view::defer(doc, move |app| match act {
-			CommentAction::Cancel => cancel(app, id),
-			CommentAction::Ask => ask(app, id),
-			CommentAction::Submit => submit(app, id),
+			// Deleting is on the comment's own menu.
+			ComposerAction::Cancel | ComposerAction::Delete => cancel(app, id),
+			ComposerAction::Ask => ask(app, id),
+			ComposerAction::Submit => submit(app, id),
 		});
 		true
 	});
@@ -186,70 +179,14 @@ fn open(app: &mut Tern, id: u64, target: Option<Lines>, editing: Option<(u64, St
 	};
 	let file = fmt::split_path(&owner.0).1.to_owned();
 	let (editing, text) = editing.map_or((None, String::new()), |(c, text)| (Some(c), text));
-	let host = super::child(&app.ui, n.root, "kd-cmt");
-	let area = composer(&mut app.ui, host, Some((title, file, text, action)))
-		.expect("open comment composer");
+	let host = super::child(&app.ui, n.root, "cmt");
+	let content = Composer { title, file, text, submit: action, asks: true, deletes: false };
+	let area = composer(&mut app.ui, host, Some(content)).expect("open comment composer");
 	if let Some(diff) = surface_mut(app, id) {
 		diff.draft = Some(Draft { owner, target, editing, area });
 	}
 	area.focus(&mut app.ui);
 	app.render();
-}
-
-/// The same patch site owns the dialog on both entry and dismissal. Edits
-/// stay in the textarea; moving the cursor doesn't reapply the initial text.
-fn composer(
-	ui: &mut Document,
-	host: NodeId,
-	content: Option<(String, String, String, std::borrow::Cow<'static, str>)>,
-) -> Option<TextAreaHandle> {
-	let mut area_node = None;
-	ui!(patch ui, host =>
-		<div class="kd-cmt">
-			if let Some((title, file, text, action)) = content {
-				<div class="kd-cbox" role="dialog" aria-label={&title}
-					on:keydown={|doc, ev| {
-						let act = match ev.key {
-							Some(Key::Escape) => CommentAction::Cancel,
-							Some(Key::Enter) if ev.mods.primary || ev.mods.secondary => CommentAction::Submit,
-							_ => return,
-						};
-						ev.prevent();
-						ev.stop();
-						doc.emit(ev.current, act);
-					}}>
-					<div class="kd-ch">
-						<i:message/>
-						<span class="kd-cl">{title}</span>
-						<span class="kd-cf">{file}</span>
-					</div>
-					<div class="kd-cfield">
-						<TextArea ref={&mut area_node}
-							props={TextArea::default()
-								.value(text)
-								.placeholder(tr!("git.diff_comments.leave_a_comment_or_ask_an"))
-								.label(tr!("git.diff_comments.comment"))
-								.min_rows(3)
-								.max_rows(12)
-								.submit_policy(SubmitPolicy::PrimaryEnter)}/>
-					</div>
-					<div class="kd-cr">
-						<span class="kd-ck">{tr!(
-							"git.diff_comments.value_to_value2",
-							value = keymap::chord_label("cmd+enter"),
-							value2 = action.to_lowercase()
-						)}</span>
-						<span class="grow"/>
-						<button class="btn sm quiet" on:click={CommentAction::Cancel}>{tr!("git.diff_comments.cancel")}</button>
-						<button class="btn sm quiet kd-ask" title={tr!("git.diff_comments.send_the_lines_and_what_you")}
-							on:click={CommentAction::Ask}><i:sparkle/>{tr!("git.diff_comments.ask_agent")}</button>
-						<button class="btn sm accent kd-save" on:click={CommentAction::Submit}>{action}</button>
-					</div>
-				</div>
-			}
-		</div>
-	);
-	Some(ui.component_state::<TextArea>(area_node?)?.area())
 }
 
 /// Saves review `id`'s comment being written (an empty one stays open).
@@ -389,7 +326,7 @@ fn close(app: &mut Tern, id: u64) {
 		&& diff.draft.take().is_some()
 	{
 		let root = diff.n.root;
-		let host = super::child(&app.ui, root, "kd-cmt");
+		let host = super::child(&app.ui, root, "cmt");
 		let _ = composer(&mut app.ui, host, None);
 	}
 }

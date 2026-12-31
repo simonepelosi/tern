@@ -227,9 +227,22 @@ pub fn function_key_characters(n: u32) -> Option<char> {
 /// (px): the inverse of Chrome's pinch-to-wheel mapping (browsers and
 /// Windows precision touchpads report pinches as Ctrl+wheel, which Chrome
 /// zooms by `exp(-dy / 100)`). iOS has no wheel pinches.
-#[cfg(any(target_os = "linux", wasm))]
+#[cfg(any(target_os = "linux", wasm, test))]
 pub fn wheel_magnification(dy: f64) -> f64 {
 	(-dy / 100.0).exp() - 1.0
+}
+
+/// Ctrl+wheel `dy` (DOM px: negative zooms in, positive zooms out) of a
+/// trackpad pinch [`Event::Magnify`](crate::Event::Magnify) `delta`: the
+/// inverse of `wheel_magnification` (`-100 * ln(1 + delta)`), matching
+/// Chrome's pinch-to-wheel mapping for web pages. Non-finite inputs return
+/// `0.0`, and `1 + delta` is clamped below at `0.01`.
+#[cfg(any(target_os = "macos", test))]
+pub fn magnification_wheel(delta: f64) -> f64 {
+	if !delta.is_finite() || delta == 0.0 {
+		return 0.0;
+	}
+	-100.0 * (1.0 + delta).max(0.01).ln()
 }
 
 /// Windows sends Ctrl+wheel in signed notches, including fractions for a
@@ -326,6 +339,28 @@ mod tests {
 		assert_eq!((8.0 * scale(120.0)).round(), 12.0);
 		assert_eq!((12.0 * scale(-120.0)).round(), 8.0);
 		assert!((scale(30.0).powi(4) - scale(120.0)).abs() < 1e-12);
+	}
+
+	#[test]
+	fn magnification_wheel_inverts_wheel_magnification_and_guards_extremes() {
+		for delta in [-0.5, -0.1, -0.01, 0.0, 0.01, 0.1, 0.5, 1.0] {
+			let dy = magnification_wheel(delta);
+			let roundtrip = wheel_magnification(dy);
+			assert!(
+				(roundtrip - delta).abs() < 1e-12,
+				"delta={delta}: dy={dy} roundtripped to {roundtrip}"
+			);
+		}
+		assert!(magnification_wheel(0.1) < 0.0, "pinch out zooms in (negative DOM deltaY)");
+		assert!(magnification_wheel(-0.1) > 0.0, "pinch in zooms out (positive DOM deltaY)");
+		assert_eq!(magnification_wheel(0.0), 0.0);
+		assert!(magnification_wheel(0.0).is_sign_positive());
+		let clamped = -100.0 * 0.01_f64.ln();
+		assert_eq!(magnification_wheel(-1.0), clamped);
+		assert_eq!(magnification_wheel(-5.0), clamped);
+		assert_eq!(magnification_wheel(f64::NAN), 0.0);
+		assert_eq!(magnification_wheel(f64::INFINITY), 0.0);
+		assert_eq!(magnification_wheel(f64::NEG_INFINITY), 0.0);
 	}
 
 	#[test]

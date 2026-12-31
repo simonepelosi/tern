@@ -183,6 +183,36 @@ impl fmt::Debug for AppIcon {
 	}
 }
 
+/// A runtime alternate app icon choice passed to `Host::set_app_icon`.
+///
+/// Desktop hosts render `png` directly into the Dock, taskbar, or window
+/// icon; mobile hosts switch among bundled alternate icons named by
+/// `alternate` (`CFBundleAlternateIcons` on iOS, launcher `<activity-alias>`
+/// suffixes on Android).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AppIconChoice {
+	/// Stable identifier of the icon variant (for inspection and change
+	/// tracking).
+	pub id:        &'static str,
+	/// Alternate icon name on iOS (`CFBundleAlternateIcons` key) and Android
+	/// (`activity-alias` name suffix), or `None` for the primary bundled icon.
+	pub alternate: Option<&'static str>,
+	/// Encoded PNG bytes for desktop runtime icons (macOS Dock, Windows
+	/// taskbar/title bar, Linux window icon); empty restores the default
+	/// bundled icon.
+	pub png:       &'static [u8],
+}
+
+impl fmt::Debug for AppIconChoice {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("AppIconChoice")
+			.field("id", &self.id)
+			.field("alternate", &self.alternate)
+			.field("png", &format_args!("{} bytes", self.png.len()))
+			.finish()
+	}
+}
+
 static IDENTITY: OnceLock<AppIdentity> = OnceLock::new();
 
 /// Sets the process's identity; call before [`run`](crate::run) and before

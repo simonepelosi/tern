@@ -16,6 +16,17 @@ function added(view: Renderable): unknown {
 }
 
 describe('TSX', () => {
+   test('only Markdown marks and editor decorations take leading icons', () => {
+      const leadingIcon = 'provider:openai';
+      const text = '✦';
+      const md = ui.md({ text, marks: [{ t: text, href: 'https://example.org', leadingIcon }] });
+      const ed = ui.editor({ text, decor: [{ from: 0, to: 1, s: 'strong', leadingIcon }] });
+      expect(json(md)).toMatchObject({ p: { marks: [{ leadingIcon }] } });
+      expect(json(ed)).toMatchObject({ p: { decor: [{ leadingIcon }] } });
+      // @ts-expect-error: ordinary text spans do not draw leading icons
+      ui.text({ spans: [{ t: text, leadingIcon }] });
+   });
+
    test('layout transition props keep their wire names', () => {
       expect(json(<col transition="layout" transitionMs={300} motionKey="card-7" />)).toEqual({
          k: 'col',

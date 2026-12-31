@@ -73,10 +73,15 @@ pub(in crate::view) fn preview_file(
 		if !begin(app, kind, size) {
 			return;
 		}
-		let source = ReadFrom::here(file.host, false);
-		if source == ReadFrom::Nowhere && matches!(kind, Kind::Audio | Kind::Video) {
+		let source = ReadFrom::here(file.host, false, kind);
+		if source == ReadFrom::Nowhere && kind == Kind::Audio {
 			return finish(app, Err(browser_player_failure()));
 		}
+		let limit = if source == ReadFrom::Memory {
+			WEB_VIDEO_MAX
+		} else {
+			stencil_code::limits::FULL
+		};
 		let done = move |app: &mut Tern, data: Result<PreviewData, wire::Error>| {
 			finish(app, data.map(|data| (kind, size, data)).map_err(|e| failure(&e)));
 		};
@@ -84,9 +89,9 @@ pub(in crate::view) fn preview_file(
 			done(app, Ok(PreviewData::External));
 		} else if matches!(kind, Kind::Audio | Kind::Video) && source == ReadFrom::Disk {
 			done(app, Ok(PreviewData::Player(None)));
-		} else if !kind.is_text() && kind != Kind::Hex && size > stencil_code::limits::FULL {
+		} else if !kind.is_text() && kind != Kind::Hex && size > limit {
 			done(app, Ok(PreviewData::TooLarge));
-		} else if matches!(kind, Kind::Audio | Kind::Video) {
+		} else if matches!(kind, Kind::Audio | Kind::Video) && source == ReadFrom::Copy {
 			stream_copy(app, owner, &file, head, size, move |app, copy| {
 				done(app, copy.map(|c| PreviewData::Player(Some(c))));
 			});

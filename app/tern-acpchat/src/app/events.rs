@@ -98,6 +98,7 @@ impl App {
 	/// One event from the agent.
 	pub(super) fn event(&mut self, ui: &mut Ui, event: Event) {
 		match event {
+			Event::Update(note) if self.is_aside(&note.session_id) => self.aside_update(note),
 			Event::Update(note) => {
 				self.call_settled(&note);
 				self.claude_output(ui, &note);
@@ -164,20 +165,14 @@ impl App {
 				}
 			},
 			Event::Permission { id, request } => {
-				self
-					.requests
-					.wait(Waiting::Permission(id, Box::new(request)));
+				self.agent_asks(Waiting::Permission(id, Box::new(request)));
 			},
 			Event::Elicitation { id, request } => match request.mode {
 				acp::ElicitationMode::Form(form) => {
-					self
-						.requests
-						.wait(Waiting::Ask(id, request.message, Box::new(form)));
+					self.agent_asks(Waiting::Ask(id, request.message, Box::new(form)));
 				},
 				acp::ElicitationMode::Url(url) => {
-					self
-						.requests
-						.wait(Waiting::Link(id, request.message, Box::new(url)));
+					self.agent_asks(Waiting::Link(id, request.message, Box::new(url)));
 				},
 				_ => {
 					if let Some(client) = &self.agent.client {
@@ -217,9 +212,18 @@ impl App {
 					self.read_quota(&status);
 				}
 			},
+			// A side question's subagents belong to no card here.
+			Event::Subagent { session_id, .. } if self.is_aside(&session_id) => {},
 			Event::Subagent { session_id, update } => {
 				let owner = owner(&session_id, self.session.id.as_ref(), self.session.opening.as_ref());
 				self.transcript.subagent(owner, update, now_ms());
+			},
+			Event::Cursor { session_id, cursor } => {
+				// The one on screen: a session being opened replays there.
+				let shown = self.session.opening.as_ref().or(self.session.id.as_ref());
+				if shown == Some(&session_id) {
+					self.transcript.cursor(cursor);
+				}
 			},
 			Event::Terminal { id } => self.transcript.terminal_changed(&id),
 			Event::Closed { status, stderr } => self.closed(ui, status, &stderr),
@@ -584,6 +588,7 @@ impl App {
 		self.agent.log_view = None;
 		self.agent.quota = super::Quota::default();
 		self.requests.clear(&mut self.overlays);
+		self.stop_asides();
 		self.overlays.close(auth::KEY);
 		// A restarted agent is asked again; nothing waits on this one.
 		self.sign_in.owed = false;

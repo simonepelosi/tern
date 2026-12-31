@@ -9,16 +9,17 @@
 //! blocks it held when locked, with a toast. Otherwise
 //! [`Settings::confirm_close`](crate::settings::Settings::confirm_close)
 //! says whether a dialog ([`super::ask::close`]) asks first: never,
-//! when a program other than an idle shell would end, or always. Closing a
+//! when a program other than an idle shell is busy, or always. Closing a
 //! window while others stay open ends its programs, unless someone views
 //! them in a window elsewhere (the dialog says which), and it does not come
 //! back ([`super::windows::close`]), so a locked session refuses it too;
 //! closing the last window quits the app, whose programs keep running in
-//! the daemon for the next launch, so the lock leaves it alone. The
-//! confirmation applies either way, to quitting (⌘Q, Quit Tern) too
-//! ([`quit`]). SQLite blocks with
-//! unwritten changes (or in-memory data) ask Write / Discard / Cancel before
-//! any of these, the window and quitting included
+//! the daemon for the next launch, so the lock leaves it alone. Turning off
+//! [`Settings::confirm_quit`](crate::settings::Settings::confirm_quit) skips
+//! the program question only for a desktop quit (including closing the last
+//! window) backed by the daemon. SQLite blocks with unwritten changes (or
+//! in-memory data) ask Write / Discard / Cancel before any of these, the window
+//! and quitting included
 //! (`super::sqlite::guard_close`); notebooks with unsaved changes ask Save
 //! / Don't Save / Cancel the same way (`super::notebook::guard_close`).
 //! Quitting asks about those of every window ([`super::windows::quit`]).
@@ -105,8 +106,8 @@ pub fn close(app: &mut Tern, target: Target) -> Closing {
 	if super::notebook::guard_close(app, target) {
 		return Closing::Asking;
 	}
-	let running = running(app, target);
-	if asks(app.session.settings.confirm_close, running.len()) {
+	let quitting = target == Target::Window && !super::windows::close_ends_sessions(app);
+	if let Some(running) = confirmation(app, target, quitting) {
 		super::ask::close(app, vec![target], &running);
 		Closing::Asking
 	} else if perform(app, target) {
@@ -178,19 +179,29 @@ pub fn close_tabs(app: &mut Tern, ids: &[u64]) -> Closing {
 	}
 }
 
-/// Whether a message box asks before quitting.
-///
-/// Quitting (⌘Q, Quit Tern in the menus and the palette) was asked, its
-/// unsaved databases and notebooks settled; the box asks first, as closing
-/// the last window does ([`close`]), per
-/// [`Settings::confirm_close`](crate::settings::Settings::confirm_close)
-/// and the window's busy programs. Its answer quits
-/// ([`super::ask::quit_tern`]).
-pub fn quit(app: &mut Tern) -> bool {
-	let running = running(app, Target::Window);
-	if !asks(app.session.settings.confirm_close, running.len()) {
-		return false;
+/// Programs to ask about. Quit leaves every window in the daemon, even
+/// when closing just the requesting window would end its sessions.
+fn confirmation(app: &Tern, target: Target, quitting: bool) -> Option<Vec<String>> {
+	let policy = app.session.settings.confirm_close;
+	if policy == ConfirmClose::Never {
+		return None;
 	}
+	// Only quitting guarantees the daemon keeps the programs. When closing
+	// one of several windows, even the last mirror can leave before the
+	// daemon handles the close.
+	if cfg!(desktop) && quitting && app.session.attached() && !app.session.settings.confirm_quit {
+		return None;
+	}
+	let running = running(app, target);
+	asks(policy, running.len()).then_some(running)
+}
+
+/// Whether Quit asks about busy programs, after the unsaved databases
+/// and notebooks have been settled.
+pub fn quit(app: &mut Tern) -> bool {
+	let Some(running) = confirmation(app, Target::Window, true) else {
+		return false;
+	};
 	super::ask::quit_tern(app, &running);
 	true
 }
@@ -338,17 +349,30 @@ pub(super) fn running(app: &Tern, target: Target) -> Vec<String> {
 pub(super) fn blocks(app: &Tern, target: Target) -> Vec<u64> {
 	let s = &app.session;
 	match target {
-		Target::Pane(id) | Target::PaneThenWindow(id) => vec![id],
-		Target::Tab(id) => s.tab_by_id(id).map_or_default(|t| t.blocks()),
+		// A tab's only block takes the tab, and the shell hidden in it, along.
+		Target::Pane(id) | Target::PaneThenWindow(id) => s
+			.tabs
+			.iter()
+			.find(|t| t.root == Node::Leaf(id) && t.pips.is_empty())
+			.and_then(|t| t.terminal_glimpse)
+			.map_or_else(|| vec![id], |shell| vec![id, shell]),
+		Target::Tab(id) => s.tab_by_id(id).map_or_default(blocks_in_tab),
 		Target::Space(id) => s
 			.tabs
 			.iter()
 			.filter(|t| t.space == id)
-			.flat_map(|t| t.blocks())
+			.flat_map(blocks_in_tab)
 			.collect(),
 		// Parked blocks too: no tab holds those.
 		Target::Window => s.panes.iter().map(|p| p.id).collect(),
 	}
+}
+
+/// Closing the whole tab also ends its shell, even while the Glimpse is hidden.
+fn blocks_in_tab(tab: &crate::session::Tab) -> Vec<u64> {
+	let mut blocks = tab.blocks();
+	blocks.extend(tab.terminal_glimpse);
+	blocks
 }
 
 #[cfg(test)]

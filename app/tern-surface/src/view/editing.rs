@@ -226,6 +226,33 @@ impl View {
 		true
 	}
 
+	/// Takes the drafts and kept typing the editors hold from a view whose
+	/// program is lost for good: each one's node id, text and caret (UTF-16).
+	/// A secret field's goes, as the field's own text does.
+	pub fn take_drafts(&mut self) -> Vec<(String, String, usize)> {
+		let mut st = self.st.borrow_mut();
+		let mut fields = Vec::new();
+		for kind in [Kind::Editor, Kind::Input] {
+			fields.extend(
+				st.nodes
+					.entries_of_kind(kind)
+					.filter(|(_, m)| kinds::editor::holds_input(m))
+					.map(|(id, _)| id.clone()),
+			);
+		}
+		if fields.is_empty() {
+			return Vec::new();
+		}
+		st.dirty = true;
+		fields
+			.into_iter()
+			.filter_map(|id| {
+				let (text, cursor) = kinds::editor::take_draft(st.nodes.get_mut(&id)?)?;
+				Some((id, text, cursor))
+			})
+			.collect()
+	}
+
 	/// The host wrote `sent` to the program at the focused editor's caret
 	/// ([`kinds::editor::sent`]): the typing draws at the caret at once, and
 	/// native editing and [`View::host_text`] work on what its text and caret
@@ -243,6 +270,16 @@ impl View {
 		else {
 			return;
 		};
+		// The host still holds what it sends a waking program and shows it
+		// itself ([`View::queued`]): expected here too, it would draw twice.
+		if st
+			.editing
+			.queued
+			.as_deref()
+			.is_some_and(|(held, _)| held == id)
+		{
+			return;
+		}
 		if kinds::editor::sent(ui, m, sent) {
 			st.refit.push(id.clone());
 			st.dirty = true;
@@ -378,6 +415,21 @@ impl View {
 	pub fn take_kept(ui: &stencil_ui::Document, grid: NodeId, live: &Surface) -> Option<String> {
 		let state = Self::grid_state(ui, grid, live)?;
 		Self::drain_kept(&mut state.borrow_mut())
+	}
+
+	/// Takes the suggestion the focused editor of `live` shows while empty,
+	/// for a key that accepts it ([`kinds::editor::take_suggestion`]).
+	pub fn take_suggestion(ui: &stencil_ui::Document, grid: NodeId, live: &Surface) -> bool {
+		let Some(state) = Self::grid_state(ui, grid, live) else {
+			return false;
+		};
+		let st = &mut *state.borrow_mut();
+		st.editing
+			.focus
+			.as_ref()
+			.and_then(|id| st.nodes.get_mut(id))
+			.filter(|m| m.kind == Kind::Editor)
+			.is_some_and(kinds::editor::take_suggestion)
 	}
 
 	/// Takes the typing the program has yet to get (typeahead): the text a
@@ -570,14 +622,17 @@ impl View {
 	}
 
 	/// The `edit` event (its `sf` set) putting `text` in composer editor
-	/// `node` ([`Draft::node`]) in place of all it holds now, the caret at
-	/// byte `cursor` of `text`, for the host to send the program. `None`
-	/// when that editor is gone or native editing steps aside from it.
+	/// `node` ([`Draft::node`]) in place of what it holds now, the caret at
+	/// byte `cursor` of `text`, for the host to send the program. What it
+	/// holds stays where it ends in the last `kept` bytes of `text`, with the
+	/// attachments there. `None` when that editor is gone or native editing
+	/// steps aside from it.
 	pub fn redraft(
 		&mut self,
 		ui: &mut stencil_ui::Document,
 		node: &str,
 		text: &str,
+		kept: usize,
 		cursor: usize,
 	) -> Option<Value> {
 		let mut st = self.st.borrow_mut();
@@ -587,7 +642,7 @@ impl View {
 			.get_mut(node)
 			.filter(|m| m.kind == Kind::Editor && ui.contains(m.el))?;
 		let cursor = byte_to_utf16(text, cursor.min(text.len()));
-		let mut event = kinds::editor::rewrite(ui, m, node, text, cursor)?;
+		let mut event = kinds::editor::rewrite(ui, m, node, text, kept, cursor)?;
 		if let Value::Object(ev) = &mut event {
 			ev.insert("sf".into(), Value::String(st.sf.clone()));
 		}
@@ -1115,19 +1170,22 @@ impl<'a> Accepting<'a> {
 
 /// Whether native editing may take `op` from the program, whichever editor
 /// has the focus: it is on, the program applies what `op` would send it
-/// (undo needs the `undo` feature), and `op` is not a list's key.
+/// (undo needs the `undo` feature), `op` is not a list's key, and a line
+/// break is in a Markdown prompt.
 fn edits_natively(ui: &stencil_ui::Document, st: &State, op: EditOp<'_>) -> bool {
 	st.host.native_edit
 		&& (st.host.features.undo || op != EditOp::Command(EditCommand::Undo))
 		&& !lists_at_caret(ui, st, op)
+		&& (st.editing.markdown_prompt || op != EditOp::Command(EditCommand::InsertNewline))
 }
 
 /// Whether `op` is a plain ↑/↓ while a list or inline picker is open at the
 /// caret, Shift+←/→ while an inline picker is open, or a plain ←/→ while
-/// that picker draws `tiles`: the program's keys, which walk the list or the
-/// tiles or step the highlighted row's `level` (omp's thinking effort, shown
-/// once the first step opts in). A row with no level leaves Shift+←/→ to
-/// the program's own selection, as native editing would.
+/// that picker draws `tiles`, or a line break while an inline picker is open:
+/// the program's keys, which walk the list or the tiles or step the
+/// highlighted row's `level` (omp's thinking effort, shown once the first
+/// step opts in). A row with no level leaves Shift+←/→ to the program's own
+/// selection, as native editing would.
 fn lists_at_caret(ui: &stencil_ui::Document, st: &State, op: EditOp<'_>) -> bool {
 	let EditOp::Command(cmd) = op else {
 		return false;
@@ -1136,6 +1194,7 @@ fn lists_at_caret(ui: &stencil_ui::Document, st: &State, op: EditOp<'_>) -> bool
 		EditCommand::MoveLeft { extend } | EditCommand::MoveRight { extend } => {
 			inline_picker(ui, st).is_some_and(|el| extend || ui.has_class(el, "lay-tiles"))
 		},
+		EditCommand::InsertNewline => inline_picker(ui, st).is_some(),
 		_ => {
 			Motion::of(cmd).is_some_and(|(m, extend)| m.is_vertical() && !extend)
 				&& list_at_caret(ui, st)

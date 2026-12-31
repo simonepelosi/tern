@@ -1,6 +1,5 @@
-# General › Start folder on an iPhone (settings-02): a text row like Shell, at a finger's size, its
-# value in Geist (empty: ~, home) and a chevron; a tap pushes its editor, the field focused and
-# under it the folders in the one typed so far, narrowing as it is typed; picking one sets it.
+# Desktop build simulating the phone layout: the desktop-only Global start
+# folder row pushes its text editor, which suggests folders as you type.
 size 390 844 3
 phone
 home-indicator 34
@@ -11,7 +10,7 @@ move 200 500
 wheel 0 320
 wait 300
 shot phone-settings-start
-click ".pf-row[aria-label^='Start folder']"
+click ".pf-row[aria-label^='Global start folder']"
 wait 500
 click ".pf-edit .pf-in"
 type "/usr/"

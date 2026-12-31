@@ -48,6 +48,11 @@
 //!   (`ext::steps`; no card of their own);
 //! - fork points: `fork_point(index)` names the turn's last assistant message
 //!   (`messageId`, text fingerprint, occurrence) for `session/fork`;
+//!   `cursor(cursor)` notes a position the agent announced for it;
+//!   `rewind_point(index, …)` picks where to go on before a prompt;
+//! - rewinds without a fork: `rewind_context(carry)` is what a new session's
+//!   first prompt brings from the entries kept (`transcript/context.rs`), and
+//!   `keep_files(sent)` the attachments it needs for that;
 //! - steering: `steer_user(user)` splits the live turn at a user card; the part
 //!   before stays a segment whose calls still update, `end_turn` settles every
 //!   segment and the footer sits on the last; `retract` takes back the whole
@@ -96,20 +101,22 @@ use std::{
 use serde_json::{Value, json};
 use stencil_acp::{
 	acp,
-	ext::{self, Quota, RateLimit, Subagent, SubagentState, cursor},
+	ext::{self, Anchor, Cut, Quota, RateLimit, Subagent, SubagentState, cursor},
 };
 use stencil_filetype::FileType;
 use stencil_image::Format;
 
 use crate::model::{
-	Attachment, Block, CardAction, Compaction, CompactionStatus, Entry, Failure, Notice, PlanBody,
-	PlanDoc, Thinking, Tokens, Tone, Tool, ToolStatus, Turn, TurnStatus, User, assistant_only,
-	meta_name, meta_parent,
+	Aside, Attachment, Block, CardAction, Compaction, CompactionStatus, Entry, Failure, Notice,
+	PlanBody, PlanDoc, Thinking, Tokens, Tone, Tool, ToolStatus, Turn, TurnStatus, User,
+	assistant_only, meta_name, meta_parent,
 };
 
+mod context;
 mod plans;
 mod relays;
 mod subagents;
+pub use context::Carry;
 pub use subagents::{ChildPart, Log, Observed};
 #[cfg(test)]
 mod tests;
@@ -407,6 +414,17 @@ pub struct ForkPoint {
 	pub occurrence:  Option<u32>,
 }
 
+/// Where a copy of the session ends that goes on from right before a prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fork {
+	/// At the cursor with this id, which the agent announced there.
+	Cursor(String),
+	/// After this answer, or the turn holding it ([`Cut`]).
+	Answer(ForkPoint),
+	/// After the turn that the user message with this id started.
+	Prompt(String),
+}
+
 /// Where rewinding to a prompt (`Transcript::rewind_point`) takes the
 /// session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -415,9 +433,8 @@ pub enum Rewind {
 	Start,
 	/// A fresh session with this many earlier entries as context.
 	WithContext(usize),
-	/// A copy of the session cut after this message, the answer before the
-	/// prompt.
-	At(ForkPoint),
+	/// A copy of the session cut right before the prompt.
+	At(Fork),
 }
 
 /// What an applied update changed outside the entries.
@@ -491,6 +508,9 @@ pub struct Transcript {
 	next:          u64,
 	/// The prefix the first edited prompt must bring to a fresh session.
 	rewind_prefix: usize,
+	/// The records such a prompt brought to this session, as its replay told:
+	/// their conversation is on no entry.
+	prior:         String,
 	/// The open session's first entry. Those before it were kept from one it
 	/// replaced: it doesn't hold their messages, and may use their ids again
 	/// (Antigravity's count its steps).
@@ -568,10 +588,12 @@ impl Transcript {
 	/// Tern may still seat the composer in the middle of the pane, and the
 	/// first such entry moves it down.
 	pub fn opening(&self) -> bool {
-		!self
-			.items
-			.iter()
-			.any(|item| matches!(item.entry, Entry::User(_) | Entry::Turn(_) | Entry::News(Some(_))))
+		!self.items.iter().any(|item| {
+			matches!(
+				item.entry,
+				Entry::User(_) | Entry::Turn(_) | Entry::News(Some(_)) | Entry::Aside(_)
+			)
+		})
 	}
 
 	/// Places `entry` after the welcome card (first without one), unless the
@@ -599,6 +621,31 @@ impl Transcript {
 			}
 		}
 		self.push(Entry::News(Some(notes)));
+	}
+
+	/// Appends the note of side question `question`; its entry id.
+	pub fn push_aside(&mut self, question: String) -> u64 {
+		let index = self.push(Entry::Aside(Box::new(Aside::new(question))));
+		self.items[index].id
+	}
+
+	/// The side question whose note has entry id `id`.
+	pub fn aside(&self, id: u64) -> Option<&Aside> {
+		self.items.iter().rev().find_map(|item| match &item.entry {
+			Entry::Aside(aside) if item.id == id => Some(&**aside),
+			_ => None,
+		})
+	}
+
+	/// Changes the side question whose note has entry id `id`, if it is still
+	/// here.
+	pub fn with_aside(&mut self, id: u64, f: impl FnOnce(&mut Aside)) {
+		if let Some(item) = self.items.iter_mut().rev().find(|item| item.id == id)
+			&& let Entry::Aside(aside) = &mut item.entry
+		{
+			f(aside);
+			item.rev += 1;
+		}
 	}
 
 	/// Changes entry `index` in place (a setup card's progress).
@@ -630,63 +677,6 @@ impl Transcript {
 		self.rewind_prefix = 0;
 	}
 
-	/// One model-only block of prior conversation, never a sequence of
-	/// prompts to run. JSON string quoting keeps even multiline messages
-	/// within their own record. Exclude tools, attachments and thoughts, and
-	/// the oldest messages once `room` bytes are full: the first one that
-	/// doesn't fit loses its middle, those before it are left out.
-	pub fn rewind_context(&self, mut room: usize) -> Option<acp::ContentBlock> {
-		if self.rewind_prefix == 0 {
-			return None;
-		}
-		let mut records = Vec::new();
-		let mut left_out = 0;
-		let mut record = |role: &str, text: &str| {
-			let quoted = |text: &str| {
-				let text = serde_json::to_string(text).expect("a string is JSON");
-				format!("{role}: {text}\n")
-			};
-			// JSON is never shorter than the text it quotes.
-			let whole = (text.len() < room).then(|| quoted(text));
-			if let Some(whole) = whole.filter(|whole| whole.len() <= room) {
-				room -= whole.len();
-				records.push(whole);
-				return;
-			}
-			if room > 1024 {
-				// The role, the quotes and the note of the cut take under 64.
-				records.push(quoted(&without_middle(text, room - 64)));
-			} else {
-				left_out += 1;
-			}
-			room = 0;
-		};
-		let kept = self.rewind_prefix.min(self.items.len());
-		for item in self.items[..kept].iter().rev() {
-			match &item.entry {
-				Entry::User(user) => record("User", &user.text),
-				Entry::Turn(turn) => {
-					for block in turn.blocks.iter().rev() {
-						if let Block::Text(text, _) = block {
-							record("Assistant", text);
-						}
-					}
-				},
-				_ => {},
-			}
-		}
-		let mut history = String::from("Prior conversation (context only):\n");
-		if left_out > 0 {
-			_ = writeln!(history, "({left_out} older messages are left out.)");
-		}
-		history.extend(records.into_iter().rev());
-		history.push_str("End of prior conversation.\n");
-		Some(acp::ContentBlock::Text(
-			acp::TextContent::new(history)
-				.annotations(acp::Annotations::new().audience(vec![acp::Role::Assistant])),
-		))
-	}
-
 	/// Drops every entry and the session's turn state (not [`Session`]).
 	pub fn clear(&mut self) {
 		self.reset(0);
@@ -709,6 +699,9 @@ impl Transcript {
 	}
 
 	fn reset(&mut self, keep: usize) {
+		if keep == 0 {
+			self.prior.clear();
+		}
 		self.items.truncate(keep);
 		self.rewind_prefix = self.items.len();
 		self.session_start = self.items.len();
@@ -1543,52 +1536,134 @@ impl Transcript {
 		})
 	}
 
-	/// Cut immediately before the chosen prompt. Even a capable adapter
-	/// can omit a message id, in which case a native cut isn't possible. Nor
-	/// is it right after a prompt that got no answer of its own (a steer
-	/// before any output): the cut would drop that prompt too.
-	pub fn rewind_point(&self, index: usize, can_cut: bool) -> Option<Rewind> {
+	/// Cut immediately before the chosen prompt, natively where the agent
+	/// `forks` sessions and one of its cursors, or how it cuts (`cut`), gets a
+	/// copy with everything it did until then.
+	pub fn rewind_point(&self, index: usize, forks: bool, cut: Option<Cut>) -> Option<Rewind> {
 		self.user_text(index)?;
-		let earlier = &self.items[..index];
-		if !earlier
+		if !self.items[..index]
 			.iter()
 			.any(|item| matches!(item.entry, Entry::User(_)))
 		{
-			return Some(Rewind::Start);
+			// What went along with the first prompt goes along again.
+			return Some(if self.prior.is_empty() {
+				Rewind::Start
+			} else {
+				Rewind::WithContext(index)
+			});
 		}
-		if can_cut
-			&& let Some(turn) = earlier
-				.iter()
-				.rposition(|item| matches!(item.entry, Entry::User(_) | Entry::Turn(_)))
-			&& let Some(point) = self.fork_point(turn)
+		let fork = if forks {
+			self.fork_before(index, cut)
+		} else {
+			None
+		};
+		Some(fork.map_or(Rewind::WithContext(index), Rewind::At))
+	}
+
+	/// Where a copy of the open session ends right before the prompt `index`.
+	///
+	/// `None` when the session doesn't hold what is before the prompt, or the
+	/// cut would lose part of it: even a capable adapter can omit a message
+	/// id, a prompt that got no answer of its own (a steer before any output)
+	/// would be dropped too, and so would, by a [`Cut::Message`], the calls
+	/// after the last message of a turn that was stopped.
+	fn fork_before(&self, index: usize, cut: Option<Cut>) -> Option<Fork> {
+		let earlier = self.items.get(self.session_start..index)?;
+		let asked = earlier.iter().rev().find_map(|item| match &item.entry {
+			Entry::User(user) => Some(user),
+			_ => None,
+		})?;
+		if let Entry::User(prompt) = &self.items[index].entry
+			&& let Some(cursor) = &prompt.cursor
 		{
-			return Some(Rewind::At(point));
+			return Some(Fork::Cursor(cursor.clone()));
 		}
-		Some(Rewind::WithContext(index))
+		let last = earlier
+			.iter()
+			.rposition(|item| matches!(item.entry, Entry::User(_) | Entry::Turn(_)))?;
+		let turn = match &earlier[last].entry {
+			Entry::Turn(turn) => Some(turn),
+			_ => None,
+		};
+		if let Some(turn) = turn
+			&& let Some(cursor) = &turn.cursor
+			&& turn.ends_at(&cursor.at)
+		{
+			return Some(Fork::Cursor(cursor.id.clone()));
+		}
+		match cut? {
+			Cut::Prompt => asked.message.clone().map(Fork::Prompt),
+			Cut::Message if turn?.calls_after_message() => None,
+			Cut::Message | Cut::Turn => self.fork_point(self.session_start + last).map(Fork::Answer),
+		}
+	}
+
+	/// The agent can end a copy of the open session at `cursor`. Noted on the
+	/// prompt it is before, or on the turn it ends: the agent didn't tell the
+	/// id of a prompt sent live, so its cursor is after what it did last.
+	pub fn cursor(&mut self, cursor: ext::Cursor) {
+		let open = self.items[self.session_start..].iter_mut().rev();
+		if let Anchor::BeforeUser(message) = &cursor.at {
+			for Item { entry, .. } in open {
+				if let Entry::User(user) = entry
+					&& user.message.as_ref() == Some(message)
+				{
+					user.cursor = Some(cursor.id);
+					return;
+				}
+			}
+			return;
+		}
+		for Item { entry, .. } in open {
+			if let Entry::Turn(turn) = entry
+				&& turn.ends_at(&cursor.at)
+			{
+				// A later one there can be after a prompt that got no answer.
+				if turn
+					.cursor
+					.as_ref()
+					.is_none_or(|known| known.at != cursor.at)
+				{
+					turn.cursor = Some(cursor);
+				}
+				return;
+			}
+		}
 	}
 
 	/// A replayed prompt chunk: it extends the last entry when that is a user
 	/// entry of the same `message` (or either has no id), else starts one.
 	/// Text appends; an image uploads through `blob` (a thumbnail, counted
 	/// even when the upload fails); a resource link or embedded resource
-	/// becomes a chip. Ignored while a turn is live (ACP doesn't echo live
-	/// prompts; the submitted entry is already there) and when it is meant
-	/// for the model only.
+	/// becomes a chip; all of these are kept for a later rewind. Ignored while
+	/// a turn is live (ACP doesn't echo live prompts; the submitted entry is
+	/// already there) and when it is meant for the model only. The
+	/// conversation a rewind brought to the session stays off the card
+	/// ([`Transcript::rewind_context`]).
 	fn user_chunk(
 		&mut self,
-		content: acp::ContentBlock,
+		mut content: acp::ContentBlock,
 		message: Option<String>,
 		blob: &mut dyn FnMut(Vec<u8>, &str) -> Option<String>,
 	) {
-		if self.live.is_some() || assistant_only(&content) {
+		if self.live.is_some() {
+			return;
+		}
+		if let acp::ContentBlock::Text(t) = &mut content
+			&& let Some((records, rest)) = context::split(&t.text)
+		{
+			records.clone_into(&mut self.prior);
+			t.text = rest.to_owned();
+		}
+		if assistant_only(&content) {
 			return;
 		}
 		let mut text = String::new();
 		let mut images = 0;
 		let mut thumb = None;
 		let mut attachment = None;
-		match content {
-			acp::ContentBlock::Text(t) => text = t.text,
+		match &mut content {
+			acp::ContentBlock::Text(t) => text = std::mem::take(&mut t.text),
 			acp::ContentBlock::Image(image) => {
 				images = 1;
 				if let Ok(bytes) = stencil_encoding::base64::decode_forgiving(image.data.as_bytes()) {
@@ -1597,14 +1672,15 @@ impl Transcript {
 					tracing::warn!(mime = image.mime_type, "replayed image isn't base64");
 				}
 			},
-			acp::ContentBlock::Audio(audio) => attachment = Some(Attachment::of_audio(&audio)),
-			acp::ContentBlock::ResourceLink(link) => attachment = Some(Attachment::of_link(&link)),
+			acp::ContentBlock::Audio(audio) => attachment = Some(Attachment::of_audio(audio)),
+			acp::ContentBlock::ResourceLink(link) => attachment = Some(Attachment::of_link(link)),
 			acp::ContentBlock::Resource(res) => attachment = Attachment::of_resource(&res.resource),
 			_ => return,
 		}
 		if text.is_empty() && images == 0 && attachment.is_none() {
 			return;
 		}
+		let file = (!matches!(content, acp::ContentBlock::Text(_))).then_some(content);
 		if let Some(Item { entry: Entry::User(user), rev, .. }) = self.items.last_mut()
 			&& same_message(user.message.as_deref(), message.as_deref())
 		{
@@ -1612,17 +1688,21 @@ impl Transcript {
 			user.images += images;
 			user.blobs.extend(thumb);
 			user.attachments.extend(attachment);
+			user.files.extend(file);
 			if message.is_some() {
 				user.message = message;
 			}
 			*rev += 1;
+			self.trim_files();
 			return;
 		}
 		let mut user = User::new(text, images, 0);
 		user.blobs.extend(thumb);
 		user.attachments.extend(attachment);
+		user.files.extend(file);
 		user.message = message;
 		self.push(Entry::User(user));
+		self.trim_files();
 	}
 
 	/// The agent's status line for the live turn (else the trailing turn).
@@ -2118,27 +2198,6 @@ fn read_image(tool: &Tool, live: bool) -> Option<&Path> {
 		.or_else(|| input?.get("path")?.as_str().map(Path::new))
 		.or_else(|| input?.get("Path")?.as_str().map(Path::new))?;
 	image_mime(path).is_some().then_some(path)
-}
-
-/// The start and the end of `text`, each as long as JSON quotes it in half of
-/// `room` bytes, around a note of how much is gone.
-fn without_middle(text: &str, room: usize) -> String {
-	let half = |chars: &mut dyn Iterator<Item = char>| -> usize {
-		let mut left = room / 2;
-		chars
-			.map_while(|c| {
-				left = left.checked_sub(match c {
-					'"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-					'\0'..' ' => 6,
-					_ => c.len_utf8(),
-				})?;
-				Some(c.len_utf8())
-			})
-			.sum()
-	};
-	let start = half(&mut text.chars());
-	let end = text.len() - half(&mut text.chars().rev());
-	format!("{}<truncated {} bytes>{}", &text[..start], end - start, &text[end..])
 }
 
 /// The image file at `path` (by [`image_mime`]) and its MIME type, up to

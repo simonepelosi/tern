@@ -846,7 +846,7 @@ fn build_address_summary(
 		.map(str::to_owned);
 
 	let func_ea = info.and_then(|i| i.func_ea).or(view.current_func_ea);
-	let func_info = func_ea.and_then(|fea| view.sidebar.functions.iter().find(|f| f.ea == fea));
+	let func_info = func_ea.and_then(|fea| view.sidebar.function(fea));
 	let func_name = info
 		.and_then(|i| i.func_name.as_deref())
 		.or_else(|| {

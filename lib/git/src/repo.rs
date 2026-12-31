@@ -547,6 +547,28 @@ pub struct ReviewRead {
 	pub detail: Option<Rc<ReviewDetail>>,
 	/// Why it could not be read.
 	pub error:  Option<String>,
+	/// Its latest read.
+	ticket:     u64,
+}
+
+/// A branch comparison a command waits on ([`RepoSession::compare_branch`]).
+struct Comparison {
+	/// The refresh that reads which branch is checked out, naming it.
+	ticket: u64,
+	/// What the branch is compared with.
+	base:   Option<String>,
+	/// How far it is.
+	step:   Compare,
+}
+
+/// A [`Comparison`]'s step.
+enum Compare {
+	/// `HEAD` is being read.
+	Head,
+	/// The source is being read by this ticket's [`Job::Review`].
+	Source(u64, ReviewSource),
+	/// The source, once read, or why there is none.
+	Done(Result<ReviewSource, String>),
 }
 
 /// Latest ticket per request kind.
@@ -558,8 +580,6 @@ struct Tickets {
 	detail:   u64,
 	/// Range detail.
 	range:    u64,
-	/// Review source.
-	review:   u64,
 	/// Open diff.
 	diff:     u64,
 	/// Open file.
@@ -605,8 +625,9 @@ pub struct RepoSession {
 	pub detail:          Option<Rc<CommitDetail>>,
 	/// The selected range's detail.
 	pub range:           Option<Rc<RangeDetail>>,
-	/// The review source read last ([`Self::read_review`]).
-	pub review:          Option<ReviewRead>,
+	/// The review sources read ([`Self::read_review`]), one each: reviews of
+	/// different branches keep their files beside each other.
+	reviews:             Vec<ReviewRead>,
 	/// "View all files" in the commit detail.
 	pub all_files:       bool,
 	/// The diff surface.
@@ -657,6 +678,8 @@ pub struct RepoSession {
 	/// Stored file reads by ticket ([`Self::read_blob`]): `None` until their
 	/// answer arrived.
 	blobs:               HashMap<u64, Option<Blob>>,
+	/// Branch comparisons not taken yet ([`Self::compare_branch`]).
+	comparisons:         Vec<Comparison>,
 	/// The newest [`Self::refresh`] not answered yet: its ticket and when it
 	/// was asked.
 	refreshing:          Option<(u64, Instant)>,
@@ -749,7 +772,7 @@ impl RepoSession {
 			sel: Selection::None,
 			detail: None,
 			range: None,
-			review: None,
+			reviews: Vec::new(),
 			all_files: false,
 			open: None,
 			peek: None,
@@ -774,6 +797,7 @@ impl RepoSession {
 			nav: Nav::default(),
 			tickets: Tickets { snapshot, ..Tickets::default() },
 			blobs: HashMap::new(),
+			comparisons: Vec::new(),
 			refreshing: None,
 			rest_until: None,
 			read: StatusRead::default(),
@@ -850,11 +874,63 @@ impl RepoSession {
 	pub fn poll(&mut self, notes: &mut Notes, quiet: Quiet) -> Vec<AiPatch> {
 		let mut patches = Vec::new();
 		for (ticket, event) in self.worker.drain() {
+			let read = match &event {
+				Event::Status { .. } => Some(Ok(())),
+				Event::Snapshot(snap) if !snap.provisional => Some(Ok(())),
+				Event::Failed { what, error }
+					if matches!(&**what, "refresh" | "status" | "snapshot") =>
+				{
+					Some(Err(error.clone()))
+				},
+				_ => None,
+			};
 			if let Some(patch) = self.apply(ticket, event, notes, quiet) {
 				patches.push(patch);
 			}
+			if let Some(read) = read {
+				self.head_read(ticket, &read);
+			}
 		}
 		patches
+	}
+
+	/// Reads the source of each [`Comparison`] whose refresh the read of
+	/// `ticket` answers, now that the snapshot has the branch checked out; a
+	/// read that failed ends it.
+	fn head_read(&mut self, ticket: u64, read: &Result<(), String>) {
+		for comparison in &mut self.comparisons {
+			if !matches!(comparison.step, Compare::Head) || ticket < comparison.ticket {
+				continue;
+			}
+			comparison.step = match (read, self.snap.head.branch()) {
+				(Err(error), _) => Compare::Done(Err(error.clone())),
+				(Ok(()), None) => Compare::Done(Err(tr!("error.review-detached-head").into_owned())),
+				(Ok(()), Some(tip)) => {
+					let source =
+						ReviewSource::Branch { tip: tip.to_owned(), base: comparison.base.take() };
+					Compare::Source(self.worker.submit(Job::Review(source.clone())), source)
+				},
+			};
+			self.version += 1;
+		}
+	}
+
+	/// Ends the [`Comparison`] whose source `ticket` reads, with `error` when
+	/// it could not; false when `ticket` is no comparison's.
+	fn compared(&mut self, ticket: u64, error: Option<&str>) -> bool {
+		for comparison in &mut self.comparisons {
+			if let Compare::Source(asked, source) = &comparison.step
+				&& *asked == ticket
+			{
+				comparison.step = Compare::Done(match error {
+					Some(error) => Err(error.to_owned()),
+					None => Ok(source.clone()),
+				});
+				self.version += 1;
+				return true;
+			}
+		}
+		false
 	}
 
 	/// Applies one worker event (see the module docs for ticket rules).
@@ -935,10 +1011,10 @@ impl RepoSession {
 				self.range = Some(Rc::from(range));
 			},
 			Event::Review(detail) => {
-				if ticket != self.tickets.review {
+				if self.compared(ticket, None) {
 					return None;
 				}
-				let review = self.review.as_mut().filter(|r| r.source == detail.source)?;
+				let review = self.reviews.iter_mut().find(|r| r.ticket == ticket)?;
 				review.detail = Some(Rc::from(detail));
 				review.error = None;
 			},
@@ -1052,6 +1128,9 @@ impl RepoSession {
 					*slot = Some(Blob::Failed(error));
 					return None;
 				}
+				if self.compared(ticket, Some(&error)) {
+					return None;
+				}
 				self.failed(ticket, &what, &error, notes);
 			},
 			// Viewers take it; nothing the git views render changed.
@@ -1087,9 +1166,7 @@ impl RepoSession {
 			open.error = Some(error.to_owned());
 			return;
 		}
-		if ticket == t.review
-			&& let Some(review) = &mut self.review
-		{
+		if let Some(review) = self.reviews.iter_mut().find(|r| r.ticket == ticket) {
 			review.error = Some(error.to_owned());
 			return;
 		}
@@ -1343,8 +1420,41 @@ impl RepoSession {
 	/// refresh costs: window focus, a finished command, a manual refresh.
 	/// Periodic polls ask [`Self::poll_due`] first.
 	pub fn refresh(&mut self) {
+		self.ask_refresh();
+	}
+
+	/// [`Self::refresh`], returning its ticket.
+	fn ask_refresh(&mut self) -> u64 {
 		let ticket = self.worker.submit(Job::Refresh);
 		self.refreshing = Some((ticket, Instant::now()));
+		ticket
+	}
+
+	/// Starts comparing the branch checked out now with `base` (`None`: the
+	/// branch it is compared with by default), for a command that waits on it:
+	/// reads `HEAD` again, which may have moved since the last snapshot, then
+	/// the comparison. The answer goes to [`Self::take_comparison`] and to no
+	/// review.
+	pub fn compare_branch(&mut self, base: Option<String>) -> u64 {
+		let ticket = self.ask_refresh();
+		self
+			.comparisons
+			.push(Comparison { ticket, base, step: Compare::Head });
+		ticket
+	}
+
+	/// The answer to [`Self::compare_branch`]'s `ticket` once it is there
+	/// (taken once): the source comparing the branch, which can be read, or
+	/// why there is none.
+	pub fn take_comparison(&mut self, ticket: u64) -> Option<Result<ReviewSource, String>> {
+		let at = self
+			.comparisons
+			.iter()
+			.position(|c| c.ticket == ticket && matches!(c.step, Compare::Done(_)))?;
+		match self.comparisons.swap_remove(at).step {
+			Compare::Done(answer) => Some(answer),
+			Compare::Head | Compare::Source(..) => None,
+		}
 	}
 
 	/// Whether a periodic poll may refresh it at `now`: no refresh is
@@ -1585,14 +1695,35 @@ impl RepoSession {
 	/// branch's tip may have moved), the files read before for the same
 	/// source showing until it lands.
 	pub fn read_review(&mut self, source: ReviewSource) {
-		let detail = self
-			.review
-			.take()
-			.filter(|r| r.source == source)
-			.and_then(|r| r.detail);
-		self.tickets.review = self.worker.submit(Job::Review(source.clone()));
-		self.review = Some(ReviewRead { source, detail, error: None });
+		let ticket = self.worker.submit(Job::Review(source.clone()));
+		if let Some(review) = self.reviews.iter_mut().find(|r| r.source == source) {
+			review.ticket = ticket;
+			review.error = None;
+		} else {
+			self
+				.reviews
+				.push(ReviewRead { source, detail: None, error: None, ticket });
+		}
 		self.touch();
+	}
+
+	/// What was read of review `source`, once asked for
+	/// ([`Self::read_review`]).
+	pub fn review(&self, source: &ReviewSource) -> Option<&ReviewRead> {
+		self.reviews.iter().find(|r| r.source == *source)
+	}
+
+	/// Whether every review source asked for was read, or could not be.
+	pub fn reviews_read(&self) -> bool {
+		self
+			.reviews
+			.iter()
+			.all(|r| r.detail.is_some() || r.error.is_some())
+	}
+
+	/// Forgets the review sources `keep` says no review reads.
+	pub fn keep_reviews(&mut self, keep: impl Fn(&ReviewSource) -> bool) {
+		self.reviews.retain(|r| keep(&r.source));
 	}
 
 	/// Selects a commit outside the graph (a stash entry) to show its
@@ -1911,10 +2042,10 @@ impl RepoSession {
 		};
 		let reviewed = |scope: &Scope| {
 			self
-				.review
-				.as_ref()
-				.and_then(|r| r.detail.as_ref())
-				.filter(|d| d.scope == *scope)
+				.reviews
+				.iter()
+				.filter_map(|r| r.detail.as_ref())
+				.find(|d| d.scope == *scope)
 				.map(|d| committed(&d.files, scope))
 		};
 		match &open.home {
@@ -2838,8 +2969,8 @@ mod tests {
 	use crate::{
 		GitConfig,
 		model::{
-			Change, Commit, DiffDoc, DiffRequest, DiffRow, Line, RowKind, Scope, Snapshot, Working,
-			WorkingFile,
+			Change, Commit, DiffDoc, DiffRequest, DiffRow, Line, ReviewDetail, ReviewSource, RowKind,
+			Scope, Snapshot, Working, WorkingFile,
 		},
 		notes::{Level, Notes},
 		ops::Op,
@@ -2914,6 +3045,98 @@ mod tests {
 	/// A status event of `files`.
 	fn status(files: Vec<WorkingFile>) -> Event {
 		Event::Status { working: Working { files }, operation: None }
+	}
+
+	/// A complete snapshot with `branch` checked out.
+	fn on_branch(branch: &str) -> Event {
+		let head = crate::model::Head::Branch { name: branch.into(), oid: Some("abc".into()) };
+		Event::Snapshot(Box::new(Snapshot { head, ..Snapshot::default() }))
+	}
+
+	/// Branch `tip` compared with `develop`.
+	fn since_develop(tip: &str) -> ReviewSource {
+		ReviewSource::Branch { tip: tip.into(), base: Some("develop".into()) }
+	}
+
+	/// What the worker read of `source`.
+	fn read_of(source: &ReviewSource) -> Event {
+		Event::Review(Box::new(ReviewDetail {
+			source:  source.clone(),
+			scope:   Scope::Staged,
+			base:    None,
+			commits: 1,
+			files:   Vec::new(),
+		}))
+	}
+
+	#[test]
+	fn a_branch_comparison_reads_head_again_and_answers_for_the_branch_it_finds() {
+		let script = Script::default();
+		let mut s = script.session();
+		script.answer(&mut s, 1, on_branch("feature"));
+		let ticket = s.compare_branch(Some("develop".into()));
+		assert_eq!(ticket, 2, "a refresh of its own");
+		// A read asked for before it may hold the branch left since.
+		script.answer(&mut s, 1, on_branch("feature"));
+		assert!(
+			!script
+				.0
+				.jobs
+				.borrow()
+				.iter()
+				.any(|j| matches!(j, Job::Review(_)))
+		);
+		script.answer(&mut s, 2, on_branch("other"));
+		let source = since_develop("other");
+		assert_eq!(script.0.jobs.borrow().last(), Some(&Job::Review(source.clone())));
+		assert_eq!(s.take_comparison(ticket), None, "its base is still unread");
+		script.answer(&mut s, 3, read_of(&source));
+		assert_eq!(s.take_comparison(ticket), Some(Ok(source.clone())));
+		assert_eq!(s.take_comparison(ticket), None, "taken once");
+		assert!(s.review(&source).is_none(), "no review reads it");
+	}
+
+	#[test]
+	fn a_branch_comparison_ends_with_the_read_that_failed() {
+		let failed = |what: &'static str| Event::Failed { what: what.into(), error: what.into() };
+		let script = Script::default();
+		let mut s = script.session();
+		// The repository was found but its first snapshot fails.
+		let unread = s.compare_branch(None);
+		script.answer(&mut s, 2, failed("snapshot"));
+		assert_eq!(s.take_comparison(unread), Some(Err("snapshot".into())));
+
+		let bad_base = s.compare_branch(Some("typo".into()));
+		script.answer(&mut s, 3, on_branch("feature"));
+		script.answer(&mut s, 4, failed("review"));
+		assert_eq!(s.take_comparison(bad_base), Some(Err("review".into())));
+
+		let detached = s.compare_branch(None);
+		let head = crate::model::Head::Detached { oid: "abc".into() };
+		let snap = Snapshot { head, ..Snapshot::default() };
+		script.answer(&mut s, 5, Event::Snapshot(Box::new(snap)));
+		let answer = s.take_comparison(detached).expect("answered");
+		assert!(answer.is_err_and(|e| e.contains("detached")));
+	}
+
+	#[test]
+	fn reviews_of_two_branches_keep_their_files_beside_each_other() {
+		let script = Script::default();
+		let mut s = script.session();
+		script.answer(&mut s, 1, on_branch("one"));
+		let (one, two) = (since_develop("one"), since_develop("two"));
+		s.read_review(one.clone());
+		s.read_review(two.clone());
+		script.answer(&mut s, 3, read_of(&two));
+		assert!(!s.reviews_read());
+		script.answer(&mut s, 2, read_of(&one));
+		assert!(s.reviews_read());
+		for source in [&one, &two] {
+			let detail = s.review(source).and_then(|r| r.detail.as_ref());
+			assert_eq!(detail.map(|d| &d.source), Some(source));
+		}
+		s.keep_reviews(|source| *source == two);
+		assert!(s.review(&one).is_none() && s.review(&two).is_some());
 	}
 
 	#[test]

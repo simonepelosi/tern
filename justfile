@@ -579,7 +579,7 @@ ui-bench-build:
     cd bench/perf/electron && bun install --frozen-lockfile
 
 # Benchmark StencilKit against Electron, GPUI and Rune on this Mac (bench/perf/SPEC.md): each app opens
-# 1280x800 at scale 1 on the main display and paces to its refresh; the harness samples each app's
+# 1280x800 on the main display, at its scale, and paces to its refresh; the harness samples each app's
 # process tree through libSystem. Windows appear on screen: leave the machine alone while it runs.
 # Writes bench/perf/results/<date>-<host>-macos.{json,md}; methodology in bench/perf/README.md.
 [group('bench')]

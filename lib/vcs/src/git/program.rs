@@ -122,8 +122,9 @@ fn resolved() -> Cow<'static, ProbeResolution> {
 	}
 	let search = SearchPath::read();
 	let cwd = std::env::current_dir().ok();
-	let found =
-		probe_candidates(&search.lists(), cwd.as_deref(), |path| probe_within(path, PROBE_TIMEOUT));
+	let found = probe_candidates(&search.lists(), cwd.as_deref(), |path| {
+		probe_within(&mut Command::new(path), PROBE_TIMEOUT)
+	});
 	match &found {
 		Ok(path) => tracing::debug!(git = %path.display(), "git resolved"),
 		Err(failures) => tracing::warn!(?failures, "no git runs"),
@@ -267,17 +268,16 @@ fn probe_failure_message(failures: &[(PathBuf, ProbeError)]) -> String {
 	stencil_i18n::tr!("git.no_working_git", failures = details)
 }
 
-/// Runs `git --version` at `path`, bounding the run and its output together:
-/// a process the program leaves behind may hold the pipe open after it exits.
-fn probe_within(path: &Path, timeout: Duration) -> Result<(), ProbeError> {
-	let mut command = Command::new(path);
+/// Runs `git --version`, bounding the run and its output together: a
+/// process the program leaves behind may hold the pipe open after it exits.
+fn probe_within(command: &mut Command, timeout: Duration) -> Result<(), ProbeError> {
 	command
 		.arg("--version")
 		.env("LC_ALL", "C")
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped());
-	stencil_os::console::windowless(&mut command);
+	stencil_os::console::windowless(command);
 	let mut child = command
 		.spawn()
 		.map_err(|e| ProbeError::Reported(e.to_string()))?;
@@ -307,6 +307,7 @@ fn probe_within(path: &Path, timeout: Duration) -> Result<(), ProbeError> {
 	};
 	if !(stdout.done() && stderr.done()) {
 		// Its readers stay behind until whatever holds the pipes lets go.
+		let path = Path::new(command.get_program());
 		tracing::debug!(git = %path.display(), "git exited with its output still held open");
 	}
 	let (stdout, stderr) = (stdout.text(), stderr.text());
@@ -390,7 +391,8 @@ mod tests {
 
 	#[cfg(unix)]
 	fn probe(path: &Path) -> Result<(), String> {
-		probe_within(path, PROBE_TIMEOUT).map_err(|error| error.message().into_owned())
+		probe_within(&mut Command::new(path), PROBE_TIMEOUT)
+			.map_err(|error| error.message().into_owned())
 	}
 
 	#[test]
@@ -529,17 +531,13 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn a_wrapper_leaving_its_output_open_does_not_hold_the_probe() {
-		use std::os::unix::fs::PermissionsExt as _;
 		let root = tempfile::tempdir().expect("tmp");
 		let pid = root.path().join("pid");
-		let git = root.path().join(EXE);
-		let script = format!(
-			"#!/bin/sh\nsleep 60 &\necho $! > '{}'\necho 'git version 2.99.0'\n",
-			pid.display()
-		);
-		std::fs::write(&git, script).expect("wrapper");
-		std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-		let probed = probe_within(&git, Duration::from_millis(300));
+		// Measure the inherited pipes, not launching a newly created executable.
+		let mut git = Command::new("/bin/sh");
+		git.args(["-c", "sleep 60 & echo $! > \"$1\"; echo 'git version 2.99.0'", "git"])
+			.arg(&pid);
+		let probed = probe_within(&mut git, Duration::from_millis(300));
 		// The leftover is still there to kill: the probe didn't wait for it.
 		let alive = std::fs::read_to_string(&pid).is_ok_and(|pid| {
 			Command::new("kill")

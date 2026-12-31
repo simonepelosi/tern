@@ -223,7 +223,8 @@ pub struct Tray {
 	pub icon:    Option<Image>,
 	/// Text next to the icon (macOS).
 	pub title:   Option<String>,
-	/// Hover text.
+	/// Hover text (Windows and Linux); on macOS only what `VoiceOver` calls
+	/// the icon.
 	pub tooltip: Option<String>,
 	/// The icon's menu.
 	pub menu:    Option<Menu>,

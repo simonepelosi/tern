@@ -14,7 +14,7 @@ use stencil_settings::settings;
 
 /// The built-in agent ids a custom agent can't take: `stencil_acp`'s built-in
 /// table, which the wasm and iOS builds lack.
-const BUILT_IN: &[&str] = &["claude", "codex", "copilot", "agy", "vibe"];
+const BUILT_IN: &[&str] = &["claude", "codex", "copilot", "agy", "vibe", "opencode", "pi"];
 
 /// The agents section of `settings.json`: the agents run on the host whose
 /// shell they are typed in, which reads these from its own file, all but the
@@ -86,6 +86,11 @@ pub struct AgentSettings {
 	/// and [`Self::notify_turn_finished`] would post plays a sound instead,
 	/// unless its pane has the focus.
 	pub sound_in_front:         bool,
+	/// A command that stops out of sight to ask for a password waits on you
+	/// as a blocked agent does (`session::password`): with a needs-you card,
+	/// its tab's mark and what [`Self::notify_needs_attention`] posts. Not in
+	/// a browser.
+	pub notify_password:        bool = true,
 	/// A phone: while agents on a connected computer are under way and
 	/// Tern is not in front, the Lock Screen shows what they do (an iOS
 	/// Live Activity, an Android ongoing notification), one per computer,
@@ -598,6 +603,7 @@ mod tests {
 		assert!(empty.notify_needs_attention);
 		assert!(!empty.notify_turn_finished);
 		assert!(!empty.sound_in_front);
+		assert!(empty.notify_password);
 		assert!(empty.live_activity);
 		assert_eq!(empty, AgentSettings::default());
 

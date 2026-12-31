@@ -4,7 +4,7 @@
 //! ```text
 //! .tn-pane.disasm
 //!   .da-root
-//!     .da-head      calm 36px Geist bar: [sidebar] [Disasm|Graph|Pseudo|Hex] · segment › symbol · backend · [split|dir|swap|info|repl|save|⋯]
+//!     .da-head      calm 36px Geist bar: [sidebar] [Disasm|Graph|Pseudo|Hex] · segment › symbol · backend · [split|dir|swap|info|repl|save|⋯|✕]
 //!     .da-navband   6px interactive muted-Geist address-space minimap
 //!     .da-main
 //!       .da-side    collapsible docked navigator (Funcs · Names · Strings · Types · Imports · Exports · Segs · Marks · Problems · Libs)
@@ -23,23 +23,26 @@ pub mod linear;
 pub mod menus;
 pub mod modals;
 pub mod navband;
+pub mod pages;
 pub mod pseudo;
 pub mod sidebar;
 pub mod state;
+pub mod world;
 
 use std::{
 	fs,
 	path::{Path, PathBuf},
+	rc::Rc,
 	sync::Arc,
 };
 
 use stencil_disasm::{
 	BackendId, DecompileOptions, DisasmOp, DisasmReply, ExportKind, FindNextKind, InvalidationScope,
-	LayoutMetrics, ListSort, OperandRepr, PagedList, SearchKind, analyze_static, layout_cfg,
-	layout_proximity, static_linear_slice,
+	LayoutMetrics, OperandRepr, PagedList, SearchKind, analyze_static, layout_cfg, layout_proximity,
+	static_linear_slice,
 };
 #[cfg(native)]
-use stencil_disasm::{DisasmEvent, OpenOptions};
+use stencil_disasm::{DisasmError, DisasmEvent, OpenOptions};
 use stencil_kit::ToastLevel;
 use stencil_ui::{
 	Document, EventKind, InlineStyle, NodeId, PointerButton, RetainedComponent, Tag,
@@ -49,12 +52,14 @@ use stencil_ui::{
 use tern_icons::Icon;
 
 pub use self::state::{
-	ActiveModal, BackendPhase, DisasmManager, DisasmView, DrawerState, GraphState, HexState,
-	InspectorState, LINEAR_PAGE_ROWS, LinearState, PendingKind, PseudoState, ReplEntry, ResizeDrag,
-	ResizeTarget, SidebarState, TopMenuKind,
+	ActiveModal, BackendPhase, DisasmManager, DisasmView, DrawerState, FolderEdit, GraphState,
+	HexState, InspectorState, LINEAR_PAGE_ROWS, LinearState, PendingKind, PseudoState, ReplEntry,
+	ResizeDrag, ResizeTarget, SidebarState, TopMenuKind,
 };
 use super::{
 	Tern,
+	commands::Command,
+	guard,
 	keymap::{self, Action, DisasmChord},
 	services::Capability,
 };
@@ -141,6 +146,7 @@ enum DisasmAct {
 	ToggleDrawer,
 	SaveDb,
 	OpenActionsMenu(f32, f32),
+	Close,
 	ResizeStart { target: ResizeTarget, node: NodeId, x: f32, y: f32 },
 	ResizeMove { target: ResizeTarget, x: f32, y: f32 },
 	ResizeEnd { target: ResizeTarget, node: NodeId },
@@ -439,6 +445,11 @@ impl RetainedComponent for DisasmPane {
 								doc.emit(ev.current, DisasmAct::OpenActionsMenu(rect.x, rect.y + rect.h + 4.0));
 							}}><i:more/></button>
 					</div>
+					// Hidden where the pane wears its header, which has its own (shell.css).
+					<button class="da-ic-btn tn-bar-x"
+						title={Command::ClosePane.title()}
+						aria-label={stencil_i18n::tr!("stage.stage.close_block")}
+						on:click={DisasmAct::Close}><i:x/></button>
 				</div>
 				<div class="da-nav-slot"/>
 				<div class="da-main">
@@ -609,6 +620,7 @@ fn mount(ui: &mut Document, body: NodeId, id: u64, block: &DisasmBlock) -> Disas
 		nav_forward: Vec::new(),
 		cursor_ea: block.cursor_ea,
 		current_func_ea: None,
+		unresolved_ea: None,
 		modal: ActiveModal::None,
 		modal_rev: 0,
 		modal_input_seq: 0,
@@ -659,13 +671,13 @@ fn seed_static_snapshot(view: &mut DisasmView, path: &Path, slice_arch: Option<&
 		view.meta = snap.meta.clone();
 		view.nav_band = snap.nav_band.clone();
 		view.linear.metrics = snap.linear_metrics.clone();
-		view.sidebar.functions = snap.functions.clone();
+		view.sidebar.functions = snap.functions.iter().cloned().map(Rc::new).collect();
 		view.sidebar.functions_total = snap.functions.len() as u64;
-		view.sidebar.strings = snap.strings.clone();
+		view.sidebar.strings = snap.strings.iter().cloned().map(Rc::new).collect();
 		view.sidebar.strings_total = snap.strings.len() as u64;
-		view.sidebar.imports = snap.imports.clone();
+		view.sidebar.imports = snap.imports.iter().cloned().map(Rc::new).collect();
 		view.sidebar.imports_total = snap.imports.len() as u64;
-		view.sidebar.exports = snap.exports.clone();
+		view.sidebar.exports = snap.exports.iter().cloned().map(Rc::new).collect();
 		view.sidebar.exports_total = snap.exports.len() as u64;
 		view.sidebar.segments = snap.segments.clone();
 		view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
@@ -776,6 +788,9 @@ fn handle_disasm_action(app: &mut Tern, id: u64, act: &DisasmAct) {
 		DisasmAct::ToggleDrawer => toggle_drawer(app, id, None),
 		DisasmAct::SaveDb => save_db(app, id),
 		DisasmAct::OpenActionsMenu(x, y) => menus::open_actions_menu(app, id, *x, *y),
+		DisasmAct::Close => {
+			guard::close(app, guard::Target::Pane(id));
+		},
 		DisasmAct::ResizeStart { target, node, x, y } => {
 			let Some((start_value, split_vertical)) =
 				app.session.pane(id).and_then(Pane::disasm).map(|b| {
@@ -977,18 +992,13 @@ fn sync_one(ui: &mut Document, view: &mut DisasmView, block: &DisasmBlock) {
 				.current_func_ea
 				.or_else(|| view.find_func_containing(view.cursor_ea))
 				.and_then(|fea| {
-					view
-						.sidebar
-						.functions
-						.iter()
-						.find(|f| f.ea == fea)
-						.map(|f| {
-							if block.demangle {
-								f.demangled.as_deref().unwrap_or(f.name.as_str()).to_owned()
-							} else {
-								f.name.clone()
-							}
-						})
+					view.sidebar.function(fea).map(|f| {
+						if block.demangle {
+							f.demangled.as_deref().unwrap_or(f.name.as_str()).to_owned()
+						} else {
+							f.name.clone()
+						}
+					})
 				})
 		})
 		.or_else(|| (view.cursor_ea != 0).then(|| view.fmt_ea(view.cursor_ea)))
@@ -1176,58 +1186,18 @@ fn handle_event(app: &mut Tern, id: u64, ev: DisasmEvent) {
 			submit_op(app, id, DisasmOp::NavBand { buckets: 512 }, PendingKind::NavBand);
 			submit_op(app, id, DisasmOp::LinearMetrics, PendingKind::LinearMetrics);
 			submit_op(app, id, DisasmOp::ListSegments, PendingKind::Segments);
-			submit_op(
-				app,
-				id,
-				DisasmOp::ListFunctions {
-					offset: 0,
-					limit:  500,
-					filter: None,
-					sort:   ListSort::Address,
-				},
-				PendingKind::Functions { filter_seq: 0 },
-			);
-			submit_op(
-				app,
-				id,
-				DisasmOp::ListStrings {
-					offset: 0,
-					limit:  500,
-					filter: None,
-					sort:   ListSort::Address,
-				},
-				PendingKind::Strings { filter_seq: 0 },
-			);
-			submit_op(
-				app,
-				id,
-				DisasmOp::ListTypes { offset: 0, limit: 500, filter: None },
-				PendingKind::Types { filter_seq: 0 },
-			);
-			submit_op(
-				app,
-				id,
-				DisasmOp::ListImports { offset: 0, limit: 500, filter: None },
-				PendingKind::Imports { filter_seq: 0 },
-			);
-			submit_op(
-				app,
-				id,
-				DisasmOp::ListExports { offset: 0, limit: 500, filter: None },
-				PendingKind::Exports { filter_seq: 0 },
-			);
-			submit_op(
-				app,
-				id,
-				DisasmOp::ListNames { offset: 0, limit: 500, filter: None, sort: ListSort::Address },
-				PendingKind::Names { filter_seq: 0 },
-			);
-			submit_op(
-				app,
-				id,
-				DisasmOp::ListProblems { offset: 0, limit: 500 },
-				PendingKind::Problems,
-			);
+			for tab in [
+				SideTab::Functions,
+				SideTab::Strings,
+				SideTab::Types,
+				SideTab::Imports,
+				SideTab::Exports,
+				SideTab::Names,
+				SideTab::Problems,
+			] {
+				pages::restart(app, id, tab);
+			}
+			pages::refresh_folders(app, id);
 			if meta.capabilities.type_libs {
 				submit_op(app, id, DisasmOp::ListTypeLibs, PendingKind::TypeLibs);
 			}
@@ -1266,9 +1236,12 @@ fn handle_event(app: &mut Tern, id: u64, ev: DisasmEvent) {
 				.stage
 				.registered_mut::<crate::view::disasm::DisasmView>(id)
 			{
+				view.sidebar.loading.clear();
 				view.push_log(format!("Worker exited: {message}"));
 				view.phase = BackendPhase::Fallback(message);
 			}
+			// The one table the static snapshot pages: its rows are the worker's.
+			pages::restart(app, id, SideTab::Names);
 		},
 		DisasmEvent::Reply { ticket, result, dirty } => {
 			let kind = app
@@ -1288,6 +1261,26 @@ fn handle_event(app: &mut Tern, id: u64, ev: DisasmEvent) {
 			match result {
 				Ok(reply) => apply_reply(app, id, kind, reply),
 				Err(err) => {
+					match &kind {
+						PendingKind::Mutation | PendingKind::FolderMutation => {
+							// The worker's own words, without its exception class.
+							let message = match &err {
+								DisasmError::Rpc { message, .. } => message.clone(),
+								err => err.to_string(),
+							};
+							stencil_kit::toast_level(&mut app.ui, ToastLevel::Error, &message, "");
+							if matches!(kind, PendingKind::FolderMutation) {
+								// An edit that could not be undone whole leaves some of
+								// it.
+								invalidate_scopes(app, id, &[InvalidationScope::Folders]);
+							}
+						},
+						PendingKind::Page { key, offset } => {
+							pages::answered(app, id, key, *offset, None);
+						},
+						PendingKind::EaInfo(ea) => function_resolved(app, id, *ea, None),
+						_ => {},
+					}
 					if let Some(view) = app
 						.stage
 						.registered_mut::<crate::view::disasm::DisasmView>(id)
@@ -1396,48 +1389,15 @@ fn apply_reply(app: &mut Tern, id: u64, kind: PendingKind, reply: DisasmReply) {
 				view.pseudo.rev = view.pseudo.rev.wrapping_add(1);
 			}
 		},
-		(PendingKind::Functions { filter_seq }, DisasmReply::Functions(list)) => {
-			if let Some(view) = app
-				.stage
-				.registered_mut::<crate::view::disasm::DisasmView>(id)
-				&& (filter_seq == 0 || filter_seq == view.sidebar.filter_seq)
-			{
-				view.sidebar.functions = list.items;
-				view.sidebar.functions_total = list.total;
-				view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
-			}
+		(PendingKind::Page { key, offset }, reply) => {
+			pages::answered(app, id, &key, offset, Some(reply));
 		},
-		(PendingKind::Strings { filter_seq }, DisasmReply::Strings(list)) => {
+		(PendingKind::FunctionFolders, DisasmReply::FunctionFolders(folders)) => {
 			if let Some(view) = app
 				.stage
 				.registered_mut::<crate::view::disasm::DisasmView>(id)
-				&& (filter_seq == 0 || filter_seq == view.sidebar.filter_seq)
 			{
-				view.sidebar.strings = list.items;
-				view.sidebar.strings_total = list.total;
-				view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
-			}
-		},
-		(PendingKind::Imports { filter_seq }, DisasmReply::Imports(list)) => {
-			if let Some(view) = app
-				.stage
-				.registered_mut::<crate::view::disasm::DisasmView>(id)
-				&& (filter_seq == 0 || filter_seq == view.sidebar.filter_seq)
-			{
-				view.sidebar.imports = list.items;
-				view.sidebar.imports_total = list.total;
-				view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
-			}
-		},
-		(PendingKind::Exports { filter_seq }, DisasmReply::Exports(list)) => {
-			if let Some(view) = app
-				.stage
-				.registered_mut::<crate::view::disasm::DisasmView>(id)
-				&& (filter_seq == 0 || filter_seq == view.sidebar.filter_seq)
-			{
-				view.sidebar.exports = list.items;
-				view.sidebar.exports_total = list.total;
-				view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
+				pages::apply_folders(view, folders);
 			}
 		},
 		(PendingKind::Segments, DisasmReply::Segments(segs)) => {
@@ -1446,17 +1406,6 @@ fn apply_reply(app: &mut Tern, id: u64, kind: PendingKind, reply: DisasmReply) {
 				.registered_mut::<crate::view::disasm::DisasmView>(id)
 			{
 				view.sidebar.segments = segs;
-				view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
-			}
-		},
-		(PendingKind::Types { filter_seq }, DisasmReply::Types(list)) => {
-			if let Some(view) = app
-				.stage
-				.registered_mut::<crate::view::disasm::DisasmView>(id)
-				&& (filter_seq == 0 || filter_seq == view.sidebar.filter_seq)
-			{
-				view.sidebar.types = list.items;
-				view.sidebar.types_total = list.total;
 				view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
 			}
 		},
@@ -1493,18 +1442,16 @@ fn apply_reply(app: &mut Tern, id: u64, kind: PendingKind, reply: DisasmReply) {
 				view.hex.rev = view.hex.rev.wrapping_add(1);
 			}
 		},
-		(PendingKind::EaInfo(_), DisasmReply::EaInfo(info)) => {
+		(PendingKind::EaInfo(ea), DisasmReply::EaInfo(info)) => {
 			let func_ea = info.func_ea;
 			if let Some(view) = app
 				.stage
 				.registered_mut::<crate::view::disasm::DisasmView>(id)
 			{
-				if let Some(fea) = func_ea {
-					view.current_func_ea = Some(fea);
-				}
 				view.inspector.ea_info = Some(info);
 				view.inspector.rev = view.inspector.rev.wrapping_add(1);
 			}
+			function_resolved(app, id, ea, func_ea);
 		},
 		(PendingKind::Search { .. }, DisasmReply::Search(hits)) => {
 			if let Some(view) = app
@@ -1527,7 +1474,7 @@ fn apply_reply(app: &mut Tern, id: u64, kind: PendingKind, reply: DisasmReply) {
 				view.drawer.rev = view.drawer.rev.wrapping_add(1);
 			}
 		},
-		(PendingKind::Mutation, DisasmReply::Mutation(res)) => {
+		(PendingKind::Mutation | PendingKind::FolderMutation, DisasmReply::Mutation(res)) => {
 			if !res.summary.is_empty() {
 				if let Some(view) = app
 					.stage
@@ -1594,25 +1541,6 @@ fn apply_reply(app: &mut Tern, id: u64, kind: PendingKind, reply: DisasmReply) {
 				view.stack_frame_ea = Some(func_ea);
 				view.stack_frame = Some(sf);
 				view.inspector.rev = view.inspector.rev.wrapping_add(1);
-			}
-		},
-		(PendingKind::Names { filter_seq }, DisasmReply::Names(list)) => {
-			if let Some(view) = app
-				.stage
-				.registered_mut::<crate::view::disasm::DisasmView>(id)
-				&& (filter_seq == 0 || filter_seq == view.sidebar.filter_seq)
-			{
-				view.names = list;
-				view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
-			}
-		},
-		(PendingKind::Problems, DisasmReply::Problems(list)) => {
-			if let Some(view) = app
-				.stage
-				.registered_mut::<crate::view::disasm::DisasmView>(id)
-			{
-				view.problems = list;
-				view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
 			}
 		},
 		(PendingKind::TypeLibs, DisasmReply::TypeLibs(libs)) => {
@@ -1772,46 +1700,21 @@ fn invalidate_scopes(app: &mut Tern, id: u64, scopes: &[InvalidationScope]) {
 			.and_then(|b| b.il_level.clone());
 		request_decompile(app, id, fea, il);
 	}
-	if all || scopes.contains(&InvalidationScope::Functions) {
-		let filter = app
-			.stage
-			.registered::<crate::view::disasm::DisasmView>(id)
-			.map(|v| v.sidebar.filter.clone())
-			.filter(|s| !s.is_empty());
-		let sort = app
-			.stage
-			.registered::<crate::view::disasm::DisasmView>(id)
-			.map_or(ListSort::Address, |v| v.sidebar.sort);
-		submit_op(
-			app,
-			id,
-			DisasmOp::ListFunctions { offset: 0, limit: 500, filter: filter.clone(), sort },
-			PendingKind::Functions { filter_seq: 0 },
-		);
-		submit_op(
-			app,
-			id,
-			DisasmOp::ListNames { offset: 0, limit: 500, filter, sort },
-			PendingKind::Names { filter_seq: 0 },
-		);
+	let functions = all || scopes.contains(&InvalidationScope::Functions);
+	let tables = all || scopes.contains(&InvalidationScope::Tables);
+	if functions || scopes.contains(&InvalidationScope::Folders) {
+		pages::refresh_folders(app, id);
+		pages::refresh(app, id, SideTab::Functions);
+	}
+	if functions || tables {
+		pages::refresh(app, id, SideTab::Names);
 	}
 	if all || scopes.contains(&InvalidationScope::Types) {
-		submit_op(
-			app,
-			id,
-			DisasmOp::ListTypes { offset: 0, limit: 500, filter: None },
-			PendingKind::Types { filter_seq: 0 },
-		);
+		pages::refresh(app, id, SideTab::Types);
 	}
-	if all || scopes.contains(&InvalidationScope::Tables) {
+	if tables {
 		submit_op(app, id, DisasmOp::ListSegments, PendingKind::Segments);
-		submit_op(
-			app,
-			id,
-			DisasmOp::ListNames { offset: 0, limit: 500, filter: None, sort: ListSort::Address },
-			PendingKind::Names { filter_seq: 0 },
-		);
-		submit_op(app, id, DisasmOp::ListProblems { offset: 0, limit: 500 }, PendingKind::Problems);
+		pages::refresh(app, id, SideTab::Problems);
 	}
 	if all || scopes.contains(&InvalidationScope::NavBand) {
 		submit_op(app, id, DisasmOp::NavBand { buckets: 512 }, PendingKind::NavBand);
@@ -1866,12 +1769,7 @@ pub fn send_op(app: &mut Tern, id: u64, op: DisasmOp) {
 		| DisasmOp::DecompileEx { func_ea, il_level, .. } => {
 			PendingKind::Decompile { func_ea: *func_ea, il_level: il_level.clone() }
 		},
-		DisasmOp::ListFunctions { .. } => PendingKind::Functions { filter_seq: 0 },
-		DisasmOp::ListStrings { .. } => PendingKind::Strings { filter_seq: 0 },
-		DisasmOp::ListImports { .. } => PendingKind::Imports { filter_seq: 0 },
-		DisasmOp::ListExports { .. } => PendingKind::Exports { filter_seq: 0 },
 		DisasmOp::ListSegments => PendingKind::Segments,
-		DisasmOp::ListTypes { .. } => PendingKind::Types { filter_seq: 0 },
 		DisasmOp::TypeDetail { name } => PendingKind::TypeDetail(name.clone()),
 		DisasmOp::Xrefs { ea } => PendingKind::Xrefs { ea: *ea, open_modal: false },
 		DisasmOp::ReadBytes { ea, .. } => PendingKind::HexBytes { ea: *ea },
@@ -1881,8 +1779,6 @@ pub fn send_op(app: &mut Tern, id: u64, op: DisasmOp) {
 		DisasmOp::Exec { code } => PendingKind::ReplExec { code: code.clone() },
 		DisasmOp::Save => PendingKind::Save,
 		DisasmOp::GetStackFrame { func_ea } => PendingKind::StackFrame(*func_ea),
-		DisasmOp::ListNames { .. } => PendingKind::Names { filter_seq: 0 },
-		DisasmOp::ListProblems { .. } => PendingKind::Problems,
 		DisasmOp::ListTypeLibs => PendingKind::TypeLibs,
 		DisasmOp::ListSignatures => PendingKind::Signatures,
 		DisasmOp::XrefTree { ea, dir, .. } => PendingKind::XrefTree { ea: *ea, dir: dir.clone() },
@@ -1892,6 +1788,10 @@ pub fn send_op(app: &mut Tern, id: u64, op: DisasmOp) {
 		DisasmOp::Assemble { ea, patch, .. } => PendingKind::Assemble { ea: *ea, patch: *patch },
 		DisasmOp::ExportFile { kind, .. } => PendingKind::Export { kind: *kind },
 		DisasmOp::RunScriptFile { path } => PendingKind::ScriptFile { path: path.clone() },
+		DisasmOp::CreateFunctionFolder { .. }
+		| DisasmOp::RenameFunctionFolder { .. }
+		| DisasmOp::DeleteFunctionFolder { .. }
+		| DisasmOp::MoveFunctions { .. } => PendingKind::FolderMutation,
 		_ => PendingKind::Mutation,
 	};
 	submit_op(app, id, op, kind);
@@ -1926,36 +1826,25 @@ fn sync_to_ea(app: &mut Tern, id: u64, ea: u64, center_linear: bool) {
 		b.cursor_ea = ea;
 	}
 
-	let (_show_linear, show_graph, show_call_graph, show_pseudo, show_hex, il_level) = app
+	let show_hex = app
 		.session
 		.pane(id)
 		.and_then(Pane::disasm)
-		.map_or((true, false, false, false, false, None), |b| {
-			let (l, g, p, h) = b.visible_surfaces();
-			let cg = b.primary_surface == StageSurface::CallGraph
-				|| (b.split_open && b.split_surface == StageSurface::CallGraph);
-			(l, g && !cg, cg, p, h, b.il_level.clone())
-		});
+		.is_some_and(|b| b.visible_surfaces().3);
 
-	let (is_ready, func_ea, need_cfg, need_pseudo) = if let Some(view) =
-		app.stage
-			.registered_mut::<crate::view::disasm::DisasmView>(id)
+	let (is_ready, resolved) = if let Some(view) = app
+		.stage
+		.registered_mut::<crate::view::disasm::DisasmView>(id)
 	{
-		let fea = view.find_func_containing(ea).or(view.current_func_ea);
-		view.current_func_ea = fea;
+		let ready = view.phase == BackendPhase::Ready;
+		let func = view.find_func_containing(ea);
+		if func.is_some() {
+			view.current_func_ea = func;
+		}
+		view.unresolved_ea = (ready && func.is_none()).then_some(ea);
 		pseudo::update_synced_lines(&mut view.pseudo, ea);
 		view.pseudo.rev = view.pseudo.rev.wrapping_add(1);
-		let need_cfg =
-			show_graph && fea.is_some_and(|f| view.graph.cfg.as_ref().is_none_or(|c| c.func_ea != f));
-		let need_pseudo = show_pseudo
-			&& fea.is_some_and(|f| {
-				view.pseudo.func.as_ref().is_none_or(|p| p.func_ea != f)
-					&& view.pseudo.loading_ea != Some(f)
-			});
-		if show_graph && !need_cfg {
-			graph::focus_ea(view, ea);
-		}
-		(view.phase == BackendPhase::Ready, fea, need_cfg, need_pseudo)
+		(ready, view.unresolved_ea.is_none())
 	} else {
 		return;
 	};
@@ -1967,37 +1856,90 @@ fn sync_to_ea(app: &mut Tern, id: u64, ea: u64, center_linear: bool) {
 		});
 		submit_op(app, id, DisasmOp::EaInfo { ea }, PendingKind::EaInfo(ea));
 		submit_op(app, id, DisasmOp::Xrefs { ea }, PendingKind::Xrefs { ea, open_modal: false });
-		if need_cfg && let Some(fea) = func_ea {
-			request_cfg(app, id, fea);
-		}
-		if show_call_graph && let Some(fea) = func_ea {
-			let need_cg = app
-				.stage
-				.registered::<crate::view::disasm::DisasmView>(id)
-				.is_some_and(|v| {
-					v.graph
-						.proximity
-						.as_ref()
-						.is_none_or(|p| p.center_ea != fea)
-				});
-			if need_cg {
-				request_call_graph(app, id, fea, 2, "both");
-			}
-		}
-		if need_pseudo && let Some(fea) = func_ea {
-			request_decompile(app, id, fea, il_level);
-		}
-		if show_hex {
-			let aligned = ea & !0xff;
-			submit_op(
-				app,
-				id,
-				DisasmOp::ReadBytes { ea: aligned, size: 2048 },
-				PendingKind::HexBytes { ea: aligned },
-			);
-		}
+	}
+	if resolved {
+		show_function(app, id);
+	}
+	if is_ready && show_hex {
+		let aligned = ea & !0xff;
+		submit_op(app, id, DisasmOp::ReadBytes { ea: aligned, size: 2048 }, PendingKind::HexBytes {
+			ea: aligned,
+		});
 	}
 	app.render();
+}
+
+/// Takes the worker's word for the function holding `ea` (`None`: it is in
+/// none), which the loaded rows may lack: it can be in a closed folder or on a
+/// page not loaded yet.
+fn function_resolved(app: &mut Tern, id: u64, ea: u64, func_ea: Option<u64>) {
+	let Some(view) = app
+		.stage
+		.registered_mut::<crate::view::disasm::DisasmView>(id)
+		.filter(|view| view.cursor_ea == ea)
+	else {
+		return;
+	};
+	let waited = view.unresolved_ea.take().is_some();
+	let moved = func_ea.is_some() && func_ea != view.current_func_ea;
+	if moved {
+		view.current_func_ea = func_ea;
+	}
+	if waited || moved {
+		show_function(app, id);
+	}
+}
+
+/// Loads the current function's graph and pseudocode where they show and are
+/// another function's.
+fn show_function(app: &mut Tern, id: u64) {
+	let Some((show_graph, show_call_graph, show_pseudo, il_level)) =
+		app.session.pane(id).and_then(Pane::disasm).map(|b| {
+			let (_, graph, pseudo, _) = b.visible_surfaces();
+			let calls = b.primary_surface == StageSurface::CallGraph
+				|| (b.split_open && b.split_surface == StageSurface::CallGraph);
+			(graph && !calls, calls, pseudo, b.il_level.clone())
+		})
+	else {
+		return;
+	};
+	let Some(view) = app
+		.stage
+		.registered_mut::<crate::view::disasm::DisasmView>(id)
+	else {
+		return;
+	};
+	let func_ea = view.current_func_ea;
+	let need_cfg =
+		show_graph && func_ea.is_some_and(|f| view.graph.cfg.as_ref().is_none_or(|c| c.func_ea != f));
+	if show_graph && !need_cfg {
+		graph::focus_ea(view, view.cursor_ea);
+	}
+	let Some(func_ea) = func_ea.filter(|_| view.phase == BackendPhase::Ready) else {
+		return;
+	};
+	let need_calls = show_call_graph
+		&& view
+			.graph
+			.proximity
+			.as_ref()
+			.is_none_or(|p| p.center_ea != func_ea);
+	let need_pseudo = show_pseudo
+		&& view
+			.pseudo
+			.func
+			.as_ref()
+			.is_none_or(|p| p.func_ea != func_ea)
+		&& view.pseudo.loading_ea != Some(func_ea);
+	if need_cfg {
+		request_cfg(app, id, func_ea);
+	}
+	if need_calls {
+		request_call_graph(app, id, func_ea, 2, "both");
+	}
+	if need_pseudo {
+		request_decompile(app, id, func_ea, il_level);
+	}
 }
 
 /// Navigates backward in the EA history stack (`Esc` / `⌘[`).
@@ -2535,7 +2477,7 @@ pub fn open_edit_function_modal(app: &mut Tern, id: u64, func_ea: u64) {
 		.map_or_else(
 			|| (format!("0x{func_ea:x}"), String::new(), false, false, false),
 			|v| {
-				let f = v.sidebar.functions.iter().find(|f| f.ea == func_ea);
+				let f = v.sidebar.function(func_ea);
 				let start = v.fmt_ea(func_ea);
 				let end = f.map_or_else(String::new, |f| {
 					let e = if f.end_ea > f.ea {
@@ -2851,50 +2793,24 @@ pub fn set_side_tab(app: &mut Tern, id: u64, tab: SideTab) {
 		b.side_collapsed = false;
 		b.side_hidden = false;
 	}
-	let need_fetch = app
+	let mut no_libs = (false, false);
+	if let Some(view) = app
 		.stage
 		.registered_mut::<crate::view::disasm::DisasmView>(id)
-		.map(|view| {
-			view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
-			let ready = view.phase == BackendPhase::Ready;
-			(
-				ready,
-				view.names.items.is_empty(),
-				view.problems.items.is_empty(),
-				view.type_libs.is_empty(),
-				view.signatures.is_empty(),
-				view.sidebar.sort,
-			)
-		});
-	if let Some((true, no_names, no_probs, no_tils, no_sigs, sort)) = need_fetch {
-		match tab {
-			SideTab::Names if no_names => {
-				submit_op(
-					app,
-					id,
-					DisasmOp::ListNames { offset: 0, limit: 500, filter: None, sort },
-					PendingKind::Names { filter_seq: 0 },
-				);
-			},
-			SideTab::Problems if no_probs => {
-				submit_op(
-					app,
-					id,
-					DisasmOp::ListProblems { offset: 0, limit: 500 },
-					PendingKind::Problems,
-				);
-			},
-			SideTab::Libs => {
-				if no_tils {
-					submit_op(app, id, DisasmOp::ListTypeLibs, PendingKind::TypeLibs);
-				}
-				if no_sigs {
-					submit_op(app, id, DisasmOp::ListSignatures, PendingKind::Signatures);
-				}
-			},
-			_ => {},
+	{
+		view.sidebar.selected_idx = 0;
+		view.sidebar.rev = view.sidebar.rev.wrapping_add(1);
+		if tab == SideTab::Libs && view.phase == BackendPhase::Ready {
+			no_libs = (view.type_libs.is_empty(), view.signatures.is_empty());
 		}
 	}
+	if no_libs.0 {
+		submit_op(app, id, DisasmOp::ListTypeLibs, PendingKind::TypeLibs);
+	}
+	if no_libs.1 {
+		submit_op(app, id, DisasmOp::ListSignatures, PendingKind::Signatures);
+	}
+	pages::shown(app, id, tab);
 	app.render();
 }
 
@@ -3059,9 +2975,11 @@ pub fn switch_slice(app: &mut Tern, id: u64, arch: String) {
 		.registered_mut::<crate::view::disasm::DisasmView>(id)
 	{
 		view.phase = BackendPhase::Starting;
+		view.sidebar.loading.clear();
 		view.linear.invalidate();
 		seed_static_snapshot(view, &path, Some(&arch));
 	}
+	pages::restart(app, id, SideTab::Names);
 	app.render();
 }
 

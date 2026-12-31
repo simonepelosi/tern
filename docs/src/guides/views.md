@@ -213,7 +213,10 @@ p.actions = { menu = {
 as `menu`. It applies only to nodes inside the [`main` region](../protocol/surfaces.md#regions),
 not to nodes in `layer` overlays or in `dock`. A long press on a
 [picker](../elements/lists.md#picker) row never uses `actions.hold`, even one
-set on the picker itself.
+set on the picker itself. In an agent chat, holding a word of a message's text
+selects it and shows the selection menu instead; holding beside the text opens
+the message's hold menu, and so does the selection menu's more button (⋯), with
+rows for the selected text first.
 
 The hold menu lifts the held node over the blurred view and lists the entries
 as rows: icon, label, and `detail` dim at the row's end; separators and headers

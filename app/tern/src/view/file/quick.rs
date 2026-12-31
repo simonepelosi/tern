@@ -4,6 +4,7 @@
 //! Files · Add to message · Copy path · Share. A tap on the card's Open, or
 //! a plain tap on the path, opens the file as a page.
 
+use stencil_code::LineRange;
 use stencil_kit::MenuItem;
 use stencil_ui::gfx::Rect;
 use tern_icons::Icon;
@@ -20,7 +21,7 @@ use crate::{
 /// How far under the card its menu buds (px).
 const MENU_GAP: f32 = 8.0;
 
-/// Lifts `file` at `line` (1-based) out of the viewport box `from` (the
+/// Lifts `file` at `line` out of the viewport box `from` (the
 /// path pressed) as the Quick Look card, its menu under it.
 ///
 /// A medium impact as it lifts. `back` names the way back for Open's page.
@@ -28,7 +29,7 @@ const MENU_GAP: f32 = 8.0;
 pub fn quick_look(
 	app: &mut Tern,
 	file: FileRef,
-	line: Option<u32>,
+	line: Option<LineRange>,
 	from: Rect,
 	back: Option<Return>,
 ) -> bool {

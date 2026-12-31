@@ -87,15 +87,22 @@ impl Takes {
 #[derive(Default)]
 pub(super) struct Restart {
 	/// An update is under way: another is refused meanwhile.
-	busy:           AtomicBool,
+	busy:              AtomicBool,
 	/// The executable to start in this one's stead, once an update
 	/// installed it.
-	pub(super) exe: Mutex<Option<PathBuf>>,
+	pub(super) exe:    Mutex<Option<PathBuf>>,
 	/// Told once `exe` is set.
-	pub(super) now: Notify,
+	pub(super) now:    Notify,
+	/// Told when an update ended without installing anything.
+	pub(super) failed: Notify,
 }
 
 impl Restart {
+	/// Whether an update is under way.
+	pub(super) fn busy(&self) -> bool {
+		self.busy.load(Ordering::Acquire)
+	}
+
 	/// Has the service close every connection and start `exe` in its stead.
 	fn request(&self, exe: PathBuf) {
 		*self.exe.lock() = Some(exe);
@@ -103,16 +110,17 @@ impl Restart {
 	}
 }
 
-/// Starts `exe`, the build an update over the link installed, in this
-/// process's place with the arguments this one started with: the service
-/// again, under whatever runs it (systemd, launchd, or nothing), the
+/// Starts `exe` (the build an update over the link installed, or this one
+/// after its relay setting changed) in this process's place with the
+/// arguments this one started with, saying `why`: the service again, under
+/// whatever runs it (systemd, launchd, or nothing), the
 /// process id kept. The runtime and with it every socket are gone by then
 /// (descriptors close on `exec` all the same).
 #[cfg(unix)]
-pub(super) fn start_again(exe: &Path) -> ExitCode {
+pub(super) fn start_again(exe: &Path, why: &str) -> ExitCode {
 	use std::os::unix::process::CommandExt as _;
-	tracing::info!(path = %exe.display(), "remote server starting again as the updated build");
-	errln!("{}", stencil_i18n::tr!("daemon.remote_serve_update.serve_starting_again_updated_build"));
+	tracing::info!(path = %exe.display(), "remote server starting again");
+	errln!("{why}");
 	let mut command = std::process::Command::new(exe);
 	command.args(std::env::args_os().skip(1));
 	// SAFETY: `restore` is async-signal-safe. The new build finds (and
@@ -131,16 +139,17 @@ pub(super) fn start_again(exe: &Path) -> ExitCode {
 	ExitCode::FAILURE
 }
 
-/// Starts `exe`, the build an update over the link installed, with the
-/// arguments this process started with: the service again, detached
-/// (Windows has no `exec`, nor a service manager to start it). This
+/// Starts `exe` (the build an update over the link installed, or this one
+/// after its relay setting changed) with the arguments this process started
+/// with, saying `why`: the service again,
+/// detached (Windows has no `exec`, nor a service manager to start it). This
 /// process gave up its port, sockets and control pipe first, and exits
 /// once it started. The new one logs to Tern's log as this one does; it
 /// writes to no console.
 #[cfg(windows)]
-pub(super) fn start_again(exe: &Path) -> ExitCode {
-	tracing::info!(path = %exe.display(), "remote server starting again as the updated build");
-	errln!("{}", stencil_i18n::tr!("daemon.remote_serve_update.serve_starting_again_updated_build"));
+pub(super) fn start_again(exe: &Path, why: &str) -> ExitCode {
+	tracing::info!(path = %exe.display(), "remote server starting again");
+	errln!("{why}");
 	let mut command = std::process::Command::new(exe);
 	command
 		.args(std::env::args_os().skip(1))
@@ -239,8 +248,8 @@ async fn update_service(
 	};
 	let refuse = |why: &str| ServerMsg::Updated(Err(why.to_owned()));
 	let Some(takes) = server.updates.takes.clone() else {
-		let why =
-			"This service can't update itself: it isn't a packaged Tern in a folder it may write.";
+		let why = "This service can't update itself: a package manager installed it, or it isn't a \
+		           packaged Tern in a folder it may write.";
 		proto::write_msg(send, &refuse(why)).await?;
 		return Ok(None);
 	};
@@ -299,6 +308,7 @@ async fn update_service(
 	let installed = outcome == Ok(true);
 	if !installed {
 		server.updates.restart.busy.store(false, Ordering::Release);
+		server.updates.restart.failed.notify_one();
 	}
 	// Installed, the service starts again whether or not the news went out.
 	if listening {

@@ -301,6 +301,8 @@ interface DarwinEnvironment extends Versions {
 	platform: 'darwin';
 	/** The main display's refresh, which every app paces to. */
 	refreshHz: number;
+	/** The main display's device pixels per point, which every window must report. */
+	scale: number;
 	host: string;
 	os: string;
 	cpu: string;
@@ -367,15 +369,23 @@ function darwinEnvironment(): DarwinEnvironment {
 		gpu = `${sp.sppci_model}, ${sp.sppci_cores}-core GPU, ${String(sp.spdisplays_mtlgpufamilysupport).replace('spdisplays_', '')}`;
 		displays = sp.spdisplays_ndrvs ?? [];
 	} catch {
-		// system_profiler failed: the fields stay unknown and refreshHz 0.
+		// system_profiler failed: the displays stay empty and the scale check below throws.
 	}
 	const describe = (d: SpDisplay) =>
 		`${d._name}: ${d._spdisplays_resolution} (${d._spdisplays_pixels} pixels)`;
 	const main = displays.find(d => d.spdisplays_main === 'spdisplays_yes');
+	const width = (size: string | undefined) => Number(/^(\d+)/.exec(size ?? '')?.[1] ?? 0);
+	const scale = width(main?._spdisplays_pixels) / width(main?._spdisplays_resolution);
+	if (!Number.isFinite(scale) || scale <= 0) {
+		throw new Error(
+			"cannot read the main display's scale from system_profiler SPDisplaysDataType, which every run is checked against"
+		);
+	}
 	const lowPower = /lowpowermode\s+(\d)/.exec(sh('pmset', ['-g']))?.[1] ?? '?';
 	return {
 		platform: 'darwin',
 		refreshHz: Number(/@ ([\d.]+)\s*Hz/.exec(main?._spdisplays_resolution ?? '')?.[1] ?? 0),
+		scale,
 		host: hostname(),
 		os: ['productName', 'productVersion', 'buildVersion']
 			.map(k => sh('sw_vers', [`-${k}`]).trim())
@@ -1004,9 +1014,9 @@ async function runOnce(fw: string, name: string, rep: number, warmup: boolean): 
 		const { scale, width, height } = ffEvent;
 		if (scale !== undefined || width !== undefined || height !== undefined || macos) {
 			run.content = { scale, width, height };
-			if (scale !== 1 || width !== 1280 || height !== 800)
+			if (scale !== displayScale || width !== 1280 || height !== 800)
 				run.errors.push(
-					`first_frame reports ${width}x${height} at scale ${scale}, not 1280x800 at 1`
+					`first_frame reports ${width}x${height} at scale ${scale}, not 1280x800 at ${displayScale}`
 				);
 		}
 	}
@@ -1430,6 +1440,8 @@ for (let i = 2; existsSync(join(outDir, `${stem}.json`)); i++)
 const logDir = join(ROOT, 'target/ui-bench', stem);
 const runs: Run[] = [];
 let environmentInfo: Environment | undefined;
+/** Device pixels per point every window must report: 1 on Linux, the main display's on macOS. */
+let displayScale = 1;
 /** The display refresh every app paces to (macOS: the main display's). */
 let refreshHz = 0;
 const footprints: Record<string, Footprint> = {};
@@ -1533,6 +1545,7 @@ try {
 	else if (macos) startMacGpuMonitor();
 	environmentInfo = macos ? darwinEnvironment() : environment();
 	refreshHz = environmentInfo.refreshHz;
+	if (environmentInfo.platform === 'darwin') displayScale = environmentInfo.scale;
 	for (const fw of frameworks) {
 		const f = footprint(fw);
 		if (f) footprints[fw] = f;

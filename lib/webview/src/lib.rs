@@ -48,7 +48,7 @@ pub use call::{WebCalls, WebReport};
 pub use extension::WebViews;
 pub use slot::{
 	WebAddresses, WebCapture, WebDocument, WebEvent, WebInspector, WebLayer, WebNav, WebNeeds,
-	WebProfile, WebProxy, WebRequests, WebRoute, WebSlot, deliver,
+	WebProfile, WebProxy, WebProxyProtocol, WebRequests, WebRoute, WebSlot, deliver,
 };
 use stencil_ui::NodeId;
 

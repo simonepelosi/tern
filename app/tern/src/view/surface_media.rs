@@ -95,6 +95,7 @@ use super::{
 use crate::{
 	files::wire,
 	session::{
+		Pane,
 		file::FileRef,
 		hosts::{self, HostId},
 	},
@@ -400,7 +401,7 @@ pub fn mount(
 fn keeps(app: &Tern, pane: u64, key: SurfaceId) -> bool {
 	app.session
 		.pane(pane)
-		.and_then(|p| p.term.as_ref())
+		.and_then(Pane::navigable)
 		.and_then(|term| term.screen().surfaces().get(key))
 		.is_some_and(|s| s.mode() != SurfaceMode::Screen)
 }
@@ -858,23 +859,38 @@ fn inspect(app: &mut Tern, id: u64, file: &FileRef) {
 			Err(err) => return unread(app, id, &err),
 		};
 		let kind = stencil_editor::sniff(&target.path, &head);
-		if from_disk(kind) {
+		let source = ReadFrom::here(target.host, false, kind);
+		if prefers_disk(kind) {
 			if drop_snaps(app, |s| s.id == id) {
 				return;
 			}
-			match ReadFrom::here(target.host, false) {
-				ReadFrom::Disk => show(app, id, Media::on_disk(kind, &target.path)),
-				ReadFrom::Nowhere => not_in_browser(app, id),
+			match source {
+				ReadFrom::Disk => return show(app, id, Media::on_disk(kind, &target.path)),
+				ReadFrom::Nowhere => return not_in_browser(app, id),
 				ReadFrom::Copy => {
-					file::stream_copy(app, owner, &target, head, size, move |app, copy| match copy {
-						Ok(copy) => copied(app, id, kind, copy),
-						Err(err) => unread(app, id, &err),
-					})
+					return file::stream_copy(
+						app,
+						owner,
+						&target,
+						head,
+						size,
+						move |app, copy| match copy {
+							Ok(copy) => copied(app, id, kind, copy),
+							Err(err) => unread(app, id, &err),
+						},
+					);
 				},
+				ReadFrom::Memory => {},
 			}
-		} else if size > FULL {
+		}
+		let limit = if source == ReadFrom::Memory {
+			file::WEB_VIDEO_MAX
+		} else {
+			FULL
+		};
+		if size > limit {
 			if !drop_snaps(app, |s| s.id == id) {
-				too_large(app, id, size);
+				too_large(app, id, size, limit);
 			}
 		} else if head.len() as u64 >= size {
 			fetched(app, id, Arc::from(head));
@@ -887,16 +903,12 @@ fn inspect(app: &mut Tern, id: u64, file: &FileRef) {
 	});
 }
 
-/// Whether a file of `kind` shows from a path on this machine and is never
-/// read whole: a PDF in the platform's reader, audio and video in their
-/// players.
-const fn from_disk(kind: Kind) -> bool {
+/// Which viewers prefer a local path when the platform has one.
+const fn prefers_disk(kind: Kind) -> bool {
 	matches!(kind, Kind::External | Kind::Audio | Kind::Video)
 }
 
-/// The card of a video or audio file in the web client, which has no
-/// player for the host's files (nor files of its own to copy
-/// them to).
+/// The card for a format that needs a native file reader or player.
 fn not_in_browser(app: &mut Tern, id: u64) {
 	card(
 		app,
@@ -908,11 +920,11 @@ fn not_in_browser(app: &mut Tern, id: u64) {
 }
 
 /// The "Too large" card for a file of `size` bytes.
-fn too_large(app: &mut Tern, id: u64, size: u64) {
+fn too_large(app: &mut Tern, id: u64, size: u64, limit: u64) {
 	let detail = tr!(
 		"stage.surface_media.is_over_the_a_viewer_reads",
 		human_size_size = human_size(size),
-		human_size_full = human_size(FULL),
+		human_size_full = human_size(limit),
 	);
 	card(app, id, Icon::Warn, &tr!("stage.surface_media.too_large"), &detail);
 }
@@ -989,19 +1001,23 @@ fn show_bytes(app: &mut Tern, id: u64, bytes: &Arc<[u8]>) {
 		return;
 	};
 	let kind = stencil_editor::sniff(&file.path, &bytes[..bytes.len().min(SNIFF_LEN)]);
-	if !from_disk(kind) {
-		h.shot = Some(Arc::clone(bytes));
-		show(app, id, Media::of(kind, bytes, None));
-		return;
-	}
-	match ReadFrom::here(file.host, h.asked.rev.is_some()) {
-		ReadFrom::Disk => {
-			show(app, id, Media::on_disk(kind, &file.path));
-			return;
-		},
-		ReadFrom::Nowhere => {
-			not_in_browser(app, id);
-			return;
+	let source = if prefers_disk(kind) {
+		ReadFrom::here(file.host, h.asked.rev.is_some(), kind)
+	} else {
+		ReadFrom::Memory
+	};
+	match source {
+		ReadFrom::Disk => return show(app, id, Media::on_disk(kind, &file.path)),
+		ReadFrom::Nowhere => return not_in_browser(app, id),
+		ReadFrom::Memory => {
+			if kind == Kind::Video {
+				if bytes.len() as u64 > file::WEB_VIDEO_MAX {
+					return too_large(app, id, bytes.len() as u64, file::WEB_VIDEO_MAX);
+				}
+				return show(app, id, Media::VideoBytes(bytes));
+			}
+			h.shot = Some(Arc::clone(bytes));
+			return show(app, id, Media::of(kind, bytes, None));
 		},
 		ReadFrom::Copy => {},
 	}
@@ -1106,7 +1122,7 @@ fn arrived(app: &mut Tern, id: u64, blob: Blob) {
 			);
 			card(app, id, Icon::File, &tr!("stage.surface_media.not_found"), &detail);
 		},
-		Blob::TooLarge { size } => too_large(app, id, size),
+		Blob::TooLarge { size } => too_large(app, id, size, FULL),
 		Blob::LfsMissing { oid, size } => {
 			let short = oid.get(..10).unwrap_or(&oid);
 			let detail = tr!(

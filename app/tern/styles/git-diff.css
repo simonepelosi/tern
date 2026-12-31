@@ -619,7 +619,8 @@
 	}
 
 	/* ---------- scrollbar: kit's shared .kit-bar (kit/styles/scrollbar.css)
-   over the rows, carrying find hits while searching */
+   over the rows, carrying find hits while searching and change bands while every
+   unchanged line shows */
 	.gb-surface {
 		.kd-body.nomini .kd-mini {
 			display: none;
@@ -1365,86 +1366,6 @@
 			&:hover {
 				color: var(--t1);
 			}
-		}
-	}
-
-	/* the composer, in place of the picked-lines bar */
-	.gb-surface .kd-cmt {
-		zoom: var(--tn-zoom, 1);
-	}
-	.gb-surface {
-		.kd-cmt {
-			position: absolute;
-			left: 0;
-			right: 0;
-			bottom: 14px;
-			z-index: 9;
-			display: flex;
-			justify-content: center;
-			padding: 0 16px;
-			pointer-events: none;
-		}
-		.kd-cbox {
-			pointer-events: auto;
-			width: min(560px, 100%);
-			display: flex;
-			flex-direction: column;
-			gap: 8px;
-			padding: 10px;
-			border-radius: 12px;
-			background: var(--pop-fill);
-			backdrop-filter: var(--pop-filter);
-			box-shadow: var(--pop-shadow);
-			animation: kdBar 0.38s var(--out);
-			.fld.fld-area {
-				width: 100%;
-			}
-		}
-		.kd-ch {
-			display: flex;
-			align-items: center;
-			gap: 7px;
-			padding: 0 2px;
-			font-size: 12px;
-			.ico {
-				width: 13px;
-				height: 13px;
-				flex: none;
-				color: var(--accent-ink);
-			}
-		}
-		.kd-cl {
-			font-weight: 500;
-			color: var(--t1);
-			font-variant-numeric: tabular-nums;
-		}
-		.kd-cf {
-			min-width: 0;
-			overflow: hidden;
-			text-overflow: ellipsis;
-			white-space: nowrap;
-			font-family: var(--sans);
-			font-size: 11px;
-			color: var(--t3);
-		}
-		.kd-cr {
-			display: flex;
-			align-items: center;
-			gap: 6px;
-			.grow {
-				flex: 1;
-			}
-			.btn.sm {
-				height: 26px;
-				padding: 0 10px;
-				border-radius: var(--ctl-r);
-				font-size: 12px;
-			}
-		}
-		.kd-ck {
-			padding-left: 2px;
-			font-size: 11px;
-			color: var(--t4);
 		}
 	}
 

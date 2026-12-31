@@ -36,6 +36,7 @@ const (
 	IconInfo            IconName = "info"
 	IconHelp            IconName = "help"
 	IconBell            IconName = "bell"
+	IconBellOff         IconName = "bell-off"
 	IconShield          IconName = "shield"
 	IconShieldAlert     IconName = "shield-alert"
 	IconSlash           IconName = "slash"

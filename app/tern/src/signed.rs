@@ -53,7 +53,7 @@ use ureq::{
 };
 use url::Url;
 
-use crate::{account, managed::compare_versions};
+use crate::{managed::compare_versions, service};
 
 /// Prefix of every signed message, so a manifest signature can never stand
 /// for another kind of signature.
@@ -376,7 +376,7 @@ fn get(url: &str) -> Result<Response<Body>, Error> {
 		if remaining.is_zero() {
 			return Err(Error::Timeout(Timeout::Global));
 		}
-		let response = account::build_http_agent(&url, Some(remaining))
+		let response = service::build_http_agent(&url, Some(remaining))
 			.get(url.as_ref())
 			.call()?;
 		if !response.status().is_redirection() {

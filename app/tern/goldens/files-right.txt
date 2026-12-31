@@ -1,0 +1,20 @@
+# Files on the right (Settings › Files & Editor › Side of the window): the pane at the window's right edge, its
+# views in its header (files-right); a file row's hover card opens over the stage at the pane's left
+# (files-right-hover); a narrow window floats the pane over the panes from that edge (files-right-narrow).
+ready
+files side right
+files width 300
+git open fixture
+git wait
+files show
+files expand src
+files wait
+shot files-right
+hover ".ft-row[data-name='graph.rs']"
+wait 900
+shot files-right-hover
+move 300 500
+wait 600
+size 700 700
+wait 600
+shot files-right-narrow

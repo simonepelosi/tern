@@ -152,8 +152,16 @@
 		border-radius: 2px;
 		background: var(--accent-tint-strong);
 	}
-	.sf-ed-paste {
+	.sf-ed-paste,
+	.sf-ed-chat {
 		cursor: pointer;
+	}
+	.sf-ed-chat:hover {
+		background: var(--fill-2);
+	}
+	.sf-ed-chat:focus-visible {
+		outline: 2px solid var(--accent-ring);
+		outline-offset: 1px;
 	}
 	/* the caret: a 2px beam over the text, never a box in its lines (one would be a place for a line to break),
 	   that kinds/editor.rs centers on its line; as tall as the font's text (`normal` makes 1lh its ascent and
@@ -1276,6 +1284,15 @@
 			border-radius: 4px;
 			&.on {
 				background: var(--fill-2);
+				/* a run of them is one tint */
+				& + .on {
+					border-top-left-radius: 0;
+					border-top-right-radius: 0;
+				}
+				&:has(+ .on) {
+					border-bottom-left-radius: 0;
+					border-bottom-right-radius: 0;
+				}
 			}
 			> .no {
 				flex: none;

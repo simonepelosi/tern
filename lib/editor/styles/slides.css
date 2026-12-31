@@ -164,14 +164,15 @@
 		overflow: hidden;
 	}
 	.ed-slides-stage-wrap {
+		position: relative;
 		flex: 1;
 		min-width: 0;
 		min-height: 0;
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		overflow: auto;
-		padding: 24px;
+		overflow: clip;
+		touch-action: pinch-zoom;
 	}
 	.ed-slides-page {
 		position: relative;
@@ -185,6 +186,11 @@
 		box-shadow:
 			0 4px 20px light-dark(rgba(0, 0, 0, 0.12), rgba(0, 0, 0, 0.48)),
 			0 0 0 1px light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.1));
+		&.placed {
+			position: absolute;
+			top: 0;
+			left: 0;
+		}
 		.ed-slides.failed &,
 		.ed-slides.empty & {
 			display: flex;

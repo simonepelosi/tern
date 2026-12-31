@@ -9,9 +9,10 @@ fn restoring_a_host_is_silent_but_an_explicit_connection_always_reports_failure(
 		Session::new(crate::settings::Settings::default(), std::path::PathBuf::from("/tmp"), true);
 	let unreachable = || {
 		ConnectError::Unreachable(remote::Unreachable {
-			ways:    Vec::new(),
-			timeout: Some(Duration::from_secs(10)),
-			why:     String::from("timed out"),
+			ways:      Vec::new(),
+			timeout:   Some(Duration::from_secs(10)),
+			why:       String::from("timed out"),
+			relay_off: false,
 		})
 	};
 	// Returns whether a failed attempt on `host` left a notice.
@@ -374,9 +375,10 @@ fn a_pairing_failure_blames_the_code_only_when_the_host_took_no_key() {
 		(
 			"you@three.example",
 			ConnectError::Unreachable(remote::Unreachable {
-				ways:    Vec::new(),
-				timeout: Some(Duration::from_secs(10)),
-				why:     String::from("timed out"),
+				ways:      Vec::new(),
+				timeout:   Some(Duration::from_secs(10)),
+				why:       String::from("timed out"),
+				relay_off: false,
 			}),
 			"Could not connect to ",
 		),

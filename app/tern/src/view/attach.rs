@@ -13,6 +13,10 @@
 //! has the keys again, to type on or to send. The composer offers the +
 //! only to a program that reads pastes ([`super::surface::attaches`]).
 //!
+//! While no key row rides the keyboard (Settings › Keyboard › Show key row)
+//! the menu also has the two keys a chat needs and a phone's keyboard
+//! lacks ([`ChatKey`]): a new line, as Return sends, and Escape.
+//!
 //! A browser's own chooser already offers the three: on the web client
 //! the + opens it at once, for pictures.
 
@@ -27,6 +31,8 @@ use stencil_i18n::tr;
 use stencil_kit::ToastLevel;
 #[cfg(native)]
 use stencil_kit::{Menu, MenuItem};
+#[cfg(native)]
+use stencil_ui::Key;
 use stencil_ui::{Blob, NodeId};
 use stencil_window::system::{DialogResult, FileFilter, OpenDialog, PickSource};
 #[cfg(native)]
@@ -38,7 +44,8 @@ use crate::session::hosts;
 
 /// Opens the + menu of pane `pane`'s composer over its button `anchor`
 /// (which toggles it): Photo Library, Take Photo and Choose Files, each
-/// asking its picker for what to attach ([`pick`]).
+/// asking its picker for what to attach ([`pick`]), then the keys the
+/// keyboard lacks ([`ChatKey`]) unless the key row has them.
 #[cfg(native)]
 pub fn menu(app: &mut Tern, pane: u64, anchor: NodeId) {
 	let item = |label: &str, icon: Icon, source: PickSource| {
@@ -47,13 +54,54 @@ pub fn menu(app: &mut Tern, pane: u64, anchor: NodeId) {
 			.on_click(move |doc| super::defer(doc, move |app| pick(app, pane, source)))
 	};
 	// Its rows are a thumb's (`.tn-attach-menu`, phone.css).
-	let menu = Menu::default().class("tn-attach-menu").items([
+	let mut menu = Menu::default().class("tn-attach-menu").items([
 		item(&tr!("stage.attach.photo_library"), Icon::Image, PickSource::Photos),
 		item(&tr!("stage.attach.take_photo"), Icon::Camera, PickSource::Camera),
 		item(&tr!("stage.attach.choose_files"), Icon::Folder, PickSource::Files),
 	]);
-	if menus::toggle_above(app, anchor, menu).is_some() {
+	let keys = app.session.focus_id() == Some(pane) && !super::extrakeys::shown(app);
+	if keys {
+		let key = |label: &str, icon: Icon, key: ChatKey| {
+			MenuItem::new(label)
+				.lead(icon)
+				.on_click(move |doc| super::defer(doc, move |app| press(app, pane, key)))
+		};
+		menu = menu.items([
+			MenuItem::separator(),
+			key(&tr!("stage.attach.new_line"), Icon::CornerDownLeft, ChatKey::NewLine),
+			key(&tr!("phone.extrakeys.key_escape"), Icon::X, ChatKey::Escape),
+		]);
+	}
+	// In a short window it opens at the keys: a new line is the commonest pick.
+	if menus::toggle_above(app, anchor, menu, keys).is_some() {
 		super::touch::haptic(app, Haptic::Light);
+	}
+}
+
+/// A key of the + menu.
+#[cfg(native)]
+#[derive(Clone, Copy)]
+enum ChatKey {
+	/// Breaks the line, as `^J` on the key row does.
+	NewLine,
+	/// Stops or cancels, as `esc` on the key row does.
+	Escape,
+}
+
+/// Presses `key` in pane `pane`'s prompt, which gets back the keys that the tap
+/// on the menu took: the keyboard stays up. Once the focus is in another pane
+/// (a notification brought it forward under the open menu) the key goes
+/// nowhere: it was not meant for the program there.
+#[cfg(native)]
+fn press(app: &mut Tern, pane: u64, key: ChatKey) {
+	menus::close(app);
+	if app.session.focus_id() != Some(pane) {
+		return;
+	}
+	menus::retype(app);
+	match key {
+		ChatKey::NewLine => super::extrakeys::press_new_line(app),
+		ChatKey::Escape => super::extrakeys::press_key(app, Key::Escape),
 	}
 }
 
@@ -111,10 +159,14 @@ fn picked(app: &mut Tern, pane: u64, source: PickSource, result: &DialogResult) 
 }
 
 /// Attaches files another app shared with Tern ([`super::received`]) to
-/// pane `pane`'s prompt, as the file picker's would be.
+/// pane `pane`'s prompt, as the file picker's would be, and pastes the text
+/// shared with them, their `caption`, behind them ([`super::ask::caption`]).
 #[cfg(native)]
-pub fn shared(app: &mut Tern, pane: u64, paths: &[PathBuf]) {
+pub fn shared(app: &mut Tern, pane: u64, paths: &[PathBuf], caption: Option<&str>) {
 	attach(app, pane, PickSource::Files, paths, &[]);
+	if let Some(caption) = caption.filter(|text| !text.is_empty()) {
+		super::ask::caption(app, pane, caption);
+	}
 }
 
 /// A photo selection is an ordered series of pastes, not alternative
@@ -184,7 +236,7 @@ fn files(app: &mut Tern, _pane: u64, _: &[PathBuf], blobs: &[Blob]) {
 }
 
 /// Says `name` couldn't be attached, and `why`.
-fn failed(app: &mut Tern, name: &str, why: &str) {
+pub(super) fn failed(app: &mut Tern, name: &str, why: &str) {
 	stencil_kit::toast_level(
 		&mut app.ui,
 		ToastLevel::Error,
@@ -219,6 +271,168 @@ fn picture_at(path: &Path) -> io::Result<Option<(&'static str, Vec<u8>)>> {
 #[cfg(test)]
 mod tests {
 	use super::picture_at;
+	#[cfg(desktop)]
+	use super::{Tern, shared};
+	#[cfg(desktop)]
+	use crate::{session::Session, settings::Settings};
+
+	/// What a program's link was handed.
+	#[cfg(desktop)]
+	#[derive(Debug, PartialEq, Eq)]
+	enum Sent {
+		Typed(Vec<u8>),
+		/// A paste's text, and its other flavors' types.
+		Pasted(String, Vec<String>),
+	}
+
+	#[cfg(desktop)]
+	impl Sent {
+		fn typed(text: &str) -> Self {
+			Self::Typed(text.as_bytes().to_vec())
+		}
+
+		fn text(text: &str) -> Self {
+			Self::Pasted(text.to_owned(), Vec::new())
+		}
+
+		fn png() -> Self {
+			Self::Pasted(String::new(), vec![String::from("image/png")])
+		}
+	}
+
+	/// A window whose focused pane's program turned `modes` on.
+	#[cfg(desktop)]
+	fn program(modes: &[u8]) -> (Tern, u64, flume::Receiver<Sent>) {
+		struct Heard(flume::Sender<Sent>);
+		impl stencil_term::Link for Heard {
+			fn write(&mut self, bytes: &[u8]) {
+				self.0.send(Sent::Typed(bytes.to_vec())).unwrap();
+			}
+
+			fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+			fn paste(&mut self, text: &str, flavors: Vec<(String, Vec<u8>)>) {
+				let kinds = flavors.into_iter().map(|(mime, _)| mime).collect();
+				self.0.send(Sent::Pasted(text.to_owned(), kinds)).unwrap();
+			}
+
+			fn exit_status(&mut self) -> Option<i32> {
+				None
+			}
+
+			fn clear(&mut self) {}
+		}
+
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let pane = app.session.focus_id().expect("a pane");
+		let mut screen = stencil_term::Screen::new(80, 24);
+		screen.feed(modes);
+		let (tx, rx) = flume::unbounded();
+		let term = stencil_term::Terminal::remote(screen, Heard(tx), &stencil_term::Inbox::new());
+		app.session.pane_mut(pane).expect("the pane").term = Some(term);
+		(app, pane, rx)
+	}
+
+	/// A picture's file, in the folder returned with it.
+	#[cfg(desktop)]
+	fn picture() -> (tempfile::TempDir, std::path::PathBuf) {
+		let dir = tempfile::tempdir().expect("a temporary directory");
+		let mut png = Vec::new();
+		stencil_image::encode_png(2, 2, &[stencil_color::Rgba8::new(9, 8, 7, 255); 4], &mut png)
+			.expect("a PNG");
+		let path = dir.path().join("shot.png");
+		std::fs::write(&path, png).unwrap();
+		(dir, path)
+	}
+
+	/// omp reads one paste event at a time, so only the picture is one. That
+	/// is the caption's alone: a later paste is an event again, though the
+	/// program never read the picture's.
+	#[cfg(desktop)]
+	#[test]
+	fn only_a_pictures_caption_is_typed_bracketed() {
+		let (_dir, shot) = picture();
+		let (mut app, pane, rx) = program(b"\x1b[?2004h\x1b[?5522h");
+		shared(&mut app, pane, std::slice::from_ref(&shot), Some("look\r\nhere"));
+		app.paste_into(pane, "later", Vec::new());
+		super::super::ask::paste(&mut app, pane, "shared text", Vec::new());
+		assert_eq!(rx.drain().collect::<Vec<_>>(), [
+			Sent::png(),
+			Sent::typed("\x1b[200~look\nhere\x1b[201~"),
+			Sent::text("later"),
+			Sent::text("shared text"),
+		]);
+		shared(&mut app, pane, &[shot], Some(""));
+		assert_eq!(rx.drain().collect::<Vec<_>>(), [Sent::png()], "no caption, no empty bracket");
+	}
+
+	/// Without mode 2004 the brackets would be typed out.
+	#[cfg(desktop)]
+	#[test]
+	fn a_caption_is_an_ordinary_paste_to_a_program_without_bracketed_paste() {
+		let (_dir, shot) = picture();
+		let (mut app, pane, rx) = program(b"\x1b[?5522h");
+		shared(&mut app, pane, &[shot], Some("look"));
+		assert_eq!(rx.drain().collect::<Vec<_>>(), [Sent::png(), Sent::text("look")]);
+	}
+
+	/// A file no program reads as a picture goes by its path, a paste event
+	/// as well: its caption must not be a second one.
+	#[cfg(desktop)]
+	#[test]
+	fn a_caption_follows_a_file_pasted_by_its_path() {
+		let dir = tempfile::tempdir().expect("a temporary directory");
+		let odd = dir.path().join("odd.png");
+		std::fs::write(&odd, b"not a picture's first bytes").unwrap();
+		let (mut app, pane, rx) = program(b"\x1b[?2004h\x1b[?5522h");
+		shared(&mut app, pane, &[odd], Some("look"));
+		let sent: Vec<_> = rx.drain().collect();
+		let pasted = sent
+			.iter()
+			.position(|s| matches!(s, Sent::Pasted(text, _) if text.contains("odd.png")));
+		let typed = sent
+			.iter()
+			.position(|s| *s == Sent::typed("\x1b[200~look\x1b[201~"));
+		assert!(pasted.is_some() && pasted < typed, "{sent:?}");
+		assert_eq!(
+			sent
+				.iter()
+				.filter(|s| matches!(s, Sent::Pasted(..)))
+				.count(),
+			1,
+			"{sent:?}"
+		);
+	}
+
+	/// A caption's control codes wait for a yes, and go in as their symbols
+	/// even then: nothing in it ends the bracket. With confirming off they do
+	/// at once.
+	#[cfg(desktop)]
+	#[test]
+	fn a_captions_control_codes_never_reach_the_program() {
+		use stencil_window::system::{DialogResult, answer_dialog};
+		let caption = "a\x1b[20\x1b_tsp;e;{\"ev\":\"ack\",\"sf\":\"s:1\"}\x1b\\1~\x03b";
+		let harmless =
+			Sent::typed("\x1b[200~a␛[20␛_tsp;e;{\"ev\":\"ack\",\"sf\":\"s:1\"}␛\\1~␃b\x1b[201~");
+		let (_dir, shot) = picture();
+		let (mut app, pane, rx) = program(b"\x1b[?2004h\x1b[?5522h");
+		for (button, pastes) in [(1, false), (0, true)] {
+			shared(&mut app, pane, std::slice::from_ref(&shot), Some(caption));
+			assert_eq!(rx.drain().collect::<Vec<_>>(), [Sent::png()], "the caption waits");
+			let [id] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+				panic!("one paste question is open");
+			};
+			answer_dialog(&mut app, id, DialogResult::Message { button, checked: false });
+			let sent: Vec<_> = rx.drain().collect();
+			assert_eq!(sent.len(), usize::from(pastes), "button {button}: {sent:?}");
+			assert!(sent.iter().all(|s| *s == harmless), "{sent:?}");
+		}
+		app.session.settings.paste.confirm = false;
+		app.session.settings.paste.replace_dangerous_control_codes = false;
+		shared(&mut app, pane, &[shot], Some(caption));
+		assert_eq!(rx.drain().collect::<Vec<_>>(), [Sent::png(), harmless]);
+	}
 
 	/// A chosen file is a picture by its first bytes, whatever it is named,
 	/// and read whole only then.

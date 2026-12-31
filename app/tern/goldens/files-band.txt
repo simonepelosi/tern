@@ -1,5 +1,5 @@
-# The Files pane's views in the title bar over it (tiles, horizontal tabs), beside the traffic lights and the
-# account: the views right-aligned over the shown pane (files-band); a click on Changes shows it
+# The Files pane's views in the title bar over it (tiles, horizontal tabs), beside the traffic lights:
+# the views right-aligned over the shown pane (files-band); a click on Changes shows it
 # (files-band-changes), another on it hides the pane, the views fading from the title bar, the pane tools' Files
 # toggle left to open it (files-band-closed). With a second session its button's name leaves the views no room over the
 # 256px pane: the name folds away, the button keeping its glyph (files-band-icon). A narrower pane leaves no room

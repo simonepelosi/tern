@@ -98,6 +98,9 @@ impl Screen {
 			if let Some(row) = self.held_row() {
 				max_prefix = max_prefix.min(row);
 			}
+			if let Some((row, _)) = self.lost_images(self.scroll.history.len()).iter().min() {
+				max_prefix = max_prefix.min(usize::try_from(*row).unwrap_or(0));
+			}
 			if let Some(prefix) = self.scroll.history.split_cold_prefix(keep, max_prefix) {
 				self.scroll.deferred_history =
 					Some(DeferredHistory { history: prefix, width: self.cols });
@@ -156,6 +159,7 @@ impl Screen {
 		// The main buffer: height-only resize (`cols == old_cols`) skips
 		// decoding and rewrapping the scrollback when the seam is clean.
 		let history_len = self.scroll.history.len();
+		let mut images = self.lost_images(history_len);
 		let mut main_grid = self
 			.scroll
 			.main_stash
@@ -241,6 +245,12 @@ impl Screen {
 			// live screen keeps.
 			let held_row = self.held_row().filter(|_| !alt_at_end);
 			track.extend(held_row.map(|row| (row, 0)));
+			let images_at = track.len();
+			track.extend(
+				images
+					.iter()
+					.map(|&(row, col)| (usize::try_from(row).unwrap_or(0), col)),
+			);
 			let mut rewrap = reflow::Reflow::new(Rewrapped::new(rows), cols, &mut track, end);
 			{
 				let _span = tracing::trace_span!("reflow", lines = history_len + main_grid.len(), cols)
@@ -253,6 +263,14 @@ impl Screen {
 				}
 			}
 			let mut out = rewrap.finish();
+			for ((row, _), (new, _)) in images.iter_mut().zip(track.drain(images_at..)) {
+				if *row >= end as i64 {
+					// On the blank rows below the text, as far below it.
+					*row += out.len() as i64 - end as i64;
+				} else if *row >= 0 {
+					*row = new as i64;
+				}
+			}
 			if let Some(old) = held_row
 				&& let Some((new, _)) = track.pop()
 			{
@@ -381,6 +399,8 @@ impl Screen {
 		if index_after {
 			self.index_up(0, rows - 1, 1, true);
 		}
+		// How far the text moved down since the rewrap.
+		let mut moved = -i64::from(index_after);
 		// A taller window is filled with lines from the scrollback when asked.
 		if main_active && self.config.scrollback_fill_enlarged_window {
 			let extra = (rows - self.cursor.row).saturating_sub(lines_after_cursor);
@@ -388,19 +408,39 @@ impl Screen {
 				if !self.pull_down_from_history() {
 					break;
 				}
+				moved += 1;
 				self.cursor.row += 1;
 				if let Some(saved) = &mut self.vt.saved[0] {
 					saved.cursor.row = (saved.cursor.row + 1).min(rows - 1);
 				}
 			}
 		}
-		// The placements move up with the rows that left the top of the grid.
+		if let Some(shown) = self.scroll.lost_rows {
+			let used = reflow::content_rows(self.grid.iter());
+			for _ in used..shown.min(rows) {
+				if self.marker_ends_history() || !self.pull_down_from_history() {
+					break;
+				}
+				moved += 1;
+				self.cursor.row = (self.cursor.row + 1).min(rows - 1);
+			}
+		}
+		// The placements move up with the rows that left the top of the grid;
+		// a lost program's stay on their lines both ways.
 		let fitted = if main_active { main_fitted } else { alt_fitted };
-		self.graphics_on_resize(
-			old_cols,
-			cols,
-			fitted.content_before.saturating_sub(fitted.content_after),
-		);
+		let cut = if images.is_empty() {
+			fitted.content_before.saturating_sub(fitted.content_after)
+		} else {
+			0
+		};
+		self.graphics_on_resize(old_cols, cols, cut);
+		if !images.is_empty() {
+			let top = split as i64 - moved;
+			self
+				.gfx
+				.main
+				.set_rows(images.iter().map(|&(row, _)| (row - top) as i32));
+		}
 
 		// Put the prompt back where it was, unreflowed, so it does not flicker
 		// before the shell redraws it.
@@ -422,6 +462,22 @@ impl Screen {
 			self.shift_held(self.scroll.pushed as i64 - first as i64);
 		}
 		self.ahead_resized();
+	}
+
+	/// The (row, column) of each image in a lost program's text
+	/// ([`Screen::program_lost`]), its rows counted from the start of the
+	/// newest `history_len` lines of scrollback; none while it has a program,
+	/// which draws its images again.
+	fn lost_images(&self, history_len: usize) -> Vec<(i64, usize)> {
+		if self.scroll.lost_rows.is_none() {
+			return Vec::new();
+		}
+		self
+			.gfx
+			.main
+			.cells()
+			.map(|(row, col)| (history_len as i64 + i64::from(row), usize::try_from(col).unwrap_or(0)))
+			.collect()
 	}
 
 	/// Takes the rows of the prompt the cursor is on out of the grid, blanking

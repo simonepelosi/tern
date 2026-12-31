@@ -650,6 +650,7 @@ impl Screen {
 	/// screen of its own that never saw the anchor (`Write-Progress`
 	/// restoring what it covered), which takes nothing back.
 	fn writing_row(&mut self) {
+		self.vt.printed += 1;
 		// A precmd hook can step back up to append a time to the last
 		// output line. A lens took that line out of the grid. Give the
 		// annotation the empty row below it, keeping its column.
@@ -1149,6 +1150,7 @@ impl Screen {
 		if width > self.cols || height > region {
 			return; // too big for the screen: the block is discarded
 		}
+		self.vt.printed += 1;
 		self.move_cursor_past(width);
 		if self.cursor.row > self.vt.bottom {
 			// Nothing scrolls below the region: the block ends on the last row

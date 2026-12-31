@@ -1,10 +1,10 @@
 //! The Agents page: Default (what agent blocks run, where they open),
 //! Notifications (which agent events post a system notification while Tern
-//! is in the background, on a desktop whether an agent waiting on you comes
-//! to the middle of the window, and on a phone whether they reach it while
-//! Tern is closed and whether the Lock Screen shows what the agents do),
-//! Hibernation (when idle panes' programs sleep to free memory and how
-//! they wake);
+//! is in the background, whether a command asking for a password calls for
+//! you too, on a desktop whether an agent waiting on you comes to the middle
+//! of the window, and on a phone whether they reach it while Tern is closed
+//! and whether the Lock Screen shows what the agents do), Hibernation (when
+//! idle panes' programs sleep to free memory and how they wake);
 //! on desktop also ACP chats (typed agent CLIs open as ACP chats, Claude's
 //! thinking), a group per built-in agent (its CLI and adapter, whether it
 //! opens as one and uses its own file and terminal tools), Custom agents
@@ -509,7 +509,7 @@ fn chat(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 }
 
 /// Browsers save preferences in local storage, not on the daemon's machine.
-/// Only Wake on typing belongs to the viewer, independent of whether the
+/// Only how panes wake belongs to the viewer, independent of whether the
 /// browser's saved copy of the host switch is on.
 fn hibernation(
 	doc: &mut Document,
@@ -532,7 +532,7 @@ fn hibernation(
 	}
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.agents.hibernation"));
 	if viewer_only {
-		wake_on_type(doc, prefs, model, sec);
+		waking(doc, prefs, model, sec);
 		return;
 	}
 	switch(
@@ -590,7 +590,7 @@ fn hibernation(
 		|s, v| s.hibernate.min_rss_mb = u32::try_from(v).unwrap_or(0),
 		Steps::new(0, i64::from(MAX_HIBERNATE_RSS_MB), 50).unit(stencil_i18n::tr!("prefs.units.mib")),
 	);
-	wake_on_type(doc, prefs, model, sec);
+	waking(doc, prefs, model, sec);
 	switch(
 		doc,
 		prefs,
@@ -603,7 +603,8 @@ fn hibernation(
 	);
 }
 
-fn wake_on_type(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel, sec: NodeId) {
+/// What wakes a hibernated pane besides sending or choosing an action.
+fn waking(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel, sec: NodeId) {
 	switch(
 		doc,
 		prefs,
@@ -614,13 +615,24 @@ fn wake_on_type(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 		|s| s.hibernate.wake_on_type,
 		|s, v| s.hibernate.wake_on_type = v,
 	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.agents.wake_on_focus"),
+		&stencil_i18n::tr!("prefs.agents.wake_on_focus_detail"),
+		|s| s.hibernate.wake_on_focus,
+		|s, v| s.hibernate.wake_on_focus = v,
+	);
 }
 
 /// Notifications: which agent events post a system notification while Tern
 /// is not the active app ([`crate::view::notices`]), and outside the phone
 /// shell whether macOS shows a Dock badge, whether they play a sound while
 /// Tern is active, and whether an agent waiting on you comes to the middle
-/// of the window ([`crate::view::summon`]).
+/// of the window ([`crate::view::summon`]). Between them, whether a command
+/// asking for a password waits on you as an agent does.
 fn notifications(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.agents.notifications"));
 	switch(
@@ -655,6 +667,18 @@ fn notifications(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMod
 		|s| s.agents.notify_turn_finished,
 		|s, v| s.agents.notify_turn_finished = v,
 	);
+	if cfg!(native) {
+		switch(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.agents.password"),
+			&stencil_i18n::tr!("prefs.agents.password_detail"),
+			|s| s.agents.notify_password,
+			|s, v| s.agents.notify_password = v,
+		);
+	}
 	if cfg!(target_os = "macos") && !model.phone {
 		switch(
 			doc,
@@ -869,26 +893,30 @@ fn acp_chats(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 			kit::save_with::<TernPrefsModel>(doc, prefs, At::Host);
 			true
 		});
-		let ctl = row(
-			doc,
-			prefs,
-			sec,
-			&stencil_i18n::tr!(
-				"prefs.agents.use_name_s_own_file_and_terminal",
-				name = stencil_i18n::Arg::display(&(name))
-			),
-			&stencil_i18n::tr!(
-				"prefs.agents.in_its_acp_chat_name_reads_and",
-				name = stencil_i18n::Arg::display(&name)
-			),
-		);
-		super::remote::place_key(doc, prefs, model, ctl, "agents.own_tools");
-		let own = host_agents(model).own_tools.contains(&agent.id);
-		let id = agent.id.clone();
-		own_tools_switch(doc, prefs, ctl, name, own, move |agents| {
-			toggle_agent(&mut agents.own_tools, &id);
-			Some(agents.own_tools.contains(&id))
-		});
+		// Agents that never call Tern's file and terminal tools (Pi) have no
+		// such switch: it would do nothing.
+		if agent.host_tools {
+			let ctl = row(
+				doc,
+				prefs,
+				sec,
+				&stencil_i18n::tr!(
+					"prefs.agents.use_name_s_own_file_and_terminal",
+					name = stencil_i18n::Arg::display(&(name))
+				),
+				&stencil_i18n::tr!(
+					"prefs.agents.in_its_acp_chat_name_reads_and",
+					name = stencil_i18n::Arg::display(&name)
+				),
+			);
+			super::remote::place_key(doc, prefs, model, ctl, "agents.own_tools");
+			let own = host_agents(model).own_tools.contains(&agent.id);
+			let id = agent.id.clone();
+			own_tools_switch(doc, prefs, ctl, name, own, move |agents| {
+				toggle_agent(&mut agents.own_tools, &id);
+				Some(agents.own_tools.contains(&id))
+			});
+		}
 	}
 }
 
@@ -1749,7 +1777,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_browser_can_reenable_wake_on_typing_without_editing_the_host() {
+	fn a_browser_can_change_how_panes_wake_without_editing_the_host() {
 		use crate::{session::Session, settings::Settings, view::Tern};
 
 		for enabled in [false, true] {
@@ -1765,13 +1793,16 @@ mod tests {
 			}
 			let page = prefs.target(&app.ui);
 			let rows = app.ui.query_all_in(page, ".pf-row").unwrap();
-			let [row] = rows.as_slice() else {
-				panic!("expected only the viewer setting")
+			let [typing, focus] = rows.as_slice() else {
+				panic!("expected only the viewer settings")
 			};
-			let toggle = app.ui.query_all_in(*row, "[role=switch]").unwrap()[0];
-			app.ui.click(toggle);
-			app.drain_deferred();
+			for row in [typing, focus] {
+				let toggle = app.ui.query_all_in(*row, "[role=switch]").unwrap()[0];
+				app.ui.click(toggle);
+				app.drain_deferred();
+			}
 			assert!(app.session.settings.hibernate.wake_on_type);
+			assert!(app.session.settings.hibernate.wake_on_focus);
 			assert_eq!(app.session.settings.hibernate.enabled, enabled);
 		}
 	}

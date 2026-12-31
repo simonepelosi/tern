@@ -7,7 +7,8 @@
 //! [`EditorEvent::LinkCard`](stencil_markdown::edit::EditorEvent::LinkCard)),
 //! the bubble bar's Link ([`open`]) and the card's Edit show it as a
 //! field: ⏎ links the whole link (or the selection) to what was typed, an
-//! empty field unlinks, Esc cancels. Open asks the host to open the
+//! empty field unlinks, Esc cancels. While read-only, ⇧⌘K focuses Open
+//! on an existing link instead. Open asks the host to open the
 //! target; Copy puts it on the clipboard. Input outside the card closes it
 //! ([`Document::set_layer_light_dismiss`]).
 
@@ -88,6 +89,15 @@ impl LinkCard {
 		matches!(&self.card, Some(Card { input: Some(_), .. }))
 	}
 
+	/// Only a card opened by hovering follows the pointer. A keyboard
+	/// action must stay available while the pointer moves away.
+	fn follows_pointer(&self) -> bool {
+		self
+			.card
+			.as_ref()
+			.is_some_and(|c| c.under.is_some() && c.input.is_none())
+	}
+
 	/// The card's element.
 	pub(in crate::markdown) fn pop(&self) -> Option<NodeId> {
 		self.card.as_ref().map(|c| c.pop)
@@ -115,7 +125,11 @@ fn link_at(
 /// link and the card, a showing card starts hiding.
 pub(super) fn hover(ed: &mut MarkdownEditor, ui: &mut Document, target: NodeId) {
 	let st = &ed.chrome.card;
-	if st.card.as_ref().is_some_and(|c| inside(ui, target, c.pop)) {
+	if st
+		.card
+		.as_ref()
+		.is_some_and(|c| c.under.is_none() || inside(ui, target, c.pop))
+	{
 		ed.chrome.card.away = None;
 		return;
 	}
@@ -133,7 +147,7 @@ pub(super) fn hover(ed: &mut MarkdownEditor, ui: &mut Document, target: NodeId) 
 		}
 	} else {
 		st.hover = None;
-		if st.card.is_some() && !st.is_editing() && st.away.is_none() {
+		if st.follows_pointer() && st.away.is_none() {
 			st.away = Some(now);
 			ui.wake_at(now + AWAY_MS);
 		}
@@ -146,7 +160,7 @@ pub(super) fn leave(ed: &mut MarkdownEditor, ui: &mut Document) {
 	let now = ui.now;
 	let st = &mut ed.chrome.card;
 	st.hover = None;
-	if st.card.is_some() && !st.is_editing() && st.away.is_none() {
+	if st.follows_pointer() && st.away.is_none() {
 		st.away = Some(now);
 		ui.wake_at(now + AWAY_MS);
 	}
@@ -187,15 +201,16 @@ pub(super) fn event(ed: &mut MarkdownEditor, ui: &mut Document) -> bool {
 	true
 }
 
-/// Opens the card as a field for the link at the selection, or to link
-/// the selection (⇧⌘K, the bubble bar's Link), under the selection.
+/// Opens the link field under the selection (⇧⌘K, the bubble bar's Link).
+/// While read-only, only an existing link offers Open and Copy.
 pub(in crate::markdown) fn open(ed: &mut MarkdownEditor, ui: &mut Document) {
+	let editing = ed.editor.editable();
 	let (href, title) = match ed.editor.mark_attributes(MarkType::Link) {
 		Some(MarkAttrs::Link { href, title }) => (href.to_string(), title.map(|t| t.to_string())),
-		_ => (String::new(), None),
+		_ if editing => (String::new(), None),
+		_ => return,
 	};
-	ed.chrome.card.hover = None;
-	show(ed, ui, Shown { href, title, at: None, under: None }, true);
+	show(ed, ui, Shown { href, title, at: None, under: None }, editing);
 }
 
 /// What a card shows.
@@ -223,6 +238,7 @@ fn show(ed: &mut MarkdownEditor, ui: &mut Document, shown: Shown, editing: bool)
 		ui.set_aim_host(pop, Some(a));
 	}
 	let mut card = Card { pop, input: None, href, title, at, under };
+	let mut open_button = None;
 	if editing {
 		let input = ui.create(Tag::Input);
 		ui.add_class(input, "mde-card-in");
@@ -254,9 +270,15 @@ fn show(ed: &mut MarkdownEditor, ui: &mut Document, shown: Shown, editing: bool)
 				Act::Copy,
 			),
 		] {
+			if act == Act::Edit && !ed.editor.editable() {
+				continue;
+			}
 			let b = ui.create(Tag::Button);
 			ui.append(pop, b);
 			ui!(patch ui, b => <button class="btn sm quiet" title={title}>{label}</button>);
+			if under.is_none() && act == Act::Open {
+				open_button = Some(b);
+			}
 			ui.on_event(b, EventKind::Click, move |ui, ev| {
 				ev.prevent();
 				button(ui, root, act);
@@ -294,8 +316,8 @@ fn show(ed: &mut MarkdownEditor, ui: &mut Document, shown: Shown, editing: bool)
 			anchor
 		})?
 	});
-	if let Some(input) = input {
-		ui.focus(input);
+	if let Some(target) = input.or(open_button) {
+		ui.focus(target);
 	}
 	tracing::debug!(editing = input.is_some(), "md_link_card");
 }
@@ -317,16 +339,20 @@ fn button(ui: &mut Document, root: NodeId, act: Act) {
 		let card = ed.chrome.card.card.take()?;
 		ui.hide_top_layer(card.pop);
 		ui.remove(card.pop);
-		let href = card.href.clone();
 		match act {
 			Act::Edit => {
 				let Card { href, title, at, under, .. } = card;
 				show(ed, ui, Shown { href, title, at, under }, true);
 				None
 			},
-			Act::Open => Some(href),
+			Act::Open => {
+				if card.under.is_none() {
+					ed.focus(ui);
+				}
+				Some(card.href)
+			},
 			Act::Copy => {
-				ui.copy(href);
+				ui.copy(card.href);
 				ed.focus(ui);
 				None
 			},
@@ -350,10 +376,7 @@ fn keydown(ui: &mut Document, root: NodeId, ev: &mut Event) {
 	match press.key {
 		Key::Escape => {
 			ev.prevent();
-			let _ = with(ui, root, |ed, ui, _| {
-				close(ed, ui);
-				ed.focus(ui);
-			});
+			let _ = with(ui, root, |ed, ui, _| close(ed, ui));
 		},
 		Key::Enter => {
 			let mut out = Vec::new();
@@ -367,7 +390,6 @@ fn keydown(ui: &mut Document, root: NodeId, ev: &mut Event) {
 				super::source::run(ed, ui, doc, &mut out, move |cx: &mut Cx<'_>| {
 					relink(cx, at, &url, title.as_deref(), keep)
 				});
-				ed.focus(ui);
 				Some(())
 			});
 			if applied.flatten().is_some() {
@@ -433,10 +455,15 @@ pub(super) fn scrolled(ed: &mut MarkdownEditor, ui: &mut Document) {
 /// Closes the card (and forgets a pending one).
 pub(in crate::markdown) fn close(ed: &mut MarkdownEditor, ui: &mut Document) {
 	let st = &mut ed.chrome.card;
+	st.hover = None;
 	st.away = None;
 	if let Some(c) = st.card.take() {
+		let focused = ui.focused().is_some_and(|node| inside(ui, node, c.pop));
 		ui.hide_top_layer(c.pop);
 		ui.remove(c.pop);
+		if focused {
+			ed.focus(ui);
+		}
 	}
 }
 

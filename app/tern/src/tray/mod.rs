@@ -24,8 +24,9 @@
 //! # What it shows
 //!
 //! Tern's mark as a template image, with a dot while a pane waits on its
-//! user (`icon`); beside it on macOS how many wait; as its tooltip what
-//! the panes do (`Tern: 2 working, 1 needs you`); and a menu (`menu`):
+//! user (`icon`); beside it on macOS how many wait; as its tooltip (on
+//! macOS only its `VoiceOver` name) what the panes do (`Tern: 2 working, 1
+//! needs you`); and a menu (`menu`):
 //! that line again, the panes that wait (the latest first; choosing one
 //! brings Tern to the front on it), Open Tern, New Window, beside an open
 //! window the ones whose sessions the daemon keeps (with none open, Open

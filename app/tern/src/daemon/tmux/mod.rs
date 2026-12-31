@@ -78,6 +78,7 @@ impl Server {
 		if let Some(socket) = &self.socket {
 			command.args(socket);
 		}
+		stencil_os::console::windowless(&mut command);
 		command.env_remove("TMUX");
 		match &self.tmp_dir {
 			Some(dir) => command.env("TMUX_TMPDIR", dir),
@@ -97,27 +98,69 @@ pub(super) struct Answer {
 	pub session: u32,
 }
 
-/// The tmux client process `pid` runs, if it runs one: its executable is
-/// `tmux` (on Linux the client renames itself `tmux: client`).
+/// Whether a process called `name` is tmux: also `tmux-3.6.exe` and the
+/// `tmux: client` a client renames itself to on Linux, but not `tmuxp`.
+fn is_tmux(name: &str) -> bool {
+	name.split_at_checked(4).is_some_and(|(tmux, rest)| {
+		tmux.eq_ignore_ascii_case("tmux") && !rest.starts_with(|c: char| c.is_ascii_alphabetic())
+	})
+}
+
+/// Whether process `pid` runs tmux ([`is_tmux`]).
+#[cfg(windows)]
+pub(super) fn runs(pid: u32) -> bool {
+	process::name(pid).is_some_and(|name| is_tmux(&name))
+}
+
+/// The tmux client process `pid` runs, if it runs one ([`is_tmux`]).
 pub(super) fn client(pid: u32) -> Option<Client> {
-	let name = process::name(pid)?;
-	if !name.starts_with("tmux") {
+	if !is_tmux(&process::name(pid)?) {
 		return None;
 	}
 	let exe = process::exe(pid)?;
-	let argv = process::argv(pid).unwrap_or_default();
-	let env = process::environ(pid);
+	let told = process::told(pid);
 	let var = |key: &str| {
-		env.iter()
+		told
+			.environ
+			.iter()
 			.find_map(|e| e.strip_prefix(key)?.strip_prefix('='))
 			.filter(|v| !v.is_empty())
 			.map(str::to_owned)
 	};
-	let socket = match socket(&argv, var("TMUX").as_deref()) {
-		Some(socket) => Some(anchor(socket, || process::cwd(pid))?),
+	let socket = match socket(&told.argv, var("TMUX").as_deref()) {
+		Some(socket) => Some(anchor(socket, || told.cwd.clone())?),
 		None => None,
 	};
 	Some(Client { pid, exe, socket, tmp_dir: var("TMUX_TMPDIR") })
+}
+
+/// The tmux client the shells at the start of `path`, processes each started
+/// by the one before, wait on. One further down, past another program, draws
+/// in that program's terminal, not in this one.
+///
+/// A client that started its server has the server, and what runs in its
+/// panes, below it. A package manager's shim has the client it stands for
+/// there, which is another executable.
+#[cfg(windows)]
+pub(super) fn first_client(path: &[u32]) -> Option<Client> {
+	let is_shell = |pid| {
+		process::name(pid).is_some_and(|name| {
+			super::state::Flavor::of(&name).is_some() || name.eq_ignore_ascii_case("cmd.exe")
+		})
+	};
+	let tmux = |pid| {
+		process::exe(pid).filter(|exe| {
+			exe.file_name()
+				.is_some_and(|n| is_tmux(&n.to_string_lossy()))
+		})
+	};
+	let at = path.iter().position(|&pid| !is_shell(pid))?;
+	let (first, below) = path[at..].split_first()?;
+	let exe = tmux(*first)?;
+	let behind = below
+		.first()
+		.filter(|&&pid| tmux(pid).is_some_and(|other| other != exe));
+	client(*behind.unwrap_or(first))
 }
 
 /// `socket` with a relative `-S` path joined onto the directory the client
@@ -271,6 +314,86 @@ mod tests {
 		assert_eq!(anchor(s("/tmp/s"), || None), Some(s("/tmp/s")), "absolute as given");
 		assert_eq!(anchor(l("work"), || None), Some(l("work")), "a name lives in the tmp dir");
 		assert_eq!(anchor(s("work.sock"), || None), None, "no directory to take it from");
+	}
+
+	/// A program named `name` that waits: `ping`, which takes tmux's `-S` as
+	/// an address.
+	#[cfg(windows)]
+	fn stand_in(dir: &Path, name: &str, args: &[&str]) -> std::process::Child {
+		let exe = dir.join(name);
+		if !exe.exists() {
+			let ping = Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot"))
+				.join("System32")
+				.join("PING.EXE");
+			std::fs::copy(ping, &exe).expect("copy");
+		}
+		Command::new(&exe)
+			.args(args)
+			.args(["-n", "30", "127.0.0.1"])
+			.current_dir(dir)
+			.env("TMUX_TMPDIR", dir)
+			.env_remove("TMUX")
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.spawn()
+			.expect("spawn")
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn a_windows_client_is_read_from_its_process() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let mut child = stand_in(dir.path(), "tmux.exe", &["-S", "127.0.0.1"]);
+		let found = client(child.id());
+		let _ = child.kill();
+		let _ = child.wait();
+		let found = found.expect("a tmux client");
+		assert_eq!(found.pid, child.id());
+		assert_eq!(
+			std::fs::canonicalize(&found.exe).expect("exe"),
+			std::fs::canonicalize(dir.path().join("tmux.exe")).expect("tmux.exe")
+		);
+		let [flag, path] = found.socket.expect("a socket");
+		assert_eq!(flag, "-S");
+		assert_eq!(Path::new(&path), dir.path().join("127.0.0.1"), "from the client's directory");
+		assert_eq!(found.tmp_dir.as_deref().map(Path::new), Some(dir.path()));
+	}
+
+	#[test]
+	fn tmux_is_told_by_its_name_from_programs_named_after_it() {
+		let tmux = ["tmux", "tmux: client", "tmux.exe", "TMUX.EXE", "tmux-3.6.exe"];
+		assert_eq!(tmux.map(is_tmux), [true; 5]);
+		assert_eq!(["tmuxp", "tmuxp.exe", "tmuxinator", "tmu", ""].map(is_tmux), [false; 5]);
+	}
+
+	/// The first client of a server starts it, so the server and the
+	/// programs of its panes are below the client.
+	#[cfg(windows)]
+	#[test]
+	fn the_client_is_the_first_tmux_below_the_shells() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let shims = tempfile::tempdir().expect("tmp");
+		let mut shell = stand_in(dir.path(), "cmd.exe", &[]);
+		let mut client = stand_in(dir.path(), "tmux.exe", &[]);
+		let mut server = stand_in(dir.path(), "tmux.exe", &[]);
+		let mut shim = stand_in(shims.path(), "tmux.exe", &[]);
+		let mut other = stand_in(dir.path(), "tmuxp.exe", &[]);
+		let [sh, cl, sv, sm, ot] = [&shell, &client, &server, &shim, &other].map(|c| c.id());
+		let first = |path: &[u32]| first_client(path).map(|c| c.pid);
+		let found = [
+			first(&[sh, sh, cl, sv]),
+			first(&[sh, sm, cl, sv]),
+			first(&[sh, std::process::id(), sh, cl]),
+			first(&[sh, ot, cl]),
+			first(&[sh]),
+		];
+		for child in [&mut shell, &mut client, &mut server, &mut shim, &mut other] {
+			let _ = child.kill();
+			let _ = child.wait();
+		}
+		// Past another program, that program's terminal shows it.
+		assert_eq!(found, [Some(cl), Some(cl), None, None, None]);
 	}
 
 	#[test]

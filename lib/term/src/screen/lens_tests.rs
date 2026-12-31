@@ -321,6 +321,30 @@ fn a_prompt_waiting_for_input_shows_once_the_tick_allows() {
 }
 
 #[test]
+fn a_prompt_in_a_block_is_the_one_the_program_rests_at() {
+	let (mut s, _) = lensed(20, 6, 100);
+	s.set_surface_clock(1000);
+	s.feed(run("ls").as_bytes());
+	assert!(block(&s).is_some());
+	s.feed(b"==> Installing\r\n");
+	assert!(!s.after_prompt());
+	s.set_surface_clock(1300);
+	s.feed(b"[sudo] password for me: ");
+	assert!(s.after_prompt());
+	// The next one reads the same.
+	let printed = s.printed();
+	s.feed(b"\r\n[sudo] password for me: ");
+	assert!(s.after_prompt());
+	assert_ne!(s.printed(), printed);
+	// Going back to the grid, it is still that prompt.
+	let printed = s.printed();
+	s.feed(b"\x1b[6n");
+	assert!(block(&s).is_none());
+	assert!(s.after_prompt());
+	assert_eq!(s.printed(), printed);
+}
+
+#[test]
 fn interactive_output_aborts_and_replays_into_an_identical_grid() {
 	let triggers: [&[u8]; 6] = [
 		b"\x1b[?1049hfull\x1b[?1049l",
@@ -1051,4 +1075,35 @@ $a = [char]7
 	assert_eq!(prop(s, "state"), "done");
 	assert!(b.covered_rows() >= 3, "expected covered_rows >= 3, got {}", b.covered_rows());
 	assert_eq!(native(s), ["alpha", "beta", "gamma"]);
+}
+
+/// A lost command's block shows what it had printed, an unfinished line too,
+/// and stops running.
+#[test]
+fn a_lost_commands_block_keeps_its_output() {
+	let (mut s, _) = lensed(20, 6, 100);
+	s.feed(run("ls").as_bytes());
+	s.feed(b"a.txt\r\nhalf");
+	s.program_lost();
+	assert!(s.shell.lens.is_none());
+	assert_eq!(native(&s), ["a.txt", "half"]);
+	assert_eq!((prop(&s, "state"), prop(&s, "exit")), (json!("done"), Value::Null));
+}
+
+/// Without a view a lost command's output replays into the grid: a
+/// synchronized update it left open must not hold there, hiding that output.
+#[test]
+fn a_lost_commands_replayed_update_ends() {
+	let (mut s, _) = lensed(20, 3, 100);
+	s.feed(run("cat log").as_bytes());
+	s.feed(b"start\r\n\x1b[?2026hprogress 40%");
+	assert!(!s.synchronized(), "the block holds the update, not the screen");
+	s.program_lost();
+	assert!(block(&s).is_none());
+	assert!(!s.synchronized());
+	let shown = [0, 1].map(|row| {
+		let runs = s.shown().runs(row).into_iter();
+		runs.map(|run| run.text).collect::<String>()
+	});
+	assert_eq!(shown.each_ref().map(|text| text.trim_end()), ["start", "progress 40%"]);
 }

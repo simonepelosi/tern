@@ -71,6 +71,8 @@ stencil-markdown-view.workspace = true
 stencil-math = { workspace = true, features = ["serde"] }
 stencil-media.workspace = true
 stencil-path.workspace = true
+# The passages of PDFs commented on (`view::file::comments`).
+stencil-pdf.workspace = true
 stencil-platform = { workspace = true, features = ["associations", "audio", "camera", "locale", "tray"] }
 tern-lens.workspace = true
 stencil-lsp.workspace = true
@@ -145,6 +147,9 @@ rusqlite.workspace = true
 stencil-harness.workspace = true
 # The file hub: hot-exit journals (deflate).
 miniz_oxide.workspace = true
+# Private scrollback snapshots, atomic launch records (`launch_guard`),
+# and the temporary `crontab -e` editor (`daemon::remote::install::cron`).
+tempfile.workspace = true
 # Pane recordings (the daemon's `server::cast`), crash reports (`crash`):
 # gzipped; ABKit's `.tar.gz` builds (`managed::unpack`) too.
 flate2.workspace = true
@@ -153,6 +158,9 @@ mimalloc.workspace = true
 noq.workspace = true
 rustls.workspace = true
 stencil-net.workspace = true
+# The pictures of PDF passages comments send to an agent
+# (`view::file::comments`).
+stencil-raster.workspace = true
 stencil-sshkey.workspace = true
 tokio.workspace = true
 # Remote links: what a host sends a client, compressed (`remote::proto`).
@@ -160,8 +168,9 @@ zstd.workspace = true
 # The daemon's state file: its chunks' identity and its saves' checksums.
 xxhash-rust.workspace = true
 # Signing in to the Stencil account (`account`),
-# and notebook outputs' `http(s)` images (a browser tab fetches its own).
-ureq.workspace = true
+# notebook outputs' `http(s)` images (a browser tab fetches its own), and page
+# icons and predicted searches through the browser's proxy (HTTP or SOCKS5).
+ureq = { workspace = true, features = ["socks-proxy"] }
 # ureq agents whose name lookups start their threads there (`stencil_thread::ureq`).
 stencil-thread = { workspace = true, features = ["ureq"] }
 
@@ -197,16 +206,13 @@ sha1.workspace = true
 [target.'cfg(unix)'.dependencies]
 tern-demo.workspace = true
 
-# The desktop pet (Clawdi) the palette turns on (`view::clawdi`): its window,
-# agent hooks and usage limits, on the hosts that open its window. tempfile:
-# the launch record's atomic rewrite (`launch_guard`), and on macOS a private,
-# short-lived editor for `crontab -e` when the user opts into a boot-time host.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 # The remote login helper's bounded connect to a user's socket.
 socket2.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
-tempfile.workspace = true
+# The desktop pet (Clawdi) the palette turns on (`view::clawdi`): its window,
+# agent hooks and usage limits, on the hosts that open its window.
 tern-clawdi = { workspace = true, default-features = false }
 
 # mimalloc's options: its heap tagged as app memory, not IOAccelerator (`main.rs`).

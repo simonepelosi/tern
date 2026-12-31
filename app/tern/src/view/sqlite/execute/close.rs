@@ -317,17 +317,22 @@ pub fn cancel(app: &mut Tern, id: u64) {
 /// Don't Save: closing may lose the tabs the question was about, as they
 /// were when it asked; the close goes on.
 fn let_go(app: &mut Tern, id: u64) {
+	let mut asked = Vec::new();
 	if let Some(x) = app
 		.stage
 		.registered_mut::<crate::view::sqlite::SqliteView>(id)
 		.map(|v| &mut v.execute)
 		&& let Some(guard) = x.guard.as_mut()
 	{
-		for (key, version) in std::mem::take(&mut guard.asked) {
+		asked = std::mem::take(&mut guard.asked);
+		for &(key, version) in &asked {
 			if let Some(i) = x.index(key) {
 				x.tabs[i].let_go = Some(version);
 			}
 		}
+	}
+	for (key, _) in asked {
+		tabs::discard(app, id, key);
 	}
 	next(app, id);
 }

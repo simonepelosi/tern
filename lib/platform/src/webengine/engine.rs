@@ -831,11 +831,13 @@ const REALM: char = '\u{1f}';
 
 /// The name of the store pages of `store` loading through `proxy` keep
 /// their data in, beside `store`'s own (an engine sets a proxy on a whole
-/// store); `None` for a private one, which is its page's own anyway.
+/// store); `None` where that is `store` itself: a proxy of no realm, and a
+/// private store, which is its page's own anyway.
 pub fn proxied_name(store: WebStore<'_>, proxy: WebProxy<'_>) -> Option<String> {
+	let realm = proxy.realm?;
 	match store {
-		WebStore::Default => Some(format!("{REALM}{}", proxy.realm)),
-		WebStore::Named(name) => Some(format!("{name}{REALM}{}", proxy.realm)),
+		WebStore::Default => Some(format!("{REALM}{realm}")),
+		WebStore::Named(name) => Some(format!("{name}{REALM}{realm}")),
 		WebStore::Private => None,
 	}
 }
@@ -1187,6 +1189,24 @@ mod tests {
 		GATE.0.send(()).unwrap();
 		woken.recv().unwrap();
 		assert!(done(&WORK, &started, || panic!("a second run")));
+	}
+
+	#[test]
+	fn only_a_proxy_into_another_network_moves_a_page_s_data() {
+		let out = WebProxy {
+			realm:    None,
+			protocol: crate::WebProxyProtocol::Http,
+			host:     "127.0.0.1",
+			port:     7890,
+			user:     "",
+			password: "",
+		};
+		let into = WebProxy { realm: Some("me@devbox"), ..out };
+		let work = WebStore::Named("work");
+		assert_eq!(proxied_name(WebStore::Default, out), None, "the store keeps its cookies");
+		assert_eq!(proxied_name(work, out), None);
+		let [shared, named] = [WebStore::Default, work].map(|store| proxied_name(store, into));
+		assert!(shared.is_some() && named.is_some() && shared != named);
 	}
 
 	#[test]

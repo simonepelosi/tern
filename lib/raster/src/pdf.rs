@@ -25,9 +25,21 @@ type Result<T = ()> = std::result::Result<T, RenderError>;
 /// white.
 pub fn render(page: &PdfPage, target: &mut Pixmap) -> std::result::Result<(), RenderError> {
 	let view = page.viewport(ViewportParams::default());
+	render_area(page, Rect::new(0.0, 0.0, view.width, view.height), target)
+}
+
+/// Scale `area` of the visible, rotated page (points from its top left) to
+/// the destination and composite it on white.
+pub fn render_area(
+	page: &PdfPage,
+	area: Rect,
+	target: &mut Pixmap,
+) -> std::result::Result<(), RenderError> {
+	let view = page.viewport(ViewportParams::default());
 	let (w, h) = (target.width(), target.height());
-	let scale = Vec2::new(w as f32 / view.width, h as f32 / view.height);
-	let base = Affine2::from_scale(scale) * view.transform;
+	let scale = Vec2::new(w as f32 / area.w, h as f32 / area.h);
+	let base =
+		Affine2::from_scale(scale) * Affine2::from_translation(-area.origin()) * view.transform;
 	if !base.is_finite() || !(scale.x > 0.0 && scale.y > 0.0) {
 		return Err(Limit);
 	}
@@ -55,6 +67,34 @@ pub fn render(page: &PdfPage, target: &mut Pixmap) -> std::result::Result<(), Re
 		}
 	}
 	Ok(())
+}
+
+/// Renders `area` of the visible, rotated page (points from its top left) as
+/// a PNG `scale` pixels per point, less where that would pass `max` pixels a
+/// side.
+///
+/// # Errors
+/// As [`render_area`], and [`RenderError::Limit`] for an empty `area`.
+pub fn area_png(
+	page: &PdfPage,
+	area: Rect,
+	scale: f32,
+	max: u32,
+) -> std::result::Result<Vec<u8>, RenderError> {
+	let scale = scale.min(max as f32 / area.w.max(area.h));
+	let side = |points: f32| (points * scale).round() as u32;
+	let mut target = Pixmap::new(side(area.w), side(area.h)).ok_or(Limit)?;
+	render_area(page, area, &mut target)?;
+	let mut png = Vec::new();
+	// The page is opaque on its white paper: premultiplied is straight.
+	stencil_image::encode_png(
+		target.width(),
+		target.height(),
+		bytemuck::cast_slice(target.data()),
+		&mut png,
+	)
+	.expect("a pixmap's own size, written to memory");
+	Ok(png)
 }
 
 /// Charge live storage, not stack depth: saved states normally share their
@@ -607,6 +647,46 @@ mod tests {
 		assert_eq!(image.pixel(0, 4).unwrap().red(), 255);
 		assert!((126..=129).contains(&image.pixel(2, 4).unwrap().red()));
 		assert_eq!(image.pixel(2, 4), image.pixel(4, 4));
+	}
+
+	#[test]
+	fn an_area_of_a_rotated_page_is_what_shows_there_within_the_size_limit() {
+		// A 40 × 20 page turned clockwise shows as 20 × 40: its left half,
+		// painted red, is the top.
+		let content = "1 0 0 rg 0 0 20 20 re f";
+		let objects = [
+			"<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+			"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+			"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Rotate 90 /Contents 4 0 R >>"
+				.to_owned(),
+			format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+		];
+		let mut file = String::from("%PDF-1.4\n");
+		let mut table = String::from("0000000000 65535 f \n");
+		for (i, object) in objects.iter().enumerate() {
+			table.push_str(&format!("{:010} 00000 n \n", file.len()));
+			file.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+		}
+		let at = file.len();
+		file.push_str(&format!(
+			"xref\n0 5\n{table}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n"
+		));
+		let doc =
+			stencil_pdf::get_document(file.into_bytes(), stencil_pdf::DocumentOptions::default())
+				.unwrap();
+		let page = doc.page(0).unwrap();
+		let png = |area, max| {
+			let png = area_png(&page, area, 2.0, max).unwrap();
+			Pixmap::decode_png(&png).unwrap()
+		};
+		// Across the edge between the halves.
+		let image = png(Rect::new(5.0, 15.0, 10.0, 10.0), 100);
+		assert_eq!((image.width(), image.height()), (20, 20));
+		let green = |x, y| image.pixel(x, y).unwrap().green();
+		assert_eq!((green(10, 2), green(10, 17)), (0, 255));
+		let small = png(Rect::new(0.0, 0.0, 20.0, 40.0), 10);
+		assert_eq!((small.width(), small.height()), (5, 10));
+		assert!(area_png(&page, Rect::ZERO, 2.0, 100).is_err());
 	}
 
 	#[test]

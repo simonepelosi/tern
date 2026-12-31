@@ -389,7 +389,7 @@ the palette, "Open with" menus and route decisions see on every replica.
 | `title` | string | yes | | Palette row "New *title* block", "Open with *title*", and the pane title until the block's `title` handler returns one |
 | `icon` | string | no | The plugin's icon | An icon name as for the top-level `icon` (the package's own first); unknown becomes `puzzle` (not the plugin's icon) |
 | `files` | array of strings | no | `[]` | File-name globs; a matching file offers "Open With › *title*" |
-| `palette` | boolean | no | `true` | Whether the palette offers "New *title* block" |
+| `palette` | boolean | no | `true` | Whether the palette offers "New *title* block", and the block chooser and the phone's New sheet list it |
 | `fullscreen` | boolean | no | `false` | Whether the block has its tab to itself |
 | `ui` | string | no | `"main"` in a package with `[ui.main]` | The [`[ui.<name>]`](#uiname) entry its panes mount, drawn from the block's `model`; must name one. A block with no `ui` in a package without `[ui.main]` draws with `view`, whatever other entries the package has |
 

@@ -126,6 +126,7 @@ fn every_message_round_trips_through_a_frame() {
 				limits: Limits { cpus: NonZeroU16::new(3), memory_mib: NonZeroU32::new(4096) },
 			}),
 			reopens:   None,
+			folder_of: None,
 		}),
 		Request::Spawn(Spawn {
 			pane:      8,
@@ -147,6 +148,7 @@ fn every_message_round_trips_through_a_frame() {
 				limits: Limits { cpus: None, memory_mib: NonZeroU32::new(512) },
 			}),
 			reopens:   None,
+			folder_of: None,
 		}),
 		Request::Spawn(Spawn {
 			pane:      9,
@@ -161,6 +163,7 @@ fn every_message_round_trips_through_a_frame() {
 			plugin:    Some(PluginLaunch::default()),
 			limits:    None,
 			reopens:   None,
+			folder_of: None,
 		}),
 		Request::Input { pane: 7, bytes: Bytes::from_static(b"ls\r\x1b[A") },
 		Request::Resize { pane: 7, cols: 120, rows: 40, width: 960, height: 640 },
@@ -775,6 +778,8 @@ fn every_message_round_trips_through_a_frame() {
 		Reply::KeepOpen { pane: 2, on: true },
 		Reply::PasswordInput { pane: 2, on: true },
 		Reply::PasswordInput { pane: 2, on: false },
+		Reply::Foreground { pane: 2, program: Some(String::from("nvim")) },
+		Reply::Foreground { pane: 2, program: None },
 		Reply::Tmux { pane: 2, view: None },
 		Reply::Tmux {
 			pane: 2,
@@ -821,6 +826,7 @@ fn every_message_round_trips_through_a_frame() {
 					title:            String::from("vim ü"),
 					followed:         true,
 					omp_session_file: Some(String::from("/tmp/s ü.jsonl")),
+					acp_session:      Some(String::from("claude:abc")),
 					quiet_ms:         1_500,
 					working:          true,
 					hibernated:       true,
@@ -965,6 +971,7 @@ fn every_message_round_trips_through_a_frame() {
 			| Reply::Failed { pane, .. }
 			| Reply::KeepOpen { pane, .. }
 			| Reply::PasswordInput { pane, .. }
+			| Reply::Foreground { pane, .. }
 			| Reply::Tmux { pane, .. }
 			| Reply::LensView { pane, .. }
 			| Reply::Synced { pane, .. } => Some(Route::Pane(*pane)),
@@ -1009,7 +1016,11 @@ fn files_tree_messages_round_trip_with_their_session_and_are_not_pane_scoped() {
 			opts: Opts { hidden: false, search_ignored: true, metadata: true },
 		},
 		fs::Request::List { dir: b"src/a b".to_vec(), prio: Prio::Prefetch },
-		fs::Request::Filter { generation: 7, query: String::from("mod rs") },
+		fs::Request::Filter {
+			generation: 7,
+			query:      String::from("mod rs"),
+			exclude:    vec!["target/".into(), "*.log".into()],
+		},
 		fs::Request::Op {
 			id:     3,
 			change: Change::Run(Op::Rename {
@@ -1043,6 +1054,19 @@ fn files_tree_messages_round_trip_with_their_session_and_are_not_pane_scoped() {
 			dir:     b"src".to_vec(),
 			added:   listing,
 			removed: vec![(b"old".to_vec(), true)],
+		},
+		fs::Event::Matches {
+			generation:         7,
+			items:              vec![fs::Match {
+				path:  b"src/mod.rs".to_vec(),
+				dir:   false,
+				score: 17,
+			}],
+			total:              1,
+			indexed:            10,
+			done:               true,
+			ms:                 0.25,
+			exclusions_applied: true,
 		},
 		fs::Event::OpDone {
 			id:      3,
@@ -1471,6 +1495,22 @@ fn themes_round_trip_and_a_spawn_without_one_takes_the_daemons() {
 	assert_eq!(Theme::try_from(short), Err(DecodeError::Malformed));
 	let spawn = pb::Spawn { pane: 1, theme: None, ..Default::default() };
 	assert_eq!(Spawn::try_from(spawn).map(|s| s.theme), Ok(None));
+}
+
+#[test]
+fn spawn_session_folder_is_optional_on_the_wire() {
+	// Field 13 carries the host-local Session ID. Old frames omit it.
+	for (bytes, cwd, folder) in [
+		(&b"\x12\x08\x08\x01\x12\x04/tmp"[..], "/tmp", None),
+		(&b"\x12\x07\x08\x01\x12\x01~\x68\x2a"[..], "~", Some(42)),
+	] {
+		let Ok(Request::Spawn(spawn)) = Request::decode(Bytes::from_static(bytes)) else {
+			panic!("expected a Spawn frame");
+		};
+		assert_eq!(spawn.cwd, cwd);
+		assert_eq!(spawn.folder_of, folder);
+		assert_eq!(Request::Spawn(spawn).encode().as_slice(), bytes);
+	}
 }
 
 #[test]

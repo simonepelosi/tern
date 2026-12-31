@@ -529,6 +529,22 @@ impl View {
 			|| crate::page::close(&mut st, ui)
 	}
 
+	/// Whether the program's focus is in the dock's composer while its bar has
+	/// the + ([`Env::attach`]): not in a field that takes the composer's place
+	/// or stands over it, nor in a composer without a bar.
+	pub fn composes_with_attach(&self, ui: &stencil_ui::Document) -> bool {
+		let st = self.st.borrow();
+		let composer = st
+			.composer
+			.attach
+			.filter(|&el| ui.contains(el))
+			.and_then(|el| ui.closest(el, "[data-composer-part='composer']"));
+		composer.is_some_and(|composer| {
+			focused_editor(&st)
+				.is_some_and(|m| ui.contains(m.el) && ui.ancestors(m.el).any(|a| a == composer))
+		})
+	}
+
 	/// Whether a sheet covers the surface, so pane controls must not
 	/// intercept touches intended for it.
 	pub fn covered(&self) -> bool {
@@ -541,6 +557,17 @@ impl View {
 	/// it.
 	pub fn aside(&self) -> bool {
 		self.st.borrow().transcript.aside
+	}
+
+	/// The original image under a context-menu press, not its fitted preview.
+	pub fn image_at(
+		&self,
+		ui: &stencil_ui::Document,
+		surfaces: &Surfaces,
+		hit: NodeId,
+	) -> Option<Arc<[u8]>> {
+		let el = ui.closest(hit, ".sf-image,.sf-img-over,.sf-thumb-ready")?;
+		kinds::media::image_bytes(ui, &self.st.borrow(), surfaces, el)
 	}
 
 	/// The rendered markdown block (a top-level block of an `md` node) drawn

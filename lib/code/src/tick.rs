@@ -82,11 +82,13 @@ impl CodeView {
 		let measured = self.font.metrics.is_some();
 		// A place asked before the first layout lands first; a reveal asked
 		// after it (a key typed meanwhile) then keeps the caret in view.
+		let due = self.scroll.reveal_due;
 		let place = self.scroll.place_due.filter(|_| measured);
 		if let Some((at, y)) = place {
 			self.place(ui, doc, at, y);
+			self.scroll.reveal_due = due;
 		}
-		let reveal = self.scroll.reveal_due.filter(|_| measured);
+		let reveal = due.filter(|_| measured && self.boxed());
 		if let Some(center) = reveal {
 			let head = self.sels.primary().head;
 			self.reveal(ui, doc, head, center);

@@ -1227,6 +1227,7 @@ mod tests {
 			Request::Spawn(wire::Spawn {
 				pane:      5,
 				cwd:       dir.path().to_string_lossy().into_owned(),
+				folder_of: None,
 				program:   String::from("/bin/cat"),
 				args:      Vec::new(),
 				cols:      80,

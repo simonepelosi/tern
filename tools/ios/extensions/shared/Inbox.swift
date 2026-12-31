@@ -5,6 +5,7 @@
 //   Inbox/.<id>/           a share being written, which the app leaves alone
 //   Inbox/<id>/<n>/<name>  a complete share: its image n (0, 1, …, the order
 //                          the user picked them in) under the name it shows
+//   Inbox/<id>/text        its links and text, UTF-8, when it has any
 //
 // <id> is the share's time in milliseconds since 1970 as 15 digits, a dash
 // and a UUID, so names sort by time. A share is renamed from `.<id>` to <id>
@@ -19,6 +20,20 @@ enum Inbox {
 		/// The image could not be decoded or encoded as JPEG.
 		case transcode
 	}
+
+	/// What an attachment without an image is taken as.
+	enum Words {
+		/// A web link.
+		case link
+		/// Plain text.
+		case text
+	}
+
+	/// A loaded attachment, still distinguished from a caption that happens to be a URL.
+	typealias Part = (kind: Words, value: String)
+
+	/// The most UTF-8 bytes of links and text one share takes.
+	static let textLimit = 1 << 20
 
 	/// The types kept as the provider has them, most preferred first. Others
 	/// (HEIC, TIFF, …) are transcoded to JPEG.
@@ -53,6 +68,39 @@ enum Inbox {
 		}
 		return (image, true)
 	}
+
+	/// What an attachment registering `types` is taken as when it has no
+	/// image: a link before its text. Nil for anything else (a file's own
+	/// URL is no link).
+	static func words(of types: [String]) -> Words? {
+		let types = types.compactMap(UTType.init)
+		if types.contains(where: { $0.conforms(to: .url) && !$0.conforms(to: .fileURL) }) {
+			return .link
+		}
+		return types.contains(where: { $0.conforms(to: .plainText) }) ? .text : nil
+	}
+
+	/// Keep each selection verbatim and in order. A separate link is redundant
+	/// only when a caption already contains that URL, not just a longer one.
+	static func joined(_ parts: [Part]) -> String? {
+		var captionLinks = Set<Substring>()
+		if parts.contains(where: { $0.kind == .link }) {
+			for (kind, text) in parts where kind == .text {
+				links?.enumerateMatches(in: text, range: NSRange(text.startIndex..., in: text)) { match, _, _ in
+					if let match, let range = Range(match.range, in: text) {
+						captionLinks.insert(text[range])
+					}
+				}
+			}
+		}
+		let kept = parts.compactMap { kind, value -> String? in
+			if kind == .link && captionLinks.contains(value[...]) { return nil }
+			return value.allSatisfy(\.isWhitespace) ? nil : value
+		}
+		return kept.isEmpty ? nil : kept.joined(separator: "\n")
+	}
+
+	private static let links = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
 
 	/// The name an image of `type` is shown by: the provider's `suggested`
 	/// name without the extension of a known type (IMG_0001.HEIC sent as
@@ -110,7 +158,7 @@ enum Inbox {
 	}
 
 	/// A share being written. Its images may be added from several threads,
-	/// in any order.
+	/// in any order; its text from one.
 	final class Share {
 		let id: String
 		private let inbox: URL
@@ -145,6 +193,11 @@ enum Inbox {
 		func add(_ index: Int, transcoding source: CGImageSource, name: String) throws {
 			try Inbox.transcode(source, to: slot(index, name))
 			record(index, name)
+		}
+
+		/// Writes the share's links and text.
+		func write(text: String) throws {
+			try Data(text.utf8).write(to: staging.appendingPathComponent("text"))
 		}
 
 		/// Numbers the names shown twice (`Inbox.unique`) and hands the share

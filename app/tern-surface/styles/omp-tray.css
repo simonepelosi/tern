@@ -95,9 +95,10 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0;
-		/* tucked 16px behind the composer, over the dock's 4px gap */
+		/* tucked 16px (--sf-tray-tuck) behind the composer, over the dock's 4px gap */
+		--sf-tray-tuck: 16px;
 		margin-bottom: -20px;
-		padding-bottom: 16px;
+		padding-bottom: var(--sf-tray-tuck);
 		border-radius: 16px 16px 0 0;
 		overflow: hidden;
 		background-color: var(--pop-fill);
@@ -126,8 +127,8 @@
 		}
 		/* without a composer under it: closed on its own */
 		&.closed {
+			--sf-tray-tuck: 0px;
 			margin-bottom: 8px;
-			padding-bottom: 0;
 			border-radius: 16px;
 		}
 
@@ -364,6 +365,10 @@
 				height 0.18s var(--out),
 				opacity 0.18s var(--ease);
 		}
+		/* the MAIN bar runs on below the row, to the tray's foot */
+		&.tier-full .sf-tray-cards {
+			overflow: visible;
+		}
 		/* under the closer look's panel, a hairline between them */
 		&.peek .sf-tray-cards {
 			box-shadow: inset 0 1px 0 var(--l1);
@@ -382,42 +387,78 @@
 			}
 		}
 		/* the MAIN bar (tray.rs `main_bar`): its lane at the row's left, never scrolling, a hairline
-		   before the first card, MAIN reading bottom to top. On the main session it marks where you
-		   are, quiet; while you view a subagent (.live) it is the way back */
+		   before the first card, MAIN reading bottom to top. One plate from the row's top to the
+		   tray's foot, through the lane under the cards and the tuck behind the composer, which
+		   shows around the composer's rounded corner; MAIN centered above the tuck. A skin that
+		   rings the tray (Spine, Console) sets --sf-tray-edge(-b) so the bar sits inside the ring
+		   instead of painting over it, its corners (--sf-tray-main-r) following the tray's. On the
+		   main session it wears the selected plate: it is where you are. While you view a subagent
+		   (.live) it is the way back */
 		.sf-tray-main {
 			position: absolute;
-			left: 0;
-			top: 0;
+			left: var(--sf-tray-edge, 0px);
+			top: var(--sf-tray-edge, 0px);
 			z-index: 2;
+			width: calc(var(--sf-tray-main-w) - var(--sf-tray-edge, 0px));
+			height: calc(
+				78px + var(--sf-tray-tuck) - var(--sf-tray-edge, 0px) - var(--sf-tray-edge-b, 0px)
+			);
+			padding: 0 0 var(--sf-tray-tuck);
+			border-radius: var(--sf-tray-main-r, 0);
+			box-shadow: inset -1px 0 0 var(--l1);
+			&[aria-current] {
+				background-color: var(--row-cur);
+				color: var(--t1);
+			}
+		}
+		.sf-tray-card > .sf-tray-rail-label {
+			display: none;
+		}
+		/* the finished agents' bar at the row's right end, as tall as the cards it scrolls with. In
+		   the dots tier too, so that the row keeps its layout while it folds; seated in the floating
+		   card it is a card */
+		&:not(.tier-row) :where(.sf-tray-strip) > .sf-tray-done {
+			width: var(--sf-tray-main-w);
+			height: 64px;
+			margin-left: auto;
+			padding: 0;
+			border-radius: 0;
+			box-shadow: inset 1px 0 0 var(--l1);
+			/* turned, its width runs along the bar's height: a long word ends in an ellipsis inside
+			   it. The line is as tall as the bar is wide, so no script's marks are cut */
+			.sf-tray-rail-label {
+				max-width: 60px;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				line-height: var(--sf-tray-main-w);
+			}
+			&::before,
+			& > :not(.sf-tray-rail-label) {
+				display: none;
+			}
+		}
+		.sf-tray-main,
+		&:not(.tier-row) :where(.sf-tray-strip) > .sf-tray-done {
 			display: grid;
 			/* the label's track is as wide as the label before it turns, wider than the bar: centered
 			   too, or MAIN sits right of the middle */
 			place-content: center;
 			place-items: center;
-			width: var(--sf-tray-main-w);
-			height: 64px;
-			padding: 0;
 			border: 0;
-			border-radius: 0;
 			background: none;
-			box-shadow: inset -1px 0 0 var(--l1);
 			font: 500 11px/1 var(--sans);
-			/* on the main session the lane is just a hairline; the label shows only as the way back */
 			color: var(--t3);
 			cursor: default;
 			transition:
 				background-color 0.12s var(--ease),
 				color 0.12s var(--ease);
-			&:not(.live) .sf-tray-main-label {
-				visibility: hidden;
-			}
-			.sf-tray-main-label {
+			.sf-tray-rail-label {
 				display: block;
 				white-space: nowrap;
 				transform: rotate(-90deg);
 			}
-			/* viewing an agent: the way back, a button on a face of its own */
-			&.live {
+			&.live,
+			&.sf-tray-done {
 				background-color: var(--fill-2);
 				color: var(--t1);
 				cursor: pointer;
@@ -430,9 +471,14 @@
 				}
 			}
 			/* the keyboard's, as a selected card */
-			&.sel {
+			&.sel,
+			&[aria-selected='true'] {
 				background-color: var(--row-cur);
 			}
+		}
+		/* under the closer look's panel its top corner is not the tray's */
+		&.peek .sf-tray-main {
+			border-top-left-radius: 0;
 		}
 		.sf-tray-cards:has(> .sf-tray-strip:focus) > .sf-tray-main.sel {
 			box-shadow: inset 0 0 0 1px var(--accent-ring);
@@ -486,8 +532,10 @@
 			&:active {
 				background-color: var(--fill-3);
 			}
-			/* the tray cursor remains full-bleed; explicit picks read as separate list plates */
-			&[aria-selected='true']:not(.grouped) {
+			/* the tray cursor remains full-bleed; explicit picks read as separate list plates. Where
+			   the selection rests by itself on the main session (.rest, tray.rs `draw`) MAIN is lit
+			   instead, and its card reads as any other */
+			&[aria-selected='true']:not(.grouped, .rest) {
 				background-color: var(--row-cur);
 			}
 			&.grouped {
@@ -503,8 +551,8 @@
 					pointer-events: none;
 				}
 			}
-			&[aria-selected='true']::before,
-			&[aria-selected='true'] + .sf-tray-card::before {
+			&[aria-selected='true']:not(.rest)::before,
+			&[aria-selected='true']:not(.rest) + .sf-tray-card::before {
 				opacity: 0;
 			}
 		}
@@ -553,7 +601,8 @@
 				height: 9px;
 			}
 		}
-		.sf-tray-card:not([data-look='false']):is(:hover, [aria-selected='true']) > .sf-tray-cue {
+		.sf-tray-card:not([data-look='false']):is(:hover, [aria-selected='true']:not(.rest))
+			> .sf-tray-cue {
 			opacity: 1;
 		}
 		/* the keyboard's ring, only while the row has the keyboard */
@@ -1192,7 +1241,7 @@
 			font: 600 11px/20px var(--sans);
 			letter-spacing: 0.02em;
 			text-transform: none;
-			.sf-tray-main-label {
+			.sf-tray-rail-label {
 				transform: none;
 			}
 		}

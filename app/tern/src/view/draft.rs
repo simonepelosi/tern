@@ -347,7 +347,10 @@ fn open_local(app: &mut Tern, pane: u64, text: &str, source: Source) {
 		.pane(pane)
 		.map_or_default(crate::session::Pane::label);
 	let (name, header) = match &source {
-		Source::Recovered => (tr!("stage.draft.unsent"), Header::Recovered),
+		Source::Recovered => {
+			let lost = app.session.pane(pane).is_some_and(|p| p.unsent_lost);
+			(tr!("stage.draft.unsent"), Header::Recovered { lost })
+		},
 		Source::Pasted(Some(_)) => (tr!("stage.draft.pasted_text"), Header::Composer),
 		_ => (tr!("stage.draft.pasted_text"), Header::ReadOnly),
 	};
@@ -373,7 +376,10 @@ fn open_local(app: &mut Tern, pane: u64, text: &str, source: Source) {
 /// Header controls reflect where editing results go.
 enum Header {
 	Composer,
-	Recovered,
+	/// With the host of its chat lost, or because the chat did not reopen.
+	Recovered {
+		lost: bool,
+	},
 	Value,
 	ReadOnly,
 }
@@ -385,8 +391,12 @@ fn mount_card(
 	label: Cow<'static, str>,
 	header: Header,
 ) -> (NodeId, NodeId, NodeId) {
-	let composer = matches!(header, Header::Composer | Header::Recovered);
-	let recovered = matches!(header, Header::Recovered);
+	let composer = matches!(header, Header::Composer | Header::Recovered { .. });
+	let recovered = match header {
+		Header::Recovered { lost: true } => Some(tr!("stage.draft.unsent_lost_hint")),
+		Header::Recovered { lost: false } => Some(tr!("stage.draft.unsent_hint")),
+		_ => None,
+	};
 	let editable = !matches!(header, Header::ReadOnly);
 	let stage = app.stage.root();
 	let ui = &mut app.ui;
@@ -411,8 +421,8 @@ fn mount_card(
 			<div ref={&mut body} class="tn-body"/>
 			<footer class="tn-gl-foot tn-draft-foot">
 				<div ref={&mut strip} class="tn-draft-strip" role="list" aria-label={tr!("stage.draft.attachments")}/>
-				if recovered {
-					<span class="tn-draft-hint">{tr!("stage.draft.unsent_hint")}</span>
+				if let Some(hint) = recovered {
+					<span class="tn-draft-hint">{hint}</span>
 				} else {
 					<span class="tn-draft-hint">{tr!("stage.draft.click_outside_or_press")}<Kbd key="esc"/>{tr!("stage.draft.to_put_it_back_in_the_composer")}</span>
 				}
@@ -463,7 +473,7 @@ fn mount_file(
 		let doc = doc.borrow();
 		(doc.meta.kind, doc.meta.size, doc.meta.read_only.clone())
 	};
-	let prefs = prefs(&app.session.settings, kind);
+	let prefs = prefs(&app.session.settings, &app.files, kind);
 	let y = app.ui.rect(app.stage.root()).raw().h * glimpse::RECT.h / 3.0;
 	let ui = &mut app.ui;
 	let source: EditorSource = Rc::clone(doc) as EditorSource;
@@ -543,6 +553,10 @@ fn dispatch_editor(app: &mut Tern, action: EditorAction) {
 
 fn dispatch_code(app: &mut Tern, action: CodeAction) {
 	match action {
+		CodeAction::VimEx(stencil_vim::ExCommand::Write { path: None }) => {
+			// Like EditorAction::Save, apply the draft to its owner, not a file.
+			close(app);
+		},
 		CodeAction::Edited(_) => edited(app),
 		CodeAction::FontSize(px) => file::code_host::set_font_size(app, 0, px),
 		CodeAction::ToggleWrap => self::action(app, FileAction::ToggleWrap),
@@ -640,6 +654,9 @@ fn shut(app: &mut Tern, exit: Exit) -> bool {
 				if let Some(text) = newer {
 					owner.keep_unsent(text);
 				}
+				owner.refresh_unsent_in_text();
+				// It shows again once the text it is seen in is gone.
+				owner.show_unsent |= owner.unsent.is_some() && owner.unsent_in_text();
 			}
 			(None, None)
 		},
@@ -687,7 +704,7 @@ fn shut(app: &mut Tern, exit: Exit) -> bool {
 			.pane_mut(pane)
 			.and_then(|p| p.term.as_mut())
 			.zip(stage.surfaces_only_mut(pane))
-			.is_some_and(|(term, views)| views.redraft(ui, term, &composer.node, &text, caret));
+			.is_some_and(|(term, views)| views.redraft(ui, term, &composer.node, &text, 0, caret));
 		if told {
 			super::composer::keep_draft(app, pane, app.session.settings.hibernate.wake_on_type);
 		} else {
@@ -736,13 +753,13 @@ pub fn close(app: &mut Tern) -> bool {
 /// hidden); at the end of `stage::sync`, before the grid takes focus.
 pub fn sync(app: &mut Tern) {
 	let Some(open) = app.draft.open.as_mut() else {
-		if let Some(owner) = app.session.focused().filter(|p| p.show_unsent) {
+		if let Some(owner) = app.session.focused().filter(|p| p.unsent_due()) {
 			let pane = owner.id;
 			super::defer(&mut app.ui, move |app| {
 				if app
 					.session
 					.focused()
-					.is_some_and(|p| p.id == pane && p.show_unsent)
+					.is_some_and(|p| p.id == pane && p.unsent_due())
 				{
 					self::open(app, pane);
 				}
@@ -770,8 +787,8 @@ pub fn sync(app: &mut Tern) {
 		shut(app, Exit::Discard);
 	} else if shown {
 		open.hidden = false;
-		let prefs = prefs(&app.session.settings, open.doc.borrow().meta.kind);
 		let doc = open.doc.borrow();
+		let prefs = prefs(&app.session.settings, &app.files, doc.meta.kind);
 		open
 			.view
 			.with_view(&mut app.ui, |ui, v| v.set_prefs(ui, Some(&doc), prefs));
@@ -826,17 +843,14 @@ pub fn owner(app: &Tern) -> Option<u64> {
 }
 
 /// The editor's text settings, choosing wrap for its contents' kind.
-fn prefs(settings: &Settings, kind: Kind) -> Prefs {
+fn prefs(settings: &Settings, files: &file::Files, kind: Kind) -> Prefs {
 	Prefs {
 		wrap: if kind == Kind::Markdown {
 			settings.files.wrap_prose
 		} else {
 			settings.files.wrap_code
 		},
-		cursor: settings.cursor.style(settings.cursor.editors),
-		ime: settings.editor_ime,
-		vim_mode: settings.files.vim_mode,
-		..file::text_prefs(&settings.files)
+		..file::editor_prefs(settings, files)
 	}
 }
 
@@ -872,8 +886,8 @@ pub fn focus_goto(app: &mut Tern) {
 	}
 }
 
-/// Moves the caret to 0-based `line`, `col` (a `:line` link in the draft).
-pub fn goto(app: &mut Tern, line: u32, col: u32) {
+/// Moves the caret to `line`, `col` (a `:line` link in the draft).
+pub fn goto(app: &mut Tern, line: stencil_code::LineRange, col: Option<u32>) {
 	let Tern { ui, draft, .. } = app;
 	if let Some(open) = draft.open.as_ref() {
 		let doc = open.doc.borrow();
@@ -1059,15 +1073,39 @@ pub fn state(app: &mut Tern) -> Value {
 
 #[cfg(test)]
 mod tests {
-	use stencil_ui::{Key, KeyPress, Modifiers};
+	use stencil_ui::{InputEvent, Key, KeyPress, Modifiers};
 
 	use super::*;
+	use crate::view::keys;
+
+	fn rendered_draft(dir: &tempfile::TempDir, settings: Settings, text: &str) -> Tern {
+		let mut app =
+			Tern::new(crate::session::Session::new(settings, dir.path().to_path_buf(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		keys::apply(&mut app);
+		app.render();
+		let id = app.session.focus_id().unwrap();
+		open_local(&mut app, id, text, Source::Recovered);
+		mode(&mut app, Mode::Rendered);
+		app
+	}
+
+	#[test]
+	fn reading_markdown_files_does_not_lock_a_rendered_draft() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut settings = Settings::default();
+		settings.files.markdown_editing = false;
+		let mut app = rendered_draft(&dir, settings, "draft");
+		app.ui.handle_input(InputEvent::Text("New ".into()));
+		assert_eq!(state(&mut app)["text"].as_str().unwrap().trim_end(), "New draft");
+	}
 
 	#[test]
 	fn markdown_hints_skip_shadowed_bindings_and_modifier_taps_in_drafts() {
 		use stencil_editor::markdown::keys::Chord;
 
-		use crate::{settings::Binding, view::keys};
+		use crate::settings::Binding;
 
 		let dir = tempfile::tempdir().unwrap();
 		let settings = Settings {
@@ -1082,15 +1120,7 @@ mod tests {
 			.into(),
 			..Settings::default()
 		};
-		let mut app =
-			Tern::new(crate::session::Session::new(settings, dir.path().to_path_buf(), true));
-		app.session.set_wake(stencil_thread::Wake::Noop);
-		app.ui.set_viewport(1280.0, 800.0, 1.0);
-		keys::apply(&mut app);
-		app.render();
-		let id = app.session.focus_id().unwrap();
-		open_local(&mut app, id, "First\n\nSecond", Source::Recovered);
-		mode(&mut app, Mode::Rendered);
+		let mut app = rendered_draft(&dir, settings, "First\n\nSecond");
 		keys::publish(&mut app);
 		let root = app.draft.open.as_ref().unwrap().view.root();
 		let policy = app.ui.context::<EditorPolicy>(root).unwrap();

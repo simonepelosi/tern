@@ -163,6 +163,14 @@
 				text-overflow: ellipsis;
 				min-width: 0;
 			}
+			/* every line next to the hunk shows: its range tells nothing the gutters do not */
+			&.joined {
+				background: none;
+				.kd-hh,
+				.kd-hx {
+					color: var(--t3);
+				}
+			}
 			&.cur {
 				background: var(--row-cur);
 				box-shadow:

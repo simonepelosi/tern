@@ -178,6 +178,20 @@ fn a_pip_morph_defers_reading_and_measuring_until_it_lands() {
 }
 
 #[test]
+fn reading_hides_the_caret_but_still_paints_a_selection() {
+	let mut app = app("alpha beta\n");
+	goto(&mut app, 2);
+	after(&mut app, 16.0);
+	assert!(app.md().overlay.borrow().caret.is_some());
+	app.with(|md, ui, _| md.set_editable(ui, false));
+	after(&mut app, 16.0);
+	assert!(app.md().overlay.borrow().caret.is_none());
+	app.with(|md, ui, _| md.select(ui, 0, 5));
+	after(&mut app, 16.0);
+	assert!(!app.md().overlay.borrow().sel.is_empty());
+}
+
+#[test]
 fn a_glance_shows_no_caret_and_needs_no_frames() {
 	let mut app = app("alpha\n");
 	let over = app.md().over;

@@ -1,20 +1,20 @@
 /* The Load average widget in the bar (view/widgets/skins/load.rs), over
    widgets.css: `.wg[data-widget='load']`, classes `.wg-load-*`.
 
-   .wg-load-v       the last minute's figure (or the share busy, `cores`),
-                    a reading in the room of `9.99` (`999%`), as the 5 and
+   .wg-load-v       the last minute's figure (or the load per CPU, `cores`),
+                    a reading in the room of `9.99` (`9.99×`), as the 5 and
                     15-minute .wg-load-o are
    .wg-load-bars    `bars`: three tracks (15, 5, 1 minutes), each full at
                     the core count, `.wg-load-bf` the load in it
    .wg-load-grid    `cores`: columns (.wg-load-col) of cells, one per core,
-                    `.wg-load-cf` the work in each; `.one` a single row
+                    `.wg-load-cf` the load in each; `.one` a single row
    .wg-load-graph   `graph`: the 1-minute load, `.wg-load-full` the dashed
-                    all-cores line once it is in view
+                    CPU count line once it is in view
    .wg-load-nums    `text`: the figures, `.wg-load-arrow` turned by
                     `data-trend` (up, flat, down)
 
    Neutral parts take --t3 over the bar's --l2 tracks; `data-level` (warn
-   from 70% of the cores busy, bad past 100%) tints them with --wg-fill. */
+   from 0.70×, bad at 1.00×) tints them with --wg-fill. */
 
 .wg[data-widget='load'] {
 	gap: 5px;
@@ -101,7 +101,7 @@
 		background: var(--wg-fill);
 	}
 
-	/* ---------- graph: the last minute's load, the all-cores line near it */
+	/* ---------- graph: the last minute's load, the CPU count line near it */
 	.wg-load-graph {
 		flex: none;
 		width: 36px;

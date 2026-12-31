@@ -44,7 +44,10 @@ use super::install;
 #[cfg(unix)]
 use super::install::{SYSTEMD_UNIT, launchd_service, user_service_path};
 use super::proto::Build;
-use crate::update::{self, Install};
+use crate::{
+	service,
+	update::{self, Install},
+};
 
 /// How long a Windows service asked to stop gets to close its connections
 /// and exit.
@@ -127,7 +130,7 @@ pub(super) fn fetched(
 ) -> Result<bool, String> {
 	let _span = tracing::debug_span!("remote_update_fetched").entered();
 	let installed = update::install_newest(
-		&update::build_url(),
+		&service::build_url(),
 		install,
 		&mut |release, bytes| {
 			tracing::info!(build = %release.label(), bytes, "update fetched over the link started");
@@ -192,7 +195,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	let current =
 		format!("{} ({})", crate::VERSION, crate::short_commit(crate::commit().unwrap_or_default()));
 	let installed = update::install_newest(
-		&update::build_url(),
+		&service::build_url(),
 		&install,
 		&mut |release, size| {
 			#[expect(clippy::cast_precision_loss, reason = "a size in MB for people")]

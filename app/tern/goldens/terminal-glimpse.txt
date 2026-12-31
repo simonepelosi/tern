@@ -1,0 +1,26 @@
+# The same split before, during, and after a terminal Glimpse: an agent stays in
+# place while a shell opens over the tab, then the same shell returns with its output.
+# For a before-build comparison, take the prefix through terminal-glimpse-split.
+size 1280 800
+ready
+run "cd \"{fixtures}\" && clear"
+split right
+surface-play "goldens/fixtures/omp-composer-draft-edit.jsonl" until 1
+wait 300
+shot terminal-glimpse-split
+palette "Toggle terminal Glimpse"
+key Enter
+expect-node ".tn-pane.glimpse"
+run "printf '\\nWorkspace contents\\n\\n'; ls -1 | head -8"
+expect "Workspace contents"
+wait 240
+shot terminal-glimpse-open
+palette "Toggle terminal Glimpse"
+key Enter
+wait 160
+shot terminal-glimpse-hidden
+palette "Toggle terminal Glimpse"
+key Enter
+expect "Workspace contents"
+wait 240
+shot terminal-glimpse-returned

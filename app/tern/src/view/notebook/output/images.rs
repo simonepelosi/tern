@@ -72,7 +72,7 @@ const SPARE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SIDE: u32 = 8192;
 
 /// What raster decoders accept.
-const LIMITS: Limits = Limits { side: 32_768, pixels: 128 * 1024 * 1024 };
+pub(super) const LIMITS: Limits = Limits { side: 32_768, pixels: 128 * 1024 * 1024 };
 
 /// The largest file or download read.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -178,14 +178,16 @@ enum Slot {
 	Missing,
 }
 
+/// The original bytes, shared with the frames keeping this entry alive.
+#[derive(Default)]
+struct Encoded(RefCell<Option<Arc<[u8]>>>);
+
 /// One cache entry.
 struct Entry {
 	/// Where it stands.
 	slot:    Slot,
-	/// The bytes it decoded from, once it did (the lightbox's).
-	encoded: Option<Arc<[u8]>>,
-	/// Counted by every [`Hold`] on it.
-	anchor:  Rc<()>,
+	/// Counted by every [`Hold`] on it, including while loading.
+	encoded: Rc<Encoded>,
 	/// When it was last asked for (a counter).
 	used:    u64,
 }
@@ -205,7 +207,13 @@ impl Entry {
 			Slot::Ready(_, _, bytes) => *bytes,
 			Slot::Loading(_) | Slot::Vector(_) | Slot::Missing => 0,
 		};
-		self.encoded.as_ref().map_or(0, |bytes| bytes.len() as u64) + pixels
+		self
+			.encoded
+			.0
+			.borrow()
+			.as_ref()
+			.map_or(0, |bytes| bytes.len() as u64)
+			+ pixels
 	}
 }
 
@@ -303,7 +311,7 @@ impl Images {
 			let Some(entry) = state.entries.get_mut(&key) else {
 				continue;
 			};
-			(entry.slot, entry.encoded) = match result {
+			(entry.slot, *entry.encoded.0.borrow_mut()) = match result {
 				Ok((Decoded::Raster(raster), bytes)) => (Slot::Landed(raster), Some(bytes)),
 				Ok((Decoded::Vector(svg), bytes)) => (Slot::Vector(svg), Some(bytes)),
 				Err(e) => {
@@ -416,7 +424,7 @@ impl Images {
 			Slot::Loading(size) => Picture::Loading { size: *size },
 			Slot::Landed(..) | Slot::Missing => Picture::Missing,
 		};
-		let hold = Hold::new(Rc::clone(&entry.anchor));
+		let hold = Hold::new(Rc::clone(&entry.encoded));
 		state.sweep(doc);
 		(picture, Some(hold))
 	}
@@ -431,8 +439,7 @@ impl Images {
 		state.fonts = Some(fonts.clone());
 		state.entries.insert(key.clone(), Entry {
 			slot:    Slot::Loading(hint),
-			encoded: None,
-			anchor:  Rc::new(()),
+			encoded: Rc::default(),
 			used:    0,
 		});
 		let source = match src {
@@ -554,7 +561,15 @@ impl Images {
 	) -> Option<Shot> {
 		read_from(block, dir, attachments, src, |from| {
 			let key = self.key(from)?;
-			let bytes = self.0.borrow().entries.get(&key)?.encoded.clone()?;
+			let bytes = self
+				.0
+				.borrow()
+				.entries
+				.get(&key)?
+				.encoded
+				.0
+				.borrow()
+				.clone()?;
 			let href = match from {
 				Src::Path(path) => stencil_os::path::file_url(path),
 				Src::Url(url) => Some(url.to_owned()),
@@ -564,6 +579,11 @@ impl Images {
 		})
 		.flatten()
 	}
+}
+
+/// The loaded picture under a markdown context-menu press.
+pub(in crate::view) fn image_at(doc: &Document, hit: stencil_ui::NodeId) -> Option<Arc<[u8]>> {
+	Hold::owner_at::<Encoded>(doc, hit)?.0.borrow().clone()
 }
 
 /// Calls `f` with where image source `src` (as an `img` or markdown image
@@ -688,7 +708,7 @@ impl State {
 	/// Releases the least recently used entries no [`Hold`] is on past
 	/// [`SPARE`] of them or [`SPARE_BYTES`].
 	fn sweep(&mut self, doc: &mut Document) {
-		let unheld = |e: &Entry| Rc::strong_count(&e.anchor) == 1;
+		let unheld = |e: &Entry| Rc::strong_count(&e.encoded) == 1;
 		let (mut count, mut bytes) = (0, 0);
 		for entry in self.entries.values().filter(|e| unheld(e)) {
 			count += 1;

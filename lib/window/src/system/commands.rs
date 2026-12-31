@@ -31,8 +31,9 @@
 //!   system asks the app to open files or a URL, or a second launch hands over
 //!   its arguments (from this process's working directory; its `--open-url` /
 //!   `--open-file` requests arrive as their own events).
-//! - `receive PATH...`: another app shares files with this one through the
-//!   system's share sheet (iOS and Android deliver them as copies).
+//! - `receive [--text TEXT] [PATH...]`: another app shares text (or links) and
+//!   files with this one through the system's share sheet (iOS and Android
+//!   deliver files as copies).
 //! - `power suspend|resume|display-wake|lock|unlock|low-memory`: a power or
 //!   session change, or the system running short of memory.
 //! - `app-phase active|inactive|background`: a phone app becomes active, is
@@ -59,7 +60,7 @@ use std::path::PathBuf;
 
 use stencil_platform::{
 	Accelerator, AppPhase, GlobalInput, HapticOutcome, HostError, Permission, PowerEvent,
-	PushService, PushToken,
+	PushService, PushToken, ShareData,
 };
 
 use crate::grammar::{Args, CommandSet, Form, Token};
@@ -95,7 +96,7 @@ pub const COMMANDS: CommandSet = CommandSet::new("system", &[
 	),
 	Form::localized("open-files", "PATH...", "command.open_files", crate::i18n::t),
 	Form::localized("open-url", "URL", "command.open_url", crate::i18n::t),
-	Form::localized("receive", "PATH...", "command.receive", crate::i18n::t),
+	Form::localized("receive", "[--text TEXT] [PATH...]", "command.receive", crate::i18n::t),
 	Form::localized("second-instance", "[ARG...]", "command.second_instance", crate::i18n::t),
 	Form::localized(
 		"power",
@@ -195,8 +196,9 @@ pub enum Word {
 	OpenFiles(Vec<PathBuf>),
 	/// `open-url URL`: the system asks the app to open a URL.
 	OpenUrl(String),
-	/// `receive PATH...`: another app shares files with this one.
-	Receive(Vec<PathBuf>),
+	/// `receive [--text TEXT] [PATH...]`: another app shares text and files
+	/// with this one.
+	Receive(ShareData),
 	/// `second-instance [ARG...]`: a second launch hands over its arguments.
 	SecondInstance(Vec<String>),
 	/// `power suspend|resume|display-wake|lock|unlock|low-memory`: a power or
@@ -315,10 +317,17 @@ impl Word {
 			},
 			"open-url" => Self::OpenUrl(a.text()?),
 			"receive" => {
-				if a.is_empty() {
+				let mut words = a.args.iter().map(|t| t.text.as_str()).peekable();
+				let text = words
+					.next_if_eq(&"--text")
+					.and_then(|_| words.next())
+					.map(str::to_owned);
+				let files = words.map(PathBuf::from).collect();
+				let share = ShareData { text, files, ..ShareData::default() };
+				if share.is_empty() {
 					return Err(stencil_i18n::tr!("error.receive_usage").into_owned());
 				}
-				Self::Receive(a.args.iter().map(|t| PathBuf::from(&t.text)).collect())
+				Self::Receive(share)
 			},
 			"second-instance" => Self::SecondInstance(a.args.iter().map(|t| t.text.clone()).collect()),
 			"power" => {
@@ -488,6 +497,7 @@ mod tests {
 			"open-files /a.txt /b.txt",
 			"open-url example://open?repo=x",
 			"receive /tmp/a.png \"/tmp/b c.jpg\"",
+			"receive --text \"https://example.com/a b\" /tmp/a.png",
 			"second-instance --repo \"\" /tmp",
 			"second-instance",
 			"power lock",
@@ -525,7 +535,15 @@ mod tests {
 			Word::GlobalShortcut("CmdOrCtrl+Shift+K".parse().unwrap()),
 			Word::OpenFiles(vec!["/a.txt".into(), "/b.txt".into()]),
 			Word::OpenUrl("example://open?repo=x".to_owned()),
-			Word::Receive(vec!["/tmp/a.png".into(), "/tmp/b c.jpg".into()]),
+			Word::Receive(ShareData {
+				files: vec!["/tmp/a.png".into(), "/tmp/b c.jpg".into()],
+				..ShareData::default()
+			}),
+			Word::Receive(ShareData {
+				text: Some("https://example.com/a b".to_owned()),
+				files: vec!["/tmp/a.png".into()],
+				..ShareData::default()
+			}),
 			Word::SecondInstance(vec!["--repo".to_owned(), String::new(), "/tmp".to_owned()]),
 			Word::SecondInstance(Vec::new()),
 			Word::Power(PowerEvent::Lock),

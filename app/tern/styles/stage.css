@@ -14,10 +14,10 @@
    `zoom:var(--tn-zoom)`; the body never does (its grid, surfaces and
    editors size themselves from the font). */
 
-/* the Files pane's width is an inline margin-left (view/files/mod.rs), so it adds to each layout's left and
-   changing it restyles the stage alone. bottom: the window's foot, but for what a terminal's rows need, past
-   their padding (--tn-pad-y, the Padding setting's, view/stage.rs), to clear the home indicator
-   (--tn-home-clear, layouts.css) */
+/* the Files pane's and the Agent Inspector's widths are inline margins (view/stage.rs make_room), so they add to each
+   layout's left and right and changing them restyles the stage alone. bottom: the window's foot, but for what a
+   terminal's rows need, past their padding (--tn-pad-y, the Padding setting's, view/stage.rs), to clear the home
+   indicator (--tn-home-clear, layouts.css) */
 @layer defaults;
 
 @scope (.tn-stage, .pe-frame) {
@@ -550,8 +550,9 @@
 	.tn-pane.waking > .tn-body > .tv {
 		filter: drain(0.7);
 	}
-	/* three dots, in the middle once a wake has taken a moment (250ms): the card fades in then, and out at once as the
-   circle opens; each dot bobs up in turn, a sine's rhythm, while the pane wakes */
+	/* three dots, in the middle once a wake has taken a moment (250ms): the card fades in then, is gone the moment the
+   program is back and fades out as a failed wake's circle closes; each dot bobs up in turn, a sine's rhythm, while the
+   pane wakes */
 	.tn-resume {
 		position: absolute;
 		inset: 0;
@@ -561,9 +562,11 @@
 		pointer-events: none;
 		opacity: 0;
 		visibility: hidden;
-		transition:
-			opacity 0.12s var(--ease),
-			visibility 0s linear 0.12s;
+		.tn-pane.asleep & {
+			transition:
+				opacity 0.12s var(--ease),
+				visibility 0s linear 0.12s;
+		}
 		.tn-pane.waking & {
 			opacity: 1;
 			visibility: visible;
@@ -1352,6 +1355,104 @@
 		opacity: 0.7;
 		transition: opacity 0.3s var(--ease);
 	}
+	/* a lost host's text reads as it was, the card in room of its own */
+	.tn-pane.kept .tv {
+		opacity: 1;
+	}
+	html:not(.tn-phone) .tn-pane.kept {
+		.tn-body {
+			flex-direction: column;
+		}
+		.tn-card-host {
+			position: static;
+			order: -1;
+			flex: none;
+			padding: 8px;
+		}
+	}
+	html:not(.tn-phone) .tn-pane.kept > .tn-body {
+		container-type: size;
+		container-name: kept;
+	}
+	/* a short pane: the card is one row, so the text keeps the rest */
+	@container kept (height < calc(260px * var(--tn-zoom, 1))) {
+		html:not(.tn-phone) .tn-pane.kept .tn-card-host {
+			padding: 2px 4px;
+		}
+		html:not(.tn-phone) .tn-pane.kept .tn-card {
+			flex-direction: row;
+			gap: 8px;
+			min-width: 0;
+			max-width: 100%;
+			padding: 2px 4px 2px 8px;
+			.tn-card-ic,
+			.tn-card-s {
+				display: none;
+			}
+			.tn-card-t {
+				min-width: 0;
+				overflow: hidden;
+				white-space: nowrap;
+				text-overflow: ellipsis;
+				font-size: 12px;
+			}
+			.tn-card-row {
+				flex: none;
+				gap: 4px;
+				margin-top: 0;
+			}
+		}
+	}
+	/* the shortest panes hold about three rows of text: the card takes one */
+	@container kept (height < calc(70px * var(--tn-zoom, 1))) {
+		html:not(.tn-phone) .tn-pane.kept .tn-card-host {
+			zoom: 1;
+			padding: 0;
+		}
+		html:not(.tn-phone) .tn-pane.kept .tn-card {
+			padding: 0 0 0 8px;
+			border-radius: 0 0 var(--ctl-r-sm) var(--ctl-r-sm);
+			.tn-card-t {
+				font-size: 11px;
+				line-height: 16px;
+			}
+			.btn {
+				height: 16px;
+				font-size: 11px;
+			}
+		}
+	}
+	@container kept (width < calc(320px * var(--tn-zoom, 1))) {
+		html:not(.tn-phone) .tn-pane.kept .tn-card {
+			min-width: 0;
+			.kbds,
+			.btn .ico {
+				display: none;
+			}
+		}
+	}
+	/* about the narrowest pane: the buttons alone */
+	@container kept (width < calc(180px * var(--tn-zoom, 1))) {
+		html:not(.tn-phone) .tn-pane.kept .tn-card-host {
+			zoom: 1;
+			padding: 0;
+		}
+		html:not(.tn-phone) .tn-pane.kept .tn-card {
+			padding: 0;
+			.tn-card-ic,
+			.tn-card-t,
+			.tn-card-s {
+				display: none;
+			}
+			.tn-card-row {
+				gap: 2px;
+				margin-top: 0;
+			}
+			.btn {
+				padding: 0 4px;
+			}
+		}
+	}
 	.tn-card {
 		pointer-events: auto;
 		display: flex;
@@ -1397,6 +1498,8 @@
 		font-weight: 550;
 		letter-spacing: -0.012em;
 		color: var(--t1);
+		text-align: center;
+		overflow-wrap: anywhere;
 	}
 	.tn-card-s {
 		font: 12px/1.45 var(--sans);

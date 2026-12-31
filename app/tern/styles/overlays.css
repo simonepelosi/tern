@@ -11,11 +11,16 @@
 
 /* ---------- palette */
 /* ⌘K is pressed all day: the dim and the card are there on the frame the key lands (the kit fades
-   and scales them in; the pickers on this card keep their own arrival, picker.css) */
+   and scales them in; the pickers on this card keep their own arrival, picker.css, unless placed like
+   the palette) */
 @scope (#pal, #pick, #thm) {
 	:scope#pal.tn-pal {
 		z-index: 95;
-		/* open only: Esc's exit (.closing, below) must win */
+	}
+	/* a plugin's question placed in the window arrives as the palette does; open only: Esc's exit
+	   (.closing, below) must win */
+	:scope#pal.tn-pal,
+	:scope#pick.like-palette {
 		html:not(.tn-phone) &:not(.closing) {
 			animation: none;
 			> .tn-cmdk {
@@ -151,6 +156,15 @@
 		}
 		.ck-label {
 			font-size: 13px;
+			.tn-tc {
+				display: inline-block;
+				width: 7px;
+				height: 7px;
+				margin-right: 7px;
+				border-radius: 999px;
+				background: var(--tc);
+				vertical-align: middle;
+			}
 		}
 		.ck-sub {
 			font-size: 12px;
@@ -182,8 +196,8 @@
 			}
 		}
 	}
-	/* a session row's rename and close buttons and a remote host row's Disconnect (palette.rs
-   space_buttons, host_buttons): out of sight until the row is selected, by the pointer or the keys */
+	/* Session actions (rename, start folder, close) and host Disconnect keep their space
+	   so long titles ellipsize instead of covering buttons when a row is selected or hovered. */
 	.tn-pl-acts {
 		flex: none;
 		display: flex;
@@ -703,6 +717,9 @@
 		&.wide {
 			width: 560px;
 		}
+		&.has-colors {
+			width: 300px;
+		}
 	}
 	.tn-rename-row,
 	.tn-rename-offer {
@@ -780,10 +797,115 @@
 			background: var(--row-press);
 		}
 	}
+	/* Session rename popover's color swatch row (menus.rs open_rename). */
+	.tn-rename-colors {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		height: 30px;
+		margin-top: 4px;
+		padding: 4px 6px 0 9px;
+		border-top: 1px solid var(--l1);
+		font-size: 13px;
+		color: var(--t2);
+		.tn-tc-sws {
+			flex: none;
+		}
+		> .ico {
+			flex: none;
+			width: 15px;
+			height: 15px;
+			color: var(--t3);
+		}
+		.tn-rename-color-lbl {
+			flex: 1 1 auto;
+			min-width: 0;
+			white-space: nowrap;
+		}
+	}
 }
 /* the pointer on an offer takes the plate from the field */
 .tn-rename:has(.tn-rename-offer:hover) .tn-rename-row.sel {
 	background: none;
+}
+
+/* The same anchored editor with a draft path field and directory offers. */
+.tn-rename.tn-session-start-folder {
+	width: 360px;
+	max-width: calc(100vw - 16px);
+	.pp .pp-field {
+		height: 28px;
+		gap: 8px;
+		padding: 0 9px;
+		border-radius: 7px;
+		background: var(--row-cur);
+		box-shadow: none;
+		> .ico {
+			width: 15px;
+			height: 15px;
+			color: var(--t3);
+		}
+		input {
+			font-size: 13px;
+			&::placeholder {
+				color: var(--t3);
+				font-style: italic;
+			}
+		}
+	}
+	.pp-caption {
+		flex: none;
+		max-width: 40%;
+		overflow: hidden;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+		font-size: 13px;
+		color: var(--t3);
+	}
+	.pp .pp-git {
+		display: none;
+	}
+	.pp.inline .pp-pop {
+		margin-top: 4px;
+		border-radius: 0;
+		background: transparent;
+		box-shadow: none;
+	}
+	.pp .pp-here {
+		display: none;
+	}
+	.pp.inline .pp-list {
+		max-height: min(156px, 40vh);
+		padding: 0;
+	}
+	.pp-completion .ck-sub {
+		display: none;
+	}
+}
+
+html.tn-touch:not(.tn-phone) .tn-rename.tn-session-start-folder {
+	--folder-touch-height: max(44px, calc(44px / var(--tn-zoom, 1)));
+	.pp .pp-field {
+		height: var(--folder-touch-height);
+		> div.fld {
+			height: 100%;
+		}
+		input {
+			height: 100%;
+		}
+	}
+	/* Keep a single scroll viewport, with room for five whole touch rows. */
+	.pp.inline .pp-list {
+		max-height: min(calc(5 * var(--folder-touch-height)), 40vh);
+	}
+	.pp-completion .cmpl-list {
+		max-height: none;
+		overflow: visible;
+		padding: 0;
+	}
+	.pp-completion .pp-item {
+		min-height: var(--folder-touch-height);
+	}
 }
 
 /* ---------- image lightbox (lightbox.rs): the image over a dark scrim, a quiet bar on
@@ -885,6 +1007,10 @@
 			height: 13px;
 		}
 	}
+	.tn-lb:not(:has(.ed-img)) .tn-lb-copy {
+		display: none;
+	}
+	.tn-lb-copy,
 	.tn-lb-close {
 		flex: none;
 		width: 30px;
@@ -1743,6 +1869,23 @@
 			padding-right: 6px;
 			border-radius: 0;
 		}
+		/* controls that don't fit beside their label take a line of their own under it, at full size */
+		.mi-row:not(.bare) {
+			flex-wrap: wrap;
+			height: auto;
+			min-height: 32px;
+		}
+		/* The tab's limits leave room for the check and icon columns. In
+		   screen quality, close up the two gaps rather than shorten the tracks. */
+		@media (max-width: 340px) {
+			.tn-limit-slider {
+				--sld-w: 96px;
+			}
+			.mi-row:not(.bare):has(> .sub > .sld.sc-quality-slider) {
+				padding-inline: 8px 0;
+				gap: 4px;
+			}
+		}
 		.tn-mi-btn {
 			width: 44px;
 			height: 32px;
@@ -1834,6 +1977,14 @@
 		&:-stencil-backdrop-busy,
 		&:-stencil-backdrop-busy:focus {
 			box-shadow: var(--modal-shadow-busy);
+		}
+		.tn-ask-check {
+			justify-content: center;
+			html.tn-phone & {
+				justify-content: flex-start;
+				min-height: 44px;
+				font-size: var(--tp-sub);
+			}
 		}
 		/* a header icon tile is neutral; only warn and danger icons carry color */
 		.mdl-ic:not(.warn, .danger, .bad) {
@@ -1954,8 +2105,9 @@
 		display: flex;
 		background: var(--bg-3);
 	}
-	/* a Files pane row's hover card (quicklook.rs open_row, files/flyout.rs): right of the pane, its top at
-   the row's, a notch pointing at the row (its top set inline at the row's middle); it holds no focus */
+	/* a Files pane row's hover card (quicklook.rs open_row, files/flyout.rs): over the stage beside the pane
+   (.leftward: a pane on the right), its top at the row's, a notch pointing at the row (its top set inline at the
+   row's middle); it holds no focus */
 	:scope.row {
 		overflow: visible;
 		border-radius: 12px;
@@ -1965,6 +2117,19 @@
 		}
 		&.up {
 			transform-origin: 0 100%;
+		}
+		&.leftward {
+			--ql-from: 6px;
+			transform-origin: 100% 0;
+			&.up {
+				transform-origin: 100% 100%;
+			}
+			.tn-ql-notch {
+				left: 100%;
+				&::before {
+					left: -5.65px;
+				}
+			}
 		}
 		&.warm:not(.closing) {
 			animation: none;
@@ -2033,7 +2198,7 @@
 		from {
 			background-color: transparent;
 			backdrop-filter: none;
-			transform: scale(0.98) translateX(-6px);
+			transform: scale(0.98) translateX(var(--ql-from, -6px));
 		}
 	}
 	:scope .ed-bar,

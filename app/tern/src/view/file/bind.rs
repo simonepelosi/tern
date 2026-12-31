@@ -2,10 +2,10 @@
 //! linked, blocks bound to documents.
 
 use super::*;
-use crate::settings::FileSettings;
+use crate::settings::{FileSettings, Settings};
 
 /// The file editor's grid, shared by drafts and read-only previews.
-pub(in crate::view) fn text_prefs(files: &FileSettings) -> stencil_editor::Prefs {
+fn text_prefs(files: &FileSettings) -> stencil_editor::Prefs {
 	stencil_editor::Prefs {
 		font: files.font_size,
 		line_height: f32::from(files.line_height) / 100.0,
@@ -14,6 +14,21 @@ pub(in crate::view) fn text_prefs(files: &FileSettings) -> stencil_editor::Prefs
 		wrap_indent: files.wrap_indent.into(),
 		math_input: files.math_input(),
 		..stencil_editor::Prefs::default()
+	}
+}
+
+/// Input settings belong to editors and drafts, not read-only previews.
+pub(in crate::view) fn editor_prefs(settings: &Settings, files: &Files) -> stencil_editor::Prefs {
+	stencil_editor::Prefs {
+		cursor: settings.cursor.style(settings.cursor.editors),
+		ime: settings.editor_ime,
+		vim_mode: settings.files.vim_mode,
+		vimrc: if settings.files.vim_mode && settings.files.use_vimrc {
+			files.vimrc.clone()
+		} else {
+			None
+		},
+		..text_prefs(&settings.files)
 	}
 }
 
@@ -83,6 +98,7 @@ impl Reaction for FilePane {
 	const SKINS: &'static [Sheet] = &[
 		crate::view::stage::STAGE,
 		crate::view::workplane::WORKPLANE,
+		crate::view::comment::SHEET,
 		PHONE_CODE,
 		PHONE_DIFF,
 		PHONE_HEX,
@@ -107,14 +123,13 @@ impl Reaction for FilePane {
 			return;
 		};
 		source.0.borrow_mut().clone_from(&doc.text);
-		let link_base = (!block.is_note() && crate::session::hosts::on_this_machine(block.file.host))
-			.then(|| block.file.dir());
+		let here = crate::session::hosts::on_this_machine(block.file.host);
+		let link_base = (!block.is_note() && here).then(|| block.file.dir());
 		ui.provide(root, editor_host::FileLinkBase(link_base));
+		ui.provide(root, editor_host::FileHere(here));
+		ui.provide(root, editor_host::RemoteNote(block.is_note() && !here));
 		let lsp_click = session.settings.lsp.enabled
-			&& super::lsp::doc_language(doc)
-				.zip(files.client.lsp_config())
-				.and_then(|(lang, config)| stencil_lsp::registry::preferred_server(lang, config))
-				.is_some_and(|pref| !matches!(pref, stencil_lsp::registry::ServerPreference::Disabled));
+			&& super::lsp::navigation_available(doc, files.client.lsp_config());
 		ui.provide(handle.root(), super::code_host::LspClickEnabled(lsp_click));
 
 		let settings = &session.settings;
@@ -161,16 +176,16 @@ impl Reaction for FilePane {
 			git_changes: settings.files.git_changes.into(),
 			blame_inline: settings.files.git_blame_inline,
 			blame_gutter: settings.files.git_blame_gutter,
-			cursor: settings.cursor.style(settings.cursor.editors),
-			ime: settings.editor_ime,
-			vim_mode: settings.files.vim_mode,
-			..text_prefs(&settings.files)
+			// A new note opens rendered, ready to type in.
+			markdown_editing: settings.files.markdown_editing || block.is_note(),
+			..editor_prefs(settings, files)
 		};
 		let table = if block.kind == Kind::Data {
 			stencil_db::format::JSONL.names(&block.file.path)
 		} else {
 			record::offers_table(doc)
 		};
+		let page = opening::has_page(doc);
 		let trail = if block.is_note() {
 			Vec::new()
 		} else {
@@ -203,6 +218,7 @@ impl Reaction for FilePane {
 				view.set_mode(ui, text_borrow.as_deref(), block.mode);
 			}
 			view.set_table(ui, table);
+			view.set_page(ui, page);
 			view.set_touch(ui, phone_on);
 			view.status(ui, &status, now);
 			view.set_prefs(ui, text_borrow.as_deref(), prefs);
@@ -332,6 +348,7 @@ impl Reaction for FileStatus {
 		disk::sync(app);
 		data::sync(app);
 		lsp::sync(app);
+		comments::sync(app);
 	}
 }
 
@@ -435,6 +452,7 @@ pub(super) fn bind_blocks(app: &mut Tern) {
 	});
 	files.retain_handles(|b| session.pane(b.block).is_some());
 	files.arrived.retain(|(b, ..)| session.pane(*b).is_some());
+	let mut unsaved = Vec::new();
 	for pane in &session.panes {
 		let Some(block) = pane.file() else { continue };
 		let (id, epoch, file) = (pane.id, block.epoch, &block.file);
@@ -475,7 +493,21 @@ pub(super) fn bind_blocks(app: &mut Tern) {
 				.entry(doc)
 				.or_insert_with(|| editorconfig::EditorConfig::read(file.path.clone(), waker.clone()));
 		}
+		let shared = files
+			.blocks
+			.iter()
+			.filter(|s| s.doc == doc)
+			.filter_map(|s| session.pane(s.id).and_then(Pane::file))
+			.any(|b| b.dirty);
+		if shared {
+			unsaved.push(id);
+		}
 		files.upsert_block(DocumentBinding { id, epoch, doc });
+	}
+	// A second block on unsaved text answers for it too: the last of them to
+	// close asks.
+	for id in unsaved {
+		session.set_file_dirty(id, true);
 	}
 	files.bind_handles();
 	files.close_unused();
@@ -519,7 +551,7 @@ pub(super) fn follow_kinds(app: &mut Tern) {
 			continue;
 		}
 		let rendered = session.settings.files.markdown_rendered;
-		let opening = |k| crate::session::file::opening_mode(k, &block.file.path, rendered, false);
+		let opening = |k| crate::session::file::opening_mode(k, &block.file.path, rendered, None);
 		let default = (choice.is_none()
 			&& !block.saved_view
 			&& block.goto.is_none()

@@ -29,6 +29,7 @@
 //! [`Settings::hyperlinks`]: crate::settings::Settings::hyperlinks
 
 use std::{
+	borrow::Cow,
 	cell::{Cell, RefCell},
 	rc::Rc,
 };
@@ -36,7 +37,7 @@ use std::{
 use stencil_i18n::tr;
 use stencil_kit::{CheckAction, Checkbox, Dialog, DialogHandle, Side};
 use stencil_term::ClipboardTarget;
-use stencil_ui::{Document, NodeId, ui};
+use stencil_ui::{Document, EventKind, Key, NodeId, ui};
 use stencil_webview::{WebDocument as _, WebProfile};
 use stencil_window::system::{DialogResult, MessageBox, MessageKind};
 use tern_icons::Icon;
@@ -144,6 +145,15 @@ enum Ask {
 		pastes:  Vec<(u64, Paste)>,
 		/// The clipboard's other flavors ([`Tern::paste_into`]).
 		flavors: Vec<(String, Vec<u8>)>,
+	},
+	/// The caption of files pasted into pane `pane` ([`caption`]): button 0
+	/// pastes `text`, its control codes already made harmless.
+	#[cfg(native)]
+	Caption {
+		/// The pane.
+		pane: u64,
+		/// The caption.
+		text: String,
 	},
 	/// Ending processes: button 0 quits them (button 1 force quits them
 	/// where the box offers both), expanded only once confirmed.
@@ -290,50 +300,113 @@ pub fn hyperlink(app: &mut Tern, url: &str, open: impl FnOnce(&mut Tern) + 'stat
 /// goes to its other shown terminals too, each prepared for its own
 /// program; one question covers them all, asking what the riskiest asks.
 pub fn paste(app: &mut Tern, pane: u64, text: &str, flavors: Vec<(String, Vec<u8>)>) {
+	let panes = std::iter::once(pane).chain(super::broadcast::peers(app, pane));
+	let pastes = prepare_pastes(app, panes, text);
+	confirm_pastes(app, pastes, flavors);
+}
+
+/// A share goes only to the chat chosen for it, even in a broadcasting tab.
+#[cfg(native)]
+pub(super) fn shared_text(app: &mut Tern, pane: u64, text: &str) {
+	let pastes = prepare_pastes(app, std::iter::once(pane), text);
+	confirm_pastes(app, pastes, Vec::new());
+}
+
+fn prepare_pastes(app: &Tern, panes: impl Iterator<Item = u64>, text: &str) -> Vec<(u64, Paste)> {
 	let actions = &app.session.settings.paste;
-	let pastes: Vec<(u64, Paste)> = std::iter::once(pane)
-		.chain(super::broadcast::peers(app, pane))
+	panes
 		.filter_map(|id| {
 			let screen = app.session.pane(id)?.term.as_ref()?.screen();
 			let target = Target { at_prompt: screen.at_prompt(), bracketed: screen.bracketed_paste() };
 			Some((id, paste::prepare(text, actions, target)))
 		})
-		.collect();
-	let (message, detail, buttons) = if pastes
+		.collect()
+}
+
+fn confirm_pastes(app: &mut Tern, pastes: Vec<(u64, Paste)>, flavors: Vec<(String, Vec<u8>)>) {
+	let question = if pastes
 		.iter()
 		.any(|(_, p)| matches!(p, Paste::Dangerous { .. }))
 	{
-		(
-			tr!("stage.ask.the_text_to_paste_holds_control_codes"),
-			tr!("stage.ask.a_program_that_does_not_expect_them"),
-			vec![
-				tr!("stage.ask.sanitize_and_paste"),
-				tr!("stage.ask.paste_anyway"),
-				tr!("stage.ask.cancel"),
-			],
-		)
+		dangerous_paste(&[tr!("stage.ask.sanitize_and_paste"), tr!("stage.ask.paste_anyway")])
 	} else if pastes.iter().any(|(_, p)| matches!(p, Paste::Large(_))) {
-		(
-			tr!("stage.ask.the_text_to_paste_is_very_large"),
-			tr!("stage.ask.pasting_this_much_into_a_shell_can"),
-			vec![tr!("stage.ask.paste"), tr!("stage.ask.cancel")],
-		)
+		large_paste()
 	} else {
 		paste_all(app, pastes, flavors, 0);
 		return;
 	};
-	let cancel = buttons.len() - 1;
-	let question = MessageBox {
+	ask(app, question, Ask::Paste { pastes, flavors });
+}
+
+/// Pastes `text`, the caption of files just pasted into pane `pane`, into
+/// that pane alone ([`Tern::paste_caption`]) through the paste settings, as
+/// [`paste`] does. Where it goes in as input, its control codes only ever go
+/// sanitized: the question about them offers no Paste anyway.
+#[cfg(native)]
+pub fn caption(app: &mut Tern, pane: u64, text: &str) {
+	let Some(screen) = app
+		.session
+		.pane(pane)
+		.and_then(|p| p.term.as_ref())
+		.map(stencil_term::Terminal::screen)
+	else {
+		return;
+	};
+	if !Pane::brackets_caption(screen) {
+		shared_text(app, pane, text);
+		return;
+	}
+	let target = Target { at_prompt: screen.at_prompt(), bracketed: true };
+	let (question, text) = match paste::prepare(text, &app.session.settings.paste, target) {
+		Paste::Ready(text) => {
+			app.paste_caption(pane, &text);
+			return;
+		},
+		Paste::Dangerous { sanitized, .. } => {
+			(dangerous_paste(&[tr!("stage.ask.sanitize_and_paste")]), sanitized)
+		},
+		Paste::Large(text) => (large_paste(), text),
+	};
+	ask(app, question, Ask::Caption { pane, text });
+}
+
+/// Asks about a paste that holds control codes, offering `choices` and
+/// Cancel.
+fn dangerous_paste(choices: &[Cow<'static, str>]) -> MessageBox {
+	paste_question(
+		&tr!("stage.ask.the_text_to_paste_holds_control_codes"),
+		&tr!("stage.ask.a_program_that_does_not_expect_them"),
+		choices,
+	)
+}
+
+/// Asks about a paste longer than [`paste::LARGE`]: Paste or Cancel.
+fn large_paste() -> MessageBox {
+	paste_question(
+		&tr!("stage.ask.the_text_to_paste_is_very_large"),
+		&tr!("stage.ask.pasting_this_much_into_a_shell_can"),
+		&[tr!("stage.ask.paste")],
+	)
+}
+
+/// Asks whether to allow a paste, for the reason `message` and `detail` give,
+/// offering `choices` and Cancel.
+fn paste_question(message: &str, detail: &str, choices: &[Cow<'static, str>]) -> MessageBox {
+	MessageBox {
 		kind:     MessageKind::Warning,
 		title:    Some(tr!("stage.ask.allow_paste").into_owned()),
-		message:  message.into_owned(),
-		detail:   Some(detail.into_owned()),
-		buttons:  buttons.into_iter().map(String::from).collect(),
+		message:  message.to_owned(),
+		detail:   Some(detail.to_owned()),
+		buttons:  choices
+			.iter()
+			.cloned()
+			.chain([tr!("stage.ask.cancel")])
+			.map(String::from)
+			.collect(),
 		default:  0,
-		cancel:   Some(cancel),
+		cancel:   Some(choices.len()),
 		checkbox: None,
-	};
-	ask(app, question, Ask::Paste { pastes, flavors });
+	}
 }
 
 /// The buttons before Cancel that a paste question about `pastes` shows
@@ -486,19 +559,19 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 		[one] => Some(tr!("stage.ask.is_running", one = AsRef::<str>::as_ref(&one))),
 		many => Some(tr!("stage.ask.programs_running", many_len = many.len())),
 	};
-	// Closing the last window quits the app, which keeps its programs; any
-	// other window ends those nobody else holds ([`super::windows::close`]).
+	// The last window leaves programs in the daemon, if one is attached.
 	let window = target == guard::Target::Window;
-	let keeps = window && !super::windows::close_ends_sessions(app);
+	let quitting = window && !super::windows::close_ends_sessions(app);
+	let keeps = quitting && app.session.attached();
 	let fate = fate_of(app, target);
-	let ends = if window {
+	let ends = if window && !quitting {
 		guard::blocks(app, target)
 			.into_iter()
 			.filter(|&id| fate.ends.contains(&hosts::host_of(id)))
 			.filter_map(|id| app.session.pane(id))
 			.any(Pane::runs_program)
 	} else {
-		!running.is_empty()
+		!keeps && !running.is_empty()
 	};
 	let mut details: Vec<String> = Vec::new();
 	if keeps {
@@ -535,12 +608,15 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 		open.close(&mut app.ui);
 	}
 	let scope = over(app);
+	let opt_out = (cfg!(desktop) && keeps).then(|| Rc::new(Cell::new(false)));
+	let checked = opt_out.clone();
 	let handle = Dialog::new(tr!("stage.ask.close", what = AsRef::<str>::as_ref(&what)))
 		.alert()
 		.icon(if ends { Icon::Warn } else { Icon::Info })
 		.danger(ends)
 		.primary(tr!("stage.ask.close_action"), move |doc| {
 			let (targets, fate) = (targets.clone(), fate.clone());
+			let skip = checked.as_ref().is_some_and(|on| on.get());
 			crate::view::defer(doc, move |app| {
 				if let Some(open) = app.asks.closing.take() {
 					open.close(&mut app.ui);
@@ -553,6 +629,9 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 				}
 				for target in targets {
 					guard::perform(app, target);
+				}
+				if skip {
+					super::windows::quit::opt_out(app);
 				}
 				app.render();
 			});
@@ -567,6 +646,9 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 			);
 		})
 		.open(&mut app.ui, scope);
+	if let Some(on) = opt_out {
+		draw_checkbox(&mut app.ui, handle, quit_checkbox(), move |checked| on.set(checked));
+	}
 	app.asks.closing = Some(handle);
 }
 
@@ -614,6 +696,11 @@ pub fn limit(app: &mut Tern, tab: u64, limits: Limits, running: &[String]) {
 	ask(app, question, Ask::Limit { tab, limits });
 }
 
+/// Only offered on a daemon-backed desktop quit, including a last-window close.
+fn quit_checkbox() -> (String, bool) {
+	(tr!("stage.ask.don_t_ask_again").into_owned(), false)
+}
+
 /// Asks whether to quit Tern while the window's `running` programs (labels)
 /// are busy ([`guard::quit`]): Quit or Cancel. Programs on this machine
 /// keep running in its daemon, unless it runs them itself.
@@ -623,7 +710,8 @@ pub fn quit_tern(app: &mut Tern, running: &[String]) {
 		[one] => tr!("stage.ask.quit_tern_is_running", one = AsRef::<str>::as_ref(&one)),
 		many => tr!("stage.ask.quit_with_programs", many_len = many.len()),
 	};
-	let detail = if app.session.attached() {
+	let keeps = app.session.attached();
+	let detail = if keeps {
 		tr!("stage.ask.programs_keep_running_in_the_background_reopening")
 	} else {
 		tr!("stage.ask.programs_on_this_machine_end_at_once")
@@ -636,7 +724,7 @@ pub fn quit_tern(app: &mut Tern, running: &[String]) {
 		buttons: vec![tr!("stage.ask.quit").into_owned(), tr!("stage.ask.cancel").into_owned()],
 		default: 0,
 		cancel: Some(1),
-		checkbox: None,
+		checkbox: (cfg!(desktop) && keeps).then(quit_checkbox),
 	};
 	message_box_once(app, &[], question, |app, result| answer(app, Ask::QuitTern, &result));
 }
@@ -1096,29 +1184,51 @@ fn drawn(app: &mut Tern, question: Question, then: impl FnOnce(&mut Tern, Dialog
 			dialog = dialog.button(label, Side::Trail, move |doc| chosen.answer(doc, index));
 		}
 	}
-	let toggled = Rc::clone(&state);
 	let dialog = dialog.body(move |ui, body| {
-		let root = ui!(retain ui, body =>
+		ui!(retain ui, body =>
 			<div class="tn-ask">
 				if let Some(text) = text { <p class="tn-ask-msg">{text}</p> }
 				if let Some(detail) = detail { <p class="fm-help tn-ask-detail">{detail}</p> }
 			</div>
 		);
-		if let Some((label, on)) = checkbox {
-			let check = Checkbox::<()>::default()
-				.label(label)
-				.checked(on)
-				.render(ui, root);
-			ui.on_action::<CheckAction>(check.root, move |_, act| {
-				let CheckAction::Changed(on) = *act;
-				toggled.checked.set(on);
-				true
-			});
-		}
 	});
 	let scope = over(app);
 	let handle = dialog.open(&mut app.ui, scope);
 	state.handle.set(Some(handle));
+	if let Some(checkbox) = checkbox {
+		draw_checkbox(&mut app.ui, handle, checkbox, move |on| state.checked.set(on));
+	}
+}
+
+/// Mount after opening so the alert's default button keeps initial focus.
+/// Space toggles the box; Return still answers the question.
+fn draw_checkbox(
+	ui: &mut Document,
+	dialog: DialogHandle,
+	(label, on): (String, bool),
+	changed: impl Fn(bool) + 'static,
+) {
+	let check = Checkbox::<()>::default()
+		.label(label)
+		.checked(on)
+		.render(ui, dialog.body);
+	ui.add_class(check.root, "tn-ask-check");
+	ui.on_event(check.root, EventKind::KeyDown, move |doc, ev| {
+		if ev.key == Some(Key::Enter)
+			&& !ev.mods.primary
+			&& !ev.mods.secondary
+			&& !ev.mods.alt
+			&& let Some(button) = dialog.primary
+		{
+			ev.prevent();
+			ev.stop();
+			doc.click(button);
+		}
+	});
+	ui.on_action::<CheckAction>(check.root, move |_, &CheckAction::Changed(on)| {
+		changed(on);
+		true
+	});
 }
 
 /// The message box asking `ask` answered `result`.
@@ -1126,7 +1236,7 @@ fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 	if let Ask::Copy { pane, .. } = ask {
 		app.asks.copying.retain(|p| *p != pane);
 	}
-	let DialogResult::Message { button, .. } = *result else {
+	let DialogResult::Message { button, checked } = *result else {
 		return;
 	};
 	match ask {
@@ -1141,6 +1251,8 @@ fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 		Ask::Paste { pastes, flavors } if button < paste_choices(&pastes) => {
 			paste_all(app, pastes, flavors, button);
 		},
+		#[cfg(native)]
+		Ask::Caption { pane, text } if button == 0 => app.paste_caption(pane, &text),
 		Ask::Quit { host, targets, force } => {
 			let signal = match (force, button) {
 				(false, 0) => stencil_os::process::Signal::Terminate,
@@ -1150,7 +1262,7 @@ fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 			super::procs::confirmed(app, host, targets, signal);
 		},
 		Ask::Limit { tab, limits } if button == 0 => app.session.limit_tab(tab, limits),
-		Ask::QuitTern if button == 0 => super::windows::quit::confirmed(app),
+		Ask::QuitTern if button == 0 => super::windows::quit::confirmed(app, checked),
 		Ask::ClearWebData(profile) if button == 0 => app.ui.clear_web_data(&profile),
 		Ask::DeleteProfile(name) if button == 0 => super::webdata::delete_profile(app, &name),
 		#[cfg(desktop)]
@@ -1335,6 +1447,7 @@ mod tests {
 			Command::ClosePane.run(&mut app);
 		}
 		assert_eq!((questions(&app), app.system.dialogs().count()), (1, 0));
+		assert!(app.ui.query_all(".tn-ask-check").unwrap().is_empty());
 		app.render();
 		assert_eq!(focused(&app).as_deref(), Some("Close"), "a render leaves focus on Close");
 
@@ -1357,21 +1470,17 @@ mod tests {
 		assert_eq!(app.close_window, cfg!(desktop), "one confirmation covers the entire close");
 	}
 
-	/// Closing one of several windows says that its programs run on while
-	/// somebody views them elsewhere, and who; once that viewer left, the
-	/// answer to it closes nothing and the question says they end.
 	#[cfg(desktop)]
-	#[test]
-	fn a_window_viewed_elsewhere_asks_again_once_its_programs_would_end() {
+	fn attached_sleeping(policy: ConfirmClose) -> (Tern, crate::daemon::client::Client) {
 		use stencil_thread::Wake;
 
 		use crate::daemon::{
 			client::{self, Welcome},
 			identity::Identity,
-			wire::{self, Reply, Viewers},
+			wire,
 		};
 
-		let mut app = sleeping(ConfirmClose::Always);
+		let mut app = sleeping(policy);
 		let (client, _sent) = client::recording(wire::VERSION, None);
 		app.session.attach(client.clone(), Welcome {
 			ids:      1,
@@ -1391,6 +1500,218 @@ mod tests {
 			.commands
 			.running =
 			Some(Running { line: String::from("sleep 300"), started: web_time::Instant::now() });
+		(app, client)
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn only_confirming_a_checked_quit_opts_out() {
+		for (button, checked) in [(1, true), (0, false), (0, true)] {
+			let (mut app, _client) = attached_sleeping(ConfirmClose::Always);
+			Command::Quit.run(&mut app);
+			let id = app.system.dialogs().next().expect("Quit question");
+			let result = DialogResult::Message { button, checked };
+			stencil_window::system::answer_dialog(&mut app, id, result);
+			assert_eq!(app.quit, button == 0);
+			assert_eq!(app.session.settings.confirm_quit, !(button == 0 && checked));
+			assert_eq!(app.session.settings.confirm_close, ConfirmClose::Always);
+		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn the_window_checkbox_only_takes_effect_on_close() {
+		for confirm in [false, true] {
+			let (mut app, _client) = attached_sleeping(ConfirmClose::RunningPrograms);
+			app.ui.set_viewport(960.0, 640.0, 1.0);
+			app.render();
+			assert_eq!(guard::close(&mut app, guard::Target::Window), guard::Closing::Asking);
+			let dialog = app.asks.closing.expect("window question");
+			assert_eq!(app.ui.focused(), dialog.primary);
+			let check = app.ui.query_all(".tn-ask-check").unwrap()[0];
+			assert!(app.ui.click(check));
+			app.drain_deferred();
+			assert!(app.session.settings.confirm_quit);
+			let copy_on_select = !app.session.settings.copy_on_select;
+			if confirm {
+				// A save from another window may arrive after the dialog
+				// opens, before this window gets another sync.
+				let mut other = sleeping(ConfirmClose::RunningPrograms);
+				other.session.settings.copy_on_select = copy_on_select;
+				crate::settings::publish(&other.session.settings);
+				assert!(app.ui.click(dialog.primary.expect("Close")));
+			} else {
+				app.ui.handle_input(stencil_ui::InputEvent::KeyDown {
+					key:      Key::Escape,
+					mods:     Default::default(),
+					repeat:   false,
+					physical: Default::default(),
+				});
+			}
+			app.drain_deferred();
+			assert!(app.asks.closing.is_none());
+			assert_eq!(app.close_window, confirm);
+			assert_eq!(app.session.settings.confirm_quit, !confirm);
+			if confirm {
+				assert_eq!(app.session.settings.copy_on_select, copy_on_select);
+			}
+			assert_eq!(app.session.settings.confirm_close, ConfirmClose::RunningPrograms);
+		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn the_drawn_quit_question_only_offers_to_skip_when_programs_survive() {
+		for attached in [false, true] {
+			let mut app = if attached {
+				attached_sleeping(ConfirmClose::RunningPrograms).0
+			} else {
+				sleeping(ConfirmClose::RunningPrograms)
+			};
+			app.ui.set_viewport(960.0, 640.0, 1.0);
+			app.render();
+			Command::Quit.run(&mut app);
+			let id = app.system.dialogs().next().expect("Quit question");
+			stencil_window::system::answer_dialog(&mut app, id, DialogResult::Unshown);
+			let checks = app.ui.query_all(".tn-ask-check").unwrap();
+			assert_eq!(checks.len(), usize::from(attached));
+			if attached {
+				app.ui.focus(checks[0]);
+				for key in [Key::Space, Key::Enter] {
+					app.ui.handle_input(stencil_ui::InputEvent::KeyDown {
+						key,
+						mods: Default::default(),
+						repeat: false,
+						physical: Default::default(),
+					});
+					app.ui.handle_input(stencil_ui::InputEvent::KeyUp {
+						key,
+						mods: Default::default(),
+						physical: Default::default(),
+					});
+					app.drain_deferred();
+				}
+				assert!(app.quit);
+				assert!(!app.session.settings.confirm_quit);
+			}
+		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn canceling_in_another_window_discards_the_quit_opt_out() {
+		use crate::view::{notebook::tests::draft, windows};
+
+		const CANCEL: usize = 2;
+		const DONT_SAVE: usize = 1;
+
+		let (mut app, _client) = attached_sleeping(ConfirmClose::Always);
+		let mut other = sleeping(ConfirmClose::Always);
+		for window in [&mut app, &mut other] {
+			windows::attach(window, stencil_thread::Wake::Noop);
+			window.ui.set_viewport(960.0, 640.0, 1.0);
+			window.render();
+		}
+		draft(&mut other);
+		for button in [CANCEL, DONT_SAVE] {
+			Command::Quit.run(&mut app);
+			let id = app.system.dialogs().next().expect("Quit question");
+			let result = DialogResult::Message { button: 0, checked: true };
+			stencil_window::system::answer_dialog(&mut app, id, result);
+			windows::quit::turn(&mut other);
+			let id = other.system.dialogs().next().expect("unsaved notebook");
+			let result = DialogResult::Message { button, checked: false };
+			stencil_window::system::answer_dialog(&mut other, id, result);
+			windows::quit::turn(&mut other);
+			assert_eq!(other.quit, button == DONT_SAVE);
+			if button == CANCEL {
+				assert!(app.session.settings.confirm_quit && other.session.settings.confirm_quit);
+			} else {
+				assert!(!other.session.settings.confirm_quit);
+			}
+		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn daemon_quit_and_last_window_follow_the_close_policy_unless_opted_out() {
+		for (policy, opt_out, asks) in [
+			(ConfirmClose::Never, false, false),
+			(ConfirmClose::RunningPrograms, false, true),
+			(ConfirmClose::Always, false, true),
+			(ConfirmClose::RunningPrograms, true, false),
+			(ConfirmClose::Always, true, false),
+		] {
+			let (mut app, _) = attached_sleeping(policy);
+			let (mut last, _) = attached_sleeping(policy);
+			if opt_out {
+				app.session.settings.confirm_quit = false;
+				last.session.settings.confirm_quit = false;
+			}
+			Command::Quit.run(&mut app);
+			assert_eq!((app.quit, app.system.dialogs().count()), (!asks, usize::from(asks)));
+
+			let outcome = guard::close(&mut last, guard::Target::Window);
+			let expected = if asks {
+				guard::Closing::Asking
+			} else {
+				guard::Closing::Closed
+			};
+			assert_eq!(outcome, expected);
+			assert_eq!(last.close_window, !asks);
+		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn opting_out_of_quit_prompts_cannot_silence_a_destructive_close() {
+		let (mut app, _) = attached_sleeping(ConfirmClose::RunningPrograms);
+		app.session.settings.confirm_quit = false;
+		let pane = app.session.focus_id().expect("a pane");
+		assert_eq!(guard::close(&mut app, guard::Target::Pane(pane)), guard::Closing::Asking);
+		assert!(app.session.pane(pane).is_some_and(Pane::runs_program));
+
+		let mut standalone = sleeping(ConfirmClose::RunningPrograms);
+		standalone.session.settings.confirm_quit = false;
+		Command::Quit.run(&mut standalone);
+		assert!(!standalone.quit && standalone.system.dialogs().count() == 1);
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn quiet_quit_still_asks_before_closing_nonfinal_windows_even_when_mirrored() {
+		use stencil_thread::Wake;
+
+		use crate::daemon::wire::{Reply, Viewers};
+
+		let (mut app, _) = attached_sleeping(ConfirmClose::RunningPrograms);
+		let (mut shared, client) = attached_sleeping(ConfirmClose::RunningPrograms);
+		for window in [&mut app, &mut shared] {
+			window.session.settings.confirm_quit = false;
+			crate::view::windows::attach(window, Wake::Noop);
+		}
+		client.hear(Reply::Viewers(Viewers {
+			keeping: vec![String::from("can@laptop")],
+			losing:  Vec::new(),
+		}));
+		assert_eq!(guard::close(&mut app, guard::Target::Window), guard::Closing::Asking);
+		assert!(!app.close_window);
+		assert_eq!(guard::close(&mut shared, guard::Target::Window), guard::Closing::Asking);
+		assert!(!shared.close_window);
+		assert!(shared.ui.query_all(".tn-ask-check").unwrap().is_empty());
+	}
+
+	/// Closing one of several windows says that its programs run on while
+	/// somebody views them elsewhere, and who; once that viewer left, the
+	/// answer to it closes nothing and the question says they end.
+	#[cfg(desktop)]
+	#[test]
+	fn a_window_viewed_elsewhere_asks_again_once_its_programs_would_end() {
+		use stencil_thread::Wake;
+
+		use crate::daemon::wire::{Reply, Viewers};
+
+		let (mut app, client) = attached_sleeping(ConfirmClose::Always);
 		let mut beside = sleeping(ConfirmClose::Never);
 		for window in [&mut app, &mut beside] {
 			crate::view::windows::attach(window, Wake::Noop);
@@ -1427,14 +1748,17 @@ mod tests {
 		assert_eq!(guard::close(&mut app, guard::Target::Window), guard::Closing::Asking);
 		let text = asked(&app).expect("a question");
 		assert!(text.contains(&keeps[..]) && !text.contains(&ends[..]), "{text}");
+		assert!(app.ui.query_all(".tn-ask-check").unwrap().is_empty());
 
 		client.hear(Reply::Viewers(Viewers::default()));
 		confirm(&mut app);
 		assert!(!app.close_window, "nobody was told the programs end");
 		let text = asked(&app).expect("another question");
 		assert!(text.contains(&ends[..]) && !text.contains(&keeps[..]), "{text}");
+		assert!(app.session.settings.confirm_quit);
 		confirm(&mut app);
 		assert!(app.close_window);
+		assert!(app.session.settings.confirm_quit);
 	}
 
 	/// A question the system couldn't show (Linux without `zenity` or
@@ -1508,11 +1832,8 @@ mod tests {
 		}
 	}
 
-	/// ⌘Q (Quit Tern) asks as closing the last window does: with a command
-	/// running and Running programs (the default) or Always, never with
-	/// Never; Cancel keeps Tern open and the program running, Quit quits.
-	/// Pressed again while it asks, it opens no second question; once
-	/// cancelled, it asks again.
+	/// Without a daemon, quitting ends the program. The default policy
+	/// asks once, even on repeated requests, and Cancel keeps it running.
 	#[test]
 	fn quitting_asks_first_while_a_program_is_busy() {
 		let mut app = sleeping(ConfirmClose::RunningPrograms);

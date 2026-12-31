@@ -1,6 +1,6 @@
-/* The chooser for pictures another app shared with Tern (view/received.rs),
-   as a dialog where the phone shell doesn't show (an iPad): the chats as the
-   kit's listbox rows, each led by its program's icon. The phone shell lists
+/* The chooser for what another app shared with Tern (view/received.rs), as a
+   dialog where the phone shell doesn't show (an iPad): a new chat, then the
+   chats, as the kit's listbox rows, each led by its program's icon. The phone shell lists
    them as switcher rows in a phone sheet (phone.css .pw-row). */
 @layer defaults;
 

@@ -1,8 +1,10 @@
-# Pictures another app shared with Tern (Photos' share sheet, a screenshot's): Tern asks which
-# chat they go to in a sheet listing every chat that takes attachments, omp's (it reads pastes:
-# `paste-events.txt`); the terminal tab on screen is no chat and isn't listed (phone-share). A
-# tap shows that chat and attaches the picture to its prompt as + › Photo Library would
-# (phone-share-attached). On a tablet's wider window the same list is a dialog, the chat on
+# What another app shared with Tern (Photos' share sheet, a browser's): Tern asks which chat it
+# goes to in a sheet listing a new chat, then every chat that takes attachments, omp's (it reads
+# pastes: `paste-events.txt`); the terminal tab on screen is no chat and isn't listed
+# (phone-share). A tap shows that chat and attaches the picture to its prompt as + › Photo
+# Library would (phone-share-attached). A shared link is named in the sheet (phone-share-link);
+# New chat starts a terminal agent with no composer signal. Paste leaves the link unsent
+# (phone-share-new). On a tablet's wider window the same list is a dialog, the chat on
 # screen first and ticked (phone-share-tablet); ↵ chooses the highlighted one. Run from the
 # repository root (the shared file's path).
 size 390 844 3
@@ -19,7 +21,7 @@ wait 300
 receive app/tern/goldens/fixtures/files/wide.png
 wait 600
 shot phone-share
-click ".rc-sheet .pw-row"
+click ".rc-sheet .ps-group + div .pw-row"
 wait 600
 shot phone-share-attached
 phone off
@@ -33,3 +35,19 @@ shot phone-share-tablet
 key Enter
 wait 500
 shot phone-share-tablet-attached
+phone off
+size 390 844 3
+agent-command "printf '\\033[?2004h\\033[1m✻ Agent\\033[0m ready\\n\\n> '; stty -icanon -echoctl; exec cat >/dev/null"
+phone
+home-indicator 34
+wait 500
+receive --text "https://stencil.so/tern"
+wait 600
+shot phone-share-link
+click ".rc-sheet .pw-row"
+ready
+wait 600
+shot phone-share-waiting
+click ".toast-act"
+wait 600
+shot phone-share-new

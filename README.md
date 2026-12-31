@@ -41,6 +41,8 @@ irm https://stencil.so/tern.ps1 | iex
 
 The installers ([`install.sh`](install.sh), [`install.ps1`](install.ps1)) check each download against the release's signed manifest, and Tern then keeps itself up to date. Installers and archives for every platform, phones included, are on [build.stencil.so/tern](https://build.stencil.so/tern); [Getting Started](https://docs.stencil.so/tern/guide/getting-started.html) covers installing and the first launch.
 
+Tern's official desktop sources are [stencil.so/tern](https://stencil.so/tern), [build.stencil.so/tern](https://build.stencil.so/tern) and [github.com/stencil-hq/tern](https://github.com/stencil-hq/tern). The app at tern.build is an unrelated project that also installs a `Tern.app` and a `tern` command. Stencil's macOS builds are signed with an Apple Developer ID and notarized, so you never need **Open Anyway** to run them; if macOS warns about malware, [check your copy](https://docs.stencil.so/tern/guide/getting-started.html#check-your-copy).
+
 | Platform | Builds |
 | --- | --- |
 | macOS | Apple silicon and Intel |

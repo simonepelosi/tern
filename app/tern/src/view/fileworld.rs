@@ -738,7 +738,7 @@ impl File {
 		match self {
 			Self::Mode(mode) => file::mode(app, id, mode.mode()),
 			Self::Goto(Position { line, col }) => {
-				file::goto(app, id, line.saturating_sub(1), col.unwrap_or(1).saturating_sub(1));
+				file::goto(app, id, (*line).into(), *col);
 			},
 			Self::Offset(ByteOffset(at)) => {
 				let hex = hex_handle(app, id).ok_or_else(|| fail(String::from("no hex view")))?;
@@ -999,7 +999,7 @@ fn open(
 ) -> Result<(), CommandError> {
 	let open = Open {
 		file: FileRef::local(path),
-		line: at.map(|a| a.line),
+		line: at.map(|a| a.line.into()),
 		col:  at.and_then(|a| a.col),
 		how:  How::place(how),
 	};

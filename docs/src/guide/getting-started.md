@@ -64,6 +64,27 @@ iPhone, iPad and Android are also on
 - **Phones and tablets:** see [Tern on iPhone, iPad and
   Android](../guides/mobile.md).
 
+### Check your copy
+
+Tern's official desktop sources are [stencil.so/tern](https://stencil.so/tern),
+[build.stencil.so/tern](https://build.stencil.so/tern) and
+[github.com/stencil-hq/tern](https://github.com/stencil-hq/tern). The app at
+tern.build is an unrelated project that also installs a `Tern.app` and a
+`tern` command.
+
+Stencil's macOS builds are signed with an Apple Developer ID and notarized
+by Apple. macOS may ask you to confirm opening an app downloaded from the
+internet, but it doesn't warn that it can't check Tern for malware, and you
+never need **Open Anyway** in System Settings. If you see that warning, don't
+bypass it. Check which app you have:
+
+```sh
+codesign --verify --strict -R '=anchor apple generic and identifier "so.stencil.tern" and certificate leaf[subject.OU] = "VTLHGQC72S"' /Applications/Tern.app && echo "Signed by Stencil"
+```
+
+It prints `Signed by Stencil` for Stencil's Tern and an error for any other
+app or a modified copy. If Tern is in `~/Applications`, use that path.
+
 ## First launch
 
 Tern opens a window with a shell block: a terminal running your login shell
@@ -95,6 +116,10 @@ automatically** on, Tern checks every hour, downloads new builds in the
 background and installs them when you quit. **Check for updates** checks
 now, and **Restart to update** installs a downloaded build at once. On
 macOS and Linux your programs keep running across the update.
+
+A Tern that mise installed, or Homebrew on Linux, doesn't update itself, so
+a version you pinned stays the one you run. Settings › General says so;
+update it with the package manager.
 
 Tern keeps the version an update replaced. If the new one misbehaves,
 **Go back to <version>** beside **Check for updates** (or **Go back to the

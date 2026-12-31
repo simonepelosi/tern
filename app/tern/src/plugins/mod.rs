@@ -34,15 +34,18 @@ use parking_lot::Mutex;
 #[cfg(native)]
 use tern_plugins::manifest::{Paths, Switches};
 
-use crate::session::{
-	Pane, Session, Tab,
-	file::Where,
-	hosts::{HostId, LOCAL},
-};
 #[cfg(native)]
 use crate::settings::Settings;
 #[cfg(wasm)]
 use crate::view::Tern;
+use crate::{
+	attention::AttentionState,
+	session::{
+		Pane, Session, Tab,
+		file::Where,
+		hosts::{HostId, LOCAL},
+	},
+};
 
 /// The directories [`use_dir`] or [`use_paths`] put in place of the user's,
 /// for goldens and tests (world commands `plugins fixtures` and `plugins
@@ -548,6 +551,14 @@ pub enum Event {
 		/// The state now.
 		new:  &'static str,
 	},
+	/// The state of a pane's most urgent program status record (OSC 7501, or
+	/// the progress standing in for it) changed (`status_changed`).
+	StatusChanged {
+		/// The pane.
+		pane:  u64,
+		/// The state now.
+		state: AttentionState,
+	},
 	/// What a git review shows changed (`review_changed`).
 	ReviewChanged {
 		/// The review's pane.
@@ -648,6 +659,7 @@ impl Event {
 			Self::Title { .. } => "title",
 			Self::AgentFinished { .. } => "agent_finished",
 			Self::AgentState { .. } => "agent_state",
+			Self::StatusChanged { .. } => "status_changed",
 			Self::ReviewChanged { .. } => "review_changed",
 			Self::GitChanged { .. } => "git_changed",
 			Self::SettingsChanged => "settings_changed",
@@ -1110,8 +1122,8 @@ pub struct EditorHover {
 	pub path:     String,
 	/// Its `file://` URI.
 	pub uri:      String,
-	/// Its language server language id, when Tern knows one.
-	pub language: Option<&'static str>,
+	/// Its language server language ID, including configured IDs.
+	pub language: Option<String>,
 	/// The text version the position belongs to.
 	pub revision: u64,
 	/// The byte offset under the pointer.
@@ -1296,6 +1308,9 @@ pub struct PaneInput {
 	pub cwd:       String,
 	/// Its program.
 	pub program:   String,
+	/// The program in front of its terminal
+	/// ([`Session::foreground_program`]).
+	pub front:     Option<String>,
 	/// Its title.
 	pub title:     String,
 	/// Whether the block reports work in progress.
@@ -1322,6 +1337,9 @@ pub struct PaneInput {
 	pub error:     Option<String>,
 	/// Whether it has an unseen alert.
 	pub alert:     bool,
+	/// What its program reports it is doing, as `status_changed` last told
+	/// it; `None` for a native block, which runs none.
+	pub status:    Option<AttentionState>,
 	/// The browser address.
 	pub url:       Option<String>,
 	/// The native block's path.
@@ -1381,6 +1399,7 @@ impl PaneInput {
 			pane: pane.id,
 			cwd: pane.dir.path.to_string_lossy().into_owned(),
 			program: pane.program_name(),
+			front: session.foreground_program(pane),
 			title: pane.label(),
 			busy: pane.busy(),
 			kind: crate::view::read::kind(pane),
@@ -1402,6 +1421,7 @@ impl PaneInput {
 			exited: pane.exited,
 			error: pane.error.clone(),
 			alert: pane.signals.alert.is_some(),
+			status: pane.body.is_program().then_some(pane.signals.status),
 			url: pane.page().map(|page| page.url.clone()),
 			path: path.map(|path| path.to_string_lossy().into_owned()),
 			block: pane.plugin.as_ref().map(|plugin| plugin.kind.clone()),
@@ -1411,7 +1431,8 @@ impl PaneInput {
 	/// The existing status formatter payload with native ids.
 	pub fn value(&self) -> serde_json::Value {
 		serde_json::json!({
-			"pane": self.pane, "cwd": self.cwd, "program": self.program, "title": self.title,
+			"pane": self.pane, "cwd": self.cwd, "program": self.program,
+			"foreground_program": self.front, "title": self.title,
 			"kind": self.kind, "tab": self.tab, "focused": self.focused, "floating": self.floating,
 			"parked": self.parked, "busy": self.busy, "at_prompt": self.at_prompt,
 			"running": self.running.as_ref().map(|(line, started)| serde_json::json!({
@@ -1419,6 +1440,8 @@ impl PaneInput {
 			"last": self.last.as_ref().map(|(line, status, ms)| serde_json::json!({
 				"line": line, "status": status, "took_ms": ms })),
 			"exited": self.exited, "error": self.error, "alert": self.alert,
+			"status": self.status.map(|status| serde_json::json!({
+				"state": status.agent_state(), "outcome": status.outcome() })),
 			"url": self.url, "path": self.path, "block": self.block,
 		})
 	}
@@ -1429,7 +1452,9 @@ impl PaneInput {
 		if !matches!(self.kind, "terminal" | "agent")
 			&& let Some(fields) = value.as_object_mut()
 		{
-			for key in ["program", "at_prompt", "running", "last", "busy", "exited"] {
+			for key in
+				["program", "foreground_program", "at_prompt", "running", "last", "busy", "exited"]
+			{
 				fields.remove(key);
 			}
 		}

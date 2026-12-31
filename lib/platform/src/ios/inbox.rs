@@ -2,7 +2,8 @@
 //! app group the bundle's `Info.plist` names (`StencilAppGroup`), where the
 //! extension writes a share under `Inbox/.<id>` and renames it to
 //! `Inbox/<id>` once complete, image `n` (in the order the user picked them)
-//! at `<id>/<n>/<name>`; ids sort by time (Tern's extension:
+//! at `<id>/<n>/<name>` and the links and text, UTF-8, at `<id>/text`; ids
+//! sort by time (Tern's extension:
 //! tools/ios/extensions/shared/Inbox.swift). [`drain`] moves the complete
 //! shares into the app's temporary storage, `Received/<id>`, for the app to
 //! read and leave. A bundle that names no group has no inbox.
@@ -10,12 +11,15 @@
 use std::{
 	ffi::OsString,
 	fs,
+	io::ErrorKind,
 	path::{Path, PathBuf},
 	sync::LazyLock,
 	time::{Duration, SystemTime},
 };
 
 use objc2_foundation::{NSBundle, NSFileManager, NSString, NSTemporaryDirectory};
+
+use crate::ShareData;
 
 /// How old a received share must be before the next share clears it: the
 /// app may still be reading (uploading) it until then.
@@ -24,11 +28,11 @@ const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 /// extension was stopped): no extension writes for that long.
 const ABANDONED: Duration = Duration::from_secs(60 * 60);
 
-/// Moves the complete shares out of the inbox, oldest first, and returns the
-/// files of each (absolute, in the order the user picked them). Clears
+/// Moves the complete shares out of the inbox, oldest first, and returns
+/// them, their files absolute and in the order the user picked them. Clears
 /// abandoned shares from the inbox and, when a share arrives, received ones
 /// over a day old.
-pub(super) fn drain() -> Vec<Vec<PathBuf>> {
+pub(super) fn drain() -> Vec<ShareData> {
 	let Some(inbox) = inbox() else {
 		return Vec::new();
 	};
@@ -63,9 +67,9 @@ pub(super) fn drain() -> Vec<Vec<PathBuf>> {
 		.collect()
 }
 
-/// Moves share `id` from `inbox` into `received`, returning its files; None
-/// when it cannot be moved or has none.
-fn take(inbox: &Path, received: &Path, id: OsString) -> Option<Vec<PathBuf>> {
+/// Moves share `id` from `inbox` into `received`, returning what it holds;
+/// None when it cannot be moved or holds nothing.
+fn take(inbox: &Path, received: &Path, id: OsString) -> Option<ShareData> {
 	let dir = received.join(&id);
 	if let Err(error) = fs::rename(inbox.join(&id), &dir) {
 		tracing::warn!(%error, "cannot move a share out of the inbox");
@@ -75,14 +79,26 @@ fn take(inbox: &Path, received: &Path, id: OsString) -> Option<Vec<PathBuf>> {
 	if let Err(error) = fs::File::open(&dir).and_then(|dir| dir.set_modified(SystemTime::now())) {
 		tracing::debug!(%error, "cannot date a received share");
 	}
-	let files = files(&dir);
-	if files.is_empty() {
-		tracing::warn!("a share without files");
+	let share = ShareData { text: text(&dir), files: files(&dir), ..ShareData::default() };
+	if share.is_empty() {
+		tracing::warn!("an empty share");
 		remove(&dir);
 		return None;
 	}
-	tracing::info!(files = files.len(), "received a share");
-	Some(files)
+	tracing::info!(files = share.files.len(), text = share.text.is_some(), "received a share");
+	Some(share)
+}
+
+/// The links and text of share `dir`, when it has any.
+fn text(dir: &Path) -> Option<String> {
+	match fs::read_to_string(dir.join("text")) {
+		Ok(text) => Some(text).filter(|text| !text.trim().is_empty()),
+		Err(error) if error.kind() == ErrorKind::NotFound => None,
+		Err(error) => {
+			tracing::warn!(%error, "cannot read a share's text");
+			None
+		},
+	}
 }
 
 /// The files of share `dir`: those in its directories `0`, `1`, … in that

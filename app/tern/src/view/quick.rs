@@ -18,10 +18,11 @@
 //! own, hidden as it opens whatever the other windows show.
 //!
 //! Its style ([`QuickStyle`]):
-//! - **Drop**: a glass card hanging just below the menu bar, most of the
-//!   screen's width (at most [`DROP_MAX_WIDTH`]), in the float layout's chrome:
-//!   its tabs in a pill that fades while you type. Its user sizes it by its
-//!   edges, and it keeps that size (in its structure, as windows keep theirs).
+//! - **Drop**: a glass card hanging just below the menu bar, and lower by
+//!   [`Settings::quick_drop_offset`], most of the screen's width (at most
+//!   [`DROP_MAX_WIDTH`]), in the float layout's chrome: its tabs in a pill that
+//!   fades while you type. Its user sizes it by its edges, and it keeps that
+//!   size (in its structure, as windows keep theirs).
 //! - **Summon**: a card a fifth of the way down the screen, Spotlight's place,
 //!   as tall as what its tab's terminals show: one line at a fresh prompt,
 //!   growing down to each terminal's cursor as output comes, and the whole card
@@ -30,6 +31,12 @@
 //!   of the whole card, so no program resizes as the card grows. Once it shows
 //!   more than its prompt, its foot names Keep as a tab ([`keep`]) and Clear,
 //!   which takes it back to one line.
+//!
+//!   Dragging its edges sizes it instead ([`Drag`]): it keeps that height
+//!   ([`Settings::quick_summon_height`]) whatever it shows, its terminals
+//!   taking the card's rows, until a drag to a line or so
+//!   ([`SELF_SIZES_BELOW`]) has it size itself again. A dragged width stays
+//!   ([`Settings::quick_summon_width`]).
 //!
 //!   A chat alone in it (omp's) draws compact ([`compact`]) and sizes the
 //!   card the same way ([`chat_height`]): empty, the card is its composer;
@@ -46,6 +53,9 @@
 //!
 //! [`Settings::quick_hotkey`]: crate::settings::Settings::quick_hotkey
 //! [`Settings::quick_autohide`]: crate::settings::Settings::quick_autohide
+//! [`Settings::quick_drop_offset`]: crate::settings::Settings::quick_drop_offset
+//! [`Settings::quick_summon_height`]: crate::settings::Settings::quick_summon_height
+//! [`Settings::quick_summon_width`]: crate::settings::Settings::quick_summon_width
 
 use stencil_i18n::tr;
 use stencil_kit::Kbd;
@@ -58,7 +68,7 @@ use tern_icons::Icon;
 use super::{Tern, commands::Command, keymap};
 use crate::{
 	layout::Node,
-	settings::{FilesLayout, QuickStyle, WindowChrome},
+	settings::{FilesLayout, QuickStyle, Settings, WindowChrome},
 };
 
 /// The control protocol's `target` name of the quick terminal's window.
@@ -86,6 +96,8 @@ const MIN: Size = Size::new(320.0, 24.0);
 /// The smallest Drop its structure keeps and reopens (points; windows'
 /// smallest is larger: [`crate::session::Session::set_min_window`]).
 pub const MIN_KEPT: (u32, u32) = (320, 120);
+/// Summon dragged shorter than this (points) sizes itself again.
+const SELF_SIZES_BELOW: f32 = 120.0;
 
 /// The quick terminal window's stylesheet: the unroll, Summon's card and its
 /// foot, registered on the window root and the stage and peek it styles.
@@ -150,9 +162,59 @@ pub struct Quick {
 	eased:    Option<f64>,
 	/// Stage geometry used by the last Summon measurement.
 	layout:   u64,
+	/// Summon: its user is dragging its edges.
+	drag:     Option<Drag>,
 	/// The vibrancy clip set last (the reveal, macOS).
 	#[cfg(target_os = "macos")]
 	clip:     Option<(Rect, f64)>,
+}
+
+/// A drag of Summon's edges: the window's size decides the card's while it
+/// runs, and what it changed is kept as it ends ([`Self::keep`]).
+#[derive(Clone, Copy)]
+struct Drag {
+	/// The card's size as the drag began (points).
+	from:   Size,
+	/// The width it was dragged to, once it changed.
+	width:  Option<f32>,
+	/// The height it was dragged to, its foot included, once it changed.
+	height: Option<f32>,
+}
+
+impl Drag {
+	/// A drag of a card `from` in size.
+	const fn new(from: Size) -> Self {
+		Self { from, width: None, height: None }
+	}
+
+	/// The card is `size` now. An axis the drag never moved stays unset, so a
+	/// side edge leaves the height to the content.
+	fn to(&mut self, size: Size) {
+		let moved = |dragged: Option<f32>, from: f32, to: f32| {
+			(dragged.is_some() || (to - from).abs() >= 1.0).then_some(to)
+		};
+		self.width = moved(self.width, self.from.w, size.w);
+		self.height = moved(self.height, self.from.h, size.h);
+	}
+
+	/// Keeps what the drag changed in `settings`: a height under
+	/// [`SELF_SIZES_BELOW`] clears the kept one. Returns whether they changed.
+	fn keep(self, settings: &mut Settings) -> bool {
+		#[expect(
+			clippy::cast_possible_truncation,
+			clippy::cast_sign_loss,
+			reason = "whole points; the cast saturates"
+		)]
+		let points = |v: f32| v.round() as u16;
+		let was = (settings.quick_summon_width, settings.quick_summon_height);
+		if let Some(width) = self.width {
+			settings.quick_summon_width = Some(points(width));
+		}
+		if let Some(height) = self.height {
+			settings.quick_summon_height = (height >= SELF_SIZES_BELOW).then(|| points(height));
+		}
+		was != (settings.quick_summon_width, settings.quick_summon_height)
+	}
 }
 
 /// The quick terminal's window options.
@@ -208,6 +270,7 @@ pub fn mount(app: &mut Tern) {
 ///
 /// The classes follow its style (`tn-quick`, `tn-quick-drop` or
 /// `tn-quick-summon`, `tn-quick-foot` while Summon's foot shows,
+/// `tn-quick-sized` while it keeps the height its user dragged it to,
 /// `tn-quick-earlier` while its earlier pill does, `tn-quick-staged` in
 /// scenarios), the foot's keycaps the keymap, the pill's label the count.
 pub fn sync_classes(app: &mut Tern) {
@@ -215,6 +278,7 @@ pub fn sync_classes(app: &mut Tern) {
 		return;
 	};
 	let style = app.session.settings.quick_style;
+	let sized = kept_height(app).is_some();
 	let html = app.ui.root();
 	app.ui.add_class(html, "tn-quick");
 	app.ui
@@ -224,6 +288,7 @@ pub fn sync_classes(app: &mut Tern) {
 	let summon = style == QuickStyle::Summon;
 	app.ui
 		.toggle_class(html, "tn-quick-foot", summon && quick.footed);
+	app.ui.toggle_class(html, "tn-quick-sized", summon && sized);
 	app.ui
 		.toggle_class(html, "tn-quick-earlier", summon && quick.earlier > 0);
 	app.ui
@@ -328,9 +393,10 @@ pub fn keep(app: &mut Tern) {
 /// It shows or hides as its hotkey, `tern quick`, Keep as a tab or the
 /// focus ask, and hides once its last tab closed, a fresh shell taking its
 /// place; places itself on the display under the pointer as it shows;
-/// sizes Summon's card to its content; pushes the reveal's shape to the
-/// window's vibrancy, and orders the window out once a dismissal settles,
-/// keeping Drop's size as its user left it.
+/// sizes Summon's card to its content, or as its user drags it
+/// ([`track_drag`]); pushes the reveal's shape to the window's vibrancy,
+/// and orders the window out once a dismissal settles, keeping Drop's size
+/// as its user left it.
 pub fn sync(app: &mut Tern, host: &mut Host) {
 	if app.desktop.quick.is_none() {
 		return;
@@ -350,6 +416,8 @@ pub fn sync(app: &mut Tern, host: &mut Host) {
 		let up = q.shown && !q.hiding;
 		q.want = Some(!(up && focused));
 	}
+	let dragging = track_drag(app, host, style);
+	let q = quick_mut(app);
 	match q.want.take() {
 		Some(true) => show(app, host, style),
 		// Its question about quitting takes the focus from it, not the screen.
@@ -360,11 +428,12 @@ pub fn sync(app: &mut Tern, host: &mut Host) {
 	let q = quick_mut(app);
 	if q.shown
 		&& !q.hiding
+		&& !dragging
 		&& style == QuickStyle::Summon
 		&& let Some(area) = q.area
 	{
-		let frame = summon_frame(area, q.height + if q.footed { FOOT } else { 0.0 });
-		set_frame(q, host, frame);
+		let frame = summon_card(app, area);
+		set_frame(quick_mut(app), host, frame);
 	}
 	#[cfg(target_os = "macos")]
 	sync_clip(app, host);
@@ -372,6 +441,72 @@ pub fn sync(app: &mut Tern, host: &mut Host) {
 	if q.hiding && !unrolling(app) {
 		settle_hidden(app, host);
 	}
+}
+
+/// Follows a drag of Summon's edges while the host reports one
+/// ([`Host::live_resizing`]), and keeps the size it left as it ends. Returns
+/// whether one runs: the window's frame is its user's until then.
+fn track_drag(app: &mut Tern, host: &Host, style: QuickStyle) -> bool {
+	let q = quick(app);
+	if style == QuickStyle::Summon && q.shown && !q.hiding && host.live_resizing() {
+		if let Some(from) = q.frame.map(|f| f.size()) {
+			drag_to(app, from, host.window().frame().size());
+		}
+		return true;
+	}
+	end_drag(app);
+	false
+}
+
+/// Summon's edges are dragged to `size`, by a drag that began at `from`.
+fn drag_to(app: &mut Tern, from: Size, size: Size) {
+	let sized = kept_height(app).is_some();
+	quick_mut(app).drag.get_or_insert(Drag::new(from)).to(size);
+	if kept_height(app).is_some() != sized {
+		sync_classes(app);
+	}
+}
+
+/// Keeps the size a drag of Summon's edges left ([`Drag::keep`]), if one
+/// just ended.
+fn end_drag(app: &mut Tern) {
+	let q = quick_mut(app);
+	let Some(drag) = q.drag.take() else {
+		return;
+	};
+	// Where the drag left the window, not where it was put.
+	q.frame = None;
+	if drag.keep(&mut app.session.settings) {
+		app.session.save_settings();
+	}
+	app.render();
+}
+
+/// The height Summon's card keeps since its user dragged it there (points,
+/// its foot included), no taller than its display, and the whole card while an
+/// overlay needs the room ([`crowded`]); `None` while it sizes itself.
+fn kept_height(app: &Tern) -> Option<f32> {
+	let q = quick(app);
+	if let Some(height) = q.drag.and_then(|d| d.height) {
+		return Some(height);
+	}
+	let height = f32::from(app.session.settings.quick_summon_height?);
+	let most = q.area.map_or(f32::MAX, |area| area.h - 2.0 * MARGIN);
+	let height = height.min(most).max(MIN.h);
+	Some(if crowded(app) {
+		height.max((q.panel + FOOT).min(most))
+	} else {
+		height
+	})
+}
+
+/// Summon's frame on work area `area` as its card stands: its user's size,
+/// else its own width and the height its content eased to.
+fn summon_card(app: &Tern, area: Rect) -> Rect {
+	let q = quick(app);
+	let height = kept_height(app).unwrap_or(q.height + if q.footed { FOOT } else { 0.0 });
+	let width = app.session.settings.quick_summon_width.map(f32::from);
+	summon_frame(area, width, height)
 }
 
 /// Puts the quick terminal in window `app` away once its session's last tab
@@ -399,7 +534,10 @@ fn show(app: &mut Tern, host: &Host, style: QuickStyle) {
 	if let Some(area) = area {
 		set_area(app, area);
 		let frame = match style {
-			QuickStyle::Drop => drop_frame(area, quick(app).size),
+			QuickStyle::Drop => {
+				let offset = f32::from(app.session.settings.quick_drop_offset);
+				drop_frame(area, offset, quick(app).size)
+			},
 			QuickStyle::Summon => {
 				let chat = chat(app);
 				let content = summon_content(app, chat);
@@ -407,7 +545,7 @@ fn show(app: &mut Tern, host: &Host, style: QuickStyle) {
 				q.height = content.0;
 				q.target = content.0;
 				q.footed = content.1;
-				summon_frame(area, content.0 + if content.1 { FOOT } else { 0.0 })
+				summon_card(app, area)
 			},
 		};
 		set_frame(quick_mut(app), host, frame);
@@ -522,6 +660,15 @@ pub fn stage(app: &mut Tern, style: QuickStyle) {
 	app.render();
 }
 
+/// Drags the staged Summon card's bottom edge until it is `height` points
+/// tall, for scenarios (`quick drag`).
+pub fn stage_drag(app: &mut Tern, height: f32) {
+	let q = quick(app);
+	let from = Size::new(app.ui.viewport.w, q.height + if q.footed { FOOT } else { 0.0 });
+	drag_to(app, from, Size::new(from.w, height));
+	end_drag(app);
+}
+
 /// The quick terminal in window `app` for the control protocol's `state`:
 /// its style, whether it shows, and Summon's card height and foot; `null`
 /// in other windows.
@@ -554,6 +701,7 @@ pub fn tick(app: &mut Tern, now_ms: f64) -> bool {
 		return false;
 	}
 	let chat = chat(app);
+	let sized = kept_height(app).is_some();
 	let earlier = fold(app, chat);
 	let (target, footed) = summon_content(app, chat);
 	let talking = chat.is_some_and(|c| !c.fit.seated && c.float.is_none());
@@ -571,7 +719,8 @@ pub fn tick(app: &mut Tern, now_ms: f64) -> bool {
 	let dt = q.eased.map_or(16.0, |then| (now_ms - then).max(0.0));
 	q.eased = Some(now_ms);
 	let gap = q.target - q.height;
-	let easing = gap.abs() >= 0.5;
+	// A card its user sized is that size at once.
+	let easing = !sized && gap.abs() >= 0.5;
 	if easing {
 		#[expect(clippy::cast_possible_truncation, reason = "a share of a pixel gap")]
 		let step = (1.0 - (-dt / EASE_MS).exp()) as f32;
@@ -588,7 +737,8 @@ pub fn tick(app: &mut Tern, now_ms: f64) -> bool {
 			.style(html)
 			.var("--tn-quick-window", stencil_ui::css::Length::Px(window));
 	}
-	let topped = show_top(app, chat.map(|c| (c.id, height)));
+	// A card its user sized is as tall as its panel: it shows its chat whole.
+	let topped = show_top(app, chat.filter(|_| !sized).map(|c| (c.id, height)));
 	easing || topped
 }
 
@@ -652,9 +802,11 @@ fn chat_height(fit: ContentFit, unfolded: bool) -> f32 {
 /// Folds Summon's chat back to its latest exchange at each new prompt,
 /// scrolled to its end, and unfolds it once its user scrolls back
 /// ([`Grid::follows`]); returns how many earlier prompts the pill names (0:
-/// none hidden).
+/// none hidden). A card its user sized never folds it: it shows as much of
+/// the chat as it has room for.
 fn fold(app: &mut Tern, chat: Option<Chat>) -> usize {
-	let Some(Chat { id, fit, float }) = chat.filter(|c| !c.fit.seated) else {
+	let sized = kept_height(app).is_some();
+	let Some(Chat { id, fit, float }) = chat.filter(|c| !c.fit.seated && !sized) else {
 		let q = quick_mut(app);
 		q.prompts = 0;
 		q.unfolded = false;
@@ -720,7 +872,8 @@ fn show_top(app: &mut Tern, chat: Option<(u64, f32)>) -> bool {
 }
 
 /// How tall Summon's card must be (points, its foot aside) to show what its
-/// tab's blocks show, and whether its foot shows: a lone pane's `chat` as
+/// tab's blocks show, and whether its foot shows: the height its user dragged
+/// it to ([`kept_height`]), with its foot; else a lone pane's `chat` as
 /// [`chat_height`] has it; down to each terminal's cursor row, as far below
 /// as above its first row; the whole card for a full-screen program, a
 /// program showing its surface beside other panes (or something over it), a
@@ -730,6 +883,10 @@ fn show_top(app: &mut Tern, chat: Option<(u64, f32)>) -> bool {
 /// else the cursor's row); never for a chat, whose Keep as a tab and Clear
 /// float at the card's corner (`quick.css`).
 fn summon_content(app: &Tern, chat: Option<Chat>) -> (f32, bool) {
+	if let Some(height) = kept_height(app) {
+		let footed = chat.is_none();
+		return ((height - if footed { FOOT } else { 0.0 }).max(MIN.h), footed);
+	}
 	let max = quick(app).panel;
 	if crowded(app) {
 		return (max, chat.is_none());
@@ -811,27 +968,32 @@ fn crowded(app: &Tern) -> bool {
 }
 
 /// Drop's frame on work area `area`: `size` (its user's, else most of the
-/// area's width and under half its height) centered just below its top,
-/// kept inside it.
-fn drop_frame(area: Rect, size: Option<Size>) -> Rect {
-	let room = area.size() - Size::new(MARGIN, MARGIN) * 2.0;
+/// area's width and under half its height) centered just below its top and
+/// `offset` points lower, kept inside it.
+fn drop_frame(area: Rect, offset: f32, size: Option<Size>) -> Rect {
+	let room = area.size() - Size::new(2.0 * MARGIN, 2.0 * MARGIN + offset);
 	let size = size.unwrap_or_else(|| {
 		Size::new((area.w * DROP_WIDTH).min(DROP_MAX_WIDTH), area.h * DROP_HEIGHT)
 	});
 	let w = size.w.clamp(MIN.w.min(room.w), room.w.max(MIN.w));
 	let h = size.h.clamp(MIN.h.min(room.h), room.h.max(MIN.h));
-	Rect::new(area.x + (area.w - w) / 2.0, area.y + MARGIN, w, h)
+	Rect::new(area.x + (area.w - w) / 2.0, area.y + offset + MARGIN, w, h)
 }
 
-/// Summon's frame `height` points tall on work area `area`: centered, its
-/// top a fifth of the way down.
-fn summon_frame(area: Rect, height: f32) -> Rect {
+/// Summon's frame `height` points tall on work area `area`: centered,
+/// `width` wide (its user's, else a share of the area's), its top a fifth of
+/// the way down, higher only where a tall card would run past the area's
+/// foot.
+fn summon_frame(area: Rect, width: Option<f32>, height: f32) -> Rect {
 	let (share, least, most) = SUMMON_WIDTH;
-	let w = (area.w * share)
-		.clamp(least, most)
+	let w = width
+		.map_or_else(|| (area.w * share).clamp(least, most), |w| w.max(MIN.w))
 		.min(area.w - 2.0 * MARGIN);
-	let y = area.y + area.h * SUMMON_TOP;
-	Rect::new(area.x + (area.w - w) / 2.0, y, w, height.max(MIN.h))
+	let h = height.max(MIN.h);
+	let y = (area.y + area.h * SUMMON_TOP)
+		.min(area.bottom() - MARGIN - h)
+		.max(area.y + MARGIN);
+	Rect::new(area.x + (area.w - w) / 2.0, y, w, h)
 }
 
 /// Summon's tallest card on work area `area` (points, its foot aside): its
@@ -903,7 +1065,8 @@ pub fn follows_frame(app: &Tern) -> bool {
 	q.shown
 		&& !q.hiding
 		&& app.session.settings.quick_style == QuickStyle::Summon
-		&& q.layout != app.ui.layout_revision(app.stage.root())
+		// The frame after a drag of the edges keeps the size it left.
+		&& (q.drag.is_some() || q.layout != app.ui.layout_revision(app.stage.root()))
 }
 
 /// Keeps the window's vibrancy in the card's shape while it unrolls or
@@ -971,11 +1134,7 @@ const fn quick_mut(app: &mut Tern) -> &mut Quick {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{
-		session::Session,
-		settings::{ConfirmClose, Settings},
-		view::files,
-	};
+	use crate::{session::Session, settings::ConfirmClose, view::files};
 
 	/// A quick terminal showing as Drop, closing without asking, in a
 	/// process whose other windows show the Files pane.
@@ -1048,30 +1207,71 @@ mod tests {
 		);
 	}
 
-	/// Drop hangs below the menu bar, centered, at most 1200 pt wide by
-	/// default; its user's size is kept, but never past the work area.
+	/// Drop hangs below the menu bar and its offset, centered, at most
+	/// 1200 pt wide by default; its user's size is kept, but never past the
+	/// work area.
 	#[test]
 	fn drop_hangs_centered_below_the_menu_bar_within_the_work_area() {
 		let area = Rect::new(0.0, 37.0, 2560.0, 1400.0);
-		let frame = drop_frame(area, None);
+		let frame = drop_frame(area, 0.0, None);
 		assert_eq!(frame.w, DROP_MAX_WIDTH);
 		assert_eq!(frame.x, (2560.0 - DROP_MAX_WIDTH) / 2.0);
 		assert_eq!(frame.y, 37.0 + MARGIN);
 		let small = Rect::new(0.0, 25.0, 1280.0, 775.0);
-		assert_eq!(drop_frame(small, None).w, 1024.0, "80 % on a narrower display");
-		let huge = drop_frame(small, Some(Size::new(5000.0, 5000.0)));
+		assert_eq!(drop_frame(small, 0.0, None).w, 1024.0, "80 % on a narrower display");
+		let huge = drop_frame(small, 0.0, Some(Size::new(5000.0, 5000.0)));
 		assert_eq!((huge.w, huge.h), (1280.0 - 2.0 * MARGIN, 775.0 - 2.0 * MARGIN));
-		let kept = drop_frame(area, Some(Size::new(900.0, 300.0)));
+		let kept = drop_frame(area, 40.0, Some(Size::new(900.0, 300.0)));
 		assert_eq!((kept.w, kept.h), (900.0, 300.0));
+		assert_eq!(kept.y, 37.0 + 40.0 + MARGIN, "clear of a bar 40 pt tall");
+		let huge = drop_frame(small, 40.0, Some(Size::new(5000.0, 5000.0)));
+		assert_eq!(huge.bottom(), small.bottom() - MARGIN, "shorter by its offset");
 	}
 
 	/// Summon's card never runs past the work area's foot, its foot included.
 	#[test]
 	fn summon_stays_on_the_work_area() {
 		let area = Rect::new(0.0, 25.0, 1280.0, 775.0);
-		let tallest = summon_frame(area, summon_max(area) + FOOT);
+		let tallest = summon_frame(area, None, summon_max(area) + FOOT);
 		assert!(tallest.bottom() <= area.bottom() - MARGIN + 0.01);
 		assert_eq!(tallest.y, 25.0 + 775.0 * SUMMON_TOP);
-		assert_eq!(summon_frame(area, 0.0).h, MIN.h, "never shorter than a line's window");
+		assert_eq!(summon_frame(area, None, 0.0).h, MIN.h, "never shorter than a line's window");
+		let dragged = summon_frame(area, Some(5000.0), 700.0);
+		assert_eq!((dragged.w, dragged.h), (1280.0 - 2.0 * MARGIN, 700.0));
+		assert_eq!(dragged.bottom(), area.bottom() - MARGIN, "a taller one starts higher");
+	}
+
+	/// A drag of Summon's bottom edge keeps its height for the next show,
+	/// one of a side edge its width alone, and one down to a line has it
+	/// size itself again.
+	#[test]
+	fn summon_keeps_the_size_its_edges_are_dragged_to() {
+		let mut app = shown();
+		stage(&mut app, QuickStyle::Summon);
+		let area = Rect::new(0.0, 0.0, 1280.0, 800.0);
+		quick_mut(&mut app).area = Some(area);
+		let from = Size::new(640.0, 40.0);
+
+		drag_to(&mut app, from, Size::new(900.0, 40.4));
+		end_drag(&mut app);
+		assert_eq!(kept_height(&app), None, "a side edge leaves the height to the content");
+		assert_eq!(summon_card(&app, area).w, 900.0);
+
+		drag_to(&mut app, from, Size::new(640.0, 60.0));
+		assert_eq!(kept_height(&app), Some(60.0), "the card follows the drag");
+		drag_to(&mut app, from, Size::new(640.0, 300.4));
+		end_drag(&mut app);
+		assert_eq!(app.session.settings.quick_summon_height, Some(300));
+		assert_eq!(summon_card(&app, area).size(), Size::new(900.0, 300.0));
+		assert_eq!(summon_content(&app, None), (300.0 - FOOT, true));
+
+		let small = Rect::new(0.0, 0.0, 800.0, 250.0);
+		quick_mut(&mut app).area = Some(small);
+		assert_eq!(summon_card(&app, small).h, 250.0 - 2.0 * MARGIN, "never past a display");
+		assert_eq!(app.session.settings.quick_summon_height, Some(300), "kept for a taller one");
+
+		drag_to(&mut app, Size::new(640.0, 300.0), Size::new(640.0, 50.0));
+		end_drag(&mut app);
+		assert_eq!(kept_height(&app), None, "it sizes itself again");
 	}
 }

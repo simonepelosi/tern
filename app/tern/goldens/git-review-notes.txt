@@ -57,6 +57,6 @@ wait 100
 key c
 wait 100
 type "Why does this change?"
-click ".kd-ask"
+click ".cmt-ask"
 wait 600
 shot git-review-notes-ask

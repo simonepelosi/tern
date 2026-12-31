@@ -34,6 +34,8 @@ pub fn marked<'a>(held: &str, preedit: Option<&'a Preedit>) -> Option<Cow<'a, Pr
 pub struct Composition {
 	/// The viewport row it shows on.
 	pub row:   u16,
+	/// The first column of the composition.
+	pub start: u16,
 	/// Its cells as runs at their columns.
 	pub runs:  Vec<Run>,
 	/// The column after its last cell.
@@ -98,6 +100,7 @@ impl Composition {
 		}
 		Some(Self {
 			row,
+			start,
 			runs,
 			end: start + shown,
 			caret: start + after[caret.max(first)] - after[first],

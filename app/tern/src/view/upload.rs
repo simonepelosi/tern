@@ -8,7 +8,9 @@
 //! go where the files were dropped or pasted: typed or attached in the
 //! pane ([`super::files::drag::paths_text`]), or as Carly's file
 //! attachments. A file a picker handed over whole, with no path here
-//! (Android's documents), goes the same way ([`start_blobs`]). A host
+//! (Android's documents), goes the same way ([`start_blobs`]). Pictures made
+//! here for an agent on any host, this one too, are put there without a
+//! word ([`pictures`]). A host
 //! whose Tern predates [`wire::PUT`] takes none ([`client`]). Files moved
 //! into a folder the user picks on the host, or from it to this machine,
 //! are [`super::transfer`]'s.
@@ -17,6 +19,7 @@ use std::{
 	fs,
 	io::{self, Read as _},
 	path::{Path, PathBuf},
+	sync::Arc,
 	time::{Duration, Instant},
 };
 
@@ -74,18 +77,38 @@ impl Local {
 	}
 }
 
+/// A picture for [`pictures`].
+pub(super) struct Picture {
+	/// What its asker knows it by.
+	pub key:  usize,
+	/// Its file name on another host.
+	pub name: String,
+	/// Its PNG file.
+	pub png:  Vec<u8>,
+}
+
+/// Where [`pictures`] put each picture, by its key, or why not.
+pub(super) type Placed = Result<Vec<(usize, PathBuf)>, String>;
+
+/// What [`pictures`]' asker does with them.
+type Then = Box<dyn FnOnce(&mut Tern, Placed)>;
+
 /// What the workers report (on [`Tern::uploads`]).
 pub struct Uploads {
+	/// Who waits for the pictures asked for ([`pictures`]), by ticket.
+	waiting: Vec<(u64, Then)>,
+	/// The last ticket given out.
+	ticket:  u64,
 	/// The workers' side.
-	tx: Sender<News>,
+	tx:      Sender<News>,
 	/// The window's side.
-	rx: Receiver<News>,
+	rx:      Receiver<News>,
 }
 
 impl Default for Uploads {
 	fn default() -> Self {
 		let (tx, rx) = flume::unbounded();
-		Self { tx, rx }
+		Self { waiting: Vec::new(), ticket: 0, tx, rx }
 	}
 }
 
@@ -108,6 +131,13 @@ enum News {
 		target: Target,
 		/// The copies' absolute paths on the host.
 		paths:  Vec<PathBuf>,
+	},
+	/// The pictures asked for under `ticket` are done.
+	Pictures {
+		/// Who asked.
+		ticket: u64,
+		/// Where they are.
+		placed: Placed,
 	},
 	/// A file did not get there.
 	Failed {
@@ -175,6 +205,72 @@ pub fn start(app: &mut Tern, host: HostId, files: Vec<PathBuf>, target: Target) 
 /// and bytes), which have no path on this machine.
 pub fn start_blobs(app: &mut Tern, host: HostId, blobs: Vec<Blob>, target: Target) {
 	begin(app, host, blobs.into_iter().map(Local::Blob).collect(), target);
+}
+
+/// Has `make` draw pictures on a worker thread, puts them on host `host` and
+/// hands `then` their paths there; with an error none is.
+pub(super) fn pictures(
+	app: &mut Tern,
+	host: HostId,
+	make: impl FnOnce() -> Vec<Picture> + Send + 'static,
+	then: impl FnOnce(&mut Tern, Placed) + 'static,
+) {
+	let client = if hosts::on_this_machine(host) {
+		None
+	} else {
+		match client(app, host, "attach") {
+			Ok(client) => Some(client),
+			Err(why) => return then(app, Err(why)),
+		}
+	};
+	let ticket = app.uploads.ticket + 1;
+	app.uploads.ticket = ticket;
+	app.uploads.waiting.push((ticket, Box::new(then)));
+	let tx = app.uploads.tx.clone();
+	let wake = app.service_wake(super::services::Capability::Upload);
+	let spawned =
+		stencil_thread::Builder::new("tern-pictures", stencil_thread::Qos::User).spawn(move || {
+			// Whoever waits must hear back even when a malformed document
+			// panics the drawing.
+			let placed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make))
+				.map_err(|_| String::from("the pictures could not be drawn"))
+				.and_then(|pictures| put(client.as_ref(), pictures));
+			let _ = tx.send(News::Pictures { ticket, placed });
+			wake.wake();
+		});
+	if let Err(error) = spawned {
+		tracing::warn!(%error, "cannot start the picture worker");
+		settle(app, ticket, Err(error.to_string()));
+	}
+}
+
+/// Puts `pictures` on `client`'s host, or this machine without one, where an
+/// agent reads them by path.
+fn put(client: Option<&Client>, pictures: Vec<Picture>) -> Placed {
+	let Some(client) = client else {
+		return pictures
+			.into_iter()
+			.map(|p| Ok((p.key, crate::daemon::save_image(&p.png).map_err(|e| e.to_string())?)))
+			.collect();
+	};
+	let (keys, files): (Vec<_>, Vec<_>) = pictures
+		.into_iter()
+		.map(|Picture { key, name, png }| {
+			let mime = String::from("image/png");
+			(key, Local::Blob(Blob { name, mime, bytes: Arc::from(png) }))
+		})
+		.unzip();
+	let paths = send(client, &files, &mut |_, _| {})
+		.map_err(|Failure { name, error }| format!("{name}: {error}"))?;
+	Ok(keys.into_iter().zip(paths).collect())
+}
+
+/// Hands who waits under `ticket` what became of their pictures.
+fn settle(app: &mut Tern, ticket: u64, placed: Placed) {
+	if let Some(at) = app.uploads.waiting.iter().position(|(t, _)| *t == ticket) {
+		let (_, then) = app.uploads.waiting.remove(at);
+		then(app, placed);
+	}
 }
 
 /// Copies `files` to remote host `host` ([`start`], [`start_blobs`]).
@@ -271,6 +367,7 @@ pub fn poll(app: &mut Tern) {
 				);
 				hand(app, target, &paths);
 			},
+			News::Pictures { ticket, placed } => settle(app, ticket, placed),
 			News::Failed { host, name, error } => stencil_kit::toast_level(
 				&mut app.ui,
 				ToastLevel::Error,

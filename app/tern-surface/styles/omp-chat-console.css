@@ -6,7 +6,8 @@
    One mono face on the pane's cell grid (--sf-fs / --sf-lh / --sf-cw), a
    3-cell glyph gutter left of the column (❯ you, ● a tool tinted by status,
    ✻ a thought), dotted leaders running to right-aligned facts, tree rules
-   under results, color as the only hierarchy, all on a 1040px measure. The
+   under results, color as the only hierarchy, all on a 1040px measure (--cn-measure;
+   Tern's Chat width widens it). The
    composer is one prompt line in a hairline box on that measure; the status
    line (or omp's composer bar) is a flat segmented strip across the pane.
 
@@ -28,6 +29,16 @@
 			--cn-pill: calc(var(--sf-lh, 17px) + 4px);
 			--cn-lead: repeating-linear-gradient(90deg, var(--l3) 0 1px, transparent 1px 5px);
 		}
+		/* Tern's Chat width: the measure the transcript, the dock's rows and the prompt share */
+		:scope {
+			--cn-measure: 1040px;
+		}
+		:scope.sf-width-wide {
+			--cn-measure: 1240px;
+		}
+		:scope.sf-width-full {
+			--cn-measure: 100%;
+		}
 	}
 }
 
@@ -37,7 +48,7 @@
 	:scope.sf-main {
 		box-sizing: border-box;
 		width: 100%;
-		max-width: 1040px;
+		max-width: var(--cn-measure);
 		margin: 0 auto;
 		gap: var(--cn-gap);
 		padding-bottom: var(--sf-lh, 17px);
@@ -583,7 +594,7 @@
 	:scope .sf-tool-body > .sf-tool-hr::before {
 		display: none;
 	}
-	/* runs read as a fence after Run: ```bash, the input behind a rule, ```, the output, the foot */
+	/* runs read bare after Run: the input behind a rule, the output, the foot */
 	:scope .sf-tool [data-role='omp.run'] {
 		--run-px: 0px;
 		--run-py: 0px;
@@ -595,17 +606,13 @@
 	:scope .sf-tool [data-role='omp.run'] > * + * {
 		box-shadow: none;
 	}
-	:scope .sf-tool [data-role='omp.run'] > .sf-code::before,
-	:scope .sf-tool [data-role='omp.run'] > .sf-code::after {
-		content: '```';
-		display: block;
-		height: var(--sf-lh);
-		color: var(--t4);
-		user-select: none;
-		-webkit-user-select: none;
-	}
-	:scope .sf-tool [data-role='omp.run'] > .sf-code[data-role='omp.tool.bash.command']::before {
-		content: '```bash';
+	/* the input, first in the box or after its title, clear of what is over it and of the output
+	   under it */
+	:scope
+		.sf-tool
+		[data-role='omp.run']
+		> :is(.sf-code, .sf-shell):is(:first-child, [data-role='omp.run.caption'] + *) {
+		padding-block: 4px;
 	}
 	:scope .sf-tool [data-role='omp.run'] > .sf-code > .sf-code-body {
 		margin-left: calc(0.5 * var(--sf-cw));
@@ -891,7 +898,7 @@
 		padding-left: calc(2 * var(--sf-cw));
 		box-shadow: inset 1px 0 0 var(--omp-mdQuoteBorder, var(--l3));
 	}
-	/* fences: ```lang, a left rule, ``` */
+	/* code blocks: the language over a left rule, no fence characters */
 	:scope .sf-md .md .code {
 		margin: 2px 0;
 		border-radius: 0;
@@ -910,9 +917,6 @@
 		font: inherit;
 		color: var(--t4);
 		opacity: 1;
-	}
-	:scope .sf-md .md .code-head::before {
-		content: '```';
 	}
 	:scope .sf-md .md .code-head .code-copy {
 		margin-left: auto;
@@ -945,22 +949,10 @@
 	:scope .sf-md .md .code.running .code-run {
 		opacity: 1;
 	}
-	/* a run's output follows the closing fence, as a command's output follows its prompt line */
-	:scope .sf-md .md .code.ran::after {
-		content: none;
-		display: none;
-	}
+	/* a run's output, as clear of the code over it as a command's */
 	:scope .sf-md .md .code-out {
-		padding: 0;
+		padding: 4px 0 0;
 		box-shadow: none;
-	}
-	:scope .sf-md .md .code-out::before {
-		content: '```';
-		display: block;
-		height: var(--sf-lh);
-		color: var(--t4);
-		user-select: none;
-		-webkit-user-select: none;
 	}
 	:scope .sf-md .md .code-out-foot {
 		height: var(--sf-lh);
@@ -972,16 +964,8 @@
 		box-shadow: inset 1px 0 0 var(--l3);
 		color: var(--omp-mdCodeBlock, var(--t2));
 	}
-	:scope .sf-md .md .code::after {
-		content: '```';
-		display: block;
-		height: var(--sf-lh);
-		color: var(--t4);
-		user-select: none;
-		-webkit-user-select: none;
-	}
-	/* mermaid figures read as their fence: ```mermaid · kind, the diagram behind a left rule, ```;
-	   drawn straight on the transcript, the pane's ground their paper */
+	/* mermaid figures: a head naming the kind over the diagram behind a left rule, drawn straight on
+	   the transcript, the pane's ground their paper */
 	:scope .sf-md {
 		--fig-paper: rgb(from var(--bg-3) r g b/1);
 	}
@@ -991,15 +975,16 @@
 		background: none;
 		overflow: visible;
 	}
+	/* paragraphs have no top margin: keep what follows clear of the block */
+	:scope .sf-md .md :is(.code, .mfig):not(:last-child) {
+		margin-bottom: calc(0.5 * var(--sf-lh));
+	}
 	:scope .sf-md .md .mfig-head {
 		gap: 0;
 		height: var(--sf-lh);
 		padding: 0;
 		font: inherit;
 		color: var(--t4);
-	}
-	:scope .sf-md .md .mfig-head::before {
-		content: '```';
 	}
 	:scope .sf-md .md .mfig-head .ico {
 		display: none;
@@ -1017,15 +1002,7 @@
 		place-items: start;
 		box-shadow: inset 1px 0 0 var(--l3);
 	}
-	:scope .sf-md .md .mfig::after {
-		content: '```';
-		display: block;
-		height: var(--sf-lh);
-		color: var(--t4);
-		user-select: none;
-		-webkit-user-select: none;
-	}
-	/* model figures: ```obj, a space, what arrived; the reset button keeps its icon, a line tall */
+	/* model figures: obj, a space, what arrived; the reset button keeps its icon, a line tall */
 	:scope .sf-md .md .m3d-facts {
 		margin-left: var(--sf-cw);
 		font: inherit;
@@ -1214,7 +1191,7 @@
 		/* the pills row over it: its pill, 6px margin, the dock's gap */
 		--sf-hud-clear: calc(var(--cn-pill) + 10px);
 		min-height: var(--sf-lh);
-		margin: 0 0 6px max(0px, (100% - 1040px) / 2);
+		margin: 0 0 6px max(0px, (100% - var(--cn-measure)) / 2);
 		font: inherit;
 	}
 	:scope .sf-row[data-role='omp.hud.activity'] {
@@ -1251,7 +1228,7 @@
 	:scope .sf-col[data-role='omp.hud.jobs'] {
 		--job-trunk: var(--sf-cw);
 		--job-bend: 3px;
-		margin: 0 0 6px max(0px, (100% - 1040px) / 2);
+		margin: 0 0 6px max(0px, (100% - var(--cn-measure)) / 2);
 	}
 	:scope .sf-row[data-role='omp.hud.activity']:has(+ .sf-col[data-role='omp.hud.jobs']) {
 		margin-bottom: 0;
@@ -1282,28 +1259,33 @@
 	:scope .sf-row[data-role='omp.hud'],
 	:scope .sf-col[data-role='omp.queue'],
 	:scope .sf-row[data-role='omp.track'] {
-		max-width: calc(min(100%, 1040px) - var(--cn-gut));
-		margin: 0 0 6px calc(max(0px, (100% - 1040px) / 2) + var(--cn-gut));
+		max-width: calc(min(100%, var(--cn-measure)) - var(--cn-gut));
+		margin: 0 0 6px calc(max(0px, (100% - var(--cn-measure)) / 2) + var(--cn-gut));
 	}
-	/* the tray (omp-tray.css) on the transcript's measure, square-cornered like the prompt's box,
-	   ending over it instead of tucking behind its line; the activity line floats above it as
-	   without a tray */
+	/* the tray (omp-tray.css) as wide as the prompt's box (12px proud of the transcript's text),
+	   square-cornered like it, ending over it instead of tucking behind its line; the activity line
+	   floats above it as without a tray */
 	:scope.sf-dock .sf-col[data-role='omp.tray'] {
 		box-sizing: border-box;
-		width: calc(min(100%, 1040px) - var(--cn-gut));
-		margin: 0 0 6px calc(max(0px, (100% - 1040px) / 2) + var(--cn-gut));
+		width: calc(min(100%, var(--cn-measure)) - var(--cn-gut) + 12px);
+		margin: 0 0 6px calc(max(0px, (100% - var(--cn-measure)) / 2) + var(--cn-gut) - 12px);
 		padding-bottom: 0;
 		border-radius: 4px;
 		backdrop-filter: none;
 		box-shadow: inset 0 0 0 1px var(--sf-tray-ring);
+		--sf-tray-tuck: 0px;
+		/* the MAIN bar sits inside the ring, a pixel clear of it on the left, top and bottom */
+		--sf-tray-edge: 2px;
+		--sf-tray-edge-b: 2px;
+		--sf-tray-main-r: 3px 0 0 3px;
 	}
 	/* an extension's widget over the composer (autoresearch's status line or card) keeps the
 	   transcript's measure: its text starts and ends with the chat's */
 	:scope.sf-dock [data-role^='omp.widget.'] {
 		flex: none;
 		box-sizing: border-box;
-		width: calc(min(100%, 1040px) - var(--cn-gut));
-		margin: 0 0 6px calc(max(0px, (100% - 1040px) / 2) + var(--cn-gut));
+		width: calc(min(100%, var(--cn-measure)) - var(--cn-gut));
+		margin: 0 0 6px calc(max(0px, (100% - var(--cn-measure)) / 2) + var(--cn-gut));
 	}
 	:scope .sf-row:is([data-role='omp.hud.pill'], [data-role='omp.queue.item']) {
 		height: var(--cn-pill);
@@ -1347,8 +1329,8 @@
 		) {
 		box-sizing: border-box;
 		flex: none;
-		width: calc(min(100%, 1040px) - var(--cn-gut) + 12px);
-		margin-left: calc(max(0px, (100% - 1040px) / 2) + var(--cn-gut) - 12px);
+		width: calc(min(100%, var(--cn-measure)) - var(--cn-gut) + 12px);
+		margin-left: calc(max(0px, (100% - var(--cn-measure)) / 2) + var(--cn-gut) - 12px);
 	}
 	/* attachments lead the column, over the context line (below), which stays on the box's edge;
 	   their margin keeps its share and window labels clear of the cards */
@@ -1544,8 +1526,8 @@
 		top: auto;
 		right: auto;
 		flex: none;
-		left: calc(max(0px, (100% - 1040px) / 2) + var(--cn-gut) - 6px);
-		width: calc(min(100%, 1040px) - var(--cn-gut));
+		left: calc(max(0px, (100% - var(--cn-measure)) / 2) + var(--cn-gut) - 6px);
+		width: calc(min(100%, var(--cn-measure)) - var(--cn-gut));
 		margin: -11.5px 0 -2.5px;
 	}
 	/* viewing a subagent: a mono line over the box, on its measure, the agent in
@@ -2196,8 +2178,8 @@
 @scope (.sf-chat-console) to (.sf-chat-reader, .sf-chat-spine) {
 	:scope .sf-row[data-role='omp.errorBanner'] {
 		box-sizing: border-box;
-		width: calc(min(100%, 1040px) - var(--cn-gut) + 12px);
-		margin: 0 0 6px calc(max(0px, (100% - 1040px) / 2) + var(--cn-gut) - 12px);
+		width: calc(min(100%, var(--cn-measure)) - var(--cn-gut) + 12px);
+		margin: 0 0 6px calc(max(0px, (100% - var(--cn-measure)) / 2) + var(--cn-gut) - 12px);
 		gap: var(--sf-cw);
 		border-radius: 0;
 		background: linear-gradient(90deg, var(--bad-tint), transparent 70%);
@@ -3976,8 +3958,8 @@
 	> .sf-row[data-role='omp.actions']:last-child {
 	box-sizing: border-box;
 	flex: none;
-	width: calc(min(100%, 1040px) - var(--cn-gut) + 12px);
-	margin-left: calc(max(0px, (100% - 1040px) / 2) + var(--cn-gut) - 12px);
+	width: calc(min(100%, var(--cn-measure)) - var(--cn-gut) + 12px);
+	margin-left: calc(max(0px, (100% - var(--cn-measure)) / 2) + var(--cn-gut) - 12px);
 	margin-right: 0;
 }
 /* a tall ask still shrinks to the pane: what scrolls in it scrolls (omp-panels.css) */

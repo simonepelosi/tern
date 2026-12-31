@@ -4,7 +4,7 @@
 //!
 //! A [`SwipeKind::Fingers`] swipe (three fingers on a trackpad, two on a
 //! touch screen) anywhere over the window claims its `Began` when the
-//! the session has another tab and no palette, picker or tab peek is up
+//! the session has another tab and no palette, search, picker or tab peek is up
 //! ([`SwipeGate`], what [`sync`] last mirrored). While
 //! the fingers move, the stage follows them, rubber-banded, the tab coming
 //! in rides in beside it as its last still (`super::thumbs`), and a glass
@@ -20,7 +20,8 @@
 //! Tiles the stage's carousel takes the switch over: on release the tab slides
 //! on out from where the fingers left it as the next comes in beside it
 //! ([`super::stage::carry`]), with no slide-out or arrival of its own. Two
-//! fingers stay a git block's back / forward.
+//! fingers stay a git block's back / forward, or hide and show the
+//! sidebar (`super::sidebar`) when the git block does not claim them.
 
 use std::convert::Infallible;
 
@@ -66,14 +67,19 @@ pub(super) struct SwipeGateInput {
 	pub prev: bool,
 }
 
+/// Overlays that block both tab and sidebar swipes.
+pub(super) fn overlays_clear(app: &Tern) -> bool {
+	!palette::is_open(app)
+		&& !super::search::is_open(app)
+		&& !picker::is_open(app)
+		&& !peek::is_open(app)
+		&& !peek::zooming(app)
+}
+
 /// Snapshot of whether a tab swipe may be claimed right now.
 pub(super) fn gate_input(app: &Tern) -> SwipeGateInput {
 	SwipeGateInput {
-		free: !palette::is_open(app)
-			&& !super::search::is_open(app)
-			&& !picker::is_open(app)
-			&& !peek::is_open(app)
-			&& !peek::zooming(app),
+		free: overlays_clear(app),
 		next: destination(app, Way::Next).is_some(),
 		prev: destination(app, Way::Prev).is_some(),
 	}
@@ -89,7 +95,7 @@ fn chip_root(ui: &Document) -> NodeId {
 /// synchronously while the swipe's phases arrive.
 #[derive(Clone, Copy, Default)]
 struct SwipeGate {
-	/// No palette, picker or tab peek is up.
+	/// No palette, search, picker or tab peek is up.
 	free:    bool,
 	/// Another tab lies after this one.
 	next:    bool,
@@ -336,12 +342,7 @@ fn swipe(doc: &mut Document, ev: &mut Event) {
 /// Whether a swipe `way` has somewhere to go now: another tab in the
 /// session, nothing modal up, the stage not moved by the peek.
 fn can(app: &Tern, way: Way) -> bool {
-	!palette::is_open(app)
-		&& !super::search::is_open(app)
-		&& !picker::is_open(app)
-		&& !peek::is_open(app)
-		&& !peek::zooming(app)
-		&& destination(app, way).is_some()
+	overlays_clear(app) && destination(app, way).is_some()
 }
 
 /// The index of the tab a swipe `way` shows, unless it is the active one.

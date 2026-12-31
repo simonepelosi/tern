@@ -1,18 +1,15 @@
 //! The Load average widget's card: what the three numbers in the bar mean on
 //! the meters' host (the focused pane's: this machine or a remote one).
 //!
-//! A load average counts the work that wants a core (running, or ready and
-//! waiting), so it only reads against the core count: the card scales
-//! everything to it.
+//! The logical CPU count gives the load averages a common reference. Load
+//! can include tasks in uninterruptible sleep on Linux, so the card shows
+//! CPU utilization separately, from the CPU sample.
 //!
-//! - The head names the machine's cores; the hero is the last minute's load
-//!   with its trend (the last minute against the last 15: rising, falling,
-//!   steady), its share of every core busy, and one plain sentence saying what
-//!   that means here (light, comfortable, busy, saturated, overloaded).
-//! - A graph of the 1-minute load over the samples the bar keeps, under a
-//!   dashed line where every core would be busy.
+//! - The last minute's load, its trend against the last 15 minutes and the load
+//!   per logical CPU.
+//! - A graph of the 1-minute load with a reference line at the CPU count.
 //! - The 1, 5 and 15-minute averages side by side, each a gauge that fills at
-//!   the core count and warns past 70%, alarms past 100%.
+//!   the CPU count, with color thresholds at 0.70× and 1.00×.
 //! - Right now: the processor's use, and the processes, threads and running
 //!   threads the scheduler juggles where the OS tells them cheaply
 //!   ([`stencil_procs::Tasks`]).
@@ -33,16 +30,19 @@ use tern_icons::Icon;
 
 use super::Card;
 use crate::{
-	view::widgets::{draw::SPAN, face::Cx},
+	view::widgets::{
+		draw::SPAN,
+		face::{Cx, logical_cpus},
+	},
 	widgets::Builtin,
 };
 
 /// The graph's box in px: the card's width less its padding, by its height.
 const GRAPH: DSize = DSize::new(272.0, 44.0);
 
-/// The share of every core busy past which a gauge warns.
+/// The load per logical CPU at which a gauge warns.
 const WARN: f64 = 0.7;
-/// The share past which it alarms: more work than cores.
+/// The higher threshold at the logical CPU count.
 const BAD: f64 = 1.0;
 
 /// The Load average widget's card.
@@ -152,7 +152,7 @@ impl Trend {
 	}
 }
 
-/// `data-level` for a share of every core busy.
+/// `data-level` for load per logical CPU.
 const fn level(share: f64) -> Option<&'static str> {
 	if share >= BAD {
 		Some("bad")
@@ -160,48 +160,6 @@ const fn level(share: f64) -> Option<&'static str> {
 		Some("warn")
 	} else {
 		None
-	}
-}
-
-/// What `load` means on `cores` cores, in a word and a sentence.
-fn verdict(load: f64, cores: usize) -> (std::borrow::Cow<'static, str>, String) {
-	let share = load / cores as f64;
-	if share < 0.25 {
-		(
-			tr!("widgets.cards_load.light"),
-			tr!(
-				"widgets.cards_load.most_of_the_cores_sit_idle",
-				cores = stencil_i18n::Arg::display(&cores),
-			),
-		)
-	} else if share < WARN {
-		let busy = (load.round() as usize).max(1);
-		(
-			tr!("widgets.cards_load.comfortable"),
-			tr!(
-				"widgets.cards_load.work_for_about_of_cores_with_room_to_spare",
-				busy = stencil_i18n::Arg::display(&busy),
-				cores = stencil_i18n::Arg::display(&cores),
-			),
-		)
-	} else if share < BAD {
-		(
-			tr!("widgets.cards_load.busy"),
-			tr!("widgets.cards_load.work_for_nearly_every_core_little_headroom_left").into_owned(),
-		)
-	} else if share < 1.5 {
-		(
-			tr!("widgets.cards_load.saturated"),
-			tr!("widgets.cards_load.more_work_than_cores_some_of_it_waits_its_turn").into_owned(),
-		)
-	} else {
-		(
-			tr!("widgets.cards_load.overloaded"),
-			tr!(
-				"widgets.cards_load.the_work_the_cores_can_run_everything_slows_down",
-				share = format!("{:.1}", share),
-			),
-		)
 	}
 }
 
@@ -231,7 +189,7 @@ fn grouped(n: u32) -> String {
 
 /// The graph of `history` (1-minute loads, oldest first, the newest on the
 /// right edge, [`SPAN`] samples across) on `cores` cores: its line and area
-/// paths, and the y (px) of the line where every core is busy. The scale
+/// paths, and the y (px) of the line at the logical CPU count. The scale
 /// tops out a little above the cores or the busiest sample.
 fn graph(history: &[f64], cores: usize) -> (String, String, f64) {
 	let DSize { w, h } = GRAPH;
@@ -274,11 +232,7 @@ impl Card for LoadCard {
 					<span class="wgc-title">{tr!("widgets.cards_load.load_average")}</span>
 					<span class="wgc-meta">
 						if let Model::Ready(r) = model {
-							{if r.cores == 1 {
-								tr!("widgets.cards_load.label_1_core").into_owned()
-							} else {
-								tr!("widgets.cards_load.cores", value = stencil_i18n::Arg::display(&r.cores))
-							}}
+							{logical_cpus(r.cores)}
 						}
 					</span>
 				</div>
@@ -294,7 +248,6 @@ impl Card for LoadCard {
 					<div class="wgc-sec" memo={(r.load, r.cores)}>
 						<div class="wgc-sh">
 							<span>{tr!("widgets.cards_load.averages")}</span>
-							<span class="wgc-load-span">{tr!("widgets.cards_load.full_at", value = stencil_i18n::Arg::display(&r.cores))}</span>
 						</div>
 						<div class="wgc-load-avgs">
 							for (label, load) in ["1 min", "5 min", "15 min"].into_iter().zip(r.load), key = label {
@@ -304,7 +257,7 @@ impl Card for LoadCard {
 									<span class="wgc-meter">
 										<span class="wgc-fill" style:--v={(load / r.cores as f64).min(1.0)}/>
 									</span>
-									<span class="wgc-load-ap">{format!("{:.0}%", load / r.cores as f64 * 100.0)}</span>
+									<span class="wgc-load-ap">{format!("{:.2}×", load / r.cores as f64)}</span>
 								</div>
 							}
 						</div>
@@ -368,7 +321,6 @@ fn hero(doc: &mut Document, parent: NodeId, r: &Ready) -> NodeId {
 		Trend::Steady => Icon::ArrowRight,
 		Trend::Rising | Trend::Falling => Icon::ArrowDiag,
 	};
-	let (word, sentence) = verdict(one, r.cores);
 	let num = figure(one);
 	let title = tr!(
 		"widgets.cards_load.the_last_minute_averages_the_last_15_minutes",
@@ -385,9 +337,11 @@ fn hero(doc: &mut Document, parent: NodeId, r: &Ready) -> NodeId {
 					<span class="wgc-load-tico" aria-hidden="true"><i:{icon}/></span>
 					<span>{trend.word()}</span>
 				</span>
-				<span class="wgc-cap">{tr!("widgets.cards_load.of_capacity", value = format!("{:.0}", share * 100.0))}</span>
+				<span class="wgc-cap">{tr!("widgets.cards_load.per_cpu", value = format!("{share:.2}"))}</span>
 			</div>
-			<p class="wgc-load-say"><span class="wgc-load-word">{word}</span>" "<span>{sentence}</span></p>
+			<p class="wgc-load-say">
+				<span>{tr!("widgets.cards_load.one_times")}</span>
+			</p>
 		</div>
 	)
 }
@@ -407,7 +361,7 @@ fn history(doc: &mut Document, parent: NodeId, r: &Ready) -> NodeId {
 				<path class="wgc-load-line" d={line} fill="none" stroke="currentColor" stroke-width="1.4"
 					stroke-linecap="round" stroke-linejoin="round"/>
 			</svg>
-			<span class="wgc-load-fl" style:top={label}>{tr!("widgets.cards_load.all_cores_busy")}</span>
+			<span class="wgc-load-fl" style:top={label}>{format!("1× = {}", r.cores)}</span>
 		</div>
 	)
 }

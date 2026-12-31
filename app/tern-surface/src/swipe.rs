@@ -72,7 +72,7 @@ const SETTLE_MS: f64 = 1500.0;
 
 /// A side a node is thrown toward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
+pub enum Side {
 	Left,
 	Right,
 	Up,
@@ -131,6 +131,62 @@ impl Sides {
 	}
 }
 
+/// A pointer's drag: where it began, where it is and how fast it goes.
+#[derive(Clone, Copy, Debug)]
+pub struct Track {
+	/// Where the press was (window px).
+	press: Vec2,
+	/// Where the pointer is (window px).
+	at:    Vec2,
+	/// When it last moved (document ms).
+	moved: f64,
+	/// Its velocity (window px per ms).
+	speed: Vec2,
+}
+
+impl Track {
+	/// A press at `at` (window px), `now` (document ms).
+	pub const fn new(at: Vec2, now: f64) -> Self {
+		Self { press: at, at, moved: now, speed: Vec2::ZERO }
+	}
+
+	/// The pointer moved to `at`.
+	pub fn follow(&mut self, at: Vec2, now: f64) {
+		let dt = now - self.moved;
+		if dt > 0.0 {
+			#[expect(clippy::cast_possible_truncation, reason = "a frame's ms")]
+			let v = (at - self.at) / dt as f32;
+			// A pause forgets the speed before it; quick moves blend in.
+			self.speed = if dt > FLICK_MS {
+				v
+			} else {
+				self.speed * 0.3 + v * 0.7
+			};
+			self.moved = now;
+		}
+		self.at = at;
+	}
+
+	/// The drag so far (window px).
+	pub fn drag(&self) -> Vec2 {
+		self.at - self.press
+	}
+
+	/// The speed a release at `now` has: none after a pause.
+	pub fn release(&self, now: f64) -> Vec2 {
+		if now - self.moved > FLICK_MS {
+			Vec2::ZERO
+		} else {
+			self.speed
+		}
+	}
+}
+
+/// The throw's threshold (window px) over a box `len` long.
+pub fn reach(len: f32) -> f32 {
+	(len * THRESHOLD_SHARE).clamp(THRESHOLD_MIN, THRESHOLD_MAX)
+}
+
 /// The view's nodes with `actions.swipe`, the one dragged, the one thrown.
 #[derive(Default)]
 pub struct Swipes {
@@ -154,14 +210,8 @@ struct Held {
 	pointer: u32,
 	/// A finger's.
 	touch:   bool,
-	/// Where the press was (window px).
-	press:   Vec2,
-	/// Where the pointer is (window px).
-	at:      Vec2,
-	/// When it last moved (document ms).
-	moved:   f64,
-	/// Its velocity (window px per ms).
-	speed:   Vec2,
+	/// Its drag.
+	track:   Track,
 	/// The throw's threshold on each axis (window px).
 	reach:   Vec2,
 	/// The node's width (window px), for its tilt.
@@ -175,7 +225,7 @@ struct Held {
 impl Held {
 	/// The drag so far (window px).
 	fn drag(&self) -> Vec2 {
-		self.at - self.press
+		self.track.drag()
 	}
 
 	/// The drag over the threshold, on each axis.
@@ -304,17 +354,12 @@ fn press(st: &mut State, ui: &mut Document, id: &str, ev: &Event) {
 		}
 	}
 	let r = ui.rect(el).raw();
-	let reach = |len: f32| (len * THRESHOLD_SHARE).clamp(THRESHOLD_MIN, THRESHOLD_MAX);
-	let at = Vec2::new(ev.x, ev.y);
 	st.chrome.swipe.held = Some(Held {
 		id: id.to_owned(),
 		el,
 		pointer: ev.pointer.id,
 		touch: ev.pointer.kind == PointerType::Touch,
-		press: at,
-		at,
-		moved: ui.now,
-		speed: Vec2::ZERO,
+		track: Track::new(Vec2::new(ev.x, ev.y), ui.now),
 		reach: Vec2::new(reach(r.w), reach(r.h)),
 		width: r.w,
 		follows: false,
@@ -334,20 +379,7 @@ fn follow(st: &mut State, ui: &mut Document, id: &str, ev: &mut Event) {
 	else {
 		return;
 	};
-	let at = Vec2::new(ev.x, ev.y);
-	let dt = now - h.moved;
-	if dt > 0.0 {
-		#[expect(clippy::cast_possible_truncation, reason = "a frame's ms")]
-		let v = (at - h.at) / dt as f32;
-		// A pause forgets the speed before it; quick moves blend in.
-		h.speed = if dt > FLICK_MS {
-			v
-		} else {
-			h.speed * 0.3 + v * 0.7
-		};
-		h.moved = now;
-	}
-	h.at = at;
+	h.track.follow(Vec2::new(ev.x, ev.y), now);
 	if !h.follows {
 		let dead = if h.touch { DEAD_TOUCH } else { DEAD };
 		if h.drag().length() < dead {
@@ -379,17 +411,13 @@ fn release(st: &mut State, ui: &mut Document, id: &str, ev: &mut Event) {
 	}
 	ev.prevent();
 	ev.stop();
-	let speed = if ui.now - h.moved > FLICK_MS {
-		Vec2::ZERO
-	} else {
-		h.speed
-	};
+	let speed = h.track.release(ui.now);
 	let side = st
 		.chrome
 		.swipe
 		.sides
 		.get(id)
-		.and_then(|s| thrown_toward(h.progress(), speed, s));
+		.and_then(|s| thrown_toward(h.progress(), speed, |side| s.act(side).is_some()));
 	match side {
 		Some(side) => throw(st, ui, &h, side, ev.mods),
 		None => spring(st, ui, &h),
@@ -397,10 +425,14 @@ fn release(st: &mut State, ui: &mut Document, id: &str, ev: &mut Event) {
 }
 
 /// The side a release with drag `progress` (over the threshold) and `speed`
-/// throws toward: the one furthest past the threshold with an action, else
-/// a flick's (fast that way, and a little way there) when it has one.
-fn thrown_toward(progress: Vec2, speed: Vec2, sides: &Sides) -> Option<Side> {
-	past(progress, sides).or_else(|| {
+/// throws toward: the one furthest past the threshold that `has` something
+/// there, else a flick's (fast that way, and a little way there) when it does.
+pub fn thrown_toward(
+	progress: Vec2,
+	speed: Vec2,
+	has: impl Fn(Side) -> bool + Copy,
+) -> Option<Side> {
+	past(progress, has).or_else(|| {
 		let side = if speed.x.abs() >= speed.y.abs() {
 			if speed.x < 0.0 {
 				Side::Left
@@ -413,17 +445,16 @@ fn thrown_toward(progress: Vec2, speed: Vec2, sides: &Sides) -> Option<Side> {
 			Side::Down
 		};
 		let way = side.unit();
-		(speed.dot(way) >= FLICK && progress.dot(way) >= FLICK_SHARE && sides.act(side).is_some())
-			.then_some(side)
+		(speed.dot(way) >= FLICK && progress.dot(way) >= FLICK_SHARE && has(side)).then_some(side)
 	})
 }
 
-/// The side with an action that drag `progress` is furthest past the
+/// The side `has` something on that drag `progress` is furthest past the
 /// threshold toward.
-fn past(progress: Vec2, sides: &Sides) -> Option<Side> {
+fn past(progress: Vec2, has: impl Fn(Side) -> bool) -> Option<Side> {
 	Side::ALL
 		.into_iter()
-		.filter(|&s| sides.act(s).is_some())
+		.filter(|&s| has(s))
 		.map(|s| (s, progress.dot(s.unit())))
 		.filter(|&(_, p)| p >= 1.0)
 		.max_by(|a, b| a.1.total_cmp(&b.1))
@@ -451,7 +482,12 @@ fn show(st: &mut State, ui: &mut Document) {
 		ui.style(h.el)
 			.var(side.var(), p.dot(side.unit()).clamp(0.0, 1.0));
 	}
-	let side = st.chrome.swipe.sides.get(&h.id).and_then(|s| past(p, s));
+	let side = st
+		.chrome
+		.swipe
+		.sides
+		.get(&h.id)
+		.and_then(|s| past(p, |side| s.act(side).is_some()));
 	if side != h.past {
 		h.past = side;
 		match side {
@@ -659,35 +695,39 @@ pub fn tick(ui: &mut Document, st: &mut State, now: f64) -> Option<f64> {
 mod tests {
 	use super::*;
 
-	fn sides(left: bool, right: bool, up: bool) -> Sides {
-		let act = |on: bool, a: &str| on.then(|| a.to_owned());
-		Sides([act(left, "no"), act(right, "yes"), act(up, "skip"), None])
+	fn sides(left: bool, right: bool, up: bool) -> impl Fn(Side) -> bool + Copy {
+		move |side| match side {
+			Side::Left => left,
+			Side::Right => right,
+			Side::Up => up,
+			Side::Down => false,
+		}
 	}
 
 	#[test]
 	fn a_release_throws_toward_the_side_furthest_past_its_threshold() {
 		let all = sides(true, true, true);
-		assert_eq!(thrown_toward(Vec2::new(1.2, -0.4), Vec2::ZERO, &all), Some(Side::Right));
-		assert_eq!(thrown_toward(Vec2::new(-1.0, 0.2), Vec2::ZERO, &all), Some(Side::Left));
+		assert_eq!(thrown_toward(Vec2::new(1.2, -0.4), Vec2::ZERO, all), Some(Side::Right));
+		assert_eq!(thrown_toward(Vec2::new(-1.0, 0.2), Vec2::ZERO, all), Some(Side::Left));
 		// Past both: the further wins.
-		assert_eq!(thrown_toward(Vec2::new(1.1, -1.4), Vec2::ZERO, &all), Some(Side::Up));
+		assert_eq!(thrown_toward(Vec2::new(1.1, -1.4), Vec2::ZERO, all), Some(Side::Up));
 		// Short of it, slow: home.
-		assert_eq!(thrown_toward(Vec2::new(0.9, 0.0), Vec2::ZERO, &all), None);
+		assert_eq!(thrown_toward(Vec2::new(0.9, 0.0), Vec2::ZERO, all), None);
 		// Past the threshold toward a side without an action: home.
-		assert_eq!(thrown_toward(Vec2::new(0.0, 1.3), Vec2::ZERO, &all), None);
-		assert_eq!(thrown_toward(Vec2::new(-1.3, 0.0), Vec2::ZERO, &sides(false, true, true)), None);
+		assert_eq!(thrown_toward(Vec2::new(0.0, 1.3), Vec2::ZERO, all), None);
+		assert_eq!(thrown_toward(Vec2::new(-1.3, 0.0), Vec2::ZERO, sides(false, true, true)), None);
 	}
 
 	#[test]
 	fn a_flick_throws_short_of_the_threshold_only_the_way_it_went() {
 		let all = sides(true, true, true);
 		let fast_right = Vec2::new(FLICK + 0.1, 0.0);
-		assert_eq!(thrown_toward(Vec2::new(0.3, 0.0), fast_right, &all), Some(Side::Right));
+		assert_eq!(thrown_toward(Vec2::new(0.3, 0.0), fast_right, all), Some(Side::Right));
 		// Barely moved: a flick needs some way.
-		assert_eq!(thrown_toward(Vec2::new(0.1, 0.0), fast_right, &all), None);
+		assert_eq!(thrown_toward(Vec2::new(0.1, 0.0), fast_right, all), None);
 		// Flicked back toward home: no throw.
-		assert_eq!(thrown_toward(Vec2::new(-0.5, 0.0), fast_right, &all), None);
+		assert_eq!(thrown_toward(Vec2::new(-0.5, 0.0), fast_right, all), None);
 		// Too slow.
-		assert_eq!(thrown_toward(Vec2::new(0.5, 0.0), Vec2::new(FLICK - 0.1, 0.0), &all), None);
+		assert_eq!(thrown_toward(Vec2::new(0.5, 0.0), Vec2::new(FLICK - 0.1, 0.0), all), None);
 	}
 }

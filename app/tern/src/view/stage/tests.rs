@@ -20,7 +20,25 @@ use crate::{
 };
 
 mod folds;
+mod middle;
 mod select;
+
+/// Two panes first sampled on different frames share a wake. A driver
+/// delivering it a few ms late must not halve their rate on the next tick.
+#[test]
+fn background_panes_keep_the_motion_grid_after_a_late_frame() {
+	for first in [3.0, 19.0] {
+		let mut ui = Document::new();
+		let mut pace = PanePace { capped: true, ..PanePace::default() };
+		assert!(pace.sample(first, 1, true));
+		assert!(!pace.sample(28.0, 2, true));
+		pace.wake(&mut ui);
+		assert_eq!(ui.app_wake(), Some(1000.0 / 30.0));
+		assert!(pace.sample(39.0, 3, true));
+		assert!(!pace.sample(55.0, 4, true));
+		assert!(pace.sample(1000.0 / 15.0, 5, true));
+	}
+}
 
 /// A frame at `t` ms, as a window draws it; whether it asks for another.
 fn frame_at(app: &mut Tern, t: f64) -> bool {
@@ -378,14 +396,22 @@ fn asleep_with_surface(id: &str) -> Asleep {
 	app.session.select_tab(0);
 	let pane = app.session.focus_id().expect("the first tab's pane");
 
-	let lenses = std::sync::Arc::new(tern_lens::Registry::default());
-	let config = crate::profile::config(stencil_term::Theme::default(), 1000, lenses);
-	let mut screen = stencil_term::Screen::with_config(80, 24, config.clone());
-	screen.set_surface_env(stencil_term::SurfaceEnv {
-		enabled: true,
-		..stencil_term::SurfaceEnv::default()
-	});
-	screen.feed(&chat_surface(10));
+	let (meta, archive) = frozen(id, &chat_surface(10), b"", 1);
+	fall_asleep(&mut app, pane, meta);
+	Asleep { app, pane, other, archive, client }
+}
+
+/// What a daemon shows of a sleeping pane, and its surface's archive: what
+/// `drawn` put in surface `s1`, named `id` and archived in chunks of two
+/// turns, below the text `above`, with the newest `sent` chunks along.
+fn frozen(
+	id: &str,
+	drawn: &[u8],
+	above: &[u8],
+	sent: usize,
+) -> (HibernatedMeta, stencil_term::FrozenSurfaceArchive) {
+	let mut screen = surface_screen();
+	screen.feed(drawn);
 	let surface = screen
 		.surfaces()
 		.iter()
@@ -399,30 +425,40 @@ fn asleep_with_surface(id: &str) -> Asleep {
 	)
 	.expect("a main region");
 	id.clone_into(&mut archive.header.surface_id);
-	assert!(archive.header.chunks.len() > 1, "chunks stay out of the window");
-	let newest = archive.header.chunks.last().expect("chunks").index;
+	assert!(archive.header.chunks.len() > 1, "the transcript is paged");
+	let cold = archive.header.chunks.len().saturating_sub(sent);
+	let loaded: Vec<u32> = archive.header.chunks[cold..]
+		.iter()
+		.map(|chunk| chunk.index)
+		.collect();
+	let chunks: Vec<_> = loaded
+		.iter()
+		.map(|&at| archive.decode_chunk(at).unwrap())
+		.collect();
 	// As on the daemon, the saved terminal already contains the frozen
 	// document. The window restores paging information, not a second copy.
-	let mut tail = stencil_term::Screen::with_config(80, 24, config);
-	tail.set_surface_env(stencil_term::SurfaceEnv {
-		enabled: true,
-		..stencil_term::SurfaceEnv::default()
-	});
+	let mut tail = surface_screen();
 	tail.feed(b"\x1b[?1004h");
-	tail.load_hibernated_surface(&archive.header, &[archive.decode_chunk(newest).unwrap()]);
+	tail.feed(above);
+	tail.load_hibernated_surface(&archive.header, &chunks);
 	let meta = HibernatedMeta {
-		title:            String::from("omp"),
-		cwd:              String::new(),
-		cols:             80,
-		rows:             24,
+		title: String::from("omp"),
+		cwd: String::new(),
+		cols: 80,
+		rows: 24,
 		omp_session_file: None,
-		header:           bytes::Bytes::from(archive.encode_header()),
-		tail_screen:      tail.save().into(),
-		loaded:           vec![newest],
-		snapshot:         42,
-		mirror_gen:       1,
-		rebuilt:          false,
+		header: bytes::Bytes::from(archive.encode_header()),
+		tail_screen: tail.save().into(),
+		loaded,
+		snapshot: 42,
+		mirror_gen: 1,
+		rebuilt: false,
 	};
+	(meta, archive)
+}
+
+/// Shows `pane` asleep, as its daemon says with `meta`.
+fn fall_asleep(app: &mut Tern, pane: u64, meta: HibernatedMeta) {
 	let p = app.session.pane_mut(pane).expect("the pane");
 	p.term = None;
 	p.ended = None;
@@ -430,10 +466,9 @@ fn asleep_with_surface(id: &str) -> Asleep {
 	p.waking = false;
 	p.hibernate_meta = Some(meta);
 	app.render();
-	deliver(&mut app);
-	frame_at(&mut app, 8.33);
-	deliver(&mut app);
-	Asleep { app, pane, other, archive, client }
+	deliver(app);
+	frame_at(app, 8.33);
+	deliver(app);
 }
 
 /// A memory warning drops the views of the panes the last sync did not lay
@@ -1280,8 +1315,8 @@ fn drained(app: &Tern, root: NodeId) -> Option<f32> {
 }
 
 /// A sleeping pane drains to grey; woken, with what resumes named on its
-/// card, a circle of it in colour grows from the middle; back, the circle
-/// opens to the corners from where it stood.
+/// card, a circle of it in colour grows from the middle; back, it is whole
+/// in the next frame, its card gone, with no motion left to sit through.
 #[test]
 fn a_sleeping_pane_drains_to_grey_and_floods_back_as_it_wakes() {
 	let Asleep { mut app, pane, client, .. } = asleep();
@@ -1303,10 +1338,21 @@ fn a_sleeping_pane_drains_to_grey_and_floods_back_as_it_wakes() {
 	woke(&mut app, &client, pane);
 	frame_at(&mut app, 2016.66);
 	assert!(!has(&app, "waking") && !has(&app, "asleep"), "awake");
-	let opening = drained(&app, root).expect("opening");
-	assert!(opening >= grown - 1e-3 && opening < 1.0, "opens from where it stood: {opening}");
-	frame_at(&mut app, 2500.0);
-	assert_eq!(drained(&app, root), None, "open");
+	assert_eq!(drained(&app, root), None, "whole at once");
+	let card = app
+		.ui
+		.query_all(".tn-resume")
+		.expect("a selector")
+		.into_iter()
+		.find(|&el| app.ui.ancestors(el).any(|a| a == root))
+		.expect("its card");
+	let shown = app
+		.ui
+		.node(card)
+		.style()
+		.computed
+		.get(stencil_ui::css::Property::Opacity);
+	assert_eq!(*shown, stencil_ui::css::Value::Number(0.0), "no card over the chat");
 }
 /// Whether pane `id` wakes ([`Pane::waking`]).
 fn waking(app: &Tern, id: u64) -> bool {
@@ -1706,6 +1752,109 @@ fn typing_in_a_hibernated_composer_updates_locally_and_respects_wake_on_type() {
 	assert!(composer::insert(&mut app, "x"), "the composer takes the text");
 	assert_eq!(draft(&app, pane), Some("x"), "the draft is edited here");
 	assert!(waking(&app, pane), "the first keystroke wakes it");
+}
+
+/// With Wake on focus a sleeping pane wakes once it has stayed in sight, not
+/// when passed through, behind an unfocused window, put to sleep in sight or
+/// after a failed wake; without it, staying never wakes it.
+#[test]
+fn a_hibernated_pane_wakes_on_focus_only_after_a_stay() {
+	let Asleep { mut app, pane, .. } = asleep();
+	let show = |app: &mut Tern, tab: usize, at: f64| {
+		app.session.select_tab(tab);
+		app.render();
+		frame_at(app, at);
+	};
+	frame_at(&mut app, 1_500.0);
+	assert!(!waking(&app, pane), "off by default");
+
+	app.session.settings.hibernate.wake_on_focus = true;
+	show(&mut app, 1, 1_600.0);
+	show(&mut app, 0, 1_700.0);
+	frame_at(&mut app, 2_500.0);
+	show(&mut app, 1, 2_600.0);
+	frame_at(&mut app, 4_000.0);
+	assert!(!waking(&app, pane), "passing through leaves it asleep");
+
+	show(&mut app, 0, 4_100.0);
+	stencil_window::Doc::window_focus(&mut app, false);
+	frame_at(&mut app, 6_000.0);
+	assert!(!waking(&app, pane), "a window in the background does not count");
+
+	stencil_window::Doc::window_focus(&mut app, true);
+	frame_at(&mut app, 6_100.0);
+	assert!(!waking(&app, pane), "coming back starts the wait over");
+	frame_at(&mut app, 7_200.0);
+	assert!(waking(&app, pane), "a stay wakes it");
+
+	let sleeps = |app: &mut Tern, asleep: bool, error: Option<String>| {
+		let p = app.session.pane_mut(pane).expect("the pane");
+		(p.instance, p.hibernated, p.waking, p.wake_error) = (1, asleep, false, error);
+	};
+	show(&mut app, 1, 7_300.0);
+	sleeps(&mut app, true, Some(String::from("gone")));
+	show(&mut app, 0, 7_400.0);
+	frame_at(&mut app, 8_600.0);
+	assert!(!waking(&app, pane), "a failed wake is not tried again");
+
+	show(&mut app, 1, 8_700.0);
+	sleeps(&mut app, false, None);
+	show(&mut app, 0, 8_800.0);
+	sleeps(&mut app, true, None);
+	frame_at(&mut app, 10_000.0);
+	assert!(!waking(&app, pane), "put to sleep in sight, it stays asleep");
+}
+
+#[test]
+fn shift_return_in_a_hibernated_composer_continues_a_numbered_list() {
+	use super::super::composer;
+
+	let Asleep { mut app, pane, .. } = asleep();
+	app.session.settings.hibernate.wake_on_type = false;
+	let shift_return = KeyPress::new(Key::Enter, Modifiers { shift: true, ..Modifiers::default() });
+	assert!(composer::insert(&mut app, "Do:"));
+	assert!(composer::key(&mut app, &shift_return));
+	assert!(composer::insert(&mut app, "1. one"));
+	assert!(composer::key(&mut app, &shift_return));
+	assert_eq!(draft(&app, pane), Some("Do:\n1. one\n2. "));
+	assert!(composer::key(&mut app, &shift_return));
+	assert_eq!(draft(&app, pane), Some("Do:\n1. one\n"));
+
+	// ⌥⏎ breaks the line and no more.
+	let option_return = KeyPress::new(Key::Enter, Modifiers { alt: true, ..Modifiers::default() });
+	assert!(composer::insert(&mut app, "1. two"));
+	assert!(composer::key(&mut app, &option_return));
+	assert_eq!(draft(&app, pane), Some("Do:\n1. one\n1. two\n"));
+}
+
+/// A user's ⇧⏎ keybind runs in a sleeping pane too, leaving its draft alone.
+#[test]
+fn a_shift_return_keybind_runs_over_a_hibernated_composer() {
+	use super::super::{composer, keymap, keys};
+	use crate::settings::Binding;
+
+	let Asleep { mut app, pane, .. } = asleep();
+	app.session.settings.hibernate.wake_on_type = false;
+	assert!(composer::insert(&mut app, "1. one"));
+	let action = Binding::One("new_tab".into());
+	app.session
+		.settings
+		.keybinds
+		.insert("shift+enter".into(), action);
+	let errors = keymap::apply(&app.session.settings, app.plugins.keys());
+	assert!(errors.is_empty(), "{errors:?}");
+	keys::publish(&mut app);
+	let tabs = app.session.tabs.len();
+	app.ui.handle_input(InputEvent::KeyDown {
+		key:      Key::Enter,
+		mods:     Modifiers { shift: true, ..Modifiers::default() },
+		physical: Default::default(),
+		repeat:   false,
+	});
+	app.stage.reclaim_terms(&mut app.session);
+	app.drain_deferred();
+	assert_eq!(app.session.tabs.len(), tabs + 1, "the keybind's action ran");
+	assert_eq!(draft(&app, pane), Some("1. one"));
 }
 
 #[test]
@@ -2222,17 +2371,22 @@ fn captured_events(bytes: &[u8]) -> Vec<serde_json::Value> {
 		.collect()
 }
 
-#[test]
-fn a_failed_plugin_restart_does_not_leave_an_interactive_looking_mirror() {
-	let Asleep { mut app, other, client, .. } = asleep();
-	let block = app.session.pane_mut(other).unwrap();
-	block.plugin = Some(crate::session::PluginPane {
+/// A plugin's block.
+fn counter_block() -> crate::session::PluginPane {
+	crate::session::PluginPane {
 		kind:       String::from("hello.counter"),
 		args:       Vec::new(),
 		title:      String::from("Counter"),
 		icon:       String::from("puzzle"),
 		fullscreen: false,
-	});
+	}
+}
+
+#[test]
+fn a_failed_plugin_restart_does_not_leave_an_interactive_looking_mirror() {
+	let Asleep { mut app, other, client, .. } = asleep();
+	let block = app.session.pane_mut(other).unwrap();
+	block.plugin = Some(counter_block());
 	let (term, _rx) = capture_terminal(stencil_term::Screen::new(80, 24));
 	block.term = Some(term);
 	app.session.restart(other);
@@ -2778,6 +2932,35 @@ fn wake_preserves_a_multiline_draft_and_non_ascii_caret() {
 	let edit = events.iter().find(|e| e["ev"] == "edit").unwrap();
 	assert_eq!(edit["cursor"], 5);
 	assert_eq!(edit["text"], text);
+}
+
+/// A caption held with its picture while the chat wakes is bracketed as the
+/// woken program asks, never a second paste event.
+#[test]
+fn wake_types_a_held_caption_as_its_program_takes_it() {
+	use super::super::composer;
+	for (modes, caption) in [("\x1b[?2004h\x1b[?5522h", "\x1b[200~look\x1b[201~"), ("", "look")] {
+		let Asleep { mut app, pane, .. } = asleep();
+		let file = omp_chat(&mut app, pane);
+		assert!(composer::insert(&mut app, "unfinished"));
+		app.session
+			.paste_into(pane, "", vec![("image/png".into(), vec![0x89, b'P'])]);
+		app.session.paste_caption(pane, "look");
+		let mut screen = replacement_chat(&file);
+		screen.feed(modes.as_bytes());
+		let (term, rx) = capture_terminal(screen);
+		let p = app.session.pane_mut(pane).unwrap();
+		p.waking = false;
+		p.hibernated = false;
+		p.hibernate_meta = None;
+		p.install_mirror(term);
+		app.session.poll();
+		let bytes: Vec<u8> = rx.drain().flatten().collect();
+		let received = std::str::from_utf8(&bytes).unwrap();
+		let draft = received.find("unfinished");
+		assert!(draft.is_some() && draft < received.find(caption), "{received:?}");
+		assert_eq!(received.contains("\x1b[200~"), !modes.is_empty(), "{received:?}");
+	}
 }
 
 #[test]
@@ -3338,6 +3521,224 @@ fn a_full_screen_terminal_fits_the_visible_width_while_files_slides() {
 	assert_eq!(fitted(&app), wide);
 }
 
+/// A window `size` large with a terminal that the software keyboard slides
+/// over, and what its program is told.
+struct Slide {
+	app:  Tern,
+	id:   u64,
+	told: flume::Receiver<u16>,
+	now:  f64,
+}
+
+impl Slide {
+	/// `drawn`: what the program wrote so far.
+	fn new(size: [f32; 2], drawn: &[u8]) -> Self {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(size[0], size[1], 1.0);
+		let (id, told) = Self::program(&mut app, drawn);
+		let mut slide = Self { app, id, told, now: 0.0 };
+		slide.rest();
+		slide
+	}
+
+	/// Runs a program that wrote `drawn` in the focused pane, its terminal as
+	/// large as another device left it: the pane, and the rows it is told.
+	fn program(app: &mut Tern, drawn: &[u8]) -> (u64, flume::Receiver<u16>) {
+		struct Program(flume::Sender<u16>);
+		impl stencil_term::Link for Program {
+			fn write(&mut self, _: &[u8]) {}
+
+			fn resize(&mut self, _: u16, rows: u16, _: u16, _: u16) {
+				let _ = self.0.send(rows);
+			}
+
+			fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+			fn exit_status(&mut self) -> Option<i32> {
+				None
+			}
+
+			fn clear(&mut self) {}
+		}
+
+		let id = app.session.focus_id().unwrap();
+		let mut screen = stencil_term::Screen::new(80, 24);
+		screen.feed(drawn);
+		let (tx, told) = flume::unbounded();
+		let inbox = stencil_term::Inbox::new();
+		let term = stencil_term::Terminal::remote(screen, Program(tx), &inbox);
+		app.session.pane_mut(id).unwrap().term = Some(term);
+		(id, told)
+	}
+
+	fn frame(&mut self, ms: f64) -> u16 {
+		self.app.render();
+		self.now += ms;
+		frame_at(&mut self.app, self.now);
+		let pane = self.app.session.pane(self.id).unwrap();
+		pane.term.as_ref().unwrap().screen().rows()
+	}
+
+	/// Lets everything in motion land; the terminal's rows.
+	fn rest(&mut self) -> u16 {
+		for _ in 0..4 {
+			self.frame(1000.0);
+		}
+		self.frame(1000.0)
+	}
+
+	/// The terminal's height (px).
+	fn height(&self) -> f32 {
+		let handle = self.app.stage.grid_handle(self.id).unwrap();
+		self.app.ui.box_size(handle.root()).h
+	}
+
+	/// The terminal's rows in windows of `heights`, a frame each, and once
+	/// the keyboard has landed; then the rows its program was told.
+	fn through<const N: usize>(&mut self, heights: [f32; N]) -> (Vec<u16>, Vec<u16>) {
+		self.told.drain().for_each(drop);
+		let width = self.app.ui.viewport.w;
+		self.app.stage.follow_keyboard(true);
+		let mut rows = Vec::new();
+		for height in heights {
+			self.app.ui.set_viewport(width, height, 1.0);
+			rows.push(self.frame(8.0));
+		}
+		self.app.stage.follow_keyboard(false);
+		self.frame(8.0);
+		rows.push(self.frame(8.0));
+		(rows, self.told.drain().collect())
+	}
+}
+
+/// As the keyboard slides, every size lasts a frame. A terminal keeps its own
+/// until the last one, and that is the one its program hears of: at once, or
+/// for a shell at its prompt once it has held.
+#[test]
+fn a_program_hears_of_one_size_as_the_keyboard_slides() {
+	let prompt = b"\x1b]133;A\x07$ \x1b]133;B\x07".as_slice();
+	for (drawn, holds) in [(b"output".as_slice(), false), (b"\x1b[?1049h", false), (prompt, true)] {
+		let [tall, mid, short] = [800.0, 700.0, 500.0].map(|h| Slide::new([1280.0, h], drawn).rest());
+		let mut slide = Slide::new([1280.0, 800.0], drawn);
+		let mut told = |from: u16, heights: [f32; 4], to: u16| {
+			let (rows, mut told) = slide.through(heights);
+			assert_eq!(rows, [from, from, from, from, to]);
+			if holds {
+				assert_eq!(told, [0; 0], "told before the size held");
+				slide.frame(200.0);
+				told = slide.told.drain().collect();
+			}
+			told
+		};
+		assert_eq!(told(tall, [800.0, 700.0, 600.0, 700.0], mid), [mid]);
+		assert_eq!(told(mid, [700.0, 600.0, 550.0, 500.0], short), [short]);
+		// Turned around on the way.
+		assert_eq!(told(short, [500.0, 600.0, 550.0, 500.0], short), [0; 0]);
+		assert_eq!(told(short, [500.0, 600.0, 700.0, 800.0], tall), [tall]);
+	}
+}
+
+/// A terminal floating in a corner keeps its height as the window's changes,
+/// and so its rows.
+#[test]
+fn a_sliding_keyboard_leaves_a_floating_terminal_alone() {
+	let mut slide = Slide::new([1280.0, 800.0], b"");
+	slide.app.session.split(crate::layout::Axis::Row);
+	let corner = Some(crate::layout::Corner::TopRight);
+	assert!(slide.app.session.float(slide.id, None, corner));
+	let (rows, height) = (slide.rest(), slide.height());
+	for heights in [[800.0, 750.0, 700.0, 650.0], [650.0, 700.0, 750.0, 800.0]] {
+		assert_eq!(slide.through(heights), (vec![rows; 5], vec![]));
+		assert_eq!(slide.height(), height, "it changed with the window");
+	}
+}
+
+/// One as tall as its share of the window allows gets shorter with it, once
+/// the stage has fitted. Its program hears of the last height alone, also when
+/// that one comes as the keyboard lands.
+#[test]
+fn a_landing_keyboard_gives_a_tall_floating_terminal_one_size() {
+	let mut slide = Slide::new([1280.0, 800.0], b"");
+	slide.app.session.split(crate::layout::Axis::Row);
+	let corner = Some(crate::layout::Corner::TopRight);
+	assert!(slide.app.session.float(slide.id, None, corner));
+	let tab = slide.app.session.tab_of(slide.id).unwrap();
+	slide.app.session.tabs[tab].pips[0].size.h = 2000.0;
+	let tall = slide.rest();
+	slide.told.drain().for_each(drop);
+	slide.app.stage.follow_keyboard(true);
+	for height in [800.0, 700.0, 600.0] {
+		slide.app.ui.set_viewport(1280.0, height, 1.0);
+		assert_eq!(slide.frame(8.0), tall);
+	}
+	slide.app.stage.follow_keyboard(false);
+	slide.app.ui.set_viewport(1280.0, 500.0, 1.0);
+	let short = slide.rest();
+	assert!(short < tall, "the window's height did not reach it");
+	assert_eq!(slide.told.drain().collect::<Vec<_>>(), [short]);
+}
+
+/// Below 520 px, as the keyboard leaves a phone, the title bar slims by 8 px:
+/// the terminal does not lose or gain what the window does.
+#[test]
+fn a_program_hears_of_one_size_as_the_phones_title_bar_slims() {
+	// One of three heights 6 px apart has a row's edge within those 8 px.
+	for full in [700.0, 706.0, 712.0] {
+		let mut slide = Slide::new([390.0, full], b"");
+		crate::view::phone::Script::Phone(None)
+			.run(&mut slide.app)
+			.unwrap();
+		let (tall, height) = (slide.rest(), slide.height());
+		let (rows, told) = slide.through([full, 600.0, 519.0, 440.0]);
+		assert_eq!(told, [rows[4]]);
+		assert_eq!(slide.rest(), rows[4]);
+		assert_eq!(height - slide.height(), full - 440.0 - 8.0);
+		let (rows, told) = slide.through([440.0, 519.0, 600.0, full]);
+		assert_eq!((rows[4], told), (tall, vec![tall]));
+		assert_eq!((slide.rest(), slide.height()), (tall, height));
+	}
+}
+
+/// A terminal first shown as the keyboard slides has no size to keep. Its grid
+/// has no cell yet, or one from when the corner card showed it, with the
+/// terminal still as large as another device left it. It takes the window's
+/// size in its first frame, and then the one the keyboard lands at.
+#[test]
+fn a_terminal_first_shown_as_the_keyboard_slides_takes_a_size_at_once() {
+	let phone = |height: f32| {
+		let mut slide = Slide::new([390.0, height], b"");
+		crate::view::phone::Script::Phone(None)
+			.run(&mut slide.app)
+			.unwrap();
+		slide.app.session.new_tab();
+		(slide.id, slide.told) = Slide::program(&mut slide.app, b"");
+		slide
+	};
+	let [first, last] = [700.0, 540.0].map(|height| phone(height).rest());
+	for watched in [false, true] {
+		let mut slide = phone(800.0);
+		slide.app.session.select_tab(0);
+		slide.rest();
+		if watched {
+			crate::view::phone_watch::watch(&mut slide.app, slide.id);
+			slide.rest();
+		}
+		let cell = slide
+			.app
+			.stage
+			.grid(&slide.app.ui, slide.id)
+			.unwrap()
+			.cell();
+		assert_eq!(cell.is_some(), watched, "the grid's cell before it shows");
+		slide.app.session.select_tab(1);
+		let (rows, told) = slide.through([700.0, 650.0, 600.0, 540.0]);
+		assert_eq!(rows, [first, first, first, first, last], "watched before: {watched}");
+		assert_eq!(told, [first, last], "watched before: {watched}");
+	}
+}
+
 /// Moving the keys from one chat to another opens the new one's composer at
 /// once and folds the old one's in the next frame: no frame restyles both. Back
 /// before that frame, the first never folds.
@@ -3833,4 +4234,1902 @@ fn grid_style_wires_windows_right_click_setting() {
 	let menu =
 		Settings { right_click: crate::settings::RightClick::ContextMenu, ..Settings::default() };
 	assert_eq!(GridStyle::of(&menu, false).options.right_click, stencil_termview::RightClick::Menu);
+
+	let copy =
+		Settings { right_click: crate::settings::RightClick::CopyOrPaste, ..Settings::default() };
+	assert_eq!(
+		GridStyle::of(&copy, false).options.right_click,
+		stencil_termview::RightClick::CopyOrPaste
+	);
+}
+
+#[test]
+fn grid_style_wires_terminal_bidi_setting() {
+	let auto = Settings::default();
+	assert_eq!(GridStyle::of(&auto, false).options.bidi, stencil_termview::BidiMode::Auto);
+	let off = Settings { terminal_bidi: crate::settings::TerminalBidi::Off, ..Settings::default() };
+	assert_eq!(GridStyle::of(&off, false).options.bidi, stencil_termview::BidiMode::Off);
+}
+
+/// A window drawing a remote host's pane, whose program left `screen`; the
+/// host's client, the pane and what reaches its program.
+#[cfg(desktop)]
+fn remote_pane(screen: stencil_term::Screen) -> (Tern, Client, u64, flume::Receiver<Vec<u8>>) {
+	remote_pane_at("me@desk", screen)
+}
+
+/// [`remote_pane`] of the host at `address`.
+#[cfg(desktop)]
+fn remote_pane_at(
+	address: &str,
+	screen: stencil_term::Screen,
+) -> (Tern, Client, u64, flume::Receiver<Vec<u8>>) {
+	let (client, _) = crate::daemon::client::recording(wire::VERSION, None);
+	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let welcome = Welcome {
+		ids:      1,
+		layout:   None,
+		identity: Identity::local(),
+		conn:     1,
+		build:    None,
+		version:  wire::VERSION,
+		plugins:  None,
+		window:   Some(String::new()),
+	};
+	app.session
+		.attach_client(address, client.clone(), welcome)
+		.expect("attaches");
+	let pane = app.session.focus_id().expect("its pane");
+	let (term, rx) = capture_terminal(screen);
+	app.session.pane_mut(pane).unwrap().term = Some(term);
+	app.render();
+	frame_at(&mut app, 0.0);
+	rx.drain().for_each(drop);
+	(app, client, pane, rx)
+}
+
+/// A screen of 200 numbered lines and "needle".
+fn numbered_screen() -> stencil_term::Screen {
+	let mut screen = stencil_term::Screen::with_config(80, 24, stencil_term::Config::default());
+	for n in 0..200 {
+		screen.feed(format!("line {n}\r\n").as_bytes());
+	}
+	screen.feed(b"needle");
+	screen
+}
+
+/// A lost host's text scrolls, selects, copies and is searched; keys and
+/// pastes reach nothing, and a Restart leaves it.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_text_scrolls_and_copies_and_takes_no_input() {
+	let mut screen = numbered_screen();
+	// The program tracked the mouse and focus.
+	screen.feed(b"\x1b[?1000h\x1b[?1004h");
+	let (mut app, client, pane, rx) = remote_pane(screen);
+	let rows = |app: &Tern| {
+		let pane = app.session.pane(pane).unwrap();
+		let term = pane.term.as_ref().or(pane.ended.as_ref());
+		term.expect("a screen").screen().rows()
+	};
+	let live = rows(&app);
+
+	client.lose();
+	app.session.poll();
+	let kept = app.session.pane(pane).unwrap().ended.as_ref();
+	let text = kept.map_or_default(|term| term.screen().scrollback_text());
+	assert!(
+		text.contains("line 0\n") && text.contains("needle"),
+		"the lost host's text stays: {text:?}"
+	);
+	app.render();
+	frame_at(&mut app, 100.0);
+	let shown = |app: &Tern| {
+		let pane = app.session.pane(pane).unwrap();
+		assert!(pane.term.is_none() && !pane.alive() && pane.exited.is_none(), "no live one");
+		pane
+			.ended
+			.as_ref()
+			.expect("its text stays")
+			.screen()
+			.display_offset()
+	};
+	assert_eq!(shown(&app), 0);
+	let root = app.stage.pane_root(pane).expect("its view");
+	assert!(app.ui.has_class(root, "kept"));
+	frame_at(&mut app, 150.0);
+	let kept = rows(&app);
+	assert!(kept < live, "its last rows stay in sight below the card: {kept} of {live}");
+
+	Command::ScrollTop.run(&mut app);
+	frame_at(&mut app, 200.0);
+	let top = shown(&app);
+	assert!(top > 100, "it scrolls: {top}");
+
+	// The grid's own handlers borrow it as well.
+	app.stage.lend_terms(&mut app.session);
+	app.stage.reclaim_terms(&mut app.session);
+	assert_eq!(shown(&app), top);
+
+	let kept = app.session.pane_mut(pane).unwrap().ended.as_mut().unwrap();
+	kept.write(b"typed");
+	kept.paste("pasted", Vec::new());
+	let _ = kept.focus(true);
+	assert!(!kept.screen().mouse_reporting(), "a drag selects");
+	assert!(kept.screen_mut().select_all());
+	let text = kept.screen().selection_text().expect("selected");
+	assert!(text.contains("line 0\n") && text.contains("needle"), "{text}");
+	assert!(crate::view::keys::copy(&mut app, pane), "it copies");
+	let sent: Vec<u8> = rx.drain().flatten().collect();
+	assert!(!sent.windows(5).any(|w| w == b"typed" || w == b"paste"), "input goes nowhere");
+
+	crate::view::find::open(&mut app);
+	crate::view::find::set_query(&mut app, "needle");
+	let missed = |app: &Tern| !app.ui.query_all(".tn-find.none").unwrap().is_empty();
+	assert!(!missed(&app), "it is found");
+	crate::view::find::set_query(&mut app, "nowhere to be found");
+	assert!(missed(&app));
+	crate::view::find::close(&mut app);
+
+	app.session.restart(pane);
+	shown(&app);
+}
+
+/// Presses `key` where focus is, as a window's turn does.
+fn press_in_window(app: &mut Tern, key: Key, mods: Modifiers) {
+	super::super::keys::publish(app);
+	app.stage.lend_terms(&mut app.session);
+	app.ui.handle_input(InputEvent::KeyDown {
+		key,
+		mods,
+		repeat: false,
+		physical: Default::default(),
+	});
+	app.stage.reclaim_terms(&mut app.session);
+	deliver(app);
+}
+
+/// ↵ in a lost host's text connects the host again, as its card's Retry says;
+/// any other key leaves the host lost.
+#[cfg(desktop)]
+#[test]
+fn enter_in_a_lost_hosts_text_connects_the_host_again() {
+	use crate::session::hosts::{HostState, host_of};
+
+	let config = tempfile::tempdir().expect("config dir");
+	// SAFETY: nextest runs each test in its own process.
+	unsafe { std::env::set_var(crate::settings::CONFIG_DIR_ENV, config.path()) };
+	// Nothing listens there.
+	let (mut app, client, pane, _rx) = remote_pane_at("me@127.0.0.1:1", numbered_screen());
+	client.lose();
+	app.session.poll();
+	app.render();
+	frame_at(&mut app, 100.0);
+	let input = app.stage.grid(&app.ui, pane).unwrap().input();
+	app.ui.focus(input);
+	let state_after = |app: &mut Tern, key| {
+		press_in_window(app, key, Modifiers::default());
+		app.session.host(host_of(pane)).unwrap().link.state.clone()
+	};
+	let typed = state_after(&mut app, Key::Char('z'));
+	assert!(matches!(typed, HostState::Failed(_)), "{typed:?}");
+	assert_eq!(state_after(&mut app, Key::Enter), HostState::Connecting);
+	assert!(app.session.pane(pane).unwrap().ended.is_some(), "its text stays meanwhile");
+}
+
+/// ↵ in the find bar over a lost host's text only steps through the matches,
+/// as ⌘G does; once the bar is closed, ↵ in the pane connects the host again.
+#[cfg(desktop)]
+#[test]
+fn enter_in_find_steps_a_lost_hosts_text_and_leaves_the_host_lost() {
+	use crate::{
+		session::hosts::{HostState, host_of},
+		view::find,
+	};
+
+	let config = tempfile::tempdir().expect("config dir");
+	// SAFETY: nextest runs each test in its own process.
+	unsafe { std::env::set_var(crate::settings::CONFIG_DIR_ENV, config.path()) };
+	// Nothing listens there.
+	let (mut app, client, pane, _rx) = remote_pane_at("me@127.0.0.1:1", numbered_screen());
+	client.lose();
+	app.session.poll();
+	app.render();
+	frame_at(&mut app, 100.0);
+	let state = |app: &Tern| app.session.host(host_of(pane)).unwrap().link.state.clone();
+	let current = |app: &Tern| find::state(app).expect("find is open").2.expect("a match");
+
+	find::open(&mut app);
+	find::set_query(&mut app, "line 1");
+	assert!(find::has_focus(&app));
+	let first = current(&app);
+	press_in_window(&mut app, Key::Enter, Modifiers::default());
+	let second = current(&app);
+	assert_ne!(second, first, "↵ steps");
+	assert!(matches!(state(&app), HostState::Failed(_)), "{:?}", state(&app));
+	press_in_window(&mut app, Key::Char('g'), Modifiers { primary: true, ..Modifiers::default() });
+	assert_ne!(current(&app), second, "⌘G steps");
+	assert!(matches!(state(&app), HostState::Failed(_)), "{:?}", state(&app));
+
+	find::close(&mut app);
+	press_in_window(&mut app, Key::Enter, Modifiers::default());
+	assert_eq!(state(&app), HostState::Connecting);
+}
+
+/// ↵ in the find bar or another text field leaves an exited shell as it is;
+/// back in the pane, it restarts the shell.
+#[test]
+fn enter_in_a_field_leaves_an_exited_shell() {
+	use crate::view::find;
+
+	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	app.render();
+	let id = app.session.focus_id().expect("a pane");
+	let (term, _rx) = capture_terminal(numbered_screen());
+	app.session.pane_mut(id).unwrap().term = Some(term);
+	app.render();
+	frame_at(&mut app, 0.0);
+	let pane = app.session.pane_mut(id).unwrap();
+	pane.ended = pane.term.take();
+	pane.exited = Some(1);
+	app.render();
+	let exited = |app: &Tern| app.session.pane(id).unwrap().exited;
+
+	find::open(&mut app);
+	find::set_query(&mut app, "needle");
+	assert!(find::has_focus(&app));
+	press_in_window(&mut app, Key::Enter, Modifiers::default());
+	assert_eq!(exited(&app), Some(1), "find keeps ↵");
+	find::close(&mut app);
+
+	let field = app.ui.create(stencil_ui::Tag::Input);
+	let body = app.ui.body();
+	app.ui.append(body, field);
+	app.ui.focus(field);
+	press_in_window(&mut app, Key::Enter, Modifiers::default());
+	assert_eq!(exited(&app), Some(1), "a field keeps ↵");
+
+	// Tern's code and Markdown editors are no form fields.
+	let editor = app.ui.create(stencil_ui::Tag::Div);
+	app.ui.set_attr(editor, "tabindex", "0");
+	app.ui.append(body, editor);
+	let context = stencil_ui::EditContext { multiline: true, read_only: false };
+	app.ui.set_edit_context(editor, Some(context));
+	app.ui.focus(editor);
+	assert_eq!(app.ui.focused(), Some(editor));
+	press_in_window(&mut app, Key::Enter, Modifiers::default());
+	assert_eq!(exited(&app), Some(1), "an editor keeps ↵");
+	app.ui.remove(editor);
+	app.ui.focus(field);
+
+	// Its ↵ closes the field, which gives the pane focus before the window
+	// runs the key.
+	app.ui
+		.on_event(field, stencil_ui::EventKind::KeyDown, move |doc, _| {
+			crate::view::defer(doc, move |app| {
+				app.ui.remove(field);
+				focus_grid(app);
+			});
+		});
+	press_in_window(&mut app, Key::Enter, Modifiers::default());
+	assert!(!app.ui.contains(field));
+	assert_eq!(exited(&app), Some(1), "a closed field's ↵ is not the pane's");
+
+	press_in_window(&mut app, Key::Enter, Modifiers::default());
+	assert_eq!(exited(&app), None, "↵ in the pane restarts it");
+}
+
+/// The room the card takes and a window made smaller cut nothing of a lost
+/// host's full-screen program: its rows scroll and rewrap.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_full_screen_program_keeps_its_last_rows() {
+	let screen = stencil_term::Screen::with_config(80, 24, stencil_term::Config::default());
+	let (mut app, client, pane, _rx) = remote_pane(screen);
+	let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+	let screen = term.screen_mut();
+	let (cols, rows) = (screen.cols(), screen.rows());
+	screen.feed(b"\x1b[?1049h");
+	for row in 1..rows {
+		screen.feed(format!("\x1b[{row};1Hrow {row}.").as_bytes());
+	}
+	let status = format!("status{:->1$}", "end", usize::from(cols) - "status".len());
+	screen.feed(format!("\x1b[{rows};1H{status}").as_bytes());
+
+	client.lose();
+	app.session.poll();
+	let mut t = 100.0;
+	for (w, h) in [(1280.0, 800.0), (800.0, 500.0)] {
+		app.ui.set_viewport(w, h, 1.0);
+		app.render();
+		for _ in 0..3 {
+			frame_at(&mut app, t);
+			t += 100.0;
+		}
+		let kept = app.session.pane(pane).unwrap().ended.as_ref().unwrap();
+		assert!(kept.screen().rows() < rows, "the text has less room");
+		let text = kept.screen().scrollback_text();
+		assert!(text.contains("row 1.\n") && text.contains(&status), "{w}x{h}: {text}");
+	}
+	let screen = |app: &Tern| {
+		let ended = app.session.pane(pane).unwrap().ended.as_ref();
+		(ended.unwrap().screen().cols(), ended.unwrap().screen().display_offset())
+	};
+	assert!(screen(&app).0 < cols, "it is narrower");
+	Command::ScrollTop.run(&mut app);
+	assert!(screen(&app).1 > 0, "its first rows are in reach");
+}
+
+/// Commands and find leave the last screen of a program that exited alone,
+/// as its grid does.
+#[test]
+fn an_exited_programs_screen_does_not_scroll_or_search() {
+	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let id = app.session.focus_id().expect("a pane");
+	let (term, _rx) = capture_terminal(numbered_screen());
+	app.session.pane_mut(id).unwrap().term = Some(term);
+	app.render();
+	frame_at(&mut app, 0.0);
+	let pane = app.session.pane_mut(id).unwrap();
+	pane.ended = pane.term.take();
+	pane.exited = Some(1);
+	app.render();
+	frame_at(&mut app, 100.0);
+
+	Command::ScrollTop.run(&mut app);
+	let ended = app.session.pane(id).unwrap().ended.as_ref().unwrap();
+	assert_eq!(ended.screen().display_offset(), 0);
+	crate::view::find::open(&mut app);
+	crate::view::find::set_query(&mut app, "needle");
+	assert!(!app.ui.query_all(".tn-find.none").unwrap().is_empty());
+}
+
+/// A lost host's app that drew a full-screen surface stays: it is in sight,
+/// scrolls with the shell's text, copies and is searched.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_full_screen_surface_keeps_its_text() {
+	for alt in [false, true] {
+		let (mut app, client, pane, _rx) = remote_pane(surface_screen());
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		term.screen_mut().feed(b"$ deploys\r\n");
+		if alt {
+			term.screen_mut().feed(b"\x1b[?1049h");
+		}
+		let open = serde_json::json!({"id": "app", "mode": "screen"});
+		let frame = serde_json::json!({"sf": "app", "s": 1, "ops": [
+			["add", "main", "app", null, {"id": "main", "k": "col", "c": [
+				{"id": "row", "k": "text", "p": {"text": "needle is healthy"}}]}],
+			["add", "dock", "app", null, {"id": "dock", "k": "col", "c": [
+				{"id": "foot", "k": "text", "p": {"text": "q quits"}}]}],
+		]});
+		term
+			.screen_mut()
+			.feed(format!("\x1b_tsp;o;{open}\x1b\\\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		app.render();
+		frame_at(&mut app, 100.0);
+
+		client.lose();
+		app.session.poll();
+		app.render();
+		for t in 2..8 {
+			frame_at(&mut app, f64::from(t) * 100.0);
+		}
+		let root = app.stage.pane_root(pane).expect("its view");
+		let pane_box = app.ui.rect(root).raw();
+		for id in ["row", "foot"] {
+			let nodes = app
+				.ui
+				.query_all(&format!(".tn-pane.kept [data-id='{id}']"))
+				.unwrap();
+			assert_eq!(nodes.len(), 1, "{id} is drawn once, alt={alt}");
+			let at = app.ui.rect(nodes[0]).raw();
+			assert!(
+				at.h > 0.0 && at.y >= pane_box.y && at.bottom() <= pane_box.bottom(),
+				"{id}: {at:?}"
+			);
+		}
+		crate::view::find::open(&mut app);
+		crate::view::find::set_query(&mut app, "needle");
+		assert!(app.ui.query_all(".tn-find.none").unwrap().is_empty(), "it is found");
+		crate::view::find::close(&mut app);
+		let kept = app.session.pane_mut(pane).unwrap().ended.as_mut().unwrap();
+		assert!(kept.screen_mut().select_all());
+		let text = kept.screen().selection_text().expect("selected");
+		assert!(
+			text.contains("$ deploys\n") && text.contains("needle is healthy\nq quits"),
+			"{text}"
+		);
+	}
+}
+
+/// A sleeping chat on screen when its host is lost is text like any other: its
+/// controls ask nothing of the program for when the host is back, and
+/// scrolling through it loses none of it.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_sleeping_chat_keeps_its_text_and_takes_no_clicks() {
+	let (mut app, client, pane, _rx) = remote_pane(surface_screen());
+	// So tall that asleep it holds its whole transcript.
+	app.ui.set_viewport(1280.0, 1600.0, 1.0);
+	let button = serde_json::json!({"sf": "s1", "s": 2, "ops": [
+		["add", "go", "main", null, {"id": "go", "k": "button", "p": {"label": "Go"}}]]});
+	let mut drawn = chat_surface(20);
+	drawn.extend_from_slice(format!("\x1b_tsp;f;{button}\x1b\\").as_bytes());
+	let (meta, _) = frozen("s1", &drawn, b"$ omp\r\n", usize::MAX);
+	fall_asleep(&mut app, pane, meta);
+	assert!(app.session.pane(pane).unwrap().term.is_some(), "it is on screen");
+
+	client.lose();
+	app.session.poll();
+	app.ui.set_viewport(1280.0, 500.0, 1.0);
+	app.render();
+	let mut t = 100.0;
+	let mut play = |app: &mut Tern| {
+		for _ in 0..6 {
+			frame_at(app, t);
+			deliver(app);
+			t += 100.0;
+		}
+	};
+	play(&mut app);
+	let go = app.ui.query_all(".tn-pane.kept [data-id='go']").unwrap()[0];
+	app.ui.click(go);
+	play(&mut app);
+	let kept = app.session.pane(pane).unwrap();
+	assert!(!kept.wake_input.as_ref().is_some_and(|q| q.pending()), "no click waits for the host");
+
+	Command::ScrollTop.run(&mut app);
+	play(&mut app);
+	let kept = app.session.pane_mut(pane).unwrap().ended.as_mut().unwrap();
+	assert!(kept.screen_mut().select_all());
+	let text = kept.screen().selection_text().expect("selected");
+	assert!(text.starts_with("$ omp\nQuestion 0\n"), "{text}");
+	assert!(text.contains("Answer 19 part 2 Needle"), "{text}");
+}
+
+/// The pane's host is back: its program shows a chat again, in the view that
+/// showed the kept text. What reaches that program.
+#[cfg(desktop)]
+fn host_back(app: &mut Tern, pane: u64, screen: stencil_term::Screen) -> flume::Receiver<Vec<u8>> {
+	let (term, rx) = capture_terminal(screen);
+	let p = app.session.pane_mut(pane).unwrap();
+	p.ended = None;
+	p.error = None;
+	p.install_mirror(term);
+	rx
+}
+
+/// [`chat_surface`]'s program takes `edit` events, and its composer has a
+/// button `go`.
+#[cfg(desktop)]
+fn composer_screen() -> stencil_term::Screen {
+	let mut screen = surface_screen();
+	screen.feed(
+		b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[\"edit\"]}\x1b\\",
+	);
+	screen.feed(&chat_surface(1));
+	let button = serde_json::json!({"sf": "s1", "s": 2, "ops": [
+		["add", "go", "composer", null, {"id": "go", "k": "button", "p": {"label": "Go"}}]]});
+	screen.feed(format!("\x1b_tsp;f;{button}\x1b\\").as_bytes());
+	screen
+}
+
+/// A click on a lost chat's composer is no input for the program that runs
+/// once the host is back.
+#[cfg(desktop)]
+#[test]
+fn a_click_in_a_lost_chats_composer_never_reaches_a_program() {
+	let (mut app, client, pane, _rx) = remote_pane(composer_screen());
+	client.lose();
+	app.session.poll();
+	let mut t = 100.0;
+	let mut play = |app: &mut Tern| {
+		for _ in 0..4 {
+			app.render();
+			frame_at(app, t);
+			deliver(app);
+			t += 100.0;
+		}
+	};
+	play(&mut app);
+	let go = app.ui.query_all(".tn-pane.kept [data-id='go']").unwrap()[0];
+	assert!(app.ui.click(go));
+	play(&mut app);
+	let kept = app.session.pane(pane).unwrap();
+	assert!(!kept.wake_input.as_ref().is_some_and(|q| q.pending()), "no click waits for the host");
+
+	let rx = host_back(&mut app, pane, composer_screen());
+	app.session.poll();
+	play(&mut app);
+	let heard: Vec<u8> = rx.drain().flatten().collect();
+	assert!(
+		captured_events(&heard)
+			.iter()
+			.all(|event| event["ev"] != "action"),
+		"{heard:?}"
+	);
+}
+
+/// A prompt sent and a button clicked in a sleeping chat wait for its wake. The
+/// host lost meanwhile, asleep still or with the woken program yet to draw, the
+/// prompt is an unsent draft, and the program hears neither once the host is
+/// back.
+#[cfg(desktop)]
+#[test]
+fn input_waiting_for_a_wake_goes_with_its_lost_host() {
+	use super::super::{composer, draft as editor};
+
+	for woken in [false, true] {
+		let (mut app, client, pane, _rx) = remote_pane(surface_screen());
+		// So tall that the whole transcript is in sight.
+		app.ui.set_viewport(1280.0, 1600.0, 1.0);
+		let button = serde_json::json!({"sf": "s1", "s": 2, "ops": [
+			["add", "go", "main", null, {"id": "go", "k": "button", "p": {"label": "Go"}}]]});
+		let mut drawn = chat_surface(4);
+		drawn.extend_from_slice(format!("\x1b_tsp;f;{button}\x1b\\").as_bytes());
+		let (mut meta, _) = frozen("s1", &drawn, b"", usize::MAX);
+		let file = std::env::temp_dir()
+			.join("original.jsonl")
+			.to_string_lossy()
+			.into_owned();
+		meta.omp_session_file = Some(file.clone());
+		fall_asleep(&mut app, pane, meta);
+		let mut t = 100.0;
+		let mut play = |app: &mut Tern| {
+			for _ in 0..4 {
+				app.render();
+				frame_at(app, t);
+				deliver(app);
+				t += 100.0;
+			}
+		};
+		play(&mut app);
+		let go = app.ui.query_all(".tn-pane [data-id='go']").unwrap()[0];
+		assert!(app.ui.click(go));
+		play(&mut app);
+		let waits = |app: &Tern| {
+			let queue = app.session.pane(pane).unwrap().wake_input.as_ref();
+			queue.is_some_and(|q| q.pending())
+		};
+		assert!(waits(&app), "the click waits for the wake");
+		assert!(composer::insert(&mut app, "deploy it"));
+		assert!(composer::key(&mut app, &KeyPress::new(Key::Enter, Modifiers::default())));
+		assert_eq!(draft(&app, pane), Some(""), "sent, as far as the screen shows");
+		if woken {
+			let p = app.session.pane_mut(pane).unwrap();
+			(p.hibernated, p.waking, p.hibernate_meta) = (false, false, None);
+			host_back(&mut app, pane, surface_screen());
+			app.session.poll();
+			assert!(waits(&app), "its program has drawn no composer yet");
+		}
+
+		client.lose();
+		app.session.poll();
+		play(&mut app);
+		assert!(app.session.pane(pane).unwrap().ended.is_some());
+		let rx = host_back(&mut app, pane, replacement_chat(&file));
+		app.session.poll();
+		play(&mut app);
+		let heard: Vec<u8> = rx.drain().flatten().collect();
+		let events = captured_events(&heard);
+		assert!(!events.is_empty(), "the program hears its window, woken={woken}");
+		let input = |ev: &serde_json::Value| ev == "edit" || ev == "send" || ev == "action";
+		assert!(!events.iter().any(|e| input(&e["ev"])), "woken={woken}: {events:?}");
+		assert!(!heard.contains(&b'\r'), "no Return, woken={woken}");
+		assert_eq!(editor::state(&mut app)["text"], "deploy it", "woken={woken}");
+	}
+
+	// Typed on in the program's own composer, before it took the prompt.
+	for (sent, more) in [(false, " now"), (true, "next")] {
+		let (mut app, client, pane, _rx) = remote_pane(surface_screen());
+		app.ui.set_viewport(1280.0, 1600.0, 1.0);
+		let (meta, _) = frozen("s1", &chat_surface(4), b"", usize::MAX);
+		fall_asleep(&mut app, pane, meta);
+		let mut t = 100.0;
+		let mut play = |app: &mut Tern| {
+			for _ in 0..4 {
+				app.render();
+				frame_at(app, t);
+				deliver(app);
+				t += 100.0;
+			}
+		};
+		play(&mut app);
+		assert!(composer::insert(&mut app, "deploy it"));
+		if sent {
+			assert!(composer::key(&mut app, &KeyPress::new(Key::Enter, Modifiers::default())));
+		}
+		let mut screen = editing_chat(1);
+		screen.feed(
+			b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":2,\"ops\":[[\"set\",\"ed\",{\"sendable\":false}]]}\x1b\\",
+		);
+		let p = app.session.pane_mut(pane).unwrap();
+		(p.hibernated, p.waking, p.hibernate_meta) = (false, false, None);
+		let _rx = host_back(&mut app, pane, screen);
+		app.session.poll();
+		play(&mut app);
+		super::super::keys::publish(&mut app);
+		app.stage.lend_terms(&mut app.session);
+		app.ui.handle_input(InputEvent::Text(more.to_owned()));
+		app.stage.reclaim_terms(&mut app.session);
+		play(&mut app);
+		let field = app.ui.query_all(".tn-pane [data-id='ed']").unwrap()[0];
+		let shown = app.ui.text_content(field);
+		// The held draft with the typing in it, once; a sent one left the field.
+		let held = if sent { "next" } else { "deploy it now" };
+		assert!(shown.contains(held), "{shown:?} lacks {held:?}");
+		assert_eq!(shown.matches(more).count(), 1, "{shown:?}, sent={sent}");
+		assert_eq!(shown.contains("deploy"), !sent, "{shown:?}");
+
+		client.lose();
+		app.session.poll();
+		play(&mut app);
+		let draft = app.session.pane(pane).unwrap().unsent.clone();
+		let draft = draft.expect("a recovered draft");
+		assert!(draft.starts_with("deploy it") && draft.ends_with(more), "{draft:?}, sent={sent}");
+		let field = app.ui.query_all(".tn-pane.kept [data-id='ed']").unwrap()[0];
+		let shown = app.ui.text_content(field);
+		assert!(shown.contains(&draft), "{shown:?} lacks {draft:?}, sent={sent}");
+	}
+}
+
+/// The phone's bar over a remote pane that ended says what it does: with the
+/// host there, it starts a program in place of the text; with the host lost,
+/// it calls the host.
+#[cfg(desktop)]
+#[test]
+fn a_phone_offers_reconnect_only_while_the_host_is_lost() {
+	let (mut app, client, pane, _rx) = remote_pane(numbered_screen());
+	app.ui.set_viewport(390.0, 844.0, 3.0);
+	crate::view::phone::Script::Phone(None)
+		.run(&mut app)
+		.unwrap();
+	let offered = |app: &mut Tern, t: f64| {
+		app.render();
+		frame_at(app, t);
+		let button = app.ui.query_all(".ta-exit .ta-primary").unwrap()[0];
+		app.ui.text_content(button)
+	};
+	let p = app.session.pane_mut(pane).unwrap();
+	p.term = None;
+	p.error = Some(String::from("The session is gone"));
+	assert_eq!(offered(&mut app, 100.0), "Retry");
+	client.lose();
+	app.session.poll();
+	assert_eq!(offered(&mut app, 200.0), "Reconnect");
+}
+
+/// The link of a program that exited, with its status.
+#[cfg(desktop)]
+struct Exited(Option<i32>);
+
+#[cfg(desktop)]
+impl stencil_term::Link for Exited {
+	fn write(&mut self, bytes: &[u8]) {
+		panic!("{bytes:?} for a program that exited");
+	}
+
+	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+	fn paste(&mut self, text: &str, _: Vec<(String, Vec<u8>)>) {
+		panic!("{text:?} for a program that exited");
+	}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		self.0
+	}
+
+	fn clear(&mut self) {}
+}
+
+/// What the user does with a recovered draft while its host is lost.
+#[cfg(desktop)]
+#[derive(Clone, Copy, Debug)]
+enum Look {
+	Never,
+	Edit(&'static str),
+	Discard,
+}
+
+/// What was typed into a sleeping chat, sent or not, shows as a draft in the
+/// text of its lost host. The draft editor waits until a program is back.
+#[cfg(desktop)]
+#[test]
+fn a_sleeping_chats_draft_waits_in_the_text_of_its_lost_host() {
+	draft_waits(false, "original.jsonl", None, Look::Never);
+	draft_waits(true, "original.jsonl", None, Look::Never);
+}
+
+/// That draft is never sent to another chat, and shows also over a program that
+/// has exited.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_draft_opens_over_another_chat_or_an_exited_one() {
+	draft_waits(true, "unrelated.jsonl", None, Look::Never);
+	draft_waits(true, "original.jsonl", Some(2), Look::Never);
+}
+
+/// The draft editor, closed over a lost host's text, opens again once the text
+/// is gone, and the text shows the draft as the user edited it.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_text_shows_its_draft_as_edited() {
+	draft_waits(true, "original.jsonl", None, Look::Edit("deploy it tomorrow"));
+}
+
+/// A draft emptied or discarded over a lost host's text is gone from the text
+/// too, and the editor stays closed.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_text_drops_an_emptied_or_discarded_draft() {
+	draft_waits(true, "original.jsonl", None, Look::Edit(""));
+	draft_waits(true, "original.jsonl", None, Look::Discard);
+}
+
+/// Types "deploy it" into a sleeping chat, `sent` or not, loses its host, does
+/// `look` with the draft and has the host come back with chat `back`, whose
+/// program has `exited` or runs. The draft is seen throughout and never sent.
+#[cfg(desktop)]
+fn draft_waits(sent: bool, back: &str, exited: Option<i32>, look: Look) {
+	use stencil_ui::EditCommand;
+
+	use super::super::{composer, draft as editor};
+
+	let chat = |name: &str| {
+		std::env::temp_dir()
+			.join(name)
+			.to_string_lossy()
+			.into_owned()
+	};
+	let case = format!("sent={sent} back={back} exited={exited:?} {look:?}");
+	let (mut app, client, pane, _rx) = remote_pane(surface_screen());
+	let (mut meta, _) = frozen("s1", &chat_surface(4), b"", usize::MAX);
+	meta.omp_session_file = Some(chat("original.jsonl"));
+	fall_asleep(&mut app, pane, meta);
+	let mut t = 100.0;
+	let mut play = |app: &mut Tern| {
+		for _ in 0..4 {
+			app.render();
+			frame_at(app, t);
+			deliver(app);
+			t += 100.0;
+		}
+	};
+	play(&mut app);
+	assert!(composer::insert(&mut app, "deploy it"));
+	if sent {
+		assert!(composer::key(&mut app, &KeyPress::new(Key::Enter, Modifiers::default())));
+	}
+	play(&mut app);
+
+	client.lose();
+	app.session.poll();
+	play(&mut app);
+	assert!(!editor::is_open(&app), "the host may still come back, {case}");
+	let field = app.ui.query_all(".tn-pane.kept [data-id='ed']").unwrap()[0];
+	let shown = app.ui.text_content(field);
+	assert!(shown.contains("deploy it"), "{shown:?}, {case}");
+	assert!(editor::available(&app), "it opens when asked for, {case}");
+
+	let left = match look {
+		Look::Never => "deploy it",
+		Look::Edit(text) => text,
+		Look::Discard => "",
+	};
+	if !matches!(look, Look::Never) {
+		assert!(editor::open(&mut app, pane));
+		play(&mut app);
+		if let Look::Edit(text) = look {
+			app.ui
+				.handle_input(InputEvent::Command(EditCommand::SelectAll));
+			app.ui
+				.handle_input(InputEvent::Command(EditCommand::DeleteBackward));
+			app.ui.handle_input(InputEvent::Text(text.to_owned()));
+			play(&mut app);
+			assert_eq!(editor::state(&mut app)["text"], text, "{case}");
+		}
+		if matches!(look, Look::Discard) {
+			let discard = app.ui.query_all(".tn-draft-discard").unwrap()[0];
+			assert!(app.ui.click(discard));
+		} else {
+			assert!(editor::close(&mut app));
+		}
+		play(&mut app);
+		assert!(!editor::is_open(&app), "it stays closed, {case}");
+		let kept = app.session.pane(pane).unwrap().ended.as_ref().unwrap();
+		let mut surfaces = kept.screen().surfaces().iter();
+		let field = surfaces.find_map(|s| s.doc().get("ed")).unwrap();
+		assert_eq!(field.text(), left, "{case}");
+		let field = app.ui.query_all(".tn-pane.kept [data-id='ed']").unwrap()[0];
+		let shown = app.ui.text_content(field);
+		assert_eq!(shown.contains("deploy it"), !left.is_empty(), "{shown:?}, {case}");
+		assert!(shown.contains(left), "{shown:?}, {case}");
+		assert_eq!(editor::available(&app), !left.is_empty(), "{case}");
+	}
+
+	let rx = host_back(&mut app, pane, replacement_chat(&chat(back)));
+	if exited.is_some() {
+		let p = app.session.pane_mut(pane).unwrap();
+		p.term = Some(stencil_term::Terminal::remote(
+			replacement_chat(&chat(back)),
+			Exited(exited),
+			&stencil_term::Inbox::new(),
+		));
+	}
+	app.session.poll();
+	play(&mut app);
+	assert_eq!(app.session.pane(pane).unwrap().exited, exited, "{case}");
+	let heard: Vec<u8> = rx.drain().flatten().collect();
+	assert!(exited.is_some() || !heard.is_empty(), "the program hears its window, {case}");
+	assert!(!String::from_utf8_lossy(&heard).contains("deploy it"), "{case}");
+	assert!(!heard.contains(&b'\r'), "no Return, {case}");
+	if left.is_empty() {
+		assert!(!editor::is_open(&app), "nothing is left to send, {case}");
+		return;
+	}
+	assert_eq!(editor::state(&mut app)["text"], left, "{case}");
+	let hint = app.ui.query_all(".tn-draft-hint").unwrap()[0];
+	let hint = app.ui.text_content(hint);
+	assert_eq!(hint, tr!("stage.draft.unsent_lost_hint"), "{case}");
+}
+
+/// A chat whose agent ran a tool and a subagent as its host was lost stands
+/// still on a Workplane and among the parked panes: nothing says that it works
+/// or waits on them.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_chat_does_not_look_at_work_on_its_cards() {
+	let mut screen = chat_screen(1);
+	let running = serde_json::json!({"sf": "s1", "s": 2, "ops": [
+		["add", "sub", "main", null, {"id": "sub", "k": "agent", "p": {
+			"name": "Map", "status": "running"}}],
+		["add", "run", "main", null, {"id": "run", "k": "tool", "p": {
+			"name": "bash", "title": "Bash", "status": "running"}}]]});
+	screen.feed(format!("\x1b_tsp;f;{running}\x1b\\").as_bytes());
+	let (mut app, client, pane, _rx) = remote_pane(screen);
+	let mut t = 100.0;
+	let mut play = |app: &mut Tern| {
+		for _ in 0..4 {
+			app.render();
+			frame_at(app, t);
+			deliver(app);
+			t += 100.0;
+		}
+	};
+	let count = |app: &Tern, selector: &str| app.ui.query_all(selector).unwrap().len();
+	let does = |app: &Tern| {
+		let act = app.ui.query_all(".wp-sheet .wp-foot .act").unwrap()[0];
+		app.ui.text_content(act)
+	};
+
+	let plane = app.session.new_workplane();
+	assert!(app.session.lay(pane, plane, None));
+	play(&mut app);
+	assert_eq!(count(&app, ".wp-sheet.live"), 1, "it waits on its subagent");
+	let waits = does(&app);
+
+	let parked = |app: &mut Tern, play: &mut dyn FnMut(&mut Tern)| {
+		assert!(app.session.park_pane(pane));
+		super::super::park::raise(app);
+		play(app);
+		assert_eq!(count(app, ".pk-hc .pk-ticks i"), 1, "its tool call");
+		let now = count(app, ".pk-hc .pk-ticks .now");
+		super::super::park::close_now(app);
+		assert!(app.session.lay(pane, plane, None));
+		play(app);
+		now
+	};
+	assert_eq!(parked(&mut app, &mut play), 1, "its tool runs");
+
+	client.lose();
+	app.session.poll();
+	play(&mut app);
+	assert!(app.session.pane(pane).unwrap().ended.is_some());
+	assert_eq!(count(&app, ".wp-sheet"), 1);
+	assert_eq!(count(&app, ".wp-sheet.live"), 0, "no program works");
+	assert_ne!(does(&app), waits);
+	assert_eq!(parked(&mut app, &mut play), 0, "no tool runs");
+}
+
+/// The link of a program whose host is reconnecting.
+#[cfg(desktop)]
+struct Down;
+impl stencil_term::Link for Down {
+	fn write(&mut self, _: &[u8]) {}
+
+	fn holds_input(&self) -> bool {
+		true
+	}
+
+	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		None
+	}
+
+	fn clear(&mut self) {}
+}
+
+/// [`composer_screen`] with a Send button.
+#[cfg(desktop)]
+fn send_screen() -> stencil_term::Screen {
+	let mut screen = composer_screen();
+	let send = serde_json::json!({"sf": "s1", "s": 3, "ops": [
+	["add", "send", "composer", null, {"id": "send", "k": "kbd", "p": {
+		"role": "omp.composer.send", "keys": ["enter"], "actions": {"click": "send"},
+	}}]]});
+	screen.feed(format!("\x1b_tsp;f;{send}\x1b\\").as_bytes());
+	screen
+}
+
+/// What was pressed while the link was lost goes with the host, also when its
+/// tab is out of sight until the host is back: a Send, a click no frame drew
+/// after, and a Return behind the draft it would send. So does a Send in a
+/// tmux pane drawn over its client.
+#[cfg(desktop)]
+#[test]
+fn a_send_waiting_in_a_hidden_tab_never_reaches_a_later_program() {
+	use crate::{
+		daemon::wire::{TmuxOverlay, TmuxView},
+		session::tmux::{Mirror, Tmux},
+	};
+
+	let down = || stencil_term::Terminal::remote(send_screen(), Down, &stencil_term::Inbox::new());
+	for tmux in [false, true] {
+		let (mut app, client, pane, _rx) = remote_pane(surface_screen());
+		let mirror = pane + 1000;
+		let screen = app
+			.session
+			.pane(pane)
+			.unwrap()
+			.term
+			.as_ref()
+			.unwrap()
+			.screen();
+		let (cols, rows) = (screen.cols(), screen.rows());
+		let shows = |app: &mut Tern, term| {
+			let p = app.session.pane_mut(pane).unwrap();
+			let at = TmuxOverlay { pane: mirror, col: 0, row: 0, cols, rows, active: true };
+			let view = TmuxView {
+				cols,
+				rows,
+				overlays: vec![at],
+				mirrors: vec![mirror],
+				..TmuxView::default()
+			};
+			p.tmux = Some(Tmux { view, mirrors: vec![Mirror { id: mirror, term: Some(term) }] });
+		};
+		if tmux {
+			shows(&mut app, down());
+		} else {
+			app.session.pane_mut(pane).unwrap().term = Some(down());
+		}
+		let mut t = 100.0;
+		let mut play = |app: &mut Tern| {
+			for _ in 0..4 {
+				app.render();
+				frame_at(app, t);
+				deliver(app);
+				t += 100.0;
+			}
+		};
+		let click = |app: &mut Tern, id: &str| {
+			let node = app
+				.ui
+				.query_all(&format!(".tn-pane [data-id='{id}']"))
+				.unwrap()[0];
+			assert!(app.ui.click(node));
+			app.stage.reclaim_terms(&mut app.session);
+			deliver(app);
+		};
+		play(&mut app);
+		if !tmux {
+			let Tern { ui, session, stage, .. } = &mut app;
+			let term = session.pane(pane).unwrap().term.as_ref().unwrap();
+			let views = stage.surfaces_only_mut(pane).unwrap();
+			let view = views.live_mut(term).unwrap();
+			view.sent(ui, tern_surface::EditSent::Text("my draft"));
+			play(&mut app);
+			let input = app.stage.grid(&app.ui, pane).unwrap().input();
+			app.ui.focus(input);
+			press_in_window(&mut app, Key::Enter, Modifiers::default());
+		}
+		click(&mut app, "send");
+		play(&mut app);
+		// No frame draws between this click and the switch.
+		click(&mut app, "go");
+		app.session.new_tab();
+		play(&mut app);
+		let hidden = |app: &Tern| {
+			let root = app.stage.pane_root(pane).expect("its view");
+			app.ui.has_class(root, "off")
+		};
+		assert!(hidden(&app));
+
+		client.lose();
+		app.session.poll();
+		play(&mut app);
+		assert!(app.session.pane(pane).unwrap().ended.is_some() && hidden(&app));
+		let rx = if tmux {
+			let (term, rx) = capture_terminal(send_screen());
+			host_back(&mut app, pane, surface_screen());
+			shows(&mut app, term);
+			rx
+		} else {
+			host_back(&mut app, pane, send_screen())
+		};
+		app.session.poll();
+		play(&mut app);
+		app.session.focus(pane);
+		play(&mut app);
+		assert!(!hidden(&app));
+		let heard: Vec<u8> = rx.drain().flatten().collect();
+		let events = captured_events(&heard);
+		assert!(!events.is_empty(), "the program hears its window, tmux={tmux}");
+		assert!(events.iter().all(|event| event["ev"] != "action"), "tmux={tmux}: {events:?}");
+		assert!(!heard.contains(&b'\r'), "no Return");
+	}
+}
+
+/// What was typed into a chat out of sight as its host is lost, a draft or
+/// text its program could not read yet, joins the kept text: it outlives a
+/// memory warning that takes the chat's views, and reaches no later program,
+/// shown before the host is back or not.
+#[cfg(desktop)]
+#[test]
+fn typing_in_a_hidden_chat_joins_its_lost_hosts_text() {
+	for (typeahead, read) in [(false, false), (false, true), (true, false), (true, true)] {
+		let (mut app, client, pane, _rx) = remote_pane(surface_screen());
+		let mut screen = composer_screen();
+		if typeahead {
+			let set = serde_json::json!({"sf": "s1", "s": 3, "ops": [
+				["set", "ed", {"typeahead": true}]]});
+			screen.feed(format!("\x1b_tsp;f;{set}\x1b\\").as_bytes());
+		}
+		app.session.pane_mut(pane).unwrap().term =
+			Some(stencil_term::Terminal::remote(screen, Down, &stencil_term::Inbox::new()));
+		let mut t = 100.0;
+		let mut play = |app: &mut Tern| {
+			for _ in 0..4 {
+				app.render();
+				frame_at(app, t);
+				deliver(app);
+				t += 100.0;
+			}
+		};
+		play(&mut app);
+		let input = app.stage.grid(&app.ui, pane).unwrap().input();
+		app.ui.focus(input);
+		assert!(crate::view::composer::insert(&mut app, "my draft"));
+		app.session.new_tab();
+		play(&mut app);
+
+		client.lose();
+		app.session.poll();
+		play(&mut app);
+		if read {
+			app.system_event(&SystemEvent::Power(PowerEvent::LowMemory));
+			assert!(app.stage.surfaces(pane).unwrap().is_empty(), "nothing holds its views");
+			app.session.focus(pane);
+			play(&mut app);
+			let editor = app.ui.query_all(".tn-pane.kept [data-id='ed']").unwrap()[0];
+			let shown = app.ui.text_content(editor);
+			assert_eq!(shown.matches("my draft").count(), 1, "typeahead={typeahead}: {shown}");
+			let kept = app.session.pane_mut(pane).unwrap().ended.as_mut().unwrap();
+			assert!(kept.screen_mut().select_all());
+			let text = kept.screen().selection_text().expect("selected");
+			assert!(text.contains("Answer 0 part 2 Needle") && text.contains("my draft"), "{text}");
+		}
+
+		let rx = host_back(&mut app, pane, composer_screen());
+		app.session.poll();
+		play(&mut app);
+		app.session.focus(pane);
+		play(&mut app);
+		let heard = String::from_utf8(rx.drain().flatten().collect()).unwrap();
+		assert!(!heard.is_empty(), "the program hears its window");
+		assert!(!heard.contains("my draft"), "typeahead={typeahead}, read={read}: {heard:?}");
+	}
+}
+
+/// A chat a phone had not loaded as its host is lost leaves no text: the
+/// shell's cells under it are not the chat's. A shell's own rows stay.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_unloaded_chat_does_not_pass_the_shell_off_as_its_text() {
+	for kept in [false, true] {
+		let screen = if kept {
+			numbered_screen()
+		} else {
+			chat_screen(1)
+		};
+		let (mut app, client, pane, _rx) = remote_pane(screen);
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		term.screen_mut().outline();
+		client.lose();
+		app.session.poll();
+		let pane = app.session.pane(pane).unwrap();
+		assert!(!pane.alive());
+		assert_eq!(pane.ended.is_some(), kept);
+		if let Some(term) = pane.ended.as_ref() {
+			assert!(term.screen().scrollback_text().contains("needle"));
+		}
+	}
+}
+
+/// What was typed into a chat still loading on a phone goes with its lost
+/// host, the Returns behind the text too.
+#[cfg(desktop)]
+#[test]
+fn typing_in_a_loading_chat_goes_with_its_lost_host() {
+	let (mut app, client, pane, _rx) = remote_pane(chat_screen(1));
+	let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+	term.screen_mut().outline();
+	let input = app.stage.grid(&app.ui, pane).unwrap().input();
+	app.ui.focus(input);
+	super::super::keys::publish(&mut app);
+	app.stage.lend_terms(&mut app.session);
+	app.ui
+		.handle_input(InputEvent::Text(String::from("half a thought")));
+	app.stage.reclaim_terms(&mut app.session);
+	// More than the frames until the host is back.
+	for _ in 0..20 {
+		press_in_window(&mut app, Key::Enter, Modifiers::default());
+	}
+	assert!(app.stage.grid(&app.ui, pane).unwrap().holds(), "all wait for the composer");
+
+	client.lose();
+	app.session.poll();
+	app.render();
+	frame_at(&mut app, 100.0);
+	crate::view::composer::release(&mut app);
+	deliver(&mut app);
+
+	let rx = host_back(&mut app, pane, composer_screen());
+	app.session.poll();
+	for n in 2..6 {
+		app.render();
+		frame_at(&mut app, f64::from(n) * 100.0);
+		crate::view::composer::release(&mut app);
+		deliver(&mut app);
+	}
+	let heard: Vec<u8> = rx.drain().flatten().collect();
+	assert!(!heard.is_empty(), "the program hears its window");
+	assert!(!heard.contains(&b'\r'), "{heard:?}");
+	assert!(!String::from_utf8_lossy(&heard).contains("half a thought"), "{heard:?}");
+}
+
+/// ↵ in the draft editor over a lost host's chat is a new line in the draft.
+#[cfg(desktop)]
+#[test]
+fn enter_in_the_draft_editor_leaves_the_host_lost() {
+	use super::super::draft as editor;
+	use crate::session::hosts::{HostState, host_of};
+
+	let config = tempfile::tempdir().expect("config dir");
+	// SAFETY: nextest runs each test in its own process.
+	unsafe { std::env::set_var(crate::settings::CONFIG_DIR_ENV, config.path()) };
+	// Nothing listens there.
+	let (mut app, client, pane, _rx) = remote_pane_at("me@127.0.0.1:1", composer_screen());
+	assert!(editor::open(&mut app, pane));
+	frame_at(&mut app, 100.0);
+	client.lose();
+	app.session.poll();
+	app.render();
+	frame_at(&mut app, 200.0);
+	assert_eq!(editor::state(&mut app)["focused"], true);
+
+	super::super::keys::publish(&mut app);
+	let enter = KeyPress::new(Key::Enter, Modifiers::default());
+	assert!(!super::super::keys::claims(&app.ui, &enter), "the editor gets it");
+	press_in_window(&mut app, Key::Enter, Modifiers::default());
+	let state = &app.session.host(host_of(pane)).unwrap().link.state;
+	assert!(matches!(state, HostState::Failed(_)), "{state:?}");
+	assert!(editor::is_open(&app));
+}
+
+/// The Scrollback widget's card, open as the host is lost, stays to find and
+/// scroll in the kept text and has nothing to clear.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_scrollback_card_offers_no_clear() {
+	let (mut app, client, _, _rx) = remote_pane(numbered_screen());
+	app.session.settings.widgets = vec![crate::widgets::Placed::new("lines")];
+	app.render();
+	frame_at(&mut app, 50.0);
+	crate::view::widgets::Script::Card(Some(String::from("lines")))
+		.run(&mut app)
+		.expect("the Scrollback card");
+	let count = |app: &Tern, selector: &str| app.ui.query_all(selector).unwrap().len();
+	assert_eq!(count(&app, ".wgc-lines-clear"), 1, "a running shell's clears");
+	client.lose();
+	app.session.poll();
+	app.render();
+	frame_at(&mut app, 100.0);
+	assert_eq!(count(&app, ".wgc-lines-find"), 1, "the card stays");
+	assert_eq!(count(&app, ".wgc-lines-clear"), 0);
+}
+
+/// The menus over a lost host's text, its composer's and a touch selection's
+/// included, offer what works on text and nothing for a program.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_menus_offer_nothing_for_a_program() {
+	type Draw = fn() -> stencil_term::Screen;
+
+	let open = |app: &mut Tern, pane: u64, selector: &str| {
+		let node = app.ui.query_all(selector).unwrap()[0];
+		let at = app.ui.rect(node).raw().center();
+		super::super::menus::pane_menu(app, pane, stencil_termview::GridMenu {
+			x: at.x,
+			y: at.y,
+			..Default::default()
+		});
+		let menu = app.menus.root().expect("a menu");
+		let rows = app.ui.query_all_in(menu, ".mi").unwrap();
+		let rows: Vec<String> = rows.iter().map(|&row| app.ui.text_content(row)).collect();
+		super::super::menus::close(app);
+		move |command: Command| rows.iter().any(|row| row.starts_with(&*command.label()))
+	};
+	let screens: [(Draw, &str); 2] = [
+		(numbered_screen, ".tn-pane .tn-body > .tv"),
+		(composer_screen, ".tn-pane [data-id='ed'] .sf-ed-scroll"),
+	];
+	for (screen, selector) in screens {
+		let (mut app, client, pane, _rx) = remote_pane(screen());
+		client.lose();
+		app.session.poll();
+		app.render();
+		frame_at(&mut app, 100.0);
+		frame_at(&mut app, 200.0);
+		let offers = open(&mut app, pane, selector);
+		for command in [Command::SelectAll, Command::Find, Command::OpenScrollback] {
+			assert!(offers(command), "{selector}: {command:?}");
+		}
+		for command in [Command::Paste, Command::Clear, Command::Restart] {
+			assert!(!offers(command), "{selector}: {command:?}");
+		}
+	}
+
+	// Floating, and on the phone.
+	let (mut app, client, _, _rx) = remote_pane(numbered_screen());
+	app.session.split(crate::layout::Axis::Column);
+	let pane = app.session.focus_id().expect("the new pane");
+	let (term, _rx) = capture_terminal(numbered_screen());
+	app.session.pane_mut(pane).unwrap().term = Some(term);
+	assert!(app.session.float(pane, None, None));
+	client.lose();
+	app.session.poll();
+	app.render();
+	frame_at(&mut app, 100.0);
+	let offers = open(&mut app, pane, ".tn-pane");
+	assert!(offers(Command::Find));
+	for command in [Command::Paste, Command::Clear, Command::Restart] {
+		assert!(!offers(command), "floating: {command:?}");
+	}
+
+	let mut screen = stencil_term::Screen::with_config(80, 24, stencil_term::Config::default());
+	for _ in 0..2 {
+		screen.feed(b"\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07needle\r\n\x1b]133;D;0\x07");
+	}
+	screen.feed(b"\x1b]133;A\x07$ ");
+	let (mut app, client, pane, _rx) = remote_pane(screen);
+	app.ui.set_viewport(393.0, 852.0, 1.0);
+	crate::view::phone::Script::Phone(None)
+		.run(&mut app)
+		.expect("the phone client");
+	// A resize drops the selection: the layout comes to rest first.
+	let mut t = 0.0;
+	let mut play = |app: &mut Tern| {
+		for _ in 0..6 {
+			t += 100.0;
+			frame_at(app, t);
+			deliver(app);
+		}
+	};
+	play(&mut app);
+	// The touch selection's menu, open as the host is lost and opened after.
+	let shown = |app: &Tern, selector: &str| {
+		let items = app.ui.query_all(selector).unwrap();
+		items.iter().any(|&item| app.ui.node(item).layout().has_box)
+	};
+	assert!(super::super::term_select::select_output(&mut app, pane));
+	play(&mut app);
+	assert!(shown(&app, ".ts-paste"), "a running shell takes a paste");
+	client.lose();
+	app.session.poll();
+	app.render();
+	play(&mut app);
+	assert!(!shown(&app, ".ts-paste"), "the open menu");
+	assert!(super::super::term_select::select_output(&mut app, pane));
+	play(&mut app);
+	assert!(shown(&app, ".ts-copy"));
+	assert!(!shown(&app, ".ts-paste"), "a new menu");
+	let disabled = |app: &Tern, key: &str| {
+		let row = app.ui.query_all(&format!("[data-key='{key}']")).unwrap()[0];
+		app.ui.attr(row, "disabled").is_some()
+	};
+	super::super::term_actions::open(&mut app, pane);
+	for key in ["paste", "insert-path", "clear", "restart"] {
+		assert!(disabled(&app, key), "{key}");
+	}
+	assert!(!disabled(&app, "find") && !disabled(&app, "open-scrollback"));
+	super::super::phone_actions::open(&mut app);
+	assert!(disabled(&app, "restart"));
+}
+
+/// A draft typed while the link was lost stays drawn once the host is lost for
+/// good. A Return that waited for the draft and what is typed after the loss
+/// reach no program.
+#[cfg(desktop)]
+#[test]
+fn a_draft_typed_before_the_host_was_lost_stays_on_screen() {
+	let (mut app, client, pane, _rx) = remote_pane(surface_screen());
+	app.session.pane_mut(pane).unwrap().term =
+		Some(stencil_term::Terminal::remote(composer_screen(), Down, &stencil_term::Inbox::new()));
+	let mut t = 100.0;
+	let mut play = |app: &mut Tern, ms: f64| {
+		for _ in 0..4 {
+			t += ms;
+			app.render();
+			frame_at(app, t);
+			deliver(app);
+		}
+	};
+	play(&mut app, 100.0);
+	{
+		let Tern { ui, session, stage, .. } = &mut app;
+		let term = session.pane(pane).unwrap().term.as_ref().unwrap();
+		let view = stage
+			.surfaces_only_mut(pane)
+			.unwrap()
+			.live_mut(term)
+			.unwrap();
+		view.sent(ui, tern_surface::EditSent::Text("my draft"));
+	}
+	play(&mut app, 100.0);
+	let shown = |app: &Tern| {
+		let editor = app.ui.query_all(".tn-pane [data-id='ed']").unwrap()[0];
+		app.ui.text_content(editor)
+	};
+	assert!(shown(&app).contains("my draft"), "{}", shown(&app));
+	let press = |app: &mut Tern, key| {
+		let input = app.stage.grid(&app.ui, pane).unwrap().input();
+		app.ui.focus(input);
+		super::super::keys::publish(app);
+		app.stage.lend_terms(&mut app.session);
+		app.ui.handle_input(InputEvent::KeyDown {
+			key,
+			mods: Modifiers::default(),
+			repeat: false,
+			physical: Default::default(),
+		});
+		app.stage.reclaim_terms(&mut app.session);
+		deliver(app);
+	};
+	press(&mut app, Key::Enter);
+
+	client.lose();
+	app.session.poll();
+	play(&mut app, 100.0);
+	press(&mut app, Key::Char('z'));
+	play(&mut app, 3_000.0);
+	assert!(shown(&app).contains("my draft"), "{}", shown(&app));
+	let kept = app.session.pane_mut(pane).unwrap().ended.as_mut().unwrap();
+	assert!(kept.screen_mut().select_all());
+	let text = kept.screen().selection_text().expect("selected");
+	assert!(text.contains("my draft"), "it copies with the rest: {text}");
+
+	let rx = host_back(&mut app, pane, composer_screen());
+	app.session.poll();
+	play(&mut app, 3_000.0);
+	let heard = String::from_utf8(rx.drain().flatten().collect()).unwrap();
+	let keys: String = heard
+		.split("\x1b_")
+		.map(|part| part.split_once("\x1b\\").map_or(part, |(_, keys)| keys))
+		.collect();
+	assert!(!keys.contains(['\r', 'z']), "{heard:?}");
+}
+
+/// The page keys, a key bound to an end of the scrollback and the pane's menus
+/// read a lost host's text as they do a running program's.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_text_answers_page_keys_and_menus() {
+	use crate::settings::ScrollbackTarget;
+
+	let (mut app, client, pane, _rx) = remote_pane(numbered_screen());
+	app.session.settings.pane_headers = crate::settings::PaneHeaders::Always;
+	app.session
+		.settings
+		.keybinds
+		.insert("f6".into(), crate::settings::Binding::One("scroll_top_at_shell".into()));
+	super::super::keys::apply(&mut app);
+	app.render();
+	frame_at(&mut app, 50.0);
+	client.lose();
+	app.session.poll();
+	app.render();
+	frame_at(&mut app, 100.0);
+	frame_at(&mut app, 200.0);
+
+	let input = app.stage.grid(&app.ui, pane).unwrap().input();
+	app.ui.focus(input);
+	let press = |app: &mut Tern, key| {
+		super::super::keys::publish(app);
+		app.stage.lend_terms(&mut app.session);
+		app.ui.handle_input(InputEvent::KeyDown {
+			key,
+			mods: Modifiers::default(),
+			repeat: false,
+			physical: Default::default(),
+		});
+		app.stage.reclaim_terms(&mut app.session);
+		deliver(app);
+		let screen = app
+			.session
+			.pane(pane)
+			.unwrap()
+			.ended
+			.as_ref()
+			.unwrap()
+			.screen();
+		(screen.display_offset(), screen.history_len())
+	};
+	Command::PageUp.run(&mut app);
+	let from = app.session.pane(pane).unwrap().ended.as_ref().unwrap();
+	let from = from.screen().display_offset();
+	let (up, _) = press(&mut app, Key::PageUp);
+	assert!(from > 0 && up > from, "Page Up goes on up: {from} to {up}");
+	let (down, _) = press(&mut app, Key::PageDown);
+	assert_eq!(down, from, "and Page Down back");
+	let (top, all) = press(&mut app, Key::F(6));
+	assert_eq!(top, all, "the bound key goes to the top");
+
+	let status = super::super::widgets::status(&app.session);
+	assert_eq!(status.lines, all, "the Scrollback widget counts its lines");
+
+	let kept = app.session.pane_mut(pane).unwrap().ended.as_mut().unwrap();
+	kept.screen_mut().select((0, 0), (0, 5));
+	let root = app.stage.pane_root(pane).unwrap();
+	let head = app.ui.query_all_in(root, ".tn-head").unwrap()[0];
+	let at = app.ui.rect(head).raw().center();
+	app.ui.handle_input(InputEvent::PointerDown {
+		x:       at.x,
+		y:       at.y,
+		button:  PointerButton::Secondary,
+		clicks:  1,
+		pointer: Pointer::MOUSE,
+		mods:    Modifiers::default(),
+	});
+	deliver(&mut app);
+	frame_at(&mut app, 300.0);
+	let menu = app.menus.root().expect("the header's menu");
+	let copy = app
+		.ui
+		.query_all_in(menu, ".mi")
+		.unwrap()
+		.into_iter()
+		.find(|&row| {
+			let text = app.ui.text_content(row);
+			text
+				.strip_prefix("Copy")
+				.is_some_and(|rest| !rest.starts_with(' '))
+		})
+		.expect("it offers Copy");
+	app.ui.click(copy);
+	deliver(&mut app);
+	assert_eq!(app.ui.copied(), Some("line 0"));
+
+	app.session.settings.git.external_editor.clear();
+	let mut t = 300.0;
+	for target in [ScrollbackTarget::External, ScrollbackTarget::Tern] {
+		app.session.settings.scrollback_target = target;
+		app.session.focus(pane);
+		Command::OpenScrollback.run(&mut app);
+		// Written on a thread of its own: a hang guard, not a timing.
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		let path = loop {
+			t += 16.0;
+			frame_at(&mut app, t);
+			deliver(&mut app);
+			let opened = match target {
+				ScrollbackTarget::Tern => app
+					.session
+					.panes
+					.iter()
+					.find_map(|p| Some(p.file()?.file.path.clone())),
+				ScrollbackTarget::External => app.system.json()["log"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.find(|call| call["op"] == "open-path")
+					.map(|call| std::path::PathBuf::from(call["path"].as_str().unwrap())),
+			};
+			if let Some(path) = opened {
+				break path;
+			}
+			assert!(std::time::Instant::now() < deadline, "the scrollback opens, {target:?}");
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		};
+		let written = std::fs::read_to_string(&path).expect("its snapshot");
+		std::fs::remove_file(&path).unwrap();
+		assert!(written.starts_with("line 0\n") && written.contains("needle"), "{written}");
+	}
+}
+
+/// The card over the text pane `id` keeps is titled `why`, which stays in sight
+/// however short the pane.
+#[cfg(desktop)]
+#[track_caller]
+fn assert_card_says(app: &mut Tern, id: u64, why: &str) {
+	let mut t = 1000.0;
+	for (h, short) in [(800.0, false), (240.0, true)] {
+		app.ui.set_viewport(1280.0, h, 1.0);
+		for _ in 0..3 {
+			app.render();
+			frame_at(app, t);
+			t += 400.0;
+		}
+		let root = app.stage.pane_root(id).expect("its view");
+		assert!(app.ui.has_class(root, "kept"));
+		let [card, icon, title] = [".tn-card", ".tn-card-ic", ".tn-card-t"]
+			.map(|sel| app.ui.query_all_in(root, sel).unwrap()[0]);
+		let icon = app.ui.rect(icon).raw();
+		assert_eq!(icon.h == 0.0, short, "the one-row card only in a short pane, {h}");
+		assert_eq!(app.ui.text_content(title), why, "{h}");
+		let (title, card) = (app.ui.rect(title).raw(), app.ui.rect(card).raw());
+		assert!(title.w > 0.0 && title.h > 0.0, "{h}: {title:?}");
+		assert!(title.y >= card.y - 0.5 && title.bottom() <= card.bottom() + 0.5, "{h}");
+		let detail = app.ui.query_all_in(root, ".tn-card-s").unwrap();
+		assert!(detail.is_empty(), "said once, {h}");
+	}
+}
+
+/// Nothing failed to start in a pane whose host was lost: its card names the
+/// loss.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_card_is_titled_with_the_loss() {
+	let (mut app, client, pane, _rx) = remote_pane(numbered_screen());
+	client.lose();
+	app.session.poll();
+	let why = app.session.pane(pane).unwrap().error.clone().unwrap();
+	assert_card_says(&mut app, pane, &why);
+}
+
+/// Has the daemon of `client` run pane `pane`, whose screen the window takes if
+/// `shown`, and then, after the link dropped, answer that it runs it no more.
+#[cfg(desktop)]
+fn goes(app: &mut Tern, client: &Client, pane: u64, shown: bool) {
+	let native = crate::session::hosts::native(pane);
+	let synced = |gone| wire::Reply::Synced {
+		pane: native,
+		seq: 0,
+		lines: 0,
+		replayed: false,
+		gone,
+		generation: 0,
+		child_pid: None,
+	};
+	client.hear(wire::Reply::Panes { epoch: 7, panes: vec![native] });
+	client.hear(wire::Reply::Snapshot {
+		pane:       native,
+		cols:       80,
+		rows:       24,
+		exited:     None,
+		keep_open:  true,
+		screen:     bytes::Bytes::from(numbered_screen().save()),
+		instance:   1,
+		restart_id: 0,
+	});
+	client.hear(synced(false));
+	for _ in 0..if shown { 200 } else { 0 } {
+		app.session.poll();
+		if !client.screen_waits(native) {
+			break;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
+	client.drops();
+	client.reconnects(wire::VERSION);
+	client.hear(wire::Reply::Panes { epoch: 8, panes: Vec::new() });
+	client.hear(synced(true));
+	app.session.poll();
+}
+
+/// Nor in one its daemon no longer runs: its card says that the session is
+/// gone.
+#[cfg(desktop)]
+#[test]
+fn a_gone_panes_card_is_titled_with_the_reason() {
+	let (mut app, client, pane, _rx) = remote_pane(numbered_screen());
+	goes(&mut app, &client, pane, true);
+	assert!(app.session.pane(pane).unwrap().keeps_text());
+	assert_card_says(&mut app, pane, &tr!("stage.session_link.the_session_is_gone"));
+
+	// A Retry that fails is a failed start, though the text stays.
+	client.hear(wire::Reply::Failed {
+		pane:       crate::session::hosts::native(pane),
+		error:      String::from("no such program"),
+		terminal:   false,
+		restart_id: 0,
+	});
+	app.session.poll();
+	assert!(app.session.pane(pane).unwrap().keeps_text());
+	let title = tr!("stage.stage.could_not_start_shell").into_owned();
+	assert_eq!(card_texts(&mut app, pane), (title, Some(String::from("no such program"))));
+}
+
+/// Also in one without text: a plugin's block, or a pane whose screen never
+/// came.
+#[cfg(desktop)]
+#[test]
+fn a_gone_panes_card_names_the_reason_without_text_too() {
+	for block in [true, false] {
+		let (mut app, client, pane, _rx) = remote_pane(numbered_screen());
+		let p = app.session.pane_mut(pane).unwrap();
+		if block {
+			p.plugin = Some(counter_block());
+		} else {
+			p.term = None;
+		}
+		goes(&mut app, &client, pane, block);
+		assert!(!app.session.pane(pane).unwrap().keeps_text());
+		let why = tr!("stage.session_link.the_session_is_gone").into_owned();
+		assert_eq!(card_texts(&mut app, pane), (why, None), "block: {block}");
+	}
+}
+
+/// What the card over pane `id` says: its title, and its detail if it has one.
+#[cfg(desktop)]
+fn card_texts(app: &mut Tern, id: u64) -> (String, Option<String>) {
+	app.render();
+	frame_at(app, 1000.0);
+	let root = app.stage.pane_root(id).expect("its view");
+	let text = |sel: &str| {
+		let node = app.ui.query_all_in(root, sel).unwrap().first().copied()?;
+		Some(app.ui.text_content(node))
+	};
+	(text(".tn-card-t").expect("its card"), text(".tn-card-s"))
+}
+
+/// Nor in one that has no text to keep: a plugin's block, or a chat that slept
+/// without a terminal here.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_card_names_the_loss_without_text_too() {
+	for block in [true, false] {
+		let (mut app, client, pane, _rx) = remote_pane(numbered_screen());
+		let p = app.session.pane_mut(pane).unwrap();
+		if block {
+			p.plugin = Some(counter_block());
+		} else {
+			p.term = None;
+			p.hibernated = true;
+		}
+		client.lose();
+		app.session.poll();
+		let p = app.session.pane(pane).unwrap();
+		assert!(p.ended.is_none());
+		let why = p.error.clone().expect("it was lost");
+		assert_eq!(card_texts(&mut app, pane), (why, None), "block: {block}");
+	}
+}
+
+/// A program that could not start says so, and why.
+#[cfg(desktop)]
+#[test]
+fn a_failed_starts_card_says_that_it_could_not_start() {
+	for block in [true, false] {
+		let (mut app, client, pane, _rx) = remote_pane(numbered_screen());
+		if block {
+			app.session.pane_mut(pane).unwrap().plugin = Some(counter_block());
+		}
+		client.hear(wire::Reply::Failed {
+			pane:       crate::session::hosts::native(pane),
+			error:      String::from("no such program"),
+			terminal:   true,
+			restart_id: 0,
+		});
+		app.session.poll();
+		let title = if block {
+			tr!("stage.stage.could_not_start_block")
+		} else {
+			tr!("stage.stage.could_not_start_shell")
+		};
+		let why = Some(String::from("no such program"));
+		assert_eq!(card_texts(&mut app, pane), (title.into_owned(), why));
+	}
+}
+
+/// On the phone, the end of a lost host's text can be read above the recover
+/// bar: a shell's last line, and a chat's composer.
+#[cfg(desktop)]
+#[test]
+fn a_phone_shows_the_end_of_a_lost_hosts_text_above_its_bar() {
+	use crate::view::phone::Script;
+
+	for chat in [false, true] {
+		let screen = if chat {
+			composer_screen()
+		} else {
+			numbered_screen()
+		};
+		let (mut app, client, pane, _rx) = remote_pane(screen);
+		Script::Phone(None).run(&mut app).unwrap();
+		// Lying down, only an unfolded phone is wide enough to keep the shell.
+		Script::Unfolded(None).run(&mut app).unwrap();
+		client.lose();
+		app.session.poll();
+		let mut t = 1000.0;
+		for (w, h, home) in [(390.0, 844.0, 34.0), (320.0, 480.0, 0.0), (844.0, 390.0, 21.0)] {
+			for font in [13, 24] {
+				let at = format!("chat {chat}, {w}x{h}, font {font}");
+				app.session.settings.font_size = font;
+				app.session.settings.ui_font_size = Some(font);
+				app.ui.set_viewport(w, h, 3.0);
+				crate::view::window::set_home_indicator(&mut app, home);
+				// The new size settles before the text scrolls.
+				for to in [None, Some(Command::ScrollTop), Some(Command::ScrollBottom)] {
+					if let Some(to) = to {
+						to.run(&mut app);
+					}
+					app.render();
+					for _ in 0..4 {
+						frame_at(&mut app, t);
+						t += 400.0;
+					}
+				}
+				let root = app.stage.pane_root(pane).expect("its view");
+				assert!(app.ui.has_class(root, "kept"));
+				let bar = app.ui.query_all_in(root, ".ta-exit").unwrap()[0];
+				let bar = app.ui.rect(bar).raw();
+				let end = if chat {
+					let field = app.ui.query_all_in(root, "[data-id='ed']").unwrap()[0];
+					app.ui.rect(field).raw()
+				} else {
+					let screen = app
+						.session
+						.pane(pane)
+						.unwrap()
+						.ended
+						.as_ref()
+						.unwrap()
+						.screen();
+					let last = (0..screen.rows())
+						.rev()
+						.find(|&row| {
+							screen
+								.runs(row)
+								.iter()
+								.any(|run| run.text.contains("needle"))
+						})
+						.unwrap_or_else(|| panic!("{at}: the last line is on the screen"));
+					let grid = app.stage.grid(&app.ui, pane).unwrap();
+					grid.cell_rect(&app.ui, last, 0, 1).unwrap()
+				};
+				let body = app.ui.query_all_in(root, ".tn-body").unwrap()[0];
+				let body = app.ui.rect(body).raw();
+				assert!(end.h > 0.0 && end.y >= body.y - 0.5, "{at}: {end:?} in {body:?}");
+				assert!(end.bottom() <= bar.y + 0.5, "{at}: {end:?} above {bar:?}");
+			}
+		}
+	}
+}
+
+/// However short its pane, a lost host's text shows a whole row clear of the
+/// card, whose buttons stay inside the pane.
+#[cfg(desktop)]
+#[test]
+fn a_lost_hosts_card_leaves_room_in_stacked_panes() {
+	let (mut app, client, first, rx) = remote_pane(numbered_screen());
+	let mut panes = vec![(first, rx)];
+	for _ in 0..3 {
+		app.session.split(crate::layout::Axis::Column);
+		let id = app.session.focus_id().expect("the new pane");
+		let (term, rx) = capture_terminal(numbered_screen());
+		app.session.pane_mut(id).unwrap().term = Some(term);
+		panes.push((id, rx));
+	}
+	app.render();
+	frame_at(&mut app, 50.0);
+	client.lose();
+	app.session.poll();
+	// Either side of the card's thresholds in stage.css: 260 and 70 px high, 320
+	// and 180 px wide. The others are the shortest and the narrowest panes, with
+	// the smallest and the largest fonts.
+	let default: &[(f32, f32)] = &[
+		(1280.0, 580.0),
+		(1280.0, 550.0),
+		(1280.0, 655.0),
+		(1280.0, 625.0),
+		(330.0, 800.0),
+		(310.0, 800.0),
+		(190.0, 240.0),
+		(174.0, 240.0),
+	];
+	let extreme: &[(f32, f32)] = &[(1280.0, 240.0), (420.0, 1600.0), (110.0, 240.0)];
+	let mut t = 100.0;
+	let (mut shortest, mut forms) = (f32::MAX, std::collections::BTreeSet::new());
+	for (font, ui, pad, sizes) in
+		[(13, 13, 10, default), (9, 28, 40, extreme), (28, 9, 40, extreme), (28, 28, 0, extreme)]
+	{
+		app.session.settings.font_size = font;
+		app.session.settings.ui_font_size = Some(ui);
+		app.session.settings.padding_y = pad;
+		for &(w, h) in sizes {
+			let at = format!("{w}x{h}, fonts {font}/{ui}");
+			app.ui.set_viewport(w, h, 1.0);
+			app.render();
+			for _ in 0..4 {
+				frame_at(&mut app, t);
+				t += 400.0;
+			}
+			for &(id, _) in &panes {
+				let root = app.stage.pane_root(id).expect("its view");
+				assert!(app.ui.has_class(root, "kept"));
+				let mut find = |sel: &str| {
+					let mut nodes = app.ui.query_all(sel).unwrap();
+					nodes.retain(|&n| app.ui.ancestors(n).any(|a| a == root));
+					nodes
+						.into_iter()
+						.map(|n| app.ui.rect(n).raw())
+						.collect::<Vec<_>>()
+				};
+				let body = find(".tn-body")[0];
+				let (grid, card) = (find(".tn-body > .tv")[0], find(".tn-card")[0]);
+				forms.insert((find(".tn-card-ic")[0].h > 0.0, find(".tn-card-t")[0].h > 0.0));
+				let buttons = find(".tn-card .btn");
+				assert_eq!(buttons.len(), 2);
+				for b in buttons {
+					assert!(
+						b.y >= body.y - 0.5
+							&& b.bottom() <= body.bottom() + 0.5
+							&& b.x >= body.x - 0.5
+							&& b.right() <= body.right() + 0.5,
+						"{at}: button {b:?} in {body:?}"
+					);
+				}
+				let screen = app
+					.session
+					.pane(id)
+					.unwrap()
+					.ended
+					.as_ref()
+					.unwrap()
+					.screen();
+				let line = screen.text_area_px().1 as f32 / f32::from(screen.rows());
+				// All the padding that a lost host's text keeps.
+				let pad = app.session.settings.padding().h.min(2.0);
+				assert!(card.bottom() <= grid.y + 0.5, "{at}: {card:?} covers {grid:?}");
+				// A window too small for its panes' least rows squeezes them
+				// further.
+				if body.h < MIN_ROWS * line {
+					continue;
+				}
+				assert!(grid.h >= pad + line - 0.5, "{at}: {grid:?}, line {line}");
+				let shown: String = (0..screen.rows())
+					.flat_map(|row| screen.runs(row))
+					.map(|run| run.text.trim_end().to_owned())
+					.collect();
+				// A narrow pane wraps the last line, and may show only its end.
+				let last = shown.ends_with("needle") || "needle".ends_with(&shown);
+				assert!(last && !shown.is_empty(), "{at}: the last line is in sight: {shown}");
+				shortest = shortest.min(body.h);
+			}
+		}
+	}
+	assert!(shortest < 70.0, "the shortest layout was reached: {shortest}");
+	let all = [(false, false), (false, true), (true, true)];
+	assert!(forms.iter().eq(&all), "the buttons, the row and the full card: {forms:?}");
 }

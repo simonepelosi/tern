@@ -16,8 +16,10 @@ use std::{
 
 use stencil_ui::{
 	Document, Event, EventKind, ExitTransition, Key, NodeId, RetainedComponent, ScrollBlock, Sheet,
-	Tag, sheet,
-	top_layer::{AnchorPlacement, DismissReason, InputTrap, KeyScope, LayerTier},
+	Tag,
+	gfx::Vec2,
+	sheet,
+	top_layer::{Anchor, AnchorPlacement, DismissReason, InputTrap, KeyScope, LayerTier},
 };
 
 use super::{MENU_BLINK_MS, SUBMENU_DELAY_MS, popover::show_overlay};
@@ -741,6 +743,9 @@ fn build(
 	for (sub, index) in subs {
 		*sub.parent.borrow_mut() = Some((Rc::downgrade(&level), index));
 	}
+	if rows.len() > 1 {
+		super::Slider::align_column(doc, root, ":scope > .mi-row .sld-v[data-steps]");
+	}
 	wire(doc, &level, &rows);
 	level
 }
@@ -974,6 +979,7 @@ fn open_sub(doc: &mut Document, level: &Rc<MenuLevel>, i: usize, first: bool) {
 	}
 	let opener = level.entries[i].node;
 	doc.remove_attr(sub.root, "hidden");
+	super::Slider::resize_column(doc, sub.root);
 	doc.set_attr(opener, "aria-expanded", "true");
 	doc.add_class(opener, "open");
 	level.open.set(Some(i));
@@ -1137,6 +1143,30 @@ fn remove_after_exit(doc: &mut Document, root: NodeId) {
 /// (a row's highlight) and [`PopupAction::MenuClosed`] (every close), all
 /// emitted from its root.
 pub fn open_menu(doc: &mut Document, place: PopupPlace, spec: &MenuSpec) -> PopupHandle {
+	let point = place.place.and_then(|p| match p.anchor {
+		Anchor::Point(point) => Some(point),
+		_ => None,
+	});
+	mount_menu(doc, place, spec, point)
+}
+
+/// Mounts a menu whose pointer anchor may be placed separately by its caller.
+pub(super) fn mount_menu(
+	doc: &mut Document,
+	place: PopupPlace,
+	spec: &MenuSpec,
+	point: Option<Vec2>,
+) -> PopupHandle {
+	// A menu opened at the press or by its invoker can take that release;
+	// a menu opened elsewhere must not steal an unrelated drag.
+	let tracks_press = doc.input().pressed_pointer().is_some_and(|(_, pos)| {
+		point == Some(pos)
+			|| place.invoker.is_some_and(|invoker| {
+				doc.input().press_target().is_some_and(|target| {
+					doc.contains(target) && doc.inclusive_ancestors(target).any(|n| n == invoker)
+				})
+			})
+	});
 	let root = doc.create(Tag::Div);
 	doc.add_class(root, "pop");
 	doc.set_attr(root, "part", "pop");
@@ -1228,6 +1258,18 @@ pub fn open_menu(doc: &mut Document, place: PopupPlace, spec: &MenuSpec) -> Popu
 			.unwrap_or(target);
 		key_down(doc, &active, Key::Escape);
 	});
+	if tracks_press {
+		doc.track_mouse_release(root, move |doc, hit| {
+			if menu_is_open(doc, root)
+				&& let Some(row) = doc.closest(hit, ".mi")
+				&& let Some(pop) = doc.parent(row)
+				&& let Some(level) = find_level(&level, pop)
+				&& let Some(i) = level.entries.iter().position(|entry| entry.node == row)
+			{
+				choose(doc, &level, i, false);
+			}
+		});
+	}
 	handle
 }
 

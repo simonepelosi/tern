@@ -19,7 +19,7 @@
 //! Once asked (the palette's Install omp, `view::managed`), Tern installs omp,
 //! the oh-my-pi coding agent's command line
 //! (one executable), into a folder of its own, keeps it on the newest stable
-//! build from build.stencil.so ([`update::build_url`]), puts it first on
+//! build from build.stencil.so ([`service::build_url`]), puts it first on
 //! `PATH` in the panes it starts ([`pane_path`]) and makes it the `omp` the
 //! user's own shells run where it can ([`global`]), however omp was installed
 //! before (Homebrew, mise, npm or bun, Nix, its installer, or not at all).
@@ -115,14 +115,14 @@ use std::{
 
 pub use engine::Occupant;
 use flume::{Receiver, RecvTimeoutError, Sender};
-pub use global::{Origin, Other};
+pub use global::{Origin, Other, packager};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stencil_encoding::hex;
 use stencil_os::user::Env;
 use stencil_thread::Wake;
 
-use crate::{account, signed, update};
+use crate::{account, service, signed, update};
 
 /// A product Tern installs and keeps up to date from the build service:
 /// [`OMP`], [`OVNFS`] or [`ABKIT`].
@@ -377,14 +377,14 @@ impl Root {
 	}
 
 	/// Installs omp `version` exactly from the build service
-	/// ([`update::build_url`]) for this machine's target, beside the build
+	/// ([`service::build_url`]) for this machine's target, beside the build
 	/// `bin/omp` runs (which stays), or as `bin/omp` when Tern runs none
 	/// here yet; its executable (an engine's folder).
 	///
 	/// # Errors
 	/// No such build for this target, or the download or install failed.
 	pub fn install_pinned(&self, version: &str) -> Result<PathBuf, String> {
-		pin(self, &update::build_url(), update::target(), version, &running_from())
+		pin(self, &service::build_url(), service::target(), version, &running_from())
 	}
 
 	/// `versions`.
@@ -582,10 +582,17 @@ impl State {
 			&& (self.waiting.is_some() || now.abs_diff(self.checked) >= update::CHECK_EVERY.as_secs())
 	}
 
-	/// How long a window waits after a check before the next one: a patch's
-	/// [`update::PATCH_RETRY`] while one is pending, else [`RETRY`].
-	const fn retry(&self) -> Duration {
-		if self.waiting.is_some() {
+	/// How long a window waits at `now` (Unix seconds) after a check before
+	/// the next one: a patch's [`update::PATCH_RETRY`] while one is pending,
+	/// else [`RETRY`]. A wait older than [`update::PATCH_WAIT`] stays saved
+	/// when the whole download that ended it failed: that is a failed check
+	/// like any other.
+	fn retry(&self, now: u64) -> Duration {
+		if self
+			.waiting
+			.as_ref()
+			.is_some_and(|wait| now.saturating_sub(wait.since) < update::PATCH_WAIT.as_secs())
+		{
 			update::PATCH_RETRY
 		} else {
 			RETRY
@@ -937,7 +944,7 @@ fn vouch(tool: &Tool, base: &str, offer: &Offer, asked: Asked<'_>) -> Result<Off
 			Asked::Exact(version) => version,
 		},
 		stable:  asked == Asked::Latest,
-		target:  update::target(),
+		target:  service::target(),
 		name:    &offer.name,
 	};
 	if offer.version != wanted.version {
@@ -1007,7 +1014,7 @@ fn published(
 /// that is older. A version that can't be asked about, or no clear answer,
 /// says no: the installed build stays.
 fn yanked(tool: &Tool, base: &str, version: &str) -> bool {
-	plain(version) && matches!(published(tool, base, update::target(), version), Ok(None))
+	plain(version) && matches!(published(tool, base, service::target(), version), Ok(None))
 }
 
 /// `GET url` with `query` (each value percent-encoded: a version's `+`
@@ -1019,7 +1026,7 @@ fn ask(
 	url: &str,
 	query: &[(&str, &str)],
 ) -> Result<Option<Offer>, String> {
-	let mut response = account::build_http_agent(url, Some(API_TIMEOUT))
+	let mut response = service::build_http_agent(url, Some(API_TIMEOUT))
 		.get(url)
 		.query_pairs(query.iter().copied())
 		.header("Accept", stencil_filetype::mime::APPLICATION_JSON)
@@ -1889,7 +1896,7 @@ impl Manager {
 		let (tx, events) = flume::unbounded();
 		stencil_thread::Builder::new(format!("tern-{}", tool.name), stencil_thread::Qos::User)
 			.spawn(move || {
-				run(Root::locate(tool), &update::build_url(), SYSTEM, auto, &rx, &tx, &wake);
+				run(Root::locate(tool), &service::build_url(), SYSTEM, auto, &rx, &tx, &wake);
 			})?;
 		Ok(Self { jobs, events, asked: AtomicBool::new(false) })
 	}
@@ -2020,7 +2027,7 @@ fn run(
 			None => None,
 		};
 		if let Some(outcome) = outcome {
-			next_try = Instant::now() + root.load().retry();
+			next_try = Instant::now() + root.load().retry(account::now());
 			failed = outcome.err();
 			if let Some(why) = &failed {
 				tracing::warn!(tool = root.tool.name, reason = %why, "tool manager failed");
@@ -2129,7 +2136,7 @@ fn check(
 	let donor = if installed.is_none() {
 		other
 			.as_ref()
-			.and_then(|other| donor(root.tool, base, update::target(), other, outside.version))
+			.and_then(|other| donor(root.tool, base, service::target(), other, outside.version))
 	} else {
 		None
 	};
@@ -2142,7 +2149,7 @@ fn check(
 			.or_else(|| donor.as_ref().map(|d| d.version.as_str())),
 		Kind::Engine(_) => None,
 	};
-	let offer = latest(root.tool, base, update::target(), from)?;
+	let offer = latest(root.tool, base, service::target(), from)?;
 	// What holds an engine's link path that Tern leaves (a local build, a
 	// link it didn't make): nothing is installed while it does.
 	let held = match root.tool.kind {

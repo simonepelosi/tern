@@ -3,12 +3,16 @@
 
 use std::fmt::Write as _;
 
-use stencil_code::OpenTarget;
+use stencil_code::{CodeAction, OpenTarget};
 use stencil_math::Vec2;
 use stencil_ui::{InputEvent, Key, Modifiers, Pointer};
 
 use super::{AWAY_MS, Act, HOVER_MS, button};
-use crate::markdown::tests::{App, app, frame};
+use crate::markdown::{
+	input::run_chord,
+	keys::Chord,
+	tests::{App, app, frame},
+};
 
 const DOC: &str = "Read [the docs](https://a.example/x) now.\n\nMore text below.\n";
 
@@ -153,12 +157,7 @@ fn the_link_chord_opens_the_field_for_the_selection() {
 		md.select(ui, 0, 4);
 		md.show(ui, doc);
 	});
-	let ran = crate::markdown::input::run_chord(
-		&mut app.ui,
-		app.md.root(),
-		crate::markdown::keys::Chord::Link,
-	);
-	assert!(ran);
+	assert!(run_chord(&mut app.ui, app.md.root(), Chord::Link));
 	assert!(app.md().chrome.card.is_editing());
 	let input = app
 		.md()
@@ -171,4 +170,57 @@ fn the_link_chord_opens_the_field_for_the_selection() {
 	app.ui.set_input_value(input, "https://c.example");
 	app.key(Key::Enter);
 	assert_eq!(app.text(), DOC.replacen("Read", "[Read](https://c.example)", 1));
+}
+
+#[test]
+fn the_read_only_link_chord_offers_open_and_copy_only_on_links() {
+	let mut app = app(DOC);
+	app.ui
+		.receive_action::<CodeAction>(app.host, |_, _, action| {
+			assert!(!matches!(action, CodeAction::Refused), "reading a link is not an edit");
+			false
+		});
+	let root = app.md.root();
+	app.with(|md, ui, _| {
+		md.set_editable(ui, false);
+		md.select(ui, 0, 4);
+	});
+	assert!(run_chord(&mut app.ui, root, Chord::Link));
+	assert!(!card_open(&mut app));
+
+	let pos = DOC.find("docs").expect("link text");
+	app.with(|md, ui, _| md.select(ui, pos, pos));
+	assert!(run_chord(&mut app.ui, root, Chord::Link));
+	frame(&mut app, 50.0);
+	let pop = app.md().chrome.card.pop().expect("link actions");
+	let actions = app.ui.tab_stops(pop);
+	let [open, copy] = actions.as_slice() else {
+		panic!("expected only Open and Copy");
+	};
+	assert_eq!(app.ui.focused(), Some(*open));
+	move_to(&mut app, 1.0, 700.0);
+	frame(&mut app, 500.0);
+	app.key(Key::Tab);
+	assert_eq!(app.ui.focused(), Some(*copy));
+	app.key(Key::Enter);
+	assert_eq!(app.ui.copied(), Some("https://a.example/x"));
+	assert!(app.editing());
+	assert!(run_chord(&mut app.ui, root, Chord::Link));
+	app.key(Key::Enter);
+	assert_eq!(app.opened(), vec![OpenTarget::Url("https://a.example/x".to_owned())]);
+	assert_eq!(app.text(), DOC);
+}
+
+#[test]
+fn switching_to_read_only_dismisses_the_link_field_without_applying_it() {
+	let mut app = app(DOC);
+	let pos = DOC.find("docs").expect("link text");
+	app.with(|md, ui, _| md.select(ui, pos, pos));
+	assert!(run_chord(&mut app.ui, app.md.root(), Chord::Link));
+	let input = app.ui.focused().expect("link field");
+	app.ui.set_input_value(input, "https://b.example/y");
+	app.with(|md, ui, _| md.set_editable(ui, false));
+	assert!(!card_open(&mut app));
+	assert!(app.editing());
+	assert_eq!(app.text(), DOC);
 }

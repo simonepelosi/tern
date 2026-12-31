@@ -7,7 +7,8 @@
 //! owner/name`; changes through `gh pr …`, `gh issue …` and `gh run …`.
 //! `gh` runs in the user's own environment ([`stencil_login::env`]), from
 //! the temporary folder (so no checkout's branches are touched), never
-//! prompting.
+//! prompting. On Windows, when `gh` is not installed natively, it falls back
+//! to `gh` inside the default WSL distribution's login shell.
 //!
 //! Headless sessions read the same answers from fixture files instead
 //! ([`Source::Fixtures`]): `<dir>/<owner>/<name>/<file>`, each file what
@@ -585,7 +586,138 @@ impl Source {
 	}
 }
 
+/// Builds the POSIX `sh` launcher run inside WSL (`--exec /bin/sh -c`) that
+/// saves stdin/stdout/stderr to descriptors 3/4/5, resolves the user's login
+/// shell (`/etc/passwd`, else `$SHELL`, else `/bin/sh`, following a NixOS-WSL
+/// wrapper's sibling `shell` symlink as `stencil_term::shell` does), starts it
+/// as an interactive login shell with startup I/O on `/dev/null`, and runs
+/// `$body` after restoring the original descriptors.
+#[cfg(any(all(desktop, windows), test))]
+macro_rules! wsl_gh_script {
+	($body:literal) => {
+		concat!(
+			"exec 3<&0 4>&1 5>&2; ",
+			"s=$(getent passwd \"$(id -un)\" 2>/dev/null); s=${s##*:}; ",
+			"case $s in /*) ;; *) s=${SHELL:-/bin/sh} ;; esac; ",
+			"[ -x \"$s\" ] || s=/bin/sh; ",
+			"n=${s##*/}; ",
+			"case $n in bash|zsh|fish) ;; *) [ -L \"${s%/*}/shell\" ] && ",
+			"t=$(readlink -f \"${s%/*}/shell\") && n=${t##*/} ;; esac; ",
+			"r='exec 0<&3 1>&4 2>&5 3<&- 4>&- 5>&-; ",
+			"unset TERN_ENV_CAPTURE TERN_WSL_GH_RUN; ",
+			$body,
+			"'; ",
+			"export TERN_ENV_CAPTURE=1; ",
+			"case $n in ",
+			"bash|zsh|sh|dash|ksh|mksh|ash|yash) ",
+			"exec \"$s\" -l -i -c \"$r\" _ \"$@\" </dev/null >/dev/null 2>/dev/null ;; ",
+			"fish) ",
+			"TERN_WSL_GH_RUN=$r exec \"$s\" -l -i -c ",
+			"'exec /bin/sh -c \"$TERN_WSL_GH_RUN\" _ $argv' -- \"$@\" </dev/null >/dev/null \
+			 2>/dev/null ;; ",
+			"*) ",
+			"exec /bin/sh -l -c \"$r\" _ \"$@\" </dev/null >/dev/null 2>/dev/null ;; ",
+			"esac",
+		)
+	};
+}
+
+/// Shell snippet run inside WSL by [`wsl_gh_command`].
+///
+/// Runs the user's interactive login shell with startup I/O on `/dev/null` so
+/// startup files (`/etc/profile`, `~/.profile`, `~/.bash_profile`, `~/.bashrc`,
+/// `~/.zprofile`, `~/.zshrc`, `config.fish`) populate `PATH` (mise shims,
+/// `~/.local/bin`, Homebrew, Nix) without corrupting stdout/stderr or consuming
+/// stdin. Restores the original descriptors, checks for `gh` (exiting 127 if
+/// absent), sets non-interactive `gh` variables without relying on `WSLENV`,
+/// and passes `args` verbatim via `"$@"`. Its first output line is
+/// [`WSL_GH_MARK`], which [`wsl_gh_output`] takes off again.
+#[cfg(any(all(desktop, windows), test))]
+const WSL_GH_SCRIPT: &str = wsl_gh_script!(
+	"command -v gh >/dev/null 2>&1 || exit 127; echo tern-gh; export GH_PROMPT_DISABLED=1 \
+	 GH_NO_UPDATE_NOTIFIER=1 NO_COLOR=1; exec gh \"$@\""
+);
+
+/// The line [`WSL_GH_SCRIPT`] prints right before it runs `gh`.
+#[cfg(any(all(desktop, windows), test))]
+const WSL_GH_MARK: &[u8] = b"tern-gh\n";
+
+/// Interactive variant of [`WSL_GH_SCRIPT`] for terminal tabs (`gh auth login`,
+/// `gh pr checkout`) that prompt the user on a PTY.
+#[cfg(any(all(desktop, windows), test))]
+const WSL_GH_INTERACTIVE_SCRIPT: &str = wsl_gh_script!("exec gh \"$@\"");
+
+/// Builds a `wsl.exe` command that runs `gh args` inside `distro`'s interactive
+/// login shell.
+///
+/// Uses `--exec /bin/sh -c` instead of `wsl.exe --` so every element of `args`
+/// crosses into WSL verbatim without space-concatenation or shell-quoting bugs,
+/// and sets `WSL_UTF8=1` so `wsl.exe`'s own diagnostics are UTF-8.
+#[cfg(any(all(desktop, windows), test))]
+pub(crate) fn wsl_gh_command(distro: &str, cwd: &str, args: &[&str]) -> std::process::Command {
+	let mut command = std::process::Command::new("wsl.exe");
+	command
+		.env("WSL_UTF8", "1")
+		.args(["-d", distro, "--cd", cwd, "--exec", "/bin/sh", "-c", WSL_GH_SCRIPT, "_"])
+		.args(args);
+	command
+}
+
+/// Arguments for `wsl.exe` to run `gh args` interactively on a PTY inside
+/// `distro`'s login shell (used for `gh auth login` and `gh pr checkout` tabs).
+#[cfg(any(all(desktop, windows), test))]
+pub(crate) fn wsl_gh_interactive_args(distro: &str, cwd: &str, args: &[&str]) -> Vec<String> {
+	["-d", distro, "--cd", cwd, "--exec", "/bin/sh", "-c", WSL_GH_INTERACTIVE_SCRIPT, "_"]
+		.into_iter()
+		.chain(args.iter().copied())
+		.map(str::to_owned)
+		.collect()
+}
+
+/// Whether `gh` is installed on the native Windows `PATH` that panes start
+/// with.
+#[cfg(windows)]
+pub(crate) fn native_gh_installed() -> bool {
+	let pane = stencil_login::env::pane("gh", &[]);
+	let path = pane
+		.as_deref()
+		.and_then(|env| {
+			env.iter()
+				.find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+		})
+		.map_or_else(|| std::env::var_os("PATH").unwrap_or_default(), |(_, path)| path.into());
+	stencil_os::path::which("gh", &path, None).is_some()
+}
+
+/// Whether `why` from [`stencil_os::bounded::output`] indicates `gh` was not
+/// found inside WSL (exit status 127 from [`WSL_GH_SCRIPT`]).
+///
+/// Matches both Windows (`exit code: 127`) and Unix (`exit status: 127`)
+/// [`std::process::ExitStatus`] formats, ahead of any truncated stderr head.
+#[cfg(any(all(desktop, windows), test))]
+fn wsl_gh_missing(why: &str) -> bool {
+	why.strip_prefix("exit code: 127")
+		.or_else(|| why.strip_prefix("exit status: 127"))
+		.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
+/// What `gh` itself wrote in `out`, a [`wsl_gh_command`]'s output; `None`
+/// when it never ran. A startup file ending in `exec fish` drops the command
+/// and still exits 0, which must not read as a comment or merge that went
+/// through.
+#[cfg(any(all(desktop, windows), test))]
+pub(crate) fn wsl_gh_output(mut out: Vec<u8>) -> Option<Vec<u8>> {
+	if !out.starts_with(WSL_GH_MARK) {
+		return None;
+	}
+	out.drain(..WSL_GH_MARK.len());
+	Some(out)
+}
+
 /// Runs `gh args` (input on its standard input): its output.
+///
+/// On Windows, falls back to `gh` inside the default WSL distribution when
+/// native `gh` is not installed.
 #[cfg(desktop)]
 fn gh(args: &[&str], input: Option<&[u8]>, limit: usize) -> Result<Vec<u8>, Fail> {
 	use std::time::{Duration, Instant};
@@ -599,19 +731,44 @@ fn gh(args: &[&str], input: Option<&[u8]>, limit: usize) -> Result<Vec<u8>, Fail
 	const TIMEOUT: Duration = Duration::from_mins(2);
 
 	let _span = tracing::debug_span!("gh", args = %args.join(" ")).entered();
-	let mut command = stencil_login::env::command("gh", args).ok_or(Fail::NoGh)?;
-	console::windowless(&mut command)
-		.current_dir(std::env::temp_dir())
-		.env("GH_PROMPT_DISABLED", "1")
-		.env("GH_NO_UPDATE_NOTIFIER", "1")
-		.env("NO_COLOR", "1");
-	bounded::output(command, input, Instant::now() + TIMEOUT, limit).map_err(|e| match e {
-		Bounded::NotFound => Fail::NoGh,
-		Bounded::Failed(why) => {
-			tracing::debug!(%why, "gh failed");
-			Fail::of(why)
+	let deadline = Instant::now() + TIMEOUT;
+	let native = stencil_login::env::command("gh", args)
+		.ok_or(Bounded::NotFound)
+		.and_then(|mut command| {
+			console::windowless(&mut command)
+				.current_dir(std::env::temp_dir())
+				.env("GH_PROMPT_DISABLED", "1")
+				.env("GH_NO_UPDATE_NOTIFIER", "1")
+				.env("NO_COLOR", "1");
+			bounded::output(command, input, deadline, limit)
+		});
+	match native {
+		Ok(out) => Ok(out),
+		#[cfg(windows)]
+		Err(Bounded::NotFound) => match crate::pathlink::default_distro() {
+			Some(distro) => {
+				let mut command = wsl_gh_command(distro, "/tmp", args);
+				console::windowless(&mut command);
+				let out = bounded::output(command, input, deadline, limit).map_err(|e| match e {
+					Bounded::NotFound => Fail::NoGh,
+					Bounded::Failed(why) if wsl_gh_missing(&why) => Fail::NoGh,
+					Bounded::Failed(why) => {
+						tracing::debug!(%why, "wsl gh failed");
+						Fail::of(why)
+					},
+				})?;
+				wsl_gh_output(out)
+					.ok_or_else(|| Fail::Gh("the WSL login shell did not run gh".to_owned()))
+			},
+			None => Err(Fail::NoGh),
 		},
-	})
+		#[cfg(not(windows))]
+		Err(Bounded::NotFound) => Err(Fail::NoGh),
+		Err(Bounded::Failed(why)) => {
+			tracing::debug!(%why, "gh failed");
+			Err(Fail::of(why))
+		},
+	}
 }
 
 /// Reads `bytes` as JSON.
@@ -1315,5 +1472,220 @@ mod tests {
 		};
 		assert_eq!(issue(gh, "o/r", 9), Err(missing.clone()));
 		assert_eq!(calls.get(), 1, "asked once");
+	}
+
+	#[test]
+	fn wsl_gh_command_preserves_args_isolates_startup_and_flags_missing_gh() {
+		let command = wsl_gh_command("Ubuntu", "/tmp", &["api", "graphql", "-f", "q=a 'b' \"c\""]);
+		assert_eq!(command.get_program(), "wsl.exe");
+		assert!(
+			command
+				.get_envs()
+				.any(|(k, v)| k == "WSL_UTF8" && v == Some(std::ffi::OsStr::new("1"))),
+			"WSL_UTF8=1 must be set on wsl.exe"
+		);
+		let args: Vec<&str> = command
+			.get_args()
+			.map(|a| a.to_str().expect("utf8"))
+			.collect();
+		assert_eq!(args, [
+			"-d",
+			"Ubuntu",
+			"--cd",
+			"/tmp",
+			"--exec",
+			"/bin/sh",
+			"-c",
+			WSL_GH_SCRIPT,
+			"_",
+			"api",
+			"graphql",
+			"-f",
+			"q=a 'b' \"c\"",
+		]);
+
+		assert_eq!(
+			wsl_gh_interactive_args("Ubuntu", "/tmp", &[
+				"auth",
+				"login",
+				"--hostname",
+				"github.com",
+				"--web",
+			]),
+			[
+				"-d",
+				"Ubuntu",
+				"--cd",
+				"/tmp",
+				"--exec",
+				"/bin/sh",
+				"-c",
+				WSL_GH_INTERACTIVE_SCRIPT,
+				"_",
+				"auth",
+				"login",
+				"--hostname",
+				"github.com",
+				"--web",
+			]
+		);
+
+		assert!(wsl_gh_missing("exit code: 127"));
+		assert!(wsl_gh_missing("exit code: 127: \"truncated...\""));
+		assert!(wsl_gh_missing("exit status: 127"));
+		assert!(wsl_gh_missing("exit status: 127: \"truncated...\""));
+		assert!(!wsl_gh_missing("exit code: 1270"));
+		assert!(!wsl_gh_missing("exit status: 1270"));
+		assert!(!wsl_gh_missing("exit code: 1: \"exit code: 127\""));
+		assert!(!wsl_gh_missing("exit status: 1"));
+		assert!(!wsl_gh_missing(""));
+		assert_eq!(wsl_gh_output(Vec::new()), None, "a shell that exits 0 without running gh");
+
+		#[cfg(unix)]
+		{
+			use std::{
+				os::unix::fs::PermissionsExt as _,
+				path::Path,
+				time::{Duration, Instant},
+			};
+
+			use stencil_os::bounded::{self, Bounded};
+
+			let dir = tempfile::tempdir().expect("temp dir");
+			let bin = dir.path().join("bin");
+			std::fs::create_dir_all(&bin).expect("bin dir");
+			let stub = bin.join("gh");
+			std::fs::write(
+				&stub,
+				"#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s\n' \"${GH_PROMPT_DISABLED:-}\" \
+				 \"${GH_NO_UPDATE_NOTIFIER:-}\" \"${NO_COLOR:-}\" \"${TERN_ENV_CAPTURE:-}\" \"$#\" \
+				 \"$2\"\ncat\n",
+			)
+			.expect("write stub");
+			std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+			let run = |label: &str, shell: &str, home: &Path, script: &str, args: &[&str]| {
+				let getent_dir = dir.path().join(format!("getent-{label}"));
+				std::fs::create_dir_all(&getent_dir).expect("getent dir");
+				let getent = getent_dir.join("getent");
+				std::fs::write(
+					&getent,
+					format!("#!/bin/sh\necho me:x:1:1::{}:{shell}\n", home.display()),
+				)
+				.expect("write getent");
+				std::fs::set_permissions(&getent, std::fs::Permissions::from_mode(0o755))
+					.expect("chmod getent");
+
+				let mut cmd = std::process::Command::new("/bin/sh");
+				cmd.env_clear()
+					.env("HOME", home)
+					.env("PATH", format!("{}:/usr/bin:/bin", getent_dir.display()))
+					.args(["-c", script, "_"])
+					.args(args);
+				bounded::output(cmd, Some(b"body\n"), Instant::now() + Duration::from_secs(10), 4096)
+			};
+
+			// Apple's bash, its `/bin/sh` too, closes the descriptors the
+			// script saves when it starts as an interactive login shell; the
+			// ones WSL distributions ship keep them.
+			let apple = cfg!(target_os = "macos");
+			let sh = if apple { "/bin/dash" } else { "/bin/sh" };
+
+			// POSIX `sh`: `.profile` runs after `/etc/profile`, prints
+			// stdout/stderr noise, and attempts to read stdin; none of it leaks
+			// into `gh`'s pipes.
+			let sh_home = dir.path().join("home-sh");
+			std::fs::create_dir_all(&sh_home).expect("sh home");
+			std::fs::write(
+				sh_home.join(".profile"),
+				format!(
+					"echo 'welcome from profile'\necho 'profile stderr' >&2\nread -r eaten || \
+					 true\nexport PATH=\"{}:$PATH\"\n",
+					bin.display()
+				),
+			)
+			.expect("write sh .profile");
+			let out = run("sh", sh, &sh_home, WSL_GH_SCRIPT, &["api", "a 'b' \"c\" $HOME"])
+				.expect("sh stub gh succeeds");
+			let out = wsl_gh_output(out).expect("gh ran");
+			assert_eq!(String::from_utf8_lossy(&out), "1|1|1||2|a 'b' \"c\" $HOME\nbody\n");
+
+			// Interactive variant leaves prompt/color env vars unset.
+			let out =
+				run("sh-interactive", sh, &sh_home, WSL_GH_INTERACTIVE_SCRIPT, &["auth", "login"])
+					.expect("interactive stub gh succeeds");
+			assert_eq!(String::from_utf8_lossy(&out), "||||2|login\nbody\n");
+
+			// `bash` with Debian-style `.profile` -> `.bashrc` guarded on `$-`
+			// containing `i`: `PATH` added only in `.bashrc` is found and
+			// startup output/stdin reads are isolated.
+			if !apple && Path::new("/bin/bash").is_file() {
+				let bash_home = dir.path().join("home-bash");
+				std::fs::create_dir_all(&bash_home).expect("bash home");
+				std::fs::write(
+					bash_home.join(".profile"),
+					"if [ -n \"$BASH_VERSION\" ] && [ -f \"$HOME/.bashrc\" ]; then . \
+					 \"$HOME/.bashrc\"; fi\n",
+				)
+				.expect("write bash .profile");
+				std::fs::write(
+					bash_home.join(".bashrc"),
+					format!(
+						"case $- in *i*) ;; *) return;; esac\necho 'welcome from bashrc'\necho 'bashrc \
+						 stderr' >&2\nread -r eaten || true\nexport PATH=\"{}:$PATH\"\n",
+						bin.display()
+					),
+				)
+				.expect("write .bashrc");
+				let out =
+					run("bash", "/bin/bash", &bash_home, WSL_GH_SCRIPT, &["api", "a 'b' \"c\" $HOME"])
+						.expect("bash stub gh succeeds");
+				let out = wsl_gh_output(out).expect("gh ran");
+				assert_eq!(String::from_utf8_lossy(&out), "1|1|1||2|a 'b' \"c\" $HOME\nbody\n");
+			}
+
+			// `fish` with interactive `config.fish` adding `PATH` and writing
+			// noise to stdout/stderr.
+			let fish = ["/usr/bin/fish", "/usr/local/bin/fish", "/opt/homebrew/bin/fish"]
+				.into_iter()
+				.find(|path| Path::new(path).is_file());
+			if let Some(fish) = fish {
+				let fish_home = dir.path().join("home-fish");
+				let fish_cfg = fish_home.join(".config/fish");
+				std::fs::create_dir_all(&fish_cfg).expect("fish cfg");
+				std::fs::write(
+					fish_cfg.join("config.fish"),
+					format!(
+						"if status is-interactive\n\techo 'welcome from fish'\n\techo 'fish stderr' \
+						 >&2\n\tset -gx PATH \"{}\" $PATH\nend\n",
+						bin.display()
+					),
+				)
+				.expect("write config.fish");
+				let out = run("fish", fish, &fish_home, WSL_GH_SCRIPT, &["api", "a 'b' \"c\" $HOME"])
+					.expect("fish stub gh succeeds");
+				let out = wsl_gh_output(out).expect("gh ran");
+				assert_eq!(String::from_utf8_lossy(&out), "1|1|1||2|a 'b' \"c\" $HOME\nbody\n");
+			}
+
+			// Without `gh` on `PATH` (reset by `.profile` after `/etc/profile`,
+			// even if the host has a real `gh` or startup writes >200 chars of
+			// stderr), exit status 127 maps back to `Fail::NoGh`.
+			let empty_bin = dir.path().join("empty");
+			std::fs::create_dir_all(&empty_bin).expect("empty dir");
+			let missing_home = dir.path().join("home-missing");
+			std::fs::create_dir_all(&missing_home).expect("missing home");
+			let noise = "x".repeat(300);
+			std::fs::write(
+				missing_home.join(".profile"),
+				format!("echo '{noise}' >&2\nexport PATH=\"{}\"\n", empty_bin.display()),
+			)
+			.expect("write missing .profile");
+			let err = run("missing", sh, &missing_home, WSL_GH_SCRIPT, &["--version"]).unwrap_err();
+			match err {
+				Bounded::Failed(why) => assert!(wsl_gh_missing(&why), "{why}"),
+				other => panic!("expected Failed with exit 127, got {other:?}"),
+			}
+		}
 	}
 }

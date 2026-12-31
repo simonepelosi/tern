@@ -173,7 +173,7 @@ impl Choice {
 
 /// The tray for `summary`: the mark (with its dot while a pane waits), the
 /// waiting count beside it where the system shows text there, what the
-/// panes do as its tooltip, and the menu.
+/// panes do as its tooltip (on macOS its `VoiceOver` name), and the menu.
 pub(super) fn tray(summary: &Summary, shown: Shown, platform: Platform, icons: &Icons) -> Tray {
 	let icon = if summary.waiting > 0 {
 		&icons.waiting
@@ -227,7 +227,8 @@ fn header(summary: &Summary) -> String {
 	}
 }
 
-/// The icon's hover text: `Tern: 2 working, 1 needs you`.
+/// The icon's hover text, on macOS its `VoiceOver` name: `Tern: 2 working,
+/// 1 needs you`.
 fn tooltip(summary: &Summary) -> String {
 	let parts = status(summary);
 	if parts.is_empty() {

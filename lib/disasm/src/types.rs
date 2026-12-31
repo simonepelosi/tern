@@ -218,48 +218,51 @@ pub struct FatSelection {
 pub struct BackendCapabilities {
 	/// Whether decompilation (pseudocode / HLIL) is available.
 	#[serde(default)]
-	pub decompiler:   bool,
+	pub decompiler:       bool,
 	/// Available IL / decompiler representations (e.g. `["pseudocode",
 	/// "microcode"]` or `["hlil", "mlil", "llil"]`).
 	#[serde(default)]
-	pub il_levels:    Vec<String>,
+	pub il_levels:        Vec<String>,
 	/// Whether the backend supports database undo/redo.
 	#[serde(default)]
-	pub undo:         bool,
+	pub undo:             bool,
 	/// Whether the backend supports patching bytes.
 	#[serde(default)]
-	pub patch_bytes:  bool,
+	pub patch_bytes:      bool,
 	/// Whether the backend supports editing local types.
 	#[serde(default)]
-	pub edit_types:   bool,
+	pub edit_types:       bool,
 	/// Whether the Python REPL (`exec`) is available.
 	#[serde(default)]
-	pub python_repl:  bool,
+	pub python_repl:      bool,
 	/// Whether Hex-Rays microcode inspection is available.
 	#[serde(default)]
-	pub microcode:    bool,
+	pub microcode:        bool,
 	/// Whether inline instruction assembly / patching is available.
 	#[serde(default)]
-	pub assemble:     bool,
+	pub assemble:         bool,
 	/// Whether function stack-frame inspection and editing is available.
 	#[serde(default)]
-	pub stack_frames: bool,
+	pub stack_frames:     bool,
 	/// Whether segment attribute editing is available.
 	#[serde(default)]
-	pub segment_edit: bool,
+	pub segment_edit:     bool,
 	/// Whether local variable mapping (`map_lvar` / `unmap_lvar`) is available.
 	#[serde(default)]
-	pub lvar_mapping: bool,
+	pub lvar_mapping:     bool,
 	/// Whether type libraries (TIL) listing and loading is available.
 	#[serde(default)]
-	pub type_libs:    bool,
+	pub type_libs:        bool,
 	/// Whether FLIRT / library signature listing and application is available.
 	#[serde(default)]
-	pub signatures:   bool,
+	pub signatures:       bool,
 	/// Whether producing output files (`.asm`, `.lst`, `.c`, `.h`, `.map`,
 	/// patched binary) is available.
 	#[serde(default)]
-	pub export_files: bool,
+	pub export_files:     bool,
+	/// Whether functions can be sorted into folders.
+	#[serde(default)]
+	pub function_folders: bool,
 }
 
 /// Summary metadata for an opened binary / database.
@@ -809,6 +812,55 @@ pub struct FunctionInfo {
 	/// Incoming xref count.
 	#[serde(default)]
 	pub xrefs:     u32,
+	/// Folder holding the function (`"/net/http"`), unless it is at the root.
+	/// Of several, the one whose functions were asked for, else the first.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub folder:    Option<String>,
+}
+
+impl FunctionInfo {
+	/// Whether the function has a name of its own, not one made up from its
+	/// address.
+	pub fn is_named(&self) -> bool {
+		self
+			.name
+			.strip_prefix("sub_")
+			.is_none_or(|hex| u64::from_str_radix(hex, 16) != Ok(self.ea))
+	}
+}
+
+/// Folder in the Functions navigator panel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionFolder {
+	/// Path from the root, e.g. `"/net/http"`.
+	pub path:      String,
+	/// Functions directly inside.
+	#[serde(default)]
+	pub functions: u64,
+}
+
+impl FunctionFolder {
+	/// The folder's own name.
+	pub fn name(&self) -> &str {
+		self.path.rsplit('/').next().unwrap_or_default()
+	}
+
+	/// The path of the folder around `path` (`"/"` at the top).
+	pub fn parent(path: &str) -> &str {
+		match path.rsplit_once('/') {
+			Some((parent, _)) if !parent.is_empty() => parent,
+			_ => "/",
+		}
+	}
+}
+
+/// One entry of the function tree; several folders can list one function.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionLink {
+	/// Function EA.
+	pub ea:     u64,
+	/// Path of the folder holding this entry (`"/"` for the root).
+	pub folder: String,
 }
 
 /// String literal entry in the Strings navigator panel.
@@ -1445,6 +1497,8 @@ pub enum InvalidationScope {
 	Pseudo,
 	/// Functions list.
 	Functions,
+	/// Function folders and what they hold.
+	Folders,
 	/// Strings list.
 	Strings,
 	/// Types list & details.
@@ -1912,5 +1966,26 @@ mod tests {
 			serde_json::from_str::<ExportResult>(&serde_json::to_string(&exp).unwrap()).unwrap(),
 			exp
 		);
+	}
+
+	#[test]
+	fn only_a_name_made_from_the_address_is_no_name() {
+		let named = |name: &str| {
+			let info = serde_json::json!({ "ea": 0x1400_u64, "name": name });
+			serde_json::from_value::<FunctionInfo>(info)
+				.unwrap()
+				.is_named()
+		};
+		assert!(!named("sub_1400"));
+		assert!(named("sub_1500"), "a kept name of a moved function");
+		assert!(named("sub_total") && named("main"));
+	}
+
+	#[test]
+	fn a_folder_knows_its_name_and_parent() {
+		let folder = FunctionFolder { path: String::from("/net/http"), functions: 0 };
+		assert_eq!(folder.name(), "http");
+		assert_eq!(FunctionFolder::parent("/net/http"), "/net");
+		assert_eq!(FunctionFolder::parent("/net"), "/");
 	}
 }

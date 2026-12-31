@@ -48,6 +48,14 @@
 //! from before they updated over the link take `tern remote update` on the
 //! host.
 //!
+//! The relay is optional
+//! ([`Settings::relay`](crate::settings::Settings::relay)): off, neither a
+//! client nor a user's own service contacts it, public STUN servers or the
+//! router, and hosts are reached over a network both are on. A change applies
+//! to what runs: a user's service starts again in place (and is refused, as at
+//! any start, if it was given a `--relay` URL), and a client's relay link
+//! stops.
+//!
 //! When a connection fails, `tern remote doctor [user@]HOST` on the client
 //! and `tern remote doctor --host` on the host ([`doctor`]) test each layer
 //! below on its own and say which one fails and how to fix it.
@@ -495,11 +503,17 @@ pub use origin::outside::{ForwardedPort, LocalPage, forwardable};
 pub use pages::PageProxy;
 #[cfg(native)]
 pub use rekey::{rekey, rekey_settings};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use relay::Switch as RelaySwitch;
+#[cfg(desktop)]
+pub(crate) use relay::cloud_gate;
 #[cfg(native)]
-#[doc(hidden)]
-pub use relay::use_relay;
+pub(crate) use relay::settings_changed;
 #[cfg(native)]
 pub use relay::use_stun_servers;
+#[cfg(native)]
+#[doc(hidden)]
+pub use relay::{use_relay, use_settings};
 #[cfg(desktop)]
 pub use setup::{Setup, SetupDone, SetupEvent, SetupOptions, SetupStep};
 #[cfg(desktop)]

@@ -1650,6 +1650,13 @@ impl FragCanvas {
 		// Replay keeps the target, geometry and draw list. With no damaged
 		// tiles it can keep the published bindings and hashes verbatim.
 		if changed || !replayed {
+			let redraw = if !changed {
+				self.published.as_ref().and_then(|p| p.redraw.clone())
+			} else if canvas.frame.shift.is_some() {
+				None
+			} else {
+				canvas.damage.redraw.clone()
+			};
 			self.published = canvas.frame.frame_target.as_ref().map(|t| {
 				#[cfg_attr(
 					wasm,
@@ -1659,15 +1666,16 @@ impl FragCanvas {
 					)
 				)]
 				Arc::new(Published {
-					size:       self.size,
-					scale:      self.scale,
-					at:         self.window.at,
-					px:         self.px,
-					dims:       [t.w, t.h],
+					size: self.size,
+					scale: self.scale,
+					at: self.window.at,
+					px: self.px,
+					dims: [t.w, t.h],
 					generation: self.generation,
-					tiles:      canvas.damage.tiles.clone(),
-					bind:       t.bind.clone(),
-					blank:      canvas.blank(),
+					tiles: canvas.damage.tiles.clone(),
+					redraw,
+					bind: t.bind.clone(),
+					blank: canvas.blank(),
 				})
 			});
 		}

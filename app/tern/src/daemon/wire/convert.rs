@@ -521,6 +521,7 @@ impl From<&Spawn> for pb::Spawn {
 			plugin:    spawn.plugin.as_ref().map(pb::PluginLaunch::from),
 			limits:    spawn.limits.as_ref().map(pb::TabLimits::from),
 			reopens:   spawn.reopens,
+			folder_of: spawn.folder_of,
 		}
 	}
 }
@@ -545,6 +546,7 @@ impl TryFrom<pb::Spawn> for Spawn {
 			plugin:    pb.plugin.map(PluginLaunch::from),
 			limits:    limits_of(pb.limits)?,
 			reopens:   pb.reopens,
+			folder_of: pb.folder_of,
 		})
 	}
 }
@@ -770,6 +772,7 @@ impl From<&PaneInfo> for pb::PaneInfo {
 			title:            pane.title.clone(),
 			followed:         pane.followed,
 			omp_session_file: pane.omp_session_file.clone(),
+			acp_session:      pane.acp_session.clone(),
 			quiet_ms:         pane.quiet_ms,
 			working:          pane.working,
 			hibernated:       pane.hibernated,
@@ -799,6 +802,7 @@ impl TryFrom<pb::PaneInfo> for PaneInfo {
 			title:            pb.title,
 			followed:         pb.followed,
 			omp_session_file: pb.omp_session_file,
+			acp_session:      pb.acp_session,
 			quiet_ms:         pb.quiet_ms,
 			working:          pb.working,
 			hibernated:       pb.hibernated,

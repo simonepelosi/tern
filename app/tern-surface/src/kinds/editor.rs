@@ -177,26 +177,28 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decor {
 	/// Start (UTF-16 offset, inclusive).
-	pub from:      usize,
+	pub from:         usize,
 	/// End (UTF-16 offset, exclusive).
-	pub to:        usize,
+	pub to:           usize,
 	/// Span style tokens.
-	pub s:         String,
+	pub s:            String,
 	/// Span effect (`shimmer`, `pulse`) or empty.
-	pub fx:        String,
+	pub fx:           String,
+	/// Icon drawn over the decoration's first Unicode scalar when available.
+	pub leading_icon: Option<Arc<str>>,
 	/// The image blob the range stands for: a native copy copies it
 	/// ([`Copied`]).
-	pub blob:      Option<String>,
+	pub blob:         Option<String>,
 	/// Explicit indivisibility; absent means the old phone heuristic may apply.
-	pub atom:      Option<bool>,
+	pub atom:         Option<bool>,
 	/// Structured `RichText` payload, copied without interpreting it.
-	pub rich_atom: Option<Value>,
+	pub rich_atom:    Option<Value>,
 	/// Plain-text clipboard fallback for the range.
-	pub plain:     Option<String>,
-	/// What a click on the range opens: a skill chip's `SKILL.md`.
-	pub href:      Option<String>,
+	pub plain:        Option<String>,
+	/// What a click on the range opens ([`atom_href`]).
+	pub href:         Option<String>,
 	/// Whether a click opens this pasted-text atom for editing.
-	pub paste:     bool,
+	pub paste:        bool,
 }
 
 impl Decor {
@@ -207,11 +209,7 @@ impl Decor {
 		let atom = p.bool("atom");
 		let rich_atom = p.get("richAtom").filter(|atom| atom.is_object());
 		let plain = p.str("plain");
-		let href = rich_atom
-			.filter(|atom| atom.get("type").and_then(Value::as_str) == Some("skill"))
-			.and_then(|atom| atom.get("path")?.as_str())
-			.filter(|path| !path.is_empty())
-			.map(str::to_owned);
+		let href = rich_atom.and_then(atom_href).map(str::to_owned);
 		let paste = plain.is_some()
 			&& rich_atom.is_some_and(|atom| atom.get("type").and_then(Value::as_str) == Some("paste"));
 		if from >= to
@@ -225,6 +223,10 @@ impl Decor {
 			to,
 			s: p.str("s").unwrap_or_default().to_owned(),
 			fx: p.str("fx").unwrap_or_default().to_owned(),
+			leading_icon: p
+				.str("leadingIcon")
+				.filter(|s| !s.is_empty())
+				.map(Arc::from),
 			blob: p.str("blob").map(str::to_owned),
 			atom,
 			rich_atom: rich_atom.cloned(),
@@ -244,6 +246,9 @@ impl Decor {
 		}
 		if !self.fx.is_empty() {
 			map.insert("fx".into(), Value::String(self.fx.clone()));
+		}
+		if let Some(icon) = &self.leading_icon {
+			map.insert("leadingIcon".into(), Value::from(icon.as_ref()));
 		}
 		if let Some(blob) = &self.blob {
 			map.insert("blob".into(), Value::String(blob.clone()));
@@ -322,13 +327,15 @@ pub enum Piece {
 	/// A run of text with one look.
 	Text {
 		/// Byte range in the text.
-		range:    Range<usize>,
+		range:        Range<usize>,
 		/// Style tokens of the decorations covering it (space-separated).
-		s:        String,
+		s:            String,
 		/// Effect of the last decoration covering it that has one.
-		fx:       String,
+		fx:           String,
+		/// Icon at the start of this run, never repeated after a split.
+		leading_icon: Option<Arc<str>>,
 		/// Inside the selection.
-		selected: bool,
+		selected:     bool,
 	},
 	/// The caret (exactly once).
 	Caret,
@@ -379,13 +386,14 @@ pub fn pieces(text: &str, cursor: usize, anchor: Option<usize>, decor: &[Decor])
 		if a == caret {
 			out.push(Piece::Caret);
 		}
-		let covering = spans
-			.iter()
-			.filter(|(r, _)| r.start <= a && r.end >= b)
-			.map(|(_, d)| *d);
+		let covering = spans.iter().filter(|(r, _)| r.start <= a && r.end >= b);
 		let mut s = String::new();
 		let mut fx = String::new();
-		for d in covering {
+		let mut leading_icon = None;
+		for (r, d) in covering {
+			if r.start == a && d.leading_icon.is_some() {
+				leading_icon.clone_from(&d.leading_icon);
+			}
 			if !d.s.is_empty() {
 				if !s.is_empty() {
 					s.push(' ');
@@ -397,15 +405,18 @@ pub fn pieces(text: &str, cursor: usize, anchor: Option<usize>, decor: &[Decor])
 			}
 		}
 		let selected = sel.as_ref().is_some_and(|r| r.start <= a && r.end >= b);
-		if let Some(Piece::Text { range, s: ps, fx: pfx, selected: psel }) = out.last_mut()
+		if leading_icon.is_none()
+			&& let Some(Piece::Text { range, s: ps, fx: pfx, selected: psel, .. }) = out.last_mut()
 			&& *ps == s
 			&& *pfx == fx
 			&& *psel == selected
+			// Equally styled neighbours can still open different chats.
+			&& !spans.iter().any(|(r, d)| d.href.is_some() && (a == r.start || a == r.end))
 		{
 			range.end = b;
 			continue;
 		}
-		out.push(Piece::Text { range: a..b, s, fx, selected });
+		out.push(Piece::Text { range: a..b, s, fx, leading_icon, selected });
 	}
 	if caret == text.len() {
 		out.push(Piece::Caret);
@@ -541,6 +552,9 @@ struct Ed {
 	/// The program's ghost (a suffix it suggests at its caret) as last
 	/// sent; none for a secret.
 	ghost:      String,
+	/// A key accepting the ghost went to the program, which has changed
+	/// neither it nor the text since ([`take_suggestion`]).
+	accepted:   bool,
 	/// The text and caret expected once the program reads the input sent
 	/// to it ([`editing::Predict`]).
 	predict:    Predict,
@@ -963,10 +977,39 @@ impl Ed {
 		self.predict.clear();
 	}
 
-	fn expire_prediction(&mut self, now: f64) {
-		if self.predict.expired(now) {
+	/// Input of unknown effect went to the program
+	/// ([`editing::Predict::hold`]).
+	fn hold(&mut self) {
+		let (Some(d), false) = (&self.drawn, self.masked()) else {
+			return;
+		};
+		let reported = self.reported;
+		self
+			.predict
+			.hold(|| Echo { text: d.text.clone(), cursor: reported });
+	}
+
+	/// Input that leaves nothing to expect went to the program
+	/// ([`editing::Predict::forwarded`]).
+	fn forwarded(&mut self) {
+		let (Some(d), false) = (&self.drawn, self.masked()) else {
 			self.clear_prediction();
+			return;
+		};
+		if self.predict.has_splices() {
+			self.sel = None;
 		}
+		let reported = self.reported;
+		self
+			.predict
+			.forwarded(|| Echo { text: d.text.clone(), cursor: reported });
+	}
+
+	fn expire_prediction(&mut self, now: f64) {
+		if self.predict.expired(now) && self.predict.has_splices() {
+			self.sel = None;
+		}
+		self.predict.expire(now);
 	}
 
 	/// Maps a caret in the text the program will hold back to its drawing.
@@ -1442,10 +1485,12 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	ed.anchor = anchor.map(|_| shown_sel.anchor);
 	ed.modal = mode.is_some() || readonly;
 	ed.prompt = prompt;
-	ed.ghost.clear();
-	if !secret {
-		ed.ghost.push_str(p.str("ghost").unwrap_or_default());
+	let ghost = p.str("ghost").filter(|_| !secret).unwrap_or_default();
+	if edited || ed.ghost != ghost {
+		ed.accepted = false;
 	}
+	ed.ghost.clear();
+	ed.ghost.push_str(ghost);
 	// Atom boundaries can change without changing the styled runs.
 	let atom = |d: &Decor| (d.atom == Some(true)).then_some((d.from, d.to));
 	if ed.geom.is_some()
@@ -1623,6 +1668,25 @@ pub fn is_blank(ui: &Document, m: &Mounted) -> bool {
 	})
 }
 
+/// Takes the suggestion editor `m` draws in an empty field, for a key that
+/// accepts it: true once, until the program changes its text or ghost.
+///
+/// Never over text (the program's, typed ahead of it or composed), nor in a
+/// field edited modally or not at all.
+pub fn take_suggestion(m: &mut Mounted) -> bool {
+	if m.get::<Ed>().is_none() {
+		return false;
+	}
+	let ed = m.state::<Ed>();
+	let shown = !ed.modal
+		&& !ed.accepted
+		&& ed.drawn.as_ref().is_some_and(|d| {
+			d.text.is_empty() && d.ahead.is_empty() && d.preedit.is_none() && !d.ghost.is_empty()
+		});
+	ed.accepted |= shown;
+	shown
+}
+
 /// Whether editor `m` keeps `op` from its program ([`Ahead`]): text typed
 /// while its `typeahead` prop is set (no line breaks or other control
 /// characters, which go as a paste), and ⌫ while it holds kept text.
@@ -1724,6 +1788,15 @@ fn queue_prefix(text: &str, decor: &[Decor]) -> Option<Range<usize>> {
 	(marked && (text.starts_with("->") || text.starts_with("=>"))).then_some(0..2)
 }
 
+/// Whether `node` is an editor for a prompt written in Markdown: its composer
+/// takes one ([`stencil_term::surface::part::in_markdown_composer`]) and its
+/// draft is not code of its own (`lang`).
+pub fn takes_markdown_prompt(doc: &TermDoc, node: &Node) -> bool {
+	node.kind() == Kind::Editor
+		&& Props(node.props()).str("lang").is_none_or(str::is_empty)
+		&& stencil_term::surface::part::in_markdown_composer(doc, node)
+}
+
 /// Whether this editor requests Markdown drawing, directly or on its container.
 fn in_composer(doc: &TermDoc, node: &Node) -> bool {
 	let mut at = Some(node);
@@ -1757,6 +1830,11 @@ fn edit_plan(
 	let ed = m.get::<Ed>().filter(|ed| !ed.modal)?;
 	let d = ed.drawn.as_ref()?;
 	let flow = ed.text?;
+	// The program breaks the line where its caret is; one planned here on a
+	// caret about to move would land elsewhere.
+	if !local && op == Op::Command(EditCommand::InsertNewline) && ed.predict.unconfirmed(ui.now) {
+		return None;
+	}
 	let (text, cursor) = ed.state(ui.now)?;
 	let current = !ui.styles().dirty && !ui.layout().dirty && d.text == text;
 	let mut goal = ed.goal;
@@ -1897,6 +1975,29 @@ pub fn holds_input(m: &Mounted) -> bool {
 		.is_some_and(|ed| ed.unsent.is_some() || !ed.ahead.kept.is_empty())
 }
 
+/// Takes the input editor `m` holds ([`holds_input`]) as the text and caret
+/// (UTF-16) it draws with it; `None` without any and for a secret field's,
+/// which is dropped.
+pub fn take_draft(m: &mut Mounted) -> Option<(String, usize)> {
+	if !holds_input(m) {
+		return None;
+	}
+	let ed = m.state::<Ed>();
+	let ahead = std::mem::take(&mut ed.ahead);
+	let (Echo { mut text, cursor }, typed) = if let Some(Unsent { draft, .. }) = ed.unsent.take() {
+		// What went out already is part of the draft.
+		(draft, ahead.kept)
+	} else {
+		let text = ed.drawn.as_ref().map_or_default(|d| d.text.clone());
+		(Echo { text, cursor: ed.cursor }, ahead.shown())
+	};
+	if ed.secret.is_some() {
+		return None;
+	}
+	text.insert_str(utf16_to_byte(&text, cursor), &typed);
+	Some((text, cursor + typed.encode_utf16().count()))
+}
+
 /// The `edit` event bringing editor `m`'s program (node `id`, its text
 /// `program`) to the draft edited while its link was lost, the link being
 /// back at `now`: all of the program's text replaced, measured against it.
@@ -1963,7 +2064,8 @@ pub fn replay_finished(m: &Mounted) -> bool {
 /// ([`editing::Predict`]), and the typing expected draws at the caret at
 /// once ([`Ed::expected_typing`]). A key of unknown effect leaves it drawn
 /// until the program answers ([`editing::Predict::hold`]); one that sends
-/// the text drops it.
+/// the text drops it. Until then the text and caret are
+/// [`editing::Predict::unconfirmed`].
 pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 	if m.get::<Ed>().is_none() {
 		return false;
@@ -1985,8 +2087,8 @@ pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 				ed.expect_edit(next, from, at.cursor, 0);
 			}
 		},
-		Sent::Other => ed.predict.hold(),
-		Sent::Text(_) | Sent::Submit => ed.clear_prediction(),
+		Sent::Other => ed.hold(),
+		Sent::Text(_) | Sent::Submit => ed.forwarded(),
 	}
 	redraw_ahead(ui, m)
 }
@@ -2422,14 +2524,19 @@ fn editable<'m>(ui: &Document, m: &'m Mounted) -> Option<(&'m str, usize)> {
 	ed.state(ui.now)
 }
 
-/// The `edit` event putting `with` in editor `m` (node `id`) in place of all
-/// its text, the caret at `cursor` (UTF-16 into `with`), and expects the
-/// program to show it. `None` where [`content`] is.
+/// The `edit` event putting `with` in editor `m` (node `id`) in place of its
+/// text, the caret at `cursor` (UTF-16 into `with`), and expects the program
+/// to show it. `None` where [`content`] is.
+///
+/// The last `kept` bytes of `with` are text the editor ends in already: the
+/// edit stops ahead of them, so the program keeps the pasted texts and
+/// pictures it has there.
 pub fn rewrite(
 	ui: &mut Document,
 	m: &mut Mounted,
 	id: &str,
 	with: &str,
+	kept: usize,
 	cursor: usize,
 ) -> Option<Value> {
 	let el = m.el;
@@ -2440,9 +2547,13 @@ pub fn rewrite(
 	ed.expire_prediction(now);
 	ed.sel = None;
 	ed.goal = None;
-	let len = len16(&text);
-	let event = edit_event(id, &text, (0, len), with, cursor);
-	ed.expect_edit(Echo { text: with.to_owned(), cursor }, 0, len, len16(with));
+	let (head, tail) = with.split_at(with.len() - kept);
+	let (head, to) = match text.strip_suffix(tail) {
+		Some(replaced) => (head, len16(replaced)),
+		None => (with, len16(&text)),
+	};
+	let event = edit_event(id, &text, (0, to), head, cursor);
+	ed.expect_edit(Echo { text: with.to_owned(), cursor }, 0, to, len16(head));
 	ed.reselect(ui, el);
 	Some(event)
 }
@@ -2708,8 +2819,8 @@ fn pointer_up(st: &mut State, ui: &mut Document, ev: &Event, id: &str) {
 	}) {
 		return;
 	}
-	// A press on a link run (a skill chip) is its click's: placing the caret
-	// would redraw the runs and detach the pressed span, and the document
+	// A press on a link run (a skill or chat chip) is its click's: placing the
+	// caret would redraw the runs and detach the pressed span, and the document
 	// sends no click for a detached target ([`view::State::link_click`]
 	// opens it).
 	if st.link_click(ui, ev).is_some() {
@@ -3508,10 +3619,16 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 					line += d.text[range.clone()].matches('\n').count();
 				}
 			},
-			Piece::Text { range, s, fx, selected } => {
+			Piece::Text { range, s, fx, leading_icon, selected } => {
+				let style = RunStyle {
+					s,
+					fx,
+					leading_icon: leading_icon.as_deref().map(|name| (range.start, name)),
+					selected: *selected,
+				};
 				// Preserve contiguous text runs when there are no line decorations.
 				if !lined {
-					draw_run(ui, flow, d, range.clone(), s, fx, *selected);
+					draw_run(ui, flow, d, range.clone(), style);
 					continue;
 				}
 				let mut at = range.start;
@@ -3523,7 +3640,7 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 					let nl = d.text[at..range.end].find('\n').map(|i| at + i);
 					let end = nl.unwrap_or(range.end);
 					if end > at {
-						draw_run(ui, flow, d, at..end, s, fx, *selected);
+						draw_run(ui, flow, d, at..end, style);
 					}
 					if nl.is_some() {
 						draw_virt(ui, flow, d, line);
@@ -3559,51 +3676,45 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 	}
 }
 
+/// The icon stays at its source byte even as lines, elision, Markdown and
+/// syntax highlighting split the run into smaller parts.
+#[derive(Clone, Copy)]
+struct RunStyle<'a> {
+	s:            &'a str,
+	fx:           &'a str,
+	leading_icon: Option<(usize, &'a str)>,
+	selected:     bool,
+}
+
 /// Draws one run `range` of the text ([`draw_text`]), the part of it a
 /// picker's search bar shows ([`elide`]) inside a `span.sf-ed-elided`: in
 /// the text, so every offset holds, and laid out nowhere.
-fn draw_run(
-	ui: &mut Document,
-	flow: NodeId,
-	d: &Drawn,
-	range: Range<usize>,
-	s: &str,
-	fx: &str,
-	selected: bool,
-) {
+fn draw_run(ui: &mut Document, flow: NodeId, d: &Drawn, range: Range<usize>, style: RunStyle<'_>) {
 	let Some(elided) = d
 		.elided
 		.as_ref()
 		.map(|e| e.start.max(range.start)..e.end.min(range.end))
 		.filter(|e| e.start < e.end)
 	else {
-		draw_text(ui, flow, d, range, s, fx, selected);
+		draw_text(ui, flow, d, range, style);
 		return;
 	};
 	if range.start < elided.start {
-		draw_text(ui, flow, d, range.start..elided.start, s, fx, selected);
+		draw_text(ui, flow, d, range.start..elided.start, style);
 	}
 	let away = ui.create(Tag::Span);
 	ui.add_class(away, "sf-ed-elided");
 	ui.append(flow, away);
-	draw_text(ui, away, d, elided.clone(), s, fx, selected);
+	draw_text(ui, away, d, elided.clone(), style);
 	if elided.end < range.end {
-		draw_text(ui, flow, d, elided.end..range.end, s, fx, selected);
+		draw_text(ui, flow, d, elided.end..range.end, style);
 	}
 }
 
 /// Draws one run `range` of the text: Markdown looks, then highlighted
 /// token runs, inside a selection span when selected.
-fn draw_text(
-	ui: &mut Document,
-	flow: NodeId,
-	d: &Drawn,
-	range: Range<usize>,
-	s: &str,
-	fx: &str,
-	selected: bool,
-) {
-	let parent = if selected {
+fn draw_text(ui: &mut Document, flow: NodeId, d: &Drawn, range: Range<usize>, style: RunStyle<'_>) {
+	let parent = if style.selected {
 		let sel = ui.create(Tag::Span);
 		ui.add_class(sel, "sf-ed-sel");
 		ui.append(flow, sel);
@@ -3621,6 +3732,36 @@ fn draw_text(
 	} else {
 		parent
 	};
+	// A chat's label is one control even when its syntax has several runs.
+	// Keep the address out of the text renderer's generic link tooltip.
+	let link = d
+		.links
+		.iter()
+		.find(|(link, _)| link.start <= range.start && range.end <= link.end);
+	let (parent, href) =
+		if let Some((link, href)) = link.filter(|(_, href)| href.starts_with("tern://omp?")) {
+			let chip = ui.create(Tag::Span);
+			ui.add_class(chip, "sf-ed-chat");
+			ui.set_attr(chip, "data-href", href.clone());
+			if range.start == link.start {
+				ui.set_attr(chip, "role", "link");
+				ui.set_attr(chip, "aria-label", d.text[link.clone()].to_owned());
+				ui.set_attr(chip, "tabindex", "0");
+				ui.on_event(chip, EventKind::KeyDown, move |doc, ev| {
+					if ev.key == Some(stencil_ui::Key::Enter) && ev.target == chip {
+						ev.prevent();
+						ev.stop();
+						if !ev.repeat {
+							doc.click(chip);
+						}
+					}
+				});
+			}
+			ui.append(parent, chip);
+			(chip, None)
+		} else {
+			(parent, link.map(|(_, href)| href))
+		};
 	for (stretch, look) in tokenize(range, &d.md) {
 		let md_parent = match look {
 			Some(look) => {
@@ -3634,12 +3775,7 @@ fn draw_text(
 			None => parent,
 		};
 		for (part, token) in tokenize(stretch.clone(), &d.syntax) {
-			let href = d
-				.links
-				.iter()
-				.find(|(link, _)| link.start <= part.start && part.end <= link.end)
-				.map(|(_, href)| href.clone());
-			let paste_from = (href.is_none())
+			let paste_from = (link.is_none())
 				.then(|| {
 					d.pastes
 						.iter()
@@ -3647,15 +3783,6 @@ fn draw_text(
 						.map(|&(_, from)| from)
 				})
 				.flatten();
-			let span = Span {
-				t: d.text[part].to_owned(),
-				s: s.to_owned(),
-				fx: fx.to_owned(),
-				href,
-				title: None,
-				cite: Vec::new(),
-				status: None,
-			};
 			let into = match paste_from {
 				Some(from) => {
 					let paste = ui.create(Tag::Span);
@@ -3675,7 +3802,20 @@ fn draw_text(
 				},
 				None => into,
 			};
-			text::append(ui, into, std::slice::from_ref(&span));
+			// A shimmer paints the text and clears its color, so a logo in that
+			// color would leave a hole: the character stays.
+			let icon = style
+				.leading_icon
+				.filter(|(at, _)| *at == part.start && style.fx != "shimmer")
+				.and_then(|(_, name)| crate::icons::named(name));
+			let span = Span {
+				t: d.text[part].to_owned(),
+				s: style.s.to_owned(),
+				fx: style.fx.to_owned(),
+				href: href.cloned(),
+				..Span::default()
+			};
+			text::append_with_icon(ui, into, std::slice::from_ref(&span), icon);
 		}
 		for (idx, m) in d.md_math.iter().enumerate() {
 			if m.range.end > stretch.start && m.range.end <= stretch.end {
@@ -3685,8 +3825,23 @@ fn draw_text(
 	}
 }
 
+/// What a click on the chip of `atom` opens: a skill's `SKILL.md`, or the omp
+/// chat a mention links to. A mention names its chat by `link` beside a `url`
+/// only omp reads (`session://…`), or by a `tern://omp` `url` alone.
+fn atom_href(atom: &Value) -> Option<&str> {
+	let field = |name| atom.get(name).and_then(Value::as_str);
+	match field("type")? {
+		"skill" => field("path").filter(|path| !path.is_empty()),
+		"mention" => [field("link"), field("url")]
+			.into_iter()
+			.flatten()
+			.find(|url| url.starts_with("tern://omp?")),
+		_ => None,
+	}
+}
+
 /// The byte ranges of `text` that decorations with an `href` cover, and
-/// what each opens: their runs draw as links (`span.sf-link`), which a click
+/// what each opens: their runs draw as links or chat chips, which a click
 /// opens as any link on the surface does ([`crate::view::State::link_click`]).
 fn links(text: &str, decor: &[Decor]) -> Vec<(Range<usize>, String)> {
 	decor
@@ -4158,7 +4313,7 @@ mod tests {
 	use super::*;
 
 	fn text_piece(range: Range<usize>, s: &str, selected: bool) -> Piece {
-		Piece::Text { range, s: s.to_owned(), fx: String::new(), selected }
+		Piece::Text { range, s: s.to_owned(), fx: String::new(), leading_icon: None, selected }
 	}
 
 	fn decor(from: usize, to: usize, s: &str) -> Decor {

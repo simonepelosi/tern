@@ -469,6 +469,31 @@
 				color: #fff;
 			}
 		}
+		/* a swipe moves to the next or previous question (kinds/ask_swipe.rs): the question follows the
+		   finger a little and springs back; the tabs and the actions stay */
+		.sf-region.sf-dock
+			.sf-col[data-role='omp.editor.ask']
+			> :is(
+				[data-role='omp.ask.question'],
+				[data-role='omp.ask.preview'],
+				[data-role='omp.ask.options'],
+				[data-role='omp.ask.answers'],
+				[data-role='omp.ask.notice']
+			),
+		.sf-col[data-role='omp.ask.card'] .sf-col[data-role='omp.ask.open'] {
+			translate: var(--ph-ask-dx, 0px) 0;
+			transition: translate 0.35s var(--ph-spring);
+		}
+		/* the question slides under the card's edge and springs back from there. Docked, the card clips
+		   anyway; this is for the one older omp builds leave in the transcript, and only during a swipe:
+		   a deck's card passes over that edge as it is dragged and thrown */
+		.sf-col[data-role='omp.ask.card'].ph-ask-slide {
+			overflow-x: clip;
+		}
+		.sf-region.sf-dock .sf-col[data-role='omp.editor.ask'].ph-ask-drag > [data-role^='omp.ask.'],
+		.sf-col[data-role='omp.ask.card'].ph-ask-drag .sf-col[data-role='omp.ask.open'] {
+			transition: none;
+		}
 		/* parked: a peek bar above the composer's place, the question, how long it has waited and
 		   Show to answer, with the earlier choices kept */
 		.sf-region.sf-dock .sf-col[data-role='omp.editor.ask.hidden'] {

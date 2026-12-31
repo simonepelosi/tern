@@ -262,6 +262,14 @@ pub fn mount(app: &mut Tern) {
 	app.park.pile.root = root;
 }
 
+/// How many cards of stack 1 and of stack 2 the pile has over the current
+/// tab ([`Session::piled`]).
+fn piled(session: &Session) -> (usize, usize) {
+	let count = |stack: &[u64]| stack.iter().filter(|&&pane| session.piled(pane)).count();
+	let deck = session.park();
+	(count(&deck.quiet), count(&deck.calling))
+}
+
 /// How many of `quiet` cards of stack 1 and `calling` of stack 2 the pile
 /// shows, each stack's newest: stack 2's first, leaving stack 1's newest a
 /// place, up to [`SHOWN`] in all.
@@ -307,9 +315,10 @@ pub(super) fn render(app: &mut Tern) {
 	wear(app);
 	let Tern { ui, session, park, .. } = app;
 	let deck = session.park();
-	let (quiet, calling) = front(deck.quiet.len(), deck.calling.len());
+	let (all_quiet, all_calling) = piled(session);
+	let (quiet, calling) = front(all_quiet, all_calling);
 	let n = quiet + calling;
-	let left_out = deck.len() - n;
+	let left_out = all_quiet + all_calling - n;
 	let pile = &mut park.pile;
 	let root = pile.root;
 	let layer = pile.fan(ui);
@@ -326,10 +335,21 @@ pub(super) fn render(app: &mut Tern) {
 		</button>
 	);
 	let session = &*session;
-	let rows = deck.quiet[deck.quiet.len() - quiet..]
+	let shown = |pane: &u64| session.piled(*pane);
+	let rows = deck
+		.quiet
 		.iter()
-		.chain(&deck.calling[deck.calling.len() - calling..])
 		.copied()
+		.filter(shown)
+		.skip(all_quiet - quiet)
+		.chain(
+			deck
+				.calling
+				.iter()
+				.copied()
+				.filter(shown)
+				.skip(all_calling - calling),
+		)
 		.zip(fan(quiet, calling))
 		.enumerate()
 		.filter_map(|(i, (pane, angle))| {
@@ -857,7 +877,8 @@ fn over(doc: &mut Document, ev: &mut Event) {
 	crate::view::defer(doc, |app| panedrag::set_hover(app, None));
 }
 
-/// A pane dropped on the pile: parks it.
+/// A pane dropped on the pile: parks it. The drag may have opened another
+/// tab on its way, whose pile then keeps the card.
 fn dropped(doc: &mut Document, ev: &mut Event) {
 	doc.remove_class(ev.current, "drop");
 	let Some(pane) = panedrag::payload(ev) else {
@@ -869,7 +890,9 @@ fn dropped(doc: &mut Document, ev: &mut Event) {
 	}
 	crate::view::defer(doc, move |app| {
 		panedrag::clear(app);
-		super::park(app, pane);
+		if super::park(app, pane) && app.session.home_here(pane) {
+			app.render();
+		}
 	});
 }
 
@@ -878,12 +901,13 @@ fn dropped(doc: &mut Document, ev: &mut Event) {
 /// and how many it leaves out.
 pub fn state(app: &Tern) -> serde_json::Value {
 	let pile = &app.park.pile;
+	let (quiet, calling) = piled(&app.session);
 	serde_json::json!({
 		"at": (at(app) * 100.0).round() / 100.0,
 		"size": scale(app),
 		"dodge": app.ui.has_class(pile.root, "dodge"),
 		"cards": app.ui.children(pile.fan(&app.ui)).len(),
-		"more": app.session.park().len().saturating_sub(SHOWN),
+		"more": (quiet + calling).saturating_sub(SHOWN),
 	})
 }
 

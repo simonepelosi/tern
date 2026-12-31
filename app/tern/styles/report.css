@@ -90,6 +90,24 @@
 				display: none;
 			}
 		}
+		/* on the phone: under its top bar, which grows by the status bar, sized for a finger */
+		:root.tn-phone & {
+			top: calc(var(--ph-top) + 8px);
+			height: 44px;
+			padding-left: 16px;
+			font-size: 14px;
+			.tn-perf-btn {
+				width: 40px;
+				height: 40px;
+				.ico {
+					width: 18px;
+					height: 18px;
+				}
+			}
+			&.filing {
+				padding-right: 16px;
+			}
+		}
 	}
 }
 @scope (#banners.tn-bn-stack) {
@@ -224,6 +242,8 @@
 			width: 100%;
 			height: min(26vh, 220px);
 			cursor: crosshair;
+			/* a finger redacts; it does not scroll the dialog */
+			touch-action: none;
 		}
 		.tn-fb-tools {
 			display: flex;

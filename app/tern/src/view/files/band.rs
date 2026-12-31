@@ -13,18 +13,22 @@
 //! Where the band has no room for it beside the session button's name, the
 //! name folds away and the button keeps its glyph (its name still its
 //! tooltip and accessible name). Where it has no room even so (a narrow
-//! pane, a large avatar: [`fit`] measures each frame), it leaves the band,
-//! the name comes back and the header's title drops the views down instead
-//! ([`super::switch`]). With Side tabs, the same control sits in the
-//! Files pane's header beside Hide (`.ft-fv`), where that leaves the folder
-//! name [`HEAD_NAME`] with every header tool shown. With either placement,
-//! the Changes sheet omits its duplicate ±.
+//! pane: [`fit`] measures each frame), it leaves the band, the name
+//! comes back and the header's title drops the views down instead
+//! ([`super::switch`]). With Side tabs, or the pane on the right, where the
+//! title bar over it holds the pane tools and the window's buttons, the same
+//! control sits in the Files pane's header beside Hide (`.ft-fv`), where that
+//! leaves the folder name [`HEAD_NAME`] with every header tool shown. With
+//! either placement, the Changes sheet omits its duplicate ±.
 
 use stencil_ui::{Document, NodeId, RetainedComponent, Tag, css::Length, ui};
 use tern_icons::Icon;
 
 use super::{FilesTab, Tern};
-use crate::view::{tabbar, vtabs, zoom};
+use crate::{
+	settings::FilesSide,
+	view::{tabbar, vtabs, zoom},
+};
 
 /// Room (CSS px, the tab bar's zoom) kept between the lead's last button
 /// and the control.
@@ -34,7 +38,7 @@ const TO: f32 = 4.0;
 /// (files-layout.css, `.tn-session-tab .nm`).
 const NAME_ROOM: f32 = 8.0;
 
-/// The least room (CSS px) the Side tabs control leaves the folder name in
+/// The least room (CSS px) the header's control leaves the folder name in
 /// the pane's header while the tools show: what the narrowest pane leaves
 /// it without the control. At rest the name has the tools' room as well.
 const HEAD_NAME: f32 = 56.0;
@@ -61,7 +65,7 @@ pub struct Band {
 	here:   bool,
 	/// How the control stands beside the shown pane.
 	fit:    Fit,
-	/// The Side tabs header has room for the control.
+	/// The pane's header has room for the control.
 	header: bool,
 	/// The session name's frame width last given (`--st-nm`, CSS px).
 	name:   f32,
@@ -178,15 +182,21 @@ fn views(app: &Tern) -> bool {
 	super::in_repo(app) && app.session.settings.file_tree.view_tabs
 }
 
-/// Whether the pane's header should offer segments with Side tabs.
+/// Whether the control's place is the pane's header, not the title bar: with
+/// Side tabs, or the pane on the right.
+fn headed(app: &Tern) -> bool {
+	vtabs::vertical(app) || app.session.settings.file_tree.side == FilesSide::Right
+}
+
+/// Whether the pane's header should offer segments.
 pub(super) fn in_header(app: &Tern) -> bool {
-	vtabs::vertical(app) && views(app)
+	headed(app) && views(app)
 }
 
 /// Whether one of the segmented controls replaces the title dropdown.
 pub(super) fn holds(app: &Tern) -> bool {
 	let band = &app.tree.band;
-	if vtabs::vertical(app) {
+	if headed(app) {
 		band.header && views(app)
 	} else {
 		band.here && band.fit != Fit::Out && super::shows(app) && views(app)
@@ -200,7 +210,7 @@ pub fn sync(app: &mut Tern) {
 	if root == NodeId::default() {
 		return;
 	}
-	let shown = (!vtabs::vertical(app) && holds(app)).then(|| super::tab(app));
+	let shown = (!headed(app) && holds(app)).then(|| super::tab(app));
 	let lead = tabbar::lead(app);
 	app.ui
 		.toggle_class(lead, "st-icon", shown.is_some() && app.tree.band.fit == Fit::Icon);
@@ -214,7 +224,7 @@ pub fn sync(app: &mut Tern) {
 /// the session button showed its name whole, then as if it showed none
 /// ([`Fit`]). The name keeps its width however much of it shows and nothing
 /// else in the lead hangs on the answer, so the room measured is the same
-/// whatever the answer: no answer flips the next. Also fits the Side tabs
+/// whatever the answer: no answer flips the next. Also fits the header's
 /// control against the pane header's room.
 pub fn fit(app: &mut Tern) {
 	let Band { root, at, here, fit, header, .. } = app.tree.band;
@@ -240,7 +250,7 @@ pub fn fit(app: &mut Tern) {
 	// a frame between the pane turning on and its sync. Read from the round's
 	// committed layout (`rect_now`) so pending writes from `stage::fit` do
 	// not trigger extra synchronous style+layout flushes mid-`view_fit`.
-	if now_here && app.tree.open && super::shows(app) && views(app) {
+	if now_here && !headed(app) && app.tree.open && super::shows(app) && views(app) {
 		let lead = tabbar::lead(app);
 		let mut start = app.ui.rect_now(lead).raw().x;
 		// Its buttons, not the session hairline (`::after`), which stands
@@ -277,7 +287,7 @@ pub fn fit(app: &mut Tern) {
 	app.render();
 }
 
-/// Whether the Side tabs header has room for the control, which stands in
+/// Whether the pane's header has room for the control, which stands in
 /// one place shown or not: [`HEAD_NAME`] before it with every tool shown
 /// (More, a pressed pin, the plugins'), and the host chip when there is one.
 /// The Files tab's tools count on every tab, so switching views never moves
@@ -285,7 +295,7 @@ pub fn fit(app: &mut Tern) {
 /// moment it shows.
 fn fits_header(app: &mut Tern, zoom: f32) -> bool {
 	let last = app.tree.band.header;
-	if !vtabs::vertical(app) || !super::shows(app) {
+	if !headed(app) || !super::shows(app) {
 		return last;
 	}
 	let plugins = app.plugins.files_buttons().len();

@@ -551,8 +551,9 @@ fn sent_held(doc: &mut Document, root: NodeId) {
 /// Sends grid `root`'s program the held typing the host lets go.
 ///
 /// [`TermPolicy::holds`] is asked of each, oldest first, up to the first
-/// it still holds. Hosts call it when what they wait on may have come
-/// (Tern: after every frame).
+/// it still holds; without a program all of it goes, so none reaches a later
+/// one. Hosts call it when what they wait on may have come (Tern: after every
+/// frame).
 pub fn release_ready(doc: &mut Document, root: NodeId) {
 	let mut sent = false;
 	while let Some(first) = doc
@@ -571,6 +572,9 @@ pub fn release_ready(doc: &mut Document, root: NodeId) {
 		}
 		sent = true;
 		if !send_held(doc, root, &first) {
+			if let Some(node) = doc.state_mut::<GridNode>(root) {
+				node.grid.typing.held.clear();
+			}
 			return;
 		}
 	}
@@ -594,6 +598,37 @@ pub fn release_held(doc: &mut Document, root: NodeId) {
 		}
 	}
 	sent_held(doc, root);
+}
+
+/// Ends the typing under way at grid `root`'s cells before a key the input
+/// method never sees (a phone's key row over the keyboard).
+///
+/// A composition goes to the program first: until it ends, plain keys are the
+/// input method's, so Escape or Return would be lost. Where the cells take
+/// prose ([`Grid::set_prose`]) the input method then starts afresh even
+/// without one, as the key may move the cursor and a correction of the word it
+/// remembers would replace other text. The host lends the grid its program.
+pub fn finish_composition(doc: &mut Document, root: NodeId) {
+	let Some((input, prose)) = doc
+		.state::<GridNode>(root)
+		.filter(|n| !n.grid.at_surface_field())
+		.map(|n| (n.grid.typing.input, n.grid.cells_take_prose()))
+	else {
+		return;
+	};
+	let word = doc
+		.node(input)
+		.input()
+		.preedit()
+		.map(|preedit| preedit.text.clone());
+	if word.is_some() || prose {
+		doc.restart_input_method();
+	}
+	if let Some(word) = word {
+		// As the input method's own commit, which reaches the program before
+		// this returns.
+		doc.handle_input(stencil_ui::InputEvent::Text(word));
+	}
 }
 
 /// The input's keydown: sends terminal keys (consuming them so the app's
@@ -664,6 +699,28 @@ pub fn press_unfocused(doc: &mut Document, root: NodeId, pressed: &KeyPress) -> 
 		}
 	});
 	used
+}
+
+/// Sends `key` to grid `root`'s program past the host's shortcuts and
+/// [`TermPolicy::take_text`]: for a host standing it in for what was typed. No
+/// physical key is down, so the program hears of no release.
+pub fn press_key(doc: &mut Document, root: NodeId, key: TermKey) {
+	let held = Held::Key { key, mods: Mods::EMPTY, base: None };
+	if hold(doc, root, held.sending()) {
+		show_held(doc, root);
+		return;
+	}
+	if policy(doc, root)
+		.queue_input
+		.as_ref()
+		.is_some_and(|f| f(doc, root, held.sending()))
+	{
+		return;
+	}
+	if send_held(doc, root, &held) {
+		sent_held(doc, root);
+		doc.emit(root, TermAction::Typed);
+	}
 }
 
 /// What key press `pressed` (`repeat`: held down) does in grid `root`

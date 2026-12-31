@@ -121,6 +121,16 @@ fn voice(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		|s| s.carly.voice_on_open,
 		|s, v| s.carly.voice_on_open = v,
 	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.carly.show_voice_transcript_card"),
+		&stencil_i18n::tr!("prefs.carly.voice_transcript_card_hint"),
+		|s| s.carly.show_voice_transcript,
+		|s, v| s.carly.show_voice_transcript = v,
+	);
 }
 
 /// Builds the heartbeat's existing interval setting inside its task.

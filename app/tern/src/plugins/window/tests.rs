@@ -4,9 +4,176 @@ use tern_plugins::manifest;
 
 use super::*;
 use crate::{
+	attention::AttentionState,
 	session::Session,
 	settings::{Settings, TabOrientation},
 };
+
+#[test]
+fn tab_items_keep_the_pressed_hosts_ids_and_retire_with_the_registration() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut app = Tern::new(Session::new(Settings::default(), dir.path().into(), true));
+	let local = app.session.space;
+	let host = app.session.stage_host("me@devbox").expect("host");
+	let space = app.session.new_space_on(host, Some(String::from("remote")));
+	let tab = app.session.tab().expect("remote tab");
+	let (id, pane) = (tab.id, tab.focus);
+	app.session.new_tab();
+	let second = app.session.tab().expect("second remote tab").id;
+	app.session.switch_space(local);
+	let entry = r#"
+		local tern = require("tern")
+		heard = {}
+		local function hear(info, cx)
+			local tab = info.tab
+			assert(cx.session:focused() ~= tab.pane)
+			assert(tab == info.selection[1])
+			table.insert(heard, `{info.host}|{tab.session}|{tab.id}|{tab.pane}`)
+			if #info.selection > 1 then
+				table.insert(heard, tostring(info.selection[2].id))
+			end
+		end
+		local add = tern.chrome.tab_item
+		assert(not pcall(add, { id = "bad id", title = "Invalid", run = hear }))
+		add({ id = "test", title = "Old", run = error })
+		add({ id = "hidden", title = "Broken", available = function() error("no") end, run = hear })
+		add({ id = "fail", title = "Fail", run = function() error("failed") end })
+		add({ id = "test", title = "New", run = hear })
+	"#;
+	load_entry(&mut app, dir.path(), "probe", entry);
+	let items = app.plugins.tab_items(&app.session, id, &[second, id]);
+	assert_eq!(items.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["New", "Fail"]);
+	items[1].2.run(&mut app);
+	items[0].2.run(&mut app);
+	let name = &app.session.host(host).expect("remote").name;
+	assert_eq!(plugin_strings(&app, "heard"), [
+		format!("{name}|{}|{}|{}", lua_id(space), lua_id(id), lua_id(pane)),
+		lua_id(second).to_string()
+	]);
+	assert_eq!(app.session.space, local);
+
+	app.plugins = Window::default();
+	assert!(app.plugins.tab_items(&app.session, id, &[]).is_empty());
+	items[0].2.run(&mut app);
+	load_entry(&mut app, dir.path(), "probe", entry);
+	items[0].2.run(&mut app);
+	assert!(plugin_strings(&app, "heard").is_empty(), "old click after reload");
+	let fresh = app.plugins.tab_items(&app.session, id, &[]);
+	fresh[0].2.run(&mut app);
+	assert_eq!(plugin_strings(&app, "heard").len(), 1);
+}
+
+#[test]
+fn a_slow_tab_item_check_toasts_and_reports_its_pause_in_an_idle_window() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.on("budget", function(ev) table.insert(heard, ev.hook .. ":" .. ev.state) end)
+		tern.chrome.tab_item({ id = "slow", title = "Slow", run = function() end,
+			available = function() while true do end end })
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	let id = app.session.tab().expect("tab").id;
+	let frame = |app: &mut Tern, now| {
+		let _ = stencil_window::Doc::tick(app, now);
+		stencil_window::update(app, now);
+	};
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	assert!(app.plugins.tab_items(&app.session, id, &[]).is_empty());
+	frame(&mut app, 32.0);
+	assert_eq!(plugin_strings(&app, "heard"), ["available chrome.tab_item slow:paused"]);
+	assert!(
+		app.ui
+			.query_all(".toast")
+			.expect("selector")
+			.iter()
+			.any(|&n| {
+				app.ui
+					.text_content(n)
+					.contains("available chrome.tab_item slow")
+			})
+	);
+}
+
+#[test]
+fn tab_items_with_the_same_id_in_different_plugins_are_independent() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let alpha = start(
+		dir.path(),
+		"alpha",
+		r#"
+		local tern = require("tern")
+		tern.chrome.tab_item({ id = "say", title = "Alpha", run = function() error("failed") end })
+	"#,
+	);
+	let beta = start(
+		dir.path(),
+		"beta",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.chrome.tab_item({ id = "say", title = "Beta", run = function(info)
+			table.insert(heard, tostring(info.tab.id))
+		end })
+	"#,
+	);
+	let mut app = event_app(vec![alpha, beta]);
+	let id = app.session.tab().expect("tab").id;
+	let items = app.plugins.tab_items(&app.session, id, &[]);
+	assert_eq!(items.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta"]);
+	items[0].2.run(&mut app);
+	items[1].2.run(&mut app);
+	assert_eq!(heard(&app.plugins.registry.plugins[1]), [lua_id(id).to_string()]);
+}
+
+#[test]
+fn tab_items_never_retarget_a_closed_selection_or_a_replaced_item() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut app = Tern::new(Session::new(Settings::default(), dir.path().into(), true));
+	app.session.new_tab();
+	let (a, b) = (app.session.tabs[0].id, app.session.tabs[1].id);
+	load_entry(
+		&mut app,
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		local function register(title)
+			tern.chrome.tab_item({ id = "say", title = title, run = function(info)
+				table.insert(heard, title .. ":" .. tostring(info.tab.id))
+			end })
+		end
+		register("Old")
+		tern.command({ id = "change", title = "Change", run = function() register("New") end })
+	"#,
+	);
+	let items = app.plugins.tab_items(&app.session, a, &[]);
+	assert!(run_action(&mut app, "plugin.probe.change"));
+	items[0].2.run(&mut app);
+	let one = app.plugins.tab_items(&app.session, a, &[]);
+	let many = app.plugins.tab_items(&app.session, b, &[a, b]);
+	app.session.move_tab_to(a, 1);
+	one[0].2.run(&mut app);
+	app.session.close_tab(1);
+	one[0].2.run(&mut app);
+	many[0].2.run(&mut app);
+
+	let before_split = app.plugins.tab_items(&app.session, b, &[]);
+	app.session.split(crate::layout::Axis::Row);
+	before_split[0].2.run(&mut app);
+	let before_move = app.plugins.tab_items(&app.session, b, &[]);
+	let other = app.session.new_space(Some(String::from("other")));
+	assert!(app.session.move_tab_to_space(b, other));
+	before_move[0].2.run(&mut app);
+	assert_eq!(plugin_strings(&app, "heard"), [format!("New:{}", lua_id(a))]);
+}
 
 /// A Files pane button registered again under its id keeps its place
 /// with the new title and run; an unknown icon reads as `puzzle`; a
@@ -444,6 +611,7 @@ fn event_pressure_keeps_the_latest_state_per_pane_in_place() {
 		heard = {}
 		tern.on("title", function(ev) table.insert(heard, ev.title) end)
 		tern.on("cwd", function(ev) table.insert(heard, ev.path) end)
+		tern.on("status_changed", function(ev) table.insert(heard, ev.state) end)
 		tern.on("focus", function() table.insert(heard, "focus") end)
 		tern.on("pane_closed", function() table.insert(heard, "closed") end)
 	"#,
@@ -453,13 +621,78 @@ fn event_pressure_keeps_the_latest_state_per_pane_in_place() {
 	app.session.plugin.events.extend([
 		Event::Cwd { pane: 1, path: "old".into() },
 		Event::Title { pane: 2, title: "other".into() },
+		Event::StatusChanged { pane: 1, state: AttentionState::Working },
 		Event::Focus { pane: 1, tab: 1 },
+		Event::StatusChanged { pane: 1, state: AttentionState::Waiting },
 		Event::Cwd { pane: 1, path: "new".into() },
 		Event::Title { pane: 1, title: "last".into() },
 		Event::PaneClosed { pane: 1 },
 	]);
 	let _ = poll(&mut app);
-	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["other", "focus", "new", "last", "closed"]);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), [
+		"other",
+		"focus",
+		"waiting_input",
+		"new",
+		"last",
+		"closed"
+	]);
+}
+
+/// A plugin that reads the panes, then follows `status_changed`, hears
+/// every state a program goes through, and the panes read the same after.
+#[test]
+fn a_panes_status_reads_as_status_changed_told_it() {
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		local function name(s) return if s then s.state .. ":" .. tostring(s.outcome) else "none" end
+		tern.on("status_changed", function(ev, cx)
+			table.insert(heard, name(ev) .. " " .. name(cx.session:pane(ev.pane).status))
+		end)
+		tern.on("focus", function(_, cx)
+			for _, p in cx.session:panes() do table.insert(heard, p.kind .. " " .. name(p.status)) end
+		end)
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	let pane = app.session.focus_id().expect("a pane");
+	let feed = stencil_term::Inbox::new();
+	let screen = stencil_term::Screen::new(80, 24);
+	app.session.pane_mut(pane).expect("the pane").term =
+		Some(stencil_term::Terminal::remote(screen, crate::session::tests::Played, &feed));
+	let mut told = |output: &str| {
+		feed.push(output.as_bytes());
+		app.session.poll();
+		app.session
+			.plugin
+			.events
+			.retain(|event| matches!(event, Event::StatusChanged { .. }));
+		app.session
+			.plugin
+			.events
+			.push(Event::Focus { pane, tab: 1 });
+		let _ = poll(&mut app);
+		let plugin = &app.plugins.registry.plugins[0];
+		let all = heard(plugin);
+		plugin.vm.lua().load("heard = {}").exec().unwrap();
+		all
+	};
+	assert_eq!(told(""), ["terminal idle:nil"]);
+	assert_eq!(told("\x1b]7501;state=blocked\x07"), [
+		"waiting_input:nil waiting_input:nil",
+		"terminal waiting_input:nil"
+	]);
+	assert_eq!(told("\x1b]7501;state=working\x07\x1b]7501;state=done\x07"), [
+		"working:nil idle:done",
+		"idle:done idle:done",
+		"terminal idle:done"
+	]);
+	assert_eq!(told("\x1b]7501;state=error\x07"), ["idle:error idle:error", "terminal idle:error"]);
 }
 
 #[test]
@@ -1140,7 +1373,7 @@ fn editor_hover_reports_the_word_and_takes_one_reply_until_the_text_changes() {
 		host: String::from("local"),
 		path: String::from("/src/main.rs"),
 		uri: String::from("file:///src/main.rs"),
-		language: Some("rust"),
+		language: Some("rust".to_owned()),
 		revision: text.borrow().version,
 		byte: 11 + 4 + 1 + 2,
 		position: (1, 5),

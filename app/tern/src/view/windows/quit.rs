@@ -28,13 +28,15 @@ use crate::view::{Tern, ask, guard, notebook, sqlite};
 pub(super) struct Review {
 	/// The window that was asked to quit: it alone asks about busy programs,
 	/// and it quits last.
-	asker:  u64,
+	asker:   u64,
 	/// The window whose turn it is.
-	turn:   u64,
+	turn:    u64,
 	/// Where its turn stands.
-	stage:  Stage,
+	stage:   Stage,
 	/// The windows that had a turn, and whether each still agrees.
-	agreed: BTreeMap<u64, bool>,
+	agreed:  BTreeMap<u64, bool>,
+	/// Don't ask again, pending until every window agrees.
+	opt_out: bool,
 }
 
 /// Where a window's turn stands.
@@ -53,7 +55,7 @@ enum Stage {
 impl Review {
 	/// A quit window `asker` was asked for, its turn begun.
 	const fn new(asker: u64) -> Self {
-		Self { asker, turn: asker, stage: Stage::Asking, agreed: BTreeMap::new() }
+		Self { asker, turn: asker, stage: Stage::Asking, agreed: BTreeMap::new(), opt_out: false }
 	}
 
 	/// Whether the quit goes on without window `slot`, which closed.
@@ -154,10 +156,31 @@ fn asker(app: &Tern) -> Option<bool> {
 }
 
 /// The question about busy programs was answered with Quit in window `app`.
-pub fn confirmed(app: &mut Tern) {
+pub fn confirmed(app: &mut Tern, checked: bool) {
 	if asker(app).is_some() {
 		app.windows.certain = true;
 		go_on(app);
+		if cfg!(desktop) && checked && app.session.attached() {
+			opt_out(app);
+		}
+	}
+}
+
+/// Remember “Don't ask again” only once the close or quit goes ahead.
+/// Another window (including the quick terminal) can still cancel a quit.
+pub fn opt_out(app: &mut Tern) {
+	if app.close_window || app.quit {
+		// The closing turn can skip windows::sync. Take on any newer
+		// settings before saving the whole snapshot.
+		let _ = app.session.follow_saved();
+		app.session.settings.confirm_quit = false;
+		app.session.save_settings();
+	} else if let Some(id) = slot_of(app) {
+		REGISTRY.with_borrow_mut(|r| {
+			if let Some(review) = r.review.as_mut().filter(|review| review.asker == id) {
+				review.opt_out = true;
+			}
+		});
 	}
 }
 
@@ -191,6 +214,7 @@ fn agree(app: &mut Tern) {
 		app.quit = true;
 		return;
 	};
+	let mut remember = false;
 	let wake = REGISTRY.with_borrow_mut(|r| {
 		let Registry { review: Some(review), open, .. } = r else {
 			return None;
@@ -210,9 +234,13 @@ fn agree(app: &mut Tern) {
 			return Some(wake.clone());
 		}
 		review.stage = Stage::Done;
+		remember = review.opt_out;
 		app.quit = true;
 		None
 	});
+	if remember {
+		opt_out(app);
+	}
 	if let Some(wake) = wake {
 		wake.wake();
 	}

@@ -972,7 +972,7 @@ fn face_card(
 						<span class="pk-ticks" aria-hidden="true">
 							for (i, &tick) in digest.trail.iter().enumerate(), key = i {
 								<i class={reach(tick)} class:bad={tick.went == Went::Wrong}
-									class:now={i + 1 == digest.trail.len() && tick.went == Went::Running}/>
+									class:now={p.alive() && i + 1 == digest.trail.len() && tick.went == Went::Running}/>
 							}
 						</span>
 						<span class="pk-calls">{(digest.calls > 0).then(|| tr!("blocks.park.call_count", count = digest.calls))}</span>

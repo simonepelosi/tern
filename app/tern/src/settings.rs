@@ -23,16 +23,17 @@ pub use files::{
 };
 pub use keybinds::{Binding, DEFAULT_PREFIX, KeymapPreset, OptionKey, QuickStyle};
 pub use layout::{
-	Gaps, Layout, PaneHeaders, ProgramSettings, TabGrouping, TabOrientation, TabSorting,
+	Gaps, Layout, PaneHeaders, PileScope, ProgramSettings, TabGrouping, TabOrientation, TabSorting,
 	WelcomeIntro, random_intro,
 };
+pub use proxy::BrowserProxy;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 pub use shell::{
 	ACP_ENV, AgentPlacement, BlockKind, COMPLETE_ENV, ENV_CAPTURE_ENV, EXE_ENV, FocusEdge,
 	LENSES_ENV, LENSES_OFF_ENV, MiddlePaste, NewBlocks, PasteSettings, Permission, PointerShape,
-	RightClick, Scrollbar, SplitDir, TabDir, acp_var, localized_prompt_style_label, pane_vars,
-	prompt_segment_names, prompt_style_label, start_folder_in,
+	RightClick, Scrollbar, SplitDir, TabDir, TerminalBidi, acp_var, localized_prompt_style_label,
+	pane_vars, prompt_segment_names, prompt_style_label, start_folder_in,
 };
 use stencil_i18n::LanguagePref;
 use stencil_kit::cell::CellAdjust;
@@ -45,9 +46,12 @@ use stencil_window::{RenderOptions, grammar::Grammar};
 use tern_surface::{Chat, ChatWidth, view::TAB_WIDTH};
 pub(crate) use theme::Adjustment;
 pub use theme::{
-	BackgroundSettings, BackgroundSource, ColorAdjustments, ComposerText, CursorSettings, Density,
-	DiffLayout, Headings, MarkdownColors, Material, ReduceMotion, Ripples, ThemePref,
+	AppIconStyle, BackgroundSettings, BackgroundSource, ColorAdjustments, ComposerText,
+	CursorSettings, Density, DiffLayout, Headings, MarkdownColors, Material, ReduceMotion, Ripples,
+	ThemePref,
 };
+
+use crate::{layout::Dir, loopback};
 
 /// The settings file name inside [`config_dir`].
 const FILE: &str = "settings.json";
@@ -150,6 +154,9 @@ pub const MAX_FRAMES_QUEUED: u8 = 3;
 
 /// Largest [`Settings::relayout_on_close`] threshold (panes).
 pub const MAX_RELAYOUT_ON_CLOSE: u8 = 12;
+
+/// Largest [`Settings::quick_drop_offset`] (points).
+pub const MAX_QUICK_DROP_OFFSET: u16 = 200;
 
 /// Longest [`CursorSettings::glide`] (ms).
 pub const MAX_CURSOR_GLIDE: u16 = 240;
@@ -346,8 +353,34 @@ pub enum LinkTarget {
 	/// A browser block beside the pane.
 	#[default]
 	Tern,
+	/// A browser block for this machine's `localhost` (or the pane's host's:
+	/// [`loopback::is_url`]), the default browser for any other site.
+	Localhost,
 	/// The default browser.
 	Browser,
+}
+
+impl LinkTarget {
+	/// Whether web link `url` opens in a browser block rather than the
+	/// default browser.
+	pub fn in_tern(self, url: &str) -> bool {
+		match self {
+			Self::Tern => true,
+			Self::Localhost => loopback::is_url(url),
+			Self::Browser => false,
+		}
+	}
+}
+
+/// Where the Open scrollback in editor command opens its text snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollbackTarget {
+	/// An editor block on this machine.
+	#[default]
+	Tern,
+	/// The configured external editor or the system default.
+	External,
 }
 
 /// Which website data store (cookies, storage, caches) a new browser block
@@ -391,10 +424,8 @@ pub enum ConfirmClose {
 	/// Never: closing is immediate.
 	#[op("never")]
 	Never,
-	/// When a program other than an idle shell would end (a command running,
-	/// an agent mid-turn, an editor), as Terminal.app and iTerm2 do by
-	/// default: idle shells and agents between turns close at once, so only a
-	/// stray ⌘W over real work asks.
+	/// When a program is busy (a command running, an agent mid-turn, an
+	/// editor). Idle shells and agents between turns close at once.
 	#[default]
 	#[op("running")]
 	RunningPrograms,
@@ -419,6 +450,21 @@ pub enum CrossSessionClick {
 	/// list's row flashes; Mission Control selects the block).
 	#[op("stay")]
 	Stay,
+}
+
+/// Where the key row above a touch keyboard shows
+/// ([`Settings::show_key_row`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowKeyRow {
+	/// Over every pane being typed in, chats too.
+	#[default]
+	Always,
+	/// In terminals: over a chat's composer the row takes room from the
+	/// conversation, and + has New line and Escape.
+	Terminals,
+	/// Nowhere.
+	Never,
 }
 
 /// Built-in keys above a touch keyboard. Their identities don't change
@@ -505,6 +551,9 @@ pub struct Settings {
 	/// The theme whose light look the light appearance wears; `None`
 	/// follows omp's `theme.light`.
 	pub theme_light:             Option<String>,
+	/// The app icon shown in the Dock, taskbar, and mobile Home Screen
+	/// (Settings › Appearance › App icon).
+	pub app_icon:                AppIconStyle,
 	/// Color adjustments applied to the window after drawing its contents.
 	#[section]
 	pub color_adjustments:       ColorAdjustments,
@@ -523,6 +572,8 @@ pub struct Settings {
 	/// Scrolling rubber-bands past the ends (terminal grids, file blocks,
 	/// editors, lists); off, it stops dead there.
 	pub overscroll:              bool = true,
+	/// Two fingers swiping left or right hide or show side tabs.
+	pub sidebar_swipes:          bool = true,
 	/// Three fingers swiping on the trackpad open the tab peek and Mission
 	/// Control, switch tabs and dismiss banners; off, Tern ignores them.
 	pub three_finger_swipes:     bool = true,
@@ -541,6 +592,8 @@ pub struct Settings {
 	pub pointer_shape:           PointerShape,
 	/// When terminals show their scrollbar: while scrolling, always or never.
 	pub scrollbar:               Scrollbar,
+	/// When terminals show right-to-left text in reading order.
+	pub terminal_bidi:           TerminalBidi,
 	/// Whether motion is reduced: following the system, always, or never.
 	pub reduce_motion:           ReduceMotion = ReduceMotion::System,
 	/// How hard terminals ripple when files are dropped onto them or a
@@ -575,6 +628,15 @@ pub struct Settings {
 	/// Whether a browser block's Open in default browser also closes it
 	/// (its shown tab, when it has more), Settings › General › Browser.
 	pub browser_close_on_open:   bool,
+	/// The proxy this machine's web pages load through
+	/// (`http://user:password@host:port`, or `socks5://`), Settings ›
+	/// General › Browser; `None`: as the system does. A remote host's pages
+	/// load through the host whatever it says.
+	pub browser_proxy:           Option<BrowserProxy>,
+	/// Trackpad pinches over a browser block's page go to the page itself
+	/// instead of stepping its page zoom (macOS), Settings › General ›
+	/// Browser.
+	pub browser_pinch_to_page:   bool,
 	/// Which machine browser blocks and inline pages of a remote host's
 	/// panes reach at `localhost` (Settings › Hosts › Browser blocks).
 	pub remote_localhost:        RemoteLocalhost,
@@ -604,11 +666,17 @@ pub struct Settings {
 	pub paste:                   PasteSettings,
 	/// When closing asks first.
 	pub confirm_close:           ConfirmClose,
+	/// Apply `confirm_close` to desktop Quit and closing the last window
+	/// when the daemon keeps programs running (Settings › Sessions › Closing).
+	pub confirm_quit:            bool = true,
 	/// A session closes once it has no tabs or parked blocks left (Settings
 	/// › Sessions › Closing; [`crate::session::Session::close_empty_spaces`]).
 	pub close_empty_sessions:    bool = true,
 	/// Window chrome.
 	pub layout:                  Layout,
+	/// Android: show the desktop layout on unfolded screens that would
+	/// otherwise show one pane at a time (Settings › Appearance).
+	pub desktop_when_unfolded:   bool,
 	/// Tiles' tab switches slide on a carousel (`view/stage.rs` `Slide`);
 	/// off, tabs swap at once.
 	pub tab_slide:               bool = true,
@@ -768,10 +836,11 @@ pub struct Settings {
 	/// the first and last tab stop it), or wrap to the opposite edge
 	/// (`view::commands::focus_dir`).
 	pub focus_edge:              FocusEdge,
-	/// The Files pane is the left edge's neighbor for the focus keys: moving
-	/// focus left from a block along the stage's left edge focuses it while
-	/// it shows (Settings › General › Move focus left into Files). Off, the
-	/// focus keys stay on the blocks; → still leaves a focused Files pane
+	/// The Files pane is a neighbor of the stage's edge on its side
+	/// ([`FileTreeSettings::side`]) for the focus keys: moving focus towards
+	/// it from a block along that edge focuses it while it shows (Settings ›
+	/// Files & Editor › Move focus into Files). Off, the focus keys stay on
+	/// the blocks; moving back still leaves a focused Files pane
 	/// (`view::commands::focus_dir`).
 	pub focus_enters_files:      bool = true,
 	/// Moving the mouse over a pane focuses the pane, without a click
@@ -797,6 +866,9 @@ pub struct Settings {
 	pub system_traffic_lights:   bool = true,
 	/// When panes wear their headers.
 	pub pane_headers:            PaneHeaders,
+	/// Which tabs show a parked pane's card (Settings › Appearance › Show
+	/// parked panes).
+	pub park_pile_scope:         PileScope,
 	/// How far panes without focus recede under a wash (`.tn-pane.dim`,
 	/// `stage.css`) while a split or a focused picture-in-picture shares the
 	/// window, 0–[`MAX_DIM`] %: the share of contrast their text gives up;
@@ -824,8 +896,9 @@ pub struct Settings {
 	pub material:                Material,
 	/// How much of the terminal's background covers the desktop through
 	/// glass, 0–100 %: the dark panel's alpha, the light panel's halfway
-	/// to opaque, the page's in step
-	/// (`view::picker::glass_alpha`).
+	/// to opaque, the page's in step (`view::picker::glass_alpha`) but
+	/// never so clear that a desktop hides the text on it
+	/// ([`crate::themes::Variant::glass_floor`]).
 	pub opacity:                 u8 = DEFAULT_OPACITY,
 	/// How much each pane's background covers what lies behind it through
 	/// glass, 0–100 %, apart from the window's [`Self::opacity`] (the pane
@@ -950,7 +1023,7 @@ pub struct Settings {
 	/// How chat transcripts on surfaces (omp's) read: Reader, Spine or
 	/// Console.
 	pub surface_chat:            Chat,
-	/// How wide the Reader and Spine chat styles' column runs: Standard, Wide
+	/// How wide a chat's column runs: Standard, Wide
 	/// or the pane's full width (Settings › Appearance › Programs › Chat width).
 	pub chat_width:              ChatWidth,
 	/// How an empty Reader chat opens: an intro picked per launch, or the
@@ -979,6 +1052,8 @@ pub struct Settings {
 	/// restore after a crash. Clear (⇧⌘K) and a program's `ESC [3J` drop the
 	/// scrollback and its pages in the daemon and every window.
 	pub scrollback_lines:        usize = crate::profile::SCROLLBACK_LINES,
+	/// Where Open scrollback in editor opens a snapshot of the terminal text.
+	pub scrollback_target:       ScrollbackTarget,
 	/// Shells draw their prompt as a native bar in [`Self::prompt_style`]
 	/// (zsh, bash, fish, nushell and PowerShell; `Imported` only where zsh runs
 	/// powerlevel10k); applies to shells started afterwards.
@@ -1028,11 +1103,25 @@ pub struct Settings {
 	/// service (`tern remote serve` as root, `/etc/tern/access.toml`).
 	#[side(host)]
 	pub share_sessions:          bool = true,
+	/// Prevent automatic system sleep while a remote client is active on this host.
+	#[section]
+	pub remote_sleep:            RemoteSleepSettings,
+	/// This machine may use Stencil's relay, to serve this user's sessions
+	/// and to reach other hosts. Off, its Tern contacts neither the relay
+	/// nor public STUN servers and asks the router for no port, so devices
+	/// connect only over a network both are on; `tern remote serve --user`
+	/// refuses a `--relay` URL, and nothing that needs the relay (a cloud
+	/// machine) is made. A running service starts again to follow a change,
+	/// and a running app drops its relay link. It is this machine's alone,
+	/// changed only here: no other machine reads or sets it, and `tern
+	/// remote serve` as root does not read it. A file that cannot be read
+	/// turns it off (`crate::daemon::remote` decides).
+	pub relay:                   bool = true,
 	/// The session daemon shows its icon in the menu bar (macOS) or the
 	/// system tray (Windows, Linux desktops with one) for as long as it
 	/// runs: what its panes do, and Tern's actions without a window
 	/// (`tern tray`, `crate::tray`). The daemon starts and ends that helper
-	/// as this changes (`Settings::saved_tray_icon`).
+	/// as this changes.
 	#[side(host)]
 	pub tray_icon:               bool = true,
 	/// Reconnect to the saved remote hosts, disconnected ones too, when Tern
@@ -1214,6 +1303,10 @@ pub struct Settings {
 	pub swap_ctrl_cmd:           bool,
 	/// Which Option keys send Alt on macOS.
 	pub option_as_alt:           OptionKey,
+	/// macOS: the right Option key acts as Control, overriding
+	/// [`Settings::option_as_alt`] for that key. The left Option is unchanged.
+	/// Off by default.
+	pub right_option_as_ctrl:    bool,
 	/// Input methods (IME: Japanese, Chinese, Korean…) compose in terminal
 	/// panes, programs' composers included; off, keys there type what the
 	/// keyboard layout has on them (on macOS the last Roman layout, such as
@@ -1222,8 +1315,18 @@ pub struct Settings {
 	/// instead of holding a word back until it is finished. On by default,
 	/// except on Android ([`TERMINAL_IME`]).
 	pub terminal_ime:            bool = TERMINAL_IME,
+	/// Android's keyboard suggests, corrects and swipes words where a coding
+	/// agent (Claude Code, Codex…) runs in a terminal pane, where some hold a
+	/// word back until it is finished, whatever [`Self::terminal_ime`] says.
+	/// Shells, editors, other programs and password prompts keep typing each
+	/// key at once ([`crate::program::Program::prompts_in_prose`]). Off by
+	/// default.
+	pub agent_suggestions:       bool,
 	/// The same for file blocks' editors (code, text and Markdown).
 	pub editor_ime:              bool = true,
+	/// Where the key row above this device's software keyboard shows, keys of
+	/// your own ([`Settings::extra_keys`]) included.
+	pub show_key_row:            ShowKeyRow,
 	/// Built-in keys above this device's software keyboard, left to right.
 	#[serde(deserialize_with = "key_row_lenient")]
 	pub key_row:                 Vec<RowKey> = RowKey::ALL.to_vec(),
@@ -1244,6 +1347,16 @@ pub struct Settings {
 	pub quick_hotkey:            String,
 	/// How the quick terminal looks ([`QuickStyle`]).
 	pub quick_style:             QuickStyle,
+	/// How much lower than its place under the menu bar the quick terminal
+	/// opens as Drop (points, at most [`MAX_QUICK_DROP_OFFSET`]), clear of a
+	/// bar of your own there. 0 by default.
+	pub quick_drop_offset:       u16,
+	/// The width Summon's card was dragged to (points); `None` (the default):
+	/// a share of the screen's (`view::quick`).
+	pub quick_summon_width:      Option<u16>,
+	/// The height Summon's card was dragged to (points); `None` (the
+	/// default): it is as tall as what it shows (`view::quick`).
+	pub quick_summon_height:     Option<u16>,
 	/// The quick terminal hides when another app or window takes the focus
 	/// from it. On by default.
 	pub quick_autohide:          bool = true,
@@ -1317,6 +1430,31 @@ impl FilesSort {
 			Self::Modified => By::Modified,
 			Self::Created => By::Created,
 			Self::Manual => By::Manual,
+		}
+	}
+}
+
+/// The side of the panes the Files pane stands on ([`FileTreeSettings::side`]).
+///
+/// Scenarios spell it by its word (`files side right`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Grammar)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesSide {
+	/// Left of the panes, right of side tabs.
+	#[default]
+	#[op("left")]
+	Left,
+	/// At the window's right edge, beyond the Agent Inspector.
+	#[op("right")]
+	Right,
+}
+
+impl FilesSide {
+	/// The direction the pane lies in from the panes.
+	pub const fn dir(self) -> Dir {
+		match self {
+			Self::Left => Dir::Left,
+			Self::Right => Dir::Right,
 		}
 	}
 }
@@ -1470,8 +1608,9 @@ impl FileTreeSettings {
 	}
 }
 
-/// The Files pane (`view::files`): what it lists, and the [`FilesLayout`] a
-/// new window starts with, that of the window whose own changed last.
+/// The Files pane (`view::files`): its side, what it lists, and the
+/// [`FilesLayout`] a new window starts with, that of the window whose own
+/// changed last.
 #[settings]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1480,10 +1619,14 @@ pub struct FileTreeSettings {
 	pub open:           bool,
 	/// Its width in a new window (px, [`MIN_TREE_WIDTH`]–[`MAX_TREE_WIDTH`]).
 	pub width:          u16 = DEFAULT_TREE_WIDTH,
+	/// The side of the panes it stands on.
+	pub side:           FilesSide = FilesSide::Left,
 	/// Dotfiles show (⇧⌘.).
 	pub hidden:         bool = true,
 	/// Git-ignored entries show, dimmed.
 	pub ignored:        bool = true,
+	/// Names or root-relative globs to hide from the Files pane.
+	pub exclude:        Vec<String>,
 	/// The filter searches inside ignored folders.
 	pub search_ignored: bool,
 	/// Chains of single-folder folders show as one row.
@@ -1499,9 +1642,10 @@ pub struct FileTreeSettings {
 	/// selects it, and a double click or Space glimpses it.
 	pub preview_click:  bool = true,
 	/// In a git checkout the views (Files, Changes, Branches & tags) show as
-	/// one-click tabs in the title bar over the pane, or with Side tabs in
-	/// the pane's header, where there is room (`view::files::band`); without
-	/// room, or off, they drop out of the header's title.
+	/// one-click tabs in the title bar over the pane, or with Side tabs or
+	/// the pane on the right in the pane's header, where there is room
+	/// (`view::files::band`); without room, or off, they drop out of the
+	/// header's title.
 	pub view_tabs:      bool = true,
 }
 
@@ -1513,6 +1657,8 @@ pub const CODE_LINE_HEIGHT: (u16, u16) = (110, 200);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileSettings {
+	/// Starting view for new Files blocks; existing blocks keep their view.
+	pub default_block_view:       crate::session::explorer::ViewMode,
 	/// Text size in file editors and previews (px), independent of the terminal.
 	pub font_size:                u16 = DEFAULT_FONT,
 	/// Code line height as a percentage of the editor font size.
@@ -1521,6 +1667,8 @@ pub struct FileSettings {
 	pub font_thicken:             u8 = 105,
 	/// Markdown opens as an editorial document (else as highlighted source).
 	pub markdown_rendered:        bool = true,
+	/// Allow edits in rendered Markdown files. Notes, drafts and Source are unaffected.
+	pub markdown_editing:         bool = true,
 	/// Auto-convert math delimiters while typing in the Markdown editor.
 	pub math_input:               bool = true,
 	/// Typing a closing `$…$` converts it to inline math.
@@ -1606,6 +1754,10 @@ pub struct FileSettings {
 	pub edit_prediction_model:    String,
 	/// Vim modal editing in file code views.
 	pub vim_mode:                 bool,
+	/// Import supported mappings and options from a local file in Vim mode.
+	pub use_vimrc:                bool,
+	/// Absolute or home-relative path; empty uses `~/.vimrc` (`~/_vimrc` on Windows).
+	pub vimrc_path:               String,
 }
 
 /// Whether this build is the phone client (iOS, Android): its file
@@ -1839,25 +1991,20 @@ impl Settings {
 		saved::<Saved>().background_profiling
 	}
 
-	/// The saved [`Settings::tray_icon`] alone, or the default: what the
-	/// session daemon reads again and again to start and end its tray
-	/// helper as the setting changes, without building every setting.
-	#[cfg(native)]
-	pub fn saved_tray_icon() -> bool {
-		/// The one field read of `settings.json`.
-		#[derive(Deserialize)]
-		#[serde(default)]
-		struct Saved {
-			/// [`Settings::tray_icon`].
-			tray_icon: bool,
-		}
-		impl Default for Saved {
-			/// On, as in [`Settings::default`].
-			fn default() -> Self {
-				Self { tray_icon: true }
-			}
-		}
-		saved::<Saved>().tray_icon
+	/// Tray and host sleep policies, re-read by the desktop daemon when the file
+	/// changes.
+	#[cfg(desktop)]
+	pub(crate) fn saved_host_policies() -> (bool, RemoteSleepSettings) {
+		let mut fields = saved::<Map<String, Value>>();
+		let tray = fields
+			.get("tray_icon")
+			.and_then(Value::as_bool)
+			.unwrap_or(true);
+		let sleep = fields
+			.remove("remote_sleep")
+			.and_then(|value| serde_json::from_value(value).ok())
+			.unwrap_or_default();
+		(tray, sleep)
 	}
 
 	/// Reads a pane's first-run answers without waiting for queued window
@@ -1894,6 +2041,15 @@ impl Settings {
 		saved::<Saved>().share_sessions
 	}
 
+	/// The [`Settings::relay`] the settings in `dir` give, as
+	/// [`Self::load_from`] loads it: what every dial and the running service
+	/// ask again and again, without building every setting.
+	#[cfg(native)]
+	pub fn saved_relay_in(dir: &Path) -> bool {
+		let path = dir.join(FILE);
+		relay_in(&path, &std::fs::read(&path))
+	}
+
 	/// The settings the page's local storage keeps, or the defaults.
 	#[cfg(wasm)]
 	pub fn load() -> Self {
@@ -1906,7 +2062,9 @@ impl Settings {
 	pub fn load_from(dir: &Path) -> Self {
 		let _span = tracing::debug_span!("settings_load", path = %dir.display()).entered();
 		let path = dir.join(FILE);
-		let text = std::fs::read(&path).unwrap_or_else(|error| {
+		let read = std::fs::read(&path);
+		let relay = relay_in(&path, &read);
+		let text = read.unwrap_or_else(|error| {
 			if error.kind() != io::ErrorKind::NotFound {
 				tracing::warn!(path = %path.display(), error = %error, "cannot read settings");
 			}
@@ -1922,6 +2080,7 @@ impl Settings {
 		};
 		#[cfg(wasm)]
 		let settings = Self::parse(&text);
+		let settings = Self { relay, ..settings };
 		tracing::info!(path = %path.display(), "settings loaded");
 		settings
 	}
@@ -2077,6 +2236,7 @@ impl Settings {
 		);
 		settings.frames_queued = settings.frames_queued.clamp(1, MAX_FRAMES_QUEUED);
 		settings.relayout_on_close = settings.relayout_on_close.min(MAX_RELAYOUT_ON_CLOSE);
+		settings.quick_drop_offset = settings.quick_drop_offset.min(MAX_QUICK_DROP_OFFSET);
 		settings.scroll_speed = settings
 			.scroll_speed
 			.clamp(SCROLL_SPEED_RANGE.0, SCROLL_SPEED_RANGE.1);
@@ -2185,6 +2345,25 @@ impl Settings {
 		storage.set_item(FILE, &text).map_err(|_| {
 			io::Error::other(stencil_i18n::tr!("core.settings_io.browser_refused").into_owned())
 		})
+	}
+}
+
+/// What reading `settings.json` at `path` says of [`Settings::relay`], which
+/// fails closed: on when there is no file or it has no `relay`; off when it
+/// cannot be read (a symlink to nothing among these), is not a JSON object,
+/// or `relay` is no boolean. Always on for a phone or a browser tab, which
+/// has no switch to turn it on again.
+fn relay_in(path: &Path, read: &io::Result<Vec<u8>>) -> bool {
+	if !cfg!(desktop) {
+		return true;
+	}
+	match read {
+		Ok(text) => serde_json::from_slice::<Map<String, Value>>(text).is_ok_and(|values| {
+			values
+				.get("relay")
+				.is_none_or(|relay| relay.as_bool() == Some(true))
+		}),
+		Err(error) => error.kind() == io::ErrorKind::NotFound && path.symlink_metadata().is_err(),
 	}
 }
 
@@ -2337,6 +2516,13 @@ pub fn save_failure() -> Option<String> {
 	writer::take_failure()
 }
 
+/// How many saves turned the relay switch, `None` while one is not written
+/// yet: what a read of the file is checked against.
+#[cfg(native)]
+pub(crate) fn relay_turns() -> Option<u64> {
+	writer::relay_turns()
+}
+
 /// Waits until this process's queued saves are on disk: before reading
 /// the file back, and as the app quits.
 #[cfg(native)]
@@ -2408,6 +2594,9 @@ pub struct HibernateSettings {
 	/// The first keystroke in a hibernated chat's composer starts waking its
 	/// agent; off, it waits for submit or an action.
 	pub wake_on_type:         bool = true,
+	/// Staying on a hibernated pane for a moment wakes it; off, focus alone
+	/// never does.
+	pub wake_on_focus:        bool = false,
 	/// A daemon restart starts resumable panes of inactive tabs hibernated.
 	#[side(host)]
 	pub lazy_restore:         bool = true,
@@ -2428,6 +2617,20 @@ impl HibernateSettings {
 	}
 }
 
+/// Allow a desktop host to inhibit automatic system sleep during active remote
+/// use.
+#[settings]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteSleepSettings {
+	/// Off unless the host opts in.
+	#[side(host)]
+	pub enabled:      bool = false,
+	/// Minutes since a connection's last input, at least one.
+	#[side(host)]
+	pub idle_minutes: u32 = 45,
+}
+
 pub mod agents;
 pub mod carly;
 #[cfg(desktop)]
@@ -2439,6 +2642,7 @@ mod layout;
 pub mod lsp;
 pub mod notebook;
 pub mod prompt;
+mod proxy;
 pub(crate) mod schema;
 #[cfg(desktop)]
 pub mod secret;

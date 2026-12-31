@@ -260,7 +260,11 @@ impl ExplorerBackend {
 		self.search.total = 0;
 		self.search.answered = query.is_empty();
 		if let Some(eng) = &self.engine {
-			eng.send(Request::Filter { generation: self.search.generation, query });
+			eng.send(Request::Filter {
+				generation: self.search.generation,
+				query,
+				exclude: Vec::new(),
+			});
 		}
 		self.rev += 1;
 	}

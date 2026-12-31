@@ -236,13 +236,43 @@ use super::*;
 /// 107: a window closing a file names its copy, and says whether it may lack
 /// unsaved changes (`crate::files::wire::Request::Close`); a piece of a text
 /// names the copy it is for (`crate::files::wire::Reply::Chunk`).
+/// 108: daemons keep a session's Start folder in its saved structure and
+/// resolve it on the target host at launch ([`Spawn::folder_of`]).
+/// 110: Files filters accept path exclusions and report whether the engine
+/// applied them before ranking and counting the results.
+/// 109: hosted Carly takes realtime voice calls whose microphone and
+/// speaker are the window's (`tern_carly::remote::Request::VoiceConnect`,
+/// [`CARLY_VOICE_LEVEL`]).
+/// 113: windows hear which program is in front of each pane's terminal
+/// ([`Reply::Foreground`], [`FOREGROUND_LEVEL`]).
+/// 111: the file hub keeps images with notes, and a failed Save As says which
+/// it was (`crate::files::wire::Reply::SaveFailed`'s `to`;
+/// [`NOTE_IMAGE_LEVEL`]).
+/// 112: windows say when restored text is not saved
+/// (`crate::files::wire::Request::Discard`).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 107;
+pub const VERSION: u32 = 113;
+
+/// The first level whose windows hear which program is in front of a pane's
+/// terminal ([`Reply::Foreground`]).
+pub const FOREGROUND_LEVEL: u32 = 113;
+
+/// The first level whose daemons connect a hosted Carly's realtime voice to
+/// a window's own microphone and speaker
+/// (`tern_carly::remote::Request::VoiceConnect`).
+///
+/// An older one drops the request as malformed, so a window offers the
+/// voice only on daemons from here on.
+pub const CARLY_VOICE_LEVEL: u32 = 109;
+
+/// First level whose file hub answers
+/// [`crate::files::wire::Request::SaveNoteImage`].
+pub const NOTE_IMAGE_LEVEL: u32 = 111;
 
 /// The first level whose daemons name the remotes of directories' checkouts
 /// (`daemon::git::GitRequest::Remotes`).
@@ -278,6 +308,10 @@ pub const RECOVER_LEVEL: u32 = 101;
 /// graphical-session environment for panes it starts
 /// ([`Request::SessionEnv`]).
 pub const SESSION_ENV_LEVEL: u32 = 100;
+
+/// The first level with persisted Session Start folders and host-local lookup
+/// at spawn.
+pub const SESSION_START_FOLDER_LEVEL: u32 = 108;
 
 /// The first level whose windows read
 /// [`OmpFailure::Failed`](super::super::omp::OmpFailure::Failed) and

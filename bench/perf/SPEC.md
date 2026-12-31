@@ -19,7 +19,7 @@ bench/perf/
 
 ## Rules for equivalence
 
-1. Same pixels: window content 1280×800 logical px at device scale 1, the markup below, `bench.css`, Geist (`lib/theme-geist/fonts/GeistVariable.ttf`, `GeistItalicVariable.ttf`). No title bar or menus inside the content.
+1. Same pixels: window content 1280×800 logical px at device scale 1 (on macOS the main display's), the markup below, `bench.css`, Geist (`lib/theme-geist/fonts/GeistVariable.ttf`, `GeistItalicVariable.ttf`). No title bar or menus inside the content.
 2. Same work per frame: frame `k`'s state comes only from `data.*` (`listScroll(k)`, `textWidth(k)`, `gridStep(state, k)`, `animPose(i, k)`). Every animated case runs exactly `FRAMES[case]` frames however fast the app is: a slow app takes longer, it never skips states.
 3. Best foot forward: each app may use its framework's performance idioms (Electron: vanilla DOM, `transform`, `will-change`, row recycling; GPUI: `uniform_list`, `cached` views; StencilKit: typed styles, virtual containers; Rune: `Live` bindings, `virtual_rows`) when they leave the pixels unchanged. No caching of rendered output across frames beyond what the framework itself does. Note every idiom used in the implementation's README.
 4. `list` keeps all 10,000 rows in the tree (no virtualization by any means). `list-idiomatic` keeps the same data and scroll extent but mounts only a window of rows (Electron: recycled DOM rows; GPUI: `uniform_list`; StencilKit: a virtual container with row rebinding; Rune: `virtual_rows`). Its `ready` checksum covers all 10,000 rows, not just the mounted window.
@@ -37,7 +37,7 @@ bench/perf/
 - `--shot PATH` (optional): write a PNG of frame 0 (`startup`: the page) through the framework's own capture path, if it has one, and exit.
 - Electron: `electron <dir> --case …` (extra Chromium switches belong in `main.js`, not the harness).
 - Window title `ui-bench <framework> <case>`, content 1280×800 at (0, 0), not resizable.
-- Scale is forced to 1 where the framework reads DPI (Electron `--force-device-scale-factor=1`, GPUI `GPUI_X11_SCALE_FACTOR=1`, Rune `WINIT_X11_SCALE_FACTOR=1`, StencilKit's equivalent). On macOS the display decides (see "macOS").
+- Scale is forced to 1 where the framework reads DPI (Electron `--force-device-scale-factor=1`, not on macOS, GPUI `GPUI_X11_SCALE_FACTOR=1`, Rune `WINIT_X11_SCALE_FACTOR=1`, StencilKit's equivalent). On macOS the display decides (see "macOS").
 
 ## Protocol
 
@@ -46,7 +46,7 @@ JSON Lines on stdout, one object per line, flushed at each newline (logs go to s
 | Event | When | Fields |
 | --- | --- | --- |
 | `{"ev":"ready","case":…,"checksum":…,"nodes":N}` | content built, before its first frame | `checksum`: `checksum(case)` from the data module; `nodes`: elements/views created (informational) |
-| `{"ev":"first_frame","scale":S,"width":W,"height":H}` | the first frame showing the case's content was presented (or submitted for presentation, if that is the latest observable point; say which in the README) | measured from the live window: `scale` its device pixel ratio, `width`/`height` its content size in logical px (expected `1`, `1280`, `800`) |
+| `{"ev":"first_frame","scale":S,"width":W,"height":H}` | the first frame showing the case's content was presented (or submitted for presentation, if that is the latest observable point; say which in the README) | measured from the live window: `scale` its device pixel ratio, `width`/`height` its content size in logical px (expected `1`, on macOS the main display's scale, then `1280`, `800`) |
 | `{"ev":"start"}` | animated cases: in the frame callback that applies frame 0 | |
 | `{"ev":"done","frames":N,"wall_ms":…,"intervals_ms":[…],"final":…}` | animated cases: in the callback after the one that applied frame N-1; `startup`: after `--idle-ms` | `wall_ms`: from frame 0's callback to this one; `intervals_ms`: the N gaps between consecutive callbacks; `final`: grid only, `gridFinalChecksum(N)` recomputed from the app's own state |
 
@@ -152,7 +152,7 @@ The same CLI and events; the apps run natively (StencilKit on Metal through its 
   - Rune: `bench/perf/rune/target/release/ui-bench-rune`
   - Electron: `bench/perf/electron/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron bench/perf/electron`
 - Build: `CARGO_PROFILE_RELEASE_LTO=thin CARGO_INCREMENTAL=0 cargo build --release` in `bench`. GPUI: the same plus `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` in `bench/perf/gpui` (its build script compiles its Metal shaders with `xcrun metal`, which Command Line Tools lack; see `gpui/README.md`). Rune: `./unthrottle.sh && CARGO_PROFILE_RELEASE_LTO=thin CARGO_INCREMENTAL=0 cargo build --release --config target/patched/config.toml` in `bench/perf/rune` (no Xcode needed). Electron: `bun install --frozen-lockfile` in `bench/perf/electron`.
-- Scale: no app overrides it. Windows open at (0, 0), which is on the main display, so the main display must run at scale 1 ("looks like" its native resolution); `first_frame`'s `scale`/`width`/`height` prove it. macOS keeps the window below the menu bar, so its content is not at the screen's very top.
+- Scale: no app overrides it. Windows open at (0, 0), which is on the main display, so every app runs at the main display's scale; `first_frame`'s `scale`/`width`/`height` prove it. Results at different scales are not comparable. macOS keeps the window below the menu bar, so its content is not at the screen's very top.
 - Pacing: each framework's default, on the display's refresh (a 165 Hz display gives ~6.06 ms intervals). `--unthrottled` unpaces all four (see the CLI section); a window still shows at most one new frame per refresh, the rest are drawn in full and replaced.
 - Activation: an app launched from a terminal is not frontmost, and macOS throttles occluded windows, so each app activates itself and brings its window to the front at launch. Do not touch the machine while a run is going.
 - Inspection: the harness validates windows only through `first_frame`; it never uses OS window inspection (osascript, Quartz, CGWindowList, accessibility).

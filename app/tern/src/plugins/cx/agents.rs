@@ -259,6 +259,7 @@ fn row_with_message(app: &Tern, pane: &Pane, message: Option<String>) -> Json {
 	value["delivery_error"] = json!(pane.agent.error);
 	value["last_message"] = message.into();
 	value["omp_session_file"] = json!(pane.omp_session());
+	value["acp_session"] = json!(pane.acp_session());
 	value
 }
 
@@ -510,7 +511,7 @@ fn wait_idle(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use std::path::PathBuf;
 
 	use tern_plugins::{
@@ -624,7 +625,10 @@ mod tests {
 		fn clear(&mut self) {}
 	}
 
-	fn fixture(session: &mut Session, id: u64) -> std::sync::Arc<parking_lot::Mutex<Vec<u8>>> {
+	pub(crate) fn fixture(
+		session: &mut Session,
+		id: u64,
+	) -> std::sync::Arc<parking_lot::Mutex<Vec<u8>>> {
 		fixture_features(session, id, &["edit", "undo", "send"], true)
 	}
 
@@ -663,7 +667,7 @@ mod tests {
 
 	/// Gives agent `id` a terminal showing `screen`; what Tern sends it lands
 	/// in the returned buffer.
-	fn attach(
+	pub(crate) fn attach(
 		session: &mut Session,
 		id: u64,
 		screen: stencil_term::Screen,
@@ -989,7 +993,7 @@ mod tests {
 		.into_bytes()
 	}
 
-	fn feed(session: &mut Session, id: u64, bytes: &[u8]) {
+	pub(crate) fn feed(session: &mut Session, id: u64, bytes: &[u8]) {
 		session
 			.pane_mut(id)
 			.expect("agent")
@@ -1738,6 +1742,45 @@ mod tests {
 			format!("\x1b]1337;SetUserVar=omp_session_file={reported}\x07").as_bytes(),
 		);
 		assert_eq!(files(&mut app), (Some(path.to_owned()), None));
+	}
+
+	#[test]
+	fn agents_list_names_the_session_an_acp_chat_reported() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let chat = app
+			.session
+			.new_agent(PathBuf::from("/tmp"), String::from("neutral-agent"), None);
+		neutral_fixture(&mut app.session, chat);
+		let session = |app: &mut Tern| {
+			let lua = mlua::Lua::new();
+			super::super::scoped(&lua, app, &Caller::Plugin("test".into()), |cx| {
+				lua.globals().set("cx", cx)?;
+				lua.globals().set("chat", lua_id(chat))?;
+				lua.load(
+					"for _, agent in ipairs(cx.agents:list()) do
+						if agent.pane == chat then
+							assert(agent.omp_session_file == nil)
+							return agent.acp_session
+						end
+					end
+					error('the chat is not listed')",
+				)
+				.eval::<Option<String>>()
+			})
+			.expect("list")
+		};
+		assert_eq!(session(&mut app), None);
+		// What the daemon listed stands in until the chat reports.
+		let pane = app.session.pane_mut(chat).expect("chat");
+		pane.agent.listed_acp_session = Some(String::from("agy:listed"));
+		assert_eq!(session(&mut app).as_deref(), Some("agy:listed"));
+		feed(&mut app.session, chat, b"\x1b]1337;SetUserVar=tern_acp_session=YWd5OmFiYw==\x07");
+		app.session.poll();
+		assert_eq!(session(&mut app).as_deref(), Some("agy:abc"));
+		// A chat that ends takes both back.
+		feed(&mut app.session, chat, b"\x1b]1337;SetUserVar=tern_acp_session\x07");
+		app.session.poll();
+		assert_eq!(session(&mut app), None);
 	}
 
 	#[test]

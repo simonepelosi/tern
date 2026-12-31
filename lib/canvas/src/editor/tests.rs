@@ -250,6 +250,66 @@ fn clicks_select_toggle_and_clear() {
 }
 
 #[test]
+fn primary_click_toggles_shapes_and_keeps_the_selection_on_empty_canvas() {
+	let mut m = Mouse::new(vec![
+		geo(1, 100, 100, 100, 100, true),
+		geo(2, 300, 100, 100, 100, false),
+		geo(3, 500, 100, 100, 100, true),
+	]);
+	m.click(150.0, 150.0, NONE);
+	m.click(550.0, 150.0, CMD);
+	assert_eq!(m.selected(), [1, 3]);
+	m.click(250.0, 150.0, CMD);
+	m.click(800.0, 600.0, CMD);
+	assert_eq!(m.selected(), [1, 3], "empty space inside and outside the selection box");
+
+	m.click(350.0, 150.0, CMD);
+	assert_eq!(m.selected(), [1, 3, 2], "the hollow interior counts as a hit");
+	m.click(350.0, 150.0, CMD);
+	assert_eq!(m.selected(), [1, 3]);
+	m.click(150.0, 150.0, SHIFT);
+	assert_eq!(m.selected(), [3]);
+	m.click(150.0, 150.0, SHIFT_CMD);
+	assert_eq!(m.selected(), [3, 1]);
+	m.click(550.0, 150.0, NONE);
+	assert_eq!(m.selected(), [3]);
+	m.click(150.0, 150.0, Modifiers { secondary: true, ..NONE });
+	assert_eq!(m.selected(), [1], "the secondary modifier does not add");
+}
+
+#[test]
+fn primary_click_toggles_even_when_the_second_press_is_a_double_click() {
+	let mut m = Mouse::new(vec![geo(1, 100, 100, 100, 100, true)]);
+	m.click(150.0, 150.0, CMD);
+	assert_eq!(m.selected(), [1]);
+	let second = m.event(150.0, 150.0, CMD, 2, Button::Primary);
+	m.ed.pointer_down(&second);
+	m.ed.pointer_up(&second);
+	assert!(m.selected().is_empty());
+}
+
+#[test]
+fn primary_click_builds_a_movable_selection_but_primary_drag_moves_a_new_hit_alone() {
+	let mut m = Mouse::new(vec![
+		geo(1, 100, 100, 100, 100, true),
+		geo(2, 400, 300, 100, 100, true),
+		geo(3, 600, 300, 100, 100, true),
+	]);
+	m.click(450.0, 350.0, NONE);
+	m.click(650.0, 350.0, CMD);
+	m.drag(DVec2::new(450.0, 350.0), DVec2::new(480.0, 390.0), NONE);
+	assert_eq!(m.selected(), [2, 3]);
+	assert!(close(m.shape(2).x, 430.0) && close(m.shape(3).x, 630.0));
+
+	// Stop three pixels short of the neighbour, without snapping or locking an
+	// axis.
+	m.drag(DVec2::new(150.0, 150.0), DVec2::new(377.0, 167.0), CMD);
+	assert_eq!(m.selected(), [1]);
+	assert!(close(m.shape(1).x, 327.0) && close(m.shape(1).y, 117.0));
+	assert!(close(m.shape(2).x, 430.0) && close(m.shape(3).x, 630.0));
+}
+
+#[test]
 fn hollow_shapes_hit_on_their_outline_and_select_on_a_click_inside() {
 	let mut m =
 		Mouse::new(vec![geo(1, 100, 100, 200, 200, false), geo(2, 400, 100, 200, 200, true)]);

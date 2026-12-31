@@ -13,9 +13,11 @@
 //!   decorations) and marks it: a `div.sf-find-mark` over each line it takes,
 //!   in a `div.sf-deco.sf-find` overlay at `main`'s origin. Drawn text holding
 //!   fewer occurrences than the document's (markup the source holds, such as a
-//!   link's URL) marks its last one; none at all, or a whole-node hit (a
-//!   command block, found in raw output its drawn view may not show), rings the
-//!   node (`.sf-hit`) instead. A `kv`, `table` or `tree` counts its rows' text
+//!   link's URL) marks its last one; on the phone, whose text menu finds a
+//!   selection by its source, one crossing Markdown's markup is marked over the
+//!   text that source draws; none at all, or a whole-node hit (a command block,
+//!   found in raw output its drawn view may not show), rings the node
+//!   (`.sf-hit`) instead. A `kv`, `table` or `tree` counts its rows' text
 //!   ([`stencil_term::searchable_text`]) and marks the occurrence in the row
 //!   drawing it, as a `code` block does in its line's row; a row not mounted
 //!   yet is scrolled toward, its estimated place standing for the match until
@@ -346,12 +348,19 @@ fn mark(cx: &mut Cx<'_>, found: &mut Found) -> bool {
 		return false;
 	}
 	found.drawn = Some(drawn);
-	let lines = found
+	let mut lines = found
 		.hit
 		.occurrence
 		.as_ref()
 		.zip(drawn.glyphs)
 		.map_or_default(|((query, _), glyphs)| occurrence(cx.ui, glyphs.target, query, glyphs.nth));
+	if lines.is_empty()
+		&& cx.st.host.phone
+		&& let Some((query, nth)) = &found.hit.occurrence
+		&& let Some(m) = cx.st.nodes.get(&found.hit.id)
+	{
+		lines = kinds::md::hit_rects(cx.ui, m, query, *nth);
+	}
 	found.unmark(cx.ui);
 	if lines.is_empty() {
 		found.boxes = vec![local(r)];

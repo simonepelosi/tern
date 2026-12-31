@@ -1,5 +1,5 @@
-# Vertical tabs in rail: the bar becomes the column's head under the traffic lights (account,
-# session button, +, Files, bell). Hide side tabs tucks the column into a strip at the left edge
+# Vertical tabs in rail: the bar becomes the column's head under the traffic lights (session
+# button, +, Files, bell, Settings, account). Hide side tabs tucks it into a strip at the left edge
 # (rail and studio keep a drag band at the top); resting the pointer on the strip slides it out as
 # a glass drawer, moving away slides it back. Then tiles and studio, hidden and out.
 ready

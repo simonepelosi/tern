@@ -62,7 +62,7 @@ impl Text {
 			let col = caret
 				.filter(|&(cr, _)| usize::from(cr) == r)
 				.map(|(_, c)| c);
-			let caret_at = line(row.runs.as_deref().unwrap_or_default(), col, &mut text);
+			let caret_at = line(row.logical_runs().unwrap_or_default(), col, &mut text);
 			chars += text[start..].chars().count() + 1;
 			if chars > MAX_ACCESSIBLE_TEXT {
 				// Whole lines only: the window ends before this one.
@@ -146,5 +146,45 @@ mod tests {
 		assert_eq!(row("$ ", Some(2)), ("$ ".to_owned(), Some(2)), "kept up to the caret");
 		assert_eq!(row("a\x1b[5Gb", Some(2)), ("a   b".to_owned(), Some(2)), "blank cells");
 		assert_eq!(row("日本", Some(2)), ("日本".to_owned(), Some(3)), "a wide cell's text");
+	}
+
+	#[test]
+	fn a11y_text_is_logical_for_mixed_rows() {
+		use stencil_ui::Tag;
+
+		use crate::{Metrics, paint::Row};
+
+		let mut screen = Screen::new(30, 2);
+		screen.feed("שלום src/main.rs\r\nمرحبا 123".as_bytes());
+		let mut frame = Frame::default();
+		frame.metrics = Some(Metrics { font: 13, w: 8.0, h: 17.0, advance: 8.0 });
+		frame.rows.resize_with(2, Row::default);
+		for row in 0..2u16 {
+			frame.rows[usize::from(row)].set(screen.runs(row));
+		}
+		// The rows draw reordered: row 0's Hebrew word is at its right end.
+		let row = &frame.rows[0];
+		assert_eq!(row.shown(0), 15);
+		assert_eq!(row.shown(5), 0);
+		assert!(row.reads_rtl(15));
+
+		let mut doc = Document::new();
+		let el = doc.create(Tag::Div);
+		doc.append(doc.body(), el);
+		doc.set_style(el, "width:300px;height:100px");
+		doc.update(0.0);
+		let mut text = Text::default();
+		// The caret on `ם`, the fourth logical cell of row 0 (drawn at column
+		// 12).
+		text.note(2, Some((0, 3)), true);
+		let out = text.text(&frame, &doc, el);
+		assert_eq!(out.text, "שלום src/main.rs\nمرحبا 123");
+		assert_eq!(out.selection, (6, 6), "the logical cell's byte offset");
+		assert_eq!(out.line_rects.len(), 2);
+		// A caret on row 1's `ا`, the fifth logical cell of the Arabic row.
+		text.note(2, Some((1, 4)), true);
+		let out = text.text(&frame, &doc, el);
+		assert_eq!(out.text, "שלום src/main.rs\nمرحبا 123");
+		assert_eq!(out.selection, (29, 29));
 	}
 }

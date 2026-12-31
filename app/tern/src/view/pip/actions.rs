@@ -328,8 +328,8 @@ pub fn fit(app: &mut Tern) {
 /// and Corner as rows of icon buttons, the current corner on the plate,
 /// then float over another block; the program's own rows (Copy over a
 /// selection, Paste; a terminal's Find, Clear and Restart, which a chat
-/// stands over); Close. Opened from toggle control `invoker` when one
-/// opened it (its grip).
+/// stands over, and a lost host's text only Find); Close. Opened from toggle
+/// control `invoker` when one opened it (its grip).
 pub fn pip_menu(app: &mut Tern, id: u64, invoker: Option<NodeId>, x: f32, y: f32) {
 	let Some(p) = app.session.pip(id).cloned() else {
 		return;
@@ -405,17 +405,18 @@ pub fn pip_menu(app: &mut Tern, id: u64, invoker: Option<NodeId>, x: f32, y: f32
 		// Copy only over a selection (the grid's, or the chat's text); a
 		// chat stands over the terminal's scrollback and shell.
 		let grid = pane
-			.and_then(|p| p.term.as_ref())
+			.and_then(crate::session::Pane::navigable)
 			.and_then(|t| t.screen().selection_text())
 			.is_some_and(|t| !t.is_empty());
 		let selected = grid || !stencil_ui::input::selection_text(&app.ui).is_empty();
 		let chat = pane.is_some_and(crate::session::Pane::shows_chat);
+		let kept = pane.is_some_and(crate::session::Pane::keeps_text);
 		let commands = [
 			(Command::Copy, selected),
-			(Command::Paste, true),
+			(Command::Paste, !kept),
 			(Command::Find, !chat),
-			(Command::Clear, !chat),
-			(Command::Restart, !chat),
+			(Command::Clear, !chat && !kept),
+			(Command::Restart, !chat && app.session.restartable(id)),
 		];
 		for (command, _) in commands.into_iter().filter(|&(_, shown)| shown) {
 			items.push(item(

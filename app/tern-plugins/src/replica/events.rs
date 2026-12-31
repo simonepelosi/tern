@@ -299,10 +299,15 @@ fn describe(doc: &Document, node: NodeId, key: &str, name: &str, ev: &Event) -> 
 	UiEvent::capture(doc, node, key, name, &target, ev)
 }
 
+// Keep the existing scroll binding on the wire. An older renderer ignores
+// this attribute and still delivers the first and last offsets.
+pub(super) const FRAME_SCROLL: &str = "data-tern-scroll-frame";
+
 #[derive(Default)]
 struct Burst {
 	open:    bool,
 	pending: Option<UiEvent>,
+	armed:   bool,
 }
 impl Tree {
 	/// Bindings, shortcuts, focus and motion; `false` for every other op.
@@ -424,6 +429,15 @@ impl Tree {
 	}
 }
 
+fn scroll_metrics(doc: &Document, n: NodeId, out: &mut UiEvent) {
+	let at = doc.node(n).scroll;
+	(out.dx, out.dy) = (at.x.round() as i32, at.y.round() as i32);
+	// The viewport rides in x/y and the content in client_x/client_y.
+	let (view, content) = (doc.client_size(n), doc.scroll_size(n));
+	(out.x, out.y) = (view.w.round() as i32, view.h.round() as i32);
+	(out.client_x, out.client_y) = (content.w.round() as i32, content.h.round() as i32);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bind(
 	doc: &mut Document,
@@ -475,6 +489,31 @@ fn bind(
 			moves.cancel(ev.pointer.id);
 		}
 		moves.flush(doc);
+		if kind == EventKind::Scroll && doc.attr(n, FRAME_SCROLL).is_some() {
+			let burst = burst.as_ref().unwrap();
+			let mut b = burst.borrow_mut();
+			if b.armed {
+				return;
+			}
+			b.armed = true;
+			b.pending = None;
+			b.open = false;
+			let mut out = describe(doc, n, &key, &name, ev);
+			if out.value.is_empty() && is_field(doc, n) {
+				out.value = doc.input_value(n).to_owned();
+			}
+			let (burst, active) = (burst.clone(), active.clone());
+			let (events, listener) = (events.clone(), listener.clone());
+			doc.after_layout(n, move |doc| {
+				burst.borrow_mut().armed = false;
+				// Rebinding changes the next scroll, not the report already queued.
+				if active.get() {
+					scroll_metrics(doc, n, &mut out);
+					emit(doc, &events, &listener, &out);
+				}
+			});
+			return;
+		}
 		let mut out = describe(doc, n, &key, &name, ev);
 		route_hit(doc, n, ev, &mut out);
 		match &*name {
@@ -504,15 +543,7 @@ fn bind(
 				};
 				out.value = k;
 			},
-			"scroll" => {
-				let at = doc.node(n).scroll;
-				(out.dx, out.dy) = (at.x.round() as i32, at.y.round() as i32);
-				// No pointer here: the viewport rides in `x`/`y` and the
-				// content in `client_x`/`client_y` ([`UiEvent::table`]).
-				let (view, content) = (doc.client_size(n), doc.scroll_size(n));
-				(out.x, out.y) = (view.w.round() as i32, view.h.round() as i32);
-				(out.client_x, out.client_y) = (content.w.round() as i32, content.h.round() as i32);
-			},
+			"scroll" => scroll_metrics(doc, n, &mut out),
 			_ => {},
 		}
 		if out.value.is_empty() && is_field(doc, n) && !matches!(&*name, "keydown" | "keyup") {

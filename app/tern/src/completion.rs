@@ -224,6 +224,17 @@ const COMMANDS: &[Cmd] = &[
 		dashes: Some(Arg::Path),
 		..cmd("open", "show files in file blocks beside this one")
 	},
+	Cmd {
+		flags: &[
+			JSON,
+			WINDOW,
+			valued("--base", "the branch, tag or commit to compare with", Arg::Text),
+			valued("--name", "a name for the review tab", Arg::Text),
+			flag("--focus", "show the review tab and focus it"),
+		],
+		args: &[Arg::Dir],
+		..cmd("review", "open a branch review against a base in a new tab")
+	},
 	Cmd { flags: SCRIPT, ..cmd("ls", "sessions, tabs and blocks") },
 	Cmd { flags: SCRIPT, ..cmd("inspect", "sessions, every pane and every client") },
 	Cmd {
@@ -236,7 +247,15 @@ const COMMANDS: &[Cmd] = &[
 				..cmd("session", "a session with one tab")
 			},
 			Cmd {
-				flags: LAUNCH,
+				flags: &[
+					JSON,
+					WINDOW,
+					flag("--create", "make the session when it is missing"),
+					CWD,
+					KEEP_OPEN,
+					END_ON_SUCCESS,
+					flag("--no-agent", "keep the command out of agent lists"),
+				],
 				args: &[Arg::Session],
 				dashes: Some(Arg::Line),
 				..cmd("tab", "a tab, in the session shown unless named")
@@ -717,7 +736,13 @@ const REMOTE: &[Cmd] = &[
 	Cmd { args: &[Arg::Host], ..cmd("update", "update this machine's service, or a host's") },
 	Cmd { args: &[Arg::Host, Arg::Text], ..cmd("trust", "pin a host's fingerprint") },
 	Cmd { args: &[Arg::Host], ..cmd("setup", "set a host up over ssh") },
-	cmd("pair", "a code that pairs a phone with this computer"),
+	Cmd {
+		flags: &[Flag {
+			many: true,
+			..valued("--addr", "advertise this IP:PORT in the pairing code", Arg::Text)
+		}],
+		..cmd("pair", "a code that pairs a phone with this computer")
+	},
 	Cmd {
 		flags: &[
 			flag("--host", "check this machine's service instead"),
@@ -1231,6 +1256,11 @@ mod tests {
 			panic!("not flags")
 		};
 		assert!(flags.iter().any(|f| f.name == "--sql"), "--sql may repeat");
+		assert_eq!(at("remote pair --addr "), Want::Value(Arg::Text));
+		let Want::Flag(flags) = at("remote pair --addr 192.0.2.10:8376 --") else {
+			panic!("not flags")
+		};
+		assert!(flags.iter().any(|f| f.name == "--addr"), "--addr may repeat");
 		let Want::Flag(flags) = at("-") else {
 			panic!("not flags")
 		};

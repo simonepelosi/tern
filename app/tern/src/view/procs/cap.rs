@@ -10,9 +10,12 @@
 //! back packed in one string (`call("sync", { rows })`, [`ViewRow::parse`])
 //! so the windowed `vlist` (`Table`) pages only visible rows cleanly.
 
+#[cfg(all(native, windows))]
+use std::path::Path;
 use std::{
 	cell::RefCell,
 	collections::{HashMap, HashSet, VecDeque},
+	path::PathBuf,
 	rc::{Rc, Weak},
 	sync::Arc,
 };
@@ -205,9 +208,13 @@ pub struct Shared {
 	stamped_seq:       Option<u64>,
 	/// The host's wake.
 	pub wake:          stencil_thread::Wake,
+	/// Granted instance icon tokens (`exe -> "app-N"`).
+	app_icons:         HashMap<PathBuf, String>,
+	/// Bumped whenever `app_icons` changes so `refresh()` republishes snapshots.
+	icon_version:      u64,
 	/// Last snapshot + settings signature so `refresh()` only bumps on real
 	/// change.
-	last_sig:          Option<(Option<u64>, Option<String>, Settings)>,
+	last_sig:          Option<(Option<u64>, Option<String>, Settings, u64)>,
 }
 
 impl Shared {
@@ -229,6 +236,8 @@ impl Shared {
 			next_stamp: 1,
 			stamped_seq: None,
 			wake: stencil_thread::Wake::Noop,
+			app_icons: HashMap::new(),
+			icon_version: 0,
 			last_sig: None,
 		}
 	}
@@ -305,16 +314,93 @@ impl Shared {
 		}
 	}
 
-	/// Marks snapshot revision bumped if snapshot seq, note, or settings
-	/// changed.
+	/// Marks snapshot revision bumped if snapshot seq, note, settings, or
+	/// granted app icons changed.
 	pub fn refresh(&mut self) -> bool {
-		let sig = (self.snap.as_ref().map(|s| s.seq), self.note.clone(), self.settings.clone());
+		let sig = (
+			self.snap.as_ref().map(|s| s.seq),
+			self.note.clone(),
+			self.settings.clone(),
+			self.icon_version,
+		);
 		if self.last_sig.as_ref() == Some(&sig) {
 			return false;
 		}
 		self.last_sig = Some(sig);
 		self.revision += 1;
 		true
+	}
+
+	/// Records a canvas-granted icon `token` for executable `exe`.
+	#[cfg(all(native, windows))]
+	pub fn set_app_icon(&mut self, exe: PathBuf, token: String) -> bool {
+		if self
+			.app_icons
+			.get(&exe)
+			.is_some_and(|existing| existing == &token)
+		{
+			return false;
+		}
+		self.app_icons.insert(exe.clone(), token);
+		self.icon_version = self.icon_version.wrapping_add(1);
+		self.restamp_matching_exe(&exe);
+		self.refresh();
+		true
+	}
+
+	/// Drops a revoked or evicted icon token for executable `exe`.
+	#[cfg(all(native, windows))]
+	pub fn remove_app_icon(&mut self, exe: &Path) -> bool {
+		if self.app_icons.remove(exe).is_none() {
+			return false;
+		}
+		self.icon_version = self.icon_version.wrapping_add(1);
+		self.restamp_matching_exe(exe);
+		self.refresh();
+		true
+	}
+
+	/// Drops granted app icon tokens before a renderer remount starts fresh.
+	#[cfg(all(native, windows))]
+	pub fn clear_app_icons(&mut self) {
+		if self.app_icons.is_empty() {
+			return;
+		}
+		self.app_icons.clear();
+		self.icon_version = self.icon_version.wrapping_add(1);
+		if !self.rows.is_empty() {
+			self.next_stamp = self.next_stamp.wrapping_add(1);
+			let stamp = self.next_stamp;
+			for row in &mut self.rows {
+				row.stamp = stamp;
+			}
+			self.view_revision = self.view_revision.wrapping_add(1);
+		}
+		self.refresh();
+	}
+
+	#[cfg(all(native, windows))]
+	fn restamp_matching_exe(&mut self, target_exe: &Path) {
+		let Some(snap) = &self.snap else {
+			return;
+		};
+		let mut changed = false;
+		for row in &mut self.rows {
+			if self
+				.by_pid
+				.get(&row.pid)
+				.and_then(|&i| snap.procs.get(i))
+				.and_then(|p| p.exe.as_deref())
+				.is_some_and(|exe| exe == target_exe)
+			{
+				self.next_stamp = self.next_stamp.wrapping_add(1);
+				row.stamp = self.next_stamp;
+				changed = true;
+			}
+		}
+		if changed {
+			self.view_revision = self.view_revision.wrapping_add(1);
+		}
 	}
 
 	/// Arranges `rows` directly for standalone third-party plugin handles.
@@ -444,7 +530,11 @@ impl Shared {
 				totals.insert("load".into(), json!(load));
 			}
 			root.insert("totals".into(), Json::Object(totals));
-			let procs: Vec<Json> = snap.procs.iter().map(|p| proc_json(p)).collect();
+			let procs: Vec<Json> = snap
+				.procs
+				.iter()
+				.map(|p| proc_json(p, &self.app_icons))
+				.collect();
 			root.insert("procs".into(), Json::Array(procs));
 		} else {
 			root.insert("procs".into(), Json::Array(Vec::new()));
@@ -466,7 +556,16 @@ impl Shared {
 		let p = &snap.procs[idx];
 		let mut map = Map::new();
 		map.insert("pid".into(), json!(p.pid));
-		map.insert("icon".into(), json!(Program::of_process(&p.name, &p.cmd).icon().name()));
+		let program = Program::of_process(&p.name, &p.cmd);
+		map.insert("icon".into(), json!(program.icon().name()));
+		// A catalogued program keeps its tile: `node …/bin/claude` is Claude, not
+		// node.exe.
+		if program == Program::Other
+			&& let Some(exe) = &p.exe
+			&& let Some(token) = self.app_icons.get(exe)
+		{
+			map.insert("appIcon".into(), json!(token));
+		}
 		map.insert("name".into(), json!(p.name));
 		map.insert("cmd".into(), json!(p.cmd));
 		if let Some(user) = &p.user {
@@ -511,7 +610,7 @@ impl Shared {
 }
 
 /// Raw process record serialized inside `snapshot` (absent optionals omitted).
-fn proc_json(p: &Proc) -> Json {
+fn proc_json(p: &Proc, app_icons: &HashMap<PathBuf, String>) -> Json {
 	let mut map = Map::new();
 	map.insert("pid".into(), json!(p.pid));
 	if let Some(parent) = p.parent {
@@ -538,10 +637,16 @@ fn proc_json(p: &Proc) -> Json {
 	map.insert("diskWrite".into(), json!(p.disk_write));
 	map.insert("started".into(), json!(p.started));
 	map.insert("cmd".into(), json!(p.cmd));
+	let program = Program::of_process(&p.name, &p.cmd);
 	if let Some(exe) = &p.exe {
 		map.insert("exe".into(), json!(exe.display().to_string()));
+		if program == Program::Other
+			&& let Some(token) = app_icons.get(exe)
+		{
+			map.insert("appIcon".into(), json!(token));
+		}
 	}
-	map.insert("icon".into(), json!(Program::of_process(&p.name, &p.cmd).icon().name()));
+	map.insert("icon".into(), json!(program.icon().name()));
 	Json::Object(map)
 }
 
@@ -1176,5 +1281,246 @@ mod tests {
 				Some(filled("filterOf", &[("__VAL__", query)]))
 			);
 		}
+	}
+
+	#[cfg(all(native, windows))]
+	#[test]
+	fn production_handoff_grants_renders_and_remounts_real_windows_exe() {
+		use std::{collections::HashMap, path::PathBuf};
+
+		use tern_plugins::replica::{Instance, NativeLeases, UiEvent, cap::Caps};
+
+		let notepad = std::env::var_os("SystemRoot")
+			.map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+			.join(r"System32\notepad.exe");
+		assert!(notepad.exists(), "expected {}", notepad.display());
+		let mut p1 = proc(1, None, "notepad.exe", 5.0);
+		p1.exe = Some(notepad);
+		let p2 = proc(2, None, "zsh", 1.0);
+		let snap = snapshot(1, vec![p1, p2]);
+
+		let select = |pid: u32| UiEvent {
+			key: String::from("procs"),
+			name: String::from("click"),
+			value: json!({ "cmd": "select", "pid": pid }).to_string(),
+			target: String::from("procs"),
+			..Default::default()
+		};
+		let mount = |doc: &mut stencil_ui::Document,
+		             owner: stencil_ui::NodeId,
+		             shared_dom: &Rc<RefCell<Shared>>,
+		             signal: &Signal| {
+			let caps = Caps::default();
+			caps.grant("procs", Rc::new(ProcsCap::new(shared_dom.clone(), signal.clone())));
+			let feel = Rc::default();
+			let host = crate::view::replica::host(
+				NativeLeases::default(),
+				caps.lease(Access::new("procs.ui", "ui.luau", 0, Some(1), vec!["procs".into()])),
+				&feel,
+			);
+			Instance::mount_with(super::super::UI.script(), doc, owner, super::super::labels(), host)
+				.unwrap()
+		};
+
+		let mut doc = stencil_ui::Document::new();
+		let body = doc.body();
+		let owner = doc.create(stencil_ui::Tag::Div);
+		doc.append(body, owner);
+
+		let shared_dom = shared(false, None);
+		shared_dom.borrow_mut().sample(Some(&snap));
+		shared_dom.borrow_mut().refresh();
+		let dom_signal = Signal::default();
+		let instance = mount(&mut doc, owner, &shared_dom, &dom_signal);
+		assert!(instance.enabled());
+
+		instance.event(&mut doc, &select(1)).unwrap();
+		assert!(doc.query_all_in(owner, ".pr-fic.app").unwrap().is_empty());
+
+		let mut icons = super::super::icons::AppIcons::default();
+		let mut granted = HashMap::new();
+		let pump = |doc: &mut stencil_ui::Document,
+		            icons: &mut super::super::icons::AppIcons,
+		            snap: &Snapshot,
+		            granted: &mut HashMap<PathBuf, String>,
+		            shared_dom: &Rc<RefCell<Shared>>,
+		            instance: &Instance,
+		            signal: &Signal| {
+			super::super::sync_view_app_icons(
+				doc,
+				icons,
+				Some(snap),
+				granted,
+				shared_dom,
+				&mut |ui, tok, key| instance.grant_image(ui, tok, key),
+				&mut |ui, tok| instance.revoke_image(ui, tok),
+			);
+			signal.publish(Some(doc));
+		};
+
+		pump(&mut doc, &mut icons, &snap, &mut granted, &shared_dom, &instance, &dom_signal);
+		let deadline = std::time::Instant::now() + Duration::from_secs(5);
+		while icons.has_pending() && std::time::Instant::now() < deadline {
+			std::thread::sleep(Duration::from_millis(5));
+			pump(&mut doc, &mut icons, &snap, &mut granted, &shared_dom, &instance, &dom_signal);
+		}
+		assert!(!icons.has_pending());
+		assert_eq!(granted.len(), 1);
+		assert_eq!(doc.query_all_in(owner, ".pr-fic.app").unwrap().len(), 1);
+
+		// Fallback row keeps catalog glyph instead of stale app icon.
+		instance.event(&mut doc, &select(2)).unwrap();
+		assert!(doc.query_all_in(owner, ".pr-fic.app").unwrap().is_empty());
+		assert_eq!(doc.query_all_in(owner, ".pr-fic").unwrap().len(), 1);
+
+		// Remount resets `Shared` and `granted` while reusing `AppIcons` cache.
+		instance.unmount(&mut doc).unwrap();
+		shared_dom.borrow_mut().clear_app_icons();
+		let owner2 = doc.create(stencil_ui::Tag::Div);
+		doc.append(body, owner2);
+		let remount_signal = Signal::default();
+		let instance2 = mount(&mut doc, owner2, &shared_dom, &remount_signal);
+		let mut granted2 = HashMap::new();
+		instance2.event(&mut doc, &select(1)).unwrap();
+		assert!(doc.query_all_in(owner2, ".pr-fic.app").unwrap().is_empty());
+		pump(&mut doc, &mut icons, &snap, &mut granted2, &shared_dom, &instance2, &remount_signal);
+		assert!(instance2.enabled());
+		assert_eq!(granted2.len(), 1);
+		assert_eq!(doc.query_all_in(owner2, ".pr-fic.app").unwrap().len(), 1);
+		instance2.unmount(&mut doc).unwrap();
+	}
+
+	#[cfg(all(native, windows))]
+	#[test]
+	fn capacity_churn_evicts_revokes_and_drops_stale_pending_results() {
+		use std::{
+			collections::HashMap,
+			path::{Path, PathBuf},
+		};
+
+		use tern_plugins::replica::{Instance, NativeLeases, UiEvent, cap::Caps};
+
+		let slow_path = PathBuf::from(r"A:\bin\zz_slow_079.exe");
+		let slow_for_ext = slow_path.clone();
+		let (started_tx, started_rx) = flume::bounded(1);
+		let (release_tx, release_rx) = flume::bounded(1);
+		let make_icon =
+			|| stencil_procs::AppIcon { width: 2, height: 2, rgba_premul: vec![255; 16] };
+		let mut icons = super::super::icons::AppIcons::with_extractor(Arc::new(move |path| {
+			if path == slow_for_ext.as_path() {
+				let _ = started_tx.send(());
+				let _ = release_rx.recv_timeout(Duration::from_secs(5));
+			}
+			Some(make_icon())
+		}));
+
+		let make_snap = |seq: u64, range: std::ops::Range<u32>, extra: Option<&Path>| {
+			let mut procs = Vec::new();
+			for i in range {
+				let mut p = proc(i + 1, None, &format!("app_{i:03}.exe"), 1.0);
+				p.exe = Some(PathBuf::from(format!(r"A:\bin\app_{i:03}.exe")));
+				procs.push(p);
+			}
+			if let Some(exe) = extra {
+				let mut p = proc(999, None, "zz_slow_079.exe", 2.0);
+				p.exe = Some(exe.to_path_buf());
+				procs.push(p);
+			}
+			snapshot(seq, procs)
+		};
+
+		let mut doc = stencil_ui::Document::new();
+		let body = doc.body();
+		let owner = doc.create(stencil_ui::Tag::Div);
+		doc.append(body, owner);
+		let shared_dom = shared(false, None);
+		let dom_signal = Signal::default();
+		let caps = Caps::default();
+		caps.grant("procs", Rc::new(ProcsCap::new(shared_dom.clone(), dom_signal.clone())));
+		let feel = Rc::default();
+		let host = crate::view::replica::host(
+			NativeLeases::default(),
+			caps.lease(Access::new("procs.ui", "ui.luau", 0, Some(2), vec!["procs".into()])),
+			&feel,
+		);
+		let instance = Instance::mount_with(
+			super::super::UI.script(),
+			&mut doc,
+			owner,
+			super::super::labels(),
+			host,
+		)
+		.unwrap();
+
+		let select = |pid: u32| UiEvent {
+			key: String::from("procs"),
+			name: String::from("click"),
+			value: json!({ "cmd": "select", "pid": pid }).to_string(),
+			target: String::from("procs"),
+			..Default::default()
+		};
+		let mut granted = HashMap::new();
+		let sync_once = |doc: &mut stencil_ui::Document,
+		                 icons: &mut super::super::icons::AppIcons,
+		                 snap: &Snapshot,
+		                 granted: &mut HashMap<PathBuf, String>| {
+			{
+				let mut s = shared_dom.borrow_mut();
+				s.sample(Some(&Arc::new(snap.clone())));
+				s.refresh();
+			}
+			super::super::sync_view_app_icons(
+				doc,
+				icons,
+				Some(snap),
+				granted,
+				&shared_dom,
+				&mut |ui, tok, key| instance.grant_image(ui, tok, key),
+				&mut |ui, tok| instance.revoke_image(ui, tok),
+			);
+			dom_signal.publish(Some(doc));
+		};
+		let sync_settled = |doc: &mut stencil_ui::Document,
+		                    icons: &mut super::super::icons::AppIcons,
+		                    snap: &Snapshot,
+		                    granted: &mut HashMap<PathBuf, String>| {
+			sync_once(doc, icons, snap, granted);
+			let deadline = std::time::Instant::now() + Duration::from_secs(5);
+			while icons.has_pending() && std::time::Instant::now() < deadline {
+				std::thread::sleep(Duration::from_millis(2));
+				sync_once(doc, icons, snap, granted);
+			}
+			assert!(!icons.has_pending());
+		};
+
+		// Fill cache cleanly to MAX_CACHED_ICONS (64).
+		let snap1 = make_snap(1, 0..64, None);
+		sync_settled(&mut doc, &mut icons, &snap1, &mut granted);
+		assert_eq!(icons.len(), super::super::icons::MAX_CACHED_ICONS);
+		assert_eq!(granted.len(), super::super::icons::MAX_CACHED_ICONS);
+
+		// Churn 15 fast paths + 1 slow path while app_000..app_015 leave.
+		let snap2 = make_snap(2, 16..79, Some(&slow_path));
+		sync_once(&mut doc, &mut icons, &snap2, &mut granted);
+		started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+		// Retire slow_path while it is still Pending so app_080 evicts its
+		// Pending slot before the worker completes.
+		let snap3 = make_snap(3, 17..81, None);
+		sync_once(&mut doc, &mut icons, &snap3, &mut granted);
+		let _ = release_tx.send(());
+		sync_settled(&mut doc, &mut icons, &snap3, &mut granted);
+
+		assert_eq!(icons.len(), super::super::icons::MAX_CACHED_ICONS);
+		assert!(granted.len() <= super::super::icons::MAX_CACHED_ICONS);
+		assert!(icons.get(&slow_path).is_none());
+		assert!(icons.get(Path::new(r"A:\bin\app_080.exe")).is_some());
+		assert!(granted.contains_key(Path::new(r"A:\bin\app_080.exe")));
+
+		// Select process past initial 64 capacity (app_080) and verify render.
+		instance.event(&mut doc, &select(81)).unwrap();
+		assert!(instance.enabled());
+		assert_eq!(doc.query_all_in(owner, ".pr-fic.app").unwrap().len(), 1);
+		instance.unmount(&mut doc).unwrap();
 	}
 }

@@ -40,7 +40,9 @@ pub enum SliderAction {
 /// aria-valuemin="0" aria-valuemax aria-valuenow aria-valuetext><span
 /// class="sld-bar"><span class="sld-fill"></span><span
 /// class="sld-thumb"></span></span></span><span class="sld-v"
-/// aria-hidden="true">…</span></span>`.
+/// aria-hidden="true" data-steps>…</span></span>`: `data-steps` lists every
+/// step's text, a line each, so that the sheet holds the widest one's room and
+/// nothing moves as the step changes.
 #[derive(Props)]
 pub struct Slider<A: 'static = ()> {
 	/// Accessible name.
@@ -80,6 +82,78 @@ impl<A: 'static> Slider<A> {
 		value: f64,
 	) -> ContinuousSlider<A> {
 		ContinuousSlider { label: label.into(), min, max: max.max(min), value, _marker: PhantomData }
+	}
+}
+
+/// A stack of sliders whose values share a column. A step change only
+/// moves the thumb; a change to the list of steps or to the zoom, under
+/// which text does not scale exactly, resizes the column.
+struct ValueColumn {
+	values:  Vec<NodeId>,
+	pending: bool,
+}
+
+impl Slider {
+	/// Aligns the discrete sliders under `parent`. Call after patching its
+	/// rows so a removed slider no longer contributes to the column.
+	pub fn align_values(doc: &mut Document, parent: NodeId) {
+		Self::align_column(doc, parent, ".sld-v[data-steps]");
+	}
+
+	pub(super) fn align_column(doc: &mut Document, parent: NodeId, selector: &'static str) {
+		let values = doc.query_all_in(parent, selector).expect("slider selector");
+		if values.len() < 2 {
+			if doc.take_state::<ValueColumn>(parent).is_some()
+				&& let &[only] = values.as_slice()
+			{
+				doc.style(only).clear(P::Width);
+			}
+			return;
+		}
+		let first = values[0];
+		let observed = if let Some(column) = doc.state_mut::<ValueColumn>(parent) {
+			std::mem::replace(&mut column.values, values)[0] == first
+		} else {
+			doc.set_state(parent, ValueColumn { values, pending: false });
+			false
+		};
+		if !observed {
+			// Every value has the column's width: one tells of a new zoom.
+			doc.observe_size(first, move |doc, _, _| Self::resize_column(doc, parent));
+		}
+		Self::resize_column(doc, parent);
+	}
+
+	pub(super) fn resize_column(doc: &mut Document, parent: NodeId) {
+		let Some(column) = doc.state_mut::<ValueColumn>(parent) else {
+			return;
+		};
+		if std::mem::replace(&mut column.pending, true) {
+			return;
+		}
+		doc.after_layout(parent, move |doc| {
+			// Read first: it lays out pending changes, whose patches look for
+			// the column.
+			let zoom = doc.zoom_of(parent).at_least(f32::EPSILON);
+			let Some(mut column) = doc.take_state::<ValueColumn>(parent) else {
+				return;
+			};
+			column.pending = false;
+			// The sheet already lays out all the steps in ::before. Read
+			// that box, not the value's previous (possibly clipped) width.
+			// It is window px, the width written the values' own.
+			let width = column
+				.values
+				.iter()
+				.filter_map(|&v| doc.children(v).first())
+				.map(|&probe| doc.box_size(probe).w)
+				.fold(0.0, f32::max);
+			let width = zoom.local(width);
+			for &value in &column.values {
+				doc.style(value).set(P::Width, Length::Px(width));
+			}
+			doc.set_state(parent, column);
+		});
 	}
 }
 
@@ -257,6 +331,7 @@ impl<A: 'static> Slider<A> {
 		ui.add_class(text, "sld-v");
 		// The track speaks the step (`aria-valuetext`).
 		ui.set_attr(text, "aria-hidden", "true");
+		ui.set_attr(text, "data-steps", self.steps.join("\n"));
 		ui.append(bar, fill);
 		ui.append(bar, thumb);
 		ui.append(track, bar);
@@ -369,7 +444,9 @@ impl<A: 'static> RetainedComponent for Slider<A> {
 	fn patch(doc: &mut Document, root: NodeId, state: &mut SliderState, props: Self) {
 		props.sync_track(doc, root, state.handle.track);
 		let node = doc.state_mut::<SliderNode>(root).expect("mounted slider");
-		let changed = node.steps != props.steps || node.values != props.values;
+		let text = node.text;
+		let steps = (node.steps != props.steps).then(|| props.steps.join("\n"));
+		let changed = steps.is_some() || node.values != props.values;
 		if changed {
 			node.steps = props.steps;
 			node.values = props.values;
@@ -378,6 +455,15 @@ impl<A: 'static> RetainedComponent for Slider<A> {
 		if props.disabled && std::mem::take(&mut node.dragging) {
 			doc.release_pointer_capture();
 			doc.remove_class(root, "drag");
+		}
+		if let Some(steps) = steps {
+			doc.set_attr(text, "data-steps", steps);
+			let column = doc
+				.inclusive_ancestors(root)
+				.find(|&p| doc.state::<ValueColumn>(p).is_some());
+			if let Some(parent) = column {
+				Slider::resize_column(doc, parent);
+			}
 		}
 		if changed || value != state.applied {
 			show(doc, root, value);
@@ -780,6 +866,185 @@ mod tests {
 		assert_eq!(log.borrow().last().map(String::as_str), Some("closed"));
 	}
 
+	fn settle(doc: &mut Document) {
+		doc.begin_layout_batch();
+		doc.finish_layout(|_| {});
+	}
+
+	#[test]
+	fn a_menu_without_sliders_keeps_its_control_rows() {
+		let mut doc = Document::new();
+		crate::install(&mut doc, &[&crate::testing::GEIST]);
+		doc.set_viewport(800.0, 600.0, 1.0);
+		let menu = Menu::default()
+			.item(MenuItem::row("Name", "Orchard"))
+			.item(MenuItem::row("Color", "Green"))
+			.open(&mut doc, 10.0, 10.0);
+		doc.update(0.0);
+		doc.update(1000.0);
+		let tree = |doc: &Document| {
+			doc.query_all_in(menu.root, "*")
+				.expect("descendants")
+				.into_iter()
+				.map(|n| (n, doc.text_content(n), doc.box_size(n)))
+				.collect::<Vec<_>>()
+		};
+		let before = tree(&doc);
+		settle(&mut doc);
+		assert_eq!(before, tree(&doc));
+	}
+
+	#[test]
+	fn a_submenu_has_its_own_slider_column() {
+		let mut doc = Document::new();
+		crate::install(&mut doc, &[&crate::testing::GEIST]);
+		doc.set_viewport(1000.0, 700.0, 1.0);
+		let mut row = |step: &str| {
+			let host = doc.create(Tag::Span);
+			let slider = doc.mount_component::<Slider>(host, Slider::new("Rate", vec![step.into()]));
+			(MenuItem::row("Rate", host), slider)
+		};
+		let (a, first) = row("1");
+		let (b, second) = row("100 Mbps");
+		let (c, third) = row("2");
+		let (d, fourth) = row("No bandwidth limit");
+		Menu::default()
+			.item(a)
+			.item(b)
+			.item(MenuItem::submenu("More", vec![MenuItem::new("Auto"), c, d]))
+			.open(&mut doc, 10.0, 10.0);
+		doc.update(0.0);
+		settle(&mut doc);
+		let width = doc.box_size(first).w;
+		for k in [Key::Down, Key::Right] {
+			key(&mut doc, k, Modifiers::default());
+		}
+		settle(&mut doc);
+		assert_eq!(doc.box_size(first).w, width);
+		assert_eq!(doc.box_size(second).w, width);
+		assert_eq!(doc.box_size(third).w, doc.box_size(fourth).w);
+		assert!(doc.box_size(third).w > width);
+	}
+
+	#[test]
+	fn a_slider_column_grows_and_shrinks_with_its_rows() {
+		let mut doc = Document::new();
+		crate::install(&mut doc, &[&crate::testing::GEIST]);
+		doc.set_viewport(800.0, 600.0, 1.0);
+		let body = doc.body();
+		let a = doc.mount_component::<Slider>(body, Slider::new("A", vec!["1".into()]));
+		Slider::align_values(&mut doc, body);
+		settle(&mut doc);
+		let single = doc.box_size(a).w;
+		let b =
+			doc.mount_component::<Slider>(body, Slider::new("B", vec!["No bandwidth limit".into()]));
+		Slider::align_values(&mut doc, body);
+		settle(&mut doc);
+		assert!(doc.box_size(a).w > single);
+		assert_eq!(doc.box_size(a).w, doc.box_size(b).w);
+		doc.remove(b);
+		Slider::align_values(&mut doc, body);
+		settle(&mut doc);
+		assert_eq!(doc.box_size(a).w, single);
+	}
+
+	/// The column is as wide as its widest step at the zoom it was measured
+	/// at, and at one its host takes later.
+	#[test]
+	fn a_zoomed_menus_slider_column_is_as_wide_as_its_widest_step() {
+		const SMALL: f32 = 10.0 / 13.0;
+		for (opened, later) in [(SMALL, 2.0), (2.0, SMALL)] {
+			let mut doc = Document::new();
+			crate::install(&mut doc, &[&crate::testing::GEIST]);
+			doc.set_viewport(1600.0, 1200.0, 1.0);
+			let body = doc.body();
+			doc.style(body).var("--z", opened);
+			doc.add_sheet("zoom", "body > .pop { zoom: var(--z) }");
+			let mut row = |label: &'static str, step: &str| {
+				let host = doc.create(Tag::Span);
+				let steps = vec!["1".into(), step.into()];
+				let slider = doc.mount_component::<Slider>(host, Slider::new(label, steps));
+				(MenuItem::row(label, host), slider)
+			};
+			let (quality, first) = row("JPEG quality", "100");
+			let (bitrate, second) = row("Bitrate", "No bandwidth limit");
+			Menu::default()
+				.item(quality)
+				.item(bitrate)
+				.open(&mut doc, 10.0, 10.0);
+			for zoom in [opened, later] {
+				doc.style(body).var("--z", zoom);
+				doc.update(0.0);
+				settle(&mut doc);
+				doc.update(1000.0);
+				assert_eq!(doc.current_zoom(second), zoom);
+				let [a, b] = [first, second].map(|root| doc.children(root)[1]);
+				let widest = doc.box_size(doc.children(b)[0]).w;
+				assert!(widest > 50.0 * zoom, "wider than the value's least width: {widest}");
+				for value in [a, b] {
+					let width = doc.box_size(value).w;
+					assert!(
+						(width - widest).abs() < 0.01,
+						"opened at {opened}, now {zoom}: {width} for a step of {widest}"
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_menus_sliders_share_the_widest_step_even_after_a_drag_or_patch() {
+		for (off, unit) in [("Off", "GB"), ("Désactivé", "Go"), ("Desactivado", "GB")] {
+			let mut doc = Document::new();
+			crate::install(&mut doc, &[&crate::testing::GEIST]);
+			doc.set_viewport(800.0, 600.0, 1.0);
+			let cpu = doc.create(Tag::Span);
+			let ram = doc.create(Tag::Span);
+			let cpus = std::iter::once(off.to_owned()).chain((1..=8).map(|n| n.to_string()));
+			let sizes = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128];
+			let memory = std::iter::once(off.to_owned())
+				.chain(sizes.map(|n| format!("{n} {unit}")))
+				.collect();
+			let first = doc.mount_component::<Slider>(cpu, Slider::new("vCPU", cpus.collect()));
+			let second = doc.mount_component::<Slider>(ram, Slider::new("RAM", memory));
+			Menu::default()
+				.item(MenuItem::row("vCPU", cpu))
+				.item(MenuItem::row("RAM", ram))
+				.open(&mut doc, 10.0, 10.0);
+			doc.update(0.0);
+			let aligned = |doc: &mut Document| {
+				doc.update(1000.0);
+				settle(doc);
+				let [a, b] = [first, second].map(|root| doc.rect_now(doc.children(root)[0]).raw());
+				assert_eq!(a.x, b.x, "{off}: {a:?} and {b:?}");
+				doc.box_size(first).w
+			};
+			let width = aligned(&mut doc);
+			let track = doc.children(second)[0];
+			let r = doc.rect_now(doc.children(track)[0]).raw();
+			let y = r.y + r.h / 2.0;
+			let (mods, pointer) = (Modifiers::default(), Pointer::MOUSE);
+			let button = PointerButton::Primary;
+			input(&mut doc, InputEvent::PointerDown { x: r.x, y, button, clicks: 1, pointer, mods });
+			input(&mut doc, InputEvent::PointerMove { x: r.right(), y, pointer, mods });
+			input(&mut doc, InputEvent::PointerUp { x: r.right(), y, button, pointer, mods });
+			assert_eq!(
+				doc.attr(track, "aria-valuenow")
+					.and_then(|v| v.text())
+					.as_deref(),
+				Some("14")
+			);
+			assert_eq!(width, aligned(&mut doc));
+			doc.patch_component::<Slider>(
+				second,
+				Slider::new("RAM", vec!["a much wider limit".into()]),
+			);
+			assert!(aligned(&mut doc) > width);
+			doc.patch_component::<Slider>(second, Slider::new("RAM", vec![off.to_owned()]));
+			assert!(aligned(&mut doc) <= width);
+		}
+	}
+
 	#[test]
 	fn a_press_sets_a_drag_follows_and_the_menu_stays_open() {
 		let (mut doc, handle, log) = open();
@@ -800,7 +1065,10 @@ mod tests {
 
 #[cfg(test)]
 mod retained_tests {
-	use stencil_ui::Document;
+	use stencil_ui::{
+		Document, Tag,
+		css::{Length, Property},
+	};
 
 	use super::Slider;
 
@@ -826,6 +1094,39 @@ mod retained_tests {
 				.as_deref(),
 			Some("2")
 		);
+	}
+
+	/// The value holds its widest step's room, patched steps' too; a host too
+	/// narrow for that cuts the text, not the track.
+	#[test]
+	fn the_value_holds_its_widest_steps_room_and_stays_in_its_host() {
+		let mut doc = Document::new();
+		crate::install(&mut doc, &[&crate::testing::GEIST]);
+		doc.set_viewport(800.0, 600.0, 1.0);
+		let host = doc.create(Tag::Div);
+		doc.style(host).set(Property::Width, Length::Px(500.0));
+		let body = doc.body();
+		doc.append(body, host);
+		let steps = |widest: &str| vec!["1".to_owned(), widest.to_owned(), "2".to_owned()];
+		let root = doc.mount_component::<Slider>(host, Slider::new("Scale", steps("no limit")));
+		let mut widths = Vec::new();
+		for widest in ["no limit", "no limit at all, ever"] {
+			let mut last = None;
+			for value in 0..3 {
+				doc.patch_component::<Slider>(root, Slider::new("Scale", steps(widest)).value(value));
+				doc.update(0.0);
+				let width = doc.rect_now(root).raw().w;
+				assert_eq!(*last.get_or_insert(width), width, "at step {value}");
+			}
+			widths.extend(last);
+		}
+		assert!(widths[0] < widths[1], "{widths:?}");
+
+		doc.style(host).set(Property::Width, Length::Px(180.0));
+		doc.update(0.0);
+		let track = doc.children(root)[0];
+		assert!((doc.rect_now(root).raw().w - 180.0).abs() < 0.5);
+		assert!((doc.rect_now(track).raw().w - 112.0).abs() < 0.5);
 	}
 
 	#[test]

@@ -9,16 +9,17 @@ use smallvec::SmallVec;
 use super::{PointerInput, PointerType, TouchState};
 use crate::{
 	Document, NodeId, Tag,
-	input::{Drag, InputState, Press, hold},
+	input::{Drag, InputState, Press, hold, pointer::MouseRelease},
 };
 
 #[derive(Default)]
 pub(crate) struct Lane {
-	touch:  TouchState,
-	press:  Option<Press>,
-	drag:   Option<Drag>,
-	active: Vec<NodeId>,
-	hold:   hold::Hold,
+	touch:         TouchState,
+	press:         Option<Press>,
+	mouse_release: Option<MouseRelease>,
+	drag:          Option<Drag>,
+	active:        Vec<NodeId>,
+	hold:          hold::Hold,
 }
 
 impl Lane {
@@ -26,6 +27,7 @@ impl Lane {
 		let lane = &mut state.lanes[i];
 		std::mem::swap(&mut lane.touch, &mut state.touch);
 		std::mem::swap(&mut lane.press, &mut state.press);
+		std::mem::swap(&mut lane.mouse_release, &mut state.mouse_release);
 		std::mem::swap(&mut lane.drag, &mut state.drag);
 		std::mem::swap(&mut lane.active, &mut state.active_chain);
 		std::mem::swap(&mut lane.hold, &mut state.hold);

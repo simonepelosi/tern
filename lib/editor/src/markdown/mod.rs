@@ -66,8 +66,9 @@ mod overlay;
 mod tests;
 mod wraps;
 
-use std::{borrow::Cow, cell::RefCell, ops::Range, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 
+pub use chrome::clipboard::is_image;
 pub(crate) use chrome::clipboard::{menu_command, menu_copy_markdown, menu_diagram};
 pub use find::find_chord;
 pub(crate) use input::{Did, report};
@@ -83,7 +84,10 @@ use stencil_markdown::{
 	anchor::{self, Slugger},
 	edit::{
 		Attrs, Editor, EditorEvent, Image, MarkType, Node, NodeType, Output,
-		Selection as TreeSelection, commands::blocks, rules::MathInput, view::input as view_input,
+		Selection as TreeSelection,
+		commands::{Cx, blocks},
+		rules::MathInput,
+		view::input as view_input,
 	},
 };
 use stencil_markdown_view::Hooks;
@@ -314,6 +318,8 @@ pub struct MarkdownEditor {
 	find_host:   NodeId,
 	/// The text find searches, as last made ([`find`]).
 	haystack:    Option<find::Haystack>,
+	/// The passages the host has comments on ([`Self::set_notes`]).
+	notes:       Vec<(Range<usize>, bool)>,
 	/// The key strip a finger's keyboard rides with (`div.ed-keys.mde-keys`,
 	/// beside the scroller), while a finger drives the view
 	/// ([`Self::set_touch`]).
@@ -427,6 +433,7 @@ impl MarkdownEditor {
 			find,
 			find_host,
 			haystack: None,
+			notes: Vec::new(),
 			keys: None,
 			folded: None,
 			wrapped: Vec::new(),
@@ -495,6 +502,30 @@ impl MarkdownEditor {
 		self.find_host
 	}
 
+	/// Marks the passages the host has comments on: their source ranges, each
+	/// with whether its comment is open. The host moves them with edits.
+	pub fn set_notes(&mut self, notes: Vec<(Range<usize>, bool)>) {
+		if self.notes != notes {
+			self.notes = notes;
+			self.dirty = true;
+		}
+	}
+
+	/// The tree positions drawn on the viewport's first and last lines.
+	fn shown_positions(&self, ui: &mut stencil_ui::Document) -> Range<usize> {
+		let view = ui.rect_now(self.root).raw();
+		let column = ui.rect_now(self.editor.root()).raw();
+		let x = column.x + 1.0;
+		let editor = self.editor.view();
+		let first = editor
+			.pos_at_coords(ui, x, view.y.max(column.y) + 1.0)
+			.map_or_default(|p| p.pos);
+		let last = editor
+			.pos_at_coords(ui, x, (view.y + view.h).min(column.y + column.h) - 1.0)
+			.map_or_else(|| self.editor.state().doc.content().size(), |p| p.pos);
+		first..last.max(first)
+	}
+
 	/// The selection (document offsets): a text range starts at the first
 	/// byte it draws, past syntax opening that text (`**bold**` selected
 	/// whole is `bold`), so Source mode selects what this view did.
@@ -544,6 +575,24 @@ impl MarkdownEditor {
 		if !editable {
 			let hooks = hooks(ui, self.root);
 			self.editor.close_math(ui, &mut self.kit.views(&hooks));
+			chrome::handle::disable(self, ui);
+			chrome::link_card::close(self, ui);
+			// Neither asks again before it writes.
+			chrome::language::close(self, ui);
+			chrome::source::remove(self, ui);
+		}
+		// A live change must not leave focus in a hidden replacement row.
+		if self.find.is_open() {
+			self.find.set_replaces(ui, editable);
+			let bar = self.find.nodes();
+			if !editable
+				&& ui
+					.focused()
+					.is_some_and(|f| ui.ancestors(f).any(|a| a == bar.replace_row))
+			{
+				ui.focus(bar.query);
+			}
+			self.find.set_replacing(ui, editable && self.find.docked());
 		}
 		self.editor.set_editable(ui, editable);
 		ui.toggle_class(self.root, "editable", editable);
@@ -775,9 +824,20 @@ impl MarkdownEditor {
 	/// Moves the caret (a collapsed selection) to `offset` and centers it
 	/// in the viewport (⌃G, a find match, a git change).
 	pub fn goto(&mut self, ui: &mut stencil_ui::Document, doc: &Document, offset: usize) {
+		self.goto_range(ui, doc, offset..offset);
+	}
+
+	/// Selects source bytes `range` (the lines a link names), the caret at its
+	/// start, and centers that in the viewport.
+	pub fn goto_range(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &Document,
+		range: Range<usize>,
+	) {
 		self.show(ui, doc);
-		let at = offset.min(self.editor.text().len());
-		self.select(ui, at, at);
+		let len = self.editor.text().len();
+		self.select(ui, range.end.min(len), range.start.min(len));
 		self.placement = Some((self.editor.state().selection.head(), None));
 		self.epoch = ui.now;
 		self.note_summary(doc);
@@ -1052,21 +1112,82 @@ impl MarkdownEditor {
 	}
 
 	/// Inserts an image of `path` (relative to the document) at the
-	/// selection: the host's answer to a pasted or picked image
-	/// ([`EditorPolicy::paste_image`], [`EditorPolicy::pick_image`]). The
-	/// transactions applied to `doc`, in order, for the host to forward.
+	/// selection: the host's answer to a pasted image
+	/// ([`EditorPolicy::paste_image`]). The transactions applied to `doc`, in
+	/// order, for the host to forward.
 	pub fn insert_image(
 		&mut self,
 		ui: &mut stencil_ui::Document,
 		doc: &mut Document,
 		path: &str,
 	) -> Vec<Transaction> {
+		self.run_edit(ui, doc, blocks::set_image(untitled(path)))
+	}
+
+	/// The bytes of `doc` an image pasted now goes over: the selected text, or
+	/// the caret. Any other selection (a whole block, table cells) is not
+	/// replaced: its head.
+	pub fn paste_range(&mut self, ui: &mut stencil_ui::Document, doc: &Document) -> Range<usize> {
 		self.show(ui, doc);
-		let image = Image { src: path.to_owned(), alt: String::new(), title: None, tag: None };
+		let (anchor, head) = self.editor.selection_offsets();
+		if self.selects_text() {
+			anchor.min(head)..anchor.max(head)
+		} else {
+			head..head
+		}
+	}
+
+	/// Whether the selection is text or a caret in it.
+	const fn selects_text(&self) -> bool {
+		let selection = self.editor.state().selection;
+		selection.is_text() || selection.is_all()
+	}
+
+	/// [`Self::insert_image`] over bytes `at` of `doc`: for an image that comes
+	/// after the user went on editing ([`Self::paste_range`]). The caret goes
+	/// after the image only if it is still there; else it, and what is
+	/// selected, stay.
+	pub fn insert_image_at(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &mut Document,
+		path: &str,
+		at: Range<usize>,
+	) -> Vec<Transaction> {
+		if self.paste_range(ui, doc) == at && self.selects_text() {
+			return self.insert_image(ui, doc, path);
+		}
+		let (from, to) = (self.editor.pos_of(at.start), self.editor.pos_of(at.end));
+		self.run_edit(ui, doc, blocks::insert_image_at(untitled(path), from, to))
+	}
+
+	/// Links `files` at the caret (a selection's head), keeping what is
+	/// selected: the host's answer to picked images
+	/// ([`EditorPolicy::pick_image`]). Each is linked as a dropped file is, all
+	/// in one change.
+	pub fn insert_files_at_caret(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &mut Document,
+		files: &[PathBuf],
+	) -> Vec<Transaction> {
+		let link = chrome::clipboard::link_files_at_head(ui, self.root, files);
+		self.run_edit(ui, doc, link)
+	}
+
+	/// Runs `cmd` for the host: the transactions it applied to `doc`, in
+	/// order.
+	fn run_edit(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &mut Document,
+		cmd: impl Fn(&mut Cx<'_>) -> bool,
+	) -> Vec<Transaction> {
+		self.show(ui, doc);
 		let hooks = hooks(ui, self.root);
 		if self
 			.editor
-			.run(ui, blocks::set_image(image), &mut self.kit.views(&hooks))
+			.run(ui, cmd, &mut self.kit.views(&hooks))
 			.is_none()
 		{
 			return Vec::new();
@@ -1284,6 +1405,11 @@ impl MarkdownEditor {
 		self.epoch = ui.now;
 		self.dirty = true;
 	}
+}
+
+/// An image of `path` without alternative text or title.
+fn untitled(path: &str) -> Image {
+	Image { src: path.to_owned(), alt: String::new(), title: None, tag: None }
 }
 
 /// The edits (old range, new length) that took the text from a view's

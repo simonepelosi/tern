@@ -44,8 +44,8 @@ Every integrated shell reports, besides the marks:
 
 It also wraps `ssh` to carry Tern's terminfo entry to the host (PowerShell
 and nushell on Windows say `TERM=xterm-256color` there instead), and, while
-agent CLIs open as ACP chats, `claude`, `codex`, `copilot`, `agy` and `vibe`.
-`tern`'s own command line completes through the Tern that started the
+agent CLIs open as ACP chats, `claude`, `codex`, `copilot`, `agy`, `vibe`,
+`opencode` and `pi`. `tern`'s own command line completes through the Tern that started the
 shell. A line that starts with `?` asks omp ([below](#asking-omp-with-)).
 
 ### Asking omp with `?`
@@ -97,8 +97,8 @@ nushell needs nothing in its configuration. The integration:
   (`$env.config.completions.external.completer`) to complete `tern`'s
   command line, and hands every other command line to yours.
 - defines `ssh` and, while agent CLIs open as ACP
-  chats, `claude`, `codex`, `copilot`, `agy` and `vibe`. They take the place of
-  commands of those names that your configuration defines.
+  chats, `claude`, `codex`, `copilot`, `agy`, `vibe`, `opencode` and `pi`. They take
+  the place of commands of those names that your configuration defines.
 
 A configuration that set up the native prompt by hand (a `pre_prompt` hook
 printing the `npp` state, a `PROMPT_COMMAND` that reads `TERN_PROMPT_FILE`)
@@ -190,9 +190,11 @@ stopped with everything it started once it has answered. What it prints
 outside the marks is ignored. On Windows there is no capture: programs
 start from the user's environment as the registry has it.
 
-Tern sets `TERN_ENV_CAPTURE=1` for that shell and for no other, and leaves
-it out of what it captured. Skip in it what only a prompt wants, such as
-starting an SSH agent that asks for a PIN:
+Tern sets `TERN_ENV_CAPTURE=1` for that shell, and on Windows for the WSL
+login shell it starts to run `gh` ([GitHub blocks](../guide/git.md)), and for
+no other. It leaves it out of what it captured and of what `gh` sees. Skip in
+it what only a prompt wants, such as starting an SSH agent that asks for a
+PIN:
 
 ```sh
 # ~/.bashrc or ~/.zshrc

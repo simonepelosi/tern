@@ -105,14 +105,14 @@ scripts: a remote pane's id is spelled differently there.
 
 | Method | Effect |
 | --- | --- |
-| `cx.layout:new_tab(launch?)` | Opens a tab in the current session running `launch`, makes it active, returns its pane. |
+| `cx.layout:new_tab(launch?, opts?)` | Opens a tab running `launch`, makes it active, returns its pane. It opens in the current session, or in the one `opts.session` names, created with this tab as its first when missing. |
 | `cx.layout:split(target, dir, launch?)` | Splits pane `target` with a new pane on its `dir` side running `launch`; the new pane takes its tab's focus. Returns the new pane. |
 | `cx.layout:focus(pane)` | Focuses a pane in this window. |
 | `cx.layout:close(pane)` | Closes a pane. |
 | `cx.layout:move(pane, target, dir)` | Moves `pane` to the `dir` side of `target`. Returns `false` when either pane is missing or they are on different hosts. |
 | `cx.layout:resize(pane, dir, cells)` | Moves the pane's nearest divider toward `dir` by about `cells` of the pane's cells; a negative count moves it the other way. Returns `false` when no split runs that way. |
 | `cx.layout:set_ratio(tab, split, ratio)` | Sets split `split`'s `ratio` (its first side's share, between 0 and 1 exclusive) in tab `tab`, as dragging its divider would: every pane keeps its minimum size. Split ids come from `cx.session:layout(tab)`. Returns `false` when the tab has no such split. |
-| `cx.layout:tab(spec)` | Builds a workspace tab (below); returns its tab id. |
+| `cx.layout:tab(spec, opts?)` | Builds a workspace tab (below); returns its tab id. Takes `new_tab`'s `opts`. |
 
 `dir` is `"right"`, `"down"`, `"left"` or `"up"`; anything else raises
 `unknown direction`.
@@ -153,6 +153,7 @@ With no launch, or an empty one, the pane runs an interactive shell. A
 | `split` | Direction of the split between `[1]` and `[2]`: `"right"` (default), `"down"`, `"left"` or `"up"`. |
 | `[1]`, `[2]` | The two sides of the split, each a spec. |
 | `launch` | What a leaf (a spec without `[1]` and `[2]`) runs; default a shell. |
+| `focus` | `true` gives a leaf's pane the tab's focus; default the last pane opened has it. The first leaf that asks wins. |
 
 The tab opens with the leftmost leaf's pane, then each split adds its second
 side. A `cwd` deeper in the tree overrides one above it, and a leaf's
@@ -182,7 +183,7 @@ tern.command({
 			name = "api",
 			cwd = "/srv/api",
 			split = "right",
-			{ launch = { command = "nvim" } },
+			{ launch = { command = "nvim" }, focus = true },
 			{
 				split = "down",
 				{ launch = { command = "cargo watch -x test" } },
@@ -194,7 +195,8 @@ tern.command({
 ```
 
 Run from the palette, this opens a tab named `api`: `nvim` on the left; on
-the right, `cargo watch` above an interactive shell, all in `/srv/api`.
+the right, `cargo watch` above an interactive shell, all in `/srv/api`, with
+the focus in `nvim`.
 
 ## A workspace at launch
 

@@ -1,6 +1,7 @@
 //! What reviews (`view::git::review`) remember per repository across
 //! restarts: the comments written on files or their lines, and the files
-//! marked reviewed.
+//! marked reviewed. Comments on a rendered document (`view::file::comments`)
+//! are kept the same way, the document standing in for the repository.
 //!
 //! One JSON file per repository in `reviews/` beside `settings.json`, named
 //! by a hash of the host's identity and the worktree root. A repository's
@@ -22,13 +23,15 @@
 //! when marked (`WorkingFile::stamp`, `FileChange::stamp`): once the change
 //! is another, the mark goes ([`Notes::prune`]).
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, ops::Range, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use stencil_git::{
 	model::{Oid, ReviewSource, Scope},
 	repos::Place,
 };
+use stencil_math::Rect;
+use stencil_textbuf::Rope;
 
 /// The file format's version.
 const VERSION: u32 = 1;
@@ -63,6 +66,78 @@ pub struct Comment {
 	pub text:   String,
 	/// When it was written or last edited (Unix seconds).
 	pub at:     i64,
+}
+
+/// A comment on part of a rendered document.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Remark {
+	/// Its id in its document.
+	pub id:   u64,
+	/// What it is on.
+	pub on:   Passage,
+	/// What it says.
+	pub text: String,
+}
+
+/// The part of a rendered document a [`Remark`] is on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Passage {
+	/// Text of a document drawn from its source (rendered Markdown).
+	Text {
+		/// Its first byte in the source when it was written.
+		start: usize,
+		/// Its source then, which finds it again after edits
+		/// ([`Self::locate`]).
+		quote: String,
+	},
+	/// Part of a PDF's pages.
+	Pages {
+		/// Where, in page order.
+		spans:  Vec<Span>,
+		/// Its text (empty for a box around a picture).
+		quote:  String,
+		/// Whether it is a box drawn on the page rather than selected text.
+		region: bool,
+		/// The hash of the file's bytes: another version's pages may have it
+		/// elsewhere.
+		stamp:  u64,
+	},
+}
+
+/// A rectangle on a PDF page.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+	/// The page (0-based).
+	pub page: usize,
+	/// The rectangle in PDF page coordinates.
+	pub rect: Rect,
+}
+
+impl Passage {
+	/// Where a [`Self::Text`] passage is in `text` now: at its place while
+	/// that still reads its quote, else the nearest place that does. `None`
+	/// when none does, and for a PDF's.
+	pub fn locate(&self, text: &Rope) -> Option<Range<usize>> {
+		/// How far around its place it is looked for before the whole text is.
+		const NEAR: usize = 1 << 16;
+		let Self::Text { start, quote } = self else {
+			return None;
+		};
+		let len = text.len();
+		let within = |from: usize, to: usize| {
+			let from = text.floor_char(from.min(len));
+			let part = text.text(from..text.floor_char(to.min(len)));
+			part
+				.match_indices(quote.as_str())
+				.map(|(at, _)| from + at)
+				.min_by_key(|at| at.abs_diff(*start))
+				.map(|at| at..at + quote.len())
+		};
+		within(*start, start + quote.len())
+			.or_else(|| within(start.saturating_sub(NEAR), start + quote.len() + NEAR))
+			.or_else(|| within(0, len))
+	}
 }
 
 /// A line anchor on one side of the diff.
@@ -225,6 +300,10 @@ pub struct Notes {
 	/// The files marked reviewed.
 	#[serde(default)]
 	pub read:     Vec<Read>,
+	/// The comments on the document itself, when these are a document's
+	/// notes, oldest first.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub remarks:  Vec<Remark>,
 }
 
 impl Notes {
@@ -273,6 +352,13 @@ impl Notes {
 		self.comments.len() != before
 	}
 
+	/// Adds a comment saying `text` on part `on` of the document; its id.
+	pub fn remark(&mut self, on: Passage, text: String) -> u64 {
+		let id = self.remarks.iter().map(|r| r.id + 1).max().unwrap_or(0);
+		self.remarks.push(Remark { id, on, text });
+		id
+	}
+
 	/// Whether `path` is marked reviewed on `part` with its change there
 	/// stamped `stamp`.
 	pub fn is_read(&self, path: &str, part: &Part, stamp: u64) -> bool {
@@ -310,7 +396,7 @@ impl Notes {
 
 	/// Whether it holds nothing worth a file.
 	const fn is_empty(&self) -> bool {
-		self.comments.is_empty() && self.read.is_empty()
+		self.comments.is_empty() && self.read.is_empty() && self.remarks.is_empty()
 	}
 }
 
@@ -567,6 +653,49 @@ mod tests {
 		assert_eq!(comment(3, 3, "let z = 3;").lines.unwrap().locate(text), None);
 		// Unknown lines leave it where it was.
 		assert_eq!(comment(40, 41, "far").lines.unwrap().locate(text), Some((40, 41)));
+	}
+
+	#[test]
+	fn a_passage_follows_its_text_to_the_nearest_place_it_reads() {
+		let on = Passage::Text { start: 10, quote: String::from("same") };
+		let at = |text: &str| on.locate(&Rope::from(text));
+		assert_eq!(at("0123456789same same"), Some(10..14));
+		// Text before it grew by a multibyte character; the nearer one wins.
+		assert_eq!(at("same 0123456789é same"), Some(18..22));
+		assert_eq!(at("same"), Some(0..4));
+		// Reworded: outdated.
+		assert_eq!(at("0123456789other"), None);
+		// Moved further than the first look around it.
+		let far = format!("{}same", "é".repeat(100_000));
+		assert_eq!(at(&far), Some(200_000..200_004));
+	}
+
+	#[test]
+	fn a_document_s_comments_survive_a_restart_and_its_file_goes_with_the_last() {
+		let dir = tempfile::tempdir().expect("a temporary directory");
+		let place = Place::local("/docs/paper.pdf".into());
+		let mut reviews = Reviews::new(Some(dir.path().to_owned()));
+		reviews.open(&place, "local");
+		let on = Passage::Pages {
+			spans:  vec![Span { page: 2, rect: Rect::new(1.5, 2.0, 30.0, 4.25) }],
+			quote:  String::from("E = mc²"),
+			region: true,
+			stamp:  u64::MAX,
+		};
+		reviews.change(&place, |n| {
+			n.remark(on.clone(), String::from("Wrong sign"));
+			true
+		});
+		let mut restarted = Reviews::new(Some(dir.path().to_owned()));
+		restarted.open(&place, "local");
+		let remarks = &restarted.get(&place).expect("opened").remarks;
+		assert_eq!(remarks, &[Remark { id: 0, on, text: String::from("Wrong sign") }]);
+		restarted.change(&place, |n| {
+			n.remarks.clear();
+			true
+		});
+		finish();
+		assert_eq!(std::fs::read_dir(dir.path()).expect("the folder").count(), 0);
 	}
 
 	#[test]

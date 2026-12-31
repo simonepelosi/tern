@@ -1030,12 +1030,13 @@ impl Main {
 			Msg::Found { session, found } => {
 				if self.root.as_ref().is_some_and(|r| r.session == session) {
 					self.emit(Event::Matches {
-						generation: found.generation,
-						items:      found.items,
-						total:      found.total,
-						indexed:    found.indexed,
-						done:       found.done,
-						ms:         found.ms,
+						generation:         found.generation,
+						items:              found.items,
+						total:              found.total,
+						indexed:            found.indexed,
+						done:               found.done,
+						ms:                 found.ms,
+						exclusions_applied: true,
 					});
 				}
 			},
@@ -1083,7 +1084,7 @@ impl Main {
 					}
 				}
 			},
-			Request::Filter { generation, query } => self.filter(generation, query),
+			Request::Filter { generation, query, exclude } => self.filter(generation, query, exclude),
 			Request::Op { id, change } => {
 				let Some(session) = self.root.as_ref().map(|r| r.session) else {
 					return;
@@ -1741,7 +1742,7 @@ impl Main {
 	}
 
 	/// Filters by `query` (building the index on first use).
-	fn filter(&mut self, generation: u32, query: String) {
+	fn filter(&mut self, generation: u32, query: String, exclude: Vec<String>) {
 		let opts = self.opts;
 		let Some(root) = self.root.as_mut() else {
 			return;
@@ -1752,7 +1753,7 @@ impl Main {
 		});
 		if query.is_empty() {
 			if let Some(ix) = &root.index {
-				ix.query(generation, query);
+				ix.query(generation, query, exclude);
 			}
 			return;
 		}
@@ -1765,6 +1766,7 @@ impl Main {
 					indexed: 0,
 					done: true,
 					ms: 0.0,
+					exclusions_applied: true,
 				});
 				return;
 			}
@@ -1800,7 +1802,7 @@ impl Main {
 			}));
 		}
 		if let Some(ix) = &root.index {
-			ix.query(generation, query);
+			ix.query(generation, query, exclude);
 		}
 	}
 
@@ -2474,13 +2476,32 @@ mod tests {
 		};
 		assert_eq!(removed, vec![(b"new.txt".to_vec(), false)]);
 		// Filter.
-		w.send(Request::Filter { generation: 1, query: String::from("ars") });
-		let Event::Matches { items, .. } =
+		w.send(Request::Filter {
+			generation: 1,
+			query:      String::from("ars"),
+			exclude:    Vec::new(),
+		});
+		let Event::Matches { items, exclusions_applied, .. } =
 			wait_for(&w, &woke, |e| matches!(e, Event::Matches { done: true, generation: 1, .. }))
 		else {
 			unreachable!()
 		};
 		assert_eq!(items.first().map(|m| m.path.as_slice()), Some(&b"src/a.rs"[..]));
+		assert!(exclusions_applied);
+
+		w.send(Request::Filter {
+			generation: 2,
+			query:      String::from("ars"),
+			exclude:    vec!["src/".into()],
+		});
+		let Event::Matches { items, total, exclusions_applied, .. } =
+			wait_for(&w, &woke, |e| matches!(e, Event::Matches { done: true, generation: 2, .. }))
+		else {
+			unreachable!()
+		};
+		assert!(exclusions_applied);
+		assert!(items.is_empty());
+		assert_eq!(total, 0);
 	}
 
 	#[test]

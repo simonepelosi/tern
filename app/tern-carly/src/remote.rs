@@ -71,6 +71,21 @@ pub enum Request {
 		/// The mutations, in order.
 		ops: Vec<schedule::Op>,
 	},
+	/// Start realtime voice over the window's own WebRTC offer: the window
+	/// owns the microphone and speaker, the host the signaling and Carly.
+	/// Answered [`Voice::Answer`](crate::event::Voice::Answer), or
+	/// [`Voice::CallEnded`](crate::event::Voice::CallEnded) when it fails.
+	VoiceConnect {
+		/// The window's name for the call, which its answer and end repeat. No
+		/// other window's call may share it: Carly can change hands meanwhile.
+		call:      String,
+		/// The window's SDP offer (never blank).
+		sdp_offer: String,
+		/// The voice's name (empty: the host's setting).
+		voice:     String,
+	},
+	/// Stop the realtime voice.
+	VoiceStop,
 }
 
 /// How a window holds its hosted Carly ([`Request::Open`]).
@@ -182,6 +197,12 @@ mod tests {
 			Request::Answer { id: String::from("h-1"), answer: Answer::ok("done") },
 			Request::SetHeartbeat(None),
 			Request::Schedule { seq: 2, ops: vec![schedule::Op::Remove(TaskId(3))] },
+			Request::VoiceConnect {
+				call:      String::from("c-1"),
+				sdp_offer: String::from("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"),
+				voice:     String::from("marin"),
+			},
+			Request::VoiceStop,
 		];
 		for request in requests {
 			let text = serde_json::to_string(&request).unwrap();

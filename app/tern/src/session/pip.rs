@@ -105,12 +105,13 @@ impl Tab {
 	}
 
 	/// Whether pane `pane` is one of its blocks (a leaf, a `PiP`, a sheet
-	/// or tile on its plane, or the glimpse).
+	/// or tile on its plane, or a glimpse, including a hidden shell).
 	pub fn holds(&self, pane: u64) -> bool {
 		self.root.contains(pane)
 			|| self.pip(pane).is_some()
 			|| self.on_plane(pane)
 			|| self.glimpse.is_some_and(|g| g.pane == pane)
+			|| self.terminal_glimpse == Some(pane)
 	}
 
 	/// Owner `owner`'s `PiPs` in cycling order: corner by corner in reading
@@ -488,7 +489,11 @@ impl Session {
 		{
 			let leaves = tab.root.leaves();
 			placed.extend(leaves.iter().copied());
-			placed.extend(tab.glimpse.map(|g| g.pane));
+			placed.extend(
+				tab.glimpse
+					.filter(|g| Some(g.pane) != tab.terminal_glimpse)
+					.map(|g| g.pane),
+			);
 			tab.pips.retain(|p| {
 				known.contains(&p.pane) && !leaves.contains(&p.pane) && placed.insert(p.pane)
 			});
@@ -504,6 +509,8 @@ impl Session {
 					.tiles
 					.retain(|t| known.contains(&t.pane) && placed.insert(t.pane));
 			}
+			tab.terminal_glimpse
+				.take_if(|id| !known.contains(id) || !placed.insert(*id));
 			if !tab.holds(tab.focus) {
 				tab.focus = leaves[0];
 			}
@@ -586,7 +593,10 @@ impl Session {
 				.chain(tab.pips.iter().map(|p| p.pane))
 				.chain(tab.plane_panes())
 				.chain(tab.glimpse.map(|g| g.pane))
-			{
+				.chain(
+					tab.terminal_glimpse
+						.filter(|&id| tab.glimpse.is_none_or(|g| g.pane != id)),
+				) {
 				let fresh = seen.insert(id);
 				debug_assert!(fresh, "pane {id} is in two places");
 			}

@@ -104,6 +104,8 @@ pub enum Request {
 		generation: u32,
 		/// The query.
 		query:      String,
+		/// Tree exclusion patterns.
+		exclude:    Vec<String>,
 	},
 	/// Changes files.
 	Op {
@@ -193,17 +195,20 @@ pub enum Event {
 	/// Filter results for `generation` (each replaces the previous).
 	Matches {
 		/// The query's generation.
-		generation: u32,
+		generation:         u32,
 		/// The best matches, best first.
-		items:      Vec<Match>,
+		items:              Vec<Match>,
 		/// Matches in total.
-		total:      u32,
+		total:              u32,
 		/// Paths indexed so far.
-		indexed:    u32,
+		indexed:            u32,
 		/// The index is complete (results are final for this query).
-		done:       bool,
+		done:               bool,
 		/// How long matching took.
-		ms:         f32,
+		ms:                 f32,
+		/// Whether the engine applied the tree exclusions before ranking and
+		/// counting.
+		exclusions_applied: bool,
 	},
 	/// An operation finished.
 	OpDone {
@@ -695,9 +700,11 @@ impl From<&Request> for pb::Request {
 				Kind::List(request::List { dir: dir.clone(), prio: pb::Prio::from(*prio) as i32 })
 			},
 			Request::Forget { dir } => Kind::Forget(request::Forget { dir: dir.clone() }),
-			Request::Filter { generation, query } => {
-				Kind::Filter(request::Filter { generation: *generation, query: query.clone() })
-			},
+			Request::Filter { generation, query, exclude } => Kind::Filter(request::Filter {
+				generation: *generation,
+				query:      query.clone(),
+				exclude:    exclude.clone(),
+			}),
 			Request::Op { id, change } => Kind::Op(request::Change {
 				id:   *id,
 				kind: Some(match change {
@@ -731,7 +738,9 @@ impl TryFrom<pb::Request> for Request {
 				Self::List { dir: m.dir, prio: Prio::from(enum_of::<pb::Prio>(m.prio)?) }
 			},
 			Kind::Forget(m) => Self::Forget { dir: m.dir },
-			Kind::Filter(m) => Self::Filter { generation: m.generation, query: m.query },
+			Kind::Filter(m) => {
+				Self::Filter { generation: m.generation, query: m.query, exclude: m.exclude }
+			},
 			Kind::Op(m) => Self::Op {
 				id:     m.id,
 				change: match required(m.kind)? {
@@ -780,14 +789,15 @@ impl From<&Event> for pb::Event {
 				summary: Some(pb::WorktreeSummary::from(summary)),
 				ms:      *ms,
 			}),
-			Event::Matches { generation, items, total, indexed, done, ms } => {
+			Event::Matches { generation, items, total, indexed, done, ms, exclusions_applied } => {
 				Kind::Matches(event::Matches {
-					generation: *generation,
-					items:      items.iter().map(pb::Match::from).collect(),
-					total:      *total,
-					indexed:    *indexed,
-					done:       *done,
-					ms:         *ms,
+					generation:         *generation,
+					items:              items.iter().map(pb::Match::from).collect(),
+					total:              *total,
+					indexed:            *indexed,
+					done:               *done,
+					ms:                 *ms,
+					exclusions_applied: *exclusions_applied,
 				})
 			},
 			Event::OpDone { id, outcome } => {
@@ -826,12 +836,13 @@ impl TryFrom<pb::Event> for Event {
 				ms:      m.ms,
 			},
 			Kind::Matches(m) => Self::Matches {
-				generation: m.generation,
-				items:      m.items.into_iter().map(Match::from).collect(),
-				total:      m.total,
-				indexed:    m.indexed,
-				done:       m.done,
-				ms:         m.ms,
+				generation:         m.generation,
+				items:              m.items.into_iter().map(Match::from).collect(),
+				total:              m.total,
+				indexed:            m.indexed,
+				done:               m.done,
+				ms:                 m.ms,
+				exclusions_applied: m.exclusions_applied,
 			},
 			Kind::OpDone(m) => {
 				Self::OpDone { id: m.id, outcome: required(m.outcome)?.try_into()? }
@@ -983,7 +994,11 @@ mod tests {
 			Request::List { dir: b"src/x".to_vec(), prio: Prio::Prefetch },
 			Request::List { dir: Vec::new(), prio: Prio::Visible },
 			Request::Forget { dir: b"src".to_vec() },
-			Request::Filter { generation: 7, query: "carg".into() },
+			Request::Filter {
+				generation: 7,
+				query:      "carg".into(),
+				exclude:    vec!["target/".into(), "*.log".into()],
+			},
 			Request::Op {
 				id:     1,
 				change: Change::Run(Op::Rename { from: "/a".into(), to: "/b".into() }),
@@ -1095,15 +1110,16 @@ mod tests {
 				ms:      0.0,
 			},
 			Event::Matches {
-				generation: 2,
-				items:      vec![
+				generation:         2,
+				items:              vec![
 					Match { path: b"Cargo.toml".to_vec(), dir: false, score: -3 },
 					Match { path: b"src".to_vec(), dir: true, score: 40 },
 				],
-				total:      40,
-				indexed:    1000,
-				done:       false,
-				ms:         3.25,
+				total:              40,
+				indexed:            1000,
+				done:               false,
+				ms:                 3.25,
+				exclusions_applied: true,
 			},
 			Event::OpDone {
 				id:      1,
@@ -1123,6 +1139,28 @@ mod tests {
 			ev.encode(&mut out);
 			assert_eq!(Event::decode(&out), Ok(ev));
 		}
+	}
+
+	#[test]
+	fn old_filter_messages_default_to_no_exclusions() {
+		// Request field 5 with a generation (1) and query (2).
+		assert_eq!(
+			Request::decode(b"\x2a\x07\x08\x07\x12\x03src"),
+			Ok(Request::Filter { generation: 7, query: "src".into(), exclude: Vec::new() }),
+		);
+		// Event field 7 with a generation (1), indexed count (4) and done (5).
+		assert_eq!(
+			Event::decode(b"\x3a\x06\x08\x07\x20\x0a\x28\x01"),
+			Ok(Event::Matches {
+				generation:         7,
+				items:              Vec::new(),
+				total:              0,
+				indexed:            10,
+				done:               true,
+				ms:                 0.0,
+				exclusions_applied: false,
+			}),
+		);
 	}
 
 	#[test]

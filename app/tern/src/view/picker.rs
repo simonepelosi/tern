@@ -51,8 +51,9 @@
 //!   prompt ([`super::file::send`]).
 //! - **Plugin questions** ([`ask`], a plugin's `cx:pick` and `cx:prompt`): the
 //!   plugin's items to choose from, or a line to type, over the focused pane
-//!   without dimming the window. The answer goes back to the plugin; closing
-//!   the picker any other way answers `None`.
+//!   without dimming the window, or in the command palette's place
+//!   ([`Placement::Window`]). The answer goes back to the plugin; closing the
+//!   picker any other way answers `None`.
 //! - **Host path asks** ([`pick_path`], [`super::pathask`] off this machine):
 //!   the file browser over the asked host's files ([`Browse::Pick`]), the host
 //!   named on the path line. Open lists directories and the files with the
@@ -81,6 +82,7 @@ use stencil_kit::{
 use stencil_textbuf::fuzzy::fuzzy;
 use stencil_ui::{
 	Document, Event, InlineStyle, Key, NodeId, Tag,
+	color::Rgba,
 	css::{Length, Property as P, Transform},
 	ui,
 };
@@ -89,6 +91,7 @@ use tern_icons::Icon;
 
 use super::{
 	Tern, deck,
+	file::send::Parcel,
 	pathask::{PathAsk, PathKind, PathReply},
 	reactive::{self, Change, Phase, Reaction},
 	services::Capability,
@@ -99,7 +102,8 @@ use crate::{
 	layout::Axis,
 	pathlink,
 	session::{display_path, file::FileRef, hosts::HostId},
-	settings::{Density, Layout, Material},
+	settings::{DEFAULT_OPACITY, Density, Layout, Material},
+	themes::Variant,
 };
 
 /// Most rows listed for a query.
@@ -190,6 +194,17 @@ pub struct Ask {
 	pub action:      String,
 	/// What it asks for.
 	pub question:    Question,
+	/// Where it is drawn.
+	pub placement:   Placement,
+}
+
+/// Where a plugin's question is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+	/// Over the focused pane, the window undimmed.
+	Pane,
+	/// Like the command palette: centered over the dimmed window.
+	Window,
 }
 
 /// What a plugin asks for.
@@ -259,7 +274,7 @@ enum Mode {
 	/// Float pane `0` over a block.
 	PipOver(u64),
 	/// Send a selection to an agent block.
-	SendTo(Rc<super::file::send::Snippet>),
+	SendTo(Rc<Parcel>),
 	/// Insert a snippet into file block `0`.
 	Snippets(u64, Rc<[stencil_code::SnippetDef]>),
 	/// A plugin's items ([`Question::Items`]).
@@ -538,7 +553,10 @@ pub(super) fn sync_colors(app: &mut Tern) {
 /// `mat-glass`/`mat-clear`/`mat-solid` (solid takes `glass` off, so the kit
 /// paints its opaque surfaces over the window's material),
 /// `dense-compact`/`dense-islands` (`styles/style.css`), the glass's alpha
-/// for the opacity (`--tn-panel-a`/`--tn-page-a`, `styles/themes.css`),
+/// for the opacity (`--tn-panel-a`/`--tn-page-a`, `styles/themes.css`), the
+/// inks of the text on the page (`--tn-page-t1` … `--tn-page-t4`: the theme's
+/// own from the default opacity up, stronger on a clearer page,
+/// [`Variant::glass_inks`]),
 /// floating glass's frost, 0–1 (`--glass-frost`), and the pane cards' gaps
 /// (`--tn-pane-gap`/`--tn-edge-gap`, `styles/layouts.css`).
 /// The window's backdrop follows through `Doc::backdrop` (`view::window`).
@@ -565,31 +583,53 @@ pub fn sync_style(app: &mut Tern) {
 	ui.toggle_class(html, "mat-solid", material == Material::Solid);
 	ui.toggle_class(html, "dense-islands", islands);
 	ui.toggle_class(html, "dense-compact", !islands);
-	let (panel, page) = glass_alpha(alpha.0, alpha.1);
+	let floor = app.tint.as_ref().map_or(0.0, Variant::glass_floor);
+	let (panel, page) = glass_alpha(alpha.0, alpha.1, floor);
+	if let Some(look) = &app.tint {
+		let (_, home) = glass_alpha(DEFAULT_OPACITY, alpha.1, floor);
+		let mut style = ui.style(html);
+		for (name, ink) in PAGE_INKS.into_iter().zip(look.glass_inks(page, home)) {
+			style.var(name, Rgba::from(ink.opaque()));
+		}
+	}
 	ui.toggle_class(html, "pane-a", pane.is_some());
 	ui.style(html)
 		.var("--tn-panel-a", panel)
-		.var("--tn-pane-a", pane.map_or(panel, |o| glass_alpha(o, alpha.1).0))
+		.var("--tn-pane-a", pane.map_or(panel, |o| glass_alpha(o, alpha.1, floor).0))
 		.var("--tn-page-a", page)
 		.var("--glass-frost", frost)
 		.var("--tn-pane-gap", Length::Px(f32::from(gaps.pane)))
 		.var("--tn-edge-gap", Length::Px(f32::from(gaps.edge)));
 }
 
+/// The text tiers of what sits on a see-through window's page
+/// (`styles/themes.css`).
+const PAGE_INKS: [&str; 4] = ["--tn-page-t1", "--tn-page-t2", "--tn-page-t3", "--tn-page-t4"];
+
 /// The glass's panel and page alpha for `opacity` (%) in the dark or light
 /// appearance. Dark takes the opacity as is (black at .6); light
 /// paper lifts it halfway to opaque (.6 → .8), since the desktop washes it
-/// out sooner. The page's transparency follows the panel's, stretched by the
-/// default look's ratio (a .38 page under a .6 dark panel, .62 under .8
-/// light), so 100 % is opaque everywhere.
-fn glass_alpha(opacity: u8, dark: bool) -> (f32, f32) {
-	let o = f32::from(opacity.min(100)) / 100.0;
-	let (panel, stretch) = if dark {
-		(o, 0.62 / 0.4)
+/// out sooner. The default look has a .38 page under a .6 dark panel, .62
+/// under .8 light. From there up the page's transparency shrinks with the
+/// panel's, so 100 % is opaque everywhere; from there down the page thins to
+/// `floor` at 0 %, the clearest its text allows
+/// ([`Variant::glass_floor`]).
+fn glass_alpha(opacity: u8, dark: bool, floor: f32) -> (f32, f32) {
+	let opacity = opacity.min(100);
+	let o = f32::from(opacity) / 100.0;
+	let (panel, home) = if dark {
+		(o, 0.38)
 	} else {
-		(1.0 - (1.0 - o) / 2.0, 0.38 / 0.2)
+		(1.0 - (1.0 - o) / 2.0, 0.62)
 	};
-	(panel, (1.0 - (1.0 - panel) * stretch).max(0.0))
+	let default = f32::from(DEFAULT_OPACITY) / 100.0;
+	let page = if opacity < DEFAULT_OPACITY {
+		let floor = floor.min(home);
+		(home - floor).mul_add(o / default, floor)
+	} else {
+		1.0 - (1.0 - home) * (1.0 - o) / (1.0 - default)
+	};
+	(panel, page)
 }
 
 /// Marks this window's surface as opaque (no desktop translucency): takes
@@ -936,26 +976,21 @@ pub fn open_pip_over(app: &mut Tern) {
 	]);
 }
 
-/// Opens Send selection to agent for `snippet`: the session's agent blocks
+/// Opens Send selection to agent for `parcel`: the session's agent blocks
 /// ([`super::file::send::targets`]), the most recent highlighted.
-pub fn open_send(app: &mut Tern, snippet: super::file::send::Snippet) {
-	let file = snippet.is_path();
-	let mode = Mode::SendTo(Rc::new(snippet));
-	open(
-		app,
-		mode,
-		Icon::Send,
-		&if file {
-			tr!("stage.picker.send_file_to_agent")
-		} else {
-			tr!("stage.picker.send_selection_to_agent")
+pub fn open_send(app: &mut Tern, parcel: Parcel) {
+	let (title, placeholder) = match &parcel {
+		Parcel::Snippet(snippet) if snippet.is_single_file() => {
+			(tr!("stage.picker.send_file_to_agent"), tr!("stage.picker.send_the_file_to"))
 		},
-		&if file {
-			tr!("stage.picker.send_the_file_to")
-		} else {
-			tr!("stage.picker.send_the_selection_to")
+		Parcel::Snippet(_) => {
+			(tr!("stage.picker.send_selection_to_agent"), tr!("stage.picker.send_the_selection_to"))
 		},
-	);
+		Parcel::Comments(_) => {
+			(tr!("stage.picker.send_comments_to_agent"), tr!("stage.picker.send_the_comments_to"))
+		},
+	};
+	open(app, Mode::SendTo(Rc::new(parcel)), Icon::Send, &title, &placeholder);
 	legend(app, &[
 		(&["↑", "↓"], &tr!("stage.picker.hint_choose")),
 		(&["↵"], &tr!("stage.picker.hint_send")),
@@ -974,13 +1009,15 @@ pub fn open_snippets(app: &mut Tern, block_id: u64, defs: Vec<stencil_code::Snip
 	]);
 }
 
-/// Asks a plugin's question over the focused pane; `reply` takes the answer
-/// once the picker closes.
+/// Asks a plugin's question where its [`Ask::placement`] says; `reply` takes
+/// the answer once the picker closes.
 ///
-/// The card sits across the pane near its top and the window stays
-/// undimmed; without a pane on screen it is centered over the dimmed window.
+/// [`Placement::Pane`]: the card sits across the pane near its top and the
+/// window stays undimmed; without a pane on screen it is centered over the
+/// dimmed window. [`Placement::Window`]: it takes the command palette's place,
+/// dim and instant arrival.
 pub fn ask(app: &mut Tern, ask: Ask, reply: impl FnOnce(Option<Answer>) + 'static) {
-	let Ask { placeholder, icon, action, question } = ask;
+	let Ask { placeholder, icon, action, question, placement } = ask;
 	let (mode, value) = match question {
 		Question::Items(items) => (Mode::Items(items.into()), None),
 		Question::Text(value) => (Mode::Text, Some(value)),
@@ -1006,13 +1043,18 @@ pub fn ask(app: &mut Tern, ask: Ask, reply: impl FnOnce(Option<Answer>) + 'stati
 			(&["esc"], &tr!("stage.picker.hint_cancel")),
 		]),
 	}
-	app.ui.add_class(root, "anchored");
-	if !app
-		.session
-		.focus_id()
-		.is_some_and(|pane| place_over(app, pane))
-	{
-		app.ui.remove_class(root, "anchored");
+	match placement {
+		Placement::Window => app.ui.add_class(root, "like-palette"),
+		Placement::Pane => {
+			app.ui.add_class(root, "anchored");
+			if !app
+				.session
+				.focus_id()
+				.is_some_and(|pane| place_over(app, pane))
+			{
+				app.ui.remove_class(root, "anchored");
+			}
+		},
 	}
 	super::dock::sync_queries(app);
 }
@@ -1112,6 +1154,7 @@ fn open(app: &mut Tern, mode: Mode, icon: Icon, label: &str, placeholder: &str) 
 	ui.cancel_exit(root);
 	ui.remove_attr(root, "hidden");
 	ui.remove_class(root, "anchored");
+	ui.remove_class(root, "like-palette");
 	ui.remove_attr(list, "hidden");
 	ui.set_style(card, "");
 	ui.set_attr(card, "aria-label", label.to_owned());
@@ -2628,9 +2671,9 @@ fn choose(app: &mut Tern, i: usize, split: bool) {
 			super::stage::focus_grid(app);
 		},
 		(Mode::Items(_), Pick::Item(i)) => answer(app, Answer::Item(i)),
-		(Mode::SendTo(snippet), Pick::Block(agent)) => {
+		(Mode::SendTo(parcel), Pick::Block(agent)) => {
 			dismiss(app);
-			super::file::send::deliver(app, agent, &snippet);
+			super::file::send::deliver(app, agent, &parcel);
 		},
 		(Mode::Snippets(block_id, defs), Pick::Snippet(i)) => {
 			let body = defs.get(i).map(|d| d.body.clone());
@@ -3038,10 +3081,11 @@ mod tests {
 
 	/// Rounded to the three decimals the CSS gets.
 	fn at(opacity: u8, dark: bool) -> (String, String) {
-		let (panel, page) = glass_alpha(opacity, dark);
+		let (panel, page) = glass_alpha(opacity, dark, 0.25);
 		(format!("{panel:.3}"), format!("{page:.3}"))
 	}
 
+	/// Every step of the slider changes the page, down to its floor.
 	#[test]
 	fn default_keeps_the_look_and_full_opacity_is_opaque() {
 		let s = |a: &str, b: &str| (a.to_owned(), b.to_owned());
@@ -3049,9 +3093,15 @@ mod tests {
 		assert_eq!(at(60, false), s("0.800", "0.620"));
 		assert_eq!(at(100, true), s("1.000", "1.000"));
 		assert_eq!(at(100, false), s("1.000", "1.000"));
-		assert_eq!(at(0, true), s("0.000", "0.000"));
-		assert_eq!(at(0, false), s("0.500", "0.050"));
+		assert_eq!(at(0, true), s("0.000", "0.250"));
+		assert_eq!(at(0, false), s("0.500", "0.250"));
 		assert_eq!(at(250, true), at(100, true));
+		for dark in [true, false] {
+			for opacity in 0..100 {
+				let page = |opacity| glass_alpha(opacity, dark, 0.25).1;
+				assert!(page(opacity) < page(opacity + 1), "{opacity} %, dark {dark}");
+			}
+		}
 	}
 
 	/// Switch host window… on a phone attached to a host's window 2 lists

@@ -15,7 +15,7 @@ use std::{
 	path::PathBuf,
 	sync::{
 		Arc, LazyLock, Weak,
-		atomic::{AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::Duration,
 };
@@ -169,6 +169,8 @@ pub enum ConnectError {
 	},
 	/// The host did not answer (name, network, timeout).
 	Unreachable(Unreachable),
+	/// The only way was the relay, which the setting keeps off.
+	RelayOff,
 	/// The host answered with something unexpected.
 	Protocol(String),
 	/// The host's pinned key is a legacy Ed25519 one, accepted no longer
@@ -243,11 +245,13 @@ pub enum DenialStage {
 pub struct Unreachable {
 	/// The ways it went, in the order it took them (none: it failed before
 	/// dialing).
-	pub ways:    Vec<Way>,
+	pub ways:      Vec<Way>,
 	/// How long it waited, when it ran out of time.
-	pub timeout: Option<Duration>,
+	pub timeout:   Option<Duration>,
 	/// What went wrong (the first way's, when several went unanswered).
-	pub why:     String,
+	pub why:       String,
+	/// A way through the relay was not taken: the setting keeps it off.
+	pub relay_off: bool,
 }
 
 /// A way to a host: every authority `known_hosts` pins to the host's key is
@@ -290,6 +294,11 @@ impl fmt::Display for ConnectError {
 				timeout.as_secs_f32()
 			),
 			Self::Unreachable(unreachable) => write!(f, "The host did not answer: {unreachable}"),
+			Self::RelayOff => write!(
+				f,
+				"The host did not answer: {}",
+				stencil_i18n::tr!("daemon.remote_relay.off_no_address")
+			),
 			Self::Protocol(why) => write!(f, "The host answered unexpectedly: {why}"),
 			Self::LegacyHost { authority } => write!(
 				f,
@@ -413,8 +422,12 @@ impl fmt::Display for Unreachable {
 				f,
 				" (UDP {noun} {ports} must reach the host and its replies come back; SSH and TCP \
 				 tunnels don't carry it. A host that only SSH reaches can be reached by its endpoint \
-				 id through the relay instead)"
+				 id through the relay instead"
 			)?;
+			if self.relay_off {
+				f.write_str(", once Use Stencil's relay is on in Settings › Hosts")?;
+			}
+			f.write_str(")")?;
 		}
 		// A host older than 0.9.9 answers only the transport this client no
 		// longer dials, and nothing says its version before it answers.
@@ -445,7 +458,7 @@ impl fmt::Display for Way {
 impl Unreachable {
 	/// No answer, for `why`, before the way is known.
 	fn new(why: impl fmt::Display) -> Self {
-		Self { ways: Vec::new(), timeout: None, why: why.to_string() }
+		Self { ways: Vec::new(), timeout: None, why: why.to_string(), relay_off: false }
 	}
 }
 
@@ -472,8 +485,8 @@ impl ConnectError {
 	/// [`Self::Unreachable`] and says nothing of its ways.
 	fn via(self, ways: &[Way]) -> Self {
 		match self {
-			Self::Unreachable(Unreachable { ways: none, timeout, why }) if none.is_empty() => {
-				Self::Unreachable(Unreachable { ways: ways.to_vec(), timeout, why })
+			Self::Unreachable(unreachable) if unreachable.ways.is_empty() => {
+				Self::Unreachable(Unreachable { ways: ways.to_vec(), ..unreachable })
 			},
 			other => other,
 		}
@@ -1397,9 +1410,6 @@ struct Dialer {
 	/// What direct lanes dial from: the IPv4 endpoint and the IPv6 one,
 	/// each made when a way first needs it.
 	endpoints: race::Dialer,
-	/// What relay lanes dial through: the process's shared relay client,
-	/// once a lane needed it.
-	relay:     Mutex<Option<relay::Client>>,
 }
 
 /// A way to the host, and what dialing it keeps between attempts.
@@ -1433,15 +1443,20 @@ enum Leg {
 #[derive(Default)]
 struct Progress {
 	/// The ways dialed so far, in order; only the winner's once one won.
-	tried:   Mutex<Vec<Way>>,
+	tried:     Mutex<Vec<Way>>,
 	/// The key signing now.
-	signing: Mutex<Option<OfferedKey>>,
+	signing:   Mutex<Option<OfferedKey>>,
+	/// A way through the relay was not taken: the setting keeps it off.
+	relay_off: AtomicBool,
 }
 
 /// What the lanes of one connection attempt share.
 struct Attempt<'a> {
 	/// The ways dialed so far ([`Progress::tried`]).
 	tried:       &'a Mutex<Vec<Way>>,
+	/// Where to say a way through the relay was not taken
+	/// ([`Progress::relay_off`]).
+	relay_off:   &'a AtomicBool,
 	/// The round trip direct handshakes start from: a reconnect's last
 	/// measured one ([`tls::client_transport`]).
 	rtt:         Option<Duration>,
@@ -1665,29 +1680,13 @@ impl Watch {
 	}
 }
 
-impl Dialer {
-	/// The process's relay client, made on first use (off the loop: making
-	/// it blocks until it is bound).
-	async fn relay(&self) -> Result<relay::Client, ConnectError> {
-		let made = self.relay.lock().clone();
-		if let Some(client) = made {
-			return Ok(client);
-		}
-		let made = match stencil_os::unblock(stencil_thread::Qos::User, relay::client).await {
-			Ok(made) => made.map_err(|e| ConnectError::unreachable(format!("relay: {e}")))?,
-			Err(e) => return Err(ConnectError::unreachable(e)),
-		};
-		*self.relay.lock() = Some(made.clone());
-		Ok(made)
-	}
-
-	/// Asks the process's relay client, if initialised, to prove its link
-	/// and refresh its NAT discovery now.
-	fn check_relay(&self) {
-		if let Some(client) = &*self.relay.lock() {
-			client.link.check();
-			client.punch.refresh();
-		}
+/// The process's relay client, made on first use (off the loop: making it
+/// blocks until it is bound). Asked for each time: turning the setting off
+/// stops it.
+async fn relay_client() -> Result<relay::Client, ConnectError> {
+	match stencil_os::unblock(stencil_thread::Qos::User, relay::client).await {
+		Ok(made) => made.map_err(|e| ConnectError::unreachable(format!("relay: {e}"))),
+		Err(e) => Err(ConnectError::unreachable(e)),
 	}
 }
 
@@ -1925,14 +1924,7 @@ impl Link {
 		}
 		let (ways, raced, early) = layout_lanes(&lanes);
 		tracing::debug!(ways = lanes.len(), "remote dialer ready");
-		Ok(Dialer {
-			lanes,
-			ways,
-			raced,
-			early,
-			endpoints: race::Dialer::new(),
-			relay: Mutex::new(None),
-		})
+		Ok(Dialer { lanes, ways, raced, early, endpoints: race::Dialer::new() })
 	}
 
 	/// Refreshes remembered direct lanes on `dialer` between reconnect
@@ -2129,7 +2121,7 @@ impl Link {
 						}
 						watch.reset(session.conn.received(), Instant::now());
 						dialer.endpoints.rebind();
-						dialer.check_relay();
+						relay::check();
 						// Probe immediately so returning from a relaxed 5 s
 						// keep-alive answers within WAKE_STALL and rearms the
 						// tighter 1 s keep-alive timer right away.
@@ -2189,7 +2181,7 @@ impl Link {
 							// A relayed path recovers with the relay link,
 							// which is asked to prove itself (and redialed
 							// when it cannot).
-							dialer.check_relay();
+							relay::check();
 						},
 						None => {},
 					}
@@ -2271,7 +2263,7 @@ impl Link {
 				return None;
 			}
 			dialer.endpoints.rebind();
-			dialer.check_relay();
+			relay::check();
 			self.refresh_remembered(dialer);
 			let deadline = self
 				.options
@@ -2427,6 +2419,7 @@ impl Link {
 	) -> Result<Login, ConnectError> {
 		let attempt = Attempt {
 			tried: &progress.tried,
+			relay_off: &progress.relay_off,
 			rtt,
 			credentials: tokio::sync::OnceCell::new(),
 			interfaces: LazyLock::new(Interfaces::current),
@@ -2579,6 +2572,10 @@ impl Link {
 				};
 				(Way::Udp(addr), Some(addr), offers && network == Some(Network::Tailscale))
 			},
+			Leg::Relay(..) if !relay::allowed() => {
+				attempt.relay_off.store(true, Ordering::Relaxed);
+				return Err(ConnectError::RelayOff);
+			},
 			// Tailscale identities never reach a host through the relay.
 			Leg::Relay(..) if self.options.auth == Auth::Tailscale => {
 				return Err(ConnectError::NoCredentials(String::from(
@@ -2657,16 +2654,17 @@ impl Link {
 				// usual sign of UDP that does not get through.
 				let conn = connecting.await.map_err(|e| match e {
 					noq::ConnectionError::TimedOut => ConnectError::Unreachable(Unreachable {
-						ways:    Vec::new(),
-						timeout: Some(self.options.timeout),
-						why:     e.to_string(),
+						ways:      Vec::new(),
+						timeout:   Some(self.options.timeout),
+						why:       e.to_string(),
+						relay_off: false,
 					}),
 					e => unreachable(&e),
 				})?;
 				Ok((Conn::from(conn), None))
 			},
 			Leg::Relay(id, config) => {
-				let client = dialer.relay().await?;
+				let client = relay_client().await?;
 				let memo = self.memo.clone();
 				let (conn, up) =
 					relay::connect(&client, *id, config.clone(), self.options.timeout, memo)
@@ -2738,9 +2736,12 @@ impl Link {
 	}
 
 	/// Forgets the direct address remembered for host `id` immediately in
-	/// memory and persists the removal off the loop.
+	/// memory and persists the removal off the loop, unless the relay is off:
+	/// the address may then be the only way back.
 	fn forget(&self, id: NodeId) {
-		addresses::forget_in_background(&self.memo, id);
+		if relay::allowed() {
+			addresses::forget_in_background(&self.memo, id);
+		}
 	}
 
 	/// A failed handshake as the user should see it, `seen` holding the key
@@ -2822,13 +2823,23 @@ fn settle<T>(
 			Err(match signing {
 				Some(key) => ConnectError::Unsigned { key, timeout: deadline },
 				None => ConnectError::Unreachable(Unreachable {
-					ways:    Vec::new(),
-					timeout: Some(deadline),
-					why:     String::from("timed out"),
+					ways:      Vec::new(),
+					timeout:   Some(deadline),
+					why:       String::from("timed out"),
+					relay_off: false,
 				}),
 			})
 		})
-		.map_err(|error| error.via(&progress.tried.lock()))
+		.map_err(|error| {
+			let error = error.via(&progress.tried.lock());
+			match error {
+				ConnectError::Unreachable(unreachable) => ConnectError::Unreachable(Unreachable {
+					relay_off: progress.relay_off.load(Ordering::Relaxed),
+					..unreachable
+				}),
+				other => other,
+			}
+		})
 }
 
 /// Opens the control stream on `conn` and says `hello` on it: as early data
@@ -2870,6 +2881,12 @@ fn failed(mut failures: Vec<ConnectError>) -> ConnectError {
 	};
 	if let Some(at) = mismatch.or_else(unknown) {
 		return failures.swap_remove(at);
+	}
+	// A relay lane that may not be taken says nothing another way's failure
+	// does not say better.
+	let off = |error: &ConnectError| matches!(error, ConnectError::RelayOff);
+	if !failures.iter().all(off) {
+		failures.retain(|error| !off(error));
 	}
 	let mut unanswered = failures.iter().filter_map(|error| match error {
 		ConnectError::Unreachable(unreachable) if !unreachable.ways.is_empty() => Some(unreachable),
@@ -4136,9 +4153,10 @@ mod tests {
 		let relayed = Way::Relay { id: String::from("ab12"), relay: None };
 		let silent = |way: &Way| {
 			ConnectError::Unreachable(Unreachable {
-				ways:    vec![way.clone()],
-				timeout: Some(Duration::from_secs(4)),
-				why:     String::from("timed out"),
+				ways:      vec![way.clone()],
+				timeout:   Some(Duration::from_secs(4)),
+				why:       String::from("timed out"),
+				relay_off: false,
 			})
 		};
 		let none = ConnectError::NoCredentials(String::from("no keys"));
@@ -4190,6 +4208,8 @@ mod tests {
 	#[test]
 	fn refresh_remembered_follows_disk_and_keeps_unchanged_lanes() {
 		let dir = tempfile::tempdir().expect("tmp");
+		// Not the developer's relay setting.
+		crate::daemon::remote::use_settings(dir.path());
 		let known_hosts = dir.path().join("known_hosts");
 		let id = NodeId::from_seed(&[7; 32]);
 		let spec: HostSpec = format!("alice@{id}").parse().expect("spec");

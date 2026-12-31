@@ -10,7 +10,7 @@ use tern_sdk::{Input, Key, wire};
 use super::{
 	App, INPUT_ID, Ui, params,
 	requests::{Pending, Request, Sheet, Shown, Waiting},
-	session::place_of,
+	session::{By, Effort, place_of},
 };
 use crate::{
 	Exit, ForkRequest, agy,
@@ -257,6 +257,9 @@ impl App {
 					self.abandon(opening);
 					return;
 				}
+				if self.prompts.turn.is_none() && !draft && self.stop_asides() {
+					return;
+				}
 				match escape(self.prompts.turn.is_some(), draft, armed) {
 					Escape::Stop => self.cancel_turn(ui),
 					Escape::Arm => {
@@ -302,6 +305,8 @@ impl App {
 			self.draft.composer.set("", None);
 		} else if self.prompts.turn.is_some() {
 			self.cancel_turn(ui);
+		} else if self.stop_asides() {
+			// Stopped; the next press arms the exit.
 		} else if self.leave.armed.is_some_and(|at| at.elapsed() < EXIT_ARM) {
 			self.leave.exit = Some(Exit::Quit(0));
 		} else {
@@ -338,6 +343,7 @@ impl App {
 			},
 			Msg::Transcript(view::Action::Edit(index)) => self.rewind(index),
 			Msg::Transcript(view::Action::Card(action)) => self.card(action),
+			Msg::Transcript(view::Action::Aside(note, action)) => self.aside_action(ui, note, action),
 			Msg::Dock(action) => self.dock(ui, action),
 			Msg::Overlay(key, action) if key == completion::KEY => {
 				self
@@ -529,7 +535,7 @@ impl App {
 					vec![CardAction::SignIn],
 				);
 			},
-			Effect::SetConfig { id, value } => self.set_config(id, value),
+			Effect::SetConfig { id, value } => self.set_config(id, value, By::User),
 			Effect::SetMode(mode) => self.set_mode(mode),
 			Effect::Load { id, cwd, add_dirs } => {
 				if self.prompts.turn.is_some() {
@@ -578,7 +584,10 @@ impl App {
 					client.respond(id, Ok(result));
 				}
 			},
-			Effect::SwitchModel { model, effort } => self.switch_model(model, effort),
+			Effect::SwitchModel { model, effort } => {
+				let effort = effort.map(|level| Effort { level, by: By::User });
+				self.switch_model(model, effort, By::User);
+			},
 		}
 	}
 

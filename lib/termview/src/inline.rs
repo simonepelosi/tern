@@ -352,6 +352,12 @@ impl Grid {
 			return;
 		}
 		ui.toggle_class(self.root, "touch", on);
+		let name = if on {
+			stencil_i18n::tr!("grid.latest")
+		} else {
+			stencil_i18n::tr!("grid.back_to_live")
+		};
+		ui.set_attr(self.pill.el, "aria-label", name);
 		if on {
 			self.fingers.inline = Some(Inline::mount(ui, self.body, self.root));
 		} else if let Some(inline) = self.fingers.inline.take() {

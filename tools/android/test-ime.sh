@@ -37,12 +37,13 @@ EOF
 # The unchanged production activity, with Java 8 compatibility like the APK.
 mkdir "$work/classes"
 tools/android/file-media.sh "$work"
-javac --release 8 -classpath "$android_jar" -d "$work/classes" \
+source tools/android/deps.sh
+javac --release 8 -classpath "$android_jar:$work/webkit.jar" -d "$work/classes" \
 	$(find lib/platform/src/android/java -name '*.java') \
 	"$work/so/stencil/platform/FileMediaCatalog.java" \
 	"$work/so/stencil/platform/R.java" tools/android/tests/ImeReplayTest.java
 "$tools/d8" --min-api 28 --lib "$android_jar" --output "$work" \
-	$(find "$work/classes" -name '*.class')
+	"$work/webkit.jar" $(find "$work/classes" -name '*.class')
 "$CC_aarch64_linux_android" -shared -fPIC -o "$work/libimereplay.so" \
 	tools/android/tests/ime_replay.c
 

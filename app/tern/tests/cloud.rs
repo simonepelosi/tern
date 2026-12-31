@@ -20,15 +20,25 @@ use std::{
 	os::unix::fs::PermissionsExt as _,
 	path::{Path, PathBuf},
 	process::{Command, Output},
+	time::{Duration, Instant},
 };
 
 use parking_lot::{Mutex, MutexGuard};
 use sha2::{Digest as _, Sha256};
 use stencil_git::GitConfig;
-use tern::cloud::{
-	BUNDLE, JOB_DIR, MANIFEST, NEEDS_HISTORY, REF, SENT, SIGN_INS, archive_name, bundle_name,
-	capture::Capture,
-	manifest::{Checkout as Sent, Conversation, Landed, Manifest, Pane},
+use tern::{
+	cloud::{
+		BUNDLE, JOB_DIR, MANIFEST, NEEDS_HISTORY, REF, SENT, SIGN_INS, archive_name, back,
+		bundle_name,
+		capture::Capture,
+		job,
+		machines::{Machine, ProviderId, SentTab},
+		manifest::{Checkout as Sent, Conversation, Landed, Manifest, Pane},
+		provider::Provider,
+		tab::{Layout, Plan},
+	},
+	daemon::{client::Client, remote::use_settings},
+	limits::Limits,
 };
 
 use crate::checkout;
@@ -366,7 +376,7 @@ fn publish_omp(version: &str, bytes: Vec<u8>) -> String {
 		r#"{{"build":{{"id":"20261011-000000-abcdef0","product":"omp","version":"{version}","channel":"stable"}},"file":{{"name":"omp","size":{},"sha256":"{sha256}"}},"download":"{base}/files/omp"}}"#,
 		bytes.len()
 	);
-	let route = format!("/api/products/omp/versions/{version}/{}", tern::update::target());
+	let route = format!("/api/products/omp/versions/{version}/{}", tern::service::target());
 	stencil_thread::Builder::new("fake-omp-server", stencil_thread::Qos::User)
 		.spawn(move || {
 			for mut stream in listener.incoming().flatten() {
@@ -521,4 +531,121 @@ fn a_tab_with_two_checkouts_and_two_conversations_lands_whole() {
 	assert_eq!(landed.panes["1"].session_file.as_deref(), Some(second.as_str()));
 	assert_eq!(landed.panes["2"].session_file, None);
 	assert_eq!(Path::new(&landed.panes["2"].cwd), pane_dir("notes"));
+}
+
+/// A provider on the loopback that nobody should call, with the relay setting
+/// off in `config`.
+fn unreached_provider(config: &Path) -> (TcpListener, Provider) {
+	std::fs::write(config.join("settings.json"), r#"{"relay":false}"#).expect("settings");
+	use_settings(config);
+	let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+	listener.set_nonblocking(true).expect("nonblocking");
+	let api = format!("http://{}", listener.local_addr().expect("address"));
+	let provider = Provider {
+		client:             stencil_e2b::Client::new(stencil_e2b::Config {
+			api:     api.clone(),
+			sandbox: stencil_e2b::Sandboxes::Base(api.clone()),
+			auth:    stencil_e2b::Auth::ApiKey(String::from("key")),
+			timeout: Duration::from_secs(5),
+		}),
+		template:           String::from("tern"),
+		keepalive_api:      api.clone(),
+		id:                 ProviderId::SelfHosted { api },
+		pause_after_min:    15,
+		environment_auth:   None,
+		rebuild_after_days: 7,
+	};
+	(listener, provider)
+}
+
+/// The first failure `poll` reports.
+fn failure(mut poll: impl FnMut() -> Option<String>) -> String {
+	let deadline = Instant::now() + Duration::from_secs(30);
+	loop {
+		if let Some(why) = poll() {
+			return why;
+		}
+		assert!(Instant::now() < deadline, "the job never ended");
+		std::thread::sleep(Duration::from_millis(20));
+	}
+}
+
+/// With the relay setting off, Send to cloud is refused before its provider
+/// hears anything.
+#[test]
+fn sending_a_tab_to_cloud_is_refused_before_any_provider_call_while_the_relay_is_off() {
+	let config = tempfile::tempdir().expect("tmp");
+	let (listener, provider) = unreached_provider(config.path());
+	let job = job::Job::start(
+		job::Order {
+			plan: Plan {
+				name:     None,
+				color:    None,
+				limits:   Limits::default(),
+				layout:   Layout::Pane(0),
+				focus:    0,
+				roots:    Vec::new(),
+				panes:    Vec::new(),
+				programs: Default::default(),
+			},
+			provider,
+			picked: None,
+			include: Vec::new(),
+			github: false,
+			sign_ins: false,
+			git: GitConfig::default(),
+			local: Client::replaying(0),
+			mode: job::Mode::Send,
+		},
+		stencil_thread::Wake::Noop,
+	)
+	.expect("starts");
+	let why = failure(|| {
+		job.poll().into_iter().find_map(|event| match event {
+			job::Event::Failed(why) => Some(why),
+			_ => None,
+		})
+	});
+	assert!(why.contains("reached through Stencil's relay"), "{why}");
+	assert!(listener.accept().is_err(), "the provider was never called");
+}
+
+/// With the relay setting off, a cloud machine is not resumed: its provider
+/// hears nothing.
+#[test]
+fn bringing_a_cloud_tab_back_is_refused_before_any_provider_call_while_the_relay_is_off() {
+	let config = tempfile::tempdir().expect("tmp");
+	let (listener, provider) = unreached_provider(config.path());
+	let job = back::Job::start(
+		back::Order {
+			machine: Machine {
+				provider:  provider.id.clone(),
+				sandbox:   String::from("sandbox"),
+				host:      String::from("host"),
+				name:      String::from("project"),
+				checkouts: Vec::new(),
+				tab:       SentTab {
+					name:   None,
+					color:  None,
+					layout: Layout::Pane(0),
+					focus:  0,
+					panes:  Vec::new(),
+				},
+			},
+			provider,
+			panes: Vec::new(),
+			git: GitConfig::default(),
+			include: Vec::new(),
+		},
+		stencil_thread::Wake::Noop,
+	)
+	.expect("starts");
+	let why = failure(|| {
+		job.poll().into_iter().find_map(|event| match event {
+			back::Event::Failed(why) => Some(why),
+			_ => None,
+		})
+	});
+	assert!(why.contains("reached through Stencil's relay"), "{why}");
+	assert!(listener.accept().is_err(), "the provider was never called");
 }

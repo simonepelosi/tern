@@ -92,13 +92,12 @@ use super::{
 	client::{self, ConnectError, Options},
 };
 use crate::{
-	account,
 	cloud::job::{
 		BUILD_SHA256_ARM64_ENV, BUILD_SHA256_X86_64_ENV, BUILD_URL_ARM64_ENV, BUILD_URL_X86_64_ENV,
 		overridden,
 	},
 	daemon::remote::boot::Build,
-	update,
+	service, update,
 };
 
 /// `ssh`'s `ConnectTimeout`: how long reaching the host may take.
@@ -1397,7 +1396,7 @@ impl Report {
 		out
 	}
 
-	/// The build service's target for the host ([`update::target`]'s names).
+	/// The build service's target for the host ([`service::target`]'s names).
 	///
 	/// # Errors
 	/// Tern has no build for the system or CPU.
@@ -2447,7 +2446,7 @@ fn installed(ran: &Ran, emit: &mut dyn FnMut(SetupEvent)) -> String {
 fn download(build: &Build, to: &Path, shared: &Shared) -> Result<(), Halt> {
 	let _span = tracing::debug_span!("remote_setup_download").entered();
 	let fail = |error: String| Halt::failed(SetupStep::Install, error);
-	let mut response = account::build_http_agent(&build.url, None)
+	let mut response = service::build_http_agent(&build.url, None)
 		.get(&build.url)
 		.call()
 		.map_err(|e| {

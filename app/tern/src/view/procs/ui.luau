@@ -31,6 +31,9 @@ local HISTORY = 60
 local PAGE_ROWS = 16
 local ROW_HEIGHT = 25
 local PHONE_ROW_HEIGHT = 56
+local ROW_ICON_SIZE = 14
+local PHONE_ICON_SIZE = 30
+local FOOT_ICON_SIZE = 30
 local PROJECTED_ROWS = 500
 local STEPS = table.freeze({ "up", "down", "home", "end", "pageup", "pagedown" })
 local FILTER_KEYS = table.freeze({ down = "table", enter = "table", escape = "clear" })
@@ -1004,6 +1007,7 @@ local function buildDetail(picked: { any }): any
 		return {
 			count = 1,
 			icon = first.icon,
+			appIcon = first.appIcon,
 			name = first.name,
 			facts = processFacts(first),
 			line = commandLine(first),
@@ -1024,6 +1028,7 @@ local function buildDetail(picked: { any }): any
 	return {
 		count = #picked,
 		icon = first.icon,
+		appIcon = first.appIcon,
 		name = string.gsub(labels.procsCount or "__N__ processes", "__N__", tostring(#picked)),
 		facts = factsStr,
 		line = table.concat(names, ", "),
@@ -1741,7 +1746,15 @@ end
 local function foot(top, f)
 	local d = f.detail
 	local box = kit.el(top, "foot", "div", { class = if d then "pr-foot on" else "pr-foot" })
-	kit.el(box, "ic", "span", { class = "pr-fic", ["aria-hidden"] = "true", icon = d and d.icon })
+	if d and d.appIcon then
+		kit.el(box, "ic-img", "span", {
+			class = "pr-fic app",
+			["aria-hidden"] = "true",
+			canvas = { { "image", 0, 0, FOOT_ICON_SIZE, FOOT_ICON_SIZE, d.appIcon, radius = 6 } },
+		})
+	else
+		kit.el(box, "ic", "span", { class = "pr-fic", ["aria-hidden"] = "true", icon = d and d.icon })
+	end
 	local main = kit.el(box, "main", "div", { class = "pr-fmain" })
 	if d then
 		kit.detail(main, "d", { name = d.name, facts = d.facts, detail = d.line }, DETAIL)
@@ -1951,7 +1964,16 @@ end
 local function drawRow(rowEl, r)
 	kit.slot(rowEl).on = r.on == true
 	kit.glyph(rowEl, "tw", "chev", "tw")
-	kit.glyph(rowEl, "ic", r.icon, "pr-ic")
+	if r.appIcon then
+		local sz = if frame.phone then PHONE_ICON_SIZE else ROW_ICON_SIZE
+		kit.el(rowEl, "ic-img", "span", {
+			class = "pr-ic",
+			["aria-hidden"] = "true",
+			canvas = { { "image", 0, 0, sz, sz, r.appIcon, radius = if frame.phone then 6 else 2 } },
+		})
+	else
+		kit.glyph(rowEl, "ic", r.icon, "pr-ic")
+	end
 	local lbl = kit.el(rowEl, "lbl", "span", { class = "lbl", role = "gridcell" })
 	kit.el(lbl, "n", "span", { class = "pr-n", text = r.name })
 	kit.el(lbl, "a", "span", { class = "pr-a", text = formatArgs(r.cmd) })

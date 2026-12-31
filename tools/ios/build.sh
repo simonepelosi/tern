@@ -279,6 +279,7 @@ done
 icon=app/tern/assets/icon/ios/AppIcon-1024.png
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+alt_icons_dir=app/tern/assets/icon/variants/ios
 if xcrun --sdk "$sdk" --find actool >/dev/null 2>&1; then
 	set_dir="$work/Assets.xcassets/AppIcon.appiconset"
 	mkdir -p "$set_dir"
@@ -292,9 +293,28 @@ if xcrun --sdk "$sdk" --find actool >/dev/null 2>&1; then
 	}
 	EOF
 	cp "$icon" "$set_dir/AppIcon-1024.png"
+	alt_flags=()
+	if [[ -d $alt_icons_dir ]]; then
+		for alt_png in "$alt_icons_dir"/*-1024.png; do
+			[[ -f $alt_png ]] || continue
+			alt_name=$(basename "$alt_png" -1024.png)
+			alt_set="$work/Assets.xcassets/${alt_name}.appiconset"
+			mkdir -p "$alt_set"
+			cat >"$alt_set/Contents.json" <<-EOF
+			{
+			  "images" : [
+			    { "filename" : "${alt_name}-1024.png", "idiom" : "universal", "platform" : "ios", "size" : "1024x1024" }
+			  ],
+			  "info" : { "author" : "xcode", "version" : 1 }
+			}
+			EOF
+			cp "$alt_png" "$alt_set/${alt_name}-1024.png"
+			alt_flags+=(--alternate-app-icon "$alt_name")
+		done
+	fi
 	xcrun --sdk "$sdk" actool --compile "$app" --platform "$sdk" \
 		--minimum-deployment-target "$IPHONEOS_DEPLOYMENT_TARGET" --target-device iphone --target-device ipad \
-		--app-icon AppIcon --output-partial-info-plist "$work/partial.plist" \
+		--app-icon AppIcon ${alt_flags[@]+"${alt_flags[@]}"} --output-partial-info-plist "$work/partial.plist" \
 		--errors --warnings --notices --output-format human-readable-text \
 		"$work/Assets.xcassets" >"$work/actool.log" || { cat "$work/actool.log" >&2; exit 1; }
 	/usr/libexec/PlistBuddy -c "Merge $work/partial.plist" "$app/Info.plist" >/dev/null
@@ -311,6 +331,24 @@ else
 		-c 'Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:1 string AppIcon76x76' \
 		-c 'Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:2 string AppIcon83.5x83.5' \
 		"$app/Info.plist" >/dev/null
+	if [[ -d $alt_icons_dir ]]; then
+		for alt_png in "$alt_icons_dir"/*-1024.png; do
+			[[ -f $alt_png ]] || continue
+			alt_name=$(basename "$alt_png" -1024.png)
+			sips -z 120 120 "$alt_png" --out "$app/${alt_name}60x60@2x.png" >/dev/null
+			sips -z 180 180 "$alt_png" --out "$app/${alt_name}60x60@3x.png" >/dev/null
+			sips -z 152 152 "$alt_png" --out "$app/${alt_name}76x76@2x~ipad.png" >/dev/null
+			sips -z 167 167 "$alt_png" --out "$app/${alt_name}83.5x83.5@2x~ipad.png" >/dev/null
+			/usr/libexec/PlistBuddy \
+				-c "Add :CFBundleIcons:CFBundleAlternateIcons:${alt_name}:CFBundleIconFiles array" \
+				-c "Add :CFBundleIcons:CFBundleAlternateIcons:${alt_name}:CFBundleIconFiles:0 string ${alt_name}60x60" \
+				-c "Add :CFBundleIcons~ipad:CFBundleAlternateIcons:${alt_name}:CFBundleIconFiles array" \
+				-c "Add :CFBundleIcons~ipad:CFBundleAlternateIcons:${alt_name}:CFBundleIconFiles:0 string ${alt_name}60x60" \
+				-c "Add :CFBundleIcons~ipad:CFBundleAlternateIcons:${alt_name}:CFBundleIconFiles:1 string ${alt_name}76x76" \
+				-c "Add :CFBundleIcons~ipad:CFBundleAlternateIcons:${alt_name}:CFBundleIconFiles:2 string ${alt_name}83.5x83.5" \
+				"$app/Info.plist" >/dev/null
+		done
+	fi
 fi
 plutil -lint "$app/Info.plist" >/dev/null
 

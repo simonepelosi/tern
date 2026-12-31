@@ -609,6 +609,9 @@ fn send_tab(
 	answers: &Receiver<Answer>,
 ) -> Result<Ready, Halt> {
 	watch.check()?;
+	// The machine would be reached through the relay alone: none is made
+	// while the setting is off.
+	remote::cloud_gate()?;
 	let builds = builds()?;
 	watch.check()?;
 	let primary = primary_root(&order.plan);
@@ -859,6 +862,7 @@ fn send_tab(
 			plugin: None,
 			limits: None,
 			reopens: None,
+			folder_of: None,
 		});
 		let status = applied(&client, &feed, pane, watch, emit)?;
 		if attempt == 0 && status == i32::from(NEEDS_HISTORY) {
@@ -2136,6 +2140,7 @@ mod tests {
 			title: String::new(),
 			followed: false,
 			omp_session_file: file.map(str::to_owned),
+			acp_session: None,
 			quiet_ms,
 			working,
 			hibernated: false,

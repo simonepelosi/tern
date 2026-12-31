@@ -1,4 +1,4 @@
-# A chat's shell code block full screen on an iPhone (chat-actions-07): held, its Open full screen
+# A chat's shell code block full screen on an iPhone (chat-actions-07): held beside its words, its Open full screen
 # shows the code edge to edge with Find, Run, Copy in the thumb zone
 # (`phone-chat-actions-page-run`). Run closes the page and runs the block as its own Run in the
 # chat does: output and completion stay under the code (`phone-chat-actions-page-ran`).
@@ -10,9 +10,9 @@ surface-play "goldens/fixtures/omp-run.jsonl" until 3
 wait 300
 scroll 10
 wait 300
-touch down 1 200 318
+touch down 1 290 336
 wait 700
-touch up 1 200 318
+touch up 1 290 336
 wait 400
 click ".sf-hold-row:nth-child(2)"
 wait 600

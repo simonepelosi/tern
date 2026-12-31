@@ -1,17 +1,14 @@
-//! The Load average widget in the bar: the work waiting for a core, read
-//! against the cores, since a load of 3 means little until it is 3 of 4 or
-//! 3 of 64.
+//! The Load average widget compares system load to the logical CPU count.
+//! Load can include blocked tasks, so this ratio does not measure CPU use.
 //!
 //! | style | draws |
 //! |---|---|
-//! | `cores` (default) | a grid of the cores, one lit per core's worth of work (the last one partly), then the share of every core busy |
-//! | `bars` | the 15, 5 and 1-minute averages as a staircase of three bars toward now, each full at the core count, then the last minute's figure |
-//! | `graph` | the last minute's load over the samples the bar keeps, a dashed line where every core would be busy once the load nears it, then the figure |
+//! | `cores` (default) | a grid and the 1-minute load per logical CPU |
+//! | `bars` | the 15, 5 and 1-minute averages as a staircase of three bars toward now, each full at the CPU count, then the last minute's figure |
+//! | `graph` | the 1-minute load history, a dashed line at the CPU count when in range, then the figure |
 //! | `text` | the three figures, the last minute's with an arrow that turns with its trend (rising, steady, falling) |
 //!
-//! The widget warns from 70% of the cores busy and alarms past 100%
-//! (`data-level`), as its card does. Where the OS keeps no load average it
-//! is blank.
+//! Where the OS keeps no load average the widget is blank.
 
 use std::collections::VecDeque;
 
@@ -41,9 +38,9 @@ pub const STYLES: &[StyleDef] = &[
 	StyleDef { word: "text", label: "widgets.skins_load.numbers" },
 ];
 
-/// The share of every core busy past which it warns.
+/// Load per logical CPU at which the widget warns.
 const WARN: f64 = 0.7;
-/// The share past which it alarms: more work than cores.
+/// Load per logical CPU at which it alarms.
 const BAD: f64 = 1.0;
 
 /// The most cells the `cores` grid draws; more cores share a cell.
@@ -76,7 +73,7 @@ pub fn face(cx: &Cx<'_>, style: &str) -> Face {
 	})
 }
 
-/// `data-level` for a share of every core busy.
+/// `data-level` for the load per logical CPU.
 const fn level(share: f64) -> Option<&'static str> {
 	if share >= BAD {
 		Some("bad")
@@ -116,22 +113,17 @@ fn figure(load: f64) -> String {
 	}
 }
 
-/// The tooltip: the three averages, the cores, the share busy and the trend.
+/// The tooltip: the three averages, the logical CPU count, the load per CPU and
+/// the trend.
 fn title([one, five, fifteen]: [f64; 3], cores: usize) -> String {
 	let heading = match trend(one, fifteen, cores) {
-		"up" => "rising",
-		"down" => "falling",
-		_ => "steady",
+		"up" => tr!("widgets.cards_load.rising"),
+		"down" => tr!("widgets.cards_load.falling"),
+		_ => tr!("widgets.cards_load.steady"),
 	};
-	tr!(
-		"widgets.skins_load.load_average_over_1_5_and_15_minutes_on_cores_of_capaci",
-		value1 = stencil_i18n::Arg::display(&(figure(one))),
-		value2 = stencil_i18n::Arg::display(&(figure(five))),
-		value3 = stencil_i18n::Arg::display(&(figure(fifteen))),
-		cores = stencil_i18n::Arg::display(&cores),
-		value4 = format!("{:.0}", one / cores as f64 * 100.0),
-		heading = stencil_i18n::Arg::display(&heading),
-	)
+	let label = crate::view::widgets::face::load_title(cores);
+	let ratio = tr!("widgets.cards_load.per_cpu", value = format!("{:.2}", one / cores as f64));
+	format!("{label}: {} · {} · {}\n{ratio} · {heading}", figure(one), figure(five), figure(fifteen))
 }
 
 /// The last minute's figure.
@@ -166,15 +158,14 @@ fn bars_els([one, five, fifteen]: [f64; 3], cores: usize) -> Vec<El> {
 	]
 }
 
-/// `cores`: a grid of up to [`CELLS`] cells (each a core, or an even share
-/// of them), filled column by column from the bottom left, one per core's
-/// worth of the last minute's load (the last one partly), then the share of
-/// every core busy.
+/// `cores`: a grid with up to [`CELLS`] cells, filled from the bottom
+/// left up to the logical CPU count. The figure can exceed 1×.
 fn cores_els(one: f64, cores: usize) -> Vec<El> {
 	let cells = cores.min(CELLS);
 	let rows = if cells > 4 { 2 } else { 1 };
 	let cols = cells.div_ceil(rows);
-	let work = one / (cores as f64 / cells as f64);
+	let per_cpu = one / cores as f64;
+	let work = per_cpu * cells as f64;
 	let grid = (0..cols).map(|col| {
 		El::span("wg-load-col").kids((0..rows).map(|row| {
 			// Top to bottom in the column; the bottom cell fills first.
@@ -195,7 +186,7 @@ fn cores_els(one: f64, cores: usize) -> Vec<El> {
 			.class_if("one", rows == 1)
 			.attr("aria-hidden", "true")
 			.kids(grid),
-		reading("wg-load-v", format!("{:.0}%", one / cores as f64 * 100.0), "999%"),
+		reading("wg-load-v", format!("{}×", figure(per_cpu)), "9.99×"),
 	]
 }
 
@@ -211,8 +202,7 @@ const fn cell(index: usize, cells: usize, work: f64) -> f64 {
 
 /// `graph`: the 1-minute load of each sample in `history` (oldest first, the
 /// newest on the right edge, [`SPAN`] samples across) scaled to its peak, a
-/// dashed line where every core is busy once that is in view, then the
-/// figure.
+/// dashed line at the logical CPU count when in view, then the figure.
 fn graph_els(history: &VecDeque<Vitals>, one: f64, cores: usize) -> Vec<El> {
 	let DSize { w, h } = GRAPH;
 	let loads: Vec<f64> = history
@@ -280,6 +270,18 @@ fn text_els([one, five, fifteen]: [f64; 3], cores: usize) -> Vec<El> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::view::widgets::tree::sync;
+
+	#[test]
+	fn load_per_cpu_can_exceed_one_even_when_the_grid_is_full() {
+		let mut doc = stencil_ui::Document::new();
+		let host = doc.body();
+		let below = cores_els(20.0, 24);
+		sync(&mut doc, host, None, &below);
+		assert_eq!(doc.text_content(host), "0.83×");
+		sync(&mut doc, host, Some(&below), &cores_els(30.0, 24));
+		assert_eq!(doc.text_content(host), "1.25×");
+	}
 
 	#[test]
 	fn cores_fill_in_turn_and_the_trend_needs_a_margin() {

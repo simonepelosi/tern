@@ -1,0 +1,22 @@
+# Keep Carly's voice orb while a floating Carly block carries the conversation.
+size 1280 800
+ready
+palette "New Carly block"
+key Enter
+wait 300
+pip float bl
+wait 700
+carly open
+carly voice listening 0.55
+carly heard "Tell me what changed in Git."
+carly voice speaking 0.8
+carly said "The build now skips unchanged files."
+wait 400
+prefs carly
+wait 500
+click "[role=switch][aria-label='Show voice transcript card']"
+wait 300
+shot carly-voice-transcript-setting
+prefs close
+wait 500
+shot carly-voice-transcript-card

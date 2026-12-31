@@ -335,6 +335,9 @@ pub enum Event {
 	IncreaseContrast(bool),
 	/// The Differentiate Without Color accessibility setting changed.
 	DifferentiateWithoutColor(bool),
+	/// A Windows device with an integrated touchscreen entered or left tablet
+	/// posture.
+	TabletPosture(bool),
 	/// The window's frame origin changed (macOS `windowDidMove:`).
 	WindowMoved,
 	/// The user asked to close the window: the compositor's close button or
@@ -478,13 +481,13 @@ pub enum Event {
 	/// The system asked the app to open a URL of a scheme it registered
 	/// (macOS `CFBundleURLTypes`); delivered to the key (or first) window.
 	OpenUrl(String),
-	/// Another app shared these files with this one through the system's
-	/// share sheet: Android's `ACTION_SEND` / `ACTION_SEND_MULTIPLE`, or what
-	/// the app's iOS share extension left in its app group's inbox. Each is a
-	/// copy in the app's own temporary storage, the app's to read and leave;
-	/// a later share clears the ones over a day old. Delivered to the key (or
-	/// first) window.
-	Received(Vec<PathBuf>),
+	/// Another app shared this with this one through the system's share
+	/// sheet: Android's `ACTION_SEND` / `ACTION_SEND_MULTIPLE`, or what the
+	/// app's iOS share extension left in its app group's inbox. Links arrive
+	/// in its text. Each file is a copy in the app's own temporary storage,
+	/// the app's to read and leave; a later share clears the ones over a day
+	/// old. Delivered to the key (or first) window.
+	Received(crate::ShareData),
 	/// Another launch of the app handed over its command line
 	/// ([`single_instance`](crate::single_instance)); delivered to the key
 	/// (or first) window.
@@ -519,6 +522,17 @@ pub enum Event {
 	/// it, this event never arrives.
 	#[cfg(feature = "share")]
 	ShareFinished(Option<String>),
+	/// A runtime app icon switch requested through
+	/// [`Host::set_app_icon`](crate::Host::set_app_icon) finished. iOS reports
+	/// every switch, Android only a refused one; elsewhere a switch takes
+	/// effect at once and this event never arrives.
+	AppIconFinished {
+		/// Active alternate icon name reported by the platform (`None`:
+		/// primary bundled icon).
+		active: Option<String>,
+		/// Failure reason when the platform rejected the switch.
+		error:  Option<String>,
+	},
 	/// A web view of this window
 	/// ([`Host::create_webview`](crate::Host::create_webview)) reported
 	/// something.

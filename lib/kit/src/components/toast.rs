@@ -212,7 +212,7 @@ impl ToastSpec<'_> {
 			}
 			doc.append(root, btn);
 			doc.on_event(btn, EventKind::Click, move |doc, _| {
-				go(doc, root);
+				close_toast(doc, root);
 				on_click(doc);
 			});
 		}
@@ -221,10 +221,15 @@ impl ToastSpec<'_> {
 	}
 }
 
-/// Takes toast `root` away with its exit ([`crate::motion::leave`]),
-/// unless it is gone or going already.
-fn go(doc: &mut Document, root: NodeId) {
+/// Takes toast `root` away with its exit ([`crate::motion::leave`]), unless
+/// it is gone or going already. One held behind a sheet (`.held`), which never
+/// showed, goes at once.
+pub fn close_toast(doc: &mut Document, root: NodeId) {
 	if !doc.contains(root) || doc.is_exiting(root) {
+		return;
+	}
+	if doc.has_class(root, "held") {
+		doc.remove(root);
 		return;
 	}
 	crate::motion::leave(doc, root, move |doc| {
@@ -315,7 +320,7 @@ fn expire(doc: &mut Document, root: NodeId, stay: f64) {
 		if doc.contains(root) && doc.has_class(root, "held") {
 			wait_shown(doc, root, stay);
 		} else {
-			go(doc, root);
+			close_toast(doc, root);
 		}
 	});
 }
@@ -363,7 +368,7 @@ pub fn toast_click(
 	};
 	doc.add_class(root, "click");
 	doc.on_event(root, EventKind::Click, move |doc, _| {
-		go(doc, root);
+		close_toast(doc, root);
 		on_click(doc);
 	});
 }

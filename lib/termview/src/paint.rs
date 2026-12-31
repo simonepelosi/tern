@@ -47,7 +47,9 @@ use stencil_ui::{
 };
 
 use crate::{
-	Cells, Metrics, THIN, blocks, boxdraw, branch,
+	Cells, Metrics, THIN,
+	bidi::{self, Bidi},
+	blocks, boxdraw, branch,
 	contrast::selection_tint,
 	images::{Layer, Picture},
 	look::{
@@ -137,7 +139,7 @@ pub struct Frame {
 
 /// The computed inputs a grid's cell measurements and shaping can read.
 /// Store CSS values so steady paints and fits don't build a `TextStyle`.
-const FACE_INPUTS: [P; 13] = [
+const FACE_INPUTS: [P; 14] = [
 	P::FontFamily,
 	P::FontWeight,
 	P::FontSize,
@@ -150,6 +152,7 @@ const FACE_INPUTS: [P; 13] = [
 	P::FontVariantLigatures,
 	P::FontVariantEmoji,
 	P::TextTransform,
+	P::StencilHiddenText,
 	P::WordSpacing,
 ];
 
@@ -344,6 +347,7 @@ impl Shaped {
 	/// `starts`: scratch space).
 	fn new(
 		whole: Whole<'_>,
+		rtl: bool,
 		mut para: Paragraph,
 		fonts: &mut text::FontSystem,
 		m: Metrics,
@@ -395,13 +399,14 @@ impl Shaped {
 			let room = Room {
 				text: &run.text,
 				starts,
+				rtl,
 				pitch: f32::from(w) * m.room(),
 				columns: pitch,
 				tolerance,
 				after,
 			};
 			fit(fonts, line, &room, &mut sizes);
-			pin(line, starts, &sizes, pitch, inset, &mut shifts);
+			pin(line, Slots::new(starts, rtl), &sizes, pitch, inset, &mut shifts);
 		}
 		Self {
 			para,
@@ -530,7 +535,7 @@ pub enum Sprite {
 
 impl Sprite {
 	/// The sprite `c` draws as, if any.
-	fn of(c: char) -> Option<Self> {
+	pub fn of(c: char) -> Option<Self> {
 		boxdraw::shape(c)
 			.map(Self::Box)
 			.or_else(|| blocks::shape(c).map(Self::Block))
@@ -669,10 +674,15 @@ fn strokes(run: &Run, line: &text::Line, starts: &[usize], pitch: f32) -> Vec<St
 /// One visible row.
 #[derive(Default)]
 pub struct Row {
-	/// The runs it shows (`None`: never drawn).
+	/// The runs it shows, at the columns they are drawn at (`None`: never
+	/// drawn).
 	pub runs: Option<Vec<Run>>,
-	/// Where [`Row::set_from`] read the runs (`None`: set otherwise).
+	/// How they map to the ones read, when right-to-left text moved them.
+	bidi:     Option<Bidi>,
+	/// Where [`Row::set_from_with`] read the runs (`None`: set otherwise).
 	source:   Option<Source>,
+	/// How the row reorders its runs, when last set.
+	mode:     RowMode,
 	/// The runs shaped at the current metrics (one per run).
 	shaped:   Option<Vec<Shaped>>,
 	/// A shaped prompt bar's block backgrounds, drawn under its runs in
@@ -691,27 +701,52 @@ pub struct Source {
 	pub abs:   u64,
 }
 
+/// How a row shows right-to-left text when set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowMode {
+	/// Whether the row reorders its runs into reading order.
+	pub reorder:     bool,
+	/// The shell input line's start column, whose prompt reads left to
+	/// right (`None`: no input line).
+	pub input_start: Option<u16>,
+}
+
+impl Default for RowMode {
+	fn default() -> Self {
+		Self { reorder: true, input_start: None }
+	}
+}
+
 impl Row {
 	/// Shows nothing (a surface anchor or a row outside the content); false
 	/// when it already showed nothing.
 	pub fn clear(&mut self) -> bool {
 		self.source = None;
+		self.mode = RowMode::default();
 		if self.runs.as_ref().is_some_and(Vec::is_empty) && self.plates.strips.is_empty() {
 			return false;
 		}
 		self.plates = Plates::default();
 		self.runs = Some(Vec::new());
+		self.bidi = None;
 		self.shaped = None;
 		true
 	}
 
-	/// [`Row::set`] with the runs `read` returns, called only when `source`
-	/// is not where the runs shown were read: false when they are unchanged.
-	pub fn set_from(&mut self, source: Source, read: impl FnOnce() -> Vec<Run>) -> bool {
-		if self.source == Some(source) {
+	/// [`Row::set_with`] with the runs `read` returns, called only when
+	/// `source` is not where the runs shown were read or `mode` changed: false
+	/// when they are unchanged.
+	pub fn set_from_with(
+		&mut self,
+		source: Source,
+		mode: RowMode,
+		fixed: &[bool],
+		read: impl FnOnce() -> Vec<Run>,
+	) -> bool {
+		if self.source == Some(source) && self.mode == mode {
 			return false;
 		}
-		let changed = self.set(read());
+		let changed = self.set_with(read(), mode, fixed);
 		self.source = Some(source);
 		changed
 	}
@@ -720,15 +755,103 @@ impl Row {
 	/// backgrounds) over `plates`; false when both are unchanged.
 	pub fn set_shaped(&mut self, runs: Vec<Run>, plates: Plates) -> bool {
 		let moved = self.plates != plates;
+		let force = self.plates.strips.is_empty() != plates.strips.is_empty();
 		self.plates = plates;
-		self.set_runs(runs) | moved
+		self.set_runs_with(runs, RowMode::default(), &[], force) | moved
 	}
 
 	/// Shows `runs`, dropping the shaping; false when they are unchanged.
 	pub fn set(&mut self, runs: Vec<Run>) -> bool {
 		let moved = !self.plates.strips.is_empty();
+		let force = moved;
 		self.plates = Plates::default();
-		self.set_runs(runs) | moved
+		self.set_runs_with(runs, RowMode::default(), &[], force) | moved
+	}
+
+	/// [`Row::set`] with `mode` and the columns marked in `fixed` (OSC 66
+	/// continuation columns).
+	pub fn set_with(&mut self, runs: Vec<Run>, mode: RowMode, fixed: &[bool]) -> bool {
+		let moved = !self.plates.strips.is_empty();
+		let force = moved;
+		self.plates = Plates::default();
+		self.set_runs_with(runs, mode, fixed, force) | moved
+	}
+
+	/// The runs in logical order, as they were set.
+	pub fn logical_runs(&self) -> Option<&[Run]> {
+		match &self.bidi {
+			Some(bidi) => Some(&bidi.runs),
+			None => self.runs.as_deref(),
+		}
+	}
+
+	/// The column logical column `col` is drawn at.
+	pub fn shown(&self, col: u16) -> u16 {
+		self.bidi.as_ref().map_or(col, |bidi| bidi.shown(col))
+	}
+
+	/// The stretches of columns (first, count) the `cols` from logical column
+	/// `col` on are drawn at, left to right: several where text of the other
+	/// direction lies between them.
+	pub fn spans(&self, col: u16, cols: u16) -> Vec<(u16, u16)> {
+		match &self.bidi {
+			Some(bidi) => bidi.spans(col, cols),
+			None => vec![(col, cols)],
+		}
+	}
+
+	/// Whether the text drawn at column `col` reads right to left.
+	pub fn reads_rtl(&self, col: u16) -> bool {
+		let (Some(bidi), Some(runs)) = (&self.bidi, &self.runs) else {
+			return false;
+		};
+		bidi.reads_rtl(runs, col)
+	}
+
+	/// Whether the ink at column `col` is a word's rather than its cell's
+	/// alone ([`in_word`]); so is all right-to-left text, whose letters take
+	/// their joined forms from the ones beside them.
+	pub fn in_word(&self, col: u16) -> bool {
+		self.reads_rtl(col) || self.runs.as_deref().is_some_and(|runs| in_word(runs, col))
+	}
+
+	/// The logical column drawn at column `col`.
+	pub fn logical(&self, col: u16) -> u16 {
+		self.bidi.as_ref().map_or(col, |bidi| bidi.logical(col))
+	}
+
+	/// The drawn column of insertion boundary `col` within a composition
+	/// starting at logical column `start`: the leading edge of an RTL cell
+	/// before it, otherwise the trailing edge of the previous cell (or the
+	/// first cell when at `start`).
+	pub fn caret(&self, start: u16, col: u16) -> u16 {
+		if self.bidi.is_none() {
+			return col;
+		}
+		let width = |at: u16| {
+			self
+				.logical_runs()
+				.and_then(|runs| run_at(runs, at))
+				.and_then(char_cols)
+				.unwrap_or(1)
+		};
+		if col <= start {
+			let shown = self.shown(start);
+			if self.reads_rtl(shown) {
+				shown.saturating_add(width(start))
+			} else {
+				shown
+			}
+		} else {
+			let prev = col - 1;
+			let shown = self.shown(prev);
+			if self.reads_rtl(shown) {
+				shown
+			} else {
+				// `prev` is its cell's last column.
+				shown.saturating_add(1)
+			}
+		}
 	}
 
 	/// The shaped prompt bar's plates it draws (none on other rows).
@@ -737,18 +860,37 @@ impl Row {
 		&self.plates
 	}
 
-	/// [`Row::set`] keeping the plates.
-	fn set_runs(&mut self, mut runs: Vec<Run>) -> bool {
+	/// [`Row::set`] keeping the plates; `force` re-decides what it shows even
+	/// when its logical runs are unchanged (plates appeared or went away).
+	fn set_runs_with(
+		&mut self,
+		mut runs: Vec<Run>,
+		mode: RowMode,
+		fixed: &[bool],
+		force: bool,
+	) -> bool {
 		self.source = None;
 		for run in &mut runs {
 			if run.text.contains(PLACEHOLDER_CHAR) {
 				blank_placeholders(run);
 			}
 		}
-		if self.runs.as_ref() == Some(&runs) {
+		let same = self.logical_runs() == Some(runs.as_slice()) && self.mode == mode;
+		if same && !force {
 			return false;
 		}
-		self.runs = Some(runs);
+		// A shaped bar's blocks stay under its text.
+		let (runs, bidi) = if self.plates.strips.is_empty() && mode.reorder {
+			if fixed.is_empty() && mode.input_start.is_none() {
+				bidi::reorder(runs)
+			} else {
+				bidi::reorder_with(runs, fixed, mode.input_start)
+			}
+		} else {
+			(runs, None)
+		};
+		self.mode = mode;
+		(self.runs, self.bidi) = (Some(runs), bidi);
 		self.shaped = None;
 		true
 	}
@@ -885,7 +1027,8 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 	}
 	let scale = cx.scale;
 	let snap = |v: f32| (v * scale).round() / scale;
-	// Cells hold text in logical order: no bidi reordering on the grid.
+	// The runs are in drawn order already: only those marked right to left
+	// are laid out that way.
 	let para = ParagraphStyle {
 		white_space: WhiteSpace::Pre,
 		direction: text::Direction::LtrOverride,
@@ -912,7 +1055,18 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 	} = frame;
 	let origin = Vec2::new(ox, oy);
 	draw_pictures(cx, pictures, Layer::UnderCells, origin);
-	let hit = *hit;
+	// The current match's stretches on the row it is on.
+	let hit = hit.map(|(r, col, cols)| {
+		let row = usize::from(r);
+		let spans = rows
+			.get(row)
+			.map_or_else(|| vec![(col, cols)], |row| row.spans(col, cols));
+		(row, spans)
+	});
+	let hits = |r: usize| match &hit {
+		Some((row, spans)) if *row == r => spans.as_slice(),
+		_ => &[],
+	};
 	let grid_bg = inks.tone(crate::look::Tone::Bg).to_rgba8().rgb();
 	let window_h = cx.doc.viewport.h.max(1.0);
 	#[expect(clippy::cast_precision_loss, reason = "row index of a visible grid")]
@@ -998,7 +1152,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 			};
 			cx.scene.fill(rect, radii, &gfx::Paint::Solid(fill));
 		}
-		if let Some((_, col, cols)) = hit.filter(|h| usize::from(h.0) == r) {
+		for &(col, cols) in hits(r) {
 			let rect = gfx::Rect::new(ox + f32::from(col) * m.w, top, f32::from(cols) * m.w, m.h);
 			cx.scene
 				.fill(rect, gfx::Radii::all(MARK_RADIUS), &gfx::Paint::Solid(inks.hit));
@@ -1039,6 +1193,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		let Some(runs) = &row.runs else {
 			continue;
 		};
+		let bidi = row.bidi.as_ref();
 		let top = oy + row_down(r);
 		let plates = &row.plates;
 		let keep = kept(plates);
@@ -1054,14 +1209,20 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 			}
 			s
 		};
+		let rtl = |i: usize| bidi.is_some_and(|bidi| bidi.rtl[i]);
+		let spans = |col, cols| bidi.map_or_else(|| vec![(col, cols)], |bidi| bidi.spans(col, cols));
 		let shapes = row.shaped.get_or_insert_with(|| {
 			looks
 				.iter()
 				.enumerate()
 				.map(|(i, look)| {
-					let whole = Whole::new(runs, i);
+					let whole = Whole::new(runs, i, bidi);
 					let style = run_style(look.attrs, whole.run.multicell);
 					let item = InlineItem::Text { text: whole.run.text.clone(), style, span: 0 };
+					let mut para = para.clone();
+					if rtl(i) {
+						para.direction = text::Direction::Rtl;
+					}
 					let laid = text::layout(cx.fonts, &[item], None, &para);
 					// Ink a device pixel over its cell keeps its size, italic
 					// ink up to half a cell (its slant), as kitty keeps them.
@@ -1072,7 +1233,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 					} else {
 						1.0 / scale
 					};
-					Shaped::new(whole, laid, cx.fonts, m, tolerance, starts)
+					Shaped::new(whole, rtl(i), laid, cx.fonts, m, tolerance, starts)
 				})
 				.collect()
 		});
@@ -1109,9 +1270,10 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 			// reads in dark ink in both themes, as Apple's find indicator.
 			// (Marks split runs at a match's edges, so a run is in or out.)
 			let own = fg;
-			if hit.is_some_and(|(hr, c, n)| {
-				usize::from(hr) == r && run.col >= c && run.col + run.cols <= c + n
-			}) {
+			if hits(r)
+				.iter()
+				.any(|&(c, n)| run.col >= c && run.col + run.cols <= c + n)
+			{
 				fg = Rgba::from(HIT_INK);
 			}
 			let hidden =
@@ -1133,23 +1295,28 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 					);
 					cx.scene.push_clip(box_rect, gfx::Radii::ZERO);
 				}
-				let found = hit.filter(|h| usize::from(h.0) == r && run.text.contains(joins));
-				if let Some((_, col, cols)) = found {
+				let found = hits(r);
+				if !found.is_empty() && run.text.contains(joins) {
 					// Letters that join may lie across the match's edges: dark on
 					// its plate only.
 					let x = |col: u16| snap(ox + f32::from(col) * m.w);
 					let end = runs.last().map_or_default(|last| last.col + last.cols);
-					let edges = [ox - m.w, x(col), x(col + cols), x(end + 1)];
 					let block_h = run
 						.multicell
 						.map_or(m.h, |b| f32::from(b.cells_high()) * m.h);
-					for (i, ink) in [own, Rgba::from(HIT_INK), own].into_iter().enumerate() {
-						let w = edges[i + 1] - edges[i];
-						let part = gfx::Rect::new(edges[i], top - m.h, w, block_h + m.h * 2.0);
+					let mut part = |from: f32, to: f32, ink: Rgba| {
+						let part = gfx::Rect::new(from, top - m.h, to - from, block_h + m.h * 2.0);
 						cx.scene.push_clip(part, gfx::Radii::ZERO);
 						cx.scene.glyphs(&shaped.glyphs, &gfx::Paint::Solid(ink));
 						cx.scene.pop_clip();
+					};
+					let mut at = ox - m.w;
+					for &(col, cols) in found {
+						part(at, x(col), own);
+						at = x(col + cols);
+						part(x(col), at, Rgba::from(HIT_INK));
 					}
+					part(at, x(end + 1), own);
 				} else {
 					cx.scene.glyphs(&shaped.glyphs, &gfx::Paint::Solid(fg));
 				}
@@ -1202,7 +1369,11 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		}
 		// The host's link underlines on this row (a ⌘-hovered path), in
 		// `--tv-link`, skipping descenders as the DOM's `skip-ink: auto`.
-		for &(_, col, cols) in links.iter().filter(|l| usize::from(l.0) == r) {
+		let linked = links
+			.iter()
+			.filter(|l| usize::from(l.0) == r)
+			.flat_map(|&(_, col, cols)| spans(col, cols));
+		for (col, cols) in linked {
 			for (run, shaped) in runs.iter().zip(shapes.iter()) {
 				let (s, e) = (run.col.max(col), (run.col + run.cols).min(col + cols));
 				if s >= e {
@@ -1231,6 +1402,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		// The extra cursors on this row, over its cells; a covering one shows
 		// the character under it in its ink, as the cursor does.
 		for &(_, col, shape) in extra_cursors.iter().filter(|c| usize::from(c.0) == r) {
+			let col = bidi.map_or(col, |bidi| bidi.shown(col));
 			let under_cursor = runs
 				.iter()
 				.zip(&*looks)
@@ -1268,7 +1440,9 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 			// A joined word or sized block: recolor only the ink inside the
 			// cursor.
 			if shape.covers()
-				&& (under_cursor.is_some_and(|((run, _), _)| sized_ink(run)) || in_word(runs, col))
+				&& (under_cursor.is_some_and(|((run, _), _)| sized_ink(run))
+					|| bidi.is_some_and(|bidi| bidi.reads_rtl(runs, col))
+					|| in_word(runs, col))
 			{
 				cx.scene.push_clip(rect, shape.radii(rect));
 				for shaped in shapes.iter().filter(|shaped| shaped.reaches(col)) {
@@ -1378,7 +1552,7 @@ struct Whole<'a> {
 
 impl<'a> Whole<'a> {
 	/// Run `i` of a row's `runs`.
-	fn new(runs: &'a [Run], i: usize) -> Self {
+	fn new(runs: &'a [Run], i: usize, bidi: Option<&Bidi>) -> Self {
 		let run = &runs[i];
 		let end = run.col + run.cols;
 		let (mut from, mut to) = (run.col, end);
@@ -1421,6 +1595,95 @@ impl<'a> Whole<'a> {
 				after = u16::from(blank && alike(to));
 			}
 		}
+		// A right-to-left run split from its block (a change of color, a
+		// selection, a mark) shapes with the whole block: its letters keep
+		// their joined forms and the font's positioning, and it draws its own
+		// cells.
+		let rtl = bidi.is_some_and(|bidi| bidi.rtl.get(i).copied().unwrap_or(false));
+		if rtl
+			&& run.multicell.is_none()
+			&& let Some(width) = char_cols(run)
+		{
+			let same = |j: usize| {
+				bidi.is_some_and(|bidi| bidi.rtl.get(j).copied().unwrap_or(false))
+					&& char_cols(&runs[j]) == Some(width)
+			};
+			let block =
+				|start: usize, stop: usize| runs[stop - 1].col + runs[stop - 1].cols - runs[start].col;
+			let mut start = i;
+			let mut stop = i + 1;
+			while start > 0
+				&& same(start - 1)
+				&& runs[start - 1].multicell.is_none()
+				&& runs[start - 1].col + runs[start - 1].cols == runs[start].col
+				&& block(start - 1, stop) <= LONGEST
+			{
+				start -= 1;
+			}
+			while stop < runs.len()
+				&& same(stop)
+				&& runs[stop].multicell.is_none()
+				&& runs[stop - 1].col + runs[stop - 1].cols == runs[stop].col
+				&& block(start, stop + 1) <= LONGEST
+			{
+				stop += 1;
+			}
+			if stop - start > 1 {
+				let mut text = String::new();
+				let mut clusters = Vec::new();
+				let mut own = 0..0;
+				let mut prev_lam = false;
+				let mut starts = Vec::new();
+				let mut edge = Vec::new();
+				// `piece` puts a ZWJ on each side of a cut between cells that
+				// join. Drop only that joiner where the block merges its two
+				// sides back together; a program's own ZWJ stays. A joiner at
+				// the block's outer edge (including a `LONGEST` cut) stays so
+				// the shaper keeps the neighboring join.
+				let mut prev_last = None;
+				for j in (start..stop).rev() {
+					let cur = &runs[j];
+					cell_starts(cur, &mut starts);
+					let count = starts.len();
+					if j == i {
+						own.start = text.len();
+					}
+					let first_piece = edge_cell(cur, &mut edge, true);
+					let last_piece = edge_cell(cur, &mut edge, false);
+					let first_joined =
+						j + 1 < stop && prev_last.is_some_and(|prev| bidi::joins(prev, first_piece));
+					let last_joined =
+						j > start && bidi::joins(last_piece, edge_cell(&runs[j - 1], &mut edge, true));
+					for (k, &from) in starts.iter().enumerate() {
+						let to = starts.get(k + 1).copied().unwrap_or(cur.text.len());
+						let mut cell = &cur.text[from..to];
+						if k == 0 && first_joined {
+							cell = cell.strip_prefix('\u{200d}').unwrap_or(cell);
+						}
+						if k + 1 == count && last_joined {
+							cell = cell.strip_suffix('\u{200d}').unwrap_or(cell);
+						}
+						if prev_lam
+							&& cell.starts_with(['ا', 'آ', 'أ', 'إ'])
+							&& !text.ends_with('\u{200d}')
+						{
+							text.push('\u{200d}');
+						}
+						clusters.push(u32::try_from(text.len()).unwrap_or(u32::MAX));
+						text.push_str(cell);
+						prev_lam = cell.starts_with('ل');
+					}
+					prev_last = Some(last_piece);
+					if j == i {
+						own.end = text.len();
+					}
+				}
+				let col = runs[start].col;
+				let stop_col = runs[stop - 1].col + runs[stop - 1].cols;
+				let run = bidi::remade(run, text, clusters, col, stop_col - col);
+				return Self { run: Cow::Owned(run), own, after };
+			}
+		}
 		if (from, to) == (run.col, end) {
 			return Self { run: Cow::Borrowed(run), own: 0..run.text.len(), after };
 		}
@@ -1437,8 +1700,18 @@ impl<'a> Whole<'a> {
 				own.end = text.len();
 			}
 		}
-		let run = Run { text, clusters, col: from, cols: to - from, ..run.clone() };
+		let run = bidi::remade(run, text, clusters, from, to - from);
 		Self { run: Cow::Owned(run), own, after }
+	}
+}
+
+/// The text of the first or last character cell of `run`.
+fn edge_cell<'a>(run: &'a Run, starts: &mut Vec<usize>, first: bool) -> &'a str {
+	cell_starts(run, starts);
+	if first {
+		&run.text[..starts.get(1).copied().unwrap_or(run.text.len())]
+	} else {
+		&run.text[starts.last().copied().unwrap_or(0)..]
 	}
 }
 
@@ -1457,9 +1730,42 @@ fn join(text: &str, starts: &mut [usize]) {
 	}
 }
 
+/// Which cell of a run, counted from its left edge, each glyph starts in.
+struct Slots<'a> {
+	/// Where each cell starts in the run's text (byte offsets).
+	starts: &'a [usize],
+	rtl:    bool,
+	/// The cell of the glyph before.
+	last:   Option<usize>,
+}
+
+impl<'a> Slots<'a> {
+	const fn new(starts: &'a [usize], rtl: bool) -> Self {
+		Self { starts, rtl, last: None }
+	}
+
+	/// The slot starting at the glyph of `cluster`, the next in visual order;
+	/// `None` while the one before goes on. A right-to-left run's first glyph
+	/// is its last cell's, and a ligature reaches left to the cell after it.
+	fn enter(&mut self, cluster: u32) -> Option<usize> {
+		let cell = self
+			.starts
+			.partition_point(|&s| s <= cluster as usize)
+			.saturating_sub(1);
+		let last = self.last.replace(cell);
+		(last != Some(cell)).then(|| {
+			if self.rtl {
+				self.starts.len() - last.unwrap_or(self.starts.len())
+			} else {
+				cell
+			}
+		})
+	}
+}
+
 /// Fills `shifts` with how far each glyph of `line` (in order) moves from its
-/// shaped x to sit on its run's character cells, `pitch` px wide, which
-/// start at bytes `starts` of the text: a cell's glyphs start `inset` px
+/// shaped x to sit on its run's character cells, `pitch` px wide, in
+/// `slots`: a cell's glyphs start `inset` px
 /// right of the cell's left edge whatever the shaper's advances, as far apart
 /// as they are shaped at the cell's size (`sizes`, from [`fit`]). Without an
 /// `inset` (wide characters) a cell's glyphs narrower than the cell are
@@ -1467,7 +1773,7 @@ fn join(text: &str, starts: &mut [usize]) {
 /// of the grid font's cells); wider ones keep to its left edge.
 fn pin(
 	line: &text::Line,
-	starts: &[usize],
+	mut slots: Slots<'_>,
 	sizes: &[f32],
 	pitch: f32,
 	inset: Option<f32>,
@@ -1493,10 +1799,7 @@ fn pin(
 	// index in `shifts`.
 	let mut open: Option<(usize, f32, usize)> = None;
 	for g in line.runs.iter().flat_map(|grun| &grun.glyphs) {
-		let cell = starts
-			.partition_point(|&s| s <= g.cluster as usize)
-			.saturating_sub(1);
-		if open.is_none_or(|(c, ..)| c != cell) {
+		if let Some(cell) = slots.enter(g.cluster) {
 			if let Some(done) = open {
 				settle(shifts, done, g.x);
 			}
@@ -1517,6 +1820,8 @@ struct Room<'a> {
 	text:      &'a str,
 	/// Where each cell starts in `text` (byte offsets), as [`pin`] takes them.
 	starts:    &'a [usize],
+	/// Whether the run reads right to left.
+	rtl:       bool,
 	/// The width (px) a cell's ink may take ([`Metrics::room`]).
 	pitch:     f32,
 	/// The width (px) of a cell's columns, which a word is sized by: what each
@@ -1533,6 +1838,9 @@ impl Room<'_> {
 	/// Whether cell `cell` of the run (one past its last: the column after
 	/// it) is blank, room an overflowing cell before it may draw into.
 	fn blank(&self, cell: usize) -> bool {
+		if self.rtl {
+			return false;
+		}
 		match self.starts.get(cell) {
 			Some(&from) => {
 				let to = self
@@ -1584,14 +1892,11 @@ fn fit(fonts: &mut text::FontSystem, line: &text::Line, room: &Room<'_>, sizes: 
 	// puts the cell's first glyph) and where its glyphs start in `sizes`,
 	// and that pen.
 	let mut open: Option<(usize, f32, usize)> = None;
+	let mut slots = Slots::new(room.starts, room.rtl);
 	let mut pen = 0.0f32;
 	for grun in &line.runs {
 		for g in &grun.glyphs {
-			let cell = room
-				.starts
-				.partition_point(|&s| s <= g.cluster as usize)
-				.saturating_sub(1);
-			if open.is_none_or(|(c, ..)| c != cell) {
+			if let Some(cell) = slots.enter(g.cluster) {
 				if let Some(done) = open {
 					settle(sizes, done, cell);
 				}
@@ -1629,7 +1934,7 @@ pub fn cell_fit(
 	};
 	let item = InlineItem::Text { text: text.to_owned(), style, span: 0 };
 	let laid = text::layout(fonts, &[item], None, &para);
-	let room = Room { text, starts: &[0], pitch, columns: pitch, tolerance, after: 0 };
+	let room = Room { text, starts: &[0], rtl: false, pitch, columns: pitch, tolerance, after: 0 };
 	let mut sizes = Vec::new();
 	fit(fonts, laid.lines.first()?, &room, &mut sizes);
 	sizes.first().copied().filter(|&f| f < 1.0)
@@ -1816,7 +2121,7 @@ mod tests {
 			.runs
 			.push(GlyphRun { glyphs: glyphs.into(), width: end, ..GlyphRun::default() });
 		let mut shifts = Vec::new();
-		pin(&line, starts, &[], pitch, inset, &mut shifts);
+		pin(&line, Slots::new(starts, false), &[], pitch, inset, &mut shifts);
 		line.runs[0]
 			.glyphs
 			.iter()
@@ -1884,9 +2189,28 @@ mod tests {
 
 	/// The first of a row's `runs` as it draws on cells `m`.
 	fn drawn(fonts: &mut FontSystem, runs: &[Run], m: Metrics) -> Shaped {
-		let whole = Whole::new(runs, 0);
+		let whole = Whole::new(runs, 0, None);
 		let para = set(fonts, &whole.run.text, 1000.0);
-		let mut shaped = Shaped::new(whole, para, fonts, m, 1.0, &mut Vec::new());
+		let mut shaped = Shaped::new(whole, false, para, fonts, m, 1.0, &mut Vec::new());
+		let snapping = text::TextSnap::default();
+		shaped.place(fonts, (0.0, 0.0), GlyphMask::default(), snapping, 1.0);
+		shaped
+	}
+
+	/// `whole` shaped as a row run, right to left when `rtl`.
+	fn shaped_whole(fonts: &mut FontSystem, whole: Whole<'_>, rtl: bool, m: Metrics) -> Shaped {
+		let style = TextStyle { size: 1000.0, ..TextStyle::default() };
+		let item = InlineItem::Text { text: whole.run.text.clone(), style, span: 0 };
+		let mut para = ParagraphStyle {
+			white_space: WhiteSpace::Pre,
+			direction: text::Direction::LtrOverride,
+			..ParagraphStyle::default()
+		};
+		if rtl {
+			para.direction = text::Direction::Rtl;
+		}
+		let laid = text::layout(fonts, &[item], None, &para);
+		let mut shaped = Shaped::new(whole, rtl, laid, fonts, m, 1.0, &mut Vec::new());
 		let snapping = text::TextSnap::default();
 		shaped.place(fonts, (0.0, 0.0), GlyphMask::default(), snapping, 1.0);
 		shaped
@@ -1991,7 +2315,7 @@ mod tests {
 			}
 			let runs = screen.runs(0);
 			assert_eq!(runs.len(), usize::from(letters));
-			let cols = |i| Whole::new(&runs, i).run.cols;
+			let cols = |i| Whole::new(&runs, i, None).run.cols;
 			(0..runs.len()).map(cols).max().unwrap_or(0)
 		};
 		assert_eq!(shaped(20), 20);
@@ -2025,8 +2349,15 @@ mod tests {
 		// blank columns after it.
 		let sizes = |fonts: &mut FontSystem, para: &Paragraph, text: &str, after: u16| {
 			let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-			let room =
-				Room { text, starts: &starts, pitch: CELL, columns: CELL, tolerance: 0.5, after };
+			let room = Room {
+				text,
+				starts: &starts,
+				rtl: false,
+				pitch: CELL,
+				columns: CELL,
+				tolerance: 0.5,
+				after,
+			};
 			let mut sizes = Vec::new();
 			fit(fonts, &para.lines[0], &room, &mut sizes);
 			sizes
@@ -2115,7 +2446,9 @@ mod tests {
 		frame.rows.resize_with(4, Row::default);
 		// Absolute lines 10..14: row r shows abs r + 10, stamp abs + 10.
 		for (r, row) in (10..).zip(&mut frame.rows) {
-			row.set_from(Source { stamp: r + 10, abs: r }, || runs(&r.to_string()));
+			row.set_from_with(Source { stamp: r + 10, abs: r }, RowMode::default(), &[], || {
+				runs(&r.to_string())
+			});
 		}
 		// Mismatched stamps at the top move nothing.
 		assert!(!frame.align(11, |_| 999));
@@ -2130,10 +2463,11 @@ mod tests {
 		// The rows shifted up keep their cached runs; only the bottom is read.
 		for (r, row) in (11..).zip(&mut frame.rows) {
 			let kept = r < 14;
-			let read = row.set_from(Source { stamp: r + 10, abs: r }, || {
-				assert!(!kept, "abs line {r} is read again");
-				runs(&r.to_string())
-			});
+			let read =
+				row.set_from_with(Source { stamp: r + 10, abs: r }, RowMode::default(), &[], || {
+					assert!(!kept, "abs line {r} is read again");
+					runs(&r.to_string())
+				});
 			assert_eq!(read, !kept);
 		}
 		// Back where it was: the rows move down again.
@@ -2342,13 +2676,13 @@ mod tests {
 				italic,
 				..TextStyle::default()
 			};
-			let whole = Whole::new(&runs, 0);
+			let whole = Whole::new(&runs, 0, None);
 			let item = InlineItem::Text { text: whole.run.text.clone(), style, span: 0 };
 			let para = text::layout(fonts, &[item], None, &ParagraphStyle {
 				white_space: WhiteSpace::Pre,
 				..ParagraphStyle::default()
 			});
-			let mut s = Shaped::new(whole, para, fonts, LARGE, 1.0, &mut Vec::new());
+			let mut s = Shaped::new(whole, false, para, fonts, LARGE, 1.0, &mut Vec::new());
 			s.place(fonts, (0.0, 0.0), GlyphMask::default(), text::TextSnap::default(), 1.0);
 			(block, s)
 		};
@@ -2414,5 +2748,189 @@ mod tests {
 				.collect::<Vec<_>>(),
 			[(0, "L"), (3, "R")]
 		);
+	}
+
+	/// A shaped bar's plates table with one strip.
+	fn one_strip() -> Plates {
+		shape::Plates {
+			strips: vec![shape::Strip {
+				col:      0,
+				cols:     1,
+				mirrored: false,
+				blocks:   Vec::new(),
+			}],
+			..shape::Plates::default()
+		}
+	}
+
+	#[test]
+	fn whole_merges_runs_only_of_the_same_width() {
+		for input in ["א🙂ב", "\x1b[31mא\x1b[32m🙂\x1b[33mב"] {
+			let mut screen = stencil_term::Screen::new(10, 1);
+			screen.feed(input.as_bytes());
+			let (runs, bidi) = bidi::reorder(screen.runs(0));
+			let bidi = bidi.expect("a right-to-left row");
+			assert!(runs.iter().any(|run| run.cols == 2), "{input}: a wide run");
+			for i in 0..runs.len() {
+				let whole = Whole::new(&runs, i, Some(&bidi));
+				assert!(
+					char_cols(&whole.run).is_some(),
+					"{input}: run {i} merged across widths: {:?}",
+					whole.run
+				);
+				assert_eq!(whole.run.cols, runs[i].cols, "{input}: run {i} merged across widths");
+				assert_eq!(whole.run.text, runs[i].text, "{input}: run {i}");
+			}
+		}
+	}
+
+	#[test]
+	fn whole_merges_at_most_a_longest_block() {
+		let mut screen = stencil_term::Screen::new(80, 1);
+		for color in 0..80 {
+			screen.feed(format!("\x1b[38;5;{}mب", 16 + color % 200).as_bytes());
+		}
+		let (runs, bidi) = bidi::reorder(screen.runs(0));
+		let bidi = bidi.expect("a right-to-left row");
+		assert_eq!(runs.len(), 80);
+		for i in 0..runs.len() {
+			let whole = Whole::new(&runs, i, Some(&bidi));
+			assert!(whole.run.cols <= LONGEST, "run {i} merged {} columns", whole.run.cols);
+			assert_eq!(char_cols(&whole.run), Some(1), "run {i} holds one cell per column");
+			assert_eq!(
+				whole.run.text.chars().filter(|&c| c != '\u{200d}').count(),
+				usize::from(whole.run.cols),
+				"run {i} holds one letter per column"
+			);
+		}
+		// Run 63's capped block (columns 0..64) has its logical neighbor in
+		// column 64 outside the cap: the cut's joiner stays once.
+		let whole = Whole::new(&runs, 63, Some(&bidi));
+		assert!(whole.run.text.starts_with('\u{200d}'));
+		assert_eq!(whole.run.text.matches('\u{200d}').count(), 1);
+	}
+
+	#[test]
+	fn clearing_the_plates_with_set_shaped_reorders_the_row() {
+		let mut screen = stencil_term::Screen::new(10, 1);
+		screen.feed("אב".as_bytes());
+		let runs = screen.runs(0);
+		let mut row = Row::default();
+		assert!(row.set_shaped(runs.clone(), one_strip()));
+		assert!(row.bidi.is_none(), "a shaped bar keeps logical order");
+		assert_eq!(row.shown(0), 0);
+		// The same runs with the plates gone: the row reorders though the
+		// runs did not change.
+		assert!(row.set_shaped(runs.clone(), Plates::default()));
+		assert!(row.plates().strips.is_empty());
+		assert_eq!(row.logical_runs(), Some(runs.as_slice()));
+		assert_eq!(row.shown(0), 1);
+		assert_eq!(row.shown(1), 0);
+		assert!(row.reads_rtl(0));
+	}
+
+	#[test]
+	fn force_redecides_bidi_after_blanking_placeholders() {
+		let mut screen = stencil_term::Screen::new(10, 1);
+		screen.feed("אב\u{10eeee}".as_bytes());
+		let raw = screen.runs(0);
+		assert!(raw.iter().any(|run| run.text.contains(PLACEHOLDER_CHAR)));
+		// Plates appearing drop the reordering, though the runs match the
+		// row's once the placeholders are blanked.
+		let mut row = Row::default();
+		assert!(row.set(raw.clone()));
+		assert!(row.bidi.is_some());
+		assert_eq!(row.shown(0), 1);
+		assert!(row.set_shaped(raw.clone(), one_strip()));
+		assert!(row.bidi.is_none(), "a shaped bar keeps logical order");
+		assert_eq!(row.shown(0), 0);
+		// And plates clearing bring it back, again on runs holding their
+		// placeholders.
+		assert!(row.set(raw));
+		assert!(row.bidi.is_some());
+		assert_eq!(row.shown(0), 1);
+	}
+
+	#[test]
+	fn whole_keeps_a_programs_zwj_at_an_unjoined_boundary() {
+		let mut screen = stencil_term::Screen::new(10, 1);
+		screen.feed("\x1b[31mب\u{200d}\x1b[32m؟".as_bytes());
+		let (runs, bidi) = bidi::reorder(screen.runs(0));
+		let bidi = bidi.expect("a right-to-left row");
+		assert_eq!(runs.len(), 2);
+		for i in 0..runs.len() {
+			let whole = Whole::new(&runs, i, Some(&bidi));
+			assert_eq!(whole.run.text, "ب\u{200d}؟", "run {i}");
+			assert!(char_cols(&whole.run).is_some(), "run {i}");
+		}
+	}
+
+	#[test]
+	fn whole_drops_synthetic_zwj_between_joined_runs() {
+		let mut screen = stencil_term::Screen::new(10, 1);
+		screen.feed("\x1b[31mب\x1b[32mب".as_bytes());
+		let (runs, bidi) = bidi::reorder(screen.runs(0));
+		let bidi = bidi.expect("a right-to-left row");
+		assert_eq!(runs.len(), 2);
+		for i in 0..runs.len() {
+			let whole = Whole::new(&runs, i, Some(&bidi));
+			assert_eq!(whole.run.text, "بب", "run {i}");
+			assert_eq!(whole.run.text.matches('\u{200d}').count(), 0, "run {i}");
+			assert!(char_cols(&whole.run).is_some(), "run {i}");
+		}
+		// A program's own ZWJ beside the synthetic joiner stays once.
+		let mut screen = stencil_term::Screen::new(10, 1);
+		screen.feed("\x1b[31mب\u{200d}\x1b[32mب".as_bytes());
+		let (runs, bidi) = bidi::reorder(screen.runs(0));
+		let bidi = bidi.expect("a right-to-left row");
+		for i in 0..runs.len() {
+			let whole = Whole::new(&runs, i, Some(&bidi));
+			assert_eq!(whole.run.text, "ب\u{200d}ب", "run {i}");
+			assert_eq!(whole.run.text.matches('\u{200d}').count(), 1, "run {i}");
+			assert!(char_cols(&whole.run).is_some(), "run {i}");
+		}
+	}
+
+	#[test]
+	fn whole_merges_colored_lam_alef_with_one_joiner() {
+		for le in ['ا', 'آ', 'أ', 'إ'] {
+			let mut screen = stencil_term::Screen::new(10, 1);
+			screen.feed(format!("ل\x1b[31m{le}").as_bytes());
+			let (runs, bidi) = bidi::reorder(screen.runs(0));
+			let bidi = bidi.expect("a right-to-left row");
+			assert_eq!(runs.len(), 2);
+			for i in 0..runs.len() {
+				let whole = Whole::new(&runs, i, Some(&bidi));
+				assert_eq!(whole.run.text, format!("ل\u{200d}{le}"), "run {i}");
+				assert!(char_cols(&whole.run).is_some(), "run {i}");
+			}
+		}
+	}
+
+	#[test]
+	fn whole_cut_keeps_join_context_at_its_edges() {
+		let mut screen = stencil_term::Screen::new(80, 1);
+		for color in 0..80 {
+			screen.feed(format!("\x1b[38;5;{}mب", 16 + color % 200).as_bytes());
+		}
+		let (runs, bidi) = bidi::reorder(screen.runs(0));
+		let bidi = bidi.expect("a right-to-left row");
+		assert_eq!(runs.len(), 80);
+		let mut plain = stencil_term::Screen::new(80, 1);
+		plain.feed("ب".repeat(80).as_bytes());
+		let plain = bidi::reorder(plain.runs(0)).0;
+		assert_eq!(plain.len(), 1);
+		let mut fonts = FontSystem::new();
+		let reference = shaped_whole(&mut fonts, Whole::new(&plain, 0, None), true, LARGE);
+		let capped = shaped_whole(&mut fonts, Whole::new(&runs, 63, Some(&bidi)), true, LARGE);
+		let in_column = |shaped: &Shaped| {
+			let at = shaped
+				.glyphs
+				.iter()
+				.find(|g| (g.x / LARGE.w).floor() == 63.0)
+				.expect("a glyph in column 63");
+			(at.key.0 >> 16) & 0xffff
+		};
+		assert_eq!(in_column(&reference), in_column(&capped));
 	}
 }

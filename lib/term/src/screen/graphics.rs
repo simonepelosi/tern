@@ -585,6 +585,102 @@ mod tests {
 		assert!(screen.layers().is_empty());
 	}
 
+	/// Where the only image is, and the text of the row it is on (none when it
+	/// is on no row).
+	fn image_row(screen: &mut Screen) -> (i32, String) {
+		let row = screen.layers().pop().expect("a placement").row;
+		let history = &screen.scroll.history;
+		let line = match usize::try_from(row) {
+			Ok(row) => screen.grid.get(row),
+			Err(_) => history
+				.len()
+				.checked_sub(row.unsigned_abs() as usize)
+				.and_then(|at| history.get(at)),
+		};
+		let text: String = line.map_or_default(|line| {
+			line
+				.cells()
+				.iter()
+				.filter(|cell| !cell.is_blank())
+				.map(|cell| cell.ch())
+				.collect()
+		});
+		(row, text)
+	}
+
+	/// 24 full rows below `above` lines of scrollback, an image on `row5`.
+	fn image_among_rows(above: usize) -> Screen {
+		let mut screen = Screen::new(20, 24);
+		screen.set_cell_size(CellSize::new(10, 20));
+		for n in 0..above {
+			screen.feed(format!("old {n}\r\n").as_bytes());
+		}
+		let rows: Vec<String> = (0..24).map(|n| format!("row{n}")).collect();
+		screen.feed(rows.join("\r\n").as_bytes());
+		screen.feed(b"\x1b[6;10H");
+		place(&mut screen, 1);
+		screen.feed(b"\x1b[24;6H");
+		assert_eq!(screen.history_len(), above);
+		screen
+	}
+
+	#[test]
+	fn an_image_stays_on_its_line_as_a_lost_programs_screen_changes_size() {
+		for above in [0, 10] {
+			let mut screen = image_among_rows(above);
+			screen.program_lost();
+			let mut check = |cols, rows, at| {
+				screen.resize_interactive(cols, rows);
+				screen.settle_reflow();
+				assert_eq!(
+					image_row(&mut screen),
+					(at, String::from("row5")),
+					"at {cols}x{rows}, {above} above"
+				);
+			};
+			for (cols, rows, at) in
+				[(20, 18, -1), (20, 24, 5), (20, 18, -1), (30, 24, 5), (25, 12, -7), (20, 24, 5)]
+			{
+				check(cols, rows, at);
+			}
+			// Most rows wrap, and unwrap again.
+			screen.resize(4, 10);
+			assert_eq!(image_row(&mut screen).1, "row5", "{above} above");
+			screen.resize(20, 24);
+			assert_eq!(image_row(&mut screen), (5, String::from("row5")), "{above} above");
+		}
+	}
+
+	#[test]
+	fn an_image_above_a_lost_programs_cleared_screen_stays_on_its_line() {
+		let mut screen = image_among_rows(0);
+		screen.feed(&[b'\n'; 24]);
+		screen.feed(b"\x1b[H\x1b[J");
+		screen.program_lost();
+		for (cols, rows) in [(20, 18), (20, 24), (4, 24), (20, 24)] {
+			screen.resize(cols, rows);
+			assert_eq!(image_row(&mut screen).1, "row5", "at {cols}x{rows}");
+		}
+	}
+
+	#[test]
+	fn an_image_far_up_a_lost_programs_scrollback_stays_on_its_line() {
+		let config = Config { scrollback_lines: 10_000, ..Config::default() };
+		let mut screen = Screen::with_config(20, 5, config);
+		screen.set_cell_size(CellSize::new(10, 20));
+		screen.feed(b"row5");
+		place(&mut screen, 1);
+		for n in 0..2000 {
+			screen.feed(format!("\r\nlong line {n}").as_bytes());
+		}
+		screen.program_lost();
+		for cols in [8, 30, 20] {
+			screen.resize_interactive(cols, 5);
+			screen.settle_reflow();
+			assert_eq!(image_row(&mut screen).1, "row5", "{cols} columns");
+		}
+	}
+
 	#[test]
 	fn erase_display_and_the_hard_reset_drop_images() {
 		let mut screen = screen();

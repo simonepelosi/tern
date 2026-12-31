@@ -68,6 +68,39 @@ impl Pane {
 	}
 }
 
+/// The texts a finger can select in a message follow the message's own part
+/// and slots, though the texts themselves did not change.
+#[test]
+fn a_messages_said_texts_follow_its_part_and_slots() {
+	let mut pane = Pane::new();
+	let text = |id: &str| json!({"id": id, "k": "text", "p": {"text": id}});
+	pane.main(&[
+		json!({"id": "c", "k": "card", "p": {"chatPart": "prompt", "head": "h"}, "c": [
+			text("h"),
+			text("b"),
+			{"id": "l", "k": "text", "p": {"text": "l", "role": "label"}},
+		]}),
+		json!({"id": "n", "k": "col", "c": [text("o")]}),
+	]);
+	let said = |pane: &Pane| {
+		["h", "b", "l", "o"].map(|id| {
+			let el = pane.el(id).expect("drawn");
+			pane.app.ui.has_class(el, "sf-said")
+		})
+	};
+	assert_eq!(said(&pane), [false, true, false, false]);
+	pane.frame(json!([
+		["set", "c", {"chatPart": "note"}],
+		["set", "n", {"chatPart": "reply"}],
+		["set", "l", {"role": null}],
+	]));
+	pane.sync();
+	assert_eq!(said(&pane), [false, false, false, true]);
+	pane.frame(json!([["set", "c", {"chatPart": "prompt"}], ["move", "o", "main", null]]));
+	pane.sync();
+	assert_eq!(said(&pane), [false, true, true, false]);
+}
+
 #[test]
 fn an_action_sends_its_act_and_copy_copies_the_body() {
 	let mut pane = Pane::new();

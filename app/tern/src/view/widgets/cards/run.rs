@@ -123,7 +123,7 @@ impl Card for RunCard {
 	fn read(&mut self, cx: &Cx<'_>) -> bool {
 		let pane = cx.facts.and_then(|f| cx.app.session.pane(f.pane));
 		let Some((pane, term)) = pane
-			.and_then(|p| Some((p, p.term.as_ref()?)))
+			.and_then(|p| Some((p, p.navigable()?)))
 			.filter(|(p, _)| {
 				p.commands.running.is_some() || !p.commands.ran.is_empty() || p.commands.last.is_some()
 			})
@@ -136,7 +136,8 @@ impl Card for RunCard {
 			.lines_pushed()
 			.saturating_sub(screen.history_len() as u64);
 		let reach = |row: Option<u64>| row.filter(|&r| r >= kept);
-		let ready = pane.commands.running.is_none() && pane.exited.is_none();
+		// A lost host's text has no prompt to run a command at.
+		let ready = pane.commands.running.is_none() && pane.exited.is_none() && pane.term.is_some();
 		let shell = self.shell.get_or_insert_with(|| Shell {
 			pane: pane.id,
 			live: None,
@@ -475,7 +476,7 @@ fn interrupt(app: &mut Tern) {
 fn show_output(app: &mut Tern, pane: u64, row: u64) {
 	let Tern { ui, session, stage, .. } = app;
 	let (Some(term), Some(handle)) =
-		(session.pane_mut(pane).and_then(|p| p.term.as_mut()), stage.grid_handle(pane))
+		(session.pane_mut(pane).and_then(Pane::navigable_mut), stage.grid_handle(pane))
 	else {
 		return;
 	};
@@ -503,7 +504,7 @@ fn copy_output(app: &mut Tern) {
 	let text = app
 		.session
 		.focused()
-		.and_then(|p| p.term.as_ref())
+		.and_then(Pane::navigable)
 		.and_then(|t| t.screen().last_command_output())
 		.filter(|t| !t.trim().is_empty());
 	match text {

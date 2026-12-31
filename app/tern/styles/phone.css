@@ -36,10 +36,12 @@
 			align-items: center;
 			gap: 4px;
 			padding: var(--tn-top, 0px) 4px 0 6px;
-			/* the pane's own surface (never darker than it), with iOS's
+			/* the pane's own surface (never darker than it), tinted softly while
+		   its session wears a color (html[data-sc], themes.css), with iOS's
 		   scroll-edge effect: a soft band under the bar fades in as content
 		   scrolls under it (the scroller names --ph-edge below) */
-			background: var(--bg-3);
+			background: var(--tn-sc-bar-solid, var(--bg-3));
+			transition: background-color 0.2s var(--ease);
 			&::after {
 				content: '';
 				position: absolute;
@@ -198,6 +200,8 @@
 			flex: 1000 1 120px;
 			min-width: 120px;
 			min-height: 44px;
+			max-height: 100%;
+			overflow: hidden;
 			display: flex;
 			flex-direction: column;
 			justify-content: center;
@@ -983,6 +987,17 @@
 		}
 		.dw-big .tn-dk {
 			--dk: 40px;
+		}
+		/* a muted tab's crossed bell, after its title */
+		.dw-mute {
+			flex: none;
+			display: grid;
+			place-items: center;
+			color: var(--t3);
+			.ico {
+				width: 16px;
+				height: 16px;
+			}
 		}
 		/* a split tab's pane count, at the caption's end */
 		.dw-np {

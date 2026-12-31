@@ -55,12 +55,58 @@ pub(super) struct Watch {
 	helpers:          HashMap<u64, Helper>,
 	/// Panes a tmux client runs in, by pane.
 	hosts:            HashMap<u64, Host>,
+	/// The looks for the panes' tmux clients.
+	#[cfg(windows)]
+	pub(super) looks: Looks,
 	/// The next helper's id.
 	next_helper:      u64,
 	/// Pane ids left for mirrors (a block of the daemon's own).
 	ids:              Range<u64>,
 	/// Panes a `tmux -CC` client runs in, in control mode, by pane.
 	pub(super) gates: HashMap<u64, super::cc::Gateway>,
+}
+
+/// The looks for the panes' tmux clients ([`Note::TmuxClients`]), one at a
+/// time. Each takes a snapshot of the system's processes, so none is due
+/// while nothing can have changed.
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct Looks {
+	/// When the one that is out started.
+	out:   Option<Instant>,
+	/// When the last one that saw the system's processes started.
+	since: Option<Instant>,
+	/// That one found a client.
+	found: bool,
+}
+
+#[cfg(windows)]
+impl Looks {
+	/// Whether to look now, the panes having last written at `wrote`. A
+	/// client writes to its pane as it attaches; one that is there is looked
+	/// for each time, to ask its server where it is and to see it leave.
+	pub(super) fn due(&self, mut wrote: impl Iterator<Item = Instant>) -> bool {
+		self.out.is_none()
+			&& (self.found
+				|| self
+					.since
+					.is_none_or(|since| wrote.any(|wrote| wrote >= since)))
+	}
+
+	/// One starts at `now`.
+	pub(super) const fn start(&mut self, now: Instant) {
+		self.out = Some(now);
+	}
+
+	/// The one that is out ended: whether it found a client, `None` when it
+	/// could not see the system's processes.
+	pub(super) fn end(&mut self, found: Option<bool>) {
+		let started = self.out.take();
+		if let Some(found) = found {
+			self.since = started;
+			self.found = found;
+		}
+	}
 }
 
 /// A control client on one session, and what it learned.
@@ -633,6 +679,8 @@ impl Daemon {
 			moved_to: None,
 			tmux: FollowedTmux::default(),
 			password: None,
+			front: None,
+			front_due: false,
 			shadow: Some(Shadow { helper: id, tmux, probe: Some(Probe::default()), gone, writer }),
 			cc: None,
 			limits: None,
@@ -697,5 +745,34 @@ impl Daemon {
 		shadow
 			.writer
 			.command(Kind::Ignored, &format!("select-pane -t %{}", shadow.tmux));
+	}
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+	use std::time::Duration;
+
+	use super::*;
+
+	#[test]
+	fn a_look_waits_for_output_unless_a_client_is_there_or_the_last_one_failed() {
+		let start = Instant::now();
+		let at = |s| start + Duration::from_secs(s);
+		let mut looks = Looks::default();
+		assert!(looks.due([at(0)].into_iter()), "the first");
+		looks.start(at(1));
+		assert!(!looks.due([at(2)].into_iter()), "one at a time");
+		looks.end(Some(false));
+		assert!(!looks.due([at(0), at(0)].into_iter()), "nothing written since");
+		assert!(looks.due([at(0), at(2)].into_iter()), "written while it was out");
+		looks.start(at(3));
+		looks.end(Some(true));
+		assert!(looks.due([at(0)].into_iter()), "a client may leave without a word");
+		looks.start(at(4));
+		looks.end(Some(false));
+		assert!(!looks.due([at(3)].into_iter()), "it left");
+		looks.start(at(6));
+		looks.end(None);
+		assert!(looks.due([at(5)].into_iter()), "the failed one saw nothing");
 	}
 }

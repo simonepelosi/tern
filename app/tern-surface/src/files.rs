@@ -26,7 +26,7 @@
 //! [`Output::StatFile`]: crate::Output::StatFile
 //! [`Output::ReadFile`]: crate::Output::ReadFile
 
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, ops::RangeInclusive, rc::Rc};
 
 use serde_json::Value;
 use stencil_hash::HashMap;
@@ -99,10 +99,10 @@ pub(crate) fn names_path(href: &str) -> bool {
 }
 
 /// Link target `href` as the host is asked about it: the path (a
-/// `file://` URL as written, any other path percent-decoded) and the line
-/// its `#L12` position names. `None` for an address (`https:`, `mailto:`),
-/// an in-page `#anchor` or nothing.
-pub(crate) fn target(href: &str) -> Option<(String, Option<u32>)> {
+/// `file://` URL as written, any other path percent-decoded) and the lines
+/// its `#L12` or `#L10-L20` position names. `None` for an address (`https:`,
+/// `mailto:`), an in-page `#anchor` or nothing.
+pub(crate) fn target(href: &str) -> Option<(String, Option<RangeInclusive<u32>>)> {
 	if !names_path(href) {
 		return None;
 	}
@@ -114,15 +114,20 @@ pub(crate) fn target(href: &str) -> Option<(String, Option<u32>)> {
 	} else {
 		stencil_encoding::percent::decode_str_lossy(path).into_owned()
 	};
-	let line = fragment
-		.and_then(|f| f.strip_prefix('L'))
-		.and_then(|f| {
-			f[..f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len())]
-				.parse()
-				.ok()
-		})
-		.filter(|&line| line > 0);
-	Some((path, line))
+	let line = |text: &str| {
+		text[..text
+			.find(|c: char| !c.is_ascii_digit())
+			.unwrap_or(text.len())]
+			.parse()
+			.ok()
+	};
+	let lines = fragment.and_then(|f| f.strip_prefix('L')).and_then(|f| {
+		let (first, last) = f.split_once('-').unwrap_or((f, f));
+		let first: u32 = line(first).filter(|&line| line > 0)?;
+		let last = line(last.strip_prefix('L').unwrap_or(last));
+		Some(first..=last.map_or(first, |last| last.max(first)))
+	});
+	Some((path, lines))
 }
 
 /// Link or image target `href` against directory `base` (an `md` node's
@@ -587,9 +592,11 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn targets_are_paths_and_file_urls_with_their_line() {
-		assert_eq!(target("src/a.rs#L12C4"), Some(("src/a.rs".into(), Some(12))));
-		assert_eq!(target("src/100%25.md#L10-L20"), Some(("src/100%.md".into(), Some(10))));
+	fn targets_are_paths_and_file_urls_with_their_lines() {
+		assert_eq!(target("src/a.rs#L12C4"), Some(("src/a.rs".into(), Some(12..=12))));
+		assert_eq!(target("src/100%25.md#L10-L20"), Some(("src/100%.md".into(), Some(10..=20))));
+		assert_eq!(target("a.rs#L10-20"), Some(("a.rs".into(), Some(10..=20))));
+		assert_eq!(target("a.rs#L20-L10"), Some(("a.rs".into(), Some(20..=20))), "backwards");
 		assert_eq!(
 			target("file:///tmp/a%20b.rs"),
 			Some(("file:///tmp/a%20b.rs".into(), None)),

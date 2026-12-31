@@ -7,9 +7,10 @@
 use std::{path::PathBuf, sync::LazyLock};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
+use serde_json::Value;
 use stencil_thread::Wake;
 
-use super::ui_state::{self, Edits};
+use super::ui_state::{self, Edits, RELAY};
 
 /// One save: the changed settings for `dir`, and the window to wake should
 /// it fail.
@@ -27,6 +28,12 @@ pub(super) struct Save {
 struct State {
 	/// The newest save the thread has not taken yet.
 	queued:  Option<Save>,
+	/// The relay switch no write has put in the file yet. Unlike other edits
+	/// it goes with the save after a failed one too: the file would go on
+	/// allowing what the user turned off.
+	relay:   Option<bool>,
+	/// How many saves turned the relay switch.
+	turns:   u64,
 	/// The thread is writing a save it took.
 	writing: bool,
 	/// Why the last write failed, until a window takes it.
@@ -47,6 +54,12 @@ static STARTED: LazyLock<bool> = LazyLock::new(|| {
 
 /// Hands `save` to the thread.
 pub(super) fn queue(save: Save) {
+	if let Some(relay) = save.edits.get(RELAY) {
+		let mut state = STATE.0.lock();
+		// Only off is saved: taken out of the file, it is on.
+		state.relay = Some(relay.is_none());
+		state.turns += 1;
+	}
 	if !*STARTED {
 		write(save);
 		return;
@@ -72,6 +85,14 @@ pub(super) fn flush() {
 	}
 }
 
+/// How many saves turned the relay switch, while the file holds them all
+/// (`None`: one is not written yet). The same count before and after a read
+/// of the file means no switch of this process's own outdates it.
+pub(super) fn relay_turns() -> Option<u64> {
+	let state = STATE.0.lock();
+	state.relay.is_none().then_some(state.turns)
+}
+
 /// Why the last write failed, once.
 pub(super) fn take_failure() -> Option<String> {
 	STATE.0.lock().failure.take()
@@ -94,8 +115,18 @@ fn run() {
 }
 
 /// Writes `save`, keeping and reporting a failure.
-fn write(save: Save) {
+fn write(mut save: Save) {
+	let relay = STATE.0.lock().relay;
+	if let Some(on) = relay {
+		let off = (!on).then_some(Value::Bool(false));
+		save.edits.insert(RELAY.to_owned(), off);
+	}
 	let Err(error) = ui_state::save(&save.dir, save.edits) else {
+		let mut state = STATE.0.lock();
+		// Turned again during the write: the next save's to write.
+		if state.relay == relay {
+			state.relay = None;
+		}
 		return;
 	};
 	tracing::error!(%error, "cannot save settings");

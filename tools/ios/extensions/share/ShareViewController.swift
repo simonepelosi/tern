@@ -1,10 +1,10 @@
 // TernShare.appex, the Share Extension that puts Tern in the share sheet for
-// images. It writes the shared images into the app group's inbox
-// (shared/Inbox.swift) and opens tern://share, which brings Tern forward; as
-// Tern becomes active it takes the share from the inbox and asks which chat
-// the images go to.
+// images, web links and text. It writes what is shared into the app group's
+// inbox (shared/Inbox.swift) and opens tern://share, which brings Tern
+// forward; as Tern becomes active it takes the share from the inbox and asks
+// which chat it goes to.
 //
-// Nothing here logs a file's name or contents.
+// Nothing here logs a file's name, a link or any contents.
 import ImageIO
 import UIKit
 import UniformTypeIdentifiers
@@ -16,13 +16,16 @@ import os
 final class ShareViewController: UIViewController {
 	private static let log = Logger(
 		subsystem: Bundle.main.bundleIdentifier ?? "so.stencil.tern.TernShare", category: "share")
-	/// The most images one share takes, as Info.plist's activation rule.
+	/// The most images, and the most links and texts, one share takes, as
+	/// Info.plist's activation rule.
 	private static let limit = 10
 
 	private var started = false
 	private let lock = NSLock()
-	/// Whether an image could not be read or written.
+	/// Whether an item could not be read or written.
 	private var failed = false
+	/// The links and texts read so far, by their place in the share.
+	private var words: [Int: Inbox.Part] = [:]
 
 	override func viewDidLoad() {
 		super.viewDidLoad()
@@ -63,26 +66,44 @@ final class ShareViewController: UIViewController {
 		send()
 	}
 
-	/// Writes the shared images into a new share in the inbox, then hands it
-	/// to Tern.
+	/// Writes the shared images, links and text into a new share in the
+	/// inbox, then hands it to Tern.
 	private func send() {
-		let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? [])
+		let attachments = (extensionContext?.inputItems as? [NSExtensionItem] ?? [])
 			.flatMap { $0.attachments ?? [] }
+		let images = attachments
 			.filter { Inbox.representation(of: $0.registeredTypeIdentifiers) != nil }
 			.prefix(Self.limit)
-		guard !providers.isEmpty else {
-			Self.log.error("the share has no image")
-			return fail("There are no images to send to Tern.")
+		let notes = attachments
+			.compactMap { provider -> (NSItemProvider, Inbox.Words)? in
+				let types = provider.registeredTypeIdentifiers
+				guard Inbox.representation(of: types) == nil, let kind = Inbox.words(of: types) else { return nil }
+				return (provider, kind)
+			}
+			.prefix(Self.limit)
+		guard !images.isEmpty || !notes.isEmpty else {
+			Self.log.error("the share has no image, link or text")
+			return fail("There is nothing here Tern can take.")
 		}
 		guard let group = Bundle.main.object(forInfoDictionaryKey: "StencilAppGroup") as? String,
 			let inbox = Inbox.directory(group: group),
 			let share = try? Inbox.Share(inbox: inbox)
 		else {
 			Self.log.error("cannot write to the app group's inbox")
-			return fail("Tern could not save these images.")
+			return fail("Tern could not save this.")
 		}
 		let loads = DispatchGroup()
-		for (index, provider) in providers.enumerated() {
+		for (index, (provider, kind)) in notes.enumerated() {
+			loads.enter()
+			read(provider, as: kind) { [self] text in
+				lock.withLock {
+					words[index] = text.map { (kind, $0) }
+					failed = failed || text == nil
+				}
+				loads.leave()
+			}
+		}
+		for (index, provider) in images.enumerated() {
 			loads.enter()
 			load(provider, as: index, into: share) { [self] stored in
 				if !stored {
@@ -92,21 +113,51 @@ final class ShareViewController: UIViewController {
 			}
 		}
 		loads.notify(queue: .main) { [self] in
-			guard !lock.withLock({ failed }) else {
+			let (failed, words) = lock.withLock { (self.failed, self.words) }
+			guard !failed else {
 				share.discard()
-				return fail("Tern could not read one of these images.")
+				return fail("Tern could not read what was shared.")
+			}
+			let text = Inbox.joined(words.sorted { $0.key < $1.key }.map(\.value))
+			guard text != nil || !images.isEmpty else {
+				share.discard()
+				return fail("There is nothing here Tern can take.")
+			}
+			guard (text?.utf8.count ?? 0) <= Inbox.textLimit else {
+				share.discard()
+				return fail("This text is too long to send to Tern.")
 			}
 			do {
+				if let text {
+					try share.write(text: text)
+				}
 				try share.commit()
 			} catch {
 				Self.log.error("cannot complete the share: \(error.localizedDescription, privacy: .public)")
 				share.discard()
-				return fail("Tern could not save these images.")
+				return fail("Tern could not save this.")
 			}
-			Self.log.info("shared \(providers.count) images")
+			Self.log.info("shared \(images.count) images, \(words.count) links and texts")
 			openTern { [self] in
 				extensionContext?.completeRequest(returningItems: nil)
 			}
+		}
+	}
+
+	/// Reads `provider`'s link or text; `done` hears it, nil when it cannot
+	/// be read.
+	private func read(_ provider: NSItemProvider, as kind: Inbox.Words, done: @escaping (String?) -> Void) {
+		let finish = { (text: String?, error: Error?) in
+			if let error {
+				Self.log.error("cannot load a link or text: \(error.localizedDescription, privacy: .public)")
+			}
+			done(text)
+		}
+		switch kind {
+		case .link:
+			_ = provider.loadObject(ofClass: URL.self) { url, error in finish(url?.absoluteString, error) }
+		case .text:
+			_ = provider.loadObject(ofClass: String.self) { text, error in finish(text, error) }
 		}
 	}
 

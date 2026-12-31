@@ -83,7 +83,7 @@
 //! }
 //! ```
 
-use std::{any::Any, borrow::Cow, cell::RefCell, fmt, rc::Rc};
+use std::{any::Any, borrow::Cow, cell::RefCell, rc::Rc};
 
 use stencil_hash::HashMap;
 use stencil_icons::{AnyIcon, Icon, IconHandle, IconSet};
@@ -163,7 +163,7 @@ pub enum PrefsAction {
 }
 
 /// Behavioral policy provided on a [`Prefs`] root via [`Document::provide`].
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrefsPolicy {
 	/// Localized title override for the sheet/page nav header.
 	pub title:            Option<Cow<'static, str>>,
@@ -173,43 +173,11 @@ pub struct PrefsPolicy {
 	pub stacked:          bool,
 	/// Whether an unstacked sheet uses the wide (labeled column) presentation.
 	pub wide:             bool,
-	/// Suggestions for a stacked text setting editor `(label, value)`.
-	pub suggest:          Option<Rc<dyn Fn(&str, &str) -> Vec<String>>>,
 	/// The host calls [`sync`] after every [`PrefsAction::Query`]: [`set_query`]
 	/// only records the query, so the results build once, from the host's
 	/// refreshed model.
 	pub host_syncs_query: bool,
 }
-
-impl fmt::Debug for PrefsPolicy {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("PrefsPolicy")
-			.field("title", &self.title)
-			.field("exit_label", &self.exit_label)
-			.field("stacked", &self.stacked)
-			.field("wide", &self.wide)
-			.field("suggest", &self.suggest.as_ref().map(|_| ".."))
-			.field("host_syncs_query", &self.host_syncs_query)
-			.finish()
-	}
-}
-
-impl PartialEq for PrefsPolicy {
-	fn eq(&self, other: &Self) -> bool {
-		self.title == other.title
-			&& self.exit_label == other.exit_label
-			&& self.stacked == other.stacked
-			&& self.wide == other.wide
-			&& self.host_syncs_query == other.host_syncs_query
-			&& match (&self.suggest, &other.suggest) {
-				(Some(a), Some(b)) => Rc::ptr_eq(a, b),
-				(None, None) => true,
-				_ => false,
-			}
-	}
-}
-
-impl Eq for PrefsPolicy {}
 
 /// What a control's change feels like ([`PrefsModel::feel`],
 /// [`PrefsAction::Feel`]).
@@ -622,91 +590,89 @@ struct Found {
 /// Per-node state stored on the `.pf` root.
 struct PrefsInner {
 	/// The open page id.
-	page:           Option<u64>,
+	page:         Option<u64>,
 	/// Page or sheet.
-	form:           Form,
+	form:         Form,
 	/// Whether the sheet is stacked ([`set_stacked`]).
-	stacked:        bool,
+	stacked:      bool,
 	/// Whether the sheet has room for its pages as a labeled column
 	/// ([`set_wide`]; [`Prefs::wide`] says whether it shows so).
-	wide:           bool,
+	wide:         bool,
 	/// Whether a stacked sheet shows its page list rather than the page.
-	listing:        bool,
+	listing:      bool,
 	/// What the stacked sheet showed at the last [`sync`] (`None` unstacked).
-	face:           Option<Face>,
+	face:         Option<Face>,
 	/// Base title from [`Options::title`].
-	base_title:     Cow<'static, str>,
+	base_title:   Cow<'static, str>,
 	/// Title override from [`PrefsPolicy`].
-	policy_title:   Option<Cow<'static, str>>,
-	/// Suggest hook from [`PrefsPolicy`].
-	policy_suggest: Option<Rc<dyn Fn(&str, &str) -> Vec<String>>>,
+	policy_title: Option<Cow<'static, str>>,
 	/// Last [`PrefsPolicy`] applied from context.
-	last_policy:    Option<PrefsPolicy>,
+	last_policy:  Option<PrefsPolicy>,
 	/// Effective title, what the header says outside a pushed page.
-	title:          Cow<'static, str>,
+	title:        Cow<'static, str>,
 	/// The locale and catalog revision last applied.
-	language:       Option<(stencil_i18n::Locale, u64)>,
+	language:     Option<(stencil_i18n::Locale, u64)>,
 	/// Done on the page or Close on the sheet.
-	dismiss:        NodeId,
+	dismiss:      NodeId,
 	/// The header's title.
-	name:           NodeId,
+	name:         NodeId,
 	/// The sheet's back button.
-	back:           Option<NodeId>,
+	back:         Option<NodeId>,
 	/// Its label: where it goes.
-	back_label:     NodeId,
+	back_label:   NodeId,
 	/// What Back on a stacked list says (where closing returns to).
-	exit:           String,
+	exit:         String,
 	/// A stacked sheet's editor pushed over a text row.
-	edit:           Option<Editor>,
+	edit:         Option<Editor>,
 	/// The page's scroll when a level inside it was pushed over it.
-	under:          f32,
+	under:        f32,
 	/// Where the next build of a page opened from search lands.
-	land:           Option<Land>,
+	land:         Option<Land>,
 	/// Bumped by each press on a stepper's button and each release: a
 	/// pending repeat whose count is stale is dropped.
-	hold_seq:       u64,
+	hold_seq:     u64,
 	/// A held stepper button repeated: the click its release makes is
 	/// not another step.
-	held:           bool,
+	held:         bool,
 	/// The nav's groups.
-	groups:         NodeId,
+	groups:       NodeId,
 	/// The open page's card in a vertical nav ([`place_plate`]).
-	plate:          NodeId,
+	plate:        NodeId,
 	/// The clicked row's tint while the plate is on its way ([`wipe`]).
-	wake:           NodeId,
+	wake:         NodeId,
 	/// Generation counter for `nav` group reconciliation.
-	nav_gen:        u64,
+	nav_gen:      u64,
 	/// The groups the nav's rows were built from and whether they were built
 	/// as a wide sheet's column (`None` for a stacked list, always rebuilt).
-	nav_built:      Option<(Vec<Group<PageMeta>>, bool)>,
+	nav_built:    Option<(Vec<Group<PageMeta>>, bool)>,
 	/// The search field, when the page has one.
-	search:         Option<NodeId>,
+	search:       Option<NodeId>,
 	/// The search field's wrapper and clear control.
-	search_field:   Option<FieldHandle>,
+	search_field: Option<FieldHandle>,
 	/// The document scroller.
-	scroll:         NodeId,
+	scroll:       NodeId,
 	/// The document.
-	doc:            NodeId,
+	doc:          NodeId,
 	/// Where [`section`] appends (the document, or a search result's page).
-	into:           NodeId,
+	into:         NodeId,
 	/// The search query.
-	query:          String,
+	query:        String,
 	/// What the document last showed.
-	shown:          Option<Shown>,
+	shown:        Option<Shown>,
 	/// The search results, while the document lists them.
-	found:          Option<Found>,
+	found:        Option<Found>,
 	/// Bumped to force a rebuild.
-	rev:            u64,
+	rev:          u64,
 	/// Where settings changed but are not yet saved.
-	pending:        Option<(Box<dyn PrefsPlace>, Box<dyn FnOnce(&mut Document)>)>,
+	pending:      Option<(Box<dyn PrefsPlace>, Box<dyn FnOnce(&mut Document)>)>,
 	/// The chords a sequence recorder has so far.
-	chords:         Vec<KeyPress>,
+	chords:       Vec<KeyPress>,
 	/// The modifier key pressed alone on a recorder: a tap if it goes up
 	/// before anything else goes down.
-	tap:            Option<KeyPress>,
+	tap:          Option<KeyPress>,
 	/// Bumped by each recorded chord and each start or stop of a recorder:
 	/// a pending add whose count is stale is dropped.
-	chord_seq:      u64,
+	chord_seq:    u64,
 }
 
 /// Inputs to mount or patch a [`Prefs`] component.
@@ -1218,7 +1184,6 @@ fn mount_dom(
 		face: None,
 		base_title: title.clone(),
 		policy_title: None,
-		policy_suggest: None,
 		last_policy: None,
 		title,
 		language: None,
@@ -1303,7 +1268,6 @@ fn apply_policy(doc: &mut Document, root: NodeId) {
 	}
 	policy.exit_label.clone_into(&mut p.exit);
 	p.policy_title.clone_from(&policy.title);
-	p.policy_suggest.clone_from(&policy.suggest);
 	p.last_policy = Some(policy);
 	p.language = None;
 }
@@ -4611,12 +4575,10 @@ fn editor(doc: &mut Document, root: NodeId) {
 /// when there are none): each what picking it sets, the family it names
 /// (drawn in) when it picks a font.
 fn suggestions(doc: &mut Document, root: NodeId, value: &str) {
-	let Some((label, list, write, fonts, policy_suggest)) =
-		doc.state::<PrefsInner>(root).and_then(|p| {
-			let e = p.edit.as_ref()?;
-			Some((e.label.clone(), e.list, Rc::clone(&e.write), e.fonts, p.policy_suggest.clone()))
-		})
-	else {
+	let Some((label, list, write, fonts)) = doc.state::<PrefsInner>(root).and_then(|p| {
+		let e = p.edit.as_ref()?;
+		Some((e.label.clone(), e.list, Rc::clone(&e.write), e.fonts))
+	}) else {
 		return;
 	};
 	let found: Vec<(String, Option<FamilyInfo>)> = match fonts {
@@ -4625,18 +4587,13 @@ fn suggestions(doc: &mut Document, root: NodeId, value: &str) {
 			.into_iter()
 			.map(|(family, picked)| (picked, Some(family)))
 			.collect(),
-		None => {
-			let items = policy_suggest
-				.as_ref()
-				.map(|f| f(&label, value))
-				.filter(|v| !v.is_empty())
-				.unwrap_or_else(|| {
-					doc.state::<PrefsSource>(root)
-						.map(|s| s.suggest(&label, value))
-						.unwrap_or_default()
-				});
-			items.into_iter().map(|s| (s, None)).collect()
-		},
+		None => doc
+			.state::<PrefsSource>(root)
+			.map(|s| s.suggest(&label, value))
+			.unwrap_or_default()
+			.into_iter()
+			.map(|s| (s, None))
+			.collect(),
 	};
 	let head = doc.parent(list).and_then(|sec| {
 		doc.children(sec)

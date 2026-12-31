@@ -73,8 +73,8 @@
 }
 
 @scope (.tn-pane) {
-	/* Browser and file toolbars live in separate components. Close from
-	   the pane header when present, or from the block sheet on a phone. */
+	/* Block toolbars defer to the pane header when present, or to the
+	   block sheet on a phone. */
 	:scope:is(.headed, .pip) .tn-bar-x,
 	html.tn-phone .tn-bar-x {
 		display: none;

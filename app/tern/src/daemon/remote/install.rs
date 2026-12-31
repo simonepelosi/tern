@@ -70,6 +70,7 @@ use std::{
 };
 use std::{
 	fs,
+	net::SocketAddr,
 	path::{Path, PathBuf},
 	process::{Command, ExitCode, Stdio},
 	thread,
@@ -234,7 +235,7 @@ pub(super) fn user_service_path(home: &Path) -> PathBuf {
 }
 
 /// An installed service, as its unit or property list says.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Installed {
 	/// Whether it runs `tern remote serve --user` (wherever its file is: a
 	/// cloud machine's system unit runs one as its user).
@@ -242,6 +243,12 @@ pub(super) struct Installed {
 	/// The `--state-dir` it was installed with; `None` when it uses
 	/// [`serve::state_dir`]'s default.
 	pub(super) state_dir: Option<PathBuf>,
+	/// Its `--listen`, when it has one.
+	pub(super) listen:    Option<SocketAddr>,
+	/// Its `--relay` value (a URL or `none`), when it has one.
+	pub(super) relay:     Option<String>,
+	/// Its `--relay-ca` file, when it has one.
+	pub(super) relay_ca:  Option<PathBuf>,
 }
 
 /// The installed service: the invoking user's own when `user`, else the
@@ -542,12 +549,19 @@ fn installed_in(text: &str) -> Installed {
 /// The service a command line (`words`: the program, then its arguments)
 /// runs.
 fn installed_from(words: &[String]) -> Installed {
-	let state_dir = words
-		.iter()
-		.position(|w| w == "--state-dir")
-		.and_then(|at| words.get(at + 1))
-		.map(PathBuf::from);
-	Installed { user: words.iter().any(|w| w == "--user"), state_dir }
+	let value = |flag: &str| {
+		words
+			.iter()
+			.position(|w| w == flag)
+			.and_then(|at| words.get(at + 1))
+	};
+	Installed {
+		user:      words.iter().any(|w| w == "--user"),
+		state_dir: value("--state-dir").map(PathBuf::from),
+		listen:    value("--listen").and_then(|addr| addr.parse().ok()),
+		relay:     value("--relay").cloned(),
+		relay_ca:  value("--relay-ca").map(PathBuf::from),
+	}
 }
 
 /// The words of a unit's `ExecStart=`, else a plist's strings (its
@@ -2338,7 +2352,11 @@ mod tests {
 			prefix.join(SYSTEMD_UNIT_PATH)
 		};
 		let text = std::fs::read_to_string(unit).expect("the service");
-		assert_eq!(installed_in(&text), Installed { user: false, state_dir: Some(state) });
+		assert_eq!(installed_in(&text), Installed {
+			user: false,
+			state_dir: Some(state),
+			..Installed::default()
+		});
 		assert!(parse(&args(&["--state-dir", "relative"])).is_err(), "the unit needs a full path");
 		assert!(parse(&args(&["--user", "--allow", "alice"])).is_err(), "user mode serves only you");
 		assert!(parse(&args(&["--start"])).is_err(), "never start a system service");
@@ -2398,8 +2416,9 @@ mod tests {
 		assert_eq!(file.mode, 0o600, "proxy credentials stay private");
 		assert!(filled(&file.text));
 		assert_eq!(installed_in(&file.text), Installed {
-			user:      true,
+			user: true,
 			state_dir: Some(PathBuf::from("/home/alice/.config/tern")),
+			..Installed::default()
 		});
 		if cfg!(target_os = "macos") {
 			// An installed Aqua job is moved without changing its key, command or
@@ -2485,7 +2504,11 @@ mod tests {
 		let strict = |text| stencil_xml::Document::parse_with_options(text, options).is_ok();
 		assert!(!strict(&without_keys), "launchd alone tolerated the old header");
 		assert!(strict(&upgraded), "{upgraded}");
-		let installed = Installed { user: true, state_dir: Some(PathBuf::from(state_dir)) };
+		let installed = Installed {
+			user: true,
+			state_dir: Some(PathBuf::from(state_dir)),
+			..Installed::default()
+		};
 		for (case, text) in [
 			("current", current),
 			("legacy with both keys", legacy),
@@ -2507,7 +2530,11 @@ mod tests {
 <string>--user</string><string>--state-dir</string><string>/opt/state</string>
 </array></dict></plist>";
 		assert_eq!(runs(text), None);
-		assert_eq!(installed_in(text), Installed { user: false, state_dir: None });
+		assert_eq!(installed_in(text), Installed {
+			user: false,
+			state_dir: None,
+			..Installed::default()
+		});
 	}
 
 	/// The values of `key` in `section` of the systemd unit `text`.
@@ -2561,12 +2588,20 @@ mod tests {
 		let program = r"C:\Users\a b\AppData\Local\Programs\Tern\tern.exe";
 		assert_eq!(
 			installed_from(&words(&[program, "remote", "serve", "--user", "--state-dir", state])),
-			Installed { user: true, state_dir: Some(PathBuf::from(state)) }
+			Installed { user: true, state_dir: Some(PathBuf::from(state)), ..Installed::default() }
 		);
 		// One edited by hand to the default state directory.
 		assert_eq!(installed_from(&words(&[program, "remote", "serve", "--user"])), Installed {
-			user:      true,
+			user: true,
 			state_dir: None,
+			..Installed::default()
+		});
+		let relayed =
+			[program, "remote", "serve", "--relay", "https://r.example", "--relay-ca", state];
+		assert_eq!(installed_from(&words(&relayed)), Installed {
+			relay: Some(String::from("https://r.example")),
+			relay_ca: Some(PathBuf::from(state)),
+			..Installed::default()
 		});
 	}
 
@@ -2579,8 +2614,9 @@ mod tests {
 		let mut words = vec![String::from(r"C:\tern.exe")];
 		words.extend(service_args(state).map(String::from));
 		assert_eq!(installed_from(&words), Installed {
-			user:      true,
+			user: true,
 			state_dir: Some(PathBuf::from(state)),
+			..Installed::default()
 		});
 		assert_eq!(parse(&[]).map(|args| args.user), Ok(true), "--user is implied");
 		assert!(parse(&[String::from("--allow"), String::from("alice")]).is_err());

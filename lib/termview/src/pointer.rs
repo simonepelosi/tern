@@ -3,7 +3,10 @@
 
 use stencil_ui::PressFocus;
 
-use super::{wheel::scroll_by, *};
+use super::{
+	wheel::{scroll_by, scrolls_itself, scrolls_view},
+	*,
+};
 
 /// A document text drag from a surface block held at the grid's edge.
 struct BlockDrag {
@@ -69,7 +72,7 @@ impl Grid {
 		if !self.view.layout.segmented() && !self.view.pixels {
 			let (vis, into_y) = split(dy, m.h, screen.rows());
 			let range = i64::from(vis) - i64::try_from(screen.display_offset()).unwrap_or(0);
-			return Some(((range, col), Vec2::new(into_x, into_y)));
+			return Some(((range, self.logical_col(ui, range, col)), Vec2::new(into_x, into_y)));
 		}
 		// Through the layout: a point on a block selects up to its anchor
 		// row's start or end, one in the gap above a row (a prompt bar) from
@@ -80,10 +83,36 @@ impl Grid {
 			_ if into < 0.0 => 0,
 			Some(b) if into < b.h * 0.5 => 0,
 			Some(_) => screen.cols().saturating_sub(1),
-			None => col,
+			None => self.logical_col(ui, row, col),
 		};
 		let into_y = (super::px(into) / m.h).clamp(0.0, 1.0);
 		Some(((row, col), Vec2::new(into_x, into_y)))
+	}
+
+	/// The visible cell under viewport point (`x`, `y`), rejecting points
+	/// outside the grid's cells (bars, blocks and gaps between them).
+	pub fn cell_hit(&self, ui: &Document, term: &Terminal, x: f32, y: f32) -> Option<(u16, u16)> {
+		let m = self.sizing.metrics?;
+		let screen = term.screen();
+		let (cols, rows) = (screen.cols(), screen.rows());
+		if cols == 0 || rows == 0 {
+			return None;
+		}
+		let origin = ui.rect_now(self.drawn.rows_el).raw();
+		let zoom = self.zoom(ui);
+		let (dx, dy) = ((x - origin.x) / zoom, (y - origin.y) / zoom);
+		if !(0.0..f32::from(cols) * m.w).contains(&dx) || !(0.0..f32::from(rows) * m.h).contains(&dy)
+		{
+			return None;
+		}
+		let ((range, col), _) = self.range_at(ui, term, x, y)?;
+		let visible = range + i64::try_from(screen.display_offset()).unwrap_or(0);
+		if !(0..i64::from(rows)).contains(&visible) {
+			return None;
+		}
+		let row = u16::try_from(visible).ok()?;
+		let rect = self.cell_rect(ui, row, 0, 1)?;
+		(rect.y <= y && y < rect.y + rect.h).then_some((row, col))
 	}
 
 	/// The visible (row, column) under viewport point (`x`, `y`), clamped
@@ -117,6 +146,15 @@ impl Grid {
 		let cell = screen.cell_size();
 		let px = (offset(col, into.x, cell.width), offset(visible, into.y, cell.height));
 		Some(((visible, col), px))
+	}
+
+	/// Starts the host's middle-button scroll where the wheel scrolls the
+	/// view and there is something to scroll; whether it did. It scrolls the
+	/// grid, not the pressed block, which unmounts once it is far out of view.
+	fn middle_scroll(&self, ui: &mut Document, term: &Terminal) -> bool {
+		scrolls_view(term.screen(), false)
+			&& self.tail() > 0.0
+			&& ui.start_middle_scroll(self.root, [false, true])
 	}
 
 	/// Whether `target` is surface content (a block, the dock, an overlay
@@ -258,16 +296,29 @@ const fn mouse_button(button: PointerButton) -> MouseButton {
 	}
 }
 
+/// Whether `ev` is a plain right-click that copies a selection or pastes
+/// ([`RightClick::CopyOrPaste`]).
+fn copies_or_pastes(grid: &Grid, ev: &Event) -> bool {
+	grid.options.keyboard == Keyboard::Windows
+		&& grid.options.right_click == RightClick::CopyOrPaste
+		&& ev.button == PointerButton::Secondary
+		&& ev.mods == Modifiers::default()
+}
+
 /// Press on the grid: focuses it; reports the press to a program tracking
 /// the mouse (unless shift is held), opens a URL on ⌘-click, else the
 /// primary button selects (double-click: word, triple: line, shift:
 /// extend), the secondary opens the context menu (on Windows, pastes when
-/// there is no selection or link or opens the context menu per
-/// [`Options::right_click`]; Shift always opens the menu), the middle button
+/// there is no selection or link, copies a selection or else pastes, or opens
+/// the context menu per [`Options::right_click`]; Shift always opens the
+/// menu), the middle button
 /// pastes the primary selection and the Back side button goes back
 /// ([`TermAction::Back`]). On surface content the secondary opens the context
 /// menu, the middle button pastes and Back goes back too (a node with its own
-/// `menu` actions stopped the press before it got here).
+/// `menu` actions stopped the press before it got here). Where the host has
+/// middle-button scrolling ([`stencil_ui::HostCaps::middle_scroll`]), the
+/// middle button starts that instead of pasting, unless the program takes
+/// the press or the wheel.
 pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 	// A native field embedded in a surface owns its text and gestures.
 	let focus = doc.input().press_focus();
@@ -300,11 +351,20 @@ pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 				grid.focus(ui);
 			}
 			ev.keep_focus();
-			// The middle button pastes into the program (a chat's composer),
-			// the selections staying.
+			// The middle button scrolls where the host has that gesture, else
+			// pastes into the program (a chat's composer), the selections
+			// staying.
 			if ev.button == PointerButton::Auxiliary {
+				if ui.host_config().caps.middle_scroll && scrolls_itself(ui, ev.target) {
+					return;
+				}
 				ev.prevent();
-				ui.paste_primary();
+				if !term
+					.as_deref()
+					.is_some_and(|term| grid.middle_scroll(ui, term))
+				{
+					ui.paste_primary();
+				}
 				return;
 			}
 			if let Some(term) = term.as_deref_mut() {
@@ -346,9 +406,16 @@ pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 			};
 		} else if ui.direct(ev.pointer) && ev.button == PointerButton::Primary {
 			// Not prevented: a long press opens the menu, a pan past the
-			// slop comes back as moves that scroll ([`pointermove`]).
-			ui.clear_selection();
-			grid.focus(ui);
+			// slop comes back as moves that scroll ([`pointermove`]). The
+			// document's selection and the keys stay where a capture handler
+			// decides about them on the lift.
+			if focus != PressFocus::Preserve {
+				ui.clear_selection();
+				grid.focus(ui);
+			}
+			// The default would take the keys to the cells, which have no use
+			// for them.
+			ev.keep_focus();
 			grid.fingers.touch = Some(Touch::new(ev));
 			// A touch selection stays while the finger pans; its lift
 			// decides ([`touchsel::lift`]).
@@ -384,11 +451,32 @@ pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 			pressed = Pressed::Done;
 		} else {
 			ev.prevent();
-			ui.clear_selection();
-			grid.focus(ui);
-			if let Some(term) = term {
-				pressed = grid_press(ui, grid, term, ev, plain);
+			// Text selected inside a surface block is the document's selection,
+			// which this press would drop: a copying click takes it first. One
+			// whose copy waits for unloaded text stays until that finishes. A
+			// selection outside this grid is not this click's to copy.
+			let copied = if copies_or_pastes(grid, ev)
+				&& !term.as_deref().is_some_and(|t| t.screen().has_selection())
+				&& ui.input().selection().is_some_and(|s| {
+					ui.contains(s.anchor.node) && ui.ancestors(s.anchor.node).any(|a| a == grid.root)
+				}) {
+				grid.copy_outcome(ui, None, true)
+			} else {
+				CopyOutcome::None
+			};
+			if copied != CopyOutcome::Deferred {
+				ui.clear_selection();
 			}
+			grid.focus(ui);
+			pressed = match (copied, term) {
+				(CopyOutcome::None, Some(term)) => grid_press(ui, grid, term, ev, plain),
+				// No program runs: the host's menu still opens, as from a
+				// finger's long press.
+				(CopyOutcome::None, None) if secondary(ev) => {
+					Pressed::Menu { selected: false, link: None, selection_url: None }
+				},
+				_ => Pressed::Done,
+			};
 		}
 	});
 	if !ran {
@@ -404,11 +492,22 @@ pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		// the menu" listener must not see it.
 		Pressed::Menu { selected, link, selection_url } => {
 			ev.stop();
+			// A Control-click is still a primary press. Its release must
+			// not activate the surface item under the menu.
+			doc.deny_click();
 			let hyperlink = link.as_ref().is_some_and(|l| l.hyperlink);
 			let link = link.map(|l| l.url);
 			doc.emit(
 				root,
-				TermAction::Menu(GridMenu { x, y, selected, link, hyperlink, selection_url }),
+				TermAction::Menu(GridMenu {
+					x,
+					y,
+					selected,
+					link,
+					hyperlink,
+					selection_url,
+					command: None,
+				}),
 			);
 		},
 		Pressed::Url(link) => open_link(doc, root, &link, ev.mods),
@@ -478,6 +577,11 @@ fn grid_press(
 	{
 		return Pressed::Url(url);
 	}
+	// Ahead of mouse reporting: a `ConPTY` turns it on under a chat, whose
+	// view the wheel scrolls all the same ([`scrolls_view`]).
+	if ev.button == PointerButton::Auxiliary && grid.middle_scroll(ui, term) {
+		return Pressed::Done;
+	}
 	let reporting = term.screen().mouse_reporting();
 	// A plain click opens on release: a drag from the URL still selects.
 	if plain && primary && !ev.mods.shift && !reporting && ev.clicks == 1 {
@@ -492,16 +596,27 @@ fn grid_press(
 	{
 		grid.mouse.marker = Some(at.0);
 	}
-	// On Windows, a plain right-click over cells either pastes from the
-	// clipboard (matching Windows Terminal, unless there's a selection or
-	// link) or opens the context menu, ahead of terminal mouse reporting.
-	// Shift+right-click always opens the context menu.
+	// On Windows, a plain right-click over cells pastes from the clipboard
+	// (unless there's a selection or link) or opens the context menu, ahead of
+	// terminal mouse reporting. When asked to copy or paste (as Windows
+	// Terminal does), a selection is copied first and a program tracking the
+	// mouse gets every other click. Shift+right-click always opens the context
+	// menu.
 	if grid.options.keyboard == Keyboard::Windows
 		&& ev.button == PointerButton::Secondary
 		&& ev.mods == Modifiers::default()
 	{
 		match grid.options.right_click {
-			RightClick::Paste => {
+			RightClick::CopyOrPaste if term.screen().has_selection() => {
+				grid.copy(ui, Some(term));
+				term.screen_mut().clear_selection();
+				grid.draw(ui, term);
+				return Pressed::Done;
+			},
+			// The program takes the click: a selection it drew itself is not
+			// Tern's to see, and pasting would type over it.
+			RightClick::CopyOrPaste if reporting => {},
+			RightClick::Paste | RightClick::CopyOrPaste => {
 				if !term.screen().has_selection() && term.screen().url_at_range(at.0, at.1).is_none() {
 					return Pressed::Paste;
 				}
@@ -631,6 +746,13 @@ pub fn pointermove(doc: &mut Document, root: NodeId, ev: &mut Event) {
 	}
 	let plain = policy(doc, root).plain_links;
 	lend(doc, root, |grid, ui, term| {
+		// Also once the program exited: its surfaces stay, with no terminal.
+		if let Some(touch) = &mut grid.fingers.touch
+			&& !ui.input().selecting_text()
+		{
+			touch.panned |=
+				Vec2::new(ev.x, ev.y).distance(touch.start) > ui.host_config().tuning.touch_slop;
+		}
 		let Some(term) = term else {
 			return;
 		};
@@ -653,6 +775,10 @@ pub fn pointermove(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		// What the finger landed on drags with it (a sheet by its grabber): it
 		// pans nothing and flicks nothing off.
 		if ev.is_prevented() && grid.fingers.touch.take().is_some() {
+			// Nor does it select: text selected at the lift was before it.
+			if !ui.input().selecting_text() {
+				grid.mouse.surface_press = false;
+			}
 			return;
 		}
 		if let Some(touch) = &mut grid.fingers.touch {
@@ -668,8 +794,6 @@ pub fn pointermove(doc: &mut Document, root: NodeId, ev: &mut Event) {
 				touch.speed = touch.speed.mul_add(0.4, dy / dt * 0.6);
 				touch.last = ev.time;
 			}
-			let start = touch.start;
-			touch.panned |= Vec2::new(ev.x, ev.y).distance(start) > ui.host_config().tuning.touch_slop;
 			if touch.panned {
 				scroll_by(ui, grid, term, ev, dy, true);
 			}
@@ -818,7 +942,10 @@ pub fn pointerup(doc: &mut Document, root: NodeId, ev: &Event) {
 			term.screen_mut().finish_selection();
 		}
 		grid.mouse.lens_press = None;
-		let surface = std::mem::take(&mut grid.mouse.surface_press);
+		let touch = grid.fingers.touch.take();
+		let panned = touch.is_some_and(|t| t.panned);
+		// A pan selects nothing: text selected now was before it.
+		let surface = std::mem::take(&mut grid.mouse.surface_press) && !panned;
 		let surface_deferred = surface && PagedCopy::defer_primary(ui, grid.root);
 		// Surface text the press selected (a drag, or a finger's long press:
 		// no tap).
@@ -826,8 +953,7 @@ pub fn pointerup(doc: &mut Document, root: NodeId, ev: &Event) {
 			.then(|| stencil_ui::input::selection_text(ui))
 			.filter(|t| !t.is_empty());
 		let surface_selected = surface_deferred || surface_text.is_some();
-		let touch = grid.fingers.touch.take();
-		let tap = touch.is_some_and(|t| !t.panned) && !surface_selected;
+		let tap = touch.is_some() && !panned && !surface_selected;
 		// A pan the finger flicked off coasts on.
 		if let Some(t) = touch.filter(|t| t.panned)
 			&& ev.time - t.last <= FLICK_REST_MS

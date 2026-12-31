@@ -1445,6 +1445,7 @@ fn parse_elf(module: &str, bytes: &[u8]) -> Result<StaticSnapshot> {
 					seg,
 					flags: Vec::new(),
 					xrefs: 0,
+					folder: None,
 				});
 			}
 			if is_dyn && (bind == 1 || bind == 2) && st_value != 0 {
@@ -1825,6 +1826,7 @@ fn parse_thin_macho(
 							seg,
 							flags: Vec::new(),
 							xrefs: 0,
+							folder: None,
 						});
 					}
 					if is_ext {
@@ -2077,6 +2079,7 @@ fn parse_pe(module: &str, bytes: &[u8]) -> Result<StaticSnapshot> {
 						seg: segment_name_for_ea(&segments, ea),
 						flags: Vec::new(),
 						xrefs: 0,
+						folder: None,
 					});
 				}
 			}
@@ -2387,6 +2390,7 @@ fn parse_wasm(module: &str, bytes: &[u8]) -> StaticSnapshot {
 							seg: String::from("code"),
 							flags: Vec::new(),
 							xrefs: 0,
+							folder: None,
 						});
 					}
 				}
@@ -2890,6 +2894,7 @@ mod tests {
 					seg:       String::from(".text"),
 					flags:     Vec::new(),
 					xrefs:     0,
+					folder:    None,
 				},
 				FunctionInfo {
 					ea:        0x40_1100,
@@ -2900,6 +2905,7 @@ mod tests {
 					seg:       String::from(".text"),
 					flags:     Vec::new(),
 					xrefs:     0,
+					folder:    None,
 				},
 			],
 			strings: vec![StringInfo {

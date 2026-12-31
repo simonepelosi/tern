@@ -14,13 +14,15 @@ use std::{
 	borrow::Cow,
 	num::{NonZeroU16, NonZeroU32},
 	rc::Rc,
+	sync::Arc,
 };
 
 use stencil_kit::{
-	InlineEdit, InlineEditAction, Kbds, Menu, MenuChild, MenuHandle, MenuItem, Slider, SliderAction,
-	place_at,
+	InlineEdit, InlineEditAction, InlineEditDirection, Kbds, Menu, MenuChild, MenuHandle, MenuItem,
+	Slider, SliderAction, place_at,
 };
 use stencil_math::Vec2;
+use stencil_term::PromptBar;
 use stencil_termview::GridMenu;
 use stencil_ui::{
 	Document, Event, EventKind, Key, Modifiers, NodeId,
@@ -32,7 +34,7 @@ use stencil_ui::{
 use tern_icons::Icon;
 use tern_surface::Misspelling;
 
-use super::{Tern, ask, browser, commands::Command, file, guard, keys, tabbar};
+use super::{Tern, ask, browser, commands::Command, disasm::FolderEdit, file, guard, keys, tabbar};
 #[cfg(cloud)]
 use crate::settings::cloud::MachineSize;
 use crate::{
@@ -44,13 +46,16 @@ use crate::{
 	settings::LinkTarget,
 };
 
+pub(super) mod session_folder;
+use session_folder::Editor as SessionFolder;
+
 /// Most spelling guesses the pane menu offers (as text fields do).
 const MAX_GUESSES: usize = 5;
 
 /// The RAM slider's steps after Off, in GiB (those the host has room for).
 const RAM_GIB: [u32; 16] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256];
 
-/// The open menu or rename field.
+/// The open menu or anchored editor.
 #[derive(Clone, Debug, Default)]
 pub struct Menus {
 	/// The open menu.
@@ -62,13 +67,15 @@ pub struct Menus {
 	/// The open menu is a secondary press's ([`at_pointer`]): it stands
 	/// over what had the keys.
 	pressed: bool,
-	/// The rename layer, which owns its target and input.
-	rename:  Option<NodeId>,
+	/// The editor layer, which owns its target and input.
+	editor:  Option<NodeId>,
 	/// Where focus was when the popover opened (outside any popover): the
-	/// rename field returns focus there ([`super::stage::return_focus`]).
+	/// editor returns focus there ([`super::stage::return_focus`]).
 	opener:  Option<NodeId>,
 	/// The open tab menu's limit sliders' values.
 	draft:   Option<Draft>,
+	/// [`Menus::pressed_command`].
+	command: Option<(u64, Arc<PromptBar>)>,
 }
 
 /// What a tab menu's limit sliders ([`limit_rows`]) moved to, applied when
@@ -133,7 +140,7 @@ fn copy_figure(app: &mut Tern, source: &str, palette: &stencil_diagram_view::fig
 
 /// The focused node when it is outside every popover, for
 /// [`Menus::opener`]; the last opener when focus is in one (a menu item
-/// opening the rename field).
+/// opening an editor).
 fn opener(app: &Tern) -> Option<NodeId> {
 	match app.ui.focused() {
 		Some(f) if app.ui.closest(f, ".pop").is_none() => Some(f),
@@ -158,13 +165,31 @@ enum Renaming {
 	Saved(crate::daemon::remote::HostSpec),
 	/// A pull request's (`true`) or issue's title on GitHub.
 	GitHub(crate::github::Repo, u64, bool),
+	/// A function folder of disassembler block `id`, new or renamed.
+	FunctionFolder(u64, FolderEdit),
 }
 
 impl Menus {
-	/// The open popover's root (menu or rename field).
+	/// The open popover's root (menu or editor).
 	pub fn root(&self) -> Option<NodeId> {
-		self.open.map(|m| m.root).or(self.rename)
+		self.open.map(|m| m.root).or(self.editor)
 	}
+
+	/// The pane and command [`Command::CopyCommandAndOutput`] copies instead
+	/// of the one in view, while a pane menu's row runs it
+	/// ([`copy_pressed`]).
+	pub(super) fn pressed_command(&self) -> Option<(u64, Arc<PromptBar>)> {
+		self.command.clone()
+	}
+}
+
+/// Runs [`Command::CopyCommandAndOutput`] on pane `id`'s `command`, the one
+/// its menu was opened on, also where a plugin's override runs the built-in
+/// itself.
+fn copy_pressed(app: &mut Tern, id: u64, command: Arc<PromptBar>) {
+	app.menus.command = Some((id, command));
+	Command::CopyCommandAndOutput.run(app);
+	app.menus.command = None;
 }
 
 /// Opens `items` as a context menu with the top-left corner at viewport
@@ -246,11 +271,16 @@ pub fn toggle_below(app: &mut Tern, anchor: NodeId, items: Vec<MenuItem>) -> Opt
 /// left-aligned with it and growing from it (`.pop.up`): for a control at
 /// the window's foot (the phone composer's +).
 ///
-/// Under it where the window
-/// has no room above. The keys stay where they are
-/// ([`Menu::keep_focus`]): in the field the control stands by, so its
-/// keyboard, and the control on top of it, stay put under the menu.
-pub fn toggle_above(app: &mut Tern, anchor: NodeId, menu: Menu) -> Option<MenuHandle> {
+/// Under it where the window has more room there, and scrolling where neither
+/// side has room for all of it (a phone on its side over its keyboard), so
+/// `menu` has no submenus, which hang outside its box. With `foot`, a menu
+/// scrolling over the control opens at its last rows, else at its first. The
+/// keys stay where they are ([`Menu::keep_focus`]): in the field the control
+/// stands by, so its keyboard, and the control on top of it, stay put under
+/// the menu.
+pub fn toggle_above(app: &mut Tern, anchor: NodeId, menu: Menu, foot: bool) -> Option<MenuHandle> {
+	/// On a menu that opens at its foot.
+	struct FromFoot;
 	/// Between the control and its menu, and the menu and the window's
 	/// edges (px).
 	const GAP: f32 = 6.0;
@@ -260,8 +290,20 @@ pub fn toggle_above(app: &mut Tern, anchor: NodeId, menu: Menu) -> Option<MenuHa
 	}
 	let r = app.ui.rect_now(anchor).raw();
 	let menu = show(app, r.x, r.y, Some(anchor), menu.keep_focus());
+	if foot {
+		app.ui.set_state(menu.root, FromFoot);
+	}
 	app.ui.observe_layer_anchor(menu.root, |doc, node, at| {
-		doc.toggle_class(node, "up", at.side == Side::Above)
+		let up = at.side == Side::Above;
+		let from_foot = doc.state::<FromFoot>(node).is_some();
+		if from_foot && up && at.constrained && !doc.has_class(node, "scroll") {
+			doc.after_layout(node, move |doc| {
+				let foot = doc.max_scroll(node).y;
+				doc.set_scroll(node, 0.0, foot);
+			});
+		}
+		doc.toggle_class(node, "up", up);
+		doc.toggle_class(node, "scroll", at.constrained);
 	});
 	app.ui.set_layer_anchor_sizing(
 		menu.root,
@@ -271,7 +313,7 @@ pub fn toggle_above(app: &mut Tern, anchor: NodeId, menu: Menu) -> Option<MenuHa
 			gap:    GAP,
 			margin: GAP,
 		}),
-		AnchorSizing::Fixed(Overflow::Flip),
+		AnchorSizing::Fit,
 	);
 	Some(menu)
 }
@@ -360,7 +402,7 @@ fn settle(app: &mut Tern) {
 	}
 }
 
-/// Closes the open menu or rename field; returns whether one was open.
+/// Closes the open menu or editor; returns whether one was open.
 pub fn close(app: &mut Tern) -> bool {
 	let mut closed = false;
 	app.menus.invoker = None;
@@ -369,9 +411,12 @@ pub fn close(app: &mut Tern) -> bool {
 		closed = menu.is_open(&app.ui);
 		menu.close(&mut app.ui);
 	}
-	if let Some(root) = app.menus.rename.take() {
+	if let Some(root) = app.menus.editor.take() {
 		if app.ui.contains(root) {
 			app.ui.take_state::<Renaming>(root);
+			if let Some(folder) = app.ui.take_state::<SessionFolder>(root) {
+				super::git::pathpick::detach(&mut app.ui, folder.picker);
+			}
 			app.ui.retire_top_layer(root);
 			stencil_kit::motion::leave(&mut app.ui, root, move |ui| {
 				if ui.contains(root) {
@@ -413,14 +458,14 @@ pub fn pressed_input(app: &mut Tern) -> bool {
 	app.menus.pressed && app.menus.open.is_some_and(|menu| menu.is_open(&app.ui)) && close(app)
 }
 
-/// Whether a menu or the rename field is open.
+/// Whether a menu or editor is open.
 pub const fn is_open(app: &Tern) -> bool {
-	app.menus.open.is_some() || app.menus.rename.is_some()
+	app.menus.open.is_some() || app.menus.editor.is_some()
 }
 
-/// Whether the rename field is open (it holds keyboard focus).
+/// Whether an editor is open (it holds keyboard focus).
 pub const fn editing(app: &Tern) -> bool {
-	app.menus.rename.is_some()
+	app.menus.editor.is_some()
 }
 
 /// A menu item running `command`, with its icon and shortcut.
@@ -521,6 +566,11 @@ pub fn pane_menu(app: &mut Tern, id: u64, menu: GridMenu) {
 /// app copied, and refuses it once the copy is no longer fresh).
 pub fn field_menu(app: &mut Tern, id: u64, x: f32, y: f32) {
 	use stencil_ui::EditCommand as E;
+	// A lost host's text has no field: the press gets the text's own menu.
+	if app.session.pane(id).is_some_and(Pane::keeps_text) {
+		pane_menu(app, id, GridMenu { x, y, ..GridMenu::default() });
+		return;
+	}
 	if super::composer::focused_grid(app) != Some(id) {
 		return;
 	}
@@ -608,6 +658,26 @@ pub fn grip_menu(app: &mut Tern, id: u64, grip: NodeId) {
 	open_pane_menu(app, id, None, Some(grip), r.x, r.y + r.h + 4.0);
 }
 
+/// Capture the clicked picture now: the transcript can change while the
+/// menu is open. Decode it only if the user chooses Copy Image.
+pub(super) fn copy_image_item(app: &Tern, id: u64, hit: NodeId) -> Option<MenuItem> {
+	use super::notebook::output;
+
+	let bytes = output::images::image_at(&app.ui, hit).or_else(|| {
+		let pane = app.session.pane(id)?;
+		let term = pane.term.as_ref().or(pane.ended.as_ref())?;
+		app.stage.surfaces(id)?.image_at(&app.ui, term, hit)
+	})?;
+	Some(
+		MenuItem::new(stencil_i18n::tr!("core.menus.copy_image"))
+			.lead(Icon::Image)
+			.on_click(move |doc: &mut Document| {
+				let bytes = bytes.clone();
+				super::defer(doc, move |app| output::copy_image(app, bytes));
+			}),
+	)
+}
+
 /// Opens pane `id`'s menu at viewport (`x`, `y`), from toggle control
 /// `invoker` when one opened it; `press`, the press on the pane's content,
 /// adds the items about what lies under it.
@@ -634,10 +704,11 @@ fn open_pane_menu(
 	}
 	// A press in a text field gets the text field's menu (guesses, Cut, Copy,
 	// Paste, Select All), never the pane's: a native input or textarea the
-	// system way, a program's editor or composer through its own.
-	if let Some(p) = press.as_ref()
-		&& let Some(hit) = app.ui.hit_test(p.x, p.y)
-	{
+	// system way, a program's editor or composer through its own. In a lost
+	// host's text an editor is text like the rest.
+	let kept = app.session.pane(id).is_some_and(Pane::keeps_text);
+	let hit = press.as_ref().and_then(|p| app.ui.hit_test(p.x, p.y));
+	if let (Some(p), Some(hit)) = (&press, hit) {
 		let native = app.ui.inclusive_ancestors(hit).find(|&n| {
 			app.ui
 				.node(n)
@@ -649,10 +720,11 @@ fn open_pane_menu(
 		{
 			return;
 		}
-		let editor = app
-			.ui
-			.inclusive_ancestors(hit)
-			.any(|n| app.ui.has_class(n, "sf-ed-scroll"));
+		let editor = !kept
+			&& app
+				.ui
+				.inclusive_ancestors(hit)
+				.any(|n| app.ui.has_class(n, "sf-ed-scroll"));
 		// The right-click focuses the field first, as AppKit's does, so its rows
 		// act there; should the grid still not hold the keys, the pane menu
 		// shows.
@@ -698,12 +770,16 @@ fn open_pane_menu(
 		items.push(item(Command::InspectPage));
 		items.push(MenuItem::separator());
 	}
+	if let Some(copy) = hit.and_then(|hit| copy_image_item(app, id, hit)) {
+		items.push(copy);
+	}
 	let block = press.as_ref().and_then(|p| {
 		app.stage
 			.surfaces(id)
 			.and_then(|views| views.markdown_at(&app.ui, Vec2::new(p.x, p.y)))
 	});
-	let GridMenu { selected, link, hyperlink, selection_url, .. } = press.unwrap_or_default();
+	let GridMenu { selected, link, hyperlink, selection_url, command, .. } =
+		press.unwrap_or_default();
 	let copy_target = block.as_ref().filter(|_| !selected).map(|block| block.root);
 	// The link under the press, else the one the selection is.
 	let link = link
@@ -721,12 +797,24 @@ fn open_pane_menu(
 			items.push(copy_item(&stencil_i18n::tr!("core.menus.copy_as_markdown"), source));
 		}
 	}
+	if let Some(command) = command.filter(|_| shell && !chat) {
+		items.push(
+			MenuItem::new(Command::CopyCommandAndOutput.label())
+				.lead(Command::CopyCommandAndOutput.icon())
+				.on_click(move |doc: &mut Document| {
+					let command = command.clone();
+					super::defer(doc, move |app| copy_pressed(app, id, command));
+				}),
+		);
+	}
 	// A program's docked composer (omp's, an ACP chat's) takes the selection
 	// as a quote to reply under.
 	if selected && let Some(quoted) = super::composer::reply_quote(app, id) {
+		let command = Command::ReplyWithSelection;
 		items.push(
-			MenuItem::new(stencil_i18n::tr!("core.menus.reply_with_selection"))
-				.lead(Icon::TextQuote)
+			MenuItem::new(command.label())
+				.lead(command.icon())
+				.sub(keycaps(command))
 				.on_click(move |doc: &mut Document| {
 					let quoted = quoted.clone();
 					super::defer(doc, move |app| super::composer::reply(app, id, &quoted));
@@ -786,7 +874,19 @@ fn open_pane_menu(
 		}
 	}
 	if shell {
-		items.push(item(Command::Paste));
+		if !kept {
+			#[cfg(native)]
+			if let Some(share) = super::received::manual(app, id) {
+				items.push(
+					MenuItem::new(stencil_i18n::tr!("stage.received.paste_shared_item"))
+						.lead(Icon::Clipboard)
+						.on_click(move |doc| {
+							super::defer(doc, move |app| super::received::paste_shared(app, share))
+						}),
+				);
+			}
+			items.push(item(Command::Paste));
+		}
 		if !chat {
 			items.push(item(Command::SelectAll));
 		}
@@ -810,7 +910,10 @@ fn open_pane_menu(
 	let mut tools = Vec::new();
 	if shell {
 		if !chat {
-			tools.extend([Command::Find, Command::OpenScrollback, Command::Clear].map(item));
+			tools.extend([Command::Find, Command::OpenScrollback].map(item));
+		}
+		if !chat && !kept {
+			tools.push(item(Command::Clear));
 		}
 		if super::record::offered(app, id) {
 			let (label, icon) = if super::record::recording(&app.session, id).is_some() {
@@ -831,7 +934,7 @@ fn open_pane_menu(
 			);
 		}
 		tools.extend(hibernate_items(app, id));
-		if !chat {
+		if !chat && app.session.restartable(id) {
 			tools.push(item(Command::Restart));
 		}
 	} else if procs {
@@ -1179,12 +1282,12 @@ fn correct(app: &mut Tern, id: u64, typo: &Misspelling, guess: &str) {
 
 /// The pane menu's items for `url`, the link under the press in pane `id`,
 /// then a separator: a web link opens in a Tern browser block or the
-/// default browser (`target` first; one to a remote host's `localhost` also
-/// through a forwarded port, [`browser::open_forwarded`]), a `file://` link in a file block (as
-/// a click does; so is a link that is a path), anything else in its default
-/// app; the link (a file's path) copies. A file on this machine also opens
-/// in its default app and shows in Finder / Explorer. A `hyperlink` (OSC 8)
-/// opens through [`ask::hyperlink`].
+/// default browser (where `target` sends it first; one to a remote host's
+/// `localhost` also through a forwarded port, [`browser::open_forwarded`]), a
+/// `file://` link in a file block (as a click does; so is a link that is a
+/// path), anything else in its default app; the link (a file's path) copies.
+/// A file on this machine also opens in its default app and shows in Finder /
+/// Explorer. A `hyperlink` (OSC 8) opens through [`ask::hyperlink`].
 pub(super) fn link_items(
 	app: &Tern,
 	id: u64,
@@ -1253,10 +1356,11 @@ pub(super) fn link_items(
 				browser::open(app, &url);
 			},
 		);
-		match target {
-			LinkTarget::Tern => items.extend([inside, outside]),
-			LinkTarget::Browser => items.extend([outside, inside]),
-		}
+		items.extend(if target.in_tern(&url) {
+			[inside, outside]
+		} else {
+			[outside, inside]
+		});
 		// The default browser cannot reach the host's `localhost` by itself.
 		#[cfg(desktop)]
 		if app.session.forwards_page(host, &url) {
@@ -1329,9 +1433,9 @@ fn copy_item(label: &str, text: String) -> MenuItem {
 /// that runs a command on the active tab selects the tab first.
 ///
 /// Rename (which offers the tidy title), Copy link to chat for a tab running
-/// an omp chat, color label, resource limits and Send to cloud, then new,
-/// Move ([`tab_moves`]), session lock and close. Toggle control `invoker`
-/// (the phone's title) opens and closes it.
+/// an omp chat, Copy tab ID, color label, resource limits and Send to cloud,
+/// then new, Move ([`tab_moves`]), session lock and close. Toggle control
+/// `invoker` (the phone's title) opens and closes it.
 pub fn tab_menu(app: &mut Tern, invoker: Option<NodeId>, tab: Option<u64>, x: f32, y: f32) {
 	if invoker.is_some_and(|i| untoggle(app, i)) {
 		return;
@@ -1359,10 +1463,10 @@ pub fn tab_menu(app: &mut Tern, invoker: Option<NodeId>, tab: Option<u64>, x: f3
 	if super::session_link::tab_shows(app, id) {
 		items.push(item(Command::CopySessionLink));
 	}
-	items.extend([
-		MenuItem::row(stencil_i18n::tr!("core.menus.color"), swatches).lead(Icon::Palette),
-		MenuItem::separator(),
-	]);
+	let id_at = items.len();
+	items.push(MenuItem::row(stencil_i18n::tr!("core.menus.color"), swatches).lead(Icon::Palette));
+	let alerts_at = items.len();
+	items.push(MenuItem::separator());
 	items.extend(limit_rows(app, id));
 	#[cfg(cloud)]
 	let send = send_row(app, limits);
@@ -1381,6 +1485,9 @@ pub fn tab_menu(app: &mut Tern, invoker: Option<NodeId>, tab: Option<u64>, x: f3
 		}
 	}
 	items.extend([MenuItem::separator(), item(Command::NewTab)]);
+	if super::vtabs::vertical(app) {
+		items.push(item(Command::NewSession));
+	}
 	items.extend(tab_moves(app, id, inactive));
 	let lock_at = items.len();
 	items.push(MenuItem::separator());
@@ -1389,17 +1496,69 @@ pub fn tab_menu(app: &mut Tern, invoker: Option<NodeId>, tab: Option<u64>, x: f3
 	}
 	// Close tab closes the tabs picked together ([`super::tabbar::picked`]).
 	let mut close = item(Command::CloseTab);
-	let picked = super::tabbar::picked(app).len();
-	if picked > 0 {
-		close.label = stencil_i18n::tr!("core.menus.close_tabs", count = picked);
+	let picked = tabbar::picked(app);
+	if !picked.is_empty() {
+		close.label = stencil_i18n::tr!("core.menus.close_tabs", count = picked.len());
 	}
 	items.push(close);
 	if inactive {
 		items = items.into_iter().map(|row| opening(row, id)).collect();
 	}
-	// The horizontal strip has no session heading to right-click. Target
-	// this tab's session without switching tabs to change its lock.
-	items.insert(lock_at, session_lock(app, space));
+	// In a horizontal strip (especially with one session, where the session
+	// button hides and empty bar chrome is a window drag region), a tab's
+	// menu is the non-drag control for its session's rename, color and lock
+	// without switching tabs.
+	if !super::vtabs::vertical(app)
+		&& !super::phone::on(app)
+		&& let Some(space_color) = app.session.space_of(space).map(|s| s.color)
+	{
+		let session_items = vec![
+			MenuItem::new(Command::RenameSession.label_in(app))
+				.lead(Command::RenameSession.icon())
+				.sub(keycaps(Command::RenameSession))
+				.on_click(move |doc: &mut Document| {
+					super::defer(doc, move |app| {
+						let anchor = super::sessions::anchor(app);
+						rename_session(app, space, anchor);
+					});
+				}),
+			MenuItem::row(stencil_i18n::tr!("core.menus.color"), space_swatches(space, space_color))
+				.lead(Icon::Palette),
+			MenuItem::separator(),
+			session_lock(app, space),
+		];
+		items.insert(
+			lock_at,
+			MenuItem::submenu(stencil_i18n::tr!("phone.switch.session"), session_items)
+				.lead(Icon::Stack),
+		);
+	} else {
+		items.insert(lock_at, session_lock(app, space));
+	}
+	// Turning this tab's alerts on or off does not open it.
+	items.insert(alerts_at, alerts(app, id));
+	// Copying this tab's id needs no switch either.
+	let mut copy = item(Command::CopyTabId);
+	copy.on_click = Some(Rc::new(move |doc: &mut Document| {
+		super::defer(doc, move |app| super::commands::copy_tab_id(app, id));
+	}));
+	items.insert(id_at, copy);
+	// Outside `opening`: plugins get the pressed tab, not a focus change.
+	#[cfg(native)]
+	{
+		let extra = app.plugins.tab_items(&app.session, id, &picked);
+		if !extra.is_empty() {
+			items.push(MenuItem::separator());
+			items.extend(extra.into_iter().map(|(title, icon, action)| {
+				MenuItem::new(title)
+					.lead(icon)
+					.on_click(move |doc: &mut Document| {
+						let action = action.clone();
+						super::defer(doc, move |app| action.run(app));
+					})
+			}));
+		}
+	}
 	let menu = open(app, x, y, invoker, items);
 	at_pointer(app, menu, invoker);
 	draft(app, menu, id);
@@ -1477,30 +1636,59 @@ fn session_lock(app: &Tern, space: u64) -> MenuItem {
 		})
 }
 
-/// The menu of session `space`'s head `head` in the vertical tab list:
-/// rename, a new tab in it, lock and close, about that session without
-/// switching to it (but for New tab, which shows the tab it makes).
+/// The tab menus' row muting tab `id` or letting its alerts through again. It
+/// says what it does, as [`session_lock`] does: a check would indent every
+/// other row of the menu.
+fn alerts(app: &Tern, id: u64) -> MenuItem {
+	let muted = app.session.inbox.muted(id);
+	let (label, icon) = if muted {
+		(stencil_i18n::tr!("core.menus.unmute_tab"), Icon::Bell)
+	} else {
+		(stencil_i18n::tr!("phone.attention.mute_tab"), Icon::BellOff)
+	};
+	MenuItem::new(label)
+		.lead(icon)
+		.on_click(move |doc: &mut Document| {
+			super::defer(doc, move |app| super::attention::set_alerts(app, id, muted));
+		})
+}
+
+/// The menu of session `space` (its vertical list head `head`, or the tab
+/// bar's session button): rename, color label, start folder, a new tab in it,
+/// a new session on its host, lock and close.
 pub fn session_menu(app: &mut Tern, space: u64, head: NodeId, x: f32, y: f32) {
-	if app.session.space_of(space).is_none() {
+	let Some(color) = app.session.space_of(space).map(|s| s.color) else {
 		return;
-	}
+	};
 	let row = |command: Command| {
 		MenuItem::new(command.label_in(app))
 			.lead(command.icon())
 			.sub(keycaps(command))
 	};
-	let items = vec![
-		row(Command::RenameSession).on_click(move |doc: &mut Document| {
-			super::defer(doc, move |app| rename_session(app, space, head));
-		}),
-		row(Command::NewTab).on_click(move |doc: &mut Document| {
+	let create = |command: Command| {
+		row(command).on_click(move |doc: &mut Document| {
 			super::defer(doc, move |app| {
 				if space != app.session.space {
 					app.session.switch_space(space);
 				}
-				Command::NewTab.run(app);
+				if space == app.session.space {
+					command.run(app);
+				}
 			});
+		})
+	};
+	let items = vec![
+		row(Command::RenameSession).on_click(move |doc: &mut Document| {
+			super::defer(doc, move |app| rename_session(app, space, head));
 		}),
+		MenuItem::row(stencil_i18n::tr!("core.menus.color"), space_swatches(space, color))
+			.lead(Icon::Palette),
+		row(Command::SetSessionStartFolder).on_click(move |doc: &mut Document| {
+			super::defer(doc, move |app| edit_session_start_folder(app, space, head));
+		}),
+		MenuItem::separator(),
+		create(Command::NewTab),
+		create(Command::NewSession),
 		MenuItem::separator(),
 		session_lock(app, space),
 		row(Command::CloseSession).on_click(move |doc: &mut Document| {
@@ -1707,6 +1895,7 @@ fn limit_slider<T: Copy + Ord + 'static>(
 		.disabled(why.is_some());
 	MenuChild::new(move |doc: &mut Document, slot: NodeId| {
 		let root = doc.mount_component::<Slider>(slot, slider);
+		doc.add_class(root, "tn-limit-slider");
 		#[cfg(desktop)]
 		doc.attach_component_sheets(root, "slider", &[super::cloud::CLOUD]);
 		doc.on_action::<SliderAction>(root, move |doc, act| {
@@ -1783,6 +1972,7 @@ pub fn overview_tab(app: &mut Tern, id: u64, anchor: NodeId, x: f32, y: f32) {
 			.on_click(move |doc: &mut Document| {
 				super::defer(doc, move |app| rename_tab(app, id, anchor));
 			}),
+		alerts(app, id),
 	];
 	if !sessions.is_empty() {
 		let mut moves = vec![MenuItem::section(stencil_i18n::tr!("core.menus.sessions"))];
@@ -1813,34 +2003,39 @@ fn tab_menu_skin(ui: &mut Document, host: NodeId) {
 	]);
 }
 
-/// The tab menu's color swatches: every [`TabColor`], `current` checked. A
-/// click labels the tab that opened the menu; on the checked one it takes
-/// the color off (as Finder's tag colors do), its × showing under the
-/// pointer.
-fn swatches(id: u64, current: Option<TabColor>) -> MenuChild {
+fn swatch_label(color: TabColor) -> Cow<'static, str> {
+	match color {
+		TabColor::Red => stencil_i18n::tr!("core.menus.swatch_red"),
+		TabColor::Orange => stencil_i18n::tr!("core.menus.swatch_orange"),
+		TabColor::Yellow => stencil_i18n::tr!("core.menus.swatch_yellow"),
+		TabColor::Green => stencil_i18n::tr!("core.menus.swatch_green"),
+		TabColor::Teal => stencil_i18n::tr!("core.menus.swatch_teal"),
+		TabColor::Blue => stencil_i18n::tr!("core.menus.swatch_blue"),
+		TabColor::Purple => stencil_i18n::tr!("core.menus.swatch_purple"),
+		TabColor::Pink => stencil_i18n::tr!("core.menus.swatch_pink"),
+	}
+}
+
+/// Color swatches for a tab or session menu: every [`TabColor`], `current`
+/// checked. A click labels the target; on the checked one it takes the color
+/// off (as Finder's tag colors do), its × showing under the pointer.
+fn color_swatches(
+	current: Option<TabColor>,
+	apply: impl Fn(&mut Tern, Option<TabColor>) + Copy + 'static,
+) -> MenuChild {
 	MenuChild::new(move |ui, slot| {
-		let label = |color| match color {
-			TabColor::Red => stencil_i18n::tr!("core.menus.swatch_red"),
-			TabColor::Orange => stencil_i18n::tr!("core.menus.swatch_orange"),
-			TabColor::Yellow => stencil_i18n::tr!("core.menus.swatch_yellow"),
-			TabColor::Green => stencil_i18n::tr!("core.menus.swatch_green"),
-			TabColor::Teal => stencil_i18n::tr!("core.menus.swatch_teal"),
-			TabColor::Blue => stencil_i18n::tr!("core.menus.swatch_blue"),
-			TabColor::Purple => stencil_i18n::tr!("core.menus.swatch_purple"),
-			TabColor::Pink => stencil_i18n::tr!("core.menus.swatch_pink"),
-		};
 		let remove = stencil_i18n::tr!("core.menus.remove_color");
 		let host = ui!(retain ui, slot =>
 			<span class="tn-tc-sws">
 				for color in TabColor::ALL, key = color.key() {
 					<button class="tn-tc-sw" class:on={Some(color) == current}
 						data-tc={color.key()} role="menuitemcheckbox"
-						aria-checked={(Some(color) == current).to_string()} aria-label={label(color)}
-						title={if Some(color) == current { remove.clone() } else { label(color) }}
+						aria-checked={(Some(color) == current).to_string()} aria-label={swatch_label(color)}
+						title={if Some(color) == current { remove.clone() } else { swatch_label(color) }}
 						on:click={move |doc: &mut Document, _| {
 							let pick = (Some(color) != current).then_some(color);
 							super::defer(doc, move |app| {
-								app.session.color_tab(id, pick);
+								apply(app, pick);
 								app.render();
 							});
 						}}><i:x/></button>
@@ -1849,6 +2044,16 @@ fn swatches(id: u64, current: Option<TabColor>) -> MenuChild {
 		);
 		tab_menu_skin(ui, host);
 	})
+}
+
+/// The tab menu's color swatches.
+fn swatches(id: u64, current: Option<TabColor>) -> MenuChild {
+	color_swatches(current, move |app, pick| app.session.color_tab(id, pick))
+}
+
+/// The session menu's color swatches.
+fn space_swatches(space: u64, current: Option<TabColor>) -> MenuChild {
+	color_swatches(current, move |app, pick| app.session.color_space(space, pick))
 }
 
 /// Opens the active tab's rename field, shared with the session when linked.
@@ -1877,23 +2082,28 @@ fn rename_tab(app: &mut Tern, id: u64, anchor: NodeId) {
 	let current = app.session.tab_title(tab);
 	let blank = app.session.auto_title(tab);
 	let tidy = app.session.tidy_name(id);
-	let title = if app.session.shared_name_tab(tab.space) == Some(id) {
+	let shared = app.session.shared_name_tab(tab.space) == Some(id);
+	let title = if shared {
 		stencil_i18n::tr!("core.menus.rename_session")
 	} else {
 		stencil_i18n::tr!("core.menus.rename_tab_2")
 	};
-	open_rename(app, &title, &current, &blank, anchor, Renaming::Tab(id), tidy);
+	let space_color = shared.then(|| {
+		let color = app.session.space_of(tab.space).and_then(|s| s.color);
+		(tab.space, color)
+	});
+	open_rename(app, &title, &current, &blank, anchor, Renaming::Tab(id), tidy, space_color);
 }
 
-/// Opens the rename field under `anchor` for session `id`, holding its name:
-/// under the session button for Rename session…, under its row in the
-/// session switcher ([`super::palette`]).
+/// Opens the rename field under `anchor` for session `id`, holding its name
+/// and a swatch row to tint its top bar: under the session button for Rename
+/// session…, under its row in the session switcher ([`super::palette`]).
 pub fn rename_session(app: &mut Tern, id: u64, anchor: NodeId) {
 	if let Some(tab) = app.session.shared_name_tab(id) {
 		return rename_tab(app, tab, anchor);
 	}
 	close(app);
-	let Some(current) = app.session.space_of(id).map(|s| s.name.clone()) else {
+	let Some((current, color)) = app.session.space_of(id).map(|s| (s.name.clone(), s.color)) else {
 		return;
 	};
 	open_rename(
@@ -1904,7 +2114,43 @@ pub fn rename_session(app: &mut Tern, id: u64, anchor: NodeId) {
 		anchor,
 		Renaming::Session(id),
 		None,
+		Some((id, color)),
 	);
+}
+
+/// Edit the captured Session without switching to it. `anchor` is the
+/// control or switcher row that opened the editor.
+pub fn edit_session_start_folder(app: &mut Tern, id: u64, anchor: NodeId) {
+	use super::git::pathpick;
+
+	close(app);
+	if super::phone::on(app) {
+		super::phone_start_folder::open(app, id);
+		return;
+	}
+	let (name, value, source) = match session_folder::draft(app, id) {
+		Ok(draft) => draft,
+		Err(error) => return error.show(app),
+	};
+	let title = Command::SetSessionStartFolder.label_in(app);
+	let label = stencil_i18n::tr!("prefs.pages.start_folder");
+	app.menus.opener = opener(app);
+	let (origin, body) = editor_mount(app, anchor);
+	let ui = &mut app.ui;
+	let pop = ui!(retain ui, body =>
+		<div class="pop tn-rename tn-session-start-folder" role="dialog" aria-label={title.as_ref()}/>
+	);
+	ui.attach_component_sheets(pop, stencil_kit::POPUP_HOST, &[super::git::DIALOG]);
+	let picker = pathpick::mount_expression(app, pop, &name, &value, &label, source);
+	let input = picker.input;
+	app.ui.set_attr(input, "aria-label", label.into_owned());
+	SessionFolder::bind(app, id, pop, picker, false);
+	app.ui.set_attr(input, "enterkeyhint", "done");
+	app.ui.on_event(input, EventKind::Blur, move |doc, _| {
+		super::defer(doc, move |app| cancel_editor(app, pop));
+	});
+	show_editor(app, pop, origin, true);
+	app.ui.focus(input);
 }
 
 /// Opens the rename field under `anchor` for remote host `id`, holding
@@ -1931,6 +2177,7 @@ pub fn rename_host(
 		anchor,
 		Renaming::Host(id),
 		None,
+		None,
 	);
 }
 
@@ -1952,6 +2199,7 @@ pub fn rename_saved_host(
 		&blank,
 		anchor,
 		Renaming::Saved(spec),
+		None,
 		None,
 	);
 }
@@ -1976,8 +2224,9 @@ pub fn rename_github(
 		anchor,
 		Renaming::GitHub(repo, number, pull),
 		None,
+		None,
 	);
-	if let Some(pop) = app.menus.rename {
+	if let Some(pop) = app.menus.editor {
 		app.ui.add_class(pop, "wide");
 	}
 }
@@ -1994,18 +2243,47 @@ pub fn new_profile(app: &mut Tern, id: u64, anchor: NodeId) {
 		anchor,
 		Renaming::Profile(id),
 		None,
+		None,
+	);
+}
+
+/// Opens the name field under `anchor` (a row of the Functions list, or its New
+/// folder button) for a function folder of disassembler block `id`.
+pub fn name_function_folder(app: &mut Tern, id: u64, anchor: NodeId, edit: FolderEdit) {
+	close(app);
+	let (title, current) = match &edit {
+		FolderEdit::Create { .. } => (stencil_i18n::tr!("disasm.new_folder_title"), String::new()),
+		FolderEdit::Rename { path } => {
+			let name = path.rsplit('/').next().unwrap_or_default();
+			(stencil_i18n::tr!("disasm.rename_folder_title"), name.to_owned())
+		},
+	};
+	open_rename(
+		app,
+		&title,
+		&current,
+		&stencil_i18n::tr!("disasm.folder_name"),
+		anchor,
+		Renaming::FunctionFolder(id, edit),
+		None,
+		None,
 	);
 }
 
 /// The rename field under `anchor`, holding `current`: a menu whose first
 /// row is the field itself, borderless, `blank` (what a blank name gives)
 /// as its italic placeholder and `title` (what ↵ does) at its end; `tidy`,
-/// a name it offers (a tab's tidy title), is a row under it. ↓ and ↑ move
-/// the highlight between them, typing brings it back to the field, and ↵
-/// saves the highlighted one, as a click on the offer does. No title, no
-/// key legend, no buttons: ↵, Esc and a press outside say themselves. On a
+/// a name it offers (a tab's tidy title), is a row under it, and
+/// `space_color` adds a keyboard-operable color swatch row for session `id`
+/// (Tab / Shift+Tab moves between the field and the swatches without losing
+/// the draft, ←/→/Home/End step through swatches, Space/Enter toggles the
+/// focused color, Esc cancels). ↓ and ↑ move the highlight between the field
+/// and offer, typing brings it back to the field, and ↵ in the field saves
+/// the highlighted one, as a click on the offer does. No title, no key
+/// legend, no buttons: ↵, Esc and a press outside say themselves. On a
 /// phone it docks at the window's foot, above the keyboard
 /// (phone-layout.css), instead of under `anchor`.
+#[allow(clippy::too_many_arguments, reason = "internal popover builder")]
 fn open_rename(
 	app: &mut Tern,
 	title: &str,
@@ -2014,26 +2292,19 @@ fn open_rename(
 	anchor: NodeId,
 	target: Renaming,
 	tidy: Option<String>,
+	space_color: Option<(u64, Option<TabColor>)>,
 ) {
 	app.menus.opener = opener(app);
-	let origin = if app.ui.contains(anchor) {
-		anchor
-	} else {
-		app.ui.body()
-	};
-	let body = tern_plugins::replica::slots::resolve(
-		&app.ui,
-		origin,
-		tern_plugins::replica::slots::Slot::Menu,
-	)
-	.expect("shell menu mount");
+	let (origin, body) = editor_mount(app, anchor);
 	let ui = &mut app.ui;
-	let (mut row, mut field, mut offer) = (NodeId::default(), NodeId::default(), NodeId::default());
+	let (mut row, mut field, mut offer, mut sws) =
+		(NodeId::default(), NodeId::default(), NodeId::default(), NodeId::default());
 	// Patch markup binds only a closure literal as a handler (any other
 	// expression is an action it emits): the offer's click takes its own copy.
 	let offered = tidy.clone().unwrap_or_default();
+	let remove = stencil_i18n::tr!("core.menus.remove_color");
 	let pop = ui!(retain ui, body =>
-		<div class="pop tn-rename" role="dialog" aria-label={title.to_owned()}>
+		<div class="pop tn-rename" class:has-colors={space_color.is_some()} role="dialog" aria-label={title.to_owned()}>
 			<div class="tn-rename-row sel" data-field="" ref={&mut row}>
 				<i:pen/>
 				<div class="tn-rename-slot" ref={&mut field}></div>
@@ -2045,7 +2316,7 @@ fn open_rename(
 					on:click={move |doc: &mut Document, _: &mut Event| {
 						let name = offered.clone();
 						super::defer(doc, move |app| {
-							if let Some(pop) = app.menus.rename {
+							if let Some(pop) = app.menus.editor {
 								rename_commit(app, pop, &name);
 							}
 						});
@@ -2055,15 +2326,41 @@ fn open_rename(
 					<span class="tn-rename-act">{stencil_i18n::tr!("core.menus.suggested")}</span>
 				</button>
 			}
+			if let Some((space, current_color)) = space_color {
+				<div class="tn-rename-colors">
+					<i:palette/>
+					<span class="tn-rename-color-lbl">{stencil_i18n::tr!("core.menus.color")}</span>
+					<span class="tn-tc-sws" role="group" aria-label={stencil_i18n::tr!("core.menus.color")} ref={&mut sws}>
+						for color in TabColor::ALL, key = color.key() {
+							<button class="tn-tc-sw" class:on={Some(color) == current_color}
+								tabindex={if Some(color) == current_color || (current_color.is_none() && color == TabColor::ALL[0]) { "0" } else { "-1" }}
+								data-tc={color.key()} role="menuitemcheckbox"
+								aria-checked={(Some(color) == current_color).to_string()}
+								aria-label={swatch_label(color)}
+								title={if Some(color) == current_color { remove.clone() } else { swatch_label(color) }}
+								on:pointerdown={|_: &mut Document, ev: &mut Event| ev.prevent()}
+								on:click={move |doc: &mut Document, _| {
+									super::defer(doc, move |app| {
+										toggle_rename_swatch(app, sws, space, color);
+									});
+								}}><i:x/></button>
+						}
+					</span>
+				</div>
+			}
 		</div>
 	);
+	if space_color.is_some() {
+		tab_menu_skin(ui, pop);
+	}
 	ui.set_state(pop, target);
 	let edit_root = ui.mount_component::<InlineEdit>(
 		field,
 		InlineEdit::default()
 			.value(current)
 			.label(title)
-			.class("tn-rename-in"),
+			.class("tn-rename-in")
+			.walk(space_color.is_some()),
 	);
 	// The slot is nested, so bind the whole row to its input explicitly.
 	// A previous popover can still be fading when this one opens.
@@ -2087,6 +2384,85 @@ fn open_rename(
 			pick(doc, offered);
 		});
 	}
+	if let Some((space, _)) = space_color {
+		// Keyboard navigation inside the swatch row: ←/→/Home/End move the
+		// roving focus between swatches, Space/Enter toggles the focused color
+		// without disturbing the rename draft, Tab/Shift+Tab/↑ returns to the
+		// name field, and Esc cancels.
+		let focus_swatch = move |doc: &mut Document, target: NodeId| {
+			for &btn in &doc.children(sws).to_vec() {
+				doc.set_attr(btn, "tabindex", if btn == target { "0" } else { "-1" });
+			}
+			doc.toggle_class(row, "sel", false);
+			doc.toggle_class(offer, "sel", false);
+			doc.focus(target);
+		};
+		ui.on_event(sws, EventKind::KeyDown, move |doc, ev| {
+			let buttons = doc.children(sws).to_vec();
+			let Some(at) = doc
+				.focused()
+				.and_then(|f| buttons.iter().position(|&b| b == f))
+			else {
+				return;
+			};
+			match ev.key {
+				Some(Key::Left) => {
+					ev.prevent();
+					ev.stop();
+					let next = if at == 0 { buttons.len() - 1 } else { at - 1 };
+					focus_swatch(doc, buttons[next]);
+				},
+				Some(Key::Right) => {
+					ev.prevent();
+					ev.stop();
+					focus_swatch(doc, buttons[(at + 1) % buttons.len()]);
+				},
+				Some(Key::Home) => {
+					ev.prevent();
+					ev.stop();
+					focus_swatch(doc, buttons[0]);
+				},
+				Some(Key::End) => {
+					ev.prevent();
+					ev.stop();
+					focus_swatch(doc, buttons[buttons.len() - 1]);
+				},
+				Some(Key::Enter | Key::Space) => {
+					ev.prevent();
+					ev.stop();
+					let color = TabColor::ALL[at];
+					super::defer(doc, move |app| {
+						toggle_rename_swatch(app, sws, space, color);
+					});
+				},
+				Some(Key::Tab | Key::Up) => {
+					ev.prevent();
+					ev.stop();
+					pick(doc, false);
+					doc.focus(edit_root);
+				},
+				Some(Key::Escape) => {
+					ev.prevent();
+					ev.stop();
+					super::defer(doc, move |app| cancel_editor(app, pop));
+				},
+				_ => {},
+			}
+		});
+		// Leaving the popover via Tab/click outside from a swatch closes it,
+		// while moving between swatches or back to the input keeps the draft.
+		ui.on_event(pop, EventKind::FocusOut, move |doc, _| {
+			super::defer(doc, move |app| {
+				let inside = app
+					.ui
+					.focused()
+					.is_some_and(|f| app.ui.closest(f, ".tn-rename") == Some(pop));
+				if !inside {
+					cancel_editor(app, pop);
+				}
+			});
+		});
+	}
 	ui.on_action::<InlineEditAction>(edit_root, move |doc, act| {
 		match act {
 			InlineEditAction::Commit(name) => {
@@ -2096,22 +2472,95 @@ fn open_rename(
 				};
 				super::defer(doc, move |app| rename_commit(app, pop, &name));
 			},
-			InlineEditAction::Blur(_) | InlineEditAction::Cancel => {
-				super::defer(doc, move |app| rename_cancel(app, pop));
+			InlineEditAction::Blur(_) => {
+				let inside = doc
+					.focused()
+					.is_some_and(|f| doc.closest(f, ".tn-rename") == Some(pop));
+				if !inside {
+					super::defer(doc, move |app| cancel_editor(app, pop));
+				}
+			},
+			InlineEditAction::Cancel => {
+				super::defer(doc, move |app| cancel_editor(app, pop));
 			},
 			InlineEditAction::Input(_) => pick(doc, false),
+			InlineEditAction::Move(_, dir) if space_color.is_some() => {
+				let buttons = doc.children(sws).to_vec();
+				let target = match dir {
+					InlineEditDirection::Next => buttons
+						.iter()
+						.copied()
+						.find(|&b| doc.has_class(b, "on"))
+						.or_else(|| buttons.first().copied()),
+					InlineEditDirection::Previous => buttons
+						.iter()
+						.copied()
+						.find(|&b| doc.has_class(b, "on"))
+						.or_else(|| buttons.last().copied()),
+				};
+				if let Some(target) = target {
+					for &btn in &buttons {
+						doc.set_attr(btn, "tabindex", if btn == target { "0" } else { "-1" });
+					}
+					doc.toggle_class(row, "sel", false);
+					doc.toggle_class(offer, "sel", false);
+					doc.focus(target);
+				}
+			},
 			InlineEditAction::Move(..) => {},
 		}
 		true
 	});
+	show_editor(app, pop, origin, false);
+	// The switcher's query keeps keyboard focus until the editor is in
+	// the top layer. Row shortcuts must not run while renaming.
+	app.ui.focus(edit_root);
+}
+
+/// The anchor and logical mount of an editor in the current window layout.
+fn editor_mount(app: &Tern, anchor: NodeId) -> (NodeId, NodeId) {
+	let origin = if app.ui.contains(anchor) {
+		anchor
+	} else {
+		app.ui.body()
+	};
+	let body = tern_plugins::replica::slots::resolve(
+		&app.ui,
+		origin,
+		tern_plugins::replica::slots::Slot::Menu,
+	)
+	.expect("shell menu mount");
+	(origin, body)
+}
+
+/// Shows editor `pop` under `origin`; one that may `flip` opens over it
+/// where its completions have no room under it. A phone docks it at the
+/// window's foot (phone-layout.css).
+fn show_editor(app: &mut Tern, pop: NodeId, origin: NodeId, flip: bool) {
 	if !super::phone::on(app) {
+		let rect = app.ui.rect(origin);
 		// The field stays where it opens, so a tab still sliding over gets it
 		// under where the tab comes to rest.
-		let raw = app.ui.rect(origin).raw() - tabbar::shift(app, origin);
-		place_at(&mut app.ui, pop, raw.x, raw.y + raw.h + 6.0);
+		let raw = rect.raw() - tabbar::shift(app, origin);
+		if !flip {
+			place_at(&mut app.ui, pop, raw.x, raw.y + raw.h + 6.0);
+		} else if origin == app.ui.body() || raw.is_empty() {
+			place_at(&mut app.ui, pop, 8.0, 56.0);
+		} else {
+			app.ui.set_layer_anchor_sizing(
+				pop,
+				Some(AnchorPlacement {
+					anchor: Anchor::Rect(rect),
+					prefer: Side::Below,
+					gap:    6.0,
+					margin: 8.0,
+				}),
+				AnchorSizing::Fixed(Overflow::Flip),
+			);
+		}
 		super::dock::seat(app, pop, Some(origin), raw.x, raw.y);
 	}
-	app.menus.rename = Some(pop);
+	app.menus.editor = Some(pop);
 	app.ui.show_top_layer(
 		pop,
 		stencil_ui::top_layer::LayerTier::Popover,
@@ -2121,7 +2570,36 @@ fn open_rename(
 		.set_layer_key_scope(pop, stencil_ui::top_layer::KeyScope::Local);
 	app.ui.set_layer_light_dismiss(pop, None);
 	app.ui
-		.on_layer_dismiss(pop, move |doc| super::defer(doc, move |app| rename_cancel(app, pop)));
+		.on_layer_dismiss(pop, move |doc| super::defer(doc, move |app| cancel_editor(app, pop)));
+}
+
+/// Toggles session `space`'s `color` from the Rename session popover and
+/// keeps the swatch row's `.on`, `aria-checked`, and tooltips in sync.
+fn toggle_rename_swatch(app: &mut Tern, sws: NodeId, space: u64, color: TabColor) {
+	let cur = app.session.space_of(space).and_then(|s| s.color);
+	let pick = (cur != Some(color)).then_some(color);
+	app.session.color_space(space, pick);
+	if app.ui.contains(sws) {
+		let remove = stencil_i18n::tr!("core.menus.remove_color");
+		for &btn in &app.ui.children(sws).to_vec() {
+			let key = app
+				.ui
+				.attr(btn, "data-tc")
+				.and_then(|v| v.text())
+				.map(Cow::into_owned);
+			let on = pick.is_some_and(|c| Some(c.key()) == key.as_deref());
+			app.ui.toggle_class(btn, "on", on);
+			app.ui.set_attr(btn, "aria-checked", on.to_string());
+			if let Some(c) = TabColor::ALL
+				.into_iter()
+				.find(|c| Some(c.key()) == key.as_deref())
+			{
+				let tip = if on { remove.clone() } else { swatch_label(c) };
+				app.ui.set_attr(btn, "title", tip);
+			}
+		}
+	}
+	app.render();
 }
 
 /// Saves the edited name through the target's own operation.
@@ -2143,6 +2621,13 @@ fn rename_commit(app: &mut Tern, pop: NodeId, name: &str) {
 			});
 		},
 		Renaming::GitHub(..) => {},
+		Renaming::FunctionFolder(id, edit) => {
+			// A folder needs a name.
+			let name = name.trim();
+			if !name.is_empty() {
+				super::disasm::send_op(app, id, edit.named(name));
+			}
+		},
 		#[cfg(native)]
 		Renaming::Host(id) => app.session.rename_host(id, name),
 		#[cfg(native)]
@@ -2159,17 +2644,24 @@ fn rename_commit(app: &mut Tern, pop: NodeId, name: &str) {
 			}
 		},
 	}
-	rename_cancel(app, pop);
+	cancel_editor(app, pop);
 }
 
 /// A retiring editor's blur must not close its replacement.
-fn rename_cancel(app: &mut Tern, pop: NodeId) {
-	if app.menus.rename != Some(pop) {
+fn cancel_editor(app: &mut Tern, pop: NodeId) {
+	if app.menus.editor != Some(pop) {
 		return;
 	}
 	let restore = app.menus.opener.take();
+	// The palette owns focus when it closes, including while it animates out.
+	let palette_closed = app.ui.state::<SessionFolder>(pop).is_some()
+		&& !super::palette::is_open(app)
+		&& restore.is_some_and(|n| app.ui.contains(n) && app.ui.closest(n, "#pal").is_some());
 	close(app);
 	app.render();
+	if palette_closed {
+		return;
+	}
 	// Saving a host name can rebuild the Settings row that opened the editor.
 	if super::prefs::is_open(app) && restore.is_none_or(|n| !app.ui.contains(n)) {
 		app.prefs.kit.focus(&mut app.ui);
@@ -2237,6 +2729,309 @@ mod tests {
 		assert!(!app.ui.has_class(root, "copy-target"));
 	}
 
+	/// A screen on which a shell ran `runs`, each a line and its output, and
+	/// takes input.
+	fn ran(runs: &[(&str, &str)]) -> stencil_term::Screen {
+		let config =
+			stencil_term::Config { fold_long_output: true, ..stencil_term::Config::default() };
+		let mut screen = stencil_term::Screen::with_config(80, 24, config);
+		screen
+			.set_surface_env(stencil_term::SurfaceEnv { keep_commands: true, ..screen.surface_env() });
+		let prompt = "\x1b_npp;s;{\"status\":0}\x1b\\\x1b]133;A\x07  \x1b]133;B\x07";
+		for (line, output) in runs {
+			screen.feed(
+				format!("{prompt}{line}\r\n\x1b]133;C;cmdline={line}\x07{output}\r\n\x1b]133;D;0\x07")
+					.as_bytes(),
+			);
+		}
+		screen.feed(prompt.as_bytes());
+		screen
+	}
+
+	const THREE: [(&str, &str); 3] = [("one", "first"), ("two", "second"), ("three", "third")];
+
+	/// A shell showing `screen` with Command blocks on, on a desktop or a
+	/// tablet: the app, the pane and its blocks' rects, the prompt taking
+	/// input last.
+	fn shell(tablet: bool, screen: stencil_term::Screen) -> (Tern, u64, Vec<stencil_ui::gfx::Rect>) {
+		let settings = Settings { command_blocks: true, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1180.0, 820.0, 1.0);
+		if tablet {
+			phone::Script::Phone(None)
+				.run(&mut app)
+				.expect("the touch client");
+			assert!(phone::client(&app) && !phone::on(&app), "a tablet");
+		}
+		let pane = app.session.focus_id().expect("a pane");
+		let inbox = stencil_term::Inbox::new();
+		app.session.pane_mut(pane).expect("the pane").term =
+			Some(stencil_term::Terminal::remote(screen, crate::session::tests::Played, &inbox));
+		app.render();
+		for now in [0.0, 500.0, 1000.0] {
+			stencil_window::update(&mut app, now);
+		}
+		app.stage.reclaim_terms(&mut app.session);
+		let mut blocks: Vec<_> = app
+			.ui
+			.query_all(".tv-cmd:not(.gone)")
+			.expect("selector")
+			.into_iter()
+			.map(|block| app.ui.rect(block).raw())
+			.collect();
+		blocks.sort_by(|a, b| a.y.total_cmp(&b.y));
+		(app, pane, blocks)
+	}
+
+	/// A right-click at (`x`, `y`), or a finger's long press there.
+	fn press_menu(app: &mut Tern, x: f32, y: f32, finger: bool) {
+		let pointer = if finger {
+			Pointer { kind: PointerType::Touch, id: 1, ..Pointer::MOUSE }
+		} else {
+			Pointer::MOUSE
+		};
+		let (button, mods) = (PointerButton::Secondary, Modifiers::default());
+		app.stage.lend_terms(&mut app.session);
+		app.ui
+			.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+		app.ui
+			.handle_input(InputEvent::PointerUp { x, y, button, pointer, mods });
+		app.stage.reclaim_terms(&mut app.session);
+		app.drain_deferred();
+	}
+
+	/// What the open menu's Copy command and output copies; `None` without
+	/// that row.
+	fn copied_from_menu(app: &mut Tern) -> Option<String> {
+		app.ui.update(2000.0);
+		let rows = app.ui.query_all(".pop .mi").expect("selector");
+		assert!(!rows.is_empty(), "the menu shows");
+		let row = rows
+			.into_iter()
+			.find(|&row| app.ui.text_content(row).contains("Copy command and output"))?;
+		app.ui.click(row);
+		app.drain_deferred();
+		Some(app.ui.copied().unwrap_or("nothing copied").to_owned())
+	}
+
+	/// The menu of a right-click or a long press copies the command under it
+	/// with its output, not the last one in view, and has no such row off a
+	/// command.
+	#[test]
+	fn a_shell_menu_copies_the_command_under_the_press_with_its_output() {
+		for tablet in [false, true] {
+			let copied = |nth: usize| {
+				let (mut app, _, blocks) = shell(tablet, ran(&THREE));
+				assert_eq!(blocks.len(), 4);
+				let at = blocks[nth];
+				// Right of the text, which a long press would select.
+				press_menu(&mut app, at.x + 400.0, at.y + 4.0, tablet);
+				copied_from_menu(&mut app)
+			};
+			assert_eq!(copied(0).as_deref(), Some("one\nfirst\n"), "tablet: {tablet}");
+			assert_eq!(copied(1).as_deref(), Some("two\nsecond\n"), "tablet: {tablet}");
+			assert_eq!(copied(3), None, "the prompt taking input, tablet: {tablet}");
+		}
+	}
+
+	/// The menu copies the command it was opened on or nothing, whatever
+	/// happens to the screen under it: its lines take other numbers, which
+	/// another command had, and the same line may have run before with other
+	/// output.
+	#[test]
+	fn an_open_shell_menu_keeps_to_the_command_it_was_opened_on() {
+		// The last command, once `change` is done to the screen under the menu.
+		let copied = |screen, change: &dyn Fn(&mut stencil_term::Screen)| {
+			let (mut app, pane, blocks) = shell(false, screen);
+			let at = blocks[blocks.len() - 2];
+			press_menu(&mut app, at.x + 40.0, at.y + 4.0, false);
+			let term = app.session.pane_mut(pane).and_then(|p| p.term.as_mut());
+			change(term.expect("the shell").screen_mut());
+			copied_from_menu(&mut app).expect("the row")
+		};
+		let long = format!("{0}\r\n{0}", "x".repeat(75));
+		let narrow = |screen: &mut stencil_term::Screen| {
+			assert_eq!(screen.history_len(), 0, "an empty scrollback");
+			screen.resize(40, 40);
+			assert_eq!(screen.history_len(), 0, "still empty");
+		};
+		let named = ran(&[("one", &long), ("two", "second"), ("three", "third")]);
+		assert_eq!(copied(named, &narrow), "three\nthird\n", "narrower");
+		let same = ran(&[("one", &long), ("make", "second"), ("make", "third")]);
+		assert_eq!(copied(same, &narrow), "make\nthird\n", "the same line twice, narrower");
+
+		let runs: Vec<_> = (1..=20)
+			.map(|i| (format!("run{i}"), i.to_string()))
+			.collect();
+		let runs: Vec<_> = runs.iter().map(|(a, b)| (&**a, &**b)).collect();
+		let all = ran(&runs);
+		let history = all.save_history();
+		let tail = stencil_term::Screen::restore(&all.save(), stencil_term::Config::default());
+		let older = |screen: &mut stencil_term::Screen| {
+			assert_eq!(screen.history_len(), 0, "the scrollback is still to come");
+			screen.restore_history(&history).expect("a scrollback");
+			assert!(screen.history_len() > 0, "it came");
+		};
+		assert_eq!(copied(tail.expect("a snapshot"), &older), "run20\n20\n", "older lines");
+
+		let scrolled = |screen: &mut stencil_term::Screen| screen.feed("\r\n".repeat(300).as_bytes());
+		assert_eq!(copied(ran(&THREE), &scrolled), "three\nthird\n", "in the scrollback");
+		let both = |screen: &mut stencil_term::Screen| {
+			scrolled(screen);
+			screen.resize(40, 24);
+		};
+		// Rewrapping the scrollback draws its bars anew.
+		assert_eq!(copied(ran(&THREE), &both), "nothing copied", "there, then narrower");
+		let reset = |screen: &mut stencil_term::Screen| screen.feed(b"\x1bc");
+		assert_eq!(copied(ran(&THREE), &reset), "nothing copied", "gone");
+	}
+
+	/// A plugin's override of the command runs from the menu's row too, before
+	/// the built-in or in its place. The built-in still copies the command
+	/// under the press when the override runs it itself.
+	#[test]
+	#[cfg(native)]
+	fn a_shell_menus_copy_runs_the_commands_override() {
+		let copied = |rest: &str| {
+			let (mut app, _, blocks) = shell(false, ran(&THREE));
+			let dir = tempfile::tempdir().expect("tmp");
+			let entry = format!(
+				r#"
+				local tern = require("tern")
+				tern.override("copy_command_and_output", function(cx)
+					cx:toast("info", "override ran")
+					{rest}
+				end)
+				"#
+			);
+			crate::plugins::load_entry(&mut app, dir.path(), "probe", &entry);
+			press_menu(&mut app, blocks[0].x + 40.0, blocks[0].y + 4.0, false);
+			let copied = copied_from_menu(&mut app).expect("the row");
+			let toasts = app.ui.query_all(".toast").expect("selector");
+			let ran = toasts
+				.into_iter()
+				.filter(|&toast| app.ui.text_content(toast).contains("override ran"))
+				.count();
+			assert_eq!(ran, 1, "{rest}");
+			copied
+		};
+		assert_eq!(copied("return true"), "nothing copied", "in its place");
+		assert_eq!(copied("return false"), "one\nfirst\n", "before it");
+		let itself = r#"cx:command("copy_command_and_output") return true"#;
+		assert_eq!(copied(itself), "one\nfirst\n", "not the last command in view");
+	}
+
+	/// On a tablet, the selection's edit menu floats over other commands'
+	/// rows: the menu its ⋯ opens is about the selection, not a command.
+	#[test]
+	#[cfg(native)]
+	fn a_tablet_selections_menu_copies_no_command_it_floats_over() {
+		for nth in [0, 2] {
+			let (mut app, _, blocks) = shell(true, ran(&THREE));
+			// The output's row, the block's last, on its first word.
+			let at = blocks[nth];
+			press_menu(&mut app, at.x + 20.0, at.y + at.h - 6.0, true);
+			app.ui.update(1500.0);
+			let more = app.ui.query_all(".ts-more").expect("selector");
+			app.ui.click(*more.first().expect("the edit menu shows"));
+			app.drain_deferred();
+			assert_eq!(copied_from_menu(&mut app), None);
+		}
+	}
+
+	/// Ends `pane`'s shell, keeping its screen as the session does.
+	#[cfg(native)]
+	fn end(app: &mut Tern, pane: u64) {
+		let p = app.session.pane_mut(pane).expect("the pane");
+		p.ended = p.term.take();
+		redraw(app);
+	}
+
+	#[cfg(native)]
+	fn redraw(app: &mut Tern) {
+		app.render();
+		stencil_window::update(app, 1200.0);
+		app.stage.reclaim_terms(&mut app.session);
+	}
+
+	/// What Copy command, Copy output and Copy command and output copy from
+	/// the palette; `None` for one it doesn't offer.
+	#[cfg(native)]
+	fn copied_from_palette(app: &mut Tern) -> [Option<String>; 3] {
+		use super::Command::{CopyCommand, CopyCommandAndOutput, CopyCommandOutput};
+
+		[CopyCommand, CopyCommandOutput, CopyCommandAndOutput].map(|command| {
+			app.ui.copy("nothing copied".to_owned());
+			command.available(app).then(|| {
+				command.run(app);
+				app.ui.copied().expect("a clipboard").to_owned()
+			})
+		})
+	}
+
+	/// A shell that ended still shows its commands, and the palette copies them
+	/// as it did while it ran, folded lines included.
+	#[test]
+	#[cfg(native)]
+	fn the_palette_copies_an_ended_shells_commands() {
+		let some = |texts: [&str; 3]| texts.map(|text| Some(text.to_owned()));
+		let (mut app, pane, _) = shell(false, ran(&THREE));
+		end(&mut app, pane);
+		assert_eq!(copied_from_palette(&mut app), some(["three", "third\n", "three\nthird\n"]));
+
+		let lines: Vec<_> = (1..=60).map(|i| i.to_string()).collect();
+		let mut folded = ran(&[("one", &lines.join("\r\n"))]);
+		let row = -(folded.history_len() as i64);
+		let fold = folded.toggle_command_fold(row);
+		assert_eq!(fold, Some(stencil_term::OutputFold::Folded));
+		let (mut app, pane, _) = shell(false, folded);
+		end(&mut app, pane);
+		let all = lines.join("\n") + "\n";
+		assert_eq!(copied_from_palette(&mut app), some(["one", &all, &format!("one\n{all}")]));
+	}
+
+	/// So does the menu of a right-click or a long press, the command under it.
+	#[test]
+	#[cfg(native)]
+	fn an_ended_shells_menu_copies_the_command_under_the_press() {
+		for tablet in [false, true] {
+			let (mut app, pane, blocks) = shell(tablet, ran(&THREE));
+			end(&mut app, pane);
+			press_menu(&mut app, blocks[1].x + 40.0, blocks[1].y + 4.0, tablet);
+			let copied = copied_from_menu(&mut app);
+			assert_eq!(copied.as_deref(), Some("two\nsecond\n"), "tablet: {tablet}");
+		}
+
+		let (mut app, pane, blocks) = shell(false, ran(&THREE));
+		press_menu(&mut app, blocks[1].x + 40.0, blocks[1].y + 4.0, false);
+		end(&mut app, pane);
+		let copied = copied_from_menu(&mut app);
+		assert_eq!(copied.as_deref(), Some("two\nsecond\n"), "it ended under the menu");
+	}
+
+	/// An ended shell offers only what it has to copy: no output of a command
+	/// that printed none, and nothing once its screen is gone, though its
+	/// blocks may still be drawn.
+	#[test]
+	#[cfg(native)]
+	fn an_ended_shell_offers_no_copy_of_what_it_lacks() {
+		let mut exits = ran(&THREE[..1]);
+		exits.feed(b"exit\r\n\x1b]133;C;cmdline=exit\x07");
+		let (mut app, pane, _) = shell(false, exits);
+		end(&mut app, pane);
+		let line = Some("exit".to_owned());
+		assert_eq!(copied_from_palette(&mut app), [line.clone(), None, line], "no output");
+
+		let (mut app, pane, blocks) = shell(false, ran(&THREE));
+		end(&mut app, pane);
+		app.session.pane_mut(pane).expect("the pane").ended = None;
+		redraw(&mut app);
+		assert_eq!(copied_from_palette(&mut app), [None, None, None], "the palette");
+		press_menu(&mut app, blocks[1].x + 40.0, blocks[1].y + 4.0, false);
+		assert_eq!(copied_from_menu(&mut app), None, "the menu");
+	}
+
 	/// The phone client with its pane's field holding the keys, typing
 	/// engaged: the app, the pane and the field.
 	fn typing() -> (Tern, u64, NodeId) {
@@ -2273,7 +3068,7 @@ mod tests {
 			.item(MenuItem::new("Photo Library"))
 			.item(MenuItem::new("Take Photo"));
 
-		let menu = super::toggle_above(&mut app, plus, rows).expect("it opens");
+		let menu = super::toggle_above(&mut app, plus, rows, false).expect("it opens");
 		// Past its entrance: bounding rects include the growth.
 		app.ui.update(3000.0);
 		assert_eq!(app.ui.focused(), Some(input), "the field keeps the keys");
@@ -2348,6 +3143,105 @@ mod tests {
 		super::open_at(&mut app, 100.0, 300.0, vec![MenuItem::new("Rename")]);
 		assert!(!super::pressed_input(&mut app));
 		assert!(super::is_open(&app), "a menu no right-click opened stays");
+	}
+
+	/// Pick two more tabs out of order and right-click an inactive one.
+	/// Pressing outside the pick instead targets just the pressed tab.
+	#[test]
+	#[cfg(native)]
+	fn plugin_tab_items_follow_real_picks_without_activating_the_target() {
+		use super::super::{tabbar, vtabs};
+		use crate::{plugins, settings::TabOrientation};
+
+		let dir = tempfile::tempdir().expect("tmp");
+		for tabs in [TabOrientation::Horizontal, TabOrientation::Vertical] {
+			let settings = Settings { tabs, ..Settings::default() };
+			let mut app = Tern::new(Session::new(settings, dir.path().into(), true));
+			app.ui.set_viewport(1280.0, 800.0, 1.0);
+			for _ in 0..3 {
+				app.session.new_tab();
+			}
+			let active = app.session.focus_id();
+			plugins::load_entry(
+				&mut app,
+				dir.path(),
+				"probe",
+				r#"
+				local tern = require("tern")
+				heard = {}
+				local function hear(info, cx)
+					local positions = {}
+					for _, tab in info.selection do
+						table.insert(positions, tostring(tab.position))
+					end
+					assert(cx.session:focused() ~= info.tab.pane)
+					table.insert(heard, info.tab.position .. ":" .. table.concat(positions, ","))
+				end
+				tern.chrome.tab_item({ id = "one", title = "Single", run = hear,
+					available = function(info) return #info.selection == 1 end })
+				tern.chrome.tab_item({ id = "many", title = "Multiple", run = hear,
+					available = function(info) return #info.selection > 1 end })
+			"#,
+			);
+			app.render();
+			let mut now = 0.0;
+			let mut press = |app: &mut Tern, index: usize, button, mods| {
+				now += 1000.0;
+				app.ui.update(now);
+				let id = app.session.tabs[index].id;
+				let node = if vtabs::vertical(app) {
+					vtabs::row(app, id).expect("sidebar row")
+				} else {
+					tabbar::tab_nodes(app)
+						.into_iter()
+						.find(|&(t, _)| t == id)
+						.expect("tab")
+						.1
+				};
+				let c = app.ui.rect(node).raw().center();
+				let pointer = Pointer::MOUSE;
+				app.ui.handle_input(InputEvent::PointerDown {
+					x: c.x,
+					y: c.y,
+					button,
+					clicks: 1,
+					pointer,
+					mods,
+				});
+				app.drain_deferred();
+				app.ui
+					.handle_input(InputEvent::PointerUp { x: c.x, y: c.y, button, pointer, mods });
+				app.drain_deferred();
+				app.render();
+			};
+			let toggle = Modifiers {
+				primary: cfg!(target_os = "macos"),
+				secondary: !cfg!(target_os = "macos"),
+				..Modifiers::default()
+			};
+			let choose = |app: &mut Tern, expected: &str| {
+				// The previous menu can still be fading out.
+				let rows = app.ui.children(app.menus.root().expect("open menu"));
+				let last = *rows.last().expect("plugin item");
+				assert_eq!(app.ui.text_content(last), expected);
+				let offered = rows
+					.iter()
+					.filter(|&&n| matches!(app.ui.text_content(n).as_str(), "Single" | "Multiple"))
+					.count();
+				assert_eq!(offered, 1);
+				assert!(app.ui.click(last));
+				app.drain_deferred();
+				assert_eq!(active, app.session.focus_id());
+			};
+			press(&mut app, 2, PointerButton::Primary, toggle);
+			press(&mut app, 0, PointerButton::Primary, toggle);
+			press(&mut app, 2, PointerButton::Secondary, Modifiers::default());
+			choose(&mut app, "Multiple");
+			assert_eq!(plugins::plugin_strings(&app, "heard"), ["3:1,3,4"]);
+			press(&mut app, 1, PointerButton::Secondary, Modifiers::default());
+			choose(&mut app, "Single");
+			assert_eq!(plugins::plugin_strings(&app, "heard"), ["3:1,3,4", "2:2"]);
+		}
 	}
 
 	#[test]
@@ -2533,5 +3427,144 @@ mod tests {
 		click_new_tab(&mut app, first);
 		assert!(toasts(&app).iter().any(|t| t.contains("override 2")));
 		assert_eq!(app.session.space_tabs(first).len(), 3);
+	}
+
+	/// Picking a session color from the session menu or the Rename session
+	/// popover persists on the session, toggles off on a second click, and
+	/// drives `html[data-sc]` only while that session is active.
+	#[test]
+	fn session_color_pickers_update_topbar_attribute_and_toggle_off() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let first = app.session.space;
+		let second = app.session.new_space(Some(String::from("prod")));
+		app.render();
+
+		let html_color = |app: &Tern| {
+			app.ui
+				.attr(app.ui.root(), "data-sc")
+				.and_then(|v| v.text())
+				.map(std::borrow::Cow::into_owned)
+		};
+		assert_eq!(html_color(&app), None);
+
+		// Session menu swatch sets the color on `second` and `html[data-sc]`.
+		let anchor = super::super::sessions::anchor(&app);
+		super::session_menu(&mut app, second, anchor, 100.0, 40.0);
+		app.drain_deferred();
+		let teal = app
+			.ui
+			.query_all(".tn-tc-sw[data-tc='teal']")
+			.expect("session color swatches")[0];
+		assert!(app.ui.click(teal));
+		app.drain_deferred();
+		assert_eq!(
+			app.session.space_of(second).and_then(|s| s.color),
+			Some(crate::session::TabColor::Teal)
+		);
+		assert_eq!(html_color(&app).as_deref(), Some("teal"));
+
+		// Switching to an uncolored session clears `html[data-sc]`; switching
+		// back restores it.
+		app.session.switch_space(first);
+		app.render();
+		assert_eq!(html_color(&app), None);
+		app.session.switch_space(second);
+		app.render();
+		assert_eq!(html_color(&app).as_deref(), Some("teal"));
+
+		// Rename session popover exposes the live swatch row and toggles color
+		// off via pointer click, then via keyboard without disturbing the draft.
+		super::rename_session(&mut app, second, anchor);
+		app.drain_deferred();
+		let rename_teal = app
+			.ui
+			.query_all(".tn-rename .tn-tc-sw[data-tc='teal']")
+			.expect("rename color swatches")[0];
+		assert!(app.ui.has_class(rename_teal, "on"));
+		assert!(app.ui.click(rename_teal));
+		app.drain_deferred();
+		assert_eq!(app.session.space_of(second).and_then(|s| s.color), None);
+		assert_eq!(html_color(&app), None);
+		assert!(!app.ui.has_class(rename_teal, "on"));
+
+		// Edit the draft name, Tab into the swatches, step with →, pick Orange
+		// with Space, Tab back to the input and commit with Enter: both the
+		// color and edited name land cleanly.
+		let input = app
+			.ui
+			.query_all(".tn-rename .tn-rename-in")
+			.expect("rename input")[0];
+		app.ui.set_input_value(input, "production");
+		let press = |app: &mut Tern, key: stencil_ui::Key| {
+			app.ui.handle_input(InputEvent::KeyDown {
+				key,
+				physical: stencil_ui::Physical::default(),
+				mods: Modifiers::default(),
+				repeat: false,
+			});
+			app.drain_deferred();
+		};
+		press(&mut app, stencil_ui::Key::Tab);
+		let first_sw = app
+			.ui
+			.query_all(".tn-rename .tn-tc-sw[data-tc='red']")
+			.expect("red swatch")[0];
+		assert_eq!(app.ui.focused(), Some(first_sw));
+		assert!(app.menus.editor.is_some(), "Tab into swatches must keep popover open");
+		press(&mut app, stencil_ui::Key::Right);
+		let orange_sw = app
+			.ui
+			.query_all(".tn-rename .tn-tc-sw[data-tc='orange']")
+			.expect("orange swatch")[0];
+		assert_eq!(app.ui.focused(), Some(orange_sw));
+		press(&mut app, stencil_ui::Key::Space);
+		assert_eq!(
+			app.session.space_of(second).and_then(|s| s.color),
+			Some(crate::session::TabColor::Orange)
+		);
+		assert_eq!(html_color(&app).as_deref(), Some("orange"));
+		assert_eq!(app.ui.input_value(input), "production");
+		press(&mut app, stencil_ui::Key::Tab);
+		assert_eq!(app.ui.focused(), Some(input));
+		press(&mut app, stencil_ui::Key::Enter);
+		assert_eq!(app.session.space_of(second).map(|s| s.name.as_str()), Some("production"));
+		assert_eq!(
+			app.session.space_of(second).and_then(|s| s.color),
+			Some(crate::session::TabColor::Orange)
+		);
+	}
+
+	/// In a single-session horizontal strip (where the session button is
+	/// hidden and empty bar chrome is a window drag region), the tab context
+	/// menu still exposes the Session submenu with rename + color swatches.
+	#[test]
+	fn single_session_tab_menu_exposes_session_color_submenu() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let space = app.session.space;
+		app.render();
+
+		super::tab_menu(&mut app, None, None, 100.0, 40.0);
+		app.drain_deferred();
+		let blue = app
+			.ui
+			.query_all(".pop .tn-tc-sw[data-tc='blue']")
+			.expect("tab + session color swatches");
+		// One blue swatch for the tab's Color row and one in the Session submenu.
+		assert_eq!(blue.len(), 2);
+		assert!(app.ui.click(blue[1]));
+		app.drain_deferred();
+		assert_eq!(
+			app.session.space_of(space).and_then(|s| s.color),
+			Some(crate::session::TabColor::Blue)
+		);
+		assert_eq!(
+			app.ui
+				.attr(app.ui.root(), "data-sc")
+				.and_then(|v| v.text())
+				.as_deref(),
+			Some("blue")
+		);
 	}
 }

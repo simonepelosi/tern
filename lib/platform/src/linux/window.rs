@@ -566,7 +566,16 @@ impl Win {
 
 	/// The corner radius of the window in points.
 	pub const fn radius(&self) -> f64 {
-		native!(&self.native, part => part.radius(self))
+		match self.edge_radius() {
+			Some(radius) => radius,
+			None => 0.0,
+		}
+	}
+
+	/// The corner radius of the edge the app draws around the window
+	/// ([`Host::edge_radius`]).
+	pub const fn edge_radius(&self) -> Option<f64> {
+		native!(&self.native, part => part.edge_radius(self))
 	}
 
 	/// Sets what the window shows behind its content.
@@ -873,6 +882,17 @@ impl Win {
 	/// Rings the system bell.
 	pub fn beep(&self) {
 		native!(&self.native, part => part.beep());
+	}
+
+	/// Whether the display server supports runtime window icon updates.
+	pub fn supports_icon(&self) -> bool {
+		native!(&self.native, part => part.supports_icon())
+	}
+
+	/// Updates the window's icon to `png` (`None` restores the default bundled
+	/// app icon).
+	pub fn set_icon(&self, png: Option<&'static [u8]>) {
+		native!(&self.native, part => part.set_icon(png));
 	}
 
 	/// Shows the window, raising and focusing it when `activate`.

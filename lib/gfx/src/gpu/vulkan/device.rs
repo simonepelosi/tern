@@ -84,8 +84,8 @@ pub enum Keep {
 	Framebuffer(Arc<Framebuffer>),
 	/// A stopwatch's query pool.
 	Watch(Arc<Watch>),
-	/// A queue-to-queue signal or wait, or the wait on an image never
-	/// presented, through completion of this submission.
+	/// The wait on an image never presented, through completion of this
+	/// submission.
 	Semaphore(Arc<Semaphore>),
 	/// A swapchain whose images' semaphores it names.
 	Swapchain(Arc<Swapchain>),
@@ -114,9 +114,6 @@ pub struct Uploads {
 	/// The texture left in `TRANSFER_DST_OPTIMAL` by the last write, while
 	/// writes into it follow one another.
 	open:     Option<Texture>,
-	/// Completed worker writes (or the foreground prefix a worker imports).
-	/// Consumed only when the queue accepts the wait.
-	ready:    Vec<Arc<Semaphore>>,
 }
 
 /// One submission the GPU has yet to finish.
@@ -306,14 +303,14 @@ pub struct Shared {
 	pub faults:          Arc<Faults>,
 	descriptors:         Mutex<DescriptorPools>,
 	fault:               Option<ext::device_fault::Device>,
-	background_queue:    Option<Arc<Mutex<vk::Queue>>>,
 	ids:                 AtomicU64,
 	lost:                AtomicBool,
 	failures:            AtomicU64,
 	reason:              Mutex<Option<String>>,
 }
 
-/// One binary signal. Both flights using it hold it until their fences land.
+/// One binary signal, held by the flight that waits on it until its fence
+/// lands.
 pub struct Semaphore {
 	raw:    vk::Semaphore,
 	shared: Arc<Shared>,
@@ -330,13 +327,6 @@ impl Drop for Semaphore {
 		// SAFETY: no pending submission signals or waits on it any more.
 		unsafe { self.shared.raw.destroy_semaphore(self.raw, None) };
 	}
-}
-
-struct Worker {
-	foreground: Arc<Core>,
-	/// Signal from the last private submission, exported only after its fence.
-	/// Serializes submission/publication on this worker, never the foreground.
-	export:     Mutex<Option<Arc<Semaphore>>>,
 }
 
 /// How a `vkQueueSubmit` result affects pending/in-use lifetime accounting.
@@ -402,11 +392,13 @@ struct TestFaults {
 }
 
 /// One submission lane. Uploads, stream reuse, and flight retirement all use
-/// this lane's own prefix, even on a device with only one hardware queue.
+/// this lane's own prefix; every lane submits to the device's one queue (a
+/// second one costs each launch on NVIDIA 17 ms of `vkCreateDevice`).
 pub struct Core {
 	shared:      Arc<Shared>,
 	queue:       Arc<Mutex<vk::Queue>>,
-	worker:      Option<Worker>,
+	/// The foreground lane, on a background one.
+	foreground:  Option<Arc<Self>>,
 	flights:     Mutex<Flights>,
 	recorders:   Mutex<Vec<Recorder>>,
 	uploads:     Mutex<Uploads>,
@@ -512,11 +504,15 @@ pub mod sync {
 }
 
 impl Core {
-	fn new(shared: Arc<Shared>, queue: Arc<Mutex<vk::Queue>>, worker: Option<Worker>) -> Arc<Self> {
+	fn new(
+		shared: Arc<Shared>,
+		queue: Arc<Mutex<vk::Queue>>,
+		foreground: Option<Arc<Self>>,
+	) -> Arc<Self> {
 		Arc::new(Self {
 			shared,
 			queue,
-			worker,
+			foreground,
 			flights: Mutex::default(),
 			recorders: Mutex::default(),
 			uploads: Mutex::default(),
@@ -883,17 +879,11 @@ impl Core {
 		unsafe { self.raw.queue_wait_idle(queue) }
 	}
 
-	/// Blocks until every queue of the device is idle, for a lane whose own
-	/// queue cannot be drained.
+	/// Blocks until the device is idle, for when its queue cannot be drained.
 	fn device_idle(&self) -> Result<(), vk::Result> {
-		let foreground = self
-			.worker
-			.as_ref()
-			.map_or(&self.queue, |worker| &worker.foreground.queue);
-		let _foreground = foreground.lock();
-		let _background = self.background_queue.as_ref().map(|queue| queue.lock());
-		// SAFETY: the device's only two queues are both locked, so no lane
-		// uses either during the wait.
+		let _queue = self.queue.lock();
+		// SAFETY: the device's only queue is locked, so no lane uses it during
+		// the wait.
 		unsafe { self.raw.device_wait_idle() }
 	}
 
@@ -1165,60 +1155,29 @@ impl Core {
 		stamps: Vec<(Arc<Watch>, u32)>,
 		present: Option<Drawable>,
 	) -> Result<u64, Error> {
-		let Some(worker) = &self.worker else {
-			return self.submit_local(recorders, keep, stamps, present, None);
-		};
-		let mut export = worker.export.lock();
-		if recorders.is_empty() && present.is_none() && self.uploads.lock().recorder.is_none() {
-			return Ok(self.submitted());
-		}
-		// Only the private renderer writes its resources. Import the primary
-		// prefix (including any pending uploads to shared immutable inputs).
-		// The worker's *own* first layouts and uploads use its own queue.
-		let primary = &worker.foreground;
-		let edges = (|| {
-			if Arc::ptr_eq(&self.queue, &primary.queue) {
-				primary.submit_local(Vec::new(), Vec::new(), Vec::new(), None, None)?;
-				return Ok(None);
+		if let Some(foreground) = &self.foreground {
+			if recorders.is_empty() && present.is_none() && self.uploads.lock().recorder.is_none() {
+				return Ok(self.submitted());
 			}
-			let start = self.semaphore()?;
-			let done = self.semaphore()?;
-			primary.submit_local(Vec::new(), Vec::new(), Vec::new(), None, Some(&start))?;
-			self.uploads.lock().ready.push(start);
-			Ok(Some(done))
-		})();
-		let done = match edges {
-			Ok(done) => done,
-			Err(e) => {
+			// Only the private renderer writes its resources. What it reads of
+			// the foreground's may still wait in pending uploads: they go first.
+			if let Err(e) = foreground.submit_local(Vec::new(), Vec::new(), Vec::new(), None) {
 				for recorder in recorders {
 					self.recycle(recorder);
 				}
 				return Err(e);
-			},
-		};
-		let serial = self.submit_local(recorders, keep, stamps, present, done.as_ref())?;
-		*export = done;
-		Ok(serial)
-	}
-
-	fn semaphore(&self) -> Result<Arc<Semaphore>, Error> {
-		// SAFETY: a default binary semaphore, initially unsignaled.
-		let raw = unsafe {
-			self
-				.raw
-				.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+			}
 		}
-		.map_err(|e| self.error("creating a queue handoff", e))?;
-		Ok(Arc::new(Semaphore { raw, shared: Arc::clone(&self.shared) }))
+		self.submit_local(recorders, keep, stamps, present)
 	}
 
-	/// Waits only this lane's prefix. The primary's next submit acquires the
-	/// finished writes; no interactive submission can wait on unfinished work.
+	/// Waits only this lane's prefix. The foreground's CPU never blocks on
+	/// this fence, but its GPU work may queue behind the one tile in flight.
 	fn finish_background(&self) {
-		let Some(worker) = &self.worker else {
+		if self.foreground.is_none() {
 			self.wait_idle();
 			return;
-		};
+		}
 		// Even a canceled encode may have staged private initial layouts or
 		// uploads without a draw. Flush just this lane's work before retirement.
 		if !self.lost()
@@ -1226,19 +1185,8 @@ impl Core {
 		{
 			self.faults.raise(error);
 		}
-		let mut export = worker.export.lock();
-		let waited = match self.wait_for(self.submitted()) {
-			Ok(()) => true,
-			Err(error) => {
-				self.faults.raise(error);
-				false
-			},
-		};
-		if let Some(done) = export.take()
-			&& waited
-			&& !self.lost()
-		{
-			worker.foreground.uploads.lock().ready.push(done);
+		if let Err(error) = self.wait_for(self.submitted()) {
+			self.faults.raise(error);
 		}
 	}
 
@@ -1248,7 +1196,6 @@ impl Core {
 		mut keep: Vec<Keep>,
 		stamps: Vec<(Arc<Watch>, u32)>,
 		present: Option<Drawable>,
-		signal: Option<&Arc<Semaphore>>,
 	) -> Result<u64, Error> {
 		// The drawable keeps its acquisition until the queue accepts the
 		// submission: an early return drops it, which gives the image and its
@@ -1300,7 +1247,7 @@ impl Core {
 			},
 		};
 		all.extend(recorders);
-		if all.is_empty() && present.is_none() && signal.is_none() && uploads.ready.is_empty() {
+		if all.is_empty() && present.is_none() {
 			return Ok(self.submitted());
 		}
 		let queue = self.queue.lock();
@@ -1309,7 +1256,7 @@ impl Core {
 		// (`Caps::parallel_recording`), its work has the shared queue to
 		// itself: the queue drains before and after it, and the lock keeps
 		// the foreground from submitting in between.
-		let alone = self.worker.is_some() && !self.caps.parallel_recording;
+		let alone = self.foreground.is_some() && !self.caps.parallel_recording;
 		if alone {
 			// SAFETY: the queue is used under its lock.
 			if let Err(e) = unsafe { self.wait_queue_idle(*queue) } {
@@ -1330,28 +1277,14 @@ impl Core {
 			},
 		};
 		let buffers: Vec<vk::CommandBuffer> = all.iter().map(|recorder| recorder.cb).collect();
-		let mut waits = SmallVec::<[vk::Semaphore; 2]>::new();
-		let mut stages = SmallVec::<[vk::PipelineStageFlags; 2]>::new();
-		let mut signals = SmallVec::<[vk::Semaphore; 2]>::new();
-		if let Some((swapchain, index, acquire)) = image {
-			waits.push(acquire);
-			stages.push(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
-			signals.push(swapchain.present_semaphore(index));
-		}
-		if let Some(signal) = signal {
-			signals.push(signal.raw);
-		}
-		// ALL_COMMANDS makes imported writes visible to every consumer,
-		// including transfers and vertex input, in this and later batches.
-		for edge in &uploads.ready {
-			waits.push(edge.raw);
-			stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
-		}
+		let wait = image.map(|(_, _, acquire)| acquire);
+		let stage = image.map(|_| vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
+		let signal = image.map(|(swapchain, index, _)| swapchain.present_semaphore(index));
 		let info = vk::SubmitInfo::default()
-			.wait_semaphores(&waits)
-			.wait_dst_stage_mask(&stages)
+			.wait_semaphores(wait.as_slice())
+			.wait_dst_stage_mask(stage.as_slice())
 			.command_buffers(&buffers)
-			.signal_semaphores(&signals);
+			.signal_semaphores(signal.as_slice());
 		// SAFETY: every buffer finished recording and names live objects
 		// (`keep` holds them); the queue is used under its lock.
 		let outcome = classify_submit(unsafe { self.submit_queue(*queue, &[info], *fence) });
@@ -1378,17 +1311,12 @@ impl Core {
 				// SAFETY: the queue is used under its lock.
 				let idle = unsafe { self.wait_queue_idle(*queue) };
 				if matches!(idle, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) {
-					uploads.ready.clear();
 					self.flights.lock().fences.push(fence);
 					drop(queue);
 					drop(uploads);
 					drop(presented);
 					self.give_back(all, staging);
 				} else {
-					keep.extend(uploads.ready.drain(..).map(Keep::Semaphore));
-					if let Some(signal) = signal {
-						keep.push(Keep::Semaphore(Arc::clone(signal)));
-					}
 					if let Some(image) = presented {
 						keep.push(Keep::Texture(image.texture));
 						keep.push(Keep::Swapchain(image.swapchain));
@@ -1413,10 +1341,6 @@ impl Core {
 		}
 		for (watch, query) in &stamps {
 			watch.stamped(*query, serial);
-		}
-		keep.extend(uploads.ready.drain(..).map(Keep::Semaphore));
-		if let Some(signal) = signal {
-			keep.push(Keep::Semaphore(Arc::clone(signal)));
 		}
 		// Accepted (or lost, which counts as submitted for pending/in-use
 		// accounting): the submission owns the acquire semaphore until its
@@ -1860,7 +1784,7 @@ impl Drop for Primary {
 
 impl Drop for Device {
 	fn drop(&mut self) {
-		if self.core.worker.is_some() {
+		if self.core.foreground.is_some() {
 			self.core.shutdown();
 		}
 	}
@@ -2045,14 +1969,9 @@ impl Device {
 			.sample_rate_shading(sample_shading)
 			.sampler_anisotropy(anisotropy)
 			.robust_buffer_access(robust);
-		// Without parallel recording the background lane takes turns with the
-		// foreground on one queue (`Core::submit_local`).
-		let second_queue =
-			adapter.parallel_recording && families[adapter.family as usize].queue_count >= 2;
-		let priorities = [1.0, 0.0];
 		let queues = [vk::DeviceQueueCreateInfo::default()
 			.queue_family_index(adapter.family)
-			.queue_priorities(&priorities[..=usize::from(second_queue)])];
+			.queue_priorities(&[1.0])];
 		let mut enable_dynamic =
 			vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
 		let mut enable_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
@@ -2070,7 +1989,7 @@ impl Device {
 		// commands may look records up.
 		let records = LOADER_RECORDS.write();
 		// SAFETY: `info` names extensions and features the device offers and
-		// no more queues than the selected family offers.
+		// one queue of a family it has.
 		let device = unsafe { raw.create_device(physical, &info, None) }
 			.map_err(|e| Error::Device(format!("vkCreateDevice: {e}")))?;
 		let rendering = use_dynamic.then(|| {
@@ -2086,12 +2005,8 @@ impl Device {
 			.then(|| ext::debug_utils::Device::new(raw, &device));
 		let fault = use_fault.then(|| ext::device_fault::Device::new(raw, &device));
 		drop(records);
-		// SAFETY: queue zero was requested; queue one only on a family with room.
+		// SAFETY: queue zero was requested.
 		let queue = unsafe { device.get_device_queue(adapter.family, 0) };
-		let background_queue = second_queue.then(|| {
-			// SAFETY: queue one was requested in this family.
-			Arc::new(Mutex::new(unsafe { device.get_device_queue(adapter.family, 1) }))
-		});
 		let limits = &properties.limits;
 		let depth_format = depth_format(raw, physical);
 		let attachment = vk::ImageUsageFlags::COLOR_ATTACHMENT;
@@ -2181,7 +2096,6 @@ impl Device {
 			render_passes: Mutex::default(),
 			faults,
 			descriptors: Mutex::default(),
-			background_queue,
 			ids: AtomicU64::new(0),
 			lost: AtomicBool::new(false),
 			failures: AtomicU64::new(0),
@@ -2209,13 +2123,12 @@ impl backend::Device<Vulkan> for Device {
 
 	fn background(&self) -> Option<Self> {
 		let foreground = &self.primary.0;
-		let queue = foreground
-			.background_queue
-			.as_ref()
-			.unwrap_or(&foreground.queue);
-		let worker = Worker { foreground: Arc::clone(foreground), export: Mutex::default() };
 		Some(Self {
-			core:    Core::new(Arc::clone(&foreground.shared), Arc::clone(queue), Some(worker)),
+			core:    Core::new(
+				Arc::clone(&foreground.shared),
+				Arc::clone(&foreground.queue),
+				Some(Arc::clone(foreground)),
+			),
 			primary: Arc::clone(&self.primary),
 		})
 	}

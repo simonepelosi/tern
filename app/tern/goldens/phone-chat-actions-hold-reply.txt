@@ -1,4 +1,4 @@
-# Holding omp's reply on an iPhone: the reply's opening lines lift over the blurred chat with
+# Holding omp's reply beside its words on an iPhone: the reply's opening lines lift over the blurred chat with
 # the turn's actions under them (Copy reply, Retry turn, Rewind to here…, Fork from here "New
 # session"; no Edit & resend, a prompt's alone) and Select text…, and the turn's usage line in the
 # menu's foot at the size the desktop's hover line has, when the turn has one.
@@ -8,8 +8,8 @@ home-indicator 34
 ready
 surface-play "goldens/fixtures/omp-chat.jsonl" until 3
 wait 300
-touch down 1 200 400
+touch down 1 200 233
 wait 700
-touch up 1 200 400
+touch up 1 200 233
 wait 400
 shot phone-chat-actions-hold-reply

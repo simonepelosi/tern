@@ -460,6 +460,151 @@ fn registers_named_append_yank_clipboard_and_blackhole() {
 }
 
 #[test]
+fn shared_clipboard_preserves_yank_and_numbered_delete_history() {
+	let mut h = Harness::new("one\ntwo\nthree\nfour");
+	h.vim.set_clipboard(true);
+	h.keys("Gyy");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("four"));
+	h.keys("ggdd");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("one\n"));
+	h.keys("cc");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("two\n"));
+	h.keys("<Esc>\"1P\"2P\"0P");
+	assert_eq!(h.text(), "four\none\ntwo\n\nthree\nfour");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("two\n"));
+}
+
+#[test]
+fn explicit_registers_leave_shared_clipboard_and_its_shape_alone() {
+	let mut h = Harness::new("one\ntwo");
+	h.vim.set_clipboard(true);
+	h.keys("Gyygg\"ayy");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("two"));
+	h.keys("p");
+	assert_eq!(h.text(), "one\ntwo\ntwo", "the final line had no line break");
+	h.keys("V\"_d\"ap");
+	assert_eq!(h.text(), "one\ntwo\none");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("two"));
+
+	h.ctx.clipboard = Some("!".into());
+	h.keys("p");
+	assert_eq!(h.text(), "one\ntwo\no!ne", "an external copy replaces the linewise yank");
+	h.vim.set_clipboard(false);
+	h.keys("0x");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("!"));
+}
+
+#[test]
+fn visual_changes_share_only_when_enabled_and_not_using_the_black_hole() {
+	let mut h = Harness::new("cat dog");
+	h.ctx.clipboard = Some("outside".into());
+	h.keys("yy");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("outside"));
+	h.vim.set_clipboard(true);
+	h.keys("vllc");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("cat"));
+	h.keys("<Esc>v\"_d");
+	assert_eq!(h.text(), "dog");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("cat"));
+}
+
+#[test]
+fn visual_puts_save_the_replaced_selection_for_the_next_normal_put() {
+	for (put, expected) in [("p", "abbc"), ("P", "abbc"), ("\"aP", "abac")] {
+		let mut h = Harness::new("abc");
+		h.ctx.clipboard = Some("outside".into());
+		h.keys("\"ayl"); // named a = "a"
+		h.keys("lyl"); // unnamed = "b"
+		h.keys("lv"); // select "c"
+		h.keys(put);
+		h.keys("p");
+		assert_eq!(h.text(), expected, "{put}");
+		assert_eq!(h.vim.registers().read(Some('a'), None).unwrap().text, "a");
+		assert_eq!(h.ctx.clipboard.as_deref(), Some("outside"));
+	}
+}
+
+#[test]
+fn shared_clipboard_visual_puts_keep_block_rows_and_exchange_only_on_lowercase_p() {
+	let mut h = Harness::new("ab\ncd");
+	h.vim.set_clipboard(true);
+	h.ctx.clipboard = Some("X".into());
+	h.keys("<C-v>jp");
+	assert_eq!(h.text(), "Xb\nXd");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("a\nc"));
+	h.keys("0p");
+	assert_eq!(h.text(), "Xab\nXcd");
+	h.keys("0<C-v>jP");
+	assert_eq!(h.text(), "aab\nccd");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("a\nc"));
+
+	h.keys("0<C-v>jy");
+	h.keys("p");
+	assert_eq!(h.text(), "aaab\ncccd");
+}
+
+#[test]
+fn macro_put_observes_the_delete_inside_replay() {
+	let mut h = Harness::new("a\nb\nc\nd");
+	h.vim.set_clipboard(true);
+	h.keys("qaddpqj");
+	assert_eq!(h.text(), "b\na\nc\nd");
+	h.ctx.clipboard = Some("stale".into());
+	h.keys("@a");
+	assert_eq!(h.text(), "b\na\nd\nc");
+	assert_eq!(h.ctx.clipboard.as_deref(), Some("c\n"));
+}
+
+#[test]
+fn nested_macros_consult_the_current_register_without_treating_literals_as_puts() {
+	let mut h = Harness::new("apple");
+	h.vim.set_clipboard(true);
+	h.keys("qafpqr.qb@aq@");
+	assert!(!h.vim.needs_clipboard(KeyStroke::char('b')));
+	h.keys("<Esc>qa\"+Pq@");
+	assert!(h.vim.needs_clipboard(KeyStroke::char('b')));
+	h.ctx.clipboard = Some("!".into());
+	h.keys("b");
+	assert_eq!(h.text(), "a.!ple");
+}
+
+#[test]
+fn only_puts_request_the_clipboard_including_dot_and_macros() {
+	let mut h = Harness::new("abc");
+	let p = KeyStroke::char('p');
+	assert!(!h.vim.needs_clipboard(p));
+	h.keys("\"+");
+	assert!(h.vim.needs_clipboard(p));
+	h.keys("<Esc>");
+	h.vim.set_clipboard(true);
+	h.keys("q");
+	assert!(!h.vim.can_map(p));
+	h.keys("a");
+	assert!(h.vim.can_map(p));
+	assert!(!h.vim.can_map(KeyStroke::char('q')));
+	h.ctx.clipboard = Some("X".into());
+	h.keys("Pq@");
+	assert!(h.vim.needs_clipboard(KeyStroke::char('a')));
+	h.ctx.clipboard = Some("Y".into());
+	h.keys("a");
+	assert!(h.vim.needs_clipboard(KeyStroke::char('.')));
+	h.ctx.clipboard = Some("Z".into());
+	h.keys(".");
+	assert_eq!(h.text(), "ZYXabc");
+	for prefix in ["f", "r", "\"", "m", "vF"] {
+		h.keys(prefix);
+		assert!(!h.vim.can_map(p), "{prefix}");
+		assert!(!h.vim.needs_clipboard(p), "{prefix}");
+		h.keys("<Esc>");
+	}
+	for prefix in ["i", "d", ":", "\"a", "v\"1"] {
+		h.keys(prefix);
+		assert!(!h.vim.needs_clipboard(p), "{prefix}");
+		h.keys("<Esc>");
+	}
+}
+
+#[test]
 fn marks_jump_exact_linewise_and_remap_through_edits() {
 	let mut h = Harness::new("first\n  second\nthird");
 	h.keys("jllma"); // mark 'a' on 's' of "  second" (offset 8)

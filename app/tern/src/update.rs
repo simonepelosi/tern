@@ -1,6 +1,6 @@
 //! Auto update: a packaged Tern keeps itself on the newest build of its
-//! target on `build.stencil.so` (or [`BUILD_URL_ENV`]), the way VS Code
-//! does.
+//! target on `build.stencil.so` (or [`service::BUILD_URL_ENV`]), the way VS
+//! Code does.
 //!
 //! A build knows the commit CI built it from (`TERN_BUILD_COMMIT`, baked in
 //! by `tools/build/package-tern.sh`); a development build has none and
@@ -63,7 +63,10 @@
 //! folder (the executable, on Windows also `tern.com`, `conpty.dll` and
 //! `OpenConsole.exe`) in the executable's folder, and the package's
 //! `LICENSE` and `THIRD-PARTY-NOTICES.txt` only where Tern's notices
-//! already are ([`Install::keeps_notices`]). Each old entry is renamed aside to
+//! already are ([`Install::keeps_notices`]). A copy in a package manager's
+//! own folders (mise's installs, Homebrew's `Cellar`) never updates itself,
+//! writable or not: its manager records which version is there
+//! ([`Install::locate`]). Each old entry is renamed aside to
 //! `.<name>.old-<stamp>` first (running programs, the session daemon and its
 //! `OpenConsole.exe`s among them, keep their open files), the new one
 //! renamed into place (copied across volumes), and a failure renames
@@ -150,16 +153,14 @@ use stencil_thread::Wake;
 
 use crate::{
 	account::{self, Access},
+	managed::packager,
+	service::{self, build_url, target},
 	signed,
 };
 
 #[cfg(target_os = "linux")]
 mod hyprland;
 mod tree;
-
-/// Environment variable naming another build service origin (a local one
-/// in development).
-pub const BUILD_URL_ENV: &str = "TERN_BUILD_URL";
 
 /// Set on the Tern [`relaunch`] starts, for [`take_restart_marker`].
 const RESTARTED_ENV: &str = "TERN_RESTARTED_TO_UPDATE";
@@ -196,9 +197,6 @@ const CLAIM_FOR: Duration = Duration::from_secs(10);
 /// ([`await_predecessor`]); that one quits within moments.
 const PREDECESSOR_EXIT: Duration = Duration::from_secs(5);
 
-/// The build service when [`BUILD_URL_ENV`] is unset.
-pub const DEFAULT_BUILD_URL: &str = "https://build.stencil.so";
-
 /// How often the windows together ask for a newer build.
 pub const CHECK_EVERY: Duration = Duration::from_hours(1);
 
@@ -225,13 +223,13 @@ const TOKEN_WAIT: Duration = Duration::from_secs(15);
 /// from the build installed to the one it offers (`patch_pending`):
 /// patches take a minute or two, so a few re-checks find it stored. For
 /// Tern's updates and omp's ([`crate::managed`]).
-pub(crate) const PATCH_RETRY: Duration = Duration::from_mins(2);
+pub(crate) const PATCH_RETRY: Duration = Duration::from_secs(20);
 
 /// How long an update waits for its pending patch (counted from the first
 /// answer that said it was pending, for that offered build) before it
 /// downloads the whole file after all: a patch that takes longer is stuck
 /// or dropped from the build service's queue.
-pub(crate) const PATCH_WAIT: Duration = Duration::from_mins(30);
+pub(crate) const PATCH_WAIT: Duration = Duration::from_mins(3);
 
 /// An update waiting for its patch ([`patch_wait`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,43 +267,6 @@ const API_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often a download reports its progress at most.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
-
-/// This build's target on the build service (`{platform}-{arch}`).
-pub const fn target() -> &'static str {
-	if cfg!(target_os = "macos") {
-		if cfg!(target_arch = "aarch64") {
-			"macos-arm64"
-		} else {
-			"macos-x86_64"
-		}
-	} else if cfg!(target_os = "windows") {
-		if cfg!(target_arch = "aarch64") {
-			"windows-arm64"
-		} else {
-			"windows-x86_64"
-		}
-	} else if cfg!(target_env = "musl") {
-		if cfg!(target_arch = "aarch64") {
-			"linux-musl-arm64"
-		} else {
-			"linux-musl-x86_64"
-		}
-	} else if cfg!(target_arch = "aarch64") {
-		"linux-arm64"
-	} else {
-		"linux-x86_64"
-	}
-}
-
-/// The build service origin: [`BUILD_URL_ENV`] when set, else
-/// [`DEFAULT_BUILD_URL`]; without a trailing slash.
-pub fn build_url() -> String {
-	std::env::var(BUILD_URL_ENV)
-		.ok()
-		.map(|v| v.trim().trim_end_matches('/').to_owned())
-		.filter(|v| !v.is_empty())
-		.unwrap_or_else(|| DEFAULT_BUILD_URL.to_owned())
-}
 
 /// The clock in Unix seconds.
 fn now() -> u64 {
@@ -571,7 +532,7 @@ pub(crate) fn exact(base: &str, target: &str, version: &str) -> Result<Option<Of
 
 /// A `GET url` of the build service, answered in JSON.
 fn request(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
-	account::build_http_agent(url, Some(API_TIMEOUT))
+	service::build_http_agent(url, Some(API_TIMEOUT))
 		.get(url)
 		.header("Accept", stencil_filetype::mime::APPLICATION_JSON)
 }
@@ -701,8 +662,8 @@ fn is_notice(path: &str) -> bool {
 
 impl Install {
 	/// Where the running executable is installed; the reason when it
-	/// cannot update itself (on macOS not in an app bundle, or its folder is
-	/// read-only).
+	/// doesn't update itself (a package manager installed it, on macOS it is
+	/// not in an app bundle, or its folder is read-only).
 	///
 	/// # Errors
 	/// The message to show.
@@ -716,6 +677,12 @@ impl Install {
 				e = stencil_i18n::Arg::display(&e)
 			)
 		})?;
+		if let Some(manager) = packager(&exe) {
+			return Err(stencil_i18n::tr!(
+				"core.update.a_package_manager_installed_this_tern",
+				manager = stencil_i18n::Arg::display(&manager.label())
+			));
+		}
 		let install = Self::of(&exe)?;
 		install.probe()?;
 		Ok(install)
@@ -1427,10 +1394,16 @@ impl Shared {
 		self.waiting.is_some() || now.abs_diff(self.checked) >= CHECK_EVERY.as_secs()
 	}
 
-	/// How long a window waits after a check before the next one: a
-	/// patch's [`PATCH_RETRY`] while one is pending, else [`RETRY`].
-	const fn retry(&self) -> Duration {
-		if self.waiting.is_some() {
+	/// How long a window waits at `now` (Unix seconds) after a check before
+	/// the next one: a patch's [`PATCH_RETRY`] while one is pending, else
+	/// [`RETRY`]. A wait older than [`PATCH_WAIT`] stays saved when the whole
+	/// download that ended it failed: that is a failed check like any other.
+	fn retry(&self, now: u64) -> Duration {
+		if self
+			.waiting
+			.as_ref()
+			.is_some_and(|wait| now.saturating_sub(wait.since) < PATCH_WAIT.as_secs())
+		{
 			PATCH_RETRY
 		} else {
 			RETRY
@@ -2018,7 +1991,7 @@ fn run(
 		if manual || ((auto || following) && shared.due(now()) && Instant::now() >= next_try) {
 			let status = check(&base, access, install, &store, &mut emit);
 			let shared = store.load();
-			next_try = Instant::now() + shared.retry();
+			next_try = Instant::now() + shared.retry(now());
 			following = shared.waiting.is_some();
 			follows.store(following, Ordering::Relaxed);
 			emit(status);
@@ -2273,7 +2246,7 @@ pub(crate) fn download(
 ) -> Result<(), String> {
 	let _span = tracing::debug_span!("update_download", bytes = size).entered();
 	tracing::info!(bytes = size, "update download started");
-	let mut response = account::build_http_agent(url, None)
+	let mut response = service::build_http_agent(url, None)
 		.get(url)
 		.call()
 		.map_err(|e| {
@@ -4111,7 +4084,7 @@ pub(crate) mod tests {
 		let shared = store.load();
 		let since = shared.waiting.as_ref().expect("waiting").since;
 		assert!(shared.due(shared.checked), "a pending patch is checked for again");
-		assert_eq!(shared.retry(), PATCH_RETRY);
+		assert_eq!(shared.retry(now()), PATCH_RETRY);
 		// Asked again while pending: the wait keeps its start.
 		check(&index.base, &access, &install, &store, &mut drop);
 		assert_eq!(store.load().waiting.map(|w| w.since), Some(since));
@@ -4127,7 +4100,7 @@ pub(crate) mod tests {
 		let shared = store.load();
 		assert_eq!(shared.waiting, None);
 		assert!(!shared.due(shared.checked));
-		assert_eq!(shared.retry(), RETRY);
+		assert_eq!(shared.retry(now()), RETRY);
 	}
 
 	#[cfg(unix)]
@@ -4475,6 +4448,41 @@ pub(crate) mod tests {
 		let opt = unwritable(Path::new("/opt/tern"), false, &read_only);
 		assert!(opt.starts_with("Tern can't update itself in /opt/tern"), "{opt}");
 		assert!(!opt.contains("administrator"), "{opt}");
+	}
+
+	#[test]
+	fn a_copy_a_package_manager_installed_is_left_alone() {
+		let tmp = tempfile::tempdir().expect("tmp");
+		let root = dunce::canonicalize(tmp.path()).expect("canonical");
+		let installed = |dir: &str| {
+			let exe = root.join(dir).join(if cfg!(target_os = "macos") {
+				"Tern.app/Contents/MacOS/tern"
+			} else {
+				"tern"
+			});
+			fs::create_dir_all(exe.parent().expect("folder")).expect("folder");
+			fs::write(&exe, "tern").expect("exe");
+			exe
+		};
+		let mise = installed(".local/share/mise/installs/github-stencil-hq-tern/1.0.2/tern");
+		let why = Install::locate(&mise).expect_err("mise's copy");
+		assert!(why.contains("mise"), "{why}");
+		let brew = installed(".linuxbrew/Cellar/tern/1.0.2/bin");
+		let why = Install::locate(&brew).expect_err("Homebrew's copy");
+		assert!(why.contains("Homebrew"), "{why}");
+		// Started through a link from elsewhere.
+		#[cfg(unix)]
+		{
+			let link = root.join("tern");
+			std::os::unix::fs::symlink(&mise, &link).expect("link");
+			let why = Install::locate(&link).expect_err("a link to mise's copy");
+			assert!(why.contains("mise"), "{why}");
+		}
+		// The user's own copy still updates, in a folder merely named like one.
+		for own in [".local/tern", "src/mise/tern"] {
+			let exe = installed(own);
+			assert_eq!(Install::locate(&exe).expect("own copy").exe(), exe);
+		}
 	}
 
 	#[test]

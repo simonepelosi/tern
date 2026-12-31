@@ -2,6 +2,7 @@
 //! link of the crate and its dependencies instead of one per test file.
 //! nextest still runs each test in a process of its own.
 
+mod ask_swipe;
 mod support;
 
 mod app_phone;

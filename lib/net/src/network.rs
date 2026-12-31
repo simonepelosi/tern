@@ -27,6 +27,8 @@ use std::{
 };
 
 use stencil_i18n::tr;
+#[cfg(hosts)]
+use stencil_os::net::{Address, Link};
 
 use crate::tailscale;
 
@@ -167,6 +169,67 @@ impl Interfaces {
 			.filter(|network| network.hands_out(dest))
 	}
 
+	/// Every address among `listed` that a peer on a private network this
+	/// machine is on could reach it at, best first: its Tailscale address,
+	/// its Mesh one, then the private ones (RFC 1918, CGNAT, IPv6 ULA) of the
+	/// interfaces that are up, each address once. Among those, `primary`'s
+	/// (the default route's interface) go before a VPN's, a VPN's before
+	/// other interfaces', and a virtual machine or container host's own
+	/// networks go last. Every interface's first IPv4 goes before any
+	/// interface's IPv6 (one each, mostly further privacy addresses
+	/// otherwise), and that before a second IPv4, so the few a pairing link
+	/// has room for span the interfaces; `primary`'s first address leads
+	/// them, IPv6 too.
+	#[cfg(hosts)]
+	pub fn reachable(listed: &[Address], primary: Option<&str>) -> Vec<IpAddr> {
+		let named: Vec<(String, IpAddr)> =
+			listed.iter().map(|a| (a.interface.clone(), a.ip)).collect();
+		let networks = Self::of(&named);
+		let mut private: Vec<(usize, bool, Reach, IpAddr)> = listed
+			.iter()
+			.filter(|a| a.up)
+			.filter_map(|a| {
+				let ip = a.ip.to_canonical();
+				let interface = listed.iter().position(|b| b.interface == a.interface)?;
+				let reach = if primary == Some(a.interface.as_str()) {
+					Reach::Default
+				} else {
+					Reach::of(a)
+				};
+				is_private(ip).then_some((interface, ip.is_ipv6(), reach, ip))
+			})
+			.collect();
+		private.sort_by_key(|&(interface, v6, ..)| (interface, v6));
+		let mut last = None;
+		let mut ranked: Vec<(u8, Reach, IpAddr)> = private
+			.into_iter()
+			.filter_map(|(interface, v6, reach, ip)| {
+				let seen = last.replace((interface, v6));
+				let leads = reach == Reach::Default && seen.is_none_or(|(at, _)| at != interface);
+				let first = seen != Some((interface, v6));
+				let rank = match (v6, first) {
+					_ if leads => 0,
+					(false, true) => 0,
+					(true, true) => 1,
+					(false, false) => 2,
+					(true, false) => return None,
+				};
+				Some((rank, reach, ip))
+			})
+			.collect();
+		ranked.sort_by_key(|&(rank, reach, _)| (reach == Reach::HostOnly, rank, reach));
+		let preferred = Network::ALL
+			.into_iter()
+			.filter_map(|network| networks.addresses(network).next());
+		let mut out = Vec::new();
+		for ip in preferred.chain(ranked.into_iter().map(|(.., ip)| ip)) {
+			if !out.contains(&ip) {
+				out.push(ip);
+			}
+		}
+		out
+	}
+
 	/// This machine's addresses on `network` that its peers there can
 	/// reach, IPv4 first.
 	#[cfg(hosts)]
@@ -179,6 +242,63 @@ impl Interfaces {
 				.map(|&(_, ip)| ip)
 		};
 		family(true).chain(family(false))
+	}
+}
+
+/// How much a peer can count on reaching this machine at an interface's
+/// address, best first ([`Interfaces::reachable`]).
+#[cfg(hosts)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+	/// The default route's interface.
+	Default,
+	/// A VPN's.
+	Vpn,
+	/// Another network this machine is on.
+	Lan,
+	/// A network of this machine's virtual machines or containers: a way in
+	/// only from inside it.
+	HostOnly,
+}
+
+#[cfg(hosts)]
+impl Reach {
+	/// The reach of an address whose interface is not the default route's.
+	fn of(address: &Address) -> Self {
+		let name = address.interface.as_str();
+		let starts = |prefixes: &[&str]| prefixes.iter().any(|p| name.starts_with(p));
+		// By name where the system says nothing: VM hosts' adapters look like
+		// hardware (and macOS numbers its virtual machines' bridges from
+		// `bridge100`, leaving `bridge0` to Thunderbolt), and so does
+		// ZeroTier's (`zt…`, macOS `feth…`, Windows `ZeroTier One`).
+		let vm_bridge = name
+			.strip_prefix("bridge")
+			.and_then(|n| n.parse::<u32>().ok())
+			.is_some_and(|n| n >= 100);
+		if address.link == Link::VirtualBridge
+			|| vm_bridge
+			|| starts(&["vmnet", "vboxnet", "vEthernet (", "VMware ", "VirtualBox "])
+		{
+			Self::HostOnly
+		} else if address.link == Link::Tunnel || starts(&["zt", "feth", "ZeroTier"]) {
+			Self::Vpn
+		} else {
+			Self::Lan
+		}
+	}
+}
+
+/// Whether `ip` is one a private network hands a device: RFC 1918, CGNAT or
+/// an IPv6 unique local address (never loopback, link-local, unspecified or
+/// public), and not the one every Cloudflare One Client may share.
+#[cfg(hosts)]
+fn is_private(ip: IpAddr) -> bool {
+	match ip {
+		IpAddr::V4(v4) => {
+			let [a, b, ..] = v4.octets();
+			v4 != SHARED_WARP && (v4.is_private() || (a == 100 && b & 0xc0 == 64))
+		},
+		IpAddr::V6(v6) => v6.is_unique_local(),
 	}
 }
 

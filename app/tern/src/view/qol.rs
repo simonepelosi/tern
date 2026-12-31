@@ -87,9 +87,12 @@ impl Qol {
 					return Err(CommandError::Failed(tr!("stage.qol.no_pane_has_focus").into_owned()));
 				};
 				let Tern { ui, session, stage, .. } = app;
-				if let (Some(term), Some(handle)) =
-					(session.pane_mut(id).and_then(|p| p.term.as_mut()), stage.grid_handle(id))
-				{
+				if let (Some(term), Some(handle)) = (
+					session
+						.pane_mut(id)
+						.and_then(crate::session::Pane::navigable_mut),
+					stage.grid_handle(id),
+				) {
 					handle.with_grid(ui, |grid, ui| grid.scroll_by(ui, term, *lines));
 				}
 			},

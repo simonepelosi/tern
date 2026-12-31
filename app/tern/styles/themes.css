@@ -72,6 +72,8 @@
 		--glass-frost: 0.5;
 		--pop-filter: glass(var(--glass-frost), var(--glass-tint));
 		--modal-filter: glass(var(--glass-frost), var(--glass-tint));
+		/* a toolbar over prose (term-select.css): frosted whatever Glass frost says */
+		--pop-filter-dense: glass(frosted, var(--glass-tint));
 		/* the light dim is ink, not page: page over a page-colored window dimmed nothing */
 		--modal-dim: light-dark(rgb(from var(--t1) r g b/8%), rgb(0 0 0/30%));
 		/* the demo tour's: dark enough that the lit control stands out */
@@ -88,6 +90,16 @@
 			light-dark(rgb(255 255 255/30%), rgb(255 255 255/2.5%)) 140px,
 			light-dark(rgb(255 255 255/55%), rgb(255 255 255/3%))
 		);
+		/* a solid card floating over panes (a PiP, a glimpse) wears its pane's own fill: over near-black
+	   its shadow shows nothing, so in the dark the rim alone parts it from what it covers */
+		--float-rim: linear-gradient(
+			180deg,
+			light-dark(rgb(255 255 255/95%), rgb(255 255 255/22%)),
+			light-dark(rgb(255 255 255/30%), rgb(255 255 255/16%)) 140px,
+			light-dark(rgb(255 255 255/55%), rgb(255 255 255/18%))
+		);
+		/* the edge of a window without the system's (style.css .win-edge); a light one reads by its page */
+		--win-edge: light-dark(transparent, rgb(255 255 255/18%));
 		--pop-edge: light-dark(rgb(0 0 0/17%), rgb(0 0 0/60%));
 		--pop-shadow:
 			0 0 0 0.5px var(--pop-edge), 0 1px 2px light-dark(rgb(0 0 0/1.5%), rgb(0 0 0/35%)),
@@ -202,6 +214,62 @@
 		--data-tint-7: rgb(from var(--data-7) r g b/16%);
 		--data-tint-8: rgb(from var(--data-8) r g b/16%);
 		--data-tint-9: rgb(from var(--data-9) r g b/16%);
+		/* Canonical color-label palette (TabColor): one mapping shared by tabs,
+		   sessions (`html[data-sc]`), swatches, palette rows, vertical group
+		   headers, and mobile sheets. */
+		[data-tc='red'],
+		&[data-sc='red'] {
+			--tc: var(--data-5);
+		}
+		[data-tc='orange'],
+		&[data-sc='orange'] {
+			--tc: var(--data-2);
+		}
+		[data-tc='yellow'],
+		&[data-sc='yellow'] {
+			--tc: var(--data-6);
+		}
+		[data-tc='green'],
+		&[data-sc='green'] {
+			--tc: var(--data-1);
+		}
+		[data-tc='teal'],
+		&[data-sc='teal'] {
+			--tc: var(--data-4);
+		}
+		[data-tc='blue'],
+		&[data-sc='blue'] {
+			--tc: var(--data-0);
+		}
+		[data-tc='purple'],
+		&[data-sc='purple'] {
+			--tc: var(--data-7);
+		}
+		[data-tc='pink'],
+		&[data-sc='pink'] {
+			--tc: var(--data-3);
+		}
+		/* Session color Soft Wash (Space::color, html[data-sc]): derived from
+		   the root's `--tc` hue, then `--tc` is reset on `body` so uncolored
+		   descendants never inherit the session hue as their own `--tc`. */
+		&[data-sc] {
+			--tn-sc-bar: light-dark(rgb(from var(--tc) r g b/22%), rgb(from var(--tc) r g b/20%));
+			--tn-sc-bar-solid: color-mix(in oklab, var(--bg-3) 78%, var(--tc));
+			--tn-sc-edge: light-dark(rgb(from var(--tc) r g b/26%), rgb(from var(--tc) r g b/24%));
+			--tn-sc-glass-tint: color-mix(
+				in oklab,
+				var(--glass-tint) 76%,
+				rgb(from var(--tc) r g b/72%)
+			);
+			--tn-sc-dock-tint: color-mix(
+				in oklab,
+				rgb(0 0 0/90%) 78%,
+				rgb(from var(--tc) r g b/90%)
+			);
+			> body {
+				--tc: initial;
+			}
+		}
 		/* the grid's flat selection: in the light the gradient path's tint (termview), the selection's
 	   hue at L .83 with its chroma held to .045–.11, so a grayish theme still shows a colored one */
 		--tv-sel: light-dark(
@@ -215,6 +283,26 @@
 			--bg-2: rgb(from var(--tn-bg-2) r g b/var(--tn-page-a));
 			--topbar-bg: transparent;
 			--bg-3: rgb(from var(--tv-bg) r g b/var(--tn-panel-a));
+			/* what sits on the page itself has only the page between its text and the desktop: its inks
+     are the theme's, stronger where a page clearer than the default's would let a bright (dark)
+     desktop wash them out (src/themes.rs glass_inks). A bar on its own glass or ink (float, dock)
+     sets its own inside */
+			#tabbar,
+			#sidebar,
+			#widgetbar {
+				--t1: var(--tn-page-t1);
+				--t2: var(--tn-page-t2);
+				--t3: var(--tn-page-t3);
+				--t4: var(--tn-page-t4);
+				color: var(--t1);
+				/* Increase Contrast's grays are picked for opaque surfaces */
+				@media (prefers-contrast: more) {
+					--t1: light-dark(#000, #fff);
+					--t2: var(--t1);
+					--t3: var(--t1);
+					--t4: var(--t1);
+				}
+			}
 		}
 		/* the kit's blue ambient glow is its own brand, not the theme's */
 		#ambient {
@@ -393,6 +481,7 @@
 			--pop-fill: var(--bg-6);
 			--modal-filter: none;
 			--pop-filter: none;
+			--pop-filter-dense: none;
 			--composer-face: var(--bg-6);
 			--composer-filter: none;
 			/* what floats takes the opaque fill and no glass (the tokens above) and an outline */

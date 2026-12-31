@@ -41,6 +41,14 @@ pub(super) fn resolve_acts(cx: &mut Cx<'_>) {
 				cx.st.event(ev);
 				continue;
 			},
+			Do::Spotlight(ids) => {
+				if let Some((note, act, keys)) = crate::fold::spotlight_run(cx.doc(), &ids) {
+					let mut ev = action_event(cx, note.id(), note, act, None, mods);
+					ev["value"] = json!(json!(keys).to_string());
+					cx.st.event(ev);
+				}
+				continue;
+			},
 			Do::Action(act) => act,
 		};
 		if item.is_none()
@@ -458,23 +466,32 @@ pub(super) fn common_actions(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 /// A composer press stays inside the content it writes to, but a click there
 /// leaves an independent text field.
 ///
-/// In the layer (`layer`), only a press in a modal overlay, on its backdrop
-/// or in its card, sends any: the `outside` actions of that overlay's own
-/// nodes it lands outside of (the modal blocks everything else). An
-/// overlay's inside is its card, so a backdrop press reaches the overlay's
-/// own `outside`.
-pub(super) fn outside(st: &mut State, ui: &mut stencil_ui::Document, ev: &Event, layer: bool) {
+/// In the layer, only a press in a modal overlay, on its backdrop or in its
+/// card, sends any: the `outside` actions of that overlay's own nodes it
+/// lands outside of (the modal blocks everything else). An overlay's inside
+/// is its card, so a backdrop press reaches the overlay's own `outside`.
+///
+/// `kind` is the press or click on `target`. A gesture that stands for a
+/// click elsewhere names that click's target
+/// ([`crate::kinds::ask_swipe`]).
+pub fn outside(
+	st: &mut State,
+	ui: &mut stencil_ui::Document,
+	kind: EventKind,
+	target: NodeId,
+	mods: Modifiers,
+) {
 	let mut listeners = st
 		.pointer
 		.outside
 		.iter()
-		.filter(|(_, (k, _))| *k == ev.kind)
+		.filter(|(_, (k, _))| *k == kind)
 		.peekable();
 	if listeners.peek().is_none() {
 		return;
 	}
-	let path: Vec<NodeId> = ui.inclusive_ancestors(ev.target).collect();
-	if ev.kind == EventKind::PointerDown
+	let path: Vec<NodeId> = ui.inclusive_ancestors(target).collect();
+	if kind == EventKind::PointerDown
 		&& st
 			.composer
 			.ids
@@ -487,7 +504,7 @@ pub(super) fn outside(st: &mut State, ui: &mut stencil_ui::Document, ev: &Event,
 		return;
 	}
 	// The innermost modal overlay the press is in.
-	let modal = layer.then(|| {
+	let modal = path.contains(&st.regions[2]).then(|| {
 		st.nodes
 			.of_kind(Kind::Overlay)
 			.filter(|m| ui.has_class(m.el, "modal"))
@@ -511,15 +528,15 @@ pub(super) fn outside(st: &mut State, ui: &mut stencil_ui::Document, ev: &Event,
 		};
 		if outside {
 			st.pointer.acts.push(Act {
-				id:   id.clone(),
+				id: id.clone(),
 				item: None,
 				what: Do::Action(act.clone()),
-				mods: ev.mods,
+				mods,
 			});
 		}
 	}
 	if st.pointer.acts.len() != before {
-		if ev.kind == EventKind::Click {
+		if kind == EventKind::Click {
 			commit_composition(st, ui);
 		}
 		st.dirty = true;
@@ -656,6 +673,23 @@ pub fn queue_line(
 	st.dirty = true;
 }
 
+/// Queues the click on the Spotlight total of the work run at `key`, holding
+/// blocks `ids`, for the next sync, after the composition under way
+/// ([`commit_composition`]).
+pub fn run_spotlight(
+	st: &mut State,
+	ui: &mut stencil_ui::Document,
+	key: &str,
+	ids: Vec<String>,
+	mods: Modifiers,
+) {
+	commit_composition(st, ui);
+	st.pointer
+		.acts
+		.push(Act { id: key.to_owned(), item: None, what: Do::Spotlight(ids), mods });
+	st.dirty = true;
+}
+
 /// Queues inline paste resolution at UTF-16 `from` in editor `id`.
 pub fn queue_edit_paste(st: &mut State, id: &str, from: usize, mods: Modifiers) {
 	st.pointer
@@ -701,12 +735,12 @@ impl State {
 		if ev.mods.primary {
 			return stencil_termview::link_at(ui, ev.target).map(open);
 		}
-		// A citation (its chip, pill or cited run, a sources row) or a file
-		// location chip opens on a plain click everywhere.
+		// Citations, file locations and chat chips open on a plain click,
+		// including a keyboard or assistive activation.
 		if !ev.mods.shift
 			&& !click_selected(ui)
 			&& ui
-				.closest(ev.target, ".sf-cite,.sf-cite-list .src,code.md-loc")
+				.closest(ev.target, ".sf-cite,.sf-cite-list .src,code.md-loc,.sf-ed-chat")
 				.is_some()
 		{
 			return stencil_termview::link_at(ui, ev.target).map(open);

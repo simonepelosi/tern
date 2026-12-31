@@ -59,7 +59,7 @@ pub struct OpResult {
 	pub sels:      Selections,
 	/// Resulting Vim mode.
 	pub next_mode: VimMode,
-	/// Optional text to copy to the system clipboard (`"+`/`"*`).
+	/// Optional text to copy to the system clipboard.
 	pub clipboard: Option<String>,
 	/// Brief status message (e.g. `"3 lines yanked"`).
 	pub message:   Option<String>,
@@ -325,6 +325,18 @@ fn clamp_range(rope: &Rope, range: &Range<usize>) -> Range<usize> {
 	start..end.max(start)
 }
 
+/// A rectangular register has one row per range, including empty rows.
+fn block_entry(rope: &Rope, ranges: &[Range<usize>]) -> RegisterEntry {
+	let mut text = String::new();
+	for (i, range) in ranges.iter().enumerate() {
+		if i > 0 {
+			text.push('\n');
+		}
+		text.push_str(&rope.text(range.clone()));
+	}
+	RegisterEntry::new(text, RegisterKind::Blockwise)
+}
+
 /// Applies `op` over blockwise ranges (`VisualBlock`).
 #[allow(clippy::too_many_arguments, reason = "block operator context parameters")]
 pub fn apply_block(
@@ -351,17 +363,7 @@ pub fn apply_block(
 	let ranges = ranges.as_slice();
 	match op {
 		Operator::Yank => {
-			let joined = ranges
-				.iter()
-				.map(|r| rope.text(r.clone()).into_owned())
-				.collect::<Vec<_>>()
-				.join("\n");
-			registers.write(
-				reg,
-				RegisterEntry::new(joined, RegisterKind::Blockwise),
-				true,
-				&mut clipboard,
-			);
+			registers.write(reg, block_entry(rope, ranges), true, &mut clipboard);
 			OpResult {
 				changes: None,
 				sels: Selections::caret(clamp_normal(rope, ranges[0].start)),
@@ -371,17 +373,7 @@ pub fn apply_block(
 			}
 		},
 		Operator::Delete | Operator::Change => {
-			let joined = ranges
-				.iter()
-				.map(|r| rope.text(r.clone()).into_owned())
-				.collect::<Vec<_>>()
-				.join("\n");
-			registers.write(
-				reg,
-				RegisterEntry::new(joined, RegisterKind::Blockwise),
-				false,
-				&mut clipboard,
-			);
+			registers.write(reg, block_entry(rope, ranges), false, &mut clipboard);
 			let mut b = ChangeSet::builder(rope.len());
 			for r in ranges {
 				if !r.is_empty() {
@@ -560,12 +552,13 @@ pub fn put(
 		},
 		RegisterKind::Linewise => {
 			let line = rope.byte_to_line(at);
-			let mut body = entry.text.clone();
-			// Normalize trailing newline.
-			while body.ends_with('\n') || body.ends_with('\r') {
-				body.pop();
-			}
-			let repeated: String = std::iter::repeat_n(body.as_str(), count)
+			// Replace just the final line break; preceding blank lines are data.
+			let body = entry
+				.text
+				.strip_suffix("\r\n")
+				.or_else(|| entry.text.strip_suffix(['\r', '\n']))
+				.unwrap_or(&entry.text);
+			let repeated: String = std::iter::repeat_n(body, count)
 				.collect::<Vec<_>>()
 				.join(eol);
 			let (insert_at, payload, target_line) = if after {
@@ -637,6 +630,80 @@ pub fn put(
 			})
 		},
 	}
+}
+
+/// Both Visual puts save the displaced text in the unnamed register by
+/// default. With clipboard sharing enabled, `P` preserves the clipboard.
+pub(super) fn put_visual(
+	rope: &Rope,
+	mode: VimMode,
+	ranges: &[Range<usize>],
+	entry: RegisterEntry,
+	save: Option<&mut RegisterBank>,
+	eol: &str,
+) -> Option<OpResult> {
+	let first = ranges.first()?;
+	if entry.text.is_empty() {
+		return None;
+	}
+	let mut clipboard = None;
+	if let Some(registers) = save {
+		let replaced = if mode == VimMode::VisualBlock {
+			block_entry(rope, ranges)
+		} else {
+			let kind = if mode == VimMode::VisualLine {
+				RegisterKind::Linewise
+			} else {
+				RegisterKind::Charwise
+			};
+			RegisterEntry::new(rope.text(first.clone()).into_owned(), kind)
+		};
+		registers.write(None, replaced, false, &mut clipboard);
+	}
+
+	let mut builder = ChangeSet::builder(rope.len());
+	let mut after = rope.clone();
+	if entry.kind == RegisterKind::Blockwise && mode != VimMode::VisualLine {
+		// A block may be taller or shorter than the selection. Reuse the
+		// normal block put (including short-line padding) at its top left.
+		for range in ranges {
+			builder.delete(range.clone());
+		}
+		let deleted = builder.finish();
+		after.apply(&deleted);
+		let mut result = put(&after, first.start, &entry, false, 1, eol)?;
+		result.changes = Some(match result.changes {
+			Some(inserted) => deleted.compose(&inserted),
+			None => deleted,
+		});
+		result.clipboard = clipboard;
+		return Some(result);
+	}
+
+	let mut text = entry.text;
+	if mode == VimMode::VisualLine && !text.ends_with(['\r', '\n']) && first.end < rope.len() {
+		text.push_str(eol);
+	}
+	builder.replace(first.clone(), text.as_str());
+	let repeat_row =
+		ranges.len() > 1 && entry.kind == RegisterKind::Charwise && !text.contains(['\r', '\n']);
+	for range in &ranges[1..] {
+		if repeat_row {
+			builder.replace(range.clone(), text.as_str());
+		} else {
+			builder.delete(range.clone());
+		}
+	}
+	let changes = builder.finish();
+	after.apply(&changes);
+	let caret = clamp_normal(&after, first.start + text.len() - 1);
+	Some(OpResult {
+		changes: Some(changes),
+		sels: Selections::caret(caret),
+		next_mode: VimMode::Normal,
+		clipboard,
+		message: None,
+	})
 }
 
 /// `J` (`add_space = true`) / `gJ` (`add_space = false`): joins lines

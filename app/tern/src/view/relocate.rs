@@ -35,7 +35,7 @@ pub fn ask(app: &mut Tern, from: Relocation) {
 		],
 		default:  0,
 		cancel:   Some(1),
-		checkbox: Some((tr!("stage.relocate.don_t_ask_again").into_owned(), false)),
+		checkbox: Some((tr!("stage.ask.don_t_ask_again").into_owned(), false)),
 	};
 	crate::view::ask::message_box_then(app, question, move |app: &mut Tern, result| {
 		answer(app, &from, &result);

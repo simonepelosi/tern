@@ -22,6 +22,7 @@
 //!   (`Transcript::toggle`), the user card's Copy (`Transcript::user_text`,
 //!   then OSC 52) and Edit, and card buttons.
 
+mod btw;
 pub mod dock;
 mod news;
 pub mod tools;
@@ -60,6 +61,19 @@ pub enum Action {
 	CopyReply(u64),
 	/// A button on a transcript card.
 	Card(CardAction),
+	/// The note with this entry id, of a side question, was acted on.
+	Aside(u64, AsideAction),
+}
+
+/// What the user does to a side question's note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsideAction {
+	/// Copies the answer.
+	Copy,
+	/// Stops answering.
+	Stop,
+	/// Folds the note to one line (`true`), or opens it again.
+	Fold(bool),
 }
 
 /// A client terminal's `(output, exit code, running)`, by terminal id.

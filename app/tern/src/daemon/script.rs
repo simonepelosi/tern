@@ -11,15 +11,17 @@
 //! session.
 //!
 //! Structure edits (sessions, tabs, splits, moves, closes, renames, focus,
-//! pictures in picture) change that structure with the split tree's and
-//! the pictures in picture's own rules ([`crate::layout`]), as a window
-//! does, and publish it: the daemon relays it and every attached window
-//! adopts it live. Blocks a script starts are spawned before the structure
-//! naming them is published, so windows have their screens when they adopt
-//! it. Edits leave what windows show alone, and each tab's focus unless a
-//! window's same edit moves it (floating a block focuses its owner,
-//! docking one focuses it); [`Script::focus`] moves the focus, and every
-//! window of the script's key shows that block.
+//! pictures in picture, parked blocks) change that structure with the split
+//! tree's and the pictures in picture's own rules ([`crate::layout`]), as a
+//! window does, and publish it: the daemon relays it and every attached
+//! window adopts it live. Parking goes through a window on this machine
+//! instead while one shows the sessions ([`Script::park`]). Blocks a script
+//! starts are spawned before the structure naming them is published, so
+//! windows have their screens when they adopt it. Edits leave what windows
+//! show alone, and each tab's focus unless a window's same edit moves it
+//! (floating a block focuses its owner, docking one focuses it);
+//! [`Script::focus`] moves the focus, and every window of the script's key
+//! shows that block.
 //!
 //! Every operation has taken effect in the daemon when it returns, so the
 //! next script (or the next command line) sees it. Edits from several
@@ -54,9 +56,9 @@ use crate::{
 	layout::{self, Axis, Corner, Dir, Node, Pip, Place, Removed, Sheet, Side, Tile, sheet},
 	limits::{Limits, TabLimits},
 	session::{
-		DEFAULT_SPACE, Park,
+		DEFAULT_SPACE, Park, TabLabel,
 		attach::{SavedPane, SavedSpace, SavedTab, Structure},
-		file::{SavedFile, opening_mode},
+		file::{SavedFile, line_mode, opening_mode},
 		notebook::NotebookBlock,
 		pip::{
 			BOARD_SIZE, BROWSER_SIZE, CANVAS_SIZE, DISASM_SIZE, FILE_SIZE, NOTEBOOK_SIZE, PROCS_SIZE,
@@ -457,6 +459,9 @@ pub struct SessionView {
 	pub id:     u64,
 	/// Its name.
 	pub name:   String,
+	/// Its color label (`None`: none).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub color:  Option<crate::session::TabColor>,
 	/// The session shown (by the window that published last).
 	pub shown:  bool,
 	/// Its tabs in order.
@@ -830,6 +835,7 @@ impl Script {
 			.map(|space| SessionView {
 				id:     space.id,
 				name:   space.name.clone(),
+				color:  space.color,
 				shown:  space.id == s.space,
 				tabs:   s
 					.space_tabs(space.id)
@@ -1126,6 +1132,7 @@ impl Script {
 			plugin: None,
 			limits,
 			reopens: None,
+			folder_of: None,
 		});
 		SavedPane {
 			id,
@@ -1152,12 +1159,30 @@ impl Script {
 			github: None,
 			carly: false,
 			chooser: false,
+			folder_of: None,
 			workplane: None,
 			restored: false,
 			note: None,
 			plugin: None,
 			end_on_success: launch.end_on_success,
 		}
+	}
+
+	/// Where a new tab of session `session` starts: its focused block's
+	/// directory; when it has no tab, its Start folder, else the host's
+	/// (`~`).
+	fn tab_cwd(&self, session: u64) -> String {
+		if let Some(at) = self.structure.shown_tab_of(session) {
+			return self.cwd_of(self.structure.tabs[at].focus);
+		}
+		let space = self.structure.spaces.iter().find(|s| s.id == session);
+		crate::settings::Settings::start_folder_for(
+			space.and_then(|s| s.start_folder.as_deref()),
+			&crate::session::home_dir(),
+			|| PathBuf::from("~"),
+		)
+		.to_string_lossy()
+		.into_owned()
 	}
 
 	/// Block `pane`'s directory, for blocks started beside it.
@@ -1329,19 +1354,50 @@ impl Script {
 			if s.structure.spaces.iter().any(|x| x.name == name) {
 				return Err(invalid(format!("a session is already called `{name}`")));
 			}
-			s.structure.spaces.push(SavedSpace {
-				id:         session,
-				name:       name.to_owned(),
-				shared_tab: Some(tab),
-				key:        key.clone(),
-				locked:     false,
-				protected:  None,
-				folded:     false,
-				note:       None,
-				park:       Park::default(),
-			});
+			s.structure
+				.add_session(session, name, key.clone(), Some(tab));
 			s.structure.open_tab(session, tab, pane.clone());
 			Ok(())
+		})?;
+		Ok(Created { session, tab, block })
+	}
+
+	/// Opens a tab running `launch` in the session `name` names (its id or
+	/// name, any case, as [`Script::session`]), created with that tab as its
+	/// first when there is none. Several scripts doing so at once make one
+	/// session. A session made here keeps its name when its tab is renamed,
+	/// so the next call finds it.
+	///
+	/// # Errors
+	/// When the name is blank or the program cannot start.
+	pub(super) fn new_tab_in_named(
+		&mut self,
+		name: &str,
+		launch: &Launch,
+		words: &[String],
+	) -> io::Result<Created> {
+		let name = name.trim();
+		if name.is_empty() {
+			return Err(invalid("a session needs a name"));
+		}
+		let cwd = self
+			.structure
+			.session_named(name)
+			.map_or_else(|| String::from("~"), |session| self.tab_cwd(session));
+		let made = self.id();
+		let tab = self.id();
+		let pane = self.start(launch, words, cwd, None);
+		let block = pane.id;
+		let key = crate::session::webdata::space_key();
+		let session = self.commit(&[block], |s| {
+			// Looked up again: another client may have made or ended it
+			// meanwhile.
+			let session = s.structure.session_named(name).unwrap_or_else(|| {
+				s.structure.add_session(made, name, key.clone(), None);
+				made
+			});
+			s.structure.open_tab(session, tab, pane.clone());
+			Ok(session)
 		})?;
 		Ok(Created { session, tab, block })
 	}
@@ -1395,10 +1451,7 @@ impl Script {
 		if self.structure.spaces.iter().all(|s| s.id != session) {
 			return Err(invalid("no such session"));
 		}
-		let cwd = self
-			.structure
-			.shown_tab_of(session)
-			.map_or_else(|| String::from("~"), |at| self.cwd_of(self.structure.tabs[at].focus));
+		let cwd = self.tab_cwd(session);
 		let tab = self.id();
 		let pane = self.start(launch, words, cwd, None);
 		let block = pane.id;
@@ -1766,53 +1819,63 @@ impl Script {
 		self.client.browser(json, timeout)
 	}
 
-	/// Runs world command `line` in the window on this machine that shows
-	/// this script's window key, relayed as `tern ctl`'s lines are
-	/// ([`Client::control`]); its answer, `{"ok":true,…}`.
-	///
-	/// # Errors
-	/// When no window on this machine shows those sessions, the window
-	/// refuses the line (its error says why) or the daemon goes away.
-	pub fn window_command(&self, line: &str) -> io::Result<serde_json::Value> {
+	/// Whether a window on this machine shows this script's window key.
+	fn window_here(&self) -> bool {
 		// A daemon that does not say its clients' keys is taken at its word.
-		let shows = |c: &ClientInfo| {
+		self.clients.iter().any(|c| {
 			c.kind == ClientKind::Window && c.window.as_ref().is_none_or(|key| *key == self.key)
-		};
-		if !self.clients.iter().any(shows) {
-			return Err(io::Error::new(
-				io::ErrorKind::NotFound,
-				stencil_i18n::tr!(
-					"daemon.script.no_window_shows_sessions",
-					window = stencil_i18n::Arg::display(&spell_window(&self.key)),
-				),
-			));
-		}
-		answered(&self.client.control(line, None)?)
+		})
 	}
 
-	/// Parks block `pane` in the window showing its session, as Park pane
-	/// does: out of every tab, its program running on.
+	/// Runs world command `line` in the window on this machine that shows
+	/// this script's window key ([`Self::window_here`]), relayed as
+	/// `tern ctl`'s lines are ([`Client::control`]).
 	///
 	/// # Errors
-	/// When no window shows the session, or the window refuses: an unknown
-	/// block, one parked already, or one that has its tab to itself.
-	pub fn park(&self, pane: u64) -> io::Result<()> {
-		self.window_command(&format!("park block {pane}")).map(drop)
+	/// When the window refuses the line (its error says why) or the daemon
+	/// goes away.
+	fn window_command(&self, line: &str) -> io::Result<()> {
+		answered(&self.client.control(line, None)?).map(drop)
+	}
+
+	/// Parks block `pane` as Park pane does: out of every tab, its program
+	/// running on. A window on this machine showing its session parks it;
+	/// with none (a host shown from another machine, or by nobody) the
+	/// structure is edited as for [`Self::move_block`].
+	///
+	/// # Errors
+	/// When the block is in no tab, parked already or has its tab to
+	/// itself, or the daemon does not answer.
+	pub fn park(&mut self, pane: u64) -> io::Result<()> {
+		if self.window_here() {
+			return self.window_command(&format!("park block {pane}"));
+		}
+		let tab = self.id();
+		self.commit(&[], |s| s.structure.park(pane, tab).map_err(invalid))
 	}
 
 	/// Brings parked block `pane` back in a tab of its own, last in session
-	/// `space` (`None`: the session that parked it); the window shows it
-	/// when `focus`, else goes on showing what it showed.
+	/// `space` (`None`: the session that parked it); windows show it when
+	/// `focus`, else go on showing what they showed. Done where
+	/// [`Self::park`] is.
 	///
 	/// # Errors
-	/// When no window shows the session, or the window refuses: a block
-	/// that is not parked, or a session on another host.
-	pub fn unpark(&self, pane: u64, space: Option<u64>, focus: bool) -> io::Result<()> {
-		let space = space.map_or_else(String::new, |space| format!(" in {space}"));
-		let quiet = if focus { "" } else { " quiet" };
-		self
-			.window_command(&format!("park unpark {pane}{space}{quiet}"))
-			.map(drop)
+	/// When the block is not parked, the session is gone or on another
+	/// host, or the daemon does not answer.
+	pub fn unpark(&mut self, pane: u64, space: Option<u64>, focus: bool) -> io::Result<()> {
+		if self.window_here() {
+			let space = space.map_or_else(String::new, |space| format!(" in {space}"));
+			let quiet = if focus { "" } else { " quiet" };
+			return self.window_command(&format!("park unpark {pane}{space}{quiet}"));
+		}
+		let tab = self.id();
+		self.commit(&[], |s| {
+			s.structure.unpark(pane, space, tab).map_err(invalid)?;
+			if focus {
+				s.structure.focus(pane);
+			}
+			Ok(())
+		})
 	}
 
 	/// Follows `events` as they happen.
@@ -1905,25 +1968,26 @@ impl Script {
 				TargetKind::File => {},
 			}
 			let goto = target.goto();
+			let kind = stencil_code::Kind::guess(path);
+			let line = target.line.map(stencil_code::LineRange::from);
 			let reuse = matches!(place, P::Default | P::Preview)
 				.then(|| self.structure.showing(&target.path))
 				.flatten();
 			if let Some(id) = reuse {
 				if let Some(file) = self.structure.file_mut(id) {
 					file.goto = goto;
-					if goto.is_some() && stencil_db::format::JSONL.names(path) {
-						file.mode = stencil_code::Mode::Source.name().to_owned();
+					if let (Some(line), Some(mode)) = (line, stencil_code::Mode::parse(&file.mode)) {
+						line_mode(kind, path, mode, line)
+							.name()
+							.clone_into(&mut file.mode);
 					}
 				}
 				blocks.push(id);
 				continue;
 			}
-			let kind = stencil_code::Kind::guess(path);
 			let saved = SavedFile {
 				path: target.path.clone(),
-				mode: opening_mode(kind, path, rendered, goto.is_some())
-					.name()
-					.to_owned(),
+				mode: opening_mode(kind, path, rendered, line).name().to_owned(),
 				line: 0,
 				col: 0,
 				sel: None,
@@ -1975,6 +2039,7 @@ impl Script {
 				profiler: None,
 				carly: false,
 				chooser: false,
+				folder_of: None,
 				workplane: None,
 				restored: false,
 				note: None,
@@ -2084,6 +2149,7 @@ impl Script {
 			github: None,
 			carly: false,
 			chooser: false,
+			folder_of: None,
 			workplane: None,
 			restored: false,
 			note: None,
@@ -2147,6 +2213,7 @@ impl Script {
 			github: None,
 			carly: false,
 			chooser: false,
+			folder_of: None,
 			workplane: None,
 			restored: false,
 			note: None,
@@ -2210,6 +2277,7 @@ impl Script {
 			github: None,
 			carly: false,
 			chooser: false,
+			folder_of: None,
 			workplane: None,
 			restored: false,
 			note: None,
@@ -2273,8 +2341,10 @@ impl Script {
 		self.structure.spaces.push(SavedSpace {
 			id,
 			name: String::from(DEFAULT_SPACE),
+			color: None,
 			shared_tab: Some(tab),
 			key: crate::session::webdata::space_key(),
+			start_folder: None,
 			locked: false,
 			protected: None,
 			folded: false,
@@ -2305,13 +2375,21 @@ impl Script {
 			self.reload()?;
 			let structure = &self.structure;
 			watches.retain_mut(|w| {
-				let file = structure
+				let pane = structure
 					.tab_of(w.block)
-					.and_then(|_| structure.panes.iter().find(|p| p.id == w.block))
+					.and_then(|_| structure.panes.iter().find(|p| p.id == w.block));
+				let file = pane
 					.and_then(|p| p.file.as_ref())
 					.filter(|f| w.shows(Path::new(&f.path)));
+				let page = || {
+					crate::session::page_path(pane?.browser.as_deref()?, crate::session::hosts::LOCAL)
+				};
 				if let Some(file) = file {
 					w.saw(file.dirty);
+					true
+				} else if page().is_some_and(|path| w.shows(&path)) {
+					// It shows the file's page.
+					w.saw(false);
 					true
 				} else {
 					discarded |= w.discarded();
@@ -2543,6 +2621,7 @@ impl SavedTab {
 			zoomed: false,
 			pips: Vec::new(),
 			sheets: Vec::new(),
+			terminal_glimpse: None,
 			files: None,
 			files_width: None,
 		}
@@ -2611,7 +2690,10 @@ impl SavedTab {
 	/// Whether pane `pane` is one of its blocks (a leaf, a `PiP`, or a
 	/// sheet or tile on its plane).
 	fn holds(&self, pane: u64) -> bool {
-		self.root.contains(pane) || self.pip(pane).is_some() || self.sheet_of(pane).is_some()
+		self.root.contains(pane)
+			|| self.pip(pane).is_some()
+			|| self.sheet_of(pane).is_some()
+			|| self.terminal_glimpse == Some(pane)
 	}
 
 	/// The leaf zoom fills: the focused one, a focused `PiP`'s owner, or
@@ -2629,6 +2711,7 @@ impl SavedTab {
 			.into_iter()
 			.flat_map(|leaf| std::iter::once(leaf).chain(layout::owned(&self.pips, leaf)))
 			.chain(self.sheets.iter().flat_map(Sheet::panes))
+			.chain(self.terminal_glimpse)
 			.collect()
 	}
 }
@@ -2778,11 +2861,36 @@ impl Structure {
 		self.recent.sort_unstable();
 	}
 
+	/// Adds session `id` named `name`, without tabs; `shared_tab` is the tab
+	/// whose name it shares.
+	fn add_session(&mut self, id: u64, name: &str, key: String, shared_tab: Option<u64>) {
+		self.spaces.push(SavedSpace {
+			id,
+			name: name.to_owned(),
+			color: None,
+			shared_tab,
+			key,
+			start_folder: None,
+			locked: false,
+			protected: None,
+			folded: false,
+			note: None,
+			park: Park::default(),
+		});
+	}
+
 	/// Opens tab `tab` in session `space` holding `pane`; a structure that
 	/// showed no tab shows it.
 	fn open_tab(&mut self, space: u64, tab: u64, pane: SavedPane) {
-		self.tabs.push(SavedTab::alone(tab, space, pane.id));
+		self.push_tab(SavedTab::alone(tab, space, pane.id));
 		self.panes.push(pane);
+	}
+
+	/// Adds `tab`, last in its session; a structure that showed no tab
+	/// shows it.
+	fn push_tab(&mut self, tab: SavedTab) {
+		let (space, id) = (tab.space, tab.id);
+		self.tabs.push(tab);
 		if self.spaces.iter().all(|s| s.id != self.space) {
 			self.space = space;
 		}
@@ -2791,7 +2899,7 @@ impl Structure {
 				.active
 				.is_none_or(|id| self.tabs.iter().all(|t| t.id != id))
 		{
-			self.active = Some(tab);
+			self.active = Some(id);
 		}
 	}
 
@@ -2884,7 +2992,9 @@ impl Structure {
 		let Some(at) = self.tab_of(pane) else {
 			return Vec::new();
 		};
-		if let Some(tiles) = self.tabs[at].lift(pane) {
+		if self.tabs[at].terminal_glimpse == Some(pane) {
+			self.tabs[at].terminal_glimpse = None;
+		} else if let Some(tiles) = self.tabs[at].lift(pane) {
 			self.strand(at, tiles, tab);
 		} else if let Some(owner) = self.tabs[at].pip(pane).map(|p| p.owner) {
 			let tab = &mut self.tabs[at];
@@ -2913,6 +3023,72 @@ impl Structure {
 		vec![pane]
 	}
 
+	/// Parks pane `pane` in its session's deck (a window's
+	/// `Session::park_pane`): its split collapses, or its tab closes when it
+	/// was the only pane and hid no shell, the deck keeping that tab's name
+	/// and color. `PiPs`
+	/// it owned stay with the block taking its area over; what hung off a
+	/// sheet is kept in tab `tab` of its own ([`Self::strand`]).
+	fn park(&mut self, pane: u64, tab: u64) -> Result<(), String> {
+		let id = stencil_i18n::Arg::display(&pane);
+		if self.spaces.iter().any(|s| s.park.holds(pane)) {
+			return Err(stencil_i18n::tr!("blocks.park.block_n_is_already_parked", pane = id));
+		}
+		if self.indivisible(pane) {
+			return Err(stencil_i18n::tr!("blocks.park.block_n_has_its_tab_to_itself", pane = id));
+		}
+		let Some(at) = self.tab_of(pane) else {
+			return Err(stencil_i18n::tr!("blocks.park.no_block_n_in_a_tab", pane = id));
+		};
+		let from = &self.tabs[at];
+		let (space, floats) = (from.space, from.pip(pane).is_some());
+		let mut label = None;
+		if from.root == Node::Leaf(pane) {
+			if !self.hand_over_pips(at, pane) && !self.promote_terminal_glimpse(at) {
+				let closed = self.drop_tab(at);
+				let kept = TabLabel { name: closed.name, color: closed.color };
+				label = (kept != TabLabel::default()).then_some(kept);
+			}
+		} else {
+			if !floats {
+				self.hand_over_pips(at, pane);
+			}
+			let tiles = self.detach(pane);
+			self.strand(at, tiles, tab);
+		}
+		if let Some(space) = self.spaces.iter_mut().find(|s| s.id == space) {
+			space.park.push(pane, false);
+			space.park.labels.extend(label.map(|label| (pane, label)));
+		}
+		Ok(())
+	}
+
+	/// Brings parked pane `pane` back in tab `tab` of its own, last in
+	/// session `to` (`None`: the one whose deck holds it), with the name and
+	/// color of the tab it was alone in when it parked.
+	fn unpark(&mut self, pane: u64, to: Option<u64>, tab: u64) -> Result<(), String> {
+		let Some(from) = self.spaces.iter().position(|s| s.park.holds(pane)) else {
+			return Err(stencil_i18n::tr!(
+				"blocks.park.block_n_is_not_parked",
+				pane = stencil_i18n::Arg::display(&pane),
+			));
+		};
+		let space = to.unwrap_or(self.spaces[from].id);
+		if self.spaces.iter().all(|s| s.id != space) {
+			return Err(stencil_i18n::tr!(
+				"blocks.park.no_session_n",
+				space = stencil_i18n::Arg::display(&space),
+			));
+		}
+		let label = self.spaces[from].park.remove(pane).unwrap_or_default();
+		self.push_tab(SavedTab {
+			name: label.name,
+			color: label.color,
+			..SavedTab::alone(tab, space, pane)
+		});
+		Ok(())
+	}
+
 	/// Block `pane` was opened over a pane (a window's `Session::open_over`)
 	/// and still sits in a tab's split tree: puts that pane back into its
 	/// slot, out of its deck, with `pane`'s `PiPs` and the tab's focus when
@@ -2936,6 +3112,20 @@ impl Structure {
 		if tab.focus == pane {
 			tab.focus = under;
 		}
+		true
+	}
+
+	/// Tab `at`'s last leaf leaves it for elsewhere: the shell hidden in it
+	/// becomes the tab's block rather than being left in no tab (a window's
+	/// `Session::promote_terminal_glimpse`). Whether there was one.
+	fn promote_terminal_glimpse(&mut self, at: usize) -> bool {
+		let tab = &mut self.tabs[at];
+		let Some(shell) = tab.terminal_glimpse.take() else {
+			return false;
+		};
+		tab.root = Node::Leaf(shell);
+		tab.focus = shell;
+		tab.zoomed = false;
 		true
 	}
 
@@ -3065,18 +3255,20 @@ impl Structure {
 			.map(|s| s.id);
 		let space = space.unwrap_or_else(|| {
 			self.spaces.push(SavedSpace {
-				id:         new_space,
-				name:       tab
+				id:           new_space,
+				name:         tab
 					.name
 					.clone()
 					.unwrap_or_else(|| String::from(DEFAULT_SPACE)),
-				shared_tab: Some(tab.id),
-				key:        crate::session::webdata::space_key(),
-				locked:     false,
-				protected:  None,
-				folded:     false,
-				note:       None,
-				park:       Park::default(),
+				color:        None,
+				shared_tab:   Some(tab.id),
+				key:          crate::session::webdata::space_key(),
+				start_folder: None,
+				locked:       false,
+				protected:    None,
+				folded:       false,
+				note:         None,
+				park:         Park::default(),
 			});
 			new_space
 		});
@@ -3097,6 +3289,9 @@ impl Structure {
 			return Vec::new();
 		};
 		let tab = &mut self.tabs[at];
+		if tab.terminal_glimpse.take_if(|id| *id == pane).is_some() {
+			return Vec::new();
+		}
 		if let Some(tiles) = tab.lift(pane) {
 			return tiles;
 		}
@@ -3109,7 +3304,9 @@ impl Structure {
 		}
 		let carried: Vec<_> = tab.pips.extract_if(.., |p| p.owner == pane).collect();
 		if tab.root == Node::Leaf(pane) {
-			self.drop_tab(at);
+			if !self.promote_terminal_glimpse(at) {
+				self.drop_tab(at);
+			}
 			return carried;
 		}
 		let previous = tab.root.cycle(pane, -1);
@@ -3481,13 +3678,17 @@ impl Structure {
 			return false;
 		};
 		let tab = &mut self.tabs[at];
-		let target = tab.zoom_target();
-		tab.focus = pane;
-		if tab.zoom_target() != target {
-			tab.zoomed = false;
-		}
-		if let Some(pip) = tab.pip_mut(pane) {
-			pip.stashed = None;
+		// The reveal asks the window to show the Glimpse without changing
+		// the tab's underlying focus or zoom.
+		if tab.terminal_glimpse != Some(pane) {
+			let target = tab.zoom_target();
+			tab.focus = pane;
+			if tab.zoom_target() != target {
+				tab.zoomed = false;
+			}
+			if let Some(pip) = tab.pip_mut(pane) {
+				pip.stashed = None;
+			}
 		}
 		let (space, id) = (tab.space, tab.id);
 		if space != self.space
@@ -3536,6 +3737,7 @@ mod tests {
 			github: None,
 			carly: false,
 			chooser: false,
+			folder_of: None,
 			workplane: None,
 			restored: false,
 			note: None,
@@ -3550,26 +3752,30 @@ mod tests {
 		let mut s = Structure::default();
 		s.spaces = vec![
 			SavedSpace {
-				id:         1,
-				name:       String::from("work"),
-				shared_tab: None,
-				key:        String::new(),
-				locked:     false,
-				protected:  None,
-				folded:     false,
-				note:       None,
-				park:       Park::default(),
+				id:           1,
+				name:         String::from("work"),
+				color:        None,
+				shared_tab:   None,
+				key:          String::new(),
+				start_folder: None,
+				locked:       false,
+				protected:    None,
+				folded:       false,
+				note:         None,
+				park:         Park::default(),
 			},
 			SavedSpace {
-				id:         5,
-				name:       String::from("play"),
-				shared_tab: None,
-				key:        String::new(),
-				locked:     false,
-				protected:  None,
-				folded:     false,
-				note:       None,
-				park:       Park::default(),
+				id:           5,
+				name:         String::from("play"),
+				color:        None,
+				shared_tab:   None,
+				key:          String::new(),
+				start_folder: None,
+				locked:       false,
+				protected:    None,
+				folded:       false,
+				note:         None,
+				park:         Park::default(),
 			},
 		];
 		s.open_tab(1, 10, pane(2));
@@ -3770,6 +3976,73 @@ mod tests {
 		assert_eq!(s.close(7, 90), [7]);
 		assert!(s.spaces[1].park.is_empty(), "no card is left for a block gone");
 		assert!(s.panes.iter().all(|p| p.id != 7));
+	}
+
+	#[test]
+	fn parking_a_split_block_collapses_its_split_and_it_comes_back_in_a_last_tab() {
+		let mut s = structure();
+		assert!(s.float(4, Some(3), None, 30).is_ok());
+		s.tabs[0].focus = 3;
+		assert_eq!(s.park(3, 90), Ok(()));
+		assert_eq!(s.spaces[0].park.quiet, [3]);
+		let tab = &s.tabs[0];
+		assert_eq!((tab.root.clone(), tab.focus), (Node::Leaf(2), 2));
+		assert_eq!(tab.pip(4).map(|p| p.owner), Some(2), "its picture in picture stays");
+		assert!(s.panes.iter().any(|p| p.id == 3), "the block lives on");
+		// Into another session, what shows staying as it was.
+		let shown = (s.space, s.active);
+		assert_eq!(s.unpark(3, Some(5), 91), Ok(()));
+		assert!(s.spaces[0].park.is_empty());
+		let back = s.tabs.last().expect("its tab");
+		assert_eq!((back.id, back.space, back.root.clone()), (91, 5, Node::Leaf(3)));
+		assert_eq!((s.space, s.active, s.reveal), (shown.0, shown.1, None));
+		// A picture in picture parks without taking its owner along.
+		assert_eq!(s.park(4, 92), Ok(()));
+		assert_eq!(s.tabs[0].blocks(), [2]);
+	}
+
+	#[test]
+	fn a_parked_tabs_only_block_takes_the_tabs_name_along_and_back() {
+		let mut s = structure();
+		s.tabs[2].name = Some(String::from("logs"));
+		assert_eq!(s.park(6, 90), Ok(()));
+		assert!(s.space_tabs(5).is_empty());
+		// The deck keeps the name through a save.
+		let json = serde_json::to_string(&s).expect("serializes");
+		let mut s: Structure = serde_json::from_str(&json).expect("parses");
+		assert_eq!(s.unpark(6, None, 91), Ok(()));
+		let back = &s.tabs[s.tab_of(6).expect("in a tab")];
+		assert_eq!((back.space, back.name.as_deref()), (5, Some("logs")));
+		assert!(s.spaces[1].park.labels.is_empty());
+	}
+
+	#[test]
+	fn parking_a_sheet_keeps_what_hung_off_it_in_a_tab_of_its_own() {
+		let mut s = structure();
+		workplane(&mut s, 4);
+		assert!(s.float(3, Some(2), None, 30).is_ok());
+		assert_eq!(s.move_beside(2, 4, Dir::Right, 31), Ok(()));
+		assert_eq!(s.park(2, 90), Ok(()));
+		assert_eq!(s.spaces[0].park.quiet, [2]);
+		assert_eq!(s.tabs[s.tab_of(3).expect("kept")].id, 90);
+	}
+
+	#[test]
+	fn parking_refuses_what_a_window_refuses_and_changes_nothing() {
+		let mut s = structure();
+		workplane(&mut s, 4);
+		assert_eq!(s.park(2, 90), Ok(()));
+		let before = serde_json::to_string(&s).expect("serializes");
+		for refused in [
+			s.park(2, 91),
+			s.park(4, 91),
+			s.park(99, 91),
+			s.unpark(3, None, 91),
+			s.unpark(2, Some(77), 91),
+		] {
+			assert!(refused.is_err());
+		}
+		assert_eq!(serde_json::to_string(&s).expect("serializes"), before);
 	}
 
 	/// Pane `under` parked in session 1's deck and block `block` in its slot
@@ -4010,15 +4283,17 @@ mod tests {
 
 		let mut to = Structure::default();
 		to.spaces.push(SavedSpace {
-			id:         60,
-			name:       String::from("other"),
-			shared_tab: None,
-			key:        String::new(),
-			locked:     false,
-			protected:  None,
-			folded:     false,
-			note:       None,
-			park:       Park::default(),
+			id:           60,
+			name:         String::from("other"),
+			color:        None,
+			shared_tab:   None,
+			key:          String::new(),
+			start_folder: None,
+			locked:       false,
+			protected:    None,
+			folded:       false,
+			note:         None,
+			park:         Park::default(),
 		});
 		to.open_tab(60, 61, pane(62));
 		to.land_tab(tab, panes, 70);

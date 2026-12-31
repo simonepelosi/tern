@@ -6,7 +6,8 @@ use std::{
 	process::ExitCode,
 };
 
-use super::{Draft, Filed, Kind, Log, MAX_MESSAGE, TOKEN_WAIT, account, crash};
+use super::{Draft, Filed, Kind, Log, MAX_MESSAGE, TOKEN_WAIT};
+use crate::{account, facts};
 
 const USAGE: &str =
 	"tern report issue|feature|performance [--message TEXT] [--screenshot PATH] [--no-log] [--json]";
@@ -95,7 +96,7 @@ fn send(args: Args) -> Result<String, String> {
 		.map(super::load_image)
 		.transpose()
 		.map_err(|e| format!("Cannot load screenshot: {e}"))?;
-	crash::report_context();
+	facts::gather();
 	let draft = Draft {
 		kind: args.kind,
 		message: args.message,

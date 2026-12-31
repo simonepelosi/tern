@@ -187,7 +187,8 @@ pub struct BlockDecl {
 	/// File-name globs ("Open with <title>").
 	#[serde(default)]
 	pub files:      Vec<String>,
-	/// Whether the palette offers "New <title> block".
+	/// Whether the palette offers "New <title> block", and the chooser and the
+	/// phone's New list it.
 	#[serde(default = "yes")]
 	pub palette:    bool,
 	/// Whether the block has its tab to itself.

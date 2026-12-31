@@ -398,9 +398,10 @@ fn root_into(
 	}
 }
 
-/// Brand marks have an intrinsic size. The widget sheet sets their display
-/// size, even when an existing mark changes to another icon set.
-pub(super) struct FittedIcon;
+/// An icon its style sheet sizes. Brand marks and plugins' own icons have an
+/// intrinsic size, which this drops, even when an existing mark changes to
+/// another icon set.
+pub(in crate::view) struct FittedIcon;
 
 impl RetainedComponent for FittedIcon {
 	type Action = ();

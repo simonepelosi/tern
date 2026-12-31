@@ -36,6 +36,7 @@ use std::rc::Rc;
 
 use serde_json::{Value, json};
 use stencil_i18n::tr;
+use stencil_icons::{AnyIcon, IconSet};
 use stencil_kit::{
 	ToastLevel, ToastSpec,
 	motion::{
@@ -47,6 +48,7 @@ use stencil_ui::{
 	Document, EventKind, Key, NodeId, PointerButton, ScrollBlock, Tag,
 	anim::Fill,
 	css::{InsetRect, Keyword, Length, Property as P, Transform, Value as Css},
+	text::{HiddenText, marked},
 	ui,
 };
 use tern_icons::Icon;
@@ -56,6 +58,7 @@ use super::{
 	reactive::{self, Change, Phase, Reaction},
 	softkeys, stage,
 	touch::{self, Haptic},
+	widgets::FittedIcon,
 };
 
 pub(in crate::view) const SHEET: stencil_ui::Sheet =
@@ -69,6 +72,9 @@ pub(in crate::view) fn install(app: &mut Tern) {
 	let owner = ui!(retain ui, body =>
 		<div id="tn-ps-scrim" aria-hidden="true" hidden on:click={SheetAction::Close}/>
 	);
+	// Composite the scrim over the page's still. Only the sheet cuts
+	// into the live view while the still is on its way.
+	ui.set_native_decor(owner, true);
 	ui.on_action(owner, sheet_action);
 	reactive::install::<PhoneSheet>(ui, owner, ());
 }
@@ -115,6 +121,9 @@ const FLOAT_R: f32 = 20.0;
 /// A sheet's top corners at Large, where it runs edge to edge (px); phone.css
 /// `--ph-sheet-top-r`.
 const TOP_R: f32 = 12.0;
+/// The least of a longer title a [`Spec::fit_back`] sheet's header shows
+/// beside Back's name (px); with less room Back is its arrow alone.
+const TITLE_MIN: f32 = 44.0;
 /// How long the exit spring takes (s): about half the entrance.
 const EXIT: f64 = 0.25;
 /// How far a pushed page slides in, as a share of the window's width.
@@ -166,6 +175,10 @@ pub struct Spec {
 	medium:   bool,
 	/// Whether it asks before something is lost ([`Spec::confirm`]).
 	confirm:  bool,
+	/// Whether its first page keeps the sheet low ([`Self::stay_low`]).
+	stay_low: bool,
+	/// Whether Back may drop its name ([`Self::fit_back`]).
+	fit_back: bool,
 	/// A class for the consumer's own styles.
 	class:    Option<&'static str>,
 	/// Additional styles for the controls mounted in this sheet.
@@ -184,6 +197,8 @@ impl Spec {
 			detent:   Detent::Large,
 			medium:   true,
 			confirm:  false,
+			stay_low: false,
+			fit_back: false,
 			class:    None,
 			skins:    &[],
 			on_close: None,
@@ -219,6 +234,22 @@ impl Spec {
 	/// Opens at `detent`.
 	pub const fn at(mut self, detent: Detent) -> Self {
 		self.detent = detent;
+		self
+	}
+
+	/// Rests at Medium once its first page fits under it (after the keyboard
+	/// it opened over has gone, too) or is made to ([`lower`]): as the page
+	/// outgrows that, the sheet stays there rather than rising to Large by
+	/// itself.
+	pub const fn stay_low(mut self) -> Self {
+		self.stay_low = true;
+		self
+	}
+
+	/// Has Back drop its name, leaving its arrow, where that would leave a
+	/// pushed page's title no room or push Done out of the window.
+	pub const fn fit_back(mut self) -> Self {
+		self.fit_back = true;
 		self
 	}
 
@@ -275,7 +306,9 @@ pub struct Parts {
 #[derive(Default)]
 pub struct PhoneSheet {
 	/// The sheet that shows.
-	open: Option<Open>,
+	open:     Option<Open>,
+	/// The software keyboard is up, as the host says ([`set_keyboard`]).
+	keyboard: bool,
 }
 
 struct Departure {
@@ -295,12 +328,27 @@ struct Open {
 	medium:   bool,
 	/// Whether it is as tall as its page, up to Large ([`Spec::confirm`]).
 	confirm:  bool,
+	/// Whether its first page keeps the sheet low ([`Spec::stay_low`]).
+	stay_low: bool,
+	/// Whether Back may drop its name ([`Spec::fit_back`]).
+	fit_back: bool,
 	/// The detent it rests at, or is landing on.
 	detent:   Detent,
+	/// Where its first page belongs, whatever raised the sheet since.
+	home:     Home,
+	/// The keyboard was up when the sheet was last measured.
+	keyboard: bool,
+	/// The keyboard raised the sheet to Large and is still up.
+	raised:   bool,
+	/// What of the first page shows whole at Medium, however tall
+	/// ([`keep_whole`]).
+	whole:    Option<NodeId>,
 	/// Where it is: its offset below Large (px).
 	at:       f32,
 	/// Its detents' offsets.
 	geom:     Geom,
+	/// The shown page's own height, without the header and foot (px).
+	page:     f32,
 	/// Last field layout we revealed, independent of the user's scrolling.
 	field:    Option<FieldLayout>,
 	/// What had focus before it opened.
@@ -316,6 +364,80 @@ struct Open {
 	drag:     Option<Drag>,
 	/// The springs moving it: the sheet, its foot and the scrim.
 	runs:     Vec<SpringRun>,
+}
+
+impl Open {
+	/// Where the sheet rests as measured: a [`Spec::stay_low`] sheet's first
+	/// page at its [`Home`], unless the keyboard that raised it is still up.
+	fn rest(&mut self) -> Detent {
+		self.raised &= self.keyboard;
+		if !self.stay_low || self.pages.len() > 1 {
+			return self.detent;
+		}
+		let Geom { vw, vh, h, content, .. } = self.geom;
+		let short = match &mut self.home {
+			Home::Low => true,
+			Home::At(_, least) => {
+				*least = least.min(self.page);
+				Geom::of(vw, vh, h, content - self.page + *least, self.medium).fit
+			},
+		};
+		if self.raised {
+			return self.detent;
+		}
+		// The keyboard covers the home indicator, so the foot is shorter over
+		// it: whether the page is short is settled once it has gone.
+		if short && !self.keyboard {
+			self.home = Home::Low;
+		}
+		match self.home {
+			Home::At(detent, _) if !short => detent,
+			_ => Detent::Medium,
+		}
+	}
+
+	/// The user chose `detent` for the shown page. On a pushed one that says
+	/// nothing about the first page.
+	const fn pick(&mut self, detent: Detent) {
+		if self.pages.len() == 1 {
+			self.home = Home::At(detent, self.page);
+			self.raised = false;
+		}
+	}
+
+	/// The detent a release at `at` moving `v` px/s lands on ([`Geom::land`]):
+	/// the user's choice where it is another one. A [`Spec::stay_low`] sheet
+	/// with a single detent offers no choice: it keeps the one it had.
+	fn release(&mut self, at: f32, v: f32) -> Option<Detent> {
+		let to = self.geom.land(at, v)?;
+		if self.geom.fit || self.geom.medium.is_none() {
+			return Some(if self.stay_low { self.detent } else { to });
+		}
+		if to != self.detent {
+			self.pick(to);
+		}
+		Some(to)
+	}
+}
+
+/// Where a [`Spec::stay_low`] sheet's first page belongs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Home {
+	/// Medium: the page fit under it, or was put there ([`lower`]).
+	Low,
+	/// The detent it opened at or the user chose, and the least height its page
+	/// ([`Open::page`]) has had since. Once that fits under Medium, also in a
+	/// window that got taller, it is [`Self::Low`].
+	At(Detent, f32),
+}
+
+/// Where a sheet's first page belonged ([`height`]), for Undo to put it back
+/// ([`restore_height`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Height {
+	/// The sheet's `.ps-sheet`.
+	root: NodeId,
+	home: Home,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -373,7 +495,19 @@ impl Geom {
 	/// The detents of a sheet `h` px tall whose page asks for `content` px,
 	/// in a window `vw` × `vh` px; `medium`: whether it offers Medium.
 	fn of(vw: f32, vh: f32, h: f32, content: f32, medium: bool) -> Self {
-		Self::within((vh * MEDIUM).max(MEDIUM_MIN), vw, vh, h, content, medium)
+		Self::showing(vw, vh, h, content, 0.0, medium)
+	}
+
+	/// [`Self::of`], Medium at least `least` px tall, or as tall as the page
+	/// where that is hardly more.
+	fn showing(vw: f32, vh: f32, h: f32, content: f32, least: f32, medium: bool) -> Self {
+		let least = if least > 0.0 && content - least < DISTINCT {
+			content
+		} else {
+			least
+		};
+		let room = (vh * MEDIUM).max(MEDIUM_MIN).max(least);
+		Self::within(room, vw, vh, h, content, medium)
 	}
 
 	/// [`Self::of`], floating at its page's height while that is at most
@@ -616,7 +750,19 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 	super::phone::close(app);
 	let prev = app.ui.focused();
 	let typing = softkeys::engaged(app);
-	let Spec { title, sub, dismiss, detent, medium, confirm, class, skins, on_close } = spec;
+	let Spec {
+		title,
+		sub,
+		dismiss,
+		detent,
+		medium,
+		confirm,
+		stay_low,
+		fit_back,
+		class,
+		skins,
+		on_close,
+	} = spec;
 	let ui = &mut app.ui;
 	let body = ui.body();
 	let scrim = scrim_node(ui);
@@ -750,9 +896,19 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 		dismiss,
 		medium,
 		confirm,
+		stay_low,
+		fit_back,
 		detent,
+		home: match detent {
+			Detent::Medium => Home::Low,
+			Detent::Large => Home::At(detent, f32::INFINITY),
+		},
+		keyboard: app.phone_ui.sheet.keyboard,
+		raised: false,
+		whole: None,
 		at: 0.0,
 		geom: Geom::default(),
+		page: 0.0,
 		field: None,
 		prev,
 		typing,
@@ -783,6 +939,7 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 	let Some(o) = app.phone_ui.sheet.open.as_mut() else {
 		return;
 	};
+	let detent = o.rest();
 	// It rises from below the window's foot.
 	o.at = o.geom.out();
 	let nodes = sheet_nodes(&app.ui, o.root);
@@ -827,6 +984,58 @@ pub fn set_detent(app: &mut Tern, detent: Detent) {
 	settle(app, Some(detent), 0.0);
 }
 
+/// Puts a [`Spec::stay_low`] sheet's first page at Medium, whether it fits
+/// there or not, until the user drags it up.
+pub fn lower(app: &mut Tern) {
+	if let Some(o) = app.phone_ui.sheet.open.as_mut() {
+		o.home = Home::Low;
+		schedule_refit(&mut app.ui, o.root, false);
+	}
+}
+
+/// Has Medium show the first page down to the end of `node`, however tall
+/// that is; `None`: as much as fits. Call before the page is laid out.
+pub const fn keep_whole(app: &mut Tern, node: Option<NodeId>) {
+	if let Some(o) = app.phone_ui.sheet.open.as_mut() {
+		o.whole = node;
+	}
+}
+
+/// The host says whether the software keyboard is `up`; `phone keyboard`
+/// stands in for it.
+pub fn set_keyboard(app: &mut Tern, up: bool) {
+	if std::mem::replace(&mut app.phone_ui.sheet.keyboard, up) != up
+		&& let Some(o) = app.phone_ui.sheet.open.as_ref()
+	{
+		schedule_refit(&mut app.ui, o.root, false);
+	}
+}
+
+/// Where the open sheet's first page belongs, to take before an action that
+/// shortens it and can be undone.
+pub fn height(app: &Tern) -> Option<Height> {
+	let o = app.phone_ui.sheet.open.as_ref()?;
+	Some(Height { root: o.root, home: o.home })
+}
+
+/// Undo brought the first page back: so does its sheet's `height`, unless the
+/// user chose another since. Call before the page is patched.
+pub fn restore_height(app: &mut Tern, height: Option<Height>) {
+	if let Some(o) = app.phone_ui.sheet.open.as_mut()
+		&& let Some(height) = height
+		&& o.root == height.root
+	{
+		let chosen = match (o.home, height.home) {
+			(Home::Low, _) => false,
+			(Home::At(now, _), Home::At(was, _)) => now != was,
+			(Home::At(..), Home::Low) => true,
+		};
+		if !chosen {
+			o.home = height.home;
+		}
+	}
+}
+
 /// Pushes a page titled `title` over the shown one, `build` filling it; the
 /// header's Back names the page under it, and the sheet grows to Large.
 pub fn push(app: &mut Tern, title: impl Into<String>, build: impl FnOnce(&mut Tern, NodeId)) {
@@ -867,6 +1076,7 @@ fn refit(app: &mut Tern, focus: bool) {
 	}
 	let was = o.geom;
 	measure(app);
+	let keyboard = app.phone_ui.sheet.keyboard;
 	let Some(o) = app.phone_ui.sheet.open.as_mut() else {
 		return;
 	};
@@ -892,8 +1102,27 @@ fn refit(app: &mut Tern, focus: bool) {
 		let top = ui.scrolled_offset_in(f.node, body).y;
 		top < 0.0 || top + f.h > f.room - o.geom.offset(o.detent)
 	});
-	let grow = !o.geom.fit && (covered || (typing.is_some() && o.geom.vh < was.vh));
-	let detent = if grow { Detent::Large } else { o.detent };
+	let lower = o.geom.vh < was.vh;
+	let rose = !std::mem::replace(&mut o.keyboard, keyboard) && keyboard;
+	// Android's Back can take a browser's keyboard away from a field that
+	// keeps the focus: the page only gets taller.
+	if cfg!(wasm) && o.geom.vw == was.vw && o.geom.vh > was.vh {
+		o.raised = false;
+	}
+	// A sheet that stays low tells the keyboard from a window that turned or
+	// shares the screen. The host may say so after the window got lower.
+	let over = if o.stay_low {
+		keyboard && (lower || rose)
+	} else {
+		lower
+	};
+	let grow = !o.geom.fit && (covered || (typing.is_some() && over));
+	let detent = if grow {
+		o.raised = keyboard;
+		Detent::Large
+	} else {
+		o.rest()
+	};
 	if resized {
 		stop(ui, o);
 		o.detent = detent;
@@ -935,6 +1164,7 @@ pub fn retitle(app: &mut Tern, title: impl Into<String>, sub: Option<String>) {
 		top.sub = sub;
 	}
 	show_head(&mut app.ui, o);
+	fit_head(&mut app.ui, o);
 }
 
 /// How many pages the open sheet shows stacked (none while closed).
@@ -992,6 +1222,27 @@ pub fn state(app: &Tern) -> Value {
 	})
 }
 
+/// Has a [`Spec::fit_back`] sheet's Back drop its name (`.ps-tight`) where
+/// that would leave the shown page's title no room, or push Done out of the
+/// window.
+fn fit_head(ui: &mut Document, o: &Open) {
+	if !o.fit_back {
+		return;
+	}
+	let title = ui.get_element_by_id("ps-title").expect("sheet title");
+	let Some(head) = ui.closest(title, ".ps-head") else {
+		return;
+	};
+	ui.remove_class(head, "ps-tight");
+	if o.pages.len() > 1 {
+		ui.rect(head).raw();
+		let shown = ui.box_size(title).w;
+		if shown < TITLE_MIN && ui.scroll_size(title).w > shown + 0.5 {
+			ui.add_class(head, "ps-tight");
+		}
+	}
+}
+
 /// Shows the header for the shown page: its title and line, Back naming
 /// the page under it (Cancel gives way to it), the lead only on the first.
 fn show_head(ui: &mut Document, o: &Open) {
@@ -1012,8 +1263,10 @@ fn show_head(ui: &mut Document, o: &Open) {
 	ui.set_attr(sub, "hidden", top.sub.is_none());
 	if let Some(under) = pushed.then(|| &o.pages[n - 2]) {
 		let label = ui.get_element_by_id("ps-back-t").expect("back label");
-		ui.set_text(label, &under.title);
-		ui.set_attr(back, "aria-label", tr!("phone.sheet.back_to", page = &under.title));
+		// A program can name that page: Back is heard as it is drawn.
+		let page = &*marked(&under.title, HiddenText::Mark);
+		ui.set_text(label, page);
+		ui.set_attr(back, "aria-label", tr!("phone.sheet.back_to", page = page));
 	}
 }
 
@@ -1042,6 +1295,7 @@ fn measure(app: &mut Tern) {
 	};
 	let (vw, vh) = (app.ui.viewport.w, app.ui.viewport.h);
 	let ui = &mut app.ui;
+	fit_head(ui, o);
 	// Laid out, untransformed: the sheet's height at Large, and what it asks
 	// for: the sheet less the body's room plus the page, or its header over
 	// a foot that holds more (Carly's conversation docks in the foot).
@@ -1050,14 +1304,22 @@ fn measure(app: &mut Tern) {
 	let body = body_node(ui, o.root);
 	let foot = foot_node(ui, o.root);
 	let page = ui.children(body).last().copied().unwrap_or(body);
-	let paged = h - ui.content_size(body).h + ui.box_size(page).h;
+	o.page = ui.box_size(page).h;
+	let paged = h - ui.content_size(body).h + o.page;
 	let footed = h - ui.client_size(body).h + ui.box_size(foot).h;
 	let content = paged.max(footed);
 	let was = o.geom.shown();
 	o.geom = if o.confirm {
 		Geom::within(h, vw, vh, h, content, o.medium)
 	} else {
-		Geom::of(vw, vh, h, content, o.medium)
+		let least = o
+			.whole
+			.filter(|&node| o.pages.len() == 1 && ui.contains(node))
+			.map_or(0.0, |node| {
+				let end = ui.offset_in(node, page).y + ui.box_size(node).h;
+				content - (o.page - end)
+			});
+		Geom::showing(vw, vh, h, content, least, o.medium)
 	};
 	let shown = o.geom.shown();
 	if (shown - was).abs() >= 0.5 {
@@ -1259,14 +1521,13 @@ fn remove(ui: &mut Document, root: NodeId, scrim: NodeId) {
 
 /// Scrolling the body at Medium grows the sheet to Large first.
 fn wheel(app: &mut Tern, dy: f32) {
-	if app
-		.phone_ui
-		.sheet
-		.open
-		.as_ref()
-		.is_some_and(|o| o.detent == Detent::Medium && o.geom.medium.is_some() && !o.geom.fit)
+	if let Some(o) = app.phone_ui.sheet.open.as_mut()
+		&& o.detent == Detent::Medium
+		&& o.geom.medium.is_some()
+		&& !o.geom.fit
 		&& dy > 0.0
 	{
+		o.pick(Detent::Large);
 		set_detent(app, Detent::Large);
 	}
 }
@@ -1349,14 +1610,14 @@ fn up(app: &mut Tern, time: f64) {
 	o.press = None;
 	let Some(drag) = o.drag.take() else {
 		if o.runs.is_empty() && o.at != o.geom.offset(o.detent) {
-			let to = o.geom.land(o.at, 0.0).unwrap_or(o.detent);
+			let to = o.release(o.at, 0.0).unwrap_or(o.detent);
 			settle(app, Some(to), 0.0);
 		}
 		return;
 	};
 	app.ui.remove_class(o.root, "ps-drag");
 	let v = drag.tracker.velocity(time).y as f32;
-	match o.geom.land(drag.at, v) {
+	match o.release(drag.at, v) {
 		Some(to) => settle(app, Some(to), v),
 		None => leave(app, v),
 	}
@@ -1418,7 +1679,7 @@ pub struct Row {
 	/// Its label.
 	label:    String,
 	/// Its icon.
-	icon:     Option<Icon>,
+	icon:     Option<AnyIcon>,
 	/// Its value, at its end.
 	value:    Option<String>,
 	/// Its trailing part.
@@ -1445,9 +1706,9 @@ impl Row {
 		Self { label: label.into(), ..Self::default() }
 	}
 
-	/// Its icon.
-	pub const fn icon(mut self, icon: Icon) -> Self {
-		self.icon = Some(icon);
+	/// Its icon, of any set (a plugin's own too), sized by the row.
+	pub fn icon(mut self, icon: impl IconSet) -> Self {
+		self.icon = Some(icon.any());
 		self
 	}
 
@@ -1519,7 +1780,7 @@ impl Row {
 			<button class="ps-row" class:lg={self.tall} class:bad={self.bad} type="button"
 				role={checked.map(|_| "switch")} aria-checked={checked} disabled={self.disabled}
 				title={self.title.as_deref()} data-key={self.key}>
-				if let Some(icon) = self.icon { <i:{icon} aria-hidden="true"/> }
+				if let Some(icon) = self.icon { <FittedIcon props={icon} aria-hidden="true"/> }
 				<span class="ps-lbl">{self.label}</span>
 				if let Some(value) = self.value { <span class="ps-val">{value}</span> }
 				if self.trail == Trail::Chevron {
@@ -1702,8 +1963,12 @@ pub fn primary(
 /// over a terminal's key row or a chat's composer.
 ///
 /// Over the Hosts page's bar of pills it is marked `.ps-over-bar`
-/// (`phone-settings-hosts.css`).
-pub fn undo_toast(app: &mut Tern, text: &str, undo: impl Fn(&mut Tern) + 'static) {
+/// (`phone-settings-hosts.css`). Returns the toast's element.
+pub fn undo_toast(
+	app: &mut Tern,
+	text: &str,
+	undo: impl Fn(&mut Tern) + 'static,
+) -> Option<NodeId> {
 	let undo = Rc::new(undo);
 	let notice = ToastSpec { level: ToastLevel::Success, text, ..ToastSpec::default() };
 	let toast = notice.action(&mut app.ui, &tr!("phone.sheet.undo"), "", move |doc| {
@@ -1712,11 +1977,10 @@ pub fn undo_toast(app: &mut Tern, text: &str, undo: impl Fn(&mut Tern) + 'static
 			touch::haptic(app, Haptic::Selection);
 			undo(app);
 		});
-	});
+	})?;
 	if !super::phone::on(app) {
-		return;
+		return Some(toast);
 	}
-	let Some(toast) = toast else { return };
 	app.ui
 		.attach_component_sheets(toast, stencil_kit::TOAST_HOST, &[
 			SHEET,
@@ -1733,6 +1997,7 @@ pub fn undo_toast(app: &mut Tern, text: &str, undo: impl Fn(&mut Tern) + 'static
 	if let Some(bottom) = clear_of(app) {
 		app.ui.style(toast).set(P::Bottom, bottom);
 	}
+	Some(toast)
 }
 
 /// How far from the window's foot a toast clears what sits there: a

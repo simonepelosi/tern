@@ -9,9 +9,10 @@
 //! attention while parked (any alert but a bell: [`Session::record`]), which
 //! stay there once seen. Dealing a card ([`Session::deal`]) splits it into
 //! the current tab beside the focused block and focuses it, whichever
-//! session's deck held it; parked panes do not remember where they came
-//! from, but one alone in a tab the user named or colored comes back as
-//! that tab, name and color included. A card dragged onto a pane
+//! session's deck held it; one alone in a tab the user named or colored
+//! comes back as that tab, name and color included. A card remembers the
+//! tab it was parked out of only for where the pile shows it
+//! ([`Session::piled`]). A card dragged onto a pane
 //! ([`Session::deal_onto`]) lands as a dragged pane does, a swap parking
 //! the pane it lands on. Closing a parked
 //! pane, or its session, ends it like any other.
@@ -20,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use stencil_hash::{FixedState, HashMap, HashSet};
 
 use super::{Alert, Session, Tab, TabColor, hosts, pip};
-use crate::layout::{self, Dir, Node, Place};
+use crate::{
+	layout::{self, Dir, Node, Place},
+	settings::PileScope,
+};
 
 /// A session's parked panes (the deck): panes out of every tab whose
 /// programs keep running, quiet ones first, then those calling for
@@ -39,6 +43,12 @@ pub struct Park {
 	/// closed when it parked: a tab of its own gets them back on dealing.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub labels:  Vec<(u64, TabLabel)>,
+	/// The tab each card was parked out of (`pane, tab`), or whose pile it
+	/// was dropped on ([`Session::home_here`]), unless its tab closed as it
+	/// parked. The tab may have closed or changed session since
+	/// ([`Session::home_tab`]).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub homes:   Vec<(u64, u64)>,
 	/// Membership and stack index (`pane -> calling`) for O(1) lookup.
 	#[serde(skip)]
 	index:       HashMap<u64, bool>,
@@ -65,6 +75,8 @@ struct ParkData {
 	calling: Vec<u64>,
 	#[serde(default)]
 	labels:  Vec<(u64, TabLabel)>,
+	#[serde(default)]
+	homes:   Vec<(u64, u64)>,
 }
 
 impl From<ParkData> for Park {
@@ -81,13 +93,18 @@ impl From<ParkData> for Park {
 		}
 		let mut labels = data.labels;
 		labels.retain(|(id, _)| index.contains_key(id));
-		Self { quiet: data.quiet, calling: data.calling, labels, index }
+		let mut homes = data.homes;
+		homes.retain(|(id, _)| index.contains_key(id));
+		Self { quiet: data.quiet, calling: data.calling, labels, homes, index }
 	}
 }
 
 impl PartialEq for Park {
 	fn eq(&self, other: &Self) -> bool {
-		self.quiet == other.quiet && self.calling == other.calling && self.labels == other.labels
+		self.quiet == other.quiet
+			&& self.calling == other.calling
+			&& self.labels == other.labels
+			&& self.homes == other.homes
 	}
 }
 
@@ -171,6 +188,7 @@ impl Park {
 			.iter()
 			.position(|(id, _)| *id == pane)
 			.map(|at| self.labels.swap_remove(at).1);
+		self.homes.retain(|&(id, _)| id != pane);
 		let stack = if calling {
 			&mut self.calling
 		} else {
@@ -195,10 +213,11 @@ impl Park {
 		}
 		let index = &self.index;
 		self.labels.retain(|(id, _)| index.contains_key(id));
+		self.homes.retain(|(id, _)| index.contains_key(id));
 	}
 
-	/// Its cards through `f` (ids to and from a host's daemon), without
-	/// those `f` drops.
+	/// Its cards and their tabs through `f` (ids to and from a host's
+	/// daemon), without those `f` drops.
 	pub(super) fn filter_map(&self, f: impl Fn(u64) -> Option<u64>) -> Self {
 		Self::from(ParkData {
 			quiet:   self.quiet.iter().filter_map(|&id| f(id)).collect(),
@@ -207,6 +226,11 @@ impl Park {
 				.labels
 				.iter()
 				.filter_map(|(id, label)| Some((f(*id)?, label.clone())))
+				.collect(),
+			homes:   self
+				.homes
+				.iter()
+				.filter_map(|&(id, tab)| Some((f(id)?, f(tab)?)))
 				.collect(),
 		})
 	}
@@ -235,6 +259,52 @@ impl Session {
 			.iter()
 			.find(|s| s.park.holds(pane))
 			.map(|s| s.id)
+	}
+
+	/// The tab parked pane `pane` was parked out of, while that tab is open
+	/// in the session whose deck holds the pane.
+	pub fn home_tab(&self, pane: u64) -> Option<u64> {
+		let space = self.spaces.iter().find(|s| s.park.holds(pane))?;
+		let &(_, home) = space.park.homes.iter().find(|&&(id, _)| id == pane)?;
+		self
+			.tabs
+			.iter()
+			.any(|t| t.id == home && t.space == space.id)
+			.then_some(home)
+	}
+
+	/// Keeps parked pane `pane`'s card to the current tab instead of the one
+	/// it was parked out of, as the pile it was dropped on belongs to this
+	/// tab; false when nothing changed. A card without a tab still shows over
+	/// every tab, and one in another session's deck keeps its own.
+	pub fn home_here(&mut self, pane: u64) -> bool {
+		let Some((space, tab)) = self.tab().map(|t| (t.space, t.id)) else {
+			return false;
+		};
+		let Some((_, home)) = self
+			.park_mut(space)
+			.and_then(|park| park.homes.iter_mut().find(|(id, _)| *id == pane))
+			.filter(|(_, home)| *home != tab)
+		else {
+			return false;
+		};
+		*home = tab;
+		self.touch();
+		true
+	}
+
+	/// Whether the pile shows parked pane `pane`'s card over the current tab
+	/// ([`Settings::park_pile_scope`]): with cards kept to their own tabs,
+	/// one whose tab is gone ([`Self::home_tab`]) shows over every tab.
+	///
+	/// [`Settings::park_pile_scope`]: crate::settings::Settings::park_pile_scope
+	pub fn piled(&self, pane: u64) -> bool {
+		match self.settings.park_pile_scope {
+			PileScope::EveryTab => true,
+			PileScope::OwnTab => self
+				.home_tab(pane)
+				.is_none_or(|home| self.tab().is_some_and(|t| t.id == home)),
+		}
 	}
 
 	/// Session `space`'s deck, mutably.
@@ -276,11 +346,11 @@ impl Session {
 	/// session's stack 1 — or stack 2 when it already needs attention (its
 	/// alert is anything but a bell). Its split collapses, or its tab closes
 	/// when it was the only pane; `PiPs` it owned stay with the block taking
-	/// its area over (the tab's last leaf lands its front `PiP` as the tab's
-	/// pane instead), and what hung off a sheet gets a tab of its own
-	/// ([`Self::strand`]). False, nothing changed, for an unknown or already
-	/// parked pane, or a block that has its tab to itself, which stays with
-	/// it ([`Self::indivisible`]).
+	/// its area over (the tab's last leaf lands its front `PiP`, else its
+	/// hidden shell, as the tab's pane instead), and what hung off a sheet gets
+	/// a tab of its own ([`Self::strand`]). False, nothing changed, for an
+	/// unknown or already parked pane, or a block that has its tab to itself,
+	/// which stays with it ([`Self::indivisible`]).
 	pub fn park_pane(&mut self, pane: u64) -> bool {
 		if self.parked(pane) || self.indivisible(pane) {
 			return false;
@@ -292,11 +362,13 @@ impl Session {
 		let (space, lone, floats) =
 			(tab.space, tab.root == Node::Leaf(pane), tab.pip(pane).is_some());
 		let label = TabLabel { name: tab.name.clone(), color: tab.color };
+		let mut home = Some(tab.id);
 		let mut kept = None;
 		tracing::debug!(id = pane, space, "pane parked");
 		if lone {
-			if !self.hand_over_pips(at, pane, pip::OVER_PARKED) {
+			if !self.hand_over_pips(at, pane, pip::OVER_PARKED) && !self.promote_terminal_glimpse(at) {
 				self.remove_tab(at);
+				home = None;
 				// The tab closed with it: a tab of its own gets its name back.
 				kept = (label != TabLabel::default()).then_some(label);
 			}
@@ -313,6 +385,7 @@ impl Session {
 			if let Some(label) = kept {
 				park.labels.push((pane, label));
 			}
+			park.homes.extend(home.map(|tab| (pane, tab)));
 		}
 		self.touch();
 		true
@@ -410,9 +483,10 @@ impl Session {
 			Place::Swap => {
 				tab.root.replace(target, pane);
 				layout::rebind(&mut tab.pips, target, pane);
-				let space = tab.space;
+				let (space, home) = (tab.space, tab.id);
 				if let Some(park) = self.park_mut(space) {
 					park.push(target, calling);
+					park.homes.push((target, home));
 				}
 			},
 		}
@@ -448,9 +522,10 @@ impl Session {
 		tab.root.replace(target, id);
 		layout::rebind(&mut tab.pips, target, id);
 		tab.focus = id;
-		let space = tab.space;
+		let (space, home) = (tab.space, tab.id);
 		if let Some(park) = self.park_mut(space) {
 			park.push(target, calling);
+			park.homes.push((target, home));
 		}
 		self.nav.covers.push((id, target));
 		self.focus(id);
@@ -711,6 +786,112 @@ mod tests {
 		assert_eq!(s.pane(b).and_then(|p| p.signals.alert), None);
 		assert_eq!(s.park().calling, [b, a], "seen, it stays in stack 2");
 		assert!(s.park().calls(b));
+	}
+
+	/// With cards kept to their own tabs, one shows over the tab it was
+	/// parked out of alone, one that needs you too; over every tab once that
+	/// tab closes or goes to another session.
+	#[test]
+	fn a_card_kept_to_its_tab_shows_over_that_tab_until_it_is_gone() {
+		let (mut s, _, b) = two();
+		let home = s.tab().expect("a tab").id;
+		s.new_tab();
+		let other = s.tab().expect("a second tab").id;
+		assert!(s.park_pane(b), "parked from a tab not shown");
+		assert!(s.piled(b), "every tab shows every card by default");
+
+		s.settings.park_pile_scope = PileScope::OwnTab;
+		assert_eq!(s.home_tab(b), Some(home));
+		assert!(!s.piled(b));
+		s.record(b, Alert::Waiting, String::from("Allow edit?"));
+		assert!(s.park().calls(b) && !s.piled(b), "one that needs you stays on its tab");
+		let at = |s: &Session, id| s.tabs.iter().position(|t| t.id == id).expect("open");
+		s.select_tab(at(&s, home));
+		assert!(s.piled(b));
+
+		// Its tab in another session: the card stays in the deck it is in.
+		let space = s.space;
+		let away = s.new_space(None);
+		s.switch_space(space);
+		assert!(s.move_tab_to_space(home, away));
+		s.switch_space(space);
+		assert_eq!((s.home_tab(b), s.parked_in(b)), (None, Some(space)));
+		s.select_tab(at(&s, other));
+		assert!(s.piled(b), "its tab left the session");
+		assert!(s.move_tab_to_space(home, space));
+		s.switch_space(space);
+		s.select_tab(at(&s, other));
+		assert!(!s.piled(b), "its tab is back");
+
+		s.close_tab(at(&s, home));
+		assert!(s.pane(b).is_some(), "closing its tab leaves its program running");
+		assert!(s.piled(b), "its tab closed");
+		assert!(s.deal(b));
+		assert_eq!(s.tab().map(|t| t.id), Some(other), "it comes back in the current tab");
+		assert!(s.park().homes.is_empty());
+	}
+
+	/// A pane alone in its tab closes the tab as it parks, so its card has
+	/// none to stay on; one parked by a swap or a block opened over it does.
+	#[test]
+	fn every_way_of_parking_gives_a_card_its_tab() {
+		let (mut s, a, b) = two();
+		s.settings.park_pile_scope = PileScope::OwnTab;
+		let home = s.tab().expect("a tab").id;
+		s.new_tab();
+		let lone = s.focus_id().expect("the second tab's pane");
+		assert!(s.park_pane(lone));
+		assert_eq!(s.home_tab(lone), None);
+		assert!(s.piled(lone));
+		s.new_tab();
+		assert!(s.piled(lone), "a card without a tab shows over them all");
+
+		assert!(s.move_pane(lone, a, Place::Swap));
+		assert_eq!((s.home_tab(a), s.home_tab(lone)), (Some(home), None));
+		s.split(Axis::Row);
+		let over = s.focus_id().expect("a split");
+		s.detach(over);
+		s.open_over(b, over);
+		assert_eq!(s.home_tab(b), Some(home));
+	}
+
+	/// A pane dragged to another tab's pile stays with that tab; one whose
+	/// own tab closed as it parked still shows over every tab.
+	#[test]
+	fn a_card_dropped_on_another_tabs_pile_stays_there() {
+		let (mut s, _, b) = two();
+		s.settings.park_pile_scope = PileScope::OwnTab;
+		s.new_tab();
+		let other = s.tab().expect("a second tab").id;
+		assert!(s.park_pane(b));
+		assert!(!s.piled(b));
+		assert!(s.home_here(b));
+		assert_eq!((s.home_tab(b), s.piled(b)), (Some(other), true));
+
+		s.new_tab();
+		let lone = s.focus_id().expect("the third tab's pane");
+		assert!(s.park_pane(lone));
+		assert!(!s.home_here(lone));
+		s.new_tab();
+		assert!(s.piled(lone));
+	}
+
+	/// Decks saved before cards knew their tabs show over every tab.
+	#[test]
+	fn a_card_saved_without_its_tab_shows_over_every_tab() {
+		let (mut s, _, b) = two();
+		s.settings.park_pile_scope = PileScope::OwnTab;
+		assert!(s.park_pane(b));
+		let json = serde_json::to_string(s.park()).expect("serializes");
+		assert_eq!(&serde_json::from_str::<Park>(&json).expect("deserializes"), s.park());
+		let home = s.tab().expect("a tab").id;
+		let remote = s.park().filter_map(|id| Some(id + 1000));
+		assert_eq!(remote.homes, [(b + 1000, home + 1000)], "a host's ids, tabs' too");
+		let space = s.space;
+		*s.park_mut(space).expect("a deck") =
+			serde_json::from_str(&format!(r#"{{"quiet":[{b}]}}"#)).expect("an older deck");
+		s.new_tab();
+		assert!(s.piled(b));
 	}
 
 	#[test]

@@ -107,29 +107,13 @@ pub fn entries(app: &Tern) -> Vec<Entry> {
 		.filter(|(_, command)| command.available(app))
 		.map(|(name, command)| Entry::command(&name, command))
 		.collect();
-	let s = &app.session;
-	if let Some(host) = s.host(s.current_host()) {
-		let ready = host
-			.plugins
-			.catalog
-			.plugins
-			.iter()
-			.filter(|e| e.status == tern_plugins::catalog::Status::Ready);
-		for (entry, block) in ready.flat_map(|e| e.blocks.iter().map(move |b| (e, b))) {
-			if !block.palette {
-				continue;
-			}
-			let title = block.localized_title();
-			let plugin = entry.localized_name();
-			out.push(Entry {
-				name:   title.to_owned(),
-				words:  plugin.to_owned(),
-				title:  format!("{title} · {plugin}"),
-				icon:   tern_surface::icons::resolve(&block.icon).unwrap_or_else(|| Icon::Puzzle.any()),
-				choice: Choice::Plugin(format!("{}.{}", entry.id, block.id)),
-			});
-		}
-	}
+	out.extend(app.session.block_offers().map(|offer| Entry {
+		name:   offer.title.to_owned(),
+		words:  offer.plugin.to_owned(),
+		title:  format!("{} · {}", offer.title, offer.plugin),
+		icon:   offer.icon,
+		choice: Choice::Plugin(offer.kind),
+	}));
 	out
 }
 

@@ -296,8 +296,16 @@ impl Page {
 		true
 	}
 
-	/// The page's site: its host without `www.`, or "New page" while blank.
+	/// The page's site: its host without `www.`, the file's name of a page
+	/// from disk, or "New page" while blank.
 	pub fn site(&self) -> String {
+		if let Some(path) = self.url.strip_prefix("file://") {
+			let path = path.split(['?', '#']).next().unwrap_or_default();
+			let name = path.rsplit('/').next().unwrap_or_default();
+			if !name.is_empty() {
+				return stencil_encoding::percent::decode_str_lossy(name).into_owned();
+			}
+		}
 		let rest = self
 			.url
 			.split_once("://")
@@ -621,6 +629,8 @@ pub struct Browser {
 	field:   NodeId,
 	/// `.kit-web-bar`.
 	toolbar: NodeId,
+	/// `.kit-web-view`.
+	view:    NodeId,
 	/// `.kit-web-pages`.
 	area:    NodeId,
 }
@@ -640,6 +650,13 @@ impl Browser {
 	/// The toolbar, where hosts may append controls of their own.
 	pub const fn toolbar(self) -> NodeId {
 		self.toolbar
+	}
+
+	/// `.kit-web-view`, empty: where a host mounts a switch to another view
+	/// of what the page shows (a segmented control), before the button
+	/// opening it in the default browser.
+	pub const fn view_slot(self) -> NodeId {
+		self.view
 	}
 
 	/// `.kit-web-pages`, holding the tabs' page areas: where hosts listen
@@ -681,6 +698,7 @@ impl Browser {
 				ui.insert_before(target.strip, tab.head, Some(target.strip_add));
 				ui.append(target.tiles, tab.tile);
 				ui.set_web_frozen(tab.el, target.frozen || tab.preview.is_some());
+				ui.set_web_pinch_to_page(tab.el, target.pinch_to_page);
 				target.views.push(tab);
 				Some(())
 			});
@@ -716,81 +734,84 @@ pub const BROWSER_SHEET: Sheet = sheet!("kit-browser.css", "../../styles/kit-bro
 /// One mounted browser view (see the module docs).
 pub struct BrowserView {
 	/// `.kit-web`.
-	root:      NodeId,
+	root:          NodeId,
 	/// `.kit-web-tabs`: the tab strip, shown with two tabs or more.
-	strip:     NodeId,
+	strip:         NodeId,
 	/// The strip's + button, after its tabs.
-	strip_add: NodeId,
+	strip_add:     NodeId,
 	/// `.kit-web-bar`.
-	bar:       NodeId,
+	bar:           NodeId,
 	/// The back button.
-	back:      NodeId,
+	back:          NodeId,
 	/// The forward button.
-	forward:   NodeId,
+	forward:       NodeId,
 	/// The reload (stop while loading) button.
-	reload:    NodeId,
+	reload:        NodeId,
 	/// The address field.
-	field:     NodeId,
+	field:         NodeId,
 	/// `.kit-web-chip`: the profile button.
-	chip:      NodeId,
+	chip:          NodeId,
 	/// What the profile button wears: its store's face.
-	face:      NodeId,
+	face:          NodeId,
 	/// What the profile button names (`None`: hidden).
-	store:     Option<String>,
+	store:         Option<String>,
 	/// The face the profile button wears, once it shows.
-	worn:      Option<Face>,
+	worn:          Option<Face>,
 	/// `.kit-web-via`: where the pages load from.
-	via:       NodeId,
+	via:           NodeId,
 	/// Its label.
-	via_text:  NodeId,
+	via_text:      NodeId,
 	/// Where the pages load from and the proxy they load through
 	/// ([`BrowserView::show_route`]; `None`: directly).
-	route:     Option<(String, WebProxy)>,
+	route:         Option<(String, WebProxy)>,
 	/// `.kit-web-pages`: the tabs' page areas.
-	pages:     NodeId,
+	pages:         NodeId,
 	/// The loading bar.
-	loading:   NodeId,
+	loading:       NodeId,
 	/// `.kit-web-grid`: the tab overview ([`BrowserView::show_overview`]).
-	grid:      NodeId,
+	grid:          NodeId,
 	/// `.kit-web-tiles`: its tiles, one per tab.
-	tiles:     NodeId,
+	tiles:         NodeId,
 	/// `.kit-web-grid-n`: how many tabs there are.
-	count:     NodeId,
+	count:         NodeId,
 	/// The tab overview shows.
-	overview:  bool,
+	overview:      bool,
 	/// `.kit-web-key`: the note offering the default browser to a page
 	/// whose security key request the engine refused.
-	key:       NodeId,
+	key:           NodeId,
 	/// `.kit-web-media`: the note saying what to do about audio or video
 	/// the engine cannot load.
-	media:     NodeId,
+	media:         NodeId,
 	/// Its text: the shown page's [`Page::media_hint`].
-	hint:      NodeId,
+	hint:          NodeId,
 	/// `.kit-web-sugg`: the predicted searches under the address field.
-	list:      NodeId,
+	list:          NodeId,
 	/// What the user typed into the address field, which the predictions
 	/// listed start with (empty while nobody types there).
-	typed:     String,
+	typed:         String,
 	/// The predicted searches listed.
-	predicted: Vec<String>,
+	predicted:     Vec<String>,
 	/// Frozen ([`BrowserView::freeze`]).
-	frozen:    bool,
+	frozen:        bool,
+	/// Trackpad pinches over the pages go to the web engine
+	/// ([`BrowserView::set_pinch_to_page`]).
+	pinch_to_page: bool,
 	/// A claimed three-finger swipe moves over it ([`swipe`]): its end is
 	/// no discrete swipe.
-	fingers:   bool,
+	fingers:       bool,
 	/// The tabs shown.
-	tabs:      Tabs,
+	tabs:          Tabs,
 	/// What the view keeps of each tab, in the tabs' order.
-	views:     Vec<TabView>,
+	views:         Vec<TabView>,
 	/// A tab pressed in the strip ([`press_tab`]).
-	drag:      Option<Drag>,
+	drag:          Option<Drag>,
 	/// Another view may exchange tabs with this one.
-	transfers: bool,
+	transfers:     bool,
 	/// The images of the icon addresses pages reported, as the host loaded
 	/// them ([`BrowserView::show_icon`]; empty: it could not).
-	icons:     HashMap<String, String>,
+	icons:         HashMap<String, String>,
 	/// The icon addresses asked of the host ([`BrowserAction::FetchIcon`]).
-	fetching:  HashSet<String>,
+	fetching:      HashSet<String>,
 }
 
 /// On the page element: handlers and timers follow the tab between views.
@@ -959,6 +980,7 @@ impl BrowserView {
 		let mut via_text = NodeId::default();
 		let mut chip = NodeId::default();
 		let mut face = NodeId::default();
+		let mut switch = NodeId::default();
 		let mut outside = NodeId::default();
 		let mut key = NodeId::default();
 		let mut key_ic = NodeId::default();
@@ -991,6 +1013,7 @@ impl BrowserView {
 					<button ref={&mut chip} class="kit-web-chip" aria-haspopup="menu" hidden>
 						<span ref={&mut face} class="kit-web-chip-face" aria-hidden="true"/>
 					</button>
+					<div ref={&mut switch} class="kit-web-view"/>
 					<div ref={&mut outside}/>
 				</div>
 				<div ref={&mut key} class="kit-web-key" role="status" hidden>
@@ -1156,6 +1179,7 @@ impl BrowserView {
 			typed: String::new(),
 			predicted: Vec::new(),
 			frozen: false,
+			pinch_to_page: false,
 			fingers: false,
 			tabs,
 			views: Vec::new(),
@@ -1165,13 +1189,15 @@ impl BrowserView {
 			fetching: HashSet::default(),
 		};
 		ui.set_native_hole(view.list, true);
+		ui.set_native_decor(view.loading, true);
 		// Captured: the toolbar's buttons keep their presses from bubbling.
 		ui.on_capture_event(root, EventKind::PointerDown, move |doc, ev| side_button(doc, root, ev));
 		// Bubbling, before the window's own swipes see it.
 		ui.on_event(root, EventKind::Swipe, move |doc, ev| swipe(doc, root, ev));
 		let tabs = view.tabs.clone();
 		view.render(ui, &tabs);
-		let browser = Browser { root, field: view.field, toolbar: view.bar, area: view.pages };
+		let browser =
+			Browser { root, field: view.field, toolbar: view.bar, view: switch, area: view.pages };
 		ui.set_state(root, Box::new(view));
 		ui.attach_component::<Self>(root, ());
 		browser
@@ -1301,6 +1327,19 @@ impl BrowserView {
 	pub fn prepare(&self, ui: &mut Document) {
 		if !self.frozen {
 			ui.web_snapshot(self.page());
+		}
+	}
+
+	/// Sends trackpad pinches over the pages to the web page itself instead
+	/// of bubbling them up to the host view
+	/// ([`Document::set_web_pinch_to_page`](stencil_webview::WebDocument::set_web_pinch_to_page)).
+	pub fn set_pinch_to_page(&mut self, ui: &mut Document, pinch_to_page: bool) {
+		if self.pinch_to_page == pinch_to_page {
+			return;
+		}
+		self.pinch_to_page = pinch_to_page;
+		for tab in &self.views {
+			ui.set_web_pinch_to_page(tab.el, pinch_to_page);
 		}
 	}
 
@@ -1772,6 +1811,9 @@ impl TabView {
 		}
 		if view.frozen {
 			ui.set_web_frozen(p_root, true);
+		}
+		if view.pinch_to_page {
+			ui.set_web_pinch_to_page(p_root, true);
 		}
 		Self {
 			key,
@@ -2892,6 +2934,8 @@ fn remember(doc: &mut Document, root: NodeId, key: u64, node: NodeId, capture: W
 mod tests {
 	use std::{cell::RefCell, rc::Rc};
 
+	use stencil_webview::WebProxyProtocol;
+
 	use super::*;
 
 	/// The policy the tests' host searches and predicts with.
@@ -2965,6 +3009,8 @@ mod tests {
 		let mut page = Page::new(String::new());
 		assert!(!page.apply(&WebEvent::Url(String::from("about:blank"))));
 		assert_eq!(page.site(), "New page");
+		page = Page::new(String::from("file:///tmp/a%20b.html?tab=2#top"));
+		assert_eq!(page.site(), "a b.html");
 		page = Page::new(String::from("https://www.example.com/a"));
 		assert_eq!(page.loading, Some(0.0));
 		assert_eq!(page.site(), "example.com");
@@ -3411,7 +3457,9 @@ mod tests {
 		};
 		assert!(attr(&app, "hidden").is_some(), "hidden while the page loads directly");
 		let proxy = WebProxy {
-			realm:    String::from("me@devbox"),
+			realm:    Some(String::from("me@devbox")),
+			protocol: WebProxyProtocol::Http,
+			host:     String::from("127.0.0.1"),
 			port:     4321,
 			user:     String::from("tern"),
 			password: String::from("secret"),

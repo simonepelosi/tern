@@ -1,0 +1,26 @@
+# Tern's Windows caption and top tab-bar targets in tablet posture.
+ready
+decorations buttons
+tablet-posture on
+layout tiles
+shot tablet-tiles
+layout studio
+shot tablet-studio
+layout float
+shot tablet-float
+layout dock
+shot tablet-dock
+layout rail
+shot tablet-rail
+tabs vertical
+tabs autohide on
+shot tablet-rail-side
+layout float
+shot tablet-float-side
+layout studio
+shot tablet-studio-side
+layout tiles
+shot tablet-tiles-side
+tabs horizontal
+tablet-posture off
+shot laptop-tiles

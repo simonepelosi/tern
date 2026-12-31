@@ -1,4 +1,4 @@
-# Mermaid fences in omp's answers: a flowchart and a sequence diagram drawn as figures (Open shows one in the lightbox), a source mermaid rejects shown as its text (pre.mmd-fallback), and a still-streaming answer whose open mermaid fence stays a code block. Reader, then Spine and Console (the figure follows each style's fence look); then the stream finishes and the held fence becomes a diagram; then a narrow pane (wide diagrams scroll sideways).
+# Mermaid fences in omp's answers: a flowchart and a sequence diagram drawn as figures (Open shows one in the lightbox), a source mermaid rejects shown as its text (pre.mmd-fallback), and a still-streaming answer whose open mermaid fence stays a code block. Reader, then Spine and Console (the figure follows each style's code blocks); then the stream finishes and the held fence becomes a diagram; then a narrow pane (wide diagrams scroll sideways).
 size 1315 912
 ready
 surface-play "goldens/fixtures/omp-mermaid.jsonl" until 1

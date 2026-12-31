@@ -85,4 +85,46 @@ mod tests {
 		let unshipped = Locale::parse("sw").unwrap();
 		assert_eq!(with_locale(unshipped, || super::t("language.label")), "Language");
 	}
+
+	/// Where a person decides by what a text says, a character that hides or
+	/// reorders text draws as a marker, in a translation too: those that can
+	/// show there hold none.
+	#[test]
+	fn translations_in_marked_places_hide_nothing() {
+		use stencil_ui::text::{HiddenText, marked};
+
+		let (locales, keys) = (super::CATALOG.locales(), super::CATALOG.keys());
+		let mut hiding = Vec::new();
+		let mut check = |key: &str| {
+			for locale in &locales {
+				let text = super::t_for(locale, key);
+				let shown = marked(&text, HiddenText::Mark);
+				if shown != text {
+					hiding.push(format!("{key} {}: {shown}", locale.tag()));
+				}
+			}
+		};
+		// The phone's Needs You list draws what happened in a pane and what
+		// the pane is called, and Back names the list itself.
+		check("phone.attention.needs_you");
+		for group in ["cli.inbox.", "cli.session_pane."] {
+			assert!(keys.iter().any(|key| key.starts_with(group)), "no messages in {group}");
+			for key in keys.iter().filter(|key| key.starts_with(group)) {
+				check(key);
+			}
+		}
+		// An entry's chips, and the titles Back can name on any sheet.
+		for group in [
+			"blocks.notebook.",
+			"files_carly.file_sheets.",
+			"files_carly.files_phone_acts.",
+			"git.pages.",
+			"phone.",
+		] {
+			for key in keys.iter().filter(|key| key.starts_with(group)) {
+				check(key);
+			}
+		}
+		assert!(hiding.is_empty(), "{hiding:#?}");
+	}
 }

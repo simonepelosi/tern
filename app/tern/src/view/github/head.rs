@@ -1,7 +1,7 @@
 //! A GitHub block's toolbar: Back and Forward, where the page is
 //! (`owner/name › Pull requests › #91`: the repository opens its pull
-//! requests, the section switches lists), Reload, and ↗ in the corner,
-//! which opens the page in the default browser.
+//! requests, the section switches lists), Reload, Open on GitHub and
+//! Close block.
 
 use stencil_i18n::tr;
 use stencil_kit::MenuItem;
@@ -12,6 +12,7 @@ use super::Tern;
 use crate::{
 	github::{Page, Repo, RunFilter, State, Target},
 	session::GitHubBlock,
+	view::{commands::Command, stage},
 };
 
 /// What the toolbar shows.
@@ -43,26 +44,36 @@ enum BarAction {
 	External,
 }
 
-/// The toolbar of a GitHub block.
-struct Toolbar;
+/// The toolbar of a GitHub block. Its close button belongs to the pane,
+/// independent of the page the rest of the toolbar follows.
+struct Toolbar {
+	bar:   Bar,
+	close: NodeId,
+}
 
 impl RetainedComponent for Toolbar {
 	type Action = BarAction;
-	type Props<'a> = Bar;
-	type State = Bar;
+	type Props<'a> = (u64, Bar);
+	type State = Self;
 
-	fn mount(doc: &mut Document, parent: NodeId, props: Bar) -> (NodeId, Bar) {
+	fn mount(doc: &mut Document, parent: NodeId, (id, bar): (u64, Bar)) -> (NodeId, Self) {
 		let root = doc.create(Tag::Div);
 		doc.append(parent, root);
 		stencil_kit::Toolbar::attach(doc, root);
-		(root, props)
+		let close = ui!(retain doc, root =>
+			<button class="icon-btn gh-tb-b" type="button"
+				aria-label={tr!("stage.stage.close_block")} title={Command::ClosePane.title()}><i:x/></button>
+		);
+		stage::closes(doc, close, id);
+		(root, Self { bar, close })
 	}
 
-	fn patch(_: &mut Document, _: NodeId, state: &mut Bar, props: Bar) {
-		*state = props;
+	fn patch(_: &mut Document, _: NodeId, state: &mut Self, (_, bar): (u64, Bar)) {
+		state.bar = bar;
 	}
 
-	fn render(doc: &mut Document, root: NodeId, bar: &mut Bar) {
+	fn render(doc: &mut Document, root: NodeId, state: &mut Self) {
+		let bar = &state.bar;
 		let back = super::super::git::spelled(&tr!("github.head.back"), "cmd+[");
 		let forward = super::super::git::spelled(&tr!("github.head.forward"), "cmd+]");
 		let reload = super::super::git::spelled(&tr!("github.head.reload"), "cmd+r");
@@ -100,6 +111,7 @@ impl RetainedComponent for Toolbar {
 					aria-label={tr!("github.head.open_on_github")}
 					title={format!("{}\n{}", tr!("github.head.open_on_github"), bar.url)}
 					on:click={BarAction::External}><i:open/></button>
+				{state.close}
 			</div>
 		);
 	}
@@ -137,7 +149,7 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, block: &GitHubBlock) {
 		url: target.url(),
 	};
 	ui!(retain &mut app.ui, host =>
-		<Toolbar props={bar} on:action={move |doc, _, action: &BarAction| {
+		<Toolbar props={(id, bar)} on:action={move |doc, _, action: &BarAction| {
 			let action = action.clone();
 			crate::view::defer(doc, move |app| match action {
 				BarAction::Back => super::back(app, id),

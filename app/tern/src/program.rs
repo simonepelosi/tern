@@ -335,6 +335,91 @@ impl Program {
 		matches!(self, Self::Omp | Self::Hermes)
 	}
 
+	/// Whether pane `pane`'s terminal runs a coding agent, whose prompt takes
+	/// whole sentences: a phone keyboard may suggest and correct words there.
+	///
+	/// By the program in front of it, which its daemon names
+	/// ([`Pane::front_program`]): an alias or a script that `exec`s the agent
+	/// counts, a script that waits for it stays in front itself. A status
+	/// report tells only where that names nothing: before the daemon
+	/// answered, when the command that runs tells too, and for a program Tern
+	/// doesn't know or one that shows another machine's or session's (ssh,
+	/// tmux). A report stays while the agent's editor or another program is
+	/// in front. Titles and arguments mention agents where keys are commands
+	/// (`vim CLAUDE.md`).
+	pub fn prompts_in_prose(pane: &Pane) -> bool {
+		if pane.term.is_none() || pane.rests() {
+			return false;
+		}
+		let reported = || {
+			pane.with_screen_summary(|s| {
+				s.status_app
+					.is_some_and(|app| Self::named(&app.to_lowercase()).is_agent_cli())
+			})
+		};
+		match pane.front_program() {
+			Some(Self::Ssh | Self::Tmux | Self::Other) => reported(),
+			Some(front) => front.is_agent_cli(),
+			None => {
+				reported()
+					|| pane
+						.commands
+						.running
+						.as_ref()
+						.is_some_and(|r| Self::runs_agent(&r.line))
+			},
+		}
+	}
+
+	/// The program a terminal's foreground process runs: the process by its
+	/// own name (a script goes by its file's) or the one it gave itself, else
+	/// the script its runtime or shell runs (`node …/bin/gemini`; macOS names
+	/// a `#!/bin/sh` script's process after the shell, `/bin/sh …/claude`).
+	/// Unlike [`Program::of_process`] no other argument counts: `grep -r x
+	/// claude` is no agent, nor is the text of a shell's `-c`.
+	pub fn of_front(name: &str, argv: &[String]) -> Self {
+		let of = |word: &str| Self::named(&base(word).to_lowercase());
+		let known = |p: &Self| *p != Self::Other;
+		let runtime =
+			|p: &Self| matches!(p, Self::Node | Self::Bun | Self::Deno | Self::Python | Self::Shell);
+		let own =
+			[Some(name), argv.first().map(String::as_str)].map(|word| word.map_or(Self::Other, of));
+		if let Some(own) = own.into_iter().find(|p| known(p) && !runtime(p)) {
+			return own;
+		}
+		let Some(own) = own.into_iter().find(runtime) else {
+			return Self::Other;
+		};
+		let runs_text =
+			|arg: &String| arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c');
+		if own == Self::Shell
+			&& argv
+				.iter()
+				.skip(1)
+				.take_while(|arg| arg.starts_with('-'))
+				.any(runs_text)
+		{
+			return own;
+		}
+		argv
+			.iter()
+			.skip(1)
+			.find(|arg| !arg.starts_with('-'))
+			.map(|script| {
+				let script = base(script);
+				of(script.split('.').next().unwrap_or(script))
+			})
+			.filter(known)
+			.unwrap_or(own)
+	}
+
+	/// Whether command line `line`'s own command is a coding agent's CLI.
+	fn runs_agent(line: &str) -> bool {
+		let words = words(line);
+		display_command(words.iter().map(String::as_str))
+			.is_some_and(|name| Self::named(&base(name).to_lowercase()).is_agent_cli())
+	}
+
 	/// Its full-color app icon (`tile-*`): an app's own, else its family's;
 	/// anything else the generic executable's.
 	pub const fn icon(self) -> Icon {
@@ -883,6 +968,60 @@ mod tests {
 		assert!(!Program::launches_chat("omp commit"), "a subcommand");
 		assert!(!Program::launches_chat("claude"), "no surface to wait for");
 		assert!(!Program::launches_chat(""));
+	}
+
+	/// Suggestions hold words back, which only an agent's prompt can take:
+	/// a file named after one is still edited with keys.
+	#[test]
+	fn only_an_agents_own_command_takes_prose() {
+		for line in ["claude", "claude --resume", "FOO=1 ~/.local/bin/claude -c", "codex", "aider"] {
+			assert!(Program::runs_agent(line), "{line}");
+		}
+		for line in
+			["vim CLAUDE.md", "less codex.log", "ssh claude-box", "tmux", "zsh", "sudo -s", ""]
+		{
+			assert!(!Program::runs_agent(line), "{line}");
+		}
+	}
+
+	/// The process in front names the agent whoever started it, and a file
+	/// or folder named after one is no agent.
+	#[test]
+	fn the_process_in_front_is_named_by_itself_or_its_script() {
+		let front = |name: &str, argv: &[&str]| {
+			let argv: Vec<String> = argv.iter().map(|&arg| arg.to_owned()).collect();
+			Program::of_front(name, &argv)
+		};
+		assert_eq!(front("claude", &["claude", "--resume", "1"]), Program::Claude);
+		assert_eq!(front("2.1.353", &["claude"]), Program::Claude, "a versioned executable");
+		assert_eq!(front("codex.exe", &[]), Program::Codex, "Windows tells only the name");
+		assert_eq!(
+			front("node", &["node", "--no-warnings", "/usr/bin/gemini", "vim"]),
+			Program::Gemini
+		);
+		assert_eq!(front("python3", &["python3", "-m", "aider"]), Program::Agent);
+		assert_eq!(
+			front("bash", &["/bin/sh", "/home/me/bin/claude", "--resume"]),
+			Program::Claude,
+			"macOS names a script's process after its shell"
+		);
+		assert_eq!(front("node", &["claude"]), Program::Claude, "a runtime under the agent's name");
+		assert_eq!(
+			front("node", &["/home/me/.local/bin/cursor-agent", "/opt/x/index.js"]),
+			Program::CursorAgent
+		);
+		for (name, argv) in [
+			("work", &["/bin/bash", "/home/me/bin/work", "claude"][..]),
+			("bash", &["-bash"]),
+			("bash", &["bash", "-lc", "claude"]),
+			("bash", &["/bin/sh", "/home/me/bin/work", "claude"]),
+			("vim", &["vim", "CLAUDE.md"]),
+			("grep", &["grep", "-r", "x", "claude"]),
+			("node", &["node", "server.js", "claude"]),
+			("ssh", &["ssh", "claude"]),
+		] {
+			assert!(!front(name, argv).is_agent_cli(), "{argv:?}");
+		}
 	}
 
 	#[test]

@@ -1,0 +1,19 @@
+# What floats stands off dark content: a picture in picture over a terminal in the darkest themes
+# and a light one, and the edge a Linux window draws itself under Tern's own title bar.
+ready
+decorations buttons
+run "git log --oneline -40 --color=always"
+split right
+run "ls -G"
+pip float br
+theme dark "midnight"
+theme light "paper"
+wait 700
+shot float-edges
+theme dark "catppuccin"
+theme light "catppuccin"
+wait 700
+shot float-edges-catppuccin
+theme dark "cavern"
+wait 700
+shot float-edges-cavern

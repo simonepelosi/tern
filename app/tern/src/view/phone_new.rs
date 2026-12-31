@@ -5,9 +5,10 @@
 //! sheet) and where it lands (one toggle, New tab or In tab: a tab of its own,
 //! or a pane added to this tab, which is Split on a phone). Six tiles create
 //! the common kinds at once (Terminal, Agent, Git, Files, Note, Carly);
-//! Workspace blocks lists the rest. One tap creates: the sheet drops and the
-//! block arrives where it lives, with a light impact. A long press on `+` asks
-//! Carly instead, as one on the bell does (`super::phone`).
+//! Workspace blocks lists the rest, and Plugins the block types the current
+//! host's plugins offer. One tap creates: the sheet drops and the block arrives
+//! where it lives, with a light impact. A long press on `+` asks Carly instead,
+//! as one on the bell does (`super::phone`).
 
 use std::{fmt::Write as _, path::PathBuf};
 
@@ -23,7 +24,7 @@ use super::{
 };
 use crate::{
 	layout::Dir,
-	session::{Landing, Launch, display_path},
+	session::{Landing, Launch, display_path, file::Where},
 };
 
 /// The New sheet's choices (a field of the phone shell).
@@ -31,14 +32,14 @@ use crate::{
 pub struct New {
 	/// The block lands in this tab (In tab) rather than a tab of its own.
 	in_tab: bool,
-	/// The folder it starts in (`None`: the focused pane's).
+	/// An explicit starting folder; `None` leaves each tile's default intact.
 	dir:    Option<PathBuf>,
 	/// The sheet's first page, whose scope bar tracks the choices.
 	page:   NodeId,
 }
 
 /// A kind the sheet creates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
 	/// A shell.
 	Terminal,
@@ -46,9 +47,11 @@ enum Kind {
 	Agent,
 	/// Any other block, which its command opens.
 	Block(Command),
+	/// A block type (`plugin.block`) of the current host's plugins.
+	Plugin(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum NewAction {
 	PickFolder,
 	Place(bool),
@@ -82,8 +85,7 @@ fn show(app: &mut Tern, in_tab: bool) {
 	);
 }
 
-/// The folder a new block starts in: the chosen one, else the focused
-/// pane's.
+/// The folder shown in the sheet: the chosen one, else the focused pane's.
 fn folder(app: &Tern) -> PathBuf {
 	app.phone_ui
 		.bar
@@ -124,16 +126,18 @@ fn scope_bar(app: &mut Tern) {
 fn fill(app: &mut Tern) {
 	scope_bar(app);
 	let page = app.phone_ui.bar.new.page;
+	let space = app.session.space;
 	let git = git_line(app);
 	let carly = super::carly::offered(app);
 	let agent = app.session.settings.agent_command.trim().to_owned();
 	let screen = Command::NewScreenBlock.available(app);
 	let ui = &mut app.ui;
-	ui.on_action::<NewAction>(page, |doc, &action| {
+	ui.on_action::<NewAction>(page, move |doc, action| {
+		let action = action.clone();
 		super::defer(doc, move |app| match action {
 			NewAction::PickFolder => pick_folder(app),
 			NewAction::Place(in_tab) => choose_place(app, in_tab),
-			NewAction::Create(kind) => create(app, kind),
+			NewAction::Create(kind) => create(app, space, kind),
 		});
 		true
 	});
@@ -188,7 +192,7 @@ fn fill(app: &mut Tern) {
 			.meta(meta)
 			.key(key)
 			.on_click(move |doc| {
-				doc.emit(page, NewAction::Create(kind));
+				doc.emit(page, NewAction::Create(kind.clone()));
 			})
 			.mount(ui, tiles);
 	}
@@ -234,6 +238,25 @@ fn fill(app: &mut Tern) {
 				doc.emit(page, NewAction::Create(Kind::Block(command)));
 			})
 			.mount(ui, group);
+	}
+	let mut offers = app.session.block_offers().peekable();
+	if offers.peek().is_none() {
+		return;
+	}
+	let heading = tr!("core.palette_group.plugins");
+	phone_sheet::section(ui, page, &heading);
+	let group = phone_sheet::group(ui, page, &heading);
+	for offer in offers {
+		let kind = Kind::Plugin(offer.kind);
+		let mut row = Row::new(offer.title).icon(offer.icon);
+		// Two plugins may title their blocks alike.
+		if offer.plugin != offer.title {
+			row = row.value(offer.plugin);
+		}
+		row.on_click(move |doc| {
+			doc.emit(page, NewAction::Create(kind.clone()));
+		})
+		.mount(ui, group);
 	}
 }
 
@@ -300,7 +323,11 @@ fn pick_folder(app: &mut Tern) {
 }
 
 /// Creates `kind` where the choices say; the sheet drops first.
-fn create(app: &mut Tern, kind: Kind) {
+fn create(app: &mut Tern, space: u64, kind: Kind) {
+	if matches!(kind, Kind::Terminal) && space != app.session.space {
+		phone_sheet::close(app);
+		return;
+	}
 	let in_tab = app.phone_ui.bar.new.in_tab;
 	let dir = app.phone_ui.bar.new.dir.take();
 	phone_sheet::close(app);
@@ -318,6 +345,12 @@ fn create(app: &mut Tern, kind: Kind) {
 		// Files is a page over the pane, wherever it was asked from.
 		Kind::Block(Command::Files) => Command::Files.run(app),
 		Kind::Block(command) => block(app, command, in_tab),
+		Kind::Plugin(kind) => land(app, in_tab, |app| {
+			let host = app.session.current_host();
+			app.session
+				.new_plugin_block(host, &kind, Vec::new(), dir, Where::Beside);
+			app.render();
+		}),
 	}
 }
 
@@ -329,21 +362,32 @@ fn launch(app: &mut Tern, dir: Option<PathBuf>, command: Option<String>, in_tab:
 	if let Some(focus) = s.focus_id().filter(|_| in_tab) {
 		s.split_at(focus, Dir::Right, launch);
 	} else {
+		let implicit_terminal = !in_tab && launch.cwd.is_none() && launch.command.is_none();
 		s.nav.landing = Landing::Tab;
-		s.new_tab_with(launch);
+		// The Terminal tile opens a shell, not the configured chooser.
+		if implicit_terminal {
+			s.new_tab_terminal();
+		} else {
+			s.new_tab_with(launch);
+		}
 		s.nav.landing = Landing::Beside;
 	}
 	app.render();
 }
 
-/// Runs block `command` with the block it opens landing in a tab of its
-/// own, or beside the focused pane.
+/// Runs block `command`, its block landing where `in_tab` says.
 fn block(app: &mut Tern, command: Command, in_tab: bool) {
+	land(app, in_tab, |app| command.run(app));
+}
+
+/// Runs `open` with the block it opens landing beside the focused pane
+/// (`in_tab`), or in a tab of its own.
+fn land(app: &mut Tern, in_tab: bool, open: impl FnOnce(&mut Tern)) {
 	app.session.nav.landing = if in_tab {
 		Landing::Beside
 	} else {
 		Landing::Tab
 	};
-	command.run(app);
+	open(app);
 	app.session.nav.landing = Landing::Beside;
 }

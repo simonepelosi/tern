@@ -29,6 +29,8 @@ use stencil_hash::HashSet;
 use stencil_ui::{Document, EventKind, NodeId};
 use tern_icons::Icon;
 
+#[cfg(desktop)]
+pub(super) use self::thumbs::local_thumbnail;
 use self::{
 	backend::ExplorerBackend, model::EntryItem, preview::EmbeddedPreview, thumbs::ThumbCache,
 };

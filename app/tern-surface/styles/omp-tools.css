@@ -738,7 +738,7 @@
 		box-shadow: inset 0 0 0 1px var(--bad-ring);
 	}
 
-	/* ---------- runs (bash, eval, the user's ! and $): one box per run, as a markdown fence after Run:
+	/* ---------- runs (bash, eval, the user's ! and $): one box per run, after Run:
 	   the input, the output under a hairline, status lines, then a foot (state · time · facts). Its tool
 	   hands the clamps to the box's sections (preview "children"), so the head drops the facts the foot
 	   carries; images follow the box. The chat styles set the --run-* look. */

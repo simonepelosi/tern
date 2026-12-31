@@ -163,6 +163,7 @@ impl Daemon {
 						#[cfg(target_os = "macos")]
 						if let Some(reaper) = reaper {
 							drop(packed.handoff);
+							self.remote_sleep.release();
 							self.release_reaper_memory();
 							reaper.run();
 						}

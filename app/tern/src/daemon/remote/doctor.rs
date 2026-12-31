@@ -608,6 +608,7 @@ fn known_id(known: &KnownHosts, spec: &HostSpec, seen: Option<&str>) -> Option<S
 /// linked to it. Either failing fails the run when the host is reached by
 /// endpoint id (`needed`), through the relay; else they warn. With
 /// `punch`, also probes every way of punching a direct path to the host.
+/// With the relay setting off, skips both without contacting it.
 fn relay_checks(
 	runtime: &tokio::runtime::Runtime,
 	id: Option<&str>,
@@ -615,6 +616,12 @@ fn relay_checks(
 	punch: bool,
 	report: &mut Report,
 ) {
+	if !super::relay::allowed() {
+		let why = stencil_i18n::tr!("daemon.remote_doctor.relay_off");
+		report.add(Check::skip("relay", why.clone()));
+		report.add(Check::skip("linked", why));
+		return;
+	}
 	let infra = super::relay::infra();
 	let probed = runtime.block_on(diag::probe_relay(&infra, RELAY_TIMEOUT));
 	report.add(relay_check(&infra, &probed, needed));
@@ -1002,7 +1009,10 @@ mod host {
 	#[cfg(windows)]
 	use crate::daemon::remote::control::{self, Found};
 	use crate::daemon::remote::{
-		DEFAULT_PORT, HOST_KEYS, access, install, relay::default_infra, serve, user_keys::UserKeys,
+		DEFAULT_PORT, HOST_KEYS, access, install,
+		relay::{self, default_infra},
+		serve,
+		user_keys::UserKeys,
 	};
 	#[cfg(unix)]
 	use crate::daemon::remote::{
@@ -1223,6 +1233,8 @@ mod host {
 			None => Check::fail("host key", "no state directory (no config directory)"),
 		});
 		let port = args.port.unwrap_or(DEFAULT_PORT);
+		#[cfg(target_os = "linux")]
+		let mut pid = None;
 		#[cfg(unix)]
 		{
 			let service = if user {
@@ -1230,6 +1242,10 @@ mod host {
 			} else {
 				service_state(false, &layout.me)
 			};
+			#[cfg(target_os = "linux")]
+			{
+				pid = service.pid;
+			}
 			report.add(service_check(&service, user));
 			report.add(port_check(port, &service, user));
 			if !user {
@@ -1245,7 +1261,18 @@ mod host {
 			report.add(service_check(&service));
 			report.add(port_check(port, &service));
 		}
-		host_relay(&mut report);
+		#[cfg_attr(
+			not(target_os = "linux"),
+			expect(unused_mut, reason = "Linux alone reads it anew")
+		)]
+		let mut service = install::installed(user).unwrap_or_default();
+		// The running service's arguments, where they can be read, are the
+		// ones in effect: a systemd drop-in replaces the file's.
+		#[cfg(target_os = "linux")]
+		if let Some((relay, ca)) = pid.and_then(running_relay) {
+			(service.relay, service.relay_ca) = (relay, ca);
+		}
+		host_relay(user, &service, &mut report);
 		report.exit()
 	}
 
@@ -1280,6 +1307,30 @@ mod host {
 				.map(|bytes| (!bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(bytes))))
 		};
 		Some(UserPaths { keys: path()?, access: path()?, state: path()? })
+	}
+
+	/// The `--relay` and `--relay-ca` of the running Linux service whose main
+	/// process is `pid` (`None`: its arguments cannot be read).
+	#[cfg(target_os = "linux")]
+	fn running_relay(pid: u32) -> Option<(Option<String>, Option<PathBuf>)> {
+		let script =
+			concat!(include_str!("user_service_paths.sh"), "\nuser_service_paths \"$1\" relay");
+		let output = Command::new("sh")
+			.args(["-c", script, "sh", &pid.to_string()])
+			.stdin(Stdio::null())
+			.stderr(Stdio::null())
+			.output()
+			.ok()?;
+		if !output.status.success() {
+			return None;
+		}
+		let mut fields = output.stdout.strip_suffix(&[0])?.split(|&byte| byte == 0);
+		let relay = String::from_utf8(fields.next()?.to_vec()).ok()?;
+		let ca = fields.next()?;
+		Some((
+			(!relay.is_empty()).then_some(relay),
+			(!ca.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(ca))),
+		))
 	}
 
 	/// Which service is checked.
@@ -2204,9 +2255,24 @@ mod host {
 		}
 	}
 
-	/// Stencil's relay, which clients reach this host by endpoint id
-	/// through: unreachable from here, it fails the run.
-	fn host_relay(report: &mut Report) {
+	/// The relay `service` (the user's own when `user`) links to by its
+	/// `--relay`, which clients reach this host by endpoint id through:
+	/// unreachable from here, it fails the run. Skipped when the user's own
+	/// service is off it by their setting, or it links to none.
+	fn host_relay(user: bool, service: &install::Installed, report: &mut Report) {
+		if user && !relay::allowed() {
+			report.add(Check::skip("relay", stencil_i18n::tr!("daemon.remote_doctor.relay_off")));
+			return;
+		}
+		let infra = match &service.relay {
+			Some(asked) => relay::of_installed(asked, service.relay_ca.as_deref()),
+			None if user => relay::infra(),
+			None => default_infra(),
+		};
+		if infra.relay.is_none() {
+			report.add(Check::skip("relay", stencil_i18n::tr!("daemon.remote_doctor.no_relay")));
+			return;
+		}
 		let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
 			.enable_all()
 			.build()
@@ -2214,7 +2280,6 @@ mod host {
 			report.add(Check::fail("relay", stencil_i18n::tr!("daemon.remote_doctor.start_runtime")));
 			return;
 		};
-		let infra = default_infra();
 		let probed = runtime.block_on(diag::probe_relay(&infra, RELAY_TIMEOUT));
 		report.add(relay_check(&infra, &probed, true));
 	}
@@ -2227,6 +2292,75 @@ mod host {
 
 		use super::*;
 		use crate::daemon::remote::user_keys::PAIRED;
+
+		/// `doctor --host` probes the relay the installed service's
+		/// `--relay` names, not Stencil's, and none for `none` or a user's
+		/// service whose setting is off.
+		// The loopback relay is a dev dependency on Unix alone.
+		#[cfg(unix)]
+		#[test]
+		fn the_host_check_goes_by_the_services_relay() {
+			let dir = tempfile::tempdir().expect("tmp");
+			crate::daemon::remote::use_settings(dir.path());
+			let serving = tokio::runtime::Runtime::new().expect("runtime");
+			let relay = serving
+				.block_on(stencil_net::testing::relay::LoopbackRelay::start())
+				.expect("the relay starts");
+			let url = relay.url().to_string();
+			let checked = |user, asked: &str| {
+				let service =
+					install::Installed { relay: Some(asked.to_owned()), ..Default::default() };
+				let mut report = Report::default();
+				host_relay(user, &service, &mut report);
+				report.checks
+			};
+			// What the check says once it reached the loopback relay.
+			let reached = |checks: &[Check]| {
+				matches!(checks, [check] if check.status == super::super::Status::Ok
+					&& check.detail.contains(url.trim_end_matches('/')))
+			};
+
+			for user in [false, true] {
+				assert_eq!(checked(user, "none"), [Check::skip("relay", "no relay")]);
+			}
+			let probed = checked(true, &url);
+			assert!(reached(&probed), "{probed:?}");
+			std::fs::write(dir.path().join("settings.json"), r#"{"relay":false}"#).expect("settings");
+			assert_eq!(checked(true, &url), [Check::skip("relay", "off in settings")]);
+			// The system service does not read the setting.
+			let probed = checked(false, &url);
+			assert!(reached(&probed), "{probed:?}");
+		}
+
+		/// A relay with a certificate of its own is trusted as the service
+		/// trusts it, by its `--relay-ca`.
+		#[cfg(unix)]
+		#[test]
+		fn the_host_check_trusts_the_services_relay_ca() {
+			use stencil_net::testing::relay::{Behaviour, LoopbackRelay, Stalls};
+
+			let dir = tempfile::tempdir().expect("tmp");
+			crate::daemon::remote::use_settings(dir.path());
+			let serving = tokio::runtime::Runtime::new().expect("runtime");
+			let relay = serving
+				.block_on(LoopbackRelay::with(Behaviour {
+					tls: Some(Stalls::default()),
+					..Behaviour::default()
+				}))
+				.expect("the relay starts");
+			let ca = dir.path().join("relay.der");
+			std::fs::write(&ca, relay.target().ca.expect("a certificate")).expect("written");
+			let checked = |relay_ca| {
+				let relay = Some(relay.url().to_string());
+				let service = install::Installed { relay, relay_ca, ..Default::default() };
+				let mut report = Report::default();
+				host_relay(false, &service, &mut report);
+				report.checks.pop().expect("a check")
+			};
+			assert_eq!(checked(None).status, super::super::Status::Fail);
+			let trusted = checked(Some(ca));
+			assert_eq!(trusted.status, super::super::Status::Ok, "{trusted}");
+		}
 
 		#[test]
 		fn a_policy_without_rules_fails_with_the_rule_to_add() {
@@ -2296,6 +2430,28 @@ mod host {
 			assert!(other.fix.is_some_and(|f| f.contains("[[allow]]")));
 			let elsewhere = key_check(&policy, &layout, Some(FINGERPRINT), Some("bob"));
 			assert_eq!(elsewhere.status, super::super::Status::Fail, "the user service serves alice");
+		}
+
+		/// The arguments a running service really has, the system one's too.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn a_running_service_says_which_relay_it_was_given() {
+			let dir = tempfile::tempdir().expect("tmp");
+			std::fs::write(dir.path().join("remote"), "read hold\n").expect("process script");
+			let mut process = Command::new("sh")
+				.current_dir(dir.path())
+				.args(["remote", "serve", "--relay", "https://relay.example", "--relay-ca", "ca.pem"])
+				.stdin(Stdio::piped())
+				.spawn()
+				.expect("serve process");
+			let asked = running_relay(process.id());
+			drop(process.stdin.take());
+			process.wait().expect("close serve process");
+
+			let (relay, ca) = asked.expect("service arguments");
+			assert_eq!(relay.as_deref(), Some("https://relay.example"));
+			let cwd = std::fs::canonicalize(dir.path()).expect("cwd");
+			assert_eq!(ca, Some(cwd.join("ca.pem")));
 		}
 
 		#[cfg(target_os = "linux")]
@@ -2418,6 +2574,32 @@ mod tests {
 	use stencil_net::{infra::ProxyMode, relay::RelayTarget};
 
 	use super::{super::DEFAULT_PORT, *};
+
+	/// With the relay setting off the client's relay checks are skipped
+	/// without contacting it.
+	// The loopback relay is a dev dependency on Unix alone.
+	#[cfg(unix)]
+	#[test]
+	fn the_relay_is_not_contacted_while_the_setting_is_off() {
+		let dir = tempfile::tempdir().expect("tmp");
+		std::fs::write(dir.path().join("settings.json"), r#"{"relay":false}"#).expect("settings");
+		super::super::use_settings(dir.path());
+		let serving = tokio::runtime::Runtime::new().expect("runtime");
+		let relay = serving
+			.block_on(stencil_net::testing::relay::LoopbackRelay::start())
+			.expect("the relay starts");
+		super::super::use_relay(relay.url().as_str(), None).expect("dials the loopback relay");
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.expect("runtime");
+		let id = stencil_net::NodeId::from_seed(&[7; 32]).to_string();
+		let mut report = Report::default();
+		relay_checks(&runtime, Some(&id), true, false, &mut report);
+		let why = "off in settings";
+		assert_eq!(report.checks, [Check::skip("relay", why), Check::skip("linked", why)]);
+		assert_eq!(relay.accepted(), 0);
+	}
 
 	/// A connection that logged in on a direct path, or moved to one
 	/// within the wait, passes; one still on the relay warns (the session

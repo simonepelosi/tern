@@ -690,6 +690,55 @@ fn an_own_link_the_system_hands_over_never_goes_back_to_it() {
 	]);
 }
 
+/// With "Tern for localhost" a click opens loopback links in a browser block
+/// and other sites in the default browser, ⌥ in the other place each; the
+/// two plain choices send every site to one place.
+#[test]
+fn web_links_open_where_the_setting_sends_their_host() {
+	use stencil_ui::Modifiers;
+
+	use crate::{
+		session::Session,
+		settings::{LinkTarget, Settings},
+	};
+
+	const LOCAL: [&str; 3] =
+		["http://localhost:5173/", "http://127.0.0.1:8080/callback?code=1", "http://[::1]:3000/"];
+	const OTHER: [&str; 2] =
+		["https://vitejs.dev/guide/", "https://example.com/?to=http://localhost"];
+
+	// Whether a click on `url` opened a browser block, not the browser.
+	let in_tern = |link_target: LinkTarget, url: &str, alt: bool| {
+		let settings =
+			Settings { shell: String::from("/bin/sh"), link_target, ..Settings::default() };
+		let mut app = super::Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let pane = app.session.focus_id().expect("a terminal");
+		let mods = Modifiers { alt, ..Modifiers::default() };
+		super::follow_link(&mut app, pane, url, mods, true, super::LinkOrigin::InApp);
+		let block = app.session.focused().is_some_and(|p| p.page().is_some());
+		let system = app.system.json();
+		let browser = system["log"]
+			.as_array()
+			.expect("the shell calls")
+			.iter()
+			.any(|call| call["op"] == "open-url" && call["url"] == url);
+		assert_ne!(block, browser, "{url} opens in one place");
+		block
+	};
+	for url in LOCAL {
+		assert!(in_tern(LinkTarget::Localhost, url, false), "{url}");
+		assert!(!in_tern(LinkTarget::Localhost, url, true), "⌥ {url}");
+	}
+	for url in OTHER {
+		assert!(!in_tern(LinkTarget::Localhost, url, false), "{url}");
+		assert!(in_tern(LinkTarget::Localhost, url, true), "⌥ {url}");
+	}
+	for url in LOCAL.into_iter().chain(OTHER) {
+		assert!(in_tern(LinkTarget::Tern, url, false), "{url}");
+		assert!(!in_tern(LinkTarget::Browser, url, false), "{url}");
+	}
+}
+
 /// Live edits parse without errors, whether the source parser reads
 /// declarations with their rules or separately.
 #[test]
@@ -950,6 +999,71 @@ fn carly_outgoing_bubble_paints_an_opaque_contrast_safe_fill_in_both_appearances
 		assert_eq!(bg.a(), 1.0, "{appearance:?}: outgoing bubble background must be opaque");
 		let contrast = fg.to_rgba8().rgb().contrast(bg.to_rgba8().rgb());
 		assert!(contrast >= 4.5, "{appearance:?}: bubble contrast {contrast:.2}:1 < 4.5:1");
+	}
+}
+
+/// In a dark theme a window that decorates itself shows a light edge on every
+/// side, over whatever covers the window; one the system decorates shows none.
+#[cfg(native)]
+#[test]
+fn a_dark_window_without_system_decorations_draws_its_edge_over_everything() {
+	use stencil_kit::chrome::controls::Controls;
+	use stencil_ui::{
+		Tag,
+		color::Rgba,
+		css::{Keyword, Property},
+		gfx::{Gpu, Image, Renderer},
+	};
+
+	use super::{Tern, csd};
+	use crate::{
+		session::Session,
+		settings::{Settings, ThemePref},
+	};
+	const W: u32 = 320;
+	const H: u32 = 200;
+
+	let gpu = Gpu::new().expect("GPU");
+	let mut renderer = Renderer::new(&gpu);
+	let mut app = Tern::new(Session::new(
+		Settings { theme: ThemePref::Dark, ..Settings::default() },
+		std::env::temp_dir(),
+		true,
+	));
+	app.apply_theme(false);
+	app.ui.set_viewport(W as f32, H as f32, 1.0);
+	let cover = app.ui.create(Tag::Div);
+	app.ui
+		.style(cover)
+		.set(Property::Position, Keyword::Fixed)
+		.text(Property::Inset, "0")
+		.text(Property::ZIndex, "9999")
+		.set(Property::BackgroundColor, Rgba::BLACK);
+	let body = app.ui.body();
+	app.ui.append(body, cover);
+
+	let mut now = 0.0;
+	let mut frame = |app: &mut Tern, controls| -> Image {
+		csd::force(app, controls);
+		now += 1000.0;
+		app.ui.update(now);
+		let clear = app.ui.canvas_color();
+		app.ui.scene(&gpu, &mut renderer);
+		let (scene, glyphs) = app.ui.last_frame();
+		renderer.render_to_image(&gpu, scene, glyphs, W, H, 1.0, clear)
+	};
+	let sides = [(W / 2, 0), (W / 2, H - 1), (0, H / 2), (W - 1, H / 2)];
+	let inside = (W / 2, H / 2);
+
+	let own = frame(&mut app, Controls::Buttons);
+	let face = own.pixel(inside.0, inside.1).rgb();
+	for (x, y) in sides {
+		let edge = own.pixel(x, y).rgb();
+		assert!(edge.contrast(face) >= 1.25, "no edge at {x},{y}: {edge:?} on {face:?}");
+	}
+	let system = frame(&mut app, Controls::System);
+	for (x, y) in sides {
+		assert_eq!(system.pixel(x, y).rgb(), face, "an edge at {x},{y} inside the system's");
 	}
 }
 
@@ -1526,4 +1640,93 @@ fn clicks_forward_remote_localhost_links_only_with_the_setting_on() {
 	let (mut app, host) = remote_window(false);
 	app.session.settings.forward_localhost_links = true;
 	assert_eq!(click(&mut app, host, "http://localhost:5/", false), Went::Block);
+}
+
+/// The tab column of a see-through window over a desktop that hides its text:
+/// a white window through macOS's material behind a dark theme, black behind
+/// a light one. From the default opacity up its text is the theme's own.
+#[cfg(native)]
+#[test]
+fn side_tabs_read_over_a_desktop_at_every_opacity() {
+	use stencil_ui::{
+		Preferences,
+		color::{Rgb8, Rgba8},
+		css::Property,
+		gfx::{Gpu, Renderer},
+	};
+
+	use super::Tern;
+	use crate::{
+		session::Session,
+		settings::{Settings, TabOrientation, ThemePref},
+	};
+
+	const SIZE: (u32, u32) = (900, 600);
+	let over = |top: Rgba8, desktop: u8| {
+		let a = f32::from(top.a()) / 255.0;
+		let [r, g, b] = top.rgb().0.map(|c| {
+			f32::from(c)
+				.mul_add(a, f32::from(desktop) * (1.0 - a))
+				.round() as u8
+		});
+		Rgb8::new(r, g, b)
+	};
+
+	let gpu = Gpu::new().expect("GPU");
+	let mut renderer = Renderer::new(&gpu);
+	let mut app = Tern::new(Session::new(
+		Settings { tabs: TabOrientation::Vertical, ..Settings::default() },
+		std::env::temp_dir(),
+		true,
+	));
+	stencil_kit::set_glass(&mut app.ui);
+	app.ui.set_viewport(SIZE.0 as f32, SIZE.1 as f32, 1.0);
+	app.render();
+
+	let mut now = 0.0;
+	for (appearance, desktop) in [(ThemePref::Dark, 167), (ThemePref::Light, 0)] {
+		app.session.set_appearance(appearance);
+		app.apply_theme(false);
+		for increase_contrast in [false, true] {
+			let preferences = app.ui.preferences();
+			app.ui
+				.set_preferences(Preferences { increase_contrast, ..preferences });
+			for opacity in [0, 35, 60, 100] {
+				app.session.settings.opacity = opacity;
+				super::picker::sync_style(&mut app);
+				for _ in 0..3 {
+					now += 500.0;
+					app.ui.update(now);
+				}
+				if opacity >= 60 && !increase_contrast {
+					let bar = app.ui.query_all("#sidebar").unwrap()[0];
+					let ink = app.ui.node(bar).style().computed.color(Property::Color);
+					let own = app.tint.expect("a theme").chrome.ink;
+					assert_eq!(ink.to_rgba8(), own.opaque(), "{appearance:?} at {opacity} %");
+				}
+				let clear = app.ui.canvas_color();
+				app.ui.scene(&gpu, &mut renderer);
+				let (scene, glyphs) = app.ui.last_frame();
+				let frame = renderer.render_to_image(&gpu, scene, glyphs, SIZE.0, SIZE.1, 1.0, clear);
+				// Quiet tabs read as marks do; more contrast makes all of it text.
+				let min = if increase_contrast { 4.4 } else { 3.0 };
+
+				let mut labels = app.ui.query_all("#sidebar .lbl").unwrap();
+				labels.retain(|&label| app.ui.rect(label).raw().w > 0.0);
+				assert!(labels.len() >= 2, "the session and its tab: {}", labels.len());
+				for label in labels {
+					let at = app.ui.rect(label).raw();
+					let beside = frame.pixel(at.x as u32 - 3, at.center().y as u32);
+					let ground = over(beside, desktop);
+					let ink = app.ui.node(label).style().computed.color(Property::Color);
+					let contrast = ink.to_rgba8().rgb().contrast(ground);
+					assert!(
+						contrast >= min,
+						"{appearance:?} at {opacity} %, more contrast {increase_contrast}: \
+						 {contrast:.2}:1 ({ink:?} on {ground:?})"
+					);
+				}
+			}
+		}
+	}
 }

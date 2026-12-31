@@ -14,6 +14,49 @@ pub struct Match {
 	pub hits:  Vec<usize>,
 }
 
+/// How much of a text a [`Match`] takes, the least first. Only letters and
+/// digits count as missed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+	/// Scattered hits.
+	Loose,
+	/// One run from inside a word, or several that each start one.
+	Run,
+	/// One run from the start of a word.
+	Word,
+	/// All of it.
+	Whole,
+}
+
+impl Match {
+	/// How much of `s`, the text it was found in, it takes.
+	pub fn fit(&self, s: &str) -> Fit {
+		let mut hits = self.hits.iter().peekable();
+		let (mut runs, mut in_run, mut on_starts, mut missed) = (0, false, true, false);
+		let mut before = None::<char>;
+		for (i, c) in s.chars().enumerate() {
+			if hits.next_if_eq(&&i).is_some() {
+				if !in_run {
+					runs += 1;
+					on_starts &= !(c.is_alphanumeric() && before.is_some_and(char::is_alphanumeric));
+				}
+				in_run = true;
+			} else if c.is_alphanumeric() {
+				in_run = false;
+				missed = true;
+			}
+			before = Some(c);
+		}
+		match (runs, on_starts) {
+			(0, _) => Fit::Loose,
+			_ if !missed => Fit::Whole,
+			(1, true) => Fit::Word,
+			(1, false) | (_, true) => Fit::Run,
+			_ => Fit::Loose,
+		}
+	}
+}
+
 /// [`fuzzy`] score of a hit right after the previous one.
 const RUN: f64 = 6.0;
 /// [`fuzzy`] score of any other hit.
@@ -197,10 +240,11 @@ const TIGHT: f64 = 4.5;
 
 /// [`fuzzy`] for long texts: commit subjects, pane titles, paths.
 ///
-/// A text containing `q` (case-insensitively) matches that run, scored as
-/// [`fuzzy`] scores consecutive hits there (a little lower the later it
-/// starts); otherwise only a [`fuzzy`] match of at least [`TIGHT`] per
-/// query char counts. An empty query matches everything with score 0.
+/// A text containing `q` (case-insensitively) matches that run, the first
+/// that starts a word if one does, scored as [`fuzzy`] scores consecutive
+/// hits there (a little lower the later it starts); otherwise only a
+/// [`fuzzy`] match of at least [`TIGHT`] per query char counts. An empty
+/// query matches everything with score 0.
 #[expect(clippy::cast_precision_loss, reason = "query lengths and offsets are tiny")]
 pub fn long_match(q: &str, s: &str) -> Option<Match> {
 	if q.is_empty() {
@@ -208,12 +252,18 @@ pub fn long_match(q: &str, s: &str) -> Option<Match> {
 	}
 	let qc: Vec<char> = q.chars().map(lower).collect();
 	let t: Vec<char> = s.chars().map(lower).collect();
-	if let Some(at) = t.windows(qc.len()).position(|w| w == qc.as_slice()) {
-		let start = if at == 0 || !t[at - 1].is_alphanumeric() {
-			START
+	let starts = |at: usize| at == 0 || !t[at - 1].is_alphanumeric();
+	let mut runs = t
+		.windows(qc.len())
+		.enumerate()
+		.filter_map(|(at, w)| (w == qc.as_slice()).then_some(at));
+	if let Some(first) = runs.next() {
+		let at = if starts(first) {
+			first
 		} else {
-			0.0
+			runs.find(|&at| starts(at)).unwrap_or(first)
 		};
+		let start = if starts(at) { START } else { 0.0 };
 		let score = HIT + start + RUN * (qc.len() - 1) as f64 - at as f64 * 0.01;
 		return Some(Match { score, hits: (at..at + qc.len()).collect() });
 	}
@@ -301,6 +351,21 @@ mod tests {
 	}
 
 	#[test]
+	fn a_match_takes_the_whole_text_a_word_or_a_run() {
+		let fit = |q, s| fuzzy(q, s).expect("matches").fit(s);
+		assert_eq!(fit("deploys", "Deploys"), Fit::Whole);
+		assert_eq!(fit("lobster", "🦞 Lobster"), Fit::Whole);
+		assert_eq!(fit("change theme", "Change theme…"), Fit::Whole);
+		assert_eq!(fit("dep", "deploys"), Fit::Word);
+		assert_eq!(fit("login", "feature/login"), Fit::Word);
+		assert_eq!(fit(".rs", "main.rs"), Fit::Word);
+		assert_eq!(fit("ploy", "deploys"), Fit::Run);
+		assert_eq!(fit("sw", "some-work"), Fit::Run);
+		assert_eq!(fit("dps", "deploys"), Fit::Loose);
+		assert_eq!(fit("", "deploys"), Fit::Loose);
+	}
+
+	#[test]
 	fn long_match_takes_the_contained_run_and_drops_scattered_hits() {
 		let m = long_match("theme", "teh thing theme").expect("contains the query");
 		assert_eq!(m.hits, [10, 11, 12, 13, 14]);
@@ -308,6 +373,11 @@ mod tests {
 		// per char before it.
 		let label = fuzzy("theme", "theme").expect("matches");
 		assert!((m.score - (label.score - 0.1)).abs() < 1e-9, "{}", m.score);
+		// A run that starts a word is taken over an earlier one that doesn't.
+		let hits = |q, s| long_match(q, s).expect("contains the query").hits;
+		assert_eq!(hits("test", "pytest tests/api"), [7, 8, 9, 10]);
+		assert_eq!(hits("deploy", "redeploy, then deploy"), [15, 16, 17, 18, 19, 20]);
+		assert_eq!(hits("test", "pytest latest"), [2, 3, 4, 5], "else the first");
 		let scattered = "CACHE: Secure natives cache with minimal changes";
 		assert!(fuzzy("theme", scattered).is_some());
 		assert_eq!(long_match("theme", scattered), None);
