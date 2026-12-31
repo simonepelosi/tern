@@ -436,11 +436,12 @@ pub fn parse_authorized_keys(text: &str) -> Vec<AuthorizedKey> {
 	sshkey::authorized_keys(text).filter(honorable).collect()
 }
 
-/// Whether every option on `entry` is honored: by construction
-/// ([`HARMLESS_OPTIONS`]), by [`verify`] ([`SkRequirement::OPTIONS`]) or
-/// through its [`Grant`] ([`AuthorizedKey::PORT_FORWARDING_OPTIONS`]).
+/// Whether `entry`'s key may log in: every option on it is honored, by
+/// construction ([`HARMLESS_OPTIONS`]), by [`verify`]
+/// ([`SkRequirement::OPTIONS`]) or through its [`Grant`]
+/// ([`AuthorizedKey::PORT_FORWARDING_OPTIONS`]).
 #[cfg(feature = "server")]
-fn honorable(entry: &AuthorizedKey) -> bool {
+pub fn honorable(entry: &AuthorizedKey) -> bool {
 	entry.options.iter().all(|opt| {
 		let name = opt.split('=').next().unwrap_or(opt).to_ascii_lowercase();
 		HARMLESS_OPTIONS.contains(&name.as_str())

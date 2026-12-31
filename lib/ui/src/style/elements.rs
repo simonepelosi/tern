@@ -8,7 +8,8 @@
 //! holds. Moving focus between two long chats activates a hundred subjects
 //! that select a few parts of their composers.
 
-use stencil_hash::HashMap;
+use indexmap::IndexSet;
+use stencil_hash::{FixedState, HashMap};
 
 use super::{MatchSig, value_hash};
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
 	css::{AttrOp, AttrSelector},
 };
 
-/// The fewest entries a list holds before growing drops its stale ones.
+/// The most entries a small carrier list checks at once.
 const COMPACT_AT: usize = 32;
 
 /// Elements by class and by tested attribute value, as of their last match
@@ -31,26 +32,111 @@ pub(super) struct ElementIndex {
 	peak:    usize,
 }
 
-/// The elements that carried one feature. Until the list next grows past its
-/// bound it may repeat an element and hold ones freed or without the feature
-/// by now: whoever reads it tests each.
-#[derive(Debug, Default)]
-struct Carriers {
-	elements: Vec<NodeId>,
-	bound:    usize,
+/// Candidates carrying one feature. Lookups must still test them: a candidate
+/// may have been freed or no longer carry the feature.
+#[derive(Debug)]
+pub(super) struct Carriers(CarrierList);
+
+#[derive(Debug)]
+enum CarrierList {
+	Small(Vec<NodeId>),
+	Large(Box<LargeCarriers>),
+}
+
+/// Deduplicates on insertion so pruning can advance a little at a time.
+#[derive(Debug)]
+struct LargeCarriers {
+	nodes: IndexSet<NodeId, FixedState>,
+	next:  usize,
+}
+
+impl Default for Carriers {
+	fn default() -> Self {
+		Self(CarrierList::Small(Vec::new()))
+	}
 }
 
 impl Carriers {
-	/// Adds `node`, first dropping what `carries` rejects when the list has
-	/// doubled since it last did.
-	fn push(&mut self, node: NodeId, carries: impl Fn(NodeId) -> bool) {
-		if self.elements.len() >= self.bound.max(COMPACT_AT) {
-			self.elements.sort_unstable();
-			self.elements.dedup();
-			self.elements.retain(|&e| carries(e));
-			self.bound = 2 * self.elements.len();
+	const EMPTY: &'static Self = &Self(CarrierList::Small(Vec::new()));
+
+	/// The number of candidates a lookup would test.
+	pub fn len(&self) -> usize {
+		match &self.0 {
+			CarrierList::Small(nodes) => nodes.len(),
+			CarrierList::Large(list) => list.nodes.len(),
 		}
-		self.elements.push(node);
+	}
+
+	/// Visits candidates without copying the list.
+	pub fn iter(&self) -> impl Iterator<Item = NodeId> + '_ {
+		let (small, large): (&[NodeId], _) = match &self.0 {
+			CarrierList::Small(nodes) => (nodes.as_slice(), None),
+			CarrierList::Large(list) => (&[], Some(list.nodes.iter())),
+		};
+		small.iter().chain(large.into_iter().flatten()).copied()
+	}
+
+	/// Adds `node`, spreading pruning of a large list over successive writes.
+	fn push(&mut self, node: NodeId, carries: impl Fn(NodeId) -> bool) {
+		match &mut self.0 {
+			CarrierList::Small(nodes) => {
+				if nodes.len() == COMPACT_AT {
+					nodes.sort_unstable();
+					nodes.dedup();
+					nodes.retain(|&e| carries(e));
+					if nodes.len() * 2 >= COMPACT_AT {
+						let mut indexed =
+							IndexSet::with_capacity_and_hasher(nodes.len() + 1, FixedState::default());
+						indexed.extend(nodes.iter().copied());
+						indexed.insert(node);
+						self.0 = CarrierList::Large(Box::new(LargeCarriers { nodes: indexed, next: 0 }));
+						return;
+					}
+				}
+				nodes.push(node);
+			},
+			CarrierList::Large(list) => {
+				// Check more than we can add so the cursor catches up with
+				// new entries and makes it back around to older ones.
+				for _ in 0..2 {
+					if list.next >= list.nodes.len() {
+						list.next = 0;
+					}
+					let Some(&candidate) = list.nodes.get_index(list.next) else {
+						break;
+					};
+					if carries(candidate) {
+						list.next += 1;
+					} else {
+						list.nodes.swap_remove_index(list.next);
+					}
+				}
+				list.nodes.insert(node);
+			},
+		}
+	}
+
+	/// Finds one carrier, discarding stale entries in its way. Sweeping the
+	/// value map need not visit the rest of a live bucket.
+	fn has_live(&mut self, carries: impl Fn(NodeId) -> bool) -> bool {
+		loop {
+			let last = match &self.0 {
+				CarrierList::Small(nodes) => nodes.last(),
+				CarrierList::Large(list) => list.nodes.last(),
+			};
+			let Some(&node) = last else { return false };
+			if carries(node) {
+				return true;
+			}
+			match &mut self.0 {
+				CarrierList::Small(nodes) => {
+					nodes.pop();
+				},
+				CarrierList::Large(list) => {
+					list.nodes.pop();
+				},
+			}
+		}
 	}
 }
 
@@ -66,21 +152,21 @@ impl Values {
 	/// carries any more when their number has doubled since it last did (a
 	/// counter's attribute takes ever new ones).
 	fn push(&mut self, node: NodeId, value: &str, carries: impl Fn(NodeId, u64) -> bool) {
-		if !self.by_value.contains_key(value) {
-			if self.by_value.len() >= self.bound.max(COMPACT_AT) {
-				self.by_value.retain(|value, carriers| {
-					let hash = value_hash(value);
-					carriers.elements.retain(|&e| carries(e, hash));
-					!carriers.elements.is_empty()
-				});
-				self.bound = 2 * self.by_value.len();
-			}
-			self.by_value.insert(value.into(), Carriers::default());
-		}
 		if let Some(carriers) = self.by_value.get_mut(value) {
 			let hash = value_hash(value);
 			carriers.push(node, |e| carries(e, hash));
+			return;
 		}
+		if self.by_value.len() >= self.bound.max(COMPACT_AT) {
+			self.by_value.retain(|value, carriers| {
+				let hash = value_hash(value);
+				carriers.has_live(|e| carries(e, hash))
+			});
+			self.bound = 2 * self.by_value.len();
+		}
+		self
+			.by_value
+			.insert(value.into(), Carriers(CarrierList::Small(vec![node])));
 	}
 }
 
@@ -149,23 +235,15 @@ impl ElementIndex {
 	}
 
 	/// The elements that may carry `class`.
-	pub fn class(&self, class: Atom) -> &[NodeId] {
-		self
-			.classes
-			.get(&class)
-			.map_or_default(|c| c.elements.as_slice())
+	pub fn class(&self, class: Atom) -> &Carriers {
+		self.classes.get(&class).unwrap_or(Carriers::EMPTY)
 	}
 
 	/// The elements whose attribute `name` may be `value`; `None` when the
 	/// index does not hold the attribute.
-	pub fn value(&self, name: Atom, value: &str) -> Option<&[NodeId]> {
+	pub fn value(&self, name: Atom, value: &str) -> Option<&Carriers> {
 		let values = self.attrs.get(&name)?;
-		Some(
-			values
-				.by_value
-				.get(value)
-				.map_or_default(|c| c.elements.as_slice()),
-		)
+		Some(values.by_value.get(value).unwrap_or(Carriers::EMPTY))
 	}
 
 	/// Adds to `out` the lists of the elements whose attribute `name` may
@@ -175,7 +253,7 @@ impl ElementIndex {
 		&'a self,
 		name: Atom,
 		selector: &AttrSelector,
-		out: &mut impl Extend<&'a [NodeId]>,
+		out: &mut impl Extend<&'a Carriers>,
 	) -> bool {
 		if selector.op == AttrOp::Equals && !selector.case_insensitive {
 			let list = self.value(name, &selector.value);
@@ -190,7 +268,7 @@ impl ElementIndex {
 				.by_value
 				.iter()
 				.filter(|(value, _)| selector.matches(Some(value)))
-				.map(|(_, c)| c.elements.as_slice()),
+				.map(|(_, carriers)| carriers),
 		);
 		true
 	}
@@ -199,4 +277,76 @@ impl ElementIndex {
 /// Whether `test` holds of what live element `node` last matched with.
 fn signed(nodes: &Nodes, node: NodeId, test: impl FnOnce(&MatchSig) -> bool) -> bool {
 	nodes.get(node).is_some_and(|n| test(&n.style.cache.sig))
+}
+
+#[cfg(test)]
+mod tests {
+	use std::cell::Cell;
+
+	use super::*;
+	use crate::{Document, Tag};
+
+	#[test]
+	fn filing_attribute_values_does_not_rescan_a_live_bucket() {
+		const SHARED: &str = "shared";
+		const STABLE: usize = 4096;
+		const CHANGES: usize = 128;
+
+		let mut doc = Document::new();
+		let mut values = Values::default();
+		let checks = Cell::new(0);
+		let mut peak = 0;
+		for _ in 0..STABLE {
+			checks.set(0);
+			values.push(doc.create(Tag::Div), SHARED, |_, _| {
+				checks.update(|n| n + 1);
+				true
+			});
+			peak = peak.max(checks.get());
+		}
+
+		let changing = doc.create(Tag::Div);
+		let mut last = value_hash(SHARED);
+		values.push(changing, SHARED, |_, _| true);
+		checks.set(0);
+		for n in 0..CHANGES {
+			let value = n.to_string();
+			values.push(changing, &value, |id, hash| {
+				checks.update(|n| n + 1);
+				id != changing || hash == last
+			});
+			last = value_hash(&value);
+		}
+		assert!(
+			peak <= 64 && checks.get() <= 4 * CHANGES,
+			"one append checked {peak} carriers; {CHANGES} value changes checked {}",
+			checks.get()
+		);
+		assert!(!values.by_value.contains_key("0"), "retired values were not reclaimed");
+		assert_eq!(
+			values.by_value[SHARED]
+				.iter()
+				.filter(|&id| id != changing)
+				.count(),
+			STABLE
+		);
+		let current = (CHANGES - 1).to_string();
+		assert!(values.by_value[current.as_str()].iter().eq([changing]));
+
+		// Moving back to a popular value cannot leave repeated candidates,
+		// even when the pruning cursor has not caught the previous filing.
+		for _ in 0..CHANGES {
+			values.push(changing, SHARED, |id, hash| id != changing || hash == last);
+			last = value_hash(SHARED);
+			values.push(changing, &current, |id, hash| id != changing || hash == last);
+			last = value_hash(&current);
+		}
+		assert_eq!(
+			values.by_value[SHARED]
+				.iter()
+				.filter(|&id| id == changing)
+				.count(),
+			1
+		);
+	}
 }

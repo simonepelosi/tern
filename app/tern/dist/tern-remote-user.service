@@ -1,7 +1,8 @@
 # Tern's remote service for one user (root included): serves this user's own
 # session daemon over QUIC (UDP 8376, and Stencil's relay, my.omp.sh, for
 # clients that reach it by endpoint id where UDP 8376 is not reachable).
-# Keys in ~/.ssh/authorized_keys log in as this user; nobody else can.
+# Keys in ~/.ssh/authorized_keys and paired devices log in as this user;
+# nobody else can.
 # Written by `tern remote install --user` into the user's systemd
 # directory; `loginctl enable-linger` starts it at boot without a login.
 [Unit]

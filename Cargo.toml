@@ -1360,10 +1360,13 @@ rustflags = ["-Zlocation-detail=none", "--cfg=stencil_shipping", "-Zthreads=8"]
 # it from the sent packets, crashing `tern-remote`: the restored data counts
 # it lost. The pacer held the second datagram of a ClientHello with a
 # post-quantum key share, and each later one of the server's flight, 5 ms back
-# for want of an RTT sample: the handshake is not paced. The changes are also
-# kept as vendor/noq-proto.patch, to reapply on an upgrade; drop it once
-# upstream marks an idle sender app-limited on every ACK, reconciles restored
-# path data and sends its initial window unpaced.
+# for want of an RTT sample: the handshake is not paced. A server refusing
+# such a two-datagram ClientHello (no shared ALPN) sent no CONNECTION_CLOSE on
+# the unvalidated path, so the dialer hung until its idle timeout: backported
+# from upstream #943 (noq-proto 1.7.0). The changes are also kept as
+# vendor/noq-proto.patch, to reapply on an upgrade; drop it once upstream
+# marks an idle sender app-limited on every ACK, reconciles restored path data
+# and sends its initial window unpaced.
 # mio 1.2.4 with `// stencil patch:` fixes on Windows: a socket whose
 # `IOCTL_AFD_POLL` the kernel had no resources to start
 # (ERROR_NO_SYSTEM_RESOURCES under nonpaged pool pressure) failed the whole

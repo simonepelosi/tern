@@ -397,6 +397,73 @@ fn widget_styles_follow_the_renderer_through_focus_and_reload() {
 	check(&app, "sample", "v1", red);
 }
 
+/// Regression: the files a `tern.css` sheet names were looked up on the UI
+/// thread, so a disk slow to answer froze the window. The sheet waits for them
+/// instead: a new one styles what needs no file meanwhile, in its place in the
+/// cascade, and a replaced one stays until its successor is ready.
+#[cfg(desktop)]
+#[test]
+fn a_plugin_sheet_waits_for_the_files_it_names_off_the_window_thread() {
+	let (mut app, dir) = probe_window(
+		r##"
+		local tern = require("tern")
+		local function sheet(id, name, source)
+			tern.command({id = id, title = id, run = function() tern.css(name, source) end})
+		end
+		sheet("one", "art", ".a{color:red;background-image:url(one.svg)}")
+		sheet("two", "art", ".a{color:lime;background-image:url(two.svg)}")
+		sheet("none", "art", ".a{filter:url(#f)}")
+		sheet("later", "later", ".a{color:blue}")
+		"##,
+	);
+	let package = dir.path().join("probe");
+	for file in ["one.svg", "two.svg"] {
+		std::fs::write(package.join(file), "<svg/>").unwrap();
+	}
+	let run = |app: &mut super::Tern, id: &str| {
+		assert!(crate::plugins::run_action(app, &format!("plugin.probe.{id}")));
+	};
+	let sheets = |app: &super::Tern| -> Vec<(String, String)> {
+		app.ui
+			.sheets()
+			.iter()
+			.filter_map(|s| {
+				Some((s.name.strip_prefix("plugin:local:probe:")?.to_owned(), s.source.to_owned()))
+			})
+			.collect()
+	};
+
+	run(&mut app, "one");
+	let now = sheets(&app);
+	assert!(
+		now[0].1.contains("color:red") && !now[0].1.contains("one.svg"),
+		"the handler's call looked the file up itself: {now:?}"
+	);
+	run(&mut app, "later");
+	land_reload(&mut app);
+	let now = sheets(&app);
+	assert_eq!(now.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["art", "later"]);
+	assert!(now[0].1.contains("one.svg"), "{now:?}");
+
+	run(&mut app, "two");
+	assert_eq!(sheets(&app), now, "the sheet in place stays until the next is ready");
+	// Replaced again, maybe before its files are found: the last one wins.
+	run(&mut app, "one");
+	run(&mut app, "two");
+	land_reload(&mut app);
+	let now = sheets(&app);
+	assert!(now[0].1.contains("color:lime") && now[0].1.contains("two.svg"), "{now:?}");
+
+	// One that names no file is in place at once, and the lookup it overtook
+	// never lands on it.
+	run(&mut app, "one");
+	run(&mut app, "none");
+	assert_eq!(sheets(&app)[0].1, ".a{filter:url(#f)}");
+	assert!(!app.plugins.reading());
+	app.deliver_services();
+	assert_eq!(sheets(&app)[0].1, ".a{filter:url(#f)}");
+}
+
 /// What a headless frame does to the plugins at app time `ms`: moves their
 /// clock, runs the document's timers and delivers what the services
 /// published. It never polls the plugins itself, so only a poll the window

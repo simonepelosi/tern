@@ -14,10 +14,10 @@
 //! ([`network_addrs`]), saves the host by its endpoint id and connects with
 //! the secret in its hello, by whichever of those ways answers first. The
 //! user's own service ([`admit`]) takes the offer off the file — once, and
-//! only before it expires — and appends the first offered key, which must
-//! be an Ed25519 one, to the user's `authorized_keys` ([`authorize`]); the
-//! usual challenge follows, so the phone still proves it holds that key,
-//! and later connections need no secret.
+//! only before it expires — and adds the first offered key, which must be
+//! an Ed25519 one, to the service's paired keys ([`UserKeys::pair`]), which
+//! an SSH server does not read; the usual challenge follows, so the phone
+//! still proves it holds that key, and later connections need no secret.
 
 use std::net::SocketAddr;
 #[cfg(desktop)]
@@ -36,7 +36,7 @@ use stencil_net::{Interfaces, Network, NodeKey};
 use stencil_sshkey::{self as sshkey, PublicKey};
 
 #[cfg(desktop)]
-use super::HOST_KEYS;
+use super::{HOST_KEYS, user_keys::UserKeys};
 use super::{HostSpec, spec};
 
 /// The link's scheme (declared in the app's `Info.plist`s).
@@ -384,8 +384,8 @@ fn private(file: &std::fs::File) -> io::Result<bool> {
 	Ok(file.metadata()?.is_file() && stencil_os::fs::owned_by_me(file)?)
 }
 
-/// How long [`rewrite`] waits for another holder of the offers lock
-/// (briefly in tests, which hold it on purpose).
+/// How long [`lock`] waits for another holder (briefly in tests, which hold
+/// a lock on purpose).
 #[cfg(desktop)]
 const LOCK_WAIT: std::time::Duration = if cfg!(test) {
 	std::time::Duration::from_millis(200)
@@ -393,14 +393,17 @@ const LOCK_WAIT: std::time::Duration = if cfg!(test) {
 	std::time::Duration::from_secs(2)
 };
 
-/// Rewrites the offers file in `dir` with what `change` makes of its
-/// live offers (expired ones dropped first), holding the lock beside it
-/// throughout; returns what `change` returned.
+/// Locks the file `name` in `dir` (made if missing) for a change to it,
+/// against other threads and processes, until the returned file is dropped.
+/// The lock is on a file beside it, so readers never wait.
+///
+/// # Errors
+/// When another holder keeps it for [`LOCK_WAIT`], or it cannot be made.
 #[cfg(desktop)]
-fn rewrite<T>(dir: &Path, now: i64, change: impl FnOnce(&mut Vec<Entry>) -> T) -> io::Result<T> {
+pub(super) fn lock(dir: &Path, name: &str) -> io::Result<std::fs::File> {
 	use stencil_os::fs::{open_no_follow, private_files};
 	stencil_os::fs::private_dirs().recursive(true).create(dir)?;
-	let path = dir.join(format!(".{OFFERS}.lock"));
+	let path = dir.join(format!(".{name}.lock"));
 	let lock = open_no_follow(
 		&path,
 		private_files()
@@ -412,7 +415,7 @@ fn rewrite<T>(dir: &Path, now: i64, change: impl FnOnce(&mut Vec<Entry>) -> T) -
 	let deadline = std::time::Instant::now() + LOCK_WAIT;
 	loop {
 		match lock.try_lock() {
-			Ok(()) => break,
+			Ok(()) => return Ok(lock),
 			Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
 				std::thread::sleep(std::time::Duration::from_millis(20));
 			},
@@ -430,6 +433,15 @@ fn rewrite<T>(dir: &Path, now: i64, change: impl FnOnce(&mut Vec<Entry>) -> T) -
 			},
 		}
 	}
+}
+
+/// Rewrites the offers file in `dir` with what `change` makes of its
+/// live offers (expired ones dropped first), holding its lock throughout;
+/// returns what `change` returned.
+#[cfg(desktop)]
+fn rewrite<T>(dir: &Path, now: i64, change: impl FnOnce(&mut Vec<Entry>) -> T) -> io::Result<T> {
+	use stencil_os::fs::{open_no_follow, private_files};
+	let _held = lock(dir, OFFERS)?;
 	let mut live: Vec<Entry> = read(dir).into_iter().filter(|e| e.expires > now).collect();
 	let out = change(&mut live);
 	let text = live.iter().fold(String::new(), |mut text, e| {
@@ -448,7 +460,6 @@ fn rewrite<T>(dir: &Path, now: i64, change: impl FnOnce(&mut Vec<Entry>) -> T) -
 	if written.is_err() {
 		let _ = std::fs::remove_file(&tmp);
 	}
-	drop(lock);
 	written.map(|()| out)
 }
 
@@ -535,16 +546,16 @@ pub(super) enum PairError {
 	/// No live offer has that secret: expired, used, revoked or never made.
 	#[error("{}", stencil_i18n::tr!("daemon.remote_pair.no_live_pairing_offer_has_code"))]
 	NoOffer,
-	/// The offers file or `authorized_keys` could not be written.
+	/// The offers file or the paired keys could not be written.
 	#[error("{0}")]
 	Io(#[from] io::Error),
 }
 
 /// A pairing hello's secret and keys, at a user's own service whose state
 /// is in `dir`: consumes the offer, then authorizes `key` (the first
-/// offered, an Ed25519 one) in `authorized`, commented with the day
-/// `today`. Returns the key now authorized and whether it was added (it
-/// may have been listed already). Blocks.
+/// offered, an Ed25519 one) in `keys`, commented with the day `today`.
+/// Returns the key and whether it was added (it may have been listed
+/// already). Blocks.
 ///
 /// # Errors
 /// [`PairError`].
@@ -553,7 +564,7 @@ pub(super) fn admit(
 	dir: &Path,
 	secret: &str,
 	key: Option<&str>,
-	authorized: &Path,
+	keys: &UserKeys,
 	now: i64,
 	today: &str,
 ) -> Result<(PublicKey, bool), PairError> {
@@ -565,50 +576,8 @@ pub(super) fn admit(
 	if !consume(dir, secret, now)? {
 		return Err(PairError::NoOffer);
 	}
-	let added = authorize(authorized, &key, today)?;
+	let added = keys.pair(&key, today)?;
 	Ok((key, added))
-}
-
-/// Appends `key` to the `authorized_keys` at `path` as `ssh-ed25519 …
-/// tern-paired <today>` unless it lists that key already (whatever the
-/// comment or options); returns whether it appended. Creates the file
-/// (0600 on Unix) and its directory (0700) when missing.
-///
-/// # Errors
-/// Not an Ed25519 key ([`io::ErrorKind::InvalidInput`]), or the file
-/// cannot be read or written.
-#[cfg(desktop)]
-pub(super) fn authorize(path: &Path, key: &PublicKey, today: &str) -> io::Result<bool> {
-	use stencil_os::fs::{open_no_follow, private_files};
-	if !matches!(key.key(), sshkey::Key::Ed25519(_)) {
-		return Err(io::Error::new(
-			io::ErrorKind::InvalidInput,
-			format!("{} is not an ssh-ed25519 key", key.algorithm()),
-		));
-	}
-	let existing = match std::fs::read_to_string(path) {
-		Ok(text) => text,
-		Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-		Err(error) => return Err(error),
-	};
-	if sshkey::authorized_keys(&existing).any(|entry| entry.key.blob() == key.blob()) {
-		return Ok(false);
-	}
-	if let Some(dir) = path.parent().filter(|d| !d.is_empty()) {
-		stencil_os::fs::private_dirs().recursive(true).create(dir)?;
-	}
-	let mut line = String::new();
-	if !existing.is_empty() && !existing.ends_with('\n') {
-		line.push('\n');
-	}
-	let mut entry = key.clone();
-	entry.set_comment(format!("tern-paired {today}"));
-	line.push_str(&entry.to_openssh());
-	line.push('\n');
-	let mut file = open_no_follow(path, private_files().append(true).create(true))?;
-	file.write_all(line.as_bytes())?;
-	file.sync_all()?;
-	Ok(true)
 }
 
 /// The directory this user's own service keeps its state in (the host key,
@@ -975,48 +944,26 @@ mod tests {
 
 	#[cfg(desktop)]
 	#[test]
-	fn authorizing_appends_an_ed25519_key_once_and_refuses_others() {
+	fn an_offer_admits_one_ed25519_key_and_no_other_kind_spends_it() {
 		let dir = tempfile::tempdir().expect("tmp");
-		let path = dir.path().join(".ssh/authorized_keys");
-		let phone = stencil_sshkey::PrivateKey::ed25519("tern@iphone").expect("key");
-		assert!(authorize(&path, phone.public(), "2026-10-12").expect("first"));
-		assert!(!authorize(&path, phone.public(), "2026-10-13").expect("again"), "idempotent");
-		let text = std::fs::read_to_string(&path).expect("read");
-		assert_eq!(text.lines().count(), 1);
-		assert!(text.ends_with(" tern-paired 2026-10-12\n"), "{text}");
-		assert!(
-			stencil_sshkey::authorized_keys(&text).any(|e| e.key.blob() == phone.public().blob())
-		);
-		// A file without a final newline keeps its last line whole.
-		let laptop = stencil_sshkey::PrivateKey::ed25519("me@laptop").expect("key");
-		std::fs::write(&path, laptop.public().to_openssh()).expect("write");
-		assert!(authorize(&path, phone.public(), "2026-10-12").expect("append"));
-		assert_eq!(
-			std::fs::read_to_string(&path)
-				.expect("read")
-				.lines()
-				.count(),
-			2
-		);
-		// Not Ed25519: refused, at the service too (before the offer is
-		// spent).
+		let offers = dir.path().join("state");
+		let keys = UserKeys::new(None, dir.path(), Some(&offers));
 		let mut blob = Vec::new();
 		stencil_sshkey::put_string(&mut blob, b"ssh-dss");
 		stencil_sshkey::put_string(&mut blob, b"not a key Tern takes");
 		let dsa = PublicKey::from_blob(&blob).expect("key");
-		assert!(authorize(&path, &dsa, "2026-10-12").is_err());
-		let offers = dir.path().join("state");
+		assert!(keys.pair(&dsa, "2026-10-12").is_err());
 		let offer = mint(&offers, 100).expect("mint");
-		let refused = admit(&offers, &offer.secret, Some(&dsa.to_openssh()), &path, 100, "d");
+		let refused = admit(&offers, &offer.secret, Some(&dsa.to_openssh()), &keys, 100, "d");
 		assert!(matches!(refused, Err(PairError::NotEd25519(_))), "{refused:?}");
 		assert!(pending(&offers, &offer.id, 100), "the code is still good");
 		let other = stencil_sshkey::PrivateKey::ed25519("").expect("key");
 		let line = other.public().to_openssh();
 		let (key, added) =
-			admit(&offers, &offer.secret, Some(&line), &path, 101, "2026-10-12").expect("admit");
+			admit(&offers, &offer.secret, Some(&line), &keys, 101, "2026-10-12").expect("admit");
 		assert!(added && key.blob() == other.public().blob());
 		assert!(matches!(
-			admit(&offers, &offer.secret, Some(&line), &path, 102, "2026-10-12"),
+			admit(&offers, &offer.secret, Some(&line), &keys, 102, "2026-10-12"),
 			Err(PairError::NoOffer)
 		));
 	}

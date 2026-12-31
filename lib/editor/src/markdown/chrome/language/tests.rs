@@ -1,21 +1,26 @@
 //! The language chip in a mounted editor: the menu opens on the chip,
 //! inside the pane, and choosing rewrites only the fence's info.
 
-use stencil_ui::Key;
+use stencil_ui::{Key, gfx::Rect};
 
 use super::{LANGS, choose};
 use crate::markdown::tests::{App, app, frame};
 
 const DOC: &str = "Code:\n\n```rust title=\"a.rs\"\nfn main() {}\n```\n\nAfter.\n";
 
-/// Clicks the chip of the code block at `pos`.
-fn click_chip(app: &mut App, pos: usize) {
-	let r = app.with(|md, ui, _| {
+/// Where the chip of the code block at `pos` is drawn.
+fn chip_rect(app: &mut App, pos: usize) -> Rect {
+	app.with(|md, ui, _| {
 		let dom = md.editor.view().node_dom(pos).expect("drawn");
 		let head = ui.children(dom).first().copied().expect("head");
 		let chip = ui.children(head).first().copied().expect("label");
 		ui.rect_now(chip).raw()
-	});
+	})
+}
+
+/// Clicks the chip of the code block at `pos`.
+fn click_chip(app: &mut App, pos: usize) {
+	let r = chip_rect(app, pos);
 	app.click(r.x + r.w / 2.0, r.y + r.h / 2.0);
 	frame(app, 50.0);
 	// The menu takes the focus once the press is done.
@@ -50,7 +55,10 @@ fn choosing_a_language_rewrites_only_the_fence_info() {
 }
 
 /// The menu was placed at its capped height, then grew to the whole room
-/// above the chip: over the block and past the pane's foot.
+/// above the chip: over the block and past the pane's foot. The block is
+/// drawn again before the menu is placed, as when its highlights land then:
+/// the menu was left where it was made, below the text, and revealing its
+/// row scrolled the document, which closed it.
 #[test]
 fn the_menu_of_a_block_near_the_foot_opens_above_it_inside_the_pane() {
 	let filler = "Text.\n\n".repeat(16);
@@ -59,7 +67,16 @@ fn the_menu_of_a_block_near_the_foot_opens_above_it_inside_the_pane() {
 		let doc = &md.editor.state().doc;
 		(0..16).map(|i| doc.child(i).node_size()).sum()
 	});
-	click_chip(&mut app, pos);
+	let r = chip_rect(&mut app, pos);
+	app.click(r.x + r.w / 2.0, r.y + r.h / 2.0);
+	app.with(|md, ui, _| {
+		let hooks = crate::markdown::hooks(ui, md.root);
+		md.editor
+			.view_mut()
+			.redraw(ui, pos, &mut md.kit.views(&hooks));
+	});
+	frame(&mut app, 50.0);
+	app.ui.run_callbacks();
 	frame(&mut app, 66.0);
 	app.with(|md, ui, _| {
 		let menu = md

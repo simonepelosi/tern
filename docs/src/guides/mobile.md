@@ -39,8 +39,48 @@ running there (`tern remote serve --user`, or `tern remote install --user`).
 
 The code carries the computer's host key, so the phone trusts that computer
 without asking, and its addresses on each private network it is on; the
-phone connects by whichever answers first. Pairing adds the phone's key to
-your `authorized_keys`, so later connections need no code.
+phone connects by whichever answers first. Pairing remembers the phone's
+key, so later connections need no code. The key lets the phone in to Tern,
+not to an SSH server on the computer.
+
+### Removing a phone
+
+On the computer, delete the phone's line from `paired_keys` in the state
+directory of your remote service. That is the directory its `--state-dir`
+names, else `TERN_REMOTE_DIR` in its environment, else Tern's config folder:
+
+| Computer | Default file |
+| --- | --- |
+| macOS | `~/Library/Application Support/Tern/paired_keys` |
+| Linux | `~/.config/tern/paired_keys` |
+| Windows | `%APPDATA%\Tern\paired_keys` |
+
+Each line ends with the day the phone was paired. A phone paired by an older
+Tern has its line in `~/.ssh/authorized_keys` instead, or in both files if
+you paired it again since: delete it from both.
+
+### Phones paired by an older Tern
+
+Tern used to add a phone's key to `~/.ssh/authorized_keys`, which also lets
+it log in to an SSH server on the computer. Those phones still connect. To
+keep one out of SSH:
+
+1. Update Tern on the computer.
+2. Delete the phone's line, which ends in `tern-paired` and a date, from
+   `~/.ssh/authorized_keys`.
+3. Pair the phone again. It cannot connect until you do.
+
+Keep that order for a line you gave options, such as `no-port-forwarding`:
+while it is there, it decides what the phone may do, and pairing again adds
+nothing. The options do not carry over to `paired_keys`; you can put them on
+the phone's new line there.
+
+`tern remote doctor --host` says how many such lines are left. If you go back
+to an older Tern afterwards, pair the phone once more: it does not read
+`paired_keys`.
+
+A service started with `--authorized-keys FILE` reads only that file, and
+pairing adds to it.
 
 ## Adding a host by address
 

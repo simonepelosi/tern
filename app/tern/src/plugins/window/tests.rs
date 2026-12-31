@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use tern_plugins::manifest;
 
 use super::*;

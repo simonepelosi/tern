@@ -1164,7 +1164,8 @@ impl Daemon {
 		let Some(p) = self.panes.get(&pane) else {
 			return Some("no such pane");
 		};
-		let surfaces = p.term.screen().surfaces();
+		let screen = p.term.screen();
+		let surfaces = screen.surfaces();
 		let inline = surfaces.active_inline();
 		let blocked = [
 			(!p.sleep.is_awake(), "it sleeps or is changing"),
@@ -1193,12 +1194,17 @@ impl Daemon {
 		}
 		let idle = [
 			(
-				p.term
-					.screen()
+				screen
 					.status()
 					.current()
 					.is_some_and(|record| record.state.under_way()),
 				"its program works",
+			),
+			(
+				screen
+					.keep_awake_until_ms()
+					.is_some_and(|due| state::unix_now_ms() <= due.get()),
+				"its program has scheduled work",
 			),
 			(
 				matches!(p.attention.state(), AttentionState::Working | AttentionState::Waiting)

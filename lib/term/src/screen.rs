@@ -41,6 +41,7 @@ mod url;
 
 use std::{
 	collections::VecDeque,
+	num::NonZeroU64,
 	path::PathBuf,
 	sync::atomic::{AtomicU16, AtomicU64, Ordering},
 };
@@ -687,30 +688,33 @@ struct ShellState {
 /// visibility.
 struct HostState {
 	/// The window's visibility, for ?2033 and DSR `? 998 n`.
-	visibility:     Visibility,
+	visibility:          Visibility,
 	/// Desktop notifications (OSC 9/99/777).
-	notifications:  Notifications,
+	notifications:       Notifications,
 	/// The notification capabilities advertised to programs.
-	notify_support: NotifySupport,
+	notify_support:      NotifySupport,
 	/// What the program says it is doing (OSC 7501).
-	status:         Records,
+	status:              Records,
+	/// When the live program next needs to run (OSC 7578); not saved in
+	/// snapshots.
+	keep_awake_until_ms: Option<NonZeroU64>,
 	/// OSC 7577 program resume authentication state (never cleared by resets
 	/// or prompt marks, and never serialized into snapshots).
-	resume:         crate::resume::Verifier,
+	resume:              crate::resume::Verifier,
 	/// OSC 52/5522 clipboard state.
-	clipboard:      Clipboard,
+	clipboard:           Clipboard,
 	/// OSC 22 pointer stacks, main (0) then alternate (1); the protocol
 	/// keeps the two screens separate.
-	pointers:       [PointerStack; 2],
+	pointers:            [PointerStack; 2],
 	/// OS drag and drop (OSC 72).
-	dnd:            Dnd,
+	dnd:                 Dnd,
 	/// OSC 5113 file transfers.
-	transfers:      Transfers,
+	transfers:           Transfers,
 	/// `kitten ssh`'s requests, for the terminal that owns the program's
 	/// pseudoterminal to answer ([`crate::kitten`]), oldest first.
-	kittens:        Vec<crate::kitten::Request>,
+	kittens:             Vec<crate::kitten::Request>,
 	/// A `tmux -CC` client in control mode (`screen/dcs.rs`).
-	tmux:           dcs::TmuxState,
+	tmux:                dcs::TmuxState,
 }
 
 /// Kitty graphics: both buffers' images and placements and their layout
@@ -903,6 +907,7 @@ impl Screen {
 				notifications: Notifications::new(),
 				notify_support: NotifySupport::default(),
 				status: Records::default(),
+				keep_awake_until_ms: None,
 				resume: crate::resume::Verifier::default(),
 				clipboard,
 				pointers: [PointerStack::new(), PointerStack::new()],

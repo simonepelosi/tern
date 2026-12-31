@@ -16,10 +16,10 @@
 //! "Plugin <name>: <hook> failed" with the error's first line.
 
 use std::{
+	borrow::Cow,
 	cell::RefCell,
 	collections::{BTreeMap, HashMap, VecDeque},
 	hash::Hash,
-	path::PathBuf,
 	rc::{Rc, Weak},
 	time::{Duration, Instant},
 };
@@ -63,9 +63,11 @@ pub mod carly;
 mod mounts;
 mod reads;
 mod secrets;
+mod sheets;
 mod tools;
 
 use reads::{Asked, Found, Half, Job, Reading};
+use sheets::Lookups;
 
 /// The budget of a chrome formatter or an `available` check.
 const FORMATTER: Duration = Duration::from_millis(4);
@@ -319,8 +321,8 @@ struct WindowPlugin {
 	skip:           usize,
 	/// Its VM.
 	vm:             Vm,
-	/// Its package directory (its sheets' `url()`s resolve there).
-	dir:            PathBuf,
+	/// Its `tern.css` sheets waiting for the files they name.
+	lookups:        Lookups,
 	/// The revision of its widget sheet, carried by its rendered widgets.
 	style_revision: Option<u64>,
 	/// What its entry registered.
@@ -508,9 +510,10 @@ impl Window {
 		self.contrib.formatters
 	}
 
-	/// Whether a reload still waits for its packages to be read.
-	pub const fn reading(&self) -> bool {
-		self.host.reading.is_some()
+	/// Whether a reload still waits for its packages to be read, or a
+	/// `tern.css` sheet for the files it names.
+	pub fn reading(&self) -> bool {
+		self.host.reading.is_some() || self.registry.plugins.iter().any(|p| !p.lookups.is_empty())
 	}
 
 	/// Whether the window settled and `window_start` ran.
@@ -856,7 +859,7 @@ impl WindowPlugin {
 		let handlers = Rc::new(RefCell::new(Handlers::default()));
 		let entries: Rc<[String]> = package.ui.iter().map(|b| b.name.clone()).collect();
 		mounts::install(&vm, &handlers, wake.clone(), entries).map_err(|e| e.to_string())?;
-		install(&vm, &handlers, wake).map_err(|e| e.to_string())?;
+		install(&vm, &handlers, wake.clone()).map_err(|e| e.to_string())?;
 		let mut icons = tern_surface::icons::PackageIcons::default();
 		icons.set(
 			package
@@ -869,7 +872,7 @@ impl WindowPlugin {
 			pending: Default::default(),
 			skip: 0,
 			vm,
-			dir: package.dir.clone(),
+			lookups: Lookups::new(package.id(), package.dir.clone(), wake),
 			style_revision: widget::style_revision(&package.widget_css),
 			handlers,
 			ui: package.ui.iter().cloned().map(Rc::new).collect(),
@@ -1764,22 +1767,41 @@ fn schedule_poll(app: &mut Tern) {
 	}
 }
 
-/// Installs the sheets plugins added with `tern.css` and, when they
-/// registered rows, binds or formatters, reads them (and the keymap
-/// follows); a registration or `tern.chrome.refresh` drops the formatters'
-/// caches and asks for a chrome redraw.
+/// Installs the sheets plugins added with `tern.css` (one that names files
+/// once a worker found them, [`Lookups`]) and, when they registered rows, binds
+/// or formatters, reads them (and the keymap follows); a registration or
+/// `tern.chrome.refresh` drops the formatters' caches and asks for a chrome
+/// redraw.
 fn settle(app: &mut Tern) {
 	carly::poll(&app.plugins);
 	let Registry { plugins, sheets, .. } = &mut app.plugins.registry;
 	let (mut changed, mut refresh) = (false, false);
-	for p in plugins.iter() {
+	for p in plugins.iter_mut() {
+		let id = p.vm.id();
+		let full = |name: &str| format!("plugin:local:{id}:{name}");
+		// Before the sheets added since, which replace them.
+		for (name, source) in p.lookups.landed() {
+			install_sheet(&mut app.ui, sheets, &full(&name), &source);
+		}
 		let mut h = p.handlers.borrow_mut();
 		changed |= h.changed;
 		refresh |= std::mem::take(&mut h.refresh);
 		for (name, source) in h.sheets.drain(..) {
-			let id = p.vm.id();
-			let source = super::css::resolve_urls(&source, id, Some(&p.dir));
-			install_sheet(&mut app.ui, sheets, &format!("plugin:local:{id}:{name}"), &source);
+			let sheet = full(&name);
+			match super::css::without_files(&source) {
+				Cow::Borrowed(source) => {
+					p.lookups.cancel(&name);
+					install_sheet(&mut app.ui, sheets, &sheet, source);
+				},
+				Cow::Owned(bare) => {
+					// A new one takes its place in the cascade now; one in place
+					// stays until its successor is ready.
+					if !sheets.contains(&sheet) {
+						install_sheet(&mut app.ui, sheets, &sheet, &bare);
+					}
+					p.lookups.start(name, source);
+				},
+			}
 		}
 	}
 	if refresh {
@@ -2065,17 +2087,12 @@ fn start_package(
 			&half.styles,
 		);
 	}
-	if let Some(sheet) = super::css::widget_styles(
-		&package.widget_css,
-		id,
-		crate::session::hosts::LOCAL,
-		Some(&package.dir),
-	) {
+	if let Some(sheet) = &half.widget_styles {
 		install_sheet(
 			&mut app.ui,
 			&mut window.registry.sheets,
 			&format!("plugin:local:{id}:widget:styles"),
-			&sheet,
+			sheet,
 		);
 	}
 	let mut catalog = package.entry(Status::Ready);

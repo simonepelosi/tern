@@ -233,12 +233,13 @@ pub(super) async fn authenticate(
 }
 
 /// A hello carrying a "Connect from mobile" secret: consumes the offer and
-/// authorizes `key` (the first offered) in the served user's
-/// `authorized_keys`, on a blocking thread, before the usual challenge
-/// (which the key must still pass). Only a user's own service pairs.
+/// authorizes `key` (the first offered) at this service
+/// ([`UserKeys::pair`](crate::daemon::remote::user_keys::UserKeys::pair)),
+/// on a blocking thread, before the usual challenge (which the key must
+/// still pass). Only a user's own service pairs.
 async fn pair_key(server: &Arc<Server>, secret: String, key: Option<String>) -> Result<(), Cause> {
-	let (authorized, state) = match &server.mode {
-		Mode::User { authorized, state, .. } => (authorized.clone(), state.clone()),
+	let (keys, state) = match &server.mode {
+		Mode::User { keys, state, .. } => (keys.clone(), state.clone()),
 		#[cfg(unix)]
 		Mode::System { .. } => {
 			return Err(Cause::Pair(String::from("pairing is for a user's own service")));
@@ -247,7 +248,7 @@ async fn pair_key(server: &Arc<Server>, secret: String, key: Option<String>) -> 
 	let now = jiff::Timestamp::now();
 	let today = now.strftime("%Y-%m-%d").to_string();
 	let admitted = stencil_os::unblock(stencil_thread::Qos::User, move || {
-		pair::admit(&state, &secret, key.as_deref(), &authorized, now.as_second(), &today)
+		pair::admit(&state, &secret, key.as_deref(), &keys, now.as_second(), &today)
 	})
 	.await
 	.map_err(|e| Cause::Handshake(e.to_string()))?;

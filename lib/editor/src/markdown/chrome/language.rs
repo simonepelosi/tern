@@ -28,6 +28,7 @@ use crate::{
 	markdown::{
 		MarkdownEditor, MarkdownHandle,
 		input::{report, with},
+		nodes::child_with,
 	},
 };
 
@@ -115,6 +116,14 @@ pub(super) fn press(
 	let chip = ui.closest(target, ".code-head > span").unwrap_or(target);
 	open(ed, ui, pos, chip, adds);
 	true
+}
+
+/// The chip of the code block at `pos` as drawn now: a block drawn again
+/// (its highlights landing, say) has another than the one pressed.
+fn chip_at(ed: &MarkdownEditor, ui: &Document, pos: usize) -> Option<NodeId> {
+	let dom = ed.editor.view().node_dom(pos)?;
+	let head = child_with(ui, dom, "code-head")?;
+	ui.children(head).first().copied()
 }
 
 /// The code block whose chip is `target` (the position before it).
@@ -230,7 +239,15 @@ pub(in crate::markdown) fn open(
 		})
 		.attach(ui, pop);
 	ed.chrome.language = Some(Menu { pop, layer, langs, add, index, pos });
-	put(ed, ui, pop, move |ui| ui.contains(chip).then(|| ui.rect_now(chip).raw()));
+	put(ed, ui, pop, move |ui| {
+		MarkdownHandle::from_root(root).with_view(ui, |ui, ed| {
+			let chip = chip_at(ed, ui, pos);
+			if chip.is_none() && ed.chrome.language.as_ref().is_some_and(|m| m.pop == pop) {
+				close(ed, ui);
+			}
+			chip.map(|chip| ui.rect_now(chip).raw())
+		})?
+	});
 	// After the press that opened it, which focuses the document.
 	ui.after_layout(list.root, move |ui| {
 		list.select(ui, Some(index), ListboxReveal::Nearest);

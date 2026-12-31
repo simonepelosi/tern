@@ -228,6 +228,28 @@ The second report reads “Deploy: Approve?” and inherits Terraform's icon.
 Use `window-focus off` before feeding it to exercise the inbox and system
 notifications.
 
+### Scheduled work and pane hibernation
+
+A program with scheduled work can write `OSC 7578 ; <unix-ms> ST` to
+standard output. `<unix-ms>` is an unsigned decimal Unix timestamp in
+milliseconds, with at most 20 digits. For example, in JavaScript:
+
+```js
+process.stdout.write(`\x1b]7578;${nextDue.getTime()}\x1b\\`);
+```
+
+Report the earliest pending deadline at startup, on resume, and when it
+changes. Each report replaces the previous one; send `OSC 7578 ; 0 ST` when
+there's nothing pending. BEL may replace ST. Invalid reports are ignored.
+A new shell command with an `OSC 133;C` command line clears the old
+deadline; a program's own bare shell marks don't.
+
+On hosts that support pane hibernation, Tern skips automatic hibernation
+through the deadline. The report doesn't change OSC 7501 status (for
+example, **done**), override **Hibernate pane**, prevent system sleep, or
+wake a pane that is already asleep. Tern doesn't save the deadline in
+snapshots or run the scheduled work itself.
+
 ### Status changes from a shell
 
 `tern events --filter status_changed` prints a JSON line for every running pane

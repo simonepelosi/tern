@@ -653,7 +653,7 @@ mod tests {
 				pending: Default::default(),
 				skip: 0,
 				vm: plugin,
-				dir: dir.0.clone(),
+				lookups: super::super::Lookups::new("hello", dir.0.clone(), stencil_thread::Wake::Noop),
 				style_revision: None,
 				handlers,
 				ui: Vec::new(),
