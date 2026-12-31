@@ -1597,25 +1597,47 @@ impl Daemon {
 		self.update_sleep_state(id);
 	}
 
+	/// Whether `pane` is currently shown in any ready window (or an attached
+	/// window has not yet sent its first `Request::Shown`). Shown panes keep
+	/// the fast [`TERMINALS_EVERY`] password check even when quiet so silent
+	/// termios echo-off transitions immediately arm automatic Secure Keyboard
+	/// Entry.
+	#[cfg(unix)]
+	fn pane_shown_in_window(&self, pane: u64) -> bool {
+		self.clients.values().any(|c| {
+			c.conn.ready
+				&& c.conn.kind.is_window()
+				&& !c.key.closed
+				&& (!c.view.said || c.view.shown.contains(&pane))
+		})
+	}
+
 	/// Whether any pane currently needs the fast [`TERMINALS_EVERY`] poll:
 	/// it wrote since the last foreground check, has an unknown/active
-	/// password state, or had output/input within [`FAST_PASSWORD_WINDOW`].
+	/// password state, had output/input within [`FAST_PASSWORD_WINDOW`], or
+	/// is shown in an attached window (where automatic Secure Keyboard Entry
+	/// relies on timely echo-off detection).
 	#[cfg(unix)]
 	fn fast_terminal_poll_needed(&self, now: Instant) -> bool {
-		self.panes.values().any(|p| p.needs_fast_terminal_poll(now))
+		self.panes.iter().any(|(&id, p)| {
+			p.needs_fast_terminal_poll(now) || (p.can_password_poll() && self.pane_shown_in_window(id))
+		})
 	}
 
 	/// [`Daemon::check_password`] for every pane whose windows' news is old.
-	/// When `fast_only` is true, skips quiet panes that are not waiting for a
-	/// password (those are still swept every [`FOLLOW_EVERY`]).
+	/// When `fast_only` is true, skips quiet hidden panes that are not waiting
+	/// for a password (those are still swept every [`FOLLOW_EVERY`]) while
+	/// keeping shown panes on the fast cadence for Secure Keyboard Entry.
 	#[cfg(unix)]
 	fn check_passwords(&mut self, fast_only: bool, now: Instant) {
 		let changed: Vec<u64> = self
 			.panes
 			.iter()
-			.filter(|(_, p)| {
+			.filter(|&(&id, p)| {
 				p.shadow.is_none()
-					&& (!fast_only || p.needs_fast_password_poll(now))
+					&& (!fast_only
+						|| p.needs_fast_password_poll(now)
+						|| (p.can_password_poll() && self.pane_shown_in_window(id)))
 					&& p.password != Some(p.password_input())
 			})
 			.map(|(&id, _)| id)
@@ -2284,7 +2306,7 @@ impl Daemon {
 				.and_then(|pane| process::front(&pane.term));
 			let program = front.and_then(process::program);
 			self.tell_front_program(id, program.clone());
-			let is_tmux = program.as_deref() == Some("tmux");
+			let is_tmux = program.as_deref().is_some_and(tmux::is_tmux);
 			if !self.follow_tmux(id, front.filter(|_| is_tmux)) {
 				self.follow_dir_with(id, front);
 			}
@@ -2407,7 +2429,8 @@ impl Daemon {
 			return false;
 		};
 		let Some(client) = client else {
-			pane.tmux.asked_at = None;
+			pane.tmux.started_at = None;
+			pane.tmux.answered_at = None;
 			pane.tmux.client_pid = None;
 			if pane.tmux.dir.take().is_some() {
 				let dir = pane.dir().to_string_lossy().into_owned();
@@ -2420,14 +2443,17 @@ impl Daemon {
 		let now = Instant::now();
 		let same_client = pane.tmux.client_pid == Some(client.pid);
 		let quiet = same_client
-			&& pane.tmux.asked_at.is_some_and(|at| {
+			&& pane.tmux.answered_at.is_some_and(|at| {
 				pane.wrote_at <= at
 					&& pane.last_input_at <= at
 					&& now.saturating_duration_since(at) < Duration::from_secs(10)
 			});
 		if !pane.tmux.asking && !quiet {
 			pane.tmux.asking = true;
-			pane.tmux.asked_at = Some(now);
+			pane.tmux.started_at = Some(now);
+			if !same_client {
+				pane.tmux.answered_at = None;
+			}
 			pane.tmux.client_pid = Some(client.pid);
 			let notes = Arc::clone(&self.notes);
 			let asked = stencil_thread::Builder::new("tern-daemon-tmux", stencil_thread::Qos::User)
@@ -2438,6 +2464,7 @@ impl Daemon {
 			if let Err(error) = asked {
 				tracing::warn!(id, error = %error, "cannot ask tmux where its pane works");
 				pane.tmux.asking = false;
+				pane.tmux.started_at = None;
 			}
 		}
 		true
@@ -2453,9 +2480,13 @@ impl Daemon {
 			return;
 		};
 		pane.tmux.asking = false;
+		let started = pane.tmux.started_at.take();
 		let Some(answer) = answer else {
 			return;
 		};
+		if pane.tmux.client_pid == Some(client.pid) {
+			pane.tmux.answered_at = started.or_else(|| Some(Instant::now()));
+		}
 		if pane.exited.is_none() {
 			self.tmux_host(id, client, answer.session);
 		}

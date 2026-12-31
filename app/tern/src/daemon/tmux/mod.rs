@@ -100,7 +100,7 @@ pub(super) struct Answer {
 
 /// Whether a process called `name` is tmux: also `tmux-3.6.exe` and the
 /// `tmux: client` a client renames itself to on Linux, but not `tmuxp`.
-fn is_tmux(name: &str) -> bool {
+pub(super) fn is_tmux(name: &str) -> bool {
 	name.split_at_checked(4).is_some_and(|(tmux, rest)| {
 		tmux.eq_ignore_ascii_case("tmux") && !rest.starts_with(|c: char| c.is_ascii_alphabetic())
 	})

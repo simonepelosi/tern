@@ -1647,9 +1647,10 @@ mod tests {
 		log.trim_idle();
 		assert_eq!(log.shards[&1].cut_bytes(), 0, "Cut buffers released on idle");
 		assert_eq!(log.codec.scratch.capacity(), 0, "oversized codec scratch released");
-		// Chunk index stays intact, so saving the same state appends minimal
+		// Chunk index stays intact, so saving the same state appends zero
 		// bytes and reads back identically.
-		log.save(&state).expect("save after trim");
+		let appended = log.save(&state).expect("save after trim");
+		assert_eq!(appended, 0, "identical save after trim_idle must append zero bytes");
 		assert_eq!(read_state(&path).expect("reads"), as_read(state));
 	}
 }

@@ -1239,7 +1239,13 @@ impl Document {
 	/// child's subtree is copied from `memo` when its stamp has not moved
 	/// since `memo` took it there: a snapshot of a long transcript
 	/// serializes only the blocks that changed since the last one.
-	pub(crate) fn write_wire(&self, node: &Node, now: u64, memo: &mut WireMemo, out: &mut Vec<u8>) {
+	pub(crate) fn write_wire(
+		&self,
+		node: &Node,
+		now: u64,
+		mut memo: Option<&mut WireMemo>,
+		out: &mut Vec<u8>,
+	) {
 		let mut head = Written::new(self.subtree_epoch(node));
 		write_head(node, &mut head);
 		self.emit(&head, now, out);
@@ -1249,7 +1255,7 @@ impl Document {
 				if i > 0 {
 					out.push(b',');
 				}
-				let written = match memo.last.remove(&*child.id) {
+				let written = match memo.as_deref_mut().and_then(|m| m.last.remove(&*child.id)) {
 					Some(written) if written.subtree == self.subtree_epoch(child) => written,
 					_ => {
 						let mut written = Written::new(self.subtree_epoch(child));
@@ -1258,7 +1264,9 @@ impl Document {
 					},
 				};
 				self.emit(&written, now, out);
-				memo.fresh.insert(Arc::clone(&child.id), written);
+				if let Some(m) = memo.as_deref_mut() {
+					m.fresh.insert(Arc::clone(&child.id), written);
+				}
 			}
 			out.push(b']');
 		}
@@ -2897,6 +2905,12 @@ impl WireMemo {
 	pub(crate) fn clear(&mut self) {
 		self.fresh = HashMap::default();
 		self.last = HashMap::default();
+	}
+
+	/// Whether no cached wire JSON blocks are retained.
+	#[cfg(test)]
+	pub(crate) fn is_empty(&self) -> bool {
+		self.fresh.is_empty() && self.last.is_empty()
 	}
 }
 

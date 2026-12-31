@@ -11214,4 +11214,114 @@ fn quiet_panes_stop_waking_for_fast_terminal_polls() {
 		pane.front_due = true;
 	}
 	assert!(daemon.fast_terminal_poll_needed(quiet));
+
+	// A pane shown in an attached window keeps the fast password cadence even
+	// after FAST_PASSWORD_WINDOW, whereas a hidden pane does not.
+	daemon.panes.get_mut(&7).unwrap().front_due = false;
+	let _window = welcomed(&mut daemon, 1);
+	daemon.note(Note::Request(1, Request::Shown { panes: vec![99] }));
+	assert!(!daemon.fast_terminal_poll_needed(quiet), "hidden quiet pane skips fast poll");
+	daemon.note(Note::Request(1, Request::Shown { panes: vec![7] }));
+	assert!(daemon.fast_terminal_poll_needed(quiet), "shown pane stays on fast poll for SKE");
+}
+
+/// A silent `stty -echo` after `FAST_PASSWORD_WINDOW` on a shown pane is
+/// still detected on the fast `check_passwords(true, ...)` sweep so macOS
+/// automatic Secure Keyboard Entry arms before the user types.
+#[cfg(unix)]
+#[test]
+fn shown_quiet_pane_detects_silent_echo_off_on_fast_password_poll() {
+	let run = tempfile::tempdir().expect("run dir");
+	let (wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(&run.path().join("daemon.sock"), Store::new(None), notes);
+	let window = welcomed(&mut daemon, 1);
+	let pane = 5;
+	let ready = run.path().join("ready");
+	let script = format!("stty -echo; : > '{}'; read l", ready.display());
+	daemon.note(Note::Request(
+		1,
+		Request::Spawn(Spawn {
+			pane,
+			cwd: run.path().to_string_lossy().into_owned(),
+			program: String::from("/bin/sh"),
+			args: ["-c", &script].map(String::from).to_vec(),
+			cols: 80,
+			rows: 24,
+			theme: None,
+			keep_open: false,
+			prompt: None,
+			plugin: None,
+			limits: None,
+			reopens: None,
+			folder_of: None,
+		}),
+	));
+	daemon.note(Note::Request(1, Request::Shown { panes: vec![pane] }));
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while !ready.exists() && Instant::now() < deadline {
+		std::thread::sleep(Duration::from_millis(10));
+	}
+	assert!(ready.exists(), "shell turned echo off");
+	let _ = heard(&window);
+
+	// Simulate an already-quiet pane whose prior state was `Some(false)` and
+	// whose I/O timestamps expired past FAST_PASSWORD_WINDOW.
+	let now = Instant::now();
+	{
+		let p = daemon.panes.get_mut(&pane).unwrap();
+		p.password = Some(false);
+		p.wrote_at = now - FAST_PASSWORD_WINDOW - Duration::from_secs(2);
+		p.last_input_at = p.wrote_at;
+		p.front_due = false;
+	}
+	assert!(daemon.fast_terminal_poll_needed(now));
+	daemon.check_passwords(true, now);
+	let replies = heard(&window);
+	assert!(
+		replies.contains(&Reply::PasswordInput { pane, on: true }),
+		"fast poll must detect silent echo-off on shown pane; got {replies:?}"
+	);
+	daemon.note(Note::Request(1, Request::Kill { pane }));
+	drop(wakeup);
+}
+
+#[test]
+fn tmux_matcher_and_backoff_require_successful_answer() {
+	assert!(tmux::is_tmux("tmux"));
+	assert!(tmux::is_tmux("tmux-3.6"));
+	assert!(tmux::is_tmux("Tmux"));
+	assert!(tmux::is_tmux("tmux: client"));
+	assert!(!tmux::is_tmux("tmuxp"));
+	assert!(!tmux::is_tmux("bash"));
+
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	fed_pane(&mut daemon, 7, "");
+	let client = tmux::Client {
+		pid:     4242,
+		exe:     PathBuf::from("/usr/bin/tmux"),
+		socket:  None,
+		tmp_dir: None,
+	};
+	let t0 = Instant::now();
+	{
+		let pane = daemon.panes.get_mut(&7).unwrap();
+		pane.wrote_at = t0;
+		pane.last_input_at = t0;
+		pane.tmux.asking = true;
+		pane.tmux.started_at = Some(t0);
+		pane.tmux.client_pid = Some(client.pid);
+	}
+	// A failed query (`None`) must not engage quiet backoff.
+	daemon.tmux_answered(7, &client, None);
+	assert_eq!(daemon.panes[&7].tmux.answered_at, None);
+
+	// A successful answer records `answered_at` and enables quiet backoff.
+	{
+		let pane = daemon.panes.get_mut(&7).unwrap();
+		pane.tmux.asking = true;
+		pane.tmux.started_at = Some(t0);
+	}
+	daemon.tmux_answered(7, &client, Some(tmux::Answer { dir: None, session: 1 }));
+	assert_eq!(daemon.panes[&7].tmux.answered_at, Some(t0));
 }

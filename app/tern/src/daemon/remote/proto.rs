@@ -769,9 +769,6 @@ impl Compressor {
 			return Ok(Wire::Raw([Bytes::copy_from_slice(&prefix), payload]));
 		};
 		self.out.clear();
-		self
-			.out
-			.reserve(zstd::zstd_safe::compress_bound(payload.len() + prefix.len()));
 		deflate(zstd, &mut self.out, &prefix)?;
 		deflate(zstd, &mut self.out, &payload)?;
 		loop {
@@ -1273,15 +1270,38 @@ mod tests {
 	}
 
 	#[test]
-	fn compressor_shrinks_output_buffer_after_oversized_frame() {
+	fn compressor_grows_on_demand_and_shrinks_after_oversized_frame() {
 		let mut comp = Compressor::new(Codec::Zstd).expect("zstd");
-		let large = Bytes::from(vec![b'A'; MAX_COMPRESSOR_OUT_CAP * 2]);
-		let _ = comp.frame(large).expect("compress large");
+		// Highly compressible large payload should not reserve compress_bound
+		// upfront or allocate past the cap.
+		let compressible = Bytes::from(vec![b'A'; MAX_COMPRESSOR_OUT_CAP * 4]);
+		let _ = comp.frame(compressible).expect("compress compressible");
 		assert!(
 			comp.out.capacity() <= MAX_COMPRESSOR_OUT_CAP,
-			"capacity {} should shrink after oversized frame",
+			"compressible payload over-allocated capacity {}",
 			comp.out.capacity()
 		);
+
+		// Incompressible large payload actually expands output past the cap;
+		// after emitting the frame, the buffer must be released.
+		let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+		let mut noise = vec![0u8; MAX_COMPRESSOR_OUT_CAP * 2];
+		for b in &mut noise {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			*b = state as u8;
+		}
+		let wire = comp.frame(Bytes::from(noise)).expect("compress noise");
+		let packed_len = match &wire {
+			Wire::Packed([b]) => b.len(),
+			Wire::Raw([h, b]) => h.len() + b.len(),
+		};
+		assert!(
+			packed_len > MAX_COMPRESSOR_OUT_CAP,
+			"noise frame should exceed cap to exercise shrink path"
+		);
+		assert_eq!(comp.out.capacity(), 0, "oversized compressor buffer should shrink");
 		let small = Bytes::from_static(b"hello");
 		let _ = comp.frame(small).expect("compress small");
 	}

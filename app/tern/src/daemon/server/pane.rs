@@ -154,13 +154,17 @@ pub(super) struct Pane {
 pub(super) struct FollowedTmux {
 	/// Where the tmux pane it shows works, as its server last said; `None`
 	/// while no tmux client is in front, or before its server answered.
-	pub(super) dir:        Option<PathBuf>,
+	pub(super) dir:         Option<PathBuf>,
 	/// A question to its server is on its way ([`Note::Tmux`]).
-	pub(super) asking:     bool,
-	/// When the server was last asked, to back off quiet panes.
-	pub(super) asked_at:   Option<Instant>,
+	pub(super) asking:      bool,
+	/// When the in-flight query started (promoted to `answered_at` only on a
+	/// successful answer so failed queries retry at the next sweep).
+	pub(super) started_at:  Option<Instant>,
+	/// Start time of the last *successful* server observation, to back off
+	/// quiet panes.
+	pub(super) answered_at: Option<Instant>,
 	/// Pid of the tmux client last queried.
-	pub(super) client_pid: Option<u32>,
+	pub(super) client_pid:  Option<u32>,
 }
 
 impl Pane {
@@ -228,12 +232,20 @@ impl Pane {
 		self.open && self.exited.is_none() && self.term.password_input()
 	}
 
+	/// Whether this pane can run a live password-input check at all.
+	#[cfg(unix)]
+	pub(super) const fn can_password_poll(&self) -> bool {
+		self.shadow.is_none() && self.open && self.exited.is_none() && self.sleep.is_awake()
+	}
+
 	/// Whether this pane needs the fast 200 ms password check (its state is
 	/// not yet known, it is currently waiting for a password, or it had recent
-	/// output/input). Quiet panes fall back to the 2 s sweep.
+	/// output/input). Quiet hidden panes fall back to the 2 s sweep; panes
+	/// shown in an attached window are kept on the fast cadence separately so
+	/// silent `tcsetattr(~ECHO)` transitions still arm Secure Keyboard Entry.
 	#[cfg(unix)]
 	pub(super) fn needs_fast_password_poll(&self, now: Instant) -> bool {
-		if self.shadow.is_some() || !self.open || self.exited.is_some() || !self.sleep.is_awake() {
+		if !self.can_password_poll() {
 			return false;
 		}
 		self.password != Some(false)

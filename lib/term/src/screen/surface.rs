@@ -913,6 +913,7 @@ impl Screen {
 			surface.hibernated = false;
 			surface.closed = true;
 			surface.paged = None;
+			surface.wire.0.lock().clear();
 			if surface.mode == SurfaceMode::Screen {
 				if surface
 					.doc
@@ -2378,15 +2379,26 @@ impl Screen {
 			if !root.props().is_empty() {
 				push_op(&mut frame, &json!(["set", root_id, root.props()]));
 			}
+			let cache_wire = !surface.closed && !close;
 			let mut memo = surface.wire.0.lock();
+			if !cache_wire {
+				memo.clear();
+			}
 			for child in doc.children(root) {
 				next_op(&mut frame);
 				let head = format!("[\"add\",{},{root_id},null,", json!(child.id()));
 				frame.extend_from_slice(head.as_bytes());
-				doc.write_wire(child, self.tsp.surfaces.clock, &mut memo, &mut frame);
+				doc.write_wire(
+					child,
+					self.tsp.surfaces.clock,
+					cache_wire.then_some(&mut *memo),
+					&mut frame,
+				);
 				frame.push(b']');
 			}
-			memo.finish();
+			if cache_wire {
+				memo.finish();
+			}
 			drop(memo);
 			if frozen && surface.mode == SurfaceMode::Block && super::lens::block_running(doc) {
 				push_op(&mut frame, &json!(["set", "b", {"state": "done", "age": null}]));

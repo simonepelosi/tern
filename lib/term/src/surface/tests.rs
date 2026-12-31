@@ -4241,3 +4241,55 @@ fn a_lost_programs_page_goes_below_the_session_it_covered() {
 	assert!(at("inline dialog") < at("screen main"));
 	assert!(s.surfaces().page().is_none(), "nothing covers the pane");
 }
+
+/// Closing or losing a surface clears its wire snapshot cache, and taking
+/// snapshots of closed surfaces does not repopulate the cache.
+#[test]
+fn closed_and_lost_surfaces_do_not_retain_wire_memo_across_snapshots() {
+	let mut s = screen(80, 24, 100, usize::MAX);
+	s.feed(three_regions("chat", "inline").as_bytes());
+	let key = s.surfaces().list[0].key();
+
+	// Live snapshot populates the wire memo.
+	let live_snap = s.save();
+	assert!(!live_snap.is_empty());
+	assert!(
+		!s.surfaces().get(key).unwrap().wire.0.lock().is_empty(),
+		"live surface populates WireMemo"
+	);
+
+	// Closing clears the memo, and snapshotting the closed surface keeps it
+	// empty while still serializing and restoring the surface intact.
+	s.feed(&msg("x", &json!({"id": "chat", "keep": true})));
+	assert!(s.surfaces().get(key).unwrap().closed);
+	assert!(s.surfaces().get(key).unwrap().wire.0.lock().is_empty(), "closing clears WireMemo");
+	let closed_snap = s.save();
+	assert!(
+		s.surfaces().get(key).unwrap().wire.0.lock().is_empty(),
+		"snapshotting a closed surface does not repopulate WireMemo"
+	);
+	let restored = Screen::restore(&closed_snap, Config::default()).expect("restores");
+	assert_eq!(restored.surfaces().list.len(), 1);
+	assert!(restored.surfaces().list[0].closed);
+
+	// Program loss via keep_surfaces() also clears WireMemo and stays empty
+	// after a subsequent snapshot.
+	let mut s2 = screen(80, 24, 100, usize::MAX);
+	s2.feed(three_regions("lost", "inline").as_bytes());
+	let key2 = s2.surfaces().list[0].key();
+	let _ = s2.save();
+	assert!(!s2.surfaces().get(key2).unwrap().wire.0.lock().is_empty());
+	s2.program_lost();
+	assert!(
+		s2.surfaces().get(key2).unwrap().wire.0.lock().is_empty(),
+		"program_lost clears WireMemo"
+	);
+	let lost_snap = s2.save();
+	assert!(
+		s2.surfaces().get(key2).unwrap().wire.0.lock().is_empty(),
+		"snapshot after program_lost keeps WireMemo empty"
+	);
+	let restored2 = Screen::restore(&lost_snap, Config::default()).expect("restores lost");
+	assert_eq!(restored2.surfaces().list.len(), 1);
+	assert!(restored2.surfaces().list[0].closed);
+}
