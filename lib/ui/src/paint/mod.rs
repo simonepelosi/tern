@@ -2940,32 +2940,78 @@ mod tests {
 		assert_eq!(references(&doc), 1);
 	}
 
+	/// A blank retained fragment root nested inside another retained fragment
+	/// root must keep its fragment reference in the outer recording so content
+	/// appended or unhidden inside it later still renders through the barrier
+	/// across every FRAGMENT/WINDOWED nesting combination.
 	#[test]
-	fn visibility_hidden_fragment_root_emits_no_fragment_reference() {
+	fn nested_blank_fragment_root_renders_content_added_later() {
 		let Ok(gpu) = gfx::Gpu::new() else {
 			return;
 		};
-		let mut renderer = gfx::Renderer::new(&gpu);
-		let mut doc = Document::new();
-		let [pane, _row, _side] = fragment_page(&mut doc);
-		doc.set_retention(pane, Retention::WINDOWED);
-		doc.update(0.0);
-		doc.scene(&gpu, &mut renderer);
-		assert_eq!(references(&doc), 1, "visible windowed fragment emits a reference");
+		for outer_ret in [Retention::FRAGMENT, Retention::WINDOWED] {
+			for inner_ret in [Retention::FRAGMENT, Retention::WINDOWED] {
+				for mode in ["append", "unhide"] {
+					let mut renderer = gfx::Renderer::new(&gpu);
+					let mut doc = Document::new();
+					let errors = doc.add_sheet(
+						"t.css",
+						"body{margin:0}
+						.outer{position:absolute;left:0;top:0;width:120px;height:120px;
+							overflow:hidden;background:#eee}
+						.inner{position:absolute;left:10px;top:10px;width:80px;height:80px;
+							overflow:hidden}
+						.box{width:50px;height:50px;background:#ff0000}",
+					);
+					assert!(errors.is_empty(), "{errors:?}");
+					doc.set_viewport(120.0, 120.0, 1.0);
+					let body = doc.body();
+					let outer = doc.create(Tag::Div);
+					doc.add_class(outer, "outer");
+					doc.append(body, outer);
+					let inner = doc.create(Tag::Div);
+					doc.add_class(inner, "inner");
+					doc.append(outer, inner);
+					let hidden = if mode == "unhide" {
+						let child = doc.create(Tag::Div);
+						doc.add_class(child, "box");
+						doc.style(child).text(Property::Visibility, "hidden");
+						doc.append(inner, child);
+						Some(child)
+					} else {
+						None
+					};
+					doc.set_retention(outer, outer_ret);
+					doc.set_retention(inner, inner_ret);
 
-		doc.style(pane).text(Property::Visibility, "hidden");
-		doc.update(16.0);
-		doc.scene(&gpu, &mut renderer);
-		assert_eq!(
-			references(&doc),
-			0,
-			"visibility: hidden fragment with no visible descendants emits no fragment reference"
-		);
+					doc.update(0.0);
+					doc.scene(&gpu, &mut renderer);
+					let before = render(&mut doc, &gpu, &mut renderer);
+					let sample = |img: &gfx::Image| img.pixels[30 * 120 + 30].rgb();
+					assert_eq!(
+						sample(&before),
+						stencil_color::Rgb8([0xee, 0xee, 0xee]),
+						"{outer_ret:?}/{inner_ret:?}/{mode}: blank inner starts transparent over outer"
+					);
 
-		doc.style(pane).text(Property::Visibility, "visible");
-		doc.update(32.0);
-		doc.scene(&gpu, &mut renderer);
-		assert_eq!(references(&doc), 1, "restoring visibility re-emits the fragment reference");
+					if let Some(child) = hidden {
+						doc.style(child).text(Property::Visibility, "visible");
+					} else {
+						let child = doc.create(Tag::Div);
+						doc.add_class(child, "box");
+						doc.append(inner, child);
+					}
+					doc.update(16.0);
+					doc.scene(&gpu, &mut renderer);
+					let after = render(&mut doc, &gpu, &mut renderer);
+					assert_eq!(
+						sample(&after),
+						stencil_color::Rgb8([0xff, 0x00, 0x00]),
+						"{outer_ret:?}/{inner_ret:?}/{mode}: nested blank fragment renders later content"
+					);
+				}
+			}
+		}
 	}
 
 	#[test]

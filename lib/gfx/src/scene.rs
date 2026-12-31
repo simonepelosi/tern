@@ -2412,31 +2412,6 @@ impl Scene {
 		self.cmds.is_empty() && self.pieces.is_empty() && self.repeats.is_empty()
 	}
 
-	/// True when the scene records any drawing command, fragment reference,
-	/// repeat drawing, or layer that itself produces pixels (e.g. a backdrop
-	/// filter). A scene containing only clip push/pop pairs or empty layers
-	/// draws nothing.
-	pub fn draws_anything(&self) -> bool {
-		if !self.refs.is_empty() || !self.repeats.is_empty() {
-			return true;
-		}
-		if self.command_count() > self.structure.len() {
-			return true;
-		}
-		for (owner, cmd) in self.commands(0..self.command_count()) {
-			if let Cmd::PushLayer(layer) = cmd {
-				let layer = owner.data.layer(*layer);
-				if !layer.backdrop.is_empty()
-					|| !layer.filters.is_empty()
-					|| layer.blend.clears_transparent()
-				{
-					return true;
-				}
-			}
-		}
-		false
-	}
-
 	/// Appends `cmd`. Every command enters here, where the content's stamp
 	/// is forgotten and a structural command is indexed.
 	#[inline]

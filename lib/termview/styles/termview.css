@@ -174,7 +174,6 @@
 	cursor: auto;
 	&.gone {
 		display: none;
-		pointer-events: none;
 	}
 	.tv-mirror & {
 		right: 0;
